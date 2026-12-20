@@ -45,8 +45,9 @@ func TestBatchEditSchemaAdvertisesAtomicStatusProtocol(t *testing.T) {
 			t.Fatal("edits must be optional at schema level so status-only calls validate")
 		}
 	}
-	if !strings.Contains(legacy.tool.Description, "restores all touched files") || !strings.Contains(legacy.tool.Description, "daemon restart") {
-		t.Fatalf("batch_edit description does not state atomic/durable behavior: %q", legacy.tool.Description)
+	if !strings.Contains(legacy.tool.Description, "recovery_conflict") || !strings.Contains(legacy.tool.Description, "daemon restart") ||
+		strings.Contains(legacy.tool.Description, "restores all touched files") {
+		t.Fatalf("batch_edit must describe durable recovery without promising unconditional rollback: %q", legacy.tool.Description)
 	}
 	for _, operation := range []string{"edit_symbol", "edit_file", "move_file", "delete_file"} {
 		if !strings.Contains(legacy.tool.Description, operation) {

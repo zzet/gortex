@@ -681,6 +681,46 @@ make that observable instead of leaving it unknown:
 Successful single-file edit responses carry `disk_status`, `graph_status`, and
 `mutation_receipt` alongside the existing `new_sha` / `reindexed` fields.
 
+### Guarded batches on linked worktrees
+
+A live automatic linked checkout can accept a batch of one or more
+`edit_file` replacements even while its graph is building. Use the session's
+checkout or select it explicitly. Both forms below describe the same request;
+send **one** of them. Set `dry_run` to the boolean `true` to check paths and
+plan order without reserving the transaction or testing the text matches.
+
+```json
+{"operation":"batch","changes":[{"op":"edit_file","path":"repo/api.go","old_string":"func Old()","new_string":"func New()"},{"op":"edit_file","path":"repo/use.go","old_string":"Old()","new_string":"New()"}],"options":{"transaction_id":"rename-api-1"}}
+```
+
+Legacy `batch_edit`:
+
+```json
+{"edits":[{"op":"edit_file","path":"repo/api.go","old_string":"func Old()","new_string":"func New()"},{"op":"edit_file","path":"repo/use.go","old_string":"Old()","new_string":"New()"}],"transaction_id":"rename-api-1"}
+```
+
+Every target must be an existing regular file in that checkout, with a stable
+file identity. Save editor buffers first. Replacements on the same file run in
+input order. The server checks the checkout, HEAD and original files before
+installation. Other programs can see individual file replacements. If a failure
+interrupts installation, recovery restores only files it can prove it installed.
+If HEAD changes or a file no longer belongs to the transaction, recovery can
+report `recovery_conflict` and leave partial changes and backups for manual
+reconciliation. Inspect the files and receipt before editing again.
+
+Mixed, symbol and whole-file batches still need the routed view. Use
+`require_fresh: true` to wait for the graph. A `wait_deadline`,
+`require_complete: true` or a requested non-source capability also keeps the
+batch on the routed path. Put `require_complete`, `required_capabilities` and
+`optional_capabilities` at the top level, not inside `options`.
+
+A reply such as `disk_status=committed graph_status=pending` means the files
+are on disk. A file's `readback_exact` refers to its verified live projection,
+not the whole graph. Check `change` with
+`{"operation":"receipt","options":{"transaction_id":"rename-api-1"}}` in the same
+checkout. If recovery is needed, resend the original request including the same
+ID, item order and path spellings. Do not start a second transaction.
+
 For `edit.batch` (legacy `batch_edit`), the optional `transaction_id` identifies
 the durable transaction. The server allocates one if omitted and includes it in
 the success or `batch_transaction={...}` deadline response. Supply the ID

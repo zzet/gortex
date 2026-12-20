@@ -208,7 +208,9 @@ func (s *Server) loadOrCreateBatchTransaction(ctx context.Context, transactionID
 		}
 		return state, existingBatchTransactionAction(state), nil
 	}
-	if fingerprint == "" {
+	// A failed journal read (or a journal disappearing between lookups)
+	// cannot turn a catalog-only continuation into a new primary edit.
+	if fingerprint == "" || ctx.Value(batchContinuationKey{}) != nil {
 		return nil, "", fmt.Errorf("transaction %q not found", transactionID)
 	}
 	receipt := batchTransactionReceipt{

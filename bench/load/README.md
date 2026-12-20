@@ -9,8 +9,9 @@ This Go command measures a **new private daemon**, using its public socket
 protocol. It never attaches to an existing daemon. A manifest's source roots
 are read-only inputs: each scenario clones the pinned commits into fresh owned
 directories. Configuration, HOME/XDG directories, store, socket, and process
-group are private. Edit scenarios call the public `edit.file` operation; their
-acknowledgement latency and subsequent indexed visibility are separate samples.
+group are private. Edit scenarios use public MCP operations; acknowledgement
+latency and subsequent indexed visibility are separate samples. For simultaneous
+guarded text batches, see [Guarded batch admission](#guarded-batch-admission).
 
 The harness and its synthetic fixtures are checked in. Corpora, daemon binaries,
 runtime state, measurements and profiles belong outside the repository.
@@ -945,6 +946,99 @@ publication. Cold startup polls readiness while the boot-time configured repos
 index; queryability and enrichment are separate observed upper bounds with a
 recorded polling interval. Older daemons without `loaded_roots` retain their
 legacy receipt and must still pass source-backed per-root checks.
+
+## Guarded batch admission
+
+`batch-admission` measures one public `edit.batch` per MCP session on real
+linked worktrees. It has its own report, not an agent-loop or edit-probe score.
+It needs no manifest. Build the harness **once** from a clean, pinned revision.
+Use that executable with two unmodified product builds: A (the approved recovery
+base, or its landed revision) and B (the candidate). The harness records both
+executables' SHA-256, Git revision, Go version and CGO setting. Use `--git-sha`
+(product) or `--harness-sha` only to supply a missing VCS stamp. Dirty stamps
+and contradictory revisions are rejected.
+
+Example on Linux, with the two products already in `/private/bin`:
+
+```sh
+go build -trimpath -buildvcs=true -o /private/bin/load ./bench/load
+scratch=/private/batch-results
+mkdir -p "$scratch"
+batch() {
+  product=$1; shift
+  /private/bin/load batch-admission --binary "/private/bin/$product" \
+    --scratch "$scratch" --hardware "$(lscpu | grep 'Model name'); $(grep MemTotal /proc/meminfo); $(findmnt -no SOURCE -T "$scratch")" \
+    --filesystem "$(findmnt -no FSTYPE,SOURCE -T "$scratch")" \
+    --affinity "$(grep Cpus_allowed_list /proc/self/status)" \
+    --edit-ack local --setup-timeout 2m --deadline 45s --call-timeout 12s --poll 25ms "$@"
+}
+# Small first-edit cell; append --routed for the graph.syntax control.
+batch gortex-B --agents 1 --files 1 --topology shared --state first
+# Full paired block. Each invocation prints its fresh report path on stderr.
+for product in gortex-A gortex-B gortex-B gortex-A; do
+  batch "$product"
+done
+```
+
+Run the same block with `batch "$product" --routed` to explicitly require
+`graph.syntax` (routed v1 control). Keep the primary `run --scenario edit`,
+linked read `worktree-startup` and single-file `agent-loop --edit-step file`
+controls separate. Repeat blocks with the same hardware, affinity, storage,
+ACK policy (`local` or `full`) and deadlines. Pool individual observations by
+product, matrix cell and observed starting route, retaining failures and
+reporting sample counts. Don't take percentiles of run means. Label tmpfs
+separately. Also run a native Windows disk-backed block for the no-stamp path;
+for example, in PowerShell with clean native binaries on C: and NTFS scratch:
+
+```powershell
+$cpu = (Get-CimInstance Win32_Processor).Name
+$ram = (Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory
+$mask = (Get-Process -Id $PID).ProcessorAffinity
+foreach ($arm in 'A','B','B','A') {
+  C:\private\bin\load.exe batch-admission --binary "C:\private\bin\gortex-$arm.exe" `
+    --scratch C:\private\batch-results --filesystem 'NTFS disk C:' `
+    --hardware "$cpu; $ram bytes RAM; disk C:" --affinity "mask $mask" `
+    --edit-ack local --setup-timeout 2m --deadline 45s --call-timeout 12s --poll 25ms
+}
+```
+
+Each state (`--state first|active|both`) has 12 cells: 1 or 10 equal-size Go
+files × 1, 8 or 32 agents × `shared` or `independent`. Every cell starts a new
+private daemon with just the primary, eager activation and a 32-coordinator
+limit. Sessions initialize there before worktree creation. After the initial
+inventory, the harness samples the registry gauge, adds one link or a separate
+link per agent, and waits for the full gauge increase **and** distinct live
+checkout IDs at the expected roots. It targets those IDs explicitly. Every
+agent owns disjoint files and unique markers even in a shared checkout.
+
+Creation through registration is a separate observed upper bound. First edit
+uses no linked graph warmup. The catalog observation immediately before the
+burst, its age at each wire send, and already-active misses are recorded; a
+route can still change in that gap. Active cells require a published dirty
+generation on every link. A failed setup is a cell error, not a zero-latency
+sample. There is no publication gate.
+
+`report.json` includes raw status and catalog evidence, the cell-wide change
+in route-wait counters, and summaries by observed starting route. Each cell's
+`agent-NN.json` retains requests, replies, wire times and errors. The report
+keeps the offered denominator, first-try confirmed commits, refusal reasons,
+resends, ambiguous outcomes and timeouts, final failures, unresolved observations
+and verified completions. A no-write refusal can permit a bounded resend;
+explicit native permission is counted separately and this harness never uses a
+native writer. Unknown delivery goes to status. Missing admission permits no
+write. Only prepared/unknown or committed/untracked status for the original
+checkout permits an identical same-ID replay. There is no restore edit.
+
+The ACK distribution measures only the successful edit RPC. First send to
+confirmation includes retries or status reconciliation. After confirmation,
+source reads and publication probes run independently. Report the first exact
+source declaration per target separately from ACK to a fresh shared ticket
+and an exact indexed marker set. Status-only confirmations do not invent ACK
+latencies. Poll times are upper bounds, not daemon completion timestamps.
+Verify the after-images and unchanged primary, preserve raw artifacts, and
+inspect the status counters for lock waits, hold times and Git activity plus
+shared ticket IDs before attributing a regression. The command exits nonzero
+on setup errors, incomplete work or failed evidence checks.
 
 ## Agent development loop
 

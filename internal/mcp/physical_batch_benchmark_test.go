@@ -13,6 +13,37 @@ import (
 	"github.com/zzet/gortex/internal/indexer"
 )
 
+// BenchmarkPublicPhysicalBatchCommit includes tool dispatch, admission and
+// the durable ACK. Hold the build gate until after the response in both cases.
+func BenchmarkPublicPhysicalBatchCommit(b *testing.B) {
+	for _, route := range []string{"cold", "active"} {
+		for _, shape := range batchBenchCommits {
+			b.Run(route+"/"+shape.name, func(b *testing.B) {
+				runBatchBench(b, func(t *batchBench) {
+					f := newBatchBenchFixture(t, shape, false)
+					f.openGraph = freezePhysicalBatchRoute(t, f.realCheckoutMutationFixture, route)
+					defer f.openGraph()
+					var events physicalBenchEvents
+					if t.instrument {
+						f.srv.batchDurabilityOverride = &batchDurabilityOps{physicalStep: events.observe}
+					}
+					payload := f.public(t, false, "committed", "committed")
+					require.Equal(t, "pending", payload["graph_status"])
+					if t.instrument {
+						events.check(t, shape.files, 0, 0, shape.kib*1024)
+					}
+					_, proof, found, err := readBatchJournal(f.id)
+					require.NoError(t, err)
+					require.True(t, found)
+					require.NotNil(t, proof, "default public request used routed admission")
+					f.checkCommit(t, route == "active")
+					f.checkFiles(t, shape.files, shape.files)
+				})
+			})
+		}
+	}
+}
+
 func BenchmarkPhysicalBatchCommit(b *testing.B) {
 	shapes := append(batchBenchCommits, batchBenchShape{"1x4KiB_10hunks", 1, 4, 10, false})
 	for _, route := range []string{"cold", "active"} {

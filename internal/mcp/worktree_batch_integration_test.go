@@ -16,18 +16,22 @@ import (
 	"go.uber.org/zap"
 
 	"github.com/zzet/gortex/internal/agents"
+	"github.com/zzet/gortex/internal/indexer"
 	"github.com/zzet/gortex/internal/query"
 )
 
 func TestWorktreeBatchFacadeGuardedTwoFileEdit(t *testing.T) {
-	for _, selection := range []string{"primary", "cwd", "checkout_id", "path"} {
+	for _, selection := range []string{"primary", "base", "cwd", "checkout_id", "path"} {
 		t.Run(selection, func(t *testing.T) {
 			f := newWorktreeBatchFixture(t)
 			root, cwd, name := f.worktree, f.worktree, "New"
 			args := worktreeBatchArgs(worktreeBatchChanges(name), "guarded-two-file")
-			if selection == "primary" {
+			if selection == "primary" || selection == "base" {
 				root, cwd, name = f.primary, f.primary, "Old"
 				args = worktreeBatchArgs(worktreeBatchChanges(name), "guarded-two-file")
+				if selection == "base" {
+					args["view"] = map[string]any{"kind": "base", "graph_id": indexer.GraphIDFor("repo")}
+				}
 			} else if selection != "cwd" {
 				cwd = f.primary
 				view := map[string]any{"kind": "worktree"}
@@ -59,10 +63,10 @@ func TestWorktreeBatchFacadeGuardedTwoFileEdit(t *testing.T) {
 			require.True(t, ack.Snapshot.LapsDisjoint)
 			if root == f.worktree {
 				require.EqualValues(t, 1, ack.Snapshot.TicketAdmission.Completed, "one actual checkout batch admission, not one per file")
-			}
-			if root == f.worktree {
 				require.Equal(t, f.checkoutID, payload["checkout_id"])
 				require.Equal(t, f.worktree, payload["checkout_root"])
+			} else {
+				require.Empty(t, requireRoutedBatchJournal(t, "guarded-two-file").CheckoutID)
 			}
 			requireWorktreeBatchFile(t, root, "edit.go", "package repo\n\nfunc BatchChanged() {}\n", 0o600)
 			requireWorktreeBatchFile(t, root, "caller.go", "package repo\n\nfunc BatchCaller() { BatchChanged() }\n", 0o640)
@@ -130,7 +134,13 @@ func TestWorktreeBatchFacadeFailurePreservesBothFiles(t *testing.T) {
 					}
 					return nil
 				}
-				result := f.facade(t, root, "edit", worktreeBatchArgs(changes, "failure-"+checkout+"-"+failure))
+				id := "failure-" + checkout + "-" + failure
+				args := worktreeBatchArgs(changes, id)
+				if checkout == "worktree" {
+					args["require_complete"] = true // batchWriteOverride only observes the routed writer.
+				}
+				result := f.facade(t, root, "edit", args)
+				requireRoutedBatchJournal(t, id)
 				payload := lifecycleResultPayload(t, result)
 				require.Equal(t, "aborted", payload["status"])
 				if failure == "second_guard" {
@@ -141,14 +151,87 @@ func TestWorktreeBatchFacadeFailurePreservesBothFiles(t *testing.T) {
 					require.Equal(t, "rolled_back", payload["disk_status"])
 				}
 				require.Equal(t, "not_started", payload["graph_status"])
-				for otherRoot, otherName := range map[string]string{f.primary: "Old", f.worktree: "New"} {
-					requireWorktreeBatchFile(t, otherRoot, "edit.go", "package repo\n\nfunc "+otherName+"() {}\n", 0o600)
-					requireWorktreeBatchFile(t, otherRoot, "caller.go", "package repo\n\nfunc Caller"+otherName+"() { "+otherName+"() }\n", 0o640)
-				}
+				requireWorktreeBatchOriginals(t, f)
 			})
 		}
 	}
 	requireWorktreeBatchStillCommits(t, f, "failure-control", f.primary, f.worktree)
+}
+
+func TestWorktreeBatchPhysicalFailurePreservesBothFiles(t *testing.T) {
+	f := newWorktreeBatchFixture(t)
+	t.Cleanup(f.srv.DrainBackground)
+	var attempts, installs, restores int
+	var failSync bool
+	f.srv.batchDurabilityOverride = &batchDurabilityOps{
+		physicalStep: func(step, _ string) {
+			switch step {
+			case "before_replace":
+				attempts++
+			case "replaced":
+				installs++
+			case "restored":
+				restores++
+			}
+		},
+		syncDirectory: func(dir string) error {
+			if failSync && installs == 2 && dir == f.worktree {
+				failSync = false
+				return errors.New("injected physical commit directory sync failure")
+			}
+			return syncBatchDirectory(dir)
+		},
+	}
+	for _, failure := range []string{"second_guard", "commit_sync", "control"} {
+		t.Run(failure, func(t *testing.T) {
+			attempts, installs, restores = 0, 0, 0
+			changes := worktreeBatchChanges("New")
+			if failure == "second_guard" {
+				// Make edit.go second in both the request and the ordered plan.
+				changes[0], changes[1] = changes[1], changes[0]
+				changes[1].(map[string]any)["old_string"] = "guard no longer matches"
+			}
+			failSync = failure == "commit_sync"
+			id := "physical-" + failure
+			result := f.facade(t, f.worktree, "edit", worktreeBatchArgs(changes, id))
+			payload := lifecycleResultPayload(t, result)
+			journal, physical, found, err := readBatchJournal(id)
+			require.NoError(t, err)
+			require.True(t, found)
+			require.NotNil(t, physical)
+			switch failure {
+			case "control":
+				require.Equal(t, "committed", payload["disk_status"])
+				require.Equal(t, 2, attempts)
+				require.Equal(t, 2, installs)
+				require.Zero(t, restores)
+				awaitWorktreeBatch(t, f, f.worktree, f.worktree, result)
+				return
+			case "second_guard":
+				require.Equal(t, "unchanged", payload["disk_status"])
+				require.Contains(t, payload["error"], "old_string not found")
+				require.Len(t, journal.Results, 2)
+				require.Equal(t, "skipped", journal.Results[0].Status)
+				require.Equal(t, "failed", journal.Results[1].Status)
+				require.Equal(t, "repo/edit.go", journal.Results[1].FilePath)
+				require.Zero(t, attempts)
+				require.Zero(t, installs)
+				require.Zero(t, restores)
+			case "commit_sync":
+				require.Contains(t, payload["error"], "injected physical commit directory sync failure")
+				require.Equal(t, "rolled_back", payload["disk_status"])
+				require.Equal(t, 2, installs)
+				require.Equal(t, 2, restores)
+			}
+			require.Equal(t, "aborted", payload["status"])
+			require.Equal(t, "not_started", payload["graph_status"])
+			for _, item := range journal.Results {
+				require.Empty(t, item.ReindexReceipt)
+			}
+			requireNoBatchTickets(t, f)
+			requireWorktreeBatchOriginals(t, f)
+		})
+	}
 }
 
 func TestWorktreeBatchFacadeMoveAndDelete(t *testing.T) {
@@ -165,6 +248,7 @@ func TestWorktreeBatchFacadeMoveAndDelete(t *testing.T) {
 				map[string]any{"op": "move_file", "source": "repo/edit.go", "destination": "repo/moved.go", "expected_sha256": fmt.Sprintf("%x", sha256.Sum256([]byte(source)))},
 				map[string]any{"op": "delete_file", "path": "repo/caller.go", "expected_sha256": fmt.Sprintf("%x", sha256.Sum256([]byte(caller)))},
 			}, "move-and-delete"))
+			requireRoutedBatchJournal(t, "move-and-delete")
 			require.Equal(t, "committed", lifecycleResultPayload(t, result)["status"])
 			requireWorktreeBatchFile(t, root, "moved.go", source, 0o600)
 			for _, file := range []string{"edit.go", "caller.go"} {
@@ -203,6 +287,7 @@ func TestWorktreeBatchFacadeMixedSymbolAndFileEdit(t *testing.T) {
 				"old_source": "func " + name + "() {}", "new_source": "func BatchChanged() {}",
 			}
 			written := f.facade(t, root, "edit", worktreeBatchArgs(changes, "mixed-symbol-file"))
+			requireRoutedBatchJournal(t, "mixed-symbol-file")
 			require.Equal(t, "committed", lifecycleResultPayload(t, written)["status"])
 			requireWorktreeBatchFile(t, root, "edit.go", "package repo\n\nfunc BatchChanged() {}\n", 0o600)
 			requireWorktreeBatchFile(t, root, "caller.go", "package repo\n\nfunc BatchCaller() { BatchChanged() }\n", 0o640)
@@ -236,10 +321,7 @@ func TestWorktreeBatchFacadeDryRunKeepsRouteAndFiles(t *testing.T) {
 			require.NoError(t, err)
 			require.True(t, found)
 			require.Equal(t, before, after, "dry run must retain the published worktree route")
-			for otherRoot, otherName := range map[string]string{f.primary: "Old", f.worktree: "New"} {
-				requireWorktreeBatchFile(t, otherRoot, "edit.go", "package repo\n\nfunc "+otherName+"() {}\n", 0o600)
-				requireWorktreeBatchFile(t, otherRoot, "caller.go", "package repo\n\nfunc Caller"+otherName+"() { "+otherName+"() }\n", 0o640)
-			}
+			requireWorktreeBatchOriginals(t, f)
 		})
 	}
 }

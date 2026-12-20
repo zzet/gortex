@@ -21,8 +21,8 @@ import (
 	"github.com/zzet/gortex/internal/query"
 )
 
-// Keep this and batch_metrics_benchmark_test.go usable as a test-only overlay
-// on main. The physical protocol and its fixtures live in a separate file.
+// The paired controls also run against the recovery-only baseline. The
+// default physical admission benchmark lives in physical_batch_benchmark_test.go.
 type batchBenchShape struct {
 	name              string
 	files, kib, hunks int
@@ -42,6 +42,7 @@ func BenchmarkBatchTransactionCommit(b *testing.B) {
 			b.Run(selection+"/"+shape.name, func(b *testing.B) {
 				runBatchBench(b, func(t *batchBench) {
 					f := newBatchBenchFixture(t, shape, selection == "primary")
+					f.requireRoute = selection == "routed"
 					f.public(t, false, "committed", "committed")
 					f.checkCommit(t, selection == "routed")
 					f.checkFiles(t, shape.files, shape.files)
@@ -132,10 +133,11 @@ type batchBenchFile struct {
 
 type batchBenchFixture struct {
 	*realCheckoutMutationFixture
-	root, id  string
-	files     []batchBenchFile
-	changes   []any
-	openGraph func()
+	root, id     string
+	files        []batchBenchFile
+	changes      []any
+	openGraph    func()
+	requireRoute bool
 }
 
 func newBatchBenchFixture(t *batchBench, shape batchBenchShape, primary bool) *batchBenchFixture {
@@ -204,10 +206,14 @@ func (f *batchBenchFixture) restart(t *batchBench) {
 func (f *batchBenchFixture) request(statusOnly bool) mcplib.CallToolRequest {
 	req := mcplib.CallToolRequest{}
 	req.Params.Name = "edit"
-	req.Params.Arguments = worktreeBatchArgs(f.changes, f.id)
+	args := worktreeBatchArgs(f.changes, f.id)
 	if statusOnly {
-		req.Params.Arguments = map[string]any{"operation": "batch", "options": map[string]any{"transaction_id": f.id, "status_only": true}}
+		delete(args, "changes")
+		args["options"].(map[string]any)["status_only"] = true
+	} else if f.requireRoute {
+		args["require_fresh"] = true
 	}
+	req.Params.Arguments = args
 	return req
 }
 
@@ -237,6 +243,9 @@ func (f *batchBenchFixture) public(t *batchBench, statusOnly bool, status, disk 
 // Stop after production durability operations, not synthetic journal writes.
 // The handler may recover a panic itself, so also check the exact persisted cut.
 func (f *batchBenchFixture) interruptV1(t *batchBench, phase string) {
+	// Only the interrupted original needs a route. Replay follows its journal.
+	f.requireRoute = true
+	defer func() { f.requireRoute = false }()
 	s := f.srv
 	ops := s.batchDurability()
 	var journals int
@@ -279,9 +288,12 @@ func (f *batchBenchFixture) interruptV1(t *batchBench, phase string) {
 }
 
 func (f *batchBenchFixture) manifest(t *batchBench) batchTransactionReceipt {
-	r, found, err := readBatchManifest(f.id)
+	r, physical, found, err := readBatchJournal(f.id)
 	require.NoError(t, err)
 	require.True(t, found)
+	if f.requireRoute || f.root == f.primary {
+		require.Nil(t, physical, "v1 control admitted a physical batch")
+	}
 	require.Len(t, r.Files, len(f.files))
 	require.Equal(t, string(config.EditAckLocal), r.AckMode)
 	return r

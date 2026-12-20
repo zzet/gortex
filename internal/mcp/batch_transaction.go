@@ -191,15 +191,19 @@ func normalizeBatchTransactionID(requested string) (string, error) {
 		}
 		return "batch-" + hex.EncodeToString(nonce[:]), nil
 	}
+	return id, validateBatchTransactionID(id)
+}
+
+func validateBatchTransactionID(id string) error {
 	if len(id) > 200 {
-		return "", fmt.Errorf("transaction_id exceeds 200 characters")
+		return fmt.Errorf("transaction_id exceeds 200 characters")
 	}
 	for _, r := range id {
 		if r < 0x20 || r == 0x7f {
-			return "", fmt.Errorf("transaction_id contains control characters")
+			return fmt.Errorf("transaction_id contains control characters")
 		}
 	}
-	return id, nil
+	return nil
 }
 
 func batchSummary(results []batchEditResult) map[string]int {
@@ -253,6 +257,11 @@ func isBatchLifecycleOp(op string) bool { return op == "move_file" || op == "del
 
 func (s *Server) planBatchTransaction(ctx context.Context, edits []batchEditItem, resolvePaths bool) []plannedBatchEdit {
 	plans := make([]plannedBatchEdit, 0, len(edits))
+	physical := physicalEditRequestView(ctx)
+	resolveText := s.resolveFilePath
+	if physical != nil {
+		resolveText = s.resolvePhysicalBatchPath
+	}
 	for i, edit := range edits {
 		plan := plannedBatchEdit{edit: edit, op: edit.kind(), idx: i, order: 50}
 		switch plan.op {
@@ -265,7 +274,7 @@ func (s *Server) planBatchTransaction(ctx context.Context, edits []batchEditItem
 			case edit.OldString == edit.NewString:
 				plan.err = "old_string and new_string are identical"
 			default:
-				absPath, relPath, err := s.resolveFilePath(ctx, edit.Path)
+				absPath, relPath, err := resolveText(ctx, edit.Path)
 				if err == nil {
 					err = guardGitMetadataMutation(ctx, absPath)
 				}
@@ -394,6 +403,11 @@ func (s *Server) planBatchTransaction(ctx context.Context, edits []batchEditItem
 			}
 		}
 		plans = append(plans, plan)
+	}
+
+	if physical != nil {
+		orderPhysicalBatchPlans(plans)
+		return plans
 	}
 
 	// A lifecycle operation owns the complete path state. Reject overlap with
@@ -1134,13 +1148,23 @@ func (s *Server) locateBatchSymbolsUnderLock(ctx context.Context, plans []planne
 
 func (s *Server) runBatchTransaction(ctx context.Context, edits []batchEditItem, requestedID string) (result batchTransactionReceipt, retErr error) {
 	fingerprint := batchEditFingerprint(edits)
-	transactionID, err := normalizeBatchTransactionID(requestedID)
-	if err != nil {
-		return batchTransactionReceipt{}, err
+	transactionID := requestedID
+	if batchRequestFromContext(ctx) == nil {
+		var err error
+		transactionID, err = normalizeBatchTransactionID(requestedID)
+		if err != nil {
+			return batchTransactionReceipt{}, err
+		}
 	}
 	state, action, err := s.loadOrCreateBatchTransaction(ctx, transactionID, fingerprint)
 	if err != nil {
 		return batchTransactionReceipt{}, err
+	}
+	if action != "execute" {
+		ctx, err = s.resumeBatchContinuation(ctx)
+		if err != nil {
+			return batchTransactionReceipt{}, err
+		}
 	}
 	switch action {
 	case "existing":
@@ -1423,6 +1447,9 @@ func (s *Server) batchTransactionStatus(ctx context.Context, transactionID strin
 	id := strings.TrimSpace(transactionID)
 	if id == "" {
 		return batchTransactionReceipt{}, fmt.Errorf("transaction_id is required for status")
+	}
+	if err := validateBatchTransactionID(id); err != nil {
+		return batchTransactionReceipt{}, err
 	}
 	var receipt batchTransactionReceipt
 	var physical *physicalBatchJournal
@@ -1988,17 +2015,13 @@ func (s *Server) finishBatchTransaction(state *batchTransactionState, receipt ba
 }
 
 func (s *Server) handleAtomicBatchEdit(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-	args := req.GetArguments()
-	if v, present := args["commit_evidence"]; present && v != batchHandoffV1 && v != batchHandoffV2 {
-		return NewStructuredErrorResult(StructuredError{
-			ErrorCode: ErrCodeInvalidArgument, Message: "unsupported commit_evidence version",
-			Data: map[string]any{"field": "commit_evidence", "accepted_values": []string{batchHandoffV1, batchHandoffV2}},
-		}), nil
+	ctx, batch, refusal := s.withBatchRequest(ctx, &req)
+	if refusal != nil {
+		return refusal, nil
 	}
-	transactionID := batchRequestID(args)
-	if batchStatusRequest(args) {
+	if batch.mode == batchStatus {
 		s.noteAcknowledgementParser(ctx, "not_applicable_text_splice")
-		receipt, err := s.batchTransactionStatus(ctx, transactionID)
+		receipt, err := s.batchTransactionStatus(ctx, batch.id)
 		if err != nil {
 			return mcp.NewToolResultError(err.Error()), nil
 		}
@@ -2009,14 +2032,8 @@ func (s *Server) handleAtomicBatchEdit(ctx context.Context, req mcp.CallToolRequ
 		return s.respondJSONOrTOON(ctx, req, response)
 	}
 
-	edits, err := parseBatchEdits(args["edits"])
-	if err != nil {
-		return batchEditInvalidArgumentResult(err), nil
-	}
-	if len(edits) == 0 {
-		return batchEditInvalidArgumentResult(&batchEditDroppedError{total: 0}), nil
-	}
-	if dryRun, _ := args["dry_run"].(bool); dryRun {
+	edits := batch.edits
+	if batch.mode == batchPreview {
 		s.noteAcknowledgementParser(ctx, "not_applicable_text_splice")
 		// Paths are resolved exactly as the commit resolves them, symbol edits
 		// included: without that a symbol edit has no path, and the rules that
@@ -2066,7 +2083,7 @@ func (s *Server) handleAtomicBatchEdit(ctx context.Context, req mcp.CallToolRequ
 	}
 
 	ctx, handoff := requestBatchHandoff(ctx, req)
-	receipt, err := s.runBatchTransaction(ctx, edits, batchExecutionID(ctx, args))
+	receipt, err := s.runBatchTransaction(ctx, edits, batch.id)
 	if err != nil {
 		return mcp.NewToolResultError(err.Error()), nil
 	}

@@ -54,8 +54,7 @@ func TestPhysicalBatchStagingProcessExit(t *testing.T) {
 		if at == "restore_partial" || at == "restore_zeroed" {
 			at = "restore_reserved"
 		}
-		ctx, _ := physicalBatchSelection(t, f)
-		ctx, cancel := context.WithCancel(ctx)
+		ctx, cancel := context.WithCancel(t.Context())
 		defer cancel()
 		f.srv.batchDurabilityOverride = &batchDurabilityOps{physicalStep: func(step, _ string) {
 			if step == at {
@@ -68,7 +67,7 @@ func TestPhysicalBatchStagingProcessExit(t *testing.T) {
 		if rollback {
 			replayPhysicalChanges(t, f, changes, "v2")
 		} else {
-			runPhysicalChanges(t, f, ctx, changes)
+			callCancellableBatch(t, f, ctx, changes)
 		}
 		t.Fatalf("did not reach %s", at)
 	}
@@ -212,7 +211,7 @@ func TestPhysicalBatchLeaseLossCleansOwnedStages(t *testing.T) {
 				interruptPhysicalBatch(t, f, changes, at, 1)
 				advance()
 			default:
-				ctx, _ := physicalBatchSelection(t, f)
+				f.srv.ToolCallTimeout = -1
 				f.srv.batchDurabilityOverride = &batchDurabilityOps{physicalStep: func(step, _ string) {
 					if at == "terminal" && step == "terminal" {
 						panic(step)
@@ -227,11 +226,12 @@ func TestPhysicalBatchLeaseLossCleansOwnedStages(t *testing.T) {
 						advance()
 					}
 				}}
+				result := f.facade(t, f.worktree, "edit", worktreeBatchArgs(changes, physicalTestID))
 				if at == "terminal" {
-					require.PanicsWithValue(t, "terminal", func() { runPhysicalChanges(t, f, ctx, changes) })
+					require.True(t, result.IsError)
+					require.Contains(t, viewResultText(t, result), "terminal")
 				} else {
-					result := runPhysicalChanges(t, f, ctx, changes)
-					require.Equal(t, "recovery_conflict", result.Status)
+					require.Equal(t, "recovery_conflict", lifecycleResultPayload(t, result)["status"])
 					requireNoPhysicalStages(t, f.worktree)
 				}
 			}
