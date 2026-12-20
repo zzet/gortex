@@ -7,6 +7,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/zzet/gortex/internal/config"
+	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
 )
 
@@ -62,6 +63,10 @@ func TestStartupOrphanWaiterReplaysConfiguredSeedAfterRestart(t *testing.T) {
 	require.NoError(t, f.cm.Global().AddRepo(entry))
 	require.NoError(t, f.cm.Global().Save())
 	require.NoError(t, f.store.SetFileMtime("waiter", "old.go", 7))
+	const oldID = "waiter/old.go::Old"
+	require.NoError(t, f.store.AddBatchChecked([]*graph.Node{{
+		ID: oldID, Kind: graph.KindFunction, Name: "Old", RepoPrefix: entry.Name, FilePath: "waiter/old.go",
+	}}, nil))
 	require.NoError(t, f.store.ClaimStartupOrphan(ctx, "waiter"))
 	f.restart()
 	require.NoError(t, f.lc.Seed(ctx))
@@ -72,6 +77,7 @@ func TestStartupOrphanWaiterReplaysConfiguredSeedAfterRestart(t *testing.T) {
 	release, err := f.lc.PrepareStartupOrphanWaiter(ctx, entry)
 	require.ErrorIs(t, err, ErrStartupOrphanPending)
 	require.Nil(t, release)
+	require.NotNil(t, f.store.GetNode(oldID), "restart must retain the old rows until cleanup")
 	require.ErrorIs(t, f.store.PurgeRepoContext(ctx, "WAITER"), store_sqlite.ErrStartupOrphanDeferred)
 	require.ErrorIs(t, f.store.RekeyRepoPrefix("waiter", "other"), store_sqlite.ErrStartupOrphanDeferred)
 
@@ -88,7 +94,7 @@ func TestStartupOrphanWaiterReplaysConfiguredSeedAfterRestart(t *testing.T) {
 		require.NoError(t, err)
 	}()
 	f.assertIndexedRegistration(entry.Name, root, TrackSourceConfig)
-	require.Nil(t, f.store.GetNode("waiter/old.go::Old"))
+	require.Nil(t, f.store.GetNode(oldID))
 	require.NotNil(t, f.store.GetNode("waiter/waiter.go::A"), "the fresh index remains after the old cleanup joined")
 	release, err = f.lc.PrepareStartupOrphanWaiter(ctx, entry)
 	require.NoError(t, err)
