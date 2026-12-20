@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 )
 
 // This file adds the repo-scoped store hygiene the base eviction path lacks.
@@ -83,20 +84,39 @@ func (s *Store) PurgeRepo(prefix string) error {
 
 // PurgeRepoContext preserves the maintenance producer lifetime through writer
 // admission, SQL work and commit. Rollback joins before the writer is released.
-func (s *Store) PurgeRepoContext(ctx context.Context, prefix string) (err error) {
+func (s *Store) PurgeRepoContext(ctx context.Context, prefix string) error {
+	return s.purgeRepoContext(ctx, prefix, false)
+}
+
+// PurgeStartupOrphanContext completes only a small, time-bounded residue.
+// Larger work stays orphaned rather than taking an unrestricted writer turn.
+func (s *Store) PurgeStartupOrphanContext(ctx context.Context, prefix string) error {
+	budget, cancel := context.WithTimeout(ctx, time.Second)
+	defer cancel()
+	err := s.purgeRepoContext(budget, prefix, true)
+	if err != nil && ctx.Err() == nil && budget.Err() != nil {
+		return fmt.Errorf("%w: final sweep exceeded its time budget", ErrStartupOrphanDeferred)
+	}
+	return err
+}
+
+func (s *Store) purgeRepoContext(ctx context.Context, prefix string, startup bool) (err error) {
 	if prefix == "" {
 		return fmt.Errorf("store_sqlite: PurgeRepo refuses empty repo prefix (would delete shared global externals / solo-repo data)")
 	}
 	// The sweep is generation-unscoped; invalidate the base so every view's
 	// analysis and process-local mutation witness observes the removal.
 	if s.viewGen != baseViewGeneration {
-		return s.atBase().PurgeRepoContext(ctx, prefix)
+		return s.atBase().purgeRepoContext(ctx, prefix, startup)
 	}
 
 	if err := s.writeMu.LockContext(ctx); err != nil {
 		return err
 	}
 	defer s.writeMu.Unlock()
+	if startup && s.bulkWindowOpen.Load() {
+		return fmt.Errorf("%w: bulk window active", ErrStartupOrphanDeferred)
+	}
 
 	owner, err := s.beginOwnedWrite(ctx)
 	if err != nil {
@@ -106,6 +126,19 @@ func (s *Store) PurgeRepoContext(ctx context.Context, prefix string) (err error)
 	tx := owner.tx
 	if err := rejectBareOwnerPrefixRemoval(ctx, tx, prefix); err != nil {
 		return err
+	}
+
+	if startup {
+		hasIndexes, err := hasBasePurgeEdgeIndexesTx(ctx, tx)
+		if err != nil {
+			return err
+		}
+		if !hasIndexes {
+			return fmt.Errorf("%w: edge indexes unavailable", ErrStartupOrphanDeferred)
+		}
+		if err := checkStartupOrphanResidue(ctx, tx, prefix); err != nil {
+			return err
+		}
 	}
 
 	// Collect this repo's node IDs first for edge deletion. Vectors are removed

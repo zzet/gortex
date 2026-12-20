@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"slices"
 	"strings"
 
@@ -9,6 +10,7 @@ import (
 
 	"github.com/zzet/gortex/internal/config"
 	"github.com/zzet/gortex/internal/daemon"
+	"github.com/zzet/gortex/internal/graph/store_sqlite"
 	"github.com/zzet/gortex/internal/reach"
 )
 
@@ -16,7 +18,7 @@ func (state *daemonState) purgeStartupOrphans(ctx context.Context, logger *zap.L
 	store, ok := state.graph.(interface {
 		OrphanRepoPrefixesContext(context.Context, []string) []string
 		DrainStartupOrphanBaseRowsContext(context.Context, string, func(string, int)) error
-		PurgeRepoContext(context.Context, string) error
+		PurgeStartupOrphanContext(context.Context, string) error
 	})
 	if !ok {
 		return
@@ -62,10 +64,15 @@ func (state *daemonState) purgeStartupOrphans(ctx context.Context, logger *zap.L
 			})
 			if err == nil {
 				publish("finalizing")
-				err = store.PurgeRepoContext(ctx, prefix)
+				err = store.PurgeStartupOrphanContext(ctx, prefix)
 				if err == nil {
 					reach.InvalidateIndex()
 				}
+			}
+			if errors.Is(err, store_sqlite.ErrStartupOrphanDeferred) {
+				publish("deferred")
+				finish(zap.String("outcome", "deferred"), zap.Error(err))
+				return nil
 			}
 			if err != nil {
 				publish("incomplete")

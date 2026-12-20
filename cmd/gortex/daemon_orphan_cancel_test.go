@@ -44,6 +44,11 @@ func (p *admittedOrphanPurge) PurgeRepoContext(ctx context.Context, prefix strin
 	return p.Store.PurgeRepo(prefix)
 }
 
+func (p *admittedOrphanPurge) PurgeStartupOrphanContext(ctx context.Context, prefix string) error {
+	p.admit()
+	return p.Store.PurgeStartupOrphanContext(ctx, prefix)
+}
+
 func TestWarmupOrphanPurgeRetainsCancellationAtAdmission(t *testing.T) {
 	root := t.TempDir()
 	store, err := store_sqlite.Open(filepath.Join(root, "tiny.sqlite"))
@@ -235,4 +240,91 @@ func TestWarmupOrphanPurgePreservesRetrackedPrefix(t *testing.T) {
 	require.Equal(t, "completed", purge.Phase)
 	require.Nil(t, f.g.GetNode(oldID))
 	require.NotNil(t, f.g.GetNode(newID), "generic purge erased the newly tracked row")
+}
+
+type deferredStartupOrphanStore struct {
+	*store_sqlite.Store
+	finalized bool
+}
+
+func (s *deferredStartupOrphanStore) DrainStartupOrphanBaseRowsContext(context.Context, string, func(string, int)) error {
+	return store_sqlite.ErrStartupOrphanDeferred
+}
+
+func (s *deferredStartupOrphanStore) PurgeStartupOrphanContext(ctx context.Context, prefix string) error {
+	s.finalized = true
+	return s.Store.PurgeStartupOrphanContext(ctx, prefix)
+}
+
+func TestStartupOrphanDeferralSkipsFinalSweep(t *testing.T) {
+	f := newWarmupWALRetryFixture(t)
+	const oldID = "gone/main.go::Old"
+	f.g.AddNode(&graph.Node{ID: oldID, Kind: graph.KindFunction, RepoPrefix: "gone", FilePath: "gone/main.go"})
+	store := &deferredStartupOrphanStore{Store: f.g}
+	f.state.graph = store
+	f.state.purgeStartupOrphans(t.Context(), zap.NewNop(), nil, nil, nil)
+	require.False(t, store.finalized)
+	require.NotNil(t, f.g.GetNode(oldID))
+	status := f.state.orphanPurge.Load()
+	require.NotNil(t, status)
+	require.Equal(t, "deferred", status.Phase)
+	require.Zero(t, status.NodesRemoved)
+}
+
+func TestStartupOrphanCancellationKeepsCommittedProgress(t *testing.T) {
+	f := newWarmupWALRetryFixture(t, "survivor")
+	const prefix = "gone"
+	nodes := make([]*graph.Node, 1801)
+	for i := range nodes {
+		name := fmt.Sprintf("Old%04d", i)
+		nodes[i] = &graph.Node{
+			ID: "gone/main.go::" + name, Name: name, Kind: graph.KindFunction,
+			FilePath: "gone/main.go", RepoPrefix: prefix,
+		}
+	}
+	f.g.AddBatch(nodes, nil)
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	task := newDaemonWarmup(ctx)
+	entered, release := make(chan struct{}), make(chan struct{})
+	unblock := sync.OnceFunc(func() { close(release) })
+	pause := sync.OnceFunc(func() {
+		close(entered)
+		<-release
+	})
+	restore := store_sqlite.SetBaseDrainChunkHookForTest(func(repo, phase string, _ int) {
+		if repo == prefix && phase == "unreferenced_nodes" {
+			pause()
+		}
+	})
+	t.Cleanup(restore)
+	t.Cleanup(func() {
+		cancel()
+		unblock()
+		task.wait()
+	})
+	require.True(t, task.start(func(ctx context.Context) {
+		f.state.purgeStartupOrphans(ctx, zap.NewNop(), nil, nil, nil)
+	}))
+	select {
+	case <-entered:
+	case <-ctx.Done():
+		t.Fatal("startup orphan worker never committed its first node chunk")
+	}
+	progress := f.state.orphanPurge.Load()
+	require.NotNil(t, progress)
+	require.Equal(t, "unreferenced_nodes", progress.Phase)
+	require.Positive(t, progress.NodesRemoved)
+	remaining := len(f.g.GetRepoNodes(prefix))
+	require.Positive(t, remaining)
+	require.Equal(t, len(nodes), progress.NodesRemoved+remaining)
+	task.cancel()
+	unblock()
+	task.wait()
+
+	terminal := f.state.orphanPurge.Load()
+	require.NotNil(t, terminal)
+	require.Equal(t, "incomplete", terminal.Phase)
+	require.Equal(t, progress.NodesRemoved, terminal.NodesRemoved)
+	require.Len(t, f.g.GetRepoNodes(prefix), remaining)
+	require.Equal(t, []string{prefix}, f.g.OrphanRepoPrefixes([]string{"survivor"}))
 }
