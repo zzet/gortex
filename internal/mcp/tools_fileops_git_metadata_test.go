@@ -641,6 +641,10 @@ func TestAgentWritesRefuseLanguageServerBuildConfig(t *testing.T) {
 		"rs/rust-toolchain", "rs/rust-analyzer.toml", "examples/rs/.cargo/config.toml",
 		// Installed dependency trees language servers load as code.
 		"node_modules/typescript/lib/tsserver.js", "web/node_modules/x/index.js",
+		".yarn/sdks/typescript/lib/tsserver.js", "pkg/.yarn/sdks/typescript/package.json",
+		".pnpm/sdks/typescript/lib/tsserver.js", "infra/.pnpm/sdks/typescript/lib",
+		".vscode/pnpify/typescript/lib/tsserver.js", "examples/.vscode/pnpify/typescript/lib",
+		".pnp.cjs", "pkg/.pnp.loader.mjs",
 		".ruby-lsp/Gemfile", "infra/.terraform/providers/x",
 		// Skills and commands other agents load, like .claude/skills.
 		".agents/skills/x/SKILL.md", "pkg/.agents/skills/y/SKILL.md", ".github/skills/x/SKILL.md",
@@ -702,6 +706,8 @@ func TestAgentWritesRefuseLanguageServerBuildConfig(t *testing.T) {
 		"Package.swift", "tools/gen/Package.swift", "rs/Cargo.toml", "rs/build.rs", "Gemfile",
 		"docs/rust-toolchain.md", "docs/build-notes.md", ".github/workflows/ci.yml", "src/node_modules.go",
 		"pyproject.toml", "requirements.txt", "src/venv_utils.py", "docs/pth.md", "docs/pyvenv.cfg.md",
+		".yarn/patches/react.patch", ".pnpm/patched/package.json", ".vscode/pnpify-notes.md",
+		".pnp.cjs.map", "docs/.pnp.loader.mjs.md",
 	} {
 		refused, txt := write(path)
 		require.False(t, refused, "%s must stay writable: %s", path, txt)

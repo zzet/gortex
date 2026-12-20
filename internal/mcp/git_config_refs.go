@@ -306,6 +306,14 @@ var languageServerBuildConfig = [][]string{
 	// workspace TypeScript server and its plugins, ruby-lsp's composed
 	// bundle, and the Terraform provider binaries terraform-ls starts.
 	{"node_modules", "**"},
+	// typescript-language-server also resolves tsserver from Yarn PnP's
+	// SDK directories and VS Code's PnPify copy before falling back to the
+	// server installation. .pnp.cjs and its loader are Yarn's runtime hooks.
+	{".yarn", "sdks", "**"},
+	{".pnpm", "sdks", "**"},
+	{".vscode", "pnpify", "**"},
+	{".pnp.cjs"},
+	{".pnp.loader.mjs"},
 	{".ruby-lsp", "**"},
 	{".terraform", "**"},
 }
