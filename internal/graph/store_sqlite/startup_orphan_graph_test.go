@@ -176,3 +176,46 @@ func TestStartupOrphanIncidentPlanUsesEndpointSeeks(t *testing.T) {
 		require.True(t, targetSeek, "missing exact-prefix covering seek")
 	}
 }
+
+func TestStartupOrphanGraphFrontierSurvivesSparseHigherGenerationDeferral(t *testing.T) {
+	store := openPurgeStore(t)
+	ctx := t.Context()
+	const prefix = "gone"
+	_, err := store.writerDB.ExecContext(ctx, `INSERT INTO nodes (id, view_gen, kind, name, file_path, repo_prefix)
+		VALUES ('gone/a', 4096, 'function', 'A', 'gone/a.go', 'gone')`)
+	require.NoError(t, err)
+	_, err = store.writerDB.ExecContext(ctx, `WITH RECURSIVE seq(i) AS (
+		SELECT 1 UNION ALL SELECT i+1 FROM seq WHERE i < 2048
+	) INSERT INTO edges (from_id, to_id, kind, view_gen)
+	SELECT 'live/a', 'live/b', 'calls', i FROM seq`)
+	require.NoError(t, err)
+	_, err = store.writerDB.ExecContext(ctx, `INSERT INTO edges (from_id, to_id, kind, view_gen)
+		VALUES ('live/a', 'gone/a', 'calls', 4096)`)
+	require.NoError(t, err)
+	require.NoError(t, store.ClaimStartupOrphan(ctx, prefix))
+	resume := &StartupOrphanResume{}
+	for i := 1; i <= 3; i++ {
+		_, n, done, err := store.advanceStartupOrphanGraphBatch(ctx, prefix, resume)
+		require.NoError(t, err)
+		require.Zero(t, n)
+		require.False(t, done)
+		require.EqualValues(t, i, resume.graphGeneration.Int64)
+	}
+	store.bulkWindowOpen.Store(true)
+	_, _, _, err = store.advanceStartupOrphanGraphBatch(ctx, prefix, resume)
+	store.bulkWindowOpen.Store(false)
+	require.ErrorIs(t, err, ErrStartupOrphanDeferred)
+	require.EqualValues(t, 3, resume.graphGeneration.Int64)
+	// A foreground graph commit invalidates the empty earlier-generation
+	// observations. A new incident edge in generation one must survive until
+	// the next census sees it, even though the cursor had passed that view.
+	_, err = store.writerDB.ExecContext(ctx, `INSERT INTO edges (from_id, to_id, kind, view_gen)
+		VALUES ('live/a', 'gone/a', 'calls', 1)`)
+	require.NoError(t, err)
+	store.edgeMutationRevision.Add(1)
+	require.NoError(t, store.ResumeStartupOrphan(ctx, prefix, resume, nil))
+	var count int
+	require.NoError(t, store.db.QueryRow("SELECT COUNT(*) FROM edges").Scan(&count))
+	require.Equal(t, 2048, count)
+	require.False(t, store.StartupOrphanPending(prefix))
+}
