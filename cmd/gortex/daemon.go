@@ -637,9 +637,8 @@ func runDaemonStart(cmd *cobra.Command, _ []string) error {
 	// TCP address using the in-process streamable.Transport;
 	// per-request session state is replayed out of an in-memory
 	// store so multiple workers / reverse-proxies could later share
-	// it. The auth token is mandatory for non-localhost binds —
-	// exposing an unauthenticated MCP server on an external
-	// interface is a footgun, not a feature.
+	// it. Protected routes always require a token. A loopback listener
+	// without a token can still serve the liveness probe.
 	if httpAddr != "" {
 		token := daemonHTTPAuthToken
 		if token == "" {
