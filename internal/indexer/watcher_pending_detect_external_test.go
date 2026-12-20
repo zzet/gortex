@@ -159,7 +159,7 @@ func runRegisteredCanonicalDetect(t *testing.T, blockAdmission, recoverPublicati
 		response, err := json.Marshal(server.MCPServer().HandleMessage(ctx, request))
 		require.NoError(t, err)
 		var wire struct {
-			Error json.RawMessage
+			Error  json.RawMessage
 			Result struct {
 				IsError bool `json:"isError"`
 				Content []struct {
@@ -234,7 +234,9 @@ func runRegisteredCanonicalDetect(t *testing.T, blockAdmission, recoverPublicati
 		require.Contains(t, payload["changed_files"], "main.go")
 		require.NotEqual(t, "pending", payload["graph_freshness"])
 		require.NotEqual(t, "failed", payload["graph_freshness"])
-		require.Eventually(t, func() bool { return !watcher.TierState(path).RelationsAt.IsZero() || watcher.TierState(path).Generation == 0 },
+		require.Eventually(t, func() bool {
+			return !watcher.TierState(path).RelationsAt.IsZero() || watcher.TierState(path).Generation == 0
+		},
 			2*time.Second, 5*time.Millisecond, "the native retry must publish relation freshness")
 		require.NotNil(t, store.GetNode("main.go::StormUpdated"), "the ordinary storm retry must index the actual native edit")
 		t.Logf("native storm generation=%d tracked-path failures=%d, registered detect refused while pending and succeeded after ordinary retry",
