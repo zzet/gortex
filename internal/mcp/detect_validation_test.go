@@ -247,3 +247,72 @@ func TestDetectCancelAfterMembershipsDropsFinishedResult(t *testing.T) {
 	t.Logf("handler exit %v after the post-membership cancel; goroutines %d -> %d; abandoned delta %d",
 		elapsed, goroutines, after, AbandonedToolCalls()-abandoned)
 }
+
+// cancelAtMembershipEntryStore cancels at entry to the active membership read,
+// before any batch can return. This exercises the handler's read-error path.
+type cancelAtMembershipEntryStore struct {
+	*diffMembershipStore
+	atEntry func(context.Context)
+}
+
+func (s *cancelAtMembershipEntryStore) AnalysisMembershipsContext(ctx context.Context, generationID int64, ids []string) ([]graph.AnalysisMembership, error) {
+	s.atEntry(ctx)
+	return s.diffMembershipStore.AnalysisMembershipsContext(ctx, generationID, ids)
+}
+
+// Keep this serial because the fixture changes directory and the abandonment
+// counter is process global. The clock starts at cancellation in the phase.
+func TestDetectActivePhaseCancellationLatency(t *testing.T) {
+	for _, phase := range []string{"lowering", "membership"} {
+		t.Run(phase, func(t *testing.T) {
+			server, store := detectCancellationServer(t)
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			var canceledAt time.Time
+			cancelPhase := func() {
+				require.NoError(t, ctx.Err(), "the request must still be live when the phase is entered")
+				canceledAt = time.Now()
+				cancel()
+			}
+			var lowering *cancelOnFileLookupStore
+			var memberships *diffMembershipStore
+			switch phase {
+			case "lowering":
+				lowering = &cancelOnFileLookupStore{Store: store, cancel: cancelPhase}
+				server.graph = lowering
+			case "membership":
+				memberships = &diffMembershipStore{Store: store, t: t}
+				server.graph = &cancelAtMembershipEntryStore{
+					diffMembershipStore: memberships,
+					atEntry: func(phaseCtx context.Context) {
+						require.NoError(t, phaseCtx.Err(), "membership read must start live")
+						cancelPhase()
+						require.ErrorIs(t, phaseCtx.Err(), context.Canceled)
+					},
+				}
+			}
+			server.engine = query.NewEngine(server.graph)
+
+			goroutines, abandoned := runtime.NumGoroutine(), AbandonedToolCalls()
+			result, err := server.handleDetectChanges(ctx, detectCompareRequest())
+			exitedAt := time.Now()
+
+			require.False(t, canceledAt.IsZero(), "the phase never triggered cancellation")
+			elapsed := exitedAt.Sub(canceledAt)
+			require.NoError(t, err)
+			require.True(t, result.IsError, "canceled %s answered: %s", phase, toolText(result))
+			require.Contains(t, toolText(result), context.Canceled.Error())
+			if lowering != nil {
+				require.Equal(t, int32(1), lowering.lookups.Load())
+			} else {
+				require.Equal(t, 1, memberships.calls, "cancellation must prevent another membership batch")
+			}
+			require.Less(t, elapsed, time.Second)
+			require.Equal(t, abandoned, AbandonedToolCalls())
+			after := awaitGoroutines(goroutines+3, 2*time.Second)
+			require.LessOrEqual(t, after, goroutines+3, "detect left goroutines behind")
+			t.Logf("%s cancellation-to-handler-exit %v; goroutines %d -> %d; abandoned delta %d",
+				phase, elapsed, goroutines, after, AbandonedToolCalls()-abandoned)
+		})
+	}
+}
