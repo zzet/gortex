@@ -139,18 +139,22 @@ func TestChangeFileDetectWorktreeDeadline(t *testing.T) {
 	checkoutMutationGit(t, root, "commit", "-qm", "base")
 	edit := writeUnindexed(t, root, "edit.go", "package repo\n\nfunc New() { println(1) }\n")
 	writeUnindexed(t, root, "noise.go", "package repo\n\nfunc Noise() {}\n")
-	call := func(file string, budget time.Duration) *mcp.CallToolResult {
+	callWithOutput := func(file string, budget time.Duration, output map[string]any) *mcp.CallToolResult {
 		t.Helper()
 		args := worktreeViewArgs()
 		args["operation"] = "detect"
 		args["target"] = map[string]any{"file": file}
 		args["options"] = map[string]any{"repo": "repo", "answer_deadline": time.Now().Add(budget).Format(time.RFC3339Nano)}
-		args["output"] = map[string]any{"format": "json"}
+		args["output"] = output
 		res, err := stack.callWithView(t, stack.repoRoot, "change", args, func(ctx context.Context) (*mcp.CallToolResult, error) {
 			return stack.srv.handleFacade(ctx, "change", makeReq("change", args))
 		})
 		require.NoError(t, err)
 		return res
+	}
+	call := func(file string, budget time.Duration) *mcp.CallToolResult {
+		t.Helper()
+		return callWithOutput(file, budget, map[string]any{"format": "json"})
 	}
 	for _, path := range []string{"repo/edit.go", "edit.go", edit} {
 		res := call(path, 10*time.Second)
@@ -162,6 +166,40 @@ func TestChangeFileDetectWorktreeDeadline(t *testing.T) {
 	}
 	require.True(t, call("other/other.go", time.Second).IsError)
 	require.True(t, call(filepath.Join(stack.repoRoot, "edit.go"), time.Second).IsError)
+	t.Run("caller-deadline-before-scoped-answer", func(t *testing.T) {
+		args := worktreeViewArgs()
+		args["operation"] = "detect"
+		args["target"] = map[string]any{"file": "repo/edit.go"}
+		args["options"] = map[string]any{"repo": "repo"}
+		args["output"] = map[string]any{"format": "json"}
+		res, err := stack.callWithView(t, stack.repoRoot, "change", args, func(ctx context.Context) (*mcp.CallToolResult, error) {
+			control := checkoutControlFromContext(ctx)
+			if control == nil || !control.CheckoutScoped {
+				return nil, fmt.Errorf("detect request did not enter the checkout control path")
+			}
+			answer := time.Now().Add(10 * time.Second)
+			req := makeReq("detect_changes", map[string]any{
+				"repo": "repo", "path": "repo/edit.go", "answer_deadline": answer.Format(time.RFC3339Nano),
+			})
+			target, err := stack.srv.resolveDetectTarget(ctx, req)
+			if err != nil {
+				return nil, err
+			}
+			if target.file != "edit.go" || target.root != root {
+				return nil, fmt.Errorf("detect target = %q in %q, want edit.go in %q", target.file, target.root, root)
+			}
+			ctx, cancel := context.WithDeadline(ctx, answer)
+			cancel()
+			_, answered := stack.srv.detectChangesByDeadline(ctx, req, target)
+			if answered {
+				return nil, fmt.Errorf("the answer timer must defer to the caller's deadline")
+			}
+			return stack.srv.handleDetectChanges(ctx, req)
+		})
+		require.NoError(t, err)
+		require.True(t, res.IsError)
+		require.Contains(t, toolResultText(res), context.Canceled.Error())
+	})
 	require.NoError(t, stack.store.Catalog().DeleteCheckoutRoute(t.Context(), viewTestWorktree))
 	p := decodeFileOpsResult(t, call("repo/edit.go", 10*time.Second))
 	require.Equal(t, []any{"edit.go"}, p["changed_files"])
@@ -173,6 +211,16 @@ func TestChangeFileDetectWorktreeDeadline(t *testing.T) {
 	require.Equal(t, "edit.go", p["target_file"])
 	require.Equal(t, root, p["repo_root"])
 	require.Empty(t, p["changed_files"])
+	t.Run("compact-scoped-fallback", func(t *testing.T) {
+		res := callWithOutput("repo/edit.go", 200*time.Millisecond, map[string]any{"compact": true})
+		require.False(t, res.IsError, toolResultText(res))
+		text := toolResultText(res)
+		require.Contains(t, text, "detect_v1\t")
+		require.Contains(t, text, "repo\t\"repo\"\n")
+		require.Contains(t, text, "target_file\t\"edit.go\"\n")
+		require.Contains(t, text, "complete\tfalse\n")
+		require.Contains(t, text, "graph_status\t\"pending\"\n")
+	})
 }
 
 func TestChangeFileGuardsAndTestsUseFileDefinitions(t *testing.T) {

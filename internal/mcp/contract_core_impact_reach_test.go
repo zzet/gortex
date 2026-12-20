@@ -115,6 +115,8 @@ func TestImpactThroughContractCoreReaderReachesEveryDepth(t *testing.T) {
 	}
 	unwrapped := analyze(t, false)
 	wrapped := analyze(t, true)
+	require.Equal(t, analysis.ReachModeIndex, unwrapped.ReachMode)
+	require.Equal(t, analysis.ReachModeLiveWalk, wrapped.ReachMode)
 
 	got := impactReachIDs(wrapped)
 	require.Equal(t, []string{impactReachDepth1}, got[1])
@@ -177,6 +179,7 @@ func TestImpactThroughContractCoreOverlayReaderWalksLive(t *testing.T) {
 	require.False(t, status.Incomplete())
 
 	result := analysis.AnalyzeImpactContext(ctx, reader, []string{impactReachSeed}, nil, nil)
+	require.Equal(t, analysis.ReachModeLiveWalk, result.ReachMode)
 	require.ElementsMatch(t, []string{impactReachDepth1, fresh}, impactReachIDs(result)[1])
 	require.Len(t, store.AllNodes(), 2, "the overlay request must not mutate the base store")
 }
