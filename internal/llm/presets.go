@@ -222,6 +222,19 @@ var gatewayPresets = map[string]CustomProvider{
 		SchemaMode:    "json_schema",
 		PromptProfile: "frontier",
 	},
+	// Scrokroad (https://scrokroad.com/docs/quickstart) serves open-weight
+	// models, including uncensored variants, over the OpenAI Chat
+	// Completions API; model ids are bare (list: GET /v1/models, needs a key).
+	// The default model reasons unless told otherwise and accepts "none",
+	// which leaves the 192-token expand budget for the JSON.
+	"scrokroad": {
+		BaseURL:         "https://api.scrokroad.com/v1",
+		Model:           "deepseek-v4.1-flash-uncensored",
+		APIKeyEnv:       "SCROKROAD_API_KEY",
+		SchemaMode:      "prompt",
+		PromptProfile:   "frontier",
+		ReasoningEffort: "none",
+	},
 	// Standard Compute (https://docs.standardcompute.com) is an
 	// OpenAI-compatible gateway; model ids carry a vendor prefix (list:
 	// GET /v1/models). US endpoint: https://us.stdcmpt.com/v1.
