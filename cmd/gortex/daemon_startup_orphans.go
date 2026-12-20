@@ -86,6 +86,7 @@ func (state *daemonState) purgeStartupOrphans(ctx context.Context, logger *zap.L
 				state.orphanPurge.Store(&snapshot)
 				progress[prefix] = row
 			}
+			purged := false
 			err := state.multiIndexer.PurgeUnownedStartupPrefix(ctx, prefix, configured, func() error {
 				if err := work.ClaimStartupOrphan(ctx, prefix); err != nil {
 					return err
@@ -114,9 +115,7 @@ func (state *daemonState) purgeStartupOrphans(ctx context.Context, logger *zap.L
 					finish(zap.String("outcome", "incomplete"), zap.Error(err))
 					return err
 				}
-				delete(resumes, prefix)
-				reach.InvalidateIndex()
-				publish("completed")
+				purged = true
 				finish(zap.String("outcome", "purged"))
 				return nil
 			})
@@ -129,6 +128,11 @@ func (state *daemonState) purgeStartupOrphans(ctx context.Context, logger *zap.L
 				if ctx.Err() == nil {
 					logger.Warn("daemon: purging orphaned repo prefix failed", zap.String("prefix", prefix), zap.Error(err))
 				}
+			case purged:
+				// The output receipt has also settled successfully.
+				delete(resumes, prefix)
+				reach.InvalidateIndex()
+				publish("completed")
 			case work.StartupOrphanPending(prefix):
 				// We never entered the callback: preserve the old fence rather
 				// than discarding it in the presence of a conflicting owner.

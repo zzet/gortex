@@ -135,6 +135,14 @@ func (mi *MultiIndexer) PurgeUnownedStartupPrefix(ctx context.Context, prefix st
 		if ctx.Err() != nil || configured() {
 			return ctx.Err()
 		}
-		return purge()
+		// The prefix is unowned and the lane and cleanup reservation are
+		// still held. Name its exact legacy output without inventing a root
+		// or source witness. The store claims the prefix before payload writes.
+		target := legacyOutputTargetFor(outputStoreIdentity(mi.graph), prefix, "", "")
+		receipt, err := mi.outputGenerationAuthority().Begin(ctx, OutputEntryStartupOrphanPurge, target)
+		if err != nil {
+			return err
+		}
+		return runUnderOutputReceipt(receipt, purge)
 	})
 }
