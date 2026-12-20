@@ -71,7 +71,13 @@ func (s *DirtySampler) captureHeadEvidence() headEvidence {
 // CaptureHeadEvidence checks this resolved pair, not a long-lived sampler's
 // cached choice of Git directories.
 func (m FamilyMarker) CaptureHeadEvidence() HeadEvidence {
-	return HeadEvidence{e: captureHeadEvidenceIn(m.GitDir, m.CommonDir)}
+	e := captureHeadEvidenceIn(m.GitDir, m.CommonDir)
+	// A batch lease must not trust a stamp on an intermediate symbolic ref:
+	// the file it points to could change without disturbing any saved stamp.
+	if e.ok && len(e.paths) == 3 && e.present[2] && !isOID(readWorktreeMarker(e.paths[2])) {
+		return HeadEvidence{}
+	}
+	return HeadEvidence{e: e}
 }
 
 func captureHeadEvidenceIn(gitDir, commonDir string) headEvidence {

@@ -84,4 +84,18 @@ func windowsIdentityPath(path string) string {
 	return `\\?\` + path
 }
 
-func openIdentityFile(path string) (*os.File, error) { return os.Open(path) }
+// Git replaces packed-refs by rename. Allow delete sharing for the full
+// lifetime of the scan, then let the caller check the name against the handle.
+func openIdentityFile(path string) (*os.File, error) {
+	name, err := windows.UTF16PtrFromString(windowsIdentityPath(path))
+	if err != nil {
+		return nil, err
+	}
+	h, err := windows.CreateFile(name, windows.GENERIC_READ,
+		windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE,
+		nil, windows.OPEN_EXISTING, windows.FILE_FLAG_OPEN_REPARSE_POINT, 0)
+	if err != nil {
+		return nil, &os.PathError{Op: "open", Path: path, Err: err}
+	}
+	return os.NewFile(uintptr(h), path), nil
+}

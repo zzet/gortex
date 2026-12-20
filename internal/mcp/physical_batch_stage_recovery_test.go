@@ -51,6 +51,9 @@ func TestPhysicalBatchStagingProcessExit(t *testing.T) {
 			interruptPhysicalBatch(t, f, changes, "replaced", 1)
 			f = restartPhysicalBatch(t, f)
 		}
+		if at == "restore_partial" || at == "restore_zeroed" {
+			at = "restore_reserved"
+		}
 		ctx, _ := physicalBatchSelection(t, f)
 		ctx, cancel := context.WithCancel(ctx)
 		defer cancel()
@@ -69,7 +72,7 @@ func TestPhysicalBatchStagingProcessExit(t *testing.T) {
 		}
 		t.Fatalf("did not reach %s", at)
 	}
-	for _, at := range []string{"reserved", "staged", "after_prepare", "restore_reserved", "restore_staged", "terminal"} {
+	for _, at := range []string{"reserved", "staged", "after_prepare", "restore_reserved", "restore_partial", "restore_zeroed", "restore_staged", "terminal"} {
 		t.Run(at, func(t *testing.T) {
 			root := t.TempDir()
 			t.Setenv(batchTransactionDirEnv, filepath.Join(root, "journal"))
@@ -85,6 +88,19 @@ func TestPhysicalBatchStagingProcessExit(t *testing.T) {
 			r, found, err := readBatchManifest(physicalTestID)
 			require.NoError(t, err)
 			require.True(t, found)
+			var abandoned []string
+			var payload []byte
+			if at == "restore_partial" || at == "restore_zeroed" {
+				_, p, _, err := readBatchJournal(physicalTestID)
+				require.NoError(t, err)
+				require.Len(t, p.Reservations, 1)
+				abandoned = []string{p.Reservations[0].Name}
+				payload = []byte("package repo\n")
+				if at == "restore_zeroed" {
+					payload = make([]byte, len("package repo\n\nfunc CallerNew() { New() }\n"))
+				}
+				require.NoError(t, os.WriteFile(filepath.Join(r.CheckoutRoot, abandoned[0]), payload, 0o640))
+			}
 			left := physicalStageNames(t, r.CheckoutRoot)
 			require.NotEmpty(t, left, "crash must actually leave stage entries to recover")
 			f := openRealCheckoutMutationFixture(t, filepath.Dir(r.CheckoutRoot), nil, nil)
@@ -98,7 +114,13 @@ func TestPhysicalBatchStagingProcessExit(t *testing.T) {
 			for range 2 {
 				result := replayPhysicalChanges(t, f, changes, "v2")
 				require.Equal(t, want, result["disk_status"], "%+v", result)
-				requireNoPhysicalStages(t, f.worktree)
+				require.ElementsMatch(t, abandoned, physicalStageNames(t, f.worktree))
+			}
+			if len(abandoned) != 0 {
+				// A torn write is indistinguishable from an external in-place edit.
+				got, err := os.ReadFile(filepath.Join(f.worktree, abandoned[0]))
+				require.NoError(t, err)
+				require.Equal(t, payload, got)
 			}
 			requireWorktreeBatchFile(t, f.worktree, "edit.go", primitiveWorktreeSource, 0o600)
 			requireWorktreeBatchFile(t, f.worktree, "caller.go", "package repo\n\nfunc CallerNew() { New() }\n", 0o640)
@@ -174,4 +196,67 @@ func TestPhysicalBatchCleanupPreservesForeignStages(t *testing.T) {
 	require.Equal(t, "conflict", res["disk_status"])
 	require.ElementsMatch(t, []string{unrelated, foreign}, physicalStageNames(t, f.worktree))
 	require.FileExists(t, filepath.Join(batchTransactionDir(physicalTestID), "before-0000.bin"))
+}
+
+func TestPhysicalBatchLeaseLossCleansOwnedStages(t *testing.T) {
+	for _, at := range []string{"prepared", "authorized", "replaced", "admin_marker", "terminal"} {
+		t.Run(at, func(t *testing.T) {
+			f := newWorktreeBatchFixture(t)
+			defer freezePhysicalBatchRoute(t, f, "withdrawn")()
+			changes := worktreeBatchChanges("New")
+			advance := func() {
+				checkoutMutationGit(t, f.worktree, "commit", "--allow-empty", "-m", "move HEAD")
+			}
+			switch at {
+			case "prepared", "authorized":
+				interruptPhysicalBatch(t, f, changes, at, 1)
+				advance()
+			default:
+				ctx, _ := physicalBatchSelection(t, f)
+				f.srv.batchDurabilityOverride = &batchDurabilityOps{physicalStep: func(step, _ string) {
+					if at == "terminal" && step == "terminal" {
+						panic(step)
+					}
+					if at == "admin_marker" && step == "authorized" {
+						path := filepath.Join(f.worktree, ".git")
+						data, err := os.ReadFile(path)
+						require.NoError(t, err)
+						require.NoError(t, agents.AtomicWriteFile(path, data, 0o600))
+					}
+					if at == "replaced" && step == "replaced" || at == "terminal" && step == "authorized" {
+						advance()
+					}
+				}}
+				if at == "terminal" {
+					require.PanicsWithValue(t, "terminal", func() { runPhysicalChanges(t, f, ctx, changes) })
+				} else {
+					result := runPhysicalChanges(t, f, ctx, changes)
+					require.Equal(t, "recovery_conflict", result.Status)
+					requireNoPhysicalStages(t, f.worktree)
+				}
+			}
+			fresh := restartPhysicalBatch(t, f)
+			if at == "prepared" || at == "authorized" || at == "terminal" {
+				worktreeBatchStatus(t, fresh, f.worktree, f.worktree, physicalTestID)
+				require.NotEmpty(t, physicalStageNames(t, f.worktree), "status must leave cleanup to replay")
+			}
+			result := replayPhysicalChanges(t, fresh, changes, "v2")
+			backup := filepath.Join(batchTransactionDir(physicalTestID), "before-0000.bin")
+			if at == "prepared" {
+				require.Equal(t, "aborted", result["status"])
+				require.Equal(t, "unchanged", result["disk_status"])
+				require.NoFileExists(t, backup)
+			} else {
+				require.Equal(t, "recovery_conflict", result["status"], "%+v", result)
+				require.FileExists(t, backup)
+			}
+			requireNoPhysicalStages(t, f.worktree)
+			caller := "package repo\n\nfunc CallerNew() { New() }\n"
+			if at == "replaced" {
+				caller = "package repo\n\nfunc BatchCaller() { BatchChanged() }\n"
+			}
+			requireWorktreeBatchFile(t, f.worktree, "caller.go", caller, 0o640)
+			requireWorktreeBatchFile(t, f.worktree, "edit.go", primitiveWorktreeSource, 0o600)
+		})
+	}
 }

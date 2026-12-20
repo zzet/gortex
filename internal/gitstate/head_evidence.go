@@ -150,15 +150,15 @@ func headFilesMatch(gitDir, commonDir, headRef, commit string, pinned bool) bool
 	return ok && again == needPacked
 }
 
-// Limit the scan to the size we opened, not the size of an ordinary marker.
-// Git rewrites packed-refs by rename; an unchanged open file alone isn't proof
-// that its name still refers to the bytes we read.
+// Read-side route observations keep the small-marker budget. Only a pinned
+// batch fence can stream a larger file. Git rewrites packed-refs by rename,
+// so also verify that the name still refers to the bytes we read.
 func packedHeadOID(path, ref string, oidSize int, pinned bool) (string, bool) {
 	named, err := os.Lstat(path)
 	if errors.Is(err, fs.ErrNotExist) {
 		return "", true
 	}
-	if err != nil || !named.Mode().IsRegular() {
+	if err != nil || !named.Mode().IsRegular() || !pinned && named.Size() > maxWorktreeMarkerBytes {
 		return "", false
 	}
 	file, err := openIdentityFile(path)

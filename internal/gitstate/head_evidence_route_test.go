@@ -55,11 +55,40 @@ func TestConfirmsPinnedHeadPackedRefs(t *testing.T) {
 			}
 			if tc.want {
 				s := &DirtySampler{root: root, last: DirtySnapshot{HeadRef: ref, HeadCommit: commit, Fingerprint: "published"}}
-				if s.ObservedRouteBehind("published") {
-					t.Fatal("unchanged route considered stale with large packed-refs")
+				// A loose ref or detached HEAD doesn't need the oversized file.
+				wantBehind := !tc.detached && tc.loose == ""
+				if got := s.ObservedRouteBehind("published"); got != wantBehind {
+					t.Fatalf("ObservedRouteBehind = %v, want %v", got, wantBehind)
 				}
 			}
 		})
+	}
+}
+
+func TestPackedRefsAllowRenameDuringRead(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "packed-refs")
+	writeIn(t, dir, "packed-refs", "# old\n")
+	file, err := openIdentityFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer file.Close()
+	if err := os.Rename(path, path+".old"); err != nil {
+		t.Fatalf("open packed-refs reader blocked rename: %v", err)
+	}
+}
+
+func TestPhysicalBatchHeadEvidenceRejectsNestedSymref(t *testing.T) {
+	dir := t.TempDir()
+	marker := FamilyMarker{GitDir: dir, CommonDir: dir}
+	writeIn(t, dir, "HEAD", "ref: refs/heads/alias\n")
+	writeIn(t, dir, "refs/heads/alias", "ref: refs/heads/topic\n")
+	writeIn(t, dir, "refs/heads/topic", strings.Repeat("a", 40)+"\n")
+	evidence := marker.CaptureHeadEvidence()
+	writeIn(t, dir, "refs/heads/topic", strings.Repeat("b", 40)+"\n")
+	if evidence.Unchanged() {
+		t.Fatal("an intermediate symbolic ref masked a HEAD change")
 	}
 }
 

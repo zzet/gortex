@@ -78,12 +78,10 @@ func (s *Server) stagePhysicalFiles(ctx context.Context, r batchTransactionRecei
 	return s.syncBatchDirectories(batchFileDirectories(files)...)
 }
 
-// Cleanup is independent of the target's current contents. Never use a
-// directory sweep or unlink a basename solely because it was in the journal.
+// A lost checkout lease forbids target writes, not disposal of our own stages.
+// Require the target lock and check confinement against the journaled root
+// even on replay without a live mutation. The unlink re-proves ownership.
 func (s *Server) removePhysicalStages(ctx context.Context, r batchTransactionReceipt, p *physicalBatchJournal, reservationsOnly bool) error {
-	if err := p.validateLease(ctx); err != nil {
-		return err
-	}
 	var errs []error
 	for i, f := range r.Files {
 		e := p.Entries[i]
@@ -95,7 +93,7 @@ func (s *Server) removePhysicalStages(ctx context.Context, r batchTransactionRec
 				return fmt.Errorf("stage cleanup requires the lock for %s", f.RelativePath)
 			}
 			path := filepath.Join(filepath.Dir(f.Path), stage.Name)
-			if err := guardCheckoutMutationPath(ctx, path); err != nil {
+			if err := guardCheckoutMutationRootPath(p.Proof.Root, path); err != nil {
 				return err
 			}
 			if err := guardGitMetadataMutation(ctx, path); err != nil {
@@ -112,6 +110,12 @@ func (s *Server) removePhysicalStages(ctx context.Context, r batchTransactionRec
 				hash = f.BeforeSHA256
 			}
 			if err := remove(p.Reservations[i], hash, true); err != nil {
+				// A torn restore fill and a user's in-place edit look alike.
+				// Leave either untouched; rollback will reserve fresh names and
+				// recheck the installed prefix and backups before any rename.
+				if reservationsOnly && errors.Is(err, errUnverifiedReservationBytes) {
+					continue
+				}
 				errs = append(errs, err)
 			}
 		}
@@ -143,7 +147,7 @@ func (s *Server) finishPhysicalBatch(ctx context.Context, state *batchTransactio
 
 // Called only by identical replay under recoveryMu, never by status. A
 // terminal manifest might have survived a failed sync or a crash before
-// cleanup. Preserve the verdict even if we cannot reacquire its checkout.
+// cleanup. Reacquire only the path locks, never checkout write authority.
 func (s *Server) resumePhysicalCleanup(ctx context.Context, state *batchTransactionState, r batchTransactionReceipt) {
 	if state.stagesCleaned.Load() || len(r.Files) == 0 {
 		return
@@ -151,11 +155,6 @@ func (s *Server) resumePhysicalCleanup(ctx context.Context, state *batchTransact
 	if batchReceiptCleanupSafe(r) {
 		_ = s.cleanupBatchBackups(r)
 	}
-	ctx, release, err := s.acquireBatchRecovery(ctx, r, state.physical)
-	if err != nil {
-		return
-	}
-	defer release()
 	ctx, unlock, err := lockPhysicalBatch(ctx, r.Files)
 	if err != nil {
 		return

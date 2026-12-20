@@ -71,12 +71,19 @@ func (s *Server) recoverPhysicalBatch(ctx context.Context, state *batchTransacti
 	default:
 	}
 	r.Recovered = true
-	ctx, release, err := s.acquireBatchRecovery(ctx, r, p)
-	if err != nil {
-		s.physicalRecoveryError(ctx, state, r, err)
-		return
+	// Only target writes require the checkout lease. Keep lease-before-lock
+	// ordering, but take the locks even on conflict for terminal cleanup.
+	var leaseErr error
+	if p.Phase != physicalPrepared {
+		var release func()
+		ctx, release, leaseErr = s.acquireBatchRecovery(ctx, r, p)
+		if leaseErr == nil {
+			defer release()
+		} else if !errors.Is(leaseErr, indexer.ErrPhysicalBatchConflict) {
+			state.physicalRetry(leaseErr)
+			return
+		}
 	}
-	defer release()
 	ctx, unlock, err := lockPhysicalBatch(ctx, r.Files)
 	if err != nil {
 		s.physicalRecoveryError(ctx, state, r, err)
@@ -84,13 +91,12 @@ func (s *Server) recoverPhysicalBatch(ctx context.Context, state *batchTransacti
 	}
 	defer unlock()
 	if p.Phase == physicalPrepared {
-		// No rename was authorized. Target drift here is a user's edit,
-		// not an ambiguous partial commit. Verify the lease, not old bytes.
-		if err := p.validateLease(ctx); err != nil {
-			s.physicalRecoveryError(ctx, state, r, err)
-			return
-		}
+		// Even if HEAD moved, this journal never authorized a rename.
 		s.abortPhysicalBatch(ctx, state, r, "unchanged", "recovered before write authorization")
+		return
+	}
+	if leaseErr != nil {
+		s.physicalRecoveryError(ctx, state, r, leaseErr)
 		return
 	}
 	prefix, err := s.physicalPrefix(ctx, p, r.Files)

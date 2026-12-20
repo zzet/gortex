@@ -349,6 +349,8 @@ func cleanupPhysicalBatchReservation(path, parentID string, stage physicalBatchS
 	return removePhysicalBatchStage(path, parentID, stage, hash, mode, true)
 }
 
+var errUnverifiedReservationBytes = errors.New("unverified batch reservation contents")
+
 func removePhysicalBatchStage(path, parentID string, stage physicalBatchStage, hash string, mode os.FileMode, allowEmpty bool) error {
 	dir, err := openPhysicalBatchStage(path, parentID, stage)
 	if err != nil {
@@ -361,6 +363,9 @@ func removePhysicalBatchStage(path, parentID string, stage physicalBatchStage, h
 			return err
 		}
 		if !s.matches(stage.Identity, hash, mode, allowEmpty) {
+			if allowEmpty && s.id == stage.Identity && s.info.Mode().Perm() == mode {
+				return fmt.Errorf("%w: %s", errUnverifiedReservationBytes, stage.Name)
+			}
 			return fmt.Errorf("batch stage identity, contents or permissions changed: %s", stage.Name)
 		}
 		return dir.checkParent(parentID)
