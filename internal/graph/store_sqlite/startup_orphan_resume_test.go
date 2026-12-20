@@ -173,7 +173,9 @@ func TestStartupOrphanReopensAfterCommittedGraphAndFTSProgress(t *testing.T) {
 
 func TestStartupOrphanWaitsForWALHeadroomOutsideWriter(t *testing.T) {
 	t.Setenv("GORTEX_SQLITE_WAL_RECLAIM_MB", "0")
+	t.Setenv("GORTEX_SQLITE_WAL_AUTOCHECKPOINT_PAGES", "0")
 	store := openPurgeStore(t)
+	store.stopCheckpointLoop()
 	ctx := t.Context()
 	const prefix = "gone"
 	store.AddNode(&graph.Node{ID: "gone/a", Kind: graph.KindFunction, Name: "A", FilePath: "gone/a.go", RepoPrefix: prefix})
