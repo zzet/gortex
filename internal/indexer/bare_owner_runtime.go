@@ -342,7 +342,7 @@ func (mi *MultiIndexer) fenceBareOwnerLane(f *bareOwnerFence, keys []string) (*r
 	defer mi.repositoryMutationMu.Unlock()
 	lane.mu.Lock()
 	defer lane.mu.Unlock()
-	if mi.lifecycleClosed || mi.repositoryMutations[prefix] != lane || lane.closed || lane.bareOwner != nil || lane.cleanupReservation != nil || lane.untrackAdmission != nil {
+	if mi.lifecycleClosed || mi.startupOrphanOwnsPrefixLocked(prefix) || mi.repositoryMutations[prefix] != lane || lane.closed || lane.bareOwner != nil || lane.cleanupReservation != nil || lane.untrackAdmission != nil {
 		return nil, nil, graphview.ErrRepositoryOwnerConflict
 	}
 	gate, err := mi.outputGenerationAuthority().fenceBareOwnerWriters(keys)

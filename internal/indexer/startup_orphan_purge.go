@@ -14,6 +14,58 @@ func (mi *MultiIndexer) startupOrphanPending(prefix string) bool {
 	return ok && store.StartupOrphanPending(prefix)
 }
 
+// ErrStartupOrphanAdmissionBusy is temporary equivalent-prefix topology work.
+var ErrStartupOrphanAdmissionBusy = errors.New("indexer: startup orphan admission busy")
+
+type startupPrefixAdmission struct {
+	cleanup bool
+	users   int
+}
+
+// startupPrefixAdmissionLocked shares only admission identity. SQL and the
+// existing repository mutation coordinators retain their exact stored keys.
+func (mi *MultiIndexer) startupPrefixAdmissionLocked(prefix string) (string, *startupPrefixAdmission) {
+	for name, admission := range mi.startupPrefixAdmissions {
+		if strings.EqualFold(name, prefix) {
+			return name, admission
+		}
+	}
+	return prefix, nil
+}
+
+func (mi *MultiIndexer) reserveStartupPrefix(prefix string, cleanup bool) (func(), error) {
+	mi.repositoryMutationMu.Lock()
+	defer mi.repositoryMutationMu.Unlock()
+	key, admission := mi.startupPrefixAdmissionLocked(prefix)
+	if admission != nil && (admission.cleanup || cleanup) {
+		if cleanup {
+			return nil, ErrStartupOrphanAdmissionBusy
+		}
+		return nil, ErrStartupOrphanPending
+	}
+	if admission == nil {
+		if mi.startupPrefixAdmissions == nil {
+			mi.startupPrefixAdmissions = make(map[string]*startupPrefixAdmission)
+		}
+		admission = &startupPrefixAdmission{cleanup: cleanup}
+		mi.startupPrefixAdmissions[key] = admission
+	}
+	admission.users++
+	return func() {
+		mi.repositoryMutationMu.Lock()
+		defer mi.repositoryMutationMu.Unlock()
+		admission.users--
+		if admission.users == 0 {
+			delete(mi.startupPrefixAdmissions, key)
+		}
+	}, nil
+}
+
+func (mi *MultiIndexer) startupOrphanOwnsPrefixLocked(prefix string) bool {
+	_, admission := mi.startupPrefixAdmissionLocked(prefix)
+	return (admission != nil && admission.cleanup) || mi.startupOrphanPending(prefix)
+}
+
 // PurgeUnownedStartupPrefix reserves the same mutation lane used by track and
 // reconcile. Discovery is advisory: current config and owners are rechecked
 // after lane acquisition. The reservation spans every chunk and the final cut.
@@ -23,26 +75,47 @@ func (mi *MultiIndexer) PurgeUnownedStartupPrefix(ctx context.Context, prefix st
 	}
 	lane := mi.repositoryMutationCoordinator(prefix)
 	return lane.runExclusive(ctx, func() error {
+		release, err := mi.reserveStartupPrefix(prefix, true)
+		if err != nil {
+			return err
+		}
+		defer release()
 		mi.mu.RLock()
 		mi.repositoryMutationMu.Lock()
 		lane.mu.Lock()
 		unowned := mi.repositoryMutations[prefix] == lane && !lane.closed &&
 			lane.bareOwner == nil && lane.cleanupReservation == nil && lane.untrackAdmission == nil
-		folded := strings.ToLower(prefix)
+		lane.mu.Unlock()
 		for name := range mi.repos {
-			if strings.ToLower(name) == folded {
+			if strings.EqualFold(name, prefix) {
 				unowned = false
 				break
 			}
 		}
 		for name := range mi.pendingRepositoryUntracks {
-			if strings.ToLower(name) == folded {
+			if strings.EqualFold(name, prefix) {
 				unowned = false
 				break
 			}
 		}
-		var reservation *byte
 		if unowned {
+			for name, alternate := range mi.repositoryMutations {
+				if alternate == lane || !strings.EqualFold(name, prefix) {
+					continue
+				}
+				alternate.mu.Lock()
+				protected := alternate.closed || alternate.bareOwner != nil ||
+					alternate.cleanupReservation != nil || alternate.untrackAdmission != nil
+				alternate.mu.Unlock()
+				if protected {
+					unowned = false
+					break
+				}
+			}
+		}
+		var reservation *byte
+		lane.mu.Lock()
+		if unowned && !lane.closed && lane.bareOwner == nil && lane.cleanupReservation == nil && lane.untrackAdmission == nil {
 			reservation = new(byte)
 			lane.cleanupReservation = reservation
 		}

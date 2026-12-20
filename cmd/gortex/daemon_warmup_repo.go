@@ -29,6 +29,14 @@ type warmupRepoAccounting struct {
 
 func (a warmupRepoAccounting) load(ctx context.Context, state *daemonState, entry config.RepoEntry, priorMtimes map[string]int64, deferrable bool, logger *zap.Logger) (string, error) {
 	pathFn := "track"
+	release, seedErr := state.lifecycle.PrepareStartupOrphanWaiter(ctx, entry)
+	if seedErr != nil {
+		return pathFn, seedErr
+	}
+	if release != nil {
+		defer release()
+		priorMtimes = nil // The pre-cleanup corpus cannot authorize reconcile.
+	}
 	var res *indexer.IndexResult
 	var err error
 	if priorMtimes != nil {
@@ -162,6 +170,10 @@ var warmupLoadRepo = func(ctx context.Context, a warmupRepoAccounting, state *da
 // has on-disk rows in the old shape that an incremental reconcile cannot fix,
 // so prior mtimes are dropped and every file re-indexes into the new schema.
 func warmupPriorMtimes(state *daemonState, entry config.RepoEntry, logger *zap.Logger) map[string]int64 {
+	if store, ok := state.graph.(interface{ StartupOrphanPending(string) bool }); ok &&
+		store.StartupOrphanPending(indexer.EffectiveRepoPrefix(state.configManager, entry)) {
+		return nil
+	}
 	priorMtimes := priorMtimesFromStore(state.graph, state.configManager, entry, logger)
 	if len(priorMtimes) == 0 {
 		priorMtimes = nil

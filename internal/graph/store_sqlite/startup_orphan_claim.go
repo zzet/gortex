@@ -35,6 +35,9 @@ func (s *Store) ClaimStartupOrphan(ctx context.Context, prefix string) (err erro
 	if _, ok := s.repoWorkGet(prefix, graph.RepoWorkStartupOrphan); ok {
 		return nil
 	}
+	if s.StartupOrphanPending(prefix) {
+		return fmt.Errorf("%w: equivalent prefix already claimed", ErrStartupOrphanDeferred)
+	}
 	owner, err := s.beginOwnedWrite(ctx)
 	if err != nil {
 		return err

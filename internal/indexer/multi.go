@@ -173,8 +173,9 @@ type MultiIndexer struct {
 	// repositoryMutations owns one stable mutation lane per repository prefix.
 	// The slot survives Indexer replacement so an explicit re-index cannot race
 	// an old watcher instance on a second lane.
-	repositoryMutationMu sync.Mutex
-	repositoryMutations  map[string]*repositoryMutationCoordinator
+	repositoryMutationMu    sync.Mutex
+	repositoryMutations     map[string]*repositoryMutationCoordinator
+	startupPrefixAdmissions map[string]*startupPrefixAdmission // guarded by repositoryMutationMu
 	// Set only by the explicit daemon-managed watcher constructor, for this
 	// MultiIndexer's lifetime. Default/custom watcher callers do not opt in.
 	configManagedExcludes atomic.Bool

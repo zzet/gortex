@@ -183,6 +183,11 @@ func (mi *MultiIndexer) coordinateRepositoryTopologyMutation(
 	fn func() error,
 ) error {
 	admitted := func() error {
+		release, err := mi.reserveStartupPrefix(idx.RepoPrefix(), false)
+		if err != nil {
+			return err
+		}
+		defer release()
 		if mi.startupOrphanPending(idx.RepoPrefix()) {
 			return ErrStartupOrphanPending
 		}

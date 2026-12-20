@@ -48,9 +48,14 @@ func (s *Store) AdvanceStartupOrphan(ctx context.Context, prefix string, committ
 	return s.PurgeStartupOrphanContext(ctx, prefix)
 }
 
-func (s *Store) advanceStartupOrphanSidecar(ctx context.Context, prefix, table string) (n int, err error) {
-	ctx, cancel := context.WithTimeout(ctx, time.Second)
+func (s *Store) advanceStartupOrphanSidecar(parent context.Context, prefix, table string) (n int, err error) {
+	ctx, cancel := context.WithTimeout(parent, time.Second)
 	defer cancel()
+	defer func() {
+		if errors.Is(err, context.DeadlineExceeded) && parent.Err() == nil && errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			err = fmt.Errorf("%w: sidecar step exceeded its time budget: %w", ErrStartupOrphanDeferred, err)
+		}
+	}()
 	s.yieldToEditWriters(ctx)
 	if err := s.writeMu.LockContext(ctx); err != nil {
 		return 0, err
