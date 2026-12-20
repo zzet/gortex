@@ -110,10 +110,11 @@ func isTransientUnavailableLoad(rec indexer.RepoLoad, err error) bool {
 	if rec.State == indexer.RepoLoadMissing {
 		return true
 	}
-	if errors.Is(err, store_sqlite.ErrWarmupWALPressure) {
+	if errors.Is(err, store_sqlite.ErrWarmupWALPressure) || errors.Is(err, indexer.ErrStartupOrphanPending) {
 		return true
 	}
-	return strings.Contains(rec.Reason, store_sqlite.ErrWarmupWALPressure.Error())
+	return strings.Contains(rec.Reason, store_sqlite.ErrWarmupWALPressure.Error()) ||
+		strings.Contains(rec.Reason, indexer.ErrStartupOrphanPending.Error())
 }
 
 // hasUnavailableRepoLoads reports whether a still-configured repository outside

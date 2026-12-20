@@ -2,8 +2,17 @@ package indexer
 
 import (
 	"context"
+	"errors"
 	"strings"
 )
+
+// ErrStartupOrphanPending tells registration to retry after old rows retire.
+var ErrStartupOrphanPending = errors.New("indexer: startup orphan cleanup pending")
+
+func (mi *MultiIndexer) startupOrphanPending(prefix string) bool {
+	store, ok := mi.graph.(interface{ StartupOrphanPending(string) bool })
+	return ok && store.StartupOrphanPending(prefix)
+}
 
 // PurgeUnownedStartupPrefix reserves the same mutation lane used by track and
 // reconcile. Discovery is advisory: current config and owners are rechecked

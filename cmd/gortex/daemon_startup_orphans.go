@@ -5,11 +5,13 @@ import (
 	"errors"
 	"slices"
 	"strings"
+	"time"
 
 	"go.uber.org/zap"
 
 	"github.com/zzet/gortex/internal/config"
 	"github.com/zzet/gortex/internal/daemon"
+	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
 	"github.com/zzet/gortex/internal/reach"
 )
@@ -34,58 +36,117 @@ func (state *daemonState) purgeStartupOrphans(ctx context.Context, logger *zap.L
 		}
 		return prefixes
 	}
-	for _, prefix := range store.OrphanRepoPrefixesContext(ctx, known()) {
-		if ctx.Err() != nil {
-			return
+	work, ok := state.graph.(interface {
+		AllRepoWork() []graph.RepoWork
+		StartupOrphanPending(string) bool
+		ClaimStartupOrphan(context.Context, string) error
+		AdvanceStartupOrphan(context.Context, string, func(string, int)) error
+	})
+	if !ok {
+		return
+	}
+	prefixes := store.OrphanRepoPrefixesContext(ctx, known())
+	for _, row := range work.AllRepoWork() {
+		if row.Kind == graph.RepoWorkStartupOrphan {
+			prefixes = append(prefixes, row.RepoPrefix)
 		}
-		folded := strings.ToLower(prefix)
-		configured := func() bool {
-			return slices.ContainsFunc(known(), func(name string) bool {
-				return strings.ToLower(name) == folded
-			})
-		}
-		err := state.multiIndexer.PurgeUnownedStartupPrefix(ctx, prefix, configured, func() error {
-			row := daemon.OrphanPurgeStatus{Prefix: prefix}
+	}
+	slices.Sort(prefixes)
+	prefixes = slices.Compact(prefixes)
+	progress := make(map[string]daemon.OrphanPurgeStatus)
+	backoff := 100 * time.Millisecond
+	for len(prefixes) > 0 && ctx.Err() == nil {
+		retry := make([]string, 0, len(prefixes))
+		for _, prefix := range prefixes {
+			if ctx.Err() != nil {
+				return
+			}
+			folded := strings.ToLower(prefix)
+			configured := func() bool {
+				if protected[prefix] || held[prefix] {
+					return true
+				}
+				// A later configuration is a waiter's intent once the durable
+				// claim exists. A live owner is still excluded by the lane guard.
+				return !work.StartupOrphanPending(prefix) && slices.ContainsFunc(known(), func(name string) bool {
+					return strings.ToLower(name) == folded
+				})
+			}
+			row := progress[prefix]
+			row.Prefix = prefix
 			publish := func(phase string) {
 				row.Phase = phase
 				snapshot := row
 				state.orphanPurge.Store(&snapshot)
+				progress[prefix] = row
 			}
-			publish("draining")
-			finish := startWarmupStep(logger, "orphan_prefix_purge", zap.String("repo", prefix))
-			err := store.DrainStartupOrphanBaseRowsContext(ctx, prefix, func(phase string, count int) {
-				if phase == "outgoing_edges" {
-					row.EdgesRemoved += count
-				} else {
-					row.NodesRemoved += count
+			err := state.multiIndexer.PurgeUnownedStartupPrefix(ctx, prefix, configured, func() error {
+				if err := work.ClaimStartupOrphan(ctx, prefix); err != nil {
+					return err
+				}
+				publish("draining")
+				finish := startWarmupStep(logger, "orphan_prefix_purge", zap.String("repo", prefix))
+				committed := func(phase string, count int) {
+					switch phase {
+					case "outgoing_edges":
+						row.EdgesRemoved += count
+					case "unreferenced_nodes":
+						row.NodesRemoved += count
+					case "sidecars":
+						row.SidecarsRemoved += count
+					}
+					reach.InvalidateIndex()
+					publish(phase)
+				}
+				err := store.DrainStartupOrphanBaseRowsContext(ctx, prefix, committed)
+				if err == nil {
+					publish("finalizing")
+					err = store.PurgeStartupOrphanContext(ctx, prefix)
+					if errors.Is(err, store_sqlite.ErrStartupOrphanResidueLarge) {
+						err = work.AdvanceStartupOrphan(ctx, prefix, committed)
+					}
+				}
+				if err != nil {
+					finish(zap.String("outcome", "incomplete"), zap.Error(err))
+					return err
 				}
 				reach.InvalidateIndex()
-				publish(phase)
-			})
-			if err == nil {
-				publish("finalizing")
-				err = store.PurgeStartupOrphanContext(ctx, prefix)
-				if err == nil {
-					reach.InvalidateIndex()
-				}
-			}
-			if errors.Is(err, store_sqlite.ErrStartupOrphanDeferred) {
-				publish("deferred")
-				finish(zap.String("outcome", "deferred"), zap.Error(err))
+				publish("completed")
+				finish(zap.String("outcome", "purged"))
 				return nil
-			}
-			if err != nil {
+			})
+			switch {
+			case errors.Is(err, store_sqlite.ErrStartupOrphanResidueLarge):
+				// Remaining graph or FTS work needs its own bounded walker.
+				publish("deferred")
+				logger.Warn("daemon: startup orphan has oversized residual work", zap.String("prefix", prefix), zap.Error(err))
+			case errors.Is(err, store_sqlite.ErrStartupOrphanDeferred):
+				publish("deferred")
+				retry = append(retry, prefix)
+			case err != nil:
 				publish("incomplete")
-				finish(zap.String("outcome", "error"), zap.Error(err))
-				return err
+				if ctx.Err() == nil {
+					logger.Warn("daemon: purging orphaned repo prefix failed", zap.String("prefix", prefix), zap.Error(err))
+				}
+			case work.StartupOrphanPending(prefix):
+				// We never entered the callback: preserve the old fence rather
+				// than discarding it in the presence of a conflicting owner.
+				publish("incomplete")
 			}
-			publish("completed")
-			finish(zap.String("outcome", "purged"))
-			logger.Info("daemon: purged orphaned repo prefix (no tracked repo in config keys under it)", zap.String("prefix", prefix))
-			return nil
-		})
-		if err != nil && ctx.Err() == nil {
-			logger.Warn("daemon: purging orphaned repo prefix failed", zap.String("prefix", prefix), zap.Error(err))
 		}
+		prefixes = retry
+		if len(prefixes) == 0 {
+			return
+		}
+		// PurgeUnownedStartupPrefix returned, releasing both batch and prefix
+		// gates. The durable claim alone remains in force during backoff.
+		timer := time.NewTimer(backoff)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return
+		case <-timer.C:
+		}
+		backoff = min(backoff*2, 2*time.Second)
 	}
 }

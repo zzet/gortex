@@ -401,10 +401,11 @@ const (
 // OrphanPurgeStatus reports the current or most recent generic startup purge.
 // Row counters cover committed bounded chunks, excluding the final sweep.
 type OrphanPurgeStatus struct {
-	Prefix       string `json:"prefix"`
-	Phase        string `json:"phase"`
-	EdgesRemoved int    `json:"edges_removed"`
-	NodesRemoved int    `json:"nodes_removed"`
+	Prefix          string `json:"prefix"`
+	Phase           string `json:"phase"`
+	EdgesRemoved    int    `json:"edges_removed"`
+	NodesRemoved    int    `json:"nodes_removed"`
+	SidecarsRemoved int    `json:"sidecars_removed"`
 }
 
 // StatusResponse is the payload returned under Result on a successful

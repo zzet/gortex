@@ -4734,8 +4734,8 @@ func (l *CheckoutLifecycle) Seed(ctx context.Context) error {
 			if prefix == "" || pending[prefix] {
 				continue
 			}
-			if l.RepositoryAdmissionClosed(prefix) {
-				continue // Durable cleanup owns this stale configuration entry.
+			if l.RepositoryAdmissionClosed(prefix) || l.mi.startupOrphanPending(prefix) {
+				continue // Durable cleanup owns this startup prefix.
 			}
 			if err := l.repairLegacyConfiguredBinding(ctx, entry); err != nil {
 				seedErr := fmt.Errorf("repair configured owner %s: %w", abs, err)

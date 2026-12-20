@@ -182,6 +182,12 @@ func (mi *MultiIndexer) coordinateRepositoryTopologyMutation(
 	idx *Indexer,
 	fn func() error,
 ) error {
+	admitted := func() error {
+		if mi.startupOrphanPending(idx.RepoPrefix()) {
+			return ErrStartupOrphanPending
+		}
+		return fn()
+	}
 	if batch := activeRepositoryTopologyBatch(ctx, mi); batch != nil {
 		// The lane-only arm is the second door into the same generation-zero
 		// payload. It names its output generation through the same authority,
@@ -189,10 +195,10 @@ func (mi *MultiIndexer) coordinateRepositoryTopologyMutation(
 		return idx.repositoryMutations().runExclusiveLaneOnlyFor(ctx, OutputEntryRepositoryTopology, func() error {
 			batch.writers.RLock()
 			defer batch.writers.RUnlock()
-			return idx.withOutputGeneration(ctx, OutputEntryRepositoryTopology, fn)
+			return idx.withOutputGeneration(ctx, OutputEntryRepositoryTopology, admitted)
 		})
 	}
-	return idx.coordinateRepositoryMutation(ctx, OutputEntryRepositoryTopology, fn)
+	return idx.coordinateRepositoryMutation(ctx, OutputEntryRepositoryTopology, admitted)
 }
 
 func (mi *MultiIndexer) beginRepositoryTopologyMutation(ctx context.Context) func(changed bool) {
