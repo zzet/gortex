@@ -129,6 +129,12 @@ type Options struct {
 	Concurrency int
 }
 
+// LineSpan is the inclusive, one-based source span of a capture.
+type LineSpan struct {
+	Start int
+	End   int
+}
+
 // Match is a single hit. The fields are deliberately flat so the MCP
 // layer can hand them to the standard wire-format encoders without
 // translation.
@@ -147,6 +153,8 @@ type Match struct {
 	Captures            map[string]string `json:"captures,omitempty"`
 	SourceHash          [32]byte          `json:"-"`
 	AttributionWithheld bool              `json:"-"`
+
+	CaptureSpans map[string]LineSpan `json:"-"`
 }
 
 // Result wraps the match list with summary counts. `Truncated` is set
@@ -547,13 +555,16 @@ func matchPrepared(
 			capCount--
 		}
 		var caps map[string]string
+		var spans map[string]LineSpan
 		if capCount > 0 {
 			caps = make(map[string]string, capCount)
+			spans = make(map[string]LineSpan, capCount)
 			for name, cn := range h.Captures {
 				if name == "match" {
 					continue
 				}
 				caps[name] = truncateRune(cn.Text, maxMatchText)
+				spans[name] = LineSpan{Start: cn.StartLine + 1, End: cn.EndLine + 1}
 			}
 		}
 		m := Match{
@@ -566,6 +577,8 @@ func matchPrepared(
 			Text:       truncateRune(anchor.Text, maxMatchText),
 			Captures:   caps,
 			SourceHash: srcHash,
+
+			CaptureSpans: spans,
 		}
 		if detector != nil {
 			m.Detector = detector.Name

@@ -41,9 +41,10 @@ type enrichedTextMatch struct {
 // line it changes (lines), or all when it changes the line structure. ok is
 // false when the file could not be read.
 type fileRedaction struct {
-	ok    bool
-	all   bool
-	lines map[int]string
+	ok         bool
+	all        bool
+	lines      map[int]string
+	sourceHash [32]byte
 	// raw holds the original text of each line in lines.
 	raw map[int]string
 }
@@ -100,6 +101,7 @@ func (s *Server) fileRedactionLookup(ctx context.Context, abs func(string) (stri
 		if file, ok := abs(path); ok {
 			if raw, err := s.readFileWithinRepo(ctx, file); err == nil {
 				fr = s.computeFileRedaction(language, path, raw)
+				fr.sourceHash = blake3.Sum256(raw)
 			}
 		}
 		cache[path] = fr

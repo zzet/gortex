@@ -147,6 +147,7 @@ func (s *Server) handleAnalyzeSAST(ctx context.Context, req mcp.CallToolRequest,
 		}
 	}
 
+	findingText := s.astFindingText(ctx, targets)
 	rows := make([]sastRow, 0, 64)
 	summary := make(map[string]*sastSummary, len(bundle))
 	cweBuckets := make(map[string]*sastCWEBucket, len(bundle))
@@ -272,7 +273,7 @@ func (s *Server) handleAnalyzeSAST(ctx context.Context, req mcp.CallToolRequest,
 			File:     m.File,
 			Line:     m.Line,
 			Symbol:   m.SymbolID,
-			Text:     m.Text,
+			Text:     findingText(m),
 		})
 		entry.Count++
 		if d.CWE != "" {
