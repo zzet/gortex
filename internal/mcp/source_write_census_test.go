@@ -29,8 +29,9 @@ const sourceWriteCensusEnforced = true
 // write primitive themselves (references to those still count).
 var nonSourceWriters = map[string]string{
 	"durableAtomicWriteFile":      "the durable write primitive",
-	"Server.persistBatchManifest": "batch transaction manifest",
-	"Server.prepareBatchJournal":  "batch transaction backups",
+	"Server.persistBatchJournal":  "writes the manifest in the batch transaction directory",
+	"Server.writeBatchBackups":    "writes before-images in the batch transaction directory",
+	"Server.preparePhysicalBatch": "creates the physical batch transaction directory",
 	"Server.batchDurability":      "selects the durable source primitive",
 	"Server.cleanupBatchBackups":  "removes transaction backups only",
 	"symbolPageStorage.close":     "symbol page spill directory",

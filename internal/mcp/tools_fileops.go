@@ -540,6 +540,9 @@ func (s *Server) readFileWithinRepo(ctx context.Context, absPath string) ([]byte
 // removal deletes the final link itself rather than its target, so only its
 // parent directory has to stay inside.
 func (s *Server) guardMutationWithinRepo(ctx context.Context, absPath string, remove bool) error {
+	if scope, _ := ctx.Value(physicalBatchScopeKey{}).(*physicalBatchScope); scope != nil && scope.recovery {
+		return scope.guardRecoveryPath(ctx, absPath, remove)
+	}
 	if remove {
 		return s.guardSymlinkWithinRepo(ctx, filepath.Dir(absPath))
 	}
