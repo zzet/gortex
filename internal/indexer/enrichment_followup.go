@@ -2,6 +2,7 @@ package indexer
 
 import (
 	"context"
+	"errors"
 	"os"
 	"slices"
 	"sort"
@@ -78,8 +79,14 @@ func enrichmentFollowupEnabled() bool {
 	return false
 }
 
-// enrichmentFollowup is a coordinator's follow-up schedule. It holds no debt:
-// only whether a follow-up is running or owed, and the test seams.
+// A broken clone corpus is unlikely to change between settled cycles. Limit
+// rebuilds of the same routed generation, but allow a repair in place to be
+// picked up even if the checkout never moves. No retry timer is needed.
+var errCloneProjectionIntegrity = errors.New("clone projection integrity check failed")
+
+const cloneProjectionRetryDelay = time.Minute
+
+// enrichmentFollowup is a coordinator's follow-up schedule, not its debt.
 type enrichmentFollowup struct {
 	mu      sync.Mutex
 	running bool
@@ -89,6 +96,9 @@ type enrichmentFollowup struct {
 	again bool
 	wg    sync.WaitGroup
 	stats EnrichmentFollowupStats
+
+	cloneFailureTop int64
+	cloneRetryAfter time.Time
 	// motionAt is when a working-tree build last found the tree moving under
 	// it (noteBuildMotion); zero once a follow-up has caught up with every
 	// such build. While it is set, edits defer their enrichment.
@@ -485,11 +495,12 @@ func (c *CheckoutCoordinator) cancelEnrichmentFollowup() {
 type EnrichmentFollowupOutcome string
 
 const (
-	followupLanded    EnrichmentFollowupOutcome = "landed"
-	followupNotNeeded EnrichmentFollowupOutcome = "not_needed"
-	followupCanceled  EnrichmentFollowupOutcome = "canceled"
-	followupHeadMoved EnrichmentFollowupOutcome = "head_moved"
-	followupFailed    EnrichmentFollowupOutcome = "failed"
+	followupLanded     EnrichmentFollowupOutcome = "landed"
+	followupNotNeeded  EnrichmentFollowupOutcome = "not_needed"
+	followupCanceled   EnrichmentFollowupOutcome = "canceled"
+	followupHeadMoved  EnrichmentFollowupOutcome = "head_moved"
+	followupFailed     EnrichmentFollowupOutcome = "failed"
+	followupBackingOff EnrichmentFollowupOutcome = "backing_off"
 )
 
 // runEnrichmentFollowup waits for quiet, derives the routed chain's debt and,
@@ -570,6 +581,12 @@ func (c *CheckoutCoordinator) runEnrichmentFollowupBuild(ctx context.Context, st
 		return c.noteFollowup(followupNotNeeded, 0, 0, started, err)
 	}
 	top := route.DirtyGenerationID
+	c.followup.mu.Lock()
+	backingOff := c.followup.cloneFailureTop == top && time.Now().Before(c.followup.cloneRetryAfter)
+	c.followup.mu.Unlock()
+	if backingOff {
+		return followupBackingOff
+	}
 	layers, err := c.derivedDebtLayers(ctx, top)
 	if err != nil {
 		return c.noteFollowup(followupFailed, top, 0, started, err)
@@ -611,6 +628,7 @@ func (c *CheckoutCoordinator) runEnrichmentFollowupBuild(ctx context.Context, st
 		}
 	}
 	sort.Strings(paths)
+	sort.Strings(clonePaths)
 	built, err := c.buildEnrichmentFollowup(ctx, route, dirtyParentSelection{Parent: top, Depth: len(layers), Manifest: manifest}, paths, clonePaths)
 	if err != nil || built.GenerationID <= 0 {
 		if built.contractDemandDeferred {
@@ -665,6 +683,10 @@ func (c *CheckoutCoordinator) noteFollowup(outcome EnrichmentFollowupOutcome, to
 		s.NotNeeded++
 	case followupFailed:
 		s.Failed++
+		if errors.Is(err, errCloneProjectionIntegrity) {
+			c.followup.cloneFailureTop = top
+			c.followup.cloneRetryAfter = time.Now().Add(cloneProjectionRetryDelay)
+		}
 	}
 	c.followup.mu.Unlock()
 	if outcome != followupLanded && outcome != followupNotNeeded && c.logger != nil {

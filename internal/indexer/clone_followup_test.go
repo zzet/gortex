@@ -9,10 +9,12 @@ import (
 	"sort"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
 	"github.com/zzet/gortex/internal/graphview"
+	"github.com/zzet/gortex/internal/indexer/source"
 )
 
 const cloneFollowupOtherBody = `	product := 1
@@ -308,6 +310,189 @@ func TestEnrichmentFollowupManifestAfterMotion(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestEnrichmentFollowupManifestProjectionRecovery(t *testing.T) {
+	for _, recovery := range []string{"same_route", "new_route"} {
+		t.Run(recovery, func(t *testing.T) {
+			t.Setenv("GORTEX_ENRICHMENT_FOLLOWUP", "on")
+			// Corrupt an untouched package: the sparse pass can repair the
+			// sidecar of any file it happens to rederive itself.
+			tree := cloneFollowupTree(cloneFollowupOtherBody)
+			tree["other/donor.go"] = `package other
+func Donor(xs []string) map[string]int {
+	counts := make(map[string]int)
+	for _, x := range xs {
+		switch x {
+		case "", "skip":
+			continue
+		default:
+			counts[x]++
+		}
+	}
+	return counts
+}
+`
+			f, c, _ := semanticChainFixtureProduct(t, tree)
+			c.followup.quiet = -1
+			coordinatorReconcile(t, c)
+			builderWriteFile(t, f.worktree, "package.json", `{"name":"example"}`)
+			coordinatorReconcile(t, c)
+			builderWriteFile(t, f.worktree, "prod/clone_b.go", cloneFollowupBSource(kindParityCloneBody))
+			coordinatorReconcile(t, c)
+
+			ctx := t.Context()
+			owed, top, err := c.PendingDerived(ctx)
+			if err != nil || !containsString(owed[graphview.CapSemantic].Paths, builderGraphPath(builderRepoPrefix, "package.json")) ||
+				!containsString(owed[graphview.CapSimilarity].Paths, builderGraphPath(builderRepoPrefix, "prod/clone_b.go")) {
+				t.Fatalf("expected mixed debt: %+v, %v", owed, err)
+			}
+			donor := builderGraphPath(builderRepoPrefix, "other/donor.go") + "::Donor"
+			row := cloneFollowupCorpusRow(t, f.store, donor)
+			if err := f.store.DeleteCloneShingles([]string{donor}); err != nil {
+				t.Fatal(err)
+			}
+			if got := c.runEnrichmentFollowup(ctx); got != followupFailed {
+				t.Fatalf("incomplete corpus: %s", got)
+			}
+			generations := len(f.generations())
+			for range 2 {
+				coordinatorReconcile(t, c)
+				if got := c.runEnrichmentFollowup(ctx); got != followupBackingOff {
+					t.Fatalf("settled cycle with unchanged corpus: %s", got)
+				}
+			}
+			if len(f.generations()) != generations {
+				t.Fatal("settled cycles rebuilt the failed generation")
+			}
+			if debt, current, err := c.PendingDerived(ctx); err != nil || current != top || !reflect.DeepEqual(debt, owed) {
+				t.Fatalf("failed projection changed route or debt: top=%d, debt=%+v, err=%v", current, debt, err)
+			}
+
+			if err := f.store.BulkSetCloneCorpus(builderRepoPrefix, []graph.CloneCorpusRow{row}); err != nil {
+				t.Fatal(err)
+			}
+			if recovery == "new_route" {
+				builderWriteFile(t, f.worktree, "other.go", "package main\n\nconst Other = 42\n")
+				coordinatorReconcile(t, c)
+			} else {
+				// Advance the isolated coordinator past its retry deadline.
+				c.followup.cloneRetryAfter = time.Time{}
+			}
+			if got := c.runEnrichmentFollowup(ctx); got != followupLanded {
+				t.Fatalf("repaired corpus: %s", got)
+			}
+			if debt, _, err := c.PendingDerived(ctx); err != nil || len(debt) != 0 {
+				t.Fatalf("after recovery: %+v, %v", debt, err)
+			}
+			view := chainMaterialize(t, f)
+			defer view.Close()
+			a := builderGraphPath(builderRepoPrefix, "prod/producers.go") + "::CloneA"
+			b := builderGraphPath(builderRepoPrefix, "prod/clone_b.go") + "::CloneB"
+			if got := cloneFollowupPairEdges(view.Reader, a, b); len(got) != 2 {
+				t.Fatalf("missing directed clone pair after recovery: %v", got)
+			}
+		})
+	}
+}
+
+// A changed file stops emitting a shared string. Too many possible emitters
+// force an actual delta refusal, without a manifest in the change set.
+func TestEnrichmentFollowupRefusedDeltaPromotesContextPartner(t *testing.T) {
+	tree := sharedRowsTree()
+	delete(tree, "b/b.go")
+	for i := 0; i <= editDeltaSharedEmitterExtractions; i++ {
+		tree[fmt.Sprintf("noise/file%d.go", i)] = "package noise\n\n// boom\n"
+	}
+	tree["prod/partner.go"] = "package prod\n\nfunc CloneA(xs []int) int {\n" + kindParityCloneBody + "}\n"
+	tree["prod/clone_b.go"] = cloneFollowupBSource("\treturn 1\n")
+	tree["other/twin.go"] = "package other\n\nfunc Twin(xs []int) int {\n" + cloneFollowupOtherBody + "}\n"
+	f, c, _ := semanticChainFixtureProduct(t, tree)
+	out := coordinatorReconcile(t, c)
+	ctx := t.Context()
+	partner := builderGraphPath(builderRepoPrefix, "prod/partner.go")
+	a := partner + "::CloneA"
+	// A pending signature makes the projection write an identity override
+	// even though this partner's file is only read to resolve the new call.
+	row := cloneFollowupCorpusRow(t, f.store, a)
+	// Upserting the same shingles otherwise preserves the old signature.
+	if err := f.store.DeleteCloneShingles([]string{a}); err != nil {
+		t.Fatal(err)
+	}
+	row.Finalized, row.Signature = false, ""
+	if err := f.store.BulkSetCloneCorpus(builderRepoPrefix, []graph.CloneCorpusRow{row}); err != nil {
+		t.Fatal(err)
+	}
+	base, release, err := c.generationLayerReader(ctx, out.CommitGenerationID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+	builderWriteFile(t, f.worktree, "a/a.go", strings.Replace(tree["a/a.go"], "boom", "changed", 1))
+	builderWriteFile(t, f.worktree, "prod/clone_b.go", cloneFollowupBSource(cloneFollowupOtherBody)+
+		"\nfunc UsePartner(xs []int) int { return CloneA(xs) }\n")
+	target, err := source.NewFilesystemSource(f.worktree)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer target.Close()
+	sample, err := c.sampler.Sample(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	identity := StampDirtyLayerIdentity(c.dirtyIdentity(f.graphID, out.CommitGenerationID), sample)
+	generation, report, err := c.builder.buildWorkingTreeLayer(ctx, BuildRequest{
+		Identity: identity, Base: base, Target: target, RootPath: f.worktree,
+		RepoPrefix: builderRepoPrefix, WorkspaceID: builderRepoPrefix, ProjectID: builderRepoPrefix,
+		Changes: []LayerPathChange{
+			{Path: "a/a.go", Kind: LayerPathModified},
+			{Path: "prod/clone_b.go", Kind: LayerPathModified},
+		},
+		followup: true, RecomputeDerivedPaths: []string{"prod/clone_b.go"},
+		Enrich: &EnrichmentStage{CheckoutID: identity.CheckoutID, Fingerprint: identity.LowerViewFingerprint},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !containsString(report.ClosureDeclaredPaths, "prod/partner.go") {
+		t.Fatalf("sparse fallback did not read the partner as declared context: %v", report.ClosureDeclaredPaths)
+	}
+	handle := f.store.AtGeneration(generation)
+	masks, err := handle.FileMasksContext(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, mask := range masks {
+		if mask.FilePath == partner {
+			t.Fatalf("partner identity conflicts with file mask: %+v", mask)
+		}
+	}
+	claims, err := handle.NodeIdentityMasksContext(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	claimed := false
+	for _, claim := range claims {
+		if claim.NodeID == a && claim.Kind == store_sqlite.NodeIdentityMaskReplace {
+			claimed = true
+		}
+	}
+	if !claimed || !cloneFollowupCorpusRow(t, handle, a).Finalized {
+		t.Fatalf("partner signature not finalized under an identity claim: %+v", claims)
+	}
+	layer, err := graphview.NewGenerationLayerContext(ctx, handle)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if layer.OwnsOutEdges(a) {
+		t.Fatal("signature-only override took over the context partner's adjacency")
+	}
+	view := graph.NewOverlaidViewWithLayer(base, layer)
+	b := builderGraphPath(builderRepoPrefix, "prod/clone_b.go") + "::CloneB"
+	twin := builderGraphPath(builderRepoPrefix, "other/twin.go") + "::Twin"
+	if got := cloneFollowupPairEdges(view, twin, b); len(got) != 2 {
+		t.Fatalf("sparse fallback did not publish the directed clone pair: %v", got)
 	}
 }
 

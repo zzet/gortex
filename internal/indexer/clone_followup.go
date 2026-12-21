@@ -134,7 +134,7 @@ func (b *SparseGenerationBuilder) projectSparseClones(ctx context.Context, req B
 	// unrelated edges. A source mask hides old rows below, but not the
 	// sparse pass's own obsolete pairs in this generation.
 	if removed := handle.RemoveEdgesExact(projection.stale); removed != len(projection.stale) {
-		return fmt.Errorf("removed %d of %d sparse clone edges", removed, len(projection.stale))
+		return fmt.Errorf("%w: removed %d of %d sparse clone edges", errCloneProjectionIntegrity, removed, len(projection.stale))
 	}
 	// Restating a partner's calls can materialize builtin sentinels. Keep
 	// their stamped identities without taking over their own adjacency.
@@ -292,11 +292,11 @@ func prepareCloneFollowup(
 			}
 		}
 		if owner < 0 {
-			return nil, fmt.Errorf("no clone-corpus owner for visible body %s", n.ID)
+			return nil, fmt.Errorf("%w: no clone-corpus owner for visible body %s", errCloneProjectionIntegrity, n.ID)
 		}
 		if body == "" {
 			if sig, _ := n.Meta[cloneSigMetaKey].(string); sig != "" {
-				return nil, fmt.Errorf("visible clone body %s has a signature without body identity", n.ID)
+				return nil, fmt.Errorf("%w: visible clone body %s has a signature without body identity", errCloneProjectionIntegrity, n.ID)
 			}
 			bodyless[n.ID] = owner
 			continue
@@ -340,7 +340,7 @@ func prepareCloneFollowup(
 		path := visible[id].FilePath
 		for i := owner; i >= 0; i-- {
 			if _, exists := sources[i].rows[id]; exists {
-				return nil, fmt.Errorf("visible clone body %s has corpus without body identity", id)
+				return nil, fmt.Errorf("%w: visible clone body %s has corpus without body identity", errCloneProjectionIntegrity, id)
 			}
 			if i == currentIndex || i == baseIndex ||
 				(sources[i].layer != nil && sources[i].layer.HasFile(path)) {
@@ -377,13 +377,13 @@ func prepareCloneFollowup(
 				continue
 			}
 			if len(row.Shingles) == 0 {
-				return nil, fmt.Errorf("visible clone body %s has an empty shingle row", id)
+				return nil, fmt.Errorf("%w: visible clone body %s has an empty shingle row", errCloneProjectionIntegrity, id)
 			}
 			selected, found = row, true
 			break
 		}
 		if !found {
-			return nil, fmt.Errorf("visible shingled clone body %s has no owner corpus row", id)
+			return nil, fmt.Errorf("%w: visible shingled clone body %s has no owner corpus row", errCloneProjectionIntegrity, id)
 		}
 		if selected.TokenCount <= 0 && owners[id] == currentIndex {
 			// The current parsed node still has its exact normalized length;
@@ -391,7 +391,7 @@ func prepareCloneFollowup(
 			selected.TokenCount = tokensFromMeta(n)
 		}
 		if selected.TokenCount <= 0 {
-			return nil, fmt.Errorf("visible clone body %s has no token count", id)
+			return nil, fmt.Errorf("%w: visible clone body %s has no token count", errCloneProjectionIntegrity, id)
 		}
 		selected.RepoPrefix = repo
 		rows[id] = selected
