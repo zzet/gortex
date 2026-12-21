@@ -129,6 +129,8 @@ type checkoutTypecheckState struct {
 	loadDir string
 	digest  string
 
+	prepared *preparedClosure // at most one speculative result, consumed under mu
+
 	// Closure metadata, keyed by package path (no test variants).
 	meta      map[string]*packages.Package
 	byDir     map[string]*packages.Package
@@ -197,6 +199,7 @@ func newCheckoutTypecheckState(loadDir, digest string) *checkoutTypecheckState {
 }
 
 func (st *checkoutTypecheckState) resetMetadata() {
+	st.prepared = nil
 	st.meta = map[string]*packages.Package{}
 	st.byDir = map[string]*packages.Package{}
 	st.manifests = map[string]*tcManifest{}
@@ -515,7 +518,11 @@ type tcListing struct {
 // its Job-Object cleanup to wrapped tools and their descendants (not direct
 // non-toolexec children of go.exe such as C compilers).
 func (p *Provider) runListing(ctx context.Context, loadDir string, patterns, buildFlags []string) (*tcListing, error) {
-	cfg := &packages.Config{
+	return p.loadListing(listingConfig(ctx, loadDir, buildFlags), patterns)
+}
+
+func listingConfig(ctx context.Context, loadDir string, buildFlags []string) *packages.Config {
+	return &packages.Config{
 		Context: ctx,
 		Mode: packages.NeedName | packages.NeedFiles | packages.NeedCompiledGoFiles |
 			packages.NeedImports | packages.NeedExportFile | packages.NeedModule |
@@ -528,6 +535,10 @@ func (p *Provider) runListing(ctx context.Context, loadDir string, patterns, bui
 		// declaration positions are restored only from listed checkout files.
 		BuildFlags: noVCSStamping(append(append([]string(nil), buildFlags...), "-trimpath")),
 	}
+}
+
+func (p *Provider) loadListing(cfg *packages.Config, patterns []string) (*tcListing, error) {
+	ctx := cfg.Context
 	load := p.packagesLoad
 	if load == nil {
 		load = packages.Load
@@ -1563,6 +1574,12 @@ func (p *Provider) loadCheckoutProgramCached(ctx context.Context, loadDir, diges
 		if err := ctx.Err(); err != nil {
 			return out, err
 		}
+		// Only a finished preparation is eligible. A still-running one yields
+		// to listClosure; it never holds this lock across the Go command.
+		if ready := st.prepared; ready != nil {
+			st.prepared = nil
+			st.mergeListing(ready.listing)
+		}
 		validateStart := time.Now()
 		check := st.checkRoots(plan.rootDirs, stats)
 		if check.bypass != "" {
@@ -1582,9 +1599,9 @@ func (p *Provider) loadCheckoutProgramCached(ctx context.Context, loadDir, diges
 					return out, err
 				}
 				stats.TargetedWaitMs, stats.TargetedWait = waited.Milliseconds(), outcome
-				if outcome != "" {
-					continue
-				}
+				// Even an empty warm-up queue released the lock. A demand
+				// listing may have completed before we reacquired it.
+				continue
 			}
 			if listed {
 				// A fresh listing that still does not validate (a root with

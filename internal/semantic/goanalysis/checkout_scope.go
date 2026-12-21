@@ -227,13 +227,23 @@ type checkoutScopeCache struct {
 
 // goManifestDigest hashes the manifests that decide the module's build list.
 func goManifestDigest(loadDir string) string {
+	return snapshotGoManifests(loadDir, nil)
+}
+
+// An early listing must use the exact module bytes it was keyed by, even
+// when a writer changes and restores the manifest during the Go command.
+func snapshotGoManifests(loadDir string, overlay map[string][]byte) string {
 	h := sha256.New()
 	for _, name := range goManifestPaths {
 		h.Write([]byte(name))
-		data, err := os.ReadFile(filepath.Join(loadDir, filepath.FromSlash(name)))
+		file := filepath.Join(loadDir, filepath.FromSlash(name))
+		data, err := os.ReadFile(file)
 		if err != nil {
 			h.Write([]byte{0})
 			continue
+		}
+		if overlay != nil {
+			overlay[file] = data
 		}
 		h.Write([]byte{1})
 		h.Write(data)

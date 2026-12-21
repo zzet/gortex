@@ -344,9 +344,8 @@ type EnrichOptions struct {
 	// provider at its next check instead of waiting for it. nil keeps the
 	// Manager lifecycle as the only parent.
 	Context context.Context
-	// terminalErrors is the checkout caller's private per-pass carrier. It
-	// outlives the public live-context partial return check until unarming.
-	terminalErrors *[]error
+	// checkout carries the single-root checkout pass's provider evidence.
+	checkout *checkoutPassEvidence
 }
 
 // defaultEnrichmentAdmissionFloor balances two measured failure modes:
@@ -469,9 +468,9 @@ func (m *Manager) EnrichAll(g graph.Store, roots map[string]string, opts EnrichO
 	var terminalErrors []error
 	var checkoutErrors *[]error
 	if opts.CheckoutScope != nil && !opts.CommittedTreeOnly && opts.Context != nil {
-		checkoutErrors = opts.terminalErrors
-		if checkoutErrors == nil {
-			checkoutErrors = &terminalErrors
+		checkoutErrors = &terminalErrors
+		if opts.checkout != nil {
+			checkoutErrors = &opts.checkout.terminalErrors
 		}
 	}
 
@@ -514,7 +513,13 @@ func (m *Manager) EnrichAll(g graph.Store, roots map[string]string, opts EnrichO
 		}
 
 		ranProviders[provider] = struct{}{}
+		before := len(results)
 		results = m.runEnrichForProvider(g, roots, lang, provider, nodeCounts, opts, checkoutErrors, results, partial)
+		if opts.checkout != nil && provider == langProviders["go"] && len(results) > before {
+			// Only the selected provider can certify the checkout's Go pass.
+			// A supplemental result for the same language cannot replace it.
+			opts.checkout.goResult = results[before]
+		}
 	}
 
 	// Router-backed LSP providers: arbitrate by priority per language

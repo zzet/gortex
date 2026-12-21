@@ -846,6 +846,10 @@ type CheckoutCoordinator struct {
 	// (enrichment_followup.go).
 	followup enrichmentFollowup
 
+	// closurePrep lists a write burst's compiler closure while byte demand
+	// defers its build (checkout_closure_prepare.go).
+	closurePrep checkoutClosurePrep
+
 	// motion is what the checkout's file watcher reported, and the admission
 	// state of background cycles over a moving working tree
 	// (checkout_motion.go).
@@ -1208,10 +1212,10 @@ func (c *CheckoutCoordinator) CloseContext(ctx context.Context) error {
 		// A follow-up was canceled with the lifetime; its goroutine ends at
 		// its next step.
 		c.waitEnrichmentFollowups()
-		if err := c.waitSourceMutations(ctx); err != nil {
+		if err := c.waitClosurePreparation(ctx); err != nil {
 			return err
 		}
-		return nil
+		return c.waitSourceMutations(ctx)
 	case <-ctx.Done():
 		return ctx.Err()
 	}
@@ -1518,6 +1522,7 @@ func (c *CheckoutCoordinator) deferByteDemandCycle() {
 	c.mu.Unlock()
 	viewmetrics.Count(viewmetrics.CoordinatorCycleTotal, viewmetrics.OutcomeDeferred)
 	viewmetrics.Count(viewmetrics.CheckoutByteHandoffTotal, viewmetrics.ByteHandoffDemandDeferred)
+	c.prepareClosureForDeferredBatches()
 	if c.logger != nil {
 		c.logger.Debug("checkout coordinator: build deferred by active physical byte mutation demand",
 			zap.String("checkout", c.checkoutID), zap.String("reason", reason))
