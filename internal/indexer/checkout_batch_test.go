@@ -9,7 +9,9 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -873,6 +875,45 @@ func TestCheckoutPhysicalBatchMaintenanceOverridesKeepFencesGitFree(t *testing.T
 	}
 	if spawns.Load() == 0 {
 		t.Fatal("reused a pinned HEAD after replacement configuration changed")
+	}
+}
+
+func TestCheckoutPhysicalBatchSamplesHeadAfterMarkerResolution(t *testing.T) {
+	if runtime.GOOS != "linux" && runtime.GOOS != "darwin" {
+		t.Skip("requires HEAD change stamps and a POSIX shell")
+	}
+	t.Setenv("GIT_DEFAULT_REF_FORMAT", "files")
+	f, _, l := newCheckoutMutationFixture(t)
+	builderGit(t, f.worktree, "branch", "after-marker", "HEAD")
+	// An include forces marker discovery through Git even on a stamped filesystem.
+	builderGit(t, f.worktree, "config", "include.path", filepath.Join(t.TempDir(), "extra.gitconfig"))
+
+	// Move HEAD after Git has printed the marker but before the caller can
+	// collect file stamps. The commit and tree stay the same.
+	realGit, err := exec.LookPath("git")
+	if err != nil {
+		t.Fatal(err)
+	}
+	bin := t.TempDir()
+	const shim = `#!/bin/sh
+set -e
+"$TEST_REAL_GIT" "$@"
+for arg in "$@"; do
+	if [ "$arg" = --show-toplevel ]; then
+		"$TEST_REAL_GIT" -C "$TEST_WORKTREE" symbolic-ref HEAD refs/heads/after-marker
+		break
+	fi
+done
+`
+	if err := os.WriteFile(filepath.Join(bin, "git"), []byte(shim), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("TEST_REAL_GIT", realGit)
+	t.Setenv("TEST_WORKTREE", f.worktree)
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	_, proof := beginTestPhysicalBatch(t, f, l)
+	if proof.HeadRef != "refs/heads/after-marker" {
+		t.Fatalf("captured %q instead of the branch current at the HEAD stamp", proof.HeadRef)
 	}
 }
 

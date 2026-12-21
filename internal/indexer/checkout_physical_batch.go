@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 
 	"github.com/zzet/gortex/internal/gitstate"
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
@@ -109,13 +110,16 @@ func (c *CheckoutCoordinator) capturePhysicalBatch(ctx context.Context, checkout
 		lease.byValue = dirs.ConfirmsPinnedHead(pinned.HeadRef, pinned.HeadCommit)
 	}
 	if !lease.byValue {
-		if m, h, ok := gitstate.ResolveFamilyMarkerAndHead(ctx, root); ok {
-			dirs, combinedHead, combinedHeadReady = m, h, true
-		} else {
-			dirs, err = gitstate.ResolveFamilyMarker(ctx, root)
+		// Windows rechecks HEAD with a second Git sample. On platforms with
+		// change stamps, CaptureHeadEvidence must precede the HEAD sample.
+		if runtime.GOOS == "windows" {
+			dirs, combinedHead, combinedHeadReady = gitstate.ResolveFamilyMarkerAndHead(ctx, root)
 		}
-		if err != nil {
-			return lease, physicalBatchWitnessError(ctx, err)
+		if !combinedHeadReady {
+			dirs, err = gitstate.ResolveFamilyMarker(ctx, root)
+			if err != nil {
+				return lease, physicalBatchWitnessError(ctx, err)
+			}
 		}
 	}
 	if dirs.AdminName != checkout.AdminName || !sameMutationRoot(root, dirs.Root) || !sameMutationRoot(checkout.GitDir, dirs.GitDir) || !sameMutationRoot(family.CommonDirIdentity, dirs.CommonDir) {

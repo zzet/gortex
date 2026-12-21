@@ -33,7 +33,11 @@ func userConfigCanonicalTarget(cands []string, dir string) (matched string, deci
 		if err != nil {
 			return "", false
 		}
-		if volumePathWithin(root, path) {
+		match, decided := volumePathWithin(root, path)
+		if !decided {
+			return "", false
+		}
+		if match {
 			return c, true
 		}
 	}
@@ -63,15 +67,27 @@ func finalVolumePathForWrite(path string) (string, error) {
 	}
 }
 
+// Follow junctions and links, but never block editors from replacing the
+// named file while we query its normalized path.
+func openVolumePath(path string) (windows.Handle, error) {
+	name, err := windows.UTF16PtrFromString(path)
+	if err != nil {
+		return windows.InvalidHandle, err
+	}
+	return windows.CreateFile(name, windows.FILE_READ_ATTRIBUTES,
+		windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE,
+		nil, windows.OPEN_EXISTING, windows.FILE_FLAG_BACKUP_SEMANTICS, 0)
+}
+
 func finalVolumePath(path string) (string, error) {
-	f, err := os.Open(path)
+	h, err := openVolumePath(path)
 	if err != nil {
 		return "", err
 	}
-	defer f.Close()
+	defer windows.CloseHandle(h)
 	buf := make([]uint16, 512)
 	for {
-		n, err := windows.GetFinalPathNameByHandle(windows.Handle(f.Fd()), &buf[0], uint32(len(buf)), finalPathVolumeGUID)
+		n, err := windows.GetFinalPathNameByHandle(h, &buf[0], uint32(len(buf)), finalPathVolumeGUID)
 		if err != nil {
 			return "", err
 		}
@@ -82,14 +98,18 @@ func finalVolumePath(path string) (string, error) {
 	}
 }
 
-func volumePathWithin(root, path string) bool {
-	root = strings.ToLower(root)
-	path = strings.ToLower(path)
-	if path == root {
-		return true
+// A folded-only component can name a different directory on case-sensitive
+// NTFS. Leave that decision to the caller's file-identity walk.
+func volumePathWithin(root, path string) (match, decided bool) {
+	for part := range strings.SplitSeq(root, `\`) {
+		var name string
+		name, path, _ = strings.Cut(path, `\`)
+		if name != part {
+			if strings.EqualFold(name, part) {
+				return false, false
+			}
+			return false, true
+		}
 	}
-	if !strings.HasSuffix(root, `\`) {
-		root += `\`
-	}
-	return strings.HasPrefix(path, root)
+	return true, true
 }
