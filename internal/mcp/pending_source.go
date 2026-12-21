@@ -1,9 +1,13 @@
 package mcp
 
 import (
+	"encoding/hex"
 	"path/filepath"
 	"sort"
+	"strings"
 	"sync"
+
+	"github.com/zeebo/blake3"
 )
 
 // pendingSourceRegistry keeps per-commit publication evidence, independently
@@ -131,16 +135,108 @@ func (s *Server) refreshPendingSourceRecord(record *mutationCommitRecord) {
 	}
 	defer s.retireSettledPendingSource(record)
 	snap := record.snapshot()
-	if snap.GraphStatus == mutationGraphFresh || snap.ReindexReceipt == "" {
+	if snap.GraphStatus == mutationGraphFresh {
+		return
+	}
+	if snap.ReindexReceipt == "" {
 		return
 	}
 	if value, ok := s.mutationReceipts.Load(snap.ReindexReceipt); ok {
 		if receipt, ok := value.(*mutationReceipt); ok {
 			s.applyPendingSourceReceipt(record, snap, receipt)
 		}
-	} else {
+	} else if snap.CheckoutID != "" {
 		record.markReceiptLost(snap.ReindexReceipt)
 	}
+}
+
+func (s *Server) refreshAndReconcilePendingSourceRecord(record *mutationCommitRecord) {
+	s.refreshPendingSourceRecord(record)
+	if !record.isPhysicalCommit() {
+		return
+	}
+	snap := record.snapshot()
+	if snap.ReindexReceipt == "" || snap.CheckoutID != "" ||
+		(snap.GraphStatus != mutationGraphPending && (snap.GraphStatus != mutationGraphStale || snap.GraphRecorded)) {
+		return
+	}
+	if _, ok := s.mutationReceipts.Load(snap.ReindexReceipt); !ok {
+		s.reconcileLostReceiptRecord(record, snap)
+		s.retireSettledPendingSource(record)
+	}
+}
+
+func (s *Server) mutationCommitGraphTarget(relPath, absPath string) (string, string) {
+	repoPrefix := ""
+	graphPath := filepath.ToSlash(relPath)
+	if absPath != "" {
+		if idx := s.pickIndexerForPath(absPath); idx != nil {
+			repoPrefix = idx.RepoPrefix()
+			graphPath = s.resolveOverlayGraphPath(relPath, absPath)
+			if repoPrefix != "" && graphPath != "" && !strings.HasPrefix(graphPath, repoPrefix+"/") {
+				graphPath = repoPrefix + "/" + strings.TrimPrefix(graphPath, "/")
+			}
+		}
+	}
+	return repoPrefix, graphPath
+}
+
+func (s *Server) graphHoldsCommittedBytes(record *mutationCommitRecord, snap mutationCommitSnapshot) (bool, string) {
+	if snap.DiskStatus != mutationDiskCommitted {
+		return false, "disk commit was not confirmed"
+	}
+	if snap.NewSHA == "" && snap.ContentSHA256 == "" {
+		return false, "record has no committed content SHA"
+	}
+	if snap.CheckoutID != "" {
+		return false, "checkout graph publication could not be verified after receipt loss"
+	}
+	if s.graph == nil {
+		return false, "graph store unavailable to verify indexed content"
+	}
+	store, ok := s.graph.(projectionStore)
+	if !ok {
+		return false, "graph store does not expose file metadata to verify indexed content"
+	}
+	record.mu.RLock()
+	absPath := record.absPath
+	record.mu.RUnlock()
+	if absPath == "" {
+		return false, "record has no file path"
+	}
+	repoPrefix, graphPath := s.mutationCommitGraphTarget(snap.Path, absPath)
+	if graphPath == "" {
+		return false, "record has no graph path to verify indexed content"
+	}
+	data, matched, detail := commitRecordMatchesDisk(record, snap)
+	if !matched {
+		return false, detail
+	}
+	rows, err := store.FileMetasByPaths(repoPrefix, []string{graphPath})
+	if err != nil {
+		return false, "could not query graph file metadata: " + err.Error()
+	}
+	row, found := rows[graphPath]
+	if !found || row.ContentHash == "" {
+		return false, "graph does not contain indexed metadata for committed file"
+	}
+	sum := blake3.Sum256(data)
+	if row.ContentHash != hex.EncodeToString(sum[:]) {
+		return false, "graph indexed content hash differs from committed bytes"
+	}
+	return true, ""
+}
+
+func (s *Server) reconcileLostReceiptRecord(record *mutationCommitRecord, snap mutationCommitSnapshot) {
+	if snap.GraphStatus != mutationGraphPending && (snap.GraphStatus != mutationGraphStale || snap.GraphRecorded) {
+		return
+	}
+	graphMatched, graphDetail := s.graphHoldsCommittedBytes(record, snap)
+	if graphMatched {
+		record.markReconciledFromGraph(snap.ReindexReceipt)
+		return
+	}
+	record.markReceiptLostWithDetail(snap.ReindexReceipt, graphDetail)
 }
 
 func (s *Server) applyPendingSourceReceipt(record *mutationCommitRecord, snap mutationCommitSnapshot, receipt *mutationReceipt) {
