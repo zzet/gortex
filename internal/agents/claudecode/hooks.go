@@ -250,10 +250,7 @@ func healStaleHookCommands(hooks map[string]any, newCommand string) int {
 }
 
 func appendHookEntry(hooks map[string]any, event string, entry map[string]any) {
-	if _, ok := hooks[event]; !ok {
-		hooks[event] = []any{}
-	}
-	list := hooks[event].([]any)
+	list, _ := hooks[event].([]any)
 	hooks[event] = append(list, entry)
 }
 
@@ -797,22 +794,35 @@ func installHookFile(w io.Writer, settingsPath string, mode string, opts agents.
 	existed := false
 	if data, err := os.ReadFile(settingsPath); err == nil {
 		existed = true
-		if err := json.Unmarshal(data, &settings); err != nil {
-			settings = make(map[string]any)
+		if strings.TrimSpace(string(data)) != "" {
+			if err := json.Unmarshal(data, &settings); err != nil {
+				return agents.FileAction{}, fmt.Errorf("%s is not a JSON object (%v); it was left unchanged, fix it and run again", settingsPath, err)
+			}
 		}
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return agents.FileAction{}, fmt.Errorf("read %s: %w", settingsPath, err)
-	} else {
+	}
+	if settings == nil {
+		// Missing, empty or null: an empty object.
 		settings = make(map[string]any)
 	}
 
 	baseCommand := ResolveHookCommand(w)
 	hookCommand := hookCommandWithMode(baseCommand, mode)
 
-	if _, ok := settings["hooks"]; !ok {
-		settings["hooks"] = make(map[string]any)
+	hooks, _ := settings["hooks"].(map[string]any)
+	if hooks == nil && settings["hooks"] != nil {
+		return agents.FileAction{}, fmt.Errorf("hooks in %s is not an object; fix it and run again", settingsPath)
 	}
-	hooks := settings["hooks"].(map[string]any)
+	if hooks == nil {
+		hooks = make(map[string]any)
+		settings["hooks"] = hooks
+	}
+	for _, event := range []string{"PreToolUse", "PostToolUse", "Stop", "SessionStart", "UserPromptSubmit", "SubagentStart", "SubagentStop"} {
+		if _, ok := hooks[event].([]any); !ok && hooks[event] != nil {
+			return agents.FileAction{}, fmt.Errorf("hooks.%s in %s is not a list; fix it and run again", event, settingsPath)
+		}
+	}
 
 	retiredCount := 0
 	for _, event := range retiredGortexHookEvents {
