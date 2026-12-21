@@ -13,6 +13,13 @@ import (
 // profile rejects openat2 itself, so later calls go straight to the walk.
 var openat2Unavailable atomic.Bool
 
+func evalSymlinksPlain(path string) (string, bool) {
+	if !NoSymlinks(path) {
+		return "", false
+	}
+	return path, true
+}
+
 // RESOLVE_NO_SYMLINKS fails the whole lookup with ELOOP if any component,
 // the last included, is a symbolic link or a magic link. O_PATH needs only
 // search permission on the parents, the same as Lstat, and opens no device

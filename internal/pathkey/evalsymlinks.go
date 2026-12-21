@@ -12,10 +12,19 @@ import "path/filepath"
 // errors and link targets are unchanged. Nothing is cached: each call
 // samples the filesystem again.
 func EvalSymlinks(path string) (string, error) {
-	if NoSymlinks(path) {
-		return path, nil
+	if resolved, ok := evalSymlinksPlain(path); ok {
+		return resolved, nil
 	}
 	return filepath.EvalSymlinks(path)
+}
+
+// EvalSymlinksPlain returns the normalized path and true when the platform
+// proves in one resolution that the path exists and contains no symlink,
+// junction, or other reparse point. It is the same spelling EvalSymlinks
+// returns for such a path. Callers must take their ordinary walk when ok is
+// false; no negative result is a statement about links.
+func EvalSymlinksPlain(path string) (string, bool) {
+	return evalSymlinksPlain(path)
 }
 
 // NoSymlinks reports whether the clean absolute path exists and resolves
