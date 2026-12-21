@@ -704,7 +704,12 @@ func TestInstallHook_BacksUpMalformedSettings(t *testing.T) {
 			assert.Equal(t, original, string(backup))
 			info, err := os.Stat(settingsPath + ".bak")
 			require.NoError(t, err)
-			assert.Equal(t, os.FileMode(0o600), info.Mode().Perm())
+			wantPerm := os.FileMode(0o600)
+			if runtime.GOOS == "windows" {
+				// Windows reports writable files as 0666 regardless of Unix permission bits.
+				wantPerm = 0o666
+			}
+			assert.Equal(t, wantPerm, info.Mode().Perm())
 			assert.Contains(t, logs.String(), "malformed; backup saved to "+settingsPath+".bak")
 			assert.NotEmpty(t, readSettingsHooks(t, settingsPath))
 		})
