@@ -2530,7 +2530,12 @@ func normalizeFacadeAliases(spec facadeOperationSpec, input, out map[string]any)
 		normalizeFacadeReadWindow(out)
 	case "read.symbols":
 		if _, explicit := out["include_source"]; !explicit {
-			out["include_source"] = true
+			// A file selector expands to every localizable definition in the
+			// file with no caller-curated cap. Keep that inventory metadata-only
+			// unless the caller opts into source; read.file already returns the
+			// body, and overlapping definitions would repeat it per row.
+			target, _ := input["target"].(map[string]any)
+			out["include_source"] = !facadeSelectorPresent(target["file"])
 		}
 	case "search.ast":
 		alias("query", "pattern")

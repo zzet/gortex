@@ -280,8 +280,9 @@ Read one symbol's source:
 The result is the existing `get_symbol_source` payload, including location, signature, and the metadata that handler already returns. The narrower legacy `get_symbol` metadata-only view is intentionally not a public operation.
 
 List the symbols defined in a file. Each row carries the symbol `id`, name, kind,
-line range, signature, and — by default — source; pass
-`options.include_source:false` for a metadata-only inventory:
+line range, and signature. A file selector is metadata-only by default; pass
+`options.include_source:true` to add source to each row (`read.file` already
+returns the body):
 
 ```json
 {

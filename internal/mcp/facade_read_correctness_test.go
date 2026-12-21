@@ -173,7 +173,6 @@ func TestReadSymbolsFileReturnsSymbolInventory(t *testing.T) {
 	metadataOnly := call(map[string]any{
 		"operation": "symbols",
 		"target":    map[string]any{"file": "main.go"},
-		"options":   map[string]any{"include_source": false},
 		"output":    map[string]any{"format": "json"},
 	})
 	require.False(t, metadataOnly.IsError, toolResultText(metadataOnly))
@@ -189,7 +188,7 @@ func TestReadSymbolsFileReturnsSymbolInventory(t *testing.T) {
 		require.True(t, ok)
 		id, _ := row["id"].(string)
 		require.NotEmpty(t, id, "each inventory row must carry its symbol ID")
-		require.NotContains(t, row, "source", "include_source:false must stay metadata-only")
+		require.NotContains(t, row, "source", "target.file must default to a metadata-only inventory")
 		ids = append(ids, id)
 	}
 	require.ElementsMatch(t, []string{
@@ -199,14 +198,31 @@ func TestReadSymbolsFileReturnsSymbolInventory(t *testing.T) {
 		"main.go::helper",
 	}, ids)
 
+	explicitlyMetadataOnly := call(map[string]any{
+		"operation": "symbols",
+		"target":    map[string]any{"file": "main.go"},
+		"options":   map[string]any{"include_source": false},
+		"output":    map[string]any{"format": "json"},
+	})
+	require.False(t, explicitlyMetadataOnly.IsError, toolResultText(explicitlyMetadataOnly))
+	explicitPayload := unmarshalResult(t, explicitlyMetadataOnly)
+	explicitRows, ok := explicitPayload["symbols"].([]any)
+	require.True(t, ok)
+	for _, raw := range explicitRows {
+		row, ok := raw.(map[string]any)
+		require.True(t, ok)
+		require.NotContains(t, row, "source", "options.include_source:false must stay metadata-only")
+	}
+
 	withSource := call(map[string]any{
 		"operation": "symbols",
 		"target":    map[string]any{"file": "main.go"},
+		"options":   map[string]any{"include_source": true},
 		"output":    map[string]any{"format": "json"},
 	})
 	require.False(t, withSource.IsError, toolResultText(withSource))
 	require.Contains(t, toolResultText(withSource), "func helper() {}",
-		"read.symbols target.file keeps the include_source=true default")
+		"options.include_source:true opts into source for target.file")
 
 	// The selector-driven default still reads the file body; only read.symbols
 	// resolves the file to its definitions.
