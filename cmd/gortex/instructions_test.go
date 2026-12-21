@@ -11,6 +11,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/zzet/gortex/internal/agents"
+	"github.com/zzet/gortex/internal/agents/antigravity"
 	"github.com/zzet/gortex/internal/agents/claudecode"
 	"github.com/zzet/gortex/internal/agents/codex"
 	"github.com/zzet/gortex/internal/agents/ohmypi"
@@ -268,5 +269,49 @@ func TestInstructionsSwitchListShowRegen(t *testing.T) {
 	}
 	if !strings.Contains(out.String(), "active: localization") {
 		t.Errorf("regen must preserve the active selection, got:\n%s", out.String())
+	}
+}
+
+func TestInstructionsSwitchPreservesAntigravityEditGuidanceOnlyForAntigravity(t *testing.T) {
+	home, _ := sandboxInstructionsEnv(t)
+	t.Setenv("CODEX_HOME", "")
+
+	agPath := antigravity.GlobalInstructionsPath(home)
+	codexPath := codex.GlobalInstructionsPath(home)
+	for _, p := range []string{agPath, codexPath} {
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(agents.GlobalRulesStartMarker+"\nold\n"+agents.GlobalRulesEndMarker+"\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	for _, profile := range []string{"core", "localization", "full"} {
+		cmd, _, _ := captureCmd()
+		if err := runInstructionsSwitch(cmd, []string{profile}); err != nil {
+			t.Fatalf("switch %s: %v", profile, err)
+		}
+		agData, err := os.ReadFile(agPath)
+		if err != nil {
+			t.Fatalf("read antigravity rules (%s): %v", profile, err)
+		}
+		agText := string(agData)
+		if strings.Contains(agText, "Mutate only with `edit` or `refactor`") {
+			t.Errorf("antigravity rules (%s) still mandate exclusive MCP edits", profile)
+		}
+		for _, want := range []string{`edit(operation:"file")`, `operation:"batch"`, "edit_file", "write_file", "400"} {
+			if !strings.Contains(agText, want) {
+				t.Errorf("antigravity rules (%s) missing %q", profile, want)
+			}
+		}
+
+		codexData, err := os.ReadFile(codexPath)
+		if err != nil {
+			t.Fatalf("read codex rules (%s): %v", profile, err)
+		}
+		if strings.Contains(string(codexData), "mid-stream 400") {
+			t.Errorf("codex rules (%s) unexpectedly received Antigravity fallback prose", profile)
+		}
 	}
 }
