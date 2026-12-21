@@ -7,7 +7,6 @@ import (
 	"os"
 	"strings"
 
-	"github.com/mark3labs/mcp-go/mcp"
 	"github.com/zzet/gortex/internal/gitcmd"
 	"github.com/zzet/gortex/internal/gitstate"
 	"github.com/zzet/gortex/internal/graphview"
@@ -30,16 +29,6 @@ func (s *Server) isBatchContinuation(batch *batchRequest) bool {
 	}
 	_, found, err := readBatchManifest(batch.id)
 	return found || err != nil
-}
-
-func (s *Server) batchRequestArguments(req *mcp.CallToolRequest) map[string]any {
-	args := req.GetArguments()
-	if isFacadeToolName(req.Params.Name) {
-		if spec, ok := s.viewFacadeOperation(req); ok {
-			return normalizeFacadeArguments(spec, args)
-		}
-	}
-	return args
 }
 
 func batchRequestID(args map[string]any) string {
@@ -89,7 +78,7 @@ func (s *Server) resumeBatchContinuation(ctx context.Context) (context.Context, 
 		// A routed contender can lose to a physical owner, or vice versa.
 		selector := graphview.Selector{Kind: graphview.SelectorWorktree, CheckoutID: mutation.checkoutID}
 		var err error
-		control, err = s.resolveCheckoutControlScope(catalog, selector, nil)
+		control, err = s.lookupCheckoutControlScope(catalog, selector, "")
 		if err != nil {
 			return catalog, err
 		}

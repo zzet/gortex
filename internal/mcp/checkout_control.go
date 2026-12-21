@@ -199,6 +199,16 @@ func checkoutControlPath(req *mcp.CallToolRequest) string {
 }
 
 func (s *Server) resolveCheckoutControlScope(ctx context.Context, selector graphview.Selector, req *mcp.CallToolRequest) (*checkoutControlScope, error) {
+	var reindexPath string
+	if selector.Kind == graphview.SelectorAuto && s.checkoutControlOperation(req) == "reindex_repository" {
+		reindexPath = checkoutControlPath(req)
+	}
+	return s.lookupCheckoutControlScope(ctx, selector, reindexPath)
+}
+
+// A continuation already has a checkout ID. Only a reindex request can
+// override automatic CWD selection with a path from tool arguments.
+func (s *Server) lookupCheckoutControlScope(ctx context.Context, selector graphview.Selector, reindexPath string) (*checkoutControlScope, error) {
 	if s.materializer == nil || s.materializer.Catalog == nil {
 		if selector.Kind == graphview.SelectorAuto {
 			return nil, nil
@@ -214,12 +224,10 @@ func (s *Server) resolveCheckoutControlScope(ctx context.Context, selector graph
 		found = err == nil
 	case graphview.SelectorAuto:
 		path := SessionCWDFromContext(ctx)
-		if s.checkoutControlOperation(req) == "reindex_repository" {
-			if explicit := checkoutControlPath(req); explicit != "" {
-				path, err = s.checkoutControlReindexPath(ctx, path, explicit)
-				if err != nil {
-					return nil, err
-				}
+		if reindexPath != "" {
+			path, err = s.checkoutControlReindexPath(ctx, path, reindexPath)
+			if err != nil {
+				return nil, err
 			}
 		}
 		if path == "" {

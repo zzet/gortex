@@ -27,17 +27,20 @@ func (s *Server) resolvePhysicalBatchPath(ctx context.Context, rawPath string) (
 		if err != nil || filepath.Join(view.viewRoot, rel) != filepath.Clean(rawPath) {
 			return "", "", fmt.Errorf("%w: %q is outside selected working copy", errPathEscape, rawPath)
 		}
-	} else if s.multiIndexer != nil {
-		slash := filepath.ToSlash(rawPath)
-		prefix := matchedRepoPrefix(s.multiIndexer, slash)
-		switch prefix {
-		case "":
-			bare = true
-		case view.sourceRepoPrefix:
-			rel = filepath.Clean(slash[len(prefix)+1:])
-		default:
-			return "", "", fmt.Errorf("%w: %q is outside selected working copy", errPathEscape, rawPath)
+	} else {
+		root := requestViewPathRoot(ctx)
+		shadowed := func(first string) bool {
+			exists, err := physicalBatchCandidate(view.viewRoot, first, view.sourceRootInfo)
+			return err != nil || exists
 		}
+		c := classifyRelativeViewPath(s.repoPrefixesSnapshot(), root, SessionCWDFromContext(ctx), s.primaryRootForView(root), rawPath, false, shadowed)
+		switch c.kind {
+		case viewPathEscaped, viewPathTrackedForeign:
+			return "", "", fmt.Errorf("%w: %q is outside selected working copy", errPathEscape, rawPath)
+		case viewPathBare:
+			bare = s.multiIndexer != nil
+		}
+		rel = filepath.Clean(filepath.FromSlash(c.rel))
 	}
 	if rel == "." || !filepath.IsLocal(rel) {
 		return "", "", fmt.Errorf("%w: %q is not a file within the selected working copy", errPathEscape, rawPath)
@@ -60,11 +63,7 @@ func (s *Server) resolvePhysicalBatchPath(ctx context.Context, rawPath string) (
 	if err := s.guardSymlinkWithinRepo(ctx, absPath); err != nil {
 		return "", "", err
 	}
-	relPath = filepath.ToSlash(rel)
-	if view.sourceRepoPrefix != "" {
-		relPath = view.sourceRepoPrefix + "/" + relPath
-	}
-	return absPath, relPath, nil
+	return absPath, joinRepoPrefix(view.sourceRepoPrefix, filepath.ToSlash(rel)), nil
 }
 
 // As in anchorUnprefixedExisting, a bare path across repositories must

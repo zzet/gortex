@@ -35,7 +35,7 @@ func (s *Server) withBatchRequest(ctx context.Context, req *mcp.CallToolRequest)
 	if batch := batchRequestFromContext(ctx); batch != nil {
 		return ctx, batch, nil
 	}
-	batch, refusal := s.decodeBatchRequest(req)
+	batch, refusal := s.decodeBatchRequest(ctx, req)
 	if refusal != nil {
 		return ctx, nil, refusal
 	}
@@ -97,11 +97,25 @@ func validateBatchControls(req *mcp.CallToolRequest) *mcp.CallToolResult {
 	})
 }
 
-func (s *Server) decodeBatchRequest(req *mcp.CallToolRequest) (*batchRequest, *mcp.CallToolResult) {
+func (s *Server) decodeBatchRequest(ctx context.Context, req *mcp.CallToolRequest) (*batchRequest, *mcp.CallToolResult) {
 	if refusal := validateBatchControls(req); refusal != nil {
 		return nil, refusal
 	}
-	args := s.batchRequestArguments(req)
+	args := req.GetArguments()
+	if req.Params.Name == "edit" {
+		// The deadline boundary runs before facade dispatch. Preserve its
+		// selector errors and public field names before selecting authority.
+		if spec, ok := s.viewFacadeOperation(req); ok {
+			if refusal := s.rejectInertFacadeSelector(ctx, spec, args); refusal != nil {
+				return nil, refusal
+			}
+			normalized := normalizeFacadeArguments(spec, args)
+			if refusal := validateFacadeEditArguments(spec.Operation, normalized, nil); refusal != nil {
+				return nil, refusal
+			}
+			args = normalized
+		}
+	}
 	batch := &batchRequest{id: batchRequestID(args)}
 	if batch.id != "" {
 		if err := validateBatchTransactionID(batch.id); err != nil {
@@ -118,9 +132,6 @@ func (s *Server) decodeBatchRequest(req *mcp.CallToolRequest) (*batchRequest, *m
 	edits, err := parseBatchEdits(raw)
 	if err != nil {
 		return nil, batchEditInvalidArgumentResult(err)
-	}
-	if len(edits) == 0 {
-		return nil, mcp.NewToolResultError("edits array is empty")
 	}
 	batch.edits, batch.textOnly = edits, true
 	for _, edit := range edits {

@@ -121,6 +121,42 @@ func TestPhysicalBatchPreviewConfinement(t *testing.T) {
 	requireWorktreeBatchFile(t, f.worktree, "caller.go", "package repo\n\nfunc CallerNew() { New() }\n", 0o640)
 }
 
+func TestPhysicalBatchWorktreeAlias(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		shadowed bool
+	}{{"alias", false}, {"real directory", true}} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newWorktreeBatchFixture(t)
+			defer freezePhysicalBatchRoute(t, f, "cold")()
+			alias := filepath.Base(f.worktree)
+			want := "edit.go"
+			if tc.shadowed {
+				want = alias + "/edit.go"
+				require.NoError(t, os.Mkdir(filepath.Join(f.worktree, alias), 0o755))
+				require.NoError(t, os.WriteFile(filepath.Join(f.worktree, want), []byte(primitiveWorktreeSource), 0o600))
+			}
+			cwd := filepath.Dir(f.worktree)
+			call := func(preview bool) map[string]any {
+				args := worktreeBatchArgs([]any{physicalPathEdit(alias+"/edit.go", "New", "Changed")}, "alias-edit")
+				args["view"] = map[string]any{"kind": "worktree", "checkout_id": f.checkoutID}
+				args["dry_run"] = preview
+				return lifecycleResultPayload(t, f.facade(t, cwd, "edit", args))
+			}
+			preview := call(true)
+			require.EqualValues(t, 0, preview["conflicts"])
+			require.Equal(t, "repo/"+want, preview["plan"].([]any)[0].(map[string]any)["path"])
+			written := call(false)
+			require.Equal(t, "committed", written["disk_status"], "%+v", written)
+			requireWorktreeBatchFile(t, f.worktree, want, "package repo\n\nfunc Changed() {}\n", 0o600)
+			requireWorktreeBatchFile(t, f.primary, "edit.go", "package repo\n\nfunc Old() {}\n", 0o600)
+			if tc.shadowed {
+				requireWorktreeBatchFile(t, f.worktree, "edit.go", primitiveWorktreeSource, 0o600)
+			}
+		})
+	}
+}
+
 func TestPhysicalBatchBarePaths(t *testing.T) {
 	f := newWorktreeBatchFixture(t)
 	other := wsRepo(t, "other", "checkout-mutations", "Foreign")

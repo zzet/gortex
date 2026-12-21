@@ -94,11 +94,11 @@ func BenchmarkPhysicalBatchCommit(b *testing.B) {
 // public payload so the continuation has to match the original fingerprint.
 func (f *batchBenchFixture) physicalInput(t *batchBench) (context.Context, []batchEditItem) {
 	req := f.request(false)
-	edits, err := parseBatchEdits(f.srv.batchRequestArguments(&req)["edits"])
-	require.NoError(t, err)
 	ctx, _ := physicalBatchSelection(t, f.realCheckoutMutationFixture)
+	batch, refusal := f.srv.decodeBatchRequest(ctx, &req)
+	require.Nil(t, refusal)
 	ctx, _, _ = f.srv.withEditAcknowledgement(ctx)
-	return ctx, edits
+	return ctx, batch.edits
 }
 
 type physicalBenchEvents struct {

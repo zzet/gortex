@@ -298,13 +298,16 @@ func TestPhysicalBatchNeverAdmitsTextPrefix(t *testing.T) {
 
 func TestPhysicalBatchPinsUnpublishedHeadAndPreservesSibling(t *testing.T) {
 	f := publicAdmissionFixture(t, "edit")
-	open := freezePhysicalBatchRoute(t, f, "active")
+	// Activation can refresh the Git index even with graph builds gated.
+	// Make the unrelated commit between coordinators, while the route is frozen.
+	require.NoError(t, f.srv.lifecycle.Close())
 	before, found, err := f.store.Catalog().GetCheckoutRoute(t.Context(), f.checkoutID)
 	require.NoError(t, err)
 	require.True(t, found)
 	require.NoError(t, os.WriteFile(filepath.Join(f.worktree, "unrelated.txt"), []byte("unrelated commit\n"), 0o644))
 	checkoutMutationGit(t, f.worktree, "add", "unrelated.txt")
 	checkoutMutationGit(t, f.worktree, "commit", "-m", "unrelated commit")
+	open := startGatedPhysicalBatchRoute(t, f, "active")
 	const sibling = "package repo\n\nfunc SiblingSave() {}\n"
 	require.NoError(t, os.WriteFile(filepath.Join(f.worktree, "sibling.go"), []byte(sibling), 0o600))
 	route, found, err := f.store.Catalog().GetCheckoutRoute(t.Context(), f.checkoutID)

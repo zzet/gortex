@@ -42,8 +42,15 @@ func requireRoutedBatchJournal(t testing.TB, id string) batchTransactionReceipt 
 // cannot silently warm a generation-zero case before admission or replay.
 func freezePhysicalBatchRoute(t testing.TB, f *realCheckoutMutationFixture, route string) func() {
 	t.Helper()
-	ctx := t.Context()
 	require.NoError(t, f.srv.lifecycle.Close())
+	return startGatedPhysicalBatchRoute(t, f, route)
+}
+
+// Start from the catalog left by the stopped coordinator, without allowing
+// the replacement coordinator to publish before the test releases its gate.
+func startGatedPhysicalBatchRoute(t testing.TB, f *realCheckoutMutationFixture, route string) func() {
+	t.Helper()
+	ctx := t.Context()
 	catalog := f.store.Catalog()
 	active, found, err := catalog.GetCheckoutRoute(ctx, f.checkoutID)
 	require.NoError(t, err)
