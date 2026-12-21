@@ -374,6 +374,10 @@ func isDir(p string) bool {
 // against the link's directory; resolution gives up after 40 links.
 func resolveLinksLenient(p string) string {
 	p = filepath.Clean(p)
+	// An existing link-free path stops the walk below at its first step.
+	if pathkey.NoSymlinks(p) {
+		return p
+	}
 	for hops := 0; hops < 40; hops++ {
 		next, followed := followFirstLink(p)
 		if !followed {

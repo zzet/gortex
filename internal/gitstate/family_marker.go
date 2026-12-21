@@ -99,7 +99,7 @@ func ResolveFamilyDirsFromMarker(dir string) (FamilyMarker, bool) {
 	if !ok {
 		return FamilyMarker{}, false
 	}
-	root, err := filepath.EvalSymlinks(root)
+	root, err := pathkey.EvalSymlinks(root)
 	if err != nil {
 		return FamilyMarker{}, false
 	}
@@ -142,7 +142,7 @@ func ResolveFamilyDirsFromMarker(dir string) (FamilyMarker, bool) {
 // mainCheckoutMarker reads a .git directory: the family's common directory,
 // which never carries a commondir file of its own.
 func mainCheckoutMarker(root, dotGit string) (FamilyMarker, bool) {
-	gitDir, err := filepath.EvalSymlinks(dotGit)
+	gitDir, err := pathkey.EvalSymlinks(dotGit)
 	if err != nil {
 		return FamilyMarker{}, false
 	}
@@ -163,7 +163,7 @@ func linkedCheckoutMarker(root, dotGit string) (FamilyMarker, bool) {
 	if !ok {
 		return FamilyMarker{}, false
 	}
-	gitDir, err := filepath.EvalSymlinks(resolveAgainst(root, target))
+	gitDir, err := pathkey.EvalSymlinks(resolveAgainst(root, target))
 	if err != nil || filepath.Base(filepath.Dir(gitDir)) != "worktrees" {
 		return FamilyMarker{}, false // a submodule's modules/<name>, or no admin entry
 	}
@@ -171,7 +171,7 @@ func linkedCheckoutMarker(root, dotGit string) (FamilyMarker, bool) {
 	if !ok {
 		return FamilyMarker{}, false
 	}
-	commonDir, err := filepath.EvalSymlinks(resolveAgainst(gitDir, common))
+	commonDir, err := pathkey.EvalSymlinks(resolveAgainst(gitDir, common))
 	if err != nil || !pathkey.SamePathIdentity(filepath.Dir(gitDir), filepath.Join(commonDir, "worktrees")) {
 		return FamilyMarker{}, false
 	}
@@ -179,7 +179,7 @@ func linkedCheckoutMarker(root, dotGit string) (FamilyMarker, bool) {
 	if !ok {
 		return FamilyMarker{}, false
 	}
-	back, err := filepath.EvalSymlinks(resolveAgainst(gitDir, backlink))
+	back, err := pathkey.EvalSymlinks(resolveAgainst(gitDir, backlink))
 	if err != nil || filepath.Base(back) != ".git" || !pathkey.SamePathIdentity(filepath.Dir(back), root) {
 		return FamilyMarker{}, false
 	}
