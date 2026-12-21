@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"unicode"
 )
 
 // Multiline redaction is limited to config leaves. Keep their newline count
@@ -195,7 +196,8 @@ func redactDotenvQuotes(body string, shell bool) (string, int) {
 		end := nextClose[i][col]
 		// Once another assignment opens a quoted value, its continuations
 		// cannot establish the previous assignment's closing delimiter.
-		if credential && end >= 0 && nextQuoted[i] < end {
+		if end >= 0 && nextQuoted[i] < end &&
+			(credential || !verifiedDotenvInterior(lines, assignments, nextClose, nextQuoted, i, end, quote, shell)) {
 			end = -1
 		}
 		if end >= 0 {
@@ -215,6 +217,32 @@ func redactDotenvQuotes(body string, shell bool) (string, int) {
 		return body, 0
 	}
 	return strings.Join(lines, ""), hits
+}
+
+// A benign outer value may contain other assignment-shaped text. Skip it
+// only when every competing quoted assignment uses a different delimiter
+// and is independently bounded before the outer close.
+func verifiedDotenvInterior(lines []string, assignments [][]int, nextClose [][3]int, nextQuoted []int, first, end int, outerQuote byte, shell bool) bool {
+	for i := nextQuoted[first]; i < end; i = nextQuoted[i] {
+		start := assignments[i][1]
+		quote := lines[i][start]
+		if quote == outerQuote {
+			return false
+		}
+		close, ambiguous := dotenvLineClose(lines[i][start+1:], quote, shell)
+		if ambiguous {
+			return false
+		}
+		if close >= 0 {
+			continue
+		}
+		col := strings.IndexByte("\"'`", quote)
+		closeLine := nextClose[i][col]
+		if closeLine < 0 || closeLine >= end || nextQuoted[i] < closeLine {
+			return false
+		}
+	}
+	return true
 }
 
 func hasQuotedDotenvCredential(body string) bool {
@@ -245,7 +273,7 @@ func dotenvLineClose(line string, quote byte, shell bool) (int, bool) {
 		if line[i] != quote {
 			continue
 		}
-		tail := strings.TrimSpace(line[i+1:])
+		tail := strings.TrimLeftFunc(line[i+1:], unicode.IsSpace)
 		if tail == "" || tail[0] == '#' || (shell && strings.ContainsRune(";&|)", rune(tail[0]))) {
 			return i, ambiguous
 		}

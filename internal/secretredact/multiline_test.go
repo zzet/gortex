@@ -193,3 +193,27 @@ func TestConfigLeafDotenvQuotedEscapeVariants(t *testing.T) {
 		t.Errorf("incorrect quoted escape handling: %q", got)
 	}
 }
+
+func TestConfigLeafDotenvDoesNotSkipCompetingCredential(t *testing.T) {
+	for _, tc := range []struct {
+		name, input string
+	}{
+		{
+			"same delimiter",
+			"NOTES=\"unresolved outer\nAPI_TOKEN=\"credential starts\ninert fixture value B71\"\nPORT=fixture-after\n",
+		},
+		{
+			"overlapping different delimiters",
+			"NOTES=\"unresolved outer\nAPI_TOKEN='credential starts\ninert fixture value B71\npossible outer\"\nverified inner'\nPORT=fixture-after\n",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, hits := ConfigLeaf("fixture.env", tc.input)
+			if hits == 0 || strings.Contains(got, "inert fixture value B71") ||
+				!strings.Contains(got, "PORT=fixture-after") ||
+				strings.Count(got, "\n") != strings.Count(tc.input, "\n") {
+				t.Errorf("competing credential or neighboring text mishandled: %q", got)
+			}
+		})
+	}
+}
