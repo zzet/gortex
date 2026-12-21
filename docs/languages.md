@@ -7,7 +7,7 @@ variables) into the graph, and records `imports` / `calls` edges.
 Three engine tiers are used, in order of decreasing extraction depth:
 
 - **bespoke tree-sitter** (over 30 languages) — full concrete syntax tree via a
-  vendored grammar with syntax tree walks or S-expression queries. Produces high-fidelity
+  compiled grammar with syntax tree walks or S-expression queries. Produces high-fidelity
   symbols, resolved call edges, ORM/contract/dataflow extraction, and accurate
   node ranges. Languages: Go, TypeScript, JavaScript, Imba, Python, Rust, Java, C#,
   Kotlin, Swift, Scala, PHP, Ruby, Elixir, C, C++, Dart, OCaml, Lua, Bash, SQL,
@@ -198,7 +198,7 @@ an exported `declare function` signature can be the call target.
 
 ### Imba
 
-Imba (`.imba` and `.imba2`) uses the [Imba grammar](https://github.com/imba/tree-sitter-imba/tree/19185dc5137c8fffe356bcada4b5d52cee5922c3).
+Imba (`.imba` and `.imba2`) uses the [Imba Tree-sitter module](https://github.com/gortexhq/tree-sitter-imba).
 Imba accepts both tabs and spaces for indentation. Gortex treats tags as
 types with fields and methods. A lowercase tag such as `<widget>` refers
 to a custom tag when `tag widget` is declared in the same file, even if
@@ -220,21 +220,13 @@ matching file names in the same directory. Existing JavaScript files pick
 up this marker when they change or the repository is reindexed.
 
 Gortex supports raw AST search, selective function body compression, and
-splitting long functions into chunks. The generated C tables ship with the
-binary. To check them against the pinned revision in [NOTICE](../NOTICE),
-run the following command from the repository root. Add `--write` to update
-the parser tables after changing grammar rules.
+splitting long functions into chunks. The Go module includes the generated parser
+and external scanner. See the [grammar repository](https://github.com/gortexhq/tree-sitter-imba#readme)
+for the source revision and instructions for running the grammar tests.
 
-```sh
-python3 scripts/regenerate-imba-grammar.py /path/to/tree-sitter-imba --tree-sitter /path/to/tree-sitter-0.19.5
-```
-
-The Imba scanner supports LF and CRLF, counts spaces on space-indented
-lines and preserves 16-bit indentation levels. It treats padding after tabs
-as content and recognizes callback blocks that end next to a closing
-parenthesis. When running Imba's upstream corpus in the Tree-sitter CLI, use a temporary
-scanner copy with default symbol visibility so the CLI can load its external
-functions.
+The scanner supports LF and CRLF, counts spaces on space-indented lines
+and preserves 16-bit indentation levels. It treats padding after tabs as
+content and recognizes callback blocks next to a closing parenthesis.
 
 ### Nuxt app auto-imports
 

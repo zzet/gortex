@@ -533,6 +533,8 @@ github.com/gortexhq/tree-sitter-dart v0.1.0 h1:ShxyK3TIz902Ija4wk/7NUbvOupKJCLfV
 github.com/gortexhq/tree-sitter-dart v0.1.0/go.mod h1:CHEa22goijYsI5qbnWlOfRd/I44RLtXx+dEebBbVmD4=
 github.com/gortexhq/tree-sitter-dockerfile v0.1.0 h1:JP3lyPGZWeWH6oVozJEMPh8vnUuGExi5JpMrIQQ/NEw=
 github.com/gortexhq/tree-sitter-dockerfile v0.1.0/go.mod h1:LPGXdkH3QCZP15EoC14/aesNE2KpuDDlc60qtpQR0l8=
+github.com/gortexhq/tree-sitter-imba v0.1.0 h1:LJlYS8Y2mdgzC51ACFHtbkPvUecLNAKifQQO4hLUonI=
+github.com/gortexhq/tree-sitter-imba v0.1.0/go.mod h1:kjbq0xn3hpYBqNQzc3d7DKhLK4iTk/HMaMpP9b6H3gk=
 github.com/gortexhq/tree-sitter-markdown v0.1.0 h1:9pSy8udXugLRMi+D/SVOwhH2hTpnaTsIMwJXtouROwc=
 github.com/gortexhq/tree-sitter-markdown v0.1.0/go.mod h1:Q54I5ssPdVKa2WC559bXZP5L1TbJgQjgbEYbnq/ycR0=
 github.com/gortexhq/tree-sitter-org-mode v0.1.0 h1:b1d1bRCnjC+eoq5SwdTPyjy8hekxiXmKvB1/nV7f/iY=

@@ -1,16 +1,12 @@
-// Package imba binds the vendored tree-sitter-imba grammar.
+// Package imba exposes the Tree-sitter grammar for Imba.
 package imba
 
-// typedef struct TSLanguage TSLanguage;
-// const TSLanguage *tree_sitter_imba(void);
-import "C"
-
 import (
-	"unsafe"
-
+	tree_sitter_imba "github.com/gortexhq/tree-sitter-imba/bindings/go"
 	"github.com/zzet/gortex/internal/parser/tsitter"
 )
 
+// GetLanguage returns the compiled Imba language.
 func GetLanguage() *tsitter.Language {
-	return tsitter.NewLanguage(unsafe.Pointer(C.tree_sitter_imba()))
+	return tsitter.NewLanguage(tree_sitter_imba.Language())
 }

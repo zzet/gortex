@@ -8,16 +8,6 @@ LICENSE.md). It includes software developed by third parties.
 
 Bundled (vendored) dependencies:
 
-* internal/parser/tsitter/imba/
-  tree-sitter-imba from imba/tree-sitter-imba, src
-  Revision 19185dc5137c8fffe356bcada4b5d52cee5922c3
-  Adapted for indentation, ranges, callbacks, expressions and inline markup.
-  Scanner adapted for CRLF and 16-bit indentation and dedent state.
-  MIT as declared by package.json, Cargo.toml and tree-sitter.json.
-  License text in internal/parser/tsitter/imba/LICENSE
-  Includes the Tree-sitter parser header (c) 2018-2024 Max Brunsfeld.
-  MIT license in internal/parser/tsitter/LICENSE.tree-sitter
-
 * internal/thirdparty/renameio/
   Atomic file replacement helpers.
   Copyright 2018 Google Inc.
