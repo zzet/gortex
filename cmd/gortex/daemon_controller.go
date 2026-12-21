@@ -1276,6 +1276,9 @@ func (c *realController) status(ctx context.Context, waitForAggregate bool) (dae
 		health := c.health.Snapshot()
 		resp.Health = &health
 	}
+	if mw := c.watcher(); mw != nil {
+		applyWatcherStatus(&resp, mw.RepoWatchStatuses())
+	}
 	if c.multiIndexer != nil {
 		resp.RepositoryLanes = c.multiIndexer.RepositoryLanes()
 		topology := c.multiIndexer.ReachTopology()
@@ -2511,6 +2514,14 @@ func (c *realController) startAndAttachWatcherWith(ctx context.Context, mw *inde
 }
 
 func (c *realController) configureWatcher(mw *indexer.MultiWatcher) {
+	if c.health != nil {
+		c.health.setWatchStatuses(func() map[string]indexer.RepoWatchStatus {
+			if live := c.watcher(); live != nil {
+				return live.RepoWatchStatuses()
+			}
+			return nil
+		})
+	}
 	if c.lifecycle == nil {
 		return
 	}

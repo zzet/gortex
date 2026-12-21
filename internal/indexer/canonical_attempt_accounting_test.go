@@ -1,3 +1,5 @@
+//go:build !gortex_indexer_sharded || gortex_indexer_shard2
+
 package indexer
 
 import (
@@ -8,15 +10,6 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.uber.org/zap/zapcore"
 )
-
-func controlledAttemptWindow(t *testing.T) (*PublicationStamps, time.Time, canonicalAttemptWindow) {
-	t.Helper()
-	s, origin, _ := completeControlledAttempt(t)
-	s.mu.Lock()
-	evidence := s.freezeAttemptEvidence(origin)
-	s.mu.Unlock()
-	return s, origin, canonicalAttemptWindow{startNS: 1e6, endNS: 31e6, ticket: 1, accounting: evidence}
-}
 
 func TestCanonicalAttemptAccountingProjectsOnlyActualAcceptedP(t *testing.T) {
 	_, _, window := controlledAttemptWindow(t)

@@ -49,8 +49,8 @@ type Repo struct {
 // Contract is one HTTP/gRPC/topic/etc producer or consumer site.
 // Field set mirrors the `contracts` MCP tool's response shape.
 type Contract struct {
-	Type     string `json:"type"`           // http | grpc | graphql | topic | ws | …
-	Role     string `json:"role"`           // provider | consumer
+	Type     string `json:"type"` // http | grpc | graphql | topic | ws | …
+	Role     string `json:"role"` // provider | consumer
 	Repo     string `json:"repo,omitempty"`
 	Method   string `json:"method,omitempty"`
 	Path     string `json:"path,omitempty"`
@@ -62,11 +62,11 @@ type Contract struct {
 
 // ContractFilter narrows ListContracts. Empty fields = no filter.
 type ContractFilter struct {
-	Role    string // provider | consumer
-	Type    string // http | grpc | …
-	Method  string
-	Path    string
-	Limit   int
+	Role   string // provider | consumer
+	Type   string // http | grpc | …
+	Method string
+	Path   string
+	Limit  int
 }
 
 // Dep is one outgoing dependency (call/import/reference) of a symbol.

@@ -1940,7 +1940,7 @@ func (s *Server) handleAtomicBatchEdit(ctx context.Context, req mcp.CallToolRequ
 		return batchEditInvalidArgumentResult(err), nil
 	}
 	if len(edits) == 0 {
-		return mcp.NewToolResultError("edits array is empty"), nil
+		return batchEditInvalidArgumentResult(&batchEditDroppedError{total: 0}), nil
 	}
 	if dryRun, _ := args["dry_run"].(bool); dryRun {
 		s.noteAcknowledgementParser(ctx, "not_applicable_text_splice")

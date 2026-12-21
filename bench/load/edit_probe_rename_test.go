@@ -203,6 +203,20 @@ func TestEditProbeRenameTextOracleRejectsPreEditName(t *testing.T) {
 				if editProbeCorrect("text", map[string]any{"matches": []any{row}}, c, step, plan.Callee) {
 					t.Fatal("func keyword matched inside a longer identifier")
 				}
+				for line, want := range map[string]bool{
+					"// func " + step.Marker:                   false,
+					"/* " + declaration + " */":                false,
+					fmt.Sprintf("const s = %q", declaration):   false,
+					"const s = `" + declaration + "`":          false,
+					"/* note */ " + declaration:                true,
+					"func\t" + step.Marker + "() {}":           true,
+					"func /* note */ " + step.Marker + "() {}": true,
+				} {
+					row["text"] = line
+					if got := editProbeCorrect("text", map[string]any{"matches": []any{row}}, c, step, plan.Callee); got != want {
+						t.Errorf("text oracle for %q = %v, want %v", line, got, want)
+					}
+				}
 			}
 		})
 	}

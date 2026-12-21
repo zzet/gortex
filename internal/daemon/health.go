@@ -58,6 +58,10 @@ const (
 	// repository index stopped after its attempt bound; queries over it may
 	// be incomplete until it is indexed again.
 	HealthReasonRecoveryStopped = "recovery_stopped"
+	// HealthReasonWatcherPollerFallback: a repository's native filesystem
+	// watcher fell back to the adaptive poller; live watching is retried in
+	// the background. Non-terminal (/healthz stays 200).
+	HealthReasonWatcherPollerFallback = "watcher_poller_fallback"
 )
 
 // HealthReason is one reason a daemon is not fully healthy.

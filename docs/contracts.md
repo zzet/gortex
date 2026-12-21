@@ -28,7 +28,7 @@ An env-var read with an inline default (`os.getenv("X", d)`, `os.environ.get("X"
 
 An HTTP consumer targeting an external third-party host (a concrete public hostname or IP from a literal URL or unambiguous same-file URL constant) carries `host` and `external: true`. Unmatched consumers to an external host are listed in `contracts list` (and still pair when a provider matches), but `contracts check` and `contracts validate` do not report them as orphans — unless another consumer to that same host pairs with a workspace provider, in which case the host is treated as a workspace domain and unmatched calls to it stay visible as orphans. Unresolved dynamic root calls with no literal path segment (such as `f"{server}/{topic}"`) are skipped.
 
-A contract declared in a test file (`*_test.go`, `*.test.ts`, anything under `test/`, `tests/`, ...) or under `testdata/`, such as a route on an `httptest` fake server, is listed in `contracts list` and still pairs, but `contracts check` and `contracts validate` do not report it as an orphan.
+A contract declared in a test file (`*_test.go`, `*.test.ts`, anything under `test/`, `tests/`, ...) or under `testdata/`, `bench/fixtures/` or `__fixtures__/`, such as a route on an `httptest` fake server, is listed in `contracts list` and still pairs, but `contracts check` and `contracts validate` do not report it as an orphan.
 
 ### Ignoring expected orphans
 

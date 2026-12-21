@@ -238,10 +238,10 @@ var languageKindMap = map[string]map[string]graph.NodeKind{
 		"type_declaration":   graph.KindType,
 	},
 	"objc": {
-		"class_interface":          graph.KindType,
-		"class_implementation":     graph.KindType,
-		"method_declaration":       graph.KindMethod,
-		"method_definition":        graph.KindMethod,
+		"class_interface":           graph.KindType,
+		"class_implementation":      graph.KindType,
+		"method_declaration":        graph.KindMethod,
+		"method_definition":         graph.KindMethod,
 		"implementation_definition": graph.KindFunction,
 	},
 	"al": {

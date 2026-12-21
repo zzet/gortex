@@ -135,6 +135,12 @@ func TestConfig_ActiveCustom_PresetResolution(t *testing.T) {
 		t.Errorf("notholy preset: %+v ok=%v profile=%v", cp, ok, ProfileFor(nh))
 	}
 
+	sr := Config{Provider: "scrokroad"}
+	cp, ok = sr.ActiveCustom()
+	if !ok || cp.BaseURL != "https://api.scrokroad.com/v1" || cp.Model != "deepseek-v4.1-flash-uncensored" || cp.APIKeyEnv != "SCROKROAD_API_KEY" || cp.SchemaMode != "prompt" || cp.ReasoningEffort != "none" || ProfileFor(sr) != ProfileFrontier {
+		t.Errorf("scrokroad preset: %+v ok=%v profile=%v", cp, ok, ProfileFor(sr))
+	}
+
 	opper := Config{Provider: "opper"}
 	cp, ok = opper.ActiveCustom()
 	if !ok || cp.BaseURL != "https://api.opper.ai/v3/compat" || cp.Model != "gpt-6.1-terra" || cp.APIKeyEnv != "OPPER_API_KEY" || cp.SchemaMode != "json_schema" || ProfileFor(opper) != ProfileFrontier {
@@ -270,5 +276,21 @@ func TestConfig_RequestyUserCustomWins(t *testing.T) {
 	cp, ok := c.ActiveCustom()
 	if !ok || cp.BaseURL != "https://mine.example/v1" || cp.Model != "my-model" || cp.APIKeyEnv != "" {
 		t.Errorf("user entry must win over preset and legacy block: %+v", cp)
+	}
+}
+
+func TestXinduGroupModelOverride(t *testing.T) {
+	base := Config{Provider: "xindu"}
+	cp, ok := base.ActiveCustom()
+	if !ok || cp.BaseURL != "https://xindu.xyz/v1" || cp.APIKeyEnv != "XINDU_API_KEY" ||
+		cp.SchemaMode != "prompt" || cp.Model != "gpt-6.1-sol" || ProfileFor(base) != ProfileFrontier {
+		t.Fatalf("unexpected Xindu preset: %+v", cp)
+	}
+	// A per-request choice in one group must not rewrite the shipped default.
+	override := base.WithModel("group/model-id")
+	selected, ok := override.ActiveCustom()
+	if !ok || selected.Model != "group/model-id" || selected.APIKeyEnv != cp.APIKeyEnv ||
+		selected.SchemaMode != "prompt" || base.ActiveModel() != cp.Model {
+		t.Fatalf("unexpected group selection: %+v, default %q", selected, base.ActiveModel())
 	}
 }

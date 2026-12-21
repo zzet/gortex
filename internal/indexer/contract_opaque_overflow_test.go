@@ -1,3 +1,5 @@
+//go:build !gortex_indexer_sharded || gortex_indexer_shard2
+
 package indexer
 
 import (
@@ -11,14 +13,6 @@ import (
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/viewmetrics"
 )
-
-func opaqueTestReceipt(t *testing.T, source string, keys map[string]string) graph.ContractBoundaryReceipt {
-	t.Helper()
-	receipt := &contractBoundaryReceipt{Version: contractBoundaryReceiptVersion, FilePath: "fixture/routes.go", Source: contractInputHash([]byte(source)), Policy: "current-policy", ProducedInputs: keys}
-	row, err := contractCoreStoredReceipt("fixture", "", contractCoreInputChange{FilePath: receipt.FilePath, Current: receipt, SourceFingerprint: receipt.Source})
-	require.NoError(t, err)
-	return row
-}
 
 func TestContractOpaqueReceiptBoundsAndSourceIdentity(t *testing.T) {
 	many := make(map[string]string, contractCoreReceiptKeyLimit+1)

@@ -200,16 +200,25 @@ A gateway preset is a built-in, ready-made custom provider for a well-known Open
 | `opper` | `https://api.opper.ai/v3/compat` | `gpt-6.1-terra` | `OPPER_API_KEY` | `frontier` |
 | `requesty` | `https://router.requesty.ai/v1` (EU: `https://router.eu.requesty.ai/v1`) | `openai/gpt-4o-mini` | `REQUESTY_API_KEY` | `frontier` |
 | `runcrate` | `https://api.runcrate.ai/v1` | `deepseek-ai/DeepSeek-V4.1-Flash` | `RUNCRATE_API_KEY` | `frontier` |
+| `scrokroad` | `https://api.scrokroad.com/v1` | `deepseek-v4.1-flash-uncensored` | `SCROKROAD_API_KEY` | `frontier` |
 | `standardcompute` | `https://api.stdcmpt.com/v1` (US: `https://us.stdcmpt.com/v1`) | `deepseek/deepseek-v4-flash` | `STANDARDCOMPUTE_API_KEY` | `frontier` |
 | `teamorouter` | `https://api.teamorouter.com/v1` | `deepseek-v4-flash` | `TEAMOROUTER_API_KEY` | `frontier` |
 | `uberllm` | `https://api.uberllm.dev/v1` | `deepseek/deepseek-v4-flash` | `UBERLLM_API_KEY` | `frontier` |
 | `worldrouter` | `https://inference-api.worldrouter.ai/v1` | `claude-sonnet-4-6:value-lite` | `WORLDROUTER_API_KEY` | `frontier` |
+| `xindu` | `https://xindu.xyz/v1` | `gpt-6.1-sol` | `XINDU_API_KEY` | `frontier` |
+
+For Xindu, use a [Chat Completions group](https://xindu.xyz/docs) and export
+`XINDU_API_KEY`. The default is the example in the Chat documentation.
+If the group uses another model, set `GORTEX_LLM_MODEL` to its exact ID
+from the authenticated `GET /v1/models` list. Image-only keys cannot
+serve these requests. The preset uses prompt-based JSON so it can work
+without a common structured-output schema across group models.
 
 The `kunavo` preset uses `schema_mode: prompt`. The tool-call response schema can leave the `args` object open, which [Claude structured outputs through Kunavo](https://kunavo.com/docs/chat#json-output) reject even with `strict: false`. Gortex puts the schema in the prompt and extracts JSON from the reply.
 
 The `hopscotch` preset uses `schema_mode: prompt` for the same reason: with `json_schema`, its default `anthropic/claude-haiku-5-5` returned HTTP 400 on the tool-call schema (`additionalProperties` must be set to `false` on every object).
 
-The `cheapaimodel`, `impact-relay`, `notholy` and `teamorouter` presets also send `reasoning_effort: none`: their default models reason by default, and the reasoning can use up the small output budget of the `assist` passes before any JSON is written. Kimi models accept `none` too. GLM models always reason: with `none` they returned HTTP 400 or an empty answer, and with the default effort they used up the 192-token expand budget, so they are not a good fit for `assist`.
+The `cheapaimodel`, `impact-relay`, `notholy`, `scrokroad` and `teamorouter` presets also send `reasoning_effort: none`: their default models reason by default, and the reasoning can use up the small output budget of the `assist` passes before any JSON is written. Kimi models accept `none` too. GLM models always reason: with `none` they returned HTTP 400 or an empty answer, and with the default effort they used up the 192-token expand budget, so they are not a good fit for `assist`.
 
 When `llm.provider` names `X`, gortex resolves it in this order: a true built-in provider `X` → your custom provider `X` (global `providers.json`, the opt-in repo-local one, or inline `llm.custom.X`) → the preset `X`. Your own entry always wins over a same-named preset, as a whole — no preset field leaks into it. `GORTEX_LLM_MODEL` / `GORTEX_LLM_EFFORT` apply on top of whichever entry is resolved.
 

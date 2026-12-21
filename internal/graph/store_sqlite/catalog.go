@@ -53,6 +53,8 @@ func (c *Catalog) exec(ctx context.Context, query string, args ...any) (sql.Resu
 		return nil, err
 	}
 	defer c.store.writeMu.Unlock()
+	// Autocommit may succeed even if the driver reports late cancellation.
+	defer c.store.beginCatalogWrite()()
 	return c.store.execActiveWriteLocked(ctx, query, args...)
 }
 
@@ -136,6 +138,7 @@ func (c *Catalog) withTx(ctx context.Context, fn func(tx *sql.Tx) error) error {
 	if err := fn(tx); err != nil {
 		return err
 	}
+	defer c.store.beginCatalogWrite()()
 	if err := tx.Commit(); err != nil {
 		return err
 	}
@@ -366,7 +369,7 @@ func scanCheckout(scan func(...any) error, checkout *Checkout) error {
 // GetCheckout returns one checkout. The bool is false when no row exists.
 func (c *Catalog) GetCheckout(ctx context.Context, checkoutID string) (Checkout, bool, error) {
 	checkout := Checkout{CheckoutID: checkoutID}
-	row := c.store.db.QueryRowContext(ctx, `SELECT `+checkoutColumns+` FROM checkouts WHERE checkout_id = ?`, checkoutID)
+	row := c.store.readPool().QueryRowContext(ctx, `SELECT `+checkoutColumns+` FROM checkouts WHERE checkout_id = ?`, checkoutID)
 	err := scanCheckout(row.Scan, &checkout)
 	if err == sql.ErrNoRows {
 		return Checkout{}, false, nil
@@ -1556,7 +1559,14 @@ SELECT graph_id, repo_prefix, family_id, is_primary_base, active_generation_id, 
 // caller finds the family's primary base and the graph a given checkout owns,
 // neither of which is addressable by a graph id it does not know yet.
 func (c *Catalog) ListDedicatedGraphs(ctx context.Context, familyID string) ([]DedicatedGraph, error) {
-	rows, err := c.store.db.QueryContext(ctx, `
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	cached, epoch, hit := c.store.catalogGraphCache.get(c.store, familyID)
+	if hit {
+		return slices.Clone(cached), nil
+	}
+	rows, err := c.store.catalogReadDB().QueryContext(ctx, `
 SELECT graph_id, owner_checkout_id, repo_prefix, is_primary_base, active_generation_id, state
   FROM dedicated_graphs WHERE family_id = ? ORDER BY graph_id`, familyID)
 	if err != nil {
@@ -1583,6 +1593,7 @@ SELECT graph_id, owner_checkout_id, repo_prefix, is_primary_base, active_generat
 	if err := rows.Err(); err != nil {
 		return nil, err
 	}
+	c.store.catalogGraphCache.put(c.store, familyID, epoch, slices.Clone(out))
 	return out, nil
 }
 
@@ -1746,7 +1757,7 @@ func scanViewGeneration(scan func(...any) error, generation *ViewGeneration) err
 // GetViewGeneration returns one generation.
 func (c *Catalog) GetViewGeneration(ctx context.Context, generationID int64) (ViewGeneration, bool, error) {
 	generation := ViewGeneration{GenerationID: generationID}
-	row := c.store.db.QueryRowContext(ctx,
+	row := c.store.readPool().QueryRowContext(ctx,
 		`SELECT `+viewGenerationColumns+` FROM view_generations WHERE generation_id = ?`,
 		generationID)
 	err := scanViewGeneration(row.Scan, &generation)
@@ -2244,33 +2255,36 @@ func (c *Catalog) ViewGenerationReferences(
 	if generationID <= 0 {
 		return refs, fmt.Errorf("%w: generation_id %d", ErrCatalogInvalidValue, generationID)
 	}
-	err := c.store.db.QueryRowContext(ctx, viewGenerationReferencesSQL,
+	err := c.store.readPool().QueryRowContext(ctx, viewGenerationReferencesSQL,
 		generationID, generationID, generationID, generationID, generationID, generationID, generationID,
 	).Scan(&refs.Routed, &refs.RefViewed, &refs.Based, &refs.GraphActive, &refs.DedicatedPublication, &refs.ContractAttached)
 	return refs, err
 }
 
-// viewGenerationReferencedSQL is the reference guard DeleteViewGeneration
-// enforces inside its own transaction.
-const viewGenerationReferencedSQL = `
-SELECT EXISTS(SELECT 1 FROM checkout_routes WHERE commit_generation_id = ? OR dirty_generation_id = ?)
-    OR EXISTS(SELECT 1 FROM ref_views WHERE active_generation_id = ?)
-    OR EXISTS(SELECT 1 FROM view_generations WHERE base_generation_id = ?)
-    OR EXISTS(SELECT 1 FROM dedicated_graphs WHERE active_generation_id = ?)
+// The delete guard and the read-pool probe differ only in how they name
+// the generation: seven bound IDs for a single row, or the outer query's
+// generation_id for a batch. Expand only these fixed SQL expressions at init.
+const viewGenerationReferencedSQLTemplate = `
+SELECT EXISTS(SELECT 1 FROM checkout_routes WHERE commit_generation_id = %[1]s OR dirty_generation_id = %[1]s)
+    OR EXISTS(SELECT 1 FROM ref_views WHERE active_generation_id = %[1]s)
+    OR EXISTS(SELECT 1 FROM view_generations WHERE base_generation_id = %[1]s)
+    OR EXISTS(SELECT 1 FROM dedicated_graphs WHERE active_generation_id = %[1]s)
     OR EXISTS(SELECT 1 FROM dedicated_base_publications
-              WHERE generation_id = ? AND attempt_state IN ('building', 'ready', 'adopted'))
+              WHERE generation_id = %[1]s AND attempt_state IN ('building', 'ready', 'adopted'))
     OR ` + contractAttachmentReferenceSQL
+
+var viewGenerationReferencedSQL = fmt.Sprintf(viewGenerationReferencedSQLTemplate, "?")
 
 // viewGenerationReferencesSQL is the same guard with its clauses kept apart,
 // so one round trip answers both "is it referenced" and "by what".
-const viewGenerationReferencesSQL = `
+var viewGenerationReferencesSQL = `
 SELECT EXISTS(SELECT 1 FROM checkout_routes WHERE commit_generation_id = ? OR dirty_generation_id = ?),
        EXISTS(SELECT 1 FROM ref_views WHERE active_generation_id = ?),
        EXISTS(SELECT 1 FROM view_generations WHERE base_generation_id = ?),
        EXISTS(SELECT 1 FROM dedicated_graphs WHERE active_generation_id = ?),
        EXISTS(SELECT 1 FROM dedicated_base_publications
                WHERE generation_id = ? AND attempt_state IN ('building', 'ready', 'adopted')),
-       ` + contractAttachmentReferenceSQL
+       ` + fmt.Sprintf(contractAttachmentReferenceSQL, "?")
 
 // DeleteViewGeneration removes a generation nothing points at. SQLite's own
 // foreign keys already refuse a delete under a route, a ref view, or another
@@ -2280,17 +2294,18 @@ SELECT EXISTS(SELECT 1 FROM checkout_routes WHERE commit_generation_id = ? OR di
 // associations — first, so the caller gets one typed refusal instead of a driver
 // constraint string.
 func (c *Catalog) DeleteViewGeneration(ctx context.Context, generationID int64) error {
-	_, err := c.deleteViewGeneration(ctx, generationID)
+	_, _, err := c.deleteViewGeneration(ctx, generationID)
 	return err
 }
 
 // deleteViewGeneration is DeleteViewGeneration reporting the base the deleted
 // row named when it was deleted (0 for none): the generation whose "based"
 // reference the delete released. It is read in the deleting transaction, so a
-// rebase that moved the row after a caller read it is not missed.
-func (c *Catalog) deleteViewGeneration(ctx context.Context, generationID int64) (base int64, err error) {
+// rebase that moved the row after a caller read it is not missed. It also
+// reports whether releasing the child superseded that base.
+func (c *Catalog) deleteViewGeneration(ctx context.Context, generationID int64) (base int64, baseSuperseded bool, err error) {
 	if generationID <= 0 {
-		return 0, fmt.Errorf("%w: generation_id %d", ErrCatalogInvalidValue, generationID)
+		return 0, false, fmt.Errorf("%w: generation_id %d", ErrCatalogInvalidValue, generationID)
 	}
 	err = c.withTx(ctx, func(tx *sql.Tx) error {
 		if err := tx.QueryRowContext(ctx,
@@ -2300,10 +2315,8 @@ func (c *Catalog) deleteViewGeneration(ctx context.Context, generationID int64) 
 		} else if err != nil {
 			return err
 		}
-		var referenced bool
-		if err := tx.QueryRowContext(ctx, viewGenerationReferencedSQL,
-			generationID, generationID, generationID, generationID, generationID, generationID, generationID,
-		).Scan(&referenced); err != nil {
+		referenced, err := viewGenerationRetirementReferencedTx(ctx, tx, generationID)
+		if err != nil {
 			return err
 		}
 		if referenced {
@@ -2329,12 +2342,16 @@ func (c *Catalog) deleteViewGeneration(ctx context.Context, generationID int64) 
 		if changed == 0 {
 			return fmt.Errorf("%w: generation %d", ErrCatalogNotFound, generationID)
 		}
-		return nil
+		if base > 0 {
+			baseSuperseded, err = c.supersedeUnreferencedRefViewGenerationTx(ctx, tx, base, 0)
+		}
+		return err
 	})
 	if err != nil {
-		return 0, err
+		return 0, false, err
 	}
-	return base, nil
+	recordRefViewSuperseded(baseSuperseded)
+	return base, baseSuperseded, nil
 }
 
 // --- view layers --------------------------------------------------------
@@ -2433,16 +2450,24 @@ ON CONFLICT(checkout_id) DO UPDATE SET
 
 // GetCheckoutRoute returns one checkout's route.
 func (c *Catalog) GetCheckoutRoute(ctx context.Context, checkoutID string) (CheckoutRoute, bool, error) {
+	if err := ctx.Err(); err != nil {
+		return CheckoutRoute{}, false, err
+	}
+	cached, epoch, hit := c.store.catalogRouteCache.get(c.store, checkoutID)
+	if hit {
+		return cached.route, cached.present, nil
+	}
 	route := CheckoutRoute{CheckoutID: checkoutID}
 	var (
 		commitGen, dirtyGen sql.NullInt64
 		state               string
 	)
-	err := c.store.db.QueryRowContext(ctx, `
+	err := c.store.catalogReadDB().QueryRowContext(ctx, `
 SELECT graph_id, commit_generation_id, dirty_generation_id, route_epoch, state
   FROM checkout_routes WHERE checkout_id = ?`, checkoutID).Scan(
 		&route.GraphID, &commitGen, &dirtyGen, &route.RouteEpoch, &state)
 	if err == sql.ErrNoRows {
+		c.store.catalogRouteCache.put(c.store, checkoutID, epoch, catalogRouteResult{})
 		return CheckoutRoute{}, false, nil
 	}
 	if err != nil {
@@ -2451,6 +2476,7 @@ SELECT graph_id, commit_generation_id, dirty_generation_id, route_epoch, state
 	route.CommitGenerationID = commitGen.Int64
 	route.DirtyGenerationID = dirtyGen.Int64
 	route.State = RouteState(state)
+	c.store.catalogRouteCache.put(c.store, checkoutID, epoch, catalogRouteResult{route: route, present: true})
 	return route, true, nil
 }
 
@@ -2797,8 +2823,26 @@ UPDATE ref_views
 	})
 }
 
+const refViewAdmissionSQL = `
+SELECT COALESCE(r.active_generation_id, 0), closing.graph_id,
+       EXISTS(SELECT 1 FROM view_generations v
+               WHERE v.generation_id = ? AND v.graph_id = r.graph_id AND v.state = ?)
+  FROM ref_views r
+  LEFT JOIN dedicated_graphs closing ON closing.graph_id = r.graph_id AND closing.state = ?
+ WHERE r.ref_view_id = ?`
+
+const adoptRefViewSQL = `
+UPDATE ref_views
+   SET active_generation_id = ?, active_ref = ?, active_commit = ?, active_tree = ?,
+       active_build_fingerprint = ?, state = ?, exact_view = ?,
+       last_resolved = ?, last_selected = ?, last_error = '',
+       route_epoch = route_epoch + 1
+ WHERE ref_view_id = ? AND route_epoch = ?
+   AND desired_tree = ? AND desired_build_fingerprint = ?`
+
 // AdoptRefViewGeneration points a ref view at a finished build's generation
-// and closes the attempt that produced it, in one transaction.
+// and closes the attempt that produced it, in one transaction. It supersedes a
+// displaced ref payload only if the move releases its last durable consumer.
 //
 // The guard is the epoch the build captured plus the tree and fingerprint it
 // was built for, so a view that moved while the build ran adopts nothing and
@@ -2812,21 +2856,34 @@ UPDATE ref_views
 // behind the successor that now owns the slot — and an adoption the view
 // refuses leaves the attempt open instead of recording a publish that did not
 // happen.
-func (c *Catalog) AdoptRefViewGeneration(ctx context.Context, req AdoptRefViewGenerationRequest) error {
+func (c *Catalog) AdoptRefViewGeneration(ctx context.Context, req AdoptRefViewGenerationRequest) (RefViewAdoptionOutcome, error) {
+	var outcome RefViewAdoptionOutcome
 	if err := requireCatalogID("ref_view_id", req.RefViewID); err != nil {
-		return err
+		return outcome, err
 	}
 	if req.GenerationID <= 0 {
-		return fmt.Errorf("%w: generation_id %d", ErrCatalogInvalidValue, req.GenerationID)
+		return outcome, fmt.Errorf("%w: generation_id %d", ErrCatalogInvalidValue, req.GenerationID)
 	}
 	if req.BuildID != "" {
 		if err := requireCatalogID("build_token", req.BuildToken); err != nil {
-			return err
+			return outcome, err
 		}
 	}
+	var transitioned bool
 	err := c.withTx(ctx, func(tx *sql.Tx) error {
-		if err := validateRefGraphAdmissionTx(ctx, tx, req.RefViewID); err != nil {
+		var prevGen int64
+		var closing sql.NullString
+		var readyInGraph bool
+		if err := tx.StmtContext(ctx, c.store.stmtRefViewAdmission).QueryRowContext(ctx,
+			req.GenerationID, string(ViewGenerationReady), DedicatedGraphClosing, req.RefViewID,
+		).Scan(&prevGen, &closing, &readyInGraph); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return fmt.Errorf("%w: ref view %s", ErrCatalogNotFound, req.RefViewID)
+			}
 			return err
+		}
+		if closing.Valid {
+			return fmt.Errorf("%w: graph %s", ErrCatalogGraphClosing, closing.String)
 		}
 		if req.BuildID != "" {
 			err := execGuardedTx(ctx, tx, fmt.Sprintf("ref view build %s", req.BuildID), `
@@ -2838,15 +2895,7 @@ UPDATE ref_view_builds SET state = ?, generation_id = ?, last_progress = ?, erro
 				return err
 			}
 		}
-		err := execGuardedTx(ctx, tx,
-			fmt.Sprintf("ref view %s at epoch %d", req.RefViewID, req.ExpectedRouteEpoch), `
-UPDATE ref_views
-   SET active_generation_id = ?, active_ref = ?, active_commit = ?, active_tree = ?,
-       active_build_fingerprint = ?, state = ?, exact_view = ?,
-       last_resolved = ?, last_selected = ?, last_error = '',
-       route_epoch = route_epoch + 1
- WHERE ref_view_id = ? AND route_epoch = ?
-   AND desired_tree = ? AND desired_build_fingerprint = ?`,
+		result, err := tx.StmtContext(ctx, c.store.stmtAdoptRefView).ExecContext(ctx,
 			req.GenerationID, catalogNullString(req.ActiveRef), catalogNullString(req.ActiveCommit),
 			catalogNullString(req.ActiveTree), catalogNullString(req.ActiveBuildFingerprint),
 			string(RefViewReady), catalogBoolInt(req.ExactView),
@@ -2856,13 +2905,34 @@ UPDATE ref_views
 		if err != nil {
 			return err
 		}
-		return validateViewGenerationAdmissionTx(ctx, tx, req.GenerationID)
+		if n, err := result.RowsAffected(); err != nil {
+			return err
+		} else if n == 0 {
+			return fmt.Errorf("%w: ref view %s at epoch %d", ErrCatalogStaleGuard, req.RefViewID, req.ExpectedRouteEpoch)
+		}
+		// A ready target in the selector's already-admitted graph needs no
+		// second graph check. Preserve the general admission rules and stale
+		// guard precedence for every other target.
+		if !readyInGraph {
+			if err := validateViewGenerationAdmissionTx(ctx, tx, req.GenerationID); err != nil {
+				return err
+			}
+		}
+		if prevGen > 0 && prevGen != req.GenerationID {
+			outcome.DisplacedGenerationID = prevGen
+			outcome.DisplacedDisposition, transitioned, err = c.displaceRefViewGenerationTx(
+				ctx, tx, prevGen, true, 0)
+		}
+		return err
 	})
-	if err == nil {
-		// The generation the view pointed at before lost that reference.
-		noteAnyGenerationReferenceReleased()
+	if err != nil {
+		return RefViewAdoptionOutcome{}, err
 	}
-	return err
+	if outcome.DisplacedGenerationID > 0 {
+		noteGenerationReferenceReleased(outcome.DisplacedGenerationID)
+		recordRefViewDisplacementOutcome(outcome.DisplacedDisposition, transitioned, true)
+	}
+	return outcome, nil
 }
 
 // TouchRefViewSelection re-stamps the ref and commit a selection observed, and

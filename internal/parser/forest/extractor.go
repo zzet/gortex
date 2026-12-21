@@ -112,13 +112,13 @@ func (e *Extractor) Extract(filePath string, src []byte) (*parser.ExtractionResu
 	result := &parser.ExtractionResult{}
 
 	fileNode := &graph.Node{
-		ID:       filePath,
-		Kind:     graph.KindFile,
-		Name:     filePath,
-		FilePath: filePath,
+		ID:        filePath,
+		Kind:      graph.KindFile,
+		Name:      filePath,
+		FilePath:  filePath,
 		StartLine: 1,
 		EndLine:   int(root.EndPoint().Row) + 1,
-		Language: e.language,
+		Language:  e.language,
 	}
 	result.Nodes = append(result.Nodes, fileNode)
 

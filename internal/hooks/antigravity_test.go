@@ -424,3 +424,69 @@ func TestHandleAntigravityLegacyGeminiSettingsEntryAnswersInGeminiShape(t *testi
 		t.Fatalf("legacy AfterTool = %q, want RunExternalAgent's %q", got, externalAgentResponse(odd))
 	}
 }
+
+func TestHandleAntigravitySessionStartEditGuidance(t *testing.T) {
+	t.Setenv("GORTEX_MODEL_HINT_DIR", t.TempDir())
+	withAgyFixtureRepo(t)
+
+	payload := copilotPayload(t, map[string]any{
+		"conversationId": "conv-edit-guidance",
+		"workspacePaths": []string{repoTmpFixtureRoot},
+		"modelName":      "gemini-3.1-pro",
+	})
+	out, _ := handleAntigravity(payload, 0, ModeDeny, "SessionStart")
+	var resp antigravityInjectResponse
+	if err := json.Unmarshal([]byte(out), &resp); err != nil {
+		t.Fatalf("unmarshal SessionStart response: %v\n%s", err, out)
+	}
+	if len(resp.InjectSteps) != 1 || resp.InjectSteps[0].SystemMessage == nil {
+		t.Fatalf("expected one systemMessage step, got %s", out)
+	}
+	msg := resp.InjectSteps[0].SystemMessage.SystemMessage
+	if strings.Contains(msg, "Mutate with `edit` or `refactor`.") || strings.Contains(msg, "Mutate only with") {
+		t.Errorf("SessionStart still mandates exclusive MCP edits:\n%s", msg)
+	}
+	for _, want := range []string{
+		`change(operation:"impact")`,
+		`change(operation:"detect")`,
+		"`tests`", "`guards`", "`contract`",
+		"`refactor`",
+		`edit(operation:"file")`,
+		`operation:"batch"`,
+		"edit_file",
+		"write_file",
+		"argument error",
+		"400",
+	} {
+		if !strings.Contains(msg, want) {
+			t.Errorf("Antigravity SessionStart missing %q\n%s", want, msg)
+		}
+	}
+
+	// Untracked cwd keeps the untracked preamble untouched.
+	untrackedDir := t.TempDir()
+	untrackedOut, _ := handleAntigravity(copilotPayload(t, map[string]any{
+		"conversationId": "conv-untracked",
+		"workspacePaths": []string{untrackedDir},
+	}), 0, ModeDeny, "SessionStart")
+	var untrackedResp antigravityInjectResponse
+	if err := json.Unmarshal([]byte(untrackedOut), &untrackedResp); err != nil {
+		t.Fatalf("unmarshal untracked SessionStart: %v\n%s", err, untrackedOut)
+	}
+	if len(untrackedResp.InjectSteps) != 1 || untrackedResp.InjectSteps[0].SystemMessage == nil {
+		t.Fatalf("expected untracked systemMessage step, got %s", untrackedOut)
+	}
+	untrackedMsg := untrackedResp.InjectSteps[0].SystemMessage.SystemMessage
+	if !strings.Contains(untrackedMsg, "No tracked repo covers this directory") {
+		t.Errorf("expected untracked preamble, got:\n%s", untrackedMsg)
+	}
+	if strings.Contains(untrackedMsg, `edit(operation:"file")`) {
+		t.Errorf("untracked SessionStart should not inject tracked edit guidance:\n%s", untrackedMsg)
+	}
+
+	// Shared non-Antigravity SessionStart briefing keeps its existing wording.
+	shared := buildSessionStartBriefing(repoTmpFixtureRoot)
+	if !strings.Contains(shared, "Mutate with `edit` or `refactor`.") {
+		t.Errorf("shared SessionStart briefing unexpectedly changed:\n%s", shared)
+	}
+}

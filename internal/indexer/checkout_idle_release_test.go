@@ -1,3 +1,5 @@
+//go:build !gortex_indexer_sharded || gortex_indexer_shard1
+
 package indexer
 
 import (
@@ -43,18 +45,6 @@ func TestIdleCheckoutDecision(t *testing.T) {
 			t.Errorf("%s: release=%t reason=%s, want %t %s", tc.name, release, reason, tc.release, tc.reason)
 		}
 	}
-}
-
-// idleLifecycle is a lifecycle over f whose clock stands `ahead` in the
-// future, with c as the checkout's live coordinator.
-func idleLifecycle(t *testing.T, f *coordinatorFixture, c *CheckoutCoordinator, ahead time.Duration) *CheckoutLifecycle {
-	t.Helper()
-	l := newGenerationRetirementLifecycle(f.store, time.Now())
-	l.leases = f.leases
-	future := time.Now().Add(ahead)
-	l.now = func() time.Time { return future }
-	l.coordinators = map[string]*CheckoutCoordinator{f.checkoutID: c}
-	return l
 }
 
 // An automatic checkout idle past the limit loses its layers but keeps its
@@ -122,15 +112,4 @@ func TestIdleCheckoutReleaseKeepsRecentEditsAndThePrimary(t *testing.T) {
 	if route := f.route(); route.State != store_sqlite.RouteActive || route.CommitGenerationID <= 0 {
 		t.Fatalf("the route was touched: %+v", route)
 	}
-}
-
-// owedGenerations lists what the lifecycle owes the sweep.
-func (l *CheckoutLifecycle) owedGenerations() []int64 {
-	l.coordMu.Lock()
-	defer l.coordMu.Unlock()
-	out := make([]int64, 0, len(l.owed))
-	for id := range l.owed {
-		out = append(out, id)
-	}
-	return out
 }

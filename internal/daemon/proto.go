@@ -413,7 +413,11 @@ type StatusResponse struct {
 	IndexDegraded    bool   `json:"index_degraded,omitempty"`
 	FailedFiles      int    `json:"failed_files,omitempty"`
 	UnreadableFiles  int    `json:"unreadable_files,omitempty"`
-	Sessions         int    `json:"sessions"`
+	// WatcherFallbackRepos is the count of tracked repositories currently
+	// running on the adaptive poller fallback instead of a live native file
+	// watcher. Zero (omitted) when every attached watcher is live.
+	WatcherFallbackRepos int `json:"watcher_fallback_repos,omitempty"`
+	Sessions             int `json:"sessions"`
 	// MemoryBytes is runtime.MemStats.Alloc — live allocated heap.
 	// Retained for backwards compatibility with older clients; new
 	// clients should read from Runtime.
@@ -1525,6 +1529,18 @@ type TrackedRepoStatus struct {
 	FailedFiles      int    `json:"failed_files,omitempty"`
 	UnreadableFiles  int    `json:"unreadable_files,omitempty"`
 	IndexDegraded    bool   `json:"index_degraded,omitempty"`
+	// File watcher liveness for this repository. WatchMode is "live", "poller",
+	// "poller_permanent", or "failed" when a watcher is attached.
+	// WatcherFallback is true while the adaptive poller is covering for a
+	// temporarily unavailable native watcher and clears once background retry
+	// promotes the repository back to live watching. Permanent slow-mount
+	// pollers ("poller_permanent") leave WatcherFallback false.
+	WatchMode                string `json:"watch_mode,omitempty"`
+	WatcherFallback          bool   `json:"watcher_fallback,omitempty"`
+	WatcherFallbackReason    string `json:"watcher_fallback_reason,omitempty"`
+	WatcherFallbackSinceUnix int64  `json:"watcher_fallback_since_unix,omitempty"`
+	WatcherRetryCount        int    `json:"watcher_retry_count,omitempty"`
+	WatcherNextRetryUnix     int64  `json:"watcher_next_retry_unix,omitempty"`
 	// RestampState reports an outstanding workspace/project re-stamp for this
 	// repository: "restamping" while a background re-stamp/re-index is running
 	// or queued for retry, "failed" when re-stamping failed without recovery,

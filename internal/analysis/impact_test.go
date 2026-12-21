@@ -54,7 +54,7 @@ func TestAnalyzeImpactVueComponentFileLevelTestReferences(t *testing.T) {
 	require.Equal(t, []string{specFileID}, impact.TestFiles)
 	require.Empty(t, impact.ByDepth[1], "file-level EdgeReferences must not inflate ByDepth")
 	require.Equal(t, RiskLow, impact.Risk)
-	require.Contains(t, impact.Summary, "1 test files")
+	require.Equal(t, "0 direct dependents, 0 indirect dependents, 0 total affected, 1 test file, risk: LOW", impact.Summary)
 
 	// Non-Vue type-only file references (`import type { Foo }`) must NOT pull
 	// KindFile into TestFiles or ByDepth.

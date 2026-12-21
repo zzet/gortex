@@ -11,10 +11,9 @@ import (
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
 )
 
-// A noncancelable context keeps earlier SQL calls free of row-cancel watchers.
-// Only the full legacy ancestry lease holds generation zero; observing it in
-// Done gates the final QueryRowContext before its real catalog route read.
-// This changes neither production SQL nor the materializer's call sequence.
+// Only the full legacy ancestry lease holds generation zero. GetCheckoutRoute
+// checks Err before reading either the cache or SQLite, so pause there to
+// flip the route after the full lease lands but before its final validation.
 type routePinRereadContext struct {
 	context.Context
 	leases  *LeaseManager
@@ -23,14 +22,14 @@ type routePinRereadContext struct {
 	once    sync.Once
 }
 
-func (c *routePinRereadContext) Done() <-chan struct{} {
+func (c *routePinRereadContext) Err() error {
 	if c.leases.InUse(BaseCorpusGeneration) {
 		c.once.Do(func() {
 			close(c.entered)
 			<-c.release
 		})
 	}
-	return c.Context.Done()
+	return c.Context.Err()
 }
 
 func TestPinCheckoutRoutePreservesBothExactMovementOutcomes(t *testing.T) {

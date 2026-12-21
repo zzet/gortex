@@ -1,3 +1,5 @@
+//go:build !gortex_indexer_sharded || gortex_indexer_shard2
+
 package indexer
 
 import (
@@ -15,7 +17,6 @@ import (
 	"github.com/zzet/gortex/internal/config"
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/parser"
-	"github.com/zzet/gortex/internal/parser/languages"
 )
 
 // projectionFixtures holds one small source per language with the shapes a
@@ -191,16 +192,6 @@ impl fmt::Display for Greeter {
     }
 }
 `,
-}
-
-func newProjectionTestIndexer(t *testing.T, g graph.Store, cfg config.IndexConfig) *Indexer {
-	t.Helper()
-	registry := parser.NewRegistry()
-	languages.RegisterAll(registry)
-	cfg.Workers = 1
-	idx := New(g, registry, cfg, zap.NewNop())
-	t.Cleanup(idx.Close)
-	return idx
 }
 
 func writeProjectionFixtures(t *testing.T, dir string) {

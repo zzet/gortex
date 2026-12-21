@@ -1,6 +1,7 @@
 package daemon
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -243,12 +244,15 @@ var ErrSessionExists = errors.New("overlay session already exists")
 // re-registration (same workspaceID) is treated as a no-op: the client
 // may safely retry register without first checking.
 func (m *OverlayManager) RegisterWithID(sessionID, workspaceID string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.registerLocked(sessionID, workspaceID, time.Now())
+}
+
+func (m *OverlayManager) registerLocked(sessionID, workspaceID string, now time.Time) error {
 	if sessionID == "" {
 		return errors.New("overlay session id is required")
 	}
-	now := time.Now()
-	m.mu.Lock()
-	defer m.mu.Unlock()
 	if existing, ok := m.sessions[sessionID]; ok {
 		if existing.WorkspaceID == workspaceID {
 			existing.LastUsed = now
@@ -492,6 +496,53 @@ func copyOverlayFilesBounded(
 	return out, nil
 }
 
+func validateOverlayPush(overlay OverlayFile, driftCheck func(path, sha string) bool) error {
+	if overlay.Path == "" {
+		return errors.New("overlay path is required")
+	}
+	if overlay.Deleted && overlay.Content != "" {
+		return errors.New("overlay cannot be both deleted and have content")
+	}
+	if overlay.BaseSHA != "" && driftCheck != nil && !driftCheck(overlay.Path, overlay.BaseSHA) {
+		return ErrOverlayDrift
+	}
+	return nil
+}
+
+// PromoteSnapshot atomically pushes files to the active branch, leaving other
+// paths untouched. A nil registerWorkspace requires an existing session; a
+// non-nil one registers it as in RegisterWithID as part of the same commit.
+func (m *OverlayManager) PromoteSnapshot(ctx context.Context, sessionID string, files []OverlayFile, registerWorkspace *string) error {
+	for _, file := range files {
+		if err := validateOverlayPush(file, nil); err != nil {
+			return err
+		}
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	// Last cancellation point: once publication begins, finish the whole
+	// snapshot under this lock. Never roll back over a later writer.
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	now := time.Now()
+	if registerWorkspace != nil {
+		if err := m.registerLocked(sessionID, *registerWorkspace, now); err != nil {
+			return err
+		}
+	}
+	sess := m.sessions[sessionID]
+	br := sess.activeBranch()
+	if br == nil {
+		return ErrSessionNotFound
+	}
+	for _, file := range files {
+		br.files[file.Path] = file
+	}
+	sess.LastUsed = now
+	return nil
+}
+
 // Push attaches one overlay file to a session's active branch.
 // Workspace mismatch (the session was registered for workspace X but
 // the push targets Y) returns an error: a session is supposed to be
@@ -502,16 +553,8 @@ func copyOverlayFilesBounded(
 // nil to skip the check. If driftCheck returns false and overlay
 // has a non-empty BaseSHA, Push fails with ErrOverlayDrift.
 func (m *OverlayManager) Push(sessionID string, overlay OverlayFile, driftCheck func(path, sha string) bool) error {
-	if overlay.Path == "" {
-		return errors.New("overlay path is required")
-	}
-	if overlay.Deleted && overlay.Content != "" {
-		return errors.New("overlay cannot be both deleted and have content")
-	}
-	if overlay.BaseSHA != "" && driftCheck != nil {
-		if !driftCheck(overlay.Path, overlay.BaseSHA) {
-			return ErrOverlayDrift
-		}
+	if err := validateOverlayPush(overlay, driftCheck); err != nil {
+		return err
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -1049,16 +1092,8 @@ func overlayFilesEqual(a, b OverlayFile) bool {
 // the active-branch view are identical: a push merely overwrites
 // the per-branch file map under the manager's mutex.
 func (m *OverlayManager) PushToBranch(sessionID, branchName string, overlay OverlayFile, driftCheck func(path, sha string) bool) error {
-	if overlay.Path == "" {
-		return errors.New("overlay path is required")
-	}
-	if overlay.Deleted && overlay.Content != "" {
-		return errors.New("overlay cannot be both deleted and have content")
-	}
-	if overlay.BaseSHA != "" && driftCheck != nil {
-		if !driftCheck(overlay.Path, overlay.BaseSHA) {
-			return ErrOverlayDrift
-		}
+	if err := validateOverlayPush(overlay, driftCheck); err != nil {
+		return err
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()

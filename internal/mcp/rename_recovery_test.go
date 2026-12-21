@@ -1,8 +1,9 @@
+//go:build !gortex_mcp_sharded || gortex_mcp_shard2
+
 package mcp
 
 import (
 	"context"
-	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
@@ -18,15 +19,6 @@ import (
 	"github.com/zzet/gortex/internal/query"
 	"github.com/zzet/gortex/internal/search"
 )
-
-func decodeRenameErrorResp(t *testing.T, res *mcplib.CallToolResult) map[string]any {
-	t.Helper()
-	require.True(t, res.IsError, "%v", res.Content)
-	require.NotEmpty(t, res.Content)
-	var resp map[string]any
-	require.NoError(t, json.Unmarshal([]byte(res.Content[0].(mcplib.TextContent).Text), &resp))
-	return resp
-}
 
 func TestRenameSymbol_UnindexedRecovery(t *testing.T) {
 	srv, dir := setupRenameServer(t, renameTargetSrc, renameCallerSrc)

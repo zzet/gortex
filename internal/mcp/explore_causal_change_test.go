@@ -1,3 +1,5 @@
+//go:build !gortex_mcp_sharded || gortex_mcp_shard2
+
 package mcp
 
 import (
@@ -38,14 +40,6 @@ func exploreCausalChangeOwnerForTest(task string, leaf *graph.Node, reader graph
 	return exploreCausalChangeOwner(
 		context.Background(), task, leaf, reader, graph.LocalizationNodeScope{},
 	)
-}
-
-func selectExploreCausalConsumerTargetForTest(
-	task string,
-	targets []exploreTarget,
-	reader graph.Reader,
-) (exploreCausalChangeCandidate, bool) {
-	return selectExploreCausalConsumerTarget(context.Background(), task, targets, reader)
 }
 
 func causalChangeTargetIDs(targets []exploreTarget) []string {

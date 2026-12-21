@@ -451,14 +451,14 @@ func TestFailedRepoRetryRecoversAlongsideUnrelatedRepoEdits(t *testing.T) {
 		"direct reads in unrelated repository must not block mid-publication")
 
 	type reachResult struct {
-		d1        []reach.Entry
-		hit       bool
-		truncated bool
+		d1     []reach.Entry
+		hit    bool
+		status reach.Status
 	}
 	midLookupCh := make(chan reachResult, 1)
 	go func() {
-		d1, _, _, hit, truncated := reach.LookupContext(ctx, f.g, "failing/index.ts::exported")
-		midLookupCh <- reachResult{d1: d1, hit: hit, truncated: truncated}
+		d1, _, _, hit, status := reach.LookupContext(ctx, f.g, "failing/index.ts::exported")
+		midLookupCh <- reachResult{d1: d1, hit: hit, status: status}
 	}()
 	select {
 	case res := <-midLookupCh:
@@ -479,7 +479,7 @@ func TestFailedRepoRetryRecoversAlongsideUnrelatedRepoEdits(t *testing.T) {
 	select {
 	case res := <-midLookupCh:
 		require.True(t, res.hit)
-		require.False(t, res.truncated)
+		require.False(t, res.status.Incomplete())
 		assert.ElementsMatch(t,
 			[]string{"failing/index.ts::localCaller", "consumer/app.ts::consumerCaller"},
 			reachEntryIDs(res.d1),

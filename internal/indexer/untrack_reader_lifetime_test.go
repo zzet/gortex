@@ -1,3 +1,5 @@
+//go:build !gortex_indexer_sharded || gortex_indexer_shard1
+
 package indexer
 
 import (
@@ -14,19 +16,6 @@ import (
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
 	"github.com/zzet/gortex/internal/graphview"
 )
-
-// sentinelNode is one generation-zero row belonging to a repository, the
-// smallest thing a pinned reader can lose when a public untrack purges payload
-// out from under it.
-func sentinelNode(prefix, name string) *graph.Node {
-	return &graph.Node{
-		ID:         prefix + "/" + name + ".go::" + name,
-		Name:       name,
-		Kind:       graph.KindFunction,
-		FilePath:   prefix + "/" + name + ".go",
-		RepoPrefix: prefix,
-	}
-}
 
 // TestPublicUntrackKeepsAPinnedReadersCorpusUntilItCloses verifies that a
 // request that pinned the repository's base corpus through the serving door

@@ -1,8 +1,9 @@
+//go:build !gortex_mcp_sharded || gortex_mcp_shard2
+
 package mcp
 
 import (
 	"context"
-	"os"
 	"path/filepath"
 	"sync"
 	"testing"
@@ -10,25 +11,8 @@ import (
 
 	mcplib "github.com/mark3labs/mcp-go/mcp"
 	"github.com/stretchr/testify/require"
-	"github.com/zzet/gortex/internal/config"
 	"github.com/zzet/gortex/internal/indexer"
-	"go.uber.org/zap"
 )
-
-func ackModeServer(t *testing.T, mode string) (*Server, string) {
-	t.Helper()
-	s, root := setupTestServer(t)
-	file := filepath.Join(t.TempDir(), "config.yaml")
-	body := ""
-	if mode != "" {
-		body = "edit:\n  ack: " + mode + "\n"
-	}
-	require.NoError(t, os.WriteFile(file, []byte(body), 0o600))
-	cm, err := config.NewConfigManager(file)
-	require.NoError(t, err)
-	s = NewServer(s.engine, s.graph, s.indexer, nil, zap.NewNop(), nil, MultiRepoOptions{ConfigManager: cm})
-	return s, root
-}
 
 func TestEditAckDefaultAndExplicitLocalReturnBeforeQueuedPublication(t *testing.T) {
 	for _, mode := range []string{"", "local"} {

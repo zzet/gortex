@@ -244,6 +244,9 @@ func emitSubgraph(cmd *cobra.Command, repoPath, tool string, args map[string]any
 	if err != nil {
 		return err
 	}
+	if err := symbolNotFoundGuidanceError(out); err != nil {
+		return err
+	}
 	if diagram {
 		fmt.Fprintln(cmd.OutOrStdout(), string(out))
 		return nil

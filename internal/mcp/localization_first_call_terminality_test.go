@@ -1,3 +1,5 @@
+//go:build !gortex_mcp_sharded || gortex_mcp_shard1
+
 package mcp
 
 import (
@@ -10,14 +12,6 @@ import (
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/query"
 )
-
-func firstCallEvidence(id, name, file, source string) localizationEvidence {
-	return localizationEvidence{
-		Rank: 1, ID: id, Name: name, QualName: name, Kind: "method",
-		File: file, Line: 12, Signature: "func " + name + "(path string) ([]byte, error)",
-		Source: source,
-	}
-}
 
 func TestLocalizationEvidencePolicyHoldsRankedReadinessWithoutProof(t *testing.T) {
 	node := &graph.Node{
@@ -80,7 +74,7 @@ func TestLocalizationExactReadSatisfiedOnlyByPackedAlignedBody(t *testing.T) {
 
 func TestExploreLocalizationTestLaneNodeExemptsTestIntentAndExplicitAnchor(t *testing.T) {
 	pathOnlyTest := &graph.Node{
-		ID: "repo/Storage.Tests.Shared/LoadCases.cs::LoadCases.Truncated",
+		ID:   "repo/Storage.Tests.Shared/LoadCases.cs::LoadCases.Truncated",
 		Name: "LoadCases.Truncated", Kind: graph.KindMethod,
 		FilePath: "Storage.Tests.Shared/LoadCases.cs",
 	}

@@ -169,7 +169,7 @@ func init() {
 	daemonStartCmd.Flags().StringVar(&daemonHTTPCORSOrigin, "cors-origin", "",
 		"CORS response origin for /mcp and /v1 (default: disabled); browser access also requires --http-allowed-origin, even with '*'")
 	daemonStartCmd.Flags().StringSliceVar(&daemonHTTPAllowedHosts, "http-allowed-host", nil,
-		"extra Host name a token-less HTTP listener answers to, on /mcp and every /v1 route (localhost, 127.0.0.1, [::1] and host.docker.internal always work); repeatable")
+		"extra Host name a token-less HTTP listener answers to, on /mcp and every /v1 route (localhost, 127.0.0.1 and [::1] always work); repeatable")
 	daemonStartCmd.Flags().StringSliceVar(&daemonHTTPConversationAllow, "conversation-host", nil,
 		"older spelling of --http-allowed-host; repeatable")
 	daemonStartCmd.Flags().StringVar(&daemonBackend, "backend", "sqlite",
@@ -2066,6 +2066,13 @@ func renderDaemonHeader(w io.Writer, st daemon.StatusResponse) {
 	} else if !st.Ready && st.IndexDegraded {
 		t.AppendRow(table.Row{"index", fmt.Sprintf("degraded — %d failed files (%d unreadable)", st.FailedFiles, st.UnreadableFiles)})
 	}
+	if st.WatcherFallbackRepos > 0 {
+		noun := "repo"
+		if st.WatcherFallbackRepos > 1 {
+			noun = "repos"
+		}
+		t.AppendRow(table.Row{"watcher", fmt.Sprintf("degraded — %d %s on adaptive poller fallback (retrying live watcher)", st.WatcherFallbackRepos, noun)})
+	}
 	t.AppendRow(table.Row{"sessions", st.Sessions})
 	if st.MemoryBytes > 0 {
 		t.AppendRow(table.Row{"memory", formatBytes(st.MemoryBytes)})
@@ -2279,7 +2286,7 @@ func renderDaemonRepos(w io.Writer, st daemon.StatusResponse) {
 	// so it stays hidden.
 	showState := false
 	for _, r := range rows {
-		if r.Missing || r.Loading || r.Unloaded || r.FailedFiles > 0 || r.IndexHealthError != "" || repoIndexIsEmpty(r) {
+		if r.Missing || r.Loading || r.Unloaded || r.FailedFiles > 0 || r.IndexHealthError != "" || repoIndexIsEmpty(r) || r.WatcherFallback || r.WatchMode == string(indexer.WatchModeFailed) {
 			showState = true
 			break
 		}
@@ -2352,6 +2359,7 @@ func renderDaemonRepos(w io.Writer, st daemon.StatusResponse) {
 	renderEmptyIndexWarning(w, rows)
 	renderIndexFailureWarning(w, rows)
 	renderRepoLoadFailureWarning(w, rows)
+	renderWatcherFallbackWarning(w, rows)
 }
 
 // repoStateLabel names a tracked repo's inventory state for the status
@@ -2374,6 +2382,10 @@ func repoStateLabel(r daemon.TrackedRepoStatus) string {
 		return "DEGRADED"
 	case repoIndexIsEmpty(r):
 		return "EMPTY"
+	case r.WatcherFallback:
+		return "POLLER"
+	case r.WatchMode == string(indexer.WatchModeFailed):
+		return "UNWATCHED"
 	default:
 		return "ok"
 	}

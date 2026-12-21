@@ -1,3 +1,5 @@
+//go:build !gortex_mcp_sharded || gortex_mcp_shard1
+
 package mcp
 
 import (
@@ -8,6 +10,8 @@ import (
 	mcpgo "github.com/mark3labs/mcp-go/mcp"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/zzet/gortex/internal/localizationauth"
 )
 
 func TestLocalizationAnswerReadyContinuesExplicitChangeOnSameSession(t *testing.T) {
@@ -104,4 +108,135 @@ func TestLocalizationAnswerReadyContinuesExplicitChangeOnSameSession(t *testing.
 	after := call(6, "search", search)
 	assert.NotContains(t, after, "completion", "successful continuation releases the old replay")
 	assert.Equal(t, 3, searchCalls)
+}
+
+func TestLocalizationTaskContinueTaskAcceptedWithoutActiveContract(t *testing.T) {
+	t.Setenv("GORTEX_HOOK_SESSION_DIR", t.TempDir())
+	server := setupPresetServer(t, ToolPolicyConfig{Preset: FacadeSurfaceVersion, Mode: "defer"})
+	ctx := WithSessionID(t.Context(), "continuation-inactive-task")
+	const task = "Main"
+	request := func(options map[string]any, authToken string) mcpgo.CallToolRequest {
+		args := map[string]any{"operation": "task", "task": task}
+		if options != nil {
+			args["options"] = options
+		}
+		if authToken != "" {
+			args[localizationauth.ArgumentKey] = authToken
+		}
+		return mcpgo.CallToolRequest{Params: mcpgo.CallToolParams{Name: "explore", Arguments: args}}
+	}
+
+	first, err := server.handleFacade(ctx, "explore", request(nil, ""))
+	require.NoError(t, err)
+	require.NotNil(t, first)
+	require.False(t, first.IsError, resultText(first))
+	require.Contains(t, resultText(first), `"state": "localized"`)
+	require.Contains(t, resultText(first), `"required_action": "continue_task"`)
+
+	terminal := server.localizationFor(ctx)
+	terminal.mu.Lock()
+	state := terminal.state
+	terminal.mu.Unlock()
+	require.Equal(t, localizationStateInactive, state)
+
+	token, ok := localizationauth.NewToken()
+	require.True(t, ok)
+	continued, err := server.handleFacade(ctx, "explore", request(map[string]any{"continue_task": true}, token))
+	require.NoError(t, err)
+	require.NotNil(t, continued)
+	require.False(t, continued.IsError, resultText(continued))
+	require.Contains(t, resultText(continued), `"state": "localized"`)
+	require.Contains(t, resultText(continued), `"required_action": "continue_task"`)
+	_, acknowledged := localizationauth.Consume(token)
+	require.False(t, acknowledged, "inactive continuation must not publish a cross-terminal receipt")
+
+	terminal.mu.Lock()
+	state = terminal.state
+	terminal.mu.Unlock()
+	require.Equal(t, localizationStateInactive, state)
+}
+
+func TestLocalizedCompletionsNormalizeToInactiveAndAcceptContinueTask(t *testing.T) {
+	t.Setenv("GORTEX_HOOK_SESSION_DIR", t.TempDir())
+	server := setupPresetServer(t, ToolPolicyConfig{Preset: FacadeSurfaceVersion, Mode: "defer"})
+	cases := []struct {
+		name       string
+		completion localizationCompletion
+	}{
+		{name: "task", completion: exploreTaskCompletionContract().Completion},
+		{name: "single_result", completion: newLocalizationSingleResultCompletion()},
+		{name: "advisory", completion: newLocalizationAdvisoryCompletion()},
+		{name: "released_prescribed_read", completion: localizationCompletionReleasingPrescribedRead(newLocalizationExactReadCompletion("repo/main.go::Main", false))},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			require.Equal(t, localizationStateLocalized, tc.completion.State)
+			require.Equal(t, "continue_task", tc.completion.RequiredAction)
+			ctx := WithSessionID(t.Context(), "continuation-localized-"+tc.name)
+			terminal := server.localizationFor(ctx)
+			terminal.armForTask(tc.completion, "Main")
+			terminal.mu.Lock()
+			state := terminal.state
+			terminal.mu.Unlock()
+			require.Equal(t, localizationStateInactive, state)
+			result, err := server.handleFacade(ctx, "explore", mcpgo.CallToolRequest{
+				Params: mcpgo.CallToolParams{Name: "explore", Arguments: map[string]any{
+					"operation": "task", "task": "Main",
+					"options": map[string]any{"continue_task": true},
+				}},
+			})
+			require.NoError(t, err)
+			require.NotNil(t, result)
+			require.False(t, result.IsError, resultText(result))
+			require.Contains(t, resultText(result), `"required_action": "continue_task"`)
+		})
+	}
+}
+
+func TestLocalizationContinueTaskRejectedWhileContractActive(t *testing.T) {
+	t.Setenv("GORTEX_HOOK_SESSION_DIR", t.TempDir())
+	server := setupPresetServer(t, ToolPolicyConfig{Preset: FacadeSurfaceVersion, Mode: "defer"})
+	cases := []struct {
+		name       string
+		completion localizationCompletion
+	}{
+		{name: "needs_recovery", completion: newLocalizationRecoveryCompletion()},
+		{name: "needs_refinement", completion: newLocalizationRefinementCompletion("main.go::Main")},
+		{name: "needs_exact_read", completion: newLocalizationExactReadCompletion("main.go::Main", false)},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := WithSessionID(t.Context(), "continuation-active-"+tc.name)
+			terminal := server.localizationFor(ctx)
+			terminal.armForTask(tc.completion, "Main")
+			terminal.mu.Lock()
+			beforeState := terminal.state
+			beforeFingerprint := terminal.taskFingerprint
+			terminal.mu.Unlock()
+			require.Equal(t, tc.completion.State, beforeState)
+
+			var leafCalls int
+			server.facades.capture(mcpgo.NewTool("explore", mcpgo.WithString("task", mcpgo.Required())), func(context.Context, mcpgo.CallToolRequest) (*mcpgo.CallToolResult, error) {
+				leafCalls++
+				return mcpgo.NewToolResultText("unexpected continuation dispatch"), nil
+			})
+			result, err := server.handleFacade(ctx, "explore", mcpgo.CallToolRequest{
+				Params: mcpgo.CallToolParams{Name: "explore", Arguments: map[string]any{
+					"operation": "task", "task": "Main",
+					"options": map[string]any{"continue_task": true},
+				}},
+			})
+			require.NoError(t, err)
+			require.NotNil(t, result)
+			require.True(t, result.IsError)
+			require.Contains(t, resultText(result), "options.continue_task is valid only after answer_ready or when no localization contract is active")
+			require.Zero(t, leafCalls, "active localization contract must reject before task dispatch")
+			terminal.mu.Lock()
+			afterState := terminal.state
+			afterFingerprint := terminal.taskFingerprint
+			terminal.mu.Unlock()
+			require.Equal(t, beforeState, afterState)
+			require.Equal(t, beforeFingerprint, afterFingerprint)
+		})
+	}
 }

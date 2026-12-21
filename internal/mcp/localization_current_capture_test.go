@@ -1,3 +1,5 @@
+//go:build !gortex_mcp_sharded || gortex_mcp_shard1
+
 package mcp
 
 import (
@@ -9,17 +11,6 @@ import (
 
 	"github.com/zzet/gortex/internal/graph"
 )
-
-func captureTestRow(id, file string) localizationDigestRow {
-	return localizationDigestRow{
-		ID:         id,
-		Name:       id,
-		Kind:       "method",
-		File:       file,
-		Line:       17,
-		Provenance: "capture_test",
-	}
-}
 
 func TestMergeLocalizationEvidenceDigestReservesPriorWindowAndStaysAligned(t *testing.T) {
 	retained := mergeLocalizationEvidenceDigest([]localizationDigestRow{

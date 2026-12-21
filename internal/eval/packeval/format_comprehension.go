@@ -43,12 +43,12 @@ type ComprehensionQuestion struct {
 
 // FormatResult is one format's comprehension score.
 type FormatResult struct {
-	Format    string  `json:"format"`
-	Asked     int     `json:"asked"`
-	Correct   int     `json:"correct"`
-	Accuracy  float64 `json:"accuracy"`
-	Tokens    int     `json:"tokens"`
-	Skipped   string  `json:"skipped,omitempty"`
+	Format   string  `json:"format"`
+	Asked    int     `json:"asked"`
+	Correct  int     `json:"correct"`
+	Accuracy float64 `json:"accuracy"`
+	Tokens   int     `json:"tokens"`
+	Skipped  string  `json:"skipped,omitempty"`
 }
 
 // ComprehensionReport bundles per-format results.
