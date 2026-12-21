@@ -54,7 +54,8 @@ func TestMutationLockLazySequenceStableAcrossWaiters(t *testing.T) {
 	mutationPathLocks.Unlock()
 	require.NotNil(t, entry)
 	entry.mu.Lock()
-	seq := entry.mutationSeq
+	require.NotNil(t, entry.holder)
+	seq := entry.holder.mutationSeq
 	entry.mu.Unlock()
 	require.Zero(t, seq)
 

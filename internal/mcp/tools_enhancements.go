@@ -2905,7 +2905,7 @@ func (s *Server) handleScaffold(ctx context.Context, req mcp.CallToolRequest) (*
 		finish := sync.OnceFunc(func() { s.completeCommittedSourceMutations(ctx, writes, release) })
 		defer finish()
 		ordered := slices.Sorted(maps.Keys(grouped))
-		for _, path := range ordered {
+		for i, path := range ordered {
 			edits := grouped[path]
 			content, readErr := s.readFileWithinRepo(ctx, path)
 			if readErr != nil {
@@ -2934,10 +2934,20 @@ func (s *Server) handleScaffold(ctx context.Context, req mcp.CallToolRequest) (*
 				writes = append(writes, captureCommittedSourceMutation(ctx, path, commit))
 			}
 			if writeErr != nil {
-				return mcp.NewToolResultError(mutationNotAppliedMessage("scaffold", commit, writeErr)), nil
+				if len(writes) == 0 {
+					return mcp.NewToolResultError(mutationNotAppliedMessage("scaffold", commit, writeErr)), nil
+				}
+				notApplied := make([]string, 0, len(ordered)-i)
+				for _, rem := range ordered[i:] {
+					notApplied = append(notApplied, grouped[rem][0].FilePath)
+				}
+				return mcp.NewToolResultError(multiFilePartialApplyMessage("scaffold", appliedMutationLabels(writes), notApplied, writeErr)), nil
 			}
 		}
 		finish()
+		if forcedErr := mutationLockForcedErr(ctx); forcedErr != nil && len(writes) > 0 {
+			return mcp.NewToolResultError(multiFilePostWriteForcedMessage("scaffold", appliedMutationLabels(writes), forcedErr)), nil
+		}
 		resp["edits"], resp["notes"] = current.Edits, current.Notes
 		resp["applied"] = true
 	}

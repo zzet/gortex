@@ -1221,6 +1221,11 @@ func (s *Server) runBatchTransaction(ctx context.Context, edits []batchEditItem,
 			release()
 		}
 	}()
+	if err := mutationLockForcedErr(ctx); err != nil {
+		receipt.Results = batchFailureResults(plans, 0, "edit cancelled before commit: "+err.Error())
+		receipt.Summary = batchSummary(receipt.Results)
+		return s.finishBatchTransaction(state, receipt, "aborted", "unchanged", "not_started", receipt.Results[0].Error), nil
+	}
 	if err := ctx.Err(); err != nil {
 		receipt.Results = batchFailureResults(plans, 0, "edit cancelled before commit: "+err.Error())
 		receipt.Summary = batchSummary(receipt.Results)
@@ -1251,10 +1256,26 @@ func (s *Server) runBatchTransaction(ctx context.Context, edits []batchEditItem,
 		return s.finishBatchTransaction(state, receipt, "aborted", "unchanged", "not_started", applyErr.Error()), nil
 	}
 	preparedProjections := s.prepareBatchProjections(ctx, buffers, orderedPaths)
+	var leaveDiskCommit func()
 	if physical != nil {
 		if err := s.preparePhysicalBatch(ctx, state, &receipt, buffers, orderedPaths); err != nil {
 			return s.refusePhysicalBatch(ctx, state, receipt, err), nil
 		}
+		if err := mutationLockForcedErr(ctx); err != nil {
+			return s.refusePhysicalBatch(ctx, state, receipt, fmt.Errorf("edit cancelled before commit: %w", err)), nil
+		}
+		if err := ctx.Err(); err != nil {
+			return s.refusePhysicalBatch(ctx, state, receipt, fmt.Errorf("edit cancelled before commit: %w", err)), nil
+		}
+		// Pin the entire batch's lock set once before the first file write and hold
+		// it through every forward write, directory sync, and any rollback so a
+		// rollback is never fenced out mid-batch.
+		var fenceErr error
+		leaveDiskCommit, fenceErr = enterMutationDiskCommit(ctx)
+		if fenceErr != nil {
+			return s.refusePhysicalBatch(ctx, state, receipt, fmt.Errorf("edit cancelled before commit: %w", fenceErr)), nil
+		}
+		defer leaveDiskCommit()
 		var revoke func()
 		ctx, revoke = bindPhysicalBatch(context.WithoutCancel(ctx), physical, receipt.Files, false)
 		defer revoke()
@@ -1264,6 +1285,9 @@ func (s *Server) runBatchTransaction(ctx context.Context, edits []batchEditItem,
 		}
 		receipt.Status, receipt.DiskStatus, receipt.GraphStatus = "prepared", "unchanged", "not_started"
 		state.publish(receipt, false)
+		if err := mutationLockForcedErr(ctx); err != nil {
+			return s.finishBatchTransaction(state, receipt, "aborted", "unchanged", "not_started", "edit cancelled before commit: "+err.Error()), nil
+		}
 		if err := ctx.Err(); err != nil {
 			return s.finishBatchTransaction(state, receipt, "aborted", "unchanged", "not_started", "edit cancelled before commit: "+err.Error()), nil
 		}
@@ -1284,16 +1308,28 @@ func (s *Server) runBatchTransaction(ctx context.Context, edits []batchEditItem,
 			state.publish(receipt, false)
 		}
 
+		if err := mutationLockForcedErr(ctx); err != nil {
+			return s.finishBatchTransaction(state, receipt, "aborted", "unchanged", "not_started", "edit cancelled before commit: "+err.Error()), nil
+		}
 		if err := ctx.Err(); err != nil {
 			return s.finishBatchTransaction(state, receipt, "aborted", "unchanged", "not_started", "edit cancelled before commit: "+err.Error()), nil
 		}
+
+		// Pin the entire batch's lock set once before the first file write and hold
+		// it through every forward write, directory sync, and any rollback so a
+		// rollback is never fenced out mid-batch.
+		var fenceErr error
+		leaveDiskCommit, fenceErr = enterMutationDiskCommit(ctx)
+		if fenceErr != nil {
+			return s.finishBatchTransaction(state, receipt, "aborted", "unchanged", "not_started", "edit cancelled before commit: "+fenceErr.Error()), nil
+		}
+		defer leaveDiskCommit()
 
 		// The durable prepared journal remains the recovery authority. Live readers
 		// must not mistake that before-image journal for the current disk state.
 		receipt.Status, receipt.DiskStatus = "committing", "in_flight"
 		state.publish(receipt, false)
 	}
-
 	// Commit is deliberately non-cancellable. Once the first rename succeeds,
 	// every remaining write or rollback must run to a terminal disk state.
 	fileObservations = s.beginBatchFileObservations(ctx, receipt, buffers, orderedPaths)
@@ -1371,7 +1407,34 @@ func (s *Server) runBatchTransaction(ctx context.Context, edits []batchEditItem,
 			return finishCommitFailure(failedPath, fmt.Errorf("could not persist committed files: %w", syncErr)), nil
 		}
 		observeEditSourceComplete(ctx) // all forward effects and directory durability completed
-
+	}
+	leaveDiskCommit()
+	if forcedErr := mutationLockForcedErr(ctx); forcedErr != nil {
+		for i := range receipt.Results {
+			receipt.Results[i].Status = "applied"
+		}
+		receipt.Summary = batchSummary(receipt.Results)
+		msg := fmt.Sprintf(
+			"batch applied to disk (disk_status=committed, transaction_id=%s), but its exclusive file lock was forcibly released so post-write follow-up (projections and graph refresh) was abandoned: %v",
+			receipt.TransactionID, forcedErr,
+		)
+		for _, plan := range plans {
+			session := s.sessionFor(ctx)
+			session.recordModified(plan.file)
+			if plan.destination != "" {
+				session.recordModified(plan.destination)
+			}
+			if plan.edit.SymbolID != "" {
+				session.recordSymbol(plan.edit.SymbolID)
+			}
+		}
+		release()
+		release = nil
+		finished := s.finishBatchTransaction(state, receipt, "committed", "committed", "untracked", msg)
+		captureBatchHandoff(evidence, finished, buffers)
+		return finished, nil
+	}
+	if physical == nil {
 		for i := range receipt.Results {
 			receipt.Results[i].Status = "applied"
 		}

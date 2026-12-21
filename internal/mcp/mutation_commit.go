@@ -881,8 +881,9 @@ func (l *mutationCommitLedger) recent(limit int) []*mutationCommitRecord {
 // the deadline wrapper that may answer for it. boundHandler installs one on
 // every call context; only handlers that reach a disk commit ever write to it.
 type mutationCommitNote struct {
-	mu      sync.Mutex
-	records []*mutationCommitRecord
+	mu            sync.Mutex
+	records       []*mutationCommitRecord
+	forcedLockErr error
 }
 
 type mutationCommitNoteKey struct{}
@@ -904,6 +905,26 @@ func (n *mutationCommitNote) observe(record *mutationCommitRecord) {
 	n.mu.Lock()
 	defer n.mu.Unlock()
 	n.records = append(n.records, record)
+}
+
+func (n *mutationCommitNote) recordForcedLockRelease(err error) {
+	if n == nil || err == nil {
+		return
+	}
+	n.mu.Lock()
+	if n.forcedLockErr == nil {
+		n.forcedLockErr = err
+	}
+	n.mu.Unlock()
+}
+
+func (n *mutationCommitNote) forcedLockRelease() error {
+	if n == nil {
+		return nil
+	}
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	return n.forcedLockErr
 }
 
 // mutationCommitVerdict is what the deadline wrapper reports. It is read at
@@ -1146,6 +1167,10 @@ func (s *Server) commitFileMutation(
 	// so refusing here is the "cancellation guarantees no mutation" half of the
 	// contract. After it the window is one atomic rename wide, and that window
 	// is exactly what the in_flight receipt covers.
+	if err := mutationLockForcedErr(ctx); err != nil {
+		record.markNotApplied(err)
+		return record, fmt.Errorf("%w: %w", errMutationNotApplied, err)
+	}
 	if err := ctx.Err(); err != nil {
 		record.markNotApplied(err)
 		return record, fmt.Errorf("%w: %w", errMutationNotApplied, err)
@@ -1203,6 +1228,10 @@ func (s *Server) commitFileMutation(
 	}
 	// Preparing may wait for durable route invalidation. Cancellation during
 	// that wait still guarantees that this handler has not written any bytes.
+	if err := mutationLockForcedErr(ctx); err != nil {
+		record.markNotApplied(err)
+		return record, fmt.Errorf("%w: %w", errMutationNotApplied, err)
+	}
 	if err := ctx.Err(); err != nil {
 		record.markNotApplied(err)
 		return record, fmt.Errorf("%w: %w", errMutationNotApplied, err)
@@ -1241,6 +1270,10 @@ func (s *Server) commitFileMutation(
 	}
 	// A bounded projection may have waited. Recheck cancellation and the live
 	// captured path proof before the first byte effect, never after writing.
+	if err := mutationLockForcedErr(ctx); err != nil {
+		record.markNotApplied(err)
+		return record, fmt.Errorf("%w: %w", errMutationNotApplied, err)
+	}
 	if err := ctx.Err(); err != nil {
 		record.markNotApplied(err)
 		return record, fmt.Errorf("%w: %w", errMutationNotApplied, err)
@@ -1262,6 +1295,12 @@ func (s *Server) commitFileMutation(
 		record.markNotApplied(err)
 		return record, err
 	}
+	leaveDiskCommit, err := enterMutationDiskCommit(ctx)
+	if err != nil {
+		record.markNotApplied(err)
+		return record, fmt.Errorf("%w: %w", errMutationNotApplied, err)
+	}
+	defer leaveDiskCommit()
 	// Repeat the before-image check after Prepare and projection right next to
 	// the final write target guard so the unguarded window is strictly the
 	// final read-to-rename (closing clearDirtySlot / resumeImportBuildLane waits).
@@ -1280,6 +1319,8 @@ func (s *Server) commitFileMutation(
 		if errors.Is(writeErr, os.ErrNotExist) {
 			writeErr = nil
 		}
+	} else if s.mutationWriteHook != nil {
+		writeErr = s.mutationWriteHook(target, data, perm)
 	} else {
 		writeErr = agents.AtomicWriteFile(target, data, perm)
 	}
