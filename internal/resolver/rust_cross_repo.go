@@ -1,0 +1,197 @@
+package resolver
+
+import (
+	"path"
+	"strings"
+
+	"github.com/zzet/gortex/internal/graph"
+)
+
+// A file can reach several repositories, and a repository can contain several
+// libraries. Keep the actual imported crate roots, not just repository names.
+type rustCallImports struct {
+	libraries map[string]rustLibrary
+	uses      map[string]rustAliasEntry
+}
+
+type rustLibrary struct {
+	repo string
+	root string
+}
+
+// Collect placements before reading the use trees: the import that proves
+// reachability (e.g. extern crate b) need not be the one naming b::parse.
+func (cr *CrossRepoResolver) indexRustLibraries(imports []*graph.Edge, placements map[string]graph.NodePlacement) {
+	for _, e := range imports {
+		to := placements[e.To]
+		if to.RepoPrefix == "" || to.RepoPrefix == placements[e.From].RepoPrefix {
+			continue
+		}
+		name, root := rustImportLibrary(cr.requireGetNode, to.FilePath, to.RepoPrefix)
+		if name == "" {
+			continue
+		}
+		if cr.rustImportsByFile == nil {
+			cr.rustImportsByFile = make(map[string]*rustCallImports)
+		}
+		file := cr.rustImportsByFile[e.From]
+		if file == nil {
+			file = &rustCallImports{libraries: make(map[string]rustLibrary)}
+			cr.rustImportsByFile[e.From] = file
+		}
+		lib := rustLibrary{repo: to.RepoPrefix, root: root}
+		if prior, ok := file.libraries[name]; ok && prior != lib {
+			lib = rustLibrary{} // several reachable instances: no unique provider
+		}
+		file.libraries[name] = lib
+	}
+}
+
+// The repository prefix is not a crate name. A manifest can override the
+// library name and one repository can own multiple Cargo packages.
+func rustImportLibrary(getNode func(string) *graph.Node, target, repo string) (string, string) {
+	target = strings.ReplaceAll(target, "\\", "/")
+	root := rustCrateOf(target)
+	if path.Base(target) == "Cargo.toml" {
+		root = path.Dir(target)
+	}
+	if root == "" {
+		return "", ""
+	}
+	manifest := getNode(path.Join(root, "Cargo.toml"))
+	if manifest == nil || manifest.RepoPrefix != repo {
+		return "", ""
+	}
+	name, _ := manifest.Meta["cargo_library_name"].(string)
+	return name, root
+}
+
+func (file *rustCallImports) addUse(e *graph.Edge) {
+	raw, _ := e.Meta["rust_source_use_path"].(string)
+	if raw == "" {
+		return
+	}
+	for _, binding := range parseRustUseBindings(raw) {
+		if file.uses == nil {
+			file.uses = make(map[string]rustAliasEntry)
+		}
+		// An inner use can shadow a file binding, but cannot prove one.
+		entry := rustAliasEntry{source: binding.source, ambiguous: e.Meta["rust_use_non_root"] == true}
+		addRustAlias(file.uses, binding.local, entry)
+	}
+}
+
+// Expand only the head: a bare call must name an explicit import, while
+// b::parse can name a reachable library directly. Never strip a qualifier
+// and retry by basename, even if only one repository defines that name.
+func (file *rustCallImports) target(e *graph.Edge, name string) (rustLibrary, string) {
+	p, _ := e.Meta["rust_path"].(string)
+	if p == "" {
+		if strings.Contains(name, "::") { // local callable placeholder
+			return rustLibrary{}, ""
+		}
+		p = name
+	}
+	head, tail, qualified := strings.Cut(p, "::")
+	if binding, ok := file.uses[head]; ok {
+		if binding.ambiguous {
+			return rustLibrary{}, ""
+		}
+		p = binding.source
+		if qualified {
+			p += "::" + tail
+		}
+	}
+	lib, item, _ := strings.Cut(p, "::")
+	switch lib {
+	case "", "crate", "self", "super", "Self", "std", "core", "alloc":
+		return rustLibrary{}, ""
+	}
+	return file.libraries[lib], item
+}
+
+func (cr *CrossRepoResolver) rustCrossRepoCall(e *graph.Edge, name string) *graph.Node {
+	if len(cr.rustImportsByFile) == 0 {
+		return nil
+	}
+	file := cr.rustImportsByFile[cr.callerFileID(e)]
+	if file == nil {
+		return nil
+	}
+	lib, item := file.target(e, name)
+	if item == "" || !isCrossRepoHop(cr.callerRepoPrefix(e), lib.repo) || !cr.reachabilityChecker(e)(lib.repo) {
+		return nil
+	}
+	caller := cr.cachedGetNode(e.From)
+	if caller == nil || caller.Language != "rust" || caller.Meta["scope_mod"] != nil {
+		return nil
+	}
+	if raw, _ := e.Meta["rust_path"].(string); raw != "" {
+		head, _, _ := strings.Cut(raw, "::")
+		if decl := cr.requireGetNode(caller.FilePath + "::" + head); decl != nil && decl.Kind == graph.KindPackage {
+			return nil // a local mod shadows the extern prelude
+		}
+	}
+	ws := cr.callerWorkspaceID(e)
+	var match *graph.Node
+	for _, n := range cr.scopedCandidates(e, rustUseBindingName(item)) {
+		if n.RepoPrefix != lib.repo || n.Language != "rust" || n.Meta["visibility"] != "public" ||
+			!cr.crossWorkspaceEligible(ws, candidateWorkspaceID(n), "") {
+			continue
+		}
+		root, module := rustTraitCrateAndModule(n.FilePath)
+		if root != lib.root || rustNamedTypeInBinary(root, n.FilePath) {
+			continue
+		}
+		owner := nodeReceiverType(n)
+		switch n.Kind {
+		case graph.KindFunction:
+			if owner != "" || n.Meta["rust_root_function"] != true {
+				continue
+			}
+		case graph.KindMethod:
+			if e.Meta["rust_bare_call"] == true || owner == "" || n.Meta["rust_file_root"] != true {
+				continue
+			}
+			module = joinRustUsePath(module, rustBaseTypeName(owner))
+		default:
+			continue
+		}
+		if joinRustUsePath(module, n.Name) != item {
+			continue
+		}
+		if match != nil && match.ID != n.ID {
+			return nil
+		}
+		match = n
+	}
+	return match
+}
+
+// A bare use of an imported name is not evidence for a function in a
+// neighbouring file, even when that's the only local candidate.
+func (r *Resolver) rustImportedName(file, name string) bool {
+	for _, e := range r.callerOutEdges(file) {
+		if e.Kind != graph.EdgeImports {
+			continue
+		}
+		raw, _ := e.Meta["rust_source_use_path"].(string)
+		if !strings.Contains(raw, name) {
+			continue
+		}
+		for _, binding := range parseRustUseBindings(raw) {
+			if binding.local != name {
+				continue
+			}
+			head, _, _ := strings.Cut(binding.source, "::")
+			switch head {
+			case "crate", "self", "super":
+				continue
+			}
+			if local := r.cachedGetNode(file + "::" + head); local == nil || local.Kind != graph.KindPackage {
+				return true
+			}
+		}
+	}
+	return false
+}

@@ -134,6 +134,7 @@ type CrossRepoResolver struct {
 	// same-repo name-only binding just because the repository is reachable.
 	importedDirsByFile map[string]map[string]struct{}
 	jsTSBindingsByFile map[string]map[string]string
+	rustImportsByFile  map[string]*rustCallImports
 	// Per-pass cache for JS/TS local require() resolution so parallel workers
 	// share out-edge adjacency, node lookups, and tracked-npm target/probe lookups without N+1 reads.
 	requireCacheMu     sync.RWMutex
@@ -1601,10 +1602,14 @@ func (cr *CrossRepoResolver) buildReachableReposIndex() {
 	// placement fields. A per-edge point lookup here is a query round-trip per
 	// import on a disk backend, which under the cross-repo pass's import
 	// population was a multi-minute cold-warmup stall.
-	var imports []*graph.Edge
+	var imports, rustImports []*graph.Edge
 	ids := make(map[string]struct{})
 	for e := range graph.EdgesLightSeq(cr.graph, graph.EdgeImports) {
 		imports = append(imports, e)
+		if strings.HasSuffix(e.From, ".rs") {
+			rustImports = append(rustImports, e)
+			ids[e.From] = struct{}{}
+		}
 		if e.To != "" {
 			ids[e.To] = struct{}{}
 		}
@@ -1619,15 +1624,17 @@ func (cr *CrossRepoResolver) buildReachableReposIndex() {
 		idList = append(idList, id)
 	}
 	placements := graph.NodePlacementsByIDs(cr.graph, idList)
+	cr.indexRustLibraries(rustImports, placements)
 	for start := 0; start < len(imports); start += resolvePendingPageRows {
 		page := imports[start:min(start+resolvePendingPageRows, len(imports))]
 		var sites []graph.EdgeSite
 		for _, e := range page {
-			if e.CrossRepo && isJSTSPath(e.From) {
+			if e.CrossRepo && isJSTSPath(e.From) || cr.rustImportsByFile[e.From] != nil {
 				sites = append(sites, graph.EdgeSite{From: e.From, Line: e.Line, Kind: graph.EdgeImports})
 			}
 		}
-		// Markers belong to the persisted import, including imports outside a
+		// Hydrate Rust use trees only for callers with a reachable library,
+		// and JS/TS binding markers only for cross-repo imports.
 		// scoped resolution frontier. Hydrate only cross-repo JS/TS imports.
 		full := cr.graph.GetEdgeCandidates(nil, sites)
 		for _, e := range page {
@@ -1636,6 +1643,9 @@ func (cr *CrossRepoResolver) buildReachableReposIndex() {
 					e = candidate
 					break
 				}
+			}
+			if file := cr.rustImportsByFile[e.From]; file != nil {
+				file.addUse(e)
 			}
 			// Only resolved imports carry evidence — an unresolved import
 			// target tells us nothing about which repo the caller reaches.
@@ -1693,6 +1703,7 @@ func (cr *CrossRepoResolver) clearReachableReposIndex() {
 	cr.reachableReposByFile = nil
 	cr.importedDirsByFile = nil
 	cr.jsTSBindingsByFile = nil
+	cr.rustImportsByFile = nil
 	cr.clearRequireCache()
 }
 
@@ -2069,10 +2080,18 @@ func (cr *CrossRepoResolver) resolveEdge(e *graph.Edge, stats *CrossRepoStats, b
 
 	switch {
 	case e.Kind == graph.EdgeCalls && (e.Meta["rust_path"] != nil || e.Meta["rust_bare_call"] == true):
-		// Rust paths await owner/module resolution. A bare call left
-		// unresolved by the free-function filter or the package guard
-		// must not get a second chance as a method by name alone.
-		stats.Unresolved++
+		// Local paths belong to the Rust scope pass. Only an unambiguous
+		// foreign binding may bypass it, never a trailing-name match.
+		if pick := cr.rustCrossRepoCall(e, target); pick != nil {
+			e.To, e.CrossRepo = pick.ID, true
+			e.Origin, e.Confidence = graph.OriginASTInferred, 0.75
+			e.ConfidenceLabel = graph.ConfidenceLabelFor(e.Kind, e.Confidence)
+			stats.Resolved++
+			stats.CrossRepoEdges++
+			stats.ByRepo[pick.RepoPrefix]++
+		} else {
+			stats.Unresolved++
+		}
 	case strings.HasSuffix(e.FilePath, ".go") && strings.HasPrefix(target, "extern::"):
 		demotedGoFile = cr.resolveGoExtern(e, strings.TrimPrefix(target, "extern::"), stats)
 	case strings.HasPrefix(target, "import::"):

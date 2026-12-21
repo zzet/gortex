@@ -639,6 +639,20 @@ func (idx *rustScopeIndex) resolve(e *graph.Edge, caller *graph.Node) string {
 		return ""
 	}
 	qualifier := segments[len(segments)-2]
+	// Do not turn a rejected foreign call (ambiguous, private or outside
+	// workspace policy) back into a local call with the same final name.
+	if aliases := idx.typeAliases; aliases != nil && len(aliases.foreign) != 0 {
+		head := segments[0]
+		if use, ok := aliases.rootUses[rustAliasKey{repo: repo, file: caller.FilePath, name: head}]; ok {
+			if use.ambiguous {
+				return ""
+			}
+			head, _, _ = strings.Cut(use.source, "::")
+		}
+		if aliases.foreign[rustAliasKey{file: caller.FilePath, name: head}] {
+			return ""
+		}
+	}
 
 	switch {
 	case qualifier == "Self":

@@ -33,6 +33,7 @@ type rustTypeAliasIndex struct {
 	rootUses   map[rustAliasKey]rustAliasEntry
 	local      map[rustAliasKey]rustAliasEntry
 	exported   map[rustExportAliasKey]rustAliasEntry
+	foreign    map[rustAliasKey]bool // imported libraries, keyed by file and crate name
 }
 
 type rustUseBinding struct {
@@ -58,6 +59,22 @@ func newRustTypeAliasIndexWithPath(g graph.Store, usePath func(*graph.Edge) stri
 	for edge := range g.EdgesByKind(graph.EdgeImports) {
 		if edge == nil || !strings.HasSuffix(edge.From, ".rs") {
 			continue
+		}
+		var library string
+		if edge.CrossRepo {
+			if to := g.GetNode(edge.To); to != nil {
+				library, _ = rustImportLibrary(g.GetNode, to.FilePath, to.RepoPrefix)
+			}
+		} else if edge.Meta["extern_crate"] == true {
+			// A missing or policy-blocked extern crate still rules out a
+			// same-named local fallback for its qualified calls.
+			library, _ = strings.CutPrefix(edge.To, "external::")
+		}
+		if library != "" {
+			if idx.foreign == nil {
+				idx.foreign = make(map[rustAliasKey]bool)
+			}
+			idx.foreign[rustAliasKey{file: edge.From, name: library}] = true
 		}
 		raw := usePath(edge)
 		source, _ := edge.Meta["rust_source_use_path"].(string)
@@ -101,7 +118,7 @@ func newRustTypeAliasIndexWithPath(g graph.Store, usePath func(*graph.Edge) stri
 			}
 		}
 	}
-	if len(idx.local) == 0 && len(idx.exported) == 0 && len(idx.uses) == 0 && len(idx.opaqueUses) == 0 {
+	if len(idx.local) == 0 && len(idx.exported) == 0 && len(idx.uses) == 0 && len(idx.opaqueUses) == 0 && len(idx.foreign) == 0 {
 		return nil
 	}
 	return idx
@@ -113,7 +130,7 @@ func addRustAlias[K comparable](aliases map[K]rustAliasEntry, key K, entry rustA
 		aliases[key] = entry
 		return
 	}
-	if current.ambiguous || current.source != entry.source {
+	if current.ambiguous || entry.ambiguous || current.source != entry.source {
 		current.ambiguous = true
 		aliases[key] = current
 	}

@@ -634,8 +634,14 @@ func reuseKeyClaimant(e *graph.Edge) bool {
 // implementation, not the caller's binding or scope, so it only poisons the
 // plain key. recordReuseEdge captures the exact and module-shadow binds under
 // their own scoped keys (jsScopeExact, jsScopeModuleShadow) instead.
+// A Rust import can change providers while the call itself is unchanged.
+// Neither the reuse key nor the same-line carry encodes the use tree.
+func rustImportedCall(e *graph.Edge) bool {
+	return e.CrossRepo && e.Kind == graph.EdgeCalls && (e.Meta["rust_bare_call"] == true || e.Meta["rust_path"] != nil)
+}
+
 func reusableResolvedEdge(e *graph.Edge) bool {
-	if e == nil || e.To == "" {
+	if e == nil || e.To == "" || rustImportedCall(e) {
 		return false
 	}
 	if _, exact := e.Meta[graph.JSBindingNameMeta]; exact {

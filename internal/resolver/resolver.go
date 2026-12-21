@@ -6192,6 +6192,23 @@ func (r *Resolver) resolveImport(e *graph.Edge, importPath string, stats *Resolv
 		stats.Resolved++
 		return
 	}
+	// A scoped directory index contains only the caller's repositories.
+	// For a Rust crate import, probe the exact tracked root before turning
+	// it into an external stub. This also avoids picking an arbitrary file
+	// in that directory on a whole-workspace pass.
+	if callerRepo != "" && callerRepo != importPath && (e.Meta["extern_crate"] == true || e.Meta["rust_source_use_path"] == importPath) {
+		manifest := r.requireGetNode(importPath + "/Cargo.toml")
+		if manifest != nil && manifest.RepoPrefix == importPath && manifest.Meta["cargo_library_name"] != nil {
+			if !r.externWorkspaceEligible(e, manifest, importPath) {
+				e.To = "external::" + importPath
+				stats.External++
+				return
+			}
+			e.To, e.CrossRepo = manifest.ID, true
+			stats.Resolved++
+			return
+		}
+	}
 	if crossRepoFound {
 		to := crossRepoFile.ID
 		if bareJSTS && bareSym != "" {
@@ -6441,9 +6458,9 @@ func (r *Resolver) resolveFunctionCall(e *graph.Edge, funcName string, stats *Re
 			sameFileCount++
 		}
 	}
-	// Sibling Rust files are distinct modules. Without a local definition
-	// or the proven parent glob above, directory order cannot break a tie.
-	if rustBare && len(candidates) > 1 && sameFileCount != 1 {
+	// Sibling Rust files are distinct modules. A named import also
+	// outranks a single unrelated function in a neighbouring file.
+	if rustBare && sameFileCount != 1 && (len(candidates) > 1 || r.rustImportedName(e.FilePath, funcName)) {
 		stats.Unresolved++
 		return
 	}
