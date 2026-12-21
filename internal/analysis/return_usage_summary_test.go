@@ -79,7 +79,7 @@ func TestVerifyChanges_ReturnUsageSkipsSpeculative(t *testing.T) {
 	g.AddEdge(&graph.Edge{
 		From: "pkg/c.go::real", To: targetID, Kind: graph.EdgeCalls,
 		FilePath: "pkg/c.go", Line: 11,
-		Meta:     map[string]any{graph.MetaReturnUsage: graph.ReturnUsageAssigned},
+		Meta: map[string]any{graph.MetaReturnUsage: graph.ReturnUsageAssigned},
 	})
 	// One speculative dispatch call site — hidden from read surfaces by
 	// default, so it must not appear in the distribution.
@@ -90,8 +90,8 @@ func TestVerifyChanges_ReturnUsageSkipsSpeculative(t *testing.T) {
 		From: "pkg/c.go::spec", To: targetID, Kind: graph.EdgeCalls,
 		FilePath: "pkg/c.go", Line: 21, Origin: graph.OriginSpeculative,
 		Meta: map[string]any{
-			graph.MetaReturnUsage:  graph.ReturnUsageDiscarded,
-			graph.MetaSpeculative:  true,
+			graph.MetaReturnUsage: graph.ReturnUsageDiscarded,
+			graph.MetaSpeculative: true,
 		},
 	})
 	engine := query.NewEngine(g)

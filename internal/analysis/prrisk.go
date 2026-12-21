@@ -1,11 +1,14 @@
 package analysis
 
 import (
+	"context"
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/zzet/gortex/internal/graph"
+	"github.com/zzet/gortex/internal/reach"
 )
 
 // PRRiskInput is the forge-agnostic input to ScorePRRisk: the already-mapped
@@ -14,11 +17,15 @@ import (
 // callers map a diff to symbols first (e.g. via MapGitDiff) and hand the
 // result in here.
 type PRRiskInput struct {
-	SymbolIDs    []string
-	ChangedFiles []string
-	NodeToComm   map[string]string
-	Communities  *CommunityResult
-	Processes    *ProcessResult
+	// Mapped names and kinds take precedence over a later graph lookup:
+	// additions and deletions may not be present in the selected reader.
+	ChangedSymbols []ChangedSymbol
+	SymbolIDs      []string
+	ChangedFiles   []string
+	IncludeBlast   bool
+	NodeToComm     map[string]string
+	Communities    *CommunityResult
+	Processes      *ProcessResult
 }
 
 // PRRiskFactor is one scored axis of the composite, carrying a short
@@ -32,15 +39,29 @@ type PRRiskFactor struct {
 
 // PRRiskResult is the output of ScorePRRisk: a 0-100 composite with a coarse
 // RiskLevel, the per-axis factors (sorted highest-first), and the supporting
-// counts that fed the axes.
+// observed counts, including unscored parameter-type inferences.
 type PRRiskResult struct {
-	Score            float64        `json:"score"`
-	Risk             RiskLevel      `json:"risk"`
-	Factors          []PRRiskFactor `json:"factors"`
-	TotalAffected    int            `json:"total_affected"`
-	UncoveredSymbols int            `json:"uncovered_symbols"`
-	CommunitySpan    int            `json:"community_span"`
-	SecurityHits     []string       `json:"security_hits"`
+	Score                   float64        `json:"score"`
+	Risk                    RiskLevel      `json:"risk"`
+	Factors                 []PRRiskFactor `json:"factors"`
+	TotalAffected           int            `json:"total_affected"`
+	InferredCount           int            `json:"inferred_count,omitempty"`
+	UncoveredSymbols        int            `json:"uncovered_symbols"`
+	CommunitySpan           int            `json:"community_span"`
+	SecurityHits            []string       `json:"security_hits"`
+	Incomplete              bool           `json:"incomplete,omitempty"`
+	UnverifiedParameterType bool           `json:"unverified_parameter_type,omitempty"`
+
+	// Projections for the PR file and conflict tools, from the same structural
+	// inputs as the score. They never enter a privacy-safe receipt.
+	CommunityIDs []string `json:"-"`
+	Blast        *PRBlast `json:"-"`
+}
+
+// PRBlast contains one-hop evidence for grouping a PR by caller and test file.
+type PRBlast struct {
+	CallersByFile map[string]map[string]bool
+	TestIDs       []string
 }
 
 // prRisk axis weights. Centrality-like axes (blast-radius flow and the raw
@@ -106,44 +127,75 @@ var securityKeywords = []string{
 // and bucketed into a RiskLevel via the same thresholds the composite-impact
 // scorer uses. The ordered Factors slice doubles as a review-priority list.
 func ScorePRRisk(g graph.Reader, in PRRiskInput) PRRiskResult {
-	ids := dedupStrings(in.SymbolIDs)
+	return ScorePRRiskContext(context.Background(), g, in)
+}
 
-	// Axis (a): blast-radius flow. AnalyzeImpact gives the total affected
-	// count and the d=1 direct-dependent count; both feed the flow score,
+// ScorePRRiskContext bounds all graph reads by the request and the same
+// interactive deadline as AnalyzeImpact. Security uses the raw inventory even
+// when no structural symbol can be assessed.
+func ScorePRRiskContext(ctx context.Context, g graph.Reader, in PRRiskInput) PRRiskResult {
+	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	changes := prChanges(ctx, g, in)
+	ids := changes.ids
+	result := PRRiskResult{SecurityHits: securityKeywordHits(changes.files, changes.names)}
+	if in.IncludeBlast && len(ids) != 0 {
+		result.Blast = &PRBlast{CallersByFile: make(map[string]map[string]bool)}
+	}
+
+	// Axis (a): blast-radius flow. Only structurally reached dependents
+	// feed the total and d=1 counts used in the flow score,
 	// floored by the structural assessRisk ladder so a heavily-depended-on
 	// change can never read as low-flow.
-	impact := AnalyzeImpact(g, ids, in.Communities, in.Processes)
-	d1 := len(impact.ByDepth[1])
-	flowRaw := float64(impact.TotalAffected) + float64(d1)
+	impact := &ImpactResult{}
+	if len(ids) != 0 {
+		impact = AnalyzeImpactContext(ctx, g, ids, in.Communities, in.Processes)
+	}
+	result.UnverifiedParameterType = impact.UnverifiedParameterType
+	result.InferredCount = impact.InferredCount
+	d1 := len(impact.ScoredAtDepth(1))
+	scored := impact.ScoredTotal()
+	flowRaw := float64(scored + d1)
 	flowScore := prSaturate(flowRaw, prFlowK)
-	if floor := riskFloorScore(assessRisk(d1, len(impact.ByDepth[2]))); floor > flowScore {
+	if floor := riskFloorScore(impact.Risk); floor > flowScore {
 		flowScore = floor
 	}
 
 	// Axis (b): community span. A change touching many communities is a
 	// cross-cutting change with a wider review surface.
+	nodeToComm := in.NodeToComm
+	if nodeToComm == nil && in.Communities != nil {
+		nodeToComm = in.Communities.NodeToComm
+	}
 	commSet := make(map[string]bool)
 	for _, id := range ids {
-		if cid, ok := in.NodeToComm[id]; ok && cid != "" {
+		if cid, ok := nodeToComm[id]; ok && cid != "" {
 			commSet[cid] = true
 		}
 	}
 	communitySpan := len(commSet)
 	communityScore := prSaturate(float64(communitySpan), prCommK)
+	result.CommunityIDs = make([]string, 0, communitySpan)
+	for id := range commSet {
+		result.CommunityIDs = append(result.CommunityIDs, id)
+	}
+	sort.Strings(result.CommunityIDs)
 
 	// Axis (c): coverage gap. The ratio of changed symbols with NO covering
 	// test, found via the EdgeTests inverse walk (a test→symbol edge pointing
 	// at the changed symbol). Only code-bearing symbols are counted so a
 	// changed import/type-alias does not dilute the ratio.
+	direct, directErr := impactDirectInputs(ctx, g, ids, &changes, result.Blast)
+	directIncomplete := directErr != nil || direct.Truncated
 	covered, uncovered := 0, 0
 	for _, id := range ids {
-		n := g.GetNode(id)
-		if n == nil || !isCodeSymbol(n.Kind) {
+		if !isCodeSymbol(changes.kinds[id]) {
 			continue
 		}
-		if hasCoveringTest(g, id) {
+		if direct.covered[id] {
 			covered++
-		} else {
+		} else if !directIncomplete {
+			// A partial prefix cannot establish absence of a covering test.
 			uncovered++
 		}
 	}
@@ -156,7 +208,7 @@ func ScorePRRisk(g graph.Reader, in PRRiskInput) PRRiskResult {
 	// Axis (d): security keyword. A hit on the curated set over file paths or
 	// symbol names is a hard "human must review" axis; presence alone scores
 	// high so the composite cannot dilute it away.
-	hits := securityKeywordHits(in.ChangedFiles, symbolNames(g, ids))
+	hits := result.SecurityHits
 	securityScore := 0.0
 	if len(hits) > 0 {
 		securityScore = 70.0 + prSaturate(float64(len(hits)-1), 2.0)*0.3
@@ -168,10 +220,8 @@ func ScorePRRisk(g graph.Reader, in PRRiskInput) PRRiskResult {
 	// Axis (e): caller fan-in. The single most-called changed symbol drives
 	// this axis — a change to a hub is riskier than the blast-radius average.
 	maxFanIn := 0
-	for _, id := range ids {
-		if fi := callerFanIn(g, id); fi > maxFanIn {
-			maxFanIn = fi
-		}
+	for _, fi := range direct.Counts {
+		maxFanIn = max(maxFanIn, fi)
 	}
 	callerScore := prSaturate(float64(maxFanIn), prCallerK)
 
@@ -191,12 +241,49 @@ func ScorePRRisk(g graph.Reader, in PRRiskInput) PRRiskResult {
 		composite = securityFloor
 	}
 
+	flow := flowReason(scored, d1)
+	if impact.UnverifiedParameterType {
+		if scored == 0 {
+			flow = "no scored dependents"
+		}
+		flow += "; unverified_parameter_type: "
+		if impact.InferredCount > 0 {
+			flow += strconv.Itoa(impact.InferredCount) + " inferred from parameter types (not scored; callers not followed)"
+		} else {
+			flow += "unattributed signature evidence"
+		}
+	}
+	if graph.LowerBoundCaveat(impact.Boundaries) {
+		flow += "; unresolved dispatch may add callers"
+	}
+	if impact.Truncated {
+		flow += "; impact walk truncated"
+	}
+	if impact.LowerBound {
+		flow = "lower bound; " + flow
+	}
 	factors := []PRRiskFactor{
-		{Axis: "flow", Score: roundPR(flowScore), Reason: flowReason(impact.TotalAffected, d1)},
+		{Axis: "flow", Score: roundPR(flowScore), Reason: flow},
 		{Axis: "callers", Score: roundPR(callerScore), Reason: callerReason(maxFanIn)},
 		{Axis: "coverage", Score: roundPR(coverageScore), Reason: coverageReason(uncovered, considered)},
 		{Axis: "security", Score: roundPR(securityScore), Reason: securityReason(hits)},
 		{Axis: "community", Score: roundPR(communityScore), Reason: communityReason(communitySpan)},
+	}
+	result.Incomplete = len(ids) == 0 || changes.unresolved || impact.Truncated || impact.LowerBound || directIncomplete
+	for i := range factors {
+		f := &factors[i]
+		switch {
+		case f.Axis == "security":
+			continue
+		case len(ids) == 0:
+			f.Reason = "not assessed: no structural symbols in the change"
+		case f.Axis == "coverage" && directIncomplete:
+			f.Reason = "coverage lookup incomplete"
+		case f.Axis == "callers" && directIncomplete:
+			f.Reason = "caller lookup incomplete; " + f.Reason
+		case changes.unresolved:
+			f.Reason = "some changed symbols could not be resolved; " + f.Reason
+		}
 	}
 	// review_priorities — highest axis first; ties broken by axis name so the
 	// ordering is deterministic.
@@ -207,15 +294,13 @@ func ScorePRRisk(g graph.Reader, in PRRiskInput) PRRiskResult {
 		return factors[i].Axis < factors[j].Axis
 	})
 
-	return PRRiskResult{
-		Score:            roundPR(composite),
-		Risk:             prRiskLevel(composite),
-		Factors:          factors,
-		TotalAffected:    impact.TotalAffected,
-		UncoveredSymbols: uncovered,
-		CommunitySpan:    communitySpan,
-		SecurityHits:     hits,
-	}
+	result.Score = roundPR(composite)
+	result.Risk = prRiskLevel(composite)
+	result.Factors = factors
+	result.TotalAffected = impact.TotalAffected
+	result.UncoveredSymbols = uncovered
+	result.CommunitySpan = communitySpan
+	return result
 }
 
 // securityKeywordHits returns the distinct curated security keywords that
@@ -241,51 +326,85 @@ func securityKeywordHits(files []string, names []string) []string {
 	return out
 }
 
-// hasCoveringTest reports whether any inbound EdgeTests edge points at the
-// symbol — the same inverse-edge walk buildBlastRadius uses to find covering
-// tests, run at the graph-store level (one hop, no BFS).
-func hasCoveringTest(g graph.Reader, symbolID string) bool {
-	for _, e := range g.GetInEdges(symbolID) {
-		if e.Kind == graph.EdgeTests {
-			return true
-		}
-	}
-	return false
+type prInventory struct {
+	ids        []string
+	kinds      map[string]graph.NodeKind
+	names      []string
+	files      []string
+	unresolved bool
 }
 
-// callerFanIn counts the distinct callers of a symbol — inbound calls/
-// references edges, deduped by source node. A reference edge is included so a
-// symbol used as a value (not only called) still registers fan-in.
-func callerFanIn(g graph.Reader, symbolID string) int {
-	seen := make(map[string]bool)
-	for _, e := range g.GetInEdges(symbolID) {
-		if e.Kind != graph.EdgeCalls && e.Kind != graph.EdgeReferences {
-			continue
-		}
-		if e.From == "" || e.From == symbolID {
-			continue
-		}
-		seen[e.From] = true
+// prChanges keeps every changed name and path for security, but only one
+// copy of each non-binding ID for structural scoring. Resolve ID-only input
+// in a single batch rather than rediscovering a node once per axis.
+func prChanges(ctx context.Context, g graph.Reader, in PRRiskInput) prInventory {
+	count := len(in.ChangedSymbols) + len(in.SymbolIDs)
+	out := prInventory{
+		ids: make([]string, 0, count), kinds: make(map[string]graph.NodeKind, count),
+		names: make([]string, 0, count), files: in.ChangedFiles,
 	}
-	return len(seen)
-}
-
-// symbolNames resolves the changed symbol IDs to their node names for the
-// security-keyword match. Unknown IDs fall back to the trailing segment of the
-// ID so a name still feeds the matcher even when the node is not in the graph.
-func symbolNames(g graph.Reader, ids []string) []string {
-	out := make([]string, 0, len(ids))
-	for _, id := range ids {
-		if n := g.GetNode(id); n != nil && n.Name != "" {
-			out = append(out, n.Name)
-			continue
+	add := func(id, name, file string, kind graph.NodeKind) {
+		if name != "" {
+			out.names = append(out.names, name)
 		}
-		if idx := strings.LastIndex(id, "::"); idx >= 0 && idx+2 < len(id) {
-			out = append(out, id[idx+2:])
-		} else {
-			out = append(out, id)
+		if len(in.ChangedFiles) == 0 && file != "" {
+			out.files = append(out.files, file)
+		}
+		if id == "" {
+			out.unresolved = true
+			return
+		}
+		if old, seen := out.kinds[id]; !seen {
+			out.ids = append(out.ids, id)
+			out.kinds[id] = kind
+		} else if old == "" {
+			out.kinds[id] = kind
 		}
 	}
+	var lookup []string
+	for _, cs := range in.ChangedSymbols {
+		add(cs.ID, cs.Name, cs.FilePath, graph.NodeKind(cs.Kind))
+		if cs.ID != "" && (cs.Kind == "" || cs.Name == "") {
+			lookup = append(lookup, cs.ID)
+		}
+		if cs.Untracked && !reach.IsImpactBinding(graph.NodeKind(cs.Kind)) {
+			out.unresolved = true
+		}
+	}
+	for _, id := range in.SymbolIDs {
+		if _, seen := out.kinds[id]; id != "" && !seen {
+			out.kinds[id] = ""
+			out.ids = append(out.ids, id)
+			lookup = append(lookup, id)
+		}
+	}
+	if len(lookup) > 0 {
+		nodes, err := graph.GetNodesByIDsContext(ctx, g, lookup)
+		out.unresolved = out.unresolved || err != nil
+		for _, id := range lookup {
+			if n := nodes[id]; n != nil {
+				add(id, n.Name, n.FilePath, n.Kind)
+				if n.Name != "" {
+					continue
+				}
+			} else if !reach.IsImpactBinding(out.kinds[id]) {
+				out.unresolved = true
+			}
+			// Preserve the security scanner's fallback for unknown names.
+			name := id
+			if idx := strings.LastIndex(id, "::"); idx >= 0 && idx+2 < len(id) {
+				name = id[idx+2:]
+			}
+			out.names = append(out.names, name)
+		}
+	}
+	seeds := out.ids[:0]
+	for _, id := range out.ids {
+		if !reach.IsImpactBinding(out.kinds[id]) {
+			seeds = append(seeds, id)
+		}
+	}
+	out.ids = seeds
 	return out
 }
 
@@ -351,7 +470,7 @@ func flowReason(total, d1 int) string {
 
 func callerReason(maxFanIn int) string {
 	if maxFanIn == 0 {
-		return "no callers on any changed symbol"
+		return "no callers observed on structural symbols"
 	}
 	return "widest changed symbol has " + formatCount(maxFanIn, "caller", "callers")
 }
@@ -361,7 +480,7 @@ func coverageReason(uncovered, considered int) string {
 		return "no code symbols to cover"
 	}
 	if uncovered == 0 {
-		return "all changed symbols have covering tests"
+		return "all assessed code symbols have covering tests"
 	}
 	return formatCount(uncovered, "changed symbol", "changed symbols") + " with no covering test"
 }
@@ -374,10 +493,7 @@ func securityReason(hits []string) string {
 }
 
 func communityReason(span int) string {
-	if span <= 1 {
-		return "change is community-local"
-	}
-	return "change spans " + formatCount(span, "community", "communities")
+	return formatCount(span, "known community", "known communities") + " among changed symbols"
 }
 
 func formatCount(n int, singular, plural string) string {
@@ -423,6 +539,7 @@ const (
 	actionAddTests       = "add-tests"
 	actionSplitPR        = "split-pr"
 	actionReviewSecurity = "review-security"
+	actionReviewImpact   = "review-impact"
 	actionMergeReady     = "merge-ready"
 )
 
@@ -449,16 +566,18 @@ type ReceiptFactor struct {
 // a fixed-vocabulary action/reason — never a file path, symbol ID, or email —
 // so (especially with scrub) it is safe to share across org boundaries.
 type ReviewReceipt struct {
-	ReceiptVersion  int             `json:"receipt_version"`
-	RiskTier        RiskLevel       `json:"risk_tier"`
-	NextSafeAction  string          `json:"next_safe_action"`
-	MergeBlocker    bool            `json:"merge_blocker"`
-	BlockerReason   string          `json:"blocker_reason"`
-	AffectedCount   int             `json:"affected_count"`
-	UncoveredCount  int             `json:"uncovered_count"`
-	CommunitySpan   int             `json:"community_span"`
-	SecurityFlagged bool            `json:"security_flagged"`
-	TopFactors      []ReceiptFactor `json:"top_factors"`
+	ReceiptVersion          int             `json:"receipt_version"`
+	RiskTier                RiskLevel       `json:"risk_tier"`
+	NextSafeAction          string          `json:"next_safe_action"`
+	MergeBlocker            bool            `json:"merge_blocker"`
+	BlockerReason           string          `json:"blocker_reason"`
+	AffectedCount           int             `json:"affected_count"`
+	InferredCount           int             `json:"inferred_count,omitempty"`
+	UncoveredCount          int             `json:"uncovered_count"`
+	CommunitySpan           int             `json:"community_span"`
+	SecurityFlagged         bool            `json:"security_flagged"`
+	UnverifiedParameterType bool            `json:"unverified_parameter_type,omitempty"`
+	TopFactors              []ReceiptFactor `json:"top_factors"`
 }
 
 // BuildReviewReceipt projects an already-computed PR-risk result into a small,
@@ -487,16 +606,18 @@ func BuildReviewReceipt(result PRRiskResult, ci string, blocker bool, scrub bool
 	}
 
 	r := ReviewReceipt{
-		ReceiptVersion:  receiptVersion,
-		RiskTier:        result.Risk,
-		NextSafeAction:  nextSafeAction(result),
-		MergeBlocker:    blocked,
-		BlockerReason:   reason,
-		AffectedCount:   result.TotalAffected,
-		UncoveredCount:  result.UncoveredSymbols,
-		CommunitySpan:   result.CommunitySpan,
-		SecurityFlagged: len(result.SecurityHits) > 0,
-		TopFactors:      top,
+		ReceiptVersion:          receiptVersion,
+		RiskTier:                result.Risk,
+		NextSafeAction:          nextSafeAction(result),
+		MergeBlocker:            blocked,
+		BlockerReason:           reason,
+		AffectedCount:           result.TotalAffected,
+		InferredCount:           result.InferredCount,
+		UncoveredCount:          result.UncoveredSymbols,
+		CommunitySpan:           result.CommunitySpan,
+		SecurityFlagged:         len(result.SecurityHits) > 0,
+		UnverifiedParameterType: result.UnverifiedParameterType,
+		TopFactors:              top,
 	}
 
 	if scrub {
@@ -508,7 +629,7 @@ func BuildReviewReceipt(result PRRiskResult, ci string, blocker bool, scrub bool
 // nextSafeAction derives the single most useful next step from a risk result.
 // Precedence (most urgent first): uncovered changed symbols → add tests; a
 // cross-cutting change → split the PR; a security-sensitive change → route to
-// a security reviewer; otherwise the change is merge-ready.
+// a security reviewer; an incomplete assessment → review impact manually.
 func nextSafeAction(r PRRiskResult) string {
 	switch {
 	case r.UncoveredSymbols > 0:
@@ -517,6 +638,8 @@ func nextSafeAction(r PRRiskResult) string {
 		return actionSplitPR
 	case len(r.SecurityHits) > 0:
 		return actionReviewSecurity
+	case r.Incomplete:
+		return actionReviewImpact
 	default:
 		return actionMergeReady
 	}

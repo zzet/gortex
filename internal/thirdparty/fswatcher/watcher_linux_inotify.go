@@ -377,6 +377,9 @@ func (p *inotify) addWatch(w *watcher, watchPath *WatchPath) error {
 	}
 
 	return filepath.WalkDir(path, func(subp string, d fs.DirEntry, err error) error {
+		if w.isShuttingDown.Load() || (w.scanCtx != nil && w.scanCtx.Err() != nil) {
+			return filepath.SkipAll
+		}
 		if err != nil {
 			return nil
 		}

@@ -23,14 +23,14 @@ import (
 // implemented. Loading a tokenizer.json with a different model type
 // fails loudly rather than mis-tokenizing quietly.
 type wordPieceTokenizer struct {
-	vocab            map[string]int
-	unkID            int
-	contPrefix       string
-	maxWordChars     int
-	lowercase        bool
-	stripAccents     bool
-	cleanText        bool
-	handleCJK        bool
+	vocab        map[string]int
+	unkID        int
+	contPrefix   string
+	maxWordChars int
+	lowercase    bool
+	stripAccents bool
+	cleanText    bool
+	handleCJK    bool
 }
 
 // tokenizerJSON mirrors just the fields of tokenizer.json this

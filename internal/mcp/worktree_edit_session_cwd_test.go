@@ -1,3 +1,5 @@
+//go:build !gortex_mcp_sharded || gortex_mcp_shard2
+
 package mcp
 
 import (
@@ -11,7 +13,6 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/zzet/gortex/internal/graph"
-	"github.com/zzet/gortex/internal/graph/store_sqlite"
 	"github.com/zzet/gortex/internal/graphview"
 )
 
@@ -28,30 +29,6 @@ import (
 // These tests pin the NEW defence: when the route cannot serve, a mutation
 // refuses loudly (view_building) instead of degrading to base, and a read
 // degrades only with a labelled rider.
-
-// retireRoute flips the worktree checkout's route to Retired with both
-// generation slots zeroed: the checkout row itself stays ready+automatic,
-// but no generation stack can serve it anymore.
-func retireRoute(t *testing.T, stack *viewStack) {
-	t.Helper()
-	require.NoError(t, stack.srv.materializer.Catalog.UpsertCheckoutRoute(
-		context.Background(), store_sqlite.CheckoutRoute{
-			CheckoutID: viewTestWorktree,
-			GraphID:    stack.graphID,
-			State:      store_sqlite.RouteRetired,
-		}))
-}
-
-// routeRefusalContext gives an unavailable-route fixture enough time to
-// exercise admission without spending the normal one-minute tool budget.
-func routeRefusalContext(t *testing.T, cwd, tool string) context.Context {
-	t.Helper()
-	ctx, cancel := context.WithTimeout(
-		WithSessionCWD(WithSessionID(context.Background(), viewTestSession), cwd),
-		transportDeadlineMargin+mutationRouteWaitMargin+400*time.Millisecond)
-	t.Cleanup(cancel)
-	return WithAuthorizedToolCall(ctx, tool)
-}
 
 func editFileViaMiddleware(t *testing.T, stack *viewStack, cwd string, args map[string]any) (*mcplib.CallToolResult, error) {
 	req := mcplib.CallToolRequest{}

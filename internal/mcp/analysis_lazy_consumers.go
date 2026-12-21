@@ -64,19 +64,29 @@ func (s *Server) topAnalysisMetricValue(metric graph.AnalysisMetric) float64 {
 	return analysisMetricValue(rows[0], metric)
 }
 
+// Memberships describe the seeds and structural dependents, not terminal
+// signature suggestions. Both the lazy and diff paths query this same set.
+func impactMembershipIDs(seeds []string, result *analysis.ImpactResult) []string {
+	if result.ScoredTotal() == 0 {
+		return seeds
+	}
+	ids := make([]string, len(seeds), len(seeds)+result.ScoredTotal())
+	copy(ids, seeds)
+	for depth := 1; depth <= 3; depth++ {
+		for _, entry := range result.ScoredAtDepth(depth) {
+			ids = append(ids, entry.ID)
+		}
+	}
+	return ids
+}
+
 // analyzeImpactLazy runs the graph traversal without compatibility maps, then
 // enriches the bounded result set from normalized rows. It preserves the
 // deterministic community/process ordering of analysis.AnalyzeImpactContext
 // without retaining whole-graph maps on the Server.
 func (s *Server) analyzeImpactLazy(ctx context.Context, symbolIDs []string) *analysis.ImpactResult {
 	result := analysis.AnalyzeImpactContext(ctx, s.readerFor(ctx), symbolIDs, nil, nil)
-	ids := append([]string(nil), symbolIDs...)
-	for depth := 1; depth <= 3; depth++ {
-		for _, entry := range result.ByDepth[depth] {
-			ids = append(ids, entry.ID)
-		}
-	}
-	ids = dedupeStrings(ids)
+	ids := impactMembershipIDs(symbolIDs, result)
 
 	if metrics, err := s.analysisNodeMetricsBatched(ids); err == nil {
 		communities := make(map[string]struct{})

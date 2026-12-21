@@ -1,3 +1,5 @@
+//go:build !gortex_mcp_sharded || gortex_mcp_shard2
+
 package mcp
 
 import (
@@ -201,11 +203,11 @@ func TestGraphQueryLimitTruncation_IsLegibleInCompactFormats(t *testing.T) {
 		},
 		TotalNodes: 2,
 		// What handleGraphQuery stamps when the pipeline lands on limit.
-		Truncated:       true,
+		Truncated:        true,
 		TruncatedByLimit: true,
-		LimitApplied:    2,
-		CountIsExact:    &[]bool{false}[0],
-		TruncationNote:  graphQueryTruncationNote,
+		LimitApplied:     2,
+		CountIsExact:     &[]bool{false}[0],
+		TruncationNote:   graphQueryTruncationNote,
 	}
 
 	t.Run("gcx meta", func(t *testing.T) {

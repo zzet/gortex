@@ -92,10 +92,12 @@ type MultiIndexer struct {
 	// eviction and the end of its rebuild (structural_replace_gate.go). The
 	// rebuild runs on a fresh per-repository Indexer that is not installed
 	// yet, so its own gates are not visible to readers.
-	repositoryReindex   repositoryReindexGate
-	graph               graph.Store
-	relationsPending    atomic.Bool // restart batch has not published its shared resolver tail
-	contractCoreRuntime atomic.Pointer[ContractCoreRuntimeHooks]
+	repositoryReindex        repositoryReindexGate
+	graph                    graph.Store
+	relationsPending         atomic.Bool                        // restart batch has not published its shared resolver tail
+	recoveryRelationsPending atomic.Int32                       // recovered failed repos awaiting ResolveRecoveredRepo publication
+	boundRecoveryRelations   map[string]*boundRecoveryRelations // guarded by mu; releases pending debt on untrack or replacement
+	contractCoreRuntime      atomic.Pointer[ContractCoreRuntimeHooks]
 	// contractSources caches the accepted bytes each journal fingerprinted,
 	// by source fingerprint, for contract analysis reads.
 	contractSources      *contractAcceptedSourceCache
@@ -128,19 +130,21 @@ type MultiIndexer struct {
 	// trackDiskAvail allows a test to supply disk availability for this indexer.
 	trackDiskAvail func(dir string) (uint64, error)
 
-	goModuleMu           sync.Mutex
-	goModuleChecked      time.Time
-	goModuleRevision     uint64
-	goModuleGeneration   uint64
-	goModuleRepoCount    int
-	goModuleCache        map[string]string
-	goModuleReplacements map[string][]resolver.GoModuleReplacement
-	goModuleFiles        map[string]goModuleFileStamp
-	goModuleStampedAt    time.Time
-	goModuleRules        map[string][]resolver.CrossWorkspaceDepRule
-	goModuleRetry        resolver.GoModuleDepRetry
-	npmPackageMu         sync.Mutex
-	npmPackageCache      *npmPackageSnapshot
+	goModuleMu                    sync.Mutex
+	goModuleChecked               time.Time
+	goModuleRevision              uint64
+	goModuleGeneration            uint64
+	goModuleRepoCount             int
+	goModuleCache                 map[string]string
+	goModuleReplacements          map[string][]resolver.GoModuleReplacement
+	goModuleFiles                 map[string]goModuleFileStamp
+	goModuleRoots                 map[string]string
+	goModuleReplacementGeneration uint64
+	goModuleStampedAt             time.Time
+	goModuleRules                 map[string][]resolver.CrossWorkspaceDepRule
+	goModuleRetry                 resolver.GoModuleDepRetry
+	npmPackageMu                  sync.Mutex
+	npmPackageCache               *npmPackageSnapshot
 	// npmRequireChecked is the package snapshot the last complete
 	// whole-graph require re-check ran against; see npmPackageLookups.
 	npmRequireChecked atomic.Pointer[npmPackageSnapshot]
@@ -238,6 +242,11 @@ type MultiIndexer struct {
 	// pass self-consistent without widening mi.mu's scope.
 	reconcileMu sync.Mutex
 
+	// resolveRecoveredRepoHook is installed only by tests via
+	// SetResolveRecoveredRepoHookForTest to pause ResolveRecoveredRepo at
+	// deterministic phase boundaries ("before_publish", "mid_publish").
+	resolveRecoveredRepoHook atomic.Pointer[func(phase, prefix string)]
+
 	// stitchProber / proxyBudget wire the cross-daemon proxy-edge feature:
 	// when set by the daemon entry point (flag on), every CrossRepoResolver
 	// this MultiIndexer builds mints proxy edges to remote-owned symbols
@@ -318,6 +327,12 @@ type MultiIndexer struct {
 	// cause of "enrich:0" in daemon mode. Set by the daemon via
 	// SetSemanticManager before TrackRepo.
 	semanticMgr *semantic.Manager
+
+	// defaultGroupCollisionWarned holds one entry per colliding repo pair
+	// ("cfgd\x00cfgdRoot\x00def\x00defRoot\x00ws\x00proj") so the
+	// default-group collision warning is logged once per daemon; bounded by the
+	// number of colliding pairs.
+	defaultGroupCollisionWarned sync.Map
 }
 
 // SetEmbedder installs the embedding provider every per-repo indexer
@@ -2329,8 +2344,13 @@ const (
 	goModGateHeld
 )
 
-func (mi *MultiIndexer) runPreEnrichResolve(ctx context.Context, scope map[string]struct{}, onComputeDone func(), admission goModAdmission) error {
+func (mi *MultiIndexer) runPreEnrichResolve(ctx context.Context, scope map[string]struct{}, onComputeDone func(), admission goModAdmission) (err error) {
 	pending := mi.warmResolutionPasses(scope)
+	defer func() {
+		if err != nil {
+			abandonWarmResolutions(pending)
+		}
+	}()
 	// Snapshot who owes the resolve before it starts: a repository that
 	// publishes an owed resolve while this one runs was not covered by it.
 	owing := mi.deferredPassOwners(scope, graph.DeferredPassResolve)
@@ -2371,8 +2391,13 @@ func (mi *MultiIndexer) runPreEnrichResolve(ctx context.Context, scope map[strin
 // files unresolved. That frontier runs the whole-graph pass instead, chosen by
 // a preflight before the exact pass reads anything, or after it when the pass
 // itself reports the refusal.
-func (mi *MultiIndexer) RunPreEnrichResolveFiles(ctx context.Context, files []string, onComputeDone func()) error {
+func (mi *MultiIndexer) RunPreEnrichResolveFiles(ctx context.Context, files []string, onComputeDone func()) (err error) {
 	pending := mi.warmResolutionPasses(nil)
+	defer func() {
+		if err != nil {
+			abandonWarmResolutions(pending)
+		}
+	}()
 	for _, work := range pending {
 		if work.frontier == nil {
 			return mi.RunPreEnrichResolve(ctx, nil, onComputeDone)
@@ -3366,21 +3391,22 @@ func (idx *Indexer) installGoResolverContext() {
 	if mi == nil {
 		return
 	}
-	idx.resolver.SetGoModuleLookup(mi.trackedGoModules)
+	// Cold lookup state belongs to this indexer's resolver lifetime. The
+	// resolver serializes both callbacks under its own lock, and the cache is
+	// dropped with the indexer instead of accumulating checkouts on mi.
+	var cold goModuleColdCache
+	idx.resolver.SetGoModuleLookup(func() map[string]string {
+		// idx.rootPath and idx.repoPrefix are initialized after construction,
+		// so read them at callback time. The cold cache uses the shared
+		// tracked snapshot once this repository owns its identity and avoids
+		// rereading/cloning the manifest on every resolution.
+		return cold.lookupModules(mi, idx.repoPrefix, idx.rootPath)
+	})
 	idx.resolver.SetGoModuleReplacementLookup(func() map[string][]resolver.GoModuleReplacement {
-		replacements := mi.trackedGoModuleReplacements()
-		if idx.rootPath == "" || mi.GetMetadata(idx.repoPrefix) != nil {
-			return replacements
-		}
-		// Cold resolution precedes publication of this caller's root.
-		mi.goModuleMu.Lock()
-		roots := make(map[string]string, len(mi.goModuleFiles)+1)
-		for repo, file := range mi.goModuleFiles {
-			roots[repo] = file.root
-		}
-		mi.goModuleMu.Unlock()
-		roots[idx.repoPrefix] = idx.rootPath
-		return mi.readGoModuleReplacements(roots)
+		// Cold resolution precedes publication of this caller's root; the
+		// replacement cache reuses snapshot invalidation (including tracked
+		// provider-root changes) rather than rereading every manifest.
+		return cold.lookupReplacements(mi, idx.repoPrefix, idx.rootPath)
 	})
 	// Construction can hold mi.mu. Initialize the cached lookup lazily at
 	// first resolution, after construction and caller config loading finish.
@@ -3405,11 +3431,43 @@ func (idx *Indexer) installGoResolverContext() {
 // trackedGoModules caches root identities by config revision and root go.mod
 // stat. Configured roots keep cold-shadow imports recognizable before publish.
 func (mi *MultiIndexer) trackedGoModules() map[string]string {
-	modules, _ := mi.goModuleSnapshot()
-	return modules
+	view := mi.goModuleSnapshotView()
+	return view.modules
 }
 
 func (mi *MultiIndexer) goModuleSnapshot() (map[string]string, uint64) {
+	view := mi.goModuleSnapshotView()
+	return view.modules, view.generation
+}
+
+func goModuleRootsEqual(files, old map[string]goModuleFileStamp) bool {
+	if len(files) != len(old) {
+		return false
+	}
+	for prefix, stamp := range files {
+		prev, ok := old[prefix]
+		if !ok || prev.root != stamp.root {
+			return false
+		}
+	}
+	return true
+}
+
+// goModuleSnapshotView is the single snapshot builder behind
+// goModuleSnapshot and the cold lookup caches. It returns the immutable
+// tracked map, its generation, replacement rules, tracked roots, and the
+// replacement/root invalidation generation.
+func (mi *MultiIndexer) currentGoModuleSnapshotViewLocked() goModuleSnapshotView {
+	return goModuleSnapshotView{
+		modules:               mi.goModuleCache,
+		generation:            mi.goModuleGeneration,
+		replacements:          mi.goModuleReplacements,
+		roots:                 mi.goModuleRoots,
+		replacementGeneration: mi.goModuleReplacementGeneration,
+	}
+}
+
+func (mi *MultiIndexer) goModuleSnapshotView() goModuleSnapshotView {
 	mi.goModuleMu.Lock()
 	defer mi.goModuleMu.Unlock()
 	var revision uint64
@@ -3419,7 +3477,7 @@ func (mi *MultiIndexer) goModuleSnapshot() (map[string]string, uint64) {
 	count := mi.crossWorkspaceRepoCount()
 	now := time.Now()
 	if mi.goModuleCache != nil && mi.goModuleRevision == revision && mi.goModuleRepoCount == count && now.Sub(mi.goModuleChecked) < time.Second {
-		return mi.goModuleCache, mi.goModuleGeneration
+		return mi.currentGoModuleSnapshotViewLocked()
 	}
 	mi.goModuleChecked = now
 	roots := make(map[string]string)
@@ -3435,20 +3493,23 @@ func (mi *MultiIndexer) goModuleSnapshot() (map[string]string, uint64) {
 	}
 	files := make(map[string]goModuleFileStamp, len(roots))
 	for prefix, root := range roots {
-		stamp := goModuleFileStamp{root: root}
-		if info, err := os.Stat(filepath.Join(root, "go.mod")); err == nil {
-			stamp.size, stamp.modified = info.Size(), info.ModTime().UnixNano()
-		}
-		files[prefix] = stamp
+		files[prefix] = goModuleRootStamp(root)
 	}
 	if mi.goModuleCache != nil && mi.goModuleRevision == revision && mi.goModuleRepoCount == count && maps.Equal(mi.goModuleFiles, files) && !goModuleStampsRacy(mi.goModuleFiles, mi.goModuleStampedAt) {
-		return mi.goModuleCache, mi.goModuleGeneration
+		return mi.currentGoModuleSnapshotViewLocked()
 	}
 	modules := readTrackedGoModules(roots)
 	replacements := mi.readGoModuleReplacements(roots)
 	sameReplacements := maps.EqualFunc(replacements, mi.goModuleReplacements, slices.Equal[[]resolver.GoModuleReplacement])
+	if !goModuleRootsEqual(files, mi.goModuleFiles) {
+		mi.goModuleReplacementGeneration++
+	}
+	if !sameReplacements {
+		mi.goModuleReplacementGeneration++
+	}
 	mi.goModuleReplacements = replacements
 	mi.goModuleFiles, mi.goModuleStampedAt = files, now
+	mi.goModuleRoots = roots
 	sameRules := true
 	if mi.configMgr != nil && (mi.goModuleCache == nil || mi.goModuleRevision != revision || mi.goModuleRepoCount != count) {
 		rules, _ := mi.collectCrossWorkspaceRules()
@@ -3461,11 +3522,11 @@ func (mi *MultiIndexer) goModuleSnapshot() (map[string]string, uint64) {
 	}
 	mi.goModuleRevision, mi.goModuleRepoCount = revision, count
 	if mi.goModuleCache != nil && maps.Equal(modules, mi.goModuleCache) && sameReplacements && sameRules {
-		return mi.goModuleCache, mi.goModuleGeneration
+		return mi.currentGoModuleSnapshotViewLocked()
 	}
 	mi.goModuleCache = modules
 	mi.goModuleGeneration++
-	return modules, mi.goModuleGeneration
+	return mi.currentGoModuleSnapshotViewLocked()
 }
 
 type goModuleFileStamp struct {
@@ -3680,6 +3741,7 @@ func (mi *MultiIndexer) indexRepoRaw(repoPrefix string, reporter progress.Report
 	// new one shares its fence, so a later untrack withdraws both passes.
 	idx.inheritDeferredEnrichFence(oldIdx)
 	mi.indexers[repoPrefix] = idx
+	mi.releaseBoundRecoveryRelationsLocked(repoPrefix, idx)
 	mi.setLiveContractWorkspace(repoPrefix, idx.contractWorkspace)
 	mi.mu.Unlock()
 	installed = true
@@ -4430,7 +4492,7 @@ func (mi *MultiIndexer) trackPreparedRepoSourceCtx(
 		if err := checkConfigured(prefix, absPath); err != nil {
 			return err
 		}
-		if err := mi.checkTrackStoreSpace(ctx); err != nil {
+		if err := mi.checkTrackStoreSpace(ctx, idx, absPath, content); err != nil {
 			return err
 		}
 		finishRecovery, recoveryErr := idx.trackRecoveryStart(ctx)
@@ -4470,6 +4532,8 @@ func (mi *MultiIndexer) trackPreparedRepoSourceCtx(
 			IsWorktree: isWorktree,
 		}
 		mi.indexers[prefix] = idx
+		mi.releaseBoundRecoveryRelationsLocked(prefix, idx)
+		recordRecoveryOwnerCapture(ctx, prefix, idx)
 		mi.setLiveContractWorkspace(prefix, idx.contractWorkspace)
 		mi.mu.Unlock()
 		installed = true
@@ -4811,6 +4875,8 @@ func (mi *MultiIndexer) ReconcileRepoCtx(ctx context.Context, entry config.RepoE
 			IsWorktree: isWorktree,
 		}
 		mi.indexers[prefix] = idx
+		mi.releaseBoundRecoveryRelationsLocked(prefix, idx)
+		recordRecoveryOwnerCapture(ctx, prefix, idx)
 		mi.setLiveContractWorkspace(prefix, idx.contractWorkspace)
 		mi.mu.Unlock()
 		installed = true
@@ -5831,8 +5897,13 @@ func (mi *MultiIndexer) wrapperSourceReader() contracts.SourceReader {
 // via the `contracts check` tool and traversals stop at each service's
 // boundary.
 func (mi *MultiIndexer) ReconcileContractEdges() int {
+	_, added := mi.reconcileContractEdgesTracked()
+	return added
+}
+
+func (mi *MultiIndexer) reconcileContractEdgesTracked() (changed bool, added int) {
 	if mi.contractCoreRuntime.Load() != nil {
-		return 0
+		return false, 0
 	}
 	// Serialise the whole pass: the evict-then-mint of EdgeMatches, topic
 	// edges, and the bridge subgraph spans many non-atomic store writes,
@@ -5842,7 +5913,7 @@ func (mi *MultiIndexer) ReconcileContractEdges() int {
 
 	g := mi.Graph()
 	if g == nil {
-		return 0
+		return false, 0
 	}
 
 	// reconcileMu excludes other reconciles; it says nothing about a resolve.
@@ -5857,7 +5928,7 @@ func (mi *MultiIndexer) ReconcileContractEdges() int {
 
 	// Replace the three derived edge generations with one backend delete. The
 	// old collect+RemoveEdge loops opened one SQLite mutation per relationship.
-	graph.EvictEdgesByKinds(g, []graph.EdgeKind{
+	evicted := graph.EvictEdgesByKinds(g, []graph.EdgeKind{
 		graph.EdgeMatches,
 		graph.EdgeProducesTopic,
 		graph.EdgeConsumesTopic,
@@ -5865,7 +5936,7 @@ func (mi *MultiIndexer) ReconcileContractEdges() int {
 
 	merged := mi.MergedContractRegistry()
 	if merged == nil {
-		return 0
+		return evicted > 0, 0
 	}
 
 	// Inline HTTP wrapper callers (T2.4). Codebases that route every
@@ -5976,7 +6047,6 @@ func (mi *MultiIndexer) ReconcileContractEdges() int {
 	contracts.BindProviderSymbols(merged, g)
 
 	result := contracts.Match(merged)
-	added := 0
 	// Track which topic nodes we've already materialised so the loop
 	// emits one node per (broker, topic) bucket even when a topic has
 	// fan-out across many consumers. The dedupe key is the topic
@@ -6028,7 +6098,7 @@ func (mi *MultiIndexer) ReconcileContractEdges() int {
 	// the participating contract nodes. The pass evicts the previous
 	// bridge generation internally, so it stays idempotent across
 	// reconciles and drops bridges whose contracts disappeared.
-	MaterializeContractBridges(g, result.Matched)
+	bridges := MaterializeContractBridges(g, result.Matched)
 
 	// Topic nodes whose producer and consumer edges all evaporated
 	// since the previous reconcile remain in the graph as leaf
@@ -6038,7 +6108,7 @@ func (mi *MultiIndexer) ReconcileContractEdges() int {
 	// neighbors). Worth revisiting if topic churn ever bloats the
 	// graph; in the meantime we lean on EvictRepo / EvictFile to
 	// reclaim memory when a whole repo's topic vocabulary changes.
-	return added
+	return evicted > 0 || len(reconcileEdges) > 0 || bridges > 0, added
 }
 
 // appendTopicEdges stages one topic match into the reconciliation generation.

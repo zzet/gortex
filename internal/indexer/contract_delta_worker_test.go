@@ -1,3 +1,5 @@
+//go:build !gortex_indexer_sharded || gortex_indexer_shard2
+
 package indexer
 
 import (
@@ -14,17 +16,6 @@ import (
 	"go.uber.org/zap/zapcore"
 	"go.uber.org/zap/zaptest/observer"
 )
-
-func runCachedContractFixture(t *testing.T, f *contractJobFixture, p **contractDeltaCache) ContractFollowupReport {
-	t.Helper()
-	f.layers++
-	report, err := runFixtureContractJob(t, f.options, contractFixtureJob{layer: f.layers, cache: p, logger: f.logger, epoch: f.epoch.Load, wait: f.waitPublished, adjust: f.adjust})
-	require.NoError(t, err)
-	require.True(t, report.Published)
-	require.NotNil(t, *p)
-	require.True(t, (*p).complete)
-	return report
-}
 
 func TestContractDeltaWorkerRouteReplayEqualsIndependentCold(t *testing.T) {
 	files := map[string]string{"routes.go": jobRoutes, "consts.go": jobConsts, "helper.go": jobHelper}

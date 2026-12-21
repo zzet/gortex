@@ -1,3 +1,5 @@
+//go:build !gortex_mcp_sharded || gortex_mcp_shard1
+
 package mcp
 
 import (
@@ -37,33 +39,6 @@ func TestClassifyCallSite(t *testing.T) {
 
 	a, _ = classifyCallSite("\tdefer Target()", "Target")
 	require.Equal(t, "remove_line", a)
-}
-
-func setupDeleteServer(t *testing.T) (*Server, graph.Store, string) {
-	t.Helper()
-	dir := t.TempDir()
-	require.NoError(t, os.WriteFile(filepath.Join(dir, "del.go"), []byte(`package p
-
-func Target() {}
-`), 0o644))
-	require.NoError(t, os.WriteFile(filepath.Join(dir, "caller.go"), []byte(`package p
-
-func Caller() {
-	Target()
-}
-`), 0o644))
-
-	g := graph.New()
-	reg := testRegistry()
-	cfg := config.Default()
-	idx := indexer.New(g, reg, cfg.Index, zap.NewNop())
-	_, err := idx.Index(dir)
-	require.NoError(t, err)
-
-	eng := query.NewEngine(g)
-	srv := NewServer(eng, g, idx, nil, zap.NewNop(), nil)
-	srv.RunAnalysis()
-	return srv, g, dir
 }
 
 func TestPropagateDeletePlanAndApply(t *testing.T) {

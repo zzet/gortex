@@ -24,10 +24,10 @@ func init() {
 //   - goCallBindRe / responseHelperCallRe / bindLiteralRegexes /
 //     bindLiteralTypeFromBody / traceVarTypeFromBody in indexer.go
 type goBodyFacts struct {
-	tree     *parser.ParseTree
-	src      []byte
-	handler  *graph.Node
-	body     *sitter.Node // function_declaration / method_declaration body block
+	tree    *parser.ParseTree
+	src     []byte
+	handler *graph.Node
+	body    *sitter.Node // function_declaration / method_declaration body block
 
 	bindings        map[string]Binding
 	responseCalls   []ResponseCall
@@ -58,12 +58,12 @@ func newGoBodyFacts(tree *parser.ParseTree, handler *graph.Node) BodyFacts {
 // findHandlerBody locates the function_declaration or method_declaration
 // node corresponding to the handler graph node, then returns its
 // body block. Two-pronged lookup:
-//   1. Exact line match — handler.StartLine - 1 == node start row
-//      (works when the handler node was produced by the language
-//      extractor in the same indexing pass).
-//   2. Name match — node's name field matches handler.Name (works
-//      when the handler graph node was hand-built with a slightly
-//      off StartLine, e.g. test fixtures).
+//  1. Exact line match — handler.StartLine - 1 == node start row
+//     (works when the handler node was produced by the language
+//     extractor in the same indexing pass).
+//  2. Name match — node's name field matches handler.Name (works
+//     when the handler graph node was hand-built with a slightly
+//     off StartLine, e.g. test fixtures).
 func (bf *goBodyFacts) findHandlerBody() *sitter.Node {
 	root := bf.tree.Tree().RootNode()
 	if root == nil {

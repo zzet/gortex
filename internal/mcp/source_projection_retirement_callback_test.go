@@ -1,3 +1,5 @@
+//go:build !gortex_mcp_sharded || gortex_mcp_shard1
+
 package mcp
 
 import (
@@ -76,8 +78,6 @@ func TestCanonicalPublicationRetirementRequiresActualBackendContent(t *testing.T
 		})
 	}
 }
-
-type projectionRetirementCoreOnlyStore struct{ graph.Store }
 
 func TestCanonicalRetirementKeepsEntryWithoutMetadataCapability(t *testing.T) {
 	previous := pendingFileProjections

@@ -1,3 +1,5 @@
+//go:build !gortex_indexer_sharded || gortex_indexer_shard1
+
 package indexer
 
 import (
@@ -18,6 +20,20 @@ func (shrinkingPreParse) rewrite(_ string, src []byte) []byte {
 		return src
 	}
 	return src[:len(src)-1]
+}
+
+// TestTransformPipeline_CSharpMemberReceiverFormFeed checks that each
+// directive gets one mark, even with another hash in a trailing comment.
+// This distinguishes directives from spaces in the transformed-byte cache.
+func TestTransformPipeline_CSharpMemberReceiverFormFeed(t *testing.T) {
+	const directives = "#if X // #\nclass C {}\n#endif\n"
+	const spaces = "          \nclass C {}\n      \n"
+	p := newTransformPipeline(nil, nil, nil)
+	marked := p.run("C.cs", []byte(directives))
+	plain := p.run("C.cs", []byte(spaces))
+	if bytes.Equal(marked, plain) || string(marked) != "\f         \nclass C {}\n\f     \n" || string(plain) != spaces {
+		t.Fatalf("directive and space lines transformed to %q and %q", marked, plain)
+	}
 }
 
 func TestTransformPipeline_OffsetPreserving(t *testing.T) {

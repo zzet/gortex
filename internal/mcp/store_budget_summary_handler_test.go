@@ -1,3 +1,5 @@
+//go:build !gortex_mcp_sharded || gortex_mcp_shard2
+
 package mcp
 
 import (
@@ -11,26 +13,6 @@ import (
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/query"
 )
-
-func (s *handlerBudgetStore) GetInEdges(id string) []*graph.Edge {
-	s.legacyReads++
-	return s.Store.GetInEdges(id)
-}
-
-func (s *handlerBudgetStore) GetNode(id string) *graph.Node {
-	s.legacyReads++
-	return s.Store.GetNode(id)
-}
-
-func (s *handlerBudgetStore) GetFileSubGraph(path string) ([]*graph.Node, []*graph.Edge) {
-	s.legacyReads++
-	return s.Store.(graph.FileSubGraphReader).GetFileSubGraph(path)
-}
-
-func (s *handlerBudgetStore) GetFileSubGraphCounts(path string) ([]*graph.Node, int) {
-	s.legacyReads++
-	return s.Store.(graph.FileSubGraphCountReader).GetFileSubGraphCounts(path)
-}
 
 func TestUneditedSummaryStoreDeadlineReturnsPendingWithoutLegacyReads(t *testing.T) {
 	for _, format := range []string{"json", "gcx"} {

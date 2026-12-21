@@ -1,3 +1,5 @@
+//go:build !gortex_indexer_sharded || gortex_indexer_shard1
+
 package indexer
 
 import (
@@ -243,15 +245,6 @@ func TestEnrichmentFollowupYieldsToTheNextEdit(t *testing.T) {
 	defer view.Close()
 	kindParityCheckIndexed(t, "after the taken-over follow-up", f.worktree, view.Reader, nil,
 		func() graph.Reader { return primary.store }, builderIndexSemantic(mgr))
-}
-
-func containsString(list []string, s string) bool {
-	for _, v := range list {
-		if v == s {
-			return true
-		}
-	}
-	return false
 }
 
 // derivedDebt from rows: a deferring layer adds its paths, a complete layer

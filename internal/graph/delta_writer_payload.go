@@ -146,10 +146,10 @@ func deltaEdgeContentEqual(a, b *Edge) bool {
 }
 
 // deltaEdgeFieldsCompared is the number of Edge fields deltaEdgeContentEqual
-// accounts for (the ten it compares, Meta, and the six that are not
-// persisted). An Edge with another field falls back to the rendered
-// comparison until the comparison learns it.
-const deltaEdgeFieldsCompared = 17
+// accounts for (the ten it compares, Meta, and the seven response-only fields
+// that are not persisted, including OriginUnstamped). An Edge with another
+// field falls back to the rendered comparison until the comparison learns it.
+const deltaEdgeFieldsCompared = 18
 
 var deltaEdgeFields = reflect.TypeOf(Edge{}).NumField()
 

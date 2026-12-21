@@ -28,6 +28,21 @@ type CrossRepoStats struct {
 	WriteRefused    bool           `json:"write_refused,omitempty"`
 	peakPendingPage int
 	peakLookupKeys  int
+	mutated         bool
+}
+
+// Mutated reports whether the pass added, rebound, restubbed, or flushed any
+// graph edges.
+func (s *CrossRepoStats) Mutated() bool {
+	return s != nil && (s.Resolved > 0 || s.CrossRepoEdges > 0 || s.mutated)
+}
+
+// MarkMutated records an edge mutation performed by a follow-up tail outside
+// the resolver's primary resolution counters.
+func (s *CrossRepoStats) MarkMutated() {
+	if s != nil {
+		s.mutated = true
+	}
 }
 
 // CrossWorkspaceDepRule names one allowed dependency from a source
@@ -151,6 +166,7 @@ type CrossRepoResolver struct {
 	goModuleReplacements map[string][]GoModuleReplacement
 	goModuleRetry        *GoModuleDepRetry
 	goModuleRevision     uint64
+	goModuleScope        *goModuleScopeTracker
 	goModuleDemotedMu    sync.Mutex
 	goModuleDemotedFiles map[string]struct{}
 	goModuleSourceFiles  map[string]struct{}
@@ -1309,16 +1325,17 @@ func (cr *CrossRepoResolver) ResolveForFile(repoPrefix, relPath string) *CrossRe
 	return stats
 }
 
-func (cr *CrossRepoResolver) drainNonFrontierRepointsLocked(allowedRepoint func(graph.PlaceholderRepoint) bool, drainRefused *bool) {
+func (cr *CrossRepoResolver) drainNonFrontierRepointsLocked(allowedRepoint func(graph.PlaceholderRepoint) bool, drainRefused *bool) int {
 	if !cr.placeholderSrcIdx.hasDeferred() {
-		return
+		return 0
 	}
-	if _, ok := cr.placeholderSrcIdx.flushBoundedDirectApplied(
+	flushed, ok := cr.placeholderSrcIdx.flushBoundedDirectApplied(
 		cr.graph,
 		incrementalFlushRepointBudget,
 		allowedRepoint,
 		opportunisticDrainWriteTimeout,
-	); !ok {
+	)
+	if !ok {
 		*drainRefused = true
 	}
 	if *drainRefused && cr.logger != nil {
@@ -1330,6 +1347,7 @@ func (cr *CrossRepoResolver) drainNonFrontierRepointsLocked(allowedRepoint func(
 				zap.Int("remaining_repoints", len(cr.placeholderSrcIdx.deferred)))
 		}
 	}
+	return flushed
 }
 
 // resolveScopedLocked lifts every unresolved target among edges to its
@@ -1347,6 +1365,9 @@ func (cr *CrossRepoResolver) resolveScopedLocked(edges []*graph.Edge) *CrossRepo
 	if err != nil {
 		stats.WriteRefused = true
 		return stats
+	}
+	if len(restubbed) > 0 {
+		stats.mutated = true
 	}
 	pending := make([]*graph.Edge, 0, len(edges)+len(restubbed))
 	seen := make(map[graph.EdgeIdentity]struct{}, len(edges)+len(restubbed))
@@ -1404,6 +1425,9 @@ func (cr *CrossRepoResolver) resolveScopedLocked(edges []*graph.Edge) *CrossRepo
 			stats.Unresolved += len(pending)
 			return stats
 		}
+		if len(importReindexBatch) > 0 {
+			stats.mutated = true
+		}
 		stats.Resolved += phase1Stats.Resolved
 		stats.Unresolved += phase1Stats.Unresolved
 		stats.CrossRepoEdges += phase1Stats.CrossRepoEdges
@@ -1449,6 +1473,9 @@ func (cr *CrossRepoResolver) resolveScopedLocked(edges []*graph.Edge) *CrossRepo
 			stats.WriteRefused = true
 			stats.Unresolved += len(restPending)
 			return stats
+		}
+		if len(restReindexBatch) > 0 {
+			stats.mutated = true
 		}
 		stats.Resolved += phase2Stats.Resolved
 		stats.Unresolved += phase2Stats.Unresolved

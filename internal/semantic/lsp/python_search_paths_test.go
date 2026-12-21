@@ -225,7 +225,7 @@ func searchPathSpec(t *testing.T) (*ServerSpec, string) {
 		Extensions: []string{".py"}, ScriptSearchPathOptions: tyExtraPathsInitOptions,
 		Env: []string{
 			helperModeEnv + "=" + helperLSPGraceful, helperTranscriptEnv + "=" + filepath.Join(dir, "methods"),
-			helperInitOptionsEnv + "=" + optsFile, "GORACE=" + os.Getenv("GORACE") + " atexit_sleep_ms=0",
+			helperInitOptionsEnv + "=" + optsFile, "GORACE=" + helperGorace(os.Getenv("GORACE")),
 		},
 	}, optsFile
 }

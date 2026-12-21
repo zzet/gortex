@@ -1,3 +1,5 @@
+//go:build !gortex_mcp_sharded || gortex_mcp_shard1
+
 package mcp
 
 import (
@@ -23,35 +25,6 @@ func deadSymbolGraph() *graph.Graph {
 	g.AddNode(&graph.Node{ID: "a.go::Dead", Kind: graph.KindFunction, Name: "Dead", FilePath: "a.go", Language: "go"})
 	g.AddEdge(&graph.Edge{From: "a.go", To: "a.go::Dead", Kind: graph.EdgeDefines})
 	return g
-}
-
-// gcxSections decodes every section of a GCX payload into (header, rows).
-func gcxSections(t *testing.T, payload string) []struct {
-	Header wire.Header
-	Rows   []map[string]string
-} {
-	t.Helper()
-	dec := wire.NewDecoder(strings.NewReader(payload))
-	var out []struct {
-		Header wire.Header
-		Rows   []map[string]string
-	}
-	h, err := dec.Header()
-	require.NoError(t, err, "GCX payload must decode")
-	for {
-		rows, err := dec.All()
-		require.NoError(t, err)
-		out = append(out, struct {
-			Header wire.Header
-			Rows   []map[string]string
-		}{h, rows})
-		next, err := dec.NextSection()
-		if err != nil {
-			break
-		}
-		h = next
-	}
-	return out
 }
 
 func gcxPayload(t *testing.T, tool, id string) string {

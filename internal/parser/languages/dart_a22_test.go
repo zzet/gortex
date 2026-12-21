@@ -64,14 +64,14 @@ void main() {
 
 func TestDart_AliasExtractionParsesAsClause(t *testing.T) {
 	cases := []struct {
-		text  string
-		want  string
+		text string
+		want string
 	}{
 		{`import 'package:flutter/material.dart' as fl;`, "fl"},
 		{`import "dart:async" as async_lib show Future;`, "async_lib"},
 		{`import 'lib.dart' as $special;`, "$special"},
 		{`import 'lib.dart';`, ""},
-		{`import 'package:as_in_uri/x.dart';`, ""},  // no `as` clause
+		{`import 'package:as_in_uri/x.dart';`, ""}, // no `as` clause
 	}
 	for _, c := range cases {
 		got := extractDartImportAlias(c.text)

@@ -181,9 +181,6 @@ func (b *SparseGenerationBuilder) buildWorkingTreeLayer(ctx context.Context, req
 		}
 		if manifest {
 			req.contentProof.disable()
-			if req.followup && b.Config.Coverage.IsEnabled("clones") {
-				return 0, BuildReport{}, fmt.Errorf("indexer: clone follow-up cannot use the sparse manifest path: %s", change.Path)
-			}
 			var err error
 			ctx, err = resumeImportBuildLane(ctx, true)
 			if err != nil {
@@ -228,9 +225,6 @@ func (b *SparseGenerationBuilder) buildWorkingTreeLayer(ctx context.Context, req
 	var refused *editDeltaRefusedError
 	if err != nil && errors.As(err, &refused) {
 		req.contentProof.disable()
-		if req.followup && b.Config.Coverage.IsEnabled("clones") {
-			return generationID, report, err
-		}
 		if reenter != nil {
 			var admissionErr error
 			ctx, admissionErr = reenter(ctx, true)
@@ -581,38 +575,9 @@ func (b *SparseGenerationBuilder) buildEditDelta(ctx context.Context, req BuildR
 			delta.EnrichmentNodeClaims = claimed
 		}
 		if cloneProjection != nil {
-			projectStarted := time.Now()
-			detached, err := cloneProjection.apply(ctx, handle, req.Base)
-			if err != nil {
-				return fmt.Errorf("indexer: project clone follow-up: %w", err)
+			if err := b.applyCloneFollowup(ctx, req, handle, cloneProjection, &report); err != nil {
+				return err
 			}
-			// Enrichment and detached identity overrides can add rows after the
-			// delta's payload count was stamped. Reconcile only this successful
-			// follow-up's per-repo count; pass/payload counters remain unchanged.
-			counts, err := handle.ScanRepoMemoryEstimates(ctx)
-			if err != nil {
-				return fmt.Errorf("indexer: count clone follow-up repo rows: %w", err)
-			}
-			report.NodeCount = counts[req.RepoPrefix].NodeCount
-			state, found, err := handle.GetRepoIndexState(req.RepoPrefix)
-			if err != nil {
-				return fmt.Errorf("indexer: read clone follow-up index state: %w", err)
-			}
-			if found {
-				state.NodeCount = report.NodeCount
-				if err := handle.SetRepoIndexState(state); err != nil {
-					return fmt.Errorf("indexer: count clone follow-up repo rows: %w", err)
-				}
-			}
-			if b.Logger != nil {
-				b.Logger.Info("indexer: clone follow-up projection",
-					zap.Int("signature_rows", len(cloneProjection.rows)),
-					zap.Int("detached_nodes", detached),
-					zap.Int("repo_nodes", report.NodeCount),
-					zap.Float64("ms", float64(time.Since(projectStarted).Microseconds())/1000))
-			}
-			report.Work.mark("clone_followup_projection")
-			report.cloneFollowupComplete = true
 			cloneProjection = nil
 		}
 		if b.Logger != nil {
@@ -1184,8 +1149,8 @@ func (b *SparseGenerationBuilder) runEditDelta(
 	for _, rel := range out.Paths {
 		fixed[builderGraphPath(req.RepoPrefix, rel)] = struct{}{}
 	}
-	if req.followup && b.Config.Coverage.IsEnabled("clones") {
-		projection, err := prepareCloneFollowup(ctx, req.Base, dw, handle, req.RepoPrefix, idx.cloneThreshold())
+	if b.needsCloneFollowup(req, report) {
+		projection, err := prepareCloneFollowup(ctx, req.Base, dw, handle, nil, req.RepoPrefix, idx.cloneThreshold())
 		if err != nil {
 			return nil, fmt.Errorf("indexer: recompute composed clone corpus: %w", err)
 		}
@@ -1218,14 +1183,18 @@ func (b *SparseGenerationBuilder) runEditDelta(
 	// bit (req.headProvenance), as every generation a pass builds records
 	// it. The Merkle baseline is the view below's; the counts are what the
 	// generation carries.
+	// The delta re-extracted only its own files, so the generation keeps the
+	// view's stale extractor versions for the next whole-root pass (#2526).
 	workspaceFP := ""
+	var prev graph.RepoIndexState
+	found := false
 	if r, ok := req.Base.(graph.RepoIndexStateReader); ok {
-		if prev, found, _ := r.GetRepoIndexState(req.RepoPrefix); found {
+		if prev, found, _ = r.GetRepoIndexState(req.RepoPrefix); found {
 			workspaceFP = prev.WorkspaceFP
 		}
 	}
 	if absRoot, err := filepath.Abs(req.RootPath); err == nil {
-		idx.persistRepoIndexState(handle, absRoot, workspaceFP, len(payload.Nodes), len(payload.Edges))
+		idx.persistRepoIndexStateOver(prev, found, handle, absRoot, workspaceFP, len(payload.Nodes), len(payload.Edges))
 	}
 	lap("write_state")
 	// The store materializes a builtin sentinel lazily, per generation, for

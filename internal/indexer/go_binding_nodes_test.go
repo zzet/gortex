@@ -1,3 +1,5 @@
+//go:build !gortex_indexer_sharded || gortex_indexer_shard1
+
 package indexer
 
 import (
@@ -137,8 +139,8 @@ func goBindingStale(r graph.Reader, want []string) []string {
 }
 
 const (
-	goBindingM       = "a.go::S.M"
-	goBindingF       = "a.go::F"
+	goBindingM = "a.go::S.M"
+	goBindingF = "a.go::F"
 )
 
 // Given an indexed file whose method M names its receiver and whose function

@@ -138,6 +138,9 @@ func withWorktreeView(result enrichResult, root string) enrichResult {
 	if result.context != "" {
 		result.context += note
 	}
+	if result.onDowngrade != "" {
+		result.onDowngrade += note
+	}
 	return result
 }
 
@@ -153,6 +156,7 @@ func worktreeReadDeny(filePath, root string, st fileIndexStatus) string {
 	fmt.Fprintf(&b, "  - `read(operation:\"editing_context\", target:{file:\"<path>\"}, %s)` — full editing context\n", sel)
 	b.WriteString(gcxTip)
 	b.WriteString(toolref.MCPRequiredLine())
+	b.WriteString(noGortexToolsRestartTip)
 	return b.String()
 }
 

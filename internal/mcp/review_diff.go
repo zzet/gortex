@@ -78,7 +78,7 @@ func parseDiffArg(req mcp.CallToolRequest) (diffText string, diffProvided bool, 
 // disk; on a standalone single-repo server (s.multiIndexer == nil) an empty
 // repoPrefix remains permitted even when callers pass repo: "." or a path.
 func (s *Server) reviewAccessPolicy(ctx context.Context, req mcp.CallToolRequest, repoRoot, repoPrefix string) (allowedRepos map[string]bool, repoAllowed, diskReadAllowed bool, err error) {
-	allowedRepos, err = s.resolveRepoFilter(ctx, req)
+	allowedRepos, _, err = s.resolveRepoFilter(ctx, req)
 	if err != nil {
 		return nil, false, false, err
 	}
@@ -1036,7 +1036,7 @@ func (s *Server) prepareOnDiskChangeset(ctx context.Context, opts reviewChangese
 	var impact map[string]*analysis.ImpactResult
 	var coverageKnown bool
 	if opts.needImpact {
-		impact = s.reviewImpact(ctx, diffResult.ChangedSymbols)
+		impact = s.reviewImpact(ctx, diffResult.ChangedSymbols, checks)
 		if repoAllowed && len(diffResult.ChangedSymbols) > 0 {
 			coverageKnown = s.coverageKnownForDiff(ctx, opts.repoPrefix, diffResult.ChangedFiles)
 		}
@@ -1779,7 +1779,7 @@ func (s *Server) preparePastedDiffChangeset(ctx context.Context, opts reviewChan
 	var impact map[string]*analysis.ImpactResult
 	var coverageKnown bool
 	if opts.needImpact && repoAllowed {
-		impact = s.reviewImpact(ctx, diffResult.ChangedSymbols)
+		impact = s.reviewImpact(ctx, diffResult.ChangedSymbols, checks)
 		if len(diffResult.ChangedSymbols) > 0 {
 			coverageKnown = s.coverageKnownForDiff(ctx, opts.repoPrefix, diffResult.ChangedFiles)
 		}

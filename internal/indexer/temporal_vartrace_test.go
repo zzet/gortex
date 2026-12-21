@@ -1,3 +1,5 @@
+//go:build !gortex_indexer_sharded || gortex_indexer_shard2
+
 package indexer
 
 import (
@@ -23,20 +25,6 @@ import (
 // constVal index (a non-const var simply fails to resolve and stays broken).
 //
 // KEYWORDS — temporal, variable-tracing, meta_vars, dispatch, Cat2
-
-// stubEdgeFrom returns the lone outbound temporal.stub edge of the named node.
-func stubEdgeFrom(t *testing.T, g graph.Store, name string) *graph.Edge {
-	t.Helper()
-	ns := g.FindNodesByName(name)
-	require.NotEmpty(t, ns, "node %s must exist", name)
-	for _, e := range g.GetOutEdges(ns[0].ID) {
-		if e != nil && e.Meta != nil && e.Meta["via"] == "temporal.stub" {
-			return e
-		}
-	}
-	require.FailNow(t, "no temporal.stub edge", "from %s", name)
-	return nil
-}
 
 // TestTemporalE2E_VarTrace_Literal — `act := "ChargeActivity"` then dispatch.
 func TestTemporalE2E_VarTrace_Literal(t *testing.T) {

@@ -1,8 +1,9 @@
+//go:build !gortex_mcp_sharded || gortex_mcp_shard1
+
 package mcp
 
 import (
 	"context"
-	"os"
 	"path/filepath"
 	"testing"
 
@@ -19,20 +20,6 @@ import (
 	"github.com/zzet/gortex/internal/query"
 	"github.com/zzet/gortex/internal/search"
 )
-
-// setupMiniRepo creates a temp directory with a single Go file and returns
-// the absolute path. Shared by tests that need a small real repo to index.
-func setupMiniRepo(t *testing.T, name string) string {
-	t.Helper()
-	dir := filepath.Join(t.TempDir(), name)
-	require.NoError(t, os.MkdirAll(dir, 0o755))
-	require.NoError(t, os.WriteFile(
-		filepath.Join(dir, "main.go"),
-		[]byte("package main\n\nfunc Hello() {}\n"),
-		0o644,
-	))
-	return dir
-}
 
 // TestHandleIndexRepository_MultiRepoRoutesThroughMultiIndexer verifies that
 // in multi-repo mode the index_repository tool delegates to multiIndexer

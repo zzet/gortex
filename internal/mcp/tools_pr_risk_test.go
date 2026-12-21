@@ -1,3 +1,5 @@
+//go:build !gortex_mcp_sharded || gortex_mcp_shard2
+
 package mcp
 
 import (
@@ -32,16 +34,6 @@ func prRiskTestServer(t *testing.T) (*Server, string) {
 	}
 	srv := NewServer(query.NewEngine(g), g, nil, nil, zap.NewNop(), nil)
 	return srv, hubID
-}
-
-func callPRRisk(t *testing.T, srv *Server, args map[string]any) *mcplib.CallToolResult {
-	t.Helper()
-	req := mcplib.CallToolRequest{}
-	req.Params.Name = "pr_risk"
-	req.Params.Arguments = args
-	res, err := srv.handlePRRisk(t.Context(), req)
-	require.NoError(t, err)
-	return res
 }
 
 func TestPRRisk_IDsPath(t *testing.T) {

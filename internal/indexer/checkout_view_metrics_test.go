@@ -1,3 +1,5 @@
+//go:build !gortex_indexer_sharded || gortex_indexer_shard1
+
 package indexer
 
 import (
@@ -17,17 +19,6 @@ import (
 // carry the shape. Both halves have to be pinned — a counter that stops being
 // emitted is invisible until someone needs it, which is the worst possible
 // moment to find out.
-
-// counterDelta reports how much one series moved between two snapshots. Every
-// assertion here is a delta rather than an absolute so it cannot be perturbed
-// by whatever else in the package touched the process registry first.
-func counterDelta(before, after viewmetrics.Snapshot, key string) int64 {
-	return after.Counters[key] - before.Counters[key]
-}
-
-func cycleKey(outcome string) string {
-	return viewmetrics.CoordinatorCycleTotal + "{outcome=" + outcome + "}"
-}
 
 // TestCoordinatorCycleOutcomesAreCounted drives the two cycles every checkout
 // goes through — the first, which builds both slots, and the next one, which
