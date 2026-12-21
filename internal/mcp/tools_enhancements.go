@@ -5119,10 +5119,10 @@ type batchEditDroppedError struct {
 }
 
 func (e *batchEditDroppedError) Error() string {
-	switch {
-	case e.total == 0:
+	switch e.total {
+	case 0:
 		return "edits/changes array is empty — " + batchEditDroppedInTransitHint
-	case e.total == 1:
+	case 1:
 		return "edits/changes contains only a null item — " + batchEditDroppedInTransitHint
 	default:
 		return fmt.Sprintf("all %d items in edits/changes are null — %s", e.total, batchEditDroppedInTransitHint)
