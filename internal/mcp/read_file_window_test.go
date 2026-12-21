@@ -1889,3 +1889,21 @@ func TestReadFileHCLHeredocTerminatorsAndReferences(t *testing.T) {
 	require.NotContains(t, window["content"], marker)
 	require.Contains(t, window["content"], "fixture-after")
 }
+
+func TestReadFileDotenvQuotedCredentialRecovery(t *testing.T) {
+	srv, dir := setupTestServer(t)
+	const marker = "inert fixture value B71"
+	const raw = "API_TOKEN='first value\r\n" + marker + "\\'\r\nPORT=fixture-after\r\n" +
+		"APP_SECRET=\"first value\r\nENV_LIKE=inert fixture value B72\r\n"
+	require.NoError(t, os.WriteFile(filepath.Join(dir, ".env"), []byte(raw), 0o600))
+	for _, args := range []map[string]any{
+		{"path": ".env"},
+		{"path": ".env", "offset": 2, "limit": 4},
+	} {
+		result := extractTextResult(t, callTool(t, srv, "read_file", args))
+		require.Equal(t, true, result["secrets_redacted"])
+		require.NotContains(t, result["content"], marker)
+		require.NotContains(t, result["content"], "inert fixture value B72")
+		require.Contains(t, result["content"], "PORT=fixture-after")
+	}
+}

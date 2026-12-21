@@ -105,3 +105,35 @@ region_after = "fixture-after"
 		t.Errorf("unexpected config redaction: %q", full)
 	}
 }
+
+func TestConfigLeafDotenvResumesAfterVerifiedClose(t *testing.T) {
+	const input = "REGION=fixture-before\r\n" +
+		"API_TOKEN='first value\r\ninert fixture value B71\\'\r\n" +
+		"APP_SECRET=\"first\"stray\r\nENV_LIKE=frame payload C32\r\nclosing fixture C33\" # neighbor comment\r\n" +
+		"PORT=\"fixture-after\"\r\n"
+	got, hits := redactDotenvQuotes(input, false)
+	requireText := []string{"fixture-before", "fixture-after", "# neighbor comment"}
+	for _, text := range requireText {
+		if !strings.Contains(got, text) {
+			t.Errorf("neighbor missing: %q", got)
+		}
+	}
+	for _, text := range []string{"first value", "inert fixture value B71", "stray", "frame payload C32", "closing fixture C33"} {
+		if strings.Contains(got, text) {
+			t.Errorf("credential text remains: %q", got)
+		}
+	}
+	if hits != 2 || strings.Count(got, "\r\n") != strings.Count(input, "\r\n") {
+		t.Errorf("got %d hits or changed line boundaries: %q", hits, got)
+	}
+}
+
+func TestConfigLeafDotenvWithholdsAmbiguousCredentialToEOF(t *testing.T) {
+	const input = "REGION=fixture-before\nAPI_TOKEN=\"first value\n" +
+		"ENV_LIKE=inert fixture B71\nANOTHER=\"inert fixture B72\"\n"
+	got, hits := ConfigLeaf("fixture.env", input)
+	if hits == 0 || !strings.Contains(got, "fixture-before") || strings.Contains(got, "inert fixture") ||
+		strings.Count(got, "\n") != strings.Count(input, "\n") {
+		t.Errorf("unsafe ambiguous-boundary redaction: %q", got)
+	}
+}

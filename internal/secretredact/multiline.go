@@ -12,9 +12,9 @@ import (
 func redactMultiline(base, body string) (string, int) {
 	switch {
 	case isDotenv(base):
-		return redactQuotedConfig(body, true)
+		return redactDotenvQuotes(body, base == ".envrc")
 	case filepath.Ext(base) == ".toml":
-		return redactQuotedConfig(body, false)
+		return redactTOMLStrings(body)
 	case isHCLConfig(base):
 		return redactHCLHeredocs(body)
 	default:
@@ -53,12 +53,12 @@ func MayContainMultilineConfig(path string, body []byte) bool {
 
 var (
 	tomlAssignment        = regexp.MustCompile(`([A-Za-z0-9_.-]+|"[^"\n]+"|'[^'\n]+')[ \t]*=[ \t]*$`)
-	envAssignment         = regexp.MustCompile(`^[ \t]*(?:export[ \t]+)?([A-Za-z0-9_.-]+)[ \t]*=[ \t]*$`)
+	envAssignment         = regexp.MustCompile(`^[ \t]*(?:export[ \t]+)?([A-Za-z0-9_.-]+)[ \t]*=[ \t]*`)
 	hclHeredoc            = regexp.MustCompile(`(?:^|[,{])[ \t]*([A-Za-z0-9_.-]+|"[^"\n]+")[ \t]*[=:][ \t]*(?:[A-Za-z0-9_]+\([ \t]*)*<<-?([A-Za-z_][A-Za-z0-9_-]*)[ \t\r]*$`)
 	hclTraversalReference = regexp.MustCompile(`^\$\{[ \t]*[A-Za-z_][A-Za-z0-9_-]*(?:\.[A-Za-z_][A-Za-z0-9_-]*)+[ \t]*\}$`)
 )
 
-func redactQuotedConfig(body string, dotenv bool) (string, int) {
+func redactTOMLStrings(body string) (string, int) {
 	var out strings.Builder
 	lineStart, copied, hits := 0, 0, 0
 	for i := 0; i < len(body); {
@@ -78,42 +78,27 @@ func redactQuotedConfig(body string, dotenv bool) (string, int) {
 		}
 
 		quote := body[i]
-		if quote != '\'' && quote != '"' && (!dotenv || quote != '`') {
+		if quote != '\'' && quote != '"' {
 			i++
 			continue
-		}
-		assignment := tomlAssignment
-		if dotenv {
-			assignment = envAssignment
 		}
 		var key []string
 		prefix := strings.TrimRight(body[lineStart:i], " \t")
 		if strings.HasSuffix(prefix, "=") {
-			key = assignment.FindStringSubmatch(prefix)
-		}
-		if dotenv && key == nil {
-			i++
-			continue
+			key = tomlAssignment.FindStringSubmatch(prefix)
 		}
 		delim := body[i : i+1]
-		if !dotenv && strings.HasPrefix(body[i:], strings.Repeat(delim, 3)) {
+		if strings.HasPrefix(body[i:], strings.Repeat(delim, 3)) {
 			delim = strings.Repeat(delim, 3)
 		}
 		start := i + len(delim)
-		end, next := configQuoteEnd(body, start, delim, dotenv)
+		end, next := configQuoteEnd(body, start, delim)
 		value := body[start:end]
-		if (dotenv || len(delim) == 3) && len(key) == 2 &&
+		if len(delim) == 3 && len(key) == 2 &&
 			KeyIsCredential(strings.ReplaceAll(strings.Trim(key[1], "\"'"), " ", "_")) &&
-			(!dotenv || strings.Contains(value, "\n")) && strings.TrimSpace(value) != "" {
+			strings.TrimSpace(value) != "" {
 			out.WriteString(body[copied:start])
-			out.WriteString(Placeholder)
-			for line := range strings.SplitAfterSeq(value, "\n") {
-				if strings.HasSuffix(line, "\r\n") {
-					out.WriteString("\r\n")
-				} else if strings.HasSuffix(line, "\n") {
-					out.WriteByte('\n')
-				}
-			}
+			writeWithheldLines(&out, value)
 			copied = end
 			hits++
 		}
@@ -129,12 +114,12 @@ func redactQuotedConfig(body string, dotenv bool) (string, int) {
 	return out.String(), hits
 }
 
-func configQuoteEnd(body string, start int, delim string, dotenv bool) (end, next int) {
+func configQuoteEnd(body string, start int, delim string) (end, next int) {
 	for i := start; i < len(body); i++ {
 		switch {
-		case body[i] == '\n' && !dotenv && len(delim) == 1:
+		case body[i] == '\n' && len(delim) == 1:
 			return i, i
-		case body[i] == '\\' && (dotenv || delim[0] == '"'):
+		case body[i] == '\\' && delim[0] == '"':
 			i++
 		case strings.HasPrefix(body[i:], delim):
 			end, next = i, i+len(delim)
@@ -283,4 +268,148 @@ func hclQuotedEnd(line string, start int) int {
 		}
 	}
 	return len(line)
+}
+
+// A later assignment's own quoted fields cannot close a preceding value.
+// Without an independently identifiable close, withhold a credential to EOF:
+// an assignment-shaped continuation can be part of the credential.
+func redactDotenvQuotes(body string, shell bool) (string, int) {
+	if !hasQuotedDotenvCredential(body) {
+		return body, 0
+	}
+	lines := strings.SplitAfter(body, "\n")
+	assignments := make([][]int, len(lines))
+	closes := make([][3]int, len(lines))
+	for i, line := range lines {
+		assignments[i] = envAssignment.FindStringSubmatchIndex(line)
+		if assignments[i] == nil {
+			for j, quote := range []byte{'"', '\'', '`'} {
+				closes[i][j], _ = dotenvLineClose(line, quote, shell)
+			}
+		} else {
+			closes[i] = [3]int{-1, -1, -1}
+		}
+	}
+	// The nearest independently plausible closer and next assignment are
+	// precomputed so repeated malformed assignments cannot rescan the tail.
+	nextClose := make([][3]int, len(lines))
+	nextQuoted := make([]int, len(lines))
+	lastClose := [3]int{-1, -1, -1}
+	lastQuoted := len(lines)
+	for i := len(lines) - 1; i >= 0; i-- {
+		nextClose[i], nextQuoted[i] = lastClose, lastQuoted
+		for j, close := range closes[i] {
+			if close >= 0 {
+				lastClose[j] = i
+			}
+		}
+		if assignments[i] != nil && dotenvQuotedAssignment(lines[i], assignments[i]) {
+			lastQuoted = i
+		}
+	}
+
+	hits := 0
+	for i := 0; i < len(lines); i++ {
+		match := assignments[i]
+		if match == nil || match[1] == len(lines[i]) {
+			continue
+		}
+		open := match[1]
+		quote := lines[i][open]
+		col := strings.IndexByte("\"'`", quote)
+		if col < 0 {
+			continue
+		}
+		credential := KeyIsCredential(lines[i][match[2]:match[3]])
+		close, ambiguous := dotenvLineClose(lines[i][open+1:], quote, shell)
+		if close >= 0 {
+			if credential && ambiguous {
+				holdDotenvValue(lines, i, open+1, i, open+1+close)
+				hits++
+			}
+			continue
+		}
+		end := nextClose[i][col]
+		// Once another assignment opens a quoted value, its continuations
+		// cannot establish the previous assignment's closing delimiter.
+		if end >= 0 && nextQuoted[i] < end {
+			end = -1
+		}
+		if end >= 0 {
+			if credential {
+				holdDotenvValue(lines, i, open+1, end, closes[end][col])
+				hits++
+			}
+			i = end
+		} else if credential {
+			last := len(lines) - 1
+			holdDotenvValue(lines, i, open+1, last, len(lines[last]))
+			hits++
+			break
+		}
+	}
+	if hits == 0 {
+		return body, 0
+	}
+	return strings.Join(lines, ""), hits
+}
+
+func hasQuotedDotenvCredential(body string) bool {
+	if !strings.ContainsAny(body, "\"'`") {
+		return false
+	}
+	for line := range strings.SplitSeq(body, "\n") {
+		if match := envAssignment.FindStringSubmatchIndex(line); match != nil &&
+			dotenvQuotedAssignment(line, match) && KeyIsCredential(line[match[2]:match[3]]) {
+			return true
+		}
+	}
+	return false
+}
+
+func dotenvQuotedAssignment(line string, match []int) bool {
+	return match[1] < len(line) && strings.IndexByte("\"'`", line[match[1]]) >= 0
+}
+
+func dotenvLineClose(line string, quote byte, shell bool) (int, bool) {
+	ambiguous := false
+	for i := 0; i < len(line); i++ {
+		// Single-quoted values treat backslashes as literal bytes.
+		if line[i] == '\\' && quote != '\'' {
+			i++
+			continue
+		}
+		if line[i] != quote {
+			continue
+		}
+		tail := strings.TrimSpace(line[i+1:])
+		if tail == "" || tail[0] == '#' || (shell && strings.ContainsRune(";&|)", rune(tail[0]))) {
+			return i, ambiguous
+		}
+		ambiguous = true
+	}
+	return -1, ambiguous
+}
+
+func holdDotenvValue(lines []string, first, start, last, end int) {
+	var out strings.Builder
+	out.WriteString(lines[first][:start])
+	value := strings.Join(lines[first:last+1], "")
+	writeWithheldLines(&out, value[start:len(value)-len(lines[last])+end])
+	out.WriteString(lines[last][end:])
+	lines[first] = out.String()
+	for i := first + 1; i <= last; i++ {
+		lines[i] = ""
+	}
+}
+
+func writeWithheldLines(out *strings.Builder, value string) {
+	out.WriteString(Placeholder)
+	for line := range strings.SplitAfterSeq(value, "\n") {
+		if strings.HasSuffix(line, "\r\n") {
+			out.WriteString("\r\n")
+		} else if strings.HasSuffix(line, "\n") {
+			out.WriteByte('\n')
+		}
+	}
 }
