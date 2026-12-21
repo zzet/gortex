@@ -6313,7 +6313,8 @@ func (r *Resolver) resolveFunctionCall(e *graph.Edge, funcName string, stats *Re
 	}
 	callerRepo := r.callerRepoPrefix(e)
 	candidates := withoutReExportForwarders(r.cachedFindNodesByNameInRepoForEdge(funcName, callerRepo, e))
-	if e.Kind == graph.EdgeCalls && e.Meta["rust_bare_call"] == true {
+	rustBare := e.Kind == graph.EdgeCalls && e.Meta["rust_bare_call"] == true
+	if rustBare {
 		// Rust associated items need a receiver or a qualified path.
 		// A parsed bare name never proves a same-named impl method.
 		var functions []*graph.Node
@@ -6439,6 +6440,12 @@ func (r *Resolver) resolveFunctionCall(e *graph.Edge, funcName string, stats *Re
 			}
 			sameFileCount++
 		}
+	}
+	// Sibling Rust files are distinct modules. Without a local definition
+	// or the proven parent glob above, directory order cannot break a tie.
+	if rustBare && len(candidates) > 1 && sameFileCount != 1 {
+		stats.Unresolved++
+		return
 	}
 	if sameFile != nil {
 		e.To = sameFile.ID

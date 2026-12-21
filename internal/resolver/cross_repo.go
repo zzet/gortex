@@ -2068,6 +2068,11 @@ func (cr *CrossRepoResolver) resolveEdge(e *graph.Edge, stats *CrossRepoStats, b
 	}
 
 	switch {
+	case e.Kind == graph.EdgeCalls && (e.Meta["rust_path"] != nil || e.Meta["rust_bare_call"] == true):
+		// Rust paths await owner/module resolution. A bare call left
+		// unresolved by the free-function filter or the package guard
+		// must not get a second chance as a method by name alone.
+		stats.Unresolved++
 	case strings.HasSuffix(e.FilePath, ".go") && strings.HasPrefix(target, "extern::"):
 		demotedGoFile = cr.resolveGoExtern(e, strings.TrimPrefix(target, "extern::"), stats)
 	case strings.HasPrefix(target, "import::"):

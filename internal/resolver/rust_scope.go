@@ -30,9 +30,9 @@ import (
 //     named by the path's trailing segment. Gortex does not model the
 //     Rust module tree as graph nodes, so the binding matches the
 //     trailing segment against free functions in the caller's repo,
-//     preferring a same-file then same-directory candidate. Resolved at
-//     ast_inferred — the module prefix is not verified against a real
-//     module node, only the trailing name and locality.
+//     refusing ambiguous names rather than guessing by directory.
+//     Resolved at ast_inferred — the module prefix is not verified
+//     against a real module node.
 //
 // Local-shadows-import precedence: before binding a module-path call to
 // a free function, the pass checks whether the caller has a parameter
@@ -55,7 +55,7 @@ import (
 // Out of scope (left for the generic resolver, the cross-repo resolver,
 // or future work): cross-repo Rust calls, fully-qualified
 // `<T as Trait>::method` UFCS, and resolving a module path against a real
-// module-tree node (only the trailing segment + locality is used today).
+// module-tree node (only the trailing free-function name is used today).
 //
 // Returns the number of Rust module-import, supertrait, override, and call
 // edges this pass landed on concrete nodes.
@@ -687,14 +687,16 @@ func (idx *rustScopeIndex) resolve(e *graph.Edge, caller *graph.Node) string {
 		return ""
 
 	default:
-		// Module path: crate::/super::/self::/<module>::func(). Gortex
-		// doesn't model the module tree, so bind the trailing segment to
-		// a free function in the same repo, preferring locality. Skipped
-		// when a same-named caller param shadows the import.
+		// Only self:: names the current module; a nearby definition
+		// is not evidence for another module's path.
 		if idx.callerShadows(e.From, last) {
 			return ""
 		}
-		if id := idx.uniqueFreeFunc(repo, last, caller.FilePath); id != "" {
+		localFile := ""
+		if qualifier == "self" {
+			localFile = caller.FilePath
+		}
+		if id := idx.uniqueFreeFunc(repo, last, localFile); id != "" {
 			idx.set(graph.OriginASTInferred, 0.75, "module_path")
 			return id
 		}
@@ -942,36 +944,20 @@ func (idx *rustScopeIndex) uniqueGenericBoundTraitMethod(repo string, caller *gr
 	return hit
 }
 
-// uniqueFreeFunc returns the ID of a free function named `name` in repo,
-// preferring a same-file candidate, then a same-directory candidate,
-// then a unique candidate overall. Returns "" when nothing matches or
-// the choice is ambiguous (more than one across different files with no
-// locality tie-break).
+// uniqueFreeFunc requires a single free function, restricted to callerFile
+// when the path explicitly names the caller's own module.
 func (idx *rustScopeIndex) uniqueFreeFunc(repo, name, callerFile string) string {
-	cands := idx.freeFuncsByName[rustNameKey{repo: repo, name: name}]
-	if len(cands) == 0 {
-		return ""
-	}
-	if len(cands) == 1 {
-		return cands[0].ID
-	}
-	callerDir := rustParentDir(callerFile)
-	var sameFile, sameDir []*graph.Node
-	for _, f := range cands {
-		if f.FilePath == callerFile {
-			sameFile = append(sameFile, f)
+	var id string
+	for _, f := range idx.freeFuncsByName[rustNameKey{repo: repo, name: name}] {
+		if callerFile != "" && f.FilePath != callerFile {
+			continue
 		}
-		if rustParentDir(f.FilePath) == callerDir {
-			sameDir = append(sameDir, f)
+		if id != "" {
+			return ""
 		}
+		id = f.ID
 	}
-	if len(sameFile) == 1 {
-		return sameFile[0].ID
-	}
-	if len(sameFile) == 0 && len(sameDir) == 1 {
-		return sameDir[0].ID
-	}
-	return "" // ambiguous across files
+	return id
 }
 
 // callerShadows reports whether the calling function/method declares a
@@ -1011,16 +997,6 @@ func isRustTypeName(s string) bool {
 	}
 	c := s[0]
 	return c >= 'A' && c <= 'Z'
-}
-
-// rustParentDir returns the slash-separated parent directory of a graph
-// file path. Graph paths are slash-normalised, so a plain byte scan is
-// correct on every OS.
-func rustParentDir(path string) string {
-	if i := strings.LastIndexByte(path, '/'); i >= 0 {
-		return path[:i]
-	}
-	return ""
 }
 
 // rustOwnerLookupKeys returns the keys a method's verbatim owner type should

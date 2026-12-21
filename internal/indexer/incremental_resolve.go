@@ -672,6 +672,11 @@ func edgeReceiverType(e *graph.Edge) string {
 	if rb, ok := e.Meta["receiver_builtin"].(string); ok {
 		return rb
 	}
+	// A bare Rust call cannot reuse an untyped selector's method, even
+	// when the edit preserves the caller, line and trailing name.
+	if e.Meta["rust_bare_call"] == true {
+		return "rust:bare"
+	}
 	// A Python call on an object is kept off module-level functions, so its
 	// key must not share the binding a module-qualified call of the same name
 	// from the same caller resolved to.
