@@ -1,8 +1,9 @@
+//go:build !gortex_mcp_sharded || gortex_mcp_shard2
+
 package mcp
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -71,40 +72,6 @@ func startBlockedLinkedEdit(t *testing.T, f *realCheckoutMutationFixture, blocke
 	require.NotNil(t, owner)
 	require.NotNil(t, owner.layer.NodeByID(linkedPendingID), "the edit owns the new symbol")
 	return blockedLinkedEdit{ctx: ctx, written: written, pending: pending, owner: owner}
-}
-
-// linkedPendingRider reads the freshness rider from a JSON body or, for a
-// payload with no home for it, from the envelope.
-func linkedPendingRider(t *testing.T, res *mcplib.CallToolResult) map[string]any {
-	t.Helper()
-	if text, ok := singleTextContent(res); ok {
-		var body map[string]any
-		if json.Unmarshal([]byte(text), &body) == nil {
-			if rider, _ := body["freshness"].(map[string]any); rider != nil {
-				return rider
-			}
-		}
-	}
-	if rider := metaFreshness(t, res); rider != nil {
-		return rider
-	}
-	t.Fatalf("the result carries no freshness rider: %+v", res.Content)
-	return nil
-}
-
-func requireWithdrawnTreeAnswer(t *testing.T, f *realCheckoutMutationFixture, tool string, res *mcplib.CallToolResult) {
-	t.Helper()
-	rider := linkedPendingRider(t, res)
-	require.Equal(t, "worktree:"+f.checkoutID, rider["actual_view"], "%s: %+v", tool, rider)
-	require.Equal(t, true, rider["exact"], "%s: %+v", tool, rider)
-	require.Empty(t, rider["fallback_reason"], "%s: %+v", tool, rider)
-}
-
-func linkedPendingEnv(t *testing.T) {
-	t.Setenv("GORTEX_TOOLS", "full")
-	t.Setenv("GORTEX_PROJECTION", "1")
-	t.Setenv("GORTEX_QUERY_LOG_DISABLE", "1")
-	selectedProjectionRegistry(t)
 }
 
 // Every read admitted to the withdrawn working tree answers the acknowledged
@@ -338,5 +305,74 @@ func TestLinkedPendingReadReprojectsAfterRetirement(t *testing.T) {
 	require.Contains(t, text, "LifecycleBlocked", "the retired file was not projected again from disk")
 	require.NotContains(t, text, "edit.go::New", "the retired file was read from the withdrawn layer")
 
+	f.awaitMutation(t, f.worktree, edit.written)
+}
+
+func TestLinkedPendingGraphReadRequiresProjectionBindingForExactness(t *testing.T) {
+	linkedPendingEnv(t)
+	f, blocker := newBlockedLifecycleFixture(t)
+	edit := startBlockedLinkedEdit(t, f, blocker, "linked-pending-writer")
+	answer := probeWorktreeSymbols(t, f, f.worktree, nil, "repo/edit.go::New", linkedPendingID)
+	require.Equal(t, "worktree:"+f.checkoutID, answer.rider["actual_view"])
+	require.True(t, answer.old, "the probe reads the withdrawn graph directly")
+	require.False(t, answer.current)
+	require.Equal(t, false, answer.rider["exact"])
+	require.Equal(t, "pending", answer.rider["graph_freshness"])
+
+	reader := WithSessionCWD(guardE2ESession(t, f.srv, "linked-pending-reader"), f.worktree)
+	projected := guardE2ECall(t, f.srv, reader, 10, "search_symbols", map[string]any{
+		"query": "LifecycleBlocked", "debug": true, "format": "json",
+	})
+	requireWithdrawnTreeAnswer(t, f, "search_symbols", projected)
+	require.False(t, projected.IsError, viewResultText(t, projected))
+	require.Contains(t, viewResultText(t, projected), linkedPendingID)
+	require.Equal(t, true, resultFreshness(t, projected)["exact"])
+
+	strict := guardE2ECall(t, f.srv, reader, 11, "search_symbols", map[string]any{
+		"query": "LifecycleBlocked", "debug": true, "format": "json", "require_exact": true,
+	})
+	require.True(t, strict.IsError)
+	require.Contains(t, viewResultText(t, strict), graphview.CodeViewBuilding)
+
+	blocker.unblock()
+	f.awaitMutation(t, f.worktree, edit.written)
+}
+
+func TestLinkedPendingSearchReportsPendingWhenProjectionRetiresBeforeBinding(t *testing.T) {
+	linkedPendingEnv(t)
+	f, blocker := newBlockedLifecycleFixture(t)
+	edit := startBlockedLinkedEdit(t, f, blocker, "linked-pending-writer")
+	var selected atomic.Bool
+	var retired atomic.Bool
+	withdrawnRouteViewSelected = func(ctx context.Context, checkoutID string) {
+		if checkoutID != f.checkoutID || selected.Swap(true) {
+			return
+		}
+		blocker.unblock()
+		deadline := time.Now().Add(10 * time.Second)
+		for ctx.Err() == nil && time.Now().Before(deadline) {
+			route, found, err := f.store.Catalog().GetCheckoutRoute(ctx, checkoutID)
+			if err == nil && found && graphview.RouteReady(route) {
+				pendingFileProjections.drop(edit.owner)
+				retired.Store(true)
+				return
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+	}
+	t.Cleanup(func() { withdrawnRouteViewSelected = nil })
+
+	reader := WithSessionCWD(guardE2ESession(t, f.srv, "linked-pending-search-reader"), f.worktree)
+	res := guardE2ECall(t, f.srv, reader, 10, "search_symbols", map[string]any{
+		"query": "New", "debug": true, "format": "json",
+	})
+	require.True(t, retired.Load(), "the registered search must hold the withdrawn route through retirement")
+	require.False(t, res.IsError, viewResultText(t, res))
+	rider := linkedPendingRider(t, res)
+	require.Equal(t, "worktree:"+f.checkoutID, rider["actual_view"])
+	require.Equal(t, false, rider["exact"], "the withdrawn search no longer has the acknowledged projection")
+	require.Equal(t, "pending", rider["graph_freshness"])
+	require.Equal(t, "pending", resultFreshness(t, res)["graph_freshness"],
+		"the registered JSON read must keep its pending state in the body")
 	f.awaitMutation(t, f.worktree, edit.written)
 }

@@ -1,8 +1,8 @@
 # Supported Languages
 
 Gortex currently indexes **275+ languages**. Each language has an extractor that
-walks the source, emits symbols (functions, methods, types, interfaces,
-variables) into the graph, and records `imports` / `calls` edges.
+walks the source and emits symbols (functions, methods, types, interfaces,
+variables) into the graph. Coverage of `imports` and `calls` varies by extractor.
 
 Three engine tiers are used, in order of decreasing extraction depth:
 
@@ -19,13 +19,23 @@ Three engine tiers are used, in order of decreasing extraction depth:
   languages where the regex path was sufficient (ABAP, COBOL, Fortran, …).
 - **forest signature-only** (~165 languages) — generic `*ts.Language`-driven
   extractor wrapping `github.com/alexaandru/go-sitter-forest`. Reads the
-  grammar's bundled `tags.scm` (nvim-treesitter convention) when present and
+  grammar's bundled `tags.scm` (nvim-treesitter convention) when usable and
   falls back to a node-kind heuristic walker otherwise. Emits definitions
   (function / method / type / interface / variable / constant / module) plus
-  `EdgeDefines` from the file. `@reference.call` / `@reference.function`
-  captures route to the enclosing function. **No** ORM / contract / dataflow /
-  scope-aware resolution — graduate a language to the bespoke tier when those
-  matter.
+  `EdgeDefines` from the file. **No** ORM / contract / dataflow / scope-aware
+  resolution — graduate a language to the bespoke tier when those matter.
+
+  **Call coverage.** The generic forest extractor relies on `@reference.call`
+  or `@reference.function` tags with a captured `@name`. When it emits a call,
+  it uses that name as a free-function target. The caller is the enclosing
+  function or method, or the file if neither applies. In SourcePawn, `work()`
+  and `obj.work()` can both yield `unresolved::work`, so the resolver has no
+  receiver to distinguish the method call. Without a usable `tags.scm`, the
+  fallback walker records only definitions, as in Haxe.
+
+  If `gortex query callers <func-id>` returns no matches for `work`, run
+  `gortex call search_text --arg query=work` and inspect possible call sites
+  before treating the symbol as unused.
 
 For sixteen of these languages an LSP server can additionally upgrade
 edges from `ast_inferred` to `lsp_resolved` and unlock the
@@ -480,6 +490,7 @@ What is **not** covered:
 
 | Language | Extensions | What it extracts |
 |----------|------------|------------------|
+| [Imba](#imba) | `.imba`, `.imba2` | Functions, classes, tags, fields, methods, imports and calls |
 | Bash / Zsh | `.sh`, `.bash`, `.zsh` | Function defs, `source` / `.` |
 | PowerShell | `.ps1`, `.psm1`, `.psd1` | `function`, `class`, `using` |
 | Batch | `.bat`, `.cmd` | `:LABEL` as function, `call :LABEL` / `goto` as call edges |

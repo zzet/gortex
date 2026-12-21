@@ -1,3 +1,5 @@
+//go:build !gortex_indexer_sharded || gortex_indexer_shard1
+
 package indexer
 
 import (
@@ -8,9 +10,6 @@ import (
 
 	"github.com/zzet/gortex/internal/graph"
 )
-
-// The per-save delta serves the name-only read.
-var _ refFactNameReader = (*graph.DeltaWriter)(nil)
 
 // namesOnlyStore counts full-row node reads and serves a name-only read.
 type namesOnlyStore struct {

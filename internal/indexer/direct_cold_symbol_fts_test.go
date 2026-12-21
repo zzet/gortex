@@ -1,7 +1,8 @@
+//go:build !gortex_indexer_sharded || gortex_indexer_shard2
+
 package indexer
 
 import (
-	"errors"
 	"fmt"
 	"path/filepath"
 	"testing"
@@ -67,16 +68,6 @@ func DispatchPendingShipment() error { return nil }
 		require.NotEqual(t, graph.KindFile, node.Kind, "file node leaked into the symbol corpus")
 	}
 }
-
-func searchAll(t *testing.T, store graph.SymbolSearcher, query string) []graph.SymbolHit {
-	t.Helper()
-	hits, err := store.SearchSymbols(query, 50)
-	require.NoError(t, err)
-	return hits
-}
-
-// errInjectedFTSWrite stands in for whatever ends a rebuild half-way.
-var errInjectedFTSWrite = errors.New("injected symbol FTS write failure")
 
 // ftsFailingStore fails the second symbol-FTS write of a rebuild, through
 // whichever door the indexer uses to perform it.

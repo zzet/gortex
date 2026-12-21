@@ -81,10 +81,10 @@ func TestSwiftExtract_StampsObjCSelector(t *testing.T) {
 		got[n.Name] = sel
 	}
 	checks := map[string]string{
-		"move":       "moveFrom:to:",
-		"moveCustom": "customMove:",
+		"move":        "moveFrom:to:",
+		"moveCustom":  "customMove:",
 		"viewDidLoad": "viewDidLoad",
-		"notExposed": "",
+		"notExposed":  "",
 	}
 	for name, want := range checks {
 		if _, ok := got[name]; !ok {

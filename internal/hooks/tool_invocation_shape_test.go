@@ -32,7 +32,7 @@ func collectHookGuidance(t *testing.T) map[string]string {
 	out["defaultGlobGuidance"] = defaultGlobGuidance()
 	out["formatGrepDeny"] = formatGrepDeny("SomeSymbol", []grepSymbolHit{
 		{Name: "SomeSymbol", Kind: "function", FilePath: "pkg/a.go", Line: 12},
-	})
+	}).reason
 	out["nudgeReason_empty"] = nudgeReason("")
 	out["nudgeReason_withGuidance"] = nudgeReason(defaultGrepGuidance())
 	out["gortexReadAdvisory"] = gortexReadAdvisory("mcp__gortex__read_file", "pkg/a.go")

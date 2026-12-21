@@ -1,3 +1,5 @@
+//go:build !gortex_mcp_sharded || gortex_mcp_shard2
+
 package mcp
 
 import (
@@ -129,6 +131,40 @@ func TestSearchSymbols_ContentFallbackOnEmptyPage(t *testing.T) {
 	require.Equal(t, "dispatch.go", hit.Path)
 	require.Equal(t, 6, hit.Line)
 	require.Equal(t, "Register", hit.SymbolName)
+}
+
+func TestSearchSymbols_ContentFallbackHonorsPath(t *testing.T) {
+	srv := setupContentFallbackServer(t)
+	for _, args := range []map[string]any{
+		{"query": "gortexnoseparatorhandler", "path": "missing-dir"},
+		{"query": "gortexnoseparatorhandler path:missing-dir"},
+		{"query": "GORTEX_GENERATED_HANDLER", "path": "dispatch"},
+	} {
+		out := decodeSearchSymbolsFallback(t, callTool(t, srv, "search_symbols", args))
+		require.Nil(t, out.ContentMatches, "out-of-scope fallback for %v", args)
+	}
+
+	out := decodeSearchSymbolsFallback(t, callTool(t, srv, "search_symbols",
+		map[string]any{"query": "gortexnoseparatorhandler", "path": "other,./dispatch.go"}))
+	require.NotNil(t, out.ContentMatches)
+	require.Len(t, out.ContentMatches.Matches, 1)
+	require.Equal(t, "dispatch.go", out.ContentMatches.Matches[0].Path)
+}
+
+func TestSearchSymbols_ContentFallbackFiltersRepoRelativePaths(t *testing.T) {
+	const source = "package sub\n\nfunc Register() { route(\"generatedhandler\") }\n"
+	root := setupNestedRepo(t, "alpha", "shared", source)
+	sibling := filepath.Join(root, "pkg", "submarine")
+	require.NoError(t, os.MkdirAll(sibling, 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(sibling, "other.go"), []byte(source), 0o644))
+	srv, _ := nestedRepoServer(t, []config.RepoEntry{{Path: root, Name: "alpha", Project: "backend"}})
+
+	out := decodeSearchSymbolsFallback(t, callTool(t, srv, "search_symbols",
+		map[string]any{"query": "generatedhandler", "repo": "alpha", "path": "pkg/sub"}))
+	require.NotNil(t, out.ContentMatches)
+	require.Equal(t, 1, out.ContentMatches.Count)
+	require.Len(t, out.ContentMatches.Matches, 1)
+	require.Equal(t, "alpha/pkg/sub/main.go", out.ContentMatches.Matches[0].Path)
 }
 
 // TestSearchSymbols_NoContentFallbackWhenSymbolsFound keeps the fallback off

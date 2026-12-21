@@ -1,3 +1,5 @@
+//go:build !gortex_indexer_sharded || gortex_indexer_shard1
+
 package indexer
 
 import (
@@ -10,10 +12,6 @@ import (
 	"github.com/zzet/gortex/internal/graph"
 	store_sqlite "github.com/zzet/gortex/internal/graph/store_sqlite"
 )
-
-type receiverMutationFallbackStore struct {
-	graph.Store
-}
 
 func TestIndirectMutationProjectionMatchesFullDecode(t *testing.T) {
 	s := receiverMutationSQLiteFixture(t, 0)

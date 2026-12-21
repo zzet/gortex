@@ -1454,7 +1454,8 @@ func (r *Resolver) pickImportEvidenceCallee(callerFile, funcName string, candida
 // jsCallHasScopeEvidence reports scope facts an edit can change while the call
 // keeps its shape, so neither a skip nor a carried binding can stand in for them.
 func jsCallHasScopeEvidence(e *graph.Edge) bool {
-	return e.Meta[graph.JSLexicalBindingMeta] != nil || e.Meta[graph.JSAmbientShadowMeta] != nil
+	return e.Meta[graph.JSLexicalBindingMeta] != nil || e.Meta[graph.JSAmbientShadowMeta] != nil ||
+		e.Meta["via"] == storeFactoryVia || e.Meta["ref_context"] == "vue_import"
 }
 
 // hasSameFileValue includes nested declarations, unlike hasLocalValue: a shadow

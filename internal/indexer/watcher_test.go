@@ -1,3 +1,5 @@
+//go:build !gortex_indexer_sharded || gortex_indexer_shard2
+
 package indexer
 
 import (
@@ -53,11 +55,6 @@ func Original() {}
 	return dir, idx, w
 }
 
-func writeTestFile(t *testing.T, path, content string) {
-	t.Helper()
-	require.NoError(t, os.WriteFile(path, []byte(content), 0o644))
-}
-
 // TestWatcher_ShippedDefaultStillWatches drives config.Default().Watch —
 // Enabled: false, exactly what every repo under `gortex daemon` gets with
 // no override — through Start() and asserts a file change still reaches
@@ -104,24 +101,6 @@ func Modified() {}
 	assert.Equal(t, ChangeModified, ev.Kind)
 	assert.NotEmpty(t, idx.graph.FindNodesByName("Modified"),
 		"a file change under the shipped watch default must reach the graph via fsnotify")
-}
-
-func waitForEvent(t *testing.T, w *Watcher, timeout time.Duration) GraphChangeEvent {
-	t.Helper()
-	select {
-	case ev := <-w.Events():
-		return ev
-	case <-time.After(timeout):
-		w.mu.Lock()
-		nextGeneration := w.nextGeneration
-		pending := len(w.pending)
-		pendingGenerations := len(w.pendingGeneration)
-		waiters := len(w.mutationWaiters)
-		w.mu.Unlock()
-		t.Fatalf("timeout waiting for watcher event: next_generation=%d pending=%d pending_generations=%d waiters=%d history=%d",
-			nextGeneration, pending, pendingGenerations, waiters, len(w.History()))
-		return GraphChangeEvent{}
-	}
 }
 
 func TestWatcher_OverflowReconcileUsesBatchCoordinator(t *testing.T) {

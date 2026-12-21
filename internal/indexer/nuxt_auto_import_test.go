@@ -1,3 +1,5 @@
+//go:build !gortex_indexer_sharded || gortex_indexer_shard1
+
 package indexer
 
 import (
@@ -427,14 +429,6 @@ func TestConfiglessBindingFence(t *testing.T) {
 	require.Equal(t, "unresolved::impl", callTargetForName(t, idx.Graph(), "page.js", "changed"))
 	require.True(t, sawFencedCatchup)
 	require.True(t, idx.censusResolutionCurrent(root))
-}
-
-type refuseBindingInvalidation struct{ *store_sqlite.Store }
-
-func (s refuseBindingInvalidation) ReindexEdgesApplied([]graph.EdgeReindex) bool { return false }
-
-func (s refuseBindingInvalidation) ReindexEdgesTryApplied(batch []graph.EdgeReindex, _ time.Duration) bool {
-	return s.ReindexEdgesApplied(batch)
 }
 
 func TestDroppedBindingInvalidationRetriesCaller(t *testing.T) {

@@ -4,8 +4,10 @@ import (
 	"encoding/json"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -671,6 +673,61 @@ func assertHookTimeoutsInSeconds(t *testing.T, hooks map[string]any) {
 	require.NotZero(t, checked, "no hook entries checked")
 }
 
+func TestInstallHook_BacksUpMalformedSettings(t *testing.T) {
+	original := "{\"theme\":\"dark\",\"permissions\":{\"allow\":[\"Bash\"]}\n"
+	for _, tc := range []struct {
+		name   string
+		dryRun bool
+	}{
+		{name: "write"},
+		{name: "dry-run", dryRun: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			settingsPath := filepath.Join(t.TempDir(), "settings.local.json")
+			require.NoError(t, os.WriteFile(settingsPath, []byte(original), 0o644))
+
+			var logs strings.Builder
+			_, err := InstallHookWithMode(&logs, settingsPath, HookModeDeny, agents.ApplyOpts{DryRun: tc.dryRun})
+			require.NoError(t, err)
+
+			if tc.dryRun {
+				after, err := os.ReadFile(settingsPath)
+				require.NoError(t, err)
+				assert.Equal(t, original, string(after))
+				_, err = os.Stat(settingsPath + ".bak")
+				assert.True(t, os.IsNotExist(err), "dry run must not write a backup")
+				return
+			}
+
+			backup, err := os.ReadFile(settingsPath + ".bak")
+			require.NoError(t, err)
+			assert.Equal(t, original, string(backup))
+			info, err := os.Stat(settingsPath + ".bak")
+			require.NoError(t, err)
+			wantPerm := os.FileMode(0o600)
+			if runtime.GOOS == "windows" {
+				// Windows reports writable files as 0666 regardless of Unix permission bits.
+				wantPerm = 0o666
+			}
+			assert.Equal(t, wantPerm, info.Mode().Perm())
+			assert.Contains(t, logs.String(), "malformed; backup saved to "+settingsPath+".bak")
+			assert.NotEmpty(t, readSettingsHooks(t, settingsPath))
+		})
+	}
+}
+
+func TestInstallHook_EmptySettingsGetsNoBackup(t *testing.T) {
+	settingsPath := filepath.Join(t.TempDir(), "settings.local.json")
+	require.NoError(t, os.WriteFile(settingsPath, []byte("\n  \n"), 0o644))
+
+	_, err := InstallHookWithMode(io.Discard, settingsPath, HookModeDeny, agentsApplyOptsZero())
+	require.NoError(t, err)
+
+	_, err = os.Stat(settingsPath + ".bak")
+	assert.True(t, os.IsNotExist(err), "empty settings file must not be backed up as malformed")
+	assert.NotEmpty(t, readSettingsHooks(t, settingsPath))
+}
+
 func TestInstallHook_TimeoutsInSeconds(t *testing.T) {
 	settingsPath := filepath.Join(t.TempDir(), "settings.local.json")
 	_, err := InstallHookWithMode(io.Discard, settingsPath, HookModeDeny, agentsApplyOptsZero())
@@ -742,4 +799,168 @@ func TestInstallHook_KeepsCustomGortexTimeout(t *testing.T) {
 	assert.Equal(t, agents.ActionSkip, action.Action)
 	got := readSettingsHooks(t, settingsPath)["Stop"].([]any)[0].(map[string]any)["hooks"].([]any)[0].(map[string]any)
 	assert.Equal(t, float64(45), got["timeout"])
+}
+
+func TestFirstShellTokenAndGortexHookRecognition(t *testing.T) {
+	cases := []struct {
+		name     string
+		cmd      string
+		wantTok  string
+		wantOK   bool
+		wantHook bool
+	}{
+		{"unquoted unix", "/usr/local/bin/gortex hook", "/usr/local/bin/gortex", true, true},
+		{"unquoted with mode", "/opt/bin/gortex hook --mode=enrich", "/opt/bin/gortex", true, true},
+		{"bare name", "gortex hook", "gortex", true, true},
+		{"unix path with space", "'/home/Jane Doe/go/bin/gortex' hook", "/home/Jane Doe/go/bin/gortex", true, true},
+		{"unix path with space and mode", "'/home/Jane Doe/go/bin/gortex' hook --mode=enrich", "/home/Jane Doe/go/bin/gortex", true, true},
+		{"windows path with space", "'C:/Users/Jane Doe/go/bin/gortex.exe' hook", "C:/Users/Jane Doe/go/bin/gortex.exe", true, true},
+		{"escaped single quote", `'/home/O'\''Brien/bin/gortex' hook`, "/home/O'Brien/bin/gortex", true, true},
+		{"not gortex", "echo hook", "echo", true, false},
+		{"quoted not gortex", "'/home/Jane Doe/bin/other' hook", "/home/Jane Doe/bin/other", true, false},
+		{"gortex without hook", "'/home/Jane Doe/bin/gortex' serve", "/home/Jane Doe/bin/gortex", true, false},
+		{"gortex only in args", "'/home/Jane Doe/bin/tool' gortex hook", "/home/Jane Doe/bin/tool", true, false},
+		{"binary only", "gortex", "gortex", true, false},
+		{"unterminated quote", "'/home/Jane Doe/bin/gortex hook", "", false, false},
+		{"glued text after quote", "'/home/a b/gortex'x hook", "", false, false},
+		{"empty", "", "", false, false},
+		{"blank", "   ", "", false, false},
+		{"newline only", "\n", "", false, false},
+		{"crlf only", "\r\n", "", false, false},
+		{"leading newline quoted", "\n'/p/gortex' hook", "/p/gortex", true, true},
+		{"newline after quote", "'/p/gortex'\nhook", "/p/gortex", true, true},
+		{"unterminated quote only", "'", "", false, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			tok, _, ok := firstShellToken(tc.cmd)
+			if ok != tc.wantOK || tok != tc.wantTok {
+				t.Errorf("firstShellToken(%q) = %q, %v; want %q, %v", tc.cmd, tok, ok, tc.wantTok, tc.wantOK)
+			}
+			if got := commandInvokesGortexHook(tc.cmd); got != tc.wantHook {
+				t.Errorf("commandInvokesGortexHook(%q) = %v, want %v", tc.cmd, got, tc.wantHook)
+			}
+		})
+	}
+}
+
+// shellSafeHookBinary output must round-trip through the recogniser.
+func TestShellSafeHookBinaryRoundTrips(t *testing.T) {
+	for _, bin := range []string{
+		"/usr/local/bin/gortex",
+		"/home/Jane Doe/go/bin/gortex",
+		`C:\Users\Jane Doe\go\bin\gortex.exe`,
+		"/home/O'Brien/bin/gortex",
+		"/home/$USER/bin/gortex",
+	} {
+		cmd := shellSafeHookBinary(bin) + " hook"
+		if !commandInvokesGortexHook(cmd) {
+			t.Errorf("%q not recognised as a gortex hook", cmd)
+		}
+		tok, _, _ := firstShellToken(cmd)
+		if want := strings.ReplaceAll(bin, `\`, "/"); tok != want {
+			t.Errorf("token for %q = %q, want %q", cmd, tok, want)
+		}
+	}
+}
+
+func underEphemeralPrefix(p string) bool {
+	for _, prefix := range ephemeralHookPrefixes {
+		if strings.HasPrefix(p, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+func TestHookCommandPathIsEphemeralQuoted(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX path prefixes")
+	}
+	dir := filepath.Join(t.TempDir(), "with space")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	live := filepath.Join(dir, "gortex")
+	if err := os.WriteFile(live, nil, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cases := []struct {
+		name string
+		cmd  string
+		want bool
+	}{
+		{"quoted existing (temp dir)", shellSafeHookBinary(live) + " hook", underEphemeralPrefix(live)},
+		{"quoted missing", "'/nonexistent/Jane Doe/gortex' hook", true},
+		{"quoted tmp prefix", "'/tmp/Jane Doe/gortex' hook", true},
+		{"unquoted missing", "/nonexistent/gortex hook", true},
+		{"bare name", "gortex hook", false},
+		{"empty", "", false},
+		{"unterminated", "'/nonexistent/x gortex hook", false},
+	}
+	if runtime.GOOS != "windows" {
+		if sh, err := exec.LookPath("sh"); err == nil && filepath.IsAbs(sh) && !underEphemeralPrefix(sh) {
+			cases = append(cases, struct {
+				name string
+				cmd  string
+				want bool
+			}{"quoted existing non-ephemeral", "'" + sh + "' hook", false})
+		}
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := HookCommandPathIsEphemeral(tc.cmd); got != tc.want {
+				t.Errorf("HookCommandPathIsEphemeral(%q) = %v, want %v", tc.cmd, got, tc.want)
+			}
+		})
+	}
+}
+
+// Inspect counts a quoted-binary hook declared in the user settings.
+func TestInspectCountsQuotedHooks(t *testing.T) {
+	t.Setenv("CLAUDE_CONFIG_DIR", "")
+	home := t.TempDir()
+	path := userSettingsPath(home)
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cmd := shellSafeHookBinary("/home/Jane Doe/go/bin/gortex") + " hook"
+	body := `{"hooks":{"SessionStart":[{"hooks":[{"type":"command","command":` + strconv.Quote(cmd) + `}]}],"Stop":[{"hooks":[{"type":"command","command":"echo hook"}]}]}}`
+	if err := os.WriteFile(path, []byte(body), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	state := Inspect(home)
+	if state.Hooks["SessionStart"] != 1 || state.Hooks["Stop"] != 0 {
+		t.Fatalf("Hooks = %v, want the quoted SessionStart counted and the foreign Stop not", state.Hooks)
+	}
+}
+
+func TestInstallHook_BackupFailurePreservesSettings(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "settings.local.json")
+	original := []byte("{broken")
+	require.NoError(t, os.WriteFile(path, original, 0o600))
+	require.NoError(t, os.Mkdir(path+".bak", 0o700))
+	var logs strings.Builder
+	_, err := InstallHookWithMode(&logs, path, HookModeDeny, agents.ApplyOpts{})
+	require.ErrorContains(t, err, path+".bak")
+	after, err := os.ReadFile(path)
+	require.NoError(t, err)
+	assert.Equal(t, original, after)
+	assert.NotContains(t, logs.String(), "backup saved")
+}
+
+func TestInstallHook_PreservesExistingBackups(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "settings.local.json")
+	for _, suffix := range []string{"", ".bak", ".bak.1"} {
+		require.NoError(t, os.WriteFile(path+suffix, []byte("{broken"+suffix), 0o600))
+	}
+	var logs strings.Builder
+	_, err := InstallHookWithMode(&logs, path, HookModeDeny, agents.ApplyOpts{})
+	require.NoError(t, err)
+	for suffix, want := range map[string]string{".bak": "{broken.bak", ".bak.1": "{broken.bak.1", ".bak.2": "{broken"} {
+		data, err := os.ReadFile(path + suffix)
+		require.NoError(t, err)
+		assert.Equal(t, want, string(data), suffix)
+	}
+	assert.Contains(t, logs.String(), "backup saved to "+path+".bak.2")
 }

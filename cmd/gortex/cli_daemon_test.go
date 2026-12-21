@@ -126,3 +126,22 @@ func TestExtractToolResult_Success(t *testing.T) {
 		t.Fatalf("want total 3, got %d", payload.Total)
 	}
 }
+
+// TestSymbolNotFoundGuidanceError asserts the subgraph verbs fail on a
+// symbol_not_found guidance payload and pass every other payload through.
+func TestSymbolNotFoundGuidanceError(t *testing.T) {
+	notFound := json.RawMessage(`{"recoverable":true,"condition":"symbol_not_found","message":"no symbol with id \"Nope\" is in the index"}`)
+	if err := symbolNotFoundGuidanceError(notFound); err == nil || err.Error() != `no symbol with id "Nope" is in the index` {
+		t.Fatalf("symbol_not_found guidance must become an error, got %v", err)
+	}
+	for _, raw := range []string{
+		`{"nodes":[],"edges":[],"total_nodes":0}`,
+		`{"recoverable":true,"condition":"repo_not_tracked","message":"x"}`,
+		`{"ambiguous":true,"candidates":[{"id":"a.go::Dup"}]}`,
+		`digraph {}`,
+	} {
+		if err := symbolNotFoundGuidanceError(json.RawMessage(raw)); err != nil {
+			t.Fatalf("payload %s must pass through, got %v", raw, err)
+		}
+	}
+}

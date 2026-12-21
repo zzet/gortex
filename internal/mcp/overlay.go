@@ -311,6 +311,7 @@ func (s *Server) wrapToolHandlerMode(h mcpserver.ToolHandlerFunc, injectOverlay 
 		}
 		if view != nil {
 			view.selectedAutomatically = selector.Kind == graphview.SelectorAuto
+			view.requestedSelector = selector
 			ctx = withRequestView(ctx, view)
 			defer view.close()
 		}
@@ -385,6 +386,11 @@ func (s *Server) wrapToolHandlerMode(h mcpserver.ToolHandlerFunc, injectOverlay 
 				return mcp.NewToolResultError(err.Error()), nil
 			}
 		}
+		if legacyName == "graph_stats" {
+			if err := checkBareOwnerAggregate(ctx, bareFences, true); err != nil {
+				return mcp.NewToolResultError(err.Error()), nil
+			}
+		}
 		if status := contractConsumerStatusFromContext(ctx); status != nil && status.mode == contractConsumerRequired && OverlayViewFromContext(ctx) != nil {
 			return mcp.NewToolResultError(graphview.NewViewError(graphview.CodeRequiredCapabilityIncomplete,
 				"accepted contract analysis does not certify unpublished editor buffers").Error()), nil
@@ -448,6 +454,9 @@ func (s *Server) wrapToolHandlerMode(h mcpserver.ToolHandlerFunc, injectOverlay 
 				probe()
 			}
 		}
+		if view != nil && len(view.pendingGraphProjectionKeys) > 0 {
+			ctx = withRequestProjectionFacts(ctx)
+		}
 		res, hErr := s.invokeAcknowledgedLeaf(ctx, req, h)
 		// A refusal carries no answer to tear, so it stands. Audited reads
 		// with a projection allowance are checked later, once their own
@@ -485,6 +494,7 @@ func (s *Server) wrapToolHandlerMode(h mcpserver.ToolHandlerFunc, injectOverlay 
 		// exact:false + a fallback_reason to a caller that had asked never to
 		// receive one. See refuseWithdrawnExactness.
 		if hErr == nil {
+			s.markWorktreeRouteBehind(ctx, req.Params.Name, view)
 			if refused := s.refuseWithdrawnExactness(req.Params.Name, requireExactView, view); refused != nil {
 				noteFreshSymbolWithdrawal(ctx, view, res)
 				// A late refusal is still a call that RAN, unlike every other
@@ -538,8 +548,21 @@ func (s *Server) wrapToolHandlerMode(h mcpserver.ToolHandlerFunc, injectOverlay 
 		if hErr == nil {
 			res = ensureExplicitJSONPayload(ctx, req.Params.Name, req, res)
 		}
+		var isTextReadResp bool
 		if warming && hErr == nil {
-			res = decorateResultWithWarming(res, env)
+			fitReqForWarming := s.normalizeFacadeFitRequest(req)
+			activeWarmView := requestViewFromContext(ctx)
+			if activeWarmView == nil {
+				activeWarmView = view
+			}
+			isTextReadResp = res != nil && !res.IsError && ((activeWarmView != nil && activeWarmView.textReadResponse) ||
+				((fitReqForWarming.Params.Name == "read_file" || fitReqForWarming.Params.Name == "search_text") &&
+					s.useTextReadFormat(ctx, fitReqForWarming) && looksLikeRenderedTextReadOrSearch(res)))
+			if isTextReadResp {
+				res = decorateTextResultWithWarming(res, env)
+			} else {
+				res = decorateResultWithWarming(res, env)
+			}
 		}
 		// Inline freshness: when a file-reading tool returns content for a
 		// file that has changed on disk since it was indexed, attach a
@@ -632,8 +655,8 @@ func (s *Server) wrapToolHandlerMode(h mcpserver.ToolHandlerFunc, injectOverlay 
 			if activeView == nil {
 				activeView = view
 			}
-			if reserved || (activeView != nil && activeView.rider != nil && isRoutedPaginatedTool(fitReq.Params.Name)) {
-				res = fitToolFreshnessBudget(ctx, fitReq, res)
+			if reserved || (activeView != nil && activeView.rider != nil && (isRoutedPaginatedTool(fitReq.Params.Name) || activeView.textReadResponse)) || (warming && isTextReadResp) {
+				res = s.fitToolFreshnessBudgetForServer(ctx, fitReq, res)
 			}
 			res = fitExplicitWrappedTextBudget(ctx, req, res)
 		}
@@ -1099,6 +1122,11 @@ func lateExactnessRefusalIsSafe(tool string) bool {
 // can pattern-match on a single substring across overlay-push and
 // plain-write paths: "re-read and resubmit".
 const errBaseSHADrift = "base_sha mismatch — re-read and resubmit"
+
+// errTargetFileChanged is returned when the target file changes on disk
+// between being read/inspected by edit_file or write_file (without a
+// caller-supplied base_sha) and the final guarded commit.
+const errTargetFileChanged = "file changed since it was read — re-read and resubmit"
 
 // gitBlobSHA computes the git blob SHA-1 of the given content. The
 // hash matches `git ls-files -s` / `git hash-object` output (i.e.

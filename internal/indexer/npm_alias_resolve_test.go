@@ -1,3 +1,5 @@
+//go:build !gortex_indexer_sharded || gortex_indexer_shard1
+
 package indexer
 
 import (
@@ -11,15 +13,6 @@ import (
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/resolver"
 )
-
-// writePackageJSON writes a package.json into dir, creating any
-// missing parent directories. Returns dir for convenient chaining.
-func writePackageJSON(t *testing.T, dir, body string) string {
-	t.Helper()
-	require.NoError(t, os.MkdirAll(dir, 0o755))
-	require.NoError(t, os.WriteFile(filepath.Join(dir, "package.json"), []byte(body), 0o644))
-	return dir
-}
 
 func TestSplitPackageSpecifier(t *testing.T) {
 	cases := []struct {

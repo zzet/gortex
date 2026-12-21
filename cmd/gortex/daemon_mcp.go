@@ -58,11 +58,10 @@ type mcpDispatcher struct {
 // The response, when non-nil, is a JSON-RPC frame so the MCP path can return it
 // directly and the REST adapter can translate its transport envelope.
 type cwdAdmissionState struct {
-	admissionErr       error
-	pending            *repoPendingAdmission
-	terminalFamilyLoad []indexer.RepoLoad
-	untracked          bool
-	response           []byte
+	admissionErr error
+	pending      *repoPendingAdmission
+	untracked    bool
+	response     []byte
 }
 
 func newMCPDispatcher(srv *gortexmcp.Server, mi *indexer.MultiIndexer, logger *zap.Logger) *mcpDispatcher {
@@ -154,7 +153,6 @@ func (d *mcpDispatcher) Dispatch(ctx context.Context, sess *daemon.Session, fram
 	}
 	admissionErr := admission.admissionErr
 	pending := admission.pending
-	terminalFamilyLoad := admission.terminalFamilyLoad
 	untracked := admission.untracked
 	if untracked {
 		d.logUncoveredCWDOnce(sess)
@@ -244,14 +242,14 @@ func (d *mcpDispatcher) Dispatch(ctx context.Context, sess *daemon.Session, fram
 	out, err := json.Marshal(reply)
 	if err != nil {
 		d.logger.Warn("dispatch: marshal reply failed",
-			zap.String("session_id", sess.ID), zap.Error(err))
+			zap.String("session_id", daemon.StatusSessionID(sess.ID)), zap.Error(err))
 		return nil, fmt.Errorf("marshal reply: %w", err)
 	}
 	// For an untracked cwd, rewrite the surviving initialize response into
 	// its inactive variant: the agent gets the actionable "run gortex track"
 	// instructions. tools/list is left whole.
 	if untracked {
-		out = rewriteUntrackedResponse(peekFrameMethod(frame), out, cwd, d.familyRoots(), terminalFamilyLoad...)
+		out = rewriteUntrackedResponse(peekFrameMethod(frame), out, cwd, d.familyRoots())
 	}
 	if admissionErr != nil {
 		out = rewriteMCPAdmissionInstructions(peekFrameMethod(frame), out, d.srv.CheckoutAdmissionInstructionsFor(ctx, cwd, admissionErr))
@@ -279,24 +277,18 @@ func (d *mcpDispatcher) admitCWD(ctx context.Context, sess *daemon.Session, cwd 
 	if errors.As(admissionErr, &pending) {
 		admissionErr = nil
 	}
-	var terminalFamilyLoad []indexer.RepoLoad
-	if pending != nil && pending.load.State.Unavailable() && agents.PendingAutomaticCheckout(cwd, d.familyRoots()) {
-		terminalFamilyLoad = []indexer.RepoLoad{pending.load}
-		pending = nil // still unadmitted; only the guidance/refusal classification changes
-	}
 	untracked := cwd != "" && !reachable && admissionErr == nil && pending == nil
 	state := cwdAdmissionState{
-		admissionErr:       admissionErr,
-		pending:            pending,
-		terminalFamilyLoad: terminalFamilyLoad,
-		untracked:          untracked,
+		admissionErr: admissionErr,
+		pending:      pending,
+		untracked:    untracked,
 	}
 	if admissionErr != nil && !checkoutAdmissionMetadataMethod(peekFrameMethod(frame)) {
 		state.response = checkoutAdmissionError(cwd, frame, admissionErr)
 		return state
 	}
 	if cwd != "" && !reachable && admissionErr == nil && d.bootstrapTracksOwnFamilyRoot(cwd, frame) {
-		state.response = d.familyDiscoveryRefusal(cwd, frame, "family_member")
+		state.response = d.familyDiscoveryRefusal(sess, cwd, frame, "family_member")
 		return state
 	}
 	if pending != nil {
@@ -452,7 +444,7 @@ func untrackedBootstrapCall(frame []byte) bool {
 // untracked-cwd variant. tools/list is deliberately preserved so facade clients
 // can discover capabilities and workspace_admin.track without reconnecting;
 // every other tools/call remains blocked by Dispatch until tracking succeeds.
-func rewriteUntrackedResponse(method string, out []byte, cwd string, roots []string, terminalLoad ...indexer.RepoLoad) []byte {
+func rewriteUntrackedResponse(method string, out []byte, cwd string, roots []string) []byte {
 	if len(out) == 0 {
 		return out
 	}
@@ -468,11 +460,7 @@ func rewriteUntrackedResponse(method string, out []byte, cwd string, roots []str
 		return out
 	}
 	if agents.PendingAutomaticCheckout(cwd, roots) {
-		if len(terminalLoad) > 0 {
-			result["instructions"] = gortexmcp.ServerInstructionsPendingFamilyLoad(cwd, terminalLoad[0], roots...)
-		} else {
-			result["instructions"] = gortexmcp.ServerInstructionsPendingAutomaticCheckout(cwd, roots...)
-		}
+		result["instructions"] = gortexmcp.ServerInstructionsPendingAutomaticCheckout(cwd, roots...)
 	} else {
 		result["instructions"] = gortexmcp.ServerInstructionsUntracked(cwd, roots...)
 	}
@@ -495,7 +483,7 @@ func (d *mcpDispatcher) SessionStarted(sess *daemon.Session, write func([]byte) 
 	}
 	if err := d.srv.ConnectSession(sess.ID, write); err != nil {
 		d.logger.Warn("daemon: notification session unavailable",
-			zap.String("session_id", sess.ID), zap.Error(err))
+			zap.String("session_id", daemon.StatusSessionID(sess.ID)), zap.Error(err))
 	}
 }
 
@@ -757,7 +745,7 @@ func (d *mcpDispatcher) logUncoveredCWDOnce(sess *daemon.Session) {
 		return
 	}
 	d.logger.Info("mcp session cwd is not covered by any tracked repo",
-		zap.String("session_id", sess.ID),
+		zap.String("session_id", daemon.StatusSessionID(sess.ID)),
 		zap.String("cwd", sess.EffectiveCWD()),
 		zap.Strings("tracked_roots", d.trackedRoots()))
 }
@@ -797,14 +785,18 @@ func (d *mcpDispatcher) bootstrapTracksOwnFamilyRoot(cwd string, frame []byte) b
 	return pathkey.SamePathIdentity(pathkey.CanonicalExistingRoot(target), pathkey.CanonicalExistingRoot(root))
 }
 
-func (d *mcpDispatcher) familyDiscoveryRefusal(cwd string, inbound []byte, reason string) []byte {
-	if load, pending := d.multiIndexer.PendingRepoForPath(cwd); pending && !load.State.Loading() {
-		return familyDiscoveryError(cwd, inbound, reason, load)
+// familyDiscoveryRefusal answers a checkout of a known Git family the registry
+// does not place yet. Discovery is retryable, but when the family's repository
+// load ended failed or missing, waiting will not route it: that answer is the
+// non-retryable repo_unavailable with the load's reason.
+func (d *mcpDispatcher) familyDiscoveryRefusal(sess *daemon.Session, cwd string, inbound []byte, reason string) []byte {
+	if load, pending := d.multiIndexer.PendingRepoForPath(cwd); pending && load.State.Unavailable() {
+		return repoUnavailableError(sess, inbound, load)
 	}
 	return familyDiscoveryError(cwd, inbound, reason)
 }
 
-func familyDiscoveryError(cwd string, inbound []byte, reason string, terminalLoad ...indexer.RepoLoad) []byte {
+func familyDiscoveryError(cwd string, inbound []byte, reason string) []byte {
 	var request struct {
 		ID json.RawMessage `json:"id"`
 	}
@@ -813,9 +805,6 @@ func familyDiscoveryError(cwd string, inbound []byte, reason string, terminalLoa
 		"error_code": "view_building", "retryable": true, "path": cwd,
 		"state": "discovery_pending", "reason": reason,
 		"suggestion": fmt.Sprintf("Retry graph calls; no reconnect is needed. Inspect `gortex repos explain-view %s` for discovery details.", cwd),
-	}
-	if len(terminalLoad) > 0 {
-		data["load_state"], data["load_reason"], data["repo_path"] = terminalLoad[0].State, terminalLoad[0].Reason, terminalLoad[0].Root
 	}
 	out, _ := json.Marshal(map[string]any{
 		"jsonrpc": "2.0", "id": request.ID,
@@ -970,7 +959,7 @@ func (d *mcpDispatcher) maybeSnoopInitialize(sess *daemon.Session, frame []byte)
 		d.srv.NoteSessionClient(sess.ID, name, version)
 	}
 	d.logger.Info("daemon: identified MCP client",
-		zap.String("session_id", sess.ID),
+		zap.String("session_id", daemon.StatusSessionID(sess.ID)),
 		zap.String("client", name),
 		zap.String("version", version))
 }
@@ -987,7 +976,7 @@ func (d *mcpDispatcher) maybeSnoopInitialize(sess *daemon.Session, frame []byte)
 func (d *mcpDispatcher) notTrackedError(sess *daemon.Session, inbound []byte) []byte {
 	cwd := requestCWD(sess, inbound)
 	if agents.PendingAutomaticCheckout(cwd, d.familyRoots()) {
-		return d.familyDiscoveryRefusal(cwd, inbound, "family_pending")
+		return d.familyDiscoveryRefusal(sess, cwd, inbound, "family_pending")
 	}
 	// Pull the request id out of the inbound frame so the response
 	// pairs correctly. If parsing fails (malformed frame), send a

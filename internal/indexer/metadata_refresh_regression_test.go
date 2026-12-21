@@ -1,3 +1,5 @@
+//go:build !gortex_indexer_sharded || gortex_indexer_shard2
+
 package indexer
 
 import (
@@ -19,15 +21,6 @@ import (
 	"github.com/zzet/gortex/internal/parser"
 	"github.com/zzet/gortex/internal/parser/languages"
 )
-
-func metadataRegressionNodes() []*graph.Node {
-	return []*graph.Node{
-		{ID: "sample.go", Kind: graph.KindFile, Name: "sample.go", FilePath: "sample.go"},
-		{ID: "sample.go::Caller", Kind: graph.KindFunction, Name: "Caller", FilePath: "sample.go"},
-		{ID: "sample.go::A", Kind: graph.KindFunction, Name: "A", FilePath: "sample.go"},
-		{ID: "sample.go::Z", Kind: graph.KindFunction, Name: "Z", FilePath: "sample.go"},
-	}
-}
 
 func metadataRegressionRefresh(mode string, g graph.Store, nodes []*graph.Node, edges []*graph.Edge) ([]graph.EdgeReindex, bool) {
 	fresh := make([]*graph.Node, len(nodes))

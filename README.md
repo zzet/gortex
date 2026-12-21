@@ -1,197 +1,213 @@
 <div align="center">
-<p align="center">
-  <img src="assets/wall.svg" alt="Gortex" width="500">
-</p>
 
+<img src="assets/wall.svg" alt="Gortex" width="460">
 
-### High-performance and efficient code-intelligence engine for AI agents and IDE
-#### Indexes code into graph and exposes it via CLI, MCP Server, and web UI. Multi-repository support by default.
-#### Single static binary for macOS, Linux, and Windows — no dependency chain, simple installation and use.
+### One fast live code graph for your coding agents
 
----
+Your agents stop grepping and re-reading files. Gortex hands each one the exact source, callers and blast radius in one call, across every repository and worktree, fresh after every edit. One local daemon serves Claude Code, Codex, Cursor and 18 more agents in parallel.
+One signed binary, no npm, pip or dependency chain · 100% local · Apache-2.0
+
 [![CI](https://github.com/zzet/gortex/actions/workflows/ci.yml/badge.svg)](https://github.com/zzet/gortex/actions/workflows/ci.yml)
 [![Latest release](https://img.shields.io/github/v/release/zzet/gortex?logo=github&sort=semver)](https://github.com/zzet/gortex/releases/latest)
-[![Sigstore signed](https://img.shields.io/badge/sigstore-signed-66D4FF?logo=sigstore&logoColor=white)](docs/installation.md#verifying-releases-supply-chain-security)
+[![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE.md)
 [![SLSA 3](https://img.shields.io/badge/SLSA-Level%203-green)](https://slsa.dev/spec/v1.0/levels#build-l3)
-[![VirusTotal](https://img.shields.io/badge/VirusTotal-0%2F91-brightgreen?logo=virustotal)](https://www.virustotal.com/gui/url/00e1094b39c9bd7db4d5a179b1d56173f85c915075057fd3cc64bfbb9b735b11/detection)
+[![Sigstore signed](https://img.shields.io/badge/sigstore-signed-66D4FF?logo=sigstore&logoColor=white)](docs/installation.md#verifying-releases-supply-chain-security)
+[![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/zzet/gortex/badge)](https://scorecard.dev/viewer/?uri=github.com/zzet/gortex)
+[![Discord](https://img.shields.io/badge/Discord-join-5865F2?logo=discord&logoColor=white)](https://discord.gg/39MFHu3J5d)
+<br />
 [![macOS](https://img.shields.io/badge/macOS-supported-blue.svg)](#)
 [![Linux](https://img.shields.io/badge/Linux-supported-blue.svg)](#)
 [![Windows](https://img.shields.io/badge/Windows-supported-blue.svg)](#)
 
-[![MCP Toplist](https://mcptoplist.com/badge/glama%2Fzzet%2Fgortex.svg)](https://mcptoplist.com/server/glama%2Fzzet%2Fgortex)
-[![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/zzet/gortex/badge)](https://scorecard.dev/viewer/?uri=github.com/zzet/gortex)
-[![Go Reference](https://pkg.go.dev/badge/github.com/zzet/gortex.svg)](https://pkg.go.dev/github.com/zzet/gortex)
-[![Discord](https://img.shields.io/badge/Discord-join%20the%20community-5865F2?logo=discord&logoColor=white)](https://discord.gg/39MFHu3J5d)
-  <br />
-  <a href="https://trendshift.io/repositories/36832" target="_blank"><img src="https://trendshift.io/api/badge/repositories/36832" alt="zzet%2Fgortex | Trendshift" style="width: 250px; height: 55px;" width="250" height="55"/></a>
+<a href="https://trendshift.io/repositories/36832" target="_blank"><img src="https://trendshift.io/api/badge/repositories/36832" alt="zzet%2Fgortex | Trendshift" width="250" height="55"/></a>
+
+[Get started](#get-started) · [What your agent can do](#what-your-agent-can-do) · [Benchmarks](#benchmarks) · [Docs](#documentation) · [Discord](https://discord.gg/39MFHu3J5d)
+
 </div>
 
-> [!IMPORTANT]
-> **Gortex has no cryptocurrency token or coin.** We have not issued, authorized, or endorsed any cryptocurrency token, coin, token sale, or airdrop. Any claims of an official Gortex token or an affiliation with such projects are false. Verify announcements through the [official Gortex repository](https://github.com/zzet/gortex).
+## Why
 
-High-quality parsing 275+ languages/grammars through tree-sitter AST analysis, in-process resolvers, enhanced with [compiler-grade resolution](https://github.com/zzet/gortex/blob/main/docs/lsp.md) for Python, TypeScript / JavaScript, PHP, C#, Go, C, C++, Java, Kotlin, Swift, Zig, Rust, Ruby, Elixir, Ocaml, Haskell, and [others](https://github.com/zzet/gortex/blob/main/docs/languages.md#at-a-glance) - producing a persistent provenance-tiered knowledge graph of functions, classes, call chains, HTTP routes, and cross-service contracts and calls with a strong confidence model. 175 (configurable) MCP tools - use only what you need. Zero dependencies. Plug and play across 19 coding agents. **Up to 50× fewer tokens per response**. Reproducible [benchmarks](BENCHMARK.md).
+A coding agent explores code through text: search, read a range, search again, open the next file. Each step is a tool call
+and a slice of context, and the agent still infers who calls what from text matches.
 
+Gortex indexes your repositories into a graph of symbols, calls, types, routes and cross-service contracts, keeps it current as
+files change, and serves it to your agents over MCP or a plain CLI.
 
-> 19 AI coding agents (Claude Code, Kiro, Cursor, Windsurf, VS Code / Copilot, Continue.dev, Cline, OpenCode, Antigravity, Codex CLI, Gemini CLI, Zed, Aider, Kilo Code, OpenClaw, Hermes, Oh My Pi, Pi, Kimi) supported out of the box.
->
-> One install configures every one detected on your machine — see [docs/agents.md](docs/agents.md).
+- **One call instead of a search-and-read loop.** Ask for a symbol and get its source, its callers and what a change would
+  break, already resolved by the graph.
+- **One signed binary.** Nothing to resolve from a package registry at install or startup. Linux and Windows builds are
+  statically linked, macOS builds are notarized, and every release is cosign-signed with SLSA 3 provenance, so you can verify
+  the file before you run it ([verify](docs/installation.md#verifying-releases-supply-chain-security)).
+- **No stale index.** A file watcher updates the graph on every save, and edits made through Gortex show up in the next read.
+  Every answer says how fresh it is, so an agent can wait for the index instead of trusting an old one.
+- **All your repos, one graph.** HTTP routes, gRPC, GraphQL, message topics, WebSocket events, env vars, OpenAPI and Temporal
+  workflows are matched across repositories, so "who calls this endpoint?" crosses service boundaries.
+- **All your agents, one daemon.** One background process serves every agent session and every git worktree on the machine,
+  each with its own view. Eight agents in parallel share one index, not eight.
+- **Read, edit, verify, review.** Agents edit by symbol, preview what a change would break before writing it, find the tests to
+  run, and review a pull request against the graph.
+- **Answers you can check.** Every edge records how it was resolved (tree-sitter, Gortex's own resolvers, or a language server
+  or SCIP index), so you know which links are compiler-exact.
 
-<details>
-<summary>Gortex Web UI — force-directed knowledge graph visualization</summary>
-
-![Gortex Web UI — force-directed knowledge graph visualization](assets/graph.png)
-
-</details>
-
-## Why it matters
-
-- **50× fewer tokens per response** — graph-native lookups beat naive file reads. Agents read **just what they need**, not the full file, not the 500-line file around it.
-- **Full development cycle** - no 'read file before edit'. Agents ask for sources, tell what to change, and don't waste context of reading noise.
-- **275+ languages/grammars** - every file in the repository reachable; no mix of tools and bloating/hallycinating agents. Three tiers (bespoke tree-sitter, regex, forest-backed signatures) plus Jupyter and Databricks notebooks → [docs/languages.md](docs/languages.md)
-- **Cross-repo by default** — N repos in one graph; contracts, references, and call chains span repo boundaries with evidence-gated resolution, contract matching, impact analysis, per-session isolation → [docs/multi-repo.md](docs/multi-repo.md)
-- **Extreamly fast analysis** — a precomputed depth-3 reach index turns blast-radius queries into O(seeds × reach) map lookups. Safe to ask "what breaks if I change this?" on every edit. No dozens of tool calls to grasp context.
-- **Zero external dependencies** — single binary, everything in-process. No network, no model download to get started. Install, start daemon, use.
-- **Agent integrations (21)** — `gortex init` configures every detected coding assistant on the machine → [docs/agents.md](docs/agents.md)
-- **100+ MCP tools, 16 resources, 3 prompts** — symbol lookup, call chains, blast radius, dataflow, clone detection, refactoring, code actions → [docs/mcp.md](docs/mcp.md)
-- **Semantic search default-on** — baked GloVe-50d (3.8 MB embedded), store-native FTS5/BM25 + vector with adaptive alpha fusion, zero deps; opt-in MiniLM / Ollama / OpenAI → [docs/semantic-search.md](docs/semantic-search.md)
-- **Speculative execution** — `preview_edit` / `simulate_chain` answer "what would change if I applied this WorkspaceEdit?" without touching disk
-- **Live editor overlays** — push unsaved buffers as a shadow graph; tools read through it. Branching for parallel speculative sessions
-- **GCX1 wire format** — published, round-trippable. **An additional −27% tokens vs JSON** at same fidelity → [docs/wire-format.md](docs/wire-format.md)
-- **Long-living daemon** — one process serves every IDE window; live fsnotify, an on-disk SQLite graph store, incremental restart, OS-supervised lifecycle
-- **10 LLM providers (optional)** — local llama.cpp, Anthropic, OpenAI, Ollama, Claude / Codex CLI subprocess, Gemini, Bedrock, DeepSeek, Requesty → [docs/llm.md](docs/llm.md)
-- **Composable safety** — `verify_change`, `check_guards`, `audit_agent_config` flag broken callers, guard violations, stale docs before they ship
-- **PR review, end to end** — `gortex prs` triages open PRs (per-PR blast radius, merge-order conflicts via shared communities, AI-ranked queue, reviewer suggestions); `gortex review` emits line-anchored findings with a BLOCK/REVIEW/APPROVE verdict from a graph-grounded rulepack; MCP tools (`pr_risk`, `get_pr_impact`, `review`, `review_pack`, `post_review`, …) expose it to agents → [docs/cli.md](docs/cli.md)
-- **HTTP server + Web UI** — versioned `/v1/*` API + MCP 2026 Streamable HTTP; standalone Next.js 15 UI with five 3D graph modes → [docs/server.md](docs/server.md)
-- **Telemetry off by default** — opt-in anonymous tool/command counts only (no code, paths, names, or exact counts); nothing transmitted unless you configure an endpoint. `gortex telemetry on|off|status`; honours `DO_NOT_TRACK` → [docs/telemetry.md](docs/telemetry.md)
-
-Full catalog of features: [docs/features.md](docs/features.md). Complete CLI reference: [docs/cli.md](docs/cli.md).
-
-## Install
+## Get started
 
 ```bash
-# macOS / Linux
+# 1. Install (macOS / Linux). Windows PowerShell: irm https://get.gortex.dev/install.ps1 | iex
 curl -fsSL https://get.gortex.dev | sh
 
-# Windows (PowerShell)
-irm https://get.gortex.dev/install.ps1 | iex
+# 2. Once per machine: wire up every detected agent, start the daemon, track this directory
+gortex install --start --track
+
+# 3. Once per repository: index it and write the agent configuration
+cd ~/projects/myapp && gortex init
 ```
 
-Detects OS/arch, verifies SHA256 + cosign, installs to PATH. Re-run to upgrade. Homebrew, `.deb` / `.rpm` / `.apk`, scoop, signed binaries, and from-source builds: [docs/installation.md](docs/installation.md).
+<!-- TODO: show the real output of steps 2 and 3 under each command. -->
 
-## Quick Start
+Open your agent in the repository and ask something real, such as *"What calls `Charge`, across all services, and which tests
+cover it?"*. The agent answers from the graph without reading whole files.
 
-```bash
-gortex install                          # one-time machine setup (MCP, skills, slash commands)
-gortex daemon start --detach            # background daemon
-gortex track ~/projects/myapp           # add a repo
-cd ~/projects/myapp && gortex init      # per-repo: .mcp.json, hooks, community routing
-```
+The installer checks the SHA-256 sum and the cosign signature. Homebrew, `.deb` / `.rpm` / `.apk`, Scoop, the Claude Code plugin
+and source builds are covered in [installation](docs/installation.md). `gortex doctor` checks the setup, `gortex upgrade`
+updates in place, and `gortex uninstall` removes Gortex from a repository.
 
-Your AI assistant now uses graph queries. Full 15-minute walkthrough: [docs/onboarding.md](docs/onboarding.md).
+**Works with 21 coding agents out of the box:** Claude Code, Codex CLI, Cursor, VS Code / Copilot, Copilot CLI, Gemini CLI,
+Antigravity, Kiro, Windsurf, Zed, Cline, Continue, Kilo Code, OpenCode, Aider, Hermes, Kimi, Muse, OpenClaw, Pi and Oh My Pi.
+One `gortex install` configures every one it finds ([agents](docs/agents.md)).
 
-## Cross-Repo API Contracts
+## What your agent can do
 
-Gortex auto-detects API contracts across repos and matches providers to consumers, surfaced via the `contracts` MCP tool and the web UI Contracts page.
+| Ask your agent | What Gortex gives it |
+| --- | --- |
+| "How does a payment request reach the database?" | `explore` / `smart_context`: ranked source and call paths in one call |
+| "What calls this, in every repo?" | `find_usages`, `get_callers`, `get_call_chain` |
+| "What breaks if I change this signature?" | `verify_change`: broken callers and interface implementors, across repos |
+| "Rename it everywhere" | `rename_symbol`, `batch_edit`: atomic edits checked against the graph |
+| "What would this edit change?" | `preview_edit`: graph diff and affected tests, disk untouched |
+| "Which tests should I run?" | `get_test_targets` |
+| "Who consumes this endpoint or topic?" | `contracts` |
+| "Review this pull request" | `review` / `gortex review`: line-anchored findings and a verdict |
+| "What did we decide about this module?" | `surface_memories`: notes and decisions linked to symbols, kept across sessions |
 
-| Contract type | Detection | Provider | Consumer |
-|--------------|-----------|----------|----------|
-| **HTTP routes** | Framework annotations (gin, Express, FastAPI, Spring, …) | Route handler | HTTP client calls (`fetch`, `http.Get`) |
-| **gRPC** | Proto service definitions | Service RPC | Client stub calls |
-| **GraphQL** | Schema type/field definitions | Schema | Query/mutation strings |
-| **Message topics** | Kafka / RabbitMQ / NATS / Redis pub/sub | Publish calls | Subscribe calls |
-| **WebSocket** | Event emit/listen patterns | `emit()` | `on()` |
-| **Env vars** | `os.Getenv`, `process.env`, `.env` files | `Setenv` / `.env` | `Getenv` / `process.env` |
-| **OpenAPI** | Swagger / OpenAPI spec files | Spec paths | (linked to HTTP routes) |
-| **Temporal workflows** | Go / Java SDK annotations | Activity / workflow function | `ExecuteActivity` / `ExecuteChildWorkflow` |
+**MCP or shell, same answers.** Agents that prefer the command line call `gortex call <tool>` or verbs such as
+`gortex edit verify` and `gortex trace`; they reach the same handlers as the MCP server ([CLI](docs/cli.md)).
 
-Contracts are normalised to canonical IDs (e.g. `http::GET::/api/users/{id}`) and matched across repos to detect orphan providers / consumers and mismatches. See [docs/contracts.md](docs/contracts.md).
+**A short tool list in the prompt.** Gortex has 183 tools, but an agent's prompt carries only the 35 it uses every day; the rest
+load on demand through `tools_search`. Leaner presets exist for tight context budgets: `agent` (20 tools, about 30 KB of schema)
+and `localization` (14 tools, about 22 KB) ([MCP](docs/mcp.md)).
 
-## Scale — battle-tested on large repos
+## Benchmarks
 
-Measured on an Apple Silicon laptop with the default CGO build.
+Every number below comes from a benchmark in this repository, with the command to rerun it on your own code in
+[BENCHMARK.md](BENCHMARK.md).
 
-| Repository | Files | Nodes | Edges | Index time | Throughput | Peak heap |
-| ---------- | ----: | ----: | ----: | ---------: | ---------: | --------: |
-| [torvalds/linux](https://github.com/torvalds/linux) | 70,333 | 1,690,174 | 6,239,570 | ~3 min | 300 files/s | 5.07 GB |
-| [microsoft/vscode](https://github.com/microsoft/vscode) | 10,762 | 204,501 | 808,902 | ~1 min | 143 files/s | 580 MB |
-| zzet/gortex (self) | 430 | 5,583 | 53,830 | 3.4s | 127 files/s | 52 MB |
+**Search quality** (156 hand-labelled queries): the right symbol is in the top 5 for 96.8% of exact-name queries; across all
+queries, top-5 recall is 55.1%.
 
-Parsing dominates wall time (65–80 %); reference resolution and search-index build scale sub-linearly.
+**Output format:** the compact GCX1 response format uses 27.4% fewer tokens than the same data as JSON, with 20 of 20 fixtures
+round-tripping exactly ([wire format](docs/wire-format.md)).
 
-## Token savings dashboard
+**Many agents at once:** with 8 to 64 agents calling one daemon concurrently, no call was refused (October 2026 load test). In
+the v0.64.14 release check, 8 agents edited one Go repository for 60 seconds: every applied edit was visible to readers and none
+was lost.
 
-`gortex savings` reports tokens saved vs naive file reads — per-call, per-session, and cumulative across restarts, priced in USD against the headline model.
+<!-- TODO before publishing: run the end-to-end agent A/B in docs/04-evaluation (same task, with and without Gortex: tool calls,
+     time, tokens, cost, answer quality, median of several runs, losses reported) and lead this section with it. -->
 
-```text
-Gortex Token Savings
-====================
-Cost avoided:   $168.69 (claude-opus-4) across 1,878 calls · 11,246,094 tokens saved
+## Scale
 
-Today       ████████░░░░░░░░   50.0%  saved 9,200 / 18,400 tokens   $0.14
-Last 7 days ██████████░░░░░░   62.5%  saved 60,100 / 96,200 tokens  $0.90
-All time    ███████████████░   93.3%  saved 11,246,094 / 12,050,716 tokens  $168.69
-```
+<!-- TODO: re-measure on the current SQLite store before publishing. The figures below are from April 2026 (in-memory backend). -->
 
-`--verbose` adds the per-tool breakdown; `--json` is machine-readable. Full reference: [docs/savings.md](docs/savings.md).
+| Repository | Files | Nodes | Edges | Index time |
+| --- | ---: | ---: | ---: | ---: |
+| [torvalds/linux](https://github.com/torvalds/linux) | 70,333 | 1,690,174 | 6,239,570 | ~3 min |
+| [microsoft/vscode](https://github.com/microsoft/vscode) | 10,762 | 204,501 | 808,902 | ~1 min |
 
-## Architecture
+## One graph across repositories
 
-```
-gortex binary
-  CLI (cobra)    ──> MultiIndexer ──> Graph store (SQLite, shared, per-repo indexed)
-  MCP (stdio)    ──────────────────> Query Engine (repo/project/ref scoping)
-  HTTP /v1/*     ──────────────────> same tools + /v1/graph + /v1/events (SSE)
-  Daemon (unix)  ──────────────────> shared graph for every MCP client, session isolation
-                  MultiWatcher    <── filesystem events (fsnotify, per-repo)
-                  CrossRepoResolver ──> cross-repo edge creation (type-aware)
-                  Persistence     ──> the same SQLite store, written as it indexes
-```
+Gortex detects API contracts in every tracked repository and matches each provider to its consumers, so an agent can follow a
+call from a frontend `fetch` to the handler in another service, or find a topic nobody subscribes to.
 
-Data flow, graph schema (node and edge kinds, multi-repo fields, test taxonomy), persistence model: [docs/architecture.md](docs/architecture.md).
+| Contract | Provider | Consumer |
+| --- | --- | --- |
+| HTTP routes (gin, Express, FastAPI, Spring, …) | Route handler | `fetch`, `http.Get`, HTTP clients |
+| gRPC | Proto service RPC | Client stub calls |
+| GraphQL | Schema type or field | Query and mutation strings |
+| Message topics (Kafka, RabbitMQ, NATS, Redis) | Publish calls | Subscribe calls |
+| WebSocket | `emit()` | `on()` |
+| Environment variables | `.env`, `Setenv` | `Getenv`, `process.env` |
+| OpenAPI | Spec paths | Linked to HTTP routes |
+| Temporal | Activity or workflow function | `ExecuteActivity`, `ExecuteChildWorkflow` |
+
+Contracts get canonical IDs such as `http::GET::/api/users/{id}`, so orphans and mismatches show up ([contracts](docs/contracts.md),
+[multi-repo](docs/multi-repo.md)).
+
+## Built for parallel agents
+
+- **One daemon, many sessions.** Every agent window talks to the same process and the same on-disk SQLite graph; each session
+  keeps its own scope and active project.
+- **Worktrees just work.** A linked git worktree is found automatically and served as a view over its primary checkout, so an
+  agent in each worktree sees its own branch ([worktrees](docs/worktrees.md)).
+- **Unsaved buffers count.** Editors can push unsaved files as an overlay; every tool reads through it without touching the shared
+  graph.
+- **Memory that outlives the session.** Decisions, gotchas and invariants are stored against the symbols they concern and surface
+  when the next agent touches that code.
+- **Share one graph over HTTP.** `gortex daemon --http-addr` serves the MCP Streamable HTTP endpoint and a versioned `/v1` REST API,
+  with token auth for non-local binds ([server](docs/server.md)).
+
+## Languages
+
+275+ languages and file formats, in three tiers: dedicated tree-sitter extractors, regex extractors, and signature-level parsing
+for the long tail, plus Jupyter and Databricks notebooks. Compiler-grade resolution comes from 20 language-server integrations
+covering Go, TypeScript / JavaScript, Python, Rust, C / C++ / Objective-C, Java, Kotlin, C#, Ruby, PHP, Lua, Swift, Haskell,
+Elixir, OCaml, Zig and MQL, and from imported SCIP indexes ([languages](docs/languages.md), [LSP](docs/lsp.md)).
+
+## Local, private, verifiable
+
+- **Runs on your machine.** No network calls and no model downloads by default. The optional LLM features work with 14 providers,
+  local llama.cpp and Ollama included ([LLM](docs/llm.md)).
+- **Telemetry is off by default.** If you opt in, it sends anonymous tool and command counts only, and honours `DO_NOT_TRACK`
+  ([telemetry](docs/telemetry.md)).
+- **Verifiable releases.** Sigstore-signed binaries with SLSA level 3 provenance ([verify a release](docs/installation.md#verifying-releases-supply-chain-security)).
+- **Apache-2.0**, for individuals and companies alike.
 
 ## Documentation
 
 | Topic | Reference |
 | --- | --- |
-| First-time walkthrough | [onboarding.md](docs/onboarding.md) |
-| Installation & supply-chain verification | [installation.md](docs/installation.md) |
-| Full feature catalog | [features.md](docs/features.md) |
-| Configuration (`.gortex.yaml` reference) | [configuration.md](docs/configuration.md) |
-| CLI reference | [cli.md](docs/cli.md) |
-| MCP tools, resources, prompts | [mcp.md](docs/mcp.md) |
-| Multi-repo workspaces | [multi-repo.md](docs/multi-repo.md) |
-| Git worktrees (setup, verification, recovery) | [worktrees.md](docs/worktrees.md) |
-| HTTP server + Web UI + MCP 2026 transport | [server.md](docs/server.md) |
-| Cross-repo API contracts | [contracts.md](docs/contracts.md) |
+| First 15 minutes | [onboarding.md](docs/onboarding.md) |
+| Installation and release verification | [installation.md](docs/installation.md) |
+| Every feature | [features.md](docs/features.md) |
+| CLI | [cli.md](docs/cli.md) |
+| MCP tools, resources, prompts, presets | [mcp.md](docs/mcp.md) |
+| Agent integrations | [agents.md](docs/agents.md) |
+| Multi-repo workspaces and contracts | [multi-repo.md](docs/multi-repo.md), [contracts.md](docs/contracts.md) |
+| Worktrees | [worktrees.md](docs/worktrees.md) |
+| Configuration (`.gortex.yaml`) | [configuration.md](docs/configuration.md) |
+| HTTP server and web UI | [server.md](docs/server.md) |
+| Languages and LSP | [languages.md](docs/languages.md), [lsp.md](docs/lsp.md) |
 | Semantic search | [semantic-search.md](docs/semantic-search.md) |
-| Optional LLM features | [llm.md](docs/llm.md) |
-| LSP integration | [lsp.md](docs/lsp.md) |
-| Per-community skills & agent usage | [skills.md](docs/skills.md) |
-| AI agent adapters (20) | [agents.md](docs/agents.md) |
-| Supported languages (275+) | [languages.md](docs/languages.md) |
-| Token savings | [savings.md](docs/savings.md) |
-| GCX1 wire format | [wire-format.md](docs/wire-format.md) |
-| Architecture & graph schema | [architecture.md](docs/architecture.md) |
-| Evaluation methodology | [04-evaluation/](docs/04-evaluation/) |
-| Telemetry & privacy | [telemetry.md](docs/telemetry.md) |
-| Versioning policy | [versioning.md](docs/versioning.md) |
+| Token savings dashboard | [savings.md](docs/savings.md) |
+| Architecture and graph schema | [architecture.md](docs/architecture.md) |
+| Benchmarks and evaluation method | [BENCHMARK.md](BENCHMARK.md), [04-evaluation](docs/04-evaluation/) |
 
-## Building from source
+## Community
+
+136 contributors and 133 releases since April 2026. Questions, ideas and design discussions happen on
+[Discord](https://discord.gg/39MFHu3J5d); see [CONTRIBUTING.md](CONTRIBUTING.md) to add a language, a contract type or a feature.
+
+## Build from source
 
 ```bash
-make build          # binary with version stamping
-make test           # go test -race; PKGS=./internal/<pkg>/... narrows it
-make lint           # golangci-lint
+make build   # requires Go 1.26+ and CGO (tree-sitter)
+make test
+make lint
 ```
-
-Requires Go 1.26+ and CGO (for tree-sitter C bindings).
 
 ## License
 
 Apache License 2.0. See [LICENSE.md](LICENSE.md). Copyright 2024-2026 Andrey Kumanyaev <me@zzet.org>.
 
-## Contributing
+> **Gortex has no cryptocurrency token or coin.** Any claim of an official Gortex token, sale or airdrop is false. Check
+> announcements against this repository.
 
-See [CONTRIBUTING.md](CONTRIBUTING.md) for guidelines on adding features, language extractors, and submitting PRs.
-
-New contributors are very welcome — join us on [Discord](https://discord.gg/39MFHu3J5d) and introduce yourself. It's the easiest place to ask questions, check whether someone is already working on something, and get feedback on a design before you write the code.

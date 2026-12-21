@@ -203,10 +203,13 @@ func viewCheckoutID(view *requestView) string {
 }
 
 func viewRepoPrefix(view *requestView) string {
-	if view != nil && view.sourceScope != "" {
+	if view == nil {
+		return ""
+	}
+	if view.sourceRepoPrefix != "" {
 		return view.sourceRepoPrefix
 	}
-	if view == nil || view.materialized == nil {
+	if view.materialized == nil {
 		return ""
 	}
 	return view.materialized.ID.RepoPrefix

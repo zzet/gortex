@@ -31,6 +31,7 @@ func (s *Server) registerWalkGraphTool() {
 			mcp.WithString("ref", mcp.Description("Filter results to repositories with a specific reference tag")),
 			mcp.WithString("workspace", mcp.Description("Workspace override. In workspace-bound sessions this must match the active workspace.")),
 			mcp.WithString("scope", mcp.Description("Saved scope name. Ignored for git diff scopes; explicit repo/project/ref filters take precedence.")),
+			withCompactParam(),
 		),
 		s.handleWalkGraph,
 	)
@@ -40,7 +41,7 @@ func (s *Server) registerWalkGraphTool() {
 // returns the resulting subgraph. The response carries budget_hit and
 // stopped_at_depth so the caller knows whether the walk was truncated.
 func (s *Server) handleWalkGraph(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-	id, err := req.RequireString("id")
+	id, err := s.symbolIDArg(ctx, req)
 	if err != nil {
 		return mcp.NewToolResultError("id is required"), nil
 	}

@@ -1,3 +1,5 @@
+//go:build !gortex_indexer_sharded || gortex_indexer_shard2
+
 package indexer
 
 import (
@@ -11,26 +13,7 @@ import (
 
 	"github.com/zzet/gortex/internal/config"
 	"github.com/zzet/gortex/internal/graph"
-	"github.com/zzet/gortex/internal/parser"
-	"github.com/zzet/gortex/internal/parser/languages"
 )
-
-// newAssetTestIndexer registers the code + asset extractors the
-// content-admission gate keys off, so a temp repo of documents / data
-// files exercises the real walk-time gate.
-// newAssetTestRegistry registers the code + asset extractors the content
-// admission gates classify against.
-func newAssetTestRegistry() *parser.Registry {
-	reg := parser.NewRegistry()
-	reg.Register(languages.NewGoExtractor())
-	reg.Register(languages.NewTextExtractor())
-	reg.Register(languages.NewPDFExtractor())
-	reg.Register(languages.NewPptxExtractor())
-	reg.Register(languages.NewXlsxExtractor())
-	reg.Register(languages.NewDataAssetExtractor())
-	reg.Register(languages.NewImageAssetExtractor())
-	return reg
-}
 
 func newAssetTestIndexer(g graph.Store) *Indexer {
 	cfg := config.Default().Index
@@ -258,16 +241,6 @@ func TestIndex_SkipUntrackedAssets(t *testing.T) {
 	un := g2.GetNode("untracked.txt")
 	require.NotNil(t, un)
 	require.Nil(t, un.Meta["skip_reason"], "with the flag off, an untracked document is admitted")
-}
-
-// bucketByKey finds an intake bucket by its extension key.
-func bucketByKey(buckets []IntakeBucket, key string) (IntakeBucket, bool) {
-	for _, b := range buckets {
-		if b.Key == key {
-			return b, true
-		}
-	}
-	return IntakeBucket{}, false
 }
 
 // TestDryRunIntake_ReflectsContentGate verifies the dry-run manifest reports

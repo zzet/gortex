@@ -116,6 +116,82 @@ func TestEditProbeLosslessCellKeepsBurstAboveDefaultRawCap(t *testing.T) {
 	}
 }
 
+func TestEditProbeRawCapRaisedLimits(t *testing.T) {
+	const rowLimit = 16 << 20
+	padding := strings.Repeat("x", rowLimit)
+	for _, tc := range []struct {
+		name     string
+		limitMiB int
+		fullRows int
+		rejected int
+	}{
+		// Two valid rows fill the edit cap, leaving no room for a small row.
+		{"per_edit", 32, 2, 128},
+		// The second row exceeds only the row limit, by one byte.
+		{"per_row", 64, 1, rowLimit + 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			o, err := parseRun([]string{
+				"--binary", "/binary", "--manifest", "/manifest", "--scratch", "/scratch",
+				"--scenario", "edit-and-probe", "--agents", "0", "--edit-agents", "1", "--worktrees", "0",
+				"--edit-gate-modes", "--edit-probe-raw-limit-mib", fmt.Sprint(tc.limitMiB),
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			run, phase := prepareRawLimitCell(t, o)
+			s := run.states[0]
+			s.mu.Lock()
+			s.record.Outcome = "complete"
+			s.mu.Unlock()
+
+			// Plain capture keeps the JSON envelope and a trailing newline.
+			emit := func(id, size int) error {
+				row := map[string]any{"event": "rpc", "wire_id": int64(id), "payload": ""}
+				empty, err := json.Marshal(row)
+				if err != nil {
+					t.Fatal(err)
+				}
+				row["payload"] = padding[:size-len(empty)-1]
+				return s.emit(row)
+			}
+			for i := range tc.fullRows {
+				if err := emit(i+1, rowLimit); err != nil {
+					t.Fatalf("valid row %d refused: %v", i+1, err)
+				}
+			}
+			emitErr := emit(tc.fullRows+1, tc.rejected)
+			finishErr := run.finish()
+			record := phase.EditProbe.Records[0]
+			incomplete := phase.EditProbe.Summary.Outcomes["harness_evidence_incomplete"]
+			overflowed := fmt.Sprintf("edit %d: harness_evidence_incomplete", record.Ordinal)
+			if !errors.Is(emitErr, errEditProbeEvidenceIncomplete) || finishErr == nil || !strings.Contains(finishErr.Error(), overflowed) ||
+				record.Outcome != "harness_evidence_incomplete" || incomplete != 1 {
+				t.Fatalf("overflow not disclosed: emit=%v finish=%v outcome=%s summary=%d", emitErr, finishErr, record.Outcome, incomplete)
+			}
+			limit, accepted := tc.limitMiB<<20, tc.fullRows*rowLimit
+			reported := strings.Join(record.Errors, "; ")
+			for _, field := range []string{
+				fmt.Sprintf(" limit_bytes=%d ", limit),
+				fmt.Sprintf(" row_limit_bytes=%d ", rowLimit),
+				fmt.Sprintf(" accepted_bytes=%d ", accepted),
+				fmt.Sprintf(" attempted_encoded_bytes=%d ", tc.rejected),
+			} {
+				if !strings.Contains(reported, field) {
+					t.Errorf("overflow missing %q: %s", field, reported)
+				}
+			}
+			spool, err := os.Stat(record.Evidence)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if record.EvidenceLimit != limit || record.EvidenceBytes != accepted || spool.Size() != int64(accepted) {
+				t.Fatalf("limit=%d bytes=%d spool=%d, want limit=%d bytes=%d", record.EvidenceLimit, record.EvidenceBytes, spool.Size(), limit, accepted)
+			}
+		})
+	}
+}
+
 // The cell is prepared by the production runtime from its parsed options.
 func prepareRawLimitCell(t *testing.T, o runOptions) (*editProbeRuntime, *Phase) {
 	t.Helper()

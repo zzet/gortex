@@ -1,3 +1,5 @@
+//go:build !gortex_mcp_sharded || gortex_mcp_shard2
+
 package mcp
 
 import (
@@ -11,7 +13,6 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
 	"weak"
@@ -156,24 +157,6 @@ func TestMovePhysicalStatusRevalidatesAfterUnlockedRendering(t *testing.T) {
 			require.Nil(t, child, "an earlier valid scalar snapshot cannot survive lost membership or ownership")
 		})
 	}
-}
-
-type movePhysicalStatusExtractor struct {
-	parser.Extractor
-	active  atomic.Bool
-	entered chan struct{}
-	release chan struct{}
-}
-
-func (e *movePhysicalStatusExtractor) Extract(path string, raw []byte) (*parser.ExtractionResult, error) {
-	if e.active.Load() {
-		select {
-		case e.entered <- struct{}{}:
-		default:
-		}
-		<-e.release
-	}
-	return e.Extractor.Extract(path, raw)
 }
 
 func TestMovePhysicalStatusTracksRealQueuedPointPublicationWithoutReparse(t *testing.T) {

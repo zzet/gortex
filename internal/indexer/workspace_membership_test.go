@@ -1,8 +1,8 @@
+//go:build !gortex_indexer_sharded || gortex_indexer_shard2
+
 package indexer
 
 import (
-	"os"
-	"path/filepath"
 	"sort"
 	"testing"
 
@@ -14,16 +14,6 @@ import (
 	"github.com/zzet/gortex/internal/modules"
 	"github.com/zzet/gortex/internal/parser"
 )
-
-// writeWorkspaceFile materialises a manifest under dir at a
-// repo-relative slash path, creating intermediate directories — the
-// shared writeFile helper expects an already-existing parent dir.
-func writeWorkspaceFile(t *testing.T, dir, rel, content string) {
-	t.Helper()
-	abs := filepath.Join(dir, filepath.FromSlash(rel))
-	require.NoError(t, os.MkdirAll(filepath.Dir(abs), 0o755))
-	writeFile(t, abs, content)
-}
 
 // workspaceMemberTargets indexes dir and returns the sorted To
 // endpoints of every EdgePackageWorkspaceMember edge in the graph.

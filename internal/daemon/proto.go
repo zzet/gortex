@@ -327,6 +327,11 @@ type ProbeResponse struct {
 	// deciding whether to trust a graph answer wants Ready.
 	Ready    bool `json:"ready"`
 	Enriched bool `json:"enriched"`
+	// RelationsPending reports that cross-repository relationship publication
+	// is still in flight (either startup warmup resolution or a background
+	// failed-repository recovery awaiting ResolveRecoveredRepo). Current-file
+	// reads remain served, while relationship reads are not yet exact.
+	RelationsPending bool `json:"relations_pending,omitempty"`
 	// WarmupIncomplete reports a warmup whose startup resolve failed: Ready,
 	// but references may be incomplete until a retry of the failed catch-up
 	// succeeds (Enriched then follows). WarmupIncompleteReason is the short
@@ -360,10 +365,18 @@ type ProbeRepo struct {
 	// project) and from a daemon that predates the field.
 	State string `json:"state,omitempty"`
 	// StateReason explains a failed or missing repo.
-	StateReason string `json:"state_reason,omitempty"`
-	ErrorCode   string `json:"error_code,omitempty"`
-	OwnerPath   string `json:"owner_path,omitempty"`
-	OwnerState  string `json:"owner_state,omitempty"`
+	StateReason  string `json:"state_reason,omitempty"`
+	RetryStopped bool   `json:"retry_stopped,omitempty"`
+	ErrorCode    string `json:"error_code,omitempty"`
+	OwnerPath    string `json:"owner_path,omitempty"`
+	OwnerState   string `json:"owner_state,omitempty"`
+	// RestampState reports an outstanding workspace/project re-stamp for this
+	// repository: "restamping" while a background re-stamp/re-index is running
+	// or queued for retry, "failed" when re-stamping failed without recovery,
+	// or empty when the repository's workspace/project stamps are current.
+	// Carried on ProbeRepo so `gortex repos` can read it via the cheap
+	// ControlProbe path without blocking behind an active re-index.
+	RestampState string `json:"restamp_state,omitempty"`
 }
 
 // Per-repo states a probe or coverage reply reports.
@@ -400,7 +413,11 @@ type StatusResponse struct {
 	IndexDegraded    bool   `json:"index_degraded,omitempty"`
 	FailedFiles      int    `json:"failed_files,omitempty"`
 	UnreadableFiles  int    `json:"unreadable_files,omitempty"`
-	Sessions         int    `json:"sessions"`
+	// WatcherFallbackRepos is the count of tracked repositories currently
+	// running on the adaptive poller fallback instead of a live native file
+	// watcher. Zero (omitted) when every attached watcher is live.
+	WatcherFallbackRepos int `json:"watcher_fallback_repos,omitempty"`
+	Sessions             int `json:"sessions"`
 	// MemoryBytes is runtime.MemStats.Alloc — live allocated heap.
 	// Retained for backwards compatibility with older clients; new
 	// clients should read from Runtime.
@@ -425,6 +442,9 @@ type StatusResponse struct {
 	// rendering an unasked zero as a real one is the same class of mistake as
 	// reading a timed-out status as "nothing is tracked".
 	CountsUnknown bool `json:"counts_unknown,omitempty"`
+	// Health is the daemon's health as /v1/health and /healthz report it:
+	// ok or degraded, with the reasons. Nil from a daemon that predates it.
+	Health *HealthSnapshot `json:"health,omitempty"`
 	// AggregateBusy marks a response whose configured servers, LSP router,
 	// enrichment progress and tool surface did not come from this pass: the
 	// controller mutex was held by a long-running track / reload / enrichment
@@ -1254,8 +1274,9 @@ type FileCoverageResult struct {
 	// tool: the agent would have no read path at all. Repo names it.
 	// RepoStateIdentityPending instead reports unresolved configured identities
 	// without asserting ownership of Path; Repo is empty and no graph is read.
-	RepoState string `json:"repo_state,omitempty"`
-	Repo      string `json:"repo,omitempty"`
+	RepoState    string `json:"repo_state,omitempty"`
+	Repo         string `json:"repo,omitempty"`
+	RetryStopped bool   `json:"retry_stopped,omitempty"`
 	// MutationState is read_only while the current checkout's exact route has
 	// refused a stale source mutation, ready when the current active route is
 	// positively known without such a mark, and empty for unknown/older
@@ -1291,9 +1312,10 @@ type DirCoverageResult struct {
 	// Indexable reports that the walk found a file it would claim. Without
 	// HasSource that is mid-walk, not excluded — never "no source here".
 	Indexable bool `json:"indexable,omitempty"`
-	// RepoState and Repo mean what they mean on FileCoverageResult.
-	RepoState string `json:"repo_state,omitempty"`
-	Repo      string `json:"repo,omitempty"`
+	// RepoState, Repo, and RetryStopped mean what they mean on FileCoverageResult.
+	RepoState    string `json:"repo_state,omitempty"`
+	Repo         string `json:"repo,omitempty"`
+	RetryStopped bool   `json:"retry_stopped,omitempty"`
 }
 
 // EnrichChurnParams is the payload for ControlEnrichChurn.
@@ -1480,6 +1502,13 @@ type TrackedRepoStatus struct {
 	// the daemon has not finished warmup, so its index is not loaded yet.
 	// Unloaded remains true so older clients keep their existing behaviour.
 	Loading bool `json:"loading,omitempty"`
+	// LoadState is RepoStateFailed or RepoStateMissing when the repo's load
+	// ended without registering it, with LoadReason saying why. Unless
+	// RetryStopped is true, the daemon retries such a load in the background.
+	// Empty otherwise.
+	LoadState    string `json:"load_state,omitempty"`
+	LoadReason   string `json:"load_reason,omitempty"`
+	RetryStopped bool   `json:"retry_stopped,omitempty"`
 	// Rebuilding is true while warmup runs a whole-repo re-track of a loading
 	// repo; the Rebuild fields are that rebuild's own progress. Loading stays
 	// true so older clients keep their existing behaviour.
@@ -1491,11 +1520,33 @@ type TrackedRepoStatus struct {
 	ErrorCode         string `json:"error_code,omitempty"`
 	OwnerPath         string `json:"owner_path,omitempty"`
 	OwnerState        string `json:"owner_state,omitempty"`
+	// State is RepoStateFailed for an unloaded repository whose load ended
+	// without registering it, with StateReason saying why. Empty otherwise.
+	State       string `json:"state,omitempty"`
+	StateReason string `json:"state_reason,omitempty"`
 	// File indexing health includes unresolved failures and ledger read errors.
 	IndexHealthError string `json:"index_health_error,omitempty"`
 	FailedFiles      int    `json:"failed_files,omitempty"`
 	UnreadableFiles  int    `json:"unreadable_files,omitempty"`
 	IndexDegraded    bool   `json:"index_degraded,omitempty"`
+	// File watcher liveness for this repository. WatchMode is "live", "poller",
+	// "poller_permanent", or "failed" when a watcher is attached.
+	// WatcherFallback is true while the adaptive poller is covering for a
+	// temporarily unavailable native watcher and clears once background retry
+	// promotes the repository back to live watching. Permanent slow-mount
+	// pollers ("poller_permanent") leave WatcherFallback false.
+	WatchMode                string `json:"watch_mode,omitempty"`
+	WatcherFallback          bool   `json:"watcher_fallback,omitempty"`
+	WatcherFallbackReason    string `json:"watcher_fallback_reason,omitempty"`
+	WatcherFallbackSinceUnix int64  `json:"watcher_fallback_since_unix,omitempty"`
+	WatcherRetryCount        int    `json:"watcher_retry_count,omitempty"`
+	WatcherNextRetryUnix     int64  `json:"watcher_next_retry_unix,omitempty"`
+	// RestampState reports an outstanding workspace/project re-stamp for this
+	// repository: "restamping" while a background re-stamp/re-index is running
+	// or queued for retry, "failed" when re-stamping failed without recovery,
+	// or empty when the repository's workspace/project stamps are current.
+	// Read by `gortex repos` to annotate the FRESHNESS column.
+	RestampState string `json:"restamp_state,omitempty"`
 }
 
 // WorkspaceSummary aggregates per-workspace stats so `gortex daemon
