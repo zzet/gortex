@@ -1869,3 +1869,23 @@ func TestReadFileHCLMultilineCredentialOutsideBlockComment(t *testing.T) {
 	require.NotContains(t, window["content"], marker)
 	require.Contains(t, window["content"], "fixture-after")
 }
+
+func TestReadFileHCLHeredocTerminatorsAndReferences(t *testing.T) {
+	srv, dir := setupTestServer(t)
+	const marker = "inert fixture value B71"
+	const raw = "note = \"${replace(\"/*\", \"x\", \"y\")}\"\r\n" +
+		"api_token = <<REF\r\n  ${var.token}\r\n  REF\r\napi_token = <<VALUE\r\n" +
+		marker + "\r\n    VALUE\r\nregion_after = \"fixture-after\"\r\n"
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "fixture.tf"), []byte(raw), 0o600))
+	full := extractTextResult(t, callTool(t, srv, "read_file", map[string]any{"path": "fixture.tf"}))
+	require.NotContains(t, full["content"], marker)
+	require.Contains(t, full["content"], "${var.token}")
+	require.Contains(t, full["content"], "fixture-after")
+
+	window := extractTextResult(t, callTool(t, srv, "read_file", map[string]any{
+		"path": "fixture.tf", "offset": 6, "limit": 3,
+	}))
+	require.Equal(t, true, window["secrets_redacted"])
+	require.NotContains(t, window["content"], marker)
+	require.Contains(t, window["content"], "fixture-after")
+}

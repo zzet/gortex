@@ -74,3 +74,34 @@ region_after = "fixture-after"
 		t.Errorf("got %d redactions and %q, want one and %q", hits, got, want)
 	}
 }
+
+func TestConfigLeafHCLHeredocTerminatorsAndReferences(t *testing.T) {
+	const input = `note = "${format("%s", "${replace("/*", "x", "y")}")}"
+api_token = <<REF
+  ${var.token}
+  REF
+api_token = <<VALUE
+inert fixture value B71
+    VALUE
+region_after = "fixture-after"
+`
+	const want = `note = "${format("%s", "${replace("/*", "x", "y")}")}"
+api_token = <<REF
+  ${var.token}
+  REF
+api_token = <<VALUE
+` + Placeholder + `
+    VALUE
+region_after = "fixture-after"
+`
+	inputCRLF := strings.ReplaceAll(input, "\n", "\r\n")
+	wantCRLF := strings.ReplaceAll(want, "\n", "\r\n")
+	if got, hits := redactHCLHeredocs(inputCRLF); got != wantCRLF || hits != 1 {
+		t.Errorf("got %d redactions and %q, want one and %q", hits, got, wantCRLF)
+	}
+	full, _ := ConfigLeaf("fixture.tf", inputCRLF)
+	if !strings.Contains(full, "${var.token}") || !strings.Contains(full, "fixture-after") ||
+		strings.Contains(full, "inert fixture value B71") {
+		t.Errorf("unexpected config redaction: %q", full)
+	}
+}

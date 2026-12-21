@@ -52,9 +52,10 @@ func MayContainMultilineConfig(path string, body []byte) bool {
 }
 
 var (
-	tomlAssignment = regexp.MustCompile(`([A-Za-z0-9_.-]+|"[^"\n]+"|'[^'\n]+')[ \t]*=[ \t]*$`)
-	envAssignment  = regexp.MustCompile(`^[ \t]*(?:export[ \t]+)?([A-Za-z0-9_.-]+)[ \t]*=[ \t]*$`)
-	hclHeredoc     = regexp.MustCompile(`(?:^|[,{])[ \t]*([A-Za-z0-9_.-]+|"[^"\n]+")[ \t]*[=:][ \t]*(?:[A-Za-z0-9_]+\([ \t]*)*<<(-?)([A-Za-z_][A-Za-z0-9_-]*)[ \t\r]*$`)
+	tomlAssignment        = regexp.MustCompile(`([A-Za-z0-9_.-]+|"[^"\n]+"|'[^'\n]+')[ \t]*=[ \t]*$`)
+	envAssignment         = regexp.MustCompile(`^[ \t]*(?:export[ \t]+)?([A-Za-z0-9_.-]+)[ \t]*=[ \t]*$`)
+	hclHeredoc            = regexp.MustCompile(`(?:^|[,{])[ \t]*([A-Za-z0-9_.-]+|"[^"\n]+")[ \t]*[=:][ \t]*(?:[A-Za-z0-9_]+\([ \t]*)*<<-?([A-Za-z_][A-Za-z0-9_-]*)[ \t\r]*$`)
+	hclTraversalReference = regexp.MustCompile(`^\$\{[ \t]*[A-Za-z_][A-Za-z0-9_-]*(?:\.[A-Za-z_][A-Za-z0-9_-]*)+[ \t]*\}$`)
 )
 
 func redactQuotedConfig(body string, dotenv bool) (string, int) {
@@ -163,16 +164,14 @@ func redactHCLHeredocs(body string) (string, int) {
 		}
 		start, end := i+1, i+1
 		for end < len(lines) {
-			line := strings.TrimRight(lines[end], " \t\r")
-			if match[2] == "-" {
-				line = strings.TrimLeft(line, " \t")
-			}
-			if line == match[3] {
+			// HCL accepts indentation on both forms of the terminator.
+			line := strings.Trim(lines[end], " \t\r")
+			if line == match[2] {
 				break
 			}
 			end++
 		}
-		if KeyIsCredential(strings.Trim(match[1], "\"")) && end > start {
+		if KeyIsCredential(strings.Trim(match[1], "\"")) && end > start && !onlyHCLReferences(lines[start:end]) {
 			for j := start; j < end; j++ {
 				if strings.HasSuffix(lines[j], "\r") {
 					lines[j] = "\r"
@@ -212,7 +211,7 @@ func hclLineCode(line string, inBlock *bool) string {
 		}
 		switch {
 		case line[i] == '"':
-			_, i = configQuoteEnd(line, i+1, `"`, false)
+			i = hclQuotedEnd(line, i+1)
 		case strings.HasPrefix(line[i:], "/*"):
 			code.WriteString(line[start:i])
 			code.WriteByte(' ')
@@ -229,4 +228,59 @@ func hclLineCode(line string, inBlock *bool) string {
 		code.WriteString(line[start:])
 	}
 	return code.String()
+}
+
+// Preserve a value that only names existing configuration values. Any literal
+// text or an expression more complex than traversal needs redaction.
+func onlyHCLReferences(lines []string) bool {
+	found := false
+	for _, line := range lines {
+		if text := strings.TrimSpace(line); text != "" {
+			if !hclTraversalReference.MatchString(text) {
+				return false
+			}
+			found = true
+		}
+	}
+	return found
+}
+
+// An HCL quoted template can contain an expression with its own quoted
+// templates. Track their brace depths so those quotes do not end the
+// outer string and expose literal comment markers to the comment scanner.
+func hclQuotedEnd(line string, start int) int {
+	stack := []int{0} // Zero is quoted text, positive values are expression depth.
+	for i := start; i < len(line); i++ {
+		top := len(stack) - 1
+		if stack[top] == 0 {
+			switch {
+			case line[i] == '\\':
+				i++
+			case line[i] == '"':
+				stack = stack[:top]
+				if len(stack) == 0 {
+					return i + 1
+				}
+			case i+2 < len(line) && (line[i] == '$' || line[i] == '%') &&
+				line[i+1] == line[i] && line[i+2] == '{':
+				i += 2
+			case i+1 < len(line) && (line[i] == '$' || line[i] == '%') && line[i+1] == '{':
+				stack = append(stack, 1)
+				i++
+			}
+			continue
+		}
+		switch line[i] {
+		case '"':
+			stack = append(stack, 0)
+		case '{':
+			stack[top]++
+		case '}':
+			stack[top]--
+			if stack[top] == 0 {
+				stack = stack[:top]
+			}
+		}
+	}
+	return len(line)
 }
