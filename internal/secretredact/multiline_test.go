@@ -173,3 +173,23 @@ region_after = "fixture-after"
 		}
 	}
 }
+
+func TestConfigLeafDotenvKeepsVerifiedBenignMultilineValue(t *testing.T) {
+	const input = "NOTES=\"ordinary text\nAPI_TOKEN='${FIXTURE_REF}\nbenign literal text'\nend\"\n" +
+		"PORT=fixture-after\n"
+	if got, hits := redactDotenvQuotes(input, false); got != input || hits != 0 {
+		t.Errorf("quoted benign value changed: %q", got)
+	}
+}
+
+func TestConfigLeafDotenvQuotedEscapeVariants(t *testing.T) {
+	const doubleValue = "API_TOKEN=\"first\\\"literal\ninert fixture value B71\"\n"
+	const backtickValue = "DB_PASSWORD=`first\\`literal\ninert fixture value B72`\n"
+	const singleValue = "APP_SECRET='inert fixture value B73\\'\n"
+	const input = doubleValue + backtickValue + singleValue + "PORT=fixture-after\n"
+	got, hits := ConfigLeaf("fixture.env", input)
+	if hits == 0 || strings.Contains(got, "inert fixture") || !strings.Contains(got, "PORT=fixture-after") ||
+		strings.Count(got, "\n") != strings.Count(input, "\n") {
+		t.Errorf("incorrect quoted escape handling: %q", got)
+	}
+}

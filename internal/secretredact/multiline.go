@@ -185,7 +185,8 @@ func redactDotenvQuotes(body string, shell bool) (string, int) {
 		credential := KeyIsCredential(lines[i][match[2]:match[3]])
 		close, ambiguous := dotenvLineClose(lines[i][open+1:], quote, shell)
 		if close >= 0 {
-			if credential && ambiguous {
+			literalBackslash := quote == '\'' && strings.Contains(lines[i][open+1:open+1+close], "\\")
+			if credential && (ambiguous || literalBackslash) {
 				holdDotenvValue(lines, i, open+1, i, open+1+close)
 				hits++
 			}
@@ -194,7 +195,7 @@ func redactDotenvQuotes(body string, shell bool) (string, int) {
 		end := nextClose[i][col]
 		// Once another assignment opens a quoted value, its continuations
 		// cannot establish the previous assignment's closing delimiter.
-		if end >= 0 && nextQuoted[i] < end {
+		if credential && end >= 0 && nextQuoted[i] < end {
 			end = -1
 		}
 		if end >= 0 {
