@@ -314,6 +314,23 @@ func goSourceName(name string) bool {
 		!strings.HasPrefix(name, "_") && !strings.HasPrefix(name, ".")
 }
 
+// fileReadWorkers bounds the files read concurrently by manifest recording.
+// File reads are I/O-bound; a small pool overlaps cold NTFS opens and reads
+// without flooding the filesystem.
+func fileReadWorkers(files int) int {
+	workers := runtime.GOMAXPROCS(0)
+	if workers > 8 {
+		workers = 8
+	}
+	if workers < 1 {
+		workers = 1
+	}
+	if workers > files {
+		workers = files
+	}
+	return workers
+}
+
 // listGoSources returns the directory's candidate Go file names, sorted.
 func listGoSources(dir string) ([]string, error) {
 	entries, err := os.ReadDir(dir)
@@ -362,22 +379,51 @@ func recordManifest(dir string, listStart time.Time) *tcManifest {
 		m.stale = true
 		return m
 	}
-	for _, name := range names {
-		abs := filepath.Join(dir, name)
-		stamp, ok := statStamp(abs)
-		if !ok {
+	if len(names) == 0 {
+		return m
+	}
+	records := make([]tcFileRecord, len(names))
+	kept := make([]bool, len(names))
+	stale := make([]bool, len(names))
+	var next atomic.Int64
+	var wg sync.WaitGroup
+	workers := fileReadWorkers(len(names))
+	for range workers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for {
+				i := int(next.Add(1) - 1)
+				if i >= len(names) {
+					return
+				}
+				abs := filepath.Join(dir, names[i])
+				stamp, ok := statStamp(abs)
+				if !ok {
+					stale[i] = true
+					continue
+				}
+				if stamp.mtime >= listStart.UnixNano() {
+					stale[i] = true
+				}
+				src, readErr := os.ReadFile(abs)
+				if readErr != nil {
+					stale[i] = true
+					continue
+				}
+				records[i] = tcFileRecord{stamp: stamp, header: headerHash(src), content: sha256.Sum256(src)}
+				kept[i] = true
+			}
+		}()
+	}
+	wg.Wait()
+	for i, name := range names {
+		if stale[i] {
 			m.stale = true
-			continue
 		}
-		if stamp.mtime >= listStart.UnixNano() {
-			m.stale = true
+		if kept[i] {
+			m.files[name] = records[i]
 		}
-		src, readErr := os.ReadFile(abs)
-		if readErr != nil {
-			m.stale = true
-			continue
-		}
-		m.files[name] = tcFileRecord{stamp: stamp, header: headerHash(src), content: sha256.Sum256(src)}
 	}
 	return m
 }
