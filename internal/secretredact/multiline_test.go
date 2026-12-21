@@ -137,3 +137,39 @@ func TestConfigLeafDotenvWithholdsAmbiguousCredentialToEOF(t *testing.T) {
 		t.Errorf("unsafe ambiguous-boundary redaction: %q", got)
 	}
 }
+
+func TestConfigLeafHCLMultilineTemplatePreservesNeighbors(t *testing.T) {
+	const input = `note = "${format(
+  "%s",
+  /* a comment within the expression */
+  "${replace("/*", "x", "y")}"
+)}"
+api_token = <<REF
+  ${var.token}
+  REF
+db_password = <<VALUE
+${var.token} inert fixture value B71
+    VALUE
+region_after = "fixture-after"
+`
+	const want = `note = "${format(
+  "%s",
+  /* a comment within the expression */
+  "${replace("/*", "x", "y")}"
+)}"
+api_token = <<REF
+  ${var.token}
+  REF
+db_password = <<VALUE
+` + Placeholder + `
+    VALUE
+region_after = "fixture-after"
+`
+	for _, newline := range []string{"\n", "\r\n"} {
+		raw := strings.ReplaceAll(input, "\n", newline)
+		expected := strings.ReplaceAll(want, "\n", newline)
+		if got, hits := redactHCLHeredocs(raw); got != expected || hits != 1 {
+			t.Errorf("got %d redactions and %q, want one and %q", hits, got, expected)
+		}
+	}
+}
