@@ -143,6 +143,29 @@ func (s *Server) resolveDetectTarget(ctx context.Context, req mcp.CallToolReques
 // File targets for impact, guards and tests mean all localizable definitions
 // in the selected file, not just changed lines or the file node itself.
 func (s *Server) changeFileSymbols(ctx context.Context, raw any, args map[string]any) (string, *mcp.CallToolResult) {
+	file, ids, refusal := s.fileSymbolIDs(ctx, raw)
+	if refusal != nil {
+		return "", refusal
+	}
+	needsJSON := false
+	for _, id := range ids {
+		needsJSON = needsJSON || strings.Contains(id, ",")
+	}
+	// Commas can be part of a path or a signature, not just separators.
+	if needsJSON {
+		encoded, _ := json.Marshal(ids)
+		args["ids"] = string(encoded)
+	} else {
+		args["ids"] = strings.Join(ids, ",")
+	}
+	delete(args, "path")
+	return file, nil
+}
+
+// fileSymbolIDs resolves a file selector to the localizable definitions indexed
+// in that file, within the session scope. change.impact/guards/tests and
+// read.symbols share this resolution so both list the same symbol inventory.
+func (s *Server) fileSymbolIDs(ctx context.Context, raw any) (string, []string, *mcp.CallToolResult) {
 	file, err := changeFilePath(raw)
 	if err == nil {
 		view := requestViewPathRoot(ctx)
@@ -163,36 +186,26 @@ func (s *Server) changeFileSymbols(ctx context.Context, raw any, args map[string
 		}
 	}
 	if err != nil {
-		return "", NewStructuredErrorResult(StructuredError{
+		return "", nil, NewStructuredErrorResult(StructuredError{
 			ErrorCode: ErrCodeInvalidArgument, Message: err.Error(), Data: map[string]any{"field": "target.file"},
 		})
 	}
 	var ids []string
-	var needsJSON bool
 	if reader := s.readerFor(ctx); reader != nil {
 		for _, node := range reader.GetFileNodes(file) {
 			if node == nil || !exploreLocalizableKind(node.Kind) || !s.nodeInSessionScope(ctx, node) {
 				continue
 			}
 			ids = append(ids, node.ID)
-			needsJSON = needsJSON || strings.Contains(node.ID, ",")
 		}
 	}
 	if len(ids) == 0 {
-		return "", NewStructuredErrorResult(StructuredError{
+		return "", nil, NewStructuredErrorResult(StructuredError{
 			ErrorCode: ErrCodeFileNotIndexed,
 			Message:   fmt.Sprintf("no indexed symbols found for file %q", file),
 			Data:      map[string]any{"file": file},
 		})
 	}
 	sort.Strings(ids)
-	// Commas can be part of a path or a signature, not just separators.
-	if needsJSON {
-		encoded, _ := json.Marshal(ids)
-		args["ids"] = string(encoded)
-	} else {
-		args["ids"] = strings.Join(ids, ",")
-	}
-	delete(args, "path")
-	return file, nil
+	return file, ids, nil
 }
