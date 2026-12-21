@@ -213,6 +213,104 @@ func TestEnrichmentFollowupCloneCrossFilePairs(t *testing.T) {
 	}
 }
 
+// Motion defers semantic work on a sparse manifest build. A subsequent
+// ordinary edit can owe a clone pass before the checkout settles.
+func TestEnrichmentFollowupManifestAfterMotion(t *testing.T) {
+	for _, tc := range []struct{ name, before, after string }{
+		{"semantic_only", cloneFollowupOtherBody, ""},
+		{"create_clone", cloneFollowupOtherBody, kindParityCloneBody},
+		{"remove_clone", kindParityCloneBody, cloneFollowupOtherBody},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("GORTEX_ENRICHMENT_FOLLOWUP", "off")
+			mixed := tc.after != ""
+			tree := cloneFollowupTree(tc.before)
+			tree["package.json"] = `{"name":"before"}`
+			tree["obsolete.go"] = "package main\n\nfunc Obsolete() {}\n"
+			f, c, mgr := semanticChainFixtureProduct(t, tree)
+			c.followup.quiet = -1
+			coordinatorReconcile(t, c)
+			ctx := context.Background()
+			c.noteBuildMotion()
+			applyKindParityEdit(t, f.worktree, kindParityEdit{
+				write: map[string]string{
+					"package.json":        `{"name":"after"}`,
+					"nested/package.json": `{"name":"nested"}`,
+				},
+				drop: []string{"obsolete.go"},
+			})
+			coordinatorReconcile(t, c)
+			manifest := builderGraphPath(builderRepoPrefix, "package.json")
+			debt, _, err := c.PendingDerived(ctx)
+			if err != nil || !containsString(debt[graphview.CapSemantic].Paths, manifest) || len(debt[graphview.CapSimilarity].Paths) != 0 {
+				t.Fatalf("sparse manifest should owe only semantic work: %+v, %v", debt, err)
+			}
+			if mixed {
+				builderWriteFile(t, f.worktree, "prod/clone_b.go", cloneFollowupBSource(tc.after))
+				coordinatorReconcile(t, c)
+				debt, _, err = c.PendingDerived(ctx)
+				if err != nil || !containsString(debt[graphview.CapSemantic].Paths, manifest) ||
+					!containsString(debt[graphview.CapSimilarity].Paths, builderGraphPath(builderRepoPrefix, "prod/clone_b.go")) {
+					t.Fatalf("missing mixed producer debt: %+v, %v", debt, err)
+				}
+			}
+			if outcome := c.runEnrichmentFollowup(ctx); outcome != followupLanded {
+				t.Fatalf("manifest follow-up: %s", outcome)
+			}
+			after, top, err := c.PendingDerived(ctx)
+			if err != nil || len(after) != 0 || c.enrichmentDeferredByMotion() {
+				t.Fatalf("after landing: debt=%+v motion=%t err=%v", after, c.enrichmentDeferredByMotion(), err)
+			}
+			layers, err := c.derivedDebtLayers(ctx, top)
+			if err != nil {
+				t.Fatal(err)
+			}
+			landed := layers[len(layers)-1]
+			for _, path := range []string{manifest, builderGraphPath(builderRepoPrefix, "nested/package.json")} {
+				if !containsString(landed.covered, path) {
+					t.Fatalf("landed generation does not cover %s: %v", path, landed.covered)
+				}
+			}
+			similarity := landed.rows[string(graphview.CapSimilarity)]
+			if mixed {
+				if similarity.State != store_sqlite.ProducerStateComplete {
+					t.Fatalf("composed clone pass not complete: %+v", similarity)
+				}
+			} else if similarity.State != store_sqlite.ProducerStateIncomplete || similarity.Reason == graphview.ReasonDeferredToFollowup {
+				t.Fatalf("semantic replay changed sparse similarity into completion or debt: %+v", similarity)
+			}
+			view := chainMaterialize(t, f)
+			defer view.Close()
+			if view.Reader.GetNode(builderGraphPath(builderRepoPrefix, "obsolete.go")+"::Obsolete") != nil {
+				t.Fatal("follow-up restored a deleted file")
+			}
+			if got := view.Completeness.State(graphview.CapSemantic); got != graphview.StateComplete {
+				t.Fatalf("semantic state after follow-up: %s", got)
+			}
+			if mixed {
+				clean := builderOpenStore(t, "manifest-clone-clean")
+				builderIndexSemantic(mgr)(t, clean, f.worktree)
+				if got, want := cloneFollowupAllRelations(view.Reader), cloneFollowupAllRelations(clean); !reflect.DeepEqual(got, want) {
+					t.Errorf("clone relations after manifest: composed=%v clean=%v", got, want)
+				}
+				for _, endpoint := range []string{"prod/producers.go::CloneA", "prod/clone_b.go::CloneB"} {
+					id := builderGraphPath(builderRepoPrefix, endpoint)
+					got, want := view.Reader.GetNode(id), clean.GetNode(id)
+					if got == nil || want == nil || got.Meta[cloneSigMetaKey] != want.Meta[cloneSigMetaKey] {
+						t.Errorf("clone signature %s: composed=%v clean=%v", id, got, want)
+					}
+				}
+			}
+			for range 2 {
+				coordinatorReconcile(t, c)
+				if outcome := c.runEnrichmentFollowup(ctx); outcome != followupNotNeeded || f.route().DirtyGenerationID != top {
+					t.Fatalf("settled checkout retried manifest work: %s, route=%+v", outcome, f.route())
+				}
+			}
+		})
+	}
+}
+
 // A comment-only edit re-derives an unchanged partner into the first dirty
 // generation. Its compact sidecar must retain the exact token count so a
 // later follow-up can use it without guessing from unique shingles.
@@ -406,7 +504,7 @@ func TestCloneFollowupProjectionDetachedPartner(t *testing.T) {
 }
 
 func TestCloneFollowupRequiresNamedRepo(t *testing.T) {
-	if _, err := prepareCloneFollowup(context.Background(), nil, nil, nil, "", 0.82); err == nil ||
+	if _, err := prepareCloneFollowup(context.Background(), nil, nil, nil, nil, "", 0.82); err == nil ||
 		!strings.Contains(err.Error(), "non-empty repository prefix") {
 		t.Fatalf("empty-prefix clone follow-up = %v, want a fail-closed error", err)
 	}

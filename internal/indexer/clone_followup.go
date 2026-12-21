@@ -4,11 +4,16 @@ import (
 	"context"
 	"fmt"
 	"reflect"
+	"slices"
 	"sort"
 	"strings"
+	"time"
+
+	"go.uber.org/zap"
 
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
+	"github.com/zzet/gortex/internal/graphview"
 )
 
 // A follow-up is the one place a working-tree delta may pay the full clone
@@ -17,8 +22,9 @@ import (
 // body must come from the generation that owns that node, never from a stale
 // ancestor with the same ID.
 type cloneFollowupProjection struct {
-	repo string
-	rows []cloneFollowupSignature
+	repo  string
+	rows  []cloneFollowupSignature
+	stale []*graph.Edge // obsolete sparse-pass rows in the private generation
 }
 
 type cloneFollowupSignature struct {
@@ -60,7 +66,7 @@ func cloneFollowupEdges(r graph.Reader, visible map[string]*graph.Node) map[clon
 	return out
 }
 
-func cloneFollowupEdgeDiff(dw *graph.DeltaWriter, scratch *graph.Graph, visible map[string]*graph.Node) {
+func cloneFollowupEdgeDiff(dw *graph.DeltaWriter, scratch *graph.Graph, visible map[string]*graph.Node) []*graph.Edge {
 	prior := cloneFollowupEdges(dw.View(), visible)
 	fresh := cloneFollowupEdges(scratch, visible)
 	var remove, add []*graph.Edge
@@ -98,6 +104,126 @@ func cloneFollowupEdgeDiff(dw *graph.DeltaWriter, scratch *graph.Graph, visible 
 	if len(add) > 0 {
 		dw.AddBatch(nil, add)
 	}
+	return remove
+}
+
+func (b *SparseGenerationBuilder) needsCloneFollowup(req BuildRequest, report *BuildReport) bool {
+	return req.followup && (len(req.RecomputeDerivedPaths) > 0 || len(report.ChangedBodyFiles) > 0) &&
+		b.Config.Coverage.IsEnabled("clones")
+}
+
+// A manifest still needs the sparse builder's whole-index derivation. Compose
+// its private, enriched output over the pinned parent before running the same
+// detector as an edit delta. The delta here changes only clone adjacency;
+// the sparse generation already owns its files and their sidecars.
+func (b *SparseGenerationBuilder) projectSparseClones(ctx context.Context, req BuildRequest, handle *store_sqlite.Store, withdrawn map[string]struct{}, report *BuildReport) error {
+	layer, err := graphview.NewGenerationLayerContext(ctx, handle)
+	if err != nil {
+		return err
+	}
+	dw := graph.NewDeltaWriter(graph.NewOverlaidViewWithLayer(req.Base, layer), nil)
+	projection, err := prepareCloneFollowup(ctx, req.Base, dw, handle, layer, req.RepoPrefix, b.Config.Coverage.ClonesThreshold())
+	if err != nil {
+		return err
+	}
+	payload := dw.Payload(nil)
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	// The delta restates a changed source's whole outgoing set, including
+	// unrelated edges. A source mask hides old rows below, but not the
+	// sparse pass's own obsolete pairs in this generation.
+	if removed := handle.RemoveEdgesExact(projection.stale); removed != len(projection.stale) {
+		return fmt.Errorf("removed %d of %d sparse clone edges", removed, len(projection.stale))
+	}
+	// Restating a partner's calls can materialize builtin sentinels. Keep
+	// their stamped identities without taking over their own adjacency.
+	var builtins []*graph.Node
+	var claims []string
+	for _, stub := range graph.BuiltinStubNodes(payload.Edges) {
+		if layer.OwnsNodeIdentity(stub.ID) {
+			continue
+		}
+		if stamped := req.Base.GetNode(stub.ID); stamped != nil {
+			stub = stamped
+		}
+		builtins = append(builtins, stub)
+		claims = append(claims, stub.ID)
+	}
+	if err := handle.AddBatchCheckedContext(ctx, builtins, payload.Edges); err != nil {
+		return err
+	}
+	if err := handle.SetNodeIdentityReplacements(claims); err != nil {
+		return err
+	}
+	markers := make([]store_sqlite.EdgeSourceMask, 0, len(payload.EdgeSources))
+	for _, id := range payload.EdgeSources {
+		if !layer.OwnsOutEdges(id) {
+			markers = append(markers, store_sqlite.EdgeSourceMask{SourceID: id, Mode: store_sqlite.OwnershipReplace})
+		}
+		delete(withdrawn, builderMaskKey(id))
+	}
+	if err := handle.SetEdgeSourceMasks(markers); err != nil {
+		return err
+	}
+	report.EdgeSourceMarkers += len(markers)
+	if len(report.ContextPaths) > 0 {
+		for _, edge := range payload.Edges {
+			delete(withdrawn, edge.FilePath)
+		}
+		for _, change := range projection.rows {
+			delete(withdrawn, change.filePath)
+		}
+		report.ContextPaths = slices.DeleteFunc(report.ContextPaths, func(path string) bool {
+			_, readOnly := withdrawn[path]
+			return !readOnly
+		})
+		report.ContextMasks = len(report.ContextPaths)
+		masks := make([]store_sqlite.FileMask, 0, report.ContextMasks)
+		for _, path := range report.ContextPaths {
+			masks = append(masks, store_sqlite.FileMask{RepoPrefix: req.RepoPrefix, FilePath: path, Mode: store_sqlite.OwnershipContext})
+		}
+		if err := handle.SetFileMasks(masks); err != nil {
+			return err
+		}
+	}
+	return b.applyCloneFollowup(ctx, req, handle, projection, report)
+}
+
+// Reconcile the final generation counts after enrichment and partner
+// overrides, not the pass counters. Only a successful projection can complete
+// similarity.
+func (b *SparseGenerationBuilder) applyCloneFollowup(ctx context.Context, req BuildRequest, handle *store_sqlite.Store, projection *cloneFollowupProjection, report *BuildReport) error {
+	started := time.Now()
+	detached, err := projection.apply(ctx, handle, req.Base)
+	if err != nil {
+		return fmt.Errorf("indexer: project clone follow-up: %w", err)
+	}
+	counts, err := handle.ScanRepoMemoryEstimates(ctx)
+	if err != nil {
+		return fmt.Errorf("indexer: count clone follow-up repo rows: %w", err)
+	}
+	report.NodeCount, report.EdgeCount = counts[req.RepoPrefix].NodeCount, counts[req.RepoPrefix].EdgeCount
+	state, found, err := handle.GetRepoIndexState(req.RepoPrefix)
+	if err != nil {
+		return fmt.Errorf("indexer: read clone follow-up index state: %w", err)
+	}
+	if found {
+		state.NodeCount, state.EdgeCount = report.NodeCount, report.EdgeCount
+		if err := handle.SetRepoIndexState(state); err != nil {
+			return fmt.Errorf("indexer: record clone follow-up repo counts: %w", err)
+		}
+	}
+	if b.Logger != nil {
+		b.Logger.Info("indexer: clone follow-up projection",
+			zap.Int("signature_rows", len(projection.rows)),
+			zap.Int("detached_nodes", detached),
+			zap.Int("repo_nodes", report.NodeCount),
+			zap.Float64("ms", float64(time.Since(started).Microseconds())/1000))
+	}
+	report.Work.mark("clone_followup_projection")
+	report.cloneFollowupComplete = true
+	return nil
 }
 
 // prepareCloneFollowup recomputes the exact repo-wide CMS, LSH and diffusion
@@ -106,7 +232,7 @@ func cloneFollowupEdgeDiff(dw *graph.DeltaWriter, scratch *graph.Graph, visible 
 // semantic enrichment and is small enough to retain across that stage.
 func prepareCloneFollowup(
 	ctx context.Context, below LayerBase, dw *graph.DeltaWriter, current *store_sqlite.Store,
-	repo string, threshold float64,
+	sparse *graphview.GenerationLayer, repo string, threshold float64,
 ) (*cloneFollowupProjection, error) {
 	if repo == "" {
 		return nil, fmt.Errorf("clone follow-up requires a non-empty repository prefix")
@@ -151,7 +277,7 @@ func prepareCloneFollowup(
 		visible[n.ID] = n
 		body, _ := n.Meta[cloneBodyMetaKey].(string)
 		owner := -1
-		if dw.CoversPath(n.FilePath) {
+		if dw.CoversPath(n.FilePath) || (sparse != nil && sparse.HasFile(n.FilePath)) {
 			owner = currentIndex
 		} else {
 			for i := len(base.cloneSources) - 1; i >= 0; i-- {
@@ -326,7 +452,12 @@ func prepareCloneFollowup(
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	cloneFollowupEdgeDiff(dw, scratch, visible)
+	removed := cloneFollowupEdgeDiff(dw, scratch, visible)
+	if sparse != nil {
+		projection.stale = slices.DeleteFunc(removed, func(e *graph.Edge) bool {
+			return !sparse.HasFile(e.FilePath) && !sparse.OwnsOutEdges(e.From)
+		})
+	}
 	if unsupported := dw.Unsupported(); len(unsupported) > 0 {
 		return nil, fmt.Errorf("clone follow-up edge changes unsupported: %s", strings.Join(unsupported, ", "))
 	}
