@@ -179,6 +179,9 @@ func facadePublicCapabilitySchema(
 	if spec.Facade == "read" && spec.Operation == "editing_context" {
 		putPath(facadePublicPath{container: "target", field: "symbol"}, facadeTargetProperties()["symbol"])
 	}
+	if spec.Facade == "read" && spec.Operation == "symbols" {
+		putPath(facadePublicPath{container: "target", field: "file"}, facadeTargetProperties()["file"])
+	}
 	if spec.Facade == "change" {
 		if changeSelectorReaches(spec, "file", legacyProperties) {
 			file := facadePublicPath{container: "target", field: "file"}

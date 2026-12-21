@@ -279,6 +279,21 @@ Read one symbol's source:
 
 The result is the existing `get_symbol_source` payload, including location, signature, and the metadata that handler already returns. The narrower legacy `get_symbol` metadata-only view is intentionally not a public operation.
 
+List the symbols defined in a file. Each row carries the symbol `id`, name, kind,
+line range, signature, and — by default — source; pass
+`options.include_source:false` for a metadata-only inventory:
+
+```json
+{
+  "operation": "symbols",
+  "target": {"file": "internal/mcp/server.go"}
+}
+```
+
+`read.symbols` accepts `target.symbols` (explicit symbol IDs), `target.symbol`
+(one symbol's source), and `target.file` (the file's indexed definitions). A
+file with no indexed definitions returns `file_not_indexed`.
+
 Preview a guarded textual file edit:
 
 ```json
