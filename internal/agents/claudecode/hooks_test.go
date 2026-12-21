@@ -929,3 +929,33 @@ func TestInspectCountsQuotedHooks(t *testing.T) {
 		t.Fatalf("Hooks = %v, want the quoted SessionStart counted and the foreign Stop not", state.Hooks)
 	}
 }
+
+func TestInstallHook_BackupFailurePreservesSettings(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "settings.local.json")
+	original := []byte("{broken")
+	require.NoError(t, os.WriteFile(path, original, 0o600))
+	require.NoError(t, os.Mkdir(path+".bak", 0o700))
+	var logs strings.Builder
+	_, err := InstallHookWithMode(&logs, path, HookModeDeny, agents.ApplyOpts{})
+	require.ErrorContains(t, err, path+".bak")
+	after, err := os.ReadFile(path)
+	require.NoError(t, err)
+	assert.Equal(t, original, after)
+	assert.NotContains(t, logs.String(), "backup saved")
+}
+
+func TestInstallHook_PreservesExistingBackups(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "settings.local.json")
+	for _, suffix := range []string{"", ".bak", ".bak.1"} {
+		require.NoError(t, os.WriteFile(path+suffix, []byte("{broken"+suffix), 0o600))
+	}
+	var logs strings.Builder
+	_, err := InstallHookWithMode(&logs, path, HookModeDeny, agents.ApplyOpts{})
+	require.NoError(t, err)
+	for suffix, want := range map[string]string{".bak": "{broken.bak", ".bak.1": "{broken.bak.1", ".bak.2": "{broken"} {
+		data, err := os.ReadFile(path + suffix)
+		require.NoError(t, err)
+		assert.Equal(t, want, string(data), suffix)
+	}
+	assert.Contains(t, logs.String(), "backup saved to "+path+".bak.2")
+}
