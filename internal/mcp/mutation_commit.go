@@ -1356,7 +1356,7 @@ func (s *Server) renderMutationReplay(record *mutationCommitRecord, resp map[str
 	// live observations and cannot be replayed after another commit replaced
 	// the registry entry. Refresh only those scalars on this response clone.
 	delete(resp, "file_reason")
-	s.refreshPendingSourceRecord(record)
+	s.refreshAndReconcilePendingSourceRecord(record)
 	snap := record.snapshot()
 	id := snap.ReindexReceipt
 	if id == "" {

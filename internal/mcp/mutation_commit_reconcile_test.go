@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
 
 	"github.com/mark3labs/mcp-go/mcp"
@@ -17,6 +18,21 @@ import (
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/indexer"
 )
+
+type reconciliationMetadataSpy struct {
+	graph.Store
+	projectionStore
+	reads atomic.Int32
+}
+
+func (s *reconciliationMetadataSpy) FileMetasByPaths(prefix string, paths []string) (map[string]graph.FileMetaRow, error) {
+	s.reads.Add(1)
+	return s.projectionStore.FileMetasByPaths(prefix, paths)
+}
+
+func (s *reconciliationMetadataSpy) GetFileNodes(path string) []*graph.Node {
+	return s.projectionStore.GetFileNodes(path)
+}
 
 func seedCommittedPendingRecord(t *testing.T, s *Server, tool, mutationID, relPath, absPath string, content []byte, receiptID string) *mutationCommitRecord {
 	t.Helper()
@@ -47,6 +63,81 @@ func queryMutationStatusJSON(t *testing.T, s *Server, receiptID string) map[stri
 	var payload map[string]any
 	require.NoError(t, json.Unmarshal([]byte(resultText(res)), &payload))
 	return payload
+}
+
+func TestMutationCommitLostReceiptHotPaths(t *testing.T) {
+	for _, tc := range []struct {
+		name, status, reason string
+		mismatch, expire     bool
+	}{
+		{name: "status match", status: mutationGraphFresh, reason: "reconciled_from_graph"},
+		{name: "status mismatch", status: mutationGraphFailed, reason: "receipt_lost", mismatch: true},
+		{name: "expiry match", status: mutationGraphFresh, reason: "reconciled_from_graph", expire: true},
+		{name: "expiry mismatch", status: mutationGraphFailed, reason: "receipt_lost", mismatch: true, expire: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, root := setupTestServer(t)
+			relPath := "lost.go"
+			absPath := filepath.Join(root, relPath)
+			indexed := []byte("package p\nfunc Lost() int { return 1 }\n")
+			committed := indexed
+			if tc.mismatch {
+				committed = []byte("package p\nfunc Lost() int { return 2 }\n")
+			}
+			require.NoError(t, os.WriteFile(absPath, indexed, 0o644))
+			_, err := s.indexer.Index(root)
+			require.NoError(t, err)
+			require.NoError(t, os.WriteFile(absPath, committed, 0o644))
+			spy := &reconciliationMetadataSpy{Store: s.graph, projectionStore: s.graph.(projectionStore)}
+			s.graph = spy
+			record := s.beginMutationCommit(context.Background(), "edit_file", "hot-path", "", relPath, absPath)
+			record.markCommittedContent(gitBlobSHA(committed), len(committed), sha256Hex(committed))
+			receipt := pendingFreshnessReceipt(s, "lost-receipt", "", absPath, 1)
+			s.mutationReceipts.Delete(receipt.id)
+			record.recordGraph(mutationReindexOutcome{Pending: true, Receipt: receipt.id})
+			require.Equal(t, mutationGraphPending, record.snapshot().GraphStatus)
+			require.Equal(t, []string{absPath}, s.pendingSourcePaths("", ""))
+			require.Equal(t, mutationGraphPending, record.snapshot().GraphStatus)
+			require.Empty(t, record.snapshot().Reason)
+			require.Zero(t, spy.reads.Load())
+			if tc.expire {
+				s.mutationReceipts.Store(receipt.id, receipt)
+				s.expireMutationReceipt(receipt)
+			} else {
+				queryMutationStatusJSON(t, s, record.id)
+			}
+			snap := record.snapshot()
+			require.Equal(t, tc.status, snap.GraphStatus)
+			require.Equal(t, tc.reason, snap.Reason)
+			require.Positive(t, spy.reads.Load())
+			require.Empty(t, s.pendingSourcePaths("", ""))
+		})
+	}
+}
+
+func TestMutationCommitLostCheckoutReceiptSkipsDisk(t *testing.T) {
+	s := &Server{graph: graph.New()}
+	path := filepath.Join(t.TempDir(), "missing.go")
+	record := checkoutSourceVersion(s, "checkout", "incarnation", path)
+	record.markCommitted("committed", 1)
+	receipt := pendingFreshnessReceipt(s, "lost-checkout", "", path, 1)
+	record.recordGraph(checkoutOutcome(record, mutationReindexOutcome{Pending: true, Receipt: receipt.id}))
+	s.mutationReceipts.Delete(receipt.id)
+	s.reconcileLostReceiptRecord(record, record.snapshot())
+	snap := record.snapshot()
+	require.Equal(t, mutationGraphFailed, snap.GraphStatus)
+	require.Equal(t, "receipt_lost", snap.Reason)
+	require.Contains(t, snap.Error, "checkout graph publication could not be verified")
+	require.NotContains(t, snap.Error, "on-disk file unreadable")
+
+	hot := checkoutSourceVersion(s, "checkout", "incarnation", path)
+	hot.markCommitted("committed", 1)
+	hot.recordGraph(checkoutOutcome(hot, mutationReindexOutcome{Pending: true, Receipt: "missing-checkout"}))
+	snap = hot.snapshot()
+	require.Equal(t, mutationGraphFailed, snap.GraphStatus)
+	require.Equal(t, "receipt_lost", snap.Reason)
+	require.NotContains(t, snap.Error, "on-disk file unreadable")
+	require.Equal(t, []string{path}, s.pendingSourcePaths("checkout", "incarnation"))
 }
 
 func TestMutationCommitReconcilesLostReceiptInProcess(t *testing.T) {

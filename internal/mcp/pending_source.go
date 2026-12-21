@@ -145,8 +145,24 @@ func (s *Server) refreshPendingSourceRecord(record *mutationCommitRecord) {
 		if receipt, ok := value.(*mutationReceipt); ok {
 			s.applyPendingSourceReceipt(record, snap, receipt)
 		}
-	} else {
+	} else if snap.CheckoutID != "" {
+		record.markReceiptLost(snap.ReindexReceipt)
+	}
+}
+
+func (s *Server) refreshAndReconcilePendingSourceRecord(record *mutationCommitRecord) {
+	s.refreshPendingSourceRecord(record)
+	if !record.isPhysicalCommit() {
+		return
+	}
+	snap := record.snapshot()
+	if snap.ReindexReceipt == "" || snap.CheckoutID != "" ||
+		(snap.GraphStatus != mutationGraphPending && (snap.GraphStatus != mutationGraphStale || snap.GraphRecorded)) {
+		return
+	}
+	if _, ok := s.mutationReceipts.Load(snap.ReindexReceipt); !ok {
 		s.reconcileLostReceiptRecord(record, snap)
+		s.retireSettledPendingSource(record)
 	}
 }
 
@@ -165,7 +181,13 @@ func (s *Server) mutationCommitGraphTarget(relPath, absPath string) (string, str
 	return repoPrefix, graphPath
 }
 
-func (s *Server) graphHoldsCommittedBytes(record *mutationCommitRecord, snap mutationCommitSnapshot, data []byte) (bool, string) {
+func (s *Server) graphHoldsCommittedBytes(record *mutationCommitRecord, snap mutationCommitSnapshot) (bool, string) {
+	if snap.DiskStatus != mutationDiskCommitted {
+		return false, "disk commit was not confirmed"
+	}
+	if snap.NewSHA == "" && snap.ContentSHA256 == "" {
+		return false, "record has no committed content SHA"
+	}
 	if snap.CheckoutID != "" {
 		return false, "checkout graph publication could not be verified after receipt loss"
 	}
@@ -179,9 +201,16 @@ func (s *Server) graphHoldsCommittedBytes(record *mutationCommitRecord, snap mut
 	record.mu.RLock()
 	absPath := record.absPath
 	record.mu.RUnlock()
+	if absPath == "" {
+		return false, "record has no file path"
+	}
 	repoPrefix, graphPath := s.mutationCommitGraphTarget(snap.Path, absPath)
 	if graphPath == "" {
 		return false, "record has no graph path to verify indexed content"
+	}
+	data, matched, detail := commitRecordMatchesDisk(record, snap)
+	if !matched {
+		return false, detail
 	}
 	rows, err := store.FileMetasByPaths(repoPrefix, []string{graphPath})
 	if err != nil {
@@ -202,12 +231,7 @@ func (s *Server) reconcileLostReceiptRecord(record *mutationCommitRecord, snap m
 	if snap.GraphStatus != mutationGraphPending && (snap.GraphStatus != mutationGraphStale || snap.GraphRecorded) {
 		return
 	}
-	data, matched, detail := commitRecordMatchesDisk(record, snap)
-	if !matched {
-		record.markReceiptLostWithDetail(snap.ReindexReceipt, detail)
-		return
-	}
-	graphMatched, graphDetail := s.graphHoldsCommittedBytes(record, snap, data)
+	graphMatched, graphDetail := s.graphHoldsCommittedBytes(record, snap)
 	if graphMatched {
 		record.markReconciledFromGraph(snap.ReindexReceipt)
 		return

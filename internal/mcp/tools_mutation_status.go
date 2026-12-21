@@ -101,7 +101,7 @@ func (s *Server) handleMutationStatus(ctx context.Context, req mcp.CallToolReque
 	var records []*mutationCommitRecord
 	for _, record := range s.mutationCommits.recent(maxMutationCommits) {
 		if mutationCommitInScope(ctx, record) {
-			s.refreshPendingSourceRecord(record)
+			s.refreshAndReconcilePendingSourceRecord(record)
 			records = append(records, record)
 			if len(records) == maxMutationCommitListing {
 				break
@@ -213,7 +213,7 @@ func (s *Server) mutationStatusPayload(record *mutationCommitRecord) map[string]
 	if !record.isPhysicalCommit() {
 		return map[string]any{"found": false, "reason": "not_physical_commit"}
 	}
-	s.refreshPendingSourceRecord(record)
+	s.refreshAndReconcilePendingSourceRecord(record)
 	snap := record.snapshot()
 	payload := map[string]any{
 		"ack_mode":     snap.AckMode,
