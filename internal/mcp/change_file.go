@@ -89,15 +89,15 @@ func (s *Server) resolveDetectTarget(ctx context.Context, req mcp.CallToolReques
 		default:
 			return target, fmt.Errorf("change.detect scope must be unstaged, staged, all, or compare")
 		}
-		if s.multiIndexer != nil && !filepath.IsAbs(target.file) {
+		if !checkout && s.multiIndexer != nil && !filepath.IsAbs(target.file) {
 			prefix = matchedRepoPrefix(s.multiIndexer, target.file)
-			if !checkout && repo == "" {
+			if repo == "" {
 				repo = prefix
 			}
 		}
 	}
 	if checkout {
-		err = control.validateRepoSelector(repo)
+		err = s.validateCheckoutRepoSelector(ctx, control, repo)
 		target.root, target.prefix = control.Checkout.RootPath, control.RepoPrefix
 	} else {
 		target.root, target.prefix, err = s.resolveDiffRoot(ctx, repo)
@@ -121,6 +121,13 @@ func (s *Server) resolveDetectTarget(ctx context.Context, req mcp.CallToolReques
 			return target, fmt.Errorf("target.file is outside the selected working tree")
 		}
 		target.file = filepath.ToSlash(rel)
+	} else if checkout {
+		view := viewPathRoot{root: target.root, repoPrefix: target.prefix}
+		c := s.classifyViewPath(ctx, view, target.file, false)
+		if c.kind == viewPathTrackedForeign || c.kind == viewPathEscaped {
+			return target, fmt.Errorf("target.file conflicts with the selected repository")
+		}
+		target.file = c.rel
 	} else {
 		if prefix != "" && prefix != target.prefix {
 			return target, fmt.Errorf("target.file conflicts with the selected repository")
@@ -142,7 +149,7 @@ func (s *Server) changeFileSymbols(ctx context.Context, raw any, args map[string
 		switch {
 		case filepath.IsAbs(file) && view.root != "":
 			if err = refuseUnrootedNetworkPath([]string{view.root}, true, file); err == nil {
-				if rel, ok := relativeWithinRoot(view.root, file); ok {
+				if rel, ok := relativeWithinRoot(view.root, file); ok && view.contains(file) {
 					file = analysis.GraphKey(view.repoPrefix, rel, analysis.RepoRelativePath)
 				} else {
 					err = fmt.Errorf("target.file is outside the selected working tree")

@@ -41,7 +41,7 @@ func (s *Server) registerWalkGraphTool() {
 // returns the resulting subgraph. The response carries budget_hit and
 // stopped_at_depth so the caller knows whether the walk was truncated.
 func (s *Server) handleWalkGraph(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-	id, err := req.RequireString("id")
+	id, err := s.symbolIDArg(ctx, req)
 	if err != nil {
 		return mcp.NewToolResultError("id is required"), nil
 	}

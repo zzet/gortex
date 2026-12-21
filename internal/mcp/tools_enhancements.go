@@ -362,8 +362,9 @@ func (s *Server) handleVerifyChange(ctx context.Context, req mcp.CallToolRequest
 	}
 
 	ids := make([]string, 0, len(changes))
-	for _, change := range changes {
-		ids = append(ids, change.SymbolID)
+	for i := range changes {
+		changes[i].SymbolID = s.resolveSymbolID(ctx, changes[i].SymbolID)
+		ids = append(ids, changes[i].SymbolID)
 	}
 	if err := s.awaitConsumerFreshness(ctx, req, "relations", ids, nil, time.Time{}); err != nil {
 		return nil, err
@@ -391,6 +392,9 @@ func (s *Server) handleCheckGuards(ctx context.Context, req mcp.CallToolRequest)
 	}
 
 	ids := splitSymbolIDField(idsStr)
+	for i := range ids {
+		ids[i] = s.resolveSymbolID(ctx, ids[i])
+	}
 
 	if !s.hasGuardRules(ids) && s.architecture.IsEmpty() {
 		// Honor compact here too. This branch used to return JSON regardless,
@@ -3032,6 +3036,8 @@ func (s *Server) handleWouldCreateCycle(ctx context.Context, req mcp.CallToolReq
 	if err != nil {
 		return mcp.NewToolResultError("to_id is required"), nil
 	}
+	fromID = s.resolveSymbolID(ctx, fromID)
+	toID = s.resolveSymbolID(ctx, toID)
 
 	// Validate both symbols exist — against the request's reader, so a
 	// symbol that only exists in the caller's buffer is not rejected.
@@ -5555,7 +5561,7 @@ func (s *Server) contractRepoAllowForRequest(ctx context.Context, req mcp.CallTo
 		strings.TrimSpace(req.GetString("scope", "")) == "" {
 		return nil
 	}
-	allowed, err := s.resolveRepoFilter(ctx, req)
+	allowed, _, err := s.resolveRepoFilter(ctx, req)
 	if err != nil {
 		return nil
 	}

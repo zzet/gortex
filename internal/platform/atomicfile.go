@@ -72,12 +72,7 @@ func ReplaceFile(oldpath, newpath string) error {
 }
 
 func replaceFileWith(op func() error, newpath string, classify func(error) transientFileErrorKind, budget, delay, maxDelay time.Duration) error {
-	start := time.Now()
-	err := retryTransientWithinFunc(op, func(e error) bool { return classify(e) != transientFileErrorNone }, budget, delay, maxDelay)
-	if kind := classify(err); kind != transientFileErrorNone {
-		return wrapTransientFileError("rename", newpath, kind, err, time.Since(start))
-	}
-	return err
+	return mutateFileWith("rename", newpath, nil, op, classify, budget, delay, maxDelay)
 }
 
 // RemoveFile deletes path, absorbing transient Windows sharing refusals caused
@@ -88,10 +83,42 @@ func RemoveFile(path string) error {
 }
 
 func removeFileWith(op func() error, path string, classify func(error) transientFileErrorKind, budget, delay, maxDelay time.Duration) error {
+	return mutateFileWith("remove", path, nil, op, classify, budget, delay, maxDelay)
+}
+
+// ReplaceFileGuarded renames two entries in the pinned directory only after
+// guard approves that attempt, including every retry after a sharing delay.
+func ReplaceFileGuarded(dir *os.Root, oldname, newname string, guard func() error) error {
+	return mutateFileWith("rename", newname, guard, func() error { return dir.Rename(oldname, newname) },
+		classifyTransientFileError, transientRetryBudget, transientRetryDelay, transientRetryMaxDelay)
+}
+
+// RemoveFileGuarded rechecks ownership of a directory entry before each unlink.
+func RemoveFileGuarded(dir *os.Root, name string, guard func() error) error {
+	return mutateFileWith("remove", name, guard, func() error { return dir.Remove(name) },
+		classifyTransientFileError, transientRetryBudget, transientRetryDelay, transientRetryMaxDelay)
+}
+
+func mutateFileWith(action, path string, guard, op func() error, classify func(error) transientFileErrorKind, budget, delay, maxDelay time.Duration) error {
 	start := time.Now()
-	err := retryTransientWithinFunc(op, func(e error) bool { return classify(e) != transientFileErrorNone }, budget, delay, maxDelay)
-	if kind := classify(err); kind != transientFileErrorNone {
-		return wrapTransientFileError("remove", path, kind, err, time.Since(start))
+	var kind transientFileErrorKind
+	err := retryTransientWithinFunc(func() error {
+		// Only the mutation's error is eligible for retry. A guard may itself
+		// return a Windows access or sharing error; propagate it unchanged.
+		kind = transientFileErrorNone
+		if guard != nil {
+			if err := guard(); err != nil {
+				return err
+			}
+		}
+		err := op()
+		if err != nil {
+			kind = classify(err)
+		}
+		return err
+	}, func(error) bool { return kind != transientFileErrorNone }, budget, delay, maxDelay)
+	if kind != transientFileErrorNone {
+		return wrapTransientFileError(action, path, kind, err, time.Since(start))
 	}
 	return err
 }
