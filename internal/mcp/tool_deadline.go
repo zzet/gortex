@@ -150,7 +150,7 @@ func boundHandler[Req, Res any](
 		// has stopped waiting for the handler.
 		callCtx, commitNote := withMutationCommitNote(callCtx)
 		if kind == "tool" && (daemon.HasEffect(name, daemon.EffectFilesystemWrite) || name == "overlay") {
-			callCtx = s.withMutationLockMeta(callCtx, name, "")
+			callCtx = s.withMutationLockMetaPreset(callCtx, name, timeout, commitNote)
 		}
 		// The other half of the same idea: a slot the view middleware
 		// publishes the request's materialized view into, so this frame can

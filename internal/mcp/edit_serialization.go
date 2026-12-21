@@ -61,7 +61,7 @@ func (l *mutationPathLock) holderSnapshotLocked() mutationLockHolderSnapshot {
 	if l.holder == nil {
 		return mutationLockHolderSnapshot{}
 	}
-	return l.holder.snapshot()
+	return l.holder.snapshotLocked()
 }
 
 type mutationLockMetaKey struct{}
@@ -82,6 +82,11 @@ func mutationLockMetaFrom(ctx context.Context) mutationLockMeta {
 
 func (s *Server) withMutationLockMeta(ctx context.Context, operation, mutationID string) context.Context {
 	existing := mutationLockMetaFrom(ctx)
+	if (operation == "" || operation == existing.operation) && (mutationID == "" || mutationID == existing.mutationID) &&
+		(existing.logger != nil || s == nil || s.logger == nil) &&
+		(existing.note != nil || mutationCommitNoteFrom(ctx) == nil) && existing.maxHold > 0 {
+		return ctx
+	}
 	if operation != "" {
 		existing.operation = operation
 	}
@@ -103,6 +108,23 @@ func (s *Server) withMutationLockMeta(ctx context.Context, operation, mutationID
 				existing.maxHold = remaining
 			}
 		}
+	}
+	return context.WithValue(ctx, mutationLockMetaKey{}, existing)
+}
+
+func (s *Server) withMutationLockMetaPreset(ctx context.Context, operation string, maxHold time.Duration, note *mutationCommitNote) context.Context {
+	existing := mutationLockMetaFrom(ctx)
+	if operation != "" {
+		existing.operation = operation
+	}
+	if existing.logger == nil && s != nil {
+		existing.logger = s.logger
+	}
+	if existing.note == nil {
+		existing.note = note
+	}
+	if existing.maxHold <= 0 {
+		existing.maxHold = maxHold
 	}
 	return context.WithValue(ctx, mutationLockMetaKey{}, existing)
 }
@@ -228,7 +250,10 @@ type mutationLockLease struct {
 	dropRefOnce sync.Once
 }
 
-func (l *mutationLockLease) snapshot() mutationLockHolderSnapshot {
+func (l *mutationLockLease) snapshotLocked() mutationLockHolderSnapshot {
+	if l.mutationID == "" && l.mutationSeq == 0 {
+		l.mutationSeq = mutationLockSequence.Add(1)
+	}
 	return mutationLockHolderSnapshot{
 		Operation:   l.operation,
 		MutationID:  l.mutationID,
@@ -324,10 +349,11 @@ func (l *mutationLockLease) forceRelease() {
 	if elapsed < 0 {
 		elapsed = 0
 	}
+	snap := l.snapshotLocked()
 	if l.forcedErr == nil {
 		l.forcedErr = &mutationLockForcedReleaseError{
 			path:    l.path,
-			holder:  l.snapshot(),
+			holder:  snap,
 			elapsed: elapsed,
 		}
 	}
@@ -347,7 +373,6 @@ func (l *mutationLockLease) forceRelease() {
 		}
 		l.entry.mu.Unlock()
 		if warnInFlight && logger != nil {
-			snap := l.snapshot()
 			logger.Warn("mcp: exclusive file lock held past max_hold while disk write is in flight; keeping lock until write finishes",
 				zap.String("path", l.path),
 				zap.String("operation", snap.operationLabel()),
@@ -373,7 +398,6 @@ func (l *mutationLockLease) forceRelease() {
 		note.recordForcedLockRelease(forcedErr)
 	}
 	if logger != nil {
-		snap := l.snapshot()
 		logger.Warn("mcp: exclusive file lock forcibly released after exceeding max_hold",
 			zap.String("path", l.path),
 			zap.String("operation", snap.operationLabel()),
@@ -511,13 +535,15 @@ type mutationPathAdmissionKey struct{}
 // release bit is shared with every derived context, so saved contexts cannot
 // authorize a later write after their owner returned the token.
 type mutationPathAdmission struct {
-	keys      map[string]struct{}
-	parent    *mutationPathAdmission
-	released  atomic.Bool
-	mu        sync.Mutex
-	leases    []*mutationLockLease
-	cancel    context.CancelCauseFunc
-	forcedErr atomic.Pointer[error]
+	singleKey   string
+	singleLease *mutationLockLease
+	keys        map[string]struct{}
+	parent      *mutationPathAdmission
+	released    atomic.Bool
+	mu          sync.Mutex
+	leases      []*mutationLockLease
+	cancel      context.CancelCauseFunc
+	forcedErr   atomic.Pointer[error]
 }
 
 func (a *mutationPathAdmission) addLease(lease *mutationLockLease) error {
@@ -542,13 +568,18 @@ func (a *mutationPathAdmission) markForced(forcedErr error, trigger *mutationLoc
 	a.released.Store(true)
 	errCopy := forcedErr
 	first := a.forcedErr.CompareAndSwap(nil, &errCopy)
+	if first && a.cancel != nil {
+		a.cancel(forcedErr)
+	}
+	if a.singleKey != "" {
+		if a.singleLease != nil && a.singleLease != trigger {
+			a.singleLease.evictOrDefer(forcedErr)
+		}
+		return
+	}
 	a.mu.Lock()
-	cancel := a.cancel
 	siblings := append([]*mutationLockLease(nil), a.leases...)
 	a.mu.Unlock()
-	if first && cancel != nil {
-		cancel(forcedErr)
-	}
 	for _, sibling := range siblings {
 		if sibling != trigger {
 			sibling.evictOrDefer(forcedErr)
@@ -574,6 +605,9 @@ func mutationPathAdmitted(ctx context.Context, key string) bool {
 	admission, _ := ctx.Value(mutationPathAdmissionKey{}).(*mutationPathAdmission)
 	for ; admission != nil; admission = admission.parent {
 		if !admission.released.Load() {
+			if admission.singleKey != "" && admission.singleKey == key {
+				return true
+			}
 			if _, ok := admission.keys[key]; ok {
 				return true
 			}
@@ -628,15 +662,17 @@ func enterMutationDiskCommit(ctx context.Context) (func(), error) {
 		if errPtr := admission.forcedErr.Load(); errPtr != nil {
 			return nil, *errPtr
 		}
-		admission.mu.Lock()
-		n := len(admission.leases)
-		var single *mutationLockLease
-		if n == 1 {
-			single = admission.leases[0]
-		}
-		admission.mu.Unlock()
-		if n == 0 {
-			return func() {}, nil
+		single := admission.singleLease
+		if single == nil {
+			admission.mu.Lock()
+			n := len(admission.leases)
+			if n == 1 {
+				single = admission.leases[0]
+			}
+			admission.mu.Unlock()
+			if n == 0 {
+				return func() {}, nil
+			}
 		}
 		if single != nil {
 			single.entry.mu.Lock()
@@ -666,6 +702,12 @@ func enterMutationDiskCommit(ctx context.Context) (func(), error) {
 	for a := admission; a != nil; a = a.parent {
 		if errPtr := a.forcedErr.Load(); errPtr != nil {
 			return nil, *errPtr
+		}
+		if lease := a.singleLease; lease != nil {
+			if _, dup := seen[lease.entry]; !dup {
+				seen[lease.entry] = struct{}{}
+				leases = append(leases, lease)
+			}
 		}
 		a.mu.Lock()
 		for _, lease := range a.leases {
@@ -806,9 +848,6 @@ func acquireMutationLease(ctx context.Context, path string, meta mutationLockMet
 				return nil, err
 			}
 			now := time.Now()
-			if meta.mutationID == "" && seq == 0 {
-				seq = mutationLockSequence.Add(1)
-			}
 			maxHold := effectiveMutationLockMaxHold(ctx, meta, now)
 			lease := &mutationLockLease{
 				path:        path,
@@ -823,6 +862,9 @@ func acquireMutationLease(ctx context.Context, path string, meta mutationLockMet
 				admission:   admission,
 			}
 			entry.holder = lease
+			if admission != nil && admission.singleKey != "" {
+				admission.singleLease = lease
+			}
 			if admission != nil && maxHold > 0 {
 				lease.timer = time.AfterFunc(maxHold, lease.forceRelease)
 			}
@@ -888,6 +930,43 @@ func acquireMutationLease(ctx context.Context, path string, meta mutationLockMet
 // order prevents deadlock between overlapping batches; cancellation while
 // waiting releases every previously acquired path in reverse order.
 func acquireMutationPaths(ctx context.Context, paths []string) (context.Context, func(), error) {
+	if len(paths) == 1 {
+		if err := guardGitMetadataMutation(ctx, paths[0]); err != nil {
+			return ctx, nil, err
+		}
+		if err := guardCheckoutMutationPath(ctx, paths[0]); err != nil {
+			return ctx, nil, err
+		}
+		key := pathkey.MutationKey(paths[0])
+		if mutationPathAdmitted(ctx, key) {
+			return ctx, func() {}, nil
+		}
+		meta := mutationLockMetaFrom(ctx)
+		parent, _ := ctx.Value(mutationPathAdmissionKey{}).(*mutationPathAdmission)
+		heldCtx := ctx
+		var cancel context.CancelCauseFunc
+		if _, hasDeadline := ctx.Deadline(); meta.maxHold > 0 || hasDeadline {
+			heldCtx, cancel = context.WithCancelCause(ctx)
+		}
+		admission := &mutationPathAdmission{singleKey: key, parent: parent, cancel: cancel}
+		heldCtx = context.WithValue(heldCtx, mutationPathAdmissionKey{}, admission)
+		lease, err := acquireMutationLease(heldCtx, key, meta, admission)
+		if err != nil {
+			admission.released.Store(true)
+			if cancel != nil {
+				cancel(nil)
+			}
+			if forced := mutationLockForcedErr(heldCtx); forced != nil {
+				return ctx, nil, forced
+			}
+			return ctx, nil, err
+		}
+		return heldCtx, func() {
+			if admission.released.CompareAndSwap(false, true) {
+				lease.release()
+			}
+		}, nil
+	}
 	unique := make(map[string]struct{}, len(paths))
 	ordered := make([]string, 0, len(paths))
 	for _, path := range paths {
@@ -910,12 +989,11 @@ func acquireMutationPaths(ctx context.Context, paths []string) (context.Context,
 		ordered = append(ordered, key)
 	}
 	sort.Strings(ordered)
-
 	if len(ordered) == 0 {
 		return ctx, func() {}, nil
 	}
 	meta := mutationLockMetaFrom(ctx)
-	if meta.mutationID == "" && meta.mutationSeq == 0 {
+	if meta.mutationID == "" && meta.mutationSeq == 0 && len(ordered) > 1 {
 		meta.mutationSeq = mutationLockSequence.Add(1)
 	}
 	parent, _ := ctx.Value(mutationPathAdmissionKey{}).(*mutationPathAdmission)

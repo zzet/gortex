@@ -37,6 +37,84 @@ func (s *slowEnqueueScheduler) EnqueueToolMutation(_ context.Context, _ string) 
 	return nil, errors.New("scheduler delayed past maxHold")
 }
 
+func TestMutationLockMetaPresetReusesContext(t *testing.T) {
+	s := &Server{logger: zap.NewNop()}
+	ctx, note := withMutationCommitNote(context.Background())
+	ctx = s.withMutationLockMetaPreset(ctx, "edit_file", 10*time.Second, note)
+	require.Same(t, ctx, s.withMutationLockMeta(ctx, "edit_file", ""))
+	meta := mutationLockMetaFrom(ctx)
+	require.Same(t, note, meta.note)
+	require.Same(t, s.logger, meta.logger)
+	require.Equal(t, 10*time.Second, meta.maxHold)
+}
+
+func TestMutationLockSinglePathReleaseKeepsContext(t *testing.T) {
+	s := &Server{ToolCallTimeout: time.Minute}
+	ctx := s.withMutationLockMeta(context.Background(), "edit_file", "")
+	held, release, err := acquireMutationPath(ctx, filepath.Join(t.TempDir(), "single.go"))
+	require.NoError(t, err)
+	release()
+	require.NoError(t, held.Err())
+	_, err = enterMutationDiskCommit(held)
+	require.ErrorIs(t, err, errMutationLockForcedRelease)
+}
+
+func TestMutationLockSinglePathDiskCommitFencing(t *testing.T) {
+	target := filepath.Join(t.TempDir(), "single.go")
+	synctest.Test(t, func(t *testing.T) {
+		s := &Server{ToolCallTimeout: time.Second}
+		ctx := s.withMutationLockMeta(context.Background(), "edit_file", "")
+		held, release, err := acquireMutationPath(ctx, target)
+		require.NoError(t, err)
+		defer release()
+		leave, err := enterMutationDiskCommit(held)
+		require.NoError(t, err)
+		time.Sleep(time.Second)
+		synctest.Wait()
+		require.Equal(t, 1, mutationRefs(target))
+		_, _, err = acquireMutationPath(context.Background(), target)
+		require.ErrorIs(t, err, errMutationLockBusy)
+		leave()
+		leave()
+		require.ErrorIs(t, mutationLockForcedErr(held), errMutationLockForcedRelease)
+		_, err = enterMutationDiskCommit(held)
+		require.ErrorIs(t, err, errMutationLockForcedRelease)
+		require.Equal(t, 0, mutationRefs(target))
+	})
+}
+
+func TestMutationLockNestedSinglePathDiskCommitFencing(t *testing.T) {
+	root := t.TempDir()
+	paths := []string{filepath.Join(root, "a.go"), filepath.Join(root, "b.go")}
+	child := filepath.Join(root, "c.go")
+	synctest.Test(t, func(t *testing.T) {
+		s := &Server{ToolCallTimeout: time.Second}
+		ctx := s.withMutationLockMeta(context.Background(), "batch_edit", "")
+		parent, releaseParent, err := acquireMutationPaths(ctx, paths)
+		require.NoError(t, err)
+		defer releaseParent()
+		held, releaseChild, err := acquireMutationPath(parent, child)
+		require.NoError(t, err)
+		defer releaseChild()
+		leave, err := enterMutationDiskCommit(held)
+		require.NoError(t, err)
+		time.Sleep(time.Second)
+		synctest.Wait()
+		for _, path := range append(paths, child) {
+			require.Equal(t, 1, mutationRefs(path))
+			_, _, err := acquireMutationPath(context.Background(), path)
+			require.ErrorIs(t, err, errMutationLockBusy)
+		}
+		leave()
+		require.ErrorIs(t, mutationLockForcedErr(held), errMutationLockForcedRelease)
+		_, err = enterMutationDiskCommit(held)
+		require.ErrorIs(t, err, errMutationLockForcedRelease)
+		for _, path := range append(paths, child) {
+			require.Equal(t, 0, mutationRefs(path))
+		}
+	})
+}
+
 func TestMutationLockForcedReleasePreDiskWriteUnblocksNextWriter(t *testing.T) {
 	s, root := setupTestServer(t)
 	core, logs := observer.New(zap.WarnLevel)
@@ -410,7 +488,7 @@ func TestMutationLockEnterDiskCommitHolderCheckRefusesAlone(t *testing.T) {
 		heldCtx, release, err := acquireMutationPath(holderCtx, singlePath)
 		require.NoError(t, err)
 		admission := heldCtx.Value(mutationPathAdmissionKey{}).(*mutationPathAdmission)
-		lease := admission.leases[0]
+		lease := admission.singleLease
 
 		lease.entry.mu.Lock()
 		lease.entry.holder = nil
@@ -515,7 +593,9 @@ func TestMutationLockNoDeadlineAndReadOnlySkipTimer(t *testing.T) {
 		heldCtx, release, err := acquireMutationPath(holderCtx, target)
 		require.NoError(t, err)
 		admission := heldCtx.Value(mutationPathAdmissionKey{}).(*mutationPathAdmission)
-		require.Nil(t, admission.leases[0].timer)
+		require.NotNil(t, admission.singleLease)
+		require.Nil(t, admission.singleLease.timer)
+		require.Nil(t, admission.cancel)
 
 		// Holding well past DefaultToolCallTimeout with timeouts disabled and
 		// no deadline must not trigger forced release.
