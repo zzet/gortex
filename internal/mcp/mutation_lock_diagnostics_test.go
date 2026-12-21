@@ -12,7 +12,68 @@ import (
 
 	"github.com/mark3labs/mcp-go/mcp"
 	"github.com/stretchr/testify/require"
+	"github.com/zzet/gortex/internal/pathkey"
 )
+
+func TestMutationLockMetaReusesContext(t *testing.T) {
+	s := &Server{ToolCallTimeout: 30 * time.Second}
+	ctx := s.withMutationLockMeta(context.Background(), "edit_file", "mutation-1")
+	require.Same(t, ctx, s.withMutationLockMeta(ctx, "edit_file", "mutation-1"))
+	require.Same(t, ctx, s.withMutationLockMeta(ctx, "", ""))
+	require.Equal(t, 30*time.Second, mutationLockMetaFrom(ctx).maxHold)
+}
+
+func TestAcquireMutationPathReentryAndRelease(t *testing.T) {
+	target := filepath.Join(t.TempDir(), "target.go")
+	key := pathkey.MutationKey(target)
+	ctx, release, err := acquireMutationPath(context.Background(), target)
+	require.NoError(t, err)
+	defer release()
+	require.True(t, mutationPathAdmitted(ctx, key))
+
+	reentered, releaseReentry, err := acquireMutationPath(ctx, target)
+	require.NoError(t, err)
+	require.Same(t, ctx, reentered)
+	releaseReentry()
+	require.True(t, mutationPathAdmitted(ctx, key))
+
+	release()
+	release()
+	require.False(t, mutationPathAdmitted(ctx, key))
+	require.Equal(t, 0, mutationRefs(target))
+}
+
+func TestMutationLockLazySequenceStableAcrossWaiters(t *testing.T) {
+	target := filepath.Join(t.TempDir(), "target.go")
+	_, release, err := acquireMutationPath(context.Background(), target)
+	require.NoError(t, err)
+	defer release()
+
+	mutationPathLocks.Lock()
+	entry := mutationPathLocks.byPath[pathkey.MutationKey(target)]
+	mutationPathLocks.Unlock()
+	require.NotNil(t, entry)
+	entry.mu.Lock()
+	seq := entry.mutationSeq
+	entry.mu.Unlock()
+	require.Zero(t, seq)
+
+	waitCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	var firstID string
+	for i := 0; i < 2; i++ {
+		_, _, err := acquireMutationPath(waitCtx, target)
+		var waitErr *mutationLockWaitError
+		require.ErrorAs(t, err, &waitErr)
+		id := waitErr.holder.mutationIDLabel()
+		require.Regexp(t, `^lock-[1-9][0-9]*$`, id)
+		if i == 0 {
+			firstID = id
+		} else {
+			require.Equal(t, firstID, id)
+		}
+	}
+}
 
 func TestMutationLockTimeoutNamesHolderIdentityAndHoldTime(t *testing.T) {
 	t.Run("explicit holder metadata", func(t *testing.T) {

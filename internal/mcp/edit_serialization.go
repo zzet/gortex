@@ -58,6 +58,9 @@ func (l *mutationPathLock) isHeld() bool {
 }
 
 func (l *mutationPathLock) holderSnapshotLocked() mutationLockHolderSnapshot {
+	if l.mutationID == "" && l.mutationSeq == 0 {
+		l.mutationSeq = mutationLockSequence.Add(1)
+	}
 	return mutationLockHolderSnapshot{
 		Operation:   l.operation,
 		MutationID:  l.mutationID,
@@ -83,6 +86,9 @@ func mutationLockMetaFrom(ctx context.Context) mutationLockMeta {
 
 func (s *Server) withMutationLockMeta(ctx context.Context, operation, mutationID string) context.Context {
 	existing := mutationLockMetaFrom(ctx)
+	if (operation == "" || operation == existing.operation) && (mutationID == "" || mutationID == existing.mutationID) && existing.maxHold > 0 {
+		return ctx
+	}
 	if operation != "" {
 		existing.operation = operation
 	}
@@ -305,15 +311,19 @@ type mutationPathAdmissionKey struct{}
 // release bit is shared with every derived context, so saved contexts cannot
 // authorize a later write after their owner returned the token.
 type mutationPathAdmission struct {
-	keys     map[string]struct{}
-	parent   *mutationPathAdmission
-	released atomic.Bool
+	singleKey string
+	keys      map[string]struct{}
+	parent    *mutationPathAdmission
+	released  atomic.Bool
 }
 
 func mutationPathAdmitted(ctx context.Context, key string) bool {
 	admission, _ := ctx.Value(mutationPathAdmissionKey{}).(*mutationPathAdmission)
 	for ; admission != nil; admission = admission.parent {
 		if !admission.released.Load() {
+			if admission.singleKey != "" && admission.singleKey == key {
+				return true
+			}
 			if _, ok := admission.keys[key]; ok {
 				return true
 			}
@@ -356,9 +366,6 @@ func acquireMutationPathKeyWithMeta(ctx context.Context, path string, meta mutat
 				return nil, err
 			}
 			now := time.Now()
-			if meta.mutationID == "" && seq == 0 {
-				seq = mutationLockSequence.Add(1)
-			}
 			entry.held = true
 			entry.operation = meta.operation
 			entry.mutationID = meta.mutationID
@@ -439,6 +446,29 @@ func acquireMutationPathKeyWithMeta(ctx context.Context, path string, meta mutat
 // order prevents deadlock between overlapping batches; cancellation while
 // waiting releases every previously acquired path in reverse order.
 func acquireMutationPaths(ctx context.Context, paths []string) (context.Context, func(), error) {
+	if len(paths) == 1 {
+		if err := guardGitMetadataMutation(ctx, paths[0]); err != nil {
+			return ctx, nil, err
+		}
+		if err := guardCheckoutMutationPath(ctx, paths[0]); err != nil {
+			return ctx, nil, err
+		}
+		key := pathkey.MutationKey(paths[0])
+		if mutationPathAdmitted(ctx, key) {
+			return ctx, func() {}, nil
+		}
+		release, err := acquireMutationPathKeyWithMeta(ctx, key, mutationLockMetaFrom(ctx))
+		if err != nil {
+			return ctx, nil, err
+		}
+		parent, _ := ctx.Value(mutationPathAdmissionKey{}).(*mutationPathAdmission)
+		admission := &mutationPathAdmission{singleKey: key, parent: parent}
+		return context.WithValue(ctx, mutationPathAdmissionKey{}, admission), func() {
+			if admission.released.CompareAndSwap(false, true) {
+				release()
+			}
+		}, nil
+	}
 	unique := make(map[string]struct{}, len(paths))
 	ordered := make([]string, 0, len(paths))
 	for _, path := range paths {
@@ -461,9 +491,12 @@ func acquireMutationPaths(ctx context.Context, paths []string) (context.Context,
 		ordered = append(ordered, key)
 	}
 	sort.Strings(ordered)
+	if len(ordered) == 0 {
+		return ctx, func() {}, nil
+	}
 
 	meta := mutationLockMetaFrom(ctx)
-	if meta.mutationID == "" && meta.mutationSeq == 0 && len(ordered) > 0 {
+	if meta.mutationID == "" && meta.mutationSeq == 0 && len(ordered) > 1 {
 		meta.mutationSeq = mutationLockSequence.Add(1)
 	}
 	releases := make([]func(), 0, len(ordered))
