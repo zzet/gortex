@@ -158,6 +158,7 @@ func TestImportRoutePrewarmAdmitsForegroundAndRetainsGuards(t *testing.T) {
 					return ctx, err
 				},
 			}
+			lane.resumeFlip = func(ctx context.Context) (context.Context, error) { return lane.resume(ctx, false) }
 			ctx = context.WithValue(ctx, importBuildLaneKey{}, lane)
 			c.prewarm = func(ctx context.Context, ids []int64) {
 				if !c.leases.InUse(id) {

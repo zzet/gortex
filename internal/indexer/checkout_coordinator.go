@@ -1756,6 +1756,21 @@ func (c *CheckoutCoordinator) cycle(ctx context.Context) (walPaused bool) {
 			ctx, laneYield = armBackgroundLaneYield(ctx, c.gate, 0)
 		}
 		defer laneYield.close()
+		reacquire := func(ctx context.Context, acquire func(context.Context) (func(), error)) (context.Context, error) {
+			next, err := acquire(ctx)
+			if err != nil {
+				if errors.Is(err, ErrFamilyNotAdmitted) {
+					c.admissionDeferred.Store(true)
+				}
+				return ctx, err
+			}
+			withdraw := c.gate.NoteHolder(ViewBuildLaneHolder{
+				Kind: "checkout_import_publication", CheckoutID: c.checkoutID,
+				Priority: viewBuildPriorityLabel(ViewBuildBackground), Root: c.root, Reason: reason,
+			})
+			release = func() { withdraw(); next() }
+			return ctx, nil
+		}
 		ctx = context.WithValue(ctx, importBuildLaneKey{}, &importBuildLane{
 			detach: func() bool {
 				if !laneYield.commit() {
@@ -1765,20 +1780,15 @@ func (c *CheckoutCoordinator) cycle(ctx context.Context) (walPaused bool) {
 				release = func() {}
 				return true
 			},
-			resume: func(ctx context.Context, yieldable bool) (context.Context, error) {
-				next, err := c.gate.AcquireAdmittedForFamily(ctx, ViewBuildBackground, c.selectionRequests(), c.ticketDemand.Load, c.familyID)
-				if err != nil {
-					if errors.Is(err, ErrFamilyNotAdmitted) {
-						c.admissionDeferred.Store(true)
-					}
-					return ctx, err
-				}
-				withdraw := c.gate.NoteHolder(ViewBuildLaneHolder{
-					Kind: "checkout_import_publication", CheckoutID: c.checkoutID,
-					Priority: viewBuildPriorityLabel(ViewBuildBackground), Root: c.root, Reason: reason,
+			resume: func(ctx context.Context, _ bool) (context.Context, error) {
+				return reacquire(ctx, func(ctx context.Context) (func(), error) {
+					return c.gate.AcquireAdmittedForFamily(ctx, ViewBuildBackground, c.selectionRequests(), c.ticketDemand.Load, c.familyID)
 				})
-				release = func() { withdraw(); next() }
-				return ctx, nil
+			},
+			resumeFlip: func(ctx context.Context) (context.Context, error) {
+				return reacquire(ctx, func(ctx context.Context) (func(), error) {
+					return c.gate.AcquireFlipForFamily(ctx, c.selectionRequests(), c.ticketDemand.Load, c.familyID)
+				})
 			},
 			arm: func(ctx context.Context) error {
 				var err error
@@ -3715,8 +3725,12 @@ func (c *CheckoutCoordinator) reconcileDirtySlot(
 	if err != nil {
 		return err
 	}
+	// Once the slot is routed the cycle has nothing left to write. Queueing for
+	// the lane again would only keep the cycle lock from the checkout's next
+	// edit, and a refusal would report the routed layer as a failed cycle.
+	routed := false
 	defer func() {
-		if ctx.Err() == nil {
+		if ctx.Err() == nil && !routed {
 			_, err := resumeImportBuildLane(ctx, false)
 			if slotErr == nil {
 				slotErr = err
@@ -3788,6 +3802,7 @@ func (c *CheckoutCoordinator) reconcileDirtySlot(
 		out.DirtyReused = true
 		out.DirtyGenerationID = cached
 		c.retainDirty(ctx, key, cached)
+		routed = true
 		c.releaseImportPublicationLane(ctx)
 		c.releaseDirtyChain(ctx, previous, cached)
 		return nil
@@ -3837,6 +3852,7 @@ func (c *CheckoutCoordinator) reconcileDirtySlot(
 	// the row cannot render — dead weight in a bounded cache, evicting an
 	// entry that could still be hit.
 	c.retainDirty(ctx, builtKey, generationID)
+	routed = true
 	c.releaseImportPublicationLane(ctx)
 	c.releaseDirtyChain(ctx, previous, generationID)
 	if out.DirtyBatchRemaining > 0 {
@@ -4223,7 +4239,8 @@ func (c *CheckoutCoordinator) flip(
 	// Warming an already sealed generation is read-only and may outlast an
 	// interactive request. An import retains its checkout/preparation ownership
 	// but gives back the physical lane until the guarded route mutation below.
-	if lane, _ := ctx.Value(importBuildLaneKey{}).(*importBuildLane); lane != nil {
+	lane, _ := ctx.Value(importBuildLaneKey{}).(*importBuildLane)
+	if lane != nil {
 		if c.leases != nil {
 			pin := c.leases.Acquire(generationID)
 			defer pin.Release()
@@ -4231,10 +4248,12 @@ func (c *CheckoutCoordinator) flip(
 		lane.leave()
 	}
 	c.prewarmRoute(ctx, route, slot, generationID)
-	var admissionErr error
-	ctx, admissionErr = resumeImportBuildLane(ctx, false)
-	if admissionErr != nil {
-		return admissionErr
+	if lane != nil {
+		var admissionErr error
+		ctx, admissionErr = lane.reenterForFlip(ctx)
+		if admissionErr != nil {
+			return admissionErr
+		}
 	}
 	// The builder publishes as its last step, so a generation reaching here is
 	// already ready and PublishAndRoute — which publishes and then flips —

@@ -1,0 +1,163 @@
+//go:build !gortex_indexer_sharded || gortex_indexer_shard2
+
+package indexer
+
+import (
+	"context"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/require"
+	"github.com/zzet/gortex/internal/graph/store_sqlite"
+)
+
+// flipContention parks a background cycle inside the route prewarm of one
+// slot, where it has published a generation and given the build lane back,
+// and puts another checkout's builds in front of it: one holds the lane and
+// one is queued. The queued build keeps the lane once it is granted, so
+// anything the cycle still needs the lane for afterwards never happens.
+type flipContention struct {
+	gate        *ViewBuildGate
+	releaseHeld func()
+	resume      func()
+	// nextGranted closes once the queued build holds the lane.
+	nextGranted <-chan struct{}
+	cycleDone   <-chan struct{}
+}
+
+func contendForFlip(t *testing.T, c *CheckoutCoordinator, slot store_sqlite.RouteSlot) flipContention {
+	t.Helper()
+	ctx, cancel := context.WithCancel(t.Context())
+	entered, resume := make(chan struct{}), make(chan struct{})
+	var enterOnce, resumeOnce sync.Once
+	wantGenerations := 2
+	if slot == store_sqlite.RouteSlotCommit {
+		wantGenerations = 1
+	}
+	c.prewarm = func(ctx context.Context, generations []int64) {
+		if len(generations) != wantGenerations {
+			return
+		}
+		enterOnce.Do(func() { close(entered) })
+		select {
+		case <-resume:
+		case <-ctx.Done():
+		}
+	}
+	cycleDone, nextGranted, nextDone := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	contention := flipContention{
+		gate: c.gate, nextGranted: nextGranted, cycleDone: cycleDone,
+		resume: func() { resumeOnce.Do(func() { close(resume) }) },
+	}
+	go func() { defer close(cycleDone); c.cycle(ctx) }()
+	semanticMotionReceive(t, entered)
+
+	held, err := c.gate.Acquire(ctx, ViewBuildInteractive)
+	require.NoError(t, err, "the prewarm must not hold the build lane")
+	contention.releaseHeld = held
+	go func() {
+		defer close(nextDone)
+		release, err := c.gate.Acquire(ctx, ViewBuildInteractive)
+		if err != nil {
+			return
+		}
+		close(nextGranted)
+		<-ctx.Done()
+		release()
+	}()
+	t.Cleanup(func() {
+		contention.resume()
+		cancel()
+		held()
+		for _, done := range []<-chan struct{}{nextDone, cycleDone} {
+			select {
+			case <-done:
+			case <-time.After(10 * time.Second):
+				t.Error("a contender did not stop")
+			}
+		}
+	})
+	require.Eventually(t, func() bool { return c.gate.Stats().InteractiveQueued == 1 }, 10*time.Second, time.Millisecond)
+	return contention
+}
+
+// queueFlip lets the prewarm return and waits until the cycle asks for the
+// lane again, behind the build already queued for it.
+func (f flipContention) queueFlip(t *testing.T) {
+	t.Helper()
+	f.resume()
+	require.Eventually(t, func() bool { return f.gate.Stats().BackgroundQueued == 1 }, 10*time.Second, time.Millisecond,
+		"the flip never asked for the build lane")
+}
+
+// A background cycle that has published its working-tree layer owes the
+// checkout one route flip. Queued as an ordinary background build, the flip
+// waited out other checkouts' edits, and the cycle then queued a second time
+// with nothing left to write, holding the checkout's cycle lock throughout: an
+// edit of this checkout could not start until both waits were over.
+func TestBackgroundDirtyFlipDoesNotWaitForQueuedBuilds(t *testing.T) {
+	f, c, l := newCheckoutMutationFixture(t)
+	before := f.route()
+	builderWriteFile(t, f.worktree, "helper.go", "package fixture\n\nfunc FlippedHelper() {}\n")
+	contention := contendForFlip(t, c, store_sqlite.RouteSlotDirty)
+	require.Equal(t, before, f.route(), "the parked flip must not have moved the route")
+
+	type admission struct {
+		mutation *CheckoutMutation
+		err      error
+	}
+	edit := make(chan admission, 1)
+	incarnation := byteFixtureIncarnation(t, f)
+	go func() {
+		mutation, err := l.BeginCheckoutPhysicalMutation(t.Context(), f.checkoutID, f.worktree, incarnation)
+		edit <- admission{mutation, err}
+	}()
+	require.Eventually(t, func() bool {
+		c.byteMu.Lock()
+		defer c.byteMu.Unlock()
+		return c.byteDemand == 1
+	}, 10*time.Second, time.Millisecond, "the edit never asked for the checkout")
+
+	contention.queueFlip(t)
+	contention.releaseHeld()
+	semanticMotionReceive(t, contention.nextGranted)
+	after := f.route()
+	require.NotEqual(t, before.DirtyGenerationID, after.DirtyGenerationID,
+		"another checkout's queued build was granted before the published layer was routed")
+
+	// The queued build keeps the lane from here on.
+	semanticMotionReceive(t, contention.cycleDone)
+	admitted := semanticMotionReceive(t, edit)
+	require.NoError(t, admitted.err)
+	admitted.mutation.Close()
+	require.Equal(t, after.DirtyGenerationID, f.route().DirtyGenerationID)
+}
+
+// The commit slot's flip is the same publication step. The working-tree build
+// that follows it in the cycle is an ordinary background build, so it still
+// gives the lane up to the edit that was waiting.
+func TestBackgroundCommitFlipDoesNotWaitForQueuedBuilds(t *testing.T) {
+	f := newCoordinatorFixture(t)
+	gate := NewViewBuildGate()
+	gate.Open()
+	outcomes := make(chan CheckoutCycle, 1)
+	c := f.coordinator(t, CheckoutCoordinatorConfig{
+		Gate: gate, Debounce: time.Hour, debounceDemand: true,
+		cycleDone: func(out CheckoutCycle) { outcomes <- out },
+	})
+	contention := contendForFlip(t, c, store_sqlite.RouteSlotCommit)
+
+	contention.queueFlip(t)
+	contention.releaseHeld()
+	semanticMotionReceive(t, contention.nextGranted)
+	route := f.route()
+	require.Positive(t, route.CommitGenerationID,
+		"another checkout's queued build was granted before the published commit layer was routed")
+	semanticMotionReceive(t, contention.cycleDone)
+	out := semanticMotionReceive(t, outcomes)
+	require.NoError(t, out.Err)
+	require.True(t, out.Rescheduled)
+	require.Equal(t, laneYieldedToInteractive, out.YieldedTo)
+	require.Zero(t, f.route().DirtyGenerationID)
+}
