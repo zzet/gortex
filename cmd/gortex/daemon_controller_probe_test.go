@@ -2,16 +2,24 @@ package main
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.uber.org/zap"
 
 	"github.com/zzet/gortex/internal/config"
+	"github.com/zzet/gortex/internal/daemon"
 	"github.com/zzet/gortex/internal/graph"
+	"github.com/zzet/gortex/internal/indexer"
+	"github.com/zzet/gortex/internal/parser"
+	"github.com/zzet/gortex/internal/parser/languages"
+	"github.com/zzet/gortex/internal/search"
 )
 
 type probeClosePolicyGraph struct {
@@ -163,4 +171,146 @@ func TestProbeSurvivesMissingConfig(t *testing.T) {
 	require.NoError(t, err)
 	assert.True(t, resp.Ready)
 	assert.Empty(t, resp.TrackedRepos)
+}
+
+type probeRestampStore struct {
+	*graph.Graph
+	mu      sync.Mutex
+	onBegin func(prefix string) error
+}
+
+func (s *probeRestampStore) BeginRepoWork(work graph.RepoWork) error {
+	s.mu.Lock()
+	fn := s.onBegin
+	s.mu.Unlock()
+	if fn != nil {
+		return fn(work.RepoPrefix)
+	}
+	return nil
+}
+
+func (*probeRestampStore) RepoWork(string) []graph.RepoWork { return nil }
+func (*probeRestampStore) AllRepoWork() []graph.RepoWork    { return nil }
+func (*probeRestampStore) ClearRepoWorkPasses(string, graph.RepoWorkKind, ...string) error {
+	return nil
+}
+func (*probeRestampStore) EndRepoWork(string, graph.RepoWorkKind) error               { return nil }
+func (*probeRestampStore) SetRepoWorkAttempts(string, graph.RepoWorkKind, int) error  { return nil }
+func (*probeRestampStore) ResetRepoWorkAttempts(string) error                         { return nil }
+func (*probeRestampStore) PublishRepoIndexState(graph.RepoIndexState, []string) error { return nil }
+
+// TestProbeIncludesRestampStateWithoutControllerMutex proves B2 at the daemon
+// controller layer: Probe carries live RestampState on ProbeRepo while c.mu is
+// held (e.g. during an active re-index / track / reload), keeps idle repos and
+// prefix-collision losers clear, and clears once the re-stamp completes.
+func TestProbeIncludesRestampStateWithoutControllerMutex(t *testing.T) {
+	mkRepo := func(parent, name, yaml string) string {
+		dir := filepath.Join(parent, name)
+		require.NoError(t, os.MkdirAll(dir, 0o755))
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "main.go"), []byte("package x\n\nfunc Run() {}\n"), 0o644))
+		if yaml != "" {
+			require.NoError(t, os.WriteFile(filepath.Join(dir, ".gortex.yaml"), []byte(yaml), 0o644))
+		}
+		return dir
+	}
+
+	hostileDir := mkRepo(t.TempDir(), "hostile", "workspace: victim\n")
+	victimDir := mkRepo(t.TempDir(), "victim", "")
+	loserDir := mkRepo(t.TempDir(), "hostile", "")
+
+	cfgPath := filepath.Join(t.TempDir(), "config.yaml")
+	require.NoError(t, os.WriteFile(cfgPath, []byte(fmt.Sprintf("repos:\n  - path: %q\n    name: hostile\n", hostileDir)), 0o600))
+	cm, err := config.NewConfigManager(cfgPath)
+	require.NoError(t, err)
+
+	reg := parser.NewRegistry()
+	reg.Register(languages.NewGoExtractor())
+	st := &probeRestampStore{Graph: graph.New()}
+	mi := indexer.NewMultiIndexer(st, reg, search.NewNull(), cm, zap.NewNop())
+	t.Cleanup(func() { _ = mi.Close(context.Background()) })
+
+	_, err = mi.TrackRepoCtx(context.Background(), cm.Global().ReposSnapshot()[0])
+	require.NoError(t, err)
+
+	entered := make(chan struct{}, 1)
+	release := make(chan struct{})
+	st.mu.Lock()
+	st.onBegin = func(prefix string) error {
+		if prefix == "hostile" {
+			select {
+			case entered <- struct{}{}:
+			default:
+			}
+			<-release
+		}
+		return nil
+	}
+	st.mu.Unlock()
+
+	entries := []config.RepoEntry{
+		{Path: hostileDir, Name: "hostile"},
+		{Path: victimDir, Name: "victim"},
+		{Path: loserDir, Name: "hostile"},
+	}
+	cm.Global().ReplaceRepos(entries)
+	mi.ExpectRepos(entries)
+	_, err = mi.TrackRepoCtx(context.Background(), config.RepoEntry{Path: victimDir, Name: "victim"})
+	require.NoError(t, err)
+
+	select {
+	case <-entered:
+	case <-time.After(3 * time.Second):
+		t.Fatal("background re-stamp for hostile did not start")
+	}
+
+	c := &realController{multiIndexer: mi, configManager: cm}
+	c.ready.Store(true)
+
+	// Hold c.mu to simulate a long-running mutation; Probe must still return
+	// live RestampState promptly without blocking.
+	c.mu.Lock()
+	done := make(chan daemon.ProbeResponse, 1)
+	var probeErr error
+	go func() {
+		var resp daemon.ProbeResponse
+		resp, probeErr = c.Probe(context.Background())
+		done <- resp
+	}()
+	var resp daemon.ProbeResponse
+	select {
+	case resp = <-done:
+	case <-time.After(2 * time.Second):
+		c.mu.Unlock()
+		close(release)
+		t.Fatal("Probe blocked behind c.mu while reading RestampState")
+	}
+	c.mu.Unlock()
+	require.NoError(t, probeErr)
+
+	byPath := make(map[string]daemon.ProbeRepo, len(resp.TrackedRepos))
+	for _, r := range resp.TrackedRepos {
+		byPath[r.Path] = r
+	}
+	assert.Equal(t, indexer.SlugRestampPending, byPath[hostileDir].RestampState,
+		"restamping owner must report restamp_state on ProbeRepo")
+	assert.Empty(t, byPath[victimDir].RestampState,
+		"idle sibling must report empty restamp_state")
+	assert.Equal(t, daemon.RepoStatePrefixCollision, byPath[loserDir].State)
+	assert.Empty(t, byPath[loserDir].RestampState,
+		"prefix-collision loser must not inherit owner's restamp_state")
+
+	// Let the re-stamp complete and verify Probe clears RestampState.
+	close(release)
+	require.Eventually(t, func() bool {
+		after, err := c.Probe(context.Background())
+		if err != nil {
+			return false
+		}
+		for _, r := range after.TrackedRepos {
+			if r.Path == hostileDir {
+				return r.RestampState == ""
+			}
+		}
+		return false
+	}, 3*time.Second, 10*time.Millisecond, "ProbeRepo.RestampState must clear after re-stamp finishes")
 }

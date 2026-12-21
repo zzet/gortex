@@ -1,3 +1,5 @@
+//go:build !gortex_indexer_sharded || gortex_indexer_shard2
+
 package indexer
 
 import (
@@ -111,26 +113,6 @@ func (g *providesScanGraph) EdgesByKind(kind graph.EdgeKind) iter.Seq[*graph.Edg
 		g.scans++
 	}
 	return g.Graph.EdgesByKind(kind)
-}
-
-// providesChainLayer can place a source outside the paths the layer covers.
-type providesChainLayer struct {
-	*graph.OverlayLayer
-	generation int64
-	detached   *graph.Node
-}
-
-func (l *providesChainLayer) GenerationID() int64 { return l.generation }
-
-func (l *providesChainLayer) OwnsNodeIdentity(id string) bool {
-	return (l.detached != nil && id == l.detached.ID) || l.OverlayLayer.OwnsNodeIdentity(id)
-}
-
-func (l *providesChainLayer) NodeByID(id string) *graph.Node {
-	if l.detached != nil && id == l.detached.ID {
-		return l.detached
-	}
-	return l.OverlayLayer.NodeByID(id)
 }
 
 // unlistedChainLayer is a chain layer that cannot list the identities it owns,

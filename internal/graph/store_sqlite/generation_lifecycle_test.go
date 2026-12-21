@@ -568,7 +568,7 @@ func newCatalogAdmissionAdoptionFixture(t *testing.T, named bool) (*catalogAdmis
 		request.BuildID = "control-build"
 		request.BuildToken = "control-build-token"
 	}
-	if err := f.c.AdoptRefViewGeneration(f.ctx, request); err != nil {
+	if _, err := f.c.AdoptRefViewGeneration(f.ctx, request); err != nil {
 		t.Fatalf("SETUP healthy adoption named=%v rejected: %v", named, err)
 	}
 	want := view
@@ -611,7 +611,7 @@ func TestCatalogRefAdmissionAdoptRejectsRetiring(t *testing.T) {
 			}
 			request.GenerationID = f.retiring
 			check := catalogAdmissionRefNoWrites(t, f)
-			err := f.c.AdoptRefViewGeneration(f.ctx, request)
+			_, err := f.c.AdoptRefViewGeneration(f.ctx, request)
 			t.Logf("retiring adoption named=%v result=%v", named, err)
 			if err == nil {
 				t.Error("actual AdoptRefViewGeneration accepted retiring target")
@@ -659,7 +659,7 @@ func TestCatalogRefAdmissionAdoptStaleControls(t *testing.T) {
 					request.ExpectedRouteEpoch--
 				}
 				check := catalogAdmissionRefNoWrites(t, f)
-				err := f.c.AdoptRefViewGeneration(f.ctx, request)
+				_, err := f.c.AdoptRefViewGeneration(f.ctx, request)
 				t.Logf("stale adoption named=%v reason=%s result=%v", named, reason, err)
 				if !errors.Is(err, ErrCatalogStaleGuard) {
 					t.Errorf("stale adoption error masked by retiring target: %v", err)

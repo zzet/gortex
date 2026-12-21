@@ -1,7 +1,9 @@
 package indexer
 
 import (
+	"context"
 	"path/filepath"
+	"sync"
 	"time"
 )
 
@@ -293,9 +295,127 @@ func (mw *MultiWatcher) TierState(path string) MutationTierState {
 	return MutationTierState{}
 }
 
-// RelationsPending reports a restarted workspace's shared resolver boundary.
-// The early serving boundary can precede cross-repository reference binding.
-func (mi *MultiIndexer) RelationsPending() bool { return mi.relationsPending.Load() }
+// RelationsPending reports whether the workspace's shared cross-repository
+// resolver boundary has not yet published — either startup warmup resolution
+// or a background failed-repository recovery awaiting ResolveRecoveredRepo.
+func (mi *MultiIndexer) RelationsPending() bool {
+	return mi != nil && (mi.relationsPending.Load() || mi.recoveryRelationsPending.Load() > 0)
+}
+
+// BeginRecoveryRelations marks cross-repository relationships pending while a
+// failed repository is being reloaded and until ResolveRecoveredRepo publishes
+// cleanly (or the load itself fails without admitting the repository). The
+// returned finish func is idempotent.
+func (mi *MultiIndexer) BeginRecoveryRelations() func() {
+	if mi == nil {
+		return func() {}
+	}
+	mi.recoveryRelationsPending.Add(1)
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			mi.recoveryRelationsPending.Add(-1)
+		})
+	}
+}
+
+type boundRecoveryRelations struct {
+	owner   *Indexer
+	release func()
+}
+
+type recoveryOwnerCaptureKey struct{}
+
+type recoveryOwnerCapture struct {
+	mu     sync.Mutex
+	prefix string
+	owner  *Indexer
+}
+
+// WithRecoveryOwnerCapture attaches a one-shot capture slot to ctx so a
+// recovery TrackRepoCtx / ReconcileRepoCtx records the exact *Indexer it
+// installs under mi.mu at admission time.
+func WithRecoveryOwnerCapture(ctx context.Context) (context.Context, func() (prefix string, owner *Indexer)) {
+	capture := &recoveryOwnerCapture{}
+	return context.WithValue(ctx, recoveryOwnerCaptureKey{}, capture), func() (string, *Indexer) {
+		capture.mu.Lock()
+		defer capture.mu.Unlock()
+		return capture.prefix, capture.owner
+	}
+}
+
+func recordRecoveryOwnerCapture(ctx context.Context, prefix string, owner *Indexer) {
+	if ctx == nil {
+		return
+	}
+	if capture, ok := ctx.Value(recoveryOwnerCaptureKey{}).(*recoveryOwnerCapture); ok && capture != nil {
+		capture.mu.Lock()
+		capture.prefix = prefix
+		capture.owner = owner
+		capture.mu.Unlock()
+	}
+}
+
+// BindRecoveryRelationsOwner ties a pending recovery-relations release callback
+// to the exact Indexer instance installed for prefix. If that owner is later
+// untracked or replaced (even after background catch-up retries have stopped),
+// release runs once immediately. If owner is already absent or replaced at bind
+// time, release runs immediately and BindRecoveryRelationsOwner returns false.
+func (mi *MultiIndexer) BindRecoveryRelationsOwner(prefix string, owner *Indexer, release func()) bool {
+	if mi == nil || release == nil {
+		return false
+	}
+	if prefix == "" || owner == nil {
+		release()
+		return false
+	}
+	mi.mu.Lock()
+	if mi.indexers[prefix] != owner {
+		mi.mu.Unlock()
+		release()
+		return false
+	}
+	if mi.boundRecoveryRelations == nil {
+		mi.boundRecoveryRelations = make(map[string]*boundRecoveryRelations)
+	}
+	if prev := mi.boundRecoveryRelations[prefix]; prev != nil && prev.release != nil {
+		prev.release()
+	}
+	mi.boundRecoveryRelations[prefix] = &boundRecoveryRelations{owner: owner, release: release}
+	mi.mu.Unlock()
+	return true
+}
+
+// UnbindRecoveryRelationsOwner detaches a previously bound owner cleanup
+// without invoking release (used when ResolveRecoveredRepo has already
+// published and the caller is releasing it directly).
+func (mi *MultiIndexer) UnbindRecoveryRelationsOwner(prefix string, owner *Indexer) {
+	if mi == nil || prefix == "" {
+		return
+	}
+	mi.mu.Lock()
+	if bound := mi.boundRecoveryRelations[prefix]; bound != nil && (owner == nil || bound.owner == owner) {
+		delete(mi.boundRecoveryRelations, prefix)
+	}
+	mi.mu.Unlock()
+}
+
+// releaseBoundRecoveryRelationsLocked releases any pending recovery-relations
+// debt owned by a previous Indexer for prefix when prefix is removed (newOwner
+// == nil) or replaced by a different Indexer. Caller holds mi.mu.
+func (mi *MultiIndexer) releaseBoundRecoveryRelationsLocked(prefix string, newOwner *Indexer) {
+	if mi == nil || mi.boundRecoveryRelations == nil {
+		return
+	}
+	bound := mi.boundRecoveryRelations[prefix]
+	if bound == nil || (newOwner != nil && bound.owner == newOwner) {
+		return
+	}
+	delete(mi.boundRecoveryRelations, prefix)
+	if bound.release != nil {
+		bound.release()
+	}
+}
 
 // TierState reads a ticket's live stamps; the ticket survives waiter removal.
 func (t *MutationTicket) TierState() MutationTierState {

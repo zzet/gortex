@@ -111,10 +111,10 @@ func generatedPeerExists(ctx *Context, fp string) bool {
 // Penalty multiplier constants — exported so config / debug surfaces
 // can refer to them without re-deriving the rubric.
 const (
-	PathPenaltyTest      = 0.3
-	PathPenaltyGenerated = 0.4
-	PathPenaltyCompat    = 0.5
-	PathPenaltyExamples  = 0.5
+	PathPenaltyTest        = 0.3
+	PathPenaltyGenerated   = 0.4
+	PathPenaltyCompat      = 0.5
+	PathPenaltyExamples    = 0.5
 	PathPenaltyTypeDecl    = 0.7
 	PathPenaltyReexport    = 0.7
 	PathPenaltyModuleEntry = 0.9

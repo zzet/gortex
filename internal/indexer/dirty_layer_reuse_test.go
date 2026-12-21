@@ -1,3 +1,5 @@
+//go:build !gortex_indexer_sharded || gortex_indexer_shard2
+
 package indexer
 
 import (
@@ -26,36 +28,6 @@ import (
 // declared limitation of the item: a daemon restart between two identical
 // dirty states pays one rebuild. TestCoordinatorAdoptsAStoredCommitLayerAfterRestart
 // is the commit-layer twin that does survive, for contrast.
-
-// editWorktreeFile overwrites one file in the checkout and returns a func that
-// puts the original bytes back. Restoring the bytes is what makes the working
-// tree's content fingerprint equal to what it was: the fingerprint hashes the
-// reported effective content over HEAD's tree, so a file whose bytes are back
-// to HEAD's leaves git reporting nothing at all.
-func editWorktreeFile(t *testing.T, root, name, content string) func() {
-	t.Helper()
-	path := filepath.Join(root, name)
-	before, err := os.ReadFile(path)
-	if err != nil {
-		t.Fatalf("read %s: %v", path, err)
-	}
-	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
-		t.Fatalf("write %s: %v", path, err)
-	}
-	return func() {
-		t.Helper()
-		if err := os.WriteFile(path, before, 0o644); err != nil {
-			t.Fatalf("restore %s: %v", path, err)
-		}
-	}
-}
-
-const editedIsland = `package fixture
-
-func Island() {
-	Helper()
-}
-`
 
 // TestUndoReusesTheRetainedDirtyLayer is the dirty-layer reuse acceptance case.
 //

@@ -1,3 +1,5 @@
+//go:build !gortex_mcp_sharded || gortex_mcp_shard1
+
 package mcp
 
 import (
@@ -17,44 +19,6 @@ import (
 // tests pin that it reads the request's reader rather than the server's
 // base store, and that two handlers sitting on top of it — audit_health
 // and get_architecture — report the overlay's state.
-
-const (
-	spineHandlerID = "p/handler.go::Handle"
-	spineProcessID = "p/service.go::Process"
-	spineRetiredID = "p/service.go::Retired"
-	spineServiceFl = "p/service.go"
-)
-
-// overlaySpineFixture wires a handler-capable server over a two-file base
-// graph plus the layer an editor session would push: service.go is
-// re-parsed with Process moved down the file and Retired deleted.
-func overlaySpineFixture(t *testing.T) (*Server, *graph.OverlayLayer) {
-	t.Helper()
-	g := graph.New()
-	g.AddNode(&graph.Node{ID: spineHandlerID, Name: "Handle", Kind: graph.KindFunction, FilePath: "p/handler.go", Language: "go", StartLine: 5})
-	g.AddNode(&graph.Node{ID: spineProcessID, Name: "Process", Kind: graph.KindFunction, FilePath: spineServiceFl, Language: "go", StartLine: 7})
-	g.AddNode(&graph.Node{ID: spineRetiredID, Name: "Retired", Kind: graph.KindFunction, FilePath: spineServiceFl, Language: "go", StartLine: 30})
-	g.AddEdge(&graph.Edge{From: spineHandlerID, To: spineProcessID, Kind: graph.EdgeCalls})
-	g.AddEdge(&graph.Edge{From: spineHandlerID, To: spineRetiredID, Kind: graph.EdgeCalls})
-
-	layer := graph.NewOverlayLayer()
-	layer.MarkFile(spineServiceFl, false)
-	layer.AddNode(spineServiceFl, &graph.Node{
-		ID: spineProcessID, Name: "Process", Kind: graph.KindFunction,
-		FilePath: spineServiceFl, Language: "go", StartLine: 70,
-	})
-	layer.MarkRemoved("Retired", spineRetiredID)
-
-	srv := &Server{
-		graph:      g,
-		session:    newSessionState(),
-		sessions:   newSessionMap(),
-		tokenStats: &tokenStats{},
-		symHistory: &symbolHistory{entries: make(map[string][]SymbolModification)},
-		toolScopes: newScopeRegistry(),
-	}
-	return srv, layer
-}
 
 // spineLineByID indexes a scoped-node slice by ID → start line, so one
 // map answers both "is the symbol there" and "whose payload is it".

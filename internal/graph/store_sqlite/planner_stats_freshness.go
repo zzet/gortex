@@ -511,6 +511,9 @@ func (s *Store) recycleStatsReadPools() {
 	if s.backgroundDB != s.db {
 		recycleStatsReadPool(s.backgroundDB, s.writerDB)
 	}
+	if s.catalogDB != nil && s.catalogDB != s.db && s.catalogDB != s.backgroundDB {
+		recycleStatsReadPool(s.catalogDB, s.writerDB)
+	}
 }
 
 // recycleStatsReadPool drops a reader's idle connections after

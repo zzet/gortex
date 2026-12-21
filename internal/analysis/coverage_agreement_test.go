@@ -51,9 +51,9 @@ func TestCoverageVocabulariesAgree(t *testing.T) {
 			require.Contains(t, impact.TestFiles, c.test,
 				"the per-file review rows read coverage off TestFiles")
 
-			require.True(t, hasCoveringTest(g, prodID),
-				"the risk receipt reads coverage off the tests edge")
-			require.Zero(t, ScorePRRisk(g, PRRiskInput{SymbolIDs: []string{prodID}}).UncoveredSymbols)
+			risk := ScorePRRisk(g, PRRiskInput{SymbolIDs: []string{prodID}})
+			require.False(t, risk.Incomplete)
+			require.Zero(t, risk.UncoveredSymbols, "the risk receipt reads coverage off the tests edge")
 		})
 	}
 }

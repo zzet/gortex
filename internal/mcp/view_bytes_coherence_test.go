@@ -1,3 +1,5 @@
+//go:build !gortex_mcp_sharded || gortex_mcp_shard1
+
 package mcp
 
 import (
@@ -60,18 +62,6 @@ func coherenceReadFile(t *testing.T, srv *Server, view *requestView, path string
 		t.Fatalf("read_file through the bound view: %v", err)
 	}
 	return res
-}
-
-// coherenceRider is the rider a routed request carries: exact, and naming the
-// checkout it was routed to.
-func coherenceRider(checkoutID string) *graphview.ViewRider {
-	actual := "worktree:" + checkoutID
-	return &graphview.ViewRider{
-		RequestedView: actual,
-		ActualView:    actual,
-		CheckoutID:    checkoutID,
-		Exact:         true,
-	}
 }
 
 // withdrawnWorkingTreeView is the shape the race produces, built the way

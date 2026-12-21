@@ -1,3 +1,5 @@
+//go:build !gortex_mcp_sharded || gortex_mcp_shard2
+
 package mcp
 
 import (
@@ -156,6 +158,125 @@ func TestCapReadFileContentHonorsBudgetAndUTF8(t *testing.T) {
 	}
 }
 
+func TestReadSymbolsFileReturnsSymbolInventory(t *testing.T) {
+	srv, _ := setupTestServer(t)
+	call := func(args map[string]any) *mcpgo.CallToolResult {
+		t.Helper()
+		req := mcpgo.CallToolRequest{}
+		req.Params.Name = "read"
+		req.Params.Arguments = args
+		res, err := srv.handleFacade(context.Background(), "read", req)
+		require.NoError(t, err)
+		return res
+	}
+
+	metadataOnly := call(map[string]any{
+		"operation": "symbols",
+		"target":    map[string]any{"file": "main.go"},
+		"output":    map[string]any{"format": "json"},
+	})
+	require.False(t, metadataOnly.IsError, toolResultText(metadataOnly))
+	payload := unmarshalResult(t, metadataOnly)
+	require.NotContains(t, payload, "content", "read.symbols target.file must return a symbol inventory, not file contents")
+	rows, ok := payload["symbols"].([]any)
+	require.True(t, ok, "read.symbols target.file must return symbols rows: %s", toolResultText(metadataOnly))
+	require.Equal(t, float64(len(rows)), payload["total"])
+
+	ids := make([]string, 0, len(rows))
+	for _, raw := range rows {
+		row, ok := raw.(map[string]any)
+		require.True(t, ok)
+		id, _ := row["id"].(string)
+		require.NotEmpty(t, id, "each inventory row must carry its symbol ID")
+		require.NotContains(t, row, "source", "target.file must default to a metadata-only inventory")
+		ids = append(ids, id)
+	}
+	require.ElementsMatch(t, []string{
+		"main.go::Config",
+		"main.go::Config.Port",
+		"main.go::main",
+		"main.go::helper",
+	}, ids)
+
+	explicitlyMetadataOnly := call(map[string]any{
+		"operation": "symbols",
+		"target":    map[string]any{"file": "main.go"},
+		"options":   map[string]any{"include_source": false},
+		"output":    map[string]any{"format": "json"},
+	})
+	require.False(t, explicitlyMetadataOnly.IsError, toolResultText(explicitlyMetadataOnly))
+	explicitPayload := unmarshalResult(t, explicitlyMetadataOnly)
+	explicitRows, ok := explicitPayload["symbols"].([]any)
+	require.True(t, ok)
+	for _, raw := range explicitRows {
+		row, ok := raw.(map[string]any)
+		require.True(t, ok)
+		require.NotContains(t, row, "source", "options.include_source:false must stay metadata-only")
+	}
+
+	withSource := call(map[string]any{
+		"operation": "symbols",
+		"target":    map[string]any{"file": "main.go"},
+		"options":   map[string]any{"include_source": true},
+		"output":    map[string]any{"format": "json"},
+	})
+	require.False(t, withSource.IsError, toolResultText(withSource))
+	require.Contains(t, toolResultText(withSource), "func helper() {}",
+		"options.include_source:true opts into source for target.file")
+
+	// The selector-driven default still reads the file body; only read.symbols
+	// resolves the file to its definitions.
+	fileRead := call(map[string]any{
+		"operation": "file",
+		"target":    map[string]any{"file": "main.go"},
+		"output":    map[string]any{"format": "json"},
+	})
+	require.False(t, fileRead.IsError, toolResultText(fileRead))
+	require.Contains(t, unmarshalResult(t, fileRead), "content")
+}
+
+func TestReadSymbolsFileRefusalsAndCapabilityAgree(t *testing.T) {
+	srv, _ := setupTestServer(t)
+	spec, ok := srv.facades.operation("read", "symbols")
+	require.True(t, ok)
+	capability := srv.facadeCapability(spec, true)
+	schema := facadeSchemaMapForTest(t, capability["input_schema"])
+	target := schema["properties"].(map[string]any)["target"].(map[string]any)
+	require.Contains(t, target["properties"], "file", "read.symbols capability must advertise target.file")
+	require.NoError(t, validateFacadeSchema(schema, map[string]any{
+		"operation": "symbols",
+		"target":    map[string]any{"file": "main.go"},
+	}, "$"))
+	require.NoError(t, validateFacadeSchema(schema, capability["request_shape"], "$"))
+
+	call := func(file any) *mcpgo.CallToolResult {
+		t.Helper()
+		req := mcpgo.CallToolRequest{}
+		req.Params.Name = "read"
+		req.Params.Arguments = map[string]any{
+			"operation": "symbols",
+			"target":    map[string]any{"file": file},
+		}
+		res, err := srv.handleFacade(context.Background(), "read", req)
+		require.NoError(t, err)
+		return res
+	}
+
+	missing := call("missing.go")
+	require.True(t, missing.IsError, "an unindexed file must fail: %s", toolResultText(missing))
+	var structured StructuredError
+	require.NoError(t, json.Unmarshal([]byte(toolResultText(missing)), &structured))
+	require.Equal(t, ErrCodeFileNotIndexed, structured.ErrorCode)
+
+	for _, invalidFile := range []any{"../main.go", 3, ""} {
+		invalid := call(invalidFile)
+		require.True(t, invalid.IsError, "invalid target.file %v must fail: %s", invalidFile, toolResultText(invalid))
+		var invalidErr StructuredError
+		require.NoError(t, json.Unmarshal([]byte(toolResultText(invalid)), &invalidErr))
+		require.Equal(t, ErrCodeInvalidArgument, invalidErr.ErrorCode)
+	}
+}
+
 func TestParseBatchSymbolIDsKeepsArrayElementsAtomic(t *testing.T) {
 	want := []string{
 		"crates/searcher/src/searcher/glue.rs::MultiLine<'s, M, S>.run",
@@ -242,13 +363,15 @@ func TestFacadeCompactDescriptionsAndOperationSchemasAdvertiseTextAndControls(t 
 	srv := setupPresetServer(t, ToolPolicyConfig{Preset: FacadeSurfaceVersion})
 
 	// 1. Verify compact tools/list surfaces key windowing/scoping/output controls
-	// on read and search within the 15 KB ceiling.
+	// on read and search within the compact ceiling (re-based 14950 → 15350
+	// alongside the 15400 ceiling when edit.changes.items gained flat typed
+	// properties in #2601; measured 15325 bytes).
 	reply := srv.MCPServer().HandleMessage(context.Background(),
 		[]byte(`{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}`))
 	require.NotNil(t, reply)
 	raw, err := json.Marshal(reply)
 	require.NoError(t, err)
-	require.LessOrEqual(t, len(raw), 14950, "compact tools/list should leave headroom below 15 KB ceiling")
+	require.LessOrEqual(t, len(raw), 15350, "compact tools/list should leave headroom below the 15400 byte ceiling")
 
 	var listed struct {
 		Result struct {
@@ -260,6 +383,17 @@ func TestFacadeCompactDescriptionsAndOperationSchemasAdvertiseTextAndControls(t 
 	byName := make(map[string]mcpgo.Tool, len(listed.Result.Tools))
 	for _, tool := range listed.Result.Tools {
 		byName[tool.Name] = tool
+	}
+	// Some catalogs (including OMP) display only the first description line.
+	for name, tokens := range map[string][]string{
+		"search":       {"text", "literal by default", "options.regexp:true", "files", "filenames"},
+		"edit":         {"batch", "changes:[", `op:"edit_file"`, "path", "old_string", "new_string"},
+		"capabilities": {`domain:"edit"`, `operation:"batch"`, `detail:"schema"`},
+	} {
+		first, _, _ := strings.Cut(byName[name].Description, "\n")
+		for _, token := range tokens {
+			require.Contains(t, first, token, "%s hides %q from first-line catalogs", name, token)
+		}
 	}
 	readTool, ok := byName["read"]
 	require.True(t, ok, "compact tools/list missing read")

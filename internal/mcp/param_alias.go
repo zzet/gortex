@@ -154,6 +154,9 @@ func resolveParamAlias(key string, real toolParams, args map[string]any) string 
 		if invertsMeaning(keyLower, candidate) {
 			continue
 		}
+		if distinctScopeSelectors(keyLower, candidate) {
+			continue
+		}
 		if d := levenshtein(keyLower, candidate); d > 0 && d <= 2 {
 			candidates[r] = struct{}{}
 		}
@@ -219,6 +222,25 @@ func invertsMeaning(key, candidate string) bool {
 		}
 	}
 	return false
+}
+
+// scopeSelectorKeys name different scopes, not spellings of one: ref is a
+// reference tag, repo a repository prefix. "ref" is two edits from "repo", so
+// the typo matcher used to rewrite a lone ref into repo on a tool that
+// declares only repo, before the guard could report or refuse it (#2289).
+var scopeSelectorKeys = map[string]struct{}{
+	"repo": {}, "project": {}, "ref": {}, "workspace": {}, "scope": {},
+}
+
+// distinctScopeSelectors reports whether key and candidate are two different
+// scope selectors, which the typo matcher must never map onto each other.
+func distinctScopeSelectors(key, candidate string) bool {
+	if key == candidate {
+		return false
+	}
+	_, keyIsSelector := scopeSelectorKeys[key]
+	_, candidateIsSelector := scopeSelectorKeys[candidate]
+	return keyIsSelector && candidateIsSelector
 }
 
 // levenshtein computes the edit distance between two short strings.

@@ -1,12 +1,12 @@
+//go:build !gortex_mcp_sharded || gortex_mcp_shard1
+
 package mcp
 
 import (
-	"regexp"
 	"strings"
 	"testing"
 	"time"
 
-	"github.com/mark3labs/mcp-go/mcp"
 	"github.com/stretchr/testify/require"
 
 	"github.com/zzet/gortex/internal/indexer"
@@ -23,12 +23,6 @@ import (
 //     graph state for which the JSON twin does claim it;
 //   - while relations in a compact answer's scope are pending, the answer
 //     says so on its first line, so compact is never a silent answer.
-
-// compactTierLine matches any in-band tier label the shared renderer writes.
-var compactTierLine = regexp.MustCompile(`^(file|text|declarations|relations|derived): [a-z_]+ \([0-9]+ files\)$`)
-
-// compactPendingFirstLine is the only label a pending compact answer may lead with.
-var compactPendingFirstLine = regexp.MustCompile(`^relations: pending \([1-9][0-9]* files\)$`)
 
 type compactWitnessCall struct {
 	facade string
@@ -84,17 +78,6 @@ func compactWitnessRequest(call compactWitnessCall, compact, requireFresh bool) 
 	}
 	args["output"] = output
 	return args
-}
-
-// compactWitnessPayload is the answer's first text content: the payload a
-// client reads, without the auxiliary session notes that may follow it.
-func compactWitnessPayload(t *testing.T, res *mcp.CallToolResult) string {
-	t.Helper()
-	require.NotNil(t, res)
-	require.NotEmpty(t, res.Content)
-	text, ok := res.Content[0].(mcp.TextContent)
-	require.True(t, ok, "first content is not text: %#v", res.Content[0])
-	return text.Text
 }
 
 // requireNoCompactFreshClaim fails when a compact payload states any tier is

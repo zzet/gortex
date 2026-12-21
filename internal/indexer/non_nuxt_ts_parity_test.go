@@ -1,3 +1,5 @@
+//go:build !gortex_indexer_sharded || gortex_indexer_shard2
+
 package indexer
 
 import (
@@ -94,18 +96,6 @@ func newReindexCountingIndexer(t *testing.T, watchFile string) (*Indexer, *reind
 	cfg.Workers = 1
 	return New(wrapped, reg, cfg, zap.NewNop()), wrapped
 }
-
-const (
-	parityTSConfigBase = `{"compilerOptions":{"baseUrl":"."}}`
-	parityTSConfig     = `{"extends":"./tsconfig.base.json","compilerOptions":{"paths":{"@/*":["src/*"]}}}`
-	parityConsumer     = "import { Example, missing } from '@/provider'\n" +
-		"export function Use(): number { missing(); return Example(); }\n"
-	parityProviderBase = "export function Example(): number { return localA(); }\n" +
-		"export function Caller(): number { return Example(); }\n" +
-		"export function Other(x: number): number { return x; }\n" +
-		"function localA(): number { return 1; }\n" +
-		"function localB(): number { return 2; }\n"
-)
 
 // A non-Nuxt TypeScript save that keeps the provider's exports must not
 // restub, park or re-resolve the importer: its import and call edges into

@@ -34,14 +34,15 @@ func TestDialOrSpawn_SourceKitBuildServerGate(t *testing.T) {
 	root := t.TempDir()
 	t.Setenv(buildServerOptInEnv, "")
 	t.Setenv(SwiftTrustBuildEnv, "1") // the build server gate applies to a server the user turned on
-	useHelper(t, helperCat, 0)
+	useHelper(t, helperLSPGraceful, 0)
 	p := NewProvider(helperCommand(t), helperArgs, []string{"swift"}, true, 2, zap.NewNop())
 	p.spec = &ServerSpec{Name: "sourcekit-lsp", Languages: []string{"swift"}, Extensions: []string{".swift"}}
 
 	// No config: the server starts as before.
 	c, err := p.dialOrSpawn(root)
 	require.NoError(t, err)
-	_ = c.Shutdown() // the stand-in child is not a real server; only the start matters
+	_ = c.Shutdown()
+	require.NotNil(t, c.transport.(*SpawnTransport).cmd.ProcessState)
 
 	// The config appears after the first start: the restart is refused.
 	writeBuildServerConfig(t, root, "buildServer.json")
@@ -56,7 +57,8 @@ func TestDialOrSpawn_SourceKitBuildServerGate(t *testing.T) {
 	t.Setenv(buildServerOptInEnv, "1")
 	c, err = p.dialOrSpawn(root)
 	require.NoError(t, err)
-	_ = c.Shutdown() // the stand-in child is not a real server; only the start matters
+	_ = c.Shutdown()
+	require.NotNil(t, c.transport.(*SpawnTransport).cmd.ProcessState)
 
 	// A config in an additional workspace folder is refused the same way.
 	t.Setenv(buildServerOptInEnv, "")
@@ -77,7 +79,8 @@ func TestDialOrSpawn_SourceKitBuildServerGate(t *testing.T) {
 	other.spec = &ServerSpec{Name: "gopls", Languages: []string{"go"}, Extensions: []string{".go"}}
 	c, err = other.dialOrSpawn(root)
 	require.NoError(t, err)
-	_ = c.Shutdown() // the stand-in child is not a real server; only the start matters
+	_ = c.Shutdown()
+	require.NotNil(t, c.transport.(*SpawnTransport).cmd.ProcessState)
 }
 
 // swiftFixture is a one-file Swift repo with a single function node.
@@ -269,6 +272,7 @@ func spawnRefused(t *testing.T, p *Provider, root string) bool {
 	c, err := p.dialOrSpawn(root)
 	if c != nil {
 		_ = c.Shutdown()
+		require.NotNil(t, c.transport.(*SpawnTransport).cmd.ProcessState)
 	}
 	if err != nil {
 		require.Contains(t, err.Error(), buildServerOptInEnv)
@@ -284,7 +288,7 @@ func spawnRefused(t *testing.T, p *Provider, root string) bool {
 func TestDialOrSpawn_BuildServerConfigShapes(t *testing.T) {
 	t.Setenv(buildServerOptInEnv, "")
 	t.Setenv(SwiftTrustBuildEnv, "1") // the build server gate applies to a server the user turned on
-	useHelper(t, helperCat, 0)
+	useHelper(t, helperLSPGraceful, 0)
 	swift := func() *Provider {
 		p := NewProvider(helperCommand(t), helperArgs, []string{"swift"}, true, 2, zap.NewNop())
 		p.spec = &ServerSpec{Name: "sourcekit-lsp", Languages: []string{"swift"}, Extensions: []string{".swift"}}

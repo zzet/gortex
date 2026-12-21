@@ -1,3 +1,5 @@
+//go:build !gortex_mcp_sharded || gortex_mcp_shard1
+
 package mcp
 
 import (
@@ -11,7 +13,6 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
-	"gopkg.in/yaml.v3"
 
 	"github.com/mark3labs/mcp-go/mcp"
 	"github.com/zzet/gortex/internal/config"
@@ -19,27 +20,6 @@ import (
 	"github.com/zzet/gortex/internal/graphview"
 	"github.com/zzet/gortex/internal/indexer"
 )
-
-func configureTestFileGrants(t *testing.T, server *Server, repo, prefix string, grants []config.FileGrant) func([]config.FileGrant) {
-	t.Helper()
-	configPath := filepath.Join(t.TempDir(), "config.yaml")
-	write := func(grants []config.FileGrant) {
-		t.Helper()
-		body, err := yaml.Marshal(map[string]any{"repos": []config.RepoEntry{{
-			Name: prefix, Path: repo, FileGrants: grants,
-		}}})
-		require.NoError(t, err)
-		require.NoError(t, os.WriteFile(configPath, body, 0600))
-	}
-	write(grants)
-	manager, err := config.NewConfigManager(configPath)
-	require.NoError(t, err)
-	server.configManager = manager
-	return func(grants []config.FileGrant) {
-		write(grants)
-		require.NoError(t, manager.Reload())
-	}
-}
 
 func checkFileGrantSurfaces(t *testing.T, server *Server, ctx context.Context, path, phrase string, visible bool) {
 	t.Helper()
@@ -548,6 +528,13 @@ func TestIndividualFileGrantSourceEvidenceExcludesGrants(t *testing.T) {
 	require.True(t, ok, "%v", checkout)
 	require.Equal(t, map[string]any{"verified_per_file": true, "snapshot": false, "files_scanned": float64(1)}, got["grant_evidence"])
 
+	result, err = server.handleSearchText(ctx, makeReq("search_text", map[string]any{"query": "package main", "limit": 1}))
+	require.NoError(t, err)
+	require.False(t, result.IsError, toolResultText(result))
+	got = decodeFileOpsResult(t, result)
+	require.Equal(t, "limit_reached", got["source_evidence"].(map[string]any)["coverage"])
+	require.Equal(t, float64(0), got["grant_evidence"].(map[string]any)["files_scanned"], "grant verification after a full checkout page is not a search")
+
 	configureTestFileGrants(t, server, repo, "notes", nil)
 	result, err = server.handleSearchText(ctx, makeReq("search_text", map[string]any{"query": "granted evidence marker"}))
 	require.NoError(t, err)
@@ -555,6 +542,31 @@ func TestIndividualFileGrantSourceEvidenceExcludesGrants(t *testing.T) {
 	got = decodeFileOpsResult(t, result)
 	require.NotContains(t, got, "grant_evidence")
 	require.Equal(t, scanned, got["source_evidence"].(map[string]any)["files_scanned"], "the checkout claim counts only checkout files")
+}
+
+func TestIndividualFileGrantEmptyTextCoverage(t *testing.T) {
+	server, repo := setupTestServer(t)
+	dir := t.TempDir()
+	var grants []config.FileGrant
+	for name, body := range map[string]string{"empty.md": "", "binary.md": "a\x00b"} {
+		path := filepath.Join(dir, name)
+		require.NoError(t, os.WriteFile(path, []byte(body), 0o600))
+		grant, err := config.InspectFileGrant(path)
+		require.NoError(t, err)
+		grants = append(grants, grant)
+	}
+	configureTestFileGrants(t, server, repo, "notes", grants)
+	ctx := withRequestView(t.Context(), &requestView{
+		rider:                 graphview.NewViewRider(graphview.Selector{Kind: graphview.SelectorAuto}),
+		selectedAutomatically: true, sourceScope: "text", viewRoot: repo,
+	})
+	res, err := server.handleSearchText(ctx, makeReq("search_text", map[string]any{"query": "^$", "regexp": true, "path": filepath.ToSlash(dir)}))
+	require.NoError(t, err)
+	require.False(t, res.IsError, toolResultText(res))
+	got := decodeFileOpsResult(t, res)
+	require.Empty(t, got["matches"])
+	require.Equal(t, float64(1), got["grant_evidence"].(map[string]any)["files_scanned"])
+	require.Equal(t, float64(0), got["source_evidence"].(map[string]any)["files_scanned"])
 }
 
 func TestIndividualFileGrantRedactionPolicy(t *testing.T) {

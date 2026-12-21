@@ -1,3 +1,5 @@
+//go:build !gortex_indexer_sharded || gortex_indexer_shard2
+
 package indexer
 
 import (
@@ -10,29 +12,6 @@ import (
 // What a cycle reports about the time before it builds: which stage it waited
 // in and what held the build lane, and — for a change no ticket named — the
 // publication record it opens so a filesystem edit is timed like an MCP edit.
-
-// newRecordKeys returns the records of checkoutID opened since before.
-func newRecordKeys(checkoutID string, before []PublicationPhaseSnapshot) []PublicationPhaseSnapshot {
-	seen := map[string]bool{}
-	for _, r := range before {
-		seen[r.Key] = true
-	}
-	var out []PublicationPhaseSnapshot
-	for _, r := range DefaultPublicationPhases().Snapshot(checkoutID) {
-		if !seen[r.Key] {
-			out = append(out, r)
-		}
-	}
-	return out
-}
-
-func phaseNames(r PublicationPhaseSnapshot) []PublicationPhase {
-	var out []PublicationPhase
-	for _, p := range r.Phases {
-		out = append(out, p.Phase)
-	}
-	return out
-}
 
 func TestObservedChangeCycleOpensAPublicationRecord(t *testing.T) {
 	f := newCoordinatorFixture(t)

@@ -1,3 +1,5 @@
+//go:build !gortex_mcp_sharded || gortex_mcp_shard2
+
 package mcp
 
 import (
@@ -113,6 +115,8 @@ func TestImpactThroughContractCoreReaderReachesEveryDepth(t *testing.T) {
 	}
 	unwrapped := analyze(t, false)
 	wrapped := analyze(t, true)
+	require.Equal(t, analysis.ReachModeIndex, unwrapped.ReachMode)
+	require.Equal(t, analysis.ReachModeLiveWalk, wrapped.ReachMode)
 
 	got := impactReachIDs(wrapped)
 	require.Equal(t, []string{impactReachDepth1}, got[1])
@@ -167,14 +171,15 @@ func TestImpactThroughContractCoreOverlayReaderWalksLive(t *testing.T) {
 
 	reader := srv.readerFor(ctx)
 	probe, ok := reader.(interface {
-		ImpactReachContext(context.Context, string) (d1, d2, d3 []reach.Entry, hit, truncated bool)
+		ImpactReachContext(context.Context, string) (d1, d2, d3 []reach.Entry, hit bool, status reach.Status)
 	})
 	require.True(t, ok, "every wrapper variant carries the probe")
-	_, _, _, hit, truncated := probe.ImpactReachContext(ctx, impactReachSeed)
+	_, _, _, hit, status := probe.ImpactReachContext(ctx, impactReachSeed)
 	require.False(t, hit, "an overlay must not be answered from the base store")
-	require.False(t, truncated)
+	require.False(t, status.Incomplete())
 
 	result := analysis.AnalyzeImpactContext(ctx, reader, []string{impactReachSeed}, nil, nil)
+	require.Equal(t, analysis.ReachModeLiveWalk, result.ReachMode)
 	require.ElementsMatch(t, []string{impactReachDepth1, fresh}, impactReachIDs(result)[1])
 	require.Len(t, store.AllNodes(), 2, "the overlay request must not mutate the base store")
 }

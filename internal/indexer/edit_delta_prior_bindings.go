@@ -337,8 +337,9 @@ var reuseSemanticMetaKeys = []string{"confirmed_from_origin", "semantic_source"}
 
 // reuseCarriedMetaKeys are importer-owned binding markers a reused bind keeps
 // verbatim, even when its confirmation provenance is dropped. go_import lets a
-// parked cross-module Go call relink when its provider returns.
-var reuseCarriedMetaKeys = []string{"go_import"}
+// parked cross-module Go call relink when its provider returns, and go_selector
+// lets a proven same-module call re-enter the module binder after a restub.
+var reuseCarriedMetaKeys = []string{"go_import", "go_selector"}
 
 // reuseSemanticMeta is the confirmation provenance and binding markers of a
 // captured bind, nil when it carries neither. A confirmed bind's origin is

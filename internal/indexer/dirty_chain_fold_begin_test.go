@@ -1,3 +1,5 @@
+//go:build !gortex_indexer_sharded || gortex_indexer_shard2
+
 package indexer
 
 import (
@@ -9,25 +11,6 @@ import (
 
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
 )
-
-type yieldingBeginBackend struct {
-	fakeFoldBackend
-	failures int
-	failure  error
-	calls    int
-	fold     *fakeChainFold
-}
-
-func (b *yieldingBeginBackend) BeginChainFold(context.Context, []int64, int64, string) (chainFoldSteps, error) {
-	b.calls++
-	if b.failures < 0 || b.calls <= b.failures {
-		return nil, b.failure
-	}
-	return b.fold, nil
-}
-func (*yieldingBeginBackend) StepRetryable(err error) bool {
-	return errors.Is(err, store_sqlite.ErrChainFoldYielded) || errors.Is(err, store_sqlite.ErrChainFoldWALMark)
-}
 
 func TestChainFoldBeginRetriesWriterYieldBeforeCopying(t *testing.T) {
 	backend := &yieldingBeginBackend{failures: 1, failure: store_sqlite.ErrChainFoldYielded, fold: &fakeChainFold{rows: 9, stepRows: 3}}

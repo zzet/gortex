@@ -1,3 +1,5 @@
+//go:build !gortex_indexer_sharded || gortex_indexer_shard1
+
 package indexer
 
 import (
@@ -17,14 +19,6 @@ import (
 	"github.com/zzet/gortex/internal/viewmetrics"
 	"go.uber.org/zap"
 )
-
-func byteFixtureIncarnation(t *testing.T, f *coordinatorFixture) string {
-	t.Helper()
-	row, found, err := f.catalog.GetCheckout(t.Context(), f.checkoutID)
-	require.NoError(t, err)
-	require.True(t, found)
-	return row.Incarnation
-}
 
 func TestByteMutationHandoffDrainsAttemptAndPreservesExactTickets(t *testing.T) {
 	t.Setenv("GORTEX_ENRICH_MIN_NODES", "0")

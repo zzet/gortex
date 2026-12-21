@@ -39,6 +39,10 @@ func digestBatchBytes(content []byte) string {
 }
 
 func (s *Server) persistBatchManifest(receipt batchTransactionReceipt) error {
+	return s.persistBatchJournal(receipt, nil)
+}
+
+func (s *Server) persistBatchJournal(receipt batchTransactionReceipt, physical *physicalBatchJournal) error {
 	if receipt.TransactionID == "" {
 		return nil
 	}
@@ -47,7 +51,17 @@ func (s *Server) persistBatchManifest(receipt batchTransactionReceipt) error {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
 	}
-	payload, err := json.MarshalIndent(receipt, "", "  ")
+	var manifest any = receipt
+	if physical != nil {
+		if err := guardPhysicalJournalDir(dir); err != nil {
+			return err
+		}
+		if err := physical.validate(receipt); err != nil {
+			return err
+		}
+		manifest = physicalBatchEnvelope{physicalBatchVersion, "physical", receipt, *physical}
+	}
+	payload, err := json.MarshalIndent(manifest, "", "  ")
 	if err != nil {
 		return err
 	}
@@ -61,24 +75,51 @@ func (s *Server) persistBatchManifest(receipt batchTransactionReceipt) error {
 }
 
 func readBatchManifest(transactionID string) (batchTransactionReceipt, bool, error) {
+	receipt, _, found, err := readBatchJournal(transactionID)
+	return receipt, found, err
+}
+
+func readBatchJournal(transactionID string) (batchTransactionReceipt, *physicalBatchJournal, bool, error) {
 	payload, err := os.ReadFile(batchManifestPath(transactionID))
 	if errors.Is(err, os.ErrNotExist) {
-		return batchTransactionReceipt{}, false, nil
+		return batchTransactionReceipt{}, nil, false, nil
 	}
 	if err != nil {
-		return batchTransactionReceipt{}, false, err
+		return batchTransactionReceipt{}, nil, false, err
 	}
-	var receipt batchTransactionReceipt
-	if err := json.Unmarshal(payload, &receipt); err != nil {
-		return batchTransactionReceipt{}, false, fmt.Errorf("decode transaction manifest: %w", err)
+	// Decode the flat v1 receipt in one pass as before. Only v2 may carry
+	// a nested receipt; changing its version cannot turn it into a v1 replay.
+	var disk struct {
+		batchTransactionReceipt
+		Authority string                   `json:"authority"`
+		Receipt   *batchTransactionReceipt `json:"receipt"`
+		physicalBatchJournal
 	}
-	if receipt.Version != batchTransactionVersion {
-		return batchTransactionReceipt{}, false, fmt.Errorf("unsupported transaction manifest version %d", receipt.Version)
+	if err := json.Unmarshal(payload, &disk); err != nil {
+		return batchTransactionReceipt{}, nil, false, fmt.Errorf("decode transaction manifest: %w", err)
+	}
+	receipt := disk.batchTransactionReceipt
+	var physical *physicalBatchJournal
+	switch disk.Version {
+	case batchTransactionVersion:
+		if disk.Authority != "" || disk.Receipt != nil || disk.Phase != "" || disk.Entries != nil || disk.Reservations != nil || disk.Installed != 0 || disk.Proof.CheckoutID != "" {
+			return batchTransactionReceipt{}, nil, false, errors.New("unexpected authority in v1 transaction manifest")
+		}
+	case physicalBatchVersion:
+		if disk.Authority != "physical" || disk.Receipt == nil || disk.TransactionID != "" {
+			return batchTransactionReceipt{}, nil, false, errors.New("invalid physical transaction envelope")
+		}
+		receipt, physical = *disk.Receipt, &disk.physicalBatchJournal
+		if err := physical.validate(receipt); err != nil {
+			return batchTransactionReceipt{}, nil, false, err
+		}
+	default:
+		return batchTransactionReceipt{}, nil, false, fmt.Errorf("unsupported transaction manifest version %d", disk.Version)
 	}
 	if receipt.TransactionID != transactionID {
-		return batchTransactionReceipt{}, false, fmt.Errorf("transaction manifest identity mismatch")
+		return batchTransactionReceipt{}, nil, false, fmt.Errorf("transaction manifest identity mismatch")
 	}
-	return receipt, true, nil
+	return receipt, physical, true, nil
 }
 
 func existingBatchTransactionAction(state *batchTransactionState) string {
@@ -104,28 +145,40 @@ func (s *Server) loadOrCreateBatchTransaction(ctx context.Context, transactionID
 		if fingerprint != "" && state.fingerprint != fingerprint {
 			return nil, "", fmt.Errorf("transaction_id %q is already bound to a different edit payload", transactionID)
 		}
-		if err := s.validateBatchCheckout(ctx, state.snapshot()); err != nil {
+		if err := s.validateBatchCheckout(ctx, state.snapshot(), state.physical); err != nil {
 			return nil, "", err
 		}
 		return state, existingBatchTransactionAction(state), nil
 	}
 
-	persisted, found, err := readBatchManifest(transactionID)
+	persisted, physical, found, err := readBatchJournal(transactionID)
 	if err != nil {
 		return nil, "", err
 	}
 	if found {
-		if err := s.validateBatchCheckout(ctx, persisted); err != nil {
+		if err := s.validateBatchCheckout(ctx, persisted, physical); err != nil {
 			return nil, "", err
 		}
 		if fingerprint != "" && persisted.Fingerprint != fingerprint {
 			return nil, "", fmt.Errorf("transaction_id %q is already bound to a different edit payload", transactionID)
 		}
+		var uncertain bool
 		if persisted.Status == "prepared" {
 			persisted.DiskStatus = "unknown"
+		} else if physical != nil && (persisted.Status != "committed" || persisted.CompletedAt == nil) {
+			// A terminal rename may have succeeded but its sync failed in
+			// the previous process. A recorded publication already implies
+			// an earlier successful disk barrier; otherwise re-establish it.
+			if err := s.syncPhysicalManifest(transactionID); err != nil {
+				uncertain = true
+				persisted.Status, persisted.DiskStatus, persisted.GraphStatus = "prepared", "unknown", "not_started"
+				persisted.CompletedAt, persisted.Error = nil, err.Error()
+				persisted.Results, persisted.Summary = nil, nil
+			}
 		}
-		terminal := persisted.Status != "prepared" && (persisted.Status != "committed" || persisted.GraphStatus != "pending")
+		terminal := uncertain || persisted.Status != "prepared" && (persisted.Status != "committed" || persisted.GraphStatus != "pending")
 		state := &batchTransactionState{
+			physical:    physical,
 			fingerprint: persisted.Fingerprint,
 			done:        make(chan struct{}),
 			receipt:     persisted,
@@ -139,10 +192,13 @@ func (s *Server) loadOrCreateBatchTransaction(ctx context.Context, transactionID
 			if fingerprint != "" && existing.fingerprint != fingerprint {
 				return nil, "", fmt.Errorf("transaction_id %q is already bound to a different edit payload", transactionID)
 			}
-			if err := s.validateBatchCheckout(ctx, existing.snapshot()); err != nil {
+			if err := s.validateBatchCheckout(ctx, existing.snapshot(), existing.physical); err != nil {
 				return nil, "", err
 			}
 			return existing, existingBatchTransactionAction(existing), nil
+		}
+		if uncertain {
+			return state, "existing", nil
 		}
 		if persisted.Status == "prepared" {
 			return state, "recover", nil
@@ -162,19 +218,27 @@ func (s *Server) loadOrCreateBatchTransaction(ctx context.Context, transactionID
 	}
 	if mutation := checkoutMutationFromContext(ctx); mutation != nil {
 		receipt.CheckoutID, receipt.Incarnation, receipt.CheckoutRoot = mutation.checkoutID, mutation.incarnation, mutation.root
-		receipt.RootIdentity = gitstate.SamplePathEvidence(mutation.root).RootIdentity
 		if authority, ok := mutation.mutation.(checkoutBatchAuthority); ok {
 			receipt.CheckoutGeneration, receipt.HeadRef, receipt.HeadCommit, receipt.HeadTree = authority.BatchAuthority()
 		}
+		if lease, proof, ok := physicalBatchLease(ctx); ok {
+			if lease.PhysicalBatchRecovery() || !proof.Valid() || !pathkey.EqualPaths(mutation.root, proof.Root) || mutation.checkoutID != proof.CheckoutID || mutation.incarnation != proof.Incarnation {
+				return nil, "", errors.New("physical batch requires its original checkout lease")
+			}
+			physical = &physicalBatchJournal{Phase: physicalPrepared, Proof: proof}
+			receipt.CheckoutRoot, receipt.RootIdentity = proof.Root, proof.RootIdentity
+		} else {
+			receipt.RootIdentity = gitstate.SamplePathEvidence(mutation.root).RootIdentity
+		}
 	}
-	state := &batchTransactionState{fingerprint: fingerprint, done: make(chan struct{}), receipt: receipt}
+	state := &batchTransactionState{physical: physical, fingerprint: fingerprint, done: make(chan struct{}), receipt: receipt}
 	actual, loaded := s.batchTransactions.LoadOrStore(transactionID, state)
 	if loaded {
 		existing := actual.(*batchTransactionState)
 		if existing.fingerprint != fingerprint {
 			return nil, "", fmt.Errorf("transaction_id %q is already bound to a different edit payload", transactionID)
 		}
-		if err := s.validateBatchCheckout(ctx, existing.snapshot()); err != nil {
+		if err := s.validateBatchCheckout(ctx, existing.snapshot(), existing.physical); err != nil {
 			return nil, "", err
 		}
 		return existing, existingBatchTransactionAction(existing), nil
@@ -183,6 +247,14 @@ func (s *Server) loadOrCreateBatchTransaction(ctx context.Context, transactionID
 }
 
 func (s *Server) prepareBatchJournal(receipt *batchTransactionReceipt, buffers map[string]*batchFileBuffer, orderedPaths []string) error {
+	if err := s.writeBatchBackups(receipt, buffers, orderedPaths); err != nil {
+		return err
+	}
+	receipt.Status, receipt.DiskStatus, receipt.GraphStatus = "prepared", "unchanged", "not_started"
+	return s.persistBatchManifest(*receipt)
+}
+
+func (s *Server) writeBatchBackups(receipt *batchTransactionReceipt, buffers map[string]*batchFileBuffer, orderedPaths []string) error {
 	dir := batchTransactionDir(receipt.TransactionID)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
@@ -213,12 +285,7 @@ func (s *Server) prepareBatchJournal(receipt *batchTransactionReceipt, buffers m
 		files = append(files, file)
 		// Keep the receipt aware of every completed backup so an error on a
 		// later file still cleans the already-durable partial journal.
-		receipt.Files = append([]batchTransactionFile(nil), files...)
-	}
-	receipt.Files = files
-	receipt.Status, receipt.DiskStatus, receipt.GraphStatus = "prepared", "unchanged", "not_started"
-	if err := s.persistBatchManifest(*receipt); err != nil {
-		return err
+		receipt.Files = files
 	}
 	return nil
 }
@@ -329,6 +396,10 @@ func (s *Server) recoverBatchTransaction(ctx context.Context, state *batchTransa
 	defer state.recoveryMu.Unlock()
 	receipt := state.snapshot()
 	if receipt.Status != "prepared" {
+		return
+	}
+	if state.physical != nil {
+		s.recoverPhysicalBatch(context.WithoutCancel(ctx), state, receipt)
 		return
 	}
 	if receipt.CheckoutID != "" {

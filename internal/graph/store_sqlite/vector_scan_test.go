@@ -32,7 +32,7 @@ func TestSimilarToScanOwnsScratchAndSkipsMalformedRows(t *testing.T) {
 		t.Helper()
 		// Nonzero oversized/trailing-byte rows must be rejected by the width
 		// checks, not accidentally filtered by the zero-norm check.
-		for i, blob := range [][]byte{[]byte{}, {1, 2, 3}, encoded[:4], encoded[:dims*4+1], encoded[:dims*4+3], encoded, make([]byte, dims*4)} {
+		for i, blob := range [][]byte{{}, {1, 2, 3}, encoded[:4], encoded[:dims*4+1], encoded[:dims*4+3], encoded, make([]byte, dims*4)} {
 			if _, err := db.Exec(`INSERT INTO vectors VALUES (7, ?, '', ?, ?)`, fmt.Sprintf("invalid%d/%d", group, i), dims, blob); err != nil {
 				t.Fatal(err)
 			}

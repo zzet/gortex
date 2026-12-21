@@ -20,8 +20,8 @@ func TestProxyNodes_NeverReachDisk(t *testing.T) {
 
 	real := &graph.Node{ID: "local/a.go::Foo", Kind: graph.KindFunction, Name: "Foo"}
 	proxy := &graph.Node{
-		ID:     graph.ProxyNodeID("remoteB", "rb/x.go::Bar"),
-		Kind:   graph.KindFunction, Name: "Bar",
+		ID:   graph.ProxyNodeID("remoteB", "rb/x.go::Bar"),
+		Kind: graph.KindFunction, Name: "Bar",
 		Origin: "remote:remoteB", Stub: true,
 	}
 	proxyEdge := &graph.Edge{From: real.ID, To: proxy.ID, Kind: graph.EdgeCalls}
@@ -30,8 +30,8 @@ func TestProxyNodes_NeverReachDisk(t *testing.T) {
 	s.AddBatch([]*graph.Node{real, proxy}, []*graph.Edge{proxyEdge})
 	// ...and a proxy through the per-node path.
 	s.AddNode(&graph.Node{
-		ID:     graph.ProxyNodeID("remoteC", "rc/y.go::Baz"),
-		Kind:   graph.KindFunction, Name: "Baz",
+		ID:   graph.ProxyNodeID("remoteC", "rc/y.go::Baz"),
+		Kind: graph.KindFunction, Name: "Baz",
 		Origin: "remote:remoteC", Stub: true,
 	})
 	_ = s.Close()
