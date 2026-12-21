@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/zzet/gortex/internal/gitstate"
 	"github.com/zzet/gortex/internal/pathkey"
 )
 
@@ -428,7 +429,7 @@ func cleanTempDir() string {
 // pointer in some other directory does not qualify.
 func registeredLinkedWorktreeCommon(dir string) (string, bool) {
 	marker := filepath.Join(dir, ".git")
-	content, err := readSmallFile(marker)
+	content, err := gitstate.ReadSmallGitFile(marker)
 	if err != nil {
 		return "", false
 	}
@@ -442,10 +443,10 @@ func registeredLinkedWorktreeCommon(dir string) (string, bool) {
 		admin = filepath.Join(dir, admin)
 	}
 	admin = filepath.Clean(admin)
-	if filepath.Base(filepath.Dir(admin)) != "worktrees" || !isGitDir(admin) {
+	if filepath.Base(filepath.Dir(admin)) != "worktrees" || !gitstate.IsGitDir(admin) {
 		return "", false
 	}
-	common, err := readSmallFile(filepath.Join(admin, "commondir"))
+	common, err := gitstate.ReadSmallGitFile(filepath.Join(admin, "commondir"))
 	if err != nil || common == "" {
 		return "", false
 	}
@@ -453,10 +454,10 @@ func registeredLinkedWorktreeCommon(dir string) (string, bool) {
 		common = filepath.Join(admin, common)
 	}
 	common = filepath.Clean(common)
-	if !sameDir(common, filepath.Dir(filepath.Dir(admin))) || !hasObjectsAndRefs(common) {
+	if !sameDir(common, filepath.Dir(filepath.Dir(admin))) || !gitstate.HasObjectsAndRefs(common) {
 		return "", false
 	}
-	back, err := readSmallFile(filepath.Join(admin, "gitdir"))
+	back, err := gitstate.ReadSmallGitFile(filepath.Join(admin, "gitdir"))
 	if err != nil || back == "" {
 		return "", false
 	}
@@ -513,9 +514,9 @@ func IsGitWorkTreeRoot(dir string) bool {
 		return false
 	}
 	if info.IsDir() {
-		return isGitDir(marker)
+		return gitstate.IsGitDir(marker)
 	}
-	content, err := readSmallFile(marker)
+	content, err := gitstate.ReadSmallGitFile(marker)
 	if err != nil {
 		return false
 	}
@@ -528,69 +529,7 @@ func IsGitWorkTreeRoot(dir string) bool {
 	if !filepath.IsAbs(target) {
 		target = filepath.Join(dir, target)
 	}
-	return isGitDir(target)
-}
-
-func isGitDir(gitDir string) bool {
-	head, err := readSmallFile(filepath.Join(gitDir, "HEAD"))
-	if err != nil || !plausibleHead(head) {
-		return false
-	}
-	if hasObjectsAndRefs(gitDir) {
-		return true
-	}
-	common, err := readSmallFile(filepath.Join(gitDir, "commondir"))
-	if err != nil || common == "" {
-		return false
-	}
-	if !filepath.IsAbs(common) {
-		common = filepath.Join(gitDir, common)
-	}
-	return hasObjectsAndRefs(common)
-}
-
-func hasObjectsAndRefs(gitDir string) bool {
-	for _, sub := range []string{"objects", "refs"} {
-		info, err := os.Stat(filepath.Join(gitDir, sub))
-		if err != nil || !info.IsDir() {
-			return false
-		}
-	}
-	return true
-}
-
-// plausibleHead accepts what git itself writes to HEAD: a symbolic ref under
-// refs/, or a SHA-1 / SHA-256 object id.
-func plausibleHead(head string) bool {
-	if ref, ok := strings.CutPrefix(head, "ref:"); ok {
-		return strings.HasPrefix(strings.TrimSpace(ref), "refs/")
-	}
-	if len(head) != 40 && len(head) != 64 {
-		return false
-	}
-	for _, c := range head {
-		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
-			return false
-		}
-	}
-	return true
-}
-
-// readSmallFile returns the trimmed content of a regular file of at most
-// 4 KiB — git's HEAD, commondir and .git pointer files are a single line.
-func readSmallFile(path string) (string, error) {
-	info, err := os.Stat(path)
-	if err != nil {
-		return "", err
-	}
-	if !info.Mode().IsRegular() || info.Size() > 4096 {
-		return "", os.ErrInvalid
-	}
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return "", err
-	}
-	return strings.TrimSpace(string(data)), nil
+	return gitstate.IsGitDir(target)
 }
 
 // accountHomeDir is the home directory recorded for the running account. It

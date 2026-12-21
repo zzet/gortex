@@ -1,12 +1,10 @@
 package indexer
 
 import (
-	"os"
 	"path/filepath"
-	"strings"
 	"sync"
 
-	"github.com/zzet/gortex/internal/pathkey"
+	"github.com/zzet/gortex/internal/gitstate"
 )
 
 // nestedFamilyCheckouts decides which directories below an index root are
@@ -24,76 +22,18 @@ import (
 // directory has no commondir) are not family members and keep their current
 // behaviour.
 type nestedFamilyCheckouts struct {
-	mu       sync.Mutex
-	root     string
-	common   string // canonical git common dir of root, "" when none
-	resolved bool
+	mu     sync.Mutex
+	root   string
+	cached gitstate.CheckoutBoundary
 }
 
-// rootCommonDir returns the canonical git common directory of the family root
-// belongs to, or "" when root is not inside a git repository's working copy
-// (or is not a bare repository itself). The answer is cached per root.
-func (n *nestedFamilyCheckouts) rootCommonDir(root string) string {
+func (n *nestedFamilyCheckouts) boundary(root string) gitstate.CheckoutBoundary {
 	n.mu.Lock()
 	defer n.mu.Unlock()
-	if n.resolved && n.root == root {
-		return n.common
+	if n.root != root {
+		n.root, n.cached = root, gitstate.NewCheckoutBoundary(root)
 	}
-	n.root, n.common, n.resolved = root, familyCommonDirOf(root), true
-	return n.common
-}
-
-// familyCommonDirOf resolves root's family identity without a git subprocess:
-// the common dir a `.git` directory or `gitdir:` file at root leads to, or
-// root itself when root is a bare git directory.
-func familyCommonDirOf(root string) string {
-	if root == "" {
-		return ""
-	}
-	common := ""
-	if info, err := resolveWorktreeChecked(root); err == nil {
-		common = info.GitCommonDir
-	}
-	if common == "" && isGitDir(root) {
-		common = root
-	}
-	if common == "" {
-		return ""
-	}
-	return canonicalDir(common)
-}
-
-func canonicalDir(dir string) string {
-	if resolved, err := filepath.EvalSymlinks(dir); err == nil {
-		return filepath.Clean(resolved)
-	}
-	return filepath.Clean(dir)
-}
-
-// isFamilyCheckoutRoot reports whether dir holds a `.git` marker naming
-// common: a linked worktree whose commondir is common, or a checkout whose
-// `.git` directory is common itself. One Lstat for a directory without a
-// marker, which is nearly every directory a walk visits.
-func isFamilyCheckoutRoot(dir, common string) bool {
-	if common == "" {
-		return false
-	}
-	marker := filepath.Join(dir, ".git")
-	info, err := os.Lstat(marker)
-	if err != nil {
-		return false
-	}
-	if info.IsDir() {
-		return pathkey.SamePathIdentity(canonicalDir(marker), common)
-	}
-	if !info.Mode().IsRegular() {
-		return false
-	}
-	wt, err := resolveWorktreeChecked(dir)
-	if err != nil || !wt.IsWorktree || wt.GitCommonDir == "" {
-		return false // submodule or separate git dir: not a family member
-	}
-	return pathkey.SamePathIdentity(canonicalDir(wt.GitCommonDir), common)
+	return n.cached
 }
 
 // familyCheckoutDir reports whether dir — a directory strictly below root —
@@ -104,11 +44,7 @@ func (idx *Indexer) familyCheckoutDir(dir, root string) bool {
 	if idx.contentSource() != nil || dir == root {
 		return false
 	}
-	common := idx.familyCheckouts.rootCommonDir(root)
-	if common == "" {
-		return false
-	}
-	return isFamilyCheckoutRoot(dir, common)
+	return idx.familyCheckouts.boundary(root).NestedRoot(dir)
 }
 
 // inFamilyCheckout reports whether path lies in (or, for a directory, is) a
@@ -123,27 +59,12 @@ func (idx *Indexer) inFamilyCheckout(path, root string, isDir bool) bool {
 	if idx.contentSource() != nil || root == "" {
 		return false
 	}
-	common := idx.familyCheckouts.rootCommonDir(root)
-	if common == "" {
-		return false
-	}
 	rel, err := filepath.Rel(root, path)
-	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+	if err != nil || !filepath.IsLocal(rel) {
 		return false
 	}
-	dir := path
 	if !isDir {
-		dir = filepath.Dir(path)
+		rel = filepath.Dir(rel)
 	}
-	for dir != root && len(dir) > len(root) {
-		if isFamilyCheckoutRoot(dir, common) {
-			return true
-		}
-		parent := filepath.Dir(dir)
-		if parent == dir {
-			break
-		}
-		dir = parent
-	}
-	return false
+	return idx.familyCheckouts.boundary(root).NestedDir(rel, nil)
 }
