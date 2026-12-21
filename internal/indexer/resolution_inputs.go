@@ -26,10 +26,11 @@ import (
 // reads includes malformed configs and absent extends parents: repairing either
 // can change resolution without changing a caller or an already effective scope.
 type resolutionInputs struct {
-	aliases *tsalias.Collection
-	nuxt    *nuxtimports.Collection
-	reads   map[string]string
-	digest  string
+	boundary gitstate.CheckoutBoundary // immutable root identity, shared by saves of this snapshot
+	aliases  *tsalias.Collection
+	nuxt     *nuxtimports.Collection
+	reads    map[string]string
+	digest   string
 	// stats lets a save skip rereading an input whose size and mtime have not
 	// moved since it was read. Each stat is taken before its read, so a
 	// rewrite after the stat only costs a reread. Shared snapshots are
@@ -176,7 +177,7 @@ func (in *resolutionInputs) unchangedForPoints(root string, points []string, pro
 		return false
 	}
 	byContent := proof.active()
-	boundary := gitstate.NewCheckoutBoundary(root)
+	ownership := make(map[string]bool)
 	type pointRel struct {
 		rel       string
 		ancestors bool
@@ -194,7 +195,7 @@ func (in *resolutionInputs) unchangedForPoints(root string, points []string, pro
 		if err != nil || !filepath.IsLocal(rel) {
 			return false
 		}
-		if boundary.NestedFile(rel) {
+		if in.boundary.NestedDir(filepath.Dir(rel), ownership) {
 			continue
 		}
 		info, err := os.Stat(point)
@@ -229,7 +230,7 @@ func (in *resolutionInputs) unchangedForPoints(root string, points []string, pro
 	for input, prior := range in.reads {
 		// A new worktree marker can change ownership without touching the
 		// config, so check it before trusting the file's cached stat.
-		if boundary.NestedFile(input) {
+		if in.boundary.NestedDir(filepath.Dir(filepath.FromSlash(input)), ownership) {
 			return false
 		}
 		if !nuxtAware && slices.Contains(nuxtNames[:], path.Base(input)) {
@@ -264,9 +265,6 @@ func (in *resolutionInputs) unchangedForPoints(root string, points []string, pro
 				abs := filepath.Join(root, filepath.FromSlash(candidate))
 				_, err := confined.Stat(filepath.FromSlash(candidate))
 				if !errors.Is(err, os.ErrNotExist) {
-					if name == nuxtimports.GeneratedList && boundary.NestedRoot(filepath.Dir(abs)) {
-						continue
-					}
 					return false
 				}
 				proof.record(abs, absentContent)
@@ -335,7 +333,7 @@ func newResolutionTree(root string, dir *os.Root, proof *buildContentProof) *res
 
 // load runs both loaders over t.paths and digests every read they made.
 func (t *resolutionTree) load() *resolutionInputs {
-	current := &resolutionInputs{aliases: tsalias.LoadTree(t), nuxt: nuxtimports.LoadTree(t), reads: t.reads, stats: t.stats}
+	current := &resolutionInputs{boundary: t.boundary, aliases: tsalias.LoadTree(t), nuxt: nuxtimports.LoadTree(t), reads: t.reads, stats: t.stats}
 	h := newFingerprintHasher()
 	for _, rel := range slices.Sorted(maps.Keys(current.reads)) {
 		writeFingerprintString(h, rel)
@@ -380,7 +378,7 @@ func restoreResolutionInputs(root, digest string, recorded map[string]string) *r
 			continue
 		}
 		candidate := path.Join(path.Dir(rel), nuxtimports.GeneratedList)
-		if _, known := recorded[candidate]; known || t.boundary.NestedFile(candidate) {
+		if _, known := recorded[candidate]; known {
 			continue
 		}
 		if _, err := dir.Stat(filepath.FromSlash(candidate)); !errors.Is(err, os.ErrNotExist) {
@@ -670,8 +668,9 @@ func (idx *Indexer) refreshResolutionInputsFor(root string, scopeHasJSTS bool, p
 			if changed != nil {
 				idx.resolutionInputsChanged = true
 				// Warmup and interrupted passes may still owe bindings outside
-				// the changed scopes. Only narrow a known, completed baseline.
-				if pending == nil && retry == nil {
+				// the changed scopes. The direct full index also lacks the
+				// incremental pass's reverse walk through re-exported values.
+				if pending == nil && retry == nil && len(points) > 0 && points[0] != "" {
 					idx.resolutionAffected = changed
 				}
 			}
@@ -1162,19 +1161,13 @@ func (idx *Indexer) stampResolution(inputs *resolutionInputs) error {
 // both sides so a new shadow or a removed scope exposing its parent counts,
 // but an unchanged child never inherits its parent's invalidation.
 func (in *resolutionInputs) changesTo(next *resolutionInputs) func(string) bool {
-	aliases := in.aliases.Digest() != next.aliases.Digest()
-	nuxt := !in.nuxt.Equal(next.nuxt)
-	if !aliases && !nuxt {
-		return nil
+	aliases := in.aliases.Changes(next.aliases)
+	nuxt := in.nuxt.Changes(next.nuxt)
+	if aliases == nil {
+		return nuxt
 	}
 	return func(rel string) bool {
-		if aliases {
-			dir := path.Dir(rel)
-			if !in.aliases.FindForFile(dir).Equal(next.aliases.FindForFile(dir)) {
-				return true
-			}
-		}
-		return nuxt && !in.nuxt.EqualForFile(next.nuxt, rel)
+		return tsalias.ScopeAt(aliases, path.Dir(rel)) || nuxt != nil && nuxt(rel)
 	}
 }
 

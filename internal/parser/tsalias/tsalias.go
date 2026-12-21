@@ -211,6 +211,50 @@ func (c *Collection) FindForFile(relPath string) *Map {
 	return nil
 }
 
+// ScopeAt finds the nearest ancestor in a directory-keyed policy table.
+// The empty prefix represents the repository root, as in DirPrefix.
+func ScopeAt[T any](byRoot map[string]T, dir string) T {
+	for dir != "." && dir != "" && dir != "/" {
+		if value, ok := byRoot[dir]; ok {
+			return value
+		}
+		dir = path.Dir(dir)
+	}
+	return byRoot[""]
+}
+
+// Changes compares the two effective policies once at each scope boundary.
+// Retain unchanged child scopes in the table: they mask a changed parent.
+func (c *Collection) Changes(next *Collection) map[string]bool {
+	if c == nil && next == nil {
+		return nil
+	}
+	index := func(coll *Collection) map[string]*Map {
+		byRoot := make(map[string]*Map, len(coll.Maps()))
+		for _, m := range coll.Maps() {
+			if byRoot[m.DirPrefix] == nil {
+				byRoot[m.DirPrefix] = m // first scope wins, as in FindForFile
+			}
+		}
+		return byRoot
+	}
+	before, after := index(c), index(next)
+	changes := make(map[string]bool)
+	anyChanged := false
+	for _, roots := range []map[string]*Map{before, after} {
+		for dir := range roots {
+			if _, seen := changes[dir]; !seen {
+				changes[dir] = !ScopeAt(before, dir).Equal(ScopeAt(after, dir))
+				anyChanged = anyChanged || changes[dir]
+			}
+		}
+	}
+	if !anyChanged {
+		return nil
+	}
+	return changes
+}
+
 // Equal compares the effective alias targets, not the config location or the
 // tree's probe callback. An inheriting child can select the same parent map.
 func (m *Map) Equal(other *Map) bool {
@@ -614,15 +658,15 @@ func (t dirTree) Files(visit func(rel string)) {
 			return nil
 		}
 		if d.IsDir() {
-			if p != t.root && t.boundary.NestedRoot(p) {
-				return filepath.SkipDir
-			}
 			if p != t.root && SkipDirName(d.Name()) {
 				if d.Name() == t.extraDir {
 					if rel, err := filepath.Rel(t.root, p); err == nil {
 						visit(path.Join(filepath.ToSlash(rel), t.extraFile))
 					}
 				}
+				return filepath.SkipDir
+			}
+			if p != t.root && t.boundary.NestedRoot(p) {
 				return filepath.SkipDir
 			}
 			return nil

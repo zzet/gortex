@@ -153,6 +153,61 @@ func TestResolutionDiscovery_NestedLinkedCheckout(t *testing.T) {
 	require.Equal(t, before, current.reads)
 }
 
+func TestResolutionDiscovery_IndependentNestedProjects(t *testing.T) {
+	git := familyTestGit(t)
+	tmp := realTempDir(t)
+	root := familyTestRepo(t, git, filepath.Join(tmp, "primary"), map[string]string{"root.ts": "export const root = 1"})
+	other := familyTestRepo(t, git, filepath.Join(tmp, "other"), map[string]string{"tsconfig.json": `{"compilerOptions":{"baseUrl":"."}}`})
+	git(other, "worktree", "add", "--detach", filepath.Join(root, "external"))
+	git("", "init", "-q", "--separate-git-dir", filepath.Join(tmp, "admin"), "--", filepath.Join(root, "sub"))
+	writeFileMk(t, filepath.Join(root, "sub/.nuxt/imports.d.ts"), "export { useAuth } from '../auth'\n")
+	inputs, err := discoverResolutionInputs(root, nil)
+	require.NoError(t, err)
+	for _, in := range []*resolutionInputs{inputs, restoreResolutionInputs(root, inputs.digest, inputs.reads)} {
+		require.NotNil(t, in)
+		require.NotNil(t, in.aliases.FindForFile("external/src"))
+		require.Equal(t, "sub/auth", in.nuxt.Resolve("sub/page.ts", "useAuth").File)
+	}
+}
+
+// A re-export keeps its spelling while its target moves. The caller outside
+// the changed scope must bind to the new definition, not the barrel node.
+func TestResolutionDiscovery_CrossScopeBarrel(t *testing.T) {
+	root := t.TempDir()
+	aliasRebindFixture(t, root)
+	writeFileMk(t, filepath.Join(root, ".gortexignore"), "tsconfig.json\n")
+	config := filepath.Join(root, "app/tsconfig.json")
+	writeFileMk(t, config, `{"extends":"../tsconfig.json"}`)
+	barrel := filepath.Join(root, "app/index.ts")
+	writeFileMk(t, barrel, "export { useRedirect } from '~/auth'\n")
+	writeFileMk(t, filepath.Join(root, "pages/x.ts"), "import { useRedirect } from '../app'\nexport function run() { return useRedirect() }\n")
+	idx, store := newSQLiteIndexer(t)
+	_, err := idx.Index(root)
+	require.NoError(t, err)
+	check := func(target string) {
+		t.Helper()
+		require.Equal(t, target+"/auth.ts::useRedirect", callTargetForName(t, store, "pages/x.ts", "run"))
+		require.Equal(t, "old/auth.ts::useRedirect", callTargetForName(t, store, "pages/index.ts", "run"))
+	}
+	check("old")
+	writeFileMk(t, config, `{"compilerOptions":{"paths":{"~/*":["../new/*"]}}}`)
+	result, err := idx.IncrementalReindexPaths(root, []string{config})
+	require.NoError(t, err)
+	require.Equal(t, []string{barrel}, result.ReparsedFiles)
+	check("new")
+	require.NoError(t, os.Remove(config))
+	result, err = idx.IncrementalReindexPaths(root, nil)
+	require.NoError(t, err)
+	require.Equal(t, []string{barrel}, result.ReparsedFiles)
+	check("old")
+
+	// A direct rebuild does not run incremental module parking.
+	writeFileMk(t, config, `{"compilerOptions":{"paths":{"~/*":["../new/*"]}}}`)
+	_, err = idx.Index(root)
+	require.NoError(t, err)
+	check("new")
+}
+
 func TestResolutionDiscovery_ScopedInheritedAliases(t *testing.T) {
 	root := t.TempDir()
 	aliasRebindFixture(t, root)

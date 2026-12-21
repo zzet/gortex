@@ -257,10 +257,49 @@ func (c *Collection) Resolve(callerFile, name string) Binding {
 	return c.bindingsForFile(callerFile)[name]
 }
 
-// EqualForFile compares just the bindings visible to callerFile. An empty
-// project can still matter when it shadows a prepared ancestor.
-func (c *Collection) EqualForFile(other *Collection, callerFile string) bool {
-	return maps.Equal(c.bindingsForFile(callerFile), other.bindingsForFile(callerFile))
+// Changes compares generated lists once per pair of project scopes. File
+// eligibility still depends on the caller's path relative to each root.
+func (c *Collection) Changes(next *Collection) func(string) bool {
+	if c.Equal(next) {
+		return nil
+	}
+	index := func(coll *Collection) map[string]scope {
+		if coll == nil {
+			return nil
+		}
+		byRoot := make(map[string]scope, len(coll.scopes))
+		for _, s := range coll.scopes {
+			byRoot[s.Root] = s
+		}
+		return byRoot
+	}
+	before, after := index(c), index(next)
+	type change struct {
+		old, new  scope
+		different bool
+	}
+	changes := make(map[string]change)
+	anyChanged := false
+	for _, roots := range []map[string]scope{before, after} {
+		for dir := range roots {
+			if _, seen := changes[dir]; seen {
+				continue
+			}
+			old, fresh := tsalias.ScopeAt(before, dir), tsalias.ScopeAt(after, dir)
+			different := !maps.Equal(old.Bindings, fresh.Bindings)
+			changes[dir] = change{old, fresh, different}
+			anyChanged = anyChanged || different || old.Root != fresh.Root && len(old.Bindings) > 0
+		}
+	}
+	if !anyChanged {
+		return nil
+	}
+	return func(file string) bool {
+		ch := tsalias.ScopeAt(changes, path.Dir(file))
+		old := ch.old.applies(file)
+		fresh := ch.new.applies(file)
+		return old != fresh || old && ch.different
+	}
 }
 
 func (c *Collection) bindingsForFile(callerFile string) map[string]Binding {
@@ -268,30 +307,37 @@ func (c *Collection) bindingsForFile(callerFile string) map[string]Binding {
 		return nil
 	}
 	callerFile = filepath.ToSlash(callerFile)
-	for _, scope := range c.scopes {
-		rel := callerFile
-		if scope.Root != "" {
-			if !strings.HasPrefix(callerFile, scope.Root+"/") {
-				continue
-			}
-			rel = strings.TrimPrefix(callerFile, scope.Root+"/")
+	for _, s := range c.scopes {
+		if s.Root != "" && !strings.HasPrefix(callerFile, s.Root+"/") {
+			continue
 		}
-		if slices.Contains(configFiles[:], path.Base(rel)) {
-			return nil
+		if s.applies(callerFile) {
+			return s.Bindings
 		}
-		layer, isLayer := strings.CutPrefix(rel, "layers/")
-		_, inLayer, _ := strings.Cut(layer, "/")
-		if strings.HasPrefix(rel, "server/") || isLayer && strings.HasPrefix(inLayer, "server/") {
-			return nil
-		}
-		for part := range strings.SplitSeq(rel, "/") {
-			if part == ".nuxt" {
-				return nil
-			}
-		}
-		return scope.Bindings
+		break // even an empty project shadows its parent
 	}
 	return nil
+}
+
+func (s scope) applies(file string) bool {
+	if len(s.Bindings) == 0 || slices.Contains(configFiles[:], path.Base(file)) {
+		return false
+	}
+	rel := file
+	if s.Root != "" {
+		rel = file[len(s.Root)+1:]
+	}
+	layer, isLayer := strings.CutPrefix(rel, "layers/")
+	_, inLayer, _ := strings.Cut(layer, "/")
+	if strings.HasPrefix(rel, "server/") || isLayer && strings.HasPrefix(inLayer, "server/") {
+		return false
+	}
+	for part := range strings.SplitSeq(rel, "/") {
+		if part == ".nuxt" {
+			return false
+		}
+	}
+	return true
 }
 
 // Equal compares the generated bindings, not their filesystem timestamps.

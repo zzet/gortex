@@ -6177,7 +6177,8 @@ func (idx *Indexer) indexFile(
 	freshVis := csharpVisibilityStampForNodes(result.Nodes)
 	changedImports := visCaptured && closureJSTSPath(relPath) &&
 		importSurfaceChanged(storedDerivedFingerprints(priorNodes), storedDerivedFingerprints(result.Nodes))
-	if idx.inputsStaleForFile(relPath) || visCaptured && priorVis != freshVis || changedImports {
+	resolutionStale := idx.inputsStaleForFile(relPath)
+	if resolutionStale || visCaptured && priorVis != freshVis || changedImports {
 		reuseIdx, priorUnresolved, priorDeclarations = nil, nil, nil
 	}
 	if len(legacyIDs) > 0 {
@@ -6206,7 +6207,7 @@ func (idx *Indexer) indexFile(
 	idx.persistFileMeta(relPath, src, result)
 	endFileReplace()
 	idx.persistConstValues(result)
-	if delta := jsModuleExportDelta(graphPath, priorNodes, result.Nodes, result.Edges); !delta.empty() {
+	if delta := jsModuleExportDelta(graphPath, priorNodes, result.Nodes, result.Edges, resolutionStale); !delta.empty() {
 		bindingCallers = append(bindingCallers, idx.parkModuleDependents([]jsModuleDelta{delta}, markerBatch.priorJSForwardersOf(), markerBatch)...)
 	}
 	idx.rebindParkedCalls(bindingCallers, markerBatch)
