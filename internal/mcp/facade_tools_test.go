@@ -111,7 +111,11 @@ func TestCompactToolsListIsStaticAndBudgeted(t *testing.T) {
 	require.NotNil(t, reply)
 	raw, err := json.Marshal(reply)
 	require.NoError(t, err)
-	const ceiling = 15_000
+	// Re-based 15000 → 15400 when edit.changes.items gained flat typed
+	// properties (#2601, +400 bytes) so strict host tool-call serializers
+	// (such as Antigravity/Gemini) do not drop batch item objects to null.
+	// Measured cost: 15325 bytes (~75 bytes of slack, matching prior headroom).
+	const ceiling = 15_400
 	headroom := ceiling - len(raw)
 	t.Logf("compact tools/list: headroom=%d bytes=%d  (ceiling %d)", headroom, len(raw), ceiling)
 	serialized := strings.ToLower(string(raw))
@@ -1780,17 +1784,17 @@ func TestFacadeReadResolvesOnlyUniqueSymbolShorthand(t *testing.T) {
 }
 
 // TestFacadeEditBatchDescriptionNamesEveryOp holds the facade to what tools/list
-// alone has to teach. The items schema stays a permissive object so every
-// session on this preset keeps paying the compact price for it, which makes the
-// `changes` description the only place the per-op fields are announced: drop a
-// name from it and expected_sha256 or replace_all becomes reachable only by
-// calling the legacy tool the facade exists to replace.
+// alone has to teach. `changes.items` declares flat typed properties so strict
+// host serializers preserve object fields without a kilobyte-heavy oneOf union,
+// while the `changes` description still announces each op's exact field set:
+// drop a name from it and expected_sha256 or replace_all becomes harder to
+// discover without calling capabilities.
 func TestFacadeEditBatchDescriptionNamesEveryOp(t *testing.T) {
 	definition := facadeToolDefinition("edit")
 	changes, ok := definition.InputSchema.Properties["changes"].(map[string]any)
 	require.True(t, ok, "edit must publish a changes property")
-	require.Equal(t, map[string]any{"type": "object", "additionalProperties": true}, changes["items"],
-		"changes.items must stay permissive; the per-op contract belongs in the description")
+	require.Equal(t, facadeEditChangeItemSchema(), changes["items"],
+		"changes.items must declare flat typed properties covering every batch edit op")
 	description, _ := changes["description"].(string)
 	// The exact field lists are the contract: a bare token such as "id" or
 	// "path" would match almost any prose, so each op is checked with its
@@ -1804,8 +1808,9 @@ func TestFacadeEditBatchDescriptionNamesEveryOp(t *testing.T) {
 		require.Contains(t, description, fragment, "changes description hides %q", fragment)
 	}
 
-	// capabilities mirrors the same string, so an agent that does spend the
-	// round trip is not told something different from tools/list.
+	// capabilities mirrors the same description and typed items schema, so an
+	// agent that does spend the round trip is not told something different from
+	// tools/list.
 	srv, _ := setupTestServer(t)
 	srv.facades.capture(mcpgo.NewTool("batch_edit"), srv.handleBatchEdit)
 	req := mcpgo.CallToolRequest{}
@@ -1816,6 +1821,7 @@ func TestFacadeEditBatchDescriptionNamesEveryOp(t *testing.T) {
 	schema := out["input_schema"].(map[string]any)
 	published := schema["properties"].(map[string]any)["changes"].(map[string]any)
 	require.Equal(t, description, published["description"])
+	require.Equal(t, facadeSchemaMapForTest(t, facadeEditChangeItemSchema()), published["items"])
 }
 
 // TestFacadeEditBatchApplyForwardsTheTransactionID drives one whole-file move
