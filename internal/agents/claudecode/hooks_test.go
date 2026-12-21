@@ -673,6 +673,56 @@ func assertHookTimeoutsInSeconds(t *testing.T, hooks map[string]any) {
 	require.NotZero(t, checked, "no hook entries checked")
 }
 
+func TestInstallHook_BacksUpMalformedSettings(t *testing.T) {
+	original := "{\"theme\":\"dark\",\"permissions\":{\"allow\":[\"Bash\"]}\n"
+	for _, tc := range []struct {
+		name   string
+		dryRun bool
+	}{
+		{name: "write"},
+		{name: "dry-run", dryRun: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			settingsPath := filepath.Join(t.TempDir(), "settings.local.json")
+			require.NoError(t, os.WriteFile(settingsPath, []byte(original), 0o644))
+
+			var logs strings.Builder
+			_, err := InstallHookWithMode(&logs, settingsPath, HookModeDeny, agents.ApplyOpts{DryRun: tc.dryRun})
+			require.NoError(t, err)
+
+			if tc.dryRun {
+				after, err := os.ReadFile(settingsPath)
+				require.NoError(t, err)
+				assert.Equal(t, original, string(after))
+				_, err = os.Stat(settingsPath + ".bak")
+				assert.True(t, os.IsNotExist(err), "dry run must not write a backup")
+				return
+			}
+
+			backup, err := os.ReadFile(settingsPath + ".bak")
+			require.NoError(t, err)
+			assert.Equal(t, original, string(backup))
+			info, err := os.Stat(settingsPath + ".bak")
+			require.NoError(t, err)
+			assert.Equal(t, os.FileMode(0o600), info.Mode().Perm())
+			assert.Contains(t, logs.String(), "malformed; backup saved to "+settingsPath+".bak")
+			assert.NotEmpty(t, readSettingsHooks(t, settingsPath))
+		})
+	}
+}
+
+func TestInstallHook_EmptySettingsGetsNoBackup(t *testing.T) {
+	settingsPath := filepath.Join(t.TempDir(), "settings.local.json")
+	require.NoError(t, os.WriteFile(settingsPath, []byte("\n  \n"), 0o644))
+
+	_, err := InstallHookWithMode(io.Discard, settingsPath, HookModeDeny, agentsApplyOptsZero())
+	require.NoError(t, err)
+
+	_, err = os.Stat(settingsPath + ".bak")
+	assert.True(t, os.IsNotExist(err), "empty settings file must not be backed up as malformed")
+	assert.NotEmpty(t, readSettingsHooks(t, settingsPath))
+}
+
 func TestInstallHook_TimeoutsInSeconds(t *testing.T) {
 	settingsPath := filepath.Join(t.TempDir(), "settings.local.json")
 	_, err := InstallHookWithMode(io.Discard, settingsPath, HookModeDeny, agentsApplyOptsZero())

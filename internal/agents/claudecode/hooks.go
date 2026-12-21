@@ -795,9 +795,18 @@ func installHookFile(w io.Writer, settingsPath string, mode string, opts agents.
 	mode = normalizeHookMode(mode)
 	var settings map[string]any
 	existed := false
+	var existingPerm os.FileMode
+	var backupPath string
+	var backupData []byte
+	if info, statErr := os.Stat(settingsPath); statErr == nil {
+		existingPerm = info.Mode().Perm()
+	}
 	if data, err := os.ReadFile(settingsPath); err == nil {
 		existed = true
 		if err := json.Unmarshal(data, &settings); err != nil {
+			if len(strings.TrimSpace(string(data))) != 0 {
+				backupPath, backupData = settingsPath+".bak", data
+			}
 			settings = make(map[string]any)
 		}
 	} else if !errors.Is(err, os.ErrNotExist) {
@@ -971,8 +980,20 @@ func installHookFile(w io.Writer, settingsPath string, mode string, opts agents.
 	if err != nil {
 		return agents.FileAction{}, err
 	}
+	if backupPath != "" {
+		backupPerm := os.FileMode(0o600)
+		if existed && existingPerm != 0 {
+			if restricted := existingPerm & 0o600; restricted != 0 {
+				backupPerm = restricted
+			}
+		}
+		_ = agents.AtomicWriteFile(backupPath, backupData, backupPerm)
+	}
 	if err := agents.AtomicWriteFile(settingsPath, data, 0o644); err != nil {
 		return agents.FileAction{}, err
+	}
+	if backupPath != "" {
+		logf(w, "[gortex init] %s was malformed; backup saved to %s", settingsPath, backupPath)
 	}
 
 	// Report exactly what changed — helpful for the doctor subcommand
