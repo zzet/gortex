@@ -206,6 +206,42 @@ func TestResolveFamilyMarkerFallsBackToOneGitCall(t *testing.T) {
 	}
 }
 
+// ResolveFamilyMarkerAndHead returns the same answer as the separate calls
+// from one Git invocation, for a main checkout and a linked worktree.
+func TestResolveFamilyMarkerAndHeadMatchesSeparateCalls(t *testing.T) {
+	root := tempRoot(t)
+	primary := initRepo(t, filepath.Join(root, "primary"))
+	wt := addWorktree(t, primary, filepath.Join(root, "wt"), "--detach")
+	git(t, primary, "config", "include.path", filepath.Join(root, "extra.gitconfig"))
+	for name, dir := range map[string]string{"primary": primary, "worktree": wt} {
+		t.Run(name, func(t *testing.T) {
+			var spawns atomic.Int64
+			m, head, ok := ResolveFamilyMarkerAndHead(gitcmd.WithSpawnCounter(context.Background(), &spawns), dir)
+			if !ok {
+				t.Fatal("combined resolution declined")
+			}
+			if got := spawns.Load(); got != 1 {
+				t.Fatalf("combined resolution spawned %d Git processes, want 1", got)
+			}
+			wantM, err := ResolveFamilyMarker(context.Background(), dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !samePath(m.Root, wantM.Root) || !samePath(m.GitDir, wantM.GitDir) ||
+				!samePath(m.CommonDir, wantM.CommonDir) || m.AdminName != wantM.AdminName {
+				t.Fatalf("combined marker %+v, want %+v", m, wantM)
+			}
+			wantHead, err := SampleHEAD(context.Background(), dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if head != wantHead {
+				t.Fatalf("combined HEAD %+v, want %+v", head, wantHead)
+			}
+		})
+	}
+}
+
 // buildFamily makes a primary with n sibling worktrees, plus extra ones.
 func buildFamily(t *testing.T, n int) (root, primary string) {
 	t.Helper()

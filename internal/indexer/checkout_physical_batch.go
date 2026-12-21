@@ -98,6 +98,8 @@ func (c *CheckoutCoordinator) capturePhysicalBatch(ctx context.Context, checkout
 	// independently, including on the fast path where HEAD itself did not move.
 	root := pathkey.CanonicalExistingRoot(checkout.RootPath)
 	var dirs gitstate.FamilyMarker
+	var combinedHead gitstate.HEADState
+	combinedHeadReady := false
 	if previous != nil && previous.byValue {
 		// With no reliable change stamps (notably on Windows), reconfirm
 		// the live HEAD and ref bytes instead of spawning Git per rename.
@@ -107,7 +109,11 @@ func (c *CheckoutCoordinator) capturePhysicalBatch(ctx context.Context, checkout
 		lease.byValue = dirs.ConfirmsPinnedHead(pinned.HeadRef, pinned.HeadCommit)
 	}
 	if !lease.byValue {
-		dirs, err = gitstate.ResolveFamilyMarker(ctx, root)
+		if m, h, ok := gitstate.ResolveFamilyMarkerAndHead(ctx, root); ok {
+			dirs, combinedHead, combinedHeadReady = m, h, true
+		} else {
+			dirs, err = gitstate.ResolveFamilyMarker(ctx, root)
+		}
 		if err != nil {
 			return lease, physicalBatchWitnessError(ctx, err)
 		}
@@ -134,7 +140,12 @@ func (c *CheckoutCoordinator) capturePhysicalBatch(ctx context.Context, checkout
 		return lease, ctx.Err()
 	}
 	lease.head = dirs.CaptureHeadEvidence()
-	head, err := gitstate.SampleHEAD(ctx, root)
+	var head gitstate.HEADState
+	if combinedHeadReady {
+		head = combinedHead
+	} else {
+		head, err = gitstate.SampleHEAD(ctx, root)
+	}
 	if err != nil {
 		return lease, physicalBatchWitnessError(ctx, err)
 	}

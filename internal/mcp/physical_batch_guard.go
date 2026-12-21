@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"runtime"
 	"sort"
 	"sync/atomic"
 
@@ -122,15 +121,15 @@ func (s *Server) guardPhysicalBatchPath(ctx context.Context, path string, walk *
 	return nil
 }
 
-// The lock key just resolved the parent. For a plain existing POSIX leaf
-// with that exact spelling the entry, resolved and lenient paths coincide.
-// This proof lasts for one check only: re-read configuration every time and
-// still recheck the named parent and leaf after the policy checks. Junctions,
-// aliases and recovery retain the general confinement path.
+// The lock key just resolved the parent. For a plain existing leaf with that
+// exact spelling the entry, resolved and lenient paths coincide. This proof
+// lasts for one check only: re-read configuration every time and still
+// recheck the named parent and leaf after the policy checks. Junctions, aliases
+// and recovery retain the general confinement path.
 func (s *Server) guardPhysicalBatchLocation(ctx context.Context, path, dir, resolved string, walk *gitMetadataWalk) error {
 	state := checkoutMutationFromContext(ctx)
 	scope, _ := ctx.Value(physicalBatchScopeKey{}).(*physicalBatchScope)
-	if runtime.GOOS != "windows" && resolved == dir && filepath.IsAbs(path) && path == filepath.Clean(path) &&
+	if resolved == dir && filepath.IsAbs(path) && path == filepath.Clean(path) &&
 		state != nil && state.mutation != nil && filepath.IsAbs(state.root) && (scope == nil || !scope.recovery) {
 		if info, err := os.Lstat(path); err == nil && info.Mode().IsRegular() {
 			if err := guardCheckoutMutationResolvedPath(state.root, path, path); err != nil {
@@ -138,7 +137,11 @@ func (s *Server) guardPhysicalBatchLocation(ctx context.Context, path, dir, reso
 			}
 			// A bound view contributes its root unconditionally to guardRepoRootSet.
 			if requestViewPathRoot(ctx).root != resolved {
-				if err := s.guardResolvedPathWithinRepo(ctx, path, path); err != nil {
+				roots, known := s.guardRepoRootsForWalk(ctx, walk)
+				if err := refuseUnrootedNetworkPath(roots, known, path); err != nil {
+					return err
+				}
+				if err := s.guardResolvedPathWithinRoots(ctx, roots, known, path, path); err != nil {
 					return err
 				}
 			}
@@ -154,7 +157,7 @@ func (s *Server) guardPhysicalBatchLocation(ctx context.Context, path, dir, reso
 	if err := s.guardMutationWithinRepo(ctx, path, false); err != nil {
 		return err
 	}
-	return guardGitMetadataMutation(ctx, path)
+	return guardGitMetadataMutationWalk(ctx, path, walk)
 }
 
 // A legal state is F* O* or, after durable rollback intent, F* R* O* with

@@ -279,6 +279,50 @@ func ResolveFamilyMarker(ctx context.Context, dir string) (FamilyMarker, error) 
 	return m, nil
 }
 
+// ResolveFamilyMarkerAndHead resolves the marker via Git and samples HEAD in
+// the same invocation when the marker files cannot be trusted. ok is false
+// when the marker was trustworthy or the combined command failed or was
+// ambiguous; callers then take ResolveFamilyMarker and SampleHEAD separately.
+func ResolveFamilyMarkerAndHead(ctx context.Context, dir string) (FamilyMarker, HEADState, bool) {
+	if _, ok := ResolveFamilyDirsFromMarker(dir); ok {
+		return FamilyMarker{}, HEADState{}, false
+	}
+	abs, err := absDir(dir)
+	if err != nil || ctx.Err() != nil {
+		return FamilyMarker{}, HEADState{}, false
+	}
+	out, err := gitcmd.Output(ctx, abs, "rev-parse", "--path-format=absolute", "--absolute-git-dir", "--git-common-dir", "--show-toplevel", "HEAD^{commit}", "HEAD^{tree}", "--symbolic-full-name", "HEAD")
+	if err != nil {
+		return FamilyMarker{}, HEADState{}, false
+	}
+	lines, ok := pathLines(out, 6)
+	if !ok {
+		return FamilyMarker{}, HEADState{}, false
+	}
+	gitDir, commonDir, root := filepath.Clean(lines[0]), filepath.Clean(lines[1]), filepath.Clean(lines[2])
+	commit, tree, ref := lines[3], lines[4], lines[5]
+	if !isOID(commit) || isZeroOID(commit) || !isOID(tree) || isZeroOID(tree) {
+		return FamilyMarker{}, HEADState{}, false
+	}
+	m := FamilyMarker{Root: root, GitDir: gitDir, CommonDir: commonDir}
+	switch {
+	case pathkey.EqualPaths(gitDir, commonDir):
+		m.AdminName = MainAdminName
+	case pathkey.EqualPaths(filepath.Dir(gitDir), filepath.Join(commonDir, "worktrees")):
+		m.AdminName = filepath.Base(gitDir)
+	}
+	var state HEADState
+	switch {
+	case ref == "HEAD":
+		state = HEADState{Detached: true, CommitOID: commit, TreeOID: tree}
+	case validPackedRefName([]byte(ref)):
+		state = HEADState{Ref: ref, CommitOID: commit, TreeOID: tree}
+	default:
+		return FamilyMarker{}, HEADState{}, false
+	}
+	return m, state, true
+}
+
 func resolveFamilyMarkerWithGit(ctx context.Context, dir string) (FamilyMarker, error) {
 	var gitDir, commonDir, root string
 	out, err := gitcmd.Output(ctx, dir, "rev-parse", "--path-format=absolute", "--absolute-git-dir", "--git-common-dir", "--show-toplevel")

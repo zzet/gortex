@@ -260,6 +260,7 @@ func isBatchLifecycleOp(op string) bool { return op == "move_file" || op == "del
 
 func (s *Server) planBatchTransaction(ctx context.Context, edits []batchEditItem, resolvePaths bool) []plannedBatchEdit {
 	plans := make([]plannedBatchEdit, 0, len(edits))
+	var walk gitMetadataWalk
 	physical := physicalEditRequestView(ctx)
 	resolveText := s.resolveFilePath
 	if physical != nil {
@@ -279,7 +280,7 @@ func (s *Server) planBatchTransaction(ctx context.Context, edits []batchEditItem
 			default:
 				absPath, relPath, err := resolveText(ctx, edit.Path)
 				if err == nil {
-					err = guardGitMetadataMutation(ctx, absPath)
+					err = guardGitMetadataMutationWalk(ctx, absPath, &walk)
 				}
 				if err != nil {
 					plan.err = err.Error()
@@ -300,7 +301,7 @@ func (s *Server) planBatchTransaction(ctx context.Context, edits []batchEditItem
 			default:
 				sourcePath, sourceRel, err := s.resolveFilePath(ctx, edit.SourcePath)
 				if err == nil {
-					err = guardGitMetadataMutation(ctx, sourcePath)
+					err = guardGitMetadataMutationWalk(ctx, sourcePath, &walk)
 				}
 				if err != nil {
 					plan.err = err.Error()
@@ -308,7 +309,7 @@ func (s *Server) planBatchTransaction(ctx context.Context, edits []batchEditItem
 				}
 				destinationPath, destinationRel, err := s.resolveFilePath(ctx, edit.DestinationPath)
 				if err == nil {
-					err = guardGitMetadataMutation(ctx, destinationPath)
+					err = guardGitMetadataMutationWalk(ctx, destinationPath, &walk)
 				}
 				if err != nil {
 					plan.err = err.Error()
@@ -332,7 +333,7 @@ func (s *Server) planBatchTransaction(ctx context.Context, edits []batchEditItem
 			default:
 				absPath, relPath, err := s.resolveFilePath(ctx, edit.Path)
 				if err == nil {
-					err = guardGitMetadataMutation(ctx, absPath)
+					err = guardGitMetadataMutationWalk(ctx, absPath, &walk)
 				}
 				if err != nil {
 					plan.err = err.Error()
