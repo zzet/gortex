@@ -1,16 +1,12 @@
-// Package nelua binds the vendored tree-sitter-nelua grammar.
+// Package nelua exposes the Tree-sitter grammar for Nelua.
 package nelua
 
-// typedef struct TSLanguage TSLanguage;
-// const TSLanguage *tree_sitter_nelua(void);
-import "C"
-
 import (
-	"unsafe"
-
+	tree_sitter_nelua "github.com/gortexhq/tree-sitter-nelua/bindings/go"
 	"github.com/zzet/gortex/internal/parser/tsitter"
 )
 
+// GetLanguage returns the compiled Nelua language.
 func GetLanguage() *tsitter.Language {
-	return tsitter.NewLanguage(unsafe.Pointer(C.tree_sitter_nelua()))
+	return tsitter.NewLanguage(tree_sitter_nelua.Language())
 }

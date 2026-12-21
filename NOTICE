@@ -14,16 +14,6 @@ Bundled (vendored) dependencies:
   Licensed under the Apache License, Version 2.0.
   License: internal/thirdparty/renameio/LICENSE
 
-* internal/parser/tsitter/nelua/
-  tree-sitter-nelua from Spaceghost/nelua, tools/tree-sitter-nelua/src
-  Revision bf878dccbbd36331f99047ae9e4f366c8ad34b22
-  Copyright (c) 2019-2023 Eduardo Bart (https://github.com/edubart)
-  Adapted for generated names, function types, literals and syntax extensions.
-  Scanner adapted for 32-bit builds and a const deserialization buffer.
-  MIT license in internal/parser/tsitter/nelua/LICENSE
-  Includes the Tree-sitter parser header (c) 2018-2024 Max Brunsfeld.
-  MIT license in internal/parser/tsitter/LICENSE.tree-sitter
-
 * internal/thirdparty/go-pointer/
   A from-scratch, sharded reimplementation of github.com/mattn/go-pointer
   written for this project. Module path reuses the upstream identifier so

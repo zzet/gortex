@@ -7,7 +7,7 @@ variables) into the graph, and records `imports` / `calls` edges.
 Three engine tiers are used, in order of decreasing extraction depth:
 
 - **bespoke tree-sitter** (over 30 languages) — full concrete syntax tree via a
-  vendored grammar with syntax tree walks or S-expression queries. Produces high-fidelity
+  compiled grammar with syntax tree walks or S-expression queries. Produces high-fidelity
   symbols, resolved call edges, ORM/contract/dataflow extraction, and accurate
   node ranges. Languages: Go, TypeScript, JavaScript, Python, Rust, Java, C#,
   Kotlin, Swift, Scala, PHP, Ruby, Elixir, C, C++, Dart, OCaml, Lua, Bash, SQL,
@@ -90,7 +90,7 @@ on interface nodes stores the expected method set for implementation matching.
 
 ### Nelua
 
-Nelua (`.nelua`) uses the [Nelua grammar](https://github.com/Spaceghost/nelua/tree/bf878dccbbd36331f99047ae9e4f366c8ad34b22/tools/tree-sitter-nelua).
+Nelua (`.nelua`) uses the [Nelua Tree-sitter module](https://github.com/gortexhq/tree-sitter-nelua).
 Gortex decodes literal `require` arguments without evaluating code.
 `require 'core.state'` looks for `core/state.nelua` or `core/state/init.nelua`.
 Relative paths start beside the importing file. In `tools/main.nelua`,
@@ -105,17 +105,9 @@ Bend2 declarations. Gortex never runs the Nelua preprocessor. Names generated
 at compile time and code inside foreign-language strings may be absent.
 
 Gortex supports raw AST search, selective function body compression, and
-splitting long functions into chunks. The generated C tables ship with the
-binary. To check them against the pinned revision in [NOTICE](../NOTICE),
-run the following command from the repository root. Add `--write` to update
-the parser tables after changing grammar rules.
-
-```sh
-python3 scripts/regenerate-nelua-grammar.py /path/to/nelua --tree-sitter /path/to/tree-sitter-0.25.10
-```
-
-The Nelua scanner supports 32-bit and 64-bit targets and uses Tree-sitter's
-read-only deserialization buffer.
+splitting long functions into chunks. The Go module includes the generated parser
+and external scanner. See the [grammar repository](https://github.com/gortexhq/tree-sitter-nelua#readme)
+for the source revision and instructions for running the grammar tests.
 
 ### Rust specifics
 
