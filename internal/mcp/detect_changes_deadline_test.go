@@ -1,9 +1,10 @@
+//go:build !gortex_mcp_sharded || gortex_mcp_shard1
+
 package mcp
 
 import (
 	"context"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"runtime"
 	"testing"
@@ -64,23 +65,6 @@ func TestDetectChangesAnswersByDeadline(t *testing.T) {
 	require.Empty(t, payload["changed_files"])
 	require.Equal(t, full["repo_root"], payload["repo_root"], "the early answer names a different tree than the full one")
 	require.Equal(t, full["repo"], payload["repo"])
-}
-
-// blockedGit puts a git ahead of the real one on PATH that waits until the
-// test ends, so an answer_deadline always fires before git returns.
-func blockedGit(t *testing.T) {
-	t.Helper()
-	if runtime.GOOS == "windows" {
-		t.Skip("the blocked git stand-in is a shell script")
-	}
-	realGit, err := exec.LookPath("git")
-	require.NoError(t, err)
-	bin := t.TempDir()
-	release := filepath.Join(bin, "release")
-	require.NoError(t, os.WriteFile(filepath.Join(bin, "git"),
-		[]byte("#!/bin/sh\nwhile [ ! -e '"+release+"' ]; do sleep 0.05; done\nexec '"+realGit+"' \"$@\"\n"), 0o755))
-	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
-	t.Cleanup(func() { _ = os.WriteFile(release, nil, 0o644) })
 }
 
 // An answer_deadline later than wait_deadline lets an answer whose relations

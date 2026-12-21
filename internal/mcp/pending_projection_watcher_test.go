@@ -1,3 +1,5 @@
+//go:build !gortex_mcp_sharded || gortex_mcp_shard2
+
 package mcp
 
 import (
@@ -49,15 +51,6 @@ func TestWatcherEventMarksPendingProjectionSuspect(t *testing.T) {
 	require.NoError(t, os.WriteFile(path, []byte("package p\n\nfunc External() {}\n"), 0o644))
 	require.Eventually(t, e.suspect.Load, 5*time.Second, 10*time.Millisecond,
 		"the watcher event for %s did not mark its projection suspect", path)
-}
-
-type projectionSourceEventWatcher struct {
-	mutationTestWatcher
-	onSourceEvent func(string)
-}
-
-func (w *projectionSourceEventWatcher) OnSourceEvent(cb func(string)) {
-	w.onSourceEvent = cb
 }
 
 func TestSetWatcherReplacementInstallsProjectionInvalidation(t *testing.T) {

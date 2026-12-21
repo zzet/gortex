@@ -1,6 +1,7 @@
 package mcp
 
 import (
+	"bytes"
 	"cmp"
 	"context"
 	"crypto/sha256"
@@ -35,6 +36,7 @@ import (
 	"github.com/zzet/gortex/internal/pathkey"
 	"github.com/zzet/gortex/internal/persistence"
 	"github.com/zzet/gortex/internal/query"
+	"github.com/zzet/gortex/internal/reach"
 	"github.com/zzet/gortex/internal/secretredact"
 	"github.com/zzet/gortex/internal/semantic"
 	"github.com/zzet/gortex/internal/tokens"
@@ -44,7 +46,7 @@ func (s *Server) registerEnhancementTools() {
 	// verify_change
 	s.addTool(
 		mcp.NewTool("verify_change",
-			mcp.WithDescription("Given proposed signature changes, checks all callers and interface implementors for contract violations. Use before refactoring to catch breaking changes."),
+			mcp.WithDescription("Checks parameters against direct callers and implementors. Flags Go pointer/value receiver changes. Reports return usage, not type compatibility."),
 			mcp.WithString("changes", mcp.Required(), mcp.Description("JSON array of {symbol_id, new_signature} objects")),
 			mcp.WithBoolean("compact", mcp.Description("One-line-per-violation text output")),
 		),
@@ -3286,8 +3288,8 @@ func (s *Server) handleDiffContext(ctx context.Context, req mcp.CallToolRequest)
 		fileLang       map[string]string
 		communities    *analysis.CommunityResult
 		processes      *analysis.ProcessResult
-		impactComplete = true
-		hasUnknown     bool
+		impactIssues   diffImpactIssues
+		inferredOwners map[string]struct{}
 	)
 
 	if len(diff.ChangedSymbols) > 0 {
@@ -3302,7 +3304,7 @@ func (s *Server) handleDiffContext(ctx context.Context, req mcp.CallToolRequest)
 			if err := ctx.Err(); err != nil {
 				return mcp.NewToolResultError(err.Error()), nil
 			}
-			if kind := graph.NodeKind(cs.Kind); kind == graph.KindParam || kind == graph.KindLocal {
+			if reach.IsImpactBinding(graph.NodeKind(cs.Kind)) {
 				continue
 			}
 			node := reader.GetNode(cs.ID)
@@ -3342,21 +3344,29 @@ func (s *Server) handleDiffContext(ctx context.Context, req mcp.CallToolRequest)
 			refs := fileMap[fp]
 			risk := riskUnknown
 			if impactCtx.Err() != nil {
-				impactComplete = false
-				hasUnknown = true
+				impactIssues |= diffImpactSkipped
 			} else {
 				symbolIDs := make([]string, len(refs))
 				for i, ref := range refs {
 					symbolIDs[i] = ref.cs.ID
 				}
-				impact, walkComplete := diffImpactWithinBudget(impactCtx, reader, symbolIDs, communities, processes)
-				if !walkComplete {
-					impactComplete = false
-				}
-				if impact == nil {
-					hasUnknown = true
-				} else {
+				impact, issues := diffImpactWithinBudget(impactCtx, reader, symbolIDs, communities, processes)
+				impactIssues |= issues
+				if impact != nil {
 					risk = string(impact.Risk)
+					// Count distinct signatures across file walks, before paging.
+					if impact.InferredCount > 0 {
+						if inferredOwners == nil {
+							inferredOwners = make(map[string]struct{}, impact.InferredCount)
+						}
+						for _, entries := range impact.ByDepth {
+							for _, entry := range entries {
+								if entry.InferredParameterType {
+									inferredOwners[entry.ID] = struct{}{}
+								}
+							}
+						}
+					}
 				}
 			}
 
@@ -3457,7 +3467,7 @@ func (s *Server) handleDiffContext(ctx context.Context, req mcp.CallToolRequest)
 	// Fall back to timing-independent canonical path order otherwise, encoding
 	// the mode ("r:" vs "p:") in the cursor fingerprint so p:-mode continuation
 	// stays in path order even if a later call completes.
-	upfrontComplete := impactComplete && len(verified.unverifiedFiles) == 0 && !verified.hasMalformed
+	upfrontComplete := !impactIssues.incomplete() && len(verified.unverifiedFiles) == 0 && !verified.hasMalformed
 	var (
 		orderSig     string
 		orderMode    string
@@ -3771,7 +3781,17 @@ func (s *Server) handleDiffContext(ctx context.Context, req mcp.CallToolRequest)
 		return mcp.NewToolResultError(err.Error()), nil
 	}
 
-	if len(pageGroups) == 0 {
+	impactNote := impactIssues.detail()
+	applyImpactNote := func(payload map[string]any) {
+		if impactNote != "" {
+			payload["impact_note"] = impactNote
+			impactIssues.applyLowerBound(payload)
+			if impactIssues&diffImpactUnverifiedParameterType != 0 {
+				payload["inferred_count"] = len(inferredOwners)
+			}
+		}
+	}
+	if len(pageGroups) == 0 && (!impactIssues.incomplete() || len(verified.unverifiedFiles) != 0 || verified.hasMalformed) {
 		if len(verified.unverifiedFiles) == 0 && !verified.hasMalformed {
 			return s.respondJSONOrTOON(ctx, req, map[string]any{
 				"files":   []any{},
@@ -3785,6 +3805,9 @@ func (s *Server) handleDiffContext(ctx context.Context, req mcp.CallToolRequest)
 			if truncated {
 				fmt.Fprintf(&b, "... truncated (%d total symbols, %d of %d files omitted, next_cursor=%s)\n",
 					totalSymbols, omittedFiles, totalFiles, encodeResumeCursor(pageEnd, orderSig))
+			}
+			if impactNote != "" {
+				fmt.Fprintln(&b, impactIssues.note())
 			}
 			if len(verified.unverifiedFiles) > 0 {
 				fmt.Fprintf(&b, "incomplete: %d changed file(s) have unverified graph revision; symbol attribution withheld (%s)\n",
@@ -3812,6 +3835,7 @@ func (s *Server) handleDiffContext(ctx context.Context, req mcp.CallToolRequest)
 		if truncated {
 			payload["next_cursor"] = encodeResumeCursor(pageEnd, orderSig)
 		}
+		applyImpactNote(payload)
 		if len(verified.unverifiedFiles) > 0 {
 			payload["unverified_files"] = verified.unverifiedFiles
 		}
@@ -3821,7 +3845,7 @@ func (s *Server) handleDiffContext(ctx context.Context, req mcp.CallToolRequest)
 		return s.respondJSONOrTOON(ctx, req, payload)
 	}
 
-	complete := impactComplete && len(verified.unverifiedFiles) == 0 && !verified.hasMalformed
+	complete := !impactIssues.incomplete() && len(verified.unverifiedFiles) == 0 && !verified.hasMalformed
 
 	if compactMode {
 		truncated := pageEnd < totalSymbols
@@ -3837,10 +3861,8 @@ func (s *Server) handleDiffContext(ctx context.Context, req mcp.CallToolRequest)
 			fmt.Fprintf(&b, "... truncated (%d total symbols, %d of %d files omitted, next_cursor=%s)\n",
 				totalSymbols, omittedFiles, totalFiles, encodeResumeCursor(pageEnd, orderSig))
 		}
-		if hasUnknown {
-			b.WriteString("incomplete: impact budget exhausted; unscored files marked UNKNOWN\n")
-		} else if !impactComplete {
-			b.WriteString("incomplete: impact walk truncated; partial risks are lower bounds\n")
+		if impactNote != "" {
+			fmt.Fprintln(&b, impactIssues.note())
 		}
 		if len(verified.unverifiedFiles) > 0 {
 			fmt.Fprintf(&b, "incomplete: %d changed file(s) have unverified graph revision; symbol attribution withheld (%s)\n",
@@ -3958,11 +3980,13 @@ func (s *Server) handleDiffContext(ctx context.Context, req mcp.CallToolRequest)
 
 	buildPayload := func(gs []diffFileGroup, kept int, sourceOmitted, budgetTruncated bool) map[string]any {
 		omittedFiles := countDiffOmittedFilesAfter(activeAllGroups, offset, gs, droppedHydration)
-		return buildDiffContextPayload(
+		payload := buildDiffContextPayload(
 			gs, nextOffsetForKept(kept), totalSymbols, totalFiles, omittedFiles, orderSig,
 			complete, sourceOmitted, budgetTruncated,
 			verified.unverifiedFiles, verified.hasMalformed,
 		)
+		applyImpactNote(payload)
+		return payload
 	}
 
 	var payload map[string]any
@@ -5078,13 +5102,35 @@ var batchEditAcceptedShapes = [...]string{
 	`{"op":"delete_file","path":"<file>"}`,
 }
 
+const batchEditDroppedInTransitHint = `batch arguments were likely dropped in transit by the host tool-call serializer; retry as single-file edit(operation:"file") calls (on Antigravity, fall back to native edit_file/write_file if transport errors persist)`
+
 type batchEditArgumentError struct {
-	index  int
-	reason string
+	index    int
+	reason   string
+	nullItem bool
 }
 
 func (e *batchEditArgumentError) Error() string {
 	return fmt.Sprintf("edits[%d]: %s; accepted shapes: %s", e.index, e.reason, strings.Join(batchEditAcceptedShapes[:], " or "))
+}
+
+type batchEditDroppedError struct {
+	total int // 0 for empty array; >0 when every item in the batch is null
+}
+
+func (e *batchEditDroppedError) Error() string {
+	switch e.total {
+	case 0:
+		return "edits/changes array is empty — " + batchEditDroppedInTransitHint
+	case 1:
+		return "edits/changes contains only a null item — " + batchEditDroppedInTransitHint
+	default:
+		return fmt.Sprintf("all %d items in edits/changes are null — %s", e.total, batchEditDroppedInTransitHint)
+	}
+}
+
+func isJSONNull(raw json.RawMessage) bool {
+	return bytes.Equal(bytes.TrimSpace(raw), []byte("null"))
 }
 
 func batchEditHasAny(fields map[string]json.RawMessage, names ...string) bool {
@@ -5189,8 +5235,27 @@ func parseBatchEdits(raw any) ([]batchEditItem, error) {
 	if err := json.Unmarshal(data, &rawItems); err != nil {
 		return nil, fmt.Errorf("invalid edits JSON: %v", err)
 	}
+	if len(rawItems) == 0 {
+		return nil, &batchEditDroppedError{total: 0}
+	}
+	nullCount := 0
+	for _, rawItem := range rawItems {
+		if isJSONNull(rawItem) {
+			nullCount++
+		}
+	}
+	if nullCount == len(rawItems) {
+		return nil, &batchEditDroppedError{total: nullCount}
+	}
 	edits := make([]batchEditItem, 0, len(rawItems))
 	for i, rawItem := range rawItems {
+		if isJSONNull(rawItem) {
+			return nil, &batchEditArgumentError{
+				index:    i,
+				reason:   "item is null — " + batchEditDroppedInTransitHint,
+				nullItem: true,
+			}
+		}
 		var fields map[string]json.RawMessage
 		if err := json.Unmarshal(rawItem, &fields); err != nil {
 			return nil, &batchEditArgumentError{index: i, reason: "item must be an object: " + err.Error()}
@@ -5216,6 +5281,17 @@ func batchEditInvalidArgumentResult(err error) *mcp.CallToolResult {
 	}
 	if itemErr, ok := err.(*batchEditArgumentError); ok {
 		data["item_index"] = itemErr.index
+		if itemErr.nullItem {
+			data["reason"] = "null_item"
+		}
+	}
+	if droppedErr, ok := err.(*batchEditDroppedError); ok {
+		if droppedErr.total == 0 {
+			data["reason"] = "empty_batch"
+		} else {
+			data["reason"] = "all_null_items"
+			data["null_count"] = droppedErr.total
+		}
 	}
 	return NewStructuredErrorResult(StructuredError{
 		ErrorCode: ErrCodeInvalidArgument,

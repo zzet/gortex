@@ -73,7 +73,7 @@ func init() {
 	mcpCmd.Flags().BoolVar(&mcpServerAPI, "server", false, "start HTTP server API alongside MCP stdio")
 	mcpCmd.Flags().StringVar(&mcpBind, "bind", "127.0.0.1", "bind address for --server; requires --auth-token when not localhost")
 	mcpCmd.Flags().StringVar(&mcpAuthToken, "auth-token", "", "bearer token for --server's /v1/* requests; prefer $GORTEX_SERVER_TOKEN, since a flag value is visible to other local users in the process list")
-	mcpCmd.Flags().StringSliceVar(&mcpAllowedHosts, "http-allowed-host", nil, "extra Host name the token-less --server listener answers to (localhost, 127.0.0.1, [::1] and host.docker.internal always work); repeatable")
+	mcpCmd.Flags().StringSliceVar(&mcpAllowedHosts, "http-allowed-host", nil, "extra Host name the token-less --server listener answers to (localhost, 127.0.0.1 and [::1] always work); repeatable")
 	mcpCmd.Flags().StringVar(&mcpCORSOrigin, "cors-origin", "", "trusted web origin allowed to call the server API (default: refuse browser origins; '*' does not grant browser access)")
 	mcpCmd.Flags().StringSliceVar(&mcpTrack, "track", nil, "additional repository paths to track")
 	mcpCmd.Flags().StringVar(&mcpProject, "project", "", "active project name")

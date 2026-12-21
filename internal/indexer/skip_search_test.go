@@ -1,3 +1,5 @@
+//go:build !gortex_indexer_sharded || gortex_indexer_shard1
+
 package indexer
 
 import (
@@ -12,17 +14,6 @@ import (
 	"github.com/zzet/gortex/internal/parser"
 	"github.com/zzet/gortex/internal/parser/languages"
 )
-
-// searchIDs runs a query through the indexer's search backend and returns the
-// hit IDs.
-func searchIDs(idx *Indexer, query string, limit int) []string {
-	hits := idx.Search().Search(query, limit)
-	ids := make([]string, 0, len(hits))
-	for _, h := range hits {
-		ids = append(ids, h.ID)
-	}
-	return ids
-}
 
 // Indexing a directory with JSON + Go files must keep JSON keys out
 // of the symbol search corpus by default (regression guard for the

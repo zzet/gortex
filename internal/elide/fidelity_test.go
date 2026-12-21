@@ -75,10 +75,10 @@ func TestCompressWith_DecideOmitVerdict(t *testing.T) {
 		t.Fatalf("CompressStringWith: %v", err)
 	}
 	checkContains(t, out, []string{
-		"// Alpha omitted",          // omit marker present
-		"func Beta(x int) int",      // Beta signature survives
-		"func Gamma() string",       // Gamma signature survives
-		"lines elided",              // Beta/Gamma bodies stubbed
+		"// Alpha omitted",     // omit marker present
+		"func Beta(x int) int", // Beta signature survives
+		"func Gamma() string",  // Gamma signature survives
+		"lines elided",         // Beta/Gamma bodies stubbed
 	}, []string{
 		"func Alpha(x int) int", // Alpha signature gone
 		"y := x + 1",            // Alpha body gone

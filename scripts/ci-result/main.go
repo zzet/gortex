@@ -5,8 +5,11 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net/http"
 	"os"
+	"slices"
 	"strings"
+	"time"
 
 	"github.com/zzet/gortex/internal/citest"
 )
@@ -25,10 +28,11 @@ func checkPlanOutputs(outputs map[string]string, event string) error {
 		}
 	}
 	var m citest.Manifest
-	m.Mode, m.Scope = outputs["mode"], outputs["scope"]
+	m.Event, m.Mode, m.Scope = event, outputs["mode"], outputs["scope"]
+	m.Benchmark = citest.BenchmarkPlan{Action: outputs["benchmark"], Reason: outputs["benchmark_reason"]}
 	m.Deep, m.EmptyOK = outputs["deep"] == "true", outputs["empty_ok"] == "true"
 	m.MacOS.Selected = outputs["macos"] == "true"
-	if len(outputs) != 8 || (m.Mode != "full" && m.Mode != "affected") || json.Unmarshal([]byte(outputs["reason_json"]), &m.Reason) != nil {
+	if len(outputs) != 10 || (m.Mode != "full" && m.Mode != "affected") || json.Unmarshal([]byte(outputs["reason_json"]), &m.Reason) != nil {
 		return fmt.Errorf("planning outputs are missing or invalid")
 	}
 	if event != "pull_request" && !m.MacOS.Selected {
@@ -56,15 +60,83 @@ func checkPlanOutputs(outputs map[string]string, event string) error {
 	if !m.ValidJobScope() {
 		return fmt.Errorf("invalid test selection scope")
 	}
+	if !m.ValidBenchmark() {
+		return fmt.Errorf("invalid microbenchmark decision")
+	}
 	return nil
 }
 
-func checkCIResult(needs map[string]ciNeed, event string) error {
-	require := func(name, expected string) error {
-		if needs[name].Result != expected {
-			return fmt.Errorf("%s must be %s", name, expected)
+// runJob is one job of this workflow run, as the Actions API lists it.
+type runJob struct {
+	Name       string   `json:"name"`
+	Conclusion string   `json:"conclusion"`
+	RunnerName string   `json:"runner_name"`
+	Labels     []string `json:"labels"`
+	Steps      []struct {
+		Name string `json:"name"`
+	} `json:"steps"`
+}
+
+// listJobs returns every job of the current run attempt, or an error when
+// the list is unavailable.
+type listJobs func() ([]runJob, error)
+
+// macOSRunnerNeeds are the gated jobs with macOS rows. GitHub can cancel a
+// queued macOS row it never gives a runner ("The job was not acquired by
+// Runner of type hosted"); that row never ran, so it says nothing about the
+// change.
+var macOSRunnerNeeds = []string{"test", "build-native"}
+
+func neverStartedOnMacOS(j runJob) bool {
+	macOS := slices.Contains(j.Labels, "macos-latest") || strings.Contains(j.Name, "(macos-latest")
+	return macOS && j.Conclusion == "cancelled" && j.RunnerName == "" && len(j.Steps) == 0
+}
+
+// unacquiredMacOSRows reports the rows of need that kept it from success
+// when every one of them is a macOS row that never got a runner. Any other
+// row that did not succeed, or an unreadable job list, keeps the need failed.
+func unacquiredMacOSRows(need string, jobs []runJob) ([]string, bool) {
+	var rows []string
+	for _, j := range jobs {
+		if j.Name != need && !strings.HasPrefix(j.Name, need+" (") {
+			continue
 		}
-		return nil
+		switch {
+		case j.Conclusion == "success" || j.Conclusion == "skipped":
+		case neverStartedOnMacOS(j):
+			rows = append(rows, j.Name)
+		default:
+			return nil, false
+		}
+	}
+	return rows, len(rows) > 0
+}
+
+func checkCIResult(needs map[string]ciNeed, event string, jobs listJobs, notice io.Writer) error {
+	var listed []runJob
+	var listErr error
+	listedOnce := false
+	require := func(name, expected string) error {
+		got := needs[name].Result
+		if got == expected {
+			return nil
+		}
+		if expected == "success" && (got == "failure" || got == "cancelled") && slices.Contains(macOSRunnerNeeds, name) && jobs != nil {
+			if !listedOnce {
+				listed, listErr = jobs()
+				listedOnce = true
+			}
+			if listErr == nil {
+				if rows, ok := unacquiredMacOSRows(name, listed); ok {
+					fmt.Fprintf(notice, "::warning::%s: macOS rows never got a runner and did not run: %s\n", name, strings.Join(rows, ", "))
+					return nil
+				}
+			}
+		}
+		if listErr != nil {
+			return fmt.Errorf("%s must be %s (job list unavailable: %v)", name, expected, listErr)
+		}
+		return fmt.Errorf("%s must be %s", name, expected)
 	}
 	if err := require("plan", "success"); err != nil {
 		return err
@@ -88,13 +160,11 @@ func checkCIResult(needs map[string]ciNeed, event string) error {
 		for _, name := range []string{"smoke", "build-native", "build-linux-static", "build-onnx"} {
 			expected[name] = "skipped"
 		}
-	} else {
-		if outputs["mode"] == "full" {
-			expected["smoke"] = "skipped"
-		}
-		if event == "pull_request" {
-			expected["benchmark"] = "success"
-		}
+	} else if outputs["mode"] == "full" {
+		expected["smoke"] = "skipped"
+	}
+	if outputs["benchmark"] == "run" {
+		expected["benchmark"] = "success"
 	}
 	if event == "workflow_dispatch" {
 		expected["parser-stress"] = "success"
@@ -109,12 +179,16 @@ func checkCIResult(needs map[string]ciNeed, event string) error {
 }
 
 func run(payload, event string, stdout, stderr io.Writer) int {
+	return runWithJobs(payload, event, nil, stdout, stderr)
+}
+
+func runWithJobs(payload, event string, jobs listJobs, stdout, stderr io.Writer) int {
 	var needs map[string]ciNeed
 	if err := json.Unmarshal([]byte(payload), &needs); err != nil {
 		fmt.Fprintf(stderr, "CI result: invalid CI_NEEDS: %v\n", err)
 		return 1
 	}
-	if err := checkCIResult(needs, event); err != nil {
+	if err := checkCIResult(needs, event, jobs, stdout); err != nil {
 		fmt.Fprintf(stderr, "CI result: %v\n", err)
 		return 1
 	}
@@ -122,6 +196,48 @@ func run(payload, event string, stdout, stderr io.Writer) int {
 	return 0
 }
 
+// actionsJobs lists the current run attempt's jobs through the Actions API.
+// Without the run's identity or a token it returns nil, and the gate stays
+// strict.
+func actionsJobs(getenv func(string) string, client *http.Client) listJobs {
+	api, repo, id, attempt, token := getenv("GITHUB_API_URL"), getenv("GITHUB_REPOSITORY"), getenv("GITHUB_RUN_ID"), getenv("GITHUB_RUN_ATTEMPT"), getenv("GITHUB_TOKEN")
+	if api == "" || repo == "" || id == "" || attempt == "" || token == "" {
+		return nil
+	}
+	return func() ([]runJob, error) {
+		var all []runJob
+		for page := 1; ; page++ {
+			req, err := http.NewRequest(http.MethodGet, fmt.Sprintf("%s/repos/%s/actions/runs/%s/attempts/%s/jobs?per_page=100&page=%d", api, repo, id, attempt, page), nil)
+			if err != nil {
+				return nil, err
+			}
+			req.Header.Set("Accept", "application/vnd.github+json")
+			req.Header.Set("Authorization", "Bearer "+token)
+			resp, err := client.Do(req)
+			if err != nil {
+				return nil, err
+			}
+			var body struct {
+				TotalCount int      `json:"total_count"`
+				Jobs       []runJob `json:"jobs"`
+			}
+			err = json.NewDecoder(resp.Body).Decode(&body)
+			resp.Body.Close()
+			if resp.StatusCode != http.StatusOK {
+				return nil, fmt.Errorf("listing jobs: HTTP %d", resp.StatusCode)
+			}
+			if err != nil {
+				return nil, err
+			}
+			all = append(all, body.Jobs...)
+			if len(body.Jobs) == 0 || len(all) >= body.TotalCount {
+				return all, nil
+			}
+		}
+	}
+}
+
 func main() {
-	os.Exit(run(os.Getenv("CI_NEEDS"), os.Getenv("GITHUB_EVENT_NAME"), os.Stdout, os.Stderr))
+	jobs := actionsJobs(os.Getenv, &http.Client{Timeout: 30 * time.Second})
+	os.Exit(runWithJobs(os.Getenv("CI_NEEDS"), os.Getenv("GITHUB_EVENT_NAME"), jobs, os.Stdout, os.Stderr))
 }

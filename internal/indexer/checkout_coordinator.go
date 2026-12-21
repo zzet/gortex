@@ -4276,6 +4276,7 @@ func (c *CheckoutCoordinator) flip(
 func (c *CheckoutCoordinator) rememberRoutedCommit(generationID int64) {
 	now := c.clock()
 	c.mu.Lock()
+	c.noteDisplacedLocked(c.routedCommit, generationID, now, nil)
 	c.routedCommit = generationID
 	c.routedHintSeq++
 	if generationID > 0 {
@@ -4295,6 +4296,7 @@ func (c *CheckoutCoordinator) rememberRoutedCommit(generationID int64) {
 func (c *CheckoutCoordinator) rememberRoutedDirty(generationID int64) {
 	now := c.clock()
 	c.mu.Lock()
+	c.noteDisplacedLocked(c.routedDirty, generationID, now, nil)
 	c.routedDirty = generationID
 	c.routedHintSeq++
 	if generationID > 0 {

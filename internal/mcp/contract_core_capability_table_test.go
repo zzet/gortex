@@ -1,7 +1,8 @@
+//go:build !gortex_mcp_sharded || gortex_mcp_shard2
+
 package mcp
 
 import (
-	"context"
 	"go/ast"
 	"go/parser"
 	"go/token"
@@ -86,54 +87,6 @@ type contractCoreCapName struct {
 	has  func(any) bool
 }
 
-// Capabilities consumers probe through anonymous interfaces.
-type (
-	capMutationRevision interface{ MutationRevision() uint64 }
-	capNodeContext      interface {
-		GetNodeContext(context.Context, string) (*graph.Node, error)
-	}
-	capNodesByIDsContext interface {
-		GetNodesByIDsContext(context.Context, []string) (map[string]*graph.Node, error)
-	}
-	capNameContext interface {
-		FindNodesByNameContext(context.Context, string) ([]*graph.Node, error)
-	}
-	capNamesContext interface {
-		FindNodesByNamesContext(context.Context, []string) (map[string][]*graph.Node, error)
-	}
-	capNameContainingContext interface {
-		FindNodesByNameContainingContext(context.Context, string, int) ([]*graph.Node, error)
-	}
-	capAllNodesLight interface{ AllNodesLight() []*graph.Node }
-	capStatsContext  interface {
-		StatsContext(context.Context) (graph.GraphStats, error)
-	}
-	capRepoMemoryEstimates interface {
-		AllRepoMemoryEstimates() map[string]graph.RepoMemoryEstimate
-	}
-	capFileNodesContext interface {
-		GetFileNodesContext(context.Context, string) []*graph.Node
-	}
-	capFilePayloadAbsentContext interface {
-		FilePayloadAbsentContext(context.Context, string, string) (bool, error)
-	}
-	capNodesByIDs interface {
-		GetNodesByIDs([]string) map[string]*graph.Node
-	}
-	capInEdgesByNodeIDsContext interface {
-		GetInEdgesByNodeIDsContext(context.Context, []string, int) (map[string][]*graph.Edge, bool, error)
-	}
-	capBFSContext interface {
-		BFSContext(context.Context, []string, graph.Direction, []graph.EdgeKind, int, int) ([]graph.BFSHop, error)
-	}
-	capLastFirstIndexDrains interface {
-		LastFirstIndexDrains() map[string]graph.FirstIndexDrain
-	}
-	capRepoPrefixes                interface{ RepoPrefixes() []string }
-	capBulkQueryIndexesUnavailable interface{ BulkQueryIndexesUnavailable() bool }
-	capSetBulkQueryReadyCallback   interface{ SetBulkQueryReadyCallback(func()) }
-)
-
 // contractCoreCapabilityTable lists every optional interface the SQLite store
 // implements: each exported internal/graph interface plus the locally named or
 // anonymous ones request code probes, named "local:" and their sorted methods
@@ -145,6 +98,7 @@ func contractCoreCapabilityTable() []contractCoreCapRow {
 		{"Reader", capOf[graph.Reader], capWrapper, "adjacency filtered, node reads promoted"},
 		{"NodeGetter", capOf[graph.NodeGetter], capWrapper, "node reads promoted"},
 		{"BoundaryReader", capOf[graph.BoundaryReader], capWrapper, "satisfied by the filtered Reader methods"},
+		{"ImpactEdgeReader", capOf[graph.ImpactEdgeReader], capWrapper, "bounded impact adjacency applies contract visibility before the candidate limit"},
 		{"ZeroEdgeReader", capOf[graph.ZeroEdgeReader], capWrapper, "satisfied by the filtered Reader methods"},
 		{"NodeLightScanner", capOf[graph.NodeLightScanner], capWrapper, "AllNodesLight forwarder"},
 		{"NodeSearchKeyScanner", capOf[graph.NodeSearchKeyScanner], capWrapper, "ScanNodeSearchKeys forwarder"},
@@ -198,8 +152,9 @@ func contractCoreCapabilityTable() []contractCoreCapRow {
 		{"ReachableForwardByKinds", capOf[graph.ReachableForwardByKinds], capDropped, capReasonTraversal},
 		{"ClassHierarchyTraverser", capOf[graph.ClassHierarchyTraverser], capDropped, capReasonTraversal},
 		{"local:BFSContext", capOf[capBFSContext], capWrapper, "canonical selected-adjacency BFS honors request cancellation"},
-		{"local:GetInEdgesByNodeIDsContext", capOf[capInEdgesByNodeIDsContext], capDropped, capReasonEdges + " (the bound counts hidden edges; callers fall back to the filtered GetInEdgesByNodeIDs and bound visible ones)"},
-		{"local:GetOutEdgesByNodeIDsContext", capOf[memoContextEdgeReader], capDropped, capReasonEdges + " (the bound counts hidden edges; callers fall back to the filtered GetOutEdgesByNodeIDs)"},
+		{"local:GetInEdgesByNodeIDsContext", capOf[capInEdgesByNodeIDsContext], capDropped, capReasonEdges},
+		{"local:GetOutEdgesByNodeIDsContext", capOf[memoContextEdgeReader], capDropped, capReasonEdges},
+		{"local:ImpactSitesInRepoContext", capOf[impactSiteReader], capDropped, "only the base narrowing uses the physical recording-site projection"},
 		{"NodeDegreeAggregator", capOf[graph.NodeDegreeAggregator], capDropped, capReasonEdges + " (degrees count hidden endpoints; callers walk filtered edges)"},
 		{"NodeDegreeByKinds", capOf[graph.NodeDegreeByKinds], capDropped, capReasonEdges + " (degrees count hidden endpoints)"},
 		{"EdgeKindCounter", capOf[graph.EdgeKindCounter], capDropped, capReasonEdges + " (counts include hidden kinds, endpoints and spring.Bean calls)"},
@@ -481,14 +436,6 @@ func contractCoreNonStoreInterfaces() []contractCoreCapName {
 		{"RefFactsChainSplitter", capOf[graph.RefFactsChainSplitter]},
 		{"Unwrapper", capOf[graph.Unwrapper]},
 	}
-}
-
-func openContractCoreCapStore(t *testing.T) *store_sqlite.Store {
-	t.Helper()
-	store, err := store_sqlite.Open(filepath.Join(t.TempDir(), "caps.sqlite"))
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = store.Close() })
-	return store
 }
 
 // The daemon wraps every request reader of the SQLite store. Each optional

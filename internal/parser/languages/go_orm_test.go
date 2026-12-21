@@ -91,16 +91,16 @@ type Config struct {
 
 func TestGoORM_PluralizationCases(t *testing.T) {
 	cases := map[string]string{
-		"User":           "users",          // plain
-		"OrderLine":      "order_lines",    // camel split
-		"HTTPHandler":    "http_handlers",  // acronym
-		"Address":        "addresses",      // ends in s — gets es
-		"Box":            "boxes",          // ends in x
-		"Quiz":           "quizes",         // ends in z — simple rule appends "es" (use TableName() override for irregulars like quizzes)
-		"Story":          "stories",        // consonant+y
-		"Day":            "days",           // vowel+y
-		"Branch":         "branches",       // ends in ch
-		"Dish":           "dishes",         // ends in sh
+		"User":        "users",         // plain
+		"OrderLine":   "order_lines",   // camel split
+		"HTTPHandler": "http_handlers", // acronym
+		"Address":     "addresses",     // ends in s — gets es
+		"Box":         "boxes",         // ends in x
+		"Quiz":        "quizes",        // ends in z — simple rule appends "es" (use TableName() override for irregulars like quizzes)
+		"Story":       "stories",       // consonant+y
+		"Day":         "days",          // vowel+y
+		"Branch":      "branches",      // ends in ch
+		"Dish":        "dishes",        // ends in sh
 	}
 	for input, want := range cases {
 		got := defaultGormTableName(input)
@@ -110,14 +110,14 @@ func TestGoORM_PluralizationCases(t *testing.T) {
 
 func TestCamelToSnake(t *testing.T) {
 	cases := map[string]string{
-		"":             "",
-		"User":         "user",
-		"OrderLine":    "order_line",
-		"HTTPHandler":  "http_handler",
-		"APIKey":       "api_key",
-		"orderLine":    "order_line",
-		"ID":           "id",
-		"VAT":          "vat",
+		"":            "",
+		"User":        "user",
+		"OrderLine":   "order_line",
+		"HTTPHandler": "http_handler",
+		"APIKey":      "api_key",
+		"orderLine":   "order_line",
+		"ID":          "id",
+		"VAT":         "vat",
 	}
 	for input, want := range cases {
 		got := camelToSnake(input)

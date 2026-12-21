@@ -1,3 +1,5 @@
+//go:build !gortex_indexer_sharded || gortex_indexer_shard1
+
 package indexer
 
 import (
@@ -8,7 +10,6 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
-	"sort"
 	"strings"
 	"testing"
 
@@ -19,12 +20,6 @@ import (
 // chain contributes its claims to the corpus, not only the routed top, and a
 // moved working tree patches the searcher path by path instead of rebuilding
 // it over the whole checkout.
-
-func textChainCoordinator(t *testing.T) (*coordinatorFixture, *CheckoutCoordinator) {
-	t.Helper()
-	f := newCoordinatorFixture(t)
-	return f, f.coordinator(t, CheckoutCoordinatorConfig{})
-}
 
 // TestCheckoutSearcherFindsAFileAddedInALowerChainedGeneration is the chained
 // corpus defect: a file added by the chain's root and left alone by the child
@@ -124,27 +119,6 @@ func textDigest(s *trigram.Searcher) (string, []string) {
 	}
 	sum := sha256.Sum256([]byte(strings.Join(lines, "\n")))
 	return hex.EncodeToString(sum[:]), lines
-}
-
-// textCleanSearcher indexes the worktree from scratch and builds a searcher
-// over the file set that index holds: the oracle a checkout searcher must
-// agree with.
-func textCleanSearcher(t *testing.T, f *coordinatorFixture, label string) *trigram.Searcher {
-	t.Helper()
-	clean := builderOpenStore(t, "text-clean-"+label)
-	builderIndex(t, clean, f.worktree)
-	rows, err := clean.FileMetasForRepo(builderRepoPrefix)
-	if err != nil {
-		t.Fatalf("read the clean file inventory: %v", err)
-	}
-	var paths []string
-	for _, row := range rows {
-		if rel, owned := builderRelPath(builderRepoPrefix, row.FilePath); owned {
-			paths = append(paths, rel)
-		}
-	}
-	sort.Strings(paths)
-	return trigram.Build(f.worktree, paths)
 }
 
 // textAssertCleanParity requires the checkout searcher to answer the query set

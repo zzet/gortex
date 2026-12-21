@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -269,41 +270,45 @@ func TestSessionRedialLimit(t *testing.T) {
 // A re-dial that fails keeps the session closed with the original error, and
 // the next one waits out a back-off before it dials again.
 func TestSessionRedialBacksOffAfterAFailedRedial(t *testing.T) {
-	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
-	defer cancel()
-	socket, sessions, _ := startRedialStub(t, func(connection int) stubStream {
-		switch connection {
-		case 1:
-			return stubStall
-		case 2:
-			return stubRefuse
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+		defer cancel()
+		backoff := redialBackoff(1)
+		socket, sessions, _ := startRedialStub(t, func(connection int) stubStream {
+			switch connection {
+			case 1:
+				return stubStall
+			case 2:
+				// A slow refusal must not count toward the next call's back-off.
+				time.Sleep(backoff)
+				return stubRefuse
+			}
+			return stubServe
+		})
+		c := openRedialClient(t, ctx, socket, 2)
+		_, err := c.call(ctx, "large", redialLargeParams)
+		requireWriteTimeout(t, err, "the stalled write")
+		_, err = c.call(ctx, "refused", nil)
+		requireWriteTimeout(t, err, "a call whose re-dial was refused")
+		if !strings.Contains(err.Error(), "re-dial 1 of 2 failed: handshake refused: stub refused") {
+			t.Fatalf("a failed re-dial is not named: %v", err)
 		}
-		return stubServe
+		data, retry, err := c.callWithIdentity(ctx, "after", nil)
+		if err != nil || string(data) != `{"method":"after"}` {
+			t.Fatalf("the second re-dial: %s %v", data, err)
+		}
+		// With the pipe stub and synctest clock, only the back-off advances
+		// time during the successful re-dial.
+		if !retry.Redialed || retry.Redial <= 0 || retry.Redial != backoff {
+			t.Fatalf("the second re-dial: redialed=%t, time %s, want positive back-off %s", retry.Redialed, retry.Redial, backoff)
+		}
+		if got := sessions(); got != 3 {
+			t.Fatalf("sessions accepted: %d, want 3", got)
+		}
+		if got := c.redialCounts(); got != (sessionRedials{Attempts: 2, Failed: 1}) {
+			t.Fatalf("re-dial counts: %+v", got)
+		}
 	})
-	c := openRedialClient(t, ctx, socket, 2)
-	_, err := c.call(ctx, "large", redialLargeParams)
-	requireWriteTimeout(t, err, "the stalled write")
-	started := time.Now()
-	_, err = c.call(ctx, "refused", nil)
-	requireWriteTimeout(t, err, "a call whose re-dial was refused")
-	if !strings.Contains(err.Error(), "re-dial 1 of 2 failed: handshake refused: stub refused") {
-		t.Fatalf("a failed re-dial is not named: %v", err)
-	}
-	if data, err := c.call(ctx, "after", nil); err != nil || string(data) != `{"method":"after"}` {
-		t.Fatalf("the second re-dial: %s %v", data, err)
-	}
-	// A coarse monotonic clock, such as the Windows runner's, both times the
-	// back-off and measures it here, each up to one tick short. Half the
-	// back-off still tells it from none: without one the re-dial is at once.
-	if elapsed := time.Since(started); elapsed < redialBackoff(1)/2 {
-		t.Fatalf("the second re-dial came %s after the first failed, under half its %s back-off", elapsed, redialBackoff(1))
-	}
-	if got := sessions(); got != 3 {
-		t.Fatalf("sessions accepted: %d, want 3", got)
-	}
-	if got := c.redialCounts(); got != (sessionRedials{Attempts: 2, Failed: 1}) {
-		t.Fatalf("re-dial counts: %+v", got)
-	}
 }
 
 // A stream the daemon closed stays closed: only a write this client gave up

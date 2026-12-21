@@ -162,3 +162,143 @@ func TestWithSchemaRider_AppendsTrailingUserTurnAfterAssistant(t *testing.T) {
 		t.Error("withSchemaRider mutated its input")
 	}
 }
+
+func TestComplete_HandlesNonJSONAndTopLevelGatewayErrors(t *testing.T) {
+	cases := []struct {
+		name       string
+		status     int
+		contentTyp string
+		body       string
+		wantSubstr []string
+	}{
+		{
+			name:       "401 top-level error envelope",
+			status:     http.StatusUnauthorized,
+			contentTyp: "application/json",
+			body:       `{"code":"API_KEY_REQUIRED","message":"Missing or invalid key"}`,
+			wantSubstr: []string{"status 401", "API_KEY_REQUIRED", "Missing or invalid key"},
+		},
+		{
+			name:       "402 billing pending top-level",
+			status:     http.StatusPaymentRequired,
+			contentTyp: "application/json",
+			body:       `{"code":"billing_payment_pending","message":"Payment pending"}`,
+			wantSubstr: []string{"status 402", "billing_payment_pending", "Payment pending"},
+		},
+		{
+			name:       "403 nested code without type",
+			status:     http.StatusForbidden,
+			contentTyp: "application/json",
+			body:       `{"error":{"code":"INSUFFICIENT_BALANCE","message":"Group balance exhausted"}}`,
+			wantSubstr: []string{"status 403", "INSUFFICIENT_BALANCE", "Group balance exhausted"},
+		},
+		{
+			name:       "404 model_not_found",
+			status:     http.StatusNotFound,
+			contentTyp: "application/json",
+			body:       `{"error":{"code":"model_not_found","message":"Model not in group"}}`,
+			wantSubstr: []string{"status 404", "model_not_found", "Model not in group"},
+		},
+		{
+			name:       "429 rate limited non-JSON",
+			status:     http.StatusTooManyRequests,
+			contentTyp: "text/plain",
+			body:       `rate limit exceeded`,
+			wantSubstr: []string{"API error (status 429)", "rate limit exceeded"},
+		},
+		{
+			name:       "502 HTML gateway proxy error",
+			status:     http.StatusBadGateway,
+			contentTyp: "text/html",
+			body:       `<html><body><h1>502 Bad Gateway</h1></body></html>`,
+			wantSubstr: []string{"API error (status 502)", "502 Bad Gateway"},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", tc.contentTyp)
+				w.WriteHeader(tc.status)
+				_, _ = io.WriteString(w, tc.body)
+			}))
+			defer srv.Close()
+
+			p := newTestClient(srv.URL, SchemaPromptOnly)
+			_, err := p.Complete(context.Background(), llm.CompletionRequest{
+				Messages: []llm.Message{{Role: llm.RoleUser, Content: "ping"}},
+			})
+			if err == nil {
+				t.Fatalf("expected error for status %d", tc.status)
+			}
+			for _, sub := range tc.wantSubstr {
+				if !strings.Contains(err.Error(), sub) {
+					t.Errorf("error %q missing %q", err.Error(), sub)
+				}
+			}
+			if strings.Contains(err.Error(), "decode response") {
+				t.Errorf("non-200 response must report API error rather than JSON decode error: %v", err)
+			}
+		})
+	}
+}
+
+func TestComplete_FinishReasonLengthPolicy(t *testing.T) {
+	t.Run("structured partial reply is rejected", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = io.WriteString(w, `{"choices":[{"finish_reason":"length","message":{"content":"{\"terms\":[\"half"}}],"usage":{"prompt_tokens":10,"completion_tokens":64}}`)
+		}))
+		defer srv.Close()
+
+		p := newTestClient(srv.URL, SchemaPromptOnly)
+		_, err := p.Complete(context.Background(), llm.CompletionRequest{
+			Messages:  []llm.Message{{Role: llm.RoleUser, Content: "expand"}},
+			Shape:     llm.ShapeExpandTerms,
+			MaxTokens: 64,
+		})
+		if err == nil || !strings.Contains(err.Error(), "finish_reason=length") {
+			t.Fatalf("expected truncation error on structured finish_reason=length, got %v", err)
+		}
+	})
+
+	t.Run("freeform empty reply fails without hollow retries", func(t *testing.T) {
+		calls := 0
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			calls++
+			_, _ = io.WriteString(w, `{"choices":[{"finish_reason":"length","message":{"content":""}}],"usage":{"prompt_tokens":10,"completion_tokens":64}}`)
+		}))
+		defer srv.Close()
+
+		p := newTestClient(srv.URL, SchemaPromptOnly)
+		_, err := p.Complete(context.Background(), llm.CompletionRequest{
+			Messages:  []llm.Message{{Role: llm.RoleUser, Content: "explain"}},
+			Shape:     llm.ShapeFreeform,
+			MaxTokens: 64,
+		})
+		if err == nil || !strings.Contains(err.Error(), "finish_reason=length") {
+			t.Fatalf("expected truncation error on empty freeform finish_reason=length, got %v", err)
+		}
+		if calls != 1 {
+			t.Fatalf("calls = %d, want 1 (empty finish_reason=length must fail terminally without hollow retries)", calls)
+		}
+	})
+
+	t.Run("freeform partial prose is returned", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = io.WriteString(w, `{"choices":[{"finish_reason":"length","message":{"content":"Partial prose answer that hit the cap"}}],"usage":{"prompt_tokens":10,"completion_tokens":64}}`)
+		}))
+		defer srv.Close()
+
+		p := newTestClient(srv.URL, SchemaPromptOnly)
+		res, err := p.Complete(context.Background(), llm.CompletionRequest{
+			Messages:  []llm.Message{{Role: llm.RoleUser, Content: "explain"}},
+			Shape:     llm.ShapeFreeform,
+			MaxTokens: 64,
+		})
+		if err != nil {
+			t.Fatalf("expected freeform partial content to succeed, got %v", err)
+		}
+		if res.Text != "Partial prose answer that hit the cap" {
+			t.Fatalf("res.Text = %q", res.Text)
+		}
+	})
+}

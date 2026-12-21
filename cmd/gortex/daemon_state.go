@@ -1659,6 +1659,10 @@ func warmupDaemonStateContext(ctx context.Context, state *daemonState, logger *z
 		state.mcpServer.SetWatcher(mw)
 		srv := state.mcpServer
 		mw.OnDegraded(func(reason string) {
+			if reason == "" {
+				srv.ClearWatchDegraded()
+				return
+			}
 			srv.PublishReadiness("degraded", true, map[string]any{"watch_degraded": reason})
 		})
 	}

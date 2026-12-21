@@ -1,3 +1,5 @@
+//go:build !gortex_mcp_sharded || gortex_mcp_shard1
+
 package mcp
 
 import (
@@ -7,11 +9,9 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"go.uber.org/zap"
 
 	"github.com/zzet/gortex/internal/analysis"
 	"github.com/zzet/gortex/internal/graph"
-	"github.com/zzet/gortex/internal/query"
 )
 
 // The review family (pr_review_context, suggested_review_questions, the
@@ -36,13 +36,6 @@ const (
 	rfKeptID  = rfKeptKey + "::Kept"
 	rfGoneID  = rfGoneKey + "::Gone"
 )
-
-// reviewFamilyServer wires a fully constructed server (engine included —
-// the diff-context section walks callers through it) over a base graph.
-func reviewFamilyServer(t *testing.T, g *graph.Graph) *Server {
-	t.Helper()
-	return NewServer(query.NewEngine(g), g, nil, nil, zap.NewNop(), nil)
-}
 
 // reviewFamilyFixture is the two-file changeset shape the review handlers
 // see: one file the buffer re-parsed (Kept moved down the file) and one

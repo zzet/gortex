@@ -1,7 +1,8 @@
+//go:build !gortex_indexer_sharded || gortex_indexer_shard2
+
 package indexer
 
 import (
-	"maps"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -40,12 +41,6 @@ func TestContractFillCensusMemoAcrossUnchangedObservations(t *testing.T) {
 			require.Equal(t, observationAllocs, allocs, "a warm lookup must not allocate census sort input")
 		})
 	}
-}
-
-func observeContractFillCensusJoin(c *contractConvergence, path string) {
-	census := maps.Clone(c.clock.lastCensus)
-	census[path] = true
-	c.clock.observe(c.clock.last, census)
 }
 
 func TestContractFillCensusMemoTracksMembershipChurn(t *testing.T) {

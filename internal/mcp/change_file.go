@@ -11,7 +11,42 @@ import (
 	"github.com/mark3labs/mcp-go/mcp"
 
 	"github.com/zzet/gortex/internal/analysis"
+	"github.com/zzet/gortex/internal/graph"
+	"github.com/zzet/gortex/internal/reach"
 )
+
+func bindingImpactMessage(ids []string) string {
+	return fmt.Sprintf("Impact targets cannot be locals or parameters: %s. Select their enclosing declarations or use trace.flow to inspect values.", strings.Join(ids, ", "))
+}
+
+func unsupportedBindingImpactResult(ids []string) *mcp.CallToolResult {
+	return NewStructuredErrorResult(StructuredError{
+		ErrorCode: ErrCodeInvalidArgument,
+		Message:   bindingImpactMessage(ids),
+		Data:      map[string]any{"reason": "unsupported_target", "symbols": ids},
+	})
+}
+
+func refuseBindingImpactTargets(ctx context.Context, r graph.Reader, ids []string) *mcp.CallToolResult {
+	kinds, err := graph.GetNodeKindsByIDsContext(ctx, r, ids)
+	if err != nil {
+		if ctx.Err() != nil {
+			// Let the bounded walk report an incomplete result.
+			return nil
+		}
+		return mcp.NewToolResultError("cannot resolve impact targets: " + err.Error())
+	}
+	var bindings []string
+	for _, id := range ids {
+		if reach.IsImpactBinding(kinds[id].Kind) {
+			bindings = append(bindings, id)
+		}
+	}
+	if len(bindings) != 0 {
+		return unsupportedBindingImpactResult(bindings)
+	}
+	return nil
+}
 
 // A supplied selector must never turn into the empty path (whole diff).
 // Check traversal before cleaning and on either path spelling.

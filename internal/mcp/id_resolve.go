@@ -7,6 +7,8 @@ import (
 	"strings"
 
 	"github.com/mark3labs/mcp-go/mcp"
+
+	"github.com/zzet/gortex/internal/graph"
 )
 
 // resolveNameToIDs returns the path-qualified node ids of every definition
@@ -142,4 +144,44 @@ func (s *Server) symbolIDArg(ctx context.Context, req mcp.CallToolRequest) (stri
 		return "", err
 	}
 	return s.resolveSymbolID(ctx, id), nil
+}
+
+// ambiguousSymbolTarget is a bare name that matched several definitions.
+type ambiguousSymbolTarget struct {
+	name       string
+	candidates []string
+}
+
+// resolveImpactTargets resolves each change-impact id the way
+// resolveSymbolTarget does for single-symbol tools, stopping at the first
+// bare name that matches several definitions.
+func (s *Server) resolveImpactTargets(ctx context.Context, targets []string) (ids []string, ambiguous *ambiguousSymbolTarget) {
+	ids = make([]string, 0, len(targets))
+	for _, target := range targets {
+		id, candidates := s.resolveSymbolTarget(ctx, target)
+		if len(candidates) > 0 {
+			return nil, &ambiguousSymbolTarget{name: target, candidates: candidates}
+		}
+		if id != "" {
+			ids = append(ids, id)
+		}
+	}
+	return ids, nil
+}
+
+// splitUnresolvedImpactIDs separates the ids reader knows from the ones it
+// doesn't. An id counts as known when it names a node or still has edges (a
+// symbol whose file an editor buffer removed keeps its relations).
+func splitUnresolvedImpactIDs(reader graph.Reader, ids []string) (resolved, unresolved []string) {
+	if reader == nil {
+		return ids, nil
+	}
+	for _, id := range ids {
+		if reader.GetNode(id) == nil && len(reader.GetOutEdges(id)) == 0 && len(reader.GetInEdges(id)) == 0 {
+			unresolved = append(unresolved, id)
+			continue
+		}
+		resolved = append(resolved, id)
+	}
+	return resolved, unresolved
 }

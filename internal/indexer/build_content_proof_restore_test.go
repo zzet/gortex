@@ -1,3 +1,5 @@
+//go:build !gortex_indexer_sharded || gortex_indexer_shard2
+
 package indexer
 
 import (
@@ -67,20 +69,6 @@ func restoreBuild(t *testing.T, store *store_sqlite.Store, repoDir string, sampl
 		t.Fatal("the save never landed: the case tests nothing")
 	}
 	return generation, err
-}
-
-// sampleOf takes repoDir's sample through a sampler of its own.
-func sampleOf(t *testing.T, repoDir string) (*gitstate.DirtySampler, gitstate.DirtySnapshot) {
-	t.Helper()
-	sampler, err := gitstate.NewDirtySampler(repoDir, "", "")
-	if err != nil {
-		t.Fatal(err)
-	}
-	before, err := sampler.Sample(context.Background())
-	if err != nil {
-		t.Fatal(err)
-	}
-	return sampler, before
 }
 
 // wantTorn fails unless the build was refused.
@@ -588,17 +576,6 @@ func (b *sideInputBase) checkout(t *testing.T, name string) (*store_sqlite.Store
 	builderWriteFile(t, repoDir, "web/app.js", sideInputScriptEdit)
 	time.Sleep(2 * time.Second / 20) // past gitstate's change-stamp margin
 	return store, repoDir
-}
-
-// sampleStampsTrusted reports whether the checkout's filesystem gives the
-// change stamps the fence proves unrecorded reads by.
-func sampleStampsTrusted(t *testing.T, sampler *gitstate.DirtySampler, before gitstate.DirtySnapshot) bool {
-	t.Helper()
-	_, proven, err := sampler.ConfirmReadSetSettled(context.Background(), before, nil, nil, false, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return proven
 }
 
 // The guard on the read set's completeness, whichever reader a build reaches:

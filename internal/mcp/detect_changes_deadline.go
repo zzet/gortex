@@ -53,6 +53,9 @@ func embeddedIndexMatches(root string) bool {
 	return err == nil && os.SameFile(want, actual)
 }
 
+// detectByDeadlineRunKey carries the parsed deadline into the full run.
+type detectByDeadlineRunKey struct{}
+
 // detectAnswerDeadline is the caller's answer_deadline, or false when it sent
 // none or one that is not a future RFC3339 time.
 func detectAnswerDeadline(req mcp.CallToolRequest) (time.Time, bool) {
@@ -78,7 +81,10 @@ func (s *Server) detectChangesByDeadline(ctx context.Context, req mcp.CallToolRe
 	if !ok {
 		return nil, false
 	}
-	runCtx, cancel := context.WithCancel(ctx)
+	if callerDeadline, ok := ctx.Deadline(); ok && !deadline.Before(callerDeadline) {
+		return nil, false
+	}
+	runCtx, cancel := context.WithCancel(context.WithValue(ctx, detectByDeadlineRunKey{}, deadline))
 	defer cancel()
 	// A full run this answer leaves behind joins the request's view and
 	// repository holds and keeps its dispatch slot counted, as the deadline
@@ -125,6 +131,7 @@ func (s *Server) detectChangesByDeadline(ctx context.Context, req mcp.CallToolRe
 	case full := <-done:
 		return full, true
 	case <-timer.C:
+	case <-ctx.Done():
 	}
 	mu.Lock()
 	if !exited {
@@ -132,9 +139,12 @@ func (s *Server) detectChangesByDeadline(ctx context.Context, req mcp.CallToolRe
 		releaseDispatch = daemon.RetainMCPDispatchCompletion(ctx)
 	}
 	mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return mcp.NewToolResultError(err.Error()), true
+	}
 	pending := map[string]any{
 		"changed_symbols": []any{}, "changed_files": []string{}, "file_changes": []any{},
-		"files_pending": true, "risk": "UNKNOWN", "complete": false, "graph_status": "pending",
+		"files_pending": true, "risk": riskUnknown, "complete": false, "graph_status": "pending",
 		"summary": "the full answer was not ready by answer_deadline; this names the tree being diffed",
 		"scope":   req.GetString("scope", "unstaged"), "repo": target.prefix, "repo_root": target.root,
 	}
