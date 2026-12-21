@@ -139,7 +139,7 @@ func facadePublicCapabilitySchema(
 	if spec.Facade == "explore" && spec.Operation == "task" {
 		putPath(facadePublicPath{container: "options", field: "continue_task"}, map[string]any{
 			"type":        "boolean",
-			"description": "True to resume this request after localize returned answer_ready.",
+			"description": "True to resume this request after localize returned answer_ready. Accepted as an ordinary task call when no localization contract is active.",
 		})
 	}
 

@@ -1174,12 +1174,14 @@ func TestFacadeCapabilitiesReturnsOperationSchema(t *testing.T) {
 	out = unmarshalResult(t, result)
 	require.Equal(t, true, out["available"])
 	require.Contains(t, out["summary"], "options.continue_task=true")
+	require.Contains(t, out["summary"], "ordinary task when no localization contract is active")
 	properties := out["input_schema"].(map[string]any)["properties"].(map[string]any)
 	options = properties["options"].(map[string]any)
 	optionProperties = options["properties"].(map[string]any)
 	continuation := optionProperties["continue_task"].(map[string]any)
 	require.Equal(t, "boolean", continuation["type"])
 	require.Contains(t, continuation["description"], "after localize returned answer_ready")
+	require.Contains(t, continuation["description"], "Accepted as an ordinary task call when no localization contract is active")
 }
 
 func TestFacadeCapabilitiesChangeImpactUsesPublicTargetSchema(t *testing.T) {

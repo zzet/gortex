@@ -720,6 +720,12 @@ func (s *Server) handleFacade(ctx context.Context, facade string, req mcpgo.Call
 		var blocked *mcpgo.CallToolResult
 		if continuation {
 			taskBoundaryReservation, blocked = terminal.beginLocalizationBoundary(boundaryTask, false, true)
+			if blocked == nil && taskBoundaryReservation == 0 {
+				// No active localization contract: the explicit continuation is
+				// an ordinary task call and must not reserve or reopen state.
+				continuation = false
+				transactionalBoundaryFlow = freshLocalizeFlow || newUserBoundaryFlow
+			}
 		} else {
 			taskBoundaryReservation, blocked = terminal.beginLocalize(boundaryTask, newUserTask)
 		}
@@ -728,7 +734,7 @@ func (s *Server) handleFacade(ctx context.Context, facade string, req mcpgo.Call
 			publishLocalizationAuthReceipt(localizationAuthToken, blocked)
 			return blocked, nil
 		}
-		if !freshLocalizeFlow {
+		if transactionalBoundaryFlow && !freshLocalizeFlow {
 			terminal.keepOpenForTask(boundaryTask)
 		}
 	}
@@ -3120,7 +3126,7 @@ func (s *Server) facadeCapability(spec facadeOperationSpec, includeSchema bool) 
 		if spec.Facade == "explore" && spec.Operation == "localize" {
 			out["summary"] = "For a location-only answer, locate files and symbols, then stop navigation and answer from the returned evidence. Use task for diagnosis or changes, even when the location is unknown."
 		} else if spec.Facade == "explore" && spec.Operation == "task" {
-			out["summary"] = "Start a nonterminal task for diagnosis, fixes, or implementation even when the location is unknown. Set options.continue_task=true to resume this request after localize returned answer_ready."
+			out["summary"] = "Start a nonterminal task for diagnosis, fixes, or implementation even when the location is unknown. Set options.continue_task=true to resume this request after localize returned answer_ready; it runs as an ordinary task when no localization contract is active."
 		} else if spec.Facade == "analyze" && spec.Operation == "help" {
 			out["summary"] = "List supported analysis kinds."
 		} else if summary := AnalyzeKindDescription(spec.Operation); spec.Legacy == "analyze" && summary != "" {
