@@ -518,6 +518,7 @@ type Indexer struct {
 	// the repository is known to consume no resolution inputs.
 	warmInertResolution         atomic.Bool
 	resolutionInputsChanged     bool
+	resolutionAffected          func(rel string) bool // nil for a conservative whole-policy retry
 	resolutionInputsUncertified bool
 	resolutionRetry             *resolutionRetry
 	warmResolution              *resolutionCompletion // guarded by resolutionMu
@@ -3456,6 +3457,7 @@ func (idx *Indexer) indexCtxRaw(ctx context.Context, root string) (result *Index
 			idx.resolutionRetry = nil
 		}
 		idx.resolutionInputsChanged = false
+		idx.resolutionAffected = nil
 		idx.resolutionInputsUncertified = false
 		if err := idx.invalidateResolutionDigest(); err != nil {
 			return nil, err

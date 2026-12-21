@@ -3,6 +3,7 @@ package nuxtimports
 
 import (
 	"context"
+	"maps"
 	"path"
 	"path/filepath"
 	"regexp"
@@ -237,7 +238,6 @@ func specifierNames(sp *sitter.Node, src []byte) (name, local string) {
 	return name, name
 }
 
-// Resolve never applies app imports to Nitro server files or generated files.
 // HasBindings reports whether any generated list in the collection binds a
 // name. A nil or empty collection auto-imports nothing.
 func (c *Collection) HasBindings() bool {
@@ -252,9 +252,20 @@ func (c *Collection) HasBindings() bool {
 	return false
 }
 
+// Resolve never applies app imports to Nitro server files or generated files.
 func (c *Collection) Resolve(callerFile, name string) Binding {
+	return c.bindingsForFile(callerFile)[name]
+}
+
+// EqualForFile compares just the bindings visible to callerFile. An empty
+// project can still matter when it shadows a prepared ancestor.
+func (c *Collection) EqualForFile(other *Collection, callerFile string) bool {
+	return maps.Equal(c.bindingsForFile(callerFile), other.bindingsForFile(callerFile))
+}
+
+func (c *Collection) bindingsForFile(callerFile string) map[string]Binding {
 	if c == nil {
-		return Binding{}
+		return nil
 	}
 	callerFile = filepath.ToSlash(callerFile)
 	for _, scope := range c.scopes {
@@ -266,21 +277,21 @@ func (c *Collection) Resolve(callerFile, name string) Binding {
 			rel = strings.TrimPrefix(callerFile, scope.Root+"/")
 		}
 		if slices.Contains(configFiles[:], path.Base(rel)) {
-			return Binding{}
+			return nil
 		}
 		layer, isLayer := strings.CutPrefix(rel, "layers/")
 		_, inLayer, _ := strings.Cut(layer, "/")
 		if strings.HasPrefix(rel, "server/") || isLayer && strings.HasPrefix(inLayer, "server/") {
-			return Binding{}
+			return nil
 		}
 		for part := range strings.SplitSeq(rel, "/") {
 			if part == ".nuxt" {
-				return Binding{}
+				return nil
 			}
 		}
-		return scope.Bindings[name]
+		return scope.Bindings
 	}
-	return Binding{}
+	return nil
 }
 
 // Equal compares the generated bindings, not their filesystem timestamps.
@@ -293,13 +304,8 @@ func (c *Collection) Equal(other *Collection) bool {
 	}
 	for i, left := range c.scopes {
 		right := other.scopes[i]
-		if left.Root != right.Root || len(left.Bindings) != len(right.Bindings) {
+		if left.Root != right.Root || !maps.Equal(left.Bindings, right.Bindings) {
 			return false
-		}
-		for name, binding := range left.Bindings {
-			if binding != right.Bindings[name] {
-				return false
-			}
 		}
 	}
 	return true

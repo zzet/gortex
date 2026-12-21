@@ -109,6 +109,43 @@ func CheckoutCommonDir(root string) string {
 	return common
 }
 
+// CheckoutBoundary excludes other working copies of the same Git family,
+// not submodules or repositories with their own common directory. Only the
+// root identity is fixed: a nested worktree can appear between two saves.
+type CheckoutBoundary struct {
+	root, common string
+}
+
+func NewCheckoutBoundary(root string) CheckoutBoundary {
+	common := CheckoutCommonDir(root)
+	if common == "" && IsBareGitDir(root) {
+		common = root
+	}
+	return CheckoutBoundary{root: filepath.Clean(root), common: common}
+}
+
+// NestedRoot is the walk-time check; the walk has cleared every parent.
+func (b CheckoutBoundary) NestedRoot(dir string) bool {
+	if b.common == "" || dir == b.root {
+		return false
+	}
+	common := CheckoutCommonDir(dir)
+	return common != "" && sameMarkerDirectory(common, b.common)
+}
+
+// NestedFile checks a repository-relative file without a directory walk.
+func (b CheckoutBoundary) NestedFile(rel string) bool {
+	if b.common == "" {
+		return false
+	}
+	for dir := filepath.Dir(filepath.FromSlash(rel)); dir != "." && filepath.IsLocal(dir); dir = filepath.Dir(dir) {
+		if b.NestedRoot(filepath.Join(b.root, dir)) {
+			return true
+		}
+	}
+	return false
+}
+
 // ReadLinkedCheckoutMarker checks a physical checkout root found by
 // CheckoutMarkerRoot. A pointer shaped like a worktree marker can be a
 // candidate for a separate daemon probe even when reciprocity fails.
