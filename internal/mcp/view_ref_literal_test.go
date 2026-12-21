@@ -2,6 +2,7 @@ package mcp
 
 import (
 	"context"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
@@ -67,6 +68,19 @@ func TestRefLiteralSearchBoundedAnswerRepeats(t *testing.T) {
 		}
 		require.Equal(t, first, paths)
 	}
+}
+
+func TestRefLiteralSearchHonorsTextFormat(t *testing.T) {
+	stack := newRefStack(t)
+	const ref = "refs/remotes/origin/feature"
+	stack.awaitRefViewReady(t, graphview.SelectorGitRef, ref)
+	res, err := stack.call(t, "search_text", refSelector("git_ref", ref),
+		map[string]any{"query": "func Fresh", "format": "text"}, stack.srv.handleSearchText)
+	require.NoError(t, err)
+	require.False(t, res.IsError, viewResultText(t, res))
+	text := viewResultText(t, res)
+	require.False(t, json.Valid([]byte(text)), text)
+	require.Contains(t, text, "func Fresh")
 }
 
 func TestRefLiteralSearchPreservesScopeAndRedaction(t *testing.T) {
