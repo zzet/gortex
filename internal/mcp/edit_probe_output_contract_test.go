@@ -80,17 +80,21 @@ func TestEditProbeActualJSONAndTOONWireContracts(t *testing.T) {
 				name, operation string
 				target          map[string]any
 				query           string
+				options         map[string]any
 			}{
-				{"read", "source", map[string]any{"symbol": "main.go::Added"}, ""},
-				{"read", "summary", map[string]any{"file": "main.go"}, ""},
-				{"read", "editing_context", map[string]any{"file": "main.go"}, ""},
-				{"search", "symbols", nil, "Added"},
-				{"search", "text", nil, "Added"},
-				{"relations", "callers", map[string]any{"symbol": "main.go::Example"}, ""},
-				{"trace", "call_chain", map[string]any{"symbol": "main.go::Added"}, ""},
+				{"read", "source", map[string]any{"symbol": "main.go::Added"}, "", map[string]any{"context_lines": 0}},
+				{"read", "summary", map[string]any{"file": "main.go"}, "", nil},
+				{"read", "editing_context", map[string]any{"file": "main.go"}, "", nil},
+				{"search", "symbols", nil, "Added", map[string]any{"query_class": "symbol", "expand": "off", "limit": 1000, "max_per_file": 0}},
+				{"search", "text", nil, "Added", map[string]any{"limit": 1000}},
+				{"relations", "callers", map[string]any{"symbol": "main.go::Example"}, "", map[string]any{"depth": 1, "limit": 1000}},
+				{"trace", "call_chain", map[string]any{"symbol": "main.go::Added"}, "", map[string]any{"depth": 1, "limit": 1000}},
 			}
 			for _, call := range calls {
-				args := map[string]any{"operation": call.operation, "output": output, "options": map[string]any{"limit": 1000, "max_per_file": 0, "expand": "off", "depth": 1, "context_lines": 0}}
+				args := map[string]any{"operation": call.operation, "output": output}
+				if call.options != nil {
+					args["options"] = call.options
+				}
 				if call.target != nil {
 					args["target"] = call.target
 				}
@@ -311,7 +315,18 @@ func TestEditProbeActualCompactTextContracts(t *testing.T) {
 	rows, edges = lines(callEditOperationFrame(t, s, ctx, "trace", map[string]any{"operation": "call_chain", "target": map[string]any{"symbol": "main.go::Added"}, "options": map[string]any{"depth": 1, "limit": 1000}, "output": compact}))
 	require.Contains(t, rows, callee)
 	require.NotEmpty(t, edges)
-	// Operations without a compact producer, and the edit ACK.
+
+	// Presentation hints from other operations must not turn a text
+	// search into an error or suppress its JSON matches.
+	for _, output := range []map[string]any{compact, {"format": "json", "summary_only": true}} {
+		text := callEditOperationFrame(t, s, ctx, "search", map[string]any{"operation": "text", "query": "Added", "output": output})
+		require.False(t, text.IsError, "%s", first(text))
+		var body map[string]any
+		require.NoError(t, json.Unmarshal([]byte(first(text)), &body))
+		require.NotEmpty(t, body["matches"], "output: %v", output)
+	}
+
+	// Read operations without a compact producer, and the edit ACK.
 	outcome := func(result *mcpgo.CallToolResult) string {
 		text := first(result)
 		switch {
@@ -327,7 +342,6 @@ func TestEditProbeActualCompactTextContracts(t *testing.T) {
 		"read.source":          outcome(callEditOperationFrame(t, s, ctx, "read", map[string]any{"operation": "source", "target": map[string]any{"symbol": "main.go::Added"}, "output": compact})),
 		"read.editing_context": outcome(callEditOperationFrame(t, s, ctx, "read", map[string]any{"operation": "editing_context", "target": map[string]any{"file": "main.go"}, "output": compact})),
 		"read.file":            outcome(callEditOperationFrame(t, s, ctx, "read", map[string]any{"operation": "file", "target": map[string]any{"file": "main.go"}, "output": compact})),
-		"search.text":          outcome(callEditOperationFrame(t, s, ctx, "search", map[string]any{"operation": "text", "query": "Added", "output": compact})),
 		"edit.file":            outcome(edit("AddedCompact", compact)),
 	}
 	for operation, got := range observed {
