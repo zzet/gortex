@@ -1,11 +1,14 @@
 package mcp
 
 import (
+	"context"
+	"slices"
 	"strings"
 
 	"github.com/mark3labs/mcp-go/mcp"
 
 	"github.com/zzet/gortex/internal/graph"
+	"github.com/zzet/gortex/internal/query"
 )
 
 // fieldQuery is a search query split into its free-text component and
@@ -182,18 +185,58 @@ func applyFieldFilters(nodes []*graph.Node, fq fieldQuery) []*graph.Node {
 //
 // An empty paths slice is a no-op (every node passes). A node passes
 // when it matches ANY of the paths.
-func applyPathFilter(nodes []*graph.Node, paths []string) []*graph.Node {
+func applyPathFilter(nodes []*graph.Node, paths []string, trackedRepos ...string) []*graph.Node {
 	norm := normalizePathPrefixes(paths)
 	if len(norm) == 0 {
 		return nodes
 	}
 	out := make([]*graph.Node, 0, len(nodes))
 	for _, n := range nodes {
-		if pathMatchesAnyPrefix(repoRelativePath(n), norm) {
+		if nodeMatchesPathFilter(n, norm, trackedRepos) {
 			out = append(out, n)
 		}
 	}
 	return out
+}
+
+// scopedRepoPrefixes consumes a private RepoPrefixes snapshot.
+func scopedRepoPrefixes(tracked []string, allow map[string]bool) []string {
+	if len(tracked) == 0 || len(allow) == 0 {
+		return tracked
+	}
+	return slices.DeleteFunc(tracked, func(rp string) bool { return !allow[rp] })
+}
+
+func isRepoQualifiedPrefix(p string, repos []string) bool {
+	return slices.ContainsFunc(repos, func(rp string) bool { return rp != "" && (p == rp || strings.HasPrefix(p, rp+"/")) })
+}
+
+func applySearchPathFilter(scope *query.QueryOptions, prefixes, activeRepos []string) {
+	if len(prefixes) == 0 {
+		return
+	}
+	if !slices.ContainsFunc(prefixes, func(p string) bool { return isRepoQualifiedPrefix(p, activeRepos) }) {
+		scope.SearchPathPrefixes = prefixes
+	}
+	scope.SearchNodeFilter = func(n *graph.Node) bool { return nodeMatchesPathFilter(n, prefixes, activeRepos) }
+}
+
+func nodeMatchesPathFilter(n *graph.Node, norm, trackedRepos []string) bool {
+	full := strings.ReplaceAll(n.FilePath, "\\", "/")
+	rel := full
+	if n.RepoPrefix != "" {
+		rel = strings.TrimPrefix(full, n.RepoPrefix+"/")
+	}
+	for _, pre := range norm {
+		target := rel
+		if isRepoQualifiedPrefix(pre, trackedRepos) {
+			target = full
+		}
+		if target == pre || strings.HasPrefix(target, pre+"/") {
+			return true
+		}
+	}
+	return false
 }
 
 // repoRelativePath returns a node's file path with its repo prefix
@@ -266,6 +309,9 @@ func expandPathPrefixesWithRepos(norm, repoPrefixes []string) []string {
 	out := make([]string, 0, len(norm)*(1+len(repoPrefixes)))
 	for _, p := range norm {
 		out = append(out, p)
+		if isRepoQualifiedPrefix(p, repoPrefixes) {
+			continue
+		}
 		for _, rp := range repoPrefixes {
 			if rp = strings.Trim(rp, "/"); rp != "" {
 				out = append(out, rp+"/"+p)
@@ -275,36 +321,106 @@ func expandPathPrefixesWithRepos(norm, repoPrefixes []string) []string {
 	return out
 }
 
-// resolvePathFilter collects the sub-path filters that apply to a
-// search request, from three additive sources:
-//
-//   - the explicit `path` request argument (comma-separated),
-//   - the inline `path:` clause already lifted into fq.Path,
-//   - the Paths of any `scope:`-named SavedScope.
-//
-// It is the path-scoping sibling of resolveRepoFilter -- a separate
-// function rather than a signature change, so resolveRepoFilter's
-// existing callers are untouched. The returned slice is the union of
-// all three sources (deduplication happens downstream in
-// applyPathFilter); an empty slice means "no sub-path filter".
-//
-// fq may be the zero fieldQuery when the caller has no inline clause.
-func (s *Server) resolvePathFilter(req mcp.CallToolRequest, fq fieldQuery) []string {
-	var paths []string
-	for _, p := range strings.Split(req.GetString("path", ""), ",") {
+type pathFilterResult struct {
+	paths      []string
+	tracked    []string
+	pinnedRepo string
+	hasForeign bool
+	fq         fieldQuery
+}
+
+func narrowRepoAllow(allow map[string]bool, pinnedRepo string) (map[string]bool, bool) {
+	if pinnedRepo == "" {
+		return allow, false
+	}
+	if len(allow) == 0 || allow[pinnedRepo] {
+		return map[string]bool{pinnedRepo: true}, false
+	}
+	return nil, true
+}
+
+func applyPinnedRepo(resolved *ResolvedScope, pinnedRepo string) bool {
+	narrowed, disjoint := narrowRepoAllow(resolved.RepoAllow, pinnedRepo)
+	if !disjoint && pinnedRepo != "" {
+		resolved.RepoAllow, resolved.Applied = narrowed, "repo:"+pinnedRepo
+	}
+	return disjoint
+}
+
+func (s *Server) resolvePathFilter(ctx context.Context, req mcp.CallToolRequest, fq fieldQuery) pathFilterResult {
+	var rawPaths []string
+	for p := range strings.SplitSeq(req.GetString("path", ""), ",") {
 		if p = strings.TrimSpace(p); p != "" {
-			paths = append(paths, p)
+			rawPaths = append(rawPaths, p)
 		}
 	}
+	fqIdx := -1
 	if p := strings.TrimSpace(fq.Path); p != "" {
-		paths = append(paths, p)
+		fqIdx, rawPaths = len(rawPaths), append(rawPaths, p)
 	}
 	if scopeArg := strings.TrimSpace(req.GetString("scope", "")); scopeArg != "" {
 		if sc, ok := s.lookupScope(scopeArg); ok {
-			paths = append(paths, sc.Paths...)
+			rawPaths = append(rawPaths, sc.Paths...)
 		}
 	}
-	return paths
+	view := requestViewPathRoot(ctx)
+	if view.root == "" || requestReadsCommittedTree(ctx) {
+		return pathFilterResult{paths: rawPaths, fq: fq}
+	}
+	if fq.Repo != "" && fq.Repo != "*" {
+		if p := s.resolveRepoPrefixForRequest(ctx, fq.Repo); p != "" {
+			fq.Repo = p
+		}
+	}
+	if len(rawPaths) == 0 {
+		return pathFilterResult{fq: fq}
+	}
+	prefixes, cwd, primaryRoot := s.repoPrefixesSnapshot(), SessionCWDFromContext(ctx), s.primaryRootForView(view)
+	actives := make([]bool, len(rawPaths))
+	allActive, anyWhole, hasForeign := true, false, false
+	for i, p := range rawPaths {
+		v, active, whole, foreign := "", false, false, false
+		switch c := classifyViewPath(prefixes, view, cwd, primaryRoot, p, true, true); c.kind {
+		case viewPathWorktreeRelative, viewPathTrackedOwn:
+			v, active, whole = c.rel, true, c.rel == ""
+		case viewPathTrackedForeign:
+			v, foreign = joinRepoPrefix(c.repoPrefix, c.rel), true
+		case viewPathEscaped:
+			v, foreign = p, true
+		default:
+			v, whole = c.rel, c.rel == ""
+		}
+		rawPaths[i], actives[i] = v, active
+		allActive, anyWhole, hasForeign = allActive && active, anyWhole || whole, hasForeign || foreign
+		if i == fqIdx {
+			if active && whole {
+				fq.Path = ""
+			} else if active {
+				fq.Path = joinRepoPrefix(view.repoPrefix, v)
+			} else if v != "" {
+				fq.Path = strings.TrimPrefix(strings.ReplaceAll(strings.TrimSpace(v), "\\", "/"), "./")
+			}
+		}
+	}
+	if anyWhole && (allActive || (view.repoPrefix == "" && !hasForeign)) {
+		return pathFilterResult{pinnedRepo: view.repoPrefix, fq: fq}
+	}
+	out := rawPaths[:0]
+	for i, v := range rawPaths {
+		// Preserve the distinction between an alias root and a literal
+		// directory with a tracked repository's name (wt/repo -> repo/repo).
+		if actives[i] && view.repoPrefix != "" && (!allActive || isRepoQualifiedPrefix(v, prefixes)) {
+			v = joinRepoPrefix(view.repoPrefix, v)
+		}
+		if v != "" {
+			out = append(out, v)
+		}
+	}
+	pinned := ""
+	if allActive {
+		pinned = view.repoPrefix
+	}
+	return pathFilterResult{paths: out, tracked: prefixes, pinnedRepo: pinned, hasForeign: hasForeign, fq: fq}
 }
 
 // knownFlavorValues is the closed structural-flavor vocabulary that
