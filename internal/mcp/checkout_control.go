@@ -20,12 +20,13 @@ type checkoutControlKey struct{}
 // Recovery and receipts must remain reachable while publication is pending,
 // but may observe only the checkout the session is authorized to address.
 type checkoutControlScope struct {
-	Checkout       store_sqlite.Checkout
-	RepoPrefix     string
-	GraphID        string
-	Route          *store_sqlite.CheckoutRoute
-	Selector       graphview.Selector
-	CheckoutScoped bool
+	Checkout              store_sqlite.Checkout
+	RepoPrefix            string
+	GraphID               string
+	Route                 *store_sqlite.CheckoutRoute
+	Selector              graphview.Selector
+	CheckoutScoped        bool
+	SelectedAutomatically bool
 }
 
 func checkoutControlFromContext(ctx context.Context) *checkoutControlScope {
@@ -244,7 +245,8 @@ func (s *Server) resolveCheckoutControlScope(ctx context.Context, selector graph
 	}
 	scope := &checkoutControlScope{
 		Checkout: checkout, RepoPrefix: s.repoPrefixForCheckout(ctx, checkout), Selector: selector,
-		CheckoutScoped: checkout.EffectiveMode == store_sqlite.CheckoutModeAutomatic || selector.Kind == graphview.SelectorWorktree,
+		CheckoutScoped:        checkout.EffectiveMode == store_sqlite.CheckoutModeAutomatic || selector.Kind == graphview.SelectorWorktree,
+		SelectedAutomatically: selector.Kind == graphview.SelectorAuto,
 	}
 	if selector.Kind == graphview.SelectorAuto {
 		scope.Selector = graphview.Selector{Kind: graphview.SelectorWorktree, CheckoutID: checkout.CheckoutID}
@@ -277,14 +279,19 @@ func (s *Server) checkoutControlReindexPath(ctx context.Context, cwd, path strin
 		return path, nil
 	}
 	if cwd != "" {
-		checkout, found, err := s.checkoutForRequestPath(ctx, canonicalWorktreeSelectorRoot(cwd))
-		if err != nil {
+		if checkout, found, err := s.checkoutForRequestPath(ctx, canonicalWorktreeSelectorRoot(cwd)); err != nil {
 			return "", err
-		}
-		if found && graphview.ServesAutomaticView(checkout) {
-			prefix := s.repoPrefixForCheckout(ctx, checkout)
-			if prefix != "" && (path == prefix || strings.HasPrefix(path, prefix+"/")) {
-				return filepath.Join(checkout.RootPath, strings.TrimPrefix(strings.TrimPrefix(path, prefix), "/")), nil
+		} else if found && graphview.ServesAutomaticView(checkout) {
+			view := viewPathRoot{root: checkout.RootPath, repoPrefix: s.repoPrefixForCheckout(ctx, checkout)}
+			switch c := classifyViewPath(s.repoPrefixesSnapshot(), view, cwd, s.primaryRootForView(view), path, true, true); c.kind {
+			case viewPathEscaped:
+				return "", graphview.NewViewError(graphview.CodeSelectorOutOfScope, "reindex path is outside the selected checkout")
+			case viewPathWorktreeRelative, viewPathTrackedOwn:
+				return filepath.Join(checkout.RootPath, filepath.FromSlash(c.rel)), nil
+			case viewPathTrackedForeign:
+				if root, ok := s.multiIndexer.RepoRoot(c.repoPrefix); ok {
+					return filepath.Join(root, filepath.FromSlash(c.rel)), nil
+				}
 			}
 		}
 	}
@@ -297,6 +304,47 @@ func (s *Server) checkoutControlReindexPath(ctx context.Context, cwd, path strin
 		return filepath.Join(cwd, path), nil
 	}
 	return path, nil
+}
+
+func (s *Server) validateCheckoutRepoSelector(ctx context.Context, scope *checkoutControlScope, selector string) error {
+	if scope.validateRepoSelector(selector) == nil || s.selectorMatchesViewRoot(ctx, viewPathRoot{root: scope.Checkout.RootPath, repoPrefix: scope.RepoPrefix}, selector, false) {
+		return nil
+	}
+	return graphview.NewViewError(graphview.CodeSelectorConflict, "repository selector conflicts with the selected checkout")
+}
+
+func (s *Server) normalizeAndValidateReindexPaths(ctx context.Context, scope *checkoutControlScope, pathArg string, paths []string) ([]string, error) {
+	if !scope.CheckoutScoped {
+		return paths, scope.validateReindexPaths(pathArg, paths)
+	}
+	view := viewPathRoot{root: scope.Checkout.RootPath, repoPrefix: scope.RepoPrefix}
+	canonRel := func(raw, msg string) (string, error) {
+		c := s.classifyViewPath(ctx, view, raw, true)
+		if c.kind == viewPathEscaped || c.kind == viewPathTrackedForeign {
+			return "", graphview.NewViewError(graphview.CodeSelectorOutOfScope, msg)
+		}
+		return c.rel, nil
+	}
+	if pathArg != "" {
+		var err error
+		if pathArg, err = canonRel(pathArg, "reindex path is outside the selected checkout"); err != nil {
+			return nil, err
+		}
+	}
+	if len(paths) > 0 {
+		out := make([]string, len(paths))
+		for i, p := range paths {
+			rel, err := canonRel(p, "reindex paths must remain inside the selected checkout")
+			if err != nil {
+				return nil, err
+			}
+			if out[i] = joinRepoPrefix(scope.RepoPrefix, rel); out[i] == "" {
+				out[i] = "."
+			}
+		}
+		paths = out
+	}
+	return paths, scope.validateReindexPaths(pathArg, paths)
 }
 
 func (scope *checkoutControlScope) validateRepoSelector(selector string) error {
@@ -321,7 +369,11 @@ func (scope *checkoutControlScope) validateReindexPaths(path string, paths []str
 		}
 	}
 	for _, path := range paths {
-		path = strings.TrimPrefix(path, scope.RepoPrefix+"/")
+		if scope.RepoPrefix != "" && path == scope.RepoPrefix {
+			path = ""
+		} else if scope.RepoPrefix != "" {
+			path = strings.TrimPrefix(path, scope.RepoPrefix+"/")
+		}
 		if !filepath.IsAbs(path) {
 			path = filepath.Join(scope.Checkout.RootPath, path)
 		}

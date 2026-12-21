@@ -610,6 +610,14 @@ func renderFreshnessLine(res *mcp.CallToolResult, fields map[string]any) *mcp.Ca
 // freshnessFor is the single tier producer. Canonical paths are read from
 // their watcher; checkout routes retain their own scoped receipt authority.
 func (s *Server) freshnessFor(ctx context.Context, scope string, ids, files []string, snapshots ...[]*mutationReceipt) relationFreshness {
+	if len(files) > 0 {
+		norm := make([]string, len(files))
+		for i, f := range files {
+			diskFile, _ := splitVirtualSymbolScope(f)
+			norm[i] = s.graphRelPath(ctx, diskFile)
+		}
+		files = norm
+	}
 	label := relationFreshness{scope: scope}
 	var projectedFiles []string
 	if len(files) > 0 {
@@ -654,7 +662,7 @@ func (s *Server) freshnessFor(ctx context.Context, scope string, ids, files []st
 	states := make(map[string]pathState)
 	scopedKey := func(path string) (string, bool) {
 		if len(ids)+len(files) == 0 {
-			if prefix := baseNarrowedRepoPrefix(requestViewFromContext(ctx)); prefix != "" && !strings.HasPrefix(s.repoRelative(path), prefix+"/") {
+			if prefix := baseNarrowedRepoPrefix(requestViewFromContext(ctx)); prefix != "" && !strings.HasPrefix(s.repoRelativeForRequest(ctx, path), prefix+"/") {
 				return "", false
 			}
 		}
@@ -664,7 +672,7 @@ func (s *Server) freshnessFor(ctx context.Context, scope string, ids, files []st
 		if scope == "file" && s.hasRequestProjectionFact(ctx, path) {
 			return "", false
 		}
-		return s.repoRelative(path), true
+		return s.repoRelativeForRequest(ctx, path), true
 	}
 	put := func(path, state string, generation uint64) {
 		key, ok := scopedKey(path)
@@ -695,7 +703,7 @@ func (s *Server) freshnessFor(ctx context.Context, scope string, ids, files []st
 				continue
 			}
 			if len(ids)+len(files) == 0 {
-				if prefix := baseNarrowedRepoPrefix(requestViewFromContext(ctx)); prefix != "" && !strings.HasPrefix(s.repoRelative(file), prefix+"/") {
+				if prefix := baseNarrowedRepoPrefix(requestViewFromContext(ctx)); prefix != "" && !strings.HasPrefix(s.repoRelativeForRequest(ctx, file), prefix+"/") {
 					continue
 				}
 			}
@@ -704,7 +712,7 @@ func (s *Server) freshnessFor(ctx context.Context, scope string, ids, files []st
 			continue
 		}
 		put(file, "pending", 0)
-		if _, included := states[s.repoRelative(file)]; included {
+		if _, included := states[s.repoRelativeForRequest(ctx, file)]; included {
 			label.fileReason = reason
 		}
 	}
@@ -713,11 +721,11 @@ func (s *Server) freshnessFor(ctx context.Context, scope string, ids, files []st
 			continue
 		}
 		if len(ids)+len(files) == 0 {
-			if prefix := baseNarrowedRepoPrefix(requestViewFromContext(ctx)); prefix != "" && !strings.HasPrefix(s.repoRelative(file), prefix+"/") {
+			if prefix := baseNarrowedRepoPrefix(requestViewFromContext(ctx)); prefix != "" && !strings.HasPrefix(s.repoRelativeForRequest(ctx, file), prefix+"/") {
 				continue
 			}
 		}
-		key := s.repoRelative(file)
+		key := s.repoRelativeForRequest(ctx, file)
 		prior := states[key]
 		if prior.state != "failed" {
 			states[key] = pathState{"pending", prior.generation}
