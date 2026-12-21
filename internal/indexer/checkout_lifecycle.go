@@ -192,6 +192,10 @@ type CheckoutLifecycle struct {
 	// supersedes the observation or teardown removes it.
 	implicitRoots sync.Map // prefix -> registered root (non-catalog observations)
 
+	// mutationRouteWaits counts the source mutations waiting for each
+	// checkout's route (BeginMutationRouteWait).
+	mutationRouteWaits mutationRouteWaits
+
 	// Owner registration and closure share this lock; serving acquisition is
 	// registry-only and always precedes the reader's catalog snapshot.
 	repositoryAdmissionMu       sync.Mutex
@@ -3017,6 +3021,9 @@ func (l *CheckoutLifecycle) buildCoordinator(
 		// long to wait means it for its views too.
 		Debounce: time.Duration(watch.DebounceMs) * time.Millisecond,
 		parked:   parked,
+		mutationWaiting: func() bool {
+			return l.MutationRouteWaiting(checkout.CheckoutID)
+		},
 	})
 	if err != nil {
 		l.oweRetirement(parked.generations()...)

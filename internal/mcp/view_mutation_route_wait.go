@@ -53,6 +53,7 @@ func (s *Server) awaitMutationRoute(
 	}
 	finishWait := indexer.BeginPublicationWait(ctx, selector.CheckoutID, "checkout_route")
 	defer finishWait()
+	defer s.lifecycle.BeginMutationRouteWait(selector.CheckoutID)()
 	started, outcome := time.Now(), viewmetrics.RouteWaitTimedOut
 	defer func() {
 		viewmetrics.Count(viewmetrics.MutationRouteWaitTotal, outcome)

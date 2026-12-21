@@ -95,7 +95,10 @@ func TestMutationRouteWaitIsCountedByOutcome(t *testing.T) {
 			routeViewCheckout(t, stack.store, stack.graphID, stack.commit, stack.dirty, store_sqlite.RoutePending)
 			ctx, cancel := context.WithTimeout(WithSessionCWD(WithSessionID(context.Background(), viewTestSession), stack.repoRoot), tc.timeout)
 			defer cancel()
-			stack.srv.mutationRouteWaitEntered = func(context.Context) { tc.entered(t, stack, cancel) }
+			stack.srv.mutationRouteWaitEntered = func(context.Context) {
+				require.True(t, stack.srv.lifecycle.MutationRouteWaiting(viewTestWorktree), "the build lane cannot see the waiting mutation")
+				tc.entered(t, stack, cancel)
+			}
 
 			before := viewmetrics.Read()
 			view, err := stack.srv.resolveRequestView(ctx, explicitWorktreeSelector, tc.policy)
@@ -104,6 +107,7 @@ func TestMutationRouteWaitIsCountedByOutcome(t *testing.T) {
 				require.Equal(t, graphview.CodeViewBuilding, graphview.CodeOf(err), "the fixture's route is mid-rebuild")
 			}
 			require.Equal(t, tc.want, routeWaitDeltas(before, viewmetrics.Read()))
+			require.False(t, stack.srv.lifecycle.MutationRouteWaiting(viewTestWorktree), "the finished wait still counts")
 		})
 	}
 }

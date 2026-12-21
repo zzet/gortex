@@ -332,6 +332,9 @@ type CheckoutCoordinatorConfig struct {
 	// parked is a parked predecessor's reuse caches (checkout_park.go), seeded
 	// before the loop starts. nil for a cold start.
 	parked *parkedCoordinatorLayers
+	// mutationWaiting reports whether a source mutation is waiting for the
+	// checkout's route (laneRank). It is called under the build gate's mutex.
+	mutationWaiting func() bool
 	// snapshotConfig is snapshotDedicatedBaseConfig behind a seam one test can
 	// substitute; nil takes the real function.
 	//
@@ -814,10 +817,14 @@ type CheckoutCoordinator struct {
 	demand chan struct{}
 	// ticketDemand is when this checkout's newest refresh ticket was
 	// admitted (Unix nanoseconds, 0 before the first): the rank its cycles
-	// carry on the shared build lane (ViewBuildGate.AcquireRanked), so the
-	// checkout a caller is waiting on right now is built before another
-	// checkout's cycle queued earlier.
+	// carry on the shared build lane (laneRank), so the checkout a caller is
+	// waiting on right now is built before another checkout's cycle queued
+	// earlier.
 	ticketDemand atomic.Int64
+	// mutationWaiting reports whether a source mutation is waiting for this
+	// checkout's route (CheckoutLifecycle.BeginMutationRouteWait); nil without
+	// a lifecycle.
+	mutationWaiting func() bool
 	// signaledAt is when Signal last claimed the checkout moved (under mu):
 	// a cycle's shared sample must postdate it (cycleSample).
 	signaledAt time.Time
@@ -999,6 +1006,7 @@ func NewCheckoutCoordinator(cfg CheckoutCoordinatorConfig) (*CheckoutCoordinator
 		poll:            cfg.PollInterval,
 		retain:          cfg.Retain,
 		now:             cfg.now,
+		mutationWaiting: cfg.mutationWaiting,
 		config:          frozen,
 		configSections:  slices.Clone(cfg.ConfigSections),
 		configHash:      checkoutConfigHash(configFingerprint, cfg.ConfigSections),
@@ -1679,7 +1687,7 @@ func (c *CheckoutCoordinator) cycle(ctx context.Context) (walPaused bool) {
 	laneQueued := time.Now()
 	laneBefore := c.gate.Stats()
 	laneCtx, finishQueue := c.mutationYieldableQueue(ctx, priority)
-	release, err := c.gate.AcquireAdmittedForFamily(laneCtx, priority, c.selectionRequests(), c.ticketDemand.Load, c.familyID)
+	release, err := c.gate.AcquireAdmittedForFamily(laneCtx, priority, c.selectionRequests(), c.laneRank, c.familyID)
 	if finishQueue() && ctx.Err() == nil {
 		if release != nil {
 			release()
@@ -1782,12 +1790,12 @@ func (c *CheckoutCoordinator) cycle(ctx context.Context) (walPaused bool) {
 			},
 			resume: func(ctx context.Context, _ bool) (context.Context, error) {
 				return reacquire(ctx, func(ctx context.Context) (func(), error) {
-					return c.gate.AcquireAdmittedForFamily(ctx, ViewBuildBackground, c.selectionRequests(), c.ticketDemand.Load, c.familyID)
+					return c.gate.AcquireAdmittedForFamily(ctx, ViewBuildBackground, c.selectionRequests(), c.laneRank, c.familyID)
 				})
 			},
 			resumeFlip: func(ctx context.Context) (context.Context, error) {
 				return reacquire(ctx, func(ctx context.Context) (func(), error) {
-					return c.gate.AcquireFlipForFamily(ctx, c.selectionRequests(), c.ticketDemand.Load, c.familyID)
+					return c.gate.AcquireFlipForFamily(ctx, c.selectionRequests(), c.laneRank, c.familyID)
 				})
 			},
 			arm: func(ctx context.Context) error {
