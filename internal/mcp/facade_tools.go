@@ -101,6 +101,35 @@ func facadeTargetProperty() mcpgo.PropertyOption {
 	return mcpgo.Properties(facadeTargetProperties())
 }
 
+// facadeEditChangeItemSchema declares flat typed properties for edit.changes
+// items so strict MCP/LLM tool-call serializers (such as Antigravity/Gemini)
+// do not drop undeclared object keys to null in transit while avoiding a
+// kilobyte-heavy oneOf union that some hosts reject. Every field matches
+// batchEditItem in tools_enhancements.go; per-op combinations stay in the
+// changes description and are validated at runtime by parseBatchEdits.
+func facadeEditChangeItemSchema() map[string]any {
+	return map[string]any{
+		"type": "object",
+		"properties": map[string]any{
+			"op": map[string]any{
+				"type": "string",
+				"enum": []string{"edit_file", "edit_symbol", "move_file", "delete_file"},
+			},
+			"path":            map[string]any{"type": "string"},
+			"old_string":      map[string]any{"type": "string"},
+			"new_string":      map[string]any{"type": "string"},
+			"replace_all":     map[string]any{"type": "boolean"},
+			"id":              map[string]any{"type": "string"},
+			"old_source":      map[string]any{"type": "string"},
+			"new_source":      map[string]any{"type": "string"},
+			"source":          map[string]any{"type": "string"},
+			"destination":     map[string]any{"type": "string"},
+			"expected_sha256": map[string]any{"type": "string"},
+		},
+		"additionalProperties": false,
+	}
+}
+
 func facadeToolDefinition(name string) mcpgo.Tool {
 	return facadeToolDefinitionWithOperations(name, facadeCanonicalOperationNames(name))
 }
@@ -169,13 +198,11 @@ func facadeToolDefinitionWithOperations(name string, operations []string) mcpgo.
 		opts = []mcpgo.ToolOption{
 			operation, target, mcpgo.WithString("match"), mcpgo.WithString("replacement"),
 			mcpgo.WithString("content"), freeObject("guard", "Stale-write and occurrence guards."),
-			// The per-op contract rides in the description rather than in an
-			// items union: every session on this preset pays for tools/list,
-			// and the union costs kilobytes to say what one line says. Naming
-			// each op with its exact field list — optional fields marked `?` —
-			// keeps expected_sha256 and replace_all discoverable without a
-			// capabilities round trip.
-			mcpgo.WithArray("changes", mcpgo.Description("By op: edit_file{path,old_string,new_string,replace_all?}, edit_symbol{id,old_source,new_source}. Whole files: move_file{source,destination,expected_sha256?}, delete_file{path,expected_sha256?}."), mcpgo.Items(map[string]any{"type": "object", "additionalProperties": true})),
+			// Declare flat typed item properties so strict tool-call serializers
+			// (e.g. Antigravity/Gemini) preserve object fields instead of
+			// dropping them to null, while keeping the per-op field combinations
+			// concise in the description instead of a kilobyte-heavy oneOf union.
+			mcpgo.WithArray("changes", mcpgo.Description("By op: edit_file{path,old_string,new_string,replace_all?}, edit_symbol{id,old_source,new_source}. Whole files: move_file{source,destination,expected_sha256?}, delete_file{path,expected_sha256?}."), mcpgo.Items(facadeEditChangeItemSchema())),
 			mcpgo.WithBoolean("dry_run"), batchEvidenceOption(), options, output,
 		}
 	case "refactor":

@@ -254,17 +254,17 @@ func (a *Adapter) Apply(env agents.Env, opts agents.ApplyOpts) (*agents.Result, 
 	}
 
 	// 2. Knowledge Item — kept as a secondary artifact for the IDE's
-	//    in-editor knowledge panel. Exact shipped v0.60.0 content is
+	//    in-editor knowledge panel. Exact shipped prior content is
 	//    migrated in place; any customized KI is preserved.
 	kiDir := filepath.Join(env.Home, ".gemini", "antigravity", "knowledge", "gortex-workflow")
 
-	metaAction, err := writeKnowledgeItem(env.Stderr, filepath.Join(kiDir, "metadata.json"), Metadata, v060Metadata, opts)
+	metaAction, err := writeKnowledgeItem(env.Stderr, filepath.Join(kiDir, "metadata.json"), Metadata, []string{v060Metadata}, opts)
 	if err != nil {
 		return res, err
 	}
 	res.Files = append(res.Files, metaAction)
 
-	instrAction, err := writeKnowledgeItem(env.Stderr, filepath.Join(kiDir, "artifacts", "gortex-instructions.md"), Instructions, v060Instructions, opts)
+	instrAction, err := writeKnowledgeItem(env.Stderr, filepath.Join(kiDir, "artifacts", "gortex-instructions.md"), Instructions, []string{v060Instructions, v064Instructions}, opts)
 	if err != nil {
 		return res, err
 	}
@@ -306,7 +306,7 @@ func (a *Adapter) Apply(env agents.Env, opts agents.ApplyOpts) (*agents.Result, 
 
 func upsertGlobalInstructions(env agents.Env, opts agents.ApplyOpts) (agents.FileAction, error) {
 	path := GlobalInstructionsPath(env.Home)
-	action, err := agents.UpsertMarkedBlock(nil, path, agents.GlobalInlineBody(agents.InstructionsDir(env)),
+	action, err := agents.UpsertMarkedBlock(nil, path, GlobalInstructionsBody(agents.InstructionsDir(env)),
 		agents.GlobalRulesStartMarker, agents.GlobalRulesEndMarker, opts)
 	if err != nil {
 		return agents.FileAction{}, err
@@ -323,7 +323,7 @@ func upsertGlobalInstructions(env agents.Env, opts agents.ApplyOpts) (agents.Fil
 // writeKnowledgeItem creates a missing artifact or replaces it only when its
 // bytes match a Gortex-shipped migration fingerprint. A different existing file is
 // user-authored policy and is never overwritten, including under --force.
-func writeKnowledgeItem(w io.Writer, path, current, migration string, opts agents.ApplyOpts) (agents.FileAction, error) {
+func writeKnowledgeItem(w io.Writer, path, current string, migrations []string, opts agents.ApplyOpts) (agents.FileAction, error) {
 	existing, err := os.ReadFile(path)
 	if errors.Is(err, os.ErrNotExist) {
 		return agents.WriteIfNotExists(w, path, current, opts)
@@ -332,10 +332,11 @@ func writeKnowledgeItem(w io.Writer, path, current, migration string, opts agent
 		return agents.FileAction{}, fmt.Errorf("read %s: %w", path, err)
 	}
 
-	switch string(existing) {
-	case current:
+	got := string(existing)
+	switch {
+	case got == current:
 		return agents.FileAction{Path: path, Action: agents.ActionSkip, Reason: "unchanged"}, nil
-	case migration:
+	case slices.Contains(migrations, got):
 		return agents.WriteOwnedFile(w, path, current, opts)
 	default:
 		internalutil.Logf(w, "[gortex init] skip %s (customized Knowledge Item)", path)
