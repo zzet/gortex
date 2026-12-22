@@ -68,7 +68,9 @@ func TestCIResultGateAcceptsValidReceipts(t *testing.T) {
 		{name: "explicit empty PR", event: "pull_request",
 			outputs: map[string]string{"has_tests": "false", "empty_ok": "true", "matrix": `{"include":[]}`},
 			results: map[string]string{"test": "skipped"}},
-		{name: "full PR", event: "pull_request", outputs: map[string]string{"mode": "full", "deep": "true"},
+		// A full PR (a workflow or module change, for one) has no macOS
+		// rows unless it asks for them.
+		{name: "full PR without macOS", event: "pull_request", outputs: map[string]string{"mode": "full", "deep": "true"},
 			results: map[string]string{"smoke": "skipped"}},
 		{name: "full main", event: "push", outputs: map[string]string{"mode": "full", "macos": "true", "benchmark": "skip", "benchmark_reason": citest.BenchmarkNonPRReason},
 			results: map[string]string{"smoke": "skipped", "benchmark": "skipped"}},
@@ -383,6 +385,10 @@ func assertCIWorkflowWiring(t *testing.T, input string) {
 		"go test -count=1 ./internal/citest", "go run ./scripts/ci-select --output test-selection.json",
 		"go run ./scripts/ci-test --selection test-selection.json",
 		"deep: ${{ steps.select.outputs.deep }}",
+		// Without macOS jobs, this is all that checks the macOS build.
+		"run: go run ./scripts/ci-darwin-types\n",
+		// The macOS build follows the plan's macOS decision.
+		"needs.plan.outputs.macos == 'true' && '[\"macos-latest\", \"windows-latest\"]' || '[\"windows-latest\"]'",
 	} {
 		if !strings.Contains(text, required) {
 			t.Errorf("workflow is missing required wiring %q", required)
