@@ -33,6 +33,56 @@ func (e preArcAssertionEvidence) Extract(path string, src []byte) (*parser.Extra
 	return res, err
 }
 
+func TestRustCallScopeWarmUpgrade(t *testing.T) {
+	root := t.TempDir()
+	const src = `use std::sync::Arc;
+struct Ledger;
+impl Ledger { fn new() -> Self { Self } }
+fn publish() { Arc::new(1); }
+`
+	require.NoError(t, os.WriteFile(filepath.Join(root, "lib.rs"), []byte(src), 0o644))
+	cm, err := config.NewConfigManager(filepath.Join(t.TempDir(), "config.yaml"))
+	require.NoError(t, err)
+	entry := config.RepoEntry{Path: root, Name: "fixture"}
+	cm.Global().ReplaceRepos([]config.RepoEntry{entry})
+	store, err := store_sqlite.Open(filepath.Join(t.TempDir(), "index.sqlite"))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = store.Close() })
+	reg := parser.NewRegistry()
+	reg.Register(languages.NewRustExtractor())
+	seed := NewMultiIndexer(store, reg, search.NewNull(), cm, zap.NewNop())
+	_, err = seed.ReconcileRepoCtx(t.Context(), entry, nil)
+	require.NoError(t, err)
+	call := func() *graph.Edge {
+		t.Helper()
+		for _, edge := range store.GetOutEdges("fixture/lib.rs::publish") {
+			if edge.Kind == graph.EdgeCalls && edge.Meta["rust_path"] == "Arc::new" {
+				return edge
+			}
+		}
+		t.Fatal("missing Arc::new call")
+		return nil
+	}
+
+	// Recreate the previous resolver's persisted binding without changing the source.
+	edge := call()
+	oldTo := edge.To
+	edge.To = "fixture/lib.rs::Ledger.new"
+	require.NotNil(t, store.GetNode(edge.To))
+	store.ReindexEdges([]graph.EdgeReindex{{Edge: edge, OldTo: oldTo}})
+	require.Equal(t, edge.To, call().To)
+	state, ok, err := store.GetRepoIndexState(entry.Name)
+	require.NoError(t, err)
+	require.True(t, ok)
+	state.ExtractorVersions = snapshotJSON(t, map[string]int{"rust": 13})
+	require.NoError(t, store.SetRepoIndexState(state))
+
+	restarted := NewMultiIndexer(store, reg, search.NewNull(), cm, zap.NewNop())
+	_, err = restarted.ReconcileRepoCtx(t.Context(), entry, seed.GetIndexer(entry.Name).FileMtimes())
+	require.NoError(t, err)
+	require.True(t, graph.IsUnresolvedTarget(call().To), "unchanged files must shed the old name-only binding")
+}
+
 func TestRustArcAssertionWarmUpgrade(t *testing.T) {
 	root := t.TempDir()
 	for name, contents := range map[string]string{

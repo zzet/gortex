@@ -77,7 +77,8 @@ import (
 // JS/TS vue_import references bind to Vue SFC component nodes (including Nuxt ~/
 // and @/ aliases in the vue language scope), and store-factory EdgeCalls are
 // exempted from generic name resolution so SynthStoreFactory owns their binding.
-const ResolutionSemanticsVersion = 22
+// Rust qualified and bare calls no longer fall through to workspace name matching.
+const ResolutionSemanticsVersion = 23
 
 // resolverVersionDomain versions the ENCODING below, not the contract. Two
 // fingerprints that disagree about how the preimage is rendered must not be
