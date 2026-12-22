@@ -6,6 +6,8 @@ import (
 	"time"
 
 	"go.uber.org/zap"
+
+	"github.com/zzet/gortex/internal/graph"
 )
 
 // daemonWarmup owns the one startup producer. Cancellation is deliberately
@@ -39,6 +41,42 @@ func (w *daemonWarmup) start(run func(context.Context)) bool {
 		}
 	}()
 	return true
+}
+
+// finished reports whether the warm-up producer has run to its end (false
+// before it starts).
+func (w *daemonWarmup) finished() bool {
+	w.mu.Lock()
+	done := w.done
+	w.mu.Unlock()
+	if done == nil {
+		return false
+	}
+	select {
+	case <-done:
+		return true
+	default:
+		return false
+	}
+}
+
+// lazyIndexBuildHoldReceiver is the store capability that holds an optional
+// index build back: the SQLite store's edges_by_kind_generation, one CREATE
+// INDEX over every edge that holds the writer while it runs.
+type lazyIndexBuildHoldReceiver interface {
+	SetLazyIndexBuildHold(hold func() bool)
+}
+
+// installLazyIndexBuildHold holds the store's optional index build until the
+// warm-up has finished, so the build does not take the writer from it. The
+// store bounds the hold itself. A store without the capability is left alone.
+func installLazyIndexBuildHold(g graph.Store, w *daemonWarmup) {
+	if g == nil || w == nil {
+		return
+	}
+	if receiver, ok := g.(lazyIndexBuildHoldReceiver); ok {
+		receiver.SetLazyIndexBuildHold(func() bool { return !w.finished() })
+	}
 }
 
 func (w *daemonWarmup) wait() {

@@ -1,3 +1,5 @@
+//go:build !gortex_indexer_sharded || gortex_indexer_shard1
+
 package indexer
 
 // Workspace-isolation acceptance suite. The five criteria below are

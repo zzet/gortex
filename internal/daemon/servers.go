@@ -2,6 +2,8 @@ package daemon
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -408,7 +410,9 @@ func (c *ServerClient) resolveAuthToken() string {
 // the transport's session state, not necessarily as a tool argument), while
 // the remote — seeing neither header — falls back to its base corpus. CWD is
 // the session's workspace boundary; SessionID is the caller's real MCP session
-// id, which the remote's /v1/tools handler reads from `Mcp-Session-Id`.
+// id. It never leaves the process as-is: ProxyToolCtx sends the remote
+// RemoteSessionID of it in `Mcp-Session-Id`, which the remote's /v1/tools
+// handler reads.
 //
 // Both halves are optional: a zero identity forwards nothing and leaves the
 // remote exactly where it was.
@@ -474,6 +478,29 @@ func proxyIdentityForCall(ctx context.Context, body []byte) ProxyIdentity {
 		id.CWD = toolCallBodyCWD(body)
 	}
 	return id
+}
+
+// RemoteSessionID is the session id a federated remote sees for one local
+// session: a digest of the remote's identity (slug and configured URL) and the
+// local id.
+//
+// The remote's /v1/tools handler does not mint or validate the id it reads
+// from `Mcp-Session-Id`; it only keys its own per-session state with it (tool
+// policy, token stats, agent registry, notes, overlay cohort). A stable stand-in
+// keeps one local session's calls correlated on the remote, while the local id
+// itself, which owns the session's MCP state and overlay cohorts here, never
+// leaves the daemon. Two remotes see unrelated ids for the same session, so
+// they cannot correlate it with each other either.
+func RemoteSessionID(slug, remoteURL, sessionID string) string {
+	if sessionID == "" {
+		return ""
+	}
+	h := sha256.New()
+	for _, part := range []string{"gortex-federation-session-v1", slug, remoteURL, sessionID} {
+		h.Write([]byte(part))
+		h.Write([]byte{0})
+	}
+	return "fed-" + hex.EncodeToString(h.Sum(nil)[:16])
 }
 
 // toolCallBodyCWD peeks the `cwd` argument off a `POST /v1/tools/<name>` body
@@ -560,7 +587,7 @@ func (c *ServerClient) ProxyToolCtx(ctx context.Context, toolName string, body [
 			req.Header.Set("X-Gortex-Cwd", id.CWD)
 		}
 		if id.SessionID != "" {
-			req.Header.Set("Mcp-Session-Id", id.SessionID)
+			req.Header.Set("Mcp-Session-Id", RemoteSessionID(c.Entry.Slug, c.Entry.URL, id.SessionID))
 		}
 	}
 	resp, err := c.httpClient.Do(req)

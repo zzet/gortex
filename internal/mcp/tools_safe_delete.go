@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 	"os"
-	"path/filepath"
 	"reflect"
 	"sort"
 	"strings"
@@ -101,22 +100,26 @@ func (s *Server) handleSafeDeleteSymbol(ctx context.Context, req mcp.CallToolReq
 
 	node := g.GetNode(id)
 	if node == nil {
+		var refusal *mcp.CallToolResult
+		if node, refusal = s.pendingReferenceTarget(ctx, id, "delete"); refusal != nil {
+			return refusal, nil
+		}
+	}
+	if node == nil {
 		return mcp.NewToolResultError("symbol not found: " + id), nil
 	}
+	id = node.ID
 	if node.StartLine == 0 || node.EndLine == 0 {
 		return mcp.NewToolResultError(externalRefusal(node, id, "symbol has no line range: "+id)), nil
 	}
 
-	// Safety check: referencing edges. We keep the four edge kinds
-	// that signal actual code-level use; structural edges like
-	// EdgeDefines / EdgeMemberOf are skipped (they don't represent
-	// "someone calls this").
-	refs := collectReferencingEdges(g, id)
+	// Structural edges like defines and member_of do not block deletion.
+	refs := collectReferencingEdges(g, node)
 	// A call that an edit added and the graph has not read yet blocks the
 	// delete like a graph reference does: a provisional reference here, a
 	// manual patch in propagate mode. The same snapshot labels the answer.
 	gaps := s.laggingMutationReceipts(ctx)
-	provisional := s.provisionalSites(g, gaps, node)
+	provisional := s.provisionalSites(ctx, g, gaps, node)
 	for _, site := range provisional {
 		refs = append(refs, safeDeleteReference{Kind: "provisional", FilePath: site.File, Line: site.Line})
 	}
@@ -233,7 +236,7 @@ func (s *Server) handleSafeDeleteSymbol(ctx context.Context, req mcp.CallToolReq
 			if member == nil {
 				continue
 			}
-			sites := s.provisionalSites(g, gaps, member)
+			sites := s.provisionalSites(ctx, g, gaps, member)
 			if len(sites) > 0 {
 				members = append(members, entry.ID)
 			}
@@ -394,8 +397,8 @@ func (s *Server) handleSafeDeleteSymbol(ctx context.Context, req mcp.CallToolReq
 		return respond(map[string]any{"status": "source_authority_changed", "symbol": id, "written": false, "hint": "the selected declaration changed while acquiring the complete source frontier; request a new plan"})
 	}
 	currentGaps := s.laggingMutationReceipts(ctx)
-	currentProvisional := s.provisionalSites(g, currentGaps, currentNode)
-	currentRefs := collectReferencingEdges(g, id)
+	currentProvisional := s.provisionalSites(ctx, g, currentGaps, currentNode)
+	currentRefs := collectReferencingEdges(g, currentNode)
 	for _, site := range currentProvisional {
 		currentRefs = append(currentRefs, safeDeleteReference{Kind: "provisional", FilePath: site.File, Line: site.Line})
 	}
@@ -408,7 +411,7 @@ func (s *Server) handleSafeDeleteSymbol(ctx context.Context, req mcp.CallToolReq
 			return respond(map[string]any{"status": "source_authority_changed", "symbol": id, "written": false, "hint": "cascade membership changed while acquiring the complete source frontier; request a new plan"})
 		}
 		for _, member := range pending[1:] {
-			if len(s.provisionalSites(g, currentGaps, member.node)) > 0 {
+			if len(s.provisionalSites(ctx, g, currentGaps, member.node)) > 0 {
 				return respond(map[string]any{"status": "rejected_has_references", "symbol": id, "written": false, "hint": "a cascade member gained an unpublished reference; publish it and request a new plan"})
 			}
 		}
@@ -594,14 +597,7 @@ func (s *Server) applyPendingDeletesHeld(ctx context.Context, pending []*pending
 		// cancellation gate, the atomic rename, and the mutation receipt
 		// with every other mutating writer (#846: "every writer funnels
 		// here" is meant literally).
-		rel := abs
-		if s.indexer != nil {
-			if root := s.indexer.RootPath(); root != "" {
-				if r, rerr := filepath.Rel(root, abs); rerr == nil {
-					rel = r
-				}
-			}
-		}
+		rel := s.repoRelativeForRequest(ctx, abs)
 		// Keep the file's existing mode: the atomic commit applies perm to
 		// the replacement, so a fixed 0o644 would strip a script's
 		// executable bit.
@@ -725,7 +721,7 @@ func collectCascadeCandidates(g graph.Reader, inClosure map[string]bool) []strin
 	out := []string{}
 	for from := range inClosure {
 		for _, e := range g.GetOutEdges(from) {
-			if !isReferencingEdgeKind(e.Kind) {
+			if !graph.IsSymbolUse(e.Kind) {
 				continue
 			}
 			if seen[e.To] || inClosure[e.To] {
@@ -753,7 +749,7 @@ func candidateQualifies(g graph.Reader, cn *graph.Node, inClosure map[string]boo
 	closureCallers := map[string]bool{}
 	hasAnyIn := false
 	for _, e := range g.GetInEdges(cn.ID) {
-		if !isReferencingEdgeKind(e.Kind) {
+		if !graph.IsSymbolUse(e.Kind) {
 			continue
 		}
 		hasAnyIn = true
@@ -833,15 +829,21 @@ func workspaceKey(n *graph.Node) string {
 	return n.RepoPrefix
 }
 
-// collectReferencingEdges returns every in-edge to id whose kind
-// represents real use (someone calls, implements, extends, or
-// references this symbol). Structural edges (defines, member_of)
-// are excluded because they don't block a delete.
-func collectReferencingEdges(g graph.Reader, id string) []safeDeleteReference {
+// A use disappears with the declaration only when its entire source span
+// is known to be inside it. Relative paths can repeat across repositories.
+func insideDeleteSpan(target, from *graph.Node) bool {
+	return target.FilePath != "" && from.FilePath == target.FilePath &&
+		from.RepoPrefix == target.RepoPrefix && workspaceKey(from) == workspaceKey(target) &&
+		target.StartLine > 0 && from.StartLine >= target.StartLine &&
+		from.EndLine >= from.StartLine && from.EndLine <= target.EndLine
+}
+
+// collectReferencingEdges returns the distinct use sites that block deletion.
+func collectReferencingEdges(g graph.Reader, target *graph.Node) []safeDeleteReference {
 	out := make([]safeDeleteReference, 0)
 	seen := map[string]bool{}
-	for _, e := range g.GetInEdges(id) {
-		if !isReferencingEdgeKind(e.Kind) {
+	for _, e := range g.GetInEdges(target.ID) {
+		if !graph.IsSymbolUse(e.Kind) {
 			continue
 		}
 		key := fmt.Sprintf("%s|%s|%s|%d", e.From, e.Kind, e.FilePath, e.Line)
@@ -851,6 +853,9 @@ func collectReferencingEdges(g graph.Reader, id string) []safeDeleteReference {
 		seen[key] = true
 		row := safeDeleteReference{FromID: e.From, Kind: string(e.Kind), Line: e.Line, FilePath: e.FilePath}
 		if from := g.GetNode(e.From); from != nil {
+			if insideDeleteSpan(target, from) {
+				continue
+			}
 			row.FromName = from.Name
 			if row.FilePath == "" {
 				row.FilePath = from.FilePath
@@ -859,23 +864,6 @@ func collectReferencingEdges(g graph.Reader, id string) []safeDeleteReference {
 		out = append(out, row)
 	}
 	return out
-}
-
-// isReferencingEdgeKind reports whether an in-edge of this kind
-// counts as "real use" that should block a delete.
-func isReferencingEdgeKind(k graph.EdgeKind) bool {
-	switch k {
-	case graph.EdgeCalls,
-		graph.EdgeImplements,
-		graph.EdgeExtends,
-		graph.EdgeReferences,
-		graph.EdgeInstantiates,
-		graph.EdgeCrossRepoCalls,
-		graph.EdgeCrossRepoImplements,
-		graph.EdgeCrossRepoExtends:
-		return true
-	}
-	return false
 }
 
 // isCommentLine recognises every block- and line-comment leader the

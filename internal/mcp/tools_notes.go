@@ -15,11 +15,11 @@ import (
 // registerNotesTools wires the session-memory triplet:
 //
 //   - save_note      — create or update a note (auto-linked to symbols
-//                      mentioned in the body)
+//     mentioned in the body)
 //   - query_notes    — list / search notes by symbol / file / tag /
-//                      session / text
+//     session / text
 //   - distill_session — fold a session's notes into a digest the agent
-//                      can paste back into context after compaction
+//     can paste back into context after compaction
 //
 // Each handler is scope-aware: notes inherit the session's workspace
 // boundary, and `query_notes` never returns notes from a different

@@ -201,6 +201,42 @@ const env = process.env['NODE_MODE'] || 'dev';
 	}
 }
 
+func TestEnvVarExtractor_PythonUnsetHandledReads(t *testing.T) {
+	src := []byte(`import os
+topic = os.getenv("TOPIC") or "alerts"
+live = os.environ.get("LIVE") == "1"
+mode = os.getenv('MODE') != "off"
+dry = os.environ.get("DRY_RUN") in ("1", "true")
+skip = os.getenv("SKIP") not in (None, "")
+if "debug" in os.environ.get("FLAGS"):
+    pass
+missing = os.getenv("TRACE") is None
+lower = os.getenv("REGION").lower()
+port = int(os.environ.get("PORT"))
+limit = os.getenv("LIMIT") > "5"
+plain = os.environ.get("PLAIN_KEY")
+`)
+	want := map[string]bool{
+		"env::TOPIC": true, "env::LIVE": true, "env::MODE": true, "env::DRY_RUN": true,
+		"env::SKIP": true, "env::TRACE": true, "env::FLAGS": false,
+		"env::REGION": false, "env::PORT": false, "env::LIMIT": false, "env::PLAIN_KEY": false,
+	}
+	got := make(map[string]bool)
+	for _, c := range (&EnvVarExtractor{}).Extract("config.py", src, nil, nil) {
+		if c.Role == RoleConsumer {
+			got[c.ID], _ = c.Meta["has_default"].(bool)
+		}
+	}
+	if len(got) != len(want) {
+		t.Fatalf("consumers = %v, want %v", got, want)
+	}
+	for id, w := range want {
+		if got[id] != w {
+			t.Errorf("%s has_default=%v, want %v", id, got[id], w)
+		}
+	}
+}
+
 func TestEnvVarExtractor_OptionalEnvMatchAndValidate(t *testing.T) {
 	ext := &EnvVarExtractor{}
 	envExample := []byte(`DATABASE_URL=postgres://localhost/app

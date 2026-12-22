@@ -2,6 +2,7 @@ package mcp
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"strings"
@@ -70,7 +71,7 @@ func batchExecutionID(ctx context.Context, args map[string]any) string {
 	return id
 }
 
-func (s *Server) validateBatchCheckout(ctx context.Context, receipt batchTransactionReceipt) error {
+func (s *Server) validateBatchCheckout(ctx context.Context, receipt batchTransactionReceipt, physical *physicalBatchJournal) error {
 	mutation := checkoutMutationFromContext(ctx)
 	control := checkoutControlFromContext(ctx)
 	if receipt.CheckoutID == "" {
@@ -85,8 +86,15 @@ func (s *Server) validateBatchCheckout(ctx context.Context, receipt batchTransac
 	} else if control != nil {
 		id, inc, root = control.Checkout.CheckoutID, control.Checkout.Incarnation, control.Checkout.RootPath
 	}
-	if id != receipt.CheckoutID || inc != receipt.Incarnation || !pathkey.EqualPaths(resolveNearestExistingAncestor(root), receipt.CheckoutRoot) {
+	sameRoot := physical != nil && pathkey.EqualPaths(root, receipt.CheckoutRoot) || pathkey.EqualPaths(resolveNearestExistingAncestor(root), receipt.CheckoutRoot)
+	if id != receipt.CheckoutID || inc != receipt.Incarnation || !sameRoot {
 		return fmt.Errorf("transaction %q does not belong to the selected checkout incarnation", receipt.TransactionID)
+	}
+	// Only callers selecting the recorded checkout can reach recovery. An
+	// actual identity change is then decided under the physical lease, not
+	// mistaken for an unauthorized caller or used to change a commit.
+	if physical != nil {
+		return nil
 	}
 	if receipt.RootIdentity == "" || gitstate.SamplePathEvidence(receipt.CheckoutRoot).RootIdentity != receipt.RootIdentity {
 		return fmt.Errorf("transaction checkout root was replaced or is unavailable")
@@ -94,11 +102,24 @@ func (s *Server) validateBatchCheckout(ctx context.Context, receipt batchTransac
 	return nil
 }
 
-func (s *Server) acquireBatchRecovery(ctx context.Context, receipt batchTransactionReceipt) (context.Context, func(), error) {
-	if err := s.validateBatchCheckout(ctx, receipt); err != nil {
+func (s *Server) acquireBatchRecovery(ctx context.Context, receipt batchTransactionReceipt, journal ...*physicalBatchJournal) (context.Context, func(), error) {
+	var physical *physicalBatchJournal
+	if len(journal) != 0 {
+		physical = journal[0]
+	}
+	if err := s.validateBatchCheckout(ctx, receipt, physical); err != nil {
 		return ctx, func() {}, err
 	}
 	if checkoutMutationFromContext(ctx) != nil {
+		if physical != nil {
+			// Only the owner admitting publication already has the bound
+			// frontier. An unrelated lease is not evidence of checkout drift.
+			scope, _ := ctx.Value(physicalBatchScopeKey{}).(*physicalBatchScope)
+			if scope == nil || scope.journal != physical || scope.released.Load() {
+				return ctx, func() {}, errors.New("physical replay requires its checkout recovery lease")
+			}
+			return ctx, func() {}, physical.validateLease(ctx)
+		}
 		return ctx, func() {}, nil
 	}
 	if s.lifecycle == nil {
@@ -108,6 +129,20 @@ func (s *Server) acquireBatchRecovery(ctx context.Context, receipt batchTransact
 		batchRecoveryBeforeAdmission(ctx)
 	}
 	ctx = gitcmd.WithClass(ctx, gitcmd.Interactive)
+	if physical != nil {
+		lease, err := s.lifecycle.BeginPhysicalBatchRecovery(context.WithoutCancel(ctx), physical.Proof)
+		if err != nil {
+			return ctx, func() {}, err
+		}
+		proof, ok := lease.PhysicalBatchAuthority()
+		if !ok || !lease.PhysicalBatchRecovery() || proof != physical.Proof {
+			lease.Close()
+			return ctx, func() {}, fmt.Errorf("%w: recovered checkout proof changed", indexer.ErrPhysicalBatchConflict)
+		}
+		ctx = withCheckoutMutation(ctx, lease, proof.Root)
+		ctx, revoke := bindPhysicalBatch(ctx, physical, receipt.Files, true)
+		return ctx, func() { revoke(); lease.Close() }, nil
+	}
 	mutation, err := s.lifecycle.BeginCheckoutRecovery(context.WithoutCancel(ctx), receipt.CheckoutID, receipt.Incarnation, receipt.CheckoutRoot, receipt.RootIdentity, receipt.CheckoutGeneration, receipt.HeadRef, receipt.HeadCommit, receipt.HeadTree)
 	if err != nil {
 		return ctx, func() {}, err
@@ -158,7 +193,7 @@ func (s *Server) refreshCheckoutBatchGraph(ctx context.Context, state *batchTran
 	var err error
 	if admissionErr != nil {
 		outcome.Err = admissionErr
-	} else if err = s.validateBatchCheckout(ctx, receipt); err != nil {
+	} else if err = s.validateBatchCheckout(ctx, receipt, state.physical); err != nil {
 		outcome.Err = err
 	} else {
 		// All paths share one completion signal. Reuse a live receipt without
@@ -174,9 +209,13 @@ func (s *Server) refreshCheckoutBatchGraph(ctx context.Context, state *batchTran
 		}
 		if outcome.Receipt == "" {
 			if checkoutMutationFromContext(ctx) != nil {
-				err = verifyBatchAfterImages(ctx, receipt)
-				if err == nil {
-					err = prepareBatchRecovery(ctx)
+				if state.physical != nil {
+					err = s.preparePhysicalPublication(context.WithoutCancel(ctx), state.physical, receipt.Files)
+				} else {
+					err = verifyBatchAfterImages(ctx, receipt)
+					if err == nil {
+						err = prepareBatchRecovery(ctx)
+					}
 				}
 				if err == nil {
 					mutation := checkoutMutationFromContext(ctx)
@@ -195,7 +234,7 @@ func (s *Server) refreshCheckoutBatchGraph(ctx context.Context, state *batchTran
 						if err != nil {
 							pin.release()
 						} else {
-							tracked := s.trackCheckoutRefreshTicket(ticket)
+							tracked := s.trackSessionCheckoutRefreshTicket(ticket, SessionIDFromContext(ctx))
 							tracked.pinView(pin)
 							outcome = tracked.outcome(true)
 						}
@@ -209,6 +248,16 @@ func (s *Server) refreshCheckoutBatchGraph(ctx context.Context, state *batchTran
 				outcome.Err = err
 			}
 		}
+	}
+	if state.physical != nil && outcome.Receipt == "" && outcome.Err != nil && !errors.Is(outcome.Err, indexer.ErrPhysicalBatchConflict) && !errors.Is(outcome.Err, indexer.ErrCheckoutRefreshSuperseded) {
+		// No ticket owns this commit. Leave the durable verdict pending and
+		// let identical replay retry admission; status remains observational.
+		receipt.Error = outcome.Err.Error()
+		state.publish(receipt, true)
+		return
+	}
+	if state.physical != nil {
+		receipt.Error = ""
 	}
 	// Never wait under the checkout cycle lease. The handler releases it when
 	// returning; status reads observe the shared ticket's eventual completion.

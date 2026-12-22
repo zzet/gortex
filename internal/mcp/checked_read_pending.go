@@ -151,9 +151,20 @@ func (s *Server) projectionTransitionPendingResult(ctx context.Context, req mcpl
 	freshness := map[string]any{}
 	relationFreshness{state: "pending", scope: "file", files: []string{file}, fileReason: reason}.apply(freshness)
 	payload["freshness"] = freshness
-	result, err := s.respondJSONOrTOON(ctx, req, payload)
+	var (
+		result *mcplib.CallToolResult
+		err    error
+	)
+	if explicitJSONRequested(req) {
+		result, err = mcplib.NewToolResultJSON(payload)
+	} else {
+		result, err = s.respondJSONOrTOON(ctx, req, payload)
+	}
 	if err != nil {
 		return nil, err
+	}
+	if legacy == "get_symbol_source" {
+		markPendingSourceBody(ctx)
 	}
 	result = s.attachViewRider(ctx, result)
 	result = s.attachCheckoutControlScope(ctx, result)

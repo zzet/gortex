@@ -1,3 +1,5 @@
+//go:build !gortex_indexer_sharded || gortex_indexer_shard1
+
 package indexer
 
 import (
@@ -14,8 +16,6 @@ import (
 	"github.com/zzet/gortex/internal/parser"
 	"github.com/zzet/gortex/internal/parser/languages"
 )
-
-var walkNegationPatterns = []string{"!node_modules/", "node_modules/**", "!node_modules/*/", "node_modules/*/*", "!*.proto"}
 
 // BenchmarkWalkDiskNegation times one full walk of a repository with an
 // excluded dependency tree, with and without reopened parents and a wildcard

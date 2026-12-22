@@ -26,10 +26,11 @@ import (
 // reads includes malformed configs and absent extends parents: repairing either
 // can change resolution without changing a caller or an already effective scope.
 type resolutionInputs struct {
-	aliases *tsalias.Collection
-	nuxt    *nuxtimports.Collection
-	reads   map[string]string
-	digest  string
+	boundary gitstate.CheckoutBoundary // immutable root identity, shared by saves of this snapshot
+	aliases  *tsalias.Collection
+	nuxt     *nuxtimports.Collection
+	reads    map[string]string
+	digest   string
 	// stats lets a save skip rereading an input whose size and mtime have not
 	// moved since it was read. Each stat is taken before its read, so a
 	// rewrite after the stat only costs a reread. Shared snapshots are
@@ -106,13 +107,14 @@ func (in *resolutionInputs) noteStat(rel string, stat resolutionInputStat) {
 // multi-target alias resolution); it always probes the working tree itself.
 type resolutionTree struct {
 	tsalias.Tree
-	root  string
-	dir   *os.Root
-	paths []string
-	reads map[string]string
-	stats map[string]resolutionInputStat
-	proof *buildContentProof
-	clock func() time.Time
+	boundary gitstate.CheckoutBoundary
+	root     string
+	dir      *os.Root
+	paths    []string
+	reads    map[string]string
+	stats    map[string]resolutionInputStat
+	proof    *buildContentProof
+	clock    func() time.Time
 }
 
 func (t *resolutionTree) Files(visit func(string)) {
@@ -122,6 +124,10 @@ func (t *resolutionTree) Files(visit func(string)) {
 }
 
 func (t *resolutionTree) Read(rel string) ([]byte, bool) {
+	// Relative extends can name a path the discovery walk pruned.
+	if t.boundary.NestedFile(rel) {
+		return nil, false
+	}
 	if t.dir != nil {
 		now := time.Now()
 		if t.clock != nil {
@@ -171,6 +177,7 @@ func (in *resolutionInputs) unchangedForPoints(root string, points []string, pro
 		return false
 	}
 	byContent := proof.active()
+	ownership := make(map[string]bool)
 	type pointRel struct {
 		rel       string
 		ancestors bool
@@ -187,6 +194,9 @@ func (in *resolutionInputs) unchangedForPoints(root string, points []string, pro
 		rel, err := filepath.Rel(root, point)
 		if err != nil || !filepath.IsLocal(rel) {
 			return false
+		}
+		if in.boundary.NestedDir(filepath.Dir(rel), ownership) {
+			continue
 		}
 		info, err := os.Stat(point)
 		if err != nil && !errors.Is(err, os.ErrNotExist) || err == nil && !info.Mode().IsRegular() {
@@ -218,6 +228,11 @@ func (in *resolutionInputs) unchangedForPoints(root string, points []string, pro
 	nuxtAware := byContent || in.nuxt != nil
 	nuxtNames := nuxtimports.ConfigFileNames()
 	for input, prior := range in.reads {
+		// A new worktree marker can change ownership without touching the
+		// config, so check it before trusting the file's cached stat.
+		if in.boundary.NestedDir(filepath.Dir(filepath.FromSlash(input)), ownership) {
+			return false
+		}
 		if !nuxtAware && slices.Contains(nuxtNames[:], path.Base(input)) {
 			nuxtAware = true
 		}
@@ -312,13 +327,13 @@ func discoverResolutionInputsWithClock(root string, proof *buildContentProof, cl
 }
 
 func newResolutionTree(root string, dir *os.Root, proof *buildContentProof) *resolutionTree {
-	return &resolutionTree{Tree: nuxtimports.WorkingTree(root), root: root, dir: dir,
+	return &resolutionTree{Tree: nuxtimports.WorkingTree(root), boundary: gitstate.NewCheckoutBoundary(root), root: root, dir: dir,
 		reads: make(map[string]string), stats: make(map[string]resolutionInputStat), proof: proof}
 }
 
 // load runs both loaders over t.paths and digests every read they made.
 func (t *resolutionTree) load() *resolutionInputs {
-	current := &resolutionInputs{aliases: tsalias.LoadTree(t), nuxt: nuxtimports.LoadTree(t), reads: t.reads, stats: t.stats}
+	current := &resolutionInputs{boundary: t.boundary, aliases: tsalias.LoadTree(t), nuxt: nuxtimports.LoadTree(t), reads: t.reads, stats: t.stats}
 	h := newFingerprintHasher()
 	for _, rel := range slices.Sorted(maps.Keys(current.reads)) {
 		writeFingerprintString(h, rel)
@@ -341,10 +356,11 @@ func restoreResolutionInputs(root, digest string, recorded map[string]string) *r
 		return nil
 	}
 	defer dir.Close()
+	t := newResolutionTree(root, dir, nil)
 	var visits []string
 	for rel, want := range recorded {
-		if want == "" {
-			return nil // an unreadable input is never proven unchanged
+		if want == "" || t.boundary.NestedFile(rel) {
+			return nil // never replay an unreadable input or a different checkout's scope
 		}
 		if _, got := readResolutionInput(dir, root, rel, nil); got != want {
 			return nil
@@ -378,7 +394,6 @@ func restoreResolutionInputs(root, digest string, recorded map[string]string) *r
 		}
 		return 0
 	})
-	t := newResolutionTree(root, dir, nil)
 	t.paths = visits
 	current := t.load()
 	if current.digest != digest {
@@ -399,6 +414,15 @@ type resolutionCompletion struct {
 	catchupErr            error    // interrupted whole-pass or refused-write catch-up error
 	warm                  bool
 	frontier              []string // nil means a deferred full build
+	// The fields below are guarded by resolutionMu. A mutation that overtook
+	// this pending warmup holds its certificate until it finishes. claimed
+	// records that a shared resolve picked the warmup up and is running;
+	// resolved that it completed while the mutation held the certificate,
+	// abandoned that it failed.
+	overtaken bool
+	claimed   bool
+	resolved  bool
+	abandoned bool
 }
 
 type resolutionRetry struct {
@@ -604,22 +628,29 @@ func (idx *Indexer) refreshResolutionInputsFor(root string, scopeHasJSTS bool, p
 		return idx.deltaResolution, nil
 	}
 	idx.resolutionMu.Lock()
-	if pending := idx.warmResolution; pending != nil {
-		// A new mutation overtook deferred warmup. Its incomplete pass cannot
-		// certify this graph; recover exactly as after a restart.
+	pending := idx.warmResolution
+	if pending != nil && pending.abandoned {
+		// Warmup's shared resolve failed, so this mutation cannot wait for it
+		// to certify; recover exactly as after a restart.
 		idx.resolutionRetry = &resolutionRetry{inputs: pending.inputs}
 		idx.warmResolution = nil
+		pending = nil
 	}
 	idx.resolutionMu.Unlock()
 	prior := idx.appliedResolution.Load()
 	retry := idx.resolutionRetry
 	if retry != nil {
 		prior = retry.inputs
+	} else if pending != nil {
+		// A new mutation overtook deferred warmup. Its inputs stay the prior,
+		// so only a change to them widens this pass.
+		prior = pending.inputs
 	}
 	if prior.inert() {
 		prior = nil // nothing was read; compare against the stored digest
 	}
 	idx.resolutionInputsChanged = retry != nil && retry.files == nil
+	idx.resolutionAffected = nil
 	current := prior
 	if current == nil {
 		// A new indexer for a checkout another build already scanned. Recheck
@@ -632,8 +663,17 @@ func (idx *Indexer) refreshResolutionInputsFor(root string, scopeHasJSTS bool, p
 		if err != nil {
 			return nil, err
 		}
-		if prior != nil {
-			idx.resolutionInputsChanged = idx.resolutionInputsChanged || prior.aliases.Digest() != current.aliases.Digest() || !prior.nuxt.Equal(current.nuxt)
+		if prior != nil && prior.digest != current.digest {
+			changed := prior.changesTo(current)
+			if changed != nil {
+				idx.resolutionInputsChanged = true
+				// Warmup and interrupted passes may still owe bindings outside
+				// the changed scopes. The direct full index also lacks the
+				// incremental pass's reverse walk through re-exported values.
+				if pending == nil && retry == nil && len(points) > 0 && points[0] != "" {
+					idx.resolutionAffected = changed
+				}
+			}
 		}
 	}
 	if store := idx.resolutionStore(); store != nil && prior == nil {
@@ -648,7 +688,32 @@ func (idx *Indexer) refreshResolutionInputsFor(root string, scopeHasJSTS bool, p
 		}
 	}
 	cacheResolutionInputs(root, current)
-	idx.resolutionInputsUncertified = idx.resolutionInputsChanged || (retry != nil && !retry.scopedOnly && !retry.inputs.inert())
+	if pending != nil {
+		idx.resolutionMu.Lock()
+		switch {
+		case idx.warmResolution != pending:
+			pending = nil // warmup finished meanwhile
+		case idx.resolutionInputsChanged:
+			// This pass rebinds every JS/TS caller itself; warmup cannot
+			// certify the inputs it was started with.
+			idx.warmResolution = nil
+			pending = nil
+		default:
+			// Warmup's shared resolve certifies these inputs once this
+			// mutation has finished too.
+			pending.inputs = current
+			pending.overtaken = true
+		}
+		idx.resolutionMu.Unlock()
+	}
+	// A pending warmup leaves these inputs uncertified, unless a mutation
+	// that overtook it earlier has certified them itself.
+	uncertifiedWarmup := pending != nil && !pending.inputs.inert()
+	if applied := idx.appliedResolution.Load(); uncertifiedWarmup && applied != nil && applied.digest == current.digest {
+		uncertifiedWarmup = false
+	}
+	idx.resolutionInputsUncertified = idx.resolutionInputsChanged || (retry != nil && !retry.scopedOnly && !retry.inputs.inert()) ||
+		uncertifiedWarmup
 	if !current.inert() {
 		idx.warmInertResolution.Store(false)
 	}
@@ -707,7 +772,7 @@ func (idx *Indexer) certifiesAtRefFacts(batch *reparsePendingEnrichmentBatch) (*
 		work.inputs == nil || work.inputs.digest == "" || batch.resolutionWriteRefused() {
 		return nil, false
 	}
-	if idx.resolutionInputsChanged || idx.resolutionRetry != nil || idx.hasPendingResolutionRetry() {
+	if idx.resolutionInputsChanged || idx.resolutionRetry != nil || idx.hasPendingResolutionRetry() || idx.warmupPending() {
 		return nil, false
 	}
 	store, ok := idx.graph.(*store_sqlite.Store)
@@ -952,11 +1017,13 @@ func (idx *Indexer) finishResolutionPass(work resolutionCompletion) (passErr err
 	pendingRetry := idx.hasPendingResolutionRetry()
 	needsStamp := prior == nil || work.inputs == nil || prior.digest != work.inputs.digest || idx.resolutionRetry != nil || idx.resolutionInputsChanged || pendingRetry
 	idx.resolutionInputsChanged = false
+	idx.resolutionAffected = nil
 	idx.resolutionInputsUncertified = false
 	if !work.warm {
-		defer idx.activeResolution.Store(nil)
+		defer idx.unpinResolution()
 	}
 	if !needsStamp && !work.warm && passErr == nil {
+		idx.releaseOvertakenWarmup(work.success)
 		return nil
 	}
 	if !work.success {
@@ -995,6 +1062,14 @@ func (idx *Indexer) finishResolutionPass(work resolutionCompletion) (passErr err
 	}
 	if work.warm {
 		idx.resolutionMu.Lock()
+		if prev := idx.warmResolution; prev != nil && !prev.resolved && work.frontier != nil {
+			// The shared resolve still owes the warmup this pass overtook.
+			if prev.frontier == nil {
+				work.frontier = nil
+			} else {
+				work.frontier = appendUniqueSorted(work.frontier, prev.frontier...)
+			}
+		}
 		idx.warmResolution = &work
 		idx.resolutionMu.Unlock()
 		return nil
@@ -1002,11 +1077,61 @@ func (idx *Indexer) finishResolutionPass(work resolutionCompletion) (passErr err
 	if !work.success {
 		return passErr
 	}
+	if idx.releaseOvertakenWarmup(true) {
+		return passErr
+	}
 	if err := idx.stampResolution(work.inputs); err != nil {
 		idx.resolutionRetry = &resolutionRetry{inputs: work.inputs}
 		return err
 	}
 	return nil
+}
+
+// releaseOvertakenWarmup ends a mutation's hold on the pending warmup it
+// overtook. A mutation that left work to retry keeps the hold, so warmup
+// cannot certify past it. It reports whether the certificate stays with
+// warmup's shared resolve, so that the mutation must not certify.
+func (idx *Indexer) releaseOvertakenWarmup(succeeded bool) bool {
+	idx.resolutionMu.Lock()
+	defer idx.resolutionMu.Unlock()
+	warm := idx.warmResolution
+	if warm == nil || !warm.overtaken || !succeeded {
+		return false
+	}
+	warm.overtaken = false
+	if warm.resolved {
+		idx.warmResolution = nil
+		return false
+	}
+	// This mutation settled the retry warmup may have recorded.
+	warm.success = true
+	// A shared resolve that claimed warmup certifies once it finishes. One
+	// that failed certifies nothing: its retry does, or the next mutation,
+	// which rebinds every caller. With neither, no resolve is running for
+	// this warmup, so the mutation certifies; warmup stays pending for the
+	// resolve that still owes its frontier and certifies again after it.
+	return warm.claimed || warm.abandoned
+}
+
+// unpinResolution drops the inputs a finished mutation resolved against. A
+// warmup that is still pending keeps its own pinned: its shared resolve must
+// bind against the inputs it certifies, not against what the checkout holds
+// by then.
+func (idx *Indexer) unpinResolution() {
+	idx.resolutionMu.Lock()
+	defer idx.resolutionMu.Unlock()
+	var pinned *resolutionInputs
+	if warm := idx.warmResolution; warm != nil && !warm.inputs.inert() {
+		pinned = warm.inputs
+	}
+	idx.activeResolution.Store(pinned)
+}
+
+// warmupPending reports whether a deferred warmup has yet to certify.
+func (idx *Indexer) warmupPending() bool {
+	idx.resolutionMu.Lock()
+	defer idx.resolutionMu.Unlock()
+	return idx.warmResolution != nil
 }
 
 // stampResolution certifies inputs. The input record goes first: a crash
@@ -1032,12 +1157,30 @@ func (idx *Indexer) stampResolution(inputs *resolutionInputs) error {
 	return nil
 }
 
-func (idx *Indexer) inputsStaleForFile(rel string) bool {
-	return idx.resolutionRetry != nil && idx.resolutionRetry.files[rel] || idx.resolutionInputsChanged && closureJSTSPath(rel)
+// changesTo returns nil for a byte-only edit. Compare the nearest policies on
+// both sides so a new shadow or a removed scope exposing its parent counts,
+// but an unchanged child never inherits its parent's invalidation.
+func (in *resolutionInputs) changesTo(next *resolutionInputs) func(string) bool {
+	aliases := in.aliases.Changes(next.aliases)
+	nuxt := in.nuxt.Changes(next.nuxt)
+	if aliases == nil {
+		return nuxt
+	}
+	return func(rel string) bool {
+		return tsalias.ScopeAt(aliases, path.Dir(rel)) || nuxt != nil && nuxt(rel)
+	}
 }
 
-// Capture the passes before the warm resolver starts. A repository mutated in
-// the meantime cancels its old completion in refreshResolutionInputs.
+func (idx *Indexer) inputsStaleForFile(rel string) bool {
+	if idx.resolutionRetry != nil && idx.resolutionRetry.files[rel] {
+		return true
+	}
+	return idx.resolutionInputsChanged && closureJSTSPath(rel) && (idx.resolutionAffected == nil || idx.resolutionAffected(rel))
+}
+
+// Capture the passes before the warm resolver starts, and claim them: a
+// mutation that overtakes a claimed pass leaves the certificate to this
+// resolve. A pass published later is not covered by it and stays unclaimed.
 func (mi *MultiIndexer) warmResolutionPasses(scope map[string]struct{}) map[*Indexer]*resolutionCompletion {
 	mi.mu.RLock()
 	defer mi.mu.RUnlock()
@@ -1048,6 +1191,9 @@ func (mi *MultiIndexer) warmResolutionPasses(scope map[string]struct{}) map[*Ind
 		}
 		idx.resolutionMu.Lock()
 		work := idx.warmResolution
+		if work != nil {
+			work.claimed = true
+		}
 		idx.resolutionMu.Unlock()
 		if work != nil {
 			if pending == nil {
@@ -1064,12 +1210,18 @@ func finishWarmResolutions(pending map[*Indexer]*resolutionCompletion) error {
 		idx.resolutionMu.Lock()
 		var err error
 		if idx.warmResolution == work {
-			if work.success {
-				err = idx.stampResolution(work.inputs)
-			}
-			if err == nil {
-				idx.warmResolution = nil
-				idx.activeResolution.Store(nil)
+			if work.overtaken {
+				// The mutation that overtook warmup certifies once it finishes.
+				work.resolved = true
+				work.abandoned = false
+			} else {
+				if work.success {
+					err = idx.stampResolution(work.inputs)
+				}
+				if err == nil {
+					idx.warmResolution = nil
+					idx.activeResolution.Store(nil)
+				}
 			}
 		}
 		idx.resolutionMu.Unlock()
@@ -1078,6 +1230,22 @@ func finishWarmResolutions(pending map[*Indexer]*resolutionCompletion) error {
 		}
 	}
 	return nil
+}
+
+// abandonWarmResolutions marks the passes whose shared resolve failed, so a
+// mutation that overtakes one recovers by itself instead of waiting for a
+// retry. A later shared resolve that succeeds still certifies them. A pass
+// the resolve already completed is left alone: only its certificate is
+// outstanding, and the mutation holding it issues that.
+func abandonWarmResolutions(pending map[*Indexer]*resolutionCompletion) {
+	for idx, work := range pending {
+		idx.resolutionMu.Lock()
+		if idx.warmResolution == work && !work.resolved {
+			work.claimed = false
+			work.abandoned = true
+		}
+		idx.resolutionMu.Unlock()
+	}
 }
 
 // The direct full pass upserts raw extraction rows and resolves after every

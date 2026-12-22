@@ -32,6 +32,7 @@ import (
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
 	"github.com/zzet/gortex/internal/intern"
+	"github.com/zzet/gortex/internal/killpoint"
 	"github.com/zzet/gortex/internal/licenses"
 	"github.com/zzet/gortex/internal/modules"
 	"github.com/zzet/gortex/internal/parser"
@@ -48,6 +49,7 @@ import (
 	"github.com/zzet/gortex/internal/semantic"
 	gortexsql "github.com/zzet/gortex/internal/sql"
 	"github.com/zzet/gortex/internal/todos"
+	"github.com/zzet/gortex/internal/viewmetrics"
 )
 
 // IndexResult holds the outcome of an indexing operation.
@@ -90,6 +92,11 @@ type IndexResult struct {
 	// whole repo as changed because of one unparseable file. Empty on
 	// a clean pass and on full-index passes.
 	FailedFiles []string `json:"failed_files,omitempty"`
+	// ReparsedFiles are absolute paths successfully reparsed by this pass.
+	// Unlike StaleFileCount, this is per-file evidence, not discovery work.
+	ReparsedFiles []string `json:"-"`
+	// EvictedFiles are absolute paths whose deletion the pass applied.
+	EvictedFiles []string `json:"-"`
 	// QuarantinedFiles is the number of files held in the parser
 	// crash-isolation quarantine after this pass — files that
 	// SIGSEGV'd / hung / panicked the parser and were skipped with a
@@ -121,9 +128,14 @@ type IndexResult struct {
 	// meaning and is 0 here). Callers that gate global re-resolution on
 	// "did this repo change" must OR in FullRetrack alongside
 	// StaleFileCount / DeletedFileCount.
-	FullRetrack bool         `json:"full_retrack,omitempty"`
-	DurationMs  int64        `json:"duration_ms"`
-	Errors      []IndexError `json:"errors,omitempty"`
+	FullRetrack bool `json:"full_retrack,omitempty"`
+	// RearmedDeferredPasses names the deferred passes a restart found
+	// still owed for this repository (a durable work-outstanding record
+	// that survived a kill) and re-armed without a re-parse. A batch caller
+	// must count the repository as changed so those passes run.
+	RearmedDeferredPasses []string     `json:"rearmed_deferred_passes,omitempty"`
+	DurationMs            int64        `json:"duration_ms"`
+	Errors                []IndexError `json:"errors,omitempty"`
 	// RepoPrefix is the prefix the repo was actually registered under.
 	// It usually equals config.ResolvePrefix(entry), but a git worktree
 	// tracked as an independent instance gets a derived `<base>@<tag>`
@@ -217,6 +229,9 @@ type deferredPassAttempt struct {
 	indexer  *Indexer
 	registry *contracts.Registry
 	enrich   bool
+	// contractsDone: the contract pass already ran ahead of enrichment
+	// (finishContractCoreCensus); the tail only releases the attempt.
+	contractsDone bool
 }
 
 // Indexer walks a repository and populates the graph.
@@ -403,10 +418,15 @@ type Indexer struct {
 	// Job-local owned binding projections are supplied only by the contract
 	// convergence worker. Legacy/ordinary indexing keeps these hooks nil.
 	contractHandlerCandidates func([]string) (map[string][]*graph.Node, bool)
-	contractProviderValue     func(contracts.Contract, []*graph.Node) (map[string]any, bool)
-	contractProviderObserved  func(contracts.Contract, []*graph.Node, map[string]any)
-	contractBindingValue      func(*graph.Node, string) (contracts.Binding, bool)
-	contractBindingObserved   func(*graph.Node, string, contracts.Binding)
+	// contractRepoWorkspaces names each cohort repo's workspace slug in an
+	// analysis job, whose handler declaration rows carry none.
+	contractRepoWorkspaces   map[string]string
+	contractWorkspace        string
+	contractWorkspaceSet     bool
+	contractProviderValue    func(contracts.Contract, []*graph.Node) (map[string]any, bool)
+	contractProviderObserved func(contracts.Contract, []*graph.Node, map[string]any)
+	contractBindingValue     func(*graph.Node, string) (contracts.Binding, bool)
+	contractBindingObserved  func(*graph.Node, string, contracts.Binding)
 	// bindingWriteErr is a refused binding write in this incremental batch:
 	// a caller restub or a deleted file's eviction. Like a refused contract
 	// restatement it stops the batch; batchRefusal reads both.
@@ -483,6 +503,7 @@ type Indexer struct {
 	// handle is disqualified, because nothing would then bound what the drain
 	// writes.
 	passCorpusFilter func(*graph.Graph) error
+	passCloneFilter  *declaredCloneFilter
 
 	// The mutation lane owns retry state. Both local and master resolvers can
 	// read the immutable snapshot without looking it up again by checkout root.
@@ -497,6 +518,7 @@ type Indexer struct {
 	// the repository is known to consume no resolution inputs.
 	warmInertResolution         atomic.Bool
 	resolutionInputsChanged     bool
+	resolutionAffected          func(rel string) bool // nil for a conservative whole-policy retry
 	resolutionInputsUncertified bool
 	resolutionRetry             *resolutionRetry
 	warmResolution              *resolutionCompletion // guarded by resolutionMu
@@ -1475,6 +1497,10 @@ func (idx *Indexer) runDeferredEnrich() {
 // cancelled pass fails and keeps its pending marker like any other failure.
 func (idx *Indexer) runDeferredEnrichErr(ctx context.Context, startup bool) (err error) {
 	if idx.semanticMgr == nil || !idx.semanticMgr.Enabled() || !idx.semanticMgr.HasProviders() {
+		// Nothing can enrich this repository any more (providers were
+		// switched off since the record was written), so the owed pass is
+		// moot; keeping its bit would re-arm it on every start.
+		idx.clearDeferredPass(graph.DeferredPassEnrich)
 		return nil
 	}
 	// Gate the pass to repos that actually changed. The daemon warmup collects
@@ -1563,6 +1589,8 @@ func (idx *Indexer) runDeferredEnrichErr(ctx context.Context, startup bool) (err
 				cancel()
 			}
 		}
+		var langErrs []error
+		failed := make(map[string]struct{})
 		for _, language := range languages {
 			files := byLanguage[language]
 			var result *semantic.EnrichResult
@@ -1581,7 +1609,13 @@ func (idx *Indexer) runDeferredEnrichErr(ctx context.Context, startup bool) (err
 					zap.String("language", language),
 					zap.Int("files", len(files)),
 					zap.Error(err))
-				return fmt.Errorf("%s: %s enrichment of %d files: %w", idx.repoPrefix, language, len(files), err)
+				// The repo's other languages are independent batches: run
+				// them anyway, and keep only this language's files pending.
+				langErrs = append(langErrs, fmt.Errorf("%s: %s enrichment of %d files: %w", idx.repoPrefix, language, len(files), err))
+				for _, file := range files {
+					failed[file] = struct{}{}
+				}
+				continue
 			}
 			if result != nil {
 				idx.logger.Info("semantic enrichment result",
@@ -1594,13 +1628,33 @@ func (idx *Indexer) runDeferredEnrichErr(ctx context.Context, startup bool) (err
 					zap.Float64("coverage", result.CoveragePercent),
 				)
 				if result.Partial {
-					return fmt.Errorf("%s: %s enrichment of %d files stopped partial", idx.repoPrefix, language, len(files))
+					langErrs = append(langErrs, fmt.Errorf("%s: %s enrichment of %d files stopped partial", idx.repoPrefix, language, len(files)))
+					for _, file := range files {
+						failed[file] = struct{}{}
+					}
 				}
 			}
 		}
 		// A file frontier proves only that the affected language/file batches
 		// were refreshed. It must never publish the whole-repository completion
 		// marker: files and packages outside this exact frontier did not run.
+		if len(failed) > 0 {
+			// Some languages failed or stopped partial. Discharge the files
+			// whose batches completed and keep the failed ones pending, so a
+			// language that keeps failing does not hold back its siblings.
+			completed := make([]string, 0, len(pendingFiles))
+			for _, file := range pendingFiles {
+				if _, bad := failed[file]; !bad {
+					completed = append(completed, file)
+				}
+			}
+			semantic.AdmitApply(enrichCtx, func() {
+				if idx.clearPendingEnrichFiles(pendingGeneration, completed) {
+					idx.dischargePendingEnrichFrontier(completed)
+				}
+			})
+			return errors.Join(langErrs...)
+		}
 		semantic.AdmitApply(enrichCtx, func() {
 			if idx.clearPendingEnrich(pendingGeneration) {
 				// The whole dispatched frontier is discharged, not just the paths a
@@ -1685,6 +1739,9 @@ func (idx *Indexer) runDeferredEnrichErr(ctx context.Context, startup bool) (err
 			// pass takes the other branch and writes no marker, so the absent marker
 			// re-arms the pass on the next start. No-op on a dirty tree / empty sha.
 			idx.semanticMgr.RecordRepoEnrichmentComplete(idx.graph, idx.repoPrefix, sha, dirty)
+			// The durable record of an interrupted batch index owes this
+			// whole-repository pass too; it is complete, so the bit goes.
+			idx.clearDeferredPass(graph.DeferredPassEnrich)
 		})
 	}
 	if partialRepos[idx.repoPrefix] {
@@ -1747,6 +1804,15 @@ func (idx *Indexer) MaybeSeedPendingEnrich() bool {
 		// one-off, not outstanding work to resume.
 		return true
 	}
+	// A batch index that published and was then cut before its deferred
+	// enrichment ran recorded the pass durably. That record is independent of
+	// git state, so it re-arms a non-git or dirty repository too (#670).
+	if row, ok := idx.outstandingDeferredPasses(); ok && row.HasPass(graph.DeferredPassEnrich) {
+		idx.logger.Info("deferred enrichment re-armed: an interrupted batch index never ran it",
+			zap.String("repo", idx.repoPrefix))
+		idx.markPendingEnrichFull()
+		return true
+	}
 	// Cheap probe first: only the sha is needed to tell a repo whose marker is
 	// already current (the common warm-restart case) from one that must resume,
 	// so the slower git status shell-out is deferred to the resume path below.
@@ -1795,16 +1861,8 @@ func (idx *Indexer) MaybeSeedPendingEnrich() bool {
 // binding types are resolved in one batch from SQLite, with the provider's
 // compact string index as the in-memory-store fallback.
 func (idx *Indexer) runDeferredContracts() {
-	if idx.contractCoreInputs != nil || idx.contractCoreRuntime.Load() != nil {
-		if b := idx.coldManifestsForRegistry(idx.pendingContractReg); b != nil {
-			// Module graph artifacts and source-version receipts are core work,
-			// even when the contract attachment is built asynchronously. The
-			// dependency seed already ran before resolve; no legacy contract
-			// commit is needed to finish this captured manifest's census.
-			idx.extractExternalModulesForCensus(idx.pendingContractReg)
-			b.contractsReady = true
-			idx.finishColdManifests(b)
-		}
+	if idx.usesContractCore() {
+		idx.finishContractCoreCensus()
 		idx.pendingContractReg = nil
 		idx.deferredGoModDone = false
 		return
@@ -1821,6 +1879,51 @@ func (idx *Indexer) runDeferredContracts() {
 		b.contractsReady = true
 		idx.finishColdManifests(b)
 	}
+	idx.pendingContractReg = nil
+	idx.deferredGoModDone = false
+	idx.clearDeferredPass(graph.DeferredPassContracts)
+}
+
+// usesContractCore reports whether the asynchronous contract core, not the
+// legacy commit in runDeferredContracts, builds this repository's contract
+// attachment.
+func (idx *Indexer) usesContractCore() bool {
+	return idx.contractCoreInputs != nil || idx.contractCoreRuntime.Load() != nil
+}
+
+// finishContractCoreCensus is the whole deferred contract pass of a repository
+// whose attachment the asynchronous contract core builds (and resumes from its
+// own durable journal after a restart): the module census and the cold
+// manifests of the pending registry, then the contracts bit. It reads no
+// enrichment output, unlike the legacy commit, whose type resolution reads the
+// binding types enrichment writes. So the batch runs it right after the go.mod
+// contracts, ahead of the enrichment pool, and the bit is not held through
+// enrichment. It leaves pendingContractReg set: the deferred attempt keeps
+// ownership until its tail releases it. It reports whether it ran.
+func (idx *Indexer) finishContractCoreCensus() bool {
+	reg := idx.pendingContractReg
+	if reg == nil || !idx.usesContractCore() {
+		return false
+	}
+	if b := idx.coldManifestsForRegistry(reg); b != nil {
+		// Module graph artifacts and source-version receipts are core work,
+		// even when the contract attachment is built asynchronously. The
+		// dependency seed already ran before resolve; no legacy contract
+		// commit is needed to finish this captured manifest's census.
+		idx.extractExternalModulesForCensus(reg)
+		b.contractsReady = true
+		idx.finishColdManifests(b)
+	}
+	idx.clearDeferredPass(graph.DeferredPassContracts)
+	return true
+}
+
+// releaseFinishedContractAttempt ends a deferred attempt whose contract pass
+// already ran ahead of enrichment: it drops the pending registry and releases
+// the semantic state enrichment leased, as the tail does after a contract
+// pass.
+func (idx *Indexer) releaseFinishedContractAttempt() {
+	defer idx.releaseDeferredSemanticState()
 	idx.pendingContractReg = nil
 	idx.deferredGoModDone = false
 }
@@ -3098,7 +3201,7 @@ func (idx *Indexer) indexCtxRaw(ctx context.Context, root string) (result *Index
 	}
 	// The shadow drains in a later defer. Publish its successful provenance
 	// only after that drain, never against rows a canceled replacement retired.
-	var publishShadowBaseline func()
+	var publishShadowBaseline func() error
 	var shadowPublicationComplete, shadowReplacementStarted, shadowAttemptCounted bool
 	defer func() {
 		if shadowAttemptCounted && !shadowPublicationComplete {
@@ -3110,7 +3213,10 @@ func (idx *Indexer) indexCtxRaw(ctx context.Context, root string) (result *Index
 			}
 		}
 		if retErr == nil && shadowPublicationComplete && publishShadowBaseline != nil {
-			publishShadowBaseline()
+			if err := publishShadowBaseline(); err != nil {
+				retErr = err
+				return
+			}
 			graph.MaybeEnsurePlannerStatsFresh(graph.WithPlannerStatsLoadBoundary(ctx), idx.graph)
 		}
 	}()
@@ -3351,6 +3457,7 @@ func (idx *Indexer) indexCtxRaw(ctx context.Context, root string) (result *Index
 			idx.resolutionRetry = nil
 		}
 		idx.resolutionInputsChanged = false
+		idx.resolutionAffected = nil
 		idx.resolutionInputsUncertified = false
 		if err := idx.invalidateResolutionDigest(); err != nil {
 			return nil, err
@@ -3649,6 +3756,33 @@ func (idx *Indexer) indexCtxRaw(ctx context.Context, root string) (result *Index
 	restoreGCTuning := applyIndexGCTuning(idx.logger)
 	defer restoreGCTuning()
 
+	// Record the replacement before its first destructive write, ahead of the
+	// branch split so the shadow, direct and streaming branches are all
+	// covered: the shadow marks symbol FTS pending and later evicts, the
+	// direct and streaming branches write batches straight into the store.
+	// A kill from here until the publish leaves the record for the restart.
+	markerTarget := idx.graph
+	retrackPredated := idx.retrackRecordHeld(markerTarget)
+	if err := idx.beginRepoReplacement(ctx, markerTarget); err != nil {
+		return nil, err
+	}
+	if !shadowTaken {
+		endRepoReplace := idx.repositoryReindex.begin(idx.RepoPrefix())
+		defer endRepoReplace()
+	}
+	// The shadow branch changes nothing on disk until its eviction, which
+	// runs only after the parse succeeded. A shadow pass that stops before
+	// then (cancelled, refused admission, failed parse) leaves the old rows
+	// complete, so the record this call wrote is withdrawn. A record that
+	// predated the call stays: an earlier eviction may have emptied the
+	// repository. Registered before the shadow drain, so it runs after it.
+	shadowEvictionBegun := false
+	defer func() {
+		if shadowTaken && retErr != nil && !shadowEvictionBegun && !retrackPredated {
+			idx.abandonRepoReplacement(markerTarget)
+		}
+	}()
+
 	if shadowTaken {
 		// Keep the persisted repository queryable while the replacement graph is
 		// parsed in memory. Warm-restart rows are evicted only after parsing has
@@ -3779,6 +3913,7 @@ func (idx *Indexer) indexCtxRaw(ctx context.Context, root string) (result *Index
 			// evicted or partly re-added (structural_replace_gate.go).
 			endReplace := idx.repositoryReindex.begin(idx.RepoPrefix())
 			defer endReplace()
+			shadowEvictionBegun = true
 			if idx.repositoryMutationOwner != nil {
 				restubGoModuleRepoIncoming(diskTarget, idx.RepoPrefix())
 			}
@@ -3854,7 +3989,6 @@ func (idx *Indexer) indexCtxRaw(ctx context.Context, root string) (result *Index
 			// SQLite consumes it. Each destructive batch is locally key-ordered
 			// and released before the next batch.
 			const (
-				persistChunkRows     = 8192
 				persistChunkBytes    = 16 << 20
 				persistFTSChunkRows  = 2048
 				persistFTSChunkBytes = 4 << 20
@@ -3899,6 +4033,7 @@ func (idx *Indexer) indexCtxRaw(ctx context.Context, root string) (result *Index
 					break
 				}
 				sampleDrainWAL()
+				killpoint.Reached("node_loop")
 				if retErr != nil && drainChecksCancellation(ctx) && ctx.Err() != nil {
 					break
 				}
@@ -3968,6 +4103,7 @@ func (idx *Indexer) indexCtxRaw(ctx context.Context, root string) (result *Index
 					break
 				}
 				sampleDrainWAL()
+				killpoint.Reached("edge_loop")
 				edgeRows := len(edges)
 				drainPressure.afterEdgeBatch(edgeRows)
 			}
@@ -4058,6 +4194,9 @@ func (idx *Indexer) indexCtxRaw(ctx context.Context, root string) (result *Index
 				); serr != nil {
 					retErr = fmt.Errorf("indexer: persist compact shadow sidecars: %w", serr)
 				}
+			}
+			if retErr == nil {
+				killpoint.Reached("fts")
 			}
 			if hasFTS {
 				if retErr == nil && ftsReady {
@@ -5223,7 +5362,7 @@ func (idx *Indexer) indexCtxRaw(ctx context.Context, root string) (result *Index
 				)
 			}
 			reporter.Report("clone detection pass", 0, 0)
-			cs, cloneBaseline := detectClonesAndEmitEdgesWithBaselineCtx(ctx, idx.graph, idx.repoPrefix, idx.cloneThreshold())
+			cs, cloneBaseline := detectClonesAndEmitEdgesWithBaselineCtx(ctx, idx.graph, idx.repoPrefix, idx.cloneThreshold(), idx.passCloneFilter)
 			if cs.Items > 0 {
 				idx.logger.Info("clone edges emitted",
 					zap.Int("items", cs.Items),
@@ -5302,7 +5441,7 @@ func (idx *Indexer) indexCtxRaw(ctx context.Context, root string) (result *Index
 	// Persist the Merkle baseline so the next incremental pass diffs
 	// against content hashes rather than re-indexing the whole repo.
 	nodes, edges := idx.repoNodeEdgeCount()
-	publishBaseline := func() {
+	publishBaseline := func() error {
 		workspaceFP := ""
 		if merkleBaseline != nil {
 			paths := make([]string, len(files))
@@ -5311,12 +5450,13 @@ func (idx *Indexer) indexCtxRaw(ctx context.Context, root string) (result *Index
 			}
 			workspaceFP = idx.saveMerkleBaselineWithKnownFiles(absRoot, paths, merkleBaseline.take())
 		}
-		idx.persistRepoIndexState(diskTarget, absRoot, workspaceFP, nodes, edges)
+		return idx.publishFullIndexState(ctx, diskTarget, absRoot, workspaceFP, nodes, edges,
+			idx.deferredPassesForPublish(fileCount > 0))
 	}
 	if diskTarget != nil {
 		publishShadowBaseline = publishBaseline
-	} else {
-		publishBaseline()
+	} else if err := publishBaseline(); err != nil {
+		return nil, err
 	}
 	idx.indexGen.Add(1) // invalidate the trigram search cache
 	// The persisted counters are what the planner-statistics freshness check
@@ -5646,6 +5786,16 @@ func (idx *Indexer) indexFile(
 	// EvictFile removes the nodes (and their clone_sig) from the graph,
 	// so it must be captured before evictExisting runs.
 	priorNodes, legacyIDs, legacyPath := idx.filePriorWithLegacy(graphPath, idx.graph.GetFileNodes(graphPath))
+	// The replace window below also covers the files the prior rows' outgoing
+	// edges point at. Read them here, with the prior rows, so the window does
+	// not stay open across a store read.
+	priorIDs := append(make([]string, 0, len(priorNodes)+len(legacyIDs)), legacyIDs...)
+	for _, node := range priorNodes {
+		if node != nil && node.ID != "" {
+			priorIDs = append(priorIDs, node.ID)
+		}
+	}
+	priorEndpointFiles := outgoingEndpointFilesOfIDs(idx.graph, viewmetrics.ReplaceWindowSiteIndexFile, priorIDs)
 	var legacyCarried []*graph.Edge
 	var bindingCallers []string
 	var oldFuncIDs []string
@@ -5659,9 +5809,18 @@ func (idx *Indexer) indexFile(
 	// (structural_replace_gate.go); every exit ends it.
 	endReplace := func() {}
 	defer func() { endReplace() }()
+	endFileReplace := func() {}
+	defer func() { endFileReplace() }()
 	prepareEviction := func(result *parser.ExtractionResult) error {
 		endReplace()
-		endReplace = idx.structuralReplace.begin()
+		replaced := []string{graphPath}
+		if legacyPath != "" {
+			replaced = append(replaced, legacyPath)
+		}
+		replaced = append(replaced, priorEndpointFiles...)
+		endReplace = idx.structuralReplace.begin(replaced...)
+		endFileReplace()
+		endFileReplace = idx.structuralReplace.beginFiles([]string{graphPath, legacyPath})
 		idx.invalidateGoModuleSourceStamp(relPath)
 		var npmConsumers, batchRenamed []string
 		var err error
@@ -5812,6 +5971,7 @@ func (idx *Indexer) indexFile(
 			evictExisting(nil)
 			idx.graph.AddBatch([]*graph.Node{n}, nil)
 			endReplace()
+			endFileReplace()
 			flushRenamedRequireCallers()
 			if !idx.recordFileReadVersion(mtimeKey, absPath, readVersion) {
 				return idx.fileIndexFailureError(absPath)
@@ -5845,6 +6005,7 @@ func (idx *Indexer) indexFile(
 			evictExisting(nil)
 			idx.graph.AddBatch([]*graph.Node{n}, nil)
 			endReplace()
+			endFileReplace()
 			flushRenamedRequireCallers()
 			if !idx.recordFileReadVersion(mtimeKey, absPath, readVersion) {
 				return idx.fileIndexFailureError(absPath)
@@ -6016,7 +6177,8 @@ func (idx *Indexer) indexFile(
 	freshVis := csharpVisibilityStampForNodes(result.Nodes)
 	changedImports := visCaptured && closureJSTSPath(relPath) &&
 		importSurfaceChanged(storedDerivedFingerprints(priorNodes), storedDerivedFingerprints(result.Nodes))
-	if idx.inputsStaleForFile(relPath) || visCaptured && priorVis != freshVis || changedImports {
+	resolutionStale := idx.inputsStaleForFile(relPath)
+	if resolutionStale || visCaptured && priorVis != freshVis || changedImports {
 		reuseIdx, priorUnresolved, priorDeclarations = nil, nil, nil
 	}
 	if len(legacyIDs) > 0 {
@@ -6043,8 +6205,9 @@ func (idx *Indexer) indexFile(
 	idx.graph.AddBatch(result.Nodes, append(result.Edges, legacyCarried...))
 	endReplace()
 	idx.persistFileMeta(relPath, src, result)
+	endFileReplace()
 	idx.persistConstValues(result)
-	if delta := jsModuleExportDelta(graphPath, priorNodes, result.Nodes, result.Edges); !delta.empty() {
+	if delta := jsModuleExportDelta(graphPath, priorNodes, result.Nodes, result.Edges, resolutionStale); !delta.empty() {
 		bindingCallers = append(bindingCallers, idx.parkModuleDependents([]jsModuleDelta{delta}, markerBatch.priorJSForwardersOf(), markerBatch)...)
 	}
 	idx.rebindParkedCalls(bindingCallers, markerBatch)
@@ -8040,7 +8203,10 @@ func (idx *Indexer) incrementalReindexPathsMode(
 					// A build that proves its reads records the absence: the
 					// path's rows leave the payload on it.
 					idx.contentProof.recordRead(absPath, nil, statErr)
-					if discovery.requested && mode.forceExplicitFiles && idx.incrementalPathOwned(absPath) {
+					// An explicitly missing file may own graph rows without an mtime
+					// (e.g. a document with no source parser). Only probe that path;
+					// directory discovery must not consume watcher deletions.
+					if discovery.requested && mode.detectDeletions && !idx.IsTracked(idx.relKey(absPath)) && idx.incrementalPathOwned(absPath) {
 						forcedDeletedFiles = append(forcedDeletedFiles, idx.relKey(absPath))
 					} else if !discovery.requested && !relPathInScope(idx.relKey(absPath), scopeRels) && idx.incrementalPathOwned(absPath) {
 						// The old rows still exist. Only an owning deletion request can certify them gone.
@@ -8077,7 +8243,7 @@ func (idx *Indexer) incrementalReindexPathsMode(
 					// consistently with fileMtimes for non-ASCII names.
 					relPath := idx.relKey(path)
 					diskFiles[relPath] = true
-					if !merkleMode && (idx.IsStale(relPath) || extractorLangStale(extractorStaleLangs, relPath)) {
+					if !merkleMode && (idx.IsStale(relPath) || idx.extractorLangStale(extractorStaleLangs, relPath)) {
 						staleFiles = append(staleFiles, path)
 					}
 					return nil
@@ -8099,7 +8265,7 @@ func (idx *Indexer) incrementalReindexPathsMode(
 			relPath := idx.relKey(absPath)
 			diskFiles[relPath] = true
 			if mode.forceExplicitFiles ||
-				(!merkleMode && (idx.IsStale(relPath) || extractorLangStale(extractorStaleLangs, relPath))) {
+				(!merkleMode && (idx.IsStale(relPath) || idx.extractorLangStale(extractorStaleLangs, relPath))) {
 				staleFiles = append(staleFiles, absPath)
 			}
 		}
@@ -8171,8 +8337,8 @@ func (idx *Indexer) incrementalReindexPathsMode(
 		// Deletion detection is deliberately opt-in. General scoped
 		// reconciles need it, while directory-create discovery must never
 		// consume a concurrent delete before the watcher can notify clients.
-		// Forced exact watcher paths additionally consult graph/file-meta
-		// ownership so a missing in-memory mtime cannot hide a real deletion.
+		// Explicitly missing paths also consult graph/file-meta ownership
+		// so a missing in-memory mtime cannot hide a real deletion.
 		candidateSet := make(map[string]struct{}, len(forcedDeletedFiles)+4)
 		for _, relPath := range forcedDeletedFiles {
 			candidateSet[relPath] = struct{}{}
@@ -8297,7 +8463,7 @@ func (idx *Indexer) incrementalReindexPathsMode(
 			forced[path] = struct{}{}
 		}
 		for _, path := range sourceStaleFiles {
-			if extractorLangStale(extractorRestateLangs, path) {
+			if idx.extractorLangStale(extractorRestateLangs, path) {
 				forced[filepath.Clean(path)] = struct{}{}
 			}
 		}
@@ -8396,6 +8562,15 @@ func (idx *Indexer) incrementalReindexPathsMode(
 		// reaching the scoped path). The scope is all we know about.
 		fileCount = len(diskFiles)
 	}
+	// Deletion errors leave via batchRefusal above; only the applied
+	// eviction set becomes evidence for downstream freshness repair.
+	var evictedFiles []string
+	if len(deletedFiles) > 0 {
+		evictedFiles = make([]string, len(deletedFiles))
+		for i, rel := range deletedFiles {
+			evictedFiles[i] = filepath.Join(absRoot, filepath.FromSlash(rel))
+		}
+	}
 	result := &IndexResult{
 		NodeCount:           nodes,
 		EdgeCount:           edges,
@@ -8403,6 +8578,8 @@ func (idx *Indexer) incrementalReindexPathsMode(
 		StaleFileCount:      len(staleFiles),
 		DeletedFileCount:    len(deletedFiles),
 		FailedFiles:         failedFiles,
+		ReparsedFiles:       reparsedFiles,
+		EvictedFiles:        evictedFiles,
 		DurationMs:          time.Since(start).Milliseconds(),
 		DerivedInvalidation: invalidation,
 		CountsCached:        countsCached,
@@ -8426,7 +8603,7 @@ func (idx *Indexer) incrementalReindexPathsMode(
 	// restage. Keep the language-wide fence for either, or for an unsafe ledger.
 	result.failuresRetryable = len(discoveryFailed) == 0 && idx.failedFilesSafelyRetryable(failedFiles)
 	if len(extractorStaleLangs) > 0 && result.mutationErr == nil && result.failuresRetryable {
-		idx.reconcileRepoIndexState(context.Background(), absRoot)
+		idx.reconcileRepoIndexState(context.Background(), absRoot, true)
 	}
 	// A restated language re-derives every stale file it holds, so its stamp
 	// must not wait on the repository-wide one above: a discovery failure
@@ -8436,7 +8613,7 @@ func (idx *Indexer) incrementalReindexPathsMode(
 	if len(extractorRestateLangs) > 0 && result.mutationErr == nil && len(versionChangedFiles) == 0 {
 		for lang := range extractorRestateLangs {
 			only := map[string]struct{}{lang: {}}
-			if !slices.ContainsFunc(failedFiles, func(path string) bool { return extractorLangStale(only, path) }) {
+			if !slices.ContainsFunc(failedFiles, func(path string) bool { return idx.extractorLangStale(only, path) }) {
 				idx.persistExtractorVersion(lang)
 			}
 		}
@@ -8741,13 +8918,63 @@ func (idx *Indexer) upgradeContractBareTypeRefs(reg *contracts.Registry) {
 				same = append(same, node.ID)
 				continue
 			}
-			others = append(others, node.ID)
+			if idx.contractTypeInWorkspace(node) {
+				others = append(others, node.ID)
+			}
 		}
 		if len(same) > 0 {
 			return same
 		}
 		return others
 	})
+}
+
+// contractTypeInWorkspace reports whether a type defined in another repo
+// may stand for this indexer's contracts: a configured workspace or the
+// shared default. Session and graph workspace slugs stay unchanged.
+func (idx *Indexer) contractTypeInWorkspace(node *graph.Node) bool {
+	if node.RepoPrefix == idx.repoPrefix {
+		return true
+	}
+	if idx.contractWorkspaceSet {
+		if idx.repositoryMutationOwner != nil {
+			ws, known := idx.repositoryMutationOwner.contractWorkspaceOf(node.RepoPrefix)
+			return known && ws == idx.contractWorkspace
+		}
+		ws, known := idx.contractRepoWorkspaces[node.RepoPrefix]
+		return known && ws == idx.contractWorkspace
+	}
+	want := idx.workspaceID
+	if want == "" {
+		want = idx.repoPrefix
+	}
+	if node.WorkspaceID == "" {
+		if ws := idx.contractRepoWorkspaces[node.RepoPrefix]; ws != "" {
+			return ws == want
+		}
+	}
+	return contractNodeWorkspace(node) == want
+}
+
+// contractHandlerCandidatesInWorkspace keeps the handler candidates of the
+// contract's own repo and of the rest of its workspace, so a namesake in
+// another workspace neither shadows nor makes ambiguous a route's handler.
+func (idx *Indexer) contractHandlerCandidatesInWorkspace(nodes []*graph.Node, repoHint string) []*graph.Node {
+	kept := nodes[:0:0]
+	for _, n := range nodes {
+		if n == nil || n.RepoPrefix == repoHint || (repoHint != "" && strings.HasPrefix(n.ID, repoHint+"/")) || idx.contractTypeInWorkspace(n) {
+			kept = append(kept, n)
+		}
+	}
+	return kept
+}
+
+// contractNodeWorkspace is a node's effective workspace slug.
+func contractNodeWorkspace(node *graph.Node) string {
+	if node.WorkspaceID != "" {
+		return node.WorkspaceID
+	}
+	return node.RepoPrefix
 }
 
 // commitContracts writes contract nodes + provides/consumes edges for
@@ -9371,6 +9598,7 @@ func (idx *Indexer) resolveInnermostHandlerFromCandidates(
 		if byName == nil {
 			classes = idx.graph.FindNodesByName(short)
 		}
+		classes = idx.contractHandlerCandidatesInWorkspace(classes, repoHint)
 		count := 0
 		for _, n := range classes {
 			if n != nil && n.Kind == graph.KindType {
@@ -9409,6 +9637,7 @@ func (idx *Indexer) resolveInnermostHandlerFromCandidates(
 		if byName == nil {
 			nodes = idx.graph.FindNodesByName(name)
 		}
+		nodes = idx.contractHandlerCandidatesInWorkspace(nodes, repoHint)
 		if owner != nil {
 			var owned []*graph.Node
 			for _, n := range nodes {
@@ -10166,7 +10395,7 @@ func (idx *Indexer) upgradeBareTypeNames(keys []contractTypeNameKey) map[contrac
 				fallback = node
 				break
 			}
-			if fallback == nil {
+			if fallback == nil && idx.contractTypeInWorkspace(node) {
 				fallback = node
 			}
 		}

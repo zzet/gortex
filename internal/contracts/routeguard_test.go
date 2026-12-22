@@ -79,7 +79,7 @@ func TestIsLikelyHTTPRouteLiteral(t *testing.T) {
 func TestStaticAssetVsGuard(t *testing.T) {
 	// The guard alone treats /static/app.js as a plausible route.
 	if !IsLikelyHTTPRouteLiteral("/static/app.js", "fetch") {
-		t.Fatalf("guard unexpectedly rejected /static/app.js; the consumer "+
+		t.Fatalf("guard unexpectedly rejected /static/app.js; the consumer " +
 			"static-asset reject would be redundant")
 	}
 }
@@ -94,7 +94,7 @@ func TestIsStaticAssetPath(t *testing.T) {
 		{"/public/index.html", true},
 		{"/api/x", false},
 		{"/v1/users", false},
-		{"/staticfoo/x", false}, // first-segment exact match, not prefix
+		{"/staticfoo/x", false},  // first-segment exact match, not prefix
 		{"static/app.js", false}, // not rooted
 		{"", false},
 		{"/", false},

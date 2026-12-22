@@ -1,3 +1,5 @@
+//go:build !gortex_mcp_sharded || gortex_mcp_shard1
+
 package mcp
 
 import (
@@ -178,19 +180,6 @@ func TestScopeRegistry_RoundTrip(t *testing.T) {
 }
 
 // --- helpers ---------------------------------------------------------
-
-func errResultBody(res *mcp.CallToolResult) string {
-	if res == nil {
-		return ""
-	}
-	var b strings.Builder
-	for _, c := range res.Content {
-		if tc, ok := c.(mcp.TextContent); ok {
-			b.WriteString(tc.Text)
-		}
-	}
-	return b.String()
-}
 
 func errToString(res *mcp.CallToolResult) string {
 	if res == nil {

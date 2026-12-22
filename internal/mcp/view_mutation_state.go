@@ -74,21 +74,32 @@ func guardCheckoutMutationPath(ctx context.Context, path string) error {
 	if state == nil {
 		return nil
 	}
-	if state.mutation == nil || !filepath.IsAbs(state.root) || !filepath.IsAbs(path) {
+	if state.mutation == nil {
+		return fmt.Errorf("checkout mutation requires an absolute path in its selected working copy")
+	}
+	return guardCheckoutMutationRootPath(state.root, path)
+}
+
+func guardCheckoutMutationRootPath(root, path string) error {
+	if !filepath.IsAbs(root) || !filepath.IsAbs(path) {
+		return fmt.Errorf("checkout mutation requires an absolute path in its selected working copy")
+	}
+	root = resolveNearestExistingAncestor(root)
+	if !filepath.IsAbs(root) {
 		return fmt.Errorf("checkout mutation requires an absolute path in its selected working copy")
 	}
 	// AtomicWriteFile replaces the named directory entry, not a symlink's
 	// target. A link in the primary pointing into this worktree must therefore
 	// fail even though the bytes read through it belong to the selected root.
 	entry := filepath.Join(resolveNearestExistingAncestor(filepath.Dir(path)), filepath.Base(path))
-	if err := guardCheckoutMutationResolvedPath(state.root, entry, path); err != nil {
+	if err := guardCheckoutMutationResolvedPath(root, entry, path); err != nil {
 		return err
 	}
 	resolved := resolveNearestExistingAncestor(path)
 	if resolved == entry {
 		return nil
 	}
-	return guardCheckoutMutationResolvedPath(state.root, resolved, path)
+	return guardCheckoutMutationResolvedPath(root, resolved, path)
 }
 
 func guardCheckoutMutationResolvedPath(root, resolved, path string) error {
@@ -197,7 +208,7 @@ func (s *Server) refreshCheckoutMutation(ctx context.Context, path string, state
 			outcome.Err = fmt.Errorf("%w: checkout file changed after disk commit before publication admission", indexer.ErrCheckoutRefreshSuperseded)
 			return outcome
 		}
-		receipt := s.trackCheckoutRefreshTicket(ticket)
+		receipt := s.trackSessionCheckoutRefreshTicket(ticket, SessionIDFromContext(ctx))
 		receipt.pinView(pin)
 		s.beginMutationPhases(record, interimKey, receipt, ticket)
 		return receipt.outcome(true)

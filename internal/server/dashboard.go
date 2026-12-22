@@ -20,6 +20,7 @@ import (
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/graphview"
 	"github.com/zzet/gortex/internal/indexer"
+	gortexmcp "github.com/zzet/gortex/internal/mcp"
 	"github.com/zzet/gortex/internal/server/hub"
 )
 
@@ -176,10 +177,6 @@ func splitOwner(prefix string) (owner, name string) {
 	return "", prefix
 }
 
-func reposFromGraph(g graph.Store) []repoEntry {
-	return repoEntries(g.RepoStats())
-}
-
 func repoEntries(stats map[string]graph.GraphStats) []repoEntry {
 	out := make([]repoEntry, 0, len(stats))
 	for prefix, s := range stats {
@@ -234,8 +231,8 @@ func (h *Handler) handleRepos(w http.ResponseWriter, r *http.Request) {
 // its overlay session to its MCP session ID, so subsequent tools/call
 // frames from the same MCP session automatically see the overlay (the
 // MCP tool middleware reads OverlayCohortIDFromContext, which resolves
-// to the real session id unless a caller explicitly overrides it via
-// X-Gortex-Overlay-Session). Idempotent: registering twice with the
+// to the real session id unless the caller names a cohort within its
+// own session via X-Gortex-Overlay-Session). Idempotent: registering twice with the
 // same (id, workspace) tuple is a no-op; mismatched workspaces return
 // 409.
 //
@@ -254,6 +251,10 @@ func (h *Handler) handleOverlayRegister(w http.ResponseWriter, r *http.Request) 
 			http.Error(w, "invalid JSON body: "+err.Error(), http.StatusBadRequest)
 			return
 		}
+	}
+	if err := gortexmcp.ValidateOverlaySessionID(body.SessionID); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
 	}
 	id := body.SessionID
 	if id == "" {
@@ -274,6 +275,25 @@ func (h *Handler) handleOverlayRegister(w http.ResponseWriter, r *http.Request) 
 	})
 }
 
+// overlayPathSessionID returns the {id} path value of a
+// /v1/overlay/sessions route, or writes 400 when it is empty or
+// contains "/". ServeMux decodes an escaped slash (%2F) inside one
+// segment, so without the check `<sid>%2F<cohort>` would address a
+// cohort directly; these routes are bound to a session id and take no
+// cohort (cohorts are reached through X-Gortex-Overlay-Session).
+func overlayPathSessionID(w http.ResponseWriter, r *http.Request) (string, bool) {
+	id := r.PathValue("id")
+	if id == "" {
+		http.Error(w, "session id required", http.StatusBadRequest)
+		return "", false
+	}
+	if err := gortexmcp.ValidateOverlaySessionID(id); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return "", false
+	}
+	return id, true
+}
+
 // handleOverlayPush handles PUT /v1/overlay/sessions/{id}/files.
 // Body: OverlayFile JSON. Path is required; Content or Deleted=true.
 func (h *Handler) handleOverlayPush(w http.ResponseWriter, r *http.Request) {
@@ -281,9 +301,8 @@ func (h *Handler) handleOverlayPush(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "overlay support not enabled on this server", http.StatusServiceUnavailable)
 		return
 	}
-	id := r.PathValue("id")
-	if id == "" {
-		http.Error(w, "session id required", http.StatusBadRequest)
+	id, ok := overlayPathSessionID(w, r)
+	if !ok {
 		return
 	}
 	var overlay daemon.OverlayFile
@@ -312,9 +331,8 @@ func (h *Handler) handleOverlayDelete(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "overlay support not enabled on this server", http.StatusServiceUnavailable)
 		return
 	}
-	id := r.PathValue("id")
-	if id == "" {
-		http.Error(w, "session id required", http.StatusBadRequest)
+	id, ok := overlayPathSessionID(w, r)
+	if !ok {
 		return
 	}
 	var body struct {
@@ -346,9 +364,8 @@ func (h *Handler) handleOverlayDrop(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "overlay support not enabled on this server", http.StatusServiceUnavailable)
 		return
 	}
-	id := r.PathValue("id")
-	if id == "" {
-		http.Error(w, "session id required", http.StatusBadRequest)
+	id, ok := overlayPathSessionID(w, r)
+	if !ok {
 		return
 	}
 	h.overlays.Drop(id)
@@ -362,9 +379,8 @@ func (h *Handler) handleOverlayList(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "overlay support not enabled on this server", http.StatusServiceUnavailable)
 		return
 	}
-	id := r.PathValue("id")
-	if id == "" {
-		http.Error(w, "session id required", http.StatusBadRequest)
+	id, ok := overlayPathSessionID(w, r)
+	if !ok {
 		return
 	}
 	files, err := h.overlays.Files(id)
@@ -520,7 +536,11 @@ func categorizeProcess(entry string) string {
 }
 
 func (h *Handler) handleProcesses(w http.ResponseWriter, r *http.Request) {
-	raw, err := h.CallToolStrict(h.requestToolContext(r), "analyze", map[string]any{"kind": "processes"})
+	ctx, ok := h.requestToolContext(w, r)
+	if !ok {
+		return
+	}
+	raw, err := h.CallToolStrict(ctx, "analyze", map[string]any{"kind": "processes"})
 	if err != nil {
 		WriteJSONError(w, http.StatusInternalServerError, err.Error())
 		return
@@ -663,7 +683,11 @@ type contractLocation struct {
 }
 
 func (h *Handler) handleContracts(w http.ResponseWriter, r *http.Request) {
-	raw, err := h.CallToolStrict(h.requestToolContext(r), "analyze", map[string]any{"kind": "contracts", "action": "list"})
+	ctx, ok := h.requestToolContext(w, r)
+	if !ok {
+		return
+	}
+	raw, err := h.CallToolStrict(ctx, "analyze", map[string]any{"kind": "contracts", "action": "list"})
 	if err != nil {
 		WriteJSONError(w, http.StatusInternalServerError, err.Error())
 		return
@@ -778,7 +802,11 @@ func (h *Handler) handleContracts(w http.ResponseWriter, r *http.Request) {
 // counts and render a per-contract diff panel.
 
 func (h *Handler) handleContractsValidate(w http.ResponseWriter, r *http.Request) {
-	raw, err := h.CallToolStrict(h.requestToolContext(r), "analyze", map[string]any{"kind": "contracts", "action": "validate"})
+	ctx, ok := h.requestToolContext(w, r)
+	if !ok {
+		return
+	}
+	raw, err := h.CallToolStrict(ctx, "analyze", map[string]any{"kind": "contracts", "action": "validate"})
 	if err != nil {
 		WriteJSONError(w, http.StatusInternalServerError, err.Error())
 		return
@@ -1170,7 +1198,11 @@ type communityEntry struct {
 }
 
 func (h *Handler) handleCommunities(w http.ResponseWriter, r *http.Request) {
-	raw, err := h.CallToolStrict(h.requestToolContext(r), "analyze", map[string]any{"kind": "communities"})
+	ctx, ok := h.requestToolContext(w, r)
+	if !ok {
+		return
+	}
+	raw, err := h.CallToolStrict(ctx, "analyze", map[string]any{"kind": "communities"})
 	if err != nil {
 		WriteJSONError(w, http.StatusInternalServerError, err.Error())
 		return
@@ -1311,7 +1343,10 @@ type caveatEntry struct {
 }
 
 func (h *Handler) handleCaveats(w http.ResponseWriter, r *http.Request) {
-	ctx := h.requestToolContext(r)
+	ctx, ok := h.requestToolContext(w, r)
+	if !ok {
+		return
+	}
 	out := make([]caveatEntry, 0, 32)
 
 	// check_guards is intentionally NOT called here — the MCP tool
@@ -1574,6 +1609,10 @@ type dashboardSnapshot struct {
 		Repos      int    `json:"repos"`
 		Caveats    int    `json:"caveats"`
 		Version    string `json:"version"`
+		// SnapshotAgeMS is the age of the older of the cached stats and repo
+		// snapshots this response was built from; 0 when both were collected
+		// for this request.
+		SnapshotAgeMS int64 `json:"snapshot_age_ms"`
 	} `json:"stats"`
 	Kinds     []kvEntry                  `json:"kinds"`
 	Languages []kvEntry                  `json:"languages"`
@@ -1601,20 +1640,41 @@ func mapToOrderedKV(m map[string]int) []kvEntry {
 }
 
 func (h *Handler) handleDashboard(w http.ResponseWriter, r *http.Request) {
+	// Refuse a cohort the request cannot own before doing any work.
+	toolCtx, ok := h.requestToolContext(w, r)
+	if !ok {
+		return
+	}
 	// The hero numbers come straight off the store; the caveats and
 	// processes sections come from tools, which resolve their own view
-	// through the seam. Pin the base corpus for the direct half so the
-	// counters and the repo table describe one generation.
+	// through the seam. Pin the base corpus for the direct half so a
+	// collection that runs for this request reads one generation. The
+	// counters (30 s) and the repo table (5 s) are separate snapshots and
+	// can come from different collections; snapshot_age_ms reports the
+	// age of the older one.
 	read := h.beginBaseRead(r, "", graphview.CapSyntaxGraph)
 	defer read.release()
-	stats := h.graph.Stats()
+	// Both halves are whole-corpus aggregates, so they come from the shared
+	// snapshot caches: polled and concurrent dashboards join one collection
+	// instead of each rescanning the store.
+	stats, statsAge, err := h.statsSnapshot.get(r.Context(), h.graph, read.pin)
+	if err != nil {
+		WriteJSONError(w, http.StatusServiceUnavailable, "Dashboard stats are not available: "+err.Error())
+		return
+	}
+	repos, reposAge, err := h.repoSnapshot.get(r.Context(), h.graph, read.pin)
+	if err != nil {
+		WriteJSONError(w, http.StatusServiceUnavailable, "Dashboard repositories are not available: "+err.Error())
+		return
+	}
 	snap := dashboardSnapshot{}
 	snap.Stats.TotalNodes = stats.TotalNodes
 	snap.Stats.TotalEdges = stats.TotalEdges
 	snap.Stats.Version = h.version
+	snap.Stats.SnapshotAgeMS = max(statsAge, reposAge).Milliseconds()
 	snap.Kinds = mapToOrderedKV(stats.ByKind)
 	snap.Languages = mapToOrderedKV(stats.ByLanguage)
-	snap.Repos = reposFromGraph(h.graph)
+	snap.Repos = repos
 	snap.Stats.Repos = len(snap.Repos)
 
 	if h.activity != nil {
@@ -1625,7 +1685,7 @@ func (h *Handler) handleDashboard(w http.ResponseWriter, r *http.Request) {
 
 	snap.View = read.close()
 
-	ctx, cancel := context.WithCancel(h.requestToolContext(r))
+	ctx, cancel := context.WithCancel(toolCtx)
 	defer cancel()
 
 	// Reuse the caveats aggregator so the count and the inline preview

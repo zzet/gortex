@@ -1,8 +1,11 @@
 package hooks
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -37,6 +40,220 @@ func TestRunPostTask_NoBridge(t *testing.T) {
 	out := captureStdout(t, func() { runPostTask(data, 1) })
 	if out != "" {
 		t.Errorf("expected no output when bridge unreachable, got: %q", out)
+	}
+}
+
+// TestRunPostTask_SlowUnreachableBridge_Silent is the deterministic repro for
+// #2250: TestRunPostTask_NoBridge fails on WSL2 because the refused dial to the
+// bridge there takes longer than detectChangesWait. detectChangeSet read such a
+// slow transport failure as a busy daemon that answered late, instead of as an
+// unreachable bridge, and the Stop hook emitted the "relations: pending" briefing
+// where runPostTask promises silence. A live hook always probes the daemon socket
+// first (dispatch records hookCWD), so the daemon-socket seam makes the slow
+// refusal deterministic: it reports the daemon as not reached only once
+// detectChangesWait has passed, and the HTTP fallback to the unreachable port
+// fails exactly as in TestRunPostTask_NoBridge.
+func TestRunPostTask_SlowUnreachableBridge_Silent(t *testing.T) {
+	delay := detectChangesWait + slowTransportFailureSlack
+	old := callServerToolDaemonFn
+	callServerToolDaemonFn = func(_, _ string, _ map[string]any) (string, bool) {
+		time.Sleep(delay)
+		return "", false
+	}
+	t.Cleanup(func() { callServerToolDaemonFn = old })
+	setHookCWD(t.TempDir())
+	defer setHookCWD("")
+
+	data := []byte(`{"hook_event_name":"Stop","stop_hook_active":false}`)
+	out := captureStdout(t, func() { runPostTask(data, 1) })
+	if out != "" {
+		t.Errorf("expected no output when bridge unreachable, got: %q", out)
+	}
+}
+
+// TestRunPostTask_SocketRefusedLate_ReportsBusy covers the other answer the
+// daemon-socket seam can give, on the path a live Stop hook takes: a busy
+// daemon takes the detect_changes call up only after wait_deadline has passed
+// and refuses it with a tool error. The daemon was reached, with nothing
+// usable, so the seam reports ("", true) and the briefing says "relations:
+// pending" — the case that answer is kept for. The call must end at the
+// socket: nothing usually listens on the HTTP port in a live session, and
+// falling through to it would report an unreachable bridge and go silent
+// instead.
+func TestRunPostTask_SocketRefusedLate_ReportsBusy(t *testing.T) {
+	old := callServerToolDaemonFn
+	callServerToolDaemonFn = func(_, _ string, _ map[string]any) (string, bool) {
+		time.Sleep(detectChangesWait + slowTransportFailureSlack)
+		return "", true
+	}
+	t.Cleanup(func() { callServerToolDaemonFn = old })
+	setHookCWD(t.TempDir())
+	defer setHookCWD("")
+
+	started := time.Now()
+	changes, answered := detectChangeSet(1)
+	if changes != nil || answered {
+		t.Errorf("detectChangeSet on a late socket refusal = (%v, %v), want (nil, false)", changes, answered)
+	}
+	if elapsed := time.Since(started); elapsed < detectChangesWait {
+		t.Fatalf("the refusal arrived after %v, before detectChangesWait; the late branch is not exercised", elapsed)
+	}
+
+	data := []byte(`{"hook_event_name":"Stop","stop_hook_active":false}`)
+	out := captureStdout(t, func() { runPostTask(data, 1) })
+	if !strings.Contains(out, "relations: pending") {
+		t.Errorf("expected the busy-daemon advisory when the daemon refuses detect_changes late, got: %q", out)
+	}
+}
+
+// dropConnection takes the connection out of the server's hands and closes it
+// after delay without writing a response, so the client's request fails at the
+// transport level — like a refused dial, only at a time the test chooses.
+func dropConnection(w http.ResponseWriter, delay time.Duration) {
+	conn, _, err := w.(http.Hijacker).Hijack()
+	if err != nil {
+		return
+	}
+	time.Sleep(delay)
+	_ = conn.Close()
+}
+
+// slowTransportFailureSlack is how far past detectChangesWait a test lands a
+// transport failure it delays itself: enough that timer jitter cannot drop it
+// back before the deadline, little enough to leave the rest of the budget as
+// headroom.
+const slowTransportFailureSlack = 20 * time.Millisecond
+
+// A transport failure — a refused dial, a connection dropped before any
+// response — means the bridge was not reached, however long the failure took;
+// any answer at all — a non-200, a tool error — means it was. callServerTool
+// used to fold both into "", leaving the briefing to tell them apart by timing.
+func TestCallServerToolHTTP_ReportsWhetherTheBridgeAnswered(t *testing.T) {
+	servers := map[string]*httptest.Server{}
+	for name, handler := range map[string]http.HandlerFunc{
+		"connection dropped": func(w http.ResponseWriter, _ *http.Request) { dropConnection(w, 0) },
+		"not found":          func(w http.ResponseWriter, r *http.Request) { http.NotFound(w, r) },
+		"tool error": func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"content":[{"type":"text","text":"wait_deadline is not in the future"}],"isError":true}`))
+		},
+	} {
+		servers[name] = httptest.NewServer(handler)
+		defer servers[name].Close()
+	}
+	answer := newFakeServer(map[string]string{"detect_changes": `{"changed_files":[],"changed_symbols":[]}`})
+	defer answer.Close()
+
+	for name, tc := range map[string]struct {
+		port    int
+		raw     string
+		reached bool
+	}{
+		"no listener":        {port: 1},
+		"connection dropped": {port: portFromURL(t, servers["connection dropped"].URL)},
+		"not found":          {port: portFromURL(t, servers["not found"].URL), reached: true},
+		"tool error":         {port: portFromURL(t, servers["tool error"].URL), reached: true},
+		"answer":             {port: portFromURL(t, answer.URL), raw: `{"changed_files":[],"changed_symbols":[]}`, reached: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			if raw, reached := callServerToolHTTP(tc.port, "detect_changes", nil); raw != tc.raw || reached != tc.reached {
+				t.Errorf("callServerToolHTTP = (%q, %v), want (%q, %v)", raw, reached, tc.raw, tc.reached)
+			}
+			raw, answered, reached := callServerToolWithin(tc.port, "detect_changes", nil, time.Second)
+			if !answered || raw != tc.raw || reached != tc.reached {
+				t.Errorf("callServerToolWithin = (%q, %v, %v), want (%q, true, %v)", raw, answered, reached, tc.raw, tc.reached)
+			}
+		})
+	}
+}
+
+// The briefing tells an unreachable bridge from a busy daemon by whether a
+// daemon answered, never by how long the failure took: a transport failure that
+// outlasts detectChangesWait — a refused dial on WSL2 does — is silence, and the
+// "relations: pending" advisory is kept for a daemon that answered late with
+// nothing usable, or not at all inside the budget (#2250).
+func TestDetectChangeSet_TellsUnreachableFromBusy(t *testing.T) {
+	delay := detectChangesWait + slowTransportFailureSlack
+	servers := map[string]*httptest.Server{}
+	for name, handler := range map[string]http.HandlerFunc{
+		// The #2250 shape: the connection is taken and dropped without a
+		// response only once detectChangesWait has passed.
+		"slow transport failure": func(w http.ResponseWriter, _ *http.Request) { dropConnection(w, delay) },
+		"stalled": func(w http.ResponseWriter, _ *http.Request) {
+			dropConnection(w, detectChangesBudget+100*time.Millisecond)
+		},
+		"refused late": func(w http.ResponseWriter, r *http.Request) {
+			var req struct {
+				Arguments map[string]any `json:"arguments"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			if deadline, err := time.Parse(time.RFC3339Nano, fmt.Sprint(req.Arguments["wait_deadline"])); err == nil {
+				time.Sleep(time.Until(deadline) + 10*time.Millisecond)
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"content":[{"type":"text","text":"wait_deadline is not in the future"}],"isError":true}`))
+		},
+	} {
+		servers[name] = httptest.NewServer(handler)
+		defer servers[name].Close()
+	}
+
+	for name, tc := range map[string]struct {
+		port     int
+		answered bool
+		// slow marks a bridge whose failure lands past detectChangesWait: the
+		// timing the briefing must not read as reachability.
+		slow bool
+	}{
+		"no listener":            {port: 1, answered: true},
+		"slow transport failure": {port: portFromURL(t, servers["slow transport failure"].URL), answered: true, slow: true},
+		"stalled":                {port: portFromURL(t, servers["stalled"].URL)},
+		"refused late":           {port: portFromURL(t, servers["refused late"].URL)},
+	} {
+		t.Run(name, func(t *testing.T) {
+			started := time.Now()
+			changes, answered := detectChangeSet(tc.port)
+			if changes != nil || answered != tc.answered {
+				t.Errorf("detectChangeSet = (%v, %v), want (nil, %v)", changes, answered, tc.answered)
+			}
+			if tc.slow && time.Since(started) < detectChangesWait {
+				t.Fatalf("the transport failure came after %v, before detectChangesWait; the timing inference is not exercised", time.Since(started))
+			}
+		})
+	}
+}
+
+// When dialing an unreachable port takes >= detectChangesBudget (e.g. a slow
+// refused dial on WSL2 taking >= 300ms), callServerToolWithin must still report
+// it as unreachable (answered=true, reached=false) rather than stalled, so
+// detectChangeSet and runPostTask stay silent instead of emitting relations:
+// pending.
+func TestDetectChangeSet_SlowDialPastBudget_Silent(t *testing.T) {
+	oldDial := callServerToolDialFn
+	callServerToolDialFn = func(ctx context.Context, _, _ string) (net.Conn, error) {
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(detectChangesBudget + 200*time.Millisecond):
+			return nil, errors.New("connection refused")
+		}
+	}
+	t.Cleanup(func() { callServerToolDialFn = oldDial })
+
+	raw, answered, reached := callServerToolWithin(1, "detect_changes", nil, 50*time.Millisecond)
+	if raw != "" || !answered || reached {
+		t.Fatalf("callServerToolWithin on slow dial = (%q, %v, %v), want (\"\", true, false)", raw, answered, reached)
+	}
+
+	changes, dcAnswered := detectChangeSet(1)
+	if changes != nil || !dcAnswered {
+		t.Fatalf("detectChangeSet on slow dial past budget = (%v, %v), want (nil, true)", changes, dcAnswered)
+	}
+
+	data := []byte(`{"hook_event_name":"Stop","stop_hook_active":false}`)
+	out := captureStdout(t, func() { runPostTask(data, 1) })
+	if out != "" {
+		t.Errorf("expected no output when dial times out without connecting, got: %q", out)
 	}
 }
 
@@ -329,6 +546,41 @@ func TestPostTaskBriefingBoundedWhenDetectStalls(t *testing.T) {
 					}
 				})
 			}
+		}
+	}
+}
+
+// A detect_changes that answers at its deadline before git listed the files
+// (files_pending) names the tree it diffs. Only a session with a write inside
+// that tree is told; one whose writes all lie outside it is not (#1655).
+func TestPostTaskBriefingAttributesFilesPendingAnswer(t *testing.T) {
+	t.Setenv(hookSessionDirEnvVar, t.TempDir())
+	root := t.TempDir()
+	saveSessionState("outside", sessionState{WrittenPaths: []string{filepath.Join(t.TempDir(), "notes.md")}})
+	saveSessionState("inside", sessionState{WrittenPaths: []string{filepath.Join(root, "a.go")}})
+	detect, err := json.Marshal(map[string]any{
+		"changed_files": []string{}, "changed_symbols": []any{}, "risk": "UNKNOWN", "complete": false,
+		"graph_status": "pending", "files_pending": true, "repo_root": root,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, event := range []string{"Stop", "PostToolUse"} {
+		for session, report := range map[string]bool{"outside": false, "inside": true} {
+			t.Run(event+"/"+session, func(t *testing.T) {
+				srv := newRecordingFakeServer(map[string]string{"detect_changes": string(detect)})
+				defer srv.Close()
+				briefing := captureBriefingHook(t, event, portFromURL(t, srv.URL), session)
+				if calls := srv.argsFor("detect_changes"); len(calls) != 1 || calls[0]["answer_deadline"] == nil {
+					t.Fatalf("detect_changes not asked to answer by a deadline: %v", calls)
+				}
+				switch {
+				case !report && briefing != "":
+					t.Errorf("briefing warned a session whose writes lie outside the diffed tree:\n%q", briefing)
+				case report && (!strings.Contains(briefing, "before listing the changed files") || !strings.Contains(briefing, "`a.go`")):
+					t.Errorf("briefing did not report the write inside the diffed tree:\n%q", briefing)
+				}
+			})
 		}
 	}
 }
@@ -709,4 +961,107 @@ func TestDispatch_RoutesStop(t *testing.T) {
 func runFromBytes(t *testing.T, data []byte, port int) {
 	t.Helper()
 	withStdin(t, data, func() { Run(port, ModeDeny) })
+}
+
+// The briefing's answer_deadline must fall after its wait_deadline, so a
+// labelled partial still beats files_pending, and before the round-trip
+// budget, so the early answer arrives before the hook gives up.
+func TestDetectChangesDeadlineOrdering(t *testing.T) {
+	if detectChangesWait >= detectChangesAnswerBy || detectChangesAnswerBy >= detectChangesBudget {
+		t.Fatalf("want wait %v < answer_by %v < budget %v", detectChangesWait, detectChangesAnswerBy, detectChangesBudget)
+	}
+}
+
+// sessionOrphanFixture is a session that edited api.go, beside orphans in
+// files it did not touch.
+func sessionOrphanFixture(t *testing.T, session string) int {
+	t.Helper()
+	withSessionDir(t)
+	saveSessionState(session, sessionState{
+		WrittenPaths: []string{filepath.Join(repoFixtureRoot, "internal", "api.go")},
+	})
+	changes := mustJSON(t, map[string]any{
+		"changed_files":   []string{"internal/api.go", "internal/sibling.go"},
+		"changed_symbols": []map[string]string{{"id": "gortex/internal/api.go::Serve", "name": "Serve", "kind": "function"}},
+		"risk":            "LOW", "repo": "gortex", "repo_root": repoFixtureRoot,
+	})
+	srv := newFakeServer(map[string]string{
+		"detect_changes": string(changes),
+		"contracts": "matched: 0 pairs\norphan providers: 4\n" +
+			"  [gortex] http::GET::/api/mine gortex/internal/api.go:12\n" +
+			"  [gortex] http::GET::/api/sibling gortex/internal/sibling.go:3\n" +
+			"  [gortex] http::GET::/api/nested gortex/cmd/internal/api.go:7\n" +
+			"  [other] http::GET::/api/other other/internal/api.go:12\n" +
+			"orphan consumers: 1\n" +
+			"  [gortex] env::UNRELATED gortex/config.go:9\n",
+	})
+	t.Cleanup(srv.Close)
+	return portFromURL(t, srv.URL)
+}
+
+func requireOnlySessionOrphans(t *testing.T, briefing string) {
+	t.Helper()
+	if !strings.Contains(briefing, "orphan providers: 1\n") || !strings.Contains(briefing, "/api/mine") {
+		t.Errorf("the orphan in the session's own file must be reported:\n%s", briefing)
+	}
+	for _, foreign := range []string{"/api/sibling", "/api/nested", "/api/other", "env::UNRELATED", "orphan consumers"} {
+		if strings.Contains(briefing, foreign) {
+			t.Errorf("%q is outside the session's files:\n%s", foreign, briefing)
+		}
+	}
+}
+
+func TestPostTaskBriefing_ContractOrphansScopedToSessionFiles(t *testing.T) {
+	port := sessionOrphanFixture(t, "orphans-a")
+	report := buildPostTaskReport(port, sessionScope{SessionID: "orphans-a", CWD: repoFixtureRoot})
+	requireOnlySessionOrphans(t, report.Contracts)
+}
+
+func TestMutationBriefing_ContractOrphansScopedToSessionFiles(t *testing.T) {
+	port := sessionOrphanFixture(t, "orphans-b")
+	requireOnlySessionOrphans(t, buildMutationBriefing(port, sessionScope{SessionID: "orphans-b", CWD: repoFixtureRoot}))
+}
+
+func TestPostTaskBriefing_ContractSectionOmittedWhenSessionFilesHaveNoOrphans(t *testing.T) {
+	port := sessionOrphanFixture(t, "orphans-c")
+	attr := attribution{Attributed: true, OwnedFiles: []string{"internal/untouched.go"}}
+	if got := renderContractMismatches(port, attr, "gortex"); got != "" {
+		t.Errorf("expected no contract section, got:\n%s", got)
+	}
+}
+
+// A session can edit files in a second tracked repo, which detect_changes does
+// not diff. Orphans in those files are the session's too.
+func TestPostTaskBriefing_ContractOrphansInSecondRepo(t *testing.T) {
+	otherFile := filepath.Join(otherFixtureRoot, "internal", "api.go")
+	for _, tc := range []struct {
+		name, written string
+		want          bool
+	}{
+		{"absolute path", otherFile, true},
+		{"symbol id", "other/internal/api.go::Serve", true},
+		{"repo-prefixed path", "other/internal/api.go", true},
+		{"another file", filepath.Join(otherFixtureRoot, "internal", "clean.go"), false},
+		{"same path in an untracked repo", filepath.Join(untrackedFixtureRoot, "internal", "api.go"), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			port := sessionOrphanFixture(t, "orphans-d")
+			withTrackedRepos(t,
+				daemon.TrackedRepoStatus{Path: repoFixtureRoot, Prefix: "gortex"},
+				daemon.TrackedRepoStatus{Path: otherFixtureRoot, Prefix: "other"})
+			saveSessionState("orphans-d", sessionState{
+				WrittenPaths: []string{filepath.Join(repoFixtureRoot, "internal", "api.go"), tc.written},
+			})
+			got := buildPostTaskReport(port, sessionScope{SessionID: "orphans-d", CWD: repoFixtureRoot}).Contracts
+			if !strings.Contains(got, "/api/mine") {
+				t.Errorf("the orphan in the diffed repo must still be reported:\n%s", got)
+			}
+			if strings.Contains(got, "/api/other") != tc.want {
+				t.Errorf("orphan in the second repo reported: %v, want %v\n%s", !tc.want, tc.want, got)
+			}
+			if strings.Contains(got, "/api/sibling") || strings.Contains(got, "env::UNRELATED") {
+				t.Errorf("orphans outside the session's files must stay out:\n%s", got)
+			}
+		})
+	}
 }

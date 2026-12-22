@@ -1,6 +1,7 @@
 package mcp
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -725,20 +726,20 @@ func (l *mutationCommitLedger) publishedLinkedSymbolProjection(entry *projection
 	return false
 }
 
-// liveLinkedProjections lists the projections this session's committed edits
-// published in the exact checkout incarnation that are still the live owners
-// of their files. A linked read is admitted to the withdrawn working tree only
-// while at least one exists; the same record test as the symbol-source fast
-// path decides each one.
-func (l *mutationCommitLedger) liveLinkedProjections(sessionID, checkoutID, incarnation string) []*projectionEntry {
-	if sessionID == "" || checkoutID == "" || incarnation == "" {
+// liveLinkedProjections lists the projections that committed edits published
+// in the exact checkout incarnation, whichever session made them, and that are
+// still the live owners of their files. A linked read is admitted to the
+// withdrawn working tree only while at least one exists; the same record test
+// as the symbol-source fast path decides each one.
+func (l *mutationCommitLedger) liveLinkedProjections(checkoutID, incarnation string) []*projectionEntry {
+	if checkoutID == "" || incarnation == "" {
 		return nil
 	}
 	var published []*projectionEntry
 	l.mu.Lock()
 	for i := len(l.ordered) - 1; i >= 0; i-- {
 		record := l.ordered[i]
-		if !record.isPhysicalCommit() || record.checkoutSessionID != sessionID {
+		if !record.isPhysicalCommit() {
 			continue
 		}
 		record.mu.RLock()
@@ -938,6 +939,26 @@ const (
 	sourceCohortWrite
 )
 
+type targetBeforeImageMode uint8
+
+const (
+	beforeImageUnchecked targetBeforeImageMode = iota
+	beforeImageBytes
+	beforeImageAbsent
+)
+
+// targetBeforeImage pins the target file bytes (or prior absence) observed by
+// edit_file, write_file, or edit_symbol under the path mutation lock. On
+// checkout mutations it is checked before Prepare withdraws an active route and
+// again immediately before the disk write; on primary writes it is checked once
+// immediately before the disk write so concurrent external modifications cannot
+// cause a silent lost update.
+type targetBeforeImage struct {
+	mode        targetBeforeImageMode
+	raw         []byte
+	fromBaseSHA bool
+}
+
 // This private descriptor selects ordinary prepared source I/O or a durable
 // batch's existing terminal authority. Journal/backup metadata never enters
 // this boundary. Batch observation belongs exclusively to forward I/O.
@@ -945,6 +966,35 @@ type sourceMutationOperation struct {
 	kind        sourceMutationOperationKind
 	observation *mutationCommitRecord
 	projection  *preparedFileProjection
+	beforeImage targetBeforeImage
+}
+
+func (s *Server) verifyTargetBeforeImage(ctx context.Context, path string, expected targetBeforeImage) error {
+	if expected.mode == beforeImageUnchecked {
+		return nil
+	}
+	msg := errTargetFileChanged
+	if expected.fromBaseSHA {
+		msg = errBaseSHADrift
+	}
+	switch expected.mode {
+	case beforeImageBytes:
+		current, err := s.readFileWithinRepo(ctx, path)
+		if err != nil || !bytes.Equal(current, expected.raw) {
+			return fmt.Errorf("%w: %s", errMutationNotApplied, msg)
+		}
+		return nil
+	case beforeImageAbsent:
+		if err := s.guardSymlinkWithinRepo(ctx, path); err != nil {
+			return fmt.Errorf("%w: %w", errMutationNotApplied, err)
+		}
+		if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("%w: %s", errMutationNotApplied, msg)
+		}
+		return nil
+	default:
+		return nil
+	}
 }
 
 // commitFileMutation is the single guarded disk-commit primitive for the
@@ -973,6 +1023,12 @@ func (s *Server) commitFileMutation(
 		}
 		if err := guardCheckoutMutationPath(ctx, absPath); err != nil {
 			return nil, err
+		}
+		if scope, _ := ctx.Value(physicalBatchScopeKey{}).(*physicalBatchScope); scope != nil {
+			return nil, s.commitPhysicalBatchFile(ctx, scope, operation, absPath, data, perm)
+		}
+		if _, _, physical := physicalBatchLease(ctx); physical {
+			return nil, fmt.Errorf("%w: no authorized physical batch journal", errMutationNotApplied)
 		}
 		// No cancellation or per-file Prepare here: the coordinator has crossed
 		// its existing commit boundary and must reach a durable terminal state.
@@ -1044,6 +1100,11 @@ func (s *Server) commitFileMutation(
 		record.markNotApplied(err)
 		return record, fmt.Errorf("%w: %w", errMutationNotApplied, err)
 	}
+	if view := requestViewFromContext(ctx); view != nil && view.sourceDryRun {
+		err := fmt.Errorf("%w: dry-run view cannot commit bytes to disk", errMutationNotApplied)
+		record.markNotApplied(err)
+		return record, err
+	}
 	if !mutationPathAdmitted(ctx, pathkey.MutationKey(absPath)) {
 		err := fmt.Errorf("%w: source path is not held for mutation", errMutationNotApplied)
 		record.markNotApplied(err)
@@ -1065,6 +1126,16 @@ func (s *Server) commitFileMutation(
 			return record, err
 		}
 	}
+	var beforeImage targetBeforeImage
+	if !remove && len(operations) == 1 {
+		beforeImage = operations[0].beforeImage
+	}
+	if checkoutMutationFromContext(ctx) != nil {
+		if err := s.verifyTargetBeforeImage(ctx, absPath, beforeImage); err != nil {
+			record.markNotApplied(err)
+			return record, err
+		}
+	}
 	if err := prepareCheckoutMutation(ctx, absPath); err != nil {
 		record.markNotApplied(err)
 		refusal := fmt.Errorf("%w: %w", errMutationNotApplied, err)
@@ -1076,6 +1147,9 @@ func (s *Server) commitFileMutation(
 			return record, &nativeCheckoutPrecommitRefusal{err: refusal}
 		}
 		return record, refusal
+	}
+	if s.mutationPostPrepareHook != nil {
+		s.mutationPostPrepareHook(record)
 	}
 	// Preparing may wait for durable route invalidation. Cancellation during
 	// that wait still guarantees that this handler has not written any bytes.
@@ -1135,6 +1209,13 @@ func (s *Server) commitFileMutation(
 	target, err := agentWriteTarget(ctx, absPath)
 	if err != nil {
 		err = fmt.Errorf("%w: %w", errMutationNotApplied, err)
+		record.markNotApplied(err)
+		return record, err
+	}
+	// Repeat the before-image check after Prepare and projection right next to
+	// the final write target guard so the unguarded window is strictly the
+	// final read-to-rename (closing clearDirtySlot / resumeImportBuildLane waits).
+	if err := s.verifyTargetBeforeImage(ctx, target, beforeImage); err != nil {
 		record.markNotApplied(err)
 		return record, err
 	}

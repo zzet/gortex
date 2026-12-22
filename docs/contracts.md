@@ -26,6 +26,29 @@ Contracts are normalized to canonical IDs (e.g., `http::GET::/api/users/{id}`) a
 
 An env-var read with an inline default (`os.getenv("X", d)`, `os.environ.get("X", d)`, `process.env.X ?? d`, `process.env.X || d`) carries `has_default`, and a commented `# X=value` line in a `.env.example`-style template (`.env.example`, `.env.sample`, `.env.template`, `.env.dist`, `example.env`, ...) declares an optional provider. Both still pair and show in `contracts list`, but `contracts check` does not report them as orphans when unmatched.
 
+An HTTP consumer targeting an external third-party host (a concrete public hostname or IP from a literal URL or unambiguous same-file URL constant) carries `host` and `external: true`. Unmatched consumers to an external host are listed in `contracts list` (and still pair when a provider matches), but `contracts check` and `contracts validate` do not report them as orphans — unless another consumer to that same host pairs with a workspace provider, in which case the host is treated as a workspace domain and unmatched calls to it stay visible as orphans. Unresolved dynamic root calls with no literal path segment (such as `f"{server}/{topic}"`) are skipped.
+
+A contract declared in a test file (`*_test.go`, `*.test.ts`, anything under `test/`, `tests/`, ...) or under `testdata/`, `bench/fixtures/` or `__fixtures__/`, such as a route on an `httptest` fake server, is listed in `contracts list` and still pairs, but `contracts check` and `contracts validate` do not report it as an orphan.
+
+### Ignoring expected orphans
+
+Some orphans are expected, such as a call to a third-party API whose host arrives as a parameter, so Gortex can't tell it apart from a workspace service. List them by contract ID under `contracts.ignore` in the repository's own `.gortex.yaml`:
+
+```yaml
+# .gortex.yaml at the repository root
+contracts:
+  ignore:
+    - "http::GET::/v1/orders"
+    - "http::*::/v2/**"
+    - "env::OPTIONAL_*"
+```
+
+- A matching contract is left out of the orphan lists of `contracts check` and of the `orphan_consumer` / `orphan_provider` issues of `contracts validate`, so the Stop hook stops repeating it. It is still listed by `contracts list` and still pairs when a counterpart exists.
+- Each response reports how many orphans it hid, as `ignored` in its summary.
+- Globs match the whole ID: `*` and `?` stay within one `/` segment, `**` matches across segments. An entry that can't be compiled is skipped.
+- A repository's list only applies to its own contracts.
+- The list is read through the daemon's per-repository config, so `gortex daemon reload` applies an edit without a re-index. A missing key hides nothing; a malformed `.gortex.yaml` keeps its last good parse, as for every other key.
+
 ## Temporal edge taxonomy
 
 The Go and Java extractors tag Temporal call sites with a `via` Meta value on the `EdgeCalls` edge (plus `temporal_kind` and `temporal_name`); `ResolveTemporalCalls` rewrites the resolvable ones (`temporal.stub` / `temporal.start`) to the registered handler / workflow node. Because they are ordinary `EdgeCalls`, `find_usages` / `get_callers` / `explain_change_impact` traverse them with no temporal-specific code.

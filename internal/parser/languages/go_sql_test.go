@@ -62,11 +62,11 @@ func Run(db *DB) {
 		t.Fatalf("expected KindColumn nodes; got none")
 	}
 	wantCols := map[string]bool{
-		"col::generic::users.id":          false,
-		"col::generic::users.email":       false,
-		"col::generic::users.updated_at":  false,
-		"col::generic::sessions.user_id":  false,
-		"col::generic::sessions.token":    false,
+		"col::generic::users.id":         false,
+		"col::generic::users.email":      false,
+		"col::generic::users.updated_at": false,
+		"col::generic::sessions.user_id": false,
+		"col::generic::sessions.token":   false,
 	}
 	for _, n := range cols {
 		if _, ok := wantCols[n.ID]; ok {

@@ -219,7 +219,7 @@ func (g *Graph) ReadConstantValueProjectionContext(ctx context.Context, ids []st
 func (g *Graph) ConstantValuesByNodeIDsContext(ctx context.Context, ids []string) (map[string]string, error) {
 	return ConstantValuesByNodeIDsContext(ctx, g, ids)
 }
-func (l *OverlayLayer) LayerConstantValueProjectionContext(ctx context.Context, ids []string, _ []ConstantFileKey) (ConstantValueProjection, error) {
+func (l *OverlayLayer) LayerConstantValueProjectionContext(ctx context.Context, ids []string, files []ConstantFileKey) (ConstantValueProjection, error) {
 	if err := ctx.Err(); err != nil {
 		return ConstantValueProjection{}, err
 	}
@@ -227,6 +227,16 @@ func (l *OverlayLayer) LayerConstantValueProjectionContext(ctx context.Context, 
 	for _, id := range ids {
 		if node := l.nodeByID[id]; node != nil {
 			p.Nodes[id] = node.FilePath
+		}
+	}
+	if len(l.fileMetas) > 0 {
+		for _, key := range files {
+			if l.IsTombstone(key.FilePath) {
+				continue
+			}
+			if row, ok := l.fileMetas[key]; ok {
+				p.Files[key] = row
+			}
 		}
 	}
 	return p, nil

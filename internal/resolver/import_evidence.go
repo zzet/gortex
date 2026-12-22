@@ -1454,7 +1454,8 @@ func (r *Resolver) pickImportEvidenceCallee(callerFile, funcName string, candida
 // jsCallHasScopeEvidence reports scope facts an edit can change while the call
 // keeps its shape, so neither a skip nor a carried binding can stand in for them.
 func jsCallHasScopeEvidence(e *graph.Edge) bool {
-	return e.Meta[graph.JSLexicalBindingMeta] != nil || e.Meta[graph.JSAmbientShadowMeta] != nil
+	return e.Meta[graph.JSLexicalBindingMeta] != nil || e.Meta[graph.JSAmbientShadowMeta] != nil ||
+		e.Meta["via"] == storeFactoryVia || e.Meta["ref_context"] == "vue_import"
 }
 
 // hasSameFileValue includes nested declarations, unlike hasLocalValue: a shadow
@@ -2104,13 +2105,8 @@ func (r *Resolver) callerOutEdges(callerFile string) []*graph.Edge {
 	return loaded
 }
 
-// prefetchImportEdges loads, in one batched read, the outgoing edges of
-// every JS/TS caller file behind edges — the import statements
-// importEvidenceFor reads for bare calls. known is an optional
-// already-loaded out-edge map (the incremental page frontier) consumed
-// before asking the store. Without this every JS/TS call edge cost one
-// point GetOutEdges on the caller file, which on a disk backend is one
-// round-trip per call.
+// prefetchImportEdges batches the import statements for JS/TS and bare
+// Rust calls. Prefer the already-loaded incremental frontier when available.
 func (r *Resolver) prefetchImportEdges(edges []*graph.Edge, known map[string][]*graph.Edge) {
 	if len(edges) == 0 {
 		return
@@ -2127,7 +2123,7 @@ func (r *Resolver) prefetchImportEdges(edges []*graph.Edge, known map[string][]*
 			continue
 		}
 		caller := e.FilePath
-		if caller == "" || !isJSTSPath(caller) {
+		if caller == "" || (!isJSTSPath(caller) && e.Meta["rust_bare_call"] != true) {
 			continue
 		}
 		if _, dup := seen[caller]; dup {

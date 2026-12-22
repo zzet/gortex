@@ -1,3 +1,5 @@
+//go:build !gortex_indexer_sharded || gortex_indexer_shard1
+
 package indexer
 
 import (
@@ -10,6 +12,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/zzet/gortex/internal/graph"
+	"github.com/zzet/gortex/internal/viewmetrics"
 )
 
 // replaceGateRepo indexes a.go (Target) and b.go (Caller, which calls Target)
@@ -38,6 +41,55 @@ func replaceGateSave(t *testing.T, b string, n int) {
 	require.NoError(t, os.WriteFile(b, []byte(src), 0o644))
 	stamp := time.Now().Add(time.Duration(2+n) * time.Second)
 	require.NoError(t, os.Chtimes(b, stamp, stamp))
+}
+
+// Given b.go, whose Caller calls a.go's Target through a resolved edge, when
+// b.go is re-indexed by indexFile and by the structural batch, then each
+// window covers b.go and the callee's file a.go, and no other file. indexFile
+// reads the callee files from the store once, with the prior rows; the
+// structural batch takes them from the prior view it already loaded and reads
+// the store for them not at all. Each writer gets a freshly indexed repo: an
+// unresolved re-index leaves the call edge unresolved, and an unresolved edge
+// names no callee whose callers the eviction changes.
+func TestStructuralReplaceWindowCoversTheCalleeFiles(t *testing.T) {
+	lookups := func(site string) string {
+		return viewmetrics.ReplaceWindowFileLookupTotal + "{site=" + site + "}"
+	}
+	for _, tc := range []struct {
+		writer  string
+		lookups int
+		reindex func(idx *Indexer, b string) error
+	}{
+		{"indexFile", 1, func(idx *Indexer, b string) error { return idx.indexFile(b, false) }},
+		{"structuralBatch", 0, func(idx *Indexer, b string) error {
+			_, err := idx.IncrementalReindexPaths(filepath.Dir(b), []string{b})
+			return err
+		}},
+	} {
+		t.Run(tc.writer, func(t *testing.T) {
+			idx, _, b := replaceGateRepo(t)
+			var covered []bool
+			restore := SetStructuralReplaceHookForTest(func(writer string, _ []string) {
+				if writer != tc.writer {
+					return
+				}
+				for _, file := range []string{"b.go", "a.go", "unrelated.go"} {
+					_, open, _ := idx.StructuralReplaceOpenFor([]string{file})
+					covered = append(covered, open)
+				}
+			})
+			defer restore()
+
+			before := viewmetrics.Read()
+			replaceGateSave(t, b, 0)
+			require.NoError(t, tc.reindex(idx, b))
+			after := viewmetrics.Read()
+
+			assert.Equal(t, []bool{true, true, false}, covered)
+			assert.EqualValues(t, tc.lookups, counterDeltaKey(before, after, lookups(viewmetrics.ReplaceWindowSiteIndexFile)))
+			assert.Zero(t, counterDeltaKey(before, after, lookups(viewmetrics.ReplaceWindowSiteRenameBatch)))
+		})
+	}
 }
 
 // Given an indexed caller file, when it is re-indexed by indexFile and by the

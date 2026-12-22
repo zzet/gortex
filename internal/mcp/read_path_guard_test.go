@@ -1,3 +1,5 @@
+//go:build !gortex_mcp_sharded || gortex_mcp_shard2
+
 package mcp
 
 import (
@@ -7,7 +9,6 @@ import (
 	"path/filepath"
 	"slices"
 	"sort"
-	"strconv"
 	"strings"
 	"testing"
 
@@ -19,68 +20,15 @@ import (
 // reindexSinks reindex synchronously. A read handler that reaches one waits
 // behind the edit pipeline and repeats the watcher's work for the same file.
 var reindexSinks = map[string]bool{
-	"reindexFile":             true,
-	"IncrementalReindexRepo":  true,
-	"IncrementalReindexPaths": true,
+	"reindexFileObserved":            true,
+	"IncrementalReindexRepo":         true,
+	"IncrementalReindexRepoObserved": true,
+	"IncrementalReindexPaths":        true,
 }
 
 // readPathGuardEnforced turns the guard from a report into a gate once read
 // handlers read through pending edits instead of reindexing.
 const readPathGuardEnforced = true
-
-// packageRefs maps every function declared in files, by bare name, to the
-// names its body references, called or passed as a value, and every tool
-// registered with addTool or addControlTool, as "tool:<name>", to the names
-// its handler expression references. Methods of different types that share a
-// name merge, which can only over-report a path.
-func packageRefs(files map[string]*ast.File) map[string]map[string]bool {
-	refs := make(map[string]map[string]bool)
-	collect := func(key string, n ast.Node) {
-		set := refs[key]
-		if set == nil {
-			set = make(map[string]bool)
-			refs[key] = set
-		}
-		ast.Inspect(n, func(n ast.Node) bool {
-			if ident, ok := n.(*ast.Ident); ok {
-				set[ident.Name] = true
-			}
-			return true
-		})
-	}
-	for _, file := range files {
-		for _, decl := range file.Decls {
-			fn, ok := decl.(*ast.FuncDecl)
-			if !ok || fn.Body == nil {
-				continue
-			}
-			collect(fn.Name.Name, fn.Body)
-			ast.Inspect(fn.Body, func(n ast.Node) bool {
-				call, ok := n.(*ast.CallExpr)
-				if !ok || len(call.Args) != 2 {
-					return true
-				}
-				register, ok := call.Fun.(*ast.SelectorExpr)
-				if !ok || (register.Sel.Name != "addTool" && register.Sel.Name != "addControlTool") {
-					return true
-				}
-				tool, ok := call.Args[0].(*ast.CallExpr)
-				if !ok || len(tool.Args) == 0 {
-					return true
-				}
-				lit, ok := tool.Args[0].(*ast.BasicLit)
-				if !ok || lit.Kind != token.STRING {
-					return true
-				}
-				if name, err := strconv.Unquote(lit.Value); err == nil {
-					collect("tool:"+name, call.Args[1])
-				}
-				return true
-			})
-		}
-	}
-	return refs
-}
 
 // readReindexPaths returns, for every read tool whose handler can reach a
 // reindex sink, the shortest reference chain to it.
@@ -160,10 +108,10 @@ func (s *Server) registerFixture() {
 	s.addTool(mcp.NewTool("edit_fixture"), s.handleEditFixture)
 }
 func (s *Server) handleReadFixture() { s.refresh() }
-func (s *Server) refresh()           { s.reindexFile("x") }
-func (s *Server) handleEditFixture() { s.reindexFile("x") }
+func (s *Server) refresh()           { s.reindexFileObserved("x", nil) }
+func (s *Server) handleEditFixture() { s.reindexFileObserved("x", nil) }
 `, parser.SkipObjectResolution)
 	require.NoError(t, err)
-	require.Equal(t, []string{"tool:read_fixture -> handleReadFixture -> refresh -> reindexFile"},
+	require.Equal(t, []string{"tool:read_fixture -> handleReadFixture -> refresh -> reindexFileObserved"},
 		readReindexPaths(map[string]*ast.File{"fixture.go": fixture}, func(tool string) bool { return tool == "read_fixture" }))
 }

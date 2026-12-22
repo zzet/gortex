@@ -35,6 +35,7 @@ const freshnessCrashWorkerRoot = "GORTEX_TEST_FRESHNESS_CRASH_ROOT"
 type freshnessCrashReady struct {
 	PID         int     `json:"pid"`
 	Receipt     string  `json:"receipt"`
+	Commit      string  `json:"commit"`
 	Generation  float64 `json:"generation"`
 	GraphStatus string  `json:"graph_status"`
 }
@@ -71,13 +72,23 @@ func TestFreshnessLifecycleCrashWorker(t *testing.T) {
 	receipt, ok := body["reindex_receipt"].(string)
 	require.True(t, ok, "real pending receipt missing: %v", body)
 	require.NotEmpty(t, receipt)
+	commit, ok := body["mutation_receipt"].(string)
+	require.True(t, ok, "committed write has no disk-commit receipt")
+	require.NotEmpty(t, commit)
+	require.NotEqual(t, receipt, commit)
+	commitStatus := freshnessLifecycleCall(t, s, ctx, 22, "mutation_status", map[string]any{"receipt": commit, "format": "json"})
+	require.Equal(t, mutationDiskCommitted, commitStatus["disk_status"])
+	require.Contains(t, []string{mutationGraphPending, mutationGraphStale}, commitStatus["graph_status"])
 	generation, ok := body["reindex_generation"].(float64)
 	require.True(t, ok)
 	require.Positive(t, generation)
 	status := freshnessLifecycleCall(t, s, ctx, 21, "mutation_status", map[string]any{"receipt": receipt, "format": "json"})
 	fmt.Fprintln(os.Stdout, "FRESHNESS_WORKER_STAGE mutation_status_returned")
 	require.Equal(t, "pending", status["graph_status"])
-	ready, err := json.Marshal(freshnessCrashReady{os.Getpid(), receipt, generation, status["graph_status"].(string)})
+	ready, err := json.Marshal(freshnessCrashReady{
+		PID: os.Getpid(), Receipt: receipt, Commit: commit, Generation: generation,
+		GraphStatus: status["graph_status"].(string),
+	})
 	require.NoError(t, err)
 	tmp := filepath.Join(base, "ready.tmp")
 	require.NoError(t, os.WriteFile(tmp, ready, 0600))
@@ -165,6 +176,8 @@ waitingForReady:
 	require.Equal(t, "pending", ready.GraphStatus)
 	require.Positive(t, ready.Generation)
 	require.NotEmpty(t, ready.Receipt)
+	require.NotEmpty(t, ready.Commit)
+	require.NotEqual(t, ready.Receipt, ready.Commit)
 	t.Logf("ACTUAL_CRASH_READY pid=%d receipt=%s generation=%.0f graph_status=%s", ready.PID, ready.Receipt, ready.Generation, ready.GraphStatus)
 	before, err := os.Stat(filepath.Join(base, "graph.sqlite"))
 	require.NoError(t, err)
@@ -216,7 +229,7 @@ waitingForReady:
 	facadeCtx := s.WithClientSession(WithSessionID(t.Context(), facadeSession), facadeSession)
 	s.NoteSessionToolPolicy(facadeSession, FacadeSurfaceVersion, "hide")
 	require.NotNil(t, s.MCPServer().HandleMessage(facadeCtx, []byte(`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"freshness-lifecycle-facade-toon","version":"1"}}}`)))
-	checkLost := func(id int) {
+	checkLost := func(id int, receipt string) {
 		t.Helper()
 		// The request serializes its ceiling and the handler parses a
 		// wall-clock deadline; the slack check below must run in that same
@@ -225,7 +238,7 @@ waitingForReady:
 		deadline, err := time.Parse(time.RFC3339, serialized)
 		require.NoError(t, err)
 		body := freshnessLifecycleCall(t, s, ctx, id, "mutation_status", map[string]any{
-			"receipt": ready.Receipt, "format": "json", "require_fresh": true,
+			"receipt": receipt, "format": "json", "require_fresh": true,
 			"wait_deadline": serialized,
 		})
 		require.Equal(t, "lost", body["state"])
@@ -234,7 +247,8 @@ waitingForReady:
 		require.True(t, time.Now().Before(deadline.Add(-time.Second)),
 			"a lost receipt waited close to its serialized deadline %s", serialized)
 	}
-	checkLost(30)
+	checkLost(30, ready.Receipt)
+	checkLost(35, ready.Commit)
 	// The daemon becomes queryable at onComputeDone, while the actual master
 	// resolver still holds this store's ResolveMutex before its refinement
 	// tail, cross-repo resolve and end-batch. Hold that real startup boundary,
@@ -284,7 +298,7 @@ waitingForReady:
 		t.Fatalf("startup completed through a held queryable resolver boundary: %v", err)
 	default:
 	}
-	checkLost(31)
+	checkLost(31, ready.Receipt)
 	require.True(t, mi.RelationsPending())
 	pending := freshnessLifecycleCall(t, s, ctx, 32, "get_callers", map[string]any{"id": "repo/target.go::Target", "format": "json"})
 	require.Equal(t, "pending", freshnessLifecycleTier(t, pending)["graph_freshness"])
@@ -311,7 +325,8 @@ waitingForReady:
 	require.NotContains(t, fresh, "freshness")
 	freshnessLifecycleHasCaller(t, fresh, "AfterCrash")
 	checkRestartFacadeTOON(t, s, facadeCtx, 3, false)
-	checkLost(34)
+	checkLost(34, ready.Receipt)
+	checkLost(36, ready.Commit)
 	t.Logf("ACTUAL_SIGKILL_RESTART old_pid=%d new_pid=%d receipt=%s generation=%.0f same_store=true lost_before_and_during_reconcile=true relations_pending_then_fresh=true", ready.PID, os.Getpid(), ready.Receipt, ready.Generation)
 }
 

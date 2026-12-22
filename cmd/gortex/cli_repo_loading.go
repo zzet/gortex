@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/zzet/gortex/internal/daemon"
+	gortexmcp "github.com/zzet/gortex/internal/mcp"
 	"github.com/zzet/gortex/internal/pathkey"
 	"github.com/zzet/gortex/internal/progress"
 )
@@ -66,6 +67,10 @@ func (e *repoLoadingError) progress() string {
 func (e *repoLoadingError) Error() string {
 	msg := fmt.Sprintf("the gortex daemon is still loading %s after a restart", e.repo)
 	guidance := "the repository is already tracked"
+	if e.details.ErrorCode == string(gortexmcp.ErrCodeRepoRebuilding) {
+		msg = fmt.Sprintf("the gortex daemon is rebuilding %s's index after a restart", e.repo)
+		guidance = "the repository is already tracked, and re-tracking it would restart the rebuild"
+	}
 	if e.admissionReason != "" {
 		msg = fmt.Sprintf("the gortex daemon is still resolving graph admission (repo_loading, %s)", e.admissionReason)
 		guidance = "graph admission for this path is not yet established"

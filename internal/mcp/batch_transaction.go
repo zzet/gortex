@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -38,6 +39,15 @@ type plannedBatchEdit struct {
 	idx             int
 	node            *graph.Node
 	err             string
+	// pendingReceipt is the publication of an earlier edit that err waits for.
+	pendingReceipt string
+}
+
+// batchSymbolPendingMessage says how to retry a batch that was refused because
+// an earlier edit of a target's file is still publishing. An aborted batch is
+// replayed, not run again, under its own transaction_id.
+func batchSymbolPendingMessage(symbolID string) string {
+	return "cannot resolve " + symbolID + " yet: wait for the earlier edit of its file to publish, then send the batch again with a new transaction_id"
 }
 
 type batchFileBuffer struct {
@@ -46,6 +56,7 @@ type batchFileBuffer struct {
 	mode         os.FileMode // permission bits preserved when writing replacement files
 	fileMode     os.FileMode // complete mode retained for symlink and regular-file checks
 	followedInfo os.FileInfo // identity behind a symlink leaf, so a link and its target are one file
+	physicalID   physicalBatchID
 	original     []byte
 	content      []byte
 	existsBefore bool
@@ -92,13 +103,17 @@ type batchTransactionReceipt struct {
 }
 
 type batchTransactionState struct {
-	fingerprint string
-	done        chan struct{}
-	doneOnce    sync.Once
-	graphMu     sync.Mutex
-	recoveryMu  sync.Mutex
-	mu          sync.RWMutex
-	receipt     batchTransactionReceipt
+	// Only the executing owner, then recoveryMu, advances this proof. After
+	// commitment it is immutable, including during graph settlement.
+	physical      *physicalBatchJournal
+	stagesCleaned atomic.Bool
+	fingerprint   string
+	done          chan struct{}
+	doneOnce      sync.Once
+	graphMu       sync.Mutex
+	recoveryMu    sync.Mutex
+	mu            sync.RWMutex
+	receipt       batchTransactionReceipt
 	// A scalar reference only: the bounded mutation ledger owns timing data.
 	// This is neither durable journal metadata nor a pointer to an RPC history.
 	acknowledgementReceipt string
@@ -209,6 +224,9 @@ func batchFailureResults(plans []plannedBatchEdit, failedAt int, message string)
 		if i == failedAt {
 			result.Status = "failed"
 			result.Error = message
+			if plan.pendingReceipt != "" {
+				result.ErrorCode, result.Retriable, result.ReindexReceipt = ErrCodeSymbolEditPending, true, plan.pendingReceipt
+			}
 		}
 		results[i] = result
 	}
@@ -317,11 +335,24 @@ func (s *Server) planBatchTransaction(ctx context.Context, edits []batchEditItem
 			case edit.OldSource == edit.NewSource:
 				plan.err = "old_source and new_source are identical"
 			default:
-				plan.node = s.engineFor(ctx).GetSymbol(edit.SymbolID)
+				plan.edit.SymbolID, plan.node = s.lookupSymbolID(ctx, edit.SymbolID)
 				if plan.node == nil {
-					plan.err = "symbol not found: " + edit.SymbolID
+					var waitErr error
+					plan.node, plan.pendingReceipt, waitErr = s.pendingSymbolTarget(ctx, plan.edit.SymbolID)
+					if waitErr != nil {
+						plan.err = mutationLockError("edit", waitErr)
+						break
+					}
+					if plan.pendingReceipt != "" {
+						plan.err = batchSymbolPendingMessage(plan.edit.SymbolID)
+						break
+					}
+				}
+				if plan.node == nil {
+					plan.err = "symbol not found: " + plan.edit.SymbolID + requestedIDNote(edit.SymbolID, plan.edit.SymbolID)
 					break
 				}
+				plan.edit.SymbolID = plan.node.ID
 				plan.file = plan.node.FilePath
 				if plan.node.StartLine == 0 || plan.node.EndLine == 0 {
 					plan.err = externalRefusal(plan.node, edit.SymbolID, "symbol has no line range")
@@ -668,7 +699,7 @@ func batchLifecycleSourceRefusal(exists bool, fileMode os.FileMode, content []by
 	return nil
 }
 
-func (s *Server) readBatchBuffers(ctx context.Context, plans []plannedBatchEdit) (map[string]*batchFileBuffer, []string, error) {
+func (s *Server) readBatchBuffers(ctx context.Context, plans []plannedBatchEdit, physical *physicalBatchJournal) (map[string]*batchFileBuffer, []string, error) {
 	buffers := make(map[string]*batchFileBuffer)
 	paths := make([]string, 0)
 	add := func(path, relPath string) error {
@@ -679,6 +710,23 @@ func (s *Server) readBatchBuffers(ctx context.Context, plans []plannedBatchEdit)
 			return err
 		}
 		buffer := &batchFileBuffer{absPath: path, relPath: relPath, mode: 0o644, existenceSet: true}
+		if physical != nil {
+			if err := s.guardPhysicalBatchPath(ctx, path); err != nil {
+				return err
+			}
+			content, info, id, err := readPhysicalBatchFile(path)
+			if err != nil {
+				return err
+			}
+			buffer.physicalID, buffer.followedInfo = id, info
+			buffer.fileMode, buffer.mode = info.Mode(), info.Mode().Perm()
+			// Text splices return a new slice, never modify the original.
+			buffer.original, buffer.content = content, content
+			buffer.existsBefore, buffer.existsAfter = true, true
+			buffers[path] = buffer
+			paths = append(paths, path)
+			return nil
+		}
 		info, content, err := batchPathBytes(path, relPath)
 		if err != nil {
 			return err
@@ -898,7 +946,8 @@ func batchAliasedPathPairs(paths []string, followed func(string) os.FileInfo) []
 	return pairs
 }
 
-func applyBatchFileToContent(edit batchEditItem, content []byte) ([]byte, bool, error) {
+func applyBatchFileToContent(plan *plannedBatchEdit, content []byte, evidence *batchHandoffSlot) ([]byte, bool, error) {
+	edit := &plan.edit
 	// Same UTF-16 refusal as edit_file: the match below would fail with
 	// a misleading "not found" against NUL-interleaved bytes (#846).
 	if indexer.LooksUTF16Source(content) {
@@ -916,10 +965,14 @@ func applyBatchFileToContent(edit batchEditItem, content []byte) ([]byte, bool, 
 	if string(newContent) == fileStr {
 		return nil, matches.normalized, fmt.Errorf("old_string and new_string are identical after line-ending normalization")
 	}
+	if evidence != nil {
+		evidence.record(plan, matches, 0, fileStr, edit.OldString, edit.NewString)
+	}
 	return newContent, matches.normalized, nil
 }
 
-func applyBatchSymbolToContent(edit batchEditItem, node *graph.Node, content []byte) ([]byte, bool, error) {
+func applyBatchSymbolToContent(plan *plannedBatchEdit, content []byte, evidence *batchHandoffSlot) ([]byte, bool, error) {
+	edit, node := &plan.edit, plan.node
 	// A UTF-16 file's text is NUL-interleaved, so the match would fail
 	// with a misleading "old_source not found"; the batch refuses with
 	// the same message the single edit tools use (#846).
@@ -982,12 +1035,16 @@ func applyBatchSymbolToContent(edit batchEditItem, node *graph.Node, content []b
 	if newContent == fileStr {
 		return nil, regionMatches.normalized, fmt.Errorf("old_source and new_source are identical after line-ending normalization")
 	}
+	if evidence != nil {
+		evidence.record(plan, regionMatches, symbolStart, fileStr[symbolStart:], edit.OldSource, edit.NewSource)
+	}
 	return []byte(newContent), regionMatches.normalized, nil
 }
 
-func applyBatchPlans(plans []plannedBatchEdit, buffers map[string]*batchFileBuffer) ([]batchEditResult, int, error) {
+func applyBatchPlans(plans []plannedBatchEdit, buffers map[string]*batchFileBuffer, evidence *batchHandoffSlot) ([]batchEditResult, int, error) {
 	results := make([]batchEditResult, 0, len(plans))
-	for i, plan := range plans {
+	for i := range plans {
+		plan := &plans[i]
 		buffer := buffers[plan.absPath]
 		result := batchEditResult{
 			Op: plan.op, SymbolID: plan.edit.SymbolID, FilePath: plan.file,
@@ -1004,7 +1061,7 @@ func applyBatchPlans(plans []plannedBatchEdit, buffers map[string]*batchFileBuff
 				err = fmt.Errorf("file does not exist")
 				break
 			}
-			content, normalized, err = applyBatchFileToContent(plan.edit, buffer.content)
+			content, normalized, err = applyBatchFileToContent(plan, buffer.content, evidence)
 			if err == nil {
 				buffer.content = content
 			}
@@ -1029,7 +1086,7 @@ func applyBatchPlans(plans []plannedBatchEdit, buffers map[string]*batchFileBuff
 				err = fmt.Errorf("symbol file does not exist")
 				break
 			}
-			content, normalized, err = applyBatchSymbolToContent(plan.edit, plan.node, buffer.content)
+			content, normalized, err = applyBatchSymbolToContent(plan, buffer.content, evidence)
 			if err == nil {
 				buffer.content = content
 			}
@@ -1063,6 +1120,9 @@ func (s *Server) locateBatchSymbolsUnderLock(ctx context.Context, plans []planne
 		}
 		start, end, err := s.symbolLinesUnderLock(ctx, plan.node, plan.absPath, buffer.original)
 		if err != nil {
+			if plan.pendingReceipt = s.pendingLocateReceipt(ctx, plan.node, plan.absPath, err); plan.pendingReceipt != "" {
+				return i, errors.New(batchSymbolPendingMessage(plan.edit.SymbolID))
+			}
 			return i, fmt.Errorf("locate %s before batch commit: %w", plan.edit.SymbolID, err)
 		}
 		current := *plan.node
@@ -1107,6 +1167,10 @@ func (s *Server) runBatchTransaction(ctx context.Context, edits []batchEditItem,
 		observeEditSourceTerminal(ctx, committed, committed && (result.Error != "" || retErr != nil), result.DiskStatus == "rolled_back")
 	}()
 	receipt := state.snapshot()
+	physical := state.physical
+	if physical != nil && (len(edits) == 0 || slices.ContainsFunc(edits, func(e batchEditItem) bool { return e.kind() != "edit_file" })) {
+		return s.finishBatchTransaction(state, receipt, "aborted", "unchanged", "not_started", "physical batch requires nonempty existing-file text edits"), nil
+	}
 	plans := s.planBatchTransaction(ctx, edits, true)
 	for i, plan := range plans {
 		if plan.err != "" {
@@ -1128,14 +1192,23 @@ func (s *Server) runBatchTransaction(ctx context.Context, edits []batchEditItem,
 		receipt.Summary = batchSummary(receipt.Results)
 		return s.finishBatchTransaction(state, receipt, "aborted", "unchanged", "not_started", receipt.Results[0].Error), nil
 	}
-	defer release()
+	defer func() {
+		if release != nil {
+			release()
+		}
+	}()
 	if err := ctx.Err(); err != nil {
 		receipt.Results = batchFailureResults(plans, 0, "edit cancelled before commit: "+err.Error())
 		receipt.Summary = batchSummary(receipt.Results)
 		return s.finishBatchTransaction(state, receipt, "aborted", "unchanged", "not_started", receipt.Results[0].Error), nil
 	}
 
-	buffers, orderedPaths, readErr := s.readBatchBuffers(ctx, plans)
+	if physical != nil {
+		if err := physical.validateLease(ctx); err != nil {
+			return s.finishBatchTransaction(state, receipt, "aborted", "unchanged", "not_started", err.Error()), nil
+		}
+	}
+	buffers, orderedPaths, readErr := s.readBatchBuffers(ctx, plans, physical)
 	if readErr != nil {
 		receipt.Results = batchFailureResults(plans, 0, readErr.Error())
 		receipt.Summary = batchSummary(receipt.Results)
@@ -1146,51 +1219,68 @@ func (s *Server) runBatchTransaction(ctx context.Context, edits []batchEditItem,
 		receipt.Summary = batchSummary(receipt.Results)
 		return s.finishBatchTransaction(state, receipt, "aborted", "unchanged", "not_started", err.Error()), nil
 	}
-	results, _, applyErr := applyBatchPlans(plans, buffers)
+	evidence, _ := ctx.Value(batchHandoffKey{}).(*batchHandoffSlot)
+	results, _, applyErr := applyBatchPlans(plans, buffers, evidence)
 	receipt.Results = results
 	receipt.Summary = batchSummary(results)
 	if applyErr != nil {
 		return s.finishBatchTransaction(state, receipt, "aborted", "unchanged", "not_started", applyErr.Error()), nil
 	}
 	preparedProjections := s.prepareBatchProjections(ctx, buffers, orderedPaths)
-	if err := s.prepareBatchJournal(&receipt, buffers, orderedPaths); err != nil {
-		return s.finishBatchTransaction(state, receipt, "aborted", "unchanged", "not_started", "could not persist transaction journal: "+err.Error()), nil
-	}
-	receipt.Status, receipt.DiskStatus, receipt.GraphStatus = "prepared", "unchanged", "not_started"
-	state.publish(receipt, false)
-	if err := ctx.Err(); err != nil {
-		return s.finishBatchTransaction(state, receipt, "aborted", "unchanged", "not_started", "edit cancelled before commit: "+err.Error()), nil
-	}
+	if physical != nil {
+		if err := s.preparePhysicalBatch(ctx, state, &receipt, buffers, orderedPaths); err != nil {
+			return s.refusePhysicalBatch(ctx, state, receipt, err), nil
+		}
+		var revoke func()
+		ctx, revoke = bindPhysicalBatch(context.WithoutCancel(ctx), physical, receipt.Files, false)
+		defer revoke()
+	} else {
+		if err := s.prepareBatchJournal(&receipt, buffers, orderedPaths); err != nil {
+			return s.finishBatchTransaction(state, receipt, "aborted", "unchanged", "not_started", "could not persist transaction journal: "+err.Error()), nil
+		}
+		receipt.Status, receipt.DiskStatus, receipt.GraphStatus = "prepared", "unchanged", "not_started"
+		state.publish(receipt, false)
+		if err := ctx.Err(); err != nil {
+			return s.finishBatchTransaction(state, receipt, "aborted", "unchanged", "not_started", "edit cancelled before commit: "+err.Error()), nil
+		}
 
-	if mutation := checkoutMutationFromContext(ctx); mutation != nil {
-		if err := mutation.mutation.Prepare(ctx); err != nil {
-			return s.finishBatchTransaction(state, receipt, "aborted", "unchanged", "not_started", err.Error()), nil
+		if mutation := checkoutMutationFromContext(ctx); mutation != nil {
+			if err := mutation.mutation.Prepare(ctx); err != nil {
+				return s.finishBatchTransaction(state, receipt, "aborted", "unchanged", "not_started", err.Error()), nil
+			}
 		}
-	}
 
-	if mutation := checkoutMutationFromContext(ctx); mutation != nil {
-		if authority, ok := mutation.mutation.(checkoutBatchAuthority); ok {
-			receipt.CheckoutGeneration, receipt.HeadRef, receipt.HeadCommit, receipt.HeadTree = authority.BatchAuthority()
+		if mutation := checkoutMutationFromContext(ctx); mutation != nil {
+			if authority, ok := mutation.mutation.(checkoutBatchAuthority); ok {
+				receipt.CheckoutGeneration, receipt.HeadRef, receipt.HeadCommit, receipt.HeadTree = authority.BatchAuthority()
+			}
+			if err := s.persistBatchManifest(receipt); err != nil {
+				return s.finishBatchTransaction(state, receipt, "aborted", "unchanged", "not_started", err.Error()), nil
+			}
+			state.publish(receipt, false)
 		}
-		if err := s.persistBatchManifest(receipt); err != nil {
-			return s.finishBatchTransaction(state, receipt, "aborted", "unchanged", "not_started", err.Error()), nil
+
+		if err := ctx.Err(); err != nil {
+			return s.finishBatchTransaction(state, receipt, "aborted", "unchanged", "not_started", "edit cancelled before commit: "+err.Error()), nil
 		}
+
+		// The durable prepared journal remains the recovery authority. Live readers
+		// must not mistake that before-image journal for the current disk state.
+		receipt.Status, receipt.DiskStatus = "committing", "in_flight"
 		state.publish(receipt, false)
 	}
-
-	if err := ctx.Err(); err != nil {
-		return s.finishBatchTransaction(state, receipt, "aborted", "unchanged", "not_started", "edit cancelled before commit: "+err.Error()), nil
-	}
-
-	// The durable prepared journal remains the recovery authority. Live readers
-	// must not mistake that before-image journal for the current disk state.
-	receipt.Status, receipt.DiskStatus = "committing", "in_flight"
-	state.publish(receipt, false)
 
 	// Commit is deliberately non-cancellable. Once the first rename succeeds,
 	// every remaining write or rollback must run to a terminal disk state.
 	fileObservations = s.beginBatchFileObservations(ctx, receipt, buffers, orderedPaths)
-	finishCommitFailure := func(failedPath, message string) batchTransactionReceipt {
+	completed := 0
+	finishCommitFailure := func(failedPath string, cause error) batchTransactionReceipt {
+		message := cause.Error()
+		if physical != nil {
+			receipt.Results = markBatchCommitFailure(receipt.Results, failedPath, message)
+			receipt.Summary = batchSummary(receipt.Results)
+			return s.physicalWriteFailure(ctx, state, receipt, completed, cause)
+		}
 		status, rollbackErr := s.rollbackBatchReceipt(receipt, ctx)
 		if rollbackErr != nil {
 			message += "; " + rollbackErr.Error()
@@ -1213,7 +1303,7 @@ func (s *Server) runBatchTransaction(ctx context.Context, edits []batchEditItem,
 		}
 		var commitErr error
 		if err := guardCheckoutMutationPath(ctx, path); err != nil {
-			return finishCommitFailure(buffer.relPath, err.Error()), nil
+			return finishCommitFailure(buffer.relPath, err), nil
 		}
 		if !buffer.existsBefore {
 			if targetErr := s.validateBatchCreateTarget(ctx, path, buffer.relPath); targetErr != nil {
@@ -1225,8 +1315,11 @@ func (s *Server) runBatchTransaction(ctx context.Context, edits []batchEditItem,
 			_, commitErr = s.commitFileMutation(ctx, "batch_edit", "", "", buffer.relPath, path, buffer.content, buffer.mode, sourceMutationOperation{kind: batchForwardWrite, observation: fileObservations[path]})
 		}
 		if commitErr != nil {
-			message := fmt.Sprintf("could not commit %s: %v", buffer.relPath, commitErr)
-			return finishCommitFailure(buffer.relPath, message), nil
+			return finishCommitFailure(buffer.relPath, fmt.Errorf("could not commit %s: %w", buffer.relPath, commitErr)), nil
+		}
+		if physical != nil {
+			completed++
+			s.physicalStep("replaced", path)
 		}
 		observeEditSourceReplacement(ctx, buffer.original, buffer.content, buffer.existsBefore, true)
 	}
@@ -1236,31 +1329,36 @@ func (s *Server) runBatchTransaction(ctx context.Context, edits []batchEditItem,
 			continue
 		}
 		if err := guardCheckoutMutationPath(ctx, path); err != nil {
-			return finishCommitFailure(buffer.relPath, err.Error()), nil
+			return finishCommitFailure(buffer.relPath, err), nil
 		}
 		if _, commitErr := s.commitFileMutation(ctx, "batch_edit", "", "", buffer.relPath, path, nil, 0, sourceMutationOperation{kind: batchForwardRemove}); commitErr != nil {
-			message := fmt.Sprintf("could not commit %s: %v", buffer.relPath, commitErr)
-			return finishCommitFailure(buffer.relPath, message), nil
+			return finishCommitFailure(buffer.relPath, fmt.Errorf("could not commit %s: %w", buffer.relPath, commitErr)), nil
 		}
 		observeEditSourceEffect(ctx, buffer.existsBefore, true)
 	}
-	if syncErr := s.syncAcknowledgedBatchDirectories(ctx, batchPathDirectories(orderedPaths)...); syncErr != nil {
-		failedPath := buffers[orderedPaths[len(orderedPaths)-1]].relPath
-		message := "could not persist committed files: " + syncErr.Error()
-		return finishCommitFailure(failedPath, message), nil
-	}
-	observeEditSourceComplete(ctx) // all forward effects and directory durability completed
+	if physical != nil {
+		if !s.recordPhysicalCommit(ctx, state, &receipt) {
+			return state.snapshot(), nil
+		}
+		observeEditSourceComplete(ctx)
+	} else {
+		if syncErr := s.syncAcknowledgedBatchDirectories(ctx, batchPathDirectories(orderedPaths)...); syncErr != nil {
+			failedPath := buffers[orderedPaths[len(orderedPaths)-1]].relPath
+			return finishCommitFailure(failedPath, fmt.Errorf("could not persist committed files: %w", syncErr)), nil
+		}
+		observeEditSourceComplete(ctx) // all forward effects and directory durability completed
 
-	for i := range receipt.Results {
-		receipt.Results[i].Status = "applied"
-	}
-	receipt.Summary = batchSummary(receipt.Results)
-	receipt.Status, receipt.DiskStatus, receipt.GraphStatus = "committed", "committed", "pending"
-	receipt.Error = ""
-	state.publish(receipt, false)
-	if persistErr := s.persistBatchManifest(receipt); persistErr != nil {
-		receipt.Error = "disk committed; terminal journal update failed: " + persistErr.Error()
+		for i := range receipt.Results {
+			receipt.Results[i].Status = "applied"
+		}
+		receipt.Summary = batchSummary(receipt.Results)
+		receipt.Status, receipt.DiskStatus, receipt.GraphStatus = "committed", "committed", "pending"
+		receipt.Error = ""
 		state.publish(receipt, false)
+		if persistErr := s.persistBatchManifest(receipt); persistErr != nil {
+			receipt.Error = "disk committed; terminal journal update failed: " + persistErr.Error()
+			state.publish(receipt, false)
+		}
 	}
 	s.publishBatchProjections(context.WithoutCancel(ctx), state, receipt, preparedProjections)
 	for _, observation := range fileObservations {
@@ -1277,7 +1375,9 @@ func (s *Server) runBatchTransaction(ctx context.Context, edits []batchEditItem,
 			session.recordSymbol(plan.edit.SymbolID)
 		}
 	}
+	captureBatchHandoff(evidence, receipt, buffers)
 	s.refreshBatchGraphReleasing(ctx, state, release)
+	release = nil // graph admission took ownership of the frontier
 	return state.snapshot(), nil
 }
 
@@ -1297,6 +1397,12 @@ func waitBatchTransaction(ctx context.Context, state *batchTransactionState) bat
 // A replay may recover graph publication, but never repeats forward writes.
 func (s *Server) joinBatchTransaction(ctx context.Context, state *batchTransactionState) batchTransactionReceipt {
 	receipt := batchPublicationSnapshot(waitBatchTransaction(ctx, state), state.ownsPublication(), s.mutationReceiptState)
+	if state.physical != nil && (receipt.Status == "aborted" || receipt.Status == "recovery_conflict") && !state.stagesCleaned.Load() {
+		state.recoveryMu.Lock()
+		defer state.recoveryMu.Unlock()
+		s.resumePhysicalCleanup(ctx, state, receipt)
+		return receipt
+	}
 	if receipt.GraphStatus != "untracked" || ctx.Err() != nil {
 		return receipt
 	}
@@ -1319,9 +1425,10 @@ func (s *Server) batchTransactionStatus(ctx context.Context, transactionID strin
 		return batchTransactionReceipt{}, fmt.Errorf("transaction_id is required for status")
 	}
 	var receipt batchTransactionReceipt
+	var physical *physicalBatchJournal
 	value, live := s.batchTransactions.Load(id)
 	if !live {
-		persisted, found, err := readBatchManifest(id)
+		persisted, journal, found, err := readBatchJournal(id)
 		if err != nil {
 			return batchTransactionReceipt{}, err
 		}
@@ -1331,18 +1438,18 @@ func (s *Server) batchTransactionStatus(ctx context.Context, transactionID strin
 			if !found {
 				return batchTransactionReceipt{}, fmt.Errorf("transaction %q not found: no admission recorded; an outstanding request may still reach admission", id)
 			}
-			receipt = persisted
+			receipt, physical = persisted, journal
 		}
 	}
 	owned := false
 	if live {
 		state := value.(*batchTransactionState)
-		receipt = state.snapshot()
+		receipt, physical = state.snapshot(), state.physical
 		owned = state.ownsPublication()
 	} else if receipt.Status == "prepared" {
 		receipt.DiskStatus = "unknown"
 	}
-	if err := s.validateBatchCheckout(ctx, receipt); err != nil {
+	if err := s.validateBatchCheckout(ctx, receipt, physical); err != nil {
 		return batchTransactionReceipt{}, err
 	}
 	return batchPublicationSnapshot(receipt, owned, s.mutationReceiptState), nil
@@ -1408,7 +1515,8 @@ func applyBatchPublicationResult(receipt *batchTransactionReceipt, path string, 
 // Hold ticket references independently of the bounded receipt registry until
 // the durable batch verdict has been recorded.
 func (s *Server) batchSettlementTickets(receipt batchTransactionReceipt) map[string]*mutationReceipt {
-	if receipt.GraphStatus != "pending" {
+	// A failed member does not make the other members' outcomes terminal.
+	if receipt.GraphStatus != "pending" && !slices.ContainsFunc(receipt.Results, func(r batchEditResult) bool { return r.ReindexPending }) {
 		return nil
 	}
 	tickets := make(map[string]*mutationReceipt, len(receipt.Files))
@@ -1438,6 +1546,16 @@ func (s *Server) settleBatchPublication(ctx context.Context, state *batchTransac
 	state.graphMu.Lock()
 	defer state.graphMu.Unlock()
 	current := state.snapshot()
+	if current.GraphStatus == "failed" {
+		// The failed verdict is sticky, but the admitted siblings still settle.
+		for _, file := range current.Files {
+			if ticket, ok := tickets[file.ReindexReceipt]; ok {
+				applyBatchPublicationResult(&current, file.RelativePath, ticket.outcome(false))
+			}
+		}
+		s.finishBatchPublication(state, current)
+		return
+	}
 	if current.GraphStatus != "pending" {
 		return
 	}
@@ -1453,16 +1571,7 @@ func (s *Server) settleBatchPublication(ctx context.Context, state *batchTransac
 	}
 }
 
-// Compatibility entry for callers which do not own a source frontier.
-func (s *Server) beginBatchGraphRefresh(observationCtx context.Context, absPath string, transaction batchTransactionReceipt) mutationReindexOutcome {
-	admission := s.admitBatchGraphRefresh(observationCtx, absPath, transaction)
-	if admission.inlinePath != "" {
-		return mutationReindexOutcome{Reindexed: s.reindexFile(admission.inlinePath)}
-	}
-	return admission.immediate
-}
-
-func (s *Server) admitBatchGraphRefresh(observationCtx context.Context, absPath string, transaction batchTransactionReceipt) sourceMutationAdmission {
+func (s *Server) admitBatchGraphRefresh(observationCtx context.Context, absPath string, transaction batchTransactionReceipt) mutationReindexOutcome {
 	ctx := context.Background() // preserve the original scheduler's lifetime
 	if watcher := s.currentWatcher(); watcher != nil {
 		if scheduler, ok := watcher.(mutationScheduler); ok {
@@ -1478,17 +1587,17 @@ func (s *Server) admitBatchGraphRefresh(observationCtx context.Context, absPath 
 			ticket, err := scheduler.EnqueueToolMutation(indexer.WithPublicationRecord(ctx, publication), absPath)
 			lap.finish()
 			if err != nil {
-				return sourceMutationAdmission{immediate: mutationReindexOutcome{Err: err}}
+				return mutationReindexOutcome{Err: err}
 			}
 			if ticket != nil {
-				receipt := s.trackMutationTicket(ticket)
+				receipt := s.trackSessionMutationTicket(ticket, SessionIDFromContext(observationCtx))
 				s.bindBatchFilePublication(record, receipt.outcome(true))
 				s.bindReadRepairAdmission(absPath, ticket.PublicationRecord, receipt)
-				return sourceMutationAdmission{immediate: receipt.outcome(true)}
+				return receipt.outcome(true)
 			}
 		}
 	}
-	return sourceMutationAdmission{inlinePath: absPath}
+	return mutationReindexOutcome{}
 }
 
 // batchReceiptsPublished closes once every tracked receipt of files has
@@ -1521,8 +1630,7 @@ func (s *Server) batchReceiptsPublished(ctx context.Context, files []batchTransa
 }
 
 func (s *Server) waitBatchGraphReceipts(ctx context.Context, files []batchTransactionFile) {
-	deadline := time.Now().Add(s.mutationWaitDuration())
-	waitCtx, cancel := context.WithDeadline(ctx, deadline)
+	waitCtx, cancel := context.WithTimeout(ctx, s.mutationWaitDuration())
 	defer cancel()
 	var resumeIntent func()
 	for _, file := range files {
@@ -1541,15 +1649,13 @@ func (s *Server) waitBatchGraphReceipts(ctx context.Context, files []batchTransa
 		if !ok {
 			continue
 		}
-		remaining := time.Until(deadline)
-		if remaining <= 0 {
+		if waitCtx.Err() != nil {
 			return
 		}
 		waitLap := s.beginAcknowledgementLap(ctx, editAckReindexWait)
 		if resumeIntent == nil {
-			// All disk writes and admissions (including synchronous fallback)
-			// finished before this passive wait. Restore ordinary priority
-			// before the caller persists the durable receipt.
+			// All writes and admissions are done. Restore ordinary
+			// priority before persisting the durable receipt.
 			resumeIntent = suspendSourceMutationWriteIntent(ctx)
 			defer resumeIntent()
 			// Only waiting from here on: let other requests use this
@@ -1559,29 +1665,13 @@ func (s *Server) waitBatchGraphReceipts(ctx context.Context, files []batchTransa
 				return
 			}
 		}
-		remaining = time.Until(deadline)
-		if remaining <= 0 {
-			waitLap.finish()
-			return
-		}
-		timer := time.NewTimer(remaining)
-		// Preserve the bounded post-commit wait after successful admission,
-		// even if the caller canceled while committing. Already-admitted
-		// publication can still make this durable receipt fresh. The slow-lane
-		// admission above remains cancellation-aware and can leave it pending.
 		select {
 		case <-receipt.done:
-			waitLap.finish()
-			if !timer.Stop() {
-				select {
-				case <-timer.C:
-				default:
-				}
-			}
-		case <-timer.C:
+		case <-waitCtx.Done():
 			waitLap.finish()
 			return
 		}
+		waitLap.finish()
 	}
 }
 
@@ -1589,45 +1679,104 @@ func (s *Server) refreshBatchGraph(ctx context.Context, state *batchTransactionS
 	s.refreshBatchGraphReleasing(ctx, state, func() {})
 }
 
-// Original forward path ownership ends only after the full durable frontier
-// has been admitted. Publication/inline compatibility work cannot retain it.
+// The committed frontier stays locked until the publication owner admits it.
+// The owner, not the ACK, settles the journal even if admission is slow.
 func (s *Server) refreshBatchGraphReleasing(ctx context.Context, state *batchTransactionState, releasePaths func()) {
-	defer releasePaths()
-	// Acquire checkout authority before graphMu, matching the initial commit
-	// and prepared recovery. Waiting for a lease while holding graphMu would
-	// deadlock a committer that owns that lease and is admitting its ticket.
-	var admissionErr error
 	initial := state.snapshot()
-	if initial.CheckoutID != "" && initial.Status == "committed" && initial.GraphStatus != "fresh" {
-		live := false
-		if len(initial.Files) > 0 && initial.Files[0].ReindexReceipt != "" {
-			_, live = s.mutationReceiptState(initial.Files[0].ReindexReceipt)
+	if initial.Status != "committed" || initial.GraphStatus == "fresh" || initial.GraphStatus == "failed" {
+		defer releasePaths()
+		state.publish(initial, true)
+		return
+	}
+	if initial.CheckoutID != "" {
+		defer releasePaths()
+		s.admitCheckoutBatchGraph(ctx, state, initial)
+		return
+	}
+
+	// Cancellation of the source request cannot abandon a committed batch.
+	// One budget covers admission and any passive full-ACK wait.
+	now := time.Now()
+	var deadline time.Time
+	if freshness := s.sourceAckPolicy(ctx).freshness; freshness.requireFresh {
+		deadline = freshness.effectiveDeadline(now, ctx)
+	} else {
+		deadline = now.Add(s.mutationWaitDuration())
+	}
+	ackCtx, cancel := context.WithDeadline(context.WithoutCancel(ctx), deadline)
+	defer cancel()
+	_, done, admitted := s.admitBackground()
+	if !admitted {
+		defer releasePaths()
+		initial.GraphStatus = "failed"
+		outcome := mutationReindexOutcome{Err: errors.New("batch graph admission refused: server is closing")}
+		for _, file := range initial.Files {
+			applyBatchPublicationResult(&initial, file.RelativePath, outcome)
 		}
-		if !live {
-			var release func()
-			ctx, release, admissionErr = s.acquireBatchRecovery(ctx, initial)
-			defer release()
+		state.graphMu.Lock()
+		defer state.graphMu.Unlock()
+		s.finishBatchPublication(state, initial)
+		return
+	}
+	finished := make(chan struct{})
+	state.publicationOwners.Add(1)
+	go func() {
+		defer close(finished)
+		defer done()
+		defer state.publicationOwners.Add(-1)
+		defer releasePaths()
+		state.graphMu.Lock()
+		defer state.graphMu.Unlock()
+		s.publishCanonicalBatchGraph(ackCtx, state, releasePaths)
+	}()
+	select {
+	case <-finished:
+	case <-ackCtx.Done():
+		// Same-ID callers can also observe the committed ACK while the
+		// background owner continues admission or settlement.
+		state.doneOnce.Do(func() { close(state.done) })
+	}
+}
+
+func (s *Server) admitCheckoutBatchGraph(ctx context.Context, state *batchTransactionState, initial batchTransactionReceipt) {
+	// Acquire checkout authority before graphMu, matching commit and recovery.
+	var admissionErr error
+	live := false
+	if len(initial.Files) > 0 && initial.Files[0].ReindexReceipt != "" {
+		_, live = s.mutationReceiptState(initial.Files[0].ReindexReceipt)
+	}
+	if !live {
+		var release func()
+		held := checkoutMutationFromContext(ctx) != nil
+		ctx, release, admissionErr = s.acquireBatchRecovery(ctx, initial, state.physical)
+		defer release()
+		if admissionErr == nil && state.physical != nil && !held {
+			var unlock func()
+			ctx, unlock, admissionErr = lockPhysicalBatch(ctx, initial.Files)
+			if admissionErr == nil {
+				defer unlock()
+			}
 		}
 	}
 	state.graphMu.Lock()
 	defer state.graphMu.Unlock()
 
 	receipt := state.snapshot()
-	if receipt.Status != "committed" {
-		state.publish(receipt, true)
-		return
-	}
-	if receipt.GraphStatus == "fresh" {
+	if receipt.GraphStatus == "fresh" || receipt.GraphStatus == "failed" {
 		state.publish(receipt, true)
 		return
 	}
 
-	if receipt.CheckoutID != "" {
-		s.refreshCheckoutBatchGraph(ctx, state, receipt, admissionErr)
+	s.refreshCheckoutBatchGraph(ctx, state, receipt, admissionErr)
+}
+
+func (s *Server) publishCanonicalBatchGraph(ctx context.Context, state *batchTransactionState, releasePaths func()) {
+	receipt := state.snapshot()
+	if receipt.GraphStatus == "fresh" || receipt.GraphStatus == "failed" {
 		return
 	}
 	outcomes := make(map[string]mutationReindexOutcome, len(receipt.Files))
-	var inlinePaths []string
+	var reconcilePaths []string
 	// A replay keeps surviving ticket identities and re-admits only members
 	// whose publication was lost. After a restart that can be the whole set.
 	var paths []string
@@ -1679,34 +1828,33 @@ func (s *Server) refreshBatchGraphReleasing(ctx context.Context, state *batchTra
 						outcomes[path] = mutationReindexOutcome{Err: err}
 						continue
 					}
-					tracked := s.trackMutationTicket(tickets[filepath.Clean(path)])
+					tracked := s.trackSessionMutationTicket(tickets[filepath.Clean(path)], SessionIDFromContext(ctx))
 					outcomes[path] = tracked.outcome(true)
 					s.bindBatchFilePublication(observations[path], outcomes[path])
 				}
 			}
 		}
 	}
-	for i := range receipt.Files {
-		file := &receipt.Files[i]
-		if outcome, admitted := outcomes[file.Path]; admitted {
-			file.ReindexReceipt = outcome.Receipt
-			file.ReindexGeneration = outcome.Generation
+	for _, path := range paths {
+		if _, admitted := outcomes[path]; admitted {
 			continue
 		}
-		admission := s.admitBatchGraphRefresh(ctx, file.Path, receipt)
-		if admission.inlinePath != "" {
-			inlinePaths = append(inlinePaths, admission.inlinePath)
+		outcome := s.admitBatchGraphRefresh(ctx, path, receipt)
+		if outcome.Receipt == "" && outcome.Err == nil {
+			reconcilePaths = append(reconcilePaths, path)
+		} else {
+			outcomes[path] = outcome
 		}
-		outcome := admission.immediate
-		outcomes[file.Path] = outcome
+	}
+	s.admitBatchReconciliation(ctx, reconcilePaths, outcomes)
+	for i := range receipt.Files {
+		file := &receipt.Files[i]
+		outcome := outcomes[file.Path]
 		file.ReindexReceipt = outcome.Receipt
 		file.ReindexGeneration = outcome.Generation
 	}
 
 	releasePaths()
-	for _, path := range inlinePaths {
-		outcomes[path] = mutationReindexOutcome{Reindexed: s.reindexFile(path)}
-	}
 
 	// Admit the entire file set before waiting. The bounded wait is shared by
 	// the batch, rather than multiplied by the number of files.
@@ -1717,12 +1865,30 @@ func (s *Server) refreshBatchGraphReleasing(ctx context.Context, state *batchTra
 	if receipt.AckMode == string(config.EditAckLocal) {
 		policy.mode = config.EditAckLocal
 	}
-	if policy.freshness.requireFresh {
+	if !policy.local() {
+		updateBatchGraphOutcomes(&receipt, outcomes, s.mutationReceiptState)
+		// If ACK expires while waiting, the caller can see the tickets (or
+		// admission errors) without waiting for the terminal manifest write.
+		state.publish(receipt, false)
+	}
+	if policy.freshness.requireFresh && ctx.Err() == nil {
 		paths := make([]string, 0, len(receipt.Files))
+		var ownedReconciles []*mutationReceipt
 		for _, file := range receipt.Files {
 			paths = append(paths, file.Path)
+			if id := outcomes[file.Path].Receipt; id != "" {
+				if value, ok := s.mutationReceipts.Load(id); ok {
+					ticket := value.(*mutationReceipt)
+					if ticket.batchPending != nil {
+						ownedReconciles = append(ownedReconciles, ticket)
+					}
+				}
+			}
 		}
-		_ = s.awaitSourceAckTier(ctx, policy, paths, s.batchReceiptsPublished(ctx, receipt.Files))
+		// The transport margin was already applied to the original request,
+		// not to this shorter post-commit budget.
+		deadline, _ := ctx.Deadline()
+		_ = s.awaitSourceAckTierUntil(ctx, policy, paths, s.batchReceiptsPublished(ctx, receipt.Files), deadline, ownedReconciles...)
 	} else if !policy.local() {
 		s.waitBatchGraphReceipts(ctx, receipt.Files)
 	} else {
@@ -1732,12 +1898,17 @@ func (s *Server) refreshBatchGraphReleasing(ctx context.Context, state *batchTra
 		lap.applicable = false
 		lap.finish()
 	}
+	updateBatchGraphOutcomes(&receipt, outcomes, s.mutationReceiptState)
+	s.finishBatchPublication(state, receipt)
+}
+
+func updateBatchGraphOutcomes(receipt *batchTransactionReceipt, outcomes map[string]mutationReindexOutcome, lookup func(string) (mutationReindexOutcome, bool)) {
 	graphStatus := "fresh"
 	for i := range receipt.Files {
 		file := &receipt.Files[i]
 		outcome := outcomes[file.Path]
 		if file.ReindexReceipt != "" {
-			if latest, ok := s.mutationReceiptState(file.ReindexReceipt); ok {
+			if latest, ok := lookup(file.ReindexReceipt); ok {
 				outcome = latest
 				outcomes[file.Path] = latest
 			}
@@ -1754,12 +1925,9 @@ func (s *Server) refreshBatchGraphReleasing(ctx context.Context, state *batchTra
 			graphStatus = "failed"
 			file.ReindexReceipt = ""
 		}
-	}
-	for _, file := range receipt.Files {
-		applyBatchPublicationResult(&receipt, file.RelativePath, outcomes[file.Path])
+		applyBatchPublicationResult(receipt, file.RelativePath, outcome)
 	}
 	receipt.GraphStatus = graphStatus
-	s.finishBatchPublication(state, receipt)
 }
 
 func (s *Server) finishBatchPublication(state *batchTransactionState, receipt batchTransactionReceipt) {
@@ -1768,7 +1936,7 @@ func (s *Server) finishBatchPublication(state *batchTransactionState, receipt ba
 		receipt.CompletedAt = &now
 	}
 	tickets := s.batchSettlementTickets(receipt)
-	persistErr := s.persistBatchManifest(receipt)
+	persistErr := s.persistBatchJournal(receipt, state.physical)
 	if persistErr != nil {
 		if receipt.Error != "" {
 			receipt.Error += "; "
@@ -1801,8 +1969,11 @@ func (s *Server) finishBatchTransaction(state *batchTransactionState, receipt ba
 	receipt.Status, receipt.DiskStatus, receipt.GraphStatus, receipt.Error = status, diskStatus, graphStatus, message
 	now := time.Now().UTC()
 	receipt.CompletedAt = &now
-	persistErr := s.persistBatchManifest(receipt)
+	persistErr := s.persistBatchJournal(receipt, state.physical)
 	if persistErr != nil {
+		if state.physical != nil {
+			return state.physicalRetry(fmt.Errorf("terminal journal update failed: %w", persistErr))
+		}
 		if receipt.Error == "" {
 			receipt.Error = "terminal journal update failed: " + persistErr.Error()
 		} else {
@@ -1818,6 +1989,12 @@ func (s *Server) finishBatchTransaction(state *batchTransactionState, receipt ba
 
 func (s *Server) handleAtomicBatchEdit(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 	args := req.GetArguments()
+	if v, present := args["commit_evidence"]; present && v != batchHandoffV1 && v != batchHandoffV2 {
+		return NewStructuredErrorResult(StructuredError{
+			ErrorCode: ErrCodeInvalidArgument, Message: "unsupported commit_evidence version",
+			Data: map[string]any{"field": "commit_evidence", "accepted_values": []string{batchHandoffV1, batchHandoffV2}},
+		}), nil
+	}
 	transactionID := batchRequestID(args)
 	if batchStatusRequest(args) {
 		s.noteAcknowledgementParser(ctx, "not_applicable_text_splice")
@@ -1837,7 +2014,7 @@ func (s *Server) handleAtomicBatchEdit(ctx context.Context, req mcp.CallToolRequ
 		return batchEditInvalidArgumentResult(err), nil
 	}
 	if len(edits) == 0 {
-		return mcp.NewToolResultError("edits array is empty"), nil
+		return batchEditInvalidArgumentResult(&batchEditDroppedError{total: 0}), nil
 	}
 	if dryRun, _ := args["dry_run"].(bool); dryRun {
 		s.noteAcknowledgementParser(ctx, "not_applicable_text_splice")
@@ -1888,9 +2065,14 @@ func (s *Server) handleAtomicBatchEdit(ctx context.Context, req mcp.CallToolRequ
 		})
 	}
 
+	ctx, handoff := requestBatchHandoff(ctx, req)
 	receipt, err := s.runBatchTransaction(ctx, edits, batchExecutionID(ctx, args))
 	if err != nil {
 		return mcp.NewToolResultError(err.Error()), nil
+	}
+	// Capture precedes graph publication; report the same status as the final reply.
+	if handoff != nil && handoff.data != nil && handoff.version == batchHandoffV2 {
+		handoff.data.GraphStatus = receipt.GraphStatus
 	}
 	response := s.batchProjectionResponse(receipt)
 	if isCompact(req) {
@@ -1904,7 +2086,8 @@ func (s *Server) handleAtomicBatchEdit(ctx context.Context, req mcp.CallToolRequ
 			fmt.Fprintf(&out, "%s %s %s\n", result.Op, target, result.Status)
 		}
 		out.WriteString(response.referenceLine())
-		return mcp.NewToolResultText(out.String()), nil
+		return handoff.attach(mcp.NewToolResultText(out.String())), nil
 	}
-	return s.respondJSONOrTOON(ctx, req, response)
+	result, err := s.respondJSONOrTOON(ctx, req, response)
+	return handoff.attach(result), err
 }

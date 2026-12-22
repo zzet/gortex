@@ -185,6 +185,17 @@ type deferredTypeUse struct {
 
 func (e *TypeScriptExtractor) Extract(filePath string, src []byte) (*parser.ExtractionResult, error) {
 	lang, qAll := e.grammarFor(filePath)
+	return e.extractWithGrammar(filePath, src, lang, qAll)
+}
+
+// ExtractTSX extracts src using the TSX grammar regardless of filePath's
+// extension, so embedded `<script lang="tsx">` blocks keep their virtual
+// `#script:<line>` path while parsing JSX cleanly.
+func (e *TypeScriptExtractor) ExtractTSX(filePath string, src []byte) (*parser.ExtractionResult, error) {
+	return e.extractWithGrammar(filePath, src, e.tsxLang, e.tsxQAll)
+}
+
+func (e *TypeScriptExtractor) extractWithGrammar(filePath string, src []byte, lang *sitter.Language, qAll *parser.PreparedQuery) (*parser.ExtractionResult, error) {
 	tree, err := parser.ParseFile(src, lang)
 	if err != nil {
 		return nil, err
@@ -204,6 +215,7 @@ func (e *TypeScriptExtractor) Extract(filePath string, src []byte) (*parser.Extr
 	result.Nodes = append(result.Nodes, fileNode)
 	recordJSExports(root, src, fileNode)
 	var scopes jsScopeCache
+	types := make(paramTypeDecls)
 
 	imports := map[string]string{}
 	arrowNames := map[string]bool{}
@@ -272,6 +284,7 @@ func (e *TypeScriptExtractor) Extract(filePath string, src []byte) (*parser.Extr
 			registerObjMember(e.emitArrowField(m, filePath, fileID, src, result))
 
 		case m.Captures["class.def"] != nil:
+			types.record(m.Captures["class.name"])
 			classID := e.emitClass(m, filePath, fileID, src, result)
 			def := m.Captures["class.def"]
 			if def.Node != nil && classID != "" {
@@ -280,12 +293,15 @@ func (e *TypeScriptExtractor) Extract(filePath string, src []byte) (*parser.Extr
 			}
 
 		case m.Captures["iface.def"] != nil:
+			types.record(m.Captures["iface.name"])
 			e.emitInterface(m, filePath, fileID, src, result, seenIDs)
 
 		case m.Captures["type.def"] != nil:
+			types.record(m.Captures["type.name"])
 			e.emitTypeAlias(m, filePath, fileID, src, result)
 
 		case m.Captures["enum.def"] != nil:
+			types.record(m.Captures["enum.name"])
 			e.emitEnum(m, filePath, fileID, src, result)
 
 		case m.Captures["import.def"] != nil:
@@ -348,6 +364,8 @@ func (e *TypeScriptExtractor) Extract(filePath string, src []byte) (*parser.Extr
 			})
 		}
 	})
+
+	types.bindParams(result, imports, "")
 
 	// Tier 0b: single per-class walk dispatching three concerns at
 	// once — @Inject consumer edges, NestJS dynamic-module factory
@@ -701,6 +719,7 @@ func (e *TypeScriptExtractor) Extract(filePath string, src []byte) (*parser.Extr
 	captureVuexDispatch(result, root, filePath, src)
 	captureExpressInlineHandlers(result, root, filePath, src)
 	captureReactContextRefs(result, root, filePath, src)
+	captureVueSFCImportRefs(result, root, filePath, fileID, src)
 	return result, nil
 }
 

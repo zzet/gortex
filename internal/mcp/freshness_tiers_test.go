@@ -1,3 +1,5 @@
+//go:build !gortex_mcp_sharded || gortex_mcp_shard1
+
 package mcp
 
 import (
@@ -9,7 +11,6 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 
@@ -57,22 +58,6 @@ func TestFreshnessFieldsHaveOneProducer(t *testing.T) {
 			return true
 		})
 	}
-}
-
-type watchedTierFixture struct {
-	mutationTestWatcher
-	mu    sync.RWMutex
-	paths map[string]indexer.MutationTierState
-}
-
-func (w *watchedTierFixture) TierPaths() map[string]indexer.MutationTierState {
-	w.mu.RLock()
-	defer w.mu.RUnlock()
-	copyPaths := make(map[string]indexer.MutationTierState, len(w.paths))
-	for path, state := range w.paths {
-		copyPaths[path] = state
-	}
-	return copyPaths
 }
 
 func TestRequireFreshWaitsForRelationsOnWatchedPrimary(t *testing.T) {

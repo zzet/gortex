@@ -14,10 +14,10 @@ func (s *Store) AppendReaderPoolMetrics(snapshot *viewmetrics.Snapshot) {
 		return
 	}
 	if snapshot.Gauges == nil {
-		snapshot.Gauges = make(map[string]int64, 2)
+		snapshot.Gauges = make(map[string]int64, 3)
 	}
 	if snapshot.Durations == nil {
-		snapshot.Durations = make(map[string]viewmetrics.DurationStat, 2)
+		snapshot.Durations = make(map[string]viewmetrics.DurationStat, 3)
 	}
 	sample := func(label string, db *sql.DB) {
 		stats := db.Stats()
@@ -29,8 +29,11 @@ func (s *Store) AppendReaderPoolMetrics(snapshot *viewmetrics.Snapshot) {
 		}
 	}
 	sample("interactive", s.db)
-	// In-memory stores share the interactive handle with background and writer.
+	// In-memory stores share the interactive handle with all other pools.
 	if s.backgroundDB != nil && s.backgroundDB != s.db && s.backgroundDB != s.writerDB {
 		sample("background", s.backgroundDB)
+	}
+	if s.catalogDB != nil && s.catalogDB != s.db && s.catalogDB != s.backgroundDB && s.catalogDB != s.writerDB {
+		sample("catalog", s.catalogDB)
 	}
 }

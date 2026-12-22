@@ -1,3 +1,5 @@
+//go:build !gortex_indexer_sharded || gortex_indexer_shard1
+
 package indexer
 
 import (
@@ -40,6 +42,38 @@ func benchWrite(b *testing.B, path, content string) {
 	}
 	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
 		b.Fatal(err)
+	}
+}
+
+// BenchmarkResolutionUnchangedForPoints measures a warm caller save with
+// 64 configs sharing directory ancestors, including a submodule-style gitdir.
+func BenchmarkResolutionUnchangedForPoints(b *testing.B) {
+	for _, submodule := range []bool{false, true} {
+		b.Run(fmt.Sprintf("submodule=%t", submodule), func(b *testing.B) {
+			root := b.TempDir()
+			benchWrite(b, filepath.Join(root, ".git", "HEAD"), "ref: refs/heads/main\n")
+			if submodule {
+				benchWrite(b, filepath.Join(root, ".git/modules/packages/HEAD"), "ref: refs/heads/main\n")
+				benchWrite(b, filepath.Join(root, "packages/.git"), "gitdir: ../.git/modules/packages\n")
+			}
+			for i := range 64 {
+				benchWrite(b, filepath.Join(root, fmt.Sprintf("packages/group%d/app%d/tsconfig.json", i%4, i)), `{"compilerOptions":{"baseUrl":"."}}`)
+			}
+			points := []string{filepath.Join(root, "packages/group0/app0/src/page.ts")}
+			benchWrite(b, points[0], "export const page = 1")
+			// Exercise the stable-stat fast path rather than the racy write window.
+			now := time.Now().Add(time.Hour)
+			inputs, err := discoverResolutionInputsWithClock(root, nil, func() time.Time { return now })
+			if err != nil || len(inputs.reads) != 64 {
+				b.Fatalf("expected 64 inputs: %v", err)
+			}
+			b.ReportAllocs()
+			for b.Loop() {
+				if !inputs.unchangedForPoints(root, points, nil) {
+					b.Fatal("unchanged save required discovery")
+				}
+			}
+		})
 	}
 }
 

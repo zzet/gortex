@@ -409,6 +409,9 @@ type ViewGenerationFilter struct {
 	// longer names a dedicated graph. This is the durable retirement backlog
 	// left when graph deletion wins a race with process shutdown.
 	MissingGraph bool
+	// ExcludeContractAttached omits contract_analysis generations that are
+	// still referenced by live contract attachments.
+	ExcludeContractAttached bool
 	// OwnerKind restricts the scan to one owner vocabulary. Empty accepts all
 	// of them.
 	OwnerKind string

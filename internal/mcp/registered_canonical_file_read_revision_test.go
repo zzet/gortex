@@ -1,3 +1,5 @@
+//go:build !gortex_mcp_sharded || gortex_mcp_shard1
+
 package mcp
 
 import (
@@ -20,7 +22,8 @@ import (
 // An unrelated SQL write moves the store revision while a file read holds its
 // checked rows. Both file metadata reads may answer only with definitions
 // proven again from the request's unchanged canonical bytes, and must keep
-// the refusal when those bytes, their checkout or their owner moved. Another
+// the refusal when those bytes, their checkout or their owner moved, as a
+// typed retryable projection_superseded result. Another
 // file's edit is not a move of this file: the projection registry is
 // process-wide, so under concurrent editing in any repository its snapshot
 // is replaced while nearly every read holds its rows.
@@ -199,6 +202,9 @@ func testRegisteredCanonicalFileReadAfterUnrelatedSQLRevision(t *testing.T, tool
 	if transition != "same_file" && !strings.HasPrefix(transition, "other_file_owner") {
 		require.True(t, result.IsError, "unproved canonical data must keep the refusal: %s", resultText(result))
 		require.Contains(t, resultText(result), graph.ErrContractProjectionStale.Error())
+		// The refused read served nothing, so both tools tell the caller
+		// it may retry rather than ending the read with an untyped error.
+		requireReadFreshnessContract(t, result, string(ErrCodeProjectionSuperseded))
 		return
 	}
 	requireCanonicalDefinitionRows(t, tool, result, physical)
@@ -221,50 +227,4 @@ func (w selectionProbeWatcher) StormActiveForFile(path string) bool {
 		}
 	}
 	return false
-}
-
-func requireCanonicalFileReadPartial(t *testing.T, tool string, result *mcplib.CallToolResult) {
-	t.Helper()
-	if tool == "get_file_summary" {
-		requireCanonicalSummaryPartial(t, result)
-		return
-	}
-	requireCanonicalEditingContextPartial(t, result)
-}
-
-func requireCanonicalEditingContextPartial(t *testing.T, result *mcplib.CallToolResult) {
-	t.Helper()
-	require.False(t, result.IsError, "unchanged, independently checked canonical file should return partial data: %s", resultText(result))
-	fields := extractTextResult(t, result)
-	require.NotEmpty(t, fields["file"])
-	require.Contains(t, resultText(result), "main.go::Target")
-	require.Contains(t, resultText(result), "main.go::Neighbor")
-	require.Empty(t, fields["imports"])
-	require.Empty(t, fields["calls"])
-	require.Empty(t, fields["called_by"])
-	fresh, ok := fields["freshness"].(map[string]any)
-	require.True(t, ok)
-	require.Equal(t, "pending", fresh["graph_freshness"])
-	require.Equal(t, "store_busy", fresh["reason"])
-	require.Equal(t, false, fresh["complete"])
-	require.NotEqual(t, true, fresh["readback_exact"])
-}
-
-// requireCanonicalSummaryPartial accepts only the definitions proven from the
-// canonical bytes. The rejected SQL rows supply no edges or dependents.
-func requireCanonicalSummaryPartial(t *testing.T, result *mcplib.CallToolResult) {
-	t.Helper()
-	require.False(t, result.IsError, "unchanged, independently checked canonical file should return partial data: %s", resultText(result))
-	fields := extractTextResult(t, result)
-	require.Contains(t, resultText(result), "main.go::Target")
-	require.Contains(t, resultText(result), "main.go::Neighbor")
-	require.Empty(t, fields["edges"])
-	require.EqualValues(t, 0, fields["total_edges"])
-	require.Empty(t, fields["dependents"])
-	fresh, ok := fields["freshness"].(map[string]any)
-	require.True(t, ok)
-	require.Equal(t, "pending", fresh["graph_freshness"])
-	require.Equal(t, "store_busy", fresh["reason"])
-	require.Equal(t, false, fresh["complete"])
-	require.NotEqual(t, true, fresh["readback_exact"])
 }

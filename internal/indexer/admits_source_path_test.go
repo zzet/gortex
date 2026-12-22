@@ -1,3 +1,5 @@
+//go:build !gortex_indexer_sharded || gortex_indexer_shard2
+
 package indexer
 
 import (
@@ -37,4 +39,11 @@ func TestAdmitsSourcePathMatchesTheTrackedTree(t *testing.T) {
 	require.False(t, idx.AdmitsSourcePath(throughLink), "a file reached through a link that leaves the root")
 	require.False(t, idx.AdmitsSourcePath(root), "the root itself is not a source file")
 	require.False(t, (*Indexer)(nil).AdmitsSourcePath(tracked))
+
+	for _, path := range []string{tracked, excluded, foreign} {
+		require.NoError(t, os.Remove(path))
+	}
+	require.True(t, idx.AdmitsSourcePath(tracked), "a deleted file is still in the tracked tree")
+	require.False(t, idx.AdmitsSourcePath(excluded), "deletion does not override ignore rules")
+	require.False(t, idx.AdmitsSourcePath(throughLink), "a deleted file cannot escape through a linked parent")
 }

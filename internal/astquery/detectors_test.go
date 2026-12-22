@@ -288,22 +288,22 @@ func TestListDetectors_TenBundled(t *testing.T) {
 	names := ListDetectors()
 	require.GreaterOrEqual(t, len(names), 10, "expected at least 10 bundled detectors")
 	want := map[string]bool{
-		"error-not-wrapped":           false,
-		"sql-string-concat":           false,
-		"weak-crypto":                 false,
-		"panic-in-library":            false,
-		"goroutine-without-recover":   false,
-		"http-client-no-timeout":      false,
-		"hardcoded-secret":            false,
-		"empty-catch":                 false,
-		"java-string-equality":        false,
-		"python-mutable-default-arg":  false,
-		"unsafe-rust-unwrap":          false,
-		"unsafe-rust-panic-macro":     false,
-		"unsafe-rust-assert-macro":    false,
-		"unsafe-rust-block":           false,
-		"unsafe-python-assert":        false,
-		"unsafe-js-throw":             false,
+		"error-not-wrapped":          false,
+		"sql-string-concat":          false,
+		"weak-crypto":                false,
+		"panic-in-library":           false,
+		"goroutine-without-recover":  false,
+		"http-client-no-timeout":     false,
+		"hardcoded-secret":           false,
+		"empty-catch":                false,
+		"java-string-equality":       false,
+		"python-mutable-default-arg": false,
+		"unsafe-rust-unwrap":         false,
+		"unsafe-rust-panic-macro":    false,
+		"unsafe-rust-assert-macro":   false,
+		"unsafe-rust-block":          false,
+		"unsafe-python-assert":       false,
+		"unsafe-js-throw":            false,
 	}
 	for _, n := range names {
 		if _, ok := want[n]; ok {
