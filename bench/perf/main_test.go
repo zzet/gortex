@@ -183,11 +183,11 @@ func TestMustMarshalJSON_RoundTrip(t *testing.T) {
 
 func TestFmtMs_Buckets(t *testing.T) {
 	cases := map[float64]string{
-		0:       "—",
-		0.25:    "0.25ms",
-		3.7:     "3.7ms",
-		1500:    "1.50s",
-		60_000:  "60.00s",
+		0:      "—",
+		0.25:   "0.25ms",
+		3.7:    "3.7ms",
+		1500:   "1.50s",
+		60_000: "60.00s",
 	}
 	for in, want := range cases {
 		if got := fmtMs(in); got != want {
@@ -198,11 +198,11 @@ func TestFmtMs_Buckets(t *testing.T) {
 
 func TestFmtBytes_Buckets(t *testing.T) {
 	cases := map[int64]string{
-		0:                "—",
-		-1:               "—",
-		512:              "512B",
-		2048:             "2.0KB",
-		3 * 1024 * 1024:  "3.0MB",
+		0:                      "—",
+		-1:                     "—",
+		512:                    "512B",
+		2048:                   "2.0KB",
+		3 * 1024 * 1024:        "3.0MB",
 		2 * 1024 * 1024 * 1024: "2.00GB",
 	}
 	for in, want := range cases {

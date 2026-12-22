@@ -1,3 +1,5 @@
+//go:build !gortex_mcp_sharded || gortex_mcp_shard1
+
 package mcp
 
 import (
@@ -9,22 +11,8 @@ import (
 	"github.com/mark3labs/mcp-go/mcp"
 	"github.com/stretchr/testify/require"
 
-	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
 )
-
-// Any symbol join would consult the stale selected/base graph and incorrectly
-// imply that it describes the currently pending checkout. Other reader calls
-// also fail because the embedded interface deliberately has no implementation.
-type pendingDetectReader struct {
-	graph.Reader
-	reads int
-}
-
-func (r *pendingDetectReader) GetFileNodes(string) []*graph.Node {
-	r.reads++
-	panic("pending checkout detection must not read graph symbols")
-}
 
 func TestDetectChangesPendingCheckoutDoesNotReadGraph(t *testing.T) {
 	stack := newViewStack(t)

@@ -42,16 +42,29 @@ func TestConsumerCensusScoresAReportWithConsumerErrors(t *testing.T) {
 		row.PostACKAttempts, row.Assessed, row.SilentStale = 3, 3, measured(1, "answers")
 		record.Consumers["consumer_rename"] = row
 	}
-	// Every scored case keeps edit 1's errors: 398 clean rows of two assessed
+	// Incomplete reports keep edit 1's errors: 398 clean rows of two assessed
 	// answers plus verify's two, and five unassessed answers from seven errors.
 	for _, test := range []struct {
 		name                           string
+		complete                       bool
 		mutate                         func(*editProbeReport)
 		state, reason                  string
 		code, failed, scored, assessed int
 		stale, unownedStale, dead      int
 		unowned                        []int
 	}{
+		{name: "clean", complete: true, state: "clean", scored: 100, assessed: 800},
+		{name: "no own ACK binding", complete: true, state: "no_result", code: 2, reason: "consumer_own_ack", mutate: func(p *editProbeReport) {
+			for i := range p.Records {
+				p.Records[i].ConsumerOwnACK = nil
+			}
+		}},
+		// Both assessed answers matched. Only the measured stale count disagrees.
+		{name: "inconsistent measured stale count", complete: true, state: "no_result", code: 2, reason: "edit 4 consumer_detect has inconsistent answer counts", mutate: func(p *editProbeReport) {
+			row := p.Records[4].Consumers["consumer_detect"]
+			row.SilentStale = measured(1, "answers")
+			p.Records[4].Consumers["consumer_detect"] = row
+		}},
 		{name: "consumer errors", state: "errors_present", failed: 1, scored: 100, assessed: 798, dead: 100},
 		{name: "assessed silent stale", state: "silent_stale", code: 1, failed: 2, scored: 100, assessed: 799, stale: 1, dead: 100,
 			mutate: func(p *editProbeReport) { staleRename(&p.Records[2]) }},
@@ -98,22 +111,6 @@ func TestConsumerCensusScoresAReportWithConsumerErrors(t *testing.T) {
 					record.Consumers[name] = editConsumerObservation{State: "subject_observed", RequestedMode: row.RequestedMode, Attempts: 3, PostACKAttempts: 2, Assessed: 2, SubjectMatches: 2, SilentStale: measured(0, "answers")}
 				}
 			}
-			// Edit 1: verify has two assessed and two errored post-ACK answers
-			// plus one pre-ACK error; dead code never got an assessed answer.
-			unassessed := unavailable("answers", "consumer coverage missing, unsupported, failed or unassessed")
-			verify := probe.Records[1].Consumers["consumer_verify"]
-			verify.Attempts, verify.PostACKAttempts, verify.Assessed, verify.Pending, verify.SubjectMatches = 6, 4, 2, 1, 1
-			verify.Unassessed, verify.Errors, verify.SilentStale = 2, 3, unassessed
-			probe.Records[1].Consumers["consumer_verify"] = verify
-			probe.Records[1].Consumers["consumer_dead_code"] = editConsumerObservation{State: "error", RequestedMode: verify.RequestedMode, Attempts: 4, PostACKAttempts: 3, Unassessed: 3, Errors: 4, SilentStale: unassessed}
-			if !editConsumersFailure(probe.Records[1].Consumers) {
-				t.Fatal("fixture edit 1 does not fail the any-error consumer rule")
-			}
-			if test.mutate != nil {
-				test.mutate(probe)
-			}
-
-			failure := "edit 1: relation consumer observations incomplete, unsupported or incorrect"
 			report := sampleReport(t)
 			report.Workload.Scenario, report.Workload.Agents, report.Workload.EditAgents = editProbeScenario, 0, 1
 			report.Workload.SessionModel = plan.SessionModel
@@ -122,8 +119,27 @@ func TestConsumerCensusScoresAReportWithConsumerErrors(t *testing.T) {
 				t.Fatal(err)
 			}
 			report.Phases[0].Name, report.Phases[0].SessionModel = editProbeScenario, plan.SessionModel
-			report.Phases[0].Errors, report.Phases[0].EditProbe = []string{failure}, probe
-			report.Errors, report.Complete = []string{editProbeScenario + ": " + failure}, false
+			report.Phases[0].EditProbe = probe
+			if !test.complete {
+				// Edit 1: verify has two assessed and two errored post-ACK answers
+				// plus one pre-ACK error; dead code never got an assessed answer.
+				unassessed := unavailable("answers", "consumer coverage missing, unsupported, failed or unassessed")
+				verify := probe.Records[1].Consumers["consumer_verify"]
+				verify.Attempts, verify.PostACKAttempts, verify.Assessed, verify.Pending, verify.SubjectMatches = 6, 4, 2, 1, 1
+				verify.Unassessed, verify.Errors, verify.SilentStale = 2, 3, unassessed
+				probe.Records[1].Consumers["consumer_verify"] = verify
+				probe.Records[1].Consumers["consumer_dead_code"] = editConsumerObservation{State: "error", RequestedMode: verify.RequestedMode, Attempts: 4, PostACKAttempts: 3, Unassessed: 3, Errors: 4, SilentStale: unassessed}
+				if !editConsumersFailure(probe.Records[1].Consumers) {
+					t.Fatal("fixture edit 1 does not fail the any-error consumer rule")
+				}
+				failure := "edit 1: relation consumer observations incomplete, unsupported or incorrect"
+				report.Phases[0].Errors = []string{failure}
+				report.Errors, report.Complete = []string{editProbeScenario + ": " + failure}, false
+			}
+			if test.mutate != nil {
+				test.mutate(probe)
+			}
+
 			dir := t.TempDir()
 			path, out := filepath.Join(dir, "report.json"), filepath.Join(dir, "census.json")
 			if err := writeReport(path, report); err != nil {
@@ -150,10 +166,21 @@ func TestConsumerCensusScoresAReportWithConsumerErrors(t *testing.T) {
 			if got.State != test.state || code != test.code || !strings.Contains(got.Reason, test.reason) {
 				t.Fatalf("state %q exit %d, want %q exit %d (reason %q):\n%s", got.State, code, test.state, test.code, test.reason, data)
 			}
+			if got.LoadComplete != test.complete {
+				t.Fatalf("load_complete = %t, want %t", got.LoadComplete, test.complete)
+			}
 			if test.state == "no_result" {
 				return
 			}
-			if got.LoadComplete || got.ConsumerRuleFailures != test.failed || got.ScoredOrdinals != test.scored || got.Assessed != test.assessed ||
+			if test.state == "clean" {
+				if got.Reason != "" || got.ScoredOrdinals != test.scored || got.Assessed != test.assessed || len(got.Consumers) != 4 ||
+					got.ConsumerRuleFailures != 0 || got.SilentStale != 0 || got.Unassessed != 0 || got.Errors != 0 ||
+					len(got.UnownedOrdinals) != 0 || got.UnownedSilentStale != 0 {
+					t.Fatalf("unexpected clean census:\n%s", data)
+				}
+				return
+			}
+			if got.ConsumerRuleFailures != test.failed || got.ScoredOrdinals != test.scored || got.Assessed != test.assessed ||
 				got.SilentStale != test.stale || got.Unassessed != 5 || got.Errors != 7 ||
 				!slices.Equal(got.UnownedOrdinals, test.unowned) || got.UnownedSilentStale != test.unownedStale {
 				t.Fatalf("census did not score and disclose the errors:\n%s", data)

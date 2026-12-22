@@ -1,3 +1,5 @@
+//go:build !gortex_indexer_sharded || gortex_indexer_shard2
+
 package indexer
 
 import (
@@ -32,13 +34,6 @@ func (b refusingFoldBackend) RebaseViewGeneration(ctx context.Context, generatio
 }
 
 func (b refusingFoldBackend) StepRetryable(err error) bool { return b.inner.StepRetryable(err) }
-
-type refusingFold struct {
-	chainFoldSteps
-	err error
-}
-
-func (f refusingFold) Step(context.Context) (bool, error) { return false, f.err }
 
 // The watch logs the first refusal, a change of cause and a summary per
 // interval, and reports starvation once no step committed for its limit.

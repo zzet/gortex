@@ -471,12 +471,19 @@ type csharpTypeUse struct {
 // rewrite, which would discard the grammar's handling on files that don't need
 // it and can unbalance braces when both branches are forced live.
 func (e *CSharpExtractor) Extract(filePath string, src []byte) (*parser.ExtractionResult, error) {
-	res, _, err := e.extractCSharp(filePath, src)
+	src, marked := csharpUnmarkDirectives(src)
+	return e.extractWithDirectives(filePath, src, !marked)
+}
+
+// extractWithDirectives selects between the native and directive-blanked
+// parses. Only a complete, unmarked C# file can supply member types.
+func (e *CSharpExtractor) extractWithDirectives(filePath string, src []byte, asWritten bool) (*parser.ExtractionResult, error) {
+	res, _, err := e.extractCSharpSource(filePath, src, asWritten)
 	if err != nil {
 		return nil, err
 	}
 	if hasCSharpConditional(src) {
-		if alt, _, altErr := e.extractCSharp(filePath, blankConditionalDirectives(src)); altErr == nil && csharpSymbolCount(alt) > csharpSymbolCount(res) {
+		if alt, _, altErr := e.extractCSharpSource(filePath, blankConditionalDirectives(src), false); altErr == nil && csharpSymbolCount(alt) > csharpSymbolCount(res) {
 			return alt, nil
 		}
 	}
@@ -507,7 +514,9 @@ func csharpSymbolCount(r *parser.ExtractionResult) int {
 	return n
 }
 
-func (e *CSharpExtractor) extractCSharp(filePath string, src []byte) (*parser.ExtractionResult, bool, error) {
+// extractCSharpSource extracts one parse of src. asWritten is false for
+// a marked file's native parse, a directive-blanked parse or a Razor block.
+func (e *CSharpExtractor) extractCSharpSource(filePath string, src []byte, asWritten bool) (*parser.ExtractionResult, bool, error) {
 	tree, err := parser.ParseFile(src, e.lang)
 	if err != nil {
 		return nil, false, err
@@ -1224,7 +1233,9 @@ func (e *CSharpExtractor) extractCSharp(filePath string, src []byte) (*parser.Ex
 	// Member accesses ride the same deferred machinery as calls — the
 	// receiver-typing ladder needs the finished tenv.
 	emitCSharpMemberAccesses(accesses, src, filePath, funcRanges,
-		tenvByOwner, builtinsByOwner, result)
+		tenvByOwner, builtinsByOwner, result,
+		&csharpMemberReceivers{src: src, filePath: filePath, result: result, aliases: fileAliases,
+			off: !asWritten || !csharpMemberReceiversAllowed(root, src)})
 
 	// Field-identifier uses reuse the same shadow indexes the receiver
 	// stamps consulted: every DECLARED local by name (typed or not — tenv

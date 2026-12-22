@@ -1,3 +1,5 @@
+//go:build !gortex_indexer_sharded || gortex_indexer_shard2
+
 package indexer
 
 import (
@@ -13,26 +15,6 @@ import (
 
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
 )
-
-// idleRetirementLifecycle is the daemon's gated shape over a backlog of
-// failed generations, with no foreground work at all.
-func idleRetirementLifecycle(t *testing.T, generations, nodes int) (*CheckoutLifecycle, *ViewBuildGate, []int64) {
-	t.Helper()
-	fixture := newSparseBuildFlightFixture(t)
-	template := payloadRequestForBuild(fixture.request)
-	l := newGenerationRetirementLifecycle(fixture.store, time.Now())
-	gate := NewViewBuildGate()
-	gate.Open()
-	l.SetBuildGate(gate)
-	l.foregroundWork = func() (string, time.Time) { return "", time.Time{} }
-	var ids []int64
-	for i := 0; i < generations; i++ {
-		id := seedRetirementPayload(t, fixture.store, template, fmt.Sprintf("idle-%d", i), nodes, 0)
-		ids = append(ids, id)
-		l.owed[id] = struct{}{}
-	}
-	return l, gate, ids
-}
 
 // A quiet checkout selects wide quanta; the gaps between foreground saves
 // retain narrow quanta. Assert committed row policy without a host-time gate.

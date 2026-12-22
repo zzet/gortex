@@ -793,9 +793,9 @@ func TestGoModuleSameRepoRebindProvenance(t *testing.T) {
 			}
 			require.Len(t, calls, 1)
 			assert.Equal(t, "a/pkg/p.go::Fn", calls[0].To)
-			assert.Zero(t, calls[0].Confidence)
-			assert.Empty(t, calls[0].ConfidenceLabel)
-			assert.Empty(t, calls[0].Origin)
+			assert.Equal(t, 0.9, calls[0].Confidence)
+			assert.Equal(t, graph.OriginASTResolved, calls[0].Origin,
+				"an exact own-module package selector to a package-level function is proven")
 			assert.False(t, calls[0].CrossRepo)
 		})
 	}
@@ -908,10 +908,10 @@ func TestGoModuleReplacementDenialKeepsPreciseLocal(t *testing.T) {
 			assert.Equal(t, local.ID, e.To)
 			cr := NewCrossRepo(g)
 			cr.SetGoModuleReplacements(denied)
-			assert.Equal(t, local, cr.goModuleCandidate("k8s.io/api/v1", candidates, "a", ""))
+			assert.Equal(t, local, cr.goModuleCandidate("k8s.io/api/v1", candidates, "a", "").node)
 			remote := *local
 			remote.RepoPrefix = "b"
-			assert.Nil(t, cr.goModuleCandidate("k8s.io/api/v1", []*graph.Node{&remote}, "a", ""), "denial still excludes foreign providers")
+			assert.Nil(t, cr.goModuleCandidate("k8s.io/api/v1", []*graph.Node{&remote}, "a", "").node, "denial still excludes foreign providers")
 		})
 	}
 }

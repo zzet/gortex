@@ -75,6 +75,7 @@ func (s *Server) handleCheckReferences(ctx context.Context, req mcp.CallToolRequ
 
 	var target *graph.Node
 	if symbolID != "" {
+		symbolID = s.resolveSymbolID(ctx, symbolID)
 		target = g.GetNode(symbolID)
 	}
 
@@ -99,7 +100,7 @@ func (s *Server) handleCheckReferences(ctx context.Context, req mcp.CallToolRequ
 		fromIDs := make([]string, 0, len(inEdges))
 		seenFrom := make(map[string]struct{}, len(inEdges))
 		for _, e := range inEdges {
-			if !isCheckRefEdge(e.Kind) {
+			if !graph.IsSymbolUse(e.Kind) {
 				continue
 			}
 			if minTier != "" && !atOrAboveTier(string(e.Origin), minTier) {
@@ -114,7 +115,7 @@ func (s *Server) handleCheckReferences(ctx context.Context, req mcp.CallToolRequ
 		fromByID := g.GetNodesByIDs(fromIDs)
 
 		for _, e := range inEdges {
-			if !isCheckRefEdge(e.Kind) {
+			if !graph.IsSymbolUse(e.Kind) {
 				continue
 			}
 			if minTier != "" && !atOrAboveTier(string(e.Origin), minTier) {
@@ -266,24 +267,6 @@ func collectImportingFilesContext(ctx context.Context, g graph.Reader, target *g
 	}
 	sort.Strings(importingFiles)
 	return importingFiles, ctx.Err()
-}
-
-// isCheckRefEdge identifies edges that mean "this symbol is being
-// used". Mirrors safe_delete_symbol's referencing-edge filter so
-// the two tools agree on what "referenced" means.
-func isCheckRefEdge(k graph.EdgeKind) bool {
-	switch k {
-	case graph.EdgeCalls,
-		graph.EdgeImplements,
-		graph.EdgeExtends,
-		graph.EdgeReferences,
-		graph.EdgeInstantiates,
-		graph.EdgeCrossRepoCalls,
-		graph.EdgeCrossRepoImplements,
-		graph.EdgeCrossRepoExtends:
-		return true
-	}
-	return false
 }
 
 // atOrAboveTier returns true when `actual` >= `min` in the

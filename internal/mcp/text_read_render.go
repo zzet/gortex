@@ -1056,6 +1056,19 @@ func formatSearchTextMatchRow(m enrichedTextMatch) string {
 	return fmt.Sprintf("%s:%d %s", p, m.Line, text)
 }
 
+// Suggest regex only for a likely word|word alternation, not an escaped
+// pipe, a character class, a shell pipeline or a logical OR. Never retry it.
+func suggestSearchRegexp(req mcp.CallToolRequest, query string) bool {
+	i := strings.IndexByte(query, '|')
+	if i <= 0 || i+1 == len(query) || !isIdentByte(query[i-1]) || !isIdentByte(query[i+1]) || strings.ContainsAny(query, "[]") {
+		return false
+	}
+	args := req.GetArguments()
+	_, explicitFormat := args["format"]
+	_, explicitMode := args["regexp"]
+	return !explicitFormat && !explicitMode
+}
+
 func (s *Server) renderSearchText(ctx context.Context, req mcp.CallToolRequest, resp map[string]any, matches []enrichedTextMatch, resolved ResolvedScope) (string, int) {
 	budget := s.effectiveToolBudget(ctx, "search_text", req)
 	displayBudget := displayBudgetForNotice(ctx, budget)
@@ -1109,41 +1122,85 @@ func (s *Server) renderSearchText(ctx context.Context, req mcp.CallToolRequest, 
 	}
 
 	appliedScope := scopeApplied(resolved)
+	sourceCoverage, _ := sourceEvidence["coverage"].(string)
+	sourcePartialReason, _ := sourceEvidence["partial_reason"].(string)
+	grantCoverage, _ := grantEvidence["coverage"].(string)
+	grantPartialReason, _ := grantEvidence["partial_reason"].(string)
 	formatHeader := func(shown, total int, byteTruncated, lineTruncated bool) string {
 		var b strings.Builder
-		b.Grow(256)
+		b.Grow(320)
 		b.WriteString("query: ")
 		b.WriteString(sanitizeSingleLine(query))
 		b.WriteByte('\n')
 
+		var partialNotes []string
+		if sourceCoverage == "partial" {
+			reason := sourcePartialReason
+			if reason == "" {
+				reason = "deadline_exceeded"
+			}
+			if total == 0 {
+				partialNotes = append(partialNotes, fmt.Sprintf("partial coverage: %s; count_is_exact=false; zero matches does not establish absence", reason))
+			} else {
+				partialNotes = append(partialNotes, fmt.Sprintf("partial coverage: %s; count_is_exact=false; count is a floor", reason))
+			}
+		}
+		if grantCoverage == "partial" {
+			reason := grantPartialReason
+			if reason == "" {
+				reason = "deadline_exceeded"
+			}
+			if total == 0 {
+				partialNotes = append(partialNotes, fmt.Sprintf("grant coverage partial: %s; count_is_exact=false; zero matches does not establish absence", reason))
+			} else {
+				partialNotes = append(partialNotes, fmt.Sprintf("grant coverage partial: %s; count_is_exact=false", reason))
+			}
+		}
+		if len(partialNotes) == 0 {
+			if note, _ := resp["partial_note"].(string); note != "" {
+				partialNotes = append(partialNotes, sanitizeSingleLine(note))
+			}
+		}
+		partialHeader := strings.Join(partialNotes, "; ")
+
+		var countLine string
 		switch {
 		case !limitTruncated && !byteTruncated:
-			fmt.Fprintf(&b, "matches: %d\n", total)
+			countLine = fmt.Sprintf("matches: %d", total)
 		case limitTruncated && !byteTruncated:
-			fmt.Fprintf(&b, "matches: %d (truncated by match %s; count is a floor — narrow with %s, or raise %s)\n",
+			countLine = fmt.Sprintf("matches: %d (truncated by match %s; count is a floor — narrow with %s, or raise %s)",
 				total, limitClause, pathHint, limitHint)
 		case !limitTruncated && byteTruncated:
 			omitted := total - shown
 			switch {
 			case lineTruncated && omitted > 0:
-				fmt.Fprintf(&b, "matches: %d/%d (truncated by %s; matching line truncated; %d more matches omitted — narrow with %s, or adjust %s)\n",
+				countLine = fmt.Sprintf("matches: %d/%d (truncated by %s; matching line truncated; %d more matches omitted — narrow with %s, or adjust %s)",
 					shown, total, budgetClause, omitted, pathHint, budgetHint)
 			case lineTruncated || omitted == 0:
-				fmt.Fprintf(&b, "matches: %d/%d (truncated by %s; matching line truncated — pass %s or inspect line directly)\n",
+				countLine = fmt.Sprintf("matches: %d/%d (truncated by %s; matching line truncated — pass %s or inspect line directly)",
 					shown, total, budgetClause, zeroBudgetHint)
 			default:
-				fmt.Fprintf(&b, "matches: %d/%d (truncated by %s; %d more matches omitted — narrow with %s, or adjust %s)\n",
+				countLine = fmt.Sprintf("matches: %d/%d (truncated by %s; %d more matches omitted — narrow with %s, or adjust %s)",
 					shown, total, budgetClause, omitted, pathHint, budgetHint)
 			}
 		default:
 			if lineTruncated {
-				fmt.Fprintf(&b, "matches: %d/%d+ (truncated by match %s and %s; matching line truncated — narrow with %s, or adjust %s)\n",
+				countLine = fmt.Sprintf("matches: %d/%d+ (truncated by match %s and %s; matching line truncated — narrow with %s, or adjust %s)",
 					shown, total, limitClause, budgetClause, pathHint, budgetHint)
 			} else {
-				fmt.Fprintf(&b, "matches: %d/%d+ (truncated by match %s and %s — narrow with %s, or adjust %s)\n",
+				countLine = fmt.Sprintf("matches: %d/%d+ (truncated by match %s and %s — narrow with %s, or adjust %s)",
 					shown, total, limitClause, budgetClause, pathHint, budgetHint)
 			}
 		}
+		if partialHeader != "" {
+			if strings.HasSuffix(countLine, ")") {
+				countLine = strings.TrimSuffix(countLine, ")") + "; " + partialHeader + ")"
+			} else {
+				countLine += " (" + partialHeader + ")"
+			}
+		}
+		b.WriteString(countLine)
+		b.WriteByte('\n')
 
 		if len(resolved.RepoAllow) > 0 || appliedScope != "" {
 			fmt.Fprintf(&b, "scope: %s (widen with repo:\"*\" or project:<name> or scope:<name>)\n", sanitizeSingleLine(appliedScope))
@@ -1162,14 +1219,33 @@ func (s *Server) renderSearchText(ctx context.Context, req mcp.CallToolRequest, 
 		if len(sourceEvidence) > 0 {
 			verified, _ := sourceEvidence["verified"].(bool)
 			complete, _ := sourceEvidence["corpus_complete"].(bool)
-			fmt.Fprintf(&b, "source_evidence: verified=%t corpus_complete=%t files_scanned=%d\n",
-				verified, complete, intFromAny(sourceEvidence["files_scanned"]))
+			if sourcePartialReason != "" {
+				fmt.Fprintf(&b, "source_evidence: verified=%t corpus_complete=%t files_scanned=%d coverage=%s partial_reason=%s\n",
+					verified, complete, intFromAny(sourceEvidence["files_scanned"]), sourceEvidence["coverage"], sanitizeSingleLine(sourcePartialReason))
+			} else {
+				fmt.Fprintf(&b, "source_evidence: verified=%t corpus_complete=%t files_scanned=%d coverage=%s\n",
+					verified, complete, intFromAny(sourceEvidence["files_scanned"]), sourceEvidence["coverage"])
+			}
 		}
 		if len(grantEvidence) > 0 {
 			verified, _ := grantEvidence["verified_per_file"].(bool)
 			snapshot, _ := grantEvidence["snapshot"].(bool)
-			fmt.Fprintf(&b, "grant_evidence: verified_per_file=%t snapshot=%t files_scanned=%d\n",
-				verified, snapshot, intFromAny(grantEvidence["files_scanned"]))
+			if grantCoverage != "" {
+				if grantPartialReason != "" {
+					fmt.Fprintf(&b, "grant_evidence: verified_per_file=%t snapshot=%t files_scanned=%d coverage=%s partial_reason=%s\n",
+						verified, snapshot, intFromAny(grantEvidence["files_scanned"]), sanitizeSingleLine(grantCoverage), sanitizeSingleLine(grantPartialReason))
+				} else {
+					fmt.Fprintf(&b, "grant_evidence: verified_per_file=%t snapshot=%t files_scanned=%d coverage=%s\n",
+						verified, snapshot, intFromAny(grantEvidence["files_scanned"]), sanitizeSingleLine(grantCoverage))
+				}
+			} else {
+				fmt.Fprintf(&b, "grant_evidence: verified_per_file=%t snapshot=%t files_scanned=%d\n",
+					verified, snapshot, intFromAny(grantEvidence["files_scanned"]))
+			}
+		}
+		const hint = "hint: text is literal; for regex use options.regexp:true\n"
+		if total == 0 && facade && !limitTruncated && (fitBudget <= 0 || b.Len()+len(hint) <= fitBudget) && suggestSearchRegexp(req, query) {
+			b.WriteString(hint)
 		}
 		return b.String()
 	}

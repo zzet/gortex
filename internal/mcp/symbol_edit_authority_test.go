@@ -1,3 +1,5 @@
+//go:build !gortex_mcp_sharded || gortex_mcp_shard1
+
 package mcp
 
 import (
@@ -20,18 +22,6 @@ import (
 	"github.com/zzet/gortex/internal/indexer"
 	"github.com/zzet/gortex/internal/parser"
 )
-
-func (f *realCheckoutMutationFixture) editSymbol(t testing.TB, cwd, session string, args map[string]any) *mcplib.CallToolResult {
-	t.Helper()
-	req := mcplib.CallToolRequest{}
-	req.Params.Name = "edit_symbol"
-	req.Params.Arguments = args
-	ctx := WithSessionCWD(WithSessionID(t.Context(), session), cwd)
-	res, err := f.srv.wrapToolHandler(f.srv.handleEditSymbol)(ctx, req)
-	require.NoError(t, err)
-	require.NotNil(t, res)
-	return res
-}
 
 func refreshCheckoutAndWait(t testing.TB, f *realCheckoutMutationFixture) {
 	t.Helper()

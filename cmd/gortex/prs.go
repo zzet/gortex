@@ -59,8 +59,10 @@ touched by more than one open PR, with a suggested safe merge order — via
 the daemon's conflicts_prs tool. Both honour --format json (raw payload).
 When both flags are given, triage runs first, then conflicts.
 
-Listing needs a GitHub token (GH_TOKEN or GITHUB_TOKEN). The deep-dive,
---triage, and --conflicts also need a running daemon that tracks the repo.`,
+For GitHub access set GH_TOKEN or GITHUB_TOKEN, or run gh auth login and
+set GORTEX_USE_GH_AUTH=1. Listing uses the CLI environment. The deep-dive,
+--triage, and --conflicts need a running daemon that tracks the repo.
+For daemon fetches, start or restart it with credentials in its environment.`,
 	Args: cobra.MaximumNArgs(1),
 	RunE: runPRs,
 }
@@ -82,8 +84,9 @@ artifact and diffed across runs. A committed GitHub Action template that wires
 this into per-PR CI lives at .github/workflows/gortex-pr-review.yml.example
 (documented in docs/actions/README.md).
 
-Listing needs a GitHub token (GH_TOKEN or GITHUB_TOKEN) to fetch the changed
-files; the graph join needs a running daemon that tracks the repo.`,
+The graph join needs a running daemon that tracks the repo. To fetch PR
+files, set GH_TOKEN or GITHUB_TOKEN, or run gh auth login and set
+GORTEX_USE_GH_AUTH=1. Start or restart the daemon with the same settings.`,
 	Args: cobra.ExactArgs(1),
 	RunE: runPRsBundle,
 }
@@ -119,17 +122,9 @@ func runPRs(cmd *cobra.Command, args []string) error {
 		return runPRDeepDive(cmd, repoPath, n)
 	}
 
-	// Triage / conflicts dashboards route through the daemon tools. When both
-	// flags are given, run triage first then conflicts (triage takes
-	// precedence as the primary review-queue view). A missing forge token is
-	// not an error: print the GH_TOKEN hint and exit 0, like the base
-	// dashboard, since both daemon tools self-serve from the forge.
+	// Both dashboards fetch in the daemon. A local credential check would
+	// block a separately authenticated daemon and miss its no-token hint.
 	if prsTriage || prsConflicts {
-		if !forgeAvailable(context.Background()) {
-			fmt.Fprintln(cmd.OutOrStdout(),
-				"no GitHub token found — set GH_TOKEN (or GITHUB_TOKEN) to triage pull requests")
-			return nil
-		}
 		if prsTriage {
 			if err := runPRTriage(cmd, repoPath); err != nil {
 				return err
@@ -150,11 +145,11 @@ func runPRs(cmd *cobra.Command, args []string) error {
 // runPRList prints the open-PR table (or its JSON form). A missing forge
 // token is not an error: it prints an actionable GH_TOKEN hint and exits 0.
 func runPRList(cmd *cobra.Command, repoPath string) error {
-	ctx := context.Background()
+	ctx := forge.WithAuthCache(commandContext(cmd))
 
 	if !forgeAvailable(ctx) {
 		fmt.Fprintln(cmd.OutOrStdout(),
-			"no GitHub token found — set GH_TOKEN (or GITHUB_TOKEN) to list pull requests")
+			"no GitHub token found — set GH_TOKEN (or GITHUB_TOKEN), or run gh auth login and set GORTEX_USE_GH_AUTH=1 to list pull requests")
 		return nil
 	}
 
@@ -266,7 +261,7 @@ func emitPRListTable(cmd *cobra.Command, rows []prRow, worktreeBranches map[stri
 // so the daemon need not refetch. It prints the changed files, blast radius,
 // and risk score.
 func runPRDeepDive(cmd *cobra.Command, repoPath string, number int) error {
-	ctx := context.Background()
+	ctx := forge.WithAuthCache(commandContext(cmd))
 
 	args := map[string]any{"number": number}
 	if prsRepo != "" {
@@ -603,7 +598,7 @@ func runPRsBundle(cmd *cobra.Command, args []string) error {
 		return fmt.Errorf("invalid PR number %q", args[0])
 	}
 
-	ctx := context.Background()
+	ctx := forge.WithAuthCache(commandContext(cmd))
 
 	// Best-effort: fetch the changed file set so the daemon tools skip a
 	// redundant forge fetch. With no token we omit it and let the daemon

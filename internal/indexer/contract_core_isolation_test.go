@@ -1,3 +1,5 @@
+//go:build !gortex_indexer_sharded || gortex_indexer_shard1
+
 package indexer
 
 import (
@@ -133,18 +135,6 @@ func after() {}
 		}
 	}
 	require.True(t, foundAfter, "released real analysis emits the changed endpoint")
-}
-
-// Removing only the optional accepted AST leaves normal core extraction
-// usable, but makes the checked Go boundary collector refuse a certificate.
-type coreOnlyGoExtractor struct{ parser.Extractor }
-
-func (e coreOnlyGoExtractor) Extract(path string, source []byte) (*parser.ExtractionResult, error) {
-	result, err := e.Extractor.Extract(path, source)
-	if result != nil {
-		result.ReleaseTree()
-	}
-	return result, err
 }
 
 func TestContractCoreCollectionFailurePreservesCoreAndOwesUnknownAnalysis(t *testing.T) {

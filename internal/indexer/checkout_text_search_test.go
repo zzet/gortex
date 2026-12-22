@@ -1,3 +1,5 @@
+//go:build !gortex_indexer_sharded || gortex_indexer_shard2
+
 package indexer
 
 import (
@@ -10,31 +12,11 @@ import (
 	"testing"
 	"testing/synctest"
 	"time"
-
-	"github.com/zzet/gortex/internal/search/trigram"
 )
 
 // The checkout searcher's tests run against the coordinator fixture, so the
 // worktree is a real linked one and the generations the searcher reads its
 // corpus from are the production builder's.
-
-// worktreeWrite replaces one file in a checkout without committing it.
-func worktreeWrite(t *testing.T, dir, name, body string) {
-	t.Helper()
-	if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0o644); err != nil {
-		t.Fatalf("write %s: %v", name, err)
-	}
-}
-
-// grepPaths returns the paths a search matched, sorted by the searcher's own
-// order, so an assertion reads as a set of files rather than as line offsets.
-func grepPaths(matches []trigram.Match) []string {
-	out := make([]string, 0, len(matches))
-	for _, m := range matches {
-		out = append(out, m.Path)
-	}
-	return out
-}
 
 func fileContains(t *testing.T, path, want string) bool {
 	t.Helper()
@@ -137,7 +119,7 @@ func TestCheckoutSearcherServesTheRoutedCheckoutThroughTheLifecycle(t *testing.T
 func TestCheckoutSearcherRebuildsWhenTheWorkingTreeMoves(t *testing.T) {
 	f := newCoordinatorFixture(t)
 
-	synctest.Test(t, func(t *testing.T) {
+	f.bubble(t, func(t *testing.T) {
 		var mu sync.Mutex
 		cycles := 0
 		c := f.coordinator(t, CheckoutCoordinatorConfig{

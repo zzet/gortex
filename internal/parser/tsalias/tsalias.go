@@ -50,6 +50,7 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/zzet/gortex/internal/gitstate"
 	"github.com/zzet/gortex/internal/graph"
 )
 
@@ -208,6 +209,62 @@ func (c *Collection) FindForFile(relPath string) *Map {
 		}
 	}
 	return nil
+}
+
+// ScopeAt finds the nearest ancestor in a directory-keyed policy table.
+// The empty prefix represents the repository root, as in DirPrefix.
+func ScopeAt[T any](byRoot map[string]T, dir string) T {
+	for dir != "." && dir != "" && dir != "/" {
+		if value, ok := byRoot[dir]; ok {
+			return value
+		}
+		dir = path.Dir(dir)
+	}
+	return byRoot[""]
+}
+
+// Changes compares the two effective policies once at each scope boundary.
+// Retain unchanged child scopes in the table: they mask a changed parent.
+func (c *Collection) Changes(next *Collection) map[string]bool {
+	if c == nil && next == nil {
+		return nil
+	}
+	index := func(coll *Collection) map[string]*Map {
+		byRoot := make(map[string]*Map, len(coll.Maps()))
+		for _, m := range coll.Maps() {
+			if byRoot[m.DirPrefix] == nil {
+				byRoot[m.DirPrefix] = m // first scope wins, as in FindForFile
+			}
+		}
+		return byRoot
+	}
+	before, after := index(c), index(next)
+	changes := make(map[string]bool)
+	anyChanged := false
+	for _, roots := range []map[string]*Map{before, after} {
+		for dir := range roots {
+			if _, seen := changes[dir]; !seen {
+				changes[dir] = !ScopeAt(before, dir).Equal(ScopeAt(after, dir))
+				anyChanged = anyChanged || changes[dir]
+			}
+		}
+	}
+	if !anyChanged {
+		return nil
+	}
+	return changes
+}
+
+// Equal compares the effective alias targets, not the config location or the
+// tree's probe callback. An inheriting child can select the same parent map.
+func (m *Map) Equal(other *Map) bool {
+	if m == nil || other == nil {
+		return m == other
+	}
+	return m.joinTarget("") == other.joinTarget("") && slices.EqualFunc(m.Entries, other.Entries, func(a, b Alias) bool {
+		return a.AliasPrefix == b.AliasPrefix && a.AliasSuffix == b.AliasSuffix && a.HasWildcard == b.HasWildcard &&
+			a.TargetPrefix == b.TargetPrefix && a.TargetSuffix == b.TargetSuffix && slices.Equal(a.Targets, b.Targets)
+	})
 }
 
 // Resolve maps modulePath against m's aliases and returns the
@@ -486,7 +543,7 @@ func LoadObserved(repoRoot string, observe func(rel string, data []byte, found b
 		return nil
 	}
 	defer dir.Close()
-	return LoadTree(dirTree{root: repoRoot, dir: dir, observe: observe})
+	return LoadTree(dirTree{root: repoRoot, dir: dir, observe: observe, boundary: gitstate.NewCheckoutBoundary(repoRoot)})
 }
 
 // IsScopeConfig reports whether a repo-relative slash path is a config the
@@ -510,7 +567,7 @@ func LoadFiles(repoRoot string, rels []string, observe func(rel string, data []b
 	sorted := append([]string(nil), rels...)
 	// WalkDir's order: scopes with equally long prefixes keep visit order.
 	sort.Slice(sorted, func(i, j int) bool { return WalkOrderLess(sorted[i], sorted[j]) })
-	return LoadTree(listedTree{dirTree: dirTree{root: repoRoot, dir: dir, observe: observe}, files: sorted})
+	return LoadTree(listedTree{dirTree: dirTree{root: repoRoot, dir: dir, observe: observe, boundary: gitstate.NewCheckoutBoundary(repoRoot)}, files: sorted})
 }
 
 // WalkOrderLess orders slash paths the way filepath.WalkDir visits them:
@@ -551,7 +608,7 @@ func (t listedTree) Files(visit func(rel string)) {
 // directory. The optional extra has exactly the form "directory/file".
 func WorkingTree(root, extra string, scopeFiles ...string) Tree {
 	dir, file := path.Split(extra)
-	return dirTree{root: root, extraDir: strings.TrimSuffix(dir, "/"), extraFile: file, scopeFiles: scopeFiles}
+	return dirTree{root: root, boundary: gitstate.NewCheckoutBoundary(root), extraDir: strings.TrimSuffix(dir, "/"), extraFile: file, scopeFiles: scopeFiles}
 }
 
 // WorkingTreeVisits reports whether the walk of WorkingTree(root, extra,
@@ -577,6 +634,7 @@ func WorkingTreeVisits(rel, extra string, scopeFiles ...string) bool {
 // dirTree is the working copy at a root: the tree Load reads.
 type dirTree struct {
 	root                string
+	boundary            gitstate.CheckoutBoundary
 	dir                 *os.Root // shared config reads during LoadObserved
 	observe             func(string, []byte, bool)
 	extraDir, extraFile string
@@ -608,6 +666,9 @@ func (t dirTree) Files(visit func(rel string)) {
 				}
 				return filepath.SkipDir
 			}
+			if p != t.root && t.boundary.NestedRoot(p) {
+				return filepath.SkipDir
+			}
 			return nil
 		}
 		if !IsConfigFileName(d.Name()) && !slices.Contains(t.scopeFiles, d.Name()) {
@@ -623,6 +684,9 @@ func (t dirTree) Files(visit func(rel string)) {
 }
 
 func (t dirTree) Read(rel string) ([]byte, bool) {
+	if t.boundary.NestedFile(rel) {
+		return nil, false
+	}
 	dir := t.dir
 	if dir == nil {
 		var err error

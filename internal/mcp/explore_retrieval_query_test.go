@@ -1,3 +1,5 @@
+//go:build !gortex_mcp_sharded || gortex_mcp_shard2
+
 package mcp
 
 import (
@@ -6,8 +8,6 @@ import (
 )
 
 const exploreCoordinatorLatencyTask = "Trace exact coordinator flow for a single native file mutation on a dirty worktree: how dirty identity is computed, whether each mutation re-enumerates the entire working-tree diff and closure against the pinned committed base, which generation/payload/ancestry caches exist, and whether unchanged dirty-file payloads can be safely reused. Identify minimal missing cache identity/validity guards for same base only, while preserving full closure and semantic completion before publication. No code changes."
-
-const exploreExactLiveCommitLayerTask = "Integrate the already tested additive commitLayerBase context forwarding methods in internal/indexer/commit_layer_name_context.go. Diagnose the current commitLayerBase wrapper and optional name lookup interfaces only; candidate delegates FindNodesByNameContext and VisitNodesByNameContext to b.Reader to preserve cancellation and composed overlay masks. Need exact current declaration location and minimal mutation context; do not run broad summaries."
 
 func TestShapeExploreRetrievalQueryBoundsLongInlineTask(t *testing.T) {
 	semantic := shapeExploreQuery(exploreCoordinatorLatencyTask)

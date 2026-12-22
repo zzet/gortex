@@ -1,3 +1,5 @@
+//go:build !gortex_mcp_sharded || gortex_mcp_shard1
+
 package mcp
 
 import (
@@ -39,15 +41,6 @@ func searchTextServerWith(t *testing.T, rels ...string) *Server {
 	_, err := idx.Index(dir)
 	require.NoError(t, err)
 	return NewServer(query.NewEngine(g), g, idx, nil, zap.NewNop(), nil)
-}
-
-func searchTextResponse(t *testing.T, srv *Server, args map[string]any) map[string]any {
-	t.Helper()
-	res := callTool(t, srv, "search_text", args)
-	require.False(t, res.IsError, "%+v", res.Content)
-	var out map[string]any
-	require.NoError(t, json.Unmarshal([]byte(res.Content[0].(mcplib.TextContent).Text), &out))
-	return out
 }
 
 func TestSearchText_LimitBoundResultDisclosesTruncation(t *testing.T) {

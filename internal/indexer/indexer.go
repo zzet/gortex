@@ -518,6 +518,7 @@ type Indexer struct {
 	// the repository is known to consume no resolution inputs.
 	warmInertResolution         atomic.Bool
 	resolutionInputsChanged     bool
+	resolutionAffected          func(rel string) bool // nil for a conservative whole-policy retry
 	resolutionInputsUncertified bool
 	resolutionRetry             *resolutionRetry
 	warmResolution              *resolutionCompletion // guarded by resolutionMu
@@ -3456,6 +3457,7 @@ func (idx *Indexer) indexCtxRaw(ctx context.Context, root string) (result *Index
 			idx.resolutionRetry = nil
 		}
 		idx.resolutionInputsChanged = false
+		idx.resolutionAffected = nil
 		idx.resolutionInputsUncertified = false
 		if err := idx.invalidateResolutionDigest(); err != nil {
 			return nil, err
@@ -6175,7 +6177,8 @@ func (idx *Indexer) indexFile(
 	freshVis := csharpVisibilityStampForNodes(result.Nodes)
 	changedImports := visCaptured && closureJSTSPath(relPath) &&
 		importSurfaceChanged(storedDerivedFingerprints(priorNodes), storedDerivedFingerprints(result.Nodes))
-	if idx.inputsStaleForFile(relPath) || visCaptured && priorVis != freshVis || changedImports {
+	resolutionStale := idx.inputsStaleForFile(relPath)
+	if resolutionStale || visCaptured && priorVis != freshVis || changedImports {
 		reuseIdx, priorUnresolved, priorDeclarations = nil, nil, nil
 	}
 	if len(legacyIDs) > 0 {
@@ -6204,7 +6207,7 @@ func (idx *Indexer) indexFile(
 	idx.persistFileMeta(relPath, src, result)
 	endFileReplace()
 	idx.persistConstValues(result)
-	if delta := jsModuleExportDelta(graphPath, priorNodes, result.Nodes, result.Edges); !delta.empty() {
+	if delta := jsModuleExportDelta(graphPath, priorNodes, result.Nodes, result.Edges, resolutionStale); !delta.empty() {
 		bindingCallers = append(bindingCallers, idx.parkModuleDependents([]jsModuleDelta{delta}, markerBatch.priorJSForwardersOf(), markerBatch)...)
 	}
 	idx.rebindParkedCalls(bindingCallers, markerBatch)
@@ -8240,7 +8243,7 @@ func (idx *Indexer) incrementalReindexPathsMode(
 					// consistently with fileMtimes for non-ASCII names.
 					relPath := idx.relKey(path)
 					diskFiles[relPath] = true
-					if !merkleMode && (idx.IsStale(relPath) || extractorLangStale(extractorStaleLangs, relPath)) {
+					if !merkleMode && (idx.IsStale(relPath) || idx.extractorLangStale(extractorStaleLangs, relPath)) {
 						staleFiles = append(staleFiles, path)
 					}
 					return nil
@@ -8262,7 +8265,7 @@ func (idx *Indexer) incrementalReindexPathsMode(
 			relPath := idx.relKey(absPath)
 			diskFiles[relPath] = true
 			if mode.forceExplicitFiles ||
-				(!merkleMode && (idx.IsStale(relPath) || extractorLangStale(extractorStaleLangs, relPath))) {
+				(!merkleMode && (idx.IsStale(relPath) || idx.extractorLangStale(extractorStaleLangs, relPath))) {
 				staleFiles = append(staleFiles, absPath)
 			}
 		}
@@ -8460,7 +8463,7 @@ func (idx *Indexer) incrementalReindexPathsMode(
 			forced[path] = struct{}{}
 		}
 		for _, path := range sourceStaleFiles {
-			if extractorLangStale(extractorRestateLangs, path) {
+			if idx.extractorLangStale(extractorRestateLangs, path) {
 				forced[filepath.Clean(path)] = struct{}{}
 			}
 		}
@@ -8600,7 +8603,7 @@ func (idx *Indexer) incrementalReindexPathsMode(
 	// restage. Keep the language-wide fence for either, or for an unsafe ledger.
 	result.failuresRetryable = len(discoveryFailed) == 0 && idx.failedFilesSafelyRetryable(failedFiles)
 	if len(extractorStaleLangs) > 0 && result.mutationErr == nil && result.failuresRetryable {
-		idx.reconcileRepoIndexState(context.Background(), absRoot)
+		idx.reconcileRepoIndexState(context.Background(), absRoot, true)
 	}
 	// A restated language re-derives every stale file it holds, so its stamp
 	// must not wait on the repository-wide one above: a discovery failure
@@ -8610,7 +8613,7 @@ func (idx *Indexer) incrementalReindexPathsMode(
 	if len(extractorRestateLangs) > 0 && result.mutationErr == nil && len(versionChangedFiles) == 0 {
 		for lang := range extractorRestateLangs {
 			only := map[string]struct{}{lang: {}}
-			if !slices.ContainsFunc(failedFiles, func(path string) bool { return extractorLangStale(only, path) }) {
+			if !slices.ContainsFunc(failedFiles, func(path string) bool { return idx.extractorLangStale(only, path) }) {
 				idx.persistExtractorVersion(lang)
 			}
 		}

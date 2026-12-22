@@ -178,15 +178,49 @@ func MapGitDiff(g graph.Reader, repoRoot, repoPrefix, scope, baseRef string) (*D
 
 // MapGitDiffContext preserves the Git timeout inside the request lifetime.
 func MapGitDiffContext(ctx context.Context, g graph.Reader, repoRoot, repoPrefix, scope, baseRef string) (*DiffResult, error) {
+	return mapGitDiffContext(ctx, g, repoRoot, repoPrefix, scope, baseRef, "")
+}
+
+// MapGitFileChangesContext reports file-only metadata for one literal path
+// relative to repoRoot. As with MapGitWorktreeChangesContext, join symbols
+// only after the caller has checked freshness for the returned paths.
+func MapGitFileChangesContext(ctx context.Context, repoRoot, scope, baseRef, file string) (*DiffResult, error) {
+	if file == "" || file == "." || isUnsafeDiffPath(file) || cleanDiffPath(file) != file {
+		return nil, fmt.Errorf("invalid repository-relative file %q", file)
+	}
+	diff, err := mapGitDiffContext(ctx, nil, repoRoot, "", scope, baseRef, file)
+	if err != nil || len(diff.ChangedFiles) != 0 || scope == "staged" || scope == "compare" {
+		return diff, err
+	}
+	// Ask about the file itself, not the capped repo-wide untracked list:
+	// a named file can be inside an otherwise collapsed directory.
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	out, err := gitcmd.Run(gitcmd.WithClass(ctx, gitcmd.Interactive), repoRoot,
+		"ls-files", "--others", "--exclude-standard", "--directory", "--no-empty-directory", "-z", "--", ":(literal)"+file)
+	if err != nil {
+		return nil, gitDiffFailure(ctx, repoRoot, err)
+	}
+	if string(out) == file+"\x00" {
+		diff.ChangedFiles = []string{file}
+		diff.FileChanges = []FileChange{{Path: file, Kind: FileAdded, Untracked: true}}
+	}
+	return diff, nil
+}
+
+func mapGitDiffContext(ctx context.Context, g graph.Reader, repoRoot, repoPrefix, scope, baseRef, file string) (*DiffResult, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 	if err := gitcmd.ValidateRef(baseRef); err != nil {
 		return nil, err
 	}
-	args := buildDiffArgs(scope, baseRef)
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
+	args := buildDiffArgs(scope, baseRef)
+	if file != "" {
+		args = append(args, "--", ":(literal)"+file)
+	}
 	// gitcmd runs `git -C repoRoot args...`; use Run (raw stdout, no trailing
 	// trim) so the parsed diff stays byte-identical to the pre-gitcmd output.
 	output, err := gitcmd.Run(gitcmd.WithClass(ctx, gitcmd.Interactive), repoRoot, args...)
@@ -199,10 +233,67 @@ func MapGitDiffContext(ctx context.Context, g graph.Reader, repoRoot, repoPrefix
 	}
 
 	parsed := ParseUnifiedDiff(string(output))
+	if file != "" {
+		// Git applies pathspecs before rename detection. A rename therefore
+		// looks like an add or a delete from either end. Only in that case
+		// consult rename metadata and request the patch for the pair.
+		for i := range parsed {
+			if parsed[i].Path() != file || (parsed[i].Kind != FileAdded && parsed[i].Kind != FileDeleted) {
+				continue
+			}
+			other, err := gitRenamePartner(ctx, repoRoot, scope, baseRef, file)
+			if err != nil {
+				return nil, err
+			}
+			if other != "" {
+				output, err = gitcmd.Run(gitcmd.WithClass(ctx, gitcmd.Interactive), repoRoot, append(args, ":(literal)"+other)...)
+				if err != nil {
+					return nil, gitDiffFailure(ctx, repoRoot, err)
+				}
+				parsed = ParseUnifiedDiff(string(output))
+			}
+			break
+		}
+		// Even a literal directory pathspec can match descendants. Retain
+		// only the exact file record, before deriving hunks or match spans.
+		matched := parsed[:0]
+		for i := range parsed {
+			f := &parsed[i]
+			if f.Path() == file || (f.Kind == FileRenamed && f.OldPath == file) {
+				matched = append(matched, *f)
+			}
+		}
+		parsed = matched
+	}
 	hunks, files := ReportHunksAndChanges(parsed)
 	spans := MatchSpansFromParsed(parsed)
 	res, _, err := MapDiffSpansContext(ctx, g, repoPrefix, spans, hunks, files)
 	return res, err
+}
+
+func gitRenamePartner(ctx context.Context, root, scope, baseRef, file string) (string, error) {
+	args := append(buildDiffArgs(scope, baseRef), "--name-status", "--diff-filter=R", "-z")
+	out, err := gitcmd.Run(gitcmd.WithClass(ctx, gitcmd.Interactive), root, args...)
+	if err != nil {
+		return "", gitDiffFailure(ctx, root, err)
+	}
+	// -z emits status, old path, new path as three NUL-delimited fields.
+	for len(out) > 0 {
+		_, rest, _ := bytes.Cut(out, []byte{0})
+		old, rest, _ := bytes.Cut(rest, []byte{0})
+		next, rest, ok := bytes.Cut(rest, []byte{0})
+		if !ok {
+			return "", errors.New("incomplete git rename record")
+		}
+		if string(old) == file && !isUnsafeDiffPath(string(next)) {
+			return string(next), nil
+		}
+		if string(next) == file && !isUnsafeDiffPath(string(old)) {
+			return string(old), nil
+		}
+		out = rest
+	}
+	return "", nil
 }
 
 const (
@@ -753,6 +844,34 @@ func JoinDiffSymbolsContext(ctx context.Context, g graph.Reader, repoPrefix stri
 	return res, err
 }
 
+// JoinDiffSymbolsPartialContext is JoinDiffSymbolsContext for a caller with a
+// budget. When ctx ends mid-join it returns the symbols joined so far (a prefix
+// in diff order), the repo-relative files whose symbols it did not finish
+// joining, and ctx's error. The partial result keeps diff's file-granular
+// fields, which git already reported in full. When ctx ends after every file
+// was joined, the result is complete and the error is dropped.
+func JoinDiffSymbolsPartialContext(ctx context.Context, g graph.Reader, repoPrefix string, diff *DiffResult) (*DiffResult, []string, error) {
+	if diff == nil {
+		return &DiffResult{}, nil, nil
+	}
+	spans := diff.matchSpans
+	if len(spans) == 0 && len(diff.Hunks) > 0 {
+		spans = spansFromHunks(diff.Hunks)
+	}
+	res, _, unjoined, err := mapDiffSpans(ctx, g, repoPrefix, spans, diff.Hunks, diff.FileChanges)
+	res.UntrackedTruncated = diff.UntrackedTruncated
+	res.UntrackedAtLeast = diff.UntrackedAtLeast
+	if err != nil {
+		// Git already established the complete file list before lowering.
+		res.ChangedFiles = diff.ChangedFiles
+	}
+	if len(unjoined) == 0 {
+		// A deadline after the last join does not make the result incomplete.
+		return res, nil, nil
+	}
+	return res, unjoined, err
+}
+
 // PathDomain names the vocabulary a file path is spelled in. The two overlap,
 // so the domain has to travel with the path rather than be recovered from it:
 // in a repo whose tree carries a top-level directory named like the repo
@@ -858,15 +977,65 @@ func MapDiffSpansContext(
 	reportHunks []DiffHunk,
 	files []FileChange,
 ) (*DiffResult, map[string]bool, error) {
-	if err := ctx.Err(); err != nil {
+	res, lookedUpIndexed, _, err := mapDiffSpans(ctx, g, repoPrefix, matchSpans, reportHunks, files)
+	if err != nil {
 		return nil, nil, err
 	}
+	return res, lookedUpIndexed, nil
+}
+
+// mapDiffSpans is MapDiffSpansContext's body. When ctx ends mid-join it also
+// returns, next to ctx's error, the result joined so far and the files whose
+// symbols it did not finish joining; a file that was being joined counts as
+// unfinished. The result is never nil.
+func mapDiffSpans(
+	ctx context.Context,
+	g graph.Reader,
+	repoPrefix string,
+	matchSpans []MatchSpan,
+	reportHunks []DiffHunk,
+	files []FileChange,
+) (*DiffResult, map[string]bool, []string, error) {
 	result := &DiffResult{Hunks: reportHunks, FileChanges: files, matchSpans: matchSpans}
 
 	fileSet := make(map[string]bool)
 	symbolSeen := make(map[string]bool)
 	nodesByFile := make(map[string][]*graph.Node)
 	lookedUpIndexed := make(map[string]bool)
+
+	// stop returns the partial result with the files from span index span
+	// and file-change index file onward as unjoined.
+	stop := func(span, file int, err error) (*DiffResult, map[string]bool, []string, error) {
+		if g == nil {
+			return result, lookedUpIndexed, nil, err
+		}
+		seen := make(map[string]bool)
+		var unjoined []string
+		add := func(path string) {
+			if path != "" && !seen[path] {
+				seen[path] = true
+				unjoined = append(unjoined, path)
+			}
+		}
+		for _, sp := range matchSpans[span:] {
+			add(sp.FilePath)
+		}
+		for _, fc := range files[file:] {
+			if fc.SkipGraphJoin {
+				continue
+			}
+			path := fc.PreviousPath
+			if fc.Kind == FileDeleted || fc.Untracked {
+				path = fc.Path
+			}
+			add(path)
+		}
+		sort.Strings(unjoined)
+		return result, lookedUpIndexed, unjoined, err
+	}
+	if err := ctx.Err(); err != nil {
+		return stop(0, 0, err)
+	}
 
 	lookupFile := func(file string) ([]*graph.Node, error) {
 		if nodes, ok := nodesByFile[file]; ok {
@@ -908,9 +1077,9 @@ func MapDiffSpansContext(
 		}
 	}
 
-	for _, span := range matchSpans {
+	for spanIndex, span := range matchSpans {
 		if err := ctx.Err(); err != nil {
-			return nil, nil, err
+			return stop(spanIndex, 0, err)
 		}
 		if span.FilePath != "" {
 			fileSet[span.FilePath] = true
@@ -923,11 +1092,11 @@ func MapDiffSpansContext(
 		fileKey := GraphKey(repoPrefix, span.FilePath, RepoRelativePath)
 		nodes, err := lookupFile(span.FilePath)
 		if err != nil {
-			return nil, nil, err
+			return stop(spanIndex, 0, err)
 		}
 		for _, n := range nodes {
 			if err := ctx.Err(); err != nil {
-				return nil, nil, err
+				return stop(spanIndex, 0, err)
 			}
 			if n.Kind == graph.KindFile || isSharedAnnotation(n) || symbolSeen[n.ID] {
 				continue
@@ -949,7 +1118,7 @@ func MapDiffSpansContext(
 				}
 				for id, edges := range g.GetOutEdgesByNodeIDs(ids) {
 					if err := ctx.Err(); err != nil {
-						return nil, nil, err
+						return stop(spanIndex, 0, err)
 					}
 					for _, e := range edges {
 						if e != nil && e.Kind == graph.EdgeAnnotated && e.FilePath == fileKey {
@@ -982,9 +1151,9 @@ func MapDiffSpansContext(
 	// Removing or moving a file affects every symbol the graph still indexes
 	// under its old path, and no line range in the diff describes that — so
 	// those symbols are taken whole rather than by overlap.
-	for _, fc := range files {
+	for fileIndex, fc := range files {
 		if err := ctx.Err(); err != nil {
-			return nil, nil, err
+			return stop(len(matchSpans), fileIndex, err)
 		}
 		if fc.Path != "" {
 			fileSet[fc.Path] = true
@@ -993,11 +1162,11 @@ func MapDiffSpansContext(
 			if g != nil && !fc.SkipGraphJoin && fc.Path != "" {
 				nodes, err := lookupFile(fc.Path)
 				if err != nil {
-					return nil, nil, err
+					return stop(len(matchSpans), fileIndex, err)
 				}
 				for _, n := range nodes {
 					if err := ctx.Err(); err != nil {
-						return nil, nil, err
+						return stop(len(matchSpans), fileIndex, err)
 					}
 					addSymbol(n, true)
 				}
@@ -1017,11 +1186,11 @@ func MapDiffSpansContext(
 		}
 		nodes, err := lookupFile(vanished)
 		if err != nil {
-			return nil, nil, err
+			return stop(len(matchSpans), fileIndex, err)
 		}
 		for _, n := range nodes {
 			if err := ctx.Err(); err != nil {
-				return nil, nil, err
+				return stop(len(matchSpans), fileIndex, err)
 			}
 			addSymbol(n, false)
 		}
@@ -1033,12 +1202,13 @@ func MapDiffSpansContext(
 	sort.Strings(result.ChangedFiles)
 
 	if err := ctx.Err(); err != nil {
-		return nil, nil, err
+		// Every file was joined; a caller with a budget keeps the result.
+		return result, lookedUpIndexed, nil, err
 	}
-	return result, lookedUpIndexed, nil
+	return result, lookedUpIndexed, nil, nil
 }
 
-func joinHunksToSymbolsContext(ctx context.Context, g graph.Reader, repoPrefix string, hunks []DiffHunk, files []FileChange) (*DiffResult, error) {
+func spansFromHunks(hunks []DiffHunk) []MatchSpan {
 	spans := make([]MatchSpan, len(hunks))
 	for i, h := range hunks {
 		spans[i] = MatchSpan{
@@ -1048,7 +1218,11 @@ func joinHunksToSymbolsContext(ctx context.Context, g graph.Reader, repoPrefix s
 			Deleted:   h.Deleted,
 		}
 	}
-	res, _, err := MapDiffSpansContext(ctx, g, repoPrefix, spans, hunks, files)
+	return spans
+}
+
+func joinHunksToSymbolsContext(ctx context.Context, g graph.Reader, repoPrefix string, hunks []DiffHunk, files []FileChange) (*DiffResult, error) {
+	res, _, err := MapDiffSpansContext(ctx, g, repoPrefix, spansFromHunks(hunks), hunks, files)
 	return res, err
 }
 

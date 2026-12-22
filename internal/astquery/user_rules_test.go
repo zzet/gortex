@@ -53,7 +53,7 @@ func TestLoadUserRulesData_DefaultsApplied(t *testing.T) {
 	require.Equal(t, 1, n)
 	d := LookupDetector("user:fr80-defaults")
 	require.NotNil(t, d)
-	require.Equal(t, "info", d.Severity) // default severity
+	require.Equal(t, "info", d.Severity)  // default severity
 	require.Contains(t, d.Tags, "custom") // default domain
 }
 

@@ -207,6 +207,22 @@ func toolErrorText(text string) string {
 	return body.Message + "\n" + text
 }
 
+// symbolNotFoundGuidanceError turns a tool's recoverable symbol_not_found
+// guidance into a CLI error, so a query on an id the index doesn't know exits
+// non-zero instead of printing an empty result. Any other payload is nil.
+func symbolNotFoundGuidanceError(payload json.RawMessage) error {
+	var body struct {
+		Recoverable bool   `json:"recoverable"`
+		Condition   string `json:"condition"`
+		Message     string `json:"message"`
+	}
+	if json.Unmarshal(payload, &body) != nil || !body.Recoverable ||
+		body.Condition != string(gortexmcp.ErrCodeSymbolNotFound) {
+		return nil
+	}
+	return errors.New(body.Message)
+}
+
 // resolveExecutor decides where a CLI graph query runs. This Stage-1 slice
 // covers the daemon-first case (a warm daemon that owns the repo) and the
 // no-executor case; --oneshot and autostart land with the shared

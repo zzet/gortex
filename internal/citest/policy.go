@@ -22,11 +22,16 @@ const (
 	restCLIBenchPartition = "rest-cli-bench"
 	cliPackageSuffix      = "/cmd/gortex"
 	benchPackagePrefix    = "/bench/"
+	graphPackageSuffix    = "/internal/graph"
 )
 
 // planJobPackages are tested by the plan job on Linux before any test job
 // starts, so the Linux rest job does not run them a second time.
 var planJobPackages = []string{"/internal/citest", "/scripts/ci-result"}
+
+// The PR job runs all these packages together. Audit new roots for inputs
+// outside the import graph before adding them here.
+var benchmarkRoots = [...]string{"/internal/parser/languages", "/internal/query", graphPackageSuffix}
 
 // benchHarnessPackage reports whether pkg is a bench harness package. A plain
 // push to main leaves these to the deep runs (nightly, manual, ci:full).

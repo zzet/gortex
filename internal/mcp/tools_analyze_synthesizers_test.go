@@ -1,3 +1,5 @@
+//go:build !gortex_mcp_sharded || gortex_mcp_shard2
+
 package mcp
 
 import (
@@ -28,17 +30,6 @@ func callAnalyzeSynthesizers(t *testing.T, srv *Server, args map[string]any) map
 		t.Fatalf("json: %v\n%s", err, textBlock.Text)
 	}
 	return out
-}
-
-func addSynthEdge(g graph.Store, from, to, by, via string) {
-	g.AddEdge(&graph.Edge{
-		From: from, To: to, Kind: graph.EdgeCalls,
-		Meta: map[string]any{
-			"synthesized_by": by,
-			"provenance":     "heuristic",
-			"via":            via,
-		},
-	})
 }
 
 func TestAnalyzeSynthesizers_GroupsByName(t *testing.T) {

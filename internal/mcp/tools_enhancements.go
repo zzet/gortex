@@ -1,6 +1,7 @@
 package mcp
 
 import (
+	"bytes"
 	"cmp"
 	"context"
 	"crypto/sha256"
@@ -35,6 +36,7 @@ import (
 	"github.com/zzet/gortex/internal/pathkey"
 	"github.com/zzet/gortex/internal/persistence"
 	"github.com/zzet/gortex/internal/query"
+	"github.com/zzet/gortex/internal/reach"
 	"github.com/zzet/gortex/internal/secretredact"
 	"github.com/zzet/gortex/internal/semantic"
 	"github.com/zzet/gortex/internal/tokens"
@@ -44,7 +46,7 @@ func (s *Server) registerEnhancementTools() {
 	// verify_change
 	s.addTool(
 		mcp.NewTool("verify_change",
-			mcp.WithDescription("Given proposed signature changes, checks all callers and interface implementors for contract violations. Use before refactoring to catch breaking changes."),
+			mcp.WithDescription("Checks parameters against direct callers and implementors. Flags Go pointer/value receiver changes. Reports return usage, not type compatibility."),
 			mcp.WithString("changes", mcp.Required(), mcp.Description("JSON array of {symbol_id, new_signature} objects")),
 			mcp.WithBoolean("compact", mcp.Description("One-line-per-violation text output")),
 		),
@@ -181,6 +183,7 @@ func (s *Server) registerEnhancementTools() {
 			mcp.WithString("repo", mcp.Description("Filter results to a specific repository prefix")),
 			mcp.WithString("project", mcp.Description("Filter results to repositories in a specific project")),
 			mcp.WithString("ref", mcp.Description("Filter results to repositories with a specific reference tag")),
+			withScopeParams("scope", "workspace"),
 		),
 		s.handleWinnowSymbols,
 	)
@@ -275,6 +278,7 @@ func (s *Server) registerEnhancementTools() {
 			mcp.WithBoolean("compact", mcp.Description("One-line-per-contract text output")),
 			mcp.WithString("format", mcp.Description("Output format: json (default), gcx (GCX1 compact wire format), or toon")),
 			mcp.WithNumber("max_bytes", mcp.Description("Cap the marshaled response at this many bytes. The longest list is trimmed; truncation metadata rides on the response. Omit for no cap.")),
+			withScopeParams("scope", "workspace"),
 		),
 		s.handleContracts,
 	)
@@ -290,6 +294,7 @@ func (s *Server) registerEnhancementTools() {
 			mcp.WithString("ref", mcp.Description("Filter to repositories tagged with this ref")),
 			mcp.WithString("format", mcp.Description("Output format: json (default), gcx (GCX1 compact wire format), or toon")),
 			mcp.WithNumber("max_bytes", mcp.Description("Cap the marshaled response at this many bytes. The longest list is trimmed; truncation metadata rides on the response. Omit for no cap.")),
+			withScopeParams("scope", "workspace"),
 		),
 		s.handleAPIImpact,
 	)
@@ -320,6 +325,8 @@ func (s *Server) registerEnhancementTools() {
 			mcp.WithNumber("max_symbols", mcp.Description("Max symbols to include (default: 5)")),
 			mcp.WithString("format", mcp.Description("Output format: markdown (default) or json")),
 			mcp.WithNumber("token_budget", mcp.Description("Approximate token budget for output (default: 2000, max: 8000)")),
+			withSmartContextPackParams(exportContextResultNote),
+			withScopeParams("repo", "project", "ref", "workspace", "scope"),
 		),
 		s.handleExportContext,
 	)
@@ -355,8 +362,9 @@ func (s *Server) handleVerifyChange(ctx context.Context, req mcp.CallToolRequest
 	}
 
 	ids := make([]string, 0, len(changes))
-	for _, change := range changes {
-		ids = append(ids, change.SymbolID)
+	for i := range changes {
+		changes[i].SymbolID = s.resolveSymbolID(ctx, changes[i].SymbolID)
+		ids = append(ids, changes[i].SymbolID)
 	}
 	if err := s.awaitConsumerFreshness(ctx, req, "relations", ids, nil, time.Time{}); err != nil {
 		return nil, err
@@ -383,9 +391,9 @@ func (s *Server) handleCheckGuards(ctx context.Context, req mcp.CallToolRequest)
 		return mcp.NewToolResultError("ids is required"), nil
 	}
 
-	ids := strings.Split(idsStr, ",")
+	ids := splitSymbolIDField(idsStr)
 	for i := range ids {
-		ids[i] = strings.TrimSpace(ids[i])
+		ids[i] = s.resolveSymbolID(ctx, ids[i])
 	}
 
 	if !s.hasGuardRules(ids) && s.architecture.IsEmpty() {
@@ -3036,6 +3044,8 @@ func (s *Server) handleWouldCreateCycle(ctx context.Context, req mcp.CallToolReq
 	if err != nil {
 		return mcp.NewToolResultError("to_id is required"), nil
 	}
+	fromID = s.resolveSymbolID(ctx, fromID)
+	toID = s.resolveSymbolID(ctx, toID)
 
 	// Validate both symbols exist — against the request's reader, so a
 	// symbol that only exists in the caller's buffer is not rejected.
@@ -3292,8 +3302,8 @@ func (s *Server) handleDiffContext(ctx context.Context, req mcp.CallToolRequest)
 		fileLang       map[string]string
 		communities    *analysis.CommunityResult
 		processes      *analysis.ProcessResult
-		impactComplete = true
-		hasUnknown     bool
+		impactIssues   diffImpactIssues
+		inferredOwners map[string]struct{}
 	)
 
 	if len(diff.ChangedSymbols) > 0 {
@@ -3308,7 +3318,7 @@ func (s *Server) handleDiffContext(ctx context.Context, req mcp.CallToolRequest)
 			if err := ctx.Err(); err != nil {
 				return mcp.NewToolResultError(err.Error()), nil
 			}
-			if kind := graph.NodeKind(cs.Kind); kind == graph.KindParam || kind == graph.KindLocal {
+			if reach.IsImpactBinding(graph.NodeKind(cs.Kind)) {
 				continue
 			}
 			node := reader.GetNode(cs.ID)
@@ -3348,21 +3358,29 @@ func (s *Server) handleDiffContext(ctx context.Context, req mcp.CallToolRequest)
 			refs := fileMap[fp]
 			risk := riskUnknown
 			if impactCtx.Err() != nil {
-				impactComplete = false
-				hasUnknown = true
+				impactIssues |= diffImpactSkipped
 			} else {
 				symbolIDs := make([]string, len(refs))
 				for i, ref := range refs {
 					symbolIDs[i] = ref.cs.ID
 				}
-				impact, walkComplete := diffImpactWithinBudget(impactCtx, reader, symbolIDs, communities, processes)
-				if !walkComplete {
-					impactComplete = false
-				}
-				if impact == nil {
-					hasUnknown = true
-				} else {
+				impact, issues := diffImpactWithinBudget(impactCtx, reader, symbolIDs, communities, processes)
+				impactIssues |= issues
+				if impact != nil {
 					risk = string(impact.Risk)
+					// Count distinct signatures across file walks, before paging.
+					if impact.InferredCount > 0 {
+						if inferredOwners == nil {
+							inferredOwners = make(map[string]struct{}, impact.InferredCount)
+						}
+						for _, entries := range impact.ByDepth {
+							for _, entry := range entries {
+								if entry.InferredParameterType {
+									inferredOwners[entry.ID] = struct{}{}
+								}
+							}
+						}
+					}
 				}
 			}
 
@@ -3463,7 +3481,7 @@ func (s *Server) handleDiffContext(ctx context.Context, req mcp.CallToolRequest)
 	// Fall back to timing-independent canonical path order otherwise, encoding
 	// the mode ("r:" vs "p:") in the cursor fingerprint so p:-mode continuation
 	// stays in path order even if a later call completes.
-	upfrontComplete := impactComplete && len(verified.unverifiedFiles) == 0 && !verified.hasMalformed
+	upfrontComplete := !impactIssues.incomplete() && len(verified.unverifiedFiles) == 0 && !verified.hasMalformed
 	var (
 		orderSig     string
 		orderMode    string
@@ -3777,7 +3795,17 @@ func (s *Server) handleDiffContext(ctx context.Context, req mcp.CallToolRequest)
 		return mcp.NewToolResultError(err.Error()), nil
 	}
 
-	if len(pageGroups) == 0 {
+	impactNote := impactIssues.detail()
+	applyImpactNote := func(payload map[string]any) {
+		if impactNote != "" {
+			payload["impact_note"] = impactNote
+			impactIssues.applyLowerBound(payload)
+			if impactIssues&diffImpactUnverifiedParameterType != 0 {
+				payload["inferred_count"] = len(inferredOwners)
+			}
+		}
+	}
+	if len(pageGroups) == 0 && (!impactIssues.incomplete() || len(verified.unverifiedFiles) != 0 || verified.hasMalformed) {
 		if len(verified.unverifiedFiles) == 0 && !verified.hasMalformed {
 			return s.respondJSONOrTOON(ctx, req, map[string]any{
 				"files":   []any{},
@@ -3791,6 +3819,9 @@ func (s *Server) handleDiffContext(ctx context.Context, req mcp.CallToolRequest)
 			if truncated {
 				fmt.Fprintf(&b, "... truncated (%d total symbols, %d of %d files omitted, next_cursor=%s)\n",
 					totalSymbols, omittedFiles, totalFiles, encodeResumeCursor(pageEnd, orderSig))
+			}
+			if impactNote != "" {
+				fmt.Fprintln(&b, impactIssues.note())
 			}
 			if len(verified.unverifiedFiles) > 0 {
 				fmt.Fprintf(&b, "incomplete: %d changed file(s) have unverified graph revision; symbol attribution withheld (%s)\n",
@@ -3818,6 +3849,7 @@ func (s *Server) handleDiffContext(ctx context.Context, req mcp.CallToolRequest)
 		if truncated {
 			payload["next_cursor"] = encodeResumeCursor(pageEnd, orderSig)
 		}
+		applyImpactNote(payload)
 		if len(verified.unverifiedFiles) > 0 {
 			payload["unverified_files"] = verified.unverifiedFiles
 		}
@@ -3827,7 +3859,7 @@ func (s *Server) handleDiffContext(ctx context.Context, req mcp.CallToolRequest)
 		return s.respondJSONOrTOON(ctx, req, payload)
 	}
 
-	complete := impactComplete && len(verified.unverifiedFiles) == 0 && !verified.hasMalformed
+	complete := !impactIssues.incomplete() && len(verified.unverifiedFiles) == 0 && !verified.hasMalformed
 
 	if compactMode {
 		truncated := pageEnd < totalSymbols
@@ -3843,10 +3875,8 @@ func (s *Server) handleDiffContext(ctx context.Context, req mcp.CallToolRequest)
 			fmt.Fprintf(&b, "... truncated (%d total symbols, %d of %d files omitted, next_cursor=%s)\n",
 				totalSymbols, omittedFiles, totalFiles, encodeResumeCursor(pageEnd, orderSig))
 		}
-		if hasUnknown {
-			b.WriteString("incomplete: impact budget exhausted; unscored files marked UNKNOWN\n")
-		} else if !impactComplete {
-			b.WriteString("incomplete: impact walk truncated; partial risks are lower bounds\n")
+		if impactNote != "" {
+			fmt.Fprintln(&b, impactIssues.note())
 		}
 		if len(verified.unverifiedFiles) > 0 {
 			fmt.Fprintf(&b, "incomplete: %d changed file(s) have unverified graph revision; symbol attribution withheld (%s)\n",
@@ -3964,11 +3994,13 @@ func (s *Server) handleDiffContext(ctx context.Context, req mcp.CallToolRequest)
 
 	buildPayload := func(gs []diffFileGroup, kept int, sourceOmitted, budgetTruncated bool) map[string]any {
 		omittedFiles := countDiffOmittedFilesAfter(activeAllGroups, offset, gs, droppedHydration)
-		return buildDiffContextPayload(
+		payload := buildDiffContextPayload(
 			gs, nextOffsetForKept(kept), totalSymbols, totalFiles, omittedFiles, orderSig,
 			complete, sourceOmitted, budgetTruncated,
 			verified.unverifiedFiles, verified.hasMalformed,
 		)
+		applyImpactNote(payload)
+		return payload
 	}
 
 	var payload map[string]any
@@ -5084,13 +5116,35 @@ var batchEditAcceptedShapes = [...]string{
 	`{"op":"delete_file","path":"<file>"}`,
 }
 
+const batchEditDroppedInTransitHint = `batch arguments were likely dropped in transit by the host tool-call serializer; retry as single-file edit(operation:"file") calls (on Antigravity, fall back to native edit_file/write_file if transport errors persist)`
+
 type batchEditArgumentError struct {
-	index  int
-	reason string
+	index    int
+	reason   string
+	nullItem bool
 }
 
 func (e *batchEditArgumentError) Error() string {
 	return fmt.Sprintf("edits[%d]: %s; accepted shapes: %s", e.index, e.reason, strings.Join(batchEditAcceptedShapes[:], " or "))
+}
+
+type batchEditDroppedError struct {
+	total int // 0 for empty array; >0 when every item in the batch is null
+}
+
+func (e *batchEditDroppedError) Error() string {
+	switch e.total {
+	case 0:
+		return "edits/changes array is empty — " + batchEditDroppedInTransitHint
+	case 1:
+		return "edits/changes contains only a null item — " + batchEditDroppedInTransitHint
+	default:
+		return fmt.Sprintf("all %d items in edits/changes are null — %s", e.total, batchEditDroppedInTransitHint)
+	}
+}
+
+func isJSONNull(raw json.RawMessage) bool {
+	return bytes.Equal(bytes.TrimSpace(raw), []byte("null"))
 }
 
 func batchEditHasAny(fields map[string]json.RawMessage, names ...string) bool {
@@ -5195,8 +5249,27 @@ func parseBatchEdits(raw any) ([]batchEditItem, error) {
 	if err := json.Unmarshal(data, &rawItems); err != nil {
 		return nil, fmt.Errorf("invalid edits JSON: %v", err)
 	}
+	if len(rawItems) == 0 {
+		return nil, &batchEditDroppedError{total: 0}
+	}
+	nullCount := 0
+	for _, rawItem := range rawItems {
+		if isJSONNull(rawItem) {
+			nullCount++
+		}
+	}
+	if nullCount == len(rawItems) {
+		return nil, &batchEditDroppedError{total: nullCount}
+	}
 	edits := make([]batchEditItem, 0, len(rawItems))
 	for i, rawItem := range rawItems {
+		if isJSONNull(rawItem) {
+			return nil, &batchEditArgumentError{
+				index:    i,
+				reason:   "item is null — " + batchEditDroppedInTransitHint,
+				nullItem: true,
+			}
+		}
 		var fields map[string]json.RawMessage
 		if err := json.Unmarshal(rawItem, &fields); err != nil {
 			return nil, &batchEditArgumentError{index: i, reason: "item must be an object: " + err.Error()}
@@ -5222,6 +5295,17 @@ func batchEditInvalidArgumentResult(err error) *mcp.CallToolResult {
 	}
 	if itemErr, ok := err.(*batchEditArgumentError); ok {
 		data["item_index"] = itemErr.index
+		if itemErr.nullItem {
+			data["reason"] = "null_item"
+		}
+	}
+	if droppedErr, ok := err.(*batchEditDroppedError); ok {
+		if droppedErr.total == 0 {
+			data["reason"] = "empty_batch"
+		} else {
+			data["reason"] = "all_null_items"
+			data["null_count"] = droppedErr.total
+		}
 	}
 	return NewStructuredErrorResult(StructuredError{
 		ErrorCode: ErrCodeInvalidArgument,
@@ -5485,7 +5569,7 @@ func (s *Server) contractRepoAllowForRequest(ctx context.Context, req mcp.CallTo
 		strings.TrimSpace(req.GetString("scope", "")) == "" {
 		return nil
 	}
-	allowed, err := s.resolveRepoFilter(ctx, req)
+	allowed, _, err := s.resolveRepoFilter(ctx, req)
 	if err != nil {
 		return nil
 	}
@@ -5532,6 +5616,10 @@ func (s *Server) handleCheckContracts(ctx context.Context, req mcp.CallToolReque
 	}
 
 	result := contracts.Match(reg)
+	ignored := s.contractOrphanIgnorer()
+	var ignoredProviders, ignoredConsumers int
+	result.OrphanProviders, ignoredProviders = withoutIgnoredOrphans(result.OrphanProviders, ignored)
+	result.OrphanConsumers, ignoredConsumers = withoutIgnoredOrphans(result.OrphanConsumers, ignored)
 
 	if isCompact(req) {
 		var b strings.Builder
@@ -5555,6 +5643,10 @@ func (s *Server) handleCheckContracts(ctx context.Context, req mcp.CallToolReque
 				consRepo, m.Consumer.FilePath, m.Consumer.Line,
 				cross)
 		}
+		// Before the orphan block, which the Stop hook renders from.
+		if n := ignoredProviders + ignoredConsumers; n > 0 {
+			fmt.Fprintf(&b, "ignored orphans: %d (contracts.ignore in .gortex.yaml)\n", n)
+		}
 		fmt.Fprintf(&b, "orphan providers: %d\n", len(result.OrphanProviders))
 		for _, o := range result.OrphanProviders {
 			repoLabel := o.RepoPrefix
@@ -5575,7 +5667,7 @@ func (s *Server) handleCheckContracts(ctx context.Context, req mcp.CallToolReque
 	}
 
 	if s.isGCX(ctx, req) {
-		res, err := s.gcxResponseWithBudget(req)(encodeContractsCheck(result))
+		res, err := s.gcxResponseWithBudget(req)(encodeContractsCheck(result, ignoredProviders, ignoredConsumers))
 		return withScopeResult(res, err, resolved)
 	}
 
@@ -5587,6 +5679,7 @@ func (s *Server) handleCheckContracts(ctx context.Context, req mcp.CallToolReque
 			"matched_pairs":    len(result.Matched),
 			"orphan_providers": len(result.OrphanProviders),
 			"orphan_consumers": len(result.OrphanConsumers),
+			"ignored":          ignoredProviders + ignoredConsumers,
 		},
 	}
 	return s.respondScopedJSONOrTOON(ctx, req, payload, resolved)
@@ -5627,9 +5720,20 @@ func (s *Server) handleValidateContracts(ctx context.Context, req mcp.CallToolRe
 	lookup := s.contractShapeLookup(ctx)
 
 	issues := contracts.Validate(reg, lookup)
+	ignored := s.contractOrphanIgnorer()
+	kept := issues[:0]
+	for _, is := range issues {
+		if (is.Kind == contracts.IssueOrphanConsumer && ignored(is.Consumer, is.ContractID)) ||
+			(is.Kind == contracts.IssueOrphanProvider && ignored(is.Provider, is.ContractID)) {
+			continue
+		}
+		kept = append(kept, is)
+	}
+	ignoredCount := len(issues) - len(kept)
+	issues = kept
 
 	// Severity rollup for easy at-a-glance counts.
-	summary := map[string]int{"breaking": 0, "warning": 0, "info": 0, "total": len(issues)}
+	summary := map[string]int{"breaking": 0, "warning": 0, "info": 0, "total": len(issues), "ignored": ignoredCount}
 	for _, is := range issues {
 		switch is.Severity {
 		case contracts.SeverityBreaking:
@@ -5645,6 +5749,9 @@ func (s *Server) handleValidateContracts(ctx context.Context, req mcp.CallToolRe
 		var b strings.Builder
 		fmt.Fprintf(&b, "issues: %d (breaking=%d warning=%d info=%d)\n",
 			summary["total"], summary["breaking"], summary["warning"], summary["info"])
+		if ignoredCount > 0 {
+			fmt.Fprintf(&b, "ignored orphans: %d (contracts.ignore in .gortex.yaml)\n", ignoredCount)
+		}
 		for _, is := range issues {
 			field := is.Field
 			if field == "" {
@@ -6503,3 +6610,8 @@ func (s *Server) enrichmentTargets(ctx context.Context, scope string) map[string
 	}
 	return s.collectRepoRoots(scope)
 }
+
+// exportContextResultNote qualifies the forwarded smart_context options whose
+// effect is a result field: export_context renders Markdown by default, so
+// those fields appear only with format: json.
+const exportContextResultNote = " These fields appear only with format: json."

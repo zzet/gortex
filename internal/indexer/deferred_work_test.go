@@ -1,3 +1,5 @@
+//go:build !gortex_indexer_sharded || gortex_indexer_shard1
+
 package indexer
 
 import (
@@ -44,34 +46,6 @@ func TestRunDeferredPassesAllSkipsIdleRepositoriesBeforeStatsScan(t *testing.T) 
 	if store.repoStatsCalls != 0 {
 		t.Fatalf("idle deferred pass called RepoStats %d times, want 0", store.repoStatsCalls)
 	}
-}
-
-type deferredBatchProvider struct {
-	batchCalls  int
-	singleCalls int
-	fullCalls   int
-	batches     [][]string
-}
-
-func (p *deferredBatchProvider) Name() string        { return "deferred-batch-test" }
-func (p *deferredBatchProvider) Languages() []string { return []string{"go"} }
-func (p *deferredBatchProvider) Available() bool     { return true }
-func (p *deferredBatchProvider) Close() error        { return nil }
-
-func (p *deferredBatchProvider) Enrich(graph.Store, string) (*semantic.EnrichResult, error) {
-	p.fullCalls++
-	return &semantic.EnrichResult{Provider: p.Name(), Language: "go"}, nil
-}
-
-func (p *deferredBatchProvider) EnrichFile(graph.Store, string, string) (*semantic.EnrichResult, error) {
-	p.singleCalls++
-	return &semantic.EnrichResult{Provider: p.Name(), Language: "go"}, nil
-}
-
-func (p *deferredBatchProvider) EnrichFiles(_ graph.Store, _ string, _ string, files []string) (*semantic.EnrichResult, error) {
-	p.batchCalls++
-	p.batches = append(p.batches, append([]string(nil), files...))
-	return &semantic.EnrichResult{Provider: p.Name(), Language: "go"}, nil
 }
 
 type deferredGoFixture struct {

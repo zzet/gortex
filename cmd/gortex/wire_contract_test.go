@@ -123,16 +123,15 @@ func wireContractGolden(name string) string {
 		// ProjectID, were added.
 		return "a600bd906c9e09ffa0828427f5d6622acd5fe244798a61d5712c151053be5dac"
 	case "graph.Edge":
-		// Bumped when Provisional was added — the marker on a stored call
-		// edge carried onto an overlay that re-parsed its file before
-		// relations were rebuilt. Set only on the in-memory overlay, so a
-		// persisted edge always carries it false; not part of the edge
-		// identity / dedup key.
-		// (Previously bumped when NameOnly — the marker on a synthesized
-		// name-only candidate row projected by find_usages / get_callers
-		// under min_tier:"text_matched" — then Alias, Via, ReturnUsage,
-		// Context, and Tier, were added.)
-		return "fb8425eff2fe4f2b17d665fd182a48b6f5f5b832c90dc750ca4f933b639cee2c"
+		// Bumped when OriginUnstamped was added — the wire-only marker on
+		// response copies of unstamped zero-confidence legacy bindings so
+		// federation/rendering can distinguish them from known name matches.
+		// Never persisted; a persisted edge always carries it false.
+		// (Previously bumped when Provisional was added — the marker on a
+		// stored call edge carried onto an overlay that re-parsed its file
+		// before relations were rebuilt — then NameOnly, Alias, Via,
+		// ReturnUsage, Context, and Tier were added.)
+		return "edd7c954653a1019369c0d0b0f3e931ffcc440ebadd4bad4c406b40a6993e2ac"
 	default:
 		panic(fmt.Sprintf("no golden fingerprint for %s", name))
 	}

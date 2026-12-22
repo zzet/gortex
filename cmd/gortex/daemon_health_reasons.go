@@ -88,13 +88,14 @@ func (w workRecordRecovery) RecoveryStoppedRepos() []recoveryStoppedRepo {
 // and a disk sample taken at most once per healthDiskSampleInterval. It runs
 // no query and takes no controller lock, because health is polled.
 type healthMonitor struct {
-	now       func() time.Time
-	diskUsage func(dir string) (total, avail uint64, err error)
-	dir       string
-	repoLoads func() []indexer.RepoLoad
-	recovery  recoveryStoppedLister
-	dwell     time.Duration
-	logger    *zap.Logger
+	now           func() time.Time
+	diskUsage     func(dir string) (total, avail uint64, err error)
+	dir           string
+	repoLoads     func() []indexer.RepoLoad
+	watchStatuses atomic.Pointer[func() map[string]indexer.RepoWatchStatus]
+	recovery      recoveryStoppedLister
+	dwell         time.Duration
+	logger        *zap.Logger
 
 	mu             sync.Mutex
 	sampledAt      time.Time
@@ -150,6 +151,19 @@ type timedReason struct {
 	since  time.Time
 }
 
+// setWatchStatuses registers a lock-free provider of per-repo file-watcher
+// statuses so health reports repositories that fell back to the adaptive poller.
+func (m *healthMonitor) setWatchStatuses(fn func() map[string]indexer.RepoWatchStatus) {
+	if m == nil {
+		return
+	}
+	if fn == nil {
+		m.watchStatuses.Store(nil)
+		return
+	}
+	m.watchStatuses.Store(&fn)
+}
+
 // Snapshot is the daemon's health now. A nil monitor reports ok.
 func (m *healthMonitor) Snapshot() daemon.HealthSnapshot {
 	if m == nil {
@@ -176,6 +190,24 @@ func (m *healthMonitor) Snapshot() daemon.HealthSnapshot {
 				r.Code, r.Terminal = daemon.HealthReasonRepoFailed, true
 			}
 			reasons = append(reasons, timedReason{reason: r, since: since})
+		}
+	}
+	if src := m.watchStatuses.Load(); src != nil && *src != nil {
+		for prefix, ws := range (*src)() {
+			if !ws.PollerFallback {
+				continue
+			}
+			since := ws.FallbackSince
+			if since.IsZero() {
+				since = now
+			}
+			reasons = append(reasons, timedReason{reason: daemon.HealthReason{
+				Code:      daemon.HealthReasonWatcherPollerFallback,
+				Prefix:    prefix,
+				Message:   ws.Reason,
+				SinceUnix: since.Unix(),
+				Terminal:  false,
+			}, since: since})
 		}
 	}
 	if m.recovery != nil {

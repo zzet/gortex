@@ -48,6 +48,15 @@ func OpenFileIdentity(f *os.File) string {
 	return fmt.Sprintf("%s:%d:%d", id, stat.CreationTime.HighDateTime, stat.CreationTime.LowDateTime)
 }
 
+// OpenDirectoryIdentity binds a directory to its file ID and creation time.
+func OpenDirectoryIdentity(f *os.File) string {
+	info, err := f.Stat()
+	if err != nil || !info.IsDir() {
+		return ""
+	}
+	return OpenFileIdentity(f)
+}
+
 func handleIdentity(handle windows.Handle) (volumeKind, volumeToken, identity string) {
 	var info windowsFileIDInfo
 	if err := windows.GetFileInformationByHandleEx(handle, windows.FileIdInfo,
@@ -75,4 +84,18 @@ func windowsIdentityPath(path string) string {
 	return `\\?\` + path
 }
 
-func openIdentityFile(path string) (*os.File, error) { return os.Open(path) }
+// Git replaces packed-refs by rename. Allow delete sharing for the full
+// lifetime of the scan, then let the caller check the name against the handle.
+func openIdentityFile(path string) (*os.File, error) {
+	name, err := windows.UTF16PtrFromString(windowsIdentityPath(path))
+	if err != nil {
+		return nil, err
+	}
+	h, err := windows.CreateFile(name, windows.GENERIC_READ,
+		windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE,
+		nil, windows.OPEN_EXISTING, windows.FILE_FLAG_OPEN_REPARSE_POINT, 0)
+	if err != nil {
+		return nil, &os.PathError{Op: "open", Path: path, Err: err}
+	}
+	return os.NewFile(uintptr(h), path), nil
+}

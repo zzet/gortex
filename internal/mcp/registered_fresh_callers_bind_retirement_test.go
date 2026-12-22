@@ -1,3 +1,5 @@
+//go:build !gortex_mcp_sharded || gortex_mcp_shard2
+
 package mcp
 
 import (
@@ -27,14 +29,6 @@ func (s *callersRetirementCarryStore) LayerContractFileNodesContext(ctx context.
 	}
 	return rows, err
 }
-
-// freshCallersFixtureReadBudget widens the projection allowance of a fresh
-// callers request whose owner transition (a real reindex, retirement or peer
-// commit) runs inside that allowance. Production keeps projectedReadBudget;
-// on a loaded host the transition alone can outlast it, which made these
-// tests measure the host instead of the binding. The caller and freshness
-// deadlines still cap the widened allowance.
-const freshCallersFixtureReadBudget = 2 * time.Second
 
 func TestRegisteredFreshCallersRetirementDuringProjectionBind(t *testing.T) {
 	for _, legacy := range []string{"get_callers", "get_call_chain"} {

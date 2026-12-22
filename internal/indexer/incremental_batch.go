@@ -72,7 +72,7 @@ func (stage *incrementalBatchStage) jsModuleExportDelta() jsModuleDelta {
 	if !stage.jsExportDeltaComputed {
 		stage.jsExportDeltaComputed = true
 		if stage.result != nil {
-			stage.jsExportDelta = jsModuleExportDelta(stage.graphPath, stage.priorNodes, stage.result.Nodes, stage.result.Edges)
+			stage.jsExportDelta = jsModuleExportDelta(stage.graphPath, stage.priorNodes, stage.result.Nodes, stage.result.Edges, stage.resolutionStale)
 		}
 	}
 	return stage.jsExportDelta
@@ -3414,7 +3414,9 @@ func (idx *Indexer) evictFileIncrementalRaw(relPath string) forcedFileEviction {
 			err = idx.fenceResolutionWrites(inputs, true)
 		}
 		if err != nil {
-			idx.activeResolution.Store(nil)
+			// This return skips finishResolutionPass: a warmup this eviction
+			// overtook stays held until the next mutation that succeeds.
+			idx.unpinResolution()
 			result.mutationErr = err
 			return forcedFileEviction{result: result, batch: batch}
 		}
@@ -3436,7 +3438,7 @@ func (idx *Indexer) evictFileIncrementalRaw(relPath string) forcedFileEviction {
 	var invalidation DerivedInvalidationPlan
 	nodesRemoved, edgesRemoved, parked, _, err := idx.evictDeletedFilesBatchedWithCallers([]string{relPath}, &invalidation, batch)
 	if err != nil {
-		idx.activeResolution.Store(nil)
+		idx.unpinResolution() // an overtaken warmup stays held, as above
 		result.mutationErr = err
 		return forcedFileEviction{result: result, batch: batch}
 	}

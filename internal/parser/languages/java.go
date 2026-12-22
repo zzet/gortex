@@ -203,17 +203,21 @@ func (e *JavaExtractor) Extract(filePath string, src []byte) (*parser.Extraction
 	var calls []javaDeferredCall
 	var varBuf []javaDeferredVar
 	var typeUses []javaTypeUse
+	types := make(paramTypeDecls)
 
 	parser.EachMatch(e.qAll, root, src, func(m parser.QueryResult) {
 		switch {
 
 		case m.Captures["class.def"] != nil:
+			types.record(m.Captures["class.name"])
 			e.emitClass(m, filePath, fileID, src, result, seen, annotationSeen)
 
 		case m.Captures["iface.def"] != nil:
+			types.record(m.Captures["iface.name"])
 			e.emitInterface(m, filePath, fileID, src, result, seen, annotationSeen)
 
 		case m.Captures["enum.def"] != nil:
+			types.record(m.Captures["enum.name"])
 			e.emitEnum(m, filePath, fileID, src, result, seen, annotationSeen)
 
 		case m.Captures["anon.def"] != nil:
@@ -500,7 +504,9 @@ func (e *JavaExtractor) Extract(filePath string, src []byte) (*parser.Extraction
 		})
 	}
 
-	stampScopePkg(result, javaPackageName(root, src))
+	pkg := javaPackageName(root, src)
+	stampScopePkg(result, pkg)
+	types.bindParams(result, nil, pkg)
 	captureValueRefCandidates(result, root, filePath, src)
 	captureFnValueCandidates(result, root, filePath, src)
 

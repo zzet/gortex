@@ -1,3 +1,5 @@
+//go:build !gortex_mcp_sharded || gortex_mcp_shard1
+
 package mcp
 
 import (
@@ -109,12 +111,18 @@ func TestCompactToolsListIsStaticAndBudgeted(t *testing.T) {
 	require.NotNil(t, reply)
 	raw, err := json.Marshal(reply)
 	require.NoError(t, err)
-	t.Logf("compact tools/list: %d bytes", len(raw))
+	// Re-based 15000 → 15400 when edit.changes.items gained flat typed
+	// properties (#2601, +400 bytes) so strict host tool-call serializers
+	// (such as Antigravity/Gemini) do not drop batch item objects to null.
+	// Measured cost: 15325 bytes (~75 bytes of slack, matching prior headroom).
+	const ceiling = 15_400
+	headroom := ceiling - len(raw)
+	t.Logf("compact tools/list: headroom=%d bytes=%d  (ceiling %d)", headroom, len(raw), ceiling)
 	serialized := strings.ToLower(string(raw))
 	require.NotContains(t, serialized, "facade-v1")
 	require.NotContains(t, serialized, "facade")
-	require.LessOrEqual(t, len(raw), 15_000,
-		"facade-v1 tools/list is %d bytes; compact the facade schemas before raising the ceiling", len(raw))
+	require.LessOrEqual(t, len(raw), ceiling,
+		"facade-v1 tools/list is %d bytes, over the %d ceiling: headroom %d bytes; compact the facade schemas before raising the ceiling", len(raw), ceiling, headroom)
 
 	var parsed struct {
 		Result struct {
@@ -144,6 +152,91 @@ func TestCompactToolsListIsStaticAndBudgeted(t *testing.T) {
 	}
 	require.True(t, foundExplore, "runtime tools/list omitted explore")
 	require.True(t, foundRead, "runtime tools/list omitted read")
+}
+
+func TestFacadeSearchRejectsUnknownFields(t *testing.T) {
+	srv, _ := setupTestServer(t)
+	call := facadeFrameCaller(t, srv, WithSessionID(t.Context(), "search-fields"))
+	for i, tc := range []struct{ operation, query, field string }{
+		{"text", "func helper", "file_pattern"},
+		{"files", "main.go", "file_pattern"},
+		{"symbols", "helper", "file_pattern"},
+		{"text", "func helper", "glob"}, // Valid for files, not text.
+	} {
+		for j, nested := range []bool{false, true} {
+			args := map[string]any{"operation": tc.operation, "query": tc.query}
+			path := tc.field
+			if nested {
+				args["options"] = map[string]any{tc.field: "*.py"}
+				path = "options." + tc.field
+			} else {
+				args[tc.field] = "*.py"
+			}
+			result := call(2+2*i+j, "search", args)
+			require.True(t, result.IsError, "search.%s accepted %s: %s", tc.operation, path, toolResultText(result))
+			var refusal StructuredError
+			require.NoError(t, json.Unmarshal([]byte(toolResultText(result)), &refusal))
+			require.Equal(t, ErrCodeInvalidArgument, refusal.ErrorCode)
+			require.Equal(t, path, refusal.Data["field"])
+		}
+	}
+
+	files := call(10, "search", map[string]any{
+		"operation": "files", "query": "main.go",
+		"options": map[string]any{"glob": "*.py", "require_exact": false},
+		"output":  map[string]any{"format": "json", "max_bytes": 4096},
+	})
+	require.False(t, files.IsError, toolResultText(files))
+	var found findFilesResult
+	require.NoError(t, json.Unmarshal([]byte(toolResultText(files)), &found))
+	require.Empty(t, found.Files, "the supported glob must exclude main.go")
+}
+
+func TestFacadeDiscoveryCorrections(t *testing.T) {
+	srv, _ := setupTestServer(t)
+	call := facadeFrameCaller(t, srv, WithSessionID(t.Context(), "discovery"))
+	refusal := func(id int, tool string, args map[string]any) StructuredError {
+		t.Helper()
+		result := call(id, tool, args)
+		require.True(t, result.IsError, toolResultText(result))
+		var out StructuredError
+		require.NoError(t, json.Unmarshal([]byte(toolResultText(result)), &out))
+		require.Equal(t, ErrCodeInvalidArgument, out.ErrorCode)
+		return out
+	}
+
+	wrongTool := refusal(2, "workspace", map[string]any{"operation": "list_files"})
+	require.Contains(t, wrongTool.Message, `search(operation:"files"`)
+	require.Contains(t, wrongTool.Data, "valid_operations")
+	files := call(3, "search", map[string]any{"operation": "files", "query": "main.go"})
+	require.False(t, files.IsError, toolResultText(files))
+	var found findFilesResult
+	require.NoError(t, json.Unmarshal([]byte(toolResultText(files)), &found))
+	require.NotEmpty(t, found.Files)
+	require.Equal(t, "main.go", found.Files[0].Path)
+
+	wrongField := refusal(4, "capabilities", map[string]any{"query": "edit.batch"})
+	require.Equal(t, "query", wrongField.Data["field"])
+	require.Contains(t, wrongField.Message, `capabilities(domain:"edit",operation:"batch",detail:"schema")`)
+	schema := call(5, "capabilities", map[string]any{"domain": "edit", "operation": "batch", "detail": "schema"})
+	require.False(t, schema.IsError, toolResultText(schema))
+	var capability map[string]any
+	require.NoError(t, json.Unmarshal([]byte(toolResultText(schema)), &capability))
+	require.Contains(t, capability, "input_schema")
+	shape, ok := capability["request_shape"].(map[string]any)
+	require.True(t, ok)
+	require.NotEmpty(t, shape["changes"])
+
+	wrongMode := refusal(6, "search", map[string]any{
+		"operation": "text", "query": "foo|bar", "options": map[string]any{"regex": true},
+	})
+	require.Equal(t, "options.regex", wrongMode.Data["field"])
+	require.Equal(t, "options.regexp", wrongMode.Data["suggested_field"])
+	require.Contains(t, wrongMode.Message, "options.regexp:true")
+
+	srv.toolPolicyOperatorDeny = map[string]bool{"find_files": true}
+	blocked := refusal(7, "workspace", map[string]any{"operation": "list_files"})
+	require.NotContains(t, blocked.Message, "search(", "do not recommend a blocked tool")
 }
 
 func TestFacadeSchemasAcceptUniversalCLIOutput(t *testing.T) {
@@ -530,14 +623,6 @@ func TestFacadeGateRecoveryGuidanceUsesCallableSurface(t *testing.T) {
 	require.Contains(t, toolResultText(srv.checkWorkflowGate(legacyCtx, "edit_file")), `workflow action=\"advance\"`)
 }
 
-func mapKeysAsSet(names []string) map[string]bool {
-	out := make(map[string]bool, len(names))
-	for _, name := range names {
-		out[name] = true
-	}
-	return out
-}
-
 func TestCodingAgentInstructionsStayTerseAndDirective(t *testing.T) {
 	srv := &Server{}
 	got := srv.stateAwareInstructionsForClient("", "generic-harness")
@@ -741,8 +826,9 @@ func TestFacadeOperationAliasesMatchLegacyContracts(t *testing.T) {
 	captureArguments := func(_ context.Context, req mcpgo.CallToolRequest) (*mcpgo.CallToolResult, error) {
 		return mcpgo.NewToolResultJSON(req.GetArguments())
 	}
+	srv.facades.capture(mcpgo.NewTool("find_files", mcpgo.WithString("glob")), captureArguments)
 	for _, legacy := range []string{
-		"search_ast", "winnow_symbols", "find_files", "search_symbols", "find_declaration",
+		"search_ast", "winnow_symbols", "search_symbols", "find_declaration",
 		"flow_between", "trace_path", "taint_paths", "move_symbol", "batch_edit", "subscribe_diagnostics",
 		"explain_change_impact", "get_test_targets", "check_guards", "get_edit_plan", "suggest_pattern",
 		"verify_change", "get_diagnostics", "get_code_actions", "symbols_for_ranges", "preview_edit",
@@ -908,7 +994,7 @@ func TestFacadeReadOnlyOperationsCannotEnablePersistence(t *testing.T) {
 	srv.facades.capture(mcpgo.NewTool("overlay_merge"), captureArguments)
 	srv.facades.capture(mcpgo.NewTool("generate_wiki"), captureArguments)
 	srv.facades.capture(mcpgo.NewTool("surface_memories"), captureArguments)
-	srv.facades.capture(mcpgo.NewTool("search_symbols"), captureArguments)
+	srv.facades.capture(mcpgo.NewTool("search_symbols", mcpgo.WithString("assist")), captureArguments)
 	srv.facades.capture(mcpgo.NewTool("change_contract"), captureArguments)
 	srv.facades.capture(mcpgo.NewTool("find_co_changing_symbols"), captureArguments)
 
@@ -1088,12 +1174,14 @@ func TestFacadeCapabilitiesReturnsOperationSchema(t *testing.T) {
 	out = unmarshalResult(t, result)
 	require.Equal(t, true, out["available"])
 	require.Contains(t, out["summary"], "options.continue_task=true")
+	require.Contains(t, out["summary"], "ordinary task when no localization contract is active")
 	properties := out["input_schema"].(map[string]any)["properties"].(map[string]any)
 	options = properties["options"].(map[string]any)
 	optionProperties = options["properties"].(map[string]any)
 	continuation := optionProperties["continue_task"].(map[string]any)
 	require.Equal(t, "boolean", continuation["type"])
 	require.Contains(t, continuation["description"], "after localize returned answer_ready")
+	require.Contains(t, continuation["description"], "Accepted as an ordinary task call when no localization contract is active")
 }
 
 func TestFacadeCapabilitiesChangeImpactUsesPublicTargetSchema(t *testing.T) {
@@ -1698,17 +1786,17 @@ func TestFacadeReadResolvesOnlyUniqueSymbolShorthand(t *testing.T) {
 }
 
 // TestFacadeEditBatchDescriptionNamesEveryOp holds the facade to what tools/list
-// alone has to teach. The items schema stays a permissive object so every
-// session on this preset keeps paying the compact price for it, which makes the
-// `changes` description the only place the per-op fields are announced: drop a
-// name from it and expected_sha256 or replace_all becomes reachable only by
-// calling the legacy tool the facade exists to replace.
+// alone has to teach. `changes.items` declares flat typed properties so strict
+// host serializers preserve object fields without a kilobyte-heavy oneOf union,
+// while the `changes` description still announces each op's exact field set:
+// drop a name from it and expected_sha256 or replace_all becomes harder to
+// discover without calling capabilities.
 func TestFacadeEditBatchDescriptionNamesEveryOp(t *testing.T) {
 	definition := facadeToolDefinition("edit")
 	changes, ok := definition.InputSchema.Properties["changes"].(map[string]any)
 	require.True(t, ok, "edit must publish a changes property")
-	require.Equal(t, map[string]any{"type": "object", "additionalProperties": true}, changes["items"],
-		"changes.items must stay permissive; the per-op contract belongs in the description")
+	require.Equal(t, facadeEditChangeItemSchema(), changes["items"],
+		"changes.items must declare flat typed properties covering every batch edit op")
 	description, _ := changes["description"].(string)
 	// The exact field lists are the contract: a bare token such as "id" or
 	// "path" would match almost any prose, so each op is checked with its
@@ -1722,8 +1810,9 @@ func TestFacadeEditBatchDescriptionNamesEveryOp(t *testing.T) {
 		require.Contains(t, description, fragment, "changes description hides %q", fragment)
 	}
 
-	// capabilities mirrors the same string, so an agent that does spend the
-	// round trip is not told something different from tools/list.
+	// capabilities mirrors the same description and typed items schema, so an
+	// agent that does spend the round trip is not told something different from
+	// tools/list.
 	srv, _ := setupTestServer(t)
 	srv.facades.capture(mcpgo.NewTool("batch_edit"), srv.handleBatchEdit)
 	req := mcpgo.CallToolRequest{}
@@ -1734,6 +1823,7 @@ func TestFacadeEditBatchDescriptionNamesEveryOp(t *testing.T) {
 	schema := out["input_schema"].(map[string]any)
 	published := schema["properties"].(map[string]any)["changes"].(map[string]any)
 	require.Equal(t, description, published["description"])
+	require.Equal(t, facadeSchemaMapForTest(t, facadeEditChangeItemSchema()), published["items"])
 }
 
 // TestFacadeEditBatchApplyForwardsTheTransactionID drives one whole-file move

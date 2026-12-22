@@ -41,10 +41,10 @@ type BareRootWorktree struct {
 // not a bare repository. No git subprocess runs.
 func bareGitDirAt(root string) string {
 	dotGit := filepath.Join(root, ".git")
-	if info, err := os.Stat(dotGit); err == nil && info.IsDir() && isGitDir(dotGit) && gitstate.IsBareGitDir(dotGit) {
+	if info, err := os.Stat(dotGit); err == nil && info.IsDir() && gitstate.IsGitDir(dotGit) && gitstate.IsBareGitDir(dotGit) {
 		return dotGit
 	}
-	if isGitDir(root) && gitstate.IsBareGitDir(root) {
+	if gitstate.IsGitDir(root) && gitstate.IsBareGitDir(root) {
 		return root
 	}
 	return ""

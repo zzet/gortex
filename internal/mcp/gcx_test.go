@@ -1,3 +1,5 @@
+//go:build !gortex_mcp_sharded || gortex_mcp_shard1
+
 package mcp
 
 import (
@@ -12,18 +14,6 @@ import (
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/query"
 )
-
-func newTestNode(id, name string, kind graph.NodeKind, path string, line int) *graph.Node {
-	return &graph.Node{
-		ID:        id,
-		Name:      name,
-		Kind:      kind,
-		FilePath:  path,
-		StartLine: line,
-		EndLine:   line + 5,
-		Meta:      map[string]any{"signature": "func " + name + "()"},
-	}
-}
 
 func TestEncodeSearchSymbols_HeaderAndRows(t *testing.T) {
 	nodes := []*graph.Node{
@@ -320,7 +310,6 @@ func TestEncodeAnalyze_DeadCode(t *testing.T) {
 func TestEncodeAnalyze_ImpactTargetHeaderCarriesTheClosure(t *testing.T) {
 	target := &impactTargetScope{
 		Symbol: "core.go::Hub", Seeds: []string{"core.go::Hub"},
-		Depth:   map[string]int{"core.go::Hub": 0, "callers.go::a": 1},
 		ByDepth: map[int]int{1: 1}, Total: 1,
 	}
 	rows := []impactRow{
@@ -343,7 +332,7 @@ func TestEncodeAnalyze_ImpactTargetHeaderCarriesTheClosure(t *testing.T) {
 }
 
 func TestEncodeAnalyze_ImpactTargetZeroDependentsCarriesCaveat(t *testing.T) {
-	target := &impactTargetScope{Symbol: "leaf.go::Leaf", Seeds: []string{"leaf.go::Leaf"}, Depth: map[string]int{"leaf.go::Leaf": 0}, ByDepth: map[int]int{}}
+	target := &impactTargetScope{Symbol: "leaf.go::Leaf", Seeds: []string{"leaf.go::Leaf"}, ByDepth: map[int]int{}}
 	payload, err := encodeAnalyze("impact.target", impactTargetPayload{
 		Target: target,
 		Rows:   []impactRow{{ID: "leaf.go::Leaf", Target: true}},
@@ -440,7 +429,7 @@ func TestEncodeContractsCheck_EmitsThreeSections(t *testing.T) {
 		OrphanProviders: []contracts.Contract{orphanProv},
 		OrphanConsumers: []contracts.Contract{orphanCons},
 	}
-	payload, err := encodeContractsCheck(result)
+	payload, err := encodeContractsCheck(result, 1, 2)
 	require.NoError(t, err)
 
 	dec := wire.NewDecoder(strings.NewReader(string(payload)))
@@ -460,6 +449,7 @@ func TestEncodeContractsCheck_EmitsThreeSections(t *testing.T) {
 	h2, err := dec.NextSection()
 	require.NoError(t, err)
 	require.Equal(t, "contracts.check.orphan_providers", h2.Tool)
+	require.Equal(t, "1", h2.Meta["ignored"])
 	orphans, err := dec.All()
 	require.NoError(t, err)
 	require.Len(t, orphans, 1)
@@ -469,6 +459,7 @@ func TestEncodeContractsCheck_EmitsThreeSections(t *testing.T) {
 	h3, err := dec.NextSection()
 	require.NoError(t, err)
 	require.Equal(t, "contracts.check.orphan_consumers", h3.Tool)
+	require.Equal(t, "2", h3.Meta["ignored"])
 	cons, err := dec.All()
 	require.NoError(t, err)
 	require.Len(t, cons, 1)

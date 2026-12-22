@@ -1,3 +1,5 @@
+//go:build !gortex_mcp_sharded || gortex_mcp_shard2
+
 package mcp
 
 import (
@@ -44,7 +46,7 @@ func TestJoinMatchingDoesNotAcceptASymptomEcho(t *testing.T) {
 	// refused — the join closes a tokenization gap, it does not lower the bar.
 	const task = "Storage commits stall during flush"
 	echo := localizationDigestRow{
-		ID: "repo/storage/report.go::Reporter.ReportStorageFailureAsPending",
+		ID:   "repo/storage/report.go::Reporter.ReportStorageFailureAsPending",
 		Name: "ReportStorageFailureAsPending", QualName: "Reporter.ReportStorageFailureAsPending",
 		Kind: "method", File: "repo/storage/report.go",
 		Signature: "storage writes stall during commit",
