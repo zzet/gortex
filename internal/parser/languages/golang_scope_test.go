@@ -1,0 +1,233 @@
+package languages
+
+import (
+	"testing"
+
+	"github.com/zzet/gortex/internal/graph"
+)
+
+// A receiver takes its type from the declaration Go's scope rules pick at its
+// position. A declaration whose type is not inferred still hides the ones
+// outside it: the receiver then has no type, never another variable's.
+//
+// Every call in a case has its own method name; want maps it to the expected
+// receiver_type, "" for none.
+func TestGoReceiverTypeFollowsScopes(t *testing.T) {
+	cases := map[string]struct {
+		src  string
+		want map[string]string
+	}{
+		"same local name in two functions": {`
+func a() { s := &Alpha{}; s.InA() }
+func b() { s := &Beta{}; s.InB() }
+func c() { s.InC() }
+`, map[string]string{"InA": "Alpha", "InB": "Beta", "InC": ""}},
+
+		"local shadows a package variable": {`
+var s *Alpha
+func a() { s.Before(); s := &Beta{}; s.After() }
+func b() { s.Other() }
+`, map[string]string{"Before": "Alpha", "After": "Beta", "Other": "Alpha"}},
+
+		"declaration of unknown type hides": {`
+var s *Alpha
+func a() { s := pick(); s.Short() }
+func b() { var s = pick(); s.Var() }
+func c() { s := &Beta{}; { s := pick(); s.Inner() }; s.Outer() }
+func d(s int) { s.Param() }
+func e() (s error) { s.Result(); return }
+func f() { const s = 1; s.Const() }
+`, map[string]string{"Short": "", "Var": "", "Inner": "", "Outer": "Beta", "Param": "", "Result": "", "Const": ""}},
+
+		"inner blocks": {`
+func a(on bool) {
+	s := &Alpha{}
+	if on { s := &Beta{}; s.InIf() } else { s.InElse() }
+	for { s := &Gamma{}; s.InFor(); break }
+	switch { case on: s := &Beta{}; s.InCase(); default: s.InDefault() }
+	select { default: s := &Gamma{}; s.InSelect() }
+	s.After()
+}
+`, map[string]string{"InIf": "Beta", "InElse": "Alpha", "InFor": "Gamma", "InCase": "Beta", "InDefault": "Alpha", "InSelect": "Gamma", "After": "Alpha"}},
+
+		"statement headers": {`
+func a() {
+	s := &Alpha{}
+	if s := NewBeta(); s.Cond() { s.Then() } else if s.Cond2() { s.Else() }
+	for s := NewGamma(); s.Next(); s.Step() { s.Body() }
+	switch s := NewBeta(); s.Tag() { case 1: s.Clause() }
+	s.After()
+}
+`, map[string]string{"Cond": "Beta", "Then": "Beta", "Cond2": "Beta", "Else": "Beta", "Next": "Gamma", "Step": "Gamma", "Body": "Gamma", "Tag": "Beta", "Clause": "Beta", "After": "Alpha"}},
+
+		"a second := in the same scope assigns": {`
+func a() { s := &Alpha{}; s, err := NewBeta(); s.Again(); err.Err() }
+func b(s *Alpha) { s, err := NewBeta(); s.Param(); err.Err2() }
+func c() (s *Alpha, err error) { s, n := NewBeta(); s.Result(); n.N(); return }
+`, map[string]string{"Again": "Alpha", "Err": "", "Param": "Alpha", "Err2": "", "Result": "Alpha", "N": ""}},
+
+		"a declaration's own value reads the outer name": {`
+func a() { s := &Alpha{}; { s := NewBeta(s.Arg()); s.New() } }
+`, map[string]string{"Arg": "Alpha", "New": "Beta"}},
+
+		"names and values pair up": {`
+func a() { s, u := &Alpha{}, &Beta{}; s.One(); u.Two() }
+func b() { var s, u *Alpha; s.Three(); u.Four() }
+func c() { var ( s Alpha; u = &Beta{} ); s.Five(); u.Six() }
+`, map[string]string{"One": "Alpha", "Two": "Beta", "Three": "Alpha", "Four": "Alpha", "Five": "Alpha", "Six": "Beta"}},
+
+		"closures": {`
+var hook = func(s *Gamma) { use(s.PkgField); use(s.PkgField2) }
+func a() {
+	s := &Alpha{}
+	run(func() { s.Captured(); s := &Beta{}; s.Own() })
+	run(func(s *Gamma) { s.Param() })
+	run(func(s int) { s.Untyped() })
+	run(func() (s *Beta) { s.Result(); return })
+	s.After()
+}
+`, map[string]string{"Captured": "Alpha", "Own": "Beta", "Param": "Gamma", "Untyped": "", "Result": "Beta", "After": "Alpha", "PkgField": "Gamma"}},
+
+		"type switch, range and receive variables": {`
+var s *Alpha
+func a(v any) {
+	switch s := v.(type) {
+	case *Beta: s.One()
+	case *Alpha, *Gamma: s.Many()
+	default: s.Default()
+	}
+	s.AfterSwitch()
+	for _, s := range s.Items() { s.Elem() }
+	for s = range s.Items2() { s.Assigned() }
+	select { case s := <-ch: s.Received(); case s = <-ch: s.Reused() }
+	s.After()
+}
+`, map[string]string{"One": "Beta", "Many": "", "Default": "", "AfterSwitch": "Alpha", "Items": "Alpha", "Elem": "", "Items2": "Alpha", "Assigned": "Alpha", "Received": "", "Reused": "Alpha", "After": "Alpha"}},
+
+		"values of functions in the file and assertions": {`
+func open() (*Alpha, error) { return nil, nil }
+func both() (x, y *Beta, n int) { return }
+func NewAlpha() Beta { return Beta{} }
+func gen[T any]() T { var t T; return t }
+func a() { s, err := open(); s.One(); err.Err() }
+func b() { x, y, n := both(); x.X(); y.Y(); n.N() }
+func c() { s := NewAlpha(); s.Declared() }
+func d() { s := gen[int](); s.Generic(); u := gen(); u.Inferred() }
+func e(v any) { s, ok := v.(*Alpha); s.Asserted(); ok.Ok() }
+func f(open func() int) { s := open(); s.Hidden() }
+`, map[string]string{"One": "Alpha", "Err": "", "X": "Beta", "Y": "Beta", "N": "", "Declared": "Beta", "Generic": "", "Inferred": "", "Asserted": "Alpha", "Ok": "", "Hidden": ""}},
+
+		"written types": {`
+func a(p atomic.Pointer[pkg.Alpha], i interface{ M() pkg.Beta }, l []pkg.Alpha, g *Box[int]) { p.P(); i.I(); l.L(); g.G() }
+`, map[string]string{"P": "Pointer", "I": "", "L": "", "G": "Box"}},
+
+		"chained receivers": {`
+type Alpha struct{}
+func (a *Alpha) Next() *Beta { return nil }
+type Gamma struct{}
+func (g *Gamma) Next() *Alpha { return nil }
+func a() { s := &Alpha{}; s.Next().InA() }
+func b() { s := &Gamma{}; s.Next().InB() }
+func c() { s := pick(); s.Next().InC() }
+`, map[string]string{"InA": "Beta", "InB": "Alpha", "InC": ""}},
+
+		"field reads and writes": {`
+func a() { s := &Alpha{}; s.WriteA = 1; use(s.ArgA) }
+func b() { s := &Beta{}; s.WriteB++; _ = T{F: s.LitB} }
+func c() (int, int) { s := pick(); return s.RetC, 1 }
+`, map[string]string{"WriteA": "Alpha", "ArgA": "Alpha", "WriteB": "Beta", "LitB": "Beta", "RetC": ""}},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			result, err := NewGoExtractor().Extract("p.go", []byte("package p\n"+tc.src))
+			if err != nil {
+				t.Fatal(err)
+			}
+			seen := map[string]bool{}
+			for _, e := range result.Edges {
+				const prefix = "unresolved::*."
+				if len(e.To) <= len(prefix) || e.To[:len(prefix)] != prefix {
+					continue
+				}
+				name := e.To[len(prefix):]
+				want, ok := tc.want[name]
+				if !ok {
+					continue
+				}
+				seen[name] = true
+				if got, _ := e.Meta["receiver_type"].(string); got != want {
+					t.Errorf("%s: receiver_type = %q, want %q", name, got, want)
+				}
+			}
+			for name := range tc.want {
+				if !seen[name] {
+					t.Errorf("no edge for %s", name)
+				}
+			}
+		})
+	}
+}
+
+// A local that hides an import is a variable: its call is no call into the
+// package.
+func TestGoLocalHidesImport(t *testing.T) {
+	result, err := NewGoExtractor().Extract("p.go", []byte(`package p
+import "net/url"
+func a() { url.Parse("x") }
+func b() { url := &Alpha{}; url.Local() }
+func c(url *Beta) { url.Param() }
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]string{"unresolved::extern::net/url::Parse": "", "unresolved::*.Local": "Alpha", "unresolved::*.Param": "Beta"}
+	for _, e := range result.Edges {
+		if e.Kind != graph.EdgeCalls {
+			continue
+		}
+		typ, ok := want[e.To]
+		if !ok {
+			t.Errorf("unexpected call to %s", e.To)
+			continue
+		}
+		if got, _ := e.Meta["receiver_type"].(string); got != typ {
+			t.Errorf("%s: receiver_type = %q, want %q", e.To, got, typ)
+		}
+		delete(want, e.To)
+	}
+	if len(want) != 0 {
+		t.Errorf("missing calls: %v", want)
+	}
+}
+
+// gRPC client stubs and server implementations are read from the same scopes.
+func TestGoGRPCFollowsScopes(t *testing.T) {
+	result, err := NewGoExtractor().Extract("p.go", []byte(`package p
+func a() { c := pb.NewUsersClient(conn); c.StubA() }
+func b() { c := pb.NewOrdersClient(conn); c.StubB() }
+func d() { c := &Alpha{}; c.Plain() }
+func e() { impl := &Alpha{}; pb.RegisterUsersServer(srv, impl) }
+func f() { impl := &Beta{}; pb.RegisterOrdersServer(srv, impl) }
+func g() { impl := pick(); pb.RegisterItemsServer(srv, impl) }
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	targets, impls := map[string]bool{}, map[string]any{}
+	for _, e := range result.Edges {
+		if e.Kind == graph.EdgeCalls {
+			targets[e.To] = true
+			if svc, ok := e.Meta["grpc_register_service"].(string); ok {
+				impls[svc] = e.Meta["grpc_register_impl"]
+			}
+		}
+	}
+	for _, want := range []string{"unresolved::grpc::Users::StubA", "unresolved::grpc::Orders::StubB", "unresolved::*.Plain"} {
+		if !targets[want] {
+			t.Errorf("no call to %s in %v", want, targets)
+		}
+	}
+	if len(impls) != 2 || impls["Users"] != "Alpha" || impls["Orders"] != "Beta" {
+		t.Errorf("registered implementations = %v", impls)
+	}
+}

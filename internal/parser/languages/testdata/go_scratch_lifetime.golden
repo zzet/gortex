@@ -36,7 +36,7 @@ edge {"from":"parity.go::Customer.ID","to":"parity.go::Customer","kind":"member_
 edge {"from":"parity.go::Customer.TableName","to":"parity.go::Customer","kind":"member_of","file_path":"parity.go","line":15,"confidence":0,"meta":null}
 edge {"from":"parity.go::Customer.TableName","to":"unresolved::Customer","kind":"references","file_path":"parity.go","line":15,"confidence":0,"meta":null}
 edge {"from":"parity.go::Customer.TableName","to":"unresolved::string","kind":"returns","file_path":"parity.go","line":15,"origin":"ast_inferred","confidence":0,"meta":{"position":0}}
-edge {"from":"parity.go::Register","to":"unresolved::*.Bind","kind":"calls","file_path":"parity.go","line":50,"confidence":0,"meta":{"return_usage":"discarded"}}
+edge {"from":"parity.go::Register","to":"unresolved::*.Bind","kind":"calls","file_path":"parity.go","line":50,"confidence":0,"meta":{"receiver_type":"RouterGroup","return_usage":"discarded"}}
 edge {"from":"parity.go::Register","to":"unresolved::*.Group","kind":"calls","file_path":"parity.go","line":50,"confidence":0,"meta":{"arg_names":["/",""],"callee":"Group","receiver_type":"Server","return_usage":"discarded"}}
 edge {"from":"parity.go::Register","to":"unresolved::new","kind":"calls","file_path":"parity.go","line":50,"confidence":0,"meta":{"return_usage":"argument"}}
 edge {"from":"parity.go::Register#closure@+2","to":"parity.go::Register","kind":"member_of","file_path":"parity.go","line":50,"origin":"ast_resolved","confidence":0,"meta":null}

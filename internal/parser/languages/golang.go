@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"fmt"
 	"strings"
+	"unicode"
 
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/parser"
@@ -90,8 +91,8 @@ const qGoAll = `
 
   ; A single var spec, package-level or function-local. emitVar gives a
   ; node only to a source_file's own declaration: a function's var x is
-  ; its #local node (go_dataflow.go), and here only types its receiver
-  ; calls.
+  ; its #local node (go_dataflow.go), and types its receiver calls through
+  ; goScopes.
   (var_declaration
     (var_spec
       name: (identifier) @var.name
@@ -111,10 +112,6 @@ const qGoAll = `
   (const_declaration
     (const_spec
       name: (identifier) @const.name)) @const.def
-
-  (short_var_declaration
-    left: (expression_list (identifier) @svar.name)
-    right: (expression_list (_) @svar.value)) @svar.def
 
   (composite_literal
     type: (type_identifier) @comp.type) @comp.expr
@@ -228,11 +225,13 @@ func (e *GoExtractor) Extensions() []string { return []string{".go"} }
 // --- Deferred match buffers ----------------------------------------
 
 type goDeferredCall struct {
-	callName   string // plain call
-	method     string // selector call method name
-	receiver   string // selector call receiver text
-	line       int    // 1-based line of call_expression
-	isSelector bool
+	callName string // plain call
+	method   string // selector call method name
+	receiver string // selector call receiver text
+	// receiverPos is the byte the receiver starts at.
+	receiverPos uint32
+	line        int // 1-based line of call_expression
+	isSelector  bool
 	// genericInst marks a call whose callee spelled explicit type
 	// arguments. Go writes those exactly like indexing a func-valued
 	// map or field, and like converting to a generic type, so the
@@ -249,9 +248,8 @@ type goDeferredCall struct {
 	// `Register<Service>Server(registrar, impl)` helper: grpcRegService
 	// is the service name and grpcRegArgNode is the second-argument AST
 	// node naming the impl. The impl type itself is resolved in the
-	// post-pass below — after the file-wide type environment is fully
-	// populated, since the impl may be a variable declared anywhere in
-	// the file. Stamped as edge Meta so the resolver's
+	// post-pass below, once every package variable of the file is known.
+	// Stamped as edge Meta so the resolver's
 	// ResolveGRPCStubCalls pass can join client-stub calls to the
 	// server-side handler method.
 	grpcRegService string
@@ -353,10 +351,11 @@ type goDeferredTypeRef struct {
 }
 
 type goDeferredValueSel struct {
-	field    string
-	receiver string
-	line     int
-	kind     graph.EdgeKind
+	field       string
+	receiver    string
+	receiverPos uint32 // the byte the receiver starts at
+	line        int
+	kind        graph.EdgeKind
 }
 
 type goDeferredValueIdent struct {
@@ -412,13 +411,8 @@ func (e *GoExtractor) ExtractWithOptions(filePath string, src []byte, opts parse
 	// temporal detectors canonicalise a matching receiver to "workflow" so
 	// an aliased `import wf "go.temporal.io/sdk/workflow"` is recognised.
 	wfAlias := goWorkflowReceiverAlias(root, src)
-	tenv := make(typeEnv)
-	// paramsByFunc: enclosing-function ID → (param/receiver name → type).
-	// Function parameters and method receivers shadow file-wide tenv at
-	// call resolution time so each function's locals stay sandboxed.
-	paramsByFunc := map[string]typeEnv{}
-	// paramNamesByFunc: function/method ID → set of ALL its parameter
-	// names (paramsByFunc only keeps params with non-builtin types). Used
+	scopes := &goScopes{src: src, pkg: typeEnv{}, funcs: map[string]*sitter.Node{}}
+	// paramNamesByFunc: function/method ID → set of its parameter names. Used
 	// by the Temporal wrapper detector to recognise a dispatch whose name
 	// is a forwarded parameter.
 	paramNamesByFunc := map[string]map[string]bool{}
@@ -429,11 +423,6 @@ func (e *GoExtractor) ExtractWithOptions(filePath string, src []byte, opts parse
 	seenTypeName := map[string]bool{} // dedup when alias + typedef match same name
 
 	var calls []goDeferredCall
-	// grpcStubVars maps a local variable name to the gRPC service it is
-	// a client stub for, seeded from `v := pkg.New<Service>Client(conn)`
-	// short-var declarations. Lets `v.Method(...)` call sites resolve as
-	// gRPC stub calls in the post-pass below.
-	grpcStubVars := map[string]string{}
 	var typeRefs []goDeferredTypeRef
 	var instantiates []goDeferredTypeRef
 	var valueSels []goDeferredValueSel
@@ -447,7 +436,7 @@ func (e *GoExtractor) ExtractWithOptions(filePath string, src []byte, opts parse
 	var configEvents []goConfigEvent
 	var sqlEvents []goSQLEvent
 	// writes buffers selector LHS of assignment / inc / dec
-	// statements. Emitted in the post-pass once funcRanges and tenv
+	// statements. Emitted in the post-pass once funcRanges and scopes
 	// are settled so each EdgeWrites is attributed to its enclosing
 	// function and (when known) carries the receiver type for the
 	// resolver to land on the right field node.
@@ -463,13 +452,16 @@ func (e *GoExtractor) ExtractWithOptions(filePath string, src []byte, opts parse
 
 		case m.Captures["func.def"] != nil:
 			root.WithScratch(func() {
-				e.emitFunction(m, filePath, fileID, src, result, paramsByFunc, paramNamesByFunc, imports, seenIDs)
+				e.emitFunction(m, filePath, fileID, src, result, paramNamesByFunc, imports, seenIDs)
 			})
+			scopes.addRegion(m.Captures["func.def"].Node)
+			scopes.funcs[m.Captures["func.name"].Text] = m.Captures["func.def"].Node
 
 		case m.Captures["method.def"] != nil:
 			root.WithScratch(func() {
-				e.emitMethod(m, filePath, fileID, src, result, paramsByFunc, paramNamesByFunc, imports, seenIDs)
+				e.emitMethod(m, filePath, fileID, src, result, paramNamesByFunc, imports, seenIDs)
 			})
+			scopes.addRegion(m.Captures["method.def"].Node)
 
 		case m.Captures["typedef.def"] != nil:
 			e.emitTypeDecl(m, filePath, fileID, src, result, seenTypeName)
@@ -516,6 +508,7 @@ func (e *GoExtractor) ExtractWithOptions(filePath string, src []byte, opts parse
 			calls = append(calls, goDeferredCall{
 				method:      m.Captures["callmg.method"].Text,
 				receiver:    m.Captures["callmg.receiver"].Text,
+				receiverPos: m.Captures["callmg.receiver"].Node.StartByte(),
 				line:        expr.StartLine + 1,
 				isSelector:  true,
 				spawn:       isGoroutineSpawn(expr.Node),
@@ -531,6 +524,7 @@ func (e *GoExtractor) ExtractWithOptions(filePath string, src []byte, opts parse
 			dc := goDeferredCall{
 				method:      method,
 				receiver:    receiver,
+				receiverPos: m.Captures["callm.receiver"].Node.StartByte(),
 				line:        expr.StartLine + 1,
 				isSelector:  true,
 				spawn:       isGoroutineSpawn(expr.Node),
@@ -702,14 +696,10 @@ func (e *GoExtractor) ExtractWithOptions(filePath string, src []byte, opts parse
 			}
 
 		case m.Captures["var.def"] != nil:
-			e.emitVar(m, filePath, fileID, result, tenv)
+			e.emitVar(m, filePath, fileID, result, scopes)
 
 		case m.Captures["const.def"] != nil:
 			e.emitConst(m, filePath, fileID, src, result)
-
-		case m.Captures["svar.def"] != nil:
-			e.recordShortVarType(m, src, tenv)
-			recordGoGRPCStubVar(m, src, grpcStubVars)
 
 		case m.Captures["comp.expr"] != nil:
 			expr := m.Captures["comp.expr"]
@@ -780,10 +770,11 @@ func (e *GoExtractor) ExtractWithOptions(filePath string, src []byte, opts parse
 		case m.Captures["selarg.list"] != nil:
 			list := m.Captures["selarg.list"]
 			valueSels = append(valueSels, goDeferredValueSel{
-				field:    m.Captures["selarg.field"].Text,
-				receiver: m.Captures["selarg.receiver"].Text,
-				line:     list.StartLine + 1,
-				kind:     graph.EdgeReads,
+				field:       m.Captures["selarg.field"].Text,
+				receiver:    m.Captures["selarg.receiver"].Text,
+				receiverPos: m.Captures["selarg.receiver"].Node.StartByte(),
+				line:        list.StartLine + 1,
+				kind:        graph.EdgeReads,
 			})
 
 		case m.Captures["identarg.list"] != nil:
@@ -818,46 +809,51 @@ func (e *GoExtractor) ExtractWithOptions(filePath string, src []byte, opts parse
 		case m.Captures["assign.def"] != nil:
 			def := m.Captures["assign.def"]
 			writes = append(writes, goDeferredValueSel{
-				field:    m.Captures["assign.field"].Text,
-				receiver: m.Captures["assign.receiver"].Text,
-				line:     def.StartLine + 1,
-				kind:     graph.EdgeWrites,
+				field:       m.Captures["assign.field"].Text,
+				receiver:    m.Captures["assign.receiver"].Text,
+				receiverPos: m.Captures["assign.receiver"].Node.StartByte(),
+				line:        def.StartLine + 1,
+				kind:        graph.EdgeWrites,
 			})
 
 		case m.Captures["incsel.def"] != nil:
 			def := m.Captures["incsel.def"]
 			writes = append(writes, goDeferredValueSel{
-				field:    m.Captures["incsel.field"].Text,
-				receiver: m.Captures["incsel.receiver"].Text,
-				line:     def.StartLine + 1,
-				kind:     graph.EdgeWrites,
+				field:       m.Captures["incsel.field"].Text,
+				receiver:    m.Captures["incsel.receiver"].Text,
+				receiverPos: m.Captures["incsel.receiver"].Node.StartByte(),
+				line:        def.StartLine + 1,
+				kind:        graph.EdgeWrites,
 			})
 
 		case m.Captures["decsel.def"] != nil:
 			def := m.Captures["decsel.def"]
 			writes = append(writes, goDeferredValueSel{
-				field:    m.Captures["decsel.field"].Text,
-				receiver: m.Captures["decsel.receiver"].Text,
-				line:     def.StartLine + 1,
-				kind:     graph.EdgeWrites,
+				field:       m.Captures["decsel.field"].Text,
+				receiver:    m.Captures["decsel.receiver"].Text,
+				receiverPos: m.Captures["decsel.receiver"].Node.StartByte(),
+				line:        def.StartLine + 1,
+				kind:        graph.EdgeWrites,
 			})
 
 		case m.Captures["fieldsel.elem"] != nil:
 			elem := m.Captures["fieldsel.elem"]
 			fieldValSels = append(fieldValSels, goDeferredValueSel{
-				field:    m.Captures["fieldsel.method"].Text,
-				receiver: m.Captures["fieldsel.receiver"].Text,
-				line:     elem.StartLine + 1,
-				kind:     graph.EdgeReads,
+				field:       m.Captures["fieldsel.method"].Text,
+				receiver:    m.Captures["fieldsel.receiver"].Text,
+				receiverPos: m.Captures["fieldsel.receiver"].Node.StartByte(),
+				line:        elem.StartLine + 1,
+				kind:        graph.EdgeReads,
 			})
 
 		case m.Captures["retsel.list"] != nil:
 			list := m.Captures["retsel.list"]
 			valueSels = append(valueSels, goDeferredValueSel{
-				field:    m.Captures["retsel.field"].Text,
-				receiver: m.Captures["retsel.receiver"].Text,
-				line:     list.StartLine + 1,
-				kind:     graph.EdgeReads,
+				field:       m.Captures["retsel.field"].Text,
+				receiver:    m.Captures["retsel.receiver"].Text,
+				receiverPos: m.Captures["retsel.receiver"].Node.StartByte(),
+				line:        list.StartLine + 1,
+				kind:        graph.EdgeReads,
 			})
 
 		case m.Captures["retident.list"] != nil:
@@ -872,24 +868,6 @@ func (e *GoExtractor) ExtractWithOptions(filePath string, src []byte, opts parse
 	// All function/method nodes have been emitted; now map call sites to
 	// their enclosing definition.
 	funcRanges := buildFuncRanges(result)
-
-	// lookupRecvType resolves a receiver-expression name first against
-	// the enclosing function's parameter scope, then the file-wide tenv.
-	// Per-function scope is needed so calls like `func F(reg *Registry)
-	// { reg.Register(...) }` get the right `receiver_type` even when
-	// another function in the same file has a parameter or local named
-	// `reg` with a different type.
-	lookupRecvType := func(callerID, name string) (string, bool) {
-		if callerID != "" {
-			if scope, ok := paramsByFunc[callerID]; ok {
-				if t, ok := scope[name]; ok {
-					return t, true
-				}
-			}
-		}
-		t, ok := tenv[name]
-		return t, ok
-	}
 
 	// recvNameByID maps a method node ID to its receiver variable name, so a
 	// selector call can be classified as invoked on the method's own receiver
@@ -927,7 +905,7 @@ func (e *GoExtractor) ExtractWithOptions(filePath string, src []byte, opts parse
 		// selector handling so the call doesn't resolve onto the generated
 		// client-interface method instead of the actual handler.
 		if c.isSelector {
-			if svc, ok := goGRPCStubService(c, grpcStubVars); ok {
+			if svc, ok := goGRPCStubService(c, scopes); ok {
 				target := "unresolved::grpc::" + svc + "::" + c.method
 				edge := &graph.Edge{
 					From: callerID, To: target,
@@ -1049,7 +1027,7 @@ func (e *GoExtractor) ExtractWithOptions(filePath string, src []byte, opts parse
 				Kind: graph.EdgeCalls, FilePath: filePath, Line: c.line,
 			}
 			stampGoGenericInstantiation(edge, c)
-			applyGoGRPCRegisterMeta(edge, c, src, tenv)
+			applyGoGRPCRegisterMeta(edge, c, src, scopes)
 			applyGoTemporalRegisterMeta(edge, c)
 			applyGoTemporalHandlerMeta(edge, c)
 			applyGoTemporalSignalQueryMeta(edge, c)
@@ -1060,14 +1038,18 @@ func (e *GoExtractor) ExtractWithOptions(filePath string, src []byte, opts parse
 			emitGoSpawnEdge(c, callerID, target, filePath, result)
 			continue
 		}
-		if importPath, ok := imports[c.receiver]; ok {
+		// The name a receiver starts with decides its type, and whether it can
+		// name an import at all.
+		base := goLeadingIdentifier(c.receiver)
+		baseType, hidden := scopes.typeAt(base, c.receiverPos)
+		if importPath, ok := imports[c.receiver]; ok && !hidden {
 			target = "unresolved::extern::" + importPath + "::" + c.method
 			edge := &graph.Edge{
 				From: callerID, To: target,
 				Kind: graph.EdgeCalls, FilePath: filePath, Line: c.line,
 			}
 			stampGoGenericInstantiation(edge, c)
-			applyGoGRPCRegisterMeta(edge, c, src, tenv)
+			applyGoGRPCRegisterMeta(edge, c, src, scopes)
 			applyGoTemporalRegisterMeta(edge, c)
 			applyGoTemporalHandlerMeta(edge, c)
 			applyGoTemporalSignalQueryMeta(edge, c)
@@ -1095,29 +1077,25 @@ func (e *GoExtractor) ExtractWithOptions(filePath string, src []byte, opts parse
 				edge.Meta = map[string]any{"recv_field": f}
 			}
 		}
-		if recvType, ok := lookupRecvType(callerID, c.receiver); ok {
-			if edge.Meta == nil {
-				edge.Meta = map[string]any{}
+		if base == c.receiver {
+			if baseType != "" {
+				if edge.Meta == nil {
+					edge.Meta = map[string]any{}
+				}
+				edge.Meta["receiver_type"] = baseType
 			}
-			edge.Meta["receiver_type"] = recvType
+		} else if hidden && baseType == "" {
+			// A chain that starts at a variable of unknown type: the function
+			// or type of the same name does not start it.
 		} else if strings.Contains(c.receiver, ".") || strings.Contains(c.receiver, "(") {
-			// Chain walk needs both the file-wide tenv and the
-			// enclosing function's parameter scope as one map. Compose
-			// without mutating either.
-			composed := tenv
-			if scope, ok := paramsByFunc[callerID]; ok && len(scope) > 0 {
-				composed = make(typeEnv, len(tenv)+len(scope))
-				for k, v := range tenv {
-					composed[k] = v
-				}
-				for k, v := range scope {
-					composed[k] = v
-				}
+			var env typeEnv
+			if baseType != "" {
+				env = typeEnv{base: baseType}
 			}
-			stampFactoryChainReceiver(edge, c.receiver, resolveChainType(c.receiver, composed, result))
+			stampFactoryChainReceiver(edge, c.receiver, resolveChainType(c.receiver, env, result))
 		}
 		stampGoGenericInstantiation(edge, c)
-		applyGoGRPCRegisterMeta(edge, c, src, tenv)
+		applyGoGRPCRegisterMeta(edge, c, src, scopes)
 		applyGoTemporalRegisterMeta(edge, c)
 		applyGoTemporalSignalQueryMeta(edge, c)
 		applyGoTemporalStartMeta(edge, c)
@@ -1199,7 +1177,7 @@ func (e *GoExtractor) ExtractWithOptions(filePath string, src []byte, opts parse
 			From: callerID, To: "unresolved::*." + v.field,
 			Kind: v.kind, FilePath: filePath, Line: v.line,
 		}
-		if recvType, ok := lookupRecvType(callerID, v.receiver); ok {
+		if recvType, _ := scopes.typeAt(v.receiver, v.receiverPos); recvType != "" {
 			edge.Meta = map[string]any{"receiver_type": recvType}
 		}
 		result.Edges = append(result.Edges, edge)
@@ -1245,7 +1223,7 @@ func (e *GoExtractor) ExtractWithOptions(filePath string, src []byte, opts parse
 			From: callerID, To: "unresolved::*." + v.field,
 			Kind: v.kind, FilePath: filePath, Line: v.line,
 		}
-		if recvType, ok := lookupRecvType(callerID, v.receiver); ok {
+		if recvType, _ := scopes.typeAt(v.receiver, v.receiverPos); recvType != "" {
 			edge.Meta = map[string]any{"receiver_type": recvType}
 		}
 		result.Edges = append(result.Edges, edge)
@@ -1290,7 +1268,7 @@ func (e *GoExtractor) ExtractWithOptions(filePath string, src []byte, opts parse
 			From: callerID, To: "unresolved::*." + v.field,
 			Kind: v.kind, FilePath: filePath, Line: v.line,
 		}
-		if recvType, ok := lookupRecvType(callerID, v.receiver); ok {
+		if recvType, _ := scopes.typeAt(v.receiver, v.receiverPos); recvType != "" {
 			edge.Meta = map[string]any{"receiver_type": recvType}
 		}
 		result.Edges = append(result.Edges, edge)
@@ -1329,7 +1307,7 @@ func (e *GoExtractor) ExtractWithOptions(filePath string, src []byte, opts parse
 
 // --- Per-match emit helpers -----------------------------------------
 
-func (e *GoExtractor) emitFunction(m parser.QueryResult, filePath, fileID string, src []byte, result *parser.ExtractionResult, paramsByFunc map[string]typeEnv, paramNamesByFunc map[string]map[string]bool, imports map[string]string, seenIDs map[string]bool) {
+func (e *GoExtractor) emitFunction(m parser.QueryResult, filePath, fileID string, src []byte, result *parser.ExtractionResult, paramNamesByFunc map[string]map[string]bool, imports map[string]string, seenIDs map[string]bool) {
 	name := m.Captures["func.name"].Text
 	def := m.Captures["func.def"]
 	id, ok := disambiguateID(seenIDs, filePath+"::"+name, def.StartLine+1)
@@ -1352,11 +1330,6 @@ func (e *GoExtractor) emitFunction(m parser.QueryResult, filePath, fileID string
 		Meta:      make(map[string]any),
 	}
 	node.Meta["signature"] = buildFuncSignature(name, m.Captures["func.params"], m.Captures["func.result"])
-	if paramsCap, ok := m.Captures["func.params"]; ok && paramsCap != nil {
-		if scope := extractGoParamTypes(paramsCap.Node, src); len(scope) > 0 {
-			paramsByFunc[id] = scope
-		}
-	}
 	if resultCap, ok := m.Captures["func.result"]; ok && resultCap.Text != "" {
 		if rt := normalizeGoTypeName(resultCap.Text); rt != "" {
 			node.Meta["return_type"] = rt
@@ -1426,7 +1399,7 @@ func ownReceiverField(receiver, recvName string) (string, bool) {
 	return rest, true
 }
 
-func (e *GoExtractor) emitMethod(m parser.QueryResult, filePath, fileID string, src []byte, result *parser.ExtractionResult, paramsByFunc map[string]typeEnv, paramNamesByFunc map[string]map[string]bool, imports map[string]string, seenIDs map[string]bool) {
+func (e *GoExtractor) emitMethod(m parser.QueryResult, filePath, fileID string, src []byte, result *parser.ExtractionResult, paramNamesByFunc map[string]map[string]bool, imports map[string]string, seenIDs map[string]bool) {
 	name := m.Captures["method.name"].Text
 	def := m.Captures["method.def"]
 	receiverText := m.Captures["method.receiver"].Text
@@ -1446,18 +1419,6 @@ func (e *GoExtractor) emitMethod(m parser.QueryResult, filePath, fileID string, 
 		if names := extractGoParamNames(paramsCap.Node, src); len(names) > 0 {
 			paramNamesByFunc[id] = names
 		}
-	}
-	scope := typeEnv{}
-	if recvName != "" && bareReceiver != "" {
-		scope[recvName] = bareReceiver
-	}
-	if paramsCap, ok := m.Captures["method.params"]; ok && paramsCap != nil {
-		for k, v := range extractGoParamTypes(paramsCap.Node, src) {
-			scope[k] = v
-		}
-	}
-	if len(scope) > 0 {
-		paramsByFunc[id] = scope
 	}
 	node := &graph.Node{
 		ID:        id,
@@ -2111,20 +2072,21 @@ func isExternalGoImport(path string) bool {
 	return strings.Contains(first, ".")
 }
 
-func (e *GoExtractor) emitVar(m parser.QueryResult, filePath, fileID string, result *parser.ExtractionResult, tenv typeEnv) {
+func (e *GoExtractor) emitVar(m parser.QueryResult, filePath, fileID string, result *parser.ExtractionResult, scopes *goScopes) {
 	nameCap := m.Captures["var.name"]
 	def := m.Captures["var.def"]
 	if nameCap == nil || nameCap.Text == "" || nameCap.Text == "_" {
 		return
 	}
 	name := nameCap.Text
-	if typeCap, ok := m.Captures["var.type"]; ok && typeCap.Text != "" {
-		if typeName := normalizeGoTypeName(typeCap.Text); typeName != "" {
-			tenv[name] = typeName
-		}
-	}
 	if !goPackageLevelVarDef(def) {
 		return
+	}
+	scopes.addRegion(def.Node)
+	if typeCap := m.Captures["var.type"]; typeCap != nil {
+		if typeName := goVarTypeName(typeCap.Node, scopes.src); typeName != "" {
+			scopes.pkg[name] = typeName
+		}
 	}
 	id := filePath + "::" + name
 	result.Nodes = append(result.Nodes, &graph.Node{
@@ -2415,22 +2377,6 @@ func isGoIdentByte(b byte) bool {
 	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
 }
 
-// recordShortVarType infers a type from the RHS expression of a short
-// variable declaration (`x := NewFoo()` or `x := &Foo{...}`) and records
-// it in tenv so subsequent selector-call edges attach a receiver_type
-// meta. No graph output — short-var-declared locals are not first-class
-// nodes in the current schema.
-func (e *GoExtractor) recordShortVarType(m parser.QueryResult, src []byte, tenv typeEnv) {
-	name := m.Captures["svar.name"].Text
-	valueCap := m.Captures["svar.value"]
-	if valueCap == nil || valueCap.Node == nil {
-		return
-	}
-	if inferred := inferTypeFromGoExpr(valueCap.Node, src); inferred != "" {
-		tenv[name] = inferred
-	}
-}
-
 // --- gRPC stub call extraction (M4) --------------------------------
 //
 // The Go gRPC code generator produces a stable surface that lets us
@@ -2442,26 +2388,11 @@ func (e *GoExtractor) recordShortVarType(m parser.QueryResult, src []byte, tenv 
 //   - Server registration:  `pkg.Register<Service>Server(registrar, impl)`
 //     binds a concrete impl type to the service.
 //
-// recordGoGRPCStubVar / goGRPCStubService recognise the consumer side
+// goScopes and goGRPCStubService recognise the consumer side
 // and route each RPC call to an `unresolved::grpc::<Service>::<Method>`
 // placeholder; parseGoGRPCRegister recognises the server side and
 // stamps `grpc_register_*` meta on the registration call edge. The
 // resolver's ResolveGRPCStubCalls pass joins the two.
-
-// recordGoGRPCStubVar inspects a short-var declaration's RHS for the
-// gRPC client-stub constructor convention `pkg.New<Service>Client(conn)`
-// and, when matched, records `varName → serviceName` so later method
-// calls on that variable resolve as gRPC stub calls.
-func recordGoGRPCStubVar(m parser.QueryResult, src []byte, stubs map[string]string) {
-	nameCap := m.Captures["svar.name"]
-	valueCap := m.Captures["svar.value"]
-	if nameCap == nil || valueCap == nil || valueCap.Node == nil {
-		return
-	}
-	if svc, ok := goGRPCServiceFromConstructor(valueCap.Node, src); ok {
-		stubs[nameCap.Text] = svc
-	}
-}
 
 // goGRPCServiceFromConstructor returns the gRPC service name when node
 // is a `New<Service>Client(...)` call expression (qualified or not).
@@ -2501,9 +2432,9 @@ func grpcServiceFromClientCtor(name string) (string, bool) {
 // gRPC client stub — either a variable seeded by recordGoGRPCStubVar,
 // or an inline `pkg.New<Service>Client(conn)` chain — and returns the
 // service name.
-func goGRPCStubService(c goDeferredCall, stubVars map[string]string) (string, bool) {
-	if svc, ok := stubVars[c.receiver]; ok {
-		return svc, true
+func goGRPCStubService(c goDeferredCall, scopes *goScopes) (string, bool) {
+	if v, ok := scopes.local(c.receiver, c.receiverPos); ok && v.grpcService != "" {
+		return v.grpcService, true
 	}
 	return grpcServiceFromInlineChain(c.receiver)
 }
@@ -2541,7 +2472,7 @@ func grpcServiceFromInlineChain(receiver string) (string, bool) {
 // call `Register<Service>Server(registrar, impl)` (qualified or not)
 // and returns the service name plus the AST node of the second
 // argument (the impl). The impl *type* is resolved later, in the call
-// post-pass, once the file-wide type environment is fully populated.
+// post-pass, once every package variable of the file is known.
 // Returns ok=false for any other call.
 func grpcRegisterArgNode(callNode *sitter.Node, funcName string) (service string, argNode *sitter.Node, ok bool) {
 	service, ok = grpcServiceFromRegister(funcName)
@@ -2585,9 +2516,9 @@ func grpcServiceFromRegister(name string) (string, bool) {
 // goGRPCImplType extracts a type name from a gRPC server-registration
 // second argument: `&userServer{}`, `userServer{}`, `pkg.userServer{}`,
 // `NewUserServer()`, `pkg.NewUserServer()`, or a bare identifier whose
-// type is known from the file's type environment. Returns "" when the
+// type is known where it is used. Returns "" when the
 // expression doesn't unambiguously name a type.
-func goGRPCImplType(node *sitter.Node, src []byte, tenv typeEnv) string {
+func goGRPCImplType(node *sitter.Node, src []byte, scopes *goScopes) string {
 	if node == nil {
 		return ""
 	}
@@ -2595,23 +2526,23 @@ func goGRPCImplType(node *sitter.Node, src []byte, tenv typeEnv) string {
 	case "unary_expression", "composite_literal", "call_expression":
 		return normalizeGoTypeName(inferTypeFromGoExpr(node, src))
 	case "identifier":
-		return normalizeGoTypeName(tenv[node.Content(src)])
+		typ, _ := scopes.typeAt(node.Content(src), node.StartByte())
+		return normalizeGoTypeName(typ)
 	}
 	return ""
 }
 
 // applyGoGRPCRegisterMeta resolves the impl type named by a gRPC
-// server-registration call's second argument — against the now-complete
-// file-wide type environment — and stamps `grpc_register_*` meta onto
+// server-registration call's second argument and stamps `grpc_register_*` meta onto
 // the registration call's edge so the resolver's ResolveGRPCStubCalls
 // pass can join client-stub calls to the server handler. No-op for
 // non-registration calls and for impl arguments whose type can't be
 // named (e.g. a bare field selector).
-func applyGoGRPCRegisterMeta(edge *graph.Edge, c goDeferredCall, src []byte, tenv typeEnv) {
+func applyGoGRPCRegisterMeta(edge *graph.Edge, c goDeferredCall, src []byte, scopes *goScopes) {
 	if edge == nil || c.grpcRegService == "" || c.grpcRegArgNode == nil {
 		return
 	}
-	impl := goGRPCImplType(c.grpcRegArgNode, src, tenv)
+	impl := goGRPCImplType(c.grpcRegArgNode, src, scopes)
 	if impl == "" {
 		return
 	}
@@ -2712,16 +2643,9 @@ func goReceiver(list *sitter.Node, src []byte) (name, typeText string) {
 	return "", ""
 }
 
-// extractGoParamTypes walks a parameter_list AST node and returns a
-// map from parameter name to its declared (normalized) type. Multi-name
-// declarations like `(a, b *Foo)` produce one entry per name. Unnamed
-// parameters, blank identifiers, and types that normalizeGoTypeName
-// drops (primitives, map/chan/func) are skipped — callers only care
-// about names that point at receiver types we could resolve methods on.
 // extractGoParamNames returns the set of ALL parameter names declared in a
-// parameter_list, regardless of type (unlike extractGoParamTypes, which
-// keeps only params with a non-builtin type for receiver resolution). Used
-// by the Temporal wrapper detector to recognise a forwarded parameter.
+// parameter_list, regardless of type. Used by the Temporal wrapper detector
+// to recognise a forwarded parameter.
 func extractGoParamNames(paramList *sitter.Node, src []byte) map[string]bool {
 	if paramList == nil {
 		return nil
@@ -2743,48 +2667,6 @@ func extractGoParamNames(paramList *sitter.Node, src []byte) map[string]bool {
 			}
 			if c.Type() == "identifier" {
 				out[c.Content(src)] = true
-			}
-		}
-	}
-	return out
-}
-
-func extractGoParamTypes(paramList *sitter.Node, src []byte) typeEnv {
-	if paramList == nil {
-		return nil
-	}
-	out := typeEnv{}
-	for i, _nc := 0, int(paramList.NamedChildCount()); i < _nc; i++ {
-		decl := paramList.NamedChild(i)
-		if decl == nil {
-			continue
-		}
-		t := decl.Type()
-		if t != "parameter_declaration" && t != "variadic_parameter_declaration" {
-			continue
-		}
-		typeNode := decl.ChildByFieldName("type")
-		if typeNode == nil {
-			continue
-		}
-		typeName := normalizeGoTypeName(typeNode.Content(src))
-		if typeName == "" {
-			continue
-		}
-		// Walk all identifier children — Go allows multiple names per
-		// parameter declaration sharing one type. Skip the type node
-		// itself (which may also be reported as a named child).
-		for j, _nc := 0, int(decl.NamedChildCount()); j < _nc; j++ {
-			c := decl.NamedChild(j)
-			if c == nil || c == typeNode {
-				continue
-			}
-			if c.Type() == "identifier" {
-				name := c.Content(src)
-				if name == "" || name == "_" {
-					continue
-				}
-				out[name] = typeName
 			}
 		}
 	}
@@ -2875,6 +2757,17 @@ func captureText(c *parser.CapturedNode) string {
 }
 
 // --- Type environment -----------------------------------------------
+
+// goLeadingIdentifier returns the identifier an expression text starts with,
+// "" when it starts with anything else.
+func goLeadingIdentifier(expr string) string {
+	for i, c := range expr {
+		if c != '_' && !unicode.IsLetter(c) && (i == 0 || !unicode.IsDigit(c)) {
+			return expr[:i]
+		}
+	}
+	return expr
+}
 
 // typeEnv maps variable name → inferred type name within a file.
 type typeEnv map[string]string

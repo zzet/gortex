@@ -821,7 +821,7 @@ func main() {
 		}
 	}
 	if !hasReceiverType {
-		t.Fatalf("expected EdgeWrites with receiver_type=Cfg when receiver is tenv-tracked")
+		t.Fatalf("expected EdgeWrites with receiver_type=Cfg when receiver type is known")
 	}
 }
 
@@ -854,7 +854,7 @@ func main() {
 	}
 
 	// Write edge should be unresolved at extraction time and carry
-	// receiver_type=Cfg (set from tenv).
+	// receiver_type=Cfg (from the variable's declaration).
 	writes := edgesOfKind(result.Edges, graph.EdgeWrites)
 	require.Len(t, writes, 1)
 	if rt, _ := writes[0].Meta["receiver_type"].(string); rt != "Cfg" {
@@ -1053,7 +1053,7 @@ func RegisterAll(reg *Registry) {
 // TestGoExtractor_TypeEnv_FunctionParam_PerScope verifies that two
 // functions in the same file with the same parameter name but
 // different types each see the right type at their own call sites.
-// File-wide tenv would have collapsed both to a single type, so this
+// One map for the file would have collapsed both to a single type, so this
 // guards against accidental loss of per-function scoping.
 func TestGoExtractor_TypeEnv_FunctionParam_PerScope(t *testing.T) {
 	src := []byte(`package main
