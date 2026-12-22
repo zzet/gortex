@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"slices"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"go.uber.org/zap"
@@ -30,6 +31,8 @@ type coordinatorFixture struct {
 	// instrument the database itself — see checkout_layer_reuse_test.go, which
 	// counts the writes a reuse makes.
 	storePath string
+	// reopened marks the setup store closed by bubble.
+	reopened bool
 
 	// primary is the checkout whose working tree the corpus was indexed from.
 	primary string
@@ -91,7 +94,6 @@ func newCoordinatorFixtureWithSetup(t testing.TB, tree map[string]string, setup 
 
 	storePath := filepath.Join(t.TempDir(), "base.sqlite")
 	store := builderOpenStoreAt(t, storePath)
-	t.Cleanup(func() { _ = store.Close() })
 	index(t, store, primary)
 
 	f := &coordinatorFixture{
@@ -108,9 +110,34 @@ func newCoordinatorFixtureWithSetup(t testing.TB, tree map[string]string, setup 
 		checkoutID: "checkout-worktree",
 		treeA:      treeA,
 	}
+	t.Cleanup(func() {
+		if !f.reopened {
+			_ = store.Close()
+		}
+	})
 	f.writeCatalogIdentity()
 	f.registerRosterOwner(t)
 	return f
+}
+
+// bubble runs body under testing/synctest over the same database file,
+// reopened inside the bubble (see reopenStoreInBubble). Anything built over
+// the setup store before the call must be closed first.
+func (f *coordinatorFixture) bubble(t *testing.T, body func(t *testing.T)) {
+	t.Helper()
+	if err := f.store.Close(); err != nil {
+		t.Fatalf("close the setup store: %v", err)
+	}
+	f.reopened = true
+	synctest.Test(t, func(t *testing.T) {
+		store := reopenStoreInBubble(t, f.storePath)
+		f.store, f.catalog = store, store.Catalog()
+		body(t)
+	})
+	// The bubble closed its store. Give the rest of the test a fresh handle.
+	store := builderOpenStoreAt(t, f.storePath)
+	t.Cleanup(func() { _ = store.Close() })
+	f.store, f.catalog = store, store.Catalog()
 }
 
 // registerRosterOwner puts the fixture's primary repository in the lease

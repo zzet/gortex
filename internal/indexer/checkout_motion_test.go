@@ -279,7 +279,7 @@ func TestMovementAbortsForChangesGitDoesNotSeeAreBounded(t *testing.T) {
 // cap: a checkout that never stops changing still gets a cycle.
 func TestAQuietWindowIsNotExtendedPastTheCoalesceCap(t *testing.T) {
 	f := newCoordinatorFixture(t)
-	synctest.Test(t, func(t *testing.T) {
+	f.bubble(t, func(t *testing.T) {
 		var mu sync.Mutex
 		var first time.Time
 		start := time.Now()
