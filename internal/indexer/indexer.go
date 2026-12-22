@@ -3782,9 +3782,6 @@ func (idx *Indexer) indexCtxRaw(ctx context.Context, root string) (result *Index
 			idx.abandonRepoReplacement(markerTarget)
 		}
 	}()
-	// A streaming first index has recorded every mtime by the time it
-	// resolves, so resuming it from them would find no changed file and never
-	// run the passes it still owes. Stopped from there on, it has to re-track.
 	inlinePassesOwed := false
 	defer func() {
 		if inlinePassesOwed && !shadowTaken && retErr != nil {
