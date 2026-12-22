@@ -1087,7 +1087,9 @@ func inferFacadeOperation(facade string, input map[string]any) string {
 
 // normalizeFacadeReadOperation makes the selector cardinality authoritative.
 // This accepts harmless migration aliases without forwarding an impossible
-// request to a single-symbol or batch legacy handler.
+// request to a single-symbol or batch legacy handler. A file selector under
+// read.symbols stays on the batch operation so it returns the file's symbol
+// inventory instead of silently becoming a file read.
 func normalizeFacadeReadOperation(operation string, input map[string]any) string {
 	target, _ := input["target"].(map[string]any)
 	hasFile := facadeSelectorPresent(target["file"])
@@ -1104,9 +1106,6 @@ func normalizeFacadeReadOperation(operation string, input map[string]any) string
 	case "symbols":
 		if hasSymbol && !hasSymbols {
 			return "source"
-		}
-		if hasFile && !hasSymbols {
-			return "file"
 		}
 	}
 	return operation
@@ -1282,6 +1281,16 @@ func (s *Server) invokeFacadeSpec(ctx context.Context, req mcpgo.CallToolRequest
 		ids := []string{strings.TrimSpace(fmt.Sprint(normalized["id"]))}
 		field := "id"
 		if spec.Operation == "symbols" {
+			if target, _ := req.GetArguments()["target"].(map[string]any); facadeSelectorPresent(target["file"]) {
+				_, fileIDs, refusal := s.fileSymbolIDs(ctx, target["file"])
+				if refusal != nil {
+					outcome = facadeOutcomeInvalidArgument
+					return refusal, nil
+				}
+				encoded, _ := json.Marshal(fileIDs)
+				normalized["ids"] = string(encoded)
+				delete(normalized, "path")
+			}
 			var valid bool
 			ids, valid = parseBatchSymbolIDs(normalized["ids"])
 			if !valid {
@@ -1456,6 +1465,11 @@ func decorateFacadeResultIdentity(result *mcpgo.CallToolResult, spec facadeOpera
 }
 
 func (s *Server) resolveFacadeSymbolShorthand(ctx context.Context, id string) (string, []string) {
+	if view := requestViewFromContext(ctx); view != nil && view.linkedSymbolSource != nil && view.linkedSymbolSource.node != nil {
+		if id == view.linkedSymbolSource.requestedID || id == view.linkedSymbolSource.node.ID {
+			return view.linkedSymbolSource.node.ID, nil
+		}
+	}
 	resolved := s.resolveSymbolID(ctx, id)
 	reader := s.readerFor(ctx)
 	if reader == nil || reader.GetNode(resolved) != nil || strings.Contains(id, "::") {
@@ -1596,6 +1610,23 @@ func changeResolvesFileSymbols(operation string) bool {
 	return operation == "impact" || operation == "guards" || operation == "tests"
 }
 
+// readSelectorReaches reports whether a read selector reaches the selected
+// legacy handler. read.symbols resolves target.file to the file's indexed
+// definitions before calling batch_symbols, so file is not a literal legacy
+// field there.
+func readSelectorReaches(spec facadeOperationSpec, selector string, properties map[string]any) bool {
+	if len(properties) == 0 {
+		// A tool that advertises no parameters is not evidence that it ignores
+		// this one. Refuse only where the schema actually says so.
+		return true
+	}
+	if spec.Operation == "symbols" && selector == "file" {
+		return true
+	}
+	_, declared := properties[facadeTargetField(spec.Legacy, selector)]
+	return declared
+}
+
 // Change selectors that lower to a set of IDs are not literal legacy fields.
 // Share their semantics with capabilities and accepted_by. In particular,
 // contract's path is only an input to source=ranges, not a file target.
@@ -1639,6 +1670,9 @@ func (s *Server) facadeSelectorReaches(spec facadeOperationSpec, selector string
 	}
 	if spec.Facade == "change" {
 		return changeSelectorReaches(spec, selector, legacy.tool.InputSchema.Properties)
+	}
+	if spec.Facade == "read" {
+		return readSelectorReaches(spec, selector, legacy.tool.InputSchema.Properties)
 	}
 	if len(legacy.tool.InputSchema.Properties) == 0 {
 		// A tool that advertises no parameters is not evidence that it ignores
@@ -2567,7 +2601,12 @@ func normalizeFacadeAliases(spec facadeOperationSpec, input, out map[string]any)
 		normalizeFacadeReadWindow(out)
 	case "read.symbols":
 		if _, explicit := out["include_source"]; !explicit {
-			out["include_source"] = true
+			// A file selector expands to every localizable definition in the
+			// file with no caller-curated cap. Keep that inventory metadata-only
+			// unless the caller opts into source; read.file already returns the
+			// body, and overlapping definitions would repeat it per row.
+			target, _ := input["target"].(map[string]any)
+			out["include_source"] = !facadeSelectorPresent(target["file"])
 		}
 	case "search.ast":
 		alias("query", "pattern")

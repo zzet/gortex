@@ -51,6 +51,7 @@ var ErrCheckoutMutationBusy = errors.New("indexer: checkout mutation lane is bus
 // source itself and must not be used to update the primary corpus.
 type CheckoutMutation struct {
 	physicalOnly    bool
+	physicalBatch   *physicalBatchLease
 	byteDemandHeld  bool
 	mu              sync.Mutex
 	coordinator     *CheckoutCoordinator
@@ -295,10 +296,9 @@ func (m *CheckoutMutation) ReceiptError() error {
 // already took over is refused before it withdraws the route or republishes,
 // so no byte of that generation moves under lost authority. Caller holds m.mu.
 //
-// It is called three times: before Prepare withdraws the route, before Refresh
-// starts, and again inside Refresh AFTER the shared build gate is acquired and
-// immediately before the build that republishes — the gate is an unbounded
-// wait, so a check taken before it does not cover the publish.
+// Check before withdrawing the route, at each physical batch boundary, and
+// before publication. Synchronous Refresh also checks after acquiring the
+// shared build gate: an earlier check cannot cover an unbounded wait.
 //
 // In today's production shape this can only refuse work in a shape the cycle
 // lock does not already exclude — BeginCheckoutMutation holds c.cycleMu from
@@ -318,8 +318,12 @@ func (m *CheckoutMutation) receiptStillCurrent() error {
 	if m.receipt == nil || !m.receipt.Superseded() {
 		return nil
 	}
-	return fmt.Errorf("%w: checkout %q generation %d was taken over by a newer mutation",
+	err := fmt.Errorf("%w: checkout %q generation %d was taken over by a newer mutation",
 		ErrOutputMutationReceiptSuperseded, m.checkout.CheckoutID, m.receipt.Target().Generation)
+	if m.physicalBatch != nil {
+		return physicalBatchAdmissionError(err)
+	}
+	return err
 }
 
 // Prepare withdraws the old dirty generation immediately before the disk
@@ -328,6 +332,13 @@ func (m *CheckoutMutation) receiptStillCurrent() error {
 func (m *CheckoutMutation) Prepare(ctx context.Context) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if m.physicalBatch != nil && m.recovery {
+		return ErrCheckoutMutationStale
+	}
+	return m.prepareLocked(ctx)
+}
+
+func (m *CheckoutMutation) prepareLocked(ctx context.Context) error {
 	if m.closed || m.fresh || m.refreshQueued {
 		return fmt.Errorf("%w: mutation lease is no longer writable", ErrCheckoutMutationStale)
 	}
@@ -339,23 +350,15 @@ func (m *CheckoutMutation) Prepare(ctx context.Context) error {
 	}
 	ctx, cancel := checkoutMutationContext(ctx, m.coordinator.lifetimeContext())
 	defer cancel()
-	if err := m.validateCheckout(ctx); err != nil {
-		return err
-	}
-	if m.physicalOnly {
-		route, found, err := m.coordinator.catalog.GetCheckoutRoute(ctx, m.checkout.CheckoutID)
-		if err != nil {
+	if m.physicalBatch != nil {
+		if err := m.validatePhysicalBatchLocked(ctx); err != nil {
 			return err
 		}
-		if found && route.State == store_sqlite.RouteRetired {
-			return fmt.Errorf("%w: checkout route retired", ErrCheckoutMutationStale)
-		}
-		if m.route.DirtyGenerationID > 0 {
-			if !found || route != m.route {
-				return fmt.Errorf("%w: checkout route changed before write", ErrCheckoutMutationStale)
-			}
-		} else if found && route.State == store_sqlite.RouteActive && route.DirtyGenerationID > 0 {
-			return fmt.Errorf("%w: checkout route changed before write", ErrCheckoutMutationStale)
+	} else if err := m.validateCheckout(ctx); err != nil {
+		return err
+	} else if m.physicalOnly {
+		if err := m.validatePhysicalRoute(ctx); err != nil {
+			return err
 		}
 	} else {
 		// The lease's one working-copy sample before the write, taken fresh: a
@@ -408,6 +411,24 @@ func (m *CheckoutMutation) Prepare(ctx context.Context) error {
 	return nil
 }
 
+func (m *CheckoutMutation) validatePhysicalRoute(ctx context.Context) error {
+	route, found, err := m.coordinator.catalog.GetCheckoutRoute(ctx, m.checkout.CheckoutID)
+	if err != nil {
+		return err
+	}
+	if found && route.State == store_sqlite.RouteRetired {
+		return fmt.Errorf("%w: checkout route retired", ErrCheckoutMutationStale)
+	}
+	if m.route.DirtyGenerationID > 0 {
+		if !found || route != m.route {
+			return fmt.Errorf("%w: checkout route changed before write", ErrCheckoutMutationStale)
+		}
+	} else if found && route.State == store_sqlite.RouteActive && route.DirtyGenerationID > 0 {
+		return fmt.Errorf("%w: checkout route changed before write", ErrCheckoutMutationStale)
+	}
+	return nil
+}
+
 func checkoutMutationAdmissionError(ctx context.Context, stage string, err error) error {
 	// Preserve the retry diagnosis and the deadline identity for a wait that
 	// ran out. Explicit cancellation (including coordinator shutdown) remains
@@ -430,7 +451,7 @@ func checkoutMutationAdmissionError(ctx context.Context, stage string, err error
 func (m *CheckoutMutation) Refresh(ctx context.Context) (CheckoutCycle, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if m.closed || !m.prepared || m.refreshQueued {
+	if m.closed || !m.prepared || m.refreshQueued || m.physicalBatch != nil {
 		return CheckoutCycle{}, fmt.Errorf("%w: no prepared checkout mutation", ErrCheckoutMutationStale)
 	}
 	// Preventive: a lease that lost its generation does not republish it.

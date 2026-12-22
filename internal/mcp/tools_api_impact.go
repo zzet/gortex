@@ -76,7 +76,7 @@ func (s *Server) handleAPIImpact(ctx context.Context, req mcp.CallToolRequest) (
 	if route == "" && file == "" {
 		return mcp.NewToolResultError("either route or file is required"), nil
 	}
-	allowed, err := s.resolveRepoFilter(ctx, req)
+	allowed, _, err := s.resolveRepoFilter(ctx, req)
 	if err != nil {
 		return mcp.NewToolResultError(err.Error()), nil
 	}

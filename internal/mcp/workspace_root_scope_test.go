@@ -47,6 +47,26 @@ func TestContainedSession_BindsToContainedRepos(t *testing.T) {
 	assert.Equal(t, map[string]bool{"alpha": true, "beta": true}, spanned)
 }
 
+func TestContainedSession_RepoFilterUsesDirectoryBoundary(t *testing.T) {
+	f := newContainedFixture(t)
+	for _, tc := range []struct {
+		cwd, excluded string
+		want          map[string]bool
+	}{
+		// No single workspace slug names both repositories under parent.
+		{f.parent, "repo-c", map[string]bool{"repo-a": true, "repo-b": true}},
+		// One contained repo retains its normal workspace binding (alpha).
+		{filepath.Dir(f.outsider), "repo-b", map[string]bool{"repo-a": true, "repo-c": true}},
+	} {
+		ctx := sessionCtx("contained-"+tc.excluded, tc.cwd)
+		allowed, _, err := f.srv.resolveRepoFilter(ctx, makeReq("smart_context", nil))
+		require.NoError(t, err)
+		require.Equal(t, tc.want, allowed)
+		_, _, err = f.srv.resolveRepoFilter(ctx, makeReq("smart_context", map[string]any{"repo": tc.excluded}))
+		require.ErrorContains(t, err, "cross-workspace queries are not permitted")
+	}
+}
+
 // TestContainedSession_NoUnboundedForm is the structural safety property
 // the whole design rests on: a bound session must never produce query
 // options that filter on nothing. An empty workspace slug AND an empty

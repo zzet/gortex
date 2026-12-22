@@ -63,7 +63,7 @@ func TestJSModuleExportDelta(t *testing.T) {
 				prior, _, _ = indexedLib(t, tc.prior)
 			}
 			fresh, freshEdges, _ := indexedLib(t, tc.fresh)
-			delta := jsModuleExportDelta("lib.ts", prior, fresh, freshEdges)
+			delta := jsModuleExportDelta("lib.ts", prior, fresh, freshEdges, false)
 			require.Equal(t, tc.all, delta.allExportsChanged, "allExportsChanged")
 			require.Equal(t, tc.created, delta.createdOrDeleted, "createdOrDeleted")
 			if tc.all {
@@ -74,7 +74,7 @@ func TestJSModuleExportDelta(t *testing.T) {
 			require.Equal(t, len(tc.added)+len(tc.changed) == 0, delta.empty())
 		})
 	}
-	require.True(t, jsModuleExportDelta("main.go", nil, nil, nil).empty(), "a non-JS/TS file has no export delta")
+	require.True(t, jsModuleExportDelta("main.go", nil, nil, nil, false).empty(), "a non-JS/TS file has no export delta")
 }
 
 func nilIfEmpty(s []string) []string {

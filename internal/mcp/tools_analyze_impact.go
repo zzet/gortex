@@ -258,6 +258,7 @@ func (s *Server) resolveImpactTarget(ctx context.Context, symbol, file string) (
 		scope.Symbol = node.ID
 		scope.Seeds = []string{node.ID}
 	} else {
+		file = s.graphRelPath(ctx, file)
 		scope.File = file
 		for _, node := range reader.GetFileNodes(file) {
 			if node == nil || !reach.ImpactSeedKind(node.Kind) || !s.nodeInSessionScope(ctx, node) {
@@ -324,8 +325,15 @@ func (s *Server) resolveImpactTarget(ctx context.Context, symbol, file string) (
 //     pre-truncation count.
 func (s *Server) handleAnalyzeImpactComposite(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 	args := req.GetArguments()
-	pathPrefix := strings.TrimSpace(stringArg(args, "path_prefix"))
+	pathPrefix := s.normalizeGraphPathPrefix(ctx, strings.TrimSpace(stringArg(args, "path_prefix")))
 	idFilter := splitIDSet(args["ids"])
+	if len(idFilter) > 0 {
+		norm := make(map[string]struct{}, len(idFilter))
+		for id := range idFilter {
+			norm[s.resolveSymbolID(ctx, id)] = struct{}{}
+		}
+		idFilter = norm
+	}
 	limit := intArg(args, "limit", 100)
 	minScore := -1.0
 	if v, ok := args["min_score"].(float64); ok {

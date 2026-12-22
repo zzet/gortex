@@ -87,6 +87,7 @@ func (s *Server) handleNav(ctx context.Context, req mcp.CallToolRequest) (*mcp.C
 		if err != nil || strings.TrimSpace(id) == "" {
 			return mcp.NewToolResultError("nav goto: id is required"), nil
 		}
+		id = s.resolveSymbolID(ctx, id)
 		if eng.GetSymbol(id) == nil {
 			return mcp.NewToolResultError("nav goto: symbol not found: " + id), nil
 		}
