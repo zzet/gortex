@@ -170,13 +170,13 @@ func TestBackgroundCommitFlipDoesNotWaitForQueuedBuilds(t *testing.T) {
 				cycleDone: func(out CheckoutCycle) { outcomes <- out },
 			})
 			if tc.selected {
-				c.PrioritizeSelection()
+				c.prioritizeSelection("refresh_ticket")
 			}
 			contention := contendForFlip(t, c, store_sqlite.RouteSlotCommit)
 			require.Empty(t, c.selectionRequests(), "the first turn did not take the selection's demand")
 			sampled := c.sampler.SamplesTaken()
 			if tc.repeat {
-				c.PrioritizeSelection()
+				c.prioritizeSelection("refresh_ticket")
 			}
 
 			contention.queueFlip(t)
@@ -198,6 +198,9 @@ func TestBackgroundCommitFlipDoesNotWaitForQueuedBuilds(t *testing.T) {
 			}
 			require.Len(t, c.selectionRequests(), want, "demand left for the next cycle")
 			require.Equal(t, want == 1, c.selectionGitDemand.Load(), "the next cycle's Git sample lost the selection's priority")
+			if want == 1 {
+				require.Equal(t, "refresh_ticket", <-c.selectionRequests(), "the next promotion is attributed to another source")
+			}
 		})
 	}
 }

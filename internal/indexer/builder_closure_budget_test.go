@@ -527,6 +527,12 @@ func TestClosureBudgetsByPolicy(t *testing.T) {
 			Changes: changes(n),
 		}
 	}
+	borrowedCheckout := func(baseID int64, physical, canonical int, reject bool) BuildRequest {
+		req := checkout(baseID, physical)
+		req.closureBudgetChanges = canonical
+		req.rejectTruncatedClosure = reject
+		return req
+	}
 	dirty := func(n int) BuildRequest {
 		return BuildRequest{
 			Identity: GenerationIdentity{
@@ -592,6 +598,27 @@ func TestClosureBudgetsByPolicy(t *testing.T) {
 		{"checkout 1 file knob 5 config 2 9 manifests", 5, 2, checkout(7, 1), 9, 5, ClosureCapFromOperator, 9, declaredCapSourceManifestFloor},
 		{"committed 1 file config 2 9 manifests", 0, 2, committed(1), 9, 200, ClosureCapFromChangeSized, 200, declaredCapSourceDependentFloor},
 		{"committed 1 file knob 100000 config 4096", 100000, 4096, committed(1), 0, 200, ClosureCapFromChangeSized, 4096, declaredCapSourceConfigured},
+		{"borrowed checkout 1 physical 40 canonical", 0, 0, borrowedCheckout(7, 1, 40, true), 0, 1280, ClosureCapFromChangeSized, 1280, declaredCapSourceDependentFloor},
+		{"borrowed checkout 55 physical 187 canonical", 0, 0, borrowedCheckout(7, 55, 187, true), 0, 4096, ClosureCapFromChangeSized, 4096, declaredCapSourceDependentFloor},
+		{"borrowed checkout 41 physical 1 canonical authoritative down", 0, 0, borrowedCheckout(7, 41, 1, true), 0, 200, ClosureCapFromDefault, 1024, declaredCapSourceDefault},
+		{"borrowed checkout 41 physical 0 canonical authoritative zero", 0, 0, borrowedCheckout(7, 41, 0, true), 0, 200, ClosureCapFromDefault, 1024, declaredCapSourceDefault},
+		{"borrowed checkout 1 physical 40 canonical knob 500", 500, 0, borrowedCheckout(7, 1, 40, true), 0, 500, ClosureCapFromOperator, 500, declaredCapSourceOperatorInherited},
+		{"borrowed checkout 1 physical 40 canonical config 2048", 0, 2048, borrowedCheckout(7, 1, 40, true), 0, 1280, ClosureCapFromChangeSized, 2048, declaredCapSourceConfigured},
+		{"borrowed checkout 1 physical 40 canonical config 512 floored", 0, 512, borrowedCheckout(7, 1, 40, true), 0, 1280, ClosureCapFromChangeSized, 1280, declaredCapSourceDependentFloor},
+		{"non-borrowed checkout ignores canonical budget", 0, 0, borrowedCheckout(7, 1, 40, false), 0, 200, ClosureCapFromDefault, 1024, declaredCapSourceDefault},
+		{"legacy checkout ignores canonical budget", 0, 0, borrowedCheckout(0, 1, 40, true), 0, 200, ClosureCapFromDefault, 1024, declaredCapSourceDefault},
+		{"ref commit ignores canonical budget", 0, 0, func() BuildRequest {
+			r := refCommit(1)
+			r.closureBudgetChanges = 40
+			r.rejectTruncatedClosure = true
+			return r
+		}(), 0, 200, ClosureCapFromDefault, 1024, declaredCapSourceDefault},
+		{"dirty layer ignores canonical budget", 0, 0, func() BuildRequest {
+			r := dirty(1)
+			r.closureBudgetChanges = 40
+			r.rejectTruncatedClosure = true
+			return r
+		}(), 0, 200, ClosureCapFromDefault, 1024, declaredCapSourceDefault},
 	}
 
 	for _, tc := range cases {
@@ -1276,4 +1303,76 @@ func TestRetainedDeclaredContextWritesAreGated(t *testing.T) {
 			t.Fatalf("persisted AllNodes grew across retained-subset caps: cap4=%d cap14=%d", nodes4, nodes14)
 		}
 	})
+}
+
+func TestCheckoutCommitRejectTruncatedClosureAbortsBeforeWrite(t *testing.T) {
+	f := newDeltaWriteSetFixture(t, closureBudgetDependentTree(12, false))
+	core, logs := observer.New(zapcore.DebugLevel)
+	f.builder.Logger = zap.New(core)
+	f.builder.Config.AffectedByReresolveMax = 4
+	f.builder.Config.DeclaredContextMax = 0
+
+	deltaWriteSetWriteTree(t, f.request.RootPath, closureBudgetDependentTree(12, true))
+	f.git("add", "-A")
+	f.git("-c", "user.name=Delta Test", "-c", "user.email=delta@example.invalid",
+		"-c", "commit.gpgsign=false", "commit", "-qm", "truncate commit")
+	targetTree := f.git("rev-parse", "HEAD^{tree}")
+
+	ctx := context.Background()
+	beforeRows, err := f.builder.Store.Catalog().ListViewGenerations(ctx, store_sqlite.ViewGenerationFilter{GraphID: f.request.Identity.GraphID})
+	if err != nil {
+		t.Fatalf("ListViewGenerations before: %v", err)
+	}
+	identity := f.request.Identity
+	identity.OwnerKind = checkoutLayerOwnerKind
+	identity.LayerID = "reject-truncated-layer"
+	identity.CheckoutID = "reject-truncated-checkout"
+	identity.BaseGenerationID = f.baseID
+	identity.LowerViewFingerprint = identity.TreeOID
+	identity.ProvenanceCommitOID = ""
+
+	// WALWriteMark covers the whole store, including planner statistics
+	// scheduled by the fixture's base publication.
+	idleCtx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	if err := f.builder.Store.AwaitMaintenanceIdle(idleCtx); err != nil {
+		t.Fatal(err)
+	}
+	beforeWAL := f.builder.Store.WALWriteMark()
+	id, report, err := f.builder.BuildCommitLayer(ctx, CommitLayerRequest{
+		closureBudgetChanges:   16,
+		rejectTruncatedClosure: true,
+		Identity:               identity,
+		Base:                   f.base,
+		RepoDir:                f.request.RootPath,
+		RootPath:               f.request.RootPath,
+		BaseTreeOID:            identity.TreeOID,
+		TargetTreeOID:          targetTree,
+		RepoPrefix:             f.request.RepoPrefix,
+		WorkspaceID:            f.request.WorkspaceID,
+		ProjectID:              f.request.ProjectID,
+	})
+	walDelta := store_sqlite.WALWrittenBetween(beforeWAL, f.builder.Store.WALWriteMark())
+	if err != errClosureTruncated || id != 0 {
+		t.Fatalf("BuildCommitLayer = (id=%d, err=%v), want (0, errClosureTruncated)", id, err)
+	}
+	if walDelta.Valid && (walDelta.Reset || walDelta.Frames != 0) {
+		t.Fatalf("pre-write decline wrote WAL frames: %+v", walDelta)
+	}
+	if !report.ClosureTruncated || !report.ClosureDependentsTruncated || report.ClosureCap != 4 || report.ClosureCapSource != ClosureCapFromOperator {
+		t.Fatalf("unexpected report on pre-write decline: %+v", report)
+	}
+	afterRows, err := f.builder.Store.Catalog().ListViewGenerations(ctx, store_sqlite.ViewGenerationFilter{GraphID: f.request.Identity.GraphID})
+	if err != nil {
+		t.Fatalf("ListViewGenerations after: %v", err)
+	}
+	if len(afterRows) != len(beforeRows) {
+		t.Fatalf("pre-write decline allocated %d view_generations rows, want 0", len(afterRows)-len(beforeRows))
+	}
+	if logs.FilterLevelExact(zapcore.WarnLevel).Len() != 0 {
+		t.Fatalf("pre-write decline emitted Warn logs: %v", logs.FilterLevelExact(zapcore.WarnLevel).All())
+	}
+	if logs.FilterMessage("indexer: sparse generation closure truncated (declined before write)").Len() != 1 {
+		t.Fatalf("expected 1 Debug decline log, got %v", logs.All())
+	}
 }

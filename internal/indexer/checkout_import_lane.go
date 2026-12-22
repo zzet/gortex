@@ -381,7 +381,7 @@ func (c *CheckoutCoordinator) importPreparationHint(ctx context.Context) bool {
 // private checks. rearmBackgroundLaneYield adds ordinary preemption if a live
 // fallback needs the lane; no canceled context is revived.
 func privateImportLaneContext(ctx context.Context) (context.Context, *backgroundLaneYield) {
-	ctx, cancel := context.WithCancel(ctx)
-	y := &backgroundLaneYield{cancel: cancel, withdraw: func() {}, committed: true, stop: make(chan struct{})}
+	ctx, cancel := context.WithCancelCause(ctx)
+	y := &backgroundLaneYield{cancelCause: cancel, withdraw: func() {}, committed: true, stop: make(chan struct{})}
 	return context.WithValue(ctx, buildCommitPointKey{}, y), y
 }
