@@ -11,8 +11,8 @@ import (
 // TestPython_FromImport_AliasMapPopulatesCallTarget pins the
 // "alias-aware call resolution" behaviour:
 //
-//   from foo.bar import baz as bz
-//   bz(1)
+//	from foo.bar import baz as bz
+//	bz(1)
 //
 // must produce an unresolved::extern::foo.bar.baz::bz EdgeCalls,
 // not a bare unresolved::call::bz, so the resolver-side module

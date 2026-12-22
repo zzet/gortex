@@ -24,6 +24,17 @@ func TestRegistryRecordsDeclaredSeries(t *testing.T) {
 	}
 }
 
+func TestViewMetricsRefViewDisplacementVocabulary(t *testing.T) {
+	r := New()
+	r.Count(RefViewDisplacementTotal, RefViewDisplaced)
+	r.Count(RefViewDisplacementTotal, RefViewHeldByReference)
+	got := r.Snapshot().Counters
+	if got["views_ref_view_displacement_total{outcome=displaced}"] != 1 ||
+		got["views_ref_view_displacement_total{outcome=held_by_reference}"] != 1 {
+		t.Fatalf("displacement outcomes must be distinct and not clamped: %v", got)
+	}
+}
+
 func TestRegistryDropsAnUndeclaredSeries(t *testing.T) {
 	r := New()
 	r.Count("views_not_a_series", "whatever")

@@ -1,7 +1,8 @@
+//go:build !gortex_mcp_sharded || gortex_mcp_shard2
+
 package mcp
 
 import (
-	"context"
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -10,21 +11,6 @@ import (
 	mcplib "github.com/mark3labs/mcp-go/mcp"
 	"github.com/stretchr/testify/require"
 )
-
-// callBatchEdit invokes handleBatchEdit directly: the shared callTool test
-// helper's handler map does not register batch_edit.
-func callBatchEdit(t *testing.T, srv *Server, args map[string]any) *mcplib.CallToolResult {
-	t.Helper()
-	if os.Getenv(batchTransactionDirEnv) == "" {
-		t.Setenv(batchTransactionDirEnv, filepath.Join(t.TempDir(), "transactions"))
-	}
-	req := mcplib.CallToolRequest{}
-	req.Params.Name = "batch_edit"
-	req.Params.Arguments = args
-	res, err := srv.handleBatchEdit(context.Background(), req)
-	require.NoError(t, err)
-	return res
-}
 
 func TestParseBatchEdits(t *testing.T) {
 	// Legacy JSON-string form.
@@ -77,6 +63,9 @@ func TestBatchEditItemsSchemaOneOf(t *testing.T) {
 // one file edit) against the same file and asserts both land on disk.
 func TestBatchEditHeterogeneousApply(t *testing.T) {
 	srv, dir := setupTestServer(t)
+	t.Setenv(batchTransactionDirEnv, filepath.Join(t.TempDir(), "transactions"))
+	// Join journal publication before restoring the environment or removing its directory.
+	t.Cleanup(srv.DrainBackground)
 	mainGo := filepath.Join(dir, "main.go")
 
 	edits := []any{

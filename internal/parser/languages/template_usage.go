@@ -181,7 +181,7 @@ type mustacheSpan struct{ start, end int }
 
 // templateMustacheSpans returns every top-level `{...}` group's content span,
 // tracking brace depth and skipping braces inside string / template literals
-// (so `` `${x}` `` and `"{"` do not confuse the depth count). A group that
+// (so a nested template literal and `"{"` do not confuse the depth count). A group that
 // opens on one line and closes many lines later is returned as a single span.
 func templateMustacheSpans(b []byte) []mustacheSpan {
 	var spans []mustacheSpan

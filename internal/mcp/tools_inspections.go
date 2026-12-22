@@ -54,6 +54,7 @@ func (s *Server) registerInspectionsTools() {
 			mcp.WithString("severity", mcp.Description("Filter results to this severity (error / warning / info). Empty = no filter.")),
 			mcp.WithNumber("max_per_inspection", mcp.Description("Cap on violations per inspector (default: 50).")),
 			mcp.WithString("format", mcp.Description("Output format: json (default), gcx, or toon")),
+			withScopeParams("ref"),
 		),
 		s.handleRunInspections,
 	)

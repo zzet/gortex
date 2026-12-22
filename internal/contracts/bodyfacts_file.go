@@ -12,15 +12,19 @@ import (
 // GoBodyFactsForFile indexes one accepted file once, avoiding one root scan per
 // function. It uses only the supplied AST/source and never a BindingResolver.
 // Returned facts belong to the caller-owned tree and must not outlive it.
-func GoBodyFactsForFile(ctx context.Context, tree *parser.ParseTree, nodes []*graph.Node) (map[string]BodyFacts, error) {
+//
+// A function that matches no declaration on its line, or more than one, has no
+// facts: unmatched lists its ID. The other functions of the file keep theirs,
+// and the caller must not read the missing facts as empty ones.
+func GoBodyFactsForFile(ctx context.Context, tree *parser.ParseTree, nodes []*graph.Node) (facts map[string]BodyFacts, unmatched []string, err error) {
 	if ctx == nil {
-		return nil, fmt.Errorf("body facts: nil context")
+		return nil, nil, fmt.Errorf("body facts: nil context")
 	}
 	if err := ctx.Err(); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if tree == nil || tree.Tree() == nil || tree.Lang() != "go" {
-		return nil, fmt.Errorf("body facts: incomplete accepted Go tree")
+		return nil, nil, fmt.Errorf("body facts: incomplete accepted Go tree")
 	}
 	type indexedBody struct {
 		name, receiver string
@@ -52,40 +56,38 @@ func GoBodyFactsForFile(ctx context.Context, tree *parser.ParseTree, nodes []*gr
 		return nil
 	}
 	if err := visit(tree.Tree().RootNode()); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	out := make(map[string]BodyFacts)
+	facts = make(map[string]BodyFacts)
 	for _, node := range nodes {
 		if err := ctx.Err(); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		if node == nil || node.Kind != graph.KindFunction && node.Kind != graph.KindMethod {
 			continue
 		}
 		var body *sitter.Node
-		found := false
+		matches := 0
 		for _, candidate := range bodies[node.StartLine] {
 			receiver, _ := node.Meta["receiver"].(string)
 			if candidate.name == node.Name && (node.Kind != graph.KindMethod || receiver == candidate.receiver) {
-				if found {
-					return nil, fmt.Errorf("body facts: ambiguous accepted function %s at line %d", node.ID, node.StartLine)
-				}
-				found = true
+				matches++
 				body = candidate.body
 			}
 		}
-		if !found && len(bodies[node.StartLine]) == 1 && bodies[node.StartLine][0].name == "" {
-			found = true
+		if matches == 0 && len(bodies[node.StartLine]) == 1 && bodies[node.StartLine][0].name == "" {
+			matches = 1
 			body = bodies[node.StartLine][0].body
 		}
-		if !found {
-			return nil, fmt.Errorf("body facts: accepted function %s has no matching declaration at line %d", node.ID, node.StartLine)
+		if matches != 1 {
+			unmatched = append(unmatched, node.ID)
+			continue
 		}
-		facts := &goBodyFacts{tree: tree, src: tree.Source(), handler: node, body: body, bindings: make(map[string]Binding)}
-		facts.walk(body)
-		out[node.ID] = facts
+		bf := &goBodyFacts{tree: tree, src: tree.Source(), handler: node, body: body, bindings: make(map[string]Binding)}
+		bf.walk(body)
+		facts[node.ID] = bf
 	}
-	return out, nil
+	return facts, unmatched, nil
 }
 
 func goBodyFactsReceiver(method *sitter.Node, src []byte) string {

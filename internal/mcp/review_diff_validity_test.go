@@ -1,10 +1,11 @@
+//go:build !gortex_mcp_sharded || gortex_mcp_shard1
+
 package mcp
 
 import (
 	"context"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -109,19 +110,6 @@ func TestReviewDiff_HunkOnlyModifiedStart1StaysPartial(t *testing.T) {
 	require.Len(t, outFinding.Comments, 1, "findings from the clean Pass-1 parse must be kept")
 	require.Equal(t, "go-unchecked-type-assertion", outFinding.Comments[0].Rule)
 	require.Equal(t, 3, outFinding.Comments[0].Line)
-}
-
-// gitDiffOf returns the `git diff` between two versions of one file.
-func gitDiffOf(t *testing.T, rel, pre, post string) string {
-	t.Helper()
-	dir := initReviewDiffGitRepo(t, map[string]string{rel: pre})
-	require.NoError(t, os.WriteFile(filepath.Join(dir, filepath.FromSlash(rel)), []byte(post), 0o644))
-	cmd := exec.Command("git", "-c", "core.autocrlf=false", "diff", "--unified=3")
-	cmd.Dir = dir
-	out, err := cmd.Output()
-	require.NoError(t, err)
-	require.NotEmpty(t, out)
-	return string(out)
 }
 
 // editedSpanFixture has existing findings in Neighbor and NeighborErr, above

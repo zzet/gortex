@@ -88,7 +88,7 @@ func (r *contractCoreEdges) filter(rows []*graph.Edge) []*graph.Edge {
 			}
 			var read bool
 			var err error
-			excluded, read, err = r.checkedOwnedEndpoints(ids)
+			excluded, read, err = r.checkedOwnedEndpoints(r.ctx, ids)
 			if t := r.edgeTiming; t != nil {
 				t.EndpointLookup += time.Since(started)
 				if read {
@@ -141,21 +141,21 @@ func (r *contractCoreEdges) filter(rows []*graph.Edge) []*graph.Edge {
 // checkedOwnedEndpoints answers which of ids the contract analysis owns, and
 // whether answering read the selected reader: a current cached identity set
 // answers without a statement, otherwise one membership read of ids does.
-func (r *contractCoreEdges) checkedOwnedEndpoints(ids []string) (map[string]struct{}, bool, error) {
-	owned, read, err := r.exclusions.owned(r.ctx, r.Reader)
+func (r *contractCoreEdges) checkedOwnedEndpoints(ctx context.Context, ids []string) (map[string]struct{}, bool, error) {
+	owned, read, err := r.exclusions.owned(ctx, r.Reader)
 	if err != nil {
 		return nil, read, err
 	}
 	if owned != nil {
 		if !read {
 			// A cached answer still ends with the request, as the read would.
-			if err := r.ctx.Err(); err != nil {
+			if err := ctx.Err(); err != nil {
 				return nil, false, err
 			}
 		}
 		return owned, read, nil
 	}
-	owned, err = graph.GetNodeIDsByKindsContext(r.ctx, r.Reader, ids, contractCoreOwnedKinds)
+	owned, err = graph.GetNodeIDsByKindsContext(ctx, r.Reader, ids, contractCoreOwnedKinds)
 	return owned, true, err
 }
 
@@ -221,18 +221,54 @@ func (r *contractCoreEdges) GetInEdgesByNodeIDsFromRepos(ids, repos []string) (m
 	return r.filterBatch(rows), true, nil
 }
 
-// ImpactReachContext gives impact the bounded reach traversal over the edges
-// this wrapper shows: each level's bounded read passes through filterBatch,
-// while the traversal budget counts the rows read. Only a store has the
-// traversal; a selected reader that is not one, such as an overlay or a
-// composed view, misses, so impact walks the filtered edges live, as it does
-// without the wrapper.
-func (r *contractCoreEdges) ImpactReachContext(ctx context.Context, seedID string) (d1, d2, d3 []reach.Entry, hit, truncated bool) {
+// ReadImpactEdges uses the walk's deadline for both adjacency and endpoint
+// classification. Even light queries need metadata to withhold spring.Bean.
+func (r *contractCoreEdges) ReadImpactEdges(ctx context.Context, ids []string, q graph.ImpactEdgeQuery) (graph.ImpactEdgeBatch, error) {
+	if r.ctx != nil && r.ctx.Err() != nil {
+		return graph.ImpactEdgeBatch{Truncated: true}, r.ctx.Err()
+	}
+	q.WithMeta = true
+	return graph.ReadImpactEdges(ctx, r.Reader, ids, q.WithVisibility(r.visibleImpactEdges))
+}
+
+func (r *contractCoreEdges) visibleImpactEdges(ctx context.Context, rows []*graph.Edge) ([]*graph.Edge, error) {
+	visible := rows[:0]
+	var ids []string
+	for _, edge := range rows {
+		if r.visible(edge) {
+			visible = append(visible, edge)
+			if r.contractIDs == nil {
+				ids = append(ids, edge.From, edge.To)
+			}
+		}
+	}
+	if len(ids) == 0 {
+		return visible, ctx.Err()
+	}
+	owned, _, err := r.checkedOwnedEndpoints(ctx, ids)
+	if err != nil {
+		return nil, err
+	}
+	kept := visible[:0]
+	for _, edge := range visible {
+		_, from := owned[edge.From]
+		_, to := owned[edge.To]
+		if !from && !to {
+			kept = append(kept, edge)
+		}
+	}
+	return kept, ctx.Err()
+}
+
+// ImpactReachContext uses store topology fences, but all edge and kind
+// evidence comes through the selected reader. Never reuse a base record.
+// A non-store selection (including overlays) walks the same masks live.
+func (r *contractCoreEdges) ImpactReachContext(ctx context.Context, seedID string) (d1, d2, d3 []reach.Entry, hit bool, status reach.Status) {
 	store, ok := r.Reader.(graph.Store)
 	if !ok {
-		return nil, nil, nil, false, false
+		return nil, nil, nil, false, reach.Status{}
 	}
-	return reach.LookupFilteredContext(ctx, store, seedID, r.filterBatch)
+	return reach.LookupSelectedContext(ctx, store, seedID, r)
 }
 
 func (r *contractCoreEdges) filterBatch(rows map[string][]*graph.Edge) map[string][]*graph.Edge {

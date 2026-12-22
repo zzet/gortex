@@ -1,3 +1,5 @@
+//go:build !gortex_indexer_sharded || gortex_indexer_shard2
+
 package indexer
 
 import (
@@ -19,8 +21,6 @@ import (
 	"github.com/zzet/gortex/internal/reach"
 	"github.com/zzet/gortex/internal/search"
 )
-
-const batchTransitionTestTimeout = 5 * time.Second
 
 func newBatchTransitionTestMulti(g graph.Store) *MultiIndexer {
 	if g == nil {
@@ -223,7 +223,7 @@ func TestQueuedMutationReappliesModeAfterTransition(t *testing.T) {
 }
 
 type blockingBatchCheckpointStore struct {
-	graph.Store
+	topologyTestStore
 	entered chan struct{}
 	release <-chan struct{}
 	once    sync.Once
@@ -238,9 +238,9 @@ func (s *blockingBatchCheckpointStore) CheckpointWAL() error {
 func TestEndBatchHoldsTransitionGateThroughGlobalPass(t *testing.T) {
 	releaseCheckpoint := make(chan struct{})
 	store := &blockingBatchCheckpointStore{
-		Store:   graph.New(),
-		entered: make(chan struct{}),
-		release: releaseCheckpoint,
+		topologyTestStore: graph.New(),
+		entered:           make(chan struct{}),
+		release:           releaseCheckpoint,
 	}
 	mi := newBatchTransitionTestMulti(store)
 	store.AddNode(&graph.Node{ID: "sink", Kind: graph.KindFunction, Name: "sink", FilePath: "sink.go"})
@@ -310,7 +310,7 @@ func TestEndBatchHoldsTransitionGateThroughGlobalPass(t *testing.T) {
 }
 
 type blockingBatchPurgeStore struct {
-	graph.Store
+	topologyTestStore
 	entered chan struct{}
 	release <-chan struct{}
 	once    sync.Once
@@ -325,9 +325,9 @@ func (s *blockingBatchPurgeStore) PurgeRepo(string) error {
 func TestUntrackTeardownBlocksReachLookup(t *testing.T) {
 	releasePurge := make(chan struct{})
 	store := &blockingBatchPurgeStore{
-		Store:   graph.New(),
-		entered: make(chan struct{}),
-		release: releasePurge,
+		topologyTestStore: graph.New(),
+		entered:           make(chan struct{}),
+		release:           releasePurge,
 	}
 	mi := newBatchTransitionTestMulti(store)
 	store.AddNode(&graph.Node{ID: "sink", Kind: graph.KindFunction, Name: "sink", FilePath: "sink.go"})

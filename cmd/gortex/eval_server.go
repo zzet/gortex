@@ -11,6 +11,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/zzet/gortex/internal/config"
+	"github.com/zzet/gortex/internal/embedding"
 	"github.com/zzet/gortex/internal/eval"
 	"github.com/zzet/gortex/internal/indexer"
 	gortexmcp "github.com/zzet/gortex/internal/mcp"
@@ -19,6 +20,7 @@ import (
 	"github.com/zzet/gortex/internal/platform"
 	"github.com/zzet/gortex/internal/query"
 	"github.com/zzet/gortex/internal/server"
+	"github.com/zzet/gortex/internal/serverstack"
 )
 
 var (
@@ -43,7 +45,7 @@ func init() {
 	evalServerCmd.Flags().IntVar(&evalPort, "port", 4747, "HTTP port to listen on")
 	evalServerCmd.Flags().StringVar(&evalBind, "bind", "127.0.0.1", "bind address; a non-loopback bind requires --auth-token")
 	evalServerCmd.Flags().StringVar(&evalAuthToken, "auth-token", "", "bearer token required for every request; prefer $GORTEX_EVAL_TOKEN, since a flag value is visible to other local users in the process list")
-	evalServerCmd.Flags().StringSliceVar(&evalAllowedHosts, "http-allowed-host", nil, "extra Host name the token-less listener answers to (localhost, 127.0.0.1, [::1] and host.docker.internal always work); repeatable")
+	evalServerCmd.Flags().StringSliceVar(&evalAllowedHosts, "http-allowed-host", nil, "extra Host name the token-less listener answers to (localhost, 127.0.0.1 and [::1] always work); repeatable")
 	evalServerCmd.Flags().StringVar(&evalIndex, "index", "", "repository path to index on startup")
 	rootCmd.AddCommand(evalServerCmd)
 }
@@ -56,6 +58,8 @@ func runEvalServer(cmd *cobra.Command, args []string) error {
 	if err != nil {
 		return fmt.Errorf("loading config: %w", err)
 	}
+	serverstack.ConfigureCodeEmbedder(cfg.Search, false, logger)
+	defer embedding.ClearLogger(logger)
 
 	// Build the same graph/parser/indexer/query/MCP stack as serve.go.
 	g, closeStore, err := newEvalStore("server")

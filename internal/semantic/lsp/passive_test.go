@@ -389,14 +389,12 @@ func TestPassiveProvider_DialFailsSpawnFallback(t *testing.T) {
 	deadAddr := ln.Addr().String()
 	require.NoError(t, ln.Close())
 
-	// The helper's cat mode blocks on stdin without writing anything, so
-	// the spawn succeeds but the (immediate) initialize Call we don't make
-	// would have blocked indefinitely. We don't invoke initialize here —
-	// dialOrSpawn just constructs the Client. It exits cleanly when we
-	// close stdin during Shutdown, so the deferred Close is fast. This is
-	// the test binary rather than /bin/cat because Windows has neither
-	// /bin/cat nor a shell at a fixed path.
-	useHelper(t, helperCat, 0)
+	// The helper's graceful LSP mode blocks on stdin and answers
+	// shutdown/exit immediately, so dialOrSpawn starts a live child and
+	// deferred Shutdown reaps it cleanly without waiting out the handshake
+	// timeout. This is the test binary rather than /bin/cat because Windows
+	// has neither /bin/cat nor a shell at a fixed path.
+	useHelper(t, helperLSPGraceful, 0)
 	spec := &ServerSpec{
 		Name:      "fake-passive-spawn-fallback",
 		Command:   helperCommand(t),
@@ -411,13 +409,16 @@ func TestPassiveProvider_DialFailsSpawnFallback(t *testing.T) {
 	p := NewProviderFromSpec(spec, zap.NewNop())
 	defer p.Close()
 
-	// We don't await initialize success — the helper is not a real
-	// LSP server, so the handshake will eventually time out. The
-	// dialOrSpawn helper is what we're verifying: it must succeed
-	// on the spawn fallback. Run it directly to keep the test fast.
+	// We don't run initialize here: dialOrSpawn is what we're verifying
+	// (it must fall back to spawn). Run it directly to keep the test fast.
 	client, err := p.dialOrSpawn(t.TempDir())
 	require.NoError(t, err, "dialOrSpawn should fall back to spawn")
-	defer func() { _ = client.Shutdown() }()
+	defer func() {
+		_ = client.Shutdown()
+		if tr, ok := client.transport.(*SpawnTransport); ok {
+			require.NotNil(t, tr.cmd.ProcessState)
+		}
+	}()
 
 	// The transport on the freshly built client must be a spawn
 	// transport — that's the proof the dial was abandoned and the

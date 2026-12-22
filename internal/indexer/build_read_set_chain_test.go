@@ -1,26 +1,11 @@
+//go:build !gortex_indexer_sharded || gortex_indexer_shard2
+
 package indexer
 
 import (
-	"context"
 	"testing"
 	"time"
 )
-
-func coordinatorReadSetCapability(t *testing.T, c *CheckoutCoordinator) bool {
-	t.Helper()
-	sample, err := c.sampler.Sample(context.Background())
-	if err != nil {
-		t.Fatal(err)
-	}
-	proof, err := c.sampler.ConfirmReadSet(context.Background(), sample, nil, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !proof.Confirmed && proof.Reason != "the checkout's filesystem gives no change stamps" {
-		t.Fatalf("fixture cannot establish read-set capability: %+v", proof)
-	}
-	return proof.Confirmed
-}
 
 // TestChainedDirtyBuildConfirmsByReadSet pins the prepublish fence on the
 // daemon's sparse path: a coordinator cycle whose working-tree build chains on

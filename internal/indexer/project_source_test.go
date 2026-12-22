@@ -1,3 +1,5 @@
+//go:build !gortex_indexer_sharded || gortex_indexer_shard2
+
 package indexer
 
 import (
@@ -15,7 +17,6 @@ import (
 	"github.com/zzet/gortex/internal/config"
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/parser"
-	"github.com/zzet/gortex/internal/parser/languages"
 )
 
 // projectionFixtures holds one small source per language with the shapes a
@@ -71,6 +72,48 @@ export function load(path: string): string {
   // TODO: cache the result
   return readFileSync(path, "utf8");
 }
+`,
+	"web/Sample.vue": `<template>
+  <section class="payment-page">
+    <PaymentCard />
+  </section>
+</template>
+
+<script setup lang="ts">
+import PaymentCard from "./PaymentCard.vue";
+
+// TODO: cache payment summary
+const LIMIT = 3;
+
+function formatAmount(cents: number): string {
+  return String(cents + LIMIT);
+}
+</script>
+`,
+	"web/Legacy.vue": `<template>
+  <div>{{ label }}</div>
+</template>
+
+<script>
+export const LEGACY_VERSION = 1;
+</script>
+
+<script setup lang="ts">
+const label = "ready";
+function refreshLabel(): string {
+  return label;
+}
+</script>
+`,
+	"web/Render.vue": `<script setup lang="tsx">
+function renderBadge(label: string) {
+  return <span class="badge">{label}</span>;
+}
+</script>
+
+<template>
+  <div>badge</div>
+</template>
 `,
 	"py/sample.py": `import os
 
@@ -149,16 +192,6 @@ impl fmt::Display for Greeter {
     }
 }
 `,
-}
-
-func newProjectionTestIndexer(t *testing.T, g graph.Store, cfg config.IndexConfig) *Indexer {
-	t.Helper()
-	registry := parser.NewRegistry()
-	languages.RegisterAll(registry)
-	cfg.Workers = 1
-	idx := New(g, registry, cfg, zap.NewNop())
-	t.Cleanup(idx.Close)
-	return idx
 }
 
 func writeProjectionFixtures(t *testing.T, dir string) {
@@ -318,4 +351,37 @@ func TestProjectSourceUnknownVerdictCannotCertifyClean(t *testing.T) {
 	require.NoError(t, err)
 	require.False(t, projection.ParseChecked)
 	require.Zero(t, projection.ParseErrors)
+}
+
+func TestProjectSourceVueMalformedScriptAndCanProjectPath(t *testing.T) {
+	idx := newProjectionTestIndexer(t, graph.New(), config.Default().Index)
+	root := t.TempDir()
+	idx.SetRootPath(root)
+
+	require.True(t, idx.CanProjectPath("app/pages/payment/index.vue"))
+	require.True(t, idx.CanProjectPath("app/pages/payment/tests/index.spec.ts"))
+	require.False(t, idx.CanProjectPath("README.md"))
+	require.False(t, idx.CanProjectPath("package.json"))
+	require.False(t, idx.CanProjectPath("missing/extensionless-script"))
+
+	for _, tc := range []struct {
+		name string
+		src  string
+	}{
+		{
+			name: "ts_setup_syntax_error",
+			src:  "<template><div/></template>\n<script setup lang=\"ts\">\nfunction broken( {\n</script>\n",
+		},
+		{
+			name: "js_script_syntax_error",
+			src:  "<template><div/></template>\n<script>\nfunction broken( {\n</script>\n",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			proj, err := idx.ProjectSource(context.Background(), filepath.Join(root, "Broken.vue"), []byte(tc.src))
+			require.NoError(t, err)
+			require.True(t, proj.ParseChecked)
+			require.Greater(t, proj.ParseErrors, 0)
+		})
+	}
 }

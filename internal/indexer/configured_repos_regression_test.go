@@ -1,3 +1,5 @@
+//go:build !gortex_indexer_sharded || gortex_indexer_shard1
+
 package indexer
 
 import (
@@ -315,20 +317,6 @@ func TestDedicatedGraphBindingRejectsDifferentOwner(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, found)
 	assert.Equal(t, first, after)
-}
-
-func guardConfiguredOwner(t *testing.T, f *lifecycleFixture, prefix string) {
-	t.Helper()
-	binding, found, err := f.catalog.GetDedicatedGraph(t.Context(), GraphIDFor(prefix))
-	require.NoError(t, err)
-	require.True(t, found)
-	owner, found, err := f.catalog.GetCheckout(t.Context(), binding.OwnerCheckoutID)
-	require.NoError(t, err)
-	require.True(t, found)
-	_, err = f.catalog.AcquireDedicatedBaseAuthority(t.Context(), store_sqlite.AcquireDedicatedBaseAuthorityRequest{
-		GraphID: binding.GraphID, Owner: store_sqlite.DedicatedBaseOwner{CheckoutID: owner.CheckoutID, Incarnation: owner.Incarnation}, Token: "configured-owner",
-	})
-	require.NoError(t, err)
 }
 
 func TestKnownFamiliesSweepKeepsUnloadedCollisionInstances(t *testing.T) {

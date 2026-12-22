@@ -139,7 +139,7 @@ func facadePublicCapabilitySchema(
 	if spec.Facade == "explore" && spec.Operation == "task" {
 		putPath(facadePublicPath{container: "options", field: "continue_task"}, map[string]any{
 			"type":        "boolean",
-			"description": "True to resume this request after localize returned answer_ready.",
+			"description": "True to resume this request after localize returned answer_ready. Accepted as an ordinary task call when no localization contract is active.",
 		})
 	}
 
@@ -174,21 +174,24 @@ func facadePublicCapabilitySchema(
 		}
 	}
 
-	// Some public selectors are resolved against the graph before the legacy
-	// handler runs, so they cannot be inferred from legacy schema fields alone.
-	// Keep them in the same canonical target envelope as their static sibling.
-	if target, ok := properties["target"].(map[string]any); ok {
-		targetProperties, _ := target["properties"].(map[string]any)
-		var dynamicSelector string
-		switch spec.Facade + "." + spec.Operation {
-		case "read.editing_context":
-			dynamicSelector = "symbol"
-		case "change.impact":
-			dynamicSelector = "file"
+	// Some selectors resolve against the graph or are optional alternatives
+	// absent from the minimal request. Publish only supported selectors.
+	if spec.Facade == "read" && spec.Operation == "editing_context" {
+		putPath(facadePublicPath{container: "target", field: "symbol"}, facadeTargetProperties()["symbol"])
+	}
+	if spec.Facade == "read" && spec.Operation == "symbols" {
+		putPath(facadePublicPath{container: "target", field: "file"}, facadeTargetProperties()["file"])
+	}
+	if spec.Facade == "change" {
+		if changeSelectorReaches(spec, "file", legacyProperties) {
+			file := facadePublicPath{container: "target", field: "file"}
+			putPath(file, facadeTargetProperties()["file"])
+			if spec.Operation == "detect" {
+				addLegacyPath("path", file)
+			}
 		}
-		if dynamicSelector != "" {
-			raw := facadeTargetProperties()[dynamicSelector]
-			targetProperties[dynamicSelector] = facadePublicValueSchema(facadeSchemaPlaceholder(dynamicSelector, raw), raw)
+		if changeSelectorReaches(spec, "repo", legacyProperties) && !slices.Contains(legacyRequired, "path") {
+			putPath(facadePublicPath{container: "target", field: "repo"}, facadeTargetProperties()["repo"])
 		}
 	}
 
@@ -205,6 +208,23 @@ func facadePublicCapabilitySchema(
 		path := facadeFallbackPublicPath(spec, field)
 		putPath(path, facadePublicValueSchema(facadeSchemaPlaceholder(field, legacyProperties[field]), legacyProperties[field]))
 		addLegacyPath(field, path)
+	}
+	if (spec.Facade == "read" && spec.Operation == "file") || (spec.Facade == "search" && spec.Operation == "text") {
+		putPath(facadePublicPath{container: "output", field: "format"}, map[string]any{
+			"type":        "string",
+			"enum":        []string{"json", "text", "gcx", "toon"},
+			"description": "Output format: text (line-addressable default for coding agents), json, gcx, or toon.",
+		})
+		if spec.Facade == "search" && spec.Operation == "text" {
+			putPath(facadePublicPath{container: "output", field: "max_bytes"}, map[string]any{
+				"type":        "number",
+				"description": "Cap response size in bytes; 0 disables the display byte cap.",
+			})
+		}
+		putPath(facadePublicPath{container: "output", field: "max_tokens"}, map[string]any{
+			"type":        "number",
+			"description": tokenBudgetParamDescription,
+		})
 	}
 
 	markRequired := func(path facadePublicPath) {

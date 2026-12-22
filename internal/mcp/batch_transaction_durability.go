@@ -18,6 +18,7 @@ type batchDurabilityOps struct {
 	writeFile     func(string, []byte, os.FileMode) error
 	syncDirectory func(string) error
 	removeFile    func(string) error
+	physicalStep  func(step, path string)
 }
 
 func (s *Server) batchDurability() batchDurabilityOps {

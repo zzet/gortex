@@ -125,7 +125,19 @@ go test -bench=. -benchmem ./internal/graph/
 
 ### What CI checks
 
-Your PR has to get past all of these
+A PR containing only verified additions or edits to Markdown under `docs/`
+can skip product tests, builds, lint and benchmarks. Planning, its policy tests,
+**CI result** and separate security checks remain in place. The adapter-count
+documents (`docs/agents.md` and `docs/skills.md`), empty comparisons and changes
+with `ci:macos` or a full-suite override keep standard checks.
+
+A verified PR changing only ordinary Go files of the standalone `bench/load`
+client keeps full harness tests on Linux and Windows and all lint checks.
+It skips product builds, runtime smoke and unrelated microbenchmarks. See
+[Standalone load client changes](docs/ci-testing.md#standalone-load-client-changes)
+for the eligibility rules. Use `ci:macos` or `ci:full` to request broader checks.
+
+Standard PRs run the following checks
 ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)):
 
 - affected complete packages on PRs, and the full test suite on main/manual
@@ -140,18 +152,21 @@ Your PR has to get past all of these
   self-contained and smoke-tested inside `debian:11` and `alpine:3`
 - golangci-lint
 - builds with the ONNX and GoMLX embedding tags
-- benchmarks for the parser, query, and graph packages
+- [parser, query and graph microbenchmarks](docs/ci-testing.md#pr-microbenchmarks)
+  unless the plan verifies unrelated test-only edits; `ci:full` forces them
 
 See [CI test selection](docs/ci-testing.md) for full-suite fallbacks, the
 `ci:full` PR label, and the `CI_FULL_TESTS=true` repository rollback switch.
 CI/dependency changes and Dependabot PRs always run the full suite.
 
-On pull requests the macOS test partitions run only when the PR changes a
-macOS-sensitive path (darwin-specific or cgo Go files, `internal/platform`,
-path keys, the file watcher, daemon start and socket code, native sources,
-`go.mod`/`go.sum`, or the CI workflows and scripts) or carries the `ci:macos`
-label. The macOS build runs on every PR, and pushes to `main` always run the
-macOS test partitions. A plain push to `main` leaves the macOS watcher race job
+Pull requests run no macOS jobs (tests or build) unless they carry the
+`ci:macos` or `ci:full` label, or change a file whose build only macOS can
+check (such as `foo_darwin.go`). When a PR changes another macOS-sensitive path
+(darwin-specific or cgo Go files, `internal/platform`, path keys, the file
+watcher, daemon start and socket code, native sources, `go.mod`/`go.sum`, or
+the CI workflows and scripts), the job summary lists it; add `ci:macos` to test
+it on macOS before merging. Pushes to `main` always run the macOS test
+partitions and the macOS build. A plain push to `main` leaves the macOS watcher race job
 and the bench harness tests to the nightly run; `ci:full`, manual runs and the
 nightly run include them. Other labels do not start CI work.
 

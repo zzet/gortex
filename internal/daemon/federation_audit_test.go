@@ -46,7 +46,9 @@ func TestFanOut_AuditsAndLogsFailures(t *testing.T) {
 		[]ServerEntry{{Slug: "good", URL: good.URL}, {Slug: "bad", URL: bad.URL}})
 
 	// Audit: one remote-routed call line per remote carrying the full
-	// {session_id, cwd, tool, target_slug} tuple, tagged via=fan-out.
+	// {session_id, cwd, tool, target_slug} tuple, tagged via=fan-out. The
+	// session id is logged as its StatusSessionID digest, never raw.
+	assertSessionIDRedacted(t, logs, "sess-9")
 	audit := logs.FilterMessage("federation: remote-routed call").All()
 	if len(audit) != 2 {
 		t.Fatalf("want 2 fan-out audit lines, got %d", len(audit))
@@ -57,8 +59,8 @@ func TestFanOut_AuditsAndLogsFailures(t *testing.T) {
 		if f["via"] != "fan-out" || f["tool"] != "find_usages" {
 			t.Errorf("audit line missing via/tool: %v", f)
 		}
-		if f["cwd"] != "/repo" || f["session_id"] != "sess-9" {
-			t.Errorf("audit line missing cwd/session_id tuple: %v", f)
+		if f["cwd"] != "/repo" || f["session_id"] != StatusSessionID("sess-9") {
+			t.Errorf("audit line missing cwd/session_id digest tuple: %v", f)
 		}
 		seen[f["target_slug"].(string)] = true
 	}

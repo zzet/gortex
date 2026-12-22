@@ -1,6 +1,7 @@
 package analysis
 
 import (
+	"context"
 	"path/filepath"
 	"slices"
 	"testing"
@@ -9,9 +10,13 @@ import (
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
 )
 
-// liveImpactReader hides every capability of the store but graph.Reader, so
-// AnalyzeImpact cannot use the reach index and takes the live walk.
+// liveImpactReader exposes the bounded read but neither graph.Store nor
+// a reach probe, forcing AnalyzeImpact to use the selected reader live.
 type liveImpactReader struct{ graph.Reader }
+
+func (r liveImpactReader) ReadImpactEdges(ctx context.Context, ids []string, q graph.ImpactEdgeQuery) (graph.ImpactEdgeBatch, error) {
+	return graph.ReadImpactEdges(ctx, r.Reader, ids, q)
+}
 
 // moduleLevelFixture mirrors a Python layout where helpers are used from the
 // top of other scripts:

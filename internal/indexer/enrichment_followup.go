@@ -2,6 +2,7 @@ package indexer
 
 import (
 	"context"
+	"errors"
 	"os"
 	"slices"
 	"sort"
@@ -24,10 +25,9 @@ import (
 // graph.similarity the same way, clone_carry.go). Once the checkout has been
 // quiet for enrichmentFollowupQuiet, one follow-up builds a working-tree
 // generation over the routed top: the owed paths forced into its change set
-// (content unchanged), enrichment on, their clone rows recomputed
-// (RecomputeDerivedPaths). It records both producers complete and is
-// published and flipped like any edit, if the route still names the top it
-// was built over.
+// (content unchanged), enrichment on, and clone rows recomputed when
+// similarity is owed (RecomputeDerivedPaths). It is published and flipped
+// like any edit, if the route still names the top it was built over.
 //
 // Nothing about the debt is stored beyond those producer rows and the
 // generations' file masks: derivedDebt reads it off the routed chain
@@ -79,8 +79,14 @@ func enrichmentFollowupEnabled() bool {
 	return false
 }
 
-// enrichmentFollowup is a coordinator's follow-up schedule. It holds no debt:
-// only whether a follow-up is running or owed, and the test seams.
+// A broken clone corpus is unlikely to change between settled cycles. Limit
+// rebuilds of the same routed generation, but allow a repair in place to be
+// picked up even if the checkout never moves. No retry timer is needed.
+var errCloneProjectionIntegrity = errors.New("clone projection integrity check failed")
+
+const cloneProjectionRetryDelay = time.Minute
+
+// enrichmentFollowup is a coordinator's follow-up schedule, not its debt.
 type enrichmentFollowup struct {
 	mu      sync.Mutex
 	running bool
@@ -90,6 +96,9 @@ type enrichmentFollowup struct {
 	again bool
 	wg    sync.WaitGroup
 	stats EnrichmentFollowupStats
+
+	cloneFailureTop int64
+	cloneRetryAfter time.Time
 	// motionAt is when a working-tree build last found the tree moving under
 	// it (noteBuildMotion); zero once a follow-up has caught up with every
 	// such build. While it is set, edits defer their enrichment.
@@ -486,11 +495,12 @@ func (c *CheckoutCoordinator) cancelEnrichmentFollowup() {
 type EnrichmentFollowupOutcome string
 
 const (
-	followupLanded    EnrichmentFollowupOutcome = "landed"
-	followupNotNeeded EnrichmentFollowupOutcome = "not_needed"
-	followupCanceled  EnrichmentFollowupOutcome = "canceled"
-	followupHeadMoved EnrichmentFollowupOutcome = "head_moved"
-	followupFailed    EnrichmentFollowupOutcome = "failed"
+	followupLanded     EnrichmentFollowupOutcome = "landed"
+	followupNotNeeded  EnrichmentFollowupOutcome = "not_needed"
+	followupCanceled   EnrichmentFollowupOutcome = "canceled"
+	followupHeadMoved  EnrichmentFollowupOutcome = "head_moved"
+	followupFailed     EnrichmentFollowupOutcome = "failed"
+	followupBackingOff EnrichmentFollowupOutcome = "backing_off"
 )
 
 // runEnrichmentFollowup waits for quiet, derives the routed chain's debt and,
@@ -571,14 +581,22 @@ func (c *CheckoutCoordinator) runEnrichmentFollowupBuild(ctx context.Context, st
 		return c.noteFollowup(followupNotNeeded, 0, 0, started, err)
 	}
 	top := route.DirtyGenerationID
+	c.followup.mu.Lock()
+	backingOff := c.followup.cloneFailureTop == top && time.Now().Before(c.followup.cloneRetryAfter)
+	c.followup.mu.Unlock()
+	if backingOff {
+		return followupBackingOff
+	}
 	layers, err := c.derivedDebtLayers(ctx, top)
 	if err != nil {
 		return c.noteFollowup(followupFailed, top, 0, started, err)
 	}
-	owed := map[string]struct{}{}
-	for _, d := range derivedDebt(layers) {
+	// Every owed path needs a mask. Only a deferred similarity row calls
+	// for a composed-corpus pass, not a sparse layer's corpus limitation.
+	owed := map[string]bool{}
+	for producer, d := range derivedDebt(layers) {
 		for _, p := range d.Paths {
-			owed[p] = struct{}{}
+			owed[p] = owed[p] || producer == graphview.CapSimilarity
 		}
 	}
 	if len(owed) == 0 {
@@ -595,8 +613,9 @@ func (c *CheckoutCoordinator) runEnrichmentFollowupBuild(ctx context.Context, st
 		return c.noteFollowup(followupNotNeeded, top, len(owed), started, nil)
 	}
 	paths := make([]string, 0, len(owed))
+	var clonePaths []string
 	prefix := c.repoPrefix + "/"
-	for p := range owed {
+	for p, similarity := range owed {
 		if c.repoPrefix != "" {
 			if !strings.HasPrefix(p, prefix) {
 				continue
@@ -604,9 +623,13 @@ func (c *CheckoutCoordinator) runEnrichmentFollowupBuild(ctx context.Context, st
 			p = strings.TrimPrefix(p, prefix)
 		}
 		paths = append(paths, p)
+		if similarity {
+			clonePaths = append(clonePaths, p)
+		}
 	}
 	sort.Strings(paths)
-	built, err := c.buildEnrichmentFollowup(ctx, route, dirtyParentSelection{Parent: top, Depth: len(layers), Manifest: manifest}, paths)
+	sort.Strings(clonePaths)
+	built, err := c.buildEnrichmentFollowup(ctx, route, dirtyParentSelection{Parent: top, Depth: len(layers), Manifest: manifest}, paths, clonePaths)
 	if err != nil || built.GenerationID <= 0 {
 		if built.contractDemandDeferred {
 			// A new interest arrived after the wait. The canceled private
@@ -660,6 +683,10 @@ func (c *CheckoutCoordinator) noteFollowup(outcome EnrichmentFollowupOutcome, to
 		s.NotNeeded++
 	case followupFailed:
 		s.Failed++
+		if errors.Is(err, errCloneProjectionIntegrity) {
+			c.followup.cloneFailureTop = top
+			c.followup.cloneRetryAfter = time.Now().Add(cloneProjectionRetryDelay)
+		}
 	}
 	c.followup.mu.Unlock()
 	if outcome != followupLanded && outcome != followupNotNeeded && c.logger != nil {
@@ -698,8 +725,8 @@ func (c *CheckoutCoordinator) installEnrichmentFollowup(ctx context.Context, top
 
 // buildEnrichmentFollowup builds the follow-up over parent (the routed top):
 // the working tree's state again, with paths forced into the change set,
-// enrichment on and their clone rows recomputed.
-func (c *CheckoutCoordinator) buildEnrichmentFollowup(ctx context.Context, route store_sqlite.CheckoutRoute, parent dirtyParentSelection, paths []string) (dirtyLayerBuild, error) {
+// enrichment on and any deferred clone rows recomputed.
+func (c *CheckoutCoordinator) buildEnrichmentFollowup(ctx context.Context, route store_sqlite.CheckoutRoute, parent dirtyParentSelection, paths, clonePaths []string) (dirtyLayerBuild, error) {
 	commit, found, err := c.catalog.GetViewGeneration(ctx, route.CommitGenerationID)
 	if err != nil || !found {
 		return dirtyLayerBuild{}, err
@@ -707,7 +734,7 @@ func (c *CheckoutCoordinator) buildEnrichmentFollowup(ctx context.Context, route
 	return c.buildDirtyLayerAttempts(ctx, commit.GraphID, route.CommitGenerationID, parent, nil, "", func(req *DirtyLayerRequest) {
 		req.deferEnrichment = false
 		req.followupPaths = paths
-		req.RecomputeDerivedPaths = paths
+		req.RecomputeDerivedPaths = clonePaths
 		// A follow-up is one link over the top, never an import batch.
 		req.importLarge = false
 	})

@@ -13,10 +13,10 @@ import (
 type Origin string
 
 const (
-	OriginTextMatched Origin = "text_matched"  // legacy regex enricher
-	OriginASTInferred Origin = "ast_inferred"  // tree-sitter fact, name-based type lookup
-	OriginASTResolved Origin = "ast_resolved"  // tree-sitter fact, resolved against the file's graph
-	OriginLSPResolved Origin = "lsp_resolved"  // compiler-grade (go/types or LSP)
+	OriginTextMatched Origin = "text_matched" // legacy regex enricher
+	OriginASTInferred Origin = "ast_inferred" // tree-sitter fact, name-based type lookup
+	OriginASTResolved Origin = "ast_resolved" // tree-sitter fact, resolved against the file's graph
+	OriginLSPResolved Origin = "lsp_resolved" // compiler-grade (go/types or LSP)
 )
 
 // BindingKind labels the syntactic shape of a local-variable binding
@@ -66,13 +66,13 @@ func (b Binding) IsZero() bool { return b.Kind == BindingUnknown }
 // handler body — WriteJSON, respondJSON, json.NewEncoder().Encode, or
 // a framework method like c.JSON(code, value).
 type ResponseCall struct {
-	Helper       string  // "WriteJSON" | "respondJSON" | "Encode" | "JSON" | …
-	StatusArg    *Node   // status-code argument (may be nil for helpers without one)
-	StatusCode   int     // resolved status code; 0 if not resolvable
-	StatusKnown  bool    // distinguishes 0 = unresolved from 0 = legitimate StatusOK
-	ValueArg     *Node   // value argument (the body)
-	ValueExpr    string  // trimmed source span of the value argument
-	Line         int     // 1-based line of the call
+	Helper      string // "WriteJSON" | "respondJSON" | "Encode" | "JSON" | …
+	StatusArg   *Node  // status-code argument (may be nil for helpers without one)
+	StatusCode  int    // resolved status code; 0 if not resolvable
+	StatusKnown bool   // distinguishes 0 = unresolved from 0 = legitimate StatusOK
+	ValueArg    *Node  // value argument (the body)
+	ValueExpr   string // trimmed source span of the value argument
+	Line        int    // 1-based line of the call
 }
 
 // RequestBinding describes one call that binds the request body to a
@@ -254,9 +254,9 @@ func newNopBodyFacts(_ *parser.ParseTree, _ *graph.Node) BodyFacts {
 	return nopBodyFacts{}
 }
 
-func (nopBodyFacts) VarBinding(string) Binding              { return Binding{} }
-func (nopBodyFacts) ResponseCalls() []ResponseCall          { return nil }
-func (nopBodyFacts) MapLiteralEntries(*Node) []KeyValue     { return nil }
-func (nopBodyFacts) StatusWrites() []int                    { return nil }
-func (nopBodyFacts) QueryReads() []string                   { return nil }
-func (nopBodyFacts) RequestBindings() []RequestBinding      { return nil }
+func (nopBodyFacts) VarBinding(string) Binding          { return Binding{} }
+func (nopBodyFacts) ResponseCalls() []ResponseCall      { return nil }
+func (nopBodyFacts) MapLiteralEntries(*Node) []KeyValue { return nil }
+func (nopBodyFacts) StatusWrites() []int                { return nil }
+func (nopBodyFacts) QueryReads() []string               { return nil }
+func (nopBodyFacts) RequestBindings() []RequestBinding  { return nil }

@@ -1,3 +1,5 @@
+//go:build !gortex_indexer_sharded || gortex_indexer_shard2
+
 package indexer
 
 import (
@@ -116,33 +118,7 @@ func TestWatcherInertModifyDoesNotStampWriteAfterProbe(t *testing.T) {
 	require.NotEqual(t, secondMtime.UnixNano(), idx.FileMtimes()[idx.relKey(path)])
 }
 
-func watcherSymbolNames(nodes []*graph.Node) []string {
-	names := make([]string, 0, len(nodes))
-	for _, node := range nodes {
-		if node != nil && node.Kind != graph.KindFile && node.Kind != graph.KindImport {
-			names = append(names, node.Name)
-		}
-	}
-	return names
-}
-
-func indexedFileMtime(t *testing.T, idx *Indexer, path string) time.Time {
-	t.Helper()
-	mtime, ok := idx.FileMtimes()[idx.relKey(path)]
-	require.True(t, ok)
-	return time.Unix(0, mtime)
-}
-
 func setWatcherTestMtime(t *testing.T, path string, mtime time.Time) {
 	t.Helper()
 	require.NoError(t, os.Chtimes(path, mtime, mtime))
-}
-
-func requireNoWatcherEvent(t *testing.T, w *Watcher) {
-	t.Helper()
-	select {
-	case event := <-w.Events():
-		t.Fatalf("unexpected watcher event: %+v", event)
-	default:
-	}
 }

@@ -476,3 +476,24 @@ The Opus 4.7 column has two data sources:
 The headline median token-savings figure stays around −27% under
 both tokenizers — the wire format's advantage compounds with the
 tokenizer change rather than being amplified by it.
+
+## Line-addressable `text` view (`read_file` / `search_text`)
+
+`read_file` (`read.file`) and `search_text` (`search.text`) do not define a
+GCX1 section layout; historically they fell back to TOON (for GCX-capable
+clients) or single-line JSON (for other clients). To avoid single-line
+escaped payloads when a host harness spills large responses to disk, those
+two tools support a dedicated line-addressable `text` view:
+
+- **Default selection:** When `format` is omitted, recognized coding-agent
+  MCP sessions (`knownAgentClients`, `antigravity` / `antigravity-client`,
+  and `codex-mcp-client`) receive `format: "text"` automatically. Other tools
+  keep their GCX1/JSON negotiation unchanged, and unknown/CLI/HTTP callers
+  stay on JSON by default.
+- **Budgets & opt-out:** Default text display caps are `9,000` bytes for
+  `antigravity` / `antigravity-client` and `40,000` bytes for other coding
+  agents (and explicit `format: "text"`). Pass `max_bytes: 0` (or
+  `max_tokens: 0`) to disable the cap, `format: "json"` / `"gcx"` / `"toon"`
+  to opt out, or `format: "text"` (including `gortex call --format text`) to
+  opt in from any client. See [`mcp.md`](mcp.md#line-addressable-text-view-readfile-and-searchtext)
+  for header fields and continuation semantics.

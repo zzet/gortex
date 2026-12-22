@@ -1,3 +1,5 @@
+//go:build !gortex_mcp_sharded || gortex_mcp_shard1
+
 package mcp
 
 import (
@@ -27,16 +29,6 @@ import (
 // under test owns, and "other", which it does not — so every assertion below
 // is about that boundary: what the label promised, and what the request read.
 
-const (
-	// baseSelectorOwnNode lives in the graph the selector names.
-	baseSelectorOwnNode = "repo/edit.go::Old"
-	// baseSelectorForeignNode lives only in the sibling repository, which no
-	// answer about this graph may contain.
-	baseSelectorForeignNode = "other/other.go::Other"
-	baseSelectorForeignFile = "other/other.go"
-	baseSelectorForeignRepo = "other"
-)
-
 // countForeignNodes / countForeignEdges report how much of the sibling
 // repository a lane leaked. Counting instead of failing fast keeps every lane
 // below independently observable, so a revert shows which ones it reopened.
@@ -58,12 +50,6 @@ func countForeignEdges(edges []*graph.Edge) int {
 		}
 	}
 	return foreign
-}
-
-func baseSelectorArgs(graphID string, extra map[string]any) map[string]any {
-	args := map[string]any{"view": map[string]any{"kind": "base", "graph_id": graphID}}
-	maps.Copy(args, extra)
-	return args
 }
 
 // TestBaseSelectorNarrowsTheReaderToItsGraph is the production trace: one call
@@ -1429,12 +1415,6 @@ func TestBaseSelectorEdgeSitesDecidedThroughTheHandler(t *testing.T) {
 		}
 	})
 }
-
-// graph.Store is the type Server.graph holds (server.go), and it declares the
-// batched file-node door. This assignment fails to compile if that stops
-// being true, which is what keeps the batch the production path rather than a
-// lucky type assertion.
-var _ fileNodesBatchReader = (graph.Store)(nil)
 
 // TestBaseSelectorTakesTheBatchDoorOnTheProductionStore closes the gap between
 // "the reader batches when it can" and "the server's corpus lets it".

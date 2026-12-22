@@ -1,3 +1,5 @@
+//go:build !gortex_indexer_sharded || gortex_indexer_shard2
+
 package indexer
 
 import (
@@ -13,20 +15,6 @@ import (
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
 	"github.com/zzet/gortex/internal/viewmetrics"
 )
-
-// parkedLifecycle is idleLifecycle with the checkout's coordinator parked
-// through the park primitive itself.
-func parkedLifecycle(t *testing.T, f *coordinatorFixture, c *CheckoutCoordinator) *CheckoutLifecycle {
-	t.Helper()
-	l := idleLifecycle(t, f, c, time.Hour)
-	if !l.parkCoordinator(context.Background(), f.checkoutID, c, viewmetrics.ParkReasonIdle) {
-		t.Fatal("the park was refused")
-	}
-	if !l.checkoutParked(f.checkoutID) {
-		t.Fatal("the checkout is not parked after a committed park")
-	}
-	return l
-}
 
 // The restart case the in-memory record got wrong: a checkout whose persisted
 // last use is eight days old is released after the start grace, and kept

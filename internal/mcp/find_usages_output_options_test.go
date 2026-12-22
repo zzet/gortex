@@ -1,3 +1,5 @@
+//go:build !gortex_mcp_sharded || gortex_mcp_shard2
+
 package mcp
 
 import (
@@ -17,36 +19,6 @@ import (
 	"github.com/zzet/gortex/internal/query"
 	"github.com/zzet/gortex/internal/search"
 )
-
-// usagesLimitServer builds a server whose graph references `Hot` from
-// callerCount distinct call sites, one caller per file, so the limit
-// tests can count returned usage rows exactly.
-func usagesLimitServer(t *testing.T, callerCount int) (srv *Server, hotID string) {
-	t.Helper()
-	g := graph.New()
-	hot := &graph.Node{ID: "pkg/hot.go::Hot", Kind: graph.KindFunction, Name: "Hot", FilePath: "pkg/hot.go", StartLine: 1}
-	g.AddNode(hot)
-	for i := 0; i < callerCount; i++ {
-		file := fmt.Sprintf("pkg/use%d.go", i)
-		caller := &graph.Node{
-			ID: fmt.Sprintf("%s::Use%d", file, i), Kind: graph.KindFunction,
-			Name: fmt.Sprintf("Use%d", i), FilePath: file, StartLine: 3,
-		}
-		g.AddNode(caller)
-		g.AddEdge(&graph.Edge{From: caller.ID, To: hot.ID, Kind: graph.EdgeCalls, FilePath: file, Line: 5})
-	}
-	eng := query.NewEngine(g)
-	eng.SetSearch(search.NewNull())
-	return NewServer(eng, g, nil, nil, zap.NewNop(), nil), hot.ID
-}
-
-type usagesLimitResponse struct {
-	Edges        []*graph.Edge       `json:"edges"`
-	Nodes        []json.RawMessage   `json:"nodes"`
-	TotalEdges   int                 `json:"total_edges"`
-	Truncated    bool                `json:"truncated"`
-	UsageSummary *query.UsageSummary `json:"usage_summary"`
-}
 
 // TestFindUsages_LimitCapsUsageRows pins the advertised `limit` option:
 // a call asking for 2 rows gets exactly 2, marked truncated, with the
@@ -110,16 +82,18 @@ func TestFindUsages_LimitKeepsStrongestEvidence(t *testing.T) {
 	g := graph.New()
 	hot := &graph.Node{ID: "pkg/hot.go::Hot", Kind: graph.KindFunction, Name: "Hot", FilePath: "pkg/hot.go", StartLine: 1}
 	g.AddNode(hot)
-	// Weak rows first in insertion order, strong rows last.
+	// Lower confirmed rank first in insertion order, higher confirmed rank
+	// last. Both ranks survive adaptive selection, so the cap's ordering is
+	// genuinely exercised instead of starting from an already-filtered set.
 	for i := 0; i < 4; i++ {
-		file := fmt.Sprintf("pkg/weak%d.go", i)
-		caller := &graph.Node{ID: file + "::Weak", Kind: graph.KindFunction, Name: "Weak", FilePath: file, StartLine: 3}
-		g.AddNode(caller)
-		g.AddEdge(&graph.Edge{From: caller.ID, To: hot.ID, Kind: graph.EdgeCalls, FilePath: file, Line: 5, Origin: graph.OriginASTInferred, Confidence: 0.6})
-	}
-	for i := 0; i < 2; i++ {
 		file := fmt.Sprintf("pkg/strong%d.go", i)
 		caller := &graph.Node{ID: file + "::Strong", Kind: graph.KindFunction, Name: "Strong", FilePath: file, StartLine: 3}
+		g.AddNode(caller)
+		g.AddEdge(&graph.Edge{From: caller.ID, To: hot.ID, Kind: graph.EdgeCalls, FilePath: file, Line: 5, Origin: graph.OriginASTResolved, Confidence: 0.9})
+	}
+	for i := 0; i < 2; i++ {
+		file := fmt.Sprintf("pkg/top%d.go", i)
+		caller := &graph.Node{ID: file + "::Top", Kind: graph.KindFunction, Name: "Top", FilePath: file, StartLine: 3}
 		g.AddNode(caller)
 		g.AddEdge(&graph.Edge{From: caller.ID, To: hot.ID, Kind: graph.EdgeCalls, FilePath: file, Line: 5, Origin: graph.OriginLSPResolved, Confidence: 1.0})
 	}
@@ -198,15 +172,15 @@ func TestFindUsages_LimitOrdersReExportUnion(t *testing.T) {
 	canon := &graph.Node{ID: "src/middleware.ts::persist", Kind: graph.KindFunction, Name: "persist", FilePath: "src/middleware.ts", StartLine: 10}
 	g.AddNode(facade)
 	g.AddNode(canon)
-	g.AddEdge(&graph.Edge{From: facade.ID, To: canon.ID, Kind: graph.EdgeReExports, FilePath: "src/index.ts", Line: 1})
-	// Facade's own direct refs are weak; the canonical's usages are
-	// lsp_resolved. The merge appends the canonical set second, so an
-	// unsorted cut would keep the weak facade rows.
+	g.AddEdge(&graph.Edge{From: facade.ID, To: canon.ID, Kind: graph.EdgeReExports, FilePath: "src/index.ts", Line: 1, Origin: graph.OriginASTResolved, Confidence: 0.9})
+	// Facade's own direct refs are a lower confirmed rank; the canonical's
+	// usages are lsp_resolved. The merge appends the canonical set second,
+	// so an unsorted cut would keep the facade rows.
 	for i := 0; i < 2; i++ {
 		file := fmt.Sprintf("src/facadeuse%d.ts", i)
 		caller := &graph.Node{ID: file + "::useFacade", Kind: graph.KindFunction, Name: "useFacade", FilePath: file, StartLine: 3}
 		g.AddNode(caller)
-		g.AddEdge(&graph.Edge{From: caller.ID, To: facade.ID, Kind: graph.EdgeImports, FilePath: file, Line: 1, Origin: graph.OriginASTInferred, Confidence: 0.6})
+		g.AddEdge(&graph.Edge{From: caller.ID, To: facade.ID, Kind: graph.EdgeImports, FilePath: file, Line: 1, Origin: graph.OriginASTResolved, Confidence: 0.9})
 	}
 	for i := 0; i < 4; i++ {
 		file := fmt.Sprintf("src/canonuse%d.ts", i)
@@ -327,14 +301,20 @@ func TestFindUsages_TestLabelsMatchTheFilter(t *testing.T) {
 		"n_test_refs must count the unstamped test-path rows the filter would drop")
 
 	gcx := findUsagesText(t, srv, map[string]any{"id": target.ID, "format": "gcx"})
-	for _, line := range strings.Split(gcx, "\n") {
-		if strings.HasPrefix(line, testParam.ID+"\t") || strings.HasPrefix(line, testFile.ID+"\t") {
-			require.Contains(t, line, "\ttrue", "test-path rows must carry from_is_test=true: %s", line)
-		}
-		if strings.HasPrefix(line, prod.ID+"\t") {
-			require.NotContains(t, line, "\ttrue", "the production row must stay from_is_test=false: %s", line)
+	var usageRows []map[string]string
+	for _, section := range gcxSections(t, gcx) {
+		if section.Header.Tool == "find_usages" {
+			usageRows = section.Rows
 		}
 	}
+	require.Len(t, usageRows, 3)
+	seenTestFlags := map[string]string{}
+	for _, row := range usageRows {
+		seenTestFlags[row["from"]] = row["from_is_test"]
+	}
+	require.Equal(t, "true", seenTestFlags[testParam.ID], "test-path param row must carry from_is_test=true")
+	require.Equal(t, "true", seenTestFlags[testFile.ID], "test-path file row must carry from_is_test=true")
+	require.Equal(t, "false", seenTestFlags[prod.ID], "the production row must stay from_is_test=false")
 }
 
 // TestFindUsages_OverlayOwnerClassifiesChildren pins that the output

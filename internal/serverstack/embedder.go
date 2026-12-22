@@ -5,6 +5,8 @@ import (
 	"os"
 	"strings"
 
+	"go.uber.org/zap"
+
 	"github.com/zzet/gortex/internal/config"
 	"github.com/zzet/gortex/internal/embedding"
 )
@@ -39,12 +41,17 @@ type EmbedderRequest struct {
 // silent degradation to static is observable; a non-nil error means an embedder
 // was requested but could not be constructed.
 func ResolveEmbedder(req EmbedderRequest, cfg *config.Config) (embedding.Provider, string, embedding.SelectionReport, error) {
+	p, _, desc, report, err := resolveEmbedderWithProvider(req, cfg)
+	return p, desc, report, err
+}
+
+func resolveEmbedderWithProvider(req EmbedderRequest, cfg *config.Config) (embedding.Provider, string, string, embedding.SelectionReport, error) {
 	if url := firstNonEmpty(req.FlagURL, os.Getenv("GORTEX_EMBEDDINGS_URL")); url != "" {
 		model := firstNonEmpty(req.FlagModel, os.Getenv("GORTEX_EMBEDDINGS_MODEL"))
 		if err := embedding.ValidateEmbeddingAPIURL(url); err != nil {
-			return nil, fmt.Sprintf("api (%s)", url), embedding.SelectionReport{}, err
+			return nil, "", fmt.Sprintf("api (%s)", url), embedding.SelectionReport{}, err
 		}
-		return embedding.NewAPIProvider(url, model), fmt.Sprintf("api (%s)", url), embedding.SelectionReport{}, nil
+		return embedding.NewAPIProvider(url, model), "api", fmt.Sprintf("api (%s)", url), embedding.SelectionReport{}, nil
 	}
 
 	embCfg := config.EmbeddingConfig{}
@@ -55,7 +62,7 @@ func ResolveEmbedder(req EmbedderRequest, cfg *config.Config) (embedding.Provide
 	explicitEnabled, haveExplicit := explicitEmbeddingToggle(req)
 	if haveExplicit {
 		if !explicitEnabled {
-			return nil, "", embedding.SelectionReport{}, nil
+			return nil, "", "", embedding.SelectionReport{}, nil
 		}
 		return buildConfiguredEmbedder(embCfg, "enabled by flag/env")
 	}
@@ -63,7 +70,7 @@ func ResolveEmbedder(req EmbedderRequest, cfg *config.Config) (embedding.Provide
 	// No explicit flag/env toggle. An explicit `embedding.enabled: false`
 	// still wins and disables the vector channel.
 	if embCfg.Enabled != nil && !*embCfg.Enabled {
-		return nil, "", embedding.SelectionReport{}, nil
+		return nil, "", "", embedding.SelectionReport{}, nil
 	}
 	// An explicit `embedding.enabled: true` builds whatever provider is
 	// configured, including the baked static GloVe one.
@@ -80,7 +87,7 @@ func ResolveEmbedder(req EmbedderRequest, cfg *config.Config) (embedding.Provide
 	if isRealEmbedder(embCfg.EmbeddingProviderOrDefault()) {
 		return buildConfiguredEmbedder(embCfg, "real embedder configured")
 	}
-	return nil, "", embedding.SelectionReport{}, nil
+	return nil, "", "", embedding.SelectionReport{}, nil
 }
 
 // isRealEmbedder reports whether the named provider is a model-backed
@@ -120,7 +127,7 @@ func explicitEmbeddingToggle(req EmbedderRequest) (enabled, haveExplicit bool) {
 // auto-selected local backend, or "local → static fallback" when the chain
 // degraded — so the startup log tells the truth rather than echoing the
 // configured name.
-func buildConfiguredEmbedder(embCfg config.EmbeddingConfig, why string) (embedding.Provider, string, embedding.SelectionReport, error) {
+func buildConfiguredEmbedder(embCfg config.EmbeddingConfig, why string) (embedding.Provider, string, string, embedding.SelectionReport, error) {
 	provider := embCfg.EmbeddingProviderOrDefault()
 	variant := firstNonEmpty(os.Getenv("GORTEX_EMBEDDINGS_VARIANT"), embCfg.Variant)
 	p, report, err := embedding.NewProviderFromConfigWithReport(embedding.ProviderConfig{
@@ -130,7 +137,7 @@ func buildConfiguredEmbedder(embCfg config.EmbeddingConfig, why string) (embeddi
 		Variant:  variant,
 	})
 	if err != nil {
-		return nil, "", report, err
+		return nil, "", "", report, err
 	}
 	desc := provider
 	switch {
@@ -141,7 +148,17 @@ func buildConfiguredEmbedder(embCfg config.EmbeddingConfig, why string) (embeddi
 	case provider == "local" && report.Chosen != "":
 		desc = fmt.Sprintf("local (%s)", report.Chosen)
 	}
-	return p, fmt.Sprintf("%s — %s", desc, why), report, nil
+	return p, provider, fmt.Sprintf("%s — %s", desc, why), report, nil
+}
+
+// ConfigureCodeEmbedder applies the resolved rerank semantic-cosine policy
+// and logger to package embedding. Call after ResolveEmbedder so an unset
+// search.rerank_embedder only permits downloading minishlab/potion-code-16M-v2
+// when the resolved embeddings provider is `local`.
+func ConfigureCodeEmbedder(searchCfg config.SearchConfig, localEmbeddings bool, logger *zap.Logger) {
+	embedding.SetLogger(logger)
+	downloadAllowed, downloadReason := searchCfg.RerankEmbedderDownloadAllowed(localEmbeddings)
+	embedding.ConfigureCodeEmbedder(searchCfg.RerankEmbedderEnabled(), downloadAllowed, downloadReason)
 }
 
 // EmbeddingChunkOptions translates the chunking knobs of an

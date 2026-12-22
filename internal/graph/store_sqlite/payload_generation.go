@@ -1125,7 +1125,7 @@ func (s *Store) sweepFencedPayloadGeneration(
 	}
 	// The base comes from the deleting transaction: row was read before the
 	// fence, and a rebase in between moved the "based" reference elsewhere.
-	base, err := catalog.deleteViewGeneration(ctx, generationID)
+	base, baseSuperseded, err := catalog.deleteViewGeneration(ctx, generationID)
 	if err != nil {
 		err = contextInterrupt(ctx, err)
 		reason := retireStopReason(ctx, err)
@@ -1150,6 +1150,9 @@ func (s *Store) sweepFencedPayloadGeneration(
 	s.resolveLanes.Delete(generationID)
 	if budget.quantum != nil {
 		budget.quantum.CatalogRemoved = true
+		if baseSuperseded {
+			budget.quantum.ReleasedSupersededBase = base
+		}
 	}
 	viewmetrics.Count(viewmetrics.GenerationRetiredTotal, generationOwner(row.OwnerKind))
 	return nil
