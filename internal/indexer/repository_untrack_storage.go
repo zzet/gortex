@@ -23,6 +23,7 @@ type repositoryPayloadSQLite interface {
 	RepoNodeIDsByKindsContext(context.Context, []string, []graph.NodeKind) ([]string, error)
 	GetInEdgeIdentitiesByNodeIDsContext(context.Context, []string) (map[string][]graph.EdgeIdentity, error)
 	GetInEdgesByNodeIDsWithMetaContext(context.Context, []string, int) (map[string][]*graph.Edge, bool, error)
+	GetCrossRepoGoInEdgesByNodeIDsContext(context.Context, []string) (map[string][]*graph.Edge, error)
 	GetEdgeCandidatesErr(context.Context, []graph.EdgeEndpoint, []graph.EdgeSite) (graph.EdgeCandidateSet, error)
 	GetNodeContext(context.Context, string) (*graph.Node, error)
 }
@@ -99,17 +100,34 @@ func (r *repositoryUntrackRestubs) GetInEdgesByNodeIDs(ids []string) map[string]
 	if r.err == nil && truncated {
 		r.err = fmt.Errorf("repository removal incoming edge projection is incomplete")
 	}
-	if len(r.parkedNpm) > 0 {
-		// Go previously read after npm rewrote its old edge identities.
-		// Preserve that ordering while both passes read the precommit graph.
-		for target, incoming := range edges {
-			edges[target] = slices.DeleteFunc(incoming, func(edge *graph.Edge) bool {
-				_, parked := r.parkedNpm[graph.EdgeIdentityFor(edge)]
-				return parked
-			})
-		}
-	}
+	r.dropParkedNpm(edges)
 	return edges
+}
+
+// GetCrossRepoGoInEdgesByNodeIDs is the Go plan's narrow read: only the
+// incoming edges goModuleRestubTarget can park cross the SQLite boundary.
+func (r *repositoryUntrackRestubs) GetCrossRepoGoInEdgesByNodeIDs(ids []string) map[string][]*graph.Edge {
+	if r.err != nil {
+		return nil
+	}
+	edges, err := r.sqlite.GetCrossRepoGoInEdgesByNodeIDsContext(r.ctx, ids)
+	r.err = err
+	r.dropParkedNpm(edges)
+	return edges
+}
+
+func (r *repositoryUntrackRestubs) dropParkedNpm(edges map[string][]*graph.Edge) {
+	if len(r.parkedNpm) == 0 {
+		return
+	}
+	// Go previously read after npm rewrote its old edge identities.
+	// Preserve that ordering while both passes read the precommit graph.
+	for target, incoming := range edges {
+		edges[target] = slices.DeleteFunc(incoming, func(edge *graph.Edge) bool {
+			_, parked := r.parkedNpm[graph.EdgeIdentityFor(edge)]
+			return parked
+		})
+	}
 }
 
 func (r *repositoryUntrackRestubs) GetEdgeCandidates(endpoints []graph.EdgeEndpoint, sites []graph.EdgeSite) graph.EdgeCandidateSet {
