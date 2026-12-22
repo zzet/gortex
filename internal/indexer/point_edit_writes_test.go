@@ -23,6 +23,7 @@ import (
 
 type pointEditWriteFixture struct {
 	root    string
+	dbPath  string
 	store   *store_sqlite.Store
 	passive *sql.DB
 	mi      *MultiIndexer
