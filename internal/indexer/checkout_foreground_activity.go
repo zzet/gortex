@@ -32,6 +32,12 @@ func (l *CheckoutLifecycle) foregroundActivity() semantic.ForegroundActivity {
 	return lifecycleForegroundActivity{l: l}
 }
 
+// ForegroundWork reports active foreground work ("" when none) and the latest
+// instant foreground work was observed across coordinators.
+func (l *CheckoutLifecycle) ForegroundWork() (string, time.Time) {
+	return l.foregroundActivity().ForegroundWork()
+}
+
 // foregroundLaneHolder reports whether a lane holder of kind is foreground
 // work.
 func foregroundLaneHolder(kind string) bool {

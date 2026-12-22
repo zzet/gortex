@@ -169,7 +169,8 @@ func TestWarmupWALWaitReclaimsInsideGenerationWindowWithWaitingTicket(t *testing
 	require.NoError(t, err)
 }
 
-func TestWarmupWALWaitReclaimsPhysicalPressureBelowThreshold(t *testing.T) {
+func belowThresholdWALFixture(t *testing.T) *Store {
+	t.Helper()
 	s, _ := warmupWALFixture(t)
 	require.NoError(t, s.CheckpointWAL())
 	t.Setenv("GORTEX_SQLITE_WAL_BOUND_MB", "0")
@@ -183,11 +184,32 @@ func TestWarmupWALWaitReclaimsPhysicalPressureBelowThreshold(t *testing.T) {
 	require.Greater(t, s.retirementLogBytes(), int64(halfCeiling))
 	require.Less(t, walFileSize(walPath), int64(threshold))
 	startWarmupFixtureReclaimer(t, s, "12", "16")
+	require.False(t, s.RefreshWALReady())
+	return s
+}
 
+func TestWarmupWALWaitReclaimsPhysicalPressureBelowThreshold(t *testing.T) {
+	s := belowThresholdWALFixture(t)
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 	require.NoError(t, s.AwaitWarmupWAL(ctx))
-	require.LessOrEqual(t, walFileSize(walPath), int64(halfCeiling))
+	require.LessOrEqual(t, walFileSize(s.dbPath+"-wal"), int64(8<<20))
+}
+
+func TestBackgroundWALRequestRestoresHeadroomBelowThreshold(t *testing.T) {
+	s := belowThresholdWALFixture(t)
+	cfg := resolveWALReclaimConfig()
+	walPath := s.dbPath + "-wal"
+	require.False(t, s.sampleWALReclaim(walPath, cfg).due)
+	s.walReclaimRequestedAt.Store(time.Now().Add(-walReclaimRequestWindow - time.Second).UnixNano())
+	require.False(t, s.sampleWALReclaim(walPath, cfg).due, "expired request still triggers reclaim")
+
+	// The fixture polls hourly. The request alone must admit and wake a
+	// real reset, without a waiting producer, another write or a checkpoint.
+	s.RequestWALReclaim()
+	require.Eventually(t, s.RefreshWALReady, 5*time.Second, 10*time.Millisecond)
+	require.Zero(t, s.warmupWALWaiters.Load())
+	require.False(t, s.sampleWALReclaim(walPath, cfg).due, "headroom restored but reclaim is still due")
 }
 
 // This is a producer boundary: no next chunk is allocated while an older

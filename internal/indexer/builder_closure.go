@@ -189,7 +189,11 @@ func (b *SparseGenerationBuilder) builderClosureCap(req BuildRequest) (int, stri
 		req.Identity.OwnerKind == checkoutLayerOwnerKind &&
 		req.Identity.CheckoutID != "" && req.Identity.BaseGenerationID > 0
 	if req.Identity.GenerationKind == DirtyLayerGenerationKind || checkoutCommit {
-		if sized := builderCommittedBaseClosureCap(len(req.Changes)); sized > defaultAffectedByMax {
+		changed := len(req.Changes)
+		if checkoutCommit && req.rejectTruncatedClosure {
+			changed = req.closureBudgetChanges
+		}
+		if sized := builderCommittedBaseClosureCap(changed); sized > defaultAffectedByMax {
 			return sized, ClosureCapFromChangeSized
 		}
 	}
@@ -501,7 +505,11 @@ func (b *SparseGenerationBuilder) affectedClosureContext(
 		fields := append([]zap.Field{
 			zap.String("repo", req.RepoPrefix),
 		}, closureTruncationLogFields(*report)...)
-		b.Logger.Warn("indexer: sparse generation closure truncated", fields...)
+		if req.rejectTruncatedClosure {
+			b.Logger.Debug("indexer: sparse generation closure truncated (declined before write)", fields...)
+		} else {
+			b.Logger.Warn("indexer: sparse generation closure truncated", fields...)
+		}
 	}
 	return closure, nil
 }
