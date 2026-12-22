@@ -3,6 +3,8 @@
 package indexer
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"math/rand"
 	"os"
@@ -16,14 +18,17 @@ import (
 	"go.uber.org/zap"
 	"go.uber.org/zap/zaptest/observer"
 
+	"github.com/zzet/gortex/internal/analysis"
 	"github.com/zzet/gortex/internal/config"
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
+	"github.com/zzet/gortex/internal/reach"
 	"github.com/zzet/gortex/internal/search"
 )
 
 type catchupCarryFixture struct {
 	root    string
+	dbPath  string
 	store   *store_sqlite.Store
 	cm      *config.ConfigManager
 	entry   config.RepoEntry
@@ -35,7 +40,11 @@ type catchupCarryFixture struct {
 
 func newCatchupCarryFixture(t *testing.T, files map[string]string) *catchupCarryFixture {
 	t.Helper()
-	f := &catchupCarryFixture{root: t.TempDir(), store: openTestSqlite(t), cm: newTestConfigManager(t)}
+	f := &catchupCarryFixture{root: t.TempDir(), dbPath: filepath.Join(t.TempDir(), "store.sqlite"), cm: newTestConfigManager(t)}
+	store, err := store_sqlite.Open(f.dbPath)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = store.Close() })
+	f.store = store
 	for name, content := range files {
 		writeFile(t, filepath.Join(f.root, name), content)
 	}
@@ -44,7 +53,7 @@ func newCatchupCarryFixture(t *testing.T, files map[string]string) *catchupCarry
 	core, logs := observer.New(zap.DebugLevel)
 	f.logs = logs
 	f.mi = NewMultiIndexer(graph.Store(f.store), newTestRegistry(), search.NewNull(), f.cm, zap.New(core))
-	_, err := f.mi.IndexAll()
+	_, err = f.mi.IndexAll()
 	require.NoError(t, err)
 	f.mi.ResetBatch() // the fixture leaves its batch mode on, which never parks
 	mw, err := NewMultiWatcher(f.mi, map[string]config.WatchConfig{"repo": {Enabled: true, DebounceMs: 5}}, zap.New(core))
@@ -82,6 +91,62 @@ func (f *catchupCarryFixture) park(t *testing.T, name, content string) *catchupH
 	require.NoError(t, err)
 	require.True(t, result.catchupParked)
 	return hold
+}
+
+// detach admits a ticket for the landed edit of hold and one for a newer edit
+// of the path, and leaves the landed one to the parked catch-up.
+func (f *catchupCarryFixture) detach(t *testing.T, hold *catchupHold, name string) (landed, newer *MutationTicket) {
+	t.Helper()
+	w, path := f.watcher, filepath.Join(f.root, name)
+	w.mu.Lock()
+	if w.mutationWaiters == nil {
+		w.mutationWaiters = map[string]map[uint64]mutationWaiter{}
+	}
+	if w.pendingGeneration == nil {
+		w.pendingGeneration = map[string]uint64{}
+	}
+	w.mutationWaiters[path] = map[uint64]mutationWaiter{}
+	admit := func() *MutationTicket {
+		w.nextGeneration++
+		done := make(chan MutationResult, 1)
+		ticket := newMutationTierTicket(path, w.nextGeneration, done)
+		w.mutationWaiters[path][ticket.Generation] = mutationWaiter{done: done, ticket: ticket, issued: time.Now()}
+		w.pendingGeneration[path] = ticket.Generation
+		return ticket
+	}
+	landed, newer = admit(), admit()
+	w.mu.Unlock()
+	// The newer edit is due to come back for the work, so the drain waits.
+	f.idx.catchup.mu.Lock()
+	hold.landing.generation = landed.Generation
+	f.idx.catchup.workLocked().bodies[path] = landed.Generation
+	f.idx.catchup.mu.Unlock()
+	_, finished := w.leaveLanding(hold.landing, nil)
+	require.False(t, finished)
+	return landed, newer
+}
+
+// crashImage opens a copy of the store's files as they are now, which is what
+// a killed process leaves: nothing in memory and no clean close.
+func (f *catchupCarryFixture) crashImage(t *testing.T) *store_sqlite.Store {
+	t.Helper()
+	image := filepath.Join(t.TempDir(), "store.sqlite")
+	for _, suffix := range []string{"", "-wal"} {
+		data, err := os.ReadFile(f.dbPath + suffix)
+		require.NoError(t, err)
+		require.NoError(t, os.WriteFile(image+suffix, data, 0600))
+	}
+	store, err := store_sqlite.Open(image)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = store.Close() })
+	return store
+}
+
+// parkedImpact reports whether an impact lookup of seed says it is pending.
+func parkedImpact(t *testing.T, store graph.Store, seed string) bool {
+	t.Helper()
+	_, _, _, _, status := reach.LookupContext(t.Context(), store, seed)
+	return status.Pending
 }
 
 func catchupEdges(store *store_sqlite.Store) []string {
@@ -235,8 +300,8 @@ func TestContinuousEditsStillCatchUp(t *testing.T) {
 	}
 }
 
-// A daemon that dies with a catch-up parked, before it started or between any
-// two of its stages, resolves the edit on its next start.
+// A daemon killed with a catch-up parked, before it started or between any two
+// of its stages, resolves the edit on its next start from the store alone.
 func TestRestartFinishesParkedCatchup(t *testing.T) {
 	for stages := range 5 {
 		t.Run(fmt.Sprintf("after_%d_stages", stages), func(t *testing.T) {
@@ -250,25 +315,28 @@ func TestRestartFinishesParkedCatchup(t *testing.T) {
 				require.NoError(t, err)
 				require.True(t, parked, "one hold ran more than one stage")
 			}
-			work, owed := graph.FindRepoWork(f.store.RepoWork("repo"), graph.RepoWorkDeferredPasses)
+			_, active := f.idx.catchup.state()
+			require.Equal(t, stages > 0, active != nil)
+			store := f.crashImage(t)
+			work, owed := graph.FindRepoWork(store.RepoWork("repo"), graph.RepoWorkDeferredPasses)
 			require.True(t, owed, "nothing durable records the owed resolve")
 			require.True(t, work.HasPass(graph.DeferredPassResolve))
 
-			restarted := NewMultiIndexer(graph.Store(f.store), newTestRegistry(), search.NewNull(), f.cm, zap.NewNop())
+			restarted := NewMultiIndexer(graph.Store(store), newTestRegistry(), search.NewNull(), f.cm, zap.NewNop())
 			restarted.BeginParallelBatch()
-			result, err := restarted.ReconcileRepoCtx(t.Context(), f.entry, f.idx.FileMtimes())
+			result, err := restarted.ReconcileRepoCtx(t.Context(), f.entry, store.LoadFileMtimes("repo"))
 			require.NoError(t, err)
 			require.Contains(t, result.RearmedDeferredPasses, graph.DeferredPassResolve)
 			require.NoError(t, restarted.RunPreEnrichResolve(t.Context(), nil, nil))
 			restarted.RunDeferredPassesAllResult(t.Context())
 			restarted.EndBatch()
 
-			for from, to := range map[string]string{"repo/main.go::Added": "repo/main.go::Target", "repo/other.go::Use": "repo/main.go::Added"} {
-				edges := f.store.GetOutEdges(from)
-				require.Len(t, edges, 1)
-				require.Equal(t, to, edges[0].To)
-			}
-			_, owed = graph.FindRepoWork(f.store.RepoWork("repo"), graph.RepoWorkDeferredPasses)
+			fresh := openTestSqlite(t)
+			_, err = NewMultiIndexer(graph.Store(fresh), newTestRegistry(), search.NewNull(), f.cm, zap.NewNop()).IndexAll()
+			require.NoError(t, err)
+			require.Equal(t, catchupEdges(fresh), catchupEdges(store))
+			require.Contains(t, strings.Join(catchupEdges(store), "\n"), "repo/other.go::Use -calls-> repo/main.go::Added")
+			_, owed = graph.FindRepoWork(store.RepoWork("repo"), graph.RepoWorkDeferredPasses)
 			require.False(t, owed, "the restart left the record behind")
 		})
 	}
@@ -311,4 +379,193 @@ func TestOtherMutationsFinishParkedCatchup(t *testing.T) {
 			})
 		}
 	}
+}
+
+// A landed ticket whose newer edit fails completes even when a full index took
+// its Indexer away meanwhile, or failed and left it over evicted rows.
+func TestFullIndexSettlesParkedCatchup(t *testing.T) {
+	for name, tc := range map[string]struct {
+		index func(*catchupCarryFixture) error
+		fails bool
+	}{
+		"replaced": {index: func(f *catchupCarryFixture) error {
+			_, err := f.mi.IndexRepo("repo")
+			return err
+		}},
+		"rebuilt in place": {index: func(f *catchupCarryFixture) error {
+			_, err := f.idx.IndexCtx(context.Background(), f.root)
+			return err
+		}},
+		"failed after eviction": {fails: true, index: func(f *catchupCarryFixture) (err error) {
+			restore := SetStructuralReplaceHookForTest(func(writer string, _ []string) {
+				if writer == "repository" {
+					panic("storage failed") // how the store reports a failed write
+				}
+			})
+			defer restore()
+			defer func() {
+				if failure := recover(); failure != nil {
+					err = fmt.Errorf("%v", failure)
+				}
+			}()
+			_, err = f.mi.IndexRepo("repo")
+			return err
+		}},
+	} {
+		for _, started := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/started=%t", name, started), func(t *testing.T) {
+				f := newCatchupCarryFixture(t, map[string]string{"main.go": "package sample\nfunc Target() {}\n"})
+				hold := f.park(t, "main.go", "package sample\nfunc Target() {}\nfunc Added() { Target() }\n")
+				if started {
+					parked, err := f.idx.resumeCatchup(hold)
+					require.NoError(t, err)
+					require.True(t, parked)
+				}
+				landed, newer := f.detach(t, hold, "main.go")
+				require.True(t, parkedImpact(t, f.store, "repo/main.go::Target"))
+
+				err := tc.index(f)
+				require.Equal(t, tc.fails, err != nil, "%v", err)
+				f.watcher.completeMutationWaitersObserved(filepath.Join(f.root, "main.go"), newer.Generation,
+					errors.New("exact-path reindex failed"), DerivedFanoutCompleteness{}, true, nil)
+				require.Error(t, awaitCarriedTicket(t, newer).Err)
+				require.NoError(t, awaitCarriedTicket(t, landed).Err)
+				require.False(t, f.idx.catchup.parked())
+				require.False(t, parkedImpact(t, f.store, "repo/main.go::Target"))
+				if !tc.fails {
+					edges := f.store.GetOutEdges("repo/main.go::Added")
+					require.Len(t, edges, 1)
+					require.Equal(t, "repo/main.go::Target", edges[0].To)
+					require.Empty(t, f.store.RepoWork("repo"))
+				}
+			})
+		}
+	}
+}
+
+// Untracking a repository ends its parked catch-up: the ticket completes with
+// an error and nothing keeps reporting the repository as pending.
+func TestUntrackEndsParkedCatchup(t *testing.T) {
+	for _, started := range []bool{false, true} {
+		t.Run(fmt.Sprintf("started=%t", started), func(t *testing.T) {
+			f := newCatchupCarryFixture(t, map[string]string{"main.go": "package sample\nfunc Target() {}\n"})
+			hold := f.park(t, "main.go", "package sample\nfunc Target() {}\nfunc Added() { Target() }\n")
+			if started {
+				parked, err := f.idx.resumeCatchup(hold)
+				require.NoError(t, err)
+				require.True(t, parked)
+			}
+			landed, newer := f.detach(t, hold, "main.go")
+
+			f.mi.UntrackRepo("repo")
+			_, err, finished := hold.landing.outcome()
+			require.True(t, finished)
+			require.ErrorIs(t, err, errCatchupAbandoned)
+			f.watcher.completeMutationWaitersObserved(filepath.Join(f.root, "main.go"), newer.Generation,
+				errors.New("exact-path reindex failed"), DerivedFanoutCompleteness{}, true, nil)
+			require.Error(t, awaitCarriedTicket(t, newer).Err)
+			require.Error(t, awaitCarriedTicket(t, landed).Err)
+			require.False(t, f.idx.catchup.parked())
+			require.False(t, parkedImpact(t, f.store, "repo/main.go::Target"), "an unknown seed reads every repository")
+			require.Empty(t, f.store.RepoWork("repo"))
+			require.Empty(t, catchupEdges(f.store))
+		})
+	}
+}
+
+// A workspace-wide resolve binds a parked edit's references but runs none of
+// its derived stages, so it leaves the record of them for the catch-up.
+func TestWorkspaceResolveKeepsParkedCatchupRecord(t *testing.T) {
+	f := newCatchupCarryFixture(t, map[string]string{"main.go": "package sample\nfunc Target() {}\n"})
+	f.park(t, "main.go", "package sample\nfunc Target() {}\nfunc Added() { Target() }\n")
+	require.NoError(t, f.mi.RunPreEnrichResolve(t.Context(), nil, nil))
+	work, owed := graph.FindRepoWork(f.store.RepoWork("repo"), graph.RepoWorkDeferredPasses)
+	require.True(t, owed && work.HasPass(graph.DeferredPassResolve), "a crash now loses the derived stages")
+	require.True(t, f.idx.finishParkedCatchup())
+	require.Empty(t, f.store.RepoWork("repo"))
+}
+
+// While a hold is parked, an impact answer that may miss a dependent says so.
+// A repository no edge joins to the parked one is not affected.
+func TestImpactBetweenHoldsReportsPending(t *testing.T) {
+	r := newInterleaveRig(t, true, map[string]string{"go.mod": "module a.test/a\n",
+		"base.go": "package sample\nfunc Base() {}\n", "mid.go": "package sample\nfunc Mid() { Base() }\n",
+		"x.go": "package sample\nfunc Foo() { Mid() }\n", "user.go": "package sample\nfunc User() { Foo() }\n",
+	}, map[string]string{"go.mod": "module b.test/b\n", "z.go": "package zed\nfunc Z() {}\nfunc UseZ() { Z() }\n"})
+	impact := func(ctx context.Context, seed string) *analysis.ImpactResult {
+		return analysis.AnalyzeImpactContext(ctx, r.store, []string{seed}, nil, nil)
+	}
+	const base, other = "repo/base.go::Base", "other/z.go::Z"
+	r.edit("mid.go", "package sample\n// moved\nfunc Mid() { Base() }\n") // learns the coupling
+	r.finish()
+	require.Eventually(t, func() bool {
+		return !impact(t.Context(), base).Pending && reach.Topology(r.store).Coupling == "ready"
+	}, 10*time.Second, 5*time.Millisecond)
+	before := impact(t.Context(), base)
+	require.Equal(t, 3, before.TotalAffected)
+
+	r.edit("x.go", "package sample\nfunc Foo(n ...int) { Mid() }\n")
+	require.Equal(t, 2, r.parks)
+	started := time.Now()
+	during := impact(t.Context(), base)
+	require.Less(t, time.Since(started), time.Second, "a plain read waited for the parked relations")
+	require.True(t, during.Pending && during.LowerBound)
+	require.Contains(t, during.Summary, "still being resolved")
+	require.False(t, impact(t.Context(), other).Pending, "an uncoupled repository looks pending")
+
+	fresh, stillParked := reach.WithParkedWait(t.Context(), time.Now().Add(50*time.Millisecond))
+	require.True(t, impact(fresh, base).Pending)
+	require.True(t, stillParked())
+	fresh, stillParked = reach.WithParkedWait(t.Context(), time.Now().Add(20*time.Second))
+	answer := make(chan *analysis.ImpactResult, 1)
+	go func() { answer <- impact(fresh, base) }()
+	time.Sleep(20 * time.Millisecond)
+	r.finish()
+	after := <-answer
+	require.False(t, stillParked())
+	require.False(t, after.Pending)
+	require.Equal(t, before.ByDepth, after.ByDepth)
+}
+
+// Contract jobs read a header's rows as final, so none is accepted while the
+// repository's relations are parked. The hold that finishes them accepts it.
+func TestContractHeaderWaitsForParkedCatchup(t *testing.T) {
+	job := newContractJobFixture(t, map[string]string{"routes.go": jobRoutes, "consts.go": jobConsts, "helper.go": jobHelper})
+	// The fixture's baseline leaves namespace-wide work; a published job consumes it.
+	initial, err := job.job(nil, nil)
+	require.NoError(t, err)
+	require.True(t, initial.Published)
+	job.mi.ResetBatch()
+	mw, err := NewMultiWatcher(job.mi, map[string]config.WatchConfig{"fixture": {Enabled: true, DebounceMs: 5}}, zap.NewNop())
+	require.NoError(t, err)
+	w, idx := mw.watchers["fixture"], job.mi.GetIndexer("fixture")
+	accepted := func() bool {
+		state, found, err := job.store.ContractInputStateContext(t.Context(), "fixture", "")
+		require.NoError(t, err)
+		require.True(t, found)
+		return state.Accepted
+	}
+	require.True(t, accepted())
+	path := filepath.Join(job.root, "consts.go")
+	require.NoError(t, os.WriteFile(path, []byte("package fixture\nconst RoutePath = \"/after\"\n"), 0600))
+	hold := &catchupHold{began: time.Now(), budget: time.Nanosecond, forceAfter: time.Hour,
+		newer: func(string, uint64) bool { return false }, landing: &catchupLanding{watcher: w, path: path}}
+	mutate := func(fn func() error) {
+		require.NoError(t, idx.coordinateRepositoryMutation(t.Context(), OutputEntryWatcherPatchGraph, fn))
+	}
+	before := job.epoch.Load()
+	mutate(func() error {
+		mode := w.pointRelationsMode(path, 0, nil)
+		mode.hold = hold
+		result, err := job.mi.incrementalReindexRepoRawMode("fixture", []string{path}, mode)
+		require.True(t, err != nil || result.catchupParked)
+		return err
+	})
+	require.False(t, accepted())
+	mutate(func() error { return nil }) // any other mutation of the lane
+	require.False(t, accepted(), "accepted while the relations are parked")
+	require.Equal(t, before, job.epoch.Load())
+	mutate(func() error { idx.finishParkedCatchup(); return nil })
+	require.True(t, accepted())
+	require.Greater(t, job.epoch.Load(), before)
 }
