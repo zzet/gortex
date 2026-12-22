@@ -358,7 +358,7 @@ WHERE file_path IN (SELECT file_path FROM nodes WHERE id IN
 			// it, but the eviction still took whatever was derived from it
 			// (a cross-repository edge beside it, say). Its file is part of
 			// the change exactly as when the edge was deleted and re-added.
-			for _, e := range next.Keep {
+			for _, e := range keep {
 				if e != nil && e.FilePath != "" {
 					recordSQLiteAddedEdge(delta, e, e.FilePath)
 				}

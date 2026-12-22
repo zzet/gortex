@@ -105,6 +105,8 @@ func TestReplaceFilesEqualsRewrite(t *testing.T) {
 		{"kind", []*graph.Node{file, renamed}, []*graph.Edge{storedEdges[0], incoming}, []*graph.Edge{incoming}, nil, 2, 0},
 		{"detached", storedNodes, append(append([]*graph.Edge{}, storedEdges...), incoming, storedDetached[0], detached("unresolved::X", "a.go::A", 8)),
 			[]*graph.Edge{incoming}, storedDetached, 9, 0},
+		{"detached and unchanged", storedNodes, append(append([]*graph.Edge{}, storedEdges...), incoming, detached("unresolved::X", "a.go", 4)),
+			[]*graph.Edge{incoming}, []*graph.Edge{detached("unresolved::X", "a.go", 4)}, 8, 2},
 		{"call added before kept ones", storedNodes, append([]*graph.Edge{storedEdges[0], call("B", "b.go::C", 1), storedEdges[1], storedEdges[2], call("B", "unresolved::X", 3)}, append(append([]*graph.Edge{}, storedEdges[3:]...), incoming)...),
 			[]*graph.Edge{incoming}, nil, 7, 0},
 		{"call removed at the end and added at the start", storedNodes, append([]*graph.Edge{storedEdges[0], call("B", "unresolved::X", 1), storedEdges[1], storedEdges[2]}, append(append([]*graph.Edge{}, storedEdges[4:]...), incoming)...),
