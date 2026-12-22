@@ -271,10 +271,10 @@ func (b *contractCoreStorageBackend) BeginBoundaryMutation(ctx context.Context, 
 		if err != nil {
 			return err
 		}
-		if slices.Contains(row.Scope.Causes, "contract_receipt_envelope_exceeded") {
+		if slices.Contains(row.Scope.Causes, contractReceiptOpaque) {
 			bounded[i].Delta.Scope = row.Scope
 			bounded[i].Current = nil
-			bounded[i].Uncertainty = "contract_receipt_envelope_exceeded"
+			bounded[i].Uncertainty = contractReceiptOpaque
 			bounded[i].Delta.ChangedProducedKeys = nil
 		}
 		rows = append(rows, row)
