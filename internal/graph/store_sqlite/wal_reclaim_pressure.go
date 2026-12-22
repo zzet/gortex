@@ -18,8 +18,8 @@ import (
 // gap: in one measured run the log grew from 0.7 to 6.3 GB over fifteen minutes
 // of back-to-back edits and folds, and reset only when they stopped.
 //
-// Over the pressure mark (walPressureMark: four times the reclaim threshold,
-// 1 GiB by default) with the lane busy, an attempt therefore runs anyway:
+// Over the pressure mark (walPressureMark: twice the reclaim threshold,
+// 512 MiB by default) with the lane busy, an attempt therefore runs anyway:
 //
 //   - its copy is not paused by edits but still paced by the copy budget
 //     (512 MiB per minute while editing), so its cost to an edit is the
@@ -45,6 +45,9 @@ var (
 	// walReclaimPressureWriterWait bounds how long that step queues for the
 	// writer.
 	walReclaimPressureWriterWait = 3 * time.Second
+	// walReclaimPressureRetrySpend ends the retries of one attempt once its
+	// holds have used this much writer time.
+	walReclaimPressureRetrySpend = 4 * walReclaimPressureHold
 	// walReclaimResetHold caps every other hold of the writer the reclaim
 	// takes (the last copy and the reset); the wait for readers never holds
 	// it.
@@ -66,7 +69,7 @@ var (
 //
 // The chain fold stops stepping while the log is over its mark, the sweep
 // waits over its mark, and the reclaim itself ran through a busy lane only
-// over the pressure mark (1 GiB): between those marks nothing could bring the
+// over the pressure mark: between those marks nothing could bring the
 // log down during a burst, and the fold made no step for minutes. So a writer
 // refused on the log's size requests the reclaim (RequestWALReclaim), and for
 // walReclaimRequestWindow after a request, a log over the reclaim threshold is
@@ -118,8 +121,10 @@ func walPressureMark(cfg walReclaimConfig) int64 {
 }
 
 // walPressureMarkFactor: the pressure mark is this multiple of the reclaim
-// threshold (1 GiB at the default 256 MiB), or the ceiling if that is lower.
-const walPressureMarkFactor int64 = 4
+// threshold (512 MiB at the default 256 MiB), or the ceiling if that is lower.
+// Eight editors write about 25 MiB/s of log, so the file passes the mark by one
+// poll (5 s) before the reset.
+const walPressureMarkFactor int64 = 2
 
 var errWALPressureHold = errors.New("store_sqlite: wal reclaim: the reset did not fit its hold inside a busy lane")
 
@@ -156,14 +161,52 @@ func (s *Store) reclaimWALPressureResetWithDrain(ctx context.Context, ckptDB *sq
 			err = s.reclaimWALPressureResetOnce(operationCtx, ckptDB, res, budget, false)
 		}
 	}
+	if err != nil && !res.leaseOverride && s.editBurstActive() {
+		return s.retryWALPressureReset(operationCtx, ckptDB, res, err)
+	}
 	if err != nil && operationCtx.Err() == nil && res.pressureResetBusy && s.readGate != nil && !walReclaimSkipQuiescence && drainAllowance > 0 && res.writerSpent < walReclaimMaxWriterHold {
 		return s.reclaimWALPressureResetAfterReaderDrain(operationCtx, ckptDB, res, drainAllowance)
 	}
 	return err
 }
 
+// retryWALPressureReset repeats the short hold during an edit burst, where the
+// reader drain below is refused because it closes the read gate. A reader that
+// started before the copy was complete makes the reset Busy or keeps the copy
+// short. Wait for such readers without the writer and with the gate open, copy
+// what the edits wrote meanwhile, and try again. The rounds share one bounded
+// wait and the aggregate writer credit; every hold still yields to a parked
+// writer.
+func (s *Store) retryWALPressureReset(ctx context.Context, ckptDB *sql.DB, res *walReclaimResult, err error) error {
+	if s.readGate == nil || res.attempt == nil || walReclaimSkipQuiescence {
+		return err
+	}
+	deadline := time.Now().Add(walReclaimPressureWriterWait)
+	for err != nil && ctx.Err() == nil && res.outcome != walReclaimSkipped &&
+		time.Now().Before(deadline) && res.writerSpent < walReclaimPressureRetrySpend {
+		if _, werr := s.readGate.waitOlder(ctx, s.readGate.advance(), deadline); werr != nil {
+			return err
+		}
+		if _, perr := s.pacedPassive(ctx, ckptDB, res.attempt); perr != nil && !errors.Is(perr, errSQLiteCheckpointIncomplete) {
+			return err
+		}
+		res.reason, res.deferredEditBurst, res.deferredInteractiveRead = "", false, false
+		if err = s.reclaimWALPressureResetOnce(ctx, ckptDB, res, s.walPressureHold(), false); err != nil {
+			select {
+			case <-ctx.Done():
+			case <-time.After(walReclaimRoundPause):
+			}
+		}
+	}
+	return err
+}
+
 func (s *Store) reclaimWALPressureResetOnce(ctx context.Context, ckptDB *sql.DB, res *walReclaimResult, budget time.Duration, preemptible bool) error {
 	res.pressureResetBusy = false
+	// Never the adaptive slice, the hold behind a closed read gate, nor an
+	// override of a bulk window's lease.
+	res.pressureShortHold = res.pressure && !res.leaseOverride && !preemptible && budget <= walReclaimResetHold
+	defer func() { res.pressureShortHold = false }()
 	if budget > walReclaimResetHold {
 		if err := s.reclaimCompletionCause(ctx, res); err != nil {
 			return err

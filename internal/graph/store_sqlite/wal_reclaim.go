@@ -558,6 +558,9 @@ type walReclaimResult struct {
 	// bulk connection; boundParked is how many waited when it ended.
 	bound       bool
 	boundParked int
+	// pressureShortHold: a pressure attempt is in its short open-gate hold,
+	// which yields to a parked writer but not to an announced one.
+	pressureShortHold bool
 	// producerWaiting: a bulk or warmup drain is between chunks and will
 	// not write again until reclaim restores logical and physical headroom.
 	producerWaiting bool
@@ -1692,7 +1695,7 @@ func (s *Store) yieldWALReclaim(parent context.Context, res *walReclaimResult) (
 			case <-ctx.Done():
 				return
 			case <-ticker.C:
-				if demand := s.writeDemandCause(); !seed && !exception && demand != nil {
+				if demand := s.reclaimDemandCause(res); !seed && !exception && demand != nil {
 					cancel(demand)
 					return
 				}
