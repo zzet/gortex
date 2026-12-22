@@ -45,6 +45,7 @@ func readOSFileWithVersion(path string) ([]byte, fileReadVersion, error) {
 	if beforeErr != nil {
 		return nil, fileReadVersion{}, beforeErr
 	}
+	os.SameFile(before, before) // resolves the identity before the read, as statFileVersion does
 	src, err := os.ReadFile(path)
 	if err != nil {
 		return nil, fileReadVersion{}, err
