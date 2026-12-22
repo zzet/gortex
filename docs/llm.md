@@ -208,7 +208,7 @@ A gateway preset is a built-in, ready-made custom provider for a well-known Open
 | `worldrouter` | `https://inference-api.worldrouter.ai/v1` | `claude-sonnet-4-6:value-lite` | `WORLDROUTER_API_KEY` | `frontier` |
 | `xindu` | `https://xindu.xyz/v1` | `gpt-6.1-sol` | `XINDU_API_KEY` | `frontier` |
 
-For `opendesign-router`, get an API key from [OpenDesign Router](https://go.open-design.ai/?utm_source=affiliate&utm_medium=creator&utm_campaign=affiliate_evergreen&utm_content=aff_101&ref=30edc95c763d4ac292a57cca8fbe882d) *(partner referral link)* and export `OPENDESIGN_ROUTER_API_KEY`. Bare model IDs from `GET /v1/models` (such as `deepseek-v4.1-flash`, `claude-sonnet-5.5`, or `gemini-3.8-flash`) can be selected via `GORTEX_LLM_MODEL` or `gortex provider add --preset opendesign-router`.
+For `opendesign-router`, get an API key from [OpenDesign Router](https://go.open-design.ai/?utm_source=affiliate&utm_medium=creator&utm_campaign=affiliate_evergreen&utm_content=aff_101&ref=30edc95c763d4ac292a57cca8fbe882d) *(partner referral link)* and export `OPENDESIGN_ROUTER_API_KEY`. Bare model IDs from `GET /v1/models` (such as `deepseek-v4.1-flash`, `claude-sonnet-5.5`, or `gemini-3.8-flash`) can be selected via `GORTEX_LLM_MODEL` or `gortex provider add opendesign-router --preset opendesign-router`.
 
 For Xindu, use a [Chat Completions group](https://xindu.xyz/docs) and export
 `XINDU_API_KEY`. The default is the example in the Chat documentation.
