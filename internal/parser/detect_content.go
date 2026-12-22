@@ -35,6 +35,7 @@ var shebangInterpreters = map[string]string{
 	"bun":        "typescript",
 	"php":        "php",
 	"lua":        "lua",
+	"nelua":      "nelua",
 	"tclsh":      "tcl",
 	"wish":       "tcl",
 	"pwsh":       "powershell",

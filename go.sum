@@ -535,6 +535,8 @@ github.com/gortexhq/tree-sitter-dockerfile v0.1.0 h1:JP3lyPGZWeWH6oVozJEMPh8vnUu
 github.com/gortexhq/tree-sitter-dockerfile v0.1.0/go.mod h1:LPGXdkH3QCZP15EoC14/aesNE2KpuDDlc60qtpQR0l8=
 github.com/gortexhq/tree-sitter-markdown v0.1.0 h1:9pSy8udXugLRMi+D/SVOwhH2hTpnaTsIMwJXtouROwc=
 github.com/gortexhq/tree-sitter-markdown v0.1.0/go.mod h1:Q54I5ssPdVKa2WC559bXZP5L1TbJgQjgbEYbnq/ycR0=
+github.com/gortexhq/tree-sitter-nelua v0.1.2 h1:hzwtdx9N+6agvtx09+QxrxvZSVkX+bA6jWmMc3iA/SQ=
+github.com/gortexhq/tree-sitter-nelua v0.1.2/go.mod h1:66t/DhDRcb+hCh3vsXOm/vRhAW6+W/BdqVqR5p2goIA=
 github.com/gortexhq/tree-sitter-org-mode v0.1.0 h1:b1d1bRCnjC+eoq5SwdTPyjy8hekxiXmKvB1/nV7f/iY=
 github.com/gortexhq/tree-sitter-org-mode v0.1.0/go.mod h1:iBupoh864LltTJrP5vLE0kfD61Rw1cQp3rrT3yiLh9k=
 github.com/gortexhq/tree-sitter-protobuf v0.1.0 h1:hvJXSZIooGv6heyb8PkFHruVnyp3dydJpFQWDzHL41A=
