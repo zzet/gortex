@@ -31,7 +31,9 @@ type importBuildLane struct {
 	gate               *ViewBuildGate
 	detach             func() bool
 	resume             func(context.Context, bool) (context.Context, error)
+	resumeFlip         func(context.Context) (context.Context, error)
 	arm                func(context.Context) error
+	flipped            func(context.Context) error
 	detached           bool
 	preparationRelease func()
 	preambleFence      func(context.Context) error
@@ -58,9 +60,32 @@ func (l *importBuildLane) begin(ctx context.Context) (func(), error) {
 }
 
 func (l *importBuildLane) reenter(ctx context.Context, yieldable bool) (context.Context, error) {
+	return l.reenterThrough(ctx, yieldable, func(ctx context.Context) (context.Context, error) {
+		return l.resume(ctx, yieldable)
+	})
+}
+
+// reenterForFlip is reenter for the route flip of an already published
+// generation, which does not queue behind other builds.
+func (l *importBuildLane) reenterForFlip(ctx context.Context) (context.Context, error) {
+	return l.reenterThrough(ctx, false, l.resumeFlip)
+}
+
+// yieldAfterFlip makes the rest of a commit flip's grant preemptible. The flip
+// was granted ahead of queued builds, so what follows it may not hold them up:
+// not the build, and not the Git sample before it. The exception is a checkout
+// an edit waits for (ViewBuildGate.endFlip).
+func (l *importBuildLane) yieldAfterFlip(ctx context.Context) error {
+	if l == nil || l.detached || l.flipped == nil {
+		return nil
+	}
+	return l.flipped(ctx)
+}
+
+func (l *importBuildLane) reenterThrough(ctx context.Context, yieldable bool, resume func(context.Context) (context.Context, error)) (context.Context, error) {
 	if l.detached {
 		var err error
-		ctx, err = l.resume(ctx, yieldable)
+		ctx, err = resume(ctx)
 		if err != nil {
 			return ctx, err
 		}

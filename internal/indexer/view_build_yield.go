@@ -132,6 +132,8 @@ func (y *backgroundLaneYield) close() {
 // rearmBackgroundLaneYield preserves the cycle context: a new ordinary
 // fallback's preemption cancels every caller retaining it, while every retained
 // commit-point value reaches the newest yield. Cleanup belongs to the cycle.
+// When an interactive build is already waiting it yields before it returns, so
+// the caller starts no further work.
 func rearmBackgroundLaneYield(ctx context.Context, gate *ViewBuildGate, previous *backgroundLaneYield) (*backgroundLaneYield, error) {
 	if previous == nil || !previous.commit() {
 		return previous, ctx.Err()
@@ -145,6 +147,12 @@ func rearmBackgroundLaneYield(ctx context.Context, gate *ViewBuildGate, previous
 	previous.mu.Lock()
 	previous.next = next
 	previous.mu.Unlock()
+	select {
+	case <-yield:
+		next.fire()
+		return next, ctx.Err()
+	default:
+	}
 	go func() {
 		select {
 		case <-yield:

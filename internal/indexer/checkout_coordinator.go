@@ -332,6 +332,9 @@ type CheckoutCoordinatorConfig struct {
 	// parked is a parked predecessor's reuse caches (checkout_park.go), seeded
 	// before the loop starts. nil for a cold start.
 	parked *parkedCoordinatorLayers
+	// mutationWaiting reports whether a source mutation is waiting for the
+	// checkout's route (laneRank). It is called under the build gate's mutex.
+	mutationWaiting func() bool
 	// snapshotConfig is snapshotDedicatedBaseConfig behind a seam one test can
 	// substitute; nil takes the real function.
 	//
@@ -814,10 +817,14 @@ type CheckoutCoordinator struct {
 	demand chan struct{}
 	// ticketDemand is when this checkout's newest refresh ticket was
 	// admitted (Unix nanoseconds, 0 before the first): the rank its cycles
-	// carry on the shared build lane (ViewBuildGate.AcquireRanked), so the
-	// checkout a caller is waiting on right now is built before another
-	// checkout's cycle queued earlier.
+	// carry on the shared build lane (laneRank), so the checkout a caller is
+	// waiting on right now is built before another checkout's cycle queued
+	// earlier.
 	ticketDemand atomic.Int64
+	// mutationWaiting reports whether a source mutation is waiting for this
+	// checkout's route (CheckoutLifecycle.BeginMutationRouteWait); nil without
+	// a lifecycle.
+	mutationWaiting func() bool
 	// signaledAt is when Signal last claimed the checkout moved (under mu):
 	// a cycle's shared sample must postdate it (cycleSample).
 	signaledAt time.Time
@@ -864,6 +871,13 @@ func (c *CheckoutCoordinator) PrioritizeSelection() {
 	// A selection is a use: a base advance left pending for this checkout's
 	// next use is applied now (checkout_propagation.go).
 	c.wantRebase("selection", true)
+	c.requestSelectionTurn()
+}
+
+// requestSelectionTurn gives the next cycle's Git sample a selection's
+// priority, and promotes the checkout's queued background build or the next one
+// it queues.
+func (c *CheckoutCoordinator) requestSelectionTurn() {
 	c.selectionGitDemand.Store(true)
 	select {
 	case c.selectionRequests() <- struct{}{}:
@@ -999,6 +1013,7 @@ func NewCheckoutCoordinator(cfg CheckoutCoordinatorConfig) (*CheckoutCoordinator
 		poll:            cfg.PollInterval,
 		retain:          cfg.Retain,
 		now:             cfg.now,
+		mutationWaiting: cfg.mutationWaiting,
 		config:          frozen,
 		configSections:  slices.Clone(cfg.ConfigSections),
 		configHash:      checkoutConfigHash(configFingerprint, cfg.ConfigSections),
@@ -1679,7 +1694,7 @@ func (c *CheckoutCoordinator) cycle(ctx context.Context) (walPaused bool) {
 	laneQueued := time.Now()
 	laneBefore := c.gate.Stats()
 	laneCtx, finishQueue := c.mutationYieldableQueue(ctx, priority)
-	release, err := c.gate.AcquireAdmittedForFamily(laneCtx, priority, c.selectionRequests(), c.ticketDemand.Load, c.familyID)
+	release, err := c.gate.AcquireAdmittedForFamily(laneCtx, priority, c.selectionRequests(), c.laneRank, c.familyID)
 	if finishQueue() && ctx.Err() == nil {
 		if release != nil {
 			release()
@@ -1734,6 +1749,10 @@ func (c *CheckoutCoordinator) cycle(ctx context.Context) (walPaused bool) {
 	// A yielded cycle publishes nothing, releases the lane and queues again
 	// at background priority (yieldedCycle).
 	var laneYield *backgroundLaneYield
+	// selectionServed records that a selection's demand promoted the cycle. A
+	// cycle that yields has not answered it, so the demand is put back for the
+	// next one.
+	selectionServed := false
 	// treeMove abandons the background build when the checkout's watcher
 	// reports a change to a path it reads (checkout_motion.go), up to the
 	// same commit point.
@@ -1756,6 +1775,35 @@ func (c *CheckoutCoordinator) cycle(ctx context.Context) (walPaused bool) {
 			ctx, laneYield = armBackgroundLaneYield(ctx, c.gate, 0)
 		}
 		defer laneYield.close()
+		// A cycle admitted for a selection, or past waiting edits after
+		// starving, yields to nobody in that turn. Its route flip starts a new
+		// one, which takes over this unarmed lineage.
+		selectionServed = c.gate.heldInteractive()
+		var unarmed *backgroundLaneYield
+		if laneYield == nil {
+			ctx, unarmed = privateImportLaneContext(ctx)
+			defer unarmed.close()
+		}
+		reacquire := func(ctx context.Context, acquire func(context.Context) (func(), error)) (context.Context, error) {
+			next, err := acquire(ctx)
+			if err != nil {
+				if errors.Is(err, ErrFamilyNotAdmitted) {
+					c.admissionDeferred.Store(true)
+				}
+				return ctx, err
+			}
+			withdraw := c.gate.NoteHolder(ViewBuildLaneHolder{
+				Kind: "checkout_import_publication", CheckoutID: c.checkoutID,
+				Priority: viewBuildPriorityLabel(ViewBuildBackground), Root: c.root, Reason: reason,
+			})
+			release = func() { withdraw(); next() }
+			return ctx, nil
+		}
+		rearm := func(ctx context.Context) error {
+			var err error
+			laneYield, err = rearmBackgroundLaneYield(ctx, c.gate, laneYield)
+			return err
+		}
 		ctx = context.WithValue(ctx, importBuildLaneKey{}, &importBuildLane{
 			detach: func() bool {
 				if !laneYield.commit() {
@@ -1765,25 +1813,30 @@ func (c *CheckoutCoordinator) cycle(ctx context.Context) (walPaused bool) {
 				release = func() {}
 				return true
 			},
-			resume: func(ctx context.Context, yieldable bool) (context.Context, error) {
-				next, err := c.gate.AcquireAdmittedForFamily(ctx, ViewBuildBackground, c.selectionRequests(), c.ticketDemand.Load, c.familyID)
-				if err != nil {
-					if errors.Is(err, ErrFamilyNotAdmitted) {
-						c.admissionDeferred.Store(true)
-					}
-					return ctx, err
-				}
-				withdraw := c.gate.NoteHolder(ViewBuildLaneHolder{
-					Kind: "checkout_import_publication", CheckoutID: c.checkoutID,
-					Priority: viewBuildPriorityLabel(ViewBuildBackground), Root: c.root, Reason: reason,
+			resume: func(ctx context.Context, _ bool) (context.Context, error) {
+				return reacquire(ctx, func(ctx context.Context) (func(), error) {
+					return c.gate.AcquireAdmittedForFamily(ctx, ViewBuildBackground, c.selectionRequests(), c.laneRank, c.familyID)
 				})
-				release = func() { withdraw(); next() }
-				return ctx, nil
+			},
+			resumeFlip: func(ctx context.Context) (context.Context, error) {
+				ctx, err := reacquire(ctx, func(ctx context.Context) (func(), error) {
+					return c.gate.AcquireFlipForFamily(ctx, c.selectionRequests(), c.laneRank, c.familyID)
+				})
+				if err == nil {
+					selectionServed = selectionServed || c.gate.heldInteractive()
+					if laneYield == nil {
+						laneYield = unarmed
+					}
+				}
+				return ctx, err
+			},
+			flipped: func(ctx context.Context) error {
+				c.gate.endFlip(c.mutationWaiting != nil && c.mutationWaiting())
+				return rearm(ctx)
 			},
 			arm: func(ctx context.Context) error {
-				var err error
-				laneYield, err = rearmBackgroundLaneYield(ctx, c.gate, laneYield)
-				return err
+				c.gate.noteFlipBuild()
+				return rearm(ctx)
 			},
 			gate: c.gate,
 		})
@@ -1851,6 +1904,9 @@ func (c *CheckoutCoordinator) cycle(ctx context.Context) (walPaused bool) {
 	case byteMutationOwnCancellation(ctx, out.Err):
 		out = byteMutationCycleOutcome(ctx, out)
 	case laneYield.Yielded() && out.Err != nil:
+		if selectionServed {
+			c.requestSelectionTurn()
+		}
 		out = c.yieldedCycle(out, admission)
 	case treeMove.Yielded() && out.Err != nil:
 		c.resetBackgroundLaneYields()
@@ -2295,6 +2351,13 @@ func (c *CheckoutCoordinator) reconcile(ctx context.Context) CheckoutCycle {
 		return out
 	}
 	out.CommitGenerationID = commitGeneration
+	if out.CommitBuilt || out.CommitReused {
+		lane, _ := ctx.Value(importBuildLaneKey{}).(*importBuildLane)
+		if err := lane.yieldAfterFlip(ctx); err != nil {
+			out.Err = err
+			return out
+		}
+	}
 
 	if err := c.reconcileDirtySlot(ctx, commitGeneration, head.HeadTree, &route, &out); err != nil {
 		if errors.Is(err, errRouteMoved) {
@@ -3715,8 +3778,12 @@ func (c *CheckoutCoordinator) reconcileDirtySlot(
 	if err != nil {
 		return err
 	}
+	// Once the slot is routed the cycle has nothing left to write. Queueing for
+	// the lane again would only keep the cycle lock from the checkout's next
+	// edit, and a refusal would report the routed layer as a failed cycle.
+	routed := false
 	defer func() {
-		if ctx.Err() == nil {
+		if ctx.Err() == nil && !routed {
 			_, err := resumeImportBuildLane(ctx, false)
 			if slotErr == nil {
 				slotErr = err
@@ -3788,6 +3855,7 @@ func (c *CheckoutCoordinator) reconcileDirtySlot(
 		out.DirtyReused = true
 		out.DirtyGenerationID = cached
 		c.retainDirty(ctx, key, cached)
+		routed = true
 		c.releaseImportPublicationLane(ctx)
 		c.releaseDirtyChain(ctx, previous, cached)
 		return nil
@@ -3837,6 +3905,7 @@ func (c *CheckoutCoordinator) reconcileDirtySlot(
 	// the row cannot render — dead weight in a bounded cache, evicting an
 	// entry that could still be hit.
 	c.retainDirty(ctx, builtKey, generationID)
+	routed = true
 	c.releaseImportPublicationLane(ctx)
 	c.releaseDirtyChain(ctx, previous, generationID)
 	if out.DirtyBatchRemaining > 0 {
@@ -4223,7 +4292,8 @@ func (c *CheckoutCoordinator) flip(
 	// Warming an already sealed generation is read-only and may outlast an
 	// interactive request. An import retains its checkout/preparation ownership
 	// but gives back the physical lane until the guarded route mutation below.
-	if lane, _ := ctx.Value(importBuildLaneKey{}).(*importBuildLane); lane != nil {
+	lane, _ := ctx.Value(importBuildLaneKey{}).(*importBuildLane)
+	if lane != nil {
 		if c.leases != nil {
 			pin := c.leases.Acquire(generationID)
 			defer pin.Release()
@@ -4231,10 +4301,12 @@ func (c *CheckoutCoordinator) flip(
 		lane.leave()
 	}
 	c.prewarmRoute(ctx, route, slot, generationID)
-	var admissionErr error
-	ctx, admissionErr = resumeImportBuildLane(ctx, false)
-	if admissionErr != nil {
-		return admissionErr
+	if lane != nil {
+		var admissionErr error
+		ctx, admissionErr = lane.reenterForFlip(ctx)
+		if admissionErr != nil {
+			return admissionErr
+		}
 	}
 	// The builder publishes as its last step, so a generation reaching here is
 	// already ready and PublishAndRoute — which publishes and then flips —

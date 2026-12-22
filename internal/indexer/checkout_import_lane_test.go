@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/require"
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
 	"github.com/zzet/gortex/internal/indexer/source"
@@ -442,4 +443,30 @@ func TestImportPreparationWaitDoesNotHoldTheBuildLane(t *testing.T) {
 		t.Fatal(err)
 	}
 	reused()
+}
+
+// A build that already waits must stop a rearmed holder before its next step,
+// not some time after that step has started.
+func TestRearmedLaneYieldFiresBeforeItReturns(t *testing.T) {
+	gate := NewViewBuildGate()
+	gate.Open()
+	release, err := gate.Acquire(t.Context(), ViewBuildBackground)
+	require.NoError(t, err)
+	defer release()
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		if next, err := gate.Acquire(ctx, ViewBuildInteractive); err == nil {
+			next()
+		}
+	}()
+	defer func() { cancel(); <-done }()
+	require.Eventually(t, func() bool { return gate.Stats().InteractiveQueued == 1 }, 10*time.Second, time.Millisecond)
+
+	work, private := privateImportLaneContext(t.Context())
+	defer private.close()
+	yield, err := rearmBackgroundLaneYield(work, gate, private)
+	require.ErrorIs(t, err, context.Canceled)
+	require.True(t, yield.Yielded())
 }
