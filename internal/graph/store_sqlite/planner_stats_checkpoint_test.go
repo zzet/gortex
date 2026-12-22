@@ -72,10 +72,12 @@ FROM seq`)
 		t.Fatalf("close graph planner stats: %v", err)
 	}
 	wantIndexes := []string{
-		"edges_by_from_line",
+		"edges_by_from",
 		"edges_by_from_line_kind",
 		"edges_by_generation",
 		"edges_by_kind",
+		"edges_by_to",
+		"nodes",
 		"nodes_by_file",
 		"nodes_by_generation",
 		"nodes_by_kind",
@@ -85,6 +87,7 @@ FROM seq`)
 		"nodes_by_repo_language_name",
 		"nodes_go_receiver_type",
 		"nodes_stats_histogram",
+		"sqlite_autoindex_edges_1",
 	}
 	if !reflect.DeepEqual(gotIndexes, wantIndexes) {
 		t.Fatalf("synchronous graph stats = %v, want %v", gotIndexes, wantIndexes)

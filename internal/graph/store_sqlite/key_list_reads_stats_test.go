@@ -14,7 +14,7 @@ import (
 
 // The statistics a store is read under:
 //   - the live store's (sampled on a store of 1.47 million nodes);
-//   - none at all for the graph indexes (a store never analyzed);
+//   - only the rows Open pins (a store never analyzed);
 //   - those of a store fresh from a load, before any refresh: the rows the
 //     store's own refresh wrote while it was small, against a graph now
 //     large.
@@ -39,6 +39,7 @@ func keyListStatsStates(small func(t *testing.T, s *Store)) []statsState {
 			_, _ = s.writerDB.Exec(`ANALYZE sqlite_schema`)
 			_, err := s.writerDB.Exec(`DELETE FROM sqlite_stat1`)
 			require.NoError(t, err)
+			require.NoError(t, pinGenerationKeyStats(t.Context(), s.writerDB))
 			reload(t, s)
 		}},
 		{"fresh from a load, before any refresh", func(t *testing.T, s *Store) {
@@ -277,7 +278,6 @@ func sqlParamCount(query string) int {
 // starvedStats are the sqlite_stat1 rows of a store fresh from a whole index,
 // as dumped before its first edit (all of them).
 var starvedStats = [][3]string{
-	{"edges", "edges_by_from_line", "2286357 1001 14 3"},
 	{"edges", "edges_by_kind", "2286357 501"},
 	{"nodes", "nodes_by_kind", "392261 501 501"},
 	{"nodes", "nodes_go_receiver_type", "4681 1001 17 1 1"},
@@ -292,4 +292,5 @@ func applyStarvedStats(t *testing.T, s *Store) {
 		_, err := s.writerDB.Exec(`INSERT INTO sqlite_stat1 (tbl, idx, stat) VALUES (?, ?, ?)`, r[0], r[1], r[2])
 		require.NoError(t, err)
 	}
+	require.NoError(t, pinGenerationKeyStats(t.Context(), s.writerDB))
 }

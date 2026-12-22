@@ -121,13 +121,11 @@ func explicitNodeEdgeIndexes(t *testing.T, s *Store) []schemaIndex {
 // partial one such a read's predicate can imply, is a planner index
 // (plannerStatsIndexProbes, on its own table); the other partial indexes are
 // named with the predicate that keeps them out (plannerStatsIndexesOutside). This fails when the schema
-// gains an index the check does not name. The lazy edges_by_file_generation is
+// gains an index the check does not name. The lazy edges_by_kind_generation is
 // built first, so the schema is the one a daemon reaches.
 func TestPlannerStatsCoversEveryIndexOnNodesAndEdges(t *testing.T) {
 	s := openPayloadStore(t)
-	_, err := s.writerDB.Exec(edgesByFileGenerationIndexDDL)
-	require.NoError(t, err)
-	_, err = s.writerDB.Exec(edgesByKindGenerationIndexDDL)
+	_, err := s.writerDB.Exec(edgesByKindGenerationIndexDDL)
 	require.NoError(t, err)
 	indexes := explicitNodeEdgeIndexes(t, s)
 	require.GreaterOrEqual(t, len(indexes), 20, "precondition: the schema's indexes")

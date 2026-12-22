@@ -275,7 +275,7 @@ func TestSQLiteBoundedAdjacencyPlansUsePredicateIndexes(t *testing.T) {
 	}
 }
 
-func TestSQLiteEdgesByFromLineIndexesCoexistAndOpenIdempotently(t *testing.T) {
+func TestSQLiteEdgesByFromLineKindIndexOpensIdempotently(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "graph.sqlite")
 	store, err := Open(path)
 	if err != nil {
@@ -283,11 +283,6 @@ func TestSQLiteEdgesByFromLineIndexesCoexistAndOpenIdempotently(t *testing.T) {
 	}
 	if _, err := store.writerDB.Exec(`DROP INDEX edges_by_from_line_kind`); err != nil {
 		t.Fatalf("drop bounded-site index: %v", err)
-	}
-	// The ordered-outgoing sibling keeps its registry shape; only the
-	// bounded-site index is missing when the store is reopened.
-	if _, err := store.writerDB.Exec(edgesByFromLineIndexDDL); err != nil {
-		t.Fatalf("ensure ordered-outgoing sibling index: %v", err)
 	}
 	if err := store.Close(); err != nil {
 		t.Fatalf("close store without bounded-site index: %v", err)
@@ -298,31 +293,11 @@ func TestSQLiteEdgesByFromLineIndexesCoexistAndOpenIdempotently(t *testing.T) {
 		if err != nil {
 			t.Fatalf("reopen %d: %v", reopen, err)
 		}
-		rows, err := store.db.Query(`PRAGMA index_info('edges_by_from_line')`)
-		if err != nil {
-			t.Fatalf("index info: %v", err)
-		}
-		var columns []string
-		for rows.Next() {
-			var sequence, columnID int
-			var name string
-			if err := rows.Scan(&sequence, &columnID, &name); err != nil {
-				t.Fatalf("scan index info: %v", err)
-			}
-			columns = append(columns, name)
-		}
-		if err := rows.Err(); err != nil {
-			t.Fatalf("index info rows: %v", err)
-		}
-		_ = rows.Close()
-		if !reflect.DeepEqual(columns, []string{"view_gen", "from_id", "line"}) {
-			t.Fatalf("reopen %d ordered-outgoing sibling columns = %#v", reopen, columns)
-		}
-		rows, err = store.db.Query(`PRAGMA index_info('edges_by_from_line_kind')`)
+		rows, err := store.db.Query(`PRAGMA index_info('edges_by_from_line_kind')`)
 		if err != nil {
 			t.Fatalf("bounded-site index info: %v", err)
 		}
-		columns = columns[:0]
+		var columns []string
 		for rows.Next() {
 			var sequence, columnID int
 			var name string
@@ -355,8 +330,8 @@ func TestSQLiteEdgesByFromLineIndexesCoexistAndOpenIdempotently(t *testing.T) {
 		if err := store.db.QueryRow(`SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name LIKE 'edges_by_from_line%'`).Scan(&siblingCount); err != nil {
 			t.Fatalf("count site indexes: %v", err)
 		}
-		if siblingCount != 2 {
-			t.Fatalf("reopen %d site index count = %d, want 2", reopen, siblingCount)
+		if siblingCount != 1 {
+			t.Fatalf("reopen %d site index count = %d, want 1", reopen, siblingCount)
 		}
 		if err := store.Close(); err != nil {
 			t.Fatalf("close reopen %d: %v", reopen, err)

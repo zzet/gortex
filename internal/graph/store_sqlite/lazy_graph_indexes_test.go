@@ -6,8 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"log"
-	"path/filepath"
-	"reflect"
 	"sort"
 	"strings"
 	"sync/atomic"
@@ -58,110 +56,23 @@ func renderEdgeRows(edges []*graph.Edge) []string {
 	return out
 }
 
-// The lazy builder creates edges_by_file_generation after Open (never inside
-// it), the by-file readers return the same rows before and after it exists,
-// and a reader whose index vanished under it (a cold bulk window dropped it)
-// falls back to the legacy plan with the same rows.
-func TestLazyFileGenerationIndexIsBuiltAfterOpenAndReadsAreIdentical(t *testing.T) {
-	prevDelay, prevPoll := lazyIndexInitialDelay, lazyIndexPollInterval
-	lazyIndexInitialDelay, lazyIndexPollInterval = 200*time.Millisecond, 100*time.Millisecond
-	t.Cleanup(func() { lazyIndexInitialDelay, lazyIndexPollInterval = prevDelay, prevPoll })
-
-	s, _ := openTempStore(t)
-	if s.fileGenerationIndexPresent() && s.LazyIndexStats().Builds == 0 {
-		// Open itself must not build it; only the builder may.
-		var n int
-		_ = s.db.QueryRow(`SELECT count(*) FROM edges`).Scan(&n)
-		if n > 0 {
-			t.Fatal("Open built edges_by_file_generation over existing rows")
-		}
-	}
-	generations := writeFileHistoryFixture(t, s)
-	paths := []string{"repo/pkg/f01.go", "repo/pkg/f07.go", "repo/pkg/missing.go"}
-
-	// Force the legacy form for the reference answer.
-	withIndexDropped := func(fn func()) {
-		s.writeMu.Lock()
-		s.forgetFileGenerationIndex()
-		_, err := s.writerDB.Exec(`DROP INDEX IF EXISTS ` + edgesByFileGenerationIndexName)
-		s.writeMu.Unlock()
-		if err != nil {
-			t.Fatalf("drop: %v", err)
-		}
-		fn()
-	}
-	legacyEndpoints := map[int64][]string{}
-	legacyEdges := map[int64][]string{}
-	withIndexDropped(func() {
-		for _, g := range generations {
-			h := s.AtGeneration(g)
-			legacyEndpoints[g] = renderEndpointRows(h.EdgeEndpointsRecordedAt(paths))
-			legacyEdges[g] = renderEdgeRows(h.RecordedEdgesAt(paths))
-			if len(legacyEndpoints[g]) != 16 || len(legacyEdges[g]) != 16 {
-				t.Fatalf("generation %d: legacy read %d/%d rows, want 16", g, len(legacyEndpoints[g]), len(legacyEdges[g]))
-			}
-		}
-	})
-
-	deadline := time.Now().Add(20 * time.Second)
-	for !s.fileGenerationIndexPresent() && time.Now().Before(deadline) {
-		time.Sleep(20 * time.Millisecond)
-	}
-	if st := s.LazyIndexStats(); !st.Present || st.Builds < 1 {
-		t.Fatalf("the lazy builder did not build the index: %+v", st)
-	}
-	for _, g := range generations {
-		h := s.AtGeneration(g)
-		if got := renderEndpointRows(h.EdgeEndpointsRecordedAt(paths)); !reflect.DeepEqual(got, legacyEndpoints[g]) {
-			t.Fatalf("generation %d: pinned endpoints differ:\n got %v\nwant %v", g, got, legacyEndpoints[g])
-		}
-		if got := renderEdgeRows(h.RecordedEdgesAt(paths)); !reflect.DeepEqual(got, legacyEdges[g]) {
-			t.Fatalf("generation %d: pinned full rows differ", g)
-		}
-	}
-
-	// The index vanishes after a reader cached its presence: the reader falls
-	// back instead of returning nothing.
-	s.writeMu.Lock()
-	_, err := s.writerDB.Exec(`DROP INDEX ` + edgesByFileGenerationIndexName)
-	s.writeMu.Unlock()
-	if err != nil {
-		t.Fatalf("drop: %v", err)
-	}
-	if s.fileGenerationIndex.Load() != lazyIndexPresent {
-		t.Fatal("presence was not cached")
-	}
-	if got := renderEdgeRows(s.AtGeneration(4).RecordedEdgesAt(paths)); !reflect.DeepEqual(got, legacyEdges[4]) {
-		t.Fatalf("after the index vanished the reader returned %d rows, want %d", len(got), len(legacyEdges[4]))
-	}
-	if got := renderEndpointRows(s.AtGeneration(5).EdgeEndpointsRecordedAt(paths)); !reflect.DeepEqual(got, legacyEndpoints[5]) {
-		t.Fatalf("after the index vanished the endpoint reader returned %d rows", len(got))
-	}
-}
-
-// TestFileGenerationReadPlansLockedAcrossStatisticsRegimes pins both pinned
-// by-file reads to one (file_path, view_gen) seek — never edges_by_file's
-// file-only prefix, never a generation scan — under no statistics, the live
-// store's rows, and a fresh ANALYZE.
+// TestFileGenerationReadPlansLockedAcrossStatisticsRegimes pins both by-file
+// reads to one (file_path, view_gen) seek, never a generation scan, with the
+// statistics a fresh store opens with, the live store's rows and a fresh
+// ANALYZE.
 func TestFileGenerationReadPlansLockedAcrossStatisticsRegimes(t *testing.T) {
 	s, _ := openTempStore(t)
 	writeFileHistoryFixture(t, s)
-	s.writeMu.Lock()
-	_, err := s.writerDB.Exec(edgesByFileGenerationIndexDDL)
-	s.writeMu.Unlock()
-	if err != nil {
-		t.Fatalf("create index: %v", err)
-	}
 	assertLocked := func(t *testing.T, ctx context.Context, conn *sql.Conn) {
 		t.Helper()
 		for _, generation := range []int64{0, 4} {
-			for name, prefix := range map[string]string{"endpoints": edgeEndpointsRecordedAtPinnedPrefix, "recorded": recordedEdgesAtPinnedPrefix} {
-				q := prefix + inPlaceholders(2) + recordedAtPinnedSuffix
+			for name, prefix := range map[string]string{"endpoints": edgeEndpointsRecordedAtPrefix, "recorded": recordedEdgesAtPrefix} {
+				q := prefix + inPlaceholders(2) + recordedAtSuffix
 				plan := strings.Join(explainOnConn(t, ctx, conn, q, "repo/pkg/f01.go", "repo/pkg/f02.go", generation), "\n")
-				if !strings.Contains(plan, "INDEX "+edgesByFileGenerationIndexName+" (file_path=? AND view_gen=?)") {
+				if !strings.Contains(plan, "INDEX "+edgesByFileIndexName+" (file_path=? AND view_gen=?)") {
 					t.Errorf("%s generation %d: not a (file, generation) seek:\n%s", name, generation, plan)
 				}
-				for _, bad := range []string{"SCAN edges", "edges_by_generation", "edges_by_file (", "edges_by_to"} {
+				for _, bad := range []string{"SCAN edges", "edges_by_generation", "edges_by_to"} {
 					if strings.Contains(plan, bad) {
 						t.Errorf("%s generation %d: plan uses %q:\n%s", name, generation, bad, plan)
 					}
@@ -204,76 +115,14 @@ func TestFileGenerationReadPlansLockedAcrossStatisticsRegimes(t *testing.T) {
 	})
 }
 
-// A current-schema store opens and serves identical by-file rows with and without
-// edges_by_file_generation, and the index never moves the schema version: an
-// older binary can open the same file (the index is just one more index to
-// it), so a binary rollback stays possible.
-func TestFileGenerationIndexIsVersionNeutral(t *testing.T) {
-	t.Setenv("GORTEX_SQLITE_LAZY_INDEXES", "off") // this case controls the index itself
-	path := filepath.Join(t.TempDir(), "neutral.sqlite")
-	s, err := Open(path)
-	if err != nil {
-		t.Fatalf("open: %v", err)
-	}
-	generations := writeFileHistoryFixture(t, s)
-	if err := s.Close(); err != nil {
-		t.Fatalf("close: %v", err)
-	}
-	paths := []string{"repo/pkg/f01.go", "repo/pkg/f07.go"}
-	read := func(withIndex bool) (map[int64][]string, map[int64][]string) {
-		t.Helper()
-		s, err := Open(path)
-		if err != nil {
-			t.Fatalf("reopen (index=%v): %v", withIndex, err)
-		}
-		defer func() { _ = s.Close() }()
-		if v, err := readUserVersion(s.writerDB); err != nil || v != currentSchemaVersion {
-			t.Fatalf("user_version=%d (err %v), want %d", v, err, currentSchemaVersion)
-		}
-		if got := s.fileGenerationIndexPresent(); got != withIndex {
-			t.Fatalf("index present=%v, want %v", got, withIndex)
-		}
-		endpoints, edges := map[int64][]string{}, map[int64][]string{}
-		for _, g := range generations {
-			h := s.AtGeneration(g)
-			endpoints[g] = renderEndpointRows(h.EdgeEndpointsRecordedAt(paths))
-			edges[g] = renderEdgeRows(h.RecordedEdgesAt(paths))
-			if len(edges[g]) != 16 {
-				t.Fatalf("generation %d: %d rows, want 16", g, len(edges[g]))
-			}
-		}
-		return endpoints, edges
-	}
-	endpointsWithout, edgesWithout := read(false)
-
-	s, err = Open(path)
-	if err != nil {
-		t.Fatalf("reopen: %v", err)
-	}
-	s.writeMu.Lock()
-	_, err = s.writerDB.Exec(edgesByFileGenerationIndexDDL)
-	s.writeMu.Unlock()
-	if err != nil {
-		t.Fatalf("create index: %v", err)
-	}
-	if err := s.Close(); err != nil {
-		t.Fatalf("close: %v", err)
-	}
-	endpointsWith, edgesWith := read(true)
-	if !reflect.DeepEqual(endpointsWith, endpointsWithout) || !reflect.DeepEqual(edgesWith, edgesWithout) {
-		t.Fatal("the store serves different rows with the index than without it")
-	}
-}
-
-// The builder builds edges_by_kind_generation beside edges_by_file_generation,
-// and a cold bulk window drops it and clears its cached presence (so no reader
+// The builder builds edges_by_kind_generation, and a cold bulk window drops it and clears its cached presence (so no reader
 // names it inside the window) until the builder restores it.
 func TestLazyKindGenerationIndexIsBuiltAndDroppedByABulkWindow(t *testing.T) {
 	t.Setenv("GORTEX_SQLITE_LAZY_INDEXES", "off") // this case runs the builder pass itself
 	s, _ := openTempStore(t)
 	inSchema := func() bool {
 		var present bool
-		if err := s.db.QueryRow(edgesByFileGenerationIndexPresenceSQL, edgesByKindGenerationIndexName).Scan(&present); err != nil { // the window holds the writer
+		if err := s.db.QueryRow(lazyIndexPresenceSQL, edgesByKindGenerationIndexName).Scan(&present); err != nil { // the window holds the writer
 			t.Fatalf("probe: %v", err)
 		}
 		return present
@@ -282,8 +131,8 @@ func TestLazyKindGenerationIndexIsBuiltAndDroppedByABulkWindow(t *testing.T) {
 		t.Fatal("Open built edges_by_kind_generation")
 	}
 	s.buildMissingLazyIndexes(&lazyIndexHold{}, time.Now(), time.Second)
-	if !s.kindGenerationIndexPresent() || !s.fileGenerationIndexPresent() {
-		t.Fatal("the builder pass did not build both lazy indexes")
+	if !s.kindGenerationIndexPresent() {
+		t.Fatal("the builder pass did not build the index")
 	}
 
 	s.BeginBulkLoad()
@@ -308,8 +157,7 @@ func TestLazyKindGenerationIndexIsBuiltAndDroppedByABulkWindow(t *testing.T) {
 // The edges_by_kind_generation build waits while its owner holds it and while
 // the -wal file is over the reclaim threshold, logs the hold when it starts and
 // then at most once per lazyIndexHoldLogEvery, runs once the hold ends, and
-// runs anyway once a hold has lasted lazyIndexMaxHold. edges_by_file_generation
-// is never held.
+// runs anyway once a hold has lasted lazyIndexMaxHold.
 func TestKindGenerationIndexBuildHold(t *testing.T) {
 	t.Setenv("GORTEX_SQLITE_LAZY_INDEXES", "off") // this case runs the builder passes itself
 	t.Setenv("GORTEX_SQLITE_WAL_RECLAIM_MB", "0") // and sets the reclaim threshold itself
@@ -342,13 +190,6 @@ func TestKindGenerationIndexBuildHold(t *testing.T) {
 		t.Cleanup(func() { owner.Store(false) })
 		logs.reset()
 		drop()
-		s.writeMu.Lock()
-		s.forgetFileGenerationIndex()
-		_, err := s.writerDB.Exec(`DROP INDEX IF EXISTS ` + edgesByFileGenerationIndexName)
-		s.writeMu.Unlock()
-		if err != nil {
-			t.Fatalf("drop: %v", err)
-		}
 		owner.Store(true)
 		var hold lazyIndexHold
 		start := time.Now()
@@ -357,9 +198,6 @@ func TestKindGenerationIndexBuildHold(t *testing.T) {
 			if s.kindGenerationIndexPresent() {
 				t.Fatalf("built %s into the hold", at)
 			}
-		}
-		if !s.fileGenerationIndexPresent() {
-			t.Fatal("the hold kept edges_by_file_generation back too")
 		}
 		if n := holdLines(); n != 1 || !strings.Contains(logs.text(), "reason=owner_hold") {
 			t.Fatalf("hold lines=%d, want 1 with reason=owner_hold:\n%s", n, logs.text())

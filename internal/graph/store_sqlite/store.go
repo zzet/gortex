@@ -22,6 +22,7 @@
 package store_sqlite
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
 	"errors"
@@ -29,6 +30,7 @@ import (
 	"iter"
 	"log"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -212,10 +214,8 @@ type storeCore struct {
 	// map[string]int. See PublishedRepoLanguageCounts.
 	publishedLanguageCounts sync.Map
 
-	// fileGenerationIndex and kindGenerationIndex cache the presence of
-	// edges_by_file_generation and edges_by_kind_generation
-	// (lazy_graph_indexes.go); lazyIndex is their builder's telemetry.
-	fileGenerationIndex atomic.Int32
+	// kindGenerationIndex caches the presence of edges_by_kind_generation
+	// (lazy_graph_indexes.go); lazyIndex is its builder's telemetry.
 	kindGenerationIndex atomic.Int32
 	// lazyIndexBuildHold is the owner's hold on the edges_by_kind_generation
 	// build (SetLazyIndexBuildHold); nil when none is installed.
@@ -1115,7 +1115,11 @@ func openStore(path string, current int, migrations []schemaMigration, o openOpt
 		_ = db.Close()
 		return nil, fmt.Errorf("sqlite core index: %w", err)
 	}
-	if err := pinGenerationKeyStats(db); err != nil {
+	if _, err := db.Exec(`ANALYZE sqlite_schema`); err != nil { // creates sqlite_stat1
+		_ = db.Close()
+		return nil, fmt.Errorf("sqlite statistics table: %w", err)
+	}
+	if err := pinGenerationKeyStats(context.Background(), db); err != nil {
 		_ = db.Close()
 		return nil, fmt.Errorf("sqlite generation key statistics: %w", err)
 	}
@@ -2391,13 +2395,12 @@ func (s *Store) prepare() error {
 	// (from, to, kind) and differing only by source line used to make the
 	// choice depend on undefined row order.
 	//
-	// Both clauses are free: they lead with the column the chosen index
-	// already sorts on (edges_by_from_line for from_id, edges_by_to for
-	// to_id) and break ties on the rowid every index carries as its trailing
-	// key, so the planner satisfies them from the index walk with no temp
-	// b-tree.
+	// Both clauses are free: the index walk already yields them, so the
+	// planner needs no temp b-tree. edges_by_from_line_kind orders one line's
+	// rows by kind; GetOutEdges puts them in id order, which is much cheaper
+	// than a sorter carrying whole rows.
 	prep(&s.stmtOutEdges,
-		`SELECT `+edgeCols+` FROM edges WHERE from_id = ? AND view_gen = ? ORDER BY line, id`)
+		`SELECT id, `+edgeCols+` FROM edges WHERE from_id = ? AND view_gen = ? ORDER BY line`)
 	prep(&s.stmtInEdges,
 		`SELECT `+edgeCols+` FROM edges WHERE to_id = ? AND view_gen = ? ORDER BY kind, id`)
 	prep(&s.stmtSmallOutEdges, edgeLookupBatchSQL("from_id", smallEdgeLookupSize))
@@ -3475,7 +3478,40 @@ func (s *Store) scanNodeQuery(query string, args ...any) []*graph.Node {
 }
 
 func (s *Store) GetOutEdges(nodeID string) []*graph.Edge {
-	return s.queryEdges(s.stmtOutEdges, nodeID, s.viewGen)
+	rows, err := s.stmtOutEdges.Query(nodeID, s.viewGen)
+	if err != nil {
+		panicOnFatal(err)
+		return nil
+	}
+	defer rows.Close()
+	type outEdge struct {
+		id   int64
+		edge *graph.Edge
+	}
+	var found []outEdge
+	scanner := analysisEdgePageScanner{rows: rows}
+	for rows.Next() {
+		edge, err := s.scanEdgeCursor(&scanner)
+		if err != nil {
+			panicOnFatal(err)
+			break
+		}
+		if edge != nil {
+			found = append(found, outEdge{scanner.id, edge})
+		}
+	}
+	panicOnFatal(rows.Err())
+	if len(found) == 0 {
+		return nil
+	}
+	slices.SortFunc(found, func(a, b outEdge) int {
+		return cmp.Or(cmp.Compare(a.edge.Line, b.edge.Line), cmp.Compare(a.id, b.id))
+	})
+	out := make([]*graph.Edge, len(found))
+	for i := range found {
+		out[i] = found[i].edge
+	}
+	return out
 }
 
 // EdgeExists reports whether an edge with exactly this identity is present --
@@ -3942,7 +3978,7 @@ func (s *Store) repoEdgeCountsStmt(ctx context.Context) *sql.Stmt {
 		err := s.db.QueryRowContext(ctx, `SELECT edges > 0
 			AND edges >= (SELECT SUM(nodes) FROM `+rowCountsTable+`)
 			AND EXISTS(SELECT 1 FROM sqlite_schema WHERE type = 'index' AND tbl_name = 'edges'
-				AND name IN ('edges_by_from', 'edges_by_from_line', 'edges_by_from_line_kind'))
+				AND name IN ('edges_by_from', 'edges_by_from_line_kind'))
 			FROM `+rowCountsTable+` WHERE view_gen = ?`, s.viewGen).Scan(&dense)
 		if isNoSuchTableErr(err) {
 			s.rowCountersReady.Store(false)

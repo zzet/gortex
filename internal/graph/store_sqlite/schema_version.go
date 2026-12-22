@@ -299,7 +299,6 @@ WHERE name <> '' AND length(name) <> length(name || '') LIMIT 1
 var generationFirstEdgeCandidateIndexNames = [...]string{
 	"edges_by_from",
 	"edges_by_to",
-	"edges_by_from_line",
 	"edges_by_from_line_kind",
 }
 
@@ -352,7 +351,6 @@ func edgeCandidateIndexMatchesGenerationFirst(tx *sql.Tx, name string) (bool, er
 	want := map[string][]string{
 		"edges_by_from":           {"view_gen", "from_id", "kind"},
 		"edges_by_to":             {"view_gen", "to_id", "kind"},
-		"edges_by_from_line":      {"view_gen", "from_id", "line"},
 		"edges_by_from_line_kind": {"view_gen", "from_id", "line", "kind"},
 	}
 	columns, ok := want[name]
@@ -633,14 +631,10 @@ func addGenerationEnumerationIndexes(tx *sql.Tx) error {
 }
 
 // keyGraphCoreByViewGeneration re-keys the two core payload tables on the view
-// generation their rows belong to: nodes on an (id, view_gen) primary key, edges
-// on a UNIQUE(from_id, to_id, kind, file_path, line, view_gen) dedup key. The
-// sidecars gained a generation key in v15; these are the last two payload tables
-// where a second generation's row would otherwise collide with the base corpus's
-// instead of sitting beside it. Unlike the sidecars, whose reads were retargeted
-// in the same change, view_gen goes at the END of both keys so that every
-// generation-blind read in the package keeps the identical plan it had on the
-// id-only key (see nodesTableBody).
+// generation their rows belong to. The sidecars gained a generation key in v15;
+// these are the last two payload tables where a second generation's row would
+// otherwise collide with the base corpus's instead of sitting beside it. The
+// rebuild creates the current table bodies, whose keys lead with view_gen.
 //
 // Neither a primary key nor a table constraint can be altered in place, so both
 // tables are rebuilt. Every existing row is copied at generation 0 — the single
@@ -693,6 +687,15 @@ WHERE il.origin = 'u' AND ii.seqno = 0 AND ii.name = ?)`, viewGenColumnName).Sca
 	if !edgesLead {
 		if err := rebuildEdgesTable(tx, viewGenColumnName, "id"); err != nil {
 			return fmt.Errorf("edges: %w", err)
+		}
+	}
+	// Neither of the first two is read any more: edges_by_from_line is a prefix
+	// of edges_by_from_line_kind, and edges_by_file now carries the generation.
+	// The rest changed key, or may be a former shape under the same name.
+	for _, name := range []string{"edges_by_from_line", "edges_by_file_generation",
+		edgesByFileIndexName, "nodes_by_name", "nodes_by_repo_kind", "nodes_by_repo_language_name"} {
+		if _, err := tx.Exec(`DROP INDEX IF EXISTS ` + name); err != nil {
+			return fmt.Errorf("drop %s: %w", name, err)
 		}
 	}
 	return createGraphCoreIndexes(tx)

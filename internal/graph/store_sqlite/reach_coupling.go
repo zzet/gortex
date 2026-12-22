@@ -32,7 +32,7 @@ WHERE e.view_gen = ?
 const repoCouplingPairsForFilesSQL = `
 WITH frontier(id) AS (
   SELECT e.id FROM edges e
-  WHERE e.file_path IN (SELECT CAST(value AS TEXT) FROM json_each(?))
+  WHERE e.file_path IN (SELECT CAST(value AS TEXT) FROM json_each(?)) AND e.view_gen = ?
   UNION
   SELECT e.id FROM nodes n JOIN edges e ON e.from_id = n.id AND e.view_gen = n.view_gen
   WHERE n.file_path IN (SELECT CAST(value AS TEXT) FROM json_each(?))
@@ -70,7 +70,7 @@ func (s *Store) RepoCouplingPairsForFiles(ctx context.Context, files []string) (
 	if !ok {
 		return nil, nil
 	}
-	return s.repoCouplingPairs(ctx, repoCouplingPairsForFilesSQL, scope, scope, scope, s.viewGen, s.viewGen, s.viewGen)
+	return s.repoCouplingPairs(ctx, repoCouplingPairsForFilesSQL, scope, s.viewGen, scope, scope, s.viewGen, s.viewGen, s.viewGen)
 }
 
 func (s *Store) repoCouplingPairs(ctx context.Context, query string, args ...any) ([][2]string, error) {

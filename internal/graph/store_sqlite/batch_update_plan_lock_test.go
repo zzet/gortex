@@ -63,7 +63,6 @@ func TestBatchUpdatePlansLockedAcrossStatisticsRegimes(t *testing.T) {
 		}},
 		{"real_store_partial_stats", func(t *testing.T, ctx context.Context, conn *sql.Conn) {
 			writeBatchUpdatePlanLockStats(t, ctx, conn, [][3]string{
-				{"edges", "edges_by_from_line", "946296 1001 13 2"},
 				{"edges", "edges_by_from_line_kind", "946296 1001 13 2 2"},
 				{"edges", "edges_by_generation", "946296 1001 1"},
 				{"edges", "edges_by_kind", "946296 501"},
@@ -142,7 +141,6 @@ func seedBatchUpdatePlanLockStore(t *testing.T, s *Store) batchUpdatePlanLockFix
 var batchUpdateTinyStaleStats = [][3]string{
 	{"edges", "edges_by_generation", "1 1 1"},
 	{"edges", "edges_by_to", "1 1 1 1"},
-	{"edges", "edges_by_from_line", "1 1 1 1"},
 	{"edges", "edges_by_from_line_kind", "1 1 1 1 1"},
 	{"edges", "sqlite_autoindex_edges_1", "1 1 1 1 1 1 1"},
 	{"nodes", "nodes_by_generation", "1 1 1"},
@@ -155,7 +153,6 @@ var batchUpdateTinyStaleStats = [][3]string{
 // per generation although a generation held about 1.3M edges.
 var batchUpdateLiveAnalysisLimitStats = [][3]string{
 	{"edges", "edges_by_generation", "9235547 1001 1"},
-	{"edges", "edges_by_from_line", "9235547 1001 20 3"},
 	{"edges", "edges_by_from_line_kind", "9235547 1001 20 3 3"},
 	{"edges", "edges_by_kind", "27480329 667"},
 	{"nodes", "nodes_by_generation", "4458299 1001 1"},

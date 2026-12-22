@@ -311,7 +311,7 @@ WHERE clone_shingles.repo_prefix IS NOT excluded.repo_prefix
 	return nil
 }
 
-// The nodes.clone_sig mirror updates name the (id, view_gen) primary key: left
+// The nodes.clone_sig mirror updates name the (view_gen, id) primary key: left
 // to the planner, empty or stale sqlite_stat1 routed them through
 // nodes_by_repo (repo_prefix=?) or nodes_by_generation (view_gen=?), touching
 // every node of the repository or generation per chunk instead of one seek per

@@ -991,15 +991,15 @@ var schemaSQL = graphSchemaSQL + sidecarSchemaSQL + generationMaskSchemaSQL +
 //
 // Schema choices
 //
-//   - (id, view_gen) is the nodes primary key; the upsert conflict target
+//   - (view_gen, id) is the nodes primary key; the upsert conflict target
 //     names both columns, giving idempotent re-adds with last-write-wins on
-//     every other column, matching the in-memory store's behaviour. Every row
-//     a plain index writes sits at generation 0, so one graph behaves exactly
-//     as it did when id alone was the key — down to the query plans, because
-//     id is still the key's leading column.
+//     every other column, matching the in-memory store's behaviour. The
+//     generation leads this key and every key below that a save writes: the
+//     rows of one save are then neighbours on a few pages, where a trailing
+//     generation spread them one per page over the whole table.
 //
 //   - edges has a synthetic INTEGER PRIMARY KEY plus a UNIQUE
-//     constraint over (from_id, to_id, kind, file_path, line, view_gen) --
+//     constraint over (view_gen, from_id, to_id, kind, file_path, line) --
 //     the logical edge key the in-memory store uses for dedup, taken per
 //     generation. INSERT OR IGNORE on that constraint matches the in-memory
 //     "second AddEdge for the same key is a no-op" semantics.

@@ -517,7 +517,7 @@ func (s *Store) CrossRepoCandidatesForMutation(baseKinds []graph.EdgeKind, edgeS
 // both endpoint joins pair with the edge's generation and the edge itself is
 // bound, so a candidate id the frontier CTE produced for another generation
 // cannot survive here. CROSS JOIN keeps the edges as the outer loop and the
-// endpoints pin the (id, view_gen) primary key: with repaired statistics the
+// endpoints pin the (view_gen, id) primary key: with repaired statistics the
 // planner otherwise read an endpoint through nodes_by_generation on view_gen
 // alone.
 const crossRepoCandidatesProjection = `SELECT e.from_id, e.to_id, e.kind, e.file_path, e.line,
@@ -584,11 +584,15 @@ func (s *Store) crossRepoCandidatesQuery(baseKinds []graph.EdgeKind, repoPrefixe
 			if !ok {
 				return "", nil, false
 			}
-			candidateQueries = append(candidateQueries, `SELECT e.id
+			// The UNION wants ids in order. +e.id hides that edges_by_generation
+			// has them so, or the planner reads the whole generation to save
+			// sorting one file's edges.
+			candidateQueries = append(candidateQueries, `SELECT +e.id
   FROM edges e
   WHERE e.file_path IN (SELECT CAST(value AS TEXT) FROM json_each(?))
+    AND e.view_gen = ?
     AND e.kind IN (`+inPlaceholders(len(uniq))+`)`)
-			args = append(args, scopeJSON)
+			args = append(args, scopeJSON, s.viewGen)
 			args = appendKinds(args)
 		}
 		if len(incidentNodeFiles) > 0 {
@@ -705,8 +709,7 @@ func (s *Store) crossRepoRestCandidatesQuery(baseKinds []graph.EdgeKind, repo st
 	if len(uniq) == 0 || repo == "" {
 		return "", nil, false
 	}
-	// nodes_by_repo_kind is always live and carries (id, view_gen) as its
-	// key suffix; left to the planner, the ranges read nodes_by_generation on
+	// nodes_by_repo_kind is always live and ends in (view_gen, id); left to the planner, the ranges read nodes_by_generation on
 	// view_gen alone.
 	const rest = `(SELECT id, view_gen FROM nodes INDEXED BY nodes_by_repo_kind
       WHERE repo_prefix > '' AND repo_prefix < ? AND view_gen = ?

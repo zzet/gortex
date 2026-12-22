@@ -43,7 +43,7 @@ const lookupNodeColsLight = lookupNodeColsLightPrefix
 // Meta map (or retain docs/signatures) for every node.
 var lookupNodeSummaryCols = strings.SplitN(lookupNodeCols, ", signature", 2)[0]
 
-// nodesPrimaryKeyIndexName is the name SQLite gives the (id, view_gen) primary
+// nodesPrimaryKeyIndexName is the name SQLite gives the (view_gen, id) primary
 // key of the WITHOUT ROWID nodes table; pragma index_list reports it with
 // origin 'pk'. The key has no sqlite_schema row of its own: SQLite derives the
 // name from the table's declaration on every schema load, so it holds as well

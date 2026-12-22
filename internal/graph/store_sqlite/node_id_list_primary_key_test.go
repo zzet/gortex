@@ -281,7 +281,7 @@ func TestNodeIDListReadsPlanLock(t *testing.T) {
 }
 
 // The primary key the id-list reads pin is the one SQLite reports for the
-// nodes table, keyed (id, view_gen).
+// nodes table, keyed (view_gen, id).
 func TestNodesPrimaryKeyIndexNamePlanLock(t *testing.T) {
 	s := openPayloadStore(t)
 	var name string

@@ -18,46 +18,17 @@ var _ graph.EdgeEndpointReader = (*Store)(nil)
 // the full-row reader's statement with a narrower column list, so it reads
 // exactly the rows the full-row reader would on the same handle.
 
-// edgeEndpointsRecordedAtSQL reaches the rows through edges_by_file
-// (file_path, kind). The generation is a residual filter: the index carries no
-// generation, and the `+` keeps the planner from preferring the generation
-// index, which would scan the whole generation to find a handful of files.
+// edgeEndpointsRecordedAtPrefix seeks edges_by_file (file_path, view_gen,
+// kind), so a file's rows in other generations are never visited.
+// recordedAtSuffix closes this and the full-row form.
 const edgeEndpointsRecordedAtPrefix = `SELECT from_id, to_id, kind, file_path FROM edges WHERE file_path IN (`
-const edgeEndpointsRecordedAtSuffix = `) AND +view_gen = ?`
-
-// edgeEndpointsRecordedAtPinnedPrefix is the same read through
-// edges_by_file_generation (file_path, view_gen) once the lazy builder has
-// built it: a seek per (file, generation), so a file's rows in other
-// generations are never visited. recordedAtPinnedSuffix closes both pinned
-// forms.
-const edgeEndpointsRecordedAtPinnedPrefix = `SELECT from_id, to_id, kind, file_path FROM edges INDEXED BY ` + edgesByFileGenerationIndexName + ` WHERE file_path IN (`
-const recordedAtPinnedSuffix = `) AND view_gen = ?`
-
-// queryByFileGeneration runs a pinned by-file read when
-// edges_by_file_generation is present. It reports false (and the caller runs
-// the legacy edges_by_file form) when the index is absent or was dropped
-// between the presence probe and the statement.
-func (s *Store) queryByFileGeneration(q string, args []any) (*sql.Rows, bool) {
-	if !s.fileGenerationIndexPresent() {
-		return nil, false
-	}
-	rows, err := s.db.Query(q, args...)
-	if err != nil {
-		if isNoSuchIndexErr(err) {
-			s.forgetFileGenerationIndex()
-			return nil, false
-		}
-		panicOnFatal(err)
-		return nil, false
-	}
-	return rows, true
-}
+const recordedAtSuffix = `) AND view_gen = ?`
 
 // edgeEndpointsFromSQL seeks edges_by_from (view_gen, from_id, kind); with a
 // kind list the whole predicate is served by the index key.
 const edgeEndpointsFromPrefix = `SELECT from_id, to_id, kind, file_path FROM edges WHERE view_gen = ? AND from_id IN (`
 
-// nodeNamesByIDsPrefix probes the (id, view_gen) primary key.
+// nodeNamesByIDsPrefix probes the (view_gen, id) primary key.
 const nodeNamesByIDsPrefix = `SELECT id, name FROM ` + nodesByIDSource + ` WHERE id IN (`
 
 // structuralTargetInvalidSQL is graph.StructuralEdgeTargetInvalid spelled in
@@ -92,11 +63,7 @@ func (s *Store) EdgeEndpointsRecordedAt(paths []string) []graph.EdgeEndpointRow 
 		end := minInt(i+lookupChunkSize, len(uniq))
 		chunk := uniq[i:end]
 		args := append(toAnyArgs(chunk), s.viewGen)
-		if rows, ok := s.queryByFileGeneration(edgeEndpointsRecordedAtPinnedPrefix+inPlaceholders(len(chunk))+recordedAtPinnedSuffix, args); ok {
-			out = s.appendEdgeEndpointRows(out, rows)
-			continue
-		}
-		q := edgeEndpointsRecordedAtPrefix + inPlaceholders(len(chunk)) + edgeEndpointsRecordedAtSuffix
+		q := edgeEndpointsRecordedAtPrefix + inPlaceholders(len(chunk)) + recordedAtSuffix
 		out = s.appendEdgeEndpoints(out, q, args...)
 	}
 	return out

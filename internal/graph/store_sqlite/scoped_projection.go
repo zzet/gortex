@@ -112,7 +112,7 @@ var fileLocationCensusCap = 1 << 16
 
 // fileLocationProjectionSQL reads file locations from the covering partial
 // index alone. The kind is a literal so the planner can prove the index's
-// predicate. The index key plus the WITHOUT ROWID primary key (id, view_gen)
+// predicate. The index key plus the WITHOUT ROWID primary key (view_gen, id)
 // supply every selected column and the generation, so no wide nodes row (and
 // none of its overflow pages) is read. Without the index the statement fails
 // to prepare and the caller falls back.

@@ -531,8 +531,11 @@ func purgeRepoEdgesTxContext(ctx context.Context, tx *sql.Tx, ids []string) erro
 		if err != nil && !errors.Is(err, sql.ErrNoRows) {
 			return err
 		}
+		// The unary plus keeps the range on the primary key: the endpoint keys
+		// lead with view_gen, and a skip-scan of them would probe every purged
+		// id in every generation again for each chunk.
 		res, err := tx.ExecContext(ctx, `DELETE FROM edges WHERE id > ? AND id <= ? AND
-			(from_id IN (SELECT id FROM purge_node_ids) OR to_id IN (SELECT id FROM purge_node_ids))`, lower, upper)
+			(+from_id IN (SELECT id FROM purge_node_ids) OR +to_id IN (SELECT id FROM purge_node_ids))`, lower, upper)
 		noteTableRows("edges", res, err)
 		if err != nil {
 			return err

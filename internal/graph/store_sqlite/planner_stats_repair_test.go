@@ -120,8 +120,6 @@ func statRowCount(t *testing.T, stat string) int {
 func indexDDLByName(t *testing.T, name string) string {
 	t.Helper()
 	switch name { // the lazy indexes (lazy_graph_indexes.go)
-	case edgesByFileGenerationIndexName:
-		return edgesByFileGenerationIndexDDL
 	case edgesByKindGenerationIndexName:
 		return edgesByKindGenerationIndexDDL
 	}

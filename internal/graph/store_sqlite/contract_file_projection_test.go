@@ -48,37 +48,23 @@ func TestContractFileProjectionSQLiteFullRowsAndCheckedFailures(t *testing.T) {
 	require.Equal(t, graph.ContractFileProjection{}, p)
 }
 
-func TestContractFileProjectionSQLiteRecordingIndexPlans(t *testing.T) {
+func TestContractFileProjectionSQLiteRecordingIndexPlan(t *testing.T) {
 	s := newTestProjectionStore(t)
-	for _, composite := range []bool{false, true} {
-		if composite {
-			_, err := s.writerDB.Exec(edgesByFileGenerationIndexDDL)
-			require.NoError(t, err)
-		}
-		index := "edges_by_file"
-		if composite {
-			index = edgesByFileGenerationIndexName
-		}
-		rows, err := s.db.Query(`EXPLAIN QUERY PLAN SELECT e.from_id FROM edges AS e INDEXED BY `+index+` WHERE e.file_path IN (?) AND e.view_gen=? AND e.kind IN `+contractOwnerKindsSQL, "/repo/a.go", 0)
-		require.NoError(t, err)
-		var plan strings.Builder
-		for rows.Next() {
-			var id, parent, unused int
-			var detail string
-			require.NoError(t, rows.Scan(&id, &parent, &unused, &detail))
-			plan.WriteString(detail)
-		}
-		require.NoError(t, rows.Err())
-		require.NoError(t, rows.Close())
-		require.Contains(t, plan.String(), index)
-		if composite {
-			require.Contains(t, plan.String(), "file_path=? AND view_gen=?")
-		}
-		// The actual read supports both catalog states without constructing an index.
-		p, err := s.LoadContractFileProjectionContext(context.Background(), "repo", []string{"/repo/a.go"})
-		require.NoError(t, err)
-		require.Empty(t, p.OwnerRows)
+	rows, err := s.db.Query(`EXPLAIN QUERY PLAN SELECT e.from_id FROM edges AS e INDEXED BY edges_by_file WHERE e.file_path IN (?) AND e.view_gen=? AND e.kind IN `+contractOwnerKindsSQL, "/repo/a.go", 0)
+	require.NoError(t, err)
+	var plan strings.Builder
+	for rows.Next() {
+		var id, parent, unused int
+		var detail string
+		require.NoError(t, rows.Scan(&id, &parent, &unused, &detail))
+		plan.WriteString(detail)
 	}
+	require.NoError(t, rows.Err())
+	require.NoError(t, rows.Close())
+	require.Contains(t, plan.String(), "edges_by_file (file_path=? AND view_gen=?")
+	p, err := s.LoadContractFileProjectionContext(context.Background(), "repo", []string{"/repo/a.go"})
+	require.NoError(t, err)
+	require.Empty(t, p.OwnerRows)
 }
 
 func TestContractFileProjectionSQLiteRowBoundNeverReturnsPartial(t *testing.T) {
