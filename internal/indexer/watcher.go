@@ -4280,12 +4280,22 @@ func (w *Watcher) patchGraphPointAttempt(
 	if !current {
 		return errMutationSuperseded
 	}
+	cold := false
 	if !receiptChecked {
 		// The startup replay patches its files one after another, so a read
 		// for one of them would delay all the others.
-		w.readPointInputs(path)
+		cold = w.readPointInputs(path)
 	}
 	landing := &catchupLanding{watcher: w, path: path, generation: generation, publication: publication}
+	if cold && !retry {
+		landing.callers = make(chan struct{})
+	}
+	callersRead := landing.callers == nil
+	defer func() {
+		if !callersRead {
+			close(landing.callers)
+		}
+	}()
 	var err error
 	for {
 		err = w.patchGraphPointHold(landing, kind, receiptChecked, retry, tool, fanout)
@@ -4299,6 +4309,11 @@ func (w *Watcher) patchGraphPointAttempt(
 			continue
 		}
 		w.armCatchupDrain()
+		if !callersRead {
+			callersRead = true
+			w.readCallerImports(landing)
+		}
+		landing.idx.catchup.awaitCallerReads(w.done)
 		if !w.generationCurrent(path, generation) {
 			var finished bool
 			if err, finished = w.leaveLanding(landing, fanout); !finished {

@@ -46,11 +46,10 @@ func drainInput[T any](ctx context.Context, rows iter.Seq[T]) error {
 const fileInputChunk = 32
 
 // ReadFileInputs reads the stored rows that a save of one file reads while it
-// holds the repository lane: the file's own rows, the rows that enter it, and
-// the imports of the files that call it. They take milliseconds while the
-// store's pages are in memory, and seconds when they are not and the file has
-// hundreds of callers. The save reads all of it again under the lane; nothing
-// is kept here.
+// holds the repository lane: the file's own rows and the rows that enter it.
+// They take milliseconds while the store's pages are in memory, and seconds
+// when they are not and the file has hundreds of callers. The save reads all of
+// it again under the lane; nothing is kept here.
 //
 // It takes no resolver lock and may run beside a pass. It stops asking for
 // callers after graph.MaxIncomingSourceCandidateRows incoming rows, where the
@@ -63,7 +62,7 @@ func (r *Resolver) ReadFileInputs(ctx context.Context, path string) error {
 	if reader, ok := graph.RecordedEdgesOf(r.graph); ok && ctx.Err() == nil {
 		reader.RecordedEdgesAt([]string{path})
 	}
-	callers, targets := make(map[string]bool), make(map[string]bool)
+	targets := make(map[string]bool)
 	incoming := 0
 	for chunk := range slices.Chunk(ids, fileInputChunk) {
 		if ctx.Err() != nil {
@@ -81,7 +80,6 @@ func (r *Resolver) ReadFileInputs(ctx context.Context, path string) error {
 			room := max(graph.MaxIncomingSourceCandidateRows-incoming, 0)
 			incoming += len(edges)
 			for _, edge := range edges[:min(len(edges), room)] {
-				callers[edge.FilePath] = true
 				targets[edge.From] = true
 			}
 		}
@@ -89,17 +87,8 @@ func (r *Resolver) ReadFileInputs(ctx context.Context, path string) error {
 			r.graph.GetInEdgesByNodeIDs(chunk)
 		}
 	}
-	delete(callers, "")
 	// One read after another, on the caller's goroutine: that is where a storage
 	// panic is recovered.
-	if projector, ok := r.graph.(graph.ImportAdjacencyProjector); ok {
-		for files := range slices.Chunk(slices.Collect(maps.Keys(callers)), fileInputChunk) {
-			if ctx.Err() != nil {
-				return ctx.Err()
-			}
-			projector.ProjectImportAdjacency(files)
-		}
-	}
 	for ids := range slices.Chunk(slices.Collect(maps.Keys(targets)), fileInputChunk) {
 		if ctx.Err() != nil {
 			return ctx.Err()
@@ -107,4 +96,48 @@ func (r *Resolver) ReadFileInputs(ctx context.Context, path string) error {
 		r.graph.GetNodesByIDs(ids)
 	}
 	return nil
+}
+
+// ReadCallerImports reads the imports of the files that call one file, or that
+// hold a reference parked on a name it declares. A pass over the file reads
+// them to decide what each caller can see. Which files these are is known only
+// once the file's new body is stored. It returns how many it has read.
+//
+// As with ReadFileInputs, nothing is kept and no resolver lock is taken.
+func (r *Resolver) ReadCallerImports(ctx context.Context, path string) (int, error) {
+	projector, ok := r.graph.(graph.ImportAdjacencyProjector)
+	if !ok {
+		return 0, nil
+	}
+	nodes := r.graph.GetFileNodesByPaths([]string{path})[path]
+	keys := incomingStubKeys(slices.Values(nodes), nil)
+	for _, node := range nodes {
+		keys = append(keys, node.ID)
+	}
+	callers, incoming := make(map[string]bool), 0
+	for chunk := range slices.Chunk(keys, fileInputChunk) {
+		if ctx.Err() != nil {
+			return 0, ctx.Err()
+		}
+		for _, edges := range graph.InEdgeIdentitiesByNodeIDs(r.graph, chunk) {
+			room := max(graph.MaxIncomingSourceCandidateRows-incoming, 0)
+			incoming += len(edges)
+			for _, edge := range edges[:min(len(edges), room)] {
+				callers[edge.FilePath] = true
+			}
+		}
+		if incoming >= graph.MaxIncomingSourceCandidateRows {
+			break
+		}
+	}
+	delete(callers, "")
+	read := 0
+	for files := range slices.Chunk(slices.Sorted(maps.Keys(callers)), fileInputChunk) {
+		if ctx.Err() != nil {
+			return read, ctx.Err()
+		}
+		projector.ProjectImportAdjacency(files)
+		read += len(files)
+	}
+	return read, ctx.Err()
 }

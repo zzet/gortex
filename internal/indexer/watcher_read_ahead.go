@@ -2,6 +2,7 @@ package indexer
 
 import (
 	"context"
+	"errors"
 	"sync"
 	"time"
 
@@ -22,6 +23,9 @@ const (
 	// pointReadAheadReaders is how many files are read at once. It leaves
 	// store connections to queries; a save that comes on top does not wait.
 	pointReadAheadReaders = 4
+	// callerReadLimit bounds how long the relations of a landed body wait for
+	// the imports of its callers. Bodies that join it meanwhile do not extend it.
+	callerReadLimit = 3 * time.Second
 )
 
 // pointReadAhead remembers which files were saved lately and which are being
@@ -30,7 +34,10 @@ type pointReadAhead struct {
 	mu      sync.Mutex
 	saved   map[string]time.Time
 	reading map[string]chan struct{}
-	read    func(ctx context.Context, idx *Indexer, path string) error // replaced by tests
+	// Replaced by tests.
+	read        func(ctx context.Context, idx *Indexer, path string) error
+	readCallers func(ctx context.Context, idx *Indexer, path string) (int, error)
+	callerLimit time.Duration
 }
 
 // begin reports whether the caller is to read path, and must then call end.
@@ -91,14 +98,16 @@ func readStoredFileInputs(ctx context.Context, idx *Indexer, path string) error 
 // The edit is acknowledged before its attempt starts, so this delays only the
 // attempt, which would otherwise wait for the same reads under the lane. The
 // attempt holds its admission slot meanwhile, so reads never take the last one.
-func (w *Watcher) readPointInputs(path string) {
+//
+// It reports whether it read them, which means they may not have been in memory.
+func (w *Watcher) readPointInputs(path string) bool {
 	idx := w.currentMutationIndexer()
 	if idx == nil {
-		return
+		return false
 	}
 	read, other := w.readAhead.begin(path, min(pointReadAheadReaders, cap(w.mutationSlots())-1))
 	if !read && other == nil {
-		return
+		return false
 	}
 	ctx, stop := contextWithDoneChannel(context.Background(), w.done)
 	defer stop()
@@ -109,7 +118,7 @@ func (w *Watcher) readPointInputs(path string) {
 		case <-other:
 		case <-ctx.Done():
 		}
-		return
+		return false
 	}
 	started, complete := time.Now(), false
 	defer func() {
@@ -131,4 +140,51 @@ func (w *Watcher) readPointInputs(path string) {
 		w.logger.Debug("watcher: save inputs read ahead", zap.String("path", path),
 			zap.Duration("elapsed", time.Since(started)), zap.Error(err))
 	}
+	return true
+}
+
+func (a *pointReadAhead) callerReadLimit() time.Duration {
+	if a.callerLimit > 0 {
+		return a.callerLimit
+	}
+	return callerReadLimit
+}
+
+// readCallerImports reads the imports of the files that refer to landing's
+// file, between the hold that landed its body and the one that starts its
+// relations. Like readPointInputs it only brings rows into memory: the
+// relations are resolved from what the store holds by then, whatever was saved,
+// deleted or untracked during the read. At the limit they go ahead without it.
+func (w *Watcher) readCallerImports(landing *catchupLanding) {
+	ctx, stop := contextWithDoneChannel(context.Background(), w.done)
+	defer stop()
+	limit := w.readAhead.callerReadLimit()
+	ctx, cancel := context.WithTimeout(ctx, limit)
+	defer cancel()
+	started := time.Now()
+	defer func() {
+		close(landing.callers)
+		if recovered := recover(); recovered != nil && w.logger != nil {
+			w.logger.Error("watcher: reading the imports of a save's callers failed", zap.String("path", landing.path), zap.Any("panic", recovered), zap.Stack("stack"))
+		}
+	}()
+	read := w.readAhead.readCallers
+	if read == nil {
+		read = func(ctx context.Context, idx *Indexer, path string) (int, error) {
+			if idx.resolver == nil {
+				return 0, nil
+			}
+			return idx.resolver.ReadCallerImports(ctx, idx.prefixPath(idx.relKey(path)))
+		}
+	}
+	files, err := read(ctx, landing.idx, landing.path)
+	if w.logger == nil {
+		return
+	}
+	fields := []zap.Field{zap.String("path", landing.path), zap.Int("files", files), zap.Duration("elapsed", time.Since(started)), zap.Error(err)}
+	if errors.Is(err, context.DeadlineExceeded) {
+		w.logger.Info("watcher: caller imports not read in time", fields...)
+		return
+	}
+	w.logger.Debug("watcher: caller imports read", fields...)
 }

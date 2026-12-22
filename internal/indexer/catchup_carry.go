@@ -33,7 +33,8 @@ import (
 //     they were planned for.
 //
 // A pending catch-up older than catchupForceAfter also starts before the next
-// apply, so newer edits postpone it for a bounded time only.
+// apply, so newer edits postpone it for a bounded time only. The read of its
+// callers' imports (readCallerImports) postpones it too, with a limit of its own.
 //
 // While either exists, the files' tickets stay open and report their
 // relations as pending, impact lookups that may cross the repository report
@@ -98,6 +99,9 @@ type catchupLanding struct {
 	path        string
 	generation  uint64
 	publication *pointPublicationAttempt
+	// callers is set when the relations are to start only after the attempt
+	// has read the imports of the file's callers, and closed when it has.
+	callers chan struct{}
 	// guard compares the file's resolved edges with their pre-edit counts.
 	guard func()
 
@@ -126,6 +130,25 @@ type catchupWork struct {
 	// moved in an earlier hold.
 	parked       bool
 	goModChanged bool
+	// callerReads are the reads the resolver waits for, until callersUntil at
+	// most. Neither changes once the work is on the Indexer.
+	callerReads  []<-chan struct{}
+	callersUntil time.Time
+}
+
+// openCallerRead returns a read this work still waits for, or nil.
+func (work *catchupWork) openCallerRead() <-chan struct{} {
+	if work == nil || !time.Now().Before(work.callersUntil) {
+		return nil
+	}
+	for _, read := range work.callerReads {
+		select {
+		case <-read:
+		default:
+			return read
+		}
+	}
+	return nil
 }
 
 // catchupRun is one started catch-up and the stages it still owes.
@@ -195,6 +218,32 @@ func (c *catchupCarry) set(pending *catchupWork, active *catchupRun) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.pending, c.active = pending, active
+}
+
+// readingCallers reports whether parked work waits for its callers' imports.
+func (c *catchupCarry) readingCallers() bool {
+	work, _ := c.state()
+	return work.openCallerRead() != nil
+}
+
+// awaitCallerReads returns once the parked work waits for no such read.
+func (c *catchupCarry) awaitCallerReads(stop <-chan struct{}) {
+	for {
+		work, _ := c.state()
+		read := work.openCallerRead()
+		if read == nil {
+			return
+		}
+		timer := time.NewTimer(time.Until(work.callersUntil))
+		select {
+		case <-read:
+		case <-timer.C:
+		case <-stop:
+			timer.Stop()
+			return
+		}
+		timer.Stop()
+	}
 }
 
 func (c *catchupCarry) workLocked() *catchupWork {
@@ -274,7 +323,8 @@ func (idx *Indexer) applyAndRunCatchup(
 	hold := mode.hold
 	mode.hold = nil
 	prior, active := idx.catchup.state()
-	if active != nil || (hold != nil && prior != nil && time.Since(prior.since) >= hold.forceAfter) {
+	overdue := hold != nil && prior != nil && time.Since(prior.since) >= hold.forceAfter && prior.openCallerRead() == nil
+	if active != nil || overdue {
 		// A started or overdue catch-up goes first. Its errors belong to its
 		// own edits, and what it could not bind is queued for this pass.
 		topology.unknown = false
@@ -350,6 +400,10 @@ func (idx *Indexer) applyAndRunCatchup(
 	}
 	if hold != nil && hold.landing != nil {
 		work.bodies = map[string]uint64{hold.landing.path: hold.landing.generation}
+		if callers := hold.landing.callers; callers != nil {
+			work.callerReads = append(work.callerReads, callers)
+			work.callersUntil = time.Now().Add(hold.landing.watcher.readAhead.callerReadLimit())
+		}
 	}
 	work.absorb(prior)
 	idx.catchup.set(work, nil)
@@ -377,6 +431,10 @@ func (work *catchupWork) absorb(prior *catchupWork) {
 		work.since = prior.since
 	}
 	work.parked = true
+	work.callerReads = append(slices.Clone(prior.callerReads), work.callerReads...)
+	if !prior.callersUntil.IsZero() {
+		work.callersUntil = prior.callersUntil
+	}
 	work.landed = append(prior.landed, work.landed...)
 	work.onRelations = append(prior.onRelations, work.onRelations...)
 	for path, generation := range prior.bodies {
@@ -498,7 +556,7 @@ func (idx *Indexer) runCatchup(hold *catchupHold, force bool, topology *catchupT
 	}
 	if run == nil {
 		waiting := hold != nil && time.Since(work.since) < hold.forceAfter && work.superseded(hold.newer)
-		if !force && (waiting || hold.spent()) && park() {
+		if (work.openCallerRead() != nil || !force && (waiting || hold.spent())) && park() {
 			return true, nil
 		}
 		if ce := idx.logger.Check(zap.DebugLevel, "indexer: relation catch-up started"); ce != nil {

@@ -219,6 +219,9 @@ func (w *Watcher) drainCatchup(wake <-chan struct{}) {
 func (w *Watcher) nextCatchupDrain() (time.Duration, bool) {
 	idx := w.currentMutationIndexer()
 	if idx != nil {
+		if idx.catchup.readingCallers() && !w.mutationAdmissionStopped() {
+			return catchupDrainRecheck, true
+		}
 		if since, started, attended, carried := idx.carriedCatchup(w.newerGenerationQueued); carried && !w.mutationAdmissionStopped() {
 			due := time.Until(since.Add(w.newCatchupHold(nil).forceAfter))
 			switch {

@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 	"path/filepath"
-	"slices"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -46,23 +45,40 @@ func newFileInputStore(t *testing.T, callers int) *fileInputStore {
 	return &fileInputStore{Store: store}
 }
 
-func TestReadFileInputsReadsEveryCallersImports(t *testing.T) {
+func TestReadFileInputsIsBounded(t *testing.T) {
 	store := newFileInputStore(t, 100)
 	require.NoError(t, New(store).ReadFileInputs(t.Context(), "r/a.go"))
-	slices.Sort(store.imports)
-	require.Len(t, slices.Compact(store.imports), 100)
 	require.NotZero(t, store.incoming)
-}
+	require.Empty(t, store.imports, "imports are read once the body is stored")
 
-func TestReadFileInputsIsBounded(t *testing.T) {
-	store := newFileInputStore(t, graph.MaxIncomingSourceCandidateRows+500)
+	store = newFileInputStore(t, graph.MaxIncomingSourceCandidateRows+500)
 	require.NoError(t, New(store).ReadFileInputs(t.Context(), "r/a.go"))
-	require.LessOrEqual(t, len(store.imports), graph.MaxIncomingSourceCandidateRows)
 	require.Zero(t, store.incoming, "the rows past the bound were read in full")
 
 	stopped, stop := context.WithCancel(t.Context())
 	stop()
-	store.imports = nil
 	require.ErrorIs(t, New(store).ReadFileInputs(stopped, "r/a.go"), context.Canceled)
+}
+
+func TestReadCallerImportsReadsCallersAndParkedReferences(t *testing.T) {
+	store := newFileInputStore(t, 100)
+	store.AddBatch([]*graph.Node{{ID: "r/p.go::P", Kind: graph.KindFunction, Name: "P", FilePath: "r/p.go", RepoPrefix: "r"}},
+		[]*graph.Edge{{From: "r/p.go::P", To: "r::" + graph.UnresolvedMarker + "A", Kind: graph.EdgeCalls, FilePath: "r/p.go", Line: 1}})
+	read, err := New(store).ReadCallerImports(t.Context(), "r/a.go")
+	require.NoError(t, err)
+	require.Equal(t, 101, read)
+	require.Len(t, store.imports, 101)
+	require.Contains(t, store.imports, "r/p.go", "a file whose reference waits for the name was not read")
+
+	stopped, stop := context.WithCancel(t.Context())
+	stop()
+	store.imports = nil
+	_, err = New(store).ReadCallerImports(stopped, "r/a.go")
+	require.ErrorIs(t, err, context.Canceled)
 	require.Empty(t, store.imports)
+
+	store = newFileInputStore(t, graph.MaxIncomingSourceCandidateRows+500)
+	read, err = New(store).ReadCallerImports(t.Context(), "r/a.go")
+	require.NoError(t, err)
+	require.LessOrEqual(t, read, graph.MaxIncomingSourceCandidateRows)
 }
