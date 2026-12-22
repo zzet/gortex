@@ -11,6 +11,7 @@ import (
 
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
 	"github.com/zzet/gortex/internal/graphview"
+	"github.com/zzet/gortex/internal/indexer/source"
 	"github.com/zzet/gortex/internal/search/trigram"
 	"github.com/zzet/gortex/internal/viewmetrics"
 )
@@ -428,9 +429,12 @@ func (c *CheckoutCoordinator) textSearcherAttempt(ctx context.Context, retry boo
 			if comparedTrees {
 				// The new route lease stays live. The serving corpus retained
 				// the old claims and immutable tree OID even if it was retired.
+				// Submodules are expanded as the commit layers expand them: a
+				// pointer bump rewrites files whose corpus membership is unchanged,
+				// and only this delta names them.
 				oldSearcher, oldKey, oldEpoch := c.textIndex, c.textKey, state.epoch
 				c.textMu.Unlock()
-				delta, err = diffTreeChanges(ctx, c.root, oldTree, newTree)
+				delta, err = diffTreeChanges(ctx, c.root, oldTree, newTree, source.WithSubmodules(c.root))
 				c.textMu.Lock()
 				if ctx.Err() != nil {
 					return nil, ctx.Err()

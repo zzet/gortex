@@ -24,3 +24,10 @@ left a route can share up to 25% extra for 60 seconds. The count caps remain
 8 across checkouts and 32 ref-view generations per graph. If row counts are
 unavailable, only count and age limits apply; there is no source-size fallback.
 See [retention settings](configuration.md#views) for details.
+
+## One-time rebuild of worktree views
+
+Committed and worktree views now include the files of initialized submodules.
+Their stored layers are keyed on that, so on the first start after the upgrade
+every dedicated base, commit layer and working-tree layer is rebuilt once, also
+in repositories without submodules.

@@ -17,8 +17,8 @@ import (
 
 	"go.uber.org/zap"
 
-	"github.com/zzet/gortex/internal/gitcmd"
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
+	"github.com/zzet/gortex/internal/indexer/source"
 )
 
 // Primary-to-worktree propagation under the per-file delta model.
@@ -382,63 +382,38 @@ func declarationsAtPaths(ids []string, paths []string) []string {
 	return out
 }
 
+// errBaseDeltaUnresolved is a base advance whose changed paths cannot be
+// listed completely. Nothing is propagated over it: the caller rebuilds the
+// checkout's layers over the new base instead of carrying any over.
+var errBaseDeltaUnresolved = errors.New("indexer: the base advance changes a submodule that is not available locally")
+
 // baseTreeDelta lists the paths two committed trees differ by, with their blob
-// ids, from one `git diff-tree`. A rename decomposes into a delete and an add,
-// as the layers' masks speak about paths.
+// ids. A rename decomposes into a delete and an add, as the layers' masks speak
+// about paths. It reads the same submodule-expanding diff the commit layers are
+// built from (source.DiffTreesDetailed), so a submodule the base bumped is
+// compared file by file against the checkout like any other content.
+//
+// It refuses with errBaseDeltaUnresolved when the advance removes or replaces
+// a submodule no local repository can serve anymore: git cannot name the files
+// under it, so the list would silently omit their deletions.
 func baseTreeDelta(ctx context.Context, repoDir, fromTree, toTree string) (BaseDelta, error) {
 	delta := BaseDelta{FromTree: fromTree, ToTree: toTree}
 	if fromTree == "" || toTree == "" || fromTree == toTree {
 		return delta, nil
 	}
-	out, err := gitcmd.RunNoLazy(ctx, repoDir,
-		"diff-tree", "-r", "--no-renames", "--no-commit-id", "-z", fromTree, toTree)
+	diff, err := source.DiffTreesDetailed(ctx, repoDir, fromTree, toTree, source.WithSubmodules(repoDir))
 	if err != nil {
 		return delta, fmt.Errorf("indexer: diff-tree %s..%s in %s: %w", fromTree, toTree, repoDir, err)
 	}
-	paths, err := parseRawDiffTree(string(out))
-	if err != nil {
-		return delta, err
+	if len(diff.UnresolvedBase) > 0 {
+		return delta, fmt.Errorf("%w: %s", errBaseDeltaUnresolved, strings.Join(diff.UnresolvedBase, ", "))
 	}
-	delta.Paths = paths
+	for _, change := range diff.Changes {
+		delta.Paths = append(delta.Paths, BaseDeltaPath{Path: path.Clean(change.Path), OldBlob: change.OldOID, NewBlob: change.NewOID})
+	}
+	sort.Slice(delta.Paths, func(i, j int) bool { return delta.Paths[i].Path < delta.Paths[j].Path })
 	return delta, nil
 }
-
-// parseRawDiffTree parses `git diff-tree -r -z` raw output:
-// ":<old mode> <new mode> <old oid> <new oid> <status>\0<path>\0" per record.
-func parseRawDiffTree(out string) ([]BaseDeltaPath, error) {
-	fields := strings.Split(out, "\x00")
-	var paths []BaseDeltaPath
-	for i := 0; i < len(fields); i++ {
-		header := fields[i]
-		if header == "" {
-			continue
-		}
-		if !strings.HasPrefix(header, ":") {
-			return nil, fmt.Errorf("indexer: unexpected diff-tree record %q", header)
-		}
-		parts := strings.Fields(strings.TrimPrefix(header, ":"))
-		if len(parts) < 5 || i+1 >= len(fields) {
-			return nil, fmt.Errorf("indexer: truncated diff-tree record %q", header)
-		}
-		i++
-		change := BaseDeltaPath{Path: path.Clean(fields[i]), OldBlob: parts[2], NewBlob: parts[3]}
-		if zeroOID(change.OldBlob) {
-			change.OldBlob = ""
-		}
-		if zeroOID(change.NewBlob) {
-			change.NewBlob = ""
-		}
-		// A submodule (gitlink, mode 160000) is not content a layer indexes.
-		if parts[0] == "160000" || parts[1] == "160000" {
-			continue
-		}
-		paths = append(paths, change)
-	}
-	sort.Slice(paths, func(i, j int) bool { return paths[i].Path < paths[j].Path })
-	return paths, nil
-}
-
-func zeroOID(oid string) bool { return strings.Trim(oid, "0") == "" }
 
 // workingBlobID is the git blob id of a checkout's file at rel, in the object
 // format like names (a 40-hex id is SHA-1, a 64-hex one SHA-256). present is

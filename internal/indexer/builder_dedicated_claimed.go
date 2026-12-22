@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -277,7 +278,11 @@ func (b *SparseGenerationBuilder) buildClaimedDedicatedBase(ctx context.Context,
 	}
 	adopted := validated.Status != "allocated"
 	reparse := func(ctx context.Context) (source.ContentSource, buildPlan, BuildReport, error) {
-		target, err := source.NewGitTreeSource(ctx, request.RootPath, identity.TreeOID)
+		// Submodules are mounted so the committed base holds what a checkout of
+		// the same commit holds: every view composed on it stands on this
+		// root alone (graphview/dedicated_root.go) and never sees generation
+		// zero's copy of the submodules.
+		target, err := source.NewGitTreeSource(ctx, request.RootPath, identity.TreeOID, source.WithSubmodules(request.RootPath))
 		if err != nil {
 			return nil, buildPlan{}, BuildReport{}, fmt.Errorf("indexer: open claimed base snapshot: %w", err)
 		}
@@ -868,12 +873,40 @@ func (b *SparseGenerationBuilder) claimedBaseCopyPlan(
 	case headTree != treeOID:
 		return false, none, "generation zero covers a different tree"
 	}
-	outside, err := b.generationZeroPathsOutsideTree(ctx, rootPath, repoPrefix, treeOID)
+	// The committed tree's namespace includes its submodules (the re-parse
+	// route mounts them), so the copy is only equivalent when generation zero
+	// indexed each of them at the commit the tree pins. The superproject's
+	// status cannot prove that on its own: an uninitialized submodule is
+	// silent, and submodule.<name>.ignore can hide a modified one.
+	listing, err := source.ListTree(ctx, rootPath, treeOID, source.WithSubmodules(rootPath))
+	switch {
+	case err != nil:
+		return false, none, "the committed tree's inventory is unreadable"
+	case len(listing.Missing) > 0:
+		return false, none, "a submodule of the committed tree is not available locally"
+	}
+	for _, sub := range listing.Mounted {
+		subHead, subClean, subProved := claimedBaseWorkingTreeState(ctx, filepath.Join(rootPath, filepath.FromSlash(sub.Path)))
+		if !subProved || !subClean || subHead != sub.Commit {
+			return false, none, "a submodule is not checked out clean at the commit the tree pins"
+		}
+	}
+	outside, err := b.generationZeroPathsOutsideTree(repoPrefix, listing.Paths)
 	switch {
 	case err != nil:
 		return false, none, "generation zero inventory is unreadable"
 	case outside > 0:
 		return false, none, "generation zero carries payload outside the committed tree"
+	}
+	// Containment alone is satisfied by a generation zero that holds none of
+	// a submodule: one initialized after generation zero was indexed leaves
+	// HEAD, the status and every check above unchanged.
+	uncovered, err := b.submodulePathsGenerationZeroLacks(rootPath, repoPrefix, listing)
+	switch {
+	case err != nil:
+		return false, none, "generation zero's submodule coverage is unreadable"
+	case uncovered > 0:
+		return false, none, "generation zero lacks files of a submodule the committed tree mounts"
 	}
 	return true, state, "the working tree is clean at the reserved tree"
 }
@@ -926,20 +959,13 @@ const claimedBaseGitProbeTimeout = 5 * time.Second
 // path it ignores, and the working-copy index admits files by its own rules.
 // A single such file would make the copied base claim a path the committed
 // tree has no bytes for, so its presence sends the build back to the re-parse.
-// The check reads names only — no blob is opened on either side.
-func (b *SparseGenerationBuilder) generationZeroPathsOutsideTree(
-	ctx context.Context,
-	rootPath, repoPrefix, treeOID string,
-) (int, error) {
-	out, err := gitcmd.Output(ctx, rootPath, "ls-tree", "-r", "--name-only", "--full-tree", "-z", treeOID)
-	if err != nil {
-		return 0, err
-	}
-	tree := make(map[string]struct{})
-	for _, name := range strings.Split(out, "\x00") {
-		if name != "" {
-			tree[name] = struct{}{}
-		}
+// The check reads names only — no blob is opened on either side. treePaths is
+// the committed tree's file namespace with its submodules mounted
+// (source.ListTree), the same namespace the re-parse route would index.
+func (b *SparseGenerationBuilder) generationZeroPathsOutsideTree(repoPrefix string, treePaths []string) (int, error) {
+	tree := make(map[string]struct{}, len(treePaths))
+	for _, name := range treePaths {
+		tree[name] = struct{}{}
 	}
 	rows, err := b.Store.AtGeneration(generationZero).FileMetasForRepo(repoPrefix)
 	if err != nil {
@@ -957,6 +983,57 @@ func (b *SparseGenerationBuilder) generationZeroPathsOutsideTree(
 		}
 	}
 	return outside, nil
+}
+
+// submodulePathsGenerationZeroLacks counts the files of the committed tree's
+// mounted submodules that an index of the checkout admits and generation zero
+// has no record of. Only submodules need the positive check: the
+// superproject's own files are proved by its HEAD and clean status.
+//
+// Admission is asked of the walk's own gate (manifestAdmitter), so a file the
+// index leaves out on purpose is not missed. Anything else short of a definite
+// refusal counts as missing, which sends the build to the re-parse.
+func (b *SparseGenerationBuilder) submodulePathsGenerationZeroLacks(rootPath, repoPrefix string, listing source.TreeListing) (int, error) {
+	if len(listing.Mounted) == 0 {
+		return 0, nil
+	}
+	rows, err := b.Store.AtGeneration(generationZero).FileMetasForRepo(repoPrefix)
+	if err != nil {
+		return 0, err
+	}
+	held := make(map[string]struct{}, len(rows))
+	for _, row := range rows {
+		if rel, owned := builderRelPath(repoPrefix, row.FilePath); owned {
+			held[rel] = struct{}{}
+		}
+	}
+	checkout, err := source.NewFilesystemSource(rootPath)
+	if err != nil {
+		return 0, err
+	}
+	defer checkout.Close() //nolint:errcheck // the source is read-only
+	admit := b.manifestAdmitter(rootPath, checkout)
+	lacks := 0
+	for _, p := range listing.Paths {
+		if _, ok := held[p]; ok || !underAnyMount(p, listing.Mounted) {
+			continue
+		}
+		switch admit(p) {
+		case store_sqlite.InputManifestExcluded, store_sqlite.InputManifestUnknownLanguage, store_sqlite.InputManifestOversized:
+		default:
+			lacks++
+		}
+	}
+	return lacks, nil
+}
+
+func underAnyMount(p string, mounts []source.MountedSubtree) bool {
+	for _, m := range mounts {
+		if strings.HasPrefix(p, m.Path+"/") {
+			return true
+		}
+	}
+	return false
 }
 
 // prepareCopiedDedicatedBase is the copy route's payload production.

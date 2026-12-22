@@ -274,6 +274,9 @@ func (b *SparseGenerationBuilder) BuildDirtyLayer(
 		nextMeta, nextEntries := admittedManifest(before, admit, policy)
 		next = resolvedFromFull(nextMeta, nextEntries)
 		headHolds, err := dirtyChainHeadHolds(ctx, req.CheckoutRoot, before, req.parentManifest, next)
+		if errors.Is(err, errHeadInsideSubmodule) {
+			return 0, BuildReport{}, &DirtyChainFallbackError{Parent: req.parent, Reason: dirtyChainFallbackSymlinkOrSubmoduleChanged}
+		}
 		if err != nil {
 			return 0, BuildReport{}, err
 		}
@@ -329,6 +332,22 @@ func (b *SparseGenerationBuilder) BuildDirtyLayer(
 			demoted = append(demoted, change.Path)
 		}
 	}
+	// A submodule that is gone takes every file under it along, and git names
+	// only the gitlink. A delta over a parent never gets here with a newly
+	// gone one (admittedManifest makes it opaque, so the build goes direct),
+	// and one the parent already covers is masked by the parent.
+	gone := goneSubmodules(before)
+	if len(gone) > 0 && req.parent == 0 {
+		masked, err := goneSubmoduleFiles(ctx, req.Base, req.RepoPrefix, gone, changes, target)
+		if err != nil {
+			return 0, BuildReport{}, err
+		}
+		for _, p := range masked {
+			changes = append(changes, LayerPathChange{Path: p, Kind: LayerPathDeleted})
+		}
+		sort.Slice(changes, func(i, j int) bool { return changes[i].Path < changes[j].Path })
+		demoted = append(demoted, masked...)
+	}
 	clock.lap("prepare_disk_truth")
 	// A change set past the interactive bound is imported: this generation
 	// carries the first file of the change set over its parent and says so
@@ -338,7 +357,9 @@ func (b *SparseGenerationBuilder) BuildDirtyLayer(
 	// lost to a yield or a movement abort of a later one.
 	remaining := 0
 	continueImport := req.priorPartialFingerprint != "" && (req.parent > 0 || req.chainFallbackReason == dirtyChainFallbackDependencyManifestChanged)
-	importBatch := req.importLarge && (len(changes) > importInteractivePaths || continueImport)
+	// The files of a gone submodule are in the change set but not in the
+	// manifest an import tracks its progress by, so such a state is built whole.
+	importBatch := req.importLarge && len(gone) == 0 && (len(changes) > importInteractivePaths || continueImport)
 	if importBatch && req.parent == 0 {
 		// Git still reports staged paths whose working bytes match HEAD.
 		changes = slices.DeleteFunc(changes, func(change LayerPathChange) bool {
@@ -632,10 +653,64 @@ func dirtyChainHeadHolds(
 			return nil, fmt.Errorf("indexer: read HEAD membership for a working-tree delta: %w", err)
 		}
 		for _, p := range ask {
+			if !held[p] && underDirtySubmodule(p, snap) {
+				return nil, fmt.Errorf("%w: %s", errHeadInsideSubmodule, p)
+			}
 			known[p] = held[p]
 		}
 	}
 	return func(p string) bool { return known[p] }, nil
+}
+
+// errHeadInsideSubmodule means HEAD membership was asked of a path inside a
+// submodule. The superproject's tree holds only the gitlink, so its "no" is not
+// an answer: reading it as one would keep a submodule file hidden that was
+// deleted and put back while another of its files is still dirty.
+var errHeadInsideSubmodule = errors.New("indexer: HEAD membership of a submodule path is not in the superproject tree")
+
+// underDirtySubmodule reports whether p lies in a submodule the sample reports.
+func underDirtySubmodule(p string, snap gitstate.DirtySnapshot) bool {
+	for _, entry := range snap.Entries {
+		if entry.Submodule && strings.HasPrefix(p, path.Clean(entry.Path)+"/") {
+			return true
+		}
+	}
+	return false
+}
+
+// goneSubmodules lists the submodules of HEAD the sample reports as deleted
+// or as replaced by a file: `git rm` (staged, not committed yet), a directory
+// removed by hand, or the source side of a move.
+func goneSubmodules(snap gitstate.DirtySnapshot) []string {
+	var gone []string
+	present := make(map[string]bool)
+	for _, content := range snap.Contents {
+		present[content.Path] = content.State == gitstate.DirtyContentPresent
+	}
+	for _, entry := range snap.Entries {
+		if entry.Submodule && (entry.Kind == gitstate.DirtyDeleted || present[entry.Path]) {
+			gone = append(gone, path.Clean(entry.Path))
+		}
+	}
+	return gone
+}
+
+// goneSubmoduleFiles lists the files the layer below holds under the gone
+// submodules, that changes does not name and the checkout really lacks. The
+// submodule cannot be listed anymore, so its files come from the admitted
+// inventory of the layer below; the checkout confirms each one, so content that
+// stayed (`git rm --cached`) or took the submodule's place keeps its rows.
+func goneSubmoduleFiles(ctx context.Context, base graph.Reader, repoPrefix string, gone []string, changes []LayerPathChange, target source.ContentSource) ([]string, error) {
+	var files []string
+	for _, change := range appendUnresolvedBaseDeletions(slices.Clone(changes), base, repoPrefix, gone)[len(changes):] {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if _, err := target.Stat(change.Path); errors.Is(err, source.ErrNotInSource) {
+			files = append(files, change.Path)
+		}
+	}
+	return files, nil
 }
 
 // headHoldsFromKinds reads HEAD membership off git's status records for one
@@ -745,7 +820,8 @@ func (b *SparseGenerationBuilder) tearDirtySnapshot(ctx context.Context, root st
 // entry, so nothing has to read OldPath. Mode and symlink flips are content
 // changes to a path present on both sides — modified. Submodule entries are
 // skipped: a content source serves files and symlinks only, and a submodule
-// pointer is neither.
+// pointer is neither. The files of a submodule that is gone are added from the
+// layer below instead (goneSubmoduleFiles).
 //
 // The mapping reads git's vocabulary alone and can therefore call a path
 // present that the working tree no longer holds — dirtyLayerDiskTruth settles

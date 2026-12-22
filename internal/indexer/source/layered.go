@@ -44,6 +44,11 @@ func (s *LayeredSource) Identity() string {
 	return "layered:" + s.upper.Identity() + "|" + s.lower.Identity()
 }
 
+// MissingSubtrees reports the unavailable submodules of both layers.
+func (s *LayeredSource) MissingSubtrees() []MissingSubtree {
+	return append(MissingSubtreesOf(s.upper), MissingSubtreesOf(s.lower)...)
+}
+
 // Close closes both layers and joins their errors, so one failing close
 // does not hide the other layer's.
 func (s *LayeredSource) Close() error {

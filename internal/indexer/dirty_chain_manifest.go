@@ -116,6 +116,12 @@ func admittedManifest(
 ) (store_sqlite.InputManifestMeta, []store_sqlite.InputManifestEntry) {
 	entries := make([]store_sqlite.InputManifestEntry, 0, len(snap.Contents))
 	seen := make(map[string]struct{}, len(snap.Contents))
+	submodules := make(map[string]struct{})
+	for _, entry := range snap.Entries {
+		if entry.Submodule {
+			submodules[path.Clean(filepath.ToSlash(entry.Path))] = struct{}{}
+		}
+	}
 	for _, content := range snap.Contents {
 		if content.Path == "" {
 			continue
@@ -146,6 +152,12 @@ func admittedManifest(
 			if content.HeadEqual {
 				// Absent on disk and absent from HEAD: nothing differs.
 				entry.State = store_sqlite.InputManifestHeadEqual
+			}
+			if _, gitlink := submodules[clean]; gitlink {
+				// A removed submodule stands for every file under it, which
+				// one path's entry cannot describe. The mode makes the
+				// planner treat its removal, and its return, as opaque.
+				entry.Mode = manifestGitlinkMode
 			}
 		case gitstate.DirtyContentOpaque:
 			entry.State = store_sqlite.InputManifestOpaque

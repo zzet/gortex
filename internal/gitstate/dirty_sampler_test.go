@@ -100,7 +100,7 @@ func TestDirtySamplerAttachedDerivesHeadAndDirtyFromStatus(t *testing.T) {
 	if len(calls) != 3 {
 		t.Fatalf("commands = %d, want status + tree + status fence", len(calls))
 	}
-	wantStatus := []string{"--no-optional-locks", "status", "--porcelain=v2", "--branch", "-z", "--untracked-files=all", "--renames"}
+	wantStatus := []string{"--no-optional-locks", "status", "--porcelain=v2", "--branch", "-z", "--untracked-files=all", "--renames", "--ignore-submodules=none"}
 	if !reflect.DeepEqual(calls[0].args, wantStatus) {
 		t.Fatalf("status args = %q, want %q", calls[0].args, wantStatus)
 	}
