@@ -6208,6 +6208,22 @@ func (r *Resolver) resolveImport(e *graph.Edge, importPath string, stats *Resolv
 		stats.Resolved++
 		return
 	}
+	// Scoped directory indexes omit foreign repositories. This probe only
+	// covers a crate at a tracked repo root whose prefix equals the import
+	// name. Other layouts continue through the usual import resolution.
+	if callerRepo != "" && callerRepo != importPath && (e.Meta["extern_crate"] == true || e.Meta["rust_source_use_path"] == importPath) {
+		manifest := r.requireGetNode(importPath + "/Cargo.toml")
+		if manifest != nil && manifest.RepoPrefix == importPath && manifest.Meta["cargo_library_name"] != nil {
+			if !r.externWorkspaceEligible(e, manifest, importPath) {
+				e.To = "external::" + importPath
+				stats.External++
+				return
+			}
+			e.To, e.CrossRepo = manifest.ID, true
+			stats.Resolved++
+			return
+		}
+	}
 	if crossRepoFound {
 		to := crossRepoFile.ID
 		if bareJSTS && bareSym != "" {
@@ -6329,7 +6345,8 @@ func (r *Resolver) resolveFunctionCall(e *graph.Edge, funcName string, stats *Re
 	}
 	callerRepo := r.callerRepoPrefix(e)
 	candidates := withoutReExportForwarders(r.cachedFindNodesByNameInRepoForEdge(funcName, callerRepo, e))
-	if e.Kind == graph.EdgeCalls && e.Meta["rust_bare_call"] == true {
+	rustBare := e.Kind == graph.EdgeCalls && e.Meta["rust_bare_call"] == true
+	if rustBare {
 		// Rust associated items need a receiver or a qualified path.
 		// A parsed bare name never proves a same-named impl method.
 		var functions []*graph.Node
@@ -6455,6 +6472,12 @@ func (r *Resolver) resolveFunctionCall(e *graph.Edge, funcName string, stats *Re
 			}
 			sameFileCount++
 		}
+	}
+	// Sibling Rust files are distinct modules. A named import also
+	// outranks a single unrelated function in a neighbouring file.
+	if rustBare && sameFileCount != 1 && (len(candidates) > 1 || r.rustImportedName(e.FilePath, funcName)) {
+		stats.Unresolved++
+		return
 	}
 	if sameFile != nil {
 		e.To = sameFile.ID
