@@ -84,7 +84,15 @@ func finalVolumePath(path string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	defer windows.CloseHandle(h)
+	name, err := volumePathByHandle(h)
+	closeErr := windows.CloseHandle(h)
+	if err != nil {
+		return "", err
+	}
+	return name, closeErr
+}
+
+func volumePathByHandle(h windows.Handle) (string, error) {
 	buf := make([]uint16, 512)
 	for {
 		n, err := windows.GetFinalPathNameByHandle(h, &buf[0], uint32(len(buf)), finalPathVolumeGUID)

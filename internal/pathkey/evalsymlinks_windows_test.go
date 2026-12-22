@@ -159,7 +159,11 @@ func TestWindowsRenamedHandleCannotRedirectResolution(t *testing.T) {
 			if !ok {
 				t.Fatal("could not open plain path")
 			}
-			defer windows.CloseHandle(h)
+			defer func() {
+				if err := windows.CloseHandle(h); err != nil {
+					t.Error(err)
+				}
+			}()
 			// Simulate a rename between NtCreateFile and GetFinalPathNameByHandle.
 			if err := os.Rename(path, path+"-moved"); err != nil {
 				t.Fatal(err)

@@ -46,7 +46,7 @@ func TestVolumePathHandleAllowsRename(t *testing.T) {
 	require.NoError(t, os.WriteFile(path, []byte("package p\n"), 0o600))
 	h, err := openVolumePath(path)
 	require.NoError(t, err)
-	defer windows.CloseHandle(h)
+	defer func() { require.NoError(t, windows.CloseHandle(h)) }()
 	require.NoError(t, os.Rename(path, path+".renamed"))
 }
 
@@ -69,7 +69,7 @@ func TestUserConfigJunctionCaseSensitiveSibling(t *testing.T) {
 	// FILE_CASE_SENSITIVE_INFORMATION requires a DWORD-aligned buffer.
 	flags := uint32(windows.FILE_CS_FLAG_CASE_SENSITIVE_DIR)
 	err = windows.SetFileInformationByHandle(h, windows.FileCaseSensitiveInfo, (*byte)(unsafe.Pointer(&flags)), uint32(unsafe.Sizeof(flags)))
-	windows.CloseHandle(h)
+	require.NoError(t, windows.CloseHandle(h))
 	switch err {
 	case windows.ERROR_NOT_SUPPORTED, windows.ERROR_INVALID_PARAMETER, windows.ERROR_ACCESS_DENIED, windows.ERROR_PRIVILEGE_NOT_HELD:
 		t.Skipf("case-sensitive directories unavailable: %v", err)

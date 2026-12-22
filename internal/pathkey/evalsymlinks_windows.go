@@ -26,8 +26,11 @@ func evalSymlinksPlain(path string) (string, bool) {
 	if !ok {
 		return "", false
 	}
-	defer windows.CloseHandle(h)
-	return finalDosPath(h, normalized)
+	resolved, ok := finalDosPath(h, normalized)
+	if err := windows.CloseHandle(h); err != nil {
+		return "", false
+	}
+	return resolved, ok
 }
 
 func noSymlinks(path string) bool {
@@ -39,8 +42,7 @@ func noSymlinks(path string) bool {
 	if !ok {
 		return false
 	}
-	windows.CloseHandle(h)
-	return true
+	return windows.CloseHandle(h) == nil
 }
 
 // openNoReparse proves in one native resolution that every component of path
