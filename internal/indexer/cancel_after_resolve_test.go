@@ -12,6 +12,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
+	"go.uber.org/zap/zaptest/observer"
 
 	"github.com/zzet/gortex/internal/config"
 	"github.com/zzet/gortex/internal/graph"
@@ -86,6 +87,15 @@ func openCancelAfterResolveStore(t *testing.T) *store_sqlite.Store {
 	return store
 }
 
+func nodeSet(store graph.Store) []string {
+	var out []string
+	for _, n := range store.AllNodes() {
+		out = append(out, string(n.Kind)+" "+n.ID)
+	}
+	sort.Strings(out)
+	return out
+}
+
 func edgeSet(store graph.Store) []string {
 	var out []string
 	for _, e := range store.AllEdges() {
@@ -145,6 +155,109 @@ func TestIndexCtxStopsAfterResolveWhenCancelled(t *testing.T) {
 			_, err = newCancelAfterResolveIndexer(t, store, zap.NewNop()).IndexCtx(context.Background(), dir)
 			require.NoError(t, err)
 			assert.Equal(t, want, edgeSet(store), "the build after a cancelled one differs from a clean build")
+		})
+	}
+}
+
+func TestCancelledDirectBuildKeepsItsRecordAndRestartRepairsIt(t *testing.T) {
+	stages := []string{"resolving references", "inferring interfaces", "extracting contracts", "test edge pass", "framework dispatch synthesis"}
+	for _, streaming := range []bool{false, true} {
+		for _, tracked := range []bool{false, true} {
+			for _, stage := range stages {
+				name := "direct"
+				if streaming {
+					name = "streaming"
+				}
+				if tracked {
+					name += "/re-index"
+				} else {
+					name += "/first index"
+				}
+				t.Run(name+"/"+stage, func(t *testing.T) {
+					dir := cancelAfterResolveFixture(t)
+					entry := config.RepoEntry{Path: dir, Name: "repo"}
+					cm := newTestConfigManager(t)
+					cm.Global().ReplaceRepos([]config.RepoEntry{entry})
+					store := openCancelAfterResolveStore(t)
+					if tracked {
+						workTestSeed(t, store, cm)
+						writeFile(t, filepath.Join(dir, "b.go"), "package m\n\nfunc second() string { return hello() }\n")
+					}
+					clean := openCancelAfterResolveStore(t)
+					workTestSeed(t, clean, cm)
+
+					t.Setenv("GORTEX_SHADOW_MAX_FILES", "1")
+					if streaming {
+						t.Setenv("GORTEX_STREAMING_FLUSH", "1")
+					}
+					ctx, cancel := context.WithCancel(context.Background())
+					defer cancel()
+					core, logs := observer.New(zap.InfoLevel)
+					idx := New(store, newTestRegistry(), config.Default().Index, zap.New(core))
+					idx.SetRepoPrefix("repo")
+					t.Cleanup(idx.Close)
+					_, err := idx.IndexCtx(progress.WithReporter(ctx, &cancelAtStageReporter{stage: stage, cancel: cancel}), dir)
+					require.ErrorIs(t, err, context.Canceled)
+					decision := logs.FilterMessage("indexer: shadow-swap decision").All()
+					require.Len(t, decision, 1)
+					require.Equal(t, false, decision[0].ContextMap()["shadow_taken"])
+					require.Equal(t, streaming, logs.FilterMessage("indexer: streaming-flush parse").Len() == 1)
+					require.NotZero(t, store.NodeCount(), "control: the build wrote into the live store")
+
+					row, held := graph.FindRepoWork(store.RepoWork("repo"), graph.RepoWorkRetrack)
+					require.True(t, held, "a cancelled build dropped the record its partial rows depend on")
+					assert.Equal(t, graph.RetrackPhaseReplace, row.Phase, "the restart would resume and skip the passes still owed")
+
+					restartReconcile(t, store, cm, entry, store.LoadFileMtimes("repo"))
+					assert.Equal(t, nodeSet(clean), nodeSet(store), "nodes differ from a clean index after the restart")
+					assert.Equal(t, edgeSet(clean), edgeSet(store), "edges differ from a clean index after the restart")
+					assert.Empty(t, store.RepoWork("repo"), "a completed recovery left its record")
+				})
+			}
+		}
+	}
+}
+
+func TestCancelledShadowReindexServesTheEarlierIndex(t *testing.T) {
+	for _, stage := range []string{"inferring interfaces", "extracting contracts", "test edge pass", "framework dispatch synthesis"} {
+		t.Run(stage, func(t *testing.T) {
+			dir := cancelAfterResolveFixture(t)
+			store := openCancelAfterResolveStore(t)
+			_, err := newCancelAfterResolveIndexer(t, store, zap.NewNop()).IndexCtx(context.Background(), dir)
+			require.NoError(t, err)
+			nodes, edges, mtimes := nodeSet(store), edgeSet(store), store.LoadFileMtimes("repo")
+			delete(mtimes, "go.mod")
+			state, found, err := store.GetRepoIndexState("repo")
+			require.NoError(t, err)
+			require.True(t, found)
+
+			writeFile(t, filepath.Join(dir, "b.go"), "package m\n\nfunc second() string { return hello() }\n")
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			core, logs := observer.New(zap.InfoLevel)
+			_, err = newCancelAfterResolveIndexer(t, store, zap.New(core)).IndexCtx(
+				progress.WithReporter(ctx, &cancelAtStageReporter{stage: stage, cancel: cancel}), dir)
+			require.ErrorIs(t, err, context.Canceled)
+			decision := logs.FilterMessage("indexer: shadow-swap decision").All()
+			require.Len(t, decision, 1)
+			require.Equal(t, true, decision[0].ContextMap()["shadow_taken"])
+
+			assert.Equal(t, nodes, nodeSet(store), "a cancelled re-index changed the served nodes")
+			assert.Equal(t, edges, edgeSet(store), "a cancelled re-index changed the served edges")
+			assert.Equal(t, mtimes, store.LoadFileMtimes("repo"), "only the manifest an unfinished index captured is rechecked")
+			after, found, err := store.GetRepoIndexState("repo")
+			require.NoError(t, err)
+			require.True(t, found, "a cancelled re-index dropped the index state")
+			assert.Equal(t, state, after)
+			assert.Empty(t, store.RepoWork("repo"), "a re-index that changed nothing left a record")
+
+			_, err = newCancelAfterResolveIndexer(t, store, zap.NewNop()).IndexCtx(context.Background(), dir)
+			require.NoError(t, err)
+			clean := openCancelAfterResolveStore(t)
+			_, err = newCancelAfterResolveIndexer(t, clean, zap.NewNop()).IndexCtx(context.Background(), dir)
+			require.NoError(t, err)
+			assert.Equal(t, nodeSet(clean), nodeSet(store))
+			assert.Equal(t, edgeSet(clean), edgeSet(store))
 		})
 	}
 }

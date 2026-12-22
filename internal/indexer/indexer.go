@@ -3782,6 +3782,18 @@ func (idx *Indexer) indexCtxRaw(ctx context.Context, root string) (result *Index
 			idx.abandonRepoReplacement(markerTarget)
 		}
 	}()
+	// A streaming first index has recorded every mtime by the time it
+	// resolves, so resuming it from them would find no changed file and never
+	// run the passes it still owes. Stopped from there on, it has to re-track.
+	inlinePassesOwed := false
+	defer func() {
+		if inlinePassesOwed && !shadowTaken && retErr != nil {
+			if err := idx.beginRepoReplacement(withReplacementIndex(ctx), markerTarget); err != nil {
+				idx.logger.Warn("indexer: record re-track for an interrupted index failed",
+					zap.String("repo", idx.RepoPrefix()), zap.Error(err))
+			}
+		}
+	}()
 
 	if shadowTaken {
 		// Keep the persisted repository queryable while the replacement graph is
@@ -5233,6 +5245,7 @@ func (idx *Indexer) indexCtxRaw(ctx context.Context, root string) (result *Index
 			}
 			graph.MaybeEnsurePlannerStatsFresh(statsCtx, idx.indexStateTarget(nil))
 		}
+		inlinePassesOwed = true
 		resolveStarted := time.Now()
 		resolveStats, resolveErr := idx.resolver.ResolveAllContext(ctx)
 		switch {
