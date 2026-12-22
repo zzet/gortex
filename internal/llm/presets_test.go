@@ -87,6 +87,12 @@ func TestConfig_ActiveCustom_PresetResolution(t *testing.T) {
 		t.Errorf("atlara preset: %+v ok=%v profile=%v", cp, ok, ProfileFor(atl))
 	}
 
+	flu := Config{Provider: "fluence"}
+	cp, ok = flu.ActiveCustom()
+	if !ok || cp.BaseURL != "https://api.fluence.cloud/v1" || cp.Model != "openai/gpt-4.1-mini" || cp.APIKeyEnv != "FLUENCE_API_KEY" || cp.SchemaMode != "json_schema" || cp.ReasoningEffort != "" || ProfileFor(flu) != ProfileFrontier {
+		t.Errorf("fluence preset: %+v ok=%v profile=%v", cp, ok, ProfileFor(flu))
+	}
+
 	hop := Config{Provider: "hopscotch"}
 	cp, ok = hop.ActiveCustom()
 	if !ok || cp.BaseURL != "https://api.hopscotchlabs.ai/v1" || cp.Model != "anthropic/claude-haiku-5-5" || cp.APIKeyEnv != "HOPSCOTCH_API_KEY" || cp.SchemaMode != "prompt" || ProfileFor(hop) != ProfileFrontier {

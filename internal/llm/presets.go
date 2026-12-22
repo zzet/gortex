@@ -107,6 +107,17 @@ var gatewayPresets = map[string]CustomProvider{
 		SchemaMode:    "json_schema",
 		PromptProfile: "frontier",
 	},
+	// Fluence Inference (https://inference.fluence.cloud) is an
+	// OpenAI-compatible API; model ids are "vendor/model" (list: GET
+	// /v1/models, no key needed). The default model does not reason, so the
+	// 192-token expand budget goes to the JSON.
+	"fluence": {
+		BaseURL:       "https://api.fluence.cloud/v1",
+		Model:         "openai/gpt-4.1-mini",
+		APIKeyEnv:     "FLUENCE_API_KEY",
+		SchemaMode:    "json_schema",
+		PromptProfile: "frontier",
+	},
 	// Hopscotch (https://docs.hopscotchlabs.ai/integrations/overview) is an
 	// OpenAI-compatible LLM router; model ids are pinned "provider/model"
 	// (a bare id is rejected; list: GET /v1/models, needs the key).
