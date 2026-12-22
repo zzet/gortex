@@ -165,6 +165,7 @@ func TestBatchFileObservationRealReadmissionCannotReplaceOriginalTicket(t *testi
 	defer close(done)
 	s := newAtomicBatchTestServer(t, mutationTestWatcher{generation: 71, done: done})
 	s.editAckMode = config.EditAckLocal
+	s.mutationReindexWait = time.Minute // the final journal write must fit the wait
 	file := writeAtomicBatchFixture(t, t.TempDir(), "target.txt", "before\n")
 	req := editOperationRequest("batch_edit", "")
 	req.Params.Arguments = map[string]any{"transaction_id": "file-observation-readmission", "edits": []any{
