@@ -27,6 +27,8 @@ import (
 
 const sparseGenerationBuildActivity = "sparse_generation_build"
 
+var errClosureTruncated = errors.New("indexer: sparse generation closure truncated")
+
 // The sparse generation builder.
 //
 // A sparse generation is a payload generation that carries only the part of a
@@ -180,6 +182,12 @@ type BuildRequest struct {
 	// an optimization, not a replacement for the publication/route fences.
 	// Immutable ref builds leave it nil.
 	checkNeeded func(context.Context) error
+	// closureBudgetChanges carries the canonical change count against the
+	// dedicated anchor when building over a borrowed committed parent.
+	closureBudgetChanges int
+	// rejectTruncatedClosure aborts before generation allocation and durable
+	// writes with errClosureTruncated when the planned closure truncates.
+	rejectTruncatedClosure bool
 	// checkResumedReady revalidates a resumed commit flight immediately before
 	// reaching the publication commit point.
 	checkResumedReady func(context.Context) error
@@ -670,6 +678,9 @@ func (b *SparseGenerationBuilder) Build(ctx context.Context, req BuildRequest) (
 	}
 	report.Work = work
 	work.recordPlan(plan, report, report.PlanningDuration)
+	if req.rejectTruncatedClosure && report.ClosureTruncated {
+		return 0, report, errClosureTruncated
+	}
 	markPublicationPhase(ctx, PublicationPlanned)
 
 	return b.buildPlannedGeneration(ctx, req, plan, report, started)

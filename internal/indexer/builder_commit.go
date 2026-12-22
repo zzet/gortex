@@ -29,6 +29,13 @@ type CommitLayerRequest struct {
 	// build remains valid even when nobody has its tree checked out; a
 	// coordinator can instead abandon work its checkout no longer needs.
 	checkNeeded func(context.Context) error
+	// closureBudgetChanges carries the canonical change count against the
+	// dedicated anchor when building over a borrowed committed parent.
+	// Zero uses len(changes) unless rejectTruncatedClosure is set.
+	closureBudgetChanges int
+	// rejectTruncatedClosure aborts before generation allocation and durable
+	// writes with errClosureTruncated when the planned closure truncates.
+	rejectTruncatedClosure bool
 	// checkResumedReady revalidates a resumed commit flight immediately before
 	// reaching the publication commit point.
 	checkResumedReady func(context.Context) error
@@ -101,18 +108,20 @@ func (b *SparseGenerationBuilder) BuildCommitLayer(
 	defer target.Close() //nolint:errcheck // the source is read-only; a close failure cannot lose work
 
 	build := BuildRequest{
-		checkNeeded:       req.checkNeeded,
-		checkResumedReady: req.checkResumedReady,
-		resumeSlot:        req.resumeSlot,
-		allowAdoptGen:     req.allowAdoptGen,
-		Identity:          identity,
-		Base:              req.Base,
-		Target:            target,
-		Changes:           changes,
-		RootPath:          req.RootPath,
-		RepoPrefix:        req.RepoPrefix,
-		WorkspaceID:       req.WorkspaceID,
-		ProjectID:         req.ProjectID,
+		checkNeeded:            req.checkNeeded,
+		checkResumedReady:      req.checkResumedReady,
+		resumeSlot:             req.resumeSlot,
+		allowAdoptGen:          req.allowAdoptGen,
+		closureBudgetChanges:   req.closureBudgetChanges,
+		rejectTruncatedClosure: req.rejectTruncatedClosure,
+		Identity:               identity,
+		Base:                   req.Base,
+		Target:                 target,
+		Changes:                changes,
+		RootPath:               req.RootPath,
+		RepoPrefix:             req.RepoPrefix,
+		WorkspaceID:            req.WorkspaceID,
+		ProjectID:              req.ProjectID,
 	}
 	if enrichesWorkingCopy(identity) {
 		build.committedTypecheck = &committedTypecheckStage{CheckoutID: identity.CheckoutID}
