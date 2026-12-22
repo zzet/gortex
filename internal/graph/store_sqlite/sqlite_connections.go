@@ -23,6 +23,12 @@ var sqliteBusyPragma = fmt.Sprintf("_pragma=busy_timeout(%d)", sqliteBusyTimeout
 
 const sqlitePerConnectionPragmasBase = "_pragma=synchronous(NORMAL)&_pragma=foreign_keys(ON)&_pragma=cache_size(-32768)&_pragma=temp_store(MEMORY)"
 
+// sqliteReaderCachePragma gives each reader 64 MiB; the later pragma wins.
+// Page caches are separate (sqliteconn.separatePageCaches), so a lone reader
+// cannot borrow the room of idle connections. At 32 MiB that made it up to 1.4x
+// slower on a 3.9 GB store.
+const sqliteReaderCachePragma = "&_pragma=cache_size(-65536)"
+
 // defaultSQLiteMmapBytes is the historical 256 MiB mmap window. On a 2.2GB
 // store the resolver's guard measured 41% of its CPU in pread syscalls —
 // every page touch beyond this window pays a syscall even when the OS cache
@@ -258,7 +264,7 @@ func sqliteReaderDSN(path string) string {
 	// mode=ro is a SQLite URI parameter, so sqliteDSN must emit a real file:
 	// URI rather than a plain filename followed by a query string. TEMP remains
 	// writable, while the persistent main database is physically read-only.
-	return sqliteDSN(path, "mode=ro&"+sqliteBusyPragma+"&"+sqlitePerConnectionPragmas())
+	return sqliteDSN(path, "mode=ro&"+sqliteBusyPragma+"&"+sqlitePerConnectionPragmas()+sqliteReaderCachePragma)
 }
 
 func sqliteDSN(path, rawQuery string) string {

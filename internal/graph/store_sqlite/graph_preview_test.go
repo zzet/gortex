@@ -1026,8 +1026,8 @@ func TestPreviewRankConnectionInheritsReaderPragmas(t *testing.T) {
 	if tempStore != 1 {
 		t.Fatalf("temp_store = %d, want 1 (FILE)", tempStore)
 	}
-	if cacheSize != -32768 {
-		t.Fatalf("cache_size = %d, want -32768", cacheSize)
+	if cacheSize != -65536 {
+		t.Fatalf("cache_size = %d, want -65536", cacheSize)
 	}
 	if mmapSize != sqliteMmapBytes() {
 		t.Fatalf("mmap_size = %d, want %d", mmapSize, sqliteMmapBytes())
