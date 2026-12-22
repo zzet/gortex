@@ -264,37 +264,69 @@ func TestParkedCatchupsMatchSerialEdits(t *testing.T) {
 // Edits that never stop must not postpone an earlier edit's relations past
 // the bound.
 func TestContinuousEditsStillCatchUp(t *testing.T) {
-	const force = 300 * time.Millisecond
-	f := newCatchupCarryFixture(t, map[string]string{"main.go": "package sample\nfunc Target() {}\n"})
+	const (
+		force = 300 * time.Millisecond
+		// slack is what a slow machine may need beyond the bound: the hold in
+		// progress, then the catch-up itself.
+		slack = 5 * time.Second
+		// Without the bound no relations complete before the edits stop.
+		limit = 20 * time.Second
+	)
+	// Enough calls that a catch-up outlasts the gap between two saves, so a
+	// newer edit is always queued when one may start.
+	const old = 200
+	file := func(save int) string {
+		content := fmt.Sprintf("package sample\nfunc Target() {}\nfunc Call%d() { Target() }\n", save)
+		for i := range old {
+			content += fmt.Sprintf("func Old%d() { Target() }\n", i)
+		}
+		return content
+	}
+	f := newCatchupCarryFixture(t, map[string]string{"main.go": file(0)})
 	f.watcher.catchupBudget, f.watcher.catchupForce = time.Nanosecond, force
-	content := "package sample\nfunc Target() {}\n"
 	type landed struct {
+		save int
 		wait time.Duration
 		err  error
 	}
-	results := make(chan landed, 1000)
-	saves := 0
-	for stop := time.Now().Add(3 * time.Second); time.Now().Before(stop); saves++ {
-		content += fmt.Sprintf("func Call%d() { Target() }\n", saves)
-		ticket, saved := f.save(t, "main.go", content), time.Now()
-		go func() {
-			result := <-ticket.Done
-			results <- landed{time.Since(saved), result.Err}
-		}()
-		time.Sleep(12 * time.Millisecond)
-	}
-	during := len(results)
+	results := make(chan landed, 10_000)
 	var worst time.Duration
-	for range saves {
-		result := <-results
+	completed := 0
+	take := func(result landed) {
 		require.NoError(t, result.err)
 		worst = max(worst, result.wait)
+		completed++
+	}
+	saves, rounds, next := 0, 0, 0
+	for began := time.Now(); rounds < 3; saves++ {
+		require.Less(t, time.Since(began), limit, "relations waited for the edits to stop: %d of %d saves complete", completed, saves)
+		save, ticket, saved := saves, f.save(t, "main.go", file(saves+1)), time.Now()
+		go func() {
+			result := <-ticket.Done
+			results <- landed{save, time.Since(saved), result.Err}
+		}()
+		time.Sleep(time.Millisecond)
+		for len(results) > 0 {
+			result := <-results
+			take(result)
+			if result.save >= next {
+				// A round is the completion of a save newer than the last round.
+				rounds, next = rounds+1, saves+1
+			}
+		}
+	}
+	during := completed
+	for completed < saves {
+		take(<-results)
 	}
 	t.Logf("%d saves, %d complete before the edits stopped, worst %s", saves, during, worst)
-	require.Greater(t, during, saves/2, "relations waited for the edits to stop")
-	require.Less(t, worst, force+time.Second)
-	for i := range saves {
-		edges := f.store.GetOutEdges(fmt.Sprintf("repo/main.go::Call%d", i))
+	require.Less(t, worst, force+slack)
+	callers := []string{fmt.Sprintf("Call%d", saves)}
+	for i := range old {
+		callers = append(callers, fmt.Sprintf("Old%d", i))
+	}
+	for _, caller := range callers {
+		edges := f.store.GetOutEdges("repo/main.go::" + caller)
 		require.Len(t, edges, 1)
 		require.Equal(t, "repo/main.go::Target", edges[0].To)
 	}
