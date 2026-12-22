@@ -83,10 +83,10 @@ func (w *Watcher) readCoversEdit(path string, generation uint64, read fileReadVe
 
 // resumeLanding runs one more hold of a landed edit's catch-up.
 func (w *Watcher) resumeLanding(idx *Indexer, landing *catchupLanding, hold *catchupHold, fanout *DerivedFanoutCompleteness) error {
-	if idx != landing.idx {
-		return nil // a full index of the repository replaced the Indexer
-	}
 	verdict, err, finished := landing.outcome()
+	if !finished && idx != landing.idx {
+		return errCatchupAbandoned // the repository was untracked and tracked again
+	}
 	if !finished {
 		parked, runErr := idx.resumeCatchup(hold)
 		if parked {

@@ -3654,6 +3654,11 @@ func (mi *MultiIndexer) indexRepoRaw(repoPrefix string, reporter progress.Report
 	if !ok {
 		return nil, fmt.Errorf("repository not found: %s", repoPrefix)
 	}
+	if oldIdx != nil {
+		// Its edits' tickets and evidence live on this Indexer, which either
+		// goes away or, when the re-index fails, stays over evicted rows.
+		oldIdx.finishParkedCatchup()
+	}
 
 	// Replace only the base handle's generation before re-indexing. A lone repo
 	// is stored prefixed from its first index, but immutable commit/dirty/ref

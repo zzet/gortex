@@ -22,8 +22,12 @@ import (
 //
 //   - pending: the body is applied and its resolver has not started. The next
 //     apply joins it, and the merged catch-up is the one a single larger batch
-//     would have run: the first pre-edit evidence of each file wins, because
-//     nothing has resolved the file since.
+//     would have run: the first pre-edit evidence of each file wins. Another
+//     resolve may have tried a caller meanwhile (another repository's save, a
+//     forced re-resolve) and dropped its restub mark, which the evidence relies
+//     on to retry it. A pending catch-up holds a complete receipt, so the name
+//     pass still retries every reference to a name its bodies declared, and an
+//     incomplete merged receipt resolves the whole repository.
 //   - active: the catch-up has started and still owes later stages. It
 //     finishes before the next body is applied, so its stages see the graph
 //     they were planned for.
@@ -32,8 +36,11 @@ import (
 // apply, so newer edits postpone it for a bounded time only.
 //
 // While either exists, the files' tickets stay open and report their
-// relations as pending, and the repository holds a durable owed-resolve
-// record (work_outstanding.go), so a restart resolves it again. The works are
+// relations as pending, impact lookups that may cross the repository report
+// theirs as pending too (reach.ParkRepoTopology), and the repository holds a
+// durable owed-resolve record (work_outstanding.go), so a restart resolves it
+// again. A full index finishes the work first, and closing the Indexer fails
+// what is left, so no ticket outlives its Indexer. The works are
 // guarded by the repository lane; mu guards the pointers, the landings and
 // the landed bodies, which a watcher also reads without the lane.
 const (
@@ -56,6 +63,8 @@ var (
 	// errCatchupInterrupted reports a catch-up a storage panic cut short. Its
 	// files are queued for a full resolution retry, so the watcher retries it.
 	errCatchupInterrupted = fmt.Errorf("relation catch-up interrupted: %w", resolver.ErrReindexWriteRefused)
+	// errCatchupAbandoned reports an edit whose Indexer closed first.
+	errCatchupAbandoned = errors.New("repository closed before the edit's relations caught up")
 )
 
 // catchupHold is one watcher hold's permission to park its catch-up. A nil
@@ -158,8 +167,22 @@ type catchupCarry struct {
 	mu      sync.Mutex
 	pending *catchupWork
 	active  *catchupRun
-	// recorded is set while this carry owns the durable owed-resolve record.
+
+	// recordMu keeps the durable owed-resolve record and owed together: a
+	// workspace-wide resolve clears the record outside the repository lane.
+	recordMu sync.Mutex
+	// owed is set while a parked catch-up relies on the record.
+	owed bool
+	// recorded is set when this carry has to clear the record.
 	recorded bool
+}
+
+// parked reports whether an earlier hold left work behind.
+func (c *catchupCarry) parked() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	work := c.workLocked()
+	return work != nil && work.parked
 }
 
 func (c *catchupCarry) state() (*catchupWork, *catchupRun) {
@@ -534,6 +557,9 @@ func (idx *Indexer) finishCatchup(work *catchupWork, err error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.pending, c.active = nil, nil
+	if work.parked {
+		reach.UnparkRepoTopology(idx.graph, idx.repoPrefix)
+	}
 	for _, landing := range work.landed {
 		landing.finished, landing.fanout, landing.err = true, work.fanout, err
 		if landing.detached {
@@ -545,7 +571,10 @@ func (idx *Indexer) finishCatchup(work *catchupWork, err error) {
 // parkCatchup leaves work on the Indexer for a later hold. Its attempt may be
 // over by then, so nothing may still write to that attempt's timing.
 func (idx *Indexer) parkCatchup(work *catchupWork) {
+	idx.catchup.mu.Lock()
 	work.parked = true
+	idx.catchup.mu.Unlock()
+	reach.ParkRepoTopology(idx.graph, idx.repoPrefix)
 	if end := work.batch.endBookkeeping; end != nil {
 		end()
 	}
@@ -629,8 +658,11 @@ func (idx *Indexer) recordCatchupOwed() bool {
 	if ws == nil {
 		return false
 	}
+	idx.catchup.recordMu.Lock()
+	defer idx.catchup.recordMu.Unlock()
 	row, ok := graph.FindRepoWork(ws.RepoWork(idx.repoPrefix), graph.RepoWorkDeferredPasses)
 	if ok && row.HasPass(graph.DeferredPassResolve) {
+		idx.catchup.owed = true
 		return true
 	}
 	if err := ws.BeginRepoWork(graph.RepoWork{
@@ -642,11 +674,28 @@ func (idx *Indexer) recordCatchupOwed() bool {
 			zap.String("repo", idx.repoPrefix), zap.Error(err))
 		return false
 	}
-	idx.catchup.recorded = true
+	idx.catchup.owed, idx.catchup.recorded = true, true
 	return true
 }
 
+// keepCatchupRecord runs clear, which drops the owed-resolve record for a
+// workspace-wide resolve that covered this repository, unless a parked
+// catch-up still relies on the record: that resolve ran none of its derived
+// stages. The catch-up then clears the record when it finishes.
+func (idx *Indexer) keepCatchupRecord(clear func()) {
+	idx.catchup.recordMu.Lock()
+	defer idx.catchup.recordMu.Unlock()
+	if idx.catchup.owed {
+		idx.catchup.recorded = true
+		return
+	}
+	clear()
+}
+
 func (idx *Indexer) settleCatchupRecord() {
+	idx.catchup.recordMu.Lock()
+	defer idx.catchup.recordMu.Unlock()
+	idx.catchup.owed = false
 	if !idx.catchup.recorded || idx.hasPendingResolutionRetry() || idx.deferResolve.Load() || idx.deferGlobalPasses.Load() {
 		return
 	}
@@ -665,6 +714,19 @@ func (idx *Indexer) finishParkedCatchup() bool {
 		idx.logger.Debug("indexer: carried catch-up failed", zap.String("repo", idx.repoPrefix), zap.Error(err))
 	}
 	return true
+}
+
+// abandonParkedCatchup fails the edits a parked catch-up still owes, for an
+// Indexer that is going away. The durable record stays: whoever serves the
+// repository's rows next resolves them, and a purge removes it with them.
+func (idx *Indexer) abandonParkedCatchup() {
+	work, run := idx.catchup.state()
+	if run != nil {
+		work = run.work
+	}
+	if work != nil {
+		idx.finishCatchup(work, errCatchupAbandoned)
+	}
 }
 
 func (r *IndexResult) fanoutOfCatchup() DerivedFanoutCompleteness {

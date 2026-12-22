@@ -3078,6 +3078,7 @@ func (idx *Indexer) IndexCtx(ctx context.Context, root string) (*IndexResult, er
 
 		finishTopologyMutation := reach.BeginTopologyMutation(current.graph)
 		defer finishTopologyMutation(true)
+		current.finishParkedCatchup() // the rebuild replaces the rows it was planned for
 
 		var rawErr error
 		result, rawErr = current.indexCtxRaw(ctx, root)
