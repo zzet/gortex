@@ -171,7 +171,24 @@ func redactDotenvQuotes(body string, shell bool) (string, int) {
 		}
 	}
 
-	hits := 0
+	offsets := make([]int, len(lines)+1)
+	for i, line := range lines {
+		offsets[i+1] = offsets[i] + len(line)
+	}
+
+	var spans []dotenvSpan
+	heldUntil := 0
+	unsettled := false // an earlier value has no certain end
+	// hold withholds a value from its opening quote on line first to the
+	// closing quote at offset end of line last.
+	hold := func(first, open, last, end int, quote byte) {
+		stop := offsets[last] + end
+		if end < len(lines[last]) {
+			stop = escapedQuoteClose(body, stop, offsets[nextQuoted[last]], quote, shell)
+		}
+		spans = append(spans, dotenvSpan{offsets[first] + open + 1, stop})
+		heldUntil = max(heldUntil, stop)
+	}
 	for i := 0; i < len(lines); i++ {
 		match := assignments[i]
 		if match == nil || match[1] == len(lines[i]) {
@@ -186,10 +203,10 @@ func redactDotenvQuotes(body string, shell bool) (string, int) {
 		credential := KeyIsCredential(lines[i][match[2]:match[3]])
 		close, ambiguous := dotenvLineClose(lines[i][open+1:], quote, shell)
 		if close >= 0 {
-			literalBackslash := quote == '\'' && strings.Contains(lines[i][open+1:open+1+close], "\\")
-			if credential && (ambiguous || literalBackslash) {
-				holdDotenvValue(lines, i, open+1, i, open+1+close)
-				hits++
+			value := lines[i][open+1 : open+1+close]
+			backslash := strings.HasSuffix(value, "\\") || quote == '\'' && strings.Contains(value, "\\")
+			if credential && (ambiguous || backslash) {
+				hold(i, open, i, open+1+close, quote)
 			}
 			continue
 		}
@@ -197,38 +214,100 @@ func redactDotenvQuotes(body string, shell bool) (string, int) {
 		// Once another assignment opens a quoted value, its continuations
 		// cannot establish the previous assignment's closing delimiter.
 		if end >= 0 && nextQuoted[i] < end &&
-			(credential || !verifiedDotenvInterior(lines, assignments, nextClose, nextQuoted, i, end, quote, shell)) {
+			(credential || unsettled || quote == '`' || // not a quote to every parser
+				hasOpenQuote(body[offsets[i]+open+1:offsets[end]+closes[end][col]], quote) ||
+				!verifiedDotenvInterior(lines, assignments, nextClose, nextQuoted, i, end, shell)) {
 			end = -1
 		}
+		// Text inside a withheld value may not be an assignment at all, so it
+		// cannot vouch for what follows.
+		if !credential && offsets[i] < heldUntil {
+			continue
+		}
+		unsettled = unsettled || end < 0
 		if end >= 0 {
 			if credential {
-				holdDotenvValue(lines, i, open+1, end, closes[end][col])
-				hits++
+				hold(i, open, end, closes[end][col], quote)
 			}
 			i = end
 		} else if credential {
 			last := len(lines) - 1
-			holdDotenvValue(lines, i, open+1, last, len(lines[last]))
-			hits++
+			hold(i, open, last, len(lines[last]), quote)
 			break
 		}
 	}
-	if hits == 0 {
+	if len(spans) == 0 {
 		return body, 0
 	}
-	return strings.Join(lines, ""), hits
+	return withholdSpans(body, spans), len(spans)
+}
+
+type dotenvSpan struct{ start, end int }
+
+// withholdSpans replaces spans, ordered by start, and merges those that overlap.
+func withholdSpans(body string, spans []dotenvSpan) string {
+	var out strings.Builder
+	copied := 0
+	for i := 0; i < len(spans); {
+		start, end := spans[i].start, spans[i].end
+		for i++; i < len(spans) && spans[i].start <= end; i++ {
+			end = max(end, spans[i].end)
+		}
+		out.WriteString(body[copied:start])
+		writeWithheldLines(&out, body[start:end])
+		copied = end
+	}
+	out.WriteString(body[copied:])
+	return out.String()
+}
+
+// escapedQuoteClose returns where a quoted credential ends when the quote at
+// close follows a backslash ('a\' or "a\\"). A shell ends the value there;
+// dotenv parsers may read an escaped quote and go on. It returns the later end when
+// the text allows both. nextQuoted is the offset of the next quoted assignment:
+// past it, a bare quote that cannot close a value rules out the longer reading.
+func escapedQuoteClose(body string, close, nextQuoted int, quote byte, shell bool) int {
+	if body[close-1] != '\\' {
+		return close
+	}
+	for i := close + 1; ; i++ {
+		next := strings.IndexByte(body[i:], quote)
+		if next < 0 {
+			return close
+		}
+		i += next
+		tail, _, _ := strings.Cut(body[i+1:], "\n")
+		closes, escaped := dotenvCloseTail(tail, shell), body[i-1] == '\\'
+		if closes {
+			close = i
+		}
+		if !escaped && (closes || i >= nextQuoted) {
+			return close
+		}
+	}
+}
+
+// hasOpenQuote reports whether value holds its own delimiter unescaped, so that
+// it may end earlier than assumed.
+func hasOpenQuote(value string, quote byte) bool {
+	for i := 0; i < len(value); i++ {
+		switch {
+		case value[i] == '\\' && quote != '\'':
+			i++
+		case value[i] == quote:
+			return true
+		}
+	}
+	return false
 }
 
 // A benign outer value may contain other assignment-shaped text. Skip it
-// only when every competing quoted assignment uses a different delimiter
-// and is independently bounded before the outer close.
-func verifiedDotenvInterior(lines []string, assignments [][]int, nextClose [][3]int, nextQuoted []int, first, end int, outerQuote byte, shell bool) bool {
+// only when its own delimiter does not occur inside (hasOpenQuote) and every
+// competing quoted assignment is independently bounded before the outer close.
+func verifiedDotenvInterior(lines []string, assignments [][]int, nextClose [][3]int, nextQuoted []int, first, end int, shell bool) bool {
 	for i := nextQuoted[first]; i < end; i = nextQuoted[i] {
 		start := assignments[i][1]
 		quote := lines[i][start]
-		if quote == outerQuote {
-			return false
-		}
 		close, ambiguous := dotenvLineClose(lines[i][start+1:], quote, shell)
 		if ambiguous {
 			return false
@@ -273,8 +352,7 @@ func dotenvLineClose(line string, quote byte, shell bool) (int, bool) {
 		if line[i] != quote {
 			continue
 		}
-		tail := strings.TrimLeftFunc(line[i+1:], unicode.IsSpace)
-		if tail == "" || tail[0] == '#' || (shell && strings.ContainsRune(";&|)", rune(tail[0]))) {
+		if dotenvCloseTail(line[i+1:], shell) {
 			return i, ambiguous
 		}
 		ambiguous = true
@@ -282,16 +360,10 @@ func dotenvLineClose(line string, quote byte, shell bool) (int, bool) {
 	return -1, ambiguous
 }
 
-func holdDotenvValue(lines []string, first, start, last, end int) {
-	var out strings.Builder
-	out.WriteString(lines[first][:start])
-	value := strings.Join(lines[first:last+1], "")
-	writeWithheldLines(&out, value[start:len(value)-len(lines[last])+end])
-	out.WriteString(lines[last][end:])
-	lines[first] = out.String()
-	for i := first + 1; i <= last; i++ {
-		lines[i] = ""
-	}
+// dotenvCloseTail reports whether the rest of a line may follow a closing quote.
+func dotenvCloseTail(tail string, shell bool) bool {
+	tail = strings.TrimLeftFunc(tail, unicode.IsSpace)
+	return tail == "" || tail[0] == '#' || (shell && strings.IndexByte(";&|)", tail[0]) >= 0)
 }
 
 func writeWithheldLines(out *strings.Builder, value string) {

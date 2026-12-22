@@ -217,3 +217,48 @@ func TestConfigLeafDotenvDoesNotSkipCompetingCredential(t *testing.T) {
 		})
 	}
 }
+
+// Shells and dotenv parsers disagree on \' in a single-quoted value. A
+// credential is withheld to the later end, without hiding what follows it.
+func TestConfigLeafDotenvBackslashBeforeQuote(t *testing.T) {
+	const marker = "inert fixture value B71"
+	for _, tc := range []struct{ name, in, want string }{
+		{"end of the opening line", "DB_PASSWORD='abc\\'\n" + marker + "'\nPORT=1\n", "DB_PASSWORD='" + Placeholder + "\n'\nPORT=1\n"},
+		{"before a comment", "DB_PASSWORD='abc\\' # x\n" + marker + "'\nPORT=1\n", "DB_PASSWORD='" + Placeholder + "\n'\nPORT=1\n"},
+		{"end of a later line", "DB_PASSWORD='abc\r\ndef\\'\r\n" + marker + "'\r\nPORT=1\r\n", "DB_PASSWORD='" + Placeholder + "\r\n\r\n'\r\nPORT=1\r\n"},
+		{"several times", "DB_PASSWORD='abc\\'\ndef\\'\n" + marker + "'\nPORT=1\n", "DB_PASSWORD='" + Placeholder + "\n\n'\nPORT=1\n"},
+		{"stray quote after it", "DB_PASSWORD='abc\\'\nit's\n" + marker + "'\nPORT=1\n", "DB_PASSWORD='" + Placeholder + "\n\n'\nPORT=1\n"},
+		{"closed by an assignment-shaped line", "DB_PASSWORD='abc\\'\nNAME=\"" + marker + "'\nPORT=1\n", "DB_PASSWORD='" + Placeholder + "\n'\nPORT=1\n"},
+		{"credential that outlasts the longer reading", "DB_PASSWORD='abc\\'\nAPI_TOKEN=\"foo'\n" + marker + "\"\nPORT=1\n", "DB_PASSWORD='" + Placeholder + "\n\n\"\nPORT=1\n"},
+		{"benign value opened inside the longer reading", "DB_PASSWORD='abc\\'\nNAME=\"foo'\nAPI_TOKEN='x\n" + marker + "'\nend\"\nPORT=1\n", "DB_PASSWORD='" + Placeholder + "\n'\nAPI_TOKEN='" + Placeholder + "\n'\nend\"\nPORT=1\n"},
+		{"double quotes", "DB_PASSWORD=\"abc\\\\\"\n" + marker + "\"\nPORT=1\n", "DB_PASSWORD=\"" + Placeholder + "\n\"\nPORT=1\n"},
+		{"value that really ends there", "DB_PASSWORD='abc\\'\nNAME='app'\nPORT=1\n", "DB_PASSWORD='" + Placeholder + "'\nNAME='app'\nPORT=1\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got, hits := ConfigLeaf(".env", tc.in); got != tc.want || hits == 0 {
+				t.Errorf("hits=%d\n got %q\nwant %q", hits, got, tc.want)
+			}
+		})
+	}
+}
+
+// An outer value that holds its own delimiter may have ended earlier, so it
+// cannot vouch for a multi-line credential after that point.
+func TestConfigLeafDotenvUncleanOuterValueDoesNotHideCredential(t *testing.T) {
+	const marker = "inert fixture value B71"
+	for _, tc := range []struct{ name, before, after string }{
+		{"opening line", "NAME=\"x\",\n", "see \"docs\"\n"},
+		{"closing line", "NAME=\"x\n", "see \"docs\"\n"},
+		{"earlier value never closed", "OTHER=\"\nNAME=\"\n", "docs\"\n"},
+		{"backticks", "NAME=`x\n", "docs`\n"},
+		{"between", "NAME=\"x\na \"b\" c\n", "docs\"\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			in := tc.before + "DB_PASSWORD='abc\n" + marker + "'\n" + tc.after + "PORT=1\n"
+			want := tc.before + "DB_PASSWORD='" + Placeholder + "\n'\n" + tc.after + "PORT=1\n"
+			if got, _ := ConfigLeaf(".env", in); got != want {
+				t.Errorf("\n got %q\nwant %q", got, want)
+			}
+		})
+	}
+}

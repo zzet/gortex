@@ -1929,3 +1929,27 @@ func TestReadFileHCLMultilineTemplatePreservesNeighbors(t *testing.T) {
 	require.NotContains(t, window["content"], marker)
 	require.Contains(t, window["content"], "fixture-after")
 }
+
+func TestReadFileDotenvAmbiguousQuotesEveryWindow(t *testing.T) {
+	const marker = "inert fixture value B71"
+	for name, raw := range map[string]string{
+		"backslash before the quote": "DB_PASSWORD='abc\\'\n" + marker + "'\nPORT=fixture-after\n",
+		"unclean outer value":        "NAME=\"x\",\nDB_PASSWORD='abc\n" + marker + "'\nsee \"docs\"\nPORT=fixture-after\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			srv, dir := setupTestServer(t)
+			require.NoError(t, os.WriteFile(filepath.Join(dir, ".env"), []byte(raw), 0o600))
+			full := extractTextResult(t, callTool(t, srv, "read_file", map[string]any{"path": ".env"}))
+			require.Equal(t, true, full["secrets_redacted"])
+			require.NotContains(t, full["content"], marker)
+			require.Contains(t, full["content"], "PORT=fixture-after")
+			lines := strings.Count(raw, "\n")
+			for offset := 1; offset <= lines; offset++ {
+				for limit := 1; limit <= lines; limit++ {
+					result := callTool(t, srv, "read_file", map[string]any{"path": ".env", "offset": offset, "limit": limit})
+					require.NotContains(t, fmt.Sprint(result.Content), marker, "offset %d limit %d", offset, limit)
+				}
+			}
+		})
+	}
+}
