@@ -3,7 +3,9 @@ package languages
 import (
 	"bytes"
 	"sort"
+	"strconv"
 
+	"github.com/zzet/gortex/internal/graph"
 	sitter "github.com/zzet/gortex/internal/parser/tsitter"
 )
 
@@ -16,8 +18,10 @@ import (
 // variables outside it.
 type goScopes struct {
 	src []byte
+	// imports maps the names the file's imports introduce to their paths.
+	imports map[string]string
 	// pkg holds the types of the file's package variables.
-	pkg typeEnv
+	pkg map[string]goTypeRef
 	// funcs are the file's functions, whose declared results type the
 	// variables that take them.
 	funcs map[string]*sitter.Node
@@ -34,10 +38,46 @@ type goScopeRegion struct {
 	vars       map[string][]goScopedVar
 }
 
+// goTypeRef names a type. pkg is the import path it is qualified with, ""
+// for a type written without a package. When the type is not known here but is
+// that of a result of a function of package pkg, fn names the function and
+// result counts from 0.
+type goTypeRef struct {
+	name, pkg, fn string
+	result        int
+}
+
+// known reports whether t says anything about the type.
+func (t goTypeRef) known() bool { return t.name != "" || t.fn != "" }
+
+// String spells t as graph.MetaEmbeds does.
+func (t goTypeRef) String() string {
+	if t.pkg == "" {
+		return t.name
+	}
+	return t.pkg + "." + t.name
+}
+
+// stamp records t as the type of the receiver of the call or selector meta
+// describes.
+func (t goTypeRef) stamp(meta map[string]any) {
+	switch {
+	case t.name != "":
+		meta["receiver_type"] = t.name
+	case t.result > 0:
+		meta[graph.MetaReceiverFunc] = t.fn + "#" + strconv.Itoa(t.result)
+	default:
+		meta[graph.MetaReceiverFunc] = t.fn
+	}
+	if t.pkg != "" {
+		meta[graph.MetaReceiverImport] = t.pkg
+	}
+}
+
 // goScopedVar is one declaration in a function: the name means it from `from`
 // to `end`, except where a later declaration covers the position too.
 type goScopedVar struct {
-	typ string // "" when not inferred
+	typ goTypeRef // no name when not inferred
 	// grpcService is the service the variable is a generated client stub of.
 	grpcService string
 	from, end   uint32
@@ -64,7 +104,7 @@ func (s *goScopes) local(name string, pos uint32) (goScopedVar, bool) {
 	r := &s.regions[i]
 	if !r.read {
 		r.read = true
-		reader := goScopeReader{src: s.src, funcs: s.funcs, vars: map[string][]goScopedVar{}}
+		reader := goScopeReader{src: s.src, imports: s.imports, funcs: s.funcs, vars: map[string][]goScopedVar{}}
 		r.node.WithScratch(func() { reader.region(r.node) })
 		r.vars = reader.vars
 	}
@@ -81,10 +121,10 @@ func goVarInScope(vars []goScopedVar, pos uint32) (best goScopedVar, found bool)
 	return best, found
 }
 
-// typeAt returns the type of the variable name means at pos, "" when it is not
-// known. hidden reports a variable declared in a function, which hides every
+// typeAt returns the type of the variable name means at pos, without a name
+// when it is not known. hidden reports a variable declared in a function, which hides every
 // package-level or imported name, whether or not its type is known.
-func (s *goScopes) typeAt(name string, pos uint32) (typ string, hidden bool) {
+func (s *goScopes) typeAt(name string, pos uint32) (typ goTypeRef, hidden bool) {
 	if v, ok := s.local(name, pos); ok {
 		return v.typ, true
 	}
@@ -93,10 +133,11 @@ func (s *goScopes) typeAt(name string, pos uint32) (typ string, hidden bool) {
 
 // goScopeReader collects the declarations of one region.
 type goScopeReader struct {
-	src    []byte
-	funcs  map[string]*sitter.Node
-	vars   map[string][]goScopedVar
-	blocks int
+	src     []byte
+	imports map[string]string
+	funcs   map[string]*sitter.Node
+	vars    map[string][]goScopedVar
+	blocks  int
 }
 
 // goScopeBlock is one block of a function; id 0 is the package block.
@@ -143,18 +184,18 @@ func (r *goScopeReader) function(n *sitter.Node) {
 	in, from := r.open(n), body.StartByte()
 	if recv := n.ChildByFieldName("receiver"); recv != nil {
 		_, typ := goReceiver(recv, r.src)
-		r.params(recv, stripTypeArgs(typ), from, in)
+		r.params(recv, goTypeRef{name: stripTypeArgs(typ)}, from, in)
 	}
-	r.params(n.ChildByFieldName("parameters"), "", from, in)
+	r.params(n.ChildByFieldName("parameters"), goTypeRef{}, from, in)
 	if result := n.ChildByFieldName("result"); result != nil && result.Type() == "parameter_list" {
-		r.params(result, "", from, in)
+		r.params(result, goTypeRef{}, from, in)
 	}
 	r.children(body, in)
 }
 
-// params declares the names of a parameter list, with typ or, when that is "",
-// with the type each declaration gives.
-func (r *goScopeReader) params(list *sitter.Node, typ string, from uint32, in goScopeBlock) {
+// params declares the names of a parameter list, with typ or, when that has no
+// name, with the type each declaration gives.
+func (r *goScopeReader) params(list *sitter.Node, typ goTypeRef, from uint32, in goScopeBlock) {
 	if list == nil {
 		return
 	}
@@ -173,8 +214,8 @@ func (r *goScopeReader) params(list *sitter.Node, typ string, from uint32, in go
 			if name == nil || name.Type() != "identifier" {
 				continue
 			}
-			if v.typ == "" {
-				v.typ = goVarTypeName(typeNode, r.src)
+			if v.typ.name == "" {
+				v.typ = goVarType(typeNode, r.src, r.imports)
 			}
 			r.declare(name, v, from, in)
 		}
@@ -204,19 +245,19 @@ func (r *goScopeReader) statement(n *sitter.Node, in goScopeBlock) {
 	case "short_var_declaration":
 		right := n.ChildByFieldName("right")
 		r.literals(right)
-		r.names(n.ChildByFieldName("left"), "", right, n.EndByte(), in)
+		r.names(n.ChildByFieldName("left"), goTypeRef{}, right, n.EndByte(), in)
 	case "var_spec":
 		value := n.ChildByFieldName("value")
 		r.literals(value)
 		if in.id != 0 {
-			typ := ""
+			var typ goTypeRef
 			if t := n.ChildByFieldName("type"); t != nil {
-				typ, value = goVarTypeName(t, r.src), nil
+				typ, value = goVarType(t, r.src, r.imports), nil
 			}
 			r.names(n, typ, value, n.EndByte(), in)
 		}
 	case "const_spec":
-		r.names(n, "", nil, n.EndByte(), in)
+		r.names(n, goTypeRef{}, nil, n.EndByte(), in)
 	case "type_spec", "type_alias":
 		if name := n.ChildByFieldName("name"); name != nil {
 			r.declare(name, goScopedVar{}, name.StartByte(), in)
@@ -225,7 +266,7 @@ func (r *goScopeReader) statement(n *sitter.Node, in goScopeBlock) {
 		left, right := n.ChildByFieldName("left"), n.ChildByFieldName("right")
 		r.literals(right)
 		if left != nil && right != nil && bytes.Contains(r.src[left.EndByte():right.StartByte()], []byte(":=")) {
-			r.names(left, "", nil, n.EndByte(), in)
+			r.names(left, goTypeRef{}, nil, n.EndByte(), in)
 		}
 	default:
 		r.literals(n)
@@ -233,8 +274,8 @@ func (r *goScopeReader) statement(n *sitter.Node, in goScopeBlock) {
 }
 
 // names declares the identifiers directly in n. Each takes typ or, when that
-// is "", the type of its value.
-func (r *goScopeReader) names(n *sitter.Node, typ string, values *sitter.Node, from uint32, in goScopeBlock) {
+// has no name, the type of its value.
+func (r *goScopeReader) names(n *sitter.Node, typ goTypeRef, values *sitter.Node, from uint32, in goScopeBlock) {
 	if n == nil {
 		return
 	}
@@ -262,51 +303,100 @@ func (r *goScopeReader) names(n *sitter.Node, typ string, values *sitter.Node, f
 
 // valueType infers the type of the i-th of the count values an expression
 // yields, and the service when it makes a gRPC client stub.
-func (r *goScopeReader) valueType(value *sitter.Node, i, count int) (typ, grpcService string) {
+func (r *goScopeReader) valueType(value *sitter.Node, i, count int) (typ goTypeRef, grpcService string) {
 	if value == nil {
-		return "", ""
+		return goTypeRef{}, ""
 	}
 	if value.Type() == "call_expression" {
 		if fn := value.ChildByFieldName("function"); fn != nil && fn.Type() == "identifier" {
 			name := fn.Content(r.src)
 			if _, local := goVarInScope(r.vars[name], value.StartByte()); local {
-				return "", ""
+				return goTypeRef{}, ""
 			}
 			if def := r.funcs[name]; def != nil {
-				if results := goResultTypes(def, r.src); len(results) == count {
+				if results := goResultTypes(def, r.src, r.imports); len(results) == count {
 					return results[i], ""
 				}
-				return "", ""
+				return goTypeRef{}, ""
 			}
 		}
 	}
 	if i > 0 {
-		return "", ""
+		return r.callResult(value, i), ""
 	}
 	if value.Type() == "type_assertion_expression" {
-		return goVarTypeName(value.ChildByFieldName("type"), r.src), ""
+		return goVarType(value.ChildByFieldName("type"), r.src, r.imports), ""
 	}
 	grpcService, _ = goGRPCServiceFromConstructor(value, r.src)
-	return inferTypeFromGoExpr(value, r.src), grpcService
+	if typ = r.exprType(value); typ.name == "" {
+		typ = r.callResult(value, 0)
+	}
+	return typ, grpcService
+}
+
+// callResult refers to result i of the function value calls, when that is one
+// of another file or package.
+func (r *goScopeReader) callResult(value *sitter.Node, i int) goTypeRef {
+	if value.Type() != "call_expression" {
+		return goTypeRef{}
+	}
+	fn := value.ChildByFieldName("function")
+	if fn == nil {
+		return goTypeRef{}
+	}
+	switch fn.Type() {
+	case "identifier": // valueType has excluded local names
+		if name := fn.Content(r.src); !isGoBuiltinOrKeyword(name) {
+			return goTypeRef{fn: name, result: i}
+		}
+	case "selector_expression":
+		pkg := fn.ChildByFieldName("operand").Content(r.src)
+		if _, local := goVarInScope(r.vars[pkg], value.StartByte()); !local && r.imports[pkg] != "" {
+			return goTypeRef{fn: fn.ChildByFieldName("field").Content(r.src), pkg: r.imports[pkg], result: i}
+		}
+	}
+	return goTypeRef{}
+}
+
+// exprType infers the type of a composite literal, its address or, by the
+// NewFoo convention, a constructor call.
+func (r *goScopeReader) exprType(value *sitter.Node) goTypeRef {
+	if value.Type() == "unary_expression" {
+		value = firstChildOfType(value, "composite_literal")
+	}
+	switch {
+	case value == nil:
+		return goTypeRef{}
+	case value.Type() == "composite_literal":
+		return goVarType(value.ChildByFieldName("type"), r.src, r.imports)
+	}
+	typ := goTypeRef{name: inferTypeFromGoExpr(value, r.src)}
+	if fn := value.ChildByFieldName("function"); typ.name != "" && fn != nil && fn.Type() == "selector_expression" {
+		pkg := fn.ChildByFieldName("operand").Content(r.src)
+		if _, local := goVarInScope(r.vars[pkg], value.StartByte()); !local {
+			typ.pkg = r.imports[pkg]
+		}
+	}
+	return typ
 }
 
 // goResultTypes returns the type name of each result a function declares. A
 // generic function's results can depend on the call, so it has none.
-func goResultTypes(def *sitter.Node, src []byte) []string {
+func goResultTypes(def *sitter.Node, src []byte, imports map[string]string) []goTypeRef {
 	result := def.ChildByFieldName("result")
 	if result == nil || def.ChildByFieldName("type_parameters") != nil {
 		return nil
 	}
 	if result.Type() != "parameter_list" {
-		return []string{goVarTypeName(result, src)}
+		return []goTypeRef{goVarType(result, src, imports)}
 	}
-	var types []string
+	var types []goTypeRef
 	for i, count := 0, int(result.NamedChildCount()); i < count; i++ {
 		decl := result.NamedChild(i)
 		if decl == nil || decl.Type() != "parameter_declaration" {
 			continue
 		}
-		typ, names := goVarTypeName(decl.ChildByFieldName("type"), src), 0
+		typ, names := goVarType(decl.ChildByFieldName("type"), src, imports), 0
 		for j, children := 0, int(decl.NamedChildCount()); j < children; j++ {
 			if c := decl.NamedChild(j); c != nil && c.Type() == "identifier" {
 				names++
@@ -319,10 +409,22 @@ func goResultTypes(def *sitter.Node, src []byte) []string {
 	return types
 }
 
-// goVarTypeName returns the name of the type a variable of the written type
-// calls methods on: without pointer, package and type arguments, and "" for
-// a type without a name or a predeclared one.
-func goVarTypeName(n *sitter.Node, src []byte) string {
+// goResultTypeNames is goResultTypes for graph.MetaResultTypes.
+func goResultTypeNames(def *sitter.Node, src []byte, imports map[string]string) (names []string) {
+	named := false
+	for _, typ := range goResultTypes(def, src, imports) {
+		names, named = append(names, typ.String()), named || typ.name != ""
+	}
+	if !named {
+		return nil
+	}
+	return names
+}
+
+// goVarType returns the type a variable of the written type calls methods on:
+// without pointer and type arguments, and without a name for a type that has
+// none or is predeclared.
+func goVarType(n *sitter.Node, src []byte, imports map[string]string) (typ goTypeRef) {
 	for n != nil {
 		switch n.Type() {
 		case "pointer_type", "parenthesized_type":
@@ -330,14 +432,18 @@ func goVarTypeName(n *sitter.Node, src []byte) string {
 		case "generic_type":
 			n = n.ChildByFieldName("type")
 		case "qualified_type":
+			typ.pkg = imports[n.ChildByFieldName("package").Content(src)]
 			n = n.ChildByFieldName("name")
 		case "type_identifier":
-			return normalizeGoTypeName(n.Content(src))
+			if typ.name = normalizeGoTypeName(n.Content(src)); typ.name == "" {
+				return goTypeRef{}
+			}
+			return typ
 		default:
-			return ""
+			return goTypeRef{}
 		}
 	}
-	return ""
+	return goTypeRef{}
 }
 
 // typeSwitch reads `switch x := v.(type)`. Each clause declares its own x: of
@@ -356,7 +462,7 @@ func (r *goScopeReader) typeSwitch(n *sitter.Node, in goScopeBlock) {
 		}
 		clause := r.open(c)
 		if alias != nil {
-			typ := ""
+			var typ goTypeRef
 			if kind == "type_case" {
 				typ = r.clauseType(c)
 			}
@@ -366,8 +472,8 @@ func (r *goScopeReader) typeSwitch(n *sitter.Node, in goScopeBlock) {
 	}
 }
 
-// clauseType returns the type a type switch clause names, "" for several.
-func (r *goScopeReader) clauseType(clause *sitter.Node) string {
+// clauseType returns the type a type switch clause names, none for several.
+func (r *goScopeReader) clauseType(clause *sitter.Node) goTypeRef {
 	var typ *sitter.Node
 	for i, count := 0, int(clause.ChildCount()); i < count; i++ {
 		if clause.FieldNameForChild(i) != "type" {
@@ -378,14 +484,14 @@ func (r *goScopeReader) clauseType(clause *sitter.Node) string {
 			continue
 		}
 		if typ != nil {
-			return ""
+			return goTypeRef{}
 		}
 		typ = c
 	}
 	if typ == nil || typ.Content(r.src) == "nil" {
-		return ""
+		return goTypeRef{}
 	}
-	return goVarTypeName(typ, r.src)
+	return goVarType(typ, r.src, r.imports)
 }
 
 // literals reads the function literals inside n.

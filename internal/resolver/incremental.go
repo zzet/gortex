@@ -67,7 +67,9 @@ func (r *Resolver) SetIncrementalSkip(priorUnresolved []*graph.Edge) {
 // reference produces the same key and is recognised as a carry-over.
 func (r *Resolver) edgeShape(e *graph.Edge) string {
 	name := identifierFromTarget(graph.UnresolvedName(e.To))
-	return e.From + "\x1f" + string(e.Kind) + "\x1f" + edgeReceiverType(e) + "\x1f" + name
+	receiverImport, _ := e.Meta[graph.MetaReceiverImport].(string)
+	receiverFunc, _ := e.Meta[graph.MetaReceiverFunc].(string)
+	return e.From + "\x1f" + string(e.Kind) + "\x1f" + edgeReceiverType(e) + "\x1f" + receiverFunc + "\x1f" + receiverImport + "\x1f" + name
 }
 
 // incrementalSkipped reports whether an unresolved edge should be left for the
@@ -76,6 +78,10 @@ func (r *Resolver) incrementalSkipped(e *graph.Edge) bool {
 	if r.incrementalSkip == nil || e == nil || jsCallHasScopeEvidence(e) {
 		return false
 	}
-	_, ok := r.incrementalSkip[r.edgeShape(e)]
+	shape := r.edgeShape(e)
+	if _, reopened := r.goReopened[shape]; reopened {
+		return false
+	}
+	_, ok := r.incrementalSkip[shape]
 	return ok
 }

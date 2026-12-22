@@ -650,6 +650,7 @@ func TestRefusedOutgoingIncrementalDoesNotLeakMutatedFrontierIntoAttribution(t *
 				{ID: "a/caller.go::Run", Kind: graph.KindFunction, Name: "Run", FilePath: "a/caller.go", Language: "go"},
 				{ID: "a/caller.go::Run#local:x", Kind: graph.KindLocal, Name: "x", FilePath: "a/caller.go", Language: "go", StartLine: 2},
 				{ID: "b/other.go", Kind: graph.KindFile, Name: "other.go", FilePath: "b/other.go", Language: "go"},
+				{ID: "b/other.go::T", Kind: graph.KindType, Name: "T", FilePath: "b/other.go", Language: "go"},
 				{ID: "b/other.go::T.Foo", Kind: graph.KindMethod, Name: "Foo", FilePath: "b/other.go", Language: "go", Meta: map[string]any{"receiver": "T"}},
 				// Second same-name method makes untyped EdgeArgOf ambiguous during outgoing
 				// resolution so it stays unresolved::*.Foo and would be misbound by

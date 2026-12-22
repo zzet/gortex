@@ -3,6 +3,8 @@ package languages
 import (
 	"bytes"
 	"fmt"
+	"path"
+	"regexp"
 	"strings"
 	"unicode"
 
@@ -411,7 +413,7 @@ func (e *GoExtractor) ExtractWithOptions(filePath string, src []byte, opts parse
 	// temporal detectors canonicalise a matching receiver to "workflow" so
 	// an aliased `import wf "go.temporal.io/sdk/workflow"` is recognised.
 	wfAlias := goWorkflowReceiverAlias(root, src)
-	scopes := &goScopes{src: src, pkg: typeEnv{}, funcs: map[string]*sitter.Node{}}
+	scopes := &goScopes{src: src, imports: imports, pkg: map[string]goTypeRef{}, funcs: map[string]*sitter.Node{}}
 	// paramNamesByFunc: function/method ID → set of its parameter names. Used
 	// by the Temporal wrapper detector to recognise a dispatch whose name
 	// is a forwarded parameter.
@@ -464,10 +466,10 @@ func (e *GoExtractor) ExtractWithOptions(filePath string, src []byte, opts parse
 			scopes.addRegion(m.Captures["method.def"].Node)
 
 		case m.Captures["typedef.def"] != nil:
-			e.emitTypeDecl(m, filePath, fileID, src, result, seenTypeName)
+			e.emitTypeDecl(m, filePath, fileID, src, result, imports, seenTypeName)
 
 		case m.Captures["alias.def"] != nil:
-			e.emitTypeAlias(m, filePath, fileID, src, result, seenTypeName)
+			e.emitTypeAlias(m, filePath, fileID, src, result, imports, seenTypeName)
 
 		case m.Captures["import.spec"] != nil:
 			e.emitImport(m, filePath, fileID, result, imports, fileNode)
@@ -1078,19 +1080,20 @@ func (e *GoExtractor) ExtractWithOptions(filePath string, src []byte, opts parse
 			}
 		}
 		if base == c.receiver {
-			if baseType != "" {
+			if baseType.known() {
 				if edge.Meta == nil {
 					edge.Meta = map[string]any{}
 				}
-				edge.Meta["receiver_type"] = baseType
+				baseType.stamp(edge.Meta)
 			}
-		} else if hidden && baseType == "" {
-			// A chain that starts at a variable of unknown type: the function
-			// or type of the same name does not start it.
+		} else if hidden && baseType.name == "" || baseType.pkg != "" {
+			// A chain that starts at a variable of unknown type, or of another
+			// package's: this file's function or type of the same name does
+			// not start it.
 		} else if strings.Contains(c.receiver, ".") || strings.Contains(c.receiver, "(") {
 			var env typeEnv
-			if baseType != "" {
-				env = typeEnv{base: baseType}
+			if baseType.name != "" {
+				env = typeEnv{base: baseType.name}
 			}
 			stampFactoryChainReceiver(edge, c.receiver, resolveChainType(c.receiver, env, result))
 		}
@@ -1177,8 +1180,9 @@ func (e *GoExtractor) ExtractWithOptions(filePath string, src []byte, opts parse
 			From: callerID, To: "unresolved::*." + v.field,
 			Kind: v.kind, FilePath: filePath, Line: v.line,
 		}
-		if recvType, _ := scopes.typeAt(v.receiver, v.receiverPos); recvType != "" {
-			edge.Meta = map[string]any{"receiver_type": recvType}
+		if recvType, _ := scopes.typeAt(v.receiver, v.receiverPos); recvType.known() {
+			edge.Meta = map[string]any{}
+			recvType.stamp(edge.Meta)
 		}
 		result.Edges = append(result.Edges, edge)
 	}
@@ -1223,8 +1227,9 @@ func (e *GoExtractor) ExtractWithOptions(filePath string, src []byte, opts parse
 			From: callerID, To: "unresolved::*." + v.field,
 			Kind: v.kind, FilePath: filePath, Line: v.line,
 		}
-		if recvType, _ := scopes.typeAt(v.receiver, v.receiverPos); recvType != "" {
-			edge.Meta = map[string]any{"receiver_type": recvType}
+		if recvType, _ := scopes.typeAt(v.receiver, v.receiverPos); recvType.known() {
+			edge.Meta = map[string]any{}
+			recvType.stamp(edge.Meta)
 		}
 		result.Edges = append(result.Edges, edge)
 	}
@@ -1268,8 +1273,9 @@ func (e *GoExtractor) ExtractWithOptions(filePath string, src []byte, opts parse
 			From: callerID, To: "unresolved::*." + v.field,
 			Kind: v.kind, FilePath: filePath, Line: v.line,
 		}
-		if recvType, _ := scopes.typeAt(v.receiver, v.receiverPos); recvType != "" {
-			edge.Meta = map[string]any{"receiver_type": recvType}
+		if recvType, _ := scopes.typeAt(v.receiver, v.receiverPos); recvType.name != "" {
+			edge.Meta = map[string]any{}
+			recvType.stamp(edge.Meta)
 		}
 		result.Edges = append(result.Edges, edge)
 	}
@@ -1337,6 +1343,9 @@ func (e *GoExtractor) emitFunction(m parser.QueryResult, filePath, fileID string
 	}
 	if tp := goTypeParams(def.Node, src); len(tp) > 0 {
 		node.Meta["type_params"] = tp
+	}
+	if types := goResultTypeNames(def.Node, src, imports); types != nil {
+		node.Meta[graph.MetaResultTypes] = types
 	}
 	declStartByte := int(def.Node.StartByte())
 	if doc := ExtractDocAboveByte(src, declStartByte, DocLangSlashSlash); doc != "" {
@@ -1659,7 +1668,7 @@ func goTypeDoc(src []byte, decl, def *parser.CapturedNode) string {
 // emitTypeDecl handles the generic `type X <body>` form. The body node
 // discriminates struct vs interface vs named primitive — interfaces
 // carry their method-signature set in Meta for structural inference.
-func (e *GoExtractor) emitTypeDecl(m parser.QueryResult, filePath, fileID string, src []byte, result *parser.ExtractionResult, seen map[string]bool) {
+func (e *GoExtractor) emitTypeDecl(m parser.QueryResult, filePath, fileID string, src []byte, result *parser.ExtractionResult, imports map[string]string, seen map[string]bool) {
 	name := m.Captures["typedef.name"].Text
 	if seen[name] {
 		return
@@ -1688,6 +1697,11 @@ func (e *GoExtractor) emitTypeDecl(m parser.QueryResult, filePath, fileID string
 			isStruct = true
 		}
 	}
+	if isStruct || isInterface {
+		if embeds := goEmbeds(body.Node, src, imports); len(embeds) > 0 {
+			node.Meta[graph.MetaEmbeds] = embeds
+		}
+	}
 	if doc := goTypeDoc(src, decl, def); doc != "" {
 		node.Meta["doc"] = doc
 	}
@@ -1706,7 +1720,7 @@ func (e *GoExtractor) emitTypeDecl(m parser.QueryResult, filePath, fileID string
 		From: fileID, To: id, Kind: graph.EdgeDefines, FilePath: filePath, Line: def.StartLine + 1,
 	})
 	if isStruct {
-		emitGoStructFields(body.Node, src, id, name, filePath, fileID, result)
+		emitGoStructFields(body.Node, src, id, name, filePath, fileID, imports, result)
 		// ORM model attribution: emit EdgeModelsTable when the struct
 		// carries gorm tags or embeds gorm.Model. Runs after field
 		// emission so the field metadata is in place for downstream
@@ -1765,7 +1779,7 @@ func isExtendsNewtypeBody(t string) bool {
 // MemberOf edge to its owner type and a Defines edge from the file.
 // Embedded fields (anonymous struct/interface inclusion) emit a single
 // field node named after the embedded type.
-func emitGoStructFields(structNode *sitter.Node, src []byte, ownerID, ownerName, filePath, fileID string, result *parser.ExtractionResult) {
+func emitGoStructFields(structNode *sitter.Node, src []byte, ownerID, ownerName, filePath, fileID string, imports map[string]string, result *parser.ExtractionResult) {
 	if structNode == nil {
 		return
 	}
@@ -1821,14 +1835,14 @@ func emitGoStructFields(structNode *sitter.Node, src []byte, ownerID, ownerName,
 		}
 		if len(nameNodes) > 0 {
 			for _, nm := range nameNodes {
-				emitGoFieldNode(decl, nm, nm.Content(src), fieldType, ownerID, ownerName, filePath, fileID, src, result)
+				emitGoFieldNode(decl, nm, nm.Content(src), fieldType, ownerID, ownerName, filePath, fileID, src, imports, result)
 			}
 			continue
 		}
 		// Embedded field: type itself is the field name.
 		if typeNode != nil {
 			if fieldName := embeddedFieldName(typeNode, src); fieldName != "" {
-				emitGoFieldNode(decl, typeNode, fieldName, fieldType, ownerID, ownerName, filePath, fileID, src, result)
+				emitGoFieldNode(decl, typeNode, fieldName, fieldType, ownerID, ownerName, filePath, fileID, src, imports, result)
 				// Composition signal: the owning type embeds another
 				// type. Distinct from EdgeExtends (newtype) and from
 				// the field's MemberOf — gives blast-radius walks
@@ -1848,7 +1862,7 @@ func emitGoStructFields(structNode *sitter.Node, src []byte, ownerID, ownerName,
 	}
 }
 
-func emitGoFieldNode(decl, anchor *sitter.Node, fieldName, fieldType, ownerID, ownerName, filePath, fileID string, src []byte, result *parser.ExtractionResult) {
+func emitGoFieldNode(decl, anchor *sitter.Node, fieldName, fieldType, ownerID, ownerName, filePath, fileID string, src []byte, imports map[string]string, result *parser.ExtractionResult) {
 	id := filePath + "::" + ownerName + "." + fieldName
 	startLine := int(anchor.StartPoint().Row) + 1
 	endLine := int(decl.EndPoint().Row) + 1
@@ -1858,6 +1872,9 @@ func emitGoFieldNode(decl, anchor *sitter.Node, fieldName, fieldType, ownerID, o
 	}
 	if fieldType != "" {
 		meta["field_type"] = fieldType
+		if typ := goVarType(decl.ChildByFieldName("type"), src, imports); typ.pkg != "" {
+			meta[graph.MetaFieldTypeImport] = typ.pkg
+		}
 	}
 	if doc := ExtractDocAboveByte(src, int(anchor.StartByte()), DocLangSlashSlash); doc != "" {
 		meta["doc"] = doc
@@ -1911,7 +1928,7 @@ func embeddedFieldName(typeNode *sitter.Node, src []byte) string {
 	return ""
 }
 
-func (e *GoExtractor) emitTypeAlias(m parser.QueryResult, filePath, fileID string, src []byte, result *parser.ExtractionResult, seen map[string]bool) {
+func (e *GoExtractor) emitTypeAlias(m parser.QueryResult, filePath, fileID string, src []byte, result *parser.ExtractionResult, imports map[string]string, seen map[string]bool) {
 	name := m.Captures["alias.name"].Text
 	if seen[name] {
 		return
@@ -1945,6 +1962,9 @@ func (e *GoExtractor) emitTypeAlias(m parser.QueryResult, filePath, fileID strin
 	// callers in the alias case but breaks promoted method sets in
 	// the newtype case — agents need to distinguish.
 	if aliasType, ok := m.Captures["alias.type"]; ok && aliasType != nil {
+		if typ := goVarType(aliasType.Node, src, imports); typ.name != "" {
+			node.Meta[graph.MetaEmbeds] = []string{typ.String()}
+		}
 		if target := canonicalizeGoTypeRef(aliasType.Text); target != "" {
 			result.Edges = append(result.Edges, &graph.Edge{
 				From:     id,
@@ -2005,7 +2025,7 @@ func (e *GoExtractor) emitImport(m parser.QueryResult, filePath, fileID string, 
 		if i := strings.LastIndex(importPath, "/"); i >= 0 {
 			displayName = importPath[i+1:]
 		}
-		mapAlias = displayName
+		mapAlias = goImportName(importPath)
 	}
 
 	importNodeID := filePath + "::import::" + importPath
@@ -2056,6 +2076,25 @@ func (e *GoExtractor) emitImport(m parser.QueryResult, filePath, fileID string, 
 	imports[mapAlias] = importPath
 }
 
+// goImportName returns the name an import without an alias introduces: the
+// path's last element, without a version (`k8s.io/klog/v2`,
+// `gopkg.in/yaml.v3`). A package whose clause differs from its directory is
+// not recognised.
+func goImportName(importPath string) string {
+	dir, name := path.Split(importPath)
+	if goMajorVersion.MatchString(name) && dir != "" {
+		name = path.Base(dir)
+	}
+	if strings.HasPrefix(importPath, "gopkg.in/") {
+		if i := strings.LastIndex(name, ".v"); i > 0 {
+			name = name[:i]
+		}
+	}
+	return name
+}
+
+var goMajorVersion = regexp.MustCompile(`^v[0-9]+$`)
+
 // isExternalGoImport returns true when the import path doesn't look
 // like a stdlib import. Heuristic: the first path segment contains a
 // dot — i.e. it's a module path like `github.com/...` or
@@ -2084,8 +2123,8 @@ func (e *GoExtractor) emitVar(m parser.QueryResult, filePath, fileID string, res
 	}
 	scopes.addRegion(def.Node)
 	if typeCap := m.Captures["var.type"]; typeCap != nil {
-		if typeName := goVarTypeName(typeCap.Node, scopes.src); typeName != "" {
-			scopes.pkg[name] = typeName
+		if typ := goVarType(typeCap.Node, scopes.src, scopes.imports); typ.name != "" {
+			scopes.pkg[name] = typ
 		}
 	}
 	id := filePath + "::" + name
@@ -2527,7 +2566,7 @@ func goGRPCImplType(node *sitter.Node, src []byte, scopes *goScopes) string {
 		return normalizeGoTypeName(inferTypeFromGoExpr(node, src))
 	case "identifier":
 		typ, _ := scopes.typeAt(node.Content(src), node.StartByte())
-		return normalizeGoTypeName(typ)
+		return typ.name
 	}
 	return ""
 }
@@ -2706,6 +2745,36 @@ func extractInterfaceMethods(ifaceNode *sitter.Node, src []byte) []string {
 		}
 	}
 	return methods
+}
+
+// goEmbeds returns the types a struct or interface body embeds, as
+// graph.MetaEmbeds spells them.
+func goEmbeds(body *sitter.Node, src []byte, imports map[string]string) []string {
+	var embeds []string
+	add := func(n *sitter.Node) {
+		if typ := goVarType(n, src, imports); typ.name != "" {
+			embeds = append(embeds, typ.String())
+		}
+	}
+	list := body
+	if body.Type() == "struct_type" {
+		if list = firstChildOfType(body, "field_declaration_list"); list == nil {
+			return nil
+		}
+	}
+	for i, count := 0, int(list.NamedChildCount()); i < count; i++ {
+		switch c := list.NamedChild(i); c.Type() {
+		case "field_declaration":
+			if c.ChildByFieldName("name") == nil {
+				add(c.ChildByFieldName("type"))
+			}
+		case "type_elem":
+			if c.NamedChildCount() == 1 { // a union has no methods to promote
+				add(c.NamedChild(0))
+			}
+		}
+	}
+	return embeds
 }
 
 // extractEmbeddedInterfaceTypes walks the children of an

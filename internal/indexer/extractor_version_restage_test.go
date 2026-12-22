@@ -577,11 +577,13 @@ type Beta struct{}
 func (*Beta) Run() {}
 func a() { s := &Alpha{}; s.Run() }
 func b() { s := &Beta{}; s.Run() }
+type Gamma struct{ external.Runner }
+func c(g *Gamma) { g.Run() }
 `)
 	store := &indexStateStore{Store: graph.New()}
 	callees := func() map[string]string {
 		out := map[string]string{}
-		for _, from := range []string{"p.go::a", "p.go::b"} {
+		for _, from := range []string{"p.go::a", "p.go::b", "p.go::c"} {
 			for _, e := range store.GetOutEdges(from) {
 				if e.Kind == graph.EdgeCalls {
 					out[from] = e.To
@@ -598,7 +600,15 @@ func b() { s := &Beta{}; s.Run() }
 	old := index(lastTypeWins{languages.NewGoExtractor()})
 	_, err := old.Index(dir)
 	require.NoError(t, err)
-	require.Equal(t, map[string]string{"p.go::a": "p.go::Beta.Run", "p.go::b": "p.go::Beta.Run"}, callees())
+	// A call whose receiver type was right, bound to another type's method.
+	for _, e := range store.GetOutEdges("p.go::c") {
+		if e.Kind == graph.EdgeCalls {
+			from := e.To
+			e.To, e.Origin = "p.go::Beta.Run", graph.OriginASTInferred
+			store.ReindexEdges([]graph.EdgeReindex{{Edge: e, OldTo: from}})
+		}
+	}
+	require.Equal(t, map[string]string{"p.go::a": "p.go::Beta.Run", "p.go::b": "p.go::Beta.Run", "p.go::c": "p.go::Beta.Run"}, callees())
 	state, found, err := store.GetRepoIndexState("")
 	require.NoError(t, err)
 	require.True(t, found)
@@ -610,7 +620,7 @@ func b() { s := &Beta{}; s.Run() }
 	result, err := upgraded.IncrementalReindexPaths(dir, nil)
 	require.NoError(t, err)
 	require.Equal(t, 1, result.StaleFileCount)
-	require.Equal(t, map[string]string{"p.go::a": "p.go::Alpha.Run", "p.go::b": "p.go::Beta.Run"}, callees())
+	require.Equal(t, map[string]string{"p.go::a": "p.go::Alpha.Run", "p.go::b": "p.go::Beta.Run", "p.go::c": "unresolved::*.Run"}, callees())
 }
 
 // TestIncrementalReindex_NonMerkleVersionCurrentNoRestage: a stored row

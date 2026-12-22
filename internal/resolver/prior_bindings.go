@@ -2,6 +2,7 @@ package resolver
 
 import (
 	"strconv"
+	"strings"
 
 	"github.com/zzet/gortex/internal/graph"
 )
@@ -123,6 +124,9 @@ func (r *Resolver) priorBindingFor(edge *graph.Edge) (PriorBinding, bool) {
 	// An edit can add a shadow while the call keeps its line and spelling.
 	if edge == nil || !graph.IsUnresolvedTarget(edge.To) || jsCallHasScopeEvidence(edge) || r.incrementalSkipped(edge) {
 		return PriorBinding{}, false
+	}
+	if r.goReopened != nil && strings.HasSuffix(edge.FilePath, ".go") && strings.Contains(edge.To, graph.UnresolvedMarker+"*.") {
+		return PriorBinding{}, false // a type it goes through may have changed
 	}
 	binding, ok := r.priorBindings[PriorBindingKey(edge.From, edge.Kind, edge.Line, edge.To)]
 	if !ok || binding.To == "" {

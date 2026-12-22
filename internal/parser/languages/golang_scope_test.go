@@ -1,6 +1,8 @@
 package languages
 
 import (
+	"reflect"
+	"strings"
 	"testing"
 
 	"github.com/zzet/gortex/internal/graph"
@@ -229,5 +231,101 @@ func g() { impl := pick(); pb.RegisterItemsServer(srv, impl) }
 	}
 	if len(impls) != 2 || impls["Users"] != "Alpha" || impls["Orders"] != "Beta" {
 		t.Errorf("registered implementations = %v", impls)
+	}
+}
+
+// A receiver keeps the import path of the package its type is written with, and
+// a type records what it embeds.
+func TestGoReceiverImportAndEmbeds(t *testing.T) {
+	res, err := NewGoExtractor().Extract("p.go", []byte(`package p
+import (
+	"example.com/app/store"
+	core "example.com/api/core/v1"
+	"example.com/log/v2"
+	"gopkg.in/yaml.v3"
+)
+var shared store.Store
+type Plain struct{ field core.Node }
+type Mixed struct { *core.Node; store.List[int]; Plain; named Plain }
+type Iface interface { core.Getter; Plain2; M(); ~int | string }
+type Same = store.Store
+func a(n *core.Node) { n.Param() }
+func b() { s := store.NewStore(); s.Constructed() }
+func c() { s := &store.Store{}; s.Literal(); s.Get().Chained() }
+func d() { shared.Package() }
+func e(p *Plain) { p.Local() }
+func f(store *Plain) { s := store.NewStore(); s.Hidden() }
+func g() { log.Info() }
+func h() { yaml.Marshal() }
+func i() { s := store.Open(); s.OfImported() }
+func j() { _, s := load(); s.LaterResult() }
+func k(load func() any) { s := load(); s.OfLocal() }
+func l() { b := len("x"); b.OfBuiltin() }
+func result() (*store.Store, []Plain, error) { return nil, nil, nil }
+func NewX() *Plain { return nil }
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	receivers, functions := map[string][2]string{}, map[string][2]string{}
+	targets := map[string]bool{}
+	for _, e := range res.Edges {
+		if e.Kind != graph.EdgeCalls {
+			continue
+		}
+		targets[e.To] = true
+		typ, _ := e.Meta["receiver_type"].(string)
+		pkg, _ := e.Meta[graph.MetaReceiverImport].(string)
+		method := strings.TrimPrefix(e.To, "unresolved::*.")
+		receivers[method] = [2]string{typ, pkg}
+		if fn, ok := e.Meta[graph.MetaReceiverFunc].(string); ok {
+			functions[method] = [2]string{fn, pkg}
+		}
+	}
+	if want := map[string][2]string{
+		"OfImported":  {"Open", "example.com/app/store"},
+		"LaterResult": {"load#1", ""},
+	}; !reflect.DeepEqual(functions, want) {
+		t.Errorf("receivers from functions = %v, want %v", functions, want)
+	}
+	for method, want := range map[string][2]string{
+		"Param":       {"Node", "example.com/api/core/v1"},
+		"Constructed": {"Store", "example.com/app/store"},
+		"Literal":     {"Store", "example.com/app/store"},
+		"Chained":     {"", ""},
+		"Package":     {"Store", "example.com/app/store"},
+		"Local":       {"Plain", ""},
+		"Hidden":      {"Store", ""},
+	} {
+		if receivers[method] != want {
+			t.Errorf("%s: receiver = %v, want %v", method, receivers[method], want)
+		}
+	}
+	for _, to := range []string{
+		"unresolved::extern::example.com/log/v2::Info",
+		"unresolved::extern::gopkg.in/yaml.v3::Marshal",
+	} {
+		if !targets[to] {
+			t.Errorf("no call to %s", to)
+		}
+	}
+	embeds := map[string][]string{}
+	for _, n := range res.Nodes {
+		if n.ID == "p.go::Plain.field" && n.Meta[graph.MetaFieldTypeImport] != "example.com/api/core/v1" {
+			t.Errorf("field type import = %v", n.Meta[graph.MetaFieldTypeImport])
+		}
+		if want := []string{"example.com/app/store.Store", "", ""}; n.Name == "result" && !reflect.DeepEqual(n.Meta[graph.MetaResultTypes], want) {
+			t.Errorf("result types = %v, want %v", n.Meta[graph.MetaResultTypes], want)
+		}
+		if v, ok := n.Meta[graph.MetaEmbeds].([]string); ok {
+			embeds[n.Name] = v
+		}
+	}
+	if want := map[string][]string{
+		"Mixed": {"example.com/api/core/v1.Node", "example.com/app/store.List", "Plain"},
+		"Iface": {"example.com/api/core/v1.Getter", "Plain2"},
+		"Same":  {"example.com/app/store.Store"},
+	}; !reflect.DeepEqual(embeds, want) {
+		t.Errorf("embeds = %v, want %v", embeds, want)
 	}
 }

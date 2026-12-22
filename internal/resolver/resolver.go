@@ -572,6 +572,9 @@ type Resolver struct {
 	// remaining generation-local; clearLookupCache tears it down on every page
 	// and interleaving resolver mutation boundary.
 	missingNodeByID map[string]struct{}
+	// goPromotedMemo keeps goPromotedMethods' answers for the current page.
+	goPromotedMu   sync.Mutex
+	goPromotedMemo map[string]int
 
 	nodesByName     map[string][]*graph.Node
 	nodesByQualName map[string][]*graph.Node
@@ -676,6 +679,10 @@ type Resolver struct {
 	// around one incremental file resolve; nil on every other pass.
 	priorDeclarations map[string]DeclarationSurface
 	incomingCarried   *incomingCarry
+	// goReopened holds the shapes of the Go method calls the mutation can
+	// move, nil when it changed no declaration they depend on
+	// (reopenGoCallsLocked). It lasts one incremental file resolve.
+	goReopened map[string]struct{}
 	// evidenceScopingOff is the configuration turning evidence scoping off
 	// (SetEvidenceScoping(false)); the zero value is on. EvidenceScopeEnv
 	// overrides it.
@@ -3708,6 +3715,9 @@ func (r *Resolver) clearLookupCache() {
 	r.namesMiss = nil
 	r.namesMissMu.Unlock()
 	r.clearImportEvidence()
+	r.goPromotedMu.Lock()
+	r.goPromotedMemo = nil
+	r.goPromotedMu.Unlock()
 	r.csharpNSMu.Lock()
 	r.csharpNSByFile = nil
 	r.csharpNSMu.Unlock()
@@ -3980,7 +3990,15 @@ func (r *Resolver) ResolveFileAndIncoming(filePath string) *ResolveStats {
 	// graph that no-op cost can be minutes and holds the shared resolver lock
 	// for the whole duration.
 	pendingStarted := time.Now()
+	reopened := r.reopenGoCallsLocked([]string{filePath})
+	reopenDuration := time.Since(pendingStarted)
+	defer func() { r.goReopened = nil }()
+	if stats.WriteRefused {
+		r.notePendingAttributionFilesLocked([]string{filePath})
+		return stats
+	}
 	frontier := r.collectIncrementalFileFrontier([]string{filePath})
+	frontier.pending = append(frontier.pending, reopened...)
 	r.incomingCarried = frontier.carry
 	defer func() { r.incomingCarried = nil }()
 	pending := frontier.pending
@@ -4046,7 +4064,7 @@ func (r *Resolver) ResolveFileAndIncoming(filePath string) *ResolveStats {
 	defer r.clearLookupCache()
 
 	forwardStarted := time.Now()
-	r.resolveFileEdgesLocked(filePath, stats)
+	r.resolveFileEdgesLocked(filePath, stats, reopened...)
 	forwardDuration := time.Since(forwardStarted)
 	if stats.WriteRefused {
 		r.notePendingAttributionFilesLocked([]string{filePath})
@@ -4075,6 +4093,8 @@ func (r *Resolver) ResolveFileAndIncoming(filePath string) *ResolveStats {
 			zap.Int("pending", len(pending)),
 			zap.Int("carried_keys", frontier.carriedKeys()),
 			zap.Int("carried_skipped", frontier.carriedSkipped),
+			zap.Int("go_reopened", len(reopened)),
+			zap.Duration("go_reopen", reopenDuration),
 			zap.Duration("pending_collect", pendingDuration),
 			zap.Duration("build_indexes", indexDuration),
 			zap.Duration("warm_lookup", warmDuration),
@@ -4369,6 +4389,8 @@ func (r *Resolver) resolveFilesAndIncoming(filePaths []string, observe func(star
 	var frontier incrementalFileFrontier
 	var lockDuration, visibilityDuration, pendingDuration, indexDuration, warmDuration time.Duration
 	var outgoingDuration, incomingDuration, attributionDuration time.Duration
+	var reopened []*graph.Edge
+	var reopenDuration time.Duration
 	outcome := "interrupted"
 	defer func() {
 		// A pass whose incoming leg was refused did not finish the work a
@@ -4389,8 +4411,10 @@ func (r *Resolver) resolveFilesAndIncoming(filePaths []string, observe func(star
 			zap.Int("carried_keys", frontier.carriedKeys()),
 			zap.Int("carried_skipped", frontier.carriedSkipped),
 			zap.Int("carried_admitted", frontier.carriedAdmitted),
+			zap.Int("go_reopened", len(reopened)),
 			zap.Duration("wait_lock", lockDuration),
 			zap.Duration("visibility", visibilityDuration),
+			zap.Duration("go_reopen", reopenDuration),
 			zap.Duration("pending_collect", pendingDuration),
 			zap.Duration("outgoing_collect", frontier.outgoingCollect),
 			zap.Duration("incoming_collect", frontier.incomingCollect),
@@ -4451,7 +4475,18 @@ func (r *Resolver) resolveFilesAndIncoming(filePaths []string, observe func(star
 	}
 
 	finish = r.startIncrementalPhase(logger, "pending_collect")
+	reopenStarted := time.Now()
+	reopened = r.reopenGoCallsLocked(filePaths)
+	reopenDuration = time.Since(reopenStarted)
+	defer func() { r.goReopened = nil }()
+	if stats.WriteRefused {
+		r.notePendingAttributionFilesLocked(filePaths)
+		outcome = "write_refused"
+		return stats
+	}
 	frontier = r.collectIncrementalFileFrontier(filePaths)
+	frontier.pending = append(frontier.pending, reopened...)
+	frontier.detached = append(frontier.detached, reopened...)
 	r.incomingCarried = frontier.carry
 	defer func() { r.incomingCarried = nil }()
 	pendingDuration = finish(
@@ -4763,7 +4798,8 @@ func (r *Resolver) fileOutEdges(filePath string) []*graph.Edge {
 // binds them, without the attribution tail — batch callers run the
 // attribution passes once after the whole batch instead of once per
 // file. Caller holds r.mu and has built the per-pass indexes.
-func (r *Resolver) resolveFileEdgesLocked(filePath string, stats *ResolveStats) {
+// extra edges, of other files, are bound with them.
+func (r *Resolver) resolveFileEdgesLocked(filePath string, stats *ResolveStats, extra ...*graph.Edge) {
 	nodesByFile := r.graph.GetFileNodesByPaths([]string{filePath})
 	ids := make([]string, 0, len(nodesByFile[filePath]))
 	for _, node := range nodesByFile[filePath] {
@@ -4772,7 +4808,7 @@ func (r *Resolver) resolveFileEdgesLocked(filePath string, stats *ResolveStats) 
 		}
 	}
 	byNode := r.graph.GetOutEdgesByNodeIDs(ids)
-	r.resolvePreparedFileEdgesLocked([]string{filePath}, nodesByFile, byNode, stats)
+	r.resolvePreparedFileEdgesLocked([]string{filePath}, nodesByFile, byNode, stats, extra...)
 }
 
 // resolvePreparedFileEdgesLocked resolves a preloaded multi-file frontier and
@@ -6897,6 +6933,10 @@ func (r *Resolver) resolveMethodCall(e *graph.Edge, methodName string, stats *Re
 			return
 		}
 		stats.Unresolved++
+		return
+	}
+	if strings.HasSuffix(e.FilePath, ".go") {
+		r.resolveGoMethodCall(e, methodName, rawCandidates, stats)
 		return
 	}
 

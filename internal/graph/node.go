@@ -36,6 +36,26 @@ const (
 	// MetaFileScopeType distinguishes a unique top-level Java declaration
 	// from nested types whose graph IDs also use the unqualified name.
 	MetaFileScopeType = "file_scope_type"
+	// MetaReceiverImport is the import path of the package a call's or
+	// selector's receiver_type was written with. It is absent for a type
+	// written without one: a type of the caller's package, unless the type
+	// was read from a signature, which keeps only the name.
+	MetaReceiverImport = "receiver_import"
+	// MetaReceiverFunc names the package function whose result a receiver of
+	// unknown type holds: "Load", or "Load#1" for a later result, counted from
+	// 0. MetaReceiverImport then is that function's package.
+	MetaReceiverFunc = "receiver_func"
+	// MetaResultTypes lists the types of a Go function's results, spelled as
+	// in MetaEmbeds, "" for one that is not a named type. It is absent when
+	// none is, or the function is generic.
+	MetaResultTypes = "result_types"
+	// MetaFieldTypeImport is the import path a Go field's type is qualified
+	// with; field_type has only the name the file gives the package.
+	MetaFieldTypeImport = "field_type_import"
+	// MetaEmbeds lists the types a Go struct or interface embeds, or the one
+	// an alias stands for: "Name" for a type of the same package,
+	// "import/path.Name" for another package's.
+	MetaEmbeds = "embeds"
 )
 
 type NodeKind string

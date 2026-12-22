@@ -996,6 +996,11 @@ func (r *Resolver) guardCrossPackageCallEdges(jobs []reindexJob, closure map[str
 		if !isBareNameCallTarget(j.oldTo) {
 			continue
 		}
+		// A caller of an interface does not import its implementations, and
+		// resolveGoInterfaceCall has checked the method set.
+		if j.edge.Meta["dispatch"] == "interface" && strings.HasSuffix(j.edge.FilePath, ".go") {
+			continue
+		}
 		callerFile := r.edgeCallerFile(j.edge)
 		callerNode := r.cachedGetNode(j.edge.From)
 		target := r.cachedGetNode(j.newTo)

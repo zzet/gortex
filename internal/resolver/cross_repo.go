@@ -2590,6 +2590,11 @@ func (cr *CrossRepoResolver) resolveMethodCall(e *graph.Edge, methodName string,
 		return
 	}
 
+	if strings.HasSuffix(e.FilePath, ".go") {
+		cr.resolveGoMethodCall(e, candidates, stats)
+		return
+	}
+
 	callerRepo := cr.callerRepoPrefix(e)
 	callerWS := cr.callerWorkspaceID(e)
 	receiverType := edgeReceiverType(e)
