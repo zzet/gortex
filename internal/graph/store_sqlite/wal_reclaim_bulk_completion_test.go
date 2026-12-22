@@ -323,11 +323,17 @@ func TestWALBulkPressureResetsDuringWriteStorm(t *testing.T) {
 	entered, release := stallReclaimCheckpointSync(t, ckpt)
 	unpark := sync.OnceFunc(func() { close(release) })
 	defer unpark()
-	done := make(chan struct{})
-	attempt := f2Async(t, func() walReclaimResult {
-		defer close(done)
-		return s.reclaimWALOnce(cfg, ckpt, path)
-	})
+	var done chan struct{}
+	var attempt func() walReclaimResult
+	reclaim := func() {
+		finished := make(chan struct{})
+		done = finished
+		attempt = f2Async(t, func() walReclaimResult {
+			defer close(finished)
+			return s.reclaimWALOnce(cfg, ckpt, path)
+		})
+	}
+	reclaim()
 	f2Wait(t, entered, "pressure copy during the storm")
 	write()
 	write()
@@ -340,7 +346,12 @@ func TestWALBulkPressureResetsDuringWriteStorm(t *testing.T) {
 		select {
 		case <-done:
 			res := attempt()
-			require.Equal(t, walReclaimReset, res.outcome, res.reason)
+			if res.outcome != walReclaimReset {
+				// A write that queued during the short hold takes it over, as it
+				// should. The storm goes on, and a later attempt has to fit.
+				reclaim()
+				continue
+			}
 			require.True(t, res.laneAtStart && res.laneAtEnd)
 			require.EqualValues(t, 1, s.WALCopyStats().PressureLaneResets)
 			require.Zero(t, s.WALReclaimStats().CycleCeilingRuns)
@@ -350,7 +361,8 @@ func TestWALBulkPressureResetsDuringWriteStorm(t *testing.T) {
 		case <-gap.C:
 			write()
 		case <-deadline.C:
-			t.Fatal("no pressure reset during the storm")
+			res := attempt()
+			t.Fatalf("no pressure reset during the storm; last attempt: %s", res.reason)
 		}
 	}
 }
