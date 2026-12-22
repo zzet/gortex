@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -447,4 +448,112 @@ func TestPhysicalBatchDoesNotInferCheckoutFromAbsolutePath(t *testing.T) {
 	require.Empty(t, requireRoutedBatchJournal(t, id).CheckoutID)
 	requireWorktreeBatchOriginals(t, f)
 	requireNoBatchTickets(t, f)
+}
+
+// Checkout authority is proven again before every rename. Once it is gone the
+// batch may neither install the next file nor restore the ones before it.
+func TestPhysicalBatchAuthorityChangeDuringInstall(t *testing.T) {
+	for _, kind := range []string{"branch", "removed"} {
+		t.Run(kind, func(t *testing.T) {
+			f := publicAdmissionFixture(t, "edit")
+			defer freezePhysicalBatchRoute(t, f, "cold")()
+			f.srv.ToolCallTimeout = -1 // keep the hook on the test's goroutine
+			var installs []string
+			f.srv.batchDurabilityOverride = &batchDurabilityOps{physicalStep: func(step, path string) {
+				if step != "before_replace" {
+					return
+				}
+				installs = append(installs, filepath.Base(path))
+				if len(installs) != 2 {
+					return
+				}
+				if kind == "branch" {
+					checkoutMutationGit(t, f.worktree, "switch", "-c", "other")
+					return
+				}
+				checkout, found, err := f.store.Catalog().GetCheckout(t.Context(), f.checkoutID)
+				require.NoError(t, err)
+				require.True(t, found)
+				checkout.State = store_sqlite.CheckoutStateRemovalGrace
+				require.NoError(t, f.store.Catalog().UpsertCheckout(t.Context(), checkout))
+			}}
+			const id = "authority-change"
+			payload := lifecycleResultPayload(t, f.facade(t, f.worktree, "edit", worktreeBatchArgs(worktreeBatchChanges("New"), id)))
+			require.Equal(t, []string{"caller.go", "edit.go"}, installs)
+			require.Equal(t, "recovery_conflict", payload["status"], "%+v", payload)
+			require.Equal(t, "conflict", payload["disk_status"])
+			require.Equal(t, "not_started", payload["graph_status"])
+			require.Contains(t, payload["error"], "checkout proof does not match")
+			requireWorktreeBatchFile(t, f.worktree, "caller.go", "package repo\n\nfunc BatchCaller() { BatchChanged() }\n", 0o640)
+			requireWorktreeBatchFile(t, f.worktree, "edit.go", primitiveWorktreeSource, 0o600)
+			requireWorktreeBatchFile(t, f.primary, "caller.go", "package repo\n\nfunc CallerOld() { Old() }\n", 0o640)
+			requireNoBatchTickets(t, f)
+		})
+	}
+}
+
+// The acknowledgement covers disk only. While no graph exists yet, a file read
+// serves the new bytes and a symbol read never passes off primary as exact.
+func TestPhysicalBatchReadBackBeforeFirstGraph(t *testing.T) {
+	f := publicAdmissionFixture(t, "edit")
+	defer freezePhysicalBatchRoute(t, f, "cold")()
+	const id = "read-back"
+	written := f.facade(t, f.worktree, "edit", worktreeBatchArgs(worktreeBatchChanges("New"), id))
+	requirePendingBatchAdmission(t, f, written, id, 0)
+	for name, content := range map[string]string{
+		"edit.go":   "package repo\n\nfunc BatchChanged() {}\n",
+		"caller.go": "package repo\n\nfunc BatchCaller() { BatchChanged() }\n",
+	} {
+		read := f.facade(t, f.worktree, "read", map[string]any{"operation": "file", "target": map[string]any{"file": "repo/" + name}})
+		require.False(t, read.IsError, viewResultText(t, read))
+		require.Equal(t, content, lifecycleResultPayload(t, read)["content"])
+		freshness := resultFreshness(t, read)
+		require.Equal(t, true, freshness["exact"])
+		require.Equal(t, "worktree:"+f.checkoutID, freshness["actual_view"])
+		require.Equal(t, "pending", freshness["graph_freshness"])
+	}
+	source := func(symbol string, exact bool) *mcplib.CallToolResult {
+		return f.facade(t, f.worktree, "read", map[string]any{
+			"operation": "source", "target": map[string]any{"symbol": symbol}, "require_exact": exact,
+		})
+	}
+	fallback := source("repo/edit.go::Old", false)
+	require.False(t, fallback.IsError, viewResultText(t, fallback))
+	freshness := resultFreshness(t, fallback)
+	require.Equal(t, false, freshness["exact"])
+	require.Equal(t, "base", freshness["actual_view"])
+	require.Equal(t, graphview.CodeViewBuilding, freshness["fallback_reason"])
+	require.True(t, source("repo/edit.go::BatchChanged", false).IsError)
+	refused := source("repo/edit.go::Old", true)
+	require.True(t, refused.IsError)
+	require.Contains(t, viewResultText(t, refused), graphview.CodeViewBuilding)
+}
+
+// A request still queued for the checkout when its deadline answers must not
+// run later. Only then may its caller trust a "not found" status.
+func TestPhysicalBatchDeadlineWhileQueued(t *testing.T) {
+	f := publicAdmissionFixture(t, "edit")
+	defer freezePhysicalBatchRoute(t, f, "cold")()
+	ctx, control := physicalBatchSelection(t, f)
+	held, err := f.srv.lifecycle.BeginCheckoutPhysicalBatch(ctx, f.checkoutID, f.worktree, control.Checkout.Incarnation)
+	require.NoError(t, err)
+	release := sync.OnceFunc(held.Close)
+	defer release()
+	attempts := countPhysicalBatchAdmissions(f)
+	before := AbandonedToolCalls()
+	const id = "queued"
+	f.srv.ToolCallTimeout = time.Second
+	expired := f.facade(t, f.worktree, "edit", worktreeBatchArgs(worktreeBatchChanges("New"), id))
+	require.True(t, expired.IsError)
+	require.Contains(t, viewResultText(t, expired), "the batch outcome is unknown")
+	require.EqualValues(t, 1, attempts.Load(), "the request never queued for the checkout")
+	f.srv.ToolCallTimeout = time.Minute
+	status := f.facade(t, f.worktree, "edit", map[string]any{
+		"operation": "batch", "options": map[string]any{"transaction_id": id, "status_only": true},
+	})
+	require.True(t, status.IsError)
+	require.Contains(t, viewResultText(t, status), "no admission recorded")
+	release()
+	require.Eventually(t, func() bool { return AbandonedToolCalls() <= before }, 10*time.Second, time.Millisecond)
+	requireNoAdmission(t, f)
 }
