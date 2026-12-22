@@ -1203,6 +1203,21 @@ func TestCatalogUnheldRefViewGenerationsRechecksHolders(t *testing.T) {
 	require.Equal(t, before[key]+2, after[key], key)
 }
 
+func TestRefPayloadPublishedZeroStillReleasesWaiters(t *testing.T) {
+	c := openCatalogStore(t).Catalog()
+	owner := RefView{RefViewID: "branch"}
+	peer := RefView{RefViewID: "commit"}
+	flight := c.RegisterRefPayload(RefViewBuild{RefViewID: owner.RefViewID, BuildToken: "attempt", BuildFingerprint: RefPayloadPrefix + "shared"})
+	waiter := c.JoinRefPayload("attempt", peer)
+	require.NotNil(t, waiter)
+	flight.Publish(0)
+	flight.Leave(owner, false, errors.New("late failure"))
+	id, err := waiter.Wait(t.Context())
+	require.NoError(t, err)
+	require.Zero(t, id)
+	require.Zero(t, waiter.Leave(peer, false, nil))
+}
+
 func TestCatalogRefPayloadAliasAdmission(t *testing.T) {
 	t.Run("displacement during adoption", func(t *testing.T) { testRefPayloadAdmission(t, false) })
 	t.Run("withdrawal before owner adoption", func(t *testing.T) { testRefPayloadAdmission(t, true) })
@@ -1233,14 +1248,27 @@ func testRefPayloadAdmission(t *testing.T, withdraw bool) {
 		BuildFingerprint: key, EnrichmentProfile: "default", BaseGenerationID: base,
 		CapturedRouteEpoch: branch.RouteEpoch, State: ViewGenerationBuilding, LastProgress: 10,
 	}
-	_, err := c.ClaimRefViewBuild(ctx, attempt, 0)
+	// Old selector-local claims may coexist on the same base and tree, but
+	// cannot participate in a versioned shared lookup, regardless of age.
+	legacy := attempt
+	legacy.BuildID, legacy.BuildToken, legacy.BuildFingerprint = "legacy", "legacy-token", strings.Repeat("a", 32)
+	legacy.LastProgress = 1
+	_, err := c.ClaimRefViewBuild(ctx, legacy, 0)
 	require.NoError(t, err)
+	_, err = c.ClaimRefViewBuild(ctx, attempt, 0)
+	require.NoError(t, err)
+	live, found, err := c.InFlightRefViewBuild(ctx, RefViewBuildKey{
+		RefViewID: commit.RefViewID, DesiredTree: "target", BaseGenerationID: base, BuildFingerprint: key,
+	}, 5)
+	require.NoError(t, err)
+	require.True(t, found)
+	require.Equal(t, attempt.BuildToken, live.BuildToken)
 	follower := attempt
 	follower.BuildID, follower.BuildToken, follower.RefViewID = "next", "next-token", commit.RefViewID
 	claim, err := c.ClaimRefViewBuild(ctx, follower, 0)
 	require.ErrorIs(t, err, ErrRefViewBuildInFlight)
 	require.Equal(t, attempt.BuildToken, claim.BuildToken)
-	_, found, err := c.InFlightRefViewBuild(ctx, RefViewBuildKey{
+	_, found, err = c.InFlightRefViewBuild(ctx, RefViewBuildKey{
 		RefViewID: other.RefViewID, DesiredTree: "target", BaseGenerationID: base, BuildFingerprint: key,
 	}, 0)
 	require.NoError(t, err)

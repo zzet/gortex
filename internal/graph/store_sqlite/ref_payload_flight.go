@@ -69,9 +69,18 @@ func (c *Catalog) JoinRefPayload(token string, view RefView) *RefPayloadFlight {
 // Publish wakes the selectors before the initiating selector re-resolves.
 func (f *RefPayloadFlight) Publish(id int64) {
 	f.registry.mu.Lock()
-	f.id = id
-	close(f.ready)
+	f.publishLocked(id, nil)
 	f.registry.mu.Unlock()
+}
+
+func (f *RefPayloadFlight) publishLocked(id int64, err error) {
+	select {
+	case <-f.ready:
+		return
+	default:
+		f.id, f.err = id, err
+		close(f.ready)
+	}
 }
 
 // Wait returns the physical build error, independent of any selector failure.
@@ -93,9 +102,8 @@ func (f *RefPayloadFlight) Leave(view RefView, adopted bool, buildErr error) int
 	r := f.registry
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if view.RefViewID == f.owner && f.id == 0 {
-		f.err = buildErr
-		close(f.ready)
+	if view.RefViewID == f.owner {
+		f.publishLocked(0, buildErr)
 	}
 	if f.peers[view.RefViewID] == view.RouteEpoch {
 		delete(f.peers, view.RefViewID)

@@ -7,7 +7,10 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	mcplib "github.com/mark3labs/mcp-go/mcp"
 	"github.com/stretchr/testify/require"
@@ -15,6 +18,7 @@ import (
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
 	"github.com/zzet/gortex/internal/graphview"
 	"github.com/zzet/gortex/internal/indexer"
+	"github.com/zzet/gortex/internal/indexer/source"
 )
 
 // The ref-view fixture: one real repository whose main branch is the indexed
@@ -349,6 +353,35 @@ func TestRefViewPrunedObjectWithdrawsTheSourceCapability(t *testing.T) {
 	}
 }
 
+func TestRefViewSourceProbeCoalescesAndExpires(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var p refSourceProbes
+		var calls atomic.Int32
+		release := make(chan struct{})
+		probe := func() error {
+			calls.Add(1)
+			<-release
+			return source.ErrObjectMissing
+		}
+		results := make(chan error, 2)
+		for range 2 {
+			go func() { results <- p.check(t.Context(), 7, "first", probe) }()
+		}
+		synctest.Wait()
+		close(release)
+		for range 2 {
+			require.ErrorIs(t, <-results, source.ErrObjectMissing)
+		}
+		require.EqualValues(t, 1, calls.Load())
+		available := func() error { return nil }
+		require.ErrorIs(t, p.check(t.Context(), 7, "first", available), source.ErrObjectMissing)
+		require.NoError(t, p.check(t.Context(), 7, "new withdrawal", available))
+		require.NoError(t, p.check(t.Context(), 8, "first", available))
+		time.Sleep(2 * time.Second) // virtual clock
+		require.NoError(t, p.check(t.Context(), 7, "first", available))
+	})
+}
+
 func TestRefViewSharedSourceRecoversOnlyAfterAllBlobsReturn(t *testing.T) {
 	stack := newRefStack(t)
 	ctx := t.Context()
@@ -404,6 +437,9 @@ func TestRefViewSharedSourceRecoversOnlyAfterAllBlobsReturn(t *testing.T) {
 	require.Contains(t, viewResultText(t, strictRead()), graphview.CodeCapabilityUnavailable)
 	restoreAdded := prune("added.go")
 	restoreEdit()
+	// Force a new guard: this must check the other missing object, not
+	// simply reuse the denial from edit.go.
+	require.NoError(t, catalog.WithdrawRefSource(ctx, id))
 	require.Contains(t, viewResultText(t, strictRead()), graphview.CodeCapabilityUnavailable)
 
 	graphRead := func() {
@@ -418,6 +454,7 @@ func TestRefViewSharedSourceRecoversOnlyAfterAllBlobsReturn(t *testing.T) {
 	graphRead()
 	restoreAdded()
 	graphRead()
+	require.Eventually(t, func() bool { return !strictRead().IsError }, 5*time.Second, 100*time.Millisecond)
 	require.Contains(t, refResultString(t, refResultObject(t, strictRead()), "content"), "func New()")
 	require.Equal(t, store_sqlite.ProducerStateComplete, refProducerStates(t, stack, id)[snapshot])
 
@@ -426,6 +463,8 @@ func TestRefViewSharedSourceRecoversOnlyAfterAllBlobsReturn(t *testing.T) {
 	require.NoError(t, catalog.WithdrawProducer(ctx, base, snapshot, "base unavailable"))
 	require.Contains(t, viewResultText(t, strictRead()), graphview.CodeCapabilityUnavailable)
 	require.Equal(t, store_sqlite.ProducerStateUnavailable, refProducerStates(t, stack, base)[snapshot])
+	require.Equal(t, store_sqlite.ProducerStateComplete, refProducerStates(t, stack, id)[snapshot])
+	require.Contains(t, viewResultText(t, strictRead()), graphview.CodeCapabilityUnavailable)
 }
 
 func TestRefViewSourceRecoveryGuardsNewerOrUnrelatedFailures(t *testing.T) {

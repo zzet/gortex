@@ -665,7 +665,8 @@ type Server struct {
 	// through. Nil when the backing store carries no view catalog, in which
 	// case every request reads the base corpus exactly as it did before
 	// routed views existed. Wired post-construction by SetMaterializer.
-	materializer *graphview.Materializer
+	materializer    *graphview.Materializer
+	refSourceProbes refSourceProbes
 
 	// overlayLayerCache memoises per-session parsed overlay layers
 	// keyed by (sessionID, content-hash sum). Cache hits avoid the

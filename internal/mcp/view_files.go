@@ -6,9 +6,13 @@ import (
 	"fmt"
 	"io"
 	"path"
+	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
+
+	"golang.org/x/sync/singleflight"
 
 	"github.com/zzet/gortex/internal/gitcmd"
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
@@ -191,6 +195,39 @@ func (f *refViewFiles) withdrawLocked() {
 	_ = f.store.Catalog().WithdrawRefSource(ctx, f.generationID)
 }
 
+// Coalesce an outstanding object walk and briefly remember only confirmed
+// missing objects. A slot collision costs another probe, never a false hit.
+type refSourceProbes struct {
+	flight singleflight.Group
+	misses [32]atomic.Pointer[refSourceMiss]
+}
+
+type refSourceMiss struct {
+	key   string
+	until time.Time
+}
+
+func (p *refSourceProbes) check(ctx context.Context, id int64, guard string, probe func() error) error {
+	key := strconv.FormatInt(id, 10) + ":" + guard
+	slot := &p.misses[id%int64(len(p.misses))]
+	result := p.flight.DoChan(key, func() (any, error) {
+		if miss := slot.Load(); miss != nil && miss.key == key && time.Now().Before(miss.until) {
+			return nil, source.ErrObjectMissing
+		}
+		err := probe()
+		if errors.Is(err, source.ErrObjectMissing) {
+			slot.Store(&refSourceMiss{key, time.Now().Add(time.Second)})
+		}
+		return nil, err
+	})
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case r := <-result:
+		return r.Err
+	}
+}
+
 // recheckRefSource verifies the entire local tree before lifting a missing-blob
 // withdrawal, not just the path this caller happens to read. A failed probe or
 // a busy writer leaves the original capability refusal in force.
@@ -201,19 +238,21 @@ func (s *Server) recheckRefSource(ctx context.Context, view *requestView) graphv
 	}
 	catalog := f.store.Catalog()
 	guard, err := catalog.RefSourceWithdrawal(ctx, f.generationID, f.treeOID)
-	if err != nil {
+	if err != nil || guard == "" {
+		// No withdrawal on this layer: keep the composed denial. In
+		// particular a missing base is not repaired by probing the tip.
 		return graphview.StateUnavailable
 	}
-	if guard != "" {
+	err = s.refSourceProbes.check(ctx, f.generationID, guard, func() error {
 		if err := source.VerifyGitTreeObjectsLocal(gitcmd.WithClass(ctx, gitcmd.Interactive), f.repoDir, f.treeOID); err != nil {
-			return graphview.StateUnavailable
+			return err
 		}
 		writeCtx, cancel := context.WithTimeout(ctx, refViewProducerBudget)
-		err = catalog.RestoreRefSource(writeCtx, f.generationID, guard)
-		cancel()
-		if err != nil && !errors.Is(err, store_sqlite.ErrCatalogStaleGuard) {
-			return graphview.StateUnavailable
-		}
+		defer cancel()
+		return catalog.RestoreRefSource(writeCtx, f.generationID, guard)
+	})
+	if err != nil && !errors.Is(err, store_sqlite.ErrCatalogStaleGuard) {
+		return graphview.StateUnavailable
 	}
 	// Another alias may have won the guard. Recompose the pinned generation:
 	// even a successful repair cannot speak for its base's producer states.
