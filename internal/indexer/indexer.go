@@ -8474,6 +8474,12 @@ func (idx *Indexer) incrementalReindexPathsMode(
 		sourceStaleFiles, deletedFiles, markerBatch, mode.surfaceFirstVersionChange,
 	)
 	if err := idx.batchRefusal(); err != nil {
+		if markerBatch.deferResolverCatchup && len(reparsedFiles) > 0 {
+			// The files finished before the refusal count as current, so no
+			// later pass takes them again, and their catch-up never runs.
+			finished := appendUniqueSorted(idx.graphFilePaths(reparsedFiles), markerBatch.bindingCallers...)
+			idx.recordPendingResolutionRetry(finished, true, invalidation)
+		}
 		return nil, err
 	}
 	finalizeTiming := idx.startReconcilePhase(idx.logger, idx.repoPrefix, "contracts_and_metadata",

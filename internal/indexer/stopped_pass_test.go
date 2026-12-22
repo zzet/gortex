@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 	"time"
 
@@ -15,6 +16,7 @@ import (
 	"go.uber.org/zap/zaptest/observer"
 
 	"github.com/zzet/gortex/internal/config"
+	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/parser"
 	"github.com/zzet/gortex/internal/parser/languages"
 	"github.com/zzet/gortex/internal/search"
@@ -105,27 +107,70 @@ func TestStoppedPassIsReportedOnce(t *testing.T) {
 	for i, tc := range stoppedPassCases {
 		t.Run(tc.name, func(t *testing.T) {
 			mi, paths, logs := newStoppedPass(t, i)
-			idx := mi.GetIndexer("repo")
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
-			chunks := 0
-			idx.warmupWriteBoundary = func() error {
-				if chunks++; chunks == 2 {
-					cancel()
-				}
-				return nil
-			}
-			err := idx.coordinateRepositoryMutation(ctx, OutputEntryWatcherPatchGraph, func() error {
-				_, err := mi.incrementalReindexRepoRawMode("repo", paths, incrementalPathMode{detectDeletions: true, returnResolutionRefusal: true})
-				return err
-			})
+			err := runStoppedPass(ctx, mi, paths, cancel)
 			require.ErrorIs(t, err, context.Canceled)
 			require.Empty(t, logs.FilterMessage("incremental reindex: file failed after retry").All())
 			stops := logs.FilterMessage("incremental reindex: pass stopped, the remaining files stay stale").All()
 			require.Len(t, stops, 1)
 			require.Equal(t, context.Canceled.Error(), stops[0].ContextMap()["error"])
 			require.EqualValues(t, incrementalBatchFiles, stops[0].ContextMap()["finished_files"])
-			require.Empty(t, LoadFileIndexFailures(idx.graph, "repo"), "nothing is wrong with these files")
+			require.Empty(t, LoadFileIndexFailures(mi.graph, "repo"), "nothing is wrong with these files")
 		})
 	}
+}
+
+// runStoppedPass runs the pass a watcher batch asks for. A non-nil stop is
+// called when the second chunk is about to start.
+func runStoppedPass(ctx context.Context, mi *MultiIndexer, paths []string, stop func()) error {
+	idx := mi.GetIndexer("repo")
+	chunks := 0
+	idx.warmupWriteBoundary = func() error {
+		if chunks++; chunks == 2 && stop != nil {
+			stop()
+		}
+		return nil
+	}
+	defer func() { idx.warmupWriteBoundary = nil }()
+	return idx.coordinateRepositoryMutation(ctx, OutputEntryWatcherPatchGraph, func() error {
+		_, err := mi.incrementalReindexRepoRawMode("repo", paths, incrementalPathMode{detectDeletions: true, returnResolutionRefusal: true})
+		return err
+	})
+}
+
+// The next attempt leaves the relations a new index has, the ones of the
+// files finished before the stop included.
+func TestStoppedPassRelationsCatchUp(t *testing.T) {
+	for i, tc := range stoppedPassCases {
+		t.Run(tc.name, func(t *testing.T) {
+			mi, paths, _ := newStoppedPass(t, i)
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			require.ErrorIs(t, runStoppedPass(ctx, mi, paths, cancel), context.Canceled)
+			require.NoError(t, runStoppedPass(t.Context(), mi, paths, nil))
+			require.Equal(t, newIndexRelations(t, mi), storedRelations(mi))
+		})
+	}
+}
+
+func newIndexRelations(t *testing.T, mi *MultiIndexer) []string {
+	t.Helper()
+	fresh := NewMultiIndexer(openTestSqlite(t), stoppedPassRegistry(), search.NewNull(), mi.configMgr, zap.NewNop())
+	_, err := fresh.IndexAll()
+	require.NoError(t, err)
+	relations := storedRelations(fresh)
+	require.NotEmpty(t, relations)
+	return relations
+}
+
+func storedRelations(mi *MultiIndexer) []string {
+	var out []string
+	for _, edge := range mi.graph.AllEdges() {
+		if edge.Kind == graph.EdgeCalls || edge.Kind == graph.EdgeImports {
+			out = append(out, fmt.Sprintf("%s %s -> %s", edge.Kind, edge.From, edge.To))
+		}
+	}
+	slices.Sort(out)
+	return out
 }
