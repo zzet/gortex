@@ -157,6 +157,10 @@ type DirtyLayerRequest struct {
 	// that already covers the working tree's dirty set stays one delta
 	// however large the dirty set is.
 	importLarge bool
+	// importStepFiles, when set, is the most files this build may carry; what
+	// is left over is imported by the cycles after it. Zero keeps the ordinary
+	// sizes (importInteractivePaths, importBatchFiles).
+	importStepFiles int
 	// priorPartialFingerprint identifies the previous import batch even if the planner refused its parent.
 	priorPartialFingerprint string
 	// narrowMotion, when set, is told the paths a batched build actually
@@ -338,7 +342,11 @@ func (b *SparseGenerationBuilder) BuildDirtyLayer(
 	// lost to a yield or a movement abort of a later one.
 	remaining := 0
 	continueImport := req.priorPartialFingerprint != "" && (req.parent > 0 || req.chainFallbackReason == dirtyChainFallbackDependencyManifestChanged)
-	importBatch := req.importLarge && (len(changes) > importInteractivePaths || continueImport)
+	largest, step := importInteractivePaths, importBatchFiles
+	if req.importStepFiles > 0 {
+		largest, step = min(largest, req.importStepFiles), req.importStepFiles
+	}
+	importBatch := req.importLarge && (len(changes) > largest || continueImport)
 	if importBatch && req.parent == 0 {
 		// Git still reports staged paths whose working bytes match HEAD.
 		changes = slices.DeleteFunc(changes, func(change LayerPathChange) bool {
@@ -350,7 +358,7 @@ func (b *SparseGenerationBuilder) BuildDirtyLayer(
 	var resolution *resolutionInputs
 	var importPrefix string
 	partialParent := req.parent > 0 && strings.HasPrefix(req.parentManifest.fingerprint, "partial:")
-	if partialParent || (importBatch && len(changes) > importBatchFiles) {
+	if partialParent || (importBatch && len(changes) > step) {
 		resolution, err = importResolutionInputs(ctx, req, changes, before, proof)
 		if err != nil {
 			return 0, BuildReport{}, err
@@ -365,7 +373,7 @@ func (b *SparseGenerationBuilder) BuildDirtyLayer(
 		}
 	}
 	if importBatch {
-		if batch := selectWorkingTreeBatch(changes, importBatchFiles); len(batch) < len(changes) {
+		if batch := selectWorkingTreeBatch(changes, req.parentManifest.entries, step); len(batch) < len(changes) {
 			remaining = len(changes) - len(batch)
 			changes = batch
 			// A direct restart on the same sample and policy would replay the import from its first file.
@@ -923,8 +931,10 @@ func dirtyHeadProvenance(snap gitstate.DirtySnapshot) *repoHeadProvenance {
 
 // selectWorkingTreeBatch is the first size changes to import: dependency and
 // root manifests first (a module's identity decides how everything else in it
-// resolves), then by path, so successive batches of one state are the same.
-func selectWorkingTreeBatch(changes []LayerPathChange, size int) []LayerPathChange {
+// resolves), then the paths the parent does not carry yet, so a file that keeps
+// changing cannot take every step, then by path, so successive batches of one
+// state are the same.
+func selectWorkingTreeBatch(changes []LayerPathChange, imported map[string]store_sqlite.InputManifestEntry, size int) []LayerPathChange {
 	if len(changes) <= size {
 		return changes
 	}
@@ -933,6 +943,11 @@ func selectWorkingTreeBatch(changes []LayerPathChange, size int) []LayerPathChan
 		mi, mj := dependencyManifestPath(ordered[i].Path), dependencyManifestPath(ordered[j].Path)
 		if mi != mj {
 			return mi
+		}
+		_, ii := imported[ordered[i].Path]
+		_, ij := imported[ordered[j].Path]
+		if ii != ij {
+			return ij
 		}
 		return ordered[i].Path < ordered[j].Path
 	})

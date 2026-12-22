@@ -2,8 +2,10 @@ package indexer
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"sync"
+	"time"
 )
 
 // byteMutationAttempt belongs to one coordinator cycle, including its preflight
@@ -16,7 +18,22 @@ type byteMutationAttempt struct {
 	cancel    context.CancelCauseFunc
 	committed bool
 	stopped   bool
-	done      chan struct{}
+	// done releases the writers that wait for this attempt: at its end, or
+	// earlier when a turn lets them pass (letWritersPass).
+	done     chan struct{}
+	doneOnce sync.Once
+
+	// turn marks a cycle writers do not interrupt before its limit, and files
+	// is the largest working-tree step it may build (checkout_byte_turn.go).
+	// The coordinator's byteMu guards the rest: holding while arriving writers
+	// wait for the turn, started when it got the build lane, expired once
+	// limit has fired.
+	turn    bool
+	files   int
+	holding bool
+	expired bool
+	started time.Time
+	limit   *time.Timer
 }
 
 type byteMutationAttemptKey struct{}
@@ -37,8 +54,16 @@ func (a *byteMutationAttempt) commit() {
 		a.committed = true
 	}
 }
+
+// interrupted reports whether err is what a writer's interruption left of this
+// attempt. A transaction it rolled back reports sql.ErrTxDone instead of the
+// cancellation.
+func (a *byteMutationAttempt) interrupted(err error) bool {
+	return (errors.Is(err, context.Canceled) || errors.Is(err, sql.ErrTxDone)) && context.Cause(a.ctx) == errByteMutationHandoff
+}
+
 func (a *byteMutationAttempt) outcome(out CheckoutCycle) CheckoutCycle {
-	if errors.Is(out.Err, context.Canceled) && context.Cause(a.ctx) == errByteMutationHandoff {
+	if a.interrupted(out.Err) {
 		if err := a.parent.Err(); err != nil {
 			out.Err = err
 			return out
@@ -51,58 +76,80 @@ func (a *byteMutationAttempt) outcome(out CheckoutCycle) CheckoutCycle {
 }
 
 func (c *CheckoutCoordinator) beginByteMutationAttempt(ctx context.Context) (context.Context, func(), bool) {
+	oldest := c.oldestCheckoutRefresh()
 	c.byteMu.Lock()
 	defer c.byteMu.Unlock()
-	if c.byteDemand > 0 {
+	turn := c.byteTurnDueLocked(oldest)
+	if c.byteDemand > 0 && !turn {
+		c.noteHeldBackLocked(oldest)
 		return ctx, func() {}, false
 	}
 	child, cancel := context.WithCancelCause(ctx)
-	a := &byteMutationAttempt{parent: ctx, ctx: child, cancel: cancel, done: make(chan struct{})}
+	a := &byteMutationAttempt{parent: ctx, ctx: child, cancel: cancel, done: make(chan struct{}), turn: turn}
+	if turn {
+		if a.files = c.byteTurnFiles; a.files == 0 {
+			a.files = importInteractivePaths
+		}
+	}
 	c.byteAttempt = a
 	return context.WithValue(child, byteMutationAttemptKey{}, a), func() {
+		oldest := c.oldestCheckoutRefresh()
 		c.byteMu.Lock()
 		a.mu.Lock()
 		a.stopped = true
+		committed := a.committed
 		a.mu.Unlock()
 		if c.byteAttempt == a {
 			c.byteAttempt = nil
 		}
+		c.finishByteTurnLocked(a, committed, oldest)
 		c.byteMu.Unlock()
 		cancel(nil)
-		close(a.done)
+		a.release()
 	}, true
 }
 
+func (a *byteMutationAttempt) release() { a.doneOnce.Do(func() { close(a.done) }) }
+
 // acquirePhysicalDemand claims cycleMu immediately when the coordinator is idle
 // with no active byte attempt or demand. Otherwise it increments byteDemand,
-// interrupts any uncommitted attempt, and returns its completion channel so the
-// caller can wait before taking cycleMu.
+// interrupts any uncommitted attempt that is not a turn, and returns its
+// completion channel so the caller can wait before taking cycleMu.
 func (c *CheckoutCoordinator) acquirePhysicalDemand() (idle bool, attemptDone <-chan struct{}) {
+	oldest := c.oldestCheckoutRefresh()
 	c.byteMu.Lock()
 	defer c.byteMu.Unlock()
 	if c.byteAttempt == nil && c.byteDemand == 0 && c.cycleMu.TryLock() {
 		return true, nil
 	}
 	c.byteDemand++
-	if c.byteAttempt != nil {
-		c.byteAttempt.interrupt()
-		attemptDone = c.byteAttempt.done
+	switch a := c.byteAttempt; {
+	case a == nil:
+	case !a.turn || a.expired:
+		c.noteHeldBackLocked(oldest)
+		a.interrupt()
+		attemptDone = a.done
+	case a.holding:
+		attemptDone = a.done
 	}
 	return false, attemptDone
 }
 
 // decrementByteDemand releases one busy physical-mutation demand reservation
 // without touching cycleMu, so callers can decrement before unlocking cycleMu.
-func (c *CheckoutCoordinator) decrementByteDemand() int {
+// It reports whether the coordinator has to be woken once they have: the last
+// writer left, or a turn is due although others still wait.
+func (c *CheckoutCoordinator) decrementByteDemand() (wake bool) {
+	oldest := c.oldestCheckoutRefresh()
 	c.byteMu.Lock()
+	defer c.byteMu.Unlock()
 	c.byteDemand--
-	remaining := c.byteDemand
-	c.byteMu.Unlock()
-	return remaining
+	c.byteTurnPass = max(0, c.byteTurnPass-1)
+	return c.byteDemand == 0 || c.byteAttempt == nil && c.byteTurnDueLocked(oldest)
 }
 
-// wakeAfterPhysicalDemand resumes coordinator work once the last busy physical
-// demand reservation releases cycleMu.
+// wakeAfterPhysicalDemand resumes coordinator work once a busy physical demand
+// reservation that owes it a wake (decrementByteDemand) has released cycleMu.
 func (c *CheckoutCoordinator) wakeAfterPhysicalDemand(refreshQueued bool) {
 	if refreshQueued || c.checkoutRefreshHighWater() > 0 {
 		c.SignalDemand("physical mutation released; serve waiting refresh tickets")
@@ -113,7 +160,7 @@ func (c *CheckoutCoordinator) wakeAfterPhysicalDemand(refreshQueued bool) {
 
 func byteMutationOwnCancellation(ctx context.Context, err error) bool {
 	a, _ := ctx.Value(byteMutationAttemptKey{}).(*byteMutationAttempt)
-	return a != nil && errors.Is(err, context.Canceled) && context.Cause(a.ctx) == errByteMutationHandoff
+	return a != nil && a.interrupted(err)
 }
 func byteMutationCycleOutcome(ctx context.Context, out CheckoutCycle) CheckoutCycle {
 	if a, _ := ctx.Value(byteMutationAttemptKey{}).(*byteMutationAttempt); a != nil {

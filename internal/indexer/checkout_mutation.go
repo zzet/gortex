@@ -580,12 +580,9 @@ func (m *CheckoutMutation) Close() {
 	m.settleReceipt()
 	refreshQueued, demandHeld := m.refreshQueued, m.byteDemandHeld
 	m.byteDemandHeld = false
-	var remaining int
-	if demandHeld {
-		remaining = m.coordinator.decrementByteDemand()
-	}
+	wake := demandHeld && m.coordinator.decrementByteDemand()
 	m.coordinator.cycleMu.Unlock()
-	if demandHeld && remaining == 0 {
+	if wake {
 		m.coordinator.wakeAfterPhysicalDemand(refreshQueued)
 	}
 	m.coordinator.releaseSourceMutation()

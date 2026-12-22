@@ -500,6 +500,10 @@ type CheckoutCoordinator struct {
 	byteMu           sync.Mutex
 	byteAttempt      *byteMutationAttempt
 	byteDemand       int
+	// The state of build turns between steady writers (checkout_byte_turn.go).
+	byteHeldSince time.Time
+	byteTurnPass  int
+	byteTurnFiles int
 
 	// racyHeal tracks the start-time index refresh (checkout_racy_index.go).
 	racyHeal racyHealState
@@ -766,6 +770,8 @@ type CheckoutCoordinator struct {
 	// settledWithoutBuild and has no barrier.
 	cyclePreflight func(context.Context) (CheckoutCycle, bool)
 	cycleBarrier   func(context.Context)
+	// commitBuildBarrier runs right before a commit layer is built (tests only).
+	commitBuildBarrier func(context.Context)
 	// importPreambleBarrier delays the read-only pin/recomposition decisions
 	// in progress tests; production has no barrier.
 	importPreambleBarrier func(context.Context)
@@ -1655,6 +1661,8 @@ func (c *CheckoutCoordinator) cycle(ctx context.Context) (walPaused bool) {
 	// (refuseStaleAdmission). What remains behind the lock is this checkout's
 	// own work. The wait itself is cancellable, so stop and shutdown still
 	// reach a loop parked here.
+	turn := byteTurnFrom(ctx)
+	c.holdWriters(turn)
 	if err := acquireCycleLock(preCtx, c); err != nil {
 		if steppedAside() {
 			return
@@ -1672,7 +1680,12 @@ func (c *CheckoutCoordinator) cycle(ctx context.Context) (walPaused bool) {
 		c.reportCheckoutCycle(ctx, through, out)
 		return
 	}
-	defer c.cycleMu.Unlock()
+	unlockCycle := sync.OnceFunc(c.cycleMu.Unlock)
+	defer unlockCycle()
+	if turn != nil {
+		c.limitTurn(turn)
+		ctx = context.WithValue(ctx, byteTurnUnlockKey{}, unlockCycle)
+	}
 	// A hint changes only read-only preparation admission; live reentry still
 	// confirms route, source and immutable ancestry before any payload mutation.
 	earlyImport := priority == ViewBuildBackground && c.importPreparationHint(ctx)
@@ -1713,6 +1726,7 @@ func (c *CheckoutCoordinator) cycle(ctx context.Context) (walPaused bool) {
 		return
 	}
 	defer func() { release() }()
+	c.startTurnStep(turn)
 	admission := cycleAdmission{
 		Preflight: preflightDone.Sub(preflightStarted),
 		CycleLock: laneQueued.Sub(preflightDone),
@@ -3490,6 +3504,10 @@ func (c *CheckoutCoordinator) resolveCommitLayer(
 		// every generation a sparse build produces. See ancestryLayerBase.
 		baseReader = c.ancestryLayerBase(view)
 	}
+	passed := c.letWritersPass(ctx)
+	if c.commitBuildBarrier != nil {
+		c.commitBuildBarrier(ctx)
+	}
 	generationID, report, err := c.builder.BuildCommitLayer(WithIndexOrigin(ctx, "checkout_coordinator"), CommitLayerRequest{
 		checkNeeded:   c.commitTargetCheck(targetTree),
 		Identity:      identity,
@@ -3512,6 +3530,10 @@ func (c *CheckoutCoordinator) resolveCommitLayer(
 			zap.Int64("generation", generationID),
 		}, closureTruncationLogFields(report)...)
 		c.logger.Warn("checkout coordinator: commit layer closure truncated", fields...)
+	}
+	if passed {
+		c.retainCommit(ctx, generationIdentityKey(identity), generationID)
+		return 0, false, errCommitBuiltBesideWriters
 	}
 	return generationID, false, nil
 }
@@ -3549,6 +3571,11 @@ func (c *CheckoutCoordinator) commitTargetCheck(targetTree string) func(context.
 // existing route and retry the current tree without a failure backoff. The
 // later HEAD guard remains necessary for moves after the last early check.
 func (c *CheckoutCoordinator) rescheduleObsoleteCommit(err error, out *CheckoutCycle) bool {
+	if errors.Is(err, errCommitBuiltBesideWriters) {
+		out.Rescheduled, out.CommitBuilt = true, true
+		c.SignalDemand("a commit layer built beside writers is ready to route")
+		return true
+	}
 	if !errors.Is(err, errCommitTargetMoved) {
 		return false
 	}
@@ -3794,6 +3821,7 @@ func (c *CheckoutCoordinator) reconcileDirtySlot(
 	}
 
 	planLap("reuse_lookup")
+	preferred := c.preferredDirtyParent()
 	selection := c.selectDirtyParentForSlot(ctx, *route, commitGeneration, sample, out)
 	planLap("parent_selection")
 	for _, l := range out.PlanLaps {
@@ -3806,6 +3834,7 @@ func (c *CheckoutCoordinator) reconcileDirtySlot(
 	generationID, builtKey, err := c.buildDirtyLayerForSlot(ctx, route.GraphID, commitGeneration, selection, sample, out)
 	endDelta()
 	if err != nil {
+		c.restorePreferredDirtyParent(ctx, preferred)
 		return err
 	}
 	if generationID == 0 {
@@ -4040,6 +4069,7 @@ func (c *CheckoutCoordinator) buildDirtyLayerAttempts(
 			// it carries, so a delta over a parent that covers the dirty set
 			// stays one delta.
 			importLarge:             true,
+			importStepFiles:         byteTurnStepFiles(ctx),
 			priorPartialFingerprint: parent.partialFingerprint,
 			// Enrichment after publication (enrichment_followup.go).
 			deferEnrichment: c.defersEnrichment(),

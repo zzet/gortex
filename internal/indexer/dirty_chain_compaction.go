@@ -451,8 +451,24 @@ func (c *CheckoutCoordinator) setPreferredDirtyParent(generationID int64, why st
 		zap.Int64("generation", generationID), zap.String("why", why))
 }
 
+// restorePreferredDirtyParent gives back the parent a build took when a writer
+// interrupted that build. The route's working-tree slot is empty since the first
+// edit, so without it the next build would start over from the commit. A parent
+// recorded meanwhile wins.
+func (c *CheckoutCoordinator) restorePreferredDirtyParent(ctx context.Context, generationID int64) {
+	if generationID <= 0 || context.Cause(ctx) != errByteMutationHandoff {
+		return
+	}
+	c.compaction.mu.Lock()
+	defer c.compaction.mu.Unlock()
+	if c.compaction.preferred == 0 {
+		c.compaction.preferred = generationID
+	}
+}
+
 // takePreferredDirtyParent returns and forgets the preferred parent. It is
-// tried by exactly one build.
+// tried by exactly one build, unless a writer interrupts that build
+// (restorePreferredDirtyParent).
 func (c *CheckoutCoordinator) takePreferredDirtyParent() int64 {
 	c.compaction.mu.Lock()
 	defer c.compaction.mu.Unlock()
