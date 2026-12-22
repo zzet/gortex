@@ -421,6 +421,62 @@ func TestCrossRepoBindOfAGuardRevertedReadReachesItsTarget(t *testing.T) {
 	}
 }
 
+// A remote repository can declare the name as anything. Only a function or a
+// method makes the read a reference; a read of another declaration is a read.
+func TestRemoteBindOfAGuardRevertedReadIsAReferenceOnlyToACallable(t *testing.T) {
+	passes := map[string]func(*CrossRepoResolver){
+		"whole": func(cr *CrossRepoResolver) { cr.ResolveAll() },
+		"file":  func(cr *CrossRepoResolver) { cr.ResolveForFile("repoA", crossCallerFile) },
+	}
+	for kind, want := range map[graph.NodeKind]graph.EdgeKind{
+		graph.KindFunction: graph.EdgeReferences,
+		graph.KindMethod:   graph.EdgeReferences,
+		graph.KindVariable: graph.EdgeReads,
+		graph.KindConstant: graph.EdgeReads,
+		graph.KindType:     graph.EdgeReads,
+	} {
+		for backend, open := range revertBackends {
+			for scope, pass := range passes {
+				// SQLite keeps no node of a remote repository, and the whole pass
+				// drops a bind to a node the store does not hold.
+				if backend == "sqlite" && scope == "whole" {
+					continue
+				}
+				t.Run(string(kind)+"/"+backend+"/"+scope, func(t *testing.T) {
+					g := open(t)
+					from := crossCallerFile + "::Caller"
+					g.AddBatch([]*graph.Node{
+						{ID: crossCallerFile, Kind: graph.KindFile, Name: "a.go", FilePath: crossCallerFile, Language: "go", RepoPrefix: "repoA"},
+						{ID: from, Kind: graph.KindFunction, Name: "Caller", FilePath: crossCallerFile, Language: "go", RepoPrefix: "repoA"},
+					}, []*graph.Edge{
+						{From: from, To: "unresolved::Helper", Kind: graph.EdgeReads, FilePath: crossCallerFile, Line: revertLine,
+							Meta: map[string]any{"guard_reverted": true}},
+					})
+					wireImport(g, crossCallerFile, "extmod", "extmod/mod.go")
+					decl := hitDecl()
+					decl.Kind = kind
+
+					cr := NewCrossRepo(g)
+					cr.EnableRemoteStitch(&fakeProber{hit: true, decl: decl}, 100)
+					pass(cr)
+
+					proxy := graph.ProxyNodeID(decl.Slug, decl.RemoteID)
+					in := g.GetInEdges(proxy)
+					require.Len(t, in, 1, "the read is bound to the remote declaration")
+					assert.Equal(t, want, in[0].Kind, "a read of a remote %s", kind)
+					assert.NotContains(t, in[0].Meta, "guard_reverted", "a bound read is not reverted")
+					if want == graph.EdgeReferences {
+						assert.Equal(t, true, in[0].Meta[PromotedReadMeta])
+					} else {
+						assert.NotContains(t, in[0].Meta, PromotedReadMeta)
+					}
+					assert.Empty(t, g.GetInEdges("unresolved::Helper"), "nothing is left under the placeholder")
+				})
+			}
+		}
+	}
+}
+
 // The bind changes the edge's kind while other workers of the pass read the
 // kinds of the same file's edges to collect its imports. Without -race this
 // test does not see the conflict.

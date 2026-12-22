@@ -328,7 +328,44 @@ var dependentEdgeKinds = slices.Concat(graph.BaseSymbolUseKinds(), []graph.EdgeK
 // GetDependencies returns outgoing dependencies (imports, calls,
 // references, plus infrastructure edges) up to depth hops.
 func (e *Engine) GetDependencies(nodeID string, opts QueryOptions) *SubGraph {
-	return e.bfs(nodeID, opts, true, dependencyEdgeKinds)
+	var expanded []string
+	opts.expanded = &expanded
+	sg := e.bfs(nodeID, opts, true, dependencyEdgeKinds)
+	if len(expanded) > 0 && !walkDone(e.walkContext(opts)) {
+		e.addRevertedReadBoundaries(sg, expanded)
+	}
+	return sg
+}
+
+// addRevertedReadBoundaries records the callees a dependency walk may have lost
+// at the guard-reverted reads of the nodes it expanded. Stored as reads, they
+// are no edges of the walk, so they are fetched apart from it.
+func (e *Engine) addRevertedReadBoundaries(sg *SubGraph, expanded []string) {
+	seen := make(map[[2]string]bool, len(sg.Boundaries))
+	for _, b := range sg.Boundaries {
+		seen[[2]string{b.SeedID, b.Target}] = true
+	}
+	out := e.g.GetOutEdgesByNodeIDs(expanded)
+	for _, id := range expanded {
+		for _, edge := range out[id] {
+			if !graph.IsUnresolvedTarget(edge.To) || !graph.IsGuardRevertedRead(edge) {
+				continue
+			}
+			sg.LowerBound = true
+			key := [2]string{id, graph.UnresolvedName(edge.To)}
+			if seen[key] || len(sg.Boundaries) >= 50 {
+				continue
+			}
+			seen[key] = true
+			sg.Boundaries = append(sg.Boundaries, graph.EpistemicBoundary{
+				SeedID:    id,
+				Target:    key[1],
+				EdgeKind:  string(edge.Kind),
+				Reason:    graph.BoundaryDynamicDispatch,
+				Direction: "callees",
+			})
+		}
+	}
 }
 
 // GetDependents returns incoming dependents (blast radius) up to depth hops.
@@ -1800,6 +1837,7 @@ func (e *Engine) bfs(nodeID string, opts QueryOptions, forward bool, edgeKinds [
 	for depth := 0; depth < opts.Depth && len(frontier) > 0 && len(allNodes) < opts.Limit && !walkDone(walkCtx); depth++ {
 		var next []string
 		if batched {
+			opts.noteExpanded(frontier...)
 			for _, h := range expander.ExpandFrontier(frontier, forward, edgeKinds, opts.Limit) {
 				if h.Edge == nil {
 					continue
@@ -1818,6 +1856,7 @@ func (e *Engine) bfs(nodeID string, opts QueryOptions, forward bool, edgeKinds [
 			}
 		} else {
 			for _, cur := range frontier {
+				opts.noteExpanded(cur)
 				var edges []*graph.Edge
 				edgeTotal := 0
 				if bidir {
@@ -2066,6 +2105,7 @@ func (e *Engine) bfsViaCapability(
 			expandedIDs = append(expandedIDs, h.NodeID)
 		}
 	}
+	opts.noteExpanded(expandedIDs...)
 	nodesByID := e.g.GetNodesByIDs(ids)
 
 	var adj map[string][]*graph.Edge

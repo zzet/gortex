@@ -133,7 +133,7 @@ func stagePriorBindings(g graph.Store, stages []*incrementalBatchStage, view inc
 					continue
 				}
 				// The same for a reverted read a parameter or a local bound.
-				if resolver.IsGuardRevertedRead(edge) {
+				if graph.IsGuardRevertedRead(edge) {
 					continue
 				}
 				key := refKey{from: node.ID, kind: edge.Kind, rel: edge.Line - node.StartLine}

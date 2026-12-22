@@ -341,7 +341,7 @@ type search struct {
 func (s *search) expandForward(level int) (next []string, meetings []string) {
 	for _, u := range s.fwdFrontier {
 		for _, ed := range s.eng.g.GetOutEdges(u) {
-			if !s.kindSet[ed.Kind] {
+			if !s.kindSet[ed.Kind] && !isLostReference(ed, s.kindSet) {
 				continue
 			}
 			v := ed.To
@@ -597,8 +597,15 @@ func (e *Engine) kindSet(opts Options) map[graph.EdgeKind]bool {
 	return set
 }
 
+// isLostReference reports an unresolved guard-reverted read where references
+// are traced. It is stored as a read but named a function or method, so the
+// forward reach ends there as at an unresolved reference.
+func isLostReference(ed *graph.Edge, kindSet map[graph.EdgeKind]bool) bool {
+	return kindSet[graph.EdgeReferences] && graph.IsUnresolvedTarget(ed.To) && graph.IsGuardRevertedRead(ed)
+}
+
 // hasEdge reports whether id has at least one edge of a traced kind in the
-// given direction (forward = out edges).
+// given direction (forward = out edges, lost references included).
 func (e *Engine) hasEdge(id string, forward bool, kindSet map[graph.EdgeKind]bool) bool {
 	var edges []*graph.Edge
 	if forward {
@@ -607,7 +614,7 @@ func (e *Engine) hasEdge(id string, forward bool, kindSet map[graph.EdgeKind]boo
 		edges = e.g.GetInEdges(id)
 	}
 	for _, ed := range edges {
-		if kindSet[ed.Kind] {
+		if kindSet[ed.Kind] || forward && isLostReference(ed, kindSet) {
 			return true
 		}
 	}

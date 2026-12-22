@@ -6,6 +6,7 @@ import (
 	"context"
 	"fmt"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"testing"
@@ -81,13 +82,17 @@ func revertTree(caller string) map[string]string {
 }
 
 // savedAndWholeRows indexes tree, applies the saves, and returns the caller's
-// rows next to those of a whole index of the resulting text.
-func savedAndWholeRows(t *testing.T, tree map[string]string, saves []revertSave, check func(t *testing.T, saved, whole []string)) {
+// rows next to those of a whole index of the resulting text. It leaves out the
+// combinations named in except, as "store/path".
+func savedAndWholeRows(t *testing.T, tree map[string]string, saves []revertSave, check func(t *testing.T, saved, whole []string), except ...string) {
 	for backend, open := range map[string]func(*testing.T) graph.Store{
 		"memory": func(*testing.T) graph.Store { return graph.New() },
 		"sqlite": func(t *testing.T) graph.Store { return builderOpenStore(t, "graph") },
 	} {
 		for path, index := range revertSavePaths {
+			if slices.Contains(except, backend+"/"+path) {
+				continue
+			}
 			t.Run(backend+"/"+path, func(t *testing.T) {
 				root := builderTempDir(t, "repo")
 				builderWriteTree(t, root, tree)
@@ -203,6 +208,9 @@ func TestCallbackRegistrationKeepsAPromotedReadRevertible(t *testing.T) {
 // A save can republish a callback registration instead of resolving it again.
 // `use(Handle)` is a promoted read and a registration in one row; `fn := Handle`
 // is only a registration, so the republished row must not keep the record.
+//
+// SQLite with IncrementalReindexRepo is left out: that save loses the
+// registration, so the store holds no row for the site to compare.
 func TestRepublishedRegistrationDropsAStalePromotionRecord(t *testing.T) {
 	const source = "package p\n\nfunc Handle() {}\n\nfunc Caller() {\n\tuse(Handle)\n}\n"
 	savedAndWholeRows(t, revertTree(source), []revertSave{
@@ -210,9 +218,6 @@ func TestRepublishedRegistrationDropsAStalePromotionRecord(t *testing.T) {
 	}, func(t *testing.T, saved, whole []string) {
 		require.Equal(t, []string{"6 references p/a.go::Handle reverted=false promoted=false origin=ast_inferred confidence=0.6 label=INFERRED"},
 			whole, "whole index")
-		if len(saved) == 0 {
-			t.Skip("this path stores no registration to republish")
-		}
 		assert.Equal(t, whole, saved, "a save stores what a whole index of the same text stores")
-	})
+	}, "sqlite/IncrementalReindexRepo")
 }

@@ -258,7 +258,7 @@ func (r *Resolver) reconcileTerminalStampsExcluding(excluded map[deferredLSPWork
 		}
 		key := deferredLSPWorkKeyForEdge(e)
 		_, skip := excluded[key]
-		if !skip && IsGuardRevertedRead(e) {
+		if !skip && graph.IsGuardRevertedRead(e) {
 			key.kind = graph.EdgeReferences
 			_, skip = excluded[key]
 		}

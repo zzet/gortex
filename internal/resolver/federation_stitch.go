@@ -46,17 +46,17 @@ func (cr *CrossRepoResolver) EnableRemoteStitch(prober RemoteDeclarationProber, 
 // resolution fails (the caller checks e.To == oldTo). On a confirmed
 // remote declaration it mints an origin-namespaced proxy node and
 // rewrites the edge to it with honest provenance (text_matched, never
-// lsp_resolved). Returns true when it stitched.
-func (cr *CrossRepoResolver) tryRemoteStitch(e *graph.Edge, name string, stats *CrossRepoStats) bool {
+// lsp_resolved). Returns the declaration's kind, or "" when it did not stitch.
+func (cr *CrossRepoResolver) tryRemoteStitch(e *graph.Edge, name string, stats *CrossRepoStats) graph.NodeKind {
 	// 1. EVIDENCE GATE: never mint on a bare name. The caller
 	// file must import something for a remote target to be plausible.
 	importHint := cr.importHintFor(e)
 	if importHint == "" {
-		return false
+		return ""
 	}
 	decl, ok := cr.prober.ProbeDeclaration(context.Background(), name, importHint)
 	if !ok {
-		return false
+		return ""
 	}
 
 	// 2. MINT the proxy node (origin-namespaced so it can never alias a
@@ -68,7 +68,7 @@ func (cr *CrossRepoResolver) tryRemoteStitch(e *graph.Edge, name string, stats *
 				cr.logger.Warn("federation: proxy-node budget exceeded; mint refused",
 					zap.Int("budget", cr.proxyBudget), zap.String("name", name))
 			}
-			return false
+			return ""
 		}
 		cr.graph.AddNode(&graph.Node{
 			ID:          pid,
@@ -94,7 +94,7 @@ func (cr *CrossRepoResolver) tryRemoteStitch(e *graph.Edge, name string, stats *
 		stats.Unresolved--
 	}
 	stats.CrossRepoEdges++
-	return true
+	return decl.Kind
 }
 
 // importHintFor returns a comma-joined list of the caller file's import

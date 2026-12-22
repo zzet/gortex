@@ -1012,11 +1012,11 @@ func (cr *CrossRepoResolver) ResolveAllContext(ctx context.Context) (retStats *C
 						if ctx.Err() != nil {
 							break
 						}
-						if cloneImports && (edge.Kind == graph.EdgeImports || edge.Kind == graph.EdgeReExports || IsGuardRevertedRead(edge)) {
+						if cloneImports && (edge.Kind == graph.EdgeImports || edge.Kind == graph.EdgeReExports || graph.IsGuardRevertedRead(edge)) {
 							// Clone only the edges whose bind writes a field sibling
 							// workers may read while walking adjacency (require() chunks
 							// or remote-stitch probes): imports/re-exports, and a read
-							// whose kind the bind changes.
+							// whose kind the bind may change.
 							clone := cloneEdgeForResolve(edge)
 							scratchBatch = scratchBatch[:0]
 							demoted := cr.resolveEdge(clone, ws, &scratchBatch)
@@ -2080,6 +2080,9 @@ func (cr *CrossRepoResolver) resolveEdge(e *graph.Edge, stats *CrossRepoStats, b
 		target = strings.TrimPrefix(e.To, unresolvedPrefix)
 	}
 
+	// The kind of the declaration a guard-reverted edge is bound to: set here for
+	// a remote stitch, read from the target node below for any other bind.
+	var targetKind graph.NodeKind
 	switch {
 	case e.Kind == graph.EdgeCalls && (e.Meta["rust_path"] != nil || e.Meta["rust_bare_call"] == true):
 		// Local paths belong to the Rust scope pass. Only an unambiguous
@@ -2116,17 +2119,23 @@ func (cr *CrossRepoResolver) resolveEdge(e *graph.Edge, stats *CrossRepoStats, b
 		// and a prober is wired. Never stitch a lexically shadowed or
 		// locally required JS/TS call.
 		if e.To == oldTo && cr.edgesEnabled && cr.prober != nil && e.Meta[graph.JSLexicalBindingMeta] == nil {
-			cr.tryRemoteStitch(e, target, stats)
+			targetKind = cr.tryRemoteStitch(e, target, stats)
 		}
 	}
 
 	if e.To != oldTo {
 		if !graph.IsUnresolvedTarget(e.To) && e.Meta != nil {
 			if _, has := e.Meta["guard_reverted"]; has {
-				promote := IsGuardRevertedRead(e)
+				reverted := graph.IsGuardRevertedRead(e)
 				e.Meta = maps.Clone(e.Meta)
 				delete(e.Meta, "guard_reverted")
-				if promote {
+				// A remote declaration's node is not in every store.
+				if targetKind == "" {
+					if n := cr.cachedGetNode(e.To); n != nil {
+						targetKind = n.Kind
+					}
+				}
+				if reverted && (targetKind == graph.KindFunction || targetKind == graph.KindMethod) {
 					promoteReadToReference(e)
 				}
 			}
@@ -2134,18 +2143,6 @@ func (cr *CrossRepoResolver) resolveEdge(e *graph.Edge, stats *CrossRepoStats, b
 		*batch = append(*batch, graph.EdgeReindex{Edge: e, OldTo: oldTo, OldKind: oldKind})
 	}
 	return demotedGoFile
-}
-
-// IsGuardRevertedRead reports a read the master pass had bound to a callable
-// before its guard took the bind back. The cross-repository pass makes it a
-// reference again when it binds the name, also to a declaration in a remote
-// repository, which need not be a callable.
-func IsGuardRevertedRead(e *graph.Edge) bool {
-	if e.Kind != graph.EdgeReads {
-		return false
-	}
-	_, reverted := e.Meta["guard_reverted"]
-	return reverted
 }
 
 // filterLiveReindex validates a resolved batch before applying it on the

@@ -357,7 +357,7 @@ type callSiteKey struct {
 // as the reference it was bound as: it named a function or method value.
 func callSiteKeyOf(e *graph.Edge) callSiteKey {
 	kind := e.Kind
-	if kind == graph.EdgeReads && e.Meta["guard_reverted"] != nil {
+	if graph.IsGuardRevertedRead(e) {
 		kind = graph.EdgeReferences
 	}
 	return callSiteKey{from: e.From, file: e.FilePath, line: e.Line, kind: kind}

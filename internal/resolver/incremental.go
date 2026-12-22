@@ -42,7 +42,7 @@ func (r *Resolver) SetIncrementalSkip(priorUnresolved []*graph.Edge) {
 			}
 			// The guard's verdict is a stamp a fresh read does not carry: only
 			// binding it again and reverting it again puts the stamp back.
-			if IsGuardRevertedRead(e) {
+			if graph.IsGuardRevertedRead(e) {
 				reverted = append(reverted, r.edgeShape(e))
 				continue
 			}

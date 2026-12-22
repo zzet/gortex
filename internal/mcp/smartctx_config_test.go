@@ -4,6 +4,7 @@ package mcp
 
 import (
 	"context"
+	"slices"
 	"strings"
 	"testing"
 
@@ -185,6 +186,27 @@ func TestSmartContextBoundary(t *testing.T) {
 	}
 	if !strings.Contains(string(out), "smart_context.flow_boundaries") || !strings.Contains(string(out), "dynamicCall") {
 		t.Errorf("GCX missing flow_boundaries:\n%s", out)
+	}
+}
+
+// A read the cross-package guard took back from a function ends the flow as an
+// unresolved call does. The spine steps onto no read, and no other read is a
+// boundary.
+func TestSmartContextBoundary_GuardRevertedRead(t *testing.T) {
+	g := flowGraph()
+	reverted := map[string]any{"guard_reverted": true}
+	// The spine takes the smallest target, which would be this parameter.
+	g.AddNode(&graph.Node{ID: "Param", Kind: graph.KindParam, Name: "Param", FilePath: "x.go"})
+	g.AddEdge(&graph.Edge{From: "focus", To: "Param", Kind: graph.EdgeReads, Meta: reverted})
+	g.AddEdge(&graph.Edge{From: "focus", To: "unresolved::limit", Kind: graph.EdgeReads})
+	g.AddEdge(&graph.Edge{From: "b", To: "unresolved::Free", Kind: graph.EdgeReads, Meta: reverted})
+
+	spine, bs := (&Server{graph: g}).flowSpine(context.Background(), "focus", 10)
+	if !slices.Equal(spine, []string{"focus", "a", "b"}) {
+		t.Errorf("spine = %v, want [focus a b]", spine)
+	}
+	if len(bs) != 1 || bs[0]["from"] != "b" || bs[0]["target"] != "Free" || bs[0]["reason"] != "dynamic_dispatch" {
+		t.Errorf("boundaries = %v, want one at the reverted read of Free in b", bs)
 	}
 }
 
