@@ -57,6 +57,9 @@ type ImpactResult struct {
 	// ByDepth and TotalAffected are then a lower bound, never proof that the
 	// omitted portion is empty.
 	Truncated bool `json:"truncated,omitempty"`
+	// SaveRunning means a save was replacing rows while they were read, so
+	// callers may be missing. Truncated is set too.
+	SaveRunning bool `json:"-"`
 	// Boundaries names the unresolved/dispatch sites that make the count a
 	// floor, so an agent can act on them (e.g. find_implementations on the
 	// interface). Omitted when empty.
@@ -111,6 +114,7 @@ func AnalyzeImpactContext(ctx context.Context, g graph.Reader, symbolIDs []strin
 	if !fillImpactFromReach(ctx, g, result, symbolIDs) {
 		fillImpactLive(ctx, g, result, symbolIDs)
 	}
+	result.Truncated = result.Truncated || result.SaveRunning
 
 	// Trim noise from the transitive tiers: a resolution edge with
 	// confidence == 0 AND ConfidenceLabel == "INFERRED" means the
@@ -279,7 +283,11 @@ func (result *ImpactResult) RefreshSummary() {
 		formatCount(len(result.ByDepth[1]), "direct dependent", "direct dependents"),
 		formatCount(len(result.ByDepth[2])+len(result.ByDepth[3]), "indirect dependent", "indirect dependents"),
 		result.TotalAffected, formatCount(len(result.TestFiles), "test file", "test files"), result.Risk)
-	if result.Truncated {
+	if result.SaveRunning && result.TotalAffected == 0 {
+		summary += " — lower bound: a save is running and callers may be missing; no callers found is not a result yet, ask again when it has finished"
+	} else if result.SaveRunning {
+		summary += " — lower bound: a save is running and callers may be missing"
+	} else if result.Truncated {
 		summary += " — lower bound: reach traversal or output budget was reached; more callers may exist"
 	}
 	if result.InferredCount > 0 {
@@ -469,6 +477,7 @@ func fillImpactFromReach(ctx context.Context, r graph.Reader, result *ImpactResu
 	if len(symbolIDs) == 1 {
 		seedID := symbolIDs[0]
 		d1, d2, d3, hit, status := lookup(ctx, seedID)
+		result.SaveRunning = status.MutationRunning
 		if !hit {
 			// Do not retry an interrupted read through the live path.
 			result.Truncated = status.Truncated
@@ -484,6 +493,7 @@ func fillImpactFromReach(ctx context.Context, r graph.Reader, result *ImpactResu
 	for i, id := range symbolIDs {
 		d1, d2, d3, hit, status := lookup(ctx, id)
 		result.Truncated = result.Truncated || status.Truncated
+		result.SaveRunning = result.SaveRunning || status.MutationRunning
 		if !hit {
 			if status.Truncated {
 				continue

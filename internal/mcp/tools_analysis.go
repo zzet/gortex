@@ -857,6 +857,7 @@ func (s *Server) handleEnhancedChangeImpact(ctx context.Context, req mcp.CallToo
 	// Wait briefly for the edits these symbols' relations depend on, then
 	// answer; whatever is still lagging is labelled, not refused.
 	freshness := takeRequestFreshness(&req)
+	started := time.Now()
 	label := s.awaitImpactRelationFreshness(ctx, ids, freshness)
 	if freshness.requireFresh && label.state != "" {
 		return label.requireFreshError(), nil
@@ -871,14 +872,32 @@ func (s *Server) handleEnhancedChangeImpact(ctx context.Context, req mcp.CallToo
 	communities, processes := s.tryImpactAnalysisSnapshots()
 	walkCtx := impactWalkContext(impactCtx, freshness)
 	impactReader := s.readerFor(walkCtx)
-	// An id still waiting on a pending edit is labelled by the barrier, not
-	// reported as unknown.
-	var unresolved []string
-	if label.state == "" {
-		// Reads the limit cut short do not show that an id is unknown.
-		if known, unknown := splitUnresolvedImpactIDs(impactReader, ids); impactCtx.Err() == nil {
-			ids, unresolved = known, unknown
+	known, unknown := splitUnresolvedImpactIDs(impactReader, ids)
+	// A save can take a symbol away and bring it back, so an id that is missing
+	// is looked up again once no save is running.
+	if len(unknown) > 0 && reach.AwaitMutations(walkCtx) {
+		if ids, ambiguous = s.resolveImpactTargets(ctx, ids); ambiguous != nil {
+			return s.symbolDisambiguationResult(ctx, req, "explain_change_impact", ambiguous.name, ambiguous.candidates)
 		}
+		impactReader = s.readerFor(walkCtx)
+		known, unknown = splitUnresolvedImpactIDs(impactReader, ids)
+	}
+	// An id still waiting on a pending edit is labelled by the barrier, not
+	// reported as unknown. Neither is one that a running save or the limit kept
+	// from being read.
+	var unresolved []string
+	if label.state == "" && !waits.cutShort() && impactCtx.Err() == nil {
+		ids, unresolved = known, unknown
+	}
+	if !freshness.requireFresh && !freshness.hasDeadline {
+		// A save holds the gate for seconds. Beyond the usual wait, read what is
+		// there and say that a save was running. The last part of the deadline
+		// is spent only on a walk that found no callers.
+		deadline := started.Add(relationFreshnessWait)
+		if retry := time.Now().Add(reach.HeldRetryWait); retry.After(deadline) {
+			deadline = retry
+		}
+		walkCtx = reach.WithCoordinationDeadline(walkCtx, deadline)
 	}
 	if impactTargetFileFromContext(ctx) == "" {
 		if refusal := refuseBindingImpactTargets(walkCtx, impactReader, ids); refusal != nil {

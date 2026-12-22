@@ -17,7 +17,11 @@ const MaxImpactEntriesPerTier = 50
 type Status struct {
 	Truncated      bool
 	AmbiguousOwner bool
-	Inferred       [3][]string
+	// MutationRunning means a mutation held the topology gate, so rows it was
+	// replacing may be missing. Truncated is set too, unless the lookup is a
+	// plain miss.
+	MutationRunning bool
+	Inferred        [3][]string
 }
 
 func (s Status) InferredCount() int {
