@@ -53,6 +53,8 @@ type storeProbe struct {
 	// upgrading is the version an interrupted upgrade started from, or 0. The
 	// store then carries the target version already (see graph_conversion.go).
 	upgrading int
+	// locked means Open took the store lock itself.
+	locked bool
 }
 
 // from is the schema version an upgrade of the store starts from.

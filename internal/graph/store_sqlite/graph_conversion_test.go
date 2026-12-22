@@ -5,10 +5,13 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"maps"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/gofrs/flock"
 	"github.com/stretchr/testify/require"
 
 	"github.com/zzet/gortex/internal/graph"
@@ -223,19 +226,36 @@ func TestGraphConversionSkipsOnlyDeadGenerations(t *testing.T) {
 		11: "superseded:dirty",
 		12: "superseded:dirty", // base of 13, which is ready
 		13: "ready:dirty",
+		// Superseded, and each kept by one kind of reference.
+		14: "superseded:dirty", // a route's dirty generation
+		15: "superseded",       // a ref view
+		16: "superseded",       // a graph's active generation
+		17: "superseded",       // a base publication in progress
+		18: "superseded",       // a contract attachment in use
+		19: "superseded",       // a finished base publication: not a reference
 	}
-	dead := map[int]bool{1: true, 2: true, 3: true, 7: true, 8: true, 10: true, 11: true}
+	dead := map[int]bool{1: true, 2: true, 3: true, 7: true, 8: true, 10: true, 11: true, 19: true}
 	path, ids := conversionStore(t, 20, states, map[int]int{11: 10, 13: 12})
 	withRawDB(t, path, func(db *sql.DB) {
 		insertWithDefaults(t, db, "checkout_routes", map[string]any{"commit_generation_id": ids[9], "checkout_id": "c"})
+		insertWithDefaults(t, db, "checkout_routes", map[string]any{"dirty_generation_id": ids[14], "checkout_id": "d"})
+		insertWithDefaults(t, db, "ref_views", map[string]any{"active_generation_id": ids[15], "ref_view_id": "r"})
+		insertWithDefaults(t, db, "dedicated_graphs", map[string]any{"active_generation_id": ids[16], "graph_id": "active"})
+		insertWithDefaults(t, db, "dedicated_base_publications", map[string]any{"generation_id": ids[17], "graph_id": "live", "attempt_state": "building"})
+		insertWithDefaults(t, db, "dedicated_base_publications", map[string]any{"generation_id": ids[19], "graph_id": "active", "attempt_state": "idle"})
+		input := map[string]any{"repo_prefix": "repo", "checkout_id": "c", "input_version": "v", "input_fingerprint": "f"}
+		attachment, state := maps.Clone(input), maps.Clone(input)
+		attachment["payload_generation"], state["view_gen"], state["accepted"] = ids[18], ids[0], 1
+		insertWithDefaults(t, db, "contract_attachments", attachment)
+		insertWithDefaults(t, db, "generation_contract_input_state", state)
 	})
 	probe, err := probeStoreSchema(path)
 	require.NoError(t, err)
 	stats, err := readStoreSpaceStats(probe, true)
 	require.NoError(t, err)
 	require.True(t, stats.converts)
-	// 20 base nodes with 40 edges, and 5 with 10 in each of the 14 others.
-	require.InDelta(t, float64(60+7*15)/float64(60+14*15), stats.copiedShare, 1e-9)
+	// 20 base nodes with 40 edges, and 5 with 10 in each of the 20 others.
+	require.InDelta(t, float64(60+12*15)/float64(60+20*15), stats.copiedShare, 1e-9)
 
 	s, err := Open(path)
 	require.NoError(t, err)
@@ -436,4 +456,165 @@ func TestGraphConversionStopsWhenALayoutLosesARow(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, s.Close())
 	require.Equal(t, want, conversionRowDigest(t, path))
+}
+
+// interruptConversion starts the upgrade of path and stops it at point.
+func interruptConversion(t *testing.T, path string, at upgradePoint, opts ...Option) {
+	t.Helper()
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	_, err := Open(path, append([]Option{withConversionChunkRows(30), WithUpgradeContext(ctx), withUpgradeHook(func(point upgradePoint, _ int) {
+		if point == at {
+			cancel()
+		}
+	})}, opts...)...)
+	require.ErrorIs(t, err, context.Canceled)
+}
+
+// A conversion that has started is not refused for its estimate, which can come
+// out higher than the first time: the row counters are gone, and the steps
+// before the conversion are done but would be charged again. Nothing else opens
+// the store any more.
+func TestGraphConversionStartedIsNeverRefusedForSpace(t *testing.T) {
+	for _, from := range []int{40, 50} {
+		t.Run(fmt.Sprintf("v%d", from), func(t *testing.T) {
+			path, _ := conversionStore(t, 20, []string{"superseded", "superseded", "superseded", "ready"}, nil)
+			withRawDB(t, path, func(db *sql.DB) { require.NoError(t, setUserVersion(db, from)) })
+			probe, err := probeStoreSchema(path)
+			require.NoError(t, err)
+			space, pending := measureUpgradeSpace(probe, currentSchemaVersion, planSchemaMigrationWith(from, currentSchemaVersion, schemaMigrations), fixedDiskAvail(1<<50))
+			require.True(t, pending)
+			require.Less(t, space.stats.copiedShare, 1.0)
+			enough := withDiskAvail(fixedDiskAvail(space.estimate.Need + 1))
+
+			// The first thing dropped is a row counter trigger.
+			interruptConversion(t, path, convertOldIndexDropped, enough)
+			s, err := Open(path, enough)
+			require.NoError(t, err)
+			require.NoError(t, s.Close())
+			require.Equal(t, currentSchemaVersion, rawUserVersion(t, path))
+		})
+	}
+}
+
+func TestGraphConversionNeedsTheStoreLock(t *testing.T) {
+	path, _ := conversionStore(t, 60, []string{"ready"}, nil)
+	want := conversionRowDigest(t, path)
+	other := flock.New(path + ".lock")
+	locked, err := other.TryLock()
+	require.NoError(t, err)
+	require.True(t, locked)
+
+	_, err = Open(path)
+	require.ErrorIs(t, err, ErrStoreInUse)
+	require.Equal(t, 50, rawUserVersion(t, path), "a refused upgrade changes nothing")
+
+	interruptConversion(t, path, convertChunkPoint("nodes"), WithRebuild()) // the holder of the lock says so
+	_, err = Open(path)
+	require.ErrorIs(t, err, ErrStoreInUse, "an interrupted conversion needs the lock too")
+
+	require.NoError(t, other.Unlock())
+	s, err := Open(path)
+	require.NoError(t, err)
+	require.NoError(t, s.Close())
+	require.Equal(t, want, conversionRowDigest(t, path))
+	locked, err = other.TryLock()
+	require.NoError(t, err)
+	require.True(t, locked, "Open gives the lock back")
+	require.NoError(t, other.Unlock())
+}
+
+// Two converters that somehow run at once cannot take each other's place.
+func TestGraphConversionStopsWhenItsRecordMoved(t *testing.T) {
+	for name, moved := range map[string]string{
+		"phase":    `phase = 'edges', view_gen = NULL, last_id = NULL`,
+		"position": `last_id = 'repo/pkg/file0.go::Base0'`,
+		"rows":     `rows_done = rows_done + 1`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			path, _ := conversionStore(t, 60, []string{"ready"}, nil)
+			done := false
+			_, err := Open(path, withConversionChunkRows(30), withUpgradeHook(func(point upgradePoint, _ int) {
+				if point != convertChunkPoint("nodes") || done {
+					return
+				}
+				done = true
+				withRawDB(t, path, func(db *sql.DB) {
+					_, err := db.Exec(`UPDATE ` + graphConversionTable + ` SET ` + moved)
+					require.NoError(t, err)
+				})
+			}))
+			require.True(t, done)
+			require.ErrorIs(t, err, errGraphConversionMoved)
+			withRawDB(t, path, func(db *sql.DB) {
+				created, err := currentGraphLayout.created(db, "nodes")
+				require.NoError(t, err)
+				require.False(t, created, "the original table is still there")
+			})
+		})
+	}
+}
+
+// A damaged generation index hides a row from the copy. The table itself is
+// asked before the copy replaces it, and the error says what is left to do.
+func TestGraphConversionStopsOnARowItsIndexDoesNotList(t *testing.T) {
+	for _, backup := range []bool{false, true} {
+		t.Run(fmt.Sprintf("backup=%t", backup), func(t *testing.T) {
+			path, _ := conversionStore(t, 60, []string{"ready"}, nil)
+			withRawDB(t, path, func(db *sql.DB) {
+				conn, err := db.Conn(t.Context())
+				require.NoError(t, err)
+				defer func() { require.NoError(t, conn.Close()) }()
+				var ddl string
+				require.NoError(t, conn.QueryRowContext(t.Context(), `SELECT sql FROM sqlite_schema WHERE name = ?`, edgesByGenerationIndexName).Scan(&ddl))
+				for _, statement := range []string{
+					`DROP INDEX ` + edgesByGenerationIndexName,
+					ddl + ` WHERE id <> 7`,
+					`PRAGMA writable_schema = ON`,
+					`UPDATE sqlite_schema SET sql = '` + ddl + `' WHERE name = '` + edgesByGenerationIndexName + `'`,
+					`PRAGMA writable_schema = OFF`,
+				} {
+					_, err := conn.ExecContext(t.Context(), statement)
+					require.NoError(t, err, statement)
+				}
+			})
+			opts := []Option{WithRebuild()}
+			if backup {
+				opts = append(opts, WithUpgradeBackup())
+			}
+			_, err := Open(path, opts...)
+			require.ErrorContains(t, err, "rows copied, but the table holds")
+			var failure *GraphConversionError
+			require.ErrorAs(t, err, &failure)
+			require.Contains(t, failure.Summary(), "deleted and the repositories indexed again")
+			require.NotContains(t, failure.Summary(), "rows copied")
+			if backup {
+				require.Equal(t, UpgradeBackupPath(path, 50), failure.Backup)
+				require.FileExists(t, failure.Backup)
+				require.Contains(t, failure.Summary(), failure.Backup)
+			} else {
+				require.Contains(t, failure.Summary(), "there is no backup")
+			}
+		})
+	}
+}
+
+func TestPruneUpgradeBackupsWaitsForAnUnfinishedUpgrade(t *testing.T) {
+	path, _ := conversionStore(t, 60, []string{"ready"}, nil)
+	interruptConversion(t, path, convertChunkPoint("nodes"), WithRebuild(), WithUpgradeBackup())
+	backup := UpgradeBackupPath(path, 50)
+	require.FileExists(t, backup)
+	later := time.Now().Add(2 * UpgradeBackupRetention)
+
+	removed, err := PruneUpgradeBackups(path, UpgradeBackupRetention, later)
+	require.NoError(t, err)
+	require.Empty(t, removed)
+	require.FileExists(t, backup)
+
+	s, err := Open(path)
+	require.NoError(t, err)
+	require.NoError(t, s.Close())
+	removed, err = PruneUpgradeBackups(path, UpgradeBackupRetention, later)
+	require.NoError(t, err)
+	require.Equal(t, []string{backup}, removed)
 }

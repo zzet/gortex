@@ -38,6 +38,10 @@ import (
 // half copied. The row in graph_conversion is what says the version is not
 // reached yet; Open deletes it in the transaction that ends the upgrade.
 //
+// Only the holder of the store lock may convert (see lockStoreForUpgrade), and
+// the record moves only from exactly where this run left it, so a second
+// converter fails instead of repeating or skipping rows.
+//
 // Generations the catalog already considers dead are not copied. They are
 // fenced as retiring first, exactly as their retirement would do, so nothing
 // can start to use one between the decision and the retirement that deletes
@@ -64,6 +68,7 @@ var graphConversionDDL = []string{
     view_gen     INTEGER,
     last_id,
     rows_done    INTEGER NOT NULL DEFAULT 0,
+    table_done   INTEGER NOT NULL DEFAULT 0,
     rows_total   INTEGER NOT NULL DEFAULT 0
 )`,
 	`CREATE TABLE ` + graphConversionSkippedTable + ` (view_gen INTEGER PRIMARY KEY)`,
@@ -105,8 +110,10 @@ const (
 //
 // Every range is verified before it commits: copyRows must report as many rows
 // as the range holds, or the conversion stops with the store as it was before
-// the range. That does not compare values; a layout's own tests must read a
-// converted store back and compare it with the original.
+// the range. Before a table is swapped, the rows written are compared with a
+// scan of the old table itself, which a damaged index cannot mislead. Neither
+// compares values; a layout's own tests must read a converted store back and
+// compare it with the original.
 type graphLayout interface {
 	// name identifies the layout in a store's resume record. A conversion that
 	// was started for another name is started over.
@@ -226,6 +233,7 @@ type graphConversionState struct {
 	generation  sql.NullInt64
 	lastID      any
 	rowsDone    int64
+	tableDone   int64 // rows of the table being copied
 	rowsTotal   int64
 }
 
@@ -236,7 +244,7 @@ func readGraphConversion(db schemaColumnDB) (*graphConversionState, error) {
 	if err != nil || !exists {
 		return nil, err
 	}
-	rows, err := db.Query(`SELECT layout, from_version, phase, view_gen, last_id, rows_done, rows_total FROM ` + graphConversionTable)
+	rows, err := db.Query(`SELECT layout, from_version, phase, view_gen, last_id, rows_done, table_done, rows_total FROM ` + graphConversionTable)
 	if err != nil {
 		return nil, err
 	}
@@ -245,7 +253,7 @@ func readGraphConversion(db schemaColumnDB) (*graphConversionState, error) {
 		return nil, rows.Err()
 	}
 	state := &graphConversionState{}
-	if err := rows.Scan(&state.layout, &state.fromVersion, &state.phase, &state.generation, &state.lastID, &state.rowsDone, &state.rowsTotal); err != nil {
+	if err := rows.Scan(&state.layout, &state.fromVersion, &state.phase, &state.generation, &state.lastID, &state.rowsDone, &state.tableDone, &state.rowsTotal); err != nil {
 		return nil, err
 	}
 	return state, rows.Err()
@@ -555,14 +563,46 @@ func (c *graphConverter) run() error {
 	}
 }
 
-// enter moves the resume record to phase, clearing the copy position.
-func (c *graphConverter) enter(tx *sql.Tx, phase string) error {
-	_, err := tx.ExecContext(c.ctx, `UPDATE `+graphConversionTable+` SET phase = ?, view_gen = NULL, last_id = NULL`, phase)
-	return err
+// errGraphConversionMoved means the resume record is not where this converter
+// left it: something else converts the same store.
+var errGraphConversionMoved = errors.New("another process moved the conversion of this store")
+
+// record moves the resume record to next, provided it still says what this
+// converter last wrote or read.
+func (c *graphConverter) record(tx *sql.Tx, next graphConversionState) error {
+	result, err := tx.ExecContext(c.ctx, `UPDATE `+graphConversionTable+`
+SET phase = ?, view_gen = ?, last_id = ?, rows_done = ?, table_done = ?
+WHERE phase = ? AND view_gen IS ? AND last_id IS ? AND rows_done = ?`,
+		next.phase, next.generation, next.lastID, next.rowsDone, next.tableDone,
+		c.state.phase, c.state.generation, c.state.lastID, c.state.rowsDone)
+	if err != nil {
+		return err
+	}
+	if moved, err := result.RowsAffected(); err != nil {
+		return err
+	} else if moved != 1 {
+		return errGraphConversionMoved
+	}
+	return nil
 }
 
-func (c *graphConverter) entered(phase string) {
-	c.state.phase, c.state.generation, c.state.lastID = phase, sql.NullInt64{}, nil
+// enter runs one transaction that ends with the resume record in phase, with
+// the copy position cleared.
+func (c *graphConverter) enter(phase string, run func(*sql.Tx) error) error {
+	next := *c.state
+	next.phase, next.generation, next.lastID, next.tableDone = phase, sql.NullInt64{}, nil, 0
+	if err := c.tx(func(tx *sql.Tx) error {
+		if run != nil {
+			if err := run(tx); err != nil {
+				return err
+			}
+		}
+		return c.record(tx, next)
+	}); err != nil {
+		return err
+	}
+	*c.state = next
+	return nil
 }
 
 // dropOldIndexes drops every index and trigger of the two tables except the
@@ -592,11 +632,7 @@ ORDER BY type DESC, rowid LIMIT 1`, keepNodes, keepEdges).Scan(&kind, &name)
 			return err
 		}
 	}
-	if err := c.tx(func(tx *sql.Tx) error { return c.enter(tx, graphConversionNodes) }); err != nil {
-		return err
-	}
-	c.entered(graphConversionNodes)
-	return nil
+	return c.enter(graphConversionNodes, nil)
 }
 
 // copyTable copies what is left of table, swaps the copy in and enters next.
@@ -612,18 +648,14 @@ func (c *graphConverter) copyTable(table, next string) error {
 			return err
 		}
 		if created {
-			if err := c.tx(func(tx *sql.Tx) error { return c.enter(tx, next) }); err != nil {
-				return err
-			}
-			c.entered(next)
-			return nil
+			return c.enter(next, nil)
 		}
 		if err := c.tx(func(tx *sql.Tx) error { return c.layout.create(tx, table, rebuilt) }); err != nil {
 			return fmt.Errorf("create %s: %w", rebuilt, err)
 		}
 	}
 	for {
-		c.reportCopied(table)
+		c.reportCopied("copying", table)
 		more, err := c.copyChunk(table, rebuilt)
 		if err != nil {
 			return fmt.Errorf("copy %s: %w", table, err)
@@ -633,24 +665,39 @@ func (c *graphConverter) copyTable(table, next string) error {
 		}
 		c.hook.at(convertChunkPoint(table), c.version)
 	}
-	if err := c.tx(func(tx *sql.Tx) error {
-		if err := replaceGraphTable(tx, table, rebuilt); err != nil {
+	c.reportCopied("checking", table)
+	if err := c.enter(next, func(tx *sql.Tx) error {
+		if err := c.verifyCopied(tx, table); err != nil {
 			return err
 		}
-		return c.enter(tx, next)
+		return replaceGraphTable(tx, table, rebuilt)
 	}); err != nil {
 		return fmt.Errorf("replace %s: %w", table, err)
 	}
-	c.entered(next)
 	c.hook.at(convertSwappedPoint(table), c.version)
 	return nil
 }
 
-func (c *graphConverter) reportCopied(table string) {
-	detail, percent := fmt.Sprintf("copying %s, %d rows done", table, c.state.rowsDone), 0
+// verifyCopied compares the rows copied out of table with a scan of the table
+// itself. The copy finds its rows through the generation index, and a damaged
+// one would leave rows out without an error.
+func (c *graphConverter) verifyCopied(tx *sql.Tx, table string) error {
+	var rows int64
+	if err := tx.QueryRowContext(c.ctx, `SELECT count(*) FROM `+table+` NOT INDEXED
+WHERE view_gen NOT IN (SELECT view_gen FROM `+graphConversionSkippedTable+`)`).Scan(&rows); err != nil {
+		return err
+	}
+	if rows != c.state.tableDone {
+		return fmt.Errorf("%d rows copied, but the table holds %d", c.state.tableDone, rows)
+	}
+	return nil
+}
+
+func (c *graphConverter) reportCopied(doing, table string) {
+	detail, percent := fmt.Sprintf("%s %s, %d rows done", doing, table, c.state.rowsDone), 0
 	if total := c.state.rowsTotal; total > 0 {
 		done := min(c.state.rowsDone, total)
-		detail = fmt.Sprintf("copying %s, %d of %d rows", table, done, total)
+		detail = fmt.Sprintf("%s %s, %d of %d rows", doing, table, done, total)
 		percent = int(done * graphConversionCopyPercent / total)
 	}
 	c.report(detail, percent)
@@ -696,8 +743,8 @@ func (c *graphConverter) copyChunk(table, rebuilt string) (bool, error) {
 			return nil
 		}
 		state.rowsDone += copied
-		if _, err := tx.ExecContext(c.ctx, `UPDATE `+graphConversionTable+` SET view_gen = ?, last_id = ?, rows_done = ?`,
-			state.generation, state.lastID, state.rowsDone); err != nil {
+		state.tableDone += copied
+		if err := c.record(tx, state); err != nil {
 			return err
 		}
 		c.hook.at(convertInChunkPoint(table), c.version)
@@ -756,11 +803,7 @@ func (c *graphConverter) buildIndexes() error {
 	if err := createGraphCoreIndexes(builds); err != nil {
 		return err
 	}
-	if err := c.tx(func(tx *sql.Tx) error { return c.enter(tx, graphConversionDone) }); err != nil {
-		return err
-	}
-	c.entered(graphConversionDone)
-	return nil
+	return c.enter(graphConversionDone, nil)
 }
 
 // graphIndexBuilds reports each index createGraphCoreIndexes builds through it.

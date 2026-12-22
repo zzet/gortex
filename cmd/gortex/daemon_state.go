@@ -416,6 +416,10 @@ func boundedStartupError(err error) string {
 	if errors.As(err, &short) {
 		return short.Error() + " (--backend-path starts the daemon on another volume)"
 	}
+	var conversion *store_sqlite.GraphConversionError
+	if errors.As(err, &conversion) {
+		return conversion.Summary() + "; the cause is in the daemon log"
+	}
 	// Runtime state is consumed out of band and must not become a side
 	// channel for SQL text, filesystem paths, DSNs, or credentials embedded in
 	// wrapped errors. The daemon log retains the full structured error.

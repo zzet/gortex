@@ -861,7 +861,10 @@ type openOptions struct {
 // the writable on-disk sqlite lifecycle and passes this option only in that
 // branch (see serverstack.NewSharedServer / OpenBackend). Without it, a wipe
 // plan yields ErrSchemaRebuildRequired and the file is left intact, so a
-// caller that does not hold the lock cannot corrupt a live store.
+// caller that does not hold the lock cannot corrupt a live store. An upgrade
+// that converts the graph tables needs the same access; without this option
+// Open takes <store>.lock itself for as long as it runs, and returns
+// ErrStoreInUse when something else holds it.
 func WithRebuild() Option { return func(o *openOptions) { o.allowRebuild = true } }
 
 // WithMigrationObserver reports in-place schema migration boundaries while
@@ -966,15 +969,25 @@ func openStore(path string, current int, migrations []schemaMigration, o openOpt
 	if err := probe.refuseNewer(current); err != nil {
 		return nil, err
 	}
+	unlock, err := lockStoreForUpgrade(&probe, current, migrations, o)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
 	// Size a pending in-place upgrade while the store is still untouched: a
 	// refusal here leaves the file byte-identical. The writer handle below
-	// re-plans from its own read of the version; this plan only sizes.
-	if space, pending := measureUpgradeSpace(probe, current, planSchemaMigrationWith(probe.from(), current, migrations), o.diskAvail); pending {
-		if err := space.refuseShort(); err != nil {
-			return nil, err
-		}
-		if o.upgradeBackup && probe.upgrading == 0 {
-			backupBeforeUpgrade(space, observe, hook)
+	// re-plans from its own read of the version; this plan only sizes. An
+	// upgrade that has started is never refused: part of it is done, what is
+	// left cannot be told apart from the whole, and no other version opens the
+	// store any more. A disk that does fill up stops it cleanly.
+	if probe.upgrading == 0 {
+		if space, pending := measureUpgradeSpace(probe, current, planSchemaMigrationWith(probe.stored, current, migrations), o.diskAvail); pending {
+			if err := space.refuseShort(); err != nil {
+				return nil, err
+			}
+			if o.upgradeBackup {
+				backupBeforeUpgrade(space, observe, hook)
+			}
 		}
 	}
 
@@ -1138,10 +1151,14 @@ func openStore(path string, current int, migrations []schemaMigration, o openOpt
 	// the store is empty and the daemon's normal indexing repopulates it.
 	if plan.stamp {
 		upgrade := schemaUpgrade{steps: plan.inPlace, from: stored, version: current, observe: observe, hook: hook,
-			ctx: o.upgradeContext, chunkRows: o.conversionChunkRows, resume: conversion}
+			ctx: o.upgradeContext, chunkRows: o.conversionChunkRows, resume: conversion, shared: !probe.locked && !o.allowRebuild && !isMemoryPath(path)}
 		if err := upgrade.apply(db); err != nil {
 			_ = db.Close()
-			return nil, fmt.Errorf("sqlite schema migrate: %w", upgradeSpaceError(err, path, stored, current))
+			err = upgradeSpaceError(err, path, stored, current)
+			if upgrade.converting {
+				err = graphConversionError(err, probe.filename, stored, current)
+			}
+			return nil, fmt.Errorf("sqlite schema migrate: %w", err)
 		}
 	}
 	// Both index sets are created after the pending steps, for two different

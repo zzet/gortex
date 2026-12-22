@@ -1563,6 +1563,11 @@ type schemaUpgrade struct {
 	ctx       context.Context
 	chunkRows int
 	resume    *graphConversionState
+	// shared means the caller does not hold the store lock: a graph conversion
+	// is then neither begun nor continued.
+	shared bool
+	// converting is set once a graph conversion has begun or was continued.
+	converting bool
 }
 
 // applyInPlaceMigrations runs the in-place steps on a store with no upgrade
@@ -1616,6 +1621,9 @@ func (u *schemaUpgrade) apply(db *sql.DB) error {
 					continue // the last such step converts for all of them
 				}
 				if pending {
+					if u.shared {
+						return ErrStoreInUse
+					}
 					converting = true
 					if err := beginGraphConversion(tx, layout, u.from, u.version); err != nil {
 						return fmt.Errorf("schema migration v%d (%s): %w", m.version, m.name, err)
@@ -1639,6 +1647,10 @@ func (u *schemaUpgrade) apply(db *sql.DB) error {
 }
 
 func (u *schemaUpgrade) convert(db *sql.DB, layout graphLayout, at int) error {
+	if u.shared {
+		return ErrStoreInUse
+	}
+	u.converting = true
 	m, started := u.steps[at], time.Now()
 	u.report(m, MigrationStarted, started, nil)
 	progress := func(detail string, percent int) {
