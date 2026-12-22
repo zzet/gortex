@@ -283,7 +283,7 @@ func TestAtomicBatchRecoveryConflictRetainsBackup(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if receipt.Status != "recovery_conflict" || receipt.DiskStatus != "conflict" {
+	if receipt.Status != "recovery_conflict" || receipt.DiskStatus != "conflict" || receipt.Files[0].OnDisk != "unknown" {
 		t.Fatalf("receipt = %+v", receipt)
 	}
 	backupPath := filepath.Join(batchTransactionDir(transactionID), "before-0000.bin")

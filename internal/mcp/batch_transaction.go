@@ -75,6 +75,9 @@ type batchTransactionFile struct {
 	Backup            string      `json:"backup,omitempty"`
 	ReindexReceipt    string      `json:"reindex_receipt,omitempty"`
 	ReindexGeneration uint64      `json:"reindex_generation,omitempty"`
+	// OnDisk is recorded only for a conflict, where nothing else says whether
+	// this file was written: "new", "original" or "unknown".
+	OnDisk string `json:"on_disk,omitempty"`
 }
 
 type batchTransactionReceipt struct {
@@ -1992,8 +1995,51 @@ func (s *Server) finishBatchPublication(state *batchTransactionState, receipt ba
 	}
 }
 
+// reportBatchConflictFiles records what every file holds when neither the
+// commit nor the rollback finished, so a caller can repair exactly those. The
+// content decides, not how far the transaction believes it got.
+func reportBatchConflictFiles(receipt *batchTransactionReceipt) {
+	before, after, _, _ := classifyBatchFiles(receipt.Files)
+	state := make(map[string]string, len(receipt.Files))
+	for _, file := range before {
+		state[file.Path] = "original"
+	}
+	for _, file := range after {
+		state[file.Path] = "new"
+	}
+	written := make(map[string]bool, len(after))
+	files := append([]batchTransactionFile(nil), receipt.Files...)
+	for i := range files {
+		if files[i].OnDisk = state[files[i].Path]; files[i].OnDisk == "" {
+			files[i].OnDisk = "unknown"
+		}
+		written[files[i].RelativePath] = files[i].OnDisk == "new"
+	}
+	receipt.Files = files
+	results := append([]batchEditResult(nil), receipt.Results...)
+	for i := range results {
+		if results[i].Status == "skipped" && written[results[i].FilePath] && (results[i].DestinationPath == "" || written[results[i].DestinationPath]) {
+			results[i].Status = "applied"
+		}
+	}
+	receipt.Results, receipt.Summary = results, batchSummary(results)
+}
+
+func (receipt batchTransactionReceipt) conflictLines() string {
+	var out strings.Builder
+	for _, file := range receipt.Files {
+		if file.OnDisk != "" {
+			fmt.Fprintf(&out, "on_disk %s %s\n", file.RelativePath, file.OnDisk)
+		}
+	}
+	return out.String()
+}
+
 func (s *Server) finishBatchTransaction(state *batchTransactionState, receipt batchTransactionReceipt, status, diskStatus, graphStatus, message string) batchTransactionReceipt {
 	receipt.Status, receipt.DiskStatus, receipt.GraphStatus, receipt.Error = status, diskStatus, graphStatus, message
+	if diskStatus == "conflict" {
+		reportBatchConflictFiles(&receipt)
+	}
 	now := time.Now().UTC()
 	receipt.CompletedAt = &now
 	persistErr := s.persistBatchJournal(receipt, state.physical)
@@ -2027,7 +2073,7 @@ func (s *Server) handleAtomicBatchEdit(ctx context.Context, req mcp.CallToolRequ
 		}
 		response := s.batchProjectionResponse(receipt)
 		if isCompact(req) {
-			return mcp.NewToolResultText(fmt.Sprintf("%s %s disk=%s graph=%s\n", receipt.TransactionID, receipt.Status, receipt.DiskStatus, receipt.GraphStatus) + response.referenceLine()), nil
+			return mcp.NewToolResultText(fmt.Sprintf("%s %s disk=%s graph=%s\n", receipt.TransactionID, receipt.Status, receipt.DiskStatus, receipt.GraphStatus) + receipt.conflictLines() + response.referenceLine()), nil
 		}
 		return s.respondJSONOrTOON(ctx, req, response)
 	}
@@ -2102,6 +2148,7 @@ func (s *Server) handleAtomicBatchEdit(ctx context.Context, req mcp.CallToolRequ
 			}
 			fmt.Fprintf(&out, "%s %s %s\n", result.Op, target, result.Status)
 		}
+		out.WriteString(receipt.conflictLines())
 		out.WriteString(response.referenceLine())
 		return handoff.attach(mcp.NewToolResultText(out.String())), nil
 	}

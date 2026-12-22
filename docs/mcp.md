@@ -706,7 +706,9 @@ installation. Other programs can see individual file replacements. If a failure
 interrupts installation, recovery restores only files it can prove it installed.
 If HEAD changes or a file no longer belongs to the transaction, recovery can
 report `recovery_conflict` and leave partial changes and backups for manual
-reconciliation. Inspect the files and receipt before editing again.
+reconciliation. The receipt then says for each entry in `files` what the file
+holds: `on_disk` is `new`, `original` or `unknown` (neither, so something else
+wrote it). Repair the files that are not `original` before editing again.
 
 Mixed, symbol and whole-file batches still need the routed view. Use
 `require_fresh: true` to wait for the graph. A `wait_deadline`,
