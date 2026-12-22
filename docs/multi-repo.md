@@ -259,7 +259,7 @@ New launchers and new Windows logon tasks capture both JSON and raw output in
 The daemon's defaults handle typical workflows without configuration. These knobs exist for monorepos, branch-heavy workflows, or filesystems without fsnotify support.
 
 ```yaml
-# ~/.gortex/config.yaml (or per-repo .gortex.yaml)
+# .gortex.yaml at the root of the tracked repository
 watch:
   debounce_ms: 150            # per-file patch debounce (default 150)
 
@@ -280,7 +280,7 @@ generation build also reads files whose declarations the change relies on.
 The two sets are capped separately:
 
 ```yaml
-# ~/.gortex/config.yaml (or per-repo .gortex.yaml)
+# .gortex.yaml at the root of the tracked repository
 index:
   affected_by_reresolve_max: 0   # cap on dependent files re-resolved per change
                                  # (0 = built-in default, 200)
@@ -434,7 +434,8 @@ about 58 times the source size in one sample. When row counts are unavailable
 count and age limits apply. There is no source-size fallback.
 
 ```yaml
-# ~/.gortex/config.yaml (or per-repo .gortex.yaml)
+# the daemon's own config: ~/.gortex/.gortex.yaml, or the file passed with --config
+# (ignored in ~/.gortex/config.yaml and in a tracked repository's .gortex.yaml)
 views:
   retain_inactive: 168h          # keep a generation this long after the last
                                  # selection of the view serving it (default 7 days)
