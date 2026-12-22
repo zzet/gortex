@@ -1868,7 +1868,7 @@ func emitDaemonRestartBanner(w io.Writer) {
 	fmt.Fprintln(w)
 }
 
-func runDaemonReload(_ *cobra.Command, _ []string) error {
+func runDaemonReload(cmd *cobra.Command, _ []string) error {
 	c, err := daemonControlClient()
 	if err != nil {
 		return err
@@ -1881,7 +1881,30 @@ func runDaemonReload(_ *cobra.Command, _ []string) error {
 	if !resp.OK {
 		return fmt.Errorf("reload rejected: %s %s", resp.ErrorCode, resp.ErrorMsg)
 	}
-	fmt.Fprintln(os.Stderr, "[gortex daemon] reloaded")
+	return writeReloadResult(cmd.ErrOrStderr(), resp.Result)
+}
+
+func writeReloadResult(out io.Writer, raw json.RawMessage) error {
+	var result struct {
+		Added     int      `json:"added"`
+		Removed   int      `json:"removed"`
+		Pending   int      `json:"pending"`
+		Refreshed int      `json:"refreshed"`
+		Errors    []string `json:"errors"`
+	}
+	if len(raw) != 0 {
+		if err := json.Unmarshal(raw, &result); err != nil {
+			return fmt.Errorf("decode reload result: %w", err)
+		}
+	}
+	if result.Pending == 0 && len(result.Errors) == 0 {
+		fmt.Fprintln(out, "[gortex daemon] reloaded")
+		return nil
+	}
+	fmt.Fprintf(out, "[gortex daemon] reload applied but needs attention (pending: %d, repository errors: %d). Check `gortex status`.\n", result.Pending, len(result.Errors))
+	for _, message := range result.Errors {
+		fmt.Fprintln(out, "[gortex daemon]", message)
+	}
 	return nil
 }
 

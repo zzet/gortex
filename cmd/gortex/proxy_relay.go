@@ -1871,7 +1871,7 @@ func proxyMismatchRemedy(action string) string {
 	if action == "restart_mcp_host" {
 		return "restart the MCP host so it starts the upgraded gortex binary"
 	}
-	return "run `gortex daemon restart`"
+	return olderDaemonRemedy
 }
 
 // proxySessionStateTool reports whether a successful call to the tool leaves

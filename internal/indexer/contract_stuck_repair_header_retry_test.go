@@ -23,13 +23,15 @@ func TestContractPendingHeaderReconstructionResumesAfterBusyLane(t *testing.T) {
 			for i := range fileCount - len(files) {
 				files[fmt.Sprintf("file%02d.go", i)] = fmt.Sprintf("package fixture\nconst Value%d = %d\n", i, i)
 			}
-			job := newContractJobFixture(t, files)
-			job.saveHeld(tail, "package fixture\nconst RoutePath = \"/repair-retry\"\n")
-			require.Empty(t, job.store.OpenContractCoreWindows(repo))
-			lane := job.mi.existingRepositoryMutationCoordinator(repo)
-			require.NotNil(t, lane)
-
 			synctest.Test(t, func(t *testing.T) {
+				// Build the fixture with the bubble's t: its store, indexer and
+				// lanes must all belong to the bubble (see reopenStoreInBubble).
+				job := newContractJobFixture(t, files)
+				job.saveHeld(tail, "package fixture\nconst RoutePath = \"/repair-retry\"\n")
+				require.Empty(t, job.store.OpenContractCoreWindows(repo))
+				lane := job.mi.existingRepositoryMutationCoordinator(repo)
+				require.NotNil(t, lane)
+
 				readHeader := func() graph.ContractInputState {
 					t.Helper()
 					state, found, err := job.store.ContractInputStateContext(t.Context(), repo, "")
