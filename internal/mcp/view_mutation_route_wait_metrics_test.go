@@ -11,6 +11,7 @@ import (
 
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
 	"github.com/zzet/gortex/internal/graphview"
+	"github.com/zzet/gortex/internal/indexer"
 	"github.com/zzet/gortex/internal/viewmetrics"
 )
 
@@ -110,4 +111,32 @@ func TestMutationRouteWaitIsCountedByOutcome(t *testing.T) {
 			require.False(t, stack.srv.lifecycle.MutationRouteWaiting(viewTestWorktree), "the finished wait still counts")
 		})
 	}
+}
+
+// A caller may name the worktree by its path instead of its ID. The wait must
+// count for the checkout that path resolves to, or a later edit that names the
+// same checkout by ID is built first.
+func TestMutationRouteWaitByPathRanksTheResolvedCheckout(t *testing.T) {
+	shortenMutationRouteWait(t, 10*time.Millisecond)
+	stack := newViewStack(t)
+	routeViewCheckout(t, stack.store, stack.graphID, stack.commit, stack.dirty, store_sqlite.RoutePending)
+	checkout, found, err := stack.store.Catalog().GetCheckout(t.Context(), viewTestWorktree)
+	require.NoError(t, err)
+	require.True(t, found)
+	ctx, cancel := context.WithTimeout(WithSessionCWD(WithSessionID(t.Context(), viewTestSession), stack.repoRoot), 10*time.Second)
+	defer cancel()
+	ctx = indexer.WithPublicationStamps(ctx)
+	entered := false
+	stack.srv.mutationRouteWaitEntered = func(ctx context.Context) {
+		entered = true
+		require.True(t, stack.srv.lifecycle.MutationRouteWaiting(viewTestWorktree), "the build lane cannot see the waiting mutation")
+		require.Equal(t, viewTestWorktree, indexer.PublicationWaitFrom(ctx).CheckoutID)
+		cancel()
+	}
+	view, err := stack.srv.resolveRequestView(ctx,
+		graphview.Selector{Kind: graphview.SelectorWorktree, Path: checkout.RootPath}, requestViewPolicy{awaitRoute: true})
+	view.close()
+	require.Equal(t, graphview.CodeViewBuilding, graphview.CodeOf(err))
+	require.True(t, entered, "the edit never waited for the route")
+	require.False(t, stack.srv.lifecycle.MutationRouteWaiting(viewTestWorktree), "the finished wait still counts")
 }

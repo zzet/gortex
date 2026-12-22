@@ -369,9 +369,10 @@ func (g *ViewBuildGate) AcquireAdmittedForFamily(ctx context.Context, priority V
 // completes work the cycle was already admitted for, and the cycle holds its
 // checkout's cycle lock until it lands, so it is granted before any queued
 // build. It cannot starve them: each flip follows a payload that was published
-// under an ordinary turn, and a build the cycle goes on to start on the same
-// grant counts as a turn (noteFlipBuild) and arms its yield as usual. The flip
-// itself counts as none. Without demand it does not ask the build holding the
+// under an ordinary turn, and once the flip has landed the rest of the grant is
+// ordinary work (endFlip): it yields to an interactive build unless an edit
+// waits for this checkout, and a build started on it counts as a turn
+// (noteFlipBuild). The flip itself counts as none. Without demand it does not ask the build holding the
 // lane to yield, since discarding that build costs more than the wait; demand
 // promotes it to an interactive waiter, which does.
 func (g *ViewBuildGate) AcquireFlipForFamily(ctx context.Context, demand <-chan struct{}, rank func() int64, family string) (func(), error) {
@@ -885,6 +886,38 @@ func (g *ViewBuildGate) recordPriorityLocked(priority ViewBuildPriority, retirem
 	}
 	g.interactiveBurst = 0
 	g.lastBackgroundRetirement = retirement
+}
+
+// endFlip settles the priority of what a cycle does on its flip's grant once
+// the flip has landed. The grant skipped the queue, so a demand promotion that
+// only hurried the flip does not carry over: the rest is background work that
+// can yield (NoteYieldable). It is interactive only while an edit waits for
+// this checkout, which no queued build outranks (laneRank). It does nothing
+// under any other grant.
+func (g *ViewBuildGate) endFlip(editWaiting bool) {
+	if g == nil {
+		return
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.active && g.activeFlip {
+		g.activePriority = ViewBuildBackground
+		if editWaiting {
+			g.activePriority = ViewBuildInteractive
+		}
+	}
+}
+
+// heldInteractive reports whether the lane is held at interactive priority. A
+// background caller that has just been granted the lane learns from it that
+// demand promoted it.
+func (g *ViewBuildGate) heldInteractive() bool {
+	if g == nil {
+		return false
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.active && g.activePriority == ViewBuildInteractive
 }
 
 // noteFlipBuild counts the turn of a cycle that goes on to build under the

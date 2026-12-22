@@ -872,6 +872,12 @@ func (c *CheckoutCoordinator) PrioritizeSelection() {
 	// next use is applied now (checkout_propagation.go).
 	c.wantRebase("selection", true)
 	c.selectionGitDemand.Store(true)
+	c.requestSelectionTurn()
+}
+
+// requestSelectionTurn promotes the checkout's queued background build, or the
+// next one it queues.
+func (c *CheckoutCoordinator) requestSelectionTurn() {
 	select {
 	case c.selectionRequests() <- struct{}{}:
 	default:
@@ -1742,6 +1748,10 @@ func (c *CheckoutCoordinator) cycle(ctx context.Context) (walPaused bool) {
 	// A yielded cycle publishes nothing, releases the lane and queues again
 	// at background priority (yieldedCycle).
 	var laneYield *backgroundLaneYield
+	// selectionServed records that a selection's demand promoted the cycle. A
+	// cycle that yields has not answered it, so the demand is put back for the
+	// next one.
+	selectionServed := false
 	// treeMove abandons the background build when the checkout's watcher
 	// reports a change to a path it reads (checkout_motion.go), up to the
 	// same commit point.
@@ -1764,6 +1774,15 @@ func (c *CheckoutCoordinator) cycle(ctx context.Context) (walPaused bool) {
 			ctx, laneYield = armBackgroundLaneYield(ctx, c.gate, 0)
 		}
 		defer laneYield.close()
+		// A cycle admitted for a selection, or past waiting edits after
+		// starving, yields to nobody in that turn. Its route flip starts a new
+		// one, which takes over this unarmed lineage.
+		selectionServed = c.gate.heldInteractive()
+		var unarmed *backgroundLaneYield
+		if laneYield == nil {
+			ctx, unarmed = privateImportLaneContext(ctx)
+			defer unarmed.close()
+		}
 		reacquire := func(ctx context.Context, acquire func(context.Context) (func(), error)) (context.Context, error) {
 			next, err := acquire(ctx)
 			if err != nil {
@@ -1778,6 +1797,11 @@ func (c *CheckoutCoordinator) cycle(ctx context.Context) (walPaused bool) {
 			})
 			release = func() { withdraw(); next() }
 			return ctx, nil
+		}
+		rearm := func(ctx context.Context) error {
+			var err error
+			laneYield, err = rearmBackgroundLaneYield(ctx, c.gate, laneYield)
+			return err
 		}
 		ctx = context.WithValue(ctx, importBuildLaneKey{}, &importBuildLane{
 			detach: func() bool {
@@ -1794,15 +1818,24 @@ func (c *CheckoutCoordinator) cycle(ctx context.Context) (walPaused bool) {
 				})
 			},
 			resumeFlip: func(ctx context.Context) (context.Context, error) {
-				return reacquire(ctx, func(ctx context.Context) (func(), error) {
+				ctx, err := reacquire(ctx, func(ctx context.Context) (func(), error) {
 					return c.gate.AcquireFlipForFamily(ctx, c.selectionRequests(), c.laneRank, c.familyID)
 				})
+				if err == nil {
+					selectionServed = selectionServed || c.gate.heldInteractive()
+					if laneYield == nil {
+						laneYield = unarmed
+					}
+				}
+				return ctx, err
+			},
+			flipped: func(ctx context.Context) error {
+				c.gate.endFlip(c.mutationWaiting != nil && c.mutationWaiting())
+				return rearm(ctx)
 			},
 			arm: func(ctx context.Context) error {
 				c.gate.noteFlipBuild()
-				var err error
-				laneYield, err = rearmBackgroundLaneYield(ctx, c.gate, laneYield)
-				return err
+				return rearm(ctx)
 			},
 			gate: c.gate,
 		})
@@ -1870,6 +1903,9 @@ func (c *CheckoutCoordinator) cycle(ctx context.Context) (walPaused bool) {
 	case byteMutationOwnCancellation(ctx, out.Err):
 		out = byteMutationCycleOutcome(ctx, out)
 	case laneYield.Yielded() && out.Err != nil:
+		if selectionServed {
+			c.requestSelectionTurn()
+		}
 		out = c.yieldedCycle(out, admission)
 	case treeMove.Yielded() && out.Err != nil:
 		c.resetBackgroundLaneYields()
@@ -2314,6 +2350,13 @@ func (c *CheckoutCoordinator) reconcile(ctx context.Context) CheckoutCycle {
 		return out
 	}
 	out.CommitGenerationID = commitGeneration
+	if out.CommitBuilt || out.CommitReused {
+		lane, _ := ctx.Value(importBuildLaneKey{}).(*importBuildLane)
+		if err := lane.yieldAfterFlip(ctx); err != nil {
+			out.Err = err
+			return out
+		}
+	}
 
 	if err := c.reconcileDirtySlot(ctx, commitGeneration, head.HeadTree, &route, &out); err != nil {
 		if errors.Is(err, errRouteMoved) {

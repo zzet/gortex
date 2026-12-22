@@ -4,6 +4,7 @@ package indexer
 
 import (
 	"context"
+	"fmt"
 	"sync"
 	"testing"
 	"time"
@@ -23,7 +24,9 @@ type flipContention struct {
 	resume      func()
 	// nextGranted closes once the queued build holds the lane.
 	nextGranted <-chan struct{}
-	cycleDone   <-chan struct{}
+	// workingTreeBuilt closes once the cycle has built its working-tree layer.
+	workingTreeBuilt <-chan struct{}
+	cycleDone        <-chan struct{}
 }
 
 func contendForFlip(t *testing.T, c *CheckoutCoordinator, slot store_sqlite.RouteSlot) flipContention {
@@ -35,7 +38,12 @@ func contendForFlip(t *testing.T, c *CheckoutCoordinator, slot store_sqlite.Rout
 	if slot == store_sqlite.RouteSlotCommit {
 		wantGenerations = 1
 	}
+	workingTreeBuilt := make(chan struct{})
+	builtOnce := sync.OnceFunc(func() { close(workingTreeBuilt) })
 	c.prewarm = func(ctx context.Context, generations []int64) {
+		if len(generations) == 2 {
+			builtOnce()
+		}
 		if len(generations) != wantGenerations {
 			return
 		}
@@ -47,7 +55,7 @@ func contendForFlip(t *testing.T, c *CheckoutCoordinator, slot store_sqlite.Rout
 	}
 	cycleDone, nextGranted, nextDone := make(chan struct{}), make(chan struct{}), make(chan struct{})
 	contention := flipContention{
-		gate: c.gate, nextGranted: nextGranted, cycleDone: cycleDone,
+		gate: c.gate, nextGranted: nextGranted, workingTreeBuilt: workingTreeBuilt, cycleDone: cycleDone,
 		resume: func() { resumeOnce.Do(func() { close(resume) }) },
 	}
 	go func() { defer close(cycleDone); c.cycle(ctx) }()
@@ -87,8 +95,10 @@ func contendForFlip(t *testing.T, c *CheckoutCoordinator, slot store_sqlite.Rout
 func (f flipContention) queueFlip(t *testing.T) {
 	t.Helper()
 	f.resume()
-	require.Eventually(t, func() bool { return f.gate.Stats().BackgroundQueued == 1 }, 10*time.Second, time.Millisecond,
-		"the flip never asked for the build lane")
+	require.Eventually(t, func() bool {
+		stats := f.gate.Stats()
+		return stats.InteractiveQueued+stats.BackgroundQueued == 2
+	}, 10*time.Second, time.Millisecond, "the flip never asked for the build lane")
 }
 
 // A background cycle that has published its working-tree layer owes the
@@ -134,32 +144,92 @@ func TestBackgroundDirtyFlipDoesNotWaitForQueuedBuilds(t *testing.T) {
 	require.Equal(t, after.DirtyGenerationID, f.route().DirtyGenerationID)
 }
 
-// The commit slot's flip is the same publication step. The working-tree build
-// that follows it in the cycle is an ordinary background build, so it still
-// gives the lane up to the edit that was waiting.
+// The commit slot's flip is the same publication step. What follows it in the
+// cycle is ordinary background work on a grant that skipped the queue, so the
+// cycle gives the lane up to the edit that was waiting before it samples Git
+// for the working-tree layer. That holds however the cycle was promoted: a
+// grant taken for a selection arms no yield of its own. The selection is still
+// unanswered then, so its demand must promote the next cycle.
 func TestBackgroundCommitFlipDoesNotWaitForQueuedBuilds(t *testing.T) {
-	f := newCoordinatorFixture(t)
-	gate := NewViewBuildGate()
-	gate.Open()
-	outcomes := make(chan CheckoutCycle, 1)
-	c := f.coordinator(t, CheckoutCoordinatorConfig{
-		Gate: gate, Debounce: time.Hour, debounceDemand: true,
-		cycleDone: func(out CheckoutCycle) { outcomes <- out },
-	})
-	contention := contendForFlip(t, c, store_sqlite.RouteSlotCommit)
+	for _, tc := range []struct {
+		name             string
+		selected, repeat bool
+	}{
+		{name: "background"},
+		{name: "selected before its first turn", selected: true},
+		{name: "selected while the flip waits", repeat: true},
+		{name: "selected throughout", selected: true, repeat: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newCoordinatorFixture(t)
+			gate := NewViewBuildGate()
+			gate.Open()
+			outcomes := make(chan CheckoutCycle, 1)
+			c := f.coordinator(t, CheckoutCoordinatorConfig{
+				Gate: gate, Debounce: time.Hour, debounceDemand: true,
+				cycleDone: func(out CheckoutCycle) { outcomes <- out },
+			})
+			if tc.selected {
+				c.PrioritizeSelection()
+			}
+			contention := contendForFlip(t, c, store_sqlite.RouteSlotCommit)
+			require.Empty(t, c.selectionRequests(), "the first turn did not take the selection's demand")
+			sampled := c.sampler.SamplesTaken()
+			if tc.repeat {
+				c.PrioritizeSelection()
+			}
 
-	contention.queueFlip(t)
-	contention.releaseHeld()
-	semanticMotionReceive(t, contention.nextGranted)
-	route := f.route()
-	require.Positive(t, route.CommitGenerationID,
-		"another checkout's queued build was granted before the published commit layer was routed")
-	semanticMotionReceive(t, contention.cycleDone)
-	out := semanticMotionReceive(t, outcomes)
-	require.NoError(t, out.Err)
-	require.True(t, out.Rescheduled)
-	require.Equal(t, laneYieldedToInteractive, out.YieldedTo)
-	require.Zero(t, f.route().DirtyGenerationID)
+			contention.queueFlip(t)
+			contention.releaseHeld()
+			semanticMotionReceive(t, contention.nextGranted)
+			route := f.route()
+			require.Positive(t, route.CommitGenerationID,
+				"another checkout's queued build was granted before the published commit layer was routed")
+			semanticMotionReceive(t, contention.cycleDone)
+			out := semanticMotionReceive(t, outcomes)
+			require.NoError(t, out.Err)
+			require.True(t, out.Rescheduled)
+			require.Equal(t, laneYieldedToInteractive, out.YieldedTo)
+			require.Zero(t, f.route().DirtyGenerationID)
+			require.Equal(t, sampled, c.sampler.SamplesTaken(), "the cycle sampled Git before it gave the lane up")
+			want := 0
+			if tc.selected || tc.repeat {
+				want = 1
+			}
+			require.Len(t, c.selectionRequests(), want, "demand left for the next cycle")
+		})
+	}
+}
+
+// An edit that waits for this checkout is the exception. No queued build ranks
+// above it, and giving way to builds of equal rank would route the commit layer
+// of every new worktree before finishing any of them, so each edit would wait
+// for all the others.
+func TestBackgroundCommitFlipKeepsTheLaneForAWaitingEdit(t *testing.T) {
+	for _, selected := range []bool{false, true} {
+		t.Run(fmt.Sprintf("selected=%t", selected), func(t *testing.T) {
+			f := newCoordinatorFixture(t)
+			gate := NewViewBuildGate()
+			gate.Open()
+			c := f.coordinator(t, CheckoutCoordinatorConfig{Gate: gate, Debounce: time.Hour, debounceDemand: true})
+			lifecycle := &CheckoutLifecycle{}
+			c.mutationWaiting = func() bool { return lifecycle.MutationRouteWaiting(f.checkoutID) }
+			defer lifecycle.BeginMutationRouteWait(f.checkoutID)()
+			if selected {
+				c.PrioritizeSelection()
+			}
+			contention := contendForFlip(t, c, store_sqlite.RouteSlotCommit)
+			contention.queueFlip(t)
+			contention.releaseHeld()
+			select {
+			case <-contention.workingTreeBuilt:
+			case <-contention.cycleDone:
+				t.Fatal("the cycle gave the lane up while an edit waited for its working-tree layer")
+			case <-time.After(10 * time.Second):
+				t.Fatal("the working-tree layer was never built")
+			}
+		})
+	}
 }
 
 // Routing the commit layer ahead of queued builds is free, but the cycle then
