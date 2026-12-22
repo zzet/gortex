@@ -4,10 +4,12 @@ import (
 	"bytes"
 	"maps"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 
 	"github.com/zzet/gortex/internal/graph"
+	"github.com/zzet/gortex/internal/parser"
 	"github.com/zzet/gortex/internal/parser/crashpool"
 	"github.com/zzet/gortex/internal/resolver"
 )
@@ -130,6 +132,33 @@ func (idx *Indexer) parkReturnedImports(graphPath string, prior, fresh []*graph.
 	return importers
 }
 
+var (
+	jsFromClause = regexp.MustCompile("\\bfrom\\s*(?:[\"'`]|/[*/])")
+	jsImportWord = regexp.MustCompile(`\b(?:import|require)\b`)
+)
+
+// jsImportHead returns the part of a module up to its last import or re-export
+// and whether anything follows it, so that a save which reads hundreds of
+// importers does not parse their bodies. The part holds the same named imports
+// as long as it parses without an error: a cut inside a block, a comment or a
+// template leaves that open.
+func jsImportHead(src []byte) (head []byte, cut bool) {
+	clauses := jsFromClause.FindAllIndex(src, -1)
+	if len(clauses) == 0 {
+		return src, false
+	}
+	at := clauses[len(clauses)-1][1]
+	line := bytes.IndexByte(src[at:], '\n')
+	if line < 0 || jsImportWord.Match(src[at+line:]) {
+		return src, false
+	}
+	return src[:at+line+1], true
+}
+
+func parsedCleanly(result *parser.ExtractionResult) bool {
+	return result != nil && result.ParseChecked && result.ParseErrors == 0
+}
+
 // importEdgesNaming parses an indexed importer and returns its import and
 // re-export edges, unresolved, or nil when its source mentions none of names
 // or is not the one indexed.
@@ -161,14 +190,34 @@ func (idx *Indexer) importEdgesNaming(graphPath string, names []string) []*graph
 	}
 	// The save this serves holds its own parse admission; waiting here for more
 	// could wait on itself. One importer is parsed at a time.
-	result, skipped, err := idx.extractFile(pool, quarantine, absPath, relPath, lang, ext, idx.transforms.run(relPath, src))
-	if quarantine != nil && quarantine.Len() > 0 {
-		_ = quarantine.Save()
+	extract := func(src []byte) *parser.ExtractionResult {
+		result, skipped, err := idx.extractFile(pool, quarantine, absPath, relPath, lang, ext, src)
+		if quarantine != nil && quarantine.Len() > 0 {
+			_ = quarantine.Save()
+		}
+		if err != nil || skipped {
+			result.ReleaseTree()
+			return nil
+		}
+		return result
 	}
-	defer result.ReleaseTree()
-	if err != nil || skipped || result == nil {
+	src = idx.transforms.run(relPath, src)
+	var result *parser.ExtractionResult
+	if lang == "typescript" || lang == "javascript" {
+		if head, cut := jsImportHead(src); cut {
+			if result = extract(head); !parsedCleanly(result) {
+				result.ReleaseTree()
+				result = nil
+			}
+		}
+	}
+	if result == nil {
+		result = extract(src)
+	}
+	if result == nil {
 		return nil
 	}
+	defer result.ReleaseTree()
 	idx.applyRepoPrefix(result.Nodes, result.Edges)
 	var imports []*graph.Edge
 	for _, e := range result.Edges {
