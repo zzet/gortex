@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"slices"
 	"sort"
 	"testing"
 
@@ -113,9 +114,9 @@ func TestReplaceFilesEqualsRewrite(t *testing.T) {
 		{"target changed in place", storedNodes, append([]*graph.Edge{storedEdges[0], call("B", "unresolved::X", 2)}, append(append([]*graph.Edge{}, storedEdges[2:]...), incoming)...),
 			[]*graph.Edge{incoming}, nil, 7, 3},
 		{"rows stored out of source order", storedNodes, append([]*graph.Edge{storedEdges[0], call("B", "unresolved::X", 1)}, append(append([]*graph.Edge{}, storedEdges[1:]...), incoming)...),
-			[]*graph.Edge{incoming}, []*graph.Edge{call("B", "unresolved::X", 1)}, 8, 0},
+			[]*graph.Edge{incoming}, []*graph.Edge{call("B", "unresolved::X", 1)}, 5, 8},
 		{"rows stored out of source order, and a call replaced", storedNodes, append([]*graph.Edge{storedEdges[0], call("B", "unresolved::X", 1), storedEdges[1], call("B", "unresolved::Gone", 3)}, append(append([]*graph.Edge{}, storedEdges[3:]...), incoming)...),
-			[]*graph.Edge{incoming}, []*graph.Edge{call("B", "unresolved::X", 1)}, 8, 0},
+			[]*graph.Edge{incoming}, []*graph.Edge{call("B", "unresolved::X", 1)}, 5, 8},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			run := func(inPlace bool) (nodes, edges []string, receipt graph.MutationReceipt, ids map[int64]bool, writes int64, order []string) {
@@ -165,6 +166,58 @@ func TestReplaceFilesEqualsRewrite(t *testing.T) {
 				require.LessOrEqual(t, writes, tc.maxWrite)
 			}
 		})
+	}
+}
+
+// Every order of up to five stored rows against every list of up to six edges
+// that keeps some of them and adds others.
+func TestAssignKeepsStatedOrder(t *testing.T) {
+	row := func(target, line int) sqliteReindexRow {
+		return sqliteReindexRow{key: sqliteReindexKey{fromID: "f", toID: fmt.Sprint(target), kind: "calls", filePath: "b.go", line: line}}
+	}
+	// state adds one more edge to next: a new one, or one stored on a later line.
+	var state func(g edgeGroup, line int)
+	state = func(g edgeGroup, line int) {
+		into := g.assign()
+		if len(into) != len(g.next) {
+			t.Fatalf("%d rows for %d edges", len(into), len(g.next))
+		}
+		last := -1
+		for i, at := range into {
+			if at < 0 {
+				last = len(g.stored) // appended behind every stored row
+			} else if at <= last || at >= len(g.stored) {
+				t.Fatalf("edge %d of rows %v is out of order: stored %v, stated %v", i, into, g.stored, g.next)
+			} else {
+				last = at
+			}
+		}
+		if len(g.next) == 6 {
+			return
+		}
+		next := g.next[:len(g.next):len(g.next)]
+		state(edgeGroup{g.stored, append(next, row(100+len(next), line+1))}, line+1)
+		for _, r := range g.stored {
+			if r.row.key.line > line {
+				state(edgeGroup{g.stored, append(next, r.row)}, r.row.key.line)
+			}
+		}
+	}
+	var store func(stored []storedEdgeRow, size int)
+	store = func(stored []storedEdgeRow, size int) {
+		if len(stored) == size {
+			state(edgeGroup{stored: stored}, 0)
+			return
+		}
+		for target := range size {
+			r := row(target, 10*(target+1))
+			if !slices.ContainsFunc(stored, func(s storedEdgeRow) bool { return s.row.key == r.key }) {
+				store(append(stored[:len(stored):len(stored)], storedEdgeRow{int64(len(stored) + 1), r}), size)
+			}
+		}
+	}
+	for size := range 6 {
+		store(nil, size)
 	}
 }
 
