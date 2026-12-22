@@ -239,6 +239,7 @@ type Watcher struct {
 	mu                     sync.Mutex
 	stopping               bool
 	asyncWork              sync.WaitGroup
+	readAhead              pointReadAhead
 	catchupDrain           // finishes parked catch-ups (watcher_catchup.go)
 	// patchMu serialises per-path patchGraph invocations so the
 	// post-patch reach rebuild (which scans every Node.Meta) cannot
@@ -4280,6 +4281,7 @@ func (w *Watcher) patchGraphPointAttempt(
 	if !current {
 		return errMutationSuperseded
 	}
+	w.readPointInputs(path)
 	landing := &catchupLanding{watcher: w, path: path, generation: generation, publication: publication}
 	var err error
 	for {
