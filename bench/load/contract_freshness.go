@@ -253,6 +253,8 @@ func awaitContractAnswer(ctx context.Context, client toolCaller, plan contractFr
 			}
 		case "fresh":
 			return gate, attempts, errors.New("contract witness identity listed before any witness edit")
+		case "truncated", "unparsed":
+			return gate, attempts, fmt.Errorf("primary contract listing cannot serve the witness (%s)", outcome)
 		default:
 			return gate, attempts, fmt.Errorf("primary contract listing cannot serve the witness (%s): %v", outcome, err)
 		}

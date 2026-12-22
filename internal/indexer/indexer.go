@@ -518,6 +518,7 @@ type Indexer struct {
 	// the repository is known to consume no resolution inputs.
 	warmInertResolution         atomic.Bool
 	resolutionInputsChanged     bool
+	resolutionAffected          func(rel string) bool // nil for a conservative whole-policy retry
 	resolutionInputsUncertified bool
 	resolutionRetry             *resolutionRetry
 	warmResolution              *resolutionCompletion // guarded by resolutionMu
@@ -3456,6 +3457,7 @@ func (idx *Indexer) indexCtxRaw(ctx context.Context, root string) (result *Index
 			idx.resolutionRetry = nil
 		}
 		idx.resolutionInputsChanged = false
+		idx.resolutionAffected = nil
 		idx.resolutionInputsUncertified = false
 		if err := idx.invalidateResolutionDigest(); err != nil {
 			return nil, err
@@ -3778,6 +3780,15 @@ func (idx *Indexer) indexCtxRaw(ctx context.Context, root string) (result *Index
 	defer func() {
 		if shadowTaken && retErr != nil && !shadowEvictionBegun && !retrackPredated {
 			idx.abandonRepoReplacement(markerTarget)
+		}
+	}()
+	inlinePassesOwed := false
+	defer func() {
+		if inlinePassesOwed && !shadowTaken && retErr != nil {
+			if err := idx.beginRepoReplacement(withReplacementIndex(ctx), markerTarget); err != nil {
+				idx.logger.Warn("indexer: record re-track for an interrupted index failed",
+					zap.String("repo", idx.RepoPrefix()), zap.Error(err))
+			}
 		}
 	}()
 
@@ -5231,6 +5242,7 @@ func (idx *Indexer) indexCtxRaw(ctx context.Context, root string) (result *Index
 			}
 			graph.MaybeEnsurePlannerStatsFresh(statsCtx, idx.indexStateTarget(nil))
 		}
+		inlinePassesOwed = true
 		resolveStarted := time.Now()
 		resolveStats, resolveErr := idx.resolver.ResolveAllContext(ctx)
 		switch {
@@ -5250,6 +5262,9 @@ func (idx *Indexer) indexCtxRaw(ctx context.Context, root string) (result *Index
 		default:
 			idx.logResolvePass(resolveStats, time.Since(resolveStarted))
 		}
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		// Lift the dataflow placeholders exactly where the per-save path
 		// does (right after resolution, before the derived passes), so a
 		// whole index and an incremental edit write the same arg_of /
@@ -5264,13 +5279,22 @@ func (idx *Indexer) indexCtxRaw(ctx context.Context, root string) (result *Index
 		// first.
 		if !idx.deferGlobalPasses.Load() {
 			reporter.Report("inferring interfaces", 0, 0)
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
 			idx.resolver.InferImplements()
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
 			idx.resolver.InferOverrides()
 		}
 
 		// Semantic enrichment (SCIP, go/types, LSP).
 		if idx.semanticMgr != nil && idx.semanticMgr.Enabled() && idx.semanticMgr.HasProviders() {
 			reporter.Report("semantic enrichment", 0, 0)
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
 			// Key by the repo prefix so a repo-scoped provider can scope
 			// file selection to this repo (empty in single-repo mode).
 			roots := map[string]string{idx.repoPrefix: absRoot}
@@ -5301,6 +5325,9 @@ func (idx *Indexer) indexCtxRaw(ctx context.Context, root string) (result *Index
 	}
 
 	reporter.Report("building search index", 0, 0)
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	// Prepare embeddings exactly once. Cold-shadow publication is deferred until
 	// the graph has drained and ownership validation can see durable nodes;
 	// direct and streaming paths already point at the durable store here.
@@ -5323,6 +5350,9 @@ func (idx *Indexer) indexCtxRaw(ctx context.Context, root string) (result *Index
 		// nodes were available during ResolveAll's import-bridge pass;
 		// commitContracts is idempotent for those.
 		reporter.Report("extracting contracts", 0, 0)
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		idx.extractExternalModulesForCensus(contractReg)
 		if idx.contractCoreInputs == nil {
 			idx.extractDIContracts(contractReg)
@@ -5337,6 +5367,9 @@ func (idx *Indexer) indexCtxRaw(ctx context.Context, root string) (result *Index
 		// one global pass after the per-repo loop.
 		if !idx.deferGlobalPasses.Load() {
 			reporter.Report("test edge pass", 0, 0)
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
 			marked, emitted := markTestSymbolsAndEmitEdges(idx.graph)
 			if marked > 0 || emitted > 0 {
 				idx.logger.Info("test edges emitted",
@@ -5349,8 +5382,14 @@ func (idx *Indexer) indexCtxRaw(ctx context.Context, root string) (result *Index
 			// so the first warm save does not re-project the whole test
 			// corpus under ResolveMutex for nothing.
 			idx.resolver.TakeRetargetedTestCallFiles()
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
 			if ctrl := entrypoints.PropagateEntryPointsDownHierarchy(idx.graph); ctrl > 0 {
 				idx.logger.Info("entry-point hierarchy stamped", zap.Int("stamped", ctrl))
+			}
+			if err := ctx.Err(); err != nil {
+				return nil, err
 			}
 			if re, ep, fa := synthesizeCapabilityEdges(idx.graph); re > 0 || ep > 0 || fa > 0 {
 				idx.logger.Info("capability edges emitted",
@@ -5360,7 +5399,13 @@ func (idx *Indexer) indexCtxRaw(ctx context.Context, root string) (result *Index
 				)
 			}
 			reporter.Report("clone detection pass", 0, 0)
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
 			cs, cloneBaseline := detectClonesAndEmitEdgesWithBaselineCtx(ctx, idx.graph, idx.repoPrefix, idx.cloneThreshold(), idx.passCloneFilter)
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
 			if cs.Items > 0 {
 				idx.logger.Info("clone edges emitted",
 					zap.Int("items", cs.Items),
@@ -5383,6 +5428,9 @@ func (idx *Indexer) indexCtxRaw(ctx context.Context, root string) (result *Index
 			// deferGlobalPasses; the batch caller folds it into
 			// shared multi-repository global-pass pipeline.
 			reporter.Report("framework dispatch synthesis", 0, 0)
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
 			if rep := resolver.RunFrameworkSynthesizersWithSelection(
 				idx.graph, idx.frameworkSynthesizerSelection(),
 			); rep.Total > 0 {
@@ -5395,10 +5443,16 @@ func (idx *Indexer) indexCtxRaw(ctx context.Context, root string) (result *Index
 			// the resolver and stub passes so only genuinely un-indexed
 			// external targets are left to materialise.
 			reporter.Report("external-call synthesis", 0, 0)
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
 			if extCalls := resolver.SynthesizeExternalCalls(idx.graph, idx.externalCallSynthesisEnabled()); extCalls > 0 {
 				idx.logger.Info("external-call placeholders synthesized",
 					zap.Int("edges", extCalls),
 				)
+			}
+			if err := ctx.Err(); err != nil {
+				return nil, err
 			}
 			if spec := resolver.ResolveSpeculativeDispatch(idx.graph, idx.speculativeDispatchEnabled()); spec > 0 {
 				idx.logger.Info("speculative dispatch edges synthesized",
@@ -5422,6 +5476,10 @@ func (idx *Indexer) indexCtxRaw(ctx context.Context, root string) (result *Index
 				reach.InvalidateIndex()
 			}
 		}
+	}
+
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 
 	// Persist the parser quarantine so a file that crashed the parser
@@ -6175,7 +6233,8 @@ func (idx *Indexer) indexFile(
 	freshVis := csharpVisibilityStampForNodes(result.Nodes)
 	changedImports := visCaptured && closureJSTSPath(relPath) &&
 		importSurfaceChanged(storedDerivedFingerprints(priorNodes), storedDerivedFingerprints(result.Nodes))
-	if idx.inputsStaleForFile(relPath) || visCaptured && priorVis != freshVis || changedImports {
+	resolutionStale := idx.inputsStaleForFile(relPath)
+	if resolutionStale || visCaptured && priorVis != freshVis || changedImports {
 		reuseIdx, priorUnresolved, priorDeclarations = nil, nil, nil
 	}
 	if len(legacyIDs) > 0 {
@@ -6204,7 +6263,7 @@ func (idx *Indexer) indexFile(
 	idx.persistFileMeta(relPath, src, result)
 	endFileReplace()
 	idx.persistConstValues(result)
-	if delta := jsModuleExportDelta(graphPath, priorNodes, result.Nodes, result.Edges); !delta.empty() {
+	if delta := jsModuleExportDelta(graphPath, priorNodes, result.Nodes, result.Edges, resolutionStale); !delta.empty() {
 		bindingCallers = append(bindingCallers, idx.parkModuleDependents([]jsModuleDelta{delta}, markerBatch.priorJSForwardersOf(), markerBatch)...)
 	}
 	idx.rebindParkedCalls(bindingCallers, markerBatch)

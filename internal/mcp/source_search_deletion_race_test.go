@@ -68,7 +68,7 @@ func TestSourceSearchSnapshotRetriesWrappedDeletion(t *testing.T) {
 			require.True(t, mutated)
 			var req mcplib.CallToolRequest
 			req.Params.Arguments = map[string]any{"query": "Needle", "path": "retry"}
-			res, err := stack.srv.handleSourceSearchSymbols(ctx, req, view, "Needle", fieldQuery{}, ResolvedScope{})
+			res, err := stack.srv.handleSourceSearchSymbols(ctx, req, view, "Needle", pathFilterResult{paths: []string{"retry"}}, ResolvedScope{})
 			require.NoError(t, err)
 			require.False(t, res.IsError, viewResultText(t, res))
 			require.Contains(t, viewResultText(t, res), "repo/retry/a.go::SurvivingNeedle")

@@ -65,7 +65,7 @@ type checkoutRefreshRequest struct {
 	// lease's admission sample; a require_fresh ticket binds nothing more.
 	bindAtCompletion bool
 	// headUnbound marks a ticket whose admission pinned no HEAD (a
-	// require_fresh ticket admitted without a sample, or a physical-only edit
+	// require_fresh ticket admitted without a sample, or a physical single-file
 	// lease): the completion sample's fingerprint (plus contentHash for edit
 	// leases) validates the published state without rejecting unrelated HEAD motion.
 	headUnbound bool
@@ -77,9 +77,10 @@ type checkoutRefreshRequest struct {
 	// commit), or its admission when it brought no sample of its own start.
 	// A cycle may decide on, and complete the ticket with, any sample begun at
 	// or after it.
-	freshAfter  time.Time
-	contentHash string
-	batchFiles  []CheckoutBatchFile
+	freshAfter    time.Time
+	contentHash   string
+	batchFiles    []CheckoutBatchFile
+	physicalBatch *physicalBatchLease
 	// record is the caller's publication record (WithPublicationRecord),
 	// bound to the ticket at admission, before the coordinator is woken.
 	record *PublicationPhaseRecord
@@ -111,7 +112,7 @@ func (m *CheckoutMutation) Identity() (checkoutID, incarnation string) {
 func (m *CheckoutMutation) EnqueueRefresh(ctx context.Context, path string) (*CheckoutRefreshTicket, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if m.closed || !m.prepared || !m.refreshReserved || m.fresh || m.refreshQueued {
+	if m.closed || !m.prepared || !m.refreshReserved || m.fresh || m.refreshQueued || m.physicalBatch != nil {
 		return nil, fmt.Errorf("%w: no unqueued committed checkout mutation", ErrCheckoutMutationStale)
 	}
 	if ctx == nil {
@@ -148,14 +149,20 @@ func (m *CheckoutMutation) EnqueueRefresh(ctx context.Context, path string) (*Ch
 // committedRefreshRequest transfers the prepared lease's authority to a
 // completion-bound ticket. The coordinator must publish a sample begun after
 // admission covering the checkout identity and committed bytes (plus the pinned
-// HEAD for routed leases; physical-only leases set headUnbound: m.physicalOnly)
-// before completing it successfully.
+// HEAD for routed leases and physical batches) before completing it successfully.
 func (m *CheckoutMutation) committedRefreshRequest(ctx context.Context, path string) *checkoutRefreshRequest {
+	batch := m.physicalBatch
+	if batch != nil {
+		// The live lease can refresh its HEAD witness under m.mu. The
+		// coordinator validates its own snapshot without taking that lock.
+		snapshot := *batch
+		batch = &snapshot
+	}
 	done := make(chan MutationResult, 1)
 	return &checkoutRefreshRequest{
 		checkout: m.checkout, rootInfo: m.rootInfo,
 		headRef: m.headRef, headCommit: m.headCommit, headTree: m.headTree,
-		bindAtCompletion: true, headUnbound: m.physicalOnly, record: publicationRecordFrom(ctx), done: done,
+		bindAtCompletion: true, headUnbound: m.physicalOnly && batch == nil, physicalBatch: batch, record: publicationRecordFrom(ctx), done: done,
 		interactiveEdit: true,
 		ticket: &CheckoutRefreshTicket{
 			CheckoutID: m.checkout.CheckoutID, Incarnation: m.checkout.Incarnation,
@@ -247,18 +254,9 @@ func (l *CheckoutLifecycle) checkoutRefreshTarget(ctx context.Context, checkoutI
 	if err != nil || !rootInfo.IsDir() {
 		return nil, nil, checkout, nil, nil, fmt.Errorf("%w: checkout root is unavailable", ErrCheckoutMutationStale)
 	}
-	l.coordMu.Lock()
-	c, closing := l.coordinators[checkoutID], l.coordinatorClosing
-	l.coordMu.Unlock()
-	if closing {
-		return nil, nil, checkout, nil, nil, ErrCheckoutRefreshStopped
-	}
-	if c == nil {
-		l.ActivateCheckout(checkoutID, "explicit checkout refresh requested")
-		return nil, nil, checkout, nil, nil, fmt.Errorf("%w: checkout coordinator is activating; retry recovery", ErrCheckoutMutationBusy)
-	}
-	if !sameMutationRoot(c.root, expectedRoot) {
-		return nil, nil, checkout, nil, nil, ErrCheckoutRefreshStopped
+	c, err := l.checkoutRefreshCoordinator(checkoutID, expectedRoot)
+	if err != nil {
+		return nil, nil, checkout, nil, nil, err
 	}
 	bounded, cancel := context.WithTimeout(ctx, checkoutRefreshCaptureTimeout)
 	bounded, cancelLifetime := checkoutMutationContext(bounded, c.lifetimeContext())
@@ -269,6 +267,23 @@ func (l *CheckoutLifecycle) checkoutRefreshTarget(ctx context.Context, checkoutI
 		return nil, nil, checkout, nil, nil, err
 	}
 	return bounded, c, checkout, rootInfo, release, nil
+}
+
+func (l *CheckoutLifecycle) checkoutRefreshCoordinator(checkoutID, expectedRoot string) (*CheckoutCoordinator, error) {
+	l.coordMu.Lock()
+	c, closing := l.coordinators[checkoutID], l.coordinatorClosing
+	l.coordMu.Unlock()
+	if closing {
+		return nil, ErrCheckoutRefreshStopped
+	}
+	if c == nil {
+		l.ActivateCheckout(checkoutID, "explicit checkout refresh requested")
+		return nil, fmt.Errorf("%w: checkout coordinator is activating; retry recovery", ErrCheckoutMutationBusy)
+	}
+	if !sameMutationRoot(c.root, expectedRoot) {
+		return nil, ErrCheckoutRefreshStopped
+	}
+	return c, nil
 }
 
 // RequestBoundCheckoutRefresh admits a ticket bound at completion
@@ -470,7 +485,7 @@ func (c *CheckoutCoordinator) enqueueCheckoutRefresh(request *checkoutRefreshReq
 	// background priority (a filesystem change the loop found first) now
 	// serves a waiting caller: promote it to the interactive queue rather
 	// than leave it behind other checkouts' background work.
-	c.PrioritizeSelection()
+	c.prioritizeSelection("refresh_ticket")
 	return request.ticket, nil
 }
 
@@ -494,6 +509,7 @@ func (c *CheckoutCoordinator) reportCheckoutCycle(ctx context.Context, through u
 				zap.String("checkout", c.checkoutID))
 		}
 	}
+	attemptFrom(ctx).finish(&out, out.Err)
 	c.completeCheckoutRefreshTickets(ctx, through, out)
 	finishObservedChangeRecord(ctx, out)
 	if c.cycleDone != nil {
@@ -712,7 +728,16 @@ func (c *CheckoutCoordinator) completeCheckoutRefreshTickets(ctx context.Context
 	// callers are waiting for the same content.
 	type fileHashes struct{ raw, blob string }
 	hashes := make(map[string]fileHashes)
-	for _, request := range requests {
+	// Physical batch fences can spawn Git. Move those tickets to the back
+	// of this cycle-local slice as we go, without a second pass or queue.
+	// Generation, not position, still decides who rode the cycle.
+	last := len(requests) - 1
+	for i, request := range requests {
+		for request.physicalBatch != nil && i < last {
+			requests[i], requests[last] = requests[last], request
+			request = requests[i]
+			last--
+		}
 		if current.Incarnation != request.checkout.Incarnation || !os.SameFile(request.rootInfo, rootInfo) {
 			c.finishCheckoutRefresh(request, 0, ErrCheckoutRefreshSuperseded)
 			continue
@@ -748,9 +773,11 @@ func (c *CheckoutCoordinator) completeCheckoutRefreshTickets(ctx context.Context
 				continue
 			}
 		}
-		if err := validateCheckoutBatchFiles(ctx, current.RootPath, rootInfo, request.batchFiles); err != nil {
-			c.finishCheckoutRefresh(request, 0, err)
-			continue
+		if len(request.batchFiles) != 0 {
+			if err := validateCheckoutBatchFiles(ctx, current.RootPath, rootInfo, request.batchFiles); err != nil {
+				c.finishCheckoutRefresh(request, 0, err)
+				continue
+			}
 		}
 		var batchErr error
 		for _, file := range request.batchFiles {
@@ -764,6 +791,11 @@ func (c *CheckoutCoordinator) completeCheckoutRefreshTickets(ctx context.Context
 			}
 			if batchErr = checkoutSampleContainsFile(ctx, current.RootPath, sample, file, blob); batchErr != nil {
 				break
+			}
+		}
+		if batchErr == nil && request.physicalBatch != nil {
+			if err := request.physicalBatch.validate(ctx, c, current, rootInfo); err != nil {
+				batchErr = fmt.Errorf("%w: %w", ErrCheckoutRefreshSuperseded, err)
 			}
 		}
 		if batchErr != nil {

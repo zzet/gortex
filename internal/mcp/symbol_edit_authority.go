@@ -142,16 +142,7 @@ func (s *Server) resolvePhysicalSymbolPath(ctx context.Context, view *requestVie
 	if !ok {
 		return physicalSymbolTarget{}, errPhysicalSymbolNotFound
 	}
-	targetPath := diskFile
-	if !filepath.IsAbs(diskFile) {
-		slashFile := filepath.ToSlash(diskFile)
-		if s.multiIndexer != nil && matchedRepoPrefix(s.multiIndexer, slashFile) == "" && view.sourceRepoPrefix != "" && filepath.IsLocal(filepath.FromSlash(slashFile)) {
-			targetPath = view.sourceRepoPrefix + "/" + slashFile
-		} else {
-			targetPath = slashFile
-		}
-	}
-	absPath, _, err := s.resolveFilePath(ctx, targetPath)
+	absPath, _, err := s.resolveFilePath(withRequestView(ctx, view), diskFile)
 	if err != nil {
 		return physicalSymbolTarget{}, err
 	}
