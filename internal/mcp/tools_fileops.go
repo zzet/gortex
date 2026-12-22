@@ -238,6 +238,7 @@ func (s *Server) workspaceFolderPath(ctx context.Context, repos multiRepoLookup,
 		return err == nil
 	}
 	literalExists := exists(literal)
+	ambiguous := ""
 	for _, prefix := range repos.RepoPrefixes() {
 		otherRoot, found := repos.RepoRoot(prefix)
 		other := filepath.Join(otherRoot, rawPath)
@@ -249,10 +250,14 @@ func (s *Server) workspaceFolderPath(ctx context.Context, repos multiRepoLookup,
 			return "", "", false, nil
 		}
 		// A new file is ambiguous when both readings have a folder to hold it.
+		// Refuse only after the loop: repository order is random, and an existing file elsewhere wins.
 		if otherExists || (!literalExists && exists(filepath.Dir(other))) {
-			return "", "", true, fmt.Errorf("%w: path %q can mean %q or %q; use a repo prefix or an absolute path",
-				errPathUnresolved, rawPath, literal, other)
+			ambiguous = other
 		}
+	}
+	if ambiguous != "" {
+		return "", "", true, fmt.Errorf("%w: path %q can mean %q or %q; use a repo prefix or an absolute path",
+			errPathUnresolved, rawPath, literal, ambiguous)
 	}
 	abs, err = s.checkoutRootedPath(ctx, literal, root, repo, true)
 	if err != nil {

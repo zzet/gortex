@@ -66,3 +66,30 @@ func TestResolveFilePath_WorkspaceFolderAliasCollision(t *testing.T) {
 		require.Equal(t, "org-myproj/lib.go", rel)
 	})
 }
+
+// Repository order is random, so one existing reading must win whichever repository comes first.
+func TestResolveFilePath_WorkspaceFolderAliasExistingFileWinsInAnyOrder(t *testing.T) {
+	srv, _ := newWorktreeMCPServer(t)
+	workspace := t.TempDir()
+	for name, root := range map[string]string{
+		"app-docs": filepath.Join(workspace, "docs"),
+		"holder":   filepath.Join(workspace, "holder"),
+		"folder":   filepath.Join(workspace, "folder"),
+	} {
+		gitInitWorktreeRepo(t, root)
+		if name != "app-docs" {
+			require.NoError(t, os.MkdirAll(filepath.Join(root, "docs"), 0o755))
+		}
+		if name == "holder" {
+			require.NoError(t, os.WriteFile(filepath.Join(root, "docs", "a.md"), []byte("a\n"), 0o644))
+		}
+		trackRepoPrefix(t, srv, map[string]any{"path": root, "name": name})
+	}
+	ctx := WithSessionCWD(context.Background(), workspace)
+
+	for range 50 {
+		_, rel, err := srv.resolveFilePath(ctx, "docs/a.md")
+		require.NoError(t, err)
+		require.Equal(t, "holder/docs/a.md", rel)
+	}
+}
