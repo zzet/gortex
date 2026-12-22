@@ -731,6 +731,7 @@ type WALReclaimStatus struct {
 	BoundParks    int64                      `json:"bound_parks"`
 	BoundResets   int64                      `json:"bound_resets"`
 	BoundMisses   int64                      `json:"bound_misses"`
+	BoundPaced    int64                      `json:"bound_paced"`
 	BoundParkWait WALDurationHistogramStatus `json:"bound_park_wait"`
 	BoundBytes    int64                      `json:"bound_bytes"`
 

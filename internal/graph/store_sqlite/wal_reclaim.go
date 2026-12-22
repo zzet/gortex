@@ -354,6 +354,7 @@ type WALReclaimStats struct {
 	// episodes that missed (a reader outlasted the wait, or the park cap),
 	// how long each writer waited, and the bound itself (0: off).
 	BoundParks, BoundResets, BoundMisses int64
+	BoundPaced                           int64 // acquisitions slowed after a miss
 	BoundParkWait                        DurationHistogram
 	BoundBytes                           int64
 }
@@ -405,6 +406,7 @@ func (s *Store) WALReclaimStats() WALReclaimStats {
 	out.BoundParks = s.walBound.parks.Load()
 	out.BoundResets = s.walBound.resets.Load()
 	out.BoundMisses = s.walBound.misses.Load()
+	out.BoundPaced = s.walBound.paced.Load()
 	out.BoundParkWait = s.walBound.parkWait.snapshot()
 	out.BoundBytes = s.walBound.bytes.Load()
 	if g := s.readGate; g != nil {
