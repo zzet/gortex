@@ -525,10 +525,10 @@ func (b *contractCoreStorageBackend) flushColdRows(ctx context.Context) error {
 
 // acceptSettledPendingHeader accepts a pending header whose mutation landed
 // every core write but was overtaken before its accept: its receipts were
-// settled, never accepted, and the overtaking generation found nothing to
-// write, so nothing else will accept them. Without this the header waits for
-// the stuck repair, whose baseline accept marks the namespace's membership
-// unknown and sends the next contract job to a full cold rebuild.
+// settled, never accepted. The next completed mutation calls it, whether or not
+// it wrote receipts of its own. Without this the header waits for the stuck
+// repair, whose baseline accept marks the namespace's membership unknown and
+// sends the next contract job to a full cold rebuild.
 //
 // It accepts only when no core-write window of the repository and checkout is
 // open (an orphaned window is open), and every path of the header's pending
@@ -540,7 +540,7 @@ func (b *contractCoreStorageBackend) flushColdRows(ctx context.Context) error {
 // so a newer mutation that moved it is never accepted in its place.
 // The returned outcome names how far the attempt got, for the accept-path log
 // line; it is empty for the cheap in-memory and header-already-accepted exits.
-func (b *contractCoreStorageBackend) acceptSettledPendingHeader(ctx context.Context) (string, error) {
+func (b *contractCoreStorageBackend) acceptSettledPendingHeader(ctx context.Context, acceptedOwn bool) (string, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if b.generation != 0 || b.cold {
@@ -595,7 +595,9 @@ func (b *contractCoreStorageBackend) acceptSettledPendingHeader(ctx context.Cont
 		}
 		settled = append(settled, *row)
 	}
-	if len(settled) == 0 {
+	// Every path already accepted completes the header only when this
+	// mutation just accepted some of them.
+	if len(settled) == 0 && !acceptedOwn {
 		return "nothing_settled", nil
 	}
 	if err := b.store.AcceptContractInputMutationWithReceiptsContext(ctx, state, settled); err != nil {
@@ -605,6 +607,14 @@ func (b *contractCoreStorageBackend) acceptSettledPendingHeader(ctx context.Cont
 		return "accept_failed", err
 	}
 	return "accepted", nil
+}
+
+// beganOnPendingHeader reports whether an earlier mutation had left the
+// header pending when this one began, so AcceptBoundaryMutation leaves it.
+func (b *contractCoreStorageBackend) beganOnPendingHeader() bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.generation == 0 && b.recovering
 }
 
 func (b *contractCoreStorageBackend) hasPendingColdNamespace() bool {

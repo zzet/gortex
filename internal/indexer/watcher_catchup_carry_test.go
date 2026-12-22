@@ -601,3 +601,59 @@ func TestContractHeaderWaitsForParkedCatchup(t *testing.T) {
 	require.True(t, accepted())
 	require.Greater(t, job.epoch.Load(), before)
 }
+
+// The edit that finishes a parked catch-up writes receipts of its own over a
+// header that is already pending. It accepts the parked edit's rows too;
+// otherwise the header waits for the repair, which makes the next job cold.
+func TestEditAfterParkedCatchupAcceptsContractHeader(t *testing.T) {
+	const after, later = "package fixture\nconst RoutePath = \"/after\"\n", "package fixture\nconst RoutePath = \"/later\"\n"
+	for _, tc := range []struct {
+		name, file, content string
+		park                bool
+	}{
+		{"nothing parked", "helper.go", jobHelper + "\nfunc added() {}\n", false},
+		{"another file", "helper.go", jobHelper + "\nfunc added() {}\n", true},
+		{"the same file", "consts.go", later, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			job := newContractJobFixture(t, map[string]string{"routes.go": jobRoutes, "consts.go": jobConsts, "helper.go": jobHelper})
+			_, err := job.job(nil, nil) // consumes the baseline's namespace-wide work
+			require.NoError(t, err)
+			job.mi.ResetBatch()
+			mw, err := NewMultiWatcher(job.mi, map[string]config.WatchConfig{"fixture": {Enabled: true, DebounceMs: 5}}, zap.NewNop())
+			require.NoError(t, err)
+			w, idx := mw.watchers["fixture"], job.mi.GetIndexer("fixture")
+			accepted := func() bool {
+				state, found, err := job.store.ContractInputStateContext(t.Context(), "fixture", "")
+				require.NoError(t, err)
+				require.True(t, found)
+				return state.Accepted
+			}
+			edit := func(name, content string, park bool) {
+				path := filepath.Join(job.root, name)
+				require.NoError(t, os.WriteFile(path, []byte(content), 0600))
+				require.NoError(t, idx.coordinateRepositoryMutation(t.Context(), OutputEntryWatcherPatchGraph, func() error {
+					mode := w.pointRelationsMode(path, 0, nil)
+					if park {
+						mode.hold = &catchupHold{began: time.Now(), budget: time.Nanosecond, forceAfter: time.Hour,
+							newer: func(string, uint64) bool { return false }, landing: &catchupLanding{watcher: w, path: path}}
+					}
+					result, err := job.mi.incrementalReindexRepoRawMode("fixture", []string{path}, mode)
+					if err == nil {
+						require.Equal(t, park, result.catchupParked)
+					}
+					return err
+				}))
+			}
+			require.True(t, accepted())
+			edit("consts.go", after, tc.park)
+			require.Equal(t, !tc.park, accepted())
+			edit(tc.file, tc.content, false)
+			require.True(t, accepted())
+			require.Empty(t, job.store.OpenContractCoreWindows("fixture"))
+			report, err := job.job(nil, nil)
+			require.NoError(t, err)
+			require.True(t, report.Published)
+		})
+	}
+}
