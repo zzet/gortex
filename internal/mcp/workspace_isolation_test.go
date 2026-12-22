@@ -164,26 +164,26 @@ func TestWorkspaceIsolation_ResolveRepoFilter(t *testing.T) {
 	}
 
 	// No explicit narrowing → the allow-set is exactly alpha's repos.
-	allowed, err := srv.resolveRepoFilter(ctxA, emptyReq())
+	allowed, _, err := srv.resolveRepoFilter(ctxA, emptyReq())
 	require.NoError(t, err)
 	assert.Equal(t, map[string]bool{"repo-a": true}, allowed)
 
 	// A `workspace` arg naming another workspace is rejected.
-	_, err = srv.resolveRepoFilter(ctxA, argReq(map[string]any{"workspace": "beta"}))
+	_, _, err = srv.resolveRepoFilter(ctxA, argReq(map[string]any{"workspace": "beta"}))
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "cross-workspace")
 
 	// A `repo` arg naming a repo outside the workspace is rejected.
-	_, err = srv.resolveRepoFilter(ctxA, argReq(map[string]any{"repo": "repo-b"}))
+	_, _, err = srv.resolveRepoFilter(ctxA, argReq(map[string]any{"repo": "repo-b"}))
 	require.Error(t, err)
 
 	// A `repo` arg inside the workspace narrows correctly.
-	allowed, err = srv.resolveRepoFilter(ctxA, argReq(map[string]any{"repo": "repo-a"}))
+	allowed, _, err = srv.resolveRepoFilter(ctxA, argReq(map[string]any{"repo": "repo-a"}))
 	require.NoError(t, err)
 	assert.Equal(t, map[string]bool{"repo-a": true}, allowed)
 
 	// The session's own workspace as an explicit arg is accepted.
-	allowed, err = srv.resolveRepoFilter(ctxA, argReq(map[string]any{"workspace": "alpha"}))
+	allowed, _, err = srv.resolveRepoFilter(ctxA, argReq(map[string]any{"workspace": "alpha"}))
 	require.NoError(t, err)
 	assert.Equal(t, map[string]bool{"repo-a": true}, allowed)
 }

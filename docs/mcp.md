@@ -181,6 +181,9 @@ With that surface, the client receives all 21 names in its first `tools/list`: `
 // Read a source file.
 {"name":"read","arguments":{"target":{"file":"internal/mcp/server.go"}}}
 
+// List a file's symbols with IDs (metadata only; options.include_source:true adds source).
+{"name":"read","arguments":{"operation":"symbols","target":{"file":"internal/mcp/server.go"}}}
+
 // Preview a file edit; omit dry_run (or set false) to apply it.
 {"name":"edit","arguments":{"target":{"file":"internal/mcp/server.go"},"match":"old text","replacement":"new text","dry_run":true}}
 

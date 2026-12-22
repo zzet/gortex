@@ -75,6 +75,7 @@ func (s *Server) handleCheckReferences(ctx context.Context, req mcp.CallToolRequ
 
 	var target *graph.Node
 	if symbolID != "" {
+		symbolID = s.resolveSymbolID(ctx, symbolID)
 		target = g.GetNode(symbolID)
 	}
 

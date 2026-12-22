@@ -120,6 +120,7 @@ func newPhysicalSourceView(
 	rider.CheckoutID, rider.GraphID = control.Checkout.CheckoutID, control.GraphID
 	return &requestView{
 		kind:                      requestViewKindWorktree,
+		selectedAutomatically:     selector.Kind == graphview.SelectorAuto,
 		rider:                     rider,
 		viewRoot:                  control.Checkout.RootPath,
 		sourceScope:               "file",

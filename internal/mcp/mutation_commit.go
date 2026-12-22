@@ -1024,6 +1024,12 @@ func (s *Server) commitFileMutation(
 		if err := guardCheckoutMutationPath(ctx, absPath); err != nil {
 			return nil, err
 		}
+		if scope, _ := ctx.Value(physicalBatchScopeKey{}).(*physicalBatchScope); scope != nil {
+			return nil, s.commitPhysicalBatchFile(ctx, scope, operation, absPath, data, perm)
+		}
+		if _, _, physical := physicalBatchLease(ctx); physical {
+			return nil, fmt.Errorf("%w: no authorized physical batch journal", errMutationNotApplied)
+		}
 		// No cancellation or per-file Prepare here: the coordinator has crossed
 		// its existing commit boundary and must reach a durable terminal state.
 		ops := s.batchDurability()

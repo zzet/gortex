@@ -89,9 +89,9 @@ func (s *Server) resolveDetectTarget(ctx context.Context, req mcp.CallToolReques
 		default:
 			return target, fmt.Errorf("change.detect scope must be unstaged, staged, all, or compare")
 		}
-		if s.multiIndexer != nil && !filepath.IsAbs(target.file) {
+		if !checkout && s.multiIndexer != nil && !filepath.IsAbs(target.file) {
 			prefix = matchedRepoPrefix(s.multiIndexer, target.file)
-			if !checkout && repo == "" {
+			if repo == "" {
 				repo = prefix
 			}
 		}
@@ -104,7 +104,7 @@ func (s *Server) resolveDetectTarget(ctx context.Context, req mcp.CallToolReques
 		}
 		target.root = embeddedRoot
 	} else if checkout {
-		err = control.validateRepoSelector(repo)
+		err = s.validateCheckoutRepoSelector(ctx, control, repo)
 		target.root, target.prefix = control.Checkout.RootPath, control.RepoPrefix
 	} else {
 		target.root, target.prefix, err = s.resolveDiffRoot(ctx, repo)
@@ -133,6 +133,13 @@ func (s *Server) resolveDetectTarget(ctx context.Context, req mcp.CallToolReques
 			return target, fmt.Errorf("target.file is outside the selected working tree")
 		}
 		target.file = filepath.ToSlash(rel)
+	} else if checkout {
+		view := viewPathRoot{root: target.root, repoPrefix: target.prefix}
+		c := s.classifyViewPath(ctx, view, target.file, false)
+		if c.kind == viewPathTrackedForeign || c.kind == viewPathEscaped {
+			return target, fmt.Errorf("target.file conflicts with the selected repository")
+		}
+		target.file = c.rel
 	} else {
 		if prefix != "" && prefix != target.prefix {
 			return target, fmt.Errorf("target.file conflicts with the selected repository")
@@ -148,13 +155,36 @@ func (s *Server) resolveDetectTarget(ctx context.Context, req mcp.CallToolReques
 // File targets for impact, guards and tests mean all localizable definitions
 // in the selected file, not just changed lines or the file node itself.
 func (s *Server) changeFileSymbols(ctx context.Context, raw any, args map[string]any) (string, *mcp.CallToolResult) {
+	file, ids, refusal := s.fileSymbolIDs(ctx, raw)
+	if refusal != nil {
+		return "", refusal
+	}
+	needsJSON := false
+	for _, id := range ids {
+		needsJSON = needsJSON || strings.Contains(id, ",")
+	}
+	// Commas can be part of a path or a signature, not just separators.
+	if needsJSON {
+		encoded, _ := json.Marshal(ids)
+		args["ids"] = string(encoded)
+	} else {
+		args["ids"] = strings.Join(ids, ",")
+	}
+	delete(args, "path")
+	return file, nil
+}
+
+// fileSymbolIDs resolves a file selector to the localizable definitions indexed
+// in that file, within the session scope. change.impact/guards/tests and
+// read.symbols share this resolution so both list the same symbol inventory.
+func (s *Server) fileSymbolIDs(ctx context.Context, raw any) (string, []string, *mcp.CallToolResult) {
 	file, err := changeFilePath(raw)
 	if err == nil {
 		view := requestViewPathRoot(ctx)
 		switch {
 		case filepath.IsAbs(file) && view.root != "":
 			if err = refuseUnrootedNetworkPath([]string{view.root}, true, file); err == nil {
-				if rel, ok := relativeWithinRoot(view.root, file); ok {
+				if rel, ok := relativeWithinRoot(view.root, file); ok && view.contains(file) {
 					file = analysis.GraphKey(view.repoPrefix, rel, analysis.RepoRelativePath)
 				} else {
 					err = fmt.Errorf("target.file is outside the selected working tree")
@@ -168,36 +198,26 @@ func (s *Server) changeFileSymbols(ctx context.Context, raw any, args map[string
 		}
 	}
 	if err != nil {
-		return "", NewStructuredErrorResult(StructuredError{
+		return "", nil, NewStructuredErrorResult(StructuredError{
 			ErrorCode: ErrCodeInvalidArgument, Message: err.Error(), Data: map[string]any{"field": "target.file"},
 		})
 	}
 	var ids []string
-	var needsJSON bool
 	if reader := s.readerFor(ctx); reader != nil {
 		for _, node := range reader.GetFileNodes(file) {
 			if node == nil || !exploreLocalizableKind(node.Kind) || !s.nodeInSessionScope(ctx, node) {
 				continue
 			}
 			ids = append(ids, node.ID)
-			needsJSON = needsJSON || strings.Contains(node.ID, ",")
 		}
 	}
 	if len(ids) == 0 {
-		return "", NewStructuredErrorResult(StructuredError{
+		return "", nil, NewStructuredErrorResult(StructuredError{
 			ErrorCode: ErrCodeFileNotIndexed,
 			Message:   fmt.Sprintf("no indexed symbols found for file %q", file),
 			Data:      map[string]any{"file": file},
 		})
 	}
 	sort.Strings(ids)
-	// Commas can be part of a path or a signature, not just separators.
-	if needsJSON {
-		encoded, _ := json.Marshal(ids)
-		args["ids"] = string(encoded)
-	} else {
-		args["ids"] = strings.Join(ids, ",")
-	}
-	delete(args, "path")
-	return file, nil
+	return file, ids, nil
 }
