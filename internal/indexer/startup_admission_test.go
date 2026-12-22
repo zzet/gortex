@@ -51,7 +51,7 @@ func TestStartupAdmissionServesReadyFamilyWhileUnrelatedWarms(t *testing.T) {
 	f := newStartupAdmissionFixture(t)
 	f.publishRealBase(t, f.a) // A's own committed base is prepared.
 
-	synctest.Test(t, func(t *testing.T) {
+	f.bubble(t, func(t *testing.T) {
 		gate := NewViewBuildGate() // closed: the warmup tail has not run.
 		a := f.coordinator(t, f.a, gate)
 		b := f.coordinator(t, f.b, gate)
@@ -122,7 +122,7 @@ func TestStartupAdmissionWakesWhenOwnBasePublishesDuringStartup(t *testing.T) {
 	// is exercised with a servable payload whose exact content is then compared.
 	aClaim := f.stageRealBaseClaim(t, f.a)
 
-	synctest.Test(t, func(t *testing.T) {
+	f.bubble(t, func(t *testing.T) {
 		ctx := context.Background()
 		gate := NewViewBuildGate()
 		mi := NewMultiIndexer(f.store, builderRegistry(), search.NewNull(), nil, zap.NewNop())
@@ -201,7 +201,7 @@ func TestStartupAdmissionServesMultipleReadyFamiliesWhileClosed(t *testing.T) {
 	f.publishRealBase(t, f.a)
 	f.publishRealBase(t, f.b)
 
-	synctest.Test(t, func(t *testing.T) {
+	f.bubble(t, func(t *testing.T) {
 		gate := NewViewBuildGate()
 		a := f.coordinator(t, f.a, gate)
 		b := f.coordinator(t, f.b, gate)
@@ -254,7 +254,7 @@ func TestStartupAdmissionServesMultipleReadyFamiliesWhileClosed(t *testing.T) {
 func TestStartupAdmissionKeepsUnreadyFamilyDeferred(t *testing.T) {
 	f := newStartupAdmissionFixture(t) // B's base never published.
 
-	synctest.Test(t, func(t *testing.T) {
+	f.bubble(t, func(t *testing.T) {
 		gate := NewViewBuildGate()
 		b := f.coordinator(t, f.b, gate)
 		b.Signal("checkout registered")
