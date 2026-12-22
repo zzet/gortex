@@ -992,6 +992,18 @@ func (m *RefViewManager) heartbeat(ctx context.Context, build store_sqlite.RefVi
 	}
 }
 
+// baseViews opens the base of one build. It is not kept across builds: they are
+// minutes apart, and a kept materializer would hold every base layer's masks in
+// between.
+func (m *RefViewManager) baseViews() *graphview.Materializer {
+	leases := m.leases
+	if leases == nil {
+		// Only a manager outside the daemon has none; nothing retires there.
+		leases = &graphview.LeaseManager{}
+	}
+	return &graphview.Materializer{Store: m.store, Catalog: m.catalog, Leases: leases, Logger: m.logger}
+}
+
 // runBuild produces the generation and decides whether it may be adopted.
 func (m *RefViewManager) runBuild(
 	ctx context.Context,
@@ -1002,17 +1014,23 @@ func (m *RefViewManager) runBuild(
 	resolved gitstate.ResolvedSelector,
 	identity GenerationIdentity,
 ) (RefViewResult, error) {
-	generationID, report, buildErr := m.builder.BuildCommitLayer(WithIndexOrigin(ctx, "ref_view"), CommitLayerRequest{
-		Identity:      identity,
-		Base:          m.store.AtGeneration(base.generationID),
-		RepoDir:       req.RepoDir,
-		BaseTreeOID:   base.treeOID,
-		TargetTreeOID: resolved.TreeOID,
-		RootPath:      req.RepoDir,
-		RepoPrefix:    req.RepoPrefix,
-		WorkspaceID:   req.WorkspaceID,
-		ProjectID:     req.ProjectID,
-	})
+	var generationID int64
+	var report BuildReport
+	baseReader, closeBase, buildErr := openPrimaryLayerBase(ctx, m.baseViews(), base)
+	if buildErr == nil {
+		defer closeBase()
+		generationID, report, buildErr = m.builder.BuildCommitLayer(WithIndexOrigin(ctx, "ref_view"), CommitLayerRequest{
+			Identity:      identity,
+			Base:          baseReader,
+			RepoDir:       req.RepoDir,
+			BaseTreeOID:   base.treeOID,
+			TargetTreeOID: resolved.TreeOID,
+			RootPath:      req.RepoDir,
+			RepoPrefix:    req.RepoPrefix,
+			WorkspaceID:   req.WorkspaceID,
+			ProjectID:     req.ProjectID,
+		})
+	}
 	if m.buildBarrier != nil {
 		m.buildBarrier()
 	}
@@ -1522,7 +1540,11 @@ func (m *RefViewManager) cohortTopology(req RefViewRequest) string {
 // refViewLayerID names a ref view's layer. It is derived rather than
 // generated so the catalog's in-flight generation coalescing can recognise two
 // builds of the same layer as the same build.
-func refViewLayerID(viewID string) string { return "refview-layer-" + viewID }
+//
+// v2 retires payloads built against the base's own rows alone. Over a base that
+// is itself a delta those are missing edges, and nothing else in the identity
+// tells them apart.
+func refViewLayerID(viewID string) string { return "refview-layer-v2-" + viewID }
 
 // refViewID derives a view's catalog id from what makes it that view.
 //
