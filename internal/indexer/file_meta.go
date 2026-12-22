@@ -61,6 +61,18 @@ func readOSFileWithVersion(path string) ([]byte, fileReadVersion, error) {
 	}, nil
 }
 
+// statFileVersion returns path's version now, or nil without one. On Windows
+// os.Stat leaves the file's identity to be looked up by path at the first
+// comparison, which after a rename into place finds the newer file's. A version
+// kept for a later comparison therefore resolves its identity here.
+func statFileVersion(path string) os.FileInfo {
+	info, err := os.Stat(path)
+	if err != nil || !os.SameFile(info, info) {
+		return nil
+	}
+	return info
+}
+
 func sameFileVersion(a, b os.FileInfo) bool {
 	return a != nil && b != nil &&
 		!a.IsDir() && !b.IsDir() &&

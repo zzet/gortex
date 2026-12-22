@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"math/rand"
 	"os"
 	"path/filepath"
@@ -142,6 +143,40 @@ func (f *catchupCarryFixture) crashImage(t *testing.T) *store_sqlite.Store {
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = store.Close() })
 	return store
+}
+
+// catchupProgress describes what the watcher did with the saves of name, to
+// tell apart why their relations are late.
+func (f *catchupCarryFixture) catchupProgress(name string) string {
+	applies, failures, parked := map[string]int{}, map[string]int{}, map[string]int{}
+	overtaken, catchups := map[string]int{}, map[string]int{}
+	for _, entry := range f.logs.All() {
+		fields := entry.ContextMap()
+		switch entry.Message {
+		case "indexer: reconcile phase complete":
+			if phase, _ := fields["phase"].(string); phase == "chunk_graph_apply" || phase == "chunk_fallback_parse_apply" {
+				applies[phase]++
+			}
+		case "incremental reindex: failed to index file":
+			failures[fmt.Sprint(fields["error"])]++
+		case "indexer: newer edit overtook a body":
+			overtaken[fmt.Sprintf("covers_ticket=%v", fields["covers_ticket"])]++
+		case "indexer: relation catch-up parked":
+			parked[fmt.Sprintf("started=%v", fields["started"])]++
+		case "indexer: relation catch-up started":
+			catchups[fmt.Sprintf("overdue=%v", fields["overdue"])]++
+		}
+	}
+	oldest := "none"
+	if since, open := f.watcher.oldestOpenTicket(filepath.Join(f.root, name), math.MaxUint64); open {
+		oldest = time.Since(since).String()
+	}
+	carried := "none"
+	if since, started, attended, ok := f.idx.carriedCatchup(f.watcher.newerGenerationQueued); ok {
+		carried = fmt.Sprintf("age %s, started=%v, attended=%v", time.Since(since), started, attended)
+	}
+	return fmt.Sprintf("applies %v\novertaken bodies %v\nfailed files by error %v\ncatch-ups parked %v\ncatch-ups started %v\nattempts %v\noldest waiting edit %s\nparked now: %s",
+		applies, overtaken, failures, parked, catchups, f.watcher.MutationCounters(), oldest, carried)
 }
 
 // parkedImpact reports whether an impact lookup of seed says it is pending.
@@ -282,6 +317,33 @@ func TestSaveWithPassedResultsGivesTheLaneBack(t *testing.T) {
 	require.Equal(t, false, parked[0].ContextMap()["started"], "the hold ran the resolver after the body")
 }
 
+// An edit's ticket names the file it was issued for, also once a newer save
+// renamed another file into place. Otherwise the body of an edit that a newer
+// one overtook never completes its ticket.
+func TestOvertakenBodyCoversItsTicketAfterReplace(t *testing.T) {
+	for _, kind := range []ChangeKind{ChangeModified, ChangeCreated, ChangeRenamed} {
+		t.Run(string(kind), func(t *testing.T) {
+			f := newCatchupCarryFixture(t, map[string]string{"main.go": "package sample\nfunc Before() {}\n"})
+			release := make(chan struct{})
+			t.Cleanup(func() { close(release) })
+			f.watcher.pointMutationClaimed = func(string) { <-release } // keeps the ticket open
+			path := filepath.Join(f.root, "main.go")
+			ticket := f.watcher.scheduleFileMutation(path, kind)
+			require.NotNil(t, ticket)
+			_, read, err := readOSFileWithVersion(path)
+			require.NoError(t, err)
+
+			staged := filepath.Join(t.TempDir(), "main.go")
+			require.NoError(t, os.WriteFile(staged, []byte("package sample\nfunc After() {}\n"), 0600))
+			require.NoError(t, platform.ReplaceFile(staged, path))
+			_, newer, err := readOSFileWithVersion(path)
+			require.NoError(t, err)
+			require.True(t, f.watcher.readCoversEdit(path, ticket.Generation, read))
+			require.False(t, f.watcher.readCoversEdit(path, ticket.Generation, newer), "no ticket was issued for the newer file")
+		})
+	}
+}
+
 // Edits that never stop must not postpone an earlier edit's relations past
 // the bound.
 func TestContinuousEditsStillCatchUp(t *testing.T) {
@@ -320,7 +382,9 @@ func TestContinuousEditsStillCatchUp(t *testing.T) {
 	}
 	saves, rounds, next := 0, 0, 0
 	for began := time.Now(); rounds < 3; saves++ {
-		require.Less(t, time.Since(began), limit, "relations waited for the edits to stop: %d of %d saves complete", completed, saves)
+		if time.Since(began) >= limit {
+			require.FailNow(t, "relations waited for the edits to stop", "%d of %d saves complete\n%s", completed, saves, f.catchupProgress("main.go"))
+		}
 		save, ticket, saved := saves, f.save(t, "main.go", file(saves+1)), time.Now()
 		go func() {
 			result := <-ticket.Done

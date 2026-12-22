@@ -343,6 +343,7 @@ func (idx *Indexer) applyAndRunCatchup(
 			landing.watcher.markLanded(landing, true)
 			work.landed = append(work.landed, landing)
 		}
+		idx.logger.Debug("indexer: newer edit overtook a body", zap.String("repo", idx.repoPrefix), zap.Bool("covers_ticket", proven))
 	}
 	if mode.onRelations != nil && proven {
 		work.onRelations = append(work.onRelations, mode.onRelations)
@@ -499,6 +500,11 @@ func (idx *Indexer) runCatchup(hold *catchupHold, force bool, topology *catchupT
 		waiting := hold != nil && time.Since(work.since) < hold.forceAfter && work.superseded(hold.newer)
 		if !force && (waiting || hold.spent()) && park() {
 			return true, nil
+		}
+		if ce := idx.logger.Check(zap.DebugLevel, "indexer: relation catch-up started"); ce != nil {
+			age := time.Since(work.since)
+			ce.Write(zap.String("repo", idx.repoPrefix), zap.Bool("overdue", hold != nil && age >= hold.forceAfter),
+				zap.Int("landed", len(work.landed)), zap.Duration("age", age))
 		}
 		run = work.start(work)
 		c.set(nil, run)

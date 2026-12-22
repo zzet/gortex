@@ -3134,10 +3134,9 @@ func (w *Watcher) scheduleMutationEntered(path string, kind ChangeKind, record *
 }
 
 func (w *Watcher) scheduleMutationEnteredEvent(path string, kind ChangeKind, record *PublicationPhaseRecord, entered time.Time, tool, native bool) *MutationTicket {
-	var enqueued os.FileInfo
-	if kind == ChangeModified {
-		enqueued, _ = os.Stat(path)
-	}
+	// Of any kind: a save that renames a new file into place may arrive as a
+	// creation, a rename or a modification.
+	enqueued := statFileVersion(path)
 	w.mu.Lock()
 	if native && w.holdNativeForToolLocked(path, kind) {
 		w.mu.Unlock()
