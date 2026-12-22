@@ -204,6 +204,31 @@ func TestWriterTurnOutlastsOneOfTheOverlappingReads(t *testing.T) {
 	}
 }
 
+// What the edits wrote before a turn is copied before it takes the writer: on a
+// slow disk that copy would otherwise use up the hold the reads need.
+func TestWriterTurnCopiesTheLogBeforeItsHold(t *testing.T) {
+	setWriterTurn(t, time.Hour, 2*time.Second)
+	s, db := finalBackfillFixture(t)
+	growWAL(t, s, 32)
+	remaining := func() uint32 {
+		snap, ok := readWALIndexSnapshot(s.dbPath)
+		require.True(t, ok)
+		return snap.MxFrame - snap.NBackfill
+	}
+	require.NotZero(t, remaining())
+	held := -1
+	previous := walReclaimCreditPassiveQueryerObserver
+	walReclaimCreditPassiveQueryerObserver = func(context.Context, *Store, *sql.DB) (walCheckpointQueryer, func()) {
+		held = int(remaining())
+		return db, nil
+	}
+	defer func() { walReclaimCreditPassiveQueryerObserver = previous }()
+	res := &walReclaimResult{pressure: true, attempt: &backgroundCheckpointAttempt{ctx: t.Context(), copy: &walCopyAttempt{}}}
+	require.NoError(t, s.reclaimWALWriterTurn(t.Context(), db, res))
+	require.Zero(t, held, "frames left to copy when the hold began")
+	require.True(t, walLogIsReset(s.dbPath, s.dbPath+"-wal"))
+}
+
 // Writers that always queue, and a reader that outlasts a short hold, refuse
 // every short hold. Once that has lasted for walReclaimWriterTurnAfter one
 // attempt takes a turn, and the next has to wait as long again.

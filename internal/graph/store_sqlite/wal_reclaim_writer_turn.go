@@ -38,8 +38,9 @@ var (
 	walReclaimWriterTurnHold  = 500 * time.Millisecond
 )
 
-// walReclaimWriterTurnQuiet bounds how long a turn waits, holding nothing, for
-// a moment without a reader that has already run for half the hold.
+// walReclaimWriterTurnQuiet bounds how long a turn prepares, holding nothing:
+// it waits for a moment without a reader that has already run for half the hold
+// and copies the log. A pass that has started may outlast it.
 const walReclaimWriterTurnQuiet = 3 * time.Second
 
 // walReclaimStarvation times pressure attempts that ended without a reset.
@@ -71,6 +72,29 @@ func (w *walReclaimStarvation) turnDue(now time.Time) bool {
 		now.Sub(time.Unix(0, w.turn.Load())) >= walReclaimWriterTurnAfter<<min(w.failed.Load(), 2)
 }
 
+// prepareWriterTurn holds nothing. It waits for a moment without a long read,
+// then copies and syncs what the edits have written, so that the hold has only
+// the writes since then to copy and the rest of it is left for the reads. A slow
+// pass lets more writes in, so it is repeated within the same bound.
+func (s *Store) prepareWriterTurn(ctx context.Context, ckptDB *sql.DB, attempt *backgroundCheckpointAttempt) error {
+	until := time.Now().Add(walReclaimWriterTurnQuiet)
+	for {
+		for s.readGate != nil && time.Now().Before(until) && ctx.Err() == nil {
+			if r, ok := s.readGate.oldestOlderThan(math.MaxUint64, time.Now()); !ok || r.Age < walReclaimWriterTurnHold/2 {
+				break
+			}
+			time.Sleep(walReclaimYieldPoll)
+		}
+		started := time.Now()
+		if _, err := s.pacedPassive(ctx, ckptDB, attempt); err != nil && !errors.Is(err, errSQLiteCheckpointIncomplete) {
+			return err
+		}
+		if time.Since(started) < walReclaimWriterTurnHold/8 || !time.Now().Before(until) {
+			return nil
+		}
+	}
+}
+
 // reclaimWALWriterTurn queues for the writer like any write and resets the log
 // under one hold (see above). It yields to interactive reads until the log has
 // waited three times walReclaimWriterTurnAfter.
@@ -83,12 +107,8 @@ func (s *Store) reclaimWALWriterTurn(ctx context.Context, ckptDB *sql.DB, res *w
 	res.interactiveOverride = time.Since(time.Unix(0, starved.since.Load())) >= 3*walReclaimWriterTurnAfter
 	defer func() { res.writerTurn, res.interactiveOverride = false, override }()
 	res.reason, res.deferredEditBurst, res.deferredInteractiveRead = "", false, false
-	if s.readGate != nil {
-		for quiet := time.Now().Add(walReclaimWriterTurnQuiet); time.Now().Before(quiet) && ctx.Err() == nil; time.Sleep(walReclaimYieldPoll) {
-			if r, ok := s.readGate.oldestOlderThan(math.MaxUint64, time.Now()); !ok || r.Age < walReclaimWriterTurnHold/2 {
-				break
-			}
-		}
+	if err := s.prepareWriterTurn(ctx, ckptDB, res.attempt); err != nil {
+		return fmt.Errorf("%w: %w", errWALPressureHold, err)
 	}
 	if err := s.lockWALReclaimWriter(ctx, res); err != nil {
 		return fmt.Errorf("%w: %w", errWALPressureHold, err)
