@@ -748,11 +748,11 @@ func TestInstallHook_KeepsCustomGortexTimeout(t *testing.T) {
 
 // TestInstallHook_LeavesMalformedHooks: a hooks value that is not an object, an
 // event in it that is not a list, and a file holding only null panicked the
-// install, and a file that is not a JSON object was replaced without a backup.
-// The file is left as it is and the error names it. Empty and null are absent
-// values, for the whole file, for hooks and for an event.
+// install. A file with a wrong type is left as it is and the error names it.
+// Empty and null are absent values, for the whole file, for hooks and for an
+// event, and a file that is not a JSON object is replaced.
 func TestInstallHook_LeavesMalformedHooks(t *testing.T) {
-	for _, before := range []string{`{"hooks":"x"}`, `{"hooks":["x"]}`, `{"hooks":{"Stop":"x"}}`, `{`, `[1]`, `"x"`} {
+	for _, before := range []string{`{"hooks":"x"}`, `{"hooks":["x"]}`, `{"hooks":{"Stop":"x"}}`, `{"hooks":{"PreToolUse":"x"}}`} {
 		t.Run(before, func(t *testing.T) {
 			settingsPath := filepath.Join(t.TempDir(), "settings.local.json")
 			require.NoError(t, os.WriteFile(settingsPath, []byte(before), 0o644))
@@ -767,15 +767,31 @@ func TestInstallHook_LeavesMalformedHooks(t *testing.T) {
 			assert.NoFileExists(t, settingsPath+".bak")
 		})
 	}
-	for _, before := range []string{"", "\n", `null`, `{"hooks":null}`, `{"hooks":{"Stop":null}}`} {
+	for _, before := range []string{"", "\n", `null`, `{"hooks":null}`, `{"hooks":{"Stop":null}}`, `{`, `[1]`, `"x"`} {
 		t.Run(before, func(t *testing.T) {
 			settingsPath := filepath.Join(t.TempDir(), "settings.local.json")
 			require.NoError(t, os.WriteFile(settingsPath, []byte(before), 0o644))
-			_, err := InstallHook(io.Discard, settingsPath, agentsApplyOptsZero())
+			_, err := InstallHook(io.Discard, settingsPath, agents.ApplyOpts{DryRun: true})
+			require.NoError(t, err)
+			after, err := os.ReadFile(settingsPath)
+			require.NoError(t, err)
+			assert.Equal(t, before, string(after))
+			_, err = InstallHook(io.Discard, settingsPath, agentsApplyOptsZero())
 			require.NoError(t, err)
 			assert.True(t, hasGortexHookEntry(readSettingsHooks(t, settingsPath), "Stop"))
 		})
 	}
+}
+
+func TestInstallHook_WritesEveryGortexHookEvent(t *testing.T) {
+	settingsPath := filepath.Join(t.TempDir(), "settings.local.json")
+	_, err := InstallHook(io.Discard, settingsPath, agentsApplyOptsZero())
+	require.NoError(t, err)
+	var events []string
+	for event := range readSettingsHooks(t, settingsPath) {
+		events = append(events, event)
+	}
+	assert.ElementsMatch(t, gortexHookEvents, events)
 }
 
 func TestFirstShellTokenAndGortexHookRecognition(t *testing.T) {

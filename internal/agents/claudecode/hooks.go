@@ -450,7 +450,7 @@ func InstalledHookMode(home string) (mode string, ok bool) {
 // rewritten entries.
 func rewriteGortexHookMode(hooks map[string]any, newCommand string) int {
 	rewritten := 0
-	for _, event := range []string{"PreToolUse", "PostToolUse", "Stop", "SessionStart", "UserPromptSubmit", "SubagentStart", "SubagentStop"} {
+	for _, event := range gortexHookEvents {
 		list, ok := hooks[event].([]any)
 		if !ok {
 			continue
@@ -492,7 +492,7 @@ func rewriteGortexHookMode(hooks map[string]any, newCommand string) int {
 // is user-owned and kept.
 func rewriteGortexHookTimeouts(hooks map[string]any) int {
 	rewritten := 0
-	for _, event := range []string{"PreToolUse", "PostToolUse", "Stop", "SessionStart", "UserPromptSubmit", "SubagentStart", "SubagentStop"} {
+	for _, event := range gortexHookEvents {
 		list, ok := hooks[event].([]any)
 		if !ok {
 			continue
@@ -640,6 +640,9 @@ func removeGortexHookEntries(hooks map[string]any, event string) int {
 // dead wiring (#814). The `gortex hook` dispatcher still accepts the event,
 // so an install that has not been refreshed keeps working.
 var retiredGortexHookEvents = []string{"PreCompact"}
+
+// gortexHookEvents are the events installHookFile wires to `gortex hook`.
+var gortexHookEvents = []string{"PreToolUse", "PostToolUse", "Stop", "SessionStart", "UserPromptSubmit", "SubagentStart", "SubagentStop"}
 
 // removeGortexHookCommands strips every `gortex hook` command from the
 // groups under hooks[event]. A group left with no commands is dropped and
@@ -794,16 +797,14 @@ func installHookFile(w io.Writer, settingsPath string, mode string, opts agents.
 	existed := false
 	if data, err := os.ReadFile(settingsPath); err == nil {
 		existed = true
-		if strings.TrimSpace(string(data)) != "" {
-			if err := json.Unmarshal(data, &settings); err != nil {
-				return agents.FileAction{}, fmt.Errorf("%s is not a JSON object (%v); it was left unchanged, fix it and run again", settingsPath, err)
-			}
+		if err := json.Unmarshal(data, &settings); err != nil {
+			settings = make(map[string]any)
 		}
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return agents.FileAction{}, fmt.Errorf("read %s: %w", settingsPath, err)
 	}
 	if settings == nil {
-		// Missing, empty or null: an empty object.
+		// Missing or null: an empty object.
 		settings = make(map[string]any)
 	}
 
@@ -818,7 +819,7 @@ func installHookFile(w io.Writer, settingsPath string, mode string, opts agents.
 		hooks = make(map[string]any)
 		settings["hooks"] = hooks
 	}
-	for _, event := range []string{"PreToolUse", "PostToolUse", "Stop", "SessionStart", "UserPromptSubmit", "SubagentStart", "SubagentStop"} {
+	for _, event := range gortexHookEvents {
 		if _, ok := hooks[event].([]any); !ok && hooks[event] != nil {
 			return agents.FileAction{}, fmt.Errorf("hooks.%s in %s is not a list; fix it and run again", event, settingsPath)
 		}
