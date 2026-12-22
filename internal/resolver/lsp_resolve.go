@@ -110,7 +110,7 @@ func (r *Resolver) tryResolveViaLSP(e *graph.Edge, target string, stats *Resolve
 	// drops. Writes stay as EdgeWrites: assigning a func value to a
 	// method-typed field slot is still a write semantically.
 	if e.Kind == graph.EdgeReads && (node.Kind == graph.KindMethod || node.Kind == graph.KindFunction) {
-		e.Kind = graph.EdgeReferences
+		promoteReadToReference(e)
 	}
 	// The label names the confidence tier of the bind that set it; the
 	// heuristic bind's label does not describe an LSP bind.
@@ -209,7 +209,9 @@ func deferredLSPWorkKeyLess(a, b deferredLSPWorkKey) bool {
 // would miss the match and let the edge be stamped permanently terminal with
 // LSP work still queued. target uses the same normalization as spooling
 // (lspTargetFromUnresolvedTo), and a guard revert restores the original
-// placeholder, so both sides reproduce the identical key.
+// placeholder, so both sides reproduce the identical key. A reverted read is
+// the exception: its exclusion still says `references`, and the reconciliation
+// looks that kind up too.
 func deferredLSPWorkKeyForEdge(e *graph.Edge) deferredLSPWorkKey {
 	if e == nil {
 		return deferredLSPWorkKey{}

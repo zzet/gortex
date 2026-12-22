@@ -422,3 +422,48 @@ func TestFindNameOnlyCandidates_MatchedCapBoundaries(t *testing.T) {
 		})
 	}
 }
+
+// A callable used as a value is a `reads` edge. Once the cross-package guard
+// reverted its bind it is a candidate like a reverted call; a read nothing ever
+// bound to a callable is a variable or field access and stays out.
+func TestFindNameOnlyCandidates_CountsGuardRevertedReads(t *testing.T) {
+	for _, tc := range []struct {
+		name, placeholder string
+		kind              graph.NodeKind
+	}{
+		{"function value", "unresolved::Handle", graph.KindFunction},
+		{"method value", "unresolved::*.Handle", graph.KindMethod},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			g := graph.New()
+			target := &graph.Node{ID: "b.go::Handle", Kind: tc.kind, Name: "Handle", FilePath: "b.go", Language: "go"}
+			g.AddNode(target)
+			g.AddNode(&graph.Node{ID: "a.go::Caller", Kind: graph.KindFunction, Name: "Caller", FilePath: "a.go", Language: "go"})
+			g.AddEdge(&graph.Edge{From: "a.go::Caller", To: tc.placeholder, Kind: graph.EdgeReads, FilePath: "a.go", Line: 5,
+				Meta: map[string]any{"guard_reverted": true}})
+			g.AddEdge(&graph.Edge{From: "a.go::Caller", To: tc.placeholder, Kind: graph.EdgeReads, FilePath: "a.go", Line: 6})
+			got := NewEngine(g).FindNameOnlyCandidates(target, nil, QueryOptions{})
+			assert.Equal(t, 1, got.Total)
+			require.Len(t, got.Edges, 1)
+			assert.Equal(t, 5, got.Edges[0].Line)
+		})
+	}
+}
+
+// A site can hold two rows: a registration bound to the callable and a read the
+// guard reverted. The site is bound, so it is no candidate.
+func TestFindNameOnlyCandidates_GuardRevertedReadBesideABoundReference(t *testing.T) {
+	g := graph.New()
+	target := &graph.Node{ID: "b.go::Handle", Kind: graph.KindFunction, Name: "Handle", FilePath: "b.go", Language: "go"}
+	g.AddNode(target)
+	g.AddNode(&graph.Node{ID: "a.go::Caller", Kind: graph.KindFunction, Name: "Caller", FilePath: "a.go", Language: "go"})
+	registration := &graph.Edge{From: "a.go::Caller", To: target.ID, Kind: graph.EdgeReferences, FilePath: "a.go", Line: 5,
+		Meta: map[string]any{"via": "callback_registration"}}
+	g.AddEdge(registration)
+	g.AddEdge(&graph.Edge{From: "a.go::Caller", To: "unresolved::Handle", Kind: graph.EdgeReads, FilePath: "a.go", Line: 5,
+		Meta: map[string]any{"guard_reverted": true}})
+
+	got := NewEngine(g).FindNameOnlyCandidates(target, []*graph.Edge{registration}, QueryOptions{})
+	assert.Zero(t, got.Total)
+	assert.Empty(t, got.Edges)
+}

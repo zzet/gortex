@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/zzet/gortex/internal/graph"
+	"github.com/zzet/gortex/internal/resolver"
 )
 
 // Incremental resolution reuse for the single-file edit path.
@@ -651,6 +652,11 @@ func reusableResolvedEdge(e *graph.Edge) bool {
 		return false // recompute an import's reverse module key along with its target
 	}
 	if graph.IsUnresolvedTarget(e.To) || strings.HasPrefix(e.To, "external::") {
+		return false
+	}
+	// A reverted read is bound only by a scope the key does not encode (a
+	// parameter or a local of that name), and its guard stamp is not carried.
+	if resolver.IsGuardRevertedRead(e) {
 		return false
 	}
 	// Lexical shadows, module shadows, and local require() bindings depend on

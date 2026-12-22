@@ -351,8 +351,9 @@ func (s *deferredLSPSpool) markCarriedRange(after, before *deferredLSPWorkKey) e
 // refreshed — an exact refresh, not site-level reattachment, preserving the
 // spool's precise liveness matching.
 type lspSpoolRevert struct {
-	edge       *graph.Edge // post-revert state, after both guard batches applied
-	oldBoundTo string      // the abandoned resolved target the record observed
+	edge       *graph.Edge    // post-revert state, after both guard batches applied
+	oldBoundTo string         // the abandoned resolved target the record observed
+	oldKind    graph.EdgeKind // the kind the record is keyed by; empty when the revert kept it
 }
 
 // refreshRevertedEdges re-snapshots the FULL payload of records whose edges
@@ -361,6 +362,8 @@ type lspSpoolRevert struct {
 // confidence, label, origin, tier, cross_repo, canonical meta — so rewriting
 // current_to alone would still leave the row "stale": it must mirror the
 // exact post-revert edge state or the queued LSP verify is silently dropped.
+// A reverted read also moves to its extracted kind's key. A record an earlier
+// revert left there is the same lookup, observed before this one: replace it.
 func (s *deferredLSPSpool) refreshRevertedEdges(reverts []lspSpoolRevert) error {
 	if s == nil || len(reverts) == 0 {
 		return nil
@@ -370,12 +373,16 @@ func (s *deferredLSPSpool) refreshRevertedEdges(reverts []lspSpoolRevert) error 
 			continue
 		}
 		snap := snapshotPersistedEdge(rv.edge)
+		oldKind := rv.oldKind
+		if oldKind == "" {
+			oldKind = snap.kind
+		}
 		if _, err := s.db.Exec(
-			`UPDATE work SET current_to=?, confidence=?, confidence_label=?, origin=?, tier=?, cross_repo=?, meta=?
+			`UPDATE OR REPLACE work SET kind=?, current_to=?, confidence=?, confidence_label=?, origin=?, tier=?, cross_repo=?, meta=?
   WHERE file_path=? AND line=? AND from_id=? AND kind=? AND current_to=?`,
-			snap.to, snap.confidence, snap.confidenceLabel, snap.origin, snap.tier,
+			string(snap.kind), snap.to, snap.confidence, snap.confidenceLabel, snap.origin, snap.tier,
 			boolInt(snap.crossRepo), snap.meta,
-			rv.edge.FilePath, rv.edge.Line, rv.edge.From, string(rv.edge.Kind), rv.oldBoundTo,
+			rv.edge.FilePath, rv.edge.Line, rv.edge.From, string(oldKind), rv.oldBoundTo,
 		); err != nil {
 			return fmt.Errorf("refresh reverted spool records: %w", err)
 		}

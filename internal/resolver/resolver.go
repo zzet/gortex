@@ -5635,7 +5635,7 @@ func (r *Resolver) resolveEdge(e *graph.Edge, stats *ResolveStats) (oldTo string
 			before := e.To
 			r.resolveMethodCall(e, fieldName, stats)
 			if e.Kind == graph.EdgeReads && e.To != before {
-				e.Kind = graph.EdgeReferences
+				promoteReadToReference(e)
 			}
 		}
 	case strings.HasPrefix(target, "rust_self_field/"):
@@ -5702,7 +5702,7 @@ func (r *Resolver) resolveEdge(e *graph.Edge, stats *ResolveStats) (oldTo string
 			// like dead code.
 			if e.Kind == graph.EdgeReads && e.To != before {
 				if n := r.cachedGetNode(e.To); n != nil && (n.Kind == graph.KindFunction || n.Kind == graph.KindMethod) {
-					e.Kind = graph.EdgeReferences
+					promoteReadToReference(e)
 				}
 			}
 		}
