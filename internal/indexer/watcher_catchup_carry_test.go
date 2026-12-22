@@ -22,6 +22,7 @@ import (
 	"github.com/zzet/gortex/internal/config"
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
+	"github.com/zzet/gortex/internal/platform"
 	"github.com/zzet/gortex/internal/reach"
 	"github.com/zzet/gortex/internal/search"
 )
@@ -68,10 +69,11 @@ func (f *catchupCarryFixture) save(t *testing.T, name, content string) *Mutation
 	t.Helper()
 	path := filepath.Join(f.root, name)
 	// Rename into place, as the edit tools do: a read of a half-written file
-	// can fail its attempt before this edit is queued.
+	// can fail its attempt before this edit is queued. On Windows the rename is
+	// refused while the watcher reads the file, so it has to be tried again.
 	staged := filepath.Join(t.TempDir(), name)
 	require.NoError(t, os.WriteFile(staged, []byte(content), 0600))
-	require.NoError(t, os.Rename(staged, path))
+	require.NoError(t, platform.ReplaceFile(staged, path))
 	ticket, err := f.watcher.EnqueueToolMutation(t.Context(), path)
 	require.NoError(t, err)
 	return ticket
