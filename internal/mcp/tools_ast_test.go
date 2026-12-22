@@ -4,7 +4,6 @@ package mcp
 
 import (
 	"context"
-	"os"
 	"path/filepath"
 	"testing"
 
@@ -12,17 +11,6 @@ import (
 
 	"github.com/zzet/gortex/internal/graph"
 )
-
-func writeTempGoFile(t *testing.T, srv *Server, name, src string) string {
-	t.Helper()
-	dir := fixtureDirInRepo(t, srv)
-	abs := filepath.Join(dir, name)
-	if err := os.WriteFile(abs, []byte(src), 0o644); err != nil {
-		t.Fatalf("write fixture: %v", err)
-	}
-	seedTestFileMeta(t, srv.graph, "", abs, src)
-	return abs
-}
 
 func TestSearchAST_RawPattern_GoPanic(t *testing.T) {
 	srv, _ := setupTestServer(t)

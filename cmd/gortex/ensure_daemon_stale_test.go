@@ -3,6 +3,7 @@ package main
 import (
 	"errors"
 	"io"
+	"os"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -34,6 +35,11 @@ func installStaleDaemonFixture(t *testing.T, daemonVer, binaryVer string) *stale
 	}
 	stopIntentActive = func() bool { return false }
 	serviceActive = func() bool { return false }
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	serviceProgram = func() (serviceTarget, bool) { return serviceTarget{program: exe, pid: "27574"}, serviceActive() }
 	serviceRestart = func(io.Writer) error {
 		f.restarts.Add(1)
 		f.mu.Lock()
@@ -48,7 +54,7 @@ func installStaleDaemonFixture(t *testing.T, daemonVer, binaryVer string) *stale
 		if !f.alive {
 			return daemonIdentity{err: daemon.ErrDaemonUnavailable}
 		}
-		return daemonIdentity{version: f.version, protocol: daemon.ProtocolVersion, protocolKnown: true}
+		return daemonIdentity{version: f.version, peerPID: 27574, protocol: daemon.ProtocolVersion, protocolKnown: true}
 	}
 	stopStaleDaemon = func(daemonIdentity) error {
 		f.stops.Add(1)

@@ -3,6 +3,8 @@ package mcp
 import (
 	"context"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -11,8 +13,62 @@ import (
 	"go.uber.org/zap"
 
 	"github.com/zzet/gortex/internal/daemon"
+	"github.com/zzet/gortex/internal/gitstate"
 	"github.com/zzet/gortex/internal/viewmetrics"
 )
+
+func sameEmbeddedDiffRoot(root, candidate string) bool {
+	if !filepath.IsAbs(candidate) {
+		return false
+	}
+	if candidate == root {
+		return true
+	}
+	indexed, err := os.Stat(root)
+	if err != nil || !indexed.IsDir() {
+		return false
+	}
+	other, err := os.Stat(candidate)
+	return err == nil && os.SameFile(indexed, other)
+}
+
+// The diff layer scopes a subfolder with --relative; only a foreign working tree is refused.
+func embeddedRootWithin(root, top string) bool {
+	dir, err := filepath.EvalSymlinks(root)
+	if err != nil {
+		return false
+	}
+	for !sameEmbeddedDiffRoot(dir, top) {
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			return false
+		}
+		dir = parent
+	}
+	return true
+}
+
+// An inherited index can redirect a diff even when Git reports the right working tree.
+func embeddedIndexMatches(root string) bool {
+	path, set := os.LookupEnv("GIT_INDEX_FILE")
+	if !set {
+		return true
+	}
+	marker, ok := gitstate.ResolveFamilyDirsFromMarker(root)
+	if !ok {
+		return false
+	}
+	if !filepath.IsAbs(path) {
+		// Git resolves a relative index from the top of the working tree.
+		path = marker.Root + string(os.PathSeparator) + path
+	}
+	want, err := os.Stat(filepath.Join(marker.GitDir, "index"))
+	if err != nil || !want.Mode().IsRegular() {
+		return false
+	}
+	actual, err := os.Stat(path)
+	return err == nil && os.SameFile(want, actual)
+}
 
 // detectByDeadlineRunKey carries the parsed deadline into the full run.
 type detectByDeadlineRunKey struct{}
