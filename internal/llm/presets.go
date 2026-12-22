@@ -192,6 +192,16 @@ var gatewayPresets = map[string]CustomProvider{
 		PromptProfile:   "frontier",
 		ReasoningEffort: "none",
 	},
+	// OpenDesign Router (https://router.open-design.ai) is an OpenAI-compatible
+	// multi-model gateway serving Claude, GPT, Gemini, DeepSeek and other models
+	// with bare model ids (list: GET /v1/models, needs the key).
+	"opendesign-router": {
+		BaseURL:       "https://amr-link.open-design.ai/v1",
+		Model:         "deepseek-v4.1-flash",
+		APIKeyEnv:     "OPENDESIGN_ROUTER_API_KEY",
+		SchemaMode:    "json_schema",
+		PromptProfile: "frontier",
+	},
 	// Opper (https://docs.opper.ai) is an EU-hosted OpenAI-compatible
 	// gateway at /v3/compat (no /v1); model ids are bare pool names, and a
 	// "provider/model" id such as "azure/gpt-5.5" pins one route.
