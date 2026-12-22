@@ -8,6 +8,81 @@ import (
 	"github.com/zzet/gortex/internal/graph"
 )
 
+func TestRustCallScopeSurvivesWorkspaceResolution(t *testing.T) {
+	const file = "policy/tests/archive.rs"
+	for _, mode := range []string{"full", "incremental"} {
+		t.Run(mode, func(t *testing.T) {
+			g, _, _ := extractRustFixture(t, map[string]string{
+				"application/src/lib.rs": `
+struct Ledger;
+impl Ledger { fn new() -> Self { Self } }
+struct Book;
+impl Book { fn procedure(&self) {} }
+struct Mandates;
+impl Mandates { fn control(&self) {} }
+fn construct() -> Ledger { Ledger::new() }
+`,
+				"policy/tests/common/mod.rs": `
+pub fn procedure() {}
+pub fn control() {}
+pub fn prepare() {}
+`,
+				"policy/tests/other.rs": `fn prepare() {}`,
+				file: `
+use std::sync::Arc;
+mod common;
+use common::*;
+struct Registry;
+impl Registry {
+    fn publish(&self) { Arc::new(1); }
+}
+fn bare() { procedure(); }
+fn qualified() { common::procedure(); }
+fn fixture() { common::control(); }
+fn ambiguous() { prepare(); }
+fn ambiguous_path() { common::prepare(); }
+fn local() {}
+fn call_local() { self::local(); }
+`,
+				"application/src/other.rs": `fn local() {}`,
+			})
+			r, cr := New(g), NewCrossRepo(g)
+			if mode == "full" {
+				r.ResolveAll()
+				cr.ResolveAll()
+			} else {
+				files := []string{file, "application/src/lib.rs"}
+				r.ResolveFilesAndIncoming(files)
+				cr.ResolveFilesAndIncoming(files)
+			}
+			ResolveRustScopeCalls(g)
+			require.Equal(t, []string{"unresolved::new"}, callTargetsFromRust(g, file+"::Registry.publish"))
+			require.Equal(t, []string{"application/src/lib.rs::Ledger.new"}, callTargetsFromRust(g, "application/src/lib.rs::construct"))
+			require.Equal(t, []string{"policy/tests/common/mod.rs::procedure"}, callTargetsFromRust(g, file+"::qualified"))
+			require.Equal(t, []string{"policy/tests/common/mod.rs::control"}, callTargetsFromRust(g, file+"::fixture"))
+			require.Equal(t, []string{file + "::local"}, callTargetsFromRust(g, file+"::call_local"))
+			for _, name := range []string{"ambiguous", "ambiguous_path"} {
+				require.Equal(t, []string{"unresolved::prepare"}, callTargetsFromRust(g, file+"::"+name))
+			}
+			bare := callTargetsFromRust(g, file+"::bare")
+			require.Len(t, bare, 1)
+			require.Contains(t, []string{"policy/tests/common/mod.rs::procedure", "unresolved::procedure"}, bare[0])
+		})
+	}
+}
+
+func TestRustBareCallWithoutHelperStaysUnresolved(t *testing.T) {
+	g, _, _ := extractRustFixture(t, map[string]string{
+		"app/lib.rs": `struct Book; impl Book { fn procedure(&self) {} }`,
+		"tests/policy.rs": `use external::procedure;
+fn fixture() { procedure(); }`,
+	})
+	New(g).ResolveAll()
+	NewCrossRepo(g).ResolveAll()
+	ResolveRustScopeCalls(g)
+	require.Equal(t, []string{"unresolved::procedure"}, callTargetsFromRust(g, "tests/policy.rs::fixture"))
+}
+
 func TestRustLocalCallableDoesNotUseTheGlobalFunctionName(t *testing.T) {
 	const file = "demo/src/lib.rs"
 	g, _, _ := extractRustFixture(t, map[string]string{file: `pub struct DeadlineSocket;
