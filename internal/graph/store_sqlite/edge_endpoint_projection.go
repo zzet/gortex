@@ -19,7 +19,7 @@ var _ graph.EdgeEndpointReader = (*Store)(nil)
 // exactly the rows the full-row reader would on the same handle.
 
 // edgeEndpointsRecordedAtPrefix seeks edges_by_file (file_path, view_gen,
-// kind), so a file's rows in other generations are never visited.
+// id, kind), so a file's rows in other generations are never visited.
 // recordedAtSuffix closes this and the full-row form.
 const edgeEndpointsRecordedAtPrefix = `SELECT from_id, to_id, kind, file_path FROM edges WHERE file_path IN (`
 const recordedAtSuffix = `) AND view_gen = ?`

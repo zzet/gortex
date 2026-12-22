@@ -107,6 +107,8 @@ func TestPerSaveFrontierPlansLockedAcrossStatisticsRegimes(t *testing.T) {
 						t.Errorf("cross_repo_frontier: an arm walks edges by kind (%s):\n%s", trimPlanLine(line), strings.Join(cross, "\n"))
 					}
 				}
+				coupling := explainOnConn(t, ctx, conn, repoCouplingPairsForFilesSQL, filesJSON, s.viewGen, filesJSON, filesJSON, s.viewGen, s.viewGen, s.viewGen)
+				assertNoGenerationWalk(t, "repo_coupling_files", coupling, "e", "n")
 				// A repository frontier (a new or small repository in a large
 				// store) must start both arms at that repository's nodes of the
 				// selected generation and seek their incident edges. Left to

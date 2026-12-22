@@ -586,12 +586,13 @@ func (s *Store) crossRepoCandidatesQuery(baseKinds []graph.EdgeKind, repoPrefixe
 			}
 			// The UNION wants ids in order. +e.id hides that edges_by_generation
 			// has them so, or the planner reads the whole generation to save
-			// sorting one file's edges.
+			// sorting one file's edges. +e.kind keeps it off edges_by_kind, which
+			// is most of the table for these kinds.
 			candidateQueries = append(candidateQueries, `SELECT +e.id
   FROM edges e
   WHERE e.file_path IN (SELECT CAST(value AS TEXT) FROM json_each(?))
     AND e.view_gen = ?
-    AND e.kind IN (`+inPlaceholders(len(uniq))+`)`)
+    AND +e.kind IN (`+inPlaceholders(len(uniq))+`)`)
 			args = append(args, scopeJSON, s.viewGen)
 			args = appendKinds(args)
 		}

@@ -5,7 +5,7 @@ import "github.com/zzet/gortex/internal/graph"
 // Compile-time assertion: *Store serves full edge rows by recording file.
 var _ graph.RecordedEdgeReader = (*Store)(nil)
 
-// recordedEdgesAtPrefix seeks edges_by_file (file_path, view_gen, kind). The
+// recordedEdgesAtPrefix seeks edges_by_file (file_path, view_gen, id, kind). The
 // column list is the full-row readers' own (lookupEdgeCols), scanned by the
 // same cursor scanner, so a row carries what GetOutEdgesByNodeIDs returns for
 // it and the structural read filter applies identically.

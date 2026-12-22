@@ -146,9 +146,10 @@ var bulkDroppableIndexes = []bulkDroppableIndex{
 	{"edges_by_kind", `CREATE INDEX IF NOT EXISTS edges_by_kind ON edges(kind)`},
 	// Exact changed-file frontiers (watcher and partial indexing) must not
 	// scan every edge merely to find source sites owned by one file. The
-	// generation comes before kind: a file is recorded in many generations and
-	// every by-file read names one, so a read never visits the file's history
-	// and a write of one generation lands on adjacent entries.
+	// generation follows the file: every by-file read names one, so it never
+	// visits the file's history, and a write of one generation lands on adjacent
+	// entries. id keeps a file's rows in row order; kind closes the key so a read
+	// of a few kinds skips the other rows without fetching them.
 	{edgesByFileIndexName, edgesByFileIndexDDL},
 }
 
@@ -165,7 +166,7 @@ const (
 	edgesByKindIndexName       = "edges_by_kind"
 	edgesByFileIndexName       = "edges_by_file"
 
-	edgesByFileIndexDDL = `CREATE INDEX IF NOT EXISTS edges_by_file ON edges(file_path, view_gen, kind)`
+	edgesByFileIndexDDL = `CREATE INDEX IF NOT EXISTS edges_by_file ON edges(file_path, view_gen, id, kind)`
 
 	nodesByGenerationIndexDDL = `CREATE INDEX IF NOT EXISTS nodes_by_generation ON nodes(view_gen, id)`
 	edgesByGenerationIndexDDL = `CREATE INDEX IF NOT EXISTS edges_by_generation ON edges(view_gen, id)`

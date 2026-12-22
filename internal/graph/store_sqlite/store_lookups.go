@@ -663,12 +663,15 @@ func edgeCandidatesExactSiteQuery(triples int) string {
 	       WHERE e.view_gen = ?`
 }
 
+// A site's bucket lists its edges in row id order, which the index that serves
+// this probe interleaves with kind.
 func edgeCandidatesAnySiteQuery(pairs int) string {
 	return `WITH wanted(from_id, line) AS (VALUES ` + edgeCandidatesValues(pairs, "(?, ?)") + `)
 	      SELECT DISTINCT ` + lookupQualifiedEdgeCols + `
 	        FROM wanted AS w
 	        CROSS JOIN edges AS e ON e.from_id = w.from_id AND e.line = w.line
-	       WHERE e.view_gen = ?`
+	       WHERE e.view_gen = ?
+	       ORDER BY e.id`
 }
 
 // edgeCandidateIdentity mirrors the edges table's logical UNIQUE key. A row

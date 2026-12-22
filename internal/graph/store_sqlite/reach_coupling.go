@@ -29,9 +29,11 @@ WHERE e.view_gen = ?
 // the driving loop, as in the cross-repository candidate query. An unowned
 // node with an edge into the frontier may have just gained its first one, so
 // the repositories with edges into it are listed as coupled with it too.
+// +e.id keeps the UNION from taking its id order off edges_by_generation, which
+// would read the whole generation.
 const repoCouplingPairsForFilesSQL = `
 WITH frontier(id) AS (
-  SELECT e.id FROM edges e
+  SELECT +e.id FROM edges e
   WHERE e.file_path IN (SELECT CAST(value AS TEXT) FROM json_each(?)) AND e.view_gen = ?
   UNION
   SELECT e.id FROM nodes n JOIN edges e ON e.from_id = n.id AND e.view_gen = n.view_gen

@@ -47,7 +47,7 @@ var plannerStatsIndexQuery = buildPlannerStatsIndexQuery()
 var plannerStatsIndexesOutside = map[string]string{
 	contractSeedCandidateIndexName:      "partial covering, kind IN " + contractSeedCandidateKindsSQL + ": checked seed eligibility pins this projection explicitly; generic key-list reads do not imply its candidate-kind predicate",
 	contractOwnerGenerationIndexName:    "partial, kind IN " + contractOwnerKindsSQL + ": contract ownership projection pins this index explicitly; generic key-list reads do not imply its owner-kind predicate",
-	edgesByFileIndexName:                "(file_path, view_gen, kind): no other index leads with file_path",
+	edgesByFileIndexName:                "(file_path, view_gen, id, kind): no other index leads with file_path",
 	"edges_by_from":                     "(view_gen, from_id, kind): its rival edges_by_from_line_kind carries a row and pinGenerationKeyStats gives this one its own",
 	"edges_by_to":                       "(view_gen, to_id, kind): no other index leads with to_id; pinGenerationKeyStats gives it a row",
 	"nodes_by_qual":                     "partial, qual_name <> '': the qualified-name reads only",

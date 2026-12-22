@@ -3484,11 +3484,11 @@ func (s *Store) GetOutEdges(nodeID string) []*graph.Edge {
 		return nil
 	}
 	defer rows.Close()
-	type outEdge struct {
+	type idEdge struct {
 		id   int64
 		edge *graph.Edge
 	}
-	var found []outEdge
+	var found []idEdge
 	scanner := analysisEdgePageScanner{rows: rows}
 	for rows.Next() {
 		edge, err := s.scanEdgeCursor(&scanner)
@@ -3497,14 +3497,17 @@ func (s *Store) GetOutEdges(nodeID string) []*graph.Edge {
 			break
 		}
 		if edge != nil {
-			found = append(found, outEdge{scanner.id, edge})
+			found = append(found, idEdge{scanner.id, edge})
 		}
 	}
 	panicOnFatal(rows.Err())
 	if len(found) == 0 {
 		return nil
 	}
-	slices.SortFunc(found, func(a, b outEdge) int {
+	// The statement orders by line only. Its index has kind before the row id,
+	// and an ORDER BY that adds id would carry every column of every row through
+	// a sorter.
+	slices.SortFunc(found, func(a, b idEdge) int {
 		return cmp.Or(cmp.Compare(a.edge.Line, b.edge.Line), cmp.Compare(a.id, b.id))
 	})
 	out := make([]*graph.Edge, len(found))
@@ -4289,13 +4292,6 @@ func (s *Store) queryEdgesSQLChecked(q string, args ...any) ([]*graph.Edge, erro
 		return nil, err
 	}
 	return s.scanEdgeRowsContext(rows)
-}
-
-// scanEdgeRows is queryEdgesSQL's scan over already-open rows; it closes them.
-func (s *Store) scanEdgeRows(rows *sql.Rows) []*graph.Edge {
-	out, err := s.scanEdgeRowsContext(rows)
-	panicOnFatal(err)
-	return out
 }
 
 func (s *Store) scanEdgeRowsContext(rows *sql.Rows) ([]*graph.Edge, error) {
