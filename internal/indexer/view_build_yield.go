@@ -2,8 +2,19 @@ package indexer
 
 import (
 	"context"
+	"errors"
 	"sync"
 )
+
+// errBackgroundLaneYield is the cancel cause stamped by backgroundLaneYield
+// when a background checkout cycle yields ViewBuildGate to an interactive build.
+var errBackgroundLaneYield = errors.New("indexer: background build yielded the lane to an interactive build")
+
+// isBackgroundLaneYieldCancel reports whether ctx was canceled specifically
+// because a background cycle yielded the shared build lane.
+func isBackgroundLaneYieldCancel(ctx context.Context) bool {
+	return ctx != nil && errors.Is(context.Cause(ctx), errBackgroundLaneYield)
+}
 
 // laneYieldedToInteractive is the CheckoutCycle.YieldedTo value of a
 // background cycle that gave the build lane up to an interactive build.
@@ -24,12 +35,13 @@ const laneYieldedToInteractive = "interactive_build"
 // it, so a build that passed commit never sees a cancel from here, and a build
 // whose commit lost the race finds its context already canceled.
 type backgroundLaneYield struct {
-	mu        sync.Mutex
-	cancel    context.CancelFunc
-	withdraw  func()
-	committed bool
-	yielded   bool
-	paused    bool // Set only by the watcher abort while a captured payload is checked.
+	mu          sync.Mutex
+	cancel      context.CancelFunc
+	cancelCause context.CancelCauseFunc
+	withdraw    func()
+	committed   bool
+	yielded     bool
+	paused      bool // Set only by the watcher abort while a captured payload is checked.
 	// next is a rearmed yield sharing this cycle's cancellation context. Old
 	// contexts still reach the current commit point through this delegation.
 	next *backgroundLaneYield
@@ -54,8 +66,8 @@ func armBackgroundLaneYield(ctx context.Context, gate *ViewBuildGate, yields int
 		withdraw()
 		return ctx, nil
 	}
-	ctx, cancel := context.WithCancel(ctx)
-	y := &backgroundLaneYield{cancel: cancel, withdraw: withdraw, stop: make(chan struct{})}
+	ctx, cancelCause := context.WithCancelCause(ctx)
+	y := &backgroundLaneYield{cancelCause: cancelCause, withdraw: withdraw, stop: make(chan struct{})}
 	go func() {
 		select {
 		case <-yield:
@@ -75,7 +87,11 @@ func (y *backgroundLaneYield) fire() {
 		return
 	}
 	y.yielded = true
-	y.cancel()
+	if y.cancelCause != nil {
+		y.cancelCause(errBackgroundLaneYield)
+	} else if y.cancel != nil {
+		y.cancel()
+	}
 }
 
 // commit marks the commit point: from here the work is not canceled for an
@@ -126,7 +142,11 @@ func (y *backgroundLaneYield) close() {
 		next.close()
 		close(y.stop)
 		y.withdraw()
-		y.cancel()
+		if y.cancelCause != nil {
+			y.cancelCause(nil)
+		} else if y.cancel != nil {
+			y.cancel()
+		}
 	})
 }
 
@@ -142,7 +162,12 @@ func rearmBackgroundLaneYield(ctx context.Context, gate *ViewBuildGate, previous
 		withdraw()
 		return previous, nil
 	}
-	next := &backgroundLaneYield{cancel: previous.cancel, withdraw: withdraw, stop: make(chan struct{})}
+	next := &backgroundLaneYield{
+		cancel:      previous.cancel,
+		cancelCause: previous.cancelCause,
+		withdraw:    withdraw,
+		stop:        make(chan struct{}),
+	}
 	previous.mu.Lock()
 	previous.next = next
 	previous.mu.Unlock()

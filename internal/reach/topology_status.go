@@ -19,7 +19,8 @@ type TopologyStatus struct {
 	// repositories coupled with its own. "reading" or "unknown": the whole
 	// graph, for each mutation that starts before the read lands. "missed": a
 	// read failed, so every repository mutation holds the whole graph until
-	// the process restarts. "unsupported": the store cannot report its
+	// a later read, which the first mutation past a growing delay starts,
+	// succeeds. "unsupported": the store cannot report its
 	// coupling, so every repository mutation holds the whole graph.
 	Coupling string `json:"coupling"`
 	// LastRead is the last read of the coupling that landed or missed.
@@ -182,10 +183,10 @@ func Topology(g graph.Store, repos ...string) TopologyStatus {
 		status.Coupling = "unknown"
 	case c.ready:
 		status.Coupling = "ready"
-	case c.missed:
-		status.Coupling = "missed"
 	case c.seeding:
 		status.Coupling = "reading"
+	case c.missed:
+		status.Coupling = "missed"
 	default:
 		status.Coupling = "unknown"
 	}

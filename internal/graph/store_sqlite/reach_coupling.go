@@ -2,21 +2,37 @@ package store_sqlite
 
 import (
 	"context"
+	"database/sql"
+	"errors"
+	"math"
+
+	"github.com/zzet/gortex/internal/graph"
 )
 
+// repoCouplingPageEdges is how many edges one page of the whole-store coupling
+// read visits.
+const repoCouplingPageEdges = 20000
+
+// repoCouplingPageEndSQL finds the last edge id of the page after an id, in
+// the generation index alone.
+const repoCouplingPageEndSQL = `
+SELECT id FROM edges INDEXED BY edges_by_generation
+WHERE view_gen = ? AND id > ? ORDER BY id LIMIT 1 OFFSET ?`
+
 // repoCouplingPairsSQL lists the distinct (source, target) repository pairs an
-// edge joins. An empty prefix stands for nodes no repository owns; such a
-// target counts only when it has edges of its own, since only then can a path
-// run through it from one repository into another. Edges whose endpoints share
-// a plain leading "<prefix>/" segment belong to one repository and are skipped
-// before the node joins. That is most of the table, so one sequential scan
-// beats walking an index and fetching every row it names.
+// edge of one page, a range of edge ids, joins. An empty prefix stands for
+// nodes no repository owns; such a target counts only when it has edges of its
+// own, since only then can a path run through it from one repository into
+// another. Edges whose endpoints share a plain leading "<prefix>/" segment
+// belong to one repository and are skipped before the node joins. The
+// generation index names the page's rows in table order and skips those of
+// every other generation; CROSS JOIN keeps the page the driving loop.
 const repoCouplingPairsSQL = `
 SELECT DISTINCT nf.repo_prefix, nt.repo_prefix
-FROM edges e NOT INDEXED
-JOIN nodes nf ON nf.id = e.from_id AND nf.view_gen = e.view_gen
-JOIN nodes nt ON nt.id = e.to_id AND nt.view_gen = e.view_gen
-WHERE e.view_gen = ?
+FROM edges e INDEXED BY edges_by_generation
+CROSS JOIN nodes nf ON nf.id = e.from_id AND nf.view_gen = e.view_gen
+CROSS JOIN nodes nt ON nt.id = e.to_id AND nt.view_gen = e.view_gen
+WHERE e.view_gen = ? AND e.id > ? AND e.id <= ?
   AND NOT (instr(e.from_id, '/') > 1
        AND instr(substr(e.from_id, 1, instr(e.from_id, '/')), ':') = 0
        AND substr(e.to_id, 1, instr(e.from_id, '/')) = substr(e.from_id, 1, instr(e.from_id, '/')))
@@ -60,9 +76,40 @@ WHERE j.from_repo = '' AND ni.repo_prefix <> ''`
 
 // RepoCouplingPairs reports which repositories the graph's edges join, so the
 // reach index can tell which repositories a mutation of one may affect. It
-// reads every edge of the handle's generation.
+// reads every edge of the handle's generation, in pages that each take their
+// own snapshot, so a long read holds back neither the WAL nor a connection of
+// the interactive pool. Edge ids only grow: an edge written during the read is
+// on a later page, or the mutation that wrote it reports it through
+// RepoCouplingPairsForFiles, as it would beside a single snapshot.
 func (s *Store) RepoCouplingPairs(ctx context.Context) ([][2]string, error) {
-	return s.repoCouplingPairs(ctx, repoCouplingPairsSQL, s.viewGen)
+	return s.repoCouplingPairsPaged(ctx, repoCouplingPageEdges)
+}
+
+func (s *Store) repoCouplingPairsPaged(ctx context.Context, pageEdges int) ([][2]string, error) {
+	db := s.WithReadContext(graph.WithBackgroundReadPool(ctx)).readPool()
+	seen := make(map[[2]string]struct{})
+	var pairs [][2]string
+	for after, last := int64(0), false; !last; {
+		var end int64
+		err := db.QueryRowContext(ctx, repoCouplingPageEndSQL, s.viewGen, after, pageEdges-1).Scan(&end)
+		if errors.Is(err, sql.ErrNoRows) {
+			end, last = math.MaxInt64, true
+		} else if err != nil {
+			return nil, err
+		}
+		page, err := repoCouplingPairs(ctx, db, repoCouplingPairsSQL, s.viewGen, after, end)
+		if err != nil {
+			return nil, err
+		}
+		for _, pair := range page {
+			if _, dup := seen[pair]; !dup {
+				seen[pair] = struct{}{}
+				pairs = append(pairs, pair)
+			}
+		}
+		after = end
+	}
+	return pairs, nil
 }
 
 // RepoCouplingPairsForFiles is RepoCouplingPairs for the edges a mutation of
@@ -72,11 +119,11 @@ func (s *Store) RepoCouplingPairsForFiles(ctx context.Context, files []string) (
 	if !ok {
 		return nil, nil
 	}
-	return s.repoCouplingPairs(ctx, repoCouplingPairsForFilesSQL, scope, s.viewGen, scope, scope, s.viewGen, s.viewGen, s.viewGen)
+	return repoCouplingPairs(ctx, s.db, repoCouplingPairsForFilesSQL, scope, s.viewGen, scope, scope, s.viewGen, s.viewGen, s.viewGen)
 }
 
-func (s *Store) repoCouplingPairs(ctx context.Context, query string, args ...any) ([][2]string, error) {
-	rows, err := s.db.QueryContext(ctx, query, args...)
+func repoCouplingPairs(ctx context.Context, db *sql.DB, query string, args ...any) ([][2]string, error) {
+	rows, err := db.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}
