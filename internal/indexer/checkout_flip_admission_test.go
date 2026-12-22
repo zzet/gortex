@@ -197,6 +197,7 @@ func TestBackgroundCommitFlipDoesNotWaitForQueuedBuilds(t *testing.T) {
 				want = 1
 			}
 			require.Len(t, c.selectionRequests(), want, "demand left for the next cycle")
+			require.Equal(t, want == 1, c.selectionGitDemand.Load(), "the next cycle's Git sample lost the selection's priority")
 		})
 	}
 }
@@ -230,6 +231,77 @@ func TestBackgroundCommitFlipKeepsTheLaneForAWaitingEdit(t *testing.T) {
 			}
 		})
 	}
+}
+
+// A cycle granted through the starvation path completes one layer past waiting
+// builds. On a new worktree that is the commit layer, so under steady demand
+// the working-tree layer takes the next starved grant.
+func TestStarvedCycleCompletesOneLayerPerGrant(t *testing.T) {
+	f := newCoordinatorFixture(t)
+	gate := NewViewBuildGate()
+	gate.backgroundStarvation = 0
+	gate.Open()
+	outcomes := make(chan CheckoutCycle, 1)
+	c := f.coordinator(t, CheckoutCoordinatorConfig{
+		Gate: gate, Debounce: time.Hour, debounceDemand: true,
+		cycleDone: func(out CheckoutCycle) { outcomes <- out },
+	})
+	starved := false
+	c.cycleBarrier = func(context.Context) {
+		gate.mu.Lock()
+		defer gate.mu.Unlock()
+		starved = gate.activeStarved
+	}
+	queued := func(want int) {
+		t.Helper()
+		require.Eventually(t, func() bool {
+			stats := gate.Stats()
+			return stats.InteractiveQueued+stats.BackgroundQueued == want
+		}, 10*time.Second, time.Millisecond)
+	}
+	starvedCycle := func() CheckoutCycle {
+		t.Helper()
+		held, err := gate.Acquire(t.Context(), ViewBuildInteractive)
+		require.NoError(t, err)
+		done, grants := make(chan struct{}), make(chan func(), 2)
+		go func() { defer close(done); c.cycle(t.Context()) }()
+		queued(1)
+		for range 2 {
+			go func() {
+				if release, err := gate.Acquire(t.Context(), ViewBuildInteractive); err == nil {
+					grants <- release
+				}
+			}()
+		}
+		queued(3)
+		gate.mu.Lock()
+		gate.interactiveBurst = maxInteractiveBuildBurst
+		gate.mu.Unlock()
+		held()
+		// The first build runs while the cycle warms its published layer, and
+		// the second still waits when the layer has been routed.
+		release := semanticMotionReceive(t, grants)
+		queued(2)
+		release()
+		semanticMotionReceive(t, grants)()
+		semanticMotionReceive(t, done)
+		require.True(t, starved, "the cycle was not granted through the starvation path")
+		out := semanticMotionReceive(t, outcomes)
+		require.NoError(t, out.Err)
+		return out
+	}
+
+	out := starvedCycle()
+	require.Equal(t, laneYieldedToInteractive, out.YieldedTo)
+	route := f.route()
+	require.Positive(t, route.CommitGenerationID)
+	require.Zero(t, route.DirtyGenerationID)
+
+	out = starvedCycle()
+	require.Empty(t, out.YieldedTo)
+	require.True(t, out.DirtyBuilt)
+	require.Equal(t, route.CommitGenerationID, f.route().CommitGenerationID)
+	require.Positive(t, f.route().DirtyGenerationID)
 }
 
 // Routing the commit layer ahead of queued builds is free, but the cycle then

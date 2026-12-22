@@ -871,13 +871,14 @@ func (c *CheckoutCoordinator) PrioritizeSelection() {
 	// A selection is a use: a base advance left pending for this checkout's
 	// next use is applied now (checkout_propagation.go).
 	c.wantRebase("selection", true)
-	c.selectionGitDemand.Store(true)
 	c.requestSelectionTurn()
 }
 
-// requestSelectionTurn promotes the checkout's queued background build, or the
-// next one it queues.
+// requestSelectionTurn gives the next cycle's Git sample a selection's
+// priority, and promotes the checkout's queued background build or the next one
+// it queues.
 func (c *CheckoutCoordinator) requestSelectionTurn() {
+	c.selectionGitDemand.Store(true)
 	select {
 	case c.selectionRequests() <- struct{}{}:
 	default:

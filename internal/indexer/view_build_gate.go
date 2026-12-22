@@ -372,9 +372,9 @@ func (g *ViewBuildGate) AcquireAdmittedForFamily(ctx context.Context, priority V
 // under an ordinary turn, and once the flip has landed the rest of the grant is
 // ordinary work (endFlip): it yields to an interactive build unless an edit
 // waits for this checkout, and a build started on it counts as a turn
-// (noteFlipBuild). The flip itself counts as none. Without demand it does not ask the build holding the
-// lane to yield, since discarding that build costs more than the wait; demand
-// promotes it to an interactive waiter, which does.
+// (noteFlipBuild). The flip itself counts as none. Without demand it does not
+// ask the build holding the lane to yield, since discarding that build costs
+// more than the wait; demand promotes it to an interactive waiter, which does.
 func (g *ViewBuildGate) AcquireFlipForFamily(ctx context.Context, demand <-chan struct{}, rank func() int64, family string) (func(), error) {
 	return g.acquireRanked(ctx, ViewBuildBackground, demand, rank, nil, family, true, true)
 }
@@ -599,10 +599,11 @@ func (g *ViewBuildGate) NoteHolder(holder ViewBuildLaneHolder) func() {
 //
 // The first call in a tenure granted through the starvation path also arms
 // nothing: the holder completes at least that unit, and the call after its
-// commit point arms as usual. Holders that always pass yields=0 (checkout
-// cycles) are never capped by maxViewBuildYields, so this is what makes a
-// background build progress at least once per starvation period however fast
-// interactive demand arrives.
+// commit point arms as usual. A route flip's grant is a tenure of its own, so a
+// starved cycle that routes a commit layer yields before the working-tree layer.
+// Holders that always pass yields=0 (checkout cycles) are never capped by
+// maxViewBuildYields, so this is what makes a background build progress at
+// least once per starvation period however fast interactive demand arrives.
 func (g *ViewBuildGate) NoteYieldable(yields int) (yield <-chan struct{}, withdraw func()) {
 	if g == nil {
 		return nil, func() {}
