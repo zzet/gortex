@@ -7,6 +7,8 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
+
+	"github.com/zzet/gortex/internal/pathkey"
 )
 
 func TestResolveFilePath_WorkspaceFolderAlias(t *testing.T) {
@@ -26,7 +28,10 @@ func TestResolveFilePath_WorkspaceFolderAlias(t *testing.T) {
 		require.Equal(t, filepath.Join(workspace, ".config", file), abs)
 		require.Equal(t, "app-config/"+file, rel)
 	}
-	_, _, err := srv.resolveFilePath(ctx, "lib.go")
+	_, rel, err := srv.resolveFilePath(ctx, ".config")
+	require.NoError(t, err)
+	require.Equal(t, "web/.config", rel)
+	_, _, err = srv.resolveFilePath(ctx, "lib.go")
 	require.Error(t, err)
 }
 
@@ -43,6 +48,24 @@ func TestResolveFilePath_WorkspaceFolderAliasCollision(t *testing.T) {
 	}
 	trackRepoPrefix(t, srv, map[string]any{"path": root, "name": "org-myproj"})
 	ctx := WithSessionCWD(context.Background(), workspace)
+
+	if pathkey.CaseInsensitivePaths {
+		_, _, err := srv.resolveFilePath(ctx, "MYPROJ/both.py")
+		require.ErrorIs(t, err, errPathUnresolved)
+	}
+
+	t.Run("symlink to workspace", func(t *testing.T) {
+		link := filepath.Join(t.TempDir(), "link")
+		if err := os.Symlink(workspace, link); err != nil {
+			t.Skipf("cannot create directory symlink: %v", err)
+		}
+		linked := WithSessionCWD(ctx, link)
+		_, _, err := srv.resolveFilePath(linked, "myproj/both.py")
+		require.ErrorIs(t, err, errPathUnresolved)
+		_, rel, err := srv.resolveFilePath(linked, "myproj/lib.go")
+		require.NoError(t, err)
+		require.Equal(t, "org-myproj/lib.go", rel)
+	})
 
 	for name, path := range map[string]string{
 		"both files exist":                   "myproj/both.py",
@@ -70,6 +93,25 @@ func TestResolveFilePath_WorkspaceFolderAliasCollision(t *testing.T) {
 		require.Equal(t, resolvePath(t, filepath.Join(root, "lib.go")), resolvePath(t, abs))
 		require.Equal(t, "org-myproj/lib.go", rel)
 	})
+}
+
+func TestResolveFilePath_WorkspaceFolderAliasDoesNotSwitchCheckouts(t *testing.T) {
+	srv, _ := newWorktreeMCPServer(t)
+	workspace := t.TempDir()
+	root := filepath.Join(workspace, "docs")
+	linked := filepath.Join(t.TempDir(), "feature")
+	gitInitWorktreeRepo(t, root)
+	gitInit(t, root, "worktree", "add", "-q", "-b", "feature", linked)
+	note := filepath.Join(linked, "note.md")
+	require.NoError(t, os.WriteFile(note, []byte("feature"), 0o644))
+	trackRepoPrefix(t, srv, map[string]any{"path": root, "name": "app-docs"})
+	trackRepoPrefix(t, srv, map[string]any{"path": linked, "name": "feature"})
+	ctx := WithSessionCWD(context.Background(), workspace)
+
+	abs, rel, err := srv.resolveFilePath(ctx, "docs/note.md")
+	require.ErrorIs(t, err, errPathAmbiguousCheckout)
+	require.Empty(t, abs)
+	require.Empty(t, rel)
 }
 
 func TestResolveFilePath_WorkspaceFolderAliasNeedsRootAsFirstSegment(t *testing.T) {

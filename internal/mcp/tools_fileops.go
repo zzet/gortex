@@ -224,21 +224,35 @@ func (s *Server) workspaceFolderPath(ctx context.Context, repos multiRepoLookup,
 	if !filepath.IsAbs(cwd) || !filepath.IsLocal(rawPath) {
 		return "", "", false, nil
 	}
-	literal := filepath.Join(cwd, rawPath)
+	first, suffix, separated := strings.Cut(filepath.ToSlash(filepath.Clean(rawPath)), "/")
+	if !separated {
+		return "", "", false, nil
+	}
+	folder := ""
+	for _, prefix := range repos.RepoPrefixes() {
+		r, found := repos.RepoRoot(prefix)
+		if !found || !pathkey.EqualPaths(filepath.Base(r), first) {
+			continue
+		}
+		dir := filepath.Dir(r)
+		if dir != cwd && !pathkey.EqualPaths(pathkey.CanonicalExistingRoot(dir), pathkey.CanonicalExistingRoot(cwd)) {
+			continue
+		}
+		if folder != "" {
+			return "", "", true, fmt.Errorf("%w: folder %q matches multiple repositories; use a repo prefix or an absolute path", errPathUnresolved, first)
+		}
+		folder = r
+	}
+	if folder == "" {
+		return "", "", false, nil
+	}
+	literal := filepath.Join(folder, suffix)
 	repo := s.multiIndexer.RepoForFile(literal)
 	if repo == "" || !slices.Contains(repos.RepoPrefixes(), repo) {
 		return "", "", false, nil
 	}
 	root, found := repos.RepoRoot(repo)
-	if !found || root == cwd || !pathContainedIn(root, cwd) || !pathContainedIn(literal, root) {
-		return "", "", false, nil
-	}
-	first, _, _ := strings.Cut(filepath.ToSlash(filepath.Clean(rawPath)), "/")
-	folder := filepath.Join(cwd, first)
-	if !slices.ContainsFunc(repos.RepoPrefixes(), func(prefix string) bool {
-		r, found := repos.RepoRoot(prefix)
-		return found && r == folder
-	}) {
+	if !found || !pathContainedIn(root, folder) || !pathContainedIn(literal, root) {
 		return "", "", false, nil
 	}
 	exists := func(p string) bool {
@@ -269,6 +283,9 @@ func (s *Server) workspaceFolderPath(ctx context.Context, repos multiRepoLookup,
 	abs, err = s.checkoutRootedPath(ctx, literal, root, repo, true)
 	if err != nil {
 		return "", "", true, err
+	}
+	if abs != literal {
+		return "", "", true, fmt.Errorf("%w: %q would switch from %q to %q", errPathAmbiguousCheckout, rawPath, literal, abs)
 	}
 	return abs, s.repoRelative(literal), true, nil
 }
