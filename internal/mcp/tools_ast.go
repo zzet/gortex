@@ -11,6 +11,7 @@ import (
 	"github.com/zzet/gortex/internal/astquery"
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/graphpath"
+	"github.com/zzet/gortex/internal/secretredact"
 )
 
 // registerASTTools wires the `search_ast` MCP tool: a structural,
@@ -278,35 +279,58 @@ func intArg(args map[string]any, key string, def int) int {
 	return def
 }
 
-// astRedactionFilter returns the search_ast match filter that withholds a
-// structural match overlapping a line whose secret-shaped values are redacted.
-// Query predicates (#match?, #eq?) run over the raw source, so serving such a
-// match — even with its values replaced by the placeholder — would confirm the
-// withheld value. The filter runs before the limit and the total, so neither
-// depends on it either. Each file's redacted lines are computed once.
-func (s *Server) astRedactionFilter(ctx context.Context, targets []astquery.Target) func(*astquery.Match) bool {
+// astRedactionLookup binds the file redaction lookup to the scoped scan targets.
+func (s *Server) astRedactionLookup(ctx context.Context, targets []astquery.Target) func(string, string) fileRedaction {
 	abs := make(map[string]string, len(targets))
 	for _, t := range targets {
 		abs[t.GraphPath] = t.AbsPath
 	}
-	lookup := s.fileRedactionLookup(ctx, func(path string) (string, bool) {
+	return s.fileRedactionLookup(ctx, func(path string) (string, bool) {
 		p, ok := abs[path]
 		return p, ok
 	})
+}
+
+func redactedASTSpan(fr fileRedaction, sourceHash [32]byte, start, end int) bool {
+	if !fr.ok || fr.all || fr.sourceHash != sourceHash {
+		return true
+	}
+	for line := start; line <= max(start, end); line++ {
+		if _, redacted := fr.lines[line]; redacted {
+			return true
+		}
+	}
+	return false
+}
+
+// astRedactionFilter withholds a structural match whose anchor or another
+// capture overlaps redacted source. Predicates run over raw captures, so even
+// a placeholder would confirm the match. Filtering precedes totals and limits.
+func (s *Server) astRedactionFilter(ctx context.Context, targets []astquery.Target) func(*astquery.Match) bool {
+	lookup := s.astRedactionLookup(ctx, targets)
 	return func(m *astquery.Match) bool {
 		fr := lookup(m.File, m.Language)
-		if !fr.ok || fr.all {
+		if redactedASTSpan(fr, m.SourceHash, m.Line, m.EndLine) {
 			return false
 		}
-		end := m.EndLine
-		if end < m.Line {
-			end = m.Line
-		}
-		for line := m.Line; line <= end; line++ {
-			if _, redacted := fr.lines[line]; redacted {
+		for _, span := range m.CaptureSpans {
+			if redactedASTSpan(fr, m.SourceHash, span.Start, span.End) {
 				return false
 			}
 		}
 		return true
+	}
+}
+
+// astFindingText withholds source from analyzer findings without dropping their
+// location, detector metadata or counts. Redaction uses whole-file context and
+// fails closed if the file changed between scanning and redaction.
+func (s *Server) astFindingText(ctx context.Context, targets []astquery.Target) func(astquery.Match) string {
+	lookup := s.astRedactionLookup(ctx, targets)
+	return func(m astquery.Match) string {
+		if redactedASTSpan(lookup(m.File, m.Language), m.SourceHash, m.Line, m.EndLine) {
+			return secretredact.Placeholder
+		}
+		return m.Text
 	}
 }
