@@ -173,7 +173,7 @@ func TestCheckoutRefreshCarriedTicketDoesNotReportFinalCycleAsFirstTry(t *testin
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newCoordinatorFixture(t)
-			synctest.Test(t, func(t *testing.T) {
+			f.bubble(t, func(t *testing.T) {
 				gate := newViewBuildGateWithLimits(0, defaultBackgroundViewBuildQueueLimit)
 				gate.Open()
 				c := f.coordinator(t, CheckoutCoordinatorConfig{Gate: gate, Debounce: time.Hour, debounceDemand: true})
@@ -405,7 +405,7 @@ func TestCheckoutRefreshWALBackoff(t *testing.T) {
 // sample keeps the queue nonempty, but starts a new run of WAL refusals.
 func TestCheckoutRefreshWALPublicationResetsBackoffWithLateTicket(t *testing.T) {
 	f := newCoordinatorFixture(t)
-	synctest.Test(t, func(t *testing.T) {
+	f.bubble(t, func(t *testing.T) {
 		c := f.coordinator(t, CheckoutCoordinatorConfig{})
 		l := &CheckoutLifecycle{catalog: f.catalog, store: f.store, coordinators: map[string]*CheckoutCoordinator{f.checkoutID: c}}
 		var attempts atomic.Int32
