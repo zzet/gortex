@@ -1504,6 +1504,7 @@ func (idx *Indexer) commitStructuralIncrementalBatch(
 		if delta := stage.jsModuleExportDelta(); !delta.empty() {
 			changedDeltas = append(changedDeltas, delta)
 		}
+		bindingCallers = append(bindingCallers, idx.parkReturnedImports(stage.graphPath, stage.priorNodes, stage.result.Nodes, markerBatch)...)
 	}
 	// A forwarding module reparsed in this mutation has lost its bound
 	// forwarding edges until the catch-up re-resolves it. Keep the evicted
