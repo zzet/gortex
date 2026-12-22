@@ -2368,6 +2368,11 @@ func (cr *CrossRepoResolver) resolveFunctionCall(e *graph.Edge, funcName string,
 }
 
 func (cr *CrossRepoResolver) resolveImport(e *graph.Edge, importPath string, stats *CrossRepoStats) {
+	if isNeluaRequire(e) {
+		// An unmatched module is not evidence of a foreign package.
+		stats.Unresolved++
+		return
+	}
 	callerRepo := cr.callerRepoPrefix(e)
 	callerWS := cr.callerWorkspaceID(e)
 	callerFile := jsTSImportCallerFile(e)
