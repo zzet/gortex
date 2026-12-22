@@ -392,6 +392,18 @@ func TestCheckoutRefreshWALBackoff(t *testing.T) {
 		time.Sleep(6 * time.Second)
 		synctest.Wait()
 		after := viewmetrics.Read()
+		for range 2 {
+			refused, retry, ok := viewmetrics.CheckoutRefreshWALCounts()
+			if !ok {
+				t.Fatal("interactive WAL counters unavailable")
+			}
+			for event, got := range map[string]int64{viewmetrics.RefreshWALRefused: refused, viewmetrics.RefreshWALRetry: retry} {
+				key := viewmetrics.CheckoutRefreshWALTotal + "{event=" + event + "}"
+				if want := after.Counters[key]; got != want {
+					t.Fatalf("passive %s count = %d, producer has %d", key, got, want)
+				}
+			}
+		}
 		for event, want := range map[string]int64{"refused": 9, "retry": 8} {
 			key := viewmetrics.CheckoutRefreshWALTotal + "{event=" + event + "}"
 			if got := counterDeltaKey(before, after, key); got != want {

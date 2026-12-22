@@ -96,7 +96,14 @@ func (s *Server) resolveDetectTarget(ctx context.Context, req mcp.CallToolReques
 			}
 		}
 	}
-	if checkout {
+	embeddedRoot := s.embeddedIndexRoot
+	if embeddedRoot != "" {
+		// The selector is a path here, so trailing spaces are part of the name.
+		if raw := req.GetString("repo", ""); raw != "" && !sameEmbeddedDiffRoot(embeddedRoot, raw) {
+			err = fmt.Errorf("repo %q does not match the embedded index", raw)
+		}
+		target.root = embeddedRoot
+	} else if checkout {
 		err = s.validateCheckoutRepoSelector(ctx, control, repo)
 		target.root, target.prefix = control.Checkout.RootPath, control.RepoPrefix
 	} else {
@@ -105,8 +112,13 @@ func (s *Server) resolveDetectTarget(ctx context.Context, req mcp.CallToolReques
 	if err != nil {
 		return target, err
 	}
-	if err := s.repoPrefixInSessionScope(ctx, target.prefix, target.prefix); err != nil || target.file == "" {
-		return target, err
+	if embeddedRoot == "" {
+		if err := s.repoPrefixInSessionScope(ctx, target.prefix, target.prefix); err != nil {
+			return target, err
+		}
+	}
+	if target.file == "" {
+		return target, nil
 	}
 	root, err := filepath.Abs(target.root)
 	if err != nil {

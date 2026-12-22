@@ -9,6 +9,7 @@ import (
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/parser"
 	sitter "github.com/zzet/gortex/internal/parser/tsitter"
+	"github.com/zzet/gortex/internal/parser/tsitter/imba"
 )
 
 // jsImportBindingCap bounds how many per-binding import / re-export edges a
@@ -125,9 +126,13 @@ func visitJSPattern(n *sitter.Node, src []byte, visit func(string)) {
 		visit(n.Content(src))
 	case "required_parameter", "optional_parameter":
 		visitJSPattern(n.ChildByFieldName("pattern"), src, visit)
+	case "typed_parameter", "typed_identifier", "class_name":
+		if name := imba.Name(n, src); name != "" {
+			visit(name)
+		}
 	case "pair_pattern":
 		visitJSPattern(n.ChildByFieldName("value"), src, visit)
-	case "assignment_pattern", "object_assignment_pattern":
+	case "assignment_pattern", "object_assignment_pattern", "assignment_expression":
 		visitJSPattern(n.ChildByFieldName("left"), src, visit)
 	case "formal_parameters", "object_pattern", "array_pattern", "rest_pattern":
 		for i := 0; i < int(n.NamedChildCount()); i++ {
@@ -373,7 +378,7 @@ func visitJSAllDeclarations(n *sitter.Node, src []byte, includeAmbient bool, vis
 		if includeAmbient {
 			visitJSPattern(n.ChildByFieldName("name"), src, visit)
 		}
-	case "function_declaration", "generator_function_declaration", "class_declaration", "abstract_class_declaration", "enum_declaration":
+	case "function_declaration", "generator_function_declaration", "class_declaration", "abstract_class_declaration", "enum_declaration", "tag_declaration", "mixin_declaration":
 		visitJSPattern(n.ChildByFieldName("name"), src, visit)
 	case "lexical_declaration", "variable_declaration", "using_declaration":
 		for i := 0; i < int(n.NamedChildCount()); i++ {
@@ -548,8 +553,9 @@ func (cache *jsScopeCache) isRequireShadowed(expr *sitter.Node, src []byte) bool
 				if kind == "function_expression" || kind == "generator_function" {
 					visitJSPattern(n.ChildByFieldName("name"), src, check)
 				}
-				visitJSPattern(n.ChildByFieldName("parameters"), src, check)
-				visitJSPattern(n.ChildByFieldName("parameter"), src, check)
+				cache.visitParameters(n, src, check, func(stmt *sitter.Node) {
+					visitJSAllDeclarations(stmt, src, true, check)
+				})
 			}
 			if cache.requireShadow == nil {
 				cache.requireShadow = map[jsScopeKey]bool{}
@@ -642,7 +648,7 @@ func (cache *jsScopeCache) visitDeclaration(n *sitter.Node, src []byte, local fu
 		if id := findChildByType(n, "identifier"); id != nil {
 			local(id.Content(src))
 		}
-	case "function_signature", "function_declaration", "generator_function_declaration", "class_declaration", "abstract_class_declaration", "enum_declaration":
+	case "function_signature", "function_declaration", "generator_function_declaration", "class_declaration", "abstract_class_declaration", "enum_declaration", "tag_declaration", "mixin_declaration":
 		visitJSPattern(n.ChildByFieldName("name"), src, local)
 	case "lexical_declaration", "variable_declaration", "using_declaration":
 		for i := 0; i < int(n.NamedChildCount()); i++ {
@@ -969,12 +975,30 @@ type jsBinding struct {
 	symbol string
 }
 type jsScopeCache struct {
+	imba          bool
 	scopes        map[jsScopeKey]map[string]jsBinding
 	requireShadow map[jsScopeKey]bool
 	// called holds the names of the bare calls stamp will look up. Scope maps
 	// keep only those names: a declaration no call looks up can't shadow one.
 	// Nil keeps every name.
 	called map[string]struct{}
+}
+
+// Imba's do expressions expose each parameter group and each body
+// statement directly, without the JS parameters and statement_block fields.
+func (cache *jsScopeCache) visitParameters(n *sitter.Node, src []byte, param func(string), declaration func(*sitter.Node)) {
+	if cache.imba && n.Type() == "arrow_function" {
+		for child := range n.NamedChildren() {
+			if child.Type() == "formal_parameters" {
+				visitJSPattern(child, src, param)
+			} else {
+				declaration(child)
+			}
+		}
+		return
+	}
+	visitJSPattern(n.ChildByFieldName("parameters"), src, param)
+	visitJSPattern(n.ChildByFieldName("parameter"), src, param)
 }
 
 // noteCall records a bare call name before stamping begins.
@@ -1083,8 +1107,9 @@ func (cache *jsScopeCache) stamp(edge *graph.Edge, expr *sitter.Node, name strin
 				if kind == "function_expression" || kind == "generator_function" {
 					visitJSPattern(n.ChildByFieldName("name"), src, local)
 				}
-				visitJSPattern(n.ChildByFieldName("parameters"), src, param)
-				visitJSPattern(n.ChildByFieldName("parameter"), src, param)
+				cache.visitParameters(n, src, param, func(stmt *sitter.Node) {
+					cache.visitDeclaration(stmt, src, local, required)
+				})
 			}
 			if cache.scopes == nil {
 				cache.scopes = map[jsScopeKey]map[string]jsBinding{}

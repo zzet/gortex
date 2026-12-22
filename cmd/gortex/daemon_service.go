@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/xml"
 	"errors"
 	"fmt"
@@ -427,15 +428,19 @@ func launchctlPrintArgs(servicePath string) []string {
 // is domain-explicit, unlike the legacy `launchctl list <label>`, which only
 // ever searches the caller's own domain.
 func launchctlPrint(servicePath string) (string, int, error) {
-	out, err := exec.Command("launchctl", launchctlPrintArgs(servicePath)...).CombinedOutput()
+	return launchctlPrintContext(context.Background(), servicePath)
+}
+
+func launchctlPrintContext(ctx context.Context, servicePath string) (string, int, error) {
+	out, err := runServiceProbe(ctx, "launchctl", launchctlPrintArgs(servicePath)...)
 	if err == nil {
-		return string(out), 0, nil
+		return out, 0, nil
 	}
 	var exitErr *exec.ExitError
 	if errors.As(err, &exitErr) {
-		return string(out), exitErr.ExitCode(), nil
+		return out, exitErr.ExitCode(), nil
 	}
-	return string(out), -1, err
+	return out, -1, err
 }
 
 // classifyLaunchctlPrint turns one probe result into a lookup outcome, plus a
@@ -480,9 +485,11 @@ func launchctlFailureDetail(out string) string {
 // launchdServiceState is the part of a `launchctl print` report a status line
 // needs.
 type launchdServiceState struct {
-	State    string
-	PID      string
-	LastExit string
+	ServicePath string
+	Program     string
+	State       string
+	PID         string
+	LastExit    string
 }
 
 // parseLaunchctlPrint pulls those fields out of launchctl's nested, indented
@@ -497,6 +504,10 @@ func parseLaunchctlPrint(out string) launchdServiceState {
 			continue
 		}
 		switch key {
+		case "program":
+			if st.Program == "" {
+				st.Program = value
+			}
 		case "state":
 			if st.State == "" {
 				st.State = value
@@ -525,13 +536,25 @@ func parseLaunchctlPrint(out string) launchdServiceState {
 // query that failed would turn `daemon restart` into an error in exactly the
 // restricted contexts where it works today.
 func launchdServiceLoaded(uid int, probe launchdProbe) bool {
+	_, lookup := loadedLaunchdService(uid, probe)
+	return lookup == launchdFound
+}
+
+func loadedLaunchdService(uid int, probe launchdProbe) (launchdServiceState, launchdLookup) {
+	result := launchdAbsent
 	for _, domain := range launchdDomains(uid) {
-		out, code, err := probe(domain + "/" + daemonServiceName)
-		if lookup, _ := classifyLaunchctlPrint(out, code, err); lookup == launchdFound {
-			return true
+		servicePath := domain + "/" + daemonServiceName
+		out, code, err := probe(servicePath)
+		switch lookup, _ := classifyLaunchctlPrint(out, code, err); lookup {
+		case launchdFound:
+			st := parseLaunchctlPrint(out)
+			st.ServicePath = servicePath
+			return st, launchdFound
+		case launchdUnreadable:
+			result = launchdUnreadable
 		}
 	}
-	return false
+	return launchdServiceState{}, result
 }
 
 func statusLaunchd(w io.Writer) error {
