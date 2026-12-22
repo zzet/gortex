@@ -138,9 +138,16 @@ the cases above, they do not select macOS on their own. A path is macOS-sensitiv
 - `go.mod`, `go.sum`, `go.work` and `go.work.sum` at any depth;
 - `.github/workflows/`, `scripts/ci-*/` and `internal/citest/`.
 
-Code that Linux also builds can still behave differently on macOS, such as a
-`runtime.GOOS` check or a `darwin || linux` file. That stays advice: use the
-`ci:macos` label, or `main` finds it after the merge.
+The file rules can't see every macOS build break: portable code can call a
+function that only the Linux and Windows files define. The Linux `lint` job
+therefore runs `go run ./scripts/ci-darwin-types`, which type-checks every
+package and test as the macOS runner builds them, on every run that has a lint
+job, Dependabot updates included. It leaves C names unchecked and doesn't cover
+C sources, assembly or linking.
+
+Code can still behave differently on macOS, such as a `runtime.GOOS` check or a
+`darwin || linux` file. That stays advice: use the `ci:macos` label, or `main`
+finds it after the merge.
 
 `test-selection.json` records the decision as
 `macos: {selected, reason, label, matched_paths}`, and the job summary lists the

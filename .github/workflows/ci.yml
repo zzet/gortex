@@ -314,6 +314,11 @@ jobs:
       - name: CI test layout
         run: go run ./scripts/ci-test --check-workflow .github/workflows/ci.yml
 
+      # Most PRs run no macOS job. This catches a change that builds on Linux
+      # and Windows but not on macOS, whichever file it is in.
+      - name: Type-check for macOS
+        run: go run ./scripts/ci-darwin-types
+
       - name: Verify edit-loop checker and admitted regression seeds
         shell: bash
         env:

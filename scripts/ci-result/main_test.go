@@ -385,6 +385,8 @@ func assertCIWorkflowWiring(t *testing.T, input string) {
 		"go test -count=1 ./internal/citest", "go run ./scripts/ci-select --output test-selection.json",
 		"go run ./scripts/ci-test --selection test-selection.json",
 		"deep: ${{ steps.select.outputs.deep }}",
+		// Without macOS jobs, this is all that checks the macOS build.
+		"run: go run ./scripts/ci-darwin-types\n",
 		// The macOS build follows the plan's macOS decision.
 		"needs.plan.outputs.macos == 'true' && '[\"macos-latest\", \"windows-latest\"]' || '[\"windows-latest\"]'",
 	} {
