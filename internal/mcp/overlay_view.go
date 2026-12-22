@@ -160,17 +160,10 @@ func OverlayViewFromContext(ctx context.Context) *graph.OverlaidView {
 // edge scales.
 func (s *Server) readerFor(ctx context.Context) graph.Reader {
 	reader := s.unboundReaderFor(ctx)
-	if _, bound := ctx.Value(boundAnalysisReadsKey{}).(struct{}); bound {
+	if graph.CancellableScansRequested(ctx) {
 		return graph.BindReadContext(reader, ctx)
 	}
 	return reader
-}
-
-type boundAnalysisReadsKey struct{}
-
-// withBoundAnalysisReads makes readerFor bind to ctx so whole-graph scans stop when ctx ends.
-func withBoundAnalysisReads(ctx context.Context) context.Context {
-	return context.WithValue(ctx, boundAnalysisReadsKey{}, struct{}{})
 }
 
 func (s *Server) unboundReaderFor(ctx context.Context) graph.Reader {

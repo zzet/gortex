@@ -731,7 +731,7 @@ func (s *Server) handleAnalyze(ctx context.Context, req mcp.CallToolRequest) (*m
 	defer releaseAnalysis()
 	_, expensive := expensiveAnalyzeKinds[kind]
 	if expensive {
-		ctx = withBoundAnalysisReads(ctx)
+		ctx = graph.WithCancellableScans(ctx)
 	}
 
 	// Uniform repo/project/workspace/scope narrowing, clamped to the

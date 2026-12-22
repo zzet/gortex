@@ -754,6 +754,15 @@ func (s *Store) readContext() context.Context {
 	return context.Background()
 }
 
+// scanContext bounds AllNodes, AllNodesLight and AllEdges. Most bound callers
+// expect the full set, so these scans stop early only when the context asks.
+func (s *Store) scanContext() context.Context {
+	if ctx := s.readContext(); graph.CancellableScansRequested(ctx) {
+		return ctx
+	}
+	return context.Background()
+}
+
 // coreless reports a handle with nothing behind it: a nil pointer, or a zero
 // Store value whose core was never attached. Both used to be inert wherever a
 // method guarded on a nil receiver, because every field lived on Store itself.
@@ -3340,7 +3349,7 @@ func (s *Store) AllNodes() []*graph.Node {
 	if s.viewGen > baseViewGeneration {
 		stmt = s.stmtGenerationAllNodes
 	}
-	return s.queryNodesContext(s.readContext(), stmt, s.viewGen)
+	return s.queryNodesContext(s.scanContext(), stmt, s.viewGen)
 }
 
 func (s *Store) queryNodes(stmt *sql.Stmt, args ...any) []*graph.Node {
@@ -3396,7 +3405,7 @@ func (s *Store) GetRepoNonContentNodes(repoPrefix string) []*graph.Node {
 // projection only. Whole-graph analyses avoid both the opaque metadata blob and
 // promoted docs/signatures, so returned nodes always have nil Meta.
 func (s *Store) AllNodesLight() []*graph.Node {
-	ctx := s.readContext()
+	ctx := s.scanContext()
 	rows, err := s.db.QueryContext(ctx, `SELECT `+lookupNodeSummaryCols+` FROM nodes WHERE view_gen = ?`, s.viewGen)
 	if err != nil {
 		if ctx.Err() != nil {
@@ -3550,7 +3559,7 @@ func (s *Store) AllEdges() []*graph.Edge {
 	if s.viewGen > baseViewGeneration {
 		stmt = s.stmtGenerationAllEdges
 	}
-	return s.queryEdgesContext(s.readContext(), stmt, s.viewGen)
+	return s.queryEdgesContext(s.scanContext(), stmt, s.viewGen)
 }
 
 // GetRepoEdges returns every edge whose source node has the given

@@ -53,6 +53,8 @@ var expensiveAnalyzeKinds = map[string]struct{}{
 	"uikit_classes":               {}, // AllNodes
 }
 
+// A cancelled holder's slot is free at once, so a phase of it that ignores ctx
+// (an in-memory pass, say) can overlap the next analysis. That is intended.
 func (s *Server) acquireAnalyzeAdmission(ctx context.Context, kind string) (func(), error) {
 	if _, expensive := expensiveAnalyzeKinds[kind]; !expensive {
 		return func() {}, nil
