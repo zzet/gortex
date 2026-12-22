@@ -1479,6 +1479,11 @@ func (s *Server) resolveFacadeSymbolShorthand(ctx context.Context, id string) (s
 	if eng == nil {
 		return resolved, nil
 	}
+	// A placeholder (a dependency or stdlib symbol the graph only names,
+	// such as ext::go:os::Signal or <repo>::stdlib::syscall::Signal) answers
+	// a shorthand only when no indexed definition has the name, so it never
+	// makes one ambiguous.
+	var placeholders []string
 	seen := make(map[string]bool)
 	candidates := make([]string, 0, 2)
 	for _, node := range s.sessionNameCandidates(ctx, eng.Reader(), id, eng.Reader().FindNodesByName) {
@@ -1493,7 +1498,14 @@ func (s *Server) resolveFacadeSymbolShorthand(ctx context.Context, id string) (s
 			continue
 		}
 		seen[node.ID] = true
+		if isExternalSymbolNode(node) || graph.IsStub(node.ID) {
+			placeholders = append(placeholders, node.ID)
+			continue
+		}
 		candidates = append(candidates, node.ID)
+	}
+	if len(candidates) == 0 {
+		candidates = placeholders
 	}
 	sort.Strings(candidates)
 	if len(candidates) == 1 {
