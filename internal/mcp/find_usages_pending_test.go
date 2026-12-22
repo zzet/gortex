@@ -16,8 +16,8 @@ import (
 	"github.com/zzet/gortex/internal/query"
 )
 
-// usageFroms lists the FROM ids of a find_usages JSON payload's edges.
-func usageFroms(t *testing.T, res *mcplib.CallToolResult) []string {
+// pendingUsageFroms lists the FROM ids of a find_usages JSON payload's edges.
+func pendingUsageFroms(t *testing.T, res *mcplib.CallToolResult) []string {
 	t.Helper()
 	require.False(t, res.IsError, resultText(res))
 	body := extractTextResult(t, res)
@@ -32,17 +32,34 @@ func usageFroms(t *testing.T, res *mcplib.CallToolResult) []string {
 	return froms
 }
 
-// A call site added or removed by an acknowledged local edit shows up in
-// find_usages at once, while the edit's reindex is still held. The usage
-// lives in the edited file, not the target's, so only binding every pending
-// file of the checkout can see it.
+// requirePendingCandidate checks how a call site added by an unpublished edit
+// is reported: its reference is not resolved yet, so the default answer counts
+// it as an unconfirmed match and says the graph is pending.
+func requirePendingCandidate(t *testing.T, res *mcplib.CallToolResult, caller string) {
+	t.Helper()
+	require.NotContains(t, pendingUsageFroms(t, res), caller, "an unresolved call site must not read as a confirmed usage")
+	body := extractTextResult(t, res)
+	require.EqualValues(t, 1, body["name_only_candidates"], "the added call site must be counted")
+	require.Contains(t, body, "caveat")
+	freshness, _ := body["freshness"].(map[string]any)
+	require.Equal(t, "pending", freshness["graph_freshness"])
+	require.Equal(t, false, freshness["complete"])
+}
+
+// find_usages reads an acknowledged local edit while its reindex is still
+// held: a removed call site is gone, a moved one is reported at its new line,
+// and an added one is an unconfirmed match. The usage lives in the edited
+// file, not the target's, so only binding every pending file of the checkout
+// can see it.
 func TestFindUsagesSeesPendingCallSite(t *testing.T) {
 	cases := []struct {
 		name, before, after string
 		listedBefore        bool
+		listedAfter         bool
 	}{
-		{"added", "package probe\n\nfunc Caller() {}\n", "package probe\n\nfunc Caller() { Target() }\n", false},
-		{"removed", "package probe\n\nfunc Caller() { Target() }\n", "package probe\n\nfunc Caller() {}\n", true},
+		{"added", "package probe\n\nfunc Caller() {}\n", "package probe\n\nfunc Caller() { Target() }\n", false, false},
+		{"removed", "package probe\n\nfunc Caller() { Target() }\n", "package probe\n\nfunc Caller() {}\n", true, false},
+		{"moved", "package probe\n\nfunc Caller() { Target() }\n", "package probe\n\n\n\nfunc Caller() { Target() }\n", true, true},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -77,7 +94,7 @@ func TestFindUsagesSeesPendingCallSite(t *testing.T) {
 			ctx := relationBarrierRegisteredSession(t, s, "legacy")
 			args := map[string]any{"id": "target.go::Target", "format": "json"}
 
-			baseline := usageFroms(t, preselectionRegisteredCall(t, s, ctx, 2, "find_usages", args))
+			baseline := pendingUsageFroms(t, preselectionRegisteredCall(t, s, ctx, 2, "find_usages", args))
 			if tc.listedBefore {
 				require.Contains(t, baseline, "caller.go::Caller", "prove the indexed call site before the edit removes it")
 			} else {
@@ -93,11 +110,18 @@ func TestFindUsagesSeesPendingCallSite(t *testing.T) {
 			require.Equal(t, "pending", body["graph_status"], "the reindex must still be held when find_usages reads")
 
 			reply := preselectionRegisteredCall(t, s, ctx, 4, "find_usages", args)
-			froms := usageFroms(t, reply)
-			if tc.listedBefore {
-				require.NotContains(t, froms, "caller.go::Caller", "a call site the acknowledged edit removed must not be reported")
-			} else {
-				require.Contains(t, froms, "caller.go::Caller", "find_usages must report the call site the acknowledged edit added")
+			switch {
+			case tc.listedAfter:
+				require.Equal(t, []string{"caller.go::Caller"}, pendingUsageFroms(t, reply))
+				edge := extractTextResult(t, reply)["edges"].([]any)[0].(map[string]any)
+				require.EqualValues(t, 5, edge["line"], "the call site must be reported at its new line")
+			case tc.listedBefore:
+				require.NotContains(t, pendingUsageFroms(t, reply), "caller.go::Caller", "a call site the acknowledged edit removed must not be reported")
+			default:
+				requirePendingCandidate(t, reply, "caller.go::Caller")
+				args["min_tier"] = "text_matched"
+				listed := preselectionRegisteredCall(t, s, ctx, 5, "find_usages", args)
+				require.Contains(t, pendingUsageFroms(t, listed), "caller.go::Caller", "min_tier text_matched must list the added call site")
 			}
 		})
 	}
@@ -105,8 +129,8 @@ func TestFindUsagesSeesPendingCallSite(t *testing.T) {
 
 // The same in a linked worktree: the edit's build is held in the parser with
 // the route withdrawn, and find_usages, now admitted to the withdrawn working
-// tree, reports the call site the edit added to another uncommitted file's
-// function, exactly and from the linked checkout.
+// tree, counts the call site the edit added to another uncommitted file's
+// function as an unconfirmed match, from the linked checkout.
 func TestLinkedPendingFindUsagesSeesNewCallSite(t *testing.T) {
 	linkedPendingEnv(t)
 	f, blocker := newBlockedLifecycleFixtureWithSetup(t, func(_ *indexer.CheckoutLifecycle, worktree string) {
@@ -116,7 +140,7 @@ func TestLinkedPendingFindUsagesSeesNewCallSite(t *testing.T) {
 
 	usages := guardE2ECall(t, f.srv, edit.ctx, 10, "find_usages", map[string]any{"id": "repo/other.go::OtherDirty", "format": "json"})
 	requireWithdrawnTreeAnswer(t, f, "find_usages", usages)
-	require.Contains(t, usageFroms(t, usages), linkedPendingID, "find_usages must report the call site the acknowledged edit added")
+	requirePendingCandidate(t, usages, linkedPendingID)
 
 	blocker.unblock()
 	f.awaitMutation(t, f.worktree, edit.written)
