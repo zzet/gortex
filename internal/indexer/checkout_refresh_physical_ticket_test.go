@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"path/filepath"
 	"sync/atomic"
 	"testing"
@@ -96,6 +97,61 @@ func TestCheckoutPhysicalBatchCoalescesOnlyCoveredTickets(t *testing.T) {
 				if result := awaitCheckoutRefresh(t, ticket); result.Err != nil || !result.Reindexed || result.AppliedGeneration != uint64(out.DirtyGenerationID) {
 					t.Fatalf("ticket did not verify against the shared generation: %+v", result)
 				}
+			}
+		})
+	}
+}
+
+// The budget is chosen again for every link of an import, so an import that the
+// waiting batches cannot cover must be told apart without listing its paths.
+func TestWorkingTreeImportSizeRejectsImpossibleCoverageCheaply(t *testing.T) {
+	root := t.TempDir()
+	const through = 9
+	limit := importInteractivePaths
+	changes := make([]LayerPathChange, 5*limit)
+	files := make([]CheckoutBatchFile, len(changes))
+	for i := range changes {
+		changes[i].Path = fmt.Sprintf("file%d.go", i)
+		files[i].Path = filepath.Join(root, changes[i].Path)
+	}
+	batch := func(files []CheckoutBatchFile) *checkoutRefreshRequest {
+		return &checkoutRefreshRequest{physicalBatch: &physicalBatchLease{}, batchFiles: files}
+	}
+	covered := map[uint64]*checkoutRefreshRequest{}
+	for i := range 5 {
+		covered[uint64(i+1)] = batch(files[i*limit : (i+1)*limit])
+	}
+	except := func(seq uint64, request *checkoutRefreshRequest) map[uint64]*checkoutRefreshRequest {
+		waiters := maps.Clone(covered)
+		delete(waiters, 5)
+		if request != nil {
+			waiters[seq] = request
+		}
+		return waiters
+	}
+	last := files[4*limit:]
+	for _, tc := range []struct {
+		name    string
+		waiters map[uint64]*checkoutRefreshRequest
+		want    int
+		listed  bool // the paths have to be compared to decide
+	}{
+		{name: "no tickets", want: limit},
+		{name: "covered", waiters: covered, want: 4 * limit, listed: true},
+		{name: "one batch short", waiters: except(0, nil), want: limit},
+		{name: "last batch arrived later", waiters: except(through+1, batch(last)), want: limit},
+		{name: "last batch is over the limit", waiters: except(5, batch(files[4*limit-1:])), want: limit},
+		{name: "last ticket is not a batch writer's", waiters: except(5, &checkoutRefreshRequest{batchFiles: last}), want: limit},
+		{name: "last batch repeats another", waiters: except(5, batch(files[:limit])), want: limit, listed: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := &CheckoutCoordinator{checkoutID: "checkout", root: root, refreshWaiters: tc.waiters}
+			ctx := withPublicationTarget(t.Context(), "checkout", through)
+			if got := c.workingTreeImportSize(ctx, changes); got != tc.want {
+				t.Fatalf("budget = %d paths, want %d", got, tc.want)
+			}
+			if allocs := testing.AllocsPerRun(20, func() { c.workingTreeImportSize(ctx, changes) }); !tc.listed && allocs != 0 {
+				t.Fatalf("rejecting impossible coverage allocated %v times", allocs)
 			}
 		})
 	}

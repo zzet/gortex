@@ -39,16 +39,30 @@ func (c *CheckoutCoordinator) workingTreeImportSize(ctx context.Context, changes
 	if target.checkoutID != c.checkoutID || len(changes) <= limit {
 		return limit
 	}
-	remaining := make(map[string]struct{}, len(changes))
-	for _, change := range changes {
-		remaining[filepath.Join(c.root, change.Path)] = struct{}{}
-	}
 	// This selects a scheduling budget only. Neither ticket membership nor
 	// a path match is evidence for publication or ticket completion.
 	c.refreshMu.Lock()
 	defer c.refreshMu.Unlock()
+	eligible := func(seq uint64, request *checkoutRefreshRequest) bool {
+		return seq <= target.through && request.physicalBatch != nil && len(request.batchFiles) <= limit
+	}
+	// Most large imports are unrelated work: tickets that name fewer paths
+	// than the import has cannot cover it, and this runs on every link.
+	named := 0
 	for seq, request := range c.refreshWaiters {
-		if seq > target.through || request.physicalBatch == nil || len(request.batchFiles) > limit {
+		if eligible(seq, request) {
+			named += len(request.batchFiles)
+		}
+	}
+	if named < len(changes) {
+		return limit
+	}
+	remaining := make(map[string]struct{}, len(changes))
+	for _, change := range changes {
+		remaining[filepath.Join(c.root, change.Path)] = struct{}{}
+	}
+	for seq, request := range c.refreshWaiters {
+		if !eligible(seq, request) {
 			continue
 		}
 		for _, file := range request.batchFiles {
