@@ -279,7 +279,8 @@ func TestReadRegularFileGitMissingBlobHasUnknownSize(t *testing.T) {
 	if data != nil || meta.Size >= 0 || !errors.Is(err, ErrRegularFileSizeUnknown) || !errors.Is(err, ErrObjectMissing) || errors.Is(err, fs.ErrNotExist) {
 		t.Fatalf("unknown size = %q, %+v, %v", data, meta, err)
 	}
-	if src.spawnCount() != 0 {
+	// The one child is the existence probe; the batch reader that serves blobs never starts.
+	if src.spawnCount() != 1 || src.batch != nil {
 		t.Fatal("unknown size materialized a blob")
 	}
 }

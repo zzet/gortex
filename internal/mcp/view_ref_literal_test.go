@@ -271,3 +271,88 @@ func TestRefLiteralSearchReportsDecodedByteBound(t *testing.T) {
 		}
 	}
 }
+
+func TestRefLiteralSearchListsTheCommittedTree(t *testing.T) {
+	stack := newRefStack(t)
+	const ref = "refs/heads/main"
+	stack.awaitRefViewReady(t, graphview.SelectorGitRef, ref)
+	primary := stack.srv.multiIndexer.GetIndexer(refTestPrefix)
+	// The primary's graph holds an untracked file and no longer holds a committed one.
+	stack.dirty(t, "scratch.go", "package repo\nfunc Scratch() {}\n")
+	require.NoError(t, primary.IndexFile(filepath.Join(stack.repo, "scratch.go")))
+	require.NoError(t, os.Remove(filepath.Join(stack.repo, "keep.go")))
+	primary.EvictFile(filepath.Join(stack.repo, "keep.go"))
+
+	res, err := stack.call(t, "search_text", refSelector("git_ref", ref),
+		map[string]any{"query": "func "}, stack.srv.handleSearchText)
+	require.NoError(t, err)
+	require.False(t, res.IsError, viewResultText(t, res))
+	require.Equal(t, []string{"repo/edit.go", "repo/keep.go"}, searchTextMatchPaths(t, res))
+	require.Equal(t, false, refResultObject(t, res)["incomplete"])
+}
+
+func TestRefLiteralSearchContinuesPastAnOversizedFile(t *testing.T) {
+	stack := newRefStack(t)
+	refWriteFiles(t, stack.repo, map[string]string{
+		"aaa.go": "package repo\n// func " + strings.Repeat("x", 128) + "\n",
+	})
+	refGit(t, stack.repo, "add", "aaa.go")
+	refGit(t, stack.repo, "commit", "-m", "add a file over the remaining allowance")
+	const ref = "refs/heads/main"
+	stack.awaitRefViewReady(t, graphview.SelectorGitRef, ref)
+	res, err := stack.call(t, "search_text", refSelector("git_ref", ref), map[string]any{"query": "func "},
+		func(ctx context.Context, req mcplib.CallToolRequest) (*mcplib.CallToolResult, error) {
+			usage := sourceTextUsage{bytes: sourceSearchMaxBytes - 100}
+			return stack.srv.searchRefLiteral(ctx, req, requestViewFromContext(ctx), "func ", 10, 10, ResolvedScope{}, []string{"aaa.go", "edit.go"}, usage)
+		})
+	require.NoError(t, err)
+	require.False(t, res.IsError, viewResultText(t, res))
+	require.Equal(t, []string{"repo/edit.go"}, searchTextMatchPaths(t, res))
+	require.Equal(t, true, refResultObject(t, res)["incomplete"])
+}
+
+func TestRefLiteralSearchReturnsPartialMatchesOnCancellation(t *testing.T) {
+	stack := newRefStack(t)
+	const ref = "refs/heads/main"
+	stack.awaitRefViewReady(t, graphview.SelectorGitRef, ref)
+	res, err := stack.call(t, "search_text", refSelector("git_ref", ref), map[string]any{"query": "func "},
+		func(ctx context.Context, req mcplib.CallToolRequest) (*mcplib.CallToolResult, error) {
+			ctx, cancel := context.WithCancel(ctx)
+			defer cancel()
+			ctx = withSourceSearchHook(ctx, func(_ sourceSearchStage, target string) error {
+				if target == "keep.go" {
+					cancel()
+				}
+				return nil
+			})
+			return stack.srv.handleSearchText(ctx, req)
+		})
+	require.NoError(t, err)
+	require.False(t, res.IsError, viewResultText(t, res))
+	require.Equal(t, []string{"repo/edit.go"}, searchTextMatchPaths(t, res))
+	answer := refResultObject(t, res)
+	require.Equal(t, true, answer["incomplete"])
+	require.Equal(t, false, answer["count_is_exact"])
+}
+
+func TestWorkingCopyLaneScanWithholdsRedactedValues(t *testing.T) {
+	stack := newRefStack(t)
+	idx := stack.srv.multiIndexer.GetIndexer(refTestPrefix)
+	raw := []byte("DB_PASSWORD=EnvSecretValue123\nPLAIN=visible_marker\n")
+	for query, rows := range map[string]int{"visible_marker": 1, "DB_PASSWORD": 1, "EnvSecretValue": 0, "redacted": 0, "absent": 0} {
+		got, err := stack.srv.scanSourceSearchText(t.Context(), idx, filepath.Join(stack.repo, ".env"), ".env", raw, query, nil, 10, &sourceTextUsage{})
+		require.NoError(t, err)
+		require.Len(t, got, rows, query)
+	}
+}
+
+func BenchmarkSourceSearchTextUnmatchedLiteral(b *testing.B) {
+	srv := &Server{}
+	body := []byte(strings.Repeat("name: value\n", 1<<14))
+	b.ReportAllocs()
+	for b.Loop() {
+		if _, err := srv.scanDecodedSourceLines(context.Background(), "a.yaml", "a.yaml", body, "absent", nil, 10); err != nil {
+			b.Fatal(err)
+		}
+	}
+}

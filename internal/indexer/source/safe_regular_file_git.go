@@ -48,6 +48,7 @@ func (s *GitTreeSource) ReadRegularFile(ctx context.Context, name string, maxByt
 	if err := regularMetadataError(meta, maxBytes); err != nil {
 		// A pruned blob has no listed size. Confirm absence locally without reading its payload.
 		if errors.Is(err, ErrRegularFileSizeUnknown) {
+			s.spawns++
 			if _, probe := runGit(ctx, s.repoDir, "cat-file", "-e", entry.oid); gitExitCode(probe) == 1 {
 				err = fmt.Errorf("%w: %w", err, ErrObjectMissing)
 			}

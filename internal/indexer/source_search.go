@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 
+	"github.com/zzet/gortex/internal/config"
 	"github.com/zzet/gortex/internal/excludes"
 	"github.com/zzet/gortex/internal/pathguard"
 )
@@ -130,6 +131,33 @@ func (idx *Indexer) CurrentSourceSearchFileEntries(ctx context.Context, root str
 // files on top.
 func sourceSearchExcluded(matcher *excludes.Matcher, ignores *excludes.Hierarchical, root, path string, isDir bool) bool {
 	return shouldExcludeRules(path, root, isDir, matcher, ignores)
+}
+
+// TreeSearchAdmission returns the path and content gates an index built from cfg applies to
+// a committed tree. A nil cfg keeps the indexer's own configuration.
+func (idx *Indexer) TreeSearchAdmission(cfg *config.IndexConfig) (func(string, int64) bool, func(string, []byte) bool) {
+	policy := &Indexer{rootPath: idx.rootPath, warningRoot: idx.rootPath, repoPrefix: idx.repoPrefix,
+		registry: idx.registry, transforms: idx.transforms, logger: idx.logger, config: idx.config}
+	if cfg != nil {
+		policy.config = *cfg
+	}
+	matcher := policy.newExcludeMatcher(policy.config.Exclude)
+	gate := policy.newContentAdmissionGate()
+	abs := func(rel string) string { return filepath.Join(policy.rootPath, filepath.FromSlash(rel)) }
+	// Ignore files, links and nested checkouts on disk belong to the working copy, not the tree.
+	admitPath := func(rel string, size int64) bool {
+		return !shouldExcludeRules(abs(rel), policy.rootPath, false, matcher, nil) &&
+			(policy.config.MaxFileSize <= 0 || size <= policy.config.MaxFileSize)
+	}
+	admitContent := func(rel string, content []byte) bool {
+		lang, ok := policy.effectiveLanguage(abs(rel), content)
+		if !ok {
+			return false
+		}
+		_, skip := gate.skip(lang, int64(len(content)))
+		return !skip
+	}
+	return admitPath, admitContent
 }
 
 // AdmitSourceSearchBuffer applies the same corpus policy to overlay-only files.
