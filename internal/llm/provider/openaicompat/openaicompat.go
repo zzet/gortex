@@ -131,15 +131,58 @@ type apiResponse struct {
 		Message      struct {
 			Content string `json:"content"`
 		} `json:"message"`
+		Error *apiError `json:"error"`
 	} `json:"choices"`
-	Usage *apiUsage `json:"usage"`
-	Error *struct {
-		Type    string `json:"type"`
-		Code    string `json:"code"`
-		Message string `json:"message"`
-	} `json:"error"`
-	Code    string `json:"code"`
-	Message string `json:"message"`
+	Usage   *apiUsage `json:"usage"`
+	Error   *apiError `json:"error"`
+	Code    apiCode   `json:"code"`
+	Message string    `json:"message"`
+}
+
+type apiError struct {
+	Type    string  `json:"type"`
+	Code    apiCode `json:"code"`
+	Message string  `json:"message"`
+}
+
+// UnmarshalJSON also accepts a bare string as the message, and ignores
+// other shapes: an unusual error field must not fail the whole decode.
+func (e *apiError) UnmarshalJSON(b []byte) error {
+	switch b[0] {
+	case '"':
+		return json.Unmarshal(b, &e.Message)
+	case '{':
+		type plain apiError
+		return json.Unmarshal(b, (*plain)(e))
+	}
+	return nil
+}
+
+// kind is the error's type, or its code when the endpoint sends no type.
+func (e *apiError) kind() string {
+	if kind := strings.TrimSpace(e.Type); kind != "" {
+		return kind
+	}
+	return string(e.Code)
+}
+
+// apiCode is an error code. OpenAI sends a string and some gateways
+// (OpenRouter) send a number; a plain string field would fail the
+// decode of the whole body and hide the error message.
+type apiCode string
+
+func (c *apiCode) UnmarshalJSON(b []byte) error {
+	var v any
+	if err := json.Unmarshal(b, &v); err != nil {
+		return err
+	}
+	switch v := v.(type) {
+	case string:
+		*c = apiCode(v)
+	case float64:
+		*c = apiCode(b)
+	}
+	return nil
 }
 
 // apiUsage is the Chat Completions token accounting. prompt_tokens
@@ -264,15 +307,11 @@ func (c *Client) attempt(ctx context.Context, raw []byte, structured bool) httpx
 	if resp.StatusCode != http.StatusOK {
 		if err := json.Unmarshal(payload, &parsed); err == nil {
 			if parsed.Error != nil {
-				kind := strings.TrimSpace(parsed.Error.Type)
-				if kind == "" {
-					kind = parsed.Error.Code
-				}
-				if apiErr := formatAPIError(c.label(), resp.StatusCode, kind, parsed.Error.Message); apiErr != nil {
+				if apiErr := formatAPIError(c.label(), resp.StatusCode, parsed.Error.kind(), parsed.Error.Message); apiErr != nil {
 					return httpx.Result{Err: apiErr}
 				}
 			}
-			if apiErr := formatAPIError(c.label(), resp.StatusCode, parsed.Code, parsed.Message); apiErr != nil {
+			if apiErr := formatAPIError(c.label(), resp.StatusCode, string(parsed.Code), parsed.Message); apiErr != nil {
 				return httpx.Result{Err: apiErr}
 			}
 		}
@@ -280,6 +319,18 @@ func (c *Client) attempt(ctx context.Context, raw []byte, structured bool) httpx
 	}
 	if err := json.Unmarshal(payload, &parsed); err != nil {
 		return httpx.Result{Err: fmt.Errorf("%s: decode response (status %d): %w", c.label(), resp.StatusCode, err)}
+	}
+	// A gateway that fails after it accepted the request reports the error
+	// in a 200 body: at the top level, or on a choice that holds the
+	// partial reply. Neither is a hollow 200, and the partial is not an answer.
+	failure := parsed.Error
+	if failure == nil && len(parsed.Choices) > 0 {
+		failure = parsed.Choices[0].Error
+	}
+	if failure != nil {
+		if apiErr := formatAPIError(c.label(), resp.StatusCode, failure.kind(), failure.Message); apiErr != nil {
+			return httpx.Result{Err: apiErr}
+		}
 	}
 	if len(parsed.Choices) == 0 {
 		return httpx.Result{Hollow: true}
