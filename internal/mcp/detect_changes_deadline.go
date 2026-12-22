@@ -32,6 +32,22 @@ func sameEmbeddedDiffRoot(root, candidate string) bool {
 	return err == nil && os.SameFile(indexed, other)
 }
 
+// The diff layer scopes a subfolder with --relative; only a foreign working tree is refused.
+func embeddedRootWithin(root, top string) bool {
+	dir, err := filepath.EvalSymlinks(root)
+	if err != nil {
+		return false
+	}
+	for !sameEmbeddedDiffRoot(dir, top) {
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			return false
+		}
+		dir = parent
+	}
+	return true
+}
+
 // An inherited index can redirect a diff even when Git reports the right working tree.
 func embeddedIndexMatches(root string) bool {
 	path, set := os.LookupEnv("GIT_INDEX_FILE")
@@ -39,11 +55,12 @@ func embeddedIndexMatches(root string) bool {
 		return true
 	}
 	marker, ok := gitstate.ResolveFamilyDirsFromMarker(root)
-	if !ok || !sameEmbeddedDiffRoot(root, marker.Root) {
+	if !ok {
 		return false
 	}
 	if !filepath.IsAbs(path) {
-		path = root + string(os.PathSeparator) + path
+		// Git resolves a relative index from the top of the working tree.
+		path = marker.Root + string(os.PathSeparator) + path
 	}
 	want, err := os.Stat(filepath.Join(marker.GitDir, "index"))
 	if err != nil || !want.Mode().IsRegular() {

@@ -99,6 +99,7 @@ func TestChangeToolsAnswerByWaitDeadlineWhileTopologyGateHeld(t *testing.T) {
 			assert.Equal(t, "pending", payload["graph_freshness"], "%v", payload)
 			assert.Equal(t, "publication_in_flight", payload["reason"], "%v", payload)
 		}
+		s.SetEmbeddedIndexRoot("")
 	}
 
 	// Freed before the deadline: the walk waits for it and answers in full.

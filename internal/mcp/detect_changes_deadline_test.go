@@ -7,13 +7,16 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/mark3labs/mcp-go/mcp"
 	"github.com/stretchr/testify/require"
 
+	"github.com/zzet/gortex/internal/gitcmd"
 	"github.com/zzet/gortex/internal/gitstate"
+	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
 )
 
@@ -115,6 +118,7 @@ func TestEmbeddedDetectChanges(t *testing.T) {
 
 	srv := critiqueTestServer(t)
 	srv.SetEmbeddedIndexRoot(tree)
+	srv.graph.AddNode(&graph.Node{ID: "source.go::Added", Name: "Added", Kind: graph.KindFunction, FilePath: "source.go", StartLine: 2, EndLine: 2})
 	for _, args := range []map[string]any{
 		{"format": "json"},
 		{"format": "json", "repo": tree, "answer_deadline": time.Now().Add(time.Minute).UTC().Format(time.RFC3339Nano)},
@@ -125,6 +129,7 @@ func TestEmbeddedDetectChanges(t *testing.T) {
 		payload := lifecycleResultPayload(t, res)
 		require.Equal(t, tree, payload["repo_root"])
 		require.Equal(t, []any{"source.go"}, payload["changed_files"])
+		requireChangedSymbol(t, payload, "source.go::Added")
 	}
 
 	for _, repo := range []string{mainRepo, ".", "unknown"} {
@@ -146,12 +151,88 @@ func TestEmbeddedDetectChanges(t *testing.T) {
 		require.Equal(t, false, payload["complete"])
 		require.Equal(t, tree, payload["repo_root"])
 	})
-	subdir := critiqueTestServer(t)
-	subdir.SetEmbeddedIndexRoot(filepath.Join(tree, "dir"))
-	res, err := subdir.handleDetectChanges(t.Context(), makeReq("detect_changes", nil))
+}
+
+func requireChangedSymbol(t *testing.T, payload map[string]any, id string) {
+	t.Helper()
+	require.Len(t, payload["changed_symbols"], 1, "%v", payload)
+	require.Equal(t, id, payload["changed_symbols"].([]any)[0].(map[string]any)["id"])
+}
+
+func TestEmbeddedDetectChangesInSubfolder(t *testing.T) {
+	tree := resolvePath(t, initReviewDiffGitRepo(t, map[string]string{"outside.go": "package demo\n", "dir/inside.go": "package dir\n"}))
+	require.NoError(t, os.WriteFile(filepath.Join(tree, "outside.go"), []byte("package demo\nfunc Outside() {}\n"), 0o644))
+	require.NoError(t, os.WriteFile(filepath.Join(tree, "dir", "inside.go"), []byte("package dir\nfunc Inside() {}\n"), 0o644))
+	srv := critiqueTestServer(t)
+	srv.SetEmbeddedIndexRoot(filepath.Join(tree, "dir"))
+	srv.graph.AddNode(&graph.Node{ID: "inside.go::Inside", Name: "Inside", Kind: graph.KindFunction, FilePath: "inside.go", StartLine: 2, EndLine: 2})
+	detect := func(t *testing.T) {
+		t.Helper()
+		res, err := srv.handleDetectChanges(t.Context(), makeReq("detect_changes", map[string]any{"format": "json"}))
+		require.NoError(t, err)
+		require.False(t, res.IsError, toolResultText(res))
+		payload := lifecycleResultPayload(t, res)
+		require.Equal(t, []any{"inside.go"}, payload["changed_files"])
+		requireChangedSymbol(t, payload, "inside.go::Inside")
+	}
+	detect(t)
+	t.Run("own Git index", func(t *testing.T) {
+		if _, ok := gitstate.ResolveFamilyDirsFromMarker(tree); !ok {
+			t.Skip("checkout metadata cannot establish the index on this host")
+		}
+		for _, index := range []string{filepath.Join(tree, ".git", "index"), filepath.Join(".git", "index")} {
+			t.Setenv("GIT_INDEX_FILE", index)
+			detect(t)
+		}
+	})
+}
+
+func TestEmbeddedDetectChangesRejectsForeignWorkTree(t *testing.T) {
+	tree := resolvePath(t, initReviewDiffGitRepo(t, map[string]string{"base.go": "package demo\n"}))
+	gitInit(t, tree, "config", "core.worktree", t.TempDir())
+	srv := critiqueTestServer(t)
+	srv.SetEmbeddedIndexRoot(tree)
+	res, err := srv.handleDetectChanges(t.Context(), makeReq("detect_changes", nil))
 	require.NoError(t, err)
 	require.True(t, res.IsError)
-	require.Contains(t, toolResultText(res), "Git working tree root")
+	require.Contains(t, toolResultText(res), "outside the Git working tree")
+}
+
+func TestEmbeddedDetectChangesWaitsForGitSlot(t *testing.T) {
+	tree := resolvePath(t, initReviewDiffGitRepo(t, map[string]string{"base.go": "package demo\n"}))
+	srv := critiqueTestServer(t)
+	srv.SetEmbeddedIndexRoot(tree)
+
+	// StartOwned keeps a permit while prepare runs; 32 is the largest configurable limit.
+	release, admitted := make(chan struct{}), make(chan struct{}, 32)
+	var holders sync.WaitGroup
+	t.Cleanup(holders.Wait)
+	free := sync.OnceFunc(func() { close(release) })
+	t.Cleanup(free)
+	for range cap(admitted) {
+		holders.Go(func() {
+			_ = gitcmd.StartOwned(context.Background(), tree, nil, func() error {
+				admitted <- struct{}{}
+				<-release
+				return context.Canceled
+			})
+		})
+	}
+	for full := false; !full; {
+		select {
+		case <-admitted:
+		case <-time.After(200 * time.Millisecond):
+			full = true
+		}
+	}
+	const held = 3500 * time.Millisecond
+	timer := time.AfterFunc(held, free)
+	defer timer.Stop()
+	started := time.Now()
+	res, err := srv.handleDetectChanges(t.Context(), makeReq("detect_changes", map[string]any{"format": "json"}))
+	require.NoError(t, err)
+	require.False(t, res.IsError, toolResultText(res))
+	require.GreaterOrEqual(t, time.Since(started), held, "discovery did not wait for a git slot")
 }
 
 func TestEmbeddedDetectChangesPreservesDirectoryNames(t *testing.T) {
@@ -180,6 +261,24 @@ func TestEmbeddedDetectChangesPreservesDirectoryNames(t *testing.T) {
 		require.False(t, res.IsError, toolResultText(res))
 		require.Equal(t, spaced, lifecycleResultPayload(t, res)["repo_root"])
 	}
+}
+
+func TestEmbeddedDetectChangesReportsDiscoveryFailures(t *testing.T) {
+	plain := resolvePath(t, t.TempDir())
+	t.Setenv("GIT_INDEX_FILE", filepath.Join(plain, "index"))
+	srv := critiqueTestServer(t)
+	srv.SetEmbeddedIndexRoot(plain)
+	requireText := func(t *testing.T, want string) {
+		t.Helper()
+		res, err := srv.handleDetectChanges(t.Context(), makeReq("detect_changes", nil))
+		require.NoError(t, err)
+		require.True(t, res.IsError)
+		require.Contains(t, toolResultText(res), want)
+	}
+	requireText(t, string(ErrCodeNotGitRepository))
+
+	require.NoError(t, os.WriteFile(filepath.Join(plain, ".git"), []byte("broken"), 0o644))
+	requireText(t, "git repository discovery failed")
 }
 
 func TestEmbeddedDetectChangesRejectsForeignGitIndex(t *testing.T) {

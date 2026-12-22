@@ -409,7 +409,7 @@ func (s *Server) detectChanges(ctx context.Context, req mcp.CallToolRequest, tar
 		// Capture the admitted deadline before Git discovery or diffing can outlast it.
 		freshness = takeRequestFreshness(&req)
 	}
-	// Check for an enclosing repository only inside the cancellable run.
+	// Discovery runs inside the cancellable run, so it needs no cap of its own.
 	if s.embeddedIndexRoot != "" {
 		// A foreign Git directory can select its own index even when --show-toplevel matches.
 		for _, key := range []string{"GIT_DIR", "GIT_COMMON_DIR", "GIT_WORK_TREE", "GIT_IMPLICIT_WORK_TREE", "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_SHALLOW_FILE", "GIT_GRAFT_FILE", "GIT_REPLACE_REF_BASE", "GIT_NAMESPACE"} {
@@ -417,17 +417,15 @@ func (s *Server) detectChanges(ctx context.Context, req mcp.CallToolRequest, tar
 				return mcp.NewToolResultError("unset " + key + " before detecting changes in an explicit embedded index"), nil
 			}
 		}
-		if !embeddedIndexMatches(repoRoot) {
-			return mcp.NewToolResultError("GIT_INDEX_FILE must identify the embedded working tree's own index; unset it to use the default"), nil
-		}
-		discoveryCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
-		top, err := analysis.GitDiffRoot(discoveryCtx, repoRoot)
-		cancel()
+		top, err := analysis.GitDiffRoot(ctx, repoRoot)
 		if err != nil {
 			return detectDiffError(err, repoRoot), nil
 		}
-		if !sameEmbeddedDiffRoot(repoRoot, top) {
-			return mcp.NewToolResultError("embedded index must be a Git working tree root to detect changes"), nil
+		if !embeddedRootWithin(repoRoot, top) {
+			return mcp.NewToolResultError("embedded index is outside the Git working tree " + top + ", so changes cannot be detected"), nil
+		}
+		if !embeddedIndexMatches(repoRoot) {
+			return mcp.NewToolResultError("GIT_INDEX_FILE must identify the embedded working tree's own index; unset it to use the default"), nil
 		}
 	}
 	var pending bool
