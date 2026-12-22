@@ -16,31 +16,23 @@ import (
 	"github.com/zzet/gortex/internal/testenv"
 )
 
-func TestDaemonReloadReportsRepositoryOutcomes(t *testing.T) {
-	const reason = "recover legacy: target checkout changed"
+func TestWriteReloadResult(t *testing.T) {
 	const registrationError = "register separate: repository is unavailable"
 	for _, tc := range []struct {
 		name       string
 		result     json.RawMessage
-		controlErr error
 		wantOutput string
 		wantError  string
 	}{
 		{
-			name:   "mapping conflict",
-			result: json.RawMessage(`{"added":0,"removed":0,"pending":2,"refreshed":1,"errors":["` + reason + `","` + registrationError + `"]}`),
-			wantOutput: "[gortex daemon] configuration reloaded (pending: 2, repository errors: 2)\n" +
-				"[gortex daemon] " + reason + "\n[gortex daemon] " + registrationError + "\n",
-		},
-		{
 			name:       "pending only",
 			result:     json.RawMessage(`{"pending":1}`),
-			wantOutput: "[gortex daemon] configuration reloaded (pending: 1, repository errors: 0)\n",
+			wantOutput: "[gortex daemon] reload applied but needs attention (pending: 1, repository errors: 0). Check `gortex status`.\n",
 		},
 		{
 			name:       "registration error only",
 			result:     json.RawMessage(`{"errors":["` + registrationError + `"]}`),
-			wantOutput: "[gortex daemon] configuration reloaded (pending: 0, repository errors: 1)\n[gortex daemon] " + registrationError + "\n",
+			wantOutput: "[gortex daemon] reload applied but needs attention (pending: 0, repository errors: 1). Check `gortex status`.\n[gortex daemon] " + registrationError + "\n",
 		},
 		{
 			name:       "all applied",
@@ -55,6 +47,36 @@ func TestDaemonReloadReportsRepositoryOutcomes(t *testing.T) {
 		{
 			name:       "legacy acknowledgment",
 			wantOutput: "[gortex daemon] reloaded\n",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var out bytes.Buffer
+			err := writeReloadResult(&out, tc.result)
+			if tc.wantError == "" {
+				require.NoError(t, err)
+			} else {
+				require.ErrorContains(t, err, tc.wantError)
+			}
+			require.Equal(t, tc.wantOutput, out.String())
+		})
+	}
+}
+
+func TestDaemonReloadReportsRepositoryOutcomes(t *testing.T) {
+	const reason = "recover legacy: target checkout changed"
+	const registrationError = "register separate: repository is unavailable"
+	for _, tc := range []struct {
+		name       string
+		result     json.RawMessage
+		controlErr error
+		wantOutput string
+		wantError  string
+	}{
+		{
+			name:   "mapping conflict",
+			result: json.RawMessage(`{"added":0,"removed":0,"pending":2,"refreshed":1,"errors":["` + reason + `","` + registrationError + `"]}`),
+			wantOutput: "[gortex daemon] reload applied but needs attention (pending: 2, repository errors: 2). Check `gortex status`.\n" +
+				"[gortex daemon] " + reason + "\n[gortex daemon] " + registrationError + "\n",
 		},
 		{
 			name:       "control rejection",
