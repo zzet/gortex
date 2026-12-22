@@ -154,15 +154,19 @@ func (s *Store) reclaimWALPressureResetWithDrain(ctx context.Context, ckptDB *sq
 	}
 	if !res.pressureResetBusy {
 		if budget := res.takeAdaptiveWriterBudget(); budget > 0 {
-			if block := s.reclaimCompletionCause(ctx, res); block != nil {
+			if block := s.reclaimCompletionCause(ctx, res); block == nil {
+				res.reason = ""
+				err = s.reclaimWALPressureResetOnce(operationCtx, ckptDB, res, budget, false)
+			} else if res.leaseOverride || !s.editBurstActive() {
 				return block
 			}
-			res.reason = ""
-			err = s.reclaimWALPressureResetOnce(operationCtx, ckptDB, res, budget, false)
 		}
 	}
 	if err != nil && !res.leaseOverride && s.editBurstActive() {
-		return s.retryWALPressureReset(operationCtx, ckptDB, res, err)
+		if err = s.retryWALPressureReset(operationCtx, ckptDB, res, err); err != nil && s.walReclaim.starvation.turnDue(time.Now()) {
+			err = s.reclaimWALWriterTurn(operationCtx, ckptDB, res)
+		}
+		return err
 	}
 	if err != nil && operationCtx.Err() == nil && res.pressureResetBusy && s.readGate != nil && !walReclaimSkipQuiescence && drainAllowance > 0 && res.writerSpent < walReclaimMaxWriterHold {
 		return s.reclaimWALPressureResetAfterReaderDrain(operationCtx, ckptDB, res, drainAllowance)

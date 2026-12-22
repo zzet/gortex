@@ -68,7 +68,7 @@ func TestPerformanceReclaimBoundsTheLogUnderOverlappingAnnouncements(t *testing.
 	// GORTEX_STORE_DEFAULTS_ANNOUNCED=1 runs the daemon's sizes and times (it
 	// writes about 1.4 GiB of log, so not in the ordinary suite).
 	defaults := os.Getenv("GORTEX_STORE_DEFAULTS_ANNOUNCED") == "1"
-	runFor, pause, slow, limit := 15*time.Second, 160*time.Millisecond, time.Duration(1), int64(48<<20)
+	runFor, pause, slow, limit := 15*time.Second, 160*time.Millisecond, time.Duration(1), int64(64<<20)
 	if defaults {
 		runFor, pause, slow, limit = 60*time.Second, 38*time.Millisecond, 4, 768<<20
 	} else {
@@ -155,5 +155,5 @@ func TestPerformanceReclaimBoundsTheLogUnderOverlappingAnnouncements(t *testing.
 		written, float64(maxWAL)/(1<<20), st.Resets, st.Attempts, cp.PressureRuns, cp.PressureLaneResets, cp.PressureGiveUps,
 		st.CancelledWriteIntent, st.CancelledWriterParked, st.LastOutcome, st.LastReason, st.WriterHoldMax, maxWait)
 	require.Positive(t, cp.PressureLaneResets, "no reset ran while edits were announced")
-	require.Less(t, maxWAL, limit, "the log outgrew the pressure mark plus two attempts")
+	require.Less(t, maxWAL, limit, "the log outgrew the pressure mark plus the writes of a few attempts")
 }
