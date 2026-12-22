@@ -18,7 +18,7 @@ import (
 func TestIndexImba(t *testing.T) {
 	dir := t.TempDir()
 	writeFile(t, filepath.Join(dir, "profile.imba"), "export def validProfiles(value)\n\treturn value\n")
-	writeFile(t, filepath.Join(dir, "profile.js"), "// Generated from native Imba; edit profile.imba.\nexport function validProfiles(value) { return value }\n")
+	writeFile(t, filepath.Join(dir, "profile.js"), "export function validProfiles(value) { return value }\n")
 	viewer := filepath.Join(dir, "viewer.imba")
 	writeFile(t, viewer, "import {validProfiles} from './profile.js'\ndef render(value)\n\treturn validProfiles(value)\n")
 
@@ -33,9 +33,6 @@ func TestIndexImba(t *testing.T) {
 	result, err := idx.Index(dir)
 	require.NoError(t, err)
 	require.Equal(t, 3, result.FileCount)
-	bundle := g.GetNode("app/profile.js")
-	require.NotNil(t, bundle)
-	require.Equal(t, "imba", bundle.Meta["generated_by"])
 
 	expectEdge := func(from string, kind graph.EdgeKind, to string) {
 		t.Helper()
@@ -47,12 +44,13 @@ func TestIndexImba(t *testing.T) {
 		}
 		require.Contains(t, targets, "app/"+to, "%s from %s", kind, from)
 	}
-	expectEdge("viewer.imba", graph.EdgeImports, "profile.imba")
-	expectEdge("viewer.imba::render", graph.EdgeCalls, "profile.imba::validProfiles")
+	expectEdge("viewer.imba", graph.EdgeImports, "profile.js")
+	expectEdge("viewer.imba::render", graph.EdgeCalls, "profile.js::validProfiles")
 
-	writeFile(t, viewer, "import {validProfiles} from './profile.js'\ndef refresh(value)\n\treturn validProfiles(value)\n")
+	writeFile(t, viewer, "import {validProfiles} from './profile.imba'\ndef refresh(value)\n\treturn validProfiles(value)\n")
 	require.NoError(t, idx.IndexFile(viewer))
 	require.Nil(t, g.GetNode("app/viewer.imba::render"))
+	expectEdge("viewer.imba", graph.EdgeImports, "profile.imba")
 	expectEdge("viewer.imba::refresh", graph.EdgeCalls, "profile.imba::validProfiles")
 }
 

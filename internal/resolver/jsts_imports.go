@@ -113,7 +113,7 @@ func jstsImportTargetAndAliasStem(getNode func(string) *graph.Node, pathAlias Pa
 	if !strings.HasPrefix(spec, "./") && !strings.HasPrefix(spec, "../") {
 		alias = graph.JSModuleStem(stem)
 	}
-	file := probeJSTSImportFile(getNode, callerFile, stem)
+	file := probeJSTSFile(getNode, stem)
 	if file == nil {
 		return "", alias
 	}
@@ -205,32 +205,6 @@ func expandJSTSSpecifier(pathAlias PathAliasResolver, callerFile, spec string) s
 		return pathAlias(callerFile, spec)
 	}
 	return ""
-}
-
-// probeJSTSImportFile keeps module, symbol and call bindings in sync.
-// Imba projects may ship both the original and its generated JS. Follow
-// an explicit header only to a same-stem sibling, never an arbitrary path.
-func probeJSTSImportFile(getNode func(string) *graph.Node, caller, stem string) *graph.Node {
-	file := probeJSTSFile(getNode, stem)
-	if ext := jsTSExt(caller); file == nil || (ext != ".imba" && ext != ".imba2") {
-		return file
-	}
-	if file.Meta["generated_by"] != "imba" || !strings.HasSuffix(file.ID, ".js") {
-		return file
-	}
-	source, _ := file.Meta["generated_from"].(string)
-	ext := jsTSExt(source)
-	if ext != ".imba" && ext != ".imba2" {
-		return file
-	}
-	sibling := strings.TrimSuffix(file.ID, ".js") + ext
-	if sibling != source && !strings.HasSuffix(sibling, "/"+source) {
-		return file
-	}
-	if original := getNode(sibling); original != nil && original.Kind == graph.KindFile && original.Language == "imba" {
-		return original
-	}
-	return file
 }
 
 // probeJSTSFile returns the indexed KindFile node a specifier stem resolves

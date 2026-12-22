@@ -27,11 +27,18 @@ func TestImbaRelativeImports(t *testing.T) {
 	assert.Empty(t, resolve("node:fs"))
 	files["viewer/profile.js"] = &graph.Node{Kind: graph.KindFile, ID: "viewer/profile.js"}
 	assert.Equal(t, "viewer/profile.js", resolve("./profile.js"))
-	files["viewer/profile.imba"].Language = "imba"
-	files["viewer/profile.js"].Meta = map[string]any{"generated_by": "imba", "generated_from": "viewer/profile.imba"}
-	assert.Equal(t, symbol, resolve("./profile.js::validProfiles"))
-	assert.Equal(t, "viewer/profile.imba", resolveJSTSImportTarget(lookup, nil, "viewer/app.imba2", "./profile.js"))
-	assert.Equal(t, "viewer/profile.js", resolveJSTSImportTarget(lookup, nil, "viewer/app.js", "./profile.js"))
-	files["viewer/profile.js"].Meta["generated_from"] = "../other/profile.imba"
-	assert.Equal(t, "viewer/profile.js", resolve("./profile.js"))
+	assert.Equal(t, symbol, resolve("./profile.imba::validProfiles"))
+}
+
+func TestTypeScriptImportWithImbaSiblings(t *testing.T) {
+	files := map[string]*graph.Node{}
+	lookup := func(id string) *graph.Node { return files[id] }
+	// Add siblings in increasing priority. An emitted .js path falls back
+	// to Imba only when neither JS nor TS implementations are indexed.
+	for _, ext := range []string{".imba2", ".imba", ".tsx", ".ts", ".js"} {
+		id := "viewer/profile" + ext
+		files[id] = &graph.Node{Kind: graph.KindFile, ID: id, FilePath: id}
+		assert.Equal(t, id, resolveJSTSImportTarget(lookup, nil, "viewer/app.ts", "./profile.js"), ext)
+	}
+	assert.Equal(t, "viewer/profile.ts", resolveJSTSImportTarget(lookup, nil, "viewer/app.ts", "./profile"))
 }

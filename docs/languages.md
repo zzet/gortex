@@ -217,17 +217,11 @@ body compression and splitting on statement boundaries. The extractor
 records `@save()` and `@save!` as calls on `self` and distinguishes
 these expressions from decorators.
 
-Imports use the JavaScript module resolver, including named aliases and
-the emitted `.js` path of an Imba file. Parameters and local bindings
-can shadow imported names, including `require`. Gortex does not invoke
-the Imba compiler.
-
-An indexed JavaScript file normally wins. When code generation detection
-is enabled, an Imba import of `./profile.js` can resolve to its sibling
-`profile.imba` if the JavaScript header says
-`// Generated from native Imba; edit profile.imba.` This applies only to
-matching file names in the same directory. Existing JavaScript files pick
-up this marker when they change or the repository is reindexed.
+Imports use the JavaScript module resolver, including named aliases.
+For `./profile.js`, Gortex checks the indexed JavaScript file first, then
+`profile.ts` and `profile.tsx`, then `profile.imba` and `profile.imba2`.
+Parameters and local bindings can shadow imported names, including
+`require`. Gortex does not invoke the Imba compiler.
 
 Gortex supports raw AST search, selective function body compression, and
 splitting long functions into chunks. The Go module includes the generated parser
