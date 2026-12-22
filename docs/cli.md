@@ -83,6 +83,14 @@ gortex untrack backend
 gortex status
 ```
 
+`gortex daemon reload` prints `reloaded` on stderr for a complete reload or a
+legacy acknowledgement. If the daemon reports pending changes or repository
+errors, the command prints `reload applied but needs attention`, the counts
+and each error on stderr. An accepted reload still exits successfully.
+A pending removal can leave a repository accessible, so check `gortex status`
+before relying on the removal. A rejected reload or an invalid reply returns
+an error.
+
 Untracking a linked checkout that is already automatic reports that no index
 rows were removed. It does not restart cleanup of a former dedicated graph.
 
