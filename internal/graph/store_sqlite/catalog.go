@@ -2308,43 +2308,7 @@ func (c *Catalog) deleteViewGeneration(ctx context.Context, generationID int64) 
 		return 0, false, fmt.Errorf("%w: generation_id %d", ErrCatalogInvalidValue, generationID)
 	}
 	err = c.withTx(ctx, func(tx *sql.Tx) error {
-		if err := tx.QueryRowContext(ctx,
-			`SELECT COALESCE(base_generation_id, 0) FROM view_generations WHERE generation_id = ?`, generationID,
-		).Scan(&base); errors.Is(err, sql.ErrNoRows) {
-			return fmt.Errorf("%w: generation %d", ErrCatalogNotFound, generationID)
-		} else if err != nil {
-			return err
-		}
-		referenced, err := viewGenerationRetirementReferencedTx(ctx, tx, generationID)
-		if err != nil {
-			return err
-		}
-		if referenced {
-			return fmt.Errorf("%w: generation %d", ErrCatalogGenerationReferenced, generationID)
-		}
-		if _, err := tx.ExecContext(ctx, `DELETE FROM contract_attachment_inputs WHERE (repo_prefix,checkout_id,input_version,input_fingerprint) IN (SELECT repo_prefix,checkout_id,input_version,input_fingerprint FROM contract_attachments WHERE payload_generation=?)`, generationID); err != nil {
-			return err
-		}
-		if _, err := tx.ExecContext(ctx, `DELETE FROM contract_attachment_work WHERE (repo_prefix,checkout_id,attachment_version,attachment_fingerprint) IN (SELECT repo_prefix,checkout_id,input_version,input_fingerprint FROM contract_attachments WHERE payload_generation=?)`, generationID); err != nil {
-			return err
-		}
-		if _, err := tx.ExecContext(ctx, `DELETE FROM contract_attachments WHERE payload_generation=?`, generationID); err != nil {
-			return err
-		}
-		result, err := tx.ExecContext(ctx, `DELETE FROM view_generations WHERE generation_id = ?`, generationID)
-		if err != nil {
-			return err
-		}
-		changed, err := result.RowsAffected()
-		if err != nil {
-			return err
-		}
-		if changed == 0 {
-			return fmt.Errorf("%w: generation %d", ErrCatalogNotFound, generationID)
-		}
-		if base > 0 {
-			baseSuperseded, err = c.supersedeUnreferencedRefViewGenerationTx(ctx, tx, base, 0)
-		}
+		base, baseSuperseded, err = c.deleteViewGenerationTx(ctx, tx, generationID)
 		return err
 	})
 	if err != nil {
@@ -2352,6 +2316,50 @@ func (c *Catalog) deleteViewGeneration(ctx context.Context, generationID int64) 
 	}
 	recordRefViewSuperseded(baseSuperseded)
 	return base, baseSuperseded, nil
+}
+
+// deleteViewGenerationTx is deleteViewGeneration inside the caller's
+// transaction. A generation that is missing or referenced again is refused
+// before anything is written.
+func (c *Catalog) deleteViewGenerationTx(ctx context.Context, tx *sql.Tx, generationID int64) (base int64, baseSuperseded bool, err error) {
+	if err := tx.QueryRowContext(ctx,
+		`SELECT COALESCE(base_generation_id, 0) FROM view_generations WHERE generation_id = ?`, generationID,
+	).Scan(&base); errors.Is(err, sql.ErrNoRows) {
+		return 0, false, fmt.Errorf("%w: generation %d", ErrCatalogNotFound, generationID)
+	} else if err != nil {
+		return 0, false, err
+	}
+	referenced, err := viewGenerationRetirementReferencedTx(ctx, tx, generationID)
+	if err != nil {
+		return 0, false, err
+	}
+	if referenced {
+		return 0, false, fmt.Errorf("%w: generation %d", ErrCatalogGenerationReferenced, generationID)
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM contract_attachment_inputs WHERE (repo_prefix,checkout_id,input_version,input_fingerprint) IN (SELECT repo_prefix,checkout_id,input_version,input_fingerprint FROM contract_attachments WHERE payload_generation=?)`, generationID); err != nil {
+		return 0, false, err
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM contract_attachment_work WHERE (repo_prefix,checkout_id,attachment_version,attachment_fingerprint) IN (SELECT repo_prefix,checkout_id,input_version,input_fingerprint FROM contract_attachments WHERE payload_generation=?)`, generationID); err != nil {
+		return 0, false, err
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM contract_attachments WHERE payload_generation=?`, generationID); err != nil {
+		return 0, false, err
+	}
+	result, err := tx.ExecContext(ctx, `DELETE FROM view_generations WHERE generation_id = ?`, generationID)
+	if err != nil {
+		return 0, false, err
+	}
+	changed, err := result.RowsAffected()
+	if err != nil {
+		return 0, false, err
+	}
+	if changed == 0 {
+		return 0, false, fmt.Errorf("%w: generation %d", ErrCatalogNotFound, generationID)
+	}
+	if base > 0 {
+		baseSuperseded, err = c.supersedeUnreferencedRefViewGenerationTx(ctx, tx, base, 0)
+	}
+	return base, baseSuperseded, err
 }
 
 // --- view layers --------------------------------------------------------

@@ -200,6 +200,33 @@ func TestRetirementBurstFencesEachGenerationOnce(t *testing.T) {
 	require.True(t, several, "no burst ran more than one quantum")
 }
 
+// An idle burst over a backlog of single-save generations retires several per
+// transaction and settles the debt of every one it removed.
+func TestIdleRetirementBurstBatchesSmallGenerations(t *testing.T) {
+	l, _, ids := idleRetirementLifecycle(t, 12, 8)
+	l.deferredRetirementEligibleSince.Store(time.Now().Add(-3 * time.Minute).UnixNano())
+	core, logs := observer.New(zap.InfoLevel)
+	l.logger = zap.New(core)
+	total := 0
+	for pass := 0; pass < 64 && total < len(ids); pass++ {
+		retired, _, err := l.SweepDeferredRetirements(t.Context())
+		require.NoError(t, err)
+		total += retired
+	}
+	require.Equal(t, len(ids), total)
+	var chunks int64
+	for _, entry := range logs.FilterMessage("indexer: deferred retirement committed a bounded burst").All() {
+		chunks += entry.ContextMap()["chunks_committed"].(int64)
+	}
+	require.Less(t, chunks, int64(len(ids)), "every generation took its own transaction")
+	for _, id := range ids {
+		_, found, err := l.store.Catalog().GetViewGeneration(t.Context(), id)
+		require.NoError(t, err)
+		require.False(t, found)
+	}
+	require.False(t, l.hasDeferredRetirementWork())
+}
+
 func requireCatalogGenerationPresentOrRetiring(t *testing.T, store *store_sqlite.Store, id int64) {
 	t.Helper()
 	row, found, err := store.Catalog().GetViewGeneration(context.Background(), id)
