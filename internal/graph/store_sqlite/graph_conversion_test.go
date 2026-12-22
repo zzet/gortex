@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -614,6 +615,16 @@ func TestPruneUpgradeBackupsWaitsForAnUnfinishedUpgrade(t *testing.T) {
 	s, err := Open(path)
 	require.NoError(t, err)
 	require.NoError(t, s.Close())
+
+	good, err := os.ReadFile(path)
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(path, []byte("this is not a database file"), 0o600))
+	removed, err = PruneUpgradeBackups(path, UpgradeBackupRetention, later)
+	require.Error(t, err, "a store that cannot be read keeps its backups")
+	require.Empty(t, removed)
+	require.FileExists(t, backup)
+	require.NoError(t, os.WriteFile(path, good, 0o600))
+
 	removed, err = PruneUpgradeBackups(path, UpgradeBackupRetention, later)
 	require.NoError(t, err)
 	require.Equal(t, []string{backup}, removed)
