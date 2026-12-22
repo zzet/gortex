@@ -8406,7 +8406,7 @@ func detachedPendingAt(g graph.Store, paths []string, outByNode map[string][]*gr
 	}
 	var out []*graph.Edge
 	for _, edge := range reader.RecordedEdgesAt(paths) {
-		if edge == nil || !graph.IsUnresolvedTarget(edge.To) || !detachedSource(edge.From) {
+		if edge == nil || !graph.IsUnresolvedTarget(edge.To) || !graph.DetachedEdgeSource(edge.From) {
 			continue
 		}
 		if _, byNode := outByNode[edge.From]; byNode {
@@ -8415,12 +8415,6 @@ func detachedPendingAt(g graph.Store, paths []string, outByNode map[string][]*gr
 		out = append(out, edge)
 	}
 	return out
-}
-
-// detachedSource reports whether a source id names no node: a placeholder or
-// a stub.
-func detachedSource(from string) bool {
-	return strings.Contains(from, graph.UnresolvedMarker) || graph.IsStub(from)
 }
 
 // stubRepoPrefix is the repository prefix a stub target minted for e carries:

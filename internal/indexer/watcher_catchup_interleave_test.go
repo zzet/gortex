@@ -196,6 +196,8 @@ func TestParkedCatchupsMatchSerialMutations(t *testing.T) {
 			for range rng.Intn(3) {
 				fmt.Fprintf(&b, "\tF%d_%d()\n", rng.Intn(3), rng.Intn(4))
 			}
+			// The argument's row is recorded in this file and leaves no node of it.
+			fmt.Fprintf(&b, "\tv := F%d_1()\n\tF%d_2(v)\n", (f+1)%3, (f+2)%3)
 			fmt.Fprintf(&b, "\tvar t T%d; t.M%d()\n}\n", rng.Intn(3), rng.Intn(3))
 		}
 		return b.String()

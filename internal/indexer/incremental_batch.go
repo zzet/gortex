@@ -2573,7 +2573,7 @@ func evictDetachedRecordedEdges(g graph.Store, paths []string) int {
 	}
 	var doomed []*graph.Edge
 	for _, edge := range reader.RecordedEdgesAt(paths) {
-		if edge != nil && (strings.Contains(edge.From, graph.UnresolvedMarker) || graph.IsStub(edge.From)) {
+		if edge != nil && graph.DetachedEdgeSource(edge.From) {
 			doomed = append(doomed, edge)
 		}
 	}

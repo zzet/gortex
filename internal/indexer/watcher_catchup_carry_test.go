@@ -261,6 +261,27 @@ func TestParkedCatchupsMatchSerialEdits(t *testing.T) {
 	}
 }
 
+// A body that passes an outside call's result to another file records a row
+// that touches no node of its own. Replacing them is part of the save, and must leave the resolver to a later hold.
+func TestSaveWithPassedResultsGivesTheLaneBack(t *testing.T) {
+	body := func(shift string) string {
+		return "package sample\nimport \"strings\"\n" + shift + "func Run() {\n\tv := strings.ToUpper(\"A\")\n\tUse(v)\n\tUse(strings.ToUpper(\"B\"))\n}\n"
+	}
+	f := newCatchupCarryFixture(t, map[string]string{"main.go": body(""), "use.go": "package sample\nfunc Use(s string) {}\n"})
+	detached := 0
+	for _, edge := range f.store.RecordedEdgesAt([]string{"repo/main.go"}) {
+		if graph.DetachedEdgeSource(edge.From) && !strings.HasPrefix(edge.To, "repo/main.go") {
+			detached++
+		}
+	}
+	require.NotZero(t, detached, "precondition: the file records a row under no node")
+	f.logs.TakeAll()
+	f.park(t, "main.go", body("// shift\n"))
+	parked := f.logs.FilterMessage("indexer: relation catch-up parked").All()
+	require.Len(t, parked, 1)
+	require.Equal(t, false, parked[0].ContextMap()["started"], "the hold ran the resolver after the body")
+}
+
 // Edits that never stop must not postpone an earlier edit's relations past
 // the bound.
 func TestContinuousEditsStillCatchUp(t *testing.T) {
