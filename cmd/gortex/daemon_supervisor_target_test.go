@@ -135,11 +135,11 @@ func TestEnsureDaemonStalledSupervisor(t *testing.T) {
 			}
 			f := installStaleDaemonFixture(t, "v0.64.12", "v0.64.13")
 			serviceProgram = func() (serviceTarget, bool) {
-				return probeServiceProgram(goos, 100*time.Millisecond)
+				return probeServiceProgram(goos, serviceProbeBudget)
 			}
 			started := time.Now()
 			decision, _, err := ensureDaemonReadyWithError(true)
-			if elapsed := time.Since(started); elapsed < 100*time.Millisecond || elapsed > 5*time.Second {
+			if elapsed := time.Since(started); elapsed < serviceProbeBudget || elapsed > 8*time.Second {
 				t.Fatalf("stalled %s probe took %s", command, elapsed)
 			}
 			calls, errRead := os.ReadFile(path + ".calls")
