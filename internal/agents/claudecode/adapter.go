@@ -249,7 +249,9 @@ func (a *Adapter) Apply(env agents.Env, opts agents.ApplyOpts) (*agents.Result, 
 	// 2. MCP permissions in .claude/settings.json — merge, not create.
 	permAction, err := installPermissions(w, sharedSettings, mcpToolPrefix(sharedPlugin), opts)
 	if err != nil {
+		// Also in the result: the init progress UI drops stderr.
 		logWarn(w, "could not install permissions: %v", err)
+		res.Warnings = append(res.Warnings, fmt.Sprintf("could not install permissions: %v", err))
 	}
 	res.Files = append(res.Files, permAction)
 
@@ -258,6 +260,7 @@ func (a *Adapter) Apply(env agents.Env, opts agents.ApplyOpts) (*agents.Result, 
 		hookAction, stopWarn, err := InstallProjectHookWarn(w, env.Root, env.Home, env.HookMode, opts)
 		if err != nil {
 			logWarn(w, "could not install hook: %v", err)
+			res.Warnings = append(res.Warnings, fmt.Sprintf("could not install hook: %v", err))
 		}
 		// Reported through the result: the init progress UI drops stderr.
 		if stopWarn != "" {
@@ -359,6 +362,7 @@ func (a *Adapter) applyGlobal(env agents.Env, opts agents.ApplyOpts, res *agents
 	permAction, err := installPermissions(w, userSettingsPath(env.Home), mcpToolPrefix(plugin), opts)
 	if err != nil {
 		logWarn(w, "could not install global permissions: %v", err)
+		res.Warnings = append(res.Warnings, fmt.Sprintf("could not install global permissions: %v", err))
 	}
 	res.Files = append(res.Files, permAction)
 
