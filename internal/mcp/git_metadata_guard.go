@@ -370,11 +370,6 @@ func gitDirPointerTargets(dirs []string) []string {
 	return out
 }
 
-// underGitDirectory reports whether p or any ancestor is a Git directory.
-func underGitDirectory(p string) bool {
-	return (*gitMetadataWalk)(nil).underGitDirectory(p)
-}
-
 // isGitDirectory reports a directory git would treat as a Git directory, or
 // one partway to becoming one: a HEAD file next to objects/, refs/, a
 // commondir file or a config file. git itself needs HEAD plus objects/ and
