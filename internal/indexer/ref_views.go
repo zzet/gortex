@@ -1004,6 +1004,22 @@ func (m *RefViewManager) baseViews() *graphview.Materializer {
 	return &graphview.Materializer{Store: m.store, Catalog: m.catalog, Leases: leases, Logger: m.logger}
 }
 
+// baseMoved reports whether the graph has left the base a selection chose. The
+// view's identity names that base, so the build cannot switch to the new one:
+// the next selection derives both again.
+func (m *RefViewManager) baseMoved(ctx context.Context, base primaryBase) (bool, error) {
+	dedicated, found, err := m.catalog.GetDedicatedGraph(ctx, base.graphID)
+	if err != nil || !found {
+		return false, err
+	}
+	if base.generationID > 0 || dedicated.ActiveGenerationID > 0 {
+		return dedicated.ActiveGenerationID != base.generationID, nil
+	}
+	// With nothing published, the corpus follows the owner's committed tree.
+	current, err := graphBase(ctx, m.catalog, dedicated)
+	return err == nil && current.treeOID != base.treeOID, err
+}
+
 // runBuild produces the generation and decides whether it may be adopted.
 func (m *RefViewManager) runBuild(
 	ctx context.Context,
@@ -1019,6 +1035,22 @@ func (m *RefViewManager) runBuild(
 	baseReader, closeBase, buildErr := openPrimaryLayerBase(ctx, m.baseViews(), base)
 	if buildErr == nil {
 		defer closeBase()
+	}
+	// The build may have waited minutes for the lane. This has to follow the
+	// open: retirement checks for leases only once nothing references the base,
+	// so one that is still current here stays until the build lets go of it.
+	moved, err := m.baseMoved(ctx, base)
+	if moved {
+		m.logger.Debug("ref view manager: base replaced while its build waited",
+			zap.String("ref_view", view.RefViewID), zap.Int64("base_generation", base.generationID))
+		retry := m.superseded(ctx, build, 0, view, resolved)
+		retry.Built = false
+		return retry, nil
+	}
+	if buildErr == nil {
+		buildErr = err
+	}
+	if buildErr == nil {
 		generationID, report, buildErr = m.builder.BuildCommitLayer(WithIndexOrigin(ctx, "ref_view"), CommitLayerRequest{
 			Identity:      identity,
 			Base:          baseReader,

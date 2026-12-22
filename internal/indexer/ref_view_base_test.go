@@ -5,11 +5,13 @@ package indexer
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
 	"slices"
+	"sync"
 	"testing"
 	"time"
 
@@ -34,15 +36,9 @@ func TestRefViewOverPublishedBaseMatchesColdBuild(t *testing.T) {
 			catalog := f.builder.Store.Catalog()
 			graphID := f.baseClaim.Desire.Authority.GraphID
 			ancestry := []int64{f.baseClaim.GenerationID}
-			write := func(name, body string) {
-				t.Helper()
-				if err := os.WriteFile(filepath.Join(f.request.RootPath, name), []byte(body), 0o600); err != nil {
-					t.Fatal(err)
-				}
-			}
 
 			for i := range deltas {
-				write("stable.go", fmt.Sprintf("package dedicated\nfunc Unrelated() int { return %d }\n", 8+i))
+				f.write(t, "stable.go", fmt.Sprintf("package dedicated\nfunc Unrelated() int { return %d }\n", 8+i))
 				request := f.reserve(t, f.commit(t))
 				id, _, err := f.builder.BuildClaimedDedicatedDelta(ctx, request)
 				if err != nil {
@@ -64,8 +60,8 @@ func TestRefViewOverPublishedBaseMatchesColdBuild(t *testing.T) {
 
 			// A changed file gains a call into an unchanged one, and the
 			// definition an unchanged file calls moves to a new file.
-			write("base.go", "package dedicated\nfunc Caller() bool { return Removed() }\n")
-			write("moved_def.go", "package dedicated\nfunc Committed() string { return \"moved\" }\n")
+			f.write(t, "base.go", "package dedicated\nfunc Caller() bool { return Removed() }\n")
+			f.write(t, "moved_def.go", "package dedicated\nfunc Committed() string { return \"moved\" }\n")
 			targetTree := f.commit(t)
 
 			leases := graphview.NewLeaseManager()
@@ -186,4 +182,222 @@ func TestRefViewRebuildsPayloadFromBeforeComposedBases(t *testing.T) {
 	if err != nil || again.Built || again.GenerationID != rebuilt.GenerationID {
 		t.Fatalf("second selection = %+v, err = %v; want generation %d reused", again, err, rebuilt.GenerationID)
 	}
+}
+
+// TestRefViewRetriesWhenItsBaseIsReplaced replaces the base of a build that is
+// waiting for the lane. The selection must answer "building" and leave no failed
+// view, and the next one must build over the replacement.
+func TestRefViewRetriesWhenItsBaseIsReplaced(t *testing.T) {
+	for _, name := range []string{"replaced", "retired", "retiring as the build opens it"} {
+		t.Run(name, func(t *testing.T) {
+			f := newDedicatedDeltaFixture(t)
+			ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+			defer cancel()
+			store, catalog := f.builder.Store, f.builder.Store.Catalog()
+			old := f.baseClaim.GenerationID
+			f.write(t, "base.go", "package dedicated\nfunc Caller() bool { return Removed() }\n")
+			f.commit(t)
+			request := RefViewRequest{
+				GraphID: f.baseClaim.Desire.Authority.GraphID, SelectorKind: gitstate.ViewSelectorCommit,
+				SelectorValue: f.git("rev-parse", "HEAD"), RepoDir: f.request.RootPath, RepoPrefix: f.request.RepoPrefix,
+				WorkspaceID: f.request.WorkspaceID, ProjectID: f.request.ProjectID,
+			}
+			leases := graphview.NewLeaseManager()
+			gate := NewViewBuildGate()
+			manager, err := NewRefViewManager(RefViewManagerConfig{
+				Store: store, Builder: f.builder, Config: f.builder.Config, Leases: leases, Logger: f.builder.Logger,
+				Gate: gate, buildGrace: time.Minute,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			planned, fenced := make(chan struct{}), make(chan struct{})
+			releaseFence := sync.OnceFunc(func() { close(fenced) })
+			defer releaseFence()
+			enterLane, answered := queueRefView(t, &atPlanned{Context: ctx, do: sync.OnceFunc(func() {
+				close(planned)
+				<-fenced
+			})}, gate, manager, request)
+			replacement := f.replaceBase(t, ctx)
+
+			var first queuedRefView
+			switch name {
+			case "retiring as the build opens it":
+				// Retirement finds no lease, the build then opens the base, and
+				// only after that is the base marked as retiring.
+				checks := 0
+				err := store.RetirePayloadGeneration(ctx, old, func(id int64) bool {
+					if checks++; checks > 1 {
+						return leases.InUse(id)
+					}
+					enterLane()
+					select {
+					case <-planned:
+					case first = <-answered:
+					}
+					return false
+				})
+				if err != nil && !errors.Is(err, store_sqlite.ErrPayloadGenerationInUse) {
+					t.Fatal(err)
+				}
+			case "retired":
+				if err := store.RetirePayloadGeneration(ctx, old, leases.InUse); err != nil {
+					t.Fatal(err)
+				}
+			}
+			releaseFence()
+			enterLane()
+			if first == (queuedRefView{}) {
+				first = <-answered
+			}
+			requireRefViewRetry(t, catalog, leases, first)
+
+			second, err := manager.EnsureRefView(ctx, request)
+			if err != nil || second.State != store_sqlite.RefViewReady {
+				t.Fatalf("next selection = %+v, err = %v", second, err)
+			}
+			row, found, err := catalog.GetViewGeneration(ctx, second.GenerationID)
+			if err != nil || !found || row.BaseGenerationID != replacement {
+				t.Fatalf("generation = %+v, found = %v, err = %v; want base %d", row, found, err, replacement)
+			}
+		})
+	}
+}
+
+// TestRefViewRetriesWhenTheUnpublishedBaseMoves covers a graph with no published
+// base: the corpus follows the owner's committed tree, and only that tree tells
+// a waiting build that what it diffs against has changed.
+func TestRefViewRetriesWhenTheUnpublishedBaseMoves(t *testing.T) {
+	f := newRefViewFixture(t)
+	ctx := context.Background()
+	commit, _ := f.commitTree(builderTreeB(), "B")
+	f.setRef("refs/heads/feature", commit)
+	moved := builderTreeA()
+	moved["NOTES.md"] = "moved\n"
+	_, movedTree := f.commitTree(moved, "main moved")
+
+	leases := graphview.NewLeaseManager()
+	gate := NewViewBuildGate()
+	manager := f.managerTuned(t, nil, func(cfg *RefViewManagerConfig) {
+		cfg.Gate, cfg.Leases, cfg.buildGrace = gate, leases, time.Minute
+	})
+	enterLane, answered := queueRefView(t, ctx, gate, manager, f.request("refs/heads/feature"))
+	owner, found, err := f.catalog.GetCheckout(ctx, f.checkoutID)
+	if err != nil || !found {
+		t.Fatalf("read the owner: found=%v err=%v", found, err)
+	}
+	owner.HeadTree = movedTree
+	if err := f.catalog.UpsertCheckout(ctx, owner); err != nil {
+		t.Fatal(err)
+	}
+	enterLane()
+	requireRefViewRetry(t, f.catalog, leases, <-answered)
+
+	second, err := manager.EnsureRefView(ctx, f.request("refs/heads/feature"))
+	if err != nil || second.State != store_sqlite.RefViewReady {
+		t.Fatalf("next selection = %+v, err = %v", second, err)
+	}
+	if got := f.generation(second.GenerationID).LowerViewFingerprint; got != movedTree {
+		t.Fatalf("built over tree %s, want %s", got, movedTree)
+	}
+}
+
+type queuedRefView struct {
+	result RefViewResult
+	err    error
+}
+
+// queueRefView selects a view while the lane is taken. It returns once the build
+// is waiting, with the call that lets it run and the selection's answer.
+func queueRefView(
+	t *testing.T, ctx context.Context, gate *ViewBuildGate, manager *RefViewManager, request RefViewRequest,
+) (func(), <-chan queuedRefView) {
+	t.Helper()
+	gate.Open()
+	release, err := gate.Acquire(ctx, ViewBuildInteractive)
+	if err != nil {
+		t.Fatal(err)
+	}
+	enterLane := sync.OnceFunc(release)
+	t.Cleanup(enterLane)
+	answered := make(chan queuedRefView, 1)
+	go func() {
+		result, err := manager.EnsureRefView(ctx, request)
+		answered <- queuedRefView{result: result, err: err}
+	}()
+	awaitCheckoutSelectionQueues(t, gate, 1, 0)
+	return enterLane, answered
+}
+
+func requireRefViewRetry(
+	t *testing.T, catalog *store_sqlite.Catalog, leases *graphview.LeaseManager, got queuedRefView,
+) {
+	t.Helper()
+	if got.err != nil || got.result.State != store_sqlite.RefViewBuilding || got.result.BuildToken != "" || got.result.Built {
+		t.Fatalf("selection = %+v, err = %v; want a retry", got.result, got.err)
+	}
+	view, found, err := catalog.GetRefView(context.Background(), got.result.RefViewID)
+	if err != nil || !found || view.State == store_sqlite.RefViewFailed || view.LastError != "" {
+		t.Fatalf("view = %+v, found = %v, err = %v; want no recorded failure", view, found, err)
+	}
+	builds, err := catalog.ListRefViewBuilds(context.Background(), got.result.RefViewID)
+	if err != nil || len(builds) != 1 || builds[0].State != store_sqlite.ViewGenerationSuperseded || builds[0].GenerationID != 0 {
+		t.Fatalf("builds = %+v, err = %v; want one superseded attempt with no payload", builds, err)
+	}
+	if held := leases.Held(); held != 0 {
+		t.Fatalf("%d base generations are still leased", held)
+	}
+}
+
+// atPlanned runs do when a build marks its first phase: its base is open and its
+// plan is made, but its generation is not registered yet.
+type atPlanned struct {
+	context.Context
+	do func()
+}
+
+func (c *atPlanned) Value(key any) any {
+	if key == (publicationTargetKey{}) {
+		c.do()
+	}
+	return c.Context.Value(key)
+}
+
+func (f dedicatedDeltaFixture) write(t *testing.T, name, body string) {
+	t.Helper()
+	if err := os.WriteFile(filepath.Join(f.request.RootPath, name), []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// replaceBase commits a change and publishes it as a new full base, so nothing
+// stands on the previous one.
+func (f dedicatedDeltaFixture) replaceBase(t *testing.T, ctx context.Context) int64 {
+	t.Helper()
+	catalog, authority := f.builder.Store.Catalog(), f.baseClaim.Desire.Authority
+	f.write(t, "stable.go", "package dedicated\nfunc Unrelated() int { return 8 }\n")
+	identity := f.baseClaim.Desire.Identity
+	identity.TreeOID = f.commit(t)
+	desire, err := catalog.RecordDedicatedBaseDesire(ctx, store_sqlite.RecordDedicatedBaseDesireRequest{
+		Authority: authority, ExpectedDesiredEpoch: f.baseClaim.Desire.Epoch, Identity: identity,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	claim, err := catalog.ClaimDedicatedBaseBuild(ctx, store_sqlite.ClaimDedicatedBaseBuildRequest{
+		Desire: desire, ExpectedActiveGenerationID: f.baseClaim.GenerationID, AttemptToken: "replacement-full", CreatedAt: 2,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	id, _, err := f.builder.BuildClaimedDedicatedBase(ctx, ClaimedDedicatedBaseRequest{
+		Claim: claim, RootPath: f.request.RootPath, WorkspaceID: f.request.WorkspaceID, ProjectID: f.request.ProjectID,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := catalog.AdoptDedicatedBaseGeneration(ctx, store_sqlite.AdoptDedicatedBaseGenerationRequest{Claim: claim}); err != nil {
+		t.Fatal(err)
+	}
+	return id
 }
