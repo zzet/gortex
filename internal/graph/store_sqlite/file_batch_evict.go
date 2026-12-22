@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"maps"
 	"slices"
 
 	"github.com/zzet/gortex/internal/graph"
@@ -175,7 +176,7 @@ type eviction struct {
 	bindingsChanged            bool
 	invalidatedAnalysis        bool
 	// detached says edges recorded in a replaced file under no node of its
-	// were removed. That has always failed active receipts closed.
+	// were rewritten. That has always failed active receipts closed.
 	detached bool
 	// receipt describes the change; nil fails active receipts closed.
 	receipt *sqliteMutationReceiptAccumulator
@@ -272,14 +273,17 @@ WHERE file_path IN (SELECT file_path FROM nodes WHERE id IN
 	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM nodes WHERE `+candidateScoped+` LIMIT 1)`, candidateArgs...).Scan(&hasCandidates); err != nil {
 		return done, err
 	}
+	keep := next.Keep
 	if replacing {
-		done.edgesRemoved, err = s.removeDetachedEdgesTx(ctx, tx, append(slices.Clone(next.Paths), next.LegacyPaths...))
-		if err != nil {
+		var kept replacedRows
+		if err := s.replaceDetachedEdgesTx(ctx, tx, append(slices.Clone(next.Paths), next.LegacyPaths...), next.Edges, &kept); err != nil {
 			return done, err
 		}
-		done.detached = done.edgesRemoved > 0
+		done.detached = kept.edgesRemoved > 0 || len(kept.edges) > 0
+		done.edgesRemoved += kept.edgesRemoved
+		keep = append(slices.Clone(keep), kept.edges...)
 	}
-	keepJSON, err := keptEdgeKeysJSON(next.Keep)
+	keepJSON, err := keptEdgeKeysJSON(keep)
 	if err != nil {
 		return done, err
 	}
@@ -369,7 +373,17 @@ WHERE file_path IN (SELECT file_path FROM nodes WHERE id IN
 	done.edgesRemoved += ownerEdgesRemoved
 
 	scopedNodes := `SELECT id FROM nodes WHERE ` + nodeScoped
+	var kept replacedRows
+	if replacing {
+		if err := s.replaceOutgoingEdgesTx(ctx, tx, scopedNodes, edgeArgs, next.Edges, &kept); err != nil {
+			return done, err
+		}
+		done.edgesRemoved += kept.edgesRemoved
+	}
 	for _, column := range []string{"from_id", "to_id"} {
+		if replacing && column == "from_id" {
+			continue
+		}
 		query, args := `DELETE FROM edges WHERE `+column+` IN (`+scopedNodes+`)`+edgeScope, edgeArgs
 		if column == "to_id" && keepJSON != "" {
 			// A kept edge's source survives, so only the incoming delete
@@ -377,6 +391,11 @@ WHERE file_path IN (SELECT file_path FROM nodes WHERE id IN
 			query += ` AND (from_id, to_id, kind, file_path, line) NOT IN (SELECT json_extract(value, '$[0]'), json_extract(value, '$[1]'),
   json_extract(value, '$[2]'), json_extract(value, '$[3]'), json_extract(value, '$[4]') FROM json_each(?))`
 			args = append(append([]any(nil), edgeArgs...), keepJSON)
+		}
+		if replacing {
+			// An edge between two of the files' own nodes was decided above.
+			query += ` AND from_id NOT IN (` + scopedNodes + `)`
+			args = append(append([]any(nil), args...), nodeArgs...)
 		}
 		result, err := countEdgeWrite(tx.ExecContext(ctx, query, args...))
 		if err != nil {
@@ -388,7 +407,24 @@ WHERE file_path IN (SELECT file_path FROM nodes WHERE id IN
 		}
 		done.edgesRemoved += int(removed)
 	}
-	result, err := countNodeWrite(tx.ExecContext(ctx, `DELETE FROM nodes WHERE `+nodeScoped, nodeArgs...))
+	nodeDelete, deleteArgs := `DELETE FROM nodes WHERE `+nodeScoped, nodeArgs
+	if replacing {
+		if err := s.keepReplacedNodesTx(ctx, tx, nodeScoped, nodeArgs, next.Nodes, &kept); err != nil {
+			return done, err
+		}
+		if len(kept.nodes) > 0 {
+			keptJSON, err := json.Marshal(slices.Collect(maps.Keys(kept.nodes)))
+			if err != nil {
+				return done, err
+			}
+			nodeDelete = `DELETE FROM nodes WHERE (` + nodeScoped + `) AND id NOT IN (SELECT value FROM json_each(?))`
+			deleteArgs = append(append([]any(nil), nodeArgs...), string(keptJSON))
+		}
+		if receiptDelta != nil {
+			kept.recordReceipt(receiptDelta)
+		}
+	}
+	result, err := countNodeWrite(tx.ExecContext(ctx, nodeDelete, deleteArgs...))
 	if err != nil {
 		return done, err
 	}
@@ -397,7 +433,7 @@ WHERE file_path IN (SELECT file_path FROM nodes WHERE id IN
 		return done, err
 	}
 	done.nodesRemoved = int(removed)
-	done.changed = done.nodesRemoved > 0 || done.edgesRemoved > 0 || scalarChanges > 0 || done.detached
+	done.changed = done.nodesRemoved > 0 || done.edgesRemoved > 0 || scalarChanges > 0 || len(kept.nodes) > 0 || len(kept.edges) > 0 || done.detached
 	if done.changed && s.analysisGenerationPresent {
 		if err := s.invalidateAnalysisViewTx(tx); err != nil {
 			return done, err

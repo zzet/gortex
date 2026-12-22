@@ -74,26 +74,29 @@ func TestReplaceFilesEqualsRewrite(t *testing.T) {
 		edges    []*graph.Edge
 		keep     []*graph.Edge
 		detached []*graph.Edge // stored besides storedEdges
+		inPlace  int           // edge rows that keep their id
+		maxWrite int64
 	}{
-		{"unchanged", storedNodes, append(append([]*graph.Edge{}, storedEdges...), incoming), []*graph.Edge{incoming}, nil},
+		{"unchanged", storedNodes, append(append([]*graph.Edge{}, storedEdges...), incoming), []*graph.Edge{incoming}, nil, 7, 2},
 		{"moved onto a neighbour's line", []*graph.Node{file, fn("B", 1, map[string]any{"clone_sig": "sig", "doc": "b"}), fn("C", 11, nil)},
 			[]*graph.Edge{storedEdges[0], call("B", "a.go::A", 3), call("B", "a.go::A", 4), call("B", "b.go::C", 5), call("C", "unresolved::X", 12), call("C", "b.go::C", 13), incoming},
-			[]*graph.Edge{incoming}, nil},
+			[]*graph.Edge{incoming}, nil, 7, 7},
 		{"attributes", []*graph.Node{file, fn("B", 1, map[string]any{"doc": "changed"}), fn("C", 10, nil)},
-			[]*graph.Edge{retyped, storedEdges[1], retypedAndMoved, incoming}, []*graph.Edge{incoming}, nil},
+			[]*graph.Edge{retyped, storedEdges[1], retypedAndMoved, incoming}, []*graph.Edge{incoming}, nil, 1, 0},
 		{"added and removed", []*graph.Node{file, storedNodes[1], fn("D", 20, nil)},
-			append(append([]*graph.Edge{}, storedEdges[:3]...), call("D", "a.go::A", 21), call("B", "a.go::A", 9)), nil, nil},
-		{"kind", []*graph.Node{file, renamed}, []*graph.Edge{storedEdges[0], incoming}, []*graph.Edge{incoming}, nil},
+			append(append([]*graph.Edge{}, storedEdges[:3]...), call("D", "a.go::A", 21), call("B", "a.go::A", 9)), nil, nil, 3, 0},
+		{"kind", []*graph.Node{file, renamed}, []*graph.Edge{storedEdges[0], incoming}, []*graph.Edge{incoming}, nil, 2, 0},
 		{"detached", storedNodes, append(append([]*graph.Edge{}, storedEdges...), incoming, storedDetached[0], detached("unresolved::X", "a.go::A", 8)),
-			[]*graph.Edge{incoming}, storedDetached},
+			[]*graph.Edge{incoming}, storedDetached, 9, 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			run := func(inPlace bool) (nodes, edges []string, receipt graph.MutationReceipt, incomingID int64) {
+			run := func(inPlace bool) (nodes, edges []string, receipt graph.MutationReceipt, ids map[int64]bool, writes int64) {
 				s, err := Open(filepath.Join(t.TempDir(), "g.sqlite"))
 				require.NoError(t, err)
 				t.Cleanup(func() { _ = s.Close() })
 				s.AddBatch(append(append([]*graph.Node{}, outside...), storedNodes...), append(append([]*graph.Edge{incoming}, storedEdges...), tc.detached...))
 				token := s.BeginMutationReceipt()
+				before := WriteMark()
 				if inPlace {
 					changed, err := s.ReplaceFiles(FileReplacement{Paths: []string{"b.go"}, Nodes: tc.nodes, Edges: tc.edges, Keep: tc.keep, Target: "b.go"})
 					require.NoError(t, err)
@@ -103,20 +106,34 @@ func TestReplaceFilesEqualsRewrite(t *testing.T) {
 					s.RemoveEdgesExact(tc.detached)
 					s.AddBatch(tc.nodes, tc.edges)
 				}
-				err = s.db.QueryRow(`SELECT id FROM edges WHERE from_id = ? AND to_id = ?`, incoming.From, incoming.To).Scan(&incomingID)
-				if len(tc.keep) > 0 {
-					require.NoError(t, err)
+				writes = WriteMark().Since(before).Rows.Total()
+				ids = map[int64]bool{}
+				rows, err := s.db.Query(`SELECT id FROM edges`)
+				require.NoError(t, err)
+				for rows.Next() {
+					var id int64
+					require.NoError(t, rows.Scan(&id))
+					ids[id] = true
 				}
-				return tableRows(t, s.db, "*", "nodes"), tableRows(t, s.db, edgeInsertColumns, "edges"), s.EndMutationReceipt(token), incomingID
+				require.NoError(t, rows.Err())
+				require.NoError(t, rows.Close())
+				return tableRows(t, s.db, "*", "nodes"), tableRows(t, s.db, edgeInsertColumns, "edges"), s.EndMutationReceipt(token), ids, writes
 			}
-			wantNodes, wantEdges, wantReceipt, _ := run(false)
-			nodes, edges, receipt, incomingID := run(true)
+			wantNodes, wantEdges, wantReceipt, _, _ := run(false)
+			nodes, edges, receipt, ids, writes := run(true)
 			require.Equal(t, wantNodes, nodes)
 			require.Equal(t, wantEdges, edges)
 			wantReceipt.IncompleteReason, receipt.IncompleteReason = "", "" // names the source line
 			require.Equal(t, wantReceipt, receipt)
-			if len(tc.keep) > 0 {
-				require.EqualValues(t, 1, incomingID, "the kept edge was the first row stored and is that row still")
+			kept := 0
+			for id := range ids {
+				if id <= int64(len(storedEdges)+1+len(tc.detached)) {
+					kept++
+				}
+			}
+			require.Equal(t, tc.inPlace, kept)
+			if tc.maxWrite > 0 {
+				require.LessOrEqual(t, writes, tc.maxWrite)
 			}
 		})
 	}
