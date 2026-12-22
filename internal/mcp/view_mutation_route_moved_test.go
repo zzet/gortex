@@ -1,3 +1,5 @@
+//go:build !gortex_mcp_sharded || gortex_mcp_shard1
+
 package mcp
 
 import (
@@ -7,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	mcplib "github.com/mark3labs/mcp-go/mcp"
 	"github.com/stretchr/testify/require"
 
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
@@ -43,9 +46,16 @@ func TestEditAdmissionToleratesARouteMovedAfterSelection(t *testing.T) {
 	}
 	t.Cleanup(func() { mutationBeforeAdmission = previous })
 
-	written := fixture.edit(t, cwd, map[string]any{
-		"path": "repo/edit.go", "old_string": "func New() {}", "new_string": "func AdmittedAfterAMove() {}",
-	})
+	req := mcplib.CallToolRequest{}
+	req.Params.Name = "edit_symbol"
+	req.Params.Arguments = map[string]any{
+		"id": "repo/edit.go::New", "old_source": "func New() {}", "new_source": "func AdmittedAfterAMove() {}",
+		"require_complete": true,
+	}
+	reqCtx := WithSessionCWD(WithSessionID(context.Background(), "route-moved-after-selection"), cwd)
+	written, err := fixture.srv.wrapToolHandler(fixture.srv.handleEditSymbol)(reqCtx, req)
+	require.NoError(t, err)
+	require.NotNil(t, written)
 	require.True(t, moved, "the route move was never injected")
 	require.False(t, written.IsError, viewResultText(t, written))
 	after, _, err := fixture.store.Catalog().GetCheckoutRoute(ctx, fixture.checkoutID)
@@ -60,7 +70,7 @@ func TestEditAdmissionToleratesARouteMovedAfterSelection(t *testing.T) {
 func TestEditFileWaitsAfterReadyRouteWithdrawn(t *testing.T) {
 	t.Setenv("GORTEX_TOOLS", "full")
 	fixture := newRealCheckoutMutationFixture(t)
-	require.NotNil(t, fixture.srv.MCPServer().GetTool("edit_file"))
+	require.NotNil(t, fixture.srv.MCPServer().GetTool("edit_symbol"))
 	catalog := fixture.store.Catalog()
 	route := func(ctx context.Context) store_sqlite.CheckoutRoute {
 		row, found, err := catalog.GetCheckoutRoute(ctx, fixture.checkoutID)
@@ -126,8 +136,9 @@ func TestEditFileWaitsAfterReadyRouteWithdrawn(t *testing.T) {
 	session := guardE2ESession(t, fixture.srv, "edit-file-withdrawn-route")
 	ctx, cancel := context.WithTimeout(WithSessionCWD(session, fixture.worktree), 30*time.Second)
 	defer cancel()
-	written := guardE2ECall(t, fixture.srv, ctx, 2, "edit_file", map[string]any{
-		"path": "repo/edit.go", "old_string": "func New() {}", "new_string": "func EditedAfterRepublish() {}",
+	written := guardE2ECall(t, fixture.srv, ctx, 2, "edit_symbol", map[string]any{
+		"id": "repo/edit.go::New", "old_source": "func New() {}", "new_source": "func EditedAfterRepublish() {}",
+		"require_complete": true,
 	})
 	fixture.srv.viewRouteGatePassed = nil
 	fixture.srv.mutationRouteWaitEntered = nil

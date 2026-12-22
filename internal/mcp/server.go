@@ -469,6 +469,23 @@ type Server struct {
 	// regress unnoticed.
 	mutationPreCommitHook func(*mutationCommitRecord)
 
+	// mutationPostPrepareHook is a fault-injection seam, nil in production. It
+	// fires immediately after prepareCheckoutMutation returns and before the
+	// post-Prepare before-image guard and disk write, allowing tests to inject
+	// concurrent writes or git checkout motion inside the Prepare window.
+	mutationPostPrepareHook func(*mutationCommitRecord)
+
+	// physicalSymbolAfterPreverify is a fault-injection seam, nil in production.
+	// It fires in prepareByteEditAuthority immediately after preverifyPhysicalEditSymbol
+	// returns and before BeginCheckoutPhysicalMutation acquires cycleMu, allowing
+	// tests to mutate target bytes or checkout root evidence in that window.
+	physicalSymbolAfterPreverify func()
+
+	// physicalSymbolCacheHit is an observation seam, nil in production. It fires
+	// in handleEditSymbol when a pre-verified physical symbol span matches under
+	// the held path mutation lock.
+	physicalSymbolCacheHit func()
+
 	// outputPreWriteHook is a fault-injection seam, nil in production. It
 	// fires in writeOutputFile between the output tool's admission check and
 	// the write, the window in which a parent directory can be swapped for a
@@ -1673,14 +1690,6 @@ func PendingAutomaticCheckoutInstructions(cwd string, roots ...string) (string, 
 	return ServerInstructionsPendingAutomaticCheckout(cwd, roots...), true
 }
 
-// ServerInstructionsPendingFamilyLoad retains the terminal load failure as
-// context, without suggesting a second track operation for a declared family.
-func ServerInstructionsPendingFamilyLoad(cwd string, load indexer.RepoLoad, roots ...string) string {
-	return ServerInstructionsPendingAutomaticCheckout(cwd, roots...) + fmt.Sprintf(
-		"\n\nConfigured repository %q finished loading without registration (state=%s). Load diagnostic: %s",
-		load.Root, load.State, load.Reason)
-}
-
 func appendTrackedRootsDiagnostic(msg string, roots []string) string {
 	if len(roots) == 0 {
 		return msg
@@ -1786,6 +1795,9 @@ func (s *Server) stateAwareInstructionsWithCheckout(ctx context.Context, cwd, ba
 		if scope.repoPrefix != "" && !s.isTrackedRepoRoot(cwd, scope.repoPrefix) {
 			checkout, err := lookup(ctx, cwd)
 			if checkout.resolved {
+				if checkout.registered && !s.checkoutRouteReady(ctx, checkout.checkoutID) {
+					return ServerInstructionsCheckoutBuilding(cwd) + "\n\n" + s.appendLiveInstructions(base, checkout.cwdScope)
+				}
 				return s.appendLiveInstructions(base, checkout.cwdScope)
 			}
 			if s.blocksEnclosingScope(cwd, scope, checkout, err) {
@@ -1805,6 +1817,9 @@ func (s *Server) stateAwareInstructionsWithCheckout(ctx context.Context, cwd, ba
 			if checkout, err := lookup(ctx, cwd); err != nil {
 				return CheckoutAdmissionInstructions(cwd, err, base)
 			} else if checkout.resolved {
+				if checkout.registered && !s.checkoutRouteReady(ctx, checkout.checkoutID) {
+					return ServerInstructionsCheckoutBuilding(cwd) + "\n\n" + s.appendLiveInstructions(base, checkout.cwdScope)
+				}
 				return s.appendLiveInstructions(base, checkout.cwdScope)
 			} else if checkout.registered {
 				return s.pendingCheckoutInstructions(cwd)
@@ -1854,9 +1869,8 @@ func (s *Server) instructionsForRepoLoad(cwd, base string, rec indexer.RepoLoad)
 		return ServerInstructionsIdentityPending() + "\n\n" + base
 	}
 	if !rec.State.Loading() {
-		roots := agents.FamilyRepoRoots(s.trackedRepoRoots(), s.multiIndexer.ConfiguredRepoRoots())
-		if agents.PendingAutomaticCheckout(cwd, roots) {
-			return ServerInstructionsPendingFamilyLoad(cwd, rec, roots...)
+		if rec.RetryStopped {
+			return ServerInstructionsUnavailableStopped(rec.Root, rec.Reason)
 		}
 		return ServerInstructionsUnavailable(rec.Root, rec.Reason)
 	}

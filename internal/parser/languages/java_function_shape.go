@@ -40,6 +40,7 @@ func javaFormalParameters(methodNode *sitter.Node) *sitter.Node {
 
 func emitJavaParamNodes(ownerID string, params *sitter.Node, src []byte, filePath string, declLine int, result *parser.ExtractionResult) {
 	pos := 0
+	generics := enclosingTypeParams(params, src)
 	for i, _nc := 0, int(params.NamedChildCount()); i < _nc; i++ {
 		decl := params.NamedChild(i)
 		if decl == nil {
@@ -87,6 +88,9 @@ func emitJavaParamNodes(ownerID string, params *sitter.Node, src []byte, filePat
 		}
 		if typeRaw != "" {
 			meta["type"] = typeRaw
+			if generics[typeRaw] {
+				meta[graph.MetaParamTypeRefs] = map[string]any{typeRaw: false}
+			}
 		}
 		startLine := int(decl.StartPoint().Row) + 1
 		if startLine == 0 {

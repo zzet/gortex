@@ -1,3 +1,5 @@
+//go:build !gortex_indexer_sharded || gortex_indexer_shard1
+
 package indexer
 
 import (
@@ -7,18 +9,6 @@ import (
 
 	"github.com/stretchr/testify/require"
 )
-
-// realpath resolves symlinks so macOS's /var → /private/var aliasing
-// does not break a path comparison.
-func realpath(t *testing.T, p string) string {
-	t.Helper()
-	abs, err := filepath.Abs(p)
-	require.NoError(t, err)
-	if resolved, err := filepath.EvalSymlinks(abs); err == nil {
-		return resolved
-	}
-	return abs
-}
 
 func TestResolveWorktree(t *testing.T) {
 	if _, err := exec.LookPath("git"); err != nil {

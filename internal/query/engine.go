@@ -4,6 +4,7 @@ import (
 	"container/heap"
 	"context"
 	"errors"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -314,18 +315,15 @@ func (e *Engine) GetFileSymbols(filePath string) *SubGraph {
 	}
 }
 
-// dependencyEdgeKinds is the allowlist BFS follows for both
-// GetDependencies (outgoing) and GetDependents (incoming). It covers
-// the call-graph triple (imports/calls/references) plus the
-// infrastructure edges (depends_on / configures / mounts / exposes /
-// uses_env) so that "what does this Resource depend on" and "what
-// depends on this ConfigMap" walks land on the manifest surface,
-// not just the code surface.
-var dependencyEdgeKinds = []graph.EdgeKind{
-	graph.EdgeImports, graph.EdgeCalls, graph.EdgeReferences,
+// Dependency walks also follow imports and infrastructure wiring, which
+// can affect a resource without constituting a code-level symbol use.
+var infrastructureEdgeKinds = []graph.EdgeKind{
 	graph.EdgeDependsOn, graph.EdgeConfigures, graph.EdgeMounts,
 	graph.EdgeExposes, graph.EdgeUsesEnv,
 }
+
+var dependencyEdgeKinds = slices.Concat([]graph.EdgeKind{graph.EdgeImports, graph.EdgeCalls, graph.EdgeReferences}, infrastructureEdgeKinds)
+var dependentEdgeKinds = slices.Concat(graph.BaseSymbolUseKinds(), []graph.EdgeKind{graph.EdgeImports}, infrastructureEdgeKinds)
 
 // GetDependencies returns outgoing dependencies (imports, calls,
 // references, plus infrastructure edges) up to depth hops.
@@ -335,7 +333,7 @@ func (e *Engine) GetDependencies(nodeID string, opts QueryOptions) *SubGraph {
 
 // GetDependents returns incoming dependents (blast radius) up to depth hops.
 func (e *Engine) GetDependents(nodeID string, opts QueryOptions) *SubGraph {
-	return e.bfs(nodeID, opts, false, dependencyEdgeKinds)
+	return e.bfs(nodeID, opts, false, dependentEdgeKinds)
 }
 
 // GetCallChain traces the call graph forward from a function. Follows

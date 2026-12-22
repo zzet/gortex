@@ -1,3 +1,5 @@
+//go:build !gortex_indexer_sharded || gortex_indexer_shard1
+
 package indexer
 
 import (
@@ -15,44 +17,9 @@ import (
 
 	"github.com/zzet/gortex/internal/config"
 	"github.com/zzet/gortex/internal/graph"
-	"github.com/zzet/gortex/internal/graph/store_sqlite"
 	"github.com/zzet/gortex/internal/resolver"
 	"github.com/zzet/gortex/internal/search"
 )
-
-func goModuleLifecycleFixture(t *testing.T, backend string) (*MultiIndexer, graph.Store, []config.RepoEntry) {
-	t.Helper()
-	t.Setenv("HOME", t.TempDir())
-	caller, library, fork := t.TempDir(), t.TempDir(), t.TempDir()
-	writeFile(t, filepath.Join(caller, "go.mod"), "module example.org/caller\n")
-	writeFile(t, filepath.Join(caller, "main.go"), "package caller\nimport library \"example.org/library\"\nfunc Caller() { library.Hello() }\n")
-	for _, root := range []string{library, fork} {
-		writeFile(t, filepath.Join(root, "go.mod"), "module example.org/library\n")
-		writeFile(t, filepath.Join(root, "lib.go"), "package library\nfunc Hello() {}\n")
-	}
-	var g graph.Store = graph.New()
-	if backend == "sqlite" {
-		s, err := store_sqlite.Open(filepath.Join(t.TempDir(), "graph.sqlite"))
-		require.NoError(t, err)
-		t.Cleanup(func() { require.NoError(t, s.Close()) })
-		g = s
-	}
-	mi := NewMultiIndexer(g, newTestRegistry(), search.NewNull(), newTestConfigManager(t), zap.NewNop())
-	t.Cleanup(func() { require.NoError(t, mi.Close(context.Background())) })
-	return mi, g, []config.RepoEntry{{Path: caller, Name: "a", Workspace: "shared"}, {Path: library, Name: "b", Workspace: "shared"}, {Path: fork, Name: "fork", Workspace: "shared"}}
-}
-
-func goModuleLifecycleCall(t *testing.T, g graph.Store) *graph.Edge {
-	t.Helper()
-	var calls []*graph.Edge
-	for _, e := range g.GetOutEdges("a/main.go::Caller") {
-		if e.Kind == graph.EdgeCalls {
-			calls = append(calls, e)
-		}
-	}
-	require.Len(t, calls, 1, "the unchanged caller's call must survive provider eviction")
-	return calls[0]
-}
 
 func TestGoModuleProviderLifecycle(t *testing.T) {
 	for _, backend := range []string{"memory", "sqlite"} {
@@ -264,7 +231,9 @@ func TestGoModuleSameRepoIncremental(t *testing.T) {
 			// #806 preserves an unchanged local definition through a body save.
 			assert.Equal(t, "local/pkg/lib.go::Hello", calls()[0].To)
 			assert.False(t, calls()[0].CrossRepo)
-			assert.Zero(t, calls()[0].Confidence)
+			assert.Equal(t, graph.OriginASTResolved, calls()[0].Origin,
+				"unchanged exact own-module binding keeps its proven tier through a body save")
+			assert.Equal(t, 0.9, calls()[0].Confidence)
 		})
 	}
 }

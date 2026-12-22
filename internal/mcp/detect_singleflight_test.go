@@ -295,3 +295,15 @@ func TestDetectSingleFlightPanicIsAnError(t *testing.T) {
 	require.Contains(t, toolText(got.result), "detect computation panicked")
 	require.Zero(t, f.server.detectFlights.size())
 }
+
+// The shared walk starts from tracked structural symbols only: a changed
+// local or parameter must not add its own blast radius.
+func TestDetectImpactSeedsSkipBindingsAndUntracked(t *testing.T) {
+	seeds := detectImpactSeeds(&analysis.DiffResult{ChangedSymbols: []analysis.ChangedSymbol{
+		{ID: "a.go::F", Kind: string(graph.KindFunction)},
+		{ID: "a.go::F#param:x", Kind: string(graph.KindParam)},
+		{ID: "a.go::F#local:y", Kind: string(graph.KindLocal)},
+		{ID: "new.go::G", Kind: string(graph.KindFunction), Untracked: true},
+	}})
+	require.Equal(t, []string{"a.go::F"}, seeds)
+}

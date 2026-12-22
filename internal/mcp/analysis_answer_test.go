@@ -1,3 +1,5 @@
+//go:build !gortex_mcp_sharded || gortex_mcp_shard2
+
 package mcp
 
 import (
@@ -10,21 +12,6 @@ import (
 	"github.com/zzet/gortex/internal/search"
 	"github.com/zzet/gortex/internal/search/rerank"
 )
-
-// answerWithin runs fn and fails the test when it has not returned within d.
-func answerWithin(t *testing.T, d time.Duration, what string, fn func()) {
-	t.Helper()
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		fn()
-	}()
-	select {
-	case <-done:
-	case <-time.After(d):
-		t.Fatalf("%s waited for the running analysis pass", what)
-	}
-}
 
 // A symbol search reads the analysis snapshot (community ids and normalized
 // HITS values for the rerank, the concept vocabulary for query expansion).

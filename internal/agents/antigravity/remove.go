@@ -236,7 +236,7 @@ func removeKnowledgeItems(env agents.Env, opts agents.ApplyOpts) (int, []string)
 
 	for path, allowed := range map[string][]string{
 		metaPath:  {Metadata, v060Metadata},
-		instrPath: {Instructions, v060Instructions},
+		instrPath: {Instructions, v064Instructions, v060Instructions},
 	} {
 		n, f := removeOwnedOneOf(env.Stderr, path, allowed, opts)
 		removed += n
@@ -287,7 +287,7 @@ func isShippedKI(path string) bool {
 		return false
 	}
 	s := string(data)
-	return s == Metadata || s == v060Metadata || s == Instructions || s == v060Instructions
+	return s == Metadata || s == v060Metadata || s == Instructions || s == v064Instructions || s == v060Instructions
 }
 
 func removeAntigravityOwnedSkills(env agents.Env, opts agents.ApplyOpts) (int, []string) {

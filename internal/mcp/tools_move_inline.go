@@ -88,12 +88,13 @@ func (s *Server) handleMoveSymbol(ctx context.Context, req mcp.CallToolRequest) 
 			return mcp.NewToolResultError(mutationLockError("move", waitErr)), nil
 		}
 		if receipt != "" {
-			return symbolEditPendingResult(id, receipt), nil
+			return symbolEditPendingResult(s.graphRelID(ctx, id), receipt), nil
 		}
 	}
 	if node == nil {
 		return mcp.NewToolResultError("symbol not found: " + id), nil
 	}
+	id = node.ID
 	if !isGoSourcePath(node.FilePath) {
 		s.noteAcknowledgementParser(ctx, "unsupported_non_go_move")
 		return mcp.NewToolResultError(fmt.Sprintf("unsupported language: move_symbol only supports Go files (got %q)", node.FilePath)), nil
@@ -1155,6 +1156,7 @@ func (s *Server) handleInlineSymbol(ctx context.Context, req mcp.CallToolRequest
 	if node == nil {
 		return mcp.NewToolResultError("symbol not found: " + id), nil
 	}
+	id = node.ID
 	if !isGoSourcePath(node.FilePath) {
 		return mcp.NewToolResultError(fmt.Sprintf("unsupported language: inline_symbol only supports Go files (got %q)", node.FilePath)), nil
 	}

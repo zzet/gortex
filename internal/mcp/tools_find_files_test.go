@@ -1,7 +1,8 @@
+//go:build !gortex_mcp_sharded || gortex_mcp_shard1
+
 package mcp
 
 import (
-	"encoding/json"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -17,15 +18,6 @@ import (
 	"github.com/zzet/gortex/internal/indexer"
 	"github.com/zzet/gortex/internal/query"
 )
-
-type findFilesResult struct {
-	Files []struct {
-		Path     string `json:"path"`
-		Language string `json:"language"`
-		ID       string `json:"id"`
-	} `json:"files"`
-	Count int `json:"count"`
-}
 
 func setupFindFilesServer(t *testing.T) *Server {
 	t.Helper()
@@ -49,14 +41,6 @@ func setupFindFilesServer(t *testing.T) *Server {
 	return NewServer(eng, g, idx, nil, zap.NewNop(), nil)
 }
 
-func decodeFindFiles(t *testing.T, res *mcplib.CallToolResult) findFilesResult {
-	t.Helper()
-	require.False(t, res.IsError)
-	var out findFilesResult
-	require.NoError(t, json.Unmarshal([]byte(res.Content[0].(mcplib.TextContent).Text), &out))
-	return out
-}
-
 func TestFindFiles_ByName(t *testing.T) {
 	srv := setupFindFilesServer(t)
 
@@ -75,6 +59,23 @@ func TestFindFiles_ByName(t *testing.T) {
 	main := decodeFindFiles(t, callTool(t, srv, "find_files", map[string]any{"query": "main"}))
 	require.Equal(t, 1, main.Count)
 	require.Equal(t, "main.go", main.Files[0].Path)
+}
+
+func TestFindFilesPolicyMissDoesNotProbeDisk(t *testing.T) {
+	srv, root := setupTestServer(t)
+	srv.indexer.SetExcludePatterns([]string{"**/*_test.go"})
+	args := map[string]any{"query": "newfence_test.go"}
+	before := resultJSON(t, callTool(t, srv, "find_files", args))
+	require.Equal(t, true, before["query_path_excluded_by_policy"])
+	require.Contains(t, before["scope_note"], "existence was not checked")
+	require.NoError(t, os.WriteFile(filepath.Join(root, "newfence_test.go"), []byte("package main\n"), 0o644))
+	after := resultJSON(t, callTool(t, srv, "find_files", args))
+	require.Equal(t, before, after, "a policy hint must not reveal whether the excluded file exists")
+
+	absent := resultJSON(t, callTool(t, srv, "find_files", map[string]any{"query": "absent.go", "path": "missing"}))
+	require.Equal(t, "no_indexed_files", absent["coverage"])
+	require.NotContains(t, absent, "query_path_excluded_by_policy")
+	require.NotContains(t, absent, "source_evidence")
 }
 
 func TestFindFiles_Glob(t *testing.T) {

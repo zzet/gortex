@@ -2,6 +2,7 @@ package secretredact
 
 import (
 	"fmt"
+	"regexp"
 	"strings"
 	"testing"
 )
@@ -288,6 +289,208 @@ func TestURLPasswordsStrict(t *testing.T) {
 	if _, hits := URLPasswords("http://host:8080/x@y"); hits != 1 {
 		t.Error("config-file pattern must stay broad")
 	}
+}
+
+// TestValuePatternGuardsParity checks that every cheap literal guard is a
+// necessary condition for its regex: guarded and unguarded redaction must
+// produce identical output and hit counts on matches, benign text and mixed
+// case forms. The regex, keep predicate and replacement stay authoritative.
+func TestValuePatternGuardsParity(t *testing.T) {
+	samples := []string{
+		"",
+		"package main\nfunc helper() { println(\"ordinary source\") }\n",
+		"-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEA\n-----END RSA PRIVATE KEY-----\n",
+		"-----BEGIN PGP PRIVATE KEY BLOCK-----\nhQEMA\n-----END PGP PRIVATE KEY BLOCK-----\n",
+		"aws = AKIA2E0A8F3B244C9986 and docs AKIAIOSFODNN7EXAMPLE\n",
+		"token := \"ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789\"\ngho_ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789\n",
+		"pat = github_pat_11ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789ABCDEFGHIJKLMNOPQRSTUV\n",
+		"gitlab = glpat-abcdefghijklmnopqrstuvwx\n",
+		"openai = sk-AbCdEfGhIjKlMnOpQrStUvWxYz0123456789\nproject = sk-proj-abcdefghijklmnopqrstuvwxyz\n",
+		"css = .sk-cube-grid { }\n",
+		"stripe = sk_live_abcdefghijklmnopqrst\nrestricted = rk_live_abcdefghijklmnopqrst\n",
+		"slack = xoxb-1234567890-abcdefghij\nwebhook = https://hooks.slack.com/services/T12345678/B12345678/abcdef123456\n",
+		"npm = npm_ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghij\n",
+		"sendgrid = SG.abcdefghijklmnop.abcdefghijklmnop\n",
+		"Authorization: bEaReR abcdef0123456789\n",
+		"authorization: bAsIc dXNlcjpwYXNzd29yZA==\n",
+		"AUTHORIZATION: BASIC dXNlcjpwYXNzd29yZA==\n",
+		"Authorization: Baſic dXNlcjpwYXNzd29yZA==\n",
+		"aUtHoRiZaTiOn: bAsIc KelvinToken12345\n",
+		"Bearer KelvinToken12345\n",
+		"jwt = eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U\n",
+		"google = AIzaSyA-1234567890abcdefghijklmnopqrstu\n",
+		"plain bearer prose and the basic idea, no credentials\n",
+		"mixed: GHP_ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789 GH_PAT_lowercase\n",
+	}
+	unguard := func(patterns []valuePattern) []valuePattern {
+		out := make([]valuePattern, len(patterns))
+		for i, p := range patterns {
+			p.guard = nil
+			out[i] = p
+		}
+		return out
+	}
+	for name, patterns := range map[string][]valuePattern{
+		"source": sourceValuePatterns,
+		"config": configValuePatterns,
+	} {
+		plain := unguard(patterns)
+		for _, sample := range samples {
+			wantText, wantHits := applyValuePatterns(sample, plain)
+			gotText, gotHits := applyValuePatterns(sample, patterns)
+			if gotText != wantText || gotHits != wantHits {
+				t.Errorf("%s guard changed redaction for %q:\n got %d %q\nwant %d %q",
+					name, sample, gotHits, gotText, wantHits, wantText)
+			}
+			for i := range patterns {
+				singlePlain := []valuePattern{plain[i]}
+				singleGuarded := []valuePattern{patterns[i]}
+				wp, wh := applyValuePatterns(sample, singlePlain)
+				gp, gh := applyValuePatterns(sample, singleGuarded)
+				if gp != wp || gh != wh {
+					t.Errorf("%s pattern %d guard changed redaction for %q: got %d %q, want %d %q",
+						name, i, sample, gh, gp, wh, wp)
+				}
+			}
+		}
+	}
+	for _, sample := range []string{
+		"Authorization: Baſic dXNlcjpwYXNzd29yZA==\n",
+		"aUtHoRiZaTiOn: bAsIc KelvinToken12345\n",
+	} {
+		out, hits := applyValuePatterns(sample, configValuePatterns)
+		if hits != 1 || !strings.Contains(out, Placeholder) ||
+			strings.Contains(out, "dXNlcjpwYXNzd29yZA==") ||
+			strings.Contains(out, "KelvinToken12345") {
+			t.Errorf("guard/pattern failed to withhold credential in %q: %d %q", sample, hits, out)
+		}
+	}
+}
+
+func TestContainsFoldASCIIStringIsASCIIOnly(t *testing.T) {
+	if !containsFoldASCIIString("xxAuThOrIzAtIoNyy", "authorization") {
+		t.Fatal("mixed-case ASCII guard did not match")
+	}
+	if containsFoldASCIIString("Baſic", "basic") {
+		t.Fatal("ASCII guard must not fold U+017F")
+	}
+	if containsFoldASCIIString("Key", "key") {
+		t.Fatal("ASCII guard must not fold U+212A")
+	}
+	if containsFoldASCIIString(strings.Repeat("aA", 1<<16), "authorization") {
+		t.Fatal("adversarial repeated input unexpectedly matched")
+	}
+}
+
+func BenchmarkGuardContainsFoldAdversarial(b *testing.B) {
+	guard := guardContainsFold("authorization")
+	for _, n := range []int{1 << 10, 1 << 16, 1 << 20} {
+		b.Run(fmt.Sprintf("bytes=%d", n), func(b *testing.B) {
+			body := strings.Repeat("aA", n/2) + "x"
+			if guard(body) {
+				b.Fatal("unexpected guard match")
+			}
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				if guard(body) {
+					b.Fatal("unexpected guard match")
+				}
+			}
+		})
+	}
+}
+
+// TestURLPasswordGuardsParity keeps the :// and @ guards necessary for both
+// URL matchers, including bodies that contain one token but not the other.
+func TestURLPasswordGuardsParity(t *testing.T) {
+	samples := []string{
+		"plain prose with no URL",
+		"mailto:user@example.com",
+		"https://example.com/path",
+		"http://host:8080/x@y",
+		"see https://github.com/zzet/gortex",
+		"postgres://app:S3cr3tPw@db:5432/app",
+		"redis://:hunter2@cache:6379",
+		"https://bot:xy@git.example.com/r.git",
+		"postgres://u:p@ss@word@db/x",
+		"amqp://u:pw1234@münchen.example/x",
+		"http://host:8080/x@y and https://example.com:8443/docs",
+	}
+	unguarded := func(body string, re *regexp.Regexp) (string, int) {
+		hits := 0
+		out := re.ReplaceAllStringFunc(body, func(m string) string {
+			sub := re.FindStringSubmatch(m)
+			if len(sub) < 3 || sub[2] == Placeholder || LooksLikePlaceholder(sub[2]) {
+				return m
+			}
+			hits++
+			return sub[1] + Placeholder + m[len(sub[1])+len(sub[2]):]
+		})
+		return out, hits
+	}
+	for _, sample := range samples {
+		for name, tc := range map[string]struct {
+			re  *regexp.Regexp
+			got func(string) (string, int)
+		}{
+			"broad":  {urlCredentialPattern, URLPasswords},
+			"strict": {urlCredentialStrictPattern, URLPasswordsStrict},
+		} {
+			wantText, wantHits := unguarded(sample, tc.re)
+			gotText, gotHits := tc.got(sample)
+			if gotText != wantText || gotHits != wantHits {
+				t.Errorf("%s guard changed redaction for %q: got %d %q, want %d %q",
+					name, sample, gotHits, gotText, wantHits, wantText)
+			}
+		}
+	}
+
+	t.Run("url key userinfo guard", func(t *testing.T) {
+		long := strings.Repeat("A", 32)
+		other := strings.Repeat("B", 32)
+		cases := []struct {
+			name string
+			body string
+			hits int
+		}{
+			{"valid long key", "https://" + long + "@o1.ingest.sentry.io/1", 1},
+			{"missing @", "https://" + long + ".o1.ingest.sentry.io/1", 0},
+			{"missing ://", "https:" + long + "@o1.ingest.sentry.io/1", 0},
+			{"short userinfo", "https://short@host/x", 0},
+			{"placeholder userinfo", "https://your-api-key-here@host/x", 0},
+			{"multiple urls", "https://" + long + "@a.example/x https://" + other + "@b.example/y", 2},
+		}
+		unguardedKey := func(body string) (string, int) {
+			hits := 0
+			out := urlKeyUserPattern.ReplaceAllStringFunc(body, func(m string) string {
+				sub := urlKeyUserPattern.FindStringSubmatch(m)
+				if len(sub) < 3 || LooksLikePlaceholder(sub[2]) {
+					return m
+				}
+				hits++
+				return sub[1] + Placeholder + "@"
+			})
+			return out, hits
+		}
+		for _, tc := range cases {
+			wantText, wantHits := unguardedKey(tc.body)
+			gotText, gotHits := redactURLKeys(tc.body)
+			if gotText != wantText || gotHits != wantHits {
+				t.Errorf("%s: guard changed redaction for %q: got %d %q, want %d %q",
+					tc.name, tc.body, gotHits, gotText, wantHits, wantText)
+			}
+			if gotHits != tc.hits {
+				t.Errorf("%s: hits = %d, want %d for %q", tc.name, gotHits, tc.hits, tc.body)
+			}
+			if tc.hits > 0 {
+				red, hits := Secrets(tc.body)
+				if hits != tc.hits || !strings.Contains(red, Placeholder) || strings.Contains(red, long) || strings.Contains(red, other) {
+					t.Errorf("%s: Secrets = %d %q, want %d redacted and withheld", tc.name, hits, red, tc.hits)
+				}
+			}
+		}
+	})
 }
 
 // TestConfigLeafKeepsStructureUnderCredentialKeys: an object or a list of
@@ -614,5 +817,211 @@ func TestRedactAssignmentsLeavesNoSecretVisible(t *testing.T) {
 				t.Errorf("%s: %s visible in %q", tc.name, secret, out)
 			}
 		}
+	}
+}
+
+// TestConfigLeafPreservesLineCountAcrossMultilineRedactions verifies that
+// multi-line redactions keep exact newline counts so windowed line offsets and
+// total_lines never drift from the file on disk.
+func TestConfigLeafPreservesLineCountAcrossMultilineRedactions(t *testing.T) {
+	cases := []struct {
+		name    string
+		path    string
+		in      string
+		secrets []string
+	}{
+		{
+			name:    "toml_triple_quoted_multiline_secret",
+			path:    "config.toml",
+			in:      "app = \"demo\"\napi_secret = \"\"\"\nline-one-secret-9911\nline-two-secret-9922\n\"\"\"\nport = 8080\n",
+			secrets: []string{"line-one-secret-9911", "line-two-secret-9922"},
+		},
+		{
+			name:    "putty_multiline_private_block",
+			path:    "id.ppk",
+			in:      "PuTTY-User-Key-File-2: ssh-rsa\nPrivate-Lines: 3\nAAAAPuttyLine1AAAA\nAAAAPuttyLine2AAAA\nAAAAPuttyLine3AAAA\nPrivate-MAC: deadbeef\n",
+			secrets: []string{"AAAAPuttyLine1AAAA", "AAAAPuttyLine2AAAA", "AAAAPuttyLine3AAAA"},
+		},
+		{
+			name:    "bare_multiline_der_key_file",
+			path:    "tls/server.key",
+			in:      "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC1\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC2\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC3\n",
+			secrets: []string{"AoIBAQC1", "AoIBAQC2", "AoIBAQC3"},
+		},
+		{
+			name:    "pem_private_key_block",
+			path:    "pkg/creds.go",
+			in:      "package creds\nconst k = `\n-----BEGIN RSA PRIVATE KEY-----\nMIIEpAIBAAKCAQEA_LINE_1\nMIIEpAIBAAKCAQEA_LINE_2\n-----END RSA PRIVATE KEY-----\n`\nconst ok = true\n",
+			secrets: []string{"MIIEpAIBAAKCAQEA_LINE_1", "MIIEpAIBAAKCAQEA_LINE_2"},
+		},
+		{
+			name:    "k8s_secret_yaml",
+			path:    "deploy/secret.yaml",
+			in:      "apiVersion: v1\nkind: Secret\nmetadata:\n  name: app\ndata:\n  db_password: c3VwZXJzZWNyZXRkYnBhc3N3b3Jk\nstringData:\n  api_token: plain-secret-token-7788\n",
+			secrets: []string{"c3VwZXJzZWNyZXRkYnBhc3N3b3Jk", "plain-secret-token-7788"},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			out, hits := ConfigLeaf(tc.path, tc.in)
+			if hits == 0 {
+				t.Fatalf("expected redaction hits for %s", tc.name)
+			}
+			if gotNL, wantNL := strings.Count(out, "\n"), strings.Count(tc.in, "\n"); gotNL != wantNL {
+				t.Errorf("newline count drifted: got %d want %d\nout=%q", gotNL, wantNL, out)
+			}
+			for _, secret := range tc.secrets {
+				if strings.Contains(out, secret) {
+					t.Errorf("secret %q leaked in %q", secret, out)
+				}
+			}
+			if !strings.Contains(out, Placeholder) {
+				t.Errorf("expected placeholder %q in %q", Placeholder, out)
+			}
+		})
+	}
+}
+
+func TestNeedsWholeFileRedaction(t *testing.T) {
+	cases := []struct {
+		name       string
+		path       string
+		configLeaf bool
+		body       string
+		want       bool
+	}{
+		{
+			name:       "plain_go_source_single_line_token",
+			path:       "pkg/auth.go",
+			configLeaf: false,
+			body:       "package auth\nconst tok = \"ghp_0123456789abcdef0123456789abcdef0123\"\nconst dsn = \"postgres://u:pass@host/db\"\n",
+			want:       false,
+		},
+		{
+			name:       "plain_go_source_with_pem_block",
+			path:       "pkg/creds.go",
+			configLeaf: false,
+			body:       "package creds\nconst k = `\n-----BEGIN RSA PRIVATE KEY-----\nMIIE\n-----END RSA PRIVATE KEY-----\n`\n",
+			want:       true,
+		},
+		{
+			name:       "plain_text_with_pgp_block",
+			path:       "notes.txt",
+			configLeaf: false,
+			body:       "header\n-----BEGIN PGP PRIVATE KEY BLOCK-----\nbody\n-----END PGP PRIVATE KEY BLOCK-----\n",
+			want:       true,
+		},
+		{
+			name:       "dotenv_single_line_only",
+			path:       ".env",
+			configLeaf: true,
+			body:       "APP_ENV=prod\nDB_PASSWORD=SuperSecretValue123\nAPI_KEY=plain_value\n",
+			want:       false,
+		},
+		{
+			name:       "benign_json_no_credential_blocks",
+			path:       "package-lock.json",
+			configLeaf: true,
+			body:       "{\n  \"name\": \"app\",\n  \"max_tokens\": 4096,\n  \"dependencies\": {\n    \"foo\": {\n      \"version\": \"1.0.0\"\n    }\n  }\n}\n",
+			want:       false,
+		},
+		{
+			name:       "k8s_configmap_not_secret",
+			path:       "deploy/cm.yaml",
+			configLeaf: true,
+			body:       "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: app\ndata:\n  host: db.internal\n",
+			want:       false,
+		},
+		{
+			name:       "k8s_secret_manifest",
+			path:       "deploy/secret.yaml",
+			configLeaf: true,
+			body:       "apiVersion: v1\nkind: Secret\nmetadata:\n  name: app\ndata:\n  opaque: c2VjcmV0\n",
+			want:       true,
+		},
+		{
+			name:       "yaml_block_scalar_credential",
+			path:       "config/app.yaml",
+			configLeaf: true,
+			body:       "service:\n  db_password: |\n    line1-secret\n    line2-secret\n",
+			want:       true,
+		},
+		{
+			name:       "json_nested_credentials_object",
+			path:       "config/settings.json",
+			configLeaf: true,
+			body:       "{\n  \"credentials\": {\n    \"user\": \"admin\",\n    \"val\": \"hunter2\"\n  }\n}\n",
+			want:       true,
+		},
+		{
+			name:       "yaml_credential_list",
+			path:       "config/keys.yaml",
+			configLeaf: true,
+			body:       "api_keys:\n  - first-key-value\n  - second-key-value\n",
+			want:       true,
+		},
+		{
+			name:       "toml_triple_quoted_value",
+			path:       "config/app.toml",
+			configLeaf: true,
+			body:       "api_secret = \"\"\"\nline1\nline2\n\"\"\"\n",
+			want:       true,
+		},
+		{
+			name:       "putty_key_marker",
+			path:       "config/ssh.conf",
+			configLeaf: true,
+			body:       "PuTTY-User-Key-File-2: ssh-rsa\nPrivate-Lines: 1\nAAAA\nPrivate-MAC: deadbeef\n",
+			want:       true,
+		},
+		{
+			name:       "key_material_path_bare_der",
+			path:       "tls/server.key",
+			configLeaf: true,
+			body:       "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC1\n",
+			want:       true,
+		},
+		{
+			name:       "netrc_path",
+			path:       ".netrc",
+			configLeaf: true,
+			body:       "machine api.example.com\nlogin bot\npassword\nSuperSecretToken99\n",
+			want:       true,
+		},
+		{
+			name:       "tfstate_path",
+			path:       "infra/terraform.tfstate",
+			configLeaf: true,
+			body:       "{\"resources\": []}\n",
+			want:       true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := NeedsWholeFileRedaction(tc.path, []byte(tc.body), tc.configLeaf)
+			if got != tc.want {
+				t.Fatalf("NeedsWholeFileRedaction(%q, configLeaf=%v) = %v, want %v", tc.path, tc.configLeaf, got, tc.want)
+			}
+		})
+	}
+
+	largeGo := []byte(strings.Repeat("func f(x int) int { return x + 1 }\n", 30000))
+	if allocs := testing.AllocsPerRun(20, func() {
+		if NeedsWholeFileRedaction("pkg/large.go", largeGo, false) {
+			t.Fatal("unexpected true on plain Go source")
+		}
+	}); allocs != 0 {
+		t.Fatalf("plain Go source scan allocated %v times, want 0", allocs)
+	}
+
+	largeJSON := []byte("{\n" + strings.Repeat("  \"item\": {\n    \"version\": \"1.0.0\"\n  },\n", 10000) + "  \"done\": true\n}\n")
+	if allocs := testing.AllocsPerRun(20, func() {
+		if NeedsWholeFileRedaction("package-lock.json", largeJSON, true) {
+			t.Fatal("unexpected true on benign JSON")
+		}
+	}); allocs != 0 {
+		t.Fatalf("benign JSON scan allocated %v times, want 0", allocs)
 	}
 }

@@ -62,12 +62,11 @@ func emitJavaReferenceForms(root *sitter.Node, src []byte, filePath, fileID stri
 		}
 		return fileID
 	}
-	emit := func(rawType string, line int, useKind string, kind graph.EdgeKind, origin string) {
+	emitFrom := func(ownerID, rawType string, line int, useKind string, kind graph.EdgeKind, origin string) {
 		t := canonicalizeJavaTypeRef(rawType)
 		if t == "" || isJavaPrimitive(t) || !isJavaTypeName(t) {
 			return
 		}
-		ownerID := owner(line)
 		key := ownerID + "|" + t + "|" + strconv.Itoa(line) + "|" + useKind
 		if seen[key] {
 			return
@@ -82,6 +81,10 @@ func emitJavaReferenceForms(root *sitter.Node, src []byte, filePath, fileID stri
 			Origin:   origin,
 			Meta:     map[string]any{"ref_context": useKind},
 		})
+	}
+
+	emit := func(rawType string, line int, useKind string, kind graph.EdgeKind, origin string) {
+		emitFrom(owner(line), rawType, line, useKind, kind, origin)
 	}
 
 	walkNodes(root, func(n *sitter.Node) {
@@ -209,23 +212,22 @@ func emitJavaReferenceForms(root *sitter.Node, src []byte, filePath, fileID stri
 				emit(nameNode.Content(src), line, "static_access", graph.EdgeReferences, graph.OriginASTResolved)
 			}
 
-		case "superclass":
-			// `extends Foo` — the named superclass.
-			emitJavaTypeChildRefs(n, src, line, "inherit", graph.EdgeReferences, graph.OriginASTResolved, emit)
-
-		case "super_interfaces":
-			// `implements Bar, Baz` — every interface in the type_list.
-			for i, _nc := 0, int(n.NamedChildCount()); i < _nc; i++ {
-				c := n.NamedChild(i)
-				if c == nil {
-					continue
-				}
-				if c.Type() == "type_list" {
-					emitJavaTypeChildRefs(c, src, line, "inherit", graph.EdgeReferences, graph.OriginASTResolved, emit)
-				} else {
-					emitJavaTypeChildRefs(n, src, line, "inherit", graph.EdgeReferences, graph.OriginASTResolved, emit)
+		case "superclass", "super_interfaces":
+			// An extends/implements clause belongs to the class, even
+			// when its first method starts on the same line.
+			declID := fileID
+			if decl := n.Parent(); decl != nil && decl.Type() == "class_declaration" {
+				if name := decl.ChildByFieldName("name"); name != nil {
+					declID = filePath + "::" + name.Content(src)
 				}
 			}
+			if list := findChildByType(n, "type_list"); list != nil {
+				n = list
+			}
+			emitJavaTypeChildRefs(n, src, line, "inherit", graph.EdgeReferences, graph.OriginASTResolved,
+				func(rawType string, line int, useKind string, kind graph.EdgeKind, origin string) {
+					emitFrom(declID, rawType, line, useKind, kind, origin)
+				})
 		}
 	})
 }

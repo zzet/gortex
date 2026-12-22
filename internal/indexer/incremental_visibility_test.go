@@ -1,3 +1,5 @@
+//go:build !gortex_indexer_sharded || gortex_indexer_shard2
+
 package indexer
 
 import (
@@ -8,13 +10,8 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"go.uber.org/zap"
 
-	"github.com/zzet/gortex/internal/config"
 	"github.com/zzet/gortex/internal/graph"
-	"github.com/zzet/gortex/internal/parser"
-	"github.com/zzet/gortex/internal/parser/languages"
-	"github.com/zzet/gortex/internal/search"
 )
 
 // R4 (PR #432 review): the incremental reuse key is source-side shape
@@ -23,11 +20,6 @@ import (
 // extension bind is correct, so reuse (and the prior-unresolved skip)
 // must be dropped when the file's visibility stamps changed, and a
 // global-using edit must re-resolve the files it is visible to.
-
-const csVisCrate = `namespace W {
-    public class Crate {}
-}
-`
 
 const csVisExtA = `using W;
 namespace LibA {
@@ -44,19 +36,6 @@ namespace LibB {
     }
 }
 `
-
-func newCSVisIndexer(t *testing.T, dir string) (graph.Store, *Indexer) {
-	t.Helper()
-	g := graph.New()
-	reg := parser.NewRegistry()
-	reg.Register(languages.NewCSharpExtractor())
-	idx := New(g, reg, config.IndexConfig{Workers: 1}, zap.NewNop())
-	idx.search = search.NewNull()
-	idx.SetRootPath(dir)
-	_, err := idx.IndexCtx(testCtx(), dir)
-	require.NoError(t, err)
-	return g, idx
-}
 
 // fooCallEdgeTarget returns the To of the EdgeCalls edge for the
 // `c.Foo()` member call leaving fromID, resolved or stubbed.

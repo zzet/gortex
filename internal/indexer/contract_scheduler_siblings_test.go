@@ -1,3 +1,5 @@
+//go:build !gortex_indexer_sharded || gortex_indexer_shard2
+
 package indexer
 
 import (
@@ -209,12 +211,6 @@ func splitProbe(t *testing.T) (*schedulerProbe, *atomic.Int64, func(ContractActo
 		return p.c.Schedule(t.Context(), ContractScheduleRequest{Actor: actor, Key: graph.ContractAttachmentKey{RepoPrefix: repo}, Inputs: schedulerInputs([]string{repo}, key), Epoch: p.c.InputEpoch(), Siblings: siblings})
 	}
 	return p, &offset, schedule
-}
-
-func (p *schedulerProbe) unitOf(actor ContractActor) contractAdmissionUnit {
-	p.c.mu.Lock()
-	defer p.c.mu.Unlock()
-	return p.c.actors[actor].unit()
 }
 
 // A targeted request that shares an actor with an unscoped one, alone or

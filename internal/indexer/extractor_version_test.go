@@ -1,32 +1,13 @@
+//go:build !gortex_indexer_sharded || gortex_indexer_shard1
+
 package indexer
 
 import (
 	"encoding/json"
 	"reflect"
+	"strconv"
 	"testing"
 )
-
-// snapshotJSON renders the shape a real previous release persisted — the FULL
-// per-language snapshot extractorVersionsSnapshot() writes — with the given
-// overrides applied and the named languages removed. A stored row is never
-// partial in production (persistRepoIndexState marshals the whole map and
-// persistExtractorVersion only adds to it), so a test that feeds a two-key map
-// is testing a shape the field never produces.
-func snapshotJSON(t *testing.T, overrides map[string]int, drop ...string) string {
-	t.Helper()
-	m := extractorVersionsSnapshot()
-	for _, lang := range drop {
-		delete(m, lang)
-	}
-	for lang, v := range overrides {
-		m[lang] = v
-	}
-	b, err := json.Marshal(m)
-	if err != nil {
-		t.Fatalf("marshal snapshot: %v", err)
-	}
-	return string(b)
-}
 
 // TestStaleLangsDetection proves both extractor-version precision and the
 // global post-extraction policy epoch: new or behind language versions restage
@@ -334,13 +315,19 @@ func TestStaleLangsDetection(t *testing.T) {
 		}
 		for path, want := range map[string]string{
 			"model.js":     policySalt + "|javascript@8",
-			"model.ts":     policySalt + "|typescript@14",
-			"App.vue":      policySalt + "|vue@3",
-			"model.py":     policySalt + "|python@6",
-			"Model.java":   policySalt + "|java@2",
+			"model.ts":     policySalt + "|typescript@15",
+			"model.tsx":    policySalt + "|typescript@15",
+			"model.mts":    policySalt + "|typescript@15",
+			"model.cts":    policySalt + "|typescript@15",
+			"App.vue":      policySalt + "|vue@4",
+			"App.svelte":   policySalt + "|svelte@3",
+			"App.astro":    policySalt + "|astro@3",
+			"model.py":     policySalt + "|python@7",
+			"model.pyi":    policySalt + "|python@7",
+			"Model.java":   policySalt + "|java@3",
 			"Client.kt":    policySalt + "|kotlin@3",
 			"app.dart":     policySalt + "|dart@3",
-			"Client.swift": policySalt + "|swift@3",
+			"Client.swift": policySalt + "|swift@4",
 			"Client.scala": policySalt + "|scala@3",
 			"index.htm":    policySalt + "|html@2",
 		} {
@@ -348,12 +335,15 @@ func TestStaleLangsDetection(t *testing.T) {
 				t.Errorf("extractor salt for %s = %q, want %q", path, got, want)
 			}
 		}
-		if got, want := merkleSaltFor("model.go"), policySalt+"|go@12"; got != want {
+		if got := ExtractorVersionStaleLangs(snapshotJSON(t, map[string]int{"go": 13})); !reflect.DeepEqual(got, []string{"go"}) {
+			t.Errorf("stored doubled method receivers must restage only Go: %v", got)
+		}
+		if got, want := merkleSaltFor("model.go"), policySalt+"|go@"+strconv.Itoa(extractorVersions["go"]); got != want {
 			t.Errorf("Go extractor salt = %q, want %q", got, want)
 		}
 
 		for _, path := range []string{"src/Handler.cs", "Views/Page.razor", "Views/Page.cshtml"} {
-			want := policySalt + "|csharp@27"
+			want := policySalt + "|csharp@28"
 			if got := merkleSaltFor(path); got != want {
 				t.Errorf("C# extractor salt for %s = %q, want %q", path, got, want)
 			}
@@ -361,7 +351,7 @@ func TestStaleLangsDetection(t *testing.T) {
 		if got, want := merkleSaltFor("src/Handler.php"), policySalt+"|php@5"; got != want {
 			t.Errorf("PHP extractor salt = %q, want %q", got, want)
 		}
-		if got, want := merkleSaltFor("src/lib.rs"), policySalt+"|rust@13"; got != want {
+		if got, want := merkleSaltFor("src/lib.rs"), policySalt+"|rust@"+strconv.Itoa(extractorVersions["rust"]); got != want {
 			t.Errorf("Rust extractor salt = %q, want %q", got, want)
 		}
 		if got, want := merkleSaltFor("Module1.vb"), policySalt+"|vbnet@2"; got != want {

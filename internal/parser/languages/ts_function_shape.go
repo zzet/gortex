@@ -414,6 +414,7 @@ func tsParamsList(decl *sitter.Node) *sitter.Node {
 // present) EdgeTypedAs.
 func emitTSParamNodes(ownerID string, params *sitter.Node, src []byte, filePath string, declLine int, result *parser.ExtractionResult) {
 	pos := 0
+	generics := enclosingTypeParams(params, src)
 	for i, _nc := 0, int(params.NamedChildCount()); i < _nc; i++ {
 		decl := params.NamedChild(i)
 		if decl == nil {
@@ -436,13 +437,22 @@ func emitTSParamNodes(ownerID string, params *sitter.Node, src []byte, filePath 
 			continue
 		}
 		typeName := tsParamTypeRaw(decl, src)
+		refs := tsTypeRefs(typeName)
 		paramID := tsParamNodeID(ownerID, name, pos)
 		meta := map[string]any{"position": pos}
 		if isVariadic {
 			meta["variadic"] = true
 		}
+		if t == "optional_parameter" {
+			meta["optional"] = true
+		}
 		if typeName != "" {
 			meta["type"] = typeName
+			if generics[typeName] {
+				meta[graph.MetaParamTypeRefs] = map[string]any{typeName: false}
+			} else if len(refs) > 0 && typeName != refs[0] {
+				tsParamTypeRefs(decl.ChildByFieldName("type"), src, generics, meta)
+			}
 		}
 		startLine := int(decl.StartPoint().Row) + 1
 		if startLine == 0 {
@@ -466,7 +476,7 @@ func emitTSParamNodes(ownerID string, params *sitter.Node, src []byte, filePath 
 			Line:     startLine,
 			Origin:   graph.OriginASTResolved,
 		})
-		for _, ref := range tsTypeRefs(typeName) {
+		for _, ref := range refs {
 			result.Edges = append(result.Edges, &graph.Edge{
 				From:     paramID,
 				To:       "unresolved::" + ref,

@@ -1,3 +1,5 @@
+//go:build !gortex_mcp_sharded || gortex_mcp_shard1
+
 package mcp
 
 import (
@@ -9,13 +11,6 @@ import (
 	mcplib "github.com/mark3labs/mcp-go/mcp"
 	"github.com/stretchr/testify/require"
 )
-
-type projectedStormWatcher struct {
-	mutationTestWatcher
-	path string
-}
-
-func (w projectedStormWatcher) StormActiveForFile(path string) bool { return path == w.path }
 
 func TestReadDuringStormLabelsPending(t *testing.T) {
 	selectedProjectionRegistry(t)

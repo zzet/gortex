@@ -138,12 +138,17 @@ func newCustom(name, id string, cp llm.CustomProvider) (llm.Provider, error) {
 		tag = id
 	}
 	return &openaicompat.Client{
-		ProviderID:      id,
-		Tag:             tag,
-		Model:           cp.Model,
-		URL:             base + "/chat/completions",
-		Headers:         headers,
-		HTTPClient:      &http.Client{Timeout: 120 * time.Second},
+		ProviderID: id,
+		Tag:        tag,
+		Model:      cp.Model,
+		URL:        base + "/chat/completions",
+		Headers:    headers,
+		HTTPClient: &http.Client{
+			Timeout: 120 * time.Second,
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+		},
 		SchemaMode:      mode,
 		MaxTokensField:  cp.MaxTokensField,
 		Temperature:     cp.Temperature,

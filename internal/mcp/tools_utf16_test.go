@@ -1,3 +1,5 @@
+//go:build !gortex_mcp_sharded || gortex_mcp_shard2
+
 package mcp
 
 import (
@@ -6,7 +8,6 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
-	"unicode/utf16"
 
 	mcplib "github.com/mark3labs/mcp-go/mcp"
 	"github.com/stretchr/testify/require"
@@ -45,19 +46,6 @@ func utf16ServerWith(t *testing.T) (*Server, string) {
 	_, err := idx.Index(dir)
 	require.NoError(t, err)
 	return NewServer(query.NewEngine(g), g, idx, nil, zap.NewNop(), nil), dir
-}
-
-// utf16LEWithBOM encodes s as UTF-16LE with the byte-order mark a Windows
-// tooling writer puts on the file.
-func utf16LEWithBOM(t *testing.T, s string) []byte {
-	t.Helper()
-	units := utf16.Encode([]rune(s))
-	out := make([]byte, 0, 2+len(units)*2)
-	out = append(out, 0xFF, 0xFE)
-	for _, u := range units {
-		out = append(out, byte(u), byte(u>>8))
-	}
-	return out
 }
 
 // utf16SymbolNamed looks up a node by name among the file's symbols.

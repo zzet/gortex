@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"sort"
 	"strconv"
 	"strings"
@@ -132,12 +133,12 @@ func (c *prCache) putList(repo string, number int, pr forge.PR) {
 // get_pr_impact, triage_prs. All three are deferred (they land in the
 // lazy catalog unless GORTEX_LAZY_TOOLS is off), read-only, and forge-
 // self-serving: each fetches PR data via the daemon's own forge client
-// (GH_TOKEN + the indexed repo identity), with an optional caller-
+// (daemon credentials + the indexed repo identity), with an optional caller-
 // supplied-data path to skip the network. None of them edits.
 func (s *Server) registerPRTools() {
 	s.addTool(
 		mcp.NewTool("list_prs",
-			mcp.WithDescription("List a repository's pull requests with a one-shot review-state classification. Each PR is reduced to a state label (DRAFT / BASE_MISMATCH / CHANGES_REQUESTED / APPROVED / STALE / READY), a normalized CI rollup (NONE / FAILURE / PENDING / SUCCESS), and its merge blockers. The daemon self-serves the data via its own forge client (needs GH_TOKEN / GITHUB_TOKEN in the daemon environment); pass `prs` to classify an already-fetched set with no network call. Use to triage a review queue before opening any PR."),
+			mcp.WithDescription("List a repository's pull requests with a one-shot review-state classification. Each PR is reduced to a state label (DRAFT / BASE_MISMATCH / CHANGES_REQUESTED / APPROVED / STALE / READY), a normalized CI rollup (NONE / FAILURE / PENDING / SUCCESS), and its merge blockers. The daemon uses GH_TOKEN, GITHUB_TOKEN or opt-in gh auth; pass `prs` to classify an already-fetched set with no network call. Use to triage a review queue before opening any PR."),
 			mcp.WithString("repo", mcp.Description("Repository prefix to resolve the working tree (multi-repo mode).")),
 			mcp.WithString("state", mcp.Description("PR state filter passed to the forge: open (default), closed, or all.")),
 			mcp.WithNumber("limit", mcp.Description("Cap the number of PRs fetched / returned (default 30).")),
@@ -149,7 +150,7 @@ func (s *Server) registerPRTools() {
 	)
 	s.addTool(
 		mcp.NewTool("get_pr_impact",
-			mcp.WithDescription("Graph-joined blast radius and risk score for a pull request. Maps the PR's changed files to the symbols they define (whole-file granularity), scores PR-level risk across five axes (blast-radius flow, caller fan-in, coverage gap, security keywords, community span), and groups the affected surface by community and by caller/test file. The daemon self-serves the changed-file set via its forge client (needs GH_TOKEN / GITHUB_TOKEN); pass `files` to skip the fetch. Set `receipt:true` to additionally emit a small privacy-safe review receipt. Use to gauge how carefully a PR must be reviewed before reading the diff."),
+			mcp.WithDescription("Graph-joined blast radius and risk score for a pull request. Maps the PR's changed files to the symbols they define (whole-file granularity), scores PR-level risk across five axes (blast-radius flow, caller fan-in, coverage gap, security keywords, community span), and groups the affected surface by community and by caller/test file. The daemon uses GH_TOKEN, GITHUB_TOKEN or opt-in gh auth; pass `files` to skip the fetch. Set `receipt:true` to additionally emit a small privacy-safe review receipt. Use to gauge how carefully a PR must be reviewed before reading the diff."),
 			mcp.WithNumber("number", mcp.Required(), mcp.Description("GitHub PR number.")),
 			mcp.WithString("repo", mcp.Description("Repository prefix to resolve the working tree (multi-repo mode).")),
 			mcp.WithString("files", mcp.Description("JSON array of already-fetched changed file paths to score instead of calling the forge. Skips the network entirely.")),
@@ -162,7 +163,7 @@ func (s *Server) registerPRTools() {
 	)
 	s.addTool(
 		mcp.NewTool("triage_prs",
-			mcp.WithDescription("Rank a repository's open pull requests by graph-derived review priority. Computes get_pr_impact per PR and orders them by composite risk score (highest first, deterministic). The daemon self-serves the PR list and per-PR files via its forge client (needs GH_TOKEN / GITHUB_TOKEN); pass `prs` and/or `files` to supply already-fetched data and skip the fan-out. Use to decide which PR to review first."),
+			mcp.WithDescription("Rank a repository's open pull requests by graph-derived review priority. Computes get_pr_impact per PR and orders them by composite risk score (highest first, deterministic). The daemon uses GH_TOKEN, GITHUB_TOKEN or opt-in gh auth; pass `prs` and `files` to skip GitHub fetches. Use to decide which PR to review first."),
 			mcp.WithString("repo", mcp.Description("Repository prefix to resolve the working tree (multi-repo mode).")),
 			mcp.WithNumber("limit", mcp.Description("Cap the number of open PRs triaged / returned (default 20).")),
 			mcp.WithString("prs", mcp.Description("JSON array of already-fetched forge.PR objects to triage instead of listing via the forge.")),
@@ -176,13 +177,14 @@ func (s *Server) registerPRTools() {
 	)
 }
 
+const daemonForgeAuthHint = "set GH_TOKEN (or GITHUB_TOKEN) in the daemon environment, or run gh auth login and restart the daemon with GORTEX_USE_GH_AUTH=1; if already enabled, check daemon stderr for gh path or host refusals"
+
 // forgeUnavailablePayload is the typed degradation returned when no token
-// is resolvable and the caller supplied no data. It names GH_TOKEN so the
-// operator knows exactly what the daemon environment is missing.
+// is resolvable and the caller supplied no data.
 func forgeUnavailablePayload() map[string]any {
 	return map[string]any{
 		"error": "forge unavailable",
-		"hint":  "set GH_TOKEN (or GITHUB_TOKEN) in the daemon environment",
+		"hint":  daemonForgeAuthHint,
 	}
 }
 
@@ -248,11 +250,12 @@ func (s *Server) handleListPRs(ctx context.Context, req mcp.CallToolRequest) (*m
 	}
 
 	if !supplied {
-		if !forge.Available(ctx) {
+		forgeCtx := forge.WithAuthCache(ctx)
+		if !forge.Available(forgeCtx) {
 			return s.respondJSONOrTOON(ctx, req, forgeUnavailablePayload())
 		}
 		repoRoot, _ := s.diffRepoScope(ctx, repo)
-		fetched, ferr := forgeList(ctx, repoRoot, forge.ListOpts{State: state, Limit: limit, WithDecision: true, WithCI: true})
+		fetched, ferr := forgeList(forgeCtx, repoRoot, forge.ListOpts{State: state, Limit: limit, WithDecision: true, WithCI: true})
 		if ferr != nil {
 			if errors.Is(ferr, forge.ErrRateLimited) {
 				return s.respondJSONOrTOON(ctx, req, rateLimitedPayload(ferr))
@@ -330,7 +333,7 @@ func (s *Server) handleGetPRImpact(ctx context.Context, req mcp.CallToolRequest)
 	}
 
 	if !supplied {
-		fetched, degraded, ferr := s.fetchPRFiles(ctx, repo, number)
+		fetched, degraded, ferr := s.fetchPRFiles(forge.WithAuthCache(ctx), repo, number)
 		if degraded != nil {
 			return s.respondJSONOrTOON(ctx, req, degraded)
 		}
@@ -351,6 +354,26 @@ func (s *Server) handleGetPRImpact(ctx context.Context, req mcp.CallToolRequest)
 	return s.respondJSONOrTOON(ctx, req, payload)
 }
 
+// scorePRFiles joins once and keeps the raw nodes for inventory. All other
+// consumers use the structural projections returned by the scorer.
+func (s *Server) scorePRFiles(ctx context.Context, repoPrefix string, files []string, communities *analysis.CommunityResult, blast bool) ([]string, []*graph.Node, analysis.PRRiskResult) {
+	changedFiles, nodes := s.changedSymbolsForFiles(ctx, repoPrefix, files)
+	changes := make([]analysis.ChangedSymbol, 0, len(nodes))
+	for _, n := range nodes {
+		changes = append(changes, analysis.ChangedSymbol{
+			ID: n.ID, Name: n.Name, Kind: string(n.Kind), FilePath: n.FilePath,
+		})
+	}
+	result := analysis.ScorePRRiskContext(ctx, s.readerFor(ctx), analysis.PRRiskInput{
+		ChangedSymbols: changes,
+		ChangedFiles:   changedFiles,
+		Communities:    communities,
+		Processes:      s.getProcesses(),
+		IncludeBlast:   blast,
+	})
+	return changedFiles, nodes, result
+}
+
 // prImpactForNumber builds the get_pr_impact payload for one PR from its
 // changed file set: file→symbol join, PR-risk score, and community / blast
 // grouping. receipt adds a privacy-safe review receipt projected from the
@@ -358,50 +381,24 @@ func (s *Server) handleGetPRImpact(ctx context.Context, req mcp.CallToolRequest)
 // repoPrefix anchors the file→symbol join in multi-repo mode (see
 // prJoinPrefix).
 func (s *Server) prImpactForNumber(ctx context.Context, number int, repoPrefix string, files []string, receipt, scrub bool) map[string]any {
-	changedFiles, changedSymbolNodes := s.changedSymbolsForFiles(ctx, repoPrefix, files)
-	symbolIDs := make([]string, 0, len(changedSymbolNodes))
-	for _, n := range changedSymbolNodes {
-		symbolIDs = append(symbolIDs, n.ID)
-	}
+	changedFiles, changedSymbolNodes, result := s.scorePRFiles(ctx, repoPrefix, files, s.getCommunities(), true)
+	sort.Strings(changedFiles)
 
-	communities := s.getCommunities()
-	var nodeToComm map[string]string
-	if communities != nil {
-		nodeToComm = communities.NodeToComm
-	}
-
-	result := analysis.ScorePRRisk(s.readerFor(ctx), analysis.PRRiskInput{
-		SymbolIDs:    symbolIDs,
-		ChangedFiles: changedFiles,
-		NodeToComm:   nodeToComm,
-		Communities:  communities,
-		Processes:    s.getProcesses(),
-	})
-
-	priorities := make([]map[string]any, 0, len(result.Factors))
-	for _, f := range result.Factors {
-		priorities = append(priorities, map[string]any{
-			"axis":   f.Axis,
-			"score":  f.Score,
-			"reason": f.Reason,
-		})
-	}
-
-	// Community grouping: the distinct communities the changed symbols span.
-	commSet := map[string]bool{}
-	for _, id := range symbolIDs {
-		if cid, ok := nodeToComm[id]; ok && cid != "" {
-			commSet[cid] = true
+	var blast map[string]any
+	if b := result.Blast; b != nil {
+		var testers map[string]*graph.Node
+		if len(b.TestIDs) > 0 {
+			var err error
+			testers, err = graph.GetNodesByIDsContext(ctx, s.readerFor(ctx), b.TestIDs)
+			if err != nil {
+				result.Incomplete = true
+			}
+		}
+		blast = formatBlastRadius(b.CallersByFile, maps.Values(testers))
+		if result.Incomplete {
+			blast["warning"] = "incomplete impact assessment; observed callers and tests may be partial"
 		}
 	}
-	commList := make([]string, 0, len(commSet))
-	for c := range commSet {
-		commList = append(commList, c)
-	}
-	sort.Strings(commList)
-
-	changedFilesOut := append([]string(nil), changedFiles...)
-	sort.Strings(changedFilesOut)
 
 	changedSymbolsOut := make([]map[string]any, 0, len(changedSymbolNodes))
 	for _, n := range changedSymbolNodes {
@@ -417,12 +414,13 @@ func (s *Server) prImpactForNumber(ctx context.Context, number int, repoPrefix s
 		"number":            number,
 		"risk":              string(result.Risk),
 		"score":             result.Score,
-		"review_priorities": priorities,
-		"changed_files":     changedFilesOut,
+		"review_priorities": prRiskPriorities(result),
+		"changed_files":     changedFiles,
 		"changed_symbols":   changedSymbolsOut,
-		"communities":       commList,
-		"blast":             s.buildBlastRadius(ctx, changedSymbolNodes),
+		"communities":       result.CommunityIDs,
+		"blast":             blast,
 	}
+	applyPRRiskStatus(payload, &result)
 
 	if receipt {
 		rec := analysis.BuildReviewReceipt(result, "", false, scrub)
@@ -500,12 +498,13 @@ func (s *Server) handleTriagePRs(ctx context.Context, req mcp.CallToolRequest) (
 		return mcp.NewToolResultError(err.Error()), nil
 	}
 
+	forgeCtx := forge.WithAuthCache(ctx)
 	if !prsSupplied {
-		if !forge.Available(ctx) && len(filesByNumber) == 0 {
+		if len(filesByNumber) == 0 && !forge.Available(forgeCtx) {
 			return s.respondJSONOrTOON(ctx, req, forgeUnavailablePayload())
 		}
 		repoRoot, _ := s.diffRepoScope(ctx, repo)
-		fetched, ferr := forgeList(ctx, repoRoot, forge.ListOpts{State: "open", Limit: limit, WithCI: true})
+		fetched, ferr := forgeList(forgeCtx, repoRoot, forge.ListOpts{State: "open", Limit: limit, WithCI: true})
 		if ferr != nil {
 			if errors.Is(ferr, forge.ErrRateLimited) {
 				return s.respondJSONOrTOON(ctx, req, rateLimitedPayload(ferr))
@@ -526,23 +525,26 @@ func (s *Server) handleTriagePRs(ctx context.Context, req mcp.CallToolRequest) (
 	}
 
 	joinPrefix := s.prJoinPrefix(ctx, repo)
+	communities := s.getCommunities()
 	ranked := make([]map[string]any, 0, len(prs))
 	for _, pr := range prs {
-		files, degraded, ferr := s.resolvePRFiles(ctx, repo, pr, filesByNumber)
+		files, degraded, ferr := s.resolvePRFiles(forgeCtx, repo, pr, filesByNumber)
 		if degraded != nil {
 			return s.respondJSONOrTOON(ctx, req, degraded)
 		}
 		if ferr != nil {
 			return mcp.NewToolResultError(ferr.Error()), nil
 		}
-		impact := s.prImpactForNumber(ctx, pr.Number, joinPrefix, files, false, false)
-		ranked = append(ranked, map[string]any{
+		_, _, impact := s.scorePRFiles(ctx, joinPrefix, files, communities, false)
+		row := map[string]any{
 			"number": pr.Number,
 			"title":  pr.Title,
 			"author": pr.Author,
-			"risk":   impact["risk"],
-			"score":  impact["score"],
-		})
+			"risk":   string(impact.Risk),
+			"score":  impact.Score,
+		}
+		applyPRRiskStatus(row, &impact)
+		ranked = append(ranked, row)
 	}
 
 	// Deterministic: score descending, PR number ascending on a tie. This
@@ -684,6 +686,12 @@ func buildTriagePrompt(ranked []map[string]any) string {
 		score, _ := r["score"].(float64)
 		fmt.Fprintf(&b, "PR %d | risk=%s score=%.1f | %s",
 			n, strings.TrimSpace(risk), score, strings.TrimSpace(title))
+		if r["incomplete"] == true {
+			b.WriteString(" | incomplete impact")
+		}
+		if r["unverified_parameter_type"] == true {
+			fmt.Fprintf(&b, " | unverified_parameter_type: %v inferred (not scored; callers not followed)", r["inferred_count"])
+		}
 		if a := strings.TrimSpace(author); a != "" {
 			b.WriteString(" | by " + a)
 		}

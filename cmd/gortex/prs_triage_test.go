@@ -11,7 +11,6 @@ import (
 // triage_prs payload and asserts the rows show up highest-risk first.
 func TestPRsTriage_Table(t *testing.T) {
 	resetPRsSeams(t)
-	forgeAvailable = func(context.Context) bool { return true }
 	prsTriage = true
 
 	var gotTool string
@@ -60,7 +59,6 @@ func TestPRsTriage_Table(t *testing.T) {
 // the per-PR rationale is rendered when the queue is LLM-reranked.
 func TestPRsTriage_UseLLM(t *testing.T) {
 	resetPRsSeams(t)
-	forgeAvailable = func(context.Context) bool { return true }
 	prsTriage = true
 	prsUseLLM = true
 
@@ -94,7 +92,6 @@ func TestPRsTriage_UseLLM(t *testing.T) {
 // triage_prs payload unchanged.
 func TestPRsTriage_JSON(t *testing.T) {
 	resetPRsSeams(t)
-	forgeAvailable = func(context.Context) bool { return true }
 	prsTriage = true
 	prsFormat = "json"
 
@@ -130,7 +127,6 @@ func TestPRsTriage_JSON(t *testing.T) {
 // canned conflicts_prs payload.
 func TestPRsConflicts_Table(t *testing.T) {
 	resetPRsSeams(t)
-	forgeAvailable = func(context.Context) bool { return true }
 	prsConflicts = true
 
 	var gotTool string
@@ -167,7 +163,6 @@ func TestPRsConflicts_Table(t *testing.T) {
 // conflicts_prs payload unchanged.
 func TestPRsConflicts_JSON(t *testing.T) {
 	resetPRsSeams(t)
-	forgeAvailable = func(context.Context) bool { return true }
 	prsConflicts = true
 	prsFormat = "json"
 
@@ -198,10 +193,10 @@ func TestPRsConflicts_JSON(t *testing.T) {
 }
 
 // TestPRsTriageConflicts_BothRunBothSections asserts that giving both flags
-// runs triage first, then conflicts, in a single invocation.
+// runs triage first, then conflicts, even if only the daemon has credentials.
 func TestPRsTriageConflicts_BothRunBothSections(t *testing.T) {
 	resetPRsSeams(t)
-	forgeAvailable = func(context.Context) bool { return true }
+	forgeAvailable = func(context.Context) bool { return false }
 	prsTriage = true
 	prsConflicts = true
 
@@ -233,35 +228,11 @@ func TestPRsTriageConflicts_BothRunBothSections(t *testing.T) {
 	}
 }
 
-// TestPRsTriage_NoTokenHint asserts the unavailable-forge path prints an
-// actionable GH_TOKEN hint, exits 0, and never calls the daemon.
-func TestPRsTriage_NoTokenHint(t *testing.T) {
+// With neither side authenticated, both dashboards surface the daemon's hint.
+func TestPRsTriageConflicts_Degradation(t *testing.T) {
 	resetPRsSeams(t)
 	forgeAvailable = func(context.Context) bool { return false }
-	prsTriage = true
-	called := false
-	prsDaemonTool = func(_ string, _ string, _ map[string]any) (json.RawMessage, error) {
-		called = true
-		return json.RawMessage(`{}`), nil
-	}
-
-	out, err := runPRsCmd(t)
-	if err != nil {
-		t.Fatalf("no-token triage path must NOT return an error, got %v", err)
-	}
-	if called {
-		t.Error("daemon tool must not be called when no token is available")
-	}
-	if !strings.Contains(out, "GH_TOKEN") {
-		t.Errorf("no-token hint must name GH_TOKEN, got: %q", out)
-	}
-}
-
-// TestPRsTriage_Degradation asserts a forge-degradation envelope from the
-// daemon tool is rendered as a hint line, not a crash.
-func TestPRsTriage_Degradation(t *testing.T) {
-	resetPRsSeams(t)
-	forgeAvailable = func(context.Context) bool { return true }
+	prsConflicts = true
 	prsTriage = true
 	prsDaemonTool = func(_ string, _ string, _ map[string]any) (json.RawMessage, error) {
 		return json.RawMessage(`{"error":"forge unavailable","hint":"set GH_TOKEN (or GITHUB_TOKEN) in the daemon environment"}`), nil
@@ -271,7 +242,7 @@ func TestPRsTriage_Degradation(t *testing.T) {
 	if err != nil {
 		t.Fatalf("triage degradation: %v", err)
 	}
-	if !strings.Contains(out, "forge unavailable") || !strings.Contains(out, "GH_TOKEN") {
-		t.Errorf("triage degradation must surface the error+hint, got: %q", out)
+	if strings.Count(out, "forge unavailable") != 2 || strings.Count(out, "GH_TOKEN") != 2 {
+		t.Errorf("both dashboards must surface the error+hint, got: %q", out)
 	}
 }

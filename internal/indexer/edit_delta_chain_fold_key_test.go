@@ -1,10 +1,10 @@
+//go:build !gortex_indexer_sharded || gortex_indexer_shard2
+
 package indexer
 
 import (
 	"context"
 	"testing"
-
-	"github.com/zzet/gortex/internal/graph"
 )
 
 // A fold and its landing leave the per-stack key where it was. The key is the
@@ -129,17 +129,4 @@ func TestChainOverlayKeyHoldsAcrossAFoldAndItsLanding(t *testing.T) {
 	if flipped.StackCacheKey != key {
 		t.Fatalf("the edit over the flipped fold moved the key:\n%q\n%q", flipped.StackCacheKey, key)
 	}
-}
-
-// chainOverlayCacheHits sums a stack cache's hits over every per-stack read.
-func chainOverlayCacheHits(c *graph.BaseProjectionCache) int {
-	total := 0
-	for _, stats := range []func() (int, int){
-		c.StackFileNodeStats, c.StackNodeStats, c.StackFileStats, c.StackNameStats, c.StackPlacementStats,
-		c.StackInIdentityStats, c.StackStats, c.StackRecordedEdgeStats, c.StackLayerAdjacencyStats, c.StackRefFactStats,
-	} {
-		hits, _ := stats()
-		total += hits
-	}
-	return total
 }

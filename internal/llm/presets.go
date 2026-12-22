@@ -107,6 +107,17 @@ var gatewayPresets = map[string]CustomProvider{
 		SchemaMode:    "json_schema",
 		PromptProfile: "frontier",
 	},
+	// Hopscotch (https://docs.hopscotchlabs.ai/integrations/overview) is an
+	// OpenAI-compatible LLM router; model ids are pinned "provider/model"
+	// (a bare id is rejected; list: GET /v1/models, needs the key).
+	// Prompt mode keeps open tool arguments out of Claude's response schema.
+	"hopscotch": {
+		BaseURL:       "https://api.hopscotchlabs.ai/v1",
+		Model:         "anthropic/claude-haiku-5-5",
+		APIKeyEnv:     "HOPSCOTCH_API_KEY",
+		SchemaMode:    "prompt",
+		PromptProfile: "frontier",
+	},
 	// Impact Relay (https://impact-relay.com/docs) is an OpenAI-compatible
 	// gateway; model ids are bare (list: GET /v1/models). The default
 	// model is zero-priced and reasons by default, which can spend the
@@ -175,7 +186,7 @@ var gatewayPresets = map[string]CustomProvider{
 	// passed to the model as is, so the schema goes in the prompt.
 	"notholy": {
 		BaseURL:         "https://api.notholy.com/v1",
-		Model:           "notholy-vector",
+		Model:           "notholy-vector-1214",
 		APIKeyEnv:       "NOTHOLY_API_KEY",
 		SchemaMode:      "prompt",
 		PromptProfile:   "frontier",
@@ -210,6 +221,19 @@ var gatewayPresets = map[string]CustomProvider{
 		APIKeyEnv:     "RUNCRATE_API_KEY",
 		SchemaMode:    "json_schema",
 		PromptProfile: "frontier",
+	},
+	// Scrokroad (https://scrokroad.com/docs/quickstart) serves open-weight
+	// models, including uncensored variants, over the OpenAI Chat
+	// Completions API; model ids are bare (list: GET /v1/models, needs a key).
+	// The default model reasons unless told otherwise and accepts "none",
+	// which leaves the 192-token expand budget for the JSON.
+	"scrokroad": {
+		BaseURL:         "https://api.scrokroad.com/v1",
+		Model:           "deepseek-v4.1-flash-uncensored",
+		APIKeyEnv:       "SCROKROAD_API_KEY",
+		SchemaMode:      "prompt",
+		PromptProfile:   "frontier",
+		ReasoningEffort: "none",
 	},
 	// Standard Compute (https://docs.standardcompute.com) is an
 	// OpenAI-compatible gateway; model ids carry a vendor prefix (list:
@@ -253,6 +277,16 @@ var gatewayPresets = map[string]CustomProvider{
 		Model:         "claude-sonnet-4-6:value-lite",
 		APIKeyEnv:     "WORLDROUTER_API_KEY",
 		SchemaMode:    "json_object",
+		PromptProfile: "frontier",
+	},
+	// Xindu exposes a different model set for each key group. Use the
+	// documented Chat example and prompt-based JSON so changing groups
+	// does not assume support for a particular response_format.
+	"xindu": {
+		BaseURL:       "https://xindu.xyz/v1",
+		Model:         "gpt-6.1-sol",
+		APIKeyEnv:     "XINDU_API_KEY",
+		SchemaMode:    "prompt",
 		PromptProfile: "frontier",
 	},
 }

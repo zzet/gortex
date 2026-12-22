@@ -1,3 +1,5 @@
+//go:build !gortex_mcp_sharded || gortex_mcp_shard2
+
 package mcp
 
 // Phase budgets and the structured envelope of detect_changes (#1066 Part B,
@@ -18,6 +20,8 @@ import (
 
 	mcpgo "github.com/mark3labs/mcp-go/mcp"
 	"github.com/stretchr/testify/require"
+	"go.uber.org/zap"
+	"go.uber.org/zap/zaptest/observer"
 
 	"github.com/zzet/gortex/internal/analysis"
 	"github.com/zzet/gortex/internal/graph"
@@ -486,6 +490,39 @@ func TestDetectGitFailureStaysToolError(t *testing.T) {
 	}
 }
 
+func TestDetectLogSamplesCompletedRender(t *testing.T) {
+	budget := newDetectBudget(context.Background())
+	public := budget.timingsMS()
+	publicSerialize := public[detectPhaseSerialize]
+	beforeLog := budget.timings[detectPhaseSerialize]
+	result := map[string]any{"timings_ms": public}
+
+	// Model work completed between the public response sample and the
+	// post-render log sample without waiting on the wall clock.
+	minimum := publicSerialize + 100
+	budget.lastEnd = time.Now().Add(-time.Duration(minimum) * time.Millisecond)
+	disabled, discarded := observer.New(zap.InfoLevel)
+	server := &Server{logger: zap.New(disabled)}
+	server.logDetect("repo", "compare", result, budget)
+	require.Empty(t, discarded.All())
+	require.Equal(t, beforeLog, budget.timings[detectPhaseSerialize])
+
+	debug, logs := observer.New(zap.DebugLevel)
+	server.logger = zap.New(debug)
+	server.logDetect("repo", "compare", result, budget)
+	entries := logs.FilterMessage("detect_changes answered").All()
+	require.Len(t, entries, 1)
+	logged, ok := entries[0].ContextMap()["timings_ms"].(map[string]int64)
+	require.True(t, ok)
+	require.GreaterOrEqual(t, logged[detectPhaseSerialize], minimum)
+	require.Equal(t, publicSerialize, public[detectPhaseSerialize])
+	for _, phase := range detectPhases {
+		if phase != detectPhaseSerialize {
+			require.Equal(t, public[phase], logged[phase])
+		}
+	}
+}
+
 // Envelope keys per arm. Each arm carries the keys it carried before plus the
 // keys #1066 and #1069 add, and nothing else.
 var (
@@ -495,7 +532,7 @@ var (
 		"scope", "repo", "repo_root", "barrier_wait_ms", "by_depth_counts",
 		"by_depth_returned", "by_depth_truncated", "by_depth_offset",
 	}
-	detectEnvelopeFullAdded     = []string{"complete", "truncated", "lower_bound", "reach_mode", "enrichment", "counts", "timings_ms"}
+	detectEnvelopeFullAdded     = []string{"complete", "truncated", "lower_bound", "inferred_count", "reach_mode", "enrichment", "counts", "timings_ms"}
 	detectEnvelopeOptionalAdded = []string{"boundaries", "lowering_truncated", "unjoined_files"}
 	detectEnvelopeZeroLegacy    = []string{"changed_symbols", "changed_files", "file_changes", "risk", "summary", "note", "scope", "repo", "repo_root", "barrier_wait_ms"}
 	detectEnvelopeZeroAdded     = []string{"complete", "counts", "timings_ms"}
@@ -538,6 +575,18 @@ func TestDetectEnvelopeGoldenShapes(t *testing.T) {
 		require.Equal(t, float64(3), payload["counts"].(map[string]any)["seed_symbols"])
 		require.Equal(t, float64(3), payload["counts"].(map[string]any)["files"])
 		require.Equal(t, !payload["lower_bound"].(bool), payload["complete"])
+	})
+	t.Run("impact-before-reach", func(t *testing.T) {
+		f := newBudgetDetectFixture(t)
+		stubDetectImpact(t, func(context.Context, graph.Reader, []string, *analysis.CommunityResult, *analysis.ProcessResult) *analysis.ImpactResult {
+			return &analysis.ImpactResult{Risk: analysis.RiskLow, Truncated: true, LowerBound: true}
+		})
+		payload := lifecycleResultPayload(t, callChangeTool(t, f.server.handleDetectChanges, "detect_changes",
+			budgetDetectRequest(nil).Params.Arguments.(map[string]any)))
+		require.NotContains(t, payload, "reach_mode")
+		require.Equal(t, true, payload["truncated"])
+		require.Equal(t, true, payload["lower_bound"])
+		require.Equal(t, false, payload["complete"])
 	})
 	t.Run("zero-symbol", func(t *testing.T) {
 		s, root := newRelationFixture(t)

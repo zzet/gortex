@@ -172,7 +172,7 @@ func (idx *rustScopeIndex) rustArcHasCompetitor(g graph.Store, caller *graph.Nod
 			}
 			continue
 		}
-		if owner == wrapper || rustUseBindingName(owner) == "Arc" || rustTypeParamPresent(method.Meta["type_params"], owner) {
+		if owner == wrapper || rustUseBindingName(owner) == "Arc" || method.HasTypeParam(owner) {
 			return true
 		}
 		if rustArcImportAlias(idx.typeAliases, method, owner) {

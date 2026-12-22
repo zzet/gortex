@@ -1132,6 +1132,10 @@ func readCheckoutObservationMarker(path string) (checkoutObservationMarker, erro
 		return checkoutObservationMarker{}, err
 	}
 	defer file.Close()
+	return readOpenObservationMarker(file)
+}
+
+func readOpenObservationMarker(file *os.File) (checkoutObservationMarker, error) {
 	info, err := file.Stat() // Eager physical identity on Windows as well.
 	if err != nil {
 		return checkoutObservationMarker{}, err

@@ -182,12 +182,7 @@ func (s *Server) detectCompute(ctx context.Context, budget *detectBudget, in det
 		return nil, err
 	}
 	comp := &detectComputation{diff: joined, unjoined: unjoined}
-	symbolIDs := make([]string, 0, len(joined.ChangedSymbols))
-	for _, cs := range joined.ChangedSymbols {
-		if !cs.Untracked {
-			symbolIDs = append(symbolIDs, cs.ID)
-		}
-	}
+	symbolIDs := detectImpactSeeds(joined)
 	if len(symbolIDs) == 0 {
 		return comp, nil
 	}

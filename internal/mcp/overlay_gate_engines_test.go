@@ -1,3 +1,5 @@
+//go:build !gortex_mcp_sharded || gortex_mcp_shard2
+
 package mcp
 
 import (
@@ -8,12 +10,9 @@ import (
 	mcplib "github.com/mark3labs/mcp-go/mcp"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"go.uber.org/zap"
 
 	"github.com/zzet/gortex/internal/config"
 	"github.com/zzet/gortex/internal/graph"
-	"github.com/zzet/gortex/internal/query"
-	"github.com/zzet/gortex/internal/search"
 )
 
 // The change-gate engines (verify_change, check_guards, change_contract's
@@ -21,16 +20,6 @@ import (
 // take a graph.Reader now, and every handler hands them s.readerFor(ctx).
 // These tests drive the real handlers with an installed overlay so a revert
 // to the base store fails on the answer, not only on the type.
-
-// gateServer wires a fully constructed server over a base graph — the gate
-// handlers walk callers through the query engine, so the engine has to be
-// real.
-func gateServer(t *testing.T, g *graph.Graph) *Server {
-	t.Helper()
-	eng := query.NewEngine(g)
-	eng.SetSearch(search.NewNull())
-	return NewServer(eng, g, nil, nil, zap.NewNop(), nil)
-}
 
 // ─── verify_change (analysis.VerifyChanges) ─────────────────────────────────
 
@@ -104,30 +93,6 @@ func TestVerifyChangeReflectsOverlay(t *testing.T) {
 }
 
 // ─── check_guards (analysis.EvaluateGuards / EvaluateArchitecture) ──────────
-
-const (
-	cgAPIFile = "internal/api/h.go"
-	cgAPIID   = cgAPIFile + "::Handle"
-	cgDBID    = "internal/db/q.go::Query"
-)
-
-// guardsOverlayFixture indexes an api → db call the buffer has since
-// removed: the file is re-parsed with the symbol still present but the call
-// gone.
-func guardsOverlayFixture(t *testing.T) (*Server, *graph.OverlayLayer) {
-	t.Helper()
-	g := graph.New()
-	g.AddNode(&graph.Node{ID: cgAPIID, Name: "Handle", Kind: graph.KindFunction, FilePath: cgAPIFile, Language: "go"})
-	g.AddNode(&graph.Node{ID: cgDBID, Name: "Query", Kind: graph.KindFunction, FilePath: "internal/db/q.go", Language: "go"})
-	g.AddEdge(&graph.Edge{From: cgAPIID, To: cgDBID, Kind: graph.EdgeCalls, FilePath: cgAPIFile, Line: 7})
-
-	layer := graph.NewOverlayLayer()
-	layer.MarkFile(cgAPIFile, false)
-	layer.AddNode(cgAPIFile, &graph.Node{
-		ID: cgAPIID, Name: "Handle", Kind: graph.KindFunction, FilePath: cgAPIFile, Language: "go",
-	})
-	return gateServer(t, g), layer
-}
 
 func checkGuardsViolationKinds(t *testing.T, s *Server, ctx context.Context) []string {
 	t.Helper()

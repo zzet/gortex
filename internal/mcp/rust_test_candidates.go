@@ -93,7 +93,7 @@ func contractRustInference(p *prediction) rustTestInference {
 		}
 	}
 	if len(r.helpers) != 0 {
-		for _, entry := range p.impact.ByDepth[1] {
+		for _, entry := range p.impact.ScoredAtDepth(1) {
 			if entry.Kind == string(graph.KindMethod) && entry.Name == "run" {
 				r.addRun(entry.ID, entry.RepoPrefix)
 			}

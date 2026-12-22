@@ -1,3 +1,5 @@
+//go:build !gortex_indexer_sharded || gortex_indexer_shard1
+
 package indexer
 
 import (
@@ -48,15 +50,6 @@ func newSymlinkFixture(t *testing.T) symlinkFixture {
 		t.Fatal(err)
 	}
 	return symlinkFixture{repo: repo, ordinary: ordinary, escaping: escaping, internal: internal}
-}
-
-func newSymlinkTestIndexer(t *testing.T, root string) *Indexer {
-	t.Helper()
-	reg := parser.NewRegistry()
-	reg.Register(languages.NewGoExtractor())
-	idx := New(graph.New(), reg, config.Default().Index, zap.NewNop())
-	idx.storeRootPath(root)
-	return idx
 }
 
 // TestShouldExcludeRefusesSymlinkOutOfRepo covers the cold-index admission

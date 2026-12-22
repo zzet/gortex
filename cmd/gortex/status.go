@@ -132,6 +132,7 @@ func runStatusViaDaemon(cmd *cobra.Command) error {
 	renderMissingRepoWarning(w, st.TrackedRepos)
 	renderEmptyIndexWarning(w, st.TrackedRepos)
 	renderIndexFailureWarning(w, st.TrackedRepos)
+	renderWatcherFallbackWarning(w, st.TrackedRepos)
 	return nil
 }
 
@@ -151,6 +152,8 @@ func repoStatusSuffix(r daemon.TrackedRepoStatus) string {
 		suffix = fmt.Sprintf("DEGRADED — %d failed files (%d unreadable)", r.FailedFiles, r.UnreadableFiles)
 	case repoIndexIsEmpty(r):
 		suffix = "EMPTY — indexed 0 files; no parsable source, or an ignore rule excluded all of it"
+	case r.WatcherFallback:
+		suffix = fmt.Sprintf("(%d files, %d nodes, %d edges) [poller fallback]", r.Files, r.Nodes, r.Edges)
 	}
 	return suffix
 }
