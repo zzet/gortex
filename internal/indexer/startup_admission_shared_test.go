@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"go.uber.org/zap"
@@ -30,25 +31,56 @@ type startupFamily struct {
 }
 
 type startupAdmissionFixture struct {
-	t       testing.TB
-	store   *store_sqlite.Store
-	catalog *store_sqlite.Catalog
-	leases  *graphview.LeaseManager
-	a, b    startupFamily
+	t        testing.TB
+	path     string
+	store    *store_sqlite.Store
+	catalog  *store_sqlite.Catalog
+	leases   *graphview.LeaseManager
+	a, b     startupFamily
+	reopened bool
 }
 
 func newStartupAdmissionFixture(t testing.TB) *startupAdmissionFixture {
 	t.Helper()
 	builderIsolateGit(t)
-	store := builderOpenStoreAt(t, filepath.Join(t.TempDir(), "base.sqlite"))
-	t.Cleanup(func() { _ = store.Close() })
+	path := filepath.Join(t.TempDir(), "base.sqlite")
+	store := builderOpenStoreAt(t, path)
 	leases := graphview.NewLeaseManager()
 	f := &startupAdmissionFixture{
-		t: t, store: store, catalog: store.Catalog(), leases: leases,
+		t: t, path: path, store: store, catalog: store.Catalog(), leases: leases,
 		a: buildStartupFamily(t, store, leases, "a", builderRepoPrefix),
 		b: buildStartupFamily(t, store, leases, "b", "repo-b"),
 	}
+	t.Cleanup(func() {
+		if !f.reopened {
+			_ = store.Close()
+		}
+	})
 	return f
+}
+
+// bubble runs body under testing/synctest over a store opened inside the
+// bubble. The setup store is closed first and the same file is reopened.
+//
+// A store opened outside the bubble mixes its real-clock pool and background
+// goroutines with bubbled callers. A bubble goroutine waiting for a pooled
+// connection that an outside goroutine holds is blocked on a bubbled channel,
+// so synctest reports a deadlock; closing that pool from the outer cleanup
+// then closes a bubbled channel, which is fatal for the whole test binary.
+func (f *startupAdmissionFixture) bubble(t *testing.T, body func(t *testing.T)) {
+	t.Helper()
+	if err := f.store.Close(); err != nil {
+		t.Fatalf("close the setup store: %v", err)
+	}
+	f.reopened = true
+	synctest.Test(t, func(t *testing.T) {
+		store := builderOpenStoreAt(t, f.path)
+		// Registered before body's cleanups, so it runs after them (LIFO):
+		// coordinators close before the store they write to.
+		t.Cleanup(func() { _ = store.Close() })
+		f.store, f.catalog = store, store.Catalog()
+		body(t)
+	})
 }
 
 // buildStartupFamily builds one real family: a primary committed at tree A, a
