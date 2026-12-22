@@ -402,18 +402,21 @@ func ancestorRelDirs(rootRel, curRel string) []string {
 	if curRel == "" || curRel == rootRel {
 		return nil
 	}
-	prefix := rootRel + "/"
+	// "." is a repoRoot that is itself untracked; its descendants carry no prefix.
+	prefix, acc := rootRel+"/", rootRel
+	if rootRel == "." {
+		prefix, acc = "", ""
+	}
 	if !strings.HasPrefix(curRel, prefix) {
 		return nil
 	}
 	parts := strings.Split(strings.TrimPrefix(curRel, prefix), "/")
 	out := make([]string, 0, len(parts))
-	acc := rootRel
 	for _, part := range parts {
 		if part == "" {
 			continue
 		}
-		acc = acc + "/" + part
+		acc = path.Join(acc, part)
 		out = append(out, acc)
 	}
 	return out
@@ -698,7 +701,7 @@ func MapGitWorktreeChangesContext(ctx context.Context, g graph.Reader, repoRoot,
 				continue
 			}
 			cleanDir := cleanDiffPath(trimmed)
-			if cleanDir == "" || cleanDir == "." || cleanDir == ".." || strings.HasPrefix(cleanDir, "../") || strings.HasPrefix(cleanDir, "/") || seenDirs[cleanDir] {
+			if cleanDir == "" || cleanDir == ".." || strings.HasPrefix(cleanDir, "../") || strings.HasPrefix(cleanDir, "/") || seenDirs[cleanDir] {
 				continue
 			}
 			seenDirs[cleanDir] = true
