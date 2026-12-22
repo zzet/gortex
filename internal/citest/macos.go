@@ -21,8 +21,13 @@ import (
 const macOSLabel = "ci:macos"
 
 // MacOSSelection records whether a plan runs the macOS test partitions and
-// why. Pull requests leave them out unless a change can behave differently on
-// macOS; every other event runs them. The macOS build job is not affected.
+// why. macOS runners are the scarcest, so a pull request leaves them out
+// unless it asks for them with the ci:macos or ci:full label or
+// CI_FULL_TESTS, or changes a file that only a macOS job can check. Pushes to
+// main, nightly and manual runs keep them. Matched lists the changed paths
+// that can behave differently on macOS; unless a match is Required, it is
+// advice for adding the label and does not select macOS on its own. The macOS
+// build job follows the same decision.
 type MacOSSelection struct {
 	Selected bool         `json:"selected"`
 	Reason   string       `json:"reason"`
@@ -31,10 +36,15 @@ type MacOSSelection struct {
 }
 
 // MacOSMatch is one changed path and the rule that made it macOS-sensitive.
+// Required means a mistake in the change can compile on Linux and Windows and
+// still break the macOS build, so the plan must run macOS.
 type MacOSMatch struct {
-	Path string `json:"path"`
-	Rule string `json:"rule"`
+	Path     string `json:"path"`
+	Rule     string `json:"rule"`
+	Required bool   `json:"required,omitempty"`
 }
+
+const macOSBuildRule = "file whose macOS build no other system checks"
 
 var (
 	darwinFileSuffix = regexp.MustCompile(`_darwin(_[a-z0-9]+)?(_test)?\.go$`)
@@ -173,8 +183,12 @@ func buildConstraint(data []byte) constraint.Expr {
 // buildsOnDarwin reports whether go/build compiles the file on the macOS
 // runner (darwin, arm64, cgo), file name and header constraints included.
 func buildsOnDarwin(name string, data []byte) (bool, error) {
+	return buildsOn("darwin", "arm64", name, data)
+}
+
+func buildsOn(goos, goarch, name string, data []byte) (bool, error) {
 	ctx := build.Default
-	ctx.GOOS, ctx.GOARCH, ctx.CgoEnabled, ctx.BuildTags = "darwin", "arm64", true, nil
+	ctx.GOOS, ctx.GOARCH, ctx.CgoEnabled, ctx.BuildTags = goos, goarch, true, nil
 	ctx.OpenFile = func(string) (io.ReadCloser, error) { return io.NopCloser(bytes.NewReader(data)), nil }
 	return ctx.MatchFile("/", path.Base(name))
 }
@@ -239,8 +253,63 @@ func (p *Planner) macOSMatches(ctx context.Context, base string, changes []Chang
 				matches = append(matches, MacOSMatch{Path: change.Paths[len(change.Paths)-1], Rule: rule})
 			}
 		}
+		if p.needsMacOSBuild(ctx, base, change) {
+			if len(matches) == before {
+				matches = append(matches, MacOSMatch{Path: change.Paths[len(change.Paths)-1], Rule: macOSBuildRule})
+			}
+			for i := before; i < len(matches); i++ {
+				matches[i].Required = true
+			}
+		}
 	}
 	return matches, nil
+}
+
+// needsMacOSBuild reports whether only a macOS job can catch a build mistake
+// in the change. That holds when either side of the file is built on macOS
+// alone, or everywhere except macOS, and when the change adds an existing file
+// to the macOS build or removes it. A file that cannot be read counts too.
+func (p *Planner) needsMacOSBuild(ctx context.Context, base string, change Change) bool {
+	oldName, newName := change.Paths[0], change.Paths[len(change.Paths)-1]
+	var sides []bool
+	for _, side := range []struct {
+		name string
+		old  bool
+		skip bool
+	}{{oldName, true, change.Status == "A"}, {newName, false, change.Status == "D"}} {
+		if side.skip {
+			continue
+		}
+		if !inGoBuild(side.name) {
+			sides = append(sides, false)
+			continue
+		}
+		data, err := p.changedContent(ctx, base, side.name, side.old)
+		if err != nil {
+			return true
+		}
+		darwin, err := buildsOnDarwin(side.name, data)
+		if err != nil {
+			return true
+		}
+		linux, linuxErr := buildsOn("linux", "amd64", side.name, data)
+		windows, windowsErr := buildsOn("windows", "amd64", side.name, data)
+		if linuxErr != nil || windowsErr != nil || darwin != linux && darwin != windows {
+			return true
+		}
+		sides = append(sides, darwin)
+	}
+	return len(sides) == 2 && sides[0] != sides[1]
+}
+
+// inGoBuild reports whether the go command can compile the path at all.
+func inGoBuild(name string) bool {
+	if ext := path.Ext(name); ext != ".go" && !slices.Contains(nativeSource, ext) {
+		return false
+	}
+	return !slices.ContainsFunc(strings.Split(name, "/"), func(part string) bool {
+		return part == "testdata" || strings.HasPrefix(part, "_") || strings.HasPrefix(part, ".")
+	})
 }
 
 // removesFromDarwin names the rule when a modified or renamed Go file
@@ -291,52 +360,61 @@ func (p *Planner) changedContent(ctx context.Context, base, name string, oldSide
 }
 
 // planMacOS decides whether the plan runs the macOS test partitions. Only a
-// pull request whose changed paths are known can leave them out.
+// pull request leaves them out, and only when it does not ask for them and
+// Linux and Windows can check the build of every changed file.
 func (p *Planner) planMacOS(ctx context.Context, event Event, base string, changes []Change, changesKnown bool) MacOSSelection {
 	switch {
 	case event.Name != "pull_request":
 		return MacOSSelection{Selected: true, Reason: "full macOS matrix for " + event.Name}
 	case event.Full || slices.Contains(event.Labels, "ci:full"):
 		return MacOSSelection{Selected: true, Reason: "explicit full-suite override"}
-	case event.Author == "dependabot[bot]":
-		return MacOSSelection{Selected: true, Reason: "Dependabot dependency update"}
 	}
 	s := MacOSSelection{}
+	if changesKnown {
+		// An error here means the context ended, and Plan reports that.
+		if matches, err := p.macOSMatches(ctx, base, changes); err == nil {
+			s.Matched = matches
+		}
+	}
+	required := requiredMacOSPaths(s.Matched)
+	var reasons []string
 	if slices.Contains(event.Labels, macOSLabel) {
 		s.Selected, s.Label = true, macOSLabel
-	}
-	if !changesKnown {
-		s.Selected = true
-		s.Reason = "changed paths are unknown"
-		if s.Label != "" {
-			s.Reason = "pull request has the " + macOSLabel + " label; " + s.Reason
-		}
-		return s
-	}
-	matches, err := p.macOSMatches(ctx, base, changes)
-	if err != nil {
-		return MacOSSelection{Selected: true, Label: s.Label, Reason: "macOS path check failed: " + err.Error()}
-	}
-	s.Matched = matches
-	var reasons []string
-	if s.Label != "" {
 		reasons = append(reasons, "pull request has the "+macOSLabel+" label")
-	}
-	if len(matches) > 0 {
+	} else if len(required) > 0 {
 		s.Selected = true
+		reasons = append(reasons, fmt.Sprintf("only macOS can check the build of %d changed path(s), first %s", len(required), required[0]))
+	} else if !changesKnown && event.Author != "dependabot[bot]" {
+		s.Selected = true
+		reasons = append(reasons, "the changed paths are unknown, so a change only macOS can check cannot be ruled out")
+	} else {
+		reasons = append(reasons, "pull requests run macOS only with the "+macOSLabel+" or ci:full label; pushes to main and nightly runs cover it")
+	}
+	if len(s.Matched) > 0 {
 		rules := []string{}
-		for _, m := range matches {
+		for _, m := range s.Matched {
 			if !slices.Contains(rules, m.Rule) {
 				rules = append(rules, m.Rule)
 			}
 		}
-		reasons = append(reasons, fmt.Sprintf("%d changed path(s) are macOS-sensitive (%s)", len(matches), strings.Join(rules, ", ")))
-	}
-	if !s.Selected {
-		reasons = append(reasons, "no macOS-sensitive change and no "+macOSLabel+" label")
+		advice := fmt.Sprintf("%d changed path(s) are macOS-sensitive (%s)", len(s.Matched), strings.Join(rules, ", "))
+		if !s.Selected {
+			advice += "; add the " + macOSLabel + " label to test them on macOS before merging"
+		}
+		reasons = append(reasons, advice)
 	}
 	s.Reason = strings.Join(reasons, "; ")
 	return s
+}
+
+func requiredMacOSPaths(matches []MacOSMatch) []string {
+	var paths []string
+	for _, m := range matches {
+		if m.Required {
+			paths = append(paths, m.Path)
+		}
+	}
+	return paths
 }
 
 // planMatrix drops the macOS rows from a matrix when macOS is not selected.
@@ -348,6 +426,29 @@ func (p Policy) planMatrix(m Matrix, macOS bool) Matrix {
 		}
 	}
 	return out
+}
+
+// darwinOnly lists the selected packages that no Linux or Windows target builds.
+func (p Policy) darwinOnly(packages map[string][]string) []string {
+	elsewhere := set{}
+	for runner, names := range packages {
+		if !p.isDarwin(runner) {
+			for _, name := range names {
+				elsewhere.add(name)
+			}
+		}
+	}
+	only := set{}
+	for runner, names := range packages {
+		if p.isDarwin(runner) {
+			for _, name := range names {
+				if !elsewhere.has(name) {
+					only.add(name)
+				}
+			}
+		}
+	}
+	return only.sorted()
 }
 
 func (p Policy) isDarwin(runner string) bool {
