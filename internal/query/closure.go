@@ -166,8 +166,12 @@ func (e *Engine) ImportClosure(seedIDs []string, opts ClosureOptions) *ClosureRe
 
 		// Closure is a dependency-direction walk: follow outgoing edges
 		// (what the seed depends on). This mirrors GetDependencies, the
-		// established "what does X need" traversal.
-		for _, edge := range e.g.GetOutEdges(cur.id) {
+		// established "what does X need" traversal. Sorted even when this
+		// node stays under the cap: the order it queues its neighbours in
+		// decides which of theirs still fit.
+		out := e.g.GetOutEdges(cur.id)
+		SortEdgesForPage(out)
+		for _, edge := range out {
 			if !kindSet[edge.Kind] {
 				continue
 			}
