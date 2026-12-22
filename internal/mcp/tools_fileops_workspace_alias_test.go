@@ -1,0 +1,68 @@
+package mcp
+
+import (
+	"context"
+	"os"
+	"path/filepath"
+	"testing"
+
+	"github.com/stretchr/testify/require"
+)
+
+func TestResolveFilePath_WorkspaceFolderAlias(t *testing.T) {
+	srv, _ := newWorktreeMCPServer(t)
+	workspace := t.TempDir()
+	for name, prefix := range map[string]string{".config": "app-config", "web": "web"} {
+		root := filepath.Join(workspace, name)
+		gitInitWorktreeRepo(t, root)
+		trackRepoPrefix(t, srv, map[string]any{"path": root, "name": prefix})
+	}
+	ctx := WithSessionCWD(context.Background(), workspace)
+
+	for _, file := range []string{"lib.go", "new.md"} {
+		abs, rel, err := srv.resolveFilePath(ctx, ".config/"+file)
+		require.NoError(t, err)
+		require.Equal(t, filepath.Join(workspace, ".config", file), abs)
+		require.Equal(t, "app-config/"+file, rel)
+	}
+	_, _, err := srv.resolveFilePath(ctx, "lib.go")
+	require.Error(t, err)
+}
+
+// The folder myproj is tracked as org-myproj and also holds a myproj/ package.
+func TestResolveFilePath_WorkspaceFolderAliasCollision(t *testing.T) {
+	srv, _ := newWorktreeMCPServer(t)
+	workspace := t.TempDir()
+	root := filepath.Join(workspace, "myproj")
+	gitInitWorktreeRepo(t, root)
+	pkg := filepath.Join(root, "myproj")
+	require.NoError(t, os.MkdirAll(pkg, 0o755))
+	for _, file := range []string{filepath.Join(root, "both.py"), filepath.Join(pkg, "both.py"), filepath.Join(pkg, "models.py")} {
+		require.NoError(t, os.WriteFile(file, []byte("x = 1\n"), 0o644))
+	}
+	trackRepoPrefix(t, srv, map[string]any{"path": root, "name": "org-myproj"})
+	ctx := WithSessionCWD(context.Background(), workspace)
+
+	for name, path := range map[string]string{"both files exist": "myproj/both.py", "new file, both folders exist": "myproj/new.py"} {
+		t.Run(name, func(t *testing.T) {
+			abs, rel, err := srv.resolveFilePath(ctx, path)
+			require.ErrorIs(t, err, errPathUnresolved)
+			require.Empty(t, abs)
+			require.Empty(t, rel)
+		})
+	}
+
+	t.Run("only the package file exists", func(t *testing.T) {
+		abs, rel, err := srv.resolveFilePath(ctx, "myproj/models.py")
+		require.NoError(t, err)
+		require.Equal(t, resolvePath(t, filepath.Join(pkg, "models.py")), resolvePath(t, abs))
+		require.Equal(t, "org-myproj/myproj/models.py", rel)
+	})
+
+	t.Run("only the folder file exists", func(t *testing.T) {
+		abs, rel, err := srv.resolveFilePath(ctx, "myproj/lib.go")
+		require.NoError(t, err)
+		require.Equal(t, resolvePath(t, filepath.Join(root, "lib.go")), resolvePath(t, abs))
+		require.Equal(t, "org-myproj/lib.go", rel)
+	})
+}

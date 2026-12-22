@@ -12,6 +12,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -148,6 +149,9 @@ func (s *Server) resolveFilePath(ctx context.Context, rawPath string) (absPath, 
 				}
 				inferredRepos = filePathRepoScope{s.multiIndexer, prefixes}
 			}
+			if abs, rel, ok, err := s.workspaceFolderPath(ctx, inferredRepos, rawPath); ok {
+				return abs, rel, err
+			}
 			if soleRepo, root, ok := soleTrackedRepo(inferredRepos); ok {
 				abs := filepath.Clean(filepath.Join(root, rawPath))
 				if !pathContainedIn(abs, root) {
@@ -212,6 +216,49 @@ func (s *Server) resolveFilePath(ctx context.Context, rawPath string) (absPath, 
 	}
 
 	return "", "", fmt.Errorf("%w: no indexer is attached and path %q is not absolute", errPathUnresolved, rawPath)
+}
+
+// workspaceFolderPath reads an unprefixed path from the session directory, where a folder can differ from its graph name (.config, app-config).
+func (s *Server) workspaceFolderPath(ctx context.Context, repos multiRepoLookup, rawPath string) (abs, rel string, ok bool, err error) {
+	cwd := SessionCWDFromContext(ctx)
+	if !filepath.IsAbs(cwd) || !filepath.IsLocal(rawPath) {
+		return "", "", false, nil
+	}
+	literal := filepath.Join(cwd, rawPath)
+	repo := s.multiIndexer.RepoForFile(literal)
+	if repo == "" || !slices.Contains(repos.RepoPrefixes(), repo) {
+		return "", "", false, nil
+	}
+	root, found := repos.RepoRoot(repo)
+	if !found || root == cwd || !pathContainedIn(root, cwd) || !pathContainedIn(literal, root) {
+		return "", "", false, nil
+	}
+	exists := func(p string) bool {
+		_, err := os.Lstat(p)
+		return err == nil
+	}
+	literalExists := exists(literal)
+	for _, prefix := range repos.RepoPrefixes() {
+		otherRoot, found := repos.RepoRoot(prefix)
+		other := filepath.Join(otherRoot, rawPath)
+		if !found || other == literal {
+			continue
+		}
+		otherExists := exists(other)
+		if otherExists && !literalExists {
+			return "", "", false, nil
+		}
+		// A new file is ambiguous when both readings have a folder to hold it.
+		if otherExists || (!literalExists && exists(filepath.Dir(other))) {
+			return "", "", true, fmt.Errorf("%w: path %q can mean %q or %q; use a repo prefix or an absolute path",
+				errPathUnresolved, rawPath, literal, other)
+		}
+	}
+	abs, err = s.checkoutRootedPath(ctx, literal, root, repo, true)
+	if err != nil {
+		return "", "", true, err
+	}
+	return abs, s.repoRelative(literal), true, nil
 }
 
 // matchedRepoPrefix returns the longest repo prefix that prefixes rawPath
