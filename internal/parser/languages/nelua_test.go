@@ -234,6 +234,70 @@ local function build(items: array(Position, Capacity)): array(Position, 3) end
 	assert.True(t, hasEdgeBetween(res.Edges, graph.EdgeReferences, "arrays.nelua::build", "unresolved::Position"))
 }
 
+func TestNeluaNestedCallbackAssignments(t *testing.T) {
+	src := `local M = {}
+M.setup = function(self, obj)
+    self.x = function() tick() end
+    obj.cb = fn() => flush()
+    local helper = function() work() end
+    helper()
+end
+listen(function() item.cb = function() later() end end)
+`
+	res, err := NewNeluaExtractor().Extract("callbacks.nelua", []byte(src))
+	require.NoError(t, err)
+	require.Zero(t, res.ParseErrors)
+	nodes := nodesByID(res.Nodes)
+	for _, name := range []string{"self.x", "obj.cb", "item.cb"} {
+		assert.NotContains(t, nodes, "callbacks.nelua::"+name)
+	}
+	const setup = "callbacks.nelua::M.setup"
+	assert.Len(t, edgesOfKind(res.Edges, graph.EdgeMemberOf), 1)
+	assert.True(t, hasEdgeBetween(res.Edges, graph.EdgeMemberOf, setup, "callbacks.nelua::M"))
+	for _, call := range []string{"tick", "flush", "helper"} {
+		assert.True(t, hasEdgeBetween(res.Edges, graph.EdgeCalls, setup, "unresolved::"+call), call)
+	}
+	assert.True(t, hasEdgeBetween(res.Edges, graph.EdgeCalls, "callbacks.nelua::helper", "unresolved::work"))
+	assert.True(t, hasEdgeBetween(res.Edges, graph.EdgeCalls, "callbacks.nelua", "unresolved::later"))
+}
+
+func TestNeluaBindingExtents(t *testing.T) {
+	src := `local first: Position,
+    second <const> = load(), 2
+local left, right = pair()
+local x: Position, y: Position
+local count = 5
+local Box, Id = @record{value: integer}, @uint64
+`
+	res, err := NewNeluaExtractor().Extract("vars.nelua", []byte(src))
+	require.NoError(t, err)
+	require.Zero(t, res.ParseErrors)
+	nodes := nodesByID(res.Nodes)
+	for _, tc := range []struct {
+		name             string
+		line, start, end int
+	}{
+		{"first", 1, 6, 21},
+		{"second", 2, 4, 18},
+		{"left", 3, 6, 10},
+		{"right", 3, 12, 17},
+		{"x", 4, 6, 17},
+		{"y", 4, 19, 30},
+		{"count", 5, 0, 15},
+		{"Box", 6, 16, 39},
+		{"Id", 6, 41, 48},
+	} {
+		n := nodes["vars.nelua::"+tc.name]
+		require.NotNil(t, n, tc.name)
+		assert.Equal(t, []int{tc.line, tc.start, tc.line, tc.end},
+			[]int{n.StartLine, n.StartColumn, n.EndLine, n.EndColumn}, tc.name)
+	}
+	assert.Equal(t, graph.KindConstant, nodes["vars.nelua::second"].Kind)
+	assert.True(t, hasEdgeBetween(res.Edges, graph.EdgeTypedAs, "vars.nelua::first", "unresolved::Position"))
+	assert.True(t, hasEdgeBetween(res.Edges, graph.EdgeMemberOf, "vars.nelua::Box.value", "vars.nelua::Box"))
+	assert.True(t, hasEdgeBetween(res.Edges, graph.EdgeCalls, "vars.nelua", "unresolved::pair"))
+}
+
 func TestNeluaBoundFunctionExtents(t *testing.T) {
 	src := `local f, g = function()
     first()

@@ -105,8 +105,10 @@ Gortex decodes literal `require` arguments without evaluating code.
 `require 'core.state'` looks for `core/state.nelua` or `core/state/init.nelua`.
 Relative paths start beside the importing file. In `tools/main.nelua`,
 `.peer` refers to `tools/peer.nelua` and `..core.state` refers to
-`core/state.nelua`. Gortex infers a library prefix only when both filename
-patterns together identify a single root within the repository.
+`core/state.nelua`. For non-relative imports without a repository-root
+match, Gortex infers a library prefix only if all matching paths share
+one root. A unique local match can therefore stand in for a standard
+library module with the same name.
 
 Gortex records fields, enum members, and named parameter and return types.
 The grammar also recognizes

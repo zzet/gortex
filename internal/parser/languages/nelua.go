@@ -138,6 +138,11 @@ func (s neluaSymbols) bindings(n *sitter.Node, caller string) {
 		owner := caller
 		switch {
 		case value != nil && (value.Type() == "function_expression" || value.Type() == "lambda_expression"):
+			// A nested assignment to self.x or obj.cb installs a callback
+			// on a value. Walk its body under the enclosing caller below.
+			if parent := n.Parent(); recv != "" && (parent == nil || parent.Type() != "source_file") {
+				break
+			}
 			body := value
 			if value.Type() == "function_expression" {
 				body = firstChildOfType(value, "function_body")
@@ -147,17 +152,26 @@ func (s neluaSymbols) bindings(n *sitter.Node, caller string) {
 				s.boundSignature(fn, n, binding)
 			}
 		case value != nil && value.Type() == "type_expression":
-			s.declareType(n, firstNonCommentNamedChild(value), recv, name)
+			decl := n
+			if len(names) > 1 {
+				decl = value // Keep the type's own fields within its range.
+			}
+			s.declareType(decl, firstNonCommentNamedChild(value), recv, name)
 		case binding.Type() == "parameter" && caller == s.file.ID:
+			decl := n
+			if len(names) > 1 {
+				// A single initializer may supply several values.
+				decl = binding
+			}
 			if firstChildOfType(binding, "function_type") != nil && value == nil {
-				s.function(n, nil, recv, name)
+				s.function(decl, nil, recv, name)
 			} else {
 				kind := graph.KindVariable
 				if s.constant(binding) {
 					kind = graph.KindConstant
 				}
-				if decl := s.define(n, kind, recv, name); decl != nil {
-					s.typeRef(decl, paramTypeNode(binding), graph.EdgeTypedAs)
+				if node := s.define(decl, kind, recv, name); node != nil {
+					s.typeRef(node, paramTypeNode(binding), graph.EdgeTypedAs)
 				}
 			}
 		}
