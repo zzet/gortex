@@ -931,6 +931,22 @@ const nodesByQualIndexSQL = `CREATE INDEX IF NOT EXISTS nodes_by_qual ON nodes(q
 // when the query's WHERE matches the index's.
 const edgesExternalIndexSQL = `CREATE INDEX IF NOT EXISTS edges_external ON edges(kind) WHERE ` + externalCallTargetPredicate
 
+// standaloneGraphIndexes are the core indexes the bulk-load registries leave
+// out.
+var standaloneGraphIndexes = []string{
+	nodesByQualIndexSQL,
+	edgesExternalIndexSQL,
+	// Keep this sparse frontier live during bulk loading. It must also be
+	// buildable before the view-generation migration adds view_gen.
+	`CREATE INDEX IF NOT EXISTS nodes_missing_workspace_slugs ON nodes(repo_prefix)
+			WHERE workspace_id = '' OR project_id = ''`,
+}
+
+// graphCoreIndexCount is how many indexes createGraphCoreIndexes creates.
+func graphCoreIndexCount() int {
+	return len(bulkDroppableIndexes) + len(bulkAlwaysLiveIndexes) + len(standaloneGraphIndexes)
+}
+
 // createGraphCoreIndexes builds every secondary index over nodes and edges.
 //
 // Called after the migration steps because the v16 step drops and rebuilds both
@@ -954,14 +970,7 @@ func createGraphCoreIndexes(db schemaColumnDB) error {
 			return fmt.Errorf("%s: %w", idx.name, err)
 		}
 	}
-	for _, ddl := range []string{
-		nodesByQualIndexSQL,
-		edgesExternalIndexSQL,
-		// Keep this sparse frontier live during bulk loading. It must also be
-		// buildable before the view-generation migration adds view_gen.
-		`CREATE INDEX IF NOT EXISTS nodes_missing_workspace_slugs ON nodes(repo_prefix)
-			WHERE workspace_id = '' OR project_id = ''`,
-	} {
+	for _, ddl := range standaloneGraphIndexes {
 		if _, err := db.Exec(ddl); err != nil {
 			return err
 		}

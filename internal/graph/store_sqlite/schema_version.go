@@ -1,6 +1,7 @@
 package store_sqlite
 
 import (
+	"context"
 	"database/sql"
 	"errors"
 	"fmt"
@@ -59,9 +60,12 @@ type schemaMigration struct {
 	// Explicit opt-in for a mechanically additive step that cannot change
 	// graph or derived-analysis meaning. Defaults remain conservative.
 	preserveAnalysis bool
-	// rewritesGraph marks a step that copies a core graph table; the
-	// free-space precheck sizes it at upgradeTableRewritePercent.
-	rewritesGraph bool
+	// convertsGraph marks a step that changes how nodes and edges are stored.
+	// A store that still has the old form is converted in chunks (see
+	// graph_conversion.go) to the form this binary writes, once, however many
+	// such steps are pending; inPlace runs only where that form is already
+	// there.
+	convertsGraph bool
 }
 
 // MigrationPhase identifies one observable boundary in an in-place schema
@@ -70,9 +74,12 @@ type schemaMigration struct {
 type MigrationPhase string
 
 const (
-	MigrationStarted  MigrationPhase = "started"
-	MigrationFinished MigrationPhase = "finished"
-	MigrationFailed   MigrationPhase = "failed"
+	MigrationStarted MigrationPhase = "started"
+	// MigrationProgressed reports how far a long step is, in Detail and
+	// Percent. It comes between started and finished, any number of times.
+	MigrationProgressed MigrationPhase = "progressed"
+	MigrationFinished   MigrationPhase = "finished"
+	MigrationFailed     MigrationPhase = "failed"
 
 	// The backup phases report the pre-upgrade backup Open takes under
 	// WithUpgradeBackup, once, before the first step starts. Version is the
@@ -94,6 +101,7 @@ type MigrationProgress struct {
 	Elapsed time.Duration
 	Error   error
 	Detail  string
+	Percent int
 }
 
 // MigrationObserver receives synchronous migration boundaries. It may be nil.
@@ -169,7 +177,7 @@ var schemaMigrations = []schemaMigration{
 	{version: 48, name: "cover exact repository node histograms", inPlace: widenStatsHistogramIndex, preserveAnalysis: true},
 	{version: repoWorkOutstandingSchemaVersion, name: "record outstanding repository work", inPlace: createRepoWorkOutstanding, preserveAnalysis: true},
 	{version: 50, name: "persist checkout last use", inPlace: createCheckoutUse, preserveAnalysis: true},
-	{version: 51, name: "keep one generation's graph rows together", inPlace: keepGenerationRowsTogether, preserveAnalysis: true, rewritesGraph: true},
+	{version: 51, name: "keep one generation's graph rows together", inPlace: keepGenerationRowsTogether, preserveAnalysis: true, convertsGraph: true},
 }
 
 // renameBuiltinStubLanguages gives stored builtin stubs the language names
@@ -656,39 +664,18 @@ func keyGraphCoreByViewGeneration(tx *sql.Tx) error {
 	return createGraphCoreIndexes(tx)
 }
 
-// keepGenerationRowsTogether moves view_gen ahead of the row identity in the
-// nodes primary key, the edges dedup constraint and the node name indexes.
-// Behind the identity it interleaved every generation's copy of a row, so
-// writing or deleting one small generation dirtied about one leaf per row in
-// each of them. Ahead of it, a generation's rows are adjacent and share leaves.
+// keepGenerationRowsTogether is the index half of moving view_gen ahead of the
+// row identity in the nodes primary key, the edges dedup constraint and the
+// node name indexes. Behind the identity it interleaved every generation's copy
+// of a row, so writing or deleting one small generation dirtied about one leaf
+// per row in each of them. Ahead of it, a generation's rows are adjacent and
+// share leaves.
 //
-// Neither key can be altered in place, so both tables are copied once, every
-// row at the generation it already has. Dropping them drops their indexes,
-// rebuilt here, and their row-counter triggers, which EnsureRowCounters
-// reinstalls and reseeds. A table whose key already leads with view_gen (a
-// fresh store, or one the v16 step just built) is kept.
+// Neither key can be altered in place, so a store whose tables still have the
+// old ones is converted instead (convertGraph), which rebuilds every index. This
+// runs only where the tables already lead with view_gen: a fresh store, or one
+// the v16 step just rebuilt.
 func keepGenerationRowsTogether(tx *sql.Tx) error {
-	var nodesLead, edgesLead bool
-	if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM pragma_table_info('nodes') WHERE name = ? AND pk = 1)`,
-		viewGenColumnName).Scan(&nodesLead); err != nil {
-		return err
-	}
-	if err := tx.QueryRow(`SELECT EXISTS(
-SELECT 1 FROM pragma_index_list('edges') AS il
-JOIN pragma_index_info(il.name) AS ii
-WHERE il.origin = 'u' AND ii.seqno = 0 AND ii.name = ?)`, viewGenColumnName).Scan(&edgesLead); err != nil {
-		return err
-	}
-	if !nodesLead {
-		if err := rebuildNodesTable(tx, viewGenColumnName, viewGenColumnName+", id"); err != nil {
-			return fmt.Errorf("nodes: %w", err)
-		}
-	}
-	if !edgesLead {
-		if err := rebuildEdgesTable(tx, viewGenColumnName, "id"); err != nil {
-			return fmt.Errorf("edges: %w", err)
-		}
-	}
 	// Neither of the first two is read any more: edges_by_from_line is a prefix
 	// of edges_by_from_line_kind, and edges_by_file now carries the generation.
 	// The rest changed key, or may be a former shape under the same name.
@@ -725,35 +712,60 @@ func rebuildNodesAtBaseGeneration(tx *sql.Tx) error {
 	if count > 0 {
 		return nil
 	}
-	return rebuildNodesTable(tx, "0", "")
+	return rebuildNodesTable(tx, "0")
 }
 
 // rebuildNodesTable copies nodes into a table of the canonical body and takes
 // its place. generation is the SQL expression each copied row's view_gen comes
-// from; orderBy, when set, is the order rows are copied in.
-func rebuildNodesTable(tx *sql.Tx, generation, orderBy string) error {
+// from.
+func rebuildNodesTable(tx *sql.Tx, generation string) error {
 	const rebuilt = "nodes_view_gen_rebuild"
-	if _, err := tx.Exec(`CREATE TABLE ` + rebuilt + nodesTableBody); err != nil {
+	if err := createRebuiltNodes(tx, rebuilt); err != nil {
 		return err
 	}
-	if err := ensureNodeColumns(tx, rebuilt); err != nil {
+	return copyAndReplaceGraphTable(tx, "nodes", rebuilt, generation)
+}
+
+// createRebuiltNodes creates name with the canonical nodes body and every
+// column Open would add to it.
+func createRebuiltNodes(db schemaColumnDB, name string) error {
+	if _, err := db.Exec(`CREATE TABLE ` + name + nodesTableBody); err != nil {
 		return err
 	}
-	if err := ensureNodeGeneratedColumns(tx, rebuilt); err != nil {
+	if err := ensureNodeColumns(db, name); err != nil {
 		return err
 	}
-	columns, err := sharedCopyColumns(tx, "nodes", rebuilt)
+	return ensureNodeGeneratedColumns(db, name)
+}
+
+func copyAndReplaceGraphTable(tx *sql.Tx, table, rebuilt, generation string) error {
+	columns, err := sharedCopyColumns(tx, table, rebuilt)
 	if err != nil {
 		return err
 	}
-	if err := copyGraphRows(tx, "nodes", rebuilt, columns, generation, orderBy); err != nil {
+	if _, err := tx.Exec(copyGraphRowsSQL(table, rebuilt, columns, generation, "", "")); err != nil {
 		return err
 	}
-	if _, err := tx.Exec(`DROP TABLE nodes`); err != nil {
+	return replaceGraphTable(tx, table, rebuilt)
+}
+
+// replaceGraphTable drops table and gives rebuilt its name. The edges row id
+// counter is carried over; see rebuildEdgesAtBaseGeneration.
+func replaceGraphTable(tx *sql.Tx, table, rebuilt string) error {
+	var sequence sql.NullInt64
+	if table == "edges" {
+		if err := tx.QueryRow(`SELECT seq FROM sqlite_sequence WHERE name = 'edges'`).Scan(&sequence); err != nil &&
+			!errors.Is(err, sql.ErrNoRows) {
+			return err
+		}
+	}
+	if _, err := tx.Exec(`DROP TABLE ` + table); err != nil {
 		return err
 	}
-	_, err = tx.Exec(`ALTER TABLE ` + rebuilt + ` RENAME TO nodes`)
-	return err
+	if _, err := tx.Exec(`ALTER TABLE ` + rebuilt + ` RENAME TO ` + table); err != nil {
+		return err
+	}
+	return restoreEdgeRowidSequence(tx, sequence)
 }
 
 // rebuildEdgesAtBaseGeneration replaces edges with a table whose dedup key ends
@@ -783,37 +795,23 @@ WHERE il.origin = 'u' AND ii.name = ?`, viewGenColumnName).Scan(&keyed); err != 
 	if keyed > 0 {
 		return nil
 	}
-	return rebuildEdgesTable(tx, "0", "")
+	return rebuildEdgesTable(tx, "0")
 }
 
 // rebuildEdgesTable is rebuildNodesTable for edges; row ids are kept.
-func rebuildEdgesTable(tx *sql.Tx, generation, orderBy string) error {
-	var sequence sql.NullInt64
-	if err := tx.QueryRow(`SELECT seq FROM sqlite_sequence WHERE name = 'edges'`).Scan(&sequence); err != nil &&
-		!errors.Is(err, sql.ErrNoRows) {
-		return err
-	}
+func rebuildEdgesTable(tx *sql.Tx, generation string) error {
 	const rebuilt = "edges_view_gen_rebuild"
-	if _, err := tx.Exec(`CREATE TABLE ` + rebuilt + edgesTableBody); err != nil {
+	if err := createRebuiltEdges(tx, rebuilt); err != nil {
 		return err
 	}
-	if err := ensureEdgeColumns(tx, rebuilt); err != nil {
+	return copyAndReplaceGraphTable(tx, "edges", rebuilt, generation)
+}
+
+func createRebuiltEdges(db schemaColumnDB, name string) error {
+	if _, err := db.Exec(`CREATE TABLE ` + name + edgesTableBody); err != nil {
 		return err
 	}
-	columns, err := sharedCopyColumns(tx, "edges", rebuilt)
-	if err != nil {
-		return err
-	}
-	if err := copyGraphRows(tx, "edges", rebuilt, columns, generation, orderBy); err != nil {
-		return err
-	}
-	if _, err := tx.Exec(`DROP TABLE edges`); err != nil {
-		return err
-	}
-	if _, err := tx.Exec(`ALTER TABLE ` + rebuilt + ` RENAME TO edges`); err != nil {
-		return err
-	}
-	return restoreEdgeRowidSequence(tx, sequence)
+	return ensureEdgeColumns(db, name)
 }
 
 // restoreEdgeRowidSequence lifts the rebuilt edges table's AUTOINCREMENT
@@ -881,18 +879,20 @@ func sharedCopyColumns(tx *sql.Tx, source, destination string) ([]string, error)
 	return shared, nil
 }
 
-// copyGraphRows moves every row across through an explicit column list — never
+// copyGraphRowsSQL copies rows through an explicit column list — never
 // SELECT *, which would silently depend on column order matching between two
 // independently built tables.
-func copyGraphRows(tx *sql.Tx, source, destination string, columns []string, generation, orderBy string) error {
+func copyGraphRowsSQL(source, destination string, columns []string, generation, orderBy, where string) string {
 	list := strings.Join(columns, ", ")
 	query := `INSERT INTO ` + destination + ` (` + viewGenColumnName + `, ` + list + `)
 SELECT ` + generation + `, ` + list + ` FROM ` + source
+	if where != "" {
+		query += ` WHERE ` + where
+	}
 	if orderBy != "" {
 		query += ` ORDER BY ` + orderBy
 	}
-	_, err := tx.Exec(query)
-	return err
+	return query
 }
 
 // addSidecarViewGenerationKeys re-keys every WITHOUT ROWID payload sidecar on
@@ -1524,7 +1524,24 @@ const (
 	// upgradeBackupCopied follows the pre-upgrade copy into its partial file,
 	// before the copy is folded and renamed into place.
 	upgradeBackupCopied upgradePoint = "backup_copied"
+
+	// The points of a chunked graph conversion. convertBegun follows the
+	// transaction that recorded it, convertOldIndexDropped each index that is
+	// gone, convertIndexBuilt each one built. The in-chunk points fall before
+	// a copying transaction commits, the chunk points after it, and the
+	// swapped points after a copy has taken the place of its table.
+	convertBegun           upgradePoint = "convert_begun"
+	convertOldIndexDropped upgradePoint = "convert_old_index_dropped"
+	convertIndexBuilt      upgradePoint = "convert_index_built"
 )
+
+func convertInChunkPoint(table string) upgradePoint {
+	return upgradePoint("convert_in_" + table + "_chunk")
+}
+func convertChunkPoint(table string) upgradePoint { return upgradePoint("convert_" + table + "_chunk") }
+func convertSwappedPoint(table string) upgradePoint {
+	return upgradePoint("convert_" + table + "_swapped")
+}
 
 // upgradeHook is called synchronously at each upgradePoint. Only tests set
 // one; a nil hook is a no-op.
@@ -1536,19 +1553,133 @@ func (h upgradeHook) at(point upgradePoint, version int) {
 	}
 }
 
-// applyInPlaceMigrations runs the in-place steps in a single transaction.
-func applyInPlaceMigrations(db *sql.DB, steps []schemaMigration, observers ...MigrationObserver) error {
-	var observe MigrationObserver
-	if len(observers) > 0 {
-		observe = observers[0]
-	}
-	return applyInPlaceMigrationsWith(db, steps, observe, nil)
+// schemaUpgrade runs the pending in-place steps of one Open.
+type schemaUpgrade struct {
+	steps     []schemaMigration
+	from      int // schema version the store had before the first attempt
+	version   int // schema version it is being brought to
+	observe   MigrationObserver
+	hook      upgradeHook
+	ctx       context.Context
+	chunkRows int
+	resume    *graphConversionState
 }
 
-// applyInPlaceMigrationsWith is applyInPlaceMigrations with the crash-test
-// hook threaded through.
-func applyInPlaceMigrationsWith(db *sql.DB, steps []schemaMigration, observe MigrationObserver, hook upgradeHook) error {
+// applyInPlaceMigrations runs the in-place steps on a store with no upgrade
+// under way.
+func applyInPlaceMigrations(db *sql.DB, steps []schemaMigration, observers ...MigrationObserver) error {
 	if len(steps) == 0 {
+		return nil
+	}
+	u := schemaUpgrade{steps: steps, version: steps[len(steps)-1].version}
+	if len(observers) > 0 {
+		u.observe = observers[0]
+	}
+	return u.apply(db)
+}
+
+func (u *schemaUpgrade) report(m schemaMigration, phase MigrationPhase, started time.Time, err error) {
+	if u.observe == nil {
+		return
+	}
+	progress := MigrationProgress{Version: m.version, Name: m.name, Phase: phase, Error: err}
+	if phase != MigrationStarted {
+		progress.Elapsed = time.Since(started)
+	}
+	u.observe(progress)
+}
+
+// apply runs the steps before a graph conversion in one transaction, which also
+// records that the conversion is under way, then the conversion, then the steps
+// after it in one more transaction. Without a conversion every step runs in the
+// one transaction. An upgrade that is resumed starts at the conversion.
+func (u *schemaUpgrade) apply(db *sql.DB) error {
+	converts := -1
+	for i, m := range u.steps {
+		if m.convertsGraph {
+			converts = i
+		}
+	}
+	layout := currentGraphLayout
+	if u.resume != nil && u.resume.layout == layout.name() && converts >= 0 {
+		return u.convert(db, layout, converts)
+	}
+	converting := false
+	if err := u.transaction(db, func(tx *sql.Tx) error {
+		for i, m := range u.steps {
+			if m.convertsGraph {
+				pending, err := graphConversionPending(tx, layout)
+				if err != nil {
+					return err
+				}
+				if pending && i < converts {
+					continue // the last such step converts for all of them
+				}
+				if pending {
+					converting = true
+					if err := beginGraphConversion(tx, layout, u.from, u.version); err != nil {
+						return fmt.Errorf("schema migration v%d (%s): %w", m.version, m.name, err)
+					}
+					return nil
+				}
+			}
+			if err := u.step(tx, m); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		return err
+	}
+	if !converting {
+		return nil
+	}
+	u.hook.at(convertBegun, u.version)
+	return u.convert(db, layout, converts)
+}
+
+func (u *schemaUpgrade) convert(db *sql.DB, layout graphLayout, at int) error {
+	m, started := u.steps[at], time.Now()
+	u.report(m, MigrationStarted, started, nil)
+	progress := func(detail string, percent int) {
+		if u.observe != nil {
+			u.observe(MigrationProgress{Version: m.version, Name: m.name, Phase: MigrationProgressed,
+				Elapsed: time.Since(started), Detail: detail, Percent: percent})
+		}
+	}
+	if err := convertGraph(u.ctx, db, layout, u.version, u.chunkRows, progress, u.hook); err != nil {
+		u.report(m, MigrationFailed, started, err)
+		return fmt.Errorf("schema migration v%d (%s): %w", m.version, m.name, err)
+	}
+	u.hook.at(upgradeInStep, m.version)
+	u.report(m, MigrationFinished, started, nil)
+	if at+1 == len(u.steps) {
+		return nil
+	}
+	return u.transaction(db, func(tx *sql.Tx) error {
+		for _, m := range u.steps[at+1:] {
+			if err := u.step(tx, m); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
+func (u *schemaUpgrade) step(tx *sql.Tx, m schemaMigration) error {
+	started := time.Now()
+	u.report(m, MigrationStarted, started, nil)
+	if err := m.inPlace(tx); err != nil {
+		u.report(m, MigrationFailed, started, err)
+		return fmt.Errorf("schema migration v%d (%s): %w", m.version, m.name, err)
+	}
+	u.hook.at(upgradeInStep, m.version)
+	u.report(m, MigrationFinished, started, nil)
+	return nil
+}
+
+func (u *schemaUpgrade) transaction(db *sql.DB, run func(*sql.Tx) error) error {
+	if len(u.steps) == 0 {
 		return nil
 	}
 	tx, err := db.Begin()
@@ -1556,32 +1687,8 @@ func applyInPlaceMigrationsWith(db *sql.DB, steps []schemaMigration, observe Mig
 		return err
 	}
 	defer func() { _ = tx.Rollback() }() // no-op once Commit succeeds
-	for _, m := range steps {
-		started := time.Now()
-		if observe != nil {
-			observe(MigrationProgress{Version: m.version, Name: m.name, Phase: MigrationStarted})
-		}
-		if err := m.inPlace(tx); err != nil {
-			if observe != nil {
-				observe(MigrationProgress{
-					Version: m.version,
-					Name:    m.name,
-					Phase:   MigrationFailed,
-					Elapsed: time.Since(started),
-					Error:   err,
-				})
-			}
-			return fmt.Errorf("schema migration v%d (%s): %w", m.version, m.name, err)
-		}
-		hook.at(upgradeInStep, m.version)
-		if observe != nil {
-			observe(MigrationProgress{
-				Version: m.version,
-				Name:    m.name,
-				Phase:   MigrationFinished,
-				Elapsed: time.Since(started),
-			})
-		}
+	if err := run(tx); err != nil {
+		return err
 	}
 	return tx.Commit()
 }

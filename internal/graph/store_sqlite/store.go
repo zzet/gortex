@@ -838,8 +838,12 @@ type Option func(*openOptions)
 type openOptions struct {
 	allowRebuild      bool
 	migrationObserver MigrationObserver
-	upgradeBackup     bool
-	upgradeHook       upgradeHook
+	// upgradeContext stops a chunked upgrade between or inside its chunks.
+	upgradeContext context.Context
+	// conversionChunkRows replaces graphConversionChunkRows when it is set.
+	conversionChunkRows int
+	upgradeBackup       bool
+	upgradeHook         upgradeHook
 	// diskAvail reports the free bytes on the volume holding a directory.
 	// nil means platform.DiskAvailBytes; tests inject a fixed figure.
 	diskAvail func(dir string) (uint64, error)
@@ -867,6 +871,18 @@ func WithMigrationObserver(observer MigrationObserver) Option {
 	return func(o *openOptions) { o.migrationObserver = observer }
 }
 
+// WithUpgradeContext makes a chunked schema upgrade stop when ctx ends. Open
+// then fails with the context's error; the work done so far stays, and the
+// next Open continues from it.
+func WithUpgradeContext(ctx context.Context) Option {
+	return func(o *openOptions) { o.upgradeContext = ctx }
+}
+
+// withConversionChunkRows makes a graph conversion copy n rows at a time.
+func withConversionChunkRows(n int) Option {
+	return func(o *openOptions) { o.conversionChunkRows = n }
+}
+
 // WithUpgradeBackup makes Open copy an existing store to
 // UpgradeBackupPath(path, oldVersion) before the first pending in-place
 // schema step runs, when the volume has room for the copy on top of the
@@ -878,6 +894,17 @@ func WithMigrationObserver(observer MigrationObserver) Option {
 // the store: the copy is consistent only because no other process can write
 // the store while it is taken.
 func WithUpgradeBackup() Option { return func(o *openOptions) { o.upgradeBackup = true } }
+
+// WithOptions applies opts as one option.
+func WithOptions(opts ...Option) Option {
+	return func(o *openOptions) {
+		for _, opt := range opts {
+			if opt != nil {
+				opt(o)
+			}
+		}
+	}
+}
 
 // withUpgradeHook installs the crash-test hook on the schema transition.
 func withUpgradeHook(hook upgradeHook) Option {
@@ -942,11 +969,11 @@ func openStore(path string, current int, migrations []schemaMigration, o openOpt
 	// Size a pending in-place upgrade while the store is still untouched: a
 	// refusal here leaves the file byte-identical. The writer handle below
 	// re-plans from its own read of the version; this plan only sizes.
-	if space, pending := measureUpgradeSpace(probe, current, planSchemaMigrationWith(probe.stored, current, migrations), o.diskAvail); pending {
+	if space, pending := measureUpgradeSpace(probe, current, planSchemaMigrationWith(probe.from(), current, migrations), o.diskAvail); pending {
 		if err := space.refuseShort(); err != nil {
 			return nil, err
 		}
-		if o.upgradeBackup {
+		if o.upgradeBackup && probe.upgrading == 0 {
 			backupBeforeUpgrade(space, observe, hook)
 		}
 	}
@@ -989,6 +1016,16 @@ func openStore(path string, current int, migrations []schemaMigration, o openOpt
 	if err != nil {
 		_ = db.Close()
 		return nil, fmt.Errorf("sqlite read schema version: %w", err)
+	}
+	conversion, err := readGraphConversion(db)
+	if err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("sqlite read graph conversion: %w", err)
+	}
+	if conversion != nil && stored <= current {
+		// An interrupted upgrade stamped its target already; what is left of
+		// it is planned from the version it started at.
+		stored = conversion.fromVersion
 	}
 	plan := planSchemaMigrationWith(stored, current, migrations)
 	if plan.err != nil {
@@ -1100,9 +1137,11 @@ func openStore(path string, current int, migrations []schemaMigration, o openOpt
 	// pass WithRebuild. A wipe plan carries no in-place steps, and after a wipe
 	// the store is empty and the daemon's normal indexing repopulates it.
 	if plan.stamp {
-		if err := applyInPlaceMigrationsWith(db, plan.inPlace, observe, hook); err != nil {
+		upgrade := schemaUpgrade{steps: plan.inPlace, from: stored, version: current, observe: observe, hook: hook,
+			ctx: o.upgradeContext, chunkRows: o.conversionChunkRows, resume: conversion}
+		if err := upgrade.apply(db); err != nil {
 			_ = db.Close()
-			return nil, fmt.Errorf("sqlite schema migrate: %w", err)
+			return nil, fmt.Errorf("sqlite schema migrate: %w", upgradeSpaceError(err, path, stored, current))
 		}
 	}
 	// Both index sets are created after the pending steps, for two different
@@ -1148,7 +1187,7 @@ func openStore(path string, current int, migrations []schemaMigration, o openOpt
 	// leaves the old version and safely retries the transition on the next Open.
 	if plan.stamp {
 		hook.at(upgradeBeforeStamp, current)
-		if err := setUserVersion(db, current); err != nil {
+		if err := finishGraphConversion(db, current); err != nil {
 			_ = db.Close()
 			return nil, fmt.Errorf("sqlite stamp schema version: %w", err)
 		}

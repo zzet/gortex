@@ -50,6 +50,17 @@ type storeProbe struct {
 	uri      string // read-only, WAL-aware URI over filename
 	exists   bool   // filename was present when the probe ran
 	stored   int    // PRAGMA user_version, including a version held in WAL
+	// upgrading is the version an interrupted upgrade started from, or 0. The
+	// store then carries the target version already (see graph_conversion.go).
+	upgrading int
+}
+
+// from is the schema version an upgrade of the store starts from.
+func (p storeProbe) from() int {
+	if p.upgrading > 0 {
+		return p.upgrading
+	}
+	return p.stored
 }
 
 // refuseNewer rejects a stored schema this binary cannot interpret.
@@ -141,6 +152,13 @@ func probeStoreSchema(path string) (storeProbe, error) {
 	probe.stored, err = readUserVersion(db)
 	if err != nil {
 		return storeProbe{}, fmt.Errorf("sqlite schema probe version: %w", err)
+	}
+	conversion, err := readGraphConversion(db)
+	if err != nil {
+		return storeProbe{}, fmt.Errorf("sqlite schema probe conversion: %w", err)
+	}
+	if conversion != nil {
+		probe.upgrading = conversion.fromVersion
 	}
 	return probe, nil
 }

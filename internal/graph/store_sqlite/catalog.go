@@ -2267,13 +2267,19 @@ func (c *Catalog) ViewGenerationReferences(
 const viewGenerationReferencedSQLTemplate = `
 SELECT EXISTS(SELECT 1 FROM checkout_routes WHERE commit_generation_id = %[1]s OR dirty_generation_id = %[1]s)
     OR EXISTS(SELECT 1 FROM ref_views WHERE active_generation_id = %[1]s)
-    OR EXISTS(SELECT 1 FROM view_generations WHERE base_generation_id = %[1]s)
+    OR EXISTS(SELECT 1 FROM view_generations WHERE base_generation_id = %[1]s%[2]s)
     OR EXISTS(SELECT 1 FROM dedicated_graphs WHERE active_generation_id = %[1]s)
     OR EXISTS(SELECT 1 FROM dedicated_base_publications
               WHERE generation_id = %[1]s AND attempt_state IN ('building', 'ready', 'adopted'))
     OR ` + contractAttachmentReferenceSQL
 
-var viewGenerationReferencedSQL = fmt.Sprintf(viewGenerationReferencedSQLTemplate, "?")
+var viewGenerationReferencedSQL = viewGenerationReferencedExceptSQL("?", "")
+
+// viewGenerationReferencedExceptSQL is the reference check for generation, with
+// exceptBase narrowing which generations count when they are based on it.
+func viewGenerationReferencedExceptSQL(generation, exceptBase string) string {
+	return fmt.Sprintf(viewGenerationReferencedSQLTemplate, generation, exceptBase)
+}
 
 // viewGenerationReferencesSQL is the same guard with its clauses kept apart,
 // so one round trip answers both "is it referenced" and "by what".

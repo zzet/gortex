@@ -65,10 +65,15 @@ const (
 	upgradeKillReadyLine    = "UPGRADE-KILL-POINT"
 )
 
+// upgradeConversionChunkRows splits even the small fixtures into several
+// chunks of each table.
+const upgradeConversionChunkRows = 1000
+
 // upgradeDaemonOptions are the options the daemon opens its store with,
 // minus the volume probe: the crash tests are about recovery, not space.
 func upgradeDaemonOptions(extra ...Option) []Option {
-	return append([]Option{WithRebuild(), WithUpgradeBackup(), withDiskAvail(fixedDiskAvail(1 << 50))}, extra...)
+	return append([]Option{WithRebuild(), WithUpgradeBackup(), withDiskAvail(fixedDiskAvail(1 << 50)),
+		withConversionChunkRows(upgradeConversionChunkRows)}, extra...)
 }
 
 // TestHelperUpgradeKillChild is the helper process: it upgrades the store
@@ -128,6 +133,20 @@ func upgradeKillPoints(stored int) []upgradeKillPoint {
 	return append(points,
 		upgradeKillPoint{upgradeIndexRecreation, currentSchemaVersion, "index_recreation"},
 		upgradeKillPoint{upgradeBeforeStamp, currentSchemaVersion, "before_stamp"})
+}
+
+// conversionKillPoints is one kill in every phase of a graph conversion and on
+// both sides of every change of phase.
+func conversionKillPoints() []upgradeKillPoint {
+	points := []upgradeKillPoint{{convertBegun, currentSchemaVersion, "convert_begun"},
+		{convertOldIndexDropped, currentSchemaVersion, "convert_dropping"}}
+	for _, table := range []string{"nodes", "edges"} {
+		points = append(points,
+			upgradeKillPoint{convertInChunkPoint(table), currentSchemaVersion, "convert_in_" + table + "_chunk"},
+			upgradeKillPoint{convertChunkPoint(table), currentSchemaVersion, "convert_" + table + "_chunk"},
+			upgradeKillPoint{convertSwappedPoint(table), currentSchemaVersion, "convert_" + table + "_swapped"})
+	}
+	return append(points, upgradeKillPoint{convertIndexBuilt, currentSchemaVersion, "convert_indexing"})
 }
 
 // upgradeOutcome is what an upgraded store must agree on with an
@@ -302,7 +321,16 @@ func upgradeSources(t *testing.T, scale upgradeFixtureScale) []upgradeKillSource
 // The kill-point matrix runs on tenth-scale fixtures unless a deep run asks
 // for gortex scale: every kill point still interrupts a real upgrade.
 func TestUpgradeKillPointsRecoverEveryFixture(t *testing.T) {
-	for _, source := range upgradeSources(t, upgradeSourceScale(testenv.Deep(t))) {
+	sources := upgradeSources(t, upgradeSourceScale(testenv.Deep(t)))
+	// The conversion does the same from every fixture; its own kill points run
+	// on the newest one that still needs it.
+	converts := ""
+	for _, source := range sources {
+		if source.version < currentSchemaVersion {
+			converts = source.name
+		}
+	}
+	for _, source := range sources {
 		t.Run(source.name, func(t *testing.T) {
 			before := readUpgradeOutcome(t, source.path)
 			points := upgradeKillPoints(source.version)
@@ -354,6 +382,9 @@ func TestUpgradeKillPointsRecoverEveryFixture(t *testing.T) {
 				})
 			}
 
+			if source.name == converts {
+				points = append(points, conversionKillPoints()...)
+			}
 			for _, kp := range points {
 				t.Run(kp.label, func(t *testing.T) {
 					store := copyUpgradeStore(t, source.path, t.TempDir())
@@ -361,7 +392,7 @@ func TestUpgradeKillPointsRecoverEveryFixture(t *testing.T) {
 
 					probe, err := probeStoreSchema(store)
 					require.NoError(t, err)
-					require.Equal(t, source.version, probe.stored, "a kill before the stamp leaves the old version")
+					require.Equal(t, source.version, probe.from(), "a kill before the stamp leaves the upgrade pending")
 
 					s, err := Open(store, upgradeDaemonOptions()...)
 					require.NoError(t, err, "the restart completes the upgrade")
