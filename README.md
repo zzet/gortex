@@ -157,7 +157,7 @@ Contracts get canonical IDs such as `http::GET::/api/users/{id}`, so orphans and
 
 ## Languages
 
-258 languages and file formats, in three tiers: dedicated tree-sitter extractors, regex extractors, and signature-level parsing
+275+ languages and file formats, in three tiers: dedicated tree-sitter extractors, regex extractors, and signature-level parsing
 for the long tail, plus Jupyter and Databricks notebooks. Compiler-grade resolution comes from 20 language-server integrations
 covering Go, TypeScript / JavaScript, Python, Rust, C / C++ / Objective-C, Java, Kotlin, C#, Ruby, PHP, Lua, Swift, Haskell,
 Elixir, OCaml, Zig and MQL, and from imported SCIP indexes ([languages](docs/languages.md), [LSP](docs/lsp.md)).

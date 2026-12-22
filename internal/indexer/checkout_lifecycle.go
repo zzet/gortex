@@ -2991,6 +2991,7 @@ func (l *CheckoutLifecycle) buildCoordinator(
 		GitWork:          &l.gitWork,
 		PrewarmRoute:     l.routePrewarm.call,
 		CheckoutID:       checkout.CheckoutID,
+		Incarnation:      checkout.Incarnation,
 		CheckoutRoot:     checkout.RootPath,
 		FamilyID:         checkout.FamilyID,
 		HeadCommit:       checkout.HeadCommit,

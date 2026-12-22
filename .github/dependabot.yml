@@ -93,6 +93,12 @@ updates:
     ignore:
       - dependency-name: modernc.org/libc
       - dependency-name: modernc.org/memory
+      # tree-sitter-c-sharp v0.25 reshapes conditional access, `is` type
+      # tests, var-tuple patterns and preprocessor directives, which the C#
+      # extractor matches on. It moves in its own change with the extractor
+      # rewrite, not in the catch-all group.
+      - dependency-name: github.com/tree-sitter/tree-sitter-c-sharp
+        versions: [">= 0.25.0"]
     # Open a manageable number of PRs at once — default 5 for gomod is
     # fine; bumping to 10 covers our broader dep tree without flooding.
     open-pull-requests-limit: 10

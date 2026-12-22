@@ -93,6 +93,65 @@ func TestInstallPermissionsLeavesMalformedPermissions(t *testing.T) {
 	}
 }
 
+// TestInitWarnsAboutSettingsItCannotMerge: init carries on past local settings
+// whose hooks it cannot merge into, or shared settings whose permissions it
+// cannot, leaves the file as it is and says so in the result, which the
+// summary shows where the progress UI drops stderr.
+func TestInitWarnsAboutSettingsItCannotMerge(t *testing.T) {
+	for _, tc := range []struct{ file, before, want string }{
+		{file: "settings.local.json", before: `{"hooks":"x"}`, want: "could not install hook"},
+		{file: "settings.json", before: `{"permissions":"x"}`, want: "could not install permissions"},
+	} {
+		t.Run(tc.file, func(t *testing.T) {
+			env := pluginTestEnv(t)
+			path := filepath.Join(env.Root, ".claude", tc.file)
+			writeSettingsFile(t, path, tc.before)
+
+			res, err := New().Apply(env, agents.ApplyOpts{})
+			if err != nil {
+				t.Fatalf("apply: %v", err)
+			}
+			if len(res.Warnings) != 1 || !strings.Contains(res.Warnings[0], tc.want) || !strings.Contains(res.Warnings[0], path) {
+				t.Errorf("warnings = %q, want one saying %q about %s", res.Warnings, tc.want, path)
+			}
+			if after, _ := os.ReadFile(path); string(after) != tc.before {
+				t.Errorf("%s was rewritten to %s", path, after)
+			}
+		})
+	}
+}
+
+// TestInstallReportsSettingsItCannotMerge: install stops on user settings
+// whose hooks it cannot merge into, and carries on past permissions it cannot
+// merge into, saying so in the result. Both name the file.
+func TestInstallReportsSettingsItCannotMerge(t *testing.T) {
+	for _, tc := range []struct {
+		before, want string
+		stops        bool
+	}{
+		{before: `{"hooks":"x"}`, want: "global hooks: hooks in", stops: true},
+		{before: `{"permissions":"x"}`, want: "could not install global permissions"},
+	} {
+		t.Run(tc.before, func(t *testing.T) {
+			env := pluginTestEnv(t)
+			env.Mode = agents.ModeGlobal
+			path := userSettingsPath(env.Home)
+			writeSettingsFile(t, path, tc.before)
+
+			res, err := New().Apply(env, agents.ApplyOpts{})
+			got := fmt.Sprint(res.Warnings)
+			if err != nil {
+				got = err.Error()
+			} else if len(res.Warnings) == 1 {
+				got = res.Warnings[0]
+			}
+			if (err != nil) != tc.stops || !strings.HasPrefix(got, tc.want) || !strings.Contains(got, path) {
+				t.Errorf("apply: error %v, warnings %q; want stops %v with %q about %s", err, res.Warnings, tc.stops, tc.want, path)
+			}
+		})
+	}
+}
+
 // TestClaudeCodeProjectModeCreatesCanonicalArtifacts is the
 // acceptance test for the most important adapter. It asserts that
 // a fresh project gets:
