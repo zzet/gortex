@@ -1,0 +1,131 @@
+//go:build !gortex_indexer_sharded || gortex_indexer_shard2
+
+package indexer
+
+import (
+	"context"
+	"fmt"
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/require"
+	"go.uber.org/zap"
+	"go.uber.org/zap/zaptest/observer"
+
+	"github.com/zzet/gortex/internal/config"
+	"github.com/zzet/gortex/internal/parser"
+	"github.com/zzet/gortex/internal/parser/languages"
+	"github.com/zzet/gortex/internal/search"
+)
+
+// Enough files for three chunks.
+const stoppedPassFiles = 2*incrementalBatchFiles + 8
+
+// stoppedPassCases are passes over many files. Only "edited" changes the
+// files themselves.
+var stoppedPassCases = []struct {
+	name          string
+	before, after func(i int) string
+	config        [2]string // a tsconfig.json before and after
+	ext           string
+}{
+	{name: "config changed", ext: ".ts", config: [2]string{aliasConfig("one"), aliasConfig("two")},
+		before: func(i int) string {
+			return fmt.Sprintf("import { helper } from \"@lib/helper\";\nexport function f%d() { return helper(); }\n", i)
+		}},
+	{name: "edited", ext: ".go",
+		before: func(i int) string { return fmt.Sprintf("package p\n\nfunc F%d() {}\n", i) },
+		after: func(i int) string {
+			return fmt.Sprintf("package p\n\nfunc F%d() { G%d() }\n\nfunc G%d() {}\n", i, (i+1)%stoppedPassFiles, i)
+		}},
+	{name: "touched", ext: ".go",
+		before: func(i int) string {
+			return fmt.Sprintf("package p\n\nfunc F%d() { F%d() }\n", i, (i+1)%stoppedPassFiles)
+		}},
+}
+
+func aliasConfig(dir string) string {
+	return `{"compilerOptions": {"baseUrl": ".", "paths": {"@lib/*": ["` + dir + `/*"]}}}`
+}
+
+func stoppedPassRegistry() *parser.Registry {
+	reg := newTestRegistry()
+	reg.Register(languages.NewTypeScriptExtractor())
+	return reg
+}
+
+// newStoppedPass indexes a case, leaves its change on disk and returns the
+// paths a watcher batch would name.
+func newStoppedPass(t *testing.T, at int) (*MultiIndexer, []string, *observer.ObservedLogs) {
+	t.Helper()
+	tc := stoppedPassCases[at]
+	root := t.TempDir()
+	write := func(name, content string) {
+		path := filepath.Join(root, name)
+		require.NoError(t, os.MkdirAll(filepath.Dir(path), 0o755))
+		require.NoError(t, os.WriteFile(path, []byte(content), 0o600))
+	}
+	if tc.config[0] != "" {
+		write("tsconfig.json", tc.config[0])
+		write("one/helper.ts", "export function helper() { return 1; }\n")
+		write("two/helper.ts", "export function helper() { return 2; }\n")
+	}
+	name := func(i int) string { return fmt.Sprintf("f%03d%s", i, tc.ext) }
+	for i := range stoppedPassFiles {
+		write(name(i), tc.before(i))
+	}
+	cm := newTestConfigManager(t)
+	cm.Global().ReplaceRepos([]config.RepoEntry{{Path: root, Name: "repo"}})
+	core, logs := observer.New(zap.InfoLevel)
+	mi := NewMultiIndexer(openTestSqlite(t), stoppedPassRegistry(), search.NewNull(), cm, zap.New(core))
+	mi.SetContractCoreRuntime(ContractCoreRuntimeHooks{})
+	_, err := mi.IndexAll()
+	require.NoError(t, err)
+	if tc.config[1] != "" {
+		write("tsconfig.json", tc.config[1])
+		return mi, []string{filepath.Join(root, "tsconfig.json")}, logs
+	}
+	saved := time.Now().Add(2 * time.Second)
+	paths := make([]string, stoppedPassFiles)
+	for i := range paths {
+		if tc.after != nil {
+			write(name(i), tc.after(i))
+		}
+		paths[i] = filepath.Join(root, name(i))
+		require.NoError(t, os.Chtimes(paths[i], saved, saved))
+	}
+	return mi, paths, logs
+}
+
+// A pass that ends partway says so once. It has nothing to report about the
+// files it never reached.
+func TestStoppedPassIsReportedOnce(t *testing.T) {
+	for i, tc := range stoppedPassCases {
+		t.Run(tc.name, func(t *testing.T) {
+			mi, paths, logs := newStoppedPass(t, i)
+			idx := mi.GetIndexer("repo")
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			chunks := 0
+			idx.warmupWriteBoundary = func() error {
+				if chunks++; chunks == 2 {
+					cancel()
+				}
+				return nil
+			}
+			err := idx.coordinateRepositoryMutation(ctx, OutputEntryWatcherPatchGraph, func() error {
+				_, err := mi.incrementalReindexRepoRawMode("repo", paths, incrementalPathMode{detectDeletions: true, returnResolutionRefusal: true})
+				return err
+			})
+			require.ErrorIs(t, err, context.Canceled)
+			require.Empty(t, logs.FilterMessage("incremental reindex: file failed after retry").All())
+			stops := logs.FilterMessage("incremental reindex: pass stopped, the remaining files stay stale").All()
+			require.Len(t, stops, 1)
+			require.Equal(t, context.Canceled.Error(), stops[0].ContextMap()["error"])
+			require.EqualValues(t, incrementalBatchFiles, stops[0].ContextMap()["finished_files"])
+			require.Empty(t, LoadFileIndexFailures(idx.graph, "repo"), "nothing is wrong with these files")
+		})
+	}
+}

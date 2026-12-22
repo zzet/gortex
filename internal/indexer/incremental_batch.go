@@ -276,21 +276,21 @@ func (idx *Indexer) reindexIncrementalFilesBatched(
 		staleFiles, markerBatch, surfaceFirstVersionChange,
 	)
 	invalidation.Merge(passPlan)
+	if refused := idx.batchRefusal(); refused != nil {
+		// The caller fails the pass with this error. The files after the
+		// refused chunk were never tried: nothing is wrong with them, they
+		// stay stale, and a retry here would only meet the same refusal.
+		if len(reparsed) > 0 {
+			idx.reparsedThisRun.Store(true)
+		}
+		idx.logger.Warn("incremental reindex: pass stopped, the remaining files stay stale",
+			zap.String("repo", idx.repoPrefix), zap.Int("finished_files", len(staleFiles)-len(failed)),
+			zap.Int("remaining_files", len(failed)), zap.Error(refused))
+		return invalidation, reparsed, failed, versionChanged
+	}
 	for _, filePath := range failed {
 		idx.logger.Debug("incremental reindex: failed to index file",
 			zap.String("file", filePath), zap.Error(idx.fileIndexFailureError(filePath)))
-	}
-	if idx.bindingWriteErr != nil || errors.Is(idx.batchRefusal(), store_sqlite.ErrWarmupWALPressure) {
-		// The reconcile already fails with either error (its caller returns
-		// it before using the result). A retry pass would only meet the same
-		// refusal — after a second full wait for WAL pressure, or with the
-		// binding write error still set, poisoning every file it touched.
-		// The first pass's file-failure notes are kept rather than cleared by
-		// a retry. Only a warm reconcile's own indexer has the boundary, and
-		// a failed reconcile never installs it, so leaving its reparsedThisRun
-		// unraised loses nothing. A contract restatement error keeps the
-		// retry pass and the flag.
-		return invalidation, reparsed, failed, versionChanged
 	}
 	if len(failed) == 0 {
 		if len(reparsed) > 0 {
@@ -357,6 +357,13 @@ func (idx *Indexer) reindexIncrementalStalePass(
 	for start := 0; start < len(files); {
 		if idx.warmupWriteBoundary != nil {
 			if err := idx.warmupWriteBoundary(); err != nil {
+				idx.contractRestatementErr = err
+				return plan, reparsed, append(failed, files[start:]...), versionChanged
+			}
+		}
+		if journal := idx.contractCoreInputs; journal != nil {
+			// Nothing can be written once the mutation has ended.
+			if err := journal.ctx.Err(); err != nil {
 				idx.contractRestatementErr = err
 				return plan, reparsed, append(failed, files[start:]...), versionChanged
 			}
