@@ -4281,7 +4281,11 @@ func (w *Watcher) patchGraphPointAttempt(
 	if !current {
 		return errMutationSuperseded
 	}
-	w.readPointInputs(path)
+	if !receiptChecked {
+		// The startup replay patches its files one after another, so a read
+		// for one of them would delay all the others.
+		w.readPointInputs(path)
+	}
 	landing := &catchupLanding{watcher: w, path: path, generation: generation, publication: publication}
 	var err error
 	for {
