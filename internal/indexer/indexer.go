@@ -6185,6 +6185,11 @@ func (idx *Indexer) indexFile(
 		reuseIdx, priorUnresolved = nil, nil
 	}
 	pruneJSReuseForStage(graphPath, reuseIdx, priorNodes, result.Nodes, result.Edges, idx.nuxtBindingChecker())
+	if len(reuseIdx) > 0 {
+		addedNames := make(map[string]struct{})
+		collectAddedNames(addedNames, priorNodes, result.Nodes)
+		dropReuseOfAddedNames(reuseIdx, addedNames)
+	}
 	if reused := applyResolvedOutEdges(idx.graph, result.Edges, reuseIdx, newNodeIDs); reused > 0 {
 		idx.logger.Debug("indexer: reused prior resolutions",
 			zap.Int("edges", reused), zap.String("file", graphPath))
