@@ -3930,7 +3930,13 @@ func (mi *MultiIndexer) incrementalEvictRepoRaw(repoPrefix, path string) (nodesR
 	finishTopologyMutation := reach.BeginRepoTopologyMutation(mi.graph, repoPrefix)
 	topologyChanged := true
 	var topologyFrontier []string
-	defer func() { finishTopologyMutation(topologyChanged, topologyFrontier) }()
+	carried := idx.finishParkedCatchup()
+	defer func() {
+		if carried {
+			topologyChanged, topologyFrontier = true, nil
+		}
+		finishTopologyMutation(topologyChanged, topologyFrontier)
+	}()
 
 	eviction := idx.evictFileIncrementalRaw(path)
 	result := eviction.result
@@ -4005,9 +4011,10 @@ func (mi *MultiIndexer) incrementalReindexRepoRawMode(repoPrefix string, paths [
 	gate := mode.publication.beginPatchLap(patchGateWait)
 	finishTopologyMutation := reach.BeginRepoTopologyMutation(mi.graph, repoPrefix)
 	gate.end()
-	topologyChanged := true
-	var topologyFrontier []string
-	defer func() { finishTopologyMutation(topologyChanged, topologyFrontier) }()
+	topology := &catchupTopology{unknown: true}
+	defer func() {
+		finishTopologyMutation(topology.changed || topology.unknown, topology.repoFrontier())
+	}()
 
 	goModChanged := false
 	for _, path := range paths {
@@ -4019,27 +4026,44 @@ func (mi *MultiIndexer) incrementalReindexRepoRawMode(repoPrefix string, paths [
 			break
 		}
 	}
-	result, receipt, batch, err := idx.incrementalReindexPathsWithReceiptMode(meta.RootPath, paths, mode)
+	var own *catchupWork
+	result, err := idx.applyAndRunCatchup(meta.RootPath, paths, mode, topology, func(work *catchupWork) *catchupRun {
+		own = work
+		work.goModChanged = work.goModChanged || goModChanged
+		return mi.startRepoCatchup(repoPrefix, idx, work)
+	})
 	if err != nil {
-		return nil, fmt.Errorf("reindexing %s: %w", meta.RootPath, err)
+		if result == nil {
+			return nil, fmt.Errorf("reindexing %s: %w", meta.RootPath, err)
+		}
+		return result, err
 	}
-
-	// Run the same-repo and cross-repo resolver tails exactly once after the
-	// bounded parse/evict batch. Complete mutation receipts provide the precise
-	// changed/definition file frontier; only an incomplete receipt falls back to
-	// conservative scoped-global resolution. Derived invalidations run once
-	// below after both binding layers are current.
-	frontier, repairedFiles, repairedAll := mi.resolveIncrementalRepoMutationMode(
-		repoPrefix, result, receipt, batch, mode.exactPointSemantic,
-	)
-	// Module changes and full retracks may rebind edges outside the frontier.
-	if !goModChanged && !result.FullRetrack {
-		topologyFrontier = frontier
+	if result.catchupParked {
+		// The parked tail publishes the metadata again with its own counts.
+		mi.publishIncrementalRepoMetadata(repoPrefix, idx, result)
 	}
+	if edits := mode.sourceEditReads; edits != nil && own != nil {
+		edits.tailErr = own.batch.resolution.catchupErr
+		if edits.tailErr == nil && own.batch.pointRebindRefused {
+			edits.tailErr = resolver.ErrReindexWriteRefused
+		}
+		for _, path := range result.FailedFiles {
+			delete(edits.files, idx.relKey(path))
+		}
+	}
+	return result, nil
+}
 
-	mtimes := mode.publication.beginPatchLap(patchMtimes)
+// publishIncrementalRepoMetadata records one incremental pass's counts and
+// file mtimes as the repository's live metadata.
+func (mi *MultiIndexer) publishIncrementalRepoMetadata(repoPrefix string, idx *Indexer, result *IndexResult) {
 	fileMtimes := idx.publishFileMtimes()
 	mi.mu.Lock()
+	defer mi.mu.Unlock()
+	meta := mi.repos[repoPrefix]
+	if meta == nil {
+		return
+	}
 	mi.repos[repoPrefix] = &RepoMetadata{
 		RepoPrefix:    repoPrefix,
 		RootPath:      meta.RootPath,
@@ -4058,40 +4082,43 @@ func (mi *MultiIndexer) incrementalReindexRepoRawMode(repoPrefix string, paths [
 		// callers that key behaviour off it.
 		IsWorktree: meta.IsWorktree,
 	}
-	mi.mu.Unlock()
-	mtimes.end()
+}
 
-	if mode.onRelations != nil && len(result.FailedFiles) == 0 {
-		mode.onRelations(batch.pointRebindRefused || result.resolutionErr != nil)
-	}
-	idx.observeIncrementalCatchup("derived", result.DerivedInvalidation.Files)
-	result.derivedWAL = mode.runDerivedPatchLap(mi.graph, func() {
-		mi.runIncrementalDerivedPassesWithPriorTopologyHeld(context.Background(), map[string]DerivedInvalidationPlan{
-			repoPrefix: result.DerivedInvalidation,
-		}, result.capabilityPrior)
+// startRepoCatchup plans the same-repo and cross-repo resolver tails, the
+// metadata publication and the derived passes of one applied mutation. Each
+// runs exactly once after the bounded parse/evict batch. Complete mutation
+// receipts provide the precise changed/definition file frontier; only an
+// incomplete receipt falls back to conservative scoped-global resolution.
+// Derived invalidations run once after both binding layers are current.
+func (mi *MultiIndexer) startRepoCatchup(repoPrefix string, idx *Indexer, work *catchupWork) *catchupRun {
+	result, mode := work.result, &work.mode
+	tail := mi.planIncrementalRepoResolution(repoPrefix, result, work.receipt, work.batch, mode.exactPointSemantic)
+	run := &catchupRun{work: work, steps: tail.steps}
+	run.steps = append(run.steps, func() {
+		// Module changes and full retracks may rebind edges outside the frontier.
+		if !work.goModChanged && !result.FullRetrack {
+			run.frontier = tail.crossRepoFrontier
+		}
+		mtimes := work.batch.publicationStamps().beginPatchLap(patchMtimes)
+		mi.publishIncrementalRepoMetadata(repoPrefix, idx, result)
+		mtimes.end()
+
+		work.publishRelations()
+		idx.observeIncrementalCatchup("derived", result.DerivedInvalidation.Files)
+		result.derivedWAL = mode.runDerivedPatchLap(mi.graph, func() {
+			mi.runIncrementalDerivedPassesWithPriorTopologyHeld(context.Background(), map[string]DerivedInvalidationPlan{
+				repoPrefix: result.DerivedInvalidation,
+			}, result.capabilityPrior)
+		})
+		if mode.onRepairedFiles != nil && result.resolutionErr == nil && (tail.repairedAll || len(tail.repairedFiles) > 0) {
+			mode.onRepairedFiles(idx.absPathsForGraphPaths(tail.repairedFiles), tail.repairedAll)
+		}
 	})
-	if mode.onRepairedFiles != nil && (result == nil || result.resolutionErr == nil) && (repairedAll || len(repairedFiles) > 0) {
-		mode.onRepairedFiles(idx.absPathsForGraphPaths(repairedFiles), repairedAll)
+	run.finish = func() error {
+		run.topologyChanged = incrementalTopologyChanged(result)
+		return idx.finishCatchupResolution(work)
 	}
-
-	topologyChanged = incrementalTopologyChanged(result)
-	batch.resolution.returnRefusal = mode.returnResolutionRefusal
-	if err := idx.finishResolutionPass(batch.resolution); err != nil {
-		return result, err
-	}
-	if mode.returnResolutionRefusal && result != nil && errors.Is(result.resolutionErr, resolver.ErrReindexWriteRefused) {
-		return result, result.resolutionErr
-	}
-	if edits := mode.sourceEditReads; edits != nil {
-		edits.tailErr = batch.resolution.catchupErr
-		if edits.tailErr == nil && batch.pointRebindRefused {
-			edits.tailErr = resolver.ErrReindexWriteRefused
-		}
-		for _, path := range result.FailedFiles {
-			delete(edits.files, idx.relKey(path))
-		}
-	}
-	return result, nil
+	return run
 }
 
 // PrefixCollisionError reports a prefix already owned by another repository.

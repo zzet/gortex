@@ -248,6 +248,14 @@ func (b *reparsePendingEnrichmentBatch) recordCatchupErr(err error) {
 }
 
 type reparsePendingEnrichmentBatch struct {
+	// overtaken and bodyOvertaken serve a point attempt whose file changed
+	// again before its version check (incrementalPathMode.overtaken).
+	overtaken     func() bool
+	bodyOvertaken bool
+	bodyRead      fileReadVersion // of the last single-file apply
+	// endBookkeeping ends the open bookkeeping lap (openBookkeepingLap).
+	endBookkeeping func()
+
 	pointPublicationTarget    string
 	pointPublicationCommitted bool
 

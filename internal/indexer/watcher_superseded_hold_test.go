@@ -41,6 +41,7 @@ func TestSupersededPointAttemptReleasesLaneAfterItsApply(t *testing.T) {
 	registry.Register(languages.NewGoExtractor())
 	idx := New(store, registry, config.Default().Index, logger)
 	idx.resolver.SetLogger(logger)
+	idx.SetRepoPrefix("repo") // work may only be parked under a durable per-repository record
 	t.Cleanup(idx.Close)
 	_, err = idx.Index(root)
 	require.NoError(t, err)
@@ -72,9 +73,9 @@ func TestSupersededPointAttemptReleasesLaneAfterItsApply(t *testing.T) {
 		require.NoError(t, awaitMutationRetryResult(t, ticket).Err)
 	}
 	for _, name := range []string{"Earlier", "Later"} {
-		edges := db.GetOutEdges("main.go::" + name)
+		edges := db.GetOutEdges("repo/main.go::" + name)
 		require.Len(t, edges, 1)
-		require.Equal(t, "main.go::Target", edges[0].To, "both calls must end resolved")
+		require.Equal(t, "repo/main.go::Target", edges[0].To, "both calls must end resolved")
 		require.False(t, graph.IsUnresolvedTarget(edges[0].To))
 	}
 
