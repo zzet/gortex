@@ -179,8 +179,12 @@ func daemonFreshnessDefaultRuntimeCase(t *testing.T, baselineOnly bool, pendingC
 	// source witness is a different state and is not credited by this test.
 	baselineCtx, baselineCancel := context.WithTimeout(ctx, 5*time.Second)
 	defer baselineCancel()
+	// The default local acknowledgement returns before relations publish, so
+	// the baseline asks for them on the edit itself, as an agent would.
 	edit := daemonFreshnessCall(t, s, baselineCtx, 10, "write_file", map[string]any{
 		"path": filepath.Join(root, "target.go"), "content": "package p\nfunc Target() int { return 2 }\n", "format": "json",
+		"require_fresh": true, "freshness_scope": "relations",
+		"wait_deadline": time.Now().Add(4 * time.Second).Format(time.RFC3339Nano),
 	})
 	receipt, ok := edit["mutation_receipt"].(string)
 	require.True(t, ok)
@@ -270,7 +274,12 @@ func daemonFreshnessDefaultRuntimeCase(t *testing.T, baselineOnly bool, pendingC
 	// write/status winner and all four accepted source receipts above establish
 	// that prior publication; the ordinary full C5 still takes its original id12.
 	if pendingCase == "unknown_pending_bytes" {
-		require.Equal(t, true, edit["reindexed"])
+		// Graph freshness and the applied generation come from the
+		// mutation_status reply, which waited with require_fresh. The edit
+		// itself waited only for the relations tier; its reindexed flag and
+		// applied_generation are set once the whole receipt completes,
+		// derived tier included, so the edit can reply before they are.
+		require.Equal(t, "fresh", status["graph_status"])
 		require.Equal(t, true, status["found"])
 		require.Equal(t, true, status["graph_status_terminal"])
 		require.Equal(t, receipt, status["receipt"])
@@ -278,8 +287,7 @@ func daemonFreshnessDefaultRuntimeCase(t *testing.T, baselineOnly bool, pendingC
 		require.True(t, known)
 		require.Positive(t, applied)
 		require.Equal(t, edit["reindex_generation"], applied)
-		require.Equal(t, edit["applied_generation"], applied)
-		t.Logf("ACTUAL_UNKNOWN_NEGATIVE_PRIOR_PUBLICATION receipt=%s reindexed=true terminal=true winning_generation=%.0f relations_at=%s accepted_source_receipts=4 positive_id12_NOT_SENT", receipt, applied, relationsAt)
+		t.Logf("ACTUAL_UNKNOWN_NEGATIVE_PRIOR_PUBLICATION receipt=%s graph_status=fresh terminal=true winning_generation=%.0f relations_at=%s accepted_source_receipts=4 positive_id12_NOT_SENT", receipt, applied, relationsAt)
 		gate.arm()
 		daemonFreshnessPendingPreparationCase(t, ctx, s, root, w, gate, baselineCtx, pendingCase)
 		return

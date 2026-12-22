@@ -111,7 +111,12 @@ func (s *Server) pendingTextFiles(ctx context.Context, resolved ResolvedScope, p
 	return files, nil
 }
 
-func (s *Server) scanPendingTextFiles(ctx context.Context, files []pendingTextFile, query string, expression *regexp.Regexp, limit int) (matches []enrichedTextMatch, excluded map[string]map[string]struct{}, err error) {
+func (s *Server) scanPendingTextFiles(ctx context.Context, files []pendingTextFile, query string, expression *regexp.Regexp, limit int, usage *sourceTextUsage) (matches []enrichedTextMatch, excluded map[string]map[string]struct{}, err error) {
+	matches, excluded, _, err = s.scanPendingTextFilesWithProofs(ctx, files, query, expression, limit, usage)
+	return matches, excluded, err
+}
+
+func (s *Server) scanPendingTextFilesWithProofs(ctx context.Context, files []pendingTextFile, query string, expression *regexp.Regexp, limit int, usage *sourceTextUsage) (matches []enrichedTextMatch, excluded map[string]map[string]struct{}, proofs map[string]textFileProof, err error) {
 	matches = make([]enrichedTextMatch, 0)
 	excluded = make(map[string]map[string]struct{})
 	var active *pendingTextRoot
@@ -119,27 +124,26 @@ func (s *Server) scanPendingTextFiles(ctx context.Context, files []pendingTextFi
 	defer func() {
 		if active != nil {
 			if closeErr := active.close(ctx); closeErr != nil {
-				matches, excluded, err = nil, nil, errors.Join(err, closeErr)
+				matches, excluded, proofs, err = nil, nil, nil, errors.Join(err, closeErr)
 			}
 		}
 	}()
-	total := 0
 	verificationBuffer := make([]byte, 32<<10)
 	for _, file := range files {
 		if err := ctx.Err(); err != nil {
-			return nil, nil, err
+			return nil, nil, nil, err
 		}
 		if activeOwner != file.indexer {
 			if active != nil {
 				closeErr := active.close(ctx)
 				active = nil
 				if closeErr != nil {
-					return nil, nil, closeErr
+					return nil, nil, nil, closeErr
 				}
 			}
 			active, err = openPendingTextRootForScan(file.indexer.RootPath())
 			if err != nil {
-				return nil, nil, err
+				return nil, nil, nil, err
 			}
 			activeOwner = file.indexer
 		}
@@ -148,32 +152,40 @@ func (s *Server) scanPendingTextFiles(ctx context.Context, files []pendingTextFi
 			excluded[prefix] = make(map[string]struct{})
 		}
 		excluded[prefix][file.relative] = struct{}{}
-		budget := min(int64(64<<20), int64(sourceSearchMaxBytes-total))
-		if budget <= 0 {
-			return nil, nil, fmt.Errorf("%w: pending byte bound", indexer.ErrSourceSearchBudget)
+		budget, err := usage.nextReadLimit()
+		if err != nil {
+			return nil, nil, nil, err
 		}
+		usage.files++
 		raw, evidence, err := active.read(ctx, file.relative, nil, budget, verificationBuffer)
 		if errors.Is(err, os.ErrNotExist) && pendingTextPathAbsent(file.abs, file.indexer.RootPath()) {
 			continue
 		} // actual absence masks old postings too
 		if err != nil {
-			return nil, nil, fmt.Errorf("current pending text unavailable: %w", err)
+			return nil, nil, nil, fmt.Errorf("current pending text unavailable: %w", err)
 		}
 		if !(viewPathRoot{root: file.indexer.RootPath()}).contains(evidence.resolvedPath) {
-			return nil, nil, fmt.Errorf("current pending text escapes owning repository")
+			return nil, nil, nil, fmt.Errorf("current pending text escapes owning repository")
 		}
-		total += len(raw)
+		usage.bytes += int64(len(raw))
 		// Verify every owned file even after the output page fills. A later file's
 		// read refusal must not silently turn into a complete old-corpus answer.
 		if len(matches) < limit {
-			current, err := s.scanSourceSearchText(ctx, file.indexer, file.abs, file.path, raw, query, expression, limit-len(matches))
+			current, err := s.scanSourceSearchText(ctx, file.indexer, file.abs, file.path, raw, query, expression, limit-len(matches), usage)
 			if err != nil {
-				return nil, nil, err
+				return nil, nil, nil, err
 			}
-			matches = append(matches, current...)
+			if len(current) > 0 {
+				if proofs == nil {
+					proofs = make(map[string]textFileProof, len(files))
+				}
+				gp := graphPathKey(file.path)
+				proofs[gp] = buildTextFileProofFromBytes(file.indexer, file.relative, gp, raw, true, true)
+				matches = append(matches, current...)
+			}
 		}
 	}
-	return matches, excluded, nil
+	return matches, excluded, proofs, nil
 }
 
 // Missing bytes mask old postings only when the missing path is still owned.

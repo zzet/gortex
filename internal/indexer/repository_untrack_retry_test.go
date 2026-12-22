@@ -1,9 +1,12 @@
+//go:build !gortex_indexer_sharded || gortex_indexer_shard1
+
 package indexer
 
 import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"strings"
 	"sync"
 	"testing"
@@ -11,82 +14,10 @@ import (
 
 	"go.uber.org/zap"
 
+	"github.com/zzet/gortex/internal/config"
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
 )
-
-var (
-	errInjectedRepositoryPurge  = errors.New("injected repository purge failure")
-	errInjectedVectorRefresh    = errors.New("injected vector refresh failure")
-	errInjectedAllGenerationRun = errors.New("injected all-generation eviction failure")
-	errInjectedConfigFinalize   = errors.New("injected config finalization failure")
-)
-
-type retryableRepositoryCleanupStore struct {
-	graph.Store
-
-	mu             sync.Mutex
-	purgeFailures  int
-	vectorFailures int
-	purgeCalls     int
-	vectorCalls    int
-}
-
-func (s *retryableRepositoryCleanupStore) PurgeRepo(prefix string) error {
-	s.mu.Lock()
-	s.purgeCalls++
-	if s.purgeFailures > 0 {
-		s.purgeFailures--
-		s.mu.Unlock()
-		return errInjectedRepositoryPurge
-	}
-	s.mu.Unlock()
-	if purger, ok := s.Store.(interface{ PurgeRepo(string) error }); ok {
-		return purger.PurgeRepo(prefix)
-	}
-	return nil
-}
-
-func (s *retryableRepositoryCleanupStore) ReplaceVectorCorpus(
-	ctx context.Context, prefix string, dims int, items []graph.VectorCorpusItem,
-) (graph.VectorCorpusStats, error) {
-	s.mu.Lock()
-	s.vectorCalls++
-	if s.vectorFailures > 0 {
-		s.vectorFailures--
-		s.mu.Unlock()
-		return graph.VectorCorpusStats{}, errInjectedVectorRefresh
-	}
-	s.mu.Unlock()
-	if installer, ok := s.Store.(graph.AtomicVectorCorpusInstaller); ok {
-		return installer.ReplaceVectorCorpus(ctx, prefix, dims, items)
-	}
-	return graph.VectorCorpusStats{Dims: dims}, nil
-}
-
-func (s *retryableRepositoryCleanupStore) VectorCorpusStats(
-	ctx context.Context, dims int,
-) (graph.VectorCorpusStats, error) {
-	if installer, ok := s.Store.(graph.AtomicVectorCorpusInstaller); ok {
-		return installer.VectorCorpusStats(ctx, dims)
-	}
-	return graph.VectorCorpusStats{}, nil
-}
-
-func (s *retryableRepositoryCleanupStore) VectorCorpusStatsForRepo(
-	ctx context.Context, prefix string, dims int,
-) (graph.VectorCorpusStats, error) {
-	if installer, ok := s.Store.(graph.AtomicVectorCorpusInstaller); ok {
-		return installer.VectorCorpusStatsForRepo(ctx, prefix, dims)
-	}
-	return graph.VectorCorpusStats{}, nil
-}
-
-func (s *retryableRepositoryCleanupStore) calls() (purge, vector int) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.purgeCalls, s.vectorCalls
-}
 
 type hiddenOptionalCleanupStore struct{ graph.Store }
 
@@ -310,8 +241,15 @@ func TestRepositoryCleanupSagaRetriesConfigWriteWithoutRepeatingPayloadPurge(t *
 	defer f.close()
 	ctx := context.Background()
 
-	configPath := f.cm.Global().ConfigPath()
-	f.cm.Global().SetConfigPath(t.TempDir()) // an existing directory cannot be atomically replaced by a file
+	// Keep the runtime's config path fixed. Its atomic file replacement must
+	// fail while a directory occupies the destination.
+	savedPath := f.cfgPath + ".before-untrack"
+	if err := os.Rename(f.cfgPath, savedPath); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(f.cfgPath, 0o700); err != nil {
+		t.Fatal(err)
+	}
 	counting := &retryableRepositoryCleanupStore{Store: f.store}
 	f.mi.graph = counting
 
@@ -319,7 +257,14 @@ func TestRepositoryCleanupSagaRetriesConfigWriteWithoutRepeatingPayloadPurge(t *
 	if err == nil || !strings.Contains(err.Error(), "writing global config") {
 		t.Fatalf("untrack config error = %v", err)
 	}
-	if !f.configLists(f.main) {
+	saved, err := config.LoadGlobal(savedPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if saved.FindRepoByPath(f.main) == nil {
+		t.Fatal("original persisted config omitted the tracked repository")
+	}
+	if f.cm.Global().FindRepoByPath(f.main) == nil {
 		t.Fatal("failed config write removed in-memory control-plane intent")
 	}
 	state, phases := cleanupStateSnapshot(t, f.mi, f.mainPrefix)
@@ -378,7 +323,9 @@ func TestRepositoryCleanupSagaRetriesConfigWriteWithoutRepeatingPayloadPurge(t *
 	// completed-cleanup guard. The contract fixes the outcome, not the driver:
 	// the failed entry retires exactly once, so the wait is on the journal, and
 	// a replay error only matters if the entry is still there when time runs out.
-	f.cm.Global().SetConfigPath(configPath)
+	if err := os.Remove(f.cfgPath); err != nil {
+		t.Fatal(err)
+	}
 	deadline := time.Now().Add(10 * time.Second)
 	for {
 		resumeErr := f.lc.rec.Resume(ctx)
@@ -393,6 +340,9 @@ func TestRepositoryCleanupSagaRetriesConfigWriteWithoutRepeatingPayloadPurge(t *
 			t.Fatalf("failed cleanup entry %s survived the config retry: %v", failedCleanupID, resumeErr)
 		}
 		time.Sleep(10 * time.Millisecond)
+	}
+	if info, err := os.Stat(f.cfgPath); err != nil || !info.Mode().IsRegular() {
+		t.Fatalf("config retry did not publish a regular file: stat=%v err=%v", info, err)
 	}
 	if f.configLists(f.main) {
 		t.Fatal("successful config retry retained removed repository intent")

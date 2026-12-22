@@ -1,3 +1,5 @@
+//go:build !gortex_mcp_sharded || gortex_mcp_shard1
+
 package mcp
 
 import (
@@ -9,6 +11,8 @@ import (
 
 	mcplib "github.com/mark3labs/mcp-go/mcp"
 	"github.com/stretchr/testify/require"
+
+	"github.com/zzet/gortex/internal/config"
 )
 
 func TestRegisteredRenameOriginalFullAcknowledgementKeepsProjection(t *testing.T) {
@@ -19,6 +23,7 @@ func TestRegisteredRenameOriginalFullAcknowledgementKeepsProjection(t *testing.T
 			pendingFileProjections = registry
 			t.Cleanup(func() { pendingFileProjections = previous })
 			s, root := setupRenameServer(t, renameTargetSrc, renameCallerSrc)
+			s.editAckMode = config.EditAckFull
 			t.Cleanup(s.indexer.Close)
 			session := "original-full-rename-" + tool
 			require.NoError(t, s.ConnectSession(session, func([]byte) error { return nil }))

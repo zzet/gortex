@@ -1,3 +1,5 @@
+//go:build !gortex_indexer_sharded || gortex_indexer_shard2
+
 package indexer
 
 import (
@@ -67,20 +69,6 @@ func restoreBuild(t *testing.T, store *store_sqlite.Store, repoDir string, sampl
 		t.Fatal("the save never landed: the case tests nothing")
 	}
 	return generation, err
-}
-
-// sampleOf takes repoDir's sample through a sampler of its own.
-func sampleOf(t *testing.T, repoDir string) (*gitstate.DirtySampler, gitstate.DirtySnapshot) {
-	t.Helper()
-	sampler, err := gitstate.NewDirtySampler(repoDir, "", "")
-	if err != nil {
-		t.Fatal(err)
-	}
-	before, err := sampler.Sample(context.Background())
-	if err != nil {
-		t.Fatal(err)
-	}
-	return sampler, before
 }
 
 // wantTorn fails unless the build was refused.
@@ -181,7 +169,7 @@ func tsAliasCheckout(t *testing.T, store *store_sqlite.Store) string {
 	builderGit(t, repoDir, "add", "-A")
 	builderGit(t, repoDir, "commit", "-m", "A")
 	builderIndex(t, store, repoDir)
-	if loadTSAliasCollection(repoDir) == nil {
+	if workingResolutionInputs(repoDir, nil).aliases == nil {
 		t.Fatal("no alias scope loaded: the case tests nothing")
 	}
 	builderWriteFile(t, repoDir, "pkg/a.go", "package pkg\n\nfunc A() int { return 2 }\n")
@@ -486,9 +474,9 @@ func TestACodeownersMovedAndRestoredTearsTheBuild(t *testing.T) {
 // indexed). What differs is only the wall-clock second the index ran at.
 //
 // The index also leaves one thing behind outside the store: the process-wide
-// alias-scope cache entry for the checkout's root, which a later build
-// resolves through instead of scanning the
-// working copy — a different proof path. checkout loads that entry at the
+// resolution-input cache entry for the checkout root. A later build may
+// resolve through that entry instead of scanning the working copy, which
+// is a different proof path. The checkout helper loads that entry at the
 // same point the index would have, so the builds take the same path.
 type sideInputBase struct {
 	db    []byte
@@ -583,22 +571,11 @@ func (b *sideInputBase) checkout(t *testing.T, name string) (*store_sqlite.Store
 	}
 	store := builderOpenStoreAt(t, path)
 	t.Cleanup(func() { _ = store.Close() })
-	loadTSAliasCollection(repoDir) // what the index of the committed tree caches
+	workingResolutionInputs(repoDir, nil) // what the index of the committed tree caches
 	builderWriteFile(t, repoDir, "pkg/a.go", sideInputEdit)
 	builderWriteFile(t, repoDir, "web/app.js", sideInputScriptEdit)
 	time.Sleep(2 * time.Second / 20) // past gitstate's change-stamp margin
 	return store, repoDir
-}
-
-// sampleStampsTrusted reports whether the checkout's filesystem gives the
-// change stamps the fence proves unrecorded reads by.
-func sampleStampsTrusted(t *testing.T, sampler *gitstate.DirtySampler, before gitstate.DirtySnapshot) bool {
-	t.Helper()
-	_, proven, err := sampler.ConfirmReadSetSettled(context.Background(), before, nil, nil, false, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return proven
 }
 
 // The guard on the read set's completeness, whichever reader a build reaches:

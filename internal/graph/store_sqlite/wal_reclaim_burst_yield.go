@@ -3,18 +3,28 @@ package store_sqlite
 import (
 	"context"
 	"errors"
+	"log"
 	"sync"
 	"sync/atomic"
+	"time"
 )
 
 var (
 	errWALReclaimEditBurst       = errors.New("store_sqlite: wal reclaim deferred: edit burst")
 	errWALReclaimInteractiveRead = errors.New("store_sqlite: wal reclaim deferred: interactive read")
+
+	// Last resort alone can resume after a continuously held marker, or
+	// after repeated deferrals even when different sessions trade markers.
+	walInteractiveReadStandDownMax           = 30 * time.Second
+	walReclaimInteractiveOverrideAfter int32 = 3
 )
 
 type walInteractiveReads struct {
-	mu     sync.Mutex // orders activation with writer and read-gate admission
-	active atomic.Int32
+	mu            sync.Mutex // orders activation/release with writer and read-gate admission
+	active        atomic.Int32
+	since         atomic.Int64 // first announcement in the current episode
+	standDownLog  atomic.Bool
+	lastResortDef atomic.Int32
 }
 
 // AnnounceInteractiveRead marks only an in-flight edit acknowledgement or the
@@ -26,23 +36,57 @@ func (s *Store) AnnounceInteractiveRead() func() {
 	}
 	state := &s.walReclaim.interactive
 	state.mu.Lock()
+	if state.active.Load() == 0 {
+		state.since.Store(time.Now().UnixNano())
+		state.standDownLog.Store(false)
+	}
 	state.active.Add(1)
 	state.mu.Unlock()
 	var once sync.Once
-	return func() { once.Do(func() { state.active.Add(-1) }) }
+	return func() {
+		once.Do(func() {
+			state.mu.Lock()
+			if state.active.Add(-1) == 0 {
+				state.since.Store(0)
+			}
+			state.mu.Unlock()
+		})
+	}
+}
+
+func (s *Store) interactiveReadYieldActiveFor(lastResort, override bool) bool {
+	state := &s.walReclaim.interactive
+	if state.active.Load() == 0 || (lastResort && override) {
+		return false
+	}
+	if lastResort {
+		if since := state.since.Load(); since != 0 {
+			if age := time.Since(time.Unix(0, since)); age > walInteractiveReadStandDownMax {
+				if state.standDownLog.CompareAndSwap(false, true) {
+					log.Printf("store_sqlite: WARN interactive read markers held for %s (count=%d); last-resort WAL reclaim resumes despite them",
+						age.Round(time.Second), state.active.Load())
+				}
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func (s *Store) interactiveReadYieldActive(res *walReclaimResult) bool {
+	return s.interactiveReadYieldActiveFor(res.lastResort, res.interactiveOverride)
 }
 
 func (s *Store) editBurstActive() bool {
-	return s.buildLaneBusy() || s.editIntentActive() || s.writeWanted()
+	return s.buildLaneBusy() || s.editIntentActive() || s.writeDemandCause() != nil
 }
 
 func (r *walReclaimResult) burstException() bool {
 	return r.bulkCompletion || r.hardCap || r.lastResort
 }
 
-// Writer demand keeps its existing first-cause precedence. Edit bursts and
-// interactive reads remain independent, so removing the former policy never
-// removes the latter, including from hard-cap and bulk-completion attempts.
+// Writer demand keeps its first-cause precedence. Interactive reads win
+// independently of edit demand, except for a last resort past stand-down.
 func (s *Store) reclaimYieldCause(ctx context.Context, r *walReclaimResult) error {
 	if r.closedGateSeed {
 		return nil
@@ -55,7 +99,7 @@ func (s *Store) reclaimYieldCause(ctx context.Context, r *walReclaimResult) erro
 			return demand
 		}
 	}
-	if s.walReclaim.interactive.active.Load() > 0 {
+	if s.interactiveReadYieldActive(r) {
 		r.deferredInteractiveRead = true
 		r.reason = "interactive_read"
 		return errWALReclaimInteractiveRead
@@ -75,8 +119,8 @@ func (s *Store) reclaimCompletionCause(ctx context.Context, r *walReclaimResult)
 	completionBurst := s.editBurstActive()
 	if r.warmupShrink && s.warmupWALWaiters.Load() > 0 {
 		// The producer holds no store lock while it waits for this shrink.
-		// Exempt only its build lane, never writer demand or interactive reads.
-		completionBurst = s.writeWanted() || s.editIntentActive()
+		// Exempt its build lane; competing writers and interactive reads still win.
+		completionBurst = s.writeDemandCause() != nil
 	}
 	if !r.burstException() && completionBurst {
 		r.deferredEditBurst = true
@@ -102,6 +146,11 @@ func (s *Store) lockWALReclaimWriter(ctx context.Context, r *walReclaimResult) e
 		state.mu.Unlock()
 		s.writeMu.Unlock()
 		return err
+	}
+	// A pressure override may finish on the open-gate path if the lane
+	// goes idle during the copy. Both paths charge the first admission.
+	if r.leaseOverride && r.pressure && r.completionAt == 0 {
+		r.completionAt = time.Now().UnixNano()
 	}
 	s.writeMu.beginReclaim(s.editBurstActive())
 	check := s.editBurstActive

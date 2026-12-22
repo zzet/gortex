@@ -335,9 +335,14 @@ func DependencyRevisionRosterScoped(
 	if err := lease.ValidateCurrent(); err != nil {
 		return nil, fmt.Errorf("%w: roster is no longer current: %w", ErrDependencyRevisionIncomplete, err)
 	}
+	admits := func(repoPrefix string) bool { return inScope == nil || inScope(repoPrefix) }
+	for _, prefix := range lease.TransferringPrefixes() {
+		if admits(prefix) {
+			return nil, fmt.Errorf("%w: in-scope repository %s is changing owners", ErrDependencyRevisionIncomplete, prefix)
+		}
+	}
 	dedicated := lease.DedicatedOwners()
 	raw := lease.RawRegistrations()
-	admits := func(repoPrefix string) bool { return inScope == nil || inScope(repoPrefix) }
 	out := make([]DependencyRevisionRepository, 0, len(dedicated)+len(raw))
 	for _, owner := range dedicated {
 		if !admits(owner.RepoPrefix) {
@@ -942,7 +947,7 @@ func (s dependencyCohortSource) describe(ctx context.Context) (DependencyRevisio
 	if s.Counters != nil {
 		s.Counters.RosterAcquisitions.Add(1)
 	}
-	lease, err := s.Leases.AcquireRepositoryRoster()
+	lease, err := s.Leases.AcquireRepositoryRosterForOwner(bareOwnerRecoveryDrain(ctx, s.Target.RepoPrefix))
 	if err != nil {
 		return DependencyRevisionInputs{}, fmt.Errorf("%w: acquire the repository roster: %w",
 			ErrDependencyRevisionIncomplete, err)

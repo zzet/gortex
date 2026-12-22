@@ -11,7 +11,8 @@ import (
 // Register one immutable deterministic function before any store connections
 // open. The SQL CASE guard calls it only for candidate metadata; ordinary flat
 // edges stay entirely inside SQLite. No function or state is persisted.
-// SQL passes BLOB arguments because the driver truncates copied TEXT at NUL.
+// Either argument may arrive as TEXT or BLOB. The driver hands TEXT with an
+// embedded NUL to the function whole, so the SQL needs no casts.
 func init() {
 	sqlite.MustRegisterDeterministicScalarFunction("gortex_outline_via_is", 2, outlineViaSQL)
 }

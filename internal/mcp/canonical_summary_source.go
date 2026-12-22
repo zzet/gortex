@@ -23,6 +23,10 @@ type canonicalSummarySource struct {
 	stamp                               diskStamp
 	bytes                               []byte
 	registry                            *projectionSnapshot
+	metadataTimeoutRegistry             *projectionSnapshot // observation awaiting an indexed content check
+	// nodes are the definitions already parsed from bytes when a routed view
+	// supplied the proof. Nil means they are parsed only if they are needed.
+	nodes []*graph.Node
 }
 
 // canonicalSummaryDefinitions supplies only file definitions when a checked
@@ -41,19 +45,67 @@ func (s *Server) canonicalSummaryDefinitions(ctx context.Context, graphPath stri
 	if !ok {
 		return nil
 	}
-	projection, err := idx.ProjectSource(ctx, proof.abs, proof.bytes)
-	if err != nil || projection.GraphPath != graphPath || !projection.ParseChecked || projection.ParseErrors != 0 || ctx.Err() != nil {
-		return nil
+	nodes := proof.nodes
+	if nodes == nil {
+		projection := checkedSummaryProjection(ctx, idx, proof)
+		if projection == nil {
+			return nil
+		}
+		nodes = projection.Nodes
 	}
 	if !s.canonicalSummaryBytesHold(ctx, proof) {
 		return nil
 	}
-	return &query.SubGraph{Nodes: projection.Nodes}
+	return &query.SubGraph{Nodes: nodes}
+}
+
+func checkedSummaryProjection(ctx context.Context, idx *indexer.Indexer, source *canonicalSummarySource) *indexer.Projection {
+	projection, err := idx.ProjectSource(ctx, source.abs, source.bytes)
+	if err != nil || projection.GraphPath != source.graphPath || !projection.ParseChecked || projection.ParseErrors != 0 || ctx.Err() != nil {
+		return nil
+	}
+	return projection
 }
 
 // summaryStoreDefinitionsBudget caps the second checked store scope that
 // reads a summary's own definition rows after the 30ms bundle expired.
 const summaryStoreDefinitionsBudget = 100 * time.Millisecond
+
+// summaryDefinitionsAfterMetadataTimeout completes the failed content check
+// within the existing store-busy rescue budget. The definition rows come from
+// the same observed bytes as the content check, without borrowing store rows
+// from a different snapshot.
+func (s *Server) summaryDefinitionsAfterMetadataTimeout(ctx context.Context, graphPath string, observation *canonicalSummarySource) *query.SubGraph {
+	if observation.metadataTimeoutRegistry == nil || observation.graphPath != graphPath ||
+		requestDeferredProjectionFiles(ctx)[graphPath] != "external_write" || ctx.Err() != nil {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(ctx, summaryStoreDefinitionsBudget)
+	defer cancel()
+	proof := *observation
+	proof.registry = observation.metadataTimeoutRegistry
+	idx, ok := s.canonicalSummarySelectionHolds(ctx, graphPath, &proof)
+	if !ok {
+		return nil
+	}
+	// The checked projection admits only coordinate-stable source preparation.
+	projection := checkedSummaryProjection(ctx, idx, &proof)
+	if projection == nil {
+		return nil
+	}
+	current, rel := s.indexerForRel(graphPath)
+	if current != idx {
+		return nil
+	}
+	matches, err := idx.IndexedContentMatchesContext(ctx, rel, proof.bytes)
+	if err != nil || !matches {
+		return nil
+	}
+	if _, ok := s.canonicalSummarySelectionHolds(ctx, graphPath, &proof); !ok || !s.canonicalSummaryBytesHold(ctx, &proof) {
+		return nil
+	}
+	return &query.SubGraph{Nodes: projection.Nodes}
+}
 
 // storeSummaryDefinitions reads only the file's own definition rows in a
 // second checked, revision-validated store scope with its own budget, capped
@@ -77,6 +129,32 @@ func (s *Server) storeSummaryDefinitions(ctx context.Context, reader graph.Reade
 		return nil
 	})
 	if err != nil || len(nodes) == 0 || !s.canonicalSummaryBytesHold(ctx, proof) {
+		return nil
+	}
+	return &query.SubGraph{Nodes: nodes, TotalNodes: len(nodes)}
+}
+
+// deferredSummaryDefinitions reads the file's last published definition rows
+// in a second checked store scope when the request deferred its projection of
+// the file (another write moved it, the projection budget ran out, or a storm
+// is queued) and its 30ms store read expired. These are the rows an unbusy
+// read serves for a deferred file, and the reply keeps the same pending label
+// naming the deferral, so they never pass for the current bytes. A request
+// holding its own layer for the file, or a refused scope, serves no rows.
+// Edges and dependents stay omitted.
+func (s *Server) deferredSummaryDefinitions(ctx context.Context, reader graph.Reader, graphPath string) *query.SubGraph {
+	if reason := requestDeferredProjectionFiles(ctx)[graphPath]; reason != "external_write" && reason != "storm" {
+		return nil
+	}
+	if ctx.Err() != nil || requestLocalFileLayer(ctx, graphPath) != nil {
+		return nil
+	}
+	var nodes []*graph.Node
+	err := withCheckedStoreRows(ctx, reader, summaryStoreDefinitionsBudget, func(rows graph.FileEditingContextRows) error {
+		nodes = rows.GetFileNodes(graphPath)
+		return nil
+	})
+	if err != nil || len(nodes) == 0 {
 		return nil
 	}
 	return &query.SubGraph{Nodes: nodes, TotalNodes: len(nodes)}

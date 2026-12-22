@@ -2,7 +2,6 @@ package lsp
 
 import (
 	"container/list"
-	"fmt"
 	"os"
 	"sync"
 )
@@ -104,16 +103,16 @@ func (s *docSession) acquire(c *Client, absPath string) ([]byte, func(), error) 
 		s.perClient[c] = cd
 	}
 
-	// A document under a directory with its own build server config is
-	// never sent: opening it would make sourcekit-lsp discover that
-	// directory as a workspace and run the config's command. Checked even
+	// A document under a directory with its own build server config, or
+	// under build files that are not committed, is never sent: opening it
+	// would make the server load that build and run its code. Checked even
 	// when no didOpen is sent, since a position request names the file too.
 	if s.root != "" {
 		if s.buildServerDirs == nil {
 			s.buildServerDirs = map[string]string{}
 		}
-		if reason, refused := s.p.documentBuildServerRefusal(s.root, absPath, s.buildServerDirs); refused {
-			return nil, func() {}, fmt.Errorf("%w: %s", ErrLocalBuildServerRefused, reason)
+		if err := s.p.documentBuildServerRefusal(s.root, absPath, s.buildServerDirs); err != nil {
+			return nil, func() {}, err
 		}
 	}
 

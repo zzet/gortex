@@ -1,3 +1,5 @@
+//go:build !gortex_mcp_sharded || gortex_mcp_shard1
+
 package mcp
 
 import (
@@ -7,7 +9,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"runtime"
 	"sync"
 	"testing"
 	"time"
@@ -23,6 +24,7 @@ import (
 	"github.com/zzet/gortex/internal/pathkey"
 	"github.com/zzet/gortex/internal/query"
 	"github.com/zzet/gortex/internal/tokens"
+	"github.com/zzet/gortex/internal/viewmetrics"
 )
 
 func TestRegisteredFullAckSummaryReturnsOwnDefinitionOnStoreDeadline(t *testing.T) {
@@ -173,19 +175,60 @@ func testRegisteredFullAckSummaryStoreDeadline(t *testing.T, scenario string) {
 	// Activate actual SQLite reader holders only in the checked summary bundle,
 	// after the request has independently selected its canonical file view.
 	var holders sync.WaitGroup
-	count := min(runtime.NumCPU(), 4)
+	count := sqliteInteractivePoolCapacity()
+	interactivePool := func() (inUse, waits int64) {
+		var sample viewmetrics.Snapshot
+		sql.AppendReaderPoolMetrics(&sample)
+		return sample.Gauges["store_reader_inuse{pool=interactive}"],
+			sample.Durations["store_reader_wait_seconds{pool=interactive}"].Count
+	}
+	var beforeInteractiveWaits, interactiveWaits int64
+	started := 0
 	release := make(chan struct{})
-	backend.release = sync.OnceFunc(func() { close(release) })
+	backend.release = sync.OnceFunc(func() {
+		if started > 0 {
+			_, after := interactivePool()
+			interactiveWaits = after - beforeInteractiveWaits
+		}
+		close(release)
+	})
 	backend.join = holders.Wait
 	t.Cleanup(func() {
 		backend.release()
 		backend.join()
 	})
 	holderErrors := make(chan error, count)
+	entered := make(chan struct{}, count)
+	startHolders := func(n int) error {
+		if n <= 0 {
+			return nil
+		}
+		started += n
+		for range n {
+			holders.Go(func() {
+				holderErrors <- sql.WithFileEditingContextReader(t.Context(), func(context.Context, graph.FileEditingContextRows) error {
+					entered <- struct{}{}
+					<-release
+					return nil
+				})
+			})
+		}
+		timer := time.NewTimer(5 * time.Second)
+		defer timer.Stop()
+		for range n {
+			select {
+			case <-entered:
+			case <-t.Context().Done():
+				return t.Context().Err()
+			case <-timer.C:
+				return fmt.Errorf("interactive reader holder did not acquire pool slot")
+			}
+		}
+		return nil
+	}
 	var selected context.Context
 	var projectionRemainingAtStore time.Duration
 	var holdErr error
-	started := 0
 	backend.hold = func(ctx context.Context) error {
 		selected = ctx
 		if deadline, ok := ctx.Value(projectedSourceDeadlineKey{}).(time.Time); ok {
@@ -207,49 +250,53 @@ func testRegisteredFullAckSummaryStoreDeadline(t *testing.T, scenario string) {
 			holdErr = ctx.Err()
 			return holdErr
 		}
-		started = count
-		entered := make(chan struct{}, count)
-		for range count {
-			holders.Go(func() {
-				holderErrors <- sql.WithFileEditingContextReader(t.Context(), func(context.Context, graph.FileEditingContextRows) error {
-					entered <- struct{}{}
-					<-release
-					return nil
-				})
-			})
+		if err := startHolders(count - started); err != nil {
+			return err
 		}
-		for range count {
-			select {
-			case <-entered:
-			case <-ctx.Done():
-				return ctx.Err()
-			}
-		}
+		used, waits := interactivePool()
+		beforeInteractiveWaits = waits
+		require.EqualValues(t, count, used, "bundle must start with the expected interactive readers held")
 		return nil
 	}
 	require.Nil(t, liveEntry(pendingFileProjections, path))
+	if scenario != "second_editor_commit" {
+		// Pre-hold count-1 interactive readers outside the 30ms store scope,
+		// leaving one free slot for canonical selection before backend.hold
+		// takes the final slot to saturate the pool deterministically.
+		require.NoError(t, startHolders(count-1))
+	}
 	backend.armed.Store(true)
 	allowance := &projectedSourceAllowance{tool: "get_file_summary"}
-	budget := projectedReadBudget
+	// Both branches widen the request's projection allowance; production
+	// keeps projectedReadBudget.
+	budget := canonicalLifecycleFixtureBudget
 	var first map[string]any
 	if scenario == "second_editor_commit" {
 		// The second editor's real commit runs inside this request in the
 		// fixture, so the shared allowance is widened as other lifecycle
 		// tests do. Production keeps the original allowance.
-		budget = canonicalLifecycleFixtureBudget
 		ctx := context.WithValue(base, projectedSourceDeadlineKey{}, time.Now().Add(budget))
 		ctx = context.WithValue(ctx, projectedSourceAllowanceKey{}, allowance)
 		result := snapshotRegisteredCall(t, s, ctx, 5, "read", map[string]any{"operation": "summary", "target": fileTarget, "output": output})
 		require.False(t, result.IsError, resultText(result))
 		first = extractTextResult(t, result)
 	} else {
-		first = read(5, "summary", fileTarget)
+		// The request's own allowance must still be open when it reaches the
+		// held store scope, however long canonical selection takes on a
+		// loaded host. Widen the per-pass allowance through the package test
+		// override; the store scope keeps its own 30ms cap, so the store
+		// deadline below still decides the reply.
+		ctx := context.WithValue(base, projectedReadBudgetKey{}, budget)
+		result := snapshotRegisteredCall(t, s, ctx, 5, "read", map[string]any{"operation": "summary", "target": fileTarget, "output": output})
+		require.False(t, result.IsError, resultText(result))
+		first = extractTextResult(t, result)
 	}
 	if scenario == "second_editor_commit" {
 		require.ErrorIs(t, holdErr, context.DeadlineExceeded)
 	} else {
 		require.ErrorIs(t, backend.observedErr, context.DeadlineExceeded)
 		require.Positive(t, backend.waits, "summary must actually wait for the real SQLite reader pool")
+		require.Positive(t, interactiveWaits, "summary must wait for the interactive SQLite reader pool")
 	}
 	require.Positive(t, backend.budget)
 	require.LessOrEqual(t, backend.budget, 30*time.Millisecond)

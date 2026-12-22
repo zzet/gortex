@@ -1,12 +1,12 @@
+//go:build !gortex_indexer_sharded || gortex_indexer_shard1
+
 package indexer
 
 import (
-	"context"
 	"path/filepath"
 	"sort"
-	"sync"
+	"strings"
 	"testing"
-	"time"
 
 	"go.uber.org/zap"
 
@@ -21,125 +21,6 @@ import (
 // only stand-in is the provider: a language server would make the test a test
 // of gopls, and what is being pinned here is which ROOT the pass was aimed at
 // and what the generation says about it afterwards.
-
-// checkoutEnrichSpy records the roots it was asked to enrich. Two checkouts of
-// one family share a repo prefix, so the root is the only thing that tells one
-// pass from the other.
-type checkoutEnrichSpy struct {
-	mu    sync.Mutex
-	roots []string
-	// partial makes every pass report itself cut short, which is the other way
-	// a generation loses its claim to a whole lsp capability.
-	partial bool
-}
-
-func (s *checkoutEnrichSpy) Name() string        { return "checkout-spy" }
-func (s *checkoutEnrichSpy) Languages() []string { return []string{"go"} }
-func (s *checkoutEnrichSpy) Available() bool     { return true }
-func (s *checkoutEnrichSpy) Close() error        { return nil }
-
-func (s *checkoutEnrichSpy) Enrich(_ graph.Store, repoRoot string) (*semantic.EnrichResult, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.roots = append(s.roots, repoRoot)
-	return &semantic.EnrichResult{
-		Provider: "checkout-spy", Language: "go", Partial: s.partial, CoveragePercent: 88,
-	}, nil
-}
-
-func (s *checkoutEnrichSpy) EnrichFile(graph.Store, string, string) (*semantic.EnrichResult, error) {
-	return nil, nil
-}
-
-func (s *checkoutEnrichSpy) enriched() []string {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return append([]string(nil), s.roots...)
-}
-
-// enrichmentManager builds the manager a checkout build enriches through, with
-// the workspace cap the test wants.
-func enrichmentManager(t *testing.T, cap int, spy *checkoutEnrichSpy) *semantic.Manager {
-	t.Helper()
-	mgr := semantic.NewManager(semantic.Config{
-		Enabled:                  true,
-		CheckoutLSPMaxWorkspaces: cap,
-		Providers: []semantic.ProviderConfig{
-			{Name: "checkout-spy", Languages: []string{"go"}, Priority: 1, Enabled: true},
-		},
-	}, zap.NewNop())
-	mgr.RegisterProvider(spy)
-	t.Cleanup(func() { _ = mgr.Close() })
-	return mgr
-}
-
-// enrichingCoordinator is the fixture's coordinator with the enrichment
-// manager wired into its builder — the production wiring, which the checkout
-// lifecycle does from the daemon's one manager.
-func (f *coordinatorFixture) enrichingCoordinator(
-	t *testing.T, mgr *semantic.Manager,
-) *CheckoutCoordinator {
-	t.Helper()
-	builder := builderNewBuilder(f.store)
-	builder.Semantic = mgr
-	return f.inertCoordinator(t, CheckoutCoordinatorConfig{Builder: builder})
-}
-
-// secondWorktree adds a second real automatic checkout to the family and
-// returns a coordinator over it. Two checkouts of one family is the case the
-// whole scoping exists for: they share the repo prefix and the base corpus,
-// and nothing else.
-func (f *coordinatorFixture) secondWorktree(
-	t *testing.T, adminName string, mgr *semantic.Manager,
-) (*CheckoutCoordinator, string) {
-	t.Helper()
-	root := filepath.Join(filepath.Dir(f.worktree), adminName)
-	builderGit(t, f.primary, "worktree", "add", "-b", adminName, root)
-
-	now := time.Now().Unix()
-	checkout := store_sqlite.Checkout{
-		CheckoutID:     "checkout-" + adminName,
-		Incarnation:    "incarnation-" + adminName,
-		FamilyID:       f.familyID,
-		RootPath:       root,
-		GitDir:         filepath.Join(f.primary, ".git", "worktrees", adminName),
-		AdminName:      adminName,
-		State:          store_sqlite.CheckoutStateReady,
-		DesiredMode:    store_sqlite.CheckoutModeAutomatic,
-		EffectiveMode:  store_sqlite.CheckoutModeAutomatic,
-		HeadRef:        "refs/heads/" + adminName,
-		HeadTree:       f.treeA,
-		LastAccessible: now,
-		LastSeen:       now,
-	}
-	if err := f.catalog.AllocateCheckout(context.Background(), checkout); err != nil {
-		t.Fatalf("allocate %s: %v", adminName, err)
-	}
-
-	builder := builderNewBuilder(f.store)
-	builder.Semantic = mgr
-	coordinator, err := NewCheckoutCoordinator(CheckoutCoordinatorConfig{
-		CheckoutID:   checkout.CheckoutID,
-		CheckoutRoot: root,
-		FamilyID:     f.familyID,
-		RepoPrefix:   builderRepoPrefix,
-		WorkspaceID:  builderRepoPrefix,
-		ProjectID:    builderRepoPrefix,
-		Store:        f.store,
-		Builder:      builder,
-		Leases:       f.leases,
-		Logger:       zap.NewNop(),
-		PollInterval: -1,
-	})
-	if err != nil {
-		t.Fatalf("NewCheckoutCoordinator for %s: %v", adminName, err)
-	}
-	t.Cleanup(func() { _ = coordinator.Close() })
-	if err := coordinator.Close(); err != nil {
-		t.Fatalf("stop the %s coordinator loop: %v", adminName, err)
-	}
-	return coordinator, root
-}
 
 // lspStates reads what one generation declared for the language-server
 // capabilities. They are declared as one row per capability from one decision,
@@ -364,6 +245,38 @@ func TestPartialCheckoutEnrichmentNeverClaimsComplete(t *testing.T) {
 	}
 }
 
+// TestUnresponsiveCheckoutEnrichmentNamesTheServer pins the third way a pass
+// falls short: it ran to the end, but the language server answered nothing.
+// The generation loses the claim, and the row says the server was silent
+// rather than that it was cut short.
+func TestUnresponsiveCheckoutEnrichmentNamesTheServer(t *testing.T) {
+	t.Setenv("GORTEX_ENRICH_MIN_NODES", "0")
+	f := newCoordinatorFixture(t)
+	const silent = "language server answered none of the 2 requests sent for this workspace"
+	spy := &checkoutEnrichSpy{unresponsive: silent}
+	mgr := enrichmentManager(t, 4, spy)
+	c := f.enrichingCoordinator(t, mgr)
+	enrichableWorktree(t, f.worktree, "unresponsive-marker")
+
+	cycle := coordinatorReconcile(t, c)
+	if len(spy.enriched()) != 1 {
+		t.Fatalf("the pass did not run: %v", spy.enriched())
+	}
+	row := lspStates(t, f.store, cycle.DirtyGenerationID)
+	if row.State != store_sqlite.ProducerStateIncomplete {
+		t.Errorf("an unresponsive pass declares lsp %q (%s), want incomplete", row.State, row.Reason)
+	}
+	if !strings.Contains(row.Reason, "checkout-spy (go): "+silent) {
+		t.Errorf("an unresponsive pass names %q, want the server and its degraded reason", row.Reason)
+	}
+	if strings.Contains(row.Reason, "cut short") {
+		t.Errorf("an unresponsive pass reads as cut short: %q", row.Reason)
+	}
+	if _, found := enrichmentMarker(t, f.store, cycle.DirtyGenerationID, f.checkoutID); found {
+		t.Error("an unresponsive pass left a completion marker")
+	}
+}
+
 // TestCheckoutEnrichmentOffLeavesTheGenerationDisabled pins the config switch
 // end to end: the stage does not run, and the generation says so with the
 // state that means waiting will not help.
@@ -412,6 +325,9 @@ func TestLSPProducerRowTruthTable(t *testing.T) {
 			store_sqlite.ProducerStateIncomplete},
 		{"cut short", checkout, EnrichmentOutcome{Requested: true, Ran: []string{"go"}, Partial: true},
 			store_sqlite.ProducerStateIncomplete},
+		{"server answered nothing", checkout, EnrichmentOutcome{
+			Requested: true, Ran: []string{"go"}, Partial: true, UnresponsiveReason: "gopls (go): silent",
+		}, store_sqlite.ProducerStateIncomplete},
 		{"one language starved", checkout,
 			EnrichmentOutcome{Requested: true, Ran: []string{"go"}, Starved: []string{"typescript"}},
 			store_sqlite.ProducerStateIncomplete},
@@ -432,6 +348,10 @@ func TestLSPProducerRowTruthTable(t *testing.T) {
 			}
 			if row.Reason == "" {
 				t.Error("a narrowed capability carries no reason")
+			}
+			if tc.outcome.UnresponsiveReason != "" &&
+				(!strings.Contains(row.Reason, tc.outcome.UnresponsiveReason) || strings.Contains(row.Reason, "cut short")) {
+				t.Errorf("an unresponsive pass gives reason %q, want the server's reason and no \"cut short\"", row.Reason)
 			}
 		})
 	}

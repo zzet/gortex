@@ -52,10 +52,10 @@ func newRenameTwentyFixture(tb testing.TB, mode config.EditAckMode) *renameTwent
 	_, err := idx.Index(root)
 	require.NoError(tb, err)
 	configPath := filepath.Join(tb.TempDir(), "config.yaml")
-	// Omission exercises the production default full; local is explicit.
+	// Omission exercises the production default local; full is explicit.
 	configBody := ""
-	if mode == config.EditAckLocal {
-		configBody = "edit:\n  ack: local\n"
+	if mode == config.EditAckFull {
+		configBody = "edit:\n  ack: full\n"
 	}
 	require.NoError(tb, os.WriteFile(configPath, []byte(configBody), 0600))
 	manager, err := config.NewConfigManager(configPath)

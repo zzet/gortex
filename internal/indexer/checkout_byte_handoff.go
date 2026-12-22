@@ -73,28 +73,42 @@ func (c *CheckoutCoordinator) beginByteMutationAttempt(ctx context.Context) (con
 	}, true
 }
 
-// reserveByteMutation prevents the drained attempt from restarting ahead of
-// admission. Its caller has already authenticated the accepted positive anchor
-// and joined the lifecycle's ordinary source-mutation admission.
-func (c *CheckoutCoordinator) reserveByteMutation() (func(), <-chan struct{}) {
+// acquirePhysicalDemand claims cycleMu immediately when the coordinator is idle
+// with no active byte attempt or demand. Otherwise it increments byteDemand,
+// interrupts any uncommitted attempt, and returns its completion channel so the
+// caller can wait before taking cycleMu.
+func (c *CheckoutCoordinator) acquirePhysicalDemand() (idle bool, attemptDone <-chan struct{}) {
 	c.byteMu.Lock()
+	defer c.byteMu.Unlock()
+	if c.byteAttempt == nil && c.byteDemand == 0 && c.cycleMu.TryLock() {
+		return true, nil
+	}
 	c.byteDemand++
-	var done <-chan struct{}
 	if c.byteAttempt != nil {
 		c.byteAttempt.interrupt()
-		done = c.byteAttempt.done
+		attemptDone = c.byteAttempt.done
 	}
+	return false, attemptDone
+}
+
+// decrementByteDemand releases one busy physical-mutation demand reservation
+// without touching cycleMu, so callers can decrement before unlocking cycleMu.
+func (c *CheckoutCoordinator) decrementByteDemand() int {
+	c.byteMu.Lock()
+	c.byteDemand--
+	remaining := c.byteDemand
 	c.byteMu.Unlock()
-	var once sync.Once
-	return func() {
-		once.Do(func() {
-			c.byteMu.Lock()
-			c.byteDemand--
-			c.byteMu.Unlock()
-			// Also resume old work when the edit fails before Prepare or writes nothing.
-			c.Signal("byte mutation handoff released; reconcile outstanding source work")
-		})
-	}, done
+	return remaining
+}
+
+// wakeAfterPhysicalDemand resumes coordinator work once the last busy physical
+// demand reservation releases cycleMu.
+func (c *CheckoutCoordinator) wakeAfterPhysicalDemand(refreshQueued bool) {
+	if refreshQueued || c.checkoutRefreshHighWater() > 0 {
+		c.SignalDemand("physical mutation released; serve waiting refresh tickets")
+		return
+	}
+	c.Signal("physical mutation released; resume deferred checkout work")
 }
 
 func byteMutationOwnCancellation(ctx context.Context, err error) bool {

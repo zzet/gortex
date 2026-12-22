@@ -62,7 +62,10 @@ func (r *protoReader) readBytes(wireType int) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	if r.pos+int(length) > len(r.data) {
+	// Compare the uint64 length with the remaining bytes before converting it
+	// to int: a corrupt length above MaxInt would otherwise truncate to a
+	// negative int, pass a pos+int(length) check, and panic on the slice.
+	if length > uint64(len(r.data)-r.pos) {
 		return nil, io.ErrUnexpectedEOF
 	}
 	data := r.data[r.pos : r.pos+int(length)]
@@ -94,7 +97,9 @@ func (r *protoReader) skipField(wireType int) error {
 		if err != nil {
 			return err
 		}
-		if r.pos+int(length) > len(r.data) {
+		// Same overflow-safe comparison as readBytes: never convert a length
+		// larger than the remaining buffer to int.
+		if length > uint64(len(r.data)-r.pos) {
 			return io.ErrUnexpectedEOF
 		}
 		r.pos += int(length)

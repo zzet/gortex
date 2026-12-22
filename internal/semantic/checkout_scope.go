@@ -27,7 +27,8 @@ const (
 	// go.sum, go.work, go.work.sum or vendor/modules.txt.
 	CompilerScopeReasonManifestChanged = "go_manifest_changed"
 	// CompilerScopeReasonMultiModule: the module directory is not the
-	// checkout root, or a go.work is present.
+	// checkout root, a go.work is present, or a handle file lies in a nested
+	// module the main build includes (a local replace target).
 	CompilerScopeReasonMultiModule = "scope_multi_module"
 	// CompilerScopeReasonPathUnmappable: a handle path cannot be made relative
 	// to the module directory.

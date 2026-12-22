@@ -109,7 +109,11 @@ func (s *Server) handleAnalyzeBottlenecks(ctx context.Context, req mcp.CallToolR
 		recurInLoop  bool
 	}
 	metrics := map[string]*fnMetrics{}
+	poll := newCancelPoll(ctx)
 	for _, n := range s.scopedNodes(ctx) {
+		if poll.stop() {
+			return nil, poll.err()
+		}
 		if n == nil {
 			continue
 		}
@@ -135,6 +139,9 @@ func (s *Server) handleAnalyzeBottlenecks(ctx context.Context, req mcp.CallToolR
 	// the candidate set, so interprocedural walks stay bounded.
 	callees := map[string]map[string]struct{}{}
 	for e := range s.readerFor(ctx).EdgesByKind(graph.EdgeCalls) {
+		if poll.stop() {
+			return nil, poll.err()
+		}
 		if e == nil {
 			continue
 		}
@@ -191,6 +198,9 @@ func (s *Server) handleAnalyzeBottlenecks(ctx context.Context, req mcp.CallToolR
 
 	rows := make([]bottleneckRow, 0, len(metrics))
 	for id, m := range metrics {
+		if poll.stop() {
+			return nil, poll.err()
+		}
 		transitive := tld(id, map[string]bool{})
 		recursive := isRecursive(id)
 

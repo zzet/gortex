@@ -1,3 +1,5 @@
+//go:build !gortex_indexer_sharded || gortex_indexer_shard2
+
 package indexer
 
 import (
@@ -65,7 +67,7 @@ func TestViewBuildGateAdmitsWhatItWasNeverGiven(t *testing.T) {
 func TestCoordinatorDefersItsCycleUntilBuildsAreAdmitted(t *testing.T) {
 	f := newCoordinatorFixture(t)
 
-	synctest.Test(t, func(t *testing.T) {
+	f.bubble(t, func(t *testing.T) {
 		// Built inside the bubble: the loop selects on the gate's channel, and
 		// a channel from outside the bubble is never durably blocking there.
 		gate := NewViewBuildGate()
@@ -138,13 +140,18 @@ func TestCoordinatorDefersItsCycleUntilBuildsAreAdmitted(t *testing.T) {
 // index of the working tree it describes.
 func TestCoordinatorServesItsPublishedRouteWhileBuildsAreDeferred(t *testing.T) {
 	f := newCoordinatorFixture(t)
-	published := coordinatorReconcile(t, f.inertCoordinator(t, CheckoutCoordinatorConfig{}))
+	inert := f.inertCoordinator(t, CheckoutCoordinatorConfig{})
+	published := coordinatorReconcile(t, inert)
 	if published.CommitGenerationID == 0 || published.DirtyGenerationID == 0 {
 		t.Fatalf("the run before the restart did not publish a route: %+v", published)
 	}
 	before := f.route()
+	// The bubble reopens the store; nothing may hold the setup store.
+	if err := inert.Close(); err != nil {
+		t.Fatalf("close the pre-restart coordinator: %v", err)
+	}
 
-	synctest.Test(t, func(t *testing.T) {
+	f.bubble(t, func(t *testing.T) {
 		gate := NewViewBuildGate()
 		var mu sync.Mutex
 		var cycles []CheckoutCycle

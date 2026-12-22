@@ -18,12 +18,13 @@ const oneShotShadowBudgetFraction = 4 // 25%
 // OneShotShadowBudgetBytes sizes the in-memory shadow budget for a process
 // that indexes exactly one repository and exits — `gortex init`.
 //
-// The process-wide default (1 GiB) is sized for a daemon that may index many
-// repositories at once next to its resident SQLite working set. Applied to a
-// one-shot index it refuses the shadow to any repository past about 8,000
-// files (1 GiB / 128 KiB per file) and sends it down the direct-to-disk path,
-// which writes every row through live indexes and resolves against SQLite —
-// minutes where the shadow takes seconds (#1746).
+// The daemon's process-wide shadow budget is bounded to [1 GiB, 2 GiB]
+// (daemonShadowBudgetCeil) alongside its resident SQLite working set. Applied
+// to a one-shot index that ceiling still refuses the shadow to larger
+// repositories and sends them down the direct-to-disk path, which writes every
+// row through live indexes and resolves against SQLite — minutes where the
+// shadow takes seconds (#1746). One-shot `gortex init` therefore takes an
+// uncapped quarter of effective memory instead.
 //
 // The budget is a quarter of the memory the process may actually use — the
 // smallest of physical RAM, a cgroup memory limit and the Go runtime's memory

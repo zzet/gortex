@@ -12,16 +12,16 @@ import (
 // removal. The witness comes from before checked inbound-edge planning. A
 // true committed result is definitive even if releasing the connection fails.
 func (s *Store) PurgeRepoWithRestubsContext(ctx context.Context, prefix string, witness PayloadInputRevision, batches [][]graph.EdgeReindex) (committed bool, err error) {
-	return s.purgeRepoWithRestubsContext(ctx, prefix, witness, batches, false)
+	return s.purgeRepoWithRestubsContext(ctx, prefix, witness, batches, false, nil)
 }
 
 // PurgeUncatalogedRepoWithRestubsContext requires the prefix to have no
 // dedicated binding at writer admission, in the same commit as the removal.
 func (s *Store) PurgeUncatalogedRepoWithRestubsContext(ctx context.Context, prefix string, witness PayloadInputRevision, batches [][]graph.EdgeReindex) (bool, error) {
-	return s.purgeRepoWithRestubsContext(ctx, prefix, witness, batches, true)
+	return s.purgeRepoWithRestubsContext(ctx, prefix, witness, batches, true, nil)
 }
 
-func (s *Store) purgeRepoWithRestubsContext(ctx context.Context, prefix string, witness PayloadInputRevision, batches [][]graph.EdgeReindex, uncataloged bool) (committed bool, err error) {
+func (s *Store) purgeRepoWithRestubsContext(ctx context.Context, prefix string, witness PayloadInputRevision, batches [][]graph.EdgeReindex, uncataloged bool, transfer *BareOwnerTransition) (committed bool, err error) {
 	if prefix == "" || s.viewGen != baseViewGeneration {
 		return false, fmt.Errorf("store_sqlite: repository removal requires a nonempty prefix and the base payload")
 	}
@@ -85,14 +85,21 @@ func (s *Store) purgeRepoWithRestubsContext(ctx context.Context, prefix string, 
 			return false, fmt.Errorf("%w: repository now has a dedicated graph; preview the untrack again", ErrCatalogStaleGuard)
 		}
 	}
-	ids, err := repoNodeIDsTxContext(ctx, owner.tx, prefix)
-	if err != nil {
-		return false, err
-	}
-	invalidating := s.analysisGenerationPresent && len(ids) > 0
-	if invalidating {
-		if err := invalidateAnalysisGenerationTxContext(ctx, owner.tx); err != nil {
-			return false, fmt.Errorf("store_sqlite: invalidate analysis for repository removal: %w", err)
+	var ids []string
+	if transfer != nil {
+		if err := verifyBareOwnerRecord(ctx, owner.tx, *transfer); err != nil {
+			return false, err
+		}
+		if err := validateBareOwnerBinding(ctx, owner.tx, transfer.BareOwnerObservation, true); err != nil {
+			return false, err
+		}
+	} else {
+		if err := rejectBareOwnerPrefixRemoval(ctx, owner.tx, prefix); err != nil {
+			return false, err
+		}
+		ids, err = repoNodeIDsTxContext(ctx, owner.tx, prefix)
+		if err != nil {
+			return false, err
 		}
 	}
 	var stats sqliteReindexSetStats
@@ -103,9 +110,22 @@ func (s *Store) purgeRepoWithRestubsContext(ctx context.Context, prefix string, 
 		}
 		stats.add(chunkStats)
 	}
-	changed, err := purgeRepositoryRowsTx(ctx, owner.tx, prefix, ids)
+	var graphChanged, changed bool
+	if transfer != nil {
+		err = clearBareOwnerMutableRows(ctx, owner.tx, *transfer)
+		graphChanged, changed = true, true
+	} else {
+		graphChanged, changed, err = purgeRepositoryRowsTx(ctx, owner.tx, prefix, ids)
+	}
 	if err != nil {
 		return false, err
+	}
+	restubbed := stats.deletedRows > 0 || stats.insertedRows > 0
+	invalidating := s.analysisGenerationPresent && (graphChanged || restubbed)
+	if invalidating {
+		if err := invalidateAnalysisGenerationTxContext(ctx, owner.tx); err != nil {
+			return false, fmt.Errorf("store_sqlite: invalidate analysis for repository removal: %w", err)
+		}
 	}
 	if err := owner.commit(ctx); err != nil {
 		return false, err
@@ -114,10 +134,19 @@ func (s *Store) purgeRepoWithRestubsContext(ctx context.Context, prefix string, 
 		s.analysisGenerationPresent = false
 		s.analysisLatchRemaining = false
 	}
-	restubbed := stats.deletedRows > 0 || stats.insertedRows > 0
 	s.unresolvedInserts.Add(unresolved)
 	noteReindexWrites(stats)
 	s.noteEdgeEndpointRewriteLocked(restubbed)
-	s.noteRepositoryPurgeCommitLocked(prefix, len(ids) > 0 || restubbed, changed || restubbed)
+	if transfer == nil {
+		s.noteRepositoryPurgeCommitLocked(prefix, graphChanged || restubbed, changed || restubbed)
+	} else {
+		s.firstIndexDrainsMu.Lock()
+		delete(s.firstIndexDrains, prefix)
+		s.firstIndexDrainsMu.Unlock()
+		s.finishAnalysisMutationLocked(true)
+		s.constantInputCounter(s.viewGen).Add(1)
+		s.noteContractUnknownSemanticBindingsLocked()
+		s.markMutationReceiptsIncompleteLocked()
+	}
 	return true, nil
 }

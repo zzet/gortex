@@ -1,3 +1,5 @@
+//go:build !gortex_indexer_sharded || gortex_indexer_shard2
+
 package indexer
 
 import (
@@ -275,10 +277,11 @@ func TestIndexMemoryAdmissionConfigurationAndSaturation(t *testing.T) {
 	if got := indexMemoryAdmissionBytes(); got != 0 {
 		t.Fatalf("disabled budget = %d, want 0", got)
 	}
+	wantDefault := clampIndexMemoryAdmissionToCgroup(defaultIndexMemoryAdmissionBytes, int64(cgroupMemoryLimit()))
 	for _, raw := range []string{"invalid", "-1"} {
 		t.Setenv("GORTEX_INDEX_MEMORY_BUDGET_BYTES", raw)
-		if got := indexMemoryAdmissionBytes(); got != defaultIndexMemoryAdmissionBytes {
-			t.Fatalf("budget for %q = %d, want default %d", raw, got, defaultIndexMemoryAdmissionBytes)
+		if got := indexMemoryAdmissionBytes(); got != wantDefault {
+			t.Fatalf("budget for %q = %d, want default %d", raw, got, wantDefault)
 		}
 	}
 
@@ -296,16 +299,23 @@ func TestIndexMemoryAdmissionConfigurationAndSaturation(t *testing.T) {
 	}
 }
 
-func waitForIndexMemoryWaiters(t *testing.T, budget *indexMemoryAdmissionBudget, want int) {
-	t.Helper()
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
-		if budget.snapshot().waiters == want {
-			return
+func TestIndexMemoryAdmissionClampsDefaultToCgroup(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		budget      int64
+		cgroupLimit int64
+		want        int64
+	}{
+		{"no cgroup limit leaves the default", 3 << 30, 0, 3 << 30},
+		{"container ceiling halves the default", 3 << 30, 2 << 30, 1 << 30},
+		{"large host keeps the default", 3 << 30, 64 << 30, 3 << 30},
+		{"disabled stays disabled", 0, 2 << 30, 0},
+		{"nonsense limit is ignored", 3 << 30, -5, 3 << 30},
+	} {
+		if got := clampIndexMemoryAdmissionToCgroup(tc.budget, tc.cgroupLimit); got != tc.want {
+			t.Fatalf("%s: clamp(%d, %d) = %d, want %d", tc.name, tc.budget, tc.cgroupLimit, got, tc.want)
 		}
-		time.Sleep(time.Millisecond)
 	}
-	t.Fatalf("waiters = %d, want %d", budget.snapshot().waiters, want)
 }
 
 func BenchmarkIndexMemoryAdmissionUncontended(b *testing.B) {

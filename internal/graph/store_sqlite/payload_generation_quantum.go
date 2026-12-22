@@ -27,6 +27,9 @@ type PayloadRetirementProgress struct {
 	ChunksCommitted int64
 	StepsAdvanced   int
 	CatalogRemoved  bool
+	// ReleasedSupersededBase names a ref-view parent superseded by this
+	// catalog removal, or zero when no new retirement work was created.
+	ReleasedSupersededBase int64
 }
 
 // RetirePayloadGenerationQuantum performs at most one 16-row payload
@@ -106,6 +109,16 @@ func (s *Store) RetirePayloadGenerationQuantumFenced(ctx context.Context, genera
 	if err := seal.sweep.retirementGate.LockContext(ctx); err != nil {
 		return progress, err
 	}
+	notifyRetired := false
+	defer func() {
+		if notifyRetired {
+			emitGenerationInvalidation(GenerationInvalidation{
+				StoreCore:    s.CoreIdentity(),
+				GenerationID: generationID,
+				Kind:         GenerationInvalidationRetired,
+			})
+		}
+	}()
 	defer seal.sweep.retirementGate.Unlock()
 	// Another retiree may have removed the generation while this one waited.
 	if current := s.payloadSealIfPresent(generationID); current != seal {
@@ -114,6 +127,9 @@ func (s *Store) RetirePayloadGenerationQuantumFenced(ctx context.Context, genera
 	s.ClearStorageFailure(generationID)
 	budget := payloadSweepBudget{maxRows: payloadSweepMinBatch, maxChunks: 1, quantum: &progress}
 	err := s.sweepFencedPayloadGeneration(ctx, s.Catalog(), row, seal, budget)
+	if progress.CatalogRemoved {
+		notifyRetired = true
+	}
 	return progress, err
 }
 

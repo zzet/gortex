@@ -1,14 +1,14 @@
+//go:build !gortex_mcp_sharded || gortex_mcp_shard1
+
 package mcp
 
 import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
-	"time"
 
 	mcplib "github.com/mark3labs/mcp-go/mcp"
 	"github.com/stretchr/testify/assert"
@@ -24,119 +24,6 @@ import (
 // sqlite store, a real git repository and a real linked worktree. What is
 // being asserted is what each tool decides — which rows it reports, and
 // whether it wrote anything — and a stubbed catalog would remove exactly that.
-
-// adminToolHandler is the shape every handler under test has.
-type adminToolHandler func(context.Context, mcplib.CallToolRequest) (*mcplib.CallToolResult, error)
-
-// callAdminTool runs one handler and returns its JSON payload.
-func callAdminTool(t *testing.T, handler adminToolHandler, args map[string]any) []byte {
-	t.Helper()
-	req := mcplib.CallToolRequest{}
-	req.Params.Arguments = args
-	res, err := handler(context.Background(), req)
-	require.NoError(t, err)
-	require.NotNil(t, res)
-	require.False(t, res.IsError, "tool failed: %+v", res.Content)
-	return []byte(extractTextFromContent(t, res.Content))
-}
-
-// checkoutAdminFixture is one tracked repository and the linked worktree
-// beside it, with the catalog rows the daemon made of them.
-type checkoutAdminFixture struct {
-	srv      *Server
-	mi       *indexer.MultiIndexer
-	catalog  *store_sqlite.Catalog
-	dir      string
-	main     string
-	worktree string
-	prefix   string
-}
-
-func newCheckoutAdminFixture(t *testing.T) *checkoutAdminFixture {
-	t.Helper()
-	if _, err := exec.LookPath("git"); err != nil {
-		t.Skip("git binary not available in PATH")
-	}
-	srv, mi, catalog, dir := newCatalogMCPServer(t)
-
-	main := filepath.Join(dir, "main-repo")
-	gitInitWorktreeRepo(t, main)
-	worktree := filepath.Join(dir, "wt")
-	gitInit(t, main, "worktree", "add", "-q", "-b", "task", worktree)
-
-	prefix, status := trackRepoPrefix(t, srv, map[string]any{"path": main})
-	require.Equal(t, "tracked", status)
-
-	fixture := &checkoutAdminFixture{
-		srv: srv, mi: mi, catalog: catalog, dir: dir,
-		main: main, worktree: worktree, prefix: prefix,
-	}
-	// The worktree beside the tracked repository is the family's other
-	// checkout. A reconciliation is what mints its identity.
-	callAdminTool(t, srv.handleReconcileCheckouts, map[string]any{})
-	return fixture
-}
-
-// activateWorktree wakes the family's automatic checkout — what a session
-// selecting its view does — and waits for its coordinator to come up, so a
-// test that needs a live coordinator to count has one. Registration only mints
-// the identity; the coordinator is started on demand.
-func (f *checkoutAdminFixture) activateWorktree(t *testing.T, familyID string) {
-	t.Helper()
-	ctx := context.Background()
-	checkouts, err := f.catalog.ListCheckouts(ctx, familyID)
-	require.NoError(t, err)
-	var automatic string
-	for i := range checkouts {
-		if checkouts[i].EffectiveMode == store_sqlite.CheckoutModeAutomatic {
-			automatic = checkouts[i].CheckoutID
-		}
-	}
-	require.NotEmpty(t, automatic, "the family has no automatic checkout to activate")
-	require.True(t, f.srv.lifecycle.ActivateCheckout(automatic, "test select"))
-	deadline := time.Now().Add(30 * time.Second)
-	for f.srv.lifecycle.LiveCoordinators(familyID) == 0 {
-		if time.Now().After(deadline) {
-			t.Fatal("the activated worktree never ran a coordinator")
-		}
-		time.Sleep(20 * time.Millisecond)
-	}
-}
-
-// quiesce stops the family's build loops.
-//
-// A live coordinator repoints the route it finds at the layers it builds
-// itself: it clears the working-tree slot and puts the route back to pending
-// for the length of the rebuild. A test that installs a route by hand and
-// then reads it has to stop the loops first, or it races that rebuild.
-//
-// Closing writes nothing to the catalog — it is about the goroutines — and it
-// returns only once a cycle already in flight has finished, so no coordinator
-// can touch a route after it.
-func (f *checkoutAdminFixture) quiesce(t *testing.T) {
-	t.Helper()
-	require.NoError(t, f.srv.lifecycle.Close())
-}
-
-// families reads the listing tool's answer.
-func (f *checkoutAdminFixture) families(t *testing.T, args map[string]any) indexer.FamiliesOverview {
-	t.Helper()
-	var overview indexer.FamiliesOverview
-	require.NoError(t, json.Unmarshal(callAdminTool(t, f.srv.handleListCheckouts, args), &overview))
-	return overview
-}
-
-// checkoutNamed finds one family's checkout by the name git administers it as.
-func checkoutNamed(t *testing.T, family indexer.FamilyOverview, adminName string) indexer.CheckoutOverview {
-	t.Helper()
-	for _, checkout := range family.Checkouts {
-		if checkout.AdminName == adminName {
-			return checkout
-		}
-	}
-	t.Fatalf("family %s holds no checkout administered as %q", family.FamilyID, adminName)
-	return indexer.CheckoutOverview{}
-}
 
 func checkoutBudgetOverview(checkoutCount int) indexer.FamiliesOverview {
 	checkouts := make([]indexer.CheckoutOverview, 0, checkoutCount)
@@ -894,20 +781,6 @@ func explainView(t *testing.T, srv *Server, path string) indexer.ViewBinding {
 	return binding
 }
 
-// seedGeneration writes one published generation so a route may name it.
-func seedGeneration(t *testing.T, catalog *store_sqlite.Catalog, graphID, checkoutID, kind string) int64 {
-	t.Helper()
-	id, err := catalog.CreateViewGeneration(context.Background(), store_sqlite.ViewGeneration{
-		OwnerKind:      "checkout",
-		GraphID:        graphID,
-		CheckoutID:     checkoutID,
-		GenerationKind: kind,
-		State:          store_sqlite.ViewGenerationReady,
-	})
-	require.NoError(t, err)
-	return id
-}
-
 // primaryGraphOf reports which of a family's graphs is the base.
 func primaryGraphOf(graphs []store_sqlite.DedicatedGraph) string {
 	for _, dedicated := range graphs {
@@ -916,4 +789,132 @@ func primaryGraphOf(graphs []store_sqlite.DedicatedGraph) string {
 		}
 	}
 	return ""
+}
+
+func TestListCheckoutsFiltersByCheckoutIDAndPathWithLatestViewBuild(t *testing.T) {
+	f := newCheckoutAdminFixture(t)
+	f.quiesce(t)
+	ctx := context.Background()
+
+	initial := f.families(t, map[string]any{}).Families[0]
+	linked := checkoutNamed(t, initial, "wt")
+
+	commitGen := seedGeneration(t, f.catalog, initial.PrimaryGraphID, linked.CheckoutID, "commit")
+	dirtyGen, err := f.catalog.CreateViewGeneration(ctx, store_sqlite.ViewGeneration{
+		OwnerKind:      "checkout",
+		GraphID:        initial.PrimaryGraphID,
+		CheckoutID:     linked.CheckoutID,
+		GenerationKind: "dirty",
+		State:          store_sqlite.ViewGenerationFailed,
+		Error:          "parse failure",
+	})
+	require.NoError(t, err)
+	require.NoError(t, f.catalog.UpsertCheckoutRoute(ctx, store_sqlite.CheckoutRoute{
+		CheckoutID:         linked.CheckoutID,
+		GraphID:            initial.PrimaryGraphID,
+		CommitGenerationID: commitGen,
+		DirtyGenerationID:  0,
+		RouteEpoch:         2,
+		State:              store_sqlite.RoutePending,
+	}))
+
+	// Unfiltered listing returns all checkouts and keeps LatestViewBuild nil.
+	require.Len(t, initial.Checkouts, 2)
+	for _, co := range initial.Checkouts {
+		require.Nil(t, co.LatestViewBuild)
+	}
+
+	assertSelected := func(overview indexer.FamiliesOverview) {
+		t.Helper()
+		require.Len(t, overview.Families, 1)
+		family := overview.Families[0]
+		require.Len(t, family.Checkouts, 1)
+		got := family.Checkouts[0]
+		require.Equal(t, linked.CheckoutID, got.CheckoutID)
+		require.NotNil(t, got.Route)
+		require.Equal(t, commitGen, got.Route.CommitGenerationID)
+		require.Equal(t, int64(2), got.Route.RouteEpoch)
+		require.False(t, got.Route.Ready)
+		require.NotNil(t, got.LatestViewBuild)
+		require.Equal(t, dirtyGen, got.LatestViewBuild.GenerationID)
+		require.Equal(t, "dirty", got.LatestViewBuild.GenerationKind)
+		require.Equal(t, string(store_sqlite.ViewGenerationFailed), got.LatestViewBuild.State)
+		require.Equal(t, "parse failure", got.LatestViewBuild.Error)
+	}
+
+	assertSelected(f.families(t, map[string]any{"checkout_id": linked.CheckoutID}))
+	assertSelected(f.families(t, map[string]any{"path": f.worktree}))
+	assertSelected(f.families(t, map[string]any{"path": filepath.Join(f.worktree, "sub", "file.go")}))
+	assertSelected(f.families(t, map[string]any{"family": f.main, "checkout_id": linked.CheckoutID}))
+
+	missingID := f.families(t, map[string]any{"checkout_id": "nonexistent-checkout"})
+	require.Empty(t, missingID.Families)
+
+	missingPath := f.families(t, map[string]any{"path": t.TempDir()})
+	require.Empty(t, missingPath.Families)
+}
+
+func TestListCheckoutsRejectsUnknownAndConflictingArguments(t *testing.T) {
+	f := newCheckoutAdminFixture(t)
+
+	callRaw := func(args map[string]any) *mcplib.CallToolResult {
+		t.Helper()
+		req := mcplib.CallToolRequest{}
+		req.Params.Arguments = args
+		res, err := f.srv.handleListCheckouts(context.Background(), req)
+		require.NoError(t, err)
+		require.NotNil(t, res)
+		return res
+	}
+
+	for _, args := range []map[string]any{
+		{"checkout": "c1"},
+		{"bogus": true},
+		{"checkout_id": "c1", "path": f.worktree},
+		{"checkout_id": 123},
+		{"path": true},
+		{"family": []string{"a"}},
+	} {
+		res := callRaw(args)
+		require.True(t, res.IsError, "expected error for args %#v", args)
+		var se StructuredError
+		require.NoError(t, json.Unmarshal([]byte(extractTextFromContent(t, res.Content)), &se))
+		require.Equal(t, ErrCodeInvalidArgument, se.ErrorCode)
+	}
+
+	// Universal shaping and freshness arguments remain accepted.
+	okRes := callRaw(map[string]any{
+		"fields":        "family_id,checkouts",
+		"format":        "json",
+		"max_bytes":     0,
+		"max_tokens":    4096,
+		"require_exact": true,
+		"wait_deadline": "2099-01-01T00:00:00Z",
+	})
+	require.False(t, okRes.IsError, "universal args must remain accepted: %+v", okRes.Content)
+}
+
+// An untrack whose cleanup saga is still running must say so: the repository
+// stays in the config until the saga finishes, and nothing was counted yet.
+func TestUntrackResultPayloadReportsPendingCleanup(t *testing.T) {
+	pending := untrackResultPayload("untracked", indexer.UntrackResult{
+		Prefix: "repo", Plan: indexer.UntrackPlanForget, Pending: true,
+	})
+	assert.Equal(t, "untracking", pending["status"])
+	assert.Equal(t, true, pending["pending"])
+	assert.NotContains(t, pending, "transition_id")
+
+	demoting := untrackResultPayload("untracked", indexer.UntrackResult{
+		Prefix: "repo@wt", Plan: indexer.UntrackPlanDemote, Pending: true, TransitionID: "tr-1",
+	})
+	assert.Equal(t, "tr-1", demoting["transition_id"])
+
+	forgetting := untrackResultPayload("forgotten", indexer.UntrackResult{
+		Prefix: "repo", Plan: indexer.UntrackPlanForget, Pending: true,
+	})
+	assert.Equal(t, "forgetting", forgetting["status"])
+
+	done := untrackResultPayload("untracked", indexer.UntrackResult{Prefix: "repo", Plan: indexer.UntrackPlanForget})
+	assert.Equal(t, "untracked", done["status"])
+	assert.NotContains(t, done, "pending")
 }

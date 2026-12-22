@@ -215,6 +215,36 @@ function main() {
 	assert.Equal(t, "UserService", saveCall.Meta["receiver_type"])
 }
 
+// Bare constructor receivers must encode into To and carry named-import /
+// unshadowed-global evidence so the resolver can tell Buffer.from from
+// Array.from without collapsing same-line sites (#764 / #1828).
+func TestTSExtractor_ReceiverName_StaticConstructors(t *testing.T) {
+	src := []byte(`
+import { Buffer } from "node:buffer";
+export function bytes() { return Buffer.from("hello"); }
+export function items() { return Array.from("hello"); }
+`)
+	result, err := NewTypeScriptExtractor().Extract("src/app.ts", src)
+	require.NoError(t, err)
+
+	byCaller := map[string]*graph.Edge{}
+	for _, e := range edgesOfKind(result.Edges, graph.EdgeCalls) {
+		if strings.HasSuffix(e.To, ".from") {
+			byCaller[e.From] = e
+		}
+	}
+	buf := byCaller["src/app.ts::bytes"]
+	arr := byCaller["src/app.ts::items"]
+	require.NotNil(t, buf, "expected Buffer.from call edge")
+	require.NotNil(t, arr, "expected Array.from call edge")
+	assert.Equal(t, "unresolved::Buffer.from", buf.To)
+	assert.Equal(t, "unresolved::Array.from", arr.To)
+	assert.Equal(t, "Buffer", buf.Meta["receiver_name"])
+	assert.Equal(t, "buffer", buf.Meta["receiver_builtin"])
+	assert.Equal(t, "Array", arr.Meta["receiver_name"])
+	assert.Equal(t, "array", arr.Meta["receiver_builtin"])
+}
+
 func TestTSExtractor_TypeEnv_NewExpression(t *testing.T) {
 	src := []byte(`
 class Client {
@@ -934,6 +964,56 @@ export class UsersController {
 	if !contains(edges[fieldID], "annotation::typescript::Inject") {
 		t.Fatalf("missing @Inject on field, got %v", edges[fieldID])
 	}
+}
+
+// TestTSExtractor_AnnotationEdgesSkipComments pins that a comment between a
+// decorator and its class member, or between two decorators, does not end the
+// walk over the member's decorators.
+func TestTSExtractor_AnnotationEdgesSkipComments(t *testing.T) {
+	src := []byte(`export class UsersController {
+  list() {}
+
+  @Get(':id')
+  // fetch one user
+  @UseGuards(AuthGuard)
+  /* cached */
+  findOne() {}
+
+  @Inject(USER_TOKEN)
+  // injected
+  private userService: UserService;
+}
+`)
+	result, err := NewTypeScriptExtractor().Extract("users.ts", src)
+	require.NoError(t, err)
+
+	edges := map[string][]string{}
+	for _, e := range result.Edges {
+		if e.Kind == graph.EdgeAnnotated {
+			edges[e.From] = append(edges[e.From], e.To)
+		}
+	}
+	methodID := "users.ts::UsersController.findOne"
+	for _, want := range []string{"Get", "UseGuards"} {
+		if !contains(edges[methodID], "annotation::typescript::"+want) {
+			t.Fatalf("missing @%s on findOne, got %v", want, edges[methodID])
+		}
+	}
+	if !contains(edges["users.ts::UsersController.userService"], "annotation::typescript::Inject") {
+		t.Fatalf("missing @Inject on field, got %v", edges["users.ts::UsersController.userService"])
+	}
+	if got := edges["users.ts::UsersController.list"]; len(got) != 0 {
+		t.Fatalf("list() has no decorators, got %v", got)
+	}
+	for _, n := range result.Nodes {
+		if n.ID == methodID {
+			if got := graph.DecoratedFromLine(n); got != 4 {
+				t.Fatalf("findOne decorated_from_line = %d, want 4", got)
+			}
+			return
+		}
+	}
+	t.Fatalf("no node %s", methodID)
 }
 
 func contains(haystack []string, needle string) bool {

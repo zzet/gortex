@@ -190,9 +190,12 @@ func TestUpgradeFreeSpaceCheckLetsRoomyOrUnmeasuredVolumesProceed(t *testing.T) 
 // the -wal file at its peak (nothing checkpoints during Open) plus the main
 // file growth once those frames are checkpointed. The estimate must cover
 // it; the logged ratios are what the estimator's shares are sized from.
+//
+// It keeps gortex scale on every run without the race detector: only there
+// do the fixtures outgrow upgradeSpaceHeadroom, which the margin check needs.
 func TestUpgradeFreeSpaceEstimateCoversMeasuredUpgrades(t *testing.T) {
 	upgraded := 0
-	for _, source := range upgradeSources(t) {
+	for _, source := range upgradeSources(t, upgradeSourceScale(true)) {
 		if source.version >= currentSchemaVersion {
 			continue
 		}

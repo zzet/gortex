@@ -489,13 +489,22 @@ func (m *LeaseManager) InvalidateBaseCorpusSource(prefix string) (bool, error) {
 // Call it only after the existing batch admission and the stable repository
 // lane, which is the order the registration-keyed door documents.
 func (m *LeaseManager) AcquireBaseCorpusMutation(ctx context.Context, prefix, canonicalRoot string) (*RawRepositoryMutationLease, error) {
+	return m.AcquireBaseCorpusMutationForOwner(ctx, prefix, canonicalRoot, nil)
+}
+
+// AcquireBaseCorpusMutationForOwner admits the recovery worker to the private replacement registration.
+func (m *LeaseManager) AcquireBaseCorpusMutationForOwner(ctx context.Context, prefix, canonicalRoot string, recovery *RepositoryDrain) (*RawRepositoryMutationLease, error) {
 	if m == nil || ctx == nil || prefix == "" {
 		return nil, ErrRepositoryOwnerInvalid
 	}
 	r := &m.repositories
 	r.mu.Lock()
+	if recovery != nil && (!recovery.privateFor(m) || recovery.state.owner.RepoPrefix != prefix) {
+		r.mu.Unlock()
+		return nil, ErrRepositoryAdmissionClosed
+	}
 	state, err := r.baseCorpusOwnerLocked(prefix, canonicalRoot)
-	if err != nil {
+	if err != nil && (err != ErrRepositoryAdmissionClosed || recovery == nil || recovery.mgr != m || state == nil || state.drain != recovery) {
 		r.mu.Unlock()
 		return nil, err
 	}

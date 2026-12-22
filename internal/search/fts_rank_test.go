@@ -159,7 +159,7 @@ func (f *ftsTable) storeRank(t *testing.T, generation int64, query string, repoA
 			args = append(args, r)
 		}
 	}
-	q += ` AND symbol_fts.rank MATCH 'bm25()' ORDER BY symbol_fts.rank LIMIT ?`
+	q += ` AND symbol_fts.rank MATCH 'bm25()' ORDER BY symbol_fts.rank, symbol_fts.node_id, symbol_fts.rowid LIMIT ?`
 	args = append(args, limit)
 	rows, err := f.db.Query(q, args...)
 	if err != nil {

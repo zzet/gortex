@@ -70,6 +70,64 @@ func hasSuffix(s, suffix string) bool {
 	return len(s) >= len(suffix) && s[len(s)-len(suffix):] == suffix
 }
 
+type passTrackingLSPHelper struct {
+	*fakeLSPHelper
+	passes []*fakeLSPHelper
+}
+
+func (h *passTrackingLSPHelper) ForResolvePass() LSPHelper {
+	pass := &fakeLSPHelper{exts: h.exts, defs: h.defs}
+	h.passes = append(h.passes, pass)
+	return pass
+}
+
+func TestResolveAllAndInterleavedEditUseSeparateLSPPasses(t *testing.T) {
+	t.Setenv("GORTEX_RESOLVE_CHUNK", "1")
+	t.Setenv("GORTEX_RESOLVE_CHUNK_SIZE", "1")
+	g := graph.New()
+	const defPath = "pkg/definition.ts"
+	const defID = defPath + "::decode"
+	g.AddNode(&graph.Node{ID: defID, Kind: graph.KindFunction, Name: "decode", Language: "typescript",
+		FilePath: defPath, StartLine: 20, EndLine: 22, RepoPrefix: "repo"})
+	helper := &passTrackingLSPHelper{fakeLSPHelper: &fakeLSPHelper{defs: make(map[lspKey]lspAnswer)}}
+	addCaller := func(path string) string {
+		g.AddNode(&graph.Node{ID: path, Kind: graph.KindFile, Name: path, Language: "typescript",
+			FilePath: path, RepoPrefix: "repo"})
+		id := path + "::invoke"
+		g.AddNode(&graph.Node{ID: id, Kind: graph.KindFunction, Name: "invoke", Language: "typescript",
+			FilePath: path, StartLine: 3, EndLine: 7, RepoPrefix: "repo"})
+		g.AddEdge(&graph.Edge{From: id, To: graph.UnresolvedMarker + "decode", Kind: graph.EdgeCalls,
+			FilePath: path, Line: 5})
+		helper.defs[lspKey{path: path, line: 5, name: "decode"}] = lspAnswer{defPath: defPath, defLine: 20}
+		return id
+	}
+	first, second := addCaller("pkg/cold_a.ts"), addCaller("pkg/cold_b.ts")
+	r := New(g)
+	r.SetLSPHelper(helper)
+	var edited string
+	r.chunkYieldHook = func() {
+		if edited == "" {
+			const path = "pkg/edit.ts"
+			edited = addCaller(path)
+			r.ResolveFileAndIncoming(path)
+		}
+	}
+	r.ResolveAll()
+
+	require.NotEmpty(t, edited)
+	require.Len(t, helper.passes, 2)
+	require.Equal(t, 2, helper.passes[0].calls)
+	require.Equal(t, 1, helper.passes[1].calls)
+	require.Zero(t, helper.calls)
+	require.Same(t, helper, r.LSPHelper())
+	for _, id := range []string{first, second, edited} {
+		edges := g.GetOutEdges(id)
+		require.Len(t, edges, 1)
+		require.Equal(t, defID, edges[0].To)
+		require.Equal(t, graph.OriginLSPResolved, edges[0].Origin)
+	}
+}
+
 // TestLSPHotPath_BarrelReExport — the canonical case the heuristic
 // loses: a method called by selector through a barrel re-export. The
 // AST resolver can find a same-named target anywhere in the repo
@@ -404,6 +462,7 @@ func TestIdentifierFromTarget(t *testing.T) {
 		{"import::pkg/foo", ""},
 		{"pyrel::foo", ""},
 		{"grpc::Svc::Method", ""},
+		{"rust_assert_arc/Signal/is_pending", ""},
 	}
 	for _, c := range cases {
 		got := identifierFromTarget(c.in)
@@ -656,6 +715,174 @@ func TestLSPHotPath_BulkLSPOverridesHeuristicMisbind(t *testing.T) {
 	assert.Equal(t, 1, helper.calls, "helper consulted once, in the deferred batch")
 }
 
+// csharpRetargetFixture is a C# member call the heuristic binds to the sole
+// visible extension method Foo and tags extension_method. Lib holds the
+// targets only an LSP answer can point a call at: another extension Foo, a
+// static non-extension Foo, two static Bar overloads and an instance Bar.
+var csharpRetargetFixture = map[string]string{
+	"Ext.cs": `namespace App {
+    public static class StringExt {
+        public static int Foo(this string s) { return 1; }
+    }
+}`,
+	"OtherExt.cs": `namespace Lib {
+    public static class OtherExt {
+        public static int Foo(this string s) { return 3; }
+    }
+}`,
+	"Util.cs": `namespace Lib {
+    public static class Util {
+        public static int Bar(int n) { return n; }
+        public static int Bar(string s) { return 0; }
+        public static int Foo(string s) { return 2; }
+    }
+}`,
+	"Box.cs": `namespace Lib {
+    public class Box {
+        public int Bar(int n) { return n; }
+    }
+}`,
+	"Caller.cs": `namespace App {
+    public class Runner {
+        public void Run() {
+            "a".Foo();
+        }
+    }
+}`,
+}
+
+// TestLSPResolveResolutionTagFollowsTarget pins which heuristic resolution
+// tag survives an LSP bind. The C# visibility tags are judged by the new
+// target's shape, because the restub and reuse carry act on the tag alone;
+// any other tag survives only when the LSP confirms the edge's target.
+func TestLSPResolveResolutionTagFollowsTarget(t *testing.T) {
+	const (
+		stringExt = "Ext.cs::StringExt.Foo"
+		otherExt  = "OtherExt.cs::OtherExt.Foo"
+		utilFoo   = "Util.cs::Util.Foo"
+		utilBar   = "Util.cs::Util.Bar"
+		utilBarL4 = "Util.cs::Util.Bar_L4"
+	)
+	cases := []struct {
+		name    string
+		to      string
+		tag     string
+		target  string
+		defPath string
+		defLine int
+		wantTo  string
+		keepTag bool
+	}{
+		{"extension to another extension keeps", stringExt, "extension_method", "*.Foo", "OtherExt.cs", 3, otherExt, true},
+		{"extension to a static method drops", stringExt, "extension_method", "*.Foo", "Util.cs", 5, utilFoo, false},
+		{"restubbed extension to an extension keeps", "unresolved::*.Foo", "extension_method", "*.Foo", "OtherExt.cs", 3, otherExt, true},
+		{"restubbed extension to a static method drops", "unresolved::*.Foo", "extension_method", "*.Foo", "Util.cs", 5, utilFoo, false},
+		{"using static overload to overload keeps", utilBar, "using_static", "Bar", "Util.cs", 4, utilBarL4, true},
+		{"using static to an instance method drops", utilBar, "using_static", "Bar", "Box.cs", 3, "Box.cs::Box.Bar", false},
+		{"other tag confirmed keeps", utilBar, "scope", "Bar", "Util.cs", 3, utilBar, true},
+		{"other tag retargeted drops", utilBar, "scope", "Bar", "Util.cs", 4, utilBarL4, false},
+		{"other tag on a stub drops", "unresolved::Bar", "scope", "Bar", "Util.cs", 3, utilBar, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			// Given an edge carrying a heuristic tag and an LSP answer.
+			g := buildCSharpResolverGraph(t, csharpRetargetFixture)
+			e := &graph.Edge{
+				From: "Caller.cs::Runner.Run", To: tc.to, Kind: graph.EdgeCalls,
+				FilePath: "Caller.cs", Line: 4, Meta: map[string]any{"resolution": tc.tag},
+			}
+			name := identifierFromTarget(tc.target)
+			r := New(g)
+			r.SetLSPHelper(&fakeLSPHelper{defs: map[lspKey]lspAnswer{
+				{path: "Caller.cs", line: 4, name: name}: {defPath: tc.defPath, defLine: tc.defLine},
+			}})
+
+			// When the LSP binds the edge.
+			require.True(t, r.tryResolveViaLSP(e, tc.target, &ResolveStats{}))
+
+			// Then the tag survives only when it describes the new target.
+			assert.Equal(t, tc.wantTo, e.To)
+			if tc.keepTag {
+				assert.Equal(t, tc.tag, e.Meta["resolution"])
+			} else {
+				assert.NotContains(t, e.Meta, "resolution")
+			}
+		})
+	}
+}
+
+// TestLSPHotPath_BulkLSPRetargetDropsHeuristicResolutionTag — the deferred LSP
+// batch overrides a heuristic bind, so the heuristic's resolution tag must not
+// survive a retarget to a target it does not describe: extension_method
+// enrolls the edge in the visibility restub and the reuse carry, and a stale
+// tag would re-price a target that is not an extension at all.
+func TestLSPHotPath_BulkLSPRetargetDropsHeuristicResolutionTag(t *testing.T) {
+	// Given a call the heuristic alone binds to the extension and tags.
+	plain := buildCSharpResolverGraph(t, csharpRetargetFixture)
+	New(plain).ResolveAll()
+	heuristic := fooCallEdge(plain, "Caller.cs::Runner.Run")
+	require.NotNil(t, heuristic)
+	require.Equal(t, "Ext.cs::StringExt.Foo", heuristic.To)
+	require.Equal(t, "extension_method", heuristic.Meta["resolution"])
+
+	// When the deferred LSP batch reports the other Foo as its definition.
+	g := buildCSharpResolverGraph(t, csharpRetargetFixture)
+	helper := &fakeLSPHelper{
+		exts: []string{".cs"},
+		defs: map[lspKey]lspAnswer{
+			{path: "Caller.cs", line: 4, name: "Foo"}: {defPath: "Util.cs", defLine: 5},
+		},
+	}
+	r := New(g)
+	r.SetLSPHelper(helper)
+	pre := fooCallEdge(g, "Caller.cs::Runner.Run")
+	require.NotNil(t, pre)
+	pre.ConfidenceLabel = graph.ConfidenceLabelFor(pre.Kind, 0.1)
+	r.ResolveAll()
+	assert.Equal(t, graph.ConfidenceLabelFor(pre.Kind, 1.0), pre.ConfidenceLabel,
+		"the in-memory edge the pass started from must carry the LSP bind's label")
+
+	// Then the edge follows the LSP and sheds the abandoned bind's tag.
+	e := fooCallEdge(g, "Caller.cs::Runner.Run")
+	require.NotNil(t, e)
+	assert.Equal(t, "Util.cs::Util.Foo", e.To)
+	assert.Equal(t, graph.OriginLSPResolved, e.Origin)
+	assert.Equal(t, graph.ConfidenceLabelFor(e.Kind, e.Confidence), e.ConfidenceLabel,
+		"the live edge must carry the LSP bind's label, not the heuristic's")
+	assert.Equal(t, "lsp", e.Meta["resolved_by"])
+	assert.NotContains(t, e.Meta, "resolution",
+		"a retargeted edge must not keep the heuristic resolution tag")
+	assert.Equal(t, 1, helper.calls, "helper consulted once, in the deferred batch")
+}
+
+// TestLSPHotPath_BulkLSPConfirmKeepsHeuristicResolutionTag — when the LSP
+// confirms the heuristic's target, the tag still describes how the call reaches
+// it (the extension's visibility), so it stays for the restub that re-prices
+// the bind when that visibility changes.
+func TestLSPHotPath_BulkLSPConfirmKeepsHeuristicResolutionTag(t *testing.T) {
+	// Given the same call, and an LSP that names the extension itself.
+	g := buildCSharpResolverGraph(t, csharpRetargetFixture)
+	helper := &fakeLSPHelper{
+		exts: []string{".cs"},
+		defs: map[lspKey]lspAnswer{
+			{path: "Caller.cs", line: 4, name: "Foo"}: {defPath: "Ext.cs", defLine: 3},
+		},
+	}
+	r := New(g)
+	r.SetLSPHelper(helper)
+
+	// When the deferred batch confirms the bind.
+	r.ResolveAll()
+
+	// Then the edge carries LSP provenance and keeps the extension tag.
+	e := fooCallEdge(g, "Caller.cs::Runner.Run")
+	require.NotNil(t, e)
+	assert.Equal(t, "Ext.cs::StringExt.Foo", e.To)
+	assert.Equal(t, graph.OriginLSPResolved, e.Origin)
+	assert.Equal(t, "extension_method", e.Meta["resolution"])
+	assert.Equal(t, 1, helper.calls, "helper consulted once, in the deferred batch")
+}
+
 // TestLSPHotPath_BulkDeferRespectsKindGate — a deferred edge whose LSP target
 // is an unacceptable kind (a file node for a calls edge) is rejected by the
 // same kind-gate the inline path applies, and left unresolved rather than
@@ -688,4 +915,97 @@ func TestLSPHotPath_BulkDeferRespectsKindGate(t *testing.T) {
 	assert.Equal(t, 0, stats.Resolved)
 	assert.Equal(t, 1, helper.calls, "deferred batch attempted the bind")
 	assert.True(t, graph.IsUnresolvedTarget(callEdge.To), "kind-gated LSP answer must leave the edge unresolved")
+}
+
+// TestLSPHotPath_SameLineStaticReceiversKeepDistinctBindings is the
+// #1828 follow-up: locally resolved Buffer.from and Array.from on one
+// line must not both Definition(..., "from") onto Buffer.from. The
+// helper is keyed by the full Receiver.member spelling.
+func TestLSPHotPath_SameLineStaticReceiversKeepDistinctBindings(t *testing.T) {
+	g := graph.New()
+	g.AddNode(&graph.Node{ID: "src/app.ts", Kind: graph.KindFile, Name: "app.ts", FilePath: "src/app.ts", Language: "typescript"})
+	g.AddNode(&graph.Node{
+		ID: "src/app.ts::run", Kind: graph.KindFunction, Name: "run",
+		FilePath: "src/app.ts", StartLine: 1, EndLine: 3, Language: "typescript",
+	})
+	g.AddNode(&graph.Node{
+		ID: "src/lib.ts::Buffer.from", Kind: graph.KindMethod, Name: "from",
+		FilePath: "src/lib.ts", StartLine: 10, EndLine: 12, Language: "typescript",
+		Meta: map[string]any{"receiver_type": "Buffer"},
+	})
+	g.AddNode(&graph.Node{
+		ID: "src/lib.ts::Array.from", Kind: graph.KindMethod, Name: "from",
+		FilePath: "src/lib.ts", StartLine: 20, EndLine: 22, Language: "typescript",
+		Meta: map[string]any{"receiver_type": "Array"},
+	})
+
+	bufferCall := &graph.Edge{
+		From: "src/app.ts::run", To: "unresolved::Buffer.from",
+		Kind: graph.EdgeCalls, FilePath: "src/app.ts", Line: 2,
+	}
+	arrayCall := &graph.Edge{
+		From: "src/app.ts::run", To: "unresolved::Array.from",
+		Kind: graph.EdgeCalls, FilePath: "src/app.ts", Line: 2,
+	}
+	g.AddEdge(bufferCall)
+	g.AddEdge(arrayCall)
+
+	helper := &fakeLSPHelper{
+		exts: []string{".ts"},
+		defs: map[lspKey]lspAnswer{
+			{path: "src/app.ts", line: 2, name: "Buffer.from"}: {defPath: "src/lib.ts", defLine: 10},
+			{path: "src/app.ts", line: 2, name: "Array.from"}:  {defPath: "src/lib.ts", defLine: 20},
+			// Ambiguous bare "from" would wrongly pin both — ensure we
+			// never ask for it when the target keeps the receiver.
+			{path: "src/app.ts", line: 2, name: "from"}: {defPath: "src/lib.ts", defLine: 10},
+		},
+	}
+	r := New(g)
+	r.SetLSPHelper(helper)
+	stats := r.ResolveFile("src/app.ts")
+	require.Equal(t, 2, stats.Resolved)
+
+	assert.Equal(t, "src/lib.ts::Buffer.from", bufferCall.To,
+		"Buffer.from must bind its own static method, not collapse onto Array")
+	assert.Equal(t, "src/lib.ts::Array.from", arrayCall.To,
+		"Array.from must bind its own static method, not collapse onto Buffer")
+	assert.Equal(t, graph.OriginLSPResolved, bufferCall.Origin)
+	assert.Equal(t, graph.OriginLSPResolved, arrayCall.Origin)
+	assert.GreaterOrEqual(t, helper.calls, 2)
+}
+
+// A read edge carrying a heuristic confidence and label, once the LSP binds it
+// to a method (promoting it to a reference), gets its label recomputed for the
+// edge's final kind at the LSP confidence instead of keeping the heuristic one.
+func TestLSPHotPath_BindRelabelsConfidence(t *testing.T) {
+	g := graph.New()
+	g.AddNode(&graph.Node{ID: "src/routes.go", Kind: graph.KindFile, Name: "routes.go", FilePath: "src/routes.go", Language: "go"})
+	g.AddNode(&graph.Node{ID: "src/handler.go", Kind: graph.KindFile, Name: "handler.go", FilePath: "src/handler.go", Language: "go"})
+	g.AddNode(&graph.Node{ID: "src/routes.go::RegisterRoutes", Kind: graph.KindFunction, Name: "RegisterRoutes", FilePath: "src/routes.go", Language: "go"})
+	g.AddNode(&graph.Node{
+		ID: "src/handler.go::Handler.HandleHealth", Kind: graph.KindMethod, Name: "HandleHealth",
+		FilePath: "src/handler.go", StartLine: 42, EndLine: 45, Language: "go",
+	})
+	readEdge := &graph.Edge{
+		From: "src/routes.go::RegisterRoutes", To: "unresolved::*.HandleHealth",
+		Kind: graph.EdgeReads, FilePath: "src/routes.go", Line: 10,
+		Confidence: 0.45, ConfidenceLabel: graph.ConfidenceLabelFor(graph.EdgeReads, 0.45),
+	}
+	g.AddEdge(readEdge)
+	helper := &fakeLSPHelper{
+		exts: []string{".go"},
+		defs: map[lspKey]lspAnswer{
+			{path: "src/routes.go", line: 10, name: "HandleHealth"}: {defPath: "src/handler.go", defLine: 42},
+		},
+	}
+	r := New(g)
+	r.SetLSPHelper(helper)
+
+	stats := r.ResolveFile("src/routes.go")
+
+	require.Equal(t, 1, stats.Resolved)
+	require.Equal(t, graph.EdgeReferences, readEdge.Kind)
+	assert.Equal(t, 1.0, readEdge.Confidence)
+	assert.Equal(t, graph.ConfidenceLabelFor(graph.EdgeReferences, 1.0), readEdge.ConfidenceLabel)
+	assert.NotEqual(t, graph.ConfidenceLabelFor(graph.EdgeReads, 0.45), readEdge.ConfidenceLabel)
 }

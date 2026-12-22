@@ -185,6 +185,7 @@ func TestLSP_CallHierarchy_TwoMembersOnOneLine(t *testing.T) {
 		}}, nil
 	})
 
+	t.Setenv(CSharpTrustBuildEnv, "1") // C# servers are off until the user trusts their build
 	p, cleanup := providerWithFakeServer(t, server, []string{"csharp"})
 	defer cleanup()
 
@@ -221,6 +222,7 @@ func TestLSP_ReferencesAdd_TwoMembersOnOneLine(t *testing.T) {
 		return []Location{{URI: uri, Range: nameRange(1, callCol, "Get")}}, nil
 	})
 
+	t.Setenv(CSharpTrustBuildEnv, "1") // C# servers are off until the user trusts their build
 	p, cleanup := providerWithFakeServer(t, server, []string{"csharp"})
 	defer cleanup()
 	p.caps = ServerCapabilities{ReferencesProvider: true, HoverProvider: true}

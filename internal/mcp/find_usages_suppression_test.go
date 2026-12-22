@@ -1,3 +1,5 @@
+//go:build !gortex_mcp_sharded || gortex_mcp_shard2
+
 package mcp
 
 import (
@@ -7,7 +9,6 @@ import (
 	mcplib "github.com/mark3labs/mcp-go/mcp"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"go.uber.org/zap"
 
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/query"
@@ -30,11 +31,6 @@ func buildSuppressionGraph() graph.Store {
 	g.AddEdge(&graph.Edge{From: "b.go::Weak1", To: "a.go::Target", Kind: graph.EdgeCalls, FilePath: "b.go", Line: 5, Origin: graph.OriginTextMatched})
 	g.AddEdge(&graph.Edge{From: "b.go::Weak2", To: "a.go::Target", Kind: graph.EdgeCalls, FilePath: "b.go", Line: 7, Origin: graph.OriginTextMatched})
 	return g
-}
-
-func serverForGraph(t *testing.T, g graph.Store) *Server {
-	t.Helper()
-	return NewServer(query.NewEngine(g), g, nil, nil, zap.NewNop(), nil)
 }
 
 func findUsagesSubGraph(t *testing.T, srv *Server) query.SubGraph {

@@ -198,9 +198,9 @@ type BuildRequest struct {
 	// parsed (buildContentProof); its PrePublish confirms by them. A build
 	// that leaves the delta path disables it.
 	contentProof *buildContentProof
-	// deltaAliases pins the working-copy config inputs for the whole delta.
-	// Nil when neither the base nor the change set has an alias caller.
-	deltaAliases *aliasSnapshot
+	// deltaResolution pins the working-copy resolution inputs for the whole
+	// delta. Nil when neither the base nor the change set has a JS/TS caller.
+	deltaResolution *resolutionInputs
 	// semanticMotion brackets only the actual unbounded enrichment call.
 	semanticMotion func() func(error)
 
@@ -218,9 +218,8 @@ type BuildRequest struct {
 	// graphview.ReasonDeferredToFollowup, so the follow-up
 	// (enrichment_followup.go) owes the generation's paths.
 	deferEnrichment bool
-	// followup marks the follow-up build itself: it re-derives the owed
-	// paths with enrichment on and declares graph.semantic and
-	// graph.similarity complete for them.
+	// followup re-derives the owed paths with enrichment on. Similarity
+	// completes only after a composed-corpus projection.
 	followup bool
 
 	// Base is the reader the affected closure is computed against: the layer
@@ -338,8 +337,13 @@ type EnrichmentOutcome struct {
 	// sorted. They are not failures: the next build over this checkout asks
 	// again, and by then a slot may have come free.
 	Starved []string
-	// Partial reports that a provider that ran was cut short at its deadline.
+	// Partial reports that a provider that ran was cut short at its deadline,
+	// or ran against a language server that answered nothing
+	// (UnresponsiveReason).
 	Partial bool
+	// UnresponsiveReason names each language server that answered nothing,
+	// with why. Empty when every server answered.
+	UnresponsiveReason string
 	// Disabled reports that enrichment is switched off rather than unable to
 	// run — the difference between waiting being pointless and waiting being
 	// the fix.
@@ -368,13 +372,10 @@ type EnrichmentOutcome struct {
 // BuildReport is what one build did — and, as importantly, what it could not
 // do. Every field a caller has to act on is a completeness fact, not a metric:
 // ClosureTruncated says the generation may be missing a dependent it should
-// have re-derived, and UnmaskedPayloadNodes says the payload carries a node at
-// a path no mask claims.
+// have re-derived or a read-only declared file it needed for resolution, and
+// UnmaskedPayloadNodes says the payload carries a node at a path no mask
+// claims.
 type BuildReport struct {
-	// The committed compiler pass ran against the complete in-memory corpus
-	// before context withdrawal. Do not repeat it against the drained subset.
-	committedTypecheckInMemory bool
-
 	GenerationID int64
 
 	// ChangedBodyFiles are the graph paths of the files holding a function
@@ -412,17 +413,29 @@ type BuildReport struct {
 	ClosureDeclaredPaths  []string
 	ClosureDependentPaths []string
 
-	// ClosureTruncated reports that the closure hit ClosureCap and was cut. The
-	// generation is then knowingly incomplete: a dependent that fell past the
-	// cap still reads the base layer's stale payload.
+	// ClosureTruncated reports that the closure hit one of its budgets and was
+	// cut. The generation is then knowingly incomplete: a dependent that fell
+	// past the cap still reads the base layer's stale payload, and a declared
+	// file past its cap was never read, so references into it may not resolve.
 	ClosureTruncated bool
-	ClosureCap       int
-	// ClosureCapSource names WHICH bound produced ClosureCap — the operator's
-	// index.affected_by_reresolve_max, a committed base's change-sized cap, or
-	// the built-in default (ClosureCapFrom* in builder_closure.go). A
-	// truncation is only actionable with it: it says whether an operator has a
-	// lever on this cut, and it is the check that the configured knob was
-	// neither dropped nor exceeded on the committed-base path.
+	// ClosureCap bounds the payload-moving dependent class.
+	ClosureCap int
+	// ClosureDeclaredCap bounds the read-only declared class. It is positive
+	// whenever the affected-closure walk ran (affectedClosureContext); zero on
+	// builds that do not walk an affected closure (buildEditDelta,
+	// planDedicatedSnapshot) and hand-built legacy reports.
+	ClosureDeclaredCap int
+	// ClosureDeclaredCapSource names where ClosureDeclaredCap came from:
+	// "default", "configured", "operator_inherited", "dependent_floor", or
+	// "manifest_floor".
+	ClosureDeclaredCapSource string
+	// ClosureDependentsTruncated and ClosureDeclaredTruncated name which class
+	// was cut.
+	ClosureDependentsTruncated bool
+	ClosureDeclaredTruncated   bool
+	// ClosureCapSource names where ClosureCap came from. It is the dependent
+	// cap's source; on a declared-only cut the bound that cut the closure is
+	// ClosureDeclaredCapSource, not this field.
 	ClosureCapSource string
 
 	// IndexedPaths is the repo-relative file set the pass actually walked, and
@@ -436,12 +449,12 @@ type BuildReport struct {
 	// through at those paths.
 	PlannedNotCovered []string
 
-	// NodeCount and EdgeCount are what the generation carries.
+	// NodeCount and EdgeCount are the rows the generation finally owns.
 	NodeCount int
 	EdgeCount int
-	// PassNodeCount and PassEdgeCount are what the pass produced before the
-	// read-only context was withheld from it; with nothing withheld they
-	// equal NodeCount and EdgeCount.
+	// PassNodeCount and PassEdgeCount measure the indexer's output before
+	// filtering or enrichment. Work.Store.BulkNodeRows and BulkEdgeRows
+	// count actual batch writes, including rows later withdrawn on disk.
 	PassNodeCount int
 	PassEdgeCount int
 
@@ -450,8 +463,8 @@ type BuildReport struct {
 	// set, whose re-derivation matched the layer below exactly, and which the
 	// generation therefore carries nothing for. ContextMasks is their count,
 	// and ContextWithdrawnNodes / ContextWithdrawnEdges how many payload rows
-	// left the corpus with them — rows that never reached the store at all on
-	// the in-memory route, and rows withdrawn after the fact on the other.
+	// left the corpus with them, including declared-only clone relations
+	// omitted before the direct store write.
 	// ContextHeldInMemory says which of the two happened.
 	ContextPaths          []string
 	ContextMasks          int
@@ -599,6 +612,12 @@ type SparseGenerationBuilder struct {
 	// handle-rooted scope — the reference the handle-rooted load's facts are
 	// checked against. Production never sets it.
 	wholeModuleCompilerLoad bool
+	// copyRetryBackoff is a test seam: the waits before each retry of a
+	// claimed base copy that yielded, in place of claimedBaseCopyRetryBackoff.
+	// Production never sets it.
+	copyRetryBackoff []time.Duration
+	// Tests may observe a committed withdrawal with the writer released.
+	withdrawalCommitted func(*store_sqlite.Store) error
 
 	// EditCycleActive, when set, reports that an edit cycle holds the build
 	// lane: the stack pre-warm stands down while it does
@@ -628,9 +647,6 @@ func (b *SparseGenerationBuilder) Build(ctx context.Context, req BuildRequest) (
 	if err := b.validate(ctx, &req); err != nil {
 		return 0, BuildReport{}, err
 	}
-	if req.followup && b.Config.Coverage.IsEnabled("clones") {
-		return 0, BuildReport{}, fmt.Errorf("indexer: sparse clone follow-up has no composed-corpus recomputation")
-	}
 	work := newGenerationWorkCounters(req)
 	req.Target = work.admissionSource(req.Target)
 
@@ -651,7 +667,7 @@ func (b *SparseGenerationBuilder) Build(ctx context.Context, req BuildRequest) (
 // shared by sparse and initial full plans. Claimed full builds join an already
 // reserved candidate through the preparation-aware runner below.
 func (b *SparseGenerationBuilder) buildPlannedGeneration(ctx context.Context, req BuildRequest, plan buildPlan, report BuildReport, started time.Time) (int64, BuildReport, error) {
-	generationID, handle, adopted, err := b.Store.BeginPayloadGenerationWithStatus(ctx, store_sqlite.PayloadGenerationRequest{
+	reservation := store_sqlite.PayloadGenerationRequest{
 		OwnerKind: req.Identity.OwnerKind, GraphID: req.Identity.GraphID,
 		LayerID: req.Identity.LayerID, CheckoutID: req.Identity.CheckoutID,
 		GenerationKind: req.Identity.GenerationKind, BaseGenerationID: req.Identity.BaseGenerationID,
@@ -660,11 +676,19 @@ func (b *SparseGenerationBuilder) buildPlannedGeneration(ctx context.Context, re
 		ExtractorVersions: req.Identity.ExtractorVersions, ResolverVersion: req.Identity.ResolverVersion,
 		DependencyRevision: req.Identity.DependencyRevision,
 		CreatedAt:          req.Identity.CreatedAt,
-	})
-	if err != nil {
-		return 0, BuildReport{}, fmt.Errorf("indexer: begin payload generation: %w", err)
 	}
-	return b.buildReservedGeneration(ctx, req, plan, report, started, generationID, handle, adopted)
+	for attempt := 0; ; attempt++ {
+		generationID, handle, adopted, err := b.Store.BeginPayloadGenerationWithStatus(ctx, reservation)
+		if err != nil {
+			return 0, BuildReport{}, fmt.Errorf("indexer: begin payload generation: %w", err)
+		}
+		id, result, err := b.buildReservedGeneration(ctx, req, plan, report, started, generationID, handle, adopted)
+		// The old reservation is failed and cannot be selected again. Retry
+		// once, through normal identity and leader admission, not in place.
+		if attempt != 0 || !errors.Is(err, store_sqlite.ErrInterruptedWithdrawal) {
+			return id, result, err
+		}
+	}
 }
 
 // buildReservedGeneration runs one already-allocated candidate. The dedicated
@@ -692,6 +716,11 @@ func (b *SparseGenerationBuilder) buildReservedGenerationWithCallbacks(ctx conte
 	report.GenerationID = generationID
 	flight, leader, ready, err := b.Store.JoinPayloadBuildFlight(ctx, generationID, adopted)
 	if err != nil {
+		if failed != nil && errors.Is(err, store_sqlite.ErrInterruptedWithdrawal) {
+			cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), generationAbandonTimeout)
+			defer cancel()
+			err = errors.Join(err, failed(cleanupCtx, err))
+		}
 		report.Coalesced = adopted
 		report.Duration = time.Since(started)
 		return generationID, report, fmt.Errorf("indexer: join payload build flight %d: %w", generationID, err)
@@ -733,19 +762,21 @@ func (b *SparseGenerationBuilder) buildReservedGenerationWithCallbacks(ctx conte
 		// a retry cannot re-adopt payload the failed writer left behind.
 		published := false
 		defer func() {
-			// A claimed full snapshot cancelled by shutdown keeps its
-			// reservation for the next start (builder_dedicated_claimed_resume.go).
-			if !published && !keepsReservationOnCancel(ctx) {
+			// A WAL-refused drain leaves a Building reservation for the same
+			// input to adopt and re-derive. Claimed shutdown keeps its reservation
+			// for the next start (builder_dedicated_claimed_resume.go).
+			retryReservation := req.Identity.LayerID != "" && errors.Is(physicalErr, store_sqlite.ErrWarmupWALPressure)
+			if !published && !keepsReservationOnCancel(ctx) && !retryReservation {
 				cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), generationAbandonTimeout)
 				defer cancel()
-				b.abandon(cleanupCtx, generationID)
+				cause := physicalErr
+				if cause == nil {
+					// Panic unwinding has no named return error. The outer defer
+					// still completes the flight and re-panics the original value.
+					cause = fmt.Errorf("indexer: payload generation %d exited before publication", generationID)
+				}
+				b.abandon(cleanupCtx, generationID, generationFailureReason(ctx, cause, "build abandoned before publication"))
 				if failed != nil {
-					cause := physicalErr
-					if cause == nil {
-						// Panic unwinding has no named return error. The outer defer
-						// still completes the flight and re-panics the original value.
-						cause = fmt.Errorf("indexer: payload generation %d exited before publication", generationID)
-					}
 					if err := failed(cleanupCtx, cause); err != nil && physicalErr != nil {
 						// Retain errors.Is for the physical failure. A refused/lost
 						// notification must not make the failed build successful.
@@ -762,6 +793,11 @@ func (b *SparseGenerationBuilder) buildReservedGenerationWithCallbacks(ctx conte
 			if closeErr == nil {
 				return
 			}
+			if errors.Is(physicalErr, store_sqlite.ErrWarmupWALPressure) {
+				// Do not retry next to a bulk window that could not close.
+				physicalErr = fmt.Errorf("drain stopped (%v), but bulk close failed: %w", physicalErr, closeErr)
+				return
+			}
 			if physicalErr != nil {
 				b.Logger.Warn("close generation bulk load after a failed sparse build",
 					zap.Int64("generation", generationID), zap.Error(closeErr))
@@ -770,8 +806,19 @@ func (b *SparseGenerationBuilder) buildReservedGenerationWithCallbacks(ctx conte
 			physicalErr = closeErr
 		}()
 		passClock := newPhaseClock(&report.PassSteps)
-		if err := window.openSettling(ctx); err != nil {
-			return err
+		// A layer with no file to index, no file to delete, and no recovered
+		// payload writes no node, edge, mask, or tombstone rows — only layer
+		// metadata — so it has no use for the bulk window's cache shape.
+		// Opening one would still take the store's pinned writer and
+		// checkpoint lease, and wait out (or fail on) another build's open or
+		// a running checkpoint. Deletion-only layers still write delete masks
+		// and orphaned pathless-stub tombstones proportional to the deletion,
+		// and a prepared build learns its plan inside prepare, so both keep
+		// the window.
+		if prepare != nil || adopted || len(plan.indexed) > 0 || len(plan.deleted) > 0 {
+			if err := window.openSettling(ctx); err != nil {
+				return err
+			}
 		}
 		passClock.lap("window_open")
 		if prepare != nil {
@@ -841,7 +888,10 @@ func (b *SparseGenerationBuilder) buildReservedGenerationWithCallbacks(ctx conte
 				return err
 			}
 		}
-		if !report.committedTypecheckInMemory {
+		// Only preemption leaves the full shadow for a second attempt. An
+		// initial refusal is final: the drain already omitted read-only files.
+		retryPreempted := report.CommittedTypecheck.Preempted
+		if !report.CommittedTypecheck.Requested || retryPreempted {
 			b.runEnrichment(ctx, req, handle, &report)
 		}
 		if err := ctx.Err(); err != nil {
@@ -855,14 +905,25 @@ func (b *SparseGenerationBuilder) buildReservedGenerationWithCallbacks(ctx conte
 		// saw the withheld half. Otherwise it runs here, against the
 		// generation the pass wrote, and withdraws the same set.
 		if !separation.applied {
+			rederived := providerRederivedLanguages(&report)
+			if retryPreempted {
+				// The report describes the last attempt. Even if that attempt was
+				// refused, the first may already have rebound calls or local types.
+				rederived["go"] = struct{}{}
+			}
 			var err error
-			if separation, err = b.separateContextPayload(ctx, req, plan, handle); err != nil {
+			if separation, err = b.separateContextPayload(ctx, req, plan, handle, rederived); err != nil {
 				return err
 			}
 		}
 		separation.record(&plan, &report)
 		if err := b.writeMasks(req, plan, handle, &report); err != nil {
 			return err
+		}
+		if b.needsCloneFollowup(req, &report) {
+			if err := b.projectSparseClones(ctx, req, handle, plan.withdrawn, &report); err != nil {
+				return fmt.Errorf("indexer: project sparse clone follow-up: %w", err)
+			}
 		}
 		if emptyInputs != nil {
 			emptyInputs.written()
@@ -1169,6 +1230,11 @@ func (b *SparseGenerationBuilder) runPass(
 	defer idx.Close()
 	idx.headProvenance = req.headProvenance
 	idx.passCheckNeeded = req.checkNeeded
+	// An enrichment provider can inspect even the incoming adjacency of
+	// read-only files. Keep the whole graph whenever such a pass is possible.
+	if len(plan.declared) > 0 && (b.Semantic == nil || !enrichesWorkingCopy(req.Identity) || (req.Enrich == nil && req.committedTypecheck == nil)) {
+		idx.passCloneFilter = &declaredCloneFilter{handle: handle, declared: plan.declared}
+	}
 
 	// The read-only-context mode. Installing the filter is what lets a pass
 	// writing through a derived generation handle hold its corpus in memory at
@@ -1184,57 +1250,39 @@ func (b *SparseGenerationBuilder) runPass(
 	// called, separation.applied stays false, and the caller falls back to
 	// withdrawing the same set from the generation after the fact.
 	var separation contextSeparation
-	// The pass takes its node and edge counts before the drain, which is
-	// before this filter runs; what the generation holds is what survives
-	// the filter. The counts are re-taken here with the pass's own measure so
-	// the report describes the payload that is written, not the corpus the
-	// pass read.
-	var filteredNodes, filteredEdges int
-	filtered := false
 	var compiled *committedBindingCorpus
 	idx.setPassCorpusFilter(func(corpus *graph.Graph) error {
-		canSeparate := true
 		var payload contextCorpus = corpus
 		if req.checkNeeded != nil {
 			if err := req.checkNeeded(ctx); err != nil {
 				return err
 			}
 		}
-		// Compare typed context with typed context, and persist the compiler's
-		// changes once. Previously the untyped pass could not equal an enriched
-		// base, so unchanged context was drained and then updated by the compiler.
-		// A refused shadow admission still uses the existing post-pass stage.
+		// Compare the binding sidecar even on refusal: an empty projection
+		// cannot stand in for nonempty bindings in the base.
 		if req.Identity.GenerationKind == CommitLayerGenerationKind && req.committedTypecheck != nil && req.Enrich == nil && b.Semantic != nil && plan.hasGoOutputCandidates() {
 			compiled = &committedBindingCorpus{Graph: corpus}
 			b.runCommittedTypecheck(ctx, req, compiled, report)
 			if err := ctx.Err(); err != nil {
 				return err
 			}
-			report.committedTypecheckInMemory = report.CommittedTypecheck.Ran
-			// A refused/preempted compiler cannot prove typed context equal.
-			// Keep the complete corpus and use the established post-pass stage
-			// and separation instead, including its normal completeness report.
-			canSeparate = report.CommittedTypecheck.Ran
-			if canSeparate {
-				payload = compiled
-			}
+			payload = compiled
 		}
-		var err error
-		if canSeparate {
-			separation, err = b.separateAndPrune(ctx, req, plan, payload)
+		// A preempted compiler gets one retry on disk. Keep all its inputs
+		// until then, including any bindings already staged in compiled.
+		if !report.CommittedTypecheck.Preempted {
+			var err error
+			separation, err = b.separateAndPrune(ctx, req, plan, payload, providerRederivedLanguages(report))
 			if err != nil {
 				return err
 			}
 		}
-		// Base comparison can itself take time. Recheck immediately before
-		// allowing the pass to drain, including a move during comparison.
+		// Recheck immediately before the drain, including after preemption.
 		if req.checkNeeded != nil {
 			if err := req.checkNeeded(ctx); err != nil {
 				return err
 			}
 		}
-		filteredNodes, filteredEdges = passCorpusCounts(corpus, req.RepoPrefix)
-		filtered = true
 		return nil
 	})
 
@@ -1256,7 +1304,7 @@ func (b *SparseGenerationBuilder) runPass(
 	if err != nil {
 		return contextSeparation{}, fmt.Errorf("indexer: index generation payload: %w", err)
 	}
-	if report.committedTypecheckInMemory {
+	if compiled != nil {
 		if err := ctx.Err(); err != nil {
 			return contextSeparation{}, err
 		}
@@ -1265,26 +1313,16 @@ func (b *SparseGenerationBuilder) runPass(
 		}
 	}
 	if result != nil {
-		report.NodeCount = result.NodeCount
-		report.EdgeCount = result.EdgeCount
 		report.PassNodeCount, report.PassEdgeCount = result.NodeCount, result.EdgeCount
-		if filtered {
-			report.NodeCount, report.EdgeCount = filteredNodes, filteredEdges
+		if filter := idx.passCloneFilter; filter != nil {
+			// Pass counts include logical output. Store counters measure the
+			// writes that actually reached SQLite.
+			report.PassEdgeCount += filter.withheld
+			report.ContextWithdrawnEdges = filter.withheld
 		}
 	}
 	report.ContextHeldInMemory = separation.applied
 	return separation, nil
-}
-
-// passCorpusCounts measures a pass corpus the way Indexer.repoNodeEdgeCount
-// measures the pass's graph: the repository's own nodes and edges when the
-// pass is prefixed, the whole corpus otherwise.
-func passCorpusCounts(corpus *graph.Graph, repoPrefix string) (int, int) {
-	if repoPrefix == "" {
-		return corpus.NodeCount(), corpus.EdgeCount()
-	}
-	est := corpus.RepoMemoryEstimate(repoPrefix)
-	return est.NodeCount, est.EdgeCount
 }
 
 // runEnrichment runs the semantic enrichment stage over the generation's own
@@ -1387,6 +1425,7 @@ func (b *SparseGenerationBuilder) runEnrichment(
 	}
 	out.Ran, out.Starved = pass.Ran, pass.Starved
 	out.Partial, out.Disabled, out.Reason = pass.Partial, pass.Disabled, pass.Reason
+	out.UnresponsiveReason = pass.UnresponsiveReason
 }
 
 // checkoutCompilerScope is the compiler scope a working-tree build asks of the
@@ -1596,13 +1635,14 @@ type contextCorpus interface {
 // the store: no node rows, no edge rows, no files inventory, no symbol FTS, no
 // clone or constant-value projection, no vectors. Against the generation
 // handle (the fallback, when the pass could not take the in-memory route) the
-// rows were already written and this withdraws them, which removes the durable
-// duplication but not the transient write.
+// rows already written are withdrawn here. Clone links between proven
+// read-only files can be omitted earlier, at materialization.
 func (b *SparseGenerationBuilder) withholdContextPayload(
 	ctx context.Context,
 	req BuildRequest,
 	plan buildPlan,
 	corpus contextCorpus,
+	rederived map[string]struct{},
 ) (contextSeparation, error) {
 	out := contextSeparation{applied: true}
 	if err := requireContextCorpus(corpus); err != nil {
@@ -1642,11 +1682,10 @@ func (b *SparseGenerationBuilder) withholdContextPayload(
 
 	carriedNodes := corpus.AllNodes()
 	carried := newBuilderPathPayload(carriedNodes, corpus.AllEdges(), candidates)
-	// File eviction preserves canonical contracts when another owner survives,
-	// including their original FilePath. Context withdrawal requires the whole
-	// path's payload to disappear. Until the corpus offers a separate exact
-	// payload eviction, keep contract-bearing paths as explicit output rather
-	// than partially evicting them and claiming they are read-only context.
+	carried.survivors = builderChangeSurvivors(carriedNodes, changedPaths)
+	carried.rederived = rederived
+	// Withhold a canonical only when declared context has a lower-layer
+	// copy that survives the new masks. Otherwise keep its entire file.
 	contractPaths := make(map[string]struct{})
 	contractIDsAt := make(map[string][]string)
 	for _, node := range carriedNodes {
@@ -1769,41 +1808,65 @@ func (b *SparseGenerationBuilder) withholdContextPayload(
 	}
 	sort.Strings(withheldPaths)
 	sort.Strings(out.retainedPaths)
+	// Apply provider changes after the pass's own incoming edges have survived
+	// separation (in place on disk, restored in the in-memory graph).
+	carry := func() error {
+		return carrySemanticIntoRetained(ctx, corpus, carried, out.retainedPaths, baseNodes, baseEdges, baseInEdges, changedPaths)
+	}
 	if len(withheldPaths) == 0 {
+		if err := carry(); err != nil {
+			return contextSeparation{}, err
+		}
 		return out, nil
 	}
 
-	// The eviction removes every edge touching a withheld node, including the
-	// re-derived calls the CHANGED files make into one. Those belong to the
-	// change set's own payload — the generation claims their file — so they are
-	// captured first and restored after. Edges LEAVING a withheld node are not:
-	// they are the context file's own adjacency, which the layer below serves
-	// again the moment the path is unclaimed.
-	restore := carried.edgesIntoWithdrawn(withheld)
-	nodes, edges := corpus.EvictFiles(withheldPaths)
-	if len(withheldContracts) > 0 {
-		evicter := corpus.(graph.ContractNodeBatchEvicter) // required: requireContextCorpus
-		sort.Strings(withheldContracts)
-		contractNodes, contractEdges := evicter.EvictContractNodesByIDs(withheldContracts)
-		nodes += contractNodes
-		edges += contractEdges
-	}
-	// The eviction reaches the edges touching a withheld path's symbols. An
-	// edge RECORDED at a withheld path between two identities that live
-	// elsewhere (a synthesised stub pair, say) survives it; the layer below
-	// holds its own copy at the unclaimed path, so the generation's is
-	// dropped too. Compared paths never reach here with such an edge — the
-	// comparison refuses them — so only declared context is affected.
-	if stray := carried.edgesRecordedAt(withheld); len(stray) > 0 {
-		remover := corpus.(interface{ RemoveEdgesExact([]*graph.Edge) int }) // required
-		edges += remover.RemoveEdgesExact(stray)
-	}
-	if len(restore) > 0 {
-		corpus.AddBatch(nil, restore)
+	var nodes, edges, kept int
+	handle, onDisk := corpus.(*store_sqlite.WithdrawalSession)
+	if onDisk {
+		ids, remove, surviving, err := carried.withdrawalKeys(ctx, carriedNodes, withheld, len(contractPaths) > 0)
+		if err != nil {
+			return contextSeparation{}, err
+		}
+		w := store_sqlite.PayloadWithdrawal{RepoPrefix: req.RepoPrefix, Files: withheldPaths, NodeIDs: ids, Edges: remove}
+		if err := handle.WithdrawPayload(ctx, &w); err != nil {
+			return contextSeparation{}, err
+		}
+		nodes, edges, kept = len(ids), len(remove), surviving
+	} else {
+		// The eviction removes every edge touching a withheld node, including the
+		// re-derived calls the CHANGED files make into one. Those belong to the
+		// change set's own payload — the generation claims their file — so they are
+		// captured first and restored after. Edges LEAVING a withheld node are not:
+		// they are the context file's own adjacency, which the layer below serves
+		// again the moment the path is unclaimed.
+		restore := carried.edgesIntoWithdrawn(withheld)
+		nodes, edges = corpus.EvictFiles(withheldPaths)
+		if len(withheldContracts) > 0 {
+			evicter := corpus.(graph.ContractNodeBatchEvicter) // required: requireContextCorpus
+			sort.Strings(withheldContracts)
+			contractNodes, contractEdges := evicter.EvictContractNodesByIDs(withheldContracts)
+			nodes += contractNodes
+			edges += contractEdges
+		}
+		// The eviction reaches the edges touching a withheld path's symbols. An
+		// edge RECORDED at a withheld path between two identities that live
+		// elsewhere (a synthesised stub pair, say) survives it; the layer below
+		// holds its own copy at the unclaimed path, so the generation's is
+		// dropped too. Compared paths never reach here with such an edge — the
+		// comparison refuses them — so only declared context is affected.
+		if stray := carried.edgesRecordedAt(withheld); len(stray) > 0 {
+			remover := corpus.(interface{ RemoveEdgesExact([]*graph.Edge) int }) // required
+			edges += remover.RemoveEdgesExact(stray)
+		}
+		if len(restore) > 0 {
+			corpus.AddBatch(nil, restore)
+			kept = len(restore)
+			edges -= kept
+		}
 	}
 	var phantomIDs []string
 	if declaredWithheld {
-		prunedNodes, prunedEdges, ids, err := pruneUnanchoredPathless(req.RepoPrefix, corpus, withheld)
+		prunedNodes, prunedEdges, ids, err := pruneUnanchoredPathless(ctx, req.RepoPrefix, corpus, withheld)
 		if err != nil {
 			return contextSeparation{}, err
 		}
@@ -1811,40 +1874,113 @@ func (b *SparseGenerationBuilder) withholdContextPayload(
 		edges += prunedEdges
 		phantomIDs = ids
 	}
-	if err := corpus.DeleteFileMetasByFiles(req.RepoPrefix, withheldPaths); err != nil {
-		return contextSeparation{}, fmt.Errorf("indexer: withhold generation file inventory: %w", err)
-	}
-	// Constant values are keyed by file and survive a node eviction, so they
-	// are removed by path.
-	constants := corpus.(interface {
-		DeleteConstantValuesByFiles(repoPrefix string, files []string) error
-	}) // required: requireContextCorpus
-	if err := constants.DeleteConstantValuesByFiles(req.RepoPrefix, withheldPaths); err != nil {
-		return contextSeparation{}, fmt.Errorf("indexer: withhold generation constant values: %w", err)
-	}
-	if bindings, ok := corpus.(graph.SemanticBindingTypeWriter); ok {
-		if err := bindings.DeleteSemanticBindingTypesByFiles(req.RepoPrefix, withheldPaths); err != nil {
-			return contextSeparation{}, fmt.Errorf("indexer: withhold generation semantic bindings: %w", err)
+	if !onDisk {
+		if err := corpus.DeleteFileMetasByFiles(req.RepoPrefix, withheldPaths); err != nil {
+			return contextSeparation{}, fmt.Errorf("indexer: withhold generation file inventory: %w", err)
+		}
+		// Constant values are keyed by file and survive a node eviction, so they
+		// are removed by path.
+		constants := corpus.(interface {
+			DeleteConstantValuesByFiles(repoPrefix string, files []string) error
+		}) // required: requireContextCorpus
+		if err := constants.DeleteConstantValuesByFiles(req.RepoPrefix, withheldPaths); err != nil {
+			return contextSeparation{}, fmt.Errorf("indexer: withhold generation constant values: %w", err)
+		}
+		if bindings, ok := corpus.(graph.SemanticBindingTypeWriter); ok {
+			if err := bindings.DeleteSemanticBindingTypesByFiles(req.RepoPrefix, withheldPaths); err != nil {
+				return contextSeparation{}, fmt.Errorf("indexer: withhold generation semantic bindings: %w", err)
+			}
+		}
+		if err := purgeIdentitySidecars(corpus, append(carried.nodeIDsAt(withheld), phantomIDs...)); err != nil {
+			return contextSeparation{}, err
 		}
 	}
-	// Symbol FTS (a store corpus; the in-memory corpus derives it at the
-	// drain) and clone shingles are keyed by identity and survive the node
-	// eviction, so the withheld and pruned identities' rows go by id.
-	if err := purgeIdentitySidecars(corpus, append(carried.nodeIDsAt(withheld), phantomIDs...)); err != nil {
+	if err := carry(); err != nil {
 		return contextSeparation{}, err
 	}
 	out.withheld = withheld
 	out.withheldPaths = withheldPaths
 	out.nodes = nodes
-	out.edges = edges - len(restore)
+	out.edges = edges
 	b.Logger.Debug("indexer: withheld read-only context payload",
 		zap.String("repo", req.RepoPrefix),
 		zap.Int("context_files", len(plan.context)),
 		zap.Int("withheld_files", len(withheldPaths)),
 		zap.Int("retained_files", len(out.retainedPaths)),
 		zap.Int("withheld_nodes", nodes),
-		zap.Int("restored_edges", len(restore)))
+		zap.Int("preserved_edges", kept))
 	return out, nil
+}
+
+// carrySemanticIntoRetained applies semanticCarryOver to every retained
+// context path the comparison read the layer below for, writing the result
+// into the corpus the generation is built from.
+func carrySemanticIntoRetained(
+	ctx context.Context,
+	corpus contextCorpus, carried *builderPathPayload, retained []string,
+	baseNodes map[string][]*graph.Node, baseOutEdges, baseInEdges map[string][]*graph.Edge,
+	changed map[string]struct{},
+) error {
+	var replaced, added []*graph.Edge
+	var annotated []*graph.Node
+	for _, graphPath := range retained {
+		below, compared := baseNodes[graphPath]
+		if !compared {
+			continue
+		}
+		r, a, n := carried.semanticCarryOver(graphPath, below, baseOutEdges, baseInEdges, changed)
+		replaced = append(replaced, r...)
+		added = append(added, a...)
+		annotated = append(annotated, n...)
+	}
+	if len(replaced) == 0 && len(added) == 0 && len(annotated) == 0 {
+		return nil
+	}
+
+	// A provider annotates a node in place; the generation's own row keeps its
+	// reader-dependent fields (its root) and takes the layer below's metadata.
+	nodes := make([]*graph.Node, 0, len(annotated))
+	byID := make(map[string]*graph.Node, len(annotated))
+	for _, below := range annotated {
+		byID[below.ID] = below
+	}
+	for _, graphPath := range retained {
+		for _, node := range carried.nodesByPath[graphPath] {
+			below := byID[node.ID]
+			if below == nil {
+				continue
+			}
+			// The carried row's own metadata stays, the clone transport keys
+			// the layer below's store strips included, and the provider's
+			// annotations are laid over it.
+			row := *node
+			row.Meta = make(map[string]any, len(node.Meta)+len(below.Meta))
+			for key, value := range node.Meta {
+				row.Meta[key] = value
+			}
+			for key, value := range below.Meta {
+				row.Meta[key] = value
+			}
+			nodes = append(nodes, &row)
+		}
+	}
+	edges := make([]*graph.Edge, 0, len(added))
+	for _, below := range added {
+		row := *below
+		edges = append(edges, &row)
+	}
+	if handle, ok := corpus.(*store_sqlite.WithdrawalSession); ok {
+		return handle.WithdrawPayload(ctx, &store_sqlite.PayloadWithdrawal{Edges: replaced, AddNodes: nodes, AddEdges: edges})
+	}
+	if len(replaced) > 0 {
+		remover, ok := corpus.(interface{ RemoveEdgesExact([]*graph.Edge) int })
+		if !ok {
+			return fmt.Errorf("indexer: context corpus %T cannot replace an edge", corpus)
+		}
+		remover.RemoveEdgesExact(replaced)
+	}
+	corpus.AddBatch(nodes, edges)
+	return nil
 }
 
 // record folds one separation into the build report and the plan the mask
@@ -1859,7 +1995,7 @@ func (s contextSeparation) record(plan *buildPlan, report *BuildReport) {
 	report.ContextMasks = len(s.withheldPaths)
 	report.ContextRetainedPaths = s.retainedPaths
 	report.ContextWithdrawnNodes = s.nodes
-	report.ContextWithdrawnEdges = s.edges
+	report.ContextWithdrawnEdges += s.edges
 }
 
 // separateContextPayload is the fallback mode: the pass wrote its whole file
@@ -1874,8 +2010,9 @@ func (b *SparseGenerationBuilder) separateContextPayload(
 	req BuildRequest,
 	plan buildPlan,
 	handle *store_sqlite.Store,
+	rederived map[string]struct{},
 ) (contextSeparation, error) {
-	return b.separateAndPrune(ctx, req, plan, handle)
+	return b.separateAndPrune(ctx, req, plan, handle, rederived)
 }
 
 // separateAndPrune is the one post-pass step both routes take: the in-memory
@@ -1888,17 +2025,27 @@ func (b *SparseGenerationBuilder) separateAndPrune(
 	req BuildRequest,
 	plan buildPlan,
 	corpus contextCorpus,
+	rederived map[string]struct{},
 ) (contextSeparation, error) {
-	separation, err := b.withholdContextPayload(ctx, req, plan, corpus)
+	if handle, ok := corpus.(*store_sqlite.Store); ok {
+		// A single session covers file, provider and both pathless phases.
+		// declareProducers settles the syntax row only after masks succeed.
+		run := handle.NewWithdrawalSession(string(graphview.CapSyntaxGraph))
+		run.AfterCommit = b.withdrawalCommitted
+		corpus = run
+	}
+	separation, err := b.withholdContextPayload(ctx, req, plan, corpus, rederived)
 	if err != nil {
 		return contextSeparation{}, err
 	}
-	_, _, pruned, err := pruneRedundantPathless(corpus, req.Base)
+	_, _, pruned, err := pruneRedundantPathless(ctx, corpus, req.Base)
 	if err != nil {
 		return contextSeparation{}, err
 	}
-	if err := purgeIdentitySidecars(corpus, pruned); err != nil {
-		return contextSeparation{}, err
+	if _, onDisk := corpus.(*store_sqlite.WithdrawalSession); !onDisk {
+		if err := purgeIdentitySidecars(corpus, pruned); err != nil {
+			return contextSeparation{}, err
+		}
 	}
 	return separation, nil
 }
@@ -1933,6 +2080,59 @@ type builderPathPayload struct {
 	// does not reach, so such a path keeps its claim.
 	contentBody map[string]struct{}
 	edges       []*graph.Edge
+	// survivors are the identities the generation still holds in a changed
+	// path. A provider edge below that reaches one of them is still about a
+	// symbol this tree has; see builderSemanticEdgeBelow.
+	survivors map[string]struct{}
+	// rederived are the languages a semantic provider of this build already
+	// ran over before the separation (providerRederivedLanguages). See
+	// providerBelowApplies.
+	rederived map[string]struct{}
+}
+
+// providerRederivedLanguages lists the languages a semantic provider of this
+// build ran over before the context separation: the working-copy enrichment's
+// languages, and Go when the committed tree's type checker loaded anything,
+// even if it was cut short.
+func providerRederivedLanguages(report *BuildReport) map[string]struct{} {
+	out := make(map[string]struct{}, len(report.Enrichment.Ran)+1)
+	for _, language := range report.Enrichment.Ran {
+		out[language] = struct{}{}
+	}
+	if typecheck := report.CommittedTypecheck; (typecheck.Ran && !typecheck.NothingToCheck) || typecheck.Preempted || typecheck.Compiler != nil {
+		out["go"] = struct{}{}
+	}
+	return out
+}
+
+// providerBelowApplies reports whether what a semantic provider recorded in
+// the layer below may stand in for this generation's re-derivation of one
+// path: only when no provider of this build ran over the path's language.
+//
+// When one did, its answer is the current one, including where it bound a
+// call differently: an unchanged caller of a function whose return type the
+// change edited binds to a method of the new type, and the provider edge
+// below still names the old type's method, which survives the change. The
+// path then compares and carries exactly as it did before provider edges
+// below were considered.
+func (p *builderPathPayload) providerBelowApplies(graphPath string, baseNodes []*graph.Node) bool {
+	if len(p.rederived) == 0 {
+		return true
+	}
+	for _, node := range p.nodesByPath[graphPath] {
+		if _, ran := p.rederived[node.Language]; ran {
+			return false
+		}
+	}
+	for _, node := range baseNodes {
+		if node == nil {
+			continue
+		}
+		if _, ran := p.rederived[node.Language]; ran {
+			return false
+		}
+	}
+	return true
 }
 
 func newBuilderPathPayload(
@@ -2017,6 +2217,238 @@ func (p *builderPathPayload) sourceIDs(paths []string, baseNodes map[string][]*g
 	return ids
 }
 
+// baseEdgesAt is the adjacency the layer below records at one candidate path:
+// every edge recorded there that leaves or enters one of the path's symbols,
+// on either side.
+//
+// Both DIRECTIONS are read, because "recorded at this path" is not the same
+// question as "leaves one of this path's symbols". An incoming value-flow edge
+// — a constant, a variable or a function in another file flowing into a
+// function declared here — is recorded at THIS file with a source that lives
+// in the other one, and reading only the outbound half made every such path
+// compare a full carried set against an empty base set. An edge whose two
+// endpoints both live here appears in both reads, so the inbound half skips
+// what the outbound half already counted.
+func (p *builderPathPayload) baseEdgesAt(
+	graphPath string, baseNodes []*graph.Node,
+	baseOutEdges, baseInEdges map[string][]*graph.Edge,
+) []*graph.Edge {
+	carriedNodes := p.nodesByPath[graphPath]
+	local := make(map[string]struct{}, len(carriedNodes)+len(baseNodes))
+	for _, node := range carriedNodes {
+		local[node.ID] = struct{}{}
+	}
+	for _, node := range baseNodes {
+		if node != nil {
+			local[node.ID] = struct{}{}
+		}
+	}
+	var out []*graph.Edge
+	for id := range local {
+		for _, edge := range baseOutEdges[id] {
+			if edge != nil && edge.FilePath == graphPath {
+				out = append(out, edge)
+			}
+		}
+	}
+	for id := range local {
+		for _, edge := range baseInEdges[id] {
+			if edge == nil || edge.FilePath != graphPath {
+				continue
+			}
+			if _, counted := local[edge.From]; counted {
+				continue // already taken by the outbound half
+			}
+			out = append(out, edge)
+		}
+	}
+	return out
+}
+
+// semanticCarryOver is what a RETAINED context path takes over from the layer
+// below: the work of a semantic provider there that does not touch the change.
+//
+// A retained path keeps its claim because its re-derivation disagrees with
+// below — typically because it uses a symbol the change reshaped. Its payload
+// is then the pass's AST-tier re-derivation alone, and before this every
+// provider edge recorded at the path was hidden behind it: the file's calls to
+// everything else lost their compiler-grade answer because one call reached
+// into the change. Its bytes did not change, so what a provider said there
+// about relations wholly outside the change still holds.
+//
+// For each such base edge the carried AST spelling of the same relation (see
+// builderEdgeEquivalentBelow) is replaced by it, and one the pass did not
+// derive at all is added unless the current source binds the same site to
+// another target (builderReboundSites). Neither endpoint is an identity the change removed
+// (builderSemanticEdgeBelow). Provider annotations on the path's nodes are
+// copied the same way, onto a node that is otherwise the same row. A path
+// whose language a provider of this build already ran over takes nothing
+// (providerBelowApplies).
+func (p *builderPathPayload) semanticCarryOver(
+	graphPath string, baseNodes []*graph.Node,
+	baseOutEdges, baseInEdges map[string][]*graph.Edge,
+	changed map[string]struct{},
+) (replaced, added []*graph.Edge, annotated []*graph.Node) {
+	if !p.providerBelowApplies(graphPath, baseNodes) {
+		return nil, nil, nil
+	}
+	carriedEdges := p.edgesByPath[graphPath]
+	taken := make([]bool, len(carriedEdges))
+	candidates := builderEdgeCandidates{edges: carriedEdges, taken: taken}
+	baseAtPath := p.baseEdgesAt(graphPath, baseNodes, baseOutEdges, baseInEdges)
+	var rebound *builderReboundSites // built on the first provider edge the pass did not derive
+	for _, below := range baseAtPath {
+		if !builderSemanticEdgeBelow(below, changed, p.survivors) {
+			continue
+		}
+		found := false
+		for i, edge := range candidates.forEdge(below) {
+			if builderEdgeEquivalent(edge, below) {
+				taken[i], found = true, true
+				break
+			}
+			if builderEdgeEquivalentBelow(edge, below, changed, p.survivors) {
+				taken[i], found = true, true
+				replaced = append(replaced, edge)
+				added = append(added, below)
+				break
+			}
+		}
+		if found {
+			continue
+		}
+		if rebound == nil {
+			rebound = newBuilderReboundSites(carriedEdges, baseAtPath)
+		}
+		if !rebound.contradicts(below) {
+			added = append(added, below)
+		}
+	}
+	baseByID := make(map[string]*graph.Node, len(baseNodes))
+	for _, node := range baseNodes {
+		if node != nil {
+			baseByID[node.ID] = node
+		}
+	}
+	for _, node := range p.nodesByPath[graphPath] {
+		below := baseByID[node.ID]
+		if below == nil || builderNodeEquivalent(node, below) || !builderNodeEquivalentBelow(node, below) {
+			continue
+		}
+		annotated = append(annotated, below)
+	}
+	return replaced, added, annotated
+}
+
+// builderCallSite is what an edge says about the call it records: its source,
+// kind, file, line and the bare name it calls. Edges carry no column, so two
+// calls of one name on one line share a site.
+type builderCallSite struct {
+	from, filePath, name string
+	kind                 graph.EdgeKind
+	line                 int
+}
+
+func builderCallSiteOf(edge *graph.Edge) builderCallSite {
+	return builderCallSite{from: edge.From, filePath: edge.FilePath, name: builderSymbolName(edge.To), kind: edge.Kind, line: edge.Line}
+}
+
+// builderRelation is one edge's relation: its site and the target it binds.
+type builderRelation struct {
+	site builderCallSite
+	to   string
+}
+
+// builderReboundSites indexes, per call site, the bindings the pass moved: the
+// targets it binds there that the layer below did not (rebound), and the
+// targets the layer below bound there that the pass no longer derives
+// (displaced).
+//
+// A provider edge the pass did not derive is otherwise carried, because a
+// provider resolves what the AST cannot. But when the change moves a binding
+// the AST can see — a barrel re-exporting run from b.ts instead of a.ts, both
+// still declared — the pass binds the call to b.ts::run, and the provider's
+// edge to a.ts::run describes the layer below. Carrying it would make the call
+// reach both.
+type builderReboundSites struct {
+	rebound   map[builderCallSite]map[string]struct{}
+	displaced map[builderCallSite]map[string]struct{}
+}
+
+// newBuilderReboundSites indexes carried (the pass's edges at the path) against
+// below (the layer below's). A rebinding is a carried edge to a resolved target
+// whose relation below does not hold. Name-only matches and unresolved targets
+// are left out; they are not evidence against what a provider said. A binding
+// the layer below already held beside a provider's edge is not rebound: the
+// two co-existed there, and the provider's edge still holds.
+func newBuilderReboundSites(carried, below []*graph.Edge) *builderReboundSites {
+	sites := &builderReboundSites{
+		rebound:   map[builderCallSite]map[string]struct{}{},
+		displaced: map[builderCallSite]map[string]struct{}{},
+	}
+	held := make(map[builderRelation]struct{}, len(below))
+	for _, edge := range below {
+		if edge != nil {
+			held[builderRelation{builderCallSiteOf(edge), edge.To}] = struct{}{}
+		}
+	}
+	derived := make(map[builderRelation]struct{}, len(carried))
+	for _, edge := range carried {
+		if edge == nil {
+			continue
+		}
+		relation := builderRelation{builderCallSiteOf(edge), edge.To}
+		derived[relation] = struct{}{}
+		if graph.IsUnresolvedTarget(edge.To) || edge.Origin == graph.OriginTextMatched || edge.Origin == graph.OriginSpeculative {
+			continue
+		}
+		if _, ok := held[relation]; !ok {
+			builderAddSiteTarget(sites.rebound, relation)
+		}
+	}
+	for relation := range held {
+		if _, ok := derived[relation]; !ok {
+			builderAddSiteTarget(sites.displaced, relation)
+		}
+	}
+	return sites
+}
+
+func builderAddSiteTarget(index map[builderCallSite]map[string]struct{}, relation builderRelation) {
+	targets := index[relation.site]
+	if targets == nil {
+		targets = map[string]struct{}{}
+		index[relation.site] = targets
+	}
+	targets[relation.to] = struct{}{}
+}
+
+// contradicts reports whether the pass rebound the call a provider's edge
+// below records. It does when the pass binds the edge's site to another
+// target and every binding below that the pass no longer derives there is
+// accounted for by a rebinding. When more bindings were displaced than
+// rebound, a same-name call on the line kept its binding, and nothing tells
+// which one moved: `factory().run(); current.run()`, with current.run rebound,
+// would otherwise drop the provider's binding of factory().run. Such an
+// ambiguous edge is kept.
+func (s *builderReboundSites) contradicts(below *graph.Edge) bool {
+	site := builderCallSiteOf(below)
+	rebound := s.rebound[site]
+	return len(rebound) > 0 && len(s.displaced[site]) <= len(rebound)
+}
+
+// builderSymbolName is the bare name an identity ends in: run for
+// "repo/a.ts::run", Run for "repo/types.go::First.Run".
+func builderSymbolName(id string) string {
+	if _, symbol, found := strings.Cut(id, "::"); found {
+		id = symbol
+	}
+	if dot := strings.LastIndexByte(id, '.'); dot >= 0 {
+		id = id[dot+1:]
+	}
+	return id
+}
+
 // matchesBase reports whether the generation's re-derivation of one candidate
 // path agrees with the layer below completely enough for the path to be served
 // from below instead.
@@ -2042,59 +2474,27 @@ func (p *builderPathPayload) matchesBase(
 		}
 		baseByID[node.ID] = node
 	}
+	// What a provider recorded below counts only where no provider of this
+	// build ran over the path's language (providerBelowApplies).
+	providerBelow := p.providerBelowApplies(graphPath, baseNodes)
 	for _, node := range carriedNodes {
-		if !builderNodeEquivalent(node, baseByID[node.ID]) {
+		below := baseByID[node.ID]
+		if !builderNodeEquivalent(node, below) && (!providerBelow || !builderNodeEquivalentBelow(node, below)) {
 			return false
 		}
 	}
 	// Compare the adjacency the path RECORDS, from both sides, keyed the same
 	// way: every edge the generation wrote at the path against every edge the
-	// base recorded there that touches one of the path's symbols.
-	//
-	// Both DIRECTIONS are read, because "recorded at this path" is not the
-	// same question as "leaves one of this path's symbols". An incoming
-	// value-flow edge — a constant, a variable or a function in another file
-	// flowing into a function declared here — is recorded at THIS file with a
-	// source that lives in the other one, and reading only the outbound half
-	// made every such path compare a full carried set against an empty base
-	// set. An edge whose two endpoints both live here appears in both reads,
-	// so the inbound half skips what the outbound half already counted.
+	// base recorded there that touches one of the path's symbols (baseEdgesAt).
 	carriedEdges := p.edgesByPath[graphPath]
-	local := make(map[string]struct{}, len(carriedNodes))
-	for _, node := range carriedNodes {
-		local[node.ID] = struct{}{}
-	}
-	for _, node := range baseNodes {
-		local[node.ID] = struct{}{}
-	}
-	var baseAtPath []*graph.Edge
-	for id := range local {
-		for _, edge := range baseOutEdges[id] {
-			if edge != nil && edge.FilePath == graphPath {
-				baseAtPath = append(baseAtPath, edge)
-			}
-		}
-	}
-	for id := range local {
-		for _, edge := range baseInEdges[id] {
-			if edge == nil || edge.FilePath != graphPath {
-				continue
-			}
-			if _, counted := local[edge.From]; counted {
-				continue // already taken by the outbound half
-			}
-			baseAtPath = append(baseAtPath, edge)
-		}
-	}
-	if len(carriedEdges) != len(baseAtPath) {
-		return false
-	}
+	baseAtPath := p.baseEdgesAt(graphPath, baseNodes, baseOutEdges, baseInEdges)
 	matched := make([]bool, len(baseAtPath))
+	candidates := builderEdgeCandidates{edges: baseAtPath, taken: matched}
 	var leftover []*graph.Edge
 	for _, edge := range carriedEdges {
 		found := false
-		for i, candidate := range baseAtPath {
-			if matched[i] || !builderEdgeEquivalent(edge, candidate) {
+		for i, candidate := range candidates.forEdge(edge) {
+			if !builderEdgeEquivalent(edge, candidate) {
 				continue
 			}
 			matched[i], found = true, true
@@ -2104,9 +2504,32 @@ func (p *builderPathPayload) matchesBase(
 			leftover = append(leftover, edge)
 		}
 	}
-	// Second pass over what is left: one import statement, two spellings of
-	// the same fact. See builderSameImportRelation.
+	// Second pass: an edge a semantic provider confirmed in the layer below.
+	// See builderEdgeEquivalentBelow.
+	if providerBelow {
+		remaining := leftover[:0]
+		for _, edge := range leftover {
+			found := false
+			for i, candidate := range candidates.forEdge(edge) {
+				if !builderEdgeEquivalentBelow(edge, candidate, changed, p.survivors) {
+					continue
+				}
+				matched[i], found = true, true
+				break
+			}
+			if !found {
+				remaining = append(remaining, edge)
+			}
+		}
+		leftover = remaining
+	}
+	// Third pass over what is left: one import statement, two spellings of
+	// the same fact. The representative may have a different To, so this
+	// pass cannot use the exact/provider index.
 	for _, edge := range leftover {
+		if edge.Kind != graph.EdgeImports {
+			return false
+		}
 		found := false
 		for i, candidate := range baseAtPath {
 			if matched[i] || !builderSameImportRelation(edge, candidate, changed) {
@@ -2116,6 +2539,14 @@ func (p *builderPathPayload) matchesBase(
 			break
 		}
 		if !found {
+			return false
+		}
+	}
+	// Every carried edge is matched. What is left of the layer below may only
+	// be edges a semantic provider added there, which a re-derivation cannot
+	// produce, and none of them may reach into the change.
+	for i, candidate := range baseAtPath {
+		if !matched[i] && (!providerBelow || !builderSemanticEdgeBelow(candidate, changed, p.survivors)) {
 			return false
 		}
 	}
@@ -2146,7 +2577,7 @@ func builderSameImportRelation(carried, base *graph.Edge, changed map[string]str
 	if carried == nil || base == nil {
 		return false
 	}
-	if carried.Kind != graph.EdgeImports || base.Kind != graph.EdgeImports {
+	if carried.Kind != graph.EdgeImports || base.Kind != graph.EdgeImports || carried.From != base.From || carried.Line != base.Line {
 		return false
 	}
 	if carried.To == base.To || carried.To == "" || base.To == "" {
@@ -2203,6 +2634,48 @@ func (p *builderPathPayload) edgesIntoWithdrawn(withdrawn map[string]struct{}) [
 	return out
 }
 
+// withdrawalKeys reduces file eviction + exact contract eviction + removal
+// by recording file + restoration to their net effect. Every node at these
+// paths goes (including base-backed declared contracts). Edges recorded
+// elsewhere touching those nodes would be restored verbatim; leaving them
+// in place also handles arbitrary fan-in without a second write frontier.
+// Only off-file orphans lose the rest of their incident adjacency.
+func (p *builderPathPayload) withdrawalKeys(ctx context.Context, nodes []*graph.Node, paths map[string]struct{}, hasContracts bool) ([]string, []*graph.Edge, int, error) {
+	var orphans map[string]*graph.Node
+	if hasContracts {
+		orphans = graph.OffFileContractOrphans(nodes, p.edges, paths)
+	}
+	ids := make([]string, 0, len(p.nodeIDs)+len(orphans))
+	for _, node := range nodes {
+		if _, gone := paths[node.FilePath]; gone || orphans[node.ID] != nil {
+			ids = append(ids, node.ID)
+		}
+	}
+	var remove []*graph.Edge
+	kept := 0
+	for i, e := range p.edges {
+		if i%1024 == 0 {
+			if err := ctx.Err(); err != nil {
+				return nil, nil, 0, err
+			}
+		}
+		if _, gone := paths[e.FilePath]; gone {
+			remove = append(remove, e)
+			continue
+		}
+		_, from := paths[p.nodeIDs[e.From]]
+		_, to := paths[p.nodeIDs[e.To]]
+		if from || to {
+			kept++
+			continue
+		}
+		if orphans[e.From] != nil || orphans[e.To] != nil {
+			remove = append(remove, e)
+		}
+	}
+	return ids, remove, kept, nil
+}
+
 // pruneUnanchoredPathless removes the identities that live at no source file
 // and that only withheld context reached.
 //
@@ -2218,6 +2691,7 @@ func (p *builderPathPayload) edgesIntoWithdrawn(withdrawn map[string]struct{}) [
 // identities only. The rest was minted for withheld context alone and leaves
 // with it.
 func pruneUnanchoredPathless(
+	ctx context.Context,
 	repoPrefix string,
 	corpus contextCorpus,
 	withheld map[string]struct{},
@@ -2269,7 +2743,8 @@ func pruneUnanchoredPathless(
 		reached[id] = struct{}{}
 		queue = append(queue, id)
 	}
-	for _, edge := range corpus.AllEdges() {
+	corpusEdges := corpus.AllEdges()
+	for _, edge := range corpusEdges {
 		if edge == nil {
 			continue
 		}
@@ -2308,6 +2783,21 @@ func pruneUnanchoredPathless(
 		return 0, 0, nil, nil
 	}
 	sort.Strings(pruned)
+	if handle, ok := corpus.(*store_sqlite.WithdrawalSession); ok {
+		for id := range reached {
+			delete(pathless, id)
+		}
+		var remove []*graph.Edge
+		for _, e := range corpusEdges {
+			_, from := pathless[e.From]
+			_, to := pathless[e.To]
+			if from || to {
+				remove = append(remove, e)
+			}
+		}
+		err := handle.WithdrawPayload(ctx, &store_sqlite.PayloadWithdrawal{NodeIDs: pruned, Edges: remove})
+		return len(pruned), len(remove), pruned, err
+	}
 	evicter, ok := corpus.(graph.PathlessNodeBatchEvicter)
 	if !ok {
 		return 0, 0, nil, fmt.Errorf(
@@ -2394,13 +2884,149 @@ func builderNodeEquivalent(carried, base *graph.Node) bool {
 	return reflect.DeepEqual(left, right)
 }
 
+// builderNodeEquivalentBelow reports whether a carried node is the same row
+// as a node of the layer below that a semantic provider has since annotated
+// (EnrichNodeMeta: a resolved type, a return type, its provenance). A provider
+// only adds or overwrites metadata, so the carried node's metadata must be a
+// subset of the base's, value for value, and every other field must agree.
+func builderNodeEquivalentBelow(carried, base *graph.Node) bool {
+	if carried == nil || base == nil || base.Meta == nil {
+		return false
+	}
+	if source, _ := base.Meta["semantic_source"].(string); source == "" {
+		return false
+	}
+	// The clone transport keys are compared as builderNodeEquivalent compares
+	// them: not at all, because the store the layer below reads from strips
+	// them from node metadata.
+	for key, value := range store_sqlite.WithoutCloneTransportMeta(carried.Meta) {
+		if below, ok := base.Meta[key]; !ok || !reflect.DeepEqual(value, below) {
+			return false
+		}
+	}
+	left, right := *carried, *base
+	left.AbsoluteFilePath, right.AbsoluteFilePath = "", ""
+	left.FetchedAt, right.FetchedAt = time.Time{}, time.Time{}
+	left.Meta, right.Meta = nil, nil
+	return reflect.DeepEqual(left, right)
+}
+
 // builderEdgeEquivalent is builderNodeEquivalent for adjacency. An edge
 // carries no reader-dependent field, so every one of them is compared.
 func builderEdgeEquivalent(carried, base *graph.Edge) bool {
 	if carried == nil || base == nil {
 		return carried == base
 	}
-	return reflect.DeepEqual(*carried, *base)
+	// A provider-confirmed row often shares its key with an AST edge
+	// but has a different origin. Leave it for the provider pass.
+	return carried.Origin == base.Origin && reflect.DeepEqual(*carried, *base)
+}
+
+// builderSemanticEdgeBelow reports whether an edge of the layer below was
+// written or confirmed by a semantic provider (a compiler, a type checker, a
+// language server, an imported SCIP index), and reaches into nothing the
+// change touches.
+//
+// A generation's pass re-derives a context file with the AST tier only: a
+// whole-repository provider does not run on a bounded file set, and a
+// committed generation runs only providers that read a committed tree. So a
+// file the layer below holds with a provider's edges never compared equal to
+// its re-derivation, stayed claimed, and its AST-only payload shadowed the
+// provider's: a worktree differing from its base in one file answered
+// who-calls for the files around it from guesses. The provider's edges are
+// the more accurate statement of the same unchanged bytes, so a context file
+// whose only disagreement with below is theirs is served from below.
+//
+// An edge whose source or target lies in a changed or deleted path is excused
+// only while that identity survives the change (survivors): a call from an
+// unchanged file to a method the change edited but kept is the same call. An
+// identity the change removed or renamed is not excused, because what the
+// provider said about it describes the layer below, not this generation's
+// tree. A changed signature that makes the compiler bind the call elsewhere —
+// a new overload, a new return type — is detected only where a provider of
+// this build re-checked the file (providerBelowApplies); in any other language
+// that edge stays the base's until the change is indexed as a base.
+func builderSemanticEdgeBelow(base *graph.Edge, changed, survivors map[string]struct{}) bool {
+	if base == nil || base.Meta == nil {
+		return false
+	}
+	if source, _ := base.Meta["semantic_source"].(string); source == "" {
+		return false
+	}
+	return !builderIDGoneFromChange(base.From, changed, survivors) && !builderIDGoneFromChange(base.To, changed, survivors)
+}
+
+// builderEdgeEquivalentBelow reports whether a carried edge is the AST-tier
+// spelling of an edge a semantic provider confirmed in the layer below: the
+// same relation at the same place, differing only in what confirmation
+// rewrites — origin, confidence, its label, the tier, and the provenance keys
+// confirmation adds to the metadata (semantic_source, confirmed_from_origin).
+func builderEdgeEquivalentBelow(carried, base *graph.Edge, changed, survivors map[string]struct{}) bool {
+	if carried == nil || !builderSemanticEdgeBelow(base, changed, survivors) {
+		return false
+	}
+	left, right := *carried, *base
+	left.Origin, right.Origin = "", ""
+	left.Confidence, right.Confidence = 0, 0
+	left.ConfidenceLabel, right.ConfidenceLabel = "", ""
+	left.Tier, right.Tier = "", ""
+	left.Meta, right.Meta = nil, nil
+	return reflect.DeepEqual(left, right) && builderSameNonSemanticMeta(carried.Meta, base.Meta)
+}
+
+// Only the provider pass normalizes empty and nil metadata. Compare the
+// remaining entries without copying either map or treating a missing key as nil.
+func builderSameNonSemanticMeta(left, right map[string]any) bool {
+	provenance := func(key string) bool {
+		return key == "semantic_source" || key == "confirmed_from_origin"
+	}
+	for key, value := range left {
+		if provenance(key) {
+			continue
+		}
+		if other, ok := right[key]; !ok || !reflect.DeepEqual(value, other) {
+			return false
+		}
+	}
+	for key := range right {
+		if _, ok := left[key]; !ok && !provenance(key) {
+			return false
+		}
+	}
+	return true
+}
+
+// builderIDGoneFromChange reports whether a node identity lives in a path of
+// the change set and the generation no longer holds it. An identity is spelled
+// "<graph path>::<symbol>".
+func builderIDGoneFromChange(id string, changed, survivors map[string]struct{}) bool {
+	if len(changed) == 0 {
+		return false
+	}
+	filePath, _, found := strings.Cut(id, "::")
+	if !found {
+		return false
+	}
+	if _, touched := changed[filePath]; !touched {
+		return false
+	}
+	_, survives := survivors[id]
+	return !survives
+}
+
+// builderChangeSurvivors collects the identities a corpus holds in the
+// changed paths.
+func builderChangeSurvivors(nodes []*graph.Node, changed map[string]struct{}) map[string]struct{} {
+	survivors := make(map[string]struct{})
+	for _, node := range nodes {
+		if node == nil || node.ID == "" {
+			continue
+		}
+		if _, touched := changed[node.FilePath]; touched {
+			survivors[node.ID] = struct{}{}
+		}
+	}
+	return survivors
 }
 
 // writeMasks derives the generation's ownership claims from the payload it
@@ -2475,14 +3101,19 @@ func (b *SparseGenerationBuilder) writeMasks(
 		})
 		report.ReplaceMasks++
 	}
+	// A composed clone pass can still write a partner identity or outgoing
+	// set at a context path. It records the remaining read-only paths last.
+	delayContext := b.needsCloneFollowup(req, report)
 	for graphPath := range withdrawn {
 		if _, carried := covered[graphPath]; carried {
 			return fmt.Errorf(
 				"indexer: generation carries payload at %q while declaring it read-only context", graphPath)
 		}
-		masks = append(masks, store_sqlite.FileMask{
-			RepoPrefix: req.RepoPrefix, FilePath: graphPath, Mode: store_sqlite.OwnershipContext,
-		})
+		if !delayContext {
+			masks = append(masks, store_sqlite.FileMask{
+				RepoPrefix: req.RepoPrefix, FilePath: graphPath, Mode: store_sqlite.OwnershipContext,
+			})
+		}
 	}
 	for _, rel := range plan.deleted {
 		graphPath := builderGraphPath(req.RepoPrefix, rel)
@@ -2511,6 +3142,11 @@ func (b *SparseGenerationBuilder) writeMasks(
 		tombstones = append(tombstones, node.ID)
 		report.UnmaskedPayloadNodes++
 	}
+	// Count the final payload from the same rows the masks describe. On
+	// the direct path the indexer's counts still include withdrawn context.
+	edges := handle.AllEdges()
+	report.NodeCount, report.EdgeCount = len(nodes), len(edges)
+
 	// A pathless stub (a builtin sentinel, a stdlib or dependency symbol)
 	// whose last references the layer below held in the files this
 	// generation replaces or deletes is withdrawn with them: a whole index of
@@ -2523,7 +3159,7 @@ func (b *SparseGenerationBuilder) writeMasks(
 		for _, rel := range plan.deleted {
 			claimed[builderGraphPath(req.RepoPrefix, rel)] = struct{}{}
 		}
-		orphans := graph.OrphanedPathlessStubs(req.Base, claimed, nodes, handle.AllEdges())
+		orphans := graph.OrphanedPathlessStubs(req.Base, claimed, nodes, edges)
 		tombstones = append(tombstones, orphans...)
 		report.OrphanStubTombstones = len(orphans)
 	}
@@ -2533,7 +3169,7 @@ func (b *SparseGenerationBuilder) writeMasks(
 	}
 	report.NodeTombstones = len(tombstones)
 
-	markers, contested := b.unclaimedEdgeSources(req, handle, covered)
+	markers, contested := b.unclaimedEdgeSources(req, edges, covered)
 	markers = withoutSettledContextSources(handle, markers, withdrawn, covered)
 	for _, marker := range markers {
 		// A marker over a context path would claim an outgoing set the layer
@@ -2584,11 +3220,11 @@ func (b *SparseGenerationBuilder) writeMasks(
 // than one that names what it dropped.
 func (b *SparseGenerationBuilder) unclaimedEdgeSources(
 	req BuildRequest,
-	handle *store_sqlite.Store,
+	edges []*graph.Edge,
 	covered map[string]struct{},
 ) ([]store_sqlite.EdgeSourceMask, int) {
 	unclaimed := make(map[string]struct{})
-	for _, edge := range handle.AllEdges() {
+	for _, edge := range edges {
 		if edge == nil || edge.From == "" {
 			continue
 		}
@@ -2759,6 +3395,55 @@ func builderMaskKey(id string) string {
 const sourceConfigNarrowingReason = "per-directory ignore files and the untracked-asset gate " +
 	"are not applied under a content source"
 
+// declaredCapSourceLabel spells where the declared class cap came from, so a
+// cut is attributable to the knob the operator can actually move.
+func declaredCapSourceLabel(source string) string {
+	switch source {
+	case declaredCapSourceDefault:
+		return "the built-in declared-context default"
+	case declaredCapSourceConfigured:
+		return "index.declared_context_max"
+	case declaredCapSourceOperatorInherited:
+		return "index.affected_by_reresolve_max (inherited as the declared ceiling)"
+	case declaredCapSourceDependentFloor:
+		return "the dependent class the build used to share"
+	case declaredCapSourceManifestFloor:
+		return "the root-manifest floor"
+	default:
+		return "an unrecorded declared bound"
+	}
+}
+
+func closureTruncationReason(report BuildReport) string {
+	historical := fmt.Sprintf(
+		"the affected closure was truncated at %d files (cap from %s); "+
+			"files past the cap were not re-resolved",
+		report.ClosureCap, builderClosureCapSourceLabel(report.ClosureCapSource))
+	if report.ClosureDeclaredCap <= 0 {
+		return historical
+	}
+	var parts []string
+	if report.ClosureDependentsTruncated {
+		parts = append(parts, fmt.Sprintf(
+			"its dependent set was truncated at %d files (cap from %s); "+
+				"files past the cap were not re-resolved",
+			report.ClosureCap, builderClosureCapSourceLabel(report.ClosureCapSource)))
+	}
+	if report.ClosureDeclaredTruncated {
+		parts = append(parts, fmt.Sprintf(
+			"its read-only declared context was truncated at %d files (cap from %s); "+
+				"files past the cap were not read, so references into them may not resolve",
+			report.ClosureDeclaredCap, declaredCapSourceLabel(report.ClosureDeclaredCapSource)))
+	}
+	if len(parts) == 0 {
+		// A hand-built or future report can set ClosureTruncated without either
+		// flag. Never publish a dangling prefix; fall back to the historical
+		// sentence.
+		return historical
+	}
+	return "the affected closure was cut: " + strings.Join(parts, "; ")
+}
+
 // declareProducers records how complete each capability is for this
 // generation. A capability nothing is said about is inherited from the layer
 // below, so silence is a claim too — every capability this build narrows is
@@ -2852,18 +3537,14 @@ func (b *SparseGenerationBuilder) declareProducers(
 		rows = append(rows, lsp)
 	}
 	if report.ClosureTruncated {
-		// The syntax and resolution the generation carries are whole for the
-		// files it re-derived; what is not whole is the set of files it should
-		// have re-derived. A file past the cap keeps reading a stale resolution
-		// from the layer below — and it is also a file whose references into
-		// this generation's symbols were never re-derived, so the reverse index
-		// is missing exactly the edges that file would have contributed. Both
-		// producers are narrowed; the generation is published either way, and
-		// what a knowingly incomplete capability is worth is the reader's call.
-		truncated := fmt.Sprintf(
-			"the affected closure was truncated at %d files (cap from %s); "+
-				"files past the cap were not re-resolved",
-			report.ClosureCap, builderClosureCapSourceLabel(report.ClosureCapSource))
+		// The syntax and resolution the generation carries are whole only when
+		// the build saw its complete affected closure. A dependent past its cap
+		// keeps reading a stale resolution from the layer below and misses its
+		// updated incoming edges; a read-only declared file past its cap was
+		// never read, so references into it may not resolve. Both producers are
+		// narrowed; the generation is published either way, and what a
+		// knowingly incomplete capability is worth is the reader's call.
+		truncated := closureTruncationReason(*report)
 		for i := range rows {
 			switch rows[i].Producer {
 			case string(graphview.CapResolutionLocal), string(graphview.CapIncomingEdges):
@@ -2896,16 +3577,38 @@ func (b *SparseGenerationBuilder) declareProducers(
 	return nil
 }
 
+// generationFailureReason chooses the diagnostic stored in view_generations.error
+// when an unpublished generation leaves building for failed. When a build
+// stopped on context.Canceled whose context carries a richer cancel cause (such
+// as verified working-tree motion or live contract demand), prefer that cause
+// so operators can tell preemption apart from a real build error.
+func generationFailureReason(ctx context.Context, cause error, fallback string) string {
+	if cause != nil && errors.Is(cause, context.Canceled) && ctx != nil {
+		if ctxCause := context.Cause(ctx); ctxCause != nil && ctxCause != context.Canceled {
+			if msg := strings.TrimSpace(ctxCause.Error()); msg != "" {
+				return msg
+			}
+		}
+	}
+	if cause != nil {
+		if msg := strings.TrimSpace(cause.Error()); msg != "" {
+			return msg
+		}
+	}
+	return fallback
+}
+
 // abandon moves a generation whose build did not reach publish out of the
 // building state, so nothing adopts it and a sweep can collect it.
 //
-// A generation that has already left building is left alone: the pre-publish
-// step supersedes the one it refuses, and re-stating that verdict as a failure
-// would lose the distinction between "this build broke" and "this build's
-// inputs moved".
-func (b *SparseGenerationBuilder) abandon(ctx context.Context, generationID int64) {
-	err := b.Store.Catalog().SetViewGenerationState(
-		ctx, generationID, store_sqlite.ViewGenerationFailed, store_sqlite.ViewGenerationBuilding)
+// A generation that has already left building is left alone so an earlier
+// transition (such as tear recording a working-tree move) keeps its cause.
+func (b *SparseGenerationBuilder) abandon(ctx context.Context, generationID int64, reason string) {
+	if strings.TrimSpace(reason) == "" {
+		reason = "build abandoned before publication"
+	}
+	err := b.Store.Catalog().FailViewGeneration(
+		ctx, generationID, reason, store_sqlite.ViewGenerationBuilding)
 	if err != nil && !errors.Is(err, store_sqlite.ErrCatalogStaleGuard) {
 		b.Logger.Warn("indexer: could not mark an abandoned generation failed",
 			zap.Int64("generation", generationID), zap.Error(err))
@@ -2922,9 +3625,12 @@ func (b *SparseGenerationBuilder) abandon(ctx context.Context, generationID int6
 // only by caller discipline. Failed is neither, so a torn build can never be
 // routed, served or chained on; the retirement sweeps collect failed
 // generations like superseded ones, leases respected.
-func (b *SparseGenerationBuilder) tear(ctx context.Context, generationID int64) error {
-	return b.Store.Catalog().SetViewGenerationState(
-		ctx, generationID, store_sqlite.ViewGenerationFailed, store_sqlite.ViewGenerationBuilding)
+func (b *SparseGenerationBuilder) tear(ctx context.Context, generationID int64, reason string) error {
+	if strings.TrimSpace(reason) == "" {
+		reason = "working-tree build torn before publication"
+	}
+	return b.Store.Catalog().FailViewGeneration(
+		ctx, generationID, reason, store_sqlite.ViewGenerationBuilding)
 }
 
 // derivedGenerationTarget reports whether a store handle is pinned to a
@@ -2983,6 +3689,10 @@ func lspProducerRow(
 		return disabled(out.Reason)
 	case len(out.Ran) == 0:
 		return incomplete("no language server enriched this checkout: " + enrichmentReason(out))
+	case out.Partial && out.UnresponsiveReason != "":
+		// A silent server is the more specific cause, so it names the row
+		// even when another provider in the same pass was also cut short.
+		return incomplete("a language server answered nothing for this checkout: " + out.UnresponsiveReason)
 	case out.Partial:
 		return incomplete("a language server was cut short before it finished this checkout")
 	case len(out.Starved) > 0:

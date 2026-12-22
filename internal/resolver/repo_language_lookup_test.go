@@ -200,8 +200,10 @@ func TestWarmLookupCachePushesRepoAndCompatibleLanguageWithoutNPlusOne(t *testin
 
 	store.mu.Lock()
 	defer store.mu.Unlock()
-	if store.resolverScopeCalls != 1 || store.resolverScopeCount != 4 {
-		t.Fatalf("resolver scope calls/scopes = %d/%d, want one call covering 4 repo×family groups for %d edges", store.resolverScopeCalls, store.resolverScopeCount, len(edges))
+	// Four repo×family groups, and the Go group's bare-name read
+	// (goBareNameIgnoredKinds), all in one call.
+	if store.resolverScopeCalls != 1 || store.resolverScopeCount != 5 {
+		t.Fatalf("resolver scope calls/scopes = %d/%d, want one call covering 4 repo×family groups and one bare-name read for %d edges", store.resolverScopeCalls, store.resolverScopeCount, len(edges))
 	}
 	if store.repoLanguageCalls != 0 {
 		t.Fatalf("legacy repo-language queries = %d, want 0", store.repoLanguageCalls)

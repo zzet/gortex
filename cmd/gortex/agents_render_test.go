@@ -141,6 +141,9 @@ func TestAgentsRenderIsHermetic(t *testing.T) {
 	t.Setenv("CLAUDE_CONFIG_DIR", claudeDecoy)
 	t.Setenv("KIMI_CODE_HOME", kimiDecoy)
 	t.Setenv("PI_CODING_AGENT_DIR", piDecoy)
+	t.Setenv("PI_CONFIG_DIR", ".custom-pi-decoy")
+	t.Setenv("OMP_PROFILE", "decoy-omp")
+	t.Setenv("PI_PROFILE", "decoy-pi")
 	t.Setenv("GORTEX_CODEX_HOOK_MODE", "suppress")
 	t.Setenv("GORTEX_INSTRUCTIONS_PROFILE", "full")
 

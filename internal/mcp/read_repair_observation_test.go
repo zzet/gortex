@@ -1,3 +1,5 @@
+//go:build !gortex_mcp_sharded || gortex_mcp_shard2
+
 package mcp
 
 import (
@@ -45,19 +47,6 @@ func newReadRepairWitnessFixture(t *testing.T) (*Server, *mutationCommitRecord, 
 		admission: weak.Make(admission),
 	}
 	return s, record, witness, phases
-}
-
-// Reuse the existing canonical-ticket adapter, but expose its actual enqueue
-// boundary so the test can hold Done through reader admission and acceptance.
-type readRepairHeldWatcher struct {
-	canonicalPublicationWatcher
-	enqueued chan struct{}
-}
-
-func (w *readRepairHeldWatcher) EnqueueToolMutation(ctx context.Context, path string) (*indexer.MutationTicket, error) {
-	ticket, err := w.canonicalPublicationWatcher.EnqueueToolMutation(ctx, path)
-	close(w.enqueued)
-	return ticket, err
 }
 
 func TestReadRepairCapturedBeforeWatcherAdmissionObservesActualExecutor(t *testing.T) {
@@ -237,6 +226,7 @@ func TestReadRepairCompletionOnlyFillsPreviouslyMissingIdentity(t *testing.T) {
 
 func TestReadRepairSeesCommittedAdmissionBeforeACKAndSurvivesSuccessClear(t *testing.T) {
 	s := newMutationServer()
+	s.editAckMode = config.EditAckFull
 	s.mutationReindexWait = 30 * time.Second
 	w := &readRepairHeldWatcher{canonicalPublicationWatcher: canonicalPublicationWatcher{hold: true}, enqueued: make(chan struct{})}
 	s.watcher = w

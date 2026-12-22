@@ -4,6 +4,7 @@ import (
 	"go/ast"
 	"go/parser"
 	"go/token"
+	"maps"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -102,11 +103,11 @@ func TestCheckoutContextDeclarationsReadOnlyWhatTheHandleUses(t *testing.T) {
 		"only the handle's uses may make the layer below serve a declaration's file")
 }
 
-// TestGoUseApplyKeepsTheEarliestUse: TypesInfo.Uses is a map, and the apply
-// keeps the first use of a caller/target/kind as the edge. The edge's line
-// must not depend on map order: every pass over the same source writes the
-// earliest use's line.
-func TestGoUseApplyKeepsTheEarliestUse(t *testing.T) {
+// TestGoUseApplyKeepsEveryUseLine: TypesInfo.Uses is a map, and the apply
+// writes one edge per use line of a caller/target/kind. The edges must not
+// depend on map order: every pass over the same source writes each use's
+// line once.
+func TestGoUseApplyKeepsEveryUseLine(t *testing.T) {
 	root := scopeFixture(t)
 	// Three calls of impl.Double on three lines of one function (lines 17-19).
 	writeFile(t, root, "api/api.go", `package api
@@ -142,7 +143,8 @@ func Measure() int {
 				lines = append(lines, e.Line)
 			}
 		}
-		require.Equal(t, []int{17}, lines, "pass %d: the call edge must carry the earliest use's line", pass)
+		slices.Sort(lines)
+		require.Equal(t, []int{17, 18, 19}, lines, "pass %d: one call edge per use line", pass)
 	}
 }
 
@@ -187,9 +189,9 @@ func Sibling() string {
 	require.NoError(t, err)
 	require.Len(t, pkgs, 1)
 	fset := pkgs[0].Fset
-	externals := newExternalsAttribution(graph.New(), pkgs, "go-types", "", nil, fset)
-	hasOS := func(ids []string) bool {
-		return slices.ContainsFunc(ids, func(id string) bool { return strings.Contains(id, "go:os") })
+	externals := newExternalsAttribution(graph.New(), pkgs, "go-types", "", "", nil, fset)
+	hasOS := func(ids map[string]graph.NodeKind) bool {
+		return slices.ContainsFunc(slices.Collect(maps.Keys(ids)), func(id string) bool { return strings.Contains(id, "go:os") })
 	}
 	require.True(t, hasOS(externals.existingNodeIDs(pkgs, nil, nil)), "the fixture's sibling names os")
 	onlyAPI := func(ident *ast.Ident) bool {
@@ -197,6 +199,6 @@ func Sibling() string {
 	}
 	ids := externals.existingNodeIDs(pkgs, nil, onlyAPI)
 	require.False(t, hasOS(ids), "a use the pass cannot project must not be prefetched: %v", ids)
-	require.True(t, slices.ContainsFunc(ids, func(id string) bool { return strings.Contains(id, "strings") }),
+	require.True(t, slices.ContainsFunc(slices.Collect(maps.Keys(ids)), func(id string) bool { return strings.Contains(id, "strings") }),
 		"the projected file's externals are still prefetched: %v", ids)
 }

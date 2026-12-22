@@ -52,6 +52,18 @@ type ContextFileBatchEnricher interface {
 	EnrichFilesContext(ctx context.Context, g graph.Store, repoPrefix, repoRoot string, filePaths []string) (*EnrichResult, error)
 }
 
+// FileBatchExportPreparer is an optional capability of a file-batch provider:
+// it compiles whatever the provider's later file load reads from a build cache
+// (for Go, the dependencies' export data) without loading types or writing any
+// graph state. Manager.EnrichStartupFilesContext runs it under its own deadline
+// before the binding pass, so a cold build cache does not use up the binding
+// pass's semantic.timeout_seconds window. An implementation must not take the
+// compiler admission its binding loads use: the manager runs one preparation
+// at a time under its own slot, and other loads must not wait behind it.
+type FileBatchExportPreparer interface {
+	PrepareFileExportsContext(ctx context.Context, repoPrefix, repoRoot string, filePaths []string) error
+}
+
 // RepoScopedProvider is an optional interface a Provider MAY implement to
 // receive the repo prefix of the enrichment root alongside the root path.
 // In a multi-repo daemon the shared graph holds file nodes from every
@@ -179,7 +191,9 @@ type EnrichResult struct {
 	AbortReason string `json:"abort_reason,omitempty"`
 	// BoundReason states why the add-phase stopped where it did, so a
 	// "completed" state that covered < 100% of its targets is never read as
-	// full coverage: "budget" (a deadline cut the pass), "cap" (the pass
+	// full coverage: "budget" (a deadline cut the pass), "content_modified"
+	// (the pass finished in time, but the server cancelled some requests
+	// with ContentModified and never answered them), "cap" (the pass
 	// finished but some targets were skipped, e.g. no source position or an
 	// unservable file), or "completed_all" (every target visited).
 	BoundReason string `json:"bound_reason,omitempty"`
@@ -188,13 +202,17 @@ type EnrichResult struct {
 	// server advertised references but no call hierarchy — e.g. intelephense.
 	// Lets index_health distinguish this add mode from the hierarchy mode.
 	ReferencesAddPass bool `json:"references_add_pass,omitempty"`
-	// Degraded reports that the pass ran in a reduced mode — reference
-	// confirmation only, no hover / hierarchy sweep — because a server that
-	// needs a compilation database (clangd) found none. It is an intentional
-	// degradation, not a failure: the confirmed edges are trustworthy, but
-	// hover types and hierarchy edges are absent. DegradedReason carries why.
+	// Degraded reports that the pass ran in a reduced mode, not a failure:
+	// the edges it landed are trustworthy, but some are absent.
+	// DegradedReason carries why. Examples: a server that needs a
+	// compilation database (clangd) found none, so it confirmed references
+	// only, without hover types or hierarchy edges; or go/packages failed to
+	// load some packages, so their files have no compiler links.
 	Degraded       bool   `json:"degraded,omitempty"`
 	DegradedReason string `json:"degraded_reason,omitempty"`
+	// Unresponsive reports that the language server did not work for this
+	// workspace (see EnrichmentStatus.Unresponsive).
+	Unresponsive bool `json:"unresponsive,omitempty"`
 	// Compiler is the compiler-context work of a go/packages-backed pass:
 	// loads, type-checked packages and compiled files, and the load scope.
 	// nil when the provider reports none.
@@ -204,9 +222,14 @@ type EnrichResult struct {
 // Bounding reasons for the enrichment add-phase (EnrichResult.BoundReason /
 // EnrichmentStatus.BoundReason).
 const (
-	EnrichBoundBudget       = "budget"
-	EnrichBoundCap          = "cap"
-	EnrichBoundCompletedAll = "completed_all"
+	EnrichBoundBudget = "budget"
+	// EnrichBoundContentModified marks a partial pass that finished inside
+	// its deadline but lost requests the language server kept answering
+	// with ContentModified. A longer deadline does not help; running the
+	// pass again does.
+	EnrichBoundContentModified = "content_modified"
+	EnrichBoundCap             = "cap"
+	EnrichBoundCompletedAll    = "completed_all"
 )
 
 // Enrichment lifecycle states surfaced per (repo, provider) via
@@ -254,8 +277,9 @@ type EnrichmentStatus struct {
 	// add mode. Distinguishes it from the call-hierarchy add mode.
 	ReferencesAddPass bool `json:"references_add_pass,omitempty"`
 	// Degraded marks that this provider could not run its full pass — e.g. a
-	// clangd sweep with no compilation database, or a language toolchain that
-	// would not load. State stays "completed"; DegradedReason says why.
+	// clangd sweep with no compilation database, a language toolchain that
+	// would not load, or Go packages that failed to load. State stays
+	// "completed"; DegradedReason says why.
 	//
 	// Degraded alone does not say whether anything landed, and the difference
 	// matters to index_health: a pass that still confirmed edges is a partial
@@ -264,7 +288,15 @@ type EnrichmentStatus struct {
 	// and only the second lowers semantic_enrichment_ok.
 	Degraded       bool   `json:"degraded,omitempty"`
 	DegradedReason string `json:"degraded_reason,omitempty"`
-	Detail         string `json:"detail,omitempty"`
+	// Unresponsive marks a degraded pass that landed nothing because the
+	// language server did not work for this workspace: it answered none of
+	// the requests it was sent, or failed them until both zero-yield
+	// breakers abandoned the pass. Nothing the pass reports as covered came
+	// from the server, so index_health treats it as having landed nothing,
+	// and the repo is reported incomplete so no completion marker skips the
+	// next pass.
+	Unresponsive bool   `json:"unresponsive,omitempty"`
+	Detail       string `json:"detail,omitempty"`
 }
 
 // ProviderStatus represents the current state of a semantic provider.

@@ -1,3 +1,5 @@
+//go:build !gortex_mcp_sharded || gortex_mcp_shard2
+
 package mcp
 
 import (
@@ -12,6 +14,7 @@ import (
 	"weak"
 
 	"github.com/stretchr/testify/require"
+	"github.com/zzet/gortex/internal/config"
 )
 
 func TestBatchFilePublicationBindsOnlyOriginalCommittedObservation(t *testing.T) {
@@ -161,7 +164,7 @@ func TestBatchFileObservationRealReadmissionCannotReplaceOriginalTicket(t *testi
 	done := make(chan indexer.MutationResult)
 	defer close(done)
 	s := newAtomicBatchTestServer(t, mutationTestWatcher{generation: 71, done: done})
-	s.mutationReindexWait = time.Nanosecond
+	s.editAckMode = config.EditAckLocal
 	file := writeAtomicBatchFixture(t, t.TempDir(), "target.txt", "before\n")
 	req := editOperationRequest("batch_edit", "")
 	req.Params.Arguments = map[string]any{"transaction_id": "file-observation-readmission", "edits": []any{
@@ -180,8 +183,8 @@ func TestBatchFileObservationRealReadmissionCannotReplaceOriginalTicket(t *testi
 	require.NotEmpty(t, originalTicket)
 	require.Equal(t, originalTicket, before["publication_receipt"])
 	s.mutationReceipts.Delete(originalTicket)
-	replacement, err := s.batchTransactionStatus(t.Context(), original.TransactionID)
-	require.NoError(t, err)
+	s.refreshBatchGraph(t.Context(), state)
+	replacement := state.snapshot()
 	require.NotEmpty(t, replacement.Files[0].ReindexReceipt)
 	require.NotEqual(t, originalTicket, replacement.Files[0].ReindexReceipt, "durable transaction legitimately readmits lost publication")
 	after, _ := s.batchFileObservationPayload(t.Context(), refs[0].Receipt)
@@ -198,7 +201,7 @@ func TestBatchFileObservationActualAdmissionRefusesEarlyPublisher(t *testing.T) 
 		t.Run(name, func(t *testing.T) {
 			watcher := &canonicalPublicationWatcher{hold: !immediate}
 			s := newAtomicBatchTestServer(t, watcher)
-			s.mutationReindexWait = time.Nanosecond
+			s.editAckMode = config.EditAckLocal
 			defer func() {
 				if !immediate {
 					for _, done := range watcher.results {

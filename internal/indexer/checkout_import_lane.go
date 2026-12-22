@@ -118,7 +118,11 @@ func (c *CheckoutCoordinator) prepareImportPreamble(ctx context.Context, sample 
 	}
 	base, closeBase, err := c.generationLayerReader(ctx, route.CommitGenerationID)
 	if err != nil {
+		// A routed commit that no longer opens (for example one built over a
+		// base the graph owner replaced) is the reconcile's to rebuild; the
+		// hint declines rather than failing the cycle that would repair it.
 		finishPlan()
+		_, err := lane.reenter(ctx, true)
 		return noop, err
 	}
 	var once sync.Once

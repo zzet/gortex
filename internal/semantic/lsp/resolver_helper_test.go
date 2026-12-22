@@ -32,12 +32,12 @@ func newTestProvider() *Provider {
 // lastUsed, which is what stops the reaper from taking a provider out
 // from under an in-flight resolve pass in the first place.
 func TestResolverHelper_RouterBacked_LooksUpEveryAcquire(t *testing.T) {
-	var calls int
+	var calls, releases int
 	provider := newTestProvider()
 	h := NewLazyResolverHelper(
-		func() (*Provider, error) {
+		func() (*Provider, func(), error) {
 			calls++
-			return provider, nil
+			return provider, func() { releases++ }, nil
 		},
 		t.TempDir(),
 		[]string{".ts"},
@@ -54,6 +54,8 @@ func TestResolverHelper_RouterBacked_LooksUpEveryAcquire(t *testing.T) {
 	}
 	assert.Equal(t, acquisitions, calls,
 		"router-backed helper must run the router lookup once per acquisition")
+	assert.Equal(t, acquisitions, releases,
+		"every acquisition must end the router pin its lookup took")
 }
 
 // TestResolverHelper_RouterBacked_ReplacesReapedProvider — once the
@@ -67,11 +69,11 @@ func TestResolverHelper_RouterBacked_ReplacesReapedProvider(t *testing.T) {
 
 	var reaped bool
 	h := NewLazyResolverHelper(
-		func() (*Provider, error) {
+		func() (*Provider, func(), error) {
 			if reaped {
-				return providerB, nil
+				return providerB, nil, nil
 			}
-			return providerA, nil
+			return providerA, nil, nil
 		},
 		t.TempDir(),
 		[]string{".ts"},
@@ -104,11 +106,11 @@ func TestResolverHelper_RouterBacked_LookupFailureIsNotSticky(t *testing.T) {
 	provider := newTestProvider()
 	fail := true
 	h := NewLazyResolverHelper(
-		func() (*Provider, error) {
+		func() (*Provider, func(), error) {
 			if fail {
-				return nil, errors.New("router evicted mid-spawn")
+				return nil, nil, errors.New("router evicted mid-spawn")
 			}
-			return provider, nil
+			return provider, nil, nil
 		},
 		t.TempDir(),
 		[]string{".ts"},
@@ -141,11 +143,11 @@ func TestResolverHelper_RouterBacked_AcquireSerialises(t *testing.T) {
 		lookups  int
 	)
 	h := NewLazyResolverHelper(
-		func() (*Provider, error) {
+		func() (*Provider, func(), error) {
 			mu.Lock()
 			lookups++
 			mu.Unlock()
-			return provider, nil
+			return provider, nil, nil
 		},
 		t.TempDir(),
 		[]string{".ts"},
@@ -194,7 +196,7 @@ func TestResolverHelper_RouterBacked_AcquireSerialises(t *testing.T) {
 func TestResolverHelper_RouterBacked_CloseIsNoOp(t *testing.T) {
 	provider := newTestProvider()
 	h := NewLazyResolverHelper(
-		func() (*Provider, error) { return provider, nil },
+		func() (*Provider, func(), error) { return provider, nil, nil },
 		t.TempDir(),
 		[]string{".ts"},
 		time.Second,

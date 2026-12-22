@@ -253,7 +253,11 @@ func (b *SymbolSearcherBackend) SearchSymbolBundlesContextErr(ctx context.Contex
 		}
 		return bundles, nil
 	}
-	return b.SearchSymbolBundles(query, limit), ctx.Err()
+	bundles, err := b.searchSymbolBundles(query, limit)
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	return bundles, err
 }
 
 // SearchSymbolBundlesScopedContext forwards the repository scope inside the
@@ -285,7 +289,11 @@ func (b *SymbolSearcherBackend) SearchSymbolBundlesScopedContextErr(ctx context.
 		}
 		return bundles, nil
 	}
-	return b.SearchSymbolBundlesScoped(query, repoAllow, limit), ctx.Err()
+	bundles, err := b.searchSymbolBundlesScoped(query, repoAllow, limit)
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	return bundles, err
 }
 
 // SearchContext preserves HybridBackend's adaptive text/vector fusion while

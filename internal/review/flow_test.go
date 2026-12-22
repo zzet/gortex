@@ -11,6 +11,7 @@ import (
 	"github.com/zzet/gortex/internal/analysis"
 	"github.com/zzet/gortex/internal/astquery"
 	"github.com/zzet/gortex/internal/config"
+	"github.com/zzet/gortex/internal/graph"
 )
 
 // sampleDiff is a tiny unified diff with two added lines the relocation phase can
@@ -264,6 +265,35 @@ func TestRankFileRiskNormalizesRepoPrefix(t *testing.T) {
 	require.Equal(t, "app/b.go", rows[1].File)
 }
 
+func TestRankFileRiskExcludesBindingsFromDriversAndCoverage(t *testing.T) {
+	const file = "repo/app/run.go"
+	owner := analysis.ChangedSymbol{ID: "Run", Kind: string(graph.KindFunction), FilePath: file}
+	diff := &analysis.DiffResult{ChangedSymbols: []analysis.ChangedSymbol{owner}}
+	impact := map[string]*analysis.ImpactResult{
+		owner.ID: {Risk: analysis.RiskHigh, TotalAffected: 5, TestFiles: []string{"app/run_test.go"}},
+		"local":  {Risk: analysis.RiskCritical, TotalAffected: 42},
+	}
+	baseline := rankFileRisk(diff, impact, nil, "repo", true)
+	diff.ChangedSymbols = append(diff.ChangedSymbols,
+		analysis.ChangedSymbol{ID: "local", Kind: string(graph.KindLocal), FilePath: file},
+		analysis.ChangedSymbol{ID: "param", Kind: string(graph.KindParam), FilePath: file},
+		owner,
+		analysis.ChangedSymbol{ID: "other", Kind: string(graph.KindLocal), FilePath: "repo/app/other.go"},
+	)
+	rows := rankFileRisk(diff, impact, nil, "repo", true)
+	require.Len(t, rows, 2)
+	require.Equal(t, baseline[0], rows[0])
+	require.Equal(t, "HIGH", rows[0].Risk)
+	require.Equal(t, owner.ID, rows[0].RiskDriver.ID)
+	require.Equal(t, 1, rows[0].Symbols)
+	require.Zero(t, rows[0].Uncovered)
+	require.Equal(t, "app/other.go", rows[1].File)
+	require.Zero(t, rows[1].Symbols)
+	require.Zero(t, rows[1].Uncovered)
+	require.Nil(t, rows[1].RiskDriver)
+	require.Equal(t, VerdictReview, computeVerdict(nil, rows))
+}
+
 // TestRankFileRiskCoverageEvidence pins the per-file coverage rollup: the
 // widest blast radius among the file's changed symbols, the changed-symbol
 // count, and how many of them lack a covering test.
@@ -284,6 +314,73 @@ func TestRankFileRiskCoverageEvidence(t *testing.T) {
 	require.Equal(t, 42, rows[0].Affected, "the widest symbol's blast radius wins")
 	require.Equal(t, 2, rows[0].Symbols)
 	require.Equal(t, 1, rows[0].Uncovered, "B has no covering test")
+}
+
+// The widest symbol can have a lower tier than a narrower, near-hop change.
+func TestRankFileRiskExplainsPromotionWithoutChangingTheVerdict(t *testing.T) {
+	const file = "app/volume.rs"
+	symbol := func(id, kind string, line int) analysis.ChangedSymbol {
+		return analysis.ChangedSymbol{ID: id, Kind: kind, FilePath: "repo/" + file, Line: line}
+	}
+	diff := &analysis.DiffResult{ChangedSymbols: []analysis.ChangedSymbol{
+		symbol("widest", "function", 1),
+		symbol("driver", "variable", 12),
+		symbol("orphan", "method", 30),
+		symbol("unknown", "", 42),
+	}, ChangedFiles: []string{file}}
+	impact := map[string]*analysis.ImpactResult{
+		"widest": {Risk: analysis.RiskHigh, TotalAffected: 42, ByDepth: map[int][]analysis.ImpactEntry{1: make([]analysis.ImpactEntry, 4), 2: make([]analysis.ImpactEntry, 21)}, TestFiles: []string{"tests/test_volume.rs"}},
+		"driver": {Risk: analysis.RiskCritical, TotalAffected: 28, ByDepth: map[int][]analysis.ImpactEntry{1: make([]analysis.ImpactEntry, 10), 2: make([]analysis.ImpactEntry, 13)}, LowerBound: true},
+	}
+	rows := rankFileRisk(diff, impact, nil, "repo", true)
+	require.Len(t, rows, 1)
+	row := rows[0]
+	require.Equal(t, file, row.File)
+	require.Equal(t, string(analysis.RiskCritical), row.Risk)
+	require.Equal(t, 42, row.Affected)
+	require.Equal(t, &FileRiskDriver{ID: "driver", Kind: "variable", Line: 12, Direct: 10, SecondHop: 13, Affected: 28, LowerBound: true}, row.RiskDriver)
+	require.Equal(t, map[string]int{"variable": 1, "method": 1, "unknown": 1}, row.UncoveredByKind)
+	require.Equal(t, 3, row.Uncovered)
+	require.Equal(t, VerdictBlock, computeVerdict(nil, rows))
+
+	unknown := rankFileRisk(diff, impact, nil, "repo", false)
+	require.Equal(t, row.RiskDriver, unknown[0].RiskDriver, "risk evidence doesn't imply coverage knowledge")
+	require.Zero(t, unknown[0].Uncovered)
+	require.Nil(t, unknown[0].UncoveredByKind)
+	require.Equal(t, VerdictBlock, computeVerdict(nil, unknown))
+}
+
+func TestRankFileRiskInferenceDoesNotChooseDriver(t *testing.T) {
+	const file = "app/model.go"
+	diff := &analysis.DiffResult{ChangedSymbols: []analysis.ChangedSymbol{
+		{ID: "a", FilePath: file}, {ID: "b", FilePath: file},
+	}}
+	entries := make([]analysis.ImpactEntry, 5)
+	inferred := analysis.ImpactEntry{ID: "tentative", InferredParameterType: true}
+	impact := map[string]*analysis.ImpactResult{
+		"a": {Risk: analysis.RiskHigh, TotalAffected: 7, InferredCount: 2, UnverifiedParameterType: true,
+			ByDepth: map[int][]analysis.ImpactEntry{1: append(entries, inferred), 2: {{ID: "deeper", InferredParameterType: true}}}},
+		"b": {Risk: analysis.RiskHigh, TotalAffected: 6,
+			ByDepth: map[int][]analysis.ImpactEntry{1: entries, 3: {{ID: "ordinary"}}}},
+	}
+	rows := rankFileRisk(diff, impact, nil, "", false)
+	require.Len(t, rows, 1)
+	require.Equal(t, 7, rows[0].Affected)
+	require.Equal(t, 2, rows[0].InferredCount)
+	require.True(t, rows[0].UnverifiedParameterType)
+	require.Equal(t, "b", rows[0].RiskDriver.ID, "only the wider scored reach breaks the tie")
+}
+
+func TestRankFileRiskDriverBreaksTiesDeterministically(t *testing.T) {
+	const file = "app/svc.go"
+	z := analysis.ChangedSymbol{ID: "z", FilePath: file}
+	a := analysis.ChangedSymbol{ID: "a", FilePath: file}
+	metrics := &analysis.ImpactResult{Risk: analysis.RiskHigh, TotalAffected: 13}
+	impact := map[string]*analysis.ImpactResult{"z": metrics, "a": metrics}
+	for _, ordered := range [][]analysis.ChangedSymbol{{z, a}, {a, z}} {
+		rows := rankFileRisk(&analysis.DiffResult{ChangedSymbols: ordered}, impact, nil, "", false)
+		require.Equal(t, "a", rows[0].RiskDriver.ID)
+	}
 }
 
 // TestRankFileRiskCoverageUnknown pins the epistemic guard: when the graph
@@ -385,4 +482,135 @@ func TestComputeVerdictCoverageCap(t *testing.T) {
 	// No coverage evidence (no impact data) keeps the conservative ladder.
 	unknown := []FileRisk{{File: "a.go", Risk: string(analysis.RiskCritical)}}
 	require.Equal(t, VerdictBlock, computeVerdict(nil, unknown))
+}
+
+func TestRun_CheckEscalationAndExplicitLLMRan(t *testing.T) {
+	t.Run("incomplete_rulepack_escalates_approve_to_review", func(t *testing.T) {
+		report, err := Run(context.Background(), nil, nil, Options{
+			Diff:         sampleDiff,
+			DiffProvided: true,
+			Checks: &ReviewChecks{
+				Rulepack: CheckStatus{Status: CheckPartial, FilesSkipped: 1, Reason: "1 file scanned as hunk fragment"},
+				Impact:   CheckStatus{Status: CheckRan, FilesChecked: 1},
+			},
+		})
+		require.NoError(t, err)
+		require.Equal(t, VerdictReview, report.Verdict)
+		require.Contains(t, report.Summary, "REVIEW: no findings across 1 changed file(s), but deterministic checks were incomplete (1 file scanned as hunk fragment)")
+		require.Nil(t, report.Pack, "lazy BuildReviewPack must skip pack when !UseLLM && !IncludePack")
+	})
+
+	t.Run("not_applicable_rulepack_with_skipped_impact_escalates_unless_llm_valid", func(t *testing.T) {
+		checks := &ReviewChecks{
+			Rulepack: CheckStatus{Status: CheckNotApplicable, Reason: "no review rules for .ts"},
+			Impact:   CheckStatus{Status: CheckSkipped, FilesSkipped: 1, Reason: "1 file not in graph"},
+		}
+		// Without LLM: escalates to REVIEW.
+		rNoLLM, err := Run(context.Background(), nil, nil, Options{
+			Diff:         sampleDiff,
+			DiffProvided: true,
+			Checks:       checks,
+		})
+		require.NoError(t, err)
+		require.Equal(t, VerdictReview, rNoLLM.Verdict)
+
+		// LLM failure / prose / wrong-schema JSON / all-dropped candidates / DepthQuick
+		// all set llmRan=false, so escalation STILL triggers.
+		for _, tc := range []struct {
+			name string
+			gen  *stubGen
+			cfg  config.ReviewConfig
+		}{
+			{"llm_error", &stubGen{err: errors.New("offline")}, config.ReviewConfig{}},
+			{"llm_prose", &stubGen{reply: "looks good"}, config.ReviewConfig{}},
+			{"llm_wrong_schema", &stubGen{reply: `[{"foo":"bar"}]`}, config.ReviewConfig{}},
+			{"llm_all_dropped", &stubGen{reply: `[{"file":"app/svc.go","snippet":"nonexistent","message":"ghost","severity":"warning"}]`}, config.ReviewConfig{}},
+			{"depth_quick_skips_llm", &stubGen{reply: "[]"}, config.ReviewConfig{QuickMaxLines: 100}},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				rep, err := Run(context.Background(), nil, tc.gen.gen, Options{
+					Diff:         sampleDiff,
+					DiffProvided: true,
+					UseLLM:       true,
+					Config:       tc.cfg,
+					Checks:       checks,
+				})
+				require.NoError(t, err)
+				require.Equal(t, VerdictReview, rep.Verdict, "%s must not suppress escalation", tc.name)
+				if tc.name == "depth_quick_skips_llm" {
+					require.Nil(t, rep.Pack, "DepthQuick must skip BuildReviewPack")
+				}
+			})
+		}
+
+		// Valid empty array `[]` from LLM means LLM genuinely reviewed -> llmRan=true -> stays APPROVE.
+		validGen := &stubGen{reply: "[]"}
+		rep, err := Run(context.Background(), nil, validGen.gen, Options{
+			Diff:         sampleDiff,
+			DiffProvided: true,
+			UseLLM:       true,
+			Checks:       checks,
+		})
+		require.NoError(t, err)
+		require.Equal(t, VerdictApprove, rep.Verdict)
+		require.NotNil(t, rep.Pack, "active LLM must build ReviewPack")
+		require.Contains(t, rep.Summary, "(impact analysis skipped: 1 file not in graph)")
+	})
+
+	t.Run("include_pack_builds_pack_without_llm", func(t *testing.T) {
+		rep, err := Run(context.Background(), nil, nil, Options{
+			Diff:         sampleDiff,
+			DiffProvided: true,
+			IncludePack:  true,
+		})
+		require.NoError(t, err)
+		require.NotNil(t, rep.Pack)
+	})
+
+	t.Run("diff_provided_empty_never_shells_out_to_git", func(t *testing.T) {
+		rep, err := Run(context.Background(), nil, nil, Options{
+			RepoRoot:     t.TempDir(), // not a git repo; git diff would fail
+			Diff:         "",
+			DiffProvided: true,
+			Checks: &ReviewChecks{
+				Rulepack: CheckStatus{Status: CheckNotApplicable, Reason: "empty diff"},
+				Impact:   CheckStatus{Status: CheckNotApplicable, Reason: "empty diff"},
+			},
+		})
+		require.NoError(t, err)
+		require.Equal(t, VerdictApprove, rep.Verdict)
+		require.Empty(t, rep.FileRisk)
+	})
+}
+
+func TestSummarizeWithChecks_AllCombinations(t *testing.T) {
+	highRisk := []FileRisk{{File: "a.go", Risk: string(analysis.RiskHigh), Symbols: 1, Uncovered: 1}}
+
+	// Risk-escalated + incomplete rulepack appends rulepack note.
+	s1 := summarizeWithChecks(VerdictReview, VerdictReview, nil, highRisk, true, &ReviewChecks{
+		Rulepack: CheckStatus{Status: CheckPartial, Reason: "syntax error"},
+		Impact:   CheckStatus{Status: CheckRan},
+	}, false)
+	require.Contains(t, s1, "blast-radius risk")
+	require.Contains(t, s1, "; deterministic rulepack was incomplete (syntax error)")
+
+	// Check-escalated with 0 fileRisk rows.
+	s2 := summarizeWithChecks(VerdictReview, VerdictApprove, nil, nil, false, &ReviewChecks{
+		Rulepack: CheckStatus{Status: CheckSkipped, Reason: "oversized file"},
+		Impact:   CheckStatus{Status: CheckNotApplicable},
+	}, true)
+	require.Equal(t, "REVIEW: no findings across 0 changed file(s), but deterministic checks were incomplete (oversized file)", s2)
+
+	// Approve with partial vs skipped impact distinguishes wording.
+	s3 := summarizeWithChecks(VerdictApprove, VerdictApprove, nil, []FileRisk{{File: "a.go", Risk: "low"}}, false, &ReviewChecks{
+		Rulepack: CheckStatus{Status: CheckRan},
+		Impact:   CheckStatus{Status: CheckPartial, Reason: "1 of 2 files unindexed"},
+	}, false)
+	require.Equal(t, "APPROVE: no findings across 1 changed file(s) (impact analysis partial: 1 of 2 files unindexed)", s3)
+
+	s4 := summarizeWithChecks(VerdictApprove, VerdictApprove, nil, []FileRisk{{File: "a.go", Risk: "low"}}, false, &ReviewChecks{
+		Rulepack: CheckStatus{Status: CheckRan},
+		Impact:   CheckStatus{Status: CheckSkipped, Reason: "off-disk diff"},
+	}, false)
+	require.Equal(t, "APPROVE: no findings across 1 changed file(s) (impact analysis skipped: off-disk diff)", s4)
 }

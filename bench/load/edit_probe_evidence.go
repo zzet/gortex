@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"go/ast"
 	"go/parser"
+	"go/scanner"
 	"go/token"
 	"maps"
 	"math"
@@ -15,8 +16,6 @@ import (
 	"reflect"
 	"slices"
 	"strings"
-	"unicode"
-	"unicode/utf8"
 )
 
 type editProbeOracle struct {
@@ -262,30 +261,22 @@ func editProbeCorrect(oracle string, body map[string]any, c Corpus, step editPro
 	}
 }
 
-// editProbeGoTextDeclares reports whether one text-search line holds
-// "func <marker>" with an identifier boundary on each side. A plain substring
-// match also accepts any longer name that starts with the marker, such as the
-// <marker>Before declaration a rename starts from, so the pre-edit line would
-// count as the edit already being visible.
+// editProbeGoTextDeclares matches the func keyword and the exact marker
+// identifier, skipping comments and literals that start on the search line.
+// A longer name such as <marker>Before must not count as a completed rename.
 func editProbeGoTextDeclares(text, marker string) bool {
-	needle := "func " + marker
-	for from := 0; ; {
-		at := strings.Index(text[from:], needle)
-		if at < 0 {
-			return false
-		}
-		start, end := from+at, from+at+len(needle)
-		before, _ := utf8.DecodeLastRuneInString(text[:start])
-		after, _ := utf8.DecodeRuneInString(text[end:])
-		if !editProbeGoIdentifierRune(before) && !editProbeGoIdentifierRune(after) {
+	file := token.NewFileSet().AddFile("", -1, len(text))
+	var scan scanner.Scanner
+	// A search line can be a fragment. Keep scanner diagnostics off stderr.
+	scan.Init(file, []byte(text), func(token.Position, string) {}, 0)
+	afterFunc := false
+	for _, tok, lit := scan.Scan(); tok != token.EOF; _, tok, lit = scan.Scan() {
+		if afterFunc && tok == token.IDENT && lit == marker {
 			return true
 		}
-		from = start + 1
+		afterFunc = tok == token.FUNC
 	}
-}
-
-func editProbeGoIdentifierRune(r rune) bool {
-	return r == '_' || unicode.IsLetter(r) || unicode.IsDigit(r)
+	return false
 }
 
 // Compact rows prove presence only: the marker, or from the marker's call
@@ -486,18 +477,28 @@ func linkedFullAcknowledgementMatches(ack, status map[string]any, tool, mutation
 	return committedFileAcknowledgementMatches(ack, status, tool, mutationID, "full")
 }
 
-// The ACK and its retained receipt name the same applied, committed and
-// unreplayed edit.file mutation under one ACK policy, with the same receipt,
-// commit and bytes.
+// Bind the ACK to its exact single-file operation and retained receipt.
+// Only edit.file also qualifies under the linked full ACK rule.
 func committedFileAcknowledgementMatches(ack, status map[string]any, tool, mutationID, ackMode string) bool {
-	if tool != "edit.file" || mutationID == "" || ack["status"] != "applied" ||
+	var producer, outcome string
+	switch {
+	case tool == "edit.file":
+		producer, outcome = "edit_file", "applied"
+	case ackMode == "local" && tool == "edit.symbol":
+		producer, outcome = "edit_symbol", "applied"
+	case ackMode == "local" && tool == "edit.write":
+		producer, outcome = "write_file", "overwritten"
+	default:
+		return false
+	}
+	if mutationID == "" || ack["status"] != outcome ||
 		ack["ack_mode"] != ackMode || ack["disk_status"] != "committed" || ack["mutation_id"] != mutationID {
 		return false
 	}
 	if replayed, present := ack["replayed"]; present && replayed != false {
 		return false
 	}
-	if status["found"] != true || status["tool"] != "edit_file" || status["ack_mode"] != ackMode ||
+	if status["found"] != true || status["tool"] != producer || status["ack_mode"] != ackMode ||
 		status["disk_status"] != "committed" || status["mutation_id"] != mutationID {
 		return false
 	}
@@ -532,8 +533,10 @@ func checkEditProbeAcknowledgement(status map[string]any, receipt, requestedFiel
 }
 
 // Callers stay strict unless the original committed ACK and receipt establish
-// no-wait eligibility (editProbeCountedNoWait). The producer must still attest
-// the skipped phase.
+// no-wait eligibility: editProbeCountedNoWait for a single-file receipt, and
+// for batch members the batch rule in edit_probe_batch.go (a local ACK whose
+// request did not require fresh, matched by batchAcknowledgementMatches). The
+// producer must still attest the skipped phase.
 func checkEditProbeAcknowledgementWithWaitDisposition(status map[string]any, receipt, requestedField string, sharedAcknowledgement map[string]any, parseMayBeInapplicable, countedNoWait bool) editProbeAccounting {
 	out := editProbeAccounting{State: "unavailable"}
 	fail := func(reason string) { out.Reasons = append(out.Reasons, reason) }

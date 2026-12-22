@@ -54,23 +54,6 @@ func (dw *DeltaWriter) FileNodeIdentitiesSeq(repoPrefixes []string) iter.Seq[Fil
 		}
 		repos := stringKeySet(repoPrefixes)
 		out := make([]FileNodeIdentity, 0, 1024)
-		baseRows := seq.FileNodeIdentitiesSeq(repoPrefixes)
-		if dw.baseCache != nil {
-			rows := dw.baseCache.fileIdentities(repoPrefixes, func() []FileNodeIdentity {
-				var loaded []FileNodeIdentity
-				for row := range seq.FileNodeIdentitiesSeq(repoPrefixes) {
-					loaded = append(loaded, row)
-				}
-				return loaded
-			})
-			baseRows = func(yield func(FileNodeIdentity) bool) {
-				for _, row := range rows {
-					if !yield(row) {
-						return
-					}
-				}
-			}
-		}
 		// Every layer below the delta's own is immutable: with a projection
 		// cache the composition of the part it is kept for over the bottom
 		// store is kept per stack, and the layers above that part (the dirty
@@ -78,9 +61,9 @@ func (dw *DeltaWriter) FileNodeIdentitiesSeq(repoPrefixes []string) iter.Seq[Fil
 		layers := s.layers
 		if k, split := dw.cacheSplit(s); split {
 			below := deltaStack{base: s.base, layers: layers[:k]}
-			rows := dw.baseCache.stackFileIdentities(repoPrefixes, func() []FileNodeIdentity {
+			rows := dw.baseCache.stackFileIdentities(repoPrefixes, !dw.speculativeCacheFill, func() []FileNodeIdentity {
 				var composed []FileNodeIdentity
-				for row := range baseRows {
+				for row := range seq.FileNodeIdentitiesSeq(repoPrefixes) {
 					if !below.hiddenAbove(row.ID, 0) {
 						composed = append(composed, row)
 					}
@@ -107,6 +90,23 @@ func (dw *DeltaWriter) FileNodeIdentitiesSeq(repoPrefixes []string) iter.Seq[Fil
 				}
 			}
 		} else {
+			baseRows := seq.FileNodeIdentitiesSeq(repoPrefixes)
+			if dw.baseCache != nil && dw.baseCache.MaxBytes() > 0 && !dw.baseCache.Detached() {
+				rows := dw.baseCache.fileIdentities(repoPrefixes, !dw.speculativeCacheFill, func() []FileNodeIdentity {
+					var loaded []FileNodeIdentity
+					for row := range seq.FileNodeIdentitiesSeq(repoPrefixes) {
+						loaded = append(loaded, row)
+					}
+					return loaded
+				})
+				baseRows = func(yield func(FileNodeIdentity) bool) {
+					for _, row := range rows {
+						if !yield(row) {
+							return
+						}
+					}
+				}
+			}
 			for row := range baseRows {
 				if !s.hiddenAbove(row.ID, 0) {
 					out = append(out, row)
@@ -183,14 +183,20 @@ func (dw *DeltaWriter) NodesInFilesByKind(files []string, kinds []NodeKind) []*N
 				stable = append(stable, file)
 			}
 		}
-		kept, uncached := dw.baseCache.stackFileNodes(stable, kindKey, func(missing []string) map[string][]*Node {
-			loaded := dw.baseCache.stackFileNodesByPath(missing, func(missing []string) map[string][]*Node {
-				return dw.composeFileNodesOver(below, base, view, missing)
-			})
+		kept, uncached := dw.baseCache.stackFileNodes(stable, kindKey, !dw.speculativeCacheFill, func(missing []string) map[string][]*Node {
+			hits, uncachedPaths := dw.baseCache.peekFileNodesByPath(missing)
+			var composed map[string][]*Node
+			if len(uncachedPaths) > 0 {
+				composed = dw.composeFileNodesOver(below, base, view, uncachedPaths)
+			}
 			out := make(map[string][]*Node, len(missing))
 			for _, f := range missing {
+				src, ok := hits[f]
+				if !ok {
+					src = composed[f]
+				}
 				rows := []*Node{}
-				for _, n := range loaded[f] {
+				for _, n := range src {
 					if n == nil {
 						continue
 					}

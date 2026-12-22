@@ -2,14 +2,18 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
 
+	"github.com/zzet/gortex/internal/agents"
 	"github.com/zzet/gortex/internal/agents/claudecode"
+	"github.com/zzet/gortex/internal/agents/ohmypi"
 	"github.com/zzet/gortex/internal/agents/opencode"
+	"github.com/zzet/gortex/internal/agents/pi"
 )
 
 // upgrade_migrate.go re-applies agent configuration after a successful binary
@@ -41,35 +45,43 @@ var upgradeNoMigrate bool
 // upgradeMigrateCommand builds the re-exec. A package var so tests can assert
 // on the invocation without running an installer.
 var upgradeMigrateCommand = func(ctx context.Context, bin string) *exec.Cmd {
-	// --yes keeps it non-interactive: the user already consented by upgrading,
-	// and a wizard prompt inside an upgrade would be a surprise.
-	args := []string{"install", "--yes"}
-	// install defaults to --hook-mode=deny, so without this a machine set
-	// to enrich would be reset by every upgrade. The installed hooks are the
-	// only record of the posture; read it back here, before the re-exec.
-	if home, err := os.UserHomeDir(); err == nil {
-		if mode, ok := installedHookMode(home); ok {
-			args = append(args, "--hook-mode="+mode)
-		}
-	}
-	return exec.CommandContext(ctx, bin, args...)
+	return exec.CommandContext(ctx, bin, "install", "--yes", "--upgrade-migration")
 }
 
-// installedHookMode is the one posture the installed hooks agree on. Claude
-// Code's settings and the OpenCode bridge each carry one; when both exist
-// and differ, no single --hook-mode would keep both, so none is passed and
-// install's default applies, as it always did.
-func installedHookMode(home string) (string, bool) {
-	claude, haveClaude := claudecode.InstalledHookMode(home)
-	bridge, haveBridge := opencode.InstalledHookMode(home)
-	switch {
-	case haveClaude && haveBridge && claude != bridge:
-		return "", false
-	case haveClaude:
-		return claude, true
-	default:
-		return bridge, haveBridge
+// upgradeInstallEnv preserves the posture in the host's own config.
+func upgradeInstallEnv(name string, env agents.Env) agents.Env {
+	claude, haveClaude := claudecode.InstalledHookMode(env.Home)
+	openCode, haveOpenCode := opencode.InstalledHookMode(env.Home)
+	if name == ohmypi.Name {
+		return ohmypi.PreserveHookSettings(env)
 	}
+	switch {
+	case name == claudecode.Name && haveClaude:
+		env.HookMode = claude
+	case name == opencode.Name && haveOpenCode:
+		env.HookMode = openCode
+	case haveClaude && (!haveOpenCode || claude == openCode):
+		env.HookMode = claude
+	case haveOpenCode && !haveClaude:
+		env.HookMode = openCode
+	}
+	if name == pi.Name {
+		// Pi persists its own sidecar, including independent hook opt-outs.
+		var config struct {
+			Mode    string `json:"hook_mode"`
+			Enforce *bool  `json:"enforce"`
+		}
+		if data, err := os.ReadFile(pi.GlobalSidecarPath(env.Home)); err == nil && json.Unmarshal(data, &config) == nil {
+			env.HookMode = config.Mode
+			if env.HookMode == "" {
+				env.HookMode = "deny"
+			}
+			if config.Enforce != nil {
+				env.InstallHooks = *config.Enforce
+			}
+		}
+	}
+	return env
 }
 
 // resolveUpgradedBinary finds the gortex that the upgrade just installed.
@@ -110,6 +122,8 @@ func migrateAgentConfigs(ctx context.Context, out, errw io.Writer) {
 	}
 }
 
+const upgradeFollowUpReindex = "gortex call workspace_admin --arg operation=reindex"
+
 // upgradeFollowUps renders what still has to happen after the binary lands.
 // The reindex advisory is unconditional (a new binary may carry newer
 // extractors, so an indexed graph can be stale). The config step is listed
@@ -120,7 +134,7 @@ func upgradeFollowUps(out io.Writer, ran, migrated bool) {
 		// Either a dry run (we only printed the upgrade command) or --no-migrate.
 		steps = append(steps, "gortex install    # refresh agent config for the new version")
 	}
-	steps = append(steps, "gortex index .    # reindex so the graph picks up extractor changes")
+	steps = append(steps, upgradeFollowUpReindex+"    # run from the repo to pick up extractor changes")
 
 	lead := "After upgrading:"
 	if ran {

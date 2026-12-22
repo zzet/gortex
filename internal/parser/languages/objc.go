@@ -1,6 +1,7 @@
 package languages
 
 import (
+	"bytes"
 	"regexp"
 	"strings"
 
@@ -110,9 +111,24 @@ func (e *ObjCExtractor) Extract(filePath string, src []byte) (*parser.Extraction
 			}
 		}
 		// Protocol conformance: `@interface X : Base <P1, P2>` adopts P1, P2;
-		// stamp them for the Swift<->ObjC bridge synthesizer.
-		if protos := objcConformedProtocols(src, m[0]); protos != "" {
+		// stamp them for the Swift<->ObjC bridge synthesizer, and emit the
+		// declared EdgeImplements to each. Adopting a protocol is the only way
+		// an Objective-C class conforms to it, and the method-set guess does
+		// not run for Objective-C. A class extension or category line
+		// (`@interface X () <P>`) adopts for X too.
+		// Read from the name, not the match start: the regex's leading \s*
+		// can begin on a preceding blank line, whose end then ended the scan
+		// before the `<...>` list (see objcSuperclass).
+		if protos := objcConformedProtocols(src, m[2]); protos != "" {
 			stampObjCNodeMeta(result, filePath+"::"+name, "objc_protocols", protos)
+			for _, proto := range strings.Split(protos, ",") {
+				result.Edges = append(result.Edges, &graph.Edge{
+					From: filePath + "::" + name, To: "unresolved::" + proto,
+					Kind: graph.EdgeImplements, FilePath: filePath, Line: line,
+					Origin: graph.OriginASTResolved,
+					Meta:   map[string]any{"ref_context": graph.RefContextInherit},
+				})
+			}
 		}
 	}
 	for _, m := range objcProtocolRe.FindAllSubmatchIndex(src, -1) {
@@ -645,27 +661,176 @@ var _ parser.Extractor = (*ObjCExtractor)(nil)
 
 // objcConformedProtocols returns the comma-joined protocol names adopted on
 // an @interface declaration line (`@interface X : Base <P1, P2>` -> "P1,P2"),
-// or "" when none are adopted. The `<...>` clause on the declaration line is
-// the adopted-protocol list.
+// or "" when none are adopted. from is the offset of the class name.
+//
+// A declaration line can hold other angle-bracket groups, so the protocol list
+// is not simply the first one:
+//
+//   - the class's own type parameters, right after its name and followed by
+//     `:` or a category's `(`: `@interface Box<ObjectType> : NSObject`;
+//   - the superclass's generic arguments: `: NSArray<NSString *> <Starter>`.
+//
+// The adopted-protocol list is the last top-level group after those, and only
+// when every entry is a bare identifier that is not `id` or one of the class's
+// type parameters: generic arguments name object pointer types (`NSString *`),
+// `id`, nested generics or the class's own parameters.
+//
+// The declaration may run over several lines, and comments are not part of it
+// (objcInterfaceHeader): `@interface Client <Actual> // <Other>` adopts Actual
+// alone.
 func objcConformedProtocols(src []byte, from int) string {
-	end := from
-	for end < len(src) && src[end] != '\n' {
-		end++
+	line := objcInterfaceHeader(src, from)
+	i := 0
+	for i < len(line) && (line[i] == '_' || isASCIIAlnum(line[i])) {
+		i++
 	}
-	line := string(src[from:end])
-	open := strings.IndexByte(line, '<')
-	if open < 0 {
+	skipSpace := func(j int) int {
+		for j < len(line) && (line[j] == ' ' || line[j] == '\t') {
+			j++
+		}
+		return j
+	}
+	var groups [][]string
+	typeParams := map[string]bool{}
+	i = skipSpace(i)
+	if i < len(line) && line[i] == '<' {
+		if body, next, ok := objcAngleGroup(line, i); ok {
+			if after := skipSpace(next); after < len(line) && (line[after] == ':' || line[after] == '(') {
+				for _, p := range body {
+					typeParams[p] = true
+				}
+				i = next
+			}
+		}
+	}
+	for i < len(line) {
+		if line[i] != '<' {
+			i++
+			continue
+		}
+		body, next, ok := objcAngleGroup(line, i)
+		if !ok {
+			break
+		}
+		groups = append(groups, body)
+		i = next
+	}
+	if len(groups) == 0 {
 		return ""
 	}
-	closeIdx := strings.IndexByte(line[open:], '>')
-	if closeIdx < 0 {
-		return ""
-	}
-	var protos []string
-	for _, pr := range strings.Split(line[open+1:open+closeIdx], ",") {
-		if pr = strings.TrimSpace(pr); pr != "" {
-			protos = append(protos, pr)
+	protos := groups[len(groups)-1]
+	for _, p := range protos {
+		if p == "" || p == "id" || typeParams[p] || !objcIsIdentifier(p) {
+			return ""
 		}
 	}
 	return strings.Join(protos, ",")
+}
+
+// objcHeaderLimit bounds how far objcInterfaceHeader reads past the class
+// name, so an unclosed `<` cannot pull the rest of a file into the header.
+const objcHeaderLimit = 4096
+
+// objcInterfaceHeader returns the @interface declaration that starts at the
+// class name src[from], on one line: comments become spaces, so a `<...>`
+// inside one is not read as a protocol list, and line breaks become spaces.
+//
+// Clang accepts a header that runs over several lines, such as an adopted-
+// protocol list whose `<`, names and `>` sit on separate lines. The header
+// therefore continues past a line break while an angle-bracket group is open,
+// or when the next line starts with `<`. It ends at a line break otherwise,
+// at an instance-variable block's `{`, at an unclosed block comment, or after
+// objcHeaderLimit bytes.
+func objcInterfaceHeader(src []byte, from int) []byte {
+	limit := min(len(src), from+objcHeaderLimit)
+	out := make([]byte, 0, 128)
+	depth := 0
+	for i := from; i < limit; i++ {
+		c := src[i]
+		switch {
+		case c == '/' && i+1 < limit && src[i+1] == '/':
+			for i+1 < limit && src[i+1] != '\n' {
+				i++
+			}
+		case c == '/' && i+1 < limit && src[i+1] == '*':
+			closeAt := bytes.Index(src[i+2:limit], []byte("*/"))
+			if closeAt < 0 {
+				return out
+			}
+			i += 2 + closeAt + 1
+			out = append(out, ' ')
+		case c == '\n' || c == '\r':
+			if depth == 0 && !objcNextLineOpensAngle(src[i+1:limit]) {
+				return out
+			}
+			out = append(out, ' ')
+		case c == '{' && depth == 0:
+			return out
+		default:
+			switch c {
+			case '<':
+				depth++
+			case '>':
+				if depth > 0 {
+					depth--
+				}
+			}
+			out = append(out, c)
+		}
+	}
+	return out
+}
+
+// objcNextLineOpensAngle reports whether rest, the text after a line break,
+// starts with `<` once blank space and empty lines are skipped.
+func objcNextLineOpensAngle(rest []byte) bool {
+	for _, c := range rest {
+		switch c {
+		case ' ', '\t', '\r', '\n':
+			continue
+		case '<':
+			return true
+		default:
+			return false
+		}
+	}
+	return false
+}
+
+// objcAngleGroup reads the balanced `<...>` group starting at line[open] and
+// returns its top-level comma-separated entries, trimmed, and the offset after
+// its closing `>`. ok is false for an unclosed group.
+func objcAngleGroup(line []byte, open int) (entries []string, next int, ok bool) {
+	depth, start := 0, open+1
+	for j := open; j < len(line); j++ {
+		switch line[j] {
+		case '<':
+			depth++
+		case '>':
+			depth--
+			if depth == 0 {
+				entries = append(entries, strings.TrimSpace(string(line[start:j])))
+				return entries, j + 1, true
+			}
+		case ',':
+			if depth == 1 {
+				entries = append(entries, strings.TrimSpace(string(line[start:j])))
+				start = j + 1
+			}
+		}
+	}
+	return nil, len(line), false
+}
+
+func objcIsIdentifier(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if c := s[i]; c != '_' && !isASCIIAlnum(c) || (i == 0 && c >= '0' && c <= '9') {
+			return false
+		}
+	}
+	return s != ""
+}
+
+func isASCIIAlnum(c byte) bool {
+	return c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9'
 }

@@ -58,6 +58,9 @@ type DeltaWriter struct {
 	// baseCache memoizes the bottom store's projections across deltas over
 	// one immutable stack (delta_writer_base_cache.go); nil when none.
 	baseCache *BaseProjectionCache
+	// speculativeCacheFill marks a private pre-warm DeltaWriter whose cache
+	// writes must never invoke budget-pressure eviction of active stacks.
+	speculativeCacheFill bool
 	// chainLayers is how many layers directly below the delta's own belong
 	// to the dirty chain above the stack baseCache is kept for
 	// (delta_writer_chain_split.go).
@@ -111,6 +114,11 @@ type DeltaWriter struct {
 	// materialized pointed at: the candidates whose last referrer the delta
 	// may have removed (delta_writer_shared.go).
 	builtinTargets map[string]struct{}
+
+	// symbolFTSMu guards writtenSymbolFTS, the node IDs whose symbol FTS
+	// documents were written to the sidecar through this delta.
+	symbolFTSMu      sync.Mutex
+	writtenSymbolFTS map[string]struct{}
 
 	statsMu sync.Mutex
 	stats   DeltaWriterStats
@@ -402,7 +410,7 @@ func (g *Graph) materializeRows(nodes []*Node, edges []*Edge) {
 					continue
 				}
 			}
-			inserted, _ := addEdgeToBucket(s.outEdges, s.outEdgeKeys, s.outEdgeIdx, e.From, e)
+			inserted, _ := addEdgeToBucket(s.outEdges, s.outEdgeKeys, s.outEdgeIdx, e.From, e, 0)
 			if inserted {
 				var srcRepo string
 				if src, ok := s.nodes[e.From]; ok && src != nil {
@@ -421,7 +429,7 @@ func (g *Graph) materializeRows(nodes []*Node, edges []*Edge) {
 		s := g.shards[i]
 		s.mu.Lock()
 		for _, e := range inByShard[i] {
-			addEdgeToBucket(s.inEdges, s.inEdgeKeys, s.inEdgeIdx, e.To, e)
+			addEdgeToBucket(s.inEdges, s.inEdgeKeys, s.inEdgeIdx, e.To, e, smallIncomingEdgeBucket)
 		}
 		s.mu.Unlock()
 	}
@@ -1342,7 +1350,26 @@ func (dw *DeltaWriter) GetNodesByIDs(ids []string) map[string]*Node {
 
 // FindNodesByNames implements Store.
 func (dw *DeltaWriter) FindNodesByNames(names []string) map[string][]*Node {
-	if composed, ok := dw.composedFindNodesByNames(UniqueRecordingPaths(names)); ok {
+	return dw.findNodesByNames(uncheckedNameReads(), names)
+}
+
+// findNodesByNamesChecked is FindNodesByNames through checked reads: a read
+// of the store or a layer below that fails fails it.
+func (dw *DeltaWriter) findNodesByNamesChecked(names []string) (map[string][]*Node, error) {
+	reads := checkedNameReads()
+	out := dw.findNodesByNames(reads, names)
+	if reads.err != nil {
+		return nil, reads.err
+	}
+	return out, nil
+}
+
+// findNodesByNames is FindNodesByNames with the store and the immutable
+// layers read through reads. Without a batched store at the bottom it reads
+// name by name through the composed view, which has no checked form; such a
+// store is an in-memory one in practice.
+func (dw *DeltaWriter) findNodesByNames(reads *nameReads, names []string) map[string][]*Node {
+	if composed, ok := dw.composedFindNodesByNames(reads, UniqueRecordingPaths(names)); ok {
 		out := make(map[string][]*Node, len(composed))
 		for name, nodes := range composed {
 			out[name] = cloneDeltaNodes(nodes)
@@ -1385,7 +1412,7 @@ func (dw *DeltaWriter) RepoStats() map[string]GraphStats { return dw.view.RepoSt
 func (dw *DeltaWriter) RepoPrefixes() []string {
 	if dw.baseCache != nil {
 		// The bottom store's listing is a distinct scan; the stack's is kept.
-		return append([]string(nil), dw.baseCache.stackRepoPrefixes(dw.repoPrefixesOfBase)...)
+		return append([]string(nil), dw.baseCache.stackRepoPrefixes(!dw.speculativeCacheFill, dw.repoPrefixesOfBase)...)
 	}
 	return dw.repoPrefixesOfBase()
 }

@@ -30,6 +30,8 @@ import (
 	"sync"
 	"sync/atomic"
 
+	"github.com/zeebo/blake3"
+
 	"github.com/zzet/gortex/internal/parser"
 	sitter "github.com/zzet/gortex/internal/parser/tsitter"
 )
@@ -42,6 +44,12 @@ type Target struct {
 	AbsPath   string
 	GraphPath string
 	Language  string
+
+	// Source, when non-nil (including an empty non-nil []byte{}), provides
+	// in-memory source bytes to parse directly without touching disk or
+	// calling Confine. AbsPath and GraphPath still govern IsTestPath,
+	// Match.File, and SymbolLookup.
+	Source []byte
 
 	// Confine, when set, is called with AbsPath immediately before the
 	// file is read. A non-nil error skips the target and is reported in
@@ -125,18 +133,20 @@ type Options struct {
 // layer can hand them to the standard wire-format encoders without
 // translation.
 type Match struct {
-	File       string            `json:"file"`
-	Line       int               `json:"line"`
-	EndLine    int               `json:"end_line"`
-	Column     int               `json:"column"`
-	EndCol     int               `json:"end_col"`
-	SymbolID   string            `json:"symbol_id,omitempty"`
-	SymbolName string            `json:"symbol_name,omitempty"`
-	Detector   string            `json:"detector,omitempty"`
-	Severity   string            `json:"severity,omitempty"`
-	Language   string            `json:"language"`
-	Text       string            `json:"text"`
-	Captures   map[string]string `json:"captures,omitempty"`
+	File                string            `json:"file"`
+	Line                int               `json:"line"`
+	EndLine             int               `json:"end_line"`
+	Column              int               `json:"column"`
+	EndCol              int               `json:"end_col"`
+	SymbolID            string            `json:"symbol_id,omitempty"`
+	SymbolName          string            `json:"symbol_name,omitempty"`
+	Detector            string            `json:"detector,omitempty"`
+	Severity            string            `json:"severity,omitempty"`
+	Language            string            `json:"language"`
+	Text                string            `json:"text"`
+	Captures            map[string]string `json:"captures,omitempty"`
+	SourceHash          [32]byte          `json:"-"`
+	AttributionWithheld bool              `json:"-"`
 }
 
 // Result wraps the match list with summary counts. `Truncated` is set
@@ -148,12 +158,21 @@ type Result struct {
 	Truncated   bool     `json:"truncated,omitempty"`
 	FilesWalked int      `json:"files_walked"`
 	Errors      []string `json:"errors,omitempty"`
+	// ErrorPaths lists every target GraphPath that failed confinement, reading,
+	// size/binary/UTF-16 checks, or parsing — uncapped, sorted, and deduplicated.
+	ErrorPaths []string `json:"error_paths,omitempty"`
+	// ParseErrors lists every target GraphPath whose tree-sitter root contained
+	// syntax error nodes (root.HasError()) — uncapped, sorted, and deduplicated.
+	ParseErrors []string `json:"parse_errors,omitempty"`
 }
 
 const (
 	defaultLimit        = 50
 	defaultMaxMatchText = 200
 	defaultMaxFileSize  = 4 * 1024 * 1024
+	// DefaultMaxFileSize is the maximum single-file byte size accepted by the
+	// AST engine (both disk-backed and in-memory Target.Source scans).
+	DefaultMaxFileSize = defaultMaxFileSize
 )
 
 var errNoQuery = errors.New("astquery: pattern or detector is required")
@@ -192,12 +211,48 @@ func Run(ctx context.Context, opts Options) (Result, error) {
 		return Result{}, nil
 	}
 
+	if len(plan.targets) == 1 {
+		if err := ctx.Err(); err != nil {
+			return Result{FilesWalked: 1}, err
+		}
+		t := plan.targets[0]
+		m, hadErr, e := plan.runTarget(ctx, t, opts)
+		out := Result{FilesWalked: 1}
+		if e != nil && ctx.Err() == nil {
+			out.Errors = []string{fmt.Sprintf("%s: %v", t.GraphPath, e)}
+			out.ErrorPaths = []string{t.GraphPath}
+		}
+		if hadErr {
+			out.ParseErrors = []string{t.GraphPath}
+		}
+		out.Matches = applyMatchFilter(m, opts.Filter)
+		sort.Slice(out.Matches, func(i, j int) bool {
+			if out.Matches[i].File != out.Matches[j].File {
+				return out.Matches[i].File < out.Matches[j].File
+			}
+			return out.Matches[i].Line < out.Matches[j].Line
+		})
+		out.Total = len(out.Matches)
+		if out.Total > opts.Limit {
+			out.Matches = out.Matches[:opts.Limit]
+			out.Truncated = true
+		}
+		return out, ctx.Err()
+	}
+
+	workers := min(opts.Concurrency, len(plan.targets))
 	jobs := make(chan Target, len(plan.targets))
-	results := make(chan []Match, opts.Concurrency)
-	errCh := make(chan string, opts.Concurrency)
+	results := make(chan []Match, workers)
+
+	var (
+		errMu       sync.Mutex
+		cappedErrs  []string
+		errorPaths  []string
+		parseErrors []string
+	)
 
 	var wg sync.WaitGroup
-	for i := 0; i < opts.Concurrency; i++ {
+	for i := 0; i < workers; i++ {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
@@ -205,12 +260,20 @@ func Run(ctx context.Context, opts Options) (Result, error) {
 				if ctx.Err() != nil {
 					return
 				}
-				m, e := plan.runTarget(ctx, t, opts)
-				if e != nil {
-					select {
-					case errCh <- fmt.Sprintf("%s: %v", t.GraphPath, e):
-					default:
+				m, hadErr, e := plan.runTarget(ctx, t, opts)
+				if e != nil && ctx.Err() == nil {
+					msg := fmt.Sprintf("%s: %v", t.GraphPath, e)
+					errMu.Lock()
+					if len(cappedErrs) < opts.Concurrency {
+						cappedErrs = append(cappedErrs, msg)
 					}
+					errorPaths = append(errorPaths, t.GraphPath)
+					errMu.Unlock()
+				}
+				if hadErr {
+					errMu.Lock()
+					parseErrors = append(parseErrors, t.GraphPath)
+					errMu.Unlock()
 				}
 				if len(m) > 0 {
 					results <- m
@@ -226,7 +289,6 @@ func Run(ctx context.Context, opts Options) (Result, error) {
 		close(jobs)
 		wg.Wait()
 		close(results)
-		close(errCh)
 	}()
 
 	out := Result{FilesWalked: len(plan.targets)}
@@ -234,9 +296,9 @@ func Run(ctx context.Context, opts Options) (Result, error) {
 		out.Matches = append(out.Matches, batch...)
 	}
 	out.Matches = applyMatchFilter(out.Matches, opts.Filter)
-	for e := range errCh {
-		out.Errors = append(out.Errors, e)
-	}
+	out.Errors = cappedErrs
+	out.ErrorPaths = sortDedupStrings(errorPaths)
+	out.ParseErrors = sortDedupStrings(parseErrors)
 
 	// Stable order: by file then line. Important for golden tests
 	// and for agent UX (consistent listings across reruns).
@@ -364,40 +426,61 @@ func matchKeyLess(fileA string, lineA int, fileB string, lineB int) bool {
 	return lineA < lineB
 }
 
-func (p *plan) runTarget(ctx context.Context, t Target, opts Options) ([]Match, error) {
-	if p.queries[t.Language] == nil {
-		return nil, nil
+// readTargetSource returns the source bytes for t from either in-memory
+// Target.Source (enforcing DefaultMaxFileSize without disk access) or a
+// confined, bounded regular-file read from disk. Shared by both Run and
+// RunBundle so cancellation and size checks behave identically.
+func readTargetSource(ctx context.Context, t Target) ([]byte, error) {
+	if t.Source != nil {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if int64(len(t.Source)) > DefaultMaxFileSize {
+			return nil, fmt.Errorf("file too large (%d bytes; cap %d)", len(t.Source), DefaultMaxFileSize)
+		}
+		return t.Source, nil
 	}
 	if t.Confine != nil {
 		if err := t.Confine(t.AbsPath); err != nil {
 			return nil, err
 		}
 	}
-	src, err := readBoundedFile(t.AbsPath, defaultMaxFileSize)
-	if err != nil {
+	if err := ctx.Err(); err != nil {
 		return nil, err
+	}
+	return readBoundedFile(t.AbsPath, defaultMaxFileSize)
+}
+
+func (p *plan) runTarget(ctx context.Context, t Target, opts Options) ([]Match, bool, error) {
+	if p.queries[t.Language] == nil {
+		return nil, false, nil
+	}
+	src, err := readTargetSource(ctx, t)
+	if err != nil {
+		return nil, false, err
 	}
 	return p.runBytes(ctx, t, opts, src)
 }
 
-func (p *plan) runBytes(_ context.Context, t Target, opts Options, src []byte) ([]Match, error) {
+func (p *plan) runBytes(_ context.Context, t Target, opts Options, src []byte) ([]Match, bool, error) {
 	q := p.queries[t.Language]
 	if q == nil {
-		return nil, nil
+		return nil, false, nil
 	}
 
 	tsLang := opts.Resolver(t.Language)
 	if tsLang == nil {
-		return nil, fmt.Errorf("no tree-sitter binding for language %q", t.Language)
+		return nil, false, fmt.Errorf("no tree-sitter binding for language %q", t.Language)
 	}
 	tree, err := parser.ParseFile(src, tsLang)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	defer tree.Close()
 
 	var out []Match
 	root := tree.RootNode()
+	hadErr := root.HasError()
 	root.WithScratch(func() {
 		matchPrepared(
 			q,
@@ -413,7 +496,7 @@ func (p *plan) runBytes(_ context.Context, t Target, opts Options, src []byte) (
 			},
 		)
 	})
-	return out, nil
+	return out, hadErr, nil
 }
 
 // matchPrepared streams matches from a precompiled query against an already
@@ -432,6 +515,10 @@ func matchPrepared(
 	cutoff *atomic.Pointer[matchCutoff],
 	emit func(Match),
 ) (dropped int) {
+	var (
+		srcHash     [32]byte
+		srcHashDone bool
+	)
 	parser.EachMatch(q, root, src, func(h parser.QueryResult) {
 		// Prefer a "@match" capture as the row's anchor; fall back
 		// to the largest captured node when the user didn't tag
@@ -451,6 +538,10 @@ func matchPrepared(
 				return
 			}
 		}
+		if !srcHashDone {
+			srcHash = blake3.Sum256(src)
+			srcHashDone = true
+		}
 		capCount := len(h.Captures)
 		if _, ok := h.Captures["match"]; ok {
 			capCount--
@@ -466,14 +557,15 @@ func matchPrepared(
 			}
 		}
 		m := Match{
-			File:     t.GraphPath,
-			Line:     line,
-			EndLine:  anchor.EndLine + 1,
-			Column:   anchor.StartCol,
-			EndCol:   anchor.EndCol,
-			Language: t.Language,
-			Text:     truncateRune(anchor.Text, maxMatchText),
-			Captures: caps,
+			File:       t.GraphPath,
+			Line:       line,
+			EndLine:    anchor.EndLine + 1,
+			Column:     anchor.StartCol,
+			EndCol:     anchor.EndCol,
+			Language:   t.Language,
+			Text:       truncateRune(anchor.Text, maxMatchText),
+			Captures:   caps,
+			SourceHash: srcHash,
 		}
 		if detector != nil {
 			m.Detector = detector.Name
@@ -520,8 +612,11 @@ func readBoundedFile(path string, maxBytes int64) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	if st.IsDir() {
-		return nil, fmt.Errorf("path is a directory")
+	if !st.Mode().IsRegular() {
+		if st.IsDir() {
+			return nil, fmt.Errorf("path is a directory")
+		}
+		return nil, fmt.Errorf("path is not a regular file (%s)", st.Mode().Type())
 	}
 	if st.Size() > maxBytes {
 		return nil, fmt.Errorf("file too large (%d bytes; cap %d)", st.Size(), maxBytes)
@@ -601,10 +696,14 @@ func RunOnSource(ctx context.Context, opts Options, filePath, language string, s
 	}
 	defer plan.close()
 
-	matches, runErr := plan.runBytes(ctx, target, opts, src)
+	matches, hadErr, runErr := plan.runBytes(ctx, target, opts, src)
 	out := Result{FilesWalked: 1}
 	if runErr != nil {
 		out.Errors = []string{fmt.Sprintf("%s: %v", filePath, runErr)}
+		out.ErrorPaths = []string{filePath}
+	}
+	if hadErr {
+		out.ParseErrors = []string{filePath}
 	}
 	out.Matches = applyMatchFilter(matches, opts.Filter)
 	out.Total = len(out.Matches)
@@ -613,6 +712,20 @@ func RunOnSource(ctx context.Context, opts Options, filePath, language string, s
 		out.Truncated = true
 	}
 	return out, nil
+}
+
+func sortDedupStrings(in []string) []string {
+	if len(in) == 0 {
+		return nil
+	}
+	sort.Strings(in)
+	out := in[:1]
+	for _, s := range in[1:] {
+		if s != out[len(out)-1] {
+			out = append(out, s)
+		}
+	}
+	return out
 }
 
 // IsTestPath returns true when the file path looks like a test under

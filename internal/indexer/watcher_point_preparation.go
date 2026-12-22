@@ -53,7 +53,10 @@ func capturePointPreparationPolicy(idx *Indexer, path string) (pointPreparationP
 	}
 	if idx.transforms != nil {
 		for _, transform := range idx.transforms.prePass {
-			if _, ok := transform.(csharpPreprocBlankTransform); !ok {
+			switch transform.(type) {
+			case csharpPreprocBlankTransform, cppIgnoreMacrosTransform:
+				// Neither matches a .go file.
+			default:
 				return pointPreparationPolicy{}, nil, false
 			}
 		}
@@ -122,7 +125,7 @@ func (p *watcherPointPreparation) prepare(ctx context.Context) {
 		return
 	}
 	p.ctx, p.idx, p.before, p.policy, p.extractor = ctx, idx, before, policy, extractor
-	probe, ok, _ := idx.prepareFileDeltaWithPointAdmissionObserved(p.path, false, nil, p)
+	probe, ok, _ := idx.prepareFileDeltaWithPointAdmissionObserved(p.path, false, nil, p, nil)
 	if !ok {
 		return
 	} // original protected executor owns every failure/fallback write

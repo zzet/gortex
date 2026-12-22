@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"log"
+	"time"
 )
 
 // passiveCheckpointer owns the background loop's lazily opened private pool.
@@ -26,9 +27,17 @@ func (p *passiveCheckpointer) run(forced bool) (complete, retry bool) {
 		return false, true
 	}
 	defer p.store.finishBackgroundCheckpointAttempt(attempt)
+	if forced {
+		// The forced PASSIVE runs inside a busy lane (the starvation bound,
+		// checkpoint_cycle_yield.go): its pass never pauses for the edit and
+		// is paced by the editing copy budget instead. It takes no writer.
+		attempt.copy.pressure = true
+		attempt.copy.pausable.Store(true)
+	}
 	p.store.walPassive.update(func(st *WALPassiveStats) { st.Attempts++ })
 	ctx := attempt.ctx
 	var out passiveCheckpointResult
+	var started time.Time
 	if ctx.Err() != nil {
 		out.stopped, out.retry = true, true
 	} else {
@@ -45,7 +54,10 @@ func (p *passiveCheckpointer) run(forced bool) (complete, retry bool) {
 			}
 		}
 		if p.db != nil {
-			out = p.store.passiveCheckpointResultContext(ctx, p.db)
+			started = time.Now()
+			out = p.store.passiveCheckpointResultVia(ctx, func() (walCheckpointResult, error) {
+				return p.store.pacedPassive(ctx, p.db, attempt)
+			})
 		}
 	}
 	// Settle exactly once after the same final coordination-cause check as
@@ -55,6 +67,12 @@ func (p *passiveCheckpointer) run(forced bool) (complete, retry bool) {
 		return false, true
 	}
 	p.store.walPassive.observed(out)
+	if !out.stopped && ctx.Err() == nil && out.zeroProgress() && out.result.Busy == 0 && errors.Is(out.err, errSQLiteCheckpointIncomplete) {
+		if reader, ok := p.store.readGate.oldestReaderAtCheckpointStart(started, time.Now()); ok {
+			log.Printf("store_sqlite: wal checkpoint mode=PASSIVE outcome=zero_progress oldest_gated_reader_age=%s admitted_epoch=%d statement=%q",
+				reader.Age.Round(time.Millisecond), reader.Epoch, reader.Label)
+		}
+	}
 	return out.complete, out.retry
 }
 
@@ -66,12 +84,22 @@ type passiveCheckpointResult struct {
 	framesKnown              bool
 }
 
+func (out passiveCheckpointResult) zeroProgress() bool {
+	return out.framesKnown && out.result.WALFrames > 0 && out.frames == 0
+}
+
 func (s *Store) passiveCheckpointResultContext(ctx context.Context, db *sql.DB) passiveCheckpointResult {
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	return s.passiveCheckpointResultVia(ctx, func() (walCheckpointResult, error) { return checkpointWALOnceOn(ctx, db, "PASSIVE") })
+}
+
+// passiveCheckpointResultVia measures and classifies one PASSIVE statement
+// run by checkpoint (plain, or paced by pacedPassive).
+func (s *Store) passiveCheckpointResultVia(ctx context.Context, checkpoint func() (walCheckpointResult, error)) passiveCheckpointResult {
 	before, mark := passiveBackfillMark(s.dbPath)
-	result, err := checkpointWALOnceOn(ctx, db, "PASSIVE")
+	result, err := checkpoint()
 	after := readWALWriteMark(s.dbPath)
 	out := passiveCheckpointResult{result: result, err: err}
 	// SQLite returns a cumulative backfilled prefix, not this call's work.

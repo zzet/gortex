@@ -1,6 +1,7 @@
 package lsp
 
 import (
+	"context"
 	"strconv"
 	"testing"
 
@@ -133,7 +134,16 @@ func TestLSPMutationBatchCollapsesWrites(t *testing.T) {
 	mutations.stageAdd(view, semantic.NewSemanticEdge("c", "a", graph.EdgeCalls, "c.go", 5, "lsp-test"))
 	counting := &lspBatchCountingStore{Store: base}
 
-	mutations.apply(counting, nil)
+	// A pass whose repository was withdrawn for removal writes nothing.
+	fence := semantic.NewApplyFence()
+	fence.Withdraw()
+	mutations.apply(fence.Context(), counting, nil)
+	if counting.reindexBatchCalls != 0 || counting.addBatchCalls != 0 || counting.persistEdgeBatchCalls != 0 {
+		t.Fatalf("withdrawn pass wrote: reindex=%d add=%d persist=%d",
+			counting.reindexBatchCalls, counting.addBatchCalls, counting.persistEdgeBatchCalls)
+	}
+
+	mutations.apply(context.Background(), counting, nil)
 
 	if counting.reindexBatchCalls != 1 || counting.addBatchCalls != 1 || counting.persistEdgeBatchCalls != 1 {
 		t.Fatalf("writes must be set-oriented: reindex=%d add=%d persist=%d",

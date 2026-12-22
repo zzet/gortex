@@ -1,3 +1,5 @@
+//go:build !gortex_mcp_sharded || gortex_mcp_shard1
+
 package mcp
 
 import (
@@ -88,7 +90,7 @@ func TestLiveInstructionFactsActiveProjectIsInert(t *testing.T) {
 		multiIndexer:  indexer.NewMultiIndexer(graph.New(), testRegistry(), search.NewNull(), cm, zap.NewNop()),
 		activeProject: hostileName + strings.Repeat("x", 500),
 	}
-	got := s.liveInstructionFacts("")
+	got := s.liveInstructionFacts(cwdScope{})
 	assertInertLine(t, "live facts", got)
 	if strings.Count(got, "\n") != 1 {
 		t.Errorf("active project must stay on its own single line: %q", got)

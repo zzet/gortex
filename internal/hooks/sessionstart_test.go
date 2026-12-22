@@ -47,7 +47,7 @@ func TestRulePreambleRoutesByOutcomeAndPreservesExactIdentifiers(t *testing.T) {
 		"clearly framed problem section may be restored exactly at execution",
 		"only for a clearly lossy model task",
 		"evidence can reflect details beyond a concise tool argument",
-		"only when work will actually continue beyond localization into diagnosis, relationship analysis, or implementation",
+		"and `operation:\"task\"` even when the location is unknown",
 		"For `needs_recovery`, make one accepted, bounded Gortex MCP `search` or `read` call",
 		"preserves the recovery allowance",
 		"the rejected request does not count as the accepted recovery",
@@ -659,6 +659,33 @@ func TestSessionStartSharedDegradedGuidanceAcrossStates(t *testing.T) {
 						t.Fatalf("ready briefing lost canonical sentence %q", sentence)
 					}
 				}
+			}
+		})
+	}
+}
+
+// A probe that reports a warmup which ended incomplete must not tell the
+// agent that semantic enrichment is still running, nor that references are
+// complete: it carries the daemon's reason, or says references may be
+// incomplete when an older daemon sent none. A partial enrichment pass on an
+// enriched daemon rides along as detail.
+func TestSessionStartWarmupIncompleteWording(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		probe daemon.ProbeResponse
+		want  string
+	}{
+		{name: "reason", probe: daemon.ProbeResponse{Ready: true, WarmupIncomplete: true, WarmupIncompleteReason: "resolution failed; retrying the catch-up"}, want: "warmup incomplete: resolution failed; retrying the catch-up"},
+		{name: "older_daemon", probe: daemon.ProbeResponse{Ready: true, WarmupIncomplete: true}, want: "references may be incomplete"},
+		{name: "enrichment_partial", probe: daemon.ProbeResponse{Ready: true, Enriched: true, EnrichmentPartial: "enrichment hit its time budget"}, want: "; enrichment hit its time budget."},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			message := renderDaemonReadiness(sessionStartStatusFromProbe(tc.probe))
+			if !strings.Contains(message, tc.want) {
+				t.Fatalf("readiness line %q does not contain %q", message, tc.want)
+			}
+			if strings.Contains(message, "still running") || strings.Contains(message, "references queryable") {
+				t.Fatalf("readiness line %q claims enrichment is running or references are complete", message)
 			}
 		})
 	}

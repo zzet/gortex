@@ -50,8 +50,6 @@ func fromTSPoint(p ts.Point) Point {
 // (single C struct field).
 type Node struct {
 	inner ts.Node
-	// set true when constructed; distinguishes the zero value from a real node.
-	valid bool
 	// langKey is the stable C-pointer identity of this node's language,
 	// propagated from the root through every navigation step so Type()
 	// can resolve the node kind from a per-language table with no CGO
@@ -237,11 +235,10 @@ func putArena(a *nodeArena) {
 // needs neither CGO nor allocation.
 func (n *Node) WrapVal(c ts.Node) *Node {
 	if n.arena == nil {
-		return &Node{inner: c, valid: true, langKey: n.langKey}
+		return &Node{inner: c, langKey: n.langKey}
 	}
 	nn := n.arena.alloc()
 	nn.inner = c
-	nn.valid = true
 	nn.langKey = n.langKey
 	nn.arena = n.arena
 	return nn
@@ -271,20 +268,20 @@ func (n *Node) WithScratch(fn func()) {
 	fn()
 }
 
-// SetInner overwrites the receiver's wrapped ts.Node and marks it
-// valid. Lets callers reuse a *Node out of a pool / backing slice
+// SetInner overwrites the receiver's wrapped ts.Node. Lets callers
+// reuse a *Node out of a pool / backing slice
 // instead of allocating a new one per query match — see EachMatch in
 // internal/parser/treesitter.go. The receiver must already exist
 // (caller-owned), so SetInner cannot be used on a nil pointer.
 func (n *Node) SetInner(inner ts.Node) {
 	n.inner = inner
-	n.valid = true
 }
 
-// Inner returns a pointer to the underlying ts.Node. Internal use by
-// the parser package's query runners.
+// Inner returns the underlying ts.Node, or nil for a zero or cleared
+// wrapper. Tree-sitter uses a zero ID for a null node; Id reads that
+// field directly without a CGO call.
 func (n *Node) Inner() *ts.Node {
-	if n == nil || !n.valid {
+	if n == nil || n.inner.Id() == 0 {
 		return nil
 	}
 	return &n.inner
@@ -395,7 +392,7 @@ func (n *Node) NamedChild(i int) *Node {
 // yielded in their natural child order.
 func (n *Node) NamedChildren() iter.Seq[*Node] {
 	return func(yield func(*Node) bool) {
-		if n == nil || !n.valid {
+		if n.Inner() == nil {
 			return
 		}
 		cursor := n.inner.Walk()
@@ -543,7 +540,6 @@ func (t *Tree) RootNode() *Node {
 	a := t.arena
 	nn := a.alloc()
 	nn.inner = *root
-	nn.valid = true
 	nn.langKey = unsafe.Pointer(root.Language().Inner)
 	nn.arena = a
 	return nn

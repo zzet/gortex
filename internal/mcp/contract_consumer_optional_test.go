@@ -1,8 +1,11 @@
+//go:build !gortex_mcp_sharded || gortex_mcp_shard2
+
 package mcp
 
 import (
 	"context"
 	"errors"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -16,16 +19,6 @@ import (
 	"github.com/zzet/gortex/internal/review"
 	"github.com/zzet/gortex/internal/viewmetrics"
 )
-
-func prepareOptionalForTest(t *testing.T, ctx context.Context, f *contractConsumerFixture, exact bool) context.Context {
-	t.Helper()
-	req := mcplib.CallToolRequest{}
-	req.Params.Name = "explain_change_impact"
-	req.Params.Arguments = map[string]any{}
-	prepared, refusal := f.srv.prepareContractConsumer(ctx, req, requestFreshness{requireExact: exact}, capabilityRequest{})
-	require.Nil(t, refusal)
-	return prepared
-}
 
 func TestOptionalContractPreparationIsLazyEvenForExactCoreOnlyAnswer(t *testing.T) {
 	for _, exact := range []bool{false, true} {
@@ -68,6 +61,45 @@ func TestOptionalContractFirstCurrentReadBindsOnceWithoutScheduling(t *testing.T
 	require.Equal(t, int64(1), fake.captures.Load())
 	require.Zero(t, fake.schedules.Load())
 	require.Zero(t, fake.waits.Load())
+}
+
+// TestOptionalContractReadIsNotFreshWhileAnEditIsPending: with the default
+// local ACK an edit returns before the watcher patch moves the contract
+// inputs, so the analysis is current for the inputs it can see. A read in that
+// gap must not report fresh: an MCP edit receipt pending for a repository in
+// scope makes it building, reason source_edit_pending. A completed receipt, a
+// pending one in another repository, or one on another checkout does not.
+func TestOptionalContractReadIsNotFreshWhileAnEditIsPending(t *testing.T) {
+	read := func(t *testing.T, f *contractConsumerFixture) *contractConsumerStatus {
+		t.Helper()
+		ctx := prepareOptionalForTest(t, t.Context(), f, false)
+		binding := contractAnalysisFromContext(ctx)
+		t.Cleanup(binding.close)
+		require.NotNil(t, f.srv.optionalContractRegistryForContext(ctx))
+		return contractConsumerStatusFromContext(ctx)
+	}
+	f := newContractConsumerFixture(t)
+	f.publish(t, nil, "", "/current")
+	installForbiddenContractRuntime(t, f.srv)
+
+	edit := &mutationReceipt{id: "mutation-pending-edit", repo: "repo", path: filepath.Join(f.root, "repo", "handler.go"), done: make(chan struct{})}
+	f.srv.mutationReceipts.Store(edit.id, edit)
+	other := &mutationReceipt{id: "mutation-other-repo", repo: "elsewhere", done: make(chan struct{})}
+	f.srv.mutationReceipts.Store(other.id, other)
+	checkout := &mutationReceipt{id: "mutation-checkout", repo: "repo", checkoutScoped: true, checkoutID: "wt", done: make(chan struct{})}
+	f.srv.mutationReceipts.Store(checkout.id, checkout)
+
+	status := read(t, f)
+	require.False(t, status.fresh, "an edit pending in scope makes the read not fresh")
+	require.Equal(t, graphview.StateBuilding, status.state)
+	require.Equal(t, "source_edit_pending", status.reason)
+
+	edit.mu.Lock()
+	edit.completed = true
+	edit.mu.Unlock()
+	status = read(t, f)
+	require.True(t, status.fresh, "a completed edit, another repository's or another checkout's pending edit leave it fresh")
+	require.Equal(t, graphview.StateComplete, status.state)
 }
 
 func TestOptionalContractStaleAndMissingReadScheduleOnceNeverWait(t *testing.T) {
@@ -327,6 +359,12 @@ func TestOptionalContractMiddlewareRefusesCheckedRegistryFailureWithValidCustody
 					return proof, func() { released++ }, nil
 				}
 				f.srv.SetContractAnalysisRuntime(fake.runtime())
+				if policy == "default_served" {
+					// The predecessor open loads the registry, so the checked failure is found there.
+					f.srv.contractRegistries.load = func(context.Context, graph.Reader, contracts.RegistryLoadOptions) (*contracts.Registry, error) {
+						return nil, failure
+					}
+				}
 				args := map[string]any{"format": "json"}
 				if policy == "exact_current" {
 					args["require_exact"] = true
@@ -337,7 +375,9 @@ func TestOptionalContractMiddlewareRefusesCheckedRegistryFailureWithValidCustody
 					binding := contractAnalysisFromContext(ctx)
 					require.NoError(t, binding.ensure(ctx))
 					require.NotEmpty(t, binding.views)
-					require.NoError(t, binding.validate(ctx), "custody, revision and current input stamps are valid before the checked read")
+					if policy != "default_served" { // served: the checked read already ran at the open
+						require.NoError(t, binding.validate(ctx), "custody, revision and current input stamps are valid before the checked read")
+					}
 					selected := binding.views["repo"]
 					selected.RegistryReader = failedContractAnalysisRegistry{Reader: selected.RegistryReader, failure: failure}
 					require.Nil(t, f.srv.optionalContractRegistryForContext(ctx), "the optional helper omits a failed registry")

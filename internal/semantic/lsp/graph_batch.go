@@ -1,6 +1,7 @@
 package lsp
 
 import (
+	"context"
 	"strings"
 
 	"github.com/zzet/gortex/internal/graph"
@@ -488,7 +489,14 @@ func (b *lspMutationBatch) stageReindex(view *lspGraphView, e *graph.Edge, oldTo
 	view.reindexEdge(e, oldTo)
 }
 
-func (b *lspMutationBatch) apply(g graph.Store, nodes []*graph.Node) {
+// apply writes the batch. Callers hold the resolve mutex; a pass whose
+// repository was withdrawn for removal writes nothing (semantic.ApplyFence).
+func (b *lspMutationBatch) apply(ctx context.Context, g graph.Store, nodes []*graph.Node) {
+	release, ok := semantic.BeginApply(ctx)
+	if !ok {
+		return
+	}
+	defer release()
 	if len(b.reindexes) > 0 {
 		g.ReindexEdges(b.reindexes)
 	}

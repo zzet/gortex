@@ -176,34 +176,20 @@ func TestRunCodexPreToolUseWithoutTerminalPreservesBuiltins(t *testing.T) {
 	}
 }
 
-func TestRunCodexPreToolUseBashSoftAdditionalContext(t *testing.T) {
-	oldProbe := grepProbe
-	grepProbe = func(string, string, time.Duration) ([]grepSymbolHit, error) {
-		return nil, errDaemonUnreachable
-	}
-	t.Cleanup(func() { grepProbe = oldProbe })
-
+func TestRunCodexPreToolUseBashSymbolEvidence(t *testing.T) {
+	stubProbe(t, nil, errDaemonUnreachable)
 	data := codexBashPayload("rg Foo")
+	if out := captureStdout(t, func() { runCodex(data, 0) }); out != "" {
+		t.Fatalf("a search without evidence should be silent: %s", out)
+	}
+
+	stubProbe(t, []grepSymbolHit{{Name: "Foo", FilePath: "a.go", Line: 7}}, nil)
 	out := captureStdout(t, func() {
 		withStdin(t, data, func() { RunCodex(0) })
 	})
-	if out == "" {
-		t.Fatal("expected Codex Bash PreToolUse guidance, got empty output")
-	}
-	dec := decodeHookOutput(t, out)
-	if dec.HookSpecificOutput == nil {
-		t.Fatalf("missing hookSpecificOutput: %s", out)
-	}
-	hso := dec.HookSpecificOutput
-	if hso.HookEventName != "PreToolUse" {
-		t.Fatalf("hookEventName=%q want PreToolUse", hso.HookEventName)
-	}
-	if !strings.Contains(hso.AdditionalContext, "Do not Grep indexed source") ||
-		!strings.Contains(hso.AdditionalContext, `search(operation:"symbols"`) {
-		t.Fatalf("additionalContext missing graph guidance: %q", hso.AdditionalContext)
-	}
-	if hso.PermissionDecision != "" || hso.PermissionDecisionReason != "" {
-		t.Fatalf("Codex soft nudge must not deny: %#v", hso)
+	hso := decodeHookOutput(t, out).HookSpecificOutput
+	if hso == nil || hso.PermissionDecision != "" || !strings.Contains(hso.AdditionalContext, "Foo — a.go:7") {
+		t.Fatalf("expected non-blocking symbol evidence, got %s", out)
 	}
 }
 
@@ -955,6 +941,63 @@ func TestRunCodexPostToolUseRecordsEveryDispatchedRun(t *testing.T) {
 		}
 		if rec.DaemonReachable != nil {
 			t.Fatalf("record=%+v: a run that did no daemon I/O must leave reachability unknown", rec)
+		}
+	}
+}
+
+func TestCodexBashPostUsesConfiguredRoots(t *testing.T) {
+	f := newLinkedCheckoutFixture(t)
+	stubTrackedRepos(t, f.primary)
+	for _, tc := range []struct{ name, command, response string }{
+		{"grep", "rg Target .", "a.go:2:func Target() {}"},
+		{"glob", "find . -name '*.go'", "a.go\n"},
+		{"read", "cat a.go", "package fixture"},
+		{"range", "sed -n '1,20p' a.go", "package fixture"},
+	} {
+		for _, mode := range []string{"enrich", "suppress"} {
+			for _, cwd := range []string{f.primary, f.target} {
+				t.Run(tc.name+"/"+mode+"/"+filepath.Base(cwd), func(t *testing.T) {
+					var want hookFileQuery
+					if cwd == f.primary {
+						want = hookFileQuery{root: cwd, path: "a.go"}
+					}
+					calls := 0
+					prev := fileSummaryFn
+					t.Cleanup(func() { fileSummaryFn = prev })
+					fileSummaryFn = func(_, _ string, query *hookFileQuery) (*hookFileSummary, bool) {
+						calls++
+						if query == nil || *query != want {
+							t.Fatalf("query = %+v, want %+v", query, want)
+						}
+						if query.root == "" {
+							return nil, false
+						}
+						return &hookFileSummary{Symbols: []summaryNode{{Name: "Target", Kind: "function", StartLine: 2, EndLine: 2}}}, true
+					}
+					data, err := json.Marshal(postHookInput{HookEventName: "PostToolUse", ToolName: "Bash",
+						CWD: cwd, ToolInput: map[string]any{"command": tc.command}, ToolResponse: tc.response})
+					if err != nil {
+						t.Fatal(err)
+					}
+					out := captureStdout(t, func() { runCodex(data, 0, ParseCodexMode(mode)) })
+					if calls != 1 || (out == "") != (cwd == f.target) {
+						t.Fatalf("summary calls = %d, output = %q", calls, out)
+					}
+					if out != "" {
+						var got HookOutput
+						if err := json.Unmarshal([]byte(out), &got); err != nil || got.HookSpecificOutput == nil || got.HookSpecificOutput.AdditionalContext == "" {
+							t.Fatalf("missing context: %s", out)
+						}
+						if mode == "suppress" {
+							if got.Decision != "block" || got.Reason != got.HookSpecificOutput.AdditionalContext {
+								t.Fatalf("missing replacement: %s", out)
+							}
+						} else if got.Decision != "" || got.Reason != "" {
+							t.Fatalf("unexpected replacement: %s", out)
+						}
+					}
+				})
+			}
 		}
 	}
 }

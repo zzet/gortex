@@ -201,9 +201,9 @@ func (s *Store) GenerationCorrectionEpoch(g int64) uint64 {
 	return 0
 }
 
-func (s *Store) bumpGenerationCorrectionEpoch(g int64) {
+func (s *Store) bumpGenerationCorrectionEpoch(g int64) uint64 {
 	v, _ := s.derivedCorrectionEpochs.LoadOrStore(g, &atomic.Uint64{})
-	v.(*atomic.Uint64).Add(1)
+	return v.(*atomic.Uint64).Add(1)
 }
 
 // DerivedCorrectionRequest names what one correction may write.
@@ -523,40 +523,54 @@ func (c *DerivedCorrection) Finish(ctx context.Context) (DerivedCorrectionStats,
 		ctx = context.Background()
 	}
 	s := c.s
-	wctx, cancel := context.WithTimeout(ctx, derivedCorrectionWriterWait)
-	err := s.writeMu.LockContext(wctx)
-	cancel()
-	if err != nil {
-		return c.stats, fmt.Errorf("%w: %s: writer gate: %w", ErrMaintenanceBusy, maintenanceDerivedCorrection, err)
-	}
-	defer s.writeMu.Unlock()
-	tx, releaseFinish, err := s.beginMaintenanceWriteLocked(ctx)
-	if err != nil {
-		return c.stats, err
-	}
-	defer releaseFinish()
-	defer tx.Rollback() //nolint:errcheck // rollback after Commit is a no-op
-	if err := c.checkTx(ctx, tx); err != nil {
-		return c.stats, err
-	}
-	if _, err := tx.ExecContext(ctx, `INSERT OR REPLACE INTO generation_derivation_stamps
+	var newEpoch uint64
+	if err := func() error {
+		wctx, cancel := context.WithTimeout(ctx, derivedCorrectionWriterWait)
+		err := s.writeMu.LockContext(wctx)
+		cancel()
+		if err != nil {
+			return fmt.Errorf("%w: %s: writer gate: %w", ErrMaintenanceBusy, maintenanceDerivedCorrection, err)
+		}
+		defer s.writeMu.Unlock()
+		tx, releaseFinish, err := s.beginMaintenanceWriteLocked(ctx)
+		if err != nil {
+			return err
+		}
+		defer releaseFinish()
+		defer tx.Rollback() //nolint:errcheck // rollback after Commit is a no-op
+		if err := c.checkTx(ctx, tx); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT OR REPLACE INTO generation_derivation_stamps
   (view_gen, pass, derivation_version, stamped_at) VALUES (?, ?, ?, ?)`,
-		c.req.GenerationID, c.req.Pass, c.req.ToVersion, time.Now().UnixNano()); err != nil {
+			c.req.GenerationID, c.req.Pass, c.req.ToVersion, time.Now().UnixNano()); err != nil {
+			return err
+		}
+		if err := tx.Commit(); err != nil {
+			return err
+		}
+		c.finished = true
+		if c.stats.ChangedChunks > 0 {
+			// Caches of the generation's rows stay valid when no row changed.
+			newEpoch = s.bumpGenerationCorrectionEpoch(c.req.GenerationID)
+		}
+		c.stats.Elapsed = time.Since(c.started)
+		log.Printf("store_sqlite: derived rows corrected generation=%d pass=%s version=%d->%d chunks=%d sources=%d edges_deleted=%d edges_inserted=%d nodes_updated=%d max_chunk_hold=%s elapsed=%s",
+			c.req.GenerationID, c.req.Pass, c.req.FromVersion, c.req.ToVersion, c.stats.Chunks, c.stats.Sources,
+			c.stats.EdgesDeleted, c.stats.EdgesInserted, c.stats.NodesUpdated,
+			c.stats.MaxChunkHold.Round(time.Millisecond), c.stats.Elapsed.Round(time.Millisecond))
+		return nil
+	}(); err != nil {
 		return c.stats, err
 	}
-	if err := tx.Commit(); err != nil {
-		return c.stats, err
+	if newEpoch > 0 {
+		emitGenerationInvalidation(GenerationInvalidation{
+			StoreCore:    s.CoreIdentity(),
+			GenerationID: c.req.GenerationID,
+			NewEpoch:     newEpoch,
+			Kind:         GenerationInvalidationEpochAdvanced,
+		})
 	}
-	c.finished = true
-	if c.stats.ChangedChunks > 0 {
-		// Caches of the generation's rows stay valid when no row changed.
-		s.bumpGenerationCorrectionEpoch(c.req.GenerationID)
-	}
-	c.stats.Elapsed = time.Since(c.started)
-	log.Printf("store_sqlite: derived rows corrected generation=%d pass=%s version=%d->%d chunks=%d sources=%d edges_deleted=%d edges_inserted=%d nodes_updated=%d max_chunk_hold=%s elapsed=%s",
-		c.req.GenerationID, c.req.Pass, c.req.FromVersion, c.req.ToVersion, c.stats.Chunks, c.stats.Sources,
-		c.stats.EdgesDeleted, c.stats.EdgesInserted, c.stats.NodesUpdated,
-		c.stats.MaxChunkHold.Round(time.Millisecond), c.stats.Elapsed.Round(time.Millisecond))
 	return c.stats, nil
 }
 

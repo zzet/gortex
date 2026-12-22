@@ -145,11 +145,17 @@ type Router struct {
 	closeWorkers sync.WaitGroup
 	reapers      sync.WaitGroup
 	closeOnce    sync.Once
+	closeStarted chan struct{} // lazily allocated by retirement waiters under mu
 	closeDone    chan struct{}
 	closeErr     error
 	closeErrors  map[*Provider]error
 	providers    map[providerKey]*routedProvider // (spec.Name, workspace) → cached provider
-	enabled      map[string]*ServerSpec          // spec.Name → spec marked enabled by config (no spawn until For/ForSpec)
+	// searchPaths keeps the script-import directories an enrichment pass
+	// derived per (spec, workspace) (ServerSpec.ScriptSearchPathOptions), so
+	// a provider started later for the same key, after an idle reap or LRU
+	// eviction, initializes with them instead of waiting for the next pass.
+	searchPaths map[providerKey][]string
+	enabled     map[string]*ServerSpec // spec.Name → spec marked enabled by config (no spawn until For/ForSpec)
 
 	// limits — zero means "no limit / no reaping". maxAlive is guarded by
 	// r.mu; SetMaxAlive mutates it at runtime (batch enrichment raises the
@@ -558,20 +564,52 @@ func (r *Router) For(relPath string) (*Provider, error) {
 // priority order and takes the first one its own availability cache
 // reports live — so a preferred server that is missing from PATH or
 // was downgraded by markSpawnFailed falls back to the next candidate
-// (tsgo → typescript-language-server) instead of erroring.
+// (tsgo → typescript-language-server) instead of erroring. A server
+// the build trust gate would refuse in workspace is passed over the
+// same way (see PreferredSpec). When none is available it routes to
+// the priority winner so the caller gets the same "not available on
+// PATH" error shape as before.
 func (r *Router) ForWorkspace(relPath, workspace string) (*Provider, error) {
 	specs := SpecsForExtension(filepath.Ext(relPath))
 	if len(specs) == 0 {
 		return nil, fmt.Errorf("no LSP server registered for %s", filepath.Ext(relPath))
 	}
-	for _, spec := range specs {
-		if r.specAvailable(spec) {
-			return r.ForSpecWorkspace(spec, workspace)
-		}
+	if workspace == "" {
+		workspace = r.defaultWorkspace
 	}
-	// None available: route to the priority winner so the caller gets
-	// the same "not available on PATH" error shape as before.
-	return r.ForSpecWorkspace(specs[0], workspace)
+	return r.ForSpecWorkspace(PreferredSpec(specs, absWorkspace(workspace), r.specAvailable), workspace)
+}
+
+// SpecForExtensionWorkspace returns the spec that serves files with the
+// extension under workspace: the first registered spec covering it whose
+// command is on PATH and that the build trust gate lets start in
+// workspace (see PreferredSpec). A spec left unregistered by
+// GORTEX_LSP_DISABLE or `enabled: false` counts as missing. Pure read,
+// no spawn. Returns nil when no spec covers the extension.
+func (r *Router) SpecForExtensionWorkspace(ext, workspace string) *ServerSpec {
+	if workspace == "" {
+		workspace = r.defaultWorkspace
+	}
+	return PreferredSpec(SpecsForExtension(ext), absWorkspace(workspace), func(spec *ServerSpec) bool {
+		return r.SpecAvailable(spec.Name)
+	})
+}
+
+// SpecBuildTrustOff reports whether the named registered spec runs the
+// project's build and the user has not turned it on for workspace, so
+// the router would refuse to start it there. Pure read, no spawn. Batch
+// enrichment uses it to give a language to the next server instead.
+func (r *Router) SpecBuildTrustOff(name, workspace string) bool {
+	r.mu.Lock()
+	spec, ok := r.enabled[name]
+	r.mu.Unlock()
+	if !ok {
+		return false
+	}
+	if workspace == "" {
+		workspace = r.defaultWorkspace
+	}
+	return BuildTrustOff(spec, absWorkspace(workspace))
 }
 
 // ForSpec returns the provider for a named spec under the router's
@@ -582,9 +620,23 @@ func (r *Router) ForSpec(spec *ServerSpec) (*Provider, error) {
 
 // ForSpecWorkspace returns the provider for a named spec under the
 // given workspace root, spawning it on first call. The (spec,
-// workspace) tuple uniquely identifies the cached Provider.
+// workspace) tuple uniquely identifies the cached Provider. The result
+// is not pinned, so eviction may close it at any time; a caller that
+// drives the server through a request uses AcquireSpecWorkspace.
 func (r *Router) ForSpecWorkspace(spec *ServerSpec, workspace string) (*Provider, error) {
 	return r.forSpecWorkspace(spec, workspace, false)
+}
+
+// AcquireSpecWorkspace is ForSpecWorkspace pinned for one request: the LRU
+// evictor, idle reaper and checkout eviction all skip the provider until
+// release is called, so a request never has its server closed under it. The
+// release is idempotent. An error pins nothing and returns no release.
+func (r *Router) AcquireSpecWorkspace(spec *ServerSpec, workspace string) (*Provider, func(), error) {
+	p, err := r.forSpecWorkspace(spec, workspace, true)
+	if err != nil {
+		return nil, nil, err
+	}
+	return p, sync.OnceFunc(func() { r.ReleaseSpecWorkspace(spec.Name, workspace) }), nil
 }
 
 // providerStart is a provider start in progress for one providerKey. done
@@ -676,6 +728,21 @@ func (r *Router) forSpecWorkspace(spec *ServerSpec, workspace string, pin bool) 
 			validated = true
 			continue
 		}
+		if retired := r.idleCloseDoneLocked(key); retired != nil {
+			if r.closeStarted == nil {
+				r.closeStarted = make(chan struct{})
+			}
+			closing := r.closeStarted
+			r.mu.Unlock()
+			select {
+			case <-retired:
+				// The root may have changed while the old child closed.
+				validated = false
+				continue
+			case <-closing:
+				return nil, errRouterClosed
+			}
+		}
 		if pending, ok := r.inflight[key]; ok {
 			// Another caller is starting this server. Wait for its outcome
 			// and look again: its provider is normally published by then.
@@ -710,11 +777,25 @@ func (r *Router) forSpecWorkspace(spec *ServerSpec, workspace string, pin bool) 
 	// Spawn outside the lock — initialize() blocks on stdio I/O.
 	constructStarted := time.Now()
 	p := NewProviderFromSpec(spec, r.logger)
+	p.setBoundRoot(workspace)
 	p.workspaceFolders = r.additionalWorkspaceFolders
 	p.excludeGlobs = r.enrichExcludeGlobs
 	p.sweepMode = r.enrichSweepMode
 	p.opensDocs = resolveOpensDocs(r.enrichOpenDocs, spec)
 	p.maxParallel = resolveMaxParallel(r.enrichMaxParallel, spec.MaxParallel)
+	if spec.ScriptSearchPathOptions != nil {
+		r.mu.Lock()
+		p.searchPaths = r.searchPaths[key]
+		r.mu.Unlock()
+		p.rememberSearchPaths = func(dirs []string) {
+			r.mu.Lock()
+			defer r.mu.Unlock()
+			if r.searchPaths == nil {
+				r.searchPaths = make(map[providerKey][]string)
+			}
+			r.searchPaths[key] = dirs
+		}
+	}
 	// ruby-lsp (and any spec opting in) runs a `bundle install` for a composed
 	// bundle on spawn unless BUNDLE_GEMFILE is set; point it at the workspace's
 	// own Gemfile when present so enrichment skips that install.
@@ -748,7 +829,10 @@ func (r *Router) forSpecWorkspace(spec *ServerSpec, workspace string, pin bool) 
 		// `rust-analyzer` shim whose toolchain lacks the component) would
 		// otherwise be re-attempted on every repo. Mark it unavailable so the
 		// router stops retrying it for this session.
-		if !errors.Is(err, errProviderClosed) {
+		// A build gate refusal is about this workspace and the user's current
+		// trust settings, not the binary: leave the server available so
+		// another workspace, or this one after the user opts in, can start it.
+		if !errors.Is(err, errProviderClosed) && !errors.Is(err, ErrUntrustedBuild) && !errors.Is(err, ErrLocalBuildServerRefused) {
 			r.markSpawnFailed(spec.Name, err)
 		}
 		return nil, errors.Join(fmt.Errorf("spawn %s: %w", spec.Name, err), p.Close())
@@ -994,10 +1078,14 @@ func (r *Router) Reap() []string {
 	for _, v := range victims {
 		v.provider.BeginClose()
 	}
+	// Join each detached owner independently so its key can be reused as
+	// soon as that provider closes, even if another child is still draining.
+	var closing sync.WaitGroup
 	for _, v := range victims {
 		names = append(names, formatProviderKey(v.spec, v.workspace))
-		r.finishClose(v)
+		closing.Go(func() { r.finishClose(v) })
 	}
+	closing.Wait()
 	if len(names) > 0 {
 		r.logger.Info("LSP router reaped idle providers", zap.Strings("names", names))
 	}

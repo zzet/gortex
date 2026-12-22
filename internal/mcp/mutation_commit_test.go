@@ -1,3 +1,5 @@
+//go:build !gortex_mcp_sharded || gortex_mcp_shard2
+
 package mcp
 
 import (
@@ -17,52 +19,6 @@ import (
 
 	"github.com/zzet/gortex/internal/indexer"
 )
-
-// resultJSON parses a successful tool payload.
-func resultJSON(t *testing.T, res *mcp.CallToolResult) map[string]any {
-	t.Helper()
-	require.NotNil(t, res)
-	require.False(t, res.IsError, "expected success, got: %s", resultText(res))
-	var payload map[string]any
-	require.NoError(t, json.Unmarshal([]byte(resultText(res)), &payload))
-	return payload
-}
-
-// newMutationServer builds the smallest Server the single-file mutating tools
-// need: session bookkeeping, no indexer. Without an indexer the graph half of
-// every receipt reports "stale", which is exactly the separation under test.
-func newMutationServer() *Server {
-	return &Server{session: &sessionState{}}
-}
-
-func writeFileRequest(args map[string]any) mcp.CallToolRequest {
-	req := mcp.CallToolRequest{}
-	req.Params.Name = "write_file"
-	req.Params.Arguments = args
-	return req
-}
-
-func editFileRequest(args map[string]any) mcp.CallToolRequest {
-	req := mcp.CallToolRequest{}
-	req.Params.Name = "edit_file"
-	req.Params.Arguments = args
-	return req
-}
-
-// commitHeldFileMutationForTest supplies the real path lock now required by
-// the primitive. Keep the original request context (including cancellation and
-// checkout refusal evidence) so these existing deeper-boundary tests still
-// exercise their intended guard rather than a lock-admission refusal.
-func (s *Server) commitHeldFileMutationForTest(t *testing.T, ctx context.Context,
-	tool, mutationID, fingerprint, relPath, absPath string, data []byte, perm os.FileMode,
-) (*mutationCommitRecord, error) {
-	t.Helper()
-	held, release, err := acquireMutationPath(context.Background(), absPath)
-	require.NoError(t, err)
-	defer release()
-	ctx = context.WithValue(ctx, mutationPathAdmissionKey{}, held.Value(mutationPathAdmissionKey{}))
-	return s.commitFileMutation(ctx, tool, mutationID, fingerprint, relPath, absPath, data, perm)
-}
 
 // --- Criterion: timeout BEFORE the write applies nothing -------------------
 
@@ -168,8 +124,10 @@ func TestAbandonedCallReportsCommittedDiskWrite(t *testing.T) {
 
 	committed := make(chan struct{})
 	release := make(chan struct{})
-	defer close(release)
+	finished := make(chan struct{})
+	defer func() { close(release); <-finished }()
 	handler := func(ctx context.Context, _ mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		defer close(finished)
 		record, err := s.commitHeldFileMutationForTest(t, ctx, "write_file", "", "fp", "landed.go", target,
 			[]byte("package p\n"), 0o644)
 		require.NoError(t, err)
@@ -180,6 +138,8 @@ func TestAbandonedCallReportsCommittedDiskWrite(t *testing.T) {
 		// IncrementalReindexRepo, which is where the reporter's 59s went.
 		// Holding until the test has its answer keeps the handler running
 		// past the deadline however fast or slow the runner is.
+		finishWait := indexer.BeginPublicationWait(ctx, "commit-race-fixture", "graph_refresh")
+		defer finishWait()
 		<-release
 		return mcp.NewToolResultText("applied"), nil
 	}
@@ -210,6 +170,10 @@ func TestAbandonedCallReportsCommittedDiskWrite(t *testing.T) {
 	record, ok := s.mutationCommits.byReceipt(verdict.Snapshots[0].Receipt)
 	require.True(t, ok)
 	require.Equal(t, mutationDiskCommitted, record.diskStatus())
+	actual, readErr := os.ReadFile(target)
+	require.NoError(t, readErr)
+	require.Equal(t, "package p\n", string(actual))
+	t.Logf("timeout_commit_race: snapshots=%d persisted_writes=1 receipt=%s", len(verdict.Snapshots), verdict.Snapshots[0].Receipt)
 }
 
 // An abandoned handler that refused before its write must be reported as such,

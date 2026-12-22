@@ -1,3 +1,5 @@
+//go:build !gortex_indexer_sharded || gortex_indexer_shard1
+
 package indexer
 
 import (
@@ -387,7 +389,8 @@ func TestDeletionShapedStagesCarryNoInEdges(t *testing.T) {
 	stages := []*incrementalBatchStage{{graphPath: restubDefPath, priorNodes: prior}}
 	view := loadIncrementalPriorView(st, stages)
 
-	carried, _ := restubIncomingRefsFromView(st, stages, view)
+	carried, _, err := restubIncomingRefsFromView(st, stages, view, nil)
+	require.NoError(t, err)
 	require.Empty(t, carried,
 		"a deletion stage must park every in-edge; a carried edge has no re-state path here")
 	assert.Equal(t, 1, st.restubWrites("Foo"),
@@ -417,21 +420,6 @@ func TestDeletionShapedStagesCarryNoInEdges(t *testing.T) {
 // store_sqlite.Open), so a fact that only *graph.Graph can carry reaches no
 // shipped consumer at all. The two accumulators are separate implementations;
 // exercising one proves nothing about the other.
-
-// receiptBackends are the two graph.Store implementations that bear mutation
-// receipts. "sqlite" is the production backend.
-func receiptBackends() []struct {
-	name  string
-	build func(t *testing.T) graph.Store
-} {
-	return []struct {
-		name  string
-		build func(t *testing.T) graph.Store
-	}{
-		{"memory", func(t *testing.T) graph.Store { return graph.New() }},
-		{"sqlite", newSqliteGraph},
-	}
-}
 
 // A batch that truncates must yield a receipt whose fan-out completeness names
 // the pass, the cap, the union it considered and every file it left stale.

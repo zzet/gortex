@@ -18,7 +18,9 @@ import (
 	"go.uber.org/zap"
 
 	"github.com/zzet/gortex/internal/daemon"
+	"github.com/zzet/gortex/internal/graph/store_sqlite"
 	"github.com/zzet/gortex/internal/graphview"
+	"github.com/zzet/gortex/internal/indexer"
 	"github.com/zzet/gortex/internal/viewmetrics"
 )
 
@@ -55,6 +57,7 @@ const maxAbandonedToolCalls = 64
 // running detached. Process-wide: the limit is about total leaked work, and a
 // wedged store affects every session at once.
 var abandonedToolCalls atomic.Int64
+var deadlineRequestSequence atomic.Uint64
 
 // AbandonedToolCalls reports how many tool handlers outran their deadline and
 // are still running. Non-zero means some subsystem is blocking — it is the
@@ -189,6 +192,18 @@ func boundHandler[Req, Res any](
 
 		select {
 		case got := <-done:
+			// A continuation may have finished at the same time its handler
+			// budget expired. The ready result cannot authorize a session
+			// transition after the child deadline, even with a live parent.
+			if kind == "tool" && name == "explore" && localizationContinuationChildExpired(ctx, callCtx) {
+				if err := ctx.Err(); err != nil {
+					var zero Res
+					return zero, err
+				}
+				// The result was already drained. No handler or view pin
+				// needs the detached-work accounting below.
+				return expired(timeout, commitNote, nil)
+			}
 			return got.res, got.err
 		case <-callCtx.Done():
 			// The outer dispatch may return before this inner handler. Carry
@@ -394,37 +409,70 @@ func retainedLeaseNote(retained *requestViewPin) string {
 // no rider to report a fallback on — so the base corpus answers exactly as it
 // did before, which is the availability posture bootstrap resources are read
 // under. The lease is closed on that path too.
-func requestScoped[Req, Res any](s *Server, h func(context.Context, Req) (Res, error)) func(context.Context, Req) (Res, error) {
-	overlaid := overlayPrepared(s, h)
+func requestScoped[Req, Res any](s *Server, stats, orientation bool, h func(context.Context, Req) (Res, error)) func(context.Context, Req) (Res, error) {
 	return func(ctx context.Context, req Req) (Res, error) {
 		// A resource read and a prompt fetch are serving requests too, and
 		// they read the same repositories a tool call does — including on the
 		// base-corpus path below, where no view is resolved at all. Admitted
 		// for the request's lifetime on the same terms as the tool middleware.
-		scope := s.acquireServingRepositoryScope()
+		var scope *graphview.RepositoryReadLease
+		var fences []store_sqlite.BareOwnerTransition
+		var zero Res
+		selector := graphview.Selector{Kind: graphview.SelectorAuto}
+		if stats || orientation {
+			var err error
+			scope, fences, err = s.acquireBareOwnerReadScope(ctx)
+			if err != nil {
+				return zero, err
+			}
+		} else {
+			scope = s.acquireServingRepositoryScope()
+		}
 		ctx = withRequestRepositoryScope(ctx, scope)
 		defer scope.Release()
-		view, err := s.resolveRequestView(ctx,
-			graphview.Selector{Kind: graphview.SelectorAuto}, requestViewPolicy{})
+		if len(fences) != 0 {
+			var aggregate mcp.CallToolRequest
+			aggregate.Params.Name = "graph_stats"
+			excluded, err := s.checkBareOwnerSelection(ctx, selector, aggregate, fences)
+			if err != nil {
+				return zero, err
+			}
+			ctx = withBareOwnerExclusions(ctx, excluded)
+		}
+		view, err := s.resolveRequestView(ctx, selector, requestViewPolicy{})
 		if err != nil {
 			view.close()
-			noteRetainedRequest(ctx, nil, scope)
-			return overlaid(ctx, req)
+			if len(fences) != 0 {
+				return zero, err
+			}
+			view = nil
 		}
-		if view == nil {
-			noteRetainedRequest(ctx, nil, scope)
-			return overlaid(ctx, req)
+		if view != nil {
+			ctx = withRequestView(ctx, view)
+			defer view.close()
 		}
-		ctx = withRequestView(ctx, view)
-		// Same reason as the tool path: an abandoned or cancelled handler
-		// keeps reading through this view and inside these repositories, so
-		// the firewall joins both rather than leaving a silent pin.
+		// Native reads can outlive a cancelled caller. Retain the actual
+		// view and the same admission snapshot through handler teardown.
 		noteRetainedRequest(ctx, view, scope)
-		defer view.close()
+		if len(fences) != 0 {
+			if err := checkBareOwnerAggregate(ctx, fences, stats); err != nil {
+				return zero, err
+			}
+			checked := func(prepared context.Context, req Req) (Res, error) {
+				if err := checkBareOwnerAggregate(prepared, fences, stats); err != nil {
+					return zero, err
+				}
+				return h(prepared, req)
+			}
+			if view.acceptsBufferOverlay() {
+				return overlayPrepared(s, checked)(ctx, req)
+			}
+			return h(ctx, req)
+		}
 		if !view.acceptsBufferOverlay() {
 			return h(ctx, req)
 		}
-		return overlaid(ctx, req)
+		return overlayPrepared(s, h)(ctx, req)
 	}
 }
 
@@ -531,6 +579,9 @@ func (s *Server) boundToolHandler(h mcpserver.ToolHandlerFunc) mcpserver.ToolHan
 			return s.runAcknowledgedEdit(ctx, req, h)
 		}
 		ctx, actual := s.withProjectionAcknowledgement(ctx, req, h)
+		if requestHasLocalizationContinuation(req) {
+			return s.runBoundLocalizationContinuation(ctx, req, actual)
+		}
 		// Reads keep the original handler: no projection owner, observer or
 		// clock. Source-only tools share the actual lifetime independently.
 		return s.runBoundToolHandler(ctx, req, actual)
@@ -566,17 +617,66 @@ func (s *Server) runAcknowledgedEdit(ctx context.Context, req mcp.CallToolReques
 
 func (s *Server) runBoundToolHandler(ctx context.Context, req mcp.CallToolRequest, h mcpserver.ToolHandlerFunc) (*mcp.CallToolResult, error) {
 	name := req.Params.Name
+	ctx = s.withMutationPublicationStamps(ctx, name)
+	ctx, batchID, err := s.prepareBatchDeadline(ctx, &req)
+	if err != nil {
+		return mcp.NewToolResultError(err.Error()), nil
+	}
 	return boundHandler(s, "tool", name, (func(context.Context, mcp.CallToolRequest) (*mcp.CallToolResult, error))(h),
 		func(stuck int64, timeout time.Duration) (*mcp.CallToolResult, error) {
 			return mcp.NewToolResultError(busyMessage("tool calls", stuck, timeout)), nil
 		},
 		func(timeout time.Duration, note *mutationCommitNote, retained *requestViewPin) (*mcp.CallToolResult, error) {
-			return mcp.NewToolResultError(abandonedToolMessage(name, timeout, note.verdict(), retained)), nil
+			wait := indexer.PublicationWaitFrom(ctx)
+			requestID := fmt.Sprintf("%d-%d", os.Getpid(), deadlineRequestSequence.Add(1))
+			diagnostic, _ := json.Marshal(struct {
+				RequestID string `json:"request_id"`
+				indexer.PublicationWaitSnapshot
+			}{requestID, wait})
+			var message string
+			if batchID != "" {
+				message = abandonedBatchMessage(name, batchID, timeout, retained)
+			} else {
+				message = abandonedToolMessage(name, timeout, note.verdict(), retained)
+			}
+			return mcp.NewToolResultError("request_diagnostic=" + string(diagnostic) + "\n" + message), nil
 		},
 		func(r any) (*mcp.CallToolResult, error) {
 			return mcp.NewToolResultError(fmt.Sprintf("tool %q internal error: %v", name, r)), nil
 		},
 	)(ctx, req)
+}
+
+// Allocate a handle before starting the deadline clock. A request-scoped
+// value crosses facade lowering without changing caller-owned arguments.
+func (s *Server) prepareBatchDeadline(ctx context.Context, req *mcp.CallToolRequest) (context.Context, string, error) {
+	if req.Params.Name != "batch_edit" && req.Params.Name != "edit" {
+		return ctx, "", nil
+	}
+	if legacy, _ := s.legacyToolName(req); legacy != "batch_edit" {
+		return ctx, "", nil
+	}
+	args := s.batchRequestArguments(req)
+	dryRun, _ := args["dry_run"].(bool)
+	if dryRun || batchStatusRequest(args) {
+		return ctx, "", nil
+	}
+	if id := batchExecutionID(ctx, args); id != "" {
+		return ctx, id, nil
+	}
+	id, err := normalizeBatchTransactionID("")
+	if err != nil {
+		return ctx, "", err
+	}
+	return context.WithValue(ctx, generatedBatchIDKey{}, id), id, nil
+}
+
+func abandonedBatchMessage(name, id string, timeout time.Duration, retained *requestViewPin) string {
+	ref, _ := json.Marshal(map[string]string{"transaction_id": id})
+	return fmt.Sprintf("tool %q exceeded its %s deadline; the batch outcome is unknown. "+
+		"Do not submit a new edit: query change.receipt with options.transaction_id in the same view. "+
+		"If replaying, use the same transaction_id and identical changes.%s\nbatch_transaction=%s",
+		name, timeout, retainedLeaseNote(retained), ref)
 }
 
 // addResource registers a resource with the same hang firewall tool calls get.
@@ -608,7 +708,7 @@ func (s *Server) addPrompt(prompt mcp.Prompt, handler mcpserver.PromptHandlerFun
 }
 
 func (s *Server) boundResourceHandler(uri string, h mcpserver.ResourceHandlerFunc) mcpserver.ResourceHandlerFunc {
-	bounded := boundHandler(s, "resource", uri, requestScoped(s, (func(context.Context, mcp.ReadResourceRequest) ([]mcp.ResourceContents, error))(h)),
+	bounded := boundHandler(s, "resource", uri, requestScoped(s, uri == "gortex://stats", false, (func(context.Context, mcp.ReadResourceRequest) ([]mcp.ResourceContents, error))(h)),
 		func(stuck int64, timeout time.Duration) ([]mcp.ResourceContents, error) {
 			return nil, errors.New(busyMessage("resource reads", stuck, timeout))
 		},
@@ -639,7 +739,7 @@ func (s *Server) boundResourceHandler(uri string, h mcpserver.ResourceHandlerFun
 }
 
 func (s *Server) boundPromptHandler(name string, h mcpserver.PromptHandlerFunc) mcpserver.PromptHandlerFunc {
-	bounded := boundHandler(s, "prompt", name, requestScoped(s, (func(context.Context, mcp.GetPromptRequest) (*mcp.GetPromptResult, error))(h)),
+	bounded := boundHandler(s, "prompt", name, requestScoped(s, false, name == "orientation", (func(context.Context, mcp.GetPromptRequest) (*mcp.GetPromptResult, error))(h)),
 		func(stuck int64, timeout time.Duration) (*mcp.GetPromptResult, error) {
 			return nil, errors.New(busyMessage("prompt requests", stuck, timeout))
 		},

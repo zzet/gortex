@@ -169,7 +169,7 @@ func newLocalizationPlannedRecoveryCompletion(operation, anchor string) localiza
 // completion.instruction carries the same obligation as one that reads the
 // rendered page. required_action stays "respond" — the terminal gate matches
 // that exact value.
-const localizationAnswerReadyInstruction = "Answer now from completion.final_response, naming the files and symbols you rely on. If its evidence does not fit the request, say so and name what does. Either way, do not call another tool for this request. " + localizationNewUserTaskRelease
+const localizationAnswerReadyInstruction = "For a location-only request, answer from completion.final_response and stop. Name the files and symbols you rely on and say if the evidence does not fit. " + localizationContinuationDirective + " " + localizationNewUserTaskRelease
 
 func newLocalizationCompletion(answerReady bool, exactSymbol string) localizationCompletion {
 	if answerReady {
@@ -340,6 +340,9 @@ type localizationTerminalState struct {
 	generation               uint64
 	nextReservation          uint64
 	reservation              *localizationReservation
+	// deferredBoundaryFingerprint is a new-user read task that ran while another
+	// caller held the reservation. finishLocalize applies it as that read's retry would.
+	deferredBoundaryFingerprint string
 	// digest is the evidence retained for the live contract; nil when the
 	// contract is inactive or predates digest capture. Promotions through
 	// finishReservedRead keep it — the evidence was stashed when the
@@ -635,6 +638,11 @@ func (s *localizationTerminalState) interceptAnswerReady(facade, operation strin
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.reservation != nil {
+		// One MCP session can carry several agents; a directed read changes no
+		// localization state, so another agent's localize must not refuse it.
+		if localizationDirectedRead(facade, operation, arguments) {
+			return nil, 0
+		}
 		return localizationInProgressResult(), 0
 	}
 	switch s.state {
@@ -1466,8 +1474,14 @@ func localizationRecoveryRejectedResult(completion localizationCompletion, facad
 // request may cross it, and the caller must say so explicitly. Localize stages
 // its returned completion; task and explicit direct-read boundaries stage
 // inactive navigation. The old contract remains live until finishLocalize
-// commits the successful replacement.
+// commits the successful replacement. An explicit task continuation crosses
+// that boundary only from answer_ready; with no active contract it is an
+// ordinary task call.
 func (s *localizationTerminalState) beginLocalize(task string, newUserTask bool) (uint64, *mcpgo.CallToolResult) {
+	return s.beginLocalizationBoundary(task, newUserTask, false)
+}
+
+func (s *localizationTerminalState) beginLocalizationBoundary(task string, newUserTask, continuation bool) (uint64, *mcpgo.CallToolResult) {
 	if s == nil {
 		return 0, nil
 	}
@@ -1480,7 +1494,22 @@ func (s *localizationTerminalState) beginLocalize(task string, newUserTask bool)
 	if s.reservation != nil {
 		return 0, localizationInProgressResult()
 	}
-	if s.state != localizationStateInactive && !newUserTask {
+	if continuation {
+		switch s.state {
+		case localizationStateAnswerReady:
+			// Cross the terminal contract below through a reservation.
+		case localizationStateInactive:
+			// No localization contract is active: the option is an ordinary task call.
+			return 0, nil
+		default:
+			return 0, NewStructuredErrorResult(StructuredError{
+				ErrorCode: ErrCodeInvalidArgument,
+				Message:   "options.continue_task is valid only after answer_ready or when no localization contract is active; follow completion.required_action",
+				Data:      map[string]any{"field": "options.continue_task"},
+			})
+		}
+	}
+	if s.state != localizationStateInactive && !newUserTask && !continuation {
 		completion := s.completionLocked()
 		if s.state == localizationStateNeedsRecovery {
 			completion = s.releaseLocalizationAdvisoryLocked(nil)
@@ -1529,11 +1558,46 @@ func (s *localizationTerminalState) finishLocalize(token uint64, success bool) b
 		return false
 	}
 	s.reservation = nil
-	if !success || !reservation.staged || reservation.generation != s.generation {
+	committed := success && reservation.staged && reservation.generation == s.generation
+	if committed {
+		s.commitLocalizationLocked(reservation.pendingCompletion, reservation.pendingTaskFingerprint)
+	}
+	if s.deferredBoundaryFingerprint != "" {
+		s.commitLocalizationLocked(newLocalizationOpenCompletion(), s.deferredBoundaryFingerprint)
+		s.deferredBoundaryFingerprint = ""
+	}
+	return committed
+}
+
+// localizeInFlight reports whether a localize or task boundary holds this
+// session's reservation.
+func (s *localizationTerminalState) localizeInFlight() bool {
+	if s == nil {
 		return false
 	}
-	s.commitLocalizationLocked(reservation.pendingCompletion, reservation.pendingTaskFingerprint)
-	return true
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.reservation != nil
+}
+
+// deferNewUserBoundary opens navigation for a new-user read that succeeded
+// while another caller's reservation was held. It applies when that
+// reservation finishes, or now if it already has, as the read's retry would.
+func (s *localizationTerminalState) deferNewUserBoundary(task string) {
+	if s == nil {
+		return
+	}
+	fingerprint := localizationTaskFingerprint(task)
+	if fingerprint == "" {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.reservation != nil {
+		s.deferredBoundaryFingerprint = fingerprint
+		return
+	}
+	s.commitLocalizationLocked(newLocalizationOpenCompletion(), fingerprint)
 }
 
 func localizationInProgressResult() *mcpgo.CallToolResult {
@@ -1599,6 +1663,11 @@ func (s *localizationTerminalState) authorizeWithToken(facade, operation string,
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.reservation != nil {
+		// One MCP session can carry several agents; a directed read changes no
+		// localization state, so another agent's localize must not refuse it.
+		if localizationDirectedRead(facade, operation, arguments) {
+			return nil, 0
+		}
 		return localizationInProgressResult(), 0
 	}
 	if s.state == localizationStateInactive {

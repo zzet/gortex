@@ -2,6 +2,7 @@ package citest
 
 import (
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -30,6 +31,47 @@ func TestCensusAndExactPatternsIncludeUnicode(t *testing.T) {
 		}
 	}
 }
+
+// checkShardCoverage plans every shard of names and checks that each test
+// runs exactly once and that each batch's exact pattern selects only its own
+// tests. It returns each shard's summed weight.
+func checkShardCoverage(t *testing.T, names []string, count int, w testWeights) []int64 {
+	t.Helper()
+	var seen []string
+	loads := make([]int64, count)
+	for shard := 0; shard < count; shard++ {
+		batches, err := planBatches(names, shard, count, 8, w)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, batch := range batches {
+			pattern := regexp.MustCompile(exactPattern(batch))
+			var matched []string
+			for _, name := range names {
+				if pattern.MatchString(name) {
+					matched = append(matched, name)
+				}
+			}
+			slices.Sort(matched)
+			want := append([]string{}, batch...)
+			slices.Sort(want)
+			if !slices.Equal(matched, want) {
+				t.Fatalf("wrong batch pattern %v %v", matched, want)
+			}
+			seen = append(seen, batch...)
+			for _, name := range batch {
+				loads[shard] += w.of(name)
+			}
+		}
+	}
+	slices.Sort(seen)
+	want := slices.Clone(names)
+	slices.Sort(want)
+	if !slices.Equal(seen, want) {
+		t.Fatal("missing or duplicate shard work")
+	}
+	return loads
+}
 func TestShardBatchesRunEachTestExactlyOnce(t *testing.T) {
 	names := []string{"Example", "FuzzRoundTrip"}
 	for _, family := range []string{"Chain", "Fold", "Parity"} {
@@ -38,41 +80,93 @@ func TestShardBatchesRunEachTestExactlyOnce(t *testing.T) {
 		}
 	}
 	slices.Sort(names)
+	uniform := testWeights{fallback: 1000}
 	for _, count := range []int{1, 2, 3} {
-		var seen []string
 		minSize, maxSize := len(names), 0
 		for shard := 0; shard < count; shard++ {
-			batches, err := planBatches(names, shard, count, 8)
+			batches, err := planBatches(names, shard, count, 8, uniform)
 			if err != nil {
 				t.Fatal(err)
 			}
 			size := 0
 			for _, batch := range batches {
-				pattern := regexp.MustCompile(exactPattern(batch))
-				var matched []string
-				for _, name := range names {
-					if pattern.MatchString(name) {
-						matched = append(matched, name)
-					}
-				}
-				want := append([]string{}, batch...)
-				slices.Sort(want)
-				if !slices.Equal(matched, want) {
-					t.Fatalf("wrong batch pattern %v %v", matched, want)
-				}
-				seen = append(seen, batch...)
 				size += len(batch)
 			}
 			minSize = min(minSize, size)
 			maxSize = max(maxSize, size)
 		}
-		slices.Sort(seen)
-		if !slices.Equal(seen, names) || maxSize-minSize > 1 {
-			t.Fatal("unequal/missing/duplicate shard work")
+		checkShardCoverage(t, names, count, uniform)
+		if maxSize-minSize > 1 {
+			t.Fatal("tests of unknown duration are not dealt evenly")
 		}
 	}
-	if _, err := planBatches([]string{"TestA"}, 1, 2, 8); err == nil {
+	// The checked-in table, with tests it knows and tests it does not.
+	w, err := weightsFor("indexer")
+	if err != nil {
+		t.Fatal(err)
+	}
+	known := slices.Sorted(maps.Keys(w.ms))
+	checkShardCoverage(t, append(known[:min(len(known), 500)], names...), 2, w)
+	if _, err := planBatches([]string{"TestA"}, 1, 2, 8, uniform); err == nil {
 		t.Fatal("empty shard accepted")
+	}
+}
+
+// Census order puts every slow test on the second shard when tests are dealt
+// by count. Split by measured duration, both shards carry the same time, the
+// split does not depend on the census order, and no batch is much longer than
+// its share unless one test alone is.
+func TestShardsSplitSkewedDurationsEvenly(t *testing.T) {
+	ms := map[string]int64{"TestZColdIndex": 200_000}
+	names := []string{"TestZColdIndex"}
+	for i := 0; i < 60; i++ {
+		name := fmt.Sprintf("TestCase%02d", i)
+		names = append(names, name)
+		ms[name] = 500
+		if i%2 == 1 {
+			ms[name] = 40_000 + int64(i)*100
+		}
+	}
+	slices.Sort(names)
+	w := testWeights{ms: ms, fallback: 500}
+	var total, largest int64
+	for _, name := range names {
+		total += w.of(name)
+		largest = max(largest, w.of(name))
+	}
+	loads := checkShardCoverage(t, names, 2, w)
+	if diff := max(loads[0], loads[1]) - min(loads[0], loads[1]); diff*50 > total {
+		t.Fatalf("shards carry %v ms of a %d ms total: more than 2%% apart", loads, total)
+	}
+	shuffled := slices.Clone(names)
+	slices.Reverse(shuffled)
+	for shard := 0; shard < 2; shard++ {
+		a, err := planBatches(names, shard, 2, 8, w)
+		if err != nil {
+			t.Fatal(err)
+		}
+		b, err := planBatches(shuffled, shard, 2, 8, w)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !slices.EqualFunc(a, b, slices.Equal) {
+			t.Fatal("the split depends on census order")
+		}
+		share := loads[shard] / int64(len(a))
+		var previous int64 = 1 << 62
+		for _, batch := range a {
+			var load int64
+			for _, name := range batch {
+				load += w.of(name)
+			}
+			if load > max(largest, share*5/4) {
+				t.Fatalf("batch of %d ms exceeds its %d ms share", load, share)
+			}
+			if load > previous {
+				t.Fatal("batches are not handed out longest first")
+			}
+			previous = load
+		}
 	}
 }
 func TestResultParsingKeepsTopLevelFailuresAndPanicTail(t *testing.T) {

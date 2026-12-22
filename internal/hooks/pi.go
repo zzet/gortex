@@ -89,6 +89,7 @@ type BridgeDecision struct {
 	Reason            string `json:"reason,omitempty"`
 	AdditionalContext string `json:"additional_context,omitempty"`
 	Orientation       string `json:"orientation,omitempty"`
+	DaemonState       string `json:"daemon_state,omitempty"`
 }
 
 // PiEvent and PiDecision are the names the protocol shipped under before a
@@ -265,7 +266,7 @@ func bridgeToolCall(ev BridgeEvent, port int, mode Mode) (decision BridgeDecisio
 		return BridgeDecision{}
 	}
 
-	result := applyMode(input, false, mode, enrich(input, port))
+	result := mode.evaluateToolCall(input, false, port)
 	if result.deny {
 		return BridgeDecision{Block: true, Reason: result.reason}
 	}

@@ -126,8 +126,10 @@ func (r *warmupRegistry) maxPausePeriod() time.Duration {
 	return r.maxDeferralPeriod()
 }
 
-// errWarmupListingStalled is the cause a background listing's context is
-// canceled with when it outlives the stall deadline.
+// errWarmupListingStalled is the cause a background listing's context (shared
+// by background warm-up batches and background export relists via
+// backgroundListingDeadline) is canceled with when it outlives the stall
+// deadline.
 var errWarmupListingStalled = errors.New("goanalysis: background warm-up listing stalled")
 
 // stallPeriod is how long a background listing may run (defaultWarmupStall
@@ -139,9 +141,9 @@ func (r *warmupRegistry) stallPeriod() time.Duration {
 	return defaultWarmupStall
 }
 
-// backgroundListingDeadline returns the context a module batch's listing runs
-// under and, for a background listing (armed), a report of whether it was
-// canceled for outliving the stall deadline.
+// backgroundListingDeadline returns the context a background warm-up batch or
+// background export relist listing runs under and, when armed, a report of
+// whether it was canceled for outliving the stall deadline.
 func (p *Provider) backgroundListingDeadline(ctx context.Context, armed bool) (context.Context, func() bool) {
 	if !armed {
 		return ctx, func() bool { return false }

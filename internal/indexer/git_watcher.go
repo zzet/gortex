@@ -268,7 +268,7 @@ func (gw *GitWatcher) finalizeReconcile(ctx context.Context, newSHA string) erro
 		if idx == nil {
 			return fmt.Errorf("git-watcher: repository indexer is no longer registered")
 		}
-		idx.reconcileRepoIndexState(ctx, gw.repoPath)
+		idx.reconcileRepoIndexState(ctx, gw.repoPath, false)
 		gw.mu.Lock()
 		gw.lastSHA = newSHA
 		gw.mu.Unlock()
@@ -419,6 +419,15 @@ func (gw *GitWatcher) loop() {
 		case event, ok := <-gw.fsw.Events:
 			if !ok {
 				return
+			}
+			if event.Op == fsnotify.Chmod {
+				// An attribute-only event never moves a ref: git replaces ref
+				// files by rename and the control probe catches a mode change.
+				// On macOS, git mmaps a packed-refs file above 32 KiB, and that
+				// read alone raises NOTE_ATTRIB. Reconciling on it runs
+				// `git rev-parse HEAD`, which reads packed-refs again and kept
+				// an idle repository checking HEAD forever.
+				continue
 			}
 			if gw.isRefEvent(event.Name) {
 				if event.Op&(fsnotify.Remove|fsnotify.Rename) != 0 {

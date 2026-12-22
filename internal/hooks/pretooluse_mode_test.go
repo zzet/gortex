@@ -65,6 +65,36 @@ func TestRunPreToolUse_EnrichModeDowngradesDeny(t *testing.T) {
 	})
 }
 
+func TestEnrichIndexedSearchAndShellGuidance(t *testing.T) {
+	stubFileIndexScope(t, indexedStatus(3))
+	stubTrackedScope(t, true)
+	stubProbe(t, []grepSymbolHit{{Name: "Parse", FilePath: "a.go", Line: 12}}, nil)
+
+	for _, tc := range []struct {
+		name, tool, key, value, want string
+	}{
+		{"grep", "Grep", "pattern", "needle", "`search`"},
+		{"glob", "Glob", "pattern", "**/*.go", `search(operation:"files")`},
+		{"shell read", "Bash", "command", "cat a.go", "`read`"},
+		{"symbol hit", "Bash", "command", "rg Parse", "Parse — a.go:12"},
+		{"alternation", "Bash", "command", "rg 'Parse|Emit'", "Parse — a.go:12"},
+		{"script read", "Bash", "command", `python3 -c "print(open('a.go').read())"`, "`read`"},
+		{"script walk", "Bash", "command", walkScript("import os\nfor root, _, files in os.walk('.'):\n    for f in files:\n        print(open(os.path.join(root, f)).read())"), "`search`"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			input := HookInput{ToolName: tc.tool, CWD: "/repo", ToolInput: map[string]any{tc.key: tc.value}}
+			raw := enrich(input, 0)
+			if !raw.deny || !strings.Contains(raw.reason, "BLOCKED") {
+				t.Fatalf("expected a hard redirect before applying mode, got %+v", raw)
+			}
+			got := applyMode(input, false, ModeEnrich, raw)
+			if got.deny || strings.Contains(got.context, "BLOCKED") || !strings.Contains(got.context, tc.want) {
+				t.Fatalf("expected advisory with %q, got %+v", tc.want, got)
+			}
+		})
+	}
+}
+
 // TestRunPreToolUse_EnrichModePreservesSoftContext makes sure non-deny
 // soft guidance (the "PREFER graph tools" tip on unindexed source) is
 // unchanged in ModeEnrich — only deny responses are downgraded.
@@ -199,8 +229,8 @@ func TestRunPreToolUse_ConsultUnlock_AllowsAfterConsult(t *testing.T) {
 	if dec.HookSpecificOutput.PermissionDecision == "deny" {
 		t.Errorf("after consult the deny must be downgraded, got: %+v", dec.HookSpecificOutput)
 	}
-	if dec.HookSpecificOutput.AdditionalContext == "" {
-		t.Error("downgraded result should still surface the graph guidance as additionalContext")
+	if advice := dec.HookSpecificOutput.AdditionalContext; !strings.Contains(advice, "Read allowed") || strings.Contains(advice, "BLOCKED") {
+		t.Errorf("an unlocked read must get advice, not a refusal: %q", advice)
 	}
 }
 
@@ -281,6 +311,9 @@ func TestRunPreToolUse_AdaptiveNudge_FiresOncePerBurst(t *testing.T) {
 			dec.HookSpecificOutput.PermissionDecision)
 	}
 	reason := dec.HookSpecificOutput.PermissionDecisionReason
+	if strings.Contains(reason, "Read allowed") {
+		t.Errorf("threshold nudge told the agent the refused read was allowed: %q", reason)
+	}
 	if !strings.Contains(reason, "fires once") {
 		t.Errorf("nudge reason should note it fires once, got:\n%s", reason)
 	}
@@ -467,13 +500,14 @@ func TestRunPreToolUse_AutoApprove_RecordsConsultMarker(t *testing.T) {
 
 // TestIsPermissivePermissionMode exercises the allowlist directly:
 // only "acceptEdits", "auto", and "bypassPermissions" are permissive;
-// everything else, including unknown future modes, is not.
+// everything else, including "dontAsk" and unknown future modes, is not.
 func TestIsPermissivePermissionMode(t *testing.T) {
 	cases := map[string]bool{
 		"acceptEdits":       true,
 		"auto":              true,
 		"  acceptEdits  ":   true, // trimmed
 		"bypassPermissions": true,
+		"dontAsk":           false,
 		"default":           false,
 		"plan":              false,
 		"":                  false,
@@ -486,5 +520,52 @@ func TestIsPermissivePermissionMode(t *testing.T) {
 				t.Errorf("isPermissivePermissionMode(%q) = %v, want %v", input, got, want)
 			}
 		})
+	}
+}
+
+// TestRunPreToolUse_DontAsk_DoesNotAutoApproveNonRewriteTools verifies that
+// permission_mode "dontAsk" never causes PreToolUse to synthesize "allow" for
+// Gortex write/mutating tools, non-rewrite Gortex calls, or native Edit/Write.
+func TestRunPreToolUse_DontAsk_DoesNotAutoApproveNonRewriteTools(t *testing.T) {
+	tools := []struct {
+		name  string
+		tool  string
+		input string
+	}{
+		{name: "gortex edit", tool: "mcp__gortex__edit", input: `{"target":{"file":"internal/b.go"}}`},
+		{name: "gortex write_file", tool: "mcp__gortex__write_file", input: `{"path":"internal/b.go"}`},
+		{name: "gortex refactor", tool: "mcp__gortex__refactor", input: `{"operation":"rename"}`},
+		{name: "gortex publish_review", tool: "mcp__gortex__publish_review", input: `{}`},
+		{name: "gortex search_symbols", tool: "mcp__gortex__search_symbols", input: `{"query":"Foo"}`},
+		{name: "native Edit", tool: "Edit", input: `{"file_path":"/repo/unindexed.go"}`},
+		{name: "native Write", tool: "Write", input: `{"file_path":"/repo/unindexed.go"}`},
+	}
+
+	for _, mode := range []Mode{ModeDeny, ModeEnrich} {
+		for _, tc := range tools {
+			t.Run(mode.String()+"/"+tc.name, func(t *testing.T) {
+				withSessionDir(t)
+				previousReachable := daemonReachableFn
+				daemonReachableFn = func() bool { return true }
+				t.Cleanup(func() { daemonReachableFn = previousReachable })
+				port := fakeIndexedBridge(t, map[string]bool{})
+
+				sessionID := "dontask-" + mode.String() + "-" + tc.name
+				payload := []byte(`{"hook_event_name":"PreToolUse","session_id":` + `"` + sessionID + `"` + `,"permission_mode":"dontAsk","tool_name":` + `"` + tc.tool + `"` + `,"tool_input":` + tc.input + `}`)
+				out := captureStdout(t, func() { runPreToolUse(payload, port, mode) })
+				if out != "" {
+					dec := decodeHookOutput(t, out)
+					if dec.HookSpecificOutput != nil && dec.HookSpecificOutput.PermissionDecision == "allow" {
+						t.Fatalf("%s under dontAsk (%s) must not auto-approve, got: %+v", tc.tool, mode, dec.HookSpecificOutput)
+					}
+				}
+				if tc.tool == "mcp__gortex__edit" {
+					got := loadSessionState(sessionID).WrittenPaths
+					if len(got) != 1 || got[0] != "internal/b.go" {
+						t.Fatalf("WrittenPaths = %v, want [internal/b.go]", got)
+					}
+				}
+			})
+		}
 	}
 }

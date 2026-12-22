@@ -1,3 +1,5 @@
+//go:build !gortex_mcp_sharded || gortex_mcp_shard1
+
 package mcp
 
 import (
@@ -8,6 +10,8 @@ import (
 
 	"github.com/mark3labs/mcp-go/mcp"
 	"github.com/stretchr/testify/require"
+
+	"github.com/zzet/gortex/internal/indexer"
 )
 
 func TestEditAcknowledgementSnapshotFirstWinsAndOwnedValues(t *testing.T) {
@@ -160,35 +164,27 @@ func TestEditAcknowledgementCallerReadyPrecedesLatePhysicalHandler(t *testing.T)
 	require.EqualValues(t, 1, s.editOperations.completed.Load())
 }
 
-// Channel ordering alone need not advance a coarse monotonic clock. Keep the
-// actual handler held until a real reading is later than the frozen reply, so
-// the strict late/outside-window assertions have measured separation.
-func waitPastAcknowledgementReply(t *testing.T, record *editAcknowledgement) {
-	t.Helper()
-	record.mu.Lock()
-	reply := record.reply
-	record.mu.Unlock()
-	require.False(t, reply.IsZero(), "caller reply must already be frozen")
-	require.Eventually(t, func() bool { return time.Now().After(reply) }, 5*time.Second, time.Millisecond,
-		"monotonic clock did not advance past the frozen caller reply")
-}
-
 func TestEditAcknowledgementReadsKeepBaselineAllocationsAndNoIdentity(t *testing.T) {
-	s := &Server{ToolCallTimeout: -1}
+	s := &Server{ToolCallTimeout: -1, facades: newFacadeRegistry()}
 	ctx, req := t.Context(), editOperationRequest("read_file", "")
 	result := mcp.NewToolResultText("read")
+	var gotPublicationStamps bool
 	noop := func(ctx context.Context, _ mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 		if editAcknowledgementFrom(ctx, s) != nil {
 			t.Error("read acquired a mutation acknowledgement")
 		}
+		gotPublicationStamps = gotPublicationStamps || indexer.PublicationStampsFrom(ctx) != nil
 		return result, nil
 	}
 	baseline := s.preAcknowledgementBoundToolHandler(noop)
 	observed := s.boundToolHandler(noop)
 	before := editAcknowledgementSequence.Load()
+	beforeDeadlineID := deadlineRequestSequence.Load()
 	plain := testing.AllocsPerRun(100, func() { _, _ = baseline(ctx, req) })
 	wrapped := testing.AllocsPerRun(100, func() { _, _ = observed(ctx, req) })
 	t.Logf("allocations/read: pre-feature wrapper=%g, acknowledgement wrapper=%g", plain, wrapped)
 	require.LessOrEqual(t, wrapped, plain, "read wrapper must add no allocation versus the complete pre-feature wrapper")
 	require.Equal(t, before, editAcknowledgementSequence.Load(), "read never creates an acknowledgement identity")
+	require.False(t, gotPublicationStamps, "read never creates a mutation publication collector")
+	require.Equal(t, beforeDeadlineID, deadlineRequestSequence.Load(), "successful read never creates a deadline identity")
 }

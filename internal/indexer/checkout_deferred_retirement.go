@@ -16,7 +16,23 @@ const (
 	deferredRetirementDiscoveryTimeout = 5 * time.Second
 	deferredRetirementSliceBudget      = 2 * time.Second
 	deferredRetirementLockPoll         = 25 * time.Millisecond
+	abandonedBuildingGrace             = time.Minute
 )
+
+// isAbandonedBuildingGeneration reports whether a building catalog row has
+// aged past recovery/grace with no live build flight in this process.
+func (l *CheckoutLifecycle) isAbandonedBuildingGeneration(row store_sqlite.ViewGeneration, abandonedBefore int64) bool {
+	if row.State != store_sqlite.ViewGenerationBuilding {
+		return false
+	}
+	if row.CreatedAt >= l.buildingRecoveryCutoff && row.CreatedAt > abandonedBefore {
+		return false
+	}
+	if l.store != nil && l.store.PayloadBuildFlightActive(row.GenerationID) {
+		return false
+	}
+	return true
+}
 
 // SweepDeferredRetirements runs one resumable background cleanup slice. It
 // fairly selects one generation across live coordinator backlogs and durable
@@ -29,8 +45,6 @@ func (l *CheckoutLifecycle) SweepDeferredRetirements(ctx context.Context) (retir
 		return 0, true, fmt.Errorf("deferred retirement: nil context")
 	}
 	viewmetrics.Count(viewmetrics.RetirementPassesTotal)
-	// Idle checkouts give their layers to this sweep (at most hourly).
-	_, _ = l.ReleaseIdleCheckouts(ctx)
 	if err := l.lockRetirementSweep(ctx); err != nil {
 		return 0, true, err
 	}
@@ -83,18 +97,39 @@ func (l *CheckoutLifecycle) SweepDeferredRetirements(ctx context.Context) (retir
 		return 0, true, nil
 	}
 
+	if len(coordinators) > 0 && !l.retainedEvictionBusy(coordinators) && l.evictRetainedCoordinatorLayers(ctx, coordinators) {
+		l.coordMu.Lock()
+		served = make(map[string]struct{}, len(l.coordinators))
+		coordinators = make([]*CheckoutCoordinator, 0, len(l.coordinators))
+		for checkoutID, coordinator := range l.coordinators {
+			served[checkoutID] = struct{}{}
+			coordinators = append(coordinators, coordinator)
+		}
+		owed = owed[:0]
+		for generationID := range l.owed {
+			owed = append(owed, generationID)
+		}
+		l.coordMu.Unlock()
+	}
+	// A parked checkout's reuse caches are retained as a live coordinator's
+	// are: its successor adopts them (checkout_park.go).
+	retained := l.addParkedRetained(l.coordinatorRetainedSet(coordinators), l.clock())
+
 	// A restarted coordinator has no in-memory retirement backlog. With the
 	// shared build lane, old Ready layers of a served checkout are still safe
 	// candidate hints: the burst takes this same gate before checking live
-	// coordinator pins and transactional references. That also excludes a new
-	// publication's gap before the coordinator retains or routes it.
+	// coordinator pins and transactional references. Live coordinator reuse
+	// caches and routed hints (retained) are excluded from servable discovery so
+	// idle reuse-cache entries do not enter l.owed and spin the background lane,
+	// while non-servable (retiring/failed/building) rows are still discovered so
+	// retirementInUseContext can prune and collect them.
 	// Ungated callers retain the conservative served-checkout exclusion.
 	discoveryServed := served
 	if gate != nil {
 		discoveryServed = nil
 	}
 	discoveryCtx, cancelDiscovery := context.WithTimeout(ctx, deferredRetirementDiscoveryTimeout)
-	discovered, discoveryErr := l.discoverDeferredRetirements(discoveryCtx, discoveryServed, owed)
+	discovered, discoveryErr := l.discoverDeferredRetirementsFor(discoveryCtx, discoveryServed, owed, retained)
 	cancelDiscovery()
 
 	// Record every partial discovery result before observing cancellation. A
@@ -105,6 +140,9 @@ func (l *CheckoutLifecycle) SweepDeferredRetirements(ctx context.Context) (retir
 		countRetirementOwed(l.store, generationID, viewmetrics.OwedDiscovered)
 	}
 	l.coordMu.Lock()
+	if len(discovered) > 0 && l.owed == nil {
+		l.owed = make(map[int64]struct{}, len(discovered))
+	}
 	for _, generationID := range discovered {
 		l.owed[generationID] = struct{}{}
 	}
@@ -113,6 +151,9 @@ func (l *CheckoutLifecycle) SweepDeferredRetirements(ctx context.Context) (retir
 		owed = append(owed, generationID)
 	}
 	l.coordMu.Unlock()
+	if discoveryErr == nil {
+		l.deferredRetirementSwept.Store(true)
+	}
 
 	// Build one generation-ordered work list across coordinator backlogs and
 	// durable orphan/owed work. The lifecycle cursor provides fairness across
@@ -251,7 +292,7 @@ func (l *CheckoutLifecycle) SweepDeferredRetirements(ctx context.Context) (retir
 			retireErr = l.retireOwedSlice(ctx, generationID)
 		} else {
 			retireErr = l.store.RetirePayloadGenerationSlice(
-				ctx, generationID, l.deferredRetirementInUse, sliceBudget,
+				ctx, generationID, func(id int64) bool { return l.deferredRetirementInUseContext(ctx, id) }, sliceBudget,
 			)
 		}
 		stillPending := false
@@ -340,6 +381,10 @@ func (l *CheckoutLifecycle) removeOwedRetirement(generationID int64) {
 }
 
 func (l *CheckoutLifecycle) deferredRetirementInUse(generationID int64) bool {
+	return l.deferredRetirementInUseContext(context.Background(), generationID)
+}
+
+func (l *CheckoutLifecycle) deferredRetirementInUseContext(ctx context.Context, generationID int64) bool {
 	if (l.leases != nil && l.leases.InUse(generationID)) ||
 		(l.store != nil && l.store.PayloadBuildFlightActive(generationID)) {
 		return true
@@ -351,7 +396,7 @@ func (l *CheckoutLifecycle) deferredRetirementInUse(generationID int64) bool {
 	}
 	l.coordMu.Unlock()
 	for _, coordinator := range coordinators {
-		if coordinator.retirementInUse(generationID) {
+		if coordinator.retirementInUseContext(ctx, generationID) {
 			return true
 		}
 	}
@@ -405,6 +450,17 @@ func (l *CheckoutLifecycle) discoverDeferredRetirements(
 	served map[string]struct{},
 	known []int64,
 ) ([]int64, error) {
+	return l.discoverDeferredRetirementsFor(
+		ctx, served, known, l.coordinatorRetainedSet(l.registeredCoordinators()),
+	)
+}
+
+func (l *CheckoutLifecycle) discoverDeferredRetirementsFor(
+	ctx context.Context,
+	served map[string]struct{},
+	known []int64,
+	retained map[int64]struct{},
+) ([]int64, error) {
 	if l.catalog == nil {
 		return nil, nil
 	}
@@ -415,8 +471,8 @@ func (l *CheckoutLifecycle) discoverDeferredRetirements(
 	if l.store != nil && ctx != nil {
 		inventory = l.store.WithReadContext(graph.WithBackgroundReadPool(ctx)).Catalog()
 	}
-	return l.discoverDeferredRetirementsWith(
-		ctx, served, known, inventory.ListViewGenerations, l.dedicatedChainRetirementCandidates,
+	return l.discoverDeferredRetirementsWithRetained(
+		ctx, served, known, retained, inventory.ListViewGenerations, l.dedicatedChainRetirementCandidates,
 	)
 }
 
@@ -424,6 +480,19 @@ func (l *CheckoutLifecycle) discoverDeferredRetirementsWith(
 	ctx context.Context,
 	served map[string]struct{},
 	known []int64,
+	list deferredGenerationList,
+	infer deferredDedicatedInference,
+) ([]int64, error) {
+	return l.discoverDeferredRetirementsWithRetained(
+		ctx, served, known, l.coordinatorRetainedSet(l.registeredCoordinators()), list, infer,
+	)
+}
+
+func (l *CheckoutLifecycle) discoverDeferredRetirementsWithRetained(
+	ctx context.Context,
+	served map[string]struct{},
+	known []int64,
+	retained map[int64]struct{},
 	list deferredGenerationList,
 	infer deferredDedicatedInference,
 ) ([]int64, error) {
@@ -462,11 +531,15 @@ func (l *CheckoutLifecycle) discoverDeferredRetirementsWith(
 			if dedicatedBaseGenerationRow(row) {
 				dedicated = append(dedicated, row)
 			} else {
-				// Superseded/retiring rows may represent coordinator backlog
-				// that vanished at restart, before or during its first physical
-				// slice. Re-offer them even for served checkouts; the worker uses
-				// every live coordinator's in-use predicate before retiring
-				// discovered work, conservatively preserving ancestry and pins.
+				if row.State == store_sqlite.ViewGenerationSuperseded {
+					if _, held := retained[row.GenerationID]; held {
+						continue
+					}
+				}
+				// Retiring rows are always collected even when held in a
+				// coordinator cache so retirementInUseContext prunes and
+				// retires them. Unretained superseded rows may represent
+				// coordinator backlog that vanished at restart.
 				collect(row)
 			}
 		}
@@ -479,7 +552,6 @@ func (l *CheckoutLifecycle) discoverDeferredRetirementsWith(
 		before = rows[len(rows)-1].GenerationID
 	}
 
-	const abandonedBuildingGrace = time.Minute
 	abandonedBefore := l.clock().Add(-abandonedBuildingGrace).Unix()
 	scanState := func(state store_sqlite.ViewGenerationState, label string) error {
 		var cursor int64
@@ -490,12 +562,7 @@ func (l *CheckoutLifecycle) discoverDeferredRetirementsWith(
 				Limit:              pageSize,
 			})
 			for _, row := range rows {
-				if state == store_sqlite.ViewGenerationBuilding &&
-					row.CreatedAt >= l.buildingRecoveryCutoff &&
-					row.CreatedAt > abandonedBefore {
-					continue
-				}
-				if state == store_sqlite.ViewGenerationBuilding && l.store.PayloadBuildFlightActive(row.GenerationID) {
+				if state == store_sqlite.ViewGenerationBuilding && !l.isAbandonedBuildingGeneration(row, abandonedBefore) {
 					continue
 				}
 				collect(row)
@@ -519,10 +586,11 @@ func (l *CheckoutLifecycle) discoverDeferredRetirementsWith(
 	before = 0
 	for {
 		rows, scanErr := list(ctx, store_sqlite.ViewGenerationFilter{
-			States:             []store_sqlite.ViewGenerationState{store_sqlite.ViewGenerationReady},
-			MissingGraph:       true,
-			BeforeGenerationID: before,
-			Limit:              pageSize,
+			States:                  []store_sqlite.ViewGenerationState{store_sqlite.ViewGenerationReady},
+			MissingGraph:            true,
+			ExcludeContractAttached: true,
+			BeforeGenerationID:      before,
+			Limit:                   pageSize,
 		})
 		for _, row := range rows {
 			collect(row)
@@ -557,6 +625,9 @@ func (l *CheckoutLifecycle) discoverDeferredRetirementsWith(
 			return out, fmt.Errorf("read checkout routes: %w", routeErr)
 		}
 		for _, row := range candidates {
+			if _, held := retained[row.GenerationID]; held {
+				continue
+			}
 			collect(row)
 		}
 		if scanErr != nil {

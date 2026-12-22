@@ -28,9 +28,9 @@
 //
 // The score is fts5Bm25Function's own arithmetic, operation for operation, with
 // its explicit roundings and the driver's own log (libc.Xlog), so the doubles
-// are the store's bit for bit; rows are ordered by score, ties by rowid, which
-// is the order FTS5's sorter returns them in. TestFTSRankerRanksLikeFTS5 pins the
-// hits and score bits against FTS5 itself.
+// are the store's bit for bit; rows are ordered by score, ties by node id and
+// then rowid, which is the order the store's symbol search returns them in.
+// TestFTSRankerRanksLikeFTS5 pins the hits and score bits against FTS5 itself.
 //
 // In-memory ranking is exact only where this file reproduces FTS5's
 // unicode61 tokenizer: ASCII text. A query term or a row with any other
@@ -939,7 +939,8 @@ func ftsBM25Score(freq []float64, size int, idf []float64, avgdl float64) float6
 	return float64(-float64(1) * score)
 }
 
-// rank scores rows and returns the first limit, ordered by bm25 then rowid.
+// rank scores rows and returns the first limit, ordered by bm25, then node id,
+// then rowid.
 func ftsRank(rows []ftsMatchRow, idf []float64, avgdl float64, limit int) []graph.SymbolHit {
 	type scored struct {
 		row   *ftsMatchRow
@@ -952,6 +953,9 @@ func ftsRank(rows []ftsMatchRow, idf []float64, avgdl float64, limit int) []grap
 	sort.SliceStable(all, func(i, j int) bool {
 		if all[i].value != all[j].value {
 			return all[i].value < all[j].value
+		}
+		if all[i].row.nodeID != all[j].row.nodeID {
+			return all[i].row.nodeID < all[j].row.nodeID
 		}
 		return all[i].row.rowid < all[j].row.rowid
 	})

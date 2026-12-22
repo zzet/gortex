@@ -109,6 +109,21 @@ func NewContractBaselineReconciler(options ContractFollowupCaptureOptions) func(
 }
 
 func reconcilePrimaryContractBaseline(ctx context.Context, options ContractFollowupCaptureOptions, repo string) error {
+	return reconcilePrimaryContractBaselineWithAdmission(ctx, options, repo, func(write func(OutputMutationEntry) error) error {
+		return options.MultiIndexer.withRepositoryMutationLanesFor(ctx, OutputEntryContractBaseline, []string{repo}, func() error {
+			return write(OutputEntryContractBaseline)
+		})
+	}, nil)
+}
+
+// contractBaselineAdmission runs one lane-held step of the baseline and names
+// the output entry the step's write runs under.
+type contractBaselineAdmission func(write func(OutputMutationEntry) error) error
+
+// reconcilePrimaryContractBaselineWithAdmission runs each lane-held step of
+// the baseline through admit: the janitor's admit waits for the lane, the
+// stuck-input repair's admits only if the lane is free now.
+func reconcilePrimaryContractBaselineWithAdmission(ctx context.Context, options ContractFollowupCaptureOptions, repo string, admit contractBaselineAdmission, onAccepted func()) error {
 	end := options.MultiIndexer.beginContractBaseline(repo)
 	defer end()
 	store := options.Store.AtGeneration(0)
@@ -121,8 +136,23 @@ func reconcilePrimaryContractBaseline(ctx context.Context, options ContractFollo
 	}()
 	// The census and the pending marker share one lane interval, so no core
 	// write of this repository lands between the inventory and the marker.
-	err := options.MultiIndexer.withRepositoryMutationLanesFor(ctx, OutputEntryContractBaseline, []string{repo}, func() error {
-		return options.MultiIndexer.withContractBaselineOutput(ctx, options.Store, repo, OutputEntryContractBaseline, func() error {
+	//
+	// The baseline takes its lanes without batch admission, unlike other
+	// janitors. It cannot deadlock against a gate holder (a topology batch, or
+	// the startup resolve retry), because it holds no part of the gate and
+	// never waits on it. Under the lane it takes the output receipt's source
+	// witness and SQLite, as every lane holder does after its lane, plus mi.mu's
+	// read side briefly and a non-blocking generation-zero lease; nothing that
+	// holds mi.mu waits for a lane.
+	// So it can only delay a gate holder's step on this repository's lane,
+	// never wait in a cycle with it. Running between such a holder's steps is
+	// also harmless: it writes only the generation contract receipt,
+	// input-state and baseline tables, never nodes or edges, and each write
+	// rechecks the pending input state and the prior rows first. Taking the
+	// gate's read side would hold it across the census. A queued writer would
+	// then stop every later reader, which means every edit in the workspace.
+	err := admit(func(entry OutputMutationEntry) error {
+		return options.MultiIndexer.withContractBaselineOutput(ctx, options.Store, repo, entry, func() error {
 			var err error
 			snapshot, err = captureAcceptedContractFiles(ctx, options, nil, []string{repo})
 			if err != nil {
@@ -215,6 +245,17 @@ func reconcilePrimaryContractBaseline(ctx context.Context, options ContractFollo
 				receipt, collectErr = collectContractBaselineAcceptedReceipt(ctx, idx, file, accepted)
 			}
 			idx.Close()
+			uncertainty := ""
+			var factsErr *contractReceiptFactsError
+			if errors.As(collectErr, &factsErr) {
+				// The same bytes fail again on every attempt. Extraction succeeded,
+				// so the file's contracts stay in the answers; only its receipt
+				// cannot say what they depend on.
+				if options.Logger != nil {
+					options.Logger.Warn("contract baseline: file accepted without dependency facts", zap.String("repo", repo), zap.String("path", file.Path), zap.Error(factsErr))
+				}
+				uncertainty, collectErr = contractReceiptOpaque, nil
+			}
 			if collectErr != nil {
 				eligible, timeout := contractBaselineEnvelopeEligible(ctx, collectErr)
 				if !eligible {
@@ -239,7 +280,7 @@ func reconcilePrimaryContractBaseline(ctx context.Context, options ContractFollo
 				reconstructed[file.Path] = row.Payload
 				continue
 			}
-			row, err := contractCoreStoredReceipt(repo, "", contractCoreInputChange{FilePath: file.Path, Current: &receipt, SourceFingerprint: accepted.SourceFingerprint})
+			row, err := contractCoreStoredReceipt(repo, "", contractCoreInputChange{FilePath: file.Path, Current: &receipt, SourceFingerprint: accepted.SourceFingerprint, Uncertainty: uncertainty})
 			if err != nil {
 				return contractBaselineFileFailure(ctx, file.Path, err)
 			}
@@ -259,8 +300,8 @@ func reconcilePrimaryContractBaseline(ctx context.Context, options ContractFollo
 			}
 			reconstructed[file.Path] = encoded
 		}
-		err = options.MultiIndexer.withRepositoryMutationLanesFor(ctx, OutputEntryContractBaseline, []string{repo}, func() error {
-			return options.MultiIndexer.withContractBaselineOutput(ctx, options.Store, repo, OutputEntryContractBaseline, func() error {
+		err = admit(func(entry OutputMutationEntry) error {
+			return options.MultiIndexer.withContractBaselineOutput(ctx, options.Store, repo, entry, func() error {
 				// The fence is the pending input state alone: a key-moving save
 				// rewrote it, and only that supersedes the baseline.
 				current, found, err := store.ContractInputStateContext(ctx, repo, "")
@@ -307,8 +348,8 @@ func reconcilePrimaryContractBaseline(ctx context.Context, options ContractFollo
 			return err
 		}
 	}
-	return options.MultiIndexer.withRepositoryMutationLanesFor(ctx, OutputEntryContractBaseline, []string{repo}, func() error {
-		return options.MultiIndexer.withContractBaselineOutput(ctx, options.Store, repo, OutputEntryContractBaseline, func() error {
+	return admit(func(entry OutputMutationEntry) error {
+		err := options.MultiIndexer.withContractBaselineOutput(ctx, options.Store, repo, entry, func() error {
 			current, found, err := store.ContractInputStateContext(ctx, repo, "")
 			if err != nil {
 				return err
@@ -328,6 +369,10 @@ func reconcilePrimaryContractBaseline(ctx context.Context, options ContractFollo
 			}
 			return store.AcceptContractInputMutationWithBaselineContext(ctx, next, graph.ContractBoundaryReceiptBaseline{RepoPrefix: repo, Version: contractBoundaryReceiptVersion, Fingerprint: hex.EncodeToString(digest.Sum(nil))})
 		})
+		if err == nil && onAccepted != nil {
+			onAccepted()
+		}
+		return err
 	})
 }
 
@@ -373,14 +418,28 @@ func (mi *MultiIndexer) beginContractBaseline(repo string) func() {
 }
 
 func (mi *MultiIndexer) contractBaselineActive(repo string) bool {
+	return mi.contractBaselineOwnerCount(repo) > 0
+}
+
+func (mi *MultiIndexer) contractBaselineOwnerCount(repo string) int {
 	mi.contractBaselineMu.Lock()
 	defer mi.contractBaselineMu.Unlock()
-	return mi.contractBaselines[repo] > 0
+	return mi.contractBaselines[repo]
 }
+
+// contractReceiptFactsError reports that an accepted, extracted file has no
+// complete receipt. It depends on the file's bytes and the extraction policy
+// alone, so another attempt cannot succeed before one of them changes.
+type contractReceiptFactsError struct{ err error }
+
+func (e *contractReceiptFactsError) Error() string { return e.err.Error() }
+func (e *contractReceiptFactsError) Unwrap() error { return e.err }
 
 // Durable core rows include resolver and enrichment output and may be ordered
 // differently from the accepted parser result. Reconstruct parser-owned facts
 // from the already verified extractor bytes, without indexing or resolving.
+// With a contractReceiptFactsError, the receipt names the file's source and
+// policy only.
 func collectContractBaselineAcceptedReceipt(ctx context.Context, idx *Indexer, file ContractFollowupFile, accepted ContractAcceptedSource) (contractBoundaryReceipt, error) {
 	if err := ctx.Err(); err != nil {
 		return contractBoundaryReceipt{}, err
@@ -403,7 +462,15 @@ func collectContractBaselineAcceptedReceipt(ctx context.Context, idx *Indexer, f
 	if result == nil {
 		return contractBoundaryReceipt{}, errors.New("accepted extraction incomplete")
 	}
-	return idx.collectContractBoundaryReceipt(ctx, file.Path, file.Language, accepted.Bytes, result)
+	receipt, err := idx.collectContractBoundaryReceipt(ctx, file.Path, file.Language, accepted.Bytes, result)
+	if err == nil || ctx.Err() != nil {
+		return receipt, err
+	}
+	policy, policyErr := contractBoundaryPolicy(idx, file.Language, 0)
+	if policyErr != nil {
+		return contractBoundaryReceipt{}, policyErr
+	}
+	return contractBoundaryReceipt{Version: contractBoundaryReceiptVersion, FilePath: file.Path, Language: file.Language, Source: accepted.SourceFingerprint, Policy: policy}, &contractReceiptFactsError{err}
 }
 
 // withContractBaselineOutput names the contract-only output after its repository
@@ -434,6 +501,5 @@ func (mi *MultiIndexer) withContractBaselineOutput(ctx context.Context, output *
 	if err != nil {
 		return err
 	}
-	defer receipt.Abandon() // Also settles a panic; idempotent after Complete.
 	return runUnderOutputReceipt(receipt, fn)
 }

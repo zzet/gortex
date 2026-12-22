@@ -172,6 +172,8 @@ func admittedManifest(
 // equals HEAD (head_equal, or a path that left the sample) is the committed
 // state, and the committed state is what a path absent from the map means.
 type resolvedManifest struct {
+	// Only manifests loaded from a generation have a fingerprint.
+	fingerprint string
 	// policy is the policy digest every link was admitted under.
 	policy string
 	// entries maps canonical path to its dirty entry.
@@ -293,6 +295,23 @@ func manifestDeltaEntries(parent, next resolvedManifest) []store_sqlite.InputMan
 	return out
 }
 
+// Every batch must account for dependency manifests still waiting to be imported.
+func (m resolvedManifest) importDependencyPrefix() string {
+	var paths []string
+	for p := range m.entries {
+		if dependencyManifestPath(p) {
+			paths = append(paths, p)
+		}
+	}
+	sort.Strings(paths)
+	h := sha256.New()
+	for _, p := range paths {
+		e := m.entries[p]
+		fmt.Fprintf(h, "\x00%s\x00%s\x00%s\x00%s", p, e.State, e.Mode, e.ContentSHA256)
+	}
+	return "partial:" + hex.EncodeToString(h.Sum(nil)) + ":"
+}
+
 // planDelta derives the child's change set from its parent's resolved
 // manifest and its own. headHolds reports whether the commit (HEAD tree) holds
 // a path; it is consulted only for paths whose resolved state is committed on
@@ -326,6 +345,11 @@ func planDelta(parent, next resolvedManifest, headHolds func(string) bool) ([]La
 	if next.dirtyCount() == 0 {
 		return nil, dirtyChainFallbackCleanCheckout
 	}
+	partial := strings.HasPrefix(parent.fingerprint, "partial:")
+	if partial && !strings.HasPrefix(parent.fingerprint, next.importDependencyPrefix()) {
+		// Path deltas miss pending manifests restored to HEAD.
+		return nil, dirtyChainFallbackDependencyManifestChanged
+	}
 	holds := func(p string) bool { return headHolds != nil && headHolds(p) }
 	paths := make(map[string]struct{}, len(parent.entries)+len(next.entries))
 	for p := range parent.entries {
@@ -349,7 +373,7 @@ func planDelta(parent, next resolvedManifest, headHolds func(string) bool) ([]La
 		if manifestEntryOpaque(pe, pDirty) || manifestEntryOpaque(ne, nDirty) {
 			reason = worseChainReason(reason, dirtyChainFallbackSymlinkOrSubmoduleChanged)
 		}
-		if dependencyManifestPath(p) {
+		if dependencyManifestPath(p) && (!partial || pDirty) {
 			reason = worseChainReason(reason, dirtyChainFallbackDependencyManifestChanged)
 		}
 		parentViewHolds := (pDirty && pe.State == store_sqlite.InputManifestPresent) || (!pDirty && holds(p))
@@ -531,7 +555,7 @@ func (b *SparseGenerationBuilder) manifestAdmitter(root string, target source.Co
 	idx := &Indexer{
 		registry:   b.Registry,
 		config:     b.Config,
-		transforms: newTransformPipeline(b.Config.Transforms, b.Registry, b.Logger),
+		transforms: newTransformPipeline(b.Config.Transforms, b.Registry, b.Logger).withCppIgnoreMacros(b.Config.CppIgnoreMacros),
 		logger:     b.Logger,
 		rootPath:   absRoot,
 	}

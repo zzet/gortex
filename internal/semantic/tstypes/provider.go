@@ -232,10 +232,20 @@ func (p *Provider) EnrichRepoContext(ctx context.Context, g graph.Store, repoPre
 			res.DurationMs = time.Since(start).Milliseconds()
 			return res, nil
 		}
+		// A repository withdrawn for removal is not written.
+		release, admitted := semantic.BeginApply(applyCtx)
+		if !admitted {
+			mu.Unlock()
+			cancelApply()
+			markContextPartial(res, semantic.ErrApplyWithdrawn)
+			res.DurationMs = time.Since(start).Milliseconds()
+			return res, nil
+		}
 		// The resume was decided before staging; a file re-parsed since
 		// shows only in the ledger as it is now.
 		resume.revalidate(func() string { return ledgerDigest(g, p.spec, repoPrefix, repoRoot) })
 		applyErr := p.applyStagedFacts(applyCtx, g, repoPrefix, spool, resume, res)
+		release()
 		mu.Unlock()
 		applyCtxErr := context.Cause(applyCtx)
 		cancelApply()

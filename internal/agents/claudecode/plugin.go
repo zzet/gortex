@@ -186,7 +186,9 @@ if ! command -v gortex >/dev/null 2>&1; then
   exit 0
 fi
 
-exec gortex hook "$@"
+# GORTEX_HOOK_PLUGIN lets gortex read the posture from GORTEX_HOOK_MODE;
+# hooks installed by ` + "`gortex install`" + ` ignore that variable.
+GORTEX_HOOK_PLUGIN=1 exec gortex hook "$@"
 `
 
 const pluginReadmeBody = `# Gortex — Claude Code Plugin
@@ -213,11 +215,22 @@ Then add the marketplace and install the plugin:
 ` + "```sh\nclaude plugin marketplace add gortexhq/claude-plugin\nclaude plugin install gortex@gortex\n```" + `
 
 The plugin covers Claude Code's MCP server, workflow skills, sub-agents and
-hooks. Running ` + "`gortex install`" + ` and ` + "`gortex init`" + ` for Claude Code as well
-registers Gortex twice, which duplicates them. To avoid that, pass
-` + "`--agents-skip claude-code`" + ` to both. This also skips the CLAUDE.md blocks and
-the per-repo community skills under ` + "`.claude/skills/generated/`" + `, which the
-plugin does not provide.
+hooks. While it is enabled, ` + "`gortex install`" + ` and ` + "`gortex init`" + ` leave those to
+it and write only what a plugin cannot: the permission rule for the plugin's
+read-only tools, the CLAUDE.md blocks and the per-repo community skills under
+` + "`.claude/skills/generated/`" + `. ` + "`gortex doctor`" + ` reports a setup that registers
+Gortex twice.
+
+## Hook posture
+
+The plugin's hooks run in the default ` + "`deny`" + ` posture. To pick another, set
+` + "`GORTEX_HOOK_MODE`" + ` to ` + "`deny`" + `, ` + "`enrich`" + `, ` + "`consult-unlock`" + ` or ` + "`nudge`" + `
+(the same postures as ` + "`gortex install --hook-mode`" + `), for example in the
+` + "`env`" + ` block of Claude Code's ` + "`settings.json`" + `:
+
+` + "```json\n{ \"env\": { \"GORTEX_HOOK_MODE\": \"enrich\" } }\n```" + `
+
+An unrecognised value is ignored with a warning and the default applies.
 
 ## What this plugin adds
 

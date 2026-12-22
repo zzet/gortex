@@ -123,6 +123,27 @@ type MemoryStore struct {
 	ttl      time.Duration
 	done     chan struct{}
 	doneOnce sync.Once
+	onEvict  func(id string)
+}
+
+// SetOnEvict registers fn to run, outside the store lock, for every
+// session the store drops because its idle TTL passed — by the
+// background sweep or lazily on Get. An explicit Delete does not call
+// it: the caller of Delete already knows. Call before the store is
+// shared.
+func (s *MemoryStore) SetOnEvict(fn func(id string)) {
+	s.mu.Lock()
+	s.onEvict = fn
+	s.mu.Unlock()
+}
+
+func (s *MemoryStore) notifyEvicted(fn func(string), ids []string) {
+	if fn == nil {
+		return
+	}
+	for _, id := range ids {
+		fn(id)
+	}
 }
 
 // NewMemoryStore returns a MemoryStore with the supplied idle TTL.
@@ -184,15 +205,17 @@ func (s *MemoryStore) sweepOnce(now time.Time) int {
 	}
 	cutoff := now.Add(-s.ttl)
 	s.mu.Lock()
-	defer s.mu.Unlock()
-	evicted := 0
+	var evicted []string
 	for id, st := range s.sessions {
 		if st.LastUsed.Before(cutoff) {
 			delete(s.sessions, id)
-			evicted++
+			evicted = append(evicted, id)
 		}
 	}
-	return evicted
+	onEvict := s.onEvict
+	s.mu.Unlock()
+	s.notifyEvicted(onEvict, evicted)
+	return len(evicted)
 }
 
 // Create implements SessionStore.
@@ -218,17 +241,21 @@ func (s *MemoryStore) Get(id string) (SessionState, bool) {
 	}
 	now := time.Now()
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	st, ok := s.sessions[id]
 	if !ok {
+		s.mu.Unlock()
 		return SessionState{}, false
 	}
 	if s.ttl > 0 && now.Sub(st.LastUsed) > s.ttl {
 		delete(s.sessions, id)
+		onEvict := s.onEvict
+		s.mu.Unlock()
+		s.notifyEvicted(onEvict, []string{id})
 		return SessionState{}, false
 	}
 	st.LastUsed = now
 	s.sessions[id] = st
+	s.mu.Unlock()
 	return st, true
 }
 

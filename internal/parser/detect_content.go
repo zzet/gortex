@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"path"
 	"path/filepath"
+	"regexp"
 	"strings"
 )
 
@@ -123,7 +124,12 @@ var ambiguousExtensions = map[string]bool{
 // never a content-backed answer — so a caller that later reads the file
 // must re-detect with the content before choosing an extractor.
 func ExtensionNeedsContentProbe(filePath string) bool {
-	return ambiguousExtensions[strings.ToLower(filepath.Ext(filePath))]
+	return extensionNeedsContentProbe(filepath.Ext(filePath))
+}
+
+func extensionNeedsContentProbe(ext string) bool {
+	// Uppercase .H explicitly selects C++; only lowercase .h is contested.
+	return ext != ".H" && ambiguousExtensions[strings.ToLower(ext)]
 }
 
 // sniffAmbiguous refines the language of a file whose extension maps
@@ -133,7 +139,7 @@ func ExtensionNeedsContentProbe(filePath string) bool {
 // extension is not ambiguous or the probe is inconclusive — the
 // caller then keeps the extension's default mapping.
 func sniffAmbiguous(filePath, ext string, content []byte) (string, bool) {
-	if len(content) == 0 || !ambiguousExtensions[strings.ToLower(ext)] {
+	if len(content) == 0 || !extensionNeedsContentProbe(ext) {
 		return "", false
 	}
 	probe := content
@@ -236,19 +242,28 @@ func hasObjCMarkers(b []byte) bool {
 
 // hasCppMarkers reports whether the content carries a syntax construct
 // that is valid C++ but not C — enough to type an ambiguous `.h`
-// header as C++ rather than C.
+// header as C++ rather than C. Unreal Engine reflection markers count too:
+// a header holding only a USTRUCT or a UENUM class often has none of the
+// other markers, and the C extractor cannot read it.
 func hasCppMarkers(b []byte) bool {
 	for _, m := range []string{
 		"::", "namespace ", "template<", "template <",
 		"public:", "private:", "protected:", "virtual ",
-		"nullptr", "constexpr",
+		"nullptr", "constexpr", "enum class ",
+		".generated.h\"", "GENERATED_BODY(", "GENERATED_USTRUCT_BODY(",
 	} {
 		if bytes.Contains(b, []byte(m)) {
 			return true
 		}
 	}
-	return false
+	// A class or struct exported with a MODULE_API macro is a C++ class
+	// even when its body uses nothing C cannot parse.
+	return bytes.Contains(b, []byte("_API")) && cppExportedTypeHead.Match(b)
 }
+
+// cppExportedTypeHead matches `struct MYLIB_API Name` opening a definition: a
+// base clause, `final` or a brace.
+var cppExportedTypeHead = regexp.MustCompile(`\b(?:class|struct)\s+[A-Z][A-Z0-9_]*_API\s+[A-Za-z_]\w*\s*(?::[^:]|\{|final\b)`)
 
 // hasCFragmentMarkers reports whether a contested-extension file carries an
 // unmistakable C signal — a line-leading C preprocessor directive, or a C block

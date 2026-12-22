@@ -97,24 +97,45 @@ func EmittedJSSourceExts(ext string) []string { return jsTSEmittedSourceExts[ext
 // stops reverting its callers to `unresolved::*` (issue #136). Shared by
 // Resolver.resolveImport and CrossRepoResolver.resolveImport.
 func resolveJSTSImportTarget(getNode func(string) *graph.Node, pathAlias PathAliasResolver, callerFile, importPath string) string {
+	target, _ := jstsImportTargetAndAliasStem(getNode, pathAlias, callerFile, importPath)
+	return target
+}
+
+func jstsImportTargetAndAliasStem(getNode func(string) *graph.Node, pathAlias PathAliasResolver, callerFile, importPath string) (target, alias string) {
 	if !isJSTSPath(callerFile) {
-		return ""
+		return "", ""
 	}
 	spec, symbol := splitImportSpecSymbol(importPath)
 	stem := expandJSTSSpecifier(pathAlias, callerFile, spec)
 	if stem == "" {
-		return ""
+		return "", ""
+	}
+	if !strings.HasPrefix(spec, "./") && !strings.HasPrefix(spec, "../") {
+		alias = graph.JSModuleStem(stem)
 	}
 	file := probeJSTSFile(getNode, stem)
-	if file == "" {
-		return ""
+	if file == nil {
+		return "", alias
 	}
 	if symbol != "" {
-		if symID := file + "::" + symbol; getNode(symID) != nil {
-			return symID
+		local := symbol
+		scope, _ := file.Meta[graph.JSExportScopeMeta].(string)
+		explicit := false
+		if scope != "" {
+			locals, _ := file.Meta[graph.JSLocalExportsMeta].(string)
+			if exported := graph.JSBinding(locals, symbol); exported != "" {
+				local = exported
+				explicit = true
+			}
+		}
+		// Value exports are listed in JSLocalExportsMeta; TypeScript marks
+		// exported types (interfaces, aliases) public instead.
+		if n := getNode(graph.JSExportID(file, local)); n != nil &&
+			(scope == "" || explicit || n.Meta["visibility"] == "public" || graph.IsReExportNode(n)) {
+			return n.ID, alias
 		}
 	}
-	return file
+	return file.ID, alias
 }
 
 // jsTSImportCallerFile returns the importing file's graph path for an
@@ -159,18 +180,23 @@ func expandJSTSSpecifier(pathAlias PathAliasResolver, callerFile, spec string) s
 	return ""
 }
 
-// probeJSTSFile returns the indexed KindFile node ID an extension-stripped
-// stem resolves to — trying an explicit author-written extension first,
+// probeJSTSFile returns the indexed KindFile node a specifier stem resolves
+// to — trying an explicit author-written extension first,
 // then each source extension, then a directory `index.<ext>` barrel — or
-// "" when no indexed file matches.
-func probeJSTSFile(getNode func(string) *graph.Node, stem string) string {
+// nil when no indexed file matches.
+func probeJSTSFile(getNode func(string) *graph.Node, stem string) *graph.Node {
 	if stem == "" {
-		return ""
+		return nil
 	}
-	return probeJSTSFileBy(func(id string) bool {
-		n := getNode(id)
-		return n != nil && n.Kind == graph.KindFile
+	var matched *graph.Node
+	probeJSTSFileBy(func(id string) bool {
+		if n := getNode(id); n != nil && n.Kind == graph.KindFile {
+			matched = n
+			return true
+		}
+		return false
 	}, stem)
+	return matched
 }
 
 func probeJSTSFileBy(isFile func(string) bool, stem string) string {
@@ -194,19 +220,19 @@ func probeJSTSFileBy(isFile func(string) bool, stem string) string {
 		}
 		base := strings.TrimSuffix(stem, ext)
 		for _, srcExt := range jsTSEmittedSourceExts[ext] {
-			if id := base + srcExt; isFile(id) {
-				return id
+			if cand := base + srcExt; isFile(cand) {
+				return cand
 			}
 		}
 	}
 	for _, ext := range jsTSImportExts {
-		if id := stem + ext; isFile(id) {
-			return id
+		if cand := stem + ext; isFile(cand) {
+			return cand
 		}
 	}
 	for _, ext := range jsTSImportExts {
-		if id := stem + "/index" + ext; isFile(id) {
-			return id
+		if cand := stem + "/index" + ext; isFile(cand) {
+			return cand
 		}
 	}
 	return ""
@@ -281,6 +307,12 @@ func splitImportSpecSymbol(importPath string) (spec, symbol string) {
 		return importPath[:i], importPath[i+2:]
 	}
 	return importPath, ""
+}
+
+// SplitImportSpecSymbol is splitImportSpecSymbol for packages that must
+// read an import edge's payload exactly as the resolver does.
+func SplitImportSpecSymbol(importPath string) (spec, symbol string) {
+	return splitImportSpecSymbol(importPath)
 }
 
 // jsTSExt returns the lowercase file extension of p, or "" when none.

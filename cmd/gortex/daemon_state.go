@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -22,6 +23,7 @@ import (
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
 	"github.com/zzet/gortex/internal/indexer"
 	"github.com/zzet/gortex/internal/intern"
+	"github.com/zzet/gortex/internal/killpoint"
 	gortexmcp "github.com/zzet/gortex/internal/mcp"
 	"github.com/zzet/gortex/internal/pathkey"
 	"github.com/zzet/gortex/internal/platform"
@@ -67,6 +69,10 @@ type daemonState struct {
 	// ResolverHelperRegistry without re-deriving the router from the
 	// semantic manager.
 	lspRouter *lsp.Router
+	// eagerLSP reports that enrichment runs the subprocess LSP servers
+	// (semantic.eager_lsp or GORTEX_LSP_EAGER), so it reuses the servers the
+	// startup resolve started.
+	eagerLSP bool
 
 	// overlays is the editor-overlay manager, retained so the HTTP
 	// handler can share the same instance the MCP server uses.
@@ -172,6 +178,7 @@ func buildDaemonStateWithUpgradeCheckpoint(logger *zap.Logger, checkpoint func(s
 		migratedStore:       migrated || storeNeedsRebuild(ss.Graph),
 		resolverLSPRegistry: ss.ResolverLSPRegistry,
 		lspRouter:           ss.LSPRouter,
+		eagerLSP:            cfg.Semantic.Enabled && serverstack.EagerLSPEnabled(cfg.Semantic),
 	}
 	// Bind the initial committed-base publisher to the runtime NewSharedServer
 	// installed. Constructing it here publishes nothing: warmup schedules one
@@ -373,6 +380,9 @@ type warmupTimings struct {
 	// err prevents an incomplete repair from being promoted to enriched by
 	// the outer startup owner even when its context remains live.
 	err               error
+	resolveErr        error // failed startup resolve: still queryable, but warmup_incomplete until a catch-up succeeds
+	masterFailed      bool  // the pre-enrichment (master) resolve failed: only a master + cross-repo rerun clears it
+	enrichErr         error // failed or partial semantic enrichment: reported as detail on enrichment_complete
 	prelude           time.Duration
 	prepareResolve    time.Duration
 	contractRehydrate time.Duration
@@ -547,8 +557,57 @@ func rotateColdInternGeneration(logger *zap.Logger, phase string) int {
 	return released
 }
 
+// initialBaseFirstCopyHold bounds how long watcher start waits for the
+// startup bases' first copy attempts. Until the watchers start, an external
+// save reaches the graph only through the poller, so the cap keeps that
+// post-start window short; past it the watchers start and a base still
+// copying relies on the copy's retries.
+const initialBaseFirstCopyHold = 15 * time.Second
+
 func warmupDaemonState(state *daemonState, logger *zap.Logger, markReady func()) (*indexer.MultiWatcher, *warmupTimings) {
 	return warmupDaemonStateContext(context.Background(), state, logger, markReady, nil)
+}
+
+// buildStartupResolverHelper builds one checkout's resolve-time LSP helper
+// during warmup. Tests swap it to route the helper at a fixture server.
+var buildStartupResolverHelper = serverstack.BuildResolverLSPHelperForRepo
+
+// startupTypeScriptCloseWait caps how long warmup waits for the startup
+// TypeScript servers to stop. Each client shutdown has its own 2 s budget, but
+// the joins after it are not time-bounded; a close still running past this
+// wait finishes in the background, where Router.Close joins it.
+const startupTypeScriptCloseWait = 3 * time.Second
+
+// closeStartupTypeScriptServers stops the router's idle TypeScript language
+// servers at workspaces, the checkouts whose resolver helper looks its server
+// up through the router. A server a caller still has pinned keeps running, and
+// a later resolution starts a new one on demand. Helper-owned pools (a pool
+// size above one) are not router providers and keep their own lifetime. The
+// workspaces close concurrently, and the caller waits at most wait, so one
+// stuck server cannot hold up the rest of warmup.
+func closeStartupTypeScriptServers(router *lsp.Router, workspaces []string, wait time.Duration, logger *zap.Logger) {
+	if router == nil || len(workspaces) == 0 {
+		return
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		var wg sync.WaitGroup
+		for _, workspace := range workspaces {
+			wg.Go(func() { router.CloseCheckoutWorkspace("typescript", workspace) })
+		}
+		wg.Wait()
+	}()
+	timer := time.NewTimer(wait)
+	defer timer.Stop()
+	select {
+	case <-done:
+	case <-timer.C:
+		if logger != nil {
+			logger.Warn("daemon: startup TypeScript server close still running; continuing warmup",
+				zap.Int("workspaces", len(workspaces)), zap.Duration("waited", wait))
+		}
+	}
 }
 
 // Production supplies its daemon-owned context and watcher handoff. The
@@ -566,7 +625,7 @@ func warmupDaemonStateContext(ctx context.Context, state *daemonState, logger *z
 	}
 
 	finishPrelude := startWarmupStep(logger, "prelude")
-	ctx = progress.WithReporter(indexer.WithIndexOrigin(ctx, "daemon_warmup"), progress.Nop{})
+	ctx = progress.WithReporter(indexer.WithAutomaticRecovery(indexer.WithIndexOrigin(ctx, "daemon_warmup")), progress.Nop{})
 	// BeginParallelBatch / EndBatch tells every per-repo Indexer
 	// constructed inside the loop to skip both the graph-wide
 	// derivation passes (InferImplements / InferOverrides /
@@ -585,6 +644,16 @@ func warmupDaemonStateContext(ctx context.Context, state *daemonState, logger *z
 			// passes. The topology callback still joins workers and seals its
 			// coordinated bulk connection before returning.
 			state.multiIndexer.ResetBatch()
+		}
+	}()
+	defer func() {
+		// Registered ahead of the deferred-pass join below, so it runs after
+		// that join. A graceful stop must not leave a contracts bit that
+		// forces a re-parse on the next start.
+		if ctx.Err() != nil {
+			if n := state.multiIndexer.SettleContractBitsOnGracefulStop(); n > 0 {
+				logger.Info("daemon: graceful stop settled owed contract passes", zap.Int("repos", n))
+			}
 		}
 	}()
 	finishBatch()
@@ -606,14 +675,40 @@ func warmupDaemonStateContext(ctx context.Context, state *daemonState, logger *z
 	removedDuplicates := healDuplicateRepos(state.configManager.Global(), logger)
 	finishHeal(zap.Int("removed", removedDuplicates))
 
+	var protected map[string]bool
+	if state.lifecycle != nil {
+		var err error
+		protected, err = state.lifecycle.RecoverPublishedBareOwners(ctx)
+		if err != nil {
+			if protected == nil {
+				timings.err = fmt.Errorf("inspect pending bare-root owners: %w", err)
+				return nil, timings
+			}
+			logger.Warn("daemon: bare-root owner recovery pending", zap.Error(err))
+		}
+	}
 	configuredRepos := state.configManager.Global().ReposSnapshot()
+	// A repository whose interrupted untrack Seed is holding back still sits in
+	// the configuration file until the post-ready release removes it. Skip it
+	// before ExpectRepos and before loading so it is never recorded as a failed
+	// load in this process; keep its prefix in the orphan-scan known set below
+	// so orphan maintenance does not synchronously purge it during warmup.
+	var pendingCleanup map[string]bool
+	if state.lifecycle != nil {
+		pendingCleanup = state.lifecycle.HeldRepositoryCleanupPrefixes()
+		if len(pendingCleanup) > 0 {
+			configuredRepos = slices.DeleteFunc(configuredRepos, func(entry config.RepoEntry) bool {
+				return pendingCleanup[indexer.EffectiveRepoPrefix(state.configManager, entry)]
+			})
+		}
+	}
 	// Every configured entry reads as loading, including one that prefix
 	// resolution below skips; the settle loop after the job loop ends that one
 	// as failed with the prefix's owner. Re-announced after the duplicate heal
 	// above, which can drop a second spelling of one directory the boot-time
 	// announcement still held.
 	state.multiIndexer.ExpectRepos(configuredRepos)
-	repos := state.multiIndexer.ResolveConfiguredRepos(ctx, configuredRepos)
+	repos := resolveLoadableRepos(ctx, state, configuredRepos, protected)
 
 	// Purge orphaned repo prefixes BEFORE the warmup loop re-registers the
 	// tracked repos, while the store still reflects the prior run's state. A
@@ -638,6 +733,12 @@ func warmupDaemonStateContext(ctx context.Context, state *daemonState, logger *z
 			finishScan := startWarmupStep(logger, "orphan_prefix_scan", zap.Int("repos", len(repos)))
 			// A rejected collision still names a configured prefix, not an orphan.
 			known := warmupKnownPrefixes(state.configManager, state.multiIndexer, state.configManager.Global().ReposSnapshot(), repos)
+			for prefix := range protected {
+				known = append(known, prefix)
+			}
+			for prefix := range pendingCleanup {
+				known = append(known, prefix)
+			}
 			orphans := orphaner.OrphanRepoPrefixes(known)
 			orphanCount = len(orphans)
 			finishScan(zap.Int("orphans", orphanCount))
@@ -683,6 +784,10 @@ func warmupDaemonStateContext(ctx context.Context, state *daemonState, logger *z
 	// resolver asks for a supported edge resolution. Time helper construction
 	// separately so repository discovery is visible even when no server starts.
 	finishHelpers := startWarmupStep(logger, "resolver_helper_registration", zap.Int("repos", len(repos)))
+	// The checkouts whose resolver helper is router-backed TypeScript: the
+	// language servers the startup resolve starts there are closed after it,
+	// unless eager LSP enrichment is about to use them again.
+	var startupTypeScriptWorkspaces []string
 	if state.resolverLSPRegistry != nil && state.lspRouter != nil {
 		poolSize := lsp.ResolverPoolSizeFromEnv(1)
 		registered, skipped, tsRepos, pythonRepos := 0, 0, 0, 0
@@ -697,7 +802,7 @@ func warmupDaemonStateContext(ctx context.Context, state *daemonState, logger *z
 				finishHelper(zap.String("outcome", "invalid_path"), zap.Error(err))
 				continue
 			}
-			helper, specs := serverstack.BuildResolverLSPHelperForRepo(state.lspRouter, absRoot, poolSize, logger)
+			helper, specs := buildStartupResolverHelper(state.lspRouter, absRoot, poolSize, logger)
 			if helper == nil {
 				skipped++
 				finishHelper(zap.String("outcome", "skipped"))
@@ -711,7 +816,10 @@ func warmupDaemonStateContext(ctx context.Context, state *daemonState, logger *z
 				switch spec {
 				case "typescript-language-server", "tsgo":
 					tsRepos++
-				case "pyright", "pyrefly":
+					if poolSize <= 1 && !state.eagerLSP {
+						startupTypeScriptWorkspaces = append(startupTypeScriptWorkspaces, absRoot)
+					}
+				case "pyright", "pyrefly", "ty":
 					pythonRepos++
 				}
 			}
@@ -793,13 +901,14 @@ func warmupDaemonStateContext(ctx context.Context, state *daemonState, logger *z
 		changed: &changedRepos, files: &filesReindexed, unknown: &scopeUnknown,
 		prefixes: &changedPrefixes, frontier: deltaFrontier,
 	}
-	// walRetries holds repositories whose load was refused by the warmup WAL
-	// boundary. The refusal is transient — the reclaim was blocked by the other
-	// parallel loads — so they stay loading and are retried one at a time once
+	// walRetries holds repositories whose load the parallel burst refused for
+	// a transient reason (warmupRetryable): the WAL boundary's reclaim was
+	// blocked by the other loads, or the root's identity observation missed its
+	// deadline behind them. They stay loading and are retried one at a time once
 	// the parallel phase has drained, instead of ending failed until restart.
 	var walRetries warmupWALRetries
 	// runRepoJob loads one repository and ends its load state, unless
-	// deferrable and the WAL boundary refused it: then the repository stays
+	// deferrable and the load was refused for a transient reason: then it stays
 	// loading and is queued on walRetries. The retry (deferrable false)
 	// re-enters the record the first attempt left loading.
 	runRepoJob := func(batchCtx context.Context, entry config.RepoEntry, deferrable bool) {
@@ -833,7 +942,7 @@ func warmupDaemonStateContext(ctx context.Context, state *daemonState, logger *z
 		priorMtimes := warmupPriorMtimes(state, entry, logger)
 		pathFn, loadErr := warmupLoadRepo(batchCtx, accounting, state, entry, priorMtimes, deferrable, logger)
 		jobErr = loadErr
-		if deferrable && warmupWALRetryable(batchCtx, loadErr) {
+		if deferrable && warmupRetryable(batchCtx, loadErr) {
 			deferred = true
 			walRetries.add(entry, loadErr)
 		}
@@ -882,9 +991,12 @@ func warmupDaemonStateContext(ctx context.Context, state *daemonState, logger *z
 		close(jobs)
 		wg.Wait()
 		walRetries.run(batchCtx, func(entry config.RepoEntry) {
-			logger.Info("daemon: retrying warmup repository after WAL pressure",
+			logger.Info("daemon: retrying warmup repository after a transient refusal",
 				zap.String("path", entry.Path))
-			runRepoJob(batchCtx, entry, false)
+			// Only this serial attempt gets the longer identity budget; the
+			// parallel burst and every other track keep the default. It runs
+			// under batchCtx: run's pass deadline only stops new retries.
+			runRepoJob(indexer.WithIdentityBudget(batchCtx, warmupRetryIdentityBudget), entry, false)
 		}, func(entry config.RepoEntry, reason error) {
 			state.multiIndexer.FinishRepoLoad(entry.Path, reason)
 		})
@@ -1008,13 +1120,50 @@ func warmupDaemonStateContext(ctx context.Context, state *daemonState, logger *z
 	})
 	needsRebuild := storeNeedsRebuild(state.graph)
 	forcedFullResolve := warmupFullResolveForced()
+	// Workspace passes an interrupted startup still owed join this one's
+	// changed set (daemon_warmup_work.go). Then record what this startup
+	// owes before any of it runs; the record goes after the end-of-batch
+	// passes.
+	globalWork := newWarmupGlobalWork(state.graph, logger)
+	defer globalWork.settle(ctx)
+	// Owed passes are kept for every configured repository, loaded or not:
+	// one that failed to load this startup still owes them, and begin below
+	// rewrites the record from this set.
+	configuredPrefixes := make(map[string]struct{}, len(repos))
+	for _, prefix := range warmupKnownPrefixes(state.configManager, state.multiIndexer, configuredRepos, repos) {
+		configuredPrefixes[prefix] = struct{}{}
+	}
+	resumedRepos, resumedWhole, resumedGlobal := globalWork.resume(func(prefix string) bool {
+		if _, ok := configuredPrefixes[prefix]; ok {
+			return true
+		}
+		return state.multiIndexer.GetIndexer(prefix) != nil
+	})
+	if resumedGlobal && !resumedWhole && len(resumedRepos) == 0 {
+		// Every repository it named is gone; nothing is owed any more.
+		globalWork.end()
+		resumedGlobal = false
+	}
+	if resumedGlobal {
+		anyChanged = true
+		if resumedWhole {
+			scopeUnknown.Store(true)
+		}
+		for _, prefix := range resumedRepos {
+			changed[prefix] = struct{}{}
+		}
+	}
+	if anyChanged {
+		globalWork.begin(changed, scopeUnknown.Load() || needsRebuild)
+	}
 	deltaPlans, deltaFiles, exactWarmDelta := deltaFrontier.snapshot(
 		int(changedRepos.Load()), scopeUnknown.Load(),
 	)
 	// The exact file frontier must not bypass lifecycle-wide safety signals or
 	// the operator override. These conditions already force a full master
-	// scope below; apply them to the branch selector too.
-	exactWarmDelta = exactWarmDelta && len(deltaFiles) > 0 && !needsRebuild && !forcedFullResolve
+	// scope below; apply them to the branch selector too. Resumed workspace
+	// passes are owed per repository, not per changed file.
+	exactWarmDelta = exactWarmDelta && len(deltaFiles) > 0 && !needsRebuild && !forcedFullResolve && !resumedGlobal
 	logger.Info("daemon: warmup delta frontier",
 		zap.Bool("exact", exactWarmDelta),
 		zap.Bool("forced_full_resolve", forcedFullResolve),
@@ -1113,6 +1262,7 @@ func warmupDaemonStateContext(ctx context.Context, state *daemonState, logger *z
 		resolveTimer := newWarmupResolveTimer(logger)
 		timedReady := resolveTimer.ready(markReady)
 		var resolveErr error
+		killpoint.Reached("warmup_resolve")
 		if exactWarmDelta {
 			resolveErr = state.multiIndexer.RunPreEnrichResolveFiles(ctx, deltaFiles, timedReady)
 		} else {
@@ -1128,6 +1278,8 @@ func warmupDaemonStateContext(ctx context.Context, state *daemonState, logger *z
 				zap.Any("timing", state.lspRouter.TimingStats().Sub(lspBefore)))
 		}
 		if resolveErr != nil {
+			timings.resolveErr = resolveErr
+			timings.masterFailed = true
 			resolveOK = false
 			exactWarmDelta = false
 			scopeUnknown.Store(true)
@@ -1141,6 +1293,10 @@ func warmupDaemonStateContext(ctx context.Context, state *daemonState, logger *z
 			"elapsed_ms": time.Since(phaseStart).Milliseconds(),
 		})
 	}
+
+	// The startup resolve is done with its TypeScript language servers; free
+	// them before enrichment instead of after the idle reaper's timeout.
+	closeStartupTypeScriptServers(state.lspRouter, startupTypeScriptWorkspaces, startupTypeScriptCloseWait, logger)
 
 	// The resolve phase is over: parked enrichment applies may now take the
 	// ResolveMutex without contending the warmup resolver.
@@ -1156,6 +1312,7 @@ func warmupDaemonStateContext(ctx context.Context, state *daemonState, logger *z
 	if markReady != nil && resolveOK {
 		markReady()
 	}
+	killpoint.Reached("deferred_passes")
 
 	// Drain deferred per-repo passes (semantic enrich / contract
 	// extract+commit). These finish after ready: enrichment is a precision
@@ -1181,6 +1338,7 @@ func warmupDaemonStateContext(ctx context.Context, state *daemonState, logger *z
 		// prefixed strings after the main parse generation was released. Every
 		// deferred lane is joined here, so rotate that tail generation too.
 		rotateColdInternGeneration(logger, "deferred_passes_all")
+		timings.enrichErr = deferredResult.EnrichErr
 		timings.enrichScheduled = deferredResult.EnrichScheduled
 		timings.enrich = time.Since(phaseStart)
 		logger.Info("daemon: warmup phase done",
@@ -1289,7 +1447,11 @@ func warmupDaemonStateContext(ctx context.Context, state *daemonState, logger *z
 				zap.Int("contract_edges", reconciled))
 		case warmGlobalResolveFull:
 			if err := state.multiIndexer.RunGlobalResolveContext(ctx); err != nil && ctx.Err() == nil {
+				timings.resolveErr = err
+				resolveOK = false
 				logger.Warn("daemon: warmup global resolve incomplete", zap.Error(err))
+			} else if err == nil {
+				resolveOK = timings.crossCatchupSucceeded(logger)
 			}
 		}
 		fullCrossRepo := globalResolveAction == warmGlobalResolveFull
@@ -1371,10 +1533,13 @@ func warmupDaemonStateContext(ctx context.Context, state *daemonState, logger *z
 			zap.Int("contract_edges", reconciled))
 	case warmGlobalResolveFull:
 		if err := state.multiIndexer.RunGlobalResolveContext(ctx); err != nil {
+			timings.resolveErr = err
 			resolveOK = false
 			if ctx.Err() == nil {
 				logger.Warn("daemon: warmup post-batch resolve incomplete", zap.Error(err))
 			}
+		} else {
+			resolveOK = timings.crossCatchupSucceeded(logger)
 		}
 		logger.Info("daemon: post-batch workspace eligibility change forced full cross-repo catch-up")
 	}
@@ -1385,6 +1550,11 @@ func warmupDaemonStateContext(ctx context.Context, state *daemonState, logger *z
 	publishReadinessPhase(state, "end_batch_done", true, map[string]any{
 		"elapsed_ms": time.Since(phaseStart).Milliseconds(),
 	})
+	if anyChanged && resolveOK {
+		// The workspace passes this startup owed have run. A failed resolve
+		// keeps the record, so the next start runs them again.
+		globalWork.end()
+	}
 
 	// Seed module-derived edges before releasing base copies so committed
 	// bases include them. This runs after readiness and before watcher startup.
@@ -1425,6 +1595,33 @@ func warmupDaemonStateContext(ctx context.Context, state *daemonState, logger *z
 	}
 	state.basePublisher.BeginDraining()
 
+	// Hold the watchers until each startup base's first copy attempt has
+	// committed or yielded (#1050). A copy yields to any queued writer, and the
+	// watchers' point reindexes are the writers that made it yield; started
+	// first, they turned nearly every startup copy into a full re-parse. The
+	// hold covers every queued base, not only the first, because the queue
+	// drains one repository at a time and a base still waiting would meet the
+	// same writers. initialBaseFirstCopyHold bounds it; a base it cuts off
+	// still has the copy's retries. Edits made meanwhile reach the graph as
+	// they do during the rest of warmup.
+	finishFirstCopies := startWarmupStep(logger, "initial_base_first_copy")
+	holdCtx, cancelHold := context.WithTimeout(ctx, initialBaseFirstCopyHold)
+	holdErr := state.basePublisher.JoinFirstCopyAttempts(holdCtx)
+	cancelHold()
+	if ctx.Err() != nil {
+		finishFirstCopies(zap.String("outcome", "cancelled"))
+		return nil, timings
+	}
+	switch {
+	case holdErr == nil:
+		finishFirstCopies(zap.String("outcome", "settled"))
+	case errors.Is(holdErr, context.DeadlineExceeded):
+		finishFirstCopies(zap.String("outcome", "hold_limit"), zap.Duration("limit", initialBaseFirstCopyHold),
+			zap.Int("pending", state.basePublisher.Pending()))
+	default:
+		finishFirstCopies(zap.String("outcome", "not_held"), zap.Error(holdErr))
+	}
+
 	finishWatchers := startWarmupStep(logger, "watcher_start")
 	watchCfgs := make(map[string]config.WatchConfig)
 	for prefix := range state.multiIndexer.AllMetadata() {
@@ -1462,6 +1659,10 @@ func warmupDaemonStateContext(ctx context.Context, state *daemonState, logger *z
 		state.mcpServer.SetWatcher(mw)
 		srv := state.mcpServer
 		mw.OnDegraded(func(reason string) {
+			if reason == "" {
+				srv.ClearWatchDegraded()
+				return
+			}
 			srv.PublishReadiness("degraded", true, map[string]any{"watch_degraded": reason})
 		})
 	}
@@ -1838,4 +2039,18 @@ func warmupKnownPrefixes(cm *config.ConfigManager, mi *indexer.MultiIndexer, con
 		add(entry)
 	}
 	return known
+}
+
+// resolveLoadableRepos is the set of configured entries a load may run for:
+// one root per prefix, bare roots mapped to their HEAD worktree, and prefixes
+// still held by a pending bare-root owner left out. Warmup and the background
+// retry of failed repositories both load from it.
+func resolveLoadableRepos(ctx context.Context, state *daemonState, configured []config.RepoEntry, protected map[string]bool) []config.RepoEntry {
+	repos := state.multiIndexer.ResolveConfiguredRepos(ctx, configured)
+	if len(protected) != 0 {
+		repos = slices.DeleteFunc(repos, func(entry config.RepoEntry) bool {
+			return protected[indexer.EffectiveRepoPrefix(state.configManager, entry)]
+		})
+	}
+	return repos
 }

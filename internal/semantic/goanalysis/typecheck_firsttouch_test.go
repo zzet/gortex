@@ -1,9 +1,12 @@
 package goanalysis
 
 import (
+	"context"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -239,4 +242,255 @@ func TestExportRelistIsBoundedPerFiles(t *testing.T) {
 	require.True(t, p.scheduleExportRelist(st, roots, []string{"example.com/relist/leaf"}), "changed files: again")
 	st.mu.Unlock()
 	p.waitExportRelists()
+}
+
+// stripRelistTrailingFlags copies flags and trims trailing -buildvcs=false and
+// -trimpath elements added by runListing so callers can compare priority flag
+// slices directly without string-joining quoted -toolexec paths.
+func stripRelistTrailingFlags(flags []string) []string {
+	out := append([]string(nil), flags...)
+	for len(out) > 0 && (out[len(out)-1] == "-buildvcs=false" || out[len(out)-1] == "-trimpath") {
+		out = out[:len(out)-1]
+	}
+	return out
+}
+
+// waitExportRelistsBounded waits for scheduled export relists to finish within
+// timeout; on timeout it closes the provider and joins the waiter goroutine so
+// no goroutines or timers leak on failure.
+func waitExportRelistsBounded(t *testing.T, p *Provider, timeout time.Duration) {
+	t.Helper()
+	done := make(chan struct{})
+	go func() {
+		p.waitExportRelists()
+		close(done)
+	}()
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case <-done:
+	case <-timer.C:
+		_ = p.Close()
+		<-done
+		t.Fatalf("timed out after %v waiting for export relists to finish", timeout)
+	}
+}
+
+// TestExportRelistRetriesAStalledBackgroundListingAtNormalPriority: a
+// background export relist that makes no progress within the stall deadline
+// (starved at low scheduling priority) is canceled and retried once at normal
+// priority, even if the stall occurs on the final attempt after prior
+// interactive preemptions, restoring cached export hits for subsequent passes.
+func TestExportRelistRetriesAStalledBackgroundListingAtNormalPriority(t *testing.T) {
+	t.Setenv("GORTEX_WINDOWS_LOWPRIO_TOOLEXEC", "")
+	background, normal := warmupBuildFlags(t.Context()), targetedWarmupBuildFlags()
+	if slices.Equal(background, normal) {
+		t.Skip("background and normal priority listings are indistinguishable on this host")
+	}
+
+	t.Run("stalled_then_recovers", func(t *testing.T) {
+		root, leaf, broken := relistChainFixture(t)
+		p := newTestProvider(t)
+		p.warm.quiet = 10 * time.Millisecond
+		p.warm.stall = 200 * time.Millisecond
+		t.Cleanup(func() {
+			_ = p.Close()
+			p.waitExportRelists()
+		})
+
+		fixtureStamp := time.Now().Add(-time.Minute)
+		writeLeaf := func(content string) {
+			t.Helper()
+			writeFile(t, root, "leaf/leaf.go", content)
+			require.NoError(t, os.Chtimes(filepath.Join(root, "leaf/leaf.go"), fixtureStamp, fixtureStamp))
+			fixtureStamp = fixtureStamp.Add(time.Second)
+		}
+		for _, rel := range []string{"mid/mid.go", "top/top.go"} {
+			require.NoError(t, os.Chtimes(filepath.Join(root, rel), fixtureStamp, fixtureStamp))
+		}
+
+		writeLeaf(broken)
+		retentionPass(t, p, root, relistTopHandle, false, "top while leaf is broken")
+		st := retainedState(t, p, root)
+		func() {
+			st.mu.Lock()
+			defer st.mu.Unlock()
+			require.Empty(t, st.meta["example.com/relist/leaf"].ExportFile, "fixture: leaf listed without export data")
+			require.Empty(t, st.meta["example.com/relist/mid"].ExportFile, "fixture: mid listed without export data")
+		}()
+
+		writeLeaf(leaf)
+
+		var (
+			mu                  sync.Mutex
+			backgroundCalls     int
+			stalledWithDeadline bool
+			normalRetries       int
+		)
+		p.packagesLoad = func(cfg *packages.Config, patterns ...string) ([]*packages.Package, error) {
+			if warmupListingFlags(cfg) {
+				trimmed := stripRelistTrailingFlags(cfg.BuildFlags)
+				switch {
+				case slices.Equal(trimmed, background):
+					mu.Lock()
+					backgroundCalls++
+					first := backgroundCalls == 1
+					mu.Unlock()
+					if first {
+						<-cfg.Context.Done()
+						mu.Lock()
+						stalledWithDeadline = errors.Is(context.Cause(cfg.Context), errWarmupListingStalled)
+						mu.Unlock()
+						return nil, cfg.Context.Err()
+					}
+				case slices.Equal(trimmed, normal):
+					mu.Lock()
+					normalRetries++
+					mu.Unlock()
+				}
+			}
+			return packages.Load(cfg, patterns...)
+		}
+
+		c := retentionPass(t, p, root, relistTopHandle, true, "edit undone")
+		require.Equal(t, 2, c.SourceDependencies, "leaf and mid are checked from source: counters=%+v", *c)
+		require.Equal(t, 1, c.RelistScheduled, "the pass compiled: one relist: counters=%+v", *c)
+
+		waitExportRelistsBounded(t, p, 30*time.Second)
+
+		func() {
+			mu.Lock()
+			defer mu.Unlock()
+			require.Equal(t, 1, backgroundCalls, "one stalled background relist attempt")
+			require.True(t, stalledWithDeadline, "background relist must be canceled with errWarmupListingStalled")
+			require.Equal(t, 1, normalRetries, "stalled background relist must retry once at normal priority")
+		}()
+		func() {
+			st.mu.Lock()
+			defer st.mu.Unlock()
+			require.False(t, st.relistRunning, "relistRunning must clear after escalated relist finishes")
+			require.NotEmpty(t, st.meta["example.com/relist/leaf"].ExportFile, "escalated relist restored leaf export data")
+			require.NotEmpty(t, st.meta["example.com/relist/mid"].ExportFile, "escalated relist restored mid export data")
+		}()
+
+		c = retentionPass(t, p, root, relistTopHandle, true, "after escalated relist")
+		require.Equal(t, 0, c.SourceDependencies, "nothing is checked from source after escalated relist")
+		require.Equal(t, 1, c.ClosureHits)
+		require.Equal(t, 0, c.ClosureMisses)
+		require.Empty(t, c.Bypass)
+		require.Equal(t, 0, c.RelistScheduled)
+	})
+
+	t.Run("stalled_on_final_attempt_after_preemptions", func(t *testing.T) {
+		root, leaf, broken := relistChainFixture(t)
+		p := newTestProvider(t)
+		p.warm.quiet = 10 * time.Millisecond
+		p.warm.stall = 200 * time.Millisecond
+		t.Cleanup(func() {
+			_ = p.Close()
+			p.waitExportRelists()
+		})
+
+		fixtureStamp := time.Now().Add(-time.Minute)
+		writeLeaf := func(content string) {
+			t.Helper()
+			writeFile(t, root, "leaf/leaf.go", content)
+			require.NoError(t, os.Chtimes(filepath.Join(root, "leaf/leaf.go"), fixtureStamp, fixtureStamp))
+			fixtureStamp = fixtureStamp.Add(time.Second)
+		}
+		for _, rel := range []string{"mid/mid.go", "top/top.go"} {
+			require.NoError(t, os.Chtimes(filepath.Join(root, rel), fixtureStamp, fixtureStamp))
+		}
+
+		writeLeaf(broken)
+		retentionPass(t, p, root, relistTopHandle, false, "top while leaf is broken")
+		st := retainedState(t, p, root)
+		func() {
+			st.mu.Lock()
+			defer st.mu.Unlock()
+			require.Empty(t, st.meta["example.com/relist/leaf"].ExportFile, "fixture: leaf listed without export data")
+			require.Empty(t, st.meta["example.com/relist/mid"].ExportFile, "fixture: mid listed without export data")
+		}()
+
+		writeLeaf(leaf)
+
+		var (
+			mu                  sync.Mutex
+			preemptedCalls      int
+			preemptedCanceled   int
+			stalledCalls        int
+			stalledWithDeadline bool
+			normalRetries       int
+		)
+		p.packagesLoad = func(cfg *packages.Config, patterns ...string) ([]*packages.Package, error) {
+			if warmupListingFlags(cfg) {
+				trimmed := stripRelistTrailingFlags(cfg.BuildFlags)
+				switch {
+				case slices.Equal(trimmed, background):
+					mu.Lock()
+					preempt := preemptedCalls < maxRelistAttempts-1
+					if preempt {
+						preemptedCalls++
+					}
+					mu.Unlock()
+					if preempt {
+						endLoad := p.beginCompilerLoad(root)
+						endLoad()
+						if cfg.Context.Err() != nil {
+							mu.Lock()
+							preemptedCanceled++
+							mu.Unlock()
+						}
+						return nil, cfg.Context.Err()
+					}
+					mu.Lock()
+					stalledCalls++
+					firstStall := stalledCalls == 1
+					mu.Unlock()
+					if firstStall {
+						<-cfg.Context.Done()
+						mu.Lock()
+						stalledWithDeadline = errors.Is(context.Cause(cfg.Context), errWarmupListingStalled)
+						mu.Unlock()
+						return nil, cfg.Context.Err()
+					}
+				case slices.Equal(trimmed, normal):
+					mu.Lock()
+					normalRetries++
+					mu.Unlock()
+				}
+			}
+			return packages.Load(cfg, patterns...)
+		}
+
+		c := retentionPass(t, p, root, relistTopHandle, true, "edit undone")
+		require.Equal(t, 2, c.SourceDependencies, "leaf and mid are checked from source: counters=%+v", *c)
+		require.Equal(t, 1, c.RelistScheduled, "the pass compiled: one relist: counters=%+v", *c)
+
+		waitExportRelistsBounded(t, p, 30*time.Second)
+
+		func() {
+			mu.Lock()
+			defer mu.Unlock()
+			require.Equal(t, maxRelistAttempts-1, preemptedCalls, "prior background attempts were preempted")
+			require.Equal(t, maxRelistAttempts-1, preemptedCanceled, "each preemption canceled the listing context")
+			require.Equal(t, 1, stalledCalls, "final background attempt hit the stall path")
+			require.True(t, stalledWithDeadline, "stalled final attempt must be canceled with errWarmupListingStalled")
+			require.Equal(t, 1, normalRetries, "stalled final attempt must still get one normal-priority retry")
+		}()
+		func() {
+			st.mu.Lock()
+			defer st.mu.Unlock()
+			require.False(t, st.relistRunning, "relistRunning must clear after escalated relist finishes")
+			require.NotEmpty(t, st.meta["example.com/relist/leaf"].ExportFile, "escalated relist restored leaf export data")
+			require.NotEmpty(t, st.meta["example.com/relist/mid"].ExportFile, "escalated relist restored mid export data")
+		}()
+
+		c = retentionPass(t, p, root, relistTopHandle, true, "after escalated relist")
+		require.Equal(t, 0, c.SourceDependencies, "nothing is checked from source after escalated relist")
+		require.Equal(t, 1, c.ClosureHits)
+		require.Equal(t, 0, c.ClosureMisses)
+		require.Empty(t, c.Bypass)
+		require.Equal(t, 0, c.RelistScheduled)
+	})
 }

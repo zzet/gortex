@@ -24,3 +24,25 @@ func TestContractAnalysisBlockLoadsFromDaemonConfig(t *testing.T) {
 	assert.Equal(t, ContractAnalysisConfig{LinkedPolicy: "eager", LinkedIdleWindow: "2s"}, cfg.ContractAnalysis)
 	assert.Equal(t, ContractAnalysisConfig{}, Default().ContractAnalysis, "an absent block leaves the shipped policy to its consumer")
 }
+
+// TestViewsSupersededChainRetentionLoads: the retention window is read from
+// the daemon's views block, a negative value survives decoding (it means
+// "keep none"), and an absent key stays zero so the lifecycle takes its
+// shipped window.
+func TestViewsSupersededChainRetentionLoads(t *testing.T) {
+	for _, tc := range []struct {
+		yaml string
+		want int
+	}{
+		{"views:\n  superseded_chain_retention: 5\n", 5},
+		{"views:\n  superseded_chain_retention: -1\n", -1},
+		{"views:\n  retain_inactive: 24h\n", 0},
+	} {
+		path := filepath.Join(t.TempDir(), ".gortex.yaml")
+		require.NoError(t, os.WriteFile(path, []byte(tc.yaml), 0o644))
+		assert.Empty(t, UnknownWorkspaceKeys(path), tc.yaml)
+		cfg, err := Load(path)
+		require.NoError(t, err)
+		assert.Equal(t, tc.want, cfg.Views.SupersededChainRetention, tc.yaml)
+	}
+}

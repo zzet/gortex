@@ -129,7 +129,7 @@ func PinSharedRepoLocalSlugs(gc *GlobalConfig, markerPath string, hostsRemote fu
 	if len(pinned) > 0 {
 		gc.repoRevision++
 		gc.publishRepoViewLocked()
-		if gc.ConfigPath() != "" {
+		if gc.configPathLocked() != "" {
 			saveErr = saveGlobalConfigLocked(gc)
 		}
 	}

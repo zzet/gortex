@@ -4,6 +4,13 @@ package graph
 // Payload fields such as confidence, provenance, and Meta deliberately do not
 // participate: callers fetch the current row by this key and compare its full
 // persisted payload separately.
+//
+// Call-site discriminators that only live in Meta (for example a JS/TS
+// receiver_name on unresolved::*.from) are invisible here, so same-line
+// calls that share From/To/Kind/FilePath/Line collapse before resolution.
+// Extractors that need those calls to survive staging must encode the
+// discriminator in a key field — typically To (`unresolved::Buffer.from`
+// vs `unresolved::Array.from`).
 type EdgeIdentity struct {
 	From     string
 	To       string
@@ -44,19 +51,22 @@ func (g *Graph) FindEdgesByIdentities(identities []EdgeIdentity) map[EdgeIdentit
 	}
 
 	seen := make(map[EdgeIdentity]struct{}, len(identities))
-	byShard := make(map[*shard][]EdgeIdentity)
-	for _, identity := range identities {
+	// Keep positions in the caller's slice rather than copying the full
+	// identity into each shard bucket.
+	byShard := make(map[*shard][]int)
+	for i, identity := range identities {
 		if _, duplicate := seen[identity]; duplicate {
 			continue
 		}
 		seen[identity] = struct{}{}
 		s := g.shardFor(identity.From)
-		byShard[s] = append(byShard[s], identity)
+		byShard[s] = append(byShard[s], i)
 	}
 
-	for s, keys := range byShard {
+	for s, indexes := range byShard {
 		s.mu.RLock()
-		for _, identity := range keys {
+		for _, i := range indexes {
+			identity := identities[i]
 			positions := s.outEdgeIdx[identity.From]
 			position, ok := positions[hashEdgeKey(edgeKey(identity))]
 			if !ok {

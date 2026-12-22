@@ -172,8 +172,9 @@ func TestResolveAll_InternalCall(t *testing.T) {
 // bare-name call to the sole same-file or same-package definition is
 // grammar-grounded and structurally unambiguous, so it must be stamped
 // ast_resolved (above the name-only tier find_usages suppresses by default).
-// Ambiguous picks and non-call edges stay untagged so suppression can still
-// drop them.
+// Ambiguous picks and non-call edges are stamped text_matched explicitly so
+// adaptive selection can drop them as known name matches instead of treating
+// them as indeterminate legacy bindings.
 func TestResolveFunctionCall_UniqueBareCallTier(t *testing.T) {
 	t.Run("same-file unique call is ast_resolved", func(t *testing.T) {
 		g := graph.New()
@@ -189,7 +190,7 @@ func TestResolveFunctionCall_UniqueBareCallTier(t *testing.T) {
 		assert.Equal(t, graph.OriginASTResolved, e.Origin, "unique same-file call must be ast_resolved")
 	})
 
-	t.Run("ambiguous same-package pick stays untagged", func(t *testing.T) {
+	t.Run("ambiguous same-package pick is stamped text_matched", func(t *testing.T) {
 		g := graph.New()
 		g.AddNode(&graph.Node{ID: "pkg/a.go", Kind: graph.KindFile, Name: "a.go", FilePath: "pkg/a.go", Language: "go"})
 		g.AddNode(&graph.Node{ID: "pkg/b.go", Kind: graph.KindFile, Name: "b.go", FilePath: "pkg/b.go", Language: "go"})
@@ -204,8 +205,109 @@ func TestResolveFunctionCall_UniqueBareCallTier(t *testing.T) {
 
 		New(g).ResolveAll()
 
-		assert.Equal(t, "", e.Origin,
-			"an ambiguous same-package pick must stay untagged so suppression can drop it")
+		assert.Equal(t, graph.OriginTextMatched, e.Origin,
+			"an ambiguous same-package pick must be a known suppressible name match")
+	})
+	t.Run("ambiguous same-file pick is stamped text_matched", func(t *testing.T) {
+		g := graph.New()
+		g.AddNode(&graph.Node{ID: "pkg/a.go", Kind: graph.KindFile, Name: "a.go", FilePath: "pkg/a.go", Language: "go"})
+		g.AddNode(&graph.Node{ID: "pkg/a.go::Foo", Kind: graph.KindFunction, Name: "Foo", FilePath: "pkg/a.go", Language: "go"})
+		g.AddNode(&graph.Node{ID: "pkg/a.go::T.Foo", Kind: graph.KindMethod, Name: "Foo", FilePath: "pkg/a.go", Language: "go"})
+		g.AddNode(&graph.Node{ID: "pkg/a.go::Caller", Kind: graph.KindFunction, Name: "Caller", FilePath: "pkg/a.go", Language: "go"})
+		e := &graph.Edge{From: "pkg/a.go::Caller", To: "unresolved::Foo", Kind: graph.EdgeCalls, FilePath: "pkg/a.go", Line: 3}
+		g.AddEdge(e)
+
+		New(g).ResolveAll()
+
+		assert.Equal(t, graph.OriginTextMatched, e.Origin,
+			"an ambiguous same-file pick must be a known suppressible name match")
+	})
+	t.Run("unique same-file value read stays unstamped", func(t *testing.T) {
+		g := graph.New()
+		g.AddNode(&graph.Node{ID: "pkg/a.go", Kind: graph.KindFile, Name: "a.go", FilePath: "pkg/a.go", Language: "go"})
+		g.AddNode(&graph.Node{ID: "pkg/a.go::Foo", Kind: graph.KindFunction, Name: "Foo", FilePath: "pkg/a.go", Language: "go"})
+		g.AddNode(&graph.Node{ID: "pkg/a.go::Baz", Kind: graph.KindFunction, Name: "Baz", FilePath: "pkg/a.go", Language: "go"})
+		e := &graph.Edge{From: "pkg/a.go::Baz", To: "unresolved::Foo", Kind: graph.EdgeReads, FilePath: "pkg/a.go", Line: 3}
+		g.AddEdge(e)
+
+		New(g).ResolveAll()
+
+		assert.Equal(t, "pkg/a.go::Foo", e.To)
+		assert.Equal(t, graph.EdgeReferences, e.Kind, "resolved function values are references")
+		assert.Empty(t, e.Origin, "a unique bare value read must stay indeterminate")
+		assert.Zero(t, e.Confidence)
+	})
+	t.Run("unique same-package value read stays unstamped", func(t *testing.T) {
+		g := graph.New()
+		g.AddNode(&graph.Node{ID: "pkg/a.go::Foo", Kind: graph.KindFunction, Name: "Foo", FilePath: "pkg/a.go", Language: "go"})
+		g.AddNode(&graph.Node{ID: "pkg/c.go::Baz", Kind: graph.KindFunction, Name: "Baz", FilePath: "pkg/c.go", Language: "go"})
+		e := &graph.Edge{From: "pkg/c.go::Baz", To: "unresolved::Foo", Kind: graph.EdgeReads, FilePath: "pkg/c.go", Line: 3}
+		g.AddEdge(e)
+
+		New(g).ResolveAll()
+
+		assert.Equal(t, "pkg/a.go::Foo", e.To)
+		assert.Equal(t, graph.EdgeReferences, e.Kind, "resolved function values are references")
+		assert.Empty(t, e.Origin, "a unique same-package value read must stay indeterminate")
+		assert.Zero(t, e.Confidence)
+	})
+	t.Run("ambiguous same-file value read is stamped text_matched", func(t *testing.T) {
+		g := graph.New()
+		g.AddNode(&graph.Node{ID: "pkg/a.go::Foo", Kind: graph.KindFunction, Name: "Foo", FilePath: "pkg/a.go", Language: "go"})
+		g.AddNode(&graph.Node{ID: "pkg/a.go::T.Foo", Kind: graph.KindMethod, Name: "Foo", FilePath: "pkg/a.go", Language: "go"})
+		g.AddNode(&graph.Node{ID: "pkg/a.go::Baz", Kind: graph.KindFunction, Name: "Baz", FilePath: "pkg/a.go", Language: "go"})
+		e := &graph.Edge{From: "pkg/a.go::Baz", To: "unresolved::Foo", Kind: graph.EdgeReads, FilePath: "pkg/a.go", Line: 3}
+		g.AddEdge(e)
+
+		New(g).ResolveAll()
+
+		assert.Equal(t, graph.EdgeReferences, e.Kind)
+		assert.Equal(t, graph.OriginTextMatched, e.Origin)
+	})
+	t.Run("ambiguous same-package value read is stamped text_matched", func(t *testing.T) {
+		g := graph.New()
+		g.AddNode(&graph.Node{ID: "pkg/a.go::Foo", Kind: graph.KindFunction, Name: "Foo", FilePath: "pkg/a.go", Language: "go"})
+		g.AddNode(&graph.Node{ID: "pkg/b.go::T.Foo", Kind: graph.KindMethod, Name: "Foo", FilePath: "pkg/b.go", Language: "go"})
+		g.AddNode(&graph.Node{ID: "pkg/c.go::Baz", Kind: graph.KindFunction, Name: "Baz", FilePath: "pkg/c.go", Language: "go"})
+		e := &graph.Edge{From: "pkg/c.go::Baz", To: "unresolved::Foo", Kind: graph.EdgeReads, FilePath: "pkg/c.go", Line: 3}
+		g.AddEdge(e)
+
+		New(g).ResolveAll()
+
+		assert.Equal(t, graph.EdgeReferences, e.Kind)
+		assert.Equal(t, graph.OriginTextMatched, e.Origin)
+	})
+	t.Run("unique same-package direct call is ast_resolved", func(t *testing.T) {
+		g := graph.New()
+		g.AddNode(&graph.Node{ID: "pkg/a.go::Foo", Kind: graph.KindFunction, Name: "Foo", FilePath: "pkg/a.go", Language: "go"})
+		g.AddNode(&graph.Node{ID: "pkg/c.go::Baz", Kind: graph.KindFunction, Name: "Baz", FilePath: "pkg/c.go", Language: "go"})
+		e := &graph.Edge{From: "pkg/c.go::Baz", To: "unresolved::Foo", Kind: graph.EdgeCalls, FilePath: "pkg/c.go", Line: 3}
+		g.AddEdge(e)
+
+		New(g).ResolveAll()
+
+		assert.Equal(t, "pkg/a.go::Foo", e.To)
+		assert.Equal(t, graph.EdgeCalls, e.Kind)
+		assert.Equal(t, graph.OriginASTResolved, e.Origin)
+		assert.Equal(t, 0.9, e.Confidence)
+	})
+	t.Run("existing stronger provenance is preserved", func(t *testing.T) {
+		g := graph.New()
+		g.AddNode(&graph.Node{ID: "pkg/a.go::Foo", Kind: graph.KindFunction, Name: "Foo", FilePath: "pkg/a.go", Language: "go"})
+		g.AddNode(&graph.Node{ID: "pkg/a.go::Baz", Kind: graph.KindFunction, Name: "Baz", FilePath: "pkg/a.go", Language: "go"})
+		call := &graph.Edge{From: "pkg/a.go::Baz", To: "unresolved::Foo", Kind: graph.EdgeCalls, FilePath: "pkg/a.go", Line: 3,
+			Origin: graph.OriginLSPResolved, Confidence: 1}
+		value := &graph.Edge{From: "pkg/a.go::Baz", To: "unresolved::Foo", Kind: graph.EdgeReads, FilePath: "pkg/a.go", Line: 4,
+			Origin: graph.OriginASTInferred, Confidence: 0.7}
+		g.AddEdge(call)
+		g.AddEdge(value)
+
+		New(g).ResolveAll()
+
+		assert.Equal(t, graph.OriginLSPResolved, call.Origin)
+		assert.Equal(t, 1.0, call.Confidence)
+		assert.Equal(t, graph.OriginASTInferred, value.Origin)
+		assert.Equal(t, 0.7, value.Confidence)
 	})
 }
 
@@ -824,7 +926,7 @@ func TestResolveFileAndIncomingSkipsPassIndexesWithoutPendingEdges(t *testing.T)
 		"a file with no pending forward or incoming edges must not build graph-wide pass indexes")
 }
 
-func TestResolveFileAndIncomingBuildsPassIndexesForPendingEdge(t *testing.T) {
+func TestResolveFileAndIncomingResolvesPlainCallWithoutGraphWideScan(t *testing.T) {
 	g := graph.New()
 	g.AddNode(&graph.Node{ID: "a.go", Kind: graph.KindFile, Name: "a.go", FilePath: "a.go", Language: "go"})
 	g.AddNode(&graph.Node{ID: "a.go::Foo", Kind: graph.KindFunction, Name: "Foo", FilePath: "a.go", Language: "go"})
@@ -837,8 +939,8 @@ func TestResolveFileAndIncomingBuildsPassIndexesForPendingEdge(t *testing.T) {
 
 	assert.Equal(t, 1, stats.Resolved)
 	assert.Equal(t, "b.go::Bar", callEdge.To)
-	assert.NotZero(t, store.nodesByKindCalls,
-		"pending work must retain the normal pass-indexed resolver path")
+	assert.Zero(t, store.nodesByKindCalls,
+		"a plain call must resolve without graph-wide directory enumeration")
 }
 
 // TestResolveMethodCall_ImportReachabilityFilter exercises Pass 0:

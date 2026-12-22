@@ -92,7 +92,7 @@ func TestReplaceRefFactsForFilesIsAtomicAndPreciselyScoped(t *testing.T) {
 		{FromID: "repoB::a.go::Caller", ToID: "keep-b", Kind: "calls", FilePath: "shared/a.go"},
 	}))
 
-	statements, err := store.replaceRefFactsForFiles("repoA", []string{"shared/a.go", "shared/a.go"})
+	statements, err := store.replaceRefFactsForFiles("repoA", []string{"shared/a.go", "shared/a.go"}, "")
 	require.NoError(t, err)
 	require.Equal(t, 2, statements)
 

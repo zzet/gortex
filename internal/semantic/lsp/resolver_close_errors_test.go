@@ -86,6 +86,8 @@ func TestOwnedResolverHelperRetainsEveryActualProviderCloseError(t *testing.T) {
 	require.ErrorIs(t, err, errLSPStopBudget)
 	for i, p := range providers {
 		assertLifetimeReaped(t, clients[i]) // Observe actual reaping before reading cached Close errors.
-		require.ErrorIs(t, err, p.Close(), "one owned provider's error was discarded")
+		pErr := p.Close()
+		assertChildEscalatedToKill(t, clients[i].transport.(*SpawnTransport), pErr)
+		require.ErrorIs(t, err, pErr, "one owned provider's error was discarded")
 	}
 }

@@ -33,6 +33,7 @@ func (s *Server) registerCloneTools() {
 			mcp.WithNumber("limit", mcp.Description("Maximum clusters to return (default: 50). Clusters are ranked largest-first.")),
 			mcp.WithString("format", mcp.Description("Output format: json (default), gcx (GCX1 compact wire format), or toon")),
 			mcp.WithNumber("max_bytes", mcp.Description("Cap the marshaled response at this many bytes. The longest list is trimmed; truncation metadata rides on the response. Omit for no cap.")),
+			withScopeParams("ref"),
 		),
 		s.handleFindClones,
 	)
@@ -108,7 +109,11 @@ func (s *Server) handleFindClones(ctx context.Context, req mcp.CallToolRequest) 
 	reader := s.readerFor(ctx)
 	seen := make(map[[2]string]struct{})
 	var pairs []clones.Pair
+	poll := newCancelPoll(ctx)
 	for e := range reader.EdgesByKind(graph.EdgeSimilarTo) {
+		if poll.stop() {
+			return nil, poll.err()
+		}
 		if e == nil {
 			continue
 		}
@@ -136,6 +141,9 @@ func (s *Server) handleFindClones(ctx context.Context, req mcp.CallToolRequest) 
 		pairs = append(pairs, clones.Pair{A: a, B: b, Similarity: sim})
 	}
 
+	if poll.now() {
+		return nil, poll.err()
+	}
 	clusters := clones.ClusterPairs(pairs)
 
 	// Dead-code set — the "dead duplicates of live code" differentiator
@@ -146,8 +154,14 @@ func (s *Server) handleFindClones(ctx context.Context, req mcp.CallToolRequest) 
 		deadSet[d.ID] = true
 	}
 
+	if poll.now() {
+		return nil, poll.err()
+	}
 	out := make([]cloneCluster, 0, len(clusters))
 	for _, c := range clusters {
+		if poll.stop() {
+			return nil, poll.err()
+		}
 		cc := cloneCluster{
 			Size:          c.Size,
 			AvgSimilarity: roundSim(c.AvgSimilarity),

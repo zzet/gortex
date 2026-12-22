@@ -123,6 +123,9 @@ type frameworkScopedOutputs struct {
 	edges   map[graph.EdgeIdentity]*graph.Edge
 	order   []graph.EdgeIdentity
 	removed map[graph.EdgeIdentity]struct{}
+	// writes counts every overlay write or removal, so a cache of reads over
+	// the base store can tell the overlay changed even when its sizes did not.
+	writes uint64
 }
 
 type frameworkScopedStore struct {
@@ -290,6 +293,7 @@ func (v *frameworkScopedStore) recordOutputNode(node *graph.Node) {
 	copyNode := *node
 	copyNode.Meta = cloneFrameworkMeta(node.Meta)
 	v.seed.outputs.nodes[node.ID] = &copyNode
+	v.seed.outputs.writes++
 }
 
 func (v *frameworkScopedStore) recordOutputEdge(edge *graph.Edge) {
@@ -297,6 +301,7 @@ func (v *frameworkScopedStore) recordOutputEdge(edge *graph.Edge) {
 		return
 	}
 	key := graph.EdgeIdentityFor(edge)
+	v.seed.outputs.writes++
 	if _, exists := v.seed.outputs.edges[key]; !exists {
 		v.seed.outputs.order = append(v.seed.outputs.order, key)
 	}
@@ -308,6 +313,7 @@ func (v *frameworkScopedStore) removeOutputIdentity(identity graph.EdgeIdentity)
 	if v.seed == nil || v.seed.outputs == nil {
 		return
 	}
+	v.seed.outputs.writes++
 	v.seed.outputs.removed[identity] = struct{}{}
 	delete(v.seed.outputs.edges, identity)
 }
@@ -320,6 +326,7 @@ func (o *frameworkScopedOutputs) removeMatching(
 	if o == nil {
 		return
 	}
+	o.writes++
 	for _, edge := range seedEdges {
 		if edge != nil && edge.From == from && edge.To == to && edge.Kind == kind {
 			o.removed[graph.EdgeIdentityFor(edge)] = struct{}{}

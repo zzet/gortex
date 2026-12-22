@@ -47,7 +47,10 @@ func (p *Provider) callCurrentClient(method string, params, result any) error {
 	if err != nil {
 		return err
 	}
-	return client.Call(method, params, result)
+	err = client.Call(method, params, result)
+	p.reqStats.noteContentModified(err)
+	p.reqStats.countAnswer(err)
+	return err
 }
 
 func (p *Provider) notifyCurrentClient(method string, params any) error {

@@ -2,9 +2,16 @@ package goanalysis
 
 import (
 	"context"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/stretchr/testify/require"
+	"golang.org/x/tools/go/packages"
 
 	"github.com/zzet/gortex/internal/semantic"
 )
@@ -123,4 +130,101 @@ func TestCommittedPassGivesWayToAWaitingEdit(t *testing.T) {
 	if preempted.Load() != 0 {
 		t.Errorf("a pass that held nothing was preempted %d times", preempted.Load())
 	}
+}
+
+func TestCommittedPassCapsParallelismAndSkipsWarmupPreemption(t *testing.T) {
+	root := typecheckCacheFixture(t)
+	p := newTestProvider(t)
+	p.warm.quiet = 10 * time.Millisecond
+	p.warm.poll = 10 * time.Millisecond
+	t.Cleanup(func() { _ = p.Close() })
+
+	var (
+		mu             sync.Mutex
+		committedFlags []string
+		normalFlags    []string
+	)
+	warmupStarted := make(chan struct{})
+	warmupCanceled := make(chan struct{})
+	warmupRelease := make(chan struct{})
+	var warmupOnce sync.Once
+
+	p.packagesLoad = func(cfg *packages.Config, patterns ...string) ([]*packages.Package, error) {
+		if warmupListingFlags(cfg) {
+			startedFirst := false
+			warmupOnce.Do(func() {
+				startedFirst = true
+				close(warmupStarted)
+			})
+			if startedFirst {
+				select {
+				case <-cfg.Context.Done():
+					close(warmupCanceled)
+					return nil, cfg.Context.Err()
+				case <-warmupRelease:
+					return packages.Load(cfg, patterns...)
+				}
+			}
+			return packages.Load(cfg, patterns...)
+		}
+		if cfg.Mode&packages.NeedTypes != 0 {
+			mu.Lock()
+			if len(cfg.BuildFlags) > 0 && strings.HasPrefix(cfg.BuildFlags[0], "-p=") {
+				committedFlags = slices.Clone(cfg.BuildFlags)
+			} else {
+				normalFlags = slices.Clone(cfg.BuildFlags)
+			}
+			mu.Unlock()
+			return nil, nil
+		}
+		return packages.Load(cfg, patterns...)
+	}
+
+	require.Equal(t, warmupOutcomeStarted, p.WarmCheckoutCompiler(root, cachedScope))
+	select {
+	case <-warmupStarted:
+	case <-time.After(30 * time.Second):
+		t.Fatal("warm-up listing did not start")
+	}
+
+	// Committed pass with Preempt == nil must still cap -p, include -trimpath
+	// and -buildvcs=false, omit -toolexec, and NOT preempt the active warm-up.
+	committedCtx := semantic.WithCheckoutCompilerScope(context.Background(), semantic.CheckoutCompilerScope{Committed: true})
+	_, err := p.loadCompilerProgram(committedCtx, root, nil, "./...")
+	require.NoError(t, err)
+
+	mu.Lock()
+	gotCommitted := slices.Clone(committedFlags)
+	mu.Unlock()
+	wantCommitted := []string{"-p=" + strconv.Itoa(backgroundBuildParallelism()), "-trimpath", "-buildvcs=false"}
+	require.Equal(t, wantCommitted, gotCommitted)
+	for _, flag := range gotCommitted {
+		require.False(t, strings.HasPrefix(flag, "-toolexec="), "committed pass must not use -toolexec: %v", gotCommitted)
+	}
+
+	select {
+	case <-warmupCanceled:
+		t.Fatal("committed loadCompilerProgram preempted active warm-up")
+	case <-time.After(100 * time.Millisecond):
+	}
+	require.Equal(t, 0, warmupStatus(p, root).Preemptions)
+
+	// Non-committed loadCompilerProgram passes -trimpath and -buildvcs=false
+	// without -p, and DOES preempt the active warm-up.
+	_, err = p.loadCompilerProgram(context.Background(), root, nil, "./...")
+	require.NoError(t, err)
+
+	mu.Lock()
+	gotNormal := slices.Clone(normalFlags)
+	mu.Unlock()
+	require.Equal(t, []string{"-trimpath", "-buildvcs=false"}, gotNormal)
+
+	select {
+	case <-warmupCanceled:
+	case <-time.After(5 * time.Second):
+		t.Fatal("non-committed loadCompilerProgram did not preempt active warm-up")
+	}
+	close(warmupRelease)
+	status := waitWarm(t, p, root)
+	require.GreaterOrEqual(t, status.Preemptions, 1)
 }

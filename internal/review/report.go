@@ -5,8 +5,36 @@ import (
 	"strings"
 
 	"github.com/zzet/gortex/internal/analysis"
+	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/graphpath"
+	"github.com/zzet/gortex/internal/reach"
 )
+
+// CheckState reports whether a deterministic review check executed completely,
+// partially, was skipped, or did not apply to the changeset.
+type CheckState string
+
+const (
+	CheckRan           CheckState = "ran"
+	CheckPartial       CheckState = "partial"
+	CheckSkipped       CheckState = "skipped"
+	CheckNotApplicable CheckState = "not_applicable"
+)
+
+// CheckStatus captures the execution state, file counts, and reason for one
+// deterministic check lane.
+type CheckStatus struct {
+	Status       CheckState `json:"status"`
+	FilesChecked int        `json:"files_checked,omitempty"`
+	FilesSkipped int        `json:"files_skipped,omitempty"`
+	Reason       string     `json:"reason,omitempty"`
+}
+
+// ReviewChecks records deterministic check execution outcomes for a review.
+type ReviewChecks struct {
+	Rulepack CheckStatus `json:"rulepack"`
+	Impact   CheckStatus `json:"impact"`
+}
 
 // ReviewReport is the output of the hybrid review flow: a worst-of verdict over
 // the merged deterministic + LLM findings, the per-file risk ranking, a one-line
@@ -25,6 +53,12 @@ type ReviewReport struct {
 	// review ran through a usage-aware LLM seam (RunWithUsage); nil for
 	// the deterministic-only or legacy Run path.
 	Cost *CostBreakdown `json:"cost,omitempty"`
+	// Checks records whether deterministic rulepack and graph-impact checks
+	// ran completely, partially, were skipped, or were not applicable.
+	Checks *ReviewChecks `json:"checks,omitempty"`
+	// Pack carries the tiered review pack when planReview built it (either for
+	// an active LLM phase or because Options.IncludePack was requested).
+	Pack *ReviewPack `json:"-"`
 }
 
 // FileRisk ranks one changed file by its impact-derived risk tier and the number
@@ -38,15 +72,41 @@ type FileRisk struct {
 	File     string `json:"file"`
 	Risk     string `json:"risk"`
 	Findings int    `json:"findings"`
-	// Affected is the widest blast radius among the file's changed symbols
-	// (total transitively affected symbols from the impact analysis).
-	Affected int `json:"affected,omitempty"`
+	// Affected is the widest displayed impact among changed symbols. InferredCount
+	// is its unscored portion. The caveat covers every change in the file.
+	Affected                int  `json:"affected,omitempty"`
+	InferredCount           int  `json:"inferred_count,omitempty"`
+	UnverifiedParameterType bool `json:"unverified_parameter_type,omitempty"`
 	// Symbols counts the changed symbols in this file with impact data;
 	// Uncovered counts how many of them have no covering test. A test
 	// file's own symbols are never counted as uncovered — they are the
 	// coverage.
 	Symbols   int `json:"symbols,omitempty"`
 	Uncovered int `json:"uncovered,omitempty"`
+
+	// RiskDriver explains the symbol that determines a HIGH or CRITICAL tier.
+	// It need not be the symbol with the widest total reach (Affected above).
+	RiskDriver *FileRiskDriver `json:"risk_driver,omitempty"`
+	// UncoveredByKind partitions the unlinked changed symbols of a HIGH or
+	// CRITICAL file. It uses the same population as Uncovered, which includes
+	// non-callable graph nodes and is not a count of untested functions.
+	UncoveredByKind map[string]int `json:"uncovered_by_kind,omitempty"`
+}
+
+// FileRiskDriver preserves the scored direct and second-hop counts for the
+// driving symbol. Affected includes InferredCount for display.
+type FileRiskDriver struct {
+	ID                      string `json:"id"`
+	Kind                    string `json:"kind,omitempty"`
+	Line                    int    `json:"line,omitempty"`
+	Direct                  int    `json:"direct"`
+	SecondHop               int    `json:"second_hop"`
+	Affected                int    `json:"affected"`
+	InferredCount           int    `json:"inferred_count,omitempty"`
+	TestFileCount           int    `json:"test_file_count"`
+	LowerBound              bool   `json:"lower_bound,omitempty"`
+	Truncated               bool   `json:"truncated,omitempty"`
+	UnverifiedParameterType bool   `json:"unverified_parameter_type,omitempty"`
 }
 
 // ReviewStats records how the report was assembled: how many findings each
@@ -157,9 +217,13 @@ func rankFileRisk(diff *analysis.DiffResult, impact map[string]*analysis.ImpactR
 	byFile := map[string]string{}
 	findingCount := map[string]int{}
 	type coverage struct {
-		affected  int
-		symbols   int
-		uncovered int
+		affected        int
+		inferred        int
+		unverified      bool
+		symbols         int
+		uncovered       int
+		driver          *FileRiskDriver
+		uncoveredByKind map[string]int
 	}
 	coverByFile := map[string]*coverage{}
 
@@ -170,10 +234,24 @@ func rankFileRisk(diff *analysis.DiffResult, impact map[string]*analysis.ImpactR
 	}
 
 	if diff != nil {
+		seen := make(map[string]bool)
 		for _, cs := range diff.ChangedSymbols {
 			file := fromGraphKey(cs.FilePath)
 			if file == "" {
 				continue
+			}
+			if reach.IsImpactBinding(graph.NodeKind(cs.Kind)) {
+				// Keep the file even when a binding is its only inventory row.
+				if _, ok := byFile[file]; !ok {
+					byFile[file] = ""
+				}
+				continue
+			}
+			if cs.ID != "" {
+				if seen[cs.ID] {
+					continue
+				}
+				seen[cs.ID] = true
 			}
 			risk := string(analysis.RiskLow)
 			if impact != nil {
@@ -191,8 +269,25 @@ func rankFileRisk(diff *analysis.DiffResult, impact map[string]*analysis.ImpactR
 					cov = &coverage{}
 					coverByFile[file] = cov
 				}
-				if ir != nil && ir.TotalAffected > cov.affected {
-					cov.affected = ir.TotalAffected
+				if ir != nil {
+					cov.unverified = cov.unverified || ir.UnverifiedParameterType
+					if ir.TotalAffected > cov.affected || (ir.TotalAffected == cov.affected && ir.InferredCount < cov.inferred) {
+						cov.affected, cov.inferred = ir.TotalAffected, ir.InferredCount
+					}
+				}
+				if rank := riskRank(risk); ir != nil && rank >= riskRank(string(analysis.RiskHigh)) {
+					driver := FileRiskDriver{
+						ID: cs.ID, Kind: cs.Kind, Line: cs.Line,
+						Direct: len(ir.ScoredAtDepth(1)), SecondHop: len(ir.ScoredAtDepth(2)),
+						Affected: ir.TotalAffected, InferredCount: ir.InferredCount, TestFileCount: len(ir.TestFiles),
+						LowerBound: ir.LowerBound, Truncated: ir.Truncated,
+						UnverifiedParameterType: ir.UnverifiedParameterType,
+					}
+					priorRank := riskRank(byFile[file])
+					if cov.driver == nil || rank > priorRank ||
+						(rank == priorRank && strongerRiskDriver(driver, *cov.driver)) {
+						cov.driver = &driver
+					}
 				}
 				if coverageKnown {
 					cov.symbols++
@@ -205,6 +300,14 @@ func rankFileRisk(diff *analysis.DiffResult, impact map[string]*analysis.ImpactR
 					// blast-radius tier — only the coverage debt is dropped.
 					if !analysis.IsTestFile(file) && (ir == nil || len(ir.TestFiles) == 0) {
 						cov.uncovered++
+						if cov.uncoveredByKind == nil {
+							cov.uncoveredByKind = make(map[string]int)
+						}
+						kind := cs.Kind
+						if kind == "" {
+							kind = "unknown"
+						}
+						cov.uncoveredByKind[kind]++
 					}
 				}
 			}
@@ -236,8 +339,14 @@ func rankFileRisk(diff *analysis.DiffResult, impact map[string]*analysis.ImpactR
 		row := FileRisk{File: file, Risk: risk, Findings: findingCount[file]}
 		if cov := coverByFile[file]; cov != nil {
 			row.Affected = cov.affected
+			row.InferredCount = cov.inferred
+			row.UnverifiedParameterType = cov.unverified
 			row.Symbols = cov.symbols
 			row.Uncovered = cov.uncovered
+			row.RiskDriver = cov.driver
+			if riskRank(risk) >= riskRank(string(analysis.RiskHigh)) {
+				row.UncoveredByKind = cov.uncoveredByKind
+			}
 		}
 		rows = append(rows, row)
 	}
@@ -249,6 +358,21 @@ func rankFileRisk(diff *analysis.DiffResult, impact map[string]*analysis.ImpactR
 		return rows[i].File < rows[j].File
 	})
 	return rows
+}
+
+// Between equally rated symbols, prefer the larger near-hop impact and use ID
+// order as the final tie-breaker. This selects evidence without re-scoring it.
+func strongerRiskDriver(a, b FileRiskDriver) bool {
+	if a.Direct != b.Direct {
+		return a.Direct > b.Direct
+	}
+	if a.SecondHop != b.SecondHop {
+		return a.SecondHop > b.SecondHop
+	}
+	if x, y := a.Affected-a.InferredCount, b.Affected-b.InferredCount; x != y {
+		return x > y
+	}
+	return a.ID < b.ID
 }
 
 // riskFromFindingCount maps the number of findings anchored to a file onto the

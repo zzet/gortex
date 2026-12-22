@@ -230,6 +230,7 @@ func goHandleFSEvent(handle C.uintptr_t, numEvents C.size_t, cPaths **C.char, cF
 	idsSlice := unsafe.Slice(cIds, count)
 
 	currentTime := time.Now()
+	fse, _ := w.streams["platform"].(*fsEvents)
 
 	for i, cPath := range pathsSlice {
 		// Copy C data into Go memory
@@ -240,7 +241,11 @@ func goHandleFSEvent(handle C.uintptr_t, numEvents C.size_t, cPaths **C.char, cF
 		// Handle MustScanSubDirs and dropped events
 		if flags&(FSEventStreamEventFlagMustScanSubDirs|FSEventStreamEventFlagUserDropped|FSEventStreamEventFlagKernelDropped) != 0 {
 			w.logWarn("FSEvents signaling potential data loss", "flags", fmt.Sprintf("%08x", flags), "path", path)
-			go w.scanDirectory(path)
+			if fse != nil {
+				fse.rescan.enqueue(path)
+			} else {
+				go w.scanDirectory(path)
+			}
 			continue
 		}
 
@@ -257,7 +262,11 @@ func goHandleFSEvent(handle C.uintptr_t, numEvents C.size_t, cPaths **C.char, cF
 			Time:  currentTime,
 		}
 
-		w.handlePlatformEvent(event)
+		if fse != nil {
+			fse.dispatch.enqueue(event)
+		} else {
+			w.handlePlatformEvent(event)
+		}
 	}
 }
 
@@ -276,27 +285,48 @@ func goLogStreamSuccess(handle C.uintptr_t, cPath *C.char) {
 
 // fsEvents implements the platformNotifier interface using FSEvents
 type fsEvents struct {
-	w       *watcher
-	streams map[string]C.FSEventStreamRef
-	mu      sync.Mutex
+	w        *watcher
+	streams  map[string]C.FSEventStreamRef
+	mu       sync.Mutex
+	rescan   *rescanScheduler
+	dispatch *asyncEventDispatcher
 }
 
 // newFSEvents creates a new instance of fsEvents
-func newFSEvents(w *watcher) *fsEvents {
+func newFSEvents(w *watcher, ctx context.Context) *fsEvents {
+	rescan := newRescanScheduler(ctx, w.scanDirectory, w.watchedRootFor)
+	dispatch := newAsyncEventDispatcher(ctx, max(w.bufferSize, DefaultBufferSize), w.handlePlatformEvent, func(ev WatchEvent) {
+		dir := w.rescanDirForEvent(ev)
+		w.logWarn("FSEvents async dispatch queue full, scheduling coalesced rescan", "path", ev.Path, "dir", dir)
+		if dir != "" {
+			rescan.enqueue(dir)
+		}
+	})
 	return &fsEvents{
-		w:       w,
-		streams: make(map[string]C.FSEventStreamRef),
+		w:        w,
+		streams:  make(map[string]C.FSEventStreamRef),
+		rescan:   rescan,
+		dispatch: dispatch,
+	}
+}
+
+func (f *fsEvents) close() {
+	if f.dispatch != nil {
+		f.dispatch.stop()
+	}
+	if f.rescan != nil {
+		f.rescan.stop()
 	}
 }
 
 // startPlatform initializes the FSEvents backend for macOS
 func (w *watcher) startPlatform(ctx context.Context) (<-chan struct{}, error) {
 	w.handle = uintptr(unsafe.Pointer(w))
-	watcherMap.Store(w.handle, w)
 
-	fse := newFSEvents(w)
+	fse := newFSEvents(w, ctx)
 	w.streams = make(map[string]any)
 	w.streams["platform"] = fse
+	watcherMap.Store(w.handle, w)
 
 	platformIsDone := make(chan struct{})
 
@@ -306,8 +336,6 @@ func (w *watcher) startPlatform(ctx context.Context) (<-chan struct{}, error) {
 		watcherMap.Delete(w.handle)
 
 		fse.mu.Lock()
-		defer fse.mu.Unlock()
-
 		for path, streamRef := range fse.streams {
 			C.FSEventStreamStop(streamRef)
 			C.FSEventStreamInvalidate(streamRef)
@@ -315,7 +343,9 @@ func (w *watcher) startPlatform(ctx context.Context) (<-chan struct{}, error) {
 			w.logDebug("Platform backend cleaned up watch", "path", path)
 		}
 		fse.streams = make(map[string]C.FSEventStreamRef) // Clear the map
+		fse.mu.Unlock()
 
+		fse.close()
 		close(platformIsDone)
 	}()
 

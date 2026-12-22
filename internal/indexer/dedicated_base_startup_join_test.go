@@ -1,3 +1,5 @@
+//go:build !gortex_indexer_sharded || gortex_indexer_shard1
+
 package indexer
 
 import (
@@ -41,7 +43,7 @@ func TestInitialBasePublisherJoinScheduledStopsAtCapturedQueue(t *testing.T) {
 	p.mu.Unlock()
 	require.True(t, ok)
 	require.Equal(t, "first", first.prefix)
-	p.record(InitialBasePublication{RepoPrefix: first.prefix, GenerationID: 1}, nil)
+	p.record(InitialBasePublication{RepoPrefix: first.prefix, GenerationID: 1}, nil, nil)
 	p.mu.Lock()
 	second, ok := p.popLocked()
 	p.mu.Unlock()
@@ -50,7 +52,7 @@ func TestInitialBasePublisherJoinScheduledStopsAtCapturedQueue(t *testing.T) {
 	require.True(t, second.live)
 	require.Equal(t, "newer", second.root)
 	failure := context.DeadlineExceeded
-	p.record(InitialBasePublication{RepoPrefix: second.prefix, Err: failure}, nil)
+	p.record(InitialBasePublication{RepoPrefix: second.prefix, Err: failure}, nil, nil)
 	joined := <-done
 	require.NoError(t, joined.err)
 	require.Len(t, joined.out, 2)

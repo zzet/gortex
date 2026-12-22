@@ -22,6 +22,10 @@ import "sort"
 //   - every edge below that touches it (in or out) is recorded at a covered
 //     path, so the layer's file masks hide all of them.
 //
+// A Go stdlib symbol stub also qualifies when its only other edge is its own
+// module membership (RetirableStdlibStubs), and its module goes with it when
+// it was the last member the layer leaves.
+//
 // Only such stubs are returned; a pathless node that still has an edge
 // anywhere is left alone, which keeps the rule to exactly the identities a
 // whole index would not mint.
@@ -105,11 +109,28 @@ func OrphanedPathlessStubs(below Reader, covered map[string]struct{}, payloadNod
 		}
 		return true
 	}
-	var orphans []string
+	var orphans, stdlib []string
 	for _, id := range pathless {
 		if allCovered(in[id]) && allCovered(out[id]) {
 			orphans = append(orphans, id)
+		} else if IsStdlibStub(id) {
+			stdlib = append(stdlib, id)
 		}
+	}
+	// A stdlib symbol stub also carries its own module membership, recorded
+	// at no file; that edge goes with the stub, and so does the module when
+	// the stub was its last member.
+	if len(stdlib) > 0 {
+		gone := func(e *Edge) bool {
+			_, atCovered := covered[e.FilePath]
+			return atCovered
+		}
+		for _, id := range RetirableStdlibStubs(below, stdlib, in, out, gone) {
+			if _, kept := keep[id]; !kept {
+				orphans = append(orphans, id)
+			}
+		}
+		sort.Strings(orphans)
 	}
 	return orphans
 }

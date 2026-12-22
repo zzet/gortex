@@ -12,6 +12,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"github.com/zzet/gortex/internal/config"
 	"github.com/zzet/gortex/internal/daemon"
+	"github.com/zzet/gortex/internal/indexer"
 	"go.uber.org/zap"
 )
 
@@ -173,4 +174,33 @@ func TestDispatcher_ColdDarwinTmpAliasUsesIdentityPending(t *testing.T) {
 	require.Equal(t, "repo_loading", data["error_code"])
 	require.Equal(t, "identity_pending", data["reason"])
 	require.NotContains(t, data, "repo_path")
+}
+
+func TestDispatcher_ReadyRepoUnderHomeRejectsBroadCWD(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home) // os.UserHomeDir reads USERPROFILE on Windows
+	repo := filepath.Join(home, "work", "repo")
+	require.NoError(t, os.MkdirAll(repo, 0o755))
+
+	d, mi := trackedPathMCPSetup(t, repo)
+
+	rec, classified := mi.RepoLoadAdmissionForPath(home)
+	require.True(t, classified)
+	require.Equal(t, indexer.RepoLoadReady, rec.State)
+
+	sess := &daemon.Session{
+		ID:  "broad-home-cwd",
+		CWD: home,
+	}
+
+	reply := dispatchJSON(t, d, sess,
+		`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"search","arguments":{"query":"anything"}}}`,
+	)
+
+	data := errorData(t, reply)
+	require.Equal(t, "cwd_too_broad", data["error_code"])
+	require.Equal(t, false, data["retryable"])
+	require.Contains(t, data["reason"], "home")
+	require.Contains(t, data["remedy"], "repository")
 }

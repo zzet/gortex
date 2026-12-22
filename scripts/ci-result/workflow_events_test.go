@@ -14,6 +14,9 @@ import (
 type workflowEventContract struct {
 	On          map[string]yaml.Node `yaml:"on"`
 	Permissions map[string]string    `yaml:"permissions"`
+	Jobs        map[string]struct {
+		Permissions map[string]string `yaml:"permissions"`
+	} `yaml:"jobs"`
 	Concurrency struct {
 		Group  string `yaml:"group"`
 		Cancel string `yaml:"cancel-in-progress"`
@@ -61,7 +64,7 @@ func TestMainPushRunsShareOneGroupAndFinishOnceStarted(t *testing.T) {
 	// ci.yml puts the unrelated-label group in front of the same
 	// pull-request-or-branch fallback (see TestUnrelatedLabelsDoNoCIWork...).
 	for name, want := range map[string]string{
-		"ci.yml":       "${{ github.workflow }}-${{ " + ciUnrelatedLabel + " && format('label-{0}', github.run_id) || github.event.pull_request.number || github.ref }}",
+		"ci.yml":       "${{ github.workflow }}-${{ " + ciUnrelatedLabel + " && format('label-{0}', github.run_id) || github.event.pull_request.number || github.event_name == 'schedule' && format('nightly-{0}', github.ref) || github.event_name == 'workflow_dispatch' && format('dispatch-{0}', github.run_id) || github.ref }}",
 		"security.yml": "${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}",
 	} {
 		workflow := readWorkflowEvents(t, name)
@@ -107,8 +110,18 @@ func TestCodeTriggerChangePreservesPushAndMeasurementBoundaries(t *testing.T) {
 			if len(request.Types) != 0 {
 				t.Fatal("security must retain its default PR activity types")
 			}
-			if !maps.Equal(workflow.Permissions, map[string]string{"contents": "read", "security-events": "write"}) {
+			if !maps.Equal(workflow.Permissions, map[string]string{"contents": "read"}) {
 				t.Fatalf("security token permissions changed: %v", workflow.Permissions)
+			}
+			// Only the job that uploads SARIF may write security events.
+			for job, contract := range workflow.Jobs {
+				want := map[string]string(nil)
+				if job == "trivy-fs" {
+					want = map[string]string{"contents": "read", "security-events": "write"}
+				}
+				if !maps.Equal(contract.Permissions, want) {
+					t.Fatalf("security job %s token permissions changed: %v", job, contract.Permissions)
+				}
 			}
 		}
 	}
@@ -134,6 +147,7 @@ const (
 )
 
 type workflowJobs struct {
+	Env         map[string]string `yaml:"env"`
 	Concurrency struct {
 		Group string `yaml:"group"`
 	} `yaml:"concurrency"`
@@ -142,12 +156,15 @@ type workflowJobs struct {
 		If    string    `yaml:"if"`
 		Needs yaml.Node `yaml:"needs"`
 		Steps []struct {
-			If string `yaml:"if"`
+			If   string            `yaml:"if"`
+			Uses string            `yaml:"uses"`
+			With map[string]string `yaml:"with"`
 		} `yaml:"steps"`
 	} `yaml:"jobs"`
 }
 
-func TestUnrelatedLabelsDoNoCIWorkAndCannotCancelOrMaskTheRun(t *testing.T) {
+func readCIJobs(t *testing.T) workflowJobs {
+	t.Helper()
 	data, err := os.ReadFile(filepath.Join("..", "..", ".github", "workflows", "ci.yml"))
 	if err != nil {
 		t.Fatal(err)
@@ -156,9 +173,60 @@ func TestUnrelatedLabelsDoNoCIWorkAndCannotCancelOrMaskTheRun(t *testing.T) {
 	if err := yaml.Unmarshal(data, &workflow); err != nil {
 		t.Fatal(err)
 	}
+	return workflow
+}
+
+func TestCICacheWriters(t *testing.T) {
+	workflow := readCIJobs(t)
+	const trusted = "${{ github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'schedule') }}"
+	if got := workflow.Env["CI_CACHE_WRITE"]; got != trusted {
+		t.Errorf("cache writes must be restricted to pushes and schedules on main, got %q", got)
+	}
+
+	// Inspect every action after resolving YAML aliases. A guarded save in one
+	// job does not prevent setup-go or another job from saving on a PR miss.
+	writers := make(map[string]string)
+	for name, job := range workflow.Jobs {
+		var restoreKey string
+		for _, step := range job.Steps {
+			action, _, _ := strings.Cut(step.Uses, "@")
+			switch action {
+			case "actions/setup-go":
+				if step.With["cache"] != "false" {
+					t.Errorf("%s: setup-go can save a PR cache on a miss", name)
+				}
+			case "actions/cache":
+				t.Errorf("%s: combined restore/save can publish a PR cache", name)
+			case "actions/cache/restore":
+				restoreKey = step.With["key"]
+			case "actions/cache/save":
+				family, _, _ := strings.Cut(restoreKey, "${{")
+				writers[name] = family
+				want := "success() && env.CI_CACHE_WRITE == 'true' && steps.restore-go-cache.outputs.cache-hit != 'true'"
+				if name == "test" {
+					want = "!cancelled() && steps.test.outcome != 'skipped' && steps.restore-test-cache.outputs.cache-hit != 'true' && env.CI_CACHE_WRITE == 'true' && matrix.partition == 'mcp'"
+				}
+				if step.If != want {
+					t.Errorf("%s: unsafe cache save condition %q", name, step.If)
+				}
+			case "golangci/golangci-lint-action":
+				if step.With["skip-cache"] != "true" && step.With["skip-save-cache"] != "${{ env.CI_CACHE_WRITE != 'true' || job.status != 'success' }}" {
+					t.Errorf("%s: lint can publish from an untrusted or unsuccessful job", name)
+				}
+			}
+		}
+	}
+	want := map[string]string{"plan": "go-plan-", "build-native": "go-build-", "build-linux-static": "go-build-", "test": "go-test-"}
+	if !maps.Equal(writers, want) {
+		t.Errorf("Go cache producers = %v, want %v", writers, want)
+	}
+}
+
+func TestUnrelatedLabelsDoNoCIWorkAndCannotCancelOrMaskTheRun(t *testing.T) {
+	workflow := readCIJobs(t)
 	// An unrelated label runs in a group of its own: it neither cancels the
 	// PR's running CI nor replaces its pending run.
-	wantGroup := "${{ github.workflow }}-${{ " + ciUnrelatedLabel + " && format('label-{0}', github.run_id) || github.event.pull_request.number || github.ref }}"
+	wantGroup := "${{ github.workflow }}-${{ " + ciUnrelatedLabel + " && format('label-{0}', github.run_id) || github.event.pull_request.number || github.event_name == 'schedule' && format('nightly-{0}', github.ref) || github.event_name == 'workflow_dispatch' && format('dispatch-{0}', github.run_id) || github.ref }}"
 	if workflow.Concurrency.Group != wantGroup {
 		t.Errorf("concurrency group = %q, want %q", workflow.Concurrency.Group, wantGroup)
 	}
@@ -188,5 +256,74 @@ func TestUnrelatedLabelsDoNoCIWorkAndCannotCancelOrMaskTheRun(t *testing.T) {
 		if step.If != ciLabelGate {
 			t.Errorf("gate step %d runs for unrelated labels: if=%q", i+1, step.If)
 		}
+	}
+}
+
+// The nightly run is the deep run a plain push leaves to later: the macOS
+// watcher race job and the bench harness tests.
+func TestCINightlyDeepRunIsScheduled(t *testing.T) {
+	workflow := readWorkflowEvents(t, "ci.yml")
+	event, ok := workflow.On["schedule"]
+	if !ok {
+		t.Fatal("ci.yml has no nightly schedule")
+	}
+	var crons []struct {
+		Cron string `yaml:"cron"`
+	}
+	if err := event.Decode(&crons); err != nil {
+		t.Fatal(err)
+	}
+	if len(crons) != 1 || len(strings.Fields(crons[0].Cron)) != 5 {
+		t.Fatalf("want one five-field cron, got %+v", crons)
+	}
+	if _, ok := workflow.On["workflow_dispatch"]; !ok {
+		t.Fatal("manual deep runs are not available")
+	}
+}
+
+// A default pull request plans no macOS rows, so the macOS build must not
+// run either: build-native takes its macOS row from the plan's decision.
+func TestCIMacOSBuildFollowsThePlanDecision(t *testing.T) {
+	data, err := os.ReadFile(filepath.Join("..", "..", ".github", "workflows", "ci.yml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var workflow struct {
+		Jobs map[string]struct {
+			If       string    `yaml:"if"`
+			Needs    yaml.Node `yaml:"needs"`
+			RunsOn   yaml.Node `yaml:"runs-on"`
+			Strategy struct {
+				// The test job's matrix is an expression, not a map.
+				Matrix yaml.Node `yaml:"matrix"`
+			} `yaml:"strategy"`
+		} `yaml:"jobs"`
+	}
+	if err := yaml.Unmarshal(data, &workflow); err != nil {
+		t.Fatal(err)
+	}
+	build := workflow.Jobs["build-native"]
+	if build.Needs.Value != "plan" {
+		t.Fatalf("build-native must wait for the plan's macOS decision: needs=%q", build.Needs.Value)
+	}
+	// A fixed runner here would ignore the matrix and allocate macOS anyway.
+	if build.RunsOn.Value != "${{ matrix.os }}" {
+		t.Fatalf("build-native runs on %q, not on its matrix OS", build.RunsOn.Value)
+	}
+	var matrix struct {
+		OS yaml.Node `yaml:"os"`
+	}
+	if err := build.Strategy.Matrix.Decode(&matrix); err != nil {
+		t.Fatal(err)
+	}
+	want := `${{ fromJSON(needs.plan.outputs.macos == 'true' && '["macos-latest", "windows-latest"]' || '["windows-latest"]') }}`
+	if matrix.OS.Kind != yaml.ScalarNode || matrix.OS.Value != want {
+		t.Fatalf("build-native OS matrix = %q, want %q", matrix.OS.Value, want)
+	}
+	// Skipping with the plan replaces the label gate: an unrelated label
+	// skips the plan, and with it this job. Its own condition only leaves out
+	// changes that no product build covers.
+	if build.If != "needs.plan.outputs.scope != 'docs-only' && needs.plan.outputs.scope != 'bench-only'" {
+		t.Fatalf("build-native has its own condition: %q", build.If)
 	}
 }

@@ -1,3 +1,5 @@
+//go:build !gortex_mcp_sharded || gortex_mcp_shard2
+
 package mcp
 
 import (
@@ -39,15 +41,6 @@ func searchTextRefusalText(t *testing.T, stack *viewStack, cwd string, args map[
 		t.Fatalf("search_text answered where a refusal was expected: %s", viewResultText(t, res))
 	}
 	return viewResultText(t, res)
-}
-
-// routeCommitOnly re-routes the fixture's checkout to its commit layer alone,
-// which is the shape a coordinator publishes for the window in which it is
-// moving the commit slot — and the shape a dedicated base with nothing over it
-// is served in permanently.
-func routeCommitOnly(t *testing.T, stack *viewStack) {
-	t.Helper()
-	routeViewCheckout(t, stack.store, stack.graphID, stack.commit, 0, store_sqlite.RouteActive)
 }
 
 // TestCommittedTopViewRefusesTextSearchAsACapability pins the reader change at
@@ -127,6 +120,7 @@ func TestCommittedTopViewRefusesTextSearchAsACapability(t *testing.T) {
 // now has that it did not have before.
 func TestCommittedTreeRefusalExplainsItself(t *testing.T) {
 	stack := newRefStack(t)
+	stack.awaitRefViewReady(t, graphview.SelectorGitRef, "refs/heads/feature")
 
 	res, err := stack.call(t, "search_text", refSelector("git_ref", "refs/heads/feature"),
 		map[string]any{"query": "func Keeper"}, stack.srv.handleSearchText)
@@ -268,16 +262,6 @@ func TestBaseSelectorRegexpTextSearchNarrowsToo(t *testing.T) {
 	if !bad.IsError || !strings.Contains(viewResultText(t, bad), "invalid regexp") {
 		t.Fatalf("an uncompilable pattern was not reported as one: %s", viewResultText(t, bad))
 	}
-}
-
-// containsPathIn reports whether any path carries the prefix.
-func containsPathIn(paths []string, prefix string) bool {
-	for _, path := range paths {
-		if strings.HasPrefix(path, prefix) {
-			return true
-		}
-	}
-	return false
 }
 
 // narrowedMatchPaths reads the paths off a searcher answer taken directly,

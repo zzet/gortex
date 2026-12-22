@@ -69,7 +69,7 @@ func (s *Server) buildFileProjection(ctx context.Context, absPath string, raw []
 		prepared.refusal = "parser_unavailable"
 		return prepared, nil
 	}
-	projection, err := idx.ProjectSource(ctx, ownerPath, raw)
+	projection, err := idx.ProjectWrite(ctx, ownerPath, raw)
 	if err != nil {
 		switch {
 		case errors.Is(err, indexer.ErrProjectionTooLarge):

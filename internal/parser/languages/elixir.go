@@ -1,6 +1,8 @@
 package languages
 
 import (
+	"maps"
+	"slices"
 	"strings"
 
 	"github.com/zzet/gortex/internal/graph"
@@ -514,7 +516,7 @@ func (e *ElixirExtractor) emitPhoenixPlugBindings(body *sitter.Node, src []byte,
 	}
 	for _, p := range plugs {
 		plugID := filePath + "::" + modName + "." + p.name
-		for action := range actions {
+		for _, action := range slices.Sorted(maps.Keys(actions)) {
 			// Plug functions themselves aren't actions — don't guard
 			// them with other plugs.
 			if _, isPlug := allPlugs[action]; isPlug {

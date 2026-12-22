@@ -4,10 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"time"
 
 	"github.com/zzet/gortex/internal/graph"
-	"github.com/zzet/gortex/internal/reach"
 	"github.com/zzet/gortex/internal/search"
 )
 
@@ -63,8 +61,13 @@ func (l *CheckoutLifecycle) ApplyConfirmedUntrack(ctx context.Context, preview U
 		return out, fmt.Errorf("%w: repository now has a checkout identity; preview the untrack again", ErrUntrackBlocked)
 	}
 
+	// Deferred semantic enrichment runs outside the drained lane. Withdraw it
+	// before the purge so it cannot write the repository back; a purge that
+	// does not commit leaves the repository tracked, so it enriches again.
+	a.indexer.withdrawDeferredEnrichment()
 	payload, committed, err := l.mi.commitConfirmedUntrackPayload(precommit, store, a)
 	if !committed {
+		a.indexer.reopenDeferredEnrichment()
 		return out, err
 	}
 	// The transaction may have committed even if connection release failed.
@@ -80,15 +83,7 @@ func (mi *MultiIndexer) commitConfirmedUntrackPayload(
 ) (payload committedRepositoryUntrack, committed bool, err error) {
 	// The reservation already drained admitted workers. Taking the batch
 	// gate now cannot invert their batch-before-repository ordering.
-	for !mi.batchMutationGate.TryRLock() {
-		select {
-		case <-ctx.Done():
-			return payload, false, ctx.Err()
-		case <-time.After(5 * time.Millisecond):
-		}
-	}
-	defer mi.batchMutationGate.RUnlock()
-	finishTopology, err := reach.BeginTopologyMutationContext(ctx, mi.graph)
+	finishTopology, err := mi.admitRepositoryTeardown(ctx)
 	if err != nil {
 		return payload, false, err
 	}

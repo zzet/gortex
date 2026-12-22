@@ -63,7 +63,7 @@ func (dw *DeltaWriter) ProjectImportAdjacency(filePaths []string) (map[string][]
 	}
 	out := make(map[string][]string, len(paths))
 	if len(stable) > 0 {
-		entries, complete := dw.baseCache.stackImportAdjacency(stable, func(missing []string) (map[string]stackImportEntry, bool) {
+		entries, complete := dw.baseCache.stackImportAdjacency(stable, !dw.speculativeCacheFill, func(missing []string) (map[string]stackImportEntry, bool) {
 			rows, filtered, ok := dw.projectImportAdjacencyWith(below, view, false, missing)
 			if !ok {
 				return nil, false
@@ -210,8 +210,8 @@ func (dw *DeltaWriter) projectImportAdjacencyWith(s deltaStack, view Reader, top
 		if len(clean) > 0 {
 			var projected map[string][]string
 			var complete bool
-			if dw.baseCache != nil {
-				projected, complete = dw.baseCache.importAdjacency(clean, base.ProjectImportAdjacency)
+			if top && dw.baseCache != nil && dw.baseCache.MaxBytes() > 0 && !dw.baseCache.Detached() {
+				projected, complete = dw.baseCache.importAdjacency(clean, !dw.speculativeCacheFill, base.ProjectImportAdjacency)
 			} else {
 				projected, complete = base.ProjectImportAdjacency(clean)
 			}

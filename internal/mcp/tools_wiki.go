@@ -2,6 +2,7 @@ package mcp
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"path/filepath"
 	"strings"
@@ -127,6 +128,11 @@ func (s *Server) handleGenerateWiki(ctx context.Context, req mcp.CallToolRequest
 		opts.Enhancer = wiki.NewClaudeCLIEnhancer(s.llmService.Provider(), wiki.NewEnhanceCache(wiki.DefaultEnhanceCacheDir()))
 	}
 
+	// The analysis passes above take no context; stop here rather than
+	// render and write pages for a call that has been cancelled.
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	gen := wiki.New(wiki.Inputs{
 		Graph:       reader,
 		Communities: communities,
@@ -138,6 +144,9 @@ func (s *Server) handleGenerateWiki(ctx context.Context, req mcp.CallToolRequest
 	}, opts)
 	result, _, err := gen.Generate(ctx)
 	if err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil && errors.Is(err, ctxErr) {
+			return nil, ctxErr
+		}
 		return mcp.NewToolResultError(err.Error()), nil
 	}
 	return s.respondJSONOrTOON(ctx, req, map[string]any{

@@ -1419,6 +1419,17 @@ func loneMemberLang(lang string) bool {
 	return false
 }
 
+// bareCallSkipsMethods reports whether a call by bare name can never reach a
+// method in lang: Go, Rust, Python, PHP and JS/TS need a receiver (or self,
+// this, $this) to call one.
+func bareCallSkipsMethods(lang string) bool {
+	switch lang {
+	case "go", "rust", "python", "php", "javascript", "typescript", "tsx":
+		return true
+	}
+	return false
+}
+
 // hasInRepoType reports whether the repo defines a type/interface named
 // typeName — the gate that keeps javaLoneMemberDefnKeep from latching a
 // call on an external-typed receiver onto an unrelated in-repo method.

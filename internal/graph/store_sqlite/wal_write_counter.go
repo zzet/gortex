@@ -53,6 +53,17 @@ type WALWriteDelta struct {
 // walFrameHeaderBytes is the fixed header in front of every WAL frame.
 const walFrameHeaderBytes = 24
 
+// LogBytes is the size of the log's committed frames since its last reset,
+// frame headers included, or zero when the mark is not valid. The wal-index
+// header moves only on commit, so frames a rolled-back transaction spilled
+// are not counted; the next writer reuses their space in the file.
+func (m WALWriteMark) LogBytes() int64 {
+	if !m.Valid {
+		return 0
+	}
+	return int64(m.MxFrame) * (int64(m.PageSize) + walFrameHeaderBytes)
+}
+
 // WALWriteMark samples the store's write-ahead-log position. It costs one
 // small file read and never blocks a writer or a reader.
 func (s *Store) WALWriteMark() WALWriteMark {

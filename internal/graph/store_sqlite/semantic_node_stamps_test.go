@@ -61,11 +61,10 @@ func TestPersistSemanticNodeStampsIsSetOrientedAndPreservesNodeData(t *testing.T
 	})
 	store.AddBatch(nodes, nil)
 
-	countQuery, updateQuery, args := semanticNodeStampStatements(store.viewGen, stamps[:semanticNodeStampChunkSize])
+	matchQuery, args := semanticNodeStampMatchStatement(store.viewGen, stamps[:semanticNodeStampChunkSize])
 	// One argument past the per-row values: the trailing generation binding.
 	assert.Len(t, args, semanticNodeStampChunkSize*semanticNodeStampParamsPerRow+1)
-	assert.Equal(t, semanticNodeStampChunkSize, strings.Count(countQuery, "(?,?,?,?)"))
-	assert.Equal(t, semanticNodeStampChunkSize, strings.Count(updateQuery, "(?,?,?,?)"))
+	assert.Equal(t, semanticNodeStampChunkSize, strings.Count(matchQuery, "(?,?,?,?)"))
 
 	beforeRevision := store.AnalysisMutationRevision()
 	stats, err := store.persistSemanticNodeStamps(stamps)

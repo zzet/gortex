@@ -8,8 +8,6 @@ import (
 
 	"github.com/mark3labs/mcp-go/mcp"
 
-	"github.com/zzet/gortex/internal/analysis"
-	"github.com/zzet/gortex/internal/astquery"
 	"github.com/zzet/gortex/internal/review"
 )
 
@@ -119,41 +117,45 @@ func (s *Server) postReviewFindingsFor(ctx context.Context, req mcp.CallToolRequ
 		return findings, nil
 	}
 
-	diffText := strings.TrimSpace(req.GetString("diff", ""))
+	diffText, diffProvided, err := parseDiffArg(req)
+	if err != nil {
+		return nil, err
+	}
 	scope, baseRef := siblingDiffScope(req)
-	if repoRoot == "" && diffText == "" {
+	if repoRoot == "" && !diffProvided {
 		return nil, fmt.Errorf("no findings supplied and no changeset to review (set `findings` or a repo / diff)")
 	}
 
-	var (
-		rulepack []astquery.Match
-		impact   map[string]*analysis.ImpactResult
-	)
-	var changedFiles []string
-	if diffText == "" {
-		diff, err := analysis.MapGitDiff(s.readerFor(ctx), repoRoot, repoPrefix, scope, baseRef)
-		if err != nil {
-			return nil, err
-		}
-		allowedRepos, err := s.resolveRepoFilter(ctx, req)
-		if err != nil {
-			return nil, err
-		}
-		rulepack = s.reviewRulepackMatches(ctx, diff.ChangedFiles, analysis.RepoRelativePath, repoPrefix, allowedRepos)
-		impact = s.reviewImpact(ctx, diff.ChangedSymbols)
-		changedFiles = diff.ChangedFiles
+	prep, err := s.prepareReviewChangeset(ctx, req, reviewChangesetOpts{
+		repoRoot:        repoRoot,
+		repoPrefix:      repoPrefix,
+		scope:           scope,
+		baseRef:         baseRef,
+		diffText:        diffText,
+		diffProvided:    diffProvided,
+		needImpact:      false,
+		needChangeView:  false,
+		needPackSources: false,
+	})
+	if err != nil {
+		return nil, err
 	}
 
+	ruleRoot := ""
+	if prep.diskReadAllowed {
+		ruleRoot = repoRoot
+	}
 	suppStore, suppRepoKey := s.reviewSuppressions()
 	report, err := review.Run(ctx, s.readerFor(ctx), nil, review.Options{
-		RepoRoot:        repoRoot,
+		RepoRoot:        ruleRoot,
 		RepoPrefix:      repoPrefix,
-		CoverageKnown:   s.coverageKnownForDiff(ctx, repoPrefix, changedFiles),
 		Scope:           scope,
 		BaseRef:         baseRef,
 		Diff:            diffText,
-		RulepackMatches: rulepack,
-		Impact:          impact,
+		DiffProvided:    diffProvided,
+		DiffResult:      prep.diff,
+		Checks:          prep.checks,
+		RulepackMatches: prep.rulepack,
 		Suppressions:    suppStore,
 		RepoKey:         suppRepoKey,
 	})

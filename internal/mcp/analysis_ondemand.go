@@ -6,6 +6,8 @@ import (
 	"time"
 
 	"go.uber.org/zap"
+
+	"github.com/zzet/gortex/internal/graph"
 )
 
 // Analysis is a whole-graph pass — six analyzers over the full node and edge
@@ -50,13 +52,17 @@ type AnalysisAvailability struct {
 	RetryAfter time.Duration
 }
 
+func (a AnalysisAvailability) retryAfterSeconds() int {
+	return int(a.RetryAfter.Round(time.Second) / time.Second)
+}
+
 // Message renders the availability as an agent-facing sentence. Empty when
 // the snapshot is ready.
 func (a AnalysisAvailability) Message() string {
 	if a.Ready {
 		return ""
 	}
-	secs := int(a.RetryAfter.Round(time.Second) / time.Second)
+	secs := a.retryAfterSeconds()
 	if !a.Running {
 		return "graph analysis is unavailable and could not be started; retry later"
 	}
@@ -93,11 +99,19 @@ func (s *analysisRunState) retryHint() time.Duration {
 // yet" rather than a decode error, while status/retry_after_seconds carry
 // the actionable part.
 func analysisPendingPayload(a AnalysisAvailability, collection string) map[string]any {
-	return map[string]any{
-		collection:            []any{},
-		"status":              "analysis_pending",
-		"retry_after_seconds": int(a.RetryAfter.Round(time.Second) / time.Second),
-		"message":             a.Message(),
+	payload := map[string]any{collection: []any{}}
+	a.markPending(payload)
+	return payload
+}
+
+// markPending identifies the sections a caller can retry while the rest of a
+// composite response is already usable. Omit fields for a wholly pending result.
+func (a AnalysisAvailability) markPending(payload map[string]any, fields ...string) {
+	payload["status"] = "analysis_pending"
+	payload["retry_after_seconds"] = a.retryAfterSeconds()
+	payload["message"] = a.Message()
+	if len(fields) > 0 {
+		payload["pending_fields"] = fields
 	}
 }
 
@@ -109,21 +123,35 @@ func analysisPendingPayload(a AnalysisAvailability, collection string) map[strin
 // eagerly both delays readiness and keeps the result resident. This is the
 // path that replaces that eager pass.
 func (s *Server) ensureAnalysis() AnalysisAvailability {
-	// RunAnalysis holds analysisMu for the whole pass, so a plain RLock here
-	// would queue behind it and block the caller for minutes — the exact
-	// failure this path exists to prevent. Failing to take the lock is
-	// itself the answer: a writer holds it, so a pass is in flight.
-	if s.analysisPassActive.Load() || !s.analysisMu.TryRLock() {
+	// A running pass does not make the installed snapshot stale: readers
+	// answer from it while it matches the graph (analysis_pass.go), so the
+	// snapshot is checked first. Writers hold analysisMu only to install, so
+	// failing to take it without waiting means an install is under way.
+	if !s.analysisMu.TryRLock() {
 		return AnalysisAvailability{Running: true, RetryAfter: s.analysisRun.retryHint()}
 	}
-	ready := s.analysisSnapshotCurrentLocked()
+	var ready bool
+	if writer, _ := s.analysisGenerationBackends(); writer != nil {
+		ready = s.analysisRevisionCurrentLocked(writer)
+	} else {
+		ready = s.analysisSnapshotCurrentLocked()
+	}
 	s.analysisMu.RUnlock()
 	if ready {
 		return AnalysisAvailability{Ready: true}
 	}
 
-	s.startBackgroundAnalysis("on-demand")
+	if !s.analysisPassActive.Load() {
+		s.startBackgroundAnalysis("on-demand")
+	}
 	return AnalysisAvailability{Running: true, RetryAfter: s.analysisRun.retryHint()}
+}
+
+// The complete SQLite mutation clock and edge identity establish currentness
+// without counting all nodes and edges on every report request.
+func (s *Server) analysisRevisionCurrentLocked(writer graph.AnalysisGenerationStore) bool {
+	return s.analysisEpoch > 0 && s.communitiesToken.analysisRevision == writer.AnalysisMutationRevision() &&
+		s.communitiesToken.edgeIdentity == s.graph.EdgeIdentityRevisions()
 }
 
 // startBackgroundAnalysis starts one background analysis pass unless one this

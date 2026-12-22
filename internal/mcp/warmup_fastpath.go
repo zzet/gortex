@@ -3,6 +3,7 @@ package mcp
 import (
 	"encoding/json"
 	"fmt"
+	"maps"
 
 	"github.com/mark3labs/mcp-go/mcp"
 )
@@ -40,6 +41,10 @@ import (
 //	deferred_passes_all_done → global_resolve → global_resolve_done →
 //	end_batch → end_batch_done → watcher_started → enrichment_complete
 //
+// A warmup whose startup resolve failed ends in warmup_incomplete instead of
+// enrichment_complete; a successful retry of its catch-up publishes
+// enrichment_complete later.
+//
 // The weights are cost-proportional rather than evenly spaced:
 // parallel_parse (parsing every tracked repo off disk) dominates total
 // warmup time, so it spans 15→55. `ready` fires at the resolve point —
@@ -62,6 +67,7 @@ var warmupPhaseProgress = map[string]int{
 	"watcher_started":          98,
 	"ready":                    100,
 	"enrichment_complete":      100,
+	"warmup_incomplete":        100,
 }
 
 // warmupExemptTools is the set of MCP tools that do NOT depend on the
@@ -111,12 +117,15 @@ type warmupState struct {
 	// !known as "not warming, proceed normally".
 	known bool
 	// ready is true once the daemon has made the graph queryable. Expensive
-	// whole-graph work remains deferred until enriched is also true.
+	// whole-graph work remains deferred while startup passes are running.
 	ready bool
 	// enriched is true only after the daemon publishes its terminal
 	// enrichment_complete phase.
 	enriched bool
-	// phase is the last-published warmup phase name.
+	// incomplete is true once warmup ended in the warmup_incomplete
+	// terminal phase.
+	incomplete bool
+	// phase is the last-published readiness phase name.
 	phase string
 	// percent is the cost-proportional completion percentage in
 	// 0..100, derived from phase.
@@ -131,8 +140,12 @@ func (w warmupState) warming() bool { return w.known && !w.ready }
 // enrichmentIncomplete is intentionally stricter than warming: queryable
 // `ready` is published before deferred/global startup passes finish. Only
 // whole-graph consumers use this predicate; ordinary graph lookups remain
-// available as soon as ready is true.
-func (w warmupState) enrichmentIncomplete() bool { return w.known && !w.enriched }
+// available as soon as ready is true. A terminal warmup_incomplete releases
+// those consumers without claiming enrichment succeeded: the startup passes
+// have stopped, and only a catch-up retry, not an enrichment phase, follows.
+func (w warmupState) enrichmentIncomplete() bool {
+	return w.known && !w.enriched && !w.incomplete
+}
 
 // warmupStateFromSnapshot derives a warmupState from a readiness
 // broadcaster payload (the `{phase, ready, ...}` map the broadcaster
@@ -152,16 +165,25 @@ func warmupStateFromSnapshot(snap map[string]any) warmupState {
 	if enriched, ok := snap["enriched"].(bool); ok {
 		st.enriched = enriched
 	}
+	// A watcher-degraded payload keeps the warmup phase it was raised over
+	// in warmup_phase; warmup progress is read from that phase.
+	warmupPhase := st.phase
+	if st.phase == readinessPhaseWatchDegraded {
+		if p, ok := snap["warmup_phase"].(string); ok && p != "" {
+			warmupPhase = p
+		}
+	}
 	// The phase name is the compatibility source for publishers that omit the
 	// explicit enriched flag from their terminal payload.
-	if st.phase == "enrichment_complete" {
+	if warmupPhase == "enrichment_complete" {
 		st.enriched = true
 	}
+	st.incomplete = warmupPhase == "warmup_incomplete"
 	// Percentage is derived from the published phase. An unrecognised
 	// phase (forward-compatibility: the daemon added a phase this
 	// build does not know) falls back to ready vs. mid-warmup
 	// extremes so the number is never a placeholder.
-	if pct, ok := warmupPhaseProgress[st.phase]; ok {
+	if pct, ok := warmupPhaseProgress[warmupPhase]; ok {
 		st.percent = pct
 	} else if st.ready {
 		st.percent = 100
@@ -247,7 +269,7 @@ var enrichmentDeferredResources = map[string]struct{}{
 func newEnrichmentPendingEnvelope(w warmupState) warmupEnvelope {
 	env := newWarmupEnvelope(w, false)
 	env.Message = fmt.Sprintf(
-		"daemon startup enrichment is still running (phase %q); this whole-graph operation is deferred to protect indexing; retry after workspace readiness reaches enrichment_complete",
+		"daemon startup enrichment is still running (phase %q); this whole-graph operation is deferred to protect indexing; retry after workspace readiness reaches a terminal phase (enrichment_complete or warmup_incomplete)",
 		w.phase)
 	return env
 }
@@ -389,22 +411,26 @@ func rebuildTextResult(res *mcp.CallToolResult, body string) *mcp.CallToolResult
 	return out
 }
 
-// mergeResultMeta writes fields into the result's _meta envelope — the
-// format-independent channel a payload's wire encoding cannot reach.
-// Creates the block when the result carries none.
+// mergeResultMeta writes fields into a shallow copy of res with a cloned
+// _meta envelope — the format-independent channel a payload's wire encoding
+// cannot reach. Cloning avoids leaking metadata across results that share a
+// Meta pointer (for example after rebuildTextResult or ensureExplicitJSONPayload).
 func mergeResultMeta(res *mcp.CallToolResult, fields map[string]any) *mcp.CallToolResult {
 	if res == nil || len(fields) == 0 {
 		return res
 	}
-	if res.Meta == nil {
-		res.Meta = mcp.NewMetaFromMap(fields)
-		return res
+	out := *res
+	meta := &mcp.Meta{}
+	if res.Meta != nil {
+		meta.ProgressToken = res.Meta.ProgressToken
+		meta.AdditionalFields = maps.Clone(res.Meta.AdditionalFields)
 	}
-	if res.Meta.AdditionalFields == nil {
-		res.Meta.AdditionalFields = map[string]any{}
+	if meta.AdditionalFields == nil {
+		meta.AdditionalFields = make(map[string]any, len(fields))
 	}
 	for name, value := range fields {
-		res.Meta.AdditionalFields[name] = value
+		meta.AdditionalFields[name] = value
 	}
-	return res
+	out.Meta = meta
+	return &out
 }

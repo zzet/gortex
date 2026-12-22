@@ -88,7 +88,7 @@ func (mi *MultiIndexer) beginRepositoryCleanupLane(prefix string) (*repositoryCl
 			mi.mu.RUnlock()
 			continue
 		}
-		if coordinator.cleanupReservation != nil {
+		if coordinator.bareOwner != nil || coordinator.cleanupReservation != nil {
 			coordinator.mu.Unlock()
 			mi.repositoryMutationMu.Unlock()
 			mi.mu.RUnlock()

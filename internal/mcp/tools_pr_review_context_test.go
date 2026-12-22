@@ -1,3 +1,5 @@
+//go:build !gortex_mcp_sharded || gortex_mcp_shard2
+
 package mcp
 
 import (
@@ -12,6 +14,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.uber.org/zap"
 
+	"github.com/zzet/gortex/internal/analysis"
 	"github.com/zzet/gortex/internal/config"
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/graphview"
@@ -19,13 +22,6 @@ import (
 	"github.com/zzet/gortex/internal/query"
 	"github.com/zzet/gortex/internal/search"
 )
-
-// callPRReviewContext invokes the registered pr_review_context tool through
-// the full dispatch path and asserts no transport error.
-func callPRReviewContext(t *testing.T, srv *Server, ctx context.Context, args map[string]any) *mcplib.CallToolResult {
-	t.Helper()
-	return callToolByName(t, srv, ctx, "pr_review_context", args)
-}
 
 // prReviewOut is the decoded JSON envelope.
 type prReviewOut struct {
@@ -177,12 +173,18 @@ func TestPRReviewContext_WorktreeViewKeepsTheRepoPrefix(t *testing.T) {
 	runGitT(t, dir, "worktree", "add", "--detach", worktree, "HEAD")
 	require.NoError(t, os.WriteFile(filepath.Join(worktree, filepath.FromSlash(fileB)),
 		[]byte("package alpha\n\nfunc Beta() int {\n\treturn 4\n}\n"), 0o644))
+	wtGraph := graph.New()
+	wtIdx := indexer.New(wtGraph, testRegistry(), config.Default().Index, zap.NewNop())
+	t.Cleanup(wtIdx.Close)
+	wtIdx.SetRepoPrefix("repo")
+	_, err = wtIdx.Index(worktree)
+	require.NoError(t, err)
 
 	// When pr_review_context diffs through a view of that worktree.
 	ctx := withRequestView(t.Context(), &requestView{
 		kind:         requestViewKindWorktree,
 		viewRoot:     worktree,
-		reader:       g,
+		reader:       wtGraph,
 		materialized: &graphview.RepoView{ID: graphview.RepoViewID{RepoPrefix: "repo"}},
 	})
 	req := mcplib.CallToolRequest{}
@@ -284,6 +286,23 @@ func TestPRReviewContext_VerifyBrokenImplementor(t *testing.T) {
 	require.Equal(t, prReviewBlock, out.Verdict, "a broken implementor blocks")
 }
 
+func TestPRReviewVerifyGate_GoReceiverWithoutCallers(t *testing.T) {
+	const id = "server.go::Server.M"
+	g := graph.New()
+	g.AddNode(&graph.Node{
+		ID: id, Name: "M", Kind: graph.KindMethod, Language: "go", FilePath: "server.go",
+		Meta: map[string]any{"signature": "func (s Server) M(x int)"},
+	})
+	r := analysis.VerifyChanges(g, query.NewEngine(g), []analysis.SignatureChange{{
+		SymbolID: id, NewSignature: "func (s *Server) M(x int)",
+	}})
+	require.Zero(t, r.CheckedCallers)
+	gate := prReviewVerifyGate(r)
+	require.Equal(t, prReviewBlock, gate.Status)
+	require.Contains(t, gate.Detail, "signature violation")
+	require.NotContains(t, gate.Detail, "broken caller")
+}
+
 // TestPRReviewContext_SimulateOmittedWithoutSession: edits supplied but no
 // overlay session id => the simulation section is omitted-with-note (no
 // panic), and the base graph is left untouched.
@@ -357,7 +376,7 @@ func TestPRReviewContext_SimulateUsesOverlayCohort(t *testing.T) {
 
 	cohort := "pr-review-cohort"
 	explicit := "pr-review-explicit"
-	require.NoError(t, srv.OverlayManager().RegisterWithID(cohort, ""))
+	require.NoError(t, srv.OverlayManager().RegisterWithID("real-transport-session/"+cohort, ""))
 	require.NoError(t, srv.OverlayManager().RegisterWithID(explicit, ""))
 	ctx := WithOverlayCohortID(WithSessionID(context.Background(), "real-transport-session"), cohort)
 
@@ -373,13 +392,41 @@ func TestPRReviewContext_SimulateUsesOverlayCohort(t *testing.T) {
 	out := decodePRReview(t, callPRReviewContext(t, srv, ctx, args))
 	require.NotNil(t, out.Simulation)
 	require.True(t, out.Simulation.Ran)
-	require.Equal(t, cohort, out.Simulation.SessionID)
+	require.Equal(t, "real-transport-session/"+cohort, out.Simulation.SessionID,
+		"the cohort is namespaced under the caller's real session")
 
 	args["session_id"] = explicit
 	out = decodePRReview(t, callPRReviewContext(t, srv, ctx, args))
 	require.NotNil(t, out.Simulation)
 	require.True(t, out.Simulation.Ran)
 	require.Equal(t, explicit, out.Simulation.SessionID)
+}
+
+// TestPRReviewContext_SimulateRefusesSlashedSessionID: an explicit
+// `session_id` is used as the overlay store key verbatim, so one naming a
+// cohort (`<session-id>/<cohort>`) is refused rather than reaching it
+// directly; a caller simulates on its own cohort via the cohort header.
+func TestPRReviewContext_SimulateRefusesSlashedSessionID(t *testing.T) {
+	srv, dir, targetFile, _ := setupOverlayServer(t)
+	require.NoError(t, srv.OverlayManager().RegisterWithID("other-session/c", ""))
+
+	edits := "[" + buildSingleFileEdit(targetFile, "package main\n\nfunc Target() {}\nfunc Added() {}\n") + "]"
+	out := decodePRReview(t, callPRReviewContext(t, srv, context.Background(), map[string]any{
+		"repo":         dir,
+		"scope":        "staged",
+		"edits":        edits,
+		"session_id":   "other-session/c",
+		"sections":     "simulate",
+		"audit_config": false,
+	}))
+
+	require.NotNil(t, out.Simulation)
+	require.False(t, out.Simulation.Ran, "a slashed session id must not run the simulation")
+	require.Contains(t, out.Simulation.Note, "must not contain")
+	require.Empty(t, out.Simulation.SessionID)
+	status, ok := gateStatus(out, "simulate_chain")
+	require.True(t, ok)
+	require.Equal(t, prReviewWarn, status)
 }
 
 // TestPRReviewContext_GCXAndBudget: the gcx, toon, and max_bytes paths all

@@ -4,6 +4,8 @@ import (
 	"context"
 	"sort"
 
+	"github.com/zeebo/blake3"
+
 	"github.com/zzet/gortex/internal/astquery"
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/query"
@@ -50,8 +52,8 @@ func (s *Server) astPostMatchSymbolLookupContext(
 	if len(paths) == 0 {
 		return nil
 	}
-	indexes := s.buildFileSymbolIndexForOrderedPathsScopedReaderContext(
-		ctx, reader, paths, query.QueryOptions{},
+	indexes := s.verifyFileIndexesWithCheck(
+		ctx, reader, paths, query.QueryOptions{}, nil,
 	)
 	return func(path string, line int) (string, string) {
 		if _, ok := admitted[path]; !ok {
@@ -66,14 +68,87 @@ func (s *Server) astPostMatchSymbolLookupContext(
 }
 
 func (s *Server) enrichASTMatchesContext(ctx context.Context, matches []astquery.Match) {
-	lookup := s.astPostMatchSymbolLookupContext(ctx, len(matches), func(index int) string {
-		return matches[index].File
-	})
 	for index := range matches {
 		matches[index].SymbolID = ""
 		matches[index].SymbolName = ""
-		if lookup != nil {
-			matches[index].SymbolID, matches[index].SymbolName = lookup(matches[index].File, matches[index].Line)
+		matches[index].AttributionWithheld = false
+	}
+	if s == nil || len(matches) == 0 {
+		return
+	}
+	reader := s.readerFor(ctx)
+	if reader == nil || ctx.Err() != nil {
+		for index := range matches {
+			matches[index].AttributionWithheld = true
+		}
+		return
+	}
+	paths := make([]string, 0, astPostMatchFileLimit)
+	admitted := make(map[string]struct{}, astPostMatchFileLimit)
+	byPath := make(map[string][]int, astPostMatchFileLimit)
+	for i := range matches {
+		path := matches[i].File
+		if path == "" {
+			continue
+		}
+		if _, ok := admitted[path]; !ok {
+			if len(paths) >= astPostMatchFileLimit {
+				continue
+			}
+			admitted[path] = struct{}{}
+			paths = append(paths, path)
+		}
+		gp := graphPathKey(path)
+		byPath[gp] = append(byPath[gp], i)
+	}
+	if len(paths) == 0 {
+		for index := range matches {
+			matches[index].AttributionWithheld = true
+		}
+		return
+	}
+	checkASTFile := func(path string, raw []byte) bool {
+		idxs := byPath[graphPathKey(path)]
+		if len(idxs) == 0 {
+			return true
+		}
+		diskHash := blake3.Sum256(raw)
+		for _, idx := range idxs {
+			if matches[idx].SourceHash != diskHash {
+				return false
+			}
+		}
+		return true
+	}
+	projectedReader, boundPending := s.bindPendingFiles(ctx, reader, "", "", paths, false)
+	indexes := s.verifyFileIndexesWithProofs(ctx, projectedReader, reader, boundPending, paths, query.QueryOptions{}, nil, checkASTFile)
+	for i := range matches {
+		m := &matches[i]
+		if m.File == "" {
+			m.AttributionWithheld = true
+			continue
+		}
+		if _, ok := admitted[m.File]; !ok {
+			m.AttributionWithheld = true
+			continue
+		}
+		idx := fileSymbolIndexForPath(indexes, m.File)
+		if idx == nil || idx.saturated {
+			m.AttributionWithheld = true
+			continue
+		}
+		endLine := m.EndLine
+		if endLine < m.Line {
+			endLine = m.Line
+		} else if endLine > m.Line && m.EndCol == 0 {
+			endLine--
+		}
+		owner, ambiguous := idx.smallestEnclosingRange(m.Line, endLine)
+		if ambiguous {
+			m.AttributionWithheld = true
+		} else if owner != nil {
+			m.SymbolID = owner.ID
+			m.SymbolName = owner.Name
 		}
 	}
 }
@@ -103,9 +178,10 @@ func (s *Server) enrichASTSymbolIDsContext(
 // width so `find` returns the deepest enclosing scope (a closure
 // inside a method beats the method itself).
 type fileSymbolIndex struct {
-	syms      []*graph.Node
-	fileNode  *graph.Node
-	saturated bool
+	syms              []*graph.Node
+	fileNode          *graph.Node
+	saturated         bool
+	strictAttribution bool
 }
 
 func (i *fileSymbolIndex) add(n *graph.Node) { i.syms = append(i.syms, n) }
@@ -135,6 +211,10 @@ func (i *fileSymbolIndex) smallestEnclosing(line int) *graph.Node {
 	if i == nil || i.saturated {
 		return nil
 	}
+	if i.strictAttribution {
+		owner, _ := i.smallestEnclosingRange(line, line)
+		return owner
+	}
 	var best *graph.Node
 	bestSpan := int(^uint(0) >> 1)
 	for _, n := range i.syms {
@@ -151,6 +231,64 @@ func (i *fileSymbolIndex) smallestEnclosing(line int) *graph.Node {
 		}
 	}
 	return best
+}
+
+// smallestEnclosingRange returns the unique narrowest symbol covering
+// [startLine, endLine], or (nil, ambiguous) when either no symbol covers the
+// range (ambiguous=false) or line coordinates alone cannot unambiguously
+// establish ownership (ambiguous=true: saturated index, equal-span ties,
+// partially overlapping siblings, shared start-line or non-type shared
+// end-line siblings, or closure boundary lines).
+func (i *fileSymbolIndex) smallestEnclosingRange(startLine, endLine int) (*graph.Node, bool) {
+	if i == nil || i.saturated || startLine <= 0 {
+		return nil, i != nil && i.saturated
+	}
+	if endLine < startLine {
+		endLine = startLine
+	}
+	var best *graph.Node
+	bestSpan := int(^uint(0) >> 1)
+	for _, n := range i.syms {
+		if n.StartLine > startLine {
+			break
+		}
+		if n.EndLine < endLine {
+			continue
+		}
+		span := n.EndLine - n.StartLine
+		if best == nil || span < bestSpan {
+			best = n
+			bestSpan = span
+		}
+	}
+	if best == nil {
+		return nil, false
+	}
+	if best.Kind == graph.KindClosure && (startLine == best.StartLine || endLine == best.EndLine) {
+		return nil, true
+	}
+	for _, other := range i.syms {
+		if other.StartLine > startLine {
+			break
+		}
+		if other.EndLine < endLine || other.ID == best.ID {
+			continue
+		}
+		if other.StartLine == best.StartLine && other.EndLine == best.EndLine {
+			return nil, true
+		}
+		if other.StartLine > best.StartLine || other.EndLine < best.EndLine {
+			return nil, true
+		}
+		if other.StartLine == best.StartLine && startLine == best.StartLine {
+			return nil, true
+		}
+		if other.EndLine == best.EndLine && endLine == best.EndLine &&
+			other.Kind != graph.KindType && other.Kind != graph.KindInterface {
+			return nil, true
+		}
+	}
+	return best, false
 }
 
 // find returns (symbol_id, name) for the smallest enclosing symbol

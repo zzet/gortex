@@ -1,166 +1,28 @@
+//go:build !gortex_mcp_sharded || gortex_mcp_shard2
+
 package mcp
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
-	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
 
 	mcplib "github.com/mark3labs/mcp-go/mcp"
 	"github.com/stretchr/testify/require"
 
+	"github.com/zzet/gortex/internal/graph/store_sqlite"
 	"github.com/zzet/gortex/internal/graphview"
-	"github.com/zzet/gortex/internal/indexer"
-	"github.com/zzet/gortex/internal/parser"
 )
-
-// Delay the real parser, not the receipt or coordinator. Only post-edit bytes
-// contain the marker, so registration and the initial exact view build normally.
-type lifecycleBlockingExtractor struct {
-	parser.Extractor
-	marker   []byte
-	entered  chan struct{}
-	release  chan struct{}
-	once     sync.Once
-	done     sync.Once
-	diskPath atomic.Pointer[string]
-}
-
-func (e *lifecycleBlockingExtractor) Extract(path string, src []byte) (*parser.ExtractionResult, error) {
-	if path := e.diskPath.Load(); path != nil && bytes.Contains(src, e.marker) {
-		// Edit preview parses proposed bytes too. Block only after the actual
-		// file has committed, when the coordinator is publishing those bytes.
-		current, err := os.ReadFile(*path)
-		if err == nil && bytes.Contains(current, e.marker) {
-			e.once.Do(func() { close(e.entered) })
-			<-e.release
-		}
-	}
-	return e.Extractor.Extract(path, src)
-}
-
-func (e *lifecycleBlockingExtractor) unblock() { e.done.Do(func() { close(e.release) }) }
-
-func newBlockedLifecycleFixture(t testing.TB) (*realCheckoutMutationFixture, *lifecycleBlockingExtractor) {
-	t.Helper()
-	e := &lifecycleBlockingExtractor{
-		marker: []byte("LifecycleBlocked"), entered: make(chan struct{}), release: make(chan struct{}),
-	}
-	f := newRealCheckoutMutationFixtureWithRegistry(t, func(registry *parser.Registry) {
-		var found bool
-		e.Extractor, found = registry.GetByLanguage("go")
-		require.True(t, found)
-		registry.Register(e)
-	})
-	path := filepath.Join(f.worktree, "edit.go")
-	e.diskPath.Store(&path)
-	// Unblock before the fixture's lifecycle cleanup waits for its real worker.
-	t.Cleanup(e.unblock)
-	f.srv.mutationReindexWait = 20 * time.Millisecond
-	return f, e
-}
-
-func lifecycleResultPayload(t testing.TB, result *mcplib.CallToolResult) map[string]any {
-	t.Helper()
-	require.NotNil(t, result)
-	require.False(t, result.IsError, "%+v", result.Content)
-	for _, content := range result.Content {
-		if text, ok := content.(mcplib.TextContent); ok {
-			var payload map[string]any
-			if json.Unmarshal([]byte(text.Text), &payload) == nil {
-				return payload
-			}
-		}
-	}
-	t.Fatalf("no JSON object in result: %+v", result.Content)
-	return nil
-}
-
-func (f *realCheckoutMutationFixture) facade(t testing.TB, cwd, name string, args map[string]any) *mcplib.CallToolResult {
-	t.Helper()
-	tool := f.srv.mcpServer.GetTool(name)
-	require.NotNil(t, tool, "registered facade %q is required", name)
-	req := mcplib.CallToolRequest{}
-	req.Params.Name, req.Params.Arguments = name, args
-	ctx := WithSessionCWD(WithSessionID(context.Background(), "real-checkout-lifecycle"), cwd)
-	result, err := tool.Handler(ctx, req)
-	require.NoError(t, err)
-	require.NotNil(t, result)
-	return result
-}
-
-func (f *realCheckoutMutationFixture) mutationStatus(t testing.TB, cwd, root, receipt string) map[string]any {
-	t.Helper()
-	if os.Getenv("GORTEX_TOOLS") == "facade-v1" {
-		return lifecycleResultPayload(t, f.facade(t, cwd, "change", map[string]any{
-			"operation": "receipt", "options": map[string]any{"receipt": receipt},
-			"view": map[string]any{"kind": "worktree", "path": root},
-		}))
-	}
-	req := mcplib.CallToolRequest{}
-	req.Params.Name = "mutation_status"
-	req.Params.Arguments = map[string]any{
-		"receipt": receipt,
-		"view":    map[string]any{"kind": "worktree", "path": root},
-	}
-	ctx := WithSessionCWD(WithSessionID(context.Background(), "real-checkout-lifecycle"), cwd)
-	result, err := f.srv.wrapToolHandler(f.srv.handleMutationStatus)(ctx, req)
-	require.NoError(t, err)
-	return lifecycleResultPayload(t, result)
-}
-
-func (f *realCheckoutMutationFixture) awaitMutation(t testing.TB, cwd string, result *mcplib.CallToolResult) {
-	t.Helper()
-	f.awaitMutationInRoot(t, cwd, f.worktree, result)
-}
-
-func (f *realCheckoutMutationFixture) awaitMutationInRoot(t testing.TB, cwd, root string, result *mcplib.CallToolResult) {
-	t.Helper()
-	payload := lifecycleResultPayload(t, result)
-	receipt, ok := payload["mutation_receipt"].(string)
-	require.True(t, ok, "committed write needs a pollable receipt: %+v", payload)
-	require.NotEmpty(t, receipt)
-	var status map[string]any
-	deadline := time.Now().Add(20 * time.Second)
-	for time.Now().Before(deadline) {
-		status = f.mutationStatus(t, cwd, root, receipt)
-		if status["graph_status"] == "fresh" {
-			return
-		}
-		require.NotEqual(t, true, status["graph_status_terminal"], "unexpected terminal receipt: %+v", status)
-		time.Sleep(10 * time.Millisecond)
-	}
-	t.Fatalf("mutation did not become fresh: %+v", status)
-}
 
 func TestNewWorktreeSearchDiscoversCheckoutWithoutTracking(t *testing.T) {
 	for _, name := range []string{"direct_handler", "daemon_scope_handshake"} {
 		t.Run(name, func(t *testing.T) {
 			testNewWorktreeAgentLifecycle(t, name == "daemon_scope_handshake")
 		})
-	}
-}
-
-func awaitCheckoutAdmission(t testing.TB, srv *Server, ctx context.Context, root string, deadline time.Time) {
-	t.Helper()
-	for {
-		started := time.Now()
-		served, err := srv.CheckoutServesCWDChecked(ctx, root)
-		require.Less(t, time.Since(started), time.Second, "each admission attempt must remain responsive")
-		if err == nil {
-			require.True(t, served, "a known checkout must not become untracked")
-			return
-		}
-		require.False(t, served, "pending observation must not grant scope")
-		require.ErrorIs(t, err, indexer.ErrCheckoutMutationBusy, "only explicit pending discovery is retryable")
-		require.True(t, time.Now().Before(deadline), "checkout admission never completed: %v", err)
-		time.Sleep(10 * time.Millisecond)
 	}
 }
 
@@ -230,6 +92,211 @@ func testNewWorktreeAgentLifecycle(t *testing.T, handshake bool) {
 	require.Equal(t, true, resultFreshness(t, read)["exact"])
 	_, err := os.Stat(filepath.Join(f.primary, "added.go"))
 	require.True(t, os.IsNotExist(err), "new checkout source must not be copied into the primary")
+}
+
+func TestLinkedPostAckSymbolSourceWhileRouteWithdrawn(t *testing.T) {
+	t.Setenv("GORTEX_TOOLS", "full")
+	t.Setenv("GORTEX_PROJECTION", "1")
+	t.Setenv("GORTEX_QUERY_LOG_DISABLE", "1")
+	selectedProjectionRegistry(t)
+	f, blocker := newBlockedLifecycleFixture(t)
+	const (
+		path      = "repo/edit.go"
+		id        = path + "::LifecycleBlocked"
+		newSource = "func LifecycleBlocked() {}"
+		oldSource = "func New() {}"
+	)
+	catalog := f.store.Catalog()
+	ready, found, err := catalog.GetCheckoutRoute(t.Context(), f.checkoutID)
+	require.NoError(t, err)
+	require.True(t, found && graphview.RouteReady(ready))
+	checkout, found, err := catalog.GetCheckout(t.Context(), f.checkoutID)
+	require.NoError(t, err)
+	require.True(t, found)
+	require.NotEmpty(t, checkout.Incarnation)
+
+	primaryPath := filepath.Join(f.primary, "edit.go")
+	primaryBefore, err := os.ReadFile(primaryPath)
+	require.NoError(t, err)
+	ctx := WithSessionCWD(guardE2ESession(t, f.srv, "linked-post-ack-source"), f.worktree)
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	// The ordinary routed edit (without byte-only guards) withdraws the
+	// positive dirty slot in CheckoutMutation.Prepare before changing disk.
+	written := guardE2ECall(t, f.srv, ctx, 2, "edit_file", map[string]any{
+		"path": path, "old_string": oldSource, "new_string": newSource, "format": "json",
+	})
+	ack := lifecycleResultPayload(t, written)
+	require.Equal(t, "applied", ack["status"])
+	require.Equal(t, "committed", ack["disk_status"])
+	require.Equal(t, "pending", ack["graph_status"])
+	require.Equal(t, true, ack["reindex_pending"])
+	receipt, ok := ack["mutation_receipt"].(string)
+	require.True(t, ok)
+	require.NotEmpty(t, receipt)
+	fileView, ok := ack["file_view"].(map[string]any)
+	require.True(t, ok, "the ACK must carry the actual one-file projection")
+	require.Equal(t, "projected", fileView["state"])
+	require.Equal(t, true, ack["readback_exact"])
+
+	select {
+	case <-blocker.entered:
+	case <-ctx.Done():
+		t.Fatal("the linked refresh did not enter the real post-disk parser")
+	}
+	pending, found, err := catalog.GetCheckoutRoute(ctx, f.checkoutID)
+	require.NoError(t, err)
+	require.True(t, found)
+	require.Equal(t, store_sqlite.RoutePending, pending.State)
+	require.Equal(t, ready.GraphID, pending.GraphID)
+	require.Equal(t, ready.CommitGenerationID, pending.CommitGenerationID)
+	require.Zero(t, pending.DirtyGenerationID)
+	require.Equal(t, ready.RouteEpoch+1, pending.RouteEpoch)
+
+	owner := liveEntry(pendingFileProjections, filepath.Join(f.worktree, "edit.go"))
+	require.NotNil(t, owner)
+	require.NotNil(t, owner.layer.NodeByID(id), "the linked edit owns the new symbol at the first look")
+	record, found := f.srv.mutationCommits.byReceipt(receipt)
+	require.True(t, found)
+	commit := record.snapshot()
+	require.Equal(t, f.checkoutID, commit.CheckoutID)
+	require.Equal(t, checkout.Incarnation, commit.CheckoutIncarnation)
+	require.True(t, f.srv.mutationCommits.publishedProjection(owner))
+	require.Positive(t, owner.commitSeq)
+	require.Equal(t, commit.CommitSeq, owner.commitSeq)
+	require.Equal(t, float64(owner.commitSeq), ack["commit_seq"])
+	require.NotEmpty(t, owner.contentSHA256)
+	require.Equal(t, owner.contentSHA256, ack["content_sha256"])
+
+	sourceArgs := map[string]any{"id": id, "context_lines": 0, "format": "json"}
+	first := guardE2ECall(t, f.srv, ctx, 3, "get_symbol_source", sourceArgs)
+	if first.IsError {
+		rider := metaFreshness(t, first)
+		require.Contains(t, viewResultText(t, first), "symbol not found: "+id)
+		require.Equal(t, "worktree:"+f.checkoutID, rider["requested_view"])
+		require.Equal(t, string(graphview.SelectorBase), rider["actual_view"])
+		require.Equal(t, false, rider["exact"])
+		require.Equal(t, graphview.CodeViewBuilding, rider["fallback_reason"])
+		t.Errorf("the first symbol read fell back to base despite the live committed projection for %s", id)
+	} else {
+		body := extractTextResult(t, first)
+		require.Equal(t, id, body["id"])
+		source, ok := body["source"].(string)
+		require.True(t, ok)
+		require.Equal(t, newSource, strings.TrimSpace(source))
+		rider := resultFreshness(t, first)
+		if rider == nil {
+			rider = metaFreshness(t, first)
+		}
+		require.Equal(t, f.checkoutID, rider["checkout_id"])
+		require.Equal(t, "file", rider["freshness_scope"])
+		require.Equal(t, "pending", rider["graph_freshness"])
+	}
+	stillPending, found, err := catalog.GetCheckoutRoute(ctx, f.checkoutID)
+	require.NoError(t, err)
+	require.True(t, found)
+	require.Equal(t, pending, stillPending, "the route must stay withdrawn across the first lookup")
+	disk := guardE2ECall(t, f.srv, ctx, 4, "read_file", map[string]any{"path": path, "format": "json"})
+	require.False(t, disk.IsError, viewResultText(t, disk))
+	require.Contains(t, viewResultText(t, disk), newSource)
+	primaryAfter, err := os.ReadFile(primaryPath)
+	require.NoError(t, err)
+	require.Equal(t, primaryBefore, primaryAfter)
+
+	blocker.unblock()
+	f.awaitMutation(t, f.worktree, written)
+	published := guardE2ECall(t, f.srv, ctx, 5, "get_symbol_source", sourceArgs)
+	body := extractTextResult(t, published)
+	require.Equal(t, id, body["id"])
+	source, ok := body["source"].(string)
+	require.True(t, ok)
+	require.Equal(t, newSource, strings.TrimSpace(source))
+	rider := resultFreshness(t, published)
+	require.Equal(t, true, rider["exact"])
+	require.Equal(t, "worktree:"+f.checkoutID, rider["actual_view"])
+}
+
+func TestLinkedPendingSymbolSourceRequiresCommittedOwner(t *testing.T) {
+	t.Setenv("GORTEX_TOOLS", "full")
+	t.Setenv("GORTEX_PROJECTION", "1")
+	t.Setenv("GORTEX_QUERY_LOG_DISABLE", "1")
+	selectedProjectionRegistry(t)
+	f, blocker := newBlockedLifecycleFixture(t)
+	const path = "repo/edit.go"
+	const id = path + "::LifecycleBlocked"
+	ctx := WithSessionCWD(guardE2ESession(t, f.srv, "linked-owner"), f.worktree)
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	written := guardE2ECall(t, f.srv, ctx, 2, "edit_file", map[string]any{
+		"path": path, "old_string": "func New() {}", "new_string": "func LifecycleBlocked() {}", "format": "json",
+	})
+	ack := lifecycleResultPayload(t, written)
+	require.Equal(t, "committed", ack["disk_status"])
+	require.Equal(t, true, ack["readback_exact"])
+	select {
+	case <-blocker.entered:
+	case <-ctx.Done():
+		t.Fatal("the linked refresh did not enter the real post-disk parser")
+	}
+	catalog := f.store.Catalog()
+	pending, found, err := catalog.GetCheckoutRoute(ctx, f.checkoutID)
+	require.NoError(t, err)
+	require.True(t, found)
+	require.Equal(t, store_sqlite.RoutePending, pending.State)
+	require.Zero(t, pending.DirtyGenerationID)
+	owner := liveEntry(pendingFileProjections, filepath.Join(f.worktree, "edit.go"))
+	require.NotNil(t, owner)
+	require.NotNil(t, owner.layer.NodeByID(id))
+
+	args := map[string]any{"id": id, "context_lines": 0, "format": "json"}
+	assertFallback := func(res *mcplib.CallToolResult) {
+		t.Helper()
+		require.True(t, res.IsError, "%+v", res.Content)
+		require.Contains(t, viewResultText(t, res), "symbol not found: "+id)
+		rider := metaFreshness(t, res)
+		require.Equal(t, "worktree:"+f.checkoutID, rider["requested_view"])
+		require.Equal(t, string(graphview.SelectorBase), rider["actual_view"])
+		require.Equal(t, false, rider["exact"])
+		require.Equal(t, graphview.CodeViewBuilding, rider["fallback_reason"])
+	}
+	// A graph read is admitted to the withdrawn working tree for any session
+	// in the checkout while a committed edit's projection is live there, so
+	// the other reader's summary is exact; its symbol source keeps the fast
+	// path's owner rule and the labelled fallback.
+	summaryArgs := map[string]any{"path": path, "format": "json"}
+	assertSummaryFallback := func(res *mcplib.CallToolResult) {
+		t.Helper()
+		rider := linkedPendingRider(t, res)
+		require.Equal(t, "worktree:"+f.checkoutID, rider["requested_view"])
+		require.Equal(t, string(graphview.SelectorBase), rider["actual_view"])
+		require.Equal(t, false, rider["exact"])
+		require.Equal(t, graphview.CodeViewBuilding, rider["fallback_reason"])
+		require.NotContains(t, viewResultText(t, res), "LifecycleBlocked")
+	}
+	other := WithSessionCWD(guardE2ESession(t, f.srv, "linked-other-reader"), f.worktree)
+	other, cancelOther := context.WithTimeout(other, 30*time.Second)
+	defer cancelOther()
+	assertFallback(guardE2ECall(t, f.srv, other, 3, "get_symbol_source", args))
+	admitted := guardE2ECall(t, f.srv, other, 5, "get_file_summary", summaryArgs)
+	requireWithdrawnTreeAnswer(t, f, "get_file_summary", admitted)
+	require.Contains(t, viewResultText(t, admitted), "LifecycleBlocked")
+
+	// With no committed edit's projection live in the checkout, every
+	// session, the editor included, keeps the labelled fallback.
+	edited := filepath.Join(f.worktree, "edit.go")
+	for entry := liveEntry(pendingFileProjections, edited); entry != nil; entry = liveEntry(pendingFileProjections, edited) {
+		pendingFileProjections.drop(entry)
+	}
+	assertFallback(guardE2ECall(t, f.srv, ctx, 4, "get_symbol_source", args))
+	assertSummaryFallback(guardE2ECall(t, f.srv, ctx, 6, "get_file_summary", summaryArgs))
+	assertSummaryFallback(guardE2ECall(t, f.srv, other, 7, "get_file_summary", summaryArgs))
+	stillPending, found, err := catalog.GetCheckoutRoute(ctx, f.checkoutID)
+	require.NoError(t, err)
+	require.True(t, found)
+	require.Equal(t, pending, stillPending)
+
+	blocker.unblock()
+	f.awaitMutation(t, f.worktree, written)
 }
 
 func TestWorktreeAgentLifecycleSlowRefreshRemainsRecoverable(t *testing.T) {

@@ -1,3 +1,5 @@
+//go:build !gortex_indexer_sharded || gortex_indexer_shard1
+
 package indexer
 
 import (
@@ -9,47 +11,9 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/zzet/gortex/internal/config"
+	"github.com/stretchr/testify/require"
 	"github.com/zzet/gortex/internal/graphview"
 )
-
-// dependencyRevisionCohort is the shared fixture: a two-repository cohort with
-// one cross-repository input, one ownership fact, a named configuration section
-// per non-index domain, a producer policy and a capability set.
-func dependencyRevisionCohort() DependencyRevisionInputs {
-	return DependencyRevisionInputs{
-		Target:         DependencyRevisionTarget{RepoPrefix: "alpha", WorkspaceID: "ws", ProjectID: "pj"},
-		RosterComplete: true,
-		Repositories: []DependencyRevisionRepository{
-			{RepoPrefix: "alpha", Kind: DependencyRevisionRepositoryDedicated,
-				GraphID: "g-a", CheckoutID: "co-a", Incarnation: "inc-a", SourceIdentity: "src-a"},
-			{RepoPrefix: "beta", Kind: DependencyRevisionRepositoryRaw,
-				Incarnation: "inc-b", RootIdentity: "root-b", SourceIdentity: "src-b"},
-		},
-		OwnershipComplete: true,
-		Ownership: []DependencyRevisionOwnership{
-			{RepoPrefix: "alpha", Language: "go", Scope: "internal/x", Owner: "example.com/alpha"},
-			{RepoPrefix: "beta", Language: "go", Scope: "", Owner: "example.com/beta"},
-		},
-		Config: config.IndexConfig{},
-		ConfigSections: []DependencyRevisionConfigSection{
-			{Name: DependencyRevisionConfigLSP, Digest: "lsp-digest"},
-			{Name: DependencyRevisionConfigArtifacts, Digest: "art-digest"},
-			{Name: DependencyRevisionConfigWorkspace, Digest: "workspace-digest"},
-			{Name: DependencyRevisionConfigProject, Digest: "project-digest"},
-			{Name: DependencyRevisionConfigSemantic, Digest: "semantic-digest"},
-		},
-		Producers: []DependencyRevisionProducer{
-			{Producer: string(graphview.CapSearchText), State: "unavailable", Reason: "no working copy"},
-			{Producer: string(graphview.CapSyntaxGraph), State: "complete"},
-		},
-		Capabilities: []string{
-			string(graphview.CapSearchText),
-			string(graphview.CapSyntaxGraph),
-		},
-		ExtractorVersions: `{"go":3}`,
-	}
-}
 
 func mustComputeDependencyRevision(t *testing.T, inputs DependencyRevisionInputs) string {
 	t.Helper()
@@ -803,4 +767,62 @@ func TestDependencyRevisionScopeIsPartOfTheCertificate(t *testing.T) {
 	if narrow := mustComputeDependencyRevision(t, repository); narrow == scoped {
 		t.Fatal("two different roster scopes produced one revision")
 	}
+}
+
+func TestDependencyRevisionRosterCertifiesUnrelatedRepositoriesDuringAnOwnerTransfer(t *testing.T) {
+	manager := graphview.NewLeaseManager()
+	source := graphview.RepositoryOwner{GraphID: "g-src", CheckoutID: "bare", Incarnation: "old", RepoPrefix: "src"}
+	target := graphview.RepositoryOwner{GraphID: "g-src", CheckoutID: "worktree", Incarnation: "new", RepoPrefix: "src"}
+	other := graphview.RepositoryOwner{GraphID: "g-other", CheckoutID: "co-other", Incarnation: "inc-other", RepoPrefix: "other"}
+	require.NoError(t, manager.RegisterRepositoryOwner(other))
+	handle, err := manager.RegisterRepositoryOwnerHandle(source, nil)
+	require.NoError(t, err)
+	reader, err := manager.AcquireRepositoryRead(source)
+	require.NoError(t, err)
+	identity := func(prefix string) string { return "src-" + prefix }
+	unrelated := func(prefix string) bool { return prefix == "other" }
+	related := func(prefix string) bool { return prefix == "other" || prefix == "src" }
+	certify := func(t *testing.T) {
+		t.Helper()
+		lease, err := manager.AcquireRepositoryRoster()
+		require.NoError(t, err)
+		defer lease.Release()
+		require.Equal(t, []string{"src"}, lease.TransferringPrefixes())
+		repositories, err := DependencyRevisionRosterScoped(lease, unrelated, identity)
+		require.NoError(t, err)
+		require.Equal(t, []DependencyRevisionRepository{{RepoPrefix: "other", Kind: DependencyRevisionRepositoryDedicated,
+			GraphID: "g-other", CheckoutID: "co-other", Incarnation: "inc-other", SourceIdentity: "src-other"}}, repositories)
+		_, err = DependencyRevisionRosterScoped(lease, related, identity)
+		require.ErrorIs(t, err, ErrDependencyRevisionIncomplete)
+	}
+
+	drain, err := manager.CloseRepositoryRegistrationForTransfer(handle)
+	require.NoError(t, err)
+	t.Run("draining and waiting for the operator", certify)
+	held, err := manager.AcquireRepositoryRoster()
+	require.NoError(t, err)
+	reader.Release()
+	select {
+	case <-drain.Done():
+	default:
+		t.Fatal("a roster lease kept the transfer drain from finishing")
+	}
+	private, err := manager.ReplaceDrainedOwner(drain, target, true, nil)
+	require.NoError(t, err)
+	require.ErrorIs(t, held.ValidateCurrent(), graphview.ErrRepositoryOwnerConflict)
+	held.Release()
+	t.Run("rebuilding", certify)
+	_, err = manager.ReplaceDrainedOwner(private, target, false, nil)
+	require.NoError(t, err)
+	lease, err := manager.AcquireRepositoryRoster()
+	require.NoError(t, err)
+	require.Empty(t, lease.TransferringPrefixes())
+	lease.Release()
+
+	untracked, err := manager.RegisterRepositoryOwnerHandle(graphview.RepositoryOwner{GraphID: "g-gone", CheckoutID: "co-gone", Incarnation: "inc-gone", RepoPrefix: "gone"}, nil)
+	require.NoError(t, err)
+	_, err = manager.CloseRepositoryRegistration(untracked)
+	require.NoError(t, err)
+	_, err = manager.AcquireRepositoryRoster()
+	require.ErrorIs(t, err, graphview.ErrRepositoryAdmissionClosed)
 }

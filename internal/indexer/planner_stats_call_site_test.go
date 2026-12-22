@@ -1,3 +1,5 @@
+//go:build !gortex_indexer_sharded || gortex_indexer_shard1
+
 package indexer
 
 import (
@@ -231,7 +233,7 @@ func TestReconcileRepoIndexState_RefreshesPlannerStats(t *testing.T) {
 	}
 	store.AddBatch(nodes, nil)
 
-	idx.reconcileRepoIndexState(context.Background(), dir)
+	idx.reconcileRepoIndexState(context.Background(), dir, false)
 
 	after := plannerHealth(t, store)
 	require.Greater(t, after.Refreshes, before.Refreshes,

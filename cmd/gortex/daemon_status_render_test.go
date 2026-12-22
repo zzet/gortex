@@ -79,55 +79,25 @@ func TestRenderDaemonRepos_NoRepos(t *testing.T) {
 	assert.Contains(t, buf.String(), "tracked repos: (none)")
 }
 
-// TestRenderDaemonRepos_BusyAggregate — a status served while a track holds
-// the controller carries the table from the last pass that computed one. The
-// heading has to say so: an unmarked stale table is indistinguishable from a
-// current one, and an unmarked empty one reads as "nothing is tracked".
+// TestRenderDaemonRepos_BusyAggregate — the busy marker covers only the half
+// of status still computed under the controller mutex. The repo table is built
+// without it on every pass, so the heading carries no snapshot caveat, and an
+// empty table means nothing is tracked.
 func TestRenderDaemonRepos_BusyAggregate(t *testing.T) {
-	t.Run("cached table names its age and the reason", func(t *testing.T) {
-		now := time.Now()
-		st := sampleStatus()
-		st.AggregateBusy = true
-		st.AggregateCachedUnix = now.Add(-90 * time.Second).Unix()
-		assert.Equal(t,
-			" (cached 1m30s ago — a track/reload is in progress)",
-			daemonAggregateSuffix(st, time.Unix(st.AggregateCachedUnix+90, 0)))
+	st := sampleStatus()
+	st.AggregateBusy = true
+	st.AggregateCachedUnix = time.Now().Add(-90 * time.Second).Unix()
+	var buf bytes.Buffer
+	renderDaemonRepos(&buf, st)
+	out := buf.String()
+	assert.Contains(t, out, "project1")
+	assert.NotContains(t, out, "cached")
+	assert.NotContains(t, out, "in progress")
 
-		var buf bytes.Buffer
-		renderDaemonRepos(&buf, st)
-		out := buf.String()
-		assert.Contains(t, out, "cached ")
-		assert.Contains(t, out, "a track/reload is in progress")
-		// The table itself still renders — a marked snapshot beats no answer.
-		assert.Contains(t, out, "project1")
-	})
-
-	t.Run("clock skew never prints a negative age", func(t *testing.T) {
-		st := sampleStatus()
-		st.AggregateBusy = true
-		st.AggregateCachedUnix = 5_000
-		assert.Equal(t,
-			" (cached 0s ago — a track/reload is in progress)",
-			daemonAggregateSuffix(st, time.Unix(4_990, 0)))
-	})
-
-	t.Run("busy with no snapshot says so instead of (none)", func(t *testing.T) {
-		var buf bytes.Buffer
-		renderDaemonRepos(&buf, daemon.StatusResponse{AggregateBusy: true})
-		out := buf.String()
-		assert.Contains(t, out, "a track/reload is in progress")
-		assert.NotContains(t, out, "(none)",
-			"an unknown table must not be reported as an empty one")
-	})
-
-	t.Run("an uncontended status prints no suffix", func(t *testing.T) {
-		var buf bytes.Buffer
-		renderDaemonRepos(&buf, sampleStatus())
-		out := buf.String()
-		assert.Contains(t, out, "tracked repos:")
-		assert.NotContains(t, out, "cached")
-		assert.NotContains(t, out, "in progress")
-	})
+	buf.Reset()
+	renderDaemonRepos(&buf, daemon.StatusResponse{AggregateBusy: true})
+	assert.Contains(t, buf.String(), "tracked repos: (none)")
+	assert.NotContains(t, buf.String(), "counts not computed")
 }
 
 func TestRenderDaemonHeader_SearchBackendRow(t *testing.T) {
@@ -191,6 +161,46 @@ func TestRenderDaemonHeader_EnrichmentProgress_NoSummary(t *testing.T) {
 	var buf bytes.Buffer
 	renderDaemonHeader(&buf, st)
 	assert.Contains(t, buf.String(), "enrichment in progress")
+}
+
+// A warmup that ended incomplete must not keep reading as enrichment in
+// progress: it says why (references may be incomplete), with the daemon's
+// reason when it sent one. An enriched warmup shows its partial detail.
+func TestRenderDaemonHeader_WarmupIncomplete(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		reason string
+		want   string
+	}{
+		{name: "reason", reason: warmupIncompleteRetrying, want: "warmup incomplete: " + warmupIncompleteRetrying},
+		{name: "older_daemon", want: "references may be incomplete"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			st := sampleStatus()
+			st.Ready = true
+			st.EnrichmentComplete = false
+			st.WarmupIncomplete = true
+			st.WarmupIncompleteReason = tc.reason
+			st.Enrichment = &daemon.EnrichmentProgress{ReposTotal: 2, ReposDone: 2}
+			var buf bytes.Buffer
+			renderDaemonHeader(&buf, st)
+			out := buf.String()
+			assert.Contains(t, out, tc.want)
+			assert.NotContains(t, out, "semantic enrichment did not finish")
+			assert.NotContains(t, out, "enrichment in progress")
+			assert.NotContains(t, out, "enriching")
+		})
+	}
+	t.Run("enrichment_partial", func(t *testing.T) {
+		st := sampleStatus()
+		st.Ready = true
+		st.EnrichmentComplete = true
+		st.EnrichmentPartial = enrichmentPartialDetail
+		var buf bytes.Buffer
+		renderDaemonHeader(&buf, st)
+		assert.Contains(t, buf.String(), "ready (warmup ")
+		assert.Contains(t, buf.String(), enrichmentPartialDetail)
+	})
 }
 
 func TestRenderDaemonHeader_EnrichmentProgress_WithCurrent(t *testing.T) {

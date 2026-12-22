@@ -139,7 +139,11 @@ func scanRustTokenTree(tt *sitter.Node, src []byte, macroName string, out *[]rus
 				if r := tt.Child(i - 2); r != nil {
 					t := r.Type()
 					if t == "identifier" || t == "self" {
-						recv = r.Content(src)
+						// x.field.method() is a call on the field, not on a
+						// local that happens to be named field.
+						if i < 3 || (tt.Child(i-3).Type() != "." && tt.Child(i-3).Type() != "::") {
+							recv = r.Content(src)
+						}
 					}
 				}
 			}
@@ -166,8 +170,14 @@ func scanRustTokenTree(tt *sitter.Node, src []byte, macroName string, out *[]rus
 // rustMacroCallPath rebuilds the full `a::b::c` path of a qualified call
 // by walking backwards over alternating `::` separators and identifiers.
 func rustMacroCallPath(tt *sitter.Node, nameIdx int, src []byte) string {
+	path, _ := rustMacroQualifiedPath(tt, nameIdx, src)
+	return path
+}
+
+func rustMacroQualifiedPath(tt *sitter.Node, nameIdx int, src []byte) (path string, absolute bool) {
 	parts := []string{tt.Child(nameIdx).Content(src)}
 	i := nameIdx - 1
+pathSegments:
 	for i >= 1 {
 		sep := tt.Child(i)
 		if sep == nil || sep.Content(src) != "::" {
@@ -181,8 +191,9 @@ func rustMacroCallPath(tt *sitter.Node, nameIdx int, src []byte) string {
 		case "identifier", "self", "super", "crate", "metavariable":
 			parts = append(parts, seg.Content(src))
 		default:
-			i = -1
-			continue
+			// A separator with no preceding path segment is the leading ::.
+			absolute = true
+			break pathSegments
 		}
 		i -= 2
 	}
@@ -190,9 +201,9 @@ func rustMacroCallPath(tt *sitter.Node, nameIdx int, src []byte) string {
 		parts[a], parts[b] = parts[b], parts[a]
 	}
 	if len(parts) < 2 {
-		return ""
+		return "", absolute
 	}
-	return strings.Join(parts, "::")
+	return strings.Join(parts, "::"), absolute
 }
 
 // stampRustMacroOrigin records how a call site was recovered. A site

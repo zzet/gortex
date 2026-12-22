@@ -517,19 +517,19 @@ func scriptWrites(scripts []analyzedScript, dirs commandDirs) []BashWrite {
 // enrichBashScriptRead answers inline Python that reads indexed source.
 // answered is false when the command runs no such script, so the caller
 // falls through to its own verdict.
-// The deadline bounds the analysis; a zero one is inlineScriptTime from now.
+// The deadline bounds the analysis; a zero one starts after command scanning.
 // What only the extra analysis sees is answered by enrichBashCommand after
 // this, with its own budget.
 func enrichBashScriptRead(cmd, cwd string, scopeProbe fileScopeProbe, deadline time.Time) (enrichResult, bool) {
 	started := time.Now()
-	if deadline.IsZero() {
-		deadline = started.Add(inlineScriptTime)
-	}
 	scripts := pythonScriptsAt(cmd)
 	if len(scripts) == 0 {
 		return enrichResult{}, false
 	}
 	dirs := newCommandDirs(cmd)
+	if deadline.IsZero() {
+		deadline = time.Now().Add(inlineScriptTime)
+	}
 	return scriptReadAnswer(analyzeInlineScripts(scripts, deadline, false), false, dirs, cwd, scopeProbe, started)
 }
 
@@ -621,7 +621,7 @@ func scriptReadAnswer(scripts []analyzedScript, second bool, dirs commandDirs, c
 			reason.WriteString("  - text inside it: `search(operation:\"text\", query:\"<literal>\")`\n")
 			reason.WriteString(gcxTip)
 			reason.WriteString(toolref.MCPRequiredLine())
-			return enrichResult{deny: true, reason: reason.String()}, true
+			return enrichResult{deny: true, reason: reason.String(), onDowngrade: shellReadAdvice}, true
 		}
 	}
 
@@ -690,7 +690,11 @@ func enrichBashWalks(r enrichResult, candidates []walkCandidate, deadline time.T
 				continue // only the directory's own files are read
 			}
 			if hasSource, probeOK := scopeTrackedFn(c.cwd, at); hasSource && probeOK {
-				return enrichResult{deny: true, reason: walkDeny(w.root)}
+				return enrichResult{
+					deny:        true,
+					reason:      walkDeny(w.root),
+					onDowngrade: "[Gortex] Directory walk allowed. For indexed source, `search` supports text and symbol lookups.",
+				}
 			}
 		}
 	}

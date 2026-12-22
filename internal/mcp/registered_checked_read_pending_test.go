@@ -1,3 +1,5 @@
+//go:build !gortex_mcp_sharded || gortex_mcp_shard2
+
 package mcp
 
 import (
@@ -14,21 +16,6 @@ import (
 	"github.com/stretchr/testify/require"
 	"github.com/zzet/gortex/internal/indexer"
 )
-
-// The real watcher freshness callback places canonical publication after the
-// leaf and the decorator's initial check, without replacing graph/source rows.
-type checkedPendingTierWatcher struct {
-	mutationTestWatcher
-	armed   atomic.Bool
-	observe func()
-}
-
-func (w *checkedPendingTierWatcher) TierPaths() map[string]indexer.MutationTierState {
-	if w.armed.CompareAndSwap(true, false) {
-		w.observe()
-	}
-	return nil
-}
 
 func TestRegisteredCheckedReadRetirementDuringDecorationReturnsNoDataPending(t *testing.T) {
 	for _, tool := range []string{"get_file_summary", "get_editing_context"} {

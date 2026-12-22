@@ -19,6 +19,9 @@ import (
 func snapshotDedicatedBaseConfig(
 	cfg config.IndexConfig, repoPrefix, workspaceID, projectID string,
 ) (config.IndexConfig, string, error) {
+	if cfg.DeclaredContextMax < 0 {
+		return config.IndexConfig{}, "", fmt.Errorf("index.declared_context_max must be non-negative (got %d)", cfg.DeclaredContextMax)
+	}
 	encoded, err := json.Marshal(cfg)
 	if err != nil {
 		return config.IndexConfig{}, "", fmt.Errorf("encode dedicated base config: %w", err)

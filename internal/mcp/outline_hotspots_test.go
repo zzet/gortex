@@ -1,3 +1,5 @@
+//go:build !gortex_mcp_sharded || gortex_mcp_shard1
+
 package mcp
 
 import (
@@ -69,6 +71,7 @@ func TestOutlineRankingReusesRevisionProofWithoutCorpusCounts(t *testing.T) {
 	s.graph = counter
 	// The backend still supplies the same complete revision clock, so the
 	// retained rank needs neither NodeCount nor EdgeCount to establish liveness.
+	require.True(t, s.ensureAnalysis().Ready)
 	_ = s.outlineHotspots()
 	require.Zero(t, counter.counts.Load())
 }

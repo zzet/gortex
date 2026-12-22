@@ -48,6 +48,27 @@ type LSPHelper interface {
 	Definition(relPath string, oneBasedLine int, name string) (defRelPath string, defOneBasedLine int, ok bool)
 }
 
+// LSPHelperWithPass can share lookup state across queries within one resolve
+// pass. The returned helper borrows the original helper's providers.
+type LSPHelperWithPass interface {
+	LSPHelper
+	ForResolvePass() LSPHelper
+}
+
+func (r *Resolver) newPassLSPHelper() LSPHelper {
+	if scoped, ok := r.lspHelper.(LSPHelperWithPass); ok {
+		return scoped.ForResolvePass()
+	}
+	return nil
+}
+
+func (r *Resolver) activeLSPHelper() LSPHelper {
+	if r.passLSPHelper != nil {
+		return r.passLSPHelper
+	}
+	return r.lspHelper
+}
+
 // SetLSPHelper installs a resolve-time LSP helper. Pass nil to detach.
 // Must be called before ResolveAll / ResolveFile — the resolver caches
 // no LSP state across passes, so changing helpers between passes is

@@ -1,3 +1,5 @@
+//go:build !gortex_indexer_sharded || gortex_indexer_shard2
+
 package indexer
 
 import (
@@ -13,9 +15,6 @@ import (
 
 	"github.com/zzet/gortex/internal/graph"
 )
-
-// Legacy file repair is a write on the composed delta, never a base-store fallback.
-var _ graph.FileIdentityBatchEvicter = (*graph.DeltaWriter)(nil)
 
 // The DeltaWriter capability checklist.
 //
@@ -34,9 +33,13 @@ var _ graph.FileIdentityBatchEvicter = (*graph.DeltaWriter)(nil)
 // deliberately does not implement, with the reason. The reason names what
 // the engine does instead.
 var editDeltaAbsentCapabilities = map[string]string{
-	"indexer.aliasStateStore":        "the delta pins the build's alias snapshot and checks the base digest when available; a per-file delta cannot certify a repository-wide rebind or write a receipt to its base",
-	"indexer.aliasInputStore":        "config inputs are persisted only beside a certified digest, which a per-file delta never writes; the delta reuses the snapshot the build pinned",
-	"indexer.tsAliasCallerInventory": "beginAliasPass returns before the gate for a DeltaWriter; deltaMayUseAliases asks the base store for the same inventory",
+	"anonymous{GetInEdgesByNodeIDsContext}":         "legacy incoming impact prefix; DeltaWriter.ReadImpactEdges reads the composed view with its own scan budget",
+	"anonymous{GetInEdgesByNodeIDsWithMetaContext}": "legacy incoming metadata prefix; DeltaWriter.ReadImpactEdges honors WithMeta and visibility on its composed view",
+	"anonymous{GetOutEdgesByNodeIDsContext}":        "legacy outgoing impact prefix; DeltaWriter.ReadImpactEdges reads ownership through its composed view, not the base",
+
+	"indexer.aliasStateStore":           "the delta pins the build's resolution inputs and refuses a base digest that differs; a per-file delta cannot certify a repository-wide rebind or write a receipt to its base",
+	"indexer.resolutionInputStore":      "inputs are persisted only beside a certified digest, which a per-file delta never writes; the delta reuses the inputs the build pinned",
+	"indexer.resolutionCallerInventory": "resolutionPassNeeded is skipped for a DeltaWriter; deltaMayUseAliases asks the base store for the same inventory",
 
 	"graph.FoldedNameCandidateReader": "handler-only coherent candidate/payload snapshot; mutable DeltaWriter owns neither a physical read transaction nor a frozen delta layer, so the name-only handler refuses unsupported composition instead of forwarding base-only complete absence",
 	"anonymous{DBStats}":              "physical durable-store file-size telemetry; full-shadow drain samples a real store, whereas DeltaWriter stages per-file changes without owning a database or WAL file",
@@ -67,9 +70,12 @@ var editDeltaAbsentCapabilities = map[string]string{
 	"graph.GenerationLayerIdentity":                        "a capability of the published chain layers a delta composes over (their generation id keys the kept rows), asserted on those layers, never on the delta",
 	"anonymous{NodeByIDContext}":                           "checked point read on the selected stored overlay layer; the mutable delta layer uses its in-memory NodeByID and DeltaWriter resolves through its composed GetNode and GetNodesByIDs",
 	"graph.OverlayDetachedSummaryReader":                   "a capability of the immutable overlay layers a delta composes over, asserted on the layers below, never on the delta",
+	"graph.OverlayOwnedIdentityLister":                     "a capability of the overlay layers a delta composes over and of its own layer (what each speaks for, PathKeysAboveChain), asserted on those layers, never on the delta",
 	"graph.RefFactsChainSplitter":                          "asserted by a delta on the view below it (its base) to split the chain's facts from the kept stack, never on the delta itself",
 	"anonymous{EdgesByKindKindFirst}":                      "asserted by the delta on the store at the bottom of its own stack (the kind-first scan of a whole corpus), never on the delta",
 	"graph.OverlayLayerProjectionReader":                   "a capability of an immutable overlay layer the delta composes over, asserted on the layers below, never on the delta",
+	"graph.OverlayLayerCheckedNameReader":                  "a capability of an immutable overlay layer the delta composes over (its checked name reads), asserted on the layers below, never on the delta",
+	"graph.CheckedNameReader":                              "asserted by the delta on the store at the bottom of its own stack (its checked name reads), never on the delta; the delta's checked name read is FindNodesByResolverNameScopes",
 	"graph.OverlayLayerConstantValueReader":                "checked physical-layer constant projection; DeltaWriter is the composed reader that resolves accepted file ownership, not a physical ancestry layer",
 	"graph.OverlayLayerSemanticBindingTypeReader":          "checked physical-layer compiler bindings; the selected OverlaidView composes accepted file ownership, while DeltaWriter is not a persisted ancestry layer",
 	"graph.OverlayLayerSemanticBindingFileReader":          "checked physical-layer compiler binding inventory; committed context comparison reads immutable ancestry layers, not a mutable per-file delta",
@@ -98,6 +104,7 @@ var editDeltaAbsentCapabilities = map[string]string{
 	"graph.AllGenerationsRepoEvicter":                      "whole-repository or administrative operation (full index, repository reset, untrack or cleanup, warm start, vector corpus, bulk load windows, WAL maintenance); not on a file delta's per-save path",
 	"graph.AtomicVectorCorpusInstaller":                    "whole-repository or administrative operation (full index, repository reset, untrack or cleanup, warm start, vector corpus, bulk load windows, WAL maintenance); not on a file delta's per-save path",
 	"graph.BackendResolver":                                "whole-graph pass (ResolveAll, a cold warm-up, a whole-repository derived rebuild); a delta resolves and re-derives by its receipt frontier",
+	"graph.BindingCappedNameReader":                        "read accelerator: without it the caller takes the Store/Reader form, which DeltaWriter answers through the composed view (a cost, not a different answer)",
 	"graph.BlameEnrichmentWriter":                          "node-keyed enrichment side tables (blame, churn, coverage, releases): their rows for an evicted node are the layer below's, hidden with the node; a delta writes none",
 	"graph.BoundedEdgeExistenceReader":                     "read accelerator: without it the caller takes the Store/Reader form, which DeltaWriter answers through the composed view (a cost, not a different answer)",
 	"graph.BoundedExactNameReader":                         "read accelerator: without it the caller takes the Store/Reader form, which DeltaWriter answers through the composed view (a cost, not a different answer)",
@@ -155,6 +162,7 @@ var editDeltaAbsentCapabilities = map[string]string{
 	"graph.LightEdgeSequencer":                             "read accelerator: without it the caller takes the Store/Reader form, which DeltaWriter answers through the composed view (a cost, not a different answer)",
 	"graph.MemberMethodsByType":                            "read accelerator: without it the caller takes the Store/Reader form, which DeltaWriter answers through the composed view (a cost, not a different answer)",
 	"graph.NamedLanguageNodeSequencer":                     "read accelerator: without it the caller takes the Store/Reader form, which DeltaWriter answers through the composed view (a cost, not a different answer)",
+	"graph.NamesExcludingKindsFinder":                      "read accelerator: without it the caller takes the Store/Reader form, which DeltaWriter answers through the composed view (a cost, not a different answer)",
 	"graph.NodeIDNamesByKindsSequencer":                    "read accelerator: without it the caller takes the Store/Reader form, which DeltaWriter answers through the composed view (a cost, not a different answer)",
 	"graph.NodeIDsByKinds":                                 "read accelerator: without it the caller takes the Store/Reader form, which DeltaWriter answers through the composed view (a cost, not a different answer)",
 	"graph.NodeLightScanner":                               "read accelerator: without it the caller takes the Store/Reader form, which DeltaWriter answers through the composed view (a cost, not a different answer)",
@@ -163,6 +171,7 @@ var editDeltaAbsentCapabilities = map[string]string{
 	"graph.NodeSearchKeyScanner":                           "read accelerator: without it the caller takes the Store/Reader form, which DeltaWriter answers through the composed view (a cost, not a different answer)",
 	"graph.NodesByKindsScanner":                            "read accelerator: without it the caller takes the Store/Reader form, which DeltaWriter answers through the composed view (a cost, not a different answer)",
 	"graph.NodesByKindsSequencer":                          "read accelerator: without it the caller takes the Store/Reader form, which DeltaWriter answers through the composed view (a cost, not a different answer)",
+	"graph.NodesInFilesByKindStreamer":                     "read accelerator: without it the startup incoming preflight reads GetFileNodesByPaths, which DeltaWriter answers through the composed view (a cost, not a different answer)",
 	"graph.OverlayDetachedFileSummaryReader":               "composition contract of an overlay layer, a composed view or a reader wrapper; asserted on those objects, never on the store the engine writes",
 	"graph.OverlayDetachedNodeReader":                      "composition contract of an overlay layer, a composed view or a reader wrapper; asserted on those objects, never on the store the engine writes",
 	"graph.OverlayLayerEdgeEndpointReader":                 "composition contract of an overlay layer, a composed view or a reader wrapper; asserted on those objects, never on the store the engine writes",
@@ -179,9 +188,11 @@ var editDeltaAbsentCapabilities = map[string]string{
 	"graph.RepoCapabilityEdgeScanner":                      "read accelerator: without it the caller takes the Store/Reader form, which DeltaWriter answers through the composed view (a cost, not a different answer)",
 	"graph.RepoFilePathReader":                             "read accelerator: without it the caller takes the Store/Reader form, which DeltaWriter answers through the composed view (a cost, not a different answer)",
 	"graph.RepoIndexStateReader":                           "per-repository ledger read (index state, file metadata, mtimes, failures, receipts): absent, the engine treats nothing as recorded and takes its conservative path; a delta forces its explicit paths",
+	"graph.RepoWorkStore":                                  "durable work-outstanding records for whole-repository replacements, deferred passes and warmup global passes; a file delta starts none of them and owes nothing on restart",
 	"graph.RepoIndexStateWriter":                           "whole-repository or administrative operation (full index, repository reset, untrack or cleanup, warm start, vector corpus, bulk load windows, WAL maintenance); not on a file delta's per-save path",
 	"graph.RepoLanguageCountReader":                        "read accelerator: without it the caller takes the Store/Reader form, which DeltaWriter answers through the composed view (a cost, not a different answer)",
 	"graph.RepoLanguageFileCountReader":                    "read accelerator: without it the caller takes the Store/Reader form, which DeltaWriter answers through the composed view (a cost, not a different answer)",
+	"graph.RepoLanguageNamesExcludingKindsFinder":          "read accelerator: without it the caller takes the Store/Reader form, which DeltaWriter answers through the composed view (a cost, not a different answer)",
 	"graph.RepoLightNodeReader":                            "read accelerator: without it the caller takes the Store/Reader form, which DeltaWriter answers through the composed view (a cost, not a different answer)",
 	"graph.RepoMetaNodeReader":                             "read accelerator: without it the caller takes the Store/Reader form, which DeltaWriter answers through the composed view (a cost, not a different answer)",
 	"graph.RepoNodeIdentitySequencer":                      "read accelerator: without it the caller takes the Store/Reader form, which DeltaWriter answers through the composed view (a cost, not a different answer)",
@@ -228,7 +239,11 @@ var editDeltaAbsentCapabilities = map[string]string{
 	"indexer.contextRepoWatcher":                           "watcher registration of the multi-repository indexer, not a store",
 	"indexer.generationBulkCloserByID":                     "whole-repository or administrative operation (full index, repository reset, untrack or cleanup, warm start, vector corpus, bulk load windows, WAL maintenance); not on a file delta's per-save path",
 	"indexer.generationReparseBulkLoader":                  "initial dedicated-base reparse cache window on a qualified claimed-generation loader, never a per-save DeltaWriter; loaders without it retain ordinary generation bulk-load admission",
+	"indexer.incrementalContentFTSReconciler":              "direct SQLite document reuse; DeltaWriter replaces the complete file sections through ReplaceContentFiles on its own generation sidecar, with visibility resolved by the selected layer masks",
+	"anonymous{Closed}":                                    "asserted on the daemon's store so a chain-layer keeper is neither published nor admits rows once the store has closed, never on a delta",
+	"anonymous{CoreIdentity}":                              "asserted on the daemon's store to key per-stack caches, chain-layer keepers, and generation invalidation across AtGeneration handles, never on a delta",
 	"anonymous{GenerationCorrectionEpoch}":                 "asserted on the daemon's store to key the per-stack caches of a corrected generation, never on a delta",
+	"anonymous{SQLiteStoreIdentity}":                       "keys the persisted TS alias inputs stamp to one durable store; a delta must not claim its base's identity, and without it the indexer conservatively rewrites the inputs record",
 	"anonymous{EndBoundaryCoreWrites}":                     "asserted by the contract core input journal on its receipt backend, never on a store or a delta",
 	"anonymous{OrphanBoundaryCoreWrites}":                  "asserted by the contract core input journal on its receipt backend to mark failed primary core-write windows orphaned, never on a store or a delta",
 	"anonymous{takeWindowGaps}":                            "asserted by the contract core input journal on its receipt backend for receipt-window quiet-gap diagnostics, never on a store or a delta",
@@ -239,9 +254,11 @@ var editDeltaAbsentCapabilities = map[string]string{
 	"indexer.refFactsByTargetsContextReader":               "read accelerator: without it the caller takes the Store/Reader form, which DeltaWriter answers through the composed view (a cost, not a different answer)",
 	"indexer.repoSemanticStateReleaser":                    "semantic (go/types) state: the enrichment stage runs over the generation handle after the delta (runEnrichment), not over the DeltaWriter",
 	"indexer.repoSemanticStateRetainer":                    "semantic (go/types) state: the enrichment stage runs over the generation handle after the delta (runEnrichment), not over the DeltaWriter",
+	"indexer.repositoryCleanupBaseDrainer":                 "whole-repository or administrative operation (full index, repository reset, untrack or cleanup, warm start, vector corpus, bulk load windows, WAL maintenance); not on a file delta's per-save path",
 	"indexer.repositoryCleanupPayload":                     "whole-repository or administrative operation (full index, repository reset, untrack or cleanup, warm start, vector corpus, bulk load windows, WAL maintenance); not on a file delta's per-save path",
 	"indexer.repositoryPayloadSQLite":                      "atomic confirmed untrack of an uncataloged repository on the native base SQLite store; unsupported backends and derived views retain ApplyUntrack",
 	"indexer.drainCheckedWriter":                           "checked write of the whole-repository shadow drain into the durable store (full index, shadow replacement); not on a file delta's per-save path, and a store without it takes the void AddBatch",
+	"resolver.LSPHelperWithPass":                           "resolver LSP helper contract, asserted on the resolve-time LSP helper rather than the graph store",
 	"resolver.backendResolveWorkIndicator":                 "whole-graph pass (ResolveAll, a cold warm-up, a whole-repository derived rebuild); a delta resolves and re-derives by its receipt frontier",
 	"resolver.batchClaimingResolver":                       "framework synthesizer contract, asserted on synthesizers",
 	"resolver.claimEdgeVocabulary":                         "framework synthesizer contract, asserted on synthesizers",
@@ -255,6 +272,8 @@ var editDeltaAbsentCapabilities = map[string]string{
 	"graph.OverlayLayerContractRepoProjectionReader":      "checked physical repo contract projection; DeltaWriter exposes the composed LoadContractRepoProjectionContext and applies selected-layer visibility, never physical layer seeds",
 	"graph.OverlayLayerNodeKindsByIDsReader":              "checked physical layer node-kind projection; DeltaWriter exposes composed GetNodeKindsByIDsContext with delta visibility, never a physical ancestry layer",
 	"graph.Unwrapper":                                     "transparent reader-wrapper capability; DeltaWriter is handled as a concrete composed reader before wrapper unwrapping, so unwrapping it would discard delta ownership",
+
+	"anonymous{JSModuleDependents}": "optional indexed reverse lookup of JS module bindings; graph.JSModuleDependencyLookup composes a DeltaWriter explicitly, projecting its overlay layers and filtering the base lookup through layer visibility, never enumerating the base call graph",
 }
 
 // editDeltaCapabilityPackages are the engine packages whose assertions the

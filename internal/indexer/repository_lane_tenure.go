@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/zzet/gortex/internal/reach"
+	"github.com/zzet/gortex/internal/viewmetrics"
 )
 
 // repositoryLaneUndeclared is the kind reported for a lane tenant that named
@@ -16,8 +17,11 @@ const repositoryLaneUndeclared = "undeclared"
 // registered entry that took the lane, when, and for how long it held it.
 type repositoryLaneTenure struct {
 	holder OutputMutationEntry
-	since  time.Time
-	held   time.Duration
+	// priority is the class the tenant was admitted at, which is what the
+	// lane_class label of its wait and hold reports.
+	priority repositoryLanePriority
+	since    time.Time
+	held     time.Duration
 	// batch is the scope of a coalesced reconcile pass, nil for any other
 	// tenant.
 	batch *repositoryLaneBatch
@@ -60,26 +64,27 @@ func (c *repositoryMutationCoordinator) noteLaneWait(batch, lane int) {
 }
 
 // beginLaneTenureLocked records holder as the lane's tenant from now on, the
-// caller having just taken the lane token. waited says the caller was counted
-// as waiting for the lane. c.mu is held.
-func (c *repositoryMutationCoordinator) beginLaneTenureLocked(holder OutputMutationEntry, waited bool) {
-	if waited {
+// caller having just acquired the lane at priority. waitingSince is when the
+// caller was counted as waiting for the lane, zero for a caller that never
+// waited; its wait is observed by admission class. c.mu is held.
+func (c *repositoryMutationCoordinator) beginLaneTenureLocked(holder OutputMutationEntry, priority repositoryLanePriority, waitingSince time.Time) {
+	now := time.Now()
+	if !waitingSince.IsZero() {
 		c.laneTelemetry.laneWaiting--
+		viewmetrics.Observe(viewmetrics.RepositoryLaneWaitSeconds, now.Sub(waitingSince), priority.metricClass())
 	}
-	c.laneTelemetry.tenant = repositoryLaneTenure{holder: holder, since: time.Now()}
+	c.laneTelemetry.tenant = repositoryLaneTenure{holder: holder, priority: priority, since: now}
 }
 
-func (c *repositoryMutationCoordinator) beginLaneTenure(holder OutputMutationEntry, waited bool) {
+func (c *repositoryMutationCoordinator) beginLaneTenure(holder OutputMutationEntry, priority repositoryLanePriority, waitingSince time.Time) {
 	c.mu.Lock()
-	c.beginLaneTenureLocked(holder, waited)
+	c.beginLaneTenureLocked(holder, priority, waitingSince)
 	c.mu.Unlock()
 }
 
-// endLaneTenure closes the current tenure. It runs before the lane token goes
-// back, so it never closes the next tenant's.
-func (c *repositoryMutationCoordinator) endLaneTenure() {
-	c.mu.Lock()
-	defer c.mu.Unlock()
+// endLaneTenureLocked closes the current tenure. It runs before the lane is
+// handed on, so it never closes the next tenant's. c.mu is held.
+func (c *repositoryMutationCoordinator) endLaneTenureLocked() {
 	lt := &c.laneTelemetry
 	if lt.tenant.since.IsZero() {
 		return
@@ -87,6 +92,7 @@ func (c *repositoryMutationCoordinator) endLaneTenure() {
 	tenure := lt.tenant
 	tenure.held = time.Since(tenure.since)
 	lt.tenant, lt.last = repositoryLaneTenure{}, tenure
+	viewmetrics.Observe(viewmetrics.RepositoryLaneHoldSeconds, tenure.held, tenure.priority.metricClass())
 	if lt.tenuresByKind == nil {
 		lt.tenuresByKind = make(map[OutputMutationEntry]*repositoryLaneKindTotals)
 	}

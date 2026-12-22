@@ -1,3 +1,5 @@
+//go:build !gortex_indexer_sharded || gortex_indexer_shard2
+
 package indexer
 
 import (
@@ -23,16 +25,6 @@ import (
 // (graphview/materialize.go, Materializer.completeness). So a silent layer is
 // harmless under a working-tree layer that claims the capability, and decisive
 // when it IS the top.
-
-// The identity a dedicated graph's own base generation is minted under. Both
-// halves are spelled as literals by the builders that write it
-// (builder_dedicated_claimed.go:90, builder_dedicated_delta.go:98), and spelled
-// the same way here so a rename that misses one of them shows up as a failure
-// rather than as a silently different classification.
-const (
-	dedicatedBaseGenerationKind = "dedicated"
-	dedicatedBaseOwnerKind      = "dedicated_graph"
-)
 
 // TestBuilderIdentityLiteralsMatchTheBuilders keeps the fixtures above honest
 // about the identity production actually mints. checkoutLayerOwnerKind is not

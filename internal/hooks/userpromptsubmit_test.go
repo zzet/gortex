@@ -3,6 +3,7 @@ package hooks
 import (
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 )
@@ -61,15 +62,38 @@ func TestBuildPromptInjectionCapsHits(t *testing.T) {
 	require.Equal(t, maxInjectedHits, strings.Count(block, "- `Sym`"), "injection is capped")
 }
 
-// TestRunUserPromptSubmitTrivialPromptIsNoOp confirms a trivial prompt never
-// even probes the daemon (and so produces no output).
+// TestRunUserPromptSubmitTrivialPromptIsNoOp confirms a trivial prompt, or a
+// payload for another event, never reaches the symbol probe and so produces
+// no output.
 func TestRunUserPromptSubmitTrivialPromptIsNoOp(t *testing.T) {
-	// A slash command produces an empty query → early return, no panic, no
-	// daemon dial. We assert it doesn't panic and returns cleanly.
-	runUserPromptSubmit([]byte(`{"hook_event_name":"UserPromptSubmit","prompt":"/clear"}`))
-	runUserPromptSubmit([]byte(`{"hook_event_name":"UserPromptSubmit","prompt":"ok"}`))
-	// Wrong event name is also a no-op.
-	runUserPromptSubmit([]byte(`{"hook_event_name":"SessionStart","prompt":"do something big"}`))
+	probes := 0
+	prev := userPromptProbe
+	// A probe that answers, so a payload that reached it would print.
+	userPromptProbe = func(string, string, time.Duration) ([]grepSymbolHit, error) {
+		probes++
+		return []grepSymbolHit{{Name: "ValidateToken", Kind: "function", FilePath: "internal/auth/token.go", Line: 42}}, nil
+	}
+	t.Cleanup(func() { userPromptProbe = prev })
+
+	for _, payload := range []string{
+		// A slash command and a one-word acknowledgement produce an empty query.
+		`{"hook_event_name":"UserPromptSubmit","prompt":"/clear"}`,
+		`{"hook_event_name":"UserPromptSubmit","prompt":"ok"}`,
+		// The wrong event name is a no-op too.
+		`{"hook_event_name":"SessionStart","prompt":"do something big"}`,
+	} {
+		out := captureStdout(t, func() { runUserPromptSubmit([]byte(payload)) })
+		require.Empty(t, out, payload)
+	}
+	require.Zero(t, probes, "a trivial prompt reached the symbol probe")
+
+	// The same probe does print for a real prompt, so the silence above is
+	// the early return and not a dead probe.
+	out := captureStdout(t, func() {
+		runUserPromptSubmit([]byte(`{"hook_event_name":"UserPromptSubmit","prompt":"fix the auth bug"}`))
+	})
+	require.Contains(t, out, "ValidateToken")
+	require.Equal(t, 1, probes)
 }
 
 func TestFramedLocalizationProblemStatementPreservesOnlyFramedProblem(t *testing.T) {

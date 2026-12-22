@@ -2,6 +2,7 @@ package store_sqlite_test
 
 import (
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/zzet/gortex/internal/graph"
@@ -75,6 +76,70 @@ func TestLSPProjectionPushesScopeAndStampPredicatesIntoSQLite(t *testing.T) {
 	if len(memberOf) != 1 || memberOf[0].Kind != graph.EdgeMemberOf {
 		t.Fatalf("member_of projection = %v, want one member_of", edgeKinds(memberOf))
 	}
+}
+
+func TestLSPInEdgesByNodeIDsAndKindsProjectsRequestedInboundKinds(t *testing.T) {
+	store, err := store_sqlite.Open(filepath.Join(t.TempDir(), "lsp-in-edges.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+
+	nodes := []*graph.Node{
+		{ID: "repo/base.h::Base", RepoPrefix: "repo", Language: "cpp", Kind: graph.KindType, Name: "Base", FilePath: "repo/base.h"},
+		{ID: "repo/base.h::Base.Run", RepoPrefix: "repo", Language: "cpp", Kind: graph.KindMethod, Name: "Run", FilePath: "repo/base.h"},
+		{ID: "repo/a.h::A", RepoPrefix: "repo", Language: "cpp", Kind: graph.KindType, Name: "A", FilePath: "repo/a.h"},
+		{ID: "repo/a.h::A.Run", RepoPrefix: "repo", Language: "cpp", Kind: graph.KindMethod, Name: "Run", FilePath: "repo/a.h"},
+		{ID: "other/b.h::B", RepoPrefix: "other", Language: "cpp", Kind: graph.KindType, Name: "B", FilePath: "other/b.h"},
+		{ID: "other/b.h::B.Run", RepoPrefix: "other", Language: "cpp", Kind: graph.KindMethod, Name: "Run", FilePath: "other/b.h"},
+		{ID: "repo/unrequested.h::U", RepoPrefix: "repo", Language: "cpp", Kind: graph.KindType, Name: "U", FilePath: "repo/unrequested.h"},
+	}
+	edges := []*graph.Edge{
+		{From: "repo/a.h::A", To: "repo/base.h::Base", Kind: graph.EdgeExtends, FilePath: "repo/a.h", Line: 1},
+		{From: "repo/a.h::A.Run", To: "repo/base.h::Base.Run", Kind: graph.EdgeOverrides, FilePath: "repo/a.h", Line: 2},
+		{From: "other/b.h::B", To: "repo/base.h::Base", Kind: graph.EdgeExtends, FilePath: "other/b.h", Line: 1},
+		{From: "other/b.h::B.Run", To: "repo/base.h::Base.Run", Kind: graph.EdgeOverrides, FilePath: "other/b.h", Line: 2},
+		{From: "repo/a.h::A.Run", To: "repo/base.h::Base.Run", Kind: graph.EdgeCalls, FilePath: "repo/a.h", Line: 3},
+		{From: "repo/a.h::A.Run", To: "repo/a.h::A", Kind: graph.EdgeMemberOf, FilePath: "repo/a.h", Line: 2},
+		{From: "repo/a.h::A", To: "repo/unrequested.h::U", Kind: graph.EdgeExtends, FilePath: "repo/a.h", Line: 1},
+	}
+	store.AddBatch(nodes, edges)
+
+	requested := []string{"repo/base.h::Base", "repo/base.h::Base.Run", "repo/a.h::A", "missing::id"}
+	dispatch := []graph.EdgeKind{graph.EdgeOverrides, graph.EdgeImplements, graph.EdgeExtends}
+	got := store.LSPInEdgesByNodeIDsAndKinds(requested, dispatch)
+	want := []string{
+		"other/b.h::B -extends-> repo/base.h::Base",
+		"other/b.h::B.Run -overrides-> repo/base.h::Base.Run",
+		"repo/a.h::A -extends-> repo/base.h::Base",
+		"repo/a.h::A.Run -overrides-> repo/base.h::Base.Run",
+	}
+	if gotKeys := edgeKeys(got); strings.Join(gotKeys, "\n") != strings.Join(want, "\n") {
+		t.Fatalf("inbound dispatch edges =\n%s\nwant (ordered by from, to, kind)\n%s", strings.Join(gotKeys, "\n"), strings.Join(want, "\n"))
+	}
+	for _, edge := range got {
+		if edge.FilePath == "" || edge.Line == 0 {
+			t.Fatalf("edge %s -> %s lost its site: %q:%d", edge.From, edge.To, edge.FilePath, edge.Line)
+		}
+	}
+
+	if got := store.LSPInEdgesByNodeIDsAndKinds(requested, []graph.EdgeKind{graph.EdgeMemberOf}); len(got) != 1 || got[0].From != "repo/a.h::A.Run" {
+		t.Fatalf("member_of inbound edges = %v, want only A.Run -> A", edgeKeys(got))
+	}
+	if got := store.LSPInEdgesByNodeIDsAndKinds(nil, dispatch); len(got) != 0 {
+		t.Fatalf("empty id frontier returned %v", edgeKeys(got))
+	}
+	if got := store.LSPInEdgesByNodeIDsAndKinds(requested, nil); len(got) != 0 {
+		t.Fatalf("empty kind set returned %v", edgeKeys(got))
+	}
+}
+
+func edgeKeys(edges []*graph.Edge) []string {
+	keys := make([]string, 0, len(edges))
+	for _, edge := range edges {
+		keys = append(keys, edge.From+" -"+string(edge.Kind)+"-> "+edge.To)
+	}
+	return keys
 }
 
 func nodeIDs(nodes []*graph.Node) []string {

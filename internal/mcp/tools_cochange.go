@@ -51,13 +51,14 @@ func (s *Server) handleFindCoChangingSymbols(ctx context.Context, req mcp.CallTo
 	var targetFile string
 	switch {
 	case symbolID != "":
+		symbolID = s.resolveSymbolID(ctx, symbolID)
 		n := s.readerFor(ctx).GetNode(symbolID)
 		if n == nil {
 			return mcp.NewToolResultError("symbol not found: " + symbolID), nil
 		}
 		targetFile = n.FilePath
 	case filePath != "":
-		targetFile = filePath
+		targetFile = s.graphRelPath(ctx, filePath)
 	default:
 		return mcp.NewToolResultError("one of symbol_id or file_path is required"), nil
 	}

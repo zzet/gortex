@@ -147,6 +147,21 @@ For an inactive ref, use ` + "`view:{kind:\"git_ref\",value:\"refs/heads/release
 
 Checkout administration previews destructive effects by default. Before primary closure, family forget, or set-primary, inspect the preview and obtain explicit user confirmation before sending confirm.`
 
+// guideWorktreesSetup is the operational worktree pattern (model, setup,
+// verify, recover), served as part of the worktrees topic. The full page
+// lives at docs/worktrees.md.
+const guideWorktreesSetup = `
+
+### Setting up worktrees (operational pattern)
+
+A family is every checkout sharing one Git common dir. Use the trunk (default-branch) checkout as the primary. Other linked worktrees in that family are automatic by default. ` + "`gortex track --as-worktree`" + ` explicitly requests a dedicated corpus.
+
+With absolute paths for trunk and the destination, create the worktree with ` + "`git -C \"$trunk\" worktree add -b \"$branch\" \"$dest\"`" + `. Run ` + "`gortex repos reconcile \"$trunk\" --index \"$trunk\"`" + ` to reconcile the registered family, then ` + "`gortex repos explain-view \"$dest\" --index \"$trunk\"`" + ` to inspect the new checkout. A tracked trunk is an explicit daemon relay. Checkout commands can also relay from an unbound linked worktree through a tracked family member. Check the full explanation for ` + "`automatic/checkout_ready`" + `, the trunk corpus under ` + "`answers from`" + `, an active route with ` + "`ready=true`" + `, and ` + "`composed: true`" + `. If publication is pending, inspect the reason and retry once the route is ready.
+
+If the wrong checkout is primary, use ` + "`gortex repos families --family \"$relay\" --index \"$relay\"`" + ` with a tracked family member as the relay. Verify that trunk owns a dedicated graph with ` + "`served=true`" + `. If trunk is automatic and has no corpus, run ` + "`gortex track --as-worktree --wait \"$trunk\"`" + ` and check again after indexing. Preview ` + "`gortex repos set-primary \"$trunk\" --index \"$relay\"`" + `. Review its effects and check for ` + "`ready: true`" + ` before rerunning with ` + "`--confirm`" + `.
+
+To remove an unintended dedicated graph, use ` + "`gortex untrack <worktree>`" + `. It demotes the checkout into the automatic lane when the family can still serve it. If a session is refused after a mode change, start a new one in the intended checkout. See docs/worktrees.md for the full guide.`
+
 // guideSection maps a topic keyword to its rendered section. Section bodies
 // that need a live catalog (analyze / search_ast) are rendered from the same
 // source functions that back kind:"help" / detector:"help", so the catalog
@@ -164,7 +179,7 @@ func guideSection(topic string) (string, bool) {
 	case "workflow", "session", "checklist", "session-start":
 		return guideWorkflow, true
 	case "views", "view", "worktrees", "branches":
-		return guideViews, true
+		return guideViews + guideWorktreesSetup, true
 	case "analyze", "analyzers", "kinds":
 		// Point at the single-source catalog rather than re-inlining it: the
 		// full per-kind reference lives in `analyze kind:"help"` and the

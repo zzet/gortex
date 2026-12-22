@@ -1,3 +1,5 @@
+//go:build !gortex_mcp_sharded || gortex_mcp_shard2
+
 package mcp
 
 import (
@@ -11,6 +13,7 @@ import (
 
 	mcplib "github.com/mark3labs/mcp-go/mcp"
 	"github.com/stretchr/testify/require"
+	"github.com/zzet/gortex/internal/config"
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/indexer"
 )
@@ -213,6 +216,7 @@ func TestPropagateDeleteAdmitsOnlyTheFinalCompleteSourceFrontier(t *testing.T) {
 				files = map[string]string{"del.go": "package p\nfunc Target() {}\nfunc Caller() {\n Target()\n}\n"}
 			}
 			s, root := setupMoveInlineRepo(t, files)
+			s.editAckMode = config.EditAckFull
 			publications := make(chan indexer.MutationResult, len(files))
 			watcher := &renameFrontierWatcher{mutationTestWatcher: mutationTestWatcher{done: publications}, announced: make(chan []string, 1)}
 			s.SetWatcher(watcher)

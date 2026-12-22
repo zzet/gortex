@@ -1,7 +1,10 @@
 package languages
 
 import (
+	"path/filepath"
+
 	"github.com/zzet/gortex/internal/graph"
+	"github.com/zzet/gortex/internal/modules"
 	"github.com/zzet/gortex/internal/parser"
 	sitter "github.com/zzet/gortex/internal/parser/tsitter"
 	"github.com/zzet/gortex/internal/parser/tsitter/toml"
@@ -34,6 +37,11 @@ func (e *TOMLExtractor) Extract(filePath string, src []byte) (*parser.Extraction
 		ID: filePath, Kind: graph.KindFile, Name: filePath,
 		FilePath: filePath, StartLine: 1, EndLine: int(root.EndPoint().Row) + 1,
 		Language: "toml",
+	}
+	if filepath.Base(filePath) == "Cargo.toml" {
+		if name := modules.CargoLibraryName(src); name != "" {
+			fileNode.Meta = map[string]any{"cargo_library_name": name}
+		}
 	}
 	result.Nodes = append(result.Nodes, fileNode)
 

@@ -211,7 +211,7 @@ func dedicatedBaseOwnerTx(ctx context.Context, tx *sql.Tx, graphID string, owner
 		d.state, c.state, c.desired_mode, c.effective_mode,
 		COALESCE(c.active_intent_transition_id,''), COALESCE(d.active_generation_id,0), d.repo_prefix, d.family_id
 		FROM dedicated_graphs d JOIN checkouts c ON c.checkout_id=d.owner_checkout_id AND c.family_id=d.family_id
-		WHERE d.graph_id=?`, graphID).Scan(&checkoutID, &incarnation, &graphState,
+		WHERE d.graph_id=? AND NOT EXISTS (SELECT 1 FROM bare_owner_transitions m WHERE m.graph_id=d.graph_id AND m.phase='draining')`, graphID).Scan(&checkoutID, &incarnation, &graphState,
 		&checkoutState, &desired, &effective, &transition, &active, &repoPrefix, &familyID)
 	if errors.Is(err, sql.ErrNoRows) {
 		return 0, dedicatedBaseStale("owner missing")

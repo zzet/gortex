@@ -278,11 +278,24 @@ func (s *Server) Handle(req string) error {
 `
 	fix := runGoExtract(t, src)
 
-	params := fix.nodesByKind[graph.KindParam]
+	// The named receiver is a param node too, but no declared parameter:
+	// Meta receiver=true, no position, member_of instead of param_of.
+	var params []*graph.Node
+	var receiver *graph.Node
+	for _, p := range fix.nodesByKind[graph.KindParam] {
+		if p.Meta["receiver"] == true {
+			receiver = p
+			continue
+		}
+		params = append(params, p)
+	}
 	if len(params) != 1 || params[0].Name != "req" {
 		t.Fatalf("expected single 'req' param, got %+v", params)
 	}
 	owner := "pkg/foo.go::Server.Handle"
+	if receiver == nil || receiver.ID != owner+"#param:s" {
+		t.Fatalf("expected receiver node %s#param:s, got %+v", owner, receiver)
+	}
 	for _, e := range fix.edgesByKind[graph.EdgeParamOf] {
 		if e.From != params[0].ID || e.To != owner {
 			t.Errorf("param edge wrong: %s -> %s", e.From, e.To)

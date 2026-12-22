@@ -190,6 +190,18 @@ func (d *daemonStreamableDispatcher) unbridge(sid string) {
 	d.mu.Unlock()
 }
 
+// sessionStarted mirrors the unix-socket transport's on-connect hook for
+// a streamable session: the inner dispatcher registers write as the
+// session's notification sink. SessionEnded (onSessionEnded) undoes it.
+func (d *daemonStreamableDispatcher) sessionStarted(sess *daemon.Session, write func([]byte) error) {
+	if sess == nil {
+		return
+	}
+	if hook, ok := d.inner.(daemon.SessionStartedHook); ok && hook != nil {
+		hook.SessionStarted(sess, write)
+	}
+}
+
 // onSessionEnded mirrors the unix-socket transport's defer cleanup:
 // when a streamable session is dropped (DELETE /mcp or store
 // eviction) the daemon-side bookkeeping must let go too. Wired into
@@ -255,8 +267,12 @@ func buildDaemonStreamableHandler(disp daemon.MCPDispatcher, reg *daemon.Session
 	// transport can advertise it to clients.
 	sessionTTL := streamable.SessionIdleTTLFromEnv(0)
 	store := streamable.NewMemoryStore(sessionTTL)
+	// An idle session the store expires on its own skips the wrapper's
+	// Delete, so release its daemon session and notification sink here.
+	store.SetOnEvict(bridge.onSessionEnded)
 	wrapped := wrapStreamableStoreWithCleanup(store, bridge.onSessionEnded)
-	transport := streamable.New(streamable.Config{
+	var transport *streamable.Transport
+	transport = streamable.New(streamable.Config{
 		Dispatcher:            bridge,
 		Store:                 wrapped,
 		Logger:                logger,
@@ -267,7 +283,19 @@ func buildDaemonStreamableHandler(disp daemon.MCPDispatcher, reg *daemon.Session
 			// Bridge the new streamable session into the daemon's
 			// session registry up-front so the daemon-status block
 			// shows it before the first tool call lands.
-			bridge.acquire(state.ID, state.CWD)
+			sess := bridge.acquire(state.ID, state.CWD)
+			// Register it for server-initiated notifications too, the
+			// way the unix socket does on connect, so pushes reach the
+			// session's GET stream. The hook runs before initialize is
+			// dispatched, so mcp-go marks the session initialized.
+			bridge.sessionStarted(sess, func(frame []byte) error {
+				// Push drops the frame when no GET stream is open or
+				// its buffer is full; that is the stream's contract,
+				// not a dead session, so it is never reported as an
+				// error that would unbind the session's writer.
+				transport.Push(sess.ID, json.RawMessage(frame))
+				return nil
+			})
 		},
 	})
 	mux := http.NewServeMux()
@@ -278,11 +306,11 @@ func buildDaemonStreamableHandler(disp daemon.MCPDispatcher, reg *daemon.Session
 	// Health probe so operators (and `gortex daemon http-status`
 	// scripts) can verify the listener is up without dispatching an
 	// MCP frame.
-	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write([]byte(`{"status":"ok","transport":"streamable-http","spec":"mcp-2026-03-26"}`))
-	})
+	// It answers 503 once a terminal health reason has held for the dwell
+	// (see healthzState); until the daemon wires its health source, and
+	// whenever it is healthy, it answers 200 with the same body as always.
+	healthz := &healthzState{}
+	mux.HandleFunc("GET /healthz", healthz.serve)
 	// Always wrap: the middleware resolves the token per request, so a
 	// request with no configured token is served unauthenticated and the
 	// token can be rotated (added/changed/removed) without a restart.
@@ -308,6 +336,7 @@ func buildDaemonStreamableHandler(disp daemon.MCPDispatcher, reg *daemon.Session
 	return &daemonHTTPSurface{
 		Handler:    handler,
 		baseLeases: baseCorpusLeasesFor(disp),
+		healthz:    healthz,
 	}
 }
 
@@ -335,6 +364,15 @@ func sessionCWDLookup(store streamable.SessionStore) func(string) string {
 type daemonHTTPSurface struct {
 	http.Handler
 	baseLeases server.BaseCorpusLeases
+	// healthz is the health source /healthz reads; SetHealthSource sets it.
+	healthz *healthzState
+}
+
+// SetHealthSource wires the daemon's health into /healthz.
+func (s *daemonHTTPSurface) SetHealthSource(source func() daemon.HealthSnapshot) {
+	if s != nil {
+		s.healthz.set(source)
+	}
 }
 
 // baseCorpusLeasesFor lifts the lease manager off the dispatcher's in-process
@@ -553,20 +591,9 @@ func isTopLevelNavigation(r *http.Request) bool {
 // re-pointed at 127.0.0.1 is same-origin with the listener, so its GETs carry
 // no Origin and no cross-site fetch metadata. Its Host header still names the
 // attacker's domain. A token-less listener only ever binds loopback, and
-// local clients address it as localhost, 127.0.0.1 or [::1], so the Host check
-// costs them nothing. Also accepted by default: "localhost." with its
-// trailing dot, an absent Host (an HTTP/1.0 health check; browsers always
-// send one), and Docker's host.docker.internal and gateway.docker.internal
-// (a container reaching the host). The Docker names are a residual: where
-// they are not pinned in the hosts file, an attacker who controls DNS on the
-// user's network could resolve one of them to the attacker's page and then
-// rebind it to 127.0.0.1. Such a page reaches only GET routes — tool calls
-// and other POSTs carry its Origin and are refused. Configure a token, or
-// reach the listener by loopback name only, to close it. With a
-// token configured the check is skipped: a rebound page cannot present the
-// token, and a non-loopback bind (which requires one) is legitimately reached
-// by its own name. tokenFn is resolved per request, matching the daemon's
-// rotatable token; nil means no token.
+// local clients can use a loopback name or literal. An absent Host is accepted
+// for HTTP/1.0 health checks. Other names require explicit configuration or
+// bearer authentication. tokenFn is resolved per request to match token rotation.
 func loopbackHostGuard(next http.Handler, tokenFn func() string, extraHosts []string) http.Handler {
 	allowed := tokenlessAllowedHosts(extraHosts)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -584,14 +611,6 @@ func loopbackHostGuard(next http.Handler, tokenFn func() string, extraHosts []st
 	})
 }
 
-// defaultTokenlessHosts are the Host names, beyond loopback literals and
-// "localhost", that a token-less listener answers to without configuration.
-var defaultTokenlessHosts = []string{
-	"localhost.",
-	"host.docker.internal", "host.docker.internal.",
-	"gateway.docker.internal", "gateway.docker.internal.",
-}
-
 // daemonExtraHosts is the daemon's --http-allowed-host list together with its
 // older spelling, --conversation-host.
 func daemonExtraHosts() []string {
@@ -599,10 +618,10 @@ func daemonExtraHosts() []string {
 }
 
 // tokenlessAllowedHosts is the extra-Host list a token-less listener (and the
-// conversation routes behind it) accepts: the defaults plus the operator's
+// conversation routes behind it) accepts: localhost. plus the operator's
 // --http-allowed-host entries.
 func tokenlessAllowedHosts(extra []string) []string {
-	return append(append([]string(nil), defaultTokenlessHosts...), extra...)
+	return append([]string{"localhost."}, extra...)
 }
 
 // loopbackOnlyHostGuard refuses any Host but a loopback name or address

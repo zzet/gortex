@@ -1,3 +1,5 @@
+//go:build !gortex_mcp_sharded || gortex_mcp_shard1
+
 package mcp
 
 import (
@@ -18,6 +20,7 @@ import (
 // receipt without a commit time or a tier snapshot carries none.
 func TestMutationStatusReportsTierLatencyAfterCommit(t *testing.T) {
 	s, root := setupTestServer(t)
+	s.editAckMode = config.EditAckFull
 	watcher, err := indexer.NewWatcher(s.indexer, config.WatchConfig{Enabled: true, DebounceMs: 5}, zap.NewNop())
 	require.NoError(t, err)
 	s.SetWatcher(watcher)

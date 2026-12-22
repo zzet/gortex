@@ -160,13 +160,13 @@ func TestJSXRender_JavaScriptArrow(t *testing.T) {
 
 func TestIsJSXComponentName(t *testing.T) {
 	cases := map[string]bool{
-		"":         false,
-		"div":      false,
-		"span":     false,
-		"Button":   true,
-		"Foo.Bar":  true, // qualified name
-		"x.y":      true, // any qualified name treated as component (rare in practice; safe default)
-		"123":      false,
+		"":        false,
+		"div":     false,
+		"span":    false,
+		"Button":  true,
+		"Foo.Bar": true, // qualified name
+		"x.y":     true, // any qualified name treated as component (rare in practice; safe default)
+		"123":     false,
 	}
 	for input, want := range cases {
 		got := isJSXComponentName(input)

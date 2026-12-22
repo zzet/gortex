@@ -74,7 +74,7 @@ func (s *Server) handleContractBridges(ctx context.Context, req mcp.CallToolRequ
 		limit = 10
 	}
 
-	allowed, err := s.resolveRepoFilter(ctx, req)
+	allowed, _, err := s.resolveRepoFilter(ctx, req)
 	if err != nil {
 		return mcp.NewToolResultError(err.Error()), nil
 	}
@@ -286,6 +286,7 @@ func (s *Server) bridgeRank(ctx context.Context, req mcp.CallToolRequest, groups
 	}
 
 	if symbolID != "" {
+		symbolID = s.resolveSymbolID(ctx, symbolID)
 		symNode := s.readerFor(ctx).GetNode(symbolID)
 		if symNode == nil {
 			return mcp.NewToolResultError("symbol not found: " + symbolID), nil
@@ -353,6 +354,7 @@ func (s *Server) bridgeImpact(ctx context.Context, req mcp.CallToolRequest, grou
 	if symbolID == "" {
 		return mcp.NewToolResultError("symbol is required for bridge impact mode"), nil
 	}
+	symbolID = s.resolveSymbolID(ctx, symbolID)
 	symNode := s.readerFor(ctx).GetNode(symbolID)
 	if symNode == nil {
 		return mcp.NewToolResultError("symbol not found: " + symbolID), nil

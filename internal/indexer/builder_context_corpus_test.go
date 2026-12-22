@@ -1,3 +1,5 @@
+//go:build !gortex_indexer_sharded || gortex_indexer_shard2
+
 package indexer
 
 import (
@@ -34,7 +36,7 @@ func TestContextCorpusCapabilitiesAreRequired(t *testing.T) {
 		t.Errorf("a bare corpus is missing %v, want every capability %v", got, want)
 	}
 	b := builderNewBuilder(store)
-	_, err := b.withholdContextPayload(context.Background(), BuildRequest{RepoPrefix: builderRepoPrefix, Base: store}, buildPlan{}, bare)
+	_, err := b.withholdContextPayload(context.Background(), BuildRequest{RepoPrefix: builderRepoPrefix, Base: store}, buildPlan{}, bare, nil)
 	if err == nil || !strings.Contains(err.Error(), "lacks") {
 		t.Errorf("withholding from a bare corpus returned %v, want a refusal naming what it lacks", err)
 	}
@@ -60,13 +62,13 @@ func TestRedundantPathlessPruneRefusesABaseWithoutRecordedEdges(t *testing.T) {
 	corpus := graph.New()
 	corpus.AddBatch([]*graph.Node{stub, module}, []*graph.Edge{member})
 
-	if _, _, _, err := pruneRedundantPathless(corpus, layerBaseWithoutRecordedEdges{LayerBase: store}); err == nil {
+	if _, _, _, err := pruneRedundantPathless(t.Context(), corpus, layerBaseWithoutRecordedEdges{LayerBase: store}); err == nil {
 		t.Fatal("the prune accepted a layer below that serves no edges by recording file")
 	}
-	if _, _, pruned, err := pruneRedundantPathless(corpus, store); err != nil || len(pruned) != 2 {
+	if _, _, pruned, err := pruneRedundantPathless(t.Context(), corpus, store); err != nil || len(pruned) != 2 {
 		t.Fatalf("against the store the prune returned %v, %v; want both identical stubs pruned", pruned, err)
 	}
-	if _, _, _, err := pruneRedundantPathless(graph.New(), nil); err == nil {
+	if _, _, _, err := pruneRedundantPathless(t.Context(), graph.New(), nil); err == nil {
 		t.Fatal("the prune accepted no layer below")
 	}
 }

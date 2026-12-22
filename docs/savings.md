@@ -3,11 +3,33 @@
 Gortex tracks how many tokens it saves compared to naive file reads — per-call, per-session, and cumulative across restarts:
 
 - **Per-call:** two shapes of call book an observation server-side. The per-call value is deliberately not echoed in responses (agents don't act on it and it would burn tokens on every reply); it lands in the ledger.
-  - **Read-family** — `read_file`, `get_file_summary`, `get_editing_context`, `get_symbol_source`, `batch_symbols` (with `include_source`), `smart_context`: tokens actually returned vs the *one* full file the response stands in for.
+  - **Read-family** — `read_file`, `get_file_summary`, `get_editing_context`, `get_symbol_source`, `batch_symbols` (with `include_source`), `smart_context`, `export_context` (books its `smart_context` retrieval under its own name): tokens actually returned vs the *one* full file the response stands in for.
   - **Retrieval** — `explore`, `context_closure`, `prefetch_context`, `get_repo_outline`, `get_artifact`, the `search_*` family, the relations family (`find_usages`, `get_callers`, `get_dependencies`, `get_dependents`, `find_implementations`, …), the trace family (`get_call_chain`, `flow_between`, `taint_paths`, `walk_graph`, …), `nav`, `suggest_pattern`: tokens returned vs the *set* of whole files the page cites. These are the calls that replace a grep-then-read sweep, so their counterfactual is the files the caller would otherwise have opened.
 
 - **Session-level:** `graph_stats` returns a `token_savings` object with `calls_counted`, `tokens_returned`, `tokens_saved`, `efficiency_ratio`.
-- **Cumulative (cross-session):** `graph_stats` also returns `cumulative_savings` when persistence is wired — includes `first_seen`, `last_updated`, and `cost_avoided_usd` per model — Anthropic (Opus/Sonnet/Haiku), OpenAI (GPT-5, GPT-4.1, GPT-4o, o3/o4-mini), Google Gemini (3.x and 2.5), DeepSeek, and Zhipu GLM (5.x and 4.5/4.6/4.7 tiers). Backed by the machine-global sidecar database (`~/.gortex/sidecar.sqlite` — the same file that holds notes/memories): `savings_totals` carries top-line + per-repo + per-language aggregates and `savings_events` one session-tagged row per call, powering the windowed buckets and the per-tool breakdown. Each observation commits transactionally, so the ledger survives SIGKILLed MCP servers and concurrent writer processes. Flat-file ledgers from older releases (`~/.gortex/cache/savings.json` + `savings.jsonl`) are imported once on first open and renamed `*.bak`.
+- **Cumulative (cross-session):** `graph_stats` also returns `cumulative_savings` when persistence is wired — includes `first_seen`, `last_updated`, and `cost_avoided_usd` per model — Anthropic (Opus/Sonnet/Haiku), OpenAI (GPT-5, GPT-4.1, GPT-4o, o3/o4-mini), Google Gemini (3.x and 2.5), DeepSeek, and Zhipu GLM (5.x and 4.5/4.6/4.7 tiers). Backed by the machine-global sidecar database (`~/.gortex/sidecar.sqlite` — the same file that holds notes/memories): `savings_totals` carries top-line + per-repo + per-language aggregates and `savings_events` one session-tagged row per call, powering the windowed buckets and the per-tool breakdown. Observations are buffered in memory and committed in batches (see [When new events show up](#when-new-events-show-up)); each batch is one transaction, so concurrent writer processes are safe and a SIGKILLed MCP server loses at most one flush window of accounting. Flat-file ledgers from older releases (`~/.gortex/cache/savings.json` + `savings.jsonl`) are imported once on first open and renamed `*.bak`.
+
+Facade calls book under the underlying tool name, so a facade call and a direct call land in the same per-tool bucket. A `search` call with `operation: "symbols"` books as `search_symbols`, `operation: "text"` as `search_text`, and a `read` file call as `read_file`. Look for those names, not `search` or `read`, in `gortex savings --verbose` and in `savings_events`.
+
+### When new events show up
+
+The ledger does not write each observation to the sidecar database as it happens. It buffers observations and flushes them as one transaction when the first of these happens:
+
+- the flush interval passes since the first buffered observation: **60 s** in the daemon, **5 s** in a one-shot `gortex mcp` process;
+- the buffer reaches **256** observations in the daemon, **16** in a one-shot process;
+- the process reads the ledger itself (`graph_stats`, for example);
+- the process shuts down: `gortex daemon stop` flushes before the daemon exits.
+
+So a `gortex savings` run, or a direct query of `savings_events`, right after a tool call can show no new row. That is the buffer, not a missing booking: wait for the next flush or stop the daemon, then query again.
+
+`GORTEX_SAVINGS_FLUSH_INTERVAL` sets the flush interval. Set it in the environment of the process that serves the tool calls (the daemon, or `gortex mcp`) before it starts:
+
+- the value is a Go duration such as `200ms`, `5s` or `2m`;
+- `0` (or any negative duration) turns buffering off: every observation is committed in its own transaction, as in older releases, at the cost of one sidecar write per tool call;
+- a value that does not parse is ignored and the default applies;
+- an explicit value always wins: the one-shot server does not shorten it to 5 s.
+
+The count bound (256 / 16) is not configurable.
 
 ### What the retrieval baseline deliberately does not claim
 

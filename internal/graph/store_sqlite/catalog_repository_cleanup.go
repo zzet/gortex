@@ -82,6 +82,13 @@ func closeDedicatedGraphAdmissionTx(ctx context.Context, tx *sql.Tx, graphID str
 	if graphID == "" {
 		return nil // An automatic checkout may own no dedicated graph.
 	}
+	var transferring bool
+	if err := tx.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM bare_owner_transitions WHERE graph_id=? AND phase!='complete')`, graphID).Scan(&transferring); err != nil {
+		return err
+	}
+	if transferring {
+		return bareOwnerStale("cannot close a graph during transfer")
+	}
 	_, err := tx.ExecContext(ctx, `
 UPDATE dedicated_graphs SET state = ?, active_generation_id = NULL
  WHERE graph_id = ? AND (state != ? OR active_generation_id IS NOT NULL)`,

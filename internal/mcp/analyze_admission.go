@@ -9,7 +9,7 @@ const maxConcurrentExpensiveAnalyses = 1
 
 var (
 	errAnalysisBusy        = errors.New("expensive analysis already running; retry after it completes")
-	errAnalysisWarmup      = errors.New("expensive analysis unavailable until daemon enrichment completes; retry after workspace readiness reaches enrichment_complete")
+	errAnalysisWarmup      = errors.New("expensive analysis unavailable until daemon enrichment completes; retry after workspace readiness reaches a terminal phase (enrichment_complete or warmup_incomplete)")
 	expensiveAnalysisSlots = make(chan struct{}, maxConcurrentExpensiveAnalyses)
 )
 

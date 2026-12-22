@@ -78,8 +78,8 @@ func (r *Resolver) rebindGoMethodReceivers() {
 // index is built from just that package's files and the MemberOf edges
 // from just the edited file's methods, instead of indexing every Go type
 // and scanning every MemberOf edge in the graph on each save (the
-// dominant per-edit cost on a large graph). dirIndex (built by
-// buildPassIndexes before this runs) supplies the package's files.
+// dominant per-edit cost on a large graph). The directory index supplies
+// the package's files when the backend rebind is unavailable.
 func (r *Resolver) rebindGoMethodReceiversForFile(filePath string) {
 	if r.passReindexMaxWait == 0 {
 		if rebinder, ok := r.graph.(graph.GoMethodReceiverRebinder); ok {
@@ -129,6 +129,7 @@ func (r *Resolver) rebindGoMethodReceiversForFile(filePath string) {
 		// set-oriented compound query instead of rescanning every Go type once
 		// per package or issuing one file query per package member.
 		var packageFiles []string
+		r.ensurePendingDirIndex()
 		for _, fileNode := range r.dirIndex[dir] {
 			if fileNode.RepoPrefix == repoPrefix && fileNode.FilePath != "" {
 				packageFiles = append(packageFiles, fileNode.FilePath)

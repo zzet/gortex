@@ -1,6 +1,7 @@
 package lsp
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -114,10 +115,34 @@ func TestProvider_PublishDiagnostics_NotificationFanout(t *testing.T) {
 	_, _ = serverOut.Write(header)
 	_, _ = serverOut.Write(data)
 
-	got := p.WaitForDiagnostics(abs, codeActionWaitTimeout)
+	got := p.WaitForDiagnostics(t.Context(), abs, codeActionWaitTimeout)
 	require.Len(t, got, 1)
 	require.Equal(t, "boom", got[0].Message)
 	cached, ok := p.LastDiagnostics(abs)
 	require.True(t, ok)
 	require.Equal(t, "boom", cached[0].Message)
+}
+
+// A diagnostics wait ends when its request is cancelled or its provider
+// closes, not only at the caller-chosen timeout: the caller usually holds a
+// router pin for as long as it waits.
+func TestWaitForDiagnosticsEndsOnCancelAndClose(t *testing.T) {
+	for _, end := range []string{"cancel", "close"} {
+		t.Run(end, func(t *testing.T) {
+			p := NewProvider("noop-cmd", nil, []string{"go"}, false, 1, zap.NewNop())
+			ctx, cancel := context.WithCancel(t.Context())
+			if end == "cancel" {
+				cancel()
+			} else {
+				defer cancel()
+				require.NoError(t, p.Close())
+			}
+			// The timeout is far beyond the test's own deadline, so only
+			// the cancellation or the close can end this wait.
+			require.Nil(t, p.WaitForDiagnostics(ctx, "/nowhere.go", 24*time.Hour))
+			p.diagWaitersMu.Lock()
+			defer p.diagWaitersMu.Unlock()
+			require.Empty(t, p.diagWaiters["/nowhere.go"], "an ended wait left its waiter registered")
+		})
+	}
 }

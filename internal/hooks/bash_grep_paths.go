@@ -157,7 +157,11 @@ func grepSearchPaths(tokens []string, dir string) []string {
 		if !ok {
 			return nil
 		}
-		paths = append(paths, joinShellPath(dir, p))
+		// A leading cd must not turn history://... into dir/history:/...
+		if dir != "" && !ompSearchResource(p) {
+			p = joinShellPath(dir, p)
+		}
+		paths = append(paths, p)
 	}
 	return paths
 }
@@ -192,23 +196,37 @@ func joinShellPath(dir, p string) string {
 	return filepath.Join(dir, p)
 }
 
-// bashSearchOutsideTrackedRepos reports whether every path a Bash search
-// names is provably disjoint from every tracked repo: not inside one, and —
-// since grep -r / rg descend — not a parent of one either. A glob operand is
-// judged by its literal directory prefix, which contains everything the glob
-// can expand to.
-//
-// Like hookCallTargetsTrackedRepo it answers true only on proof. No paths
-// (stdin, cwd recursion), an unknown tracked-repo list, or a relative operand
-// with no absolute cwd all return false and leave the policy as it was.
-func bashSearchOutsideTrackedRepos(paths []string, cwd string) bool {
-	repos := hookTrackedReposFn()
-	if len(paths) == 0 || len(repos) == 0 {
+// OMP's embedded shell resolves these resources itself. Other shells may
+// treat the same spelling as a relative path, so don't exempt arbitrary URLs.
+func ompSearchResource(path string) bool {
+	if ActiveAgent() != AgentOhMyPi {
 		return false
 	}
+	scheme, _, ok := strings.Cut(path, "://")
+	if !ok {
+		return false
+	}
+	switch scheme {
+	case "history", "session", "local", "agent", "proc", "omp", "help", "cfg", "skill", "issue", "pr", "mcp", "git", "ssh":
+		return true
+	}
+	return false
+}
+
+// Every operand must be accounted for. A virtual resource or a log next
+// to a source path does not exempt that path. An external directory must
+// not be an ancestor of a tracked checkout, since grep -r / rg descend.
+func bashSearchOutsideGraph(paths []string, cwd string) bool {
+	if len(paths) == 0 {
+		return false
+	}
+	repos := hookTrackedReposFn()
 	for _, p := range paths {
+		if ompSearchResource(p) || bashSearchNonSource(p, cwd) {
+			continue
+		}
 		abs, ok := hookAbsScopePath(globLiteralPrefix(p), cwd)
-		if !ok {
+		if !ok || len(repos) == 0 {
 			return false
 		}
 		if _, tracked := trackedRepoForPath(abs); tracked {
@@ -227,10 +245,7 @@ func bashSearchOutsideTrackedRepos(paths []string, cwd string) bool {
 	return true
 }
 
-// bashSearchNonSource reports whether every path a Bash search names is a
-// literal non-source file: docs or config the Grep tool and `cat` already
-// leave alone. No paths, a directory, or any operand the shell could still
-// rewrite return false and keep the policy.
+// bashSearchNonSource reports whether p names a literal non-source file.
 //
 // Only plain words qualify. A glob is refused outright: what it expands to
 // depends on shell options the hook cannot see (nullglob drops a non-matching
@@ -238,19 +253,11 @@ func bashSearchOutsideTrackedRepos(paths []string, cwd string) bool {
 // match a directory reach source the pattern does not name). Quotes,
 // parentheses (zsh glob qualifiers) and backslash escapes are refused too:
 // `x.g\o` is x.go to the shell.
-func bashSearchNonSource(paths []string, cwd string) bool {
-	if len(paths) == 0 {
+func bashSearchNonSource(p, cwd string) bool {
+	if strings.ContainsAny(p, `"'()*?[]{}`) || (filepath.Separator != '\\' && strings.Contains(p, `\`)) {
 		return false
 	}
-	for _, p := range paths {
-		if strings.ContainsAny(p, `"'()*?[]{}`) || (filepath.Separator != '\\' && strings.Contains(p, `\`)) {
-			return false
-		}
-		if looksLikeSourceFile(p) || !scopeNamesFile(cwd, p) {
-			return false
-		}
-	}
-	return true
+	return !looksLikeSourceFile(p) && scopeNamesFile(cwd, p)
 }
 
 // searchOperandsUncertain reports whether the hook cannot trust the operands

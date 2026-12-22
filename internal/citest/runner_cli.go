@@ -85,11 +85,18 @@ func RunTests(ctx context.Context, root string, args, env []string, stdout, stde
 	selection := flags.String("selection", "", "validated manifest")
 	target := flags.String("target", envValue(env, "TEST_TARGET"), "native target")
 	workflow := flags.String("check-workflow", "", "validate full matrix and exit")
+	benchmark := flags.Bool("benchmark", false, "run the PR microbenchmarks")
 	if err := flags.Parse(args); err != nil {
 		return err
 	}
 	if flags.NArg() != 0 {
 		return fmt.Errorf("unexpected arguments: %v", flags.Args())
+	}
+	if *benchmark {
+		if flags.NFlag() != 1 {
+			return fmt.Errorf("--benchmark cannot be combined with other options")
+		}
+		return runBenchmarks(ctx, root, env, stdout, stderr)
 	}
 	if *workflow != "" {
 		data, err := os.ReadFile(*workflow)

@@ -3,6 +3,7 @@ package store_sqlite
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"strings"
 )
@@ -65,6 +66,9 @@ var purgeSidecarTables = []string{
 	"symbol_fts_rowid",
 	"content_fts",
 	"content_fts_rowid",
+	// Work-outstanding records die with their repository; the workspace
+	// record's empty prefix is never purged (see the INVARIANT above).
+	"repo_work_outstanding",
 }
 
 // PurgeRepo deletes EVERY row a repo owns — nodes, edges, every
@@ -94,32 +98,15 @@ func (s *Store) PurgeRepoContext(ctx context.Context, prefix string) (err error)
 	}
 	defer s.writeMu.Unlock()
 
-	// PurgeRepo bypasses the ordinary Add/Evict entry points, so invalidate a
-	// persisted whole-graph analysis before the transaction can delete live graph
-	// rows. The preflight is safe under writeMu and avoids touching analysis state
-	// for sidecar-only purges.
-	conn, release, err := s.activeWriteConnLocked(ctx)
-	if err != nil {
-		return fmt.Errorf("store_sqlite: PurgeRepo writer preflight connection: %w", err)
-	}
-	var hasGraphRows int
-	err = conn.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM nodes WHERE repo_prefix = ? LIMIT 1)`, prefix).Scan(&hasGraphRows)
-	release()
-	if err != nil {
-		return fmt.Errorf("store_sqlite: PurgeRepo graph preflight: %w", err)
-	}
-	if hasGraphRows != 0 {
-		if err := s.invalidateAnalysisGenerationLockedContext(ctx); err != nil {
-			return fmt.Errorf("store_sqlite: PurgeRepo invalidate active analysis: %w", err)
-		}
-	}
-
 	owner, err := s.beginOwnedWrite(ctx)
 	if err != nil {
 		return err
 	}
 	defer owner.finish(&err)
 	tx := owner.tx
+	if err := rejectBareOwnerPrefixRemoval(ctx, tx, prefix); err != nil {
+		return err
+	}
 
 	// Collect this repo's node IDs first for edge deletion. Vectors are removed
 	// below by repo_prefix so synthetic chunk rows are covered too. Edge deletion
@@ -129,29 +116,46 @@ func (s *Store) PurgeRepoContext(ctx context.Context, prefix string) (err error)
 	if err != nil {
 		return err
 	}
-	changed, err := purgeRepositoryRowsTx(ctx, tx, prefix, ids)
+	graphChanged, changed, err := purgeRepositoryRowsTx(ctx, tx, prefix, ids)
 	if err != nil {
 		return err
+	}
+	invalidating := s.analysisGenerationPresent && graphChanged
+	if invalidating {
+		if err := invalidateAnalysisGenerationTxContext(ctx, tx); err != nil {
+			return fmt.Errorf("store_sqlite: PurgeRepo invalidate active analysis: %w", err)
+		}
 	}
 	if err := owner.commit(ctx); err != nil {
 		return err
 	}
-	s.noteRepositoryPurgeCommitLocked(prefix, len(ids) > 0, changed)
+	if invalidating {
+		s.analysisGenerationPresent = false
+		s.analysisLatchRemaining = false
+	}
+	s.noteRepositoryPurgeCommitLocked(prefix, graphChanged, changed)
 	return nil
 }
 
-// purgeRepositoryRowsTx removes nodes, incident edges and sidecars from all
-// payload generations. The caller owns the transaction and its commit.
-func purgeRepositoryRowsTx(ctx context.Context, tx *sql.Tx, prefix string, ids []string) (bool, error) {
-	if err := deleteByIDColumnsTxContext(ctx, tx, "edges", []string{"from_id", "to_id"}, ids); err != nil {
-		return false, fmt.Errorf("store_sqlite: PurgeRepo edges: %w", err)
+// purgeRepositoryRowsTx removes nodes, incident edges, placeholder dataflow
+// and sidecars from all payload generations. The first result reports graph
+// changes even when no nodes remain. The second includes sidecar changes.
+// The caller must check the bare-owner guard before collecting ids.
+func purgeRepositoryRowsTx(ctx context.Context, tx *sql.Tx, prefix string, ids []string) (graphChanged, changed bool, err error) {
+	if err := purgeRepoEdgesTxContext(ctx, tx, ids); err != nil {
+		return false, false, fmt.Errorf("store_sqlite: PurgeRepo edges: %w", err)
 	}
-	changed := len(ids) > 0
+	sited, err := purgeRepoPlaceholderEdgesTxContext(ctx, tx, prefix)
+	if err != nil {
+		return false, false, fmt.Errorf("store_sqlite: PurgeRepo placeholder edges: %w", err)
+	}
+	graphChanged = len(ids) > 0 || sited
+	changed = graphChanged
 	for _, table := range purgeSidecarTables {
 		res, err := tx.ExecContext(ctx, `DELETE FROM `+table+` WHERE repo_prefix = ?`, prefix)
 		noteTableRows(table, res, err)
 		if err != nil {
-			return false, fmt.Errorf("store_sqlite: PurgeRepo %s: %w", table, err)
+			return false, false, fmt.Errorf("store_sqlite: PurgeRepo %s: %w", table, err)
 		}
 		if n, rowsErr := res.RowsAffected(); rowsErr == nil && n > 0 {
 			changed = true
@@ -160,19 +164,20 @@ func purgeRepositoryRowsTx(ctx context.Context, tx *sql.Tx, prefix string, ids [
 
 	res, err := countNodeWrite(tx.ExecContext(ctx, `DELETE FROM nodes WHERE repo_prefix = ?`, prefix))
 	if err != nil {
-		return false, fmt.Errorf("store_sqlite: PurgeRepo nodes: %w", err)
+		return false, false, fmt.Errorf("store_sqlite: PurgeRepo nodes: %w", err)
 	}
 	if n, rowsErr := res.RowsAffected(); rowsErr == nil && n > 0 {
 		changed = true
 	}
 
-	return changed, nil
+	return graphChanged, changed, nil
 }
 
 func (s *Store) noteRepositoryPurgeCommitLocked(prefix string, graphChanged, changed bool) {
 	s.firstIndexDrainsMu.Lock()
 	delete(s.firstIndexDrains, prefix)
 	s.firstIndexDrainsMu.Unlock()
+	s.repoWorkDeletePrefix(prefix)
 	s.finishAnalysisMutationLocked(graphChanged)
 	if changed {
 		s.payloadInputAdminRevision.Add(1)
@@ -200,6 +205,7 @@ var orphanScanTables = []string{
 	"semantic_binding_types",
 	"clone_corpus_state",
 	"vectors",
+	"repo_work_outstanding",
 }
 
 // OrphanRepoPrefixes returns every repo_prefix present in the store but
@@ -341,6 +347,12 @@ func (s *Store) RekeyRepoPrefix(oldPrefix, newPrefix string) error {
 	}
 	defer tx.Rollback() //nolint:errcheck // rollback after Commit is a no-op
 
+	for _, prefix := range []string{oldPrefix, newPrefix} {
+		if err := rejectBareOwnerPrefixRemoval(context.Background(), tx, prefix); err != nil {
+			return err
+		}
+	}
+
 	changed := false
 	for _, table := range rekeyMoveTables {
 		res, err := tx.Exec(`UPDATE OR REPLACE `+table+` SET repo_prefix = ? WHERE repo_prefix = ?`, newPrefix, oldPrefix)
@@ -384,9 +396,24 @@ func (s *Store) RekeyRepoPrefix(oldPrefix, newPrefix string) error {
 	if n, rowsErr := res.RowsAffected(); rowsErr == nil && n > 0 {
 		changed = true
 	}
+	// Work-outstanding records are dropped, not moved, and explicitly for the
+	// same reason as vectors: the shared lists above also serve the v6→v7
+	// migration, which runs before this table exists. The re-mint re-index
+	// has already rebuilt the repository under the new prefix, so a moved
+	// re-track record would only force a pointless second re-track. Not a
+	// payload change, so it does not set changed. The empty prefix keys the
+	// workspace record, which belongs to no repository and stays.
+	if oldPrefix != "" {
+		if _, err := tx.Exec(`DELETE FROM repo_work_outstanding WHERE repo_prefix = ?`, oldPrefix); err != nil {
+			return fmt.Errorf("store_sqlite: RekeyRepoPrefix drop work-outstanding records: %w", err)
+		}
+	}
 
 	if err := tx.Commit(); err != nil {
 		return err
+	}
+	if oldPrefix != "" {
+		s.repoWorkDeletePrefix(oldPrefix)
 	}
 	s.firstIndexDrainsMu.Lock()
 	if observation, ok := s.firstIndexDrains[oldPrefix]; ok {
@@ -429,30 +456,103 @@ func repoNodeIDsTxContext(ctx context.Context, tx *sql.Tx, repoPrefix string) ([
 	return ids, nil
 }
 
-// deleteByIDColumnsTx deletes rows from table where ANY of cols matches one
-// of ids, chunked so each statement stays under SQLite's 999 bound-variable
-// limit. Mirrors scope eviction's separate from_id/to_id edge deletes
-// (store.go) — the semantics source for edge eviction. Empty ids is a no-op.
-func deleteByIDColumnsTxContext(ctx context.Context, tx *sql.Tx, table string, cols, ids []string) error {
+// purgeRepoPlaceholderEdgesTxContext removes dataflow edges with node-less
+// sources recorded in the repository. The source namespace distinguishes
+// them from edges recorded by an independent repository with a nested name.
+// Both ranges can use existing indexes and cover every payload generation.
+func purgeRepoPlaceholderEdgesTxContext(ctx context.Context, tx *sql.Tx, prefix string) (bool, error) {
+	res, err := tx.ExecContext(ctx, `DELETE FROM edges
+		WHERE from_id >= ? AND from_id < ?
+		AND file_path >= ? AND file_path < ?
+		AND kind IN ('arg_of', 'value_flow')`,
+		prefix+"/unresolved::", prefix+"/unresolved:;", prefix+"/", prefix+"0")
+	noteTableRows("edges", res, err)
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	return n > 0, err
+}
+
+// purgeEdgeChunkRows bounds how many edge rows one incoming-edge DELETE
+// visits, which also bounds the rollback journal that statement builds.
+const purgeEdgeChunkRows = 10000
+
+// purgeRepoEdgesTxContext deletes every edge touching one of ids, in every
+// generation. Outgoing edges are deleted in 900-ID batches that seek the
+// UNIQUE(from_id, ...) autoindex. No index can serve to_id alone: every other
+// edges index leads with view_gen, so a `to_id IN (...)` batch plans as a full
+// table scan, and one per 900-ID batch made a large purge read the whole edges
+// table again and again. Incoming edges are instead matched against a TEMP
+// copy of ids while walking the primary key in bounded ranges, so the table is
+// visited once and no single statement holds an unbounded change set.
+//
+// The TEMP table and every delete belong to the caller's transaction, so a
+// rollback removes the table too and the writer connection stays reusable.
+// The caller holds the writer, so no edge can be added during the walk.
+func purgeRepoEdgesTxContext(ctx context.Context, tx *sql.Tx, ids []string) error {
 	if len(ids) == 0 {
 		return nil
 	}
-	const chunk = 900
-	for _, col := range cols {
-		for start := 0; start < len(ids); start += chunk {
-			end := minInt(start+chunk, len(ids))
-			batch := ids[start:end]
-			placeholders := strings.TrimSuffix(strings.Repeat("?,", len(batch)), ",")
-			args := make([]any, len(batch))
-			for i, id := range batch {
-				args[i] = id
-			}
-			result, err := tx.ExecContext(ctx, `DELETE FROM `+table+` WHERE `+col+` IN (`+placeholders+`)`, args...)
-			noteTableRows(table, result, err)
-			if err != nil {
-				return err
-			}
+	const batchSize = 900
+	for start := 0; start < len(ids); start += batchSize {
+		batch := ids[start:minInt(start+batchSize, len(ids))]
+		placeholders := strings.TrimSuffix(strings.Repeat("?,", len(batch)), ",")
+		args := make([]any, len(batch))
+		for i, id := range batch {
+			args[i] = id
+		}
+		res, err := tx.ExecContext(ctx, `DELETE FROM edges WHERE from_id IN (`+placeholders+`)`, args...)
+		noteTableRows("edges", res, err)
+		if err != nil {
+			return err
 		}
 	}
-	return nil
+	// Drop first so a table some failed path left on this pooled writer
+	// connection cannot block every later purge.
+	if _, err := tx.ExecContext(ctx, `DROP TABLE IF EXISTS temp.purge_node_ids`); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `CREATE TEMP TABLE purge_node_ids(id TEXT PRIMARY KEY) WITHOUT ROWID`); err != nil {
+		return err
+	}
+	insert, err := tx.PrepareContext(ctx, `INSERT OR IGNORE INTO purge_node_ids(id) VALUES (?)`)
+	if err != nil {
+		return err
+	}
+	defer insert.Close() //nolint:errcheck // the transaction owns rollback on error
+	for _, id := range ids {
+		if _, err := insert.ExecContext(ctx, id); err != nil {
+			return err
+		}
+	}
+	// A fixed final key avoids an extra empty DELETE for an exact-size tail.
+	// The walk starts just below the first key, whatever its sign.
+	// Separate MIN and MAX queries each take SQLite's one-seek shortcut;
+	// combined in one SELECT they would scan the table.
+	var first, last sql.NullInt64
+	if err := tx.QueryRowContext(ctx, `SELECT MIN(id) FROM edges`).Scan(&first); err != nil {
+		return err
+	}
+	if err := tx.QueryRowContext(ctx, `SELECT MAX(id) FROM edges`).Scan(&last); err != nil {
+		return err
+	}
+	for lower := first.Int64 - 1; last.Valid && lower < last.Int64; {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		upper := last.Int64
+		err := tx.QueryRowContext(ctx, `SELECT id FROM edges WHERE id > ? ORDER BY id LIMIT 1 OFFSET ?`, lower, purgeEdgeChunkRows-1).Scan(&upper)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return err
+		}
+		res, err := tx.ExecContext(ctx, `DELETE FROM edges WHERE id > ? AND id <= ? AND to_id IN (SELECT id FROM purge_node_ids)`, lower, upper)
+		noteTableRows("edges", res, err)
+		if err != nil {
+			return err
+		}
+		lower = upper
+	}
+	_, err = tx.ExecContext(ctx, `DROP TABLE purge_node_ids`)
+	return err
 }

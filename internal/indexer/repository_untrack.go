@@ -7,7 +7,6 @@ import (
 
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
-	"github.com/zzet/gortex/internal/reach"
 	"github.com/zzet/gortex/internal/search"
 	"go.uber.org/zap"
 )
@@ -132,6 +131,7 @@ func (mi *MultiIndexer) untrackRepoWithOwner(
 		}
 	} else {
 		if !force {
+			mi.slugRec.forget(repoPrefix)
 			return 0, 0, nil
 		}
 		coordinator = mi.repositoryMutationCoordinator(repoPrefix)
@@ -153,10 +153,20 @@ func (mi *MultiIndexer) untrackRepoWithOwner(
 	if ownerErr != nil {
 		return 0, 0, ownerErr
 	}
+	// Deferred semantic enrichment runs outside the lane drained above.
+	// Withdraw it before the purge so it cannot write the repository back;
+	// this waits for an in-flight write, not for the enrichment's compute.
+	if committed == nil {
+		idxSnapshot.withdrawDeferredEnrichment()
+	}
 
-	mi.batchMutationGate.RLock()
-	defer mi.batchMutationGate.RUnlock()
-	finishTopologyMutation := reach.BeginTopologyMutation(mi.graph)
+	// The lane is already closed, so admission keeps the historical
+	// wait-until-admitted contract rather than leaving a closed lane with no
+	// continuation behind on cancellation.
+	finishTopologyMutation, err := mi.admitRepositoryTeardown(context.WithoutCancel(ctx))
+	if err != nil {
+		return 0, 0, err
+	}
 	topologyChanged := false
 	defer func() { finishTopologyMutation(topologyChanged) }()
 
@@ -177,6 +187,7 @@ func (mi *MultiIndexer) untrackRepoWithOwner(
 		idx := mi.indexers[repoPrefix]
 		if meta == nil && !force {
 			mi.mu.Unlock()
+			mi.slugRec.forget(repoPrefix)
 			return 0, 0, nil
 		}
 		if mi.existingRepositoryMutationCoordinator(repoPrefix) != coordinator ||
@@ -211,10 +222,13 @@ func (mi *MultiIndexer) untrackRepoWithOwner(
 		if meta != nil {
 			delete(mi.repos, repoPrefix)
 			delete(mi.indexers, repoPrefix)
+			mi.releaseBoundRecoveryRelationsLocked(repoPrefix, nil)
 			topologyChanged = true
 		}
+		mi.markRemovedContractWorkspace(repoPrefix)
 	}
 	mi.mu.Unlock()
+	mi.slugRec.forget(repoPrefix)
 	if committed != nil {
 		mi.clearPendingRetryForRepo(repoPrefix)
 	}
@@ -231,7 +245,7 @@ func (mi *MultiIndexer) untrackRepoWithOwner(
 	state.mu.Lock()
 	defer state.mu.Unlock()
 	if state.metadata != nil {
-		invalidateTSAliasCollection(state.metadata.RootPath)
+		invalidateResolutionInputs(state.metadata.RootPath)
 	}
 	state.retainAdmission = state.retainAdmission || retainAdmission
 	if state.finalize == nil && finalize != nil {
@@ -407,7 +421,10 @@ func (mi *MultiIndexer) purgeRepositoryPayloadStorage(ctx context.Context, repoP
 	if store, ok := mi.graph.(*store_sqlite.Store); ok && store.ViewGeneration() == 0 {
 		result.parkedGoCalls, result.committed, err = purgeSQLiteRepositoryPayload(ctx, store, repoPrefix, false)
 	} else {
-		restubTrackedNpmRepoIncoming(mi.graph, repoPrefix)
+		// A refused npm binding write leaves the provider in place.
+		if err := restubTrackedNpmRepoIncoming(mi.graph, repoPrefix); err != nil {
+			return result, err
+		}
 		result.parkedGoCalls = restubGoModuleRepoIncoming(mi.graph, repoPrefix)
 		if purger, ok := mi.graph.(interface{ PurgeRepo(string) error }); ok {
 			err = purger.PurgeRepo(repoPrefix)

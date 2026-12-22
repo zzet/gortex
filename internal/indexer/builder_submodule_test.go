@@ -1,3 +1,5 @@
+//go:build !gortex_indexer_sharded || gortex_indexer_shard2
+
 package indexer
 
 import (
@@ -354,5 +356,52 @@ func TestCommitLayerRemovesUnavailableSubmoduleFromBaseInventory(t *testing.T) {
 	}
 	if report.DeletedFiles < 1 || report.DeleteMasks < 1 {
 		t.Fatalf("the layer deleted %d files with %d masks, want the stale lib/sub/sub.go removed", report.DeletedFiles, report.DeleteMasks)
+	}
+}
+
+// A submodule bump rewrites a file that stays in the checkout's text corpus,
+// so only the submodule-expanded tree delta tells the retained searcher to
+// re-read it. A gitlink-blind delta would patch nothing and keep serving the
+// old postings.
+func TestCheckoutSearcherPatchesSubmoduleBump(t *testing.T) {
+	origin := newSubmoduleTestRepo(t)
+	f := newCoordinatorFixtureWithSetup(t, builderTreeA(), func(t testing.TB, primary string) {
+		submoduleTestGit(t, primary, "submodule", "add", "-q", origin, "lib/sub")
+	}, builderIndex)
+	submoduleTestGit(t, f.worktree, "submodule", "update", "-q", "--init")
+	c := f.coordinator(t, CheckoutCoordinatorConfig{})
+	ctx := t.Context()
+
+	// A steady uncommitted edit keeps a working-tree layer routed throughout.
+	builderWriteFile(t, f.worktree, "island.go", "package fixture\n\nfunc Island() {\n\t// steady edit\n}\n")
+	coordinatorReconcile(t, c)
+	before := f.route()
+	searcher, err := c.textSearcher(ctx)
+	if err != nil {
+		t.Fatalf("build the checkout searcher: %v", err)
+	}
+	if got := searcher.Grep(submoduleTestSymbol, 0); len(got) != 1 || got[0].Path != "lib/sub/sub.go" {
+		t.Fatalf("initial corpus: matches for the submodule symbol = %v, want lib/sub/sub.go", got)
+	}
+
+	sub := filepath.Join(f.worktree, "lib", "sub")
+	builderWriteFile(t, sub, "sub.go", "package sub\n\nfunc BumpedInSubmodule() {}\n")
+	submoduleTestGit(t, sub, "commit", "-qam", "sub: change")
+	submoduleTestGit(t, f.worktree, "add", "lib/sub")
+	submoduleTestGit(t, f.worktree, "commit", "-qm", "bump")
+	coordinatorReconcile(t, c)
+	if after := f.route(); after.CommitGenerationID == before.CommitGenerationID || after.DirtyGenerationID <= 0 {
+		t.Fatalf("the bump did not move the commit route under a working-tree layer: %+v -> %+v", before, after)
+	}
+
+	searcher, err = c.textSearcher(ctx)
+	if err != nil {
+		t.Fatalf("patch the checkout searcher: %v", err)
+	}
+	if stats := c.textSearchStats(); stats.Last != "patch" {
+		t.Fatalf("the bump rebuilt the searcher instead of patching it: %+v", stats)
+	}
+	if got := searcher.Grep("BumpedInSubmodule", 0); len(got) != 1 || got[0].Path != "lib/sub/sub.go" {
+		t.Errorf("matches for the bumped submodule's new symbol = %v, want lib/sub/sub.go", got)
 	}
 }

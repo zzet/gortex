@@ -117,6 +117,28 @@ func TestGroundReviewMatchesNilGraph(t *testing.T) {
 	require.Len(t, out, 2, "nil graph must keep every row")
 }
 
+func TestGroundReviewMatchesDetailedWithheldVsTopLevel(t *testing.T) {
+	g := newGroundGraph()
+
+	in := []astquery.Match{
+		// Grounding-eligible with withheld attribution -> kept fail-safe, counted.
+		{Detector: "go-loop-query-call", File: "app/svc.go", Line: 4, AttributionWithheld: true},
+		{Detector: "go-check-then-act-map", File: "app/svc.go", Line: 14, AttributionWithheld: true},
+		// Genuine top-level match (SymbolID == "" && !AttributionWithheld) -> kept, NOT counted as withheld.
+		{Detector: "go-loop-query-call", File: "app/top.go", Line: 2, SymbolID: "", AttributionWithheld: false},
+		// Decidable detector with AttributionWithheld -> kept, NOT counted (grounding not applicable).
+		{Detector: "go-inverted-err-check", File: "app/svc.go", Line: 24, AttributionWithheld: true},
+		// Grounding-eligible with verified enclosing symbol that refutes it -> dropped, NOT counted.
+		{Detector: "go-loop-query-call", File: "app/svc.go", Line: 8, SymbolID: "app/svc.go::NoLoop"},
+		// Grounding-eligible with verified enclosing symbol that confirms it -> kept, NOT counted.
+		{Detector: "go-check-then-act-map", File: "app/svc.go", Line: 19, SymbolID: "app/svc.go::Mutates"},
+	}
+
+	kept, withheld := GroundReviewMatchesDetailed(g, in)
+	require.Equal(t, 2, withheld, "only grounding-eligible AttributionWithheld rows must increment ungroundedWithheld")
+	require.Len(t, kept, 5, "refuted row dropped; withheld, top-level, decidable, and confirmed rows kept")
+}
+
 func itoa(n int) string {
 	if n == 0 {
 		return "0"

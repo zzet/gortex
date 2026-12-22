@@ -36,7 +36,9 @@ func TestEditSymbolTwoSessionsRepeatedFragment1000(t *testing.T) {
 	s.SetWatcher(watcher)
 	require.NoError(t, watcher.Start([]string{root}))
 	t.Cleanup(func() { require.NoError(t, watcher.Stop()); s.indexer.Close() })
-	// Do not change the default policy to make this control complete sooner.
+	// This control measures full acknowledgements; select full explicitly now
+	// that local is the default, and never relax it to complete sooner.
+	s.editAckMode = config.EditAckFull
 	require.Equal(t, config.EditAckFull, s.sourceAckPolicy(t.Context()).mode)
 	edit := s.wrapToolHandler(s.handleEditSymbol)
 	read := s.wrapToolHandler(s.handleGetSymbolSource)
@@ -178,7 +180,7 @@ func TestEditSymbolTwoSessionsRepeatedFragment1000(t *testing.T) {
 	}
 	require.Equal(t, 1000, total)
 	require.Equal(t, 1000, sourceExact+sourcePending+sourceRefused, "every immediate public read outcome remains accounted for")
-	t.Logf("#1012 physical right-symbol writes=%d/1000, default full/fresh ACKs; unrelated repeated fragments unchanged", total)
+	t.Logf("#1012 physical right-symbol writes=%d/1000, explicit full/fresh ACKs; unrelated repeated fragments unchanged", total)
 	t.Logf("separate two-session public source census: exact=%d pending=%d refused=%d auxiliary_note_responses=%d; NO #1014 1/8/32-agent or latency acceptance credit", sourceExact, sourcePending, sourceRefused, auxiliaryResponses.Load())
 	current, err := os.ReadFile(filepath.Join(root, "sample.go"))
 	require.NoError(t, err)

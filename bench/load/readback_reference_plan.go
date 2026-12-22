@@ -110,7 +110,7 @@ func readbackReferenceSchedules(p readbackReferencePlan) ([]readbackReferenceSch
 	slices.Sort(kinds)
 	var out []readbackReferenceSchedule
 	for _, agents := range []int{1, 4, 8, 16, 32} {
-		for _, mode := range []string{"", "local"} {
+		for _, mode := range []string{"", "full"} {
 			for _, kind := range kinds {
 				tools := readbackReferenceTools[kind]
 				if len(tools) != 1 {

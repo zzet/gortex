@@ -81,8 +81,20 @@ func (s *Server) handleMoveSymbol(ctx context.Context, req mcp.CallToolRequest) 
 
 	node := s.engineFor(ctx).GetSymbol(id)
 	if node == nil {
+		var receipt string
+		var waitErr error
+		node, receipt, waitErr = s.pendingSymbolTarget(ctx, id)
+		if waitErr != nil {
+			return mcp.NewToolResultError(mutationLockError("move", waitErr)), nil
+		}
+		if receipt != "" {
+			return symbolEditPendingResult(s.graphRelID(ctx, id), receipt), nil
+		}
+	}
+	if node == nil {
 		return mcp.NewToolResultError("symbol not found: " + id), nil
 	}
+	id = node.ID
 	if !isGoSourcePath(node.FilePath) {
 		s.noteAcknowledgementParser(ctx, "unsupported_non_go_move")
 		return mcp.NewToolResultError(fmt.Sprintf("unsupported language: move_symbol only supports Go files (got %q)", node.FilePath)), nil
@@ -1136,8 +1148,15 @@ func (s *Server) handleInlineSymbol(ctx context.Context, req mcp.CallToolRequest
 
 	node := s.engineFor(ctx).GetSymbol(id)
 	if node == nil {
+		var refusal *mcp.CallToolResult
+		if node, refusal = s.pendingReferenceTarget(ctx, id, "inline"); refusal != nil {
+			return refusal, nil
+		}
+	}
+	if node == nil {
 		return mcp.NewToolResultError("symbol not found: " + id), nil
 	}
+	id = node.ID
 	if !isGoSourcePath(node.FilePath) {
 		return mcp.NewToolResultError(fmt.Sprintf("unsupported language: inline_symbol only supports Go files (got %q)", node.FilePath)), nil
 	}

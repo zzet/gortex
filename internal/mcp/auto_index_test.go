@@ -1,20 +1,14 @@
+//go:build !gortex_mcp_sharded || gortex_mcp_shard2
+
 package mcp
 
 import (
 	"os"
-	"os/exec"
 	"path/filepath"
 	"testing"
 
 	"github.com/stretchr/testify/require"
 )
-
-func runGitT(t *testing.T, dir string, args ...string) {
-	t.Helper()
-	cmd := exec.Command("git", args...)
-	cmd.Dir = dir
-	require.NoError(t, cmd.Run(), "git %v", args)
-}
 
 func TestAutoIndexHelpers(t *testing.T) {
 	dir := t.TempDir()

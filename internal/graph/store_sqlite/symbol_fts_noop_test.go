@@ -188,3 +188,41 @@ func TestSymbolFTSNoopsPreserveGenerationIsolationAndFreshRows(t *testing.T) {
 	require.Equal(t, base, readNoopFTSDocuments(t, s))
 	require.Equal(t, layerRows, readNoopFTSDocuments(t, layer))
 }
+
+func TestSymbolFTSOwnerWriteFailureRollsBackDocuments(t *testing.T) {
+	for _, operation := range []string{"delete", "upsert"} {
+		t.Run(operation, func(t *testing.T) {
+			s := openReindexReceiptTestStore(t)
+			nodes, items := ftsDocs("needle", 2, func(i int) string { return fmt.Sprintf("prior%d", i) })
+			require.NoError(t, s.AddBatchChecked(nodes, nil))
+			require.NoError(t, s.BatchUpsertSymbolFTS(items[:1]))
+			require.NoError(t, s.EnsureRowCounters(t.Context()))
+			before := readNoopFTSDocuments(t, s)
+			beforeRevision := readNoopFTSRevision(t, s)
+
+			var err error
+			mark := rowWriteMark()
+			if operation == "delete" {
+				_, err = s.writerDB.Exec(`CREATE TRIGGER reject_symbol_owner_delete
+BEFORE DELETE ON symbol_fts_rowid BEGIN SELECT RAISE(ABORT, 'symbol owner rejected'); END`)
+				require.NoError(t, err)
+				err = s.BatchDeleteSymbolFTS([]string{items[0].NodeID})
+			} else {
+				_, err = s.writerDB.Exec(`CREATE TRIGGER reject_symbol_owner_insert
+BEFORE INSERT ON symbol_fts_rowid BEGIN SELECT RAISE(ABORT, 'symbol owner rejected'); END`)
+				require.NoError(t, err)
+				items[0].Tokens = "replacement"
+				err = s.BatchUpsertSymbolFTS(items)
+			}
+			require.ErrorContains(t, err, "symbol owner rejected")
+			require.Positive(t, rowWriteMark().Since(mark).SymbolFTS, "the SQL failure occurs after actual virtual-table work")
+			require.Equal(t, before, readNoopFTSDocuments(t, s))
+			require.Equal(t, beforeRevision, readNoopFTSRevision(t, s))
+			var documents, owners int
+			require.NoError(t, s.db.QueryRow(`SELECT count(*) FROM symbol_fts`).Scan(&documents))
+			require.NoError(t, s.db.QueryRow(`SELECT count(*) FROM symbol_fts_rowid`).Scan(&owners))
+			require.Equal(t, 1, documents)
+			require.Equal(t, 1, owners)
+		})
+	}
+}

@@ -54,8 +54,17 @@ func (s *SpawnTransport) stopChild(deadline time.Time) error {
 	}
 	waited := make(chan error, 1)
 	go func() { waited <- s.cmd.Wait() }() // The only Wait for this exact child.
-	grace := min(lspChildExitGrace, max(time.Until(deadline)-lspReapReserve, 0))
-	timer := time.NewTimer(grace)
+	now := time.Now()
+	grace := min(lspChildExitGrace, max(deadline.Sub(now)-lspReapReserve, 0))
+	killAt := now.Add(grace)
+	termSignal := ownedChildTermSignal()
+	var termGrace time.Duration
+	if termSignal != nil {
+		// Reserve part of the existing grace for TERM without moving the
+		// KILL cutoff or spending the reap reserve.
+		termGrace = min(250*time.Millisecond, grace/2)
+	}
+	timer := time.NewTimer(time.Until(killAt.Add(-termGrace)))
 	defer timer.Stop()
 	select {
 	case err := <-waited:
@@ -68,6 +77,24 @@ func (s *SpawnTransport) stopChild(deadline time.Time) error {
 		return finish(err)
 	default:
 	}
+	var termErr error
+	if termGrace > 0 && time.Now().Before(killAt) {
+		termErr = s.cmd.Process.Signal(termSignal)
+		if errors.Is(termErr, os.ErrProcessDone) {
+			return finish(<-waited)
+		}
+		timer.Reset(time.Until(killAt))
+		select {
+		case err := <-waited:
+			return finish(errors.Join(termErr, err))
+		case <-timer.C:
+		}
+		select {
+		case err := <-waited:
+			return finish(errors.Join(termErr, err))
+		default:
+		}
+	}
 	killErr := s.cmd.Process.Kill()
 	killed := killErr == nil
 	if errors.Is(killErr, os.ErrProcessDone) {
@@ -77,9 +104,9 @@ func (s *SpawnTransport) stopChild(deadline time.Time) error {
 	if s.Logger != nil {
 		s.Logger.Warn("LSP: owned child grace expired; reap complete",
 			zap.Int("pid", s.cmd.Process.Pid), zap.String("command", s.Command),
-			zap.Bool("killed", killed), zap.Error(errors.Join(killErr, waitErr)))
+			zap.Bool("killed", killed), zap.Error(errors.Join(termErr, killErr, waitErr)))
 	}
 	// An OS reap can outlive the budget. It must stay an actual ownership join,
 	// with an error receipt, never a timeout reported as successful completion.
-	return errors.Join(fmt.Errorf("%w: owned child pid %d", errLSPStopBudget, s.cmd.Process.Pid), killErr, waitErr, joinInput())
+	return errors.Join(fmt.Errorf("%w: owned child pid %d", errLSPStopBudget, s.cmd.Process.Pid), termErr, killErr, waitErr, joinInput())
 }

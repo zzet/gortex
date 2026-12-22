@@ -1,36 +1,26 @@
+//go:build !gortex_mcp_sharded || gortex_mcp_shard1
+
 package mcp
 
 import (
 	"context"
 	"os"
 	"path/filepath"
-	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/require"
+	"github.com/zzet/gortex/internal/config"
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/indexer"
 )
-
-type interactiveReadStoreSpy struct {
-	graph.Store
-	active  atomic.Int32
-	entered chan struct{}
-	once    sync.Once
-}
-
-func (s *interactiveReadStoreSpy) AnnounceInteractiveRead() func() {
-	s.active.Add(1)
-	s.once.Do(func() { close(s.entered) })
-	return sync.OnceFunc(func() { s.active.Add(-1) })
-}
 
 func TestEditAcknowledgementMarksOnlyPostAwaitFormatting(t *testing.T) {
 	for _, cancelled := range []bool{false, true} {
 		t.Run(map[bool]string{false: "published", true: "cancelled"}[cancelled], func(t *testing.T) {
 			s := newMutationServer()
+			s.editAckMode = config.EditAckFull
 			spy := &interactiveReadStoreSpy{Store: graph.New(), entered: make(chan struct{})}
 			s.graph = spy
 			path := filepath.Join(t.TempDir(), "edited.txt")

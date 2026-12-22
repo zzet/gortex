@@ -4,7 +4,10 @@ import (
 	"context"
 	"database/sql/driver"
 	"errors"
+	"log"
+	"math"
 	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -40,11 +43,16 @@ import (
 // only the start of new work is. The cost on the open path is one atomic load
 // per statement start plus one uncontended mutex per connection checkout.
 type sqliteReadGate struct {
+	// longReadWarn is fixed for the lifetime of the read pool.
+	longReadWarn time.Duration
+
 	// closed is set and cleared only under mu; the atomic lets the reclaim's
 	// observers read it without the lock.
 	closed atomic.Bool
 
 	mu sync.Mutex
+	// Optional ownership audits release their snapshots when reclaim needs older readers to leave.
+	audits map[context.Context]context.CancelFunc
 	// active counts connections that started SQL and have not been released.
 	active int
 	// epoch is the admission epoch a connection records when it becomes
@@ -86,7 +94,45 @@ type sqliteReadGate struct {
 }
 
 func newSQLiteReadGate() *sqliteReadGate {
-	return &sqliteReadGate{}
+	return &sqliteReadGate{longReadWarn: sqliteLongReadWarningThreshold()}
+}
+
+func sqliteLongReadWarningThreshold() time.Duration {
+	const defaultThreshold = 10 * time.Second
+	ms, err := strconv.ParseInt(strings.TrimSpace(os.Getenv("GORTEX_SQLITE_LONG_READ_WARN_MS")), 10, 64)
+	if err != nil || ms <= 0 || ms > math.MaxInt64/int64(time.Millisecond) {
+		return defaultThreshold
+	}
+	return time.Duration(ms) * time.Millisecond
+}
+
+func (g *sqliteReadGate) ownershipAuditContext(parent context.Context) (context.Context, context.CancelFunc) {
+	ctx, cancel := context.WithCancel(parent)
+	if g == nil {
+		return ctx, cancel
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.closed.Load() {
+		cancel()
+		return ctx, cancel
+	}
+	if g.audits == nil {
+		g.audits = make(map[context.Context]context.CancelFunc)
+	}
+	g.audits[ctx] = cancel
+	return ctx, func() {
+		g.mu.Lock()
+		delete(g.audits, ctx)
+		g.mu.Unlock()
+		cancel()
+	}
+}
+
+func (g *sqliteReadGate) cancelOwnershipAuditsLocked() {
+	for _, cancel := range g.audits {
+		cancel()
+	}
 }
 
 // sqliteReadGateEnabled is the kill switch for the read-pool wrapper:
@@ -213,6 +259,7 @@ func (g *sqliteReadGate) releaseLocked(epoch uint64, counted bool) {
 func (g *sqliteReadGate) advance() uint64 {
 	g.mu.Lock()
 	defer g.mu.Unlock()
+	g.cancelOwnershipAuditsLocked()
 	g.epoch++
 	return g.epoch
 }
@@ -340,6 +387,7 @@ func (g *sqliteReadGate) quiesceReclaim(ctx context.Context, deadline time.Time,
 	} else {
 		g.closed.Store(true)
 	}
+	g.cancelOwnershipAuditsLocked()
 	g.reopen = make(chan struct{})
 	var once sync.Once
 	reopen = func() {
@@ -413,6 +461,9 @@ type gatedConn struct {
 	// epoch is the admission epoch of the current active interval; written
 	// before entered is set and read after it is cleared.
 	epoch uint64
+	// started keeps the monotonic reading for the warning at pool return.
+	// Only the driver connection's owner reads or writes it.
+	started time.Time
 	// since (UnixNano) is when the current active interval began and label
 	// the statement it most recently started: the identity the WAL reclaim
 	// logs for a reader that outlives its attempts.
@@ -475,7 +526,8 @@ func (c *gatedConn) enter(ctx context.Context) error {
 		return err
 	}
 	c.epoch = epoch
-	c.since.Store(time.Now().UnixNano())
+	c.started = time.Now()
+	c.since.Store(c.started.UnixNano())
 	c.hold.Store(newHoldRecord())
 	c.gate.track(c)
 	c.entered.Store(true)
@@ -484,14 +536,19 @@ func (c *gatedConn) enter(ctx context.Context) error {
 
 func (c *gatedConn) release() {
 	if c.entered.CompareAndSwap(true, false) {
+		ended := time.Now()
 		if since := c.since.Load(); since > 0 {
 			c.gate.readTxns.Add(1)
-			c.gate.readNanos.Add(time.Now().UnixNano() - since)
+			c.gate.readNanos.Add(ended.UnixNano() - since)
 		}
 		c.gate.collectCacheCounters(c.inner)
 		endHold(c.hold.Swap(nil), "read transaction")
 		c.gate.untrack(c)
 		c.gate.leaveEpoch(c.epoch)
+		if held := ended.Sub(c.started); c.gate.longReadWarn > 0 && held > c.gate.longReadWarn {
+			label, _ := c.label.Load().(string)
+			log.Printf("store_sqlite: WARN gated read transaction held %s statement=%q", held.Round(time.Millisecond), label)
+		}
 	}
 }
 
@@ -519,6 +576,11 @@ func (c *gatedConn) Close() error {
 	c.release()
 	return c.inner.Close()
 }
+
+// Unwrap returns the driver connection the gate wraps, so code that needs the
+// driver's own connection can reach it without knowing this type. The driver
+// follows it too: sqlite.Limit works on a read-pool connection.
+func (c *gatedConn) Unwrap() driver.Conn { return c.inner }
 
 // Begin satisfies driver.Conn; database/sql itself always calls BeginTx.
 func (c *gatedConn) Begin() (driver.Tx, error) {
@@ -678,6 +740,21 @@ type activeReader struct {
 // oldestOlderThan returns the longest-active connection admitted before
 // epoch, and whether there is one.
 func (g *sqliteReadGate) oldestOlderThan(epoch uint64, now time.Time) (activeReader, bool) {
+	return g.oldestReader(now, func(c *gatedConn, _ int64) bool {
+		return c.epoch < epoch
+	})
+}
+
+// oldestReaderAtCheckpointStart excludes readers admitted during the checkpoint.
+// This observes the gate without changing admission epochs or closing it.
+func (g *sqliteReadGate) oldestReaderAtCheckpointStart(started, now time.Time) (activeReader, bool) {
+	cutoff := started.UnixNano()
+	return g.oldestReader(now, func(_ *gatedConn, since int64) bool {
+		return since <= cutoff
+	})
+}
+
+func (g *sqliteReadGate) oldestReader(now time.Time, eligible func(*gatedConn, int64) bool) (activeReader, bool) {
 	if g == nil {
 		return activeReader{}, false
 	}
@@ -686,10 +763,11 @@ func (g *sqliteReadGate) oldestOlderThan(epoch uint64, now time.Time) (activeRea
 	var best activeReader
 	found := false
 	for c := range g.conns {
-		if c.epoch >= epoch {
+		since := c.since.Load()
+		if !c.entered.Load() || !eligible(c, since) {
 			continue
 		}
-		age := now.Sub(time.Unix(0, c.since.Load()))
+		age := now.Sub(time.Unix(0, since))
 		if !found || age > best.Age {
 			label, _ := c.label.Load().(string)
 			best, found = activeReader{Epoch: c.epoch, Age: age, Label: label}, true

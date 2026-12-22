@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -364,19 +365,22 @@ func TestServeMCPInitializedNotificationWaitsForInitializeResponse(t *testing.T)
 }
 
 func TestMCPDispatchLimitConfiguration(t *testing.T) {
+	wantDefault := defaultMCPDispatchCapacity(runtime.NumCPU())
 	for _, test := range []struct {
 		name string
 		raw  string
 		want int
 	}{
-		{name: "default", want: defaultMaxConcurrentMCPDispatches},
-		{name: "whitespace", raw: "  ", want: defaultMaxConcurrentMCPDispatches},
+		{name: "default", want: wantDefault},
+		{name: "whitespace", raw: "  ", want: wantDefault},
 		{name: "small override", raw: "2", want: 2},
 		{name: "trimmed override", raw: " 16 ", want: 16},
-		{name: "invalid", raw: "many", want: defaultMaxConcurrentMCPDispatches},
-		{name: "zero", raw: "0", want: defaultMaxConcurrentMCPDispatches},
-		{name: "negative", raw: "-1", want: defaultMaxConcurrentMCPDispatches},
-		{name: "bounded override", raw: "65", want: maxConfiguredMCPDispatches},
+		{name: "invalid", raw: "many", want: wantDefault},
+		{name: "zero", raw: "0", want: wantDefault},
+		{name: "negative", raw: "-1", want: wantDefault},
+		{name: "override above default", raw: "32", want: 32},
+		{name: "ceiling override", raw: "64", want: 64},
+		{name: "bounded override", raw: "65", want: 64},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			if got := mcpDispatchLimit(test.raw); got != test.want {
@@ -384,8 +388,26 @@ func TestMCPDispatchLimitConfiguration(t *testing.T) {
 			}
 		})
 	}
-	if got := cap(newMCPDispatchSlots(0)); got != defaultMaxConcurrentMCPDispatches {
-		t.Fatalf("zero-capacity test override = %d, want %d", got, defaultMaxConcurrentMCPDispatches)
+	if got := cap(newMCPDispatchSlots(0)); got != wantDefault {
+		t.Fatalf("zero-capacity test override = %d, want %d", got, wantDefault)
+	}
+}
+
+func TestDefaultMCPDispatchCapacityNeverBelowEight(t *testing.T) {
+	for _, test := range []struct {
+		cpus int
+		want int
+	}{
+		{cpus: 1, want: 8},
+		{cpus: 2, want: 8},
+		{cpus: 4, want: 8},
+		{cpus: 6, want: 12},
+		{cpus: 8, want: 16},
+		{cpus: 18, want: 16},
+	} {
+		if got := defaultMCPDispatchCapacity(test.cpus); got != test.want {
+			t.Errorf("defaultMCPDispatchCapacity(%d) = %d, want %d", test.cpus, got, test.want)
+		}
 	}
 }
 

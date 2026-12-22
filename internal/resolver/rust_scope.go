@@ -30,9 +30,9 @@ import (
 //     named by the path's trailing segment. Gortex does not model the
 //     Rust module tree as graph nodes, so the binding matches the
 //     trailing segment against free functions in the caller's repo,
-//     preferring a same-file then same-directory candidate. Resolved at
-//     ast_inferred — the module prefix is not verified against a real
-//     module node, only the trailing name and locality.
+//     refusing ambiguous names rather than guessing by directory.
+//     Resolved at ast_inferred — the module prefix is not verified
+//     against a real module node.
 //
 // Local-shadows-import precedence: before binding a module-path call to
 // a free function, the pass checks whether the caller has a parameter
@@ -55,7 +55,7 @@ import (
 // Out of scope (left for the generic resolver, the cross-repo resolver,
 // or future work): cross-repo Rust calls, fully-qualified
 // `<T as Trait>::method` UFCS, and resolving a module path against a real
-// module-tree node (only the trailing segment + locality is used today).
+// module-tree node (only the trailing free-function name is used today).
 //
 // Returns the number of Rust module-import, supertrait, override, and call
 // edges this pass landed on concrete nodes.
@@ -76,7 +76,8 @@ func resolveRustScopeCalls(g graph.Store, cands *frameworkPassCandidates) int {
 	// Module-path `use crate::…`/`self::…`/`super::…` → module-file binding.
 	// Independent of the call-edge resolution below, so it runs even when the
 	// graph has no unresolved Rust call edges.
-	bound := resolveRustModuleImports(g)
+	bound := resolveRustModuleImports(g) + resolveRustAssertedFields(g, cands)
+	bound += resolveRustAssertedArc(g, cands)
 
 	var snap *frameworkNodeSnapshot
 	if cands != nil {
@@ -91,6 +92,7 @@ func resolveRustScopeCalls(g graph.Store, cands *frameworkPassCandidates) int {
 	// Trait-impl override edges bind independently of unresolved call edges,
 	// so resolve them before the call-edge early-out below.
 	resolved := resolveRustTraitOverrides(g, idx)
+	resolved += resolveRustVariantReferences(g, cands)
 	var reindexBatch []graph.EdgeReindex
 
 	// Collect candidate edges (still-unresolved Rust EdgeCalls) plus the
@@ -136,7 +138,14 @@ func resolveRustScopeCalls(g graph.Store, cands *frameworkPassCandidates) int {
 		if caller == nil || caller.Language != "rust" {
 			continue
 		}
-		targetID := idx.resolve(e, caller)
+		var targetID string
+		if expr, ok := rustStaticReceiverChain(e); ok {
+			targetID = idx.resolveStaticReceiverChain(g, e, caller, expr)
+		} else if targetID = idx.borrowedFieldTraitMethod(g, e, caller); targetID != "" {
+			idx.set(graph.OriginASTResolved, 0.88, "borrowed_trait_field")
+		} else {
+			targetID = idx.resolve(e, caller)
+		}
 		if targetID == "" || targetID == e.To {
 			continue
 		}
@@ -251,7 +260,8 @@ func rustScopeEdgeCandidate(e *graph.Edge) bool {
 	if ex, _ := e.Meta["rust_recv_expr"].(string); strings.HasPrefix(ex, "self.") {
 		return true
 	}
-	return false
+	_, ok := rustStaticReceiverChain(e)
+	return ok
 }
 
 // rustScopeIndex holds the per-repo method/function lookup tables this
@@ -270,6 +280,8 @@ type rustScopeIndex struct {
 	// typeAliases follows file-scoped use aliases and crate-visible re-export
 	// chains before owner and trait lookup. Ambiguous aliases fail closed.
 	typeAliases *rustTypeAliasIndex
+	// Built lazily only for Arc trait-object calls.
+	arcImplTraits map[rustNameKey]bool
 	// freeFuncsByName: (repo, name) → free function nodes.
 	freeFuncsByName map[rustNameKey][]*graph.Node
 	// paramsByOwner: caller function/method ID → set of param names,
@@ -404,10 +416,149 @@ func buildRustScopeIndex(g graph.Store, snap *frameworkNodeSnapshot) (*rustScope
 	return idx, extendsResolved
 }
 
-// resolve returns the target node ID an unresolved Rust call edge should
-// bind to, or "" when the call can't be resolved unambiguously. It also
-// records the provenance (origin / confidence / reason) of a successful
-// binding on the index for the caller to stamp.
+func rustStaticReceiverChain(e *graph.Edge) (string, bool) {
+	expr, _ := e.Meta["rust_recv_expr"].(string)
+	return expr, strings.Contains(expr, "::")
+}
+
+// resolveStaticReceiverChain follows only declared Self-returning methods on
+// the same impl owner. A name match alone cannot prove a receiver, or a test
+// calling Settings could appear to cover an unrelated RawRequest method.
+func (idx *rustScopeIndex) resolveStaticReceiverChain(g graph.Reader, e *graph.Edge, caller *graph.Node, expr string) string {
+	parts := strings.Split(expr, ".")
+	factory := parts[0]
+	i := strings.LastIndex(factory, "::")
+	if i < 0 || i+2 == len(factory) {
+		return ""
+	}
+	resolvePath := func(name string) *graph.Node {
+		owner := factory[:i]
+		if strings.Contains(owner, "::") {
+			return idx.qualifiedFactoryMethod(caller, owner, name)
+		}
+		id := idx.resolve(&graph.Edge{
+			From: e.From, To: "unresolved::" + name,
+			Meta: map[string]any{"rust_path": factory[:i+2] + name},
+		}, caller)
+		if id == "" {
+			return nil
+		}
+		return g.GetNode(id)
+	}
+	name := factory[i+2:]
+	steps := append(parts[1:], selectorCallName(e.To))
+	method := resolvePath(name)
+	if method == nil && name == "default" && steps[0] != "" {
+		// A built-in Default derive has no method body in the graph. The
+		// first selector still needs a concrete owner with that derive.
+		method = resolvePath(steps[0])
+		if method == nil || !rustMethodOwnerDerivesDefault(g, method) {
+			return ""
+		}
+		steps = steps[1:]
+	}
+	for _, next := range steps {
+		if method == nil || method.Kind != graph.KindMethod || method.Meta["rust_returns_self"] != true || next == "" {
+			return ""
+		}
+		owner := nodeReceiverType(method)
+		key := rustOwnerKey{repo: caller.RepoPrefix, owner: owner}
+		var chosen *graph.Node
+		for _, candidate := range idx.methodsByOwner[key] {
+			if candidate.Name != next || candidate.FilePath != method.FilePath || nodeReceiverType(candidate) != owner {
+				continue
+			}
+			if chosen != nil && chosen.ID != candidate.ID {
+				return ""
+			}
+			chosen = candidate
+		}
+		method = chosen
+	}
+	if method == nil {
+		return ""
+	}
+	idx.set(graph.OriginASTResolved, 0.88, "self_returning_factory_chain")
+	return method.ID
+}
+
+// The self-returning fallback needs the complete owner path, not a match
+// on its final type name. Only anchored in-crate paths can be proven here.
+func (idx *rustScopeIndex) qualifiedFactoryMethod(caller *graph.Node, ownerPath, method string) *graph.Node {
+	file := caller.FilePath
+	if !strings.HasPrefix(file, "src/") && !strings.Contains(file, "/src/") || rustBinTargetFile(file) {
+		return nil // a separate binary or integration-test crate
+	}
+	crate, scope := rustFactoryModule(caller)
+	prefix, remainder, ok := strings.Cut(ownerPath, "::")
+	if !ok || (prefix != "crate" && prefix != "self") {
+		return nil
+	}
+	segments := strings.Split(remainder, "::")
+	owner := segments[len(segments)-1]
+	module := strings.Join(segments[:len(segments)-1], "::")
+	if prefix == "self" && scope != "" {
+		module = strings.TrimSuffix(scope+"::"+module, "::")
+	}
+	var match *graph.Node
+	for _, n := range idx.methodsByOwner[rustOwnerKey{repo: caller.RepoPrefix, owner: owner}] {
+		if n.Name != method {
+			continue
+		}
+		if rustBinTargetFile(n.FilePath) {
+			continue
+		}
+		targetCrate, targetModule := rustFactoryModule(n)
+		if targetCrate != crate || targetModule != module {
+			continue
+		}
+		if match != nil && match.ID != n.ID {
+			return nil
+		}
+		match = n
+	}
+	return match
+}
+
+// Files under src/bin/ belong to binary crates, not to the library crate
+// that the crate:: path of a src/ file names.
+func rustBinTargetFile(file string) bool {
+	return strings.HasPrefix(file, "src/bin/") || strings.Contains(file, "/src/bin/")
+}
+
+func rustFactoryModule(n *graph.Node) (crate, module string) {
+	crate, module = rustTraitCrateAndModule(n.FilePath)
+	if inline, _ := n.Meta["scope_mod"].(string); inline != "" {
+		module = strings.TrimPrefix(module+"::"+inline, "::")
+	}
+	return crate, module
+}
+
+func rustMethodOwnerDerivesDefault(g graph.Reader, method *graph.Node) bool {
+	if method.Kind != graph.KindMethod {
+		return false
+	}
+	for _, member := range g.GetOutEdges(method.ID) {
+		if member.Kind != graph.EdgeMemberOf {
+			continue
+		}
+		for _, impl := range g.GetOutEdges(member.To) {
+			if impl.Kind != graph.EdgeImplements || impl.Meta["via"] != "derive" {
+				continue
+			}
+			if graph.UnresolvedName(impl.To) == "Default" {
+				return true
+			}
+			if trait := g.GetNode(impl.To); trait != nil && trait.Language == "rust" && trait.Name == "Default" &&
+				(trait.Kind == graph.KindInterface || trait.Meta["kind"] == "annotation") {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// resolve records provenance for a successful, unambiguous Rust call binding.
 func (idx *rustScopeIndex) resolve(e *graph.Edge, caller *graph.Node) string {
 	repo := caller.RepoPrefix
 
@@ -488,6 +639,20 @@ func (idx *rustScopeIndex) resolve(e *graph.Edge, caller *graph.Node) string {
 		return ""
 	}
 	qualifier := segments[len(segments)-2]
+	// Do not turn a rejected foreign call (ambiguous, private or outside
+	// workspace policy) back into a local call with the same final name.
+	if aliases := idx.typeAliases; aliases != nil && len(aliases.foreign) != 0 {
+		head := segments[0]
+		if use, ok := aliases.rootUses[rustAliasKey{repo: repo, file: caller.FilePath, name: head}]; ok {
+			if use.ambiguous {
+				return ""
+			}
+			head, _, _ = strings.Cut(use.source, "::")
+		}
+		if aliases.foreign[rustAliasKey{file: caller.FilePath, name: head}] {
+			return ""
+		}
+	}
 
 	switch {
 	case qualifier == "Self":
@@ -536,14 +701,16 @@ func (idx *rustScopeIndex) resolve(e *graph.Edge, caller *graph.Node) string {
 		return ""
 
 	default:
-		// Module path: crate::/super::/self::/<module>::func(). Gortex
-		// doesn't model the module tree, so bind the trailing segment to
-		// a free function in the same repo, preferring locality. Skipped
-		// when a same-named caller param shadows the import.
+		// Only self:: names the current module; a nearby definition
+		// is not evidence for another module's path.
 		if idx.callerShadows(e.From, last) {
 			return ""
 		}
-		if id := idx.uniqueFreeFunc(repo, last, caller.FilePath); id != "" {
+		localFile := ""
+		if qualifier == "self" {
+			localFile = caller.FilePath
+		}
+		if id := idx.uniqueFreeFunc(repo, last, localFile); id != "" {
 			idx.set(graph.OriginASTInferred, 0.75, "module_path")
 			return id
 		}
@@ -791,36 +958,20 @@ func (idx *rustScopeIndex) uniqueGenericBoundTraitMethod(repo string, caller *gr
 	return hit
 }
 
-// uniqueFreeFunc returns the ID of a free function named `name` in repo,
-// preferring a same-file candidate, then a same-directory candidate,
-// then a unique candidate overall. Returns "" when nothing matches or
-// the choice is ambiguous (more than one across different files with no
-// locality tie-break).
+// uniqueFreeFunc requires a single free function, restricted to callerFile
+// when the path explicitly names the caller's own module.
 func (idx *rustScopeIndex) uniqueFreeFunc(repo, name, callerFile string) string {
-	cands := idx.freeFuncsByName[rustNameKey{repo: repo, name: name}]
-	if len(cands) == 0 {
-		return ""
-	}
-	if len(cands) == 1 {
-		return cands[0].ID
-	}
-	callerDir := rustParentDir(callerFile)
-	var sameFile, sameDir []*graph.Node
-	for _, f := range cands {
-		if f.FilePath == callerFile {
-			sameFile = append(sameFile, f)
+	var id string
+	for _, f := range idx.freeFuncsByName[rustNameKey{repo: repo, name: name}] {
+		if callerFile != "" && f.FilePath != callerFile {
+			continue
 		}
-		if rustParentDir(f.FilePath) == callerDir {
-			sameDir = append(sameDir, f)
+		if id != "" {
+			return ""
 		}
+		id = f.ID
 	}
-	if len(sameFile) == 1 {
-		return sameFile[0].ID
-	}
-	if len(sameFile) == 0 && len(sameDir) == 1 {
-		return sameDir[0].ID
-	}
-	return "" // ambiguous across files
+	return id
 }
 
 // callerShadows reports whether the calling function/method declares a
@@ -836,8 +987,8 @@ func (idx *rustScopeIndex) callerShadows(callerID, name string) bool {
 }
 
 // selectorCallName extracts the method name from a selector-call
-// placeholder target of the form `unresolved::*.<name>` (or the
-// per-repo `<repo>::unresolved::*.<name>` form).
+// placeholder, either `*.<name>` or `rust_self_field/self.<field>.<name>`.
+// graph.UnresolvedName also handles repo-prefixed placeholders.
 func selectorCallName(to string) string {
 	name := graph.UnresolvedName(to)
 	if name == "" {
@@ -860,16 +1011,6 @@ func isRustTypeName(s string) bool {
 	}
 	c := s[0]
 	return c >= 'A' && c <= 'Z'
-}
-
-// rustParentDir returns the slash-separated parent directory of a graph
-// file path. Graph paths are slash-normalised, so a plain byte scan is
-// correct on every OS.
-func rustParentDir(path string) string {
-	if i := strings.LastIndexByte(path, '/'); i >= 0 {
-		return path[:i]
-	}
-	return ""
 }
 
 // rustOwnerLookupKeys returns the keys a method's verbatim owner type should

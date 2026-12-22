@@ -51,8 +51,8 @@ func symbolRepoMembershipQuery(ids int) string {
 	// CASE keeps IN as a residual membership test, not a rowid constraint
 	// that opens one MATCH cursor per ID. BM25 still uses the shared corpus.
 	// Sorting after ownership filtering avoids FTS5's internal global rank
-	// sorter; rowid preserves the original rank stream's tie order.
-	return `SELECT symbol_fts.node_id, bm25(symbol_fts)
+	// sorter; equal scores follow symbol search order.
+	return `SELECT symbol_fts.node_id, bm25(symbol_fts), symbol_fts.rowid
 FROM symbol_fts
 CROSS JOIN symbol_fts_rowid
 WHERE symbol_fts_rowid.fts_rowid = symbol_fts.rowid
@@ -61,5 +61,5 @@ WHERE symbol_fts_rowid.fts_rowid = symbol_fts.rowid
  AND CASE WHEN symbol_fts.rowid IN (?` + strings.Repeat(`,?`, ids-1) + `) THEN 1 ELSE 0 END = 1
  AND symbol_fts.repo_prefix IN ('',?)
  AND symbol_fts.rank MATCH 'bm25()'
-ORDER BY bm25(symbol_fts), symbol_fts.rowid LIMIT ?`
+ORDER BY bm25(symbol_fts), symbol_fts.node_id, symbol_fts.rowid LIMIT ?`
 }

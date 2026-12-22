@@ -67,15 +67,23 @@ func (b *SymbolSearcherBackend) SearchSymbolBundles(query string, limit int) []S
 	if b == nil || b.s == nil || strings.TrimSpace(query) == "" {
 		return nil
 	}
+	bundles, _ := b.searchSymbolBundles(query, limit)
+	return bundles
+}
+
+// searchSymbolBundles is the error-returning form shared by the legacy
+// adapter (which drops the error) and the context-aware fallback (which
+// must not turn a store error into an empty answer).
+func (b *SymbolSearcherBackend) searchSymbolBundles(query string, limit int) ([]SymbolBundle, error) {
 	bs, ok := b.s.(graph.SymbolBundleSearcher)
 	if !ok {
-		return nil
+		return nil, nil
 	}
 	bundles, err := bs.SearchSymbolBundles(query, limit)
 	if err != nil {
-		return nil
+		return nil, err
 	}
-	return bundles
+	return bundles, nil
 }
 
 // SymbolBundleSearcherBackend is the interface the engine type-asserts
@@ -95,22 +103,29 @@ func (b *SymbolSearcherBackend) SearchSymbolBundlesScoped(query string, repoAllo
 	if b == nil || b.s == nil || strings.TrimSpace(query) == "" {
 		return nil
 	}
+	bundles, _ := b.searchSymbolBundlesScoped(query, repoAllow, limit)
+	return bundles
+}
+
+// searchSymbolBundlesScoped is the error-returning form of
+// SearchSymbolBundlesScoped; see searchSymbolBundles.
+func (b *SymbolSearcherBackend) searchSymbolBundlesScoped(query string, repoAllow []string, limit int) ([]SymbolBundle, error) {
 	bs, ok := b.s.(graph.ScopedSymbolBundleSearcher)
 	if !ok {
-		return nil
+		return nil, nil
 	}
 	bundles, err := bs.SearchSymbolBundlesRepoScoped(query, repoAllow, limit)
 	if err != nil {
-		return nil
+		return nil, err
 	}
 	if bundles == nil {
 		// Non-nil empty = "scoped path answered: nothing in scope".
 		// Callers fall back to the unscoped fetch only on nil — a
 		// genuine zero must not trigger a doomed cross-repo flood
 		// query whose head ScopeAllows would discard wholesale.
-		return []SymbolBundle{}
+		return []SymbolBundle{}, nil
 	}
-	return bundles
+	return bundles, nil
 }
 
 // ScopedSymbolBundleSearcherBackend is the engine's detection

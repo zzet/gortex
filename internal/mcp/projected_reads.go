@@ -67,7 +67,7 @@ func auditedSourceProjectionMismatch(ctx context.Context, err error) bool {
 	if errors.Is(err, projectionSuperseded) {
 		return true
 	}
-	return (allowance.tool == "" || allowance.tool == "get_symbol_source") && errors.Is(err, errProjectionExternalWrite)
+	return (allowance.tool == "" || allowance.tool == "get_symbol_source" || allowance.tool == "batch_symbols") && errors.Is(err, errProjectionExternalWrite)
 }
 
 // Each request retains only the immutable file layers it actually checked in
@@ -158,28 +158,43 @@ func (s *Server) ensureProjected(ctx context.Context, paths []string) (context.C
 			if s.retireSelectedProjection(buildCtx, ctx, entry) {
 				continue
 			}
+			// The optional catch-up retirement can spend the allowance on a
+			// busy store (#1699). A physical edit's checked layer still owns
+			// the file, so serve it without the optional carry; retention
+			// rechecks that ownership.
+			allowanceSpent := false
 			if err := buildCtx.Err(); err != nil {
 				if ctx.Err() != nil {
 					return ctx, ctx.Err()
 				}
-				markRequestProjectionDeferred(ctx, graphPath, "external_write")
-				continue
+				if err != context.DeadlineExceeded || entry.commitSeq == 0 {
+					markRequestProjectionDeferred(ctx, graphPath, "external_write")
+					continue
+				}
+				allowanceSpent = true
 			}
 			var layer graph.OverlayLayerReader = entry.layer
+			var carryErr error
 			// Source hydration needs the checked file's exact symbol and bytes.
 			// Avoid spending its allowance on optional relation carry once the
 			// source handler's target is present in that immutable layer.
-			if sourceID == "" || entry.layer.NodeByID(sourceID) == nil {
-				if carried, carryErr := projectedFileVisibility(buildCtx, s.requestSelectedBaseReader(ctx), entry); carryErr == nil {
+			if !allowanceSpent && (sourceID == "" || entry.layer.NodeByID(sourceID) == nil) {
+				var carried graph.OverlayLayerReader
+				carried, carryErr = projectedFileVisibility(buildCtx, s.requestSelectedBaseReader(ctx), entry)
+				if carryErr == nil {
 					layer = carried
 				}
 			}
-			if err := buildCtx.Err(); err != nil {
+			if err := buildCtx.Err(); err != nil && !allowanceSpent {
 				if ctx.Err() != nil {
 					return ctx, ctx.Err()
 				}
-				markRequestProjectionDeferred(ctx, graphPath, "external_write")
-				continue
+				// A physical edit's checked layer still owns the file when its
+				// optional carry times out. Retention rechecks that ownership.
+				if err != context.DeadlineExceeded || entry.commitSeq == 0 || !errors.Is(carryErr, context.DeadlineExceeded) {
+					markRequestProjectionDeferred(ctx, graphPath, "external_write")
+					continue
+				}
 			}
 			ctx, err = retainRequestProjection(ctx, entry)
 			if err != nil {
@@ -195,8 +210,14 @@ func (s *Server) ensureProjected(ctx context.Context, paths []string) (context.C
 	}
 	if guard, err := requestProjectionStageRefusal(ctx, projectionReadSelection); err != nil {
 		allowance, _ := ctx.Value(projectedSourceAllowanceKey{}).(*projectedSourceAllowance)
-		if allowance != nil && allowance.afterFreshness && allowance.tool == "get_callers" &&
+		if allowance != nil && allowance.afterFreshness && (allowance.tool == "get_callers" || allowance.tool == "get_call_chain") &&
 			(guard == projectionOwnerAbsentBefore || guard == projectionOwnerAbsentAfter) && retryAfterCheckedProjectionChange(ctx) {
+			return ctx, errProjectedSourceMoved
+		}
+		// A file retained earlier in this loop can be superseded while later
+		// files are projected. Nothing has been served yet, so restart the
+		// whole attempt exactly as for the file being projected above.
+		if auditedSourceProjectionMismatch(ctx, err) {
 			return ctx, errProjectedSourceMoved
 		}
 		return ctx, err
@@ -229,8 +250,11 @@ func selectedProjectionReadPath(ctx context.Context, root, prefix, abs string) (
 	if !ok {
 		return "", "", "", errors.New("file is outside the selected checkout")
 	}
-	key := pathkey.MutationKey(abs)
-	if !pathguard.WithinRoot(key, pathkey.IdentityKey(pathguard.ResolveRoot(root))) {
+	key, realRoot := pathkey.MutationKeyAndRoot(abs, root)
+	if realRoot == "" {
+		realRoot = pathguard.ResolveRoot(root)
+	}
+	if !pathguard.WithinRoot(key, pathkey.IdentityKey(realRoot)) {
 		return "", "", "", errors.New("file parent is outside the selected checkout")
 	}
 	return root, rel, key, nil
@@ -401,6 +425,15 @@ func (s *Server) projectCurrentTrackedFileVersion(buildCtx, requestCtx context.C
 	if !requestViewFromContext(requestCtx).routed() {
 		matches, err := idx.IndexedContentMatchesContext(buildCtx, rel, raw)
 		if err != nil {
+			if registry != nil && expected == nil && errors.Is(err, context.DeadlineExceeded) && requestCtx.Err() == nil {
+				allowance, _ := requestCtx.Value(projectedSourceAllowanceKey{}).(*projectedSourceAllowance)
+				if allowance != nil && allowance.tool == "get_file_summary" {
+					*summary = canonicalSummarySource{
+						indexer: idx, root: root, abs: abs, readPath: readPath, key: key,
+						graphPath: graphPath, stamp: after, bytes: raw, metadataTimeoutRegistry: registry,
+					}
+				}
+			}
 			return nil, err
 		}
 		if matches {
@@ -481,6 +514,18 @@ func (s *Server) projectCurrentTrackedFileVersion(buildCtx, requestCtx context.C
 			return nil, err
 		}
 		if held {
+			// The selected view is the index of a routed read. Keep its proof
+			// as the canonical match above does, so a busy store can still
+			// answer with the file's own definitions.
+			if registry != nil && pendingFileProjections.ownerAbsentSince(registry, key) && buildCtx.Err() == nil {
+				*summary = canonicalSummarySource{
+					indexer: idx, root: root, abs: abs, readPath: readPath, key: key,
+					graphPath: graphPath, stamp: after, bytes: raw, registry: registry,
+				}
+				if entry.parseChecked && entry.parseErrors == 0 {
+					summary.nodes = entry.layer.FileNodes(graphPath)
+				}
+			}
 			return nil, nil
 		}
 	}
@@ -507,7 +552,9 @@ func withRequestProjectionFacts(ctx context.Context) context.Context {
 	if _, ok := ctx.Value(requestProjectionFactsKey{}).(*requestProjectionFacts); ok {
 		return ctx
 	}
-	return context.WithValue(ctx, requestProjectionFactsKey{}, &requestProjectionFacts{entries: make(map[string]*projectionEntry)})
+	facts := &requestProjectionFacts{entries: make(map[string]*projectionEntry)}
+	notePendingSearchBindingFacts(ctx, facts)
+	return context.WithValue(ctx, requestProjectionFactsKey{}, facts)
 }
 
 // A queued storm defers disk projection for this request. Keep its observed
@@ -622,7 +669,7 @@ func requestProjectionStageRefusal(ctx context.Context, stage projectionReadStag
 
 func withProjectedReadToolFacts(ctx context.Context, name string) context.Context {
 	switch name {
-	case "get_symbol", "get_symbol_source", "get_file_summary", "get_editing_context", "get_cfg", "search_symbols", "read_file", "get_callers", "get_call_chain":
+	case "get_symbol", "get_symbol_source", "batch_symbols", "get_file_summary", "get_editing_context", "get_cfg", "search_symbols", "read_file", "get_callers", "get_call_chain":
 		return withRequestProjectionFacts(ctx)
 	default:
 		return ctx
@@ -729,6 +776,9 @@ func projectedFileVisibility(ctx context.Context, base graph.Reader, entry *proj
 	}
 	layer := graph.NewOverlayLayer()
 	layer.MarkFile(entry.graphPath, false)
+	if meta, ok := entry.layer.FileMeta(entry.repoPrefix, entry.graphPath); ok {
+		layer.SetFileMeta(entry.repoPrefix, entry.graphPath, meta)
+	}
 	for _, node := range entry.layer.FileNodes(entry.graphPath) {
 		layer.AddNode(entry.graphPath, node)
 	}

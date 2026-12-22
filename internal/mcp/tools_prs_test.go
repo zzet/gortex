@@ -1,3 +1,5 @@
+//go:build !gortex_mcp_sharded || gortex_mcp_shard2
+
 package mcp
 
 import (
@@ -11,10 +13,12 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.uber.org/zap"
 
+	"github.com/zzet/gortex/internal/analysis"
 	"github.com/zzet/gortex/internal/forge"
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/llm/svc"
 	"github.com/zzet/gortex/internal/query"
+	"github.com/zzet/gortex/internal/testutil/ghcli"
 )
 
 // prToolsTestServer builds a server over a synthetic graph: a security-
@@ -37,35 +41,6 @@ func prToolsTestServer(t *testing.T) (*Server, string) {
 	}
 	srv := NewServer(query.NewEngine(g), g, nil, nil, zap.NewNop(), nil)
 	return srv, file
-}
-
-// withSeams swaps the forge func-var seam for the duration of the test so
-// no network call is made; the originals are restored on cleanup.
-func withSeams(t *testing.T, list func(context.Context, string, forge.ListOpts) ([]forge.PR, error), files func(context.Context, string, int) ([]string, error)) {
-	t.Helper()
-	origList, origFiles := forgeList, forgeFiles
-	if list != nil {
-		forgeList = list
-	}
-	if files != nil {
-		forgeFiles = files
-	}
-	t.Cleanup(func() { forgeList, forgeFiles = origList, origFiles })
-}
-
-func callPRTool(t *testing.T, srv *Server, name string, h func(context.Context, mcplib.CallToolRequest) (*mcplib.CallToolResult, error), args map[string]any) *mcplib.CallToolResult {
-	t.Helper()
-	req := mcplib.CallToolRequest{}
-	req.Params.Name = name
-	req.Params.Arguments = args
-	res, err := h(t.Context(), req)
-	require.NoError(t, err)
-	return res
-}
-
-func unmarshalPRResult(t *testing.T, res *mcplib.CallToolResult, v any) {
-	t.Helper()
-	require.NoError(t, json.Unmarshal([]byte(res.Content[0].(mcplib.TextContent).Text), v))
 }
 
 // --- get_pr_impact: supplied files, no forge call --------------------------
@@ -125,6 +100,86 @@ func TestGetPRImpact_SuppliedFilesNoForge(t *testing.T) {
 	for i := 1; i < len(out.ReviewPriorities); i++ {
 		require.GreaterOrEqual(t, out.ReviewPriorities[i-1].Score, out.ReviewPriorities[i].Score)
 	}
+}
+
+func TestGetPRImpact_BindingsStayInInventoryNotBlast(t *testing.T) {
+	g := graph.New()
+	g.AddBatch([]*graph.Node{
+		{ID: "owner", Kind: graph.KindFunction, Name: "Work", FilePath: "work.go"},
+		{ID: "arg", Kind: graph.KindParam, Name: "size", FilePath: "detail.go"},
+		{ID: "local", Kind: graph.KindLocal, Name: "count", FilePath: "detail.go"},
+		{ID: "read", Kind: graph.KindFunction, Name: "Read", FilePath: "use.go"},
+		{ID: "test", Kind: graph.KindFunction, Name: "TestWork", FilePath: "work_test.go"},
+		{ID: "noise", Kind: graph.KindFunction, Name: "TestDetail", FilePath: "other_test.go"},
+	}, []*graph.Edge{
+		{From: "read", To: "owner", Kind: graph.EdgeCalls},
+		{From: "test", To: "owner", Kind: graph.EdgeTests},
+		{From: "local", To: "owner", Kind: graph.EdgeReferences},
+		{From: "arg", To: "owner", Kind: graph.EdgeCalls},
+		{From: "noise", To: "arg", Kind: graph.EdgeTests},
+		{From: "noise", To: "local", Kind: graph.EdgeCalls},
+	})
+	srv := reviewFamilyServer(t, g)
+	installCommunitiesForTest(srv, &analysis.CommunityResult{
+		NodeToComm: map[string]string{"owner": "main", "arg": "params", "local": "vars"},
+	})
+	get := func(files string) map[string]any {
+		res := callPRTool(t, srv, "get_pr_impact", srv.handleGetPRImpact, map[string]any{
+			"number": float64(8), "files": files, "receipt": true,
+		})
+		require.False(t, res.IsError, toolResultText(res))
+		return unmarshalResult(t, res)
+	}
+	owner := get(`["work.go"]`)
+	mixed := get(`["detail.go","work.go","detail.go"]`)
+	require.Len(t, mixed["changed_symbols"], 3)
+	require.Equal(t, []any{"detail.go", "work.go"}, mixed["changed_files"])
+	require.Equal(t, []any{"main"}, mixed["communities"])
+	for _, key := range []string{"score", "review_priorities", "blast", "receipt"} {
+		require.Equal(t, owner[key], mixed[key], key)
+	}
+	blast := mixed["blast"].(map[string]any)
+	require.Equal(t, []any{map[string]any{"file": "use.go", "callers": []any{"read"}}}, blast["callers_by_file"])
+	require.Equal(t, []any{map[string]any{"file": "work_test.go", "function": "TestWork"}}, blast["covering_tests"])
+	receipt := mixed["receipt"].(map[string]any)
+	require.Equal(t, float64(2), receipt["affected_count"])
+	require.Equal(t, float64(1), receipt["community_span"])
+	require.Equal(t, "merge-ready", receipt["next_safe_action"])
+
+	onlyBindings := get(`["detail.go"]`)
+	require.Len(t, onlyBindings["changed_symbols"], 2)
+	require.Empty(t, onlyBindings["communities"])
+	require.Empty(t, onlyBindings["blast"])
+	require.Equal(t, true, onlyBindings["incomplete"])
+	require.Equal(t, "review-impact", onlyBindings["receipt"].(map[string]any)["next_safe_action"])
+}
+
+func TestPRRisk_BindingNamesAndPathsSurviveIDAndFileJoins(t *testing.T) {
+	g := graph.New()
+	g.AddBatch([]*graph.Node{
+		{ID: "n", Kind: graph.KindLocal, Name: "token", FilePath: "work.go"},
+		{ID: "p", Kind: graph.KindParam, Name: "count", FilePath: "auth/size.go"},
+		{ID: "use", Kind: graph.KindMethod, Name: "Read", FilePath: "use.go"},
+	}, []*graph.Edge{
+		{From: "use", To: "n", Kind: graph.EdgeCalls},
+		{From: "use", To: "p", Kind: graph.EdgeReferences},
+	})
+	srv := reviewFamilyServer(t, g)
+	byID := unmarshalResult(t, callPRRisk(t, srv, map[string]any{"ids": "n,p"}))
+	require.Equal(t, float64(2), byID["changed_symbols"])
+	require.ElementsMatch(t, []any{"token", "auth"}, byID["security_hits"])
+	require.Equal(t, "HIGH", byID["risk"])
+	require.Equal(t, float64(0), byID["total_affected"])
+	require.Equal(t, float64(0), byID["uncovered_symbols"])
+
+	byFile := unmarshalResult(t, callPRTool(t, srv, "get_pr_impact", srv.handleGetPRImpact, map[string]any{
+		"number": float64(7), "files": `["work.go","auth/size.go"]`, "receipt": true,
+	}))
+	require.Equal(t, byID["review_priorities"], byFile["review_priorities"])
+	rec := byFile["receipt"].(map[string]any)
+	require.Equal(t, true, rec["security_flagged"])
+	require.Equal(t, "review-security", rec["next_safe_action"])
+	require.Equal(t, float64(0), rec["affected_count"])
 }
 
 func TestGetPRImpact_ReceiptEmitted(t *testing.T) {
@@ -370,12 +425,56 @@ func TestTriagePRs_SecondRunHitsCacheNoRefetch(t *testing.T) {
 	require.Equal(t, 2, out2.Ranked[0].Number, "the higher-risk PR ranks first on the cached run")
 }
 
+// Simulate a keyring lookup at both preflight and fetch without contacting
+// GitHub. A request shares its lookup across all PRs, never across requests.
+func TestPRTools_GHAuthPerRequest(t *testing.T) {
+	srv, id, _ := reviewerTestServer(t)
+	calls := ghcli.Install(t)
+	byNumber := map[string]any{"number": float64(1)}
+	supplied := map[string]any{"prs": `[{"number":1}]`, "files": `{"1":[]}`}
+	for _, tc := range []struct {
+		name            string
+		handle          func(context.Context, mcplib.CallToolRequest) (*mcplib.CallToolResult, error)
+		online, offline map[string]any
+	}{
+		{"list_prs", srv.handleListPRs, nil, map[string]any{"prs": "[]"}},
+		{"get_pr_impact", srv.handleGetPRImpact, byNumber, map[string]any{"number": float64(1), "files": "[]"}},
+		{"triage_prs", srv.handleTriagePRs, nil, supplied},
+		{"conflicts_prs", srv.handleConflictsPRs, map[string]any{"prs": `[{"number":3},{"number":4}]`}, supplied},
+		{"suggest_reviewers", srv.handleSuggestReviewers, byNumber, map[string]any{"ids": id}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			before := calls()
+			withSeams(t, func(ctx context.Context, _ string, _ forge.ListOpts) ([]forge.PR, error) {
+				require.True(t, forge.Available(ctx))
+				return []forge.PR{{Number: 1}, {Number: 2}}, nil
+			}, func(ctx context.Context, _ string, _ int) ([]string, error) {
+				require.True(t, forge.Available(ctx))
+				return []string{"pkg/auth/login.go"}, nil
+			})
+			run := func(args map[string]any) {
+				t.Helper()
+				res := callPRTool(t, srv, tc.name, tc.handle, args)
+				require.False(t, res.IsError)
+				var payload struct{ Error string }
+				unmarshalPRResult(t, res, &payload)
+				require.Empty(t, payload.Error)
+			}
+			run(tc.offline)
+			require.Equal(t, before, calls(), "offline input must not invoke gh")
+			run(tc.online)
+			require.Equal(t, before+"github.com\n", calls(), "expected a single gh lookup")
+		})
+	}
+}
+
 // --- forge-unavailable: no token, no supplied data -------------------------
 
 func TestPRTools_ForgeUnavailable(t *testing.T) {
 	// Strip any token from the environment so forge.Available == false.
 	t.Setenv("GH_TOKEN", "")
 	t.Setenv("GITHUB_TOKEN", "")
+	t.Setenv("GORTEX_USE_GH_AUTH", "")
 	t.Setenv("GH_ENTERPRISE_TOKEN", "")
 
 	srv, _ := prToolsTestServer(t)
@@ -405,6 +504,7 @@ func TestPRTools_ForgeUnavailable(t *testing.T) {
 			unmarshalPRResult(t, res, &out)
 			require.Equal(t, "forge unavailable", out.Error)
 			require.Contains(t, out.Hint, "GH_TOKEN")
+			require.Contains(t, out.Hint, "GORTEX_USE_GH_AUTH=1")
 		})
 	}
 	require.False(t, seamHit, "an unavailable forge must short-circuit before the seam")

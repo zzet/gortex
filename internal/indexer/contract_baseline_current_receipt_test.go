@@ -1,3 +1,5 @@
+//go:build !gortex_indexer_sharded || gortex_indexer_shard2
+
 package indexer
 
 import (
@@ -21,83 +23,6 @@ import (
 	"github.com/zzet/gortex/internal/search"
 	"go.uber.org/zap"
 )
-
-type currentReceiptParseSpy struct {
-	parser.Extractor
-	reads  atomic.Int64
-	forbid atomic.Bool
-	// fail, when set, answers a path with its error instead of parsing it.
-	fail atomic.Pointer[func(path string) error]
-}
-
-func (s *currentReceiptParseSpy) Extract(path string, src []byte) (*parser.ExtractionResult, error) {
-	return s.ExtractWithOptions(path, src, parser.ExtractionOptions{})
-}
-
-func (s *currentReceiptParseSpy) ExtractWithOptions(path string, src []byte, opts parser.ExtractionOptions) (*parser.ExtractionResult, error) {
-	s.reads.Add(1)
-	if fail := s.fail.Load(); fail != nil {
-		if err := (*fail)(path); err != nil {
-			return nil, err
-		}
-	}
-	if s.forbid.Load() {
-		return nil, errors.New("current accepted receipt must not be extracted again")
-	}
-	return parser.Extract(s.Extractor, path, src, opts)
-}
-
-func currentReceiptBaselineFixture(t *testing.T, helpers []string) (ContractFollowupCaptureOptions, *currentReceiptParseSpy, *Indexer, *graph.ContractBoundaryReceipt) {
-	t.Helper()
-	return currentReceiptBaselineFixtureWith(t, helpers, nil)
-}
-
-// currentReceiptBaselineFixtureWith also indexes extra files (relative path to
-// source) next to routes.go.
-func currentReceiptBaselineFixtureWith(t *testing.T, helpers []string, extra map[string]string) (ContractFollowupCaptureOptions, *currentReceiptParseSpy, *Indexer, *graph.ContractBoundaryReceipt) {
-	t.Helper()
-	ctx := t.Context()
-	idx, store := newSQLiteIndexer(t)
-	t.Cleanup(idx.Close)
-	idx.SetRepoPrefix("fixture")
-	opts := parser.NewExtractionOptions(helpers)
-	idx.extractionOptions.Store(&opts)
-	ext, ok := idx.registry.GetByLanguage("go")
-	require.True(t, ok)
-	spy := &currentReceiptParseSpy{Extractor: ext}
-	idx.registry.Register(spy)
-	root := t.TempDir()
-	idx.initializeExtractionOptions(root)
-	idx.extractionOptions.Store(&opts)
-	writeFile(t, filepath.Join(root, "routes.go"), "package fixture\nconst route = \"/reused-current\"\nfunc register(router *Router) { router.GET(route, serve) }\nfunc serve() {}\n")
-	for rel, content := range extra {
-		writeFile(t, filepath.Join(root, rel), content)
-	}
-	backend, err := newPrimaryContractCoreStorageBackend(ctx, store, "fixture")
-	require.NoError(t, err)
-	idx.contractCoreInputs, err = newContractCoreInputJournal(ctx, backend)
-	require.NoError(t, err)
-	result, err := idx.IndexCtx(ctx, root)
-	require.NoError(t, err)
-	require.Empty(t, result.FailedFiles)
-	original, known, err := store.ContractBoundaryReceiptContext(ctx, "fixture", "", "fixture/routes.go")
-	require.NoError(t, err)
-	require.True(t, known)
-	require.True(t, original.Accepted)
-	require.True(t, original.Scope.Unknown, "fresh current payload can carry historical unknown discovery scope")
-	mi := NewMultiIndexer(store, idx.registry, search.NewNull(), nil, zap.NewNop())
-	mi.repos["fixture"] = &RepoMetadata{RepoPrefix: "fixture", RootPath: root}
-	mi.indexers["fixture"] = idx
-	leases := graphview.NewLeaseManager()
-	registration, err := leases.RegisterRawRepositoryOwnerPrepared(graphview.RawRepositoryOwner{RepoPrefix: "fixture", RootIdentity: root, Incarnation: t.Name()}, nil)
-	require.NoError(t, err)
-	_, err = leases.CaptureInitialRawRepositorySource(ctx, registration, "accepted-current-source")
-	require.NoError(t, err)
-	mi.SetOutputGenerationAuthority(NewOutputGenerationAuthority(leases))
-	options := ContractFollowupCaptureOptions{Context: ctx, Store: store, Materializer: &graphview.Materializer{Store: store, Catalog: store.Catalog(), Leases: leases}, MultiIndexer: mi, Registry: idx.registry, Config: idx.config, Logger: zap.NewNop(), Yield: func(ctx context.Context) error { return ctx.Err() }}
-	spy.reads.Store(0)
-	return options, spy, idx, original
-}
 
 func TestContractBaselineReusesCurrentAcceptedReceiptThroughAttachment(t *testing.T) {
 	for _, helpers := range [][]string{nil, {" corpEnv ", "corpEnv", "otherEnv"}} {
@@ -284,24 +209,28 @@ func TestContractBaselineRepairBacksOffAfterFailure(t *testing.T) {
 		attempts++
 		return errors.New("injected persistent baseline failure")
 	}
-	r := &ContractStuckRepair{options: ContractStuckRepairOptions{Store: options.Store, MultiIndexer: options.MultiIndexer, Baseline: options, Logger: zap.NewNop()}, period: time.Hour}
+	r := &ContractStuckRepair{options: ContractStuckRepairOptions{Store: options.Store, MultiIndexer: options.MultiIndexer, Baseline: options, Logger: zap.NewNop()}, ctx: t.Context(), period: time.Hour}
 	current, found, err := options.Store.ContractInputStateContext(t.Context(), "fixture", "")
 	require.NoError(t, err)
 	require.True(t, found)
 	state := &contractRepoRepair{repo: "fixture", rebuildBaseline: true, pendingKey: current.InputVersion + "\x00" + current.InputFingerprint}
+	// One production pass: the held part under the repair's lane, then the
+	// header reconstruction after that lane is released.
+	admitted := func() {
+		t.Helper()
+		release, ok := options.MultiIndexer.TryRepositoryMutationLanesFor(OutputEntryContractRepair, []string{"fixture"})
+		require.True(t, ok)
+		r.runAdmittedPass(state, release)
+	}
 	pass := func() {
 		t.Helper()
 		current, _, err := options.Store.ContractInputStateContext(t.Context(), "fixture", "")
 		require.NoError(t, err)
-		require.NoError(t, options.MultiIndexer.withRepositoryMutationLanes(t.Context(), []string{"fixture"}, func() error {
-			ctx := withHeldRepositoryLanes(t.Context(), []string{"fixture"})
-			if state.pendingKey != current.InputVersion+"\x00"+current.InputFingerprint {
-				r.repairHeld(ctx, state) // Observe the failed reconcile's new key.
-			}
-			state.pendingSince = time.Now().Add(-2 * r.period)
-			r.repairHeld(ctx, state)
-			return nil
-		}))
+		if state.pendingKey != current.InputVersion+"\x00"+current.InputFingerprint {
+			admitted() // Observe the failed reconcile's new key.
+		}
+		state.pendingSince = time.Now().Add(-2 * r.period)
+		admitted()
 	}
 	pass()
 	require.Equal(t, 1, attempts)
@@ -885,4 +814,196 @@ func TestContractBaselineFileErrorPrefixOnce(t *testing.T) {
 	err = contractBaselineFileFailure(t.Context(), file.Path, err)
 	require.Equal(t, 1, strings.Count(err.Error(), "contract baseline:"), err.Error())
 	require.Equal(t, 1, strings.Count(err.Error(), file.Path), err.Error())
+}
+
+// Warm-upgrade regression: before restricting non-Go by-name handler matches to
+// callables, an accepted v2 receipt could retain a spanned non-callable node
+// (such as a JS class referenced inside an Express handler trail) in
+// HandlerInputs. The upgraded runtime must refuse to reuse that receipt and
+// reconstruct a clean current-version baseline without the rejected entry.
+func TestContractBaselineWarmUpgradeRejectsPreCallableFilterReceipt(t *testing.T) {
+	ctx := t.Context()
+	const (
+		relPath       = "routes.js"
+		graphPath     = "fixture/routes.js"
+		handlerNodeID = "fixture/routes.js::express-handler@5"
+		classNodeID   = "fixture/routes.js::Payload"
+	)
+	const source = `import { Router } from "express";
+class Payload {}
+export function makeRouter() {
+  const router = Router();
+  router.get("/demo", async (_req, res) => {
+    res.json(new Payload());
+  });
+  return router;
+}
+`
+	idx, store := newSQLiteIndexer(t)
+	t.Cleanup(idx.Close)
+	idx.SetRepoPrefix("fixture")
+	jsExt, ok := idx.registry.GetByLanguage("javascript")
+	require.True(t, ok)
+	spy := &currentReceiptParseSpy{Extractor: jsExt}
+	idx.registry.Register(spy)
+
+	// Confirm the fixture emits a spanned non-callable Payload node that the
+	// pre-change by-name non-Go filter would have accepted into HandlerInputs.
+	parsed, err := jsExt.Extract(relPath, []byte(source))
+	require.NoError(t, err)
+	if parsed.Tree != nil {
+		defer parsed.Tree.Release()
+	}
+	var payloadNode *graph.Node
+	for _, node := range parsed.Nodes {
+		if node != nil && node.Name == "Payload" && node.Kind != graph.KindFunction && node.Kind != graph.KindMethod && node.StartLine > 0 && node.EndLine >= node.StartLine {
+			payloadNode = node
+			break
+		}
+	}
+	require.NotNil(t, payloadNode, "fixture must emit a spanned non-callable Payload node")
+	lines := strings.Split(source, "\n")
+	payloadDigest, err := contractBoundaryHandlerInputs("javascript", nil, payloadNode, lines)
+	require.NoError(t, err)
+
+	root := t.TempDir()
+	idx.initializeExtractionOptions(root)
+	writeFile(t, filepath.Join(root, relPath), source)
+	backend, err := newPrimaryContractCoreStorageBackend(ctx, store, "fixture")
+	require.NoError(t, err)
+	idx.contractCoreInputs, err = newContractCoreInputJournal(ctx, backend)
+	require.NoError(t, err)
+	result, err := idx.IndexCtx(ctx, root)
+	require.NoError(t, err)
+	require.Empty(t, result.FailedFiles)
+
+	mi := NewMultiIndexer(store, idx.registry, search.NewNull(), nil, zap.NewNop())
+	mi.repos["fixture"] = &RepoMetadata{RepoPrefix: "fixture", RootPath: root}
+	mi.indexers["fixture"] = idx
+	leases := graphview.NewLeaseManager()
+	registration, err := leases.RegisterRawRepositoryOwnerPrepared(graphview.RawRepositoryOwner{RepoPrefix: "fixture", RootIdentity: root, Incarnation: t.Name()}, nil)
+	require.NoError(t, err)
+	_, err = leases.CaptureInitialRawRepositorySource(ctx, registration, "accepted-warm-upgrade-source")
+	require.NoError(t, err)
+	mi.SetOutputGenerationAuthority(NewOutputGenerationAuthority(leases))
+
+	var admission sync.Mutex
+	var jobs sync.WaitGroup
+	options := ContractFollowupCaptureOptions{
+		Context:             ctx,
+		Store:               store,
+		Materializer:        &graphview.Materializer{Store: store, Catalog: store.Catalog(), Leases: leases},
+		MultiIndexer:        mi,
+		Registry:            idx.registry,
+		Config:              idx.config,
+		Logger:              zap.NewNop(),
+		BaselineAdmissionMu: &admission,
+		BaselineJobs:        &jobs,
+		Yield:               func(ctx context.Context) error { return ctx.Err() },
+	}
+	require.NoError(t, reconcilePrimaryContractBaseline(ctx, options, "fixture"))
+
+	original, known, err := store.ContractBoundaryReceiptContext(ctx, "fixture", "", graphPath)
+	require.NoError(t, err)
+	require.True(t, known && original != nil && original.Accepted)
+	var currentReceipt contractBoundaryReceipt
+	require.NoError(t, json.Unmarshal(original.Payload, &currentReceipt))
+	require.NotEmpty(t, currentReceipt.HandlerInputs[handlerNodeID])
+	require.NotContains(t, currentReceipt.HandlerInputs, classNodeID)
+	require.Contains(t, currentReceipt.LookupKeys, contractBoundaryLookupKey("fixture", "symbol_name", "Payload"),
+		"route handler trail must reference Payload so pre-change v2 would have matched it by name")
+
+	baseline, err := store.ContractBoundaryReceiptBaselineContext(ctx, "fixture", "")
+	require.NoError(t, err)
+	require.NotNil(t, baseline)
+
+	// Rewind the durable store to the exact accepted v2 state written before
+	// the callable filter change, retaining the non-callable Payload entry in
+	// HandlerInputs with unchanged source bytes and matching policy.
+	legacyReceipt := currentReceipt
+	legacyReceipt.Version = "contract-boundary-v2"
+	legacyReceipt.HandlerInputs = make(map[string]string, len(currentReceipt.HandlerInputs)+1)
+	for k, v := range currentReceipt.HandlerInputs {
+		legacyReceipt.HandlerInputs[k] = v
+	}
+	legacyReceipt.HandlerInputs[classNodeID] = payloadDigest
+	legacyPayload, err := json.Marshal(legacyReceipt)
+	require.NoError(t, err)
+	legacyRow := *original
+	legacyRow.Version = "contract-boundary-v2"
+	legacyRow.Payload = legacyPayload
+	legacyRow.Fingerprint = contractInputHash(legacyPayload)
+	legacyRow.Accepted = false
+	require.NoError(t, store.SetContractBoundaryReceiptsContext(ctx, []graph.ContractBoundaryReceipt{legacyRow}))
+	require.NoError(t, store.AcceptContractBoundaryReceiptsContext(ctx, []graph.ContractBoundaryReceipt{legacyRow}))
+	require.NoError(t, store.SetContractBoundaryReceiptBaselineContext(ctx, graph.ContractBoundaryReceiptBaseline{
+		RepoPrefix:  "fixture",
+		Version:     "contract-boundary-v2",
+		Fingerprint: baseline.Fingerprint,
+	}))
+
+	diff := diffContractBoundaryReceipts(&legacyReceipt, &currentReceipt)
+	require.True(t, diff.Scope.Unknown, "v2 receipt must not diff cleanly against current receipt version")
+	require.Contains(t, diff.Scope.Causes, "legacy_inputs_unknown")
+
+	snapshot, err := captureAcceptedContractFiles(ctx, options, nil, []string{"fixture"})
+	require.NoError(t, err)
+	defer snapshot.Release()
+	require.Len(t, snapshot.Files, 1)
+	file := snapshot.Files[0]
+	accepted, err := snapshot.ReadAccepted(ctx, file)
+	require.NoError(t, err)
+	storedLegacy, known, err := store.ContractBoundaryReceiptContext(ctx, "fixture", "", graphPath)
+	require.NoError(t, err)
+	require.True(t, known && storedLegacy != nil && storedLegacy.Accepted)
+
+	// Direct reuse attempt must reject the pre-change accepted receipt.
+	_, reused := reuseContractBaselineCurrentReceipt(idx, file, accepted, storedLegacy)
+	require.False(t, reused, "warm upgrade must refuse to reuse a pre-change v2 receipt")
+
+	// Baseline reconciliation must admit and rebuild the v2 baseline, re-parsing
+	// routes.js from accepted source and dropping the non-callable handler input.
+	spy.reads.Store(0)
+	reconcile := NewContractBaselineReconciler(options)
+	admitted, err := reconcile(ctx, nil, "fixture", "")
+	require.NoError(t, err)
+	require.True(t, admitted, "warm upgrade must admit baseline reconstruction for an older receipt version")
+	jobs.Wait()
+	require.EqualValues(t, 1, spy.reads.Load(), "warm upgrade must re-extract routes.js instead of reusing the v2 receipt")
+
+	repaired, known, err := store.ContractBoundaryReceiptContext(ctx, "fixture", "", graphPath)
+	require.NoError(t, err)
+	require.True(t, known && repaired != nil && repaired.Accepted)
+	require.Equal(t, contractBoundaryReceiptVersion, repaired.Version)
+	require.Equal(t, original.SourceFingerprint, repaired.SourceFingerprint)
+	var rebuilt contractBoundaryReceipt
+	require.NoError(t, json.Unmarshal(repaired.Payload, &rebuilt))
+	require.Equal(t, contractBoundaryReceiptVersion, rebuilt.Version)
+	require.NotEmpty(t, rebuilt.HandlerInputs[handlerNodeID])
+	require.NotContains(t, rebuilt.HandlerInputs, classNodeID, "rebuilt receipt must drop non-callable handler inputs rejected by the new filter")
+
+	upgradedBaseline, err := store.ContractBoundaryReceiptBaselineContext(ctx, "fixture", "")
+	require.NoError(t, err)
+	require.NotNil(t, upgradedBaseline)
+	require.Equal(t, contractBoundaryReceiptVersion, upgradedBaseline.Version)
+
+	// Once upgraded, the rebuilt current-version receipt is reusable without reparsing.
+	spy.reads.Store(0)
+	spy.forbid.Store(true)
+	got, reused := reuseContractBaselineCurrentReceipt(idx, file, accepted, repaired)
+	require.True(t, reused)
+	require.Equal(t, rebuilt, got)
+	admitted, err = reconcile(ctx, nil, "fixture", "")
+	require.NoError(t, err)
+	require.False(t, admitted)
+	inputs, err := options.Materializer.CaptureContractInputs(ctx, nil, "fixture", "")
+	require.NoError(t, err)
+	require.True(t, inputs.State.Accepted)
+	captured, targets, err := NewContractFollowupCapture(options)(ctx, nil, inputs, "fixture", "")
+	require.NoError(t, err)
+	defer captured.Release()
+	require.Len(t, targets, 1)
+	require.Len(t, captured.Files, 1)
+	require.Equal(t, repaired.SourceFingerprint, captured.Files[0].SourceFingerprint)
+	require.Zero(t, spy.reads.Load())
 }

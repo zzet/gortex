@@ -1,6 +1,7 @@
 package reach
 
 import (
+	"context"
 	"path/filepath"
 	"testing"
 	"time"
@@ -20,6 +21,8 @@ func openTopologyScopeStore(t *testing.T) *store_sqlite.Store {
 		t.Fatalf("open store: %v", err)
 	}
 	t.Cleanup(func() { _ = store.Close() })
+	// Drain background frontier reads before the store closes.
+	t.Cleanup(func() { AwaitFrontierReads(context.Background()) })
 	return store
 }
 

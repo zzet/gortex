@@ -195,6 +195,19 @@ func TestSQLiteFindNodesByResolverNameScopesReturnsQueryAndScanErrors(t *testing
 		if _, err := store.FindNodesByResolverNameScopes([]graph.ResolverNameScope{{AllRepos: true, Names: []string{"Shared"}}}); err == nil {
 			t.Fatal("closed database lookup returned an authoritative result")
 		}
+		// A scope that leaves kinds out takes the name-index read; its
+		// failure must not come back as misses either, alone or beside a
+		// full scope.
+		exclude := graph.ResolverNameScope{RepoPrefix: "mono", Languages: []string{"go"}, Names: []string{"Shared"},
+			ExcludeKinds: []graph.NodeKind{graph.KindParam, graph.KindLocal}}
+		for _, scopes := range [][]graph.ResolverNameScope{
+			{exclude},
+			{{RepoPrefix: "mono", Languages: []string{"go"}, Names: []string{"Other"}}, exclude},
+		} {
+			if got, err := store.FindNodesByResolverNameScopes(scopes); err == nil {
+				t.Fatalf("closed database lookup with a kind-excluding scope returned an authoritative result: %v", got)
+			}
+		}
 	})
 
 	t.Run("invalid metadata", func(t *testing.T) {
@@ -209,6 +222,10 @@ func TestSQLiteFindNodesByResolverNameScopesReturnsQueryAndScanErrors(t *testing
 		}
 		if _, err := store.FindNodesByResolverNameScopes([]graph.ResolverNameScope{{RepoPrefix: "mono", Languages: []string{"go"}, Names: []string{"Shared"}}}); err == nil {
 			t.Fatal("metadata scan failure returned an authoritative result")
+		}
+		if _, err := store.FindNodesByResolverNameScopes([]graph.ResolverNameScope{{RepoPrefix: "mono", Languages: []string{"go"}, Names: []string{"Shared"},
+			ExcludeKinds: []graph.NodeKind{graph.KindParam}}}); err == nil {
+			t.Fatal("metadata scan failure in a kind-excluding scope returned an authoritative result")
 		}
 	})
 }

@@ -1,3 +1,5 @@
+//go:build !gortex_indexer_sharded || gortex_indexer_shard1
+
 package indexer
 
 import (
@@ -95,9 +97,7 @@ func TestPrewarmKeepsALikelyFilesRowsBelowBesideItsPriorView(t *testing.T) {
 		t.Fatal("the pre-warm did not run")
 	}
 	path := c.repoPrefix + "/a/a.go"
-	editDeltaBelowRows.Lock()
-	rows, kept := editDeltaBelowRows.byKey[key][path]
-	editDeltaBelowRows.Unlock()
+	rows, kept := cachedEditDeltaBelowRows(key, path)
 	if !kept {
 		t.Fatal("the pre-warm left the likely file's rows below unkept")
 	}

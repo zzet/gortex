@@ -8,47 +8,43 @@ import (
 func TestNodeWithScratchRewindsNestedScopes(t *testing.T) {
 	a := newNodeArena()
 	root := a.alloc()
-	root.valid = true
 	root.arena = a
 	persistent := a.alloc()
-	persistent.valid = true
 	persistent.arena = a
 	entry := a.mark()
 
 	var outer, inner, reused *Node
 	root.WithScratch(func() {
 		outer = a.alloc()
-		outer.valid = true
 		outer.arena = a
 		nestedEntry := a.mark()
 
 		root.WithScratch(func() {
 			inner = a.alloc()
-			inner.valid = true
 			inner.arena = a
 		})
 
 		if got := a.mark(); got != nestedEntry {
 			t.Fatalf("nested scope cursor = %+v, want %+v", got, nestedEntry)
 		}
-		if inner.valid || inner.arena != nil {
+		if inner.arena != nil {
 			t.Fatal("nested scope left its Node wrapper live")
 		}
 		reused = a.alloc()
 		if reused != inner {
 			t.Fatal("nested scope did not make its released slot reusable")
 		}
-		reused.valid = true
+
 		reused.arena = a
 	})
 
 	if got := a.mark(); got != entry {
 		t.Fatalf("outer scope cursor = %+v, want %+v", got, entry)
 	}
-	if !persistent.valid || persistent.arena != a {
+	if persistent.arena != a {
 		t.Fatal("scope invalidated a Node allocated before entry")
 	}
-	if outer.valid || outer.arena != nil || reused.valid || reused.arena != nil {
+	if outer.arena != nil || reused.arena != nil {
 		t.Fatal("outer scope left a scratch Node wrapper live")
 	}
 }
@@ -56,7 +52,6 @@ func TestNodeWithScratchRewindsNestedScopes(t *testing.T) {
 func TestNodeWithScratchRewindsAfterPanic(t *testing.T) {
 	a := newNodeArena()
 	root := a.alloc()
-	root.valid = true
 	root.arena = a
 	entry := a.mark()
 
@@ -66,7 +61,6 @@ func TestNodeWithScratchRewindsAfterPanic(t *testing.T) {
 		defer func() { recovered = recover() }()
 		root.WithScratch(func() {
 			scratch = a.alloc()
-			scratch.valid = true
 			scratch.arena = a
 			panic("sentinel")
 		})
@@ -78,7 +72,7 @@ func TestNodeWithScratchRewindsAfterPanic(t *testing.T) {
 	if got := a.mark(); got != entry {
 		t.Fatalf("cursor after panic = %+v, want %+v", got, entry)
 	}
-	if scratch.valid || scratch.arena != nil {
+	if scratch.arena != nil {
 		t.Fatal("panic path left its scratch Node wrapper live")
 	}
 }
@@ -86,7 +80,6 @@ func TestNodeWithScratchRewindsAfterPanic(t *testing.T) {
 func TestNodeWithScratchBoundsMultiPassHighWater(t *testing.T) {
 	a := newNodeArena()
 	root := a.alloc()
-	root.valid = true
 	root.arena = a
 
 	const (
@@ -98,7 +91,6 @@ func TestNodeWithScratchBoundsMultiPassHighWater(t *testing.T) {
 		root.WithScratch(func() {
 			for i := 0; i < nodesPerPass; i++ {
 				n := a.alloc()
-				n.valid = true
 				n.arena = a
 			}
 		})
@@ -130,7 +122,6 @@ func TestPutArenaCapsOversizedHighWater(t *testing.T) {
 	count := int(arenaPoolRetainBytes/uintptr(unsafe.Sizeof(Node{}))) + arenaMaxChunk + 1
 	for i := 0; i < count; i++ {
 		n := a.alloc()
-		n.valid = true
 		n.arena = a
 	}
 	if got := a.retainedBytes(); got <= arenaPoolRetainBytes {

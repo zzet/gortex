@@ -40,24 +40,14 @@ func (s *Server) handlePRRisk(ctx context.Context, req mcp.CallToolRequest) (*mc
 	base := strings.TrimSpace(req.GetString("base", ""))
 	repo := strings.TrimSpace(req.GetString("repo", ""))
 
-	var symbolIDs []string
-	var changedFiles []string
+	var in analysis.PRRiskInput
 	reader := s.readerFor(ctx)
 
 	switch {
 	case idsStr != "":
 		for _, id := range strings.Split(idsStr, ",") {
 			if id = strings.TrimSpace(id); id != "" {
-				symbolIDs = append(symbolIDs, id)
-			}
-		}
-		// Derive the changed-file set from the mapped symbols so the
-		// security axis (path-based) still has signal on the ids path.
-		fileSeen := make(map[string]bool)
-		for _, id := range symbolIDs {
-			if n := reader.GetNode(id); n != nil && n.FilePath != "" && !fileSeen[n.FilePath] {
-				fileSeen[n.FilePath] = true
-				changedFiles = append(changedFiles, n.FilePath)
+				in.SymbolIDs = append(in.SymbolIDs, id)
 			}
 		}
 	case base != "":
@@ -69,29 +59,16 @@ func (s *Server) handlePRRisk(ctx context.Context, req mcp.CallToolRequest) (*mc
 		if err != nil {
 			return mcp.NewToolResultError(fmt.Sprintf("git diff against %q failed: %v", base, err)), nil
 		}
-		for _, cs := range diff.ChangedSymbols {
-			symbolIDs = append(symbolIDs, cs.ID)
-		}
-		changedFiles = diff.ChangedFiles
+		in.ChangedSymbols = diff.ChangedSymbols
+		in.ChangedFiles = diff.ChangedFiles
 	default:
 		return mcp.NewToolResultError("either ids or base is required"), nil
 	}
 
-	communities := s.getCommunities()
-	var nodeToComm map[string]string
-	if communities != nil {
-		nodeToComm = communities.NodeToComm
-	}
-
-	result := analysis.ScorePRRisk(reader, analysis.PRRiskInput{
-		SymbolIDs:    symbolIDs,
-		ChangedFiles: changedFiles,
-		NodeToComm:   nodeToComm,
-		Communities:  communities,
-		Processes:    s.getProcesses(),
-	})
-
-	payload := prRiskPayload(result, len(symbolIDs))
+	in.Communities = s.getCommunities()
+	in.Processes = s.getProcesses()
+	result := analysis.ScorePRRiskContext(ctx, reader, in)
+	payload := prRiskPayload(result, len(in.SymbolIDs)+len(in.ChangedSymbols))
 
 	if s.isGCX(ctx, req) {
 		return s.gcxResponseWithBudget(req)(encodePRRisk(payload))
@@ -102,10 +79,7 @@ func (s *Server) handlePRRisk(ctx context.Context, req mcp.CallToolRequest) (*mc
 	return s.respondJSONOrTOON(ctx, req, payload)
 }
 
-// prRiskPayload projects a PRRiskResult onto the pr_risk wire shape: a 0-100
-// score, the risk label, the ordered review_priorities, and the supporting
-// counts.
-func prRiskPayload(result analysis.PRRiskResult, changedSymbols int) map[string]any {
+func prRiskPriorities(result analysis.PRRiskResult) []map[string]any {
 	priorities := make([]map[string]any, 0, len(result.Factors))
 	for _, f := range result.Factors {
 		priorities = append(priorities, map[string]any{
@@ -114,20 +88,35 @@ func prRiskPayload(result analysis.PRRiskResult, changedSymbols int) map[string]
 			"reason": f.Reason,
 		})
 	}
+	return priorities
+}
+
+func applyPRRiskStatus(payload map[string]any, result *analysis.PRRiskResult) {
+	payload["total_affected"] = result.TotalAffected
+	payload["incomplete"] = result.Incomplete
+	if result.UnverifiedParameterType {
+		payload["unverified_parameter_type"] = true
+		payload["inferred_count"] = result.InferredCount
+	}
+}
+
+// prRiskPayload reports raw inventory separately from structural counts.
+func prRiskPayload(result analysis.PRRiskResult, changedSymbols int) map[string]any {
 	hits := result.SecurityHits
 	if hits == nil {
 		hits = []string{}
 	}
-	return map[string]any{
+	payload := map[string]any{
 		"score":             result.Score,
 		"risk":              string(result.Risk),
-		"review_priorities": priorities,
-		"total_affected":    result.TotalAffected,
+		"review_priorities": prRiskPriorities(result),
 		"uncovered_symbols": result.UncoveredSymbols,
 		"community_span":    result.CommunitySpan,
 		"security_hits":     hits,
 		"changed_symbols":   changedSymbols,
 	}
+	applyPRRiskStatus(payload, &result)
+	return payload
 }
 
 // pickRepoRoot resolves a single working-tree root from the collected map. In

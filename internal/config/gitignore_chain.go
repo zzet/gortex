@@ -14,22 +14,32 @@ import (
 // back to the tracked root's own `.gitignore`.
 const maxGitignoreChainDepth = 64
 
-// gitignoreLayer is one `.gitignore` file that git would apply to content
-// under the tracked root.
+// gitignoreLayer is one gitignore-syntax file that git would apply to content
+// under the tracked root. Gortex reads three kinds: the `.gitignore` chain,
+// `$GIT_DIR/info/exclude`, and `core.excludesFile` (see gitignore_excludes.go).
+// All three share gitignore syntax and the same merge, so one layer type
+// covers them and the only thing that differs is which file is read.
 //
-//   - dir is the directory holding the file.
+//   - dir is the directory the file's patterns are relative to — the
+//     re-anchoring base. For a `.gitignore` it is the directory holding the
+//     file; for `$GIT_DIR/info/exclude` it is the work tree root, which is
+//     where git resolves those patterns from even though the file lives in
+//     the Git directory.
+//   - file is the path of the file to read. It is the parse cache's key, so
+//     two tracked roots under one git root still share one parse.
 //   - sub is the tracked root's path relative to dir, slash-separated and
 //     empty for the tracked root's own file. Patterns from an ancestor file
 //     are re-anchored through sub before they join the merged list.
-//   - stat is the staleness key for dir/.gitignore.
+//   - stat is the staleness key for file.
 type gitignoreLayer struct {
 	dir  string
+	file string
 	sub  string
 	stat gitignoreStat
 }
 
 func (l gitignoreLayer) equal(o gitignoreLayer) bool {
-	return l.dir == o.dir && l.sub == o.sub && l.stat.equal(o.stat)
+	return l.file == o.file && l.sub == o.sub && l.stat.equal(o.stat)
 }
 
 // equalGitignoreChains compares two chains element-wise. A layer appearing,
@@ -66,20 +76,49 @@ func gitignoreChainShape(repoPath string) []gitignoreLayer {
 	if repoPath == "" {
 		return nil
 	}
-	self := gitignoreLayer{dir: repoPath}
+	gitRoot, inRepo := gitRootOf(repoPath)
+	// The two exclude sources that live outside any `.gitignore` come first:
+	// git ranks them below every `.gitignore` file, and the merged list is
+	// ordered so the last matching pattern wins.
+	extras := extraExcludeLayers(gitRoot, inRepo, repoPath)
+
+	self := gitignoreLayer{dir: repoPath, file: ignoreFilePath(repoPath)}
 	ancestors := gitRootAncestors(repoPath)
 	if len(ancestors) == 0 {
-		return []gitignoreLayer{self}
+		return append(extras, self)
 	}
-	out := make([]gitignoreLayer, 0, len(ancestors)+1)
+	out := make([]gitignoreLayer, 0, len(extras)+len(ancestors)+1)
+	out = append(out, extras...)
 	for _, dir := range ancestors {
 		sub, err := filepath.Rel(dir, repoPath)
 		if err != nil {
 			continue
 		}
-		out = append(out, gitignoreLayer{dir: dir, sub: filepath.ToSlash(sub)})
+		out = append(out, gitignoreLayer{
+			dir:  dir,
+			file: ignoreFilePath(dir),
+			sub:  filepath.ToSlash(sub),
+		})
 	}
 	return append(out, self)
+}
+
+// ignoreFilePath is the `.gitignore` git would read in dir.
+func ignoreFilePath(dir string) string {
+	return filepath.Join(dir, gitignoreFileName)
+}
+
+// gitRootOf returns the root of the repository repoPath lies in, and whether
+// repoPath is inside one. repoPath itself counts: a tracked root that is its
+// own git root has no ancestors to climb.
+func gitRootOf(repoPath string) (string, bool) {
+	if isGitRoot(repoPath) {
+		return repoPath, true
+	}
+	if ancestors := gitRootAncestors(repoPath); len(ancestors) > 0 {
+		return ancestors[0], true
+	}
+	return "", false
 }
 
 // stampGitignoreStats returns a copy of shape with each layer's staleness
@@ -93,7 +132,7 @@ func stampGitignoreStats(shape []gitignoreLayer) []gitignoreLayer {
 	out := make([]gitignoreLayer, len(shape))
 	copy(out, shape)
 	for i := range out {
-		out[i].stat = statGitignore(out[i].dir)
+		out[i].stat = statIgnoreFile(out[i].file)
 	}
 	return out
 }

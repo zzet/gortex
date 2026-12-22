@@ -1,3 +1,5 @@
+//go:build !gortex_mcp_sharded || gortex_mcp_shard2
+
 package mcp
 
 import (
@@ -100,7 +102,8 @@ func TestRegisteredSearchRefreshRefusalIdentifiesExpiredChildContext(t *testing.
 	require.NoError(t, callErr)
 	require.NotNil(t, result)
 	require.True(t, result.IsError)
-	require.Equal(t, "projection not published: superseded", resultText(result))
+	requireReadFreshnessContract(t, result, string(ErrCodeProjectionSuperseded))
+	require.Contains(t, resultText(result), projectionSuperseded.Error())
 	require.NotNil(t, result.Meta)
 	t.Log("REFRESH_CONTEXT_PREMISES_VERIFIED: actual registered COW, original child deadline expired, typed refusal unchanged")
 	require.Equal(t, map[string]any{"stage": "bind.refresh/deadline/superseded_nil", "capture_state": "unsealed"}, result.Meta.AdditionalFields["gortex_search_refusal"])

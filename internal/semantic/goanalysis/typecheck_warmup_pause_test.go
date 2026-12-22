@@ -159,7 +159,8 @@ func TestWarmupPauseIsBounded(t *testing.T) {
 // deadline (a compile starved at the lowest priority) is retried at normal
 // priority, and the warm-up completes.
 func TestWarmupRetriesAStalledBackgroundListingAtNormalPriority(t *testing.T) {
-	background, normal := warmupBuildFlags(), targetedWarmupBuildFlags()
+	t.Setenv("GORTEX_WINDOWS_LOWPRIO_TOOLEXEC", "")
+	background, normal := warmupBuildFlags(t.Context()), targetedWarmupBuildFlags()
 	if strings.Join(background, " ") == strings.Join(normal, " ") {
 		t.Skip("background and normal priority listings are indistinguishable on this host")
 	}

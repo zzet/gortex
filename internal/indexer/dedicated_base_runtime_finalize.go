@@ -26,7 +26,7 @@ func (r *dedicatedBaseRuntime) FinalizeDedicatedBaseOwner(graphID string, owner 
 	if state.owner != owner || state.drained != drained {
 		return fmt.Errorf("%w: publisher drain does not identify the current owner slot", store_sqlite.ErrCatalogStaleGuard)
 	}
-	if !state.closing || state.active != 0 || !state.drainedClosed {
+	if state.recovery != nil || !state.closing || state.active != 0 || !state.drainedClosed {
 		return fmt.Errorf("%w: publisher owner has not closed and drained", errDedicatedBaseRuntimeClosed)
 	}
 	delete(r.ownerAdmissions, graphID)

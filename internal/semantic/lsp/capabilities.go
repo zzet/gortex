@@ -138,32 +138,42 @@ func staticServerSupports(caps *ServerCapabilities, method string) bool {
 	}
 	switch method {
 	case "textDocument/hover":
-		return caps.HoverProvider != nil
+		return capabilityAdvertised(caps.HoverProvider)
 	case "textDocument/definition":
-		return caps.DefinitionProvider != nil
+		return capabilityAdvertised(caps.DefinitionProvider)
 	case "textDocument/references":
-		return caps.ReferencesProvider != nil
+		return capabilityAdvertised(caps.ReferencesProvider)
 	case "textDocument/implementation":
-		return caps.ImplementationProvider != nil
+		return capabilityAdvertised(caps.ImplementationProvider)
 	case "textDocument/codeAction":
-		return caps.CodeActionProvider != nil
+		return capabilityAdvertised(caps.CodeActionProvider)
 	case "workspace/executeCommand":
 		return caps.ExecuteCommandProvider != nil
 	case "textDocument/prepareCallHierarchy",
 		"callHierarchy/incomingCalls",
 		"callHierarchy/outgoingCalls":
-		return caps.CallHierarchyProvider != nil
+		return capabilityAdvertised(caps.CallHierarchyProvider)
 	case "textDocument/prepareTypeHierarchy",
 		"typeHierarchy/supertypes",
 		"typeHierarchy/subtypes":
-		return caps.TypeHierarchyProvider != nil
+		return capabilityAdvertised(caps.TypeHierarchyProvider)
 	case "textDocument/didOpen",
 		"textDocument/didChange",
 		"textDocument/didClose":
-		return caps.TextDocumentSync != nil
+		return capabilityAdvertised(caps.TextDocumentSync)
 	}
 	// Method is outside the static mapping. Let the dynamic table
 	// have the final say — Supports() iterates dynamicCaps after this
 	// returns false.
 	return false
+}
+
+// capabilityAdvertised reads one `boolean | Options` server capability.
+// Absent (nil) and an explicit `false` both mean the server does not
+// support the method; `true` or any options object means it does.
+func capabilityAdvertised(v any) bool {
+	if b, ok := v.(bool); ok {
+		return b
+	}
+	return v != nil
 }

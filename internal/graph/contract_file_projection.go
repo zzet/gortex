@@ -3,6 +3,7 @@ package graph
 import (
 	"context"
 	"errors"
+	"fmt"
 	"sort"
 )
 
@@ -15,6 +16,11 @@ var (
 	ErrContractProjectionLimit       = errors.New("contract projection row limit exceeded")
 	ErrContractProjectionIncomplete  = errors.New("contract projection owner source missing")
 	ErrContractProjectionStale       = errors.New("contract layer ownership revision changed")
+	// ErrContractOwnerSourceMissing is the ErrContractProjectionIncomplete
+	// case where an owner row's source node is not served, with the same
+	// message. A predecessor payload read over current sources hits it when
+	// the owner moved since that payload's inputs.
+	ErrContractOwnerSourceMissing = fmt.Errorf("%w", ErrContractProjectionIncomplete)
 )
 
 // ContractFileProjection contains complete selected rows, not a full registry.
@@ -323,7 +329,7 @@ func CompleteContractIDProjection(ctx context.Context, r Reader, ids []string) (
 	for _, row := range p.OwnerRows {
 		source := p.SourceNodes[row.Edge.From]
 		if source == nil {
-			return ContractFileProjection{}, ErrContractProjectionIncomplete
+			return ContractFileProjection{}, ErrContractOwnerSourceMissing
 		}
 		row.RepoPrefix = source.RepoPrefix
 		visible = append(visible, row)

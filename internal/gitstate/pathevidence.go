@@ -107,3 +107,30 @@ func SamplePathEvidence(root string) PathEvidence {
 	}
 	return ev
 }
+
+var ErrNotRegularFile = errors.New("file identity requires a regular file")
+
+// RegularFileIdentity identifies a regular file without following the leaf link.
+func RegularFileIdentity(path string) (string, error) {
+	info, err := os.Lstat(path)
+	if err != nil {
+		return "", err
+	}
+	if !info.Mode().IsRegular() {
+		return "", ErrNotRegularFile
+	}
+	file, err := openIdentityFile(path)
+	if err != nil {
+		return "", err
+	}
+	defer file.Close()
+	opened, err := file.Stat()
+	if err != nil || !os.SameFile(info, opened) {
+		return "", errors.New("file changed during identity inspection")
+	}
+	id := OpenFileIdentity(file)
+	if id == "" {
+		return "", errors.New("file identity is unavailable")
+	}
+	return id, nil
+}

@@ -8,6 +8,12 @@ import (
 	"unicode/utf8"
 )
 
+// gitignoreFileName is the ignore file git keeps per directory. The other
+// gitignore-syntax sources Gortex reads — `$GIT_DIR/info/exclude` and
+// `core.excludesFile`, see gitignore_excludes.go — name their own files and
+// reach loadIgnoreFile directly.
+const gitignoreFileName = ".gitignore"
+
 // loadRepoGitignore reads the `.gitignore` file in dir and returns its
 // entries as gitignore-syntax patterns ready to feed into the excludes
 // matcher. Blank lines and `#` comments are stripped.
@@ -31,7 +37,23 @@ func loadRepoGitignore(dir string) []string {
 	if dir == "" {
 		return nil
 	}
-	f, err := os.Open(filepath.Join(dir, ".gitignore"))
+	return loadIgnoreFile(filepath.Join(dir, gitignoreFileName))
+}
+
+// loadIgnoreFile reads one gitignore-syntax file and returns its entries as
+// patterns ready to feed into the excludes matcher. It is the single scanner
+// behind every gitignore-syntax source Gortex reads: the `.gitignore` chain,
+// `$GIT_DIR/info/exclude` and `core.excludesFile` all share its blank-line,
+// comment, over-long-line and non-UTF-8 handling, so a fix here is a fix for
+// all three.
+//
+// Returns nil when the file is absent or unreadable, on the same terms as
+// loadRepoGitignore.
+func loadIgnoreFile(path string) []string {
+	if path == "" {
+		return nil
+	}
+	f, err := os.Open(path)
 	if err != nil {
 		return nil
 	}

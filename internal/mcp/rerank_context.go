@@ -23,11 +23,11 @@ func (s *Server) buildRerankContext(ctx context.Context, query string) *rerank.C
 }
 
 // Symbol searches avoid cold semantic initialization for literal query
-// classes while preserving the same cosine provider once it is warm. The
+// classes and field-only searches while preserving the warm provider. The
 // loading class does not alter the inner/outer pipeline's ranking-class timing.
 func (s *Server) buildSymbolRerankContext(ctx context.Context, query string, loadingClass rerank.QueryClass) *rerank.Context {
 	getEmbedder := embedding.SharedCodeEmbedder
-	if isIdentifierClass(loadingClass) {
+	if query == "" || isIdentifierClass(loadingClass) {
 		getEmbedder = embedding.LoadedSharedCodeEmbedder
 	}
 	return s.buildRerankContextWithEmbedder(ctx, query, getEmbedder)

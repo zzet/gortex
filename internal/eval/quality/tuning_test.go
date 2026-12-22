@@ -107,10 +107,10 @@ func TestRenderTuningMarkdown_HasHeaderAndRows(t *testing.T) {
 
 func TestRenderTuningMarkdown_SubstantialCount(t *testing.T) {
 	rows := []SignalFeedback{
-		{Signal: "tiny",    Weight: 1.0, SuggestedWeight: 1.01}, // not substantial
-		{Signal: "big1",    Weight: 1.0, SuggestedWeight: 1.10}, // substantial
-		{Signal: "big2",    Weight: 1.0, SuggestedWeight: 0.90}, // substantial (negative)
-		{Signal: "nothing", Weight: 1.0, SuggestedWeight: 1.0},  // not substantial
+		{Signal: "tiny", Weight: 1.0, SuggestedWeight: 1.01},   // not substantial
+		{Signal: "big1", Weight: 1.0, SuggestedWeight: 1.10},   // substantial
+		{Signal: "big2", Weight: 1.0, SuggestedWeight: 0.90},   // substantial (negative)
+		{Signal: "nothing", Weight: 1.0, SuggestedWeight: 1.0}, // not substantial
 	}
 	md := RenderTuningMarkdown(rows)
 	if !strings.Contains(md, "Substantial nudges (|Δ| ≥ 0.05): 2 / 4") {

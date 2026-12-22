@@ -6,6 +6,7 @@ import (
 
 	"github.com/zzet/gortex/internal/graphview"
 	"github.com/zzet/gortex/internal/indexer"
+	"github.com/zzet/gortex/internal/viewmetrics"
 )
 
 // mutationRouteWaitCap bounds an otherwise unbounded source mutation. Bounded
@@ -33,6 +34,9 @@ var mutationRouteWaitPoll = 25 * time.Millisecond
 // mutationRouteWaitCap) turns that into the admission the caller wanted; the
 // refusal still happens — as an error result with its text — when the route
 // does not come back in time, or when any other error arrives.
+//
+// Every wait is counted by how it ended and timed, so a benchmark can prove
+// how many edits entered it at all and how long the slow ones held.
 func (s *Server) awaitMutationRoute(
 	ctx context.Context,
 	selector graphview.Selector,
@@ -47,6 +51,13 @@ func (s *Server) awaitMutationRoute(
 		err == nil || graphview.CodeOf(err) != graphview.CodeViewBuilding {
 		return view, err
 	}
+	finishWait := indexer.BeginPublicationWait(ctx, selector.CheckoutID, "checkout_route")
+	defer finishWait()
+	started, outcome := time.Now(), viewmetrics.RouteWaitTimedOut
+	defer func() {
+		viewmetrics.Count(viewmetrics.MutationRouteWaitTotal, outcome)
+		viewmetrics.Observe(viewmetrics.MutationRouteWaitSeconds, time.Since(started))
+	}()
 	deadline := time.Now().Add(mutationRouteWaitCap)
 	if ctxDeadline, ok := ctx.Deadline(); ok {
 		deadline = ctxDeadline.Add(-mutationRouteWaitMargin)
@@ -66,12 +77,18 @@ func (s *Server) awaitMutationRoute(
 		select {
 		case <-ctx.Done():
 			timer.Stop()
+			outcome = viewmetrics.RouteWaitCancelled
 			return view, err
 		case <-timer.C:
 		}
 		view.close()
 		view, err = s.selectRequestView(ctx, selector, policy)
-		if err == nil || graphview.CodeOf(err) != graphview.CodeViewBuilding {
+		if err == nil {
+			outcome = viewmetrics.RouteWaitRouted
+			return view, err
+		}
+		if graphview.CodeOf(err) != graphview.CodeViewBuilding {
+			outcome = viewmetrics.RouteWaitError
 			return view, err
 		}
 	}

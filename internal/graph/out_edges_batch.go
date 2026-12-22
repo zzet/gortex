@@ -155,6 +155,18 @@ func (c EdgeCandidateSet) EndpointKind(from, to string, kind EdgeKind) *Edge {
 	return nil
 }
 
+// EndpointKindEdges returns every edge matching an exact endpoint and kind,
+// in bucket order.
+func (c EdgeCandidateSet) EndpointKindEdges(from, to string, kind EdgeKind) []*Edge {
+	var edges []*Edge
+	for _, edge := range c.byEndpointKind[edgeEndpointKind{From: from, To: to, Kind: kind}] {
+		if edge != nil && edge.From == from && edge.To == to && edge.Kind == kind {
+			edges = append(edges, edge)
+		}
+	}
+	return edges
+}
+
 // Site returns candidate edges at one source line, optionally scoped by kind.
 func (c EdgeCandidateSet) Site(from string, line int, kind EdgeKind) []*Edge {
 	return c.bySite[EdgeSite{From: from, Line: line, Kind: kind}]
@@ -164,6 +176,17 @@ func (c EdgeCandidateSet) Site(from string, line int, kind EdgeKind) []*Edge {
 // implementation. It groups requested sources by shard and takes one read
 // lock per shard; no point-lookup loop or graph-wide edge snapshot is used.
 func (g *Graph) GetEdgeCandidates(endpoints []EdgeEndpoint, sites []EdgeSite) EdgeCandidateSet {
+	return g.getEdgeCandidates(endpoints, sites, false)
+}
+
+// GetRequestedEdgeSites returns only the named site keys. Unlike
+// GetEdgeCandidates it does not fill the corresponding exact-kind or
+// any-kind bucket unless that key was also requested.
+func (g *Graph) GetRequestedEdgeSites(sites []EdgeSite) EdgeCandidateSet {
+	return g.getEdgeCandidates(nil, sites, true)
+}
+
+func (g *Graph) getEdgeCandidates(endpoints []EdgeEndpoint, sites []EdgeSite, requestedSitesOnly bool) EdgeCandidateSet {
 	out := NewEdgeCandidateSet()
 	endpointWanted := make(map[EdgeEndpoint]struct{}, len(endpoints))
 	siteWanted := make(map[EdgeSite]struct{}, len(sites))
@@ -207,6 +230,17 @@ func (g *Graph) GetEdgeCandidates(endpoints []EdgeEndpoint, sites []EdgeSite) Ed
 				}
 				exactSite := EdgeSite{From: edge.From, Line: edge.Line, Kind: edge.Kind}
 				anySite := EdgeSite{From: edge.From, Line: edge.Line}
+				if requestedSitesOnly {
+					if _, ok := siteWanted[exactSite]; ok {
+						out.bySite[exactSite] = append(out.bySite[exactSite], edge)
+					}
+					if exactSite != anySite {
+						if _, ok := siteWanted[anySite]; ok {
+							out.bySite[anySite] = append(out.bySite[anySite], edge)
+						}
+					}
+					continue
+				}
 				if _, ok := siteWanted[exactSite]; ok {
 					out.AddSite(edge)
 				} else if _, ok := siteWanted[anySite]; ok {

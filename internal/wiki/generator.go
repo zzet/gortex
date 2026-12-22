@@ -65,17 +65,17 @@ type Generator struct {
 	opts Options
 
 	// Derived state.
-	kept             []analysis.Community
-	nodeByID         map[string]*graph.Node
-	commLabelByNode  map[string]string
-	crossComm        map[string]map[string]int
-	confDist         map[string]int
-	nodeCount        int
-	edgeCount        int
-	fileCount        int
-	symbolCount      int
-	processCount     int
-	contractCount    int
+	kept            []analysis.Community
+	nodeByID        map[string]*graph.Node
+	commLabelByNode map[string]string
+	crossComm       map[string]map[string]int
+	confDist        map[string]int
+	nodeCount       int
+	edgeCount       int
+	fileCount       int
+	symbolCount     int
+	processCount    int
+	contractCount   int
 }
 
 // New constructs a Generator from the inputs and options. The opts are
@@ -261,6 +261,9 @@ func (gen *Generator) Generate(ctx context.Context) (*Result, *Writer, error) {
 
 	// Community pages.
 	for _, c := range gen.kept {
+		if err := ctx.Err(); err != nil {
+			return nil, nil, fmt.Errorf("wiki: %w", err)
+		}
 		body, err := gen.renderCommunityPage(ctx, c)
 		if err != nil {
 			return nil, nil, fmt.Errorf("wiki: render community %q: %w", c.ID, err)
@@ -271,6 +274,9 @@ func (gen *Generator) Generate(ctx context.Context) (*Result, *Writer, error) {
 	// Process pages.
 	if !gen.opts.NoProcesses && gen.processes != nil {
 		for _, p := range gen.processes.Processes {
+			if err := ctx.Err(); err != nil {
+				return nil, nil, fmt.Errorf("wiki: %w", err)
+			}
 			body, err := gen.renderProcessPage(ctx, p)
 			if err != nil {
 				return nil, nil, fmt.Errorf("wiki: render process %q: %w", p.ID, err)
@@ -321,6 +327,11 @@ func (gen *Generator) Generate(ctx context.Context) (*Result, *Writer, error) {
 		writer.Write(path.Join(repoDir, "index.html"), []byte(html))
 	}
 
+	// Nothing has reached disk yet: a cancelled run must not leave a
+	// half-rendered wiki behind.
+	if err := ctx.Err(); err != nil {
+		return nil, nil, fmt.Errorf("wiki: %w", err)
+	}
 	manifest, err := writer.Flush()
 	if err != nil {
 		return nil, nil, err

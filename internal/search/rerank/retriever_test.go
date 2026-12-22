@@ -165,7 +165,5 @@ func TestGraphCompletion_Name(t *testing.T) {
 	assert.Equal(t, "graph_completion", gc.Name())
 }
 
-func TestRetrieverInterface_GraphCompletionSatisfies(t *testing.T) {
-	// Compile-time assertion: GraphCompletion satisfies Retriever.
-	var _ Retriever = (*GraphCompletion)(nil)
-}
+// GraphCompletion satisfies Retriever, checked at compile time.
+var _ Retriever = (*GraphCompletion)(nil)

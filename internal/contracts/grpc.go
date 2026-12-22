@@ -669,13 +669,20 @@ func extractTSGRPCConsumers(text string, lines []string, filePath string, fileNo
 const grpcWebClientSuffix = "ClientPb"
 
 func tsFileImportsGRPC(filePath string, src []byte) bool {
+	switch strings.ToLower(path.Ext(filePath)) {
+	case ".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs":
+	default:
+		// Go, Python and other files can mention "grpc" and "new XClient(" in
+		// comments; they must not pay for (or be read through) a TypeScript parse.
+		return false
+	}
 	if !bytes.Contains(src, []byte("grpc")) && !bytes.Contains(src, []byte("@connectrpc/")) &&
 		!bytes.Contains(src, []byte("_pb")) && !bytes.Contains(src, []byte(grpcWebClientSuffix)) {
 		return false
 	}
 
 	grammar := typescript.GetLanguage()
-	if strings.HasSuffix(filePath, ".tsx") || strings.HasSuffix(filePath, ".jsx") {
+	if suffix := strings.ToLower(path.Ext(filePath)); suffix == ".tsx" || suffix == ".jsx" {
 		grammar = tsx.GetLanguage()
 	}
 	tree, err := parser.ParseFile(src, grammar)

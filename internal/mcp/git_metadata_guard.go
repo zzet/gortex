@@ -13,6 +13,7 @@ import (
 	"strings"
 
 	"github.com/zzet/gortex/internal/pathkey"
+	"github.com/zzet/gortex/internal/platform"
 )
 
 // errGitMetadataMutation marks a mutation an agent session may not make
@@ -43,21 +44,28 @@ func guardGitMetadataMutation(ctx context.Context, path string) error {
 	// The session's own checkout is an anchor too: a linked worktree's gitdir
 	// and common dir live outside the worktree, so walking up from the target
 	// alone cannot find the .git file that names them.
-	var anchors []string
-	for _, a := range []string{SessionCWDFromContext(ctx), requestViewPathRoot(ctx).root} {
-		if a != "" {
-			anchors = append(anchors, a)
+	target := resolveWriteGuardPath(path)
+	cwd := SessionCWDFromContext(ctx)
+	var anchorBuf [2]string
+	anchors := anchorBuf[:0]
+	for _, anchor := range [...]string{cwd, requestViewPathRoot(ctx).root} {
+		if anchor != "" {
+			anchors = append(anchors, anchor)
 		}
 	}
-	if SessionCWDFromContext(ctx) == "" {
-		anchors = append(anchors, guardRepoRootsFor(ctx, path)...)
+	if cwd == "" {
+		anchors = append(anchors, guardRepoRootsFor(ctx, target)...)
 	}
-	if gitPath, ok := gitMetadataTarget(path, anchors...); ok {
+	if gitPath, ok := gitMetadataTarget(target, anchors...); ok {
 		return fmt.Errorf("%w: %q resolves to %q, inside a Git directory or a hooks/include path its config names. "+
 			"Gortex does not let agent sessions modify Git hooks or configuration; ask the user to make this change or use your editor's file tool, which asks the user",
 			errGitMetadataMutation, path, gitPath)
 	}
-	if cfgPath, ok := agentConfigTarget(path, anchors...); ok {
+	if cfgPath, ok := userConfigTarget(target); ok {
+		return fmt.Errorf("%w: Gortex does not write agent or editor configuration (%s, the user's own Gortex config) for agent sessions; "+
+			"ask the user, or use your editor's own file tool, which asks the user", errAgentConfigMutation, cfgPath)
+	}
+	if cfgPath, ok := agentConfigTarget(target, anchors...); ok {
 		return fmt.Errorf("%w: Gortex does not write agent or editor configuration (%s) for agent sessions; "+
 			"ask the user, or use your editor's own file tool, which asks the user", errAgentConfigMutation, cfgPath)
 	}
@@ -104,17 +112,36 @@ func (s *Server) withGuardRepoRoots(ctx context.Context) context.Context {
 	return context.WithValue(ctx, guardRootsCtxKey{}, func() []string { return s.guardRepoRoots(base) })
 }
 
+// writeGuardPath is shared only inside one authorization check. The final
+// write guard samples the filesystem again after admission and locking.
+type writeGuardPath struct {
+	clean, resolved, lenient string
+}
+
+func resolveWriteGuardPath(path string) writeGuardPath {
+	clean := filepath.Clean(path)
+	return writeGuardPath{clean, resolveNearestExistingAncestor(clean), resolveLinksLenient(clean)}
+}
+
+func (p writeGuardPath) appendSpellings(dst []string) []string {
+	for _, spelling := range [...]string{p.clean, p.resolved, p.lenient} {
+		if !slices.Contains(dst, spelling) {
+			dst = append(dst, spelling)
+		}
+	}
+	return dst
+}
+
 // guardRepoRootsFor returns the tracked roots that contain path, as spelled
 // or symlink-resolved.
-func guardRepoRootsFor(ctx context.Context, path string) []string {
+func guardRepoRootsFor(ctx context.Context, path writeGuardPath) []string {
 	roots, _ := ctx.Value(guardRootsCtxKey{}).(func() []string)
 	if roots == nil {
 		return nil
 	}
-	resolved := resolveNearestExistingAncestor(filepath.Clean(path))
 	var out []string
 	for _, root := range roots() {
-		if pathContainedIn(path, root) || pathContainedIn(resolved, root) {
+		if pathContainedIn(path.clean, root) || pathContainedIn(path.resolved, root) {
 			out = append(out, root)
 		}
 	}
@@ -133,29 +160,26 @@ func guardRepoRootsFor(ctx context.Context, path string) []string {
 //   - any ancestor directory is itself a Git directory (HEAD plus objects/
 //     and refs/, or a commondir file), which covers bare and separated
 //     repositories wherever they live.
-func gitMetadataTarget(path string, anchors ...string) (string, bool) {
-	clean := filepath.Clean(path)
-	candidates := []string{clean}
+func gitMetadataTarget(path writeGuardPath, anchors ...string) (string, bool) {
+	clean := path.clean
+	candidateBuf := [4]string{clean}
+	candidates := candidateBuf[:1]
 	entry := filepath.Join(resolveNearestExistingAncestor(filepath.Dir(clean)), filepath.Base(clean))
-	resolved := resolveNearestExistingAncestor(clean)
-	// A dangling link (at the leaf or above it) resolves nowhere, so the
-	// nearest-ancestor resolution stops short of it; follow it lexically to
-	// where a write through it would land.
-	lenient := resolveLinksLenient(clean)
-	for _, c := range []string{entry, resolved, lenient} {
-		if !slices.Contains(candidates, c) {
-			candidates = append(candidates, c)
-		}
+	if entry != clean {
+		candidates = append(candidates, entry)
 	}
-	var pointed []string
+	candidates = path.appendSpellings(candidates)
+	var dirBuf [6]string
+	dirs := dirBuf[:0]
 	for _, c := range candidates {
-		pointed = append(pointed, gitDirPointerTargets(filepath.Dir(c))...)
+		dirs = append(dirs, filepath.Dir(c))
 	}
 	for _, anchor := range anchors {
 		if anchor != "" && filepath.IsAbs(anchor) {
-			pointed = append(pointed, gitDirPointerTargets(resolveNearestExistingAncestor(anchor))...)
+			dirs = append(dirs, resolveNearestExistingAncestor(anchor))
 		}
 	}
+	pointed := gitDirPointerTargets(dirs)
 	for _, c := range candidates {
 		if hasGitComponent(c) || underGitDirectory(c) || completesGitDirectory(c) {
 			return c, true
@@ -203,30 +227,41 @@ func isGitComponent(name string) bool {
 // every include.path / includeIf.*.path (gitConfigReferencedPaths). The
 // pointed-at directory need not be a valid Git directory yet, so a tree cannot
 // be grown into one file by file.
-func gitDirPointerTargets(dir string) []string {
+func gitDirPointerTargets(dirs []string) []string {
 	var out []string
-	for ; ; dir = filepath.Dir(dir) {
-		dotGit := filepath.Join(dir, ".git")
-		gitDir, pointer := readGitDirPointer(dotGit)
-		if !pointer && isDir(dotGit) {
-			gitDir = dotGit
-		}
-		if gitDir != "" {
-			common := gitDir
-			if pointer {
-				out = append(out, gitDir)
-				if c, ok := readCommonDir(gitDir); ok {
-					common = c
-					out = append(out, c)
+	// Each start walks all the way to the root. When two starts meet, the
+	// first walk already checked their shared ancestors in this invocation.
+	var visited map[string]struct{}
+	if len(dirs) > 1 {
+		visited = make(map[string]struct{})
+	}
+	for _, start := range dirs {
+		for dir := start; ; dir = filepath.Dir(dir) {
+			if visited != nil {
+				if _, ok := visited[dir]; ok {
+					break
 				}
+				visited[dir] = struct{}{}
 			}
-			out = append(out, gitConfigReferencedPaths(dir,
-				filepath.Join(common, "config"), filepath.Join(gitDir, "config.worktree"))...)
-		}
-		if parent := filepath.Dir(dir); parent == dir {
-			return out
+			gitDir, pointer := gitDirectoryAt(filepath.Join(dir, ".git"))
+			if gitDir != "" {
+				common := gitDir
+				if pointer {
+					out = append(out, gitDir)
+					if c, ok := readCommonDir(gitDir); ok {
+						common = c
+						out = append(out, c)
+					}
+				}
+				out = append(out, gitConfigReferencedPaths(dir,
+					filepath.Join(common, "config"), filepath.Join(gitDir, "config.worktree"))...)
+			}
+			if filepath.Dir(dir) == dir {
+				break
+			}
 		}
 	}
+	return out
 }
 
 // underGitDirectory reports whether p or any ancestor is a Git directory.
@@ -351,11 +386,17 @@ func followFirstLink(p string) (string, bool) {
 	return p, false
 }
 
-// readGitDirPointer parses a ".git" file's "gitdir: <path>" line, resolving a
-// relative target against the file's directory and following symlinks.
-func readGitDirPointer(dotGit string) (string, bool) {
+// gitDirectoryAt recognizes a .git directory or a .git file with a gitdir
+// pointer. A true second result means the directory was reached by a pointer.
+func gitDirectoryAt(dotGit string) (string, bool) {
 	info, err := os.Stat(dotGit)
-	if err != nil || !info.Mode().IsRegular() || info.Size() > 64<<10 {
+	if err != nil {
+		return "", false
+	}
+	if info.IsDir() {
+		return dotGit, false
+	}
+	if !info.Mode().IsRegular() || info.Size() > 64<<10 {
 		return "", false
 	}
 	line, ok := readFirstLine(dotGit)
@@ -413,4 +454,56 @@ func mutationLockError(op string, err error) string {
 		return err.Error()
 	}
 	return op + " cancelled while waiting for exclusive file access: " + err.Error()
+}
+
+// userConfigTarget reports whether path lies in the user's Gortex config
+// directory, which holds settings only the user may grant (language server
+// build trust, tracked repositories). Agent sessions are confined to tracked
+// roots already; this keeps the directory out of reach even when a tracked
+// root contains it (a dotfiles repository the directory links into). The
+// path is compared as spelled and symlink-resolved — case-insensitively where
+// the filesystem usually is (macOS, Windows) — and by identity: any existing
+// ancestor that is the config directory itself, however it is reached.
+func userConfigTarget(path writeGuardPath) (string, bool) {
+	dir := platform.ConfigDir()
+	if strings.TrimSpace(dir) == "" {
+		return "", false
+	}
+	roots := []string{filepath.Clean(dir), resolveLinksLenient(filepath.Clean(dir))}
+	var candidateBuf [3]string
+	cands := path.appendSpellings(candidateBuf[:0])
+	for _, c := range cands {
+		for _, r := range roots {
+			if pathWithinFold(r, c) {
+				return c, true
+			}
+		}
+	}
+	dirInfo, err := os.Stat(dir)
+	if err != nil {
+		return "", false
+	}
+	for _, c := range cands {
+		for d := c; ; {
+			if fi, err := os.Stat(d); err == nil && os.SameFile(fi, dirInfo) {
+				return c, true
+			}
+			parent := filepath.Dir(d)
+			if parent == d {
+				break
+			}
+			d = parent
+		}
+	}
+	return "", false
+}
+
+// pathWithinFold reports whether p is root or lies below it, ignoring case on
+// the platforms whose filesystems usually do.
+func pathWithinFold(root, p string) bool {
+	if runtime.GOOS == "darwin" || runtime.GOOS == "windows" {
+		root, p = strings.ToLower(root), strings.ToLower(p)
+	}
+	rel, err := filepath.Rel(root, p)
+	return err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
 }

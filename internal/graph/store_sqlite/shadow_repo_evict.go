@@ -8,9 +8,25 @@ import (
 	"fmt"
 	"sync/atomic"
 	"time"
+
+	"github.com/zzet/gortex/internal/killpoint"
 )
 
-const shadowEvictBatchRows = 256
+// shadowEvictBatchRows caps the edges one eviction page scans and the nodes
+// it deletes. A var, not a const, so a crash-recovery test can lower it and
+// stop a small fixture between its first and last page; see
+// SetShadowEvictBatchRowsForTest.
+var shadowEvictBatchRows = 256
+
+// SetShadowEvictBatchRowsForTest sets the eviction page size and returns a
+// function that restores it. Tests in other packages use it to cut a small
+// repository's eviction into several pages. Not safe against a live store:
+// nothing synchronises the var. Set it, run the eviction, restore it.
+func SetShadowEvictBatchRowsForTest(rows int) (restore func()) {
+	prior := shadowEvictBatchRows
+	shadowEvictBatchRows = max(rows, 1)
+	return func() { shadowEvictBatchRows = prior }
+}
 
 // EvictRepoForShadowReplacement retires mutable base or private building
 // payload rows before a successfully parsed shadow is drained. The caller must own the repository's
@@ -74,6 +90,9 @@ func (s *Store) EvictRepoForShadowReplacement(ctx context.Context, repo string) 
 	// Retire successful replacement provenance before the first partial graph commit.
 	// A canceled replacement must not be reused as a clean dedicated base.
 	if _, err := s.shadowEvictStep(ctx, func(tx *sql.Tx) (int, *sqliteMutationReceiptAccumulator, error) {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM ts_alias_state WHERE view_gen = ? AND repo_prefix = ?`, s.viewGen, repo); err != nil {
+			return 0, nil, err
+		}
 		result, err := tx.ExecContext(ctx, `DELETE FROM repo_index_state WHERE view_gen = ? AND repo_prefix = ?`, s.viewGen, repo)
 		if err != nil {
 			return 0, nil, err
@@ -103,7 +122,7 @@ func (s *Store) EvictRepoForShadowReplacement(ctx context.Context, repo string) 
 				nextCursor = 0
 				endpointRevision = current
 			}
-			rows, err := tx.QueryContext(ctx, `SELECT id, view_gen, from_id, to_id FROM edges WHERE id > ? ORDER BY id LIMIT 256`, cursor)
+			rows, err := tx.QueryContext(ctx, `SELECT id, view_gen, from_id, to_id FROM edges WHERE id > ? ORDER BY id LIMIT ?`, cursor, shadowEvictBatchRows)
 			if err != nil {
 				return 0, nil, err
 			}
@@ -213,6 +232,7 @@ func (s *Store) EvictRepoForShadowReplacement(ctx context.Context, repo string) 
 		cursor = nextCursor
 		nodesRemoved += nodeStep
 		edgesRemoved += edgeStep
+		killpoint.Reached("eviction")
 		if pageRows < shadowEvictBatchRows {
 			if position >= len(ids) {
 				break

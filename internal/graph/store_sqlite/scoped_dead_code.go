@@ -65,6 +65,7 @@ func deadCodeNodeScopeVerdictPageSQLInWorkspace(allowed int, scoped, workspaceSe
 	if allowed > 0 {
 		probe += ` AND e.kind IN (` + inPlaceholders(allowed) + `)`
 	}
+	probe += deadCodeNotOwnBindingSQL
 	edgeSQL, edgeArgs := outlineEdgePredicate(filter, "", "n")
 	viaSQL, viaArgs := outlineViaPredicate(filter.ExcludeVia)
 	probe += edgeSQL

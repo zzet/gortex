@@ -15,9 +15,13 @@ import (
 // Actual framed transport, not a fabricated last-response cache. This test
 // retains the first refused frame separately from the final successful frame.
 func TestReadOnlyFreshnessRetryKeepsFirstWireAndLogicalCost(t *testing.T) {
-	for _, tc := range []struct{ operation, code string }{{"editing_context", "projection_superseded"}, {"editing_context", "file_view_pending"}, {"source", "file_view_pending"}} {
+	for _, tc := range []struct{ tool, operation, code string }{
+		{"read", "editing_context", "projection_superseded"}, {"read", "editing_context", "file_view_pending"},
+		{"read", "source", "file_view_pending"}, {"read", "source", "projection_superseded"},
+		{"relations", "callers", "projection_superseded"}, {"search", "symbols", "projection_superseded"},
+	} {
 		code := tc.code
-		t.Run(tc.operation+"/"+code, func(t *testing.T) {
+		t.Run(tc.tool+"."+tc.operation+"/"+code, func(t *testing.T) {
 			left, right := net.Pipe()
 			client := &socketClient{conn: left, reader: bufio.NewReader(left), writeGate: make(chan struct{}, 1), pending: make(map[int64]chan wireReply), done: make(chan struct{}), cwd: "/owned/private"}
 			go client.readLoop()
@@ -40,8 +44,13 @@ func TestReadOnlyFreshnessRetryKeepsFirstWireAndLogicalCost(t *testing.T) {
 						return
 					}
 					result := map[string]any{"content": []any{map[string]any{"type": "text", "text": "{\"file\":{\"id\":\"main.go\"},\"defines\":[]}"}}}
-					if tc.operation == "source" {
+					switch tc.tool + "." + tc.operation {
+					case "read.source":
 						result = map[string]any{"content": []any{map[string]any{"type": "text", "text": "{\"id\":\"main.go::Target\",\"kind\":\"function\",\"name\":\"Target\",\"file_path\":\"main.go\",\"source\":\"func Target() {}\",\"start_line\":3,\"end_line\":3,\"from_line\":3}"}}}
+					case "relations.callers":
+						result = map[string]any{"content": []any{map[string]any{"type": "text", "text": "{\"nodes\":[],\"edges\":[]}"}}}
+					case "search.symbols":
+						result = map[string]any{"content": []any{map[string]any{"type": "text", "text": "{\"results\":[],\"total\":0}"}}}
 					}
 					if i == 0 {
 						body, _ := json.Marshal(map[string]any{"error_code": code, "message": "transient selected read unavailable", "retriable": true, "data": map[string]any{"retry_scope": "read_only", "delivery_unknown": false, "reason": "projection_deferred"}})
@@ -67,10 +76,14 @@ func TestReadOnlyFreshnessRetryKeepsFirstWireAndLogicalCost(t *testing.T) {
 			}
 			t.Cleanup(closeAndJoin)
 			args := map[string]any{"operation": tc.operation, "target": map[string]any{"file": "main.go"}, "output": map[string]any{"format": "json", "max_bytes": 0}}
-			if tc.operation == "source" {
+			switch tc.tool + "." + tc.operation {
+			case "read.source", "relations.callers":
 				args["target"] = map[string]any{"symbol": "main.go::Target"}
+			case "search.symbols":
+				delete(args, "target")
+				args["query"] = "Target"
 			}
-			r := request{Tool: "read", Operation: tc.operation, Arguments: args}
+			r := request{Tool: tc.tool, Operation: tc.operation, Arguments: args}
 			started := time.Now()
 			result, attempts, err := callTool(t.Context(), client, r, args, "workload", 3, 0, 1, time.Second, waitContext)
 			closeAndJoin()
@@ -92,7 +105,7 @@ func TestReadOnlyFreshnessRetryKeepsFirstWireAndLogicalCost(t *testing.T) {
 			require.Less(t, time.Since(started), time.Second)
 			require.Contains(t, string(responses[0]), "isError")
 			require.NotEmpty(t, result)
-			metric := summarize(attempts, 1, "workload")["read."+tc.operation]
+			metric := summarize(attempts, 1, "workload")[tc.tool+"."+tc.operation]
 			require.Equal(t, 1, metric.RetryableRefusals)
 			require.Equal(t, 1, metric.Successes)
 		})
@@ -125,7 +138,7 @@ func readFreshnessTestWire(code string, retriable any, data map[string]any) json
 	return raw
 }
 func TestReadFreshnessRetryRejectsUnknownAndFirstProbeAuthority(t *testing.T) {
-	for _, name := range []string{"plain_generic", "unknown_code", "false_retriable", "missing_retriable", "missing_scope", "missing_delivery", "unknown_delivery", "wrong_scope", "write", "compressed", "wrong_actual_operation", "probe", "strict_probe_path"} {
+	for _, name := range []string{"plain_generic", "unknown_code", "false_retriable", "missing_retriable", "missing_scope", "missing_delivery", "unknown_delivery", "wrong_scope", "write", "compressed", "wrong_actual_operation", "probe", "strict_probe_path", "callers_plain_generic", "callers_pending_code", "callers_probe", "search_pending_code", "source_pending_without_deferral", "unlisted_relation", "unlisted_text_search"} {
 		t.Run(name, func(t *testing.T) {
 			data := map[string]any{"retry_scope": "read_only", "delivery_unknown": false}
 			code := "projection_superseded"
@@ -158,9 +171,36 @@ func TestReadFreshnessRetryRejectsUnknownAndFirstProbeAuthority(t *testing.T) {
 				args["operation"] = "source"
 			case "probe":
 				role = "probe"
+			case "callers_plain_generic", "callers_probe":
+				r = request{Tool: "relations", Operation: "callers"}
+				args = map[string]any{"operation": "callers"}
+				if name == "callers_probe" {
+					role = "probe"
+				}
+			case "callers_pending_code":
+				r = request{Tool: "relations", Operation: "callers"}
+				args = map[string]any{"operation": "callers"}
+				code = "file_view_pending"
+				data["reason"] = "projection_deferred"
+			case "search_pending_code":
+				r = request{Tool: "search", Operation: "symbols"}
+				args = map[string]any{"operation": "symbols"}
+				code = "file_view_pending"
+				data["reason"] = "projection_deferred"
+			case "source_pending_without_deferral":
+				r = request{Tool: "read", Operation: "source"}
+				args = map[string]any{"operation": "source"}
+				code = "file_view_pending"
+				data["reason"] = "store_busy"
+			case "unlisted_relation":
+				r = request{Tool: "relations", Operation: "usages"}
+				args = map[string]any{"operation": "usages"}
+			case "unlisted_text_search":
+				r = request{Tool: "search", Operation: "text"}
+				args = map[string]any{"operation": "text"}
 			}
 			wire := readFreshnessTestWire(code, retriable, data)
-			if name == "plain_generic" {
+			if name == "plain_generic" || name == "callers_plain_generic" {
 				wire = json.RawMessage(`{"isError":true,"content":[{"type":"text","text":"projection not published: superseded"}]}`)
 			}
 			peer := &readFreshnessPolicyPeer{data: wire, successAfter: 2}

@@ -17,6 +17,7 @@ import (
 var projectionLanguages = map[string]bool{
 	"go":         true,
 	"typescript": true,
+	"vue":        true, // ParseChecked/ParseErrors verdict covers carved <script>/<script setup> blocks only (not <template>/<style>)
 	"python":     true,
 	"c":          true,
 	"java":       true,
@@ -53,11 +54,22 @@ type Projection struct {
 	// function as FileMetaRow.ContentHash, so the two are equal once the
 	// index holds these bytes.
 	ContentHash  string
+	ContentSize  int
 	Nodes        []*graph.Node
 	Edges        []*graph.Edge
 	ParseErrors  int
 	ParseChecked bool // zero errors are trustworthy only with the explicit full-parse proof
 	BuildTime    time.Duration
+}
+
+// CanProjectPath reports whether path's filename maps to a language eligible
+// for single-file source projection without reading file bytes from disk.
+func (idx *Indexer) CanProjectPath(path string) bool {
+	if idx == nil || idx.registry == nil {
+		return false
+	}
+	lang, ok := idx.registry.DetectLanguage(path)
+	return ok && projectionLanguages[lang]
 }
 
 // ProjectSource builds the projection of src, the bytes a tool just wrote to
@@ -67,6 +79,18 @@ type Projection struct {
 // cannot finish within projectionBuildDeadline, return one of the
 // ErrProjection errors.
 func (idx *Indexer) ProjectSource(ctx context.Context, absPath string, src []byte) (*Projection, error) {
+	return idx.projectSource(ctx, absPath, src, false)
+}
+
+// ProjectWrite is ProjectSource for bytes a tool is about to write to
+// absPath. It also hands its extraction to the graph patch that follows the
+// write, which then does not parse the same bytes again; the patch parses as
+// before when the file holds other bytes by then.
+func (idx *Indexer) ProjectWrite(ctx context.Context, absPath string, src []byte) (*Projection, error) {
+	return idx.projectSource(ctx, absPath, src, true)
+}
+
+func (idx *Indexer) projectSource(ctx context.Context, absPath string, src []byte, handoff bool) (*Projection, error) {
 	started := time.Now()
 	if idx == nil || idx.registry == nil {
 		return nil, fmt.Errorf("indexer source projection is unavailable")
@@ -97,6 +121,7 @@ func (idx *Indexer) ProjectSource(ctx context.Context, absPath string, src []byt
 	// built-in passes the index applies; hashing its output reproduces
 	// the stored content hash.
 	transformed := idx.transforms.run(relPath, src)
+	opts, isolated := idx.extractionOptions.Load(), idx.crashIsolationEnabled()
 	rawLease, err := acquireParseAdmission(ctx, int64(len(transformed)), 0, nil, projectionParseAdmission)
 	if err != nil {
 		return nil, ErrProjectionNoSlot
@@ -135,11 +160,15 @@ func (idx *Indexer) ProjectSource(ctx context.Context, absPath string, src []byt
 		return nil, fmt.Errorf("%w: %v", ErrProjectionRefused, built.err)
 	}
 	result := built.result
-	defer result.ReleaseTree()
-
 	if !extractionDispositionFor(result).omitSecondarySourceScans() {
 		idx.applyCoverageDomains(relPath, language, transformed, result)
 	}
+	if handoff {
+		// The patch takes the extraction, tree included; the projection
+		// continues on a copy.
+		result = idx.offerProjectedExtraction(absPath, relPath, language, extractor, opts, isolated, transformed, result)
+	}
+	defer result.ReleaseTree()
 	idx.applyRepoPrefix(result.Nodes, result.Edges)
 	parseErrors := 0
 	for _, n := range result.Nodes {
@@ -158,6 +187,7 @@ func (idx *Indexer) ProjectSource(ctx context.Context, absPath string, src []byt
 		GraphPath:    idx.prefixPath(relPath),
 		Language:     language,
 		ContentHash:  contentHashForSource(transformed),
+		ContentSize:  len(transformed),
 		Nodes:        result.Nodes,
 		Edges:        result.Edges,
 		ParseErrors:  parseErrors,

@@ -48,7 +48,7 @@ public class Controller {
   }
 }
 `
-	res, _, err := NewCSharpExtractor().extractCSharp("App.cs", []byte(src))
+	res, _, err := NewCSharpExtractor().extractCSharpSource("App.cs", []byte(src), true)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -82,7 +82,7 @@ func TestMediatR_NonHandlerSendIgnored(t *testing.T) {
   public void Go() { _sock.Send(buffer); }
 }
 `
-	res, _, err := NewCSharpExtractor().extractCSharp("Wire.cs", []byte(src))
+	res, _, err := NewCSharpExtractor().extractCSharpSource("Wire.cs", []byte(src), true)
 	if err != nil {
 		t.Fatal(err)
 	}

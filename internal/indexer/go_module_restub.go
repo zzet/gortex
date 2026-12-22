@@ -41,6 +41,7 @@ func restubGoModuleRepoIncoming(g graph.Store, repo string) []graph.EdgeIdentity
 			}
 		}
 		g.ReindexEdges(batch)
+		recordParkedReferences(g, batch)
 		ids = ids[:0]
 	}
 	for n := range graph.RepoNodeIdentitiesSeq(g, []string{repo}, graph.KindFunction, graph.KindType, graph.KindInterface) {

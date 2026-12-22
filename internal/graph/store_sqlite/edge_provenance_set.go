@@ -82,10 +82,25 @@ func edgeOriginsByIdentitySQL(values string) string {
 	return `WITH wanted(from_id,to_id,kind,file_path,line) AS (VALUES ` + values + `)
 SELECT e.from_id, e.to_id, e.kind, e.file_path, e.line, e.origin
 FROM wanted AS w
-CROSS JOIN edges AS e
+CROSS JOIN edges AS e INDEXED BY sqlite_autoindex_edges_1
   ON e.from_id = w.from_id AND e.to_id = w.to_id AND e.kind = w.kind
  AND e.file_path = w.file_path AND e.line = w.line AND e.view_gen = ?`
 }
+
+// edgeProvenanceMatchSQL stages promoted provenance by exact identity
+// (edge_update_matches.go); edgeProvenanceApplySQL writes it.
+func edgeProvenanceMatchSQL(values string) string {
+	return `WITH updates(origin,tier,from_id,to_id,kind,file_path,line) AS (VALUES ` + values + `)
+INSERT INTO temp.edge_update_matches(edge_id, origin, tier)
+SELECT e.id, u.origin, u.tier
+FROM updates AS u
+CROSS JOIN edges AS e INDEXED BY sqlite_autoindex_edges_1
+  ON e.from_id = u.from_id AND e.to_id = u.to_id AND e.kind = u.kind
+ AND e.file_path = u.file_path AND e.line = u.line AND e.view_gen = ?
+WHERE e.origin IS NOT u.origin OR e.tier IS NOT u.tier`
+}
+
+var edgeProvenanceApplySQL = edgeUpdateMatchApplySQL("UPDATE", "origin", "tier")
 
 func updateEdgeProvenanceTx(tx *sql.Tx, viewGen int64, states []provenanceFinalState) (int, error) {
 	statements := 0
@@ -103,14 +118,7 @@ func updateEdgeProvenanceTx(tx *sql.Tx, viewGen int64, states []provenanceFinalS
 				state.key.from, state.key.to, string(state.key.kind), state.key.filePath, state.key.line)
 		}
 		args = append(args, viewGen)
-		_, err := countEdgeWrite(tx.Exec(`WITH updates(origin,tier,from_id,to_id,kind,file_path,line) AS (VALUES `+values.String()+`)
-UPDATE edges AS e
-SET origin = u.origin, tier = u.tier
-FROM updates AS u
-WHERE e.from_id = u.from_id AND e.to_id = u.to_id AND e.kind = u.kind
-  AND e.file_path = u.file_path AND e.line = u.line
-  AND e.view_gen = ?
-  AND (e.origin IS NOT u.origin OR e.tier IS NOT u.tier)`, args...))
+		_, err := countEdgeWrite(applyEdgeUpdateMatches(tx, edgeProvenanceMatchSQL(values.String()), args, edgeProvenanceApplySQL))
 		statements++
 		if err != nil {
 			return statements, err

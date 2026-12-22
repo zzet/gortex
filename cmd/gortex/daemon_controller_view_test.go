@@ -473,11 +473,17 @@ func TestProbeOfTrackedPathClampsSymbolEvidenceToItsRepo(t *testing.T) {
 
 	// The same query without a path stays unscoped, which is what proves the
 	// clamp comes from the probed path's repo rather than a missing sibling.
+	// Asserted on file paths: ElementsMatch over identical names is a
+	// len()==2 in disguise and checks names only, not provenance.
 	unscoped, err := f.controller.SearchSymbols(ctx, daemon.SearchSymbolsParams{
 		Query: "BaseOnly",
 	})
 	require.NoError(t, err)
-	assert.ElementsMatch(t, []string{"BaseOnly", "BaseOnly"}, symbolNames(unscoped.Hits))
+	paths := make([]string, 0, len(unscoped.Hits))
+	for _, h := range unscoped.Hits {
+		paths = append(paths, h.FilePath)
+	}
+	assert.ElementsMatch(t, []string{probeFileKey, "sibling/internal/phase/tracker.go"}, paths)
 }
 
 func TestProbeOfDedicatedCheckoutInRemovalGraceIsLabeledFallback(t *testing.T) {
@@ -508,10 +514,12 @@ func TestProbeOfDedicatedCheckoutInRemovalGraceIsLabeledFallback(t *testing.T) {
 	assert.Equal(t, string(store_sqlite.CheckoutStateRemovalGrace), result.View.FallbackReason)
 }
 
-// TestProbeOfUntrackedPathIsUnchanged pins that a path no checkout owns still
-// reads the base corpus. It is the ordinary case for every directory nobody
-// has tracked, and nothing about routed views may change it.
-func TestProbeOfUntrackedPathIsUnchanged(t *testing.T) {
+// TestProbeOfUntrackedPathAnswersNoEvidence pins that a path no tracked repo
+// claims gets no symbol evidence. Union-graph symbols come from repos the path
+// does not belong to, and a hook would deny on them. The answer is still an
+// exact base view: nothing else is the path's own, and its empty RepoPrefix
+// says no corpus claims it.
+func TestProbeOfUntrackedPathAnswersNoEvidence(t *testing.T) {
 	f := newProbeFixture(t)
 	ctx := context.Background()
 
@@ -519,10 +527,12 @@ func TestProbeOfUntrackedPathIsUnchanged(t *testing.T) {
 		Query: "BaseOnly", Path: filepath.Join(t.TempDir(), "elsewhere.go"),
 	})
 	require.NoError(t, err)
-	assert.Equal(t, []string{"BaseOnly"}, symbolNames(found.Hits))
+	assert.Empty(t, found.Hits,
+		"the path is outside every tracked corpus, so no symbol is evidence for it")
 	require.NotNil(t, found.View)
 	assert.Equal(t, daemon.ProbeViewBase, found.View.Kind)
 	assert.True(t, found.View.Exact)
+	assert.Empty(t, found.View.RepoPrefix)
 }
 
 // TestSearchSymbolsWithoutAPathKeepsTheLegacyWireShape is the compatibility

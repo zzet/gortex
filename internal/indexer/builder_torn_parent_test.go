@@ -1,6 +1,9 @@
+//go:build !gortex_indexer_sharded || gortex_indexer_shard1
+
 package indexer
 
 import (
+	"strings"
 	"sync"
 	"testing"
 
@@ -59,6 +62,9 @@ func TestTornBuildNeverBecomesAChainParent(t *testing.T) {
 	}
 	if row.State != store_sqlite.ViewGenerationFailed {
 		t.Fatalf("the torn build is %q, want failed", row.State)
+	}
+	if !strings.Contains(row.Error, "changed while generation") {
+		t.Fatalf("the torn build recorded error %q, want working-tree change cause", row.Error)
 	}
 	if servableGeneration(row.State) {
 		t.Fatalf("a torn build (%s) is servable", row.State)

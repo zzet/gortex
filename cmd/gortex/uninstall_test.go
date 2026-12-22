@@ -8,8 +8,10 @@ import (
 	"testing"
 
 	"github.com/spf13/cobra"
+	"github.com/stretchr/testify/require"
 
 	"github.com/zzet/gortex/internal/agents"
+	"github.com/zzet/gortex/internal/agents/ohmypi"
 	"github.com/zzet/gortex/internal/agents/opencode"
 	"github.com/zzet/gortex/internal/testenv"
 )
@@ -181,22 +183,31 @@ func TestUninstallPreviewIsExactlyWhatGetsDeleted(t *testing.T) {
 func TestGlobalUninstallArtifactsCoversEveryHost(t *testing.T) {
 	home := t.TempDir()
 	testenv.SandboxAt(t, home)
+	t.Setenv("PI_CODING_AGENT_DIR", "")
+	t.Setenv("PI_CONFIG_DIR", "")
+	t.Setenv("OMP_PROFILE", "")
+	t.Setenv("PI_PROFILE", "")
 
 	env := agents.Env{
-		Root:            t.TempDir(),
-		Home:            home,
-		HookCommand:     "/tmp/test-gortex hook",
-		Mode:            agents.ModeGlobal,
-		InstallHooks:    true,
-		InstructionsDir: filepath.Join(home, ".gortex", "instructions"),
+		Root:         t.TempDir(),
+		Home:         home,
+		HookCommand:  "/tmp/test-gortex hook",
+		Mode:         agents.ModeGlobal,
+		InstallHooks: true,
 	}
 	if _, err := opencode.New().Apply(env, agents.ApplyOpts{ForceDetect: true}); err != nil {
-		t.Fatalf("apply: %v", err)
+		t.Fatalf("apply opencode: %v", err)
+	}
+	if _, err := ohmypi.New().Apply(env, agents.ApplyOpts{ForceDetect: true}); err != nil {
+		t.Fatalf("apply oh-my-pi: %v", err)
 	}
 
 	got := globalUninstallArtifacts(home)
 	if !slices.Contains(got, opencode.PluginPath(home)) {
 		t.Errorf("the global preview misses the OpenCode bridge; got %v", got)
+	}
+	if !slices.Contains(got, ohmypi.SidecarPath(home)) {
+		t.Errorf("the global preview misses the Oh My Pi sidecar; got %v", got)
 	}
 
 	for _, host := range globalHosts() {
@@ -209,4 +220,26 @@ func TestGlobalUninstallArtifactsCoversEveryHost(t *testing.T) {
 	if got := globalUninstallArtifacts(home); len(got) != 0 {
 		t.Errorf("the global footprint should be empty after removal, got %v", got)
 	}
+}
+
+func TestUninstallCleansOMPProjectConfig(t *testing.T) {
+	repo := t.TempDir()
+	t.Chdir(repo)
+	pinUninstallFlags(t)
+	mcpPath := filepath.Join(".omp", "mcp.json")
+	require.NoError(t, os.MkdirAll(filepath.Dir(mcpPath), 0o755))
+	require.NoError(t, os.WriteFile(mcpPath, []byte(`{"mcpServers":{"sibling":{"command":"other"}}}`), 0o644))
+	_, err := ohmypi.New().Apply(agents.Env{Root: repo, Mode: agents.ModeProject, InstallHooks: true, HookMode: "enrich"}, agents.ApplyOpts{})
+	require.NoError(t, err)
+
+	var out bytes.Buffer
+	cmd := &cobra.Command{}
+	cmd.SetOut(&out)
+	cmd.SetErr(&out)
+	require.NoError(t, runUninstall(cmd, nil))
+	require.Contains(t, out.String(), "2/2 items removed")
+	require.NoFileExists(t, ohmypi.ProjectSidecarPath(repo))
+	config, err := os.ReadFile(mcpPath)
+	require.NoError(t, err)
+	require.JSONEq(t, `{"mcpServers":{"sibling":{"command":"other"}}}`, string(config))
 }

@@ -128,7 +128,7 @@ SELECT symbol_fts.node_id, bm25(symbol_fts)
 FROM wanted CROSS JOIN symbol_fts
 WHERE symbol_fts.rowid = wanted.id AND symbol_fts MATCH ?
  AND symbol_fts.rank MATCH 'bm25()'
-ORDER BY bm25(symbol_fts), symbol_fts.rowid LIMIT ?`
+ORDER BY bm25(symbol_fts), symbol_fts.node_id, symbol_fts.rowid LIMIT ?`
 	args = append(args, match, limit)
 	rows, err = tx.QueryContext(ctx, query, args...)
 	if err != nil {

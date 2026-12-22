@@ -86,11 +86,13 @@ import (
 // widens only through the named frontier: the reverse dependents of the
 // changed declarations and the files the new imports name.
 //
-// The size of the result stays bounded as a backstop: the walk stops at
-// ClosureCap files and says so — ClosureTruncated rides on the report and the
-// build narrows the resolution and incoming-edge producer states. A truncated
-// closure is a knowingly incomplete generation, published as one, rather than a
-// silent divergence.
+// The size of the result stays bounded by two independent class caps — the
+// dependent cap (ClosureCap) and the read-only declared cap
+// (ClosureDeclaredCap), with no shared total ceiling. Hitting either class cap
+// cuts that class and sets ClosureTruncated on the report, narrowing the
+// resolution and incoming-edge producer states. A truncated closure is a
+// knowingly incomplete generation, published as one, rather than a silent
+// divergence.
 //
 // Module manifests are not discovered — they join unconditionally when the
 // target holds them. A manifest states the repository's own module identity and
@@ -140,7 +142,9 @@ const (
 	ClosureCapFromDefault = "default"
 )
 
-// builderClosureCap bounds the closure fan-out, and names the bound it used.
+// builderClosureCap bounds the dependent half of the closure fan-out, and
+// names the bound it used. The read-only declared half is the independent
+// class cap computed by closureBudgets.
 //
 // A committed-base delta gets its OWN computed cap, sized off its change set,
 // because index.affected_by_reresolve_max was chosen against a different
@@ -208,6 +212,33 @@ func builderClosureCapSourceLabel(source string) string {
 	}
 }
 
+// closureCapLogFields returns the cap and truncation attribution fields for a
+// build that walked an affected closure (ClosureCap > 0). Kept separate from
+// closure/dependents/declared so logWorkingTreeBuild can preserve those three
+// size fields unconditionally on zero-cap edit-delta builds.
+func closureCapLogFields(report BuildReport) []zap.Field {
+	return []zap.Field{
+		zap.Int("cap", report.ClosureCap),
+		zap.String("cap_source", report.ClosureCapSource),
+		zap.Int("declared_cap", report.ClosureDeclaredCap),
+		zap.String("declared_cap_source", report.ClosureDeclaredCapSource),
+		zap.Bool("dependents_truncated", report.ClosureDependentsTruncated),
+		zap.Bool("declared_truncated", report.ClosureDeclaredTruncated),
+	}
+}
+
+// closureTruncationLogFields is the field set every lane logs when a build
+// cuts its closure. The builder's own warning, the checkout coordinator, and
+// the ref-view manager all describe the same report; one helper keeps them
+// from disagreeing about names or about which cap was hit.
+func closureTruncationLogFields(report BuildReport) []zap.Field {
+	return append([]zap.Field{
+		zap.Int("closure", report.ClosureFiles),
+		zap.Int("dependents", len(report.ClosureDependentPaths)),
+		zap.Int("declared", len(report.ClosureDeclaredPaths)),
+	}, closureCapLogFields(report)...)
+}
+
 // builderCommittedBaseClosureCap sizes one committed-base delta's resolution
 // corpus off the change it is built for, clamped to a floor and a ceiling so
 // the walk stays bounded at both ends.
@@ -222,6 +253,93 @@ func builderCommittedBaseClosureCap(changed int) int {
 	return sized
 }
 
+const (
+	// defaultDeclaredContextMax bounds the read-only declared half when
+	// index.declared_context_max is unset. It sits below the hard ceiling so a
+	// 1-file sparse build (commit layer, dedicated delta, ref view, or
+	// dirty-layer fallback) cannot parse thousands of context files by default.
+	defaultDeclaredContextMax = 1024
+	// hardDeclaredContextCeiling clamps the declared_context_max INPUT; the
+	// effective cap can exceed it through the dependent floor. Keep it independent of
+	// builderCommittedBaseClosureCeiling so retuning the dependent ceiling
+	// cannot silently move the declared ceiling.
+	hardDeclaredContextCeiling = 4096
+)
+
+const (
+	declaredCapSourceDefault           = "default"
+	declaredCapSourceConfigured        = "configured"
+	declaredCapSourceOperatorInherited = "operator_inherited"
+	declaredCapSourceDependentFloor    = "dependent_floor"
+	declaredCapSourceManifestFloor     = "manifest_floor"
+)
+
+// closureBudgets is one walk's admission arithmetic: two independent class
+// caps, no total.
+type closureBudgets struct {
+	dependents     int
+	declared       int
+	declaredSource string
+}
+
+// closureBudgets computes the two class caps. The split is ALWAYS on whenever
+// affectedClosureContext runs.
+//
+// Precedence: an explicit declared_context_max wins; otherwise an explicitly
+// set affected_by_reresolve_max <= 1024 acts as an inherited ceiling (mirroring
+// builderClosureCap's min(operator, sized) ceiling semantics so a lowered cap
+// stays bounded while a raised incremental knob > 1024 never crushes a
+// committed-base delta below 1024 to 200); otherwise the built-in 1024 default
+// applies. The declared cap is then floored at the dependent cap itself (never
+// min(limit, hard)) so no build gets a smaller declared budget than the
+// baseline, and at the existing non-seed root-manifest count so module identity
+// is never cut. The source always names the bound that set or raised the cap.
+//
+// The dependent cap keeps its identity-specific sizing in builderClosureCap;
+// do NOT gate the declared cap on BaseGenerationID > 0 or checkout-commit
+// identity. The declared half is identity-independent except for the floors
+// and the explicit-knob inheritance.
+func (b *SparseGenerationBuilder) closureBudgets(limit int, admittableManifestCount int) closureBudgets {
+	out := closureBudgets{dependents: limit}
+	ceiling := defaultDeclaredContextMax
+	out.declaredSource = declaredCapSourceDefault
+	// Treat an explicit index.affected_by_reresolve_max as a ceiling relative to
+	// the 1024 default (matching builderClosureCap's ceiling rule). Lowered or
+	// pinned caps (<= 1024) stay bounded at n; raised incremental caps (> 1024,
+	// e.g. per edit_serialization.go:867-869) stay at max(1024, limit) instead
+	// of downgrading committed-base deltas to their 200 change-sized cap.
+	if n := b.Config.AffectedByReresolveMax; n > 0 && n <= ceiling {
+		ceiling = n
+		out.declaredSource = declaredCapSourceOperatorInherited
+	}
+	// An explicit declared knob overrides both the default and the inherited old bound.
+	if n := b.Config.DeclaredContextMax; n > 0 {
+		ceiling = min(n, hardDeclaredContextCeiling)
+		out.declaredSource = declaredCapSourceConfigured
+	}
+	// Never tighten below the class this build used to share with the
+	// dependent half (M1). The floor is limit itself, not min(limit, hard):
+	// a 40-file commit sized 1280 keeps 1280, and an explicit >4096 dependent
+	// knob on checkout/dirty/ref keeps its declared capacity too.
+	if limit > ceiling {
+		ceiling = limit
+		out.declaredSource = declaredCapSourceDependentFloor
+		if b.Config.DeclaredContextMax <= 0 && b.Config.AffectedByReresolveMax == limit {
+			out.declaredSource = declaredCapSourceOperatorInherited
+		}
+	}
+	// Manifests carry the repository's module identity; the declared knob must
+	// never cut an admittable root manifest (M2). This is applied after the
+	// dependent floor so the larger of the two floors wins and the source
+	// names it.
+	if admittableManifestCount > ceiling {
+		ceiling = admittableManifestCount
+		out.declaredSource = declaredCapSourceManifestFloor
+	}
+	out.declared = ceiling
+	return out
+}
+
 func (b *SparseGenerationBuilder) affectedClosureContext(
 	ctx context.Context,
 	req BuildRequest,
@@ -232,8 +350,11 @@ func (b *SparseGenerationBuilder) affectedClosureContext(
 		return nil, err
 	}
 	limit, capSource := b.builderClosureCap(req)
+	provisional := b.closureBudgets(limit, 0)
 	report.ClosureCap = limit
 	report.ClosureCapSource = capSource
+	report.ClosureDeclaredCap = provisional.declared
+	report.ClosureDeclaredCapSource = provisional.declaredSource
 
 	seeds := make([]string, 0, len(present)+len(deleted))
 	for p := range present {
@@ -260,7 +381,6 @@ func (b *SparseGenerationBuilder) affectedClosureContext(
 		b:       b,
 		ctx:     ctx,
 		req:     req,
-		limit:   limit,
 		deleted: deleted,
 		seeds:   make(map[string]struct{}, len(seeds)),
 		chosen:  make(map[string]struct{}),
@@ -282,7 +402,19 @@ func (b *SparseGenerationBuilder) affectedClosureContext(
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	walk.markDeclared(walk.admitAll(manifests))
+	admittableManifests := 0
+	for graphPath := range manifests {
+		if _, seed := walk.seeds[graphPath]; !seed {
+			admittableManifests++
+		}
+	}
+	budgets := b.closureBudgets(limit, admittableManifests)
+	walk.limit, walk.declaredLimit = budgets.dependents, budgets.declared
+	report.ClosureCap = limit
+	report.ClosureDeclaredCap = budgets.declared
+	report.ClosureDeclaredCapSource = budgets.declaredSource
+	report.ClosureCapSource = capSource
+	walk.markDeclared(walk.admitAll(manifests, closureDeclared))
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -332,7 +464,8 @@ func (b *SparseGenerationBuilder) affectedClosureContext(
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	admittedDependents := walk.admitAll(dependents)
+	walk.knownDependents = dependents
+	admittedDependents := walk.admitAll(dependents, closureDependent)
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -340,7 +473,7 @@ func (b *SparseGenerationBuilder) affectedClosureContext(
 	// the same definitions the layer below bound them to. A dependent's clone
 	// counterpart is read for the same reason: its content did not change, so
 	// the pair re-derives only if both halves are in the corpus.
-	if len(admittedDependents) > 0 && !walk.truncated {
+	if len(admittedDependents) > 0 {
 		nodeIDs, err := builderSeedNodeIDsContext(ctx, req.Base, admittedDependents)
 		if err != nil {
 			return nil, err
@@ -349,7 +482,7 @@ func (b *SparseGenerationBuilder) affectedClosureContext(
 			return nil, err
 		}
 	}
-	walk.markDeclared(walk.admitAll(declared))
+	walk.markDeclared(walk.admitAll(declared, closureDeclared))
 	clock.lap("closure_forward_hop")
 
 	closure := append([]string(nil), walk.order...)
@@ -359,28 +492,43 @@ func (b *SparseGenerationBuilder) affectedClosureContext(
 	}
 	report.ClosureDeclaredPaths = walk.declaredPaths()
 	report.ClosureDependentPaths = walk.dependentPaths()
-	if walk.truncated {
-		report.ClosureTruncated = true
-		b.Logger.Warn("indexer: sparse generation closure truncated",
-			zap.String("repo", req.RepoPrefix),
-			zap.Int("closure", len(closure)),
-			zap.Int("cap", limit),
-			zap.String("cap_source", capSource))
-	}
 	report.ClosureFiles = len(closure)
 	report.ClosurePaths = closure
+	if walk.truncated() {
+		report.ClosureTruncated = true
+		report.ClosureDependentsTruncated = walk.dependentsTruncated
+		report.ClosureDeclaredTruncated = walk.declaredTruncated
+		fields := append([]zap.Field{
+			zap.String("repo", req.RepoPrefix),
+		}, closureTruncationLogFields(*report)...)
+		b.Logger.Warn("indexer: sparse generation closure truncated", fields...)
+	}
 	return closure, nil
 }
 
+// closureClass names which of a closure's two budgets an admission draws on.
+type closureClass uint8
+
+const (
+	// closureDependent is a file whose own payload the change can move.
+	closureDependent closureClass = iota
+	// closureDeclared is read-only context: read for resolution, withheld from
+	// the generation.
+	closureDeclared
+)
+
 // closureWalk is one build's closure in progress: what it has admitted, whether
-// the cap cut it short, and the per-build index the walk answers its import
+// a class cap cut it short, and the per-build index the walk answers its import
 // lookups from.
 type closureWalk struct {
-	b     *SparseGenerationBuilder
-	ctx   context.Context
-	err   error
-	req   BuildRequest
-	limit int
+	b   *SparseGenerationBuilder
+	ctx context.Context
+	err error
+	req BuildRequest
+	// limit bounds the dependent class; declaredLimit bounds the declared
+	// class. Both are positive whenever affectedClosureContext constructs the walk.
+	limit         int
+	declaredLimit int
 
 	// seeds are the graph paths of the change set. They are never admitted —
 	// the caller already carries them — but they are also never re-offered.
@@ -389,9 +537,19 @@ type closureWalk struct {
 	// deleted cannot be re-derived, whatever still points at it.
 	deleted map[string]struct{}
 
-	chosen    map[string]struct{}
-	order     []string
-	truncated bool
+	chosen map[string]struct{}
+	order  []string
+	// chosenDependents and chosenDeclared are per-class admission counts.
+	chosenDependents int
+	chosenDeclared   int
+	// dependentsTruncated and declaredTruncated name which class was cut.
+	dependentsTruncated bool
+	declaredTruncated   bool
+	// knownDependents is the complete dependent map collected before the
+	// admission rounds. Classification is sticky: a path in it is never
+	// admitted or marked as declared, even when the declared round runs after
+	// the dependent cap cut.
+	knownDependents map[string]struct{}
 	// declared is the repo-relative subset of order admitted as declared
 	// context: read by the pass, withheld from the generation unconditionally.
 	declared map[string]struct{}
@@ -420,11 +578,26 @@ type closureWalk struct {
 	qualNamesComplete bool
 }
 
+func (w *closureWalk) truncated() bool {
+	return w.dependentsTruncated || w.declaredTruncated
+}
+
 // admit offers one graph path to the closure. It reports whether the path
 // joined, which is what makes the caller's frontier the NEWLY admitted set
 // rather than everything seen.
-func (w *closureWalk) admit(graphPath string) bool {
-	if graphPath == "" || w.truncated {
+func (w *closureWalk) admit(graphPath string, class closureClass) bool {
+	if class == closureDeclared {
+		if _, dep := w.knownDependents[graphPath]; dep {
+			class = closureDependent
+		}
+	}
+	if graphPath == "" {
+		return false
+	}
+	if class == closureDeclared && w.declaredTruncated {
+		return false
+	}
+	if class != closureDeclared && w.dependentsTruncated {
 		return false
 	}
 	if _, seed := w.seeds[graphPath]; seed {
@@ -451,19 +624,32 @@ func (w *closureWalk) admit(graphPath string) bool {
 		// would fail.
 		return false
 	}
-	if len(w.chosen) >= w.limit {
-		w.truncated = true
-		return false
+	switch class {
+	case closureDeclared:
+		if w.chosenDeclared >= w.declaredLimit {
+			w.declaredTruncated = true
+			return false
+		}
+	default:
+		if w.chosenDependents >= w.limit {
+			w.dependentsTruncated = true
+			return false
+		}
 	}
 	w.chosen[graphPath] = struct{}{}
 	w.order = append(w.order, rel)
+	if class == closureDeclared {
+		w.chosenDeclared++
+	} else {
+		w.chosenDependents++
+	}
 	return true
 }
 
 // admitAll offers a whole round's candidates in sorted order and returns the
 // graph paths that joined. Sorting is what makes a truncated closure the same
 // closure on every build of the same inputs.
-func (w *closureWalk) admitAll(candidates map[string]struct{}) []string {
+func (w *closureWalk) admitAll(candidates map[string]struct{}, class closureClass) []string {
 	if len(candidates) == 0 {
 		return nil
 	}
@@ -474,7 +660,7 @@ func (w *closureWalk) admitAll(candidates map[string]struct{}) []string {
 	sort.Strings(offered)
 	var taken []string
 	for _, graphPath := range offered {
-		if w.admit(graphPath) {
+		if w.admit(graphPath, class) {
 			taken = append(taken, graphPath)
 		}
 	}
@@ -484,6 +670,9 @@ func (w *closureWalk) admitAll(candidates map[string]struct{}) []string {
 // markDeclared records graph paths the walk just admitted as declared context.
 func (w *closureWalk) markDeclared(graphPaths []string) {
 	for _, graphPath := range graphPaths {
+		if _, dep := w.knownDependents[graphPath]; dep {
+			continue
+		}
 		rel, owned := builderRelPath(w.req.RepoPrefix, graphPath)
 		if !owned {
 			continue
@@ -578,10 +767,11 @@ func (w *closureWalk) collectIntroduced(
 	accounted := w.baseAccountedNames(graphPaths)
 
 	refs := closureRefs{
-		names:    map[string]struct{}{},
-		imports:  map[string]map[string]struct{}{},
-		defines:  map[string]struct{}{},
-		semantic: &semantic,
+		names:         map[string]struct{}{},
+		imports:       map[string]map[string]struct{}{},
+		defines:       map[string]struct{}{},
+		semantic:      &semantic,
+		markdownLinks: map[string]struct{}{},
 	}
 	if w.err != nil {
 		return semantic
@@ -650,6 +840,16 @@ func (w *closureWalk) collectIntroduced(
 	for _, importPath := range imports {
 		for _, graphPath := range w.importedFiles(importPath, refs.importCallers(importPath)) {
 			out[graphPath] = struct{}{}
+		}
+	}
+	if len(refs.markdownLinks) > 0 {
+		// resolveImport binds a Markdown path link by joining it with its file's folder, not by the cascade.
+		w.buildDirIndexes()
+		for rel := range refs.markdownLinks {
+			graphPath := builderGraphPath(w.req.RepoPrefix, rel)
+			if _, ok := w.fileIndex[graphPath]; ok {
+				out[graphPath] = struct{}{}
+			}
 		}
 	}
 	return semantic
@@ -1247,6 +1447,8 @@ type closureRefs struct {
 	// what attributes each import path to its importer.
 	current  string
 	semantic *builderSemanticTarget
+	// markdownLinks holds the repo-relative files that Markdown path links name.
+	markdownLinks map[string]struct{}
 }
 
 // addImport records one import specifier against the file currently being
@@ -1305,6 +1507,11 @@ func (r *closureRefs) collect(result *parser.ExtractionResult) {
 		}
 		r.addEndpoint(edge.From)
 		r.addEndpoint(edge.To)
+		if target, _ := edge.Meta[graph.MarkdownPathLinkMeta].(string); target != "" && !strings.HasPrefix(target, "/") && r.markdownLinks != nil {
+			if rel := closureJoinRelative(path.Dir(r.current), target); rel != "" {
+				r.markdownLinks[rel] = struct{}{}
+			}
+		}
 	}
 }
 

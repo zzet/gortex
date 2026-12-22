@@ -52,7 +52,7 @@ func (s *Server) handleGetRepoOutline(ctx context.Context, req mcp.CallToolReque
 	if err != nil {
 		return nil, err
 	}
-	if cacheable {
+	if cacheable && payload["status"] != "analysis_pending" {
 		if after, valid := s.outlineCacheKey(reader, graph.NodeScope{WorkspaceID: opts.WorkspaceID, ProjectID: opts.ProjectID, RepoAllow: opts.RepoAllow}, bound); valid && after == key && ctx.Err() == nil && contractCoreReadError(ctx) == nil {
 			s.outlineResponses.put(key, payload)
 		}
@@ -231,10 +231,11 @@ func (s *Server) buildRepoOutline(ctx context.Context, reader graph.Reader, opts
 
 	// Communities — top N by member count, filtered to communities
 	// with at least one member inside the session's workspace.
+	availability := s.ensureAnalysis()
 	communitiesSection := map[string]any{"count": 0}
-	if prepared != nil && prepared.communities != nil {
+	if prepared != nil && prepared.communities != nil && availability.Ready {
 		communitiesSection = prepared.communities
-	} else {
+	} else if availability.Ready {
 		var comms *analysis.CommunityResult
 		generationCommunities := false
 		if aggregated != nil {
@@ -271,7 +272,10 @@ func (s *Server) buildRepoOutline(ctx context.Context, reader graph.Reader, opts
 	// threshold to ensure we get the top N regardless of repo size.
 	// Post-filtered to the session's workspace.
 	hotspotsSection := []map[string]any{}
-	hs := s.outlineHotspots()
+	var hs []analysis.HotspotEntry
+	if availability.Ready {
+		hs = s.outlineHotspots()
+	}
 	for i, h := range hs {
 		if len(hotspotsSection) >= topHotspotsN {
 			break
@@ -345,13 +349,17 @@ func (s *Server) buildRepoOutline(ctx context.Context, reader graph.Reader, opts
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	return map[string]any{
+	out := map[string]any{
 		"summary":             summary,
 		"communities":         communitiesSection,
 		"hotspots":            hotspotsSection,
 		"most_imported_files": imported,
 		"entry_points":        entries,
-	}, nil
+	}
+	if !availability.Ready {
+		availability.markPending(out, "communities", "hotspots")
+	}
+	return out, nil
 }
 
 // outlineCommunitySection shares the exact legacy ranking/tie behavior with

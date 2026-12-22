@@ -1,7 +1,9 @@
 package store_sqlite
 
 import (
+	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"strings"
 
@@ -28,71 +30,119 @@ func analysisPlaceholders(count int) string {
 }
 
 func (s *Store) LoadActiveAnalysisHeader(formatVersion uint32) (graph.AnalysisGenerationHeader, bool, error) {
-	s.writeMu.Lock()
-	defer s.writeMu.Unlock()
-	tx, err := s.beginAnalysisWrite()
+	ctx := s.readContext()
+	// Sample before the SQLite snapshot can see the active pointer. A graph
+	// write can invalidate that pointer while this reader still sees its old
+	// snapshot, so never stamp the header with a revision sampled afterward.
+	revision := s.analysisRevision()
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
 		return graph.AnalysisGenerationHeader{}, false, err
 	}
-	committed := false
-	defer func() {
-		if !committed {
-			_ = tx.Rollback()
-		}
-	}()
-	var generationID int64
-	if err := tx.QueryRow(
-		`SELECT generation_id FROM analysis_active_generation WHERE view_gen = ? AND slot = 1`,
-		s.viewGen,
-	).Scan(&generationID); err != nil {
-		if err == sql.ErrNoRows {
-			return graph.AnalysisGenerationHeader{}, false, nil
-		}
+	defer func() { _ = tx.Rollback() }()
+	generationID, owned, err := s.activeAnalysisPointer(ctx, tx)
+	if err == sql.ErrNoRows {
+		return graph.AnalysisGenerationHeader{}, false, nil
+	}
+	if err != nil {
 		return graph.AnalysisGenerationHeader{}, false, err
 	}
-	header, state, err := loadAnalysisGenerationHeaderTx(tx, generationID)
-	if err == nil && state == analysisGenerationReady && header.FormatVersion == formatVersion {
-		header, err = validateAnalysisGenerationTx(tx, generationID)
+	header, found, err := readAnalysisHeader(ctx, tx, generationID, owned, formatVersion)
+	var corruption invalidAnalysisGeneration
+	if errors.As(err, &corruption) {
+		// Release the read snapshot before joining the writer lane. The
+		// writer rechecks the exact pointer and defect before clearing it.
+		if err := tx.Rollback(); err != nil {
+			return graph.AnalysisGenerationHeader{}, false, err
+		}
+		return graph.AnalysisGenerationHeader{}, false, s.clearCorruptActiveAnalysis(ctx, generationID, formatVersion)
 	}
-	if err != nil || state != analysisGenerationReady {
-		reason := err
-		if reason == nil {
-			reason = fmt.Errorf("state is %d, want ready", state)
-		}
-		if _, clearErr := tx.Exec(`DELETE FROM analysis_active_generation WHERE view_gen = ? AND slot = 1 AND generation_id = ?`, s.viewGen, generationID); clearErr != nil {
-			return graph.AnalysisGenerationHeader{}, false, clearErr
-		}
-		if _, staleErr := tx.Exec(`UPDATE analysis_generations SET state = ? WHERE generation_id = ?`, analysisGenerationStale, generationID); staleErr != nil {
-			return graph.AnalysisGenerationHeader{}, false, staleErr
-		}
-		// analysisGenerationPresent is the mutation hot path's latch and it
-		// lives on the shared storeCore, so it may only be cleared once NO
-		// view's pointer remains. Dropping it because this view's pointer went
-		// away would let the next graph mutation skip durable invalidation
-		// while another view still has an active analysis — the one way a
-		// restart could resurrect stale analysis.
-		remaining, remainingErr := analysisPointerPresentTx(tx)
-		if remainingErr != nil {
-			return graph.AnalysisGenerationHeader{}, false, remainingErr
-		}
-		if commitErr := tx.Commit(); commitErr != nil {
-			return graph.AnalysisGenerationHeader{}, false, commitErr
-		}
-		committed = true
-		s.analysisGenerationPresent = remaining
-		return graph.AnalysisGenerationHeader{}, false, fmt.Errorf("%w: generation %d: %v", graph.ErrAnalysisGenerationCorrupt, generationID, reason)
-	}
-	if header.FormatVersion != formatVersion {
-		return graph.AnalysisGenerationHeader{}, false, nil
+	if err != nil || !found {
+		return graph.AnalysisGenerationHeader{}, false, err
 	}
 	if err := tx.Commit(); err != nil {
 		return graph.AnalysisGenerationHeader{}, false, err
 	}
-	committed = true
-	// A persisted build revision belongs to the previous process after reopen.
-	// Return the current process revision as the publication receipt instead.
-	header.GraphRevision = s.analysisRevision()
+	if s.analysisRevision() != revision {
+		return graph.AnalysisGenerationHeader{}, false, nil
+	}
+	// The persisted build revision can belong to a prior process. Its durable
+	// pointer and this process revision form the receipt for publication.
+	header.GraphRevision = revision
 	return header, true, nil
+}
+
+func (s *Store) activeAnalysisPointer(ctx context.Context, tx *sql.Tx) (generationID int64, owned bool, err error) {
+	err = tx.QueryRowContext(ctx, `
+		SELECT a.generation_id, COALESCE(g.view_gen = a.view_gen, 0)
+		FROM analysis_active_generation a
+		LEFT JOIN analysis_generations g ON g.generation_id = a.generation_id
+		WHERE a.view_gen = ? AND a.slot = 1`, s.viewGen).Scan(&generationID, &owned)
+	return generationID, owned, err
+}
+
+func readAnalysisHeader(ctx context.Context, tx *sql.Tx, generationID int64, owned bool, formatVersion uint32) (graph.AnalysisGenerationHeader, bool, error) {
+	if !owned {
+		return graph.AnalysisGenerationHeader{}, false, invalidAnalysisGeneration("manifest missing from the active view")
+	}
+	header, state, err := loadAnalysisGenerationHeaderTxContext(ctx, tx, generationID)
+	if err != nil {
+		return graph.AnalysisGenerationHeader{}, false, err
+	}
+	if state != analysisGenerationReady {
+		return graph.AnalysisGenerationHeader{}, false, invalidAnalysisGeneration(fmt.Sprintf("state is %d, want ready", state))
+	}
+	if header.FormatVersion != formatVersion {
+		return graph.AnalysisGenerationHeader{}, false, nil
+	}
+	header, err = validateAnalysisGenerationTxContext(ctx, tx, generationID)
+	return header, err == nil, err
+}
+
+func (s *Store) clearCorruptActiveAnalysis(ctx context.Context, generationID int64, formatVersion uint32) (err error) {
+	if err := s.writeMu.LockContext(ctx); err != nil {
+		return err
+	}
+	defer s.writeMu.Unlock()
+	owner, err := s.beginOwnedAnalysisWrite(ctx)
+	if err != nil {
+		return err
+	}
+	defer owner.finish(&err)
+	tx := owner.tx
+	current, owned, err := s.activeAnalysisPointer(ctx, tx)
+	if err == sql.ErrNoRows {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if current != generationID {
+		return nil
+	}
+	_, _, err = readAnalysisHeader(ctx, tx, generationID, owned, formatVersion)
+	var corruption invalidAnalysisGeneration
+	if !errors.As(err, &corruption) {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM analysis_active_generation WHERE view_gen = ? AND slot = 1 AND generation_id = ?`, s.viewGen, generationID); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE analysis_generations SET state = ? WHERE view_gen = ? AND generation_id = ?`, analysisGenerationStale, s.viewGen, generationID); err != nil {
+		return err
+	}
+	// Other views' pointers and unfinished builders still need the next
+	// graph write to run durable invalidation.
+	var remaining bool
+	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM analysis_active_generation LIMIT 1)
+		OR EXISTS(SELECT 1 FROM analysis_generations WHERE state = ? LIMIT 1)`, analysisGenerationBuilding).Scan(&remaining); err != nil {
+		return err
+	}
+	if err := owner.commit(ctx); err != nil {
+		return err
+	}
+	s.analysisGenerationPresent = remaining
+	return fmt.Errorf("%w: generation %d: %v", graph.ErrAnalysisGenerationCorrupt, generationID, corruption)
 }
 
 // ensureAnalysisGenerationReadableLocked is the single gate every bounded
@@ -101,8 +151,17 @@ func (s *Store) LoadActiveAnalysisHeader(formatVersion uint32) (graph.AnalysisGe
 // for this handle, it describes a different corpus, so it reads as inactive
 // rather than as a hit.
 func (s *Store) ensureAnalysisGenerationReadableLocked(generationID int64) error {
+	return s.ensureAnalysisGenerationReadable(s.readContext(), s.db, generationID)
+}
+
+type analysisReadQueryer interface {
+	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
+	QueryRowContext(context.Context, string, ...any) *sql.Row
+}
+
+func (s *Store) ensureAnalysisGenerationReadable(ctx context.Context, reader analysisReadQueryer, generationID int64) error {
 	var one int
-	err := s.db.QueryRowContext(s.readContext(), `
+	err := reader.QueryRowContext(ctx, `
 		SELECT 1 FROM analysis_active_generation a
 		JOIN analysis_generations g ON g.generation_id = a.generation_id
 		WHERE a.view_gen = ? AND a.slot = 1 AND a.generation_id = ? AND g.state = ?`,
@@ -111,17 +170,6 @@ func (s *Store) ensureAnalysisGenerationReadableLocked(generationID int64) error
 		return graph.ErrAnalysisGenerationInactive
 	}
 	return err
-}
-
-// analysisPointerPresentTx reports whether any view generation still has an
-// active analysis pointer. It is the durable half of the shared
-// analysisGenerationPresent latch.
-func analysisPointerPresentTx(tx *sql.Tx) (bool, error) {
-	var present int
-	if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM analysis_active_generation LIMIT 1)`).Scan(&present); err != nil {
-		return false, err
-	}
-	return present != 0, nil
 }
 
 func scanAnalysisNode(scanner interface{ Scan(...any) error }) (graph.AnalysisNodeMetric, error) {
@@ -139,9 +187,23 @@ func (s *Store) AnalysisNodeMetrics(generationID int64, nodeIDs []string) ([]gra
 	if err != nil || len(ids) == 0 {
 		return nil, err
 	}
-	s.writeMu.Lock()
-	defer s.writeMu.Unlock()
-	return s.analysisNodeMetricsLocked(generationID, ids)
+	ctx := s.readContext()
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if err := s.ensureAnalysisGenerationReadable(ctx, tx, generationID); err != nil {
+		return nil, err
+	}
+	rows, err := readAnalysisNodeMetrics(ctx, tx, generationID, ids)
+	if err != nil {
+		return rows, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return rows, nil
 }
 
 // TryAnalysisNodeMetrics omits this optional ranking signal when a writer is
@@ -155,19 +217,19 @@ func (s *Store) TryAnalysisNodeMetrics(generationID int64, nodeIDs []string) ([]
 		return nil, graph.ErrAnalysisStoreBusy
 	}
 	defer s.writeMu.Unlock()
-	return s.analysisNodeMetricsLocked(generationID, ids)
-}
-
-func (s *Store) analysisNodeMetricsLocked(generationID int64, ids []string) ([]graph.AnalysisNodeMetric, error) {
 	if err := s.ensureAnalysisGenerationReadableLocked(generationID); err != nil {
 		return nil, err
 	}
+	return readAnalysisNodeMetrics(context.Background(), s.db, generationID, ids)
+}
+
+func readAnalysisNodeMetrics(ctx context.Context, reader analysisReadQueryer, generationID int64, ids []string) ([]graph.AnalysisNodeMetric, error) {
 	args := make([]any, 0, len(ids)+1)
 	args = append(args, generationID)
 	for _, id := range ids {
 		args = append(args, id)
 	}
-	rows, err := s.db.Query(`
+	rows, err := reader.QueryContext(ctx, `
 		SELECT id, node_id, community_id, pagerank, authority, hub
 		FROM analysis_nodes
 		WHERE generation_id = ? AND node_id IN (`+analysisPlaceholders(len(ids))+`)
@@ -192,12 +254,16 @@ func (s *Store) ListAnalysisNodeMetrics(generationID int64, limit int, cursorNod
 	if err != nil {
 		return nil, "", err
 	}
-	s.writeMu.Lock()
-	defer s.writeMu.Unlock()
-	if err := s.ensureAnalysisGenerationReadableLocked(generationID); err != nil {
+	ctx := s.readContext()
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
 		return nil, "", err
 	}
-	rows, err := s.db.Query(`
+	defer func() { _ = tx.Rollback() }()
+	if err := s.ensureAnalysisGenerationReadable(ctx, tx, generationID); err != nil {
+		return nil, "", err
+	}
+	rows, err := tx.QueryContext(ctx, `
 		SELECT id, node_id, community_id, pagerank, authority, hub
 		FROM analysis_nodes WHERE generation_id = ? AND node_id > ?
 		ORDER BY node_id LIMIT ?`, generationID, cursorNodeID, limit+1)
@@ -216,12 +282,28 @@ func (s *Store) ListAnalysisNodeMetrics(generationID int64, limit int, cursorNod
 	if err := rows.Err(); err != nil {
 		return nil, "", err
 	}
+	if err := tx.Commit(); err != nil {
+		return nil, "", err
+	}
 	next := ""
 	if len(items) > limit {
 		items = items[:limit]
 		next = items[len(items)-1].NodeID
 	}
 	return items, next, nil
+}
+
+// beginAnalysisRead holds the active generation and its payload in one read snapshot.
+func (s *Store) beginAnalysisRead(ctx context.Context, generationID int64) (*sql.Tx, error) {
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return nil, err
+	}
+	if err := s.ensureAnalysisGenerationReadable(ctx, tx, generationID); err != nil {
+		_ = tx.Rollback()
+		return nil, err
+	}
+	return tx, nil
 }
 
 func analysisMetricColumn(metric graph.AnalysisMetric) (string, error) {
@@ -260,9 +342,20 @@ func (s *Store) TopAnalysisNodeMetrics(generationID int64, metric graph.Analysis
 	if cursor != nil && (!validAnalysisFloat(cursor.Score) || cursor.RowID <= 0) {
 		return nil, nil, fmt.Errorf("analysis generation: invalid metric cursor")
 	}
-	s.writeMu.Lock()
-	defer s.writeMu.Unlock()
-	return s.topAnalysisNodeMetricsLocked(generationID, metric, column, limit, cursor)
+	ctx := s.readContext()
+	tx, err := s.beginAnalysisRead(ctx, generationID)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	items, next, err := readTopAnalysisNodeMetrics(ctx, tx, generationID, metric, column, limit, cursor)
+	if err != nil {
+		return nil, nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, nil, err
+	}
+	return items, next, nil
 }
 
 // TryTopAnalysisNodeMetrics is the non-blocking counterpart used to fill a
@@ -283,13 +376,13 @@ func (s *Store) TryTopAnalysisNodeMetrics(generationID int64, metric graph.Analy
 		return nil, nil, graph.ErrAnalysisStoreBusy
 	}
 	defer s.writeMu.Unlock()
-	return s.topAnalysisNodeMetricsLocked(generationID, metric, column, limit, cursor)
-}
-
-func (s *Store) topAnalysisNodeMetricsLocked(generationID int64, metric graph.AnalysisMetric, column string, limit int, cursor *graph.AnalysisMetricCursor) ([]graph.AnalysisNodeMetric, *graph.AnalysisMetricCursor, error) {
 	if err := s.ensureAnalysisGenerationReadableLocked(generationID); err != nil {
 		return nil, nil, err
 	}
+	return readTopAnalysisNodeMetrics(context.Background(), s.db, generationID, metric, column, limit, cursor)
+}
+
+func readTopAnalysisNodeMetrics(ctx context.Context, reader analysisReadQueryer, generationID int64, metric graph.AnalysisMetric, column string, limit int, cursor *graph.AnalysisMetricCursor) ([]graph.AnalysisNodeMetric, *graph.AnalysisMetricCursor, error) {
 	query := `SELECT id, node_id, community_id, pagerank, authority, hub FROM analysis_nodes WHERE generation_id = ?`
 	args := []any{generationID}
 	if cursor != nil {
@@ -298,7 +391,7 @@ func (s *Store) topAnalysisNodeMetricsLocked(generationID int64, metric graph.An
 	}
 	query += ` ORDER BY ` + column + ` DESC, id ASC LIMIT ?`
 	args = append(args, limit+1)
-	rows, err := s.db.Query(query, args...)
+	rows, err := reader.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -328,12 +421,13 @@ func (s *Store) ListAnalysisCommunitySummaries(generationID int64, limit int, cu
 	if err != nil {
 		return nil, "", err
 	}
-	s.writeMu.Lock()
-	defer s.writeMu.Unlock()
-	if err := s.ensureAnalysisGenerationReadableLocked(generationID); err != nil {
+	ctx := s.readContext()
+	tx, err := s.beginAnalysisRead(ctx, generationID)
+	if err != nil {
 		return nil, "", err
 	}
-	rows, err := s.db.QueryContext(s.readContext(), `
+	defer func() { _ = tx.Rollback() }()
+	rows, err := tx.QueryContext(ctx, `
 		SELECT community_id, label, hub, parent_id, size, cohesion
 		FROM analysis_communities WHERE generation_id = ? AND community_id > ?
 		ORDER BY community_id LIMIT ?`, generationID, cursorID, limit+1)
@@ -361,13 +455,16 @@ func (s *Store) ListAnalysisCommunitySummaries(generationID int64, limit int, cu
 		items = items[:limit]
 		next = items[len(items)-1].ID
 	}
-	if err := s.loadAnalysisCommunityFilesLocked(generationID, items); err != nil {
+	if err := loadAnalysisCommunityFiles(ctx, tx, generationID, items); err != nil {
+		return nil, "", err
+	}
+	if err := tx.Commit(); err != nil {
 		return nil, "", err
 	}
 	return items, next, nil
 }
 
-func (s *Store) loadAnalysisCommunityFilesLocked(generationID int64, items []graph.AnalysisCommunitySummary) error {
+func loadAnalysisCommunityFiles(ctx context.Context, tx *sql.Tx, generationID int64, items []graph.AnalysisCommunitySummary) error {
 	if len(items) == 0 {
 		return nil
 	}
@@ -378,7 +475,7 @@ func (s *Store) loadAnalysisCommunityFilesLocked(generationID int64, items []gra
 		args = append(args, items[i].ID)
 		positions[items[i].ID] = i
 	}
-	rows, err := s.db.QueryContext(s.readContext(), `
+	rows, err := tx.QueryContext(ctx, `
 		SELECT community_id, file_path FROM analysis_community_files
 		WHERE generation_id = ? AND community_id IN (`+analysisPlaceholders(len(items))+`)
 		ORDER BY community_id, ordinal`, args...)
@@ -404,12 +501,13 @@ func (s *Store) AnalysisCommunityMembers(generationID int64, communityID string,
 	if err != nil {
 		return nil, "", err
 	}
-	s.writeMu.Lock()
-	defer s.writeMu.Unlock()
-	if err := s.ensureAnalysisGenerationReadableLocked(generationID); err != nil {
+	ctx := s.readContext()
+	tx, err := s.beginAnalysisRead(ctx, generationID)
+	if err != nil {
 		return nil, "", err
 	}
-	rows, err := s.db.QueryContext(s.readContext(), `
+	defer func() { _ = tx.Rollback() }()
+	rows, err := tx.QueryContext(ctx, `
 		SELECT id, node_id, community_id, pagerank, authority, hub
 		FROM analysis_nodes
 		WHERE generation_id = ? AND community_id = ? AND node_id > ?
@@ -434,6 +532,9 @@ func (s *Store) AnalysisCommunityMembers(generationID int64, communityID string,
 		items = items[:limit]
 		next = items[len(items)-1].NodeID
 	}
+	if err := tx.Commit(); err != nil {
+		return nil, "", err
+	}
 	return items, next, nil
 }
 
@@ -442,12 +543,13 @@ func (s *Store) ListAnalysisProcessSummaries(generationID int64, limit int, curs
 	if err != nil {
 		return nil, "", err
 	}
-	s.writeMu.Lock()
-	defer s.writeMu.Unlock()
-	if err := s.ensureAnalysisGenerationReadableLocked(generationID); err != nil {
+	ctx := s.readContext()
+	tx, err := s.beginAnalysisRead(ctx, generationID)
+	if err != nil {
 		return nil, "", err
 	}
-	rows, err := s.db.Query(`
+	defer func() { _ = tx.Rollback() }()
+	rows, err := tx.QueryContext(ctx, `
 		SELECT process_id, name, entry_point, step_count, score, truncated
 		FROM analysis_processes WHERE generation_id = ? AND process_id > ?
 		ORDER BY process_id LIMIT ?`, generationID, cursorID, limit+1)
@@ -477,13 +579,16 @@ func (s *Store) ListAnalysisProcessSummaries(generationID int64, limit int, curs
 		items = items[:limit]
 		next = items[len(items)-1].ID
 	}
-	if err := s.loadAnalysisProcessFilesLocked(generationID, items); err != nil {
+	if err := loadAnalysisProcessFiles(ctx, tx, generationID, items); err != nil {
+		return nil, "", err
+	}
+	if err := tx.Commit(); err != nil {
 		return nil, "", err
 	}
 	return items, next, nil
 }
 
-func (s *Store) loadAnalysisProcessFilesLocked(generationID int64, items []graph.AnalysisProcessSummary) error {
+func loadAnalysisProcessFiles(ctx context.Context, tx *sql.Tx, generationID int64, items []graph.AnalysisProcessSummary) error {
 	if len(items) == 0 {
 		return nil
 	}
@@ -494,7 +599,7 @@ func (s *Store) loadAnalysisProcessFilesLocked(generationID int64, items []graph
 		args = append(args, items[i].ID)
 		positions[items[i].ID] = i
 	}
-	rows, err := s.db.Query(`
+	rows, err := tx.QueryContext(ctx, `
 		SELECT process_id, file_path FROM analysis_process_files
 		WHERE generation_id = ? AND process_id IN (`+analysisPlaceholders(len(items))+`)
 		ORDER BY process_id, ordinal`, args...)
@@ -522,12 +627,13 @@ func (s *Store) AnalysisProcessSteps(generationID int64, processID string, limit
 	if err != nil {
 		return nil, cursorOrdinal, err
 	}
-	s.writeMu.Lock()
-	defer s.writeMu.Unlock()
-	if err := s.ensureAnalysisGenerationReadableLocked(generationID); err != nil {
+	ctx := s.readContext()
+	tx, err := s.beginAnalysisRead(ctx, generationID)
+	if err != nil {
 		return nil, cursorOrdinal, err
 	}
-	rows, err := s.db.Query(`
+	defer func() { _ = tx.Rollback() }()
+	rows, err := tx.QueryContext(ctx, `
 		SELECT s.process_id, n.node_id, s.ordinal, s.depth
 		FROM analysis_process_steps s JOIN analysis_nodes n ON n.id = s.node_rowid
 		WHERE s.generation_id = ? AND s.process_id = ? AND s.ordinal > ?
@@ -552,6 +658,9 @@ func (s *Store) AnalysisProcessSteps(generationID int64, processID string, limit
 		items = items[:limit]
 		next = items[len(items)-1].Ordinal
 	}
+	if err := tx.Commit(); err != nil {
+		return nil, cursorOrdinal, err
+	}
 	return items, next, nil
 }
 
@@ -560,17 +669,18 @@ func (s *Store) AnalysisProcessesForNodes(generationID int64, nodeIDs []string) 
 	if err != nil || len(ids) == 0 {
 		return nil, err
 	}
-	s.writeMu.Lock()
-	defer s.writeMu.Unlock()
-	if err := s.ensureAnalysisGenerationReadableLocked(generationID); err != nil {
+	ctx := s.readContext()
+	tx, err := s.beginAnalysisRead(ctx, generationID)
+	if err != nil {
 		return nil, err
 	}
+	defer func() { _ = tx.Rollback() }()
 	args := make([]any, 0, len(ids)+1)
 	args = append(args, generationID)
 	for _, id := range ids {
 		args = append(args, id)
 	}
-	rows, err := s.db.Query(`
+	rows, err := tx.QueryContext(ctx, `
 		SELECT DISTINCT n.node_id, s.process_id
 		FROM analysis_process_steps s JOIN analysis_nodes n ON n.id = s.node_rowid
 		WHERE s.generation_id = ? AND n.node_id IN (`+analysisPlaceholders(len(ids))+`)
@@ -587,7 +697,13 @@ func (s *Store) AnalysisProcessesForNodes(generationID int64, nodeIDs []string) 
 		}
 		items = append(items, item)
 	}
-	return items, rows.Err()
+	if err := rows.Err(); err != nil {
+		return items, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return items, nil
 }
 
 func validAnalysisConceptDirection(direction graph.AnalysisConceptDirection) bool {
@@ -602,15 +718,23 @@ func (s *Store) AnalysisConcepts(generationID int64, tokens []string, direction 
 	if err != nil || len(ordered) == 0 {
 		return graph.AnalysisConceptQueryResult{}, err
 	}
-	s.writeMu.Lock()
-	defer s.writeMu.Unlock()
-	if err := s.ensureAnalysisGenerationReadableLocked(generationID); err != nil {
+	ctx := s.readContext()
+	tx, err := s.beginAnalysisRead(ctx, generationID)
+	if err != nil {
 		return graph.AnalysisConceptQueryResult{}, err
 	}
-	return s.analysisConceptsLocked(generationID, ordered, direction)
+	defer func() { _ = tx.Rollback() }()
+	result, err := readAnalysisConcepts(ctx, tx, generationID, ordered, direction)
+	if err != nil {
+		return result, err
+	}
+	if err := tx.Commit(); err != nil {
+		return graph.AnalysisConceptQueryResult{}, err
+	}
+	return result, nil
 }
 
-func (s *Store) analysisConceptsLocked(generationID int64, tokens []string, direction graph.AnalysisConceptDirection) (graph.AnalysisConceptQueryResult, error) {
+func readAnalysisConcepts(ctx context.Context, tx *sql.Tx, generationID int64, tokens []string, direction graph.AnalysisConceptDirection) (graph.AnalysisConceptQueryResult, error) {
 	result := graph.AnalysisConceptQueryResult{Concepts: make([]graph.AnalysisConcept, len(tokens))}
 	positions := make(map[string]int, len(tokens))
 	args := make([]any, 0, len(tokens)+1)
@@ -620,7 +744,7 @@ func (s *Store) analysisConceptsLocked(generationID int64, tokens []string, dire
 		positions[token] = i
 		args = append(args, token)
 	}
-	rows, err := s.db.Query(`SELECT token, in_vocabulary FROM analysis_concepts WHERE generation_id = ? AND token IN (`+analysisPlaceholders(len(tokens))+`)`, args...)
+	rows, err := tx.QueryContext(ctx, `SELECT token, in_vocabulary FROM analysis_concepts WHERE generation_id = ? AND token IN (`+analysisPlaceholders(len(tokens))+`)`, args...)
 	if err != nil {
 		return graph.AnalysisConceptQueryResult{}, err
 	}
@@ -644,7 +768,7 @@ func (s *Store) analysisConceptsLocked(generationID int64, tokens []string, dire
 	if direction == graph.AnalysisConceptReverse {
 		column = "related_token"
 	}
-	relationRows, err := s.db.Query(`
+	relationRows, err := tx.QueryContext(ctx, `
 		SELECT token, related_token, rank FROM analysis_concept_relations
 		WHERE generation_id = ? AND `+column+` IN (`+analysisPlaceholders(len(tokens))+`)
 		ORDER BY token, rank, related_token`, args...)
@@ -667,12 +791,13 @@ func (s *Store) ListAnalysisConcepts(generationID int64, limit int, cursorToken 
 	if err != nil {
 		return graph.AnalysisConceptQueryResult{}, "", err
 	}
-	s.writeMu.Lock()
-	defer s.writeMu.Unlock()
-	if err := s.ensureAnalysisGenerationReadableLocked(generationID); err != nil {
+	ctx := s.readContext()
+	tx, err := s.beginAnalysisRead(ctx, generationID)
+	if err != nil {
 		return graph.AnalysisConceptQueryResult{}, "", err
 	}
-	rows, err := s.db.Query(`
+	defer func() { _ = tx.Rollback() }()
+	rows, err := tx.QueryContext(ctx, `
 		SELECT token FROM analysis_concepts WHERE generation_id = ? AND token > ?
 		ORDER BY token LIMIT ?`, generationID, cursorToken, limit+1)
 	if err != nil {
@@ -699,29 +824,36 @@ func (s *Store) ListAnalysisConcepts(generationID int64, limit int, cursorToken 
 		tokens = tokens[:limit]
 		next = tokens[len(tokens)-1]
 	}
-	if len(tokens) == 0 {
-		return graph.AnalysisConceptQueryResult{}, next, nil
+	var result graph.AnalysisConceptQueryResult
+	if len(tokens) > 0 {
+		result, err = readAnalysisConcepts(ctx, tx, generationID, tokens, graph.AnalysisConceptForward)
+		if err != nil {
+			return result, next, err
+		}
 	}
-	result, err := s.analysisConceptsLocked(generationID, tokens, graph.AnalysisConceptForward)
-	return result, next, err
+	if err := tx.Commit(); err != nil {
+		return graph.AnalysisConceptQueryResult{}, "", err
+	}
+	return result, next, nil
 }
 
 func (s *Store) LoadAnalysisBlob(generationID int64, component graph.AnalysisBlobComponent) ([]byte, bool, error) {
 	if !validAnalysisBlobComponent(component) {
 		return nil, false, fmt.Errorf("analysis generation: unsupported blob component %q", component)
 	}
-	s.writeMu.Lock()
-	defer s.writeMu.Unlock()
-	if err := s.ensureAnalysisGenerationReadableLocked(generationID); err != nil {
-		return nil, false, err
-	}
-	var payload []byte
-	err := s.db.QueryRow(`SELECT payload FROM analysis_blobs WHERE generation_id = ? AND component = ?`, generationID, string(component)).Scan(&payload)
-	if err == sql.ErrNoRows {
-		return nil, false, nil
-	}
+	ctx := s.readContext()
+	tx, err := s.beginAnalysisRead(ctx, generationID)
 	if err != nil {
 		return nil, false, err
 	}
-	return payload, true, nil
+	defer func() { _ = tx.Rollback() }()
+	var payload []byte
+	err = tx.QueryRowContext(ctx, `SELECT payload FROM analysis_blobs WHERE generation_id = ? AND component = ?`, generationID, string(component)).Scan(&payload)
+	if err != nil && err != sql.ErrNoRows {
+		return nil, false, err
+	}
+	if commitErr := tx.Commit(); commitErr != nil {
+		return nil, false, commitErr
+	}
+	return payload, err == nil, nil
 }

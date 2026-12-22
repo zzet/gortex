@@ -1,6 +1,12 @@
 package contracts
 
-import "strings"
+import (
+	"cmp"
+	"slices"
+	"strings"
+
+	"github.com/zzet/gortex/internal/testpath"
+)
 
 // CrossLink represents a matched provider-consumer pair, possibly across repos.
 type CrossLink struct {
@@ -64,21 +70,49 @@ func Match(reg *Registry) MatchResult {
 		project   string
 		id        string
 	}
+	type wsIDKey struct {
+		workspace string
+		id        string
+	}
+	type wsHostKey struct {
+		workspace string
+		host      string
+	}
 	providers := make(map[bucketKey][]Contract)
 	consumers := make(map[bucketKey][]Contract)
+	workspaceProviderIDs := make(map[wsIDKey]struct{})
 
 	for _, id := range reg.AllIDs() {
 		for _, c := range reg.ByID(id) {
+			ws := c.EffectiveWorkspace()
 			key := bucketKey{
-				workspace: c.EffectiveWorkspace(),
+				workspace: ws,
 				project:   c.EffectiveProject(),
 				id:        id,
 			}
 			switch c.Role {
 			case RoleProvider:
 				providers[key] = append(providers[key], c)
+				workspaceProviderIDs[wsIDKey{workspace: ws, id: id}] = struct{}{}
 			case RoleConsumer:
 				consumers[key] = append(consumers[key], c)
+			}
+		}
+	}
+
+	// Identify hosts that belong to each workspace before the orphan pass: if
+	// any consumer targeting a host matches a provider ID in the same workspace
+	// (including across sibling projects in a monorepo workspace), treat that
+	// host as a workspace domain rather than a third-party API so unmatched
+	// calls to it stay visible as orphans.
+	workspaceHosts := make(map[wsHostKey]struct{})
+	for key, cons := range consumers {
+		if _, hasProv := workspaceProviderIDs[wsIDKey{workspace: key.workspace, id: key.id}]; !hasProv {
+			continue
+		}
+		for _, c := range cons {
+			if host := httpConsumerHost(c); host != "" {
+				workspaceHosts[wsHostKey{workspace: key.workspace, host: host}] = struct{}{}
 			}
 		}
 	}
@@ -89,7 +123,12 @@ func Match(reg *Registry) MatchResult {
 		seen[key] = struct{}{}
 		cons := consumers[key]
 		if len(cons) == 0 {
-			result.OrphanProviders = append(result.OrphanProviders, provs...)
+			for _, p := range provs {
+				if isOptionalProvider(p) {
+					continue
+				}
+				result.OrphanProviders = append(result.OrphanProviders, p)
+			}
 			continue
 		}
 		for _, consumer := range cons {
@@ -107,16 +146,108 @@ func Match(reg *Registry) MatchResult {
 		if _, ok := seen[key]; ok {
 			continue
 		}
-		// No provider in this bucket — every consumer is orphaned.
+		// No provider in this bucket — every consumer is orphaned, except
+		// optional consumers that carry an inline fallback default or
+		// consumers targeting an external third-party host that never pairs
+		// with a workspace provider.
 		// Orphan, never pair across the boundary even when an
 		// ID-equivalent exists in a sibling workspace.
-		result.OrphanConsumers = append(result.OrphanConsumers, cons...)
+		for _, c := range cons {
+			if isOptionalConsumer(c) {
+				continue
+			}
+			if isExternalConsumer(c) {
+				if _, isWSHost := workspaceHosts[wsHostKey{workspace: key.workspace, host: httpConsumerHost(c)}]; !isWSHost {
+					continue
+				}
+			}
+			result.OrphanConsumers = append(result.OrphanConsumers, c)
+		}
 	}
 
 	joinRPCCanonical(&result)
 	joinTRPCCanonical(&result)
 
+	// Dropped only after the joins, so a contract in a test file still pairs.
+	result.OrphanProviders = slices.DeleteFunc(result.OrphanProviders, isTestContract)
+	result.OrphanConsumers = slices.DeleteFunc(result.OrphanConsumers, isTestContract)
+
+	// The buckets above are Go maps, so the orphans come out in a different
+	// order on every call. Callers that show a capped prefix of them (the
+	// end-of-turn hook briefing, compact output) would show a different
+	// subset each time, which reads as new findings when nothing changed.
+	slices.SortStableFunc(result.OrphanProviders, compareContracts)
+	slices.SortStableFunc(result.OrphanConsumers, compareContracts)
+
 	return result
+}
+
+// isTestContract reports whether a contract is declared in a test file or under
+// testdata/, e.g. a route on an httptest mux that fakes a third-party API, or
+// comes from a fixture the indexer stamped is_test (bench/fixtures/,
+// __fixtures__/). Such contracts still pair and appear in Registry listings
+// (`contracts list`), but test code serves and sends no real traffic, so they
+// are omitted from orphan reports. The repo prefix is dropped first: a
+// repository named `spec` is not test code.
+func isTestContract(c Contract) bool {
+	if isTest, _ := c.Meta["is_test"].(bool); isTest {
+		return true
+	}
+	path := strings.ReplaceAll(c.FilePath, `\`, "/")
+	if c.RepoPrefix != "" {
+		path = strings.TrimPrefix(path, c.RepoPrefix+"/")
+	}
+	return testpath.IsTestFile(path) || strings.Contains("/"+path, "/testdata/")
+}
+
+// isExternalConsumer reports whether a consumer carries external-host metadata
+// (`meta["external"] == true`). Match and Validate additionally check whether
+// that host pairs with any workspace provider; only hosts that never pair with
+// a workspace provider are omitted from orphan-consumer reports, while still
+// appearing in Registry listings (`contracts list`).
+func isExternalConsumer(c Contract) bool {
+	if c.Meta == nil {
+		return false
+	}
+	ext, _ := c.Meta["external"].(bool)
+	return ext
+}
+
+// compareContracts orders contracts by ID, then by where they are declared.
+func compareContracts(a, b Contract) int {
+	return cmp.Or(
+		cmp.Compare(a.ID, b.ID),
+		cmp.Compare(a.EffectiveWorkspace(), b.EffectiveWorkspace()),
+		cmp.Compare(a.EffectiveProject(), b.EffectiveProject()),
+		cmp.Compare(a.RepoPrefix, b.RepoPrefix),
+		cmp.Compare(a.FilePath, b.FilePath),
+		cmp.Compare(a.Line, b.Line),
+		cmp.Compare(a.SymbolID, b.SymbolID),
+	)
+}
+
+// isOptionalProvider reports whether a provider was extracted as an optional
+// declaration (e.g. a commented `# VAR=value` line in `.env.example`). Such
+// providers still pair with consumers in Matched, but do not raise an
+// orphan-provider warning when unused.
+func isOptionalProvider(c Contract) bool {
+	if c.Meta == nil {
+		return false
+	}
+	opt, _ := c.Meta["optional"].(bool)
+	return opt
+}
+
+// isOptionalConsumer reports whether a consumer carries an inline fallback
+// default (e.g. `os.getenv("X", d)`, `process.env.X ?? d`). Such consumers
+// still pair with providers in Matched and appear in Registry listings, but
+// cannot fail when unset and so are excluded from orphan-consumer reports.
+func isOptionalConsumer(c Contract) bool {
+	if c.Meta == nil {
+		return false
+	}
+	hasDefault, _ := c.Meta["has_default"].(bool)
+	return hasDefault
 }
 
 // isRPCFamily reports whether a contract belongs to the RPC IDL

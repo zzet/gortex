@@ -136,8 +136,20 @@ func (s *Store) EdgesLightSeq(kinds ...graph.EdgeKind) iter.Seq[*graph.Edge] {
 		if len(args) == 0 {
 			return
 		}
-		query := edgesLightSnapshotSQL(len(args), s.viewGen)
-		rows, err := s.db.Query(query, append(args, s.viewGen)...)
+		params := append(args, s.viewGen)
+		var rows *sql.Rows
+		var err error
+		if s.kindGenerationIndexPresent() {
+			q := `SELECT ` + edgeColsLight + ` FROM edges INDEXED BY ` + edgesByKindGenerationIndexName +
+				` WHERE kind IN (` + inPlaceholders(len(args)) + `) AND view_gen = ?`
+			rows, err = s.db.Query(q, params...)
+			if isNoSuchIndexErr(err) {
+				s.forgetKindGenerationIndex()
+				rows, err = s.db.Query(edgesLightSnapshotSQL(len(args), s.viewGen), params...)
+			}
+		} else {
+			rows, err = s.db.Query(edgesLightSnapshotSQL(len(args), s.viewGen), params...)
+		}
 		if err != nil {
 			panicOnFatal(err)
 			return
@@ -198,6 +210,11 @@ func (s *Store) edgesLightSeqPages(kinds ...graph.EdgeKind) iter.Seq[*graph.Edge
 			args = append(args, kindsArgs...)
 			args = append(args, analysisProjectionPageSize)
 			page, scanned, last, err := s.edgesLightPage(ctx, db, query, args...)
+			if isNoSuchIndexErr(err) && indexed {
+				indexed = false
+				query = edgesLightPageSQL(false, len(kindsArgs))
+				page, scanned, last, err = s.edgesLightPage(ctx, db, query, args...)
+			}
 			if err != nil {
 				analysisProjectionReadError(ctx, err)
 				return

@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/require"
+	"github.com/zzet/gortex/internal/testenv"
 )
 
 // Crash tests for the schema transition.
@@ -268,14 +269,20 @@ type upgradeKillSource struct {
 	version int
 }
 
-// upgradeSources builds a store from every committed fixture, plus a copy of
-// the real store named by upgradeExternalStoreEnv when it is set.
-func upgradeSources(t *testing.T) []upgradeKillSource {
-	t.Helper()
+// upgradeSourceScale is gortex scale when full is set, and a tenth of it
+// otherwise or under -short or the race detector.
+func upgradeSourceScale(full bool) upgradeFixtureScale {
 	scale := upgradeFixtureGortexScale
-	if testing.Short() || raceDetectorOn {
+	if !full || testing.Short() || raceDetectorOn {
 		scale = upgradeFixtureScale{nodes: scale.nodes / 10, edges: scale.edges / 10}
 	}
+	return scale
+}
+
+// upgradeSources builds a store from every committed fixture at scale, plus
+// a copy of the real store named by upgradeExternalStoreEnv when it is set.
+func upgradeSources(t *testing.T, scale upgradeFixtureScale) []upgradeKillSource {
+	t.Helper()
 	var sources []upgradeKillSource
 	for _, fixture := range loadUpgradeSchemaFixtures(t) {
 		start := time.Now()
@@ -292,8 +299,10 @@ func upgradeSources(t *testing.T) []upgradeKillSource {
 	return sources
 }
 
+// The kill-point matrix runs on tenth-scale fixtures unless a deep run asks
+// for gortex scale: every kill point still interrupts a real upgrade.
 func TestUpgradeKillPointsRecoverEveryFixture(t *testing.T) {
-	for _, source := range upgradeSources(t) {
+	for _, source := range upgradeSources(t, upgradeSourceScale(testenv.Deep(t))) {
 		t.Run(source.name, func(t *testing.T) {
 			before := readUpgradeOutcome(t, source.path)
 			points := upgradeKillPoints(source.version)

@@ -1,3 +1,5 @@
+//go:build !gortex_mcp_sharded || gortex_mcp_shard2
+
 package mcp
 
 import (
@@ -457,7 +459,7 @@ func TestGenerateSkill_AgentSessionDefaultOutputStaged(t *testing.T) {
 	// The staging folder is generated content: never indexed, and not agent
 	// configuration.
 	require.True(t, excludes.New(excludes.Builtin).MatchRel(".gortex/generated-skills/demo-skill/SKILL.md"))
-	_, isConfig := agentConfigTarget(filepath.Join(staged, "SKILL.md"), realRoot)
+	_, isConfig := agentConfigTarget(resolveWriteGuardPath(filepath.Join(staged, "SKILL.md")), realRoot)
 	require.False(t, isConfig)
 
 	// The move command the user is given installs the skill.

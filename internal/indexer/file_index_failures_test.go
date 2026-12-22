@@ -1,13 +1,12 @@
+//go:build !gortex_indexer_sharded || gortex_indexer_shard1
+
 package indexer
 
 import (
 	"context"
 	"errors"
-	"fmt"
-	"io"
 	"os"
 	"path/filepath"
-	"sync"
 	"syscall"
 	"testing"
 
@@ -194,29 +193,6 @@ func TestFileFailureStoreReadErrorRetainsPendingUpdates(t *testing.T) {
 	require.Equal(t, 1, g.writes)
 }
 
-type failingIndexSource struct {
-	source.ContentSource
-	mu    sync.Mutex
-	errs  map[string][]error
-	opens map[string]int
-}
-
-func (s *failingIndexSource) Open(path string) (io.ReadCloser, source.FileMeta, error) {
-	s.mu.Lock()
-	s.opens[path]++
-	errs := s.errs[path]
-	if len(errs) > 0 {
-		err := errs[0]
-		if len(errs) > 1 {
-			s.errs[path] = errs[1:]
-		}
-		s.mu.Unlock()
-		return nil, source.FileMeta{}, fmt.Errorf("source open failed: %w", &os.PathError{Op: "open", Path: path, Err: err})
-	}
-	s.mu.Unlock()
-	return s.ContentSource.Open(path)
-}
-
 type failureCountingStore struct {
 	*graph.Graph
 	writes int
@@ -311,7 +287,8 @@ func TestIncrementalRetryLogsTerminalReadError(t *testing.T) {
 	require.Len(t, warnings, 1)
 	require.Contains(t, warnings[0].ContextMap()["error"], "no space left on device")
 	var plan DerivedInvalidationPlan
-	idx.evictDeletedFilesBatched([]string{"source.go"}, &plan)
+	_, _, _, err = idx.evictDeletedFilesBatched([]string{"source.go"}, &plan, nil)
+	require.NoError(t, err)
 	require.Empty(t, LoadFileIndexFailures(g, ""), "explicit deletion clears even a never-indexed failure")
 }
 

@@ -54,6 +54,7 @@ func (s *Server) registerInspectionsTools() {
 			mcp.WithString("severity", mcp.Description("Filter results to this severity (error / warning / info). Empty = no filter.")),
 			mcp.WithNumber("max_per_inspection", mcp.Description("Cap on violations per inspector (default: 50).")),
 			mcp.WithString("format", mcp.Description("Output format: json (default), gcx, or toon")),
+			withScopeParams("ref"),
 		),
 		s.handleRunInspections,
 	)
@@ -214,7 +215,15 @@ func (s *Server) handleRunInspections(ctx context.Context, req mcp.CallToolReque
 		if !want[sp.ID] {
 			continue
 		}
+		// Each inspection is a whole-scope pass; stop between them once
+		// the call is cancelled or out of budget.
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		raw := sp.Run(ctx, s, scope)
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		// Apply per-call filters: severity + cap.
 		filtered := make([]inspectionViolation, 0, len(raw))
 		for _, v := range raw {

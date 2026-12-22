@@ -1,3 +1,5 @@
+//go:build !gortex_indexer_sharded || gortex_indexer_shard1
+
 package indexer
 
 import (
@@ -61,7 +63,7 @@ func TestContextContractWithdrawalRetainsCanonicalAndMasksCoherently(t *testing.
 	store := builderOpenStore(t, "contract-context-withdrawal")
 	handle := builderContextDerivedHandle(t, store)
 	builder := &SparseGenerationBuilder{Store: store, Logger: zap.NewNop()}
-	separation, err := builder.withholdContextPayload(context.Background(), req, plan, corpus)
+	separation, err := builder.withholdContextPayload(context.Background(), req, plan, corpus, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

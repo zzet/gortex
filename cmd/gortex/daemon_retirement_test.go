@@ -142,3 +142,62 @@ func TestDaemonTeardownJoinsDeferredRetirementBeforeStoreClose(t *testing.T) {
 	}
 	runTeardown()
 }
+
+// SetOnDrain and SetHasPendingDrain reach the loop on one-shot and idling
+// workers, observe cancellation, and stop with the worker.
+func TestDeferredRetirementWorkerSetOnDrain(t *testing.T) {
+	t.Run("one-shot", func(t *testing.T) {
+		var drains atomic.Int32
+		worker := startDeferredRetirementWorkerForTest(t, func(context.Context) (int, bool, error) {
+			return 1, false, nil
+		}, time.Millisecond, 10*time.Millisecond)
+		worker.SetOnDrain(func(context.Context) bool { drains.Add(1); return true })
+		worker.MarkReady()
+		select {
+		case <-worker.done:
+		case <-time.After(5 * time.Second):
+			t.Fatal("one-shot worker did not exit")
+		}
+		if got := drains.Load(); got != 1 {
+			t.Fatalf("drains = %d, want 1", got)
+		}
+	})
+
+	t.Run("idle loop with owed drain", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		worker := &deferredRetirementWorker{
+			ready:     make(chan struct{}),
+			cancel:    cancel,
+			done:      make(chan struct{}),
+			idlePause: time.Millisecond,
+		}
+		var owed atomic.Bool
+		owed.Store(true)
+		var drains atomic.Int32
+		drainCtx := make(chan context.Context, 1)
+		worker.SetHasPendingDrain(owed.Load)
+		worker.SetOnDrain(func(ctx context.Context) bool {
+			if drains.Add(1) == 1 {
+				drainCtx <- ctx
+			}
+			owed.Store(false)
+			return false
+		})
+		go worker.run(ctx, func(context.Context) (int, bool, error) { return 0, false, nil }, zap.NewNop(), time.Millisecond, 10*time.Millisecond)
+		worker.MarkReady()
+		var seen context.Context
+		select {
+		case seen = <-drainCtx:
+		case <-time.After(5 * time.Second):
+			t.Fatal("owed drain never ran")
+		}
+		time.Sleep(20 * time.Millisecond)
+		if got := drains.Load(); got != 1 {
+			t.Fatalf("drains = %d, want 1 once the owed work was cleared", got)
+		}
+		worker.Stop()
+		if seen.Err() == nil {
+			t.Fatal("OnDrain's context must end when the worker stops")
+		}
+	})
+}

@@ -53,7 +53,19 @@ func (dw *DeltaWriter) DeleteFileMtimes(repoPrefix string, paths []string) error
 // BatchUpsertSymbolFTS implements SymbolFTSBatchUpserter on the generation.
 func (dw *DeltaWriter) BatchUpsertSymbolFTS(items []SymbolFTSItem) error {
 	if w, ok := sidecarAs[SymbolFTSBatchUpserter](dw); ok {
-		return w.BatchUpsertSymbolFTS(items)
+		if err := w.BatchUpsertSymbolFTS(items); err != nil {
+			return err
+		}
+		dw.symbolFTSMu.Lock()
+		if dw.writtenSymbolFTS == nil {
+			dw.writtenSymbolFTS = make(map[string]struct{}, len(items))
+		}
+		for _, item := range items {
+			if item.NodeID != "" {
+				dw.writtenSymbolFTS[item.NodeID] = struct{}{}
+			}
+		}
+		dw.symbolFTSMu.Unlock()
 	}
 	return nil
 }
@@ -63,9 +75,28 @@ func (dw *DeltaWriter) BatchUpsertSymbolFTS(items []SymbolFTSItem) error {
 // covering file mask; deleting it here is a no-op by construction.
 func (dw *DeltaWriter) BatchDeleteSymbolFTS(nodeIDs []string) error {
 	if w, ok := sidecarAs[SymbolFTSBatchDeleter](dw); ok {
-		return w.BatchDeleteSymbolFTS(nodeIDs)
+		if err := w.BatchDeleteSymbolFTS(nodeIDs); err != nil {
+			return err
+		}
+		dw.symbolFTSMu.Lock()
+		for _, id := range nodeIDs {
+			delete(dw.writtenSymbolFTS, id)
+		}
+		dw.symbolFTSMu.Unlock()
 	}
 	return nil
+}
+
+// WrittenSymbolFTS returns the node IDs whose symbol full-text documents were
+// written to the sidecar through this delta and not subsequently deleted.
+func (dw *DeltaWriter) WrittenSymbolFTS() map[string]struct{} {
+	dw.symbolFTSMu.Lock()
+	defer dw.symbolFTSMu.Unlock()
+	out := make(map[string]struct{}, len(dw.writtenSymbolFTS))
+	for id := range dw.writtenSymbolFTS {
+		out[id] = struct{}{}
+	}
+	return out
 }
 
 // BulkSetRefFacts implements RefFactsWriter on the generation.
@@ -145,7 +176,7 @@ func (dw *DeltaWriter) LoadRefFactsByTargets(repoPrefix string, targetIDs []stri
 			}
 			if kept != nil {
 				load = func(repo string, ids []string) (map[string][]RefFact, error) {
-					facts, err := dw.baseCache.stackRefFactsByTargets(repo, ids, kept)
+					facts, err := dw.baseCache.stackRefFactsByTargets(repo, ids, !dw.speculativeCacheFill, kept)
 					if err != nil || overlay == nil {
 						return facts, err
 					}

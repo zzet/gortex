@@ -631,3 +631,42 @@ func TestRsExtractor_GenericTypeParams(t *testing.T) {
 	assert.Equal(t, "Clone", tp[0]["bound"])
 	assert.Equal(t, "U", tp[1]["name"])
 }
+
+func TestRsExtractorFallibleConstructorRequiresReturnProof(t *testing.T) {
+	for _, tc := range []struct{ name, declarations, ret, suffix, want string }{
+		{"unwrap", "", "Result<Self, ()>", ".unwrap()", "Store"},
+		{"not-unwrapped", "", "Result<Self, ()>", "", ""},
+		{"qualified", "", "std::result::Result<Self, ()>", `.expect("store")`, "Store"},
+		{"returns-other-type", "struct Other;", "Result<Other, ()>", ".unwrap()", ""},
+		{"local-Result", "enum Result<T, E> { Own(T), Err(E) }", "Result<Self, ()>", ".unwrap()", ""},
+		{"imported-Result", "use wrapper::Result;", "Result<Self, ()>", ".unwrap()", ""},
+		{"custom-wrapper", "struct Wrapper<T>(T);", "Wrapper<Self>", ".unwrap()", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			src := tc.declarations + "\nstruct Store;\nimpl Store {\nfn from_primary() -> " + tc.ret + " { todo!() }\n}\n" +
+				"fn use_it() {\nlet handle = Store::from_primary()" + tc.suffix + ";\nhandle.load();\n}\n" +
+				"fn different_function() {\nlet handle = unknown();\nhandle.load();\n}\n"
+			out, err := NewRustExtractor().Extract("src/lib.rs", []byte(src))
+			if err != nil {
+				t.Fatal(err)
+			}
+			found := 0
+			for _, edge := range out.Edges {
+				if edge.Kind != graph.EdgeCalls || edge.To != "unresolved::*.load" {
+					continue
+				}
+				found++
+				want := tc.want
+				if edge.From == "src/lib.rs::different_function" {
+					want = ""
+				}
+				if got, _ := edge.Meta["receiver_type"].(string); got != want {
+					t.Errorf("%s receiver type = %q, want %q", edge.From, got, want)
+				}
+			}
+			if found != 2 {
+				t.Fatalf("found %d load call sites, want 2", found)
+			}
+		})
+	}
+}

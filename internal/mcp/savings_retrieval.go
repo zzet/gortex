@@ -83,7 +83,8 @@ var retrievalCitationColumns = map[string]bool{
 //     record inside their handler with a baseline they measure exactly; adding
 //     them here would double-count.
 //   - export_context is ABSENT: it delegates its whole retrieval to
-//     handleSmartContext, which books the observation.
+//     handleSmartContext, which books the observation under export_context
+//     via withSavingsTool.
 //   - The response.* re-cut tools (ctx_peek / ctx_slice / ctx_grep /
 //     ctx_stats) are ABSENT: they re-cut a page the originating tool already
 //     shipped, so the file was displaced once, not twice.
@@ -268,10 +269,20 @@ func citedFilesFromResult(payload string) []string {
 			return out
 		}
 	}
-	// TOON is the third wire format Gortex emits, and it is the DEFAULT shape
-	// of several retrieval tools (search_text, get_repo_outline, nav). Decoding
-	// it costs a parse of a payload we already hold; a decode failure just
-	// means this call books nothing.
+	if strings.HasPrefix(text, "query: ") {
+		if _, body, ok := strings.Cut(text, "\n---\n"); ok {
+			for _, line := range strings.Split(body, "\n") {
+				if p, _, ok := parseSearchRowPathAndLine(line); ok {
+					add(p)
+				}
+			}
+			return out
+		}
+	}
+	// TOON is another wire format Gortex emits (default for retrieval tools like
+	// get_repo_outline / nav, and opt-in for search_text which defaults to
+	// line-addressable text for coding agents). Decoding it costs a parse of a
+	// payload we already hold; a decode failure just means this call books nothing.
 	if len(text) <= maxToonCitationBytes {
 		if decoded, derr := toon.Decode([]byte(text)); derr == nil {
 			for _, p := range collectGraphFilePaths(decoded) {

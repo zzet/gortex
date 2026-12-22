@@ -22,6 +22,7 @@ const (
 	metaRestubPrevOrigin = "restub_prev_origin"
 	metaRestubPrevTier   = "restub_prev_tier"
 	metaRestubPrevConf   = "restub_prev_conf"
+	metaParkedPrevTo     = "parked_prev_to"
 )
 
 // StashRestubProvenance records e's current target + resolved provenance in its
@@ -62,16 +63,25 @@ func RestoreRestubProvenance(e *Edge) bool {
 	}
 	restored := false
 	if to, isStr := prevTo.(string); isStr && to == e.To && !IsUnresolvedTarget(e.To) {
-		if o, ok := e.Meta[metaRestubPrevOrigin].(string); ok {
-			e.Origin = o
+		prevOrigin, _ := e.Meta[metaRestubPrevOrigin].(string)
+		prevTier, _ := e.Meta[metaRestubPrevTier].(string)
+		prevConf, _ := e.Meta[metaRestubPrevConf].(float64)
+		// Restore only when the stashed provenance is at least as strong as
+		// the fresh tier the resolver assigned. An idempotent rebind keeps a
+		// stashed compiler-grade tier over a fresh heuristic one, while a
+		// fresh proof is never discarded in favor of weaker stashed text
+		// evidence. A different target never reaches this branch.
+		stashRank := OriginRank(EffectiveOriginFor(e.Kind, prevOrigin, prevConf, e.Meta))
+		curRank := OriginRank(e.EffectiveOrigin())
+		restore := stashRank > curRank ||
+			(stashRank == curRank && prevConf > e.Confidence) ||
+			(stashRank == curRank && prevConf == e.Confidence && (prevOrigin != "" || e.Origin == ""))
+		if restore {
+			e.Origin = prevOrigin
+			e.Tier = prevTier
+			e.Confidence = prevConf
+			restored = true
 		}
-		if tr, ok := e.Meta[metaRestubPrevTier].(string); ok {
-			e.Tier = tr
-		}
-		if c, ok := e.Meta[metaRestubPrevConf].(float64); ok {
-			e.Confidence = c
-		}
-		restored = true
 	}
 	delete(e.Meta, metaRestubPrevTo)
 	delete(e.Meta, metaRestubPrevOrigin)
@@ -92,4 +102,40 @@ func HasRestubProvenance(e *Edge) bool {
 	}
 	_, ok := e.Meta[metaRestubPrevTo]
 	return ok
+}
+
+// RestubPrevTo returns the target e held before a restub parked it, while
+// resolution has not processed e yet, or "".
+func RestubPrevTo(e *Edge) string {
+	if e == nil || e.Meta == nil {
+		return ""
+	}
+	if prev, _ := e.Meta[metaRestubPrevTo].(string); prev != "" {
+		return prev
+	}
+	prev, _ := e.Meta[metaParkedPrevTo].(string)
+	return prev
+}
+
+// RecordParkedPrevTo records e's current target as the one it held before a
+// re-index parks it on its caller's own spelling, a JS/TS exact call. Unlike
+// StashRestubProvenance it keeps no provenance to restore and does not mark
+// e as rebound by the incoming pass. Resolution drops the record
+// (ClearParkedPrevTo) when it processes e, on whichever path binds it. Call
+// it just before rewriting e.To. No-op on a nil edge.
+func RecordParkedPrevTo(e *Edge) {
+	if e == nil {
+		return
+	}
+	if e.Meta == nil {
+		e.Meta = map[string]any{}
+	}
+	e.Meta[metaParkedPrevTo] = e.To
+}
+
+// ClearParkedPrevTo drops the record RecordParkedPrevTo left on e.
+func ClearParkedPrevTo(e *Edge) {
+	if e != nil && e.Meta != nil {
+		delete(e.Meta, metaParkedPrevTo)
+	}
 }

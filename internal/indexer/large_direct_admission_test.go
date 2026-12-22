@@ -1,3 +1,5 @@
+//go:build !gortex_indexer_sharded || gortex_indexer_shard1
+
 package indexer
 
 import (
@@ -200,7 +202,11 @@ func TestLargeDirectAdmissionDoesNotBlockPressureShadowDrain(t *testing.T) {
 	drainStarted := make(chan func(), 1)
 	go func() {
 		drain := &shadowDrainPressure{enabled: true, release: func() {}}
-		drainStarted <- drain.begin()
+		finish, err := drain.begin(context.Background())
+		if err != nil {
+			finish = func() {}
+		}
+		drainStarted <- finish
 	}()
 	select {
 	case finishDrain := <-drainStarted:

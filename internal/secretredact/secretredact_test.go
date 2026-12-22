@@ -1,6 +1,8 @@
 package secretredact
 
 import (
+	"fmt"
+	"regexp"
 	"strings"
 	"testing"
 )
@@ -65,7 +67,17 @@ func TestConfigLeafRedactsCredentialForms(t *testing.T) {
 		{"identifier value under credential key", "c.yaml", "session_key: user_session_id\n", "user_session_id"},
 		{"unquoted sentence", "c.yaml", "forgot_password: Forgot your password?\n", "Forgot your"},
 		{"quoted sentence in dotenv", ".env", "SECRET_PHRASE=\"Correct horse battery staple.\"\n", "Correct horse"},
+		{"quoted sentence in *.env", "deploy/prod.env", "SECRET_PHRASE=\"Correct horse battery staple.\"\n", "Correct horse"},
 		{"slack xoxs", "c.yaml", "S: xoxs-1234567890-abcdefghij\n", "xoxs-1234567890"},
+		// A kept unquoted value runs to the end of the line; a pair after it
+		// is still checked.
+		{"pair after a kept flag", "config.json", `{"auth": true , "password": "hunter2Secret9"}` + "\n", "hunter2Secret9"},
+		{"pair after a kept reference", "c.yaml", "creds: {token: ${TOKEN} , password: hunter2Secret9}\n", "hunter2Secret9"},
+		{"pair after a kept value in a credential object", "config.json", `{"password": {"default": ${X} , "value": "hunter2Secret9"}}` + "\n", "hunter2Secret9"},
+		{"flag after a kept flag", "c.yaml", "run: deploy --auth=true --password=hunter2Secret9\n", "hunter2Secret9"},
+		{"flag after a withheld flag", "c.yaml", "run: deploy --token=abcdef123456 --password=hunter2Secret9\n", "hunter2Secret9"},
+		{"pair after several non-credential pairs", "config.json", `{"auth": true , "max_tokens": 1, "max_tokens": 2, "max_tokens": 3, "max_tokens": 4, "password": "hunter2Secret9"}` + "\n", "hunter2Secret9"},
+		{"pair after a code-shaped := value", "c.mk", "token := getToken(r); password := \"hunter2Secret9\"\n", "hunter2Secret9"},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -123,6 +135,7 @@ func TestConfigLeafKeepsNonSecrets(t *testing.T) {
 		"secret_key_ref: mysecretname\n",
 		"data:\n  DATABASE_HOST: postgresservice\n  LOG: info\n",
 		"data:\n  config: c2VydmljZTogd2Vi\n",
+		"{\"auth\": true , \"region\": \"us-east-1\"}\n",
 	} {
 		if out, hits := ConfigLeaf("c.yaml", body); hits != 0 || out != body {
 			t.Errorf("non-secret was redacted: %q -> %q", body, out)
@@ -137,12 +150,15 @@ func TestIsSecretNamedPath(t *testing.T) {
 		"home/.aws/credentials", ".vault-token", ".terraformrc", ".dockercfg", "home/.docker/config.json", "settings.xml",
 		"nuget.config", "appsettings.Production.json", "client_secret_123.apps.googleusercontent.com.json",
 		"gcp-service-account.json",
+		// HCL / Terraform sources are config files by extension too, so a
+		// lane that knows only the path redacts them like a read does.
+		"infra/main.tf", "modules/db/variables.tf", "main.tofu", "deploy/Kustomization",
 	} {
 		if !IsConfigLeafPath(p) {
 			t.Errorf("IsConfigLeafPath(%q) = false, want true", p)
 		}
 	}
-	for _, p := range []string{"id_rsa.pub", "main.go", "package.json", "docs/config.md", "kube/config.go", "docs/guide.asc"} {
+	for _, p := range []string{"id_rsa.pub", "main.go", "package.json", "docs/config.md", "kube/config.go", "docs/guide.asc", "docs/tf.md"} {
 		if IsConfigLeafPath(p) {
 			t.Errorf("IsConfigLeafPath(%q) = true, want false", p)
 		}
@@ -275,6 +291,208 @@ func TestURLPasswordsStrict(t *testing.T) {
 	}
 }
 
+// TestValuePatternGuardsParity checks that every cheap literal guard is a
+// necessary condition for its regex: guarded and unguarded redaction must
+// produce identical output and hit counts on matches, benign text and mixed
+// case forms. The regex, keep predicate and replacement stay authoritative.
+func TestValuePatternGuardsParity(t *testing.T) {
+	samples := []string{
+		"",
+		"package main\nfunc helper() { println(\"ordinary source\") }\n",
+		"-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEA\n-----END RSA PRIVATE KEY-----\n",
+		"-----BEGIN PGP PRIVATE KEY BLOCK-----\nhQEMA\n-----END PGP PRIVATE KEY BLOCK-----\n",
+		"aws = AKIA2E0A8F3B244C9986 and docs AKIAIOSFODNN7EXAMPLE\n",
+		"token := \"ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789\"\ngho_ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789\n",
+		"pat = github_pat_11ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789ABCDEFGHIJKLMNOPQRSTUV\n",
+		"gitlab = glpat-abcdefghijklmnopqrstuvwx\n",
+		"openai = sk-AbCdEfGhIjKlMnOpQrStUvWxYz0123456789\nproject = sk-proj-abcdefghijklmnopqrstuvwxyz\n",
+		"css = .sk-cube-grid { }\n",
+		"stripe = sk_live_abcdefghijklmnopqrst\nrestricted = rk_live_abcdefghijklmnopqrst\n",
+		"slack = xoxb-1234567890-abcdefghij\nwebhook = https://hooks.slack.com/services/T12345678/B12345678/abcdef123456\n",
+		"npm = npm_ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghij\n",
+		"sendgrid = SG.abcdefghijklmnop.abcdefghijklmnop\n",
+		"Authorization: bEaReR abcdef0123456789\n",
+		"authorization: bAsIc dXNlcjpwYXNzd29yZA==\n",
+		"AUTHORIZATION: BASIC dXNlcjpwYXNzd29yZA==\n",
+		"Authorization: Baſic dXNlcjpwYXNzd29yZA==\n",
+		"aUtHoRiZaTiOn: bAsIc KelvinToken12345\n",
+		"Bearer KelvinToken12345\n",
+		"jwt = eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U\n",
+		"google = AIzaSyA-1234567890abcdefghijklmnopqrstu\n",
+		"plain bearer prose and the basic idea, no credentials\n",
+		"mixed: GHP_ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789 GH_PAT_lowercase\n",
+	}
+	unguard := func(patterns []valuePattern) []valuePattern {
+		out := make([]valuePattern, len(patterns))
+		for i, p := range patterns {
+			p.guard = nil
+			out[i] = p
+		}
+		return out
+	}
+	for name, patterns := range map[string][]valuePattern{
+		"source": sourceValuePatterns,
+		"config": configValuePatterns,
+	} {
+		plain := unguard(patterns)
+		for _, sample := range samples {
+			wantText, wantHits := applyValuePatterns(sample, plain)
+			gotText, gotHits := applyValuePatterns(sample, patterns)
+			if gotText != wantText || gotHits != wantHits {
+				t.Errorf("%s guard changed redaction for %q:\n got %d %q\nwant %d %q",
+					name, sample, gotHits, gotText, wantHits, wantText)
+			}
+			for i := range patterns {
+				singlePlain := []valuePattern{plain[i]}
+				singleGuarded := []valuePattern{patterns[i]}
+				wp, wh := applyValuePatterns(sample, singlePlain)
+				gp, gh := applyValuePatterns(sample, singleGuarded)
+				if gp != wp || gh != wh {
+					t.Errorf("%s pattern %d guard changed redaction for %q: got %d %q, want %d %q",
+						name, i, sample, gh, gp, wh, wp)
+				}
+			}
+		}
+	}
+	for _, sample := range []string{
+		"Authorization: Baſic dXNlcjpwYXNzd29yZA==\n",
+		"aUtHoRiZaTiOn: bAsIc KelvinToken12345\n",
+	} {
+		out, hits := applyValuePatterns(sample, configValuePatterns)
+		if hits != 1 || !strings.Contains(out, Placeholder) ||
+			strings.Contains(out, "dXNlcjpwYXNzd29yZA==") ||
+			strings.Contains(out, "KelvinToken12345") {
+			t.Errorf("guard/pattern failed to withhold credential in %q: %d %q", sample, hits, out)
+		}
+	}
+}
+
+func TestContainsFoldASCIIStringIsASCIIOnly(t *testing.T) {
+	if !containsFoldASCIIString("xxAuThOrIzAtIoNyy", "authorization") {
+		t.Fatal("mixed-case ASCII guard did not match")
+	}
+	if containsFoldASCIIString("Baſic", "basic") {
+		t.Fatal("ASCII guard must not fold U+017F")
+	}
+	if containsFoldASCIIString("Key", "key") {
+		t.Fatal("ASCII guard must not fold U+212A")
+	}
+	if containsFoldASCIIString(strings.Repeat("aA", 1<<16), "authorization") {
+		t.Fatal("adversarial repeated input unexpectedly matched")
+	}
+}
+
+func BenchmarkGuardContainsFoldAdversarial(b *testing.B) {
+	guard := guardContainsFold("authorization")
+	for _, n := range []int{1 << 10, 1 << 16, 1 << 20} {
+		b.Run(fmt.Sprintf("bytes=%d", n), func(b *testing.B) {
+			body := strings.Repeat("aA", n/2) + "x"
+			if guard(body) {
+				b.Fatal("unexpected guard match")
+			}
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				if guard(body) {
+					b.Fatal("unexpected guard match")
+				}
+			}
+		})
+	}
+}
+
+// TestURLPasswordGuardsParity keeps the :// and @ guards necessary for both
+// URL matchers, including bodies that contain one token but not the other.
+func TestURLPasswordGuardsParity(t *testing.T) {
+	samples := []string{
+		"plain prose with no URL",
+		"mailto:user@example.com",
+		"https://example.com/path",
+		"http://host:8080/x@y",
+		"see https://github.com/zzet/gortex",
+		"postgres://app:S3cr3tPw@db:5432/app",
+		"redis://:hunter2@cache:6379",
+		"https://bot:xy@git.example.com/r.git",
+		"postgres://u:p@ss@word@db/x",
+		"amqp://u:pw1234@münchen.example/x",
+		"http://host:8080/x@y and https://example.com:8443/docs",
+	}
+	unguarded := func(body string, re *regexp.Regexp) (string, int) {
+		hits := 0
+		out := re.ReplaceAllStringFunc(body, func(m string) string {
+			sub := re.FindStringSubmatch(m)
+			if len(sub) < 3 || sub[2] == Placeholder || LooksLikePlaceholder(sub[2]) {
+				return m
+			}
+			hits++
+			return sub[1] + Placeholder + m[len(sub[1])+len(sub[2]):]
+		})
+		return out, hits
+	}
+	for _, sample := range samples {
+		for name, tc := range map[string]struct {
+			re  *regexp.Regexp
+			got func(string) (string, int)
+		}{
+			"broad":  {urlCredentialPattern, URLPasswords},
+			"strict": {urlCredentialStrictPattern, URLPasswordsStrict},
+		} {
+			wantText, wantHits := unguarded(sample, tc.re)
+			gotText, gotHits := tc.got(sample)
+			if gotText != wantText || gotHits != wantHits {
+				t.Errorf("%s guard changed redaction for %q: got %d %q, want %d %q",
+					name, sample, gotHits, gotText, wantHits, wantText)
+			}
+		}
+	}
+
+	t.Run("url key userinfo guard", func(t *testing.T) {
+		long := strings.Repeat("A", 32)
+		other := strings.Repeat("B", 32)
+		cases := []struct {
+			name string
+			body string
+			hits int
+		}{
+			{"valid long key", "https://" + long + "@o1.ingest.sentry.io/1", 1},
+			{"missing @", "https://" + long + ".o1.ingest.sentry.io/1", 0},
+			{"missing ://", "https:" + long + "@o1.ingest.sentry.io/1", 0},
+			{"short userinfo", "https://short@host/x", 0},
+			{"placeholder userinfo", "https://your-api-key-here@host/x", 0},
+			{"multiple urls", "https://" + long + "@a.example/x https://" + other + "@b.example/y", 2},
+		}
+		unguardedKey := func(body string) (string, int) {
+			hits := 0
+			out := urlKeyUserPattern.ReplaceAllStringFunc(body, func(m string) string {
+				sub := urlKeyUserPattern.FindStringSubmatch(m)
+				if len(sub) < 3 || LooksLikePlaceholder(sub[2]) {
+					return m
+				}
+				hits++
+				return sub[1] + Placeholder + "@"
+			})
+			return out, hits
+		}
+		for _, tc := range cases {
+			wantText, wantHits := unguardedKey(tc.body)
+			gotText, gotHits := redactURLKeys(tc.body)
+			if gotText != wantText || gotHits != wantHits {
+				t.Errorf("%s: guard changed redaction for %q: got %d %q, want %d %q",
+					tc.name, tc.body, gotHits, gotText, wantHits, wantText)
+			}
+			if gotHits != tc.hits {
+				t.Errorf("%s: hits = %d, want %d for %q", tc.name, gotHits, tc.hits, tc.body)
+			}
+			if tc.hits > 0 {
+				red, hits := Secrets(tc.body)
+				if hits != tc.hits || !strings.Contains(red, Placeholder) || strings.Contains(red, long) || strings.Contains(red, other) {
+					t.Errorf("%s: Secrets = %d %q, want %d redacted and withheld", tc.name, hits, red, tc.hits)
+				}
+			}
+		}
+	})
+}
+
 // TestConfigLeafKeepsStructureUnderCredentialKeys: an object or a list of
 // objects under a credential key is structure (a JSON Schema / OpenAPI
 // property definition), not a credential; scalars, scalar lists and a value
@@ -338,5 +556,472 @@ func TestConfigLeafChecksEveryPairInsideCredentialBlocks(t *testing.T) {
 		if !strings.Contains(out, kept) {
 			t.Errorf("structural entry %q was withheld:\n%s", kept, out)
 		}
+	}
+}
+
+// TestConfigLeafChecksLongPairChains: a line with far more chained pairs than
+// any depth bound is redacted in one pass. A credential value is withheld
+// wherever it sits on the line, and the text around it, past the 32nd pair
+// included, comes back unchanged.
+func TestConfigLeafChecksLongPairChains(t *testing.T) {
+	const pairs = 100
+	// A JSON-style line: quoted credentials at the start, either side of the
+	// 32nd pair, and near the end.
+	secretAt := map[int]bool{0: true, 31: true, 32: true, 33: true, 70: true, pairs - 1: true}
+	var line, want strings.Builder
+	line.WriteString("{")
+	want.WriteString("{")
+	for i := 0; i < pairs; i++ {
+		fmt.Fprintf(&line, `"max_tokens": %d, `, i)
+		fmt.Fprintf(&want, `"max_tokens": %d, `, i)
+		if secretAt[i] {
+			fmt.Fprintf(&line, `"api_key": "Secret%dValue", `, i)
+			fmt.Fprintf(&want, `"api_key": "%s", `, Placeholder)
+		}
+	}
+	line.WriteString(`"region": "us-east-1"}`)
+	want.WriteString(`"region": "us-east-1"}`)
+	for _, path := range []string{"config.json", "c.yaml"} {
+		out, hits := ConfigLeaf(path, line.String()+"\n")
+		if out != want.String()+"\n" || hits != len(secretAt) {
+			t.Errorf("%s: json chain: hits=%d (want %d)\n got %q\nwant %q", path, hits, len(secretAt), out, want.String()+"\n")
+		}
+	}
+	if out, hits := Secrets(line.String()); out != want.String() || hits != len(secretAt) {
+		t.Errorf("Secrets: hits=%d, output differs", hits)
+	}
+
+	// A command line: unquoted flags, a credential flag after the 32nd pair.
+	line.Reset()
+	want.Reset()
+	line.WriteString("run: deploy")
+	want.WriteString("run: deploy")
+	for i := 0; i < pairs; i++ {
+		line.WriteString(" --auth=true --retries=3")
+		want.WriteString(" --auth=true --retries=3")
+		if i == 40 || i == pairs-1 {
+			line.WriteString(" --password=hunter2Secret9")
+			want.WriteString(" --password=" + Placeholder)
+		}
+	}
+	line.WriteString(" --region=us-east-1")
+	want.WriteString(" --region=us-east-1")
+	if out, hits := ConfigLeaf("c.yaml", line.String()+"\n"); out != want.String()+"\n" || hits != 2 {
+		t.Errorf("flag chain: hits=%d\n got %q\nwant %q", hits, out, want.String()+"\n")
+	}
+
+	// A credential value that is kept (a boolean) deep in a chain, then a
+	// credential that is not: the unquoted value of the last one runs to the
+	// end of the line, so only it and what follows are withheld.
+	line.Reset()
+	want.Reset()
+	for i := 0; i < pairs; i++ {
+		line.WriteString("auth: true , ")
+		want.WriteString("auth: true , ")
+	}
+	line.WriteString("password: hunter2Secret9 and the rest")
+	want.WriteString("password: " + Placeholder)
+	if out, hits := ConfigLeaf("c.yaml", line.String()+"\n"); out != want.String()+"\n" || hits != 1 {
+		t.Errorf("kept chain: hits=%d\n got %q\nwant %q", hits, out, want.String()+"\n")
+	}
+}
+
+// TestKeptValueScanStaysInsideItsBounds: the scan of a kept unquoted value
+// never opens a quoted value that runs past the end of that value.
+func TestKeptValueScanStaysInsideItsBounds(t *testing.T) {
+	cases := []struct{ name, in, want string }{
+		{
+			// A flag's value ends at its first blank. `key_file` is a setting
+			// about a credential, so its quoted value is kept — but the quote
+			// opened inside the first flag's value has no end there, and must
+			// not hide the next flag.
+			"quote opened inside a flag",
+			"run: --token-file=key_file=\"a --password=hunter2Secret9\"\n",
+			"run: --token-file=key_file=\"a --password=" + Placeholder + "\n",
+		},
+		{
+			"quote opened inside a flag, a flag follows",
+			"run: --token-file=key_file=\"a --password=hunter2Secret9 --b=\"\n",
+			"run: --token-file=key_file=\"a --password=" + Placeholder + " --b=\"\n",
+		},
+		{
+			// A TOML triple quote opened on one line has no end there and
+			// must not swallow the password on the next.
+			"triple quote opened inside a line",
+			"max_tokens: password_file=\"\"\"\npassword: hunter2Secret9\n\"\"\"\n",
+			"max_tokens: password_file=\"\"\"\npassword: " + Placeholder + "\n\"\"\"\n",
+		},
+		{
+			"triple quote opened inside a line, deeper",
+			"a: max_tokens: x password_file=\"\"\" y\nauth: true\npassword: hunter2Secret9\n\"\"\"\n",
+			"a: max_tokens: x password_file=\"\"\" y\nauth: true\npassword: " + Placeholder + "\n\"\"\"\n",
+		},
+	}
+	for _, tc := range cases {
+		for _, f := range []struct {
+			name string
+			fn   func(string) (string, int)
+		}{
+			{"Secrets", Secrets},
+			{"ConfigLeaf", func(s string) (string, int) { return ConfigLeaf("c.yaml", s) }},
+		} {
+			if out, hits := f.fn(tc.in); out != tc.want || hits != 1 {
+				t.Errorf("%s/%s: hits=%d\n got %q\nwant %q", tc.name, f.name, hits, out, tc.want)
+			}
+		}
+	}
+	// In code a value ends at punctuation, and the scan goes on after it.
+	in := "token_file=a\"b;password=hunter2Secret9\"\n"
+	want := "token_file=a\"b;password=" + Placeholder + "\"\n"
+	if out, hits := SecretsInCode(in); out != want || hits != 1 {
+		t.Errorf("code: hits=%d\n got %q\nwant %q", hits, out, want)
+	}
+}
+
+// padTo returns prefix followed by fill bytes, n bytes in all.
+func padTo(prefix string, n int, fill byte) string {
+	return prefix + strings.Repeat(string(fill), n-len(prefix))
+}
+
+// TestKeepScanBoundary: the keep checks read a value of up to maxKeepScan bytes
+// whole, whatever delimiter follows it; a longer one is judged by its first word
+// and withheld.
+func TestKeepScanBoundary(t *testing.T) {
+	for _, n := range []int{maxKeepScan - 1, maxKeepScan, maxKeepScan + 1} {
+		keep := n <= maxKeepScan
+		for _, tail := range []string{"", "\n", "\nnext: 1\n"} {
+			// A code expression (SecretsInCode skips it)…
+			expr := padTo("self.", n, 'a')
+			in := "token = " + expr + tail
+			out, hits := SecretsInCode(in)
+			if keep != (hits == 0) || (keep && out != in) || (!keep && out != "token = "+Placeholder+tail) {
+				t.Errorf("code expr, %d bytes, tail %q: hits=%d keep=%v", n, tail, hits, keep)
+			}
+			// …and a reference to a secret held elsewhere, with a tail.
+			ref := padTo("${{ secrets.X }} ", n, 'a')
+			in = "token: " + ref + tail
+			out, hits = Secrets(in)
+			if keep != (hits == 0) || (keep && out != in) || (!keep && out != "token: "+Placeholder+tail) {
+				t.Errorf("reference, %d bytes, tail %q: hits=%d keep=%v", n, tail, hits, keep)
+			}
+		}
+	}
+}
+
+// TestLongValuesAreWithheldWhole: a value longer than maxKeepScan is replaced
+// to its real end, not at the cut, in config text and in code.
+func TestLongValuesAreWithheldWhole(t *testing.T) {
+	long := strings.Repeat("aB3xY9", 500) // 3000 bytes, no space, no quote
+	cases := []struct {
+		name string
+		fn   func(string) (string, int)
+		in   string
+		want string
+	}{
+		{"config", Secrets, "token: " + long + "\nregion: us-east-1\n", "token: " + Placeholder + "\nregion: us-east-1\n"},
+		{"config, words", Secrets, "token: " + long + " and the rest\nregion: x\n", "token: " + Placeholder + "\nregion: x\n"},
+		{"yaml", func(s string) (string, int) { return ConfigLeaf("c.yaml", s) }, "api_key: " + long + "\n", "api_key: " + Placeholder + "\n"},
+		{"flag", Secrets, "run: --token=" + long + " --region=us-east-1\n", "run: --token=" + Placeholder + " --region=us-east-1\n"},
+		{"code, unquoted", SecretsInCode, "password = " + long + "; other = 1\n", "password = " + Placeholder + "; other = 1\n"},
+		{"code, double quotes", SecretsInCode, "password = \"" + long + "\"; other = 1\n", "password = \"" + Placeholder + "\"; other = 1\n"},
+		{"code, single quotes", SecretsInCode, "password: '" + long + " with spaces'\n", "password: '" + Placeholder + "'\n"},
+		{"code, backticks", SecretsInCode, "password := `" + long + "`\n", "password := `" + Placeholder + "`\n"},
+		{"code, chained", SecretsInCode, "api_key = " + long + ", access_key = " + long + ")\n", "api_key = " + Placeholder + ", access_key = " + Placeholder + ")\n"},
+	}
+	for _, tc := range cases {
+		if out, hits := tc.fn(tc.in); out != tc.want || hits == 0 {
+			t.Errorf("%s: hits=%d\n got %.120q…\nwant %.120q…", tc.name, hits, out, tc.want)
+		}
+	}
+}
+
+// TestStructureModeStaysOnItsLine: under a credential key every entry is
+// withheld except schema keys, for any number of entries on the line, and the
+// mode ends with the object, not with the next line.
+func TestStructureModeStaysOnItsLine(t *testing.T) {
+	const entries = 40
+	var in, want strings.Builder
+	in.WriteString(`"password": {"type": "string"`)
+	want.WriteString(`"password": {"type": "string"`)
+	for i := 0; i < entries; i++ {
+		fmt.Fprintf(&in, `, "k%d": "Val%dX", "format": "f%d"`, i, i, i)
+		fmt.Fprintf(&want, `, "k%d": "%s", "format": "f%d"`, i, Placeholder, i)
+	}
+	in.WriteString("}\n")
+	want.WriteString("}\n")
+	out, hits := Secrets(in.String())
+	if out != want.String() || hits != entries {
+		t.Errorf("%d entries: hits=%d\n got %q\nwant %q", entries, hits, out, want.String())
+	}
+
+	// The next lines are not in structure mode: a scalar under a plain key is
+	// not withheld, and a credential on them is judged on its own.
+	multi := "password: {\"type\": \"string\", \"value\": \"Secret9Val\"}\n" +
+		"region: us-east-1\n" +
+		"\"owner\": \"someone\"\n" +
+		"max_tokens: 5\n" +
+		"api_key: hunter2Secret9\n"
+	wantMulti := "password: {\"type\": \"string\", \"value\": \"" + Placeholder + "\"}\n" +
+		"region: us-east-1\n" +
+		"\"owner\": \"someone\"\n" +
+		"max_tokens: 5\n" +
+		"api_key: " + Placeholder + "\n"
+	for _, f := range []func(string) (string, int){
+		Secrets,
+		func(s string) (string, int) { return ConfigLeaf("c.yaml", s) },
+	} {
+		if out, hits := f(multi); out != wantMulti || hits != 2 {
+			t.Errorf("multi-line: hits=%d\n got %q\nwant %q", hits, out, wantMulti)
+		}
+	}
+}
+
+// BenchmarkConfigLeafLongLine is the worst case for the pair scan: one line of
+// 1 MB made of pairs whose values are kept, so every pair is checked. The
+// filler line has no pair at all and is the cost of one scan over 1 MB.
+func BenchmarkConfigLeafLongLine(b *testing.B) {
+	const size = 1 << 20
+	for _, bc := range []struct{ name, unit string }{
+		{"max_tokens", `"max_tokens": 1, `},
+		{"auth_true", `"auth": true , `},
+		{"flags", `--auth=true `},
+		{"filler", `lorem ipsum dolor `},
+	} {
+		line := strings.Repeat(bc.unit, size/len(bc.unit)) + "\n"
+		b.Run(bc.name, func(b *testing.B) {
+			b.SetBytes(int64(len(line)))
+			for i := 0; i < b.N; i++ {
+				ConfigLeaf("config.json", line)
+			}
+		})
+	}
+}
+
+// TestRedactAssignmentsLeavesNoSecretVisible: the single linear pass must not
+// let one construct hide the next. A withheld flag followed by an opening
+// triple quote, a resume right after a closing quote, and an object nested
+// under a credential key all redact every secret.
+func TestRedactAssignmentsLeavesNoSecretVisible(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		in      string
+		secrets []string
+	}{
+		{"withheld flag then triple quote", "--password=hunter2Secret9 key_file=\"\"\"\npassword: secret2Value9\n\"\"\"\n", []string{"hunter2Secret9", "secret2Value9"}},
+		{"adjacent quoted pairs", `password="secret1Value""api_key"="secret2Value"`, []string{"secret1Value", "secret2Value"}},
+		{"nested object structure mode", `"password": {"a": {"b": "Secret1Value"}, "c": "Secret2Value"}`, []string{"Secret1Value", "Secret2Value"}},
+	} {
+		out, _ := Secrets(tc.in)
+		for _, secret := range tc.secrets {
+			if strings.Contains(out, secret) {
+				t.Errorf("%s: %s visible in %q", tc.name, secret, out)
+			}
+		}
+	}
+}
+
+// TestConfigLeafPreservesLineCountAcrossMultilineRedactions verifies that
+// multi-line redactions keep exact newline counts so windowed line offsets and
+// total_lines never drift from the file on disk.
+func TestConfigLeafPreservesLineCountAcrossMultilineRedactions(t *testing.T) {
+	cases := []struct {
+		name    string
+		path    string
+		in      string
+		secrets []string
+	}{
+		{
+			name:    "toml_triple_quoted_multiline_secret",
+			path:    "config.toml",
+			in:      "app = \"demo\"\napi_secret = \"\"\"\nline-one-secret-9911\nline-two-secret-9922\n\"\"\"\nport = 8080\n",
+			secrets: []string{"line-one-secret-9911", "line-two-secret-9922"},
+		},
+		{
+			name:    "putty_multiline_private_block",
+			path:    "id.ppk",
+			in:      "PuTTY-User-Key-File-2: ssh-rsa\nPrivate-Lines: 3\nAAAAPuttyLine1AAAA\nAAAAPuttyLine2AAAA\nAAAAPuttyLine3AAAA\nPrivate-MAC: deadbeef\n",
+			secrets: []string{"AAAAPuttyLine1AAAA", "AAAAPuttyLine2AAAA", "AAAAPuttyLine3AAAA"},
+		},
+		{
+			name:    "bare_multiline_der_key_file",
+			path:    "tls/server.key",
+			in:      "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC1\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC2\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC3\n",
+			secrets: []string{"AoIBAQC1", "AoIBAQC2", "AoIBAQC3"},
+		},
+		{
+			name:    "pem_private_key_block",
+			path:    "pkg/creds.go",
+			in:      "package creds\nconst k = `\n-----BEGIN RSA PRIVATE KEY-----\nMIIEpAIBAAKCAQEA_LINE_1\nMIIEpAIBAAKCAQEA_LINE_2\n-----END RSA PRIVATE KEY-----\n`\nconst ok = true\n",
+			secrets: []string{"MIIEpAIBAAKCAQEA_LINE_1", "MIIEpAIBAAKCAQEA_LINE_2"},
+		},
+		{
+			name:    "k8s_secret_yaml",
+			path:    "deploy/secret.yaml",
+			in:      "apiVersion: v1\nkind: Secret\nmetadata:\n  name: app\ndata:\n  db_password: c3VwZXJzZWNyZXRkYnBhc3N3b3Jk\nstringData:\n  api_token: plain-secret-token-7788\n",
+			secrets: []string{"c3VwZXJzZWNyZXRkYnBhc3N3b3Jk", "plain-secret-token-7788"},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			out, hits := ConfigLeaf(tc.path, tc.in)
+			if hits == 0 {
+				t.Fatalf("expected redaction hits for %s", tc.name)
+			}
+			if gotNL, wantNL := strings.Count(out, "\n"), strings.Count(tc.in, "\n"); gotNL != wantNL {
+				t.Errorf("newline count drifted: got %d want %d\nout=%q", gotNL, wantNL, out)
+			}
+			for _, secret := range tc.secrets {
+				if strings.Contains(out, secret) {
+					t.Errorf("secret %q leaked in %q", secret, out)
+				}
+			}
+			if !strings.Contains(out, Placeholder) {
+				t.Errorf("expected placeholder %q in %q", Placeholder, out)
+			}
+		})
+	}
+}
+
+func TestNeedsWholeFileRedaction(t *testing.T) {
+	cases := []struct {
+		name       string
+		path       string
+		configLeaf bool
+		body       string
+		want       bool
+	}{
+		{
+			name:       "plain_go_source_single_line_token",
+			path:       "pkg/auth.go",
+			configLeaf: false,
+			body:       "package auth\nconst tok = \"ghp_0123456789abcdef0123456789abcdef0123\"\nconst dsn = \"postgres://u:pass@host/db\"\n",
+			want:       false,
+		},
+		{
+			name:       "plain_go_source_with_pem_block",
+			path:       "pkg/creds.go",
+			configLeaf: false,
+			body:       "package creds\nconst k = `\n-----BEGIN RSA PRIVATE KEY-----\nMIIE\n-----END RSA PRIVATE KEY-----\n`\n",
+			want:       true,
+		},
+		{
+			name:       "plain_text_with_pgp_block",
+			path:       "notes.txt",
+			configLeaf: false,
+			body:       "header\n-----BEGIN PGP PRIVATE KEY BLOCK-----\nbody\n-----END PGP PRIVATE KEY BLOCK-----\n",
+			want:       true,
+		},
+		{
+			name:       "dotenv_single_line_only",
+			path:       ".env",
+			configLeaf: true,
+			body:       "APP_ENV=prod\nDB_PASSWORD=SuperSecretValue123\nAPI_KEY=plain_value\n",
+			want:       false,
+		},
+		{
+			name:       "benign_json_no_credential_blocks",
+			path:       "package-lock.json",
+			configLeaf: true,
+			body:       "{\n  \"name\": \"app\",\n  \"max_tokens\": 4096,\n  \"dependencies\": {\n    \"foo\": {\n      \"version\": \"1.0.0\"\n    }\n  }\n}\n",
+			want:       false,
+		},
+		{
+			name:       "k8s_configmap_not_secret",
+			path:       "deploy/cm.yaml",
+			configLeaf: true,
+			body:       "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: app\ndata:\n  host: db.internal\n",
+			want:       false,
+		},
+		{
+			name:       "k8s_secret_manifest",
+			path:       "deploy/secret.yaml",
+			configLeaf: true,
+			body:       "apiVersion: v1\nkind: Secret\nmetadata:\n  name: app\ndata:\n  opaque: c2VjcmV0\n",
+			want:       true,
+		},
+		{
+			name:       "yaml_block_scalar_credential",
+			path:       "config/app.yaml",
+			configLeaf: true,
+			body:       "service:\n  db_password: |\n    line1-secret\n    line2-secret\n",
+			want:       true,
+		},
+		{
+			name:       "json_nested_credentials_object",
+			path:       "config/settings.json",
+			configLeaf: true,
+			body:       "{\n  \"credentials\": {\n    \"user\": \"admin\",\n    \"val\": \"hunter2\"\n  }\n}\n",
+			want:       true,
+		},
+		{
+			name:       "yaml_credential_list",
+			path:       "config/keys.yaml",
+			configLeaf: true,
+			body:       "api_keys:\n  - first-key-value\n  - second-key-value\n",
+			want:       true,
+		},
+		{
+			name:       "toml_triple_quoted_value",
+			path:       "config/app.toml",
+			configLeaf: true,
+			body:       "api_secret = \"\"\"\nline1\nline2\n\"\"\"\n",
+			want:       true,
+		},
+		{
+			name:       "putty_key_marker",
+			path:       "config/ssh.conf",
+			configLeaf: true,
+			body:       "PuTTY-User-Key-File-2: ssh-rsa\nPrivate-Lines: 1\nAAAA\nPrivate-MAC: deadbeef\n",
+			want:       true,
+		},
+		{
+			name:       "key_material_path_bare_der",
+			path:       "tls/server.key",
+			configLeaf: true,
+			body:       "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC1\n",
+			want:       true,
+		},
+		{
+			name:       "netrc_path",
+			path:       ".netrc",
+			configLeaf: true,
+			body:       "machine api.example.com\nlogin bot\npassword\nSuperSecretToken99\n",
+			want:       true,
+		},
+		{
+			name:       "tfstate_path",
+			path:       "infra/terraform.tfstate",
+			configLeaf: true,
+			body:       "{\"resources\": []}\n",
+			want:       true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := NeedsWholeFileRedaction(tc.path, []byte(tc.body), tc.configLeaf)
+			if got != tc.want {
+				t.Fatalf("NeedsWholeFileRedaction(%q, configLeaf=%v) = %v, want %v", tc.path, tc.configLeaf, got, tc.want)
+			}
+		})
+	}
+
+	largeGo := []byte(strings.Repeat("func f(x int) int { return x + 1 }\n", 30000))
+	if allocs := testing.AllocsPerRun(20, func() {
+		if NeedsWholeFileRedaction("pkg/large.go", largeGo, false) {
+			t.Fatal("unexpected true on plain Go source")
+		}
+	}); allocs != 0 {
+		t.Fatalf("plain Go source scan allocated %v times, want 0", allocs)
+	}
+
+	largeJSON := []byte("{\n" + strings.Repeat("  \"item\": {\n    \"version\": \"1.0.0\"\n  },\n", 10000) + "  \"done\": true\n}\n")
+	if allocs := testing.AllocsPerRun(20, func() {
+		if NeedsWholeFileRedaction("package-lock.json", largeJSON, true) {
+			t.Fatal("unexpected true on benign JSON")
+		}
+	}); allocs != 0 {
+		t.Fatalf("benign JSON scan allocated %v times, want 0", allocs)
 	}
 }

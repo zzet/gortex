@@ -31,7 +31,7 @@ func (s *Store) SharesSymbolSearchCore(other any) bool {
 var symbolFTSStreamObserver func(generations []int64)
 
 func symbolFTSViewBatchQuery(generations, repos int) string {
-	q := `SELECT symbol_fts_rowid.view_gen, symbol_fts.node_id, bm25(symbol_fts)
+	q := `SELECT symbol_fts_rowid.view_gen, symbol_fts.node_id, bm25(symbol_fts), symbol_fts.rowid
 FROM symbol_fts
 CROSS JOIN symbol_fts_rowid
 WHERE symbol_fts MATCH ?
@@ -153,33 +153,41 @@ func (s *Store) searchSymbolsViewGenerations(
 	}
 	defer rows.Close()
 
+	type streamedRow struct {
+		generation int64
+		row        symbolFTSRow
+	}
 	remaining := len(unresolved)
 	filled := make(map[int64]struct{}, len(unresolved))
-	for rows.Next() {
-		var (
-			generation int64
-			id         string
-			score      float64
-		)
-		if err := rows.Scan(&generation, &id, &score); err != nil {
+	// Each run of equal scores is taken whole, in symbol search order.
+	take := func(run []streamedRow) {
+		for _, r := range run {
+			generation, id := r.generation, r.row.id
+			if id == "" || len(hitsByGeneration[generation]) >= limit {
+				continue
+			}
+			hitsByGeneration[generation] = append(
+				hitsByGeneration[generation],
+				graph.SymbolHit{NodeID: id, Score: -r.row.score},
+			)
+			if len(hitsByGeneration[generation]) == limit {
+				if _, alreadyFilled := filled[generation]; !alreadyFilled {
+					filled[generation] = struct{}{}
+					remaining--
+				}
+			}
+		}
+	}
+	group := symbolFTSTieGroup[streamedRow]{key: func(r streamedRow) symbolFTSRow { return r.row }}
+	for remaining > 0 && rows.Next() {
+		var r streamedRow
+		if err := rows.Scan(&r.generation, &r.row.id, &r.row.score, &r.row.rowid); err != nil {
 			return nil, err
 		}
-		if id == "" || len(hitsByGeneration[generation]) >= limit {
-			continue
-		}
-		hitsByGeneration[generation] = append(
-			hitsByGeneration[generation],
-			graph.SymbolHit{NodeID: id, Score: -score},
-		)
-		if len(hitsByGeneration[generation]) == limit {
-			if _, alreadyFilled := filled[generation]; !alreadyFilled {
-				filled[generation] = struct{}{}
-				remaining--
-			}
-			if remaining == 0 {
-				break
-			}
-		}
+		take(group.add(r))
+	}
+	if remaining > 0 {
+		take(group.flush())
 	}
 	if err := rows.Err(); err != nil {
 		return nil, err

@@ -1,6 +1,7 @@
 package citest
 
 import (
+	"cmp"
 	"encoding/json"
 	"fmt"
 	"go/token"
@@ -93,23 +94,31 @@ func exactPattern(names []string) string {
 	}
 	return "^(?:" + render(root) + ")$"
 }
-func planBatches(names []string, shard, count, batches int) ([][]string, error) {
+
+// planBatches returns one shard's batches. The package's tests are split
+// into count shards of equal measured time, and the shard into batches the
+// same way; batches come longest first, so a long batch does not start last.
+// Every shard computes the same split, so together they run each test once.
+func planBatches(names []string, shard, count, batches int, w testWeights) ([][]string, error) {
 	if count < 1 || shard < 0 || shard >= count || batches < 1 {
 		return nil, fmt.Errorf("invalid batch/shard bounds")
 	}
-	selected := []string{}
-	for i := shard; i < len(names); i += count {
-		selected = append(selected, names[i])
-	}
+	shards, _ := balance(names, count, w)
+	selected := shards[shard]
 	if len(selected) == 0 {
 		return nil, fmt.Errorf("every shard must have at least one compiled test")
 	}
-	batches = min(batches, len(selected))
-	out := make([][]string, batches)
-	for i, name := range selected {
-		out[i%batches] = append(out[i%batches], name)
+	out, loads := balance(selected, min(batches, len(selected)), w)
+	order := make([]int, len(out))
+	for i := range order {
+		order[i] = i
 	}
-	return out, nil
+	slices.SortStableFunc(order, func(a, b int) int { return cmp.Compare(loads[b], loads[a]) })
+	sorted := make([][]string, len(out))
+	for i, index := range order {
+		sorted[i] = out[index]
+	}
+	return sorted, nil
 }
 
 type testResult struct {

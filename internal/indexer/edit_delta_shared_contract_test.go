@@ -1,3 +1,5 @@
+//go:build !gortex_indexer_sharded || gortex_indexer_shard1
+
 package indexer
 
 import (
@@ -47,27 +49,6 @@ func renderContractRows(r graph.Reader) []string {
 	}
 	sort.Strings(out)
 	return out
-}
-
-func contractRowsDiff(got, want []string) (onlyGot, onlyWant []string) {
-	have := map[string]int{}
-	for _, l := range want {
-		have[l]++
-	}
-	for _, l := range got {
-		if have[l] > 0 {
-			have[l]--
-			continue
-		}
-		onlyGot = append(onlyGot, l)
-	}
-	for l, n := range have {
-		for ; n > 0; n-- {
-			onlyWant = append(onlyWant, l)
-		}
-	}
-	sort.Strings(onlyWant)
-	return onlyGot, onlyWant
 }
 
 // A single working-tree edit on a clean checkout that deletes one of two

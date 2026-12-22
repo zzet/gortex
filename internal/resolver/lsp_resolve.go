@@ -32,24 +32,33 @@ import (
 // timeout. A nil helper or a helper that doesn't claim e.FilePath
 // short-circuits to a fast false.
 func (r *Resolver) tryResolveViaLSP(e *graph.Edge, target string, stats *ResolveStats) bool {
-	if r.lspHelper == nil || e == nil || e.FilePath == "" || e.Line <= 0 {
+	helper := r.activeLSPHelper()
+	if helper == nil || e == nil || e.FilePath == "" || e.Line <= 0 {
 		return false
 	}
-	if !r.lspHelper.SupportsPath(e.FilePath) {
+	if !helper.SupportsPath(e.FilePath) {
 		return false
 	}
 
 	// Strip the resolver's structural prefixes so the helper sees a
-	// bare identifier. Each branch normalises to the canonical name
-	// the source-file would actually contain at e.Line — i.e. what
-	// the LSP server can locate via textDocument/definition.
+	// bare identifier. Encoded JS/TS static receivers keep the
+	// `Receiver.member` spelling so IdentifierColumn can land on the
+	// member AFTER that receiver (same-line Buffer.from / Array.from
+	// must not share the first "from"). Graph lookup still uses the
+	// bare member name as the declaration hint.
 	name := identifierFromTarget(target)
 	if name == "" {
 		return false
 	}
+	lookupHint := name
+	if jsStaticReceiverTarget(target) {
+		lookupHint = target[strings.LastIndex(target, ".")+1:]
+	}
 
-	defRelPath, defLine, ok := r.lspHelper.Definition(e.FilePath, e.Line, name)
+	defRelPath, defLine, ok := helper.Definition(e.FilePath, e.Line, name)
 	if !ok || defRelPath == "" || defLine <= 0 {
+		// Ambiguous / unlocatable same-line statics: keep the existing
+		// unresolved edge for the heuristic cascade.
 		return false
 	}
 
@@ -59,7 +68,7 @@ func (r *Resolver) tryResolveViaLSP(e *graph.Edge, target string, stats *Resolve
 	// drift (`./` prefix, "" path).
 	defRelPath = strings.TrimPrefix(defRelPath, "./")
 
-	node := r.lookupNodeByLocation(defRelPath, defLine, name)
+	node := r.lookupNodeByLocation(defRelPath, defLine, lookupHint)
 	if node == nil {
 		return false
 	}
@@ -73,7 +82,13 @@ func (r *Resolver) tryResolveViaLSP(e *graph.Edge, target string, stats *Resolve
 		return false
 	}
 
+	if !lspTargetKeepsResolutionTag(e, node) {
+		delete(e.Meta, "resolution")
+	}
 	e.To = node.ID
+	// The deferred batch binds a clone of the stored edge without
+	// resolveEdge, which drops the parked record on every other path.
+	graph.ClearParkedPrevTo(e)
 	if e.Confidence < 1.0 {
 		e.Confidence = 1.0
 	}
@@ -97,6 +112,9 @@ func (r *Resolver) tryResolveViaLSP(e *graph.Edge, target string, stats *Resolve
 	if e.Kind == graph.EdgeReads && (node.Kind == graph.KindMethod || node.Kind == graph.KindFunction) {
 		e.Kind = graph.EdgeReferences
 	}
+	// The label names the confidence tier of the bind that set it; the
+	// heuristic bind's label does not describe an LSP bind.
+	e.ConfidenceLabel = graph.ConfidenceLabelFor(e.Kind, e.Confidence)
 
 	// Multi-repo tracking: if the resolved node lives in a
 	// different repo than the caller, mark CrossRepo so the
@@ -107,6 +125,26 @@ func (r *Resolver) tryResolveViaLSP(e *graph.Edge, target string, stats *Resolve
 
 	stats.Resolved++
 	return true
+}
+
+// lspTargetKeepsResolutionTag reports whether e's heuristic resolution tag
+// still describes node, the target the LSP is about to bind. The tag's live
+// readers on an LSP edge are the C# visibility restub and the reuse carry
+// (indexer/incremental_resolve.go), which re-price an edge by its tag alone.
+// The two C# visibility tags are judged by the target's shape, as the guard
+// keeps judge them, so an LSP move between two extensions or two using-static
+// overloads keeps a tag that is still true. Any other tag describes the bind
+// that chose the edge's current target and survives only when the LSP
+// confirms it; a restubbed edge's stale tag never does.
+func lspTargetKeepsResolutionTag(e *graph.Edge, node *graph.Node) bool {
+	switch res, _ := e.Meta["resolution"].(string); res {
+	case "extension_method":
+		return isCSharpExtension(node)
+	case "using_static":
+		return csharpUsingStaticImportable(node)
+	default:
+		return e.To == node.ID
+	}
 }
 
 // deferredLSPEdge is one entry in the bulk-mode deferred LSP batch: the live
@@ -186,6 +224,7 @@ func deferredLSPWorkKeyForEdge(e *graph.Edge) deferredLSPWorkKey {
 }
 
 type deferredLSPBatchResult struct {
+	dropped             []string
 	newlyResolved       int
 	resolved            int
 	attempted           int
@@ -277,7 +316,8 @@ func (r *Resolver) compactDeferredLSPRetries() {
 // BEFORE resolveEdge runs on its clone, so e.To is still the `unresolved::`
 // stub here and the derived target is the pre-heuristic one. Read-only.
 func (r *Resolver) lspDeferTarget(e *graph.Edge) (string, bool) {
-	if r.lspHelper == nil || e == nil || e.FilePath == "" || e.Line <= 0 {
+	helper := r.activeLSPHelper()
+	if helper == nil || e == nil || e.FilePath == "" || e.Line <= 0 {
 		return "", false
 	}
 	// A resolution-exempt edge (derived tests clone) must not enter the
@@ -290,7 +330,7 @@ func (r *Resolver) lspDeferTarget(e *graph.Edge) (string, bool) {
 	if !graph.IsUnresolvedTarget(e.To) {
 		return "", false
 	}
-	if !r.lspHelper.SupportsPath(e.FilePath) {
+	if !helper.SupportsPath(e.FilePath) {
 		return "", false
 	}
 	target := lspTargetFromUnresolvedTo(e.To)
@@ -494,10 +534,11 @@ func (r *Resolver) resolveDeferredLSPWithPassBudget(
 		}
 	}
 	if len(reindexBatch) > 0 {
-		if !r.applyReindexEdges(reindexBatch) {
-			result.resolved = 0
-			result.newlyResolved = 0
+		if !stats.applyReindexesWithWindow(r.graph, reindexBatch, r.passReindexMaxWait) {
+			result.dropped = stats.DroppedFiles
 			result.writeRefused = true
+			result.resolved, result.newlyResolved = 0, 0
+			r.notePassWriteRefused()
 			return result
 		}
 		for i, de := range origDeferred {
@@ -505,6 +546,7 @@ func (r *Resolver) resolveDeferredLSPWithPassBudget(
 			de.edge.Kind = clones[i].Kind
 			de.edge.CrossRepo = clones[i].CrossRepo
 			de.edge.Confidence = clones[i].Confidence
+			de.edge.ConfidenceLabel = clones[i].ConfidenceLabel
 			de.edge.Origin = clones[i].Origin
 			de.edge.Meta = clones[i].Meta
 		}
@@ -528,13 +570,20 @@ func (r *Resolver) resolveDeferredLSPWithPassBudget(
 	return result
 }
 
-// identifierFromTarget extracts the bare identifier from a resolver
-// target string. Mirrors the branches in resolveEdge: strips the
-// `*.` selector prefix and the `extern::<path>::` package qualifier.
-// Returns "" for shapes the LSP-hot-path can't handle (import::,
-// pyrel::, grpc:: — those are routed through dedicated passes).
+// identifierFromTarget extracts the identifier the LSP helper should
+// locate on the call line. Mirrors resolveEdge: strips `*.` and
+// `extern::<path>::`. Encoded JS/TS static receivers (`Buffer.from`)
+// KEEP the receiver so the source locator can position on the member
+// column after that receiver — stripping to bare `from` would bind
+// same-line Buffer.from / Array.from to the first match. Returns ""
+// for shapes the LSP-hot-path can't handle (import::, pyrel::, grpc::).
 func identifierFromTarget(target string) string {
 	switch {
+	case strings.HasPrefix(target, graph.RustOpaqueMacroSelectorPrefix):
+		// A line-and-name lookup cannot distinguish these token-only receivers.
+		return ""
+	case strings.HasPrefix(target, "rust_self_field/"), strings.HasPrefix(target, "rust_assert_arc/"):
+		return "" // Rust scope resolution owns these qualified receivers.
 	case strings.HasPrefix(target, "*."):
 		return strings.TrimPrefix(target, "*.")
 	case strings.HasPrefix(target, "extern::"):
@@ -552,6 +601,8 @@ func identifierFromTarget(target string) string {
 		// dedicated passes own these.
 		return ""
 	}
+	// Keep Receiver.member for jsStaticReceiverTarget — column locator
+	// disambiguates; lookupNodeByLocation uses the bare member separately.
 	return target
 }
 

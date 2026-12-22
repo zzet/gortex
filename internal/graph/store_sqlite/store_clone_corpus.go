@@ -173,20 +173,15 @@ WHERE view_gen = ? AND repo_prefix = ? AND node_id IN (` + placeholders + `)`
 			nodeArgs = append(nodeArgs, id)
 		}
 		nodeArgs = append(nodeArgs, repoPrefix, viewGen, viewGen)
-		updateNodes := `UPDATE nodes
-SET clone_sig = NULLIF((SELECT signature FROM clone_shingles WHERE node_id = nodes.id AND view_gen = ?), '')
-WHERE id IN (` + placeholders + `) AND repo_prefix = ? AND view_gen = ?
-  AND clone_sig IS NOT NULLIF((SELECT signature FROM clone_shingles WHERE node_id = nodes.id AND view_gen = ?), '')`
-		if _, err := countNodeWrite(tx.Exec(updateNodes, nodeArgs...)); err != nil {
+		if _, err := countNodeWrite(tx.Exec(cloneSignatureNodeMirrorSQL(placeholders), nodeArgs...)); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-// ReplaceCloneCorpus atomically resets one repository's projection. It is the
-// full-shadow-drain sibling of BulkSetCloneCorpus; subsequent bounded chunks
-// append through BulkSetCloneCorpus.
+// ReplaceCloneCorpus atomically replaces one repository's projection and
+// marks it initialized, so an empty replacement is authoritative.
 func (s *Store) ReplaceCloneCorpus(repoPrefix string, rows []graph.CloneCorpusRow) error {
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
@@ -195,10 +190,7 @@ func (s *Store) ReplaceCloneCorpus(repoPrefix string, rows []graph.CloneCorpusRo
 		return err
 	}
 	defer tx.Rollback() //nolint:errcheck
-	if _, err := tx.Exec(`DELETE FROM clone_shingles WHERE view_gen = ? AND repo_prefix = ?`, s.viewGen, repoPrefix); err != nil {
-		return err
-	}
-	if _, err := countNodeWrite(tx.Exec(`UPDATE nodes SET clone_sig = NULL WHERE repo_prefix = ? AND view_gen = ? AND clone_sig IS NOT NULL`, repoPrefix, s.viewGen)); err != nil {
+	if err := clearCloneCorpusTx(tx, s.viewGen, repoPrefix); err != nil {
 		return err
 	}
 	if err := upsertCloneCorpusTx(tx, s.viewGen, repoPrefix, rows); err != nil {
@@ -208,6 +200,35 @@ func (s *Store) ReplaceCloneCorpus(repoPrefix string, rows []graph.CloneCorpusRo
 		return err
 	}
 	return tx.Commit()
+}
+
+// ResetCloneCorpus atomically clears one repository's projection and its
+// initialization marker before a full shadow drain. The drain's caller marks
+// the corpus initialized only after it succeeds: a failed drain must not leave
+// an empty corpus that clone detection trusts on the next index.
+func (s *Store) ResetCloneCorpus(repoPrefix string) error {
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	tx, err := s.beginWrite()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback() //nolint:errcheck
+	if err := clearCloneCorpusTx(tx, s.viewGen, repoPrefix); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`DELETE FROM clone_corpus_state WHERE view_gen = ? AND repo_prefix = ?`, s.viewGen, repoPrefix); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func clearCloneCorpusTx(tx *sql.Tx, viewGen int64, repoPrefix string) error {
+	if _, err := tx.Exec(`DELETE FROM clone_shingles WHERE view_gen = ? AND repo_prefix = ?`, viewGen, repoPrefix); err != nil {
+		return err
+	}
+	_, err := countNodeWrite(tx.Exec(`UPDATE nodes SET clone_sig = NULL WHERE repo_prefix = ? AND view_gen = ? AND clone_sig IS NOT NULL`, repoPrefix, viewGen))
+	return err
 }
 
 func upsertCloneCorpusTx(tx *sql.Tx, viewGen int64, repoPrefix string, rows []graph.CloneCorpusRow) error {
@@ -283,15 +304,34 @@ WHERE clone_shingles.repo_prefix IS NOT excluded.repo_prefix
 			updateArgs = append(updateArgs, ids[i])
 		}
 		updateArgs = append(updateArgs, viewGen, viewGen)
-		update := `UPDATE nodes
-SET clone_sig = NULLIF((SELECT signature FROM clone_shingles WHERE node_id = nodes.id AND view_gen = ?), '')
-WHERE id IN (` + placeholders + `) AND view_gen = ?
-  AND clone_sig IS NOT NULLIF((SELECT signature FROM clone_shingles WHERE node_id = nodes.id AND view_gen = ?), '')`
-		if _, err := countNodeWrite(tx.ExecContext(ctx, update, updateArgs...)); err != nil {
+		if _, err := countNodeWrite(tx.ExecContext(ctx, cloneCorpusNodeMirrorSQL(placeholders), updateArgs...)); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+// The nodes.clone_sig mirror updates name the (id, view_gen) primary key: left
+// to the planner, empty or stale sqlite_stat1 routed them through
+// nodes_by_repo (repo_prefix=?) or nodes_by_generation (view_gen=?), touching
+// every node of the repository or generation per chunk instead of one seek per
+// id.
+//
+// cloneSignatureNodeMirrorSQL binds (viewGen, ids..., repoPrefix, viewGen,
+// viewGen).
+func cloneSignatureNodeMirrorSQL(placeholders string) string {
+	return `UPDATE ` + nodesByIDSource + `
+SET clone_sig = NULLIF((SELECT signature FROM clone_shingles WHERE node_id = nodes.id AND view_gen = ?), '')
+WHERE id IN (` + placeholders + `) AND repo_prefix = ? AND view_gen = ?
+  AND clone_sig IS NOT NULLIF((SELECT signature FROM clone_shingles WHERE node_id = nodes.id AND view_gen = ?), '')`
+}
+
+// cloneCorpusNodeMirrorSQL binds (viewGen, ids..., viewGen, viewGen).
+func cloneCorpusNodeMirrorSQL(placeholders string) string {
+	return `UPDATE ` + nodesByIDSource + `
+SET clone_sig = NULLIF((SELECT signature FROM clone_shingles WHERE node_id = nodes.id AND view_gen = ?), '')
+WHERE id IN (` + placeholders + `) AND view_gen = ?
+  AND clone_sig IS NOT NULLIF((SELECT signature FROM clone_shingles WHERE node_id = nodes.id AND view_gen = ?), '')`
 }
 
 // CloneCorpusInitialized reports whether this repository's clone sidecar has

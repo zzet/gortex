@@ -66,3 +66,11 @@ linters:
       # os.Remove(All), os.Setenv / os.Unsetenv, and writes to
       # os.Stdout / os.Stderr.
       - std-error-handling
+
+# gofmt -s runs over the whole tree, on every event, like the linters above.
+formatters:
+  enable:
+    - gofmt
+  settings:
+    gofmt:
+      simplify: true

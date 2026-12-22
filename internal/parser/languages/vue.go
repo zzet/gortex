@@ -2,16 +2,10 @@ package languages
 
 import (
 	"path/filepath"
-	"regexp"
 	"strings"
 
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/parser"
-)
-
-var (
-	vueScriptRe   = regexp.MustCompile(`(?is)<script\b([^>]*)>(.*?)</script>`)
-	vueLangAttrRe = regexp.MustCompile(`(?i)\blang\s*=\s*["']([a-z]+)["']`)
 )
 
 // VueExtractor extracts Vue single-file components. Each .vue file becomes a
@@ -33,13 +27,17 @@ func NewVueExtractor() *VueExtractor {
 func (e *VueExtractor) Language() string     { return "vue" }
 func (e *VueExtractor) Extensions() []string { return []string{".vue"} }
 
+// Extract parses a Vue SFC. ParseChecked and ParseErrors reflect tree-sitter
+// parsing of carved <script> / <script setup> blocks only (not <template> or
+// <style> markup), and fileNode.Meta["parse_checked_scope"] records "script".
 func (e *VueExtractor) Extract(filePath string, src []byte) (*parser.ExtractionResult, error) {
-	result := &parser.ExtractionResult{}
+	result := &parser.ExtractionResult{ParseChecked: true, ParseErrors: 0}
 	lineCount := 1 + strings.Count(string(src), "\n")
 
 	fileNode := &graph.Node{
 		ID: filePath, Kind: graph.KindFile, Name: filePath,
 		FilePath: filePath, StartLine: 1, EndLine: lineCount, Language: "vue",
+		Meta: map[string]any{"parse_checked_scope": "script"},
 	}
 	result.Nodes = append(result.Nodes, fileNode)
 
@@ -58,7 +56,7 @@ func (e *VueExtractor) Extract(filePath string, src []byte) (*parser.ExtractionR
 
 	// Carve every <script> / <script setup> block and delegate to the matching
 	// embedded-language extractor, rebased into host-file coordinates.
-	for _, m := range vueScriptRe.FindAllSubmatchIndex(src, -1) {
+	for _, m := range markupScriptRe.FindAllSubmatchIndex(src, -1) {
 		attrs := src[m[2]:m[3]]
 		contentStart, contentEnd := m[4], m[5]
 		if contentStart < 0 {
@@ -66,29 +64,29 @@ func (e *VueExtractor) Extract(filePath string, src []byte) (*parser.ExtractionR
 		}
 		content := src[contentStart:contentEnd]
 		lineOffset := strings.Count(string(src[:contentStart]), "\n")
-		var delegate parser.Extractor = e.js
-		if vueScriptIsTypeScript(attrs) {
-			delegate = e.ts
+		ts, tsx, setup := markupScriptLang(attrs)
+		delegate := selectMarkupScriptDelegate(e.ts, e.js, ts, tsx)
+		script, checked, parseErrs := delegateInlineScriptSliceWithVerdict(delegate, content, lineOffset, filePath, fileNode.ID, "vue", result)
+		if !checked {
+			result.ParseChecked = false
+		} else {
+			result.ParseErrors += parseErrs
 		}
-		delegateInlineScriptSlice(delegate, content, lineOffset, filePath, fileNode.ID, "vue", result)
+		if script != nil && !setup {
+			if fileNode.Meta == nil {
+				fileNode.Meta = make(map[string]any)
+			}
+			fileNode.Meta[graph.JSExportScopeMeta] = strings.TrimPrefix(script.ID, filePath)
+			for _, key := range [...]string{graph.JSLocalExportsMeta, graph.DefaultExportMeta} {
+				if value := script.Meta[key]; value != nil {
+					fileNode.Meta[key] = value
+				}
+			}
+		}
 	}
 	mineTemplateComponentUsages(src, filePath, componentID, "vue", result)
 	applyFrameworkTemplatePasses(src, filePath, componentID, "vue", result)
 	return result, nil
-}
-
-// vueScriptIsTypeScript reports whether a <script> tag's attributes declare a
-// TypeScript dialect.
-func vueScriptIsTypeScript(attrs []byte) bool {
-	m := vueLangAttrRe.FindSubmatch(attrs)
-	if m == nil {
-		return false
-	}
-	switch strings.ToLower(string(m[1])) {
-	case "ts", "tsx", "typescript":
-		return true
-	}
-	return false
 }
 
 // vueComponentName derives the component name from the file name (Counter.vue ->

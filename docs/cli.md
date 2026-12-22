@@ -16,13 +16,14 @@ gortex gain [flags]          Forward-looking per-call USD savings projection fro
 gortex context [flags]       Generate portable context briefing for a task
 gortex savings [flags]       Token-savings dashboard (Today / Last 7 days / All time + USD avoided)
 gortex status [flags]        Show index status (per-repo and per-project in multi-repo mode)
-gortex repos [--json]        List every tracked repo with git head-commit SHA, last-indexed time, and a freshness flag (MISSING when the path is gone)
-gortex repos <sub>           families / explain-view / forget / reconcile / set-primary — worktree and checkout administration
+gortex repos [--json]        List every tracked repo with git head-commit SHA, last-indexed time, and a freshness flag (MISSING when the path is gone; recovering, passes pending or recovery stopped while interrupted work is outstanding, listed under work_outstanding in --json; restamping / restamp failed during a workspace/project re-stamp)
+gortex repos <sub>           families / explain-view / forget / reconcile / set-primary — worktree and checkout administration (see worktrees.md)
 gortex track <path>          Add a repository to the tracked workspace
 gortex untrack <path>        Remove a repository from the tracked workspace
 gortex workspace <sub>       list [--json] / set / set-all — manage workspace + project slugs across tracked repos
 gortex workspace deps <sub>  list / add / mode / remove — edit a repo's `cross_workspace_deps` on its entry in `~/.gortex/config.yaml` (operator-only; a block in the repo's own `.gortex.yaml` is ignored). Offline: it edits the file, then `gortex daemon reload`
 gortex config exclude ...    add / list / remove entries in the effective ignore list
+gortex config lsp-build-trust [off|project|global|status] [path]   turn language servers that run project build code on or off (user config only)
 gortex query <sub>           Query the knowledge graph from the CLI
 gortex prs [number]          List open PRs with a one-shot review-state classification, or deep-dive one PR's blast radius (gortex prs bundle <n> writes a reviewer graph bundle)
 gortex review [path]         Review a changeset and print line-anchored inline comments + a BLOCK/REVIEW/APPROVE verdict (--diff, --base, --audience, --post)
@@ -31,7 +32,7 @@ gortex docs [path]           Generate a "living docs" bundle (recent changes + o
 gortex export [path]         Export the graph to Cypher, GraphML, or Mermaid (--format mermaid --scope all)
 gortex githook <sub>         install / uninstall / status — manage post-commit, post-merge, and post-checkout hooks
 gortex clean                 Remove Gortex files from a project
-gortex telemetry <sub>       on / off / status — control anonymous, opt-in usage telemetry (off by default; honours DO_NOT_TRACK)
+gortex telemetry <sub>       on / off / status — control anonymous, opt-in usage telemetry (off by default; honours DO_NOT_TRACK). ONNX Runtime is separate: GORTEX_ONNX_TELEMETRY=1 in the daemon environment permits it; DO_NOT_TRACK still forces it off
 gortex guide [topic]         Print the reference guide (providers, capabilities, tokens, analyze, search_ast, resources, workflow) — same content as the gortex://guide resource
 gortex version               Print version
 ```
@@ -42,6 +43,8 @@ gortex version               Print version
 gortex install                      # interactive-free: MCP + skills + slash commands + sub-agents at ~/.claude/
 gortex install --start --track      # also spawn the daemon and track the current directory
 gortex install --no-hooks           # skip user-level hook installation
+gortex install --hook-mode enrich   # hook posture: deny (default) | enrich | consult-unlock | nudge
+export GORTEX_HOOK_MODE=enrich      # posture for the Claude Code plugin's hooks (set it where Claude Code starts)
 
 # Daemon lifecycle (also spawned by `gortex install --start`):
 gortex daemon start --detach        # spawn in background
@@ -49,15 +52,13 @@ gortex daemon start --detach --http-addr 127.0.0.1:7411 --log-level debug
                                     # --detach forwards every other flag to the background process,
                                     # so a detached start behaves like the same command without it
 gortex daemon status                # PID, uptime, memory, tracked repos, sessions, server roster, search backend, warmup + enrichment progress
-                                    # Answers while a track / reload / enrichment holds the daemon: the repo
-                                    # table is then the last one computed and the heading says so
-                                    # ("cached 45s ago — a track/reload is in progress"). Everything else —
-                                    # readiness, runtime, the view census — is live either way.
+                                    # Answers while a track / reload / enrichment holds the daemon, with live
+                                    # per-repo counts: the repo table is built without the controller lock.
 gortex daemon status --exact        # recount nodes/edges from the store instead of reading the counters the
                                     # indexer maintains, and repair any that have drifted. Proportional to the
                                     # whole corpus — tens of seconds on a large store — so it waits without a
-                                    # timeout, and waits for the busy daemon rather than serving the cached
-                                    # table. Routine status never scans.
+                                    # timeout, and waits for the busy daemon rather than serving a cached
+                                    # answer. Routine status never scans.
 gortex daemon stop                  # graceful shutdown; the graph store is already on disk
 gortex daemon restart               # stop + start
 gortex daemon reload                # re-read the global config AND every tracked repo's .gortex.yaml, pick up new/removed repos
@@ -166,14 +167,21 @@ gortex init --no-skills                 # skip community-routing generation
 gortex init --skills-min-size 5 --skills-max 10   # tune the generator
 gortex init --hooks-only                # (re)install repo-local hooks only, skip everything else
 gortex init --no-hooks                  # full init but skip hook installation
+gortex init --team                      # enable the Claude Code plugin for the whole team: marketplace and plugin
+                                        # in the committed .claude/settings.json (see installation.md)
 gortex init --dry-run-intake --json     # inspect admitted/skipped corpus buckets; no parsing/storage/writes,
                                         # no raw paths or file contents in the report
+gortex init --lsp-build-trust project   # turn build-running language servers on for this repository
+                                        # (off | project | global; unset leaves your setting unchanged)
 
 # Standalone mode requires `mcp.allow_embedded: true` in the user-level config.
 # `--no-daemon` is deprecated and does not bypass the opt-in.
 gortex mcp --index /path/to/repo --watch
+# Keep the embedded notebook in the user cache outside this checkout.
+gortex mcp --index /path/to/repo --private-notebook
 
-# Require the shared daemon even when embedded fallback is globally allowed.
+# Never use the embedded server, even when it is globally allowed; answer the
+# host until a daemon connects.
 gortex mcp --proxy
 ```
 
@@ -198,13 +206,95 @@ single worktree can stand in — for example after a `git checkout <sha>` in
 the prefix's existing index and retries on its next pass. A bare entry whose
 HEAD worktree is also configured on its own is skipped in favour of that entry.
 
+If the bare root already owns a published graph, startup or reload verifies the
+Git family and the checkout on its HEAD branch before moving publication
+authority. The graph keeps its ID and prefix. Requests for that graph stay
+pending while Gortex rebuilds the working index and publishes a new committed
+base. A feature checkout must also publish its own current relationship view.
+An independent owner, a detached checkout or an ambiguous mapping cannot
+authorize this transfer. If the recorded mapping changes during recovery,
+restore the original checkout and configuration before retrying.
+
 Every index walk skips worktrees of the same repository nested under the root
 it indexes; checkouts of other repositories and submodules are walked as before.
+
+Language servers that run the project's own build code (sourcekit-lsp, the C#
+servers, kotlin-language-server, ruby-lsp / solargraph, zls, ocamllsp,
+lua-language-server, haskell-language-server, elixir-ls, pyrefly) are off by
+default: any agent with access to Gortex could make them run code as you. When
+any is installed, the `gortex init` wizard has a screen that lists them and
+asks whether to keep them off (the default), turn them on for this project, or
+turn them on for every project; `--lsp-build-trust off|project|global` does the
+same without the wizard. The choice is written to your user config
+(`~/.gortex/config.yaml`, `lsp.build_trust`), never to the repository. Change
+it later with `gortex config lsp-build-trust off|project|global [path]`, or
+check it with `gortex config lsp-build-trust status [path]`. `project` also
+clears the global setting and `off` also removes a parent project entry that
+covered the path, so the result is exactly the mode asked for; each change
+prints the setting now in effect and warns about trust variables set in the
+environment. Turning servers on needs no restart; after turning them off, a
+server already running keeps running until `gortex daemon restart`. See
+[lsp.md](lsp.md#servers-that-run-the-projects-build).
 
 `gortex init` builds its index in a temporary store that it removes on exit,
 including on the first Ctrl-C or SIGTERM while the store is in use (send it
 again to exit at once). Stores left behind by a killed run on the same host are
 removed by the next `gortex init`.
+
+### Read selected files outside a repository
+
+To make a particular file available to a repository, run
+`gortex file-grant /absolute/path/to/notes.md`. The command prints a YAML list
+item with the original path, resolved target, and physical file identity. Place
+that item under `file_grants` on the owning repository in your **user-level**
+Gortex configuration, then run `gortex daemon reload`. With named projects,
+only grants on the active project’s repository entries participate. A repository checkout
+cannot configure its own external grants.
+
+The owning repository's scoped `search.files` catalog includes the original
+filename. `search.text` searches current verified file content, including
+literal and regular-expression queries, subject to the normal redaction and
+size limits. When search verifies the checkout from disk, its file and byte limits
+cover both the checkout and the grants. On an indexed search, unpublished
+files and grants share those limits. If a grant exceeds either budget, the search returns an
+error. Repeated grants for one path produce one result per matching line.
+Files already in the selected repository use their usual editor overlays.
+An external alias to one of those files also shows unsaved edits in the
+current session. Search reports an error if it cannot verify an in-scope grant.
+A search that verifies the checkout from disk reports that evidence in
+`source_evidence` and reports grants separately in `grant_evidence`, because each
+grant is verified on its own rather than in the checkout snapshot.
+`read.file` accepts the exact original absolute path. These
+entries are assembled at query time. Symbols, embeddings, and historical Git
+views do not include them. An explicit worktree or base view also keeps its
+own file set. The multi-repository daemon requires a workspace-bound session.
+
+A grant adds no filesystem roots and confers no write access. An adjacent file
+or another spelling of the same target needs its own grant. To revoke the
+grant, remove the list item and reload the configuration. New reads and
+searches use the reloaded configuration. Edits made in place remain visible.
+After a rename, replacement (including an editor's atomic save), or symlink
+retarget, inspect the file again and replace the YAML entry. Identity checks
+require creation-time and file ID metadata on macOS, Linux, or Windows.
+Filesystems without the required metadata cannot grant a file.
+
+## Repository inventory (`gortex repos`)
+
+`gortex repos` (and `gortex repos --json`) lists every repository registered in
+`~/.gortex/config.yaml` with its current git `HEAD` commit, the base-corpus
+`repo_index_state` row from the SQLite store, and any durable `work_outstanding`
+records (`recovering`, `passes pending`, `recovery stopped`).
+
+When a daemon is running, `gortex repos` also makes a best-effort daemon probe
+(`ControlProbe`) to read each repository's live `tracked_repos[].restamp_state`.
+If no daemon is reachable or the probe times out, the command falls back cleanly
+to the store rows alone. A repository whose workspace or project slug changed
+displays `restamping` while the background re-stamp/re-index is running or
+retrying (ahead of the re-track work record the re-stamp itself creates), or
+`restamp failed` once retries are exhausted (and emits `"restamp_state":
+"restamping" | "failed"` under `gortex repos --json`). A `restamp failed` state
+remains until the next `gortex daemon reload`, `gortex track`, `gortex untrack`,
+or `gortex daemon restart`.
 
 ## Worktrees and checkouts
 
@@ -256,7 +346,10 @@ close the preview with the command that carries the same request through, so the
   and any blockers — an intent another tracking source still holds blocks it.
   Confirmed, it reports the revoked intents and the removed node and edge counts.
   It is the deliberate removal: unlike `gortex untrack` it never demotes the
-  checkout into its family's automatic lane.
+  checkout into its family's automatic lane. `forget` requires the checkout root
+  or prefix directly (it does not climb from subdirectories), and neither
+  `forget` nor `untrack` climbs from missing subpaths, paths across a nested
+  `.git` boundary, or symlinks that escape the repository.
 
 **`reconcile`** runs the pass the janitor runs on its own schedule: identities
 are confirmed or allocated, the availability and removal clocks move, and the
@@ -287,11 +380,24 @@ All query commands support `--format text|json|dot` (DOT output for Graphviz vis
 
 ## Pull-request review
 
+GitHub credentials are checked in order: `GH_TOKEN`, `GITHUB_TOKEN`, then the
+GitHub CLI login only if you set `GORTEX_USE_GH_AUTH=1`. After `gh auth login`,
+use `export GORTEX_USE_GH_AUTH=1` in Bash or Zsh, or `$env:GORTEX_USE_GH_AUTH = '1'` in PowerShell.
+`gortex prs` fetches the PR list from the CLI; `--triage` and `--conflicts` fetch in the daemon.
+A deep-dive or bundle can fetch files locally or delegate to the daemon.
+Start or restart the daemon with its own credentials under the same OS
+account with `gh` on `PATH`. For trusted installations inside a Git checkout,
+set `GORTEX_GH_PATH` to the absolute executable path before starting the daemon.
+Live `review --post` uses the daemon's credentials
+to write comments. See [GitHub authentication](actions/README.md#providing-a-github-token-to-the-daemon).
+
 ```bash
 # Triage the review queue — open PRs with CI rollup, review decision, age, and a
 # one-shot review-state label (DRAFT / BASE_MISMATCH / CHANGES_REQUESTED / APPROVED
-# / STALE / READY). Needs a GitHub token (GH_TOKEN / GITHUB_TOKEN).
+# / STALE / READY).
 gortex prs
+gortex prs --triage                     # rank open PRs by risk (daemon)
+gortex prs --conflicts                  # suggest a merge order (daemon)
 gortex prs --worktrees                  # flag PRs whose head branch is checked out locally
 gortex prs --base main --format json    # override the base branch; machine-readable output
 

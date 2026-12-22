@@ -2,6 +2,7 @@ package mcp
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"path"
 	"path/filepath"
@@ -13,6 +14,8 @@ import (
 
 	"github.com/zzet/gortex/internal/analysis"
 	"github.com/zzet/gortex/internal/graph"
+	"github.com/zzet/gortex/internal/reach"
+	"github.com/zzet/gortex/internal/review"
 	"github.com/zzet/gortex/internal/semantic/lsp"
 	"github.com/zzet/gortex/internal/textsafe"
 )
@@ -107,17 +110,19 @@ type editStrategy struct {
 // changeEnvelope is the packaged verdict — the output contract of the whole
 // pipeline.
 type changeEnvelope struct {
-	Verdict             changeVerdict      `json:"verdict"`
-	Source              string             `json:"source"`
-	Classification      string             `json:"classification"`
-	ChangedSymbols      []changedSymbolRef `json:"changed_symbols"`
-	Reasons             []changeReason     `json:"reasons"`
-	Risk                changeRisk         `json:"risk"`
-	Blast               map[string]any     `json:"blast,omitempty"`
-	VerificationCommand string             `json:"verification_command,omitempty"`
-	StopCondition       string             `json:"stop_condition,omitempty"`
-	EditStrategy        *editStrategy      `json:"edit_strategy,omitempty"`
-	APISurface          []apiSurfaceEntry  `json:"api_surface,omitempty"`
+	Verdict             changeVerdict           `json:"verdict"`
+	Source              string                  `json:"source"`
+	Classification      string                  `json:"classification"`
+	ChangedSymbols      []changedSymbolRef      `json:"changed_symbols"`
+	Reasons             []changeReason          `json:"reasons"`
+	Risk                changeRisk              `json:"risk"`
+	Blast               map[string]any          `json:"blast,omitempty"`
+	VerificationCommand string                  `json:"verification_command,omitempty"`
+	StopCondition       string                  `json:"stop_condition,omitempty"`
+	EditStrategy        *editStrategy           `json:"edit_strategy,omitempty"`
+	InferredCandidates  []inferredTestCandidate `json:"inferred_candidates,omitempty"`
+	InferredRunCommands []string                `json:"inferred_run_commands,omitempty"`
+	APISurface          []apiSurfaceEntry       `json:"api_surface,omitempty"`
 }
 
 // prediction is the normalised PREDICT-stage result. step is non-nil only for
@@ -133,7 +138,9 @@ type prediction struct {
 	lens              string
 	riskGate          bool
 	changed           []changedSymbolRef
-	changedIDs        []string
+	changedIDs        []string // raw inventory for guards and freshness
+	impactIDs         []string // structural seeds for blast radius and centrality
+	centrality        *riskGateCentrality
 	nodes             []*graph.Node
 	step              *simulationStep
 	impact            *analysis.ImpactResult
@@ -252,43 +259,88 @@ func (s *Server) lowerEditSource(ctx context.Context, req mcp.CallToolRequest) (
 	ids := append([]string{}, step.symbolsAdded...)
 	ids = append(ids, step.symbolsRemoved...)
 	for _, r := range step.symbolsRenamed {
-		if v := r["old"]; v != "" {
-			ids = append(ids, v)
-		}
-		if v := r["new"]; v != "" {
-			ids = append(ids, v)
+		ids = append(ids, r["from"], r["to"])
+	}
+	// Use the selected checkout's graph keys for both range ownership and
+	// verification, including when an editor supplied an absolute worktree URI.
+	fileEdits, err := s.groupEditByFileCtx(ctx, edit)
+	if err != nil {
+		return nil, err
+	}
+	for i, fe := range fileEdits {
+		if fe.absPath != "" {
+			fileEdits[i].overlayPath = s.resolveOverlayGraphPathForRequest(ctx, fe.overlayPath, fe.absPath)
 		}
 	}
 	// Edited ranges that did not add/remove a symbol still touch their
 	// enclosing symbol — lower the edit's ranges so a body change counts.
-	loweredEdit := s.lowerWorkspaceEditRanges(ctx, edit)
+	loweredEdit := s.lowerWorkspaceEditRanges(ctx, fileEdits)
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 	if len(loweredEdit.saturated) > 0 {
 		return nil, saturatedRangeLoweringError(loweredEdit.saturated)
 	}
-	for _, h := range loweredEdit.hits {
-		ids = append(ids, h.ID)
+	// Only pre-edit declarations have callers. Keep additions and bindings
+	// in the raw inventory, and include changed owners even when the edited
+	// range falls outside the old declaration (e.g. a replacement insertion).
+	impactIDs := step.impactSeeds
+	if len(loweredEdit.hits) > 0 {
+		for _, h := range loweredEdit.hits {
+			impactIDs = append(impactIDs, h.ID)
+		}
+		impactIDs = dedupeStrings(impactIDs)
 	}
-	ids = dedupeStrings(ids)
+	ids = dedupeStrings(append(ids, impactIDs...))
 
-	nodes := s.nodesForIDs(ctx, ids)
-	changed := make([]changedSymbolRef, 0, len(nodes))
+	nodes := s.nodesForIDs(ctx, impactIDs)
+	changed := make([]changedSymbolRef, 0, len(nodes)+len(step.bindings))
 	for _, n := range nodes {
 		changed = append(changed, refFromNode(n))
 	}
-	verificationFiles, verr := s.workspaceEditVerificationFiles(ctx, edit)
+	if len(step.bindings) != 0 {
+		for _, id := range ids {
+			if binding, ok := step.bindings[id]; ok {
+				changed = append(changed, binding)
+			}
+		}
+	}
+	verificationFiles, verr := s.workspaceEditVerificationFiles(ctx, fileEdits)
 	if verr != nil {
 		return nil, verr
 	}
+	// Range lowering can add body-only targets. Use only the remaining step
+	// budget, without losing a successful walk if the second one expires.
+	impact := step.impact
+	if !step.deadline.IsZero() && (len(impactIDs) > 0 || step.issues == 0) {
+		walkCtx, cancel := context.WithDeadline(ctx, step.deadline)
+		if walkCtx.Err() == nil {
+			graded := s.analyzeImpactLazy(walkCtx, impactIDs)
+			step.issues.observeImpact(graded)
+			if walkCtx.Err() == nil || impact == nil {
+				impact = graded
+			}
+		}
+		if walkCtx.Err() != nil {
+			step.issues |= simulationBudget
+		}
+		cancel()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if impact == nil {
+		impact = &analysis.ImpactResult{Risk: riskUnknown}
+	}
+	step.issues.markImpact(impact)
 	return &prediction{
 		source:            "edit",
 		changed:           changed,
 		changedIDs:        ids,
+		impactIDs:         impactIDs,
 		nodes:             nodes,
 		step:              &step,
-		impact:            s.analyzeImpactLazy(ctx, ids),
+		impact:            impact,
 		touchedFiles:      step.touchedFiles,
 		verificationFiles: verificationFiles,
 	}, nil
@@ -298,11 +350,7 @@ func (s *Server) lowerEditSource(ctx context.Context, req mcp.CallToolRequest) (
 // owner and one repository-local path. Verification command synthesis consumes
 // only this canonical form, never the caller's absolute, URI, or graph-qualified
 // spelling.
-func (s *Server) workspaceEditVerificationFiles(ctx context.Context, edit lsp.WorkspaceEdit) ([]verificationFile, error) {
-	fileEdits, err := s.groupEditByFile(edit)
-	if err != nil {
-		return nil, err
-	}
+func (s *Server) workspaceEditVerificationFiles(ctx context.Context, fileEdits []simulationFileEdit) ([]verificationFile, error) {
 	files := make([]verificationFile, 0, len(fileEdits))
 	for _, fe := range fileEdits {
 		_, rel, err := s.resolveFilePath(ctx, fe.overlayPath)
@@ -333,21 +381,13 @@ func (s *Server) workspaceEditVerificationFiles(ctx context.Context, edit lsp.Wo
 }
 
 // lowerWorkspaceEditRanges maps each TextEdit's range to its enclosing symbols.
-func (s *Server) lowerWorkspaceEditRanges(ctx context.Context, edit lsp.WorkspaceEdit) loweredRanges {
-	fileEdits, err := s.groupEditByFile(edit)
-	if err != nil {
-		return loweredRanges{}
-	}
+func (s *Server) lowerWorkspaceEditRanges(ctx context.Context, fileEdits []simulationFileEdit) loweredRanges {
 	var specs []rangeSpec
 	for _, fe := range fileEdits {
-		target := fe.absPath
-		if target == "" {
-			target = fe.overlayPath
-		}
 		for _, te := range fe.edits {
 			// LSP positions are 0-based; graph lines are 1-based.
 			specs = append(specs, rangeSpec{
-				File:      target,
+				File:      fe.overlayPath,
 				StartLine: te.Range.Start.Line + 1,
 				EndLine:   te.Range.End.Line + 1,
 			})
@@ -389,6 +429,7 @@ func (s *Server) lowerRangeSource(ctx context.Context, req mcp.CallToolRequest) 
 		source:            "ranges",
 		changed:           changed,
 		changedIDs:        ids,
+		impactIDs:         ids,
 		nodes:             nodes,
 		impact:            s.analyzeImpactLazy(ctx, ids),
 		touchedFiles:      dedupeStrings(files),
@@ -401,18 +442,29 @@ func (s *Server) lowerSymbolSource(ctx context.Context, req mcp.CallToolRequest)
 	if len(ids) == 0 {
 		return nil, fmt.Errorf("source=symbols requires a comma-separated `symbols` list")
 	}
+	for i, id := range ids {
+		ids[i] = s.resolveSymbolID(ctx, id)
+	}
 	ids = dedupeStrings(ids)
 	nodes := s.nodesForIDs(ctx, ids)
 	changed := make([]changedSymbolRef, 0, len(nodes))
 	files := make([]string, 0, len(nodes))
+	var bindings []string
 	for _, n := range nodes {
+		if reach.IsImpactBinding(n.Kind) {
+			bindings = append(bindings, n.ID)
+		}
 		changed = append(changed, refFromNode(n))
 		files = append(files, n.FilePath)
+	}
+	if len(bindings) != 0 {
+		return nil, errors.New(bindingImpactMessage(bindings))
 	}
 	return &prediction{
 		source:            "symbols",
 		changed:           changed,
 		changedIDs:        ids,
+		impactIDs:         ids,
 		nodes:             nodes,
 		impact:            s.analyzeImpactLazy(ctx, ids),
 		touchedFiles:      dedupeStrings(files),
@@ -433,23 +485,33 @@ func (s *Server) lowerDiffSource(ctx context.Context, req mcp.CallToolRequest) (
 	if rootErr != nil {
 		return nil, rootErr
 	}
-	diff, err := analysis.MapGitDiff(s.readerFor(ctx), repoRoot, repoPrefix, scope, base)
+	diff, err := analysis.MapGitWorktreeChangesContext(ctx, s.readerFor(ctx), repoRoot, repoPrefix, scope, base)
 	if err != nil {
 		return nil, err
 	}
 	ids := make([]string, 0, len(diff.ChangedSymbols))
+	impactSeedIDs := make([]string, 0, len(diff.ChangedSymbols))
 	changed := make([]changedSymbolRef, 0, len(diff.ChangedSymbols))
 	for _, cs := range diff.ChangedSymbols {
 		ids = append(ids, cs.ID)
+		if !cs.Untracked && !reach.IsImpactBinding(graph.NodeKind(cs.Kind)) {
+			impactSeedIDs = append(impactSeedIDs, cs.ID)
+		}
 		changed = append(changed, changedSymbolRef{ID: cs.ID, Name: cs.Name, Kind: cs.Kind, File: cs.FilePath})
 	}
 	ids = dedupeStrings(ids)
+	impactSeedIDs = dedupeStrings(impactSeedIDs)
+	var impact *analysis.ImpactResult
+	if len(impactSeedIDs) > 0 {
+		impact = s.analyzeImpactLazy(ctx, impactSeedIDs)
+	}
 	return &prediction{
 		source:       "diff",
 		changed:      changed,
 		changedIDs:   ids,
-		nodes:        s.nodesForIDs(ctx, ids),
-		impact:       s.analyzeImpactLazy(ctx, ids),
+		impactIDs:    impactSeedIDs,
+		nodes:        s.nodesForIDs(ctx, impactSeedIDs),
+		impact:       impact,
 		touchedFiles: diff.ChangedFiles,
 		repoPrefixes: []string{repoPrefix},
 	}, nil
@@ -524,22 +586,12 @@ func (s *Server) scoreChangeRisk(p *prediction) changeRisk {
 	lowerBound := false
 	var impactRisk analysis.RiskLevel
 	if p.impact != nil {
-		blast = p.impact.TotalAffected
+		blast = p.impact.ScoredTotal()
 		lowerBound = p.impact.LowerBound
 		impactRisk = p.impact.Risk
 	}
-	var maxPR float64
-	if metrics, err := s.analysisNodeMetricsBatched(p.changedIDs); err == nil {
-		for _, metric := range metrics {
-			if metric.PageRank > maxPR {
-				maxPR = metric.PageRank
-			}
-		}
-	}
-	prNorm := 0.0
-	if globalMax := s.topAnalysisMetricValue(graph.AnalysisMetricPageRank); globalMax > 0 {
-		prNorm = maxPR / globalMax
-	}
+	centrality := s.changeCentrality(p)
+	maxPR, prNorm := centrality.maxPR, centrality.normalized()
 	score := int(100 * (0.6*saturate(float64(blast), 30) + 0.4*prNorm))
 	if score > 100 {
 		score = 100
@@ -549,7 +601,7 @@ func (s *Server) scoreChangeRisk(p *prediction) changeRisk {
 	switch {
 	case score >= 67 || impactRisk == analysis.RiskHigh || impactRisk == analysis.RiskCritical:
 		tier = "high"
-	case score >= 34 || impactRisk == analysis.RiskMedium:
+	case score >= 34 || impactRisk == analysis.RiskMedium || impactRisk == riskUnknown || lowerBound:
 		tier = "medium"
 	}
 	return changeRisk{Score: score, Tier: tier, PageRank: maxPR, BlastSize: blast, LowerBound: lowerBound}
@@ -659,6 +711,20 @@ func verificationPathInRepo(file, repoPrefix string) bool {
 	return strings.HasPrefix(file, prefix+"/")
 }
 
+// errVerificationPathUnquotable: a package path with control characters is
+// never put into a command.
+var errVerificationPathUnquotable = errors.New("no verification command: a package path contains control characters")
+
+// verificationGraphPath is file's graph path: repo-local paths gain the prefix.
+func verificationGraphPath(file, repoPrefix string, graphQualified bool) string {
+	file = strings.TrimPrefix(strings.ReplaceAll(file, "\\", "/"), "./")
+	prefix := strings.Trim(strings.ReplaceAll(repoPrefix, "\\", "/"), "/")
+	if graphQualified || prefix == "" {
+		return file
+	}
+	return prefix + "/" + file
+}
+
 func verificationPackageDir(file, repoPrefix string, recursive, graphQualified bool) string {
 	dir := path.Dir(repoLocalVerificationPath(file, repoPrefix, graphQualified))
 	pkg := "."
@@ -671,9 +737,38 @@ func verificationPackageDir(file, repoPrefix string, recursive, graphQualified b
 	return pkg
 }
 
+// goPackageLocation places a Go file, named by its graph path, in the
+// checkout this request reads: the directory of the module that holds it and
+// the package directory relative to that module. A view with no working copy,
+// or a file under no go.mod, has no location.
+func (s *Server) goPackageLocation(ctx context.Context, graphPath string) (moduleDir, pkgDir string, ok bool) {
+	abs, err := s.resolveGraphPath(ctx, graphPath)
+	if err != nil {
+		return "", "", false
+	}
+	moduleDir = findGoModRoot(abs)
+	if moduleDir == "" {
+		return "", "", false
+	}
+	rel, err := filepath.Rel(moduleDir, filepath.Dir(abs))
+	if err != nil {
+		return "", "", false
+	}
+	return moduleDir, filepath.ToSlash(rel), true
+}
+
+// goPackageLocator binds goPackageLocation to one request.
+func (s *Server) goPackageLocator(ctx context.Context) review.GoPackageLocator {
+	return func(graphPath string) (string, string, bool) {
+		return s.goPackageLocation(ctx, graphPath)
+	}
+}
+
 // buildVerificationCommand synthesises the command that proves the change is
-// safe — drawn from the covering tests of the changed set.
-func buildVerificationCommand(p *prediction) (string, error) {
+// safe — drawn from the covering tests of the changed set. With a locator
+// that places every package on disk, each module's packages run from that
+// module's directory; otherwise they are relative to the repository root.
+func buildVerificationCommand(p *prediction, locate review.GoPackageLocator) (string, error) {
 	files := p.verificationFiles
 	if len(files) == 0 {
 		files = make([]verificationFile, 0, len(p.touchedFiles))
@@ -733,9 +828,19 @@ func buildVerificationCommand(p *prediction) (string, error) {
 		}
 		sort.Strings(ds)
 		if goChange {
+			graphPaths := make([]string, 0, len(testFiles))
+			for f, graphQualified := range testFiles {
+				graphPaths = append(graphPaths, verificationGraphPath(f, repoPrefix, graphQualified))
+			}
+			if pkgs, ok := review.LocateGoPackages(graphPaths, locate); ok {
+				if cmd, ok := review.GoModuleCommand("test -race", pkgs, false); ok {
+					return cmd, nil
+				}
+				return "", errVerificationPathUnquotable
+			}
 			words, ok := textsafe.ShellWords(ds...)
 			if !ok {
-				return "", fmt.Errorf("no verification command: a package path contains control characters")
+				return "", errVerificationPathUnquotable
 			}
 			return "go test -race " + words, nil
 		}
@@ -747,10 +852,20 @@ func buildVerificationCommand(p *prediction) (string, error) {
 	}
 
 	dirs := map[string]bool{}
+	var graphPaths []string
 	for _, file := range files {
 		if strings.HasSuffix(strings.ReplaceAll(file.path, "\\", "/"), ".go") {
 			dirs[verificationPackageDir(file.path, file.repoPrefix, true, false)] = true
+			graphPaths = append(graphPaths, verificationGraphPath(file.path, file.repoPrefix, false))
 		}
+	}
+	if pkgs, ok := review.LocateGoPackages(graphPaths, locate); ok {
+		build, buildOK := review.GoModuleCommand("build", pkgs, true)
+		test, testOK := review.GoModuleCommand("test -race", pkgs, true)
+		if !buildOK || !testOK {
+			return "", errVerificationPathUnquotable
+		}
+		return build + " && " + test, nil
 	}
 	ds := make([]string, 0, len(dirs))
 	for d := range dirs {
@@ -760,7 +875,7 @@ func buildVerificationCommand(p *prediction) (string, error) {
 	if len(ds) > 0 {
 		words, ok := textsafe.ShellWords(ds...)
 		if !ok {
-			return "", fmt.Errorf("no verification command: a package path contains control characters")
+			return "", errVerificationPathUnquotable
 		}
 		return "go build " + words + " && go test -race " + words, nil
 	}
@@ -771,6 +886,9 @@ func buildVerificationCommand(p *prediction) (string, error) {
 // change is safe to land — the one field with no pre-existing source.
 func buildStopCondition(p *prediction, risk changeRisk, verCmd string) string {
 	var parts []string
+	if p.step != nil && p.step.issues != 0 {
+		parts = append(parts, "the incomplete simulation checks have been resolved")
+	}
 	if p.step != nil && len(p.step.brokenCallers) > 0 {
 		parts = append(parts, fmt.Sprintf("the %d broken caller(s) are updated to the new signature", len(p.step.brokenCallers)))
 	}
@@ -806,6 +924,18 @@ func (s *Server) assembleEnvelope(ctx context.Context, p *prediction, violations
 		verdict = escalate(verdict, verdictForSeverity(sev))
 	}
 
+	if p.step != nil && p.step.issues != 0 {
+		r := changeReason{
+			Family: "simulation_incomplete", Severity: "warn", Confidence: 1,
+			Message: "Partial simulation: " + strings.Join(p.step.issues.reasons(), "; "),
+		}
+		if p.riskGate && p.step.issues.unknownTargets() {
+			r.Family, r.Severity = "risk_gate", "error"
+			r.Message += ". Cannot determine all required risk-gate targets."
+		}
+		reasons = append(reasons, r)
+		verdict = escalate(verdict, verdictForSeverity(r.Severity))
+	}
 	if p.step != nil && len(p.step.brokenCallers) > 0 {
 		reasons = append(reasons, changeReason{
 			Family:     "broken_callers",
@@ -835,6 +965,15 @@ func (s *Server) assembleEnvelope(ctx context.Context, p *prediction, violations
 		verdict = escalate(verdict, verdictWarn)
 	}
 
+	if p.impact != nil && p.impact.UnverifiedParameterType {
+		reasons = append(reasons, changeReason{
+			Family:     "unverified_parameter_type",
+			Severity:   "info",
+			Message:    "Inferred parameter types are not scored and their callers are not followed.",
+			Confidence: 1,
+		})
+	}
+
 	// Co-change omissions: files this set historically moves with but left out.
 	for _, r := range s.coChangeOmissions(p.touchedFiles) {
 		reasons = append(reasons, r)
@@ -860,7 +999,9 @@ func (s *Server) assembleEnvelope(ctx context.Context, p *prediction, violations
 		}
 	}
 
-	verCmd, verificationErr := buildVerificationCommand(p)
+	inference := contractRustInference(p)
+	candidates, commands := s.rustTestCandidates(ctx, &inference)
+	verCmd, verificationErr := buildVerificationCommand(p, s.goPackageLocator(ctx))
 	if verificationErr != nil {
 		reasons = append(reasons, changeReason{
 			Family:     "verification",
@@ -886,6 +1027,8 @@ func (s *Server) assembleEnvelope(ctx context.Context, p *prediction, violations
 		VerificationCommand: verCmd,
 		StopCondition:       stopCondition,
 		EditStrategy:        s.buildEditStrategy(ctx, p),
+		InferredCandidates:  candidates,
+		InferredRunCommands: commands,
 		APISurface:          apiSurface,
 	}
 	if p.impact != nil {
@@ -896,6 +1039,21 @@ func (s *Server) assembleEnvelope(ctx context.Context, p *prediction, violations
 			"affected_processes":   p.impact.AffectedProcesses,
 			"test_files":           p.impact.TestFiles,
 			"lower_bound":          p.impact.LowerBound,
+		}
+		if p.impact.UnverifiedParameterType {
+			env.Blast["unverified_parameter_type"] = true
+			env.Blast["inferred_count"] = p.impact.InferredCount
+		}
+	}
+	if p.step != nil && p.step.issues != 0 {
+		if env.Blast == nil {
+			env.Blast = make(map[string]any)
+		}
+		p.step.issues.apply(env.Blast)
+		assessed := p.impact != nil && p.impact.Risk != riskUnknown
+		env.Blast["assessed"] = assessed
+		if !assessed {
+			delete(env.Blast, "total_affected")
 		}
 	}
 	if env.ChangedSymbols == nil {

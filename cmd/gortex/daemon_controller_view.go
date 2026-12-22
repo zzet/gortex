@@ -199,6 +199,9 @@ func (c *realController) selectProbeView(ctx context.Context, path string) (sele
 		// coverage and file lookups below already filter by repoPrefix, and
 		// an unclamped probe would cite sibling-repo symbols in a multi-repo
 		// daemon — evidence a deny's own redirect targets cannot answer for.
+		// A live dedicated checkout is indexed into its own corpus, with its
+		// own prefix and watcher, so the exact label holds for it; edits the
+		// watcher has not indexed yet are not in the answer.
 		base.answer = exactProbeView(daemon.ProbeViewBase, binding.CheckoutID, binding.RepoPrefix)
 		base.repoPrefix = binding.RepoPrefix
 		base.searchScope = binding.RepoPrefix
@@ -316,7 +319,9 @@ func probeViewServesAutomaticLane(answer *daemon.ProbeView) bool {
 	}
 }
 
-// exactProbeView names a graph that is the path's own.
+// exactProbeView names a graph that is the path's own. For a dedicated
+// checkout under Kind=base, that is the checkout's own corpus (see
+// daemon.ProbeView.Exact).
 func exactProbeView(kind, checkoutID, repoPrefix string) *daemon.ProbeView {
 	return &daemon.ProbeView{
 		Kind:       kind,
@@ -378,7 +383,13 @@ func (c *realController) fileCoverageWithProbe(ctx context.Context, p daemon.Fil
 		}
 		if rec.State.Loading() && rec.State != indexer.RepoLoadIdentityPending {
 			out.RepoState, out.Repo = daemon.RepoStateLoading, rec.Label()
-		} else if !out.Tracked && (rec.State == indexer.RepoLoadIdentityPending || rec.State.Ready()) {
+			return out, nil
+		}
+		if rec.State.Unavailable() {
+			out.RepoState, out.Repo, out.RetryStopped = publicRepoState(rec.State), rec.Label(), rec.RetryStopped
+			return out, nil
+		}
+		if !out.Tracked && (rec.State == indexer.RepoLoadIdentityPending || rec.State.Ready()) {
 			out.RepoState = daemon.RepoStateIdentityPending
 			return out, nil // unknown or newly ready needs a fresh authoritative probe
 		}
@@ -489,7 +500,13 @@ func (c *realController) dirCoverageWithProbe(ctx context.Context, p daemon.DirC
 		}
 		if rec.State.Loading() && rec.State != indexer.RepoLoadIdentityPending {
 			out.RepoState, out.Repo = daemon.RepoStateLoading, rec.Label()
-		} else if !out.Tracked && (rec.State == indexer.RepoLoadIdentityPending || rec.State.Ready()) {
+			return out, nil
+		}
+		if rec.State.Unavailable() {
+			out.RepoState, out.Repo, out.RetryStopped = publicRepoState(rec.State), rec.Label(), rec.RetryStopped
+			return out, nil
+		}
+		if !out.Tracked && (rec.State == indexer.RepoLoadIdentityPending || rec.State.Ready()) {
 			out.RepoState = daemon.RepoStateIdentityPending
 			return out, nil // unknown or newly ready needs a fresh authoritative probe
 		}

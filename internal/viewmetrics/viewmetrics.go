@@ -53,6 +53,11 @@ type labelSpec struct {
 type spec struct {
 	kind   seriesKind
 	labels []labelSpec
+	// histogram names the bucket counter series a duration series keeps
+	// beside its count and total: the same labels plus bucket_ms on the wait
+	// ladder. Observe fills it in the same write, so no call site can record
+	// the duration and forget the bucket, and Flat reads the p95 off it.
+	histogram string
 }
 
 // Registry holds one process's view-lifecycle counters.
@@ -179,8 +184,12 @@ func (r *Registry) Observe(name string, d time.Duration, labels ...string) {
 	if !ok {
 		return
 	}
+	bucketKey, bucketed := histogramKey(name, d, labels)
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if bucketed {
+		r.counters[bucketKey]++
+	}
 	stat := r.durations[key]
 	stat.Count++
 	stat.Total += d
@@ -222,8 +231,9 @@ func (r *Registry) Reset() {
 
 // Flat renders a snapshot as one map for a status payload: counters and
 // gauges by series key, and each duration series as a count and a total in
-// milliseconds. Zero-valued series are left out, so a daemon that has served
-// no view carries no view block noise.
+// milliseconds, plus a p95 in milliseconds where the series keeps a
+// histogram. Zero-valued series are left out, so a daemon that has served no
+// view carries no view block noise.
 func (s Snapshot) Flat() map[string]int64 {
 	out := make(map[string]int64, len(s.Counters)+len(s.Gauges)+2*len(s.Durations))
 	for key, value := range s.Counters {
@@ -242,6 +252,9 @@ func (s Snapshot) Flat() map[string]int64 {
 		}
 		out[key+"|count"] = stat.Count
 		out[key+"|total_ms"] = stat.Total.Milliseconds()
+		if p95, ok := s.waitP95(key, stat); ok {
+			out[key+"|p95_ms"] = p95
+		}
 	}
 	return out
 }

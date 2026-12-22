@@ -8,7 +8,7 @@ import (
 )
 
 func TestEmitPreToolUseNormalizesUpdatedInputByHost(t *testing.T) {
-	rewrite := map[string]any{"operation": "localize"}
+	rewrite := map[string]any{"operation": "localize", localizationauth.ArgumentKey: "test-receipt"}
 	for _, tt := range []struct {
 		name           string
 		host           preToolUseHost
@@ -23,12 +23,16 @@ func TestEmitPreToolUseNormalizesUpdatedInputByHost(t *testing.T) {
 		{name: "Claude acceptEdits allows", host: preToolUseClaude, permissionMode: "acceptEdits", updatedInput: rewrite, wantDecision: "allow", wantUpdated: true},
 		{name: "Claude auto allows", host: preToolUseClaude, permissionMode: "auto", updatedInput: rewrite, wantDecision: "allow", wantUpdated: true},
 		{name: "Claude bypassPermissions allows", host: preToolUseClaude, permissionMode: "bypassPermissions", updatedInput: rewrite, wantDecision: "allow", wantUpdated: true},
-		{name: "Claude explicit ask", host: preToolUseClaude, decision: "ask", updatedInput: rewrite, wantDecision: "ask", wantUpdated: true},
+		{name: "Claude dontAsk leaves decision to host", host: preToolUseClaude, permissionMode: "dontAsk", updatedInput: rewrite, wantUpdated: true},
+		{name: "Claude trimmed dontAsk leaves decision to host", host: preToolUseClaude, permissionMode: "  dontAsk  ", updatedInput: rewrite, wantUpdated: true},
+		{name: "Claude dontAsk explicit allow", host: preToolUseClaude, permissionMode: "dontAsk", decision: "allow", updatedInput: rewrite, wantDecision: "allow", wantUpdated: true},
+		{name: "Claude dontAsk explicit ask", host: preToolUseClaude, permissionMode: "dontAsk", decision: "ask", updatedInput: rewrite, wantDecision: "ask", wantUpdated: true},
 		{name: "Codex decision-less rewrite allows", host: preToolUseCodex, updatedInput: rewrite, wantDecision: "allow", wantUpdated: true},
+		{name: "Codex dontAsk rewrite allows", host: preToolUseCodex, permissionMode: "dontAsk", updatedInput: rewrite, wantDecision: "allow", wantUpdated: true},
 		{name: "Codex explicit allow", host: preToolUseCodex, decision: "allow", updatedInput: rewrite, wantDecision: "allow", wantUpdated: true},
 		{name: "Codex ask fails closed", host: preToolUseCodex, decision: "ask", updatedInput: rewrite, wantDecision: "deny"},
-		{name: "deny discards rewrite", host: preToolUseClaude, decision: "deny", updatedInput: rewrite, wantDecision: "deny"},
-		{name: "defer discards rewrite", host: preToolUseClaude, decision: "defer", updatedInput: rewrite, wantDecision: "defer"},
+		{name: "Claude dontAsk deny discards rewrite", host: preToolUseClaude, permissionMode: "dontAsk", decision: "deny", updatedInput: rewrite, wantDecision: "deny"},
+		{name: "Claude dontAsk defer discards rewrite", host: preToolUseClaude, permissionMode: "dontAsk", decision: "defer", updatedInput: rewrite, wantDecision: "defer"},
 		{name: "Codex allow without rewrite restores prompt", host: preToolUseCodex, decision: "allow"},
 		{name: "advisory without rewrite", host: preToolUseClaude},
 	} {
@@ -40,16 +44,32 @@ func TestEmitPreToolUseNormalizesUpdatedInputByHost(t *testing.T) {
 					UpdatedInput:       tt.updatedInput,
 				}})
 			})
-			var output HookOutput
+			var output struct {
+				HookSpecificOutput map[string]json.RawMessage `json:"hookSpecificOutput"`
+			}
 			if err := json.Unmarshal([]byte(encoded), &output); err != nil || output.HookSpecificOutput == nil {
 				t.Fatalf("invalid PreToolUse output: %v\n%s", err, encoded)
 			}
 			hso := output.HookSpecificOutput
-			if hso.PermissionDecision != tt.wantDecision {
-				t.Fatalf("permission decision = %q, want %q", hso.PermissionDecision, tt.wantDecision)
+			rawDecision, hasDecision := hso["permissionDecision"]
+			if hasDecision != (tt.wantDecision != "") {
+				t.Fatalf("permissionDecision = %s, want decision %q with omission when empty", rawDecision, tt.wantDecision)
 			}
-			if got := hso.UpdatedInput != nil; got != tt.wantUpdated {
-				t.Fatalf("updatedInput present = %v, want %v: %#v", got, tt.wantUpdated, hso)
+			if hasDecision {
+				var decision string
+				if err := json.Unmarshal(rawDecision, &decision); err != nil || decision != tt.wantDecision {
+					t.Fatalf("permissionDecision = %s, want %q", rawDecision, tt.wantDecision)
+				}
+			}
+			rawUpdated, hasUpdated := hso["updatedInput"]
+			if hasUpdated != tt.wantUpdated {
+				t.Fatalf("updatedInput present = %v, want %v: %s", hasUpdated, tt.wantUpdated, encoded)
+			}
+			if hasUpdated {
+				var updated map[string]any
+				if err := json.Unmarshal(rawUpdated, &updated); err != nil || !equalJSONValue(updated, tt.updatedInput) {
+					t.Fatalf("updatedInput = %s, want %#v", rawUpdated, tt.updatedInput)
+				}
 			}
 		})
 	}

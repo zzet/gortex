@@ -50,6 +50,13 @@ const (
 	// reconnect and no change to tracking configuration.
 	ErrCodeRepoLoading ErrorCode = "repo_loading"
 
+	// ErrCodeRepoRebuilding — the cwd belongs to a configured repository
+	// whose warmup is running a whole-repo re-track: its files were evicted
+	// and are being parsed again. Retryable, with that repository's own
+	// phase and percent; tools start working in place once the rebuild
+	// publishes. Re-tracking would only restart the rebuild.
+	ErrCodeRepoRebuilding ErrorCode = "repo_rebuilding"
+
 	// ErrCodeStoreBusy reports transient SQLite contention on a symbol search.
 	ErrCodeStoreBusy ErrorCode = "store_busy"
 
@@ -61,6 +68,11 @@ const (
 	// ErrCodePrefixCollision names an already-owned repository namespace.
 	ErrCodePrefixCollision ErrorCode = "prefix_collision"
 
+	// ErrCodeNotGitRepository — a diff root is not inside a git work tree, so
+	// `change detect` has nothing to diff against. Not retriable with the same
+	// call: `change ranges` reads the graph and answers where git cannot.
+	ErrCodeNotGitRepository ErrorCode = "not_a_git_repository"
+
 	// ErrCodeSymbolNotFound — the requested symbol id is not in the
 	// index. Recoverable: the agent can search for it instead.
 	ErrCodeSymbolNotFound ErrorCode = "symbol_not_found"
@@ -68,6 +80,10 @@ const (
 	// ErrCodeSymbolNotIndexed — the symbol's file exists and is in scope but
 	// carries no indexed symbols, so semantic rename cannot see it.
 	ErrCodeSymbolNotIndexed ErrorCode = "symbol_not_indexed"
+
+	// ErrCodeSymbolEditPending reports that a prior edit's publication prevents
+	// resolving the current edit's target. The current edit has not written.
+	ErrCodeSymbolEditPending ErrorCode = "symbol_edit_pending"
 
 	// ErrCodeFileNotIndexed — no symbols are indexed for the requested
 	// file (new / ignored / unsupported language). Recoverable.
@@ -92,6 +108,24 @@ const (
 	// ErrCodeOverlaySessionUnknown — the overlay session ID isn't
 	// registered (expired, dropped, or never existed).
 	ErrCodeOverlaySessionUnknown ErrorCode = "overlay_session_unknown"
+
+	// ErrCodeOverlayCohortRequiresSession — the request named an
+	// overlay cohort (X-Gortex-Overlay-Session) without a real MCP
+	// session id to own it. Cohorts live under their session; send
+	// Mcp-Session-Id (or ?session_id=) with the header.
+	ErrCodeOverlayCohortRequiresSession ErrorCode = "overlay_cohort_requires_session"
+
+	// ErrCodeOverlayCohortSessionUnknown — the request named an overlay
+	// cohort under a session id the server does not know (never minted,
+	// expired, or ended). The request is refused and no session is
+	// created; open a new MCP session and retry with its id.
+	ErrCodeOverlayCohortSessionUnknown ErrorCode = "overlay_cohort_session_unknown"
+
+	// ErrCodeOverlayCohortInvalid — the X-Gortex-Overlay-Session cohort
+	// name is not 1-64 letters, digits, ".", "_" or "-" starting with a
+	// letter or digit. In particular it may not contain "/", which
+	// separates a session id from its cohorts.
+	ErrCodeOverlayCohortInvalid ErrorCode = "overlay_cohort_invalid"
 
 	// ErrCodeInvalidArgument — the tool args failed validation.
 	// Generic catch-all so per-tool handlers don't have to invent
@@ -135,6 +169,22 @@ type StructuredError struct {
 	Message   string         `json:"message"`
 	Retriable bool           `json:"retriable,omitempty"`
 	Data      map[string]any `json:"data,omitempty"`
+}
+
+// RepoNotTrackedError returns the canonical refusal for a client-reported cwd
+// that is outside every tracked repository. Keeping the human-readable message
+// and recovery fields here lets MCP and REST expose the same contract while
+// retaining their transport-specific envelopes.
+func RepoNotTrackedError(cwd string) StructuredError {
+	const recovery = "Use `gortex repos` to list tracked repositories, then reconnect MCP with its working directory inside the intended repository."
+	return StructuredError{
+		ErrorCode: ErrCodeRepoNotTracked,
+		Message:   fmt.Sprintf("repository not tracked: %s. %s", cwd, recovery),
+		Data: map[string]any{
+			"path":       cwd,
+			"suggestion": fmt.Sprintf("%s Alternatively, run `gortex track %s` to include this repo in the shared graph.", recovery, cwd),
+		},
+	}
 }
 
 // NewStructuredErrorResult returns a CallToolResult whose IsError is

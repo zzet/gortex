@@ -63,16 +63,58 @@ func TestConfig_ActiveCustom_PresetResolution(t *testing.T) {
 		t.Errorf("cheaperinference preset: %+v ok=%v profile=%v", cp, ok, ProfileFor(ci))
 	}
 
+	ag := Config{Provider: "aigrow"}
+	cp, ok = ag.ActiveCustom()
+	if !ok || cp.BaseURL != "https://aigrow.gg/v1" || cp.Model != "gpt-6.1-sol" || cp.APIKeyEnv != "AIGROW_API_KEY" || cp.SchemaMode != "json_schema" || cp.ReasoningEffort != "low" || ProfileFor(ag) != ProfileFrontier {
+		t.Errorf("aigrow preset: %+v ok=%v profile=%v", cp, ok, ProfileFor(ag))
+	}
+
+	arb := Config{Provider: "airub"}
+	cp, ok = arb.ActiveCustom()
+	if !ok || cp.BaseURL != "https://api.airub.ru/v1" || cp.Model != "gpt-5.4-mini" || cp.APIKeyEnv != "AIRUB_API_KEY" || cp.SchemaMode != "json_schema" || cp.ReasoningEffort != "" || ProfileFor(arb) != ProfileFrontier {
+		t.Errorf("airub preset: %+v ok=%v profile=%v", cp, ok, ProfileFor(arb))
+	}
+
 	route := Config{Provider: "api-route"}
 	cp, ok = route.ActiveCustom()
 	if !ok || cp.BaseURL != "https://global.api-route.com/v1" || cp.Model != "gpt-6.1-sol" || cp.APIKeyEnv != "API_ROUTE_API_KEY" || cp.SchemaMode != "json_schema" || ProfileFor(route) != ProfileFrontier {
 		t.Errorf("api-route preset: %+v ok=%v profile=%v", cp, ok, ProfileFor(route))
 	}
 
+	atl := Config{Provider: "atlara"}
+	cp, ok = atl.ActiveCustom()
+	if !ok || cp.BaseURL != "https://api.atlara.ai/v1" || cp.Model != "deepseek/deepseek-v4-flash" || cp.APIKeyEnv != "ATLARA_API_KEY" || cp.SchemaMode != "json_schema" || cp.ReasoningEffort != "" || ProfileFor(atl) != ProfileFrontier {
+		t.Errorf("atlara preset: %+v ok=%v profile=%v", cp, ok, ProfileFor(atl))
+	}
+
+	hop := Config{Provider: "hopscotch"}
+	cp, ok = hop.ActiveCustom()
+	if !ok || cp.BaseURL != "https://api.hopscotchlabs.ai/v1" || cp.Model != "anthropic/claude-haiku-5-5" || cp.APIKeyEnv != "HOPSCOTCH_API_KEY" || cp.SchemaMode != "prompt" || ProfileFor(hop) != ProfileFrontier {
+		t.Errorf("hopscotch preset: %+v ok=%v profile=%v", cp, ok, ProfileFor(hop))
+	}
+
+	inf := Config{Provider: "infer"}
+	cp, ok = inf.ActiveCustom()
+	if !ok || cp.BaseURL != "https://infer.flow7.org/v1" || cp.Model != "infer/gpt-6.1-terra:low-cost" || cp.APIKeyEnv != "INFER_API_KEY" || cp.SchemaMode != "json_schema" || ProfileFor(inf) != ProfileFrontier {
+		t.Errorf("infer preset: %+v ok=%v profile=%v", cp, ok, ProfileFor(inf))
+	}
+
+	kunavo := Config{Provider: "kunavo"}
+	cp, ok = kunavo.ActiveCustom()
+	if !ok || cp.BaseURL != "https://api.kunavo.com/v1" || cp.Model != "claude-haiku-4-5" || cp.APIKeyEnv != "KUNAVO_API_KEY" || cp.SchemaMode != "prompt" || cp.ReasoningEffort != "" || ProfileFor(kunavo) != ProfileFrontier {
+		t.Errorf("kunavo preset: %+v ok=%v profile=%v", cp, ok, ProfileFor(kunavo))
+	}
+
 	buzz := Config{Provider: "llm-buzz"}
 	cp, ok = buzz.ActiveCustom()
 	if !ok || cp.BaseURL != "https://api.llm.buzz/api/v1" || cp.Model != "openai/gpt-5.4-mini" || cp.APIKeyEnv != "LLM_BUZZ_API_KEY" || cp.SchemaMode != "json_schema" || ProfileFor(buzz) != ProfileFrontier {
 		t.Errorf("llm-buzz preset: %+v ok=%v profile=%v", cp, ok, ProfileFor(buzz))
+	}
+
+	ir := Config{Provider: "impact-relay"}
+	cp, ok = ir.ActiveCustom()
+	if !ok || cp.BaseURL != "https://api.impact-relay.com/v1" || cp.Model != "deepseek-v4.1-flash-free" || cp.APIKeyEnv != "IMPACT_RELAY_API_KEY" || cp.SchemaMode != "json_schema" || cp.ReasoningEffort != "none" || ProfileFor(ir) != ProfileFrontier {
+		t.Errorf("impact-relay preset: %+v ok=%v profile=%v", cp, ok, ProfileFor(ir))
 	}
 
 	lt := Config{Provider: "llmtr"}
@@ -85,6 +127,18 @@ func TestConfig_ActiveCustom_PresetResolution(t *testing.T) {
 	cp, ok = morse.ActiveCustom()
 	if !ok || cp.BaseURL != "https://inference.trymorse.ai/v1" || cp.Model != "deepseek-ai/deepseek-v4.1-flash-uncensored" || cp.APIKeyEnv != "MORSE_API_KEY" || cp.SchemaMode != "prompt" || ProfileFor(morse) != ProfileFrontier {
 		t.Errorf("morse preset: %+v ok=%v profile=%v", cp, ok, ProfileFor(morse))
+	}
+
+	nh := Config{Provider: "notholy"}
+	cp, ok = nh.ActiveCustom()
+	if !ok || cp.BaseURL != "https://api.notholy.com/v1" || cp.Model != "notholy-vector-1214" || cp.APIKeyEnv != "NOTHOLY_API_KEY" || cp.SchemaMode != "prompt" || cp.ReasoningEffort != "none" || ProfileFor(nh) != ProfileFrontier {
+		t.Errorf("notholy preset: %+v ok=%v profile=%v", cp, ok, ProfileFor(nh))
+	}
+
+	sr := Config{Provider: "scrokroad"}
+	cp, ok = sr.ActiveCustom()
+	if !ok || cp.BaseURL != "https://api.scrokroad.com/v1" || cp.Model != "deepseek-v4.1-flash-uncensored" || cp.APIKeyEnv != "SCROKROAD_API_KEY" || cp.SchemaMode != "prompt" || cp.ReasoningEffort != "none" || ProfileFor(sr) != ProfileFrontier {
+		t.Errorf("scrokroad preset: %+v ok=%v profile=%v", cp, ok, ProfileFor(sr))
 	}
 
 	opper := Config{Provider: "opper"}
@@ -103,6 +157,12 @@ func TestConfig_ActiveCustom_PresetResolution(t *testing.T) {
 	cp, ok = rc.ActiveCustom()
 	if !ok || cp.BaseURL != "https://api.runcrate.ai/v1" || cp.Model != "deepseek-ai/DeepSeek-V4.1-Flash" || cp.APIKeyEnv != "RUNCRATE_API_KEY" || cp.SchemaMode != "json_schema" || ProfileFor(rc) != ProfileFrontier {
 		t.Errorf("runcrate preset: %+v ok=%v profile=%v", cp, ok, ProfileFor(rc))
+	}
+
+	bro := Config{Provider: "brocoding"}
+	cp, ok = bro.ActiveCustom()
+	if !ok || cp.BaseURL != "https://brocod.ing/v1" || cp.Model != "deepseek-v4.1" || cp.APIKeyEnv != "BROCODING_API_KEY" || cp.SchemaMode != "json_schema" || ProfileFor(bro) != ProfileFrontier {
+		t.Errorf("brocoding preset: %+v ok=%v profile=%v", cp, ok, ProfileFor(bro))
 	}
 
 	cam := Config{Provider: "cheapaimodel"}
@@ -127,6 +187,12 @@ func TestConfig_ActiveCustom_PresetResolution(t *testing.T) {
 	cp, ok = ul.ActiveCustom()
 	if !ok || cp.BaseURL != "https://api.uberllm.dev/v1" || cp.Model != "deepseek/deepseek-v4-flash" || cp.APIKeyEnv != "UBERLLM_API_KEY" || cp.SchemaMode != "json_schema" || ProfileFor(ul) != ProfileFrontier {
 		t.Errorf("uberllm preset: %+v ok=%v profile=%v", cp, ok, ProfileFor(ul))
+	}
+
+	wr := Config{Provider: "worldrouter"}
+	cp, ok = wr.ActiveCustom()
+	if !ok || cp.BaseURL != "https://inference-api.worldrouter.ai/v1" || cp.Model != "claude-sonnet-4-6:value-lite" || cp.APIKeyEnv != "WORLDROUTER_API_KEY" || cp.SchemaMode != "json_object" || ProfileFor(wr) != ProfileFrontier {
+		t.Errorf("worldrouter preset: %+v ok=%v profile=%v", cp, ok, ProfileFor(wr))
 	}
 
 	// A user custom provider of the same name always wins, wholesale —
@@ -210,5 +276,21 @@ func TestConfig_RequestyUserCustomWins(t *testing.T) {
 	cp, ok := c.ActiveCustom()
 	if !ok || cp.BaseURL != "https://mine.example/v1" || cp.Model != "my-model" || cp.APIKeyEnv != "" {
 		t.Errorf("user entry must win over preset and legacy block: %+v", cp)
+	}
+}
+
+func TestXinduGroupModelOverride(t *testing.T) {
+	base := Config{Provider: "xindu"}
+	cp, ok := base.ActiveCustom()
+	if !ok || cp.BaseURL != "https://xindu.xyz/v1" || cp.APIKeyEnv != "XINDU_API_KEY" ||
+		cp.SchemaMode != "prompt" || cp.Model != "gpt-6.1-sol" || ProfileFor(base) != ProfileFrontier {
+		t.Fatalf("unexpected Xindu preset: %+v", cp)
+	}
+	// A per-request choice in one group must not rewrite the shipped default.
+	override := base.WithModel("group/model-id")
+	selected, ok := override.ActiveCustom()
+	if !ok || selected.Model != "group/model-id" || selected.APIKeyEnv != cp.APIKeyEnv ||
+		selected.SchemaMode != "prompt" || base.ActiveModel() != cp.Model {
+		t.Fatalf("unexpected group selection: %+v, default %q", selected, base.ActiveModel())
 	}
 }

@@ -1,3 +1,5 @@
+//go:build !gortex_indexer_sharded || gortex_indexer_shard2
+
 package indexer
 
 import (
@@ -11,25 +13,9 @@ import (
 
 	"github.com/zzet/gortex/internal/config"
 	"github.com/zzet/gortex/internal/graph"
-	"github.com/zzet/gortex/internal/graph/store_sqlite"
 	"github.com/zzet/gortex/internal/parser"
 	"github.com/zzet/gortex/internal/parser/languages"
 )
-
-// newSQLiteIndexer builds an indexer over a sqlite-backed graph, the
-// configuration the affected-by pass's persisted reverse lookup runs on.
-func newSQLiteIndexer(t *testing.T) (*Indexer, *store_sqlite.Store) {
-	t.Helper()
-	store, err := store_sqlite.Open(filepath.Join(t.TempDir(), "g.sqlite"))
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = store.Close() })
-
-	reg := parser.NewRegistry()
-	languages.RegisterAll(reg)
-	cfg := config.Default().Index
-	cfg.Workers = 1
-	return New(store, reg, cfg, zap.NewNop()), store
-}
 
 // TestAffectedBy_SignatureChange_ReresolvesCaller is the headline case
 // on the in-memory backend (whose reverse lookup is the pre-evict
@@ -189,7 +175,8 @@ func TestAffectedBy_SidecarDiscovery_SQLite(t *testing.T) {
 
 	// Park the caller's live edge on a stub — the state a prior evict
 	// leaves behind — so only the sidecar can name b.go as affected.
-	idx.restubIncomingRefs("a.go")
+	_, err = idx.restubIncomingRefs("a.go")
+	require.NoError(t, err)
 	require.True(t, graph.IsUnresolvedTarget(callTargetFrom(t, g, callerID)),
 		"precondition: the live in-edge must be parked on a stub")
 

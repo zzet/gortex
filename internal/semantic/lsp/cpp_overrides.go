@@ -178,7 +178,7 @@ func (p *Provider) enrichCppOverrides(ctx context.Context, g graph.Store, view *
 			}
 		}
 		if len(children) > 0 {
-			yield.Add(int64(p.stageCppOverrides(g, view, method, children, result)))
+			yield.Add(int64(p.stageCppOverrides(ctx, g, view, method, children, result)))
 		}
 	}
 }
@@ -200,6 +200,7 @@ func (p *Provider) cppMethodImplementations(ctx context.Context, client *Client,
 	p.reqStats.implementations.Add(1)
 	var locations []Location
 	err := client.call("textDocument/implementation", implementationParams(path, pos), &locations, false, timeout)
+	p.reqStats.countAnswer(err)
 	return locations, err
 }
 
@@ -240,7 +241,7 @@ func (p *Provider) cppOverrideTarget(view *lspGraphView, repoPrefix, absRoot str
 	return matched
 }
 
-func (p *Provider) stageCppOverrides(g graph.Store, view *lspGraphView, base *graph.Node, children []*graph.Node, result *semantic.EnrichResult) int {
+func (p *Provider) stageCppOverrides(ctx context.Context, g graph.Store, view *lspGraphView, base *graph.Node, children []*graph.Node, result *semantic.EnrichResult) int {
 	rmu := g.ResolveMutex()
 	rmu.Lock()
 	defer rmu.Unlock()
@@ -263,7 +264,7 @@ func (p *Provider) stageCppOverrides(g graph.Store, view *lspGraphView, base *gr
 			result.EdgesAdded++
 		}
 	}
-	mutations.apply(g, nil)
+	mutations.apply(ctx, g, nil)
 	return result.EdgesAdded + result.EdgesConfirmed - before
 }
 

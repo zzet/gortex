@@ -1,3 +1,5 @@
+//go:build !gortex_mcp_sharded || gortex_mcp_shard1
+
 package mcp
 
 import (
@@ -12,53 +14,9 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/zzet/gortex/internal/config"
 	"github.com/zzet/gortex/internal/indexer"
-	"github.com/zzet/gortex/internal/pathkey"
 )
-
-type mutationTestWatcher struct {
-	reject      bool
-	scheduleErr error
-	scheduled   *atomic.Int64
-	done        <-chan indexer.MutationResult
-	generation  uint64
-}
-
-func (mutationTestWatcher) History() []indexer.GraphChangeEvent { return nil }
-func (mutationTestWatcher) HistorySince(time.Time) []indexer.GraphChangeEvent {
-	return nil
-}
-func (mutationTestWatcher) OnSymbolChange(indexer.SymbolChangeCallback) {}
-func (w mutationTestWatcher) EnqueueToolMutation(ctx context.Context, path string) (*indexer.MutationTicket, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	if w.scheduled != nil {
-		w.scheduled.Add(1)
-	}
-	if w.scheduleErr != nil {
-		return nil, w.scheduleErr
-	}
-	if w.reject {
-		return nil, nil
-	}
-	generation := w.generation
-	if generation == 0 {
-		generation = 1
-	}
-	done := w.done
-	if done == nil {
-		completed := make(chan indexer.MutationResult, 1)
-		completed <- indexer.MutationResult{
-			RequestedGeneration: generation,
-			AppliedGeneration:   generation,
-			Reindexed:           true,
-		}
-		close(completed)
-		done = completed
-	}
-	return &indexer.MutationTicket{Path: path, Generation: generation, Done: done}, nil
-}
 
 type degradedMutationTestWatcher struct {
 	mutationTestWatcher
@@ -66,28 +24,6 @@ type degradedMutationTestWatcher struct {
 }
 
 func (w degradedMutationTestWatcher) DegradedReason() string { return w.reason }
-
-func mutationRefs(path string) int {
-	path = pathkey.MutationKey(path)
-	mutationPathLocks.Lock()
-	defer mutationPathLocks.Unlock()
-	if entry := mutationPathLocks.byPath[path]; entry != nil {
-		return entry.refs
-	}
-	return 0
-}
-
-func waitForMutationRefs(t *testing.T, path string, want int) {
-	t.Helper()
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
-		if mutationRefs(path) == want {
-			return
-		}
-		time.Sleep(time.Millisecond)
-	}
-	t.Fatalf("mutation refs for %q = %d, want %d", path, mutationRefs(path), want)
-}
 
 func TestAcquireMutationPathSerializesAndCleansUp(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "same.go")
@@ -189,7 +125,7 @@ func TestAcquireMutationPathsCancellationReleasesEarlierLocks(t *testing.T) {
 
 func TestMutationReindexStateRoutesByPathAdmission(t *testing.T) {
 	var scheduled atomic.Int64
-	active := &Server{watcher: mutationTestWatcher{scheduled: &scheduled}}
+	active := &Server{editAckMode: config.EditAckFull, watcher: mutationTestWatcher{scheduled: &scheduled}}
 	outcome := active.mutationReindexState(context.Background(), "/tmp/active.go")
 	if outcome.Err != nil || !outcome.Reindexed || outcome.Pending || outcome.Generation != 1 || outcome.AppliedGeneration != 1 || outcome.Receipt != "" || scheduled.Load() != 1 {
 		t.Fatalf("active watcher outcome = %+v scheduled:%d", outcome, scheduled.Load())
@@ -197,7 +133,7 @@ func TestMutationReindexStateRoutesByPathAdmission(t *testing.T) {
 
 	// Aggregate degradation is informational. Direct path admission decides
 	// whether the owning watcher can accept the mutation.
-	degraded := &Server{watcher: degradedMutationTestWatcher{
+	degraded := &Server{editAckMode: config.EditAckFull, watcher: degradedMutationTestWatcher{
 		mutationTestWatcher: mutationTestWatcher{scheduled: &scheduled},
 		reason:              "other-repo overflow",
 	}}
@@ -206,20 +142,20 @@ func TestMutationReindexStateRoutesByPathAdmission(t *testing.T) {
 		t.Fatalf("degraded watcher outcome = %+v scheduled:%d", outcome, scheduled.Load())
 	}
 
-	rejected := &Server{watcher: mutationTestWatcher{reject: true}}
+	rejected := &Server{editAckMode: config.EditAckFull, watcher: mutationTestWatcher{reject: true}}
 	outcome = rejected.mutationReindexState(context.Background(), "/tmp/uncovered.go")
 	if outcome.Err != nil || outcome.Reindexed || outcome.Pending || outcome.Generation != 0 {
 		t.Fatalf("uncovered watcher outcome = %+v", outcome)
 	}
 
-	embedded := &Server{}
+	embedded := &Server{editAckMode: config.EditAckFull}
 	outcome = embedded.mutationReindexState(context.Background(), "/tmp/embedded.go")
 	if outcome.Err != nil || outcome.Reindexed || outcome.Pending || outcome.Generation != 0 {
 		t.Fatalf("embedded outcome = %+v", outcome)
 	}
 
 	scheduleFailure := errors.New("schedule failed")
-	failed := &Server{watcher: mutationTestWatcher{scheduleErr: scheduleFailure}}
+	failed := &Server{editAckMode: config.EditAckFull, watcher: mutationTestWatcher{scheduleErr: scheduleFailure}}
 	outcome = failed.mutationReindexState(context.Background(), "/tmp/failed.go")
 	if !errors.Is(outcome.Err, scheduleFailure) || outcome.Reindexed || outcome.Pending {
 		t.Fatalf("schedule failure outcome = %+v", outcome)
@@ -262,7 +198,7 @@ func TestMutationReindexStatePreservesFailure(t *testing.T) {
 	done := make(chan indexer.MutationResult, 1)
 	done <- indexer.MutationResult{RequestedGeneration: 3, AppliedGeneration: 3, Err: patchFailure}
 	close(done)
-	s := &Server{watcher: mutationTestWatcher{done: done, generation: 3}}
+	s := &Server{editAckMode: config.EditAckFull, watcher: mutationTestWatcher{done: done, generation: 3}}
 	outcome := s.mutationReindexState(context.Background(), "/tmp/broken.go")
 	if !errors.Is(outcome.Err, patchFailure) || outcome.Reindexed || outcome.Pending {
 		t.Fatalf("failed ticket outcome = %+v", outcome)
@@ -296,6 +232,7 @@ func TestAtomicBatchSerializesConcurrentFileEdits(t *testing.T) {
 		t.Fatal(err)
 	}
 	s := newAtomicBatchTestServer(t, mutationTestWatcher{})
+	s.editAckMode = config.EditAckFull
 
 	start := make(chan struct{})
 	results := make(chan batchEditResult, 2)
@@ -337,6 +274,7 @@ func TestAtomicBatchSymbolEditFallsBackAfterPendingLineShift(t *testing.T) {
 	// without publishing the edit. The current declaration is still present
 	// but no longer at the graph's recorded span.
 	s, root := setupMoveInlineRepo(t, map[string]string{"shifted.go": "\n\n\n\n" + content})
+	s.editAckMode = config.EditAckFull
 	s.SetWatcher(mutationTestWatcher{})
 	path := filepath.Join(root, "shifted.go")
 	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {

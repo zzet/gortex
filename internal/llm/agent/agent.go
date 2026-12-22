@@ -33,7 +33,10 @@ type ToolFunc func(args map[string]any) (string, error)
 type Tool struct {
 	Name        string
 	Description string
-	Run         ToolFunc
+	// Params maps each argument name to its JSON Schema. It is handed to
+	// the provider so structured output can fill the args object.
+	Params map[string]any
+	Run    ToolFunc
 }
 
 // Step is one entry in the conversation transcript. Kind is "call",
@@ -48,6 +51,10 @@ type Step struct {
 // FinalAnswerTool is the name of the synthetic terminator tool. It is
 // registered automatically by New; callers must not pre-register it.
 const FinalAnswerTool = "final_answer"
+
+// ErrEmptyFinalAnswer is returned when the model ends the loop with an empty
+// or whitespace-only final_answer.
+var ErrEmptyFinalAnswer = errors.New("agent: the model returned an empty final answer")
 
 // stepMaxTokens caps a single tool-call emission. A tool call is a
 // small JSON object, so this is generous.
@@ -101,6 +108,7 @@ func New(provider llm.Provider, tools []Tool, opts ...AgentOption) (*Agent, erro
 	reg[FinalAnswerTool] = Tool{
 		Name:        FinalAnswerTool,
 		Description: `Emit the final answer to the user and terminate. args: {"text": "<answer>"}.`,
+		Params:      stringParams("text"),
 		Run:         nil, // handled inline by Run()
 	}
 
@@ -111,7 +119,7 @@ func New(provider llm.Provider, tools []Tool, opts ...AgentOption) (*Agent, erro
 	sort.Strings(names)
 	specs := make([]llm.ToolSpec, len(names))
 	for i, n := range names {
-		specs[i] = llm.ToolSpec{Name: n, Description: reg[n].Description}
+		specs[i] = llm.ToolSpec{Name: n, Description: reg[n].Description, Params: reg[n].Params}
 	}
 
 	a := &Agent{provider: provider, tools: reg, names: names, specs: specs}
@@ -175,6 +183,9 @@ func (a *Agent) Run(ctx context.Context, systemExtras, userQuestion string, maxS
 			transcript = append(transcript, Step{
 				Kind: "final", Raw: text, Tool: call.Tool, Args: call.Args,
 			})
+			if strings.TrimSpace(text) == "" {
+				return "", transcript, fmt.Errorf("step %d: %w", step, ErrEmptyFinalAnswer)
+			}
 			return text, transcript, nil
 		}
 

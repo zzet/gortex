@@ -8,6 +8,7 @@ import (
 
 	"go.uber.org/zap"
 
+	"github.com/zzet/gortex/internal/semantic"
 	"github.com/zzet/gortex/internal/testutil/hostilegit"
 )
 
@@ -48,4 +49,13 @@ func TestGoPackagesLoadRunsNoRepositoryPrograms(t *testing.T) {
 		t.Fatalf("planWarmupTargets: %v", err)
 	}
 	repo.RequireNotFired(t, "metadata loads")
+	if _, err := p.loadCompilerProgram(context.Background(), repo.Dir, nil, "./..."); err != nil {
+		t.Fatalf("loadCompilerProgram: %v", err)
+	}
+	repo.RequireNotFired(t, "loadCompilerProgram")
+	committedCtx := semantic.WithCheckoutCompilerScope(context.Background(), semantic.CheckoutCompilerScope{Committed: true})
+	if _, err := p.loadCompilerProgram(committedCtx, repo.Dir, nil, "./..."); err != nil {
+		t.Fatalf("loadCompilerProgram (committed): %v", err)
+	}
+	repo.RequireNotFired(t, "committed loadCompilerProgram")
 }

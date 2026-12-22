@@ -63,6 +63,13 @@ const nodesByIDSource = `nodes INDEXED BY ` + nodesPrimaryKeyIndexName
 const lookupEdgeCols = `from_id, to_id, kind, file_path, line, confidence, confidence_label, origin, tier, cross_repo, meta, resolve_terminal, resolve_terminal_reason, semantic_source`
 const lookupQualifiedEdgeCols = `e.from_id, e.to_id, e.kind, e.file_path, e.line, e.confidence, e.confidence_label, e.origin, e.tier, e.cross_repo, e.meta, e.resolve_terminal, e.resolve_terminal_reason, e.semantic_source`
 
+// The guard excludes ordinary flat/gob metadata; legacy JSON is also readable.
+const jsModuleExpr = `CASE WHEN substr(meta,1,1)=x'7b' AND json_valid(CAST(meta AS TEXT)) THEN json_extract(CAST(meta AS TEXT), '$.` + graph.JSBindingModuleMeta + `') END`
+
+func (s *Store) JSModuleDependents(stem string) []*graph.Edge {
+	return s.queryEdgesSQL(`SELECT `+lookupEdgeCols+` FROM edges WHERE view_gen=? AND `+jsModuleExpr+`=?`, s.viewGen, stem)
+}
+
 // Compile-time assertion: *Store satisfies graph.NodeNameClassCounter.
 var _ graph.NodeNameClassCounter = (*Store)(nil)
 var _ graph.ExistingNodeIDFinder = (*Store)(nil)
@@ -729,9 +736,7 @@ func (s *Store) edgesByNodeIDsContext(ctx context.Context, ids []string, col str
 	out := make(map[string][]*graph.Edge, len(uniq))
 	for i := 0; i < len(uniq); i += lookupChunkSize {
 		end := minInt(i+lookupChunkSize, len(uniq))
-		chunk := uniq[i:end]
-		q := `SELECT ` + lookupEdgeCols + ` FROM edges WHERE ` + col + ` IN (` + inPlaceholders(len(chunk)) + `) AND view_gen = ?`
-		rows, err := s.db.QueryContext(ctx, q, append(toAnyArgs(chunk), s.viewGen)...)
+		rows, err := s.queryEdgeLookupChunk(ctx, col, uniq[i:end])
 		if err != nil {
 			return out, err
 		}
@@ -748,6 +753,31 @@ func (s *Store) edgesByNodeIDsContext(ctx context.Context, ids []string, col str
 		}
 	}
 	return out, nil
+}
+
+// Small changed-file frontiers recur on the publication lane. Two fixed SQL
+// shapes cover them without an unbounded cache. NULL padding cannot match an
+// edge endpoint, and the calling handle still provides its own generation.
+const smallEdgeLookupSize = 4
+
+func edgeLookupBatchSQL(col string, size int) string {
+	return `SELECT ` + lookupEdgeCols + ` FROM edges WHERE ` + col + ` IN (` + inPlaceholders(size) + `) AND view_gen = ?`
+}
+
+func (s *Store) queryEdgeLookupChunk(ctx context.Context, col string, ids []string) (*sql.Rows, error) {
+	if len(ids) <= smallEdgeLookupSize {
+		var args [smallEdgeLookupSize + 1]any
+		for i, id := range ids {
+			args[i] = id
+		}
+		args[smallEdgeLookupSize] = s.viewGen
+		stmt := s.stmtSmallOutEdges
+		if col == "to_id" {
+			stmt = s.stmtSmallInEdges
+		}
+		return stmt.QueryContext(ctx, args[:]...)
+	}
+	return s.db.QueryContext(ctx, edgeLookupBatchSQL(col, len(ids)), append(toAnyArgs(ids), s.viewGen)...)
 }
 
 // dedupeNonEmpty drops empties and duplicates, preserving first-seen order.

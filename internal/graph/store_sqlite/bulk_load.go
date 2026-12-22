@@ -102,13 +102,16 @@ const (
 
 // Keep id before projection columns: the prior WITHOUT ROWID name index
 // carried id as its implicit suffix, defining same-name enumeration order.
-const nodesByNameIndexDDL = `CREATE INDEX IF NOT EXISTS nodes_by_name ON nodes(name, view_gen, id, repo_prefix, kind, file_path)`
+// workspace_id and project_id let a workspace- or project-scoped exact-name
+// ID step test ownership on the index instead of reading each table row.
+const nodesByNameIndexDDL = `CREATE INDEX IF NOT EXISTS nodes_by_name ON nodes(name, view_gen, id, repo_prefix, kind, file_path, workspace_id, project_id)`
 
-// nodesByNameIndexColumns is nodesByNameIndexDDL's key, which the v38 step
-// compares against the installed index.
-var nodesByNameIndexColumns = []string{"name", "view_gen", "id", "repo_prefix", "kind", "file_path"}
+// nodesByNameIndexColumns is nodesByNameIndexDDL's key, which the v38 and
+// v46 steps compare against the installed index.
+var nodesByNameIndexColumns = []string{"name", "view_gen", "id", "repo_prefix", "kind", "file_path", "workspace_id", "project_id"}
 
-const nodesStatsHistogramIndexDDL = `CREATE INDEX IF NOT EXISTS nodes_stats_histogram ON nodes(view_gen, kind, language)`
+// Keep the corpus grouping prefix and cover RepoStatsContext in the same scan.
+const nodesStatsHistogramIndexDDL = `CREATE INDEX IF NOT EXISTS nodes_stats_histogram ON nodes(view_gen, kind, language, repo_prefix)`
 
 var bulkDroppableIndexes = []bulkDroppableIndex{
 	// Exact global histograms read one selected generation without loading wide
@@ -145,6 +148,7 @@ var bulkDroppableIndexes = []bulkDroppableIndex{
 	// outgoing plan; both participate in the same bulk drop/rebuild lifecycle.
 	{"edges_by_from_line_kind", edgesByFromLineKindIndexDDL},
 	{"edges_by_to", `CREATE INDEX IF NOT EXISTS edges_by_to ON edges(view_gen, to_id, kind)`},
+	{"edges_by_js_module", `CREATE INDEX IF NOT EXISTS edges_by_js_module ON edges(view_gen, ` + jsModuleExpr + `) WHERE ` + jsModuleExpr + ` IS NOT NULL`},
 	{"edges_by_kind", `CREATE INDEX IF NOT EXISTS edges_by_kind ON edges(kind)`},
 	// Exact changed-file frontiers (watcher and partial indexing) must not
 	// scan every edge merely to find source sites owned by one file.
@@ -311,8 +315,9 @@ func (s *Store) beginWriteOnWithLifetimeContext(ctx, lifetime context.Context, b
 	err := s.withSQLiteBusyRetry(ctx, "begin_write", func(context.Context) error {
 		var beginErr error
 		tx, beginErr = beginner.BeginTx(lifetime, nil)
-		// The driver interrupts a BEGIN when lifetime ends but, unlike a
-		// statement, returns the bare SQLITE_INTERRUPT.
+		// The driver reports a BEGIN that lifetime ended with lifetime's
+		// error; contextInterrupt keeps a bare SQLITE_INTERRUPT from reading
+		// as a storage failure if one ever gets through.
 		return contextInterrupt(lifetime, beginErr)
 	})
 	if err != nil {
@@ -354,6 +359,32 @@ func (s *Store) queryActiveWriteLocked(ctx context.Context, query string, args .
 		return s.bulkConn.QueryContext(ctx, query, args...)
 	}
 	return s.writerDB.QueryContext(ctx, query, args...)
+}
+
+// queryReadOrActiveBulk runs a read on the pinned bulk connection while a
+// cold bulk window is open, holding writeMu until release is called, because
+// the window's rows are visible only there. Outside a window writes commit
+// before writeMu is released, so the read pool sees the same rows and the
+// read runs there without holding writeMu: a long scan no longer stalls every
+// writer behind it.
+func (s *Store) queryReadOrActiveBulk(ctx context.Context, query string, args ...any) (*sql.Rows, func(), error) {
+	if s.bulkWindowOpen.Load() {
+		s.writeMu.Lock()
+		if s.bulkConn != nil {
+			rows, err := s.bulkConn.QueryContext(ctx, query, args...)
+			if err != nil {
+				s.writeMu.Unlock()
+				return nil, func() {}, err
+			}
+			return rows, s.writeMu.Unlock, nil
+		}
+		s.writeMu.Unlock()
+	}
+	rows, err := s.readPool().QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, func() {}, err
+	}
+	return rows, func() {}, nil
 }
 
 // activeWriteConnLocked returns the sole writer connection while writeMu is
@@ -485,11 +516,13 @@ func (s *Store) beginBulkLoadLocked() (outcome, reason string) {
 	for _, idx := range bulkDroppableIndexes {
 		_, _ = conn.ExecContext(ctx, "DROP INDEX IF EXISTS "+idx.name)
 	}
-	// The lazily built file-generation index goes too (the builder restores
-	// it once the window closes); clear the presence cache first so no new
-	// reader pins it.
+	// The lazily built generation indexes go too (the builder restores
+	// them once the window closes); clear the presence caches first so no
+	// new reader pins them.
 	s.forgetFileGenerationIndex()
 	_, _ = conn.ExecContext(ctx, "DROP INDEX IF EXISTS "+edgesByFileGenerationIndexName)
+	s.forgetKindGenerationIndex()
+	_, _ = conn.ExecContext(ctx, "DROP INDEX IF EXISTS "+edgesByKindGenerationIndexName)
 
 	s.bulkConn = conn
 	s.syncBulkWindowLocked()
@@ -1502,7 +1535,7 @@ func (s *Store) checkpointBulkWAL() error {
 // retains its existing unlimited individual checkpoint and retry policy.
 func (s *Store) checkpointBulkWALContext(ctx context.Context) error {
 	started := time.Now()
-	result, err := s.checkpointWALWithContextResult(ctx)
+	result, err := s.checkpointBulkWALResult(ctx)
 	s.emitBulkFinalizeEvent(bulkFinalizeEvent{
 		Stage: "checkpoint", Name: "wal_truncate", Elapsed: time.Since(started),
 		Busy: result.Busy, WALFrames: result.WALFrames,
@@ -1518,6 +1551,28 @@ func (s *Store) checkpointBulkWALContext(ctx context.Context) error {
 		return fmt.Errorf("store_sqlite: bulk checkpoint: %w", err)
 	}
 	return nil
+}
+
+// checkpointBulkWALResult waits for any background checkpoint pass to finish
+// before the TRUNCATE (reserveForegroundCheckpoint), so the durability
+// boundary never fails on a WAL lock the store itself holds. It runs after
+// the bulk pin is released and reserves before writeMu, whose admission it
+// passes without parking on the WAL bound.
+func (s *Store) checkpointBulkWALResult(ctx context.Context) (walCheckpointResult, error) {
+	if err := s.reserveForegroundCheckpoint(ctx); err != nil {
+		return walCheckpointResult{}, err
+	}
+	defer s.releaseForegroundCheckpoint()
+	return s.checkpointWALWithContextResult(context.WithValue(ctx, durabilityCheckpointKey{}, true))
+}
+
+// durabilityCheckpointKey marks the reserved durability TRUNCATE's context so
+// its writer admission skips the WAL bound park (admitWALBound).
+type durabilityCheckpointKey struct{}
+
+func durabilityCheckpointContext(ctx context.Context) bool {
+	marked, _ := ctx.Value(durabilityCheckpointKey{}).(bool)
+	return marked
 }
 
 // checkpointBulkWALPassiveLocked is a best-effort repository boundary while

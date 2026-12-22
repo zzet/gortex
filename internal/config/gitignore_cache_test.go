@@ -39,12 +39,15 @@ func bumpMtime(t *testing.T, path string) {
 }
 
 // countingReader wires a call counter into the cache's file reader so a
-// test can assert that a cache hit never re-opens the `.gitignore`.
+// test can assert that a cache hit never re-opens an ignore file. p is the
+// ignore file's path, not its directory: the cache keys by path so that two
+// tracked roots sharing an ancestor `.gitignore`, a `.git/info/exclude` or a
+// `core.excludesFile` share one parse.
 func countingReader(cm *ConfigManager) *int64 {
 	var reads int64
 	cm.excludeCache.readFn = func(p string) []string {
 		atomic.AddInt64(&reads, 1)
-		return loadRepoGitignore(p)
+		return loadIgnoreFile(p)
 	}
 	return &reads
 }

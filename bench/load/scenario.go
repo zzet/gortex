@@ -32,6 +32,7 @@ func runPhase(ctx context.Context, o runOptions, scenario string, corpora []Corp
 		}
 	}
 	var gateWallStart time.Time
+	var roleOfCheckout map[string]string // worktree cells: session CWD -> checkout role
 	if o.EditGateModes {
 		gateWallStart = time.Now()
 	}
@@ -62,6 +63,7 @@ func runPhase(ctx context.Context, o runOptions, scenario string, corpora []Corp
 		}
 		phase.Tools = summarize(phase.Attempts, phase.DurationSec, "workload")
 		phase.Probes = summarize(phase.Attempts, phase.DurationSec, "probe")
+		phase.ToolsByCheckoutRole = summarizeByCheckoutRole(phase.Attempts, phase.DurationSec, roleOfCheckout)
 		for tool, row := range phase.Tools {
 			errors := row.ProductExpired
 			for _, count := range row.Errors {
@@ -345,6 +347,9 @@ func runPhase(ctx context.Context, o runOptions, scenario string, corpora []Corp
 	} else if observed != nil {
 		phase.Gate["resumed_catalog"] = observed
 	}
+	if worktreeViews {
+		roleOfCheckout = checkoutRoles(p.Repos)
+	}
 	var clients []*socketClient
 	defer func() {
 		for _, client := range clients {
@@ -543,7 +548,7 @@ func measureStandalone(ctx context.Context, o runOptions, p *privateRun, clients
 	phase.Started = time.Now()
 	monitor := startMonitor(p, sampler, group)
 	var profileDone chan error
-	if o.CPUProfile > 0 && ((phase.Name == "read" && o.Agents == 8) || (phase.Name == "worktrees" && o.Worktrees == 4)) {
+	if o.CPUProfile > 0 && ((phase.Name == "read" && o.Agents == 8) || (phase.Name == "worktrees" && (o.Worktrees == 4 || o.Worktrees == 8))) {
 		profileDone = make(chan error, 1)
 		path := filepath.Join(p.Root, phase.Name+".cpu.pprof")
 		artifacts["cpu_profile"] = path

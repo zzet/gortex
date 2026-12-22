@@ -5,6 +5,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/zzet/gortex/internal/testenv"
 )
 
 func TestMatcherPrefilterPreservesAuthoritativeMatch(t *testing.T) {
@@ -95,10 +97,11 @@ func TestMatcherNoNegationPrefilterDifferential(t *testing.T) {
 	rng := rand.New(rand.NewSource(951))
 	pool := []string{"/**", "foo/**/", `\#*\#`, `.\#*`, "gen/", "*.tmp", "src/*", "a/**/b", "/root.go", "[ab]", "?x"}
 	paths := []string{"main.go", "src/pkg/server/main.go", "foo/bar.go", "gen/keep.go", "root.go", "#lock#", ".#lock", "a/b", "a/deep/b", "cache.tmp", "ax", "b"}
-	lists := 400
-	if raceDetectorOn {
-		// The first 10 lists still draw every pattern.
-		lists = 10
+	// The first 10 lists still draw every pattern. Deep runs without the
+	// race detector check 400.
+	lists := 10
+	if testenv.Deep(t) && !raceDetectorOn {
+		lists = 400
 	}
 	drawn := make(map[string]bool, len(pool))
 	for range lists {
@@ -224,11 +227,12 @@ func TestMatcherNegationPrefilterDifferential(t *testing.T) {
 	pool := []string{"gen/", "node_modules/", "*.tmp", "/**", "gen/**/", "gen/**", "a/b/*", "[ab]", "?x", `\#*\#`, "!.gitkeep", "!*.proto", "!gen/", "!gen/keep/", "!**/keep.go", "!a/**/b", "!gen?/", "!/[ab]/", `!a\*b/`, "!*", "!/**", "!café/", "!foo//", "!!bang", "!!bang/", "bang", "!#x", "src/"}
 	includePool := []string{"*.proto", "gen/", "vendor/acme/lib/", "/gen/keep/", "**/keep.go", "a?/", "[ab]/"}
 	paths := []string{"main.go", "index.js", ".gitkeep", "schema.proto", "keep.go", "keep/file.go", "gen", "gen/lib/file.go", "gen/keep/a.tmp", "node_modules/pkg/index.js", "node_modules/pkg/.gitkeep", "node_modules/pkg/schema.proto", "node_modules/pkg/a/b/c/d/index.js", "a/b", "a/deep/b", "a/b/file.go", "foo", "foo//child", "cache.tmp", "a", "b", "ax", "#lock#", "cafe\u0301/x", "café/keep.go", "vendor/x.proto", "vendor/acme/lib/x.go", "!bang/x", "bang", "src/bang", "src/x/y.go"}
-	lists := 2000
-	if raceDetectorOn {
-		// The first 50 lists still draw every pattern, with and without
-		// Builtin, and every include.
-		lists = 50
+	// The first 50 lists still draw every pattern, with and without
+	// Builtin, and every include. Deep runs without the race detector
+	// check 2,000.
+	lists := 50
+	if testenv.Deep(t) && !raceDetectorOn {
+		lists = 2000
 	}
 	drawnPatterns := make(map[string]bool, len(pool))
 	drawnIncludes := make(map[string]bool, len(includePool))

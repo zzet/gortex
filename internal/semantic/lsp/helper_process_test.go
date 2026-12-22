@@ -5,8 +5,10 @@ import (
 	"io"
 	"os"
 	"strconv"
+	"strings"
 	"testing"
 
+	"github.com/stretchr/testify/assert"
 	"go.uber.org/zap"
 )
 
@@ -37,7 +39,23 @@ const (
 	helperExitClean      = "exit-clean"
 	helperTranscriptEnv  = "GORTEX_LSP_SUBPROCESS_TRANSCRIPT"
 	helperReadyEnv       = "GORTEX_LSP_SUBPROCESS_READY"
+	// helperInitOptionsEnv names a file the LSP helper modes append each
+	// initialize request's initializationOptions to, one JSON value a line.
+	helperInitOptionsEnv = "GORTEX_LSP_SUBPROCESS_INIT_OPTIONS"
 )
+
+// appendLine appends line and a newline to the file at path.
+func appendLine(path, line string) error {
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
+	if err != nil {
+		return err
+	}
+	_, werr := fmt.Fprintln(f, line)
+	if cerr := f.Close(); werr == nil {
+		werr = cerr
+	}
+	return werr
+}
 
 // helperArgs is the argv that re-runs this binary as the helper process.
 // The trailing "--" keeps any further arguments away from the test flags.
@@ -54,12 +72,24 @@ func helperCommand(t *testing.T) string {
 	return exe
 }
 
+// helperGorace returns a GORACE value with atexit_sleep_ms=0 at the end so
+// race-instrumented helper subprocesses exit promptly instead of spending the
+// Go race detector's default 1s process-exit sleep on every spawn.
+func helperGorace(existing string) string {
+	fields := strings.Fields(existing)
+	if len(fields) > 0 && fields[len(fields)-1] == "atexit_sleep_ms=0" {
+		return strings.Join(fields, " ")
+	}
+	return strings.Join(append(fields, "atexit_sleep_ms=0"), " ")
+}
+
 // useHelper arms the environment the re-exec'd child reads. It must be called
 // from the test goroutine (t.Setenv), so no test using it may run in parallel.
 func useHelper(t *testing.T, mode string, lines int) {
 	t.Helper()
 	t.Setenv(helperModeEnv, mode)
 	t.Setenv(helperLinesEnv, strconv.Itoa(lines))
+	t.Setenv("GORACE", helperGorace(os.Getenv("GORACE")))
 }
 
 // helperTransport builds a SpawnTransport whose subprocess is this test
@@ -73,7 +103,7 @@ func helperTransport(t *testing.T, mode string, lines int, logger *zap.Logger) *
 		// Keep race detection enabled, but remove its artificial process-exit
 		// sleep from actual child-reap tests (the Go runtime's own subprocess
 		// tests use the same option). This changes only the test fixture.
-		Env:    []string{"GORACE=" + os.Getenv("GORACE") + " atexit_sleep_ms=0"},
+		Env:    []string{"GORACE=" + helperGorace(os.Getenv("GORACE"))},
 		Logger: logger,
 	}
 }
@@ -109,4 +139,14 @@ func TestSubprocessHelper(t *testing.T) {
 		os.Exit(2)
 	}
 	os.Exit(0)
+}
+
+func TestHelperGoraceAppendsZeroExitSleep(t *testing.T) {
+	assert.Equal(t, "atexit_sleep_ms=0", helperGorace(""))
+	assert.Equal(t, "atexit_sleep_ms=0", helperGorace("   "))
+	assert.Equal(t, "atexit_sleep_ms=0", helperGorace("atexit_sleep_ms=0"))
+	assert.Equal(t, "halt_on_error=1 atexit_sleep_ms=0", helperGorace("halt_on_error=1"))
+	assert.Equal(t, "atexit_sleep_ms=1000 atexit_sleep_ms=0", helperGorace("atexit_sleep_ms=1000"))
+	assert.Equal(t, "atexit_sleep_ms=0 atexit_sleep_ms=500 atexit_sleep_ms=0", helperGorace("atexit_sleep_ms=0 atexit_sleep_ms=500"))
+	assert.Equal(t, helperGorace("halt_on_error=1"), helperGorace(helperGorace("halt_on_error=1")))
 }

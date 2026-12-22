@@ -115,6 +115,26 @@ type CheckoutOverview struct {
 	IntentDetails []IntentOverview `json:"intent_details,omitempty"`
 	// Transition is the in-flight mode change, empty when the slot is free.
 	Transition string `json:"transition,omitempty"`
+	// LatestViewBuild is the newest view generation recorded for this checkout,
+	// populated on targeted single-checkout lookups (checkout_id or path).
+	LatestViewBuild *ViewBuildOverview `json:"latest_view_build,omitempty"`
+}
+
+// ViewBuildOverview summarizes the newest view generation recorded for a checkout.
+type ViewBuildOverview struct {
+	GenerationID     int64  `json:"generation_id"`
+	GraphID          string `json:"graph_id,omitempty"`
+	OwnerKind        string `json:"owner_kind,omitempty"`
+	GenerationKind   string `json:"generation_kind"`
+	BaseGenerationID int64  `json:"base_generation_id,omitempty"`
+	TreeOID          string `json:"tree_oid,omitempty"`
+	State            string `json:"state"`
+	CoveredFiles     int64  `json:"covered_files,omitempty"`
+	AffectedFiles    int64  `json:"affected_files,omitempty"`
+	Completeness     string `json:"completeness,omitempty"`
+	CreatedAt        int64  `json:"created_at,omitempty"`
+	PublishedAt      int64  `json:"published_at,omitempty"`
+	Error            string `json:"error,omitempty"`
 }
 
 // IntentOverview is one active tracking intent as the catalog records it.
@@ -180,6 +200,14 @@ type RefViewOverview struct {
 	LastError    string `json:"last_error,omitempty"`
 }
 
+// FamiliesOverviewFilter narrows FamiliesOverviewFiltered to one family and/or
+// one checkout. At most one of CheckoutID and Path may be set.
+type FamiliesOverviewFilter struct {
+	Family     string
+	CheckoutID string
+	Path       string
+}
+
 // FamiliesOverview reads the whole administrative picture out of the catalog.
 //
 // familyFilter narrows the answer to one family; an empty value takes every
@@ -187,19 +215,34 @@ type RefViewOverview struct {
 // graph id or a path inside a tracked repository, so a caller can ask about
 // "this checkout" without first having to learn its family's identifier.
 func (l *CheckoutLifecycle) FamiliesOverview(ctx context.Context, familyFilter string) (FamiliesOverview, error) {
+	return l.FamiliesOverviewFiltered(ctx, FamiliesOverviewFilter{Family: familyFilter})
+}
+
+// FamiliesOverviewFiltered reads the administrative picture narrowed by family
+// and/or a single checkout selector (CheckoutID or Path). Targeted checkout
+// lookups return only that checkout (without unrelated checkouts or ref views)
+// and populate its LatestViewBuild.
+func (l *CheckoutLifecycle) FamiliesOverviewFiltered(ctx context.Context, filter FamiliesOverviewFilter) (FamiliesOverview, error) {
 	if l == nil {
 		return FamiliesOverview{}, fmt.Errorf("indexer: checkout lifecycle is not wired")
 	}
 	if l.catalog == nil {
 		return FamiliesOverview{}, errNoCatalog
 	}
+	if filter.CheckoutID != "" && filter.Path != "" {
+		return FamiliesOverview{}, fmt.Errorf("%w: checkout_id and path are mutually exclusive", store_sqlite.ErrCatalogInvalidValue)
+	}
 	wanted := ""
-	if familyFilter != "" {
-		resolved, err := l.resolveFamilyID(ctx, familyFilter)
+	if filter.Family != "" {
+		resolved, err := l.resolveFamilyID(ctx, filter.Family)
 		if err != nil {
 			return FamiliesOverview{}, err
 		}
 		wanted = resolved
+	}
+
+	if filter.CheckoutID != "" || filter.Path != "" {
+		return l.singleCheckoutFamiliesOverview(ctx, wanted, filter)
 	}
 
 	families, err := l.catalog.ListRepositoryFamilies(ctx)
@@ -220,10 +263,42 @@ func (l *CheckoutLifecycle) FamiliesOverview(ctx context.Context, familyFilter s
 	return out, nil
 }
 
-// familyOverview assembles one family's entry.
-func (l *CheckoutLifecycle) familyOverview(
-	ctx context.Context, family store_sqlite.RepositoryFamily,
-) (FamilyOverview, error) {
+func (l *CheckoutLifecycle) singleCheckoutFamiliesOverview(
+	ctx context.Context, wantedFamilyID string, filter FamiliesOverviewFilter,
+) (FamiliesOverview, error) {
+	var (
+		checkout store_sqlite.Checkout
+		found    bool
+		err      error
+	)
+	if filter.CheckoutID != "" {
+		checkout, found, err = l.catalog.GetCheckout(ctx, filter.CheckoutID)
+	} else {
+		checkout, found, err = l.checkoutForPath(ctx, filter.Path)
+	}
+	if err != nil {
+		return FamiliesOverview{}, err
+	}
+	if !found || (wantedFamilyID != "" && checkout.FamilyID != wantedFamilyID) {
+		return FamiliesOverview{Families: make([]FamilyOverview, 0)}, nil
+	}
+	family, found, err := l.catalog.GetRepositoryFamily(ctx, checkout.FamilyID)
+	if err != nil {
+		return FamiliesOverview{}, err
+	}
+	if !found {
+		return FamiliesOverview{Families: make([]FamilyOverview, 0)}, nil
+	}
+	overview, err := l.singleCheckoutFamilyOverview(ctx, family, checkout)
+	if err != nil {
+		return FamiliesOverview{}, err
+	}
+	return FamiliesOverview{Families: []FamilyOverview{overview}}, nil
+}
+
+func (l *CheckoutLifecycle) populateFamilyGraphs(
+	ctx context.Context, family store_sqlite.RepositoryFamily, includeRefViews bool,
+) (FamilyOverview, map[string]string, error) {
 	out := FamilyOverview{
 		FamilyID:      family.FamilyID,
 		CommonDir:     family.CommonDirIdentity,
@@ -236,7 +311,7 @@ func (l *CheckoutLifecycle) familyOverview(
 
 	graphs, err := l.catalog.ListDedicatedGraphs(ctx, family.FamilyID)
 	if err != nil {
-		return out, err
+		return out, nil, err
 	}
 	ownedBy := make(map[string]string, len(graphs))
 	for _, dedicated := range graphs {
@@ -256,13 +331,27 @@ func (l *CheckoutLifecycle) familyOverview(
 			Served:             l.mi != nil && l.mi.GetMetadata(dedicated.RepoPrefix) != nil,
 		})
 
+		if !includeRefViews {
+			continue
+		}
 		views, err := l.catalog.ListRefViews(ctx, dedicated.GraphID)
 		if err != nil {
-			return out, err
+			return out, nil, err
 		}
 		for _, view := range views {
 			out.RefViews = append(out.RefViews, refViewOverview(view))
 		}
+	}
+	return out, ownedBy, nil
+}
+
+// familyOverview assembles one family's entry.
+func (l *CheckoutLifecycle) familyOverview(
+	ctx context.Context, family store_sqlite.RepositoryFamily,
+) (FamilyOverview, error) {
+	out, ownedBy, err := l.populateFamilyGraphs(ctx, family, true)
+	if err != nil {
+		return out, err
 	}
 
 	checkouts, err := l.catalog.ListCheckouts(ctx, family.FamilyID)
@@ -270,7 +359,7 @@ func (l *CheckoutLifecycle) familyOverview(
 		return out, err
 	}
 	for _, checkout := range checkouts {
-		entry, err := l.checkoutOverview(ctx, checkout, ownedBy[checkout.CheckoutID])
+		entry, err := l.checkoutOverview(ctx, checkout, ownedBy[checkout.CheckoutID], false)
 		if err != nil {
 			return out, err
 		}
@@ -279,9 +368,24 @@ func (l *CheckoutLifecycle) familyOverview(
 	return out, nil
 }
 
+func (l *CheckoutLifecycle) singleCheckoutFamilyOverview(
+	ctx context.Context, family store_sqlite.RepositoryFamily, checkout store_sqlite.Checkout,
+) (FamilyOverview, error) {
+	out, ownedBy, err := l.populateFamilyGraphs(ctx, family, false)
+	if err != nil {
+		return out, err
+	}
+	entry, err := l.checkoutOverview(ctx, checkout, ownedBy[checkout.CheckoutID], true)
+	if err != nil {
+		return out, err
+	}
+	out.Checkouts = []CheckoutOverview{entry}
+	return out, nil
+}
+
 // checkoutOverview assembles one checkout's entry.
 func (l *CheckoutLifecycle) checkoutOverview(
-	ctx context.Context, checkout store_sqlite.Checkout, graphID string,
+	ctx context.Context, checkout store_sqlite.Checkout, graphID string, includeLatestBuild bool,
 ) (CheckoutOverview, error) {
 	out := CheckoutOverview{
 		CheckoutID:      checkout.CheckoutID,
@@ -358,7 +462,37 @@ func (l *CheckoutLifecycle) checkoutOverview(
 	if inFlight {
 		out.Transition = string(transition.State)
 	}
+	if includeLatestBuild {
+		generations, err := l.catalog.ListViewGenerations(ctx, store_sqlite.ViewGenerationFilter{
+			CheckoutID: checkout.CheckoutID,
+			Limit:      1,
+		})
+		if err != nil {
+			return out, err
+		}
+		if len(generations) > 0 {
+			out.LatestViewBuild = viewBuildOverviewOf(generations[0])
+		}
+	}
 	return out, nil
+}
+
+func viewBuildOverviewOf(g store_sqlite.ViewGeneration) *ViewBuildOverview {
+	return &ViewBuildOverview{
+		GenerationID:     g.GenerationID,
+		GraphID:          g.GraphID,
+		OwnerKind:        g.OwnerKind,
+		GenerationKind:   g.GenerationKind,
+		BaseGenerationID: g.BaseGenerationID,
+		TreeOID:          g.TreeOID,
+		State:            string(g.State),
+		CoveredFiles:     g.CoveredFiles,
+		AffectedFiles:    g.AffectedFiles,
+		Completeness:     g.Completeness,
+		CreatedAt:        g.CreatedAt,
+		PublishedAt:      g.PublishedAt,
+		Error:            g.Error,
+	}
 }
 
 // routeOverviewOf projects one route row.
@@ -487,11 +621,15 @@ type ViewBinding struct {
 	Route           *RouteOverview `json:"route,omitempty"`
 	CoordinatorLive bool           `json:"coordinator_live"`
 
+	// LoadState and LoadReason report a configured repository that is still
+	// loading or failed to load (empty once registered and ready).
+	LoadState  string `json:"load_state,omitempty"`
+	LoadReason string `json:"load_reason,omitempty"`
+
 	// Composed reports that a composed checkout view answers rather than the
 	// base corpus on its own.
 	Composed bool `json:"composed"`
-	// Reason states why the base corpus answers, empty when a composed view
-	// does.
+	// Reason explains why the checkout's view is pending or unavailable.
 	Reason string `json:"reason,omitempty"`
 	// Chain is the binding steps in the order they were walked.
 	Chain []string `json:"chain"`
@@ -499,10 +637,9 @@ type ViewBinding struct {
 
 // ExplainView walks the binding chain for one filesystem path.
 //
-// Nothing is built and nothing is probed: every step reads a catalog row or
-// this process's coordinator registry, so the answer describes the daemon a
-// caller is actually talking to rather than one that would exist after a
-// reconciliation.
+// The catalog describes what is published. For a live automatic checkout,
+// existing coordinator evidence also indicates when the published route is
+// behind. This does not start a build or take a working-tree sample.
 func (l *CheckoutLifecycle) ExplainView(ctx context.Context, path string) (ViewBinding, error) {
 	if l == nil {
 		return ViewBinding{}, fmt.Errorf("indexer: checkout lifecycle is not wired")
@@ -515,12 +652,34 @@ func (l *CheckoutLifecycle) ExplainView(ctx context.Context, path string) (ViewB
 		abs = path
 	}
 	out := ViewBinding{Path: abs}
+	var pendingLoad RepoLoad
+	hasPendingLoad := false
+	if l.mi != nil {
+		if rec, ok := l.mi.PendingRepoForPath(abs); ok && !rec.State.Ready() {
+			pendingLoad, hasPendingLoad = rec, true
+			out.LoadState = string(rec.State)
+			out.LoadReason = rec.Reason
+		}
+	}
+	applyUnavailable := func(b ViewBinding) ViewBinding {
+		if hasPendingLoad && pendingLoad.State.Unavailable() {
+			b.Composed = false
+			b.Reason = fmt.Sprintf("repository load %s: %s", pendingLoad.State, pendingLoad.Reason)
+			b.Chain = append(b.Chain, fmt.Sprintf("configured repository %s load state is %s: %s", pendingLoad.Root, pendingLoad.State, pendingLoad.Reason))
+		}
+		return b
+	}
 
 	checkout, found, err := l.checkoutForPath(ctx, abs)
 	if err != nil {
-		return out, err
+		return applyUnavailable(out), err
 	}
 	if !found {
+		if hasPendingLoad {
+			out.Reason = fmt.Sprintf("repository load %s: %s", pendingLoad.State, pendingLoad.Reason)
+			out.Chain = append(out.Chain, fmt.Sprintf("configured repository %s load state is %s: %s", pendingLoad.Root, pendingLoad.State, pendingLoad.Reason))
+			return out, nil
+		}
 		out.Reason = "no registered checkout contains this path"
 		out.Chain = append(out.Chain, "path "+abs+" is inside no registered checkout")
 		if prefix := l.ResolvePrefix(abs); prefix != "" {
@@ -574,7 +733,7 @@ func (l *CheckoutLifecycle) ExplainView(ctx context.Context, path string) (ViewB
 		}
 		out.Reason = "the checkout is " + string(checkout.State) + ", so its graph is available only as a read-only fallback"
 		out.Chain = append(out.Chain, "state is "+string(checkout.State)+": no checkout-specific layers are composed")
-		return out, nil
+		return applyUnavailable(out), nil
 	}
 
 	if checkout.EffectiveMode != store_sqlite.CheckoutModeAutomatic {
@@ -584,23 +743,23 @@ func (l *CheckoutLifecycle) ExplainView(ctx context.Context, path string) (ViewB
 			out.GraphID, out.RepoPrefix = owned.GraphID, owned.RepoPrefix
 			out.Chain = append(out.Chain, "corpus "+owned.RepoPrefix+" holds its nodes")
 		}
-		return out, nil
+		return applyUnavailable(out), nil
 	}
 	out.Chain = append(out.Chain, "mode is automatic: the family's primary corpus is the base")
 
 	if primary == nil {
 		out.Reason = "the family has no primary corpus to compose over"
-		return out, nil
+		return applyUnavailable(out), nil
 	}
 	out.GraphID, out.RepoPrefix = primary.GraphID, primary.RepoPrefix
 
 	route, routed, err := l.catalog.GetCheckoutRoute(ctx, checkout.CheckoutID)
 	if err != nil {
-		return out, err
+		return applyUnavailable(out), err
 	}
 	if !routed {
 		out.Reason = "the checkout has no route, so the base corpus answers"
-		return out, nil
+		return applyUnavailable(out), nil
 	}
 	out.Route = routeOverviewOf(route)
 	out.GraphID = route.GraphID
@@ -609,11 +768,39 @@ func (l *CheckoutLifecycle) ExplainView(ctx context.Context, path string) (ViewB
 		route.GraphID, route.CommitGenerationID, route.DirtyGenerationID))
 	if !graphview.RouteReady(route) {
 		out.Reason = "the route is " + string(route.State) + " and does not name both generations yet"
-		return out, nil
+		return applyUnavailable(out), nil
+	}
+	if hasPendingLoad && pendingLoad.State.Unavailable() {
+		return applyUnavailable(out), nil
 	}
 	out.Composed = true
+	dirty, found, err := l.catalog.GetViewGeneration(ctx, route.DirtyGenerationID)
+	if err != nil {
+		return out, err
+	}
+	if found && l.CheckoutRouteBehind(checkout.CheckoutID, checkout.RootPath, dirty.LowerViewFingerprint) {
+		out.Route.State = string(store_sqlite.RoutePending)
+		out.Route.Ready = false
+		out.Reason = "the last published composed view is behind the checkout"
+		out.Chain = append(out.Chain, out.Reason)
+		return out, nil
+	}
 	out.Chain = append(out.Chain, "both layers are published: the composed checkout view answers")
 	return out, nil
+}
+
+// CheckoutRouteBehind compares a linked route's fingerprint with the live
+// coordinator's working-tree evidence. A dormant coordinator or an unknown
+// fingerprint supplies no evidence. The coordinator lock is released before
+// consulting the sampler and checking the recorded HEAD files.
+func (l *CheckoutLifecycle) CheckoutRouteBehind(checkoutID, root, fingerprint string) bool {
+	if l == nil || fingerprint == "" {
+		return false
+	}
+	l.coordMu.Lock()
+	c := l.coordinators[checkoutID]
+	l.coordMu.Unlock()
+	return c != nil && pathkey.EqualPaths(c.root, root) && c.sampler.ObservedRouteBehind(fingerprint)
 }
 
 // checkoutForPath finds the registered checkout a path sits in, preferring the

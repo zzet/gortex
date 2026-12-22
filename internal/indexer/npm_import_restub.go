@@ -2,6 +2,7 @@ package indexer
 
 import (
 	"context"
+	"fmt"
 	"iter"
 	"sort"
 	"strings"
@@ -39,12 +40,12 @@ var jstsNpmExtensions = []string{
 
 // Park only npm-linked incoming imports and their calls before replacing or
 // removing a provider. Other references keep their existing eviction rules.
-func restubTrackedNpmRepoIncoming(g graph.Store, repo string) {
+func restubTrackedNpmRepoIncoming(g graph.Store, repo string) error {
 	if repo == "" || len(graph.ReadRepoFilePaths(g, repo, "", nil, jstsNpmExtensions)) == 0 {
-		return
+		return nil
 	}
 	var ids []string
-	flush := func() {
+	flush := func() error {
 		identities := graph.InEdgeIdentitiesByNodeIDs(g, ids)
 		// Stage 1: hydrate only cross-repo EdgeImports sites; any target
 		// already marked via a tracked-npm EdgeImports does not need its
@@ -165,27 +166,33 @@ func restubTrackedNpmRepoIncoming(g graph.Store, repo string) {
 					}
 				}
 			}
-			restubTrackedNpmImportsFromView(g, evicted, incoming)
+			if _, err := restubTrackedNpmImportsFromView(g, evicted, incoming); err != nil {
+				return err
+			}
 		}
 		ids = ids[:0]
+		return nil
 	}
 	for node := range graph.RepoNodeIdentitiesSeq(g, []string{repo},
 		graph.KindFile, graph.KindFunction, graph.KindMethod, graph.KindType,
 		graph.KindInterface, graph.KindVariable, graph.KindConstant) {
 		ids = append(ids, node.ID)
 		if len(ids) == 512 {
-			flush()
+			if err := flush(); err != nil {
+				return err
+			}
 		}
 	}
 	if len(ids) > 0 {
-		flush()
+		return flush()
 	}
+	return nil
 }
 
-func restubTrackedNpmImportsFromView(g graph.Store, evicted map[string]struct{}, incoming map[string][]*graph.Edge) []string {
+func restubTrackedNpmImportsFromView(g graph.Store, evicted map[string]struct{}, incoming map[string][]*graph.Edge) ([]string, error) {
 	var consumerSet map[string]struct{}
 	var consumers map[string]map[string]string
-	var batch []graph.EdgeReindex
+	var imports, calls []graph.EdgeReindex
 	for _, edges := range incoming {
 		for _, edge := range edges {
 			if edge == nil || edge.Kind != graph.EdgeImports {
@@ -219,7 +226,7 @@ func restubTrackedNpmImportsFromView(g graph.Store, evicted map[string]struct{},
 			// A parked import keeps its identity in its target; the marker
 			// returns when the package links again, as in a cold index.
 			delete(edge.Meta, resolver.NpmImportSpecifierMeta)
-			batch = append(batch, graph.EdgeReindex{Edge: edge, OldTo: oldTo})
+			imports = append(imports, graph.EdgeReindex{Edge: edge, OldTo: oldTo})
 		}
 	}
 	var obsolete []*graph.Edge
@@ -258,13 +265,15 @@ func restubTrackedNpmImportsFromView(g graph.Store, evicted map[string]struct{},
 				parallel := *edge
 				parallel.Kind = graph.EdgeCrossRepoCalls
 				obsolete = append(obsolete, &parallel)
+			} else {
+				obsolete = append(obsolete, nil)
 			}
 			// Preserve restub provenance for ES-import calls so unchanged
 			// consumer files do not enter receipt.UnresolvedFiles on provider save.
 			graph.StashRestubProvenance(edge)
 			edge.To = graph.UnresolvedMarker + name
 			edge.CrossRepo, edge.ConfidenceLabel = false, ""
-			batch = append(batch, graph.EdgeReindex{Edge: edge, OldTo: target})
+			calls = append(calls, graph.EdgeReindex{Edge: edge, OldTo: target})
 		}
 	}
 	for target, edges := range incoming {
@@ -305,22 +314,45 @@ func restubTrackedNpmImportsFromView(g graph.Store, evicted map[string]struct{},
 				parallel := *edge
 				parallel.Kind = graph.EdgeCrossRepoCalls
 				obsolete = append(obsolete, &parallel)
+			} else {
+				obsolete = append(obsolete, nil)
 			}
 			resetNpmCall(edge, name)
-			batch = append(batch, graph.EdgeReindex{Edge: edge, OldTo: target})
+			calls = append(calls, graph.EdgeReindex{Edge: edge, OldTo: target})
 		}
 	}
 
-	if len(obsolete) > 0 {
-		graph.RemoveEdgesExact(g, obsolete)
+	// Keep the import that identifies each call until the call is safe, and
+	// remove obsolete parallel EdgeCrossRepoCalls only after their chunk's
+	// reindex commits. Even after a partial write, retry can still find every
+	// unparked call.
+	const npmRestubChunkSize = 2048
+	for start := 0; start < len(calls); start += npmRestubChunkSize {
+		end := min(start+npmRestubChunkSize, len(calls))
+		dropped := graph.ApplyEdgeReindexes(g, calls[start:end])
+		recordParkedReferences(g, calls[start:end])
+		if len(dropped) != 0 {
+			return nil, fmt.Errorf("npm binding write did not apply; refusing provider eviction (%d caller edges)", len(dropped))
+		}
+		var chunkObsolete []*graph.Edge
+		for _, obs := range obsolete[start:end] {
+			if obs != nil {
+				chunkObsolete = append(chunkObsolete, obs)
+			}
+		}
+		if len(chunkObsolete) > 0 {
+			graph.RemoveEdgesExact(g, chunkObsolete)
+		}
 	}
-	if len(batch) > 0 {
-		g.ReindexEdges(batch)
+	dropped := graph.ApplyEdgeReindexes(g, imports)
+	recordParkedReferences(g, imports)
+	if len(dropped) != 0 {
+		return nil, fmt.Errorf("npm binding write did not apply; refusing provider eviction (%d caller edges)", len(dropped))
 	}
 	if len(consumerSet) == 0 {
-		return nil
+		return nil, nil
 	}
-	return sortedStringKeys(consumerSet)
+	return sortedStringKeys(consumerSet), nil
 }
 
 func isJSTSNpmPath(path string) bool {

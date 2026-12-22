@@ -81,7 +81,7 @@ func TestSelectionUsesVerifiedTestedMergeBaseAndMergedDependencies(t *testing.T)
 	if err != nil || len(changes) != 1 || !slices.Equal(changes[0].Paths, []string{"leaf/value.go"}) {
 		t.Fatalf("PR-only change set = %v, %v", changes, err)
 	}
-	want := []string{"consumer", "helperconsumer", "indirect", "internal/indexer", "internal/mcp", "leaf", "mainconsumer", "platform", "raceconsumer", "testconsumer"}
+	want := []string{"consumer", "helperconsumer", "indirect", "internal/daemon", "internal/graph", "internal/indexer", "internal/mcp", "leaf", "mainconsumer", "platform", "raceconsumer", "testconsumer"}
 	for i := range want {
 		want[i] = "example.org/fixture/" + want[i]
 	}
@@ -94,7 +94,7 @@ func TestSelectionUsesVerifiedTestedMergeBaseAndMergedDependencies(t *testing.T)
 			t.Errorf("%s census omitted main's new dependency", target)
 		}
 	}
-	target := nativeTarget(t)
+	target := f.useLinuxValidationTarget()
 	if _, err := f.planner.Validate(t.Context(), m, target, m.Census[target]); err != nil {
 		t.Fatal(err)
 	}
@@ -138,7 +138,8 @@ func TestSelectionUnverifiedMergeMetadataFallsBackBeforeGoDiscovery(t *testing.T
 			e.PullRequest = &pr
 			edit(&e)
 			m, err := f.planner.Plan(t.Context(), e)
-			// Unverified metadata leaves the changed paths unknown, so macOS stays in.
+			// Unverified metadata runs the full suite, with macOS: the change
+			// may be one that no other system can check.
 			if err != nil || m.Mode != "full" || m.EmptyOK || len(m.Matrix.Include) != fullRows(t, true) || !m.MacOS.Selected || len(m.Packages) != 0 {
 				t.Fatalf("unsafe event selected partial tests: %+v %v", m, err)
 			}

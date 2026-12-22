@@ -1,6 +1,7 @@
 package skillpack
 
 import (
+	"errors"
 	"path/filepath"
 
 	"github.com/zzet/gortex/internal/agents"
@@ -19,15 +20,17 @@ func OwnedFiles(spec SyncSpec) []agents.OwnedFile {
 	if spec.Dir == "" || len(spec.Rendered) == 0 {
 		return nil
 	}
-	fileName := spec.FileName
-	if fileName == "" {
-		fileName = defaultSkillFileName
-	}
 	out := make([]agents.OwnedFile, 0, len(spec.Rendered))
 	for _, id := range sortedIDs(spec.Rendered) {
+		path := spec.skillPath(id)
+		// Refresh handles missing or inaccessible files itself so it can
+		// report filesystem errors and retain previous ownership records.
+		if errors.Is(checkSkillDirectory(spec.Dir, filepath.Dir(path)), errUnsafeSkillDirectory) {
+			continue
+		}
 		content, known := spec.Rendered[id], spec.KnownHashes[id]
 		out = append(out, agents.OwnedFile{
-			Path: filepath.Join(spec.skillDir(id), fileName),
+			Path: path,
 			Render: func(existing []byte) (string, bool) {
 				return content, isShippedBody(existing, content, known)
 			},

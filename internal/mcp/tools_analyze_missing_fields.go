@@ -131,6 +131,11 @@ func (s *Server) handleAnalyzeConstructorsMissingFields(ctx context.Context, req
 				if target == nil || target.Kind != graph.KindField {
 					continue
 				}
+				// A dependency's field (go-types external node) is never a
+				// member of an in-repo type, whatever its name.
+				if strings.HasPrefix(target.FilePath, "external::") {
+					continue
+				}
 				if _, isFieldOfT := fields[target.Name]; !isFieldOfT {
 					continue
 				}
@@ -196,6 +201,7 @@ func (s *Server) handleAnalyzeConstructorsMissingFields(ctx context.Context, req
 //   - meta["nullable"]   bool — explicit opt-out
 //   - meta["optional"]   bool — same intent, different convention
 //   - meta["json_tag"]   string containing "omitempty" — Go convention
+//
 // isUnsettableMember reports whether a field-kind member cannot be
 // assigned at construction, which makes it a guaranteed false positive
 // here: this heuristic asks which of a type's members an instantiation

@@ -53,7 +53,7 @@ func TestPurgeRepoCancellationReleasesQueuedWriter(t *testing.T) {
 	require.Equal(t, 1, countByPrefix(t, s.db, "nodes", "gone"), "canceled writer admission must preserve the orphan row")
 }
 
-func TestPurgeRepoCancellationReleasesPreflightConnectionWait(t *testing.T) {
+func TestPurgeRepoCancellationReleasesWriterConnectionWait(t *testing.T) {
 	s := openPurgeStore(t)
 	seedRepoRows(t, s.writerDB, "gone")
 	s.writerDB.SetMaxOpenConns(1)
@@ -65,13 +65,13 @@ func TestPurgeRepoCancellationReleasesPreflightConnectionWait(t *testing.T) {
 	defer cancel()
 	done := make(chan error, 1)
 	go func() { done <- s.PurgeRepoContext(ctx, "gone") }()
-	require.Eventually(t, func() bool { return s.writerDB.Stats().WaitCount > before }, time.Second, time.Millisecond, "purge must actually wait for its owned preflight connection")
+	require.Eventually(t, func() bool { return s.writerDB.Stats().WaitCount > before }, time.Second, time.Millisecond, "purge must actually wait for its owned writer connection")
 	cancel()
 	select {
 	case err = <-done:
 		require.ErrorIs(t, err, context.Canceled)
 	case <-time.After(time.Second):
-		t.Fatal("canceled purge did not release its preflight connection wait")
+		t.Fatal("canceled purge did not release its writer connection wait")
 	}
 	require.NoError(t, conn.Close())
 	require.False(t, s.writeMu.held(), "canceled maintenance must release the writer before returning")
@@ -105,8 +105,28 @@ func TestPurgeRepoCancellationRollsBackSQLBeforeWriterRelease(t *testing.T) {
 	var edges int
 	require.NoError(t, s.db.QueryRow(`SELECT COUNT(*) FROM edges WHERE from_id = 'gone::a.go::X'`).Scan(&edges))
 	require.Equal(t, 1, edges)
+	// The edge pass's TEMP ID table rolls back with the transaction, so the
+	// same writer can purge again without a name clash or stale IDs.
+	purgeTempTables := func() int {
+		var n int
+		require.NoError(t, s.writerDB.QueryRow(`SELECT count(*) FROM temp.sqlite_master WHERE name = 'purge_node_ids'`).Scan(&n))
+		return n
+	}
+	require.Zero(t, purgeTempTables())
 	_, err = s.writerDB.Exec(`DROP TRIGGER test_shadow_delete`)
 	require.NoError(t, err)
-	require.NoError(t, s.PurgeRepo("gone"), "joined rollback must leave the writer usable")
-	require.Zero(t, countByPrefix(t, s.db, "nodes", "gone"))
+	seedRepoRows(t, s.writerDB, "next")
+	for _, prefix := range []string{"gone", "next"} {
+		if prefix == "next" {
+			// A table some failed path left on the pooled writer must not
+			// block (or leak stale IDs into) a later purge.
+			_, err := s.writerDB.Exec(`CREATE TEMP TABLE purge_node_ids(id TEXT PRIMARY KEY) WITHOUT ROWID`)
+			require.NoError(t, err)
+			_, err = s.writerDB.Exec(`INSERT INTO temp.purge_node_ids(id) VALUES ('external_call::dep:shared')`)
+			require.NoError(t, err)
+		}
+		require.NoError(t, s.PurgeRepo(prefix), "joined rollback must leave the writer usable")
+		require.Zero(t, countByPrefix(t, s.db, "nodes", prefix))
+		require.Zero(t, purgeTempTables())
+	}
 }

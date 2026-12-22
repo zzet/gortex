@@ -68,6 +68,7 @@ type hookEffectiveness struct {
 // `--agent` flag is empty for Claude Code, so the empty string has to be
 // resolved to a name rather than recorded as "unknown".
 const AgentClaudeCode = "claude-code"
+const AgentOhMyPi = "oh-my-pi"
 
 // activeAgent is the harness this hook process is serving, set once from the
 // command line before any handler runs. A package-level value rather than a
@@ -86,6 +87,8 @@ func SetAgent(name string) {
 	switch name {
 	case "", "claude", "claude-code", "claudecode":
 		activeAgent = AgentClaudeCode
+	case "omp", "oh-my-pi", "ohmypi":
+		activeAgent = AgentOhMyPi
 	default:
 		activeAgent = name
 	}

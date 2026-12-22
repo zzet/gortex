@@ -1,3 +1,5 @@
+//go:build !gortex_indexer_sharded || gortex_indexer_shard1
+
 package indexer
 
 import (
@@ -7,6 +9,10 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
+
+	"github.com/zzet/gortex/internal/graph"
+	"github.com/zzet/gortex/internal/graph/store_sqlite"
+	"github.com/zzet/gortex/internal/graphview"
 )
 
 // A typed base and a typed sparse pass must agree on unchanged context. An
@@ -66,6 +72,77 @@ func TestCommitLayerWithholdsUnchangedTypedContext(t *testing.T) {
 			flat := builderOpenStore(t, "typed-flat")
 			builderIndexSemantic(goTypesManager(t))(t, flat, repo)
 			builderAssertReadersAgree(t, builderComposed(t, store, id), flat)
+		})
+	}
+}
+
+func TestCommitLayerStarvedCompilerWithholdsOnlyMatchingContext(t *testing.T) {
+	const callers = 24
+	b, req := committedAdmissionFixture(t, callers)
+	site := admissionBindingSite()
+	binding := func(reader graph.SemanticBindingTypeReader) string {
+		rows, err := reader.SemanticBindingTypes([]graph.SemanticBindingSite{site})
+		require.NoError(t, err)
+		return rows[site]
+	}
+	require.Equal(t, "First", binding(b.Store))
+	require.Equal(t, "go-types", b.Store.GetNode(builderRepoPrefix + "/caller0.go::Caller0").Meta["semantic_source"])
+	release := holdCommittedSlots(t, b)
+	shadow := buildAdmissionLayer(t, b, req, "denied-shadow")
+	t.Setenv("GORTEX_SHADOW_MAX_FILES", "0")
+	direct := buildAdmissionLayer(t, b, req, "denied-direct")
+	release()
+	checkIncompleteAdmission(t, b, shadow, direct, "global cap")
+	for i := range callers {
+		file := fmt.Sprintf("caller%d.go", i)
+		require.Contains(t, shadow.ClosureDependentPaths, file)
+		require.Contains(t, shadow.ContextPaths, builderRepoPrefix+"/"+file)
+	}
+	require.Less(t, shadow.NodeCount, shadow.PassNodeCount/2)
+	require.Less(t, shadow.EdgeCount, shadow.PassEdgeCount/2)
+	denied := builderComposed(t, b.Store, shadow.GenerationID).(graph.SemanticBindingTypeReader)
+	require.Empty(t, binding(denied), "a missing compiler result must not inherit First")
+
+	// A later build gets its own admission. The original published layer
+	// must not gain the new binding or claim a retroactive success.
+	t.Setenv("GORTEX_SHADOW_MAX_FILES", "10000")
+	next := buildAdmissionLayer(t, b, req, "recovered")
+	require.True(t, next.CommittedTypecheck.Ran, next.CommittedTypecheck.Reason)
+	assertProducerState(t, next, string(graphview.CapSemantic), store_sqlite.ProducerStateComplete, "")
+	require.Equal(t, "Second", binding(builderComposed(t, b.Store, next.GenerationID).(graph.SemanticBindingTypeReader)))
+	require.Empty(t, binding(denied))
+}
+
+func BenchmarkCommitLayerAdmission(b *testing.B) {
+	for _, mode := range []string{"admitted", "denied", "denied-then-admitted"} {
+		b.Run(mode, func(b *testing.B) {
+			builder, req := committedAdmissionFixture(b, 64)
+			var nodes, edges, wal int64
+			var i int
+			for b.Loop() {
+				i++
+				before := builder.Store.WriteMark()
+				build := func(label string, admitted bool) {
+					r := buildAdmissionLayer(b, builder, req, fmt.Sprintf("%s-%d", label, i))
+					require.Equal(b, admitted, r.CommittedTypecheck.Ran, r.CommittedTypecheck.Reason)
+					nodes += r.Work.Store.BulkNodeRows
+					edges += r.Work.Store.BulkEdgeRows
+				}
+				if mode != "admitted" {
+					release := holdCommittedSlots(b, builder)
+					build("denied", false)
+					release()
+				}
+				if mode != "denied" {
+					build("admitted", true)
+				}
+				delta := builder.Store.WriteMark().Since(before)
+				require.False(b, delta.WALReset)
+				wal += delta.WALBytes()
+			}
+			b.ReportMetric(float64(nodes)/float64(b.N), "bulk_nodes/op")
+			b.ReportMetric(float64(edges)/float64(b.N), "bulk_edges/op")
+			b.ReportMetric(float64(wal)/float64(b.N), "wal_bytes/op")
 		})
 	}
 }

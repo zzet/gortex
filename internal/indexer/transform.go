@@ -16,6 +16,7 @@ import (
 
 	"github.com/zzet/gortex/internal/config"
 	"github.com/zzet/gortex/internal/parser"
+	"github.com/zzet/gortex/internal/parser/languages"
 	"github.com/zzet/gortex/internal/platform"
 )
 
@@ -86,6 +87,16 @@ func newTransformPipeline(rules []config.TransformRule, reg *parser.Registry, lo
 		}
 		p.transforms = append(p.transforms, newCommandTransform(r))
 	}
+	return p
+}
+
+// withCppIgnoreMacros adds the index.cpp_ignore_macros pass to the
+// offset-preserving pre-parse slot. It returns p for chaining.
+func (p *transformPipeline) withCppIgnoreMacros(names []string) *transformPipeline {
+	if p == nil || len(names) == 0 {
+		return p
+	}
+	p.prePass = append(p.prePass, cppIgnoreMacrosTransform{names: append([]string(nil), names...)})
 	return p
 }
 
@@ -398,6 +409,29 @@ func (c *commandTransform) apply(_ string, src []byte) ([]byte, error) {
 // fine and are deliberately left alone.
 var csharpPreprocRe = regexp.MustCompile(`(?m)^[ \t]*#[ \t]*(?:if|elif|else|endif)\b[^\n]*`)
 
+// cppIgnoreMacrosTransform blanks the configured index.cpp_ignore_macros, and
+// the argument list after each use, in C and C++ sources. The C++ extractor
+// handles Unreal Engine macros itself; this pass covers project macros it
+// cannot know.
+type cppIgnoreMacrosTransform struct{ names []string }
+
+func (cppIgnoreMacrosTransform) name() string { return "cpp-ignore-macros" }
+
+func (cppIgnoreMacrosTransform) matches(path string) bool {
+	switch strings.ToLower(filepath.Ext(path)) {
+	case ".c", ".h", ".cc", ".cpp", ".cxx", ".c++", ".hh", ".hpp", ".hxx", ".h++", ".inl", ".ipp", ".tpp":
+		return true
+	}
+	return false
+}
+
+func (t cppIgnoreMacrosTransform) rewrite(_ string, src []byte) []byte {
+	if masked := languages.MaskCppMacros(src, t.names); masked != nil {
+		return masked
+	}
+	return src
+}
+
 // csharpPreprocBlankTransform blanks C# conditional-compilation directive
 // lines to spaces before parsing. The shipped tree-sitter C# grammar
 // mis-parses some preprocessor forms; blanking the directive lines — while
@@ -405,7 +439,11 @@ var csharpPreprocRe = regexp.MustCompile(`(?m)^[ \t]*#[ \t]*(?:if|elif|else|endi
 // default for a code graph that indexes every symbol regardless of build
 // flags — sidesteps it. Replacement is space-for-character with tabs and
 // newlines kept, so the file's length and every symbol's line/column stay
-// exact: an offset-preserving pre-parse transform.
+// exact: an offset-preserving pre-parse transform. The directive's `#`
+// becomes languages.CSharpBlankedDirectiveMark instead of a space: white
+// space to the grammar all the same, and the one trace left that the file
+// had conditional code, for the extractor steps that must not trust such a
+// file.
 type csharpPreprocBlankTransform struct{}
 
 func (csharpPreprocBlankTransform) name() string { return "csharp-preproc-blank" }
@@ -419,9 +457,9 @@ func (csharpPreprocBlankTransform) rewrite(_ string, src []byte) []byte {
 }
 
 // blankCSharpPreprocDirectives replaces every conditional-compilation
-// directive line's characters with spaces (tabs and newlines preserved),
-// keeping the byte length identical. Returns src unchanged when it holds no
-// `#` at all.
+// directive line's characters with spaces (tabs and newlines preserved, the
+// `#` marked with languages.CSharpBlankedDirectiveMark), keeping the byte
+// length identical. Returns src unchanged when it holds no `#` at all.
 func blankCSharpPreprocDirectives(src []byte) []byte {
 	if !bytes.ContainsRune(src, '#') {
 		return src
@@ -435,6 +473,7 @@ func blankCSharpPreprocDirectives(src []byte) []byte {
 				out[i] = ' '
 			}
 		}
+		out[bytes.IndexByte(m, '#')] = languages.CSharpBlankedDirectiveMark
 		return out
 	})
 }

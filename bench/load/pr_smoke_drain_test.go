@@ -24,6 +24,16 @@ func (c prReleasedCaller) call(ctx context.Context, _ string, _ any) (json.RawMe
 	}
 }
 
+type prCancelOnCallCaller struct{ onCall func() }
+
+func (c prCancelOnCallCaller) call(ctx context.Context, _ string, _ any) (json.RawMessage, error) {
+	if c.onCall != nil {
+		c.onCall()
+	}
+	<-ctx.Done()
+	return nil, ctx.Err()
+}
+
 func TestPRReadWindowDrainsAdmittedReplyWithoutNewOffers(t *testing.T) {
 	var attempts []Attempt
 	observation, err := runOfferedWindow(context.Background(), 30*time.Millisecond, time.Second, func(offers, drain context.Context) error {
@@ -52,12 +62,17 @@ func TestPRReadWindowRetainsProductExpiryParentCancellationAndDrainOverflow(t *t
 		t.Run(name, func(t *testing.T) {
 			parent, cancel := context.WithCancel(context.Background())
 			defer cancel()
-			offered, drainFor, product := 5*time.Millisecond, 200*time.Millisecond, 20*time.Millisecond
+			offered, drainFor, product := 5*time.Millisecond, time.Second, 20*time.Millisecond
 			want := "product_deadline"
+			var caller toolCaller = blockingCaller{}
 			if name == "parent-cancel" {
-				timer := time.AfterFunc(2*time.Millisecond, cancel)
-				defer timer.Stop()
+				// Trigger parent cancellation once callTool is in flight, with
+				// generous non-clipping deadlines so cancel strictly happens
+				// before product expiry without racing two wall-clock timers.
+				drainFor = time.Minute
+				product = 10 * time.Second
 				want = "phase_censored"
+				caller = prCancelOnCallCaller{onCall: cancel}
 			}
 			if name == "drain-overflow" {
 				drainFor = 5 * time.Millisecond
@@ -66,12 +81,15 @@ func TestPRReadWindowRetainsProductExpiryParentCancellationAndDrainOverflow(t *t
 			}
 			var attempts []Attempt
 			_, err := runOfferedWindow(parent, offered, drainFor, func(_ context.Context, drain context.Context) error {
-				_, rows, err := callTool(drain, blockingCaller{}, request{Tool: "search"}, nil, "workload", 0, 0, 0, product, waitContext)
+				_, rows, err := callTool(drain, caller, request{Tool: "search"}, nil, "workload", 0, 0, 0, product, waitContext)
 				attempts = rows
 				return err
 			})
 			if err == nil || len(attempts) != 1 || attempts[0].Outcome != want {
 				t.Fatalf("%s lost its failure/censor classification: %+v %v", name, attempts, err)
+			}
+			if name == "parent-cancel" && !errors.Is(err, context.Canceled) {
+				t.Fatalf("%s expected context.Canceled, got: %v", name, err)
 			}
 		})
 	}

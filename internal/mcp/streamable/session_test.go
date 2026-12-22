@@ -241,3 +241,51 @@ func TestSessionIdleTTLFromEnv(t *testing.T) {
 		}
 	})
 }
+
+// TestMemoryStore_OnEvictFiresForTTLExpiry: a session the store expires
+// on its own — by the sweep or lazily on Get — must be reported, so the
+// daemon can release the session's registry entry and notification sink.
+// An explicit Delete is not reported; its caller already knows.
+func TestMemoryStore_OnEvictFiresForTTLExpiry(t *testing.T) {
+	s := NewMemoryStore(time.Hour)
+	defer s.Close()
+	var mu sync.Mutex
+	var evicted []string
+	s.SetOnEvict(func(id string) {
+		mu.Lock()
+		evicted = append(evicted, id)
+		mu.Unlock()
+	})
+	swept, _ := s.Create(SessionState{})
+	deleted, _ := s.Create(SessionState{})
+	s.Delete(deleted)
+	if n := s.SweepNow(time.Now().Add(2 * time.Hour)); n != 1 {
+		t.Fatalf("SweepNow evicted %d, want 1", n)
+	}
+	mu.Lock()
+	got := append([]string(nil), evicted...)
+	mu.Unlock()
+	if len(got) != 1 || got[0] != swept {
+		t.Fatalf("onEvict saw %v, want [%s]", got, swept)
+	}
+
+	lazy := NewMemoryStore(20 * time.Millisecond)
+	defer lazy.Close()
+	lazyIDs := make(chan string, 2)
+	lazy.SetOnEvict(func(id string) { lazyIDs <- id })
+	id, _ := lazy.Create(SessionState{})
+	time.Sleep(40 * time.Millisecond)
+	if _, ok := lazy.Get(id); ok {
+		t.Fatal("Get returned an expired session")
+	}
+	select {
+	case got := <-lazyIDs:
+		if got != id {
+			t.Fatalf("onEvict saw %q, want %q", got, id)
+		}
+	case <-time.After(time.Second):
+		// With a short TTL the background sweep may expire the session
+		// before Get does; either path must report it.
+		t.Fatal("the expired session was never reported")
+	}
+}

@@ -1,3 +1,5 @@
+//go:build !gortex_indexer_sharded || gortex_indexer_shard2
+
 package indexer
 
 import (
@@ -13,19 +15,6 @@ import (
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
 	"go.uber.org/zap"
 )
-
-// Serialize the full record, including metadata and ownership, and count
-// multiplicity. An ID-keyed map would hide the exact regression under test.
-func bridgeRoundtripRecordMultiset(t *testing.T, records []contracts.Contract) map[string]int {
-	t.Helper()
-	set := make(map[string]int, len(records))
-	for _, c := range records {
-		encoded, err := json.Marshal(c)
-		require.NoError(t, err)
-		set[string(encoded)]++
-	}
-	return set
-}
 
 func bridgeRoundtripMatches(t *testing.T, reg *contracts.Registry) map[string]int {
 	t.Helper()

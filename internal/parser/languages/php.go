@@ -2,7 +2,9 @@ package languages
 
 import (
 	"fmt"
+	"maps"
 	"regexp"
+	"slices"
 	"strings"
 
 	"github.com/zzet/gortex/internal/graph"
@@ -1173,7 +1175,7 @@ func (e *PHPExtractor) emitLaravelMiddleware(methodNodes map[string]*sitter.Node
 	// filter by leading underscore (magic methods start with __)
 	// and the constructor.
 	var actions []string
-	for name := range methodNodes {
+	for _, name := range slices.Sorted(maps.Keys(methodNodes)) {
 		if name == "__construct" || len(name) == 0 {
 			continue
 		}
@@ -1506,7 +1508,8 @@ func (e *PHPExtractor) emitSymfonyAttributeDispatch(classNode *sitter.Node, meth
 	}
 	// Method-level attributes. Each method_declaration has its own
 	// attribute_list immediately before its modifiers.
-	for name, methodNode := range methodNodes {
+	for _, name := range slices.Sorted(maps.Keys(methodNodes)) {
+		methodNode := methodNodes[name]
 		attrs := collectPhpAttributes(methodNode, src)
 		if len(attrs) == 0 {
 			continue
@@ -1535,8 +1538,10 @@ func emitPHPAnnotationEdgesFromAttrs(attrs []phpAttribute, fromID, filePath stri
 		}
 		var args string
 		if len(a.args) > 0 {
+			// Sorted keys: the positional "" first, then the named ones.
 			parts := make([]string, 0, len(a.args))
-			for k, v := range a.args {
+			for _, k := range slices.Sorted(maps.Keys(a.args)) {
+				v := a.args[k]
 				if k == "" {
 					parts = append(parts, v)
 				} else {

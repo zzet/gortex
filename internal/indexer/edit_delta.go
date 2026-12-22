@@ -153,28 +153,34 @@ func (b *SparseGenerationBuilder) buildWorkingTreeLayer(ctx context.Context, req
 	if req.importBatch {
 		req.contentProof.disable()
 	}
-	mayUseAliases, err := deltaMayUseAliases(ctx, &req)
-	if err != nil {
-		return 0, BuildReport{}, err
+	// A partial import may have pinned resolution using the entire dirty
+	// sample. Its one-file batch can omit the JS/TS paths that needed it.
+	mayUseAliases := req.deltaResolution != nil
+	var err error
+	if !mayUseAliases {
+		mayUseAliases, err = deltaMayUseAliases(ctx, &req)
+		if err != nil {
+			return 0, BuildReport{}, err
+		}
 	}
 	for _, change := range req.Changes {
 		manifest := dependencyManifestPath(change.Path)
 		if !manifest && mayUseAliases {
-			if req.deltaAliases == nil {
+			if req.deltaResolution == nil {
 				paths := make([]string, len(req.Changes))
 				for i, c := range req.Changes {
 					paths[i] = c.Path
 				}
-				req.deltaAliases = workingAliases(req.RootPath, req.contentProof, paths)
+				req.deltaResolution, err = checkoutResolutionInputs(req.RootPath, req.contentProof, paths)
+				if err != nil {
+					return 0, BuildReport{}, err
+				}
 			}
 			// An inherited config can have any name or extension.
-			_, manifest = req.deltaAliases.inputs[filepath.Join(req.RootPath, filepath.FromSlash(change.Path))]
+			_, manifest = req.deltaResolution.reads[filepath.ToSlash(change.Path)]
 		}
 		if manifest {
 			req.contentProof.disable()
-			if req.followup && b.Config.Coverage.IsEnabled("clones") {
-				return 0, BuildReport{}, fmt.Errorf("indexer: clone follow-up cannot use the sparse manifest path: %s", change.Path)
-			}
 			var err error
 			ctx, err = resumeImportBuildLane(ctx, true)
 			if err != nil {
@@ -219,9 +225,6 @@ func (b *SparseGenerationBuilder) buildWorkingTreeLayer(ctx context.Context, req
 	var refused *editDeltaRefusedError
 	if err != nil && errors.As(err, &refused) {
 		req.contentProof.disable()
-		if req.followup && b.Config.Coverage.IsEnabled("clones") {
-			return generationID, report, err
-		}
 		if reenter != nil {
 			var admissionErr error
 			ctx, admissionErr = reenter(ctx, true)
@@ -485,6 +488,11 @@ func (b *SparseGenerationBuilder) buildEditDelta(ctx context.Context, req BuildR
 	}
 	report.GenerationID = generationID
 	flight, leader, ready, err := b.Store.JoinPayloadBuildFlight(ctx, generationID, adopted)
+	if errors.Is(err, store_sqlite.ErrInterruptedWithdrawal) {
+		// A previous sparse fallback owned this identity. Re-enter the
+		// ordinary fallback instead of writing a delta over its remnants.
+		return generationID, report, &editDeltaRefusedError{reason: err.Error()}
+	}
 	if err != nil {
 		report.Coalesced = adopted
 		report.Duration = time.Since(started)
@@ -519,7 +527,11 @@ func (b *SparseGenerationBuilder) buildEditDelta(ctx context.Context, req BuildR
 			if !published {
 				cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), generationAbandonTimeout)
 				defer cancel()
-				b.abandon(cleanupCtx, generationID)
+				cause := physicalErr
+				if cause == nil {
+					cause = fmt.Errorf("indexer: payload generation %d exited before publication", generationID)
+				}
+				b.abandon(cleanupCtx, generationID, generationFailureReason(ctx, cause, "working-tree build abandoned before publication"))
 			}
 		}()
 		var cloneProjection *cloneFollowupProjection
@@ -563,38 +575,9 @@ func (b *SparseGenerationBuilder) buildEditDelta(ctx context.Context, req BuildR
 			delta.EnrichmentNodeClaims = claimed
 		}
 		if cloneProjection != nil {
-			projectStarted := time.Now()
-			detached, err := cloneProjection.apply(ctx, handle, req.Base)
-			if err != nil {
-				return fmt.Errorf("indexer: project clone follow-up: %w", err)
+			if err := b.applyCloneFollowup(ctx, req, handle, cloneProjection, &report); err != nil {
+				return err
 			}
-			// Enrichment and detached identity overrides can add rows after the
-			// delta's payload count was stamped. Reconcile only this successful
-			// follow-up's per-repo count; pass/payload counters remain unchanged.
-			counts, err := handle.ScanRepoMemoryEstimates(ctx)
-			if err != nil {
-				return fmt.Errorf("indexer: count clone follow-up repo rows: %w", err)
-			}
-			report.NodeCount = counts[req.RepoPrefix].NodeCount
-			state, found, err := handle.GetRepoIndexState(req.RepoPrefix)
-			if err != nil {
-				return fmt.Errorf("indexer: read clone follow-up index state: %w", err)
-			}
-			if found {
-				state.NodeCount = report.NodeCount
-				if err := handle.SetRepoIndexState(state); err != nil {
-					return fmt.Errorf("indexer: count clone follow-up repo rows: %w", err)
-				}
-			}
-			if b.Logger != nil {
-				b.Logger.Info("indexer: clone follow-up projection",
-					zap.Int("signature_rows", len(cloneProjection.rows)),
-					zap.Int("detached_nodes", detached),
-					zap.Int("repo_nodes", report.NodeCount),
-					zap.Float64("ms", float64(time.Since(projectStarted).Microseconds())/1000))
-			}
-			report.Work.mark("clone_followup_projection")
-			report.cloneFollowupComplete = true
 			cloneProjection = nil
 		}
 		if b.Logger != nil {
@@ -859,22 +842,25 @@ func (b *SparseGenerationBuilder) runEditDelta(
 	var pathNodeHits, pathNodeMisses int
 	if key, ok := editDeltaBaseCacheKey(keyBase, b.Store); ok {
 		out.StackCacheKey = key
-		baseCache = editDeltaBaseCache(key)
-		baseFileHits, baseFileMisses, baseImportHits, baseImportMisses = baseCache.Stats()
-		pathNodeHits, pathNodeMisses = baseCache.StackFileNodeStats()
+		baseCache = dw.BaseProjectionCache()
+		if baseCache != nil {
+			baseFileHits, baseFileMisses, baseImportHits, baseImportMisses = baseCache.Stats()
+			pathNodeHits, pathNodeMisses = baseCache.StackFileNodeStats()
+		}
 	}
 	chainTouched := dw.ChainTouchedPaths()
 	idx := New(dw, b.Registry, b.Config, b.Logger)
-	idx.deltaAliases = req.deltaAliases
-	if base, ok := req.Base.(aliasStateStore); ok && idx.deltaAliases != nil {
+	idx.deltaResolution = req.deltaResolution
+	if base, ok := req.Base.(aliasStateStore); ok && idx.deltaResolution != nil {
 		prior, err := base.TSAliasDigest(req.RepoPrefix)
 		if err != nil {
 			idx.Close()
 			return nil, err
 		}
-		idx.aliasStateMu.Lock()
-		idx.appliedAliases = prior
-		idx.aliasStateMu.Unlock()
+		if prior != "" && prior != idx.deltaResolution.digest {
+			idx.Close()
+			return nil, &editDeltaRefusedError{reason: "resolution inputs changed"}
+		}
 	}
 	idx.contractGenerationID = handle.ViewGeneration()
 	idx.contractProjectionContext = ctx
@@ -939,8 +925,9 @@ func (b *SparseGenerationBuilder) runEditDelta(
 	// The registry is kept for the whole stack below the delta, the chain
 	// included: it is not composed per read (edit_delta_contract_cache.go).
 	if key, ok := editDeltaRegistryKey(keyBase, b.Store, req.RepoPrefix, req.WorkspaceID, req.ProjectID); ok && idx.contractCoreInputs == nil {
+		keepBaseKey, _ := editDeltaBaseCacheKey(keyBase, b.Store)
 		idx.contractRegistrySeed = func() {
-			out.ContractRegistryCached = seedEditDeltaContractRegistry(idx, key)
+			out.ContractRegistryCached = seedEditDeltaContractRegistryFor(idx, key, keepBaseKey, true)
 		}
 	}
 	if req.headProvenance != nil && idx.contractCoreInputs == nil {
@@ -1005,13 +992,14 @@ func (b *SparseGenerationBuilder) runEditDelta(
 	// content hash among them), which an inert save leaves unwritten.
 	// The resolver catch-up is the engine's largest phase with no log of its
 	// own; the delta times it and counts the pages it brings in.
-	idx.incrementalResolveFilesHook = func(frontier []string) {
+	idx.incrementalResolveFilesHook = func(frontier []string) []string {
 		started, io := time.Now(), editDeltaProcessIO()
-		idx.resolver.ResolveFilesAndIncoming(frontier)
+		stats := idx.resolver.ResolveFilesAndIncoming(frontier)
 		used := editDeltaProcessIO().since(io)
 		out.ResolveFrontier += len(frontier)
 		out.ResolveDuration += time.Since(started)
 		out.ResolveFaults += used.majorFaults
+		return stats.DroppedFiles
 	}
 	// Each engine pass is split into the stages the engine announces
 	// (observeIncrementalCatchup): the reconcile before the resolver, then
@@ -1153,13 +1141,16 @@ func (b *SparseGenerationBuilder) runEditDelta(
 		out.InertRestated = len(inert) - len(skipped)
 	}
 	idx.inertReparsed = nil
+	// With the inert files' rows back, the stdlib stubs the pass's edits left
+	// unreferenced are known (retireUnreferencedStdlibStubs waits for this).
+	idx.retireUnreferencedStdlibStubs()
 
 	fixed := make(map[string]struct{}, len(out.Paths))
 	for _, rel := range out.Paths {
 		fixed[builderGraphPath(req.RepoPrefix, rel)] = struct{}{}
 	}
-	if req.followup && b.Config.Coverage.IsEnabled("clones") {
-		projection, err := prepareCloneFollowup(ctx, req.Base, dw, handle, req.RepoPrefix, idx.cloneThreshold())
+	if b.needsCloneFollowup(req, report) {
+		projection, err := prepareCloneFollowup(ctx, req.Base, dw, handle, nil, req.RepoPrefix, idx.cloneThreshold())
 		if err != nil {
 			return nil, fmt.Errorf("indexer: recompute composed clone corpus: %w", err)
 		}
@@ -1184,29 +1175,26 @@ func (b *SparseGenerationBuilder) runEditDelta(
 		out.DeclarationDiff = measureDeclarationDiff(dw, fixedPaths)
 		lap("declaration_diff")
 	}
-	extracted := make(map[string]struct{}, len(fixed)+len(out.SharedRowEmitters))
-	for p := range fixed {
-		extracted[p] = struct{}{}
-	}
-	for _, rel := range append(append([]string(nil), out.SharedRowEmitters...), out.Dependents...) {
-		extracted[builderGraphPath(req.RepoPrefix, rel)] = struct{}{}
-	}
-	if err := editDeltaResolverRowFTS(idx, handle, payload.Nodes, extracted); err != nil {
-		return nil, fmt.Errorf("indexer: write resolver-minted symbol documents: %w", err)
+	if err := editDeltaResolverRowFTS(idx, handle, payload.Nodes, dw.WrittenSymbolFTS()); err != nil {
+		return nil, fmt.Errorf("indexer: write missing symbol documents: %w", err)
 	}
 	lap("write_fts")
 	// The generation's own freshness provenance: the sample's HEAD and dirty
 	// bit (req.headProvenance), as every generation a pass builds records
 	// it. The Merkle baseline is the view below's; the counts are what the
 	// generation carries.
+	// The delta re-extracted only its own files, so the generation keeps the
+	// view's stale extractor versions for the next whole-root pass (#2526).
 	workspaceFP := ""
+	var prev graph.RepoIndexState
+	found := false
 	if r, ok := req.Base.(graph.RepoIndexStateReader); ok {
-		if prev, found, _ := r.GetRepoIndexState(req.RepoPrefix); found {
+		if prev, found, _ = r.GetRepoIndexState(req.RepoPrefix); found {
 			workspaceFP = prev.WorkspaceFP
 		}
 	}
 	if absRoot, err := filepath.Abs(req.RootPath); err == nil {
-		idx.persistRepoIndexState(handle, absRoot, workspaceFP, len(payload.Nodes), len(payload.Edges))
+		idx.persistRepoIndexStateOver(prev, found, handle, absRoot, workspaceFP, len(payload.Nodes), len(payload.Edges))
 	}
 	lap("write_state")
 	// The store materializes a builtin sentinel lazily, per generation, for
@@ -1362,7 +1350,7 @@ func (b *SparseGenerationBuilder) runEditDelta(
 			zap.Int64("resolve_major_faults", out.ResolveFaults),
 			zap.Float64("contract_registry_ms", float64(idx.contractRegistryLoad.Microseconds())/1000),
 			zap.Bool("contract_registry_cached", out.ContractRegistryCached),
-			zap.Bool("base_projection_cache", baseCache != nil),
+			zap.Bool("base_projection_cache", baseCache != nil && baseCache.MaxBytes() > 0),
 			zap.Any("phase_major_faults", out.PhaseFaults),
 			zap.Any("phase_cpu_ms", editDeltaPhaseMillis(out.PhaseCPU)),
 			zap.Any("phase_reader_wait_ms", editDeltaPhaseMillis(out.PhaseReaderWait)),
@@ -1430,26 +1418,27 @@ func (b *SparseGenerationBuilder) runEditDelta(
 			return out, err
 		}
 	}
-	out.carryRegistry = editDeltaRegistryCarry(idx, req.Base, b.Store, req.RepoPrefix, req.WorkspaceID, req.ProjectID)
+	out.carryRegistry = editDeltaRegistryCarry(idx, keyBase, b.Store, req.RepoPrefix, req.WorkspaceID, req.ProjectID)
 	out.contractInputWitness = idx.contractInputWitness
 	return out, nil
 }
 
-// editDeltaResolverRowFTS writes the symbol search document of every row the
-// delta carries that no file it re-derived extracted — the dependency, module
-// and external-call rows the resolver mints. The per-save engine writes
-// documents only for the rows it extracts from a file, while a whole index
-// writes one for every node it searches, minted rows included; without this a
-// row the delta introduces (the dependency stub a deleted package's importers
-// now bind to, say) is served with no document. extracted holds the graph
-// paths the engine re-derived from source.
-func editDeltaResolverRowFTS(idx *Indexer, handle *store_sqlite.Store, nodes []*graph.Node, extracted map[string]struct{}) error {
+// editDeltaResolverRowFTS writes the symbol search document of every searchable
+// node the delta carries whose document was not already written to the sidecar
+// during the per-save pass — resolver-minted dependency/module/external rows as
+// well as non-AST rows attached to an edited file (such as generated contract
+// routes). The per-save engine writes documents only for the rows it extracts
+// from a file, while a whole index writes one for every searchable node;
+// without this a row carried by the delta (and masked in lower layers) is
+// served with no search document. written holds the node IDs already written
+// through the delta's FTS sidecar.
+func editDeltaResolverRowFTS(idx *Indexer, handle *store_sqlite.Store, nodes []*graph.Node, written map[string]struct{}) error {
 	var items []graph.SymbolFTSItem
 	for _, node := range nodes {
 		if node == nil || !idx.shouldIndexForSearch(node) {
 			continue
 		}
-		if _, fromSource := extracted[node.FilePath]; fromSource {
+		if _, ok := written[node.ID]; ok {
 			continue
 		}
 		items = append(items, graph.SymbolFTSItem{NodeID: node.ID, Tokens: ftsTokensFor(node, idx.projectName)})

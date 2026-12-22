@@ -44,7 +44,7 @@ Checkout removal and primary changes are destructive administration. Preview pri
 | `kimi`          | `.kimi-code/mcp.json` (project) or `~/.kimi-code/mcp.json` + `~/.kimi-code/config.toml` (`UserPromptSubmit` / `PreToolUse` / `Stop` / `SubagentStart` hooks) | both       | https://www.kimi.com/code/docs/en/kimi-code-cli/customization/hooks.html |
 | `kiro`          | `.kiro/settings/mcp.json` + steering/hooks or user-level                                        | both       | https://kiro.dev/docs/mcp/configuration                             |
 | `muse`          | `.mcp.json` (project) or `~/.config/muse/settings.json`, repo `AGENTS.md` block, repo/global `gortex-*` skills | both       | https://meta-models.github.io/muse-code-sdk/next/guides/extend/mcp-servers/ |
-| `oh-my-pi`      | `.omp/mcp.json`                                                                                 | project    | https://github.com/can1357/oh-my-pi/blob/main/docs/mcp-config.md   |
+| `oh-my-pi`      | `.omp/mcp.json` + `.omp/gortex.json` sidecar, or `~/.omp/agent/mcp.json` + `~/.omp/agent/gortex.json` sidecar + `~/.omp/agent/skills/<id>/SKILL.md` (paired with external `ohmypi-gortex` plugin); `AGENTS.md` communities block only when `--skills` | both       | https://github.com/gortexhq/ohmypi#readme |
 | `opencode`      | `opencode.json` (or existing `opencode.jsonc`) and `~/.config/opencode/opencode.json` MCP stanzas, `AGENTS.md` communities block, repo `.opencode/skills/gortex-*`, `~/.config/opencode/skills/gortex-*`, `~/.config/opencode/commands/gortex-*.md`, `~/.config/opencode/plugin/gortex.js` | both       | https://opencode.ai/docs/mcp                                        |
 | `openclaw`      | `~/.openclaw/openclaw.json` (`mcp.servers.gortex`)                                              | user       | https://docs.openclaw.ai/cli/mcp                                    |
 | `pi`            | `.pi/settings.json` (`packages`) + `.pi/gortex.json` sidecar, or `~/.pi/agent/settings.json` + `~/.pi/agent/extensions/gortex.json`; `AGENTS.md` communities block only when `--skills` | both | https://github.com/gortexhq/pi#readme |
@@ -64,7 +64,7 @@ third, unrelated thing — see [`llm.md`](llm.md).
 
 ## Skill and hook surfaces per host
 
-Four hosts receive the same 21 skill bodies, each re-wrapped in that
+Five hosts receive the same 21 skill bodies, each re-wrapped in that
 host's own frontmatter from one authoring source. The curated pack is
 always user-level, so `gortex init` never adds Gortex markdown to a
 repo that teammates have to review; only per-community skills, which
@@ -76,6 +76,7 @@ describe that specific codebase, are written into the repo.
 | Codex CLI | `~/.agents/skills/` | **no** — see below | `~/.codex/agents/*.toml` | native, 4 events |
 | OpenCode | `~/.config/opencode/skills/` | `~/.config/opencode/commands/` | not written | **no hook system** — JS plugin bridge |
 | GitHub Copilot CLI | `~/.copilot/skills/` | **no** — see below | `~/.copilot/agents/` | native, 4 of 14 events |
+| Oh My Pi | `~/.omp/agent/skills/` | **no** (native skills) | bundled in `ohmypi-gortex` | external `ohmypi-gortex` plugin bridge |
 
 The gaps are the hosts', not ours:
 
@@ -96,9 +97,9 @@ The gaps are the hosts', not ours:
 - **OpenCode sub-agents are not written.** Their `tools` map is keyed by
   tool name and the spelling for an MCP-served tool is unverified; a
   wrong key silently grants nothing.
-- **No sub-agent gets a tool allowlist except Claude Code's.** Codex has
-  no per-agent allowlist at all, and Copilot's `tools` key expects names
-  that Claude's `mcp__gortex__*` spelling does not resolve to. An
+- **No sub-agent gets a tool allowlist except Claude Code's.**
+  Codex has no per-agent allowlist at all, and Copilot's `tools` key expects
+  names that Claude's `mcp__gortex__*` spelling does not resolve to. An
   unrecognised entry grants nothing rather than falling back to the full
   toolbox, so both inherit the session's tools instead.
 
@@ -223,7 +224,10 @@ gortex init --hooks-only             # refresh supported agent hooks only
 
 # Observe-only
 gortex doctor                        # config + hook activity + adoption
-gortex doctor --json                 # machine-readable report (always complete)
+gortex doctor --json                 # machine-readable report (always complete);
+                                     # environment.proxy_last_event and
+                                     # proxy_last_abnormal_event come from the
+                                     # `gortex mcp` event log
 gortex doctor --redact               # safe to paste into an issue
 gortex doctor --all                  # include adapters that are not installed
 ```
@@ -298,6 +302,19 @@ The primary integration, split across the two commands.
 - `.claude/skills/generated/<DirName>/SKILL.md` — one per detected
   community, regenerated each run so the content tracks the graph
 
+**Stop hook in two scopes.** `gortex init` always writes its hooks, Stop
+included, to `.claude/settings.local.json`. Claude Code merges user and
+project settings and runs every declaration, so a Gortex Stop hook already in
+`~/.claude/settings.json` or the project's `.claude/settings.json` means Stop
+runs twice. `gortex init` and `gortex install` warn about this, naming both
+files; they neither skip Stop nor delete any entry. To run Stop once, remove
+the Gortex Stop entry from one of the two files (re-running either command
+writes it back into its own file). `gortex doctor` reads the user and project
+settings of the agent and reports a Gortex Stop declared in both scopes. The
+other events are written identically by both commands by design and are not
+flagged. A Stop whose command is not a `gortex hook`, or whose binary no
+longer exists, does not count as declared.
+
 Hooks installed today: **PreToolUse**, **PostToolUse**, **Stop**,
 **SessionStart**, **UserPromptSubmit**, **SubagentStart**,
 **SubagentStop**.
@@ -315,6 +332,20 @@ PreCompact hook, and re-running `gortex init` / `gortex install` removes
 the one older releases wrote (PreCompact hooks of your own are kept). The
 `gortex hook` handler still accepts the event from an install that has not
 been refreshed; it records telemetry and deliberately emits nothing.
+
+Stop carries the post-turn diagnostics briefing (test targets, guards, dead
+code, coverage and contract findings for the session's uncommitted edits).
+It is informational: it asks for no reply, and a session gets it only when
+its change set or the findings changed since the last report it was given.
+Repo-wide contract findings are shown once until they change. Two Stop
+entries for one session (user and project settings) emit one report. To turn
+the briefing off, set `GORTEX_HOOK_STOP_DIAGNOSTICS=off` (in the `env` block
+of the agent's settings file, or the shell the agent runs in). The Stop hook
+keeps resetting per-turn state and every other hook keeps working. With the
+briefing off, `gortex doctor` reports a silent Stop hook as expected. For
+Claude Code, a string in the `env` block of the user-level `settings.json`,
+including an empty string, takes precedence over the shell `gortex doctor`
+runs in. Otherwise doctor uses the value from that shell.
 
 > **Daemon outage = per-call enforcement stands down.** Every per-call
 > surface (PreToolUse denies and graph advisories, PostToolUse follow-ups,
@@ -428,6 +459,14 @@ in `/hooks` after consolidating. `gortex doctor` shows where hooks are declared
 and warns about Gortex events declared in both files. It also reports when
 `[features] hooks = false` disables all hook execution.
 
+`gortex doctor` also checks the `[mcp_servers.gortex]` entry itself, as
+`mcp_stanza` in the agent's `install` object of `--json`: `current` (installing
+from this binary would change nothing), `stale` (an upgrade changed what the
+installer writes), `stale_command_missing` (the command it runs no longer
+exists, so Codex cannot start the server; a blocker), `missing`, or `foreign`
+(an entry Gortex did not write, which is left alone). For `stale` and
+`stale_command_missing` the remedy is `gortex install --agents=codex`.
+
 When hooks are enabled
 (the default), Codex receives user-level hooks. The default posture remains
 advisory. A team can opt into `deny`, `rewrite`, or `suppress` by setting
@@ -527,7 +566,7 @@ machine-wide user hook stays inert elsewhere):
 | ------- | -------- |
 | `UserPromptSubmit` | Injects graph symbols relevant to the prompt before the model runs. |
 | `PreToolUse` | Redirects native `Read`/`Grep`/`Glob`/`Bash` to graph tools — a hard `deny` for an indexed whole-file read, soft plain-stdout guidance otherwise — plus compact `read` shaping for broad file/editing-context operations. Shell rewrites of indexed source (`sed -i`, `>` redirects, `tee`) are redirected to `edit` / `refactor` on the same terms as `Edit` and `Write`. |
-| `Stop` | Runs post-turn diagnostics (changed symbols → test targets, guards, dead code, coverage, contracts) and feeds them back so the agent self-corrects before handoff. |
+| `Stop` | Runs post-turn diagnostics (changed symbols → test targets, guards, dead code, coverage, contracts) and prints them as informational context, only when they changed since the last report. `GORTEX_HOOK_STOP_DIAGNOSTICS=off` turns the briefing off. |
 | `SubagentStart` | Briefs a spawned subagent with `smart_context` results and the tool-swap table so it doesn't default to raw `Read`/`Grep`. |
 
 The diagnostics and briefing hooks reach the daemon over its unix
@@ -577,6 +616,32 @@ both clients accept is a separate cross-adapter call. Lifecycle hooks and a user
 rule block are not installed yet — Muse's hook surface is managed
 outside the config file here — so the first version is MCP +
 routing + skills.
+
+### oh-my-pi
+
+Oh My Pi (`omp`, a Bun/TypeScript Pi fork) reads native MCP configuration
+from `.omp/mcp.json` (project) and `~/.omp/agent/mcp.json` (global) using
+standard `mcpServers`. Agent directory resolution matches OMP 19+:
+a named non-default `$OMP_PROFILE` / `$PI_PROFILE` resolves to
+`~/<configDir>/profiles/<profile>/agent` (taking precedence over
+`$PI_CODING_AGENT_DIR`); in the default profile `$PI_CODING_AGENT_DIR`
+overrides the full agent directory, falling back to `~/<configDir>/agent`
+where `<configDir>` defaults to `.omp` (`$PI_CONFIG_DIR`).
+
+`gortex init` writes `.omp/mcp.json`, writes `.omp/gortex.json` only when
+non-default hook flags are set (never `bin`), and merges the communities
+routing block into `AGENTS.md` when `--skills` is enabled. `gortex install`
+writes `~/.omp/agent/mcp.json` (`0600`), the non-default sidecar
+`~/.omp/agent/gortex.json`, and Gortex's curated skill pack under
+`~/.omp/agent/skills/<id>/SKILL.md` (synced via `skillpack` on
+`gortex install`, `gortex instructions switch`, and `gortex upgrade`).
+Lifecycle hooks and read-only graph subagents live in the external
+`ohmypi-gortex` plugin, which requires Gortex 0.64.13 or later. Gortex
+0.64.12 supports OMP’s native MCP connection only.
+
+```bash
+omp plugin install github:gortexhq/ohmypi
+```
 
 ### opencode
 

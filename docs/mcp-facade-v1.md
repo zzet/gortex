@@ -205,7 +205,7 @@ Every field above is published by `read.file`. Containers are closed per operati
 
 The dispatcher flattens the advertised `arguments`, `options`, `source`, `context`, `guard`, and `output` objects into the selected legacy handler's arguments. Common top-level fields win where the adapter defines a friendly alias. Operation-specific fields that are not worth mounting in every model turn remain discoverable through `capabilities`.
 
-`operation` is a normalized string rather than an ever-growing schema enum. It MAY be omitted when a selector uniquely determines the common read/edit default. The public description lists common operations, while `capabilities(domain=<tool>, operation=<operation>, detail="schema")` returns both the exact operation-specific public input schema and a `request_shape`. The `request_shape` object is the caller-level argument object: pass its fields directly to the named facade tool, without nesting it under an `arguments` or `params` key. The dispatcher MUST reject unknown values and return the valid operation names. Capability lists use the public keys `domains` and `domain`; compatibility terminology is not exposed to callers.
+`operation` is a normalized string rather than an ever-growing schema enum. It MAY be omitted when a selector uniquely determines the common read/edit default. The public description lists common operations, while `capabilities(domain=<tool>, operation=<operation>, detail="schema")` returns both the exact operation-specific public input schema and a `request_shape`. The `request_shape` object is the caller-level argument object: pass its fields directly to the named facade tool, without nesting it under an `arguments` or `params` key. The dispatcher MUST reject unknown values and return the valid operation names. A top-level `op` is refused on every facade with `invalid_argument`, with `data.field = "op"` and `data.suggested_field` naming the field the facade reads (`operation`, or `kind` for `analyze`); there is no alias. `op` inside an `edit` batch item (`changes[].op`) is that item's own field and is unaffected. Capability lists use the public keys `domains` and `domain`; compatibility terminology is not exposed to callers.
 
 ### 8.2 Target references
 
@@ -234,7 +234,7 @@ The rule applies at the top level and in every container, in any letter case, an
 
 Refusal is decided per operation by whether the field reaches a reader, not by the name alone — an operation that genuinely consumes `workspace` or `root` still receives it. Most operations consume no repository selector at all and run against the active project; their refusal carries `data.reason = "no_repository_selector"` and names `workspace_admin.set_active_project` as the way to change scope. An operation that does publish one names it in `data.suggested_field` — `options.repo` for the common domains, `arguments.repo` for cold domains. `capabilities(...detail="schema")` is authoritative for which selector, if any, an operation accepts.
 
-Fields outside this class that an operation does not consume are still forwarded and ignored. Closing that wider gap requires enumerating every server-side reader — the handler, the response layer, and facade middleware each read from the normalized arguments — and an incomplete enumeration would refuse working calls, so the guarantee here is deliberately limited to fields that name a target.
+Fields outside this class that an operation does not consume are still forwarded and ignored, except a top-level `op`, which is refused (see 8.1). Closing that wider gap requires enumerating every server-side reader — the handler, the response layer, and facade middleware each read from the normalized arguments — and an incomplete enumeration would refuse working calls, so the guarantee here is deliberately limited to fields that name a target.
 
 ### 8.4 Response compatibility and metadata
 
@@ -278,6 +278,22 @@ Read one symbol's source:
 ```
 
 The result is the existing `get_symbol_source` payload, including location, signature, and the metadata that handler already returns. The narrower legacy `get_symbol` metadata-only view is intentionally not a public operation.
+
+List the symbols defined in a file. Each row carries the symbol `id`, name, kind,
+line range, and signature. A file selector is metadata-only by default; pass
+`options.include_source:true` to add source to each row (`read.file` already
+returns the body):
+
+```json
+{
+  "operation": "symbols",
+  "target": {"file": "internal/mcp/server.go"}
+}
+```
+
+`read.symbols` accepts `target.symbols` (explicit symbol IDs), `target.symbol`
+(one symbol's source), and `target.file` (the file's indexed definitions). A
+file with no indexed definitions returns `file_not_indexed`.
 
 Preview a guarded textual file edit:
 
@@ -323,8 +339,18 @@ path state is `{exists, kind, git, ignored}` plus `sha256` on a regular-file
 source. A lifecycle precondition or the aliasing rule reports `status:
 "conflict: …"` and an argument failure reports `status: "failed: …"`, with the
 top-level `conflicts` counting both; content edits are not checked against disk
-until the locked commit. `transaction_id` makes the applying call idempotent
-under a lost response; under `dry_run` it is inert.
+until the locked commit. The optional `options.transaction_id` is inert under
+`dry_run`. Applying calls return a server-generated ID when it is omitted,
+including in the `batch_transaction={...}` block of a deadline response. Supply
+your own ID before sending the edit if you need to recover when no reply arrives.
+
+Query it with `change(operation:"receipt", options:{transaction_id: …})` in
+the same view, or with a status-only batch call. Both lookups are read-only.
+If the journal was interrupted or `graph_status` is `untracked`, replay
+identical changes under the same ID to recover it without reapplying the edits.
+`pending` means publication still has an owner; `failed` records the original
+terminal failure. To repair the graph after a failure, use
+`workspace_admin(operation:"reindex")` rather than resubmitting the edit.
 
 Preview a semantic refactor:
 
@@ -342,9 +368,21 @@ Detect a working-tree change independently of how it was applied:
 ```json
 {
   "operation": "detect",
-  "source": {"base": "HEAD"}
+  "target": {"file": "internal/mcp/server.go"},
+  "source": {"scope": "all"}
 }
 ```
+
+Omit `target` to inspect the whole diff. With `target.file`, only the named
+file seeds symbol and impact analysis. Use a repository-relative path, a
+repository-prefixed path or an absolute path inside the selected checkout.
+Either name of a Git rename selects the pair. `target_file` echoes the
+repository-relative selection, even when no change was observed for that
+file. Empty file lists do not imply a clean checkout.
+
+`unstaged` (default) and `all` include non-ignored untracked files. `staged`
+and `compare` only include tracked changes; use `options.base_ref` for the
+comparison base (default `main`) and `options.repo` to select a repository.
 
 Ask for the impact of one known symbol with the same selector shape used by
 `read` and `relations`:
@@ -359,6 +397,12 @@ Ask for the impact of one known symbol with the same selector shape used by
 `target.symbols` is the batch form. `change` translates both forms to the
 captured impact handler's identifier list; callers do not need to know its
 legacy `options.ids` spelling.
+
+`impact`, `guards`, and `tests` also accept `target.file` in place of symbol
+IDs. These operations use the file's indexed definitions, not only the
+changed lines. A file without indexed symbols returns `file_not_indexed`;
+it never falls back to the whole diff. For only the changed definitions,
+pass the symbol IDs returned by `detect`.
 
 The `change` facade applies equally to mutations made through `edit`, `refactor`, `apply_patch`, an IDE, or another tool. After mutation, run `detect` and use its symbol IDs with `tests`, `guards`, and `contract`. Run `verify` before a signature mutation with the proposed signature. Use `capabilities` when an exact operation schema is needed.
 

@@ -168,6 +168,7 @@ func (e *PythonExtractor) Extract(filePath string, src []byte) (*parser.Extracti
 	seen := make(map[string]bool)
 	annotationSeen := make(map[string]bool)
 	imports := map[string]string{} // alias → module path
+	types := make(paramTypeDecls)
 	// relBound holds the names a relative import binds (`from . import a`,
 	// `from .pkg import b as c`). A call through one (`a.f()`) is
 	// module-qualified; any other unbound attribute call is on an object.
@@ -189,6 +190,7 @@ func (e *PythonExtractor) Extract(filePath string, src []byte) (*parser.Extracti
 			e.emitFunction(m, filePath, fileID, src, result, seen, annotationSeen)
 
 		case m.Captures["class.def"] != nil:
+			types.record(m.Captures["class.name"])
 			e.emitClass(m, filePath, fileID, src, result, seen, annotationSeen)
 
 		case m.Captures["import.def"] != nil:
@@ -288,6 +290,8 @@ func (e *PythonExtractor) Extract(filePath string, src []byte) (*parser.Extracti
 			}
 		}
 	})
+
+	types.bindParams(result, imports, "")
 
 	// Module-level variables are emitted only after the whole walk, so a
 	// class or function of the same name has already claimed the canonical
@@ -966,6 +970,27 @@ func (e *PythonExtractor) emitImportFrom(m parser.QueryResult, filePath, fileID 
 	// children are imported names. `aliased_import` children carry
 	// the optional `as <alias>`. `wildcard_import` (`from X import *`)
 	// is intentionally skipped — there's no specific name to bind.
+	//
+	// Each imported name also gets its own EdgeImports edge, the
+	// per-binding shape JS/TS and Julia emit. Without it the import line
+	// had no edge to the symbol it names, so find_usages and rename_symbol
+	// left `from common import rate_at` out and a rename broke the
+	// importer. The target is the extern form a call through the same
+	// binding carries (`extern::<mod>.<name>::<name>`), so the resolver
+	// lands both on the same definition. A third-party name it cannot place
+	// falls back to the module, like the statement-level edge above; a
+	// first-party one stays unresolved (resolveExtern).
+	emitBinding := func(name, alias string, nameNode *sitter.Node) {
+		edge := &graph.Edge{
+			From: fileID, To: "unresolved::extern::" + mod.Text + "." + name + "::" + name,
+			Kind: graph.EdgeImports, FilePath: filePath, Line: int(nameNode.StartPoint().Row) + 1,
+		}
+		if alias != "" && alias != name {
+			edge.Alias = alias
+			edge.Meta = map[string]any{"import_alias": alias}
+		}
+		result.Edges = append(result.Edges, edge)
+	}
 	moduleSeen := false
 	for i, _nc := 0, int(stmt.NamedChildCount()); i < _nc; i++ {
 		child := stmt.NamedChild(i)
@@ -980,6 +1005,7 @@ func (e *PythonExtractor) emitImportFrom(m parser.QueryResult, filePath, fileID 
 				continue
 			}
 			imports[name] = mod.Text + "." + name
+			emitBinding(name, "", child)
 		case "aliased_import":
 			var importedName, alias string
 			for j, _nc := 0, int(child.NamedChildCount()); j < _nc; j++ {
@@ -995,6 +1021,7 @@ func (e *PythonExtractor) emitImportFrom(m parser.QueryResult, filePath, fileID 
 				continue
 			}
 			imports[alias] = mod.Text + "." + importedName
+			emitBinding(importedName, alias, child)
 		}
 	}
 }

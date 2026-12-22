@@ -5,9 +5,12 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 	"unicode"
+
+	"go.uber.org/zap"
 
 	"github.com/zzet/gortex/internal/contracts"
 	"github.com/zzet/gortex/internal/graph"
@@ -15,8 +18,10 @@ import (
 )
 
 // v2 adds the Java parameter-candidate inputs used by Spring bean linkage.
+// v3 restricts non-Go by-name handler inputs to callable functions/methods and
+// separates explicit provider SymbolID attribution from trail name aliases.
 // Old accepted baselines must be reconstructed before they can be reused.
-const contractBoundaryReceiptVersion = "contract-boundary-v2"
+const contractBoundaryReceiptVersion = "contract-boundary-v3"
 
 // Both receipt producers and consumers use the same accepted policy identity.
 // Omitting default projection and parser options preserves the ordinary identity.
@@ -136,23 +141,32 @@ func (idx *Indexer) collectContractBoundaryReceipt(ctx context.Context, path, la
 	}
 	receipt := contractBoundaryReceipt{Version: contractBoundaryReceiptVersion, FilePath: path, Language: language, Source: contractInputHash(src), Policy: policy, Records: fingerprints, HandlerInputs: make(map[string]string), ProducedInputs: make(map[string]string), MatcherInputs: make(map[string]string)}
 	var bodyFacts map[string]contracts.BodyFacts
-	if language == "go" {
-		bodyFacts, err = contracts.GoBodyFactsForFile(ctx, result.Tree, result.Nodes)
+	callable := func(node *graph.Node) bool {
+		return node != nil && (node.Kind == graph.KindFunction || node.Kind == graph.KindMethod)
+	}
+	// A skipped file, such as a binary one, has no tree and no function either.
+	if language == "go" && (result.Tree != nil || slices.ContainsFunc(result.Nodes, callable)) {
+		var unmatched []string
+		bodyFacts, unmatched, err = contracts.GoBodyFactsForFile(ctx, result.Tree, result.Nodes)
 		if err != nil {
 			return contractBoundaryReceipt{}, err
+		}
+		if len(unmatched) > 0 && idx.logger != nil {
+			idx.logger.Warn("contract facts: declarations not matched, compared by source text", zap.String("path", path), zap.Int("declarations", len(unmatched)), zap.Strings("first_symbols", unmatched[:min(len(unmatched), 5)]))
 		}
 	}
 
 	groups := make(map[graph.ContractWorkGroup]struct{})
-	handlers := make(map[string]struct{})
+	handlerIDs := make(map[string]struct{})
+	handlerNames := make(map[string]struct{})
 	for _, record := range records {
 		groups[graph.ContractWorkGroup{WorkspaceID: record.EffectiveWorkspace(), ProjectID: record.EffectiveProject(), ContractID: record.ID}] = struct{}{}
 		for _, key := range contracts.MatchDependencyKeys(record) {
 			local.lookups[key] = struct{}{}
 			receipt.MatcherInputs[key] = fingerprints.Full
 		}
-		if record.Role == contracts.RoleProvider {
-			handlers[record.SymbolID] = struct{}{}
+		if record.Role == contracts.RoleProvider && record.SymbolID != "" {
+			handlerIDs[record.SymbolID] = struct{}{}
 		}
 		for _, key := range []string{"handler_ident", "handler_trail", "handler_class", "request_type", "response_type"} {
 			if name, ok := record.Meta[key].(string); ok && name != "" {
@@ -163,7 +177,7 @@ func (idx *Indexer) collectContractBoundaryReceipt(ctx context.Context, path, la
 				local.noteLookup(kind, name)
 				if key == "handler_ident" || key == "handler_trail" {
 					for _, alias := range contractBoundaryNameAliases(name) {
-						handlers[alias] = struct{}{}
+						handlerNames[alias] = struct{}{}
 					}
 				}
 			}
@@ -188,13 +202,14 @@ func (idx *Indexer) collectContractBoundaryReceipt(ctx context.Context, path, la
 		if node == nil {
 			continue
 		}
-		_, byID := handlers[node.ID]
-		_, byName := handlers[node.Name]
+		_, byID := handlerIDs[node.ID]
+		_, byName := handlerNames[node.Name]
 		// Provider SymbolID is the extractor's source attribution, which can
-		// name a route constant. Go body facts belong only to callables; constant
-		// dependencies are captured separately in ProducedInputs below.
-		callable := language != "go" || node.Kind == graph.KindFunction || node.Kind == graph.KindMethod
-		if (byID || byName) && callable {
+		// name a route constant or a non-Go block. Go body facts and by-name
+		// handler lookups belong only to callables; constant dependencies are
+		// captured separately in ProducedInputs below.
+		explicitHandler := byID && (language != "go" || callable(node))
+		if explicitHandler || (byName && callable(node)) {
 			if node.StartLine <= 0 || node.EndLine < node.StartLine || node.EndLine > len(lines) {
 				return contractBoundaryReceipt{}, fmt.Errorf("contract boundary receipt: missing accepted handler span %s", node.ID)
 			}
@@ -205,6 +220,12 @@ func (idx *Indexer) collectContractBoundaryReceipt(ctx context.Context, path, la
 			receipt.HandlerInputs[node.ID] = digest
 			if facts := bodyFacts[node.ID]; facts != nil {
 				contractBoundaryRecordBodyLookups(local, facts)
+			} else if language == "go" {
+				// Without facts, any name in the handler can be one it binds.
+				for _, name := range contractBoundaryNameAliases(strings.Join(lines[node.StartLine-1:node.EndLine], "\n")) {
+					local.noteLookup("type", name)
+					local.noteLookup("symbol", name)
+				}
 			}
 		}
 		switch node.Kind {
@@ -502,13 +523,11 @@ func equalContractBoundaryStrings(a, b *contractBoundaryReceipt) bool {
 
 // Go's established body-facts extractor identifies the serialized/request facts
 // without hashing unrelated computations or comments. For languages without a
-// complete fact extractor, retain a narrow handler-only conservative input.
+// complete fact extractor, and for a Go function without facts, retain a narrow
+// handler-only conservative input.
 func contractBoundaryHandlerInputs(language string, facts contracts.BodyFacts, handler *graph.Node, lines []string) (string, error) {
-	if language != "go" {
+	if language != "go" || facts == nil {
 		return contractInputHash([]byte(strings.Join(lines[handler.StartLine-1:handler.EndLine], "\n"))), nil
-	}
-	if facts == nil {
-		return "", fmt.Errorf("contract boundary receipt: missing accepted body facts %s", handler.ID)
 	}
 	type response struct {
 		Helper, Status, Value string

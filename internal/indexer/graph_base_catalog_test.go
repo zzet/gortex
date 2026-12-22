@@ -1,3 +1,5 @@
+//go:build !gortex_indexer_sharded || gortex_indexer_shard1
+
 package indexer
 
 import (
@@ -132,7 +134,10 @@ func newGraphBaseCatalogFixture(t testing.TB, scenario string) graphBaseCatalogF
 	}
 	// The retiring case supplies a stale caller value to graphBase. Its real
 	// generation state remains checked above; no invalid pointer is persisted.
-	fixture.want = primaryBase{graphID: dedicated.GraphID, generationID: id, treeOID: row.TreeOID}
+	fixture.want = primaryBase{
+		graphID: dedicated.GraphID, generationID: id, treeOID: row.TreeOID,
+		ownerCheckoutID: dedicated.OwnerCheckoutID, repoPrefix: dedicated.RepoPrefix,
+	}
 	return fixture
 }
 

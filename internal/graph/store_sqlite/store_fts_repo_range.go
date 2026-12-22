@@ -10,8 +10,8 @@ import (
 
 // Keep the dense base-repository sort outside FTS5's internal rank stream:
 // generation and repository rejection happens before scoring retained rows.
-// BM25 still uses the shared corpus; rowid retains the rank stream's tie order.
-const symbolRepoDenseSpanQuery = `SELECT symbol_fts.node_id, bm25(symbol_fts)
+// BM25 still uses the shared corpus; equal scores follow symbol search order.
+const symbolRepoDenseSpanQuery = `SELECT symbol_fts.node_id, bm25(symbol_fts), symbol_fts.rowid
 FROM symbol_fts
 CROSS JOIN symbol_fts_rowid INDEXED BY symbol_fts_rowid_by_rowid
 WHERE symbol_fts MATCH ?
@@ -20,7 +20,7 @@ WHERE symbol_fts MATCH ?
   AND CASE WHEN symbol_fts_rowid.view_gen = ?
            THEN symbol_fts.repo_prefix IN ('', ?) ELSE 0 END = 1
   AND symbol_fts.rank MATCH 'bm25()'
-ORDER BY bm25(symbol_fts), symbol_fts.rowid LIMIT ?`
+ORDER BY bm25(symbol_fts), symbol_fts.node_id, symbol_fts.rowid LIMIT ?`
 
 func (s *Store) searchSymbolRepoSpanPlan(ctx context.Context, match, repo string, limit int) ([]graph.SymbolHit, bool, error) {
 	return s.searchSymbolRepoSpanSnapshot(ctx, match, repo, limit, nil)
@@ -67,8 +67,11 @@ WHERE view_gen = ? AND repo_prefix = ? ORDER BY fts_rowid `+order+` LIMIT 1`, s.
 	if err = tx.QueryRowContext(ctx, `SELECT fts_rowid FROM symbol_fts_rowid ORDER BY fts_rowid DESC LIMIT 1`).Scan(&span.tableMax); err != nil {
 		return nil, true, err
 	}
-	query := symbolFTSSpanQuery(1, true)
-	args := []any{match, span.lo, span.hi, span.generation, repo, limit}
+	// The span query is FTS5's rank sort; the two plans SQLite sorts itself
+	// already return symbol search order and need no tie read.
+	query := symbolFTSSpanQuery(1, false)
+	sorted := false
+	args := []any{match, span.lo, span.hi, span.generation, repo}
 	if !span.dense() {
 		// Only the base single-repository door uses this plan. A complete
 		// small ownership set can filter one MATCH cursor before it reads
@@ -88,15 +91,15 @@ WHERE view_gen = ? AND repo_prefix = ? ORDER BY fts_rowid `+order+` LIMIT 1`, s.
 			if len(ids) == 0 {
 				return nil, true, ctx.Err()
 			}
-			query = symbolRepoMembershipQuery(len(ids))
+			query, sorted = symbolRepoMembershipQuery(len(ids)), true
 			args = []any{s.viewGen, match}
 			for _, id := range ids {
 				args = append(args, id)
 			}
-			args = append(args, repo, limit)
+			args = append(args, repo)
 		}
 	} else if s.viewGen == baseViewGeneration {
-		query = symbolRepoDenseSpanQuery
+		query, sorted = symbolRepoDenseSpanQuery, true
 	}
 	if afterProbe != nil {
 		if err = afterProbe(tx); err != nil {
@@ -114,40 +117,24 @@ WHERE view_gen = ? AND repo_prefix = ? ORDER BY fts_rowid `+order+` LIMIT 1`, s.
 	}
 	// Generation/repository ownership still decides membership in both plans,
 	// and BM25 continues to use the complete shared table.
-	rows, err := tx.QueryContext(ctx, query, args...)
-	if err != nil {
-		return nil, true, err
-	}
-	defer rows.Close()
-	var hits []graph.SymbolHit
 	var ranked []symbolFTSRow
-	for rows.Next() {
-		var id string
-		var score float64
-		if err = rows.Scan(&id, &score); err != nil {
-			return nil, true, err
-		}
-		if key != "" {
-			ranked = append(ranked, symbolFTSRow{id: id, score: score})
-		}
-		if id != "" {
-			hits = append(hits, graph.SymbolHit{NodeID: id, Score: -score})
-		}
+	var complete bool
+	if sorted {
+		ranked, complete, err = symbolFTSSortedHead(ctx, tx, query, args, limit)
+	} else {
+		ranked, complete, err = symbolFTSRankedHead(ctx, sqlSymbolFTSRanks{q: tx, query: query, args: args}, limit)
 	}
-	if err = rows.Err(); err != nil {
-		return nil, true, err
-	}
-	if err = rows.Close(); err != nil {
+	if err != nil {
 		return nil, true, err
 	}
 	if err = ctx.Err(); err != nil {
 		return nil, true, err
 	}
 	if key != "" {
-		// The original SQL limit counts empty IDs too. An exact-limit page
-		// is conservatively incomplete; a larger request runs SQL again.
-		s.baseFTSPages.store(key, ranked, len(ranked) < limit)
+		// The page counts empty IDs, as the SQL limit does.
+		s.baseFTSPages.store(key, ranked, complete)
 	}
+	hits := symbolFTSHits(ranked)
 	return hits, true, nil
 }
 

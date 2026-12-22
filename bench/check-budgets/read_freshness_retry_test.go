@@ -237,3 +237,55 @@ func TestReadFreshnessCheckerRejectsDroppedBackoffAndMissingTimestamps(t *testin
 		})
 	}
 }
+
+func retoolReadFreshnessFixture(raw map[string]any, tool string) {
+	p := raw["phases"].([]any)[0].(map[string]any)
+	for _, row := range p["attempts"].([]any) {
+		row.(map[string]any)["tool"] = tool
+	}
+	tools := p["tools"].(map[string]any)
+	tools[tool] = tools["read.summary"]
+	delete(tools, "read.summary")
+}
+
+// Callers and symbol search bind every pending file of the checkout, and
+// source can be refused after its selection is superseded. Each accepts only
+// the codes it can actually present; other workload reads stay strict.
+func TestReadFreshnessCheckerScopesCallersSearchAndSourceCodes(t *testing.T) {
+	for _, tc := range []struct {
+		name, tool, code, reason string
+		probe, accept            bool
+	}{
+		{"callers_superseded", "relations.callers", "projection_superseded", "", false, true},
+		{"search_superseded", "search.symbols", "projection_superseded", "", false, true},
+		{"source_superseded", "read.source", "projection_superseded", "", false, true},
+		{"source_deferred", "read.source", "file_view_pending", "projection_deferred", false, true},
+		{"callers_pending", "relations.callers", "file_view_pending", "projection_deferred", false, false},
+		{"search_pending", "search.symbols", "file_view_pending", "projection_deferred", false, false},
+		{"source_pending_without_deferral", "read.source", "file_view_pending", "store_busy", false, false},
+		{"callers_probe", "relations.callers", "projection_superseded", "", true, false},
+		{"unlisted_relation", "relations.usages", "projection_superseded", "", false, false},
+		{"unlisted_text_search", "search.text", "projection_superseded", "", false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			raw := readFreshnessReportFixture(tc.code)
+			retoolReadFreshnessFixture(raw, tc.tool)
+			rows := raw["phases"].([]any)[0].(map[string]any)["attempts"].([]any)
+			if tc.reason != "" {
+				rows[0].(map[string]any)["error_data"].(map[string]any)["reason"] = tc.reason
+			}
+			if tc.probe {
+				for _, row := range rows {
+					row.(map[string]any)["role"] = "probe"
+				}
+			}
+			err := validateFreshnessFixture(t, raw)
+			if tc.accept && err != nil {
+				t.Fatal(err)
+			}
+			if !tc.accept && err == nil {
+				t.Fatal("a read refusal outside its scoped retry contract was accepted")
+			}
+		})
+	}
+}

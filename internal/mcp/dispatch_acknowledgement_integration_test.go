@@ -1,3 +1,5 @@
+//go:build !gortex_mcp_sharded || gortex_mcp_shard1
+
 package mcp
 
 import (
@@ -8,6 +10,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/zzet/gortex/internal/config"
 	"github.com/zzet/gortex/internal/indexer"
 )
 
@@ -15,6 +18,7 @@ func TestEditAcknowledgementIncludesSlowWaitAdmission(t *testing.T) {
 	for _, batch := range []bool{false, true} {
 		t.Run(map[bool]string{false: "single", true: "batch"}[batch], func(t *testing.T) {
 			s := newMutationServer()
+			s.editAckMode = config.EditAckFull
 			done := make(chan indexer.MutationResult)
 			s.watcher = mutationTestWatcher{done: done}
 			ctx, ack, _ := s.withEditAcknowledgement(canonicalTimingContext())

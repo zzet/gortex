@@ -1,6 +1,9 @@
 package tsitter
 
-import "testing"
+import (
+	"strconv"
+	"testing"
+)
 
 // TestNodeArenaStablePointers guards the arena's load-bearing invariant:
 // a pointer returned by alloc stays valid after later allocations grow the
@@ -16,7 +19,7 @@ func TestNodeArenaStablePointers(t *testing.T) {
 		if p == nil {
 			t.Fatalf("alloc %d returned nil", i)
 		}
-		p.valid = true
+		p.arena = a
 		ptrs[i] = p
 	}
 	seen := make(map[*Node]bool, n)
@@ -25,7 +28,7 @@ func TestNodeArenaStablePointers(t *testing.T) {
 			t.Fatalf("alloc %d aliased an earlier node pointer", i)
 		}
 		seen[p] = true
-		if !p.valid {
+		if p.arena != a {
 			t.Fatalf("node %d was clobbered by a later chunk allocation", i)
 		}
 	}
@@ -56,7 +59,7 @@ func TestNodeArenaResetReusesChunks(t *testing.T) {
 	a := newNodeArena()
 	const n = arenaMaxChunk + 100 // span more than one chunk
 	for i := 0; i < n; i++ {
-		a.alloc().valid = true
+		a.alloc().arena = a
 	}
 	want := len(a.chunks)
 	if want < 2 {
@@ -67,14 +70,50 @@ func TestNodeArenaResetReusesChunks(t *testing.T) {
 	if len(a.chunks) != want {
 		t.Fatalf("reset dropped chunks: have %d, want %d (chunks must be retained)", len(a.chunks), want)
 	}
-	if a.chunks[0][0].valid {
-		t.Fatal("reset left a stale Node valid — a recycled arena would pin its tree")
+	if a.chunks[0][0].arena != nil {
+		t.Fatal("reset left a stale arena pointer in a recycled Node")
 	}
 
 	for i := 0; i < n; i++ {
-		a.alloc().valid = true
+		a.alloc().arena = a
 	}
 	if len(a.chunks) != want {
 		t.Fatalf("refill allocated fresh chunks: have %d, want %d (chunks not reused)", len(a.chunks), want)
+	}
+}
+
+func TestNodeArenaConcurrentPoolGrowth(t *testing.T) {
+	for i := 0; i < 6; i++ {
+		t.Run(strconv.Itoa(i), func(t *testing.T) {
+			t.Parallel()
+			a := getArena()
+			defer putArena(a)
+			root := a.alloc()
+			root.arena = a
+			for j := 0; j < arenaMaxChunk*3; j++ {
+				n := a.alloc()
+				if n == root || n.arena != nil {
+					t.Fatalf("allocation %d reused a live wrapper or a stale slot", j)
+				}
+				n.arena = a
+			}
+			if root.arena != a {
+				t.Fatal("root changed during growth of its own or another arena")
+			}
+		})
+	}
+}
+
+func BenchmarkNodeArenaColdGrowth(b *testing.B) {
+	for _, n := range []int{1024, 4200, 6200, 20000} {
+		b.Run(strconv.Itoa(n), func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				a := newNodeArena()
+				for i := 0; i < n; i++ {
+					a.alloc().arena = a
+				}
+			}
+		})
 	}
 }

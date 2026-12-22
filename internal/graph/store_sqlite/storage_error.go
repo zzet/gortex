@@ -37,6 +37,15 @@ func isSQLiteFullFailure(err error) bool {
 	return errors.As(err, &sqliteErr) && sqliteErr != nil && sqliteErr.Code()&0xff == 13
 }
 
+// isSQLiteIOFailure recognizes SQLITE_IOERR and its extended codes from the
+// driver. A volume that runs out of space does not always say SQLITE_FULL:
+// SQLite reports a failed truncate, sync or write as an I/O error whatever the
+// cause, so a full disk on Windows can arrive as SQLITE_IOERR_TRUNCATE.
+func isSQLiteIOFailure(err error) bool {
+	var sqliteErr *sqlite.Error
+	return errors.As(err, &sqliteErr) && sqliteErr != nil && sqliteErr.Code()&0xff == 10
+}
+
 // isSQLiteInterrupt recognizes SQLITE_INTERRUPT from the driver: a statement
 // sqlite3_interrupt stopped.
 func isSQLiteInterrupt(err error) bool {
@@ -47,15 +56,16 @@ func isSQLiteInterrupt(err error) bool {
 // contextInterrupt reads an SQLITE_INTERRUPT under an ended context as that
 // context's error.
 //
-// The driver interrupts the connection when a statement's context ends, and
-// usually reports the context's own error. Not always: a BEGIN returns the
-// bare interrupt, and a context that ends just as a query returns its first
-// row leaves the interrupt for the next step to report. Read raw, a budget
-// that expired at the wrong moment is a storage failure — a retirement
-// quantum counted its own yield as a refusal with an error, recorded
-// "SQLite code 9" against the generation, and the sweep returned the error
-// instead of resuming. Any other error, and an interrupt under a live
-// context, is returned unchanged.
+// When a context ends, the driver interrupts the statement it is running and
+// reports the context's own error: for a statement, a BEGIN or COMMIT, and a
+// row step or close that was waiting for a lock. An interrupt that arrives
+// just after a query returns its first row is reported by the next step,
+// also as the context's error. This mapping is the guard for any path that
+// still hands back the bare code. Read raw, a budget that expired at the
+// wrong moment is a storage failure — a retirement quantum once counted its
+// own yield as a refusal with an error, recorded "SQLite code 9" against the
+// generation, and the sweep returned the error instead of resuming. Any
+// other error, and an interrupt under a live context, is returned unchanged.
 func contextInterrupt(ctx context.Context, err error) error {
 	if err == nil || ctx.Err() == nil || !isSQLiteInterrupt(err) {
 		return err
@@ -130,8 +140,8 @@ func SafeStorageFailureReason(err error) string {
 //     and a volume that really is full says so again — with no cancellation
 //     over it — on the very next pass;
 //   - anything that already carries a *StorageError has been classified by
-//     the write gate (panicOnFatal wraps SQLITE_FULL and sealed-generation
-//     refusals there) and is passed through unchanged;
+//     the write gate (panicOnFatal wraps SQLITE_FULL, SQLITE_IOERR and
+//     sealed-generation refusals there) and is passed through unchanged;
 //   - anything else that unwraps to a driver error is the storage layer
 //     speaking — SQLITE_FULL on a volume with no space, SQLITE_IOERR on a
 //     failing disk, SQLITE_CORRUPT on a damaged database — and is wrapped so

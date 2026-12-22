@@ -173,10 +173,27 @@ func CallerBoundariesContext(ctx context.Context, g BoundaryReader, nodeIDs []st
 	}
 	edgesByID, truncated := callerBoundaryOutEdgesContext(ctx, g, nodeIDs, edgeLimit)
 	nodesByID, nodeErr := callerBoundaryNodesContext(ctx, g, nodeIDs)
-	if nodeErr != nil {
-		truncated = true
-	}
+	return namedCallerBoundaries(ctx, nodeIDs, nodesByID, edgesByID, limit, truncated || nodeErr != nil)
+}
 
+// Impact diagnostics have their own physical limit, independent of the
+// number of visible boundaries or the size of the dependency walk.
+const maxImpactDiagnosticRows = 5_000
+
+func isDispatchEdge(kind EdgeKind) bool {
+	return kind == EdgeImplements || kind == EdgeOverrides
+}
+
+// ImpactCallerBoundariesContext filters before the output limit and keeps
+// named sites even on overflow. Use the same seed nodes as the impact walk.
+func ImpactCallerBoundariesContext(ctx context.Context, g Reader, ids []string, seeds map[string]*Node) ([]EpistemicBoundary, bool) {
+	batch, err := ReadImpactEdges(ctx, g, ids, ImpactEdgeQuery{
+		Outgoing: true, Accept: isDispatchEdge, Limit: maxBoundaries, ScanLimit: maxImpactDiagnosticRows,
+	})
+	return namedCallerBoundaries(ctx, ids, seeds, batch.Rows, maxBoundaries, batch.Truncated || err != nil)
+}
+
+func namedCallerBoundaries(ctx context.Context, nodeIDs []string, nodesByID map[string]*Node, edgesByID map[string][]*Edge, limit int, truncated bool) ([]EpistemicBoundary, bool) {
 	seen := map[string]bool{}
 	var out []EpistemicBoundary
 	for _, id := range nodeIDs {
@@ -188,7 +205,7 @@ func CallerBoundariesContext(ctx context.Context, g BoundaryReader, nodeIDs []st
 			seedName = n.Name
 		}
 		for _, e := range edgesByID[id] {
-			if e.Kind != EdgeImplements && e.Kind != EdgeOverrides {
+			if !isDispatchEdge(e.Kind) {
 				continue
 			}
 			key := id + "\x00" + e.To

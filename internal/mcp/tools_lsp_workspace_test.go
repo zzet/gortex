@@ -1,3 +1,5 @@
+//go:build !gortex_mcp_sharded || gortex_mcp_shard1
+
 package mcp
 
 // Regression cover for issue #297: in a daemon tracking several repos, the

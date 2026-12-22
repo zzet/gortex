@@ -1,3 +1,5 @@
+//go:build !gortex_mcp_sharded || gortex_mcp_shard1
+
 package mcp
 
 import (
@@ -10,7 +12,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/mark3labs/mcp-go/mcp"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/zap"
@@ -233,21 +234,6 @@ func serveMutationResult(
 	return edit, mutationStatusFor(t, s, edit)
 }
 
-// mutationStatusFor polls mutation_status for the commit receipt an edit
-// response carried.
-func mutationStatusFor(t *testing.T, s *Server, edit map[string]any) map[string]any {
-	t.Helper()
-	receipt, _ := edit["mutation_receipt"].(string)
-	require.NotEmpty(t, receipt, "the edit response carried no commit receipt: %v", edit)
-
-	req := mcp.CallToolRequest{}
-	req.Params.Name = "mutation_status"
-	req.Params.Arguments = map[string]any{"receipt": receipt}
-	statusRes, statusErr := s.handleMutationStatus(context.Background(), req)
-	require.NoError(t, statusErr)
-	return resultJSON(t, statusRes)
-}
-
 // End to end on the production backend: a mutation whose bounded affected-by
 // pass was cut must reach the caller as a cut — on the edit response the tool
 // returns AND on the mutation_status payload a client polls after losing that
@@ -265,6 +251,7 @@ func mutationStatusFor(t *testing.T, s *Server, edit map[string]any) map[string]
 // what it published before this item — nothing.
 func TestServedMutationStatusNamesTheDerivedFanoutCut(t *testing.T) {
 	s, _ := newSqliteBackedServer(t)
+	s.editAckMode = config.EditAckFull
 	fanout := derivedFanoutFromServedStore(t, s, []string{"pkg/caller_b.go", "pkg/caller_a.go"})
 	require.True(t, fanout.Observed)
 	require.False(t, fanout.Complete, "the served store lost the cut before the wiring was exercised")
@@ -296,6 +283,7 @@ func TestServedMutationStatusNamesTheDerivedFanoutCut(t *testing.T) {
 // tell a finished fan-out from a path that never measured one.
 func TestServedMutationStatusReportsACompleteDerivedFanout(t *testing.T) {
 	s, _ := newSqliteBackedServer(t)
+	s.editAckMode = config.EditAckFull
 	fanout := derivedFanoutFromServedStore(t, s, nil)
 	require.True(t, fanout.Observed)
 	require.True(t, fanout.Complete)
@@ -317,6 +305,7 @@ func TestServedMutationStatusReportsACompleteDerivedFanout(t *testing.T) {
 // exactly this zero value today.
 func TestUnobservedDerivedFanoutPublishesNoVerdict(t *testing.T) {
 	s, _ := newSqliteBackedServer(t)
+	s.editAckMode = config.EditAckFull
 
 	target := filepath.Join(t.TempDir(), "def.go")
 	edit, status := serveMutationWithFanout(t, s, target, indexer.DerivedFanoutCompleteness{})
@@ -404,6 +393,7 @@ func TestDerivedFanoutForMutationIsScopedToItsPathAndGeneration(t *testing.T) {
 // failed edit response publishes derived_fanout_* keys again.
 func TestFailedMutationPublishesNoDerivedFanoutVerdict(t *testing.T) {
 	s, _ := newSqliteBackedServer(t)
+	s.editAckMode = config.EditAckFull
 	fanout := derivedFanoutFromServedStore(t, s, []string{"pkg/caller_a.go", "pkg/caller_b.go"})
 	require.True(t, fanout.Observed, "the fixture verdict was never observed; the test would be vacuous")
 	require.False(t, fanout.Complete)
@@ -475,6 +465,7 @@ func TestServedEditThroughARealWatcherNamesTheDerivedFanoutCut(t *testing.T) {
 	require.NoError(t, err)
 
 	s := newTestServer(t)
+	s.editAckMode = config.EditAckFull
 	s.graph = st
 	s.session = &sessionState{}
 	s.watcher = w

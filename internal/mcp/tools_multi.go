@@ -528,6 +528,19 @@ func (s *Server) resolveRepoPrefix(pathOrPrefix string) string {
 	return s.multiIndexer.RepoForFile(absInput)
 }
 
+func (s *Server) resolveRepoPrefixForRequest(ctx context.Context, pathOrPrefix string) string {
+	if s.multiIndexer == nil || pathOrPrefix == "" {
+		return ""
+	}
+	if s.multiIndexer.GetMetadata(pathOrPrefix) != nil {
+		return pathOrPrefix
+	}
+	if view := requestViewPathRoot(ctx); view.repoPrefix != "" && !requestReadsCommittedTree(ctx) && s.selectorMatchesViewRoot(ctx, view, pathOrPrefix, true) {
+		return view.repoPrefix
+	}
+	return s.resolveRepoPrefix(pathOrPrefix)
+}
+
 // diffJoinPrefix resolves the graph repo prefix used to join repo-relative
 // diff / forge file paths to indexed nodes: multi-repo daemons key file
 // paths as "<prefix>/<rel>" while git and forge APIs emit repo-relative
@@ -570,7 +583,7 @@ func (s *Server) diffRepoScope(ctx context.Context, repo string) (repoRoot, repo
 
 func (s *Server) trackedDiffRepoScope(ctx context.Context, repo string) (repoRoot, repoPrefix string) {
 	if repo != "" {
-		if p := s.resolveRepoPrefix(repo); p != "" {
+		if p := s.resolveRepoPrefixForRequest(ctx, repo); p != "" {
 			repo = p
 		}
 		// A selector still has to stay inside the session. Every other
@@ -587,11 +600,19 @@ func (s *Server) trackedDiffRepoScope(ctx context.Context, repo string) (repoRoo
 		}
 		return root, s.diffJoinPrefix(root)
 	}
+	if view := requestViewPathRoot(ctx); view.repoPrefix != "" && !requestReadsCommittedTree(ctx) && s.multiIndexer != nil {
+		rv := requestViewFromContext(ctx)
+		if ceiling := s.sessionRepoCeiling(ctx); (SessionCWDFromContext(ctx) != "" || (view.explicit && rv != nil && rv.rider != nil)) && (len(ceiling) == 0 || ceiling[view.repoPrefix]) {
+			if root, ok := s.multiIndexer.RepoRoot(view.repoPrefix); ok && root != "" {
+				return root, view.repoPrefix
+			}
+		}
+	}
 	if root := pickRepoRoot(s.collectRepoRoots(""), ""); root != "" {
 		return root, s.diffJoinPrefix(root)
 	}
 	if cwd := SessionCWDFromContext(ctx); cwd != "" && s.multiIndexer != nil {
-		if _, _, prefix, ok := s.multiIndexer.ScopeForCWD(cwd); ok && prefix != "" {
+		if prefix := s.cwdRepoPrefix(ctx, cwd); prefix != "" {
 			if root, ok := s.multiIndexer.RepoRoot(prefix); ok && root != "" {
 				return root, prefix
 			}

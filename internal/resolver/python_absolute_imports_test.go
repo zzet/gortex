@@ -195,3 +195,108 @@ func TestResolveExtern_PythonStepSkipsOtherLanguages(t *testing.T) {
 	resolvePyExtern(r, e)
 	require.Equal(t, "internal/shop/pricing.go::ApplyDiscount", e.To)
 }
+
+func pyImport(target string) *graph.Edge {
+	return &graph.Edge{From: "tests/test_pricing.py", To: "unresolved::" + target,
+		Kind: graph.EdgeImports, FilePath: "tests/test_pricing.py", Line: 1}
+}
+
+// The per-name import edge of `from shop.pricing import apply_discount`
+// lands on the definition, so find_usages and rename_symbol see the import
+// line, not only the calls below it.
+func TestResolveExtern_PythonFromImportEdgeLandsOnDefinition(t *testing.T) {
+	e := pyImport("extern::shop.pricing.apply_discount::apply_discount")
+	r := seedPythonExternGraph(t, []*graph.Node{applyDiscountFn}, e)
+
+	stats := resolvePyExtern(r, e)
+	assert.Equal(t, "src/shop/pricing.py::apply_discount", e.To)
+	assert.Equal(t, 1, stats.Resolved)
+}
+
+// A sibling script imported by its bare module name (`from pricing import
+// apply_discount`, the script's own directory on sys.path) resolves too.
+func TestResolveExtern_PythonSiblingModuleImportEdge(t *testing.T) {
+	e := pyImport("extern::pricing.apply_discount::apply_discount")
+	r := seedPythonExternGraph(t, []*graph.Node{applyDiscountFn}, e)
+
+	resolvePyExtern(r, e)
+	assert.Equal(t, "src/shop/pricing.py::apply_discount", e.To)
+}
+
+// A per-name import of a third-party name falls back to its module like
+// the statement-level import edge, instead of a per-name `dep::` stub.
+func TestResolveExtern_PythonUnresolvedFromImportEdgeFallsBackToModule(t *testing.T) {
+	e := pyImport("extern::numpy.linalg.norm::norm")
+	r := seedPythonExternGraph(t, nil, e)
+	r.buildDirIndexes()
+
+	stats := resolvePyExtern(r, e)
+	assert.Equal(t, "external::numpy.linalg", e.To)
+	assert.Equal(t, 1, stats.External)
+
+	// Calls keep their per-symbol stub.
+	c := pyCall("extern::numpy.linalg.norm::norm")
+	r = seedPythonExternGraph(t, nil, c)
+	r.buildDirIndexes()
+	resolvePyExtern(r, c)
+	assert.Equal(t, "dep::numpy.linalg.norm::norm", c.To)
+}
+
+// A per-name import of a first-party name that is not a module-level
+// function or class stays unresolved: `external::<mod>` would become
+// `module::pypi:<top>` and record the package as a third-party dependency.
+func TestResolveExtern_PythonLocalPackageNameStaysOffExternal(t *testing.T) {
+	file := func(p string) *graph.Node {
+		return &graph.Node{ID: p, Kind: graph.KindFile, Name: p, FilePath: p}
+	}
+	defs := []*graph.Node{
+		file("app/main.py"),
+		file("pkg/__init__.py"),
+		file("pkg/submodule.py"),
+		file("pkg/consts.py"),
+		file("pkg/widgets.py"),
+		file("scripts/common.py"),
+		file("scripts/tool.py"),
+		{ID: "pkg/consts.py::MAX_SIZE", Kind: graph.KindVariable, Name: "MAX_SIZE", FilePath: "pkg/consts.py"},
+		// pkg/__init__.py re-exports it: `from .widgets import Widget`.
+		{ID: "pkg/widgets.py::Widget", Kind: graph.KindType, Name: "Widget", FilePath: "pkg/widgets.py"},
+		{ID: "scripts/common.py::LIMIT", Kind: graph.KindVariable, Name: "LIMIT", FilePath: "scripts/common.py"},
+	}
+	imp := func(from, target string) *graph.Edge {
+		return &graph.Edge{From: from, To: "unresolved::" + target, Kind: graph.EdgeImports, FilePath: from, Line: 1}
+	}
+	for _, c := range []struct{ name, from, target string }{
+		{"submodule", "app/main.py", "extern::pkg.submodule::submodule"},
+		{"module-level constant", "app/main.py", "extern::pkg.consts.MAX_SIZE::MAX_SIZE"},
+		{"class re-exported by __init__.py", "app/main.py", "extern::pkg.Widget::Widget"},
+		{"sibling script constant", "scripts/tool.py", "extern::common.LIMIT::LIMIT"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			e := imp(c.from, c.target)
+			r := seedPythonExternGraph(t, defs, e)
+			r.buildDirIndexes()
+
+			stats := resolvePyExtern(r, e)
+			assert.Equal(t, "unresolved::"+c.target, e.To)
+			assert.Equal(t, 1, stats.Unresolved)
+		})
+	}
+}
+
+func TestPythonFromImportModule(t *testing.T) {
+	imp := &graph.Edge{Kind: graph.EdgeImports, FilePath: "app/x.py"}
+	call := &graph.Edge{Kind: graph.EdgeCalls, FilePath: "app/x.py"}
+	goImp := &graph.Edge{Kind: graph.EdgeImports, FilePath: "app/x.go"}
+
+	mod, ok := pythonFromImportModule(imp, "a.b.f", "f")
+	assert.True(t, ok)
+	assert.Equal(t, "a.b", mod)
+	_, ok = pythonFromImportModule(imp, "a.b.f", "g") // aliased call shape, not a per-name import
+	assert.False(t, ok)
+	_, ok = pythonFromImportModule(imp, "f", "f")
+	assert.False(t, ok)
+	_, ok = pythonFromImportModule(call, "a.b.f", "f")
+	assert.False(t, ok)
+	_, ok = pythonFromImportModule(goImp, "a.b.f", "f")
+	assert.False(t, ok)
+}

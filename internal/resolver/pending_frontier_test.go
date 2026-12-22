@@ -17,7 +17,8 @@ func TestBuildPassIndexesForPendingBoundsReachability(t *testing.T) {
 		{From: "a.go", To: "dep/dep.go", Kind: graph.EdgeImports, FilePath: "a.go", Line: 1},
 	})
 
-	r := New(g)
+	store := &siblingReadStore{Store: g, requested: map[string]int{}}
+	r := New(store)
 	pending := []*graph.Edge{{
 		From: "a.go::Caller", To: graph.UnresolvedMarker + "Work",
 		Kind: graph.EdgeCalls, FilePath: "a.go", Line: 3,
@@ -38,14 +39,25 @@ func TestBuildPassIndexesForPendingBoundsReachability(t *testing.T) {
 	if _, ok := r.reachableDirsByFile["other/other.go"]; ok {
 		t.Fatal("unrelated file leaked into frontier reachability")
 	}
-	// Directory lookup serves resolver shapes beyond dependency imports, so a
-	// call-only frontier must retain the exhaustive directory index. Dependency
-	// and framework-provides indexes remain shape-gated.
-	if r.dirIndex == nil {
-		t.Fatal("call-only frontier did not build the required directory index")
+	if r.dirIndex != nil || len(store.directoryReads) != 0 {
+		t.Fatal("call-only preparation read directory identities before a lookup needed them")
 	}
 	if r.depModuleIndex != nil || r.providesForIdx != nil {
 		t.Fatal("call-only frontier eagerly built dependency/provides indexes")
+	}
+	// This store has unprefixed files. The ordinary import lookup must still
+	// resolve through the full directory fallback and reuse it on a second lookup.
+	for range 2 {
+		edge := &graph.Edge{From: "a.go", To: graph.UnresolvedMarker + "import::dep",
+			Kind: graph.EdgeImports, FilePath: "a.go", Line: 1}
+		stats := &ResolveStats{}
+		r.resolveImport(edge, "dep", stats)
+		if edge.To != "dep/dep.go" || stats.Resolved != 1 {
+			t.Fatalf("directory import resolved to %q with stats %+v, want dep/dep.go", edge.To, stats)
+		}
+	}
+	if got := store.directoryReads; len(got) != 1 || len(got[0]) != 0 {
+		t.Fatalf("unprefixed import used directory scopes %v, want one full lookup", got)
 	}
 }
 
