@@ -8,6 +8,7 @@ import (
 	csharplang "github.com/zzet/gortex/internal/parser/tsitter/csharp"
 	elixirlang "github.com/zzet/gortex/internal/parser/tsitter/elixir"
 	golang "github.com/zzet/gortex/internal/parser/tsitter/golang"
+	imbalang "github.com/zzet/gortex/internal/parser/tsitter/imba"
 	javalang "github.com/zzet/gortex/internal/parser/tsitter/java"
 	jslang "github.com/zzet/gortex/internal/parser/tsitter/javascript"
 	kotlinlang "github.com/zzet/gortex/internal/parser/tsitter/kotlin"
@@ -42,6 +43,8 @@ func DefaultLanguageResolver(name string) *sitter.Language {
 		return pylang.GetLanguage()
 	case "javascript":
 		return jslang.GetLanguage()
+	case "imba":
+		return imbalang.GetLanguage()
 	case "typescript":
 		// The plain .ts grammar handles JSX-free TypeScript. .tsx
 		// targets get retagged as "tsx" upstream so JSX-using

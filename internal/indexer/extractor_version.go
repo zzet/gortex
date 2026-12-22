@@ -50,6 +50,7 @@ var extractorVersions = map[string]int{
 	"cpp":        5,                                      // Unreal reflection/export macros and delegates, multi-base export heads, a definition replaces its forward declaration (was: explicit C++ dispatch for .C and .H)
 	"thrift":     2,                                      // fallback namespace selection orders scopes instead of depending on map iteration
 	"elixir":     2,                                      // Phoenix plug and HEEx component edges are emitted in a stable order
+	"imba":       1,                                      // initial Tree-sitter extractor
 	"ruby":       3,                                      // HTTP client consumers keep interpolated path parameters, record host/external metadata, and skip unresolved dynamic root calls (was: Rails callback edges are emitted in a stable action order)
 	"swift":      4,                                      // dotted generic calls with value arguments emit call edges (was: HTTP consumers record host/external metadata and skip unresolved dynamic root calls)
 	"java":       3,                                      // parameter scope evidence and class ownership of extends/implements references (was: HTTP client consumers record host/external metadata and skip unresolved dynamic root calls)
@@ -114,6 +115,8 @@ var extractorSaltExtLang = map[string]string{
 	".pyi":    "python",
 	".js":     "javascript",
 	".jsx":    "javascript",
+	".imba":   "imba",
+	".imba2":  "imba",
 	".mjs":    "javascript",
 	".cjs":    "javascript",
 	".ts":     "typescript",

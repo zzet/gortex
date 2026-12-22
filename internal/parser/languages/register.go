@@ -7,6 +7,7 @@ func RegisterAll(reg *parser.Registry) {
 	reg.Register(NewGoExtractor())
 	reg.Register(NewTypeScriptExtractor())
 	reg.Register(NewJavaScriptExtractor())
+	reg.Register(NewImbaExtractor())
 	reg.Register(NewPythonExtractor())
 	reg.Register(NewRustExtractor())
 	reg.Register(NewJavaExtractor())

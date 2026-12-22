@@ -30,6 +30,7 @@ var shebangInterpreters = map[string]string{
 	"perl":       "perl",
 	"ruby":       "ruby",
 	"node":       "javascript",
+	"imba":       "imba",
 	"nodejs":     "javascript",
 	"deno":       "typescript",
 	"bun":        "typescript",

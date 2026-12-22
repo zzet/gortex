@@ -162,7 +162,10 @@ func markSalience(root *sitter.Node, spec *languageSpec, inBody, salient []bool)
 			if body := spec.findBody(node); body != nil {
 				bs := int(body.StartPoint().Row)
 				be := int(body.EndPoint().Row)
-				if indentBody {
+				if spec.style == stubImba {
+					// The newline belongs to the header, the last row to the body.
+					set(inBody, bs+1, be)
+				} else if indentBody {
 					set(inBody, bs, be)
 				} else {
 					set(inBody, bs+1, be-1)
@@ -265,7 +268,7 @@ func leadingWhitespace(line string) string {
 // elision markers stay syntactically inert in the host source.
 func lineComment(lang string) string {
 	switch normalizeLang(lang) {
-	case "python", "ruby", "bash", "elixir":
+	case "python", "ruby", "bash", "elixir", "imba":
 		return "#"
 	case "nelua":
 		return "--"
