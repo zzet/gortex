@@ -97,10 +97,10 @@ func TestRepoNameReadsSeekUnderTheLiveStoreStatistics(t *testing.T) {
 
 	plan := planOf(t, s, repoLanguageNamesSeekSQL, string(langsJSON), string(namesJSON), "repo", s.viewGen)
 	t.Logf("repo+languages plan: %s", plan)
-	require.Contains(t, plan, "nodes_by_repo_language_name (repo_prefix=? AND language=? AND name=?)")
+	require.Contains(t, plan, "nodes_by_repo_language_name (repo_prefix=? AND language=? AND view_gen=? AND name=?)")
 	plan = planOf(t, s, repoNamesSeekSQL, string(namesJSON), s.viewGen, "repo")
 	t.Logf("repo plan: %s", plan)
-	require.Contains(t, plan, "(name=? AND view_gen=?)")
+	require.Contains(t, plan, "(view_gen=? AND name=?)")
 	require.NotContains(t, plan, "nodes_by_repo (")
 
 	// Parity with the IN-list reads.

@@ -357,7 +357,7 @@ func TestEdgeEndpointProjectionPlanLock(t *testing.T) {
 				name:   "node_names",
 				query:  nodeNamesByIDsPrefix + inPlaceholders(len(ids)) + `) AND view_gen = ?`,
 				args:   namesArgs,
-				want:   "USING PRIMARY KEY (id=? AND view_gen=?)",
+				want:   "USING PRIMARY KEY (view_gen=? AND id=?)",
 				forbid: []string{"SCAN nodes"},
 			},
 			{

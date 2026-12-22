@@ -30,7 +30,7 @@ func TestSweepPlanLocks(t *testing.T) {
 			name:     "get_node_by_qual",
 			query:    `SELECT ` + lookupNodeCols + ` FROM nodes WHERE qual_name = ? AND qual_name <> '' AND view_gen = ? ORDER BY id LIMIT 1`,
 			planArgs: []any{"pkg.Handler", baseViewGeneration},
-			want:     []string{"nodes_by_qual (qual_name=?)"},
+			want:     []string{"nodes_by_qual (qual_name=? AND view_gen=?)"},
 			forbid:   []string{"SCAN nodes"},
 		},
 		{
@@ -43,7 +43,7 @@ func TestSweepPlanLocks(t *testing.T) {
 			query: edgeExactDeleteByIdentitySQL("(?,?,?,?,?),(?,?,?,?,?),(?,?,?,?,?)"),
 			args:  16,
 			want: []string{
-				"SEARCH e USING COVERING INDEX sqlite_autoindex_edges_1 (from_id=? AND to_id=? AND kind=? AND file_path=? AND line=? AND view_gen=?)",
+				"SEARCH e USING COVERING INDEX sqlite_autoindex_edges_1 (view_gen=? AND from_id=? AND to_id=? AND kind=? AND file_path=? AND line=?)",
 			},
 			forbid: []string{"SCAN edges", "SCAN e"},
 		},
@@ -205,7 +205,7 @@ func TestAdjacencyPlanLocksDuringBulkLoad(t *testing.T) {
 			// has to be built.
 			name:   "out_edges_ordered_bulk_load",
 			query:  `SELECT ` + lookupEdgeCols + ` FROM edges WHERE from_id = ? AND view_gen = ? ORDER BY line, id`,
-			want:   []string{"SEARCH edges USING INDEX sqlite_autoindex_edges_1 (from_id=?)", "USE TEMP B-TREE FOR ORDER BY"},
+			want:   []string{"SEARCH edges USING INDEX sqlite_autoindex_edges_1 (view_gen=? AND from_id=?)", "USE TEMP B-TREE FOR ORDER BY"},
 			forbid: []string{"SCAN edges"},
 		},
 		{

@@ -81,7 +81,7 @@ func TestIdentityListPlansLockedAfterSmallCorpusGrowth(t *testing.T) {
 				for _, st := range statements {
 					t.Run(st.name, func(t *testing.T) {
 						plan := strings.Join(explainOnConn(t, ctx, conn, st.query, st.args...), "\n")
-						require.Contains(t, plan, "(from_id=? AND to_id=? AND kind=? AND file_path=? AND line=? AND view_gen=?)", "%s", plan)
+						require.Contains(t, plan, "(view_gen=? AND from_id=? AND to_id=? AND kind=? AND file_path=? AND line=?)", "%s", plan)
 						require.NotContains(t, plan, "edges_by_from_line (view_gen=?)", "%s", plan)
 					})
 				}

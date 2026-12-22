@@ -143,7 +143,7 @@ func TestFindExistingEdgeEndpointsPlanUsesExactIndexWithoutSorter(t *testing.T) 
 		t.Fatalf("bounded exact endpoint query scans/sorts edges:\n%s", plan)
 	}
 	if !strings.Contains(plan, "USING COVERING INDEX SQLITE_AUTOINDEX_EDGES_1") ||
-		!strings.Contains(plan, "(FROM_ID=? AND TO_ID=? AND KIND=?)") {
+		!strings.Contains(plan, "(VIEW_GEN=? AND FROM_ID=? AND TO_ID=? AND KIND=?)") {
 		t.Fatalf("bounded exact endpoint query did not use the exact covering edge key:\n%s", plan)
 	}
 }

@@ -14,7 +14,7 @@ import (
 // JOIN pins that order: when the planner statistics were taken while the
 // store was tiny, a plain JOIN scans the generation per identity instead.
 //
-// The generation is the sixth and last column of that key, so binding it after
+// The generation is the first column of that key; binding it after
 // the five identity columns completes the seek instead of demoting it to a
 // filter. Callers bind it once, after the VALUES arguments.
 func edgeExactDeleteByIdentitySQL(values string) string {

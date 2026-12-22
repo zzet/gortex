@@ -583,3 +583,30 @@ func healPlannerStats(db *sql.DB) (repaired bool, reason string) {
 	log.Printf("store_sqlite: planner stats repair reason=%s elapsed=%s", reason, time.Since(started))
 	return true, reason
 }
+
+// pinGenerationKeyStats records, for each key that leads with view_gen and has
+// no row in sqlite_stat1, that one generation is a large share of its table.
+// Without a row the planner assumes an equality on the first column selects
+// about ten rows, and answers a lookup by file, repository or endpoint by
+// walking the whole generation on the primary key or the covering dedup key. A
+// later ANALYZE of the same index replaces the row. It runs before any read
+// pool opens, so every connection plans with it.
+func pinGenerationKeyStats(db *sql.DB) error {
+	const rows, perGeneration = 2_000_000, 1_000_000
+	if _, err := db.Exec(`ANALYZE sqlite_schema`); err != nil { // creates sqlite_stat1
+		return err
+	}
+	for _, key := range []struct{ table, index, rest string }{
+		{"nodes", "nodes", "1"},
+		{"nodes", "nodes_by_name", "2 1 1 1 1 1 1"},
+		{"edges", "sqlite_autoindex_edges_1", "5 2 1 1 1"},
+	} {
+		if _, err := db.Exec(`INSERT INTO sqlite_stat1(tbl, idx, stat) SELECT ?1, ?2, ?3
+WHERE NOT EXISTS (SELECT 1 FROM sqlite_stat1 WHERE tbl = ?1 AND idx = ?2)`,
+			key.table, key.index, fmt.Sprintf("%d %d %s", rows, perGeneration, key.rest)); err != nil {
+			return err
+		}
+	}
+	_, err := db.Exec(`ANALYZE sqlite_schema`)
+	return err
+}

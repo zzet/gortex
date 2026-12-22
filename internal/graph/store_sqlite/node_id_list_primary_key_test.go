@@ -272,7 +272,7 @@ func TestNodeIDListReadsPlanLock(t *testing.T) {
 			for _, q := range statements[r.name] {
 				plan := planOfUnbound(t, base, q)
 				t.Logf("%-40s %-62s %s", state.name, r.name, plan)
-				require.Contains(t, plan, "SEARCH nodes USING PRIMARY KEY (id=? AND view_gen=?)", "%s under %s: %s", r.name, state.name, q)
+				require.Contains(t, plan, "SEARCH nodes USING PRIMARY KEY (view_gen=? AND id=?)", "%s under %s: %s", r.name, state.name, q)
 				require.NotContains(t, plan, "nodes_by_generation", "%s under %s: %s", r.name, state.name, q)
 				require.NotContains(t, plan, "TEMP B-TREE", "%s under %s: %s", r.name, state.name, q)
 			}
@@ -297,7 +297,7 @@ func TestNodesPrimaryKeyIndexNamePlanLock(t *testing.T) {
 		columns = append(columns, column)
 	}
 	require.NoError(t, rows.Err())
-	require.Equal(t, []string{"id", "view_gen"}, columns)
+	require.Equal(t, []string{"view_gen", "id"}, columns)
 }
 
 // The generation re-key rebuilds nodes under another name and renames it; the

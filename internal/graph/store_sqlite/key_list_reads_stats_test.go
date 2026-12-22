@@ -110,8 +110,8 @@ func requireNameLookupPlansSeek(t *testing.T, s *Store, state string, names []st
 	repoPlan := planOf(t, s, repoNamesSeekSQL, string(namesJSON), s.viewGen, "repo")
 	langPlan := planOf(t, s, repoLanguageNamesSeekSQL, string(langsJSON), string(namesJSON), "repo", s.viewGen)
 	t.Logf("%s:\n repo_names: %s\n repo_language_names: %s", state, repoPlan, langPlan)
-	require.Contains(t, repoPlan, "nodes_by_name (name=? AND view_gen=?)", state)
-	require.Contains(t, langPlan, "nodes_by_repo_language_name (repo_prefix=? AND language=? AND name=?)", state)
+	require.Contains(t, repoPlan, "nodes_by_name (view_gen=? AND name=?)", state)
+	require.Contains(t, langPlan, "nodes_by_repo_language_name (repo_prefix=? AND language=? AND view_gen=? AND name=?)", state)
 }
 
 // smallStoreStats writes 4 files of the graph, runs the store's own refresh

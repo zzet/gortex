@@ -1115,6 +1115,10 @@ func openStore(path string, current int, migrations []schemaMigration, o openOpt
 		_ = db.Close()
 		return nil, fmt.Errorf("sqlite core index: %w", err)
 	}
+	if err := pinGenerationKeyStats(db); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("sqlite generation key statistics: %w", err)
+	}
 	if plan.stamp {
 		hook.at(upgradeIndexRecreation, current)
 	}

@@ -67,7 +67,7 @@ func TestRepoStatsExactEdgeCounts(t *testing.T) {
 	require.Same(t, s.stmtAllRepoCountsEdges, s.repoEdgeCountsStmt(t.Context()))
 	fallbackPlan := sqliteExplainPlan(t, s.db, generationRepoStatsEdgesSQL, 0)
 	require.Contains(t, fallbackPlan, "SEARCH e USING INDEX edges_by_generation (view_gen=?)")
-	require.Contains(t, fallbackPlan, "SEARCH n USING PRIMARY KEY (id=? AND view_gen=?)")
+	require.Contains(t, fallbackPlan, "SEARCH n USING PRIMARY KEY (view_gen=? AND id=?)")
 	checkCounts()
 
 	// Restoring an adjacency index re-enables the dense plan; empty edge or

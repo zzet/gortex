@@ -451,16 +451,9 @@ func scopedNodeProjectionQuery(
 		return "", nil, false
 	}
 	if haveRepos && !haveFiles && kind != "" && len(repoPrefixes) == 1 && repoPrefixes[0] != "" {
-		generationColumn := "n.view_gen"
-		if viewGen == baseViewGeneration && (kind == string(graph.KindFile) || kind == string(graph.KindContract)) {
-			// The base repository contains many ordinary symbols beside its
-			// sparse file/contract kinds. Keep generation equality exact but
-			// drive this cursor from the existing repo/kind keyset index.
-			generationColumn = "+n.view_gen"
-		}
 		query := `SELECT ` + qualifiedNodeColumns("n", columns) +
 			` FROM nodes AS n` +
-			` WHERE n.repo_prefix = ? AND n.kind = ? AND ` + generationColumn + ` = ?` +
+			` WHERE n.repo_prefix = ? AND n.kind = ? AND n.view_gen = ?` +
 			` AND n.id > ? ORDER BY n.id LIMIT ?`
 		return query, []any{repoPrefixes[0], kind, viewGen}, true
 	}
@@ -525,7 +518,7 @@ func scopedBaseFileRepoUnionQuery(reposJSON, columns, kind string, viewGen int64
 		name := "repo_" + strconv.Itoa(i)
 		ctes = append(ctes, name+` AS (SELECT `+qualifiedNodeColumns("n", columns)+
 			` FROM nodes AS n WHERE n.repo_prefix = `+parameter(i+1)+
-			` AND n.kind = `+kindParam+` AND +n.view_gen = `+generationParam+
+			` AND n.kind = `+kindParam+` AND n.view_gen = `+generationParam+
 			` AND n.id > `+cursorParam+` ORDER BY n.id LIMIT `+limitParam+`)`)
 		arms = append(arms, `SELECT * FROM `+name)
 		args = append(args, repo)

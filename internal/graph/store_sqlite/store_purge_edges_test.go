@@ -142,12 +142,7 @@ SELECT 100000+i*3, 'other', CASE WHEN i >= ?2 AND i < 2*?2 THEN 'kept' ELSE '0' 
 						require.NotContains(t, detail, "SCAN edges", "full edges scan: %s", shape)
 					}
 					switch {
-					case strings.HasPrefix(statement.query, "DELETE FROM edges WHERE from_id IN ("):
-						fromStatements++
-						require.NotEmpty(t, statement.args)
-						require.LessOrEqual(t, len(statement.args), 900)
-						require.Contains(t, strings.Join(statement.plan, "\n"), "SEARCH edges")
-					case strings.HasPrefix(statement.query, "DELETE FROM edges WHERE id > ? AND id <= ? AND to_id IN ("):
+					case strings.HasPrefix(statement.query, "DELETE FROM edges WHERE id > ? AND id <= ? AND"):
 						toStatements++
 						require.Len(t, statement.args, 2)
 						require.Equal(t, previousUpper, statement.args[0], "ranges must be contiguous")

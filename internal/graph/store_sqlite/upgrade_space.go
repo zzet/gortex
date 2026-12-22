@@ -6,6 +6,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"slices"
 
 	"github.com/zzet/gortex/internal/platform"
 )
@@ -35,6 +36,9 @@ const (
 	// with their indexes are about 80% of a real store) writes more than
 	// that and must raise this share.
 	upgradeRewritePercent = 50
+	// upgradeTableRewritePercent is the share for a transition with a step
+	// that copies a core graph table with its indexes.
+	upgradeTableRewritePercent = 120
 	// upgradeAdditiveStepPercent is the share of live pages each explicitly
 	// additive step (one that preserves analysis: a single new or reshaped
 	// index) is assumed to write, capped at upgradeRewritePercent in total.
@@ -157,6 +161,9 @@ func estimateUpgradeSpace(stats storeSpaceStats, pending []schemaMigration) upgr
 	percent := uint64(upgradeRewritePercent)
 	if additiveOnly(pending) {
 		percent = min(uint64(len(pending))*upgradeAdditiveStepPercent, upgradeRewritePercent)
+	}
+	if slices.ContainsFunc(pending, func(m schemaMigration) bool { return m.rewritesGraph }) {
+		percent = upgradeTableRewritePercent
 	}
 	written := (stats.livePages()*percent + 99) / 100
 	est := upgradeSpaceEstimate{Headroom: upgradeSpaceHeadroom}

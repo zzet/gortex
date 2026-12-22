@@ -40,7 +40,7 @@ func TestAnOwedPlannerStatsRefreshRunsAtTheLoadBoundaryOnly(t *testing.T) {
 	require.True(t, h.Reason == "no_stats" || strings.HasPrefix(h.Reason, "missing:"), "reason=%q", h.Reason)
 	_, ok := statRowFor(t, s, "nodes_by_name")
 	require.True(t, ok, "no statistics row for nodes_by_name after the refresh")
-	require.Contains(t, planOfUnboundReads(t, s, names), "nodes_by_name (name=? AND view_gen=?)")
+	require.Contains(t, planOfUnboundReads(t, s, names), "nodes_by_name (view_gen=? AND name=?)")
 }
 
 // planOfUnboundReads is the plan of the repository name lookup.

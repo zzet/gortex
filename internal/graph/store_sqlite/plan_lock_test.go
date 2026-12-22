@@ -107,7 +107,7 @@ func TestHotQueryPlansLocked(t *testing.T) {
 			name:   "repo_node_ids_by_kinds",
 			query:  repoNodeIDsByKindsQuery(),
 			args:   3,
-			want:   []string{"nodes_by_repo_kind (repo_prefix=? AND kind=?)"},
+			want:   []string{"nodes_by_repo_kind (repo_prefix=? AND kind=? AND view_gen=?)"},
 			forbid: []string{"SCAN n", "USE TEMP B-TREE"},
 		},
 		{

@@ -208,9 +208,9 @@ func writeBatchUpdatePlanLockStats(t *testing.T, ctx context.Context, conn *sql.
 }
 
 const (
-	edgeIdentitySeek = "sqlite_autoindex_edges_1 (from_id=? AND to_id=? AND kind=? AND file_path=? AND line=? AND view_gen=?)"
+	edgeIdentitySeek = "sqlite_autoindex_edges_1 (view_gen=? AND from_id=? AND to_id=? AND kind=? AND file_path=? AND line=?)"
 	edgeRowidSeek    = "SEARCH edges USING INTEGER PRIMARY KEY (rowid=?)"
-	nodeKeySeek      = "USING PRIMARY KEY (id=? AND view_gen=?)"
+	nodeKeySeek      = "USING PRIMARY KEY (view_gen=? AND id=?)"
 )
 
 func assertBatchUpdatePlansLocked(t *testing.T, ctx context.Context, conn *sql.Conn, fixture batchUpdatePlanLockFixture, viewGen int64) {

@@ -86,7 +86,7 @@ const coldFTSMergePages = 64
 //   - nodes_by_qual: resolver lookups use INDEXED BY and must fail closed
 //     rather than scan the full nodes table. Keeping the compact partial index
 //     live preserves that contract during every bulk-load phase.
-//   - the edges UNIQUE(from_id, …, view_gen) table constraint and every WITHOUT ROWID
+//   - the edges UNIQUE(view_gen, from_id, …) table constraint and every WITHOUT ROWID
 //     primary-key index: not standalone indexes; they cannot be dropped while
 //     the table/constraint exists.
 //   - edges_external (partial): a tiny index over external-call terminals,
@@ -104,11 +104,11 @@ const (
 // carried id as its implicit suffix, defining same-name enumeration order.
 // workspace_id and project_id let a workspace- or project-scoped exact-name
 // ID step test ownership on the index instead of reading each table row.
-const nodesByNameIndexDDL = `CREATE INDEX IF NOT EXISTS nodes_by_name ON nodes(name, view_gen, id, repo_prefix, kind, file_path, workspace_id, project_id)`
+const nodesByNameIndexDDL = `CREATE INDEX IF NOT EXISTS nodes_by_name ON nodes(view_gen, name, id, repo_prefix, kind, file_path, workspace_id, project_id)`
 
 // nodesByNameIndexColumns is nodesByNameIndexDDL's key, which the v38 and
 // v46 steps compare against the installed index.
-var nodesByNameIndexColumns = []string{"name", "view_gen", "id", "repo_prefix", "kind", "file_path", "workspace_id", "project_id"}
+var nodesByNameIndexColumns = []string{"view_gen", "name", "id", "repo_prefix", "kind", "file_path", "workspace_id", "project_id"}
 
 // Keep the corpus grouping prefix and cover RepoStatsContext in the same scan.
 const nodesStatsHistogramIndexDDL = `CREATE INDEX IF NOT EXISTS nodes_stats_histogram ON nodes(view_gen, kind, language, repo_prefix)`
@@ -130,7 +130,7 @@ var bulkDroppableIndexes = []bulkDroppableIndex{
 	// language family, and a bounded page of names. Keep the key minimal: kind
 	// is not a query predicate and WITHOUT ROWID secondary indexes already
 	// carry the primary-key id. The partial predicate excludes nameless nodes.
-	{"nodes_by_repo_language_name", `CREATE INDEX IF NOT EXISTS nodes_by_repo_language_name ON nodes(repo_prefix, language, name, view_gen) WHERE name <> ''`},
+	{"nodes_by_repo_language_name", `CREATE INDEX IF NOT EXISTS nodes_by_repo_language_name ON nodes(repo_prefix, language, view_gen, name) WHERE name <> ''`},
 	{"edges_by_from", `CREATE INDEX IF NOT EXISTS edges_by_from ON edges(view_gen, from_id, kind)`},
 	// Site-shaped candidate probes (guard rehydration, resolve-job liveness,
 	// edge identity lookups) constrain (from_id, line). Without a line-bearing
@@ -194,7 +194,7 @@ var bulkAlwaysLiveIndexes = []bulkDroppableIndex{
 	// repo_prefix <> '', so a partial index is structurally unusable there —
 	// which is precisely why the partial nodes_by_repo never served these
 	// queries and they fell back to kind-range scans. WITHOUT ROWID keys
-	// make each entry (repo_prefix, kind, id, view_gen), so ID projections
+	// make each entry (repo_prefix, kind, view_gen, id), so ID projections
 	// are index-only.
 	{"nodes_by_repo_kind", `CREATE INDEX IF NOT EXISTS nodes_by_repo_kind ON nodes(repo_prefix, kind)`},
 	{nodesByGenerationIndexName, nodesByGenerationIndexDDL},

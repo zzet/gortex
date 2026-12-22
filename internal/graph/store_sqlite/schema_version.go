@@ -36,7 +36,7 @@ import (
 // index changes in a way an old on-disk DB would not already have, and append a
 // matching schemaMigrations entry describing how to bring an older store
 // forward (in place, or by rebuild).
-const currentSchemaVersion = 50
+const currentSchemaVersion = 51
 
 // repoWorkOutstandingSchemaVersion is the step that adds repo_work_outstanding.
 // The step and currentSchemaVersion both name it, so placing the step after a
@@ -59,6 +59,9 @@ type schemaMigration struct {
 	// Explicit opt-in for a mechanically additive step that cannot change
 	// graph or derived-analysis meaning. Defaults remain conservative.
 	preserveAnalysis bool
+	// rewritesGraph marks a step that copies a core graph table; the
+	// free-space precheck sizes it at upgradeTableRewritePercent.
+	rewritesGraph bool
 }
 
 // MigrationPhase identifies one observable boundary in an in-place schema
@@ -166,6 +169,7 @@ var schemaMigrations = []schemaMigration{
 	{version: 48, name: "cover exact repository node histograms", inPlace: widenStatsHistogramIndex, preserveAnalysis: true},
 	{version: repoWorkOutstandingSchemaVersion, name: "record outstanding repository work", inPlace: createRepoWorkOutstanding, preserveAnalysis: true},
 	{version: 50, name: "persist checkout last use", inPlace: createCheckoutUse, preserveAnalysis: true},
+	{version: 51, name: "keep one generation's graph rows together", inPlace: keepGenerationRowsTogether, preserveAnalysis: true, rewritesGraph: true},
 }
 
 // renameBuiltinStubLanguages gives stored builtin stubs the language names
@@ -658,7 +662,43 @@ func keyGraphCoreByViewGeneration(tx *sql.Tx) error {
 	return createGraphCoreIndexes(tx)
 }
 
-// rebuildNodesAtBaseGeneration replaces nodes with an (id, view_gen)-keyed table
+// keepGenerationRowsTogether moves view_gen ahead of the row identity in the
+// nodes primary key, the edges dedup constraint and the node name indexes.
+// Behind the identity it interleaved every generation's copy of a row, so
+// writing or deleting one small generation dirtied about one leaf per row in
+// each of them. Ahead of it, a generation's rows are adjacent and share leaves.
+//
+// Neither key can be altered in place, so both tables are copied once, every
+// row at the generation it already has. Dropping them drops their indexes,
+// rebuilt here, and their row-counter triggers, which EnsureRowCounters
+// reinstalls and reseeds. A table whose key already leads with view_gen (a
+// fresh store, or one the v16 step just built) is kept.
+func keepGenerationRowsTogether(tx *sql.Tx) error {
+	var nodesLead, edgesLead bool
+	if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM pragma_table_info('nodes') WHERE name = ? AND pk = 1)`,
+		viewGenColumnName).Scan(&nodesLead); err != nil {
+		return err
+	}
+	if err := tx.QueryRow(`SELECT EXISTS(
+SELECT 1 FROM pragma_index_list('edges') AS il
+JOIN pragma_index_info(il.name) AS ii
+WHERE il.origin = 'u' AND ii.seqno = 0 AND ii.name = ?)`, viewGenColumnName).Scan(&edgesLead); err != nil {
+		return err
+	}
+	if !nodesLead {
+		if err := rebuildNodesTable(tx, viewGenColumnName, viewGenColumnName+", id"); err != nil {
+			return fmt.Errorf("nodes: %w", err)
+		}
+	}
+	if !edgesLead {
+		if err := rebuildEdgesTable(tx, viewGenColumnName, "id"); err != nil {
+			return fmt.Errorf("edges: %w", err)
+		}
+	}
+	return createGraphCoreIndexes(tx)
+}
+
+// rebuildNodesAtBaseGeneration replaces nodes with a generation-keyed table
 // holding the same rows at generation 0.
 //
 // The replacement is created from the canonical body and then reconciled by the
@@ -682,6 +722,13 @@ func rebuildNodesAtBaseGeneration(tx *sql.Tx) error {
 	if count > 0 {
 		return nil
 	}
+	return rebuildNodesTable(tx, "0", "")
+}
+
+// rebuildNodesTable copies nodes into a table of the canonical body and takes
+// its place. generation is the SQL expression each copied row's view_gen comes
+// from; orderBy, when set, is the order rows are copied in.
+func rebuildNodesTable(tx *sql.Tx, generation, orderBy string) error {
 	const rebuilt = "nodes_view_gen_rebuild"
 	if _, err := tx.Exec(`CREATE TABLE ` + rebuilt + nodesTableBody); err != nil {
 		return err
@@ -696,7 +743,7 @@ func rebuildNodesAtBaseGeneration(tx *sql.Tx) error {
 	if err != nil {
 		return err
 	}
-	if err := copyRowsAtBaseGeneration(tx, "nodes", rebuilt, columns); err != nil {
+	if err := copyGraphRows(tx, "nodes", rebuilt, columns, generation, orderBy); err != nil {
 		return err
 	}
 	if _, err := tx.Exec(`DROP TABLE nodes`); err != nil {
@@ -733,6 +780,11 @@ WHERE il.origin = 'u' AND ii.name = ?`, viewGenColumnName).Scan(&keyed); err != 
 	if keyed > 0 {
 		return nil
 	}
+	return rebuildEdgesTable(tx, "0", "")
+}
+
+// rebuildEdgesTable is rebuildNodesTable for edges; row ids are kept.
+func rebuildEdgesTable(tx *sql.Tx, generation, orderBy string) error {
 	var sequence sql.NullInt64
 	if err := tx.QueryRow(`SELECT seq FROM sqlite_sequence WHERE name = 'edges'`).Scan(&sequence); err != nil &&
 		!errors.Is(err, sql.ErrNoRows) {
@@ -749,7 +801,7 @@ WHERE il.origin = 'u' AND ii.name = ?`, viewGenColumnName).Scan(&keyed); err != 
 	if err != nil {
 		return err
 	}
-	if err := copyRowsAtBaseGeneration(tx, "edges", rebuilt, columns); err != nil {
+	if err := copyGraphRows(tx, "edges", rebuilt, columns, generation, orderBy); err != nil {
 		return err
 	}
 	if _, err := tx.Exec(`DROP TABLE edges`); err != nil {
@@ -826,13 +878,17 @@ func sharedCopyColumns(tx *sql.Tx, source, destination string) ([]string, error)
 	return shared, nil
 }
 
-// copyRowsAtBaseGeneration moves every row across at generation 0 through an
-// explicit column list — never SELECT *, which would silently depend on column
-// order matching between two independently built tables.
-func copyRowsAtBaseGeneration(tx *sql.Tx, source, destination string, columns []string) error {
+// copyGraphRows moves every row across through an explicit column list — never
+// SELECT *, which would silently depend on column order matching between two
+// independently built tables.
+func copyGraphRows(tx *sql.Tx, source, destination string, columns []string, generation, orderBy string) error {
 	list := strings.Join(columns, ", ")
-	_, err := tx.Exec(`INSERT INTO ` + destination + ` (` + viewGenColumnName + `, ` + list + `)
-SELECT 0, ` + list + ` FROM ` + source)
+	query := `INSERT INTO ` + destination + ` (` + viewGenColumnName + `, ` + list + `)
+SELECT ` + generation + `, ` + list + ` FROM ` + source
+	if orderBy != "" {
+		query += ` ORDER BY ` + orderBy
+	}
+	_, err := tx.Exec(query)
 	return err
 }
 

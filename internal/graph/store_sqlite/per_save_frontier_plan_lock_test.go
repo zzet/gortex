@@ -194,7 +194,7 @@ func assertCrossRepoEndpointPrimaryKeys(t *testing.T, label string, plan []strin
 	t.Helper()
 	joined := strings.Join(plan, "\n")
 	for _, alias := range []string{"nf", "nt"} {
-		if !strings.Contains(joined, "SEARCH "+alias+" USING PRIMARY KEY (id=? AND view_gen=?)") {
+		if !strings.Contains(joined, "SEARCH "+alias+" USING PRIMARY KEY (view_gen=? AND id=?)") {
 			t.Errorf("%s: endpoint %s does not seek the primary key:\n%s", label, alias, joined)
 		}
 	}

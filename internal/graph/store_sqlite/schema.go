@@ -891,15 +891,14 @@ const nodesTableBody = ` (
     data_class    TEXT,
     clone_sig     TEXT,
     meta          BLOB,
-    PRIMARY KEY (id, view_gen)
+    PRIMARY KEY (view_gen, id)
 ) WITHOUT ROWID`
 
 // edgesTableBody is the same arrangement for edges. The synthetic AUTOINCREMENT
 // primary key is unchanged — it names a physical row, not a logical edge — and
-// the logical dedup key gains view_gen, again as its last column, so the same
-// edge may exist once per generation while a five-column identity probe still
-// seeks the key's prefix. The promoted and generated columns are added by
-// ensureEdgeColumns.
+// the logical dedup key gains view_gen, again as its first column, so the same
+// edge may exist once per generation and one generation's keys are adjacent. The
+// promoted and generated columns are added by ensureEdgeColumns.
 const edgesTableBody = ` (
     id               INTEGER PRIMARY KEY AUTOINCREMENT,
     from_id          TEXT NOT NULL,
@@ -914,7 +913,7 @@ const edgesTableBody = ` (
     cross_repo       INTEGER NOT NULL DEFAULT 0,
     ` + edgeViewGenColumnDDL + `,
     meta             BLOB,
-    UNIQUE(from_id, to_id, kind, file_path, line, view_gen)
+    UNIQUE(view_gen, from_id, to_id, kind, file_path, line)
 )`
 
 // nodesByQualIndexSQL backs GetNodeByQualName. Qualified names are
