@@ -29,6 +29,15 @@ type CommitLayerRequest struct {
 	// build remains valid even when nobody has its tree checked out; a
 	// coordinator can instead abandon work its checkout no longer needs.
 	checkNeeded func(context.Context) error
+	// checkResumedReady revalidates a resumed commit flight immediately before
+	// reaching the publication commit point.
+	checkResumedReady func(context.Context) error
+	// resumeSlot carries an in-process suspended commitBuildFlight across
+	// cooperative background lane yields. Ref-view builds leave it nil.
+	resumeSlot **commitBuildFlight
+	// allowAdoptGen names a pre-pass WAL-refused reservation retained by the
+	// same coordinator in this process (#2135).
+	allowAdoptGen int64
 
 	// Identity names the generation. GenerationKind and TreeOID are stamped by
 	// the builder from the request's own fields, so a caller cannot name one
@@ -68,6 +77,12 @@ func (b *SparseGenerationBuilder) BuildCommitLayer(
 	if err := b.validateCommitLayer(&req); err != nil {
 		return 0, BuildReport{}, err
 	}
+	if req.resumeSlot != nil && *req.resumeSlot != nil {
+		id, report, fallbackFresh, err := b.resumeCommitBuildFlight(ctx, req, *req.resumeSlot)
+		if !fallbackFresh {
+			return id, report, err
+		}
+	}
 	changes, err := diffTreeChanges(ctx, req.RepoDir, req.BaseTreeOID, req.TargetTreeOID)
 	if err != nil {
 		return 0, BuildReport{}, err
@@ -86,15 +101,18 @@ func (b *SparseGenerationBuilder) BuildCommitLayer(
 	identity.TreeOID = req.TargetTreeOID
 
 	build := BuildRequest{
-		checkNeeded: req.checkNeeded,
-		Identity:    identity,
-		Base:        req.Base,
-		Target:      target,
-		Changes:     changes,
-		RootPath:    req.RootPath,
-		RepoPrefix:  req.RepoPrefix,
-		WorkspaceID: req.WorkspaceID,
-		ProjectID:   req.ProjectID,
+		checkNeeded:       req.checkNeeded,
+		checkResumedReady: req.checkResumedReady,
+		resumeSlot:        req.resumeSlot,
+		allowAdoptGen:     req.allowAdoptGen,
+		Identity:          identity,
+		Base:              req.Base,
+		Target:            target,
+		Changes:           changes,
+		RootPath:          req.RootPath,
+		RepoPrefix:        req.RepoPrefix,
+		WorkspaceID:       req.WorkspaceID,
+		ProjectID:         req.ProjectID,
 	}
 	if enrichesWorkingCopy(identity) {
 		build.committedTypecheck = &committedTypecheckStage{CheckoutID: identity.CheckoutID}
