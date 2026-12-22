@@ -86,15 +86,16 @@ func (b *SparseGenerationBuilder) BuildCommitLayer(
 	identity.TreeOID = req.TargetTreeOID
 
 	build := BuildRequest{
-		checkNeeded: req.checkNeeded,
-		Identity:    identity,
-		Base:        req.Base,
-		Target:      target,
-		Changes:     changes,
-		RootPath:    req.RootPath,
-		RepoPrefix:  req.RepoPrefix,
-		WorkspaceID: req.WorkspaceID,
-		ProjectID:   req.ProjectID,
+		checkNeeded:  req.checkNeeded,
+		Identity:     identity,
+		Base:         req.Base,
+		Target:       target,
+		Changes:      changes,
+		readBaseFile: gitTreeFileReader(req.RepoDir, req.BaseTreeOID),
+		RootPath:     req.RootPath,
+		RepoPrefix:   req.RepoPrefix,
+		WorkspaceID:  req.WorkspaceID,
+		ProjectID:    req.ProjectID,
 	}
 	if enrichesWorkingCopy(identity) {
 		build.committedTypecheck = &committedTypecheckStage{CheckoutID: identity.CheckoutID}

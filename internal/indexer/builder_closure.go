@@ -453,6 +453,9 @@ func (b *SparseGenerationBuilder) affectedClosureContext(
 	if err := b.collectDependents(ctx, req, seedNodeIDs.reverse, dependents); err != nil {
 		return nil, err
 	}
+	if err := b.collectGoModDependents(ctx, req, seedNodeIDs.goMod, dependents); err != nil {
+		return nil, err
+	}
 	clock.lap("closure_dependents")
 	// A changed file's clone counterparts are dependents: a body edit can make
 	// or break a near-duplicate pair whose other half is recorded in the
