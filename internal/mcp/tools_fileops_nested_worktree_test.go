@@ -75,6 +75,14 @@ func TestResolveFilePath_WorkspaceRelativeNestedWorktree(t *testing.T) {
 		require.NoDirExists(t, filepath.Join(mainCheckout, ".worktrees"))
 	})
 
+	t.Run("nested repository inside the sibling stays in the sibling", func(t *testing.T) {
+		nested := filepath.Join(feature, "vendor", "lib")
+		gitInitWorktreeRepo(t, nested)
+		abs, _, err := srv.resolveFilePath(ctx, prefix+"/.worktrees/feature/vendor/lib/new.go")
+		require.NoError(t, err)
+		require.Equal(t, resolvePath(t, nested)+"/new.go", resolvePath(t, filepath.Dir(abs))+"/new.go")
+	})
+
 	t.Run("path into the bare clone folder keeps the tracked root", func(t *testing.T) {
 		abs, _, err := srv.resolveFilePath(ctx, prefix+"/stray/README.md")
 		require.NoError(t, err)

@@ -237,10 +237,11 @@ func siblingCheckoutPath(ctx context.Context, rawPath, prefix, rootJoined, root 
 		if _, err := os.Lstat(filepath.Join(dir, ".git")); err != nil {
 			continue
 		}
-		if !indexer.ResolveWorktree(dir).IsWorktree || !sameGitFamily(dir, root) {
-			return "", false
+		// A submodule or nested clone belongs to the checkout around it, so keep walking.
+		if !indexer.ResolveWorktree(dir).IsWorktree {
+			continue
 		}
-		return literal, true
+		return literal, sameGitFamily(dir, root)
 	}
 	return "", false
 }
