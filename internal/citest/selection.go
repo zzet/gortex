@@ -848,6 +848,9 @@ func (p *Planner) Validate(ctx context.Context, m Manifest, target string, packa
 	if m.Schema != manifestSchema || (m.Mode != "full" && m.Mode != "affected") || (m.Mode == "affected" && m.Deep) || m.Reason == "" || m.MacOS.Reason == "" {
 		return nil, fmt.Errorf("invalid test selection manifest")
 	}
+	if !m.MacOS.Selected && len(requiredMacOSPaths(m.MacOS.Matched)) > 0 {
+		return nil, fmt.Errorf("test selection omits macOS for a change only macOS can check")
+	}
 	if !m.ValidJobScope() {
 		return nil, fmt.Errorf("invalid test selection scope")
 	}

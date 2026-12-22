@@ -197,8 +197,8 @@ jobs:
   build-native:
     # build-onnx already builds default Linux; this job builds Windows, and
     # macOS when the plan selects it (pushes to main, nightly and manual runs,
-    # and PRs with ci:macos, ci:full or CI_FULL_TESTS), so a default PR never
-    # waits for a macOS runner.
+    # PRs with ci:macos, ci:full or CI_FULL_TESTS, and PRs that change a
+    # file only macOS can check), so an ordinary PR never waits for macOS.
     needs: plan
     if: needs.plan.outputs.scope != 'docs-only' && needs.plan.outputs.scope != 'bench-only'
     runs-on: ${{ matrix.os }}

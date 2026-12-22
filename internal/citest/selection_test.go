@@ -438,9 +438,7 @@ func TestSelectionTestInputsUseSupportedMetadata(t *testing.T) {
 			f.write(name, tc.source+"import \"testing\"\nfunc TestAdded(t *testing.T) {}\n")
 			m := f.plan(f.commit())
 			requireAffected(t, m)
-			// A macOS-only file is named in the plan; it does not add macOS jobs.
-			named := slices.ContainsFunc(m.MacOS.Matched, func(match MacOSMatch) bool { return match.Path == name })
-			if m.EmptyOK || m.MacOS.Selected || len(macOSRows(m)) != 0 || named != tc.macOS {
+			if hasMacJobs := len(macOSRows(m)) != 0; m.EmptyOK || m.MacOS.Selected != tc.macOS || hasMacJobs != tc.macOS {
 				t.Fatalf("wrong test target selection: %+v", m)
 			}
 			for _, target := range m.Targets {

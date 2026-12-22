@@ -87,17 +87,25 @@ No repository protection or security rules are changed by this trial.
 
 macOS runners are the scarcest in the pool, so a pull request runs no macOS
 job, neither the test partitions nor the macOS `build-native` build, unless
-it asks for them:
+it asks for them or changes something no other system can check:
 
 - The PR has the **`ci:macos`** label. Adding or removing it starts a new CI run.
 - The PR asks for the full suite: the **`ci:full`** label or
   `CI_FULL_TESTS=true`.
+- **Only macOS can check the build of a changed file**, on the old or the new
+  side. The planner evaluates the file name and build constraint for the three
+  runners. It selects macOS when the file builds only there (`foo_darwin.go`,
+  `//go:build darwin`), everywhere except there (`!darwin`), or when the change
+  adds an existing file to the macOS build or removes it. A file that can't be
+  read counts too.
+- A selected package builds only on macOS, even if the same PR also changes
+  portable packages. This works on affected plans, not on full ones.
+- The changed paths can't be determined, except on Dependabot updates.
 
 Nothing else selects macOS on a pull request. A PR that falls back to the full
-suite (a workflow, module or CI planner change, a Dependabot update, changed
-paths that cannot be determined) runs the full Linux and Windows suite
-without macOS. A default PR therefore never waits for a macOS runner, and the
-**CI result** gate passes without macOS rows.
+suite (a workflow, module or CI planner change, or a Dependabot update) runs the full Linux and Windows suite
+without macOS. Such a PR never waits for a macOS runner, and the **CI result**
+gate passes without macOS rows.
 
 Pushes to `main`, the nightly run and manual runs always run the macOS test
 partitions and the macOS build; a plain push leaves out only the deep-only
@@ -105,8 +113,8 @@ partitions and the macOS build; a plain push leaves out only the deep-only
 without the label shows up on `main`.
 
 The plan still checks a pull request's changed paths for macOS-sensitive ones
-and lists them in the job summary with a hint to add `ci:macos`. They do not
-select macOS on their own. A path is macOS-sensitive when it is:
+and lists them in the job summary with a hint to add `ci:macos`. Apart from
+the cases above, they do not select macOS on their own. A path is macOS-sensitive when it is:
 
 - a Go file with a darwin file suffix (`_darwin.go`, `_darwin_arm64.go`,
   `_darwin_test.go`);
@@ -130,12 +138,9 @@ select macOS on their own. A path is macOS-sensitive when it is:
 - `go.mod`, `go.sum`, `go.work` and `go.work.sum` at any depth;
 - `.github/workflows/`, `scripts/ci-*/` and `internal/citest/`.
 
-One case still selects macOS without a request: when a selected package builds
-only on macOS, the plan keeps the macOS rows and names the package, even if the
-same PR also changes portable packages, because no other job would build it.
-This check works per package. It can't see macOS-only code inside a portable
-package, or run when the plan falls back to the full suite; the path list above
-and the `ci:macos` label cover those cases.
+Code that Linux also builds can still behave differently on macOS, such as a
+`runtime.GOOS` check or a `darwin || linux` file. That stays advice: use the
+`ci:macos` label, or `main` finds it after the merge.
 
 `test-selection.json` records the decision as
 `macos: {selected, reason, label, matched_paths}`, and the job summary lists the

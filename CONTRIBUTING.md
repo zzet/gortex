@@ -160,7 +160,8 @@ See [CI test selection](docs/ci-testing.md) for full-suite fallbacks, the
 CI/dependency changes and Dependabot PRs always run the full suite.
 
 Pull requests run no macOS jobs (tests or build) unless they carry the
-`ci:macos` or `ci:full` label. When a PR changes a macOS-sensitive path
+`ci:macos` or `ci:full` label, or change a file whose build only macOS can
+check (such as `foo_darwin.go`). When a PR changes another macOS-sensitive path
 (darwin-specific or cgo Go files, `internal/platform`, path keys, the file
 watcher, daemon start and socket code, native sources, `go.mod`/`go.sum`, or
 the CI workflows and scripts), the job summary lists it; add `ci:macos` to test
