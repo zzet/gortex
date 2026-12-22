@@ -23,11 +23,14 @@ func TestCheckoutPhysicalBatchCoalescesOnlyCoveredTickets(t *testing.T) {
 		name        string
 		batches     int
 		late, extra bool
+		remaining   int // paths the first build leaves for the next one
 	}{
 		{name: "covered", batches: 2},
-		{name: "late_rider", batches: 2, late: true},
-		{name: "unrelated_dirty_path", batches: 2, extra: true},
-		{name: "over_budget", batches: 6},
+		{name: "late_rider", batches: 2, late: true, remaining: 2},
+		{name: "unrelated_dirty_path", batches: 2, extra: true, remaining: 3},
+		// Twice over: every link of a covered burst takes the burst budget,
+		// not only one that finishes it.
+		{name: "over_budget", batches: 11, remaining: 17},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := t.Context()
@@ -65,8 +68,8 @@ func TestCheckoutPhysicalBatchCoalescesOnlyCoveredTickets(t *testing.T) {
 				t.Fatalf("first build: %+v", out)
 			}
 			if tc.name != "covered" {
-				if !out.Rescheduled || out.DirtyBatchRemaining == 0 {
-					t.Fatalf("unexpected full publication: %+v", out)
+				if !out.Rescheduled || out.DirtyBatchRemaining != tc.remaining {
+					t.Fatalf("want %d paths left for the next build: %+v", tc.remaining, out)
 				}
 				for _, ticket := range tickets {
 					select {
@@ -75,7 +78,16 @@ func TestCheckoutPhysicalBatchCoalescesOnlyCoveredTickets(t *testing.T) {
 					default:
 					}
 				}
-				return
+				if tc.name != "over_budget" {
+					return
+				}
+				for _, remaining := range []int{1, 0} {
+					out = c.reconcile(withPublicationTarget(ctx, f.checkoutID, through))
+					if out.Err != nil || out.DirtyBatchRemaining != remaining {
+						t.Fatalf("want %d paths left: %+v", remaining, out)
+					}
+				}
+				c.completeCheckoutRefreshTickets(ctx, through, out)
 			}
 			if out.Rescheduled || out.DirtyBatchRemaining != 0 {
 				t.Fatalf("covered burst built in multiple generations: %+v", out)

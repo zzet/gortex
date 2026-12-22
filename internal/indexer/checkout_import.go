@@ -31,11 +31,12 @@ func (c *CheckoutCoordinator) workingTreeImportSize(ctx context.Context, changes
 		return importBatchFiles
 	}
 	// Avoid routing a chain of partial generations for one burst of edits.
-	// Bound the burst to four ordinary chunks; a larger import or a delta
-	// containing unrelated work still yields at the ordinary limit. The
-	// incremental parser keeps its own chunk caps.
+	// A link of a burst takes up to four ordinary chunks, so a larger burst
+	// yields the lane between those; a delta containing unrelated work still
+	// yields at the ordinary limit. The incremental parser keeps its own
+	// chunk caps.
 	limit := importInteractivePaths
-	if target.checkoutID != c.checkoutID || len(changes) <= limit || len(changes) > 4*limit {
+	if target.checkoutID != c.checkoutID || len(changes) <= limit {
 		return limit
 	}
 	remaining := make(map[string]struct{}, len(changes))
@@ -54,7 +55,7 @@ func (c *CheckoutCoordinator) workingTreeImportSize(ctx context.Context, changes
 			delete(remaining, file.Path)
 		}
 		if len(remaining) == 0 {
-			return len(changes)
+			return min(len(changes), 4*limit)
 		}
 	}
 	return limit
