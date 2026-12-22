@@ -35,6 +35,22 @@ func tableRows(t *testing.T, db *sql.DB, columns, table string) []string {
 	return out
 }
 
+// edgeOrder lists the edges by row id, grouped by source, kind and file.
+func edgeOrder(t *testing.T, db *sql.DB) []string {
+	t.Helper()
+	rows, err := db.Query(`SELECT printf('%s %s %s: %s@%d', from_id, kind, file_path, to_id, line) FROM edges ORDER BY from_id, kind, file_path, id`)
+	require.NoError(t, err)
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		var row string
+		require.NoError(t, rows.Scan(&row))
+		out = append(out, row)
+	}
+	require.NoError(t, rows.Err())
+	return out
+}
+
 // Whatever a replacement changes, leaving rows in place ends in the tables,
 // and the receipt, that deleting and re-adding every row ends in.
 func TestReplaceFilesEqualsRewrite(t *testing.T) {
@@ -80,17 +96,25 @@ func TestReplaceFilesEqualsRewrite(t *testing.T) {
 		{"unchanged", storedNodes, append(append([]*graph.Edge{}, storedEdges...), incoming), []*graph.Edge{incoming}, nil, 7, 2},
 		{"moved onto a neighbour's line", []*graph.Node{file, fn("B", 1, map[string]any{"clone_sig": "sig", "doc": "b"}), fn("C", 11, nil)},
 			[]*graph.Edge{storedEdges[0], call("B", "a.go::A", 3), call("B", "a.go::A", 4), call("B", "b.go::C", 5), call("C", "unresolved::X", 12), call("C", "b.go::C", 13), incoming},
-			[]*graph.Edge{incoming}, nil, 7, 7},
+			[]*graph.Edge{incoming}, nil, 6, 8},
 		{"attributes", []*graph.Node{file, fn("B", 1, map[string]any{"doc": "changed"}), fn("C", 10, nil)},
-			[]*graph.Edge{retyped, storedEdges[1], retypedAndMoved, incoming}, []*graph.Edge{incoming}, nil, 1, 0},
+			[]*graph.Edge{retyped, storedEdges[1], retypedAndMoved, incoming}, []*graph.Edge{incoming}, nil, 3, 0},
 		{"added and removed", []*graph.Node{file, storedNodes[1], fn("D", 20, nil)},
-			append(append([]*graph.Edge{}, storedEdges[:3]...), call("D", "a.go::A", 21), call("B", "a.go::A", 9)), nil, nil, 3, 0},
+			append(append([]*graph.Edge{}, storedEdges[:3]...), call("D", "a.go::A", 21), call("B", "a.go::A", 9)), nil, nil, 4, 0},
 		{"kind", []*graph.Node{file, renamed}, []*graph.Edge{storedEdges[0], incoming}, []*graph.Edge{incoming}, nil, 2, 0},
 		{"detached", storedNodes, append(append([]*graph.Edge{}, storedEdges...), incoming, storedDetached[0], detached("unresolved::X", "a.go::A", 8)),
 			[]*graph.Edge{incoming}, storedDetached, 9, 0},
+		{"call added before kept ones", storedNodes, append([]*graph.Edge{storedEdges[0], call("B", "b.go::C", 1), storedEdges[1], storedEdges[2], call("B", "unresolved::X", 3)}, append(append([]*graph.Edge{}, storedEdges[3:]...), incoming)...),
+			[]*graph.Edge{incoming}, nil, 7, 0},
+		{"call removed at the end and added at the start", storedNodes, append([]*graph.Edge{storedEdges[0], call("B", "unresolved::X", 1), storedEdges[1], storedEdges[2]}, append(append([]*graph.Edge{}, storedEdges[4:]...), incoming)...),
+			[]*graph.Edge{incoming}, nil, 7, 0},
+		{"calls swapped", storedNodes, []*graph.Edge{storedEdges[0], call("B", "a.go::A", 2), call("B", "b.go::C", 3), call("B", "a.go::A", 4), call("C", "b.go::C", 11), call("C", "unresolved::X", 12), incoming},
+			[]*graph.Edge{incoming}, nil, 5, 0},
+		{"target changed in place", storedNodes, append([]*graph.Edge{storedEdges[0], call("B", "unresolved::X", 2)}, append(append([]*graph.Edge{}, storedEdges[2:]...), incoming)...),
+			[]*graph.Edge{incoming}, nil, 7, 3},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			run := func(inPlace bool) (nodes, edges []string, receipt graph.MutationReceipt, ids map[int64]bool, writes int64) {
+			run := func(inPlace bool) (nodes, edges []string, receipt graph.MutationReceipt, ids map[int64]bool, writes int64, order []string) {
 				s, err := Open(filepath.Join(t.TempDir(), "g.sqlite"))
 				require.NoError(t, err)
 				t.Cleanup(func() { _ = s.Close() })
@@ -117,12 +141,13 @@ func TestReplaceFilesEqualsRewrite(t *testing.T) {
 				}
 				require.NoError(t, rows.Err())
 				require.NoError(t, rows.Close())
-				return tableRows(t, s.db, "*", "nodes"), tableRows(t, s.db, edgeInsertColumns, "edges"), s.EndMutationReceipt(token), ids, writes
+				return tableRows(t, s.db, "*", "nodes"), tableRows(t, s.db, edgeInsertColumns, "edges"), s.EndMutationReceipt(token), ids, writes, edgeOrder(t, s.db)
 			}
-			wantNodes, wantEdges, wantReceipt, _, _ := run(false)
-			nodes, edges, receipt, ids, writes := run(true)
+			wantNodes, wantEdges, wantReceipt, _, _, wantOrder := run(false)
+			nodes, edges, receipt, ids, writes, order := run(true)
 			require.Equal(t, wantNodes, nodes)
 			require.Equal(t, wantEdges, edges)
+			require.Equal(t, wantOrder, order, "readers that take rows in id order see the source's order")
 			wantReceipt.IncompleteReason, receipt.IncompleteReason = "", "" // names the source line
 			require.Equal(t, wantReceipt, receipt)
 			kept := 0

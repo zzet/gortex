@@ -258,3 +258,27 @@ func TestFailedReplacementLeavesFileWholeAndStale(t *testing.T) {
 		})
 	}
 }
+
+// The test-edge passes keep one edge per test and subject, at its first call.
+// An edit that puts a new call above a stored one moves it there.
+func TestEarlierCallMovesTheTestEdge(t *testing.T) {
+	const name = "lib/hub_test.go"
+	sources := replaceSources()
+	sources[name] = "package lib\n\nimport \"testing\"\n\nfunc TestOne(t *testing.T) {\n\n\tOne()\n}\n"
+	f := indexReplaceFixture(t, sources)
+	f.edit(t, name, strings.Replace(sources[name], "{\n\n", "{\n\tOne()\n", 1))
+	want := []int{6}
+	lines := func() (out []int) {
+		for _, e := range f.store.GetOutEdges("fixture/" + name + "::TestOne") {
+			if e.Kind == graph.EdgeTests {
+				out = append(out, e.Line)
+			}
+		}
+		return out
+	}
+	require.Equal(t, want, lines())
+	markTestSymbolsAndEmitEdges(f.store)
+	require.Equal(t, want, lines(), "the whole pass")
+	markTestSymbolsAndEmitEdgesScoped(f.store, map[string]bool{"fixture": true})
+	require.Equal(t, want, lines(), "the repository pass")
+}
