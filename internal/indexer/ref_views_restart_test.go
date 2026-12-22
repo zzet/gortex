@@ -9,6 +9,8 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/stretchr/testify/require"
+
 	"github.com/zzet/gortex/internal/gitstate"
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
 )
@@ -76,9 +78,46 @@ func (f *restartableRefViewFixture) reopen() {
 	f.catalog = store.Catalog()
 }
 
-// TestRefViewRestartReusesReadyGenerationWithoutPhysicalBuild pins the durable
-// cache contract. A fresh store and manager must adopt the ready generation
-// recorded before close; process-local build state is not required for reuse.
+func TestRefViewAliasRestartAndDisplacement(t *testing.T) {
+	f := newRestartableRefViewFixture(t)
+	publishCommittedBase(t, f.refViewFixture)
+	commit, tree := f.commitTree(builderTreeB(), "target")
+	const ref = "refs/heads/feature"
+	f.setRef(ref, commit)
+	branch, exact := f.request(ref), f.commitRequest(commit)
+	var passes atomic.Int64
+	count := func() { passes.Add(1) }
+	manager := f.certifiedManager(count, nil)
+	a := f.selectReady(manager, branch)
+	b := f.selectReady(manager, exact)
+	require.Equal(t, a.GenerationID, b.GenerationID)
+	require.NotEqual(t, a.RefViewID, b.RefViewID)
+	require.False(t, b.Built)
+	require.NoError(t, manager.Close())
+	f.reopen()
+	manager = f.certifiedManager(count, nil)
+	t.Cleanup(func() { require.NoError(t, manager.Close()) })
+	for _, req := range []RefViewRequest{exact, branch, f.commitRequest(f.recommit(commit))} {
+		hit := f.selectReady(manager, req)
+		require.False(t, hit.Built)
+		require.Equal(t, tree, hit.Resolved.TreeOID)
+		require.Equal(t, a.GenerationID, hit.GenerationID)
+	}
+	require.EqualValues(t, 1, passes.Load())
+	f.setRef(ref, builderGit(t, f.repo, "rev-parse", "main"))
+	moved := f.selectReady(manager, branch)
+	require.NotEqual(t, a.GenerationID, moved.GenerationID)
+	builderGit(t, f.repo, "update-ref", "-d", ref)
+	_, err := manager.EnsureRefView(t.Context(), branch)
+	require.ErrorIs(t, err, gitstate.ErrRefNotAvailableLocally)
+	kept := f.selectReady(manager, exact)
+	require.Equal(t, b.GenerationID, kept.GenerationID)
+	require.Equal(t, commit, kept.Resolved.CommitOID)
+	require.Equal(t, store_sqlite.ViewGenerationReady, f.generation(b.GenerationID).State)
+	require.NotEmpty(t, f.store.AtGeneration(kept.GenerationID).GetFileNodes(builderRepoPrefix+"/added.go"))
+	require.EqualValues(t, 2, passes.Load())
+}
+
 func TestRefViewRestartReusesReadyGenerationWithoutPhysicalBuild(t *testing.T) {
 	f := newRestartableRefViewFixture(t)
 	commitB, _ := f.commitTree(builderTreeB(), "B")

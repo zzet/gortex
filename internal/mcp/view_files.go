@@ -27,11 +27,9 @@ import (
 // go through the tree the view is pinned to, and a file location is reported
 // as a gortex-view:// identity rather than as a path that names nothing.
 
-// refViewWithdrawBudget bounds the one write a file read can make — the
-// withdrawal of the source capability when the object store no longer holds
-// the view's blobs. The record is best effort and the read's answer does not
-// depend on it, so waiting for a saturated writer buys nothing.
-const refViewWithdrawBudget = 2 * time.Second
+// Ref reads must not queue indefinitely behind a build to record a lost or
+// recovered source snapshot.
+const refViewProducerBudget = 2 * time.Second
 
 // refViewFiles serves file bytes out of one view's committed tree. It is built
 // per request and closed with it: the tree source spawns a git child on the
@@ -188,13 +186,43 @@ func (f *refViewFiles) withdrawLocked() {
 	// gate is held for as long as a build's transactions run, and a read that
 	// queued there would turn a missing blob into a request that never
 	// answers. The next read of the same absent object withdraws again.
-	ctx, cancel := context.WithTimeout(context.Background(), refViewWithdrawBudget)
+	ctx, cancel := context.WithTimeout(context.Background(), refViewProducerBudget)
 	defer cancel()
-	// A repeat withdrawal reports a stale guard, which is the right answer and
-	// nothing to act on: the capability is already gone.
-	_ = f.store.Catalog().WithdrawProducer(ctx, f.generationID,
-		string(graphview.CapSourceSnapshot),
-		"the object store no longer holds this view's blobs")
+	_ = f.store.Catalog().WithdrawRefSource(ctx, f.generationID)
+}
+
+// recheckRefSource verifies the entire local tree before lifting a missing-blob
+// withdrawal, not just the path this caller happens to read. A failed probe or
+// a busy writer leaves the original capability refusal in force.
+func (s *Server) recheckRefSource(ctx context.Context, view *requestView) graphview.CapabilityState {
+	f := view.files
+	if !f.available() || f.store == nil {
+		return graphview.StateUnavailable
+	}
+	catalog := f.store.Catalog()
+	guard, err := catalog.RefSourceWithdrawal(ctx, f.generationID, f.treeOID)
+	if err != nil {
+		return graphview.StateUnavailable
+	}
+	if guard != "" {
+		if err := source.VerifyGitTreeObjectsLocal(gitcmd.WithClass(ctx, gitcmd.Interactive), f.repoDir, f.treeOID); err != nil {
+			return graphview.StateUnavailable
+		}
+		writeCtx, cancel := context.WithTimeout(ctx, refViewProducerBudget)
+		err = catalog.RestoreRefSource(writeCtx, f.generationID, guard)
+		cancel()
+		if err != nil && !errors.Is(err, store_sqlite.ErrCatalogStaleGuard) {
+			return graphview.StateUnavailable
+		}
+	}
+	// Another alias may have won the guard. Recompose the pinned generation:
+	// even a successful repair cannot speak for its base's producer states.
+	fresh, err := s.materializer.MaterializeRefView(ctx, view.materialized.ID.BaseGraphID, f.generationID)
+	if err != nil {
+		return graphview.StateUnavailable
+	}
+	defer fresh.Close()
+	return fresh.Completeness.State(graphview.CapSourceSnapshot)
 }
 
 // relPath normalises a caller's path onto the tree's namespace.

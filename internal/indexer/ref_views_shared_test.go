@@ -6,11 +6,13 @@ import (
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/require"
 	"go.uber.org/zap"
 
 	"github.com/zzet/gortex/internal/config"
 	"github.com/zzet/gortex/internal/gitstate"
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
+	"github.com/zzet/gortex/internal/graphview"
 	"github.com/zzet/gortex/internal/reconcile"
 )
 
@@ -30,6 +32,63 @@ type refViewFixture struct {
 	checkoutID string
 	// treeA is the committed tree main holds, and the tree the corpus holds.
 	treeA string
+}
+
+// publishCommittedBase gives graphBase a committed, immutable owner generation.
+func publishCommittedBase(t *testing.T, f *refViewFixture) int64 {
+	t.Helper()
+	ctx := t.Context()
+	id, err := f.catalog.CreateViewGeneration(ctx, store_sqlite.ViewGeneration{
+		OwnerKind:         checkoutLayerOwnerKind,
+		GraphID:           f.graphID,
+		CheckoutID:        f.checkoutID,
+		GenerationKind:    "dedicated",
+		TreeOID:           f.treeA,
+		ConfigHash:        "demand-config",
+		ExtractorVersions: "demand-extractors",
+		ResolverVersion:   "demand-resolver",
+		State:             store_sqlite.ViewGenerationBuilding,
+		CreatedAt:         time.Now().Unix(),
+	})
+	require.NoError(t, err)
+	require.Positive(t, id)
+	require.NoError(t, f.catalog.PublishViewGeneration(ctx, id, time.Now().Unix()))
+
+	graph, found, err := f.catalog.GetDedicatedGraph(ctx, f.graphID)
+	require.NoError(t, err)
+	require.True(t, found)
+	graph.ActiveGenerationID = id
+	require.NoError(t, f.catalog.UpsertDedicatedGraph(ctx, graph))
+	return id
+}
+
+func (f *refViewFixture) certifiedManager(barrier func(), tune func(*RefViewManagerConfig)) *RefViewManager {
+	f.t.Helper()
+	return f.managerTuned(f.t, barrier, func(cfg *RefViewManagerConfig) {
+		cfg.ConfigSections = dedicatedBaseConfigSections(config.Default())
+		cfg.Leases = graphview.NewLeaseManager()
+		require.NoError(f.t, cfg.Leases.RegisterRepositoryOwner(graphview.RepositoryOwner{
+			GraphID: f.graphID, CheckoutID: f.checkoutID, RepoPrefix: builderRepoPrefix, Incarnation: "incarnation-refview",
+		}))
+		if tune != nil {
+			tune(cfg)
+		}
+	})
+}
+
+func (f *refViewFixture) commitRequest(commit string) RefViewRequest {
+	req := f.request(commit)
+	req.SelectorKind = gitstate.ViewSelectorCommit
+	return req
+}
+
+func (f *refViewFixture) selectReady(m *RefViewManager, req RefViewRequest) RefViewResult {
+	f.t.Helper()
+	result, err := m.EnsureRefView(f.t.Context(), req)
+	require.NoError(f.t, err)
+	require.Equal(f.t, store_sqlite.RefViewReady, result.State)
+	require.Positive(f.t, result.GenerationID)
+	return result
 }
 
 func newRefViewFixture(t *testing.T) *refViewFixture {

@@ -419,6 +419,11 @@ func (s *Server) evaluateRequestCapabilities(
 	annotate = withoutCapabilities(mergeCapabilities(annotate, nil), required)
 
 	completeness := view.completeness()
+	// Default annotations alone must not make a graph-only read probe Git.
+	if view.files != nil && completeness[graphview.CapSourceSnapshot] == graphview.StateUnavailable &&
+		(slices.Contains(required, graphview.CapSourceSnapshot) || slices.Contains(want.optional, graphview.CapSourceSnapshot)) {
+		completeness[graphview.CapSourceSnapshot] = s.recheckRefSource(ctx, view)
+	}
 	if completeness == nil && !view.routed() {
 		// A labelled view with no reader and no declaration: the indexed
 		// corpus answered it. Nothing here can check that against a claim, so
