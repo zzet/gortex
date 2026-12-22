@@ -59,14 +59,8 @@ func newStartupAdmissionFixture(t testing.TB) *startupAdmissionFixture {
 	return f
 }
 
-// bubble runs body under testing/synctest over a store opened inside the
-// bubble. The setup store is closed first and the same file is reopened.
-//
-// A store opened outside the bubble mixes its real-clock pool and background
-// goroutines with bubbled callers. A bubble goroutine waiting for a pooled
-// connection that an outside goroutine holds is blocked on a bubbled channel,
-// so synctest reports a deadlock; closing that pool from the outer cleanup
-// then closes a bubbled channel, which is fatal for the whole test binary.
+// bubble runs body under testing/synctest over the same database file,
+// reopened inside the bubble (see reopenStoreInBubble).
 func (f *startupAdmissionFixture) bubble(t *testing.T, body func(t *testing.T)) {
 	t.Helper()
 	if err := f.store.Close(); err != nil {
@@ -74,13 +68,14 @@ func (f *startupAdmissionFixture) bubble(t *testing.T, body func(t *testing.T)) 
 	}
 	f.reopened = true
 	synctest.Test(t, func(t *testing.T) {
-		store := builderOpenStoreAt(t, f.path)
-		// Registered before body's cleanups, so it runs after them (LIFO):
-		// coordinators close before the store they write to.
-		t.Cleanup(func() { _ = store.Close() })
+		store := reopenStoreInBubble(t, f.path)
 		f.store, f.catalog = store, store.Catalog()
 		body(t)
 	})
+	// The bubble closed its store. Give the rest of the test a fresh handle.
+	store := builderOpenStoreAt(t, f.path)
+	t.Cleanup(func() { _ = store.Close() })
+	f.store, f.catalog = store, store.Catalog()
 }
 
 // buildStartupFamily builds one real family: a primary committed at tree A, a
