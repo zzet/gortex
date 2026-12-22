@@ -1,3 +1,5 @@
+//go:build !gortex_mcp_sharded || gortex_mcp_shard1
+
 package mcp
 
 import (
@@ -12,29 +14,12 @@ import (
 	"go.uber.org/zap"
 
 	"github.com/zzet/gortex/internal/daemon"
-	"github.com/zzet/gortex/internal/gitstate"
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
 	"github.com/zzet/gortex/internal/graphview"
 	"github.com/zzet/gortex/internal/indexer"
 	"github.com/zzet/gortex/internal/pathkey"
 )
-
-func byteEditFixtureHeadProof(t *testing.T, f *realCheckoutMutationFixture, forceUnavailable bool) bool {
-	t.Helper()
-	if forceUnavailable {
-		// Git keeps its configured files ref store; only the optional stat proof
-		// declines this unsupported layout.
-		require.NoError(t, os.Mkdir(filepath.Join(f.primary, ".git", "reftable"), 0o755))
-	}
-	sampler, err := gitstate.NewDirtySampler(f.worktree, "", "")
-	require.NoError(t, err)
-	usable := sampler.CaptureHeadEvidence().Usable()
-	if forceUnavailable {
-		require.False(t, usable)
-	}
-	return usable
-}
 
 func byteEditFixtureViewMatches(ctx context.Context, f *realCheckoutMutationFixture) bool {
 	view := requestViewFromContext(ctx)
@@ -830,7 +815,7 @@ func TestPhysicalEditAndWriteDryRunAcrossBlockedPublicationAndGuards(t *testing.
 		}, stack.srv.handleEditFile)
 		require.NoError(t, err)
 		require.True(t, res.IsError, viewResultText(t, res))
-		require.Contains(t, viewResultText(t, res), "outside selected working copy")
+		require.Contains(t, viewResultText(t, res), "outside the selected checkout")
 
 		// Retired route refuses dry_run with CodeViewBuilding.
 		retireRoute(t, stack)

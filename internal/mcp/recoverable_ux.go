@@ -65,11 +65,28 @@ func repoNotTrackedGuidance(path string) *mcp.CallToolResult {
 // symbolNotFoundGuidance: the symbol id isn't in the index. Routes to the
 // name/usage/text searches that can locate it (or confirm it's a local).
 func symbolNotFoundGuidance(id string) *mcp.CallToolResult {
+	return symbolLookupMiss(id, id)
+}
+
+// Keep machine-readable IDs canonical. On a miss, also show the spelling
+// that led to the lookup, including in plain-text batch and rename errors.
+func requestedIDNote(requested, canonical string) string {
+	if requested == canonical {
+		return ""
+	}
+	return fmt.Sprintf(" (requested %q)", requested)
+}
+
+func symbolLookupMiss(requested, id string) *mcp.CallToolResult {
+	data := map[string]any{"id": id}
+	if requested != id {
+		data["requested_id"] = requested
+	}
 	return newRecoverableResult(RecoverableGuidance{
 		Condition:      ErrCodeSymbolNotFound,
-		Message:        fmt.Sprintf("no symbol with id %q is in the index — it may be spelled differently, live in an unindexed file, or be a local. Search for it rather than reading by id.", id),
+		Message:        fmt.Sprintf("no symbol with id %q%s is in the index — it may be spelled differently, live in an unindexed file, or be a local. Search for it rather than reading by id.", id, requestedIDNote(requested, id)),
 		SuggestedTools: []string{"search_symbols", "find_usages", "search_text"},
-		Data:           map[string]any{"id": id},
+		Data:           data,
 	})
 }
 

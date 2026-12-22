@@ -453,13 +453,13 @@ func (e *GoExtractor) ExtractWithOptions(filePath string, src []byte, opts parse
 	// resolver to land on the right field node.
 	var writes []goDeferredValueSel
 	var executorFields []goExecutorField
+	var packageName string
 
 	parser.EachMatch(e.qAll, root, src, func(m parser.QueryResult) {
 		switch {
 
-		// Package: just a marker; not emitted as a graph node.
 		case m.Captures["pkg.name"] != nil:
-			// No-op (the package name is not currently surfaced as a node).
+			packageName = m.Captures["pkg.name"].Text
 
 		case m.Captures["func.def"] != nil:
 			root.WithScratch(func() {
@@ -898,6 +898,11 @@ func (e *GoExtractor) ExtractWithOptions(filePath string, src []byte, opts parse
 	recvNameByID := map[string]string{}
 	recvTypeByID := map[string]string{}
 	for _, n := range result.Nodes {
+		// Only the two endpoints of a qualified typed_as need package evidence.
+		if packageName != "" && (n.Kind == graph.KindType || n.Kind == graph.KindInterface ||
+			n.Kind == graph.KindParam && n.Meta[graph.MetaParamTypeImport] != nil) {
+			n.Meta[graph.MetaGoPackage] = packageName
+		}
 		if n.Kind == graph.KindMethod && n.Meta != nil {
 			if rn, _ := n.Meta["recv_name"].(string); rn != "" {
 				recvNameByID[n.ID] = rn
@@ -2795,7 +2800,7 @@ func buildFuncSignature(name string, params, result *parser.CapturedNode) string
 }
 
 func buildMethodSignature(receiver, name string, params, result *parser.CapturedNode) string {
-	sig := fmt.Sprintf("func (%s) %s%s", receiver, name, captureText(params))
+	sig := fmt.Sprintf("func %s %s%s", receiver, name, captureText(params))
 	if result != nil && result.Text != "" {
 		sig += " " + result.Text
 	}

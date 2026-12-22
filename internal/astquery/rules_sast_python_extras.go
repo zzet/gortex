@@ -435,4 +435,3 @@ func registerPythonFrameworkExtras() {
 		},
 	)
 }
-

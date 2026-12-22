@@ -1,3 +1,5 @@
+//go:build !gortex_mcp_sharded || gortex_mcp_shard1
+
 package mcp
 
 import (
@@ -17,15 +19,6 @@ import (
 	"github.com/zzet/gortex/internal/search"
 	"go.uber.org/zap"
 )
-
-func awaitMaintenanceDone(t *testing.T, done <-chan struct{}) {
-	t.Helper()
-	select {
-	case <-done:
-	case <-time.After(3 * time.Second):
-		t.Fatal("admitted maintenance owner did not actually finish")
-	}
-}
 
 func TestBackgroundCloseCancelsAnalysisWithoutPublishingOrDroppingItsOwner(t *testing.T) {
 	store := seedAnalysisWiringStore(t)

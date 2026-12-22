@@ -36,9 +36,9 @@ The plugin runs the ` + "`gortex`" + ` binary, so install that first
 
 ` + "```sh\nclaude plugin marketplace add gortexhq/claude-plugin\nclaude plugin install gortex@gortex\n```" + `
 
-If you also run ` + "`gortex install`" + ` or ` + "`gortex init`" + `, pass
-` + "`--agents-skip claude-code`" + ` so Gortex is not registered twice. See the
-plugin README for what that skips.
+While the plugin is enabled, ` + "`gortex install`" + ` and ` + "`gortex init`" + ` leave what
+it provides to it, so Gortex is not registered twice. See the plugin README
+for what they still write.
 
 ## Plugins
 

@@ -1,8 +1,9 @@
+//go:build !gortex_mcp_sharded || gortex_mcp_shard2
+
 package mcp
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -42,11 +43,18 @@ type blockedLinkedEdit struct {
 // in the parser with the route withdrawn.
 func startBlockedLinkedEdit(t *testing.T, f *realCheckoutMutationFixture, blocker *lifecycleBlockingExtractor, session string) blockedLinkedEdit {
 	t.Helper()
+	return startBlockedLinkedEditTo(t, f, blocker, session, "func LifecycleBlocked() {}")
+}
+
+// startBlockedLinkedEditTo is startBlockedLinkedEdit with the new body of
+// New. The body must declare LifecycleBlocked, the parser's block marker.
+func startBlockedLinkedEditTo(t *testing.T, f *realCheckoutMutationFixture, blocker *lifecycleBlockingExtractor, session, replacement string) blockedLinkedEdit {
+	t.Helper()
 	ctx := WithSessionCWD(guardE2ESession(t, f.srv, session), f.worktree)
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	t.Cleanup(cancel)
 	written := guardE2ECall(t, f.srv, ctx, 2, "edit_file", map[string]any{
-		"path": linkedPendingPath, "old_string": "func New() {}", "new_string": "func LifecycleBlocked() {}", "format": "json",
+		"path": linkedPendingPath, "old_string": "func New() {}", "new_string": replacement, "format": "json",
 	})
 	ack := lifecycleResultPayload(t, written)
 	require.Equal(t, "committed", ack["disk_status"])
@@ -73,40 +81,6 @@ func startBlockedLinkedEdit(t *testing.T, f *realCheckoutMutationFixture, blocke
 	return blockedLinkedEdit{ctx: ctx, written: written, pending: pending, owner: owner}
 }
 
-// linkedPendingRider reads the freshness rider from a JSON body or, for a
-// payload with no home for it, from the envelope.
-func linkedPendingRider(t *testing.T, res *mcplib.CallToolResult) map[string]any {
-	t.Helper()
-	if text, ok := singleTextContent(res); ok {
-		var body map[string]any
-		if json.Unmarshal([]byte(text), &body) == nil {
-			if rider, _ := body["freshness"].(map[string]any); rider != nil {
-				return rider
-			}
-		}
-	}
-	if rider := metaFreshness(t, res); rider != nil {
-		return rider
-	}
-	t.Fatalf("the result carries no freshness rider: %+v", res.Content)
-	return nil
-}
-
-func requireWithdrawnTreeAnswer(t *testing.T, f *realCheckoutMutationFixture, tool string, res *mcplib.CallToolResult) {
-	t.Helper()
-	rider := linkedPendingRider(t, res)
-	require.Equal(t, "worktree:"+f.checkoutID, rider["actual_view"], "%s: %+v", tool, rider)
-	require.Equal(t, true, rider["exact"], "%s: %+v", tool, rider)
-	require.Empty(t, rider["fallback_reason"], "%s: %+v", tool, rider)
-}
-
-func linkedPendingEnv(t *testing.T) {
-	t.Setenv("GORTEX_TOOLS", "full")
-	t.Setenv("GORTEX_PROJECTION", "1")
-	t.Setenv("GORTEX_QUERY_LOG_DISABLE", "1")
-	selectedProjectionRegistry(t)
-}
-
 // Every read admitted to the withdrawn working tree answers the acknowledged
 // edit, exactly and from the linked checkout, and binds the edited file's
 // projection. A read that binds no projection keeps the labelled fallback.
@@ -131,6 +105,7 @@ func TestLinkedPendingGraphReadsServeProjection(t *testing.T) {
 		{"search_symbols", map[string]any{"query": "LifecycleBlocked", "debug": true, "format": "json"}, true},
 		{"get_callers", map[string]any{"id": linkedPendingID, "format": "json"}, false},
 		{"get_call_chain", map[string]any{"id": linkedPendingID, "format": "json"}, false},
+		{"find_usages", map[string]any{"id": linkedPendingID, "format": "json"}, false},
 	}
 	// The allowlist and this table must name the same reads, so a read added
 	// to the allowlist cannot skip the binding check below.
@@ -175,20 +150,6 @@ func TestLinkedPendingGraphReadsServeProjection(t *testing.T) {
 		require.NotNil(t, entry, "%s read without binding the edited file's projection", row.tool)
 	}
 
-	// find_usages binds no projection, so the withdrawn layer would answer it
-	// pre-edit. It keeps the labelled base fallback.
-	before := viewmetrics.Read()
-	usages := guardE2ECall(t, f.srv, ctx, id, "find_usages", map[string]any{"id": linkedPendingID, "format": "json"})
-	after := viewmetrics.Read()
-	id++
-	rider := linkedPendingRider(t, usages)
-	require.Equal(t, "worktree:"+f.checkoutID, rider["requested_view"])
-	require.Equal(t, string(graphview.SelectorBase), rider["actual_view"])
-	require.Equal(t, false, rider["exact"])
-	require.Equal(t, graphview.CodeViewBuilding, rider["fallback_reason"])
-	require.Zero(t, servedDelta(before, after, viewmetrics.ViewWorktreePending))
-	require.Equal(t, int64(1), fallbackDelta(before, after, graphview.CodeViewBuilding))
-
 	stillPending, found, err := f.store.Catalog().GetCheckoutRoute(ctx, f.checkoutID)
 	require.NoError(t, err)
 	require.True(t, found)
@@ -196,9 +157,9 @@ func TestLinkedPendingGraphReadsServeProjection(t *testing.T) {
 
 	blocker.unblock()
 	f.awaitMutation(t, f.worktree, edit.written)
-	before = viewmetrics.Read()
+	before := viewmetrics.Read()
 	published := guardE2ECall(t, f.srv, ctx, id, "get_file_summary", map[string]any{"path": linkedPendingPath, "format": "json"})
-	after = viewmetrics.Read()
+	after := viewmetrics.Read()
 	requireWithdrawnTreeAnswer(t, f, "get_file_summary", published)
 	require.Contains(t, viewResultText(t, published), "LifecycleBlocked")
 	require.Equal(t, int64(1), servedDelta(before, after, viewmetrics.ViewWorktree))

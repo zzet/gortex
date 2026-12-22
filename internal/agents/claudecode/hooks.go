@@ -250,10 +250,7 @@ func healStaleHookCommands(hooks map[string]any, newCommand string) int {
 }
 
 func appendHookEntry(hooks map[string]any, event string, entry map[string]any) {
-	if _, ok := hooks[event]; !ok {
-		hooks[event] = []any{}
-	}
-	list := hooks[event].([]any)
+	list, _ := hooks[event].([]any)
 	hooks[event] = append(list, entry)
 }
 
@@ -453,7 +450,7 @@ func InstalledHookMode(home string) (mode string, ok bool) {
 // rewritten entries.
 func rewriteGortexHookMode(hooks map[string]any, newCommand string) int {
 	rewritten := 0
-	for _, event := range []string{"PreToolUse", "PostToolUse", "Stop", "SessionStart", "UserPromptSubmit", "SubagentStart", "SubagentStop"} {
+	for _, event := range gortexHookEvents {
 		list, ok := hooks[event].([]any)
 		if !ok {
 			continue
@@ -495,7 +492,7 @@ func rewriteGortexHookMode(hooks map[string]any, newCommand string) int {
 // is user-owned and kept.
 func rewriteGortexHookTimeouts(hooks map[string]any) int {
 	rewritten := 0
-	for _, event := range []string{"PreToolUse", "PostToolUse", "Stop", "SessionStart", "UserPromptSubmit", "SubagentStart", "SubagentStop"} {
+	for _, event := range gortexHookEvents {
 		list, ok := hooks[event].([]any)
 		if !ok {
 			continue
@@ -643,6 +640,9 @@ func removeGortexHookEntries(hooks map[string]any, event string) int {
 // dead wiring (#814). The `gortex hook` dispatcher still accepts the event,
 // so an install that has not been refreshed keeps working.
 var retiredGortexHookEvents = []string{"PreCompact"}
+
+// gortexHookEvents are the events installHookFile wires to `gortex hook`.
+var gortexHookEvents = []string{"PreToolUse", "PostToolUse", "Stop", "SessionStart", "UserPromptSubmit", "SubagentStart", "SubagentStop"}
 
 // removeGortexHookCommands strips every `gortex hook` command from the
 // groups under hooks[event]. A group left with no commands is dropped and
@@ -795,24 +795,44 @@ func installHookFile(w io.Writer, settingsPath string, mode string, opts agents.
 	mode = normalizeHookMode(mode)
 	var settings map[string]any
 	existed := false
+	var existingPerm os.FileMode
+	var backupPath string
+	var backupData []byte
+	if info, statErr := os.Stat(settingsPath); statErr == nil {
+		existingPerm = info.Mode().Perm()
+	}
 	if data, err := os.ReadFile(settingsPath); err == nil {
 		existed = true
 		if err := json.Unmarshal(data, &settings); err != nil {
+			if len(strings.TrimSpace(string(data))) != 0 {
+				backupPath, backupData = settingsPath+".bak", data
+			}
 			settings = make(map[string]any)
 		}
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return agents.FileAction{}, fmt.Errorf("read %s: %w", settingsPath, err)
-	} else {
+	}
+	if settings == nil {
+		// Missing or null: an empty object.
 		settings = make(map[string]any)
 	}
 
 	baseCommand := ResolveHookCommand(w)
 	hookCommand := hookCommandWithMode(baseCommand, mode)
 
-	if _, ok := settings["hooks"]; !ok {
-		settings["hooks"] = make(map[string]any)
+	hooks, _ := settings["hooks"].(map[string]any)
+	if hooks == nil && settings["hooks"] != nil {
+		return agents.FileAction{}, fmt.Errorf("hooks in %s is not an object; fix it and run again", settingsPath)
 	}
-	hooks := settings["hooks"].(map[string]any)
+	if hooks == nil {
+		hooks = make(map[string]any)
+		settings["hooks"] = hooks
+	}
+	for _, event := range gortexHookEvents {
+		if _, ok := hooks[event].([]any); !ok && hooks[event] != nil {
+			return agents.FileAction{}, fmt.Errorf("hooks.%s in %s is not a list; fix it and run again", event, settingsPath)
+		}
+	}
 
 	retiredCount := 0
 	for _, event := range retiredGortexHookEvents {
@@ -971,8 +991,23 @@ func installHookFile(w io.Writer, settingsPath string, mode string, opts agents.
 	if err != nil {
 		return agents.FileAction{}, err
 	}
+	if backupPath != "" {
+		backupPerm := os.FileMode(0o600)
+		if existingPerm != 0 {
+			if restricted := existingPerm & 0o600; restricted != 0 {
+				backupPerm = restricted
+			}
+		}
+		backupPath, err = writeSettingsBackup(backupPath, backupData, backupPerm)
+		if err != nil {
+			return agents.FileAction{}, fmt.Errorf("backup %s: %w", backupPath, err)
+		}
+	}
 	if err := agents.AtomicWriteFile(settingsPath, data, 0o644); err != nil {
 		return agents.FileAction{}, err
+	}
+	if backupPath != "" {
+		logf(w, "[gortex init] %s was malformed; backup saved to %s", settingsPath, backupPath)
 	}
 
 	// Report exactly what changed — helpful for the doctor subcommand
@@ -1037,4 +1072,27 @@ func installHookFile(w io.Writer, settingsPath string, mode string, opts agents.
 		action = agents.ActionMerge
 	}
 	return agents.FileAction{Path: settingsPath, Action: action, Keys: []string{"hooks"}}, nil
+}
+
+func writeSettingsBackup(base string, data []byte, perm os.FileMode) (string, error) {
+	path := base
+	for i := 1; ; i++ {
+		f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, perm)
+		if errors.Is(err, os.ErrExist) {
+			info, statErr := os.Lstat(path)
+			if statErr == nil && info.Mode().IsRegular() {
+				path = fmt.Sprintf("%s.%d", base, i)
+				continue
+			}
+		}
+		if err != nil {
+			return path, err
+		}
+		_, writeErr := f.Write(data)
+		if err := errors.Join(writeErr, f.Close()); err != nil {
+			_ = os.Remove(path)
+			return path, err
+		}
+		return path, nil
+	}
 }

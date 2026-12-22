@@ -1,3 +1,5 @@
+//go:build !gortex_indexer_sharded || gortex_indexer_shard2
+
 package indexer
 
 import (
@@ -197,15 +199,6 @@ func TestContractHandlerDeclarationsRejectPartialProofs(t *testing.T) {
 			}
 		})
 	}
-}
-
-type handlerDeclarationTestStore struct {
-	graph.Store
-	declarations map[string][]*graph.Node
-}
-
-func (s *handlerDeclarationTestStore) contractHandlerDeclarations([]string) (map[string][]*graph.Node, bool) {
-	return s.declarations, true
 }
 
 func TestContractProjectedHandlersEqualFullRoutingAndRefuseMissingOwner(t *testing.T) {

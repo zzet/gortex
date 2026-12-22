@@ -1,3 +1,5 @@
+//go:build !gortex_mcp_sharded || gortex_mcp_shard2
+
 package mcp
 
 // Tests for the workspace clamp on the community / synthesizer analyze

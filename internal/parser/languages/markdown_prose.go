@@ -12,7 +12,7 @@ import (
 // Prose extraction turns a Markdown document into first-class,
 // searchable KindDoc section nodes. Each heading opens a section that
 // runs until the next heading of equal-or-shallower level; the
-// section's paragraph text (markdown syntax stripped) becomes the
+// section's paragraph and table text (markdown syntax stripped) becomes the
 // node body, and the heading path forms a breadcrumb name. Section
 // node IDs are derived from the heading path, never line numbers, so
 // an incremental reindex of an edited file keeps stable identity.
@@ -92,7 +92,7 @@ func (e *MarkdownExtractor) extractProseSections(root *sitter.Node, src []byte, 
 				level: level, crumbs: crumbs, startLine: line, endLine: line,
 			})
 			return
-		case "paragraph":
+		case "paragraph", "pipe_table_cell":
 			appendText(int(node.StartPoint().Row)+1, node.Content(src))
 			return
 		}

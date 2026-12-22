@@ -1,3 +1,5 @@
+//go:build !gortex_indexer_sharded || gortex_indexer_shard1
+
 package indexer
 
 import (
@@ -42,17 +44,6 @@ func startLaneYieldCycle(t *testing.T, gate *ViewBuildGate, laneYields int, work
 		}
 	})
 	return c, outcomes, cancel
-}
-
-func awaitLaneYieldOutcome(t *testing.T, outcomes <-chan CheckoutCycle) CheckoutCycle {
-	t.Helper()
-	select {
-	case out := <-outcomes:
-		return out
-	case <-time.After(3 * time.Second):
-		t.Fatal("background cycle reported no outcome")
-		return CheckoutCycle{}
-	}
 }
 
 // An interactive build that starts waiting while a background cycle builds

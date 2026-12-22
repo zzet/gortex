@@ -169,7 +169,7 @@ func init() {
 	daemonStartCmd.Flags().StringVar(&daemonHTTPCORSOrigin, "cors-origin", "",
 		"CORS response origin for /mcp and /v1 (default: disabled); browser access also requires --http-allowed-origin, even with '*'")
 	daemonStartCmd.Flags().StringSliceVar(&daemonHTTPAllowedHosts, "http-allowed-host", nil,
-		"extra Host name a token-less HTTP listener answers to, on /mcp and every /v1 route (localhost, 127.0.0.1, [::1] and host.docker.internal always work); repeatable")
+		"extra Host name a token-less HTTP listener answers to, on /mcp and every /v1 route (localhost, 127.0.0.1 and [::1] always work); repeatable")
 	daemonStartCmd.Flags().StringSliceVar(&daemonHTTPConversationAllow, "conversation-host", nil,
 		"older spelling of --http-allowed-host; repeatable")
 	daemonStartCmd.Flags().StringVar(&daemonBackend, "backend", "sqlite",
@@ -284,6 +284,7 @@ func runDaemonStart(cmd *cobra.Command, _ []string) error {
 	killpoint.ArmFromEnv(logger)
 	refreshInstructionProfilesOnStart(profiles.DefaultDir(), canonicalVersion(), logger, gc != nil && gc.Agents.AutoRefreshEnabled())
 	refreshAgentFilesOnStart(logger)
+	logPreviousDaemonState(logger)
 	startupReporter := newDaemonStartupReporter(logger)
 	defer startupReporter.Stop()
 
@@ -433,6 +434,8 @@ func runDaemonStart(cmd *cobra.Command, _ []string) error {
 	// wait on the retry backoff; shutdown cancels and joins it.
 	catchupTask := newDaemonWarmup(cmd.Context())
 	defer catchupTask.cancel()
+	unavailableRepoRetryTask := newDaemonWarmup(cmd.Context())
+	defer unavailableRepoRetryTask.cancel()
 	// compactionGate orders the boot compaction before the incremental
 	// reclamation the retirement worker runs after each retirement burst.
 	compactionGate := &daemonCompactionGate{}
@@ -488,6 +491,7 @@ func runDaemonStart(cmd *cobra.Command, _ []string) error {
 		warmupTask.cancel()
 		compactionTask.cancel()
 		catchupTask.cancel()
+		unavailableRepoRetryTask.cancel()
 		contractAnalysis.Cancel()
 		state.shared.BeginSemanticClose()
 		state.shared.BeginBackgroundClose()
@@ -507,6 +511,7 @@ func runDaemonStart(cmd *cobra.Command, _ []string) error {
 		// watcher stop waits for batches parked behind that gate. It is
 		// already canceled, and a warmup still running cannot start it.
 		joinDaemonTask(catchupTask, "warmup_catchup_retry", logger)
+		joinDaemonTask(unavailableRepoRetryTask, "unavailable_repo_retry", logger)
 		stopDaemonWarmup(warmupTask, controller, logger)
 		joinDaemonCompaction(compactionTask, logger)
 		if stopJanitor != nil {
@@ -855,6 +860,14 @@ func runDaemonStart(cmd *cobra.Command, _ []string) error {
 			}
 		})
 		mw, warmup := warmupDaemonStateContext(ctx, state, logger, markReady, controller.startAndAttachWatcher)
+		// Every repository's startup load has ended. Retry the failed or
+		// missing ones in the background whether or not warmup can finalize:
+		// a session in one of them is told the daemon is retrying it.
+		if ctx.Err() == nil && hasUnavailableRepoLoads(state, nil) {
+			unavailableRepoRetryTask.start(func(ctx context.Context) {
+				retryUnavailableReposLoop(ctx, state, controller, logger, unavailableRepoRetryDelays)
+			})
+		}
 		if !warmup.canFinalize(ctx) {
 			if warmup != nil && warmup.err != nil {
 				logger.Error("daemon: warmup incomplete; enrichment and view admission remain closed", zap.Error(warmup.err))
@@ -956,6 +969,7 @@ func runDaemonStart(cmd *cobra.Command, _ []string) error {
 	defer warmupTask.cancel()
 	defer compactionTask.cancel()
 	defer catchupTask.cancel()
+	defer unavailableRepoRetryTask.cancel()
 	<-serveDone
 	// Record a real error before deferred cleanup can complete both receipts.
 	// The watchdog must preserve normal error exit codes if an outer finalizer
@@ -1236,11 +1250,7 @@ func spawnDetachedDaemonFor(childArgs []string, automatic bool) error {
 		_ = logFile.Close()
 		return fmt.Errorf("spawn daemon: %w", err)
 	}
-	// Don't block on the child — it's detached and inherits the log
-	// file handle. Reap it in a background goroutine so a crash during
-	// startup surfaces on `exited` instead of stalling the poll loop.
-	exited := make(chan error, 1)
-	go func() { exited <- child.Wait() }()
+	exited := watchDetachedDaemon(child, logFile, automatic)
 
 	emitDaemonStartBanner(os.Stderr)
 	sp := newDaemonSpawnSpinner(os.Stderr)
@@ -2056,6 +2066,13 @@ func renderDaemonHeader(w io.Writer, st daemon.StatusResponse) {
 	} else if !st.Ready && st.IndexDegraded {
 		t.AppendRow(table.Row{"index", fmt.Sprintf("degraded — %d failed files (%d unreadable)", st.FailedFiles, st.UnreadableFiles)})
 	}
+	if st.WatcherFallbackRepos > 0 {
+		noun := "repo"
+		if st.WatcherFallbackRepos > 1 {
+			noun = "repos"
+		}
+		t.AppendRow(table.Row{"watcher", fmt.Sprintf("degraded — %d %s on adaptive poller fallback (retrying live watcher)", st.WatcherFallbackRepos, noun)})
+	}
 	t.AppendRow(table.Row{"sessions", st.Sessions})
 	if st.MemoryBytes > 0 {
 		t.AppendRow(table.Row{"memory", formatBytes(st.MemoryBytes)})
@@ -2269,7 +2286,7 @@ func renderDaemonRepos(w io.Writer, st daemon.StatusResponse) {
 	// so it stays hidden.
 	showState := false
 	for _, r := range rows {
-		if r.Missing || r.Loading || r.Unloaded || r.FailedFiles > 0 || r.IndexHealthError != "" || repoIndexIsEmpty(r) {
+		if r.Missing || r.Loading || r.Unloaded || r.FailedFiles > 0 || r.IndexHealthError != "" || repoIndexIsEmpty(r) || r.WatcherFallback || r.WatchMode == string(indexer.WatchModeFailed) {
 			showState = true
 			break
 		}
@@ -2342,6 +2359,7 @@ func renderDaemonRepos(w io.Writer, st daemon.StatusResponse) {
 	renderEmptyIndexWarning(w, rows)
 	renderIndexFailureWarning(w, rows)
 	renderRepoLoadFailureWarning(w, rows)
+	renderWatcherFallbackWarning(w, rows)
 }
 
 // repoStateLabel names a tracked repo's inventory state for the status
@@ -2364,6 +2382,10 @@ func repoStateLabel(r daemon.TrackedRepoStatus) string {
 		return "DEGRADED"
 	case repoIndexIsEmpty(r):
 		return "EMPTY"
+	case r.WatcherFallback:
+		return "POLLER"
+	case r.WatchMode == string(indexer.WatchModeFailed):
+		return "UNWATCHED"
 	default:
 		return "ok"
 	}

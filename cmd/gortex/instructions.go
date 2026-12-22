@@ -201,13 +201,19 @@ func runInstructionsSwitch(cmd *cobra.Command, args []string) error {
 		// Codex and Antigravity inline the active profile body into
 		// their user-level rule files, so the switch has to rewrite
 		// them when a block is already installed.
-		for _, path := range []string{codex.GlobalInstructionsPath(home), antigravity.GlobalInstructionsPath(home)} {
-			if fileContains(path, agents.GlobalRulesStartMarker) {
-				if _, err := agents.UpsertMarkedBlock(nil, path, agents.GlobalInlineBody(dir),
+		for _, target := range []struct {
+			path string
+			body string
+		}{
+			{codex.GlobalInstructionsPath(home), agents.GlobalInlineBody(dir)},
+			{antigravity.GlobalInstructionsPath(home), antigravity.GlobalInstructionsBody(dir)},
+		} {
+			if fileContains(target.path, agents.GlobalRulesStartMarker) {
+				if _, err := agents.UpsertMarkedBlock(nil, target.path, target.body,
 					agents.GlobalRulesStartMarker, agents.GlobalRulesEndMarker, agents.ApplyOpts{}); err != nil {
-					fmt.Fprintf(cmd.ErrOrStderr(), "warning: could not refresh %s: %v\n", path, err)
+					fmt.Fprintf(cmd.ErrOrStderr(), "warning: could not refresh %s: %v\n", target.path, err)
 				} else {
-					cmd.Printf("Refreshed the Gortex rule block in %s.\n", path)
+					cmd.Printf("Refreshed the Gortex rule block in %s.\n", target.path)
 				}
 			}
 		}

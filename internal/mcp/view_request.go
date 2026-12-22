@@ -37,6 +37,8 @@ type requestViewCtxKey struct{}
 type requestView struct {
 	// The resolved view alone cannot distinguish automatic and explicit worktree selection.
 	selectedAutomatically     bool
+	requestedSelector         graphview.Selector
+	textReadResponse          bool
 	sourceFallback            *requestView
 	sourceRequestFreshness    requestFreshness
 	sourceCapabilities        capabilityRequest
@@ -537,7 +539,7 @@ func (s *Server) requestViewPolicy(req *mcp.CallToolRequest, freshness requestFr
 // operations. Exact source/file reads, filesystem-backed search, LSP work, and
 // every write effect stay strict while the checkout is unavailable.
 func (s *Server) requestAllowsGraceBaseFallback(req *mcp.CallToolRequest) bool {
-	if s == nil || s.facades == nil || req == nil || requestTargetsFile(req) {
+	if s == nil || s.facades == nil || req == nil || s.requestTargetsFile(req) {
 		return false
 	}
 
@@ -624,7 +626,12 @@ func graceFallbackSpecEligible(spec facadeOperationSpec) bool {
 // they are lowered. The capability filter above catches known file engines;
 // this guard covers graph/analysis operations whose ordinary family default is
 // broader than one request's concrete target.
-func requestTargetsFile(req *mcp.CallToolRequest) bool {
+//
+// A legacy tool's key counts only when its schema declares it (#2289): a
+// closed tool's guard reports an undeclared file as ignored, so the middleware
+// must not act on it either. Facade calls keep every key, because a facade's
+// envelope is open by design.
+func (s *Server) requestTargetsFile(req *mcp.CallToolRequest) bool {
 	if req == nil {
 		return false
 	}
@@ -632,16 +639,37 @@ func requestTargetsFile(req *mcp.CallToolRequest) bool {
 	if !ok {
 		return false
 	}
-	if _, present := args["file"]; present {
+	// The usual request carries no file at all, so presence is checked first
+	// and the schema is consulted only for a key that is actually there.
+	legacy := !isFacadeToolName(req.Params.Name)
+	honoured := func(key string) bool {
+		return !legacy || s.toolHonoursKey(req.Params.Name, key)
+	}
+	if _, present := args["file"]; present && honoured("file") {
 		return true
 	}
 	for _, container := range []string{"target", "to", "source", "context"} {
 		fields, _ := args[container].(map[string]any)
-		if _, present := fields["file"]; present {
+		if _, present := fields["file"]; present && honoured(container) {
 			return true
 		}
 	}
 	return false
+}
+
+// toolHonoursKey reports whether the named tool's schema declares key, looking
+// up that one property. An unknown or empty schema honours every key: acting
+// on file only makes a call stricter.
+func (s *Server) toolHonoursKey(tool, key string) bool {
+	if s == nil || s.mcpServer == nil {
+		return true
+	}
+	st := s.mcpServer.GetTool(tool)
+	if st == nil || len(st.Tool.InputSchema.Properties) == 0 {
+		return true
+	}
+	_, declared := st.Tool.InputSchema.Properties[key]
+	return declared
 }
 
 // resolveRequestView decides what this request reads through.
@@ -693,6 +721,9 @@ func (s *Server) resolveRequestView(
 			view.close()
 			return nil, err
 		}
+	}
+	if view != nil && view.requestedSelector.Kind == "" {
+		view.requestedSelector = selector
 	}
 	s.pinRequestBaseCorpus(view, err)
 	s.recordRequestView(view, err)
@@ -2697,28 +2728,38 @@ func (s *Server) attachViewRider(ctx context.Context, res *mcp.CallToolResult) *
 		return res
 	}
 	if view.checkoutRouteBehind && !json.Valid([]byte(text)) {
+		if view.textReadResponse && !res.IsError {
+			if line := formatViewRiderLine(fields); line != "" && !strings.HasPrefix(text, line+"\n") {
+				res = replaceFirstTextContent(res, line+"\n"+text)
+			}
+		}
 		return renderFreshnessLine(res, fields)
 	}
 	if body, isGCX := injectGCXHeaderMeta(text, fields); isGCX {
 		return rebuildTextResult(res, body)
 	}
 	var asObj map[string]any
-	if json.Unmarshal([]byte(text), &asObj) != nil {
-		return res
+	if json.Unmarshal([]byte(text), &asObj) == nil && asObj != nil {
+		rider, _ := asObj["freshness"].(map[string]any)
+		if rider == nil {
+			rider = make(map[string]any, len(fields))
+		}
+		for name, value := range fields {
+			rider[name] = value
+		}
+		asObj["freshness"] = rider
+		body, err := json.Marshal(asObj)
+		if err != nil {
+			return res
+		}
+		return rebuildTextResult(res, string(body))
 	}
-	rider, _ := asObj["freshness"].(map[string]any)
-	if rider == nil {
-		rider = make(map[string]any, len(fields))
+	if view.textReadResponse && !res.IsError {
+		if line := formatViewRiderLine(fields); line != "" && !strings.HasPrefix(text, line+"\n") {
+			return replaceFirstTextContent(res, line+"\n"+text)
+		}
 	}
-	for name, value := range fields {
-		rider[name] = value
-	}
-	asObj["freshness"] = rider
-	body, err := json.Marshal(asObj)
-	if err != nil {
-		return res
-	}
-	return rebuildTextResult(res, string(body))
+	return res
 }
 
 // baseChangedFallbackReason is the rider reason for an answer whose base

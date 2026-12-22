@@ -250,6 +250,10 @@ type RefViewManagerConfig struct {
 	// builds, and leaves the view exactly in the legacy regime it had before.
 	RequestBase func(repoPrefix string)
 
+	// OweRetirement schedules a superseded payload after commit. It must not
+	// block or retire on the build goroutine. If nil, wake the discovery loop.
+	OweRetirement func(generationID int64)
+
 	// buildBarrier is a test seam: it runs between a build pass finishing and
 	// the publish step re-resolving the selector, which is exactly the window
 	// the revalidation exists to close. nil in production.
@@ -307,7 +311,8 @@ type RefViewManager struct {
 	buildBarrier func()
 
 	// requestBase is RefViewManagerConfig.RequestBase; nil asks nothing.
-	requestBase func(string)
+	requestBase   func(string)
+	oweRetirement func(int64)
 	// baseDemandMu guards the throttle below. It is its own lock because the
 	// ask happens on a selection's goroutine, before anything else the
 	// selection does, and many selections run at once.
@@ -368,6 +373,7 @@ func NewRefViewManager(cfg RefViewManagerConfig) (*RefViewManager, error) {
 		identityRefused:   map[string]refViewIdentityKeys{},
 		buildBarrier:      cfg.buildBarrier,
 		requestBase:       cfg.RequestBase,
+		oweRetirement:     cfg.OweRetirement,
 		lastBaseDemand:    map[string]time.Time{},
 		buildGrace:        refViewWindow(cfg.buildGrace, refViewBuildGrace),
 		buildHeartbeat:    refViewWindow(cfg.buildHeartbeat, refViewBuildHeartbeat),
@@ -1046,7 +1052,7 @@ func (m *RefViewManager) runBuild(
 	// attempt in the same transaction, so a pass whose claim was reclaimed
 	// while it ran publishes nothing.
 	now := time.Now().Unix()
-	err = m.catalog.AdoptRefViewGeneration(ctx, store_sqlite.AdoptRefViewGenerationRequest{
+	outcome, err := m.catalog.AdoptRefViewGeneration(ctx, store_sqlite.AdoptRefViewGenerationRequest{
 		RefViewID:                       view.RefViewID,
 		ExpectedRouteEpoch:              build.CapturedRouteEpoch,
 		ExpectedDesiredTree:             resolved.TreeOID,
@@ -1068,6 +1074,9 @@ func (m *RefViewManager) runBuild(
 			return m.superseded(ctx, build, generationID, view, published), nil
 		}
 		return RefViewResult{}, err
+	}
+	if outcome.DisplacedGenerationID > 0 && outcome.DisplacedDisposition == store_sqlite.RefViewGenerationDispositionSuperseded {
+		m.enqueueRetirement(outcome.DisplacedGenerationID)
 	}
 	viewmetrics.Count(viewmetrics.RefViewSelectionTotal, viewmetrics.RefViewAdopted)
 	return RefViewResult{
@@ -1112,9 +1121,19 @@ func (m *RefViewManager) supersede(ctx context.Context, build store_sqlite.RefVi
 			m.logger.Debug("ref view manager: could not supersede an unadopted generation",
 				zap.String("ref_view", build.RefViewID),
 				zap.Int64("generation", generationID), zap.Error(err))
+		} else {
+			defer m.enqueueRetirement(generationID)
 		}
 	}
 	m.completeBuild(ctx, build, store_sqlite.ViewGenerationSuperseded, generationID, "")
+}
+
+func (m *RefViewManager) enqueueRetirement(generationID int64) {
+	if m.oweRetirement != nil {
+		m.oweRetirement(generationID)
+	} else {
+		notifyDeferredRetirementWork()
+	}
 }
 
 // completeBuild ends one attempt that will not publish — it failed, or it was

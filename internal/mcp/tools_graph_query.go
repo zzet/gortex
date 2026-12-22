@@ -36,6 +36,8 @@ func (s *Server) registerGraphQueryTool() {
 			mcp.WithString("query", mcp.Required(), mcp.Description("The pipeline DSL query — see the tool description for the grammar.")),
 			mcp.WithNumber("limit", mcp.Description("Max nodes in the result (default 100, hard cap 1000).")),
 			mcp.WithString("format", mcp.Description("Output format: json (default), gcx (GCX1 compact wire format), or toon.")),
+			withScopeParams("repo", "project", "ref", "workspace", "scope"),
+			withCompactParam(),
 		),
 		s.handleGraphQuery,
 	)
@@ -94,7 +96,7 @@ func (s *Server) handleGraphQuery(ctx context.Context, req mcp.CallToolRequest) 
 		}
 	}
 
-	allowed, filterErr := s.resolveRepoFilter(ctx, req)
+	allowed, _, filterErr := s.resolveRepoFilter(ctx, req)
 	if filterErr != nil {
 		return mcp.NewToolResultError(filterErr.Error()), nil
 	}
