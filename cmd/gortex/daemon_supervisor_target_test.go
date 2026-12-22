@@ -7,12 +7,35 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/zzet/gortex/internal/daemon"
 )
+
+func isolateServiceDefinitions(t *testing.T, installed bool) {
+	t.Helper()
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	if !installed {
+		return
+	}
+	for _, locate := range []func() (string, error){launchdPlistPath, systemdUnitPath} {
+		path, err := locate()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
 
 func TestEnsureDaemonPinnedService(t *testing.T) {
 	old := filepath.Join(t.TempDir(), "older binary")
@@ -46,6 +69,7 @@ func TestEnsureDaemonPinnedService(t *testing.T) {
 	} {
 		for label, incompatible := range map[string]bool{"compatible": false, "incompatible": true} {
 			t.Run(tc.name+"/"+label, func(t *testing.T) {
+				isolateServiceDefinitions(t, tc.name == "systemd unreachable" || tc.name == "launchd unreadable")
 				f := installStaleDaemonFixture(t, "v0.64.12", "v0.64.13")
 				serviceProgram = tc.probe
 				if incompatible {
@@ -77,6 +101,25 @@ func TestEnsureDaemonPinnedService(t *testing.T) {
 	}
 }
 
+func TestPinnedServiceDiagnostic(t *testing.T) {
+	f := installStaleDaemonFixture(t, "v0.64.12", "v0.64.13")
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	pinned := filepath.Join(t.TempDir(), "pinned binary")
+	if err := os.WriteFile(pinned, []byte("older"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	serviceProgram = func() (serviceTarget, bool) {
+		return serviceTarget{program: pinned, pid: "27574"}, true
+	}
+	stderr, _ := captureLegacyStderr(t, func() { ensureDaemonReady(true) })
+	if !strings.Contains(stderr, strconv.Quote(pinned)) || !strings.Contains(stderr, strconv.Quote(exe)) || f.restarts.Load() != 0 {
+		t.Fatalf("missing pinned program or client in diagnostic: %q", stderr)
+	}
+}
+
 func TestEnsureDaemonStalledSupervisor(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("the launchd and systemd probes use POSIX commands")
@@ -85,6 +128,7 @@ func TestEnsureDaemonStalledSupervisor(t *testing.T) {
 	t.Setenv("PATH", dir)
 	for goos, command := range map[string]string{"darwin": "launchctl", "linux": "systemctl"} {
 		t.Run(goos, func(t *testing.T) {
+			isolateServiceDefinitions(t, true)
 			path := filepath.Join(dir, command)
 			if err := os.WriteFile(path, []byte("#!/bin/sh\nprintf 1 >> \"$0.calls\"\nexec /bin/sleep 10\n"), 0o700); err != nil {
 				t.Fatal(err)
@@ -198,7 +242,17 @@ func TestEnsureDaemonChecksSocketOwnership(t *testing.T) {
 }
 
 func TestEnsureDaemonSupervisorAbsent(t *testing.T) {
+	isolateServiceDefinitions(t, false)
 	for name, probe := range map[string]func() (serviceTarget, bool){
+		"unreachable systemd without unit": func() (serviceTarget, bool) {
+			return systemdHandoffTarget("", errors.New("bus unavailable"))
+		},
+		"unreadable launchd without plist": func() (serviceTarget, bool) {
+			return handoffTarget("darwin", 501, newProbeScript("", 1, nil).probe, nil)
+		},
+		"timed out systemd without unit": func() (serviceTarget, bool) {
+			return systemdHandoffTarget("", os.ErrDeadlineExceeded)
+		},
 		"launchd absent": func() (serviceTarget, bool) {
 			return handoffTarget("darwin", 501, newProbeScript(launchctlPrintNoService, launchctlNoSuchService, nil).probe, nil)
 		},
@@ -230,24 +284,28 @@ func TestServiceBinaryIdentity(t *testing.T) {
 	if err := os.WriteFile(other, []byte("old"), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if !sameServiceBinary(exe, exe) || sameServiceBinary(exe, other) || sameServiceBinary(exe, dir) {
+	deadline := time.Now().Add(time.Minute)
+	if !sameServiceBinary(exe, exe, deadline) || sameServiceBinary(exe, other, deadline) || sameServiceBinary(exe, dir, deadline) {
 		t.Fatal("a service must start the upgraded binary")
 	}
 	if err := os.WriteFile(other, []byte("new"), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if !sameServiceBinary(exe, other) {
+	if sameServiceBinary(exe, other, time.Now()) {
+		t.Fatal("an expired probe budget cannot authorize a copied executable")
+	}
+	if !sameServiceBinary(exe, other, deadline) {
 		t.Fatal("the service has an identical copy")
 	}
 	alias := filepath.Join(dir, "alias")
-	if err := os.Symlink(exe, alias); err == nil && !sameServiceBinary(exe, alias) {
+	if err := os.Symlink(exe, alias); err == nil && !sameServiceBinary(exe, alias, deadline) {
 		t.Fatal("the service symlink points to this binary")
 	}
 	if runtime.GOOS != "windows" {
 		if err := os.Chmod(other, 0o600); err != nil {
 			t.Fatal(err)
 		}
-		if sameServiceBinary(exe, other) {
+		if sameServiceBinary(exe, other, deadline) {
 			t.Fatal("a non-executable copy cannot replace a running service")
 		}
 	}

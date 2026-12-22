@@ -170,8 +170,10 @@ type serviceTarget struct {
 	launchdPath string
 }
 
+const serviceProbeBudget = 2 * time.Second
+
 func defaultServiceProgram() (serviceTarget, bool) {
-	return probeServiceProgram(runtime.GOOS, 2*time.Second)
+	return probeServiceProgram(runtime.GOOS, serviceProbeBudget)
 }
 
 // Both launchd domains share a deadline while the startup lock is held.
@@ -197,11 +199,23 @@ func runServiceProbe(ctx context.Context, name string, args ...string) (string, 
 	return string(out), err
 }
 
+// A failed query releases manual upgrades only when the service definition is absent.
+func serviceDefinitionMayExist(path string, err error) bool {
+	if err != nil {
+		return true
+	}
+	_, err = os.Stat(path)
+	return !errors.Is(err, os.ErrNotExist)
+}
+
 // A loaded unit can come from a system-wide user-unit directory, independent of the user's home.
 func handoffTarget(goos string, uid int, launchd launchdProbe, systemd func() (string, error)) (serviceTarget, bool) {
 	switch goos {
 	case "darwin":
 		state, lookup := loadedLaunchdService(uid, launchd)
+		if lookup == launchdUnreadable {
+			return serviceTarget{}, serviceDefinitionMayExist(launchdPlistPath())
+		}
 		return serviceTarget{program: state.Program, pid: state.PID, launchdPath: state.ServicePath}, lookup != launchdAbsent
 	case "linux":
 		return systemdHandoffTarget(systemd())
@@ -211,11 +225,8 @@ func handoffTarget(goos string, uid int, launchd launchdProbe, systemd func() (s
 }
 
 func systemdHandoffTarget(out string, err error) (serviceTarget, bool) {
-	if errors.Is(err, exec.ErrNotFound) {
-		return serviceTarget{}, false
-	}
 	if err != nil {
-		return serviceTarget{}, true
+		return serviceTarget{}, serviceDefinitionMayExist(systemdUnitPath())
 	}
 	var program, state, pid string
 	for line := range strings.SplitSeq(out, "\n") {
@@ -234,6 +245,8 @@ func systemdHandoffTarget(out string, err error) (serviceTarget, bool) {
 		return serviceTarget{program: program, pid: pid}, true
 	case "inactive", "failed":
 		return serviceTarget{}, false
+	case "":
+		return serviceTarget{}, serviceDefinitionMayExist(systemdUnitPath())
 	default:
 		return serviceTarget{}, true
 	}
@@ -260,12 +273,7 @@ func systemdProgram(out string) string {
 }
 
 // Never run the service executable to discover its version: even a version query can refresh agent files.
-func serviceRunsCLI(program string) bool {
-	exe, err := os.Executable()
-	return err == nil && sameServiceBinary(exe, program)
-}
-
-func sameServiceBinary(exe, program string) bool {
+func sameServiceBinary(exe, program string, deadline time.Time) bool {
 	if !filepath.IsAbs(program) {
 		return false
 	}
@@ -286,7 +294,8 @@ func sameServiceBinary(exe, program string) bool {
 	if os.SameFile(local, target) {
 		return true
 	}
-	// A supervisor may point at a copy of the upgraded executable.
+	// Both file scans share the supervisor probe budget while callers wait on the spawn lock.
+	buf := make([]byte, 128*1024)
 	digest := func(path string) (string, error) {
 		f, err := os.Open(path)
 		if err != nil {
@@ -294,15 +303,24 @@ func sameServiceBinary(exe, program string) bool {
 		}
 		defer func() { _ = f.Close() }()
 		h := sha256.New()
-		_, err = io.Copy(h, f)
-		return string(h.Sum(nil)), err
+		for time.Now().Before(deadline) {
+			n, readErr := f.Read(buf)
+			_, _ = h.Write(buf[:n])
+			if readErr == io.EOF {
+				return string(h.Sum(nil)), nil
+			}
+			if readErr != nil {
+				return "", readErr
+			}
+		}
+		return "", context.DeadlineExceeded
 	}
 	a, err := digest(exe)
 	if err != nil {
 		return false
 	}
 	b, err := digest(program)
-	return err == nil && a == b
+	return err == nil && a == b && time.Now().Before(deadline)
 }
 
 // defaultServiceStop stops the daemon via its supervisor so it stays down — the
