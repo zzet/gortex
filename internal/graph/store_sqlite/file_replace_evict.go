@@ -331,15 +331,16 @@ func (g *edgeGroup) assign() []int {
 }
 
 // ordered reports whether the rows read in id order as the edges are stated.
-// Rows a resolver pass deleted and added again are out of order in any store;
-// only a change to the source's order counts.
+// The stored rows may not have done so before this edit: a whole index, or a
+// resolver pass that binds an edge again, can append a row after its
+// neighbours. The first save lays such a group out as the file states it.
 func (g *edgeGroup) ordered(into []int) bool {
 	for i := 1; i < len(into); i++ {
 		a, b := into[i-1], into[i]
 		if b < 0 {
 			continue
 		}
-		if a < 0 || (a > b && g.stored[a].row.key.line >= g.stored[b].row.key.line) {
+		if a < 0 || a > b {
 			return false
 		}
 	}

@@ -112,6 +112,10 @@ func TestReplaceFilesEqualsRewrite(t *testing.T) {
 			[]*graph.Edge{incoming}, nil, 5, 0},
 		{"target changed in place", storedNodes, append([]*graph.Edge{storedEdges[0], call("B", "unresolved::X", 2)}, append(append([]*graph.Edge{}, storedEdges[2:]...), incoming)...),
 			[]*graph.Edge{incoming}, nil, 7, 3},
+		{"rows stored out of source order", storedNodes, append([]*graph.Edge{storedEdges[0], call("B", "unresolved::X", 1)}, append(append([]*graph.Edge{}, storedEdges[1:]...), incoming)...),
+			[]*graph.Edge{incoming}, []*graph.Edge{call("B", "unresolved::X", 1)}, 8, 0},
+		{"rows stored out of source order, and a call replaced", storedNodes, append([]*graph.Edge{storedEdges[0], call("B", "unresolved::X", 1), storedEdges[1], call("B", "unresolved::Gone", 3)}, append(append([]*graph.Edge{}, storedEdges[3:]...), incoming)...),
+			[]*graph.Edge{incoming}, []*graph.Edge{call("B", "unresolved::X", 1)}, 8, 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			run := func(inPlace bool) (nodes, edges []string, receipt graph.MutationReceipt, ids map[int64]bool, writes int64, order []string) {
