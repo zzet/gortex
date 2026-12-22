@@ -629,7 +629,7 @@ func TestQueueRefViewRetirementBlockedAcrossSweeps(t *testing.T) {
 				// full worker discovery independently finds all failed builds.
 				l.queueRefViewRetirements(t.Context())
 				require.Equal(t, map[int64]struct{}{p: {}}, l.owedRetirementSet())
-				n, pending, err := l.serveDeferredRetirementBurst(t.Context(), gate, []int64{p}, nil, nil)
+				n, pending, err := l.serveDeferredRetirementBurst(t.Context(), gate, []int64{p}, nil, nil, nil)
 				require.NoError(t, err)
 				require.Zero(t, n)
 				require.True(t, pending)

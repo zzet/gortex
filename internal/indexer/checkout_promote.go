@@ -235,6 +235,8 @@ func (l *CheckoutLifecycle) promoteCheckoutTransition(
 	if err := l.catalog.CompleteIntentTransition(ctx, checkout.CheckoutID, transition.TransitionID); err != nil {
 		l.logger.Warn("checkout lifecycle: could not release the promotion journal",
 			zap.String("checkout", checkout.CheckoutID), zap.Error(err))
+	} else {
+		l.requestDedicatedReleaseScan()
 	}
 	return out, nil
 }

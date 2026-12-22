@@ -86,7 +86,7 @@ func (l *CheckoutLifecycle) retirementWALBlocked() bool {
 // interrupt a transaction through the Store.
 func (l *CheckoutLifecycle) serveDeferredRetirementBurst(
 	ctx context.Context, gate *ViewBuildGate, ordered []int64,
-	owners map[int64]*CheckoutCoordinator, discoveryErr error,
+	owners map[int64]*CheckoutCoordinator, discoveryErr error, detach *store_sqlite.DedicatedBaseRelease,
 ) (retired int, pending bool, err error) {
 	if l.retirementWALBlocked() {
 		return 0, true, discoveryErr
@@ -148,6 +148,11 @@ func (l *CheckoutLifecycle) serveDeferredRetirementBurst(
 		deferredRetirementPreemptions.Add(1)
 		noteRetirementStandDown("edit_cycle")
 		return 0, true, discoveryErr
+	}
+	if detach != nil {
+		if err := l.releaseDedicatedBase(burstCtx, *detach); err != nil || len(ordered) == 0 {
+			return 0, true, err
+		}
 	}
 	mark := l.store.WALWriteMark()
 	var committed store_sqlite.PayloadRetirementProgress

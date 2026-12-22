@@ -444,13 +444,13 @@ func TestTheBaseDemandThrottleForgetsStampsItCanNoLongerRefuse(t *testing.T) {
 	manager, demands := demandingManager(t, f)
 
 	manager.baseDemandMu.Lock()
-	manager.lastBaseDemand = map[string]time.Time{
-		"stale-repo:": time.Now().Add(-2 * dedicatedBaseDemandInterval),
-		"fresh-repo:": time.Now(),
+	manager.lastBaseDemand = map[string]baseDemandStamp{
+		"stale-repo:": {at: time.Now().Add(-2 * dedicatedBaseDemandInterval)},
+		"fresh-repo:": {at: time.Now()},
 	}
 	manager.baseDemandMu.Unlock()
 
-	manager.demandCommittedBase(builderRepoPrefix)
+	manager.demandCommittedBase(builderRepoPrefix, 0)
 
 	manager.baseDemandMu.Lock()
 	defer manager.baseDemandMu.Unlock()

@@ -431,6 +431,7 @@ type CheckoutLifecycle struct {
 	// to be re-adopted instead of rebuilt. Zero takes
 	// defaultSupersededDedicatedChainRetention; negative retains none.
 	supersededChainRetention int
+	baseRelease              dedicatedBaseReleaseScan
 
 	// admitMu guards initialInventoryTaken alone. It is separate from coordMu
 	// because the admission predicate reads this map and then asks coordMu
@@ -1707,40 +1708,7 @@ func (l *CheckoutLifecycle) dedicatedBaseConsumers(
 	if l == nil || l.catalog == nil {
 		return false, nil
 	}
-	if graph.FamilyID != "" {
-		checkouts, err := l.catalog.ListCheckouts(ctx, graph.FamilyID)
-		if err != nil {
-			return false, err
-		}
-		for i := range checkouts {
-			if dependentCheckout(checkouts[i], graph.OwnerCheckoutID) {
-				return true, nil
-			}
-		}
-	}
-	if graph.GraphID == "" {
-		return false, nil
-	}
-	views, err := l.catalog.ListRefViews(ctx, graph.GraphID)
-	if err != nil {
-		return false, err
-	}
-	return len(views) > 0, nil
-}
-
-// dependentCheckout decides whether one catalog row is a checkout that composes
-// over the family primary's committed base. See dedicatedBaseConsumers.
-func dependentCheckout(checkout store_sqlite.Checkout, ownerCheckoutID string) bool {
-	switch {
-	case checkout.CheckoutID == "" || checkout.CheckoutID == ownerCheckoutID:
-		return false
-	case checkout.EffectiveMode != store_sqlite.CheckoutModeAutomatic:
-		return false
-	case checkout.State == store_sqlite.CheckoutStateForgetting,
-		checkout.State == store_sqlite.CheckoutStatePrimaryClosureRetiring:
-		return false
-	}
-	return true
+	return l.catalog.DedicatedBaseConsumers(ctx, graph)
 }
 
 // requestDedicatedBase asks the committed-base publisher for one repository's
@@ -2103,8 +2071,13 @@ func (l *CheckoutLifecycle) sweep(ctx context.Context, retirePayload bool) (Swee
 	// either recorded or retracted rather than the ones it inherited.
 	out.CoordinatorStartFailures = l.CoordinatorStartFailures()
 	if retirePayload {
-		out.Retired = l.sweepRetirements(ctx)
 		out.RefViewsRetired = l.sweepRefViewRetention(ctx)
+		if len(errs) == 0 {
+			if err := l.sweepUnusedDedicatedBase(ctx); err != nil {
+				errs = append(errs, err)
+			}
+		}
+		out.Retired = l.sweepRetirements(ctx)
 	} else {
 		l.queueRefViewRetirements(ctx)
 	}
@@ -2441,6 +2414,9 @@ func (l *CheckoutLifecycle) applyCoordinators(ctx context.Context, report reconc
 		}
 	}
 	l.markInitialInventory(report)
+	if familyReportRemoved(report) {
+		l.requestDedicatedReleaseScan()
+	}
 }
 
 // recoverCheckout makes an outage recovery fresh before serving it again.
@@ -4047,7 +4023,7 @@ func (l *CheckoutLifecycle) orphanedGenerations(
 		})
 		if scanErr != nil {
 			l.logger.Debug("checkout lifecycle: could not scan discarded generations", zap.Error(scanErr))
-			break
+			return out
 		}
 		for _, row := range discarded {
 			if dedicatedBaseGenerationRow(row) {
@@ -4145,7 +4121,7 @@ func (l *CheckoutLifecycle) orphanedGenerations(
 		})
 		if scanErr != nil {
 			l.logger.Debug("checkout lifecycle: could not scan checkout layers", zap.Error(scanErr))
-			break
+			return out
 		}
 		// A dedicated base carries the same owner kind as a checkout layer, so
 		// this cohort holds both. Take the bases out before the route pass:
@@ -4164,7 +4140,7 @@ func (l *CheckoutLifecycle) orphanedGenerations(
 			// A failed catalog read is not evidence that every route is absent.
 			// Stop this cohort conservatively; a later sweep can retry it.
 			l.logger.Debug("checkout lifecycle: could not batch checkout routes", zap.Error(routeErr))
-			break
+			return out
 		}
 		for _, row := range candidates {
 			collect(row)
@@ -4460,6 +4436,17 @@ func (l *CheckoutLifecycle) dedicatedGraphRetirementCandidates(
 	window := l.supersededChainRetentionWindow()
 	if found {
 		l.walkDedicatedChain(ctx, graph.ActiveGenerationID, byID, retained)
+		if graph.ActiveGenerationID == 0 {
+			// A confirmed release has no revert window, including on restart
+			// before the first retirement turn. A legacy NULL proves nothing.
+			publication, ok, err := l.catalog.DedicatedBasePublication(ctx, graphID)
+			if err != nil {
+				return nil
+			}
+			if ok && publication.ReleaseEpoch > 0 {
+				window = 0
+			}
+		}
 	} else {
 		// The graph row is gone: there is no active pointer to compose these
 		// bases into anything, and no revert can re-adopt one, so the whole
@@ -4814,6 +4801,9 @@ func (l *CheckoutLifecycle) Seed(ctx context.Context) error {
 	stageCompleted("reconcile_family", reconcileStageStarted, reconcileErr,
 		zap.Int("families", len(seeded)), zap.Int("reconciled_families", reconciled),
 		zap.Int("failed_families", len(seeded)-reconciled))
+	// A bare-owner handoff can have just rebuilt both views. Seed must
+	// return that publication intact. The post-ready worker or the next
+	// explicit Sweep can release it after the handoff.
 	seedErr = errors.Join(errs...)
 	return seedErr
 }

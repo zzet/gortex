@@ -29,7 +29,7 @@ func TestRetirementBoundedBudgetStillStopsForWriterAndDeadline(t *testing.T) {
 				return store_sqlite.PayloadRetirementProgress{}, ctx.Err()
 			}
 			began := time.Now()
-			_, pending, err := l.serveDeferredRetirementBurst(t.Context(), gate, []int64{id}, nil, nil)
+			_, pending, err := l.serveDeferredRetirementBurst(t.Context(), gate, []int64{id}, nil, nil, nil)
 			require.NoError(t, err)
 			require.True(t, pending)
 			require.Equal(t, 2, calls, "actual preemption must stop before a third quantum")

@@ -340,8 +340,12 @@ func (l *CheckoutLifecycle) releaseRefViewCandidate(
 				zap.String("ref_view", candidate.refViewID), zap.Error(err))
 			return false
 		}
-		if outcome.Released && candidate.reason != "" {
-			viewmetrics.Count(viewmetrics.RefViewEvictedTotal, candidate.reason)
+		if outcome.Released {
+			// The selector left even if another layer still holds its payload.
+			l.requestDedicatedReleaseScan()
+			if candidate.reason != "" {
+				viewmetrics.Count(viewmetrics.RefViewEvictedTotal, candidate.reason)
+			}
 		}
 		return outcome.Released && outcome.Disposition == store_sqlite.RefViewGenerationDispositionSuperseded
 	}

@@ -130,6 +130,10 @@ func (l *CheckoutLifecycle) SweepDeferredRetirements(ctx context.Context) (retir
 	}
 	discoveryCtx, cancelDiscovery := context.WithTimeout(ctx, deferredRetirementDiscoveryTimeout)
 	discovered, discoveryErr := l.discoverDeferredRetirementsFor(discoveryCtx, discoveryServed, owed, retained)
+	var detach *store_sqlite.DedicatedBaseRelease
+	if discoveryErr == nil {
+		detach, discoveryErr = l.nextDedicatedRelease(discoveryCtx, false)
+	}
 	cancelDiscovery()
 
 	// Record every partial discovery result before observing cancellation. A
@@ -189,8 +193,8 @@ func (l *CheckoutLifecycle) SweepDeferredRetirements(ctx context.Context) (retir
 	}
 	ordered = offered
 	if gate != nil {
-		l.noteEligibleRetirementDebt(started, len(ordered) > 0, discoveryErr == nil)
-		if len(ordered) == 0 {
+		l.noteEligibleRetirementDebt(started, len(ordered) > 0 || detach != nil, discoveryErr == nil)
+		if len(ordered) == 0 && detach == nil {
 			return 0, discoveryErr != nil, discoveryErr
 		}
 		if !l.retirementDebtAged(started) {
@@ -223,7 +227,16 @@ func (l *CheckoutLifecycle) SweepDeferredRetirements(ctx context.Context) (retir
 		// Never hold it while waiting for background lane admission.
 		sweepLocked = false
 		l.retirementSweepMu.Unlock()
-		return l.serveDeferredRetirementBurst(ctx, gate, ordered, owners, discoveryErr)
+		return l.serveDeferredRetirementBurst(ctx, gate, ordered, owners, discoveryErr, detach)
+	}
+	if detach != nil {
+		if reason := l.retirementStandDownReason(armed, coordinators); reason != "" {
+			l.standDownRetirementPass(reason)
+			return 0, true, nil
+		}
+		if err := l.releaseDedicatedBase(ctx, *detach); err != nil || len(ordered) == 0 {
+			return 0, true, err
+		}
 	}
 	// While a checkout is being edited: smallest first, large ones held for a
 	// longer idle, shorter slices (checkout_deferred_retirement_pacing.go).

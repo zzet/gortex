@@ -482,6 +482,12 @@ that rebuild; a larger value keeps more of them on disk. Language-server
 enrichment of a routed checkout has its own bounds — see
 [`semantic.checkout_lsp`](lsp.md#checkout-workspaces).
 
+When the last automatic checkout and named ref view are gone, the repository
+can give up its committed base and rollback copies. The primary checkout
+still uses its live index. A dormant worktree or a retained ref view still
+counts, even without a running coordinator. Returning after cleanup may
+require a fresh committed base, even at the same commit.
+
 **Live worktree coordinators are capped.** Each selected linked worktree runs a
 coordinator that keeps its view current. Past `max_live_coordinators`, the
 least recently used coordinator that is idle is parked, as described above,

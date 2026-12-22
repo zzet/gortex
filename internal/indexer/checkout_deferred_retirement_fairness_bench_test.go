@@ -73,7 +73,7 @@ func benchmarkRetirementUnderBuildLoad(b *testing.B, requesters int) {
 			DeferredRetirementLoop{
 				Progress: DeferredRetirementProgress,
 				Sweep: func(ctx context.Context) (int, bool, error) {
-					return l.serveDeferredRetirementBurst(ctx, g, []int64{id}, nil, nil)
+					return l.serveDeferredRetirementBurst(ctx, g, []int64{id}, nil, nil, nil)
 				},
 			}.Run(ctx)
 			drain += time.Since(start)

@@ -552,7 +552,7 @@ type CheckoutCoordinator struct {
 	// publication that FAILS must be re-enterable — the catalog's failed-claim
 	// recovery is built for exactly that — while a 15 s poll over a family
 	// whose publication keeps failing must not re-enter it every 15 s.
-	lastBaseDemand time.Time
+	lastBaseDemand baseDemandStamp
 	// admissionDeferred is set by a cycle that lost build admission after the
 	// loop admitted it (a primary move revoked the family's readiness), so the
 	// loop carries the claim to the gate's wake instead of dropping it.
@@ -906,6 +906,8 @@ type primaryBase struct {
 	// itself is the base — which is what a plainly indexed primary checkout
 	// looks like today.
 	generationID int64
+	// releaseEpoch distinguishes a newly detached fallback from a retry.
+	releaseEpoch int64
 	// treeOID is the committed tree the base corpus holds. It is the left-hand
 	// side of the commit layer's diff.
 	treeOID string
@@ -2911,7 +2913,7 @@ func (c *CheckoutCoordinator) primaryBase(ctx context.Context) (primaryBase, err
 		// lands the family fan-out (CheckoutLifecycle's base-advance signal)
 		// wakes this coordinator to recompose onto it — bounded, off-route and
 		// installed in one compare-and-set (recomposeOverAdvancedBase).
-		c.demandCommittedBase()
+		c.demandCommittedBase(base.releaseEpoch)
 	}
 	return base, err
 }
@@ -2924,6 +2926,15 @@ var errUnpublishedBaseBeforeWarmup = errors.New("indexer: primary has no publish
 // family's committed base. See CheckoutCoordinator.lastBaseDemand.
 const dedicatedBaseDemandInterval = time.Minute
 
+type baseDemandStamp struct {
+	at           time.Time
+	releaseEpoch int64
+}
+
+func (s baseDemandStamp) suppresses(now time.Time, releaseEpoch int64) bool {
+	return s.releaseEpoch == releaseEpoch && !s.at.IsZero() && now.Sub(s.at) < dedicatedBaseDemandInterval
+}
+
 // demandCommittedBase asks the publisher for the family primary's committed
 // base, at most once per dedicatedBaseDemandInterval.
 //
@@ -2933,17 +2944,17 @@ const dedicatedBaseDemandInterval = time.Minute
 // nothing queued, and a 15 s poll would otherwise re-enter the whole protocol
 // (including the authority claim, which writes) four times a minute for as
 // long as the failure lasts.
-func (c *CheckoutCoordinator) demandCommittedBase() {
+func (c *CheckoutCoordinator) demandCommittedBase(releaseEpoch int64) {
 	if c == nil || c.requestBase == nil || c.repoPrefix == "" {
 		return
 	}
 	now := time.Now()
 	c.baseDemandMu.Lock()
-	if !c.lastBaseDemand.IsZero() && now.Sub(c.lastBaseDemand) < dedicatedBaseDemandInterval {
+	if c.lastBaseDemand.suppresses(now, releaseEpoch) {
 		c.baseDemandMu.Unlock()
 		return
 	}
-	c.lastBaseDemand = now
+	c.lastBaseDemand = baseDemandStamp{at: now, releaseEpoch: releaseEpoch}
 	c.baseDemandMu.Unlock()
 	c.requestBase(c.repoPrefix)
 }
@@ -2986,15 +2997,16 @@ func graphBase(
 		out.treeOID = row.TreeOID
 		return out, nil
 	}
-	owner, found, err := catalog.GetCheckout(ctx, dedicated.OwnerCheckoutID)
+	tree, releaseEpoch, err := catalog.UnpublishedDedicatedHead(ctx, dedicated)
 	if err != nil {
 		return primaryBase{}, err
 	}
-	if !found || owner.HeadTree == "" {
+	if tree == "" {
 		return primaryBase{}, fmt.Errorf(
 			"indexer: primary graph %s names no committed tree to build over", dedicated.GraphID)
 	}
-	out.treeOID = owner.HeadTree
+	out.treeOID = tree
+	out.releaseEpoch = releaseEpoch
 	return out, nil
 }
 

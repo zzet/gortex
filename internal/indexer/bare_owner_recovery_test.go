@@ -21,12 +21,25 @@ import (
 
 func TestBareOwnerSeedAndLoadedReloadRebuildBothViews(t *testing.T) {
 	for _, tc := range []struct {
-		name           string
-		nested, loaded bool
-	}{{"seed", true, false}, {"reload already loaded target", false, true}} {
+		name                     string
+		nested, loaded, released bool
+	}{
+		{name: "seed", nested: true},
+		{name: "reload already loaded target", loaded: true},
+		{name: "seed after previous owner released its base", released: true},
+	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newLegacyBareFixture(t, tc.nested)
 			ctx := t.Context()
+			if tc.released {
+				candidate, found, err := f.catalog.NextUnusedDedicatedBase(ctx, "")
+				require.NoError(t, err)
+				require.True(t, found)
+				released, err := f.catalog.ReleaseUnusedDedicatedBase(ctx, candidate)
+				require.NoError(t, err)
+				require.True(t, released)
+				require.NoError(t, f.store.RetirePayloadGeneration(ctx, f.oldGeneration, nil))
+			}
 			if tc.loaded {
 				mapped, ok, err := f.mi.mapBareRootEntry(ctx, config.RepoEntry{Path: f.bare, Name: "src"})
 				require.NoError(t, err)
@@ -89,6 +102,17 @@ func TestBareOwnerSeedAndLoadedReloadRebuildBothViews(t *testing.T) {
 			g, _, err = f.catalog.GetDedicatedGraph(ctx, f.graphID)
 			require.NoError(t, err)
 			require.Equal(t, m.NewGenerationID, g.ActiveGenerationID)
+
+			// A later sweep may detach the owner-only head, but cannot take
+			// the materialized view out from under its reader.
+			_, err = f.lc.Sweep(ctx)
+			require.NoError(t, err)
+			g, found, err = f.catalog.GetDedicatedGraph(ctx, f.graphID)
+			require.NoError(t, err)
+			require.True(t, found)
+			require.Zero(t, g.ActiveGenerationID)
+			checkCall(base.Reader, "Caller")
+			checkCall(f.store, "Dirty")
 		})
 	}
 }

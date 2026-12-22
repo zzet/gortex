@@ -959,7 +959,13 @@ func (p *InitialBasePublisher) publish(ctx context.Context, req basePublishReque
 	}
 
 	observe := func(ctx context.Context) (dedicatedBaseObservation, error) {
-		return p.observe(ctx, graphID, repoPrefix, target)
+		observed, err := p.observe(ctx, graphID, repoPrefix, target)
+		if err == nil && graph.ActiveGenerationID > 0 && observed.ExpectedActiveGenerationID == 0 {
+			// A release won after the census but before owner admission. Do
+			// not turn this stale advance into an unsolicited cold rebuild.
+			return dedicatedBaseObservation{}, store_sqlite.ErrCatalogStaleGuard
+		}
+		return observed, err
 	}
 	var result dedicatedBaseResult
 	if graph.ActiveGenerationID == 0 {
