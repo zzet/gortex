@@ -122,6 +122,16 @@ func TestWorktreeCyclesKeepTheStoreFlat(t *testing.T) {
 			require.LessOrEqual(t, float64(rows[cycles-1]), 1.1*float64(rows[0]), "stored rows grow: %v", rows)
 			require.LessOrEqual(t, generations[cycles-1], generations[0], "generations grow: %v", generations)
 			require.LessOrEqual(t, parked, completed, "more retirements were refused than finished")
+			lines := logs.FilterMessage("checkout lifecycle generation retirement completed").All()
+			require.Len(t, lines, completed, "a finished retirement was not logged")
+			for _, line := range lines {
+				if fields := line.ContextMap(); fields["kind"] == DedicatedBaseGenerationKind {
+					require.Equal(t, zap.InfoLevel, line.Level)
+					require.Equal(t, f.prefix, fields["repo"])
+					require.Positive(t, fields["rows_deleted"])
+					require.Positive(t, fields["elapsed_seconds"])
+				}
+			}
 
 			if !tc.remove {
 				// The released worktree comes back exact on its next use.
@@ -188,6 +198,40 @@ func TestQuietWorktreeReleaseWaitsForUseAndReaders(t *testing.T) {
 	require.Empty(t, pass(20*time.Minute), "it was just used")
 	require.Equal(t, before, f.mustRoute(id))
 	require.True(t, present(oldBase))
+
+	require.NoError(t, f.lc.store.EnsureRowCounters(ctx))
+	// Status names the worktree, while another connection holds a write open.
+	db, err := sql.Open("sqlite", f.dbPath+"?_pragma=busy_timeout(5000)&_txlock=immediate")
+	require.NoError(t, err)
+	defer db.Close()
+	write, err := db.Begin()
+	require.NoError(t, err)
+	statusCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	health, err := f.lc.ViewsHealth(statusCtx)
+	cancel()
+	require.NoError(t, write.Rollback())
+	require.NoError(t, err)
+	var stored RepositoryStoredCopies
+	for _, repo := range health.StoredCopies {
+		if repo.Repo == f.prefix {
+			stored = repo
+		}
+	}
+	require.NotNil(t, stored.LiveCorpus)
+	require.Positive(t, stored.LiveCorpus.Nodes)
+	require.Len(t, stored.Copies, 2)
+	require.Equal(t, f.activeGeneration(t), stored.Copies[0].GenerationID)
+	require.Equal(t, StoredCopyActive, stored.Copies[0].Reason)
+	replaced, _, err := f.catalog.GetViewGeneration(ctx, oldBase)
+	require.NoError(t, err)
+	require.Equal(t, replaced.BaseGenerationID, stored.Copies[1].GenerationID, "the full copy under the replaced base")
+	require.Equal(t, StoredCopyWorktree, stored.Copies[1].Reason)
+	worktree, _, err := f.catalog.GetCheckout(ctx, id)
+	require.NoError(t, err)
+	require.Equal(t, []StoredCopyWorktreeHolder{{CheckoutID: id, RootPath: worktree.RootPath, Dormant: true}},
+		stored.Copies[1].Worktrees)
+	require.NotNil(t, stored.Copies[1].Cost)
+	require.Positive(t, stored.Copies[1].Cost.Nodes)
 
 	view := f.materialize(id)
 	require.Equal(t, []string{id}, pass(20*time.Minute))

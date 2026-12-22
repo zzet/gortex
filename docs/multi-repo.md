@@ -483,7 +483,9 @@ moves back to a recent commit re-adopts its base instead of rebuilding it. Only
 chains built with the current configuration, extractors, resolver and workspace
 siblings count; any other chain cannot be re-adopted and is not kept. A
 negative value keeps none, which lets the store shrink sooner at the cost of
-that rebuild; a larger value keeps more of them on disk. Language-server
+that rebuild; a larger value keeps more of them on disk. The storage section of
+`gortex daemon status` lists every copy a repository has on disk and what keeps
+it, including the worktree that holds it. Language-server
 enrichment of a routed checkout has its own bounds — see
 [`semantic.checkout_lsp`](lsp.md#checkout-workspaces).
 

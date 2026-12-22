@@ -217,6 +217,8 @@ type CheckoutLifecycle struct {
 	// generation older than it cannot have been created by this process and is
 	// crash residue unless a process-local payload flight has adopted it.
 	buildingRecoveryCutoff int64
+	// retiredLog spaces the lines of small finished retirements.
+	retiredLog retiredGenerationLog
 	// idle records checkout use for the idle release (checkout_idle_release.go).
 	idle idleCheckoutState
 	// idleCfg is the idle work's configuration; parker is the loop that runs
@@ -606,6 +608,9 @@ func NewCheckoutLifecycle(cfg CheckoutLifecycleConfig) (*CheckoutLifecycle, erro
 	// that answers with a catalog but is not the SQLite store keeps every
 	// pre-layer behaviour and grows no coordinators.
 	l.store, _ = cfg.Graph.(*store_sqlite.Store)
+	if l.store != nil {
+		l.store.OnGenerationRetired(l.logRetiredGeneration)
+	}
 
 	rcfg := cfg.Reconcile
 	if rcfg.AvailabilityGrace <= 0 || rcfg.RemovalGrace <= 0 {
@@ -3920,25 +3925,15 @@ func (l *CheckoutLifecycle) sweepRetirements(ctx context.Context) int {
 	}
 	for _, generationID := range owed {
 		started := time.Now()
-		var generation store_sqlite.ViewGeneration
-		prefix := ""
-		if l.catalog != nil {
-			generation, _, _ = l.catalog.GetViewGeneration(ctx, generationID)
-			if graph, found, _ := l.catalog.GetDedicatedGraph(ctx, generation.GraphID); found {
-				prefix = graph.RepoPrefix
-			}
-		}
+		// A finished retirement logs itself (logRetiredGeneration).
 		err := l.store.RetirePayloadGeneration(ctx, generationID, inUse)
-		elapsed := time.Since(started)
-		if l.logger != nil {
+		if err != nil && l.logger != nil {
+			elapsed := time.Since(started)
 			log := l.logger.Debug
 			if elapsed > 5*time.Second {
 				log = l.logger.Info
 			}
-			log("checkout lifecycle generation retirement completed",
-				zap.String("repo", prefix),
-				zap.String("graph", generation.GraphID),
-				zap.String("checkout", generation.CheckoutID),
+			log("checkout lifecycle generation retirement did not finish",
 				zap.Int64("generation_id", generationID),
 				zap.Float64("elapsed_seconds", elapsed.Seconds()),
 				zap.Error(err))

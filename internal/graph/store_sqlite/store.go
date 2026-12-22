@@ -132,6 +132,8 @@ type storeCore struct {
 	// fence transaction, seal, writer drain) this store ran; a fenced
 	// continuation skips them (RetirePayloadGenerationQuantumFenced).
 	retirementPreambles atomic.Int64
+	// generationRetired observes finished retirements (OnGenerationRetired).
+	generationRetired atomic.Pointer[func(RetiredGeneration)]
 	// backgroundCheckpoint coordinates the periodic PASSIVE worker and reclaim
 	// with the generation-scoped bulk owner and the final bulk durability
 	// checkpoint before any of them touches the physical writer. It lives on
