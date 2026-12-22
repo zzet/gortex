@@ -19,6 +19,7 @@ func TestResolveFilePath_WorkspaceFolderAlias(t *testing.T) {
 	}
 	ctx := WithSessionCWD(context.Background(), workspace)
 
+	require.NoError(t, os.WriteFile(filepath.Join(workspace, "web", ".config"), []byte("x"), 0o644))
 	for _, file := range []string{"lib.go", "new.md"} {
 		abs, rel, err := srv.resolveFilePath(ctx, ".config/"+file)
 		require.NoError(t, err)
@@ -43,7 +44,11 @@ func TestResolveFilePath_WorkspaceFolderAliasCollision(t *testing.T) {
 	trackRepoPrefix(t, srv, map[string]any{"path": root, "name": "org-myproj"})
 	ctx := WithSessionCWD(context.Background(), workspace)
 
-	for name, path := range map[string]string{"both files exist": "myproj/both.py", "new file, both folders exist": "myproj/new.py"} {
+	for name, path := range map[string]string{
+		"both files exist":                   "myproj/both.py",
+		"new file, both folders exist":       "myproj/new.py",
+		"new file in a missing subdirectory": "myproj/api/models.py",
+	} {
 		t.Run(name, func(t *testing.T) {
 			abs, rel, err := srv.resolveFilePath(ctx, path)
 			require.ErrorIs(t, err, errPathUnresolved)
@@ -65,6 +70,22 @@ func TestResolveFilePath_WorkspaceFolderAliasCollision(t *testing.T) {
 		require.Equal(t, resolvePath(t, filepath.Join(root, "lib.go")), resolvePath(t, abs))
 		require.Equal(t, "org-myproj/lib.go", rel)
 	})
+}
+
+func TestResolveFilePath_WorkspaceFolderAliasNeedsRootAsFirstSegment(t *testing.T) {
+	srv, _ := newWorktreeMCPServer(t)
+	workspace := t.TempDir()
+	for prefix, root := range map[string]string{
+		"app": filepath.Join(workspace, "group", "app"),
+		"web": filepath.Join(workspace, "web"),
+	} {
+		gitInitWorktreeRepo(t, root)
+		trackRepoPrefix(t, srv, map[string]any{"path": root, "name": prefix})
+	}
+	ctx := WithSessionCWD(context.Background(), workspace)
+
+	_, _, err := srv.resolveFilePath(ctx, "group/app/lib.go")
+	require.ErrorIs(t, err, errPathUnresolved)
 }
 
 // Repository order is random, so one existing reading must win whichever repository comes first.

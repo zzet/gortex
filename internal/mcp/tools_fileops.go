@@ -233,6 +233,14 @@ func (s *Server) workspaceFolderPath(ctx context.Context, repos multiRepoLookup,
 	if !found || root == cwd || !pathContainedIn(root, cwd) || !pathContainedIn(literal, root) {
 		return "", "", false, nil
 	}
+	first, _, _ := strings.Cut(filepath.ToSlash(filepath.Clean(rawPath)), "/")
+	folder := filepath.Join(cwd, first)
+	if !slices.ContainsFunc(repos.RepoPrefixes(), func(prefix string) bool {
+		r, found := repos.RepoRoot(prefix)
+		return found && r == folder
+	}) {
+		return "", "", false, nil
+	}
 	exists := func(p string) bool {
 		_, err := os.Lstat(p)
 		return err == nil
@@ -249,9 +257,8 @@ func (s *Server) workspaceFolderPath(ctx context.Context, repos multiRepoLookup,
 		if otherExists && !literalExists {
 			return "", "", false, nil
 		}
-		// A new file is ambiguous when both readings have a folder to hold it.
-		// Refuse only after the loop: repository order is random, and an existing file elsewhere wins.
-		if otherExists || (!literalExists && exists(filepath.Dir(other))) {
+		// The writer can create missing subdirectories under a competing package.
+		if otherExists || (!literalExists && isDir(filepath.Join(otherRoot, first))) {
 			ambiguous = other
 		}
 	}
