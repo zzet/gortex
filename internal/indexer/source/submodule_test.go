@@ -9,7 +9,10 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
+
+	"github.com/zzet/gortex/internal/gitcmd"
 )
 
 // submoduleFixture is a superproject with a submodule lib/sub, which itself
@@ -348,5 +351,44 @@ func TestValidSubmoduleName(t *testing.T) {
 		if got := validSubmoduleName(name); got != want {
 			t.Errorf("validSubmoduleName(%q) = %v, want %v", name, got, want)
 		}
+	}
+}
+
+// Weighing base candidates runs one comparison each, so a comparison that meets
+// no gitlink must cost one git process: no revision or directory probes, even
+// in a repository that has submodules.
+func TestDiffTreesWithoutGitlinkChangeRunsOneGitProcess(t *testing.T) {
+	f := newSubmoduleFixture(t)
+	t0 := f.tree(f.super)
+	f.write(filepath.Join(f.super, "main.go"), "package main\n\nfunc main() { println() }\n")
+	f.commitAll(f.super, "ordinary edit")
+	t1 := f.tree(f.super)
+
+	var spawns atomic.Int64
+	ctx := gitcmd.WithSpawnCounter(context.Background(), &spawns)
+	diff, err := DiffTreesDetailed(ctx, f.super, t0, t1, WithSubmodules(f.super))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := renderTreeChanges(diff.Changes); got != "M main.go" {
+		t.Fatalf("changes = %q, want M main.go", got)
+	}
+	if got := spawns.Load(); got != 1 {
+		t.Errorf("the comparison started %d git processes, want 1", got)
+	}
+}
+
+// Handing the ids to git unresolved must not lose the distinction between a
+// tree that is missing locally and any other failure.
+func TestDiffTreesReportsMissingTree(t *testing.T) {
+	f := newSubmoduleFixture(t)
+	absent := strings.Repeat("1", 40)
+	for _, pair := range [][2]string{{absent, f.tree(f.super)}, {f.tree(f.super), absent}} {
+		if _, err := DiffTreesDetailed(context.Background(), f.super, pair[0], pair[1], WithSubmodules(f.super)); !errors.Is(err, ErrObjectMissing) {
+			t.Errorf("diff %v: err = %v, want ErrObjectMissing", pair, err)
+		}
+	}
+	if _, err := DiffTreesDetailed(context.Background(), f.super, "HEAD", "--output=x"); err == nil {
+		t.Error("a revision that is not an object id was accepted")
 	}
 }

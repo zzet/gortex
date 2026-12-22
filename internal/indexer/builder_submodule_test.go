@@ -4,6 +4,7 @@ package indexer
 
 import (
 	"context"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -11,6 +12,10 @@ import (
 	"strings"
 	"testing"
 
+	"go.uber.org/zap"
+	"go.uber.org/zap/zaptest/observer"
+
+	"github.com/zzet/gortex/internal/gitstate"
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
 	"github.com/zzet/gortex/internal/graphview"
 	"github.com/zzet/gortex/internal/indexer/source"
@@ -403,5 +408,272 @@ func TestCheckoutSearcherPatchesSubmoduleBump(t *testing.T) {
 	}
 	if got := searcher.Grep("BumpedInSubmodule", 0); len(got) != 1 || got[0].Path != "lib/sub/sub.go" {
 		t.Errorf("matches for the bumped submodule's new symbol = %v, want lib/sub/sub.go", got)
+	}
+}
+
+// `git rm` of a submodule that is not committed yet: git reports the gitlink
+// alone and the directory is gone, so the files the committed layer holds under
+// it are masked from that layer's own inventory.
+func TestDirtyLayerMasksStagedSubmoduleRemoval(t *testing.T) {
+	builderIsolateGit(t)
+	origin := newSubmoduleTestRepo(t)
+	repoDir := builderTempDir(t, "checkout")
+	submoduleTestGit(t, repoDir, "init", "-q")
+	builderWriteTree(t, repoDir, map[string]string{"a.go": "package a\n\nfunc A() {}\n", "lib/subway.go": "package lib\n"})
+	submoduleTestGit(t, repoDir, "add", "-A")
+	submoduleTestGit(t, repoDir, "commit", "-qm", "a")
+	submoduleTestGit(t, repoDir, "submodule", "add", "-q", origin, "lib/sub")
+	submoduleTestGit(t, repoDir, "commit", "-qm", "add submodule")
+
+	store := builderOpenStore(t, "base")
+	builderIndex(t, store, repoDir)
+	build := func() map[string]store_sqlite.OwnershipMode {
+		t.Helper()
+		id, _, err := builderNewBuilder(store).BuildDirtyLayer(context.Background(), DirtyLayerRequest{
+			Identity: builderDirtyIdentity(), Base: store, CheckoutRoot: repoDir,
+			RepoPrefix: builderRepoPrefix, WorkspaceID: builderRepoPrefix, ProjectID: builderRepoPrefix,
+		})
+		if err != nil {
+			t.Fatalf("BuildDirtyLayer: %v", err)
+		}
+		rows, err := store.AtGeneration(id).FileMasksContext(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		masks := map[string]store_sqlite.OwnershipMode{}
+		for _, row := range rows {
+			masks[strings.TrimPrefix(row.FilePath, builderRepoPrefix+"/")] = row.Mode
+		}
+		return masks
+	}
+
+	// Leaving the files in place is not a removal: the checkout still holds
+	// what the layer below does.
+	submoduleTestGit(t, repoDir, "rm", "-q", "--cached", "lib/sub")
+	snap, err := gitstate.SampleDirty(context.Background(), repoDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	target, err := source.NewFilesystemSource(repoDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer target.Close()
+	gone := goneSubmodules(snap)
+	if !slices.Equal(gone, []string{"lib/sub"}) {
+		t.Fatalf("gone submodules = %v, want lib/sub", gone)
+	}
+	if files, err := goneSubmoduleFiles(context.Background(), store, builderRepoPrefix, gone, nil, target); err != nil || len(files) != 0 {
+		t.Errorf("files still on disk were listed as gone: %v, %v", files, err)
+	}
+	submoduleTestGit(t, repoDir, "reset", "-q", "--hard")
+
+	submoduleTestGit(t, repoDir, "rm", "-q", "lib/sub")
+	masks := build()
+	if masks["lib/sub/sub.go"] != store_sqlite.OwnershipDelete {
+		t.Errorf("masks %v do not delete lib/sub/sub.go", masks)
+	}
+	if _, claimed := masks["lib/subway.go"]; claimed {
+		t.Errorf("a sibling sharing the submodule's name prefix was claimed: %v", masks)
+	}
+}
+
+const deepInSubmodule = "package pkg\n\nfunc DeepInSubmodule() {}\n"
+
+// submoduleCoordinator is a coordinator over a linked worktree whose
+// submodule lib/sub, holding sub.go, other.go and pkg/deep.go, is initialized.
+func submoduleCoordinator(t *testing.T) (*coordinatorFixture, *CheckoutCoordinator, string) {
+	t.Helper()
+	origin := newSubmoduleTestRepo(t)
+	builderWriteFile(t, origin, "other.go", "package sub\n\nfunc OtherInSubmodule() {}\n")
+	if err := os.Mkdir(filepath.Join(origin, "pkg"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	builderWriteFile(t, origin, "pkg/deep.go", deepInSubmodule)
+	submoduleTestGit(t, origin, "add", "-A")
+	submoduleTestGit(t, origin, "commit", "-qm", "other")
+	f := newCoordinatorFixtureWithSetup(t, builderTreeA(), func(t testing.TB, primary string) {
+		submoduleTestGit(t, primary, "submodule", "add", "-q", origin, "lib/sub")
+	}, builderIndex)
+	submoduleTestGit(t, f.worktree, "submodule", "update", "-q", "--init")
+	return f, f.coordinator(t, CheckoutCoordinatorConfig{}), filepath.Join(f.worktree, "lib", "sub")
+}
+
+// routedHolds reports whether the coordinator's routed view, its whole
+// working-tree chain included, holds a node.
+func routedHolds(t *testing.T, f *coordinatorFixture, c *CheckoutCoordinator, id string) bool {
+	t.Helper()
+	top := f.route().DirtyGenerationID
+	if top <= 0 {
+		t.Fatalf("no working-tree layer is routed: %+v", f.route())
+	}
+	reader, release, err := c.generationLayerReader(t.Context(), top)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if release != nil {
+		defer release()
+	}
+	return reader.GetNode(builderRepoPrefix+"/"+id) != nil
+}
+
+// Removing a submodule, and undoing that, over a working tree that already has
+// a layer: neither may be planned as a one-path delta of the gitlink.
+func TestCheckoutViewFollowsStagedSubmoduleRemovalAndUndo(t *testing.T) {
+	f, c, _ := submoduleCoordinator(t)
+	const symbol = "lib/sub/sub.go::" + submoduleTestSymbol
+	builderWriteFile(t, f.worktree, "island.go", "package fixture\n\nfunc Island() { /* steady */ }\n")
+	coordinatorReconcile(t, c)
+	if !routedHolds(t, f, c, symbol) {
+		t.Fatal("precondition: the view holds the submodule")
+	}
+	submoduleTestGit(t, f.worktree, "rm", "-q", "lib/sub")
+	coordinatorReconcile(t, c)
+	if routedHolds(t, f, c, symbol) {
+		t.Error("the view still holds a file of the removed submodule")
+	}
+	// An unrelated edit chains over the removal and keeps it.
+	builderWriteFile(t, f.worktree, "island.go", "package fixture\n\nfunc Island() { /* edited */ }\n")
+	coordinatorReconcile(t, c)
+	if routedHolds(t, f, c, symbol) {
+		t.Error("the removed submodule came back with an unrelated edit")
+	}
+	submoduleTestGit(t, f.worktree, "reset", "-q", "HEAD", "--", "lib/sub", ".gitmodules")
+	submoduleTestGit(t, f.worktree, "checkout", "-q", "--", ".gitmodules", "lib/sub")
+	submoduleTestGit(t, f.worktree, "submodule", "update", "-q", "--init")
+	coordinatorReconcile(t, c)
+	if !routedHolds(t, f, c, symbol) {
+		t.Error("the restored submodule's files are missing from the view")
+	}
+}
+
+// A submodule directory removed by hand touches nothing but the gitlink
+// (`git rm` also edits .gitmodules, which sends the build direct on its own), so
+// this is the state a one-path delta would be planned for.
+func TestCheckoutViewFollowsSubmoduleDirectoryRemovalAndRestore(t *testing.T) {
+	f, c, sub := submoduleCoordinator(t)
+	const symbol = "lib/sub/sub.go::" + submoduleTestSymbol
+	builderWriteFile(t, f.worktree, "island.go", "package fixture\n\nfunc Island() { /* steady */ }\n")
+	coordinatorReconcile(t, c)
+	if err := os.RemoveAll(sub); err != nil {
+		t.Fatal(err)
+	}
+	coordinatorReconcile(t, c)
+	if routedHolds(t, f, c, symbol) {
+		t.Error("the view still holds a file of the removed submodule directory")
+	}
+	submoduleTestGit(t, f.worktree, "submodule", "update", "-q", "--init")
+	coordinatorReconcile(t, c)
+	if !routedHolds(t, f, c, symbol) {
+		t.Error("the restored submodule's files are missing from the view")
+	}
+}
+
+// Undoing one of two changes inside a submodule: the file is back at the commit
+// the superproject pins, which the superproject's own tree cannot say. A file
+// deleted in a subdirectory and put back leaves the gitlink's own entry
+// untouched, so a delta planned from that tree's "not held" would drop it.
+func TestCheckoutViewKeepsSubmoduleFileAfterPartialUndo(t *testing.T) {
+	f, c, sub := submoduleCoordinator(t)
+	const deep = "lib/sub/pkg/deep.go::DeepInSubmodule"
+	builderWriteFile(t, sub, "other.go", "package sub\n\nfunc EditedOther() {}\n")
+	if err := os.Remove(filepath.Join(sub, "pkg", "deep.go")); err != nil {
+		t.Fatal(err)
+	}
+	coordinatorReconcile(t, c)
+	if routedHolds(t, f, c, deep) {
+		t.Fatal("precondition: the view follows the deletion inside the submodule")
+	}
+	builderWriteFile(t, sub, "pkg/deep.go", deepInSubmodule)
+	coordinatorReconcile(t, c)
+	if !routedHolds(t, f, c, deep) {
+		t.Error("the restored submodule file is missing from the view")
+	}
+	if !routedHolds(t, f, c, "lib/sub/other.go::EditedOther") {
+		t.Error("the other submodule edit was lost")
+	}
+}
+
+// Generation zero covers a submodule only if it was initialized when it was
+// indexed. Initializing it later moves neither HEAD nor the status, so only a
+// positive check of its files keeps the copy from publishing without them.
+func TestClaimedDedicatedBaseCopyNeedsSubmoduleCoverage(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		late bool
+	}{
+		{"initialized before indexing", false},
+		{"initialized after indexing", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			origin := newSubmoduleTestRepo(t)
+			builder, request, claim := claimedSubmoduleFixture(t, func(root string) {
+				submoduleTestGit(t, root, "submodule", "add", "-q", origin, "lib/sub")
+			})
+			core, logs := observer.New(zap.InfoLevel)
+			builder.Logger = zap.New(core)
+			if tc.late {
+				submoduleTestGit(t, request.RootPath, "submodule", "deinit", "-q", "-f", "lib/sub")
+			}
+			indexGenerationZero(t, builder, request)
+			if tc.late {
+				submoduleTestGit(t, request.RootPath, "submodule", "update", "-q", "--init")
+			}
+			id, _ := buildClaimedBaseWithReport(t, builder, ClaimedDedicatedBaseRequest{
+				Claim: claim, RootPath: request.RootPath, WorkspaceID: request.WorkspaceID,
+				ProjectID: request.ProjectID, CopySource: &copyProbe{store: builder.Store},
+			})
+			route, reason := claimedRoute(t, logs)
+			if (route == "copy_generation_zero") != !tc.late {
+				t.Errorf("route = %q (%s)", route, reason)
+			}
+			if tc.late && !strings.Contains(reason, "lacks files of a submodule") {
+				t.Errorf("reason = %q, want the submodule coverage refusal", reason)
+			}
+			if builder.Store.AtGeneration(id).GetNode(request.RepoPrefix+"/lib/sub/sub.go::"+submoduleTestSymbol) == nil {
+				t.Error("the published base lacks the submodule's symbol")
+			}
+		})
+	}
+}
+
+// A base advance that removes a submodule whose repository is gone cannot list
+// the files it removes. The delta is refused, and the checkout's layers are
+// rebuilt over the new base instead of carried over.
+func TestBaseAdvanceOverUnavailableSubmoduleRebuilds(t *testing.T) {
+	f, c, _ := submoduleCoordinator(t)
+	builderWriteFile(t, f.worktree, "island.go", "package fixture\n\nfunc Island() { /* steady */ }\n")
+	coordinatorReconcile(t, c)
+
+	submoduleTestGit(t, f.primary, "rm", "-q", "lib/sub")
+	submoduleTestGit(t, f.primary, "commit", "-qm", "remove submodule")
+	newTree := submoduleTestGit(t, f.primary, "rev-parse", "HEAD^{tree}")
+	// Every local repository of the submodule: the primary's, the worktree's.
+	common := filepath.Join(f.primary, ".git")
+	worktreeGitDir := submoduleTestGit(t, f.worktree, "rev-parse", "--absolute-git-dir")
+	submoduleTestGit(t, f.worktree, "submodule", "deinit", "-q", "-f", "lib/sub")
+	for _, dir := range []string{common, worktreeGitDir} {
+		if err := os.RemoveAll(filepath.Join(dir, "modules")); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	if _, err := baseTreeDelta(context.Background(), f.worktree, f.treeA, newTree); !errors.Is(err, errBaseDeltaUnresolved) {
+		t.Fatalf("baseTreeDelta err = %v, want errBaseDeltaUnresolved", err)
+	}
+
+	builderIndex(t, f.store, f.primary)
+	f.movePrimaryHead(t, newTree)
+	// Unused, the checkout only notes the advance; its next use applies it.
+	if out := coordinatorReconcile(t, c); !out.RebaseDeferred {
+		t.Fatalf("the advance was not noted: %+v", out)
+	}
+	c.PrioritizeSelection()
+	out := coordinatorReconcile(t, c)
+	if !out.Recomposed || out.Propagation != nil || out.DirtyReparented || !out.DirtyBuilt {
+		t.Fatalf("the advance was not applied by a rebuild: %+v", out)
+	}
+	if routedHolds(t, f, c, "lib/sub/sub.go::"+submoduleTestSymbol) {
+		t.Error("the view still holds a file of the unavailable submodule")
 	}
 }

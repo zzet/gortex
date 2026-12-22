@@ -382,21 +382,33 @@ func declarationsAtPaths(ids []string, paths []string) []string {
 	return out
 }
 
+// errBaseDeltaUnresolved is a base advance whose changed paths cannot be
+// listed completely. Nothing is propagated over it: the caller rebuilds the
+// checkout's layers over the new base instead of carrying any over.
+var errBaseDeltaUnresolved = errors.New("indexer: the base advance changes a submodule that is not available locally")
+
 // baseTreeDelta lists the paths two committed trees differ by, with their blob
 // ids. A rename decomposes into a delete and an add, as the layers' masks speak
 // about paths. It reads the same submodule-expanding diff the commit layers are
-// built from (source.DiffTrees), so a submodule the base bumped is compared
-// file by file against the checkout like any other content.
+// built from (source.DiffTreesDetailed), so a submodule the base bumped is
+// compared file by file against the checkout like any other content.
+//
+// It refuses with errBaseDeltaUnresolved when the advance removes or replaces
+// a submodule no local repository can serve anymore: git cannot name the files
+// under it, so the list would silently omit their deletions.
 func baseTreeDelta(ctx context.Context, repoDir, fromTree, toTree string) (BaseDelta, error) {
 	delta := BaseDelta{FromTree: fromTree, ToTree: toTree}
 	if fromTree == "" || toTree == "" || fromTree == toTree {
 		return delta, nil
 	}
-	diff, err := source.DiffTrees(ctx, repoDir, fromTree, toTree, source.WithSubmodules(repoDir))
+	diff, err := source.DiffTreesDetailed(ctx, repoDir, fromTree, toTree, source.WithSubmodules(repoDir))
 	if err != nil {
 		return delta, fmt.Errorf("indexer: diff-tree %s..%s in %s: %w", fromTree, toTree, repoDir, err)
 	}
-	for _, change := range diff {
+	if len(diff.UnresolvedBase) > 0 {
+		return delta, fmt.Errorf("%w: %s", errBaseDeltaUnresolved, strings.Join(diff.UnresolvedBase, ", "))
+	}
+	for _, change := range diff.Changes {
 		delta.Paths = append(delta.Paths, BaseDeltaPath{Path: path.Clean(change.Path), OldBlob: change.OldOID, NewBlob: change.NewOID})
 	}
 	sort.Slice(delta.Paths, func(i, j int) bool { return delta.Paths[i].Path < delta.Paths[j].Path })

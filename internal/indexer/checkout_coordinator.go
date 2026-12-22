@@ -2447,6 +2447,7 @@ func (c *CheckoutCoordinator) recomposeOverAdvancedBase(
 	}
 	scope, err := c.propagationScopeFor(ctx, commitRow.LowerViewFingerprint, base.treeOID,
 		commitRow.GenerationID, dirtyRow.GenerationID)
+	refuseCarry := errors.Is(err, errBaseDeltaUnresolved)
 	if err != nil {
 		c.logger.Debug("checkout coordinator: could not scope the base advance by content",
 			zap.String("checkout", c.checkoutID), zap.Error(err))
@@ -2492,8 +2493,14 @@ func (c *CheckoutCoordinator) recomposeOverAdvancedBase(
 		dirtyKey        string
 		reparented      bool
 	)
-	dirtyGeneration, dirtyKey, err = c.reparentDirtyChain(ctx, base.graphID, dirtyRow.GenerationID,
-		commitRow, commitGeneration, sample.Fingerprint)
+	if refuseCarry {
+		// The advance's own path list is incomplete, so nothing proves the
+		// chain's rows still fit: rebuild the working-tree layer.
+		err = fmt.Errorf("%w: %w", errReparentRefused, errBaseDeltaUnresolved)
+	} else {
+		dirtyGeneration, dirtyKey, err = c.reparentDirtyChain(ctx, base.graphID, dirtyRow.GenerationID,
+			commitRow, commitGeneration, sample.Fingerprint)
+	}
 	switch {
 	case err == nil:
 		reparented = true

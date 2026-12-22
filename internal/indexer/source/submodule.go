@@ -550,22 +550,32 @@ type TreeDiff struct {
 // DiffTreesDetailed is DiffTrees that also reports the base-side submodules
 // it could not enumerate (TreeDiff.UnresolvedBase).
 func DiffTreesDetailed(ctx context.Context, repoDir, baseTree, targetTree string, opts ...TreeOption) (TreeDiff, error) {
-	abs, base, err := resolveGitTreeOID(ctx, repoDir, baseTree)
-	if err != nil {
-		return TreeDiff{}, err
+	for _, oid := range []string{baseTree, targetTree} {
+		if !oidPattern.MatchString(oid) {
+			return TreeDiff{}, fmt.Errorf("git tree diff: %q is not a full hexadecimal object id", oid)
+		}
 	}
-	_, target, err := resolveGitTreeOID(ctx, abs, targetTree)
-	if err != nil {
-		return TreeDiff{}, err
+	if strings.TrimSpace(repoDir) == "" {
+		return TreeDiff{}, errors.New("git tree diff: empty repository directory")
 	}
+	abs, err := filepath.Abs(repoDir)
+	if err != nil {
+		return TreeDiff{}, fmt.Errorf("git tree diff: resolve %s: %w", repoDir, err)
+	}
+	// A coordinator weighs one diff per base candidate, so a comparison that
+	// meets no gitlink runs git exactly once: the ids are handed to diff-tree
+	// unresolved, and the submodule directories are looked up at the first
+	// gitlink (treeDiffer.basesOf).
 	d := &treeDiffer{cfg: newTreeConfig(opts), resolver: newSubmoduleResolver()}
-	root := checkoutLoc(abs)
-	var bases []string
-	if d.cfg.submodules {
-		bases = d.resolver.rootBases(ctx, root)
-	}
-	side := diffSide{loc: root, bases: bases, checkoutRoot: d.cfg.checkoutRoot}
-	if err := d.diff(ctx, side, base, side, target, "", 1); err != nil {
+	side := diffSide{loc: checkoutLoc(abs), root: true, checkoutRoot: d.cfg.checkoutRoot}
+	if err := d.diff(ctx, side, baseTree, side, targetTree, "", 1); err != nil {
+		// Only a failed diff pays for telling a locally missing tree
+		// (ErrObjectMissing) apart from any other failure.
+		for _, oid := range []string{baseTree, targetTree} {
+			if _, _, resolveErr := resolveGitTreeOID(ctx, abs, oid); resolveErr != nil {
+				return TreeDiff{}, resolveErr
+			}
+		}
 		return TreeDiff{}, err
 	}
 	slices.SortFunc(d.out, func(a, b TreeChange) int { return strings.Compare(a.Path, b.Path) })
@@ -580,12 +590,32 @@ type treeDiffer struct {
 	// unresolvedBase collects base-side gitlinks no local repository could
 	// serve (TreeDiff.UnresolvedBase).
 	unresolvedBase []string
+	// rootBases caches the outermost repository's submodule directories once
+	// a gitlink asked for them (basesOf).
+	rootBases       []string
+	rootBasesLoaded bool
+}
+
+// basesOf returns the directories side's submodules resolve against. The
+// outermost repository's are discovered on first use: a diff without gitlinks
+// never asks.
+func (d *treeDiffer) basesOf(ctx context.Context, side diffSide) []string {
+	if !side.root {
+		return side.bases
+	}
+	if !d.rootBasesLoaded {
+		d.rootBases, d.rootBasesLoaded = d.resolver.rootBases(ctx, side.loc), true
+	}
+	return d.rootBases
 }
 
 // diffSide is the repository one side of a comparison is read from, with what
 // its submodules resolve against.
 type diffSide struct {
-	loc          gitLoc
+	loc gitLoc
+	// root marks the outermost repository, whose bases basesOf discovers;
+	// a submodule side carries its own.
+	root         bool
 	bases        []string
 	checkoutRoot string
 }
@@ -654,7 +684,7 @@ func (d *treeDiffer) diff(ctx context.Context, baseSide diffSide, base string, t
 		var oldOK, newOK bool
 		if oldLink {
 			var res resolveOutcome
-			oldChild, res = d.resolver.resolve(ctx, baseSide.loc, base, baseSide.checkoutRoot, baseSide.bases, gitlinkRecord{path: rel, commit: oldOID}, depth)
+			oldChild, res = d.resolver.resolve(ctx, baseSide.loc, base, baseSide.checkoutRoot, d.basesOf(ctx, baseSide), gitlinkRecord{path: rel, commit: oldOID}, depth)
 			oldOK = res.mounted
 			if !oldOK {
 				d.unresolvedBase = append(d.unresolvedBase, full)
@@ -662,7 +692,7 @@ func (d *treeDiffer) diff(ctx context.Context, baseSide diffSide, base string, t
 		}
 		if newLink {
 			var res resolveOutcome
-			newChild, res = d.resolver.resolve(ctx, targetSide.loc, target, targetSide.checkoutRoot, targetSide.bases, gitlinkRecord{path: rel, commit: newOID}, depth)
+			newChild, res = d.resolver.resolve(ctx, targetSide.loc, target, targetSide.checkoutRoot, d.basesOf(ctx, targetSide), gitlinkRecord{path: rel, commit: newOID}, depth)
 			newOK = res.mounted
 		}
 		if oldOK && newOK {
@@ -731,7 +761,7 @@ func (d *treeDiffer) sideFiles(ctx context.Context, side diffSide, tree, prefix 
 	}
 	if d.cfg.submodules {
 		for _, link := range gitlinks {
-			child, res := d.resolver.resolve(ctx, side.loc, tree, side.checkoutRoot, side.bases, link, depth)
+			child, res := d.resolver.resolve(ctx, side.loc, tree, side.checkoutRoot, d.basesOf(ctx, side), link, depth)
 			if !res.mounted {
 				if base {
 					d.unresolvedBase = append(d.unresolvedBase, joinRel(prefix, link.path))

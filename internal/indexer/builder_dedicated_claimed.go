@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"go.uber.org/zap"
@@ -897,6 +898,16 @@ func (b *SparseGenerationBuilder) claimedBaseCopyPlan(
 	case outside > 0:
 		return false, none, "generation zero carries payload outside the committed tree"
 	}
+	// Containment alone is satisfied by a generation zero that holds none of
+	// a submodule: one initialized after generation zero was indexed leaves
+	// HEAD, the status and every check above unchanged.
+	uncovered, err := b.submodulePathsGenerationZeroLacks(rootPath, repoPrefix, listing)
+	switch {
+	case err != nil:
+		return false, none, "generation zero's submodule coverage is unreadable"
+	case uncovered > 0:
+		return false, none, "generation zero lacks files of a submodule the committed tree mounts"
+	}
 	return true, state, "the working tree is clean at the reserved tree"
 }
 
@@ -972,6 +983,57 @@ func (b *SparseGenerationBuilder) generationZeroPathsOutsideTree(repoPrefix stri
 		}
 	}
 	return outside, nil
+}
+
+// submodulePathsGenerationZeroLacks counts the files of the committed tree's
+// mounted submodules that an index of the checkout admits and generation zero
+// has no record of. Only submodules need the positive check: the
+// superproject's own files are proved by its HEAD and clean status.
+//
+// Admission is asked of the walk's own gate (manifestAdmitter), so a file the
+// index leaves out on purpose is not missed. Anything else short of a definite
+// refusal counts as missing, which sends the build to the re-parse.
+func (b *SparseGenerationBuilder) submodulePathsGenerationZeroLacks(rootPath, repoPrefix string, listing source.TreeListing) (int, error) {
+	if len(listing.Mounted) == 0 {
+		return 0, nil
+	}
+	rows, err := b.Store.AtGeneration(generationZero).FileMetasForRepo(repoPrefix)
+	if err != nil {
+		return 0, err
+	}
+	held := make(map[string]struct{}, len(rows))
+	for _, row := range rows {
+		if rel, owned := builderRelPath(repoPrefix, row.FilePath); owned {
+			held[rel] = struct{}{}
+		}
+	}
+	checkout, err := source.NewFilesystemSource(rootPath)
+	if err != nil {
+		return 0, err
+	}
+	defer checkout.Close() //nolint:errcheck // the source is read-only
+	admit := b.manifestAdmitter(rootPath, checkout)
+	lacks := 0
+	for _, p := range listing.Paths {
+		if _, ok := held[p]; ok || !underAnyMount(p, listing.Mounted) {
+			continue
+		}
+		switch admit(p) {
+		case store_sqlite.InputManifestExcluded, store_sqlite.InputManifestUnknownLanguage, store_sqlite.InputManifestOversized:
+		default:
+			lacks++
+		}
+	}
+	return lacks, nil
+}
+
+func underAnyMount(p string, mounts []source.MountedSubtree) bool {
+	for _, m := range mounts {
+		if strings.HasPrefix(p, m.Path+"/") {
+			return true
+		}
+	}
+	return false
 }
 
 // prepareCopiedDedicatedBase is the copy route's payload production.
