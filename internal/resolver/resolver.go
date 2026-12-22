@@ -6192,10 +6192,9 @@ func (r *Resolver) resolveImport(e *graph.Edge, importPath string, stats *Resolv
 		stats.Resolved++
 		return
 	}
-	// A scoped directory index contains only the caller's repositories.
-	// For a Rust crate import, probe the exact tracked root before turning
-	// it into an external stub. This also avoids picking an arbitrary file
-	// in that directory on a whole-workspace pass.
+	// Scoped directory indexes omit foreign repositories. This probe only
+	// covers a crate at a tracked repo root whose prefix equals the import
+	// name. Other layouts continue through the usual import resolution.
 	if callerRepo != "" && callerRepo != importPath && (e.Meta["extern_crate"] == true || e.Meta["rust_source_use_path"] == importPath) {
 		manifest := r.requireGetNode(importPath + "/Cargo.toml")
 		if manifest != nil && manifest.RepoPrefix == importPath && manifest.Meta["cargo_library_name"] != nil {

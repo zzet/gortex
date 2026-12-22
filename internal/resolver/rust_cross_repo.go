@@ -22,12 +22,13 @@ type rustLibrary struct {
 // Collect placements before reading the use trees: the import that proves
 // reachability (e.g. extern crate b) need not be the one naming b::parse.
 func (cr *CrossRepoResolver) indexRustLibraries(imports []*graph.Edge, placements map[string]graph.NodePlacement) {
+	names := make(rustLibraryNames)
 	for _, e := range imports {
 		to := placements[e.To]
 		if to.RepoPrefix == "" || to.RepoPrefix == placements[e.From].RepoPrefix {
 			continue
 		}
-		name, root := rustImportLibrary(cr.requireGetNode, to.FilePath, to.RepoPrefix)
+		name, lib := names.lookup(cr.requireGetNode, to)
 		if name == "" {
 			continue
 		}
@@ -39,7 +40,6 @@ func (cr *CrossRepoResolver) indexRustLibraries(imports []*graph.Edge, placement
 			file = &rustCallImports{libraries: make(map[string]rustLibrary)}
 			cr.rustImportsByFile[e.From] = file
 		}
-		lib := rustLibrary{repo: to.RepoPrefix, root: root}
 		if prior, ok := file.libraries[name]; ok && prior != lib {
 			lib = rustLibrary{} // several reachable instances: no unique provider
 		}
@@ -47,23 +47,29 @@ func (cr *CrossRepoResolver) indexRustLibraries(imports []*graph.Edge, placement
 	}
 }
 
-// The repository prefix is not a crate name. A manifest can override the
-// library name and one repository can own multiple Cargo packages.
-func rustImportLibrary(getNode func(string) *graph.Node, target, repo string) (string, string) {
-	target = strings.ReplaceAll(target, "\\", "/")
+// Cache hits and misses for one pass, across all import pages. Include
+// the repository in the key so a placement cannot reuse another owner's proof.
+type rustLibraryNames map[rustLibrary]string
+
+func (names rustLibraryNames) lookup(getNode func(string) *graph.Node, to graph.NodePlacement) (string, rustLibrary) {
+	target := strings.ReplaceAll(to.FilePath, "\\", "/")
 	root := rustCrateOf(target)
 	if path.Base(target) == "Cargo.toml" {
 		root = path.Dir(target)
 	}
 	if root == "" {
-		return "", ""
+		return "", rustLibrary{}
 	}
-	manifest := getNode(path.Join(root, "Cargo.toml"))
-	if manifest == nil || manifest.RepoPrefix != repo {
-		return "", ""
+	lib := rustLibrary{repo: to.RepoPrefix, root: root}
+	if name, ok := names[lib]; ok {
+		return name, lib
 	}
-	name, _ := manifest.Meta["cargo_library_name"].(string)
-	return name, root
+	var name string
+	if manifest := getNode(path.Join(root, "Cargo.toml")); manifest != nil && manifest.RepoPrefix == lib.repo {
+		name, _ = manifest.Meta["cargo_library_name"].(string)
+	}
+	names[lib] = name
+	return name, lib
 }
 
 func (file *rustCallImports) addUse(e *graph.Edge) {

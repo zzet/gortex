@@ -56,15 +56,40 @@ func newRustTypeAliasIndexWithPath(g graph.Store, usePath func(*graph.Edge) stri
 		local:      make(map[rustAliasKey]rustAliasEntry),
 		exported:   make(map[rustExportAliasKey]rustAliasEntry),
 	}
+	names := make(rustLibraryNames)
+	var page []*graph.Edge
 	for edge := range g.EdgesByKind(graph.EdgeImports) {
 		if edge == nil || !strings.HasSuffix(edge.From, ".rs") {
 			continue
 		}
+		page = append(page, edge)
+		if len(page) == resolvePendingPageRows {
+			idx.addImportPage(g, page, names, usePath)
+			page = page[:0]
+		}
+	}
+	if len(page) != 0 {
+		idx.addImportPage(g, page, names, usePath)
+	}
+	if len(idx.local) == 0 && len(idx.exported) == 0 && len(idx.uses) == 0 && len(idx.opaqueUses) == 0 && len(idx.foreign) == 0 {
+		return nil
+	}
+	return idx
+}
+
+func (idx *rustTypeAliasIndex) addImportPage(g graph.Store, page []*graph.Edge, names rustLibraryNames, usePath func(*graph.Edge) string) {
+	ids := make([]string, 0, len(page))
+	for _, edge := range page {
+		ids = append(ids, edge.From)
+		if edge.CrossRepo {
+			ids = append(ids, edge.To)
+		}
+	}
+	placements := graph.NodePlacementsByIDs(g, ids)
+	for _, edge := range page {
 		var library string
 		if edge.CrossRepo {
-			if to := g.GetNode(edge.To); to != nil {
-				library, _ = rustImportLibrary(g.GetNode, to.FilePath, to.RepoPrefix)
-			}
+			library, _ = names.lookup(g.GetNode, placements[edge.To])
 		} else if edge.Meta["extern_crate"] == true {
 			// A missing or policy-blocked extern crate still rules out a
 			// same-named local fallback for its qualified calls.
@@ -81,11 +106,7 @@ func newRustTypeAliasIndexWithPath(g graph.Store, usePath func(*graph.Edge) stri
 		if raw == "" && source == "" {
 			continue
 		}
-		from := g.GetNode(edge.From)
-		repo := ""
-		if from != nil {
-			repo = from.RepoPrefix
-		}
+		repo := placements[edge.From].RepoPrefix
 		key := rustAliasKey{repo: repo, file: edge.From}
 		// The textual use-tree parser cannot enumerate globs or reliably
 		// split a tree containing comments. Older edges may lack source text.
@@ -118,10 +139,6 @@ func newRustTypeAliasIndexWithPath(g graph.Store, usePath func(*graph.Edge) stri
 			}
 		}
 	}
-	if len(idx.local) == 0 && len(idx.exported) == 0 && len(idx.uses) == 0 && len(idx.opaqueUses) == 0 && len(idx.foreign) == 0 {
-		return nil
-	}
-	return idx
 }
 
 func addRustAlias[K comparable](aliases map[K]rustAliasEntry, key K, entry rustAliasEntry) {

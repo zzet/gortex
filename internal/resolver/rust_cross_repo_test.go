@@ -10,6 +10,43 @@ import (
 	"github.com/zzet/gortex/internal/parser/languages"
 )
 
+type rustImportReadCounter struct {
+	graph.Store
+	pointReads int
+}
+
+func (s *rustImportReadCounter) GetNode(id string) *graph.Node {
+	s.pointReads++
+	return s.Store.GetNode(id)
+}
+
+func TestRustAliasImportReadsScaleWithCrateRoots(t *testing.T) {
+	g := &rustImportReadCounter{Store: graph.New()}
+	const caller = "a/src/lib.rs"
+	for _, file := range []string{caller, "b/src/lib.rs", "b/src/codec.rs", "c/src/lib.rs"} {
+		repo, _, _ := strings.Cut(file, "/")
+		g.AddNode(&graph.Node{ID: file, Kind: graph.KindFile, FilePath: file, RepoPrefix: repo, Language: "rust"})
+	}
+	addManifest := func(repo, library string) {
+		id := repo + "/Cargo.toml"
+		g.AddNode(&graph.Node{ID: id, Kind: graph.KindFile, FilePath: id, RepoPrefix: repo,
+			Meta: map[string]any{"cargo_library_name": library}})
+	}
+	addManifest("b", "provider")
+	targets := []string{"b/src/lib.rs", "b/src/codec.rs", "c/src/lib.rs"}
+	for i := range resolvePendingPageRows + len(targets) {
+		g.AddEdge(&graph.Edge{From: caller, To: targets[i%len(targets)], Kind: graph.EdgeImports,
+			FilePath: caller, Line: i + 1, CrossRepo: true, Meta: map[string]any{"rust_source_use_path": "provider::parse"}})
+	}
+	idx := newRustTypeAliasIndex(g)
+	require.True(t, idx.foreign[rustAliasKey{file: caller, name: "provider"}])
+	require.Contains(t, idx.rootUses, rustAliasKey{repo: "a", file: caller, name: "parse"})
+	require.LessOrEqual(t, g.pointReads, 2, "one manifest lookup per root, including misses across pages")
+
+	addManifest("c", "added")
+	require.True(t, newRustTypeAliasIndex(g).foreign[rustAliasKey{file: caller, name: "added"}], "a miss must not outlive the pass")
+}
+
 // Keep the real extractor's use trees and the resolver's import pass. The
 // extern crate declarations reach the manifests; neither a use of another
 // symbol nor a coincidentally named repository proves a particular callee.

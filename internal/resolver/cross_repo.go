@@ -1635,7 +1635,6 @@ func (cr *CrossRepoResolver) buildReachableReposIndex() {
 		}
 		// Hydrate Rust use trees only for callers with a reachable library,
 		// and JS/TS binding markers only for cross-repo imports.
-		// scoped resolution frontier. Hydrate only cross-repo JS/TS imports.
 		full := cr.graph.GetEdgeCandidates(nil, sites)
 		for _, e := range page {
 			for _, candidate := range full.Site(e.From, e.Line, graph.EdgeImports) {
