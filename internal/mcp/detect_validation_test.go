@@ -334,6 +334,7 @@ func TestDetectActivePhaseCancellationLatency(t *testing.T) {
 			}
 			var lowering *cancelOnFileLookupStore
 			var memberships *diffMembershipStore
+			membershipErr := make(chan error, 2)
 			switch phase {
 			case "lowering":
 				lowering = &cancelOnFileLookupStore{Store: store, cancel: cancelPhase}
@@ -345,7 +346,13 @@ func TestDetectActivePhaseCancellationLatency(t *testing.T) {
 					atEntry: func(phaseCtx context.Context) {
 						require.NoError(t, phaseCtx.Err(), "membership read must start live")
 						cancelPhase()
-						require.ErrorIs(t, phaseCtx.Err(), context.Canceled)
+						// The shared run is cancelled when its last caller leaves,
+						// which happens just after this caller's own cancellation.
+						select {
+						case <-phaseCtx.Done():
+						case <-time.After(time.Second):
+						}
+						membershipErr <- phaseCtx.Err()
 					},
 				}
 			}
@@ -363,12 +370,21 @@ func TestDetectActivePhaseCancellationLatency(t *testing.T) {
 			if lowering != nil {
 				require.Equal(t, int32(1), lowering.lookups.Load())
 			} else {
-				require.Equal(t, 1, memberships.calls, "cancellation must prevent another membership batch")
+				select {
+				case phaseErr := <-membershipErr:
+					require.ErrorIs(t, phaseErr, context.Canceled, "the caller's cancellation must reach the membership read")
+				case <-time.After(2 * time.Second):
+					t.Fatal("the membership read did not observe the cancellation")
+				}
 			}
 			require.Less(t, elapsed, time.Second)
 			require.Equal(t, abandoned, AbandonedToolCalls())
 			after := awaitGoroutines(goroutines+3, 2*time.Second)
 			require.LessOrEqual(t, after, goroutines+3, "detect left goroutines behind")
+			if memberships != nil {
+				require.Eventually(t, func() bool { return server.detectFlights.size() == 0 }, 2*time.Second, 5*time.Millisecond, "the cancelled run did not finish")
+				require.Equal(t, 1, memberships.calls, "cancellation must prevent another membership batch")
+			}
 			t.Logf("%s cancellation-to-handler-exit %v; goroutines %d -> %d; abandoned delta %d",
 				phase, elapsed, goroutines, after, AbandonedToolCalls()-abandoned)
 		})
