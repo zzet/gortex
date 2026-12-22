@@ -6271,7 +6271,8 @@ func (idx *Indexer) indexFile(
 			idx.resolver.SetPriorDeclarations(map[string]resolver.DeclarationSurface{graphPath: priorDeclarations})
 		}
 		resolveStarted := time.Now()
-		markerBatch.recordResolveStats(idx.resolver.ResolveFileAndIncoming(graphPath))
+		resolveStats := idx.resolver.ResolveFileAndIncoming(graphPath)
+		markerBatch.recordResolveStats(resolveStats)
 		resolveDuration = time.Since(resolveStarted)
 		idx.resolver.SetIncrementalSkip(nil)
 		idx.resolver.SetPriorDeclarations(nil)
@@ -6327,7 +6328,8 @@ func (idx *Indexer) indexFile(
 		// would also fan out is already a no-op.
 		if !skipped {
 			refFactsStarted := time.Now()
-			idx.persistRefFactsForFiles([]string{graphPath})
+			factFiles := appendUniqueSorted([]string{graphPath}, bindingCallers...)
+			idx.persistRefFactsForFiles(appendUniqueSorted(factFiles, idx.reboundFactFiles(resolveStats)...))
 			refFactsDuration = time.Since(refFactsStarted)
 			// Affected-by re-resolution: if this save changed a symbol's
 			// signature or kind, or removed a symbol, re-resolve the files

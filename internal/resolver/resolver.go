@@ -192,6 +192,10 @@ type ResolveStats struct {
 	// RefusedRebindFiles names sources whose incremental rebind batch the
 	// store could not confirm. Only stores with a checked apply report it.
 	RefusedRebindFiles map[string]struct{} `json:"-"`
+	// ReboundFiles names the sources of waiting references the incoming leg
+	// bound to a declaration other than the one they held before the edit.
+	// Their files are not in the edit's own frontier.
+	ReboundFiles map[string]struct{} `json:"-"`
 	// LSP* exposes the deferred whole-pass circuit-breaker outcome. These are
 	// diagnostic counters: skipped edges keep the heuristic result produced by
 	// the normal resolve cascade and remain eligible for a later full pass.
@@ -5342,6 +5346,16 @@ func (r *Resolver) resolveIncomingStubEdgesLocked(stubKeys []string, inByStub ma
 			restored := graph.RestoreRestubProvenance(edge)
 			switch {
 			case changed:
+				roundTrip := stashed && prevTo != "" && prevTo == edge.To
+				// A binding to the module's file, or to a name outside the
+				// graph, says nothing about the declaration it waits for.
+				declaration := !graph.IsUnresolvedTarget(edge.To) && !graph.IsStub(edge.To) && strings.Contains(edge.To, "::")
+				if !roundTrip && declaration && edge.FilePath != "" {
+					if stats.ReboundFiles == nil {
+						stats.ReboundFiles = make(map[string]struct{})
+					}
+					stats.ReboundFiles[edge.FilePath] = struct{}{}
+				}
 				reindexBatch = append(reindexBatch, graph.EdgeReindex{Edge: edge, OldTo: oldTo, OldKind: oldKind})
 				jobs = append(jobs, reindexJob{
 					edge:       edge,
@@ -5358,7 +5372,7 @@ func (r *Resolver) resolveIncomingStubEdgesLocked(stubKeys []string, inByStub ma
 					// on the restub's bare-name placeholder — a whole index
 					// never sees that placeholder (it resolves the
 					// extractor's own, often import-pinned, target).
-					restubRoundTrip: stashed && prevTo != "" && prevTo == edge.To,
+					restubRoundTrip: roundTrip,
 				})
 			case restored:
 				// Persist an in-place provenance restore even when To is unchanged.
