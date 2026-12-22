@@ -189,6 +189,7 @@ A gateway preset is a built-in, ready-made custom provider for a well-known Open
 | `cheapaimodel` | `https://api.cheapaimodel.ai/v1` | `deepseek-v4-1-flash` | `CHEAPAIMODEL_API_KEY` | `frontier` |
 | `cheaperinference` | `https://api.cheaperinference.com/v1` | `gpt-5.4-mini` | `CHEAPER_INFERENCE_API_KEY` | `frontier` |
 | `cloudgpu` | `https://cloudgpu.app/v1` | `deepseek-v4.1-flash` | `CLOUDGPU_API_KEY` | `frontier` |
+| `fluence` | `https://api.fluence.cloud/v1` | `openai/gpt-4.1-mini` | `FLUENCE_API_KEY` | `frontier` |
 | `hopscotch` | `https://api.hopscotchlabs.ai/v1` | `anthropic/claude-haiku-5-5` | `HOPSCOTCH_API_KEY` | `frontier` |
 | `impact-relay` | `https://api.impact-relay.com/v1` | `deepseek-v4.1-flash-free` | `IMPACT_RELAY_API_KEY` | `frontier` |
 | `infer` | `https://infer.flow7.org/v1` | `infer/gpt-6.1-terra:low-cost` | `INFER_API_KEY` | `frontier` |
