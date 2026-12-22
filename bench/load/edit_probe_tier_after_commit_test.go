@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -54,11 +55,13 @@ func TestEditProbeRecordCopiesTierAfterCommitFromFinalReceipt(t *testing.T) {
 		// "" leaves the field out of that status.
 		first, final string
 		terminal     bool
+		foreign      bool // only the later status belongs to another mutation
 		outcome      string
 		want         string // "" means the record carries no tier_after_commit_ms
 		err          string
 	}{
 		{name: "published", first: pending, final: published, terminal: true, outcome: "complete", want: published},
+		{name: "foreign_terminal", first: pending, final: published, terminal: true, foreign: true, outcome: "diagnostic_failure", want: pending},
 		{name: "unpublished_at_deadline", first: pending, final: pending, outcome: "product_deadline", want: pending},
 		{name: "receipt_without_figure", terminal: true, outcome: "complete"},
 		{name: "malformed", first: pending, final: `{"file_graph":"soon","relations":2,"derived":3}`, terminal: true, outcome: "diagnostic_failure", err: "last decoded receipt status: tier_after_commit_ms file_graph"},
@@ -97,6 +100,9 @@ func TestEditProbeRecordCopiesTierAfterCommitFromFinalReceipt(t *testing.T) {
 					tier := tc.first
 					if polls.Add(1) > 1 {
 						tier = tc.final
+						if tc.foreign {
+							status["mutation_id"] = "another-edit"
+						}
 						if tc.terminal {
 							status["graph_status"], status["graph_status_terminal"] = "fresh", true
 						}
@@ -134,6 +140,17 @@ func TestEditProbeRecordCopiesTierAfterCommitFromFinalReceipt(t *testing.T) {
 			}
 			if record.Outcome != tc.outcome {
 				t.Fatalf("outcome = %s, want %s: %v", record.Outcome, tc.outcome, record.Errors)
+			}
+			if tc.foreign {
+				if !slices.Contains(record.Errors, "status mutation identity mismatch") {
+					t.Errorf("missing mutation mismatch in %v", record.Errors)
+				}
+				if record.GraphTerminal || record.GraphTerminalMS != nil {
+					t.Error("another mutation settled the graph")
+				}
+				if relations := run.phase.EditProbe.Summary.Measures["tier_after_commit_ms.relations"]; relations.Count != 0 || relations.Censored != 1 {
+					t.Errorf("foreign relation latency entered the summary: %+v", relations)
+				}
 			}
 			// The error names the last status the loop decoded, which is not
 			// the final poll when that poll failed to decode.

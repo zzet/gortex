@@ -232,7 +232,7 @@ func TestCrossRepoNonCandidateKindsMissEveryConsumedKind(t *testing.T) {
 		for _, probe := range []*graph.Node{
 			{ID: "app/x.go::N", Kind: kind, Name: "N", FilePath: "app/x/x.go", RepoPrefix: "app", Language: "go"},
 		} {
-			require.Nil(t, goModulePreciseLocal(crossRepoNameKindsGoModules, "example.org/app/x", []*graph.Node{probe}, "app", ""), "Go module tier accepts %s", kind)
+			require.Nil(t, goModulePreciseLocal(crossRepoNameKindsGoModules, "example.org/app/x", []*graph.Node{probe}, "app", "").node, "Go module tier accepts %s", kind)
 		}
 	}
 }

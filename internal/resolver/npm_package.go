@@ -198,6 +198,7 @@ func (cr *CrossRepoResolver) resolveTrackedNpmImportsPass(ctx context.Context, e
 	defer func() {
 		if mutated {
 			cr.clearRequireCache()
+			stats.MarkMutated()
 		}
 	}()
 	if cr.npmPackages == nil {
@@ -288,14 +289,14 @@ func (cr *CrossRepoResolver) resolveTrackedNpmImportsPass(ctx context.Context, e
 			// remains in the store so retry re-derives the restub instead of
 			// seeing an already-updated import and stranding stale cross-repo calls.
 			changed, err := cr.restubCallsForChangedNpmImports(batch, alreadyRestubbed)
+			if len(changed) > 0 {
+				mutated = true
+			}
 			if err != nil {
 				if stats != nil {
 					stats.WriteRefused = true
 				}
 				return restubbed, err
-			}
-			if len(changed) > 0 {
-				mutated = true
 			}
 			if !cr.applyReindexEdges(batch) {
 				if stats != nil {
@@ -328,15 +329,15 @@ func (cr *CrossRepoResolver) resolveTrackedNpmImportsPass(ctx context.Context, e
 	// inspect in-scope edges so unrelated consumers are never orphaned.
 	if scoped {
 		stale, err := cr.restubStaleTrackedNpmRequireCallsScoped(ctx, scopedEdges, alreadyRestubbed, memo)
+		if len(stale) > 0 {
+			mutated = true
+			restubbed = append(restubbed, stale...)
+		}
 		if err != nil {
 			if stats != nil && errors.Is(err, ErrReindexWriteRefused) {
 				stats.WriteRefused = true
 			}
 			return restubbed, err
-		}
-		if len(stale) > 0 {
-			mutated = true
-			restubbed = append(restubbed, stale...)
 		}
 	} else {
 		m, err := cr.restubStaleTrackedNpmRequireCallsAll(ctx, memo)
@@ -512,8 +513,8 @@ func (cr *CrossRepoResolver) restubStaleTrackedNpmRequireCallsScoped(
 		batch = append(batch, graph.EdgeReindex{Edge: &c, OldTo: oldTo})
 		restubbed = append(restubbed, &c)
 	}
-	if _, err := cr.applyNpmRestubChunks(batch, obsolete, "npm require call"); err != nil {
-		return nil, err
+	if committed, err := cr.applyNpmRestubChunks(batch, obsolete, "npm require call"); err != nil {
+		return restubbed[:committed], err
 	}
 	return restubbed, nil
 }
@@ -1190,8 +1191,8 @@ func (cr *CrossRepoResolver) restubCallsForChangedNpmImports(changes []graph.Edg
 			}
 		}
 	}
-	if _, err := cr.applyNpmRestubChunks(batch, obsolete, "npm call"); err != nil {
-		return nil, err
+	if committed, err := cr.applyNpmRestubChunks(batch, obsolete, "npm call"); err != nil {
+		return restubbedList[:committed], err
 	}
 	return restubbedList, nil
 }

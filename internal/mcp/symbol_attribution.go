@@ -222,7 +222,8 @@ func (s *Server) resolveDiffRepoRoot(ctx context.Context, req mcp.CallToolReques
 				return "", "", "", scopeErr
 			}
 			checkoutPrefix := s.repoPrefixForCheckout(ctx, checkout)
-			if repo == "" || s.resolveRepoPrefix(repo) == checkoutPrefix {
+			if repo == "" || s.resolveRepoPrefix(repo) == checkoutPrefix ||
+				s.selectorMatchesViewRoot(ctx, viewPathRoot{root: checkout.RootPath, repoPrefix: checkoutPrefix}, repo, false) {
 				return checkout.RootPath, checkoutPrefix, checkout.RootPath, nil
 			}
 		} else if repo == "" {

@@ -1,3 +1,5 @@
+//go:build !gortex_indexer_sharded || gortex_indexer_shard2
+
 package indexer
 
 import (
@@ -16,18 +18,6 @@ import (
 // The trigram searcher is a full-text in-memory index built per repo and
 // previously never released. These pin the two ceilings: idle entries are
 // dropped, and no more than maxLive repos hold one at once.
-
-func newTestTrigramBudget(ttl time.Duration, maxLive int, clock *time.Time) *trigramBudget {
-	b := newTrigramBudget(ttl, maxLive, -1)
-	b.now = func() time.Time { return *clock }
-	// These tests exercise eviction, not promotion: build on first demand
-	// so a searcher exists to evict. Promotion has its own test.
-	b.promoteAfter = 1
-	// Fake-clock tests drive expiry by touch; do not arm a real timer against
-	// an artificial wall clock.
-	b.afterFunc = nil
-	return b
-}
 
 func TestTrigramBudgetEvictsLoneIdleOwnerWithoutAnotherTouch(t *testing.T) {
 	b := newTrigramBudget(20*time.Millisecond, 10, -1)

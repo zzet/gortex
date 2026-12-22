@@ -380,7 +380,7 @@ jobs:
       # artifacts. Append .sig + .pem files to the same release so
       # verification instructions in README point at a single URL set.
       - name: Upload signatures to release
-        uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3
+        uses: softprops/action-gh-release@76df9a0d4636bcedaa4271df5a97749b18adabf5 # v3
         with:
           files: |
             dist/*.sig
@@ -783,7 +783,7 @@ jobs:
             --pattern '*.apk'
 
       - name: VirusTotal scan + update release body
-        uses: crazy-max/ghaction-virustotal@936d8c5c00afe97d3d9a1af26d017cfdf26800a2 # v5
+        uses: crazy-max/ghaction-virustotal@f1336121fcf007c1be06694d681d6ed959ed2ac4 # v5
         with:
           vt_api_key: ${{ secrets.VT_API_KEY }}
           files: |

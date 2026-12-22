@@ -4323,7 +4323,8 @@ func lspLine(n *graph.Node) (int, bool) {
 	return n.StartLine - 1, true
 }
 
-// identifierColumn returns the 0-based column of the first
+// identifierColumn returns the 0-based column (in UTF-16 code units, the
+// unit LSP positions use) of the first
 // occurrence of name on the given 1-based line of src. Returns 0
 // when the source doesn't have the line, the name isn't found on
 // it, or name is empty — col=0 was the previous unconditional
@@ -4362,7 +4363,7 @@ func identifierColumnStrict(src []byte, oneBasedLine int, name string) (int, boo
 		if receiver != "" && member != "" && !strings.ContainsAny(receiver, ". ") && !strings.ContainsAny(member, ". ") {
 			col, n := memberColumnAfterReceiver(line, receiver, member)
 			if n == 1 {
-				return col, true
+				return utf16Column(line, col), true
 			}
 			// Zero or multiple matches: refuse rather than guess.
 			return 0, false
@@ -4372,7 +4373,7 @@ func identifierColumnStrict(src []byte, oneBasedLine int, name string) (int, boo
 	if idx < 0 {
 		return 0, false
 	}
-	return idx, true
+	return utf16Column(line, idx), true
 }
 
 // memberColumnAfterReceiver finds whole-identifier occurrences of

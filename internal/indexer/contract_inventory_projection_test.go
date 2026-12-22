@@ -1,3 +1,5 @@
+//go:build !gortex_indexer_sharded || gortex_indexer_shard1
+
 package indexer
 
 import (
@@ -11,10 +13,6 @@ import (
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
 	"github.com/zzet/gortex/internal/graphview"
 )
-
-func inventoryProjectionFor(core graph.Reader, handles ...*store_sqlite.Store) *contractInventoryProjection {
-	return newContractInventoryProjection(map[string]graph.Reader{"r": core}, map[string][]*store_sqlite.Store{"r": handles})
-}
 
 func TestContractInventoryProjectionReusesOnlyCurrentOwnedRows(t *testing.T) {
 	s := sparseShapeStore(t)
@@ -89,26 +87,6 @@ func TestContractInventoryProjectionMaskChangeCannotReuseOldVisibility(t *testin
 	got, err = revealed.read(ctx, "r")
 	require.NoError(t, err)
 	require.Contains(t, got, row.FilePath, "removing the mask reveals current inherited membership")
-}
-
-type inventoryOpaqueReader struct {
-	graph.Reader
-	hash    string
-	failure error
-	calls   int
-}
-
-func (r *inventoryOpaqueReader) ReadConstantValueProjectionContext(ctx context.Context, ids []string, files []graph.ConstantFileKey) (graph.ConstantValueProjection, error) {
-	r.calls++
-	value, err := r.Reader.(graph.ConstantValueProjectionReader).ReadConstantValueProjectionContext(ctx, ids, files)
-	if err != nil {
-		return value, err
-	}
-	for key, row := range value.Files {
-		row.ContentHash = r.hash
-		value.Files[key] = row
-	}
-	return value, r.failure
 }
 
 func TestContractInventoryProjectionOpaqueErrorsAndAdmissionFallBack(t *testing.T) {

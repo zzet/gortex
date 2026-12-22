@@ -49,6 +49,33 @@ func familyDirsSameDirectory(t testing.TB, actual, expected string) {
 	}
 }
 
+func TestCheckoutBoundary(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git unavailable")
+	}
+	primary, linked := familyDirsFixture(t)
+	for _, root := range []string{primary, linked} {
+		boundary := NewCheckoutBoundary(root)
+		nested := filepath.Join(root, "copies", "feature")
+		familyDirsGit(t, root, "worktree", "add", "--detach", nested, "HEAD")
+		if boundary.NestedRoot(root) || boundary.NestedFile("src/index.ts") ||
+			!boundary.NestedRoot(nested) || !boundary.NestedFile("copies/feature/pkg/tsconfig.json") {
+			t.Fatalf("incorrect checkout ownership under %s", root)
+		}
+		familyDirsGit(t, root, "init", "independent")
+		familyDirsGit(t, root, "init", "--separate-git-dir", filepath.Join(t.TempDir(), "gitdir"), "sub")
+		if boundary.NestedFile("independent/tsconfig.json") || boundary.NestedFile("sub/pkg/tsconfig.json") {
+			t.Fatalf("pruned a different Git family under %s", root)
+		}
+	}
+	bare := filepath.Join(t.TempDir(), "hub")
+	familyDirsGit(t, primary, "clone", "--bare", primary, bare)
+	familyDirsGit(t, bare, "worktree", "add", "--detach", filepath.Join(bare, "main"), "HEAD")
+	if !NewCheckoutBoundary(bare).NestedFile("main/tsconfig.json") {
+		t.Fatal("bare hub admitted a linked checkout")
+	}
+}
+
 func TestReadLinkedCheckoutMarker(t *testing.T) {
 	primary, linked := familyDirsFixture(t)
 	for _, dir := range []string{primary, linked, t.TempDir()} {
@@ -98,9 +125,7 @@ func TestReadLinkedCheckoutMarker(t *testing.T) {
 			t.Fatal("marker through the admin symlink is missing linked checkout evidence")
 		}
 		familyDirsSameDirectory(t, got, common)
-		if main := LinkedCheckoutMain(linked); main != "" {
-			t.Fatalf("CLI lookup across symlinked worktrees returned %q", main)
-		}
+		familyDirsSameDirectory(t, LinkedCheckoutMain(linked), primary)
 	})
 	t.Run("bare repository named dotgit", func(t *testing.T) {
 		base := t.TempDir()

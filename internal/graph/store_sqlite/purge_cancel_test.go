@@ -53,7 +53,7 @@ func TestPurgeRepoCancellationReleasesQueuedWriter(t *testing.T) {
 	require.Equal(t, 1, countByPrefix(t, s.db, "nodes", "gone"), "canceled writer admission must preserve the orphan row")
 }
 
-func TestPurgeRepoCancellationReleasesPreflightConnectionWait(t *testing.T) {
+func TestPurgeRepoCancellationReleasesWriterConnectionWait(t *testing.T) {
 	s := openPurgeStore(t)
 	seedRepoRows(t, s.writerDB, "gone")
 	s.writerDB.SetMaxOpenConns(1)
@@ -65,13 +65,13 @@ func TestPurgeRepoCancellationReleasesPreflightConnectionWait(t *testing.T) {
 	defer cancel()
 	done := make(chan error, 1)
 	go func() { done <- s.PurgeRepoContext(ctx, "gone") }()
-	require.Eventually(t, func() bool { return s.writerDB.Stats().WaitCount > before }, time.Second, time.Millisecond, "purge must actually wait for its owned preflight connection")
+	require.Eventually(t, func() bool { return s.writerDB.Stats().WaitCount > before }, time.Second, time.Millisecond, "purge must actually wait for its owned writer connection")
 	cancel()
 	select {
 	case err = <-done:
 		require.ErrorIs(t, err, context.Canceled)
 	case <-time.After(time.Second):
-		t.Fatal("canceled purge did not release its preflight connection wait")
+		t.Fatal("canceled purge did not release its writer connection wait")
 	}
 	require.NoError(t, conn.Close())
 	require.False(t, s.writeMu.held(), "canceled maintenance must release the writer before returning")

@@ -10,9 +10,9 @@ func TestUnwrapCppSmartPointer(t *testing.T) {
 		"std::weak_ptr<Widget>":               "Widget",
 		"std::optional<Widget>":               "Widget",
 		"const std::shared_ptr<Widget> &":     "Widget",
-		"std::unique_ptr<Widget, MyDeleter>":  "Widget",       // extra deleter arg dropped
-		"std::optional<std::shared_ptr<Foo>>": "Foo",          // nested wrappers peeled
-		"std::unique_ptr<ns::Widget>":         "ns::Widget",   // pointee namespace kept
+		"std::unique_ptr<Widget, MyDeleter>":  "Widget",              // extra deleter arg dropped
+		"std::optional<std::shared_ptr<Foo>>": "Foo",                 // nested wrappers peeled
+		"std::unique_ptr<ns::Widget>":         "ns::Widget",          // pointee namespace kept
 		"std::vector<Widget>":                 "std::vector<Widget>", // non-wrapper unchanged
 		"Widget":                              "Widget",
 		"int":                                 "int",
