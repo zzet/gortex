@@ -134,3 +134,52 @@ func TestContractBaselineAcceptsAfterTheParkedCatchup(t *testing.T) {
 	require.NoError(t, <-done)
 	require.True(t, f.header().Accepted)
 }
+
+// A pass that completes everything of its own while another file's relations
+// are parked may not accept the header: its accept would also take the parked
+// file's settled receipt and declare the unfinished relations final.
+func TestAnotherPassLeavesTheHeaderOfAParkedCatchup(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		pass func(f *parkedContractFixture, body func() error) error
+	}{
+		{"repository lane", func(f *parkedContractFixture, body func() error) error {
+			return f.idx.coordinateRepositoryMutation(f.t.Context(), OutputEntryWatcherPatchGraph, body)
+		}},
+		{"stable lane binding", func(f *parkedContractFixture, body func() error) error {
+			return f.mi.withRepositoryOutputGenerationSource(f.t.Context(), "fixture", OutputEntryRepositoryReconcileLane,
+				func(func(*OutputSourceContent)) error { return body() })
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newParkedContractFixture(t)
+			f.park("consts.go", "package fixture\nconst RoutePath = \"/after\"\n")
+			require.False(t, f.header().Accepted)
+
+			own := func() *graph.ContractBoundaryReceipt {
+				rows, err := f.store.ContractBoundaryReceiptsForPathsContext(t.Context(), "fixture", "", []string{"fixture/routes.go"})
+				require.NoError(t, err)
+				require.NotNil(t, rows["fixture/routes.go"])
+				return rows["fixture/routes.go"]
+			}
+			before := own()
+			other := filepath.Join(f.root, "routes.go")
+			require.NoError(t, os.WriteFile(other, []byte(jobRoutes+"\nconst OtherPath = \"/other\"\n"), 0600))
+			require.NoError(t, tc.pass(f, func() error {
+				_, _, _, err := f.idx.incrementalReindexPathsWithReceiptMode(f.root, []string{other}, incrementalPathMode{})
+				return err
+			}))
+			require.True(t, f.idx.catchup.parked(), "precondition: the pass leaves the other file parked")
+			require.NotEqual(t, before, own(), "precondition: the pass wrote receipts of its own")
+			require.Empty(t, f.store.OpenContractCoreWindows("fixture"), "precondition: every core write ended")
+			require.False(t, f.header().Accepted, "the parked file's relations were declared final")
+
+			require.NoError(t, f.idx.ReresolveFileScoped(other)) // a pass without receipts
+			require.True(t, f.idx.catchup.parked())
+			require.False(t, f.header().Accepted, "the parked file's relations were declared final")
+
+			f.finish()
+			require.True(t, f.header().Accepted)
+		})
+	}
+}
