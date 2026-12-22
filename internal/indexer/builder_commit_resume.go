@@ -215,6 +215,7 @@ func (f *commitBuildFlight) abandon(b *SparseGenerationBuilder, ctx context.Cont
 	if cause == nil {
 		cause = fmt.Errorf("indexer: payload generation %d abandoned before publication", f.generationID)
 	}
+	attemptFrom(ctx).failed(f.generationID, generationFailureCause(ctx, cause))
 	reason := generationFailureReason(ctx, cause, "build abandoned before publication")
 	if b != nil {
 		b.abandon(cleanupCtx, f.generationID, reason)
@@ -425,7 +426,7 @@ func (b *SparseGenerationBuilder) runPostPassStages(
 			s.enrichmentOwed = false
 		}
 		s.report.Work.mark("enrich")
-		markPublicationPhase(ctx, PublicationSemanticDone)
+		markPayloadPhase(ctx, generationID, PublicationSemanticDone)
 		if s.separation.applied {
 			s.stage = commitStageSeparated
 		} else {
@@ -557,12 +558,12 @@ func (b *SparseGenerationBuilder) runPostPassStages(
 		if err := stampBuiltGeneration(ctx, handle); err != nil {
 			return false, err
 		}
-		markPublicationPhase(ctx, PublicationPayloadFlushed)
+		markPayloadPhase(ctx, generationID, PublicationPayloadFlushed)
 		if err := b.Store.PublishPayloadGeneration(ctx, generationID, time.Now().Unix()); err != nil {
 			return false, fmt.Errorf("indexer: publish generation %d: %w", generationID, err)
 		}
 		s.report.Work.mark("publish")
-		markPublicationPhase(ctx, PublicationPublished)
+		markPayloadPhase(ctx, generationID, PublicationPublished)
 		return true, nil
 	}
 
@@ -592,8 +593,7 @@ func (b *SparseGenerationBuilder) resumeCommitBuildFlight(
 	}
 
 	identity := req.Identity
-	identity.GenerationKind = CommitLayerGenerationKind
-	identity.TreeOID = req.TargetTreeOID
+	attemptFrom(ctx).payload(identity, f.generationID, true)
 
 	buildReq := BuildRequest{
 		checkNeeded:       req.checkNeeded,

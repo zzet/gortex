@@ -836,15 +836,13 @@ type CheckoutCoordinator struct {
 	// without triggering errOrphanedCommitReservation. Guarded by cycleMu.
 	walRetryCommitGen int64
 
-	// laneYields is how many background cycles in a row gave the build lane
-	// up to an interactive build (ViewBuildGate.NoteYieldable). Background
-	// cycles always yield to interactive builds; a cycle that runs to an
-	// outcome resets this counter. Guarded by mu.
+	// laneYields counts consecutive yields for diagnostics. Ordinary polls
+	// arm with zero regardless of this count. Guarded by mu.
 	laneYields int
 
 	// selectionDemand promotes a queued build independently of the debounce
 	// signal. mu guards initialization; the buffered channel coalesces demand.
-	selectionDemand chan struct{}
+	selectionDemand chan string
 	// Consumed by the next cycle's Git preflight. It is separate from the
 	// build lane's demand token, which its own scheduler consumes.
 	selectionGitDemand atomic.Bool
@@ -889,11 +887,11 @@ type CheckoutCoordinator struct {
 	motion checkoutMotion
 }
 
-func (c *CheckoutCoordinator) selectionRequests() chan struct{} {
+func (c *CheckoutCoordinator) selectionRequests() chan string {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.selectionDemand == nil {
-		c.selectionDemand = make(chan struct{}, 1)
+		c.selectionDemand = make(chan string, 1)
 	}
 	return c.selectionDemand
 }
@@ -902,6 +900,10 @@ func (c *CheckoutCoordinator) selectionRequests() chan struct{} {
 // or resetting the quiet window. A repeated request contributes at most one
 // buffered demand token; it does not schedule another reconcile cycle.
 func (c *CheckoutCoordinator) PrioritizeSelection() {
+	c.prioritizeSelection("selection")
+}
+
+func (c *CheckoutCoordinator) prioritizeSelection(source string) {
 	if c == nil {
 		return
 	}
@@ -910,7 +912,7 @@ func (c *CheckoutCoordinator) PrioritizeSelection() {
 	c.wantRebase("selection", true)
 	c.selectionGitDemand.Store(true)
 	select {
-	case c.selectionRequests() <- struct{}{}:
+	case c.selectionRequests() <- source:
 	default:
 	}
 }
@@ -1730,8 +1732,15 @@ func (c *CheckoutCoordinator) cycle(ctx context.Context) (walPaused bool) {
 	earlyImport := priority == ViewBuildBackground && c.importPreparationHint(ctx)
 	laneQueued := time.Now()
 	laneBefore := c.gate.Stats()
+	kind := "poll"
+	if through != 0 {
+		kind = "refresh_ticket"
+	} else if selection {
+		kind = "selection"
+	}
+	ctx = c.gate.withAttempt(ctx, kind, c.checkoutID, c.selectionRequests())
 	laneCtx, finishQueue := c.mutationYieldableQueue(ctx, priority)
-	release, err := c.gate.AcquireAdmittedForFamily(laneCtx, priority, c.selectionRequests(), c.ticketDemand.Load, c.familyID)
+	release, err := c.gate.AcquireAdmittedForFamily(laneCtx, priority, nil, c.ticketDemand.Load, c.familyID)
 	if finishQueue() && ctx.Err() == nil {
 		if release != nil {
 			release()
@@ -1818,7 +1827,7 @@ func (c *CheckoutCoordinator) cycle(ctx context.Context) (walPaused bool) {
 				return true
 			},
 			resume: func(ctx context.Context, yieldable bool) (context.Context, error) {
-				next, err := c.gate.AcquireAdmittedForFamily(ctx, ViewBuildBackground, c.selectionRequests(), c.ticketDemand.Load, c.familyID)
+				next, err := c.gate.AcquireAdmittedForFamily(ctx, ViewBuildBackground, nil, c.ticketDemand.Load, c.familyID)
 				if err != nil {
 					if errors.Is(err, ErrFamilyNotAdmitted) {
 						c.admissionDeferred.Store(true)
@@ -1861,7 +1870,7 @@ func (c *CheckoutCoordinator) cycle(ctx context.Context) (walPaused bool) {
 		case byteMutationOwnCancellation(ctx, out.Err):
 			out = byteMutationCycleOutcome(ctx, out)
 		case laneYield.Yielded():
-			out = c.yieldedCycle(out, admission)
+			out = c.yieldedCycle(ctx, out, admission)
 		case treeMove.Yielded():
 			out = c.treeMovedCycle(out, admission, "watcher")
 		}
@@ -1901,7 +1910,7 @@ func (c *CheckoutCoordinator) cycle(ctx context.Context) (walPaused bool) {
 	case byteMutationOwnCancellation(ctx, out.Err):
 		out = byteMutationCycleOutcome(ctx, out)
 	case laneYield.Yielded() && out.Err != nil && !errors.Is(out.Err, errCheckoutOwnershipLost):
-		out = c.yieldedCycle(out, admission)
+		out = c.yieldedCycle(ctx, out, admission)
 	case treeMove.Yielded() && out.Err != nil:
 		c.resetBackgroundLaneYields()
 		out = c.treeMovedCycle(out, admission, "watcher")
@@ -2037,7 +2046,7 @@ func (c *CheckoutCoordinator) resetBackgroundLaneYields() {
 //
 // A cycle the lifetime canceled is not a yield, whatever the gate asked: it
 // stays an error so shutdown is not rescheduled.
-func (c *CheckoutCoordinator) yieldedCycle(out CheckoutCycle, admission cycleAdmission) CheckoutCycle {
+func (c *CheckoutCoordinator) yieldedCycle(ctx context.Context, out CheckoutCycle, admission cycleAdmission) CheckoutCycle {
 	if c.lifetimeContext().Err() != nil {
 		return out
 	}
@@ -2056,13 +2065,14 @@ func (c *CheckoutCoordinator) yieldedCycle(out CheckoutCycle, admission cycleAdm
 	out.YieldedTo = laneYieldedToInteractive
 	out.Admission = admission
 	viewmetrics.Count(viewmetrics.CoordinatorCycleTotal, viewmetrics.OutcomeRescheduled)
-	c.logger.Info("checkout coordinator: background build yielded the lane to an interactive build",
+	fields := append(attemptFrom(ctx).yieldFields(),
 		zap.String("checkout", c.checkoutID),
 		zap.String("yielded_to", laneYieldedToInteractive),
-		zap.Int("attempt", yields),
+		zap.Int("consecutive_yields", yields),
 		zap.String("yield_policy", "always_preemptible"),
 		zap.Bool("dirty_built", out.DirtyBuilt),
 		zap.Bool("commit_built", out.CommitBuilt))
+	c.logger.Info("checkout coordinator: background build yielded to interactive demand", fields...)
 	c.Signal("background build yielded the lane to an interactive build")
 	return out
 }
@@ -2618,6 +2628,7 @@ func (c *CheckoutCoordinator) recomposeOverAdvancedBase(
 	route.State = store_sqlite.RouteActive
 	route.CommitGenerationID = commitGeneration
 	route.DirtyGenerationID = dirtyGeneration
+	attemptFrom(ctx).routed(commitGeneration, dirtyGeneration)
 	c.rememberRoutedCommit(commitGeneration)
 	c.rememberRoutedDirty(dirtyGeneration)
 
@@ -2762,8 +2773,7 @@ func (c *CheckoutCoordinator) rescheduleOnMovedBase(base primaryBase, out *Check
 // route installed by the same write. There is nothing to compare against in
 // that case: only a coordinator writes a checkout's route, and a checkout that
 // has none has no coordinator either.
-func (c *CheckoutCoordinator) RehomeTo(ctx context.Context, graphID string) (CheckoutCycle, error) {
-	var out CheckoutCycle
+func (c *CheckoutCoordinator) RehomeTo(ctx context.Context, graphID string) (out CheckoutCycle, err error) {
 	if c == nil {
 		return out, errors.New("indexer: no coordinator to rehome")
 	}
@@ -2783,11 +2793,13 @@ func (c *CheckoutCoordinator) RehomeTo(ctx context.Context, graphID string) (Che
 	}
 	defer c.cycleMu.Unlock()
 	c.cancelDirtyChainCompaction("checkout transition")
+	ctx = c.gate.withAttempt(ctx, "lifecycle", c.checkoutID, nil)
 	release, err := c.gate.AcquireForFamily(ctx, ViewBuildInteractive, c.familyID)
 	if err != nil {
 		return out, fmt.Errorf("indexer: wait for checkout build admission: %w", err)
 	}
 	defer release()
+	defer func() { attemptFrom(ctx).finish(&out, err) }()
 	defer c.gate.NoteHolder(ViewBuildLaneHolder{
 		Kind: "checkout_transition", CheckoutID: c.checkoutID, Priority: viewBuildPriorityLabel(ViewBuildInteractive),
 	})()
@@ -2860,6 +2872,7 @@ func (c *CheckoutCoordinator) RehomeTo(ctx context.Context, graphID string) (Che
 		return out, err
 	}
 
+	attemptFrom(ctx).routed(commitGeneration, dirtyGeneration)
 	c.rememberRoutedCommit(commitGeneration)
 	c.rememberRoutedDirty(dirtyGeneration)
 	// Everything the cache held was built over the graph the checkout has just
@@ -4698,6 +4711,7 @@ func (c *CheckoutCoordinator) flip(
 	case store_sqlite.RouteSlotDirty:
 		noteRetirementReferencesReleased(route.DirtyGenerationID)
 		route.DirtyGenerationID = generationID
+		attemptFrom(ctx).routed(route.CommitGenerationID, generationID)
 		c.rememberRoutedDirty(generationID)
 	default:
 		noteRetirementReferenceReleased()

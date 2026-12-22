@@ -726,6 +726,7 @@ func (b *SparseGenerationBuilder) buildReservedGenerationWithPreparation(ctx con
 
 func (b *SparseGenerationBuilder) buildReservedGenerationWithCallbacks(ctx context.Context, req BuildRequest, plan buildPlan, report BuildReport, started time.Time, generationID int64, handle *store_sqlite.Store, adopted bool, prepare generationPayloadPreparation, failed generationPayloadFailure) (int64, BuildReport, error) {
 	report.GenerationID = generationID
+	attemptFrom(ctx).payload(req.Identity, generationID, adopted)
 	flight, leader, ready, err := b.Store.JoinPayloadBuildFlight(ctx, generationID, adopted)
 	if err != nil {
 		if failed != nil && errors.Is(err, store_sqlite.ErrInterruptedWithdrawal) {
@@ -792,6 +793,7 @@ func (b *SparseGenerationBuilder) buildReservedGenerationWithCallbacks(ctx conte
 					// still completes the flight and re-panics the original value.
 					cause = fmt.Errorf("indexer: payload generation %d exited before publication", generationID)
 				}
+				attemptFrom(ctx).failed(generationID, generationFailureCause(ctx, cause))
 				b.abandon(cleanupCtx, generationID, generationFailureReason(ctx, cause, "build abandoned before publication"))
 				if failed != nil {
 					if err := failed(cleanupCtx, cause); err != nil && physicalErr != nil {
@@ -905,7 +907,7 @@ func (b *SparseGenerationBuilder) buildReservedGenerationWithCallbacks(ctx conte
 		}
 		postPassReached = true
 		report.Work.mark("pass")
-		markPublicationPhase(ctx, PublicationExtracted)
+		markPayloadPhase(ctx, generationID, PublicationExtracted)
 		state := commitBuildState{
 			stage:          commitStagePassDone,
 			plan:           plan,
@@ -3622,19 +3624,22 @@ func (b *SparseGenerationBuilder) declareProducers(
 // as verified working-tree motion or live contract demand), prefer that cause
 // so operators can tell preemption apart from a real build error.
 func generationFailureReason(ctx context.Context, cause error, fallback string) string {
-	if cause != nil && errors.Is(cause, context.Canceled) && ctx != nil {
-		if ctxCause := context.Cause(ctx); ctxCause != nil && ctxCause != context.Canceled {
-			if msg := strings.TrimSpace(ctxCause.Error()); msg != "" {
-				return msg
-			}
-		}
-	}
+	cause = generationFailureCause(ctx, cause)
 	if cause != nil {
 		if msg := strings.TrimSpace(cause.Error()); msg != "" {
 			return msg
 		}
 	}
 	return fallback
+}
+
+func generationFailureCause(ctx context.Context, cause error) error {
+	if cause != nil && errors.Is(cause, context.Canceled) && ctx != nil {
+		if richer := context.Cause(ctx); richer != nil && richer != context.Canceled && strings.TrimSpace(richer.Error()) != "" {
+			return richer
+		}
+	}
+	return cause
 }
 
 // abandon moves a generation whose build did not reach publish out of the

@@ -1003,6 +1003,9 @@ func TestIncrementalVacuumSliceDetailAndPageStatsContext(t *testing.T) {
 		if ps <= 0 || totalBefore <= 0 || freeBefore <= 0 {
 			t.Fatalf("unexpected page stats: ps=%d total=%d free=%d", ps, totalBefore, freeBefore)
 		}
+		if sample := s.CachedFreelist(); sample == nil || sample.Bytes != freeBefore*ps || sample.SampledAtUnixMS <= 0 {
+			t.Fatalf("cached freelist = %+v, want %d sampled bytes", sample, freeBefore*ps)
+		}
 		freeBytes, totalBytes, err := s.CompactStatsContext(ctx)
 		if err != nil {
 			t.Fatalf("CompactStatsContext: %v", err)
@@ -1024,6 +1027,9 @@ func TestIncrementalVacuumSliceDetailAndPageStatsContext(t *testing.T) {
 		}
 		if res.RemainingFreeBytes != res.AfterFreePages*ps {
 			t.Fatalf("remaining free mismatch: %+v", res)
+		}
+		if sample := s.CachedFreelist(); sample == nil || sample.Bytes != res.RemainingFreeBytes || sample.SampledAtUnixMS <= 0 {
+			t.Fatalf("cached freelist = %+v, want %d sampled bytes", sample, res.RemainingFreeBytes)
 		}
 		_, totalAfter, freeAfter, err := s.CompactPageStatsContext(ctx)
 		if err != nil {
@@ -1060,6 +1066,9 @@ func TestIncrementalVacuumSliceDetailAndPageStatsContext(t *testing.T) {
 		}
 		if res.RemainingFreeBytes > minFreeBytes {
 			t.Fatalf("remainingFreeBytes=%d, want <= %d", res.RemainingFreeBytes, minFreeBytes)
+		}
+		if sample := s.CachedFreelist(); sample == nil || sample.Bytes != res.RemainingFreeBytes || sample.SampledAtUnixMS <= 0 {
+			t.Fatalf("cached freelist = %+v, want %d sampled bytes", sample, res.RemainingFreeBytes)
 		}
 		if _, totalAfter, _, err := s.CompactPageStatsContext(ctx); err != nil || totalAfter != res.AfterTotalPages {
 			t.Fatalf("totalAfter=%d err=%v, want %d", totalAfter, err, res.AfterTotalPages)

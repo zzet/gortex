@@ -453,6 +453,27 @@ func TestCommitBuildResumesAcrossFourLateYields(t *testing.T) {
 		require.Equal(t, laneYieldedToInteractive, out.YieldedTo)
 	}
 	require.True(t, finalOut.CommitBuilt, "resumable commit build must publish")
+	history := f.gate.RecentBuilds()
+	require.GreaterOrEqual(t, len(history), 3)
+	for _, a := range history[:len(history)-1] {
+		require.Equal(t, "yielded", a.Outcome)
+		require.Equal(t, laneYieldedToInteractive, a.Cause)
+		require.NotNil(t, a.YieldRequestedBy)
+		require.Zero(t, a.RouteCommit)
+		require.NotNil(t, a.Commit)
+		require.Equal(t, finalOut.CommitGenerationID, a.Commit.GenerationID)
+		require.Empty(t, a.Commit.Failure)
+		require.Equal(t, "reserved", a.Commit.CommittedStage)
+	}
+	require.Equal(t, string(PublicationExtracted), history[0].Commit.Phase)
+	require.Equal(t, string(PublicationSemanticDone), history[1].Commit.Phase)
+	published := history[len(history)-1]
+	require.NotNil(t, published.Commit)
+	require.Equal(t, finalOut.CommitGenerationID, published.Commit.GenerationID)
+	require.Equal(t, history[0].Commit.InputID, published.Commit.InputID)
+	require.Zero(t, published.Commit.RestartOf)
+	require.Equal(t, string(PublicationPublished), published.Commit.CommittedStage)
+	require.Equal(t, finalOut.CommitGenerationID, published.RouteCommit)
 	require.Zero(t, c.suspendedDeadline.Load(), "suspended slot must clear on publication")
 	require.Equal(t, int32(1), passStarts.Load(), "runPass must run exactly once across all yields")
 	require.True(t, didEnrichYield.Load())
@@ -2152,6 +2173,10 @@ func TestCommitBuildYieldDuringPassAbandonsSafely(t *testing.T) {
 		c.cycleBarrier = nil
 		require.True(t, out1.Rescheduled && out1.YieldedTo == laneYieldedToInteractive)
 		require.Zero(t, c.suspendedDeadline.Load(), "yield during shadow pass must abandon, never suspend")
+		history := f.gate.RecentBuilds()
+		require.Len(t, history, 1)
+		require.NotNil(t, history[0].Commit)
+		require.Equal(t, laneYieldedToInteractive, history[0].Commit.Failure)
 
 		// Next turn builds and publishes cleanly.
 		out2 := runOneBackgroundCycle(t, c)

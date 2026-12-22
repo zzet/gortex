@@ -12,6 +12,25 @@ import (
 	"time"
 )
 
+// FreelistSample is a past observation of reusable main-file pages, not WAL
+// space, a live count, or a promise to return bytes to the filesystem.
+type FreelistSample struct {
+	Bytes           int64 `json:"bytes"`
+	SampledAtUnixMS int64 `json:"sampled_at_unix_ms"`
+}
+
+func (s *Store) noteFreelist(bytes int64) {
+	s.freelistSample.Store(&FreelistSample{Bytes: bytes, SampledAtUnixMS: time.Now().UnixMilli()})
+}
+
+// CachedFreelist returns the immutable last sample, nil before the first.
+func (s *Store) CachedFreelist() *FreelistSample {
+	if s.coreless() {
+		return nil
+	}
+	return s.freelistSample.Load()
+}
+
 // Incremental space reclamation.
 //
 // Retiring a generation deletes its rows, and SQLite puts the freed pages on
@@ -140,7 +159,11 @@ func (s *Store) CompactPageStatsContext(ctx context.Context) (pageSize, totalPag
 		return 0, 0, 0, err
 	}
 	defer conn.Close()
-	return pageCounts(ctx, conn)
+	pageSize, totalPages, freePages, err = pageCounts(ctx, conn)
+	if err == nil {
+		s.noteFreelist(freePages * pageSize)
+	}
+	return pageSize, totalPages, freePages, err
 }
 
 // CompactStatsContext is CompactStats on the background pool, bounded by ctx:
@@ -551,6 +574,7 @@ func (s *Store) incrementalVacuumSlice(ctx, runCtx context.Context, maxPages int
 		return IncrementalVacuumSliceResult{}, classifyIncrementalVacuumErr(ctx, runCtx, false, "page counts", err)
 	}
 	if beforeFreePages == 0 || (minFreeBytes > 0 && beforeFreePages*pageSize <= minFreeBytes) {
+		s.noteFreelist(beforeFreePages * pageSize)
 		return IncrementalVacuumSliceResult{
 			PageSize:           pageSize,
 			BeforeTotalPages:   beforeTotalPages,
@@ -580,6 +604,7 @@ func (s *Store) incrementalVacuumSlice(ctx, runCtx context.Context, maxPages int
 	if err != nil {
 		return IncrementalVacuumSliceResult{}, err
 	}
+	s.noteFreelist(afterFreePages * pageSize)
 	return IncrementalVacuumSliceResult{
 		PageSize:           pageSize,
 		BeforeTotalPages:   beforeTotalPages,

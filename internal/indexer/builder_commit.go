@@ -77,12 +77,16 @@ func (b *SparseGenerationBuilder) BuildCommitLayer(
 	if err := b.validateCommitLayer(&req); err != nil {
 		return 0, BuildReport{}, err
 	}
+	req.Identity.GenerationKind = CommitLayerGenerationKind
+	req.Identity.TreeOID = req.TargetTreeOID
 	if req.resumeSlot != nil && *req.resumeSlot != nil {
 		id, report, fallbackFresh, err := b.resumeCommitBuildFlight(ctx, req, *req.resumeSlot)
 		if !fallbackFresh {
 			return id, report, err
 		}
 	}
+	identity := req.Identity
+	attemptFrom(ctx).payload(identity, 0, false)
 	changes, err := diffTreeChanges(ctx, req.RepoDir, req.BaseTreeOID, req.TargetTreeOID)
 	if err != nil {
 		return 0, BuildReport{}, err
@@ -95,10 +99,6 @@ func (b *SparseGenerationBuilder) BuildCommitLayer(
 		return 0, BuildReport{}, fmt.Errorf("indexer: open tree %s: %w", req.TargetTreeOID, err)
 	}
 	defer target.Close() //nolint:errcheck // the source is read-only; a close failure cannot lose work
-
-	identity := req.Identity
-	identity.GenerationKind = CommitLayerGenerationKind
-	identity.TreeOID = req.TargetTreeOID
 
 	build := BuildRequest{
 		checkNeeded:       req.checkNeeded,

@@ -269,11 +269,11 @@ func TestBackgroundYieldLogReportsActualPolicy(t *testing.T) {
 		lifetime:   t.Context(),
 		laneYields: maxViewBuildYields + 2,
 	}
-	out := c.yieldedCycle(CheckoutCycle{Err: context.Canceled}, cycleAdmission{})
+	out := c.yieldedCycle(t.Context(), CheckoutCycle{Err: context.Canceled}, cycleAdmission{})
 	if out.Err != nil || !out.Rescheduled || out.YieldedTo != laneYieldedToInteractive {
 		t.Fatalf("yieldedCycle = %+v, want rescheduled yield without error", out)
 	}
-	entries := logs.FilterMessage("checkout coordinator: background build yielded the lane to an interactive build").All()
+	entries := logs.FilterMessage("checkout coordinator: background build yielded to interactive demand").All()
 	if len(entries) != 1 {
 		t.Fatalf("yield log entries = %d, want 1", len(entries))
 	}
@@ -284,7 +284,7 @@ func TestBackgroundYieldLogReportsActualPolicy(t *testing.T) {
 	if _, leaked := fields["max_yields"]; leaked {
 		t.Fatalf("yield log unexpectedly emitted stale max_yields field: %+v", fields)
 	}
-	if got := fields["attempt"]; got != int64(maxViewBuildYields+3) {
-		t.Fatalf("attempt = %v, want %d", got, maxViewBuildYields+3)
+	if got := fields["consecutive_yields"]; got != int64(maxViewBuildYields+3) {
+		t.Fatalf("consecutive_yields = %v, want %d", got, maxViewBuildYields+3)
 	}
 }
