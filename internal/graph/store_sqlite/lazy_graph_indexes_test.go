@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"log"
-	"sort"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -36,24 +35,6 @@ func writeFileHistoryFixture(t *testing.T, s *Store) []int64 {
 		}
 	}
 	return generations
-}
-
-func renderEndpointRows(rows []graph.EdgeEndpointRow) []string {
-	out := make([]string, 0, len(rows))
-	for _, r := range rows {
-		out = append(out, fmt.Sprintf("%s|%s|%s|%s", r.From, r.To, r.Kind, r.FilePath))
-	}
-	sort.Strings(out)
-	return out
-}
-
-func renderEdgeRows(edges []*graph.Edge) []string {
-	out := make([]string, 0, len(edges))
-	for _, e := range edges {
-		out = append(out, fmt.Sprintf("%s|%s|%s|%s|%d", e.From, e.To, e.Kind, e.FilePath, e.Line))
-	}
-	sort.Strings(out)
-	return out
 }
 
 // TestFileGenerationReadPlansLockedAcrossStatisticsRegimes pins both by-file
