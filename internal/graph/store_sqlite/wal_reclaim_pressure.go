@@ -164,7 +164,7 @@ func (s *Store) reclaimWALPressureResetWithDrain(ctx context.Context, ckptDB *sq
 	}
 	if err != nil && !res.leaseOverride && s.editBurstActive() {
 		if err = s.retryWALPressureReset(operationCtx, ckptDB, res, err); err != nil && s.walReclaim.starvation.turnDue(time.Now()) {
-			err = s.reclaimWALWriterTurn(operationCtx, ckptDB, res)
+			err = s.reclaimWALWriterTurn(ctx, ckptDB, res)
 		}
 		return err
 	}

@@ -74,7 +74,7 @@ func (s *Store) interactiveReadYieldActiveFor(lastResort, override bool) bool {
 }
 
 func (s *Store) interactiveReadYieldActive(res *walReclaimResult) bool {
-	return s.interactiveReadYieldActiveFor(res.lastResort, res.interactiveOverride)
+	return s.interactiveReadYieldActiveFor(res.lastResort || res.writerTurn, res.interactiveOverride)
 }
 
 func (s *Store) editBurstActive() bool {

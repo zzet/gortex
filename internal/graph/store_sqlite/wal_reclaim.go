@@ -1687,7 +1687,7 @@ func (s *Store) yieldToWriters(parent context.Context) (context.Context, func())
 func (s *Store) yieldWALReclaim(parent context.Context, res *walReclaimResult) (context.Context, func()) {
 	exception := res != nil && res.burstException()
 	seed := res != nil && res.closedGateSeed
-	lastResort := res != nil && res.lastResort
+	lastResort := res != nil && (res.lastResort || res.writerTurn)
 	interactiveOverride := res != nil && res.interactiveOverride
 	watchReaders := res != nil && !seed
 	limit, bounded := parent.Deadline()
