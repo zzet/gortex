@@ -3,7 +3,6 @@ package indexer
 import (
 	"errors"
 	"fmt"
-	"os"
 	"slices"
 	"sync"
 	"time"
@@ -41,8 +40,8 @@ const (
 	// catchupHoldBudget is how long a watcher hold may run before the next
 	// stage boundary releases the lane.
 	catchupHoldBudget = 500 * time.Millisecond
-	// catchupForceAfter bounds how long newer edits may postpone a landed
-	// body's catch-up. Its remaining stages then land over the next few holds,
+	// catchupForceAfter bounds how long after a save newer edits may postpone
+	// its apply and its catch-up. Its remaining stages then land over the next few holds,
 	// about five seconds after the save.
 	catchupForceAfter = 3 * time.Second
 )
@@ -90,8 +89,6 @@ type catchupLanding struct {
 	path        string
 	generation  uint64
 	publication *pointPublicationAttempt
-	// enqueued is the file as the edit's ticket was issued.
-	enqueued os.FileInfo
 	// guard compares the file's resolved edges with their pre-edit counts.
 	guard func()
 
@@ -300,19 +297,24 @@ func (idx *Indexer) applyAndRunCatchup(
 	}
 	mode.carried, mode.overtaken = nil, nil
 	work := &catchupWork{result: result, receipt: receipt, batch: batch, mode: mode, since: time.Now(), start: start, fanout: fanout}
+	if hold != nil && hold.landing != nil {
+		if since, open := hold.landing.watcher.oldestOpenTicket(hold.landing.path, hold.landing.generation); open {
+			work.since = since // the bound counts from the save
+		}
+	}
 	overtaken := batch.bodyOvertaken
 	proven := !overtaken && len(result.FailedFiles) == 0
 	if overtaken {
 		// The body landed, but the file changed again before its version check
 		// and a newer edit is queued, which applies the file again. When the
-		// bytes read are the ones this edit's ticket was issued for, the ticket
+		// bytes read are the ones a ticket was issued for, this edit's ticket
 		// still completes with these relations: under edits that never stop,
 		// every body can be overtaken.
 		carried := *result
 		carried.FailedFiles, carried.Errors = nil, nil
 		work.result = &carried
 		batch.resolution.failed, batch.resolution.success = nil, true
-		if landing := hold.landing; batch.bodyRead.valid && sameFileVersion(landing.enqueued, batch.bodyRead.info) {
+		if landing := hold.landing; landing.watcher.readCoversEdit(landing.path, landing.generation, batch.bodyRead) {
 			proven = true
 			landing.idx, landing.parked, landing.detached = idx, true, true
 			landing.watcher.markLanded(landing, true)
@@ -347,7 +349,10 @@ func (work *catchupWork) absorb(prior *catchupWork) {
 	if prior == nil {
 		return
 	}
-	work.since, work.parked = prior.since, true
+	if prior.since.Before(work.since) {
+		work.since = prior.since
+	}
+	work.parked = true
 	work.landed = append(prior.landed, work.landed...)
 	work.onRelations = append(prior.onRelations, work.onRelations...)
 	for path, generation := range prior.bodies {

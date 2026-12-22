@@ -6411,6 +6411,9 @@ func (idx *Indexer) indexFile(
 	// the fileMtimes map and IsStale / TrackedFileState all key on the
 	// slash form.
 	fallbackObservation.next(patchMtimes)
+	if markerBatch != nil {
+		markerBatch.bodyRead = readVersion
+	}
 	if !idx.recordFileReadVersion(mtimeKey, absPath, readVersion) {
 		return idx.fileIndexFailureError(absPath)
 	}

@@ -39,6 +39,48 @@ func (w *Watcher) newerGenerationQueued(path string, generation uint64) bool {
 	return generation != 0 && w.pendingGeneration[path] > generation
 }
 
+// mutationOverdue reports whether a superseded attempt must apply the file
+// anyway. When edits arrive faster than the lane is granted, every attempt is
+// superseded before it writes and none would ever land.
+func (w *Watcher) mutationOverdue(path string, generation uint64, hold *catchupHold) bool {
+	if hold == nil {
+		return false
+	}
+	since, open := w.oldestOpenTicket(path, generation)
+	return open && time.Since(since) >= hold.forceAfter
+}
+
+// oldestOpenTicket returns when the oldest ticket of path up to generation
+// that no landed body covers was issued.
+func (w *Watcher) oldestOpenTicket(path string, generation uint64) (since time.Time, open bool) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	for g, waiter := range w.mutationWaiters[path] {
+		if g <= generation && !waiter.landed && !waiter.issued.IsZero() && (!open || waiter.issued.Before(since)) {
+			since, open = waiter.issued, true
+		}
+	}
+	return since, open
+}
+
+// readCoversEdit reports whether read is the file as it stood when the ticket
+// of generation, or of a later edit of path, was issued. A read whose file
+// changed right after it proves nothing by itself: it may be a half-written
+// later save.
+func (w *Watcher) readCoversEdit(path string, generation uint64, read fileReadVersion) bool {
+	if !read.valid {
+		return false
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	for g, waiter := range w.mutationWaiters[path] {
+		if g >= generation && sameFileVersion(waiter.enqueued, read.info) {
+			return true
+		}
+	}
+	return false
+}
+
 // resumeLanding runs one more hold of a landed edit's catch-up.
 func (w *Watcher) resumeLanding(idx *Indexer, landing *catchupLanding, hold *catchupHold, fanout *DerivedFanoutCompleteness) error {
 	if idx != landing.idx {

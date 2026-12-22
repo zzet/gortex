@@ -83,6 +83,7 @@ type mutationWaiter struct {
 	native             bool
 	landed             bool        // body applied; a parked catch-up completes it
 	enqueued           os.FileInfo // the file when the ticket was issued
+	issued             time.Time
 	done               chan MutationResult
 	publication        *PublicationPhaseRecord
 	schedulingEntered  time.Time
@@ -3199,7 +3200,7 @@ func (w *Watcher) scheduleMutationEnteredEvent(path string, kind ChangeKind, rec
 		}
 		w.observedMutationGeneration[path] = generation
 	}
-	w.mutationWaiters[path][generation] = mutationWaiter{done: done, ticket: ticket, publication: ticket.PublicationRecord, schedulingEntered: entered, backgroundEligible: backgroundEligible, tool: tool, native: native, enqueued: enqueued}
+	w.mutationWaiters[path][generation] = mutationWaiter{done: done, ticket: ticket, publication: ticket.PublicationRecord, schedulingEntered: entered, backgroundEligible: backgroundEligible, tool: tool, native: native, enqueued: enqueued, issued: time.Now()}
 	delay := time.Duration(w.config.DebounceMs) * time.Millisecond
 	if tool {
 		delay = 0
@@ -4280,9 +4281,6 @@ func (w *Watcher) patchGraphPointAttempt(
 		return errMutationSuperseded
 	}
 	landing := &catchupLanding{watcher: w, path: path, generation: generation, publication: publication}
-	w.mu.Lock()
-	landing.enqueued = w.mutationWaiters[path][generation].enqueued
-	w.mu.Unlock()
 	var err error
 	for {
 		err = w.patchGraphPointHold(landing, kind, receiptChecked, retry, tool, fanout)
@@ -4440,12 +4438,12 @@ func (w *Watcher) patchGraphWithReceiptStateRawSource(
 		// includes its real unlock, then outer mutation finalization continues.
 		defer stamps.switchAttemptControl(patchAttemptFinalize)
 	}
-	if !w.generationCurrent(path, generation) {
+	if !w.generationCurrent(path, generation) && !w.mutationOverdue(path, generation, hold) {
 		return errMutationSuperseded
 	}
 	w.patchMu.Lock()
 	defer w.patchMu.Unlock()
-	if !w.generationCurrent(path, generation) {
+	if !w.generationCurrent(path, generation) && !w.mutationOverdue(path, generation, hold) {
 		return errMutationSuperseded
 	}
 	stamps.bindWriterGraph(idx.graph)
