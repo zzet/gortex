@@ -279,6 +279,22 @@ Read one symbol's source:
 
 The result is the existing `get_symbol_source` payload, including location, signature, and the metadata that handler already returns. The narrower legacy `get_symbol` metadata-only view is intentionally not a public operation.
 
+List the symbols defined in a file. Each row carries the symbol `id`, name, kind,
+line range, and signature. A file selector is metadata-only by default; pass
+`options.include_source:true` to add source to each row (`read.file` already
+returns the body):
+
+```json
+{
+  "operation": "symbols",
+  "target": {"file": "internal/mcp/server.go"}
+}
+```
+
+`read.symbols` accepts `target.symbols` (explicit symbol IDs), `target.symbol`
+(one symbol's source), and `target.file` (the file's indexed definitions). A
+file with no indexed definitions returns `file_not_indexed`.
+
 Preview a guarded textual file edit:
 
 ```json
@@ -323,8 +339,18 @@ path state is `{exists, kind, git, ignored}` plus `sha256` on a regular-file
 source. A lifecycle precondition or the aliasing rule reports `status:
 "conflict: …"` and an argument failure reports `status: "failed: …"`, with the
 top-level `conflicts` counting both; content edits are not checked against disk
-until the locked commit. `transaction_id` makes the applying call idempotent
-under a lost response; under `dry_run` it is inert.
+until the locked commit. The optional `options.transaction_id` is inert under
+`dry_run`. Applying calls return a server-generated ID when it is omitted,
+including in the `batch_transaction={...}` block of a deadline response. Supply
+your own ID before sending the edit if you need to recover when no reply arrives.
+
+Query it with `change(operation:"receipt", options:{transaction_id: …})` in
+the same view, or with a status-only batch call. Both lookups are read-only.
+If the journal was interrupted or `graph_status` is `untracked`, replay
+identical changes under the same ID to recover it without reapplying the edits.
+`pending` means publication still has an owner; `failed` records the original
+terminal failure. To repair the graph after a failure, use
+`workspace_admin(operation:"reindex")` rather than resubmitting the edit.
 
 Preview a semantic refactor:
 
@@ -342,9 +368,21 @@ Detect a working-tree change independently of how it was applied:
 ```json
 {
   "operation": "detect",
-  "source": {"base": "HEAD"}
+  "target": {"file": "internal/mcp/server.go"},
+  "source": {"scope": "all"}
 }
 ```
+
+Omit `target` to inspect the whole diff. With `target.file`, only the named
+file seeds symbol and impact analysis. Use a repository-relative path, a
+repository-prefixed path or an absolute path inside the selected checkout.
+Either name of a Git rename selects the pair. `target_file` echoes the
+repository-relative selection, even when no change was observed for that
+file. Empty file lists do not imply a clean checkout.
+
+`unstaged` (default) and `all` include non-ignored untracked files. `staged`
+and `compare` only include tracked changes; use `options.base_ref` for the
+comparison base (default `main`) and `options.repo` to select a repository.
 
 Ask for the impact of one known symbol with the same selector shape used by
 `read` and `relations`:
@@ -359,6 +397,12 @@ Ask for the impact of one known symbol with the same selector shape used by
 `target.symbols` is the batch form. `change` translates both forms to the
 captured impact handler's identifier list; callers do not need to know its
 legacy `options.ids` spelling.
+
+`impact`, `guards`, and `tests` also accept `target.file` in place of symbol
+IDs. These operations use the file's indexed definitions, not only the
+changed lines. A file without indexed symbols returns `file_not_indexed`;
+it never falls back to the whole diff. For only the changed definitions,
+pass the symbol IDs returned by `detect`.
 
 The `change` facade applies equally to mutations made through `edit`, `refactor`, `apply_patch`, an IDE, or another tool. After mutation, run `detect` and use its symbol IDs with `tests`, `guards`, and `contract`. Run `verify` before a signature mutation with the proposed signature. Use `capabilities` when an exact operation schema is needed.
 

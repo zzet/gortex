@@ -2,6 +2,9 @@ package mcp
 
 import (
 	"context"
+	"errors"
+	"regexp"
+	"strings"
 	"sync"
 
 	"github.com/zzet/gortex/internal/savings"
@@ -54,35 +57,112 @@ func SessionIDFromContext(ctx context.Context) string {
 	return ""
 }
 
-// overlayCohortCtxKey carries an explicit override for which overlay
-// cohort a request's overlay-scoped calls should bind to, when that
-// differs from the caller's real session id (see WithOverlayCohortID).
+// overlayCohortCtxKey carries the overlay cohort NAME a request asked
+// for (the X-Gortex-Overlay-Session header), when it differs from the
+// caller's own overlay state (see WithOverlayCohortID). The name is
+// never used as a store key by itself: OverlayCohortIDFromContext
+// namespaces it under the caller's real session id.
 // Unexported: use WithOverlayCohortID / OverlayCohortIDFromContext.
 type overlayCohortCtxKey struct{}
 
-// WithOverlayCohortID returns a context carrying an overlay-cohort
-// override distinct from the request's real session id
-// (SessionIDFromContext). Only the overlay subsystem's own accessors
-// (overlaySessionID, snapshotOverlayRequestForCtx,
-// prepareOverlayRequest, buildOverlayViewForCtx, and the simulate /
-// explore-literal-overlay call sites) consult this — every other
-// SessionIDFromContext caller (policy, token stats, notes, agent
-// registry, diagnostics subscriptions, ...) is intentionally
-// unaffected by it.
+// overlayStoreKeyCtxKey carries an already-resolved overlay store key
+// that a tool handler threads onto its own sub-request context (see
+// withOverlayStoreKey). Unlike overlayCohortCtxKey it is not namespaced
+// again; only code inside this package can set it.
+type overlayStoreKeyCtxKey struct{}
+
+// OverlayCohortSeparator joins the owning session id and the cohort
+// name in an overlay store key: `<session-id>/<cohort>`.
+const OverlayCohortSeparator = "/"
+
+// ErrOverlayCohortRequiresSession is returned by OverlayCohortError
+// when a request names an overlay cohort but carries no real session
+// id to own it.
+var ErrOverlayCohortRequiresSession = errors.New("X-Gortex-Overlay-Session requires a real MCP session (Mcp-Session-Id or ?session_id=)")
+
+// ErrOverlayCohortInvalid is returned when a cohort name does not match
+// overlayCohortNamePattern.
+var ErrOverlayCohortInvalid = errors.New(`X-Gortex-Overlay-Session must be 1-64 characters of letters, digits, ".", "_" or "-", starting with a letter or digit`)
+
+// ErrOverlaySessionIDInvalid is returned when an id used as overlay
+// state contains OverlayCohortSeparator, which only ever joins a
+// session id to one of its cohorts.
+var ErrOverlaySessionIDInvalid = errors.New(`an overlay session id must not contain "/": it separates a session id from its cohort names`)
+
+// overlayCohortNamePattern bounds cohort names, like the daemon's
+// branchNamePattern (plus "."). Above all it keeps the separator out,
+// so `<session-id>/<cohort>` splits only one way: without it, ("a",
+// "b/x") and ("a/b", "x") would share a key. It also caps the length,
+// since the header itself may be up to the HTTP header limit.
+var overlayCohortNamePattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`)
+
+// ValidateOverlayCohortName reports ErrOverlayCohortInvalid when name is
+// not a valid cohort name (see overlayCohortNamePattern).
+func ValidateOverlayCohortName(name string) error {
+	if !overlayCohortNamePattern.MatchString(name) {
+		return ErrOverlayCohortInvalid
+	}
+	return nil
+}
+
+// ValidateOverlaySessionID reports ErrOverlaySessionIDInvalid when id
+// contains OverlayCohortSeparator. Every path that takes an overlay
+// session id verbatim (the /v1/overlay/sessions routes, an explicit
+// `session_id` argument) checks it, so a raw id can never name another
+// session's cohort, and a session named `a/b` cannot be mistaken for a
+// cohort of session `a` (or dropped with it).
+func ValidateOverlaySessionID(id string) error {
+	if strings.Contains(id, OverlayCohortSeparator) {
+		return ErrOverlaySessionIDInvalid
+	}
+	return nil
+}
+
+// OverlayCohortErrorCode maps an error from OverlayCohortError to the
+// structured error code a caller reports.
+func OverlayCohortErrorCode(err error) ErrorCode {
+	switch {
+	case errors.Is(err, ErrOverlayCohortInvalid):
+		return ErrCodeOverlayCohortInvalid
+	case errors.Is(err, ErrOverlaySessionIDInvalid):
+		return ErrCodeInvalidArgument
+	default:
+		return ErrCodeOverlayCohortRequiresSession
+	}
+}
+
+// WithOverlayCohortID returns a context carrying an overlay cohort
+// name. A cohort is a name WITHIN the caller's own session: overlay
+// state for it is stored under `<session-id>/<cohort>`, where
+// session-id is the request's real session (SessionIDFromContext). A
+// caller therefore only ever reaches its own cohorts — naming the same
+// cohort from another session addresses a different, empty bucket —
+// and the session id stays the capability that guards them. A request
+// that names a cohort without a real session id is refused
+// (OverlayCohortError) rather than given a shared, un-namespaced
+// bucket. Cohorts are dropped with their session (Server.ReleaseSession).
+// A request that passed the session check just before the session ended
+// can recreate one after the drop; it then lives until the overlay idle
+// TTL, as a bare session's overlay would.
 //
-// This exists for callers that legitimately want to scope overlay
-// state to a cohort id that differs from their own transport session
-// (e.g. a CI harness that orchestrates several overlay scopes from
-// one connection) WITHOUT that selection also silently redirecting
-// every other per-session subsystem to the wrong identity — which is
-// exactly what happened when a single header-precedence value fed
-// both purposes: a session's own tool-policy gate could be bypassed
-// by pairing a restricted Mcp-Session-Id with a permissive
+// Only the overlay subsystem's own accessors (overlaySessionID,
+// snapshotOverlayRequestForCtx, prepareOverlayRequest,
+// buildOverlayViewForCtx, and the simulate / explore-literal-overlay
+// call sites) consult this — every other SessionIDFromContext caller
+// (policy, token stats, notes, agent registry, diagnostics
+// subscriptions, ...) is intentionally unaffected by it.
+//
+// This exists for callers that want several overlay scopes from one
+// connection (e.g. a CI harness) WITHOUT that selection also
+// redirecting every other per-session subsystem to the wrong identity
+// — which is exactly what happened when a single header-precedence
+// value fed both purposes: a session's own tool-policy gate could be
+// bypassed by pairing a restricted Mcp-Session-Id with a permissive
 // X-Gortex-Overlay-Session.
 //
 // An empty id returns ctx unchanged; OverlayCohortIDFromContext then
-// falls back to SessionIDFromContext, so a caller that never sets
-// this behaves byte-identically to before this type existed.
+// returns the bare session id, so a caller that never sets this
+// behaves byte-identically to before cohorts existed.
 func WithOverlayCohortID(ctx context.Context, id string) context.Context {
 	if id == "" {
 		return ctx
@@ -90,18 +170,78 @@ func WithOverlayCohortID(ctx context.Context, id string) context.Context {
 	return context.WithValue(ctx, overlayCohortCtxKey{}, id)
 }
 
-// OverlayCohortIDFromContext returns the overlay-cohort override
-// attached via WithOverlayCohortID, or SessionIDFromContext(ctx) when
-// none was set — the common case, where overlay state binds to the
-// caller's own session exactly as it always has.
-func OverlayCohortIDFromContext(ctx context.Context) string {
+// withOverlayStoreKey returns a context whose overlay store key is key
+// verbatim, for a handler that already resolved one (from
+// OverlayCohortIDFromContext or an explicit overlay-session argument)
+// and runs a sub-request against it.
+func withOverlayStoreKey(ctx context.Context, key string) context.Context {
+	if key == "" {
+		return ctx
+	}
+	return context.WithValue(ctx, overlayStoreKeyCtxKey{}, key)
+}
+
+// overlayStoreKey is the one place an overlay store key is derived.
+// No cohort: the bare session id, exactly as before cohorts existed.
+// A cohort: `<session-id>/<cohort>`, or ErrOverlayCohortRequiresSession
+// when there is no session to own it. A session id containing the
+// separator (ErrOverlaySessionIDInvalid) or an invalid cohort name
+// (ErrOverlayCohortInvalid) binds no overlay state, so every key splits
+// back into exactly one (session, cohort) pair.
+func overlayStoreKey(sessionID, cohort string) (string, error) {
+	if err := ValidateOverlaySessionID(sessionID); err != nil {
+		return "", err
+	}
+	if cohort == "" {
+		return sessionID, nil
+	}
+	if sessionID == "" {
+		return "", ErrOverlayCohortRequiresSession
+	}
+	if err := ValidateOverlayCohortName(cohort); err != nil {
+		return "", err
+	}
+	return sessionID + OverlayCohortSeparator + cohort, nil
+}
+
+func overlayCohortKeyFromContext(ctx context.Context) (string, error) {
 	if ctx == nil {
+		return "", nil
+	}
+	if key, ok := ctx.Value(overlayStoreKeyCtxKey{}).(string); ok && key != "" {
+		return key, nil
+	}
+	cohort, _ := ctx.Value(overlayCohortCtxKey{}).(string)
+	return overlayStoreKey(SessionIDFromContext(ctx), cohort)
+}
+
+// OverlayCohortIDFromContext returns the overlay store key for the
+// request: the bare session id when no cohort was named (the common
+// case), or `<session-id>/<cohort>` when one was (see
+// WithOverlayCohortID). A cohort without a session yields "" so no
+// overlay state binds; OverlayCohortError reports why.
+func OverlayCohortIDFromContext(ctx context.Context) string {
+	key, err := overlayCohortKeyFromContext(ctx)
+	if err != nil {
 		return ""
 	}
-	if id, ok := ctx.Value(overlayCohortCtxKey{}).(string); ok && id != "" {
-		return id
-	}
-	return SessionIDFromContext(ctx)
+	return key
+}
+
+// OverlayCohortError reports whether the request's overlay cohort can
+// be owned: ErrOverlayCohortRequiresSession when a cohort was named
+// without a real session id, ErrOverlayCohortInvalid for a bad cohort
+// name, ErrOverlaySessionIDInvalid for a session id containing the
+// separator, nil otherwise. OverlayCohortErrorCode maps it to a code.
+func OverlayCohortError(ctx context.Context) error {
+	_, err := overlayCohortKeyFromContext(ctx)
+	return err
+}
+
+// overlaySessionPrefix returns the store-key prefix every cohort owned
+// by sessionID carries.
+func overlaySessionPrefix(sessionID string) string {
+	return sessionID + OverlayCohortSeparator
 }
 
 // sessionCWDCtxKey carries the session's working directory. The

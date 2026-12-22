@@ -193,6 +193,13 @@ func hotNameKey(repo, languageKey, name string) string {
 	return repo + "\x00" + languageKey + "\x00" + name
 }
 
+// hotBareNameKey keys a repository-scoped name read that left out
+// goBareNameIgnoredKinds. It never answers a read that keeps them; a read
+// under hotNameKey, filtered, answers it.
+func hotBareNameKey(repo, languageKey, name string) string {
+	return repo + "\x00" + languageKey + "\x00-bare\x00" + name
+}
+
 // getNames returns a cached repository-scoped candidate list. The second
 // return distinguishes a cached negative (nil, true) from a miss (nil, false).
 func (c *resolveHotCache) getNames(key string) ([]*graph.Node, bool) {

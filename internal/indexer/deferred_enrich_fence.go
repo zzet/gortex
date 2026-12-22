@@ -27,6 +27,8 @@ func (idx *Indexer) withdrawDeferredEnrichment() {
 // reopenDeferredEnrichment undoes a withdrawal whose teardown did not commit,
 // so the repository, still tracked, enriches again. The withdrawn pass stays
 // cancelled; it left its pending marker set, so a later pass redoes its work.
+// The withdrawn fence is marked superseded rather than only replaced here: an
+// indexer a re-index replaced shares it, and its pass must see the reopen too.
 func (idx *Indexer) reopenDeferredEnrichment() {
 	if idx == nil {
 		return
@@ -34,6 +36,7 @@ func (idx *Indexer) reopenDeferredEnrichment() {
 	idx.enrichFenceMu.Lock()
 	defer idx.enrichFenceMu.Unlock()
 	if idx.enrichFence != nil && idx.enrichFence.Withdrawn() {
+		idx.enrichFence.Supersede()
 		idx.enrichFence = semantic.NewApplyFence()
 	}
 }

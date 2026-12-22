@@ -1,3 +1,5 @@
+//go:build !gortex_mcp_sharded || gortex_mcp_shard1
+
 package mcp
 
 import (
@@ -226,8 +228,14 @@ func TestSourcePendingRefusalPreservesCheckedRemovalAndSuccess(t *testing.T) {
 		require.False(t, metadataTransientRefusal(result))
 		if tc.refused {
 			require.Contains(t, resultText(result), "removed by pending edit")
+			requireRemovedSymbolError(t, result, tc.id)
 		} else {
 			require.Contains(t, resultText(result), "func Target()")
 		}
 	}
+	// Source output formats encode answers, not refusals: a TOON request gets
+	// the same typed body, so one decoder reads the removal in every format.
+	result := snapshotRegisteredCall(t, s, ctx, 96, "read", map[string]any{"operation": "source", "target": map[string]any{"symbol": "main.go::TargetBefore"}, "output": map[string]any{"format": "toon", "max_bytes": 0}})
+	require.False(t, metadataTransientRefusal(result))
+	requireRemovedSymbolError(t, result, "main.go::TargetBefore")
 }

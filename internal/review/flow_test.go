@@ -11,6 +11,7 @@ import (
 	"github.com/zzet/gortex/internal/analysis"
 	"github.com/zzet/gortex/internal/astquery"
 	"github.com/zzet/gortex/internal/config"
+	"github.com/zzet/gortex/internal/graph"
 )
 
 // sampleDiff is a tiny unified diff with two added lines the relocation phase can
@@ -264,6 +265,35 @@ func TestRankFileRiskNormalizesRepoPrefix(t *testing.T) {
 	require.Equal(t, "app/b.go", rows[1].File)
 }
 
+func TestRankFileRiskExcludesBindingsFromDriversAndCoverage(t *testing.T) {
+	const file = "repo/app/run.go"
+	owner := analysis.ChangedSymbol{ID: "Run", Kind: string(graph.KindFunction), FilePath: file}
+	diff := &analysis.DiffResult{ChangedSymbols: []analysis.ChangedSymbol{owner}}
+	impact := map[string]*analysis.ImpactResult{
+		owner.ID: {Risk: analysis.RiskHigh, TotalAffected: 5, TestFiles: []string{"app/run_test.go"}},
+		"local":  {Risk: analysis.RiskCritical, TotalAffected: 42},
+	}
+	baseline := rankFileRisk(diff, impact, nil, "repo", true)
+	diff.ChangedSymbols = append(diff.ChangedSymbols,
+		analysis.ChangedSymbol{ID: "local", Kind: string(graph.KindLocal), FilePath: file},
+		analysis.ChangedSymbol{ID: "param", Kind: string(graph.KindParam), FilePath: file},
+		owner,
+		analysis.ChangedSymbol{ID: "other", Kind: string(graph.KindLocal), FilePath: "repo/app/other.go"},
+	)
+	rows := rankFileRisk(diff, impact, nil, "repo", true)
+	require.Len(t, rows, 2)
+	require.Equal(t, baseline[0], rows[0])
+	require.Equal(t, "HIGH", rows[0].Risk)
+	require.Equal(t, owner.ID, rows[0].RiskDriver.ID)
+	require.Equal(t, 1, rows[0].Symbols)
+	require.Zero(t, rows[0].Uncovered)
+	require.Equal(t, "app/other.go", rows[1].File)
+	require.Zero(t, rows[1].Symbols)
+	require.Zero(t, rows[1].Uncovered)
+	require.Nil(t, rows[1].RiskDriver)
+	require.Equal(t, VerdictReview, computeVerdict(nil, rows))
+}
+
 // TestRankFileRiskCoverageEvidence pins the per-file coverage rollup: the
 // widest blast radius among the file's changed symbols, the changed-symbol
 // count, and how many of them lack a covering test.
@@ -318,6 +348,27 @@ func TestRankFileRiskExplainsPromotionWithoutChangingTheVerdict(t *testing.T) {
 	require.Zero(t, unknown[0].Uncovered)
 	require.Nil(t, unknown[0].UncoveredByKind)
 	require.Equal(t, VerdictBlock, computeVerdict(nil, unknown))
+}
+
+func TestRankFileRiskInferenceDoesNotChooseDriver(t *testing.T) {
+	const file = "app/model.go"
+	diff := &analysis.DiffResult{ChangedSymbols: []analysis.ChangedSymbol{
+		{ID: "a", FilePath: file}, {ID: "b", FilePath: file},
+	}}
+	entries := make([]analysis.ImpactEntry, 5)
+	inferred := analysis.ImpactEntry{ID: "tentative", InferredParameterType: true}
+	impact := map[string]*analysis.ImpactResult{
+		"a": {Risk: analysis.RiskHigh, TotalAffected: 7, InferredCount: 2, UnverifiedParameterType: true,
+			ByDepth: map[int][]analysis.ImpactEntry{1: append(entries, inferred), 2: {{ID: "deeper", InferredParameterType: true}}}},
+		"b": {Risk: analysis.RiskHigh, TotalAffected: 6,
+			ByDepth: map[int][]analysis.ImpactEntry{1: entries, 3: {{ID: "ordinary"}}}},
+	}
+	rows := rankFileRisk(diff, impact, nil, "", false)
+	require.Len(t, rows, 1)
+	require.Equal(t, 7, rows[0].Affected)
+	require.Equal(t, 2, rows[0].InferredCount)
+	require.True(t, rows[0].UnverifiedParameterType)
+	require.Equal(t, "b", rows[0].RiskDriver.ID, "only the wider scored reach breaks the tie")
 }
 
 func TestRankFileRiskDriverBreaksTiesDeterministically(t *testing.T) {

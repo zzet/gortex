@@ -116,10 +116,10 @@ func (l *CheckoutLifecycle) startFamilyRacyIndexHeal(ctx context.Context, family
 
 // healFamilyRacyIndexes refreshes the racily clean index of every ready
 // checkout the catalog knows for familyID, dormant ones included, once per
-// daemon start, in the background: a start resumes only routed checkouts'
-// coordinators, and a dormant checkout's first edit would otherwise pay a
-// content hash of every tracked file on each of its samples until its
-// coordinator heals it.
+// daemon start, in the background: a start resumes no checkout's coordinator
+// (a routed checkout is served from its route until it is selected), and a
+// dormant checkout's first edit would otherwise pay a content hash of every
+// tracked file on each of its samples until its coordinator heals it.
 func (l *CheckoutLifecycle) healFamilyRacyIndexes(ctx context.Context, familyID string) {
 	if l == nil || l.catalog == nil || familyID == "" {
 		return

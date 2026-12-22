@@ -5,13 +5,21 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"go/ast"
+	"go/build"
+	"go/build/constraint"
+	"go/parser"
+	"go/token"
 	"io"
+	"maps"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
 	"regexp"
 	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -53,12 +61,15 @@ type job struct {
 	race, windows   bool
 	workers         int
 	cliPackage      string
+	partition       string
+	retries         []retryAttempt
 	deadline        time.Time
 	stdout          io.Writer
 	mu, outputMu    sync.Mutex
 	durations       map[string]float64
 	failures, flaky []Evidence
 	coverage        []string
+	batchTags       int // batches started, so each batch log gets its own name
 	runOverride     func([]string, int, string, string) (processResult, error)
 }
 
@@ -122,8 +133,11 @@ func (j *job) workerEnv(slot int) ([]string, error) {
 	}
 	return withEnv(j.env, values), nil
 }
-func (j *job) run(args []string, slot int, tag, dir string) (processResult, error) {
+func (j *job) run(args []string, slot int, tag, dir string, attempt *retryAttempt) (processResult, error) {
 	if j.runOverride != nil {
+		if attempt != nil {
+			defer attempt.finish(time.Now(), j.deadline)
+		}
 		return j.runOverride(args, slot, tag, dir)
 	}
 	path := filepath.Join(j.scratch, "logs", tag+".log")
@@ -148,7 +162,14 @@ func (j *job) run(args []string, slot int, tag, dir string) (processResult, erro
 	cmd.Env = env
 	cmd.Stdout = log
 	cmd.Stderr = log
+	var start time.Time
+	if attempt != nil {
+		start = time.Now()
+	}
 	runErr := cmd.Run()
+	if attempt != nil && cmd.Process != nil {
+		attempt.finish(start, j.deadline)
+	}
 	code := 0
 	if runErr != nil {
 		code = -1
@@ -166,7 +187,7 @@ func (j *job) run(args []string, slot int, tag, dir string) (processResult, erro
 	data, readErr := os.ReadFile(path)
 	return processResult{code, strings.ToValidUTF8(string(data), "\uFFFD")}, errors.Join(closeErr, readErr)
 }
-func (j *job) execute(binary, dir string, names []string, slot int, tag string) (processResult, map[string]testResult, error) {
+func (j *job) execute(binary, dir string, names []string, slot int, tag string, attempt *retryAttempt) (processResult, map[string]testResult, error) {
 	left, err := j.remaining()
 	if err != nil {
 		out := timeoutReport + ": " + err.Error()
@@ -176,7 +197,7 @@ func (j *job) execute(binary, dir string, names []string, slot int, tag string) 
 	if j.race {
 		args = append(args, "-test.coverprofile", j.profile(tag))
 	}
-	r, err := j.run(args, slot, tag, dir)
+	r, err := j.run(args, slot, tag, dir, attempt)
 	return r, parseResults(r.output), err
 }
 
@@ -244,7 +265,7 @@ func (j *job) batchFailure(label, tag string, names []string, results map[string
 }
 func (j *job) runBatch(label, binary, dir string, names []string, slot int, tag string) (*retryBatch, error) {
 	started := time.Now()
-	r, results, err := j.execute(binary, dir, names, slot, tag)
+	r, results, err := j.execute(binary, dir, names, slot, tag, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -267,7 +288,7 @@ const maxSoloReruns = 5
 // pool has drained. When named tests account for the failure, each of them
 // reruns alone; a test that passes alone is reported as flaky with the first
 // attempt's output. Otherwise the whole batch reruns alone.
-func (j *job) rerunBatches(label, binary, dir string, retries []*retryBatch) error {
+func (j *job) rerunBatches(label, pkg, binary, dir string, retries []*retryBatch) error {
 	for _, retry := range retries {
 		if retry == nil {
 			continue
@@ -280,11 +301,14 @@ func (j *job) rerunBatches(label, binary, dir string, retries []*retryBatch) err
 			for i, name := range retry.failed {
 				tag := fmt.Sprintf("%s-rerun-%d", retry.tag, i)
 				names := []string{name}
-				r, results, err := j.execute(binary, dir, names, 0, tag)
+				attempt := retryAttempt{scope: "test", pkg: pkg, target: name}
+				r, results, err := j.execute(binary, dir, names, 0, tag, &attempt)
+				ok := err == nil && clean(r, names, results)
+				j.recordRetry(attempt, ok)
 				if err != nil {
 					return err
 				}
-				if clean(r, names, results) {
+				if ok {
 					passed = append(passed, name)
 				} else {
 					j.batchFailure(label, tag, names, results, r)
@@ -295,11 +319,14 @@ func (j *job) rerunBatches(label, binary, dir string, retries []*retryBatch) err
 			}
 			continue
 		}
-		r, results, err := j.execute(binary, dir, retry.names, 0, retry.tag+"-rerun")
+		attempt := retryAttempt{scope: "batch", pkg: pkg, target: retry.tag}
+		r, results, err := j.execute(binary, dir, retry.names, 0, retry.tag+"-rerun", &attempt)
+		ok := err == nil && clean(r, retry.names, results)
+		j.recordRetry(attempt, ok)
 		if err != nil {
 			return err
 		}
-		if clean(r, retry.names, results) {
+		if ok {
 			failed := []string{}
 			for name, result := range parseResults(retry.first) {
 				if result.status == "FAIL" {
@@ -318,7 +345,124 @@ func (j *job) rerunBatches(label, binary, dir string, retries []*retryBatch) err
 	}
 	return nil
 }
+
+// A large package can split its in-package test files into file shards: a
+// file for shard k of group g carries
+// //go:build !gortex_<g>_sharded || gortex_<g>_shard<k>. A shard build sets
+// the first tag and its own shard tag, so it compiles only the untagged test
+// files and its own; a build without tags compiles them all.
+func shardTags(group string) (sharded, prefix string) {
+	return "gortex_" + group + "_sharded", "gortex_" + group + "_shard"
+}
+
+// fileShards is what a cheap scan of a package's test files finds.
+type fileShards struct {
+	count    int             // file shards, 0 when the package has none
+	untagged int             // untagged test files compiled into every shard here
+	names    map[string]bool // top-level funcs of the untagged test files
+}
+
+// readFileShards scans dir's test files for group's shard constraint. The
+// shards must be numbered from 1 without gaps.
+func readFileShards(dir, group string) (fileShards, error) {
+	paths, err := filepath.Glob(filepath.Join(dir, "*_test.go"))
+	if err != nil {
+		return fileShards{}, err
+	}
+	shardedTag, shardTagPrefix := shardTags(group)
+	layout := fileShards{names: map[string]bool{}}
+	found := map[int]bool{}
+	sharded := false
+	fset := token.NewFileSet()
+	for _, path := range paths {
+		header, err := parser.ParseFile(fset, path, nil, parser.PackageClauseOnly|parser.ParseComments)
+		if err != nil {
+			return fileShards{}, err
+		}
+		tags := []string{}
+		for _, comments := range header.Comments {
+			for _, c := range comments.List {
+				if expr, err := constraint.Parse(c.Text); err == nil && c.Pos() < header.Package {
+					tags = append(tags, buildTags(expr)...)
+				}
+			}
+		}
+		if slices.Contains(tags, shardedTag) {
+			sharded = true
+			for _, tag := range tags {
+				rest, ok := strings.CutPrefix(tag, shardTagPrefix)
+				if k, err := strconv.Atoi(rest); ok && err == nil {
+					found[k] = true
+				}
+			}
+			continue
+		}
+		if match, err := build.Default.MatchFile(dir, filepath.Base(path)); err == nil && match {
+			layout.untagged++
+		}
+		file, err := parser.ParseFile(fset, path, nil, parser.SkipObjectResolution)
+		if err != nil {
+			return fileShards{}, err
+		}
+		for _, decl := range file.Decls {
+			if fn, ok := decl.(*ast.FuncDecl); ok && fn.Recv == nil {
+				layout.names[fn.Name.Name] = true
+			}
+		}
+	}
+	shards := slices.Sorted(maps.Keys(found))
+	if sharded && (len(shards) == 0 || shards[0] != 1 || shards[len(shards)-1] != len(shards)) {
+		return fileShards{}, fmt.Errorf("%s: test files are split for shards %v, not 1..N", dir, shards)
+	}
+	layout.count = len(shards)
+	return layout, nil
+}
+
+// buildTags lists the tags a build constraint names.
+func buildTags(expr constraint.Expr) []string {
+	switch e := expr.(type) {
+	case *constraint.TagExpr:
+		return []string{e.Tag}
+	case *constraint.NotExpr:
+		return buildTags(e.X)
+	case *constraint.AndExpr:
+		return append(buildTags(e.X), buildTags(e.Y)...)
+	case *constraint.OrExpr:
+		return append(buildTags(e.X), buildTags(e.Y)...)
+	}
+	return nil
+}
+
+// runPackage builds and runs one partition of a large package. A package
+// split into file shards builds each shard from its own files and runs every
+// test the binary has, except that shards after the first skip the tests of
+// the untagged files, which the first shard runs. A partition with as many
+// shards as the files runs its own file shard; a single-shard partition
+// builds and runs every file shard in turn. Packages without file shards
+// build every test and split the tests by name.
 func (j *job) runPackage(group, pkg string, part Partition, dir string, race bool, selectNames *regexp.Regexp) error {
+	layout, err := readFileShards(dir, group)
+	if err == nil && layout.count > 0 && part.Count > 1 && layout.count != part.Count {
+		err = fmt.Errorf("%s: test files are split into %d shards, not for the %d-way partition", dir, layout.count, part.Count)
+	}
+	if err != nil {
+		j.fail("file shards "+pkg, err.Error())
+		return err
+	}
+	if layout.count == 0 || part.Count > 1 {
+		return j.runShard(group, pkg, part, dir, race, selectNames, layout)
+	}
+	for shard := range layout.count {
+		if err := j.runShard(group, pkg, Partition{Group: part.Group, Shard: shard, Count: layout.count}, dir, race, selectNames, layout); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// runShard builds and runs part's shard: its file shard when layout has
+// them, otherwise its share of the tests by name.
+func (j *job) runShard(group, pkg string, part Partition, dir string, race bool, selectNames *regexp.Regexp, layout fileShards) error {
 	started := time.Now()
 	suffix := ""
 	if race && !j.race {
@@ -328,8 +472,17 @@ func (j *job) runPackage(group, pkg string, part Partition, dir string, race boo
 	if j.windows {
 		ext += ".exe"
 	}
-	binary := filepath.Join(j.scratch, group+suffix+ext)
+	sharded := layout.count > 0
+	name := group + suffix
+	if sharded {
+		name += fmt.Sprintf("-shard%d", part.Shard+1)
+	}
+	binary := filepath.Join(j.scratch, name+ext)
 	args := []string{"go", "test", "-c", "-o", binary}
+	if sharded {
+		shardedTag, shardTagPrefix := shardTags(group)
+		args = append(args, fmt.Sprintf("-tags=%s,%s%d", shardedTag, shardTagPrefix, part.Shard+1))
+	}
 	if race {
 		args = append(args, raceFlags...)
 	}
@@ -337,7 +490,7 @@ func (j *job) runPackage(group, pkg string, part Partition, dir string, race boo
 		args = append(args, coverFlags...)
 	}
 	args = append(args, pkg)
-	r, err := j.run(args, 0, group+suffix+"-build", j.root)
+	r, err := j.run(args, 0, name+"-build", j.root, nil)
 	if err != nil {
 		return err
 	}
@@ -345,7 +498,7 @@ func (j *job) runPackage(group, pkg string, part Partition, dir string, race boo
 		j.fail("compile "+pkg, r.output)
 		return fmt.Errorf("compile %s failed", pkg)
 	}
-	r, err = j.run([]string{binary, "-test.list", "."}, 0, group+suffix+"-census", dir)
+	r, err = j.run([]string{binary, "-test.list", "."}, 0, name+"-census", dir, nil)
 	if err != nil {
 		return err
 	}
@@ -371,7 +524,15 @@ func (j *job) runPackage(group, pkg string, part Partition, dir string, race boo
 	if err != nil {
 		return err
 	}
-	batches, err := planBatches(names, part.Shard, part.Count, 8*j.workers, weights)
+	shard, count, files := part.Shard, part.Count, ""
+	if sharded {
+		if part.Shard > 0 {
+			names = slices.DeleteFunc(names, func(test string) bool { return layout.names[test] })
+		}
+		shard, count = 0, 1
+		files = fmt.Sprintf("; file shard, %d untagged test files in every shard", layout.untagged)
+	}
+	batches, err := planBatches(names, shard, count, 8*j.workers, weights)
 	if err != nil {
 		return err
 	}
@@ -395,7 +556,10 @@ func (j *job) runPackage(group, pkg string, part Partition, dir string, race boo
 		}
 		planned += ")"
 	}
-	j.printf("%s: %s runs %d tests%s in %d batches on %d workers (built in %.0fs)\n", label, pkg, total, planned, len(batches), j.workers, time.Since(started).Seconds())
+	j.printf("%s: %s runs %d tests%s in %d batches on %d workers (built in %.0fs%s)\n", label, pkg, total, planned, len(batches), j.workers, time.Since(started).Seconds(), files)
+	// Batch log names stay unique when one job runs several file shards.
+	first := j.batchTags
+	j.batchTags += len(batches)
 	retries := make([]*retryBatch, len(batches))
 	errs := make([]error, len(batches))
 	indices := make(chan int)
@@ -405,7 +569,7 @@ func (j *job) runPackage(group, pkg string, part Partition, dir string, race boo
 		go func(slot int) {
 			defer workers.Done()
 			for index := range indices {
-				retries[index], errs[index] = j.runBatch(label, binary, dir, batches[index], slot, fmt.Sprintf("%s%s-%d", group, suffix, index))
+				retries[index], errs[index] = j.runBatch(label, binary, dir, batches[index], slot, fmt.Sprintf("%s%s-%d", group, suffix, first+index))
 			}
 		}(slot)
 	}
@@ -419,13 +583,13 @@ func (j *job) runPackage(group, pkg string, part Partition, dir string, race boo
 			return err
 		}
 	}
-	if err := j.rerunBatches(label, binary, dir, retries); err != nil {
+	if err := j.rerunBatches(label, pkg, binary, dir, retries); err != nil {
 		return err
 	}
 	j.printf("%s: done in %.0fs\n", label, time.Since(started).Seconds())
 	return nil
 }
-func (j *job) goTest(packages []string, parallel int, tag string, slot int) (processResult, testEvents, error) {
+func (j *job) goTest(packages []string, parallel int, tag string, slot int, attempt *retryAttempt) (processResult, testEvents, error) {
 	left, err := j.remaining()
 	if err != nil {
 		return processResult{}, testEvents{}, err
@@ -436,7 +600,7 @@ func (j *job) goTest(packages []string, parallel int, tag string, slot int) (pro
 		args = append(args, coverFlags...)
 		args = append(args, "-coverprofile", j.profile(tag))
 	}
-	r, err := j.run(append(args, packages...), slot, tag, j.root)
+	r, err := j.run(append(args, packages...), slot, tag, j.root, attempt)
 	return r, parseEvents(r.output), err
 }
 func failedTests(events testEvents, pkg string) []string {
@@ -480,6 +644,26 @@ func eventEvidence(events testEvents, pkg, raw string) string {
 	}
 	return raw
 }
+
+// restBatched are rest packages whose tests run serially for longer than the
+// rest of the job takes on its workers: one test process spends most of the
+// budget alone. They run after the other rest packages, split into batches
+// across the workers like the large packages.
+var restBatched = []string{"/internal/semantic/tstypes"}
+
+// splitBatched separates the restBatched packages from the others, keeping
+// the order of each.
+func splitBatched(packages []string, module string) (rest, batched []string) {
+	for _, pkg := range packages {
+		if slices.ContainsFunc(restBatched, func(suffix string) bool { return pkg == module+suffix }) {
+			batched = append(batched, pkg)
+		} else {
+			rest = append(rest, pkg)
+		}
+	}
+	return rest, batched
+}
+
 func (j *job) runRest(packages []string) error {
 	if j.cliPackage == "" || !slices.Contains(packages, j.cliPackage) {
 		return j.runRestGroup(packages, 0, "rest")
@@ -503,7 +687,7 @@ func (j *job) runRest(packages []string) error {
 
 func (j *job) runRestGroup(packages []string, slot int, tag string) error {
 	started := time.Now()
-	r, events, err := j.goTest(packages, j.workers, tag, slot)
+	r, events, err := j.goTest(packages, j.workers, tag, slot, nil)
 	if err != nil {
 		return err
 	}
@@ -543,8 +727,10 @@ func (j *job) runRestGroup(packages []string, slot int, tag string) error {
 		if tag != "rest" {
 			retryTag = tag + "-" + retryTag
 		}
-		r, events, err := j.goTest([]string{retry.pkg}, 1, retryTag, slot)
+		attempt := retryAttempt{scope: "package", pkg: retry.pkg, target: retryTag}
+		r, events, err := j.goTest([]string{retry.pkg}, 1, retryTag, slot, &attempt)
 		if err != nil {
+			j.recordRetry(attempt, false)
 			return err
 		}
 		text := eventEvidence(events, retry.pkg, r.output)
@@ -552,7 +738,9 @@ func (j *job) runRestGroup(packages []string, slot int, tag string) error {
 		if unattributed != "" {
 			j.fail("rest unattributed hard failure", unattributed)
 		}
-		if r.code == 0 && events.packages[retry.pkg].status == "pass" && len(failedTests(events, retry.pkg)) == 0 && !hardFailure(events.packageOutput[retry.pkg]) && unattributed == "" {
+		ok := r.code == 0 && events.packages[retry.pkg].status == "pass" && len(failedTests(events, retry.pkg)) == 0 && !hardFailure(events.packageOutput[retry.pkg]) && unattributed == ""
+		j.recordRetry(attempt, ok)
+		if ok {
 			j.markFlaky(strings.TrimSpace("rest "+retry.pkg+" "+strings.Join(retry.failed, " ")), retry.first)
 		} else {
 			j.packageFailure(retry.pkg, events, text)
@@ -698,6 +886,7 @@ func RunPartition(ctx context.Context, opts RunOptions) (report Report, err erro
 		return report, err
 	}
 	j.cliPackage = module + cliPackageSuffix
+	j.partition = opts.Partition
 	defer func() {
 		report = Report{j.scratch, j.failures, j.flaky, j.durations}
 		err = errors.Join(err, j.report())
@@ -714,10 +903,20 @@ func RunPartition(ctx context.Context, opts RunOptions) (report Report, err erro
 	j.printf("partition %s: race=%t workers=%d scratch=%s\n", opts.Partition, opts.Race, opts.Workers, j.scratch)
 	for _, part := range parts {
 		if part.Group == "rest" {
-			rest := filter.restPackages(packages, large, selected, split)
+			rest, batched := splitBatched(filter.restPackages(packages, large, selected, split), module)
 			j.printSkipped(filter, packages, selected, func(pkg string) bool { return !split || !restCLIBenchOwns(module, pkg) })
 			if len(rest) > 0 {
 				if err := j.runRest(rest); err != nil {
+					return report, err
+				}
+			}
+			for _, pkg := range batched {
+				dir, err := planner.exec(ctx, planner.Env, "go", "list", "-f", "{{.Dir}}", pkg)
+				if err != nil {
+					return report, err
+				}
+				name := path.Base(pkg)
+				if err := j.runPackage(name, pkg, Partition{Group: name, Count: 1}, dir, opts.Race, nil); err != nil {
 					return report, err
 				}
 			}
@@ -740,7 +939,8 @@ func RunPartition(ctx context.Context, opts RunOptions) (report Report, err erro
 				if err != nil {
 					return report, err
 				}
-				if err := j.runPackage("indexer", large["indexer"], Partition{Group: "indexer", Count: 1}, dir, true, darwinRaceTests); err != nil {
+				// One race build of every indexer test file, not file shards.
+				if err := j.runShard("indexer", large["indexer"], Partition{Group: "indexer", Count: 1}, dir, true, darwinRaceTests, fileShards{}); err != nil {
 					return report, err
 				}
 			}

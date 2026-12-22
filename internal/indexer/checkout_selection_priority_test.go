@@ -1,3 +1,5 @@
+//go:build !gortex_indexer_sharded || gortex_indexer_shard2
+
 package indexer
 
 import (
@@ -45,19 +47,6 @@ func startCheckoutSelectionCycle(t *testing.T, gate *ViewBuildGate, entered chan
 		}
 	})
 	return c, cancel
-}
-
-func awaitCheckoutSelectionQueues(t *testing.T, gate *ViewBuildGate, interactive, background int) {
-	t.Helper()
-	deadline := time.Now().Add(3 * time.Second)
-	for time.Now().Before(deadline) {
-		stats := gate.Stats()
-		if stats.InteractiveQueued == interactive && stats.BackgroundQueued == background {
-			return
-		}
-		time.Sleep(time.Millisecond)
-	}
-	t.Fatalf("queue did not reach interactive=%d background=%d: %+v", interactive, background, gate.Stats())
 }
 
 func awaitCheckoutSelectionName(t *testing.T, entered <-chan string, want string) {

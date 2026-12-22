@@ -1,3 +1,5 @@
+//go:build !gortex_indexer_sharded || gortex_indexer_shard2
+
 package indexer
 
 import (
@@ -175,11 +177,6 @@ func TestPrewarmYieldsToEditsAndWarmsLikelyFilesFirst(t *testing.T) {
 			}
 		})
 	}
-}
-
-// openFixed opens the same base for every unit of pre-warm work.
-func openFixed(base LayerBase) func(context.Context) (LayerBase, func(), error) {
-	return func(context.Context) (LayerBase, func(), error) { return base, func() {}, nil }
 }
 
 // The pre-warm holds at most one view of the stack at a time, and none

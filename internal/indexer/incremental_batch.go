@@ -17,6 +17,7 @@ import (
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
 	"github.com/zzet/gortex/internal/parser"
 	"github.com/zzet/gortex/internal/resolver"
+	"github.com/zzet/gortex/internal/viewmetrics"
 )
 
 // A scoped warm reconcile can cover thousands of files after a branch switch,
@@ -71,7 +72,7 @@ func (stage *incrementalBatchStage) jsModuleExportDelta() jsModuleDelta {
 	if !stage.jsExportDeltaComputed {
 		stage.jsExportDeltaComputed = true
 		if stage.result != nil {
-			stage.jsExportDelta = jsModuleExportDelta(stage.graphPath, stage.priorNodes, stage.result.Nodes, stage.result.Edges)
+			stage.jsExportDelta = jsModuleExportDelta(stage.graphPath, stage.priorNodes, stage.result.Nodes, stage.result.Edges, stage.resolutionStale)
 		}
 	}
 	return stage.jsExportDelta
@@ -98,6 +99,43 @@ type fileReadReceipt struct {
 	// Only a committed stage can supply publisher proof. Inert validation
 	// receipts deliberately leave this false even for identical fresh bytes.
 	readRepairApplied bool
+}
+
+// repositorySourceEditReads is the exact-file read evidence of one executor
+// pass. The caller supplies only the paths of its admitted edits and may use
+// these observations only after that execution's output authority accepts.
+type repositorySourceEditReads struct {
+	owner   *Indexer
+	files   map[string]repositorySourceEditRead
+	tailErr error
+}
+
+type repositorySourceEditRead struct {
+	appliedBlob string
+	ambiguous   bool
+}
+
+func (r *repositorySourceEditReads) wants(owner *Indexer, path string) bool {
+	if r == nil || r.owner != owner {
+		return false
+	}
+	_, wanted := r.files[path]
+	return wanted
+}
+
+func (r *repositorySourceEditReads) recordApplied(owner *Indexer, path, blob string) {
+	if blob == "" || !r.wants(owner, path) {
+		return
+	}
+	current := r.files[path]
+	if current.ambiguous || current.appliedBlob == blob {
+		return
+	}
+	if current.appliedBlob != "" {
+		r.files[path] = repositorySourceEditRead{ambiguous: true}
+		return
+	}
+	r.files[path] = repositorySourceEditRead{appliedBlob: blob}
 }
 
 type incrementalFallback struct {
@@ -196,7 +234,12 @@ func (idx *Indexer) reindexIncrementalFilesBatched(
 		// A delete-then-add rename evicts the old path here and re-adds its
 		// rows under the new path later in this pass: mark that gap
 		// (structural_replace_gate.go).
-		endReplace := idx.structuralReplace.begin()
+		replaced := make([]string, 0, len(deletedFiles)+len(staleFiles))
+		for _, path := range append(append([]string(nil), deletedFiles...), staleFiles...) {
+			replaced = append(replaced, idx.prefixPath(idx.relKey(path)))
+		}
+		replaced = append(replaced, outgoingEndpointFilesOf(idx.graph, viewmetrics.ReplaceWindowSiteRenameBatch, replaced)...)
+		endReplace := idx.structuralReplace.begin(replaced...)
 		defer endReplace()
 	}
 	deleteTiming := idx.startReconcilePhase(idx.logger, idx.repoPrefix, "graph_delete",
@@ -422,8 +465,10 @@ func (idx *Indexer) reindexIncrementalChunk(
 		// prevents repositories from each holding a partial batch while all
 		// wait for capacity owned by the others.
 		var repair *ReadRepairObservation
+		var edits *repositorySourceEditReads
 		if markerBatch != nil {
 			repair = markerBatch.readRepair
+			edits = markerBatch.sourceEditReads
 		}
 		var probe fileDeltaProbe
 		probeOK := false
@@ -432,7 +477,7 @@ func (idx *Indexer) reindexIncrementalChunk(
 		}
 		admissionBusy := false
 		if !probeOK {
-			probe, probeOK, admissionBusy = idx.prepareFileDeltaWithAdmissionObserved(filePath, len(stages) > 0, repair, markerBatch.relationsReadFrontier())
+			probe, probeOK, admissionBusy = idx.prepareFileDeltaWithPointAdmissionObserved(filePath, len(stages) > 0, repair, nil, edits, markerBatch.relationsReadFrontier())
 		}
 		if admissionBusy {
 			break
@@ -615,11 +660,16 @@ func (idx *Indexer) reindexIncrementalChunk(
 	for _, filePath := range freshPaths {
 		freshSet[filePath] = struct{}{}
 	}
-	if markerBatch != nil && markerBatch.readRepair != nil {
+	if markerBatch != nil && (markerBatch.readRepair != nil || markerBatch.sourceEditReads != nil) {
 		for _, receipt := range receipts {
-			if _, fresh := freshSet[receipt.absPath]; fresh && receipt.readRepairBlobSHA != "" {
-				markerBatch.readRepair.acceptFreshBlob(idx.relKey(receipt.absPath), receipt.readRepairBlobSHA, receipt.readRepairApplied)
+			if _, fresh := freshSet[receipt.absPath]; !fresh || receipt.readRepairBlobSHA == "" || !receipt.readRepairApplied {
+				continue
 			}
+			path := idx.relKey(receipt.absPath)
+			if markerBatch.readRepair != nil {
+				markerBatch.readRepair.acceptFreshBlob(path, receipt.readRepairBlobSHA, true)
+			}
+			markerBatch.sourceEditReads.recordApplied(idx, path, receipt.readRepairBlobSHA)
 		}
 	}
 
@@ -1029,6 +1079,8 @@ func (idx *Indexer) commitIncrementalStages(
 	idx.replaceIncrementalContentBatch(stages)
 	idx.applyLap("content")
 
+	endFiles := idx.structuralReplace.beginFiles(stageGraphPaths(stages))
+	defer endFiles()
 	if len(structural) > 0 {
 		idx.commitStructuralIncrementalBatch(structural, view, markerBatch)
 		if idx.batchRefusal() != nil {
@@ -1040,6 +1092,7 @@ func (idx *Indexer) commitIncrementalStages(
 	}
 	idx.applyLap("metadata")
 	idx.persistIncrementalSidecars(stages)
+	endFiles()
 	idx.applyLap("sidecars")
 	apply.end()
 	search := markerBatch.publicationStamps().beginPatchLap(patchSearch)
@@ -1069,6 +1122,22 @@ func (idx *Indexer) commitIncrementalStages(
 	apply.end()
 	timing.complete(nil, zap.Int("structural_files", len(structural)), zap.Int("metadata_files", len(metadata)))
 	return plan
+}
+
+func stageGraphPaths(stages []*incrementalBatchStage) []string {
+	paths := make([]string, 0, len(stages))
+	for _, stage := range stages {
+		if stage == nil {
+			continue
+		}
+		if stage.graphPath != "" {
+			paths = append(paths, stage.graphPath)
+		}
+		if stage.legacyPath != "" {
+			paths = append(paths, stage.legacyPath)
+		}
+	}
+	return paths
 }
 
 func structuralPriorIDs(stages []*incrementalBatchStage) map[string]struct{} {
@@ -1351,7 +1420,9 @@ func (idx *Indexer) commitStructuralIncrementalBatch(
 	// them (parked_references.go), through the eviction to the AddBatch that
 	// re-adds these files, a reader can see them half replaced. The gate
 	// marks that window (structural_replace_gate.go).
-	endReplace := idx.structuralReplace.begin()
+	replaced := append(append([]string(nil), paths...), legacyPaths...)
+	replaced = append(replaced, outgoingEndpointFiles(view.outByNode, view.nodesByID)...)
+	endReplace := idx.structuralReplace.begin(replaced...)
 	defer endReplace()
 	carried, npmConsumers, renamedCallers, err := restubIncomingRefsFromViewWithFence(idx.graph, stages, view, markerBatch, fenceBeforeWrite)
 	if err != nil {
@@ -2066,6 +2137,13 @@ func restubIncomingRefsFromViewWithFence(
 ) ([]*graph.Edge, []string, []string, error) {
 	evicted := structuralPriorIDs(stages)
 	reparsed := reparsedPaths(stages)
+	// An incoming dataflow source can be a placeholder with no node to
+	// evict. Its recording file still owns it and will re-extract it.
+	callerSurvives := func(edge *graph.Edge) bool {
+		_, sourceEvicted := evicted[edge.From]
+		_, siteReparsed := reparsed[edge.FilePath]
+		return !sourceEvicted && !siteReparsed
+	}
 	if fenceBeforeWrite != nil && hasTrackedNpmIncoming(evicted, view.inByNode) {
 		if err := fenceBeforeWrite(); err != nil {
 			return nil, nil, nil, err
@@ -2098,6 +2176,7 @@ func restubIncomingRefsFromViewWithFence(
 			// Deletion stages carry no result; nothing is carried then.
 			fresh = newJSFreshImportIndex(extractionNodes(stage.result), nil)
 		}
+		var replay unchangedLocalArgumentReplay
 		for _, node := range stage.priorNodes {
 			if jsModule && node != nil && (!fileSurvives || node.Kind != graph.KindFile) {
 				carried, reindexes, stage.bindingCallers = partitionJSImports(view.inByNode[node.ID], evicted, fresh, node, fileSurvives, carriedSeen, carried, reindexes, stage.bindingCallers)
@@ -2138,20 +2217,25 @@ func restubIncomingRefsFromViewWithFence(
 						if edge == nil || !callerOwnedDataflowIn(edge.Kind) || graph.IsUnresolvedTarget(edge.To) {
 							continue
 						}
-						if _, sourceEvicted := evicted[edge.From]; sourceEvicted {
+						if _, duplicate := carriedSeen[edge]; duplicate {
 							continue
 						}
-						if _, duplicate := carriedSeen[edge]; !duplicate {
-							carriedSeen[edge] = struct{}{}
-							carried = append(carried, edge)
+						carriedEdge := edge
+						if !callerSurvives(edge) {
+							carriedEdge = replay.bind(stage, node, edge)
+							if carriedEdge == nil {
+								continue
+							}
 						}
+						carriedSeen[edge] = struct{}{}
+						carried = append(carried, carriedEdge)
 					}
 				} else {
 					// The owner's contract changed: its callers' arguments
 					// go back to the owner (argOfIntoSurvivingOwner) for the
 					// affected-by pass to re-materialize.
 					for _, edge := range view.inByNode[node.ID] {
-						if _, sourceEvicted := evicted[edge.From]; edge == nil || sourceEvicted {
+						if edge == nil || !callerSurvives(edge) {
 							continue
 						}
 						if moved := argOfIntoSurvivingOwner(frontier, node, edge); moved != nil {
@@ -2270,7 +2354,7 @@ func restubIncomingRefsFromViewWithFence(
 					// contract survive, the row the eviction would delete is
 					// the row a whole index of the edited tree holds, and no
 					// pass of this save re-derives it: re-state it.
-					if _, sourceEvicted := evicted[edge.From]; !sourceEvicted && !restub && !graph.IsUnresolvedTarget(edge.To) {
+					if !restub && !graph.IsUnresolvedTarget(edge.To) && callerSurvives(edge) {
 						if _, duplicate := carriedSeen[edge]; !duplicate {
 							carriedSeen[edge] = struct{}{}
 							carried = append(carried, edge)
@@ -2350,12 +2434,16 @@ type refSiteStub struct {
 	isCall bool
 }
 
-// reparsedPaths is the set of graph paths the batch re-parses.
+// reparsedPaths lists the graph paths replaced by the batch, including any
+// legacy paths it is migrating to canonical spellings.
 func reparsedPaths(stages []*incrementalBatchStage) map[string]struct{} {
 	out := make(map[string]struct{}, len(stages))
 	for _, stage := range stages {
 		if stage != nil {
 			out[stage.graphPath] = struct{}{}
+			if stage.legacyPath != "" {
+				out[stage.legacyPath] = struct{}{}
+			}
 		}
 	}
 	return out
@@ -3326,7 +3414,9 @@ func (idx *Indexer) evictFileIncrementalRaw(relPath string) forcedFileEviction {
 			err = idx.fenceResolutionWrites(inputs, true)
 		}
 		if err != nil {
-			idx.activeResolution.Store(nil)
+			// This return skips finishResolutionPass: a warmup this eviction
+			// overtook stays held until the next mutation that succeeds.
+			idx.unpinResolution()
 			result.mutationErr = err
 			return forcedFileEviction{result: result, batch: batch}
 		}
@@ -3348,7 +3438,7 @@ func (idx *Indexer) evictFileIncrementalRaw(relPath string) forcedFileEviction {
 	var invalidation DerivedInvalidationPlan
 	nodesRemoved, edgesRemoved, parked, _, err := idx.evictDeletedFilesBatchedWithCallers([]string{relPath}, &invalidation, batch)
 	if err != nil {
-		idx.activeResolution.Store(nil)
+		idx.unpinResolution() // an overtaken warmup stays held, as above
 		result.mutationErr = err
 		return forcedFileEviction{result: result, batch: batch}
 	}
@@ -3415,6 +3505,12 @@ func (idx *Indexer) evictDeletedFilesBatchedWithCallers(
 	if len(deleted) == 0 {
 		return 0, 0, nil, nil, nil
 	}
+	deletedGraphPaths := make([]string, len(deleted))
+	for i, relPath := range deleted {
+		deletedGraphPaths[i] = idx.prefixPath(relPath)
+	}
+	endFiles := idx.structuralReplace.beginFiles(deletedGraphPaths)
+	defer endFiles()
 	defer idx.flushFileIndexFailures()
 	idx.goModuleSourceMu.Lock()
 	// A recovery that read one of these files before the eviction must not

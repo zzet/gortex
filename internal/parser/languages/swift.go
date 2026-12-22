@@ -14,7 +14,7 @@ import (
 // pattern the Swift extractor needs. One tree walk per file replaces
 // the 9 `parser.RunQuery` calls (plus the duplicated triple-query pass
 // the legacy collectTypeBodyRanges performed). Capture names are
-// disjoint across patterns so the dispatch in Extract can branch on
+// distinct across handlers so the dispatch in Extract can branch on
 // which name is set. Method-vs-function classification is performed
 // inline by tracking class/struct/enum line ranges as their match
 // arrives — types come before their members in document order, so the
@@ -59,6 +59,17 @@ const qSwiftAll = `
   (call_expression
     (navigation_expression
       (navigation_suffix (simple_identifier) @callm.name)) @callm.nav) @callm.expr
+
+  ; A dotted generic call with value arguments, e.g. obj.f<T>(x: 1),
+  ; can parse as two comparisons. Reuse the member call's captures.
+  (comparison_expression
+    lhs: (navigation_expression
+      (navigation_suffix (simple_identifier) @callm.name)) @callm.nav
+    op: "<"
+    rhs: (comparison_expression
+      lhs: (simple_identifier)
+      op: ">" @callm.gt
+      rhs: (tuple_expression) @callm.args)) @callm.expr
 
   ; A call spelling explicit type arguments is not a call_expression at
   ; all: lowerGeneric<Int>(), obj.doThing<Int>() and MyType<Int>(x:) all
@@ -193,6 +204,10 @@ func (e *SwiftExtractor) Extract(filePath string, src []byte) (*parser.Extractio
 			})
 
 		case m.Captures["callm.expr"] != nil:
+			// Swift allows spaces after '>' but a newline separates the tuple from the call.
+			if gt := m.Captures["callm.gt"]; gt != nil && gt.EndLine != m.Captures["callm.args"].StartLine {
+				break
+			}
 			expr := m.Captures["callm.expr"]
 			recv := ""
 			if nav := m.Captures["callm.nav"]; nav != nil && nav.Node != nil && nav.Node.NamedChildCount() > 0 {

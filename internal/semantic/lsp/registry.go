@@ -333,21 +333,23 @@ const rustBuildInitOptions = `{
 
 // trustsBuild reports whether the user trusts spec's server to run the
 // indexed project's build in the workspace rooted at root: its own trust
-// variable or TrustAllBuildsEnv is set in the daemon's environment, or the
+// variable or TrustAllBuildsEnv is set in the daemon's environment (an
+// embedded `gortex mcp` ignores them, see IgnoreTrustEnvironment), or the
 // user config (lsp.build_trust in ~/.gortex/config.yaml) trusts it globally
 // or for a project containing root. A repository's own config cannot set any
-// of these.
+// of these, and a user config that lies inside a repository is not read.
 func trustsBuild(spec *ServerSpec, root string) bool {
 	if spec == nil || spec.TrustBuildEnv == "" {
 		return false
 	}
-	if envTruthy(spec.TrustBuildEnv) || envTruthy(TrustAllBuildsEnv) {
+	if trustEnv(spec.TrustBuildEnv) || trustEnv(TrustAllBuildsEnv) {
 		return true
 	}
 	if root != "" {
 		root = resolvedDir(root)
 	}
-	return loadUserBuildTrust().Trusts(root, append([]string{spec.Name}, spec.Languages...)...)
+	trust, _ := loadUserBuildTrust(root)
+	return trust.Trusts(root, append([]string{spec.Name}, spec.Languages...)...)
 }
 
 // heavyCheckoutWorkspaceWeight is what a language server whose resident set is

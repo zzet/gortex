@@ -1,8 +1,10 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"os/signal"
@@ -21,6 +23,7 @@ import (
 	"github.com/zzet/gortex/internal/pathkey"
 	"github.com/zzet/gortex/internal/platform"
 	"github.com/zzet/gortex/internal/savings"
+	"github.com/zzet/gortex/internal/semantic/lsp"
 	"github.com/zzet/gortex/internal/server"
 	"github.com/zzet/gortex/internal/server/hub"
 	"github.com/zzet/gortex/internal/serverstack"
@@ -28,6 +31,7 @@ import (
 
 var (
 	mcpIndex           string
+	mcpPrivateNotebook bool
 	mcpTransport       string
 	mcpPort            int
 	mcpBind            string
@@ -61,6 +65,7 @@ var mcpCmd = &cobra.Command{
 
 func init() {
 	mcpCmd.Flags().StringVar(&mcpIndex, "index", "", "repository path to index on startup")
+	mcpCmd.Flags().BoolVar(&mcpPrivateNotebook, "private-notebook", false, "use the user notebook cache instead of the repository notebook for embedded --index")
 	mcpCmd.Flags().StringVar(&mcpTransport, "transport", "stdio", "transport: stdio")
 	mcpCmd.Flags().IntVar(&mcpPort, "port", 8765, "port for HTTP server API when --server is set")
 	mcpCmd.Flags().BoolVar(&mcpWatch, "watch", false, "keep graph in sync with filesystem changes")
@@ -68,7 +73,7 @@ func init() {
 	mcpCmd.Flags().BoolVar(&mcpServerAPI, "server", false, "start HTTP server API alongside MCP stdio")
 	mcpCmd.Flags().StringVar(&mcpBind, "bind", "127.0.0.1", "bind address for --server; requires --auth-token when not localhost")
 	mcpCmd.Flags().StringVar(&mcpAuthToken, "auth-token", "", "bearer token for --server's /v1/* requests; prefer $GORTEX_SERVER_TOKEN, since a flag value is visible to other local users in the process list")
-	mcpCmd.Flags().StringSliceVar(&mcpAllowedHosts, "http-allowed-host", nil, "extra Host name the token-less --server listener answers to (localhost, 127.0.0.1, [::1] and host.docker.internal always work); repeatable")
+	mcpCmd.Flags().StringSliceVar(&mcpAllowedHosts, "http-allowed-host", nil, "extra Host name the token-less --server listener answers to (localhost, 127.0.0.1 and [::1] always work); repeatable")
 	mcpCmd.Flags().StringVar(&mcpCORSOrigin, "cors-origin", "", "trusted web origin allowed to call the server API (default: refuse browser origins; '*' does not grant browser access)")
 	mcpCmd.Flags().StringSliceVar(&mcpTrack, "track", nil, "additional repository paths to track")
 	mcpCmd.Flags().StringVar(&mcpProject, "project", "", "active project name")
@@ -84,7 +89,7 @@ func init() {
 	// Hidden rather than removed: an editor config that still passes the flag
 	// must keep starting, but nothing should learn it from --help.
 	_ = mcpCmd.Flags().MarkHidden("no-cache")
-	mcpCmd.Flags().BoolVar(&mcpForceProxy, "proxy", false, "require a running daemon and proxy through it (error if unavailable)")
+	mcpCmd.Flags().BoolVar(&mcpForceProxy, "proxy", false, "never use the embedded server, even when mcp.allow_embedded permits it; serve through the daemon, answering the host until one connects")
 	mcpCmd.Flags().StringVar(&mcpTools, "tools", "", "restrict the published MCP tool surface to a preset: core (default)|full|readonly|edit|nav (optionally with ,+tool / ,-tool deltas). GORTEX_TOOLS overrides this")
 	mcpCmd.Flags().StringVar(&mcpToolsMode, "tools-mode", "", "how a --tools preset hides tools: hide (remove from tools/list + block calls) or defer (keep reachable via tools_search). Default hide")
 	rootCmd.AddCommand(mcpCmd)
@@ -226,8 +231,11 @@ func newEmbeddedStorePath() (string, func(), error) {
 
 // loadEmbeddedMCPGlobalConfig enforces the machine-level permission for the
 // one-shot MCP server. Repository config is deliberately not consulted: a
-// checked-in .gortex.yaml must not be able to authorize extra processes.
-func loadEmbeddedMCPGlobalConfig(path string) (*config.GlobalConfig, error) {
+// checked-in .gortex.yaml must not be able to authorize extra processes. Nor
+// is a user config that lies inside a repository (embeddedConfigInRepository)
+// — one of roots, a repository the config tracks, or the working directory —
+// since that file is repository content too.
+func loadEmbeddedMCPGlobalConfig(path string, roots ...string) (*config.GlobalConfig, error) {
 	global, err := config.LoadGlobal(path)
 	if err != nil {
 		return nil, fmt.Errorf("load global config %q for embedded MCP policy: %w", path, err)
@@ -238,7 +246,94 @@ func loadEmbeddedMCPGlobalConfig(path string) (*config.GlobalConfig, error) {
 			daemonStartCommand(), path,
 		)
 	}
+	if err := embeddedConfigInRepository(path, append(global.ConfiguredRepoRoots(), roots...)...); err != nil {
+		return nil, err
+	}
 	return global, nil
+}
+
+// embeddedConfigInRepository refuses embedded mode when the user config at
+// path lies inside one of roots or the working directory.
+func embeddedConfigInRepository(path string, roots ...string) error {
+	if inside := config.UserConfigInsideRoot(path, roots...); inside != "" {
+		return fmt.Errorf(
+			"gortex daemon is unavailable and embedded MCP mode stays disabled: the config %q lies inside %q, and a config inside a repository is not used to enable it; run `%s`",
+			path, inside, daemonStartCommand(),
+		)
+	}
+	return nil
+}
+
+// embeddedMCPStart is what the embedded server's startup preamble settles.
+type embeddedMCPStart struct {
+	// plan is what to serve; plan.Index is already mapped from a bare
+	// repository root to its worktree.
+	plan      embeddedIndexPlan
+	launchCWD string
+}
+
+// prepareEmbeddedMCP is the embedded server's startup preamble: it checks the
+// user config permits embedded mode, settles the index root (an explicit
+// flagIndex, or one inferred from the launch directory), refuses a user
+// config that lies inside that root (or the worktree a bare root maps to),
+// and makes the process ignore the build trust variables.
+//
+// We only reach here when no daemon is available (or autostart is off). A
+// bare `gortex mcp` with no --index used to serve an EMPTY embedded graph —
+// every tool returned nothing, which reads to the user as "gortex is broken."
+// So the fallback infers an index root from the launch cwd.
+// resolveEmbeddedIndex bounds that inference: an explicit --index wins, an
+// unsafe root or a directory that merely CONTAINS tracked repos is refused
+// rather than crawled, and an inferred root never gets the repo-local
+// notebook — a guess must not leave a .gortex/ directory in whatever tree the
+// MCP client happened to launch from.
+func prepareEmbeddedMCP(ctx context.Context, configPath, flagIndex string, logger *zap.Logger, stderr io.Writer) (embeddedMCPStart, error) {
+	global, err := loadEmbeddedMCPGlobalConfig(configPath, flagIndex)
+	if err != nil {
+		return embeddedMCPStart{}, err
+	}
+	launchCWD, cwdErr := resolveLaunchCWD()
+	if cwdErr != nil {
+		launchCWD = ""
+	}
+	plan := resolveEmbeddedIndex(flagIndex, launchCWD, mcpPrivateNotebook, global)
+	// The chosen root is checked as a served root, and so is the worktree a
+	// bare root maps to. The launch directory counts only when it is that
+	// root (an inferred index): a refused one serves nothing, and a host that
+	// launches from "/" or home would otherwise contain every user config.
+	named := plan.Index
+	if err := embeddedConfigInRepository(configPath, named); err != nil {
+		return embeddedMCPStart{}, err
+	}
+	// A bare repository root holds no source: index the worktree on its HEAD
+	// branch, as init and track do, instead of an empty graph (#1746).
+	if plan.Index != "" {
+		if abs, absErr := filepath.Abs(plan.Index); absErr == nil {
+			if mapped, mapErr := mapBareRoot(ctx, abs, stderr, "gortex mcp"); mapErr != nil {
+				fmt.Fprintf(stderr, "[gortex] %v\n", mapErr)
+			} else {
+				plan.Index = mapped
+			}
+		}
+	}
+	if plan.Index != named {
+		if err := embeddedConfigInRepository(configPath, plan.Index); err != nil {
+			return embeddedMCPStart{}, err
+		}
+	}
+	ignoreEmbeddedTrustEnvironment(logger)
+	return embeddedMCPStart{plan: plan, launchCWD: launchCWD}, nil
+}
+
+// ignoreEmbeddedTrustEnvironment makes the embedded server read build trust
+// only from the user config. Its environment is whatever the MCP client that
+// launched it supplied; the build trust variables are read from the daemon's
+// environment only.
+func ignoreEmbeddedTrustEnvironment(logger *zap.Logger) {
+	if ignored := lsp.IgnoreTrustEnvironment(true); len(ignored) > 0 {
+		logger.Warn("mcp: build trust variables are read only from the daemon's environment; the embedded server ignores them",
+			zap.Strings("variables", ignored))
+	}
 }
 
 func runMCP(cmd *cobra.Command, args []string) error {
@@ -252,14 +347,69 @@ func runMCP(cmd *cobra.Command, args []string) error {
 	if availabilityErr != nil && !daemon.ShouldFallBackToEmbedded(availabilityErr) && !errors.Is(availabilityErr, daemon.ErrProtocolVersionMismatch) {
 		return fmt.Errorf("check gortex daemon availability: %w", availabilityErr)
 	}
+	ctx := commandContext(cmd)
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	autostart := daemon.ParseAutostart()
 
-	// Daemon-first: ensure a daemon is up (auto-starting it under a
-	// single-flight lock when GORTEX_AUTOSTART allows), then relay stdio
-	// over its socket. The old stdin-TTY heuristic is gone — behavior is
-	// identical from a terminal or a pipe given the same daemon state. The
-	// legacy --no-daemon flag is an inert no-op (warned above); embedded mode
-	// is available only through the machine-global opt-in checked below.
-	decision, observedMismatch, startupErr := ensureDaemonReadyWithError(daemon.ParseAutostart())
+	// Daemon-first. With the machine-global embedded opt-in (and no --proxy)
+	// the daemon is settled before stdio is read, because an unavailable
+	// daemon selects the in-process server. Every other launch relays at
+	// once: the host's initialize must not wait for a daemon start, a
+	// stale-daemon handoff or a schema migration, so the daemon check runs in
+	// the background and the relay answers the host itself until a daemon
+	// connects. The legacy --no-daemon flag is an inert no-op (warned above).
+	if !mcpForceProxy && embeddedMCPPermitted(config.DefaultGlobalConfigPath(), mcpIndex) {
+		return runMCPWithEmbeddedFallback(cmd, availabilityErr, autostart)
+	}
+	return runColdProxy(ctx, proxyToolSurface(), mcpStartupEnsure(autostart))
+}
+
+// embeddedMCPPermitted reports whether the machine-global config enables the
+// embedded fallback for a server over index.
+func embeddedMCPPermitted(configPath, index string) bool {
+	_, err := loadEmbeddedMCPGlobalConfig(configPath, index)
+	return err == nil
+}
+
+// mcpStartupEnsure returns the background daemon check of a relay that starts
+// without a daemon: the same ensure an embedded-permitted launch runs before
+// it reads stdin, including the stale-daemon handoff. It does not decide
+// whether the daemon is incompatible. The identities ensure reports include
+// the old daemon of a handoff that succeeded, and a probe taken before ensure
+// can describe a daemon that is gone, so the connect attempt that follows is
+// what finds a daemon this binary cannot use.
+func mcpStartupEnsure(autostart bool) func() proxyEnsureOutcome {
+	return func() proxyEnsureOutcome {
+		_, _, cause, _ := ensureDaemonReadyWithCause(autostart)
+		var outcome proxyEnsureOutcome
+		switch cause {
+		case ensureCauseAutostartOff, ensureCauseStopIntent:
+			outcome.startNeeded = true
+			outcome.startCommand = daemonStartCommand()
+		case ensureCauseLockTimeout, ensureCauseSpawnCooldown, ensureCauseSpawnFailed, ensureCauseHandoffFailed:
+			outcome.failure = cause
+		}
+		return outcome
+	}
+}
+
+// mcpAutostartRetry is the daemon check a relay re-runs while no daemon
+// connects: the startup check under the current autostart setting, so a
+// daemon that crashed or failed its first start is started again, except
+// where ensureDaemonReadyWithError refuses (a stop intent, a service unit,
+// the spawn cooldown).
+var mcpAutostartRetry = func() proxyEnsureOutcome {
+	return mcpStartupEnsure(daemon.ParseAutostart())()
+}
+
+// runMCPWithEmbeddedFallback is the launch of a machine that opted into the
+// embedded server: ensure a daemon is up (auto-starting it under a
+// single-flight lock when GORTEX_AUTOSTART allows), relay over its socket,
+// and fall back to the in-process server only when no daemon is reachable.
+func runMCPWithEmbeddedFallback(cmd *cobra.Command, availabilityErr error, autostart bool) error {
+	decision, observedMismatch, startupErr := ensureDaemonReadyWithError(autostart)
 	if startupErr != nil {
 		return startupErr
 	}
@@ -298,10 +448,9 @@ func runMCP(cmd *cobra.Command, args []string) error {
 		}
 	}
 
-	if ctx := cmd.Context(); ctx != nil {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
+	ctx := commandContext(cmd)
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 	// A mismatch observed earlier in this invocation is not erased if the
 	// daemon vanishes between ensure and the proxy dial. Handoff/proxy failure
@@ -312,44 +461,30 @@ func runMCP(cmd *cobra.Command, args []string) error {
 	if observedMismatch.mismatch() {
 		return daemonMismatchError(observedMismatch)
 	}
-	if mcpForceProxy {
-		return fmt.Errorf("gortex daemon is unavailable and --proxy requires it; start the daemon with `%s`", daemonStartCommand())
-	}
-
-	global, err := loadEmbeddedMCPGlobalConfig(config.DefaultGlobalConfigPath())
-	if err != nil {
-		return err
-	}
 
 	logger := newLogger()
 	defer func() { _ = logger.Sync() }()
+	start, err := prepareEmbeddedMCP(ctx, config.DefaultGlobalConfigPath(), mcpIndex, logger, os.Stderr)
+	if err != nil {
+		// The opt-in does not cover this launch (its config lies inside the
+		// tree it would serve). Relay without a daemon instead of exiting, so
+		// the host keeps a server that picks up a daemon once one starts.
+		fmt.Fprintf(os.Stderr, "[gortex] %v\n", err)
+		return runColdProxy(ctx, proxyToolSurface(), mcpStartupEnsure(autostart))
+	}
+	return runEmbeddedMCP(cmd, logger, start)
+}
 
-	// We only reach here when no daemon is available (or autostart is off).
-	// A bare `gortex mcp` with no --index used to serve an EMPTY embedded
-	// graph — every tool returned nothing, which reads to the user as "gortex
-	// is broken." So the fallback infers an index root from the launch cwd.
-	// resolveEmbeddedIndex bounds that inference: an explicit --index wins,
-	// an unsafe root or a directory that merely CONTAINS tracked repos is
-	// refused rather than crawled, and an inferred root never gets the
-	// repo-local notebook — a guess must not leave a .gortex/ directory in
-	// whatever tree the MCP client happened to launch from.
-	launchCWD, cwdErr := resolveLaunchCWD()
-	if cwdErr != nil {
-		launchCWD = ""
-	}
-	plan := resolveEmbeddedIndex(mcpIndex, launchCWD, global)
+// runEmbeddedMCP serves the in-process MCP server. A package var so startup
+// tests can see the embedded fallback chosen without building a server stack.
+var runEmbeddedMCP = serveEmbeddedMCP
+
+// serveEmbeddedMCP is the embedded server: it indexes the planned tree into a
+// private temporary store and serves MCP over this process's stdio until
+// stdin closes or a shutdown signal arrives.
+func serveEmbeddedMCP(cmd *cobra.Command, logger *zap.Logger, start embeddedMCPStart) error {
+	plan, launchCWD := start.plan, start.launchCWD
 	mcpIndex = plan.Index
-	// A bare repository root holds no source: index the worktree on its HEAD
-	// branch, as init and track do, instead of an empty graph (#1746).
-	if mcpIndex != "" {
-		if abs, absErr := filepath.Abs(mcpIndex); absErr == nil {
-			if mapped, mapErr := mapBareRoot(commandContext(cmd), abs, os.Stderr, "gortex mcp"); mapErr != nil {
-				fmt.Fprintf(os.Stderr, "[gortex] %v\n", mapErr)
-			} else {
-				mcpIndex = mapped
-			}
-		}
-	}
 	switch {
 	case plan.Refusal != "":
 		fmt.Fprintf(os.Stderr, "[gortex] no daemon available; embedded server serving an empty graph: %s\n", plan.Refusal)
@@ -371,10 +506,7 @@ func runMCP(cmd *cobra.Command, args []string) error {
 	// stack reads (flag overrides config; GORTEX_TOOLS still overrides).
 	applyToolPresetFlags(cfg, mcpTools, mcpToolsMode)
 
-	// Side-store layout for the embedded path: every store partitions
-	// per-repo under the indexed repo path, and the notebook is repo-local
-	// (committed to git). When --cache-dir is unset, notes / memories still
-	// persist via the shared cache dir's sidecar.
+	// The notebook root comes from the index plan, independently of --cache-dir.
 	sideStoreCacheDir := mcpCacheDir
 	if sideStoreCacheDir == "" {
 		sideStoreCacheDir = platform.CacheDir()
@@ -501,6 +633,8 @@ func runMCP(cmd *cobra.Command, args []string) error {
 
 		serverHandler := server.NewHandler(srv.MCPServer(), g, version, logger)
 		serverHandler.SetToolPromoter(srv.EnsureToolPromotedForSession)
+		// Direct store reads wait out a bare-root owner transfer like tool calls do.
+		serverHandler.SetDirectReadAdmission(srv.AdmitDirectRead)
 		if cm != nil {
 			serverHandler.SetConfigManager(cm)
 		}

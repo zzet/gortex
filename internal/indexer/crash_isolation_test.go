@@ -1,3 +1,5 @@
+//go:build !gortex_indexer_sharded || gortex_indexer_shard1
+
 package indexer
 
 import (
@@ -21,23 +23,6 @@ func (panicExtractor) Language() string     { return "boom" }
 func (panicExtractor) Extensions() []string { return []string{".boom"} }
 func (panicExtractor) Extract(string, []byte) (*parser.ExtractionResult, error) {
 	panic("runtime error: slice bounds out of range [95:50]")
-}
-
-// crashWorkerEnv makes the indexer test binary re-execute itself as a
-// crashpool worker subprocess instead of running the test suite.
-const crashWorkerEnv = "GORTEX_INDEXER_TEST_PARSEWORKER"
-
-// TestMain lets crash-isolation tests use the test binary itself as the
-// parser worker subprocess — no built gortex binary required.
-func TestMain(m *testing.M) {
-	if code, handled := runGoListHoldHelper(); handled {
-		os.Exit(code)
-	}
-	if os.Getenv(crashWorkerEnv) == "1" {
-		_ = crashpool.RunWorker(os.Stdin, os.Stdout)
-		os.Exit(0)
-	}
-	os.Exit(m.Run())
 }
 
 func TestExtractFile_InProcess(t *testing.T) {

@@ -1,3 +1,5 @@
+//go:build !gortex_mcp_sharded || gortex_mcp_shard1
+
 package mcp
 
 import (
@@ -27,16 +29,6 @@ import (
 // under test owns, and "other", which it does not — so every assertion below
 // is about that boundary: what the label promised, and what the request read.
 
-const (
-	// baseSelectorOwnNode lives in the graph the selector names.
-	baseSelectorOwnNode = "repo/edit.go::Old"
-	// baseSelectorForeignNode lives only in the sibling repository, which no
-	// answer about this graph may contain.
-	baseSelectorForeignNode = "other/other.go::Other"
-	baseSelectorForeignFile = "other/other.go"
-	baseSelectorForeignRepo = "other"
-)
-
 // countForeignNodes / countForeignEdges report how much of the sibling
 // repository a lane leaked. Counting instead of failing fast keeps every lane
 // below independently observable, so a revert shows which ones it reopened.
@@ -58,12 +50,6 @@ func countForeignEdges(edges []*graph.Edge) int {
 		}
 	}
 	return foreign
-}
-
-func baseSelectorArgs(graphID string, extra map[string]any) map[string]any {
-	args := map[string]any{"view": map[string]any{"kind": "base", "graph_id": graphID}}
-	maps.Copy(args, extra)
-	return args
 }
 
 // TestBaseSelectorNarrowsTheReaderToItsGraph is the production trace: one call
@@ -816,13 +802,18 @@ func TestRequestViewKindReadsTheProducersLabel(t *testing.T) {
 			&requestView{kind: viewmetrics.ViewWorktree, reader: narrowed, viewRoot: "/tmp/wt"},
 			viewmetrics.ViewWorktree,
 		},
+		{
+			"linked worktree read over a withdrawn working tree",
+			&requestView{kind: requestViewKindWorktreePending, reader: narrowed, viewRoot: "/tmp/wt"},
+			viewmetrics.ViewWorktreePending,
+		},
 		{"unlabelled committed tree", &requestView{reader: narrowed, files: &refViewFiles{}}, viewmetrics.ViewRef},
 		{"unlabelled routed view", &requestView{reader: narrowed}, viewmetrics.ViewWorktree},
 		{"unlabelled readerless view", &requestView{}, viewmetrics.ViewBase},
 		// An off-vocabulary label must never reach the counter. viewmetrics
-		// declares {base, worktree, ref} for RequestServedTotal and accepts
-		// whatever string it is handed, so a typo at a producer would ship a
-		// series nobody declared. It is classified by the inference instead,
+		// declares {base, worktree, ref, worktree_pending} for
+		// RequestServedTotal and accepts whatever string it is handed, so a
+		// typo at a producer would ship a series nobody declared. It is classified by the inference instead,
 		// which is the same answer that producer got before it was labelled.
 		{"off-vocabulary label on a readerless view", &requestView{kind: "checkout"}, viewmetrics.ViewBase},
 		{
@@ -1424,12 +1415,6 @@ func TestBaseSelectorEdgeSitesDecidedThroughTheHandler(t *testing.T) {
 		}
 	})
 }
-
-// graph.Store is the type Server.graph holds (server.go), and it declares the
-// batched file-node door. This assignment fails to compile if that stops
-// being true, which is what keeps the batch the production path rather than a
-// lucky type assertion.
-var _ fileNodesBatchReader = (graph.Store)(nil)
 
 // TestBaseSelectorTakesTheBatchDoorOnTheProductionStore closes the gap between
 // "the reader batches when it can" and "the server's corpus lets it".

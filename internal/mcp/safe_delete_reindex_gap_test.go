@@ -1,3 +1,5 @@
+//go:build !gortex_mcp_sharded || gortex_mcp_shard2
+
 package mcp
 
 import (
@@ -23,10 +25,6 @@ import (
 	"github.com/zzet/gortex/internal/indexer"
 	"github.com/zzet/gortex/internal/search"
 )
-
-// reindexGapBound ends a failing test instead of letting it hang; a passing
-// test never waits on it.
-const reindexGapBound = 5 * time.Second
 
 // reindexGapFixture is an indexed repository (or two) whose b.go holds the
 // only call to Target, with a hook that holds b.go's re-index between its
@@ -140,15 +138,6 @@ func (f *reindexGapFixture) saveCaller(t *testing.T) <-chan struct{} {
 		t.Fatal("the re-index of b.go never reached its window")
 	}
 	return done
-}
-
-func awaitGap(t *testing.T, ch <-chan struct{}, what string) {
-	t.Helper()
-	select {
-	case <-ch:
-	case <-time.After(reindexGapBound):
-		t.Fatalf("%s did not happen within %v", what, reindexGapBound)
-	}
 }
 
 // delete calls safe_delete_symbol on Target. A delete that writes inside a
@@ -336,15 +325,6 @@ func (f *reindexGapFixture) holdWriter(t *testing.T, writer, suffix string, rele
 		}
 	}))
 	return entered
-}
-
-// releaseOnce closes release unless it already is.
-func releaseOnce(release chan struct{}) {
-	select {
-	case <-release:
-	default:
-		close(release)
-	}
 }
 
 // Given a batch that changes Target's signature (the call still compiles),

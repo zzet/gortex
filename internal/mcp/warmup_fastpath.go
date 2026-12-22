@@ -3,6 +3,7 @@ package mcp
 import (
 	"encoding/json"
 	"fmt"
+	"maps"
 
 	"github.com/mark3labs/mcp-go/mcp"
 )
@@ -410,22 +411,26 @@ func rebuildTextResult(res *mcp.CallToolResult, body string) *mcp.CallToolResult
 	return out
 }
 
-// mergeResultMeta writes fields into the result's _meta envelope — the
-// format-independent channel a payload's wire encoding cannot reach.
-// Creates the block when the result carries none.
+// mergeResultMeta writes fields into a shallow copy of res with a cloned
+// _meta envelope — the format-independent channel a payload's wire encoding
+// cannot reach. Cloning avoids leaking metadata across results that share a
+// Meta pointer (for example after rebuildTextResult or ensureExplicitJSONPayload).
 func mergeResultMeta(res *mcp.CallToolResult, fields map[string]any) *mcp.CallToolResult {
 	if res == nil || len(fields) == 0 {
 		return res
 	}
-	if res.Meta == nil {
-		res.Meta = mcp.NewMetaFromMap(fields)
-		return res
+	out := *res
+	meta := &mcp.Meta{}
+	if res.Meta != nil {
+		meta.ProgressToken = res.Meta.ProgressToken
+		meta.AdditionalFields = maps.Clone(res.Meta.AdditionalFields)
 	}
-	if res.Meta.AdditionalFields == nil {
-		res.Meta.AdditionalFields = map[string]any{}
+	if meta.AdditionalFields == nil {
+		meta.AdditionalFields = make(map[string]any, len(fields))
 	}
 	for name, value := range fields {
-		res.Meta.AdditionalFields[name] = value
+		meta.AdditionalFields[name] = value
 	}
-	return res
+	out.Meta = meta
+	return &out
 }

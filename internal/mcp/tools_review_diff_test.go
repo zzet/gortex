@@ -1,3 +1,5 @@
+//go:build !gortex_mcp_sharded || gortex_mcp_shard2
+
 package mcp
 
 import (
@@ -27,23 +29,6 @@ import (
 	"github.com/zzet/gortex/internal/search"
 )
 
-type reviewDiffOut struct {
-	Verdict  string               `json:"verdict"`
-	Summary  string               `json:"summary"`
-	Total    int                  `json:"total"`
-	Checks   *review.ReviewChecks `json:"checks"`
-	Comments []struct {
-		File     string `json:"file"`
-		Line     int    `json:"line"`
-		Severity string `json:"severity"`
-		Message  string `json:"message"`
-		Rule     string `json:"rule"`
-		Category string `json:"category"`
-		Source   string `json:"source"`
-	} `json:"comments"`
-	FileRisk []review.FileRisk `json:"file_risk"`
-}
-
 func callReviewCtx(t *testing.T, ctx context.Context, srv *Server, args map[string]any) *mcplib.CallToolResult {
 	t.Helper()
 	req := mcplib.CallToolRequest{}
@@ -52,62 +37,6 @@ func callReviewCtx(t *testing.T, ctx context.Context, srv *Server, args map[stri
 	res, err := srv.handleReview(ctx, req)
 	require.NoError(t, err)
 	return res
-}
-
-func decodeReviewDiff(t *testing.T, res *mcplib.CallToolResult) reviewDiffOut {
-	t.Helper()
-	require.False(t, res.IsError, "review errored: %s", toolText(res))
-	var out reviewDiffOut
-	require.NoError(t, json.Unmarshal([]byte(toolText(res)), &out))
-	return out
-}
-
-func callReviewPackCtx(t *testing.T, ctx context.Context, srv *Server, args map[string]any) *mcplib.CallToolResult {
-	t.Helper()
-	req := mcplib.CallToolRequest{}
-	req.Params.Name = "review_pack"
-	req.Params.Arguments = args
-	res, err := srv.handleReviewPack(ctx, req)
-	require.NoError(t, err)
-	return res
-}
-
-type reviewPackDiffOut struct {
-	Verdict        string               `json:"verdict"`
-	Summary        string               `json:"summary"`
-	Total          int                  `json:"total"`
-	Checks         *review.ReviewChecks `json:"checks"`
-	ChangedSymbols []classifiedSymbol   `json:"changed_symbols"`
-	FileRisk       []review.FileRisk    `json:"file_risk"`
-	Findings       []inlineComment      `json:"findings"`
-	Pack           *review.ReviewPack   `json:"pack"`
-}
-
-func decodeReviewPackDiff(t *testing.T, res *mcplib.CallToolResult) reviewPackDiffOut {
-	t.Helper()
-	require.False(t, res.IsError, "review_pack errored: %s", toolText(res))
-	var out reviewPackDiffOut
-	require.NoError(t, json.Unmarshal([]byte(toolText(res)), &out))
-	return out
-}
-
-func initReviewDiffGitRepo(t *testing.T, files map[string]string) string {
-	t.Helper()
-	dir := t.TempDir()
-	runGitT(t, dir, "init", "-b", "main")
-	runGitT(t, dir, "config", "user.email", "t@t")
-	runGitT(t, dir, "config", "user.name", "t")
-	runGitT(t, dir, "config", "diff.mnemonicPrefix", "false")
-	runGitT(t, dir, "config", "diff.noprefix", "false")
-	for rel, content := range files {
-		abs := filepath.Join(dir, filepath.FromSlash(rel))
-		require.NoError(t, os.MkdirAll(filepath.Dir(abs), 0o755))
-		require.NoError(t, os.WriteFile(abs, []byte(content), 0o644))
-	}
-	runGitT(t, dir, "add", ".")
-	runGitT(t, dir, "commit", "-m", "base")
-	runGitT(t, dir, "tag", "base-ref")
-	return dir
 }
 
 func TestReviewDiff_ReproFixtureTiersAndSingleParse(t *testing.T) {
@@ -1430,6 +1359,13 @@ func (s *spyGraphReader) snapshot() []string {
 	out := make([]string, len(s.queried))
 	copy(out, s.queried)
 	return out
+}
+
+func (s *spyGraphReader) ReadImpactEdges(ctx context.Context, ids []string, q graph.ImpactEdgeQuery) (graph.ImpactEdgeBatch, error) {
+	for _, id := range ids {
+		s.record(id)
+	}
+	return graph.ReadImpactEdges(ctx, s.Reader, ids, q)
 }
 
 func (s *spyGraphReader) GetNode(id string) *graph.Node {

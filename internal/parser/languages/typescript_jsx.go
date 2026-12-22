@@ -320,8 +320,9 @@ func jsxClassExtendsName(classNode *sitter.Node, src []byte) string {
 
 // tsClassHasComponentDecorator reports whether a class declaration
 // carries an `@Component` decorator (Angular). Decorators sit either as
-// PrevSiblings of the class node or as its leading children, depending
-// on the grammar version — scan both.
+// PrevSiblings of the class node, as its leading children, or, for an
+// exported class, as children of the enclosing export_statement — scan
+// all three.
 func tsClassHasComponentDecorator(classNode *sitter.Node, src []byte) bool {
 	isComponent := func(dec *sitter.Node) bool {
 		if dec == nil || dec.Type() != "decorator" {
@@ -335,8 +336,8 @@ func tsClassHasComponentDecorator(classNode *sitter.Node, src []byte) bool {
 			return true
 		}
 	}
-	for i, _nc := 0, int(classNode.ChildCount()); i < _nc; i++ {
-		if isComponent(classNode.Child(i)) {
+	for _, dec := range classDecorators(classNode) {
+		if isComponent(dec) {
 			return true
 		}
 	}

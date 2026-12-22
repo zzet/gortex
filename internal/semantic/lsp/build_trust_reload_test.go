@@ -7,6 +7,8 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/require"
+
+	"github.com/zzet/gortex/internal/config"
 )
 
 // TestUserBuildTrustSeesSameSizeRewrite: a user config rewritten with content
@@ -27,16 +29,20 @@ func TestUserBuildTrustSeesSameSizeRewrite(t *testing.T) {
 		require.NoError(t, os.Chtimes(cfg, stamp, stamp))
 	}
 
+	trustFor := func(root string) config.LSPBuildTrust {
+		trust, _ := loadUserBuildTrust(root)
+		return trust
+	}
 	a := filepath.Join(t.TempDir(), "aaaa")
 	b := filepath.Join(filepath.Dir(a), "bbbb")
 
 	write(a)
-	require.True(t, loadUserBuildTrust().Trusts(a, "zls"))
-	require.False(t, loadUserBuildTrust().Trusts(b, "zls"))
+	require.True(t, trustFor(a).Trusts(a, "zls"))
+	require.False(t, trustFor(b).Trusts(b, "zls"))
 
 	write(b)
-	require.True(t, loadUserBuildTrust().Trusts(b, "zls"), "the rewritten config trusts b")
-	require.False(t, loadUserBuildTrust().Trusts(a, "zls"), "the rewritten config no longer trusts a")
+	require.True(t, trustFor(b).Trusts(b, "zls"), "the rewritten config trusts b")
+	require.False(t, trustFor(a).Trusts(a, "zls"), "the rewritten config no longer trusts a")
 }
 
 // TestUserBuildTrustHonorsXDGConfigHome verifies that loadUserBuildTrust reads
@@ -51,5 +57,7 @@ func TestUserBuildTrustHonorsXDGConfigHome(t *testing.T) {
 	cfg := filepath.Join(cfgDir, "config.yaml")
 	require.NoError(t, os.WriteFile(cfg, []byte("lsp:\n  build_trust:\n    projects:\n      - root: "+repo+"\n"), 0o600))
 
-	require.True(t, loadUserBuildTrust().Trusts(repo, "zls"))
+	trust, inside := loadUserBuildTrust(repo)
+	require.Empty(t, inside)
+	require.True(t, trust.Trusts(repo, "zls"))
 }

@@ -1,3 +1,5 @@
+//go:build !gortex_mcp_sharded || gortex_mcp_shard2
+
 package mcp
 
 import (
@@ -6,7 +8,6 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -14,60 +15,8 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/zzet/gortex/internal/graph"
-	"github.com/zzet/gortex/internal/graph/store_sqlite"
 	"github.com/zzet/gortex/internal/query"
 )
-
-func requirePartialPendingContext(t *testing.T, result *mcplib.CallToolResult) {
-	t.Helper()
-	require.NotNil(t, result)
-	require.False(t, result.IsError, "the prior explicit partial-pending contract is not a refusal: %s", resultText(result))
-	fields := extractTextResult(t, result)
-	require.Nil(t, fields["file"])
-	require.Empty(t, fields["defines"])
-	require.NotEqual(t, true, fields["not_modified"])
-	fresh, ok := fields["freshness"].(map[string]any)
-	require.True(t, ok, "empty fields must never be mistaken for complete metadata")
-	require.Equal(t, "pending", fresh["graph_freshness"])
-	require.Equal(t, "store_busy", fresh["reason"])
-	require.Equal(t, false, fresh["complete"])
-	require.NotEqual(t, true, fresh["readback_exact"])
-}
-
-// Reserve real readers only AFTER canonical selection, at the existing bundle
-// capability. Release them before decoration; this isolates the30ms contract
-// from a later unavailable-store/tool deadline without inventing busy rows.
-type canonicalContextDeadlineStore struct {
-	*store_sqlite.Store
-	armed       atomic.Bool
-	hold        func(context.Context) error
-	release     func()
-	join        func()
-	observedErr error
-	budget      time.Duration
-	waits       int64
-}
-
-func (s *canonicalContextDeadlineStore) WithFileEditingContextReader(ctx context.Context, fn func(context.Context, graph.FileEditingContextRows) error) error {
-	if !s.armed.CompareAndSwap(true, false) {
-		return s.Store.WithFileEditingContextReader(ctx, fn)
-	}
-	if deadline, ok := ctx.Deadline(); ok {
-		s.budget = time.Until(deadline)
-	}
-	if err := s.hold(ctx); err != nil {
-		s.release()
-		s.join()
-		return err
-	}
-	before := s.ReaderWaitMark()
-	s.observedErr = s.Store.WithFileEditingContextReader(ctx, fn)
-	after := s.ReaderWaitMark()
-	s.waits = after.PoolWaits - before.PoolWaits
-	s.release()
-	s.join()
-	return s.observedErr
-}
 
 func TestRegisteredCanonicalContextDeadlineKeepsPartialPendingWire(t *testing.T) {
 	s, backend, base, path, _ := snapshotFacadeFixture(t)
@@ -87,9 +36,12 @@ func TestRegisteredCanonicalContextDeadlineKeepsPartialPendingWire(t *testing.T)
 	var holderErrors []error
 	var errorsMu sync.Mutex
 	count := sqliteInteractivePoolCapacity()
-	wrapped.hold = func(ctx context.Context) error {
-		entered := make(chan struct{}, count)
-		for range count {
+	entered := make(chan struct{}, count)
+	startHolders := func(n int) error {
+		if n <= 0 {
+			return nil
+		}
+		for range n {
 			holders.Add(1)
 			go func() {
 				defer holders.Done()
@@ -103,16 +55,26 @@ func TestRegisteredCanonicalContextDeadlineKeepsPartialPendingWire(t *testing.T)
 				errorsMu.Unlock()
 			}()
 		}
-		for range count {
+		timer := time.NewTimer(5 * time.Second)
+		defer timer.Stop()
+		for range n {
 			select {
 			case <-entered:
-			case <-ctx.Done():
-				return ctx.Err()
+			case <-t.Context().Done():
+				return t.Context().Err()
+			case <-timer.C:
+				return errors.New("interactive reader holder did not acquire pool slot")
 			}
 		}
 		return nil
 	}
 	t.Cleanup(func() { wrapped.release(); wrapped.join() })
+	// Pre-hold count-1 slots outside the 30ms store scope, leaving one free
+	// slot for canonical selection before saturating the pool in wrapped.hold.
+	require.NoError(t, startHolders(count-1))
+	wrapped.hold = func(context.Context) error {
+		return startHolders(1)
+	}
 	s.graph = wrapped
 	s.engine = query.NewEngine(wrapped)
 	leaf, ok := s.facades.legacy("get_editing_context")

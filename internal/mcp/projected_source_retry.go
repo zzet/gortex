@@ -47,7 +47,7 @@ func auditedProjectionReadRetry(tool string, req mcplib.CallToolRequest) bool {
 	switch tool {
 	case "get_symbol_source", "get_file_summary":
 		return true
-	case "get_callers":
+	case "get_callers", "get_call_chain":
 		freshness := takeRequestFreshness(&req)
 		// Exact-view requests retain their existing freshness controller. A
 		// plain fresh traversal can replay a checked retirement after its wait,
@@ -87,12 +87,15 @@ func (s *Server) withProjectedSourceReadBudget(next mcpserver.ToolHandlerFunc) m
 		// Every symbol shape keeps its early projection-selection allowance.
 		// Only full JSON with inert enrichment also qualifies after the leaf;
 		// session bookkeeping is staged until the final acceptance check.
-		if !known || !auditedProjectionReadRetry(legacy, req) && legacy != "get_symbol" {
+		// batch_symbols joins this bypass instead of auditedProjectionReadRetry
+		// so it gets the two-attempt moved-source retry without enabling the
+		// single-file checkedReadTransitionPending path.
+		if !known || !auditedProjectionReadRetry(legacy, req) && legacy != "get_symbol" && legacy != "batch_symbols" {
 			return next(ctx, req)
 		}
 		if _, exists := ctx.Value(projectedSourceAllowanceKey{}).(*projectedSourceAllowance); !exists {
 			freshness := takeRequestFreshness(&req)
-			if legacy == "get_callers" && freshness.requireFresh {
+			if (legacy == "get_callers" || legacy == "get_call_chain") && freshness.requireFresh {
 				started := time.Now()
 				ctx = withToolReceivedAt(ctx, started)
 				// Latch the caller's wait ceiling once, rather than renewing it
@@ -158,9 +161,17 @@ func projectedReadBudgetAfterFreshness(ctx context.Context) context.Context {
 			}
 		}
 		allowance.deadline = deadline
+		if hook := projectedReadWindowLatchHook; hook != nil {
+			hook(deadline)
+		}
 	}
 	return context.WithValue(ctx, projectedSourceDeadlineKey{}, allowance.deadline)
 }
+
+// projectedReadWindowLatchHook observes each projection window an allowance
+// starts. Tests use it to check that a replay starts a bounded window of its
+// own.
+var projectedReadWindowLatchHook func(deadline time.Time)
 
 // Only observed time inside the watcher barrier is cumulative. In particular
 // projection/handler work between attempts never becomes reported wait time.
@@ -222,7 +233,7 @@ func retryAfterCheckedProjectionChange(ctx context.Context) bool {
 // event revision, it must still match the retired entry.
 func retryAfterCheckedProjectionBindRetirement(ctx context.Context, entry *projectionEntry, sourceEvents *uint64) bool {
 	allowance, _ := ctx.Value(projectedSourceAllowanceKey{}).(*projectedSourceAllowance)
-	if allowance == nil || !allowance.afterFreshness || allowance.tool != "get_callers" || ctx.Err() != nil {
+	if allowance == nil || !allowance.afterFreshness || (allowance.tool != "get_callers" && allowance.tool != "get_call_chain") || ctx.Err() != nil {
 		return false
 	}
 	if state, _ := ctx.Value(freshSymbolAttemptKey{}).(*freshSymbolAttempt); state != nil && state.replayUnsafe {

@@ -134,7 +134,7 @@ func (c *CheckoutCoordinator) foldImportChain(
 	}
 	previous := route.DirtyGenerationID
 	if err := c.flip(ctx, route, store_sqlite.RouteSlotDirty, built.GenerationID); err != nil {
-		c.abandonCopiedGeneration(context.WithoutCancel(ctx), built.GenerationID)
+		c.abandonCopiedGeneration(context.WithoutCancel(ctx), built.GenerationID, generationFailureReason(ctx, err, "folded import working-tree generation not routed"))
 		return
 	}
 	c.retainDirty(ctx, built.Key, built.GenerationID)

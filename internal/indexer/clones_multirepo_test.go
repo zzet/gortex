@@ -1,3 +1,5 @@
+//go:build !gortex_indexer_sharded || gortex_indexer_shard2
+
 package indexer
 
 import (
@@ -24,64 +26,6 @@ import (
 //     flow identical) that MUST emit EdgeSimilarTo, and
 //   - a "crossDup" body that is near-identical across the two repos — the
 //     cross-repo near-dup that per-repo scoping must keep unlinked.
-
-// repoA within-repo Type-2 clone pair: sumActiveItems / sumEnabledRecords.
-const mrRepoAClone1 = `package main
-
-func sumActiveItems(items []Item) int {
-	total := 0
-	for i := 0; i < len(items); i++ {
-		if items[i].Active {
-			total += items[i].Weight * factor
-		} else {
-			total -= items[i].Penalty
-		}
-	}
-	if total < 0 {
-		total = 0
-	}
-	return total
-}
-`
-
-const mrRepoAClone2 = `package main
-
-func sumEnabledRecords(records []Record) int {
-	sum := 0
-	for idx := 0; idx < len(records); idx++ {
-		if records[idx].Enabled {
-			sum += records[idx].Score * multiplier
-		} else {
-			sum -= records[idx].Fine
-		}
-	}
-	if sum < 0 {
-		sum = 0
-	}
-	return sum
-}
-`
-
-// repoB within-repo Type-2 clone pair: scanOpenRows / scanLiveRows. A
-// distinct shape from repoA's pair so each repo's within-repo clone is
-// independent of the other's.
-const mrRepoBClone1 = `package main
-
-func scanOpenRows(conn *Conn, statement string) error {
-	rows, err := conn.Query(statement)
-	if err != nil {
-		return wrap(err, "query failed")
-	}
-	defer rows.Close()
-	for rows.Next() {
-		var name string
-		if scanErr := rows.Scan(&name); scanErr != nil {
-			return scanErr
-		}
-	}
-	return rows.Err()
-}
-`
 
 const mrRepoBClone2 = `package main
 
@@ -201,27 +145,6 @@ func assertNoCrossRepoSimilarEdge(t *testing.T, g graph.Store) {
 	}
 }
 
-// repoSimilarEdgeSet returns the EdgeSimilarTo directed-edge set whose
-// endpoints both live in repoPrefix.
-func repoSimilarEdgeSet(g graph.Store, repoPrefix string) map[[2]string]struct{} {
-	set := make(map[[2]string]struct{})
-	for _, e := range g.AllEdges() {
-		if e.Kind != graph.EdgeSimilarTo {
-			continue
-		}
-		from := g.GetNode(e.From)
-		to := g.GetNode(e.To)
-		if from == nil || to == nil {
-			continue
-		}
-		if from.RepoPrefix != repoPrefix || to.RepoPrefix != repoPrefix {
-			continue
-		}
-		set[[2]string{e.From, e.To}] = struct{}{}
-	}
-	return set
-}
-
 // newRepoIndexer builds a test indexer bound to a repo prefix and sharing
 // the given graph — the multi-repo setup MultiIndexer drives in production.
 func newRepoIndexer(g graph.Store, prefix string) *Indexer {
@@ -260,8 +183,8 @@ func TestClones_PerRepo_NoCrossRepoEdges(t *testing.T) {
 	require.NoError(t, err)
 
 	// Per-repo batch clone pass (the new MultiIndexer loop).
-	csA, _ := detectClonesAndEmitEdgesWithBaselineCtx(ctx, gBatch, "repoA", 0)
-	csB, _ := detectClonesAndEmitEdgesWithBaselineCtx(ctx, gBatch, "repoB", 0)
+	csA, _ := detectClonesAndEmitEdgesWithBaselineCtx(ctx, gBatch, "repoA", 0, nil)
+	csB, _ := detectClonesAndEmitEdgesWithBaselineCtx(ctx, gBatch, "repoB", 0, nil)
 	require.Positive(t, csA.Items, "repoA must have clone-eligible bodies")
 	require.Positive(t, csB.Items, "repoB must have clone-eligible bodies")
 

@@ -1,3 +1,5 @@
+//go:build !gortex_indexer_sharded || gortex_indexer_shard2
+
 package indexer
 
 import (
@@ -6,78 +8,14 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/require"
-	"go.uber.org/zap"
 
 	"github.com/zzet/gortex/internal/gitstate"
-	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
-	"github.com/zzet/gortex/internal/semantic"
 )
-
-type motionContextProvider struct {
-	*checkoutEnrichSpy
-	started     chan context.Context
-	canceled    chan struct{}
-	release     chan struct{}
-	releaseOnce sync.Once
-	calls       atomic.Int32
-	generation  atomic.Int64
-}
-
-func newMotionContextProvider(t *testing.T, c *CheckoutCoordinator) *motionContextProvider {
-	t.Helper()
-	p := &motionContextProvider{checkoutEnrichSpy: &checkoutEnrichSpy{}, started: make(chan context.Context, 1), canceled: make(chan struct{}), release: make(chan struct{})}
-	mgr := semantic.NewManager(semantic.Config{Enabled: true, CheckoutLSPMaxWorkspaces: 4,
-		Providers: []semantic.ProviderConfig{{Name: "checkout-spy", Languages: []string{"go"}, Priority: 1, Enabled: true}}}, zap.NewNop())
-	mgr.RegisterProvider(p)
-	c.builder.Semantic = mgr
-	t.Cleanup(func() { p.unblock(); _ = mgr.Close() })
-	return p
-}
-
-func (p *motionContextProvider) unblock() { p.releaseOnce.Do(func() { close(p.release) }) }
-
-func (p *motionContextProvider) EnrichRepoContext(ctx context.Context, g graph.Store, _, root string, _ semantic.EnrichDeadlinePolicy) (*semantic.EnrichResult, error) {
-	p.calls.Add(1)
-	p.generation.Store(g.(interface{ ViewGeneration() int64 }).ViewGeneration())
-	p.started <- ctx
-	select {
-	case <-ctx.Done():
-		close(p.canceled)
-		// The coordinator must drain the actual provider before retrying or
-		// publishing, even after the cooperative cancellation was observed.
-		<-p.release
-		return nil, ctx.Err()
-	case <-p.release:
-		return p.Enrich(g, root)
-	}
-}
-
-func semanticMotionReceive[T any](t *testing.T, ch <-chan T) T {
-	t.Helper()
-	select {
-	case value := <-ch:
-		return value
-	case <-time.After(10 * time.Second):
-		t.Fatal("semantic motion barrier did not finish")
-		var zero T
-		return zero
-	}
-}
-
-func semanticMotionCycle(t *testing.T, c *CheckoutCoordinator, ctx context.Context, p *motionContextProvider) <-chan struct{} {
-	t.Helper()
-	done := make(chan struct{})
-	go func() { defer close(done); c.cycle(ctx) }()
-	t.Cleanup(func() { p.unblock(); semanticMotionReceive(t, done) })
-	return done
-}
 
 func TestVerifiedSemanticMotionCancelsOnlyAttemptAndPublishesTicket(t *testing.T) {
 	t.Setenv("GORTEX_ENRICH_MIN_NODES", "0")
@@ -132,6 +70,7 @@ func TestVerifiedSemanticMotionCancelsOnlyAttemptAndPublishesTicket(t *testing.T
 	failed, found := f.generation(p.generation.Load())
 	require.True(t, found)
 	require.Equal(t, store_sqlite.ViewGenerationFailed, failed.State, "the canceled private generation cannot be served or chained")
+	require.Contains(t, failed.Error, "verified movement", "the canceled private generation must record why it was abandoned")
 	require.NotEqual(t, p.generation.Load(), f.route().DirtyGenerationID)
 	row, _ := f.generation(f.route().DirtyGenerationID)
 	require.Equal(t, after.Fingerprint, row.LowerViewFingerprint)

@@ -1,7 +1,8 @@
+//go:build !gortex_indexer_sharded || gortex_indexer_shard1
+
 package indexer
 
 import (
-	"context"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -19,11 +20,6 @@ import (
 	"github.com/zzet/gortex/internal/parser/languages"
 )
 
-type startupBarrierFakeWatcher struct {
-	events  chan fswatcher.WatchEvent
-	dropped chan fswatcher.WatchEvent
-}
-
 type startupReceiptCountingGraph struct {
 	*graph.Graph
 	fileMetaCalls int
@@ -35,26 +31,6 @@ func (g *startupReceiptCountingGraph) FileMetasByPaths(repoPrefix string, filePa
 	g.fileMetaPaths += len(filePaths)
 	return g.Graph.FileMetasByPaths(repoPrefix, filePaths)
 }
-
-func newStartupBarrierFakeWatcher() *startupBarrierFakeWatcher {
-	return &startupBarrierFakeWatcher{
-		events:  make(chan fswatcher.WatchEvent, 16),
-		dropped: make(chan fswatcher.WatchEvent, 1),
-	}
-}
-
-func (*startupBarrierFakeWatcher) Watch(context.Context) error { return nil }
-func (*startupBarrierFakeWatcher) AddPath(string, ...fswatcher.PathOption) error {
-	return nil
-}
-func (*startupBarrierFakeWatcher) DropPath(string) error                  { return nil }
-func (w *startupBarrierFakeWatcher) Events() <-chan fswatcher.WatchEvent  { return w.events }
-func (w *startupBarrierFakeWatcher) Dropped() <-chan fswatcher.WatchEvent { return w.dropped }
-func (*startupBarrierFakeWatcher) IsRunning() bool                        { return true }
-func (*startupBarrierFakeWatcher) Stats() fswatcher.WatcherStats          { return fswatcher.WatcherStats{} }
-func (*startupBarrierFakeWatcher) Paths() []string                        { return nil }
-func (*startupBarrierFakeWatcher) Log(fswatcher.Severity, string, ...any) {}
-func (*startupBarrierFakeWatcher) Close()                                 {}
 
 func TestWatcherInitialReplayMarkerOrdersObservedTail(t *testing.T) {
 	dir := t.TempDir()

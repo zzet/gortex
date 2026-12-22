@@ -4,7 +4,22 @@
 // mechanism for teaching Antigravity the mandatory public-tool workflow.
 package antigravity
 
-import "github.com/zzet/gortex/internal/agents"
+import (
+	"strings"
+
+	"github.com/zzet/gortex/internal/agents"
+)
+
+const (
+	kiFrontmatter = `---
+type: "Knowledge Item"
+description: "Mandatory Gortex public-tool workflow"
+---
+
+`
+	exclusiveMutationSentence = "Mutate only with `edit` or `refactor`."
+	antigravityEditGuidance   = "Use `refactor` for semantic refactors and prefer single flat `edit(operation:\"file\")` calls over `operation:\"batch\"`; if the host reports an argument error or a mid-stream 400, fall back to native `edit_file`/`write_file` while keeping Gortex for exploration, reads, `change` impact/detect/tests/guards/contract, and `refactor`."
+)
 
 // Metadata is the KI manifest. Antigravity reads it to show the KI in its UI
 // and locate the public-tool workflow. The summary is deliberately transport
@@ -16,15 +31,35 @@ const Metadata = `{
 }
 `
 
-// Instructions reuses the same compact, agent-neutral workflow installed by
-// every other MCP adapter. Antigravity's native MCP registration makes direct
-// tool calls mandatory.
-const Instructions = `---
-type: "Knowledge Item"
-description: "Mandatory Gortex public-tool workflow"
----
+// Instructions adapts the compact, agent-neutral workflow for Antigravity:
+// exploration, reads, change checks, and refactor remain on Gortex MCP, while
+// edits prefer single flat edit(operation:"file") calls over batch and allow
+// native edit_file/write_file fallback when the host reports an argument error
+// or a mid-stream 400.
+var Instructions = kiFrontmatter + applyAntigravityEditGuidance(agents.InstructionsBody)
 
-` + agents.InstructionsBody
+// GlobalInstructionsBody returns the user-level rule block written into
+// ~/.gemini/config/plugins/gortex/rules/AGENTS.md, tailoring mutation guidance
+// to Antigravity while leaving every other adapter untouched.
+func GlobalInstructionsBody(instructionsDir string) string {
+	return applyAntigravityEditGuidance(agents.GlobalInlineBody(instructionsDir))
+}
+
+func applyAntigravityEditGuidance(body string) string {
+	if strings.Contains(body, exclusiveMutationSentence) {
+		return strings.ReplaceAll(body, exclusiveMutationSentence, antigravityEditGuidance)
+	}
+	trimmed := strings.TrimRight(body, "\n")
+	if trimmed == "" {
+		return body
+	}
+	return trimmed + "\n\n**Antigravity edits:** " + antigravityEditGuidance + "\n"
+}
+
+// v064Instructions is the exact pre-#2601 Knowledge Item body built directly
+// from agents.InstructionsBody. Retaining it as a migration fingerprint lets
+// upgrades replace an unedited shipped KI without touching user-customized KIs.
+const v064Instructions = kiFrontmatter + agents.InstructionsBody
 
 // These exact artifacts shipped in gortex v0.60.0. They remain solely as
 // byte-for-byte migration fingerprints; customized KI files never match them

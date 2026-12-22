@@ -68,3 +68,24 @@ class Plain {}
 	assert.Equal(t, "class", componentKind(res.Nodes, "AppComponent"))
 	assert.Equal(t, "", uiComp(res.Nodes, "Plain"), "a plain class is not an Angular component")
 }
+
+func TestAngularDetectExportedClass(t *testing.T) {
+	src := []byte(`import { Component } from '@angular/core'
+
+@Component({ selector: 'app-root', template: '<div></div>' })
+export class AppComponent {}
+
+@Component({ selector: 'app-home' })
+// routed from app.routes.ts
+export default class HomeComponent {}
+
+@Injectable()
+export class Service {}
+`)
+	res, err := NewTypeScriptExtractor().Extract("app.ts", src)
+	require.NoError(t, err)
+	assert.Equal(t, "angular", uiComp(res.Nodes, "AppComponent"))
+	assert.Equal(t, "class", componentKind(res.Nodes, "AppComponent"))
+	assert.Equal(t, "angular", uiComp(res.Nodes, "HomeComponent"))
+	assert.Equal(t, "", uiComp(res.Nodes, "Service"), "an exported class without @Component is not an Angular component")
+}

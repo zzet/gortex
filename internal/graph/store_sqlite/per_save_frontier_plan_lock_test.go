@@ -81,6 +81,10 @@ func TestPerSaveFrontierPlansLockedAcrossStatisticsRegimes(t *testing.T) {
 	if !ok {
 		t.Fatal("no cross-repository repo query")
 	}
+	restQuery, restArgs, ok := s.crossRepoRestCandidatesQuery(graph.BaseKindsForCrossRepo(), "repo")
+	if !ok {
+		t.Fatal("no rest-driven cross-repository query")
+	}
 	filesJSON, _ := projectionJSON(files)
 	scoped := evictFilesPredicate + ` AND view_gen = ?`
 	doomedJSON, _ := projectionJSON([]string{"pkg/file00.go::sym00", "pkg/file02.go::sym00"})
@@ -127,6 +131,31 @@ func TestPerSaveFrontierPlansLockedAcrossStatisticsRegimes(t *testing.T) {
 				}
 				if repoSearches != 2 {
 					t.Errorf("cross_repo_repos: want two repository-and-generation keyed node searches, got %d:\n%s", repoSearches, strings.Join(repos, "\n"))
+				}
+				// The rest-driven repository query must start both arms at the
+				// other repositories' nodes through repo_prefix ranges and seek
+				// their incident edges, never walking edges by kind or the
+				// generation: its point is to leave the large repository's own
+				// edges unread.
+				rest := explainOnConn(t, ctx, conn, restQuery, restArgs...)
+				assertNoGenerationWalk(t, "cross_repo_rest", rest, "nodes", "n", "e")
+				assertCrossRepoEndpointPrimaryKeys(t, "cross_repo_rest", rest)
+				restRanges, restSeeks := 0, 0
+				for _, line := range rest {
+					trimmed := trimPlanLine(line)
+					if strings.Contains(trimmed, "edges_by_kind") || trimmed == "SCAN nodes" || strings.HasPrefix(trimmed, "SCAN nodes ") {
+						t.Errorf("cross_repo_rest: walks a table (%s):\n%s", trimmed, strings.Join(rest, "\n"))
+					}
+					if strings.HasPrefix(trimmed, "SEARCH nodes USING ") && strings.Contains(trimmed, "repo_prefix>?") {
+						restRanges++
+					}
+					if strings.HasPrefix(trimmed, "SEARCH e USING ") && (strings.Contains(trimmed, "from_id=?") || strings.Contains(trimmed, "to_id=?")) {
+						restSeeks++
+					}
+				}
+				if restRanges != 4 || restSeeks != 4 {
+					t.Errorf("cross_repo_rest: want four repo_prefix range searches and four incident edge seeks (two ranges per arm), got %d and %d:\n%s",
+						restRanges, restSeeks, strings.Join(rest, "\n"))
 				}
 				contract := explainOnConn(t, ctx, conn, contractFileEvictionFrontierSQL(scoped), contractArgs...)
 				assertNoGenerationWalk(t, "contract_eviction_frontier", contract, "nodes", "edges")

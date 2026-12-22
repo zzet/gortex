@@ -1,3 +1,5 @@
+//go:build !gortex_indexer_sharded || gortex_indexer_shard2
+
 package indexer
 
 import (
@@ -35,13 +37,6 @@ func (r *recordingContentReplacer) ReplaceContentFiles(_ string, files []graph.C
 	}
 	r.calls = append(r.calls, copyFiles)
 	return r.err
-}
-
-func testContentNode(id, filePath, body string) *graph.Node {
-	return &graph.Node{
-		ID: id, Kind: graph.KindDoc, FilePath: filePath,
-		Meta: map[string]any{"data_class": "content", "section_text": body},
-	}
 }
 
 func TestParseContentBatchCommitsOneSidecarAndOneGraphBatch(t *testing.T) {

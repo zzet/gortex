@@ -84,6 +84,7 @@ type repositoryMutationWaiter struct {
 	generation uint64
 	done       chan repositoryMutationOutcome
 	readRepair *repositoryReadRepairRequest
+	sourceEdit *repositorySourceEditWaiter
 }
 
 // repositoryMutationCoordinator is the stable single mutation lane for one repository.
@@ -95,7 +96,16 @@ type repositoryMutationWaiter struct {
 type repositoryMutationCoordinator struct {
 	mu sync.Mutex
 
-	lane             chan struct{}
+	// laneBusy is true while the lane has an owner, including a waiter it
+	// was handed to that has not woken yet. Waiters queue by admission class
+	// (repository_lane_queue.go); laneAgedGrant records that the previous
+	// grant was the one aged background exception. drainLaneWaiter is the
+	// reconcile drain while it is queued, so a joining source edit can
+	// promote it. All are guarded by mu.
+	laneBusy         bool
+	laneQueues       [repositoryLanePriorities]repositoryLaneFIFO
+	laneAgedGrant    bool
+	drainLaneWaiter  *repositoryLaneWaiter
 	workCount        int
 	workDrained      chan struct{}
 	closeDrain       <-chan struct{}
@@ -110,7 +120,7 @@ type repositoryMutationCoordinator struct {
 	// coordinators leave it nil; tests set it before admitting concurrent work.
 	batchAdmissionHook func()
 	executor           repositoryMutationExecutor
-	readRepairExecutor func([]string, *ReadRepairObservation) (*IndexResult, error)
+	observedExecutor   func([]string, *ReadRepairObservation, *repositorySourceEditReads) (*IndexResult, error)
 	// outputGeneration wraps ONE executed coalesced batch in an
 	// output-generation receipt. The coalescing lane, not the queuing caller,
 	// is the mutation entry point here: many callers merge into one execution,
@@ -133,13 +143,12 @@ type repositoryMutationCoordinator struct {
 	pending             repositoryMutationScope
 	waiters             []*repositoryMutationWaiter
 	readRepairPending   bool
+	sourceEditPending   bool
 	laneTelemetry       repositoryLaneTelemetry
 }
 
 func newRepositoryMutationCoordinator(executor repositoryMutationExecutor) *repositoryMutationCoordinator {
-	lane := make(chan struct{}, 1)
-	lane <- struct{}{}
-	return &repositoryMutationCoordinator{lane: lane, executor: executor}
+	return &repositoryMutationCoordinator{executor: executor}
 }
 
 func (c *repositoryMutationCoordinator) reconcile(
@@ -165,30 +174,9 @@ func (c *repositoryMutationCoordinator) reconcileObserved(
 		request := *readRepair
 		waiter.readRepair = &request
 	}
-	c.mu.Lock()
-	if c.closed {
-		c.mu.Unlock()
-		return nil, errRepositoryMutationCoordinatorClosed
-	}
-	if c.bareOwner != nil || c.untrackAdmission != nil {
-		c.mu.Unlock()
-		return nil, errRepositoryUntrackInProgress
-	}
-	if err := c.pending.merge(paths); err != nil {
-		c.mu.Unlock()
+	if err := c.enqueueReconcile(ctx, paths, waiter); err != nil {
 		return nil, err
 	}
-	c.requestedGeneration++
-	waiter.generation = c.requestedGeneration
-	c.waiters = append(c.waiters, waiter)
-	c.readRepairPending = c.readRepairPending || waiter.readRepair != nil
-	if !c.running {
-		c.running = true
-		c.workCount++
-		go c.drain()
-	}
-	c.mu.Unlock()
-
 	select {
 	case outcome := <-waiter.done:
 		return outcome.result, outcome.err
@@ -197,6 +185,41 @@ func (c *repositoryMutationCoordinator) reconcileObserved(
 		// not abandon disk reconciliation or the dirty follow-up generation.
 		return nil, ctx.Err()
 	}
+}
+
+func (c *repositoryMutationCoordinator) enqueueReconcile(ctx context.Context, paths []string, waiter *repositoryMutationWaiter) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closed {
+		return errRepositoryMutationCoordinatorClosed
+	}
+	if c.bareOwner != nil || c.untrackAdmission != nil {
+		return errRepositoryUntrackInProgress
+	}
+	if waiter.sourceEdit != nil {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+	}
+	if err := c.pending.merge(paths); err != nil {
+		return err
+	}
+	c.requestedGeneration++
+	waiter.generation = c.requestedGeneration
+	c.waiters = append(c.waiters, waiter)
+	c.readRepairPending = c.readRepairPending || waiter.readRepair != nil
+	c.sourceEditPending = c.sourceEditPending || waiter.sourceEdit != nil
+	if waiter.sourceEdit != nil {
+		// An edit is waiting on this batch now: a drain already queued for
+		// the lane moves to the interactive queue.
+		c.promoteDrainLocked()
+	}
+	if !c.running {
+		c.running = true
+		c.workCount++
+		go c.drain()
+	}
+	return nil
 }
 
 func (c *repositoryMutationCoordinator) drain() {
@@ -213,16 +236,34 @@ func (c *repositoryMutationCoordinator) drain() {
 		if batchMutationGate != nil {
 			batchMutationGate.RLock()
 		}
-		c.noteLaneWait(-1, 1)
+		// The drain queues as interactive while a source edit waits on its
+		// batch, background otherwise. Its wait is not cancellable: admission
+		// is durable even if every submitting caller stops waiting.
+		c.mu.Lock()
+		c.laneTelemetry.batchWaiting--
+		c.laneTelemetry.laneWaiting++
 		waitingSince := time.Now()
-		<-c.lane
+		priority := repositoryLaneBackground
+		if c.sourceEditPending {
+			priority = repositoryLaneInteractive
+		}
+		laneWaiter := c.enqueueLaneLocked(priority)
+		c.drainLaneWaiter = laneWaiter
+		c.mu.Unlock()
+		if laneWaiter != nil {
+			<-laneWaiter.ready
+		}
 
 		c.mu.Lock()
+		c.drainLaneWaiter = nil
+		if laneWaiter != nil {
+			priority = laneWaiter.priority
+		}
 		if len(c.waiters) == 0 {
 			c.laneTelemetry.laneWaiting--
 			c.running = false
+			c.handoffLaneLocked()
 			c.mu.Unlock()
-			c.lane <- struct{}{}
 			if batchMutationGate != nil {
 				batchMutationGate.RUnlock()
 			}
@@ -234,11 +275,13 @@ func (c *repositoryMutationCoordinator) drain() {
 		c.waiters = nil
 		readRepairPending := c.readRepairPending
 		c.readRepairPending = false
+		sourceEditPending := c.sourceEditPending
+		c.sourceEditPending = false
 		executor := c.executor
-		readRepairExecutor := c.readRepairExecutor
+		observedExecutor := c.observedExecutor
 		outputGeneration := c.outputGeneration
 		authorityRequired := c.authorityRequired
-		c.beginLaneTenureLocked(OutputEntryRepositoryReconcileLane, waitingSince)
+		c.beginLaneTenureLocked(OutputEntryRepositoryReconcileLane, priority, waitingSince)
 		c.laneTelemetry.tenant.batch = &repositoryLaneBatch{requests: len(waiters), paths: len(paths), full: paths == nil}
 		c.mu.Unlock()
 
@@ -246,14 +289,18 @@ func (c *repositoryMutationCoordinator) drain() {
 		if readRepairPending {
 			observation = newRepositoryReadRepairObservation(generation, paths, waiters)
 		}
+		var sourceEdits repositorySourceEditBatch
+		if sourceEditPending {
+			sourceEdits = captureRepositorySourceEditBatch(waiters)
+		}
 		if observation != nil {
-			if readRepairExecutor != nil {
-				executor = func(paths []string) (*IndexResult, error) {
-					return readRepairExecutor(paths, observation)
-				}
-			}
 			observation.started = time.Now()
 			observation.beginPhaseAccounting()
+		}
+		if observedExecutor != nil && (observation != nil || sourceEdits.reads != nil) {
+			executor = func(paths []string) (*IndexResult, error) {
+				return observedExecutor(paths, observation, sourceEdits.reads)
+			}
 		}
 		outcome := executeRepositoryMutationUnderAuthority(
 			outputGeneration, authorityRequired, executor, paths)
@@ -268,8 +315,7 @@ func (c *repositoryMutationCoordinator) drain() {
 				observation.acceptedBlobSHA = ""
 			}
 		}
-		c.endLaneTenure()
-		c.lane <- struct{}{}
+		c.releaseLane()
 		if batchMutationGate != nil {
 			batchMutationGate.RUnlock()
 		}
@@ -281,7 +327,12 @@ func (c *repositoryMutationCoordinator) drain() {
 		c.mu.Unlock()
 		completeRepositoryReadRepair(observation, waiters)
 		for _, waiter := range waiters {
-			waiter.done <- outcome
+			if edit := waiter.sourceEdit; edit != nil {
+				edit.done <- sourceEdits.result(edit, outcome)
+				close(edit.done)
+			} else {
+				waiter.done <- outcome
+			}
 		}
 	}
 }
@@ -477,18 +528,13 @@ func (c *repositoryMutationCoordinator) runExclusiveMode(
 	c.noteLaneWait(-1, 1)
 	waitingSince := time.Now()
 	laneTiming := beginCanonicalLaneWait(ctx)
-	select {
-	case <-ctx.Done():
-		c.noteLaneWait(0, -1)
-		return ctx.Err()
-	case <-c.lane:
-		laneTiming.canonicalLaneAcquired()
+	priority := repositoryLanePriorityFor(ctx, holder)
+	if err := c.acquireLane(ctx, priority); err != nil {
+		return err
 	}
-	c.beginLaneTenure(holder, waitingSince)
-	defer func() {
-		c.endLaneTenure()
-		c.lane <- struct{}{}
-	}()
+	laneTiming.canonicalLaneAcquired()
+	c.beginLaneTenure(holder, priority, waitingSince)
+	defer c.releaseLane()
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -604,10 +650,12 @@ func (mi *MultiIndexer) repositoryMutationCoordinator(repoPrefix string) *reposi
 		coordinator = newRepositoryMutationCoordinator(func(paths []string) (*IndexResult, error) {
 			return mi.incrementalReindexRepoRaw(repoPrefix, paths)
 		})
-		coordinator.readRepairExecutor = func(paths []string, observation *ReadRepairObservation) (*IndexResult, error) {
-			return mi.incrementalReindexRepoRawMode(repoPrefix, paths, incrementalPathMode{
-				detectDeletions: true, readRepair: observation, publication: observation.collector,
-			})
+		coordinator.observedExecutor = func(paths []string, observation *ReadRepairObservation, edits *repositorySourceEditReads) (*IndexResult, error) {
+			mode := incrementalPathMode{detectDeletions: true, readRepair: observation, sourceEditReads: edits}
+			if observation != nil {
+				mode.publication = observation.collector
+			}
+			return mi.incrementalReindexRepoRawMode(repoPrefix, paths, mode)
 		}
 		// Attach before publishing the slot: every execution through this stable
 		// lane must participate in the owning MultiIndexer's batch transition.
@@ -785,8 +833,10 @@ func (mi *MultiIndexer) TryRepositoryMutationLanesFor(holder OutputMutationEntry
 }
 
 // tryExclusive is runExclusiveMode's admission without waiting: the batch
-// gate's read side, then the lane, each only if free. holder is recorded as
-// the lane's tenant until the release.
+// gate's read side, then the lane, each only if free. The lane is free only
+// when it is idle with nobody queued, so a try never passes a queued caller.
+// holder is recorded as the lane's tenant, in the background class, until the
+// release.
 func (c *repositoryMutationCoordinator) tryExclusive(holder OutputMutationEntry) (func(), bool) {
 	c.mu.Lock()
 	if c.closed || c.bareOwner != nil || c.untrackAdmission != nil {
@@ -800,19 +850,19 @@ func (c *repositoryMutationCoordinator) tryExclusive(holder OutputMutationEntry)
 		c.finishWork()
 		return nil, false
 	}
-	select {
-	case <-c.lane:
-	default:
+	c.mu.Lock()
+	if !c.tryTakeLaneLocked() {
+		c.mu.Unlock()
 		if gate != nil {
 			gate.RUnlock()
 		}
 		c.finishWork()
 		return nil, false
 	}
-	c.beginLaneTenure(holder, time.Time{})
+	c.beginLaneTenureLocked(holder, repositoryLaneBackground, time.Time{})
+	c.mu.Unlock()
 	return func() {
-		c.endLaneTenure()
-		c.lane <- struct{}{}
+		c.releaseLane()
 		if gate != nil {
 			gate.RUnlock()
 		}
@@ -1286,6 +1336,10 @@ const (
 	// primary files a failed mutation left in flight, under the repository
 	// lane it took itself.
 	OutputEntryContractRepair OutputMutationEntry = "indexer.ContractStuckRepair.repairHeld"
+	// OutputEntryLaneContentionSeam is the test seam's background contender
+	// (LaneContentionEnv). It holds the lane and writes nothing; it is named
+	// so its tenures show under their own kind in the lane status.
+	OutputEntryLaneContentionSeam OutputMutationEntry = "indexer.laneContentionSeam"
 )
 
 // outputMutationEntryKinds is the registry. An entry that is absent here cannot
@@ -1311,6 +1365,7 @@ var outputMutationEntryKinds = map[OutputMutationEntry]OutputGenerationKind{
 	OutputEntryEnrichmentCorpus:        OutputGenerationLegacy,
 	OutputEntryContractBaseline:        OutputGenerationLegacy,
 	OutputEntryContractRepair:          OutputGenerationLegacy,
+	OutputEntryLaneContentionSeam:      OutputGenerationLegacy,
 }
 
 // OutputMutationTarget is the one output generation and owner a mutation
@@ -2309,17 +2364,17 @@ func (idx *Indexer) withOutputGenerationSource(
 // Complete; that residual case is the reporting half, and its caller gets the
 // refusal so the work is retried rather than reported as fulfilled.
 func runUnderOutputReceipt(receipt *OutputMutationReceipt, fn func() error) error {
+	// Release the source gate even when the caller recovers a storage panic.
+	// Abandon is a no-op after Complete settles the receipt.
+	defer receipt.Abandon()
 	if fn == nil {
-		receipt.Abandon()
 		return nil
 	}
 	if receipt.Superseded() {
-		receipt.Abandon()
 		return fmt.Errorf("%w: entry %q owner %q generation %d was taken over before its payload started",
 			ErrOutputMutationReceiptSuperseded, receipt.Entry(), receipt.Target().OwnerKey, receipt.Target().Generation)
 	}
 	if err := fn(); err != nil {
-		receipt.Abandon()
 		return err
 	}
 	return receipt.Complete()

@@ -19,6 +19,9 @@ on:
       - "scripts/install.sh"
       - "scripts/install.ps1"
 
+permissions:
+  contents: read
+
 jobs:
   posix-syntax:
     # Cheap pre-check: catch bashisms before we spin up the full matrix.

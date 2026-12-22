@@ -1,10 +1,32 @@
 # CI test selection
 
-Pull requests normally run every test in each affected Go package, including
-transitive reverse dependencies through ordinary imports, internal test imports,
-and external test imports. A test-only edit still selects its complete package
-and reverse dependents. This is a conservative package trial, not test-name
-selection. Pushes to `main`, the nightly run and manual `workflow_dispatch`
+Pull requests normally run every test in each affected Go package. Selection
+follows ordinary imports from changed production packages back to all
+transitive consumers. It also runs packages whose internal or external tests
+import anything in that set. Verified test-only edits select the complete
+owning package without making it a changed library. Changing both kinds of
+files keeps the full production selection.
+
+For example, if B's tests import A and C imports B, changing A runs A and B
+but does not by itself select C. If B also depends on A in production, C runs
+too. Every Go change selects `internal/graph` on targets with selected packages:
+`TestSchemaParityAudit` scans all Go sources, including test files in packages
+with no importers. When selection stops at a test import it also keeps the
+`internal/daemon` source audit. Neither audit propagates to further importers.
+If either audit package is missing from a target that needs it, the planner
+requests full testing and names the missing package and target.
+
+Two CLI tests also read files outside their package. Changes to non-test
+`internal/agents/*/*.go` files select `cmd/gortex` for the doctor registration
+check. Changes to `docs/agents.md` or `docs/skills.md` select it for the adapter
+count check, even on docs-only PRs. For either document alone, the default test
+matrix runs `rest-cli-bench` on Linux and Windows. The manifest lists the CLI
+as eligible on macOS too, but only the final matrix schedules jobs; `ci:macos`
+adds the macOS row. These checks do not propagate to further importers.
+On mixed PRs, audits only supplement targets with selected packages
+so a macOS-only change still gets a macOS job.
+
+Pushes to `main`, the nightly run and manual `workflow_dispatch`
 runs use the full cross-platform suite; see [Deep runs](#deep-runs) for the two
 pieces a plain push leaves to the nightly run. Manual runs also retain the
 extended parser stress gate.
@@ -108,9 +130,12 @@ select macOS on their own. A path is macOS-sensitive when it is:
 - `go.mod`, `go.sum`, `go.work` and `go.work.sum` at any depth;
 - `.github/workflows/`, `scripts/ci-*/` and `internal/citest/`.
 
-One case still selects macOS without a request: when every selected package
-builds only on macOS, the plan keeps the macOS rows, because no other job
-would test the change.
+One case still selects macOS without a request: when a selected package builds
+only on macOS, the plan keeps the macOS rows and names the package, even if the
+same PR also changes portable packages, because no other job would build it.
+This check works per package. It can't see macOS-only code inside a portable
+package, or run when the plan falls back to the full suite; the path list above
+and the `ci:macos` label cover those cases.
 
 `test-selection.json` records the decision as
 `macos: {selected, reason, label, matched_paths}`, and the job summary lists the
@@ -133,11 +158,28 @@ package appears in supported build metadata. Added or modified Markdown under
 `docs/` may be omitted from the Go closure only after qualification: canonical
 paths, ordinary tracked file modes, regular UTF-8 text without symlink ancestors,
 and no embedded, containing-package or nested-module input ownership. Unknown
-ownership remains full. A mixed Go/docs change keeps the same reverse dependency
-closure as the Go changes alone. Verified docs-only changes produce a sealed,
-explicit empty test selection; builds, lint, smoke and security remain enabled.
+ownership remains full. Except for the two adapter-count documents above,
+qualified Markdown under `docs/` adds no packages to a mixed change. Changes
+only to such documentation can skip product jobs under the narrower rule below.
 
-It requests the full suite for:
+An added or modified `bench/<package>/README.md` in an audited benchmark
+package (for example, `bench/load`) **selects that package** and its reverse
+dependents, even when only the README changes. The summary names the owner.
+The tracked text and ancestor checks still apply. The containing directory must
+have one root-module owner across all supported OS and race builds, and no
+production, test or external-test embed may use the README. A new benchmark
+directory needs a check for readers outside the import graph before it can
+qualify. Other Markdown under `bench/` and unknown inputs such as a schema
+still force full testing. To recover from a missed reader, use `ci:full` and
+rerun the whole workflow, then remove the directory from eligibility.
+
+The `_test.go` suffix alone is not enough. An added or modified regular tracked
+file must appear in `TestGoFiles` or `XTestGoFiles` with one consistent owner
+in the supported builds that include it. Unsupported, ambiguous, generated or
+embedded files and changes to shared fixtures still request full testing.
+Ordinary Go files in test helper packages still propagate to their consumers.
+
+The selector requests the full suite for:
 
 - Deleted/renamed/copied files, including both old and new paths. It does not
   infer old dependencies from a head-only graph.
@@ -150,6 +192,84 @@ It requests the full suite for:
 - Missing comparison revisions, missing Git objects, failed/incomplete Go
   metadata, unsupported Go flags/workspaces/experiments, or differing normal and
   race-tagged package censuses.
+
+### When documentation can skip product jobs
+
+The plan publishes a sealed `scope` and reason in `test-selection.json` and
+reports both in the job summary. The default is `standard`. Only a verified,
+**nonempty** PR diff made entirely of qualifying Markdown under `docs/` can
+receive `docs-only`. No packages or test rows may be selected. The CLI reads
+`docs/agents.md` and `docs/skills.md` to check adapter counts, so either file
+keeps standard checks. Root and package READMEs do not qualify. Neither do
+empty comparisons, mixed changes, incomplete PR metadata, Dependabot updates,
+`ci:macos`, `ci:full` or `CI_FULL_TESTS=true`.
+
+For `docs-only`, the plan still runs the selector, runner and result-gate
+fixtures and publishes the manifest. **CI result** requires that plan to
+succeed and the product jobs to be explicitly skipped: package tests, runtime
+smoke, native, static and tagged builds, lint (including edit-loop seeds), and
+microbenchmarks. Independent security and performance workflows keep their
+own triggers. For standard changes the product jobs wait for the plan, then run
+under the usual event and test-selection rules.
+
+Use `ci:full` and rerun the entire workflow if a document has an unrecognized
+consumer. To roll back the exemption, restore standard scheduling and its
+result-gate requirements together; do not remove package selection.
+
+### Standalone load client changes
+
+A verified PR can receive `bench-only`
+only if every change is an added or modified ordinary Go input to the
+`bench/load` command. The same client must own the files and have tests in
+all supported builds, with and without race detection. The only other allowed
+package is the repository-wide `internal/graph` schema audit. When selected,
+it requires both native `rest` rows. A change to graph itself never qualifies.
+
+This scope keeps the complete client tests in `rest-cli-bench` on Linux
+(with race detection) and Windows. Lint, formatting, module checks, edit-loop
+seeds and the separate security and performance workflows are unchanged.
+The product builds, CLI wiring smoke and unrelated parser/query/graph
+microbenchmarks are skipped. A green run does not certify performance or a
+change to scoring methodology.
+
+Report writers are inputs to `bench/check-budgets` without a Go import, so
+filenames containing `report` retain standard checks. The same applies to
+platform-specific or build-tagged files, fixtures, schemas, seeds, golden files,
+package READMEs, other benchmarks, product changes and platform or full-suite
+requests. Uncertain discovery still falls
+back to full testing. The scope and reason are sealed in `test-selection.json`
+and reported in the job summary. The result gate requires both native rows,
+successful tests and lint, and the exact skips. Use `ci:full` and rerun the
+whole workflow if an input was missed. To remove the exemption, restore
+standard scheduling and gate requirements together, leaving selection intact.
+
+### PR microbenchmarks
+
+The `benchmark` job runs one iteration of every benchmark in
+`internal/parser/languages`, `internal/query` and `internal/graph` together.
+Run it locally with `go run ./scripts/ci-test --benchmark`. It is not a
+performance measurement or a release gate.
+
+On a standard affected PR, CI can omit this job only for verified test-only
+edits outside those packages. The Linux package census must cover every
+benchmark package. The graph schema audit still runs in the test matrix;
+it is not itself a benchmark input. Changes to graph's own tests, any other
+benchmark package, shared code or test helpers keep the whole command.
+
+Query benchmarks index the checkout itself, not just imported packages.
+Even unrelated production Go and Markdown can change their input. The
+audited `.gortex.yaml` excludes `**/*_test.go`; recheck that exclusion and
+any overriding includes before accepting a new configuration for skips.
+An unrecognized configuration, changed build constraints, an empty diff,
+macOS selection or a full PR keeps the job. The `docs-only` and `bench-only`
+exemptions above take precedence. Non-PR events still omit the job.
+
+The summary and sealed manifest record the decision and reason. **CI result**
+requires exactly success or an authorized skip. If in doubt, use `ci:full`
+and rerun the whole workflow. To roll back, restore the standard PR job and
+the corresponding result requirement together.
+
+### Comparison and package discovery
 
 `scripts/ci-select` (using the shared `internal/citest` package) selects changes
 relative to the first parent of the verified PR merge checkout. It verifies the
@@ -165,9 +285,10 @@ selection. The manifest records that tested merge as its head and the verified
 first parent as its comparison base. NUL-delimited Git status records preserve
 unusual path names and rename pairs. It obtains `go list -json` metadata without `-test` for
 Linux amd64, macOS arm64 and Windows amd64, all with cgo enabled. Normal and race
-metadata are conservatively unioned. Traversal includes dependency nodes reached
-through test imports, including local replacement modules that connect two root
-packages. Discovery uses `-mod=readonly` and disposable copies of the module and
+metadata are conservatively unioned. Ordinary dependencies of test helpers,
+including local replacement modules, participate in the production traversal
+before direct test consumers are added. Discovery uses `-mod=readonly` and
+disposable copies of the module and
 checksum files, preserving relative replacements without modifying module inputs.
 It does not compile the dependency grammars for discovery.
 
@@ -176,17 +297,39 @@ in the job summary and uploads the manifest. Native jobs verify manifest
 integrity/completeness, exact checkout revision, toolchain, native
 GOOS/GOARCH/CGO context and package census before filtering. Planning uncertainty
 produces an explicit full plan; an unexpected planner failure blocks CI. A
-legitimate zero-package plan is explicit and still gets builds, lint and runtime
-smoke checks. It cannot substitute for a failed plan.
+legitimate zero-package plan is explicit. It still gets builds, lint and runtime
+smoke checks unless its scope is `docs-only`. It cannot substitute for a failed
+plan.
 
-## Test build cache
+## Go caches
+
+In `ci.yml`, pull requests (including forks) and manual runs restore caches
+but never save them. A miss runs the same commands from scratch. Only pushes
+and scheduled runs on `main` can populate caches. Other workflows have their
+own policies.
+
+- `plan` saves a small `go-plan-` cache, separate from product builds. The
+  final `CI result` tool uses no cache.
+- `build-native` saves `go-build-` on Windows and macOS. `build-linux-static`
+  saves it on Linux, where lint, tagged builds and microbenchmarks also
+  restore it. Build tags share one archive; Go checks individual build inputs.
+- Both keys include OS, architecture, the running Go version and a hash of
+  `go.mod` and `go.sum`. Only a successful producer saves on a miss. The
+  linter's own cache uses its action's refresh interval and the same trusted
+  runs; the PR formatting pass does not manage a second cache.
+
+The race smoke and manual parser stress jobs read the Linux `go-test-`
+cache without refreshing it.
 
 Test jobs restore one Go build and module cache per OS. Only `main` saves it:
 the `mcp` job, which compiles the most test code on every OS, saves a new entry
 on the first push or nightly run of each day (key: OS, architecture, Go
 version, `go.sum` hash and UTC date). A run that was cancelled or never reached
 the test step does not save. Pull requests restore it and never save their own,
-so PR entries cannot evict `main`'s cache.
+so these jobs do not compete with `main` for cache space.
+
+If cold builds regress, revert the affected cache steps in `ci.yml` and
+their policy check. A full test selection does not change cache behavior.
 
 ## Test partitions
 
@@ -205,16 +348,61 @@ and a pull request without `ci:macos` or `ci:full` runs at most 12.
 `go run ./scripts/ci-test --check-workflow .github/workflows/ci.yml` checks that
 each target covers every group exactly once.
 
+## Test file shards
+
+Compiling `internal/indexer` or `internal/mcp` together with all of its
+in-package tests peaks at about 5.6 GB in one compiler process, which swaps on
+the 7 GB macOS runners. Their test files are therefore split into two file
+shards, and each shard build compiles only its own half: about 4.4 GB for the
+indexer and 4.6 GB for MCP. A file for shard k of group `<group>`
+(`indexer` or `mcp`) starts with:
+
+```go
+//go:build !gortex_<group>_sharded || gortex_<group>_shard<k>
+```
+
+A shard build uses `-tags gortex_<group>_sharded,gortex_<group>_shard<k>`: the
+package, every untagged test file and the files tagged for shard k. It runs
+every test in that binary, except that shards after the first skip the tests
+defined in untagged files, which shard 1 runs. A build without the tags, such
+as a plain `go test ./internal/mcp` or the macOS `indexer-race` job, still
+compiles and runs every test.
+
+- The indexer has one partition per file shard: `indexer:<k>/2` builds and runs
+  shard k.
+- `mcp` stays one job. It builds and runs shard 1, then shard 2, each with its
+  own binary and its own `mcp:<k>/2` log label. The job's budget and reruns
+  cover both.
+
+Each shard's log line ends with `file shard, N untagged test files in every
+shard`. Shards that are not numbered from 1 without gaps, or a partition count
+other than the number of file shards, fail the job before it builds.
+
+- A new test file works untagged: it compiles into every shard and its tests
+  run in shard 1. Tag it for one shard to keep the shards lean.
+- A declaration that another test file uses must live in an untagged file,
+  normally `<base>_shared_test.go` next to `<base>_test.go`. The same holds for
+  `init`, `TestMain` and package variables initialized by a call, which every
+  shard needs. Otherwise another shard's build fails with `undefined: <name>`.
+  Check each shard with
+  `go vet -tags gortex_<group>_sharded,gortex_<group>_shard<k> ./internal/<group>`.
+- Files with their own build constraint (`linux`, `windows`, `race`,
+  `performance` and so on) or a GOOS/GOARCH file name suffix stay untagged.
+
+Files were assigned to shards greedily by test duration: the indexer's by the
+duration table below, MCP's by the times of a local run, as the table has no
+`mcp` group. Packages without file shards split their tests by name instead.
+
 ## Shard balance
 
-Both indexer shards plan the same split by measured time, not by test count.
+Shards split by name plan the same split by measured time, not by test count.
 `internal/citest/durations.json` holds each indexer test's measured seconds
 (the median of the CI observations the table was made from). The runner deals
 the tests longest first, each to the shard with the least time so far, then
 splits each shard into batches the same way and hands the longest batch out
 first. The split uses whole milliseconds and the same checked-in table on
 every OS, so on each target the two shards run every compiled test exactly
-once. A test the table does not know, such as one added since the table was
+once. File shards use the table only for their batches. A test the table does not know, such as one added since the table was
 made, weighs the table's mean for its package. Packages the table does not
 cover (`mcp`, `store`) keep batches of equal test count. Each job log prints
 the shard's planned time: `runs N tests (Ss by the duration table)`.
@@ -256,6 +444,20 @@ globals, environment or files) passes when it reruns alone, so it shows up as
 flaky rather than as a failure. Treat a recurring flaky title as a bug: its
 first-attempt output names the batch it failed in.
 
+The **Isolated reruns** section appears only when a partition attempts a
+retry, even if it cannot start. It shows the total number of rerun processes,
+elapsed time and the ten most expensive attempts. The job log lists every
+attempt. Each row identifies a single test, a whole batch by its
+original log tag, or a whole package by its rerun log tag. Time includes process
+startup and, for a package, any build work in `go test`. The budget left is
+measured when the process finishes. A cancelled process counts up to its exit;
+an attempt blocked before launch costs zero. Neither first attempts nor the
+individual test durations inside a rerun are added to the total.
+
+Use these costs to prioritize investigation. Passing alone does not establish
+whether the defect is in the test or the product. Reverting the reporting change
+leaves retry policy, deadlines and the CI result gate unchanged.
+
 The job log line `runs N tests (Xs by the duration table; M tests not in it)`
 says how many tests the table does not know yet; regenerate the table when M
 grows.
@@ -270,19 +472,29 @@ indexer is selected on a pull request that runs macOS, or in any deep run, the
 independent macOS `indexer-race` job runs the watcher tests under race
 detection.
 
-A small Linux race smoke uses the existing production wiring tests
+For standard affected PRs, a small Linux race smoke uses the existing production wiring tests
 `TestDaemon_EndToEnd_ToolHandlerCanReturnItsDispatchSlot` and
 `TestComposeWiresTheLeaseManagerIntoTheRESTSurface` to supplement imports with
-runtime handler/transport coverage. All-OS default builds remain enabled (Linux
-in the existing `build-onnx` job), along with static/tagged builds, complete lint,
-module tidiness, CGO flag checks, benchmarks and the separate security workflows.
+runtime handler/transport coverage. Standard CI retains all-OS default builds
+(Linux in `build-onnx`), static/tagged builds, complete lint, module tidiness,
+CGO flag checks and [input-dependent PR microbenchmarks](#pr-microbenchmarks).
 
 Only full-suite Linux coverage goes to Codecov. Affected-run coverage is kept in
 explicitly named `affected-coverage-*` artifacts and is never presented as
 whole-repository coverage. The stable **CI result** job checks the planner,
-planned test execution, smoke and unchanged build/lint gates, and rejects failed,
-cancelled, or unexpectedly skipped work. It does not replace separate security
+scope and expected job outcomes. It rejects missing or contradictory decisions,
+failed, cancelled, or unexpectedly skipped work. It does not replace separate security
 checks or change administrative rulesets.
+
+One exception: when a `test` or `build-native` macOS row never ran because
+GitHub could not give it a runner, the gate does not count it as a failure.
+GitHub reports these rows as "The job was not acquired by Runner of type
+hosted" during macOS capacity shortages. The gate lists the run's jobs and
+accepts the need only when every row that did not succeed is a macOS row that
+was cancelled with no runner and no steps. It then prints a warning naming
+those rows. A macOS row that started and then failed or was cancelled still
+fails the gate, as does a row on any other OS or any other job. If the job list
+cannot be read, the gate stays strict.
 
 ## Validation and expected scope
 
@@ -302,9 +514,23 @@ and affected modes and compares the executed tests. Additional fixtures verify
 first-failure evidence, retry scope, cancellation and owned-child cleanup.
 Run these tests with `go test ./internal/citest ./scripts/ci-result`.
 
-Representative package/job selections on the implementation tree (203 root Go
-packages per target, when the full layout had 12 test jobs) are shown below. These counts describe planned work, not
-measured speedups; setup and compilation costs remain.
+### Checking for tests outside the import graph
+
+When changing selection or adding a cross-package check, search Go tests and
+helpers for module-root lookups, tree walks, globs, parent-relative reads and
+source parsing. Trace the paths back to the actual inputs; exclude temporary
+fixtures and distinguish benchmarks from tests run in CI. Compare each input's
+ordinary import closure and direct test consumers with the package that reads
+it. For example, the MCP hook-registration check reads hook sources, but MCP
+already tests against hooks directly. Repository-wide schema, staging-store and
+session-log checks have no such guarantee. Keep unrepresented readers in the
+selection and exercise the missing edge with a failing fixture. A source search
+cannot prove that every dynamic file dependency is covered.
+
+Historical selections before test-only edits were separated from production
+changes (203 root Go packages per target, when the full layout had 12 jobs)
+are shown below. These counts describe planned work, not measured speedups;
+setup and compilation costs remain.
 
 | Changed input | Packages per OS | Test jobs / full 12 |
 | --- | ---: | ---: |

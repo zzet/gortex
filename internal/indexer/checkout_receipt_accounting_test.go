@@ -1,3 +1,5 @@
+//go:build !gortex_indexer_sharded || gortex_indexer_shard2
+
 package indexer
 
 import (
@@ -8,24 +10,6 @@ import (
 
 	"github.com/zzet/gortex/internal/gitstate"
 )
-
-// requireCheckoutBackgroundRefusal checks a record's B is the frozen refusal
-// of a checkout ticket, in that ticket's domain, under the record's current key.
-func requireCheckoutBackgroundRefusal(t *testing.T, label string, record *PublicationPhaseRecord, ticket uint64, accepted string) {
-	t.Helper()
-	winner, refusal := record.CoalescedPublicationEvidence()
-	want := RequestedBackgroundUnavailable{
-		PublicationKey: record.Key(), Scope: "requested_background_observation", Reason: "serving_attempt_binding_mismatch",
-		RequestedGeneration: ticket, LastObservedGeneration: ticket, ObservedNativeHandoffs: 0,
-		BindingPredicate: "checkout_refresh_cycle", BackgroundStage: "returned", AcceptedAttemptStage: accepted,
-	}
-	if winner != nil || refusal == nil || *refusal != want {
-		t.Fatalf("%s: B = %+v (winner %+v), want %+v", label, refusal, winner, want)
-	}
-	if background := record.RequestedBackground(); background != nil {
-		t.Fatalf("%s: a checkout ticket has no measured B window: %+v", label, background)
-	}
-}
 
 // A checkout ticket's completion records the cycle that served it as P, and
 // the frozen refusal of a requested-background binding as B. The cycle's
@@ -42,7 +26,14 @@ func TestCheckoutPublicationRecordsServingCycleAndBackgroundRefusal(t *testing.T
 	}
 	cycle, completed := origin.Add(2*time.Millisecond), origin.Add(9*time.Millisecond)
 
-	owed := open("owed", 4)
+	// Two cycles at the serving cycle's instant did not owe the ticket: one ran
+	// before the record was bound, one stopped its range below the ticket.
+	// Neither was a try of it, so P is still the ticket's first.
+	owed := recorder.Begin("checkout", "owed", PublicationSourceMCPEdit, origin)
+	recorder.markCheckoutThroughAt("checkout", 3, PublicationCycleStarted, cycle)
+	owed.BindTicket(4)
+	recorder.markCheckoutThroughAt("checkout", 3, PublicationCycleStarted, cycle)
+	recorder.markCheckoutThroughAt("checkout", 4, PublicationCycleStarted, cycle)
 	owed.recordCheckoutPublication(4, cycle, completed)
 	window := owed.Snapshot().EditTimings().Window
 	p := window.PatchAccounting

@@ -694,6 +694,21 @@ func generationReadProbes() []genProbe {
 		{name: "FindNodesByNamesInRepoLanguages", run: func(t *testing.T, s *Store) []string {
 			return nodeSliceMapTokens(s.FindNodesByNamesInRepoLanguages(genReadProbeNames(), genReadRepo, []string{"go"}))
 		}},
+		{name: "CheckedNameReads", run: func(t *testing.T, s *Store) []string {
+			global, err := s.FindNodesByNamesContext(t.Context(), genReadProbeNames())
+			if err != nil {
+				t.Fatal(err)
+			}
+			scoped, err := s.FindNodesByNamesInRepoLanguagesContext(t.Context(), genReadProbeNames(), genReadRepo, []string{"go"}, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			every, err := s.FindNodesByNamesInRepoLanguagesContext(t.Context(), genReadProbeNames(), genReadRepo, nil, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return append(append(nodeSliceMapTokens(global), nodeSliceMapTokens(scoped)...), nodeSliceMapTokens(every)...)
+		}},
 		{name: "FindNodesByResolverNameScopes", run: func(t *testing.T, s *Store) []string {
 			scopes := []graph.ResolverNameScope{
 				{RepoPrefix: genReadRepo, Languages: []string{"go"}, Names: genReadProbeNames()},
@@ -739,6 +754,9 @@ func generationReadProbes() []genProbe {
 		}},
 		{name: "FindNodesByNamesExcludingKinds", run: func(t *testing.T, s *Store) []string {
 			return nodeSliceMapTokens(s.FindNodesByNamesExcludingKinds(genReadProbeNames(), []graph.NodeKind{graph.KindParam, graph.KindLocal}))
+		}},
+		{name: "FindNodesByNamesInRepoLanguagesExcludingKinds", run: func(t *testing.T, s *Store) []string {
+			return nodeSliceMapTokens(s.FindNodesByNamesInRepoLanguagesExcludingKinds(genReadProbeNames(), genReadRepo, []string{"go"}, []graph.NodeKind{graph.KindParam, graph.KindLocal}))
 		}},
 		{name: "FindFileNodesBounded", run: func(t *testing.T, s *Store) []string {
 			got, err := s.FindFileNodesBounded(context.Background(), genReadFileA, graph.LocalizationNodeScope{}, 32)
@@ -2215,6 +2233,7 @@ func generationCapabilityChecklist() []capabilityCase {
 		{iface: (*graph.CheckedAllGenerationsRepoEvicter)(nil), skip: skipAdmin},
 		{iface: (*graph.CheckedEdgeCandidateLookup)(nil), probe: "GetEdgeCandidatesErr"},
 		{iface: (*graph.CheckedLightEdgeSequencer)(nil), probe: "EdgesLightSeqErr"},
+		{iface: (*graph.CheckedNameReader)(nil), probe: "CheckedNameReads"},
 		{iface: (*graph.AnalysisGenerationStore)(nil), skip: skipSidecar},
 		{iface: (*graph.AnalysisPageBinder)(nil), probe: "BindAnalysisPages"},
 		{iface: (*graph.AnalysisQueryStore)(nil), skip: skipSidecar},
@@ -2383,6 +2402,7 @@ func generationCapabilityChecklist() []capabilityCase {
 		{iface: (*graph.RepoFilePathReader)(nil), probe: "RepoProjections"},
 		{iface: (*graph.RepoLanguageCountReader)(nil), probe: "RepoProjections"},
 		{iface: (*graph.RepoLanguageFileCountReader)(nil), probe: "RepoProjections"},
+		{iface: (*graph.RepoLanguageNamesExcludingKindsFinder)(nil), probe: "FindNodesByNamesInRepoLanguagesExcludingKinds"},
 		{iface: (*graph.RepoLanguageNodeSummaryReader)(nil), probe: "GetRepoNodeSummariesByLanguage"},
 		{iface: (*graph.RepoLanguageSymbolCounter)(nil), probe: "CountRepoLanguageSymbols"},
 		{iface: (*graph.RepoLightNodeReader)(nil), probe: "RepoNodesLight"},
@@ -2422,6 +2442,7 @@ func generationCapabilityChecklist() []capabilityCase {
 		{iface: (*graph.UnresolvedFrontierCounter)(nil), probe: "CountUnresolvedFrontier"},
 		{iface: (*graph.ValueRefPlaceholderScanner)(nil), probe: "ValueRefPlaceholderEdges"},
 		{iface: (*graph.VectorSearcher)(nil), skip: skipSidecar},
+		{iface: (*graph.RepoWorkStore)(nil), skip: "generation-zero bookkeeping by design: reads answer from the in-process mirror and a derived handle writes through the base handle, so no handle has a generation of its own to isolate (see repo_work_outstanding.go)"},
 		{iface: (*graph.RepoSlugMismatchChecker)(nil), skip: "existence check over the handle's own rows (view_gen = ?); the fixture nodes carry no workspace or project stamps, so the two handles cannot be told apart by its answer"},
 		{iface: (*graph.WorkspaceSlugBackfiller)(nil), skip: skipWrite, writeFence: writerFamilyFence("workspace_slug_backfill")},
 		{iface: (*graph.WorkspaceSlugImpactBackfiller)(nil), skip: skipWrite, writeFence: writerFamilyFence("workspace_slug_backfill_with_impact")},

@@ -146,12 +146,24 @@ type batchProjectionFileView struct {
 
 type batchProjectionResponse struct {
 	batchAcknowledgementResponse
-	CommitSeq uint64                    `json:"commit_seq,omitempty"`
-	FileViews []batchProjectionFileView `json:"file_views,omitempty"`
+	CommitSeq    uint64                    `json:"commit_seq,omitempty"`
+	FileViews    []batchProjectionFileView `json:"file_views,omitempty"`
+	RecoveryHint string                    `json:"recovery_hint,omitempty"`
+}
+
+func (r batchProjectionResponse) referenceLine() string {
+	line := r.batchAcknowledgementResponse.referenceLine()
+	if r.RecoveryHint != "" {
+		line += "recovery_hint=" + r.RecoveryHint + "\n"
+	}
+	return line
 }
 
 func (s *Server) batchProjectionResponse(receipt batchTransactionReceipt) batchProjectionResponse {
 	response := batchProjectionResponse{batchAcknowledgementResponse: s.batchAcknowledgementResponse(receipt)}
+	if receipt.GraphStatus == "untracked" || (receipt.Status == "prepared" && receipt.DiskStatus == "unknown") {
+		response.RecoveryHint = "Replay identical changes with the same transaction_id to recover the original transaction."
+	}
 	if value, ok := s.batchTransactions.Load(receipt.TransactionID); ok {
 		if state, ok := value.(*batchTransactionState); ok {
 			state.mu.RLock()

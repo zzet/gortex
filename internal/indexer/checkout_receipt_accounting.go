@@ -61,7 +61,9 @@ func (p *PublicationPhaseRecord) recordCheckoutPublication(ticket uint64, cycleS
 		p.attemptWindow != nil || p.background != nil || p.backgroundUnavailable != nil || p.coalescedWinner.Value() != nil {
 		return
 	}
-	carried := false
+	// The count detects a carry: two cycles can start in one tick of a clock that steps
+	// in ticks. The instants only decide for a cycle_started marked outside markIfServed.
+	carried := p.owingCycles > 1
 	for _, mark := range p.marks {
 		if mark.phase == PublicationCycleStarted && mark.at.Before(cycleStarted) {
 			carried = true

@@ -168,6 +168,7 @@ func (e *PythonExtractor) Extract(filePath string, src []byte) (*parser.Extracti
 	seen := make(map[string]bool)
 	annotationSeen := make(map[string]bool)
 	imports := map[string]string{} // alias → module path
+	types := make(paramTypeDecls)
 	// relBound holds the names a relative import binds (`from . import a`,
 	// `from .pkg import b as c`). A call through one (`a.f()`) is
 	// module-qualified; any other unbound attribute call is on an object.
@@ -189,6 +190,7 @@ func (e *PythonExtractor) Extract(filePath string, src []byte) (*parser.Extracti
 			e.emitFunction(m, filePath, fileID, src, result, seen, annotationSeen)
 
 		case m.Captures["class.def"] != nil:
+			types.record(m.Captures["class.name"])
 			e.emitClass(m, filePath, fileID, src, result, seen, annotationSeen)
 
 		case m.Captures["import.def"] != nil:
@@ -288,6 +290,8 @@ func (e *PythonExtractor) Extract(filePath string, src []byte) (*parser.Extracti
 			}
 		}
 	})
+
+	types.bindParams(result, imports, "")
 
 	// Module-level variables are emitted only after the whole walk, so a
 	// class or function of the same name has already claimed the canonical

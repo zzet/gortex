@@ -123,9 +123,12 @@ func (s *Server) handleWinnowSymbols(ctx context.Context, req mcp.CallToolReques
 		s.sessionFor(ctx).recordSearch(c.TextMatch)
 	}
 
-	allowed, filterErr := s.resolveRepoFilter(ctx, req)
+	allowed, _, filterErr := s.resolveRepoFilter(ctx, req)
 	if filterErr != nil {
 		return mcp.NewToolResultError(filterErr.Error()), nil
+	}
+	for i, pp := range c.PathPrefix {
+		c.PathPrefix[i] = s.normalizeGraphPathPrefix(ctx, pp)
 	}
 
 	results := s.winnowSymbols(ctx, c, allowed)

@@ -345,6 +345,29 @@ func (p Policy) planMatrix(m Matrix, macOS bool) Matrix {
 	return out
 }
 
+// darwinOnly lists the selected packages that no Linux or Windows target builds.
+func (p Policy) darwinOnly(packages map[string][]string) []string {
+	elsewhere := set{}
+	for runner, names := range packages {
+		if !p.isDarwin(runner) {
+			for _, name := range names {
+				elsewhere.add(name)
+			}
+		}
+	}
+	only := set{}
+	for runner, names := range packages {
+		if p.isDarwin(runner) {
+			for _, name := range names {
+				if !elsewhere.has(name) {
+					only.add(name)
+				}
+			}
+		}
+	}
+	return only.sorted()
+}
+
 func (p Policy) isDarwin(runner string) bool {
 	return slices.ContainsFunc(p.Targets, func(t Target) bool { return t.Runner == runner && t.GOOS == "darwin" })
 }

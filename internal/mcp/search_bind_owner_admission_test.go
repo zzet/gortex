@@ -1,3 +1,5 @@
+//go:build !gortex_mcp_sharded || gortex_mcp_shard2
+
 package mcp
 
 import (
@@ -6,7 +8,6 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -14,23 +15,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"github.com/zzet/gortex/internal/config"
 	"github.com/zzet/gortex/internal/graph"
-	"github.com/zzet/gortex/internal/indexer"
 )
-
-// Read-built publication already calls this production watcher admission
-// boundary before returning its new owner to initial search binding.
-type searchBindAdmissionWatcher struct {
-	mutationTestWatcher
-	armed   atomic.Bool
-	observe func(context.Context, string)
-}
-
-func (w *searchBindAdmissionWatcher) EnqueueToolMutation(ctx context.Context, path string) (*indexer.MutationTicket, error) {
-	if w.armed.CompareAndSwap(true, false) {
-		w.observe(ctx, path)
-	}
-	return w.mutationTestWatcher.EnqueueToolMutation(ctx, path)
-}
 
 func TestRegisteredNativeSearchSelectsCheckedOwnerAfterReadAdmission(t *testing.T) {
 	for _, transition := range []string{"retain_same_file", "snapshot_sibling"} {

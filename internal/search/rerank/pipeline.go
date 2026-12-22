@@ -204,27 +204,49 @@ const (
 // (xQuAD-lite — bounded, not a full round-robin, so the strongest
 // same-file rows keep their positions and symbol-level hits are
 // preserved). In-place, stable for untouched rows.
+//
+// The demotion never moves a declaration below a parameter or local the
+// scoring placed after it: a demoted declaration stops just above the
+// highest of the later bindings, wherever their own demotion put them,
+// so a file's fourth declaration cannot fall among the bindings of its
+// name. Bindings are demoted as before.
 func applyFileDiversity(cands []*Candidate) {
 	if len(cands) < 3 {
 		return
 	}
 	seen := make(map[string]int, len(cands))
+	// eff is in half positions so a declaration can be held one half
+	// position above a binding.
 	eff := make([]int, len(cands))
 	demoted := false
 	for i, c := range cands {
-		eff[i] = i
+		eff[i] = 2 * i
 		if c == nil || c.Node == nil || c.Node.FilePath == "" {
 			continue
 		}
 		above := seen[c.Node.FilePath]
 		seen[c.Node.FilePath] = above + 1
 		if above >= fileDiversityAllowed {
-			eff[i] = i + fileDiversityStep*(above-fileDiversityAllowed+1)
+			eff[i] = 2 * (i + fileDiversityStep*(above-fileDiversityAllowed+1))
 			demoted = true
 		}
 	}
 	if !demoted {
 		return
+	}
+	// Walk up from the bottom holding the highest final position of any
+	// binding below row i; a declaration demoted past it stops just above.
+	barrier := -1
+	for i := len(cands) - 1; i >= 0; i-- {
+		if candidateIsBinding(cands[i]) {
+			if barrier < 0 || eff[i] < barrier {
+				barrier = eff[i]
+			}
+			continue
+		}
+		if barrier >= 0 && eff[i] > barrier {
+			eff[i] = barrier - 1
+		}
 	}
 	idx := make([]int, len(cands))
 	for i := range idx {
@@ -241,6 +263,10 @@ func applyFileDiversity(cands []*Candidate) {
 		out[i] = cands[j]
 	}
 	copy(cands, out)
+}
+
+func candidateIsBinding(c *Candidate) bool {
+	return c != nil && c.Node != nil && graph.IsBindingKind(c.Node.Kind)
 }
 
 // sameSliceHeader reports whether a and b alias the same underlying

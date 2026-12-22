@@ -179,13 +179,24 @@ func CanonicalExistingRoot(root string) string {
 // resolve. If no ancestor can be resolved, the clean absolute spelling is
 // retained.
 func CanonicalPath(path string) string {
+	canonical, _ := canonicalPath(path, "")
+	return canonical
+}
+
+// canonicalPath shares an exact, successful resolution with reuseFor. The
+// second result preserves EvalSymlinks' spelling, without volume folding.
+func canonicalPath(path, reuseFor string) (canonical, shared string) {
 	abs, err := filepath.Abs(path)
 	if err != nil {
-		return filepath.Clean(path)
+		return filepath.Clean(path), ""
 	}
 	abs = NormalizeVolume(filepath.Clean(abs))
 	if resolved, err := filepath.EvalSymlinks(abs); err == nil {
-		return NormalizeVolume(filepath.Clean(resolved))
+		resolved = filepath.Clean(resolved)
+		if abs == reuseFor {
+			shared = resolved
+		}
+		return NormalizeVolume(resolved), shared
 	}
 
 	current := abs
@@ -193,7 +204,7 @@ func CanonicalPath(path string) string {
 	for {
 		parent := filepath.Dir(current)
 		if parent == current {
-			return abs
+			return abs, ""
 		}
 		missing = append(missing, filepath.Base(current))
 		current = parent
@@ -204,7 +215,7 @@ func CanonicalPath(path string) string {
 		for i := len(missing) - 1; i >= 0; i-- {
 			resolved = filepath.Join(resolved, missing[i])
 		}
-		return NormalizeVolume(filepath.Clean(resolved))
+		return NormalizeVolume(filepath.Clean(resolved)), ""
 	}
 }
 

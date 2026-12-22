@@ -125,6 +125,7 @@ type editProbeRecord struct {
 	ExpectedRefusals            int                                  `json:"expected_refusals,omitempty"`
 	ProbeErrors                 int                                  `json:"probe_errors"`
 	StaleClaimedFresh           bool                                 `json:"stale_claimed_fresh"`
+	ExactClaimedIncorrect       int                                  `json:"exact_claimed_incorrect,omitempty"` // see markExactClaimedIncorrect
 	PrecommitFreshMismatches    int                                  `json:"precommit_fresh_mismatches_unassessed"`
 	GraphTerminal               bool                                 `json:"graph_terminal"`
 	GraphTerminalMS             *Metric                              `json:"t_graph_terminal_ms,omitempty"`
@@ -1028,6 +1029,9 @@ func (r *editProbeRuntime) observeProbeRow(s *editProbeState, oracle editProbeOr
 			// only that the created file is not visible yet.
 		case s.started.IsZero() || ended.IsZero() || ended.Before(s.started):
 			s.record.Errors = append(s.record.Errors, "marker visible before its own edit")
+		case s.step.Deleted && s.step.Sender == "" && (s.editWrite.IsZero() || identity.WriteStarted.IsZero() || identity.WriteStarted.Before(s.editWrite)):
+			// Like source absence, a collection can prove deletion only if
+			// the request was sent at or after the edit wire start.
 		case s.record.FirstCorrect[oracle.name].Value == nil:
 			s.record.FirstCorrect[oracle.name] = measured(float64(ended.Sub(s.started))/float64(time.Millisecond), "ms")
 		}
@@ -1633,6 +1637,12 @@ func (r *editProbeRuntime) finishEditAfterACK(ctx, callCtx context.Context, s *e
 						s.mu.Unlock()
 						break // Foreign terminal/accounting fields cannot settle this edit.
 					}
+					if status["mutation_id"] != step.MutationID {
+						s.mu.Lock()
+						s.record.Errors = append(s.record.Errors, "status mutation identity mismatch")
+						s.mu.Unlock()
+						break
+					}
 					countedNoWait := editProbeCountedNoWait(body, status, r.plan.Tool, step.MutationID, s.record.CheckoutID)
 					accounting := r.accountingForStatus(callCtx, status, receipt, r.plan.Tool, countedNoWait)
 					s.mu.Lock()
@@ -1666,12 +1676,6 @@ func (r *editProbeRuntime) finishEditAfterACK(ctx, callCtx context.Context, s *e
 					}
 					s.mu.Unlock()
 					if terminal && status["graph_status"] != "fresh" {
-						break
-					}
-					if status["mutation_id"] != step.MutationID {
-						s.mu.Lock()
-						s.record.Errors = append(s.record.Errors, "status mutation identity mismatch")
-						s.mu.Unlock()
 						break
 					}
 					coverage := consumersDone && r.gateModeComplete(step)
@@ -1996,6 +2000,7 @@ func (r *editProbeRuntime) finish() error {
 		}
 		record := s.record
 		s.mu.Unlock()
+		markExactClaimedIncorrect(&record)
 		invalidateSharedAccounting(&record, r.phase.EditProbe.SharedOwners, r.requireAccounting)
 		record.groupTimes()
 		record.EvidenceFoldedCalls = s.foldedRepeats()

@@ -110,7 +110,7 @@ func TestMacOSLabelSelectsPartitions(t *testing.T) {
 	if !m.MacOS.Selected || m.MacOS.Label != macOSLabel || len(m.MacOS.Matched) != 0 || !strings.Contains(m.MacOS.Reason, macOSLabel) {
 		t.Fatalf("label did not select macOS: %+v", m.MacOS)
 	}
-	if !slices.Equal(macOSRows(m), []string{"indexer:1/2", "indexer:2/2", "indexer-race"}) {
+	if !slices.Equal(macOSRows(m), []string{"indexer:1/2", "indexer:2/2", "rest", "indexer-race"}) {
 		t.Fatal(macOSRows(m))
 	}
 }
@@ -322,6 +322,38 @@ func TestMacOSOnlyPackageKeepsMacOSPartitions(t *testing.T) {
 	}
 }
 
+// A portable package in the same pull request brings Linux and Windows jobs,
+// but they do not build the macOS-only package.
+func TestMacOSOnlyPackageKeepsMacOSPartitionsBesidePortableChange(t *testing.T) {
+	f := newFixture(t)
+	macOSOnlyTestsPlan(f)
+	head := f.change("leaf/value.go")
+	m := f.plan(head)
+	if !m.MacOS.Selected || !strings.Contains(m.MacOS.Reason, "macpkg") || len(macOSRows(m)) == 0 || len(macOSRows(m)) == len(m.Matrix.Include) {
+		t.Fatalf("macOS-only package left without a test job: %+v %v", m.MacOS, m.Matrix)
+	}
+
+	// The gate refuses the same plan without its macOS rows.
+	policy, err := LoadPolicy()
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.MacOS.Selected = false
+	m.Matrix = policy.planMatrix(m.Matrix, false)
+	m.SHA256 = m.Seal()
+	target := nativeTarget(t)
+	if _, err := f.planner.Validate(t.Context(), m, target, m.Census[target]); err == nil || !strings.Contains(err.Error(), "no test jobs") {
+		t.Fatalf("plan that skips a macOS-only package accepted: %v", err)
+	}
+
+	// Once the macOS-only package is part of the base, a portable change alone
+	// does not bring macOS back.
+	f.base = head
+	if m := f.plan(f.change("leaf/value.go")); m.MacOS.Selected || len(macOSRows(m)) != 0 {
+		t.Fatalf("portable change selected macOS: %+v", m.MacOS)
+	}
+}
+
 func TestMacOSManifestWithoutTestJobsForSelectedPackagesIsRefused(t *testing.T) {
 	f := newFixture(t)
 	m := macOSOnlyTestsPlan(f)
@@ -388,6 +420,9 @@ func TestMacOSRowsOnlyOnMainDeepRunsAndRequestedPullRequests(t *testing.T) {
 			}
 			if len(m.Matrix.Include) == len(macOSRows(m)) {
 				t.Fatalf("the Linux and Windows rows are gone: %v", m.Matrix.Include)
+			}
+			if got := strings.Contains(m.Summary(), "macOS watcher race job: **included**"); got != slices.Contains(tc.want, darwinRacePartition) {
+				t.Fatalf("summary reports the race job as included=%t for rows %v", got, tc.want)
 			}
 		})
 	}

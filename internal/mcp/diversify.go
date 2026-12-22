@@ -19,6 +19,13 @@ const defaultMaxPerFile = 3
 // is dropped — a query that legitimately wants many symbols from one
 // file still gets them, just after the diverse head.
 //
+// A capped declaration is not demoted below a parameter or local: it
+// goes to the end of its run of declarations, above the next binding
+// that keeps its place. One file holding four of a name's declarations
+// otherwise lists the fourth after every same-named parameter in the
+// repository. Capped bindings still go to the end, so they hold no
+// declaration above them.
+//
 // The reorder is stable: input order is preserved within both the
 // head and the demoted tail, so the result is byte-identical across
 // repeated invocations. The rerank breakdown is permuted in lockstep
@@ -29,18 +36,36 @@ func diversifyByFile(nodes []*graph.Node, breakdown []*rerank.Candidate, maxPerF
 		return nodes, breakdown
 	}
 
-	head := make([]int, 0, len(nodes))
-	var tail []int
+	order := make([]int, 0, len(nodes))
+	var head, declTail, bindingTail []int
+	demoted := false
+	flush := func() {
+		order = append(order, head...)
+		order = append(order, declTail...)
+		head, declTail = head[:0], declTail[:0]
+	}
 	seen := make(map[string]int, len(nodes))
 	for i, n := range nodes {
 		fp := ""
 		if n != nil {
 			fp = n.FilePath
 		}
+		binding := isBindingNode(n)
 		// Nodes with no file path can't over-represent a file, so they
 		// always stay in the head at their reranked position.
-		if fp != "" && seen[fp] >= maxPerFile {
-			tail = append(tail, i)
+		capped := fp != "" && seen[fp] >= maxPerFile
+		// A binding that stays in place holds the capped declarations
+		// above it; a capped one goes to the end and holds nothing.
+		if binding && !capped && len(declTail) > 0 {
+			flush()
+		}
+		if capped {
+			demoted = true
+			if binding {
+				bindingTail = append(bindingTail, i)
+			} else {
+				declTail = append(declTail, i)
+			}
 			continue
 		}
 		if fp != "" {
@@ -48,11 +73,12 @@ func diversifyByFile(nodes []*graph.Node, breakdown []*rerank.Candidate, maxPerF
 		}
 		head = append(head, i)
 	}
-	if len(tail) == 0 {
+	flush()
+	if !demoted {
 		return nodes, breakdown
 	}
+	order = append(order, bindingTail...)
 
-	order := append(head, tail...)
 	outNodes := make([]*graph.Node, len(order))
 	for newIdx, oldIdx := range order {
 		outNodes[newIdx] = nodes[oldIdx]
@@ -65,4 +91,8 @@ func diversifyByFile(nodes []*graph.Node, breakdown []*rerank.Candidate, maxPerF
 		}
 	}
 	return outNodes, outBreakdown
+}
+
+func isBindingNode(n *graph.Node) bool {
+	return n != nil && graph.IsBindingKind(n.Kind)
 }

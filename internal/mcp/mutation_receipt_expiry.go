@@ -15,6 +15,11 @@ func (s *Server) expireMutationReceipt(receipt *mutationReceipt) {
 	if !s.mutationReceipts.CompareAndDelete(receipt.id, receipt) {
 		return
 	}
+	if receipt.batchPending != nil {
+		receipt.mu.Lock()
+		s.retireBatchCandidateLocked(receipt)
+		receipt.mu.Unlock()
+	}
 	// The ledger is bounded; registry versions can outlive it. Settle both
 	// owners without holding their locks while refreshing publication state.
 	records := s.mutationCommits.recent(maxMutationCommits)

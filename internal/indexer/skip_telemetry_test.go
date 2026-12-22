@@ -1,3 +1,5 @@
+//go:build !gortex_indexer_sharded || gortex_indexer_shard2
+
 package indexer
 
 import (
@@ -283,7 +285,6 @@ func TestIndexFile_BinarySkip(t *testing.T) {
 	// The extractor never ran on the binary bytes.
 	require.Equal(t, before, ext.calls.Load())
 }
-
 
 // csExtractor claims the .cs extension so the UTF-16 fixture reaches the
 // admission path like a real C# source would.

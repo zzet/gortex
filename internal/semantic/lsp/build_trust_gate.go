@@ -118,7 +118,7 @@ func (p *Provider) buildTrustRefusal(root, absPath string) (string, bool) {
 		return "", false
 	}
 	if !trustsBuild(spec, root) {
-		reason := buildTrustOffReason(spec)
+		reason := buildTrustOffReason(spec, root)
 		p.warnBuildTrustRefusal(spec.Name, root, reason)
 		return reason, true
 	}
@@ -136,59 +136,96 @@ func (p *Provider) buildTrustRefusal(root, absPath string) (string, bool) {
 }
 
 // buildTrustOffReason is the skip reason for a build-running server the user
-// has not turned on.
-func buildTrustOffReason(spec *ServerSpec) string {
+// has not turned on in root.
+func buildTrustOffReason(spec *ServerSpec, root string) string {
 	what := "it runs the project's build code"
 	if spec.RunsProjectSource {
 		what = "loading a project runs its source code"
 	}
-	return fmt.Sprintf("%s is off: %s, so an agent that can edit the repository could make it run code as you. "+
+	reason := fmt.Sprintf("%s is off: %s, so an agent that can edit the repository could make it run code as you. "+
 		"Turn it on for projects you trust with `gortex config lsp-build-trust project <path>` (or `global`), "+
 		"or set %s=1 in the daemon environment",
 		spec.Name, what, spec.TrustBuildEnv)
+	if root != "" {
+		root = resolvedDir(root)
+	}
+	if _, inside := loadUserBuildTrust(root); inside != "" {
+		reason += fmt.Sprintf("; the user config %s is not used for build trust because it lies inside %s",
+			userConfigPath(), inside)
+	}
+	return reason
 }
 
 // userConfigPath is the user config that holds the build trust settings;
 // swappable in tests.
 var userConfigPath = config.DefaultGlobalConfigPath
 
-// userTrust caches the lsp.build_trust block of the user config, parsed
-// again whenever the file's bytes change. The file is small and read only
-// when a server is about to start, so it is compared by content: a rewrite of
-// the same size inside one file-timestamp tick must not keep serving the
-// previous settings. A repository's own .gortex.yaml has no such block.
+// userTrust caches the lsp.build_trust block of the user config, and the
+// repository roots it tracks, parsed again whenever the file's bytes change.
+// The file is small and read only when a server is about to start, so it is
+// compared by content: a rewrite of the same size inside one file-timestamp
+// tick must not keep serving the previous settings. A repository's own
+// .gortex.yaml has no such block.
 var userTrust struct {
-	mu     sync.Mutex
-	path   string
-	data   []byte
-	loaded bool
-	trust  config.LSPBuildTrust
+	mu      sync.Mutex
+	path    string
+	data    []byte
+	loaded  bool
+	trust   config.LSPBuildTrust
+	tracked []string
 }
 
-// loadUserBuildTrust returns the user's build trust settings. A missing or
-// unreadable file trusts nothing.
-func loadUserBuildTrust() config.LSPBuildTrust {
+// loadUserBuildTrust returns the user's build trust settings for a workspace
+// rooted at root. A missing or unreadable file trusts nothing. So does a file
+// inside a repository — root, a repository the file tracks, or the working
+// directory — since that is repository content rather than the user's own
+// config; inside then names the directory that contains it.
+func loadUserBuildTrust(root string) (trust config.LSPBuildTrust, inside string) {
 	path := userConfigPath()
+	trust, tracked, ok := parseUserBuildTrust(path)
+	if !ok {
+		return config.LSPBuildTrust{}, ""
+	}
+	if inside := config.UserConfigInsideRoot(path, append(tracked, root)...); inside != "" {
+		return config.LSPBuildTrust{}, inside
+	}
+	return trust, ""
+}
+
+// parseUserBuildTrust reads the user config at path, through the userTrust
+// cache. ok is false when the file is missing, unreadable or malformed.
+func parseUserBuildTrust(path string) (trust config.LSPBuildTrust, tracked []string, ok bool) {
 	data, err := os.ReadFile(path)
 	userTrust.mu.Lock()
 	defer userTrust.mu.Unlock()
 	if err != nil {
 		userTrust.loaded = false
-		return config.LSPBuildTrust{}
+		return config.LSPBuildTrust{}, nil, false
 	}
 	if userTrust.loaded && userTrust.path == path && bytes.Equal(userTrust.data, data) {
-		return userTrust.trust
+		return userTrust.trust, slices.Clone(userTrust.tracked), true
 	}
 	var doc struct {
-		LSP config.GlobalLSPConfig `yaml:"lsp"`
+		LSP      config.GlobalLSPConfig          `yaml:"lsp"`
+		Repos    []config.RepoEntry              `yaml:"repos"`
+		Projects map[string]config.ProjectConfig `yaml:"projects"`
 	}
 	if yaml.Unmarshal(data, &doc) != nil {
 		userTrust.loaded = false
-		return config.LSPBuildTrust{}
+		return config.LSPBuildTrust{}, nil, false
+	}
+	tracked = nil
+	for _, r := range doc.Repos {
+		tracked = append(tracked, r.Path)
+	}
+	for _, p := range doc.Projects {
+		for _, r := range p.Repos {
+			tracked = append(tracked, r.Path)
+		}
 	}
 	userTrust.path, userTrust.data, userTrust.loaded = path, data, true
-	userTrust.trust = doc.LSP.BuildTrust
-	return userTrust.trust
+	userTrust.trust, userTrust.tracked = doc.LSP.BuildTrust, tracked
+	return userTrust.trust, slices.Clone(tracked), true
 }
 
 // buildTrustWarned remembers the (server, root, reason) triples already

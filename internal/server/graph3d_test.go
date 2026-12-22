@@ -83,6 +83,10 @@ func TestGraph3DSnapshotCacheAndFilters(t *testing.T) {
 			require.Empty(t, stale.Header().Get("ETag"))
 			require.Equal(t, http.StatusServiceUnavailable, get(path+"?repo=other", "").Code)
 			<-h.graphPreview.build
+			// Within the rebuild interval a moved store keeps serving its old
+			// entry as stale instead of rebuilding.
+			require.Equal(t, "true", get(path, etag).Header().Get("X-Gortex-Snapshot-Stale"))
+			withPreviewRebuildInterval(t, 0)
 			fresh := get(path, etag)
 			require.Equal(t, http.StatusOK, fresh.Code)
 			require.NotEqual(t, etag, fresh.Header().Get("ETag"))

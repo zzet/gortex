@@ -1,3 +1,5 @@
+//go:build !gortex_indexer_sharded || gortex_indexer_shard2
+
 package indexer
 
 import (
@@ -5,9 +7,11 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"go.uber.org/zap"
+	"go.uber.org/zap/zaptest/observer"
 
 	"github.com/zzet/gortex/internal/config"
 	"github.com/zzet/gortex/internal/graph"
@@ -46,10 +50,10 @@ func TestRepoLocalSlugClashGivesSecondRepoItsOwnName(t *testing.T) {
 	global := fmt.Sprintf("repos:\n  - path: %q\n    name: repo-a\n  - path: %q\n    name: repo-b\n", a, b)
 	mi := slugClashMI(t, global, map[string]string{"repo-a": a, "repo-b": b}, map[string]string{"repo-a": yaml, "repo-b": yaml})
 	got := mi.liveRepoSlugs()
-	if got["repo-a"] != (slugPair{"shared", "pshared"}) {
+	if got["repo-a"] != (slugPair{ws: "shared", proj: "pshared", workspaceConfigured: true}) {
 		t.Errorf("first configured owner must keep the name: %+v", got["repo-a"])
 	}
-	if got["repo-b"] != (slugPair{"repo-b", "repo-b"}) {
+	if got["repo-b"] != (slugPair{ws: "repo-b", proj: "repo-b"}) {
 		t.Errorf("second claimant must fall back to its default name: %+v", got["repo-b"])
 	}
 	// Same answer however the repos were tracked: only repo-b live, then a joins.
@@ -58,8 +62,8 @@ func TestRepoLocalSlugClashGivesSecondRepoItsOwnName(t *testing.T) {
 		t.Fatal(err)
 	}
 	mi2.configMgr.LoadWorkspaceConfig("repo-a", a)
-	ws, _ := mi2.resolveRepoSlugs(nil, mi2.configMgr.GetRepoConfig("repo-a"), "repo-a", a)
-	wsB, _ := mi2.resolveRepoSlugs(nil, mi2.configMgr.GetRepoConfig("repo-b"), "repo-b", b)
+	ws := mi2.resolveRepoSlugGrant(nil, mi2.configMgr.GetRepoConfig("repo-a"), "repo-a", a).ws
+	wsB := mi2.resolveRepoSlugGrant(nil, mi2.configMgr.GetRepoConfig("repo-b"), "repo-b", b).ws
 	if ws != "shared" || wsB != "repo-b" {
 		t.Errorf("order-dependent result: a=%q b=%q", ws, wsB)
 	}
@@ -93,29 +97,6 @@ func TestSlugClashKeepsValidationFallbackAndSingleRepoNames(t *testing.T) {
 	if got["repo-b"].ws != "solo" {
 		t.Errorf("a unique repo-local name keeps working: %q", got["repo-b"].ws)
 	}
-}
-
-// pinRepoYAMLSlugs moves each repo's .gortex.yaml workspace/project into its
-// global-config entry. Repositories are co-located by operator config only, so
-// fixtures that pair repos through a shared name must pin it there.
-func pinRepoYAMLSlugs(gc *config.GlobalConfig) {
-	for i := range gc.Repos {
-		cfg, err := config.ParseWorkspaceFile(filepath.Join(gc.Repos[i].Path, ".gortex.yaml"))
-		if err != nil {
-			continue
-		}
-		if gc.Repos[i].Workspace == "" {
-			gc.Repos[i].Workspace = cfg.Workspace
-		}
-		if gc.Repos[i].Project == "" {
-			gc.Repos[i].Project = cfg.Project
-		}
-		if len(gc.Repos[i].CrossWorkspaceDeps) == 0 {
-			gc.Repos[i].CrossWorkspaceDeps = cfg.CrossWorkspaceDeps
-		}
-	}
-	// Publish the in-place edits to the config's lock-free readers.
-	gc.ReplaceRepos(gc.Repos)
 }
 
 // TestSharedRepoLocalNameIsGrandfathered: repos that already share a repo-local
@@ -168,7 +149,7 @@ func TestSharedRepoLocalNameIsGrandfathered(t *testing.T) {
 		t.Errorf("existing repos must stay paired: %+v", got)
 	}
 	reloaded.LoadWorkspaceConfig("repo-c", c)
-	ws, proj := mi.resolveRepoSlugs(nil, reloaded.GetRepoConfig("repo-c"), "repo-c", c)
+	ws, proj := mi.resolveRepoSlugGrant(nil, reloaded.GetRepoConfig("repo-c"), "repo-c", c).pair()
 	if ws != "repo-c" || proj != "repo-c" {
 		t.Errorf("a repo tracked after the migration must not join: ws=%q proj=%q", ws, proj)
 	}
@@ -444,5 +425,108 @@ func TestOperatorWorkspaceForCWDIgnoresRepoLocalGrants(t *testing.T) {
 	}
 	if ws, _, ok := mi.OperatorWorkspaceForCWD(b); !ok || ws != "ops-ws" {
 		t.Errorf("an operator-assigned workspace routes: %q %v", ws, ok)
+	}
+}
+
+func TestOverrideOnDefaultGroupIDsWarnsOnce(t *testing.T) {
+	cfgDir, defDir := t.TempDir(), t.TempDir()
+	global := fmt.Sprintf("repos:\n  - path: %q\n    name: dgc-configured\n    workspace: dgc-default\n    project: dgc-default\n", cfgDir)
+	repos := map[string]string{"dgc-configured": cfgDir, "dgc-default": defDir}
+	core, logs := observer.New(zap.WarnLevel)
+
+	mi := slugClashMI(t, global, repos, nil)
+	mi.logger = zap.New(core)
+	mi.liveRepoSlugs()
+	mi.liveRepoSlugs() // a second resolution must not log again
+	entries := logs.FilterMessageSnippet("default group").All()
+	if len(entries) != 1 {
+		t.Fatalf("want exactly one warning, got %d", len(entries))
+	}
+	if !strings.Contains(entries[0].Message, "contract bridges") || !strings.Contains(entries[0].Message, "ambiguous") {
+		t.Errorf("warning must say contract bridges may be ambiguous: %q", entries[0].Message)
+	}
+	f := entries[0].ContextMap()
+	if f["configured_repo"] != "dgc-configured" || f["default_group_repo"] != "dgc-default" ||
+		f["workspace"] != "dgc-default" || f["project"] != "dgc-default" {
+		t.Errorf("warning must name both repos and the shared IDs: %v", f)
+	}
+
+	// A configured checkout and its own unconfigured worktree share a family.
+	root := t.TempDir()
+	main, wt := filepath.Join(root, "main"), filepath.Join(root, "dgc-wt")
+	admin := filepath.Join(main, ".git", "worktrees", "dgc-wt")
+	for _, d := range []string{admin, wt} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for p, c := range map[string]string{
+		filepath.Join(admin, "commondir"): "../..\n",
+		filepath.Join(admin, "gitdir"):    filepath.Join(wt, ".git") + "\n",
+		filepath.Join(wt, ".git"):         "gitdir: " + admin + "\n",
+	} {
+		if err := os.WriteFile(p, []byte(c), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	global3 := fmt.Sprintf("repos:\n  - path: %q\n    name: dgw-main\n    workspace: dgc-wt\n    project: dgc-wt\n", main)
+	core3, logs3 := observer.New(zap.WarnLevel)
+	mi3 := slugClashMI(t, global3, map[string]string{"dgw-main": main, "dgc-wt": wt}, nil)
+	mi3.logger = zap.New(core3)
+	mi3.liveRepoSlugs()
+	if n := logs3.Len(); n != 0 {
+		t.Errorf("a configured checkout and its own worktree must not warn, got %d", n)
+	}
+
+	// A different repository tracked later under a reused prefix is a new
+	// collision and warns again; the same root re-resolved does not.
+	retrackDir := t.TempDir()
+	mi.mu.Lock()
+	mi.repos["dgc-default"] = &RepoMetadata{RepoPrefix: "dgc-default", RootPath: retrackDir}
+	mi.mu.Unlock()
+	mi.liveRepoSlugs()
+	mi.liveRepoSlugs()
+	if n := len(logs.FilterMessageSnippet("default group").All()); n != 2 {
+		t.Errorf("a new root under a reused prefix must warn again, once: got %d warnings in total", n)
+	}
+
+	// Distinct IDs: nothing to warn about.
+	core2, logs2 := observer.New(zap.WarnLevel)
+	global2 := fmt.Sprintf("repos:\n  - path: %q\n    name: dgn-configured\n    workspace: dgn-team\n    project: dgn-proj\n", cfgDir)
+	mi2 := slugClashMI(t, global2, map[string]string{"dgn-configured": cfgDir, "dgn-default": defDir}, nil)
+	mi2.logger = zap.New(core2)
+	mi2.liveRepoSlugs()
+	if n := logs2.Len(); n != 0 {
+		t.Errorf("non-colliding configuration must not warn, got %d", n)
+	}
+}
+
+func TestDefaultGroupCollisionCheckExitsEarly(t *testing.T) {
+	cfgDir, defDir := t.TempDir(), t.TempDir()
+	repos := map[string]string{"dge-configured": cfgDir, "dge-default": defDir}
+	colliding := fmt.Sprintf("repos:\n  - path: %q\n    name: dge-configured\n    workspace: dge-default\n    project: dge-default\n", cfgDir)
+
+	// Warnings disabled: nothing is logged or recorded.
+	core, logs := observer.New(zap.ErrorLevel)
+	mi := slugClashMI(t, colliding, repos, nil)
+	mi.logger = zap.New(core)
+	mi.liveRepoSlugs()
+	if n := logs.Len(); n != 0 {
+		t.Errorf("a logger that drops warnings must not log, got %d", n)
+	}
+	recorded := 0
+	mi.defaultGroupCollisionWarned.Range(func(_, _ any) bool { recorded++; return true })
+	if recorded != 0 {
+		t.Errorf("a disabled warning must not be recorded as already logged, got %d entries", recorded)
+	}
+
+	// No operator override on any repository: nothing to compare.
+	core2, logs2 := observer.New(zap.WarnLevel)
+	plain := fmt.Sprintf("repos:\n  - path: %q\n    name: dge-configured\n", cfgDir)
+	mi2 := slugClashMI(t, plain, repos, nil)
+	mi2.logger = zap.New(core2)
+	mi2.liveRepoSlugs()
+	if n := logs2.Len(); n != 0 {
+		t.Errorf("no operator override means no warning, got %d", n)
 	}
 }

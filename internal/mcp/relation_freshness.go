@@ -172,7 +172,7 @@ func (s *Server) laggingMutationReceipts(ctx context.Context) []*mutationReceipt
 			}
 			lagging = append(lagging, receipt)
 		}
-		return lagging
+		return append(lagging, s.activeCommittedReconciles(ctx)...)
 	}
 	for _, receipt := range s.mutationReceiptsForRepos(ctx) {
 		if outcome := receipt.outcome(true); outcome.Pending || outcome.Err != nil || !outcome.Reindexed {
@@ -255,10 +255,11 @@ func (s *Server) relationScope(ctx context.Context, ids, files []string) func(ab
 		if id == "" {
 			continue
 		}
+		id = s.resolveSymbolID(ctx, id)
 		node := reader.GetNode(id)
 		if node == nil {
 			if file := graph.IDFile(id); file != "" {
-				scoped[file] = true
+				scoped[s.graphRelPath(ctx, file)] = true
 			}
 			names = append(names, identifierName(id[strings.LastIndex(id, ":")+1:]))
 			continue
@@ -283,7 +284,7 @@ func (s *Server) relationScope(ctx context.Context, ids, files []string) func(ab
 	}
 	named := make(map[string]bool)
 	return func(absPath string) bool {
-		rel := s.repoRelative(absPath)
+		rel := s.repoRelativeForRequest(ctx, absPath)
 		if scoped[rel] {
 			return true
 		}
@@ -444,18 +445,18 @@ type provisionalSite struct {
 // is among them it is one site without a line: until that edit publishes, the
 // graph's span of the node may not hold, and a line that names the node there
 // may be a new caller or the definition itself.
-func (s *Server) provisionalSites(g graph.Reader, gaps []*mutationReceipt, node *graph.Node) []provisionalSite {
+func (s *Server) provisionalSites(ctx context.Context, g graph.Reader, gaps []*mutationReceipt, node *graph.Node) []provisionalSite {
 	names := []string{identifierName(node.Name)}
 	known := make(map[string]bool)
 	for _, e := range g.GetInEdges(node.ID) {
-		if caller := g.GetNode(e.From); caller != nil && isReferencingEdgeKind(e.Kind) {
+		if caller := g.GetNode(e.From); caller != nil && graph.IsSymbolUse(e.Kind) {
 			known[fmt.Sprintf("%s:%d", caller.FilePath, e.Line)] = true
 		}
 	}
 	seen := make(map[string]bool)
 	var sites []provisionalSite
 	for _, receipt := range gaps {
-		file := s.repoRelative(receipt.path)
+		file := s.repoRelativeForRequest(ctx, receipt.path)
 		if seen[file] {
 			continue
 		}

@@ -453,13 +453,13 @@ func (e *GoExtractor) ExtractWithOptions(filePath string, src []byte, opts parse
 	// resolver to land on the right field node.
 	var writes []goDeferredValueSel
 	var executorFields []goExecutorField
+	var packageName string
 
 	parser.EachMatch(e.qAll, root, src, func(m parser.QueryResult) {
 		switch {
 
-		// Package: just a marker; not emitted as a graph node.
 		case m.Captures["pkg.name"] != nil:
-			// No-op (the package name is not currently surfaced as a node).
+			packageName = m.Captures["pkg.name"].Text
 
 		case m.Captures["func.def"] != nil:
 			root.WithScratch(func() {
@@ -898,6 +898,11 @@ func (e *GoExtractor) ExtractWithOptions(filePath string, src []byte, opts parse
 	recvNameByID := map[string]string{}
 	recvTypeByID := map[string]string{}
 	for _, n := range result.Nodes {
+		// Only the two endpoints of a qualified typed_as need package evidence.
+		if packageName != "" && (n.Kind == graph.KindType || n.Kind == graph.KindInterface ||
+			n.Kind == graph.KindParam && n.Meta[graph.MetaParamTypeImport] != nil) {
+			n.Meta[graph.MetaGoPackage] = packageName
+		}
 		if n.Kind == graph.KindMethod && n.Meta != nil {
 			if rn, _ := n.Meta["recv_name"].(string); rn != "" {
 				recvNameByID[n.ID] = rn
@@ -1425,7 +1430,7 @@ func (e *GoExtractor) emitMethod(m parser.QueryResult, filePath, fileID string, 
 	name := m.Captures["method.name"].Text
 	def := m.Captures["method.def"]
 	receiverText := m.Captures["method.receiver"].Text
-	receiverType := extractReceiverType(receiverText)
+	recvName, receiverType := goReceiver(m.Captures["method.receiver"].Node, src)
 	// The node ID keeps the receiver's type-argument list (`noopCache[T]`,
 	// the corpus-wide convention), but every semantic surface — the scope
 	// type env, Meta["receiver"], and the member_of target — uses the bare
@@ -1443,7 +1448,7 @@ func (e *GoExtractor) emitMethod(m parser.QueryResult, filePath, fileID string, 
 		}
 	}
 	scope := typeEnv{}
-	if recvName := extractReceiverName(receiverText); recvName != "" && bareReceiver != "" {
+	if recvName != "" && bareReceiver != "" {
 		scope[recvName] = bareReceiver
 	}
 	if paramsCap, ok := m.Captures["method.params"]; ok && paramsCap != nil {
@@ -1466,7 +1471,7 @@ func (e *GoExtractor) emitMethod(m parser.QueryResult, filePath, fileID string, 
 			"receiver": bareReceiver,
 		},
 	}
-	if recvName := extractReceiverName(receiverText); recvName != "" {
+	if recvName != "" {
 		node.Meta["recv_name"] = recvName
 	}
 	node.Meta["signature"] = buildMethodSignature(receiverText, name, m.Captures["method.params"], m.Captures["method.result"])
@@ -1648,6 +1653,48 @@ func parseLastReturnTypeForError(result string) string {
 	return ""
 }
 
+// goTypeSpecDef returns the node a type's lines and doc comment come from.
+// A single `type X ...` declaration uses the declaration itself. In a
+// grouped `type ( ... )` block it is the type's own spec (the parent of the
+// name), so each type spans only its own lines instead of the whole block.
+func goTypeSpecDef(decl, name *parser.CapturedNode) *parser.CapturedNode {
+	if decl == nil || decl.Node == nil || name == nil || name.Node == nil {
+		return decl
+	}
+	spec := name.Node.Parent()
+	if spec == nil || spec.Parent() == nil || spec.Type() == "type_declaration" {
+		return decl
+	}
+	grouped := false
+	list := spec.Parent()
+	for i := 0; i < int(list.ChildCount()); i++ {
+		if list.Child(i).Type() == "(" {
+			grouped = true
+			break
+		}
+	}
+	if !grouped {
+		return decl
+	}
+	return &parser.CapturedNode{
+		Text:      decl.Text,
+		StartLine: int(spec.StartPoint().Row),
+		EndLine:   int(spec.EndPoint().Row),
+		StartCol:  int(spec.StartPoint().Column),
+		EndCol:    int(spec.EndPoint().Column),
+		Node:      spec,
+	}
+}
+
+// goTypeDoc returns the doc comment of a type: the one above its own spec,
+// falling back to the one above the enclosing `type (` group, as go/doc does.
+func goTypeDoc(src []byte, decl, def *parser.CapturedNode) string {
+	if doc := ExtractDocAboveByte(src, int(def.Node.StartByte()), DocLangSlashSlash); doc != "" || def == decl {
+		return doc
+	}
+	return ExtractDocAboveByte(src, int(decl.Node.StartByte()), DocLangSlashSlash)
+}
+
 // emitTypeDecl handles the generic `type X <body>` form. The body node
 // discriminates struct vs interface vs named primitive — interfaces
 // carry their method-signature set in Meta for structural inference.
@@ -1657,7 +1704,8 @@ func (e *GoExtractor) emitTypeDecl(m parser.QueryResult, filePath, fileID string
 		return
 	}
 	seen[name] = true
-	def := m.Captures["typedef.def"]
+	decl := m.Captures["typedef.def"]
+	def := goTypeSpecDef(decl, m.Captures["typedef.name"])
 	body := m.Captures["typedef.body"]
 	id := filePath + "::" + name
 
@@ -1679,7 +1727,7 @@ func (e *GoExtractor) emitTypeDecl(m parser.QueryResult, filePath, fileID string
 			isStruct = true
 		}
 	}
-	if doc := ExtractDocAboveByte(src, int(def.Node.StartByte()), DocLangSlashSlash); doc != "" {
+	if doc := goTypeDoc(src, decl, def); doc != "" {
 		node.Meta["doc"] = doc
 	}
 	node.Meta["visibility"] = VisibilityByCase(name)
@@ -1908,7 +1956,8 @@ func (e *GoExtractor) emitTypeAlias(m parser.QueryResult, filePath, fileID strin
 		return
 	}
 	seen[name] = true
-	def := m.Captures["alias.def"]
+	decl := m.Captures["alias.def"]
+	def := goTypeSpecDef(decl, m.Captures["alias.name"])
 	id := filePath + "::" + name
 	node := &graph.Node{
 		ID: id, Kind: graph.KindType, Name: name,
@@ -1921,7 +1970,7 @@ func (e *GoExtractor) emitTypeAlias(m parser.QueryResult, filePath, fileID strin
 			"alias": true,
 		},
 	}
-	if doc := ExtractDocAboveByte(src, int(def.Node.StartByte()), DocLangSlashSlash); doc != "" {
+	if doc := goTypeDoc(src, decl, def); doc != "" {
 		node.Meta["doc"] = doc
 	}
 	node.Meta["visibility"] = VisibilityByCase(name)
@@ -2622,41 +2671,6 @@ func findEnclosingFunc(ranges []funcRange, line int) string {
 	return bestID
 }
 
-// splitReceiverFields splits a receiver's text on top-level whitespace
-// only — whitespace inside a type-argument list (`Indexed[K, V]`) is part
-// of the type, not a field separator. strings.Fields would split there
-// and hand back a `V]` fragment as the receiver type, minting a broken
-// identity for the method and every child symbol under it.
-func splitReceiverFields(receiver string) []string {
-	var fields []string
-	depth := 0
-	start := -1
-	for i, r := range receiver {
-		switch r {
-		case '[':
-			depth++
-		case ']':
-			if depth > 0 {
-				depth--
-			}
-		}
-		if depth == 0 && (r == ' ' || r == '\t' || r == '\n' || r == '\r') {
-			if start >= 0 {
-				fields = append(fields, receiver[start:i])
-				start = -1
-			}
-			continue
-		}
-		if start < 0 {
-			start = i
-		}
-	}
-	if start >= 0 {
-		fields = append(fields, receiver[start:])
-	}
-	return fields
-}
-
 // stripTypeArgs cuts a receiver type's type-argument list:
 // "Indexed[K,V]" -> "Indexed". The bare name is what type nodes, the
 // receiver_type resolution hints, and the param-type env all use.
@@ -2667,25 +2681,35 @@ func stripTypeArgs(t string) string {
 	return t
 }
 
-// extractReceiverName extracts the receiver name from a Go receiver
-// parameter list. "(s *Server)" -> "s", "(Server)" -> "" (unnamed).
-// Used to seed paramsByFunc so calls like `s.foo()` inside the method
-// body resolve via the receiver's type.
-func extractReceiverName(receiver string) string {
-	receiver = strings.Trim(receiver, "()")
-	parts := splitReceiverFields(receiver)
-	if len(parts) < 2 {
-		return ""
+// goReceiver reads a method's receiver parameter_list: the receiver's name,
+// "" when it is unnamed or blank, and its type without pointers and without
+// the parentheses Go allows around it, so `(t *T)`, `(t *(T))` and
+// `(t ( T ) )` all read as ("t", "T"). A type-argument list is kept, without
+// spaces: `Indexed[K, V]` and `Indexed[K,V]` must mint the same identity.
+func goReceiver(list *sitter.Node, src []byte) (name, typeText string) {
+	if list == nil {
+		return "", ""
 	}
-	name := parts[0]
-	// A first token that is (or starts) the type itself means the
-	// receiver is unnamed — `(*Indexed[K, V])` splits to one bracket-
-	// aware field, but defensive formatting like `(* Indexed[K, V])`
-	// still must not read `*` as a name.
-	if name == "" || name == "_" || strings.ContainsAny(name, "*[") {
-		return ""
+	for i, _nc := 0, int(list.NamedChildCount()); i < _nc; i++ {
+		decl := list.NamedChild(i)
+		if decl == nil || decl.Type() != "parameter_declaration" {
+			continue
+		}
+		if n := decl.ChildByFieldName("name"); n != nil {
+			if name = n.Content(src); name == "_" {
+				name = ""
+			}
+		}
+		typeNode := decl.ChildByFieldName("type")
+		for typeNode != nil && (typeNode.Type() == "pointer_type" || typeNode.Type() == "parenthesized_type") {
+			typeNode = firstNonCommentNamedChild(typeNode)
+		}
+		if typeNode != nil {
+			typeText = strings.Join(strings.Fields(typeNode.Content(src)), "")
+		}
+		return name, typeText
 	}
-	return name
+	return "", ""
 }
 
 // extractGoParamTypes walks a parameter_list AST node and returns a
@@ -2767,24 +2791,6 @@ func extractGoParamTypes(paramList *sitter.Node, src []byte) typeEnv {
 	return out
 }
 
-// extractReceiverType extracts the type name from a Go receiver parameter list.
-// "(s *Server)" -> "Server", "(s Server)" -> "Server".
-func extractReceiverType(receiver string) string {
-	receiver = strings.Trim(receiver, "()")
-	parts := splitReceiverFields(receiver)
-	if len(parts) == 0 {
-		return ""
-	}
-	typePart := parts[len(parts)-1]
-	typePart = strings.TrimPrefix(typePart, "*")
-	// Canonicalise formatting drift inside a type-argument list:
-	// `Indexed[K, V]` and `Indexed[K,V]` must mint the same identity.
-	if strings.ContainsRune(typePart, ' ') {
-		typePart = strings.ReplaceAll(typePart, " ", "")
-	}
-	return typePart
-}
-
 func buildFuncSignature(name string, params, result *parser.CapturedNode) string {
 	sig := fmt.Sprintf("func %s%s", name, captureText(params))
 	if result != nil && result.Text != "" {
@@ -2794,7 +2800,7 @@ func buildFuncSignature(name string, params, result *parser.CapturedNode) string
 }
 
 func buildMethodSignature(receiver, name string, params, result *parser.CapturedNode) string {
-	sig := fmt.Sprintf("func (%s) %s%s", receiver, name, captureText(params))
+	sig := fmt.Sprintf("func %s %s%s", receiver, name, captureText(params))
 	if result != nil && result.Text != "" {
 		sig += " " + result.Text
 	}

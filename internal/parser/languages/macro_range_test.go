@@ -68,7 +68,7 @@ func TestMacroDefinitionDoesNotOwnFollowingDeclarationLine(t *testing.T) {
 			extract: func(p string, b []byte) (*parser.ExtractionResult, error) {
 				return NewCExtractor().Extract(p, b)
 			},
-			src: "#define WRAP(x) do { \\\n\t(x)++; \\\n} while (0)\nint compute(void) {\n\treturn 0;\n}\n",
+			src:   "#define WRAP(x) do { \\\n\t(x)++; \\\n} while (0)\nint compute(void) {\n\treturn 0;\n}\n",
 			macro: "WRAP", next: "compute",
 		},
 	}
