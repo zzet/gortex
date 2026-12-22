@@ -1,6 +1,7 @@
 package analysis
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"slices"
@@ -60,7 +61,16 @@ type ImpactResult struct {
 	// floor, so an agent can act on them (e.g. find_implementations on the
 	// interface). Omitted when empty.
 	Boundaries []graph.EpistemicBoundary `json:"boundaries,omitempty"`
+	// ReachMode describes the index or live traversal used for the depth tiers.
+	// It is empty if neither path started.
+	ReachMode string `json:"-"`
 }
+
+// Values of ImpactResult.ReachMode.
+const (
+	ReachModeIndex    = "index"
+	ReachModeLiveWalk = "live_walk"
+)
 
 // ScoredAtDepth excludes the terminal signature rows appended after ordinary
 // dependencies. Confidence labels alone cannot distinguish the two.
@@ -397,6 +407,9 @@ func getImpactNodesContext(ctx context.Context, g graph.Reader, ids []string) (m
 }
 
 func fillImpactLive(ctx context.Context, g graph.Reader, result *ImpactResult, symbolIDs []string) {
+	if ctx.Err() == nil && len(symbolIDs) != 0 {
+		result.ReachMode = ReachModeLiveWalk
+	}
 	status := reach.WalkImpactLive(ctx, g, symbolIDs, maxImpactEntriesPerTier+1, func(depth int, entries []reach.Entry) bool {
 		var tiers [3][]reach.Entry
 		tiers[depth-1] = entries
@@ -415,7 +428,7 @@ type impactReachReader interface {
 	ImpactReachContext(ctx context.Context, seedID string) (d1, d2, d3 []reach.Entry, hit bool, status reach.Status)
 }
 
-// fillImpactFromReach is the indexed fast path. Returns false if any seed
+// fillImpactFromReach uses the store index or a filtered traversal. Returns false if any seed
 // cannot produce a complete reach record — the caller must then run
 // fillImpactLive. A merely stamped but incomplete record is never a hit.
 // The union of per-seed reach_d1 sets becomes the
@@ -436,14 +449,20 @@ func fillImpactFromReach(ctx context.Context, r graph.Reader, result *ImpactResu
 		return true
 	}
 	var lookup func(context.Context, string) (d1, d2, d3 []reach.Entry, hit bool, status reach.Status)
+	var mode string
 	if g, ok := r.(graph.Store); ok {
+		mode = ReachModeIndex
 		lookup = func(ctx context.Context, seedID string) (d1, d2, d3 []reach.Entry, hit bool, status reach.Status) {
 			return reach.LookupContext(ctx, g, seedID)
 		}
 	} else if filtered, ok := r.(impactReachReader); ok {
+		mode = ReachModeLiveWalk
 		lookup = filtered.ImpactReachContext
 	} else {
 		return false
+	}
+	if ctx.Err() == nil {
+		result.ReachMode = mode
 	}
 	// Single-seed tiers are already unique and sorted by ID. They need
 	// neither the multi-seed merge nor another traversal for confidence.
@@ -531,7 +550,11 @@ func hydrateImpactTiers(ctx context.Context, r graph.Reader, result *ImpactResul
 	for i, tier := range tiers {
 		if len(tier) > maxImpactEntriesPerTier {
 			result.Truncated = true
-			tiers[i] = tier[:maxImpactEntriesPerTier]
+			sorted := slices.Clone(tier)
+			slices.SortStableFunc(sorted, func(a, b reach.Entry) int {
+				return cmp.Compare(a.ID, b.ID)
+			})
+			tiers[i] = sorted[:maxImpactEntriesPerTier]
 		}
 		// Live ordinary entries may already have been delivered. Neither
 		// duplicate parameters nor terminal users can displace them.

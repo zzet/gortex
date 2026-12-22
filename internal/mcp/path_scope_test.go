@@ -97,23 +97,23 @@ func TestResolvePathFilter_Sources(t *testing.T) {
 	// From the explicit path argument.
 	req := mcplib.CallToolRequest{}
 	req.Params.Arguments = map[string]any{"path": "libs/auth, libs/money"}
-	got := srv.resolvePathFilter(req, fieldQuery{})
+	got := srv.resolvePathFilter(context.Background(), req, fieldQuery{}).paths
 	require.ElementsMatch(t, []string{"libs/auth", "libs/money"}, got)
 
 	// From an inline path: clause.
-	got = srv.resolvePathFilter(mcplib.CallToolRequest{}, fieldQuery{Path: "internal/auth"})
+	got = srv.resolvePathFilter(context.Background(), mcplib.CallToolRequest{}, fieldQuery{Path: "internal/auth"}).paths
 	require.Equal(t, []string{"internal/auth"}, got)
 
 	// From a path-bearing saved scope.
 	req2 := mcplib.CallToolRequest{}
 	req2.Params.Arguments = map[string]any{"scope": "billing"}
-	got = srv.resolvePathFilter(req2, fieldQuery{})
+	got = srv.resolvePathFilter(context.Background(), req2, fieldQuery{}).paths
 	require.Equal(t, []string{"services/billing"}, got)
 
 	// All three union together.
 	req3 := mcplib.CallToolRequest{}
 	req3.Params.Arguments = map[string]any{"path": "a/b", "scope": "billing"}
-	got = srv.resolvePathFilter(req3, fieldQuery{Path: "c/d"})
+	got = srv.resolvePathFilter(context.Background(), req3, fieldQuery{Path: "c/d"}).paths
 	require.ElementsMatch(t, []string{"a/b", "c/d", "services/billing"}, got)
 }
 

@@ -1,6 +1,7 @@
 package mcp
 
 import (
+	"bytes"
 	"cmp"
 	"context"
 	"crypto/sha256"
@@ -361,8 +362,9 @@ func (s *Server) handleVerifyChange(ctx context.Context, req mcp.CallToolRequest
 	}
 
 	ids := make([]string, 0, len(changes))
-	for _, change := range changes {
-		ids = append(ids, change.SymbolID)
+	for i := range changes {
+		changes[i].SymbolID = s.resolveSymbolID(ctx, changes[i].SymbolID)
+		ids = append(ids, changes[i].SymbolID)
 	}
 	if err := s.awaitConsumerFreshness(ctx, req, "relations", ids, nil, time.Time{}); err != nil {
 		return nil, err
@@ -390,6 +392,9 @@ func (s *Server) handleCheckGuards(ctx context.Context, req mcp.CallToolRequest)
 	}
 
 	ids := splitSymbolIDField(idsStr)
+	for i := range ids {
+		ids[i] = s.resolveSymbolID(ctx, ids[i])
+	}
 
 	if !s.hasGuardRules(ids) && s.architecture.IsEmpty() {
 		// Honor compact here too. This branch used to return JSON regardless,
@@ -3031,6 +3036,8 @@ func (s *Server) handleWouldCreateCycle(ctx context.Context, req mcp.CallToolReq
 	if err != nil {
 		return mcp.NewToolResultError("to_id is required"), nil
 	}
+	fromID = s.resolveSymbolID(ctx, fromID)
+	toID = s.resolveSymbolID(ctx, toID)
 
 	// Validate both symbols exist — against the request's reader, so a
 	// symbol that only exists in the caller's buffer is not rejected.
@@ -5101,13 +5108,35 @@ var batchEditAcceptedShapes = [...]string{
 	`{"op":"delete_file","path":"<file>"}`,
 }
 
+const batchEditDroppedInTransitHint = `batch arguments were likely dropped in transit by the host tool-call serializer; retry as single-file edit(operation:"file") calls (on Antigravity, fall back to native edit_file/write_file if transport errors persist)`
+
 type batchEditArgumentError struct {
-	index  int
-	reason string
+	index    int
+	reason   string
+	nullItem bool
 }
 
 func (e *batchEditArgumentError) Error() string {
 	return fmt.Sprintf("edits[%d]: %s; accepted shapes: %s", e.index, e.reason, strings.Join(batchEditAcceptedShapes[:], " or "))
+}
+
+type batchEditDroppedError struct {
+	total int // 0 for empty array; >0 when every item in the batch is null
+}
+
+func (e *batchEditDroppedError) Error() string {
+	switch e.total {
+	case 0:
+		return "edits/changes array is empty — " + batchEditDroppedInTransitHint
+	case 1:
+		return "edits/changes contains only a null item — " + batchEditDroppedInTransitHint
+	default:
+		return fmt.Sprintf("all %d items in edits/changes are null — %s", e.total, batchEditDroppedInTransitHint)
+	}
+}
+
+func isJSONNull(raw json.RawMessage) bool {
+	return bytes.Equal(bytes.TrimSpace(raw), []byte("null"))
 }
 
 func batchEditHasAny(fields map[string]json.RawMessage, names ...string) bool {
@@ -5212,8 +5241,27 @@ func parseBatchEdits(raw any) ([]batchEditItem, error) {
 	if err := json.Unmarshal(data, &rawItems); err != nil {
 		return nil, fmt.Errorf("invalid edits JSON: %v", err)
 	}
+	if len(rawItems) == 0 {
+		return nil, &batchEditDroppedError{total: 0}
+	}
+	nullCount := 0
+	for _, rawItem := range rawItems {
+		if isJSONNull(rawItem) {
+			nullCount++
+		}
+	}
+	if nullCount == len(rawItems) {
+		return nil, &batchEditDroppedError{total: nullCount}
+	}
 	edits := make([]batchEditItem, 0, len(rawItems))
 	for i, rawItem := range rawItems {
+		if isJSONNull(rawItem) {
+			return nil, &batchEditArgumentError{
+				index:    i,
+				reason:   "item is null — " + batchEditDroppedInTransitHint,
+				nullItem: true,
+			}
+		}
 		var fields map[string]json.RawMessage
 		if err := json.Unmarshal(rawItem, &fields); err != nil {
 			return nil, &batchEditArgumentError{index: i, reason: "item must be an object: " + err.Error()}
@@ -5239,6 +5287,17 @@ func batchEditInvalidArgumentResult(err error) *mcp.CallToolResult {
 	}
 	if itemErr, ok := err.(*batchEditArgumentError); ok {
 		data["item_index"] = itemErr.index
+		if itemErr.nullItem {
+			data["reason"] = "null_item"
+		}
+	}
+	if droppedErr, ok := err.(*batchEditDroppedError); ok {
+		if droppedErr.total == 0 {
+			data["reason"] = "empty_batch"
+		} else {
+			data["reason"] = "all_null_items"
+			data["null_count"] = droppedErr.total
+		}
 	}
 	return NewStructuredErrorResult(StructuredError{
 		ErrorCode: ErrCodeInvalidArgument,
@@ -5502,7 +5561,7 @@ func (s *Server) contractRepoAllowForRequest(ctx context.Context, req mcp.CallTo
 		strings.TrimSpace(req.GetString("scope", "")) == "" {
 		return nil
 	}
-	allowed, err := s.resolveRepoFilter(ctx, req)
+	allowed, _, err := s.resolveRepoFilter(ctx, req)
 	if err != nil {
 		return nil
 	}

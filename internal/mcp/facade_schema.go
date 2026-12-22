@@ -139,7 +139,7 @@ func facadePublicCapabilitySchema(
 	if spec.Facade == "explore" && spec.Operation == "task" {
 		putPath(facadePublicPath{container: "options", field: "continue_task"}, map[string]any{
 			"type":        "boolean",
-			"description": "True to resume this request after localize returned answer_ready.",
+			"description": "True to resume this request after localize returned answer_ready. Accepted as an ordinary task call when no localization contract is active.",
 		})
 	}
 
@@ -178,6 +178,9 @@ func facadePublicCapabilitySchema(
 	// absent from the minimal request. Publish only supported selectors.
 	if spec.Facade == "read" && spec.Operation == "editing_context" {
 		putPath(facadePublicPath{container: "target", field: "symbol"}, facadeTargetProperties()["symbol"])
+	}
+	if spec.Facade == "read" && spec.Operation == "symbols" {
+		putPath(facadePublicPath{container: "target", field: "file"}, facadeTargetProperties()["file"])
 	}
 	if spec.Facade == "change" {
 		if changeSelectorReaches(spec, "file", legacyProperties) {

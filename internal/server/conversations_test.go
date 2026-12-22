@@ -158,6 +158,8 @@ func TestConversations_RouteGuard(t *testing.T) {
 		{name: "ipv6 loopback", host: "[::1]:7411", wantAllow: true},
 		{name: "rebind no token", host: "evil.example", tokenFn: func() string { return token }, wantAllow: false},
 		{name: "rebind no token configured", host: "evil.example", wantAllow: false},
+		{name: "implicit docker host refused", host: "host.docker.internal:7411"},
+		{name: "implicit docker gateway refused", host: "gateway.docker.internal.:7411"},
 		{name: "allowlisted host", host: "dash.internal", allow: []string{"dash.internal"}, wantAllow: true},
 		{name: "token authed non-loopback", host: "evil.example", bearer: token, tokenFn: func() string { return token }, wantAllow: true},
 		{name: "wrong token non-loopback", host: "evil.example", bearer: "nope", tokenFn: func() string { return token }, wantAllow: false},

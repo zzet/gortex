@@ -135,6 +135,12 @@ func TestConfig_ActiveCustom_PresetResolution(t *testing.T) {
 		t.Errorf("notholy preset: %+v ok=%v profile=%v", cp, ok, ProfileFor(nh))
 	}
 
+	sr := Config{Provider: "scrokroad"}
+	cp, ok = sr.ActiveCustom()
+	if !ok || cp.BaseURL != "https://api.scrokroad.com/v1" || cp.Model != "deepseek-v4.1-flash-uncensored" || cp.APIKeyEnv != "SCROKROAD_API_KEY" || cp.SchemaMode != "prompt" || cp.ReasoningEffort != "none" || ProfileFor(sr) != ProfileFrontier {
+		t.Errorf("scrokroad preset: %+v ok=%v profile=%v", cp, ok, ProfileFor(sr))
+	}
+
 	opper := Config{Provider: "opper"}
 	cp, ok = opper.ActiveCustom()
 	if !ok || cp.BaseURL != "https://api.opper.ai/v3/compat" || cp.Model != "gpt-6.1-terra" || cp.APIKeyEnv != "OPPER_API_KEY" || cp.SchemaMode != "json_schema" || ProfileFor(opper) != ProfileFrontier {

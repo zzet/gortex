@@ -106,6 +106,64 @@ func TestUnknownRepoReceiptBlocksOtherRepo(t *testing.T) {
 	require.NotEmpty(t, detect["changed_symbols"])
 }
 
+func TestDetectUnknownRepoReceiptReturnsCheckoutFileOnly(t *testing.T) {
+	stack := newViewStack(t)
+	require.NotEmpty(t, stack.otherRoot)
+	edit := filepath.Join(stack.worktreeRoot, "edit.go")
+	require.NoError(t, os.WriteFile(edit, []byte(primitiveWorktreeSource), 0o644))
+	checkoutMutationGit(t, stack.worktreeRoot, "init", "--initial-branch=main")
+	checkoutMutationGit(t, stack.worktreeRoot, "add", "-A")
+	checkoutMutationGit(t, stack.worktreeRoot, "commit", "-m", "before")
+	require.NoError(t, os.WriteFile(edit, []byte("package repo\n\nfunc New() { println(\"changed\") }\n"), 0o644))
+
+	checkout, found, err := stack.store.Catalog().GetCheckout(t.Context(), viewTestWorktree)
+	require.NoError(t, err)
+	require.True(t, found)
+	require.Equal(t, stack.worktreeRoot, checkout.RootPath)
+	require.NotEmpty(t, checkout.Incarnation)
+	otherPath := filepath.Join(stack.otherRoot, "other.go")
+	failCheckoutReceipt := func(id, repo string, generation uint64) {
+		receipt := &mutationReceipt{
+			id:                  id,
+			repo:                repo,
+			path:                otherPath,
+			generation:          generation,
+			done:                make(chan struct{}),
+			checkoutScoped:      true,
+			checkoutID:          checkout.CheckoutID,
+			checkoutIncarnation: checkout.Incarnation,
+		}
+		stack.srv.mutationReceipts.Store(id, receipt)
+		completeFreshnessReceipt(receipt, indexer.MutationResult{
+			RequestedGeneration: generation,
+			Err:                 errors.New("context deadline exceeded"),
+		})
+	}
+	failCheckoutReceipt("receipt-known-other", "other", 1)
+	detect := func() map[string]any {
+		t.Helper()
+		return lifecycleResultPayload(t, stack.callRegisteredWithView(t, "detect_changes",
+			map[string]any{"scope": "unstaged", "format": "json"}))
+	}
+	ready := detect()
+	require.Equal(t, "repo", ready["repo"])
+	require.Equal(t, stack.worktreeRoot, ready["repo_root"])
+	require.NotEmpty(t, ready["changed_symbols"], "a known failure in the other repo must leave the exact checkout usable")
+
+	failCheckoutReceipt("receipt-unknown-other", "", 2)
+	blocked := detect()
+	require.Equal(t, "repo", blocked["repo"])
+	require.Equal(t, stack.worktreeRoot, blocked["repo_root"])
+	require.Equal(t, ready["changed_files"], blocked["changed_files"])
+	require.Equal(t, ready["file_changes"], blocked["file_changes"])
+	require.NotEmpty(t, blocked["changed_files"])
+	require.Empty(t, blocked["changed_symbols"])
+	require.Equal(t, false, blocked["complete"])
+	require.Equal(t, "failed", blocked["graph_status"])
+	require.Equal(t, "UNKNOWN", blocked["risk"])
+	require.Contains(t, blocked["detail"], "receipt-unknown-other")
+}
+
 // The zero-symbol arm answers risk NONE even while the only changed file has a
 // terminally failed receipt: the label says the graph never read the file, the
 // risk says nothing changed. #1068 makes this risk UNKNOWN; that change flips
@@ -246,4 +304,73 @@ func TestDetectCancelAfterMembershipsDropsFinishedResult(t *testing.T) {
 	require.LessOrEqual(t, after, goroutines+3, "detect left goroutines behind")
 	t.Logf("handler exit %v after the post-membership cancel; goroutines %d -> %d; abandoned delta %d",
 		elapsed, goroutines, after, AbandonedToolCalls()-abandoned)
+}
+
+// cancelAtMembershipEntryStore cancels at entry to the active membership read,
+// before any batch can return. This exercises the handler's read-error path.
+type cancelAtMembershipEntryStore struct {
+	*diffMembershipStore
+	atEntry func(context.Context)
+}
+
+func (s *cancelAtMembershipEntryStore) AnalysisMembershipsContext(ctx context.Context, generationID int64, ids []string) ([]graph.AnalysisMembership, error) {
+	s.atEntry(ctx)
+	return s.diffMembershipStore.AnalysisMembershipsContext(ctx, generationID, ids)
+}
+
+// Keep this serial because the fixture changes directory and the abandonment
+// counter is process global. The clock starts at cancellation in the phase.
+func TestDetectActivePhaseCancellationLatency(t *testing.T) {
+	for _, phase := range []string{"lowering", "membership"} {
+		t.Run(phase, func(t *testing.T) {
+			server, store := detectCancellationServer(t)
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			var canceledAt time.Time
+			cancelPhase := func() {
+				require.NoError(t, ctx.Err(), "the request must still be live when the phase is entered")
+				canceledAt = time.Now()
+				cancel()
+			}
+			var lowering *cancelOnFileLookupStore
+			var memberships *diffMembershipStore
+			switch phase {
+			case "lowering":
+				lowering = &cancelOnFileLookupStore{Store: store, cancel: cancelPhase}
+				server.graph = lowering
+			case "membership":
+				memberships = &diffMembershipStore{Store: store, t: t}
+				server.graph = &cancelAtMembershipEntryStore{
+					diffMembershipStore: memberships,
+					atEntry: func(phaseCtx context.Context) {
+						require.NoError(t, phaseCtx.Err(), "membership read must start live")
+						cancelPhase()
+						require.ErrorIs(t, phaseCtx.Err(), context.Canceled)
+					},
+				}
+			}
+			server.engine = query.NewEngine(server.graph)
+
+			goroutines, abandoned := runtime.NumGoroutine(), AbandonedToolCalls()
+			result, err := server.handleDetectChanges(ctx, detectCompareRequest())
+			exitedAt := time.Now()
+
+			require.False(t, canceledAt.IsZero(), "the phase never triggered cancellation")
+			elapsed := exitedAt.Sub(canceledAt)
+			require.NoError(t, err)
+			require.True(t, result.IsError, "canceled %s answered: %s", phase, toolText(result))
+			require.Contains(t, toolText(result), context.Canceled.Error())
+			if lowering != nil {
+				require.Equal(t, int32(1), lowering.lookups.Load())
+			} else {
+				require.Equal(t, 1, memberships.calls, "cancellation must prevent another membership batch")
+			}
+			require.Less(t, elapsed, time.Second)
+			require.Equal(t, abandoned, AbandonedToolCalls())
+			after := awaitGoroutines(goroutines+3, 2*time.Second)
+			require.LessOrEqual(t, after, goroutines+3, "detect left goroutines behind")
+			t.Logf("%s cancellation-to-handler-exit %v; goroutines %d -> %d; abandoned delta %d",
+				phase, elapsed, goroutines, after, AbandonedToolCalls()-abandoned)
+		})
+	}
 }

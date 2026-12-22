@@ -137,15 +137,17 @@ func jsModuleExportSurface(nodes []*graph.Node) (*graph.Node, map[string]jsExpor
 
 // jsModuleExportDelta is the exact change a reparse made to a JS/TS module's
 // exports. Body, private-helper and signature edits change none of them.
-func jsModuleExportDelta(file string, prior, fresh []*graph.Node, freshEdges []*graph.Edge) jsModuleDelta {
+func jsModuleExportDelta(file string, prior, fresh []*graph.Node, freshEdges []*graph.Edge, resolutionStale bool) jsModuleDelta {
 	if !closureJSTSPath(file) || parseSkipped(fresh) {
 		return jsModuleDelta{}
 	}
 	if len(prior) == 0 || len(fresh) == 0 {
 		return jsModuleDelta{file: file, createdOrDeleted: true, allExportsChanged: true}
 	}
-	if importSurfaceChanged(storedDerivedFingerprints(prior), storedDerivedFingerprints(fresh)) {
-		// The forwarded modules may have changed.
+	// A policy edit can move a forwarded value without changing the source
+	// spelling. Its callers bind past the barrel, even in a different scope.
+	if resolutionStale && slices.ContainsFunc(freshEdges, isValueForwardingEdge) ||
+		importSurfaceChanged(storedDerivedFingerprints(prior), storedDerivedFingerprints(fresh)) {
 		return jsModuleDelta{file: file, allExportsChanged: true}
 	}
 	priorFile, priorMap, priorScope, priorInterop := jsModuleExportSurface(prior)

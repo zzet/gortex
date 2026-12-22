@@ -95,6 +95,14 @@ func newRealCheckoutMutationFixtureWithSetup(t testing.TB, configure func(*parse
 	checkoutMutationGit(t, primary, "worktree", "add", "-b", "feature", worktree)
 	require.NoError(t, os.WriteFile(filepath.Join(worktree, "edit.go"), []byte(primitiveWorktreeSource), 0o644))
 
+	return openRealCheckoutMutationFixture(t, base, configure, beforeRegister)
+}
+
+// A subprocess crash leaves the real checkout and catalog on disk. Reopen
+// them without recreating the Git worktree or rewriting any of its files.
+func openRealCheckoutMutationFixture(t testing.TB, base string, configure func(*parser.Registry), beforeRegister func(*indexer.CheckoutLifecycle, string)) *realCheckoutMutationFixture {
+	t.Helper()
+	primary, worktree := filepath.Join(base, "repo"), filepath.Join(base, "wt")
 	store, err := store_sqlite.Open(filepath.Join(base, "store.sqlite"))
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = store.Close() })

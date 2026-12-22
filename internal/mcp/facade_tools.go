@@ -101,6 +101,35 @@ func facadeTargetProperty() mcpgo.PropertyOption {
 	return mcpgo.Properties(facadeTargetProperties())
 }
 
+// facadeEditChangeItemSchema declares flat typed properties for edit.changes
+// items so strict MCP/LLM tool-call serializers (such as Antigravity/Gemini)
+// do not drop undeclared object keys to null in transit while avoiding a
+// kilobyte-heavy oneOf union that some hosts reject. Every field matches
+// batchEditItem in tools_enhancements.go; per-op combinations stay in the
+// changes description and are validated at runtime by parseBatchEdits.
+func facadeEditChangeItemSchema() map[string]any {
+	return map[string]any{
+		"type": "object",
+		"properties": map[string]any{
+			"op": map[string]any{
+				"type": "string",
+				"enum": []string{"edit_file", "edit_symbol", "move_file", "delete_file"},
+			},
+			"path":            map[string]any{"type": "string"},
+			"old_string":      map[string]any{"type": "string"},
+			"new_string":      map[string]any{"type": "string"},
+			"replace_all":     map[string]any{"type": "boolean"},
+			"id":              map[string]any{"type": "string"},
+			"old_source":      map[string]any{"type": "string"},
+			"new_source":      map[string]any{"type": "string"},
+			"source":          map[string]any{"type": "string"},
+			"destination":     map[string]any{"type": "string"},
+			"expected_sha256": map[string]any{"type": "string"},
+		},
+		"additionalProperties": false,
+	}
+}
+
 func facadeToolDefinition(name string) mcpgo.Tool {
 	return facadeToolDefinitionWithOperations(name, facadeCanonicalOperationNames(name))
 }
@@ -169,13 +198,11 @@ func facadeToolDefinitionWithOperations(name string, operations []string) mcpgo.
 		opts = []mcpgo.ToolOption{
 			operation, target, mcpgo.WithString("match"), mcpgo.WithString("replacement"),
 			mcpgo.WithString("content"), freeObject("guard", "Stale-write and occurrence guards."),
-			// The per-op contract rides in the description rather than in an
-			// items union: every session on this preset pays for tools/list,
-			// and the union costs kilobytes to say what one line says. Naming
-			// each op with its exact field list — optional fields marked `?` —
-			// keeps expected_sha256 and replace_all discoverable without a
-			// capabilities round trip.
-			mcpgo.WithArray("changes", mcpgo.Description("By op: edit_file{path,old_string,new_string,replace_all?}, edit_symbol{id,old_source,new_source}. Whole files: move_file{source,destination,expected_sha256?}, delete_file{path,expected_sha256?}."), mcpgo.Items(map[string]any{"type": "object", "additionalProperties": true})),
+			// Declare flat typed item properties so strict tool-call serializers
+			// (e.g. Antigravity/Gemini) preserve object fields instead of
+			// dropping them to null, while keeping the per-op field combinations
+			// concise in the description instead of a kilobyte-heavy oneOf union.
+			mcpgo.WithArray("changes", mcpgo.Description("By op: edit_file{path,old_string,new_string,replace_all?}, edit_symbol{id,old_source,new_source}. Whole files: move_file{source,destination,expected_sha256?}, delete_file{path,expected_sha256?}."), mcpgo.Items(facadeEditChangeItemSchema())),
 			mcpgo.WithBoolean("dry_run"), batchEvidenceOption(), options, output,
 		}
 	case "refactor":
@@ -693,6 +720,12 @@ func (s *Server) handleFacade(ctx context.Context, facade string, req mcpgo.Call
 		var blocked *mcpgo.CallToolResult
 		if continuation {
 			taskBoundaryReservation, blocked = terminal.beginLocalizationBoundary(boundaryTask, false, true)
+			if blocked == nil && taskBoundaryReservation == 0 {
+				// No active localization contract: the explicit continuation is
+				// an ordinary task call and must not reserve or reopen state.
+				continuation = false
+				transactionalBoundaryFlow = freshLocalizeFlow || newUserBoundaryFlow
+			}
 		} else {
 			taskBoundaryReservation, blocked = terminal.beginLocalize(boundaryTask, newUserTask)
 		}
@@ -701,7 +734,7 @@ func (s *Server) handleFacade(ctx context.Context, facade string, req mcpgo.Call
 			publishLocalizationAuthReceipt(localizationAuthToken, blocked)
 			return blocked, nil
 		}
-		if !freshLocalizeFlow {
+		if transactionalBoundaryFlow && !freshLocalizeFlow {
 			terminal.keepOpenForTask(boundaryTask)
 		}
 	}
@@ -1054,7 +1087,9 @@ func inferFacadeOperation(facade string, input map[string]any) string {
 
 // normalizeFacadeReadOperation makes the selector cardinality authoritative.
 // This accepts harmless migration aliases without forwarding an impossible
-// request to a single-symbol or batch legacy handler.
+// request to a single-symbol or batch legacy handler. A file selector under
+// read.symbols stays on the batch operation so it returns the file's symbol
+// inventory instead of silently becoming a file read.
 func normalizeFacadeReadOperation(operation string, input map[string]any) string {
 	target, _ := input["target"].(map[string]any)
 	hasFile := facadeSelectorPresent(target["file"])
@@ -1071,9 +1106,6 @@ func normalizeFacadeReadOperation(operation string, input map[string]any) string
 	case "symbols":
 		if hasSymbol && !hasSymbols {
 			return "source"
-		}
-		if hasFile && !hasSymbols {
-			return "file"
 		}
 	}
 	return operation
@@ -1249,6 +1281,16 @@ func (s *Server) invokeFacadeSpec(ctx context.Context, req mcpgo.CallToolRequest
 		ids := []string{strings.TrimSpace(fmt.Sprint(normalized["id"]))}
 		field := "id"
 		if spec.Operation == "symbols" {
+			if target, _ := req.GetArguments()["target"].(map[string]any); facadeSelectorPresent(target["file"]) {
+				_, fileIDs, refusal := s.fileSymbolIDs(ctx, target["file"])
+				if refusal != nil {
+					outcome = facadeOutcomeInvalidArgument
+					return refusal, nil
+				}
+				encoded, _ := json.Marshal(fileIDs)
+				normalized["ids"] = string(encoded)
+				delete(normalized, "path")
+			}
 			var valid bool
 			ids, valid = parseBatchSymbolIDs(normalized["ids"])
 			if !valid {
@@ -1423,6 +1465,11 @@ func decorateFacadeResultIdentity(result *mcpgo.CallToolResult, spec facadeOpera
 }
 
 func (s *Server) resolveFacadeSymbolShorthand(ctx context.Context, id string) (string, []string) {
+	if view := requestViewFromContext(ctx); view != nil && view.linkedSymbolSource != nil && view.linkedSymbolSource.node != nil {
+		if id == view.linkedSymbolSource.requestedID || id == view.linkedSymbolSource.node.ID {
+			return view.linkedSymbolSource.node.ID, nil
+		}
+	}
 	resolved := s.resolveSymbolID(ctx, id)
 	reader := s.readerFor(ctx)
 	if reader == nil || reader.GetNode(resolved) != nil || strings.Contains(id, "::") {
@@ -1555,6 +1602,23 @@ func changeResolvesFileSymbols(operation string) bool {
 	return operation == "impact" || operation == "guards" || operation == "tests"
 }
 
+// readSelectorReaches reports whether a read selector reaches the selected
+// legacy handler. read.symbols resolves target.file to the file's indexed
+// definitions before calling batch_symbols, so file is not a literal legacy
+// field there.
+func readSelectorReaches(spec facadeOperationSpec, selector string, properties map[string]any) bool {
+	if len(properties) == 0 {
+		// A tool that advertises no parameters is not evidence that it ignores
+		// this one. Refuse only where the schema actually says so.
+		return true
+	}
+	if spec.Operation == "symbols" && selector == "file" {
+		return true
+	}
+	_, declared := properties[facadeTargetField(spec.Legacy, selector)]
+	return declared
+}
+
 // Change selectors that lower to a set of IDs are not literal legacy fields.
 // Share their semantics with capabilities and accepted_by. In particular,
 // contract's path is only an input to source=ranges, not a file target.
@@ -1598,6 +1662,9 @@ func (s *Server) facadeSelectorReaches(spec facadeOperationSpec, selector string
 	}
 	if spec.Facade == "change" {
 		return changeSelectorReaches(spec, selector, legacy.tool.InputSchema.Properties)
+	}
+	if spec.Facade == "read" {
+		return readSelectorReaches(spec, selector, legacy.tool.InputSchema.Properties)
 	}
 	if len(legacy.tool.InputSchema.Properties) == 0 {
 		// A tool that advertises no parameters is not evidence that it ignores
@@ -1878,8 +1945,8 @@ func (s *Server) validateFacadeInput(spec facadeOperationSpec, input map[string]
 	return nil
 }
 
-// validateFacadeRequestFields refuses any top-level or container field the
-// selected operation can neither advertise nor consume.
+// validateFacadeRequestFields checks repository selectors across facades and
+// rejects unknown search fields before an unintended broader search can run.
 //
 // The published per-operation schema closes every container, so a field outside
 // it reaches no handler: normalization copies it into the legacy arguments and
@@ -1897,6 +1964,11 @@ func (s *Server) validateFacadeRequestFields(spec facadeOperationSpec, input map
 	_, fileTarget := target["file"]
 	fileOperation := spec.Facade == "change" && (spec.Operation == "detect" || changeResolvesFileSymbols(spec.Operation))
 	canonicalPath := s.facadePublicRepositoryField(spec)
+	var searchFields map[string]any
+	if spec.Facade == "search" {
+		legacy, _ := s.facades.legacy(spec.Legacy)
+		searchFields = legacy.tool.InputSchema.Properties
+	}
 	return forEachFacadeRequestField(input, func(containerName, field, path string, value any) *mcpgo.CallToolResult {
 		if spec.Legacy == "search_text" && field == "regex" {
 			return NewStructuredErrorResult(StructuredError{
@@ -1906,6 +1978,24 @@ func (s *Server) validateFacadeRequestFields(spec facadeOperationSpec, input map
 			})
 		}
 		if !facadeRepositorySelectorLike(field) {
+			// Search forwards fields by name except for query, which also
+			// selects the AST pattern or winnow text. Shared request and
+			// output controls need not appear in the handler's schema.
+			if searchFields != nil && field != "query" {
+				_, declared := searchFields[field]
+				_, shaping := toolArgShapingKeys[field]
+				_, freshness := requestFreshnessArgKeys[field]
+				// Clients can reuse an output envelope across operations that
+				// implement different subsets of the presentation hints.
+				presentation := containerName == "output" && facadeFallbackPublicPath(spec, field).container == "output"
+				if !declared && !shaping && !freshness && !presentation {
+					return NewStructuredErrorResult(StructuredError{
+						ErrorCode: ErrCodeInvalidArgument,
+						Message:   fmt.Sprintf(`unknown field %q for search.%s; see capabilities(domain:"search",operation:%q,detail:"schema")`, path, spec.Operation, spec.Operation),
+						Data:      map[string]any{"field": path},
+					})
+				}
+			}
 			if !fileOperation {
 				return nil
 			}
@@ -2501,7 +2591,12 @@ func normalizeFacadeAliases(spec facadeOperationSpec, input, out map[string]any)
 		normalizeFacadeReadWindow(out)
 	case "read.symbols":
 		if _, explicit := out["include_source"]; !explicit {
-			out["include_source"] = true
+			// A file selector expands to every localizable definition in the
+			// file with no caller-curated cap. Keep that inventory metadata-only
+			// unless the caller opts into source; read.file already returns the
+			// body, and overlapping definitions would repeat it per row.
+			target, _ := input["target"].(map[string]any)
+			out["include_source"] = !facadeSelectorPresent(target["file"])
 		}
 	case "search.ast":
 		alias("query", "pattern")
@@ -3070,7 +3165,7 @@ func (s *Server) facadeCapability(spec facadeOperationSpec, includeSchema bool) 
 		if spec.Facade == "explore" && spec.Operation == "localize" {
 			out["summary"] = "For a location-only answer, locate files and symbols, then stop navigation and answer from the returned evidence. Use task for diagnosis or changes, even when the location is unknown."
 		} else if spec.Facade == "explore" && spec.Operation == "task" {
-			out["summary"] = "Start a nonterminal task for diagnosis, fixes, or implementation even when the location is unknown. Set options.continue_task=true to resume this request after localize returned answer_ready."
+			out["summary"] = "Start a nonterminal task for diagnosis, fixes, or implementation even when the location is unknown. Set options.continue_task=true to resume this request after localize returned answer_ready; it runs as an ordinary task when no localization contract is active."
 		} else if spec.Facade == "analyze" && spec.Operation == "help" {
 			out["summary"] = "List supported analysis kinds."
 		} else if summary := AnalyzeKindDescription(spec.Operation); spec.Legacy == "analyze" && summary != "" {

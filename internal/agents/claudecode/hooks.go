@@ -795,9 +795,18 @@ func installHookFile(w io.Writer, settingsPath string, mode string, opts agents.
 	mode = normalizeHookMode(mode)
 	var settings map[string]any
 	existed := false
+	var existingPerm os.FileMode
+	var backupPath string
+	var backupData []byte
+	if info, statErr := os.Stat(settingsPath); statErr == nil {
+		existingPerm = info.Mode().Perm()
+	}
 	if data, err := os.ReadFile(settingsPath); err == nil {
 		existed = true
 		if err := json.Unmarshal(data, &settings); err != nil {
+			if len(strings.TrimSpace(string(data))) != 0 {
+				backupPath, backupData = settingsPath+".bak", data
+			}
 			settings = make(map[string]any)
 		}
 	} else if !errors.Is(err, os.ErrNotExist) {
@@ -971,8 +980,23 @@ func installHookFile(w io.Writer, settingsPath string, mode string, opts agents.
 	if err != nil {
 		return agents.FileAction{}, err
 	}
+	if backupPath != "" {
+		backupPerm := os.FileMode(0o600)
+		if existingPerm != 0 {
+			if restricted := existingPerm & 0o600; restricted != 0 {
+				backupPerm = restricted
+			}
+		}
+		backupPath, err = writeSettingsBackup(backupPath, backupData, backupPerm)
+		if err != nil {
+			return agents.FileAction{}, fmt.Errorf("backup %s: %w", backupPath, err)
+		}
+	}
 	if err := agents.AtomicWriteFile(settingsPath, data, 0o644); err != nil {
 		return agents.FileAction{}, err
+	}
+	if backupPath != "" {
+		logf(w, "[gortex init] %s was malformed; backup saved to %s", settingsPath, backupPath)
 	}
 
 	// Report exactly what changed — helpful for the doctor subcommand
@@ -1037,4 +1061,27 @@ func installHookFile(w io.Writer, settingsPath string, mode string, opts agents.
 		action = agents.ActionMerge
 	}
 	return agents.FileAction{Path: settingsPath, Action: action, Keys: []string{"hooks"}}, nil
+}
+
+func writeSettingsBackup(base string, data []byte, perm os.FileMode) (string, error) {
+	path := base
+	for i := 1; ; i++ {
+		f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, perm)
+		if errors.Is(err, os.ErrExist) {
+			info, statErr := os.Lstat(path)
+			if statErr == nil && info.Mode().IsRegular() {
+				path = fmt.Sprintf("%s.%d", base, i)
+				continue
+			}
+		}
+		if err != nil {
+			return path, err
+		}
+		_, writeErr := f.Write(data)
+		if err := errors.Join(writeErr, f.Close()); err != nil {
+			_ = os.Remove(path)
+			return path, err
+		}
+		return path, nil
+	}
 }
