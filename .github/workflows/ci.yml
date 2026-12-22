@@ -195,14 +195,17 @@ jobs:
         run: go test -race -count=50 -timeout=50m ./internal/parser/...
 
   build-native:
-    # Standard CI builds Windows and macOS even when macOS tests are omitted.
+    # build-onnx already builds default Linux; this job builds Windows, and
+    # macOS when the plan selects it (pushes to main, nightly and manual runs,
+    # PRs with ci:macos, ci:full or CI_FULL_TESTS, and PRs that change a
+    # file only macOS can check), so an ordinary PR never waits for macOS.
     needs: plan
     if: needs.plan.outputs.scope != 'docs-only' && needs.plan.outputs.scope != 'bench-only'
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-latest, windows-latest]
+        os: ${{ fromJSON(needs.plan.outputs.macos == 'true' && '["macos-latest", "windows-latest"]' || '["windows-latest"]') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - *setup-go
@@ -310,6 +313,11 @@ jobs:
 
       - name: CI test layout
         run: go run ./scripts/ci-test --check-workflow .github/workflows/ci.yml
+
+      # Most PRs run no macOS job. This catches a change that builds on Linux
+      # and Windows but not on macOS, whichever file it is in.
+      - name: Type-check for macOS
+        run: go run ./scripts/ci-darwin-types
 
       - name: Verify edit-loop checker and admitted regression seeds
         shell: bash
