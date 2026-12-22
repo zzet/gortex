@@ -26,7 +26,6 @@ const (
 
 	detectGitCap      = 30 * time.Second
 	detectLowerCap    = 30 * time.Second
-	detectImpactCap   = defaultDiffImpactBudget
 	detectGitShare    = 0.40
 	detectLowerShare  = 0.25
 	detectImpactShare = 0.25
@@ -53,6 +52,10 @@ var detectPhases = []string{
 	detectPhaseFreshness, detectPhaseGitDiff, detectPhaseLower,
 	detectPhaseImpact, detectPhaseMemberships, detectPhaseSerialize,
 }
+
+// detectImpactCap is the impact phase's fixed cap; a variable so a test can
+// hold the walk for longer.
+var detectImpactCap = defaultDiffImpactBudget
 
 // Test seams: the git diff and the impact walk are the two phases a test
 // cannot slow down through a store wrapper.

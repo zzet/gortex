@@ -1,3 +1,5 @@
+//go:build !gortex_mcp_sharded || gortex_mcp_shard2
+
 package mcp
 
 import (
@@ -17,6 +19,11 @@ import (
 // already waiting on the same computation.
 func TestDetectSingleFlightShortLeaderKeepsLongWaiter(t *testing.T) {
 	f := newBudgetDetectFixture(t)
+	// The short caller answers a second before its deadline. The walk is held
+	// until then, so its own fixed cap must not end it first.
+	previousCap := detectImpactCap
+	detectImpactCap = time.Minute
+	t.Cleanup(func() { detectImpactCap = previousCap })
 	held := newHeldImpact()
 	stubDetectImpact(t, held.walk)
 	var released sync.Once
@@ -24,7 +31,7 @@ func TestDetectSingleFlightShortLeaderKeepsLongWaiter(t *testing.T) {
 	t.Cleanup(release)
 
 	flights := &f.server.detectFlights
-	short, cancel := context.WithTimeout(t.Context(), 4*time.Second)
+	short, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 	leader := startDetect(f.server, short, nil)
 	held.awaitEntered(t)
