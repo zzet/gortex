@@ -465,6 +465,7 @@ func (s *Server) handleAnalyzeImpactComposite(ctx context.Context, req mcp.CallT
 	if err != nil {
 		return mcp.NewToolResultError("reading impact neighbors: " + err.Error()), nil
 	}
+	relationsPending := target != nil && target.Issues&diffImpactPending != 0
 	rows := make([]impactRow, 0, len(candidateIDs)+len(inferred))
 	for _, n := range scoped {
 		if n == nil {
@@ -496,7 +497,8 @@ func (s *Server) handleAnalyzeImpactComposite(ctx context.Context, req mcp.CallT
 				unverified = inferredCount > 0 || status.AmbiguousOwner
 			}
 			// A failed cache read is not evidence of a small reach set.
-			reachLowerBound = reachLowerBound || status.Truncated
+			reachLowerBound = reachLowerBound || status.Truncated || status.Pending
+			relationsPending = relationsPending || status.Pending
 		}
 		reachScore := saturate(float64(reachCount), impactReachK)
 
@@ -608,6 +610,9 @@ func (s *Server) handleAnalyzeImpactComposite(ctx context.Context, req mcp.CallT
 		}
 	}
 
+	if relationsPending {
+		reach.MarkParkedRead(ctx) // the ranking's cached reads carry no context
+	}
 	total := len(rows)
 	truncated := false
 	if limit > 0 && len(rows) > limit {
@@ -644,6 +649,9 @@ func (s *Server) handleAnalyzeImpactComposite(ctx context.Context, req mcp.CallT
 		if len(rows) == 0 {
 			b.WriteString("no symbols scored\n")
 		}
+		if relationsPending {
+			b.WriteString("pending: relations of recent edits are still being resolved; reach counts are lower bounds\n")
+		}
 		return mcp.NewToolResultText(b.String()), nil
 	}
 
@@ -658,6 +666,9 @@ func (s *Server) handleAnalyzeImpactComposite(ctx context.Context, req mcp.CallT
 			"co_change":  impactWeightCoChange,
 			"community":  impactWeightCommunity,
 		},
+	}
+	if relationsPending {
+		resp["pending"] = true
 	}
 	if target != nil {
 		resp["scope"] = "target_closure"

@@ -17,7 +17,11 @@ const MaxImpactEntriesPerTier = 50
 type Status struct {
 	Truncated      bool
 	AmbiguousOwner bool
-	Inferred       [3][]string
+	// Pending says a repository the walk may cross has relations an earlier
+	// mutation still owes, so a dependent may be missing. It describes one
+	// read and is never part of a published record.
+	Pending  bool
+	Inferred [3][]string
 }
 
 func (s Status) InferredCount() int {
@@ -27,7 +31,7 @@ func (s Status) InferredCount() int {
 // Incomplete reports whether returning just the ordinary tiers would lose
 // evidence. Status-aware callers use Truncated to test the walk itself.
 func (s Status) Incomplete() bool {
-	return s.Truncated || s.AmbiguousOwner || s.InferredCount() != 0
+	return s.Truncated || s.Pending || s.AmbiguousOwner || s.InferredCount() != 0
 }
 
 // WalkImpactLive walks the selected reader once for all seeds, without

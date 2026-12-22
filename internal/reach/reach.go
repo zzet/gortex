@@ -212,6 +212,9 @@ type topologyState struct {
 	repoBuild map[string]uint64
 
 	coupling repoCoupling
+	// parked holds the repositories whose last mutation gave its gates back
+	// before its relations were caught up (ParkRepoTopology).
+	parked map[parkedRepo]graph.Store
 	// writers names each mutation that holds or waits for gates, for
 	// Topology; it does not take part in admission.
 	writers map[*topologyWriter]struct{}
@@ -1320,10 +1323,12 @@ func LookupCached(g graph.Store, seedID string) (d1, d2, d3 []Entry, hit bool, s
 	}
 	build := generation(scope)
 	mark := markFrontierReads(g)
+	parked := topologyParked(g, scope)
 	n := g.GetNode(seedID)
 	if n != nil && ImpactSeedKind(n.Kind) && !mark.pending {
 		d1, d2, d3, status, hit = readCached(n, build)
 	}
+	status.Pending = parked
 	stable := build == generation(scope)
 	if stable && mark.crossed(g) {
 		stable = false
@@ -1397,7 +1402,7 @@ func lookupContext(parent context.Context, g graph.Store, seedID string, selecte
 	}
 	scope := seedScope(ctx, reader, seedID)
 	for retried := false; ; retried = true {
-		releaseTopology, ok := observedTopologyRead(ctx, scope)
+		releaseTopology, parked, ok := beginSettledRead(ctx, g, scope)
 		if !ok {
 			return nil, nil, nil, false, Status{Truncated: true}
 		}
@@ -1426,6 +1431,7 @@ func lookupContext(parent context.Context, g graph.Store, seedID string, selecte
 			if d1, d2, d3, cachedStatus, cached := readCached(n, currentBuild); cached && currentBuild == generation(scope) && !mark.crossed(g) {
 				unlock()
 				releaseTopology()
+				cachedStatus.Pending = parked
 				return d1, d2, d3, true, cachedStatus
 			}
 		}
@@ -1445,6 +1451,7 @@ func lookupContext(parent context.Context, g graph.Store, seedID string, selecte
 		// what it read marked truncated, rather than chasing a repository that
 		// keeps changing until the deadline.
 		tiers, status := computeEntries(ctx, reader, seedID, keep)
+		status.Pending = parked
 		if ctx.Err() != nil {
 			status.Truncated = true
 			return tiers[0], tiers[1], tiers[2], true, status
@@ -1461,6 +1468,10 @@ func lookupContext(parent context.Context, g graph.Store, seedID string, selecte
 			}
 			lookupTruncated.Add(1)
 			status.Truncated = true
+			if topologyParked(g, scope) {
+				status.Pending = true
+				MarkParkedRead(ctx)
+			}
 		}
 		return tiers[0], tiers[1], tiers[2], true, status
 	}
