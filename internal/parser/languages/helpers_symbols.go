@@ -23,9 +23,11 @@ func newSymbolEmitter(path, lang string, src []byte, root *sitter.Node, doc docC
 		ID: path, Kind: graph.KindFile, Name: path, FilePath: path, Language: lang,
 		StartLine: 1, EndLine: int(root.EndPoint().Row) + 1,
 	}
+	result := &parser.ExtractionResult{Nodes: []*graph.Node{file}}
+	result.ParseChecked, result.ParseErrors = parser.ParseErrorVerdict(root)
 	return &symbolEmitter{
 		file: file, src: src, seen: make(map[string]bool), doc: doc,
-		result: &parser.ExtractionResult{Nodes: []*graph.Node{file}},
+		result: result,
 	}
 }
 
