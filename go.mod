@@ -233,7 +233,7 @@ require (
 	github.com/gortexhq/tree-sitter-dart v0.1.0
 	github.com/gortexhq/tree-sitter-dockerfile v0.1.0
 	github.com/gortexhq/tree-sitter-markdown v0.1.0
-	github.com/gortexhq/tree-sitter-nelua v0.1.0
+	github.com/gortexhq/tree-sitter-nelua v0.1.1
 	github.com/gortexhq/tree-sitter-org-mode v0.1.0
 	github.com/gortexhq/tree-sitter-protobuf v0.1.0
 	github.com/gortexhq/tree-sitter-sql v0.1.0
