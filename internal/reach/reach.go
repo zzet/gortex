@@ -1477,16 +1477,9 @@ func lookupContext(parent context.Context, g graph.Store, seedID string, selecte
 	}
 }
 
-// seedScope is the gate scope a lookup of seedID waits on: the seed's
-// repository, or the whole graph for a seed no repository owns or that is
-// missing. It only routes the lookup, so it reads the metadata-free projection
-// outside any gate; the lookup reads the seed itself under the gate.
+// seedScope is seedsScope for one seed.
 func seedScope(ctx context.Context, g graph.Reader, seedID string) []string {
-	rows, err := graph.GetNodeKindsByIDsContext(ctx, g, []string{seedID})
-	if err != nil || rows[seedID].RepoPrefix == "" {
-		return nil
-	}
-	return []string{rows[seedID].RepoPrefix}
+	return seedsScope(ctx, g, []string{seedID})
 }
 
 // nodeScope is the scope whose generation a record on n follows.

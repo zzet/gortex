@@ -53,14 +53,18 @@ func UnparkRepoTopology(g graph.Store, prefix string) {
 
 // parkedIn reports whether relations a read of scope may cross are parked. It
 // covers the repositories the parked mutation's gates covered: those coupled
-// with its own, or all of them while the coupling is unknown. t.mu is held.
+// with its own, or all of them while the coupling is unknown. A nil g is a
+// reader whose store is not known, and matches every store. t.mu is held.
 func (t *topologyState) parkedIn(g graph.Store, scope []string) bool {
-	if len(t.parked) == 0 || !WritesBaseTopology(g) {
+	if len(t.parked) == 0 || g != nil && !WritesBaseTopology(g) {
 		return false
 	}
-	store := g.ResolveMutex()
+	var store *sync.Mutex
+	if g != nil {
+		store = g.ResolveMutex()
+	}
 	for repo, writer := range t.parked {
-		if repo.store != store {
+		if g != nil && repo.store != store {
 			continue
 		}
 		covered, _ := t.writeScope(writer, repo.prefix)
@@ -76,6 +80,59 @@ func topologyParked(g graph.Store, scope []string) bool {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	return t.parkedIn(g, scope)
+}
+
+// layeredReader is a reader composed over another one.
+type layeredReader interface{ Base() graph.Reader }
+
+// storeBelow is the store the layers of r end at, or nil if a layer does not
+// say what it reads.
+func storeBelow(r graph.Reader) graph.Store {
+	for r != nil {
+		if g, ok := r.(graph.Store); ok {
+			return g
+		}
+		layer, ok := r.(layeredReader)
+		if !ok {
+			return nil
+		}
+		r = layer.Base()
+	}
+	return nil
+}
+
+// RelationsParked reports whether relations a read through r of the
+// repositories in scope may cross are parked. A nil scope is all of them.
+func RelationsParked(r graph.Reader, scope []string) bool {
+	return topologyParked(storeBelow(r), scope)
+}
+
+// seedsParked is RelationsParked for the repositories of seeds, which it reads
+// only while something is parked.
+func seedsParked(ctx context.Context, r graph.Reader, seeds []string) bool {
+	return RelationsParked(r, nil) && RelationsParked(r, seedsScope(ctx, r, seeds))
+}
+
+// seedsScope is the gate scope a read of seeds waits on: their repositories,
+// or the whole graph if no repository owns one of them or it is missing. It
+// only routes the read, so it uses the metadata-free projection outside any
+// gate; a lookup reads the seed itself under the gate.
+func seedsScope(ctx context.Context, r graph.Reader, seeds []string) []string {
+	rows, err := graph.GetNodeKindsByIDsContext(ctx, r, seeds)
+	if err != nil {
+		return nil
+	}
+	scope := []string{}
+	for _, id := range seeds {
+		prefix := rows[id].RepoPrefix
+		if prefix == "" {
+			return nil
+		}
+		if !slices.Contains(scope, prefix) {
+			scope = append(scope, prefix)
+		}
+	}
+	return scope
 }
 
 type parkedWaitKey struct{}
