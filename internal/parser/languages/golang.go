@@ -407,7 +407,8 @@ func (e *GoExtractor) ExtractWithOptions(filePath string, src []byte, opts parse
 	fileID := fileNode.ID
 	result.Nodes = append(result.Nodes, fileNode)
 
-	imports := map[string]string{} // alias → importPath
+	imports := map[string]string{}      // alias → importPath
+	guessedImports := map[string]bool{} // names in imports that goImportNames guessed
 	// Local alias the Temporal workflow package is imported under in this
 	// file (default "workflow"; "" when not imported). The receiver-gated
 	// temporal detectors canonicalise a matching receiver to "workflow" so
@@ -472,7 +473,7 @@ func (e *GoExtractor) ExtractWithOptions(filePath string, src []byte, opts parse
 			e.emitTypeAlias(m, filePath, fileID, src, result, imports, seenTypeName)
 
 		case m.Captures["import.spec"] != nil:
-			e.emitImport(m, filePath, fileID, result, imports, fileNode)
+			e.emitImport(m, filePath, fileID, result, imports, guessedImports, fileNode)
 
 		case m.Captures["call.expr"] != nil:
 			expr := m.Captures["call.expr"]
@@ -1987,7 +1988,7 @@ func (e *GoExtractor) emitTypeAlias(m parser.QueryResult, filePath, fileID strin
 // node (KindImport) with Meta carrying the import path, alias (if
 // renamed), and is_external flag. Lets agents query "what does this
 // file import from <pkg>" with one graph hop.
-func (e *GoExtractor) emitImport(m parser.QueryResult, filePath, fileID string, result *parser.ExtractionResult, imports map[string]string, fileNode *graph.Node) {
+func (e *GoExtractor) emitImport(m parser.QueryResult, filePath, fileID string, result *parser.ExtractionResult, imports map[string]string, guessed map[string]bool, fileNode *graph.Node) {
 	pathCap := m.Captures["import.path"]
 	importPath := strings.Trim(pathCap.Text, `"`)
 	line := pathCap.StartLine + 1
@@ -2025,7 +2026,6 @@ func (e *GoExtractor) emitImport(m parser.QueryResult, filePath, fileID string, 
 		if i := strings.LastIndex(importPath, "/"); i >= 0 {
 			displayName = importPath[i+1:]
 		}
-		mapAlias = goImportName(importPath)
 	}
 
 	importNodeID := filePath + "::import::" + importPath
@@ -2073,27 +2073,43 @@ func (e *GoExtractor) emitImport(m parser.QueryResult, filePath, fileID string, 
 	if rawAlias == "_" || rawAlias == "." {
 		return
 	}
+	if rawAlias == "" {
+		names := goImportNames(importPath)
+		if len(names) > 1 {
+			for _, name := range names {
+				if guessed[name] { // two imports can mean it: neither does
+					delete(imports, name)
+				} else if imports[name] == "" {
+					imports[name], guessed[name] = importPath, true
+				}
+			}
+			return
+		}
+		mapAlias = names[0]
+	}
+	delete(guessed, mapAlias)
 	imports[mapAlias] = importPath
 }
 
-// goImportName returns the name an import without an alias introduces: the
-// path's last element, without a version (`k8s.io/klog/v2`,
-// `gopkg.in/yaml.v3`). A package whose clause differs from its directory is
-// not recognised.
-func goImportName(importPath string) string {
+// goImportNames returns the names an import without an alias can introduce:
+// the path's last element, without a version for `gopkg.in/yaml.v3`. For a
+// path that ends in a major version the element before it can be meant
+// (`k8s.io/klog/v2`) or the version itself (`k8s.io/api/autoscaling/v2`).
+func goImportNames(importPath string) []string {
 	dir, name := path.Split(importPath)
 	if goMajorVersion.MatchString(name) && dir != "" {
-		name = path.Base(dir)
+		return []string{path.Base(dir), name}
 	}
 	if strings.HasPrefix(importPath, "gopkg.in/") {
 		if i := strings.LastIndex(name, ".v"); i > 0 {
 			name = name[:i]
 		}
 	}
-	return name
+	return []string{name}
 }
 
-var goMajorVersion = regexp.MustCompile(`^v[0-9]+$`)
+// goMajorVersion matches the versions a module path has: v2 and up.
+var goMajorVersion = regexp.MustCompile(`^v([2-9]|[1-9][0-9]+)$`)
 
 // isExternalGoImport returns true when the import path doesn't look
 // like a stdlib import. Heuristic: the first path segment contains a

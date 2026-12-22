@@ -148,7 +148,7 @@ func (o *goReopen) changes(path string, changed []goDeclaration) {
 			for _, m := range d.methods {
 				moved[m] = true
 			}
-			for _, id := range o.methods(o.typeIDs(d.embeds, repo, "")) {
+			for _, id := range o.methods(o.typeIDs(d.embeds, repo, ""), repo) {
 				moved[goMemberName(id)] = true
 			}
 		}
@@ -164,7 +164,7 @@ func (o *goReopen) changes(path string, changed []goDeclaration) {
 	visited := map[string]bool{}
 	var methods []string
 	for depth := 0; depth < maxGoEmbedDepth && len(owners) > 0; depth++ {
-		methods = append(methods, o.methods(owners)...)
+		methods = append(methods, o.methods(owners, repo)...)
 		for _, id := range owners { // a saved file's type is not linked again yet
 			owners = append(owners, graph.UnresolvedNameCandidateIDsForName(id[strings.LastIndex(id, "::")+2:], repo)...)
 		}
@@ -268,10 +268,14 @@ func (o *goReopen) typeIDs(names []string, repo, dir string) (ids []string) {
 // methods returns the methods declared on types. They are read from the nodes
 // of the types' packages: a method in another file than its type has lost its
 // link to it when that file has just been saved.
-func (o *goReopen) methods(types []string) (ids []string) {
+func (o *goReopen) methods(types []string, repo string) (ids []string) {
 	if len(types) > 0 && o.files == nil {
 		o.files, o.declared = map[string][]string{}, map[string]map[string][]string{}
-		for file := range graph.FileNodeIdentitiesSeq(o.r.graph, nil) {
+		var repos []string // all
+		if repo != "" {
+			repos = []string{repo}
+		}
+		for file := range graph.FileNodeIdentitiesSeq(o.r.graph, repos) {
 			if strings.HasSuffix(file.FilePath, ".go") {
 				dir := filePathDir(file.FilePath)
 				o.files[dir] = append(o.files[dir], file.FilePath)

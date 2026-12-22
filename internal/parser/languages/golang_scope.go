@@ -38,8 +38,8 @@ type goScopeRegion struct {
 	vars       map[string][]goScopedVar
 }
 
-// goTypeRef names a type. pkg is the import path it is qualified with, ""
-// for a type written without a package. When the type is not known here but is
+// goTypeRef names a type. pkg is the import path it is qualified with (see
+// goPackageRef), "" for a type written without a package. When the type is not known here but is
 // that of a result of a function of package pkg, fn names the function and
 // result counts from 0.
 type goTypeRef struct {
@@ -350,9 +350,9 @@ func (r *goScopeReader) callResult(value *sitter.Node, i int) goTypeRef {
 			return goTypeRef{fn: name, result: i}
 		}
 	case "selector_expression":
-		pkg := fn.ChildByFieldName("operand").Content(r.src)
+		pkg := goNodeText(fn.ChildByFieldName("operand"), r.src)
 		if _, local := goVarInScope(r.vars[pkg], value.StartByte()); !local && r.imports[pkg] != "" {
-			return goTypeRef{fn: fn.ChildByFieldName("field").Content(r.src), pkg: r.imports[pkg], result: i}
+			return goTypeRef{fn: goNodeText(fn.ChildByFieldName("field"), r.src), pkg: r.imports[pkg], result: i}
 		}
 	}
 	return goTypeRef{}
@@ -372,9 +372,11 @@ func (r *goScopeReader) exprType(value *sitter.Node) goTypeRef {
 	}
 	typ := goTypeRef{name: inferTypeFromGoExpr(value, r.src)}
 	if fn := value.ChildByFieldName("function"); typ.name != "" && fn != nil && fn.Type() == "selector_expression" {
-		pkg := fn.ChildByFieldName("operand").Content(r.src)
-		if _, local := goVarInScope(r.vars[pkg], value.StartByte()); !local {
-			typ.pkg = r.imports[pkg]
+		if operand := fn.ChildByFieldName("operand"); operand != nil && operand.Type() == "identifier" {
+			pkg := operand.Content(r.src)
+			if _, local := goVarInScope(r.vars[pkg], value.StartByte()); !local {
+				typ.pkg = goPackageRef(pkg, r.imports)
+			}
 		}
 	}
 	return typ
@@ -432,7 +434,9 @@ func goVarType(n *sitter.Node, src []byte, imports map[string]string) (typ goTyp
 		case "generic_type":
 			n = n.ChildByFieldName("type")
 		case "qualified_type":
-			typ.pkg = imports[n.ChildByFieldName("package").Content(src)]
+			if typ.pkg = goPackageRef(goNodeText(n.ChildByFieldName("package"), src), imports); typ.pkg == "" {
+				return goTypeRef{}
+			}
 			n = n.ChildByFieldName("name")
 		case "type_identifier":
 			if typ.name = normalizeGoTypeName(n.Content(src)); typ.name == "" {
@@ -444,6 +448,25 @@ func goVarType(n *sitter.Node, src []byte, imports map[string]string) (typ goTyp
 		}
 	}
 	return goTypeRef{}
+}
+
+// goPackageRef returns the import path of the package a file calls name, or
+// the marked name when no import is known to introduce it: a type of such a
+// package is never one of the file's own.
+func goPackageRef(name string, imports map[string]string) string {
+	if path := imports[name]; path != "" || name == "" {
+		return path
+	}
+	return graph.UnknownImportPrefix + name
+}
+
+// goNodeText returns n's text, "" without a node: a file saved half-typed can
+// lack any part.
+func goNodeText(n *sitter.Node, src []byte) string {
+	if n == nil {
+		return ""
+	}
+	return n.Content(src)
 }
 
 // typeSwitch reads `switch x := v.(type)`. Each clause declares its own x: of

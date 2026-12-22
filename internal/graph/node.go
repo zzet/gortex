@@ -39,7 +39,9 @@ const (
 	// MetaReceiverImport is the import path of the package a call's or
 	// selector's receiver_type was written with. It is absent for a type
 	// written without one: a type of the caller's package, unless the type
-	// was read from a signature, which keeps only the name.
+	// was read from a signature, which keeps only the name. When no import of
+	// the file is known to introduce the package's name, it is that name after
+	// UnknownImportPrefix, here as in the keys below.
 	MetaReceiverImport = "receiver_import"
 	// MetaReceiverFunc names the package function whose result a receiver of
 	// unknown type holds: "Load", or "Load#1" for a later result, counted from
@@ -56,6 +58,9 @@ const (
 	// an alias stands for: "Name" for a type of the same package,
 	// "import/path.Name" for another package's.
 	MetaEmbeds = "embeds"
+	// UnknownImportPrefix marks a package known by name only: its clause
+	// differs from its import path. No import path contains it.
+	UnknownImportPrefix = "?"
 )
 
 type NodeKind string

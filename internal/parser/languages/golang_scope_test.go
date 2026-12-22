@@ -329,3 +329,92 @@ func NewX() *Plain { return nil }
 		t.Errorf("embeds = %v, want %v", embeds, want)
 	}
 }
+
+// Without an alias a file does not say what name an import introduces. A type
+// of a package it calls by a name no import explains is marked, never taken for
+// one of the file's own package.
+func TestGoReceiverImportNames(t *testing.T) {
+	res, err := NewGoExtractor().Extract("p.go", []byte(`package p
+import (
+	"k8s.io/api/core/v1"
+	"k8s.io/klog/v2"
+	"k8s.io/api/autoscaling/v2"
+	"example.com/app/autoscaling"
+	"example.com/go-store"
+)
+type Node struct{ store.Node; other store.Node }
+func a(x *v1.Node) { x.Versioned() }
+func b(x klog.Node) { x.Module() }
+func c(x autoscaling.Node) { x.Named() }
+func d(x *store.Node) { x.Unexplained() }
+func e() { x := store.NewNode(); x.Constructed() }
+func f() store.Node { return store.Node{} }
+func g(x *Node) { x.Own() }
+func h(x v2.Node) { x.Ambiguous() }
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]string{
+		"Versioned":   "k8s.io/api/core/v1",
+		"Module":      "k8s.io/klog/v2",
+		"Named":       "example.com/app/autoscaling",
+		"Unexplained": "?store",
+		"Constructed": "?store",
+		"Own":         "",
+		"Ambiguous":   "?v2", // klog's or autoscaling's
+	}
+	for _, e := range res.Edges {
+		method := strings.TrimPrefix(e.To, "unresolved::*.")
+		pkg, ok := want[method]
+		if !ok || e.Kind != graph.EdgeCalls {
+			continue
+		}
+		if got, _ := e.Meta[graph.MetaReceiverImport].(string); got != pkg || e.Meta["receiver_type"] != "Node" {
+			t.Errorf("%s: receiver = %v of %q, want Node of %q", method, e.Meta["receiver_type"], got, pkg)
+		}
+		delete(want, method)
+	}
+	if len(want) != 0 {
+		t.Errorf("missing calls: %v", want)
+	}
+	for _, n := range res.Nodes {
+		switch n.ID {
+		case "p.go::Node":
+			if !reflect.DeepEqual(n.Meta[graph.MetaEmbeds], []string{"?store.Node"}) {
+				t.Errorf("embeds = %v", n.Meta[graph.MetaEmbeds])
+			}
+		case "p.go::Node.other":
+			if n.Meta[graph.MetaFieldTypeImport] != "?store" {
+				t.Errorf("field type import = %v", n.Meta[graph.MetaFieldTypeImport])
+			}
+		case "p.go::f":
+			if !reflect.DeepEqual(n.Meta[graph.MetaResultTypes], []string{"?store.Node"}) {
+				t.Errorf("result types = %v", n.Meta[graph.MetaResultTypes])
+			}
+		}
+	}
+}
+
+// A file is saved while it is being typed: any part can be missing.
+func TestGoExtractHalfTyped(t *testing.T) {
+	src := `package p
+import "example.com/store"
+type T struct { store.Node; f *store.Node; g []store.Node }
+func (t *T) M(a store.Node, b ...*store.Node) (*store.Node, error) {
+	x, err := store.NewNode(), store.Open()
+	y := &store.Node{}
+	var z store.Node = store.Get().Next()
+	switch v := a.(type) { case *store.Node: v.Name() }
+	w, ok := a.(*store.Node)
+	return x.y(), t.f.Call(func(q store.Node) { q.Do() })
+}
+`
+	for i := range len(src) {
+		for _, text := range []string{src[:i], src[:i] + src[min(i+6, len(src)):]} {
+			if _, err := NewGoExtractor().Extract("p.go", []byte(text)); err != nil {
+				t.Fatalf("%q: %v", text, err)
+			}
+		}
+	}
+}

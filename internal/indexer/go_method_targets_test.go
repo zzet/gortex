@@ -24,6 +24,7 @@ func TestGoMethodCallTargets(t *testing.T) {
 	for name, src := range map[string]string{
 		"go.mod": "module example.com/app\n",
 		// Methods that share a name with every call below, on types no call is on.
+		"go-renamed/r.go": "package renamed\ntype Mixed struct{}\nfunc (Mixed) Mingle() {}\n",
 		"other/other.go": `package other
 import "example.com/app/store"
 type Decoy struct{}
@@ -87,8 +88,10 @@ func open() *store.Disk { return nil }
 		"use/use.go": `package use
 import (
 	"bytes"
+	"example.com/app/go-renamed"
 	"example.com/app/other"
 	"example.com/app/store"
+	"example.com/elsewhere/go-absent"
 	core "k8s.io/api/core/v1"
 )
 type local struct{}
@@ -123,6 +126,10 @@ func fromFile() { d := open(); d.Get() }
 func fromPackage() { _, s := store.Load(); s.Lookup() }
 func fromExternal() { b := bytes.NewReader(nil); c, _ := bytes.CutPrefix(nil, nil); b.Only(); c.Only() }
 func fromUnnamed() { n := store.Names(); n.Only() }
+func clause(m *renamed.Mixed) { m.Mingle() }
+type Mixed struct{}
+func (Mixed) Mingle() {}
+func clauseUnknown(n *absent.Mixed) { n.Mingle() }
 `,
 	} {
 		path := filepath.Join(dir, filepath.FromSlash(name))
@@ -156,6 +163,9 @@ func fromUnnamed() { n := store.Names(); n.Only() }
 		"fromPackage":          "store/store.go::Store.Lookup",
 		"fromExternal":         "",
 		"fromUnnamed":          "",
+		// A package named other than its path, and one from outside.
+		"clause":        "go-renamed/r.go::Mixed.Mingle",
+		"clauseUnknown": "",
 	}
 
 	store := graph.New()

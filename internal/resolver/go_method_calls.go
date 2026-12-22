@@ -305,7 +305,8 @@ func (r *Resolver) goEmbedded(e *graph.Edge, t *graph.Node) (types []*graph.Node
 }
 
 // goTypes returns the types called name that code in directory dir means: with
-// importPath, those of that package; without one, those of its own package. A
+// importPath, those of that package, or of any with that clause when only its
+// name is known; without one, those of its own package. A
 // name read from a signature has lost its package, so unless exact is set a
 // name its own package lacks stands for that type in any package.
 func (r *Resolver) goTypes(e *graph.Edge, name, importPath, dir string, exact bool) []*graph.Node {
@@ -317,7 +318,8 @@ func (r *Resolver) goTypes(e *graph.Edge, name, importPath, dir string, exact bo
 		}
 		at := r.dirFor(n.FilePath)
 		if importPath != "" {
-			if r.goPackageDir(at, repo, importPath) {
+			clause, unknown := strings.CutPrefix(importPath, graph.UnknownImportPrefix)
+			if unknown && n.Meta[graph.MetaGoPackage] == clause || !unknown && r.goPackageDir(at, repo, importPath) {
 				all = append(all, n)
 			}
 			continue
