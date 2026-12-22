@@ -6874,7 +6874,7 @@ func (idx *Indexer) restubIncomingRefsForReplacement(graphPath string, result *p
 				batch = append(batch, graph.EdgeReindex{Edge: e, OldTo: oldTo})
 				continue
 			}
-			edgeStub, isRenamed := restubStubForEdge(e, n.Name, defaultStub)
+			edgeStub, isRenamed := restubStubForEdge(e, n, defaultStub)
 			if isRenamed {
 				e.To = edgeStub
 				e.CrossRepo = false

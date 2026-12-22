@@ -1770,11 +1770,19 @@ func parkMarkdownPathLinks(edges []*graph.Edge, fileID string, evicted map[strin
 	return moves
 }
 
-func restubStubForEdge(edge *graph.Edge, nodeName, defaultStub string) (string, bool) {
+// restubStubForEdge returns the stub an edge into node is parked on, and
+// whether the stub carries another name than node.
+//
+// A Go call to a method keeps the member form a parse gives it: parked as a
+// plain call, a guess at an unrelated method would be reported as certain.
+func restubStubForEdge(edge *graph.Edge, node *graph.Node, defaultStub string) (string, bool) {
 	if edge != nil && edge.Meta != nil {
 		if local, _ := edge.Meta[graph.JSLexicalRequireLocalMeta].(string); local != "" {
-			return graph.UnresolvedMarker + local, local != nodeName
+			return graph.UnresolvedMarker + local, local != node.Name
 		}
+	}
+	if edge != nil && edge.Kind == graph.EdgeCalls && node.Kind == graph.KindMethod && strings.HasSuffix(edge.FilePath, ".go") {
+		return graph.UnresolvedMarker + "*." + node.Name, false
 	}
 	return defaultStub, false
 }
@@ -2271,7 +2279,7 @@ func restubIncomingRefsFromViewWithFence(
 					refSites = make(map[dataflowSourceSite]refSiteStub)
 				}
 				site := dataflowSourceSite{filePath: edge.FilePath, line: edge.Line}
-				edgeStub, _ := restubStubForEdge(edge, node.Name, defaultStub)
+				edgeStub, _ := restubStubForEdge(edge, node, defaultStub)
 				cand := refSiteStub{
 					prefix: graph.RepoPrefixOfID(edge.From),
 					stub:   edgeStub,
@@ -2387,7 +2395,7 @@ func restubIncomingRefsFromViewWithFence(
 					carried = append(carried, edge)
 					continue
 				}
-				edgeStub, isRenamed := restubStubForEdge(edge, node.Name, defaultStub)
+				edgeStub, isRenamed := restubStubForEdge(edge, node, defaultStub)
 				if isRenamed {
 					edge.To = edgeStub
 					edge.CrossRepo = false
