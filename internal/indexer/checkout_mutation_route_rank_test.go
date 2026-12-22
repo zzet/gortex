@@ -24,6 +24,8 @@ func TestWaitingMutationsBuildBeforeRebuildsOfAcknowledgedEdits(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			gate := NewViewBuildGate()
+			// A slow machine must not turn the order into one of arrival.
+			gate.interactiveStarvation = time.Hour
 			gate.Open()
 			release, err := gate.Acquire(t.Context(), ViewBuildBackground)
 			require.NoError(t, err)

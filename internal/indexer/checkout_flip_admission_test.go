@@ -161,3 +161,38 @@ func TestBackgroundCommitFlipDoesNotWaitForQueuedBuilds(t *testing.T) {
 	require.Equal(t, laneYieldedToInteractive, out.YieldedTo)
 	require.Zero(t, f.route().DirtyGenerationID)
 }
+
+// Routing the commit layer ahead of queued builds is free, but the cycle then
+// builds the working-tree layer on that same grant. That build is a turn, or
+// background work queued earlier would lose its own to it.
+func TestBackgroundBuildAfterCommitFlipCountsAsATurn(t *testing.T) {
+	f := newCoordinatorFixture(t)
+	gate := NewViewBuildGate()
+	gate.Open()
+	outcomes := make(chan CheckoutCycle, 1)
+	c := f.coordinator(t, CheckoutCoordinatorConfig{
+		Gate: gate, Debounce: time.Hour, debounceDemand: true,
+		cycleDone: func(out CheckoutCycle) { outcomes <- out },
+	})
+	burst := func() int {
+		gate.mu.Lock()
+		defer gate.mu.Unlock()
+		return gate.interactiveBurst
+	}
+	var atDirtyFlip int
+	c.prewarm = func(_ context.Context, generations []int64) {
+		if len(generations) == 1 {
+			// The cycle's own first turn is already counted.
+			gate.mu.Lock()
+			gate.interactiveBurst = maxInteractiveBuildBurst
+			gate.mu.Unlock()
+			return
+		}
+		atDirtyFlip = burst()
+	}
+	c.cycle(t.Context())
+	out := semanticMotionReceive(t, outcomes)
+	require.NoError(t, out.Err)
+	require.Positive(t, f.route().DirtyGenerationID)
+	require.Zero(t, atDirtyFlip, "the working-tree build ran on the commit flip's grant without counting as a turn")
+}

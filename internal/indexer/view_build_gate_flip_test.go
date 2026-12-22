@@ -108,19 +108,73 @@ func TestViewBuildGateFlipPreemptsOnlyOnDemand(t *testing.T) {
 	flip := queueFlipFor(t, g, demand, "")
 	require.False(t, yieldFired(yield), "a waiting flip asked a build to yield")
 
+	// The gate samples demand whenever its queues change. A background arrival
+	// asks for no yield itself, so only the promoted flip can have.
 	demand <- struct{}{}
+	background := queueBuild(t, g, ViewBuildBackground)
+	require.Equal(t, 1, g.Stats().InteractiveQueued)
+	require.True(t, yieldFired(yield), "the promoted flip did not ask the build to yield")
 	interactive := queueBuild(t, g, ViewBuildInteractive)
-	require.True(t, yieldFired(yield))
-	g.mu.Lock()
-	g.promoteDemandedLocked()
-	g.mu.Unlock()
-	require.Equal(t, 2, g.Stats().InteractiveQueued)
 	active()
 	release := semanticMotionReceive(t, flip.granted)
 	interactive.waits(t)
 	require.Zero(t, flipsQueued(g))
 	release()
 	semanticMotionReceive(t, interactive.granted)()
+	semanticMotionReceive(t, background.granted)()
+}
+
+// A cycle that builds under its flip's grant has taken a build turn after all,
+// so the next background turn goes to retirement and interactive builds get
+// their full burst back.
+func TestViewBuildGateCountsABuildUnderAFlipGrant(t *testing.T) {
+	g := openTestViewBuildGate()
+	turns := func() (burst int, retirement bool) {
+		g.mu.Lock()
+		defer g.mu.Unlock()
+		return g.interactiveBurst, g.lastBackgroundRetirement
+	}
+	setTurns := func() {
+		g.mu.Lock()
+		defer g.mu.Unlock()
+		g.interactiveBurst, g.lastBackgroundRetirement = maxInteractiveBuildBurst, true
+	}
+	requireTurns := func(wantBurst int, wantRetirement bool, message string) {
+		t.Helper()
+		burst, retirement := turns()
+		require.Equal(t, wantBurst, burst, message)
+		require.Equal(t, wantRetirement, retirement, message)
+	}
+	for _, queued := range []bool{false, true} {
+		var release func()
+		if queued {
+			active, err := g.Acquire(t.Context(), ViewBuildBackground)
+			require.NoError(t, err)
+			flip := queueFlipFor(t, g, nil, "")
+			setTurns()
+			active()
+			release = semanticMotionReceive(t, flip.granted)
+		} else {
+			setTurns()
+			var err error
+			release, err = g.AcquireFlipForFamily(t.Context(), nil, nil, "")
+			require.NoError(t, err)
+		}
+		requireTurns(maxInteractiveBuildBurst, true, "the flip alone counted as a turn")
+		g.noteFlipBuild()
+		requireTurns(0, false, "the build under the flip's grant was not counted")
+		setTurns()
+		g.noteFlipBuild()
+		requireTurns(maxInteractiveBuildBurst, true, "one grant counted as two turns")
+		release()
+	}
+
+	release, err := g.Acquire(t.Context(), ViewBuildBackground)
+	require.NoError(t, err)
+	setTurns()
+	g.noteFlipBuild()
+	requireTurns(maxInteractiveBuildBurst, true, "an ordinary grant was counted again")
+	release()
 }
 
 // A flip that is cancelled or loses its family's admission leaves the queue

@@ -1799,6 +1799,7 @@ func (c *CheckoutCoordinator) cycle(ctx context.Context) (walPaused bool) {
 				})
 			},
 			arm: func(ctx context.Context) error {
+				c.gate.noteFlipBuild()
 				var err error
 				laneYield, err = rearmBackgroundLaneYield(ctx, c.gate, laneYield)
 				return err

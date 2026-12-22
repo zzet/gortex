@@ -179,6 +179,9 @@ type ViewBuildGate struct {
 	promotableQueued int
 	// flipsQueued counts flip waiters across both queues.
 	flipsQueued int
+	// activeFlip is set while the lane is held on a flip's grant that has not
+	// been counted as a turn (noteFlipBuild).
+	activeFlip bool
 	// Only mixed background queues need to look past the FIFO head.
 	retirementQueued         int
 	lastBackgroundRetirement bool
@@ -366,9 +369,11 @@ func (g *ViewBuildGate) AcquireAdmittedForFamily(ctx context.Context, priority V
 // completes work the cycle was already admitted for, and the cycle holds its
 // checkout's cycle lock until it lands, so it is granted before any queued
 // build. It cannot starve them: each flip follows a payload that was published
-// under an ordinary turn, and a build the cycle goes on to start arms its
-// yield as usual. The flip counts as no turn itself. It does not ask the build
-// holding the lane to yield: discarding that build costs more than the wait.
+// under an ordinary turn, and a build the cycle goes on to start on the same
+// grant counts as a turn (noteFlipBuild) and arms its yield as usual. The flip
+// itself counts as none. Without demand it does not ask the build holding the
+// lane to yield, since discarding that build costs more than the wait; demand
+// promotes it to an interactive waiter, which does.
 func (g *ViewBuildGate) AcquireFlipForFamily(ctx context.Context, demand <-chan struct{}, rank func() int64, family string) (func(), error) {
 	return g.acquireRanked(ctx, ViewBuildBackground, demand, rank, nil, family, true, true)
 }
@@ -430,6 +435,7 @@ func (g *ViewBuildGate) acquireRanked(ctx context.Context, priority ViewBuildPri
 		g.activeSince, g.holder = time.Now(), nil
 		g.activePriority, g.yield, g.yieldClosed = priority, nil, false
 		g.activeStarved, g.starvedArmSkipped = false, false
+		g.activeFlip = flip
 		if !flip {
 			g.recordPriorityLocked(priority, retirementAge != nil)
 		}
@@ -690,6 +696,7 @@ func (g *ViewBuildGate) grantNextLocked() {
 		g.activeSince, g.holder = time.Now(), nil
 		g.activePriority, g.yield, g.yieldClosed = waiter.priority, nil, false
 		g.activeStarved, g.starvedArmSkipped = starved && waiter.priority == ViewBuildBackground, false
+		g.activeFlip = waiter.flip
 		waiter.granted = true
 		g.recordAdmittedLocked(waiter.priority)
 		close(waiter.ready)
@@ -878,6 +885,23 @@ func (g *ViewBuildGate) recordPriorityLocked(priority ViewBuildPriority, retirem
 	}
 	g.interactiveBurst = 0
 	g.lastBackgroundRetirement = retirement
+}
+
+// noteFlipBuild counts the turn of a cycle that goes on to build under the
+// grant it took to flip a route: routing the commit layer is followed by the
+// working-tree build. Requeueing for that build instead would hold the
+// checkout's cycle lock through another wait. It does nothing under any other
+// grant, or once the turn is counted.
+func (g *ViewBuildGate) noteFlipBuild() {
+	if g == nil {
+		return
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.active && g.activeFlip {
+		g.activeFlip = false
+		g.recordPriorityLocked(g.activePriority, false)
+	}
 }
 
 func (g *ViewBuildGate) recordDequeuedLocked(waiter *viewBuildWaiter) {
