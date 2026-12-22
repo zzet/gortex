@@ -72,7 +72,7 @@ func (stage *incrementalBatchStage) jsModuleExportDelta() jsModuleDelta {
 	if !stage.jsExportDeltaComputed {
 		stage.jsExportDeltaComputed = true
 		if stage.result != nil {
-			stage.jsExportDelta = jsModuleExportDelta(stage.graphPath, stage.priorNodes, stage.result.Nodes, stage.result.Edges)
+			stage.jsExportDelta = jsModuleExportDelta(stage.graphPath, stage.priorNodes, stage.result.Nodes, stage.result.Edges, stage.resolutionStale)
 		}
 	}
 	return stage.jsExportDelta

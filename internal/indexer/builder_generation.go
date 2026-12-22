@@ -218,9 +218,8 @@ type BuildRequest struct {
 	// graphview.ReasonDeferredToFollowup, so the follow-up
 	// (enrichment_followup.go) owes the generation's paths.
 	deferEnrichment bool
-	// followup marks the follow-up build itself: it re-derives the owed
-	// paths with enrichment on and declares graph.semantic and
-	// graph.similarity complete for them.
+	// followup re-derives the owed paths with enrichment on. Similarity
+	// completes only after a composed-corpus projection.
 	followup bool
 
 	// Base is the reader the affected closure is computed against: the layer
@@ -648,9 +647,6 @@ func (b *SparseGenerationBuilder) Build(ctx context.Context, req BuildRequest) (
 	if err := b.validate(ctx, &req); err != nil {
 		return 0, BuildReport{}, err
 	}
-	if req.followup && b.Config.Coverage.IsEnabled("clones") {
-		return 0, BuildReport{}, fmt.Errorf("indexer: sparse clone follow-up has no composed-corpus recomputation")
-	}
 	work := newGenerationWorkCounters(req)
 	req.Target = work.admissionSource(req.Target)
 
@@ -923,6 +919,11 @@ func (b *SparseGenerationBuilder) buildReservedGenerationWithCallbacks(ctx conte
 		separation.record(&plan, &report)
 		if err := b.writeMasks(req, plan, handle, &report); err != nil {
 			return err
+		}
+		if b.needsCloneFollowup(req, &report) {
+			if err := b.projectSparseClones(ctx, req, handle, plan.withdrawn, &report); err != nil {
+				return fmt.Errorf("indexer: project sparse clone follow-up: %w", err)
+			}
 		}
 		if emptyInputs != nil {
 			emptyInputs.written()
@@ -3100,14 +3101,19 @@ func (b *SparseGenerationBuilder) writeMasks(
 		})
 		report.ReplaceMasks++
 	}
+	// A composed clone pass can still write a partner identity or outgoing
+	// set at a context path. It records the remaining read-only paths last.
+	delayContext := b.needsCloneFollowup(req, report)
 	for graphPath := range withdrawn {
 		if _, carried := covered[graphPath]; carried {
 			return fmt.Errorf(
 				"indexer: generation carries payload at %q while declaring it read-only context", graphPath)
 		}
-		masks = append(masks, store_sqlite.FileMask{
-			RepoPrefix: req.RepoPrefix, FilePath: graphPath, Mode: store_sqlite.OwnershipContext,
-		})
+		if !delayContext {
+			masks = append(masks, store_sqlite.FileMask{
+				RepoPrefix: req.RepoPrefix, FilePath: graphPath, Mode: store_sqlite.OwnershipContext,
+			})
+		}
 	}
 	for _, rel := range plan.deleted {
 		graphPath := builderGraphPath(req.RepoPrefix, rel)

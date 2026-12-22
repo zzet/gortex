@@ -95,3 +95,15 @@ func currentReceiptBaselineFixtureWith(t *testing.T, helpers []string, extra map
 	spy.reads.Store(0)
 	return options, spy, idx, original
 }
+
+// Removing only the optional accepted AST leaves normal core extraction
+// usable, but makes the checked Go boundary collector refuse a certificate.
+type coreOnlyGoExtractor struct{ parser.Extractor }
+
+func (e coreOnlyGoExtractor) Extract(path string, source []byte) (*parser.ExtractionResult, error) {
+	result, err := e.Extractor.Extract(path, source)
+	if result != nil {
+		result.ReleaseTree()
+	}
+	return result, err
+}

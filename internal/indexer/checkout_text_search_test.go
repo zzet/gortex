@@ -119,7 +119,7 @@ func TestCheckoutSearcherServesTheRoutedCheckoutThroughTheLifecycle(t *testing.T
 func TestCheckoutSearcherRebuildsWhenTheWorkingTreeMoves(t *testing.T) {
 	f := newCoordinatorFixture(t)
 
-	synctest.Test(t, func(t *testing.T) {
+	f.bubble(t, func(t *testing.T) {
 		var mu sync.Mutex
 		cycles := 0
 		c := f.coordinator(t, CheckoutCoordinatorConfig{
