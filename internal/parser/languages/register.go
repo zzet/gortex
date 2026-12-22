@@ -7,6 +7,7 @@ func RegisterAll(reg *parser.Registry) {
 	reg.Register(NewGoExtractor())
 	reg.Register(NewTypeScriptExtractor())
 	reg.Register(NewJavaScriptExtractor())
+	reg.Register(NewImbaExtractor())
 	reg.Register(NewPythonExtractor())
 	reg.Register(NewRustExtractor())
 	reg.Register(NewJavaExtractor())
@@ -75,6 +76,7 @@ func RegisterAll(reg *parser.Registry) {
 	reg.Register(NewOrgModeExtractor())
 	reg.Register(NewDartExtractor())
 	reg.Register(NewOCamlExtractor())
+	reg.Register(NewNeluaExtractor())
 	reg.Register(NewLuaExtractor())
 	// Luau (Roblox typed Lua) — hand-written depth (typed functions,
 	// type aliases, generic params). Registered before

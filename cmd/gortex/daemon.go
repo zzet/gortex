@@ -463,11 +463,16 @@ func runDaemonStart(cmd *cobra.Command, _ []string) error {
 			// it: warm those stacks again before an edit finds them cold.
 			lifecycle.RewarmEditDeltaStacks()
 		})
-		// Retirement deletes rows; return their pages to the filesystem once
-		// a burst drains, and continue a boot reclamation that hit its cap.
+		// Retirement deletes rows; return their pages to the filesystem once a
+		// burst drains, advance single bounded slices during a pending backlog,
+		// and continue a boot reclamation that hit its cap.
 		retirementWorker.SetHasPendingDrain(compactionGate.pendingReclaim.Load)
+		retirementWorker.SetHasPendingReclaim(compactionGate.pendingSlices.Load)
 		retirementWorker.SetOnDrain(func(ctx context.Context) bool {
 			return runDaemonPostDrainReclaim(ctx, compactionGate, state.graph, logger)
+		})
+		retirementWorker.SetOnPendingReclaim(func(ctx context.Context) bool {
+			return runDaemonPendingReclaim(ctx, compactionGate, state.graph, state.lifecycle, viewBuilds, logger)
 		})
 	}
 	defer retirementWorker.Stop()
@@ -2680,6 +2685,11 @@ func renderDaemonStorage(w io.Writer, st daemon.StatusResponse) {
 	fmt.Fprintf(w, "  db=%s  wal=%s  wal pending frames=%s  close checkpoint estimate=%s\n",
 		formatBytes(nonNegative(s.DBBytes)), formatBytes(nonNegative(s.WALBytes)), pending,
 		(time.Duration(s.CloseCheckpointEstimateMS) * time.Millisecond).String())
+	if sample := s.Freelist; sample != nil {
+		fmt.Fprintf(w, "  db freelist: %s sampled at %s\n", formatBytes(nonNegative(sample.Bytes)), time.UnixMilli(sample.SampledAtUnixMS).UTC().Format(time.RFC3339))
+	} else {
+		fmt.Fprintln(w, "  db freelist: unknown")
+	}
 	if rc := s.RowCounters; rc != nil {
 		if rc.Checked {
 			fmt.Fprintf(w, "  row counters: ready=%t  checked generations=%d  drifted=%d  repaired=%t  check=%.0fms\n",
@@ -2702,7 +2712,7 @@ func renderDaemonStorage(w io.Writer, st daemon.StatusResponse) {
 	fmt.Fprintf(w, "  wal reclaim: threshold=%s  attempts=%d  resets=%d  deferrals=%d  skips=%d  failures=%d\n",
 		formatBytes(nonNegative(r.ThresholdBytes)), r.Attempts, r.Resets, r.Deferrals, r.Skips, r.Failures)
 	fmt.Fprintf(w, "    urgent attempts=%d writer hold p95=%.1fms writer wait p95=%.1fms closed-admission drain=%.1fms final-reset=%.1fms\n", r.UrgentAttempts, r.WriterHold.P95MS, r.WriterWait.P95MS, r.PauseDrain.TotalMS, r.PauseTruncate.TotalMS)
-	fmt.Fprintf(w, "    reclaimed frames=%d  bytes=%s\n", r.FramesReclaimed, formatBytes(nonNegative(r.BytesReclaimed)))
+	fmt.Fprintf(w, "    logical frames reclaimed=%d  physical WAL reduction=%s\n", r.FramesReclaimed, formatBytes(nonNegative(r.BytesReclaimed)))
 	fmt.Fprintf(w, "    open-gate resets=%d  writer hold max=%.1fms  last=%.1fms\n",
 		r.OpenGateResets, r.WriterHoldMaxMS, r.WriterHoldLastMS)
 	fmt.Fprintf(w, "    gate pause n=%d  max=%.1fms  avg=%.1fms  last=%.1fms  reader waits n=%d  max=%.1fms  avg=%.1fms\n",
@@ -2755,6 +2765,58 @@ func renderDaemonBuildLane(w io.Writer, st daemon.StatusResponse) {
 	fmt.Fprintf(w, "  queued interactive=%d  background=%d  (high water %d/%d)  admitted %d/%d  waits n=%d  max=%.1fms  avg=%.1fms\n",
 		l.InteractiveQueued, l.BackgroundQueued, l.InteractiveHighWater, l.BackgroundHighWater,
 		l.AdmittedInteractive, l.AdmittedBackground, l.WaitSamples, l.WaitMaxMS, l.WaitAvgMS)
+	if counts := l.RefreshWAL; counts != nil {
+		fmt.Fprintf(w, "  interactive WAL: refused=%d retry=%d\n", counts.Refused, counts.Retry)
+	} else {
+		fmt.Fprintln(w, "  interactive WAL: counts unavailable")
+	}
+	for _, a := range l.RecentAttempts {
+		fmt.Fprintf(w, "  attempt %s granted=%s outcome=%s", buildRequestLabel(a.BuildLaneRequest), time.UnixMilli(a.GrantedAtUnixMS).UTC().Format(time.RFC3339Nano), a.Outcome)
+		if a.Cause != "" {
+			fmt.Fprintf(w, " cause=%s", a.Cause)
+		}
+		if a.RouteCommit != 0 {
+			fmt.Fprintf(w, " route commit=%d", a.RouteCommit)
+			if a.RouteDirty != 0 {
+				fmt.Fprintf(w, " dirty=%d", a.RouteDirty)
+			}
+		}
+		fmt.Fprintln(w)
+		if r := a.YieldRequestedBy; r != nil {
+			fmt.Fprintf(w, "    requested yield: %s at %s\n", buildRequestLabel(*r), time.UnixMilli(a.YieldRequestedAtUnixMS).UTC().Format(time.RFC3339Nano))
+		}
+		renderBuildPayload(w, "commit", a.Commit)
+		renderBuildPayload(w, "dirty", a.Dirty)
+	}
+}
+
+func buildRequestLabel(r indexer.BuildLaneRequest) string {
+	label := fmt.Sprintf("#%d %s target=%s original=%s", r.AttemptID, r.Kind, r.TargetID, r.OriginalPriority)
+	if r.PromotedBy != "" {
+		label += fmt.Sprintf(" promoted_by=%s at %s", r.PromotedBy, time.UnixMilli(r.PromotedAtUnixMS).UTC().Format(time.RFC3339Nano))
+	}
+	return label
+}
+
+func renderBuildPayload(w io.Writer, slot string, p *indexer.BuildPayloadStatus) {
+	if p == nil {
+		return
+	}
+	fmt.Fprintf(w, "    %s input=%s base=%d", slot, p.InputID, p.BaseGeneration)
+	if p.Tree != "" {
+		fmt.Fprintf(w, " tree=%s", p.Tree)
+	}
+	if p.GenerationID > 0 {
+		fmt.Fprintf(w, " generation=%d", p.GenerationID)
+	}
+	fmt.Fprintf(w, " phase=%s at %s committed=%s", p.Phase, time.UnixMilli(p.PhaseAtUnixMS).UTC().Format(time.RFC3339Nano), orDash(p.CommittedStage))
+	if p.Failure != "" {
+		fmt.Fprintf(w, " failure=%s", p.Failure)
+	}
+	if p.RestartOf != 0 {
+		fmt.Fprintf(w, " restart_of=#%d", p.RestartOf)
+	}
+	fmt.Fprintln(w)
 }
 
 func nonNegative(n int64) uint64 {

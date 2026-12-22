@@ -343,6 +343,8 @@ func TestTopologyListsHoldersBeforeWaitersAmongEquals(t *testing.T) {
 type heldCouplingStore struct {
 	*store_sqlite.Store
 	hold chan struct{}
+	// stopped, when set, is closed once a held read gives up.
+	stopped chan struct{}
 }
 
 func (s *heldCouplingStore) RepoCouplingPairs(ctx context.Context) ([][2]string, error) {
@@ -350,6 +352,9 @@ func (s *heldCouplingStore) RepoCouplingPairs(ctx context.Context) ([][2]string,
 		select {
 		case <-s.hold:
 		case <-ctx.Done():
+			if s.stopped != nil {
+				close(s.stopped)
+			}
 			return nil, ctx.Err()
 		}
 	}
@@ -358,8 +363,8 @@ func (s *heldCouplingStore) RepoCouplingPairs(ctx context.Context) ([][2]string,
 
 // Until the coupling is known, a repository mutation holds the whole graph,
 // so a mutation of another, unrelated repository waits for it: while the read
-// is in flight, after a whole-graph mutation forgot the coupling, and for the
-// rest of the process once a read ran past its budget. Topology names the
+// is in flight, after a whole-graph mutation forgot the coupling, and until a
+// later read succeeds once one ran past its budget. Topology names the
 // holder and the waiter, which is how a stalled repository can be traced to a
 // mutation of another one.
 func TestRepoMutationsHoldTheWholeGraphUntilTheCouplingIsKnown(t *testing.T) {
@@ -388,10 +393,13 @@ func TestRepoMutationsHoldTheWholeGraphUntilTheCouplingIsKnown(t *testing.T) {
 			name:     "read past its budget",
 			coupling: "missed",
 			prepare: func(t *testing.T, store *heldCouplingStore) {
+				saved := couplingStoreReadBudget
+				couplingStoreReadBudget = 50 * time.Millisecond
+				t.Cleanup(func() { couplingStoreReadBudget = saved })
 				store.hold = make(chan struct{})
 				ensureRepoCoupling(store)
 				awaitCoupling(t, store, func(c *repoCoupling) bool { return c.missed })
-				if read := Topology(store).LastRead; read == nil || read.Outcome != "timed_out" || read.TookMS < float64(couplingReadBudget.Milliseconds()) {
+				if read := Topology(store).LastRead; read == nil || read.Outcome != "timed_out" || read.TookMS < float64(couplingStoreReadBudget.Milliseconds()) {
 					t.Fatalf("last coupling read = %+v, want one that timed out after its budget", read)
 				}
 			},
@@ -434,12 +442,30 @@ func TestRepoMutationsHoldTheWholeGraphUntilTheCouplingIsKnown(t *testing.T) {
 	}
 }
 
-// A store whose coupling read fails, as one that runs out of budget does,
-// keeps whole-graph mutations and is not read again.
-func TestFailedCouplingReadIsNotRetried(t *testing.T) {
+// setCouplingRetryDelay replaces the first delay between a failed coupling
+// read and the next one.
+func setCouplingRetryDelay(t *testing.T, delay time.Duration) {
+	t.Helper()
+	topology.mu.Lock()
+	saved := couplingRetryDelay
+	couplingRetryDelay = delay
+	topology.mu.Unlock()
+	t.Cleanup(func() {
+		topology.mu.Lock()
+		couplingRetryDelay = saved
+		topology.mu.Unlock()
+	})
+}
+
+// A failed coupling read is not final. Mutations hold the whole graph while
+// the coupling is unknown, and do not read it again before the retry delay has
+// passed; the first one after it does, and once that read succeeds, unrelated
+// repositories change beside each other again.
+func TestFailedCouplingReadIsRetriedAfterItsDelay(t *testing.T) {
 	store := &slowCouplingStore{Store: repoTopologyStore(t), release: make(chan struct{}), err: context.DeadlineExceeded}
-	BeginRepoTopologyMutation(store, "b")(false, nil)
 	close(store.release)
+	setCouplingRetryDelay(t, time.Hour)
+	BeginRepoTopologyMutation(store, "b")(false, nil)
 	awaitCoupling(t, store, func(c *repoCoupling) bool { return c.missed })
 	if status := Topology(store); status.Coupling != "missed" || status.LastRead == nil ||
 		status.LastRead.Scope != "store" || status.LastRead.Outcome != "timed_out" {
@@ -448,11 +474,73 @@ func TestFailedCouplingReadIsNotRetried(t *testing.T) {
 
 	BuildIndex(store)
 	BeginRepoTopologyMutation(store, "b")(true, []string{"b/b.go"})
+	// Forgetting the coupling must not let a mutation skip the delay.
+	BeginTopologyMutation(store)(true)
+	BeginRepoTopologyMutation(store, "b")(false, nil)
 	if reads := store.reads.Load(); reads != 1 {
-		t.Fatalf("the coupling was read %d times, want once", reads)
+		t.Fatalf("the coupling was read %d times within the retry delay, want once", reads)
 	}
 	if _, _, _, hit, _ := LookupCached(store, seedA); hit {
 		t.Fatal("a mutation of a store with no coupling kept the records of another repository")
+	}
+
+	topology.mu.Lock()
+	topology.coupling.retryAt = time.Now()
+	topology.mu.Unlock()
+	store.err = nil
+	finish := BeginRepoTopologyMutation(store, "b")
+	if status := Topology(store); status.WholeGraph.Writers != 1 {
+		finish(false, nil)
+		t.Fatalf("topology status = %+v, want the retrying mutation to hold the whole graph", status)
+	}
+	finish(false, nil)
+	awaitCoupling(t, store, func(c *repoCoupling) bool { return c.ready })
+	finishA := BeginRepoTopologyMutation(store, "a")
+	finishB, ok := admitted(func() func(bool, []string) { return BeginRepoTopologyMutation(store, "b") })
+	finishA(false, nil)
+	if !ok {
+		t.Fatal("a mutation of b waited for an unrelated one after the retried read succeeded")
+	}
+	finishB(false, nil)
+}
+
+// The delay doubles with each failed read in a row, up to its cap, and starts
+// over once a frontier read shows that reads fit their budget again.
+func TestCouplingRetryDelayDoublesUpToItsCap(t *testing.T) {
+	setCouplingRetryDelay(t, time.Minute)
+	var c repoCoupling
+	for i, want := range []time.Duration{time.Minute, 2 * time.Minute, 4 * time.Minute, couplingRetryDelayMax, couplingRetryDelayMax} {
+		before := time.Now()
+		c.miss()
+		if got := c.retryAt.Sub(before).Round(time.Second); got != want {
+			t.Fatalf("delay after %d failed reads = %s, want %s", i+1, got, want)
+		}
+	}
+
+	store := repoTopologyStore(t)
+	awaitRepoCoupling(t, store)
+	topology.mu.Lock()
+	topology.coupling.failures = 3
+	topology.mu.Unlock()
+	BeginRepoTopologyMutation(store, "b")(true, []string{"b/b.go"})
+	awaitCouplingLearned(t, store)
+	awaitCoupling(t, store, func(c *repoCoupling) bool { return c.failures == 0 })
+}
+
+// A read of a coupling forgotten meanwhile is stopped, so that whole-graph
+// mutations in a row do not leave one store scan each running.
+func TestForgottenCouplingReadIsStopped(t *testing.T) {
+	store := &heldCouplingStore{Store: repoTopologyStore(t), hold: make(chan struct{}), stopped: make(chan struct{})}
+	ensureRepoCoupling(store)
+	BeginTopologyMutation(store)(true)
+	select {
+	case <-store.stopped:
+	case <-time.After(topologyScopeWait):
+		t.Fatal("the read went on after a whole-graph mutation forgot its coupling")
+	}
+	awaitCoupling(t, store, func(c *repoCoupling) bool { return c.lastRead.outcome == "superseded" })
+	if status := Topology(store); status.Coupling != "unknown" {
+		t.Fatalf("topology status after a stopped read = %+v, want unknown, not missed", status)
 	}
 }
 

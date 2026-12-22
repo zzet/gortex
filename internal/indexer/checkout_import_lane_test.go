@@ -469,4 +469,5 @@ func TestRearmedLaneYieldFiresBeforeItReturns(t *testing.T) {
 	yield, err := rearmBackgroundLaneYield(work, gate, private)
 	require.ErrorIs(t, err, context.Canceled)
 	require.True(t, yield.Yielded())
+	require.True(t, isBackgroundLaneYieldCancel(work), "the build cannot tell the yield from another cancel")
 }
