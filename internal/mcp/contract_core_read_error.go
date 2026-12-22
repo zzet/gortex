@@ -2,6 +2,7 @@ package mcp
 
 import (
 	"context"
+	"errors"
 	"sync"
 )
 
@@ -46,6 +47,18 @@ func contractCoreReadError(ctx context.Context) error {
 	state.mu.Lock()
 	defer state.mu.Unlock()
 	return state.err
+}
+
+// dropContractCoreDeadline forgets a read cut short by a handler's own time
+// limit. Every other failure stays recorded.
+func dropContractCoreDeadline(ctx context.Context) {
+	if state, _ := ctx.Value(contractCoreReadErrorKey{}).(*contractCoreReadErrors); state != nil {
+		state.mu.Lock()
+		if errors.Is(state.err, context.DeadlineExceeded) {
+			state.err = nil
+		}
+		state.mu.Unlock()
+	}
 }
 
 func hasContractCoreReadErrors(ctx context.Context) bool {

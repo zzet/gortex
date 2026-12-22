@@ -2,6 +2,7 @@ package mcp
 
 import (
 	"context"
+	"errors"
 	"reflect"
 	"sort"
 	"sync"
@@ -94,6 +95,22 @@ func (binding *contractAnalysisContext) recordReadError(err error) {
 		binding.readErr = err
 	}
 	binding.mu.Unlock()
+}
+
+// dropDeadline forgets an open or read cut short by a handler's own time
+// limit. Every other failure stays recorded.
+func (binding *contractAnalysisContext) dropDeadline() {
+	if binding == nil {
+		return
+	}
+	if errors.Is(binding.lazyErr, context.DeadlineExceeded) {
+		binding.lazyErr = nil
+	}
+	binding.mu.Lock()
+	defer binding.mu.Unlock()
+	if errors.Is(binding.readErr, context.DeadlineExceeded) {
+		binding.readErr = nil
+	}
 }
 
 func (binding *contractAnalysisContext) readError() error {
