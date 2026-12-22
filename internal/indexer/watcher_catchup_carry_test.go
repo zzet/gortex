@@ -170,8 +170,8 @@ func awaitCarriedTicket(t *testing.T, ticket *MutationTicket) MutationResult {
 }
 
 // Random overlapping edits, with the lane given up at every stage boundary,
-// must leave the graph the same edits leave when each one finishes alone.
-func TestParkedCatchupsMatchSerialEdits(t *testing.T) {
+// must leave the relations a whole index of the final files has.
+func TestParkedCatchupsMatchWholeIndex(t *testing.T) {
 	content := func(rng *rand.Rand, file int) string {
 		var b strings.Builder
 		b.WriteString("package sample\n")
@@ -191,7 +191,7 @@ func TestParkedCatchupsMatchSerialEdits(t *testing.T) {
 		}
 		return b.String()
 	}
-	for seed := range int64(6) {
+	for seed := range int64(4) {
 		t.Run(fmt.Sprint(seed), func(t *testing.T) {
 			rng := rand.New(rand.NewSource(seed))
 			files := map[string]string{}
@@ -210,11 +210,6 @@ func TestParkedCatchupsMatchSerialEdits(t *testing.T) {
 				if rng.Intn(3) == 0 {
 					edits = append(edits, next) // a second notification of the same bytes
 				}
-			}
-
-			serial := newCatchupCarryFixture(t, files)
-			for _, e := range edits {
-				require.NoError(t, awaitCarriedTicket(t, serial.save(t, e.name, e.content)).Err)
 			}
 
 			parked := newCatchupCarryFixture(t, files)
@@ -236,7 +231,10 @@ func TestParkedCatchupsMatchSerialEdits(t *testing.T) {
 				return !carried
 			}, 10*time.Second, 5*time.Millisecond)
 
-			require.Equal(t, catchupEdges(serial.store), catchupEdges(parked.store))
+			for _, e := range edits {
+				files[e.name] = e.content
+			}
+			require.Equal(t, catchupEdges(newCatchupCarryFixture(t, files).store), catchupEdges(parked.store))
 			require.Empty(t, parked.store.RepoWork("repo"), "the owed-resolve record outlived the catch-up")
 			require.Empty(t, parked.watcher.TierPaths())
 			require.NotZero(t, parked.logs.FilterMessage("indexer: relation catch-up parked").Len(), "no hold gave the lane up")

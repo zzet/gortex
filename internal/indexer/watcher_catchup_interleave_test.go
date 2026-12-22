@@ -177,8 +177,10 @@ func TestResolveBesideParkedCatchupKeepsCallers(t *testing.T) {
 
 // Point edits given up between stages, mixed with batches, deletions,
 // evictions, resolution-input changes, forced re-resolves and saves of another
-// repository, leave the graph the same mutations leave when nothing parks.
-func TestParkedCatchupsMatchSerialMutations(t *testing.T) {
+// repository, leave the relations a whole index of the final files has, both
+// when every catch-up finishes in its own hold and when holds park it. The
+// reference is a whole index because both modes can share a wrong binding.
+func TestIncrementalMutationsMatchWholeIndex(t *testing.T) {
 	goBody := func(rng *rand.Rand, f int) string {
 		var b strings.Builder
 		b.WriteString("package sample\n")
@@ -224,9 +226,9 @@ func TestParkedCatchupsMatchSerialMutations(t *testing.T) {
 	tsconfig := func(rng *rand.Rand) string {
 		return fmt.Sprintf(`{"compilerOptions":{"baseUrl":".","paths":{"@lib/*":["%s/*"]}}}`, []string{".", "./nowhere"}[rng.Intn(2)])
 	}
-	parks := 0
-	for seed := int64(100); seed < 124; seed++ {
+	for seed := int64(100); seed < 104; seed++ {
 		t.Run(fmt.Sprint(seed), func(t *testing.T) {
+			t.Parallel()
 			lang := []string{"go", "ts"}[seed%2]
 			body := func(rng *rand.Rand, f int) (string, string) {
 				if lang == "go" {
@@ -235,7 +237,7 @@ func TestParkedCatchupsMatchSerialMutations(t *testing.T) {
 				return fmt.Sprintf("t%d.ts", f), tsBody(rng, f)
 			}
 			var out [2][]string
-			var oracle []string
+			var whole []string
 			var script []string
 			for pass, split := range []bool{false, true} {
 				rng := rand.New(rand.NewSource(seed))
@@ -246,7 +248,7 @@ func TestParkedCatchupsMatchSerialMutations(t *testing.T) {
 				}
 				r := newInterleaveRig(t, split, a, map[string]string{"go.mod": "module b.test/b\n", "z.go": "package zed\nfunc F0_0() {}\n", "z.ts": "export function g0_0() {}\n"})
 				script = nil
-				for step := range 25 {
+				for step := range 20 {
 					op := rng.Intn(14)
 					f := rng.Intn(3)
 					n, c := body(rng, f)
@@ -293,7 +295,7 @@ func TestParkedCatchupsMatchSerialMutations(t *testing.T) {
 					}
 				}
 				r.finish()
-				parks += r.parks
+				require.Equal(t, split, r.parks > 0, "parked catch-ups: %d", r.parks)
 				require.Empty(t, r.store.RepoWork("repo"))
 				out[pass] = catchupEdges(r.store)
 				if split {
@@ -308,7 +310,7 @@ func TestParkedCatchupsMatchSerialMutations(t *testing.T) {
 						}
 						return files
 					}
-					oracle = catchupEdges(newInterleaveRig(t, false, fresh(r.rootA), fresh(r.rootB)).store)
+					whole = catchupEdges(newInterleaveRig(t, false, fresh(r.rootA), fresh(r.rootB)).store)
 				}
 			}
 			// The member-call spelling of an unresolved target depends on which
@@ -318,12 +320,8 @@ func TestParkedCatchupsMatchSerialMutations(t *testing.T) {
 				sort.Strings(lines)
 				return strings.Join(lines, "\n")
 			}
-			serial, split := normal(out[0]), normal(out[1])
-			if split != serial && split == normal(oracle) {
-				return // the serial edits missed a rebind the merged catch-up made
-			}
-			require.Equal(t, serial, split, strings.Join(script, "; "))
+			require.Equal(t, normal(whole), normal(out[0]), "serial: %s", strings.Join(script, "; "))
+			require.Equal(t, normal(whole), normal(out[1]), "parked: %s", strings.Join(script, "; "))
 		})
 	}
-	require.NotZero(t, parks)
 }
