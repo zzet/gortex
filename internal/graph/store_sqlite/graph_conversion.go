@@ -753,8 +753,12 @@ func (c *graphConverter) copyChunk(table, rebuilt string) (bool, error) {
 	if err != nil {
 		return false, err
 	}
+	if copied == 0 {
+		// Nothing was recorded, so the position must stay the recorded one.
+		return false, nil
+	}
 	*c.state = state
-	return copied > 0, nil
+	return true, nil
 }
 
 // nextGeneration moves state to the first row of the next generation to copy.
