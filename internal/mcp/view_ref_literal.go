@@ -50,6 +50,7 @@ func (s *Server) searchRefLiteral(ctx context.Context, req mcp.CallToolRequest, 
 	// A different repo's qualified filters select no paths here. An empty remainder selects this entire repo.
 	filtered := (len(prefixes) > 0 || len(perRepo) > 0) && !slices.Contains(prefixes, "")
 	var bounded bool
+	var rejected int
 	matches := make([]enrichedTextMatch, 0)
 	incompleteRead := func(rel string, err error) error {
 		if errors.Is(err, source.ErrObjectMissing) {
@@ -70,7 +71,10 @@ func (s *Server) searchRefLiteral(ctx context.Context, req mcp.CallToolRequest, 
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		maxBytes, err := usage.nextReadLimit()
+		// A read the content gate rejects still spends the file and byte bounds.
+		spent := usage
+		spent.files += rejected
+		maxBytes, err := spent.nextReadLimit()
 		if err != nil {
 			bounded = true
 			return fs.SkipAll
@@ -87,6 +91,8 @@ func (s *Server) searchRefLiteral(ctx context.Context, req mcp.CallToolRequest, 
 			return incompleteRead(rel, err)
 		}
 		if !admitContent(rel, data) {
+			rejected++
+			usage.bytes += int64(len(data))
 			return nil
 		}
 		// UTF-16 can expand beyond either the per-file ceiling or the remaining scan budget.

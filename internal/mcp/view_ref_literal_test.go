@@ -117,7 +117,8 @@ func TestRefLiteralSearchPreservesScopeAndRedaction(t *testing.T) {
 func TestRefLiteralSearchSkipsLinksAndExcludedFiles(t *testing.T) {
 	stack := newRefStack(t)
 	refWriteFiles(t, stack.repo, map[string]string{
-		".gortex.yaml": "workspace: main-ws\nindex:\n  max_file_size: 128\n  content:\n    max_document_bytes: 4\n",
+		".gortex.yaml": "workspace: main-ws\nindex:\n  max_file_size: 128\n  content:\n    max_document_bytes: 4\n  exclude:\n    - excluded.go\n",
+		"excluded.go":  "package repo\n// guide.md",
 		"guide.md":     "guide.md",
 		"large.go":     "package repo\n// guide.md" + strings.Repeat("x", 128),
 		"note.txt":     "guide.md",
@@ -134,7 +135,8 @@ func TestRefLiteralSearchSkipsLinksAndExcludedFiles(t *testing.T) {
 		filter string
 		paths  []string
 	}{
-		{"alias.md,guide.md,large.go,note.txt", []string{"repo/guide.md"}},
+		{"alias.md,excluded.go,guide.md,large.go,note.txt", []string{"repo/guide.md"}},
+		{"excluded.go", nil},
 		{"alias.md", nil},
 		{"large.go,note.txt", nil},
 	} {
@@ -309,6 +311,26 @@ func TestRefLiteralSearchContinuesPastAnOversizedFile(t *testing.T) {
 	require.False(t, res.IsError, viewResultText(t, res))
 	require.Equal(t, []string{"repo/edit.go"}, searchTextMatchPaths(t, res))
 	require.Equal(t, true, refResultObject(t, res)["incomplete"])
+}
+
+func TestRefLiteralSearchChargesRejectedReadsToTheByteBound(t *testing.T) {
+	stack := newRefStack(t)
+	body := strings.Repeat("x", 80)
+	refWriteFiles(t, stack.repo, map[string]string{"a.zzz": body, "b.zzz": body})
+	refGit(t, stack.repo, "add", "-A")
+	refGit(t, stack.repo, "commit", "-m", "add files no language claims")
+	const ref = "refs/heads/main"
+	stack.awaitRefViewReady(t, graphview.SelectorGitRef, ref)
+	res, err := stack.call(t, "search_text", refSelector("git_ref", ref), map[string]any{"query": "func "},
+		func(ctx context.Context, req mcplib.CallToolRequest) (*mcplib.CallToolResult, error) {
+			usage := sourceTextUsage{bytes: sourceSearchMaxBytes - 100}
+			return stack.srv.searchRefLiteral(ctx, req, requestViewFromContext(ctx), "func ", 10, 10, ResolvedScope{}, []string{"a.zzz", "b.zzz"}, usage)
+		})
+	require.NoError(t, err)
+	require.False(t, res.IsError, viewResultText(t, res))
+	answer := refResultObject(t, res)
+	require.Equal(t, true, answer["incomplete"])
+	require.Equal(t, float64(0), answer["source_evidence"].(map[string]any)["files_scanned"])
 }
 
 func TestRefLiteralSearchReturnsPartialMatchesOnCancellation(t *testing.T) {
