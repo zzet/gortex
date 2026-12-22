@@ -26,7 +26,7 @@ type contractFreshnessStub struct {
 	fresh     func(sinceEdit time.Duration) bool
 	present   bool     // the identity is already listed before any edit
 	refuse    bool     // refuse every edit
-	warm      []string // answers to the first reads: incomplete, pending or invalid
+	warm      []string // scripted answers to the first reads
 	ackDelay  time.Duration
 	edited    map[string]time.Time
 	edits     int
@@ -82,6 +82,10 @@ func (s *contractFreshnessStub) handle(frame stubFrame) (any, *rpcError) {
 			return contractToolError("required_capability_incomplete", "graph.contracts did not become complete within this request: context deadline exceeded; retry after 5s"), nil
 		case "invalid":
 			return contractToolError("invalid_argument", "unknown analyze kind"), nil
+		case "truncated":
+			return stubContent(map[string]any{"truncated": true}), nil
+		case "unparsed":
+			return map[string]any{"content": []any{map[string]any{"type": "text", "text": "not JSON"}}}, nil
 		case "pending":
 			return stubContent(map[string]any{"by_repo": map[string]any{}, "truncated": false, "contract_analysis": map[string]any{"state": "building", "fresh": false}}), nil
 		}
@@ -750,14 +754,17 @@ func TestContractFreshnessDeltaComparesFreshTimes(t *testing.T) {
 
 func TestContractFreshnessWarmGateWaitsForACompleteAnswer(t *testing.T) {
 	for _, tc := range []struct {
-		name  string
-		warm  []string
-		fails bool
-		reads int
+		name    string
+		warm    []string
+		reads   int
+		outcome string
+		wantErr string
 	}{
 		{name: "first initialization", warm: []string{"incomplete", "incomplete", "pending"}, reads: 4},
 		{name: "already complete", reads: 1},
-		{name: "unsupported request", warm: []string{"invalid", "incomplete"}, fails: true, reads: 1},
+		{name: "unsupported request", warm: []string{"invalid", "incomplete"}, reads: 1, outcome: "error", wantErr: "unknown analyze kind"},
+		{name: "truncated listing", warm: []string{"truncated"}, reads: 1, outcome: "truncated", wantErr: "truncated"},
+		{name: "unparseable listing", warm: []string{"unparsed"}, reads: 1, outcome: "unparsed", wantErr: "unparsed"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			plan := newContractFreshnessPlan(1)
@@ -777,10 +784,14 @@ func TestContractFreshnessWarmGateWaitsForACompleteAnswer(t *testing.T) {
 				ElapsedMS float64        `json:"elapsed_ms"`
 				Outcomes  map[string]int `json:"outcomes"`
 			}
-			if json.Unmarshal(gate, &receipt) != nil || (err != nil) != tc.fails || receipt.Reads != tc.reads || len(rows) != tc.reads || rows[0].Role != "warm" {
+			if json.Unmarshal(gate, &receipt) != nil || (err != nil) != (tc.wantErr != "") || receipt.Reads != tc.reads || len(rows) != tc.reads || rows[0].Role != "warm" {
 				t.Fatalf("gate %s rows %d err %v", gate, len(rows), err)
 			}
-			if !tc.fails && (receipt.Outcomes["absent"] != 1 || receipt.Outcomes["incomplete"]+receipt.Outcomes["absent_flagged"] != tc.reads-1) {
+			if err != nil {
+				if len(receipt.Outcomes) != 1 || receipt.Outcomes[tc.outcome] != 1 || !strings.Contains(err.Error(), tc.wantErr) || strings.Contains(err.Error(), "<nil>") {
+					t.Fatalf("gate %s err %v, want outcome %s and error containing %q", gate, err, tc.outcome, tc.wantErr)
+				}
+			} else if receipt.Outcomes["absent"] != 1 || receipt.Outcomes["incomplete"]+receipt.Outcomes["absent_flagged"] != tc.reads-1 {
 				t.Fatalf("gate outcomes %v", receipt.Outcomes)
 			}
 		})

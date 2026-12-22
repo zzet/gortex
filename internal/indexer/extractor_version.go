@@ -42,7 +42,7 @@ var extractorVersions = map[string]int{
 	"c":          generatedParserProjectionPolicyVersion, // generated parser projection covers all strictly detected table sizes
 	"php":        5,                                      // HTTP client consumers record host/external metadata and skip unresolved dynamic root calls (was: framework edges and attribute args are emitted in a stable order; re-resolve so implements edges guessed from method names are dropped; only declared ones are kept; class/interface inheritance now emits typed structural edges)
 	"csharp":     28,                                     // member-access receivers that name the enclosing type's own field, property or primary-constructor parameter carry its type (was: HTTP consumers record host/external metadata and skip unresolved dynamic root calls; body-less interface members carry "bodyless", so the dead-code report tells them from default implementations; re-resolve so implements edges guessed from method names are dropped; only declared ones are kept)
-	"rust":       13,                                     // omit typed self receivers from explicit parameters; preserve parseable Rust signatures across comments (was: HTTP client consumers record host/external metadata and skip unresolved dynamic root calls; preserve proven standard Arc receivers in Rust assertions; trace Rust assertion operands to proven struct fields)
+	"rust":       14,                                     // re-resolve Rust calls without the workspace name-only fallback
 	"vbnet":      2,                                      // re-resolve so implements edges guessed from method names are dropped; only declared ones are kept
 	"scala":      3,                                      // HTTP client consumers record host/external metadata and skip unresolved dynamic root calls (was: explicitly instantiated generic calls emit call edges)
 	"python":     7,                                      // parameter annotations record shadowing and imported qualifiers (was: HTTP client consumers record host/external metadata from URL literals and same-file constants, keep interpolated path parameters, and skip unresolved dynamic root calls; os.environ.get / os.getenv reads that handle an unset var on the spot (or, ==, in, is) count as defaulted; optional env-var consumer reads record has_default and cover os.environ.get / single quotes; each name in `from X import a, b` gets its own imports edge, so import lines reach find_usages and rename; decorated functions carry decorated_from_line so a route on a decorator line attributes to its handler)
@@ -98,7 +98,8 @@ var extractorVersions = map[string]int{
 // output. Record the language's new version here in the same change that
 // raises it in extractorVersions.
 var extractorRestateVersions = map[string]int{
-	"go": 12, // contract shapes of one-line Go types are no longer taken from the next struct; grouped type specs keep their own lines
+	"go":   12, // contract shapes of one-line Go types are no longer taken from the next struct; grouped type specs keep their own lines
+	"rust": 14, // drop previously stored calls to unrelated same-named methods
 }
 
 // extractorSaltExtLang maps a freshness extension key to the language

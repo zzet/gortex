@@ -191,6 +191,28 @@ func (a *Adapter) Apply(env agents.Env, opts agents.ApplyOpts) (*agents.Result, 
 		logf(w, "[gortex init] the %s Claude Code plugin is enabled; leaving %s to it", plugin, left)
 		env.InstallHooks = false
 		res.Warnings = append(res.Warnings, pluginDuplicatesWarnings(env.Home, env.Root)...)
+		if env.TeamPlugin {
+			// enableTeamPlugin looks for another gortex plugin in the shared
+			// settings alone, but the runner's own settings can turn one on too.
+			scopes := []string{filepath.Join(env.Root, ".claude", "settings.local.json"), sharedSettings}
+			if env.Home != "" {
+				scopes = append(scopes, userSettingsPath(env.Home))
+			}
+			enabled := gortexPluginsIn(scopes...)
+			if _, decided := gortexPluginsIn(scopes[0])[teamPluginID]; teamPending && !decided {
+				enabled[teamPluginID] = true
+			}
+			var loaded []string
+			for id, on := range enabled {
+				if on {
+					loaded = append(loaded, id)
+				}
+			}
+			if len(loaded) > 1 {
+				sort.Strings(loaded)
+				res.Warnings = append(res.Warnings, fmt.Sprintf("%s are enabled in this clone, so Claude Code would load more than one copy of Gortex here; keep one and turn the others off with `claude plugin disable <id> --scope local`", strings.Join(loaded, " and ")))
+			}
+		}
 	}
 
 	// 1. Project .mcp.json — create if absent, skip otherwise.
@@ -217,6 +239,11 @@ func (a *Adapter) Apply(env agents.Env, opts agents.ApplyOpts) (*agents.Result, 
 			return res, fmt.Errorf(".mcp.json: %w", err)
 		}
 		res.Files = append(res.Files, mcpAction)
+		// Only --team gets here with a plugin on: the shared settings keep it
+		// off, and the runner's own settings turn one on.
+		if plugin != "" && mcpAction.Action != agents.ActionSkip {
+			res.Warnings = append(res.Warnings, fmt.Sprintf("this run adds %s for the team next to the %s plugin enabled in your own settings, so Gortex is registered twice on this machine; drop one of the two, for example with `claude plugin disable %s --scope local`, then run `gortex init` again for the hooks", mcpPath, plugin, plugin))
+		}
 	}
 
 	// 2. MCP permissions in .claude/settings.json — merge, not create.
@@ -753,6 +780,18 @@ func enabledGortexPlugin(home, projectRoot string) string {
 // gortexPluginEnabledIn is enabledGortexPlugin for the settings files at
 // paths, listed in Claude Code's order of precedence.
 func gortexPluginEnabledIn(paths ...string) string {
+	plugin := ""
+	for id, on := range gortexPluginsIn(paths...) {
+		if on && (plugin == "" || id < plugin) {
+			plugin = id
+		}
+	}
+	return plugin
+}
+
+// gortexPluginsIn says whether each gortex@<marketplace> plugin named in the
+// settings files at paths, listed in Claude Code's order of precedence, is on.
+func gortexPluginsIn(paths ...string) map[string]bool {
 	enabled := map[string]bool{}
 	for _, path := range paths {
 		plugins, _ := readSettings(path)["enabledPlugins"].(map[string]any)
@@ -762,13 +801,7 @@ func gortexPluginEnabledIn(paths ...string) string {
 			}
 		}
 	}
-	plugin := ""
-	for id, on := range enabled {
-		if on && (plugin == "" || id < plugin) {
-			plugin = id
-		}
-	}
-	return plugin
+	return enabled
 }
 
 // teamPluginID is the plugin `gortex init --team` enables, and

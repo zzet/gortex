@@ -65,6 +65,53 @@ func TestRemoveFileRetriesPastLongSharingViolation(t *testing.T) {
 	}
 }
 
+func TestRemoveFileGuardedRechecksAfterSharingDelay(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "stage")
+	if err := os.WriteFile(path, []byte("owned"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	held := openExclusiveNoDelete(t, path)
+	defer func() {
+		if held != syscall.InvalidHandle {
+			_ = syscall.CloseHandle(held)
+		}
+	}()
+	checks := 0
+	err = RemoveFileGuarded(root, "stage", func() error {
+		checks++
+		switch checks {
+		case 1:
+			return nil
+		case 2:
+			if err := syscall.CloseHandle(held); err != nil {
+				t.Fatal(err)
+			}
+			held = syscall.InvalidHandle
+			if err := os.Rename(path, path+"-owned"); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(path, []byte("foreign"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		default:
+			t.Fatal("retried a refused cleanup")
+		}
+		return windows.ERROR_ACCESS_DENIED
+	})
+	if err != windows.ERROR_ACCESS_DENIED || checks != 2 {
+		t.Fatalf("cleanup = %v after %d checks", err, checks)
+	}
+	if data, err := os.ReadFile(path); err != nil || string(data) != "foreign" {
+		t.Fatalf("foreign stage after cleanup: %q, %v", data, err)
+	}
+}
+
 func TestTransientSharingErrorIncludesMappedFile(t *testing.T) {
 	for _, code := range []syscall.Errno{
 		windows.ERROR_SHARING_VIOLATION,

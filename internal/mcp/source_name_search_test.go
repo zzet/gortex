@@ -129,7 +129,7 @@ func TestSourceNameSearchQualifiedNamePrefilter(t *testing.T) {
 	ctx := withRequestView(context.Background(), view)
 	req := mcplib.CallToolRequest{}
 	req.Params.Arguments = map[string]any{"query": "Client.Send", "path": "client.go"}
-	res, err := srv.handleSourceSearchSymbols(ctx, req, view, "Client.Send", fieldQuery{}, ResolvedScope{})
+	res, err := srv.handleSourceSearchSymbols(ctx, req, view, "Client.Send", pathFilterResult{paths: []string{"client.go"}}, ResolvedScope{})
 	require.NoError(t, err)
 	require.False(t, res.IsError, viewResultText(t, res))
 	require.Contains(t, viewResultText(t, res), "client.go::Client.Send")
@@ -142,7 +142,7 @@ func TestSourceNameSearchListsBindingsAfterDeclarations(t *testing.T) {
 	view := &requestView{sourceScope: "declarations", viewRoot: root}
 	req := mcplib.CallToolRequest{}
 	req.Params.Arguments = map[string]any{"query": "idx", "max_per_file": 10}
-	res, err := srv.handleSourceSearchSymbols(withRequestView(t.Context(), view), req, view, "idx", fieldQuery{}, ResolvedScope{})
+	res, err := srv.handleSourceSearchSymbols(withRequestView(t.Context(), view), req, view, "idx", pathFilterResult{}, ResolvedScope{})
 	require.NoError(t, err)
 	require.False(t, res.IsError, viewResultText(t, res))
 	var answer struct {
@@ -167,7 +167,7 @@ func TestSourceNameSearchUTF16Declarations(t *testing.T) {
 	view := &requestView{sourceScope: "declarations", viewRoot: root}
 	req := mcplib.CallToolRequest{}
 	req.Params.Arguments = map[string]any{"query": "DecodedDeclaration", "path": "current.go"}
-	res, err := srv.handleSourceSearchSymbols(withRequestView(t.Context(), view), req, view, "DecodedDeclaration", fieldQuery{}, ResolvedScope{})
+	res, err := srv.handleSourceSearchSymbols(withRequestView(t.Context(), view), req, view, "DecodedDeclaration", pathFilterResult{paths: []string{"current.go"}}, ResolvedScope{})
 	require.NoError(t, err)
 	require.False(t, res.IsError, viewResultText(t, res))
 	require.Contains(t, viewResultText(t, res), "current.go::DecodedDeclaration")
@@ -211,7 +211,7 @@ func TestSourceNameGoEscapesDoNotParseUnrelatedFiles(t *testing.T) {
 	ctx := withRequestView(context.Background(), view)
 	req := mcplib.CallToolRequest{}
 	req.Params.Arguments = map[string]any{"query": "MatchedName"}
-	result, err := srv.handleSourceSearchSymbols(ctx, req, view, "MatchedName", fieldQuery{}, ResolvedScope{})
+	result, err := srv.handleSourceSearchSymbols(ctx, req, view, "MatchedName", pathFilterResult{}, ResolvedScope{})
 	require.NoError(t, err)
 	require.False(t, result.IsError, viewResultText(t, result))
 	require.Equal(t, []string{"target.go"}, counting.snapshotPaths())
@@ -222,7 +222,7 @@ func TestSourceNameGoEscapesDoNotParseUnrelatedFiles(t *testing.T) {
 	require.Equal(t, float64(1), evidence["files_parsed"])
 	require.Contains(t, viewResultText(t, result), "target.go::MatchedName")
 	counting.resetPaths()
-	result, err = srv.handleSourceSearchSymbols(ctx, req, view, "étude", fieldQuery{}, ResolvedScope{})
+	result, err = srv.handleSourceSearchSymbols(ctx, req, view, "étude", pathFilterResult{}, ResolvedScope{})
 	require.NoError(t, err)
 	require.False(t, result.IsError, viewResultText(t, result))
 	require.Equal(t, []string{"target.go"}, counting.snapshotPaths())
@@ -242,7 +242,7 @@ func TestSourceNameNonGoEscapesKeepConservativeExtraction(t *testing.T) {
 	ctx := withRequestView(context.Background(), view)
 	req := mcplib.CallToolRequest{}
 	req.Params.Arguments = map[string]any{"query": "AbsentName"}
-	result, err := srv.handleSourceSearchSymbols(ctx, req, view, "AbsentName", fieldQuery{}, ResolvedScope{})
+	result, err := srv.handleSourceSearchSymbols(ctx, req, view, "AbsentName", pathFilterResult{}, ResolvedScope{})
 	require.NoError(t, err)
 	require.False(t, result.IsError, viewResultText(t, result))
 	require.Equal(t, []string{"escaped.java"}, counting.snapshotPaths())
