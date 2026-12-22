@@ -58,7 +58,11 @@ In embedded mode, `gortex mcp --index /path/to/worktree` binds `change(operation
 
 Unless the embedded server is allowed, `gortex mcp` reads stdin at once. (With `mcp.allow_embedded`, it still runs the daemon check first, to choose between the daemon and the embedded server.) The daemon check (auto-starting the daemon when `GORTEX_AUTOSTART` allows, or replacing a daemon older than the binary) runs in the background, and the first connect attempt waits for it. Frames the host sends in the first 500 ms, or until that first attempt resolves, are held in order, so a daemon that is about to answer gets the real `initialize`; after that the proxy answers them as described below.
 
-A daemon that is running but older than the binary is reported on stderr once, on the first connect, with the restart command.
+The first connection reports an older daemon once on stderr. On macOS and Linux, automatic replacement of a supervised daemon requires the loaded launchd or systemd service to launch the same executable as the client. Symlinks and identical copies qualify. The supervisor query and executable comparisons share a two-second budget. The service PID must match the process on the selected socket. A loaded service without a running PID cannot trigger an automatic restart. If the client cannot verify that the executable matches, it leaves the service running and reports both paths when available. On macOS, the restart uses the launchd domain that supplied the executable.
+
+The client asks the supervisor even when the home directory has no service definition. If the query fails or times out, the client checks for the user's unit file or plist. An installed or inaccessible definition prevents manual replacement. If the definition is absent, the client can stop the older daemon and start its replacement directly. A connection still requires compatible protocols.
+
+To move a pinned service to a new executable, wait until clients can reconnect. Update the executable path in the service definition and check its execute permission. On macOS, unload the existing LaunchAgent with `launchctl bootout` and load the updated plist with `launchctl bootstrap` in the same domain. On Linux, update `ExecStart`, run `systemctl --user daemon-reload`, then run `systemctl --user restart com.zzet.gortex`. Verify the running version with `gortex daemon status`. Restarting without updating the loaded definition runs the pinned executable again.
 
 When no daemon runs and none will be started for this session (autostart is off, or `gortex daemon stop` left a stop intent), `-32098` says so: `daemon_state` is `stopped`, `required_action` is `start_daemon`, and the message names the start command (`gortex daemon start`, or the service unit's start command when one is configured). When a service unit is configured and autostart is on, the supervisor owns the daemon and no `start_daemon` is given.
 
@@ -103,7 +107,7 @@ When the reachable daemon speaks an incompatible protocol, waiting does not help
 
 | Field | Meaning |
 |---|---|
-| `required_action` | `restart_mcp_host` when the daemon is newer than this binary: restart the MCP host so it starts the upgraded `gortex`. `restart_daemon` otherwise: run `gortex daemon restart`. The protocol number decides; the release decides only when the protocols are equal or the daemon's is unknown, and a development build on either side then gets `restart_daemon`. |
+| `required_action` | `restart_mcp_host` when the daemon is newer than this binary: restart the MCP host so it starts the upgraded `gortex`. `restart_daemon` otherwise: if the service uses another executable, update its path, reload the service definition and start the new version. Otherwise run `gortex daemon restart`. The protocol number decides; the release decides only when the protocols are equal or the daemon's is unknown, and a development build on either side then gets `restart_daemon`. |
 | `daemon_version`, `daemon_protocol` | The daemon's release and protocol number (`null` when unknown). |
 | `proxy_version`, `proxy_protocol` | This binary's release and protocol number. |
 
