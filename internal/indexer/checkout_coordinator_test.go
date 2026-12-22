@@ -117,7 +117,7 @@ func (p *coordinatorOriginProvider) EnrichRepoContext(ctx context.Context, g gra
 func TestCoordinatorCoalescesASignalBurst(t *testing.T) {
 	f := newCoordinatorFixture(t)
 
-	synctest.Test(t, func(t *testing.T) {
+	f.bubble(t, func(t *testing.T) {
 		var mu sync.Mutex
 		var cycles []CheckoutCycle
 		c := f.coordinator(t, CheckoutCoordinatorConfig{
@@ -174,7 +174,7 @@ func TestCoordinatorCoalescesASignalBurst(t *testing.T) {
 func TestCoordinatorSignalDuringACycleSchedulesTheNextOne(t *testing.T) {
 	f := newCoordinatorFixture(t)
 
-	synctest.Test(t, func(t *testing.T) {
+	f.bubble(t, func(t *testing.T) {
 		var mu sync.Mutex
 		cycles, builds := 0, 0
 		entered := make(chan struct{})
@@ -650,7 +650,7 @@ func TestCoordinatorCleanCheckoutReachesAReadyRoute(t *testing.T) {
 	// corpus's — while the working tree holds nothing the commit does not.
 	f.commitTreeB()
 
-	synctest.Test(t, func(t *testing.T) {
+	f.bubble(t, func(t *testing.T) {
 		var mu sync.Mutex
 		var cycles []CheckoutCycle
 		c := f.coordinator(t, CheckoutCoordinatorConfig{
@@ -1340,7 +1340,7 @@ func TestCoordinatorRetiresACommitLayerTheCacheEvicts(t *testing.T) {
 func TestCoordinatorCloseCancelsAnInFlightBuild(t *testing.T) {
 	f := newCoordinatorFixture(t)
 
-	synctest.Test(t, func(t *testing.T) {
+	f.bubble(t, func(t *testing.T) {
 		entered := make(chan struct{})
 		var once sync.Once
 		var c *CheckoutCoordinator
