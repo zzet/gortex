@@ -4475,20 +4475,7 @@ func (l *CheckoutLifecycle) dedicatedGraphRetirementCandidates(
 	// Newest first: the window keeps the most recently replaced heads, and a
 	// chain can only ever be collected child before parent.
 	sort.Slice(rows, func(i, j int) bool { return rows[i].GenerationID > rows[j].GenerationID })
-	kept := 0
-	for _, row := range rows {
-		if kept >= window {
-			break
-		}
-		if row.State != store_sqlite.ViewGenerationSuperseded {
-			continue
-		}
-		if _, live := retained[row.GenerationID]; live {
-			continue
-		}
-		kept++
-		l.walkDedicatedChain(ctx, row.GenerationID, byID, retained)
-	}
+	l.retainReplacedChains(ctx, graph.ActiveGenerationID, rows, window, byID, retained)
 	out := make([]store_sqlite.ViewGeneration, 0, len(rows))
 	for _, row := range rows {
 		if row.State == store_sqlite.ViewGenerationRetiring {
@@ -4515,6 +4502,54 @@ func (l *CheckoutLifecycle) dedicatedGraphRetirementCandidates(
 		out = append(out, row)
 	}
 	return out
+}
+
+// retainReplacedChains adds the newest window replaced chains to retained; rows
+// are newest first.
+//
+// Only a chain a revert of the branch could take back counts. Re-adoption
+// requires the wanted config, extractor, resolver and dependency identity, so a
+// root built under another one would sit here as a full copy of the repository.
+// It could come back only if a workspace sibling returned to its exact old
+// state, and is rebuilt then. An active base that is unreadable, or was built
+// while its cohort could not be described, says nothing about the identity
+// wanted next and leaves every replaced chain eligible.
+func (l *CheckoutLifecycle) retainReplacedChains(
+	ctx context.Context,
+	activeID int64,
+	rows []store_sqlite.ViewGeneration,
+	window int,
+	byID map[int64]store_sqlite.ViewGeneration,
+	retained map[int64]struct{},
+) {
+	active, known := byID[activeID]
+	known = known && !strings.HasPrefix(active.DependencyRevision, DependencyRevisionDegradedPrefix)
+	kept := 0
+	for _, row := range rows {
+		if kept >= window {
+			return
+		}
+		if row.State != store_sqlite.ViewGenerationSuperseded {
+			continue
+		}
+		if _, live := retained[row.GenerationID]; live {
+			continue
+		}
+		if known && !sameDedicatedBasePolicy(row, active) {
+			continue
+		}
+		kept++
+		l.walkDedicatedChain(ctx, row.GenerationID, byID, retained)
+	}
+}
+
+// sameDedicatedBasePolicy reports whether two bases were built under one
+// identity apart from their tree.
+func sameDedicatedBasePolicy(a, b store_sqlite.ViewGeneration) bool {
+	return a.ConfigHash == b.ConfigHash &&
+		a.ExtractorVersions == b.ExtractorVersions &&
+		a.ResolverVersion == b.ResolverVersion &&
+		a.DependencyRevision == b.DependencyRevision
 }
 
 // walkDedicatedChain adds a generation and everything under it to into.

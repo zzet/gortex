@@ -460,7 +460,10 @@ that no session has used and no edit has touched for `idle_coordinator_minutes`
 is *parked*: its build loop and file watcher stop, while its route, its reuse
 caches and its language servers stay, so the next use resumes it without a
 rebuild. One idle for `idle_checkout_days` is *released*: its layers go back to
-the retirement sweep and its next use rebuilds them. The primary checkout, a
+the retirement sweep and its next use rebuilds them. A quiet worktree whose
+layers stand on a replaced copy of the repository, one the retention window no
+longer keeps, is released after 15 minutes instead, because it is all that keeps
+that copy on disk. The primary checkout, a
 dedicated checkout, a worktree that is activating or converging, and one with an
 uncommitted file modified within the interval are never parked or released.
 Last use is persisted (at most one write per worktree per minute), so a restart
@@ -476,7 +479,9 @@ Each is "unset" at zero (or at an unparseable duration, which is logged) and
 takes the shipped bound; a cap of zero would evict a generation the moment it
 was published. `superseded_chain_retention` is not a ref-view bound: it
 counts the replaced committed-base chains each graph keeps, so a branch that
-moves back to a recent commit re-adopts its base instead of rebuilding it. A
+moves back to a recent commit re-adopts its base instead of rebuilding it. Only
+chains built with the current configuration, extractors, resolver and workspace
+siblings count; any other chain cannot be re-adopted and is not kept. A
 negative value keeps none, which lets the store shrink sooner at the cost of
 that rebuild; a larger value keeps more of them on disk. Language-server
 enrichment of a routed checkout has its own bounds — see
