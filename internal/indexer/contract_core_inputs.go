@@ -393,7 +393,10 @@ func (j *contractCoreInputJournal) accept(coreErr error) error {
 		// A pass that began no receipt (a point patch that found the
 		// persisted receipt already matching) may still be the last
 		// mutation of a header a landed, overtaken pass left pending.
-		return j.acceptSettledHeader(storage)
+		if err := j.acceptSettledHeader(storage); err != nil {
+			return err
+		}
+		return j.acceptSettledFiles(storage)
 	}
 	if err := j.backend.AcceptBoundaryMutation(j.ctx); err != nil {
 		return err
@@ -403,6 +406,11 @@ func (j *contractCoreInputJournal) accept(coreErr error) error {
 		// for the files earlier passes settled, for example while their
 		// relations were parked.
 		if err := j.acceptSettledHeader(storage); err != nil {
+			return err
+		}
+	}
+	if stored && !cold {
+		if err := j.acceptSettledFiles(storage); err != nil {
 			return err
 		}
 	}
@@ -423,6 +431,17 @@ func (j *contractCoreInputJournal) acceptSettledHeader(storage *contractCoreStor
 	outcome, err := storage.acceptSettledPendingHeader(j.ctx, len(j.begun) > 0)
 	if outcome != "" && j.logger != nil {
 		j.logger.Info("contract settled header accept", zap.String("outcome", outcome), zap.Float64("elapsed_ms", contractMillis(time.Since(started))), zap.Error(err))
+	}
+	return err
+}
+
+func (j *contractCoreInputJournal) acceptSettledFiles(storage *contractCoreStorageBackend) error {
+	files, err := storage.acceptSettledFiles(j.ctx)
+	if j.logger != nil && (files > 0 || err != nil) {
+		j.logger.Debug("contract settled receipts accept", zap.Int("files", files), zap.Error(err))
+	}
+	if errors.Is(err, store_sqlite.ErrCatalogStaleGuard) {
+		return nil // written again since the read; that write's own pass accepts it
 	}
 	return err
 }

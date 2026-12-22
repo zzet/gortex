@@ -549,10 +549,8 @@ func (b *contractCoreStorageBackend) acceptSettledPendingHeader(ctx context.Cont
 	// Any open core-write window of this repository and checkout is a
 	// mutation that has not ended its core writes (or a failed body's
 	// orphan), whether or not its file carries pending contract work.
-	for _, window := range b.store.OpenContractCoreWindows(b.repo) {
-		if window.Checkout == b.checkout {
-			return "", nil
-		}
+	if b.coreWindowOpen() {
+		return "", nil
 	}
 	state, found, err := b.store.ContractInputStateContext(ctx, b.repo, b.checkout)
 	if err != nil || !found || state.Accepted {
@@ -607,6 +605,49 @@ func (b *contractCoreStorageBackend) acceptSettledPendingHeader(ctx context.Cont
 		return "accept_failed", err
 	}
 	return "accepted", nil
+}
+
+// coreWindowOpen reports whether a mutation of this repository and checkout has
+// not ended its core writes, or failed before it could.
+func (b *contractCoreStorageBackend) coreWindowOpen() bool {
+	return slices.ContainsFunc(b.store.OpenContractCoreWindows(b.repo), func(window store_sqlite.ContractCoreWindow) bool {
+		return window.Checkout == b.checkout
+	})
+}
+
+// acceptSettledFiles accepts the file receipts that earlier holds settled while
+// their relations were parked, as those holds would have done had they finished
+// the relations themselves. It needs no pending header: a save that keeps its
+// file's contract identity leaves the header accepted, and a header with
+// namespace-wide work stays pending without holding the receipts back. Like
+// the header accept, it accepts nothing past a mutation still incomplete.
+func (b *contractCoreStorageBackend) acceptSettledFiles(ctx context.Context) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.generation != 0 || b.cold || b.coreWindowOpen() {
+		return 0, nil
+	}
+	accepted := 0
+	for chunk := range slices.Chunk(b.store.SettledContractReceiptPaths(b.repo, b.checkout), 64) {
+		stored, err := b.store.ContractBoundaryReceiptsForPathsContext(ctx, b.repo, b.checkout, chunk)
+		if err != nil {
+			return accepted, err
+		}
+		rows := make([]graph.ContractBoundaryReceipt, 0, len(chunk))
+		for _, path := range chunk {
+			if row := stored[path]; row != nil && !row.Accepted {
+				rows = append(rows, *row)
+			}
+		}
+		if len(rows) == 0 {
+			continue
+		}
+		if err := b.store.AcceptContractBoundaryReceiptsContext(ctx, rows); err != nil {
+			return accepted, err
+		}
+		accepted += len(rows)
+	}
+	return accepted, nil
 }
 
 // beganOnPendingHeader reports whether an earlier mutation had left the

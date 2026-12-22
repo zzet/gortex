@@ -4,6 +4,8 @@ package indexer
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"math"
@@ -685,6 +687,66 @@ func TestContractHeaderWaitsForParkedCatchup(t *testing.T) {
 	mutate(func() error { idx.finishParkedCatchup(); return nil })
 	require.True(t, accepted())
 	require.Greater(t, job.epoch.Load(), before)
+}
+
+// The hold that finishes parked relations accepts the receipts of the files
+// they belong to, as a save in one hold does: also when the header has
+// namespace-wide work and stays pending, and when the save left it accepted.
+func TestFinishedCatchupAcceptsFileReceipts(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		baselineOwed  bool
+		file, content string
+		header        bool
+	}{
+		{"header has namespace work", true, "consts.go", "package fixture\nconst RoutePath = \"/after\"\n", false},
+		{"header already accepted", false, "helper.go", jobHelper + "\n// a comment\n", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			job := newContractJobFixture(t, map[string]string{"routes.go": jobRoutes, "consts.go": jobConsts, "helper.go": jobHelper})
+			if !tc.baselineOwed {
+				_, err := job.job(nil, nil) // consumes the baseline's namespace-wide work
+				require.NoError(t, err)
+			}
+			job.mi.ResetBatch()
+			mw, err := NewMultiWatcher(job.mi, map[string]config.WatchConfig{"fixture": {Enabled: true, DebounceMs: 5}}, zap.NewNop())
+			require.NoError(t, err)
+			w, idx := mw.watchers["fixture"], job.mi.GetIndexer("fixture")
+			path := filepath.Join(job.root, tc.file)
+			require.NoError(t, os.WriteFile(path, []byte(tc.content), 0600))
+			state := func() (receipt, header bool) {
+				row, known, err := job.store.ContractBoundaryReceiptContext(t.Context(), "fixture", "", "fixture/"+tc.file)
+				require.NoError(t, err)
+				require.True(t, known)
+				require.NotNil(t, row)
+				sum := sha256.Sum256([]byte(tc.content))
+				require.Equal(t, hex.EncodeToString(sum[:]), row.SourceFingerprint)
+				input, found, err := job.store.ContractInputStateContext(t.Context(), "fixture", "")
+				require.NoError(t, err)
+				require.True(t, found)
+				return row.Accepted, input.Accepted
+			}
+			hold := &catchupHold{began: time.Now(), budget: time.Nanosecond, forceAfter: time.Hour,
+				newer: func(string, uint64) bool { return false }, landing: &catchupLanding{watcher: w, path: path}}
+			require.NoError(t, idx.coordinateRepositoryMutation(t.Context(), OutputEntryWatcherPatchGraph, func() error {
+				mode := w.pointRelationsMode(path, 0, nil)
+				mode.hold = hold
+				result, err := job.mi.incrementalReindexRepoRawMode("fixture", []string{path}, mode)
+				if err == nil {
+					require.True(t, result.catchupParked)
+				}
+				return err
+			}))
+			receipt, header := state()
+			require.False(t, receipt, "accepted while the relations are parked")
+			require.Equal(t, tc.header, header)
+			require.NoError(t, idx.coordinateRepositoryMutation(t.Context(), OutputEntryWatcherPatchGraph, func() error { idx.finishParkedCatchup(); return nil }))
+			receipt, header = state()
+			require.True(t, receipt, "the finished save's receipt stays unaccepted")
+			require.Equal(t, tc.header, header)
+			require.Empty(t, job.store.OpenContractCoreWindows("fixture"))
+		})
+	}
 }
 
 // The edit that finishes a parked catch-up writes receipts of its own over a
