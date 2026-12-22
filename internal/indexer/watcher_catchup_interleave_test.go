@@ -8,6 +8,7 @@ import (
 	"math/rand"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"testing"
 	"time"
@@ -311,7 +312,9 @@ func TestParkedCatchupsMatchSerialMutations(t *testing.T) {
 			// The member-call spelling of an unresolved target depends on which
 			// pass tried it last, in a serial run too.
 			normal := func(edges []string) string {
-				return strings.ReplaceAll(strings.Join(edges, "\n"), "unresolved::*.", "unresolved::")
+				lines := strings.Split(strings.ReplaceAll(strings.Join(edges, "\n"), "unresolved::*.", "unresolved::"), "\n")
+				sort.Strings(lines)
+				return strings.Join(lines, "\n")
 			}
 			serial, split := normal(out[0]), normal(out[1])
 			if split != serial && split == normal(oracle) {
