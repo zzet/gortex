@@ -567,6 +567,17 @@ func TestAgentWritesRefuseAgentConfigFiles(t *testing.T) {
 		"buildServer.json", ".bsp/conn", ".sourcekit-lsp/config.json",
 		// Build server configs are refused at any depth outside fixture trees.
 		"docs/buildServer.json", "a/b/.bsp/conn",
+		// Files of the tools Gortex integrates with that define MCP servers,
+		// hooks, extensions or tool permissions.
+		".kilocode/mcp.json", ".kilo/mcp.json", ".kilo/plugin/p.js", "kilo.json", "kilo.jsonc",
+		".continue/mcpServers/x.json", ".continue/mcpServers/x.yaml", ".continue/agents/a.yaml",
+		".continue/assistants/a.yaml", ".continue/configs/c.yaml", ".continue/settings.json",
+		".continue/settings.local.json", ".continuerc.json",
+		".omp/mcp.json", ".omp/.mcp.json", ".omp/gortex.json", ".omp/hooks/pre/x.ts", "mcp.json",
+		".kimi-code/mcp.json", ".kimi-code/local.toml",
+		".pi/settings.json", ".pi/gortex.json", ".pi/extensions/x.ts",
+		".clinerules/hooks/PreToolUse", ".codex/hooks.json",
+		"pkg/.kilocode/mcp.json", ".Continue/MCPServers/x.yaml",
 	} {
 		res := callFileTool(t, ctx, "write_file", srv.handleWriteFile, map[string]any{"path": path, "content": "{}\n"})
 		txt, _ := singleTextContent(res)
@@ -587,6 +598,12 @@ func TestAgentWritesRefuseAgentConfigFiles(t *testing.T) {
 		"testdata/.vscode/tasks.json", "testdata/fixtures/app/.mcp.json", "docs/examples/.claude/settings.json",
 		"testdata/fixtures/app/.devcontainer/devcontainer.json", "templates/.vscode/settings.json",
 		"testdata/fixtures/app/.claude/skills/x/SKILL.md", "examples/.claude/commands/x.md",
+		// Instruction files of integrated tools, and copies of their config in
+		// fixtures.
+		".kilocoderules", ".continue/rules/style.md", ".clinerules/style.md",
+		"testdata/.pi/settings.json", "examples/.continue/mcpServers/x.yaml",
+		// Tools Gortex does not integrate with: ordinary project content.
+		"crush.json", ".crush.json", ".qwen/settings.json", ".junie/mcp/mcp.json", ".trae/mcp.json",
 	} {
 		res := callFileTool(t, ctx, "write_file", srv.handleWriteFile, map[string]any{"path": path, "content": "ok\n"})
 		txt, _ := singleTextContent(res)

@@ -210,6 +210,12 @@ func parseGitConfigValue(raw string) string {
 // refused at a project root. A pattern ending in "**" covers everything
 // beneath that directory; a component with glob characters ("*",
 // "*.code-workspace") is matched with path.Match.
+//
+// The list covers the tools Gortex integrates with (internal/agents): a new
+// adapter's project config belongs here, which
+// TestAgentWritesRefuseEveryAdapterProjectConfig checks. Configuration of
+// tools Gortex does not integrate with is ordinary project content; the
+// entries for such tools are kept but are not a guarantee (SECURITY.md).
 var agentConfigFiles = [][]string{
 	{".claude", "settings.json"},
 	{".claude", "settings.local.json"},
@@ -243,7 +249,25 @@ var agentConfigFiles = [][]string{
 	{".github", "hooks", "*.json"},
 	{".idea", "runConfigurations", "**"},
 	{".codex", "config.toml"},
+	{".codex", "hooks.json"},
 	{".gemini", "settings.json"},
+	{".clinerules", "hooks", "**"}, // scripts Cline runs
+	{".continue", "mcpServers", "**"},
+	{".continue", "agents", "**"}, // whole configs, which may add MCP servers
+	{".continue", "assistants", "**"},
+	{".continue", "configs", "**"},
+	{".continue", "settings.json"}, // hooks
+	{".continue", "settings.local.json"},
+	{".continuerc.json"}, // merged into the config, MCP servers included
+	{".kilocode", "**"},  // MCP servers, config and plugins (code Kilo runs)
+	{".kilo", "**"},      // the same, under the newer name
+	{"kilo.json"},        // MCP servers, commands, permissions
+	{"kilo.jsonc"},
+	{".kimi-code", "mcp.json"},
+	{".kimi-code", "local.toml"}, // permission rules
+	{".omp", "**"},               // MCP servers, hooks, tools, extensions, the Gortex sidecar
+	{"mcp.json"},                 // Oh My Pi's portable MCP fallback
+	{".pi", "**"},                // packages, extensions, the Gortex sidecar
 	{".gortex", "providers.json"},
 }
 

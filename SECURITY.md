@@ -224,8 +224,17 @@ presence of one:
   `Makefile`, and are yours to review. Only the repository's own config is
   read: a `core.hooksPath` set in your global or system git config is not
   consulted.
-- **Agent and editor configuration that runs commands or adds tools is not
-  writable from the agent channel:**
+- **Configuration of the tools Gortex integrates with is not writable from the
+  agent channel** where it runs commands or adds tools. The guarantee covers
+  what Gortex itself runs or reads (Git, the language servers it starts, its
+  own configuration) and the project configuration of the tools it has an
+  integration for (the project-level entries in [docs/agents.md](docs/agents.md)).
+  The configuration of any other tool is ordinary project content, like a
+  `Makefile` or a script: agents can write it, you review it like any other
+  agent-authored change, and whether configuration found in a repository can be
+  trusted is for that tool to decide. A few such files are refused as well
+  today, but that is not a guarantee, and a missing entry for a tool Gortex has
+  no integration for is not a vulnerability in Gortex. The refused files are:
   `.claude/settings.json`, `.claude/settings.local.json`, anything under
   `.claude/hooks/`, `.mcp.json`, `.cursor/mcp.json`, `.cursor/hooks.json`,
   `.cursor/environment.json`, `.cursor/cli.json`, `.vscode/tasks.json`,
@@ -237,7 +246,13 @@ presence of one:
   `opencode.jsonc`, anything under `.opencode/`, `.roo/mcp.json`,
   `.amazonq/mcp.json`, `.windsurf/hooks.json`, `.aider.conf.yml`,
   `.github/hooks/*.json`, anything under `.idea/runConfigurations/`,
-  `.codex/config.toml`, `.gemini/settings.json` and
+  `.codex/config.toml`, `.codex/hooks.json`, `.gemini/settings.json`,
+  anything under `.clinerules/hooks/`, `.continue/mcpServers/`,
+  `.continue/agents/`, `.continue/assistants/` or `.continue/configs/`,
+  `.continue/settings.json`, `.continue/settings.local.json`,
+  `.continuerc.json`, anything under `.kilocode/` or `.kilo/`, `kilo.json`,
+  `kilo.jsonc`, `.kimi-code/mcp.json`, `.kimi-code/local.toml`, anything under
+  `.omp/` or `.pi/`, `mcp.json` and
   `.gortex/providers.json`, at a repository or worktree root, the session's
   checkout, or a workspace / package root (a directory with `go.mod`,
   `package.json`, `pyproject.toml`, `Cargo.toml`, …), in any case, after
@@ -271,7 +286,7 @@ presence of one:
   working directory. On Windows, a trailing dot or space and an NTFS stream
   suffix (`::$DATA`) on these names are refused like the plain name. Other files that influence what runs remain
   writable and are your responsibility to review like any agent-authored
-  change: `.envrc`, `.pre-commit-config.yaml`,
+  change: configuration of tools Gortex does not integrate with, `.envrc`, `.pre-commit-config.yaml`,
   `.github/workflows/`, `Makefile` and other build files (build-running
   language servers are off unless you turn them on; see
   [Language servers and repository build code](#language-servers-and-repository-build-code)),
