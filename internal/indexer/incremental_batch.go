@@ -3443,6 +3443,7 @@ func (idx *Indexer) evictFileIncrementalRaw(relPath string) forcedFileEviction {
 		return forcedFileEviction{result: result, batch: batch}
 	}
 	invalidation.Files = appendUniqueSorted(invalidation.Files, parked...)
+	idx.refreshManifestModules(nil, []string{relPath})
 	graphPath := idx.prefixPath(relPath)
 	idx.removeIncrementalContractsForFile(graphPath, &invalidation)
 	invalidation.Files = appendUniqueSorted(invalidation.Files, dependencyFiles...)

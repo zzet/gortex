@@ -28,7 +28,7 @@ type manifestRequirements struct {
 // parsers an index reads them with. One that is absent, unreadable or does not
 // parse requires nothing here, as it does there.
 func targetModuleLinks(req BuildRequest) *moduleLinks {
-	links := &moduleLinks{byPath: make(map[string][]string)}
+	links := newModuleLinks()
 	for _, m := range rootManifests() {
 		if _, err := req.Target.Stat(m.path); err != nil {
 			continue
@@ -40,17 +40,25 @@ func targetModuleLinks(req BuildRequest) *moduleLinks {
 		if err != nil {
 			continue
 		}
-		specs := m.parse(data)
-		if len(specs) == 0 {
-			continue
-		}
-		requirements := manifestRequirements{specs: modules.SpecsByPath(specs)}
-		if m.ownPathFromSrc != nil {
-			requirements.own = m.ownPathFromSrc(data)
-		}
-		links.manifests = append(links.manifests, requirements)
+		links.add(m, data, m.parse(data))
 	}
 	return links
+}
+
+func newModuleLinks() *moduleLinks {
+	return &moduleLinks{byPath: make(map[string][]string)}
+}
+
+// add records what one manifest requires.
+func (l *moduleLinks) add(m rootManifest, src []byte, specs []modules.Spec) {
+	if len(specs) == 0 {
+		return
+	}
+	requirements := manifestRequirements{specs: modules.SpecsByPath(specs)}
+	if m.ownPathFromSrc != nil {
+		requirements.own = m.ownPathFromSrc(src)
+	}
+	l.manifests = append(l.manifests, requirements)
 }
 
 // of returns the module nodes importPath is linked to, sorted. There can be
@@ -70,6 +78,41 @@ func (l *moduleLinks) of(importPath string) []string {
 	ids = slices.Compact(ids)
 	l.byPath[importPath] = ids
 	return ids
+}
+
+// importLinkReader reads the stored edges of a batch of import nodes.
+type importLinkReader interface {
+	GetOutEdgesByNodeIDs(ids []string) map[string][]*graph.Edge
+}
+
+// diff compares the module links r stores for imports with the ones they are
+// to have: stale are the stored links to drop, missing the ones to add.
+func (l *moduleLinks) diff(r importLinkReader, imports []*graph.Node) (stale, missing []*graph.Edge) {
+	ids := make([]string, len(imports))
+	for i, node := range imports {
+		ids[i] = node.ID
+	}
+	stored := r.GetOutEdgesByNodeIDs(ids)
+	for _, node := range imports {
+		importPath, _ := node.Meta["path"].(string)
+		want := l.of(importPath)
+		var have []string
+		for _, edge := range stored[node.ID] {
+			switch {
+			case edge == nil || edge.Kind != graph.EdgeDependsOnModule:
+			case slices.Contains(want, edge.To):
+				have = append(have, edge.To)
+			default:
+				stale = append(stale, edge)
+			}
+		}
+		for _, moduleID := range want {
+			if !slices.Contains(have, moduleID) {
+				missing = append(missing, modules.ImportLink(node, moduleID))
+			}
+		}
+	}
+	return stale, missing
 }
 
 // editsModuleLinks reports a change set that holds a root manifest whose edit
@@ -102,11 +145,7 @@ func (b *SparseGenerationBuilder) collectRelinkedImporters(
 		return nil
 	}
 	links := targetModuleLinks(req)
-	type importLink struct {
-		id, file string
-		want     []string
-	}
-	var imports []importLink
+	var imports []*graph.Node
 	for node := range req.Base.NodesByKind(graph.KindImport) {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -117,29 +156,15 @@ func (b *SparseGenerationBuilder) collectRelinkedImporters(
 		if _, owned := builderRelPath(req.RepoPrefix, node.FilePath); !owned {
 			continue
 		}
-		importPath, _ := node.Meta["path"].(string)
-		imports = append(imports, importLink{id: node.ID, file: node.FilePath, want: links.of(importPath)})
+		imports = append(imports, node)
 	}
 	for batch := range slices.Chunk(imports, moduleLinkReadBatch) {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		ids := make([]string, len(batch))
-		for i, link := range batch {
-			ids[i] = link.id
-		}
-		stored := req.Base.GetOutEdgesByNodeIDs(ids)
-		for _, link := range batch {
-			var have []string
-			for _, edge := range stored[link.id] {
-				if edge != nil && edge.Kind == graph.EdgeDependsOnModule {
-					have = append(have, edge.To)
-				}
-			}
-			slices.Sort(have)
-			if !slices.Equal(slices.Compact(have), link.want) {
-				out[link.file] = struct{}{}
-			}
+		stale, missing := links.diff(req.Base, batch)
+		for _, link := range append(stale, missing...) {
+			out[link.FilePath] = struct{}{}
 		}
 	}
 	return ctx.Err()

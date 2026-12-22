@@ -2,6 +2,7 @@ package indexer
 
 import (
 	"path/filepath"
+	"slices"
 
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/modules"
@@ -18,7 +19,8 @@ import (
 // surviving import and a newly added one alike. The same link is applied here
 // to the fresh import nodes against the manifests as they are on disk now;
 // LinkImportsIn is a pure function of (import path, manifest specs), so the row
-// is the whole index's row. A manifest edit is refreshed by its own path.
+// is the whole index's row. An edit of a manifest itself is
+// refreshManifestModules' work.
 func (idx *Indexer) relinkImportNodesToModules(nodes []*graph.Node) {
 	if idx == nil || idx.rootPath == "" || !idx.config.Coverage.IsEnabled("modules") {
 		return
@@ -46,5 +48,51 @@ func (idx *Indexer) relinkImportNodesToModules(nodes []*graph.Node) {
 			own = m.ownPathFromSrc(src)
 		}
 		modules.LinkImportsIn(idx.graph, imports, specs, own)
+	}
+}
+
+// refreshManifestModules gives the index the module rows a whole index gives
+// it, after a batch that saved (absolute paths) or deleted (repo-relative
+// paths) a root manifest.
+//
+// Such a batch evicts everything stored at the manifest's path, the nodes of
+// the modules it requires among them, and re-adds only what the file's
+// extractor emits. The imports of the files it did not touch keep their link
+// to the version the old manifest named, or lose it with the module's node.
+//
+// Every manifest's rows are written again, in a whole index's order: a module
+// two manifests name is stored at the later one's path, so either's eviction
+// takes it from both. go.mod's are left out. No other manifest shares its
+// modules, and refreshIncrementalContractManifests has written them.
+func (idx *Indexer) refreshManifestModules(saved, deleted []string) {
+	if idx == nil || idx.rootPath == "" || !idx.config.Coverage.IsEnabled("modules") {
+		return
+	}
+	manifests := rootManifests()
+	isManifest := func(rel string) bool {
+		return slices.ContainsFunc(manifests, func(m rootManifest) bool { return m.path == rel })
+	}
+	if !slices.ContainsFunc(deleted, isManifest) && !slices.ContainsFunc(saved, func(path string) bool {
+		return isManifest(filepath.Base(path)) && isManifest(idx.relKey(path))
+	}) {
+		return
+	}
+	links := newModuleLinks()
+	for _, m := range manifests {
+		src, err := idx.readFileContent(filepath.Join(idx.rootPath, m.path))
+		if err != nil {
+			continue
+		}
+		specs := m.parse(src)
+		if m.path != goModPath {
+			idx.addManifestModules(m.path, src, specs)
+		}
+		links.add(m, src, specs)
+	}
+	idx.extractPackageWorkspace()
+	for batch := range slices.Chunk(idx.repoImportNodes(), moduleLinkReadBatch) {
+		stale, missing := links.diff(idx.graph, batch)
+		graph.RemoveEdgesExact(idx.graph, stale)
+		idx.graph.AddBatch(nil, missing)
 	}
 }
