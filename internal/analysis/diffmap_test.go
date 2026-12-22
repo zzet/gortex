@@ -1469,3 +1469,37 @@ func BenchmarkMapGitWorktreeChangesUnstaged(b *testing.B) {
 		}
 	}
 }
+
+func TestMapGitWorktreeChangesContextInUntrackedSubfolder(t *testing.T) {
+	dir := t.TempDir()
+	gitIn(t, dir, "init")
+	root := filepath.Join(dir, "new")
+	write := func(rel string) {
+		t.Helper()
+		abs := filepath.Join(root, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(abs), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(abs, []byte("package p\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(dir, ".gitignore"), []byte("deps/\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	gitIn(t, dir, "add", ".gitignore")
+	gitIn(t, dir, "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-m", "base")
+	write("top.go")
+	write("pkg/nested.go")
+	for i := range maxUntrackedDirScanEntries + 1 {
+		write(fmt.Sprintf("pkg/deps/%d.go", i))
+	}
+
+	res, err := MapGitWorktreeChangesContext(context.Background(), nil, root, "", "unstaged", "HEAD")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, want := strings.Join(res.ChangedFiles, ","), "pkg/nested.go,top.go"; got != want || res.UntrackedTruncated {
+		t.Fatalf("ChangedFiles = %q (truncated %v), want %q", got, res.UntrackedTruncated, want)
+	}
+}
