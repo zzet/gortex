@@ -119,6 +119,19 @@ func TestResolveFilePath_WorkspaceRelativeNestedWorktree(t *testing.T) {
 		require.Equal(t, filepath.Join(root, ".worktrees", "foreign", "lib.go"), abs)
 	})
 
+	t.Run("parent segments after the sibling cannot leave the root", func(t *testing.T) {
+		_, _, err := srv.resolveFilePath(ctx, prefix+"/.worktrees/feature/../../../x")
+		require.ErrorIs(t, err, errPathEscape)
+	})
+
+	t.Run("symlinked session directory reaches the sibling checkout", func(t *testing.T) {
+		link := filepath.Join(t.TempDir(), "link")
+		require.NoError(t, os.Symlink(workspace, link))
+		abs, _, err := srv.resolveFilePath(WithSessionCWD(context.Background(), link), prefix+"/.worktrees/feature/README.md")
+		require.NoError(t, err)
+		require.Equal(t, resolvePath(t, filepath.Join(feature, "README.md")), resolvePath(t, abs))
+	})
+
 	t.Run("no session directory keeps the old resolution", func(t *testing.T) {
 		abs, _, err := srv.resolveFilePath(context.Background(), prefix+"/.worktrees/feature/README.md")
 		require.NoError(t, err)
@@ -126,21 +139,60 @@ func TestResolveFilePath_WorkspaceRelativeNestedWorktree(t *testing.T) {
 	})
 }
 
-func TestResolveFilePath_WorkspaceRelativeAlias(t *testing.T) {
+// The repository folder itself holds a .git file that points at .bare, so it is not a sibling checkout.
+func TestResolveFilePath_BareRepositoryBehindGitFile(t *testing.T) {
 	srv, _ := newWorktreeMCPServer(t)
 	workspace := t.TempDir()
-	for name, prefix := range map[string]string{".ai": "ai-docs", "web": "web"} {
-		root := filepath.Join(workspace, name)
-		gitInitWorktreeRepo(t, root)
-		trackRepoPrefix(t, srv, map[string]any{"path": root, "name": prefix})
-	}
+	seed := filepath.Join(t.TempDir(), "seed")
+	gitInitWorktreeRepo(t, seed)
+	repo := filepath.Join(workspace, "web")
+	gitInit(t, workspace, "clone", "-q", "--bare", "--", seed, filepath.Join(repo, ".bare"))
+	require.NoError(t, os.WriteFile(filepath.Join(repo, ".git"), []byte("gitdir: ./.bare\n"), 0o644))
+	mainCheckout := filepath.Join(repo, ".worktrees", "main")
+	gitInit(t, repo, "worktree", "add", "-q", mainCheckout, "main")
+	prefix, _ := trackRepoPrefix(t, srv, map[string]any{"path": mainCheckout, "name": "web"})
 	ctx := WithSessionCWD(context.Background(), workspace)
+
 	for _, file := range []string{"lib.go", "new.md"} {
-		abs, rel, err := srv.resolveFilePath(ctx, ".ai/"+file)
+		abs, _, err := srv.resolveFilePath(ctx, prefix+"/"+file)
 		require.NoError(t, err)
-		require.Equal(t, filepath.Join(workspace, ".ai", file), abs)
-		require.Equal(t, "ai-docs/"+file, rel)
+		require.Equal(t, filepath.Join(resolvePath(t, mainCheckout), file), filepath.Join(resolvePath(t, filepath.Dir(abs)), file))
 	}
-	_, _, err := srv.resolveFilePath(ctx, "lib.go")
-	require.Error(t, err)
+
+	// A nested .git file that is not a linked worktree does not name a sibling either.
+	pointer := filepath.Join(repo, ".worktrees", "pointer")
+	require.NoError(t, os.MkdirAll(pointer, 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(pointer, ".git"), []byte("gitdir: ../../.bare\n"), 0o644))
+	abs, _, err := srv.resolveFilePath(ctx, prefix+"/.worktrees/pointer/lib.go")
+	require.NoError(t, err)
+	require.Equal(t, resolvePath(t, mainCheckout)+"/.worktrees/pointer", resolvePath(t, filepath.Dir(filepath.Dir(filepath.Dir(abs))))+"/.worktrees/pointer")
+}
+
+func TestResolveFilePath_NonBareMainCheckout(t *testing.T) {
+	srv, _ := newWorktreeMCPServer(t)
+	workspace := t.TempDir()
+	repo := filepath.Join(workspace, "web")
+	gitInitWorktreeRepo(t, repo)
+	prefix, _ := trackRepoPrefix(t, srv, map[string]any{"path": repo, "name": "web"})
+	root, ok := srv.multiIndexer.RepoRoot(prefix)
+	require.True(t, ok)
+
+	abs, _, err := srv.resolveFilePath(WithSessionCWD(context.Background(), workspace), prefix+"/lib.go")
+	require.NoError(t, err)
+	require.Equal(t, filepath.Join(root, "lib.go"), abs)
+}
+
+func TestResolveFilePath_LinkedWorktreeNamedLikeTheRepository(t *testing.T) {
+	srv, _ := newWorktreeMCPServer(t)
+	workspace := t.TempDir()
+	repo := filepath.Join(t.TempDir(), "web")
+	gitInitWorktreeRepo(t, repo)
+	gitInit(t, repo, "worktree", "add", "-q", "-b", "side", filepath.Join(workspace, "web"))
+	prefix, _ := trackRepoPrefix(t, srv, map[string]any{"path": repo, "name": "web"})
+	root, ok := srv.multiIndexer.RepoRoot(prefix)
+	require.True(t, ok)
+
+	abs, _, err := srv.resolveFilePath(WithSessionCWD(context.Background(), workspace), prefix+"/lib.go")
+	require.NoError(t, err)
+	require.Equal(t, filepath.Join(root, "lib.go"), abs)
 }

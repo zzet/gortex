@@ -12,7 +12,6 @@ import (
 	"math"
 	"os"
 	"path/filepath"
-	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -151,18 +150,6 @@ func (s *Server) resolveFilePath(ctx context.Context, rawPath string) (absPath, 
 				}
 				inferredRepos = filePathRepoScope{s.multiIndexer, prefixes}
 			}
-			// A workspace directory can have a different graph name, such as .ai and ai-docs.
-			if cwd := SessionCWDFromContext(ctx); filepath.IsAbs(cwd) && filepath.IsLocal(rawPath) {
-				literal := filepath.Join(cwd, rawPath)
-				repo := s.multiIndexer.RepoForFile(literal)
-				if repo != "" && slices.Contains(inferredRepos.RepoPrefixes(), repo) {
-					root, ok := inferredRepos.RepoRoot(repo)
-					if ok && root != cwd && pathContainedIn(root, cwd) && pathContainedIn(literal, root) {
-						abs, err := s.checkoutRootedPath(ctx, literal, root, repo, true)
-						return abs, s.repoRelative(literal), err
-					}
-				}
-			}
 			if soleRepo, root, ok := soleTrackedRepo(inferredRepos); ok {
 				abs := filepath.Clean(filepath.Join(root, rawPath))
 				if !pathContainedIn(abs, root) {
@@ -245,16 +232,12 @@ func siblingCheckoutPath(ctx context.Context, rawPath, prefix, rootJoined, root 
 	if literal == rootJoined || !pathContainedIn(literal, base) {
 		return "", false
 	}
-	for dir := filepath.Dir(literal); pathContainedIn(dir, base); dir = filepath.Dir(dir) {
-		info, err := os.Lstat(filepath.Join(dir, ".git"))
-		if err != nil {
-			if dir == base {
-				break
-			}
+	// base is the repository folder, never its own sibling.
+	for dir := filepath.Dir(literal); dir != base && pathContainedIn(dir, base); dir = filepath.Dir(dir) {
+		if _, err := os.Lstat(filepath.Join(dir, ".git")); err != nil {
 			continue
 		}
-		// A .git directory is a main checkout or bare repository, which the tracked root already answers for.
-		if info.IsDir() || !sameGitFamily(dir, root) {
+		if !indexer.ResolveWorktree(dir).IsWorktree || !sameGitFamily(dir, root) {
 			return "", false
 		}
 		return literal, true
