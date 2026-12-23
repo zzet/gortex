@@ -3,12 +3,15 @@ package mcp
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"sort"
 	"strings"
 
 	"github.com/mark3labs/mcp-go/mcp"
+	"github.com/mark3labs/mcp-go/server"
 
 	"github.com/zzet/gortex/internal/analysis"
 	"github.com/zzet/gortex/internal/graph"
@@ -157,7 +160,7 @@ func (s *Server) resolveDetectTarget(ctx context.Context, req mcp.CallToolReques
 func (s *Server) changeFileSymbols(ctx context.Context, raw any, args map[string]any) (string, *mcp.CallToolResult) {
 	file, ids, refusal := s.fileSymbolIDs(ctx, raw)
 	if refusal != nil {
-		return "", refusal
+		return file, refusal
 	}
 	needsJSON := false
 	for _, id := range ids {
@@ -176,7 +179,8 @@ func (s *Server) changeFileSymbols(ctx context.Context, raw any, args map[string
 
 // fileSymbolIDs resolves a file selector to the localizable definitions indexed
 // in that file, within the session scope. change.impact/guards/tests and
-// read.symbols share this resolution so both list the same symbol inventory.
+// read.symbols share this resolution so both list the same symbol inventory. A
+// file_not_indexed refusal still returns the graph path it resolved.
 func (s *Server) fileSymbolIDs(ctx context.Context, raw any) (string, []string, *mcp.CallToolResult) {
 	file, err := changeFilePath(raw)
 	if err == nil {
@@ -212,12 +216,103 @@ func (s *Server) fileSymbolIDs(ctx context.Context, raw any) (string, []string, 
 		}
 	}
 	if len(ids) == 0 {
-		return "", nil, NewStructuredErrorResult(StructuredError{
-			ErrorCode: ErrCodeFileNotIndexed,
-			Message:   fmt.Sprintf("no indexed symbols found for file %q", file),
-			Data:      map[string]any{"file": file},
+		message := fmt.Sprintf("no indexed symbols found for file %q", file)
+		data := map[string]any{"file": file}
+		if state := s.unindexedFileState(ctx, file); state != "" {
+			data["file_state"] = state
+			message += unindexedFileReason[state]
+		}
+		return file, nil, NewStructuredErrorResult(StructuredError{
+			ErrorCode: ErrCodeFileNotIndexed, Message: message, Data: data,
 		})
 	}
 	sort.Strings(ids)
 	return file, ids, nil
+}
+
+// Why a file selector found no definitions. An empty state means the server
+// could not tell, or may not say.
+const (
+	fileStateAbsent    = "absent"
+	fileStateUnindexed = "not_indexed"
+	fileStateNoSymbols = "no_symbols"
+)
+
+var unindexedFileReason = map[string]string{
+	fileStateAbsent:    "; it does not exist, so create it first or check the path",
+	fileStateUnindexed: "; it exists but is not indexed: it may be new, ignored, or in a language without an extractor",
+	fileStateNoSymbols: "; it is indexed but defines no symbols",
+}
+
+// unindexedFileState says why a graph path has no definitions. absent is a
+// claim about the working copy this request reads, so a committed tree, an
+// unresolvable path, and a repository outside the session get no state.
+func (s *Server) unindexedFileState(ctx context.Context, file string) string {
+	if requestReadsCommittedTree(ctx) {
+		return ""
+	}
+	if s.multiIndexer != nil {
+		if prefix := matchedRepoPrefix(s.multiIndexer, file); prefix == "" || s.repoPrefixInSessionScope(ctx, prefix, prefix) != nil {
+			return ""
+		}
+	}
+	if reader := s.readerFor(ctx); reader != nil {
+		nodes := reader.GetFileNodes(file)
+		for _, node := range nodes {
+			if node != nil && !s.nodeInSessionScope(ctx, node) {
+				return ""
+			}
+		}
+		if len(nodes) > 0 {
+			return fileStateNoSymbols
+		}
+	}
+	abs, _, err := s.resolveFilePath(ctx, file)
+	if err != nil {
+		return ""
+	}
+	switch _, err := os.Lstat(abs); {
+	case err == nil:
+		return fileStateUnindexed
+	case errors.Is(err, os.ErrNotExist):
+		return fileStateAbsent
+	default:
+		return ""
+	}
+}
+
+// newFileImpactHandler answers change.impact for a file that does not exist
+// yet, in the shape explain_change_impact answers in. The summary names the
+// missing file, because a mistyped path arrives here too.
+func (s *Server) newFileImpactHandler(file string) server.ToolHandlerFunc {
+	return func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		byDepth := map[int][]analysis.ImpactEntry{}
+		result := map[string]any{
+			"target_file":             file,
+			"file_state":              fileStateAbsent,
+			"risk":                    analysis.RiskLow,
+			"summary":                 fmt.Sprintf("%s does not exist yet, so no indexed code depends on it. If you meant an existing file, check the path.", file),
+			"total_affected":          0,
+			"inferred_count":          0,
+			"affected_processes":      []string{},
+			"affected_communities":    []string{},
+			"test_files":              []string{},
+			"cross_repo_impact":       false,
+			"cross_community_warning": nil,
+			"complete":                true,
+			"truncated":               false,
+			"barrier_wait_ms":         int64(0),
+			"zero_impact_warning":     "new declarations can still collide with existing names; run change.detect after creating the file",
+		}
+		applyImpactDepthPaging(result, byDepth,
+			req.GetBool("summary_only", false), req.GetInt("offset", 0), req.GetInt("limit", 100))
+		switch {
+		case s.isGCX(ctx, req):
+			return s.gcxResponseWithBudget(req)(encodeChangeImpact(result))
+		case s.isTOON(ctx, req):
+			return returnTOON(result)
+		default:
+			return s.respondJSONOrTOON(ctx, req, result)
+		}
+	}
 }

@@ -9,6 +9,7 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"sync"
@@ -431,7 +432,7 @@ func viewSelectorSchema() map[string]any {
 			object(map[string]any{
 				"kind":     kind(string(graphview.SelectorCommit)),
 				"graph_id": text("Optional dedicated graph identifier."),
-				"value":    text("Full lowercase Git object identifier."),
+				"value":    text("Lowercase Git commit id: full, or an unambiguous prefix of at least 7 digits."),
 			}, "kind", "value"),
 		},
 	}
@@ -477,6 +478,9 @@ func takeViewSelector(req *mcp.CallToolRequest) (graphview.Selector, error) {
 	if raw == nil {
 		return auto, nil
 	}
+	if err := liftViewFreshnessArgs(req, raw); err != nil {
+		return graphview.Selector{}, err
+	}
 	obj, ok := raw.(map[string]any)
 	if !ok {
 		return graphview.Selector{}, graphview.NewViewError(graphview.CodeInvalidViewSelector,
@@ -484,9 +488,12 @@ func takeViewSelector(req *mcp.CallToolRequest) (graphview.Selector, error) {
 	}
 	fields := make(map[string]string, len(obj))
 	for name, value := range obj {
+		if _, lifted := requestFreshnessArgKeys[name]; lifted {
+			continue
+		}
 		if !viewSelectorFields[name] {
 			return graphview.Selector{}, graphview.NewViewError(graphview.CodeInvalidViewSelector,
-				fmt.Sprintf("the view argument has no field %q", name))
+				fmt.Sprintf("the view argument has no field %q; it takes kind, graph_id, checkout_id, path, and value", name))
 		}
 		text, ok := value.(string)
 		if !ok {
@@ -506,6 +513,32 @@ func takeViewSelector(req *mcp.CallToolRequest) (graphview.Selector, error) {
 		}
 	}
 	return graphview.ParseSelectorWithPath(fields["kind"], fields["graph_id"], fields["checkout_id"], fields["value"], fields["path"])
+}
+
+// liftViewFreshnessArgs moves freshness knobs written inside view to the top
+// level of the request. They describe the view, so callers put them there, but
+// every reader after this point looks at the request, and view is gone by then.
+// A knob that disagrees with one sent elsewhere is refused rather than ranked.
+func liftViewFreshnessArgs(req *mcp.CallToolRequest, view any) error {
+	fields, _ := view.(map[string]any)
+	args := req.GetArguments()
+	for _, name := range requestFreshnessArgNames {
+		value, present := fields[name]
+		if !present || value == nil {
+			continue
+		}
+		if name == requireExactArgName || name == requireFreshArgName {
+			if _, ok := value.(bool); !ok {
+				return graphview.NewViewError(graphview.CodeInvalidViewSelector, fmt.Sprintf("%s must be a boolean", name))
+			}
+		}
+		if other, sent := requestRawArg(req, name); sent && other != nil && !reflect.DeepEqual(other, value) {
+			return graphview.NewViewError(graphview.CodeSelectorConflict,
+				fmt.Sprintf("view.%s disagrees with the request's own %s; send it once", name, name))
+		}
+		args[name] = value
+	}
+	return nil
 }
 
 // requestViewPolicy carries the operation-level guarantees that affect view

@@ -616,6 +616,10 @@ func (s *Server) handleFacade(ctx context.Context, facade string, req mcpgo.Call
 		s.recordFacadeTelemetry(facade, "unknown", facadeOutcomeInvalidArgument, time.Since(started))
 		return refused, nil
 	}
+	if refused := liftSearchTargetQuery(facade, input); refused != nil {
+		s.recordFacadeTelemetry(facade, facadeRequestOperation(facade, req), facadeOutcomeInvalidArgument, time.Since(started))
+		return refused, nil
+	}
 	operation := facadeRequestOperation(facade, req)
 	terminal := s.localizationFor(ctx)
 	freshLocalizeFlow := facade == "explore" && operation == "localize"
@@ -1150,6 +1154,28 @@ func refuseFacadeOpField(facade string, input map[string]any) *mcpgo.CallToolRes
 	})
 }
 
+// liftSearchTargetQuery rewrites search(target:{query}) as search(query). Other
+// facades take a query as target.query, and search has one subject, so the two
+// spellings ask the same question. The rewrite runs before anything reads the
+// request, because several readers look only at the top-level query.
+func liftSearchTargetQuery(facade string, input map[string]any) *mcpgo.CallToolResult {
+	target, _ := input["target"].(map[string]any)
+	nested, ok := target["query"].(string)
+	if facade != "search" || !ok || len(target) != 1 || strings.TrimSpace(nested) == "" {
+		return nil
+	}
+	if query, sent := input["query"]; sent && query != nil && query != "" && query != any(nested) {
+		return NewStructuredErrorResult(StructuredError{
+			ErrorCode: ErrCodeInvalidArgument,
+			Message:   "query and target.query name different searches; send query alone",
+			Data:      map[string]any{"field": "target.query", "suggested_field": "query"},
+		})
+	}
+	input["query"] = nested
+	delete(input, "target")
+	return nil
+}
+
 func (s *Server) unknownFacadeOperationMessage(ctx context.Context, facade, operation string) string {
 	message := fmt.Sprintf("unknown %s operation %q", facade, operation)
 	if facade == "workspace" && (operation == "list_files" || operation == "files") {
@@ -1384,9 +1410,17 @@ func (s *Server) invokeFacadeSpec(ctx context.Context, req mcpgo.CallToolRequest
 			return mcpgo.NewToolResultError(viewErr.Error()), nil
 		}
 	}
+	handler := legacy.handler
 	if spec.Facade == "change" && changeResolvesFileSymbols(spec.Operation) {
 		if raw, supplied := normalized["path"]; supplied {
 			file, refusal := s.changeFileSymbols(ctx, raw, normalized)
+			if refusal != nil && spec.Operation == "impact" && file != "" && s.unindexedFileState(ctx, file) == fileStateAbsent {
+				// The file is about to be created. That has an answer, so the
+				// pre-edit check does not fail on it.
+				refusal = nil
+				delete(normalized, "path")
+				handler = s.newFileImpactHandler(file)
+			}
 			if refusal != nil {
 				outcome = facadeOutcomeInvalidArgument
 				return refusal, nil
@@ -1409,7 +1443,7 @@ func (s *Server) invokeFacadeSpec(ctx context.Context, req mcpgo.CallToolRequest
 	ctx = withExplicitBudget(ctx, forwarded)
 	forwarded = s.withClientDefaultBudget(ctx, forwarded)
 	ctx, forwarded = s.reserveToolFreshnessBudget(ctx, spec.Legacy, forwarded)
-	result, err = legacy.handler(ctx, forwarded)
+	result, err = handler(ctx, forwarded)
 	if err == nil {
 		// Book the retrieval half of the savings ledger under the LEGACY tool
 		// name, so a facade call and a direct legacy call land in the same

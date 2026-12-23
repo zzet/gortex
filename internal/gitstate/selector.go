@@ -23,6 +23,10 @@ var ErrRefNotAvailableLocally = errors.New("gitstate: ref or object is not avail
 // neither.
 var ErrRefNotCommit = errors.New("gitstate: selector does not resolve to a commit")
 
+// ErrCommitAmbiguous reports that an abbreviated commit id is shared by more
+// than one commit in the local object store.
+var ErrCommitAmbiguous = errors.New("gitstate: abbreviated commit id is ambiguous")
+
 // ViewSelectorKind names the two ways a view selector points at committed
 // state. The values match the wire vocabulary the API layer validates against.
 type ViewSelectorKind string
@@ -131,6 +135,51 @@ func resolveCommitSelector(ctx context.Context, dir, oid string) (ResolvedSelect
 		return ResolvedSelector{}, fmt.Errorf("gitstate: commit %s: %w", oid, err)
 	}
 	return ResolvedSelector{CommitOID: oid, TreeOID: tree}, nil
+}
+
+// ExpandCommitOID returns the full id of the one local commit whose id starts
+// with prefix. A full id is returned as is, without running git.
+//
+// Only object ids are consulted. `rev-parse <prefix>` would prefer a branch or
+// tag of that name, so the match goes through --disambiguate, which lists
+// objects. Two commits sharing the prefix are refused, never chosen between.
+func ExpandCommitOID(ctx context.Context, repoDir, prefix string) (string, error) {
+	if isOID(prefix) {
+		return prefix, nil
+	}
+	if len(prefix) < 4 || strings.Trim(prefix, "0123456789abcdef") != "" {
+		return "", fmt.Errorf("gitstate: %q is not an abbreviated object id", prefix)
+	}
+	dir, err := absDir(repoDir)
+	if err != nil {
+		return "", fmt.Errorf("gitstate: resolve %q: %w", repoDir, err)
+	}
+	out, err := runLocalGit(ctx, dir, "rev-parse", "--disambiguate="+prefix)
+	if err != nil {
+		return "", fmt.Errorf("gitstate: expand commit %s in %s: %w", prefix, dir, err)
+	}
+	objects := strings.Fields(string(out))
+	if len(objects) == 0 {
+		return "", fmt.Errorf("gitstate: commit %s in %s: %w", prefix, dir, ErrRefNotAvailableLocally)
+	}
+	var commits []string
+	for _, oid := range objects {
+		kind, err := objectType(ctx, dir, oid)
+		if err != nil {
+			return "", fmt.Errorf("gitstate: inspect object %s in %s: %w", oid, dir, err)
+		}
+		if kind == "commit" {
+			commits = append(commits, oid)
+		}
+	}
+	switch len(commits) {
+	case 0:
+		return "", fmt.Errorf("gitstate: object %s: %w", prefix, ErrRefNotCommit)
+	case 1:
+		return commits[0], nil
+	default:
+		return "", fmt.Errorf("%w: %s matches %s", ErrCommitAmbiguous, prefix, strings.Join(commits, ", "))
+	}
 }
 
 // peelToCommit resolves oid to the commit it names, following an annotated tag

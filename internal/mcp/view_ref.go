@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"sort"
 
+	"github.com/zzet/gortex/internal/gitcmd"
 	"github.com/zzet/gortex/internal/gitstate"
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
 	"github.com/zzet/gortex/internal/graphview"
@@ -59,10 +60,19 @@ func (s *Server) viewForRefSelector(ctx context.Context, selector graphview.Sele
 			fmt.Sprintf("graph %q is %s", graphID, dedicated.State))
 	}
 
+	value := selector.Value
+	if selector.Kind == graphview.SelectorCommit {
+		// The stored view is keyed by the full id, so an abbreviation shares it
+		// and never has to be expanded again.
+		value, err = gitstate.ExpandCommitOID(gitcmd.WithClass(ctx, gitcmd.Interactive), s.repoDirForPrefix(ctx, dedicated), value)
+		if err != nil {
+			return nil, refViewError(selector, err)
+		}
+	}
 	result, err := s.lifecycle.EnsureRefView(ctx, indexer.RefViewSelection{
 		GraphID:       graphID,
 		SelectorKind:  refSelectorKind(selector.Kind),
-		SelectorValue: selector.Value,
+		SelectorValue: value,
 	})
 	if err != nil {
 		return nil, refViewError(selector, err)
@@ -241,6 +251,8 @@ func refViewError(selector graphview.Selector, err error) error {
 	switch {
 	case errors.Is(err, gitstate.ErrRefNotAvailableLocally):
 		return graphview.WrapViewError(graphview.CodeRefNotAvailableLocally, selector.String(), err)
+	case errors.Is(err, gitstate.ErrCommitAmbiguous):
+		return graphview.WrapViewError(graphview.CodeInvalidViewSelector, selector.String(), err)
 	case errors.Is(err, gitstate.ErrRefNotCommit):
 		return graphview.WrapViewError(graphview.CodeRefNotCommit, selector.String(), err)
 	case errors.Is(err, indexer.ErrRefViewStoreBusy):

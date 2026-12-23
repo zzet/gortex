@@ -401,7 +401,11 @@ legacy `options.ids` spelling.
 `impact`, `guards`, and `tests` also accept `target.file` in place of symbol
 IDs. These operations use the file's indexed definitions, not only the
 changed lines. A file without indexed symbols returns `file_not_indexed`;
-it never falls back to the whole diff. For only the changed definitions,
+it never falls back to the whole diff. Its `file_state` says why: `absent`
+(not on disk), `not_indexed`, or `no_symbols`. The exception is `impact` on
+a file that is `absent`: a file about to be created has no dependents, so
+the call succeeds with `file_state: "absent"` and `total_affected: 0`.
+Check the path if you meant an existing file. For only the changed definitions,
 pass the symbol IDs returned by `detect`.
 
 The `change` facade applies equally to mutations made through `edit`, `refactor`, `apply_patch`, an IDE, or another tool. After mutation, run `detect` and use its symbol IDs with `tests`, `guards`, and `contract`. Run `verify` before a signature mutation with the proposed signature. Use `capabilities` when an exact operation schema is needed.

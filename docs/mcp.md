@@ -1103,13 +1103,14 @@ Graph and checkout ids are opaque; `list_checkouts` (CLI: `gortex repos families
 | `base` | `graph_id` | one persisted base graph by id |
 | `worktree` | `checkout_id` or absolute root `path` | one registered checkout's automatic route, including its working-tree edits |
 | `git_ref` | `value` | the commit a **full** ref points at — under `refs/heads/`, `refs/tags/`, or `refs/remotes/` |
-| `commit` | `value` | one commit by object id — a full lowercase hex oid, 40 (SHA-1) or 64 (SHA-256) characters |
+| `commit` | `value` | one commit by object id — lowercase hex, full (40 characters for SHA-1, 64 for SHA-256) or a prefix of at least 7 that names one commit. `git_commit` is accepted as another spelling of this kind |
 
-`git_ref` and `commit` also take an optional `graph_id`. `kind`, `graph_id`, `checkout_id`, `path` and `value` are the only accepted fields, and each must be a string. A `worktree` selector accepts exactly one of `checkout_id` and `path`.
+`git_ref` and `commit` also take an optional `graph_id`. `kind`, `graph_id`, `checkout_id`, `path` and `value` are the only selector fields, and each must be a string. `require_exact`, `require_fresh`, `wait_deadline` and `freshness_scope` are also accepted inside `view`; they mean the same there as at the top level, and a value that disagrees with one sent elsewhere is refused with `selector_conflict`. A `worktree` selector accepts exactly one of `checkout_id` and `path`.
 
 Rules worth knowing before a client builds selectors:
 
-- **Full names only.** Short refs (`main`), `HEAD`, revision expressions (`main~1`, `a..b`, `x@{1}`) and abbreviated object ids are rejected — they resolve against ambient state, and a pinned view may not. Values are never trimmed: surrounding whitespace is a malformed value, not a typo.
+- **Full names only.** Short refs (`main`), `HEAD`, revision expressions (`main~1`, `a..b`, `x@{1}`) are rejected — they resolve against ambient state, and a pinned view may not. Values are never trimmed: surrounding whitespace is a malformed value, not a typo.
+- **Abbreviated commits.** A commit prefix is matched against object ids only, never against a branch or tag of the same name. A prefix that several commits share is refused with `invalid_view_selector`, listing them. The rider's `resolved_commit` is always the full id; send that to pin later calls.
 - **Multi-repo disambiguation.** A `git_ref` / `commit` selector with no `graph_id` resolves only when the session reaches exactly one repository; reaching several fails with `invalid_view_selector` naming them, so name one with `graph_id`.
 - **Scope still applies.** A `base` or `worktree` selector naming a graph or checkout outside the session's workspace is refused with `selector_out_of_scope`, and the scope check runs before the readiness check so a session cannot probe a sibling workspace's build state.
 - **Substitution is always labelled.** `exact: false` means the requested view was not served. Every fallback is read-only. Set `require_exact: true` when substitution is unacceptable.
@@ -1187,7 +1188,7 @@ Every refusal on the view path carries a stable code as the first token of the m
 
 | Code | Meaning |
 |---|---|
-| `invalid_view_selector` | malformed selector — unknown kind or field, a non-string value, a missing required field, a ref name git itself would reject, an abbreviated object id, or an unresolvable repository for a bare ref |
+| `invalid_view_selector` | malformed selector — unknown kind or field, a non-string value, a missing required field, a ref name git itself would reject, a commit prefix that is shorter than 7 digits or ambiguous, or an unresolvable repository for a bare ref |
 | `selector_conflict` | the selector carries a field its kind does not use |
 | `selector_out_of_scope` | the selector names a repository or checkout outside the caller's workspace |
 | `ref_not_commit` | the selector resolved to an object that is not a commit |

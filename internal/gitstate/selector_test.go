@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strconv"
@@ -172,4 +173,76 @@ func TestResolveViewSelectorNeverRunsGitForAShortName(t *testing.T) {
 			t.Fatalf("resolving %q ran git: %s", name, body)
 		}
 	}
+}
+
+// TestExpandCommitOID covers the abbreviated commit id: it is matched against
+// object ids only, so a branch spelled like the prefix cannot redirect it, and
+// a prefix that names something other than one commit is refused.
+func TestExpandCommitOID(t *testing.T) {
+	dir := selectorRepo(t)
+	ctx := context.Background()
+	commit := headCommit(t, dir)
+
+	git(t, dir, "commit", "--allow-empty", "-m", "second")
+	git(t, dir, "branch", commit[:7], "HEAD")
+	for _, value := range []string{commit[:7], commit[:12], commit} {
+		got, err := ExpandCommitOID(ctx, dir, value)
+		if err != nil || got != commit {
+			t.Fatalf("ExpandCommitOID(%q) = %q, %v, want %s", value, got, err, commit)
+		}
+	}
+
+	if _, err := ExpandCommitOID(ctx, dir, headTree(t, dir)[:10]); !errors.Is(err, ErrRefNotCommit) {
+		t.Errorf("a tree prefix = %v, want ErrRefNotCommit", err)
+	}
+	absent := "0000000"
+	if strings.HasPrefix(commit, absent) {
+		absent = "fffffff"
+	}
+	if _, err := ExpandCommitOID(ctx, dir, absent); !errors.Is(err, ErrRefNotAvailableLocally) {
+		t.Errorf("an unknown prefix = %v, want ErrRefNotAvailableLocally", err)
+	}
+	for _, value := range []string{"", "abc", "main", "HEAD~1", "--all", strings.ToUpper("abcdef1")} {
+		if got, err := ExpandCommitOID(ctx, dir, value); err == nil {
+			t.Errorf("ExpandCommitOID(%q) = %q, want a refusal", value, got)
+		}
+	}
+}
+
+// TestExpandCommitOIDRefusesASharedPrefix creates commits until two share four
+// digits, which takes a few hundred at most, and expects neither to be chosen.
+func TestExpandCommitOIDRefusesASharedPrefix(t *testing.T) {
+	dir := selectorRepo(t)
+	var stream strings.Builder
+	for i := range 1500 {
+		stream.WriteString("commit refs/heads/many\ncommitter T <t@example.com> " + strconv.Itoa(1700000000+i) + " +0000\ndata 0\n\n")
+	}
+	input := filepath.Join(t.TempDir(), "stream")
+	if err := os.WriteFile(input, []byte(stream.String()), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	in, err := os.Open(input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = in.Close() }()
+	cmd := exec.Command("git", "-C", dir, "fast-import", "--quiet")
+	cmd.Stdin = in
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("fast-import: %v\n%s", err, out)
+	}
+	seen := map[string]string{}
+	for _, oid := range strings.Fields(git(t, dir, "rev-list", "refs/heads/many")) {
+		other, shared := seen[oid[:4]]
+		if !shared {
+			seen[oid[:4]] = oid
+			continue
+		}
+		_, err := ExpandCommitOID(context.Background(), dir, oid[:4])
+		if !errors.Is(err, ErrCommitAmbiguous) || !strings.Contains(err.Error(), oid) || !strings.Contains(err.Error(), other) {
+			t.Fatalf("shared prefix %s = %v, want ErrCommitAmbiguous naming %s and %s", oid[:4], err, oid, other)
+		}
+		return
+	}
+	t.Fatal("no two of 1500 commits share four digits")
 }
