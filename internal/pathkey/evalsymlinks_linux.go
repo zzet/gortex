@@ -11,6 +11,8 @@ import (
 
 // openat2Unavailable latches when the kernel (before 5.6) or a seccomp
 // profile rejects openat2 itself, so later calls go straight to the walk.
+// Older container profiles answer EPERM, not ENOSYS. A path the caller may not
+// search answers EACCES, which says nothing about the call.
 var openat2Unavailable atomic.Bool
 
 func evalSymlinksPlain(path string) (string, bool) {
@@ -39,7 +41,7 @@ func noSymlinks(path string) bool {
 		if errors.Is(err, unix.EINTR) {
 			continue
 		}
-		if errors.Is(err, unix.ENOSYS) {
+		if errors.Is(err, unix.ENOSYS) || errors.Is(err, unix.EPERM) {
 			openat2Unavailable.Store(true)
 		}
 		return false

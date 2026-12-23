@@ -642,6 +642,11 @@ type SparseGenerationBuilder struct {
 	// claimed base copy that yielded, in place of claimedBaseCopyRetryBackoff.
 	// Production never sets it.
 	copyRetryBackoff []time.Duration
+	// copyRetryQuiet and copyRetryWaitLimit are test seams for
+	// claimedBaseCopyRetryQuiet and claimedBaseCopyRetryWaitLimit. Production
+	// leaves them zero.
+	copyRetryQuiet     time.Duration
+	copyRetryWaitLimit time.Duration
 	// Tests may observe a committed withdrawal with the writer released.
 	withdrawalCommitted func(*store_sqlite.Store) error
 	// Tests may observe commit-layer post-pass stage boundaries.

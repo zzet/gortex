@@ -214,6 +214,9 @@ var toolCapabilityOverrides = map[string][]graphview.CapabilityID{
 	// An analyzer with a producer of its own behind it: near-duplicate
 	// detection is a whole-corpus statistic, not a walk of the graph.
 	"find_clones": {graphview.CapSyntaxGraph, graphview.CapSimilarity},
+	// A change record is session state, but its report is read from the graph
+	// like those of the change family.
+	"change_session": analysisCapabilities,
 }
 
 // legacyFacadeOnce memoizes the legacy-tool → facade index. The operation

@@ -345,6 +345,27 @@ func (p *capabilityPrior) merge(other *capabilityPrior) *capabilityPrior {
 	return p
 }
 
+// hierarchyNow is the hierarchy rows, each moved by as many lines as the save
+// moved the type or method it belongs to.
+func (p *capabilityPrior) hierarchyNow(g graph.Store) []*graph.Edge {
+	ids := make([]string, 0, len(p.hierarchy))
+	for _, edge := range p.hierarchy {
+		ids = append(ids, edge.From)
+	}
+	nodes := g.GetNodesByIDs(ids)
+	rows := make([]*graph.Edge, 0, len(p.hierarchy))
+	for _, edge := range p.hierarchy {
+		start, known := p.starts[edge.From]
+		if node := nodes[edge.From]; known && node != nil && node.StartLine != start {
+			moved := *edge
+			moved.Line += node.StartLine - start
+			edge = &moved
+		}
+		rows = append(rows, edge)
+	}
+	return rows
+}
+
 // followedBy is the prior of two mutations whose derived pass runs once, after
 // both: p was captured before the first and next before the second. The
 // derived rows the first evicted were not back when next was captured, so p's

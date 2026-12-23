@@ -120,6 +120,7 @@ func TestDiffResultNarrow(t *testing.T) {
 }
 
 func TestCompareSignature(t *testing.T) {
+	g := graph.New()
 	node := func(signature string) *graph.Node {
 		return &graph.Node{ID: "a.go::F", Name: "F", Kind: graph.KindFunction, FilePath: "a.go", Language: "go",
 			Meta: map[string]any{"signature": signature}}
@@ -133,9 +134,9 @@ func TestCompareSignature(t *testing.T) {
 		{"func F(a int) error", "func F(a int, b string) error", SignatureDifferent},
 		{"", "func F()", SignatureUnknown},
 	} {
-		require.Equal(t, tc.want, CompareSignature(node(tc.indexed), tc.proposed), "%s against %s", tc.proposed, tc.indexed)
+		require.Equal(t, tc.want, CompareSignature(g, node(tc.indexed), tc.proposed), "%s against %s", tc.proposed, tc.indexed)
 	}
-	require.True(t, SameParameters(node("func (a *A) F(x int)"), node("func (b B) F(y int) error")), "receivers may differ")
-	require.False(t, SameParameters(node("func F(a int)"), node("func F(a string)")))
-	require.False(t, SameParameters(node(""), node("func F()")), "a missing signature is not an empty one")
+	require.True(t, SameParameters(g, node("func (a *A) F(x int)"), node("func (b B) F(y int) error")), "receivers may differ")
+	require.False(t, SameParameters(g, node("func F(a int)"), node("func F(a string)")))
+	require.False(t, SameParameters(g, node(""), node("func F()")), "a missing signature is not an empty one")
 }

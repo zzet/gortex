@@ -4,6 +4,7 @@ package mcp
 
 import (
 	"encoding/json"
+	"strings"
 	"testing"
 
 	mcplib "github.com/mark3labs/mcp-go/mcp"
@@ -15,6 +16,81 @@ import (
 	"github.com/zzet/gortex/internal/indexer"
 	"github.com/zzet/gortex/internal/query"
 )
+
+func TestReviewDiffContextScopeSelection(t *testing.T) {
+	dir, run, write := initDiffBudgetRepo(t)
+	write("feature.go", "package p\n\nfunc Feature() int { return 1 }\n")
+	write("guide.md", "# Published guide\n")
+	run("add", ".")
+	run("commit", "-m", "base")
+	write("feature.go", "package p\n\nfunc Feature() int { return 2 }\n")
+	run("commit", "-am", "feature")
+	write("staged.go", "package p\n\nfunc Staged() {}\n")
+	run("add", "staged.go")
+	write("guide.md", "# Unrelated working notes\n")
+	srv := indexedSiblingServer(t, dir)
+
+	call := func(t *testing.T, scope, base string) *mcplib.CallToolResult {
+		t.Helper()
+		options := map[string]any{"max_tokens": 1900}
+		args := map[string]any{
+			"operation": "diff_context",
+			"options":   options,
+			"output":    map[string]any{"format": "json"},
+		}
+		if base != "" {
+			options["base_ref"] = base
+		}
+		if scope != "" {
+			args["source"] = map[string]any{"scope": scope}
+		}
+		res, err := srv.handleFacade(t.Context(), "review", makeReq("review", args))
+		require.NoError(t, err)
+		return res
+	}
+
+	for _, tc := range []struct {
+		name, scope, base string
+		wantFiles         []string
+	}{
+		{"implicit compare", "", "HEAD^", []string{"feature.go"}},
+		{"padded ref", "", "  HEAD^\t", []string{"feature.go"}},
+		{"blank ref", "", " \t ", []string{"guide.md"}},
+		{"blank ref with staged scope", "staged", " ", []string{"staged.go"}},
+		{"explicit compare", "compare", "HEAD^", []string{"feature.go"}},
+		{"compare defaults to main at HEAD", "compare", "", nil},
+		{"default", "", "", []string{"guide.md"}},
+		{"unstaged", "unstaged", "", []string{"guide.md"}},
+		{"staged", "staged", "", []string{"staged.go"}},
+		{"all", "all", "", []string{"guide.md", "staged.go"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			res := call(t, tc.scope, tc.base)
+			require.False(t, res.IsError, toolText(res))
+			var got struct {
+				Files []diffFileGroup `json:"files"`
+			}
+			require.NoError(t, json.Unmarshal([]byte(toolText(res)), &got))
+			var paths []string
+			for _, file := range got.Files {
+				paths = append(paths, file.FilePath)
+			}
+			require.ElementsMatch(t, tc.wantFiles, paths)
+			if strings.TrimSpace(tc.base) != "" {
+				require.Len(t, got.Files[0].Symbols, 1)
+				require.Equal(t, "Feature", got.Files[0].Symbols[0].Name)
+			}
+		})
+	}
+
+	for _, scope := range []string{"unstaged", "staged", "all"} {
+		res := call(t, scope, "main")
+		require.True(t, res.IsError, scope)
+		require.Contains(t, toolText(res), "base_ref")
+		require.Contains(t, toolText(res), "compare")
+	}
+	require.True(t, call(t, "typo", "").IsError, "an unknown scope must not fall back to unstaged")
+}
 
 func TestDiffContextCapCountsDeclarationsAndReportsOmittedFiles(t *testing.T) {
 	for _, tc := range []struct {

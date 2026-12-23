@@ -110,8 +110,8 @@ func (c *CheckoutCoordinator) capturePhysicalBatch(ctx context.Context, checkout
 		lease.byValue = dirs.ConfirmsPinnedHead(pinned.HeadRef, pinned.HeadCommit)
 	}
 	if !lease.byValue {
-		// Windows rechecks HEAD with a second Git sample. On platforms with
-		// change stamps, CaptureHeadEvidence must precede the HEAD sample.
+		// Windows has no change stamps and rechecks HEAD with a second Git
+		// sample, so the first one can share the marker's process.
 		if runtime.GOOS == "windows" {
 			dirs, combinedHead, combinedHeadReady = gitstate.ResolveFamilyMarkerAndHead(ctx, root)
 		}
@@ -144,14 +144,14 @@ func (c *CheckoutCoordinator) capturePhysicalBatch(ctx context.Context, checkout
 		return lease, ctx.Err()
 	}
 	lease.head = dirs.CaptureHeadEvidence()
-	var head gitstate.HEADState
-	if combinedHeadReady {
-		head = combinedHead
-	} else {
+	head := combinedHead
+	if !combinedHeadReady || lease.head.Usable() {
+		// A usable stamp proves only samples taken after it, and nothing
+		// samples HEAD again below.
 		head, err = gitstate.SampleHEAD(ctx, root)
-	}
-	if err != nil {
-		return lease, physicalBatchWitnessError(ctx, err)
+		if err != nil {
+			return lease, physicalBatchWitnessError(ctx, err)
+		}
 	}
 	if !lease.head.Usable() {
 		again, err := gitstate.SampleHEAD(ctx, root)
