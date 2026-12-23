@@ -351,11 +351,8 @@ func TestOvertakenBodyCoversItsTicketAfterReplace(t *testing.T) {
 func TestContinuousEditsStillCatchUp(t *testing.T) {
 	const (
 		force = 300 * time.Millisecond
-		// slack is what a slow machine may need beyond the bound: the hold in
-		// progress, then the catch-up itself.
-		slack = 5 * time.Second
 		// Without the bound no relations complete before the edits stop.
-		limit = 20 * time.Second
+		limit = 60 * time.Second
 	)
 	// Enough calls that a catch-up outlasts the gap between two saves, so a
 	// newer edit is always queued when one may start.
@@ -371,43 +368,46 @@ func TestContinuousEditsStillCatchUp(t *testing.T) {
 	f.watcher.catchupBudget, f.watcher.catchupForce = time.Nanosecond, force
 	type landed struct {
 		save int
-		wait time.Duration
 		err  error
 	}
-	results := make(chan landed, 10_000)
-	var worst time.Duration
-	completed := 0
+	results := make(chan landed, 100_000)
+	saves, rounds, next, completed := 0, 0, 0, 0
+	// waited is the most catch-ups that completed from a save up to its own.
+	// It is counted in catch-ups, not in seconds: how long one takes depends on
+	// the machine.
+	waited := 0
+	var savedIn []int // the rounds completed when each save was made
 	take := func(result landed) {
 		require.NoError(t, result.err)
-		worst = max(worst, result.wait)
 		completed++
+		if result.save >= next {
+			// A round is the completion of a save newer than the last round.
+			rounds, next = rounds+1, saves+1
+		}
+		waited = max(waited, rounds-savedIn[result.save])
 	}
-	saves, rounds, next := 0, 0, 0
 	for began := time.Now(); rounds < 3; saves++ {
 		if time.Since(began) >= limit {
 			require.FailNow(t, "relations waited for the edits to stop", "%d of %d saves complete\n%s", completed, saves, f.catchupProgress("main.go"))
 		}
-		save, ticket, saved := saves, f.save(t, "main.go", file(saves+1)), time.Now()
+		savedIn = append(savedIn, rounds)
+		save, ticket := saves, f.save(t, "main.go", file(saves+1))
 		go func() {
 			result := <-ticket.Done
-			results <- landed{save, time.Since(saved), result.Err}
+			results <- landed{save, result.Err}
 		}()
 		time.Sleep(time.Millisecond)
 		for len(results) > 0 {
-			result := <-results
-			take(result)
-			if result.save >= next {
-				// A round is the completion of a save newer than the last round.
-				rounds, next = rounds+1, saves+1
-			}
+			take(<-results)
 		}
 	}
 	during := completed
 	for completed < saves {
 		take(<-results)
 	}
-	t.Logf("%d saves, %d complete before the edits stopped, worst %s", saves, during, worst)
-	require.Less(t, worst, force+slack)
+	t.Logf("%d saves, %d complete before the edits stopped, longest wait %d catch-ups", saves, during, waited)
+	// The catch-up in progress when the save was made, then the save's own.
+	require.LessOrEqual(t, waited, 2)
 	callers := []string{fmt.Sprintf("Call%d", saves)}
 	for i := range old {
 		callers = append(callers, fmt.Sprintf("Old%d", i))
