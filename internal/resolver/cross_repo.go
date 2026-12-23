@@ -2059,6 +2059,24 @@ func (u crossRepoEdgeUndo) restore() {
 
 func (cr *CrossRepoResolver) resolveEdge(e *graph.Edge, stats *CrossRepoStats, batch *[]graph.EdgeReindex) (demotedGoFile string) {
 	oldTo := e.To
+	if target, byName := graph.ReplacedTarget(e); target != "" {
+		if node := cr.cachedGetNode(target); node != nil {
+			graph.RebindReplacedTarget(e)
+			stats.Resolved++
+			if e.CrossRepo {
+				stats.CrossRepoEdges++
+				stats.ByRepo[node.RepoPrefix]++
+			}
+			*batch = append(*batch, graph.EdgeReindex{Edge: e, OldTo: oldTo})
+			return ""
+		}
+		if byName == "" {
+			stats.Unresolved++
+			return ""
+		}
+		// The target is gone: from here on it is a reference by name.
+		e.To = byName
+	}
 	// Shared with the master resolver: a derived tests clone is never
 	// bound independently on any path (see resolutionExempt).
 	if resolutionExempt(e) {
@@ -2118,6 +2136,9 @@ func (cr *CrossRepoResolver) resolveEdge(e *graph.Edge, stats *CrossRepoStats, b
 	}
 
 	if e.To != oldTo {
+		if target, _ := graph.ReplacedTarget(e); target != "" && !graph.IsUnresolvedTarget(e.To) {
+			graph.ClearReplacedTarget(e)
+		}
 		if !graph.IsUnresolvedTarget(e.To) && e.Meta != nil {
 			if _, has := e.Meta["guard_reverted"]; has {
 				e.Meta = maps.Clone(e.Meta)
@@ -2127,6 +2148,32 @@ func (cr *CrossRepoResolver) resolveEdge(e *graph.Edge, stats *CrossRepoStats, b
 		*batch = append(*batch, graph.EdgeReindex{Edge: e, OldTo: oldTo})
 	}
 	return demotedGoFile
+}
+
+// ResolveReplacedReferences binds the links that were parked while the whole
+// repository of their target was replaced (graph.ParkReplacedTarget).
+func (cr *CrossRepoResolver) ResolveReplacedReferences(edges []*graph.Edge) *CrossRepoStats {
+	stats := &CrossRepoStats{ByRepo: make(map[string]int)}
+	if len(edges) == 0 {
+		return stats
+	}
+	seen := make(map[string]struct{})
+	var files []string
+	for _, e := range edges {
+		if _, dup := seen[e.FilePath]; !dup && e.FilePath != "" {
+			seen[e.FilePath] = struct{}{}
+			files = append(files, e.FilePath)
+		}
+	}
+	cr.mu.Lock()
+	defer cr.mu.Unlock()
+	bridge := cr.beginRetryBridgeLocked(cr.retryOptsForFilesLocked(files), func() bool { return stats.WriteRefused })
+	defer bridge.finish()
+	stats = cr.resolveScopedLocked(edges)
+	if !stats.WriteRefused && DetectCrossRepoEdgesForFiles(cr.graph, files) > 0 {
+		stats.mutated = true
+	}
+	return stats
 }
 
 // filterLiveReindex validates a resolved batch before applying it on the
@@ -2189,7 +2236,7 @@ func (cr *CrossRepoResolver) filterLiveReindexWithUndo(batch []graph.EdgeReindex
 // target-liveness guard must not treat its absence as an evicted candidate).
 func isSyntheticResolveTarget(to string) bool {
 	return strings.HasPrefix(to, "external::") || strings.HasPrefix(to, "extern::") ||
-		strings.HasPrefix(to, "dep::") || graph.IsStdlibStub(to)
+		strings.HasPrefix(to, "dep::") || graph.IsStdlibStub(to) || graph.IsUnresolvedTarget(to)
 }
 
 // resolveChunkEnabled reports whether the global resolve passes process their

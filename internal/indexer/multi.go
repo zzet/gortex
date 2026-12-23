@@ -3704,7 +3704,6 @@ func (mi *MultiIndexer) indexRepoRaw(repoPrefix string, reporter progress.Report
 	if err := idx.beginRepoReplacement(withReplacementIndex(context.Background()), mi.graph); err != nil {
 		return nil, err
 	}
-	restubGoModuleRepoIncoming(mi.graph, repoPrefix)
 	if _, _, err := evictRepoCurrentGeneration(mi.graph, repoPrefix); err != nil {
 		return nil, err
 	}

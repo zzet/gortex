@@ -425,7 +425,7 @@ func (mi *MultiIndexer) purgeRepositoryPayloadStorage(ctx context.Context, repoP
 		if err := restubTrackedNpmRepoIncoming(mi.graph, repoPrefix); err != nil {
 			return result, err
 		}
-		result.parkedGoCalls = restubGoModuleRepoIncoming(mi.graph, repoPrefix)
+		result.parkedGoCalls = parkRepoIncoming(mi.graph, repoPrefix)
 		if purger, ok := mi.graph.(interface{ PurgeRepo(string) error }); ok {
 			err = purger.PurgeRepo(repoPrefix)
 		} else {

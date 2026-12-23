@@ -3,6 +3,7 @@ package indexer
 import (
 	"context"
 	"errors"
+	"iter"
 	"path/filepath"
 	"slices"
 	"sort"
@@ -961,6 +962,71 @@ func (mi *MultiIndexer) resolveIncomingGoModulesTracked(repo string) (bool, erro
 	return changed, nil
 }
 
+// resolveReplacedReferences binds the links other repositories keep into repo
+// that were parked while its rows were replaced or while it was untracked. The
+// scan reads the unresolved rows that carry the parking mark.
+func (mi *MultiIndexer) resolveReplacedReferences(ctx context.Context, repo string) bool {
+	if mi.graph == nil {
+		return false
+	}
+	cr := mi.newCrossRepoResolver()
+	var page []*graph.Edge
+	changed := false
+	flush := func() {
+		if len(page) > 0 && cr.ResolveReplacedReferences(page).Resolved > 0 {
+			changed = true
+		}
+		page = page[:0]
+	}
+	for edge := range unresolvedEdgesWithMeta(ctx, mi.graph, graph.ReplacedTargetMeta) {
+		if target, _ := graph.ReplacedTarget(edge); graph.RepoPrefixOfID(target) != repo {
+			continue
+		}
+		if page = append(page, edge); len(page) == 2048 {
+			flush()
+		}
+	}
+	flush()
+	return changed
+}
+
+// unresolvedEdgesWithMeta streams the unresolved edges whose metadata holds key.
+func unresolvedEdgesWithMeta(ctx context.Context, store graph.Store, key string) iter.Seq[*graph.Edge] {
+	return func(yield func(*graph.Edge) bool) {
+		has := func(e *graph.Edge) bool { return e != nil && e.Meta != nil && e.Meta[key] != nil }
+		pager, ok := store.(graph.UnresolvedEdgePager)
+		if !ok {
+			for e := range store.EdgesWithUnresolvedTarget() {
+				if ctx.Err() != nil || has(e) && !yield(e) {
+					return
+				}
+			}
+			return
+		}
+		scan, err := pager.BeginUnresolvedEdgeScan(ctx)
+		if err != nil {
+			return
+		}
+		scan.MetaContains = key
+		var afterID int64
+		for {
+			page, err := pager.ReadUnresolvedEdgePage(ctx, scan, afterID, 2048, 16<<20)
+			if err != nil {
+				return
+			}
+			for _, e := range page.Edges {
+				if has(e) && !yield(e) {
+					return
+				}
+			}
+			if page.Exhausted || page.NextID <= afterID {
+				return
+			}
+			afterID = page.NextID
+		}
+	}
+}
+
 // postPublishGoModules keeps every full-index caller on the same module tail.
 // New providers need the revision sweep; re-indexes probe their definitions.
 func (mi *MultiIndexer) postPublishGoModules(ctx context.Context, idx *Indexer, newProvider bool) error {
@@ -975,6 +1041,9 @@ func (mi *MultiIndexer) postPublishGoModulesTracked(ctx context.Context, idx *In
 	}
 	if idx.deferResolve.Load() {
 		return changed, nil // the batch's shared pass owns resolution
+	}
+	if mi.resolveReplacedReferences(ctx, idx.repoPrefix) {
+		changed = true
 	}
 	incomingChanged, err := mi.resolveIncomingGoModulesTracked(idx.repoPrefix)
 	if incomingChanged {

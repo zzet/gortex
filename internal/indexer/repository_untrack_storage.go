@@ -85,6 +85,16 @@ func (r *repositoryUntrackRestubs) GetInEdgeIdentitiesByNodeIDs(ids []string) ma
 	}
 	identities, err := r.sqlite.GetInEdgeIdentitiesByNodeIDsContext(r.ctx, ids)
 	r.err = err
+	if len(r.parkedNpm) > 0 {
+		// The npm pass runs first; what it parked is not parked again while
+		// both passes read the precommit graph.
+		for target, incoming := range identities {
+			identities[target] = slices.DeleteFunc(incoming, func(edge graph.EdgeIdentity) bool {
+				_, parked := r.parkedNpm[edge]
+				return parked
+			})
+		}
+	}
 	return identities
 }
 
@@ -98,16 +108,6 @@ func (r *repositoryUntrackRestubs) GetInEdgesByNodeIDs(ids []string) map[string]
 	r.err = err
 	if r.err == nil && truncated {
 		r.err = fmt.Errorf("repository removal incoming edge projection is incomplete")
-	}
-	if len(r.parkedNpm) > 0 {
-		// Go previously read after npm rewrote its old edge identities.
-		// Preserve that ordering while both passes read the precommit graph.
-		for target, incoming := range edges {
-			edges[target] = slices.DeleteFunc(incoming, func(edge *graph.Edge) bool {
-				_, parked := r.parkedNpm[graph.EdgeIdentityFor(edge)]
-				return parked
-			})
-		}
 	}
 	return edges
 }
@@ -174,7 +174,7 @@ func replaceSQLiteRepositoryPayload(ctx context.Context, store repositoryPayload
 			}
 		}
 	}
-	parked = restubGoModuleRepoIncoming(plan, prefix)
+	parked = parkRepoIncoming(plan, prefix)
 	if plan.err != nil {
 		return nil, false, fmt.Errorf("plan surviving Go references: %w", plan.err)
 	}
