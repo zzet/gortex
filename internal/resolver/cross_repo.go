@@ -2742,8 +2742,9 @@ func (cr *CrossRepoResolver) resolveMethodCall(e *graph.Edge, methodName string,
 			return
 		}
 	}
+	ambiguousKindMethod := cr.ambiguousAcrossRepos(candidates, graph.KindMethod, callerWS, reachable)
 	for _, c := range candidates {
-		if c.Kind != graph.KindMethod {
+		if ambiguousKindMethod || c.Kind != graph.KindMethod {
 			continue
 		}
 		if !reachable(c.RepoPrefix) {
@@ -2774,8 +2775,9 @@ func (cr *CrossRepoResolver) resolveMethodCall(e *graph.Edge, methodName string,
 			return
 		}
 	}
+	ambiguousKindFunction := cr.ambiguousAcrossRepos(candidates, graph.KindFunction, callerWS, reachable)
 	for _, c := range candidates {
-		if c.Kind != graph.KindFunction {
+		if ambiguousKindFunction || c.Kind != graph.KindFunction {
 			continue
 		}
 		if !reachable(c.RepoPrefix) {
@@ -2795,6 +2797,26 @@ func (cr *CrossRepoResolver) resolveMethodCall(e *graph.Edge, methodName string,
 	}
 
 	stats.Unresolved++
+}
+
+// ambiguousAcrossRepos reports whether name-only candidates of the kind that
+// pass the reachability and workspace gates live in more than one repo, in
+// which case binding to the first would be a guess.
+func (cr *CrossRepoResolver) ambiguousAcrossRepos(candidates []*graph.Node, kind graph.NodeKind, callerWS string, reachable func(string) bool) bool {
+	first := ""
+	seen := false
+	for _, c := range candidates {
+		if c.Kind != kind || !reachable(c.RepoPrefix) ||
+			!cr.crossWorkspaceEligible(callerWS, candidateWorkspaceID(c), "") {
+			continue
+		}
+		if !seen {
+			first, seen = c.RepoPrefix, true
+		} else if c.RepoPrefix != first {
+			return true
+		}
+	}
+	return false
 }
 
 // hotCacheNameSpace keeps cross-repo global name buckets from colliding with

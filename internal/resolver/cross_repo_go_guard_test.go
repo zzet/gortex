@@ -155,3 +155,23 @@ func TestPackageGuardRevertsDataflowSourceAtTheRejectedCallSite(t *testing.T) {
 		}
 	}
 }
+
+func TestCrossRepoNameOnlyMethodAmbiguousAcrossImportedRepos(t *testing.T) {
+	g := graph.New()
+	file := func(id, repo string) *graph.Node {
+		return &graph.Node{ID: id, Kind: graph.KindFile, Name: id, FilePath: id, Language: "go", RepoPrefix: repo}
+	}
+	method := func(f, repo string) *graph.Node {
+		return &graph.Node{ID: f + "::T.Close", Kind: graph.KindMethod, Name: "Close", FilePath: f, Language: "go", RepoPrefix: repo}
+	}
+	appFile, aFile, bFile := file("app/a.go", "app"), file("liba/x.go", "liba"), file("libb/x.go", "libb")
+	run := &graph.Node{ID: appFile.ID + "::Run", Kind: graph.KindFunction, Name: "Run", FilePath: appFile.ID, Language: "go", RepoPrefix: "app"}
+	g.AddBatch([]*graph.Node{appFile, aFile, bFile, run, method(aFile.ID, "liba"), method(bFile.ID, "libb")}, []*graph.Edge{
+		{From: appFile.ID, To: aFile.ID, Kind: graph.EdgeImports, FilePath: appFile.ID, Line: 3},
+		{From: appFile.ID, To: bFile.ID, Kind: graph.EdgeImports, FilePath: appFile.ID, Line: 4},
+		{From: run.ID, To: "unresolved::*.Close", Kind: graph.EdgeCalls, FilePath: appFile.ID, Line: 6},
+	})
+	NewCrossRepo(g).ResolveAll()
+	call := storedOutEdge(t, g, run.ID, graph.EdgeCalls)
+	require.Equal(t, "unresolved::*.Close", call.To, "two imported repositories declare Close; the call must stay open")
+}
