@@ -1715,9 +1715,9 @@ func (cr *CrossRepoResolver) clearRequireCache() {
 	cr.requireCacheMu.Unlock()
 }
 
-// A package-guard refusal is stronger than the cross-repo pass's same-repo
-// preference. It may choose a different, actually imported Go package, but
-// cannot resurrect an unrelated same-named package the first pass rejected.
+// A package-guard refusal is stronger than a same-repo match. The cross-repo
+// pass may choose a different, actually imported Go package, but cannot
+// resurrect an unrelated same-named package the first pass rejected.
 func (cr *CrossRepoResolver) guardedGoPackageChecker(e *graph.Edge) func(*graph.Node) bool {
 	if refused, _ := e.Meta["guard_reverted"].(bool); !refused {
 		return nil
@@ -2390,8 +2390,8 @@ func (cr *CrossRepoResolver) resolveFunctionCall(e *graph.Edge, funcName string,
 	}
 	// A C# simple name the caller's own declaration space binds (local
 	// function, delegate parameter, local) has no in-graph callee; the
-	// per-repo pass left it unresolved on purpose and the same-repo tier
-	// below must not overturn that with a name-only pick.
+	// per-repo pass left it unresolved on purpose and the name-only tier
+	// below must not overturn that.
 	if csharpLocalShadowed(e) {
 		stats.Unresolved++
 		return
@@ -2402,10 +2402,18 @@ func (cr *CrossRepoResolver) resolveFunctionCall(e *graph.Edge, funcName string,
 	reachable := cr.reachabilityChecker(e)
 	packageReachable := cr.guardedGoPackageChecker(e)
 
-	// 1. Prefer same-repo match.
+	// 1. A same-repo match ends it: the main resolver saw that candidate and
+	// left the call unresolved (see resolveMethodCall). Only a call the package
+	// guard took back is bound here, to a package its file imports or is in.
 	for _, c := range candidates {
-		if (c.Kind == graph.KindFunction || c.Kind == graph.KindMethod) &&
-			c.RepoPrefix == callerRepo && (packageReachable == nil || packageReachable(c)) {
+		if c.Kind != graph.KindFunction && c.Kind != graph.KindMethod || c.RepoPrefix != callerRepo {
+			continue
+		}
+		if packageReachable == nil {
+			stats.Unresolved++
+			return
+		}
+		if packageReachable(c) {
 			e.To = c.ID
 			stats.Resolved++
 			return
@@ -2721,7 +2729,15 @@ func (cr *CrossRepoResolver) resolveMethodCall(e *graph.Edge, methodName string,
 		}
 	}
 
-	// Fallback: name-only matching (methods first, then functions for pkg.Func() calls).
+	// Fallback: name-only matching in another repository (methods first, then
+	// functions for pkg.Func() calls).
+	//
+	// Each step ends at a declaration of its kind in the caller's own
+	// repository. The main resolver owns every match inside a repository and
+	// left this call unresolved as a verdict: several methods share the name,
+	// or the only one is out of the caller's reach. Binding one of them here
+	// would be a guess the main resolver refused, and going on to another
+	// repository would be a worse one.
 	//
 	// C# member calls never take it: the main resolver owns C# member
 	// semantics (instance-member precedence, receiver shape, using
@@ -2737,8 +2753,7 @@ func (cr *CrossRepoResolver) resolveMethodCall(e *graph.Edge, methodName string,
 	}
 	for _, c := range candidates {
 		if c.Kind == graph.KindMethod && c.RepoPrefix == callerRepo {
-			e.To = c.ID
-			stats.Resolved++
+			stats.Unresolved++
 			return
 		}
 	}
@@ -2769,8 +2784,7 @@ func (cr *CrossRepoResolver) resolveMethodCall(e *graph.Edge, methodName string,
 	}
 	for _, c := range candidates {
 		if c.Kind == graph.KindFunction && c.RepoPrefix == callerRepo {
-			e.To = c.ID
-			stats.Resolved++
+			stats.Unresolved++
 			return
 		}
 	}
