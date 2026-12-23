@@ -12,6 +12,8 @@ import (
 	"math/rand"
 	"os"
 	"path/filepath"
+	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"testing"
@@ -226,7 +228,9 @@ func awaitCarriedTicket(t *testing.T, ticket *MutationTicket) MutationResult {
 }
 
 // Random overlapping edits, with the lane given up at every stage boundary,
-// must leave the relations a whole index of the final files has.
+// must leave the relations a whole index of the final files has. The files pass
+// each other's fields to each other's functions, so many links touch no node of
+// the file that records them.
 func TestParkedCatchupsMatchWholeIndex(t *testing.T) {
 	content := func(rng *rand.Rand, file int) string {
 		var b strings.Builder
@@ -234,19 +238,26 @@ func TestParkedCatchupsMatchWholeIndex(t *testing.T) {
 		for i := range rng.Intn(3) {
 			fmt.Fprintf(&b, "// shift %d\n", i)
 		}
+		fmt.Fprintf(&b, "type T%d struct{ A, B int }\n", file)
 		for fn := range 4 {
-			if rng.Intn(4) == 0 {
+			if fn > 1 && rng.Intn(4) == 0 {
 				continue // the declaration vanishes, or comes back
 			}
-			args := []string{"", "n int"}[rng.Intn(2)]
-			fmt.Fprintf(&b, "func F%d_%d(%s) {\n", file, fn, args)
+			param, owner := []string{"v", "n"}[rng.Intn(2)], rng.Intn(3)
+			if fn < 2 {
+				param, owner = "v", (file+fn+1)%3 // the signature stays, with a type of another file
+			}
+			fmt.Fprintf(&b, "func F%d_%d(%s int, t *T%d) {\n", file, fn, param, owner)
 			for range rng.Intn(3) {
-				fmt.Fprintf(&b, "\tF%d_%d()\n", rng.Intn(3), rng.Intn(4))
+				fmt.Fprintf(&b, "\tF%d_%d(t.%s, nil)\n", rng.Intn(3), rng.Intn(4), []string{"A", "B"}[rng.Intn(2)])
 			}
 			b.WriteString("}\n")
 		}
 		return b.String()
 	}
+	// A caller can lose its argument links into a function that vanishes or
+	// changes its signature until it is saved again (#2776).
+	changing := regexp.MustCompile(` -arg_of-> (repo/f\d\.go|unresolved)::F\d_[23]\b`)
 	for seed := range int64(4) {
 		t.Run(fmt.Sprint(seed), func(t *testing.T) {
 			rng := rand.New(rand.NewSource(seed))
@@ -290,7 +301,17 @@ func TestParkedCatchupsMatchWholeIndex(t *testing.T) {
 			for _, e := range edits {
 				files[e.name] = e.content
 			}
-			require.Equal(t, catchupEdges(newCatchupCarryFixture(t, files).store), catchupEdges(parked.store))
+			whole := newCatchupCarryFixture(t, files).store
+			require.Equal(t, catchupEdges(whole), catchupEdges(parked.store))
+			unchanged := func(store *store_sqlite.Store) []string {
+				return slices.DeleteFunc(accessAndFlowEdges(store), changing.MatchString)
+			}
+			require.Equal(t, unchanged(whole), unchanged(parked.store))
+			for edge := range parked.store.EdgesByKinds([]graph.EdgeKind{graph.EdgeArgOf}) {
+				if !graph.IsUnresolvedTarget(edge.To) {
+					require.NotNil(t, parked.store.GetNode(edge.To), "an argument link ends at no node: %s", edge.To)
+				}
+			}
 			require.Empty(t, parked.store.RepoWork("repo"), "the owed-resolve record outlived the catch-up")
 			require.Empty(t, parked.watcher.TierPaths())
 			require.NotZero(t, parked.logs.FilterMessage("indexer: relation catch-up parked").Len(), "no hold gave the lane up")
