@@ -25,15 +25,25 @@ type byteMutationAttempt struct {
 
 	// turn marks a cycle writers do not interrupt before its limit, and files
 	// is the largest working-tree step it may build (checkout_byte_turn.go).
-	// The coordinator's byteMu guards the rest: holding while arriving writers
-	// wait for the turn, started when it got the build lane, expired once
-	// limit has fired.
+	// The coordinator's byteMu guards the next ones: holding while arriving
+	// writers wait for the turn, locked and started when it got the cycle lock
+	// and the build lane, expired once limit has fired.
 	turn    bool
 	files   int
 	holding bool
 	expired bool
+	locked  time.Time
 	started time.Time
 	limit   *time.Timer
+
+	// What the cycle itself noted about its turn: it kept something without
+	// publishing a layer (keepByteTurn), it brought the route up to date, how
+	// far its build got, and the paths of its working-tree step.
+	kept    bool
+	settled bool
+	build   *buildAttempt
+	carried int
+	paths   []string
 }
 
 type byteMutationAttemptKey struct{}
@@ -63,6 +73,7 @@ func (a *byteMutationAttempt) interrupted(err error) bool {
 }
 
 func (a *byteMutationAttempt) outcome(out CheckoutCycle) CheckoutCycle {
+	a.settled = out.Err == nil && !out.Rescheduled && !out.Deferred && !out.Held
 	if a.interrupted(out.Err) {
 		if err := a.parent.Err(); err != nil {
 			out.Err = err
@@ -71,6 +82,9 @@ func (a *byteMutationAttempt) outcome(out CheckoutCycle) CheckoutCycle {
 		out.Err = nil
 		out.Rescheduled = true
 		out.YieldedTo = "byte_mutation"
+		if a.turn {
+			out.turnRanOutIn = a.build.progressPhase()
+		}
 	}
 	return out
 }
@@ -102,10 +116,12 @@ func (c *CheckoutCoordinator) beginByteMutationAttempt(ctx context.Context) (con
 		if c.byteAttempt == a {
 			c.byteAttempt = nil
 		}
-		c.finishByteTurnLocked(a, committed, oldest)
+		lost := c.finishByteTurnLocked(a, committed, oldest)
+		turnsLost, pause := c.byteTurnsLost, c.byteTurnPauseLocked()
 		c.byteMu.Unlock()
 		cancel(nil)
 		a.release()
+		c.logByteTurn(a, lost, turnsLost, pause)
 	}, true
 }
 

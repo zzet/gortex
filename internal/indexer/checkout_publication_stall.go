@@ -18,7 +18,9 @@ const checkoutPublicationStallThreshold = 3
 // by checkoutCycleFailureClass of its error. The others name what stopped a
 // rescheduled cycle (CheckoutCycle.rescheduledBy): the working tree moving
 // under its builds, a lost route flip, the primary base advancing, the
-// checkout committing under the cycle, or insufficient WAL headroom.
+// checkout committing under the cycle, or insufficient WAL headroom. A build
+// step that did not fit between steady writers (checkout_byte_turn.go) is
+// stallReasonTurnPrefix followed by the build phase it was interrupted in.
 const (
 	stallReasonTornByMotion = "torn_by_motion"
 	stallReasonWALPressure  = "wal_pressure"
@@ -26,6 +28,7 @@ const (
 	stallReasonBaseMoved    = "base_moved"
 	stallReasonHeadMoved    = "head_moved"
 	stallReasonFailedPrefix = "failed:"
+	stallReasonTurnPrefix   = "writer_turn:"
 )
 
 // CheckoutPublicationStall is one checkout's run of cycles that published
@@ -51,7 +54,8 @@ type CheckoutPublicationStall struct {
 	// tree moved under its builds), route_moved (a lost route flip),
 	// base_moved (the primary base advanced under it), head_moved (the
 	// checkout committed under it), wal_pressure (a background drain waited
-	// for WAL headroom), or failed:<class> with the bounded class of
+	// for WAL headroom), writer_turn:<phase> (its build step takes longer than
+	// steady writers may be held), or failed:<class> with the bounded class of
 	// checkoutCycleFailureClass.
 	StallReason string `json:"stall_reason"`
 	// ChangeSetSize is how many paths the latest working-tree build planned
@@ -83,6 +87,8 @@ func (c *CheckoutCoordinator) notePublicationOutcome(out CheckoutCycle, at time.
 		reason = stallReasonFailedPrefix + checkoutCycleFailureClass(out.Err)
 	case out.YieldedTo == treeMovedReason:
 		reason = stallReasonTornByMotion
+	case out.turnRanOutIn != "":
+		reason = stallReasonTurnPrefix + out.turnRanOutIn
 	case out.DirtyBuilt && out.DirtyBatchRemaining > 0:
 		// One batch of a large working tree: routed, and the next batch
 		// stands on it. Progress, not a stall.

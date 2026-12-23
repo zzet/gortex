@@ -1094,8 +1094,8 @@ type PublicationStall struct {
 	// route described the working tree, or one batch of a large working tree
 	// was routed), -1 when none has since the coordinator started.
 	LastPublicationAgeSeconds int64 `json:"last_publication_age_s"`
-	// StallReason is torn_by_motion, route_moved, base_moved, head_moved or
-	// failed:<class>.
+	// StallReason is torn_by_motion, route_moved, base_moved, head_moved,
+	// wal_pressure, writer_turn:<phase> or failed:<class>.
 	StallReason string `json:"stall_reason"`
 	// ChangeSetSize is how many paths the latest build planned over the
 	// parent it stood on.

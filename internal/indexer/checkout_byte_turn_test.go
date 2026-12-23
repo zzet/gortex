@@ -1,3 +1,5 @@
+//go:build !gortex_indexer_sharded || gortex_indexer_shard1
+
 package indexer
 
 import (
@@ -8,10 +10,14 @@ import (
 	"slices"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/require"
+	"go.uber.org/zap"
+	"go.uber.org/zap/zaptest/observer"
 
+	"github.com/zzet/gortex/internal/config"
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
 )
 
@@ -45,6 +51,12 @@ func startSteadyWriters(t *testing.T, f *coordinatorFixture, l *CheckoutLifecycl
 				}
 				asked := time.Now()
 				m, err := l.BeginCheckoutPhysicalMutation(t.Context(), f.checkoutID, f.worktree, incarnation)
+				if t.Context().Err() != nil {
+					if err == nil {
+						m.Close()
+					}
+					return
+				}
 				if err != nil {
 					t.Errorf("writer %d: admit: %v", writer, err)
 					return
@@ -93,8 +105,52 @@ func (w *steadyWriters) waits(from, to time.Time) (count int, median, longest ti
 	return len(waits), waits[len(waits)/2], waits[len(waits)-1]
 }
 
-func newByteTurnFixture(t *testing.T, configure func(*CheckoutCoordinatorConfig)) (*coordinatorFixture, *CheckoutCoordinator, *CheckoutLifecycle) {
+// loggedTurn is one turn that held writers, as its log line describes it.
+type loggedTurn struct {
+	start, end time.Time
+	files      int
+	paths      []any
+	lost       bool
+	message    string
+}
+
+type turnLog struct{ entries *observer.ObservedLogs }
+
+func (l turnLog) turns() []loggedTurn {
+	var out []loggedTurn
+	for _, e := range l.entries.All() {
+		fields := e.ContextMap()
+		files, ok := fields["step_files"].(int64)
+		if !ok {
+			continue
+		}
+		_, lost := fields["turns_without_progress"]
+		paths, _ := fields["first_paths"].([]any)
+		out = append(out, loggedTurn{
+			start: e.Time.Add(-fields["held"].(time.Duration)), end: e.Time,
+			files: int(files), paths: paths, lost: lost, message: e.Message,
+		})
+	}
+	return out
+}
+
+// requireBounded checks what steady writers are promised: no turn holds them for
+// longer than atMost, and at least byteTurnAfter lies between two turns.
+func (l turnLog) requireBounded(t *testing.T, atMost time.Duration) {
 	t.Helper()
+	turns := l.turns()
+	for i, turn := range turns {
+		require.Less(t, turn.end.Sub(turn.start), atMost, "turn %d held writers too long", i)
+		if i > 0 {
+			// The log line is written a moment after the turn ended.
+			require.Greater(t, turn.start.Sub(turns[i-1].end), byteTurnAfter-50*time.Millisecond, "turn %d followed too soon", i)
+		}
+	}
+}
+
+func newByteTurnFixture(t *testing.T, configure func(*CheckoutCoordinatorConfig)) (*coordinatorFixture, *CheckoutCoordinator, *CheckoutLifecycle, turnLog) {
+	t.Helper()
+	core, entries := observer.New(zap.DebugLevel)
 	f := newCoordinatorFixture(t)
 	gate := NewViewBuildGate()
 	gate.Open()
@@ -102,9 +158,9 @@ func newByteTurnFixture(t *testing.T, configure func(*CheckoutCoordinatorConfig)
 	if configure != nil {
 		configure(&cfg)
 	}
-	c := f.coordinator(t, cfg)
+	c := f.coordinatorWithLogger(t, cfg, zap.New(core))
 	require.NoError(t, c.reconcile(t.Context()).Err)
-	return f, c, &CheckoutLifecycle{catalog: f.catalog, store: f.store, coordinators: map[string]*CheckoutCoordinator{f.checkoutID: c}}
+	return f, c, &CheckoutLifecycle{catalog: f.catalog, store: f.store, coordinators: map[string]*CheckoutCoordinator{f.checkoutID: c}}, turnLog{entries}
 }
 
 // editOnce commits one edit and returns the ticket of its refresh.
@@ -120,75 +176,73 @@ func editOnce(t *testing.T, f *coordinatorFixture, l *CheckoutLifecycle, name, c
 	return ticket
 }
 
+func awaitRefreshed(t *testing.T, ticket *CheckoutRefreshTicket, within time.Duration, why string) {
+	t.Helper()
+	select {
+	case result := <-ticket.Ticket.Done:
+		require.NoError(t, result.Err)
+		require.True(t, result.Reindexed)
+	case <-time.After(within):
+		t.Fatal(why)
+	}
+}
+
+func shortenByteTurns(t *testing.T, after, limit time.Duration) {
+	t.Helper()
+	oldAfter, oldPause, oldLimit := byteTurnAfter, byteTurnMaxPause, byteTurnLimit
+	byteTurnAfter, byteTurnMaxPause, byteTurnLimit = after, 10*after, limit
+	t.Cleanup(func() { byteTurnAfter, byteTurnMaxPause, byteTurnLimit = oldAfter, oldPause, oldLimit })
+}
+
 // Writers that never pause must not keep the refresh of an earlier edit waiting
-// for as long as they write.
+// for as long as they write, and are held for less than 2 s to let it through.
 func TestSteadyWritersDoNotHoldBackAnEarlierRefresh(t *testing.T) {
 	for _, writers := range []int{1, 4} {
 		t.Run(fmt.Sprintf("%d", writers), func(t *testing.T) {
-			f, _, l := newByteTurnFixture(t, nil)
+			if writers > 1 {
+				shortenByteTurns(t, time.Second, byteTurnLimit)
+			}
+			f, _, l, log := newByteTurnFixture(t, nil)
 			w := startSteadyWriters(t, f, l, writers, func(writer int) string { return fmt.Sprintf("steady%d.go", writer) })
 			ticket := editOnce(t, f, l, "earlier.go", "package fixture\nfunc Earlier() {}\n")
-			acknowledged := time.Now()
-			select {
-			case result := <-ticket.Ticket.Done:
-				require.NoError(t, result.Err)
-				require.True(t, result.Reindexed)
-			case <-time.After(15 * time.Second):
-				t.Fatal("the refresh never completed while writers kept editing")
-			}
-			refreshed := time.Now()
-			time.Sleep(4 * time.Second)
+			awaitRefreshed(t, ticket, 15*time.Second, "the refresh never completed while writers kept editing")
+			time.Sleep(byteTurnAfter + 500*time.Millisecond)
 			w.stop()
-			before, beforeMedian, beforeLongest := w.waits(time.Time{}, acknowledged.Add(2*time.Second))
-			after, afterMedian, afterLongest := w.waits(acknowledged.Add(2*time.Second), time.Now())
-			t.Logf("refresh after %v; admissions before the first turn: %d, median %v, longest %v; after: %d, median %v, longest %v",
-				refreshed.Sub(acknowledged).Round(time.Millisecond), before, beforeMedian, beforeLongest, after, afterMedian, afterLongest)
-			// Generous for slow machines; TestByteTurnShrinksAStepThatDoesNotFit
-			// checks the length of one turn.
-			require.Less(t, afterLongest, 5*time.Second)
+			log.requireBounded(t, 2*time.Second)
+			if writers > 1 { // a build can fit between two edits of one writer
+				require.NotEmpty(t, log.turns())
+			}
+			count, median, longest := w.waits(time.Time{}, time.Now())
+			t.Logf("%d turns; %d admissions, median %v, longest %v", len(log.turns()), count, median, longest)
 		})
 	}
 }
 
 // A working tree too large for one delta is imported in steps. A writer that
 // keeps changing the first path in line must not make every step import that
-// path again.
+// path again, and the steps leave the writers their time in between.
 func TestSteadyWriterDoesNotStallALargeImport(t *testing.T) {
-	f, _, l := newByteTurnFixture(t, nil)
+	shortenByteTurns(t, 400*time.Millisecond, 1500*time.Millisecond)
+	f, _, l, log := newByteTurnFixture(t, nil)
 	for i := range 3 * importInteractivePaths {
 		builderWriteFile(t, f.worktree, fmt.Sprintf("wide%03d.go", i), fmt.Sprintf("package fixture\nfunc Wide%d() {}\n", i))
 	}
 	w := startSteadyWriters(t, f, l, 2, func(writer int) string { return fmt.Sprintf("a%d.go", writer) })
 	ticket := editOnce(t, f, l, "earlier.go", "package fixture\nfunc Earlier() {}\n")
-	start := time.Now()
-	select {
-	case result := <-ticket.Ticket.Done:
-		require.NoError(t, result.Err)
-	case <-time.After(40 * time.Second):
-		t.Fatal("the import never finished while writers kept editing")
-	}
+	awaitRefreshed(t, ticket, 40*time.Second, "the import never finished while writers kept editing")
 	w.stop()
-	_, median, longest := w.waits(start, time.Now())
-	t.Logf("import finished after %v; admissions median %v, longest %v", time.Since(start).Round(time.Millisecond), median, longest)
-	require.Less(t, longest, 5*time.Second)
-}
-
-func shortenByteTurns(t *testing.T, after, limit time.Duration) {
-	t.Helper()
-	oldAfter, oldLimit := byteTurnAfter, byteTurnLimit
-	byteTurnAfter, byteTurnLimit = after, limit
-	t.Cleanup(func() { byteTurnAfter, byteTurnLimit = oldAfter, oldLimit })
+	require.Greater(t, len(log.turns()), 2)
+	log.requireBounded(t, 2*time.Second)
 }
 
 // A step that does not fit into a turn is interrupted at the limit, the steps
 // get smaller until one does, and an interrupted step costs none of the earlier
 // ones: each finished step stands on the one before it.
 func TestByteTurnShrinksAStepThatDoesNotFit(t *testing.T) {
-	shortenByteTurns(t, 200*time.Millisecond, time.Second)
+	shortenByteTurns(t, 100*time.Millisecond, 500*time.Millisecond)
 	var mu sync.Mutex
-	var steps []int
 	var built []CheckoutCycle
-	f, c, l := newByteTurnFixture(t, func(cfg *CheckoutCoordinatorConfig) {
+	f, c, l, log := newByteTurnFixture(t, func(cfg *CheckoutCoordinatorConfig) {
 		cfg.cycleDone = func(out CheckoutCycle) {
 			if out.DirtyBuilt {
 				mu.Lock()
@@ -197,17 +251,13 @@ func TestByteTurnShrinksAStepThatDoesNotFit(t *testing.T) {
 			}
 		}
 	})
+	tooLong := 3 // two steps before the first one that fits, and one after it
 	c.dirtyBarrier = func() {
 		c.byteMu.Lock()
 		a := c.byteAttempt
 		c.byteMu.Unlock()
-		if a == nil || !a.turn {
-			return
-		}
-		mu.Lock()
-		steps = append(steps, a.files)
-		mu.Unlock()
-		if a.files > 2 {
+		if a != nil && a.turn && a.files > 2 && tooLong > 0 {
+			tooLong--
 			<-a.ctx.Done()
 		}
 	}
@@ -216,25 +266,52 @@ func TestByteTurnShrinksAStepThatDoesNotFit(t *testing.T) {
 	}
 	w := startSteadyWriters(t, f, l, 2, func(writer int) string { return fmt.Sprintf("a%d.go", writer) })
 	ticket := editOnce(t, f, l, "earlier.go", "package fixture\nfunc Earlier() {}\n")
-	start := time.Now()
-	select {
-	case result := <-ticket.Ticket.Done:
-		require.NoError(t, result.Err)
-	case <-time.After(30 * time.Second):
-		t.Fatalf("the refresh never completed; steps %v", steps)
-	}
+	awaitRefreshed(t, ticket, 30*time.Second, "the refresh never completed")
 	w.stop()
+	log.requireBounded(t, 2*time.Second)
+	turns := log.turns()
+	require.Greater(t, len(turns), 3)
+	require.True(t, turns[0].lost)
+	require.Equal(t, importInteractivePaths, turns[0].files)
+	for i, turn := range turns[1:] {
+		if turns[i].lost { // a slow machine can lose a turn whose step would fit, too
+			require.LessOrEqual(t, turn.files, max(1, turns[i].files-1), "the step after an overrun must be smaller")
+		}
+	}
 	mu.Lock()
 	defer mu.Unlock()
-	require.GreaterOrEqual(t, len(steps), 3)
-	require.Equal(t, []int{importInteractivePaths, importInteractivePaths / 4, importInteractivePaths / 16}, steps[:3])
-	require.GreaterOrEqual(t, len(built), 3)
+	require.GreaterOrEqual(t, len(built), 2)
 	for i := 1; i < len(built); i++ {
-		require.NotZero(t, built[i].DirtyParentGenerationID, "step %d started over from the commit; steps %v", i, steps)
+		require.NotZero(t, built[i].DirtyParentGenerationID, "step %d started over from the commit", i)
 	}
-	_, _, longest := w.waits(start, time.Now())
-	require.Greater(t, longest, 500*time.Millisecond, "the turn must have held writers back")
-	require.Less(t, longest, 2*time.Second)
+}
+
+// When even one file does not fit, writers get longer and longer pauses, and the
+// status and the log say why the graph stays behind and which file it is.
+func TestByteTurnReportsAStepThatNeverFits(t *testing.T) {
+	shortenByteTurns(t, 50*time.Millisecond, 100*time.Millisecond)
+	f, c, l, log := newByteTurnFixture(t, nil)
+	c.dirtyBarrier = func() {
+		c.byteMu.Lock()
+		a := c.byteAttempt
+		c.byteMu.Unlock()
+		if a != nil {
+			<-a.ctx.Done()
+		}
+	}
+	startSteadyWriters(t, f, l, 1, func(int) string { return "steady.go" })
+	editOnce(t, f, l, "earlier.go", "package fixture\nfunc Earlier() {}\n")
+	require.Eventually(t, func() bool { return len(log.turns()) >= 5 }, 20*time.Second, 20*time.Millisecond)
+	turns := log.turns()
+	require.Greater(t, turns[4].start.Sub(turns[3].end), 4*byteTurnAfter, "turns that keep nothing must become rare")
+	last := turns[4]
+	require.Equal(t, "checkout coordinator: refresh is stuck, a single build step does not fit between writers", last.message)
+	require.Len(t, last.paths, 1)
+	stall, stalled := c.publicationStall(time.Now())
+	require.True(t, stalled)
+	require.Regexp(t, "^"+stallReasonTurnPrefix+"(planning|working_tree:[a-z_]+)$", stall.StallReason)
+	require.GreaterOrEqual(t, stall.ConsecutiveNonpublishingCycles, 4)
+	t.Logf("stuck on %v, reported as %s", last.paths, stall.StallReason)
 }
 
 // A commit layer takes as long as the trees differ. In a turn it is built while
@@ -242,7 +319,7 @@ func TestByteTurnShrinksAStepThatDoesNotFit(t *testing.T) {
 func TestByteTurnBuildsACommitLayerBesideWriters(t *testing.T) {
 	shortenByteTurns(t, 200*time.Millisecond, 500*time.Millisecond)
 	built := make(chan CheckoutCycle, 8)
-	f, c, l := newByteTurnFixture(t, func(cfg *CheckoutCoordinatorConfig) {
+	f, c, l, _ := newByteTurnFixture(t, func(cfg *CheckoutCoordinatorConfig) {
 		cfg.cycleDone = func(out CheckoutCycle) {
 			if out.CommitBuilt {
 				built <- out
@@ -298,108 +375,257 @@ func TestByteTurnBuildsACommitLayerBesideWriters(t *testing.T) {
 	require.Equal(t, head, row.TreeOID)
 }
 
+// Whether a borrowed parent can carry a commit layer is only known once the build
+// is planned, when a turn has let the writers pass. The fallback to the primary
+// would route its layer without the cycle lock, so it belongs to the next cycle.
+func TestByteTurnLeavesADeclinedParentToTheNextCycle(t *testing.T) {
+	shortenByteTurns(t, time.Second, time.Minute)
+	tree := map[string]string{
+		"go.mod": "module example.invalid/declined\n\ngo 1.24\n",
+		"hub.go": "package declined\n\nfunc Hub(x int) int { return x }\n",
+	}
+	for i := range 6 {
+		tree[fmt.Sprintf("caller%d.go", i)] = fmt.Sprintf("package declined\n\nfunc Caller%d() int { return Hub(%d) }\n", i, i)
+	}
+	cfg := config.Default().Index
+	cfg.AffectedByReresolveMax = 4
+	f := newParityFixture(t, tree, cfg)
+	commit := func(root string, hub string) {
+		for i := range 16 {
+			builderWriteFile(t, root, fmt.Sprintf("branch%02d.go", i), fmt.Sprintf("package declined\n\nfunc Branch%d() {}\n", i))
+		}
+		if hub != "" {
+			builderWriteFile(t, root, "hub.go", hub)
+		}
+		builderGit(t, root, "add", "-A")
+		builderGit(t, root, "commit", "-m", "branch")
+	}
+	sibling, siblingRoot := f.addCheckout(t, "sibling")
+	commit(siblingRoot, "")
+	parent := sibling.reconcile(t.Context())
+	require.NoError(t, parent.Err)
+	c, root := f.addCheckout(t, "child")
+	commit(root, "package declined\n\nfunc Hub(x, y int) int { return x + y }\n")
+	c.byteDemand = 1 // a waiting writer keeps the coordinator's own cycles out
+	t.Cleanup(func() { c.decrementByteDemand() })
+
+	turn := func() (CheckoutCycle, *byteMutationAttempt) {
+		ctx, cancel := context.WithCancelCause(t.Context())
+		defer cancel(nil)
+		a := &byteMutationAttempt{parent: ctx, ctx: ctx, cancel: cancel, done: make(chan struct{}), turn: true, files: importInteractivePaths}
+		ctx = context.WithValue(ctx, byteMutationAttemptKey{}, a)
+		c.cycleMu.Lock()
+		unlock := sync.OnceFunc(c.cycleMu.Unlock)
+		defer unlock()
+		c.holdWriters(a)
+		c.limitTurn(a)
+		defer a.limit.Stop()
+		out := c.reconcile(context.WithValue(ctx, byteTurnUnlockKey{}, unlock))
+		require.NoError(t, out.Err)
+		if out.Rescheduled {
+			require.True(t, a.kept)
+			require.True(t, c.cycleMu.TryLock(), "writers must pass while the commit layer is built")
+			c.cycleMu.Unlock()
+			require.Zero(t, f.routeOf(t, c.checkoutID).CommitGenerationID, "a cycle without the lock must not touch the route")
+		}
+		return out, a
+	}
+	out, _ := turn()
+	require.True(t, out.Rescheduled)
+	require.False(t, out.CommitBuilt, "the parent was declined before anything was written")
+	out, _ = turn()
+	require.True(t, out.Rescheduled)
+	require.True(t, out.CommitBuilt, "the next turn must not try the declined parent again")
+	out, last := turn()
+	require.False(t, out.Rescheduled)
+	require.False(t, out.CommitBuilt)
+	require.True(t, last.kept, "routing a finished layer is progress")
+	row, found := f.generation(f.routeOf(t, c.checkoutID).CommitGenerationID)
+	require.True(t, found)
+	require.Equal(t, f.anchor, row.BaseGenerationID)
+	require.Zero(t, countGenerationsWithBase(t, f, parent.CommitGenerationID, ""))
+}
+
+// byteTurnClock is a coordinator with one waiting refresh and no store, for the
+// rules that only depend on time.
+type byteTurnClock struct {
+	*CheckoutCoordinator
+	t *testing.T
+}
+
+func inByteTurnClock(t *testing.T, test func(t *testing.T, c byteTurnClock)) {
+	synctest.Test(t, func(t *testing.T) {
+		c := &CheckoutCoordinator{refreshWaiters: map[uint64]*checkoutRefreshRequest{1: {admittedAt: time.Now()}}, byteHeldSince: time.Now()}
+		test(t, byteTurnClock{c, t})
+	})
+}
+
+func (c byteTurnClock) begin() (*byteMutationAttempt, func(), bool) {
+	ctx, finish, ok := c.beginByteMutationAttempt(c.t.Context())
+	return byteTurnFrom(ctx), finish, ok
+}
+
+// awaitTurn waits until the next turn is due, and returns how long that took.
+func (c byteTurnClock) awaitTurn() time.Duration {
+	start := time.Now()
+	for {
+		c.byteMu.Lock()
+		due := c.byteTurnDueLocked(c.oldestCheckoutRefresh())
+		c.byteMu.Unlock()
+		if due {
+			return time.Since(start)
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+}
+
+// run holds the writers for one turn that works for as long as it is told, or
+// until it is interrupted, and returns its step size.
+func (c byteTurnClock) run(lane bool, work time.Duration, publishes bool) int {
+	c.awaitTurn()
+	c.acquirePhysicalDemand()
+	turn, finish, ok := c.begin()
+	require.True(c.t, ok)
+	require.NotNil(c.t, turn)
+	c.holdWriters(turn)
+	c.limitTurn(turn)
+	if lane {
+		c.startTurnStep(turn.ctx, turn)
+	}
+	select {
+	case <-time.After(work):
+		if publishes {
+			turn.commit()
+		}
+	case <-turn.ctx.Done():
+	}
+	finish()
+	c.decrementByteDemand()
+	return turn.files
+}
+
 // Whoever waits when a turn ends goes before the next turn, and writers that
 // arrive later do not postpone it again.
 func TestWaitingWritersGoBeforeTheNextByteTurn(t *testing.T) {
-	c := &CheckoutCoordinator{refreshWaiters: map[uint64]*checkoutRefreshRequest{1: {admittedAt: time.Now().Add(-2 * byteTurnAfter)}}}
-	begin := func() (*byteMutationAttempt, func(), bool) {
-		ctx, finish, ok := c.beginByteMutationAttempt(t.Context())
-		return byteTurnFrom(ctx), finish, ok
-	}
-	turn, finish, ok := begin()
-	require.True(t, ok)
-	require.Nil(t, turn, "nothing held the refresh back yet")
-	idle, _ := c.acquirePhysicalDemand()
-	require.False(t, idle)
-	finish()
-	_, _, ok = begin()
-	require.False(t, ok, "a writer goes before a build that is not overdue")
-	c.byteHeldSince = c.byteHeldSince.Add(-byteTurnAfter)
+	inByteTurnClock(t, func(t *testing.T, c byteTurnClock) {
+		c.byteHeldSince = time.Time{}
+		turn, finish, ok := c.begin()
+		require.True(t, ok)
+		require.Nil(t, turn, "nothing held the refresh back yet")
+		idle, _ := c.acquirePhysicalDemand()
+		require.False(t, idle)
+		finish()
+		_, _, ok = c.begin()
+		require.False(t, ok, "a writer goes before a build that is not overdue")
 
-	turn, finish, ok = begin()
-	require.True(t, ok)
-	require.NotNil(t, turn)
-	_, wait := c.acquirePhysicalDemand()
-	require.Nil(t, wait, "writers pass until the turn asks for the cycle lock")
-	c.holdWriters(turn)
-	_, wait = c.acquirePhysicalDemand()
-	require.NotNil(t, wait)
-	require.NoError(t, turn.ctx.Err(), "a writer must not interrupt a turn")
-	finish()
-	<-wait
+		require.InDelta(t, byteTurnAfter, c.awaitTurn(), float64(100*time.Millisecond))
+		turn, finish, ok = c.begin()
+		require.True(t, ok)
+		require.NotNil(t, turn)
+		_, wait := c.acquirePhysicalDemand()
+		require.Nil(t, wait, "writers pass until the turn asks for the cycle lock")
+		c.holdWriters(turn)
+		c.limitTurn(turn)
+		_, wait = c.acquirePhysicalDemand()
+		require.NotNil(t, wait)
+		require.NoError(t, turn.ctx.Err(), "a writer must not interrupt a turn")
+		turn.commit()
+		finish()
+		<-wait
 
-	_, late := c.acquirePhysicalDemand() // arrives after the turn
-	require.Nil(t, late)
-	for range 2 {
-		require.False(t, c.decrementByteDemand())
-		_, _, ok = begin()
-		require.False(t, ok, "three writers waited when the turn ended")
-	}
-	require.True(t, c.decrementByteDemand(), "the next turn is due although a writer waits")
-	turn, finish, ok = begin()
-	require.True(t, ok)
-	require.NotNil(t, turn)
-	delete(c.refreshWaiters, 1)
-	finish()
-	require.True(t, c.byteHeldSince.IsZero(), "no refresh waits any more")
+		_, late := c.acquirePhysicalDemand() // arrives after the turn
+		require.Nil(t, late)
+		time.Sleep(2 * byteTurnAfter)
+		for range 2 {
+			require.False(t, c.decrementByteDemand())
+			_, _, ok = c.begin()
+			require.False(t, ok, "three writers waited when the turn ended")
+		}
+		require.True(t, c.decrementByteDemand(), "the next turn is due although a writer waits")
+		turn, finish, ok = c.begin()
+		require.True(t, ok)
+		require.NotNil(t, turn)
+		delete(c.refreshWaiters, 1)
+		finish()
+		require.True(t, c.byteHeldSince.IsZero(), "no refresh waits any more")
+	})
 }
 
-// A step that ran out of time shrinks the next one; one that fit easily lets it
-// grow again, so one slow build does not leave every later step tiny.
-func TestByteTurnStepSizeRecovers(t *testing.T) {
-	c := &CheckoutCoordinator{refreshWaiters: map[uint64]*checkoutRefreshRequest{1: {admittedAt: time.Now().Add(-2 * byteTurnAfter)}}}
-	c.byteHeldSince = time.Now().Add(-2 * byteTurnAfter)
-	step := func(lane bool, run func(*byteMutationAttempt)) int {
-		ctx, finish, ok := c.beginByteMutationAttempt(t.Context())
-		require.True(t, ok)
-		turn := byteTurnFrom(ctx)
-		require.NotNil(t, turn)
-		if lane {
-			c.startTurnStep(turn)
+// Every turn is followed by an undisturbed pause for the writers. It doubles with
+// each turn that kept nothing and is back to normal after one that did.
+func TestByteTurnPauses(t *testing.T) {
+	inByteTurnClock(t, func(t *testing.T, c byteTurnClock) {
+		var pauses []time.Duration
+		pause := func(lane bool, work time.Duration, publishes bool) {
+			c.run(lane, work, publishes)
+			pauses = append(pauses, c.awaitTurn().Round(time.Second))
 		}
-		run(turn)
+		const quick = 50 * time.Millisecond
+		pause(true, quick, true)
+		pause(true, time.Hour, false)
+		pause(false, time.Hour, false) // another checkout's build kept the lane
+		pause(true, quick, false)      // failed, or outdated before it could publish
+		pause(true, time.Hour, false)
+		pause(true, time.Hour, false)
+		pause(true, quick, true)
+		s := time.Second
+		require.Equal(t, []time.Duration{3 * s, 6 * s, 12 * s, 24 * s, 30 * s, 30 * s, 3 * s}, pauses)
+	})
+}
+
+// A step that took too long makes the next one smaller even if it published. One
+// that left room lets it grow, but not beyond what should still fit.
+func TestByteTurnStepSize(t *testing.T) {
+	inByteTurnClock(t, func(t *testing.T, c byteTurnClock) {
+		long, limit := time.Hour, byteTurnLimit
+		var sizes []int
+		for _, turn := range []struct {
+			lane      bool
+			work      time.Duration
+			publishes bool
+		}{
+			{false, long, false}, // never got the build lane
+			{true, long, false},
+			{true, long, false},
+			{true, limit * 3 / 4, true}, // fits, without room for more
+			{true, limit / 4, true},
+			{true, limit / 100, true},
+		} {
+			sizes = append(sizes, c.run(turn.lane, turn.work, turn.publishes))
+		}
+		require.Equal(t, []int{32, 32, 8, 2, 2, 6}, sizes)
+		require.Equal(t, importInteractivePaths, c.byteTurnFiles)
+
+		// Work after the commit point is not interrupted, such as a chain fold.
+		c.awaitTurn()
+		turn, finish, _ := c.begin()
+		c.holdWriters(turn)
+		c.limitTurn(turn)
+		c.startTurnStep(turn.ctx, turn)
+		turn.commit()
+		time.Sleep(limit * 2)
 		finish()
-		return turn.files
-	}
-	interrupt := (*byteMutationAttempt).interrupt
-	fits := (*byteMutationAttempt).commit
-	barely := func(a *byteMutationAttempt) { a.commit(); a.started = a.started.Add(-byteTurnLimit / 2) }
-	nothing := func(*byteMutationAttempt) {}
-	var sizes []int
-	sizes = append(sizes, step(false, interrupt)) // never got the build lane
-	for _, run := range []func(*byteMutationAttempt){interrupt, interrupt, nothing, barely, fits, fits, fits, nothing} {
-		sizes = append(sizes, step(true, run))
-	}
-	require.Equal(t, []int{32, 32, 8, 2, 2, 2, 8, 32, 32}, sizes)
+		require.Equal(t, importInteractivePaths/byteTurnShrink, c.byteTurnFiles)
+		require.Zero(t, c.byteTurnsLost)
+	})
 }
 
 // While another checkout's long build keeps the lane, turns cannot build. They
 // must not take the writers' time one after the other either.
 func TestByteTurnWithoutTheBuildLaneIsNotRepeatedAtOnce(t *testing.T) {
-	shortenByteTurns(t, time.Second, 300*time.Millisecond)
-	f, c, l := newByteTurnFixture(t, nil)
+	shortenByteTurns(t, 200*time.Millisecond, 200*time.Millisecond)
+	f, c, l, log := newByteTurnFixture(t, nil)
 	release, err := c.gate.Acquire(t.Context(), ViewBuildInteractive)
 	require.NoError(t, err)
 	w := startSteadyWriters(t, f, l, 1, func(int) string { return "steady.go" })
 	ticket := editOnce(t, f, l, "earlier.go", "package fixture\nfunc Earlier() {}\n")
-	time.Sleep(5 * time.Second)
-	w.mu.Lock()
-	held := 0
-	for _, ack := range w.acks {
-		if ack.wait > byteTurnLimit/2 {
-			held++
-		}
+	require.Eventually(t, func() bool { return len(log.turns()) >= 3 }, 20*time.Second, 20*time.Millisecond)
+	for _, turn := range log.turns() {
+		require.Equal(t, "checkout coordinator: build turn between writers did not get the build lane", turn.message)
 	}
-	w.mu.Unlock()
-	require.GreaterOrEqual(t, held, 1, "a turn should have been tried")
-	require.LessOrEqual(t, held, 5)
+	log.requireBounded(t, 2*time.Second)
 	release()
-	select {
-	case result := <-ticket.Ticket.Done:
-		require.NoError(t, result.Err)
-	case <-time.After(15 * time.Second):
-		t.Fatal("the refresh never completed after the lane was free")
-	}
+	awaitRefreshed(t, ticket, 15*time.Second, "the refresh never completed after the lane was free")
 	w.stop()
 }
 

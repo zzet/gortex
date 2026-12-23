@@ -450,6 +450,9 @@ type CheckoutCycle struct {
 	// (a lost route flip), base_moved or head_moved. Empty for every other
 	// cycle, including one batch of a large working tree, which is routed.
 	rescheduledBy string
+	// turnRanOutIn is the build phase a turn between writers was interrupted in
+	// (checkout_byte_turn.go), empty for every other cycle.
+	turnRanOutIn string
 	// Deferred reports that the cycle never ran. Three causes share the field:
 	// daemon warmup has not opened the build lane, its bounded background queue
 	// was saturated, or the resolver-visible input cohort could not be
@@ -532,6 +535,10 @@ type CheckoutCoordinator struct {
 	byteHeldSince time.Time
 	byteTurnPass  int
 	byteTurnFiles int
+	byteTurnsLost int
+	// declinedParentTree is the committed tree a turn could not build over a
+	// borrowed parent (pendingPrimaryCommit). Only the loop's cycles use it.
+	declinedParentTree string
 
 	// racyHeal tracks the start-time index refresh (checkout_racy_index.go).
 	racyHeal racyHealState
@@ -1793,7 +1800,7 @@ func (c *CheckoutCoordinator) cycle(ctx context.Context) (walPaused bool) {
 		return
 	}
 	defer func() { release() }()
-	c.startTurnStep(turn)
+	c.startTurnStep(ctx, turn)
 	admission := cycleAdmission{
 		Preflight: preflightDone.Sub(preflightStarted),
 		CycleLock: laneQueued.Sub(preflightDone),
@@ -3743,6 +3750,13 @@ func (c *CheckoutCoordinator) resolveCommitLayerWithBudget(
 	if !errors.Is(err, errClosureTruncated) {
 		viewmetrics.Observe(viewmetrics.CoordinatorBuildSeconds, time.Since(started), viewmetrics.SlotCommit)
 	}
+	if passed && errors.Is(err, errClosureTruncated) {
+		// The caller's fallback to the primary goes on to the route, and this
+		// cycle no longer holds the lock for that. The next one starts there.
+		c.declinedParentTree = targetTree
+		keepByteTurn(ctx)
+		return 0, false, errCommitParentDeclined
+	}
 	if err != nil {
 		if flight != nil && isBackgroundLaneYieldCancel(ctx) && c.lifetimeContext().Err() == nil {
 			if resumedGenID > 0 && flight.generationID != resumedGenID {
@@ -3777,6 +3791,7 @@ func (c *CheckoutCoordinator) resolveCommitLayerWithBudget(
 	}
 	if passed {
 		c.retainCommit(ctx, generationIdentityKey(identity), generationID)
+		keepByteTurn(ctx)
 		return 0, false, errCommitBuiltBesideWriters
 	}
 	return generationID, false, nil
@@ -3821,6 +3836,11 @@ func (c *CheckoutCoordinator) rescheduleObsoleteCommit(err error, out *CheckoutC
 	if errors.Is(err, errCommitBuiltBesideWriters) {
 		out.Rescheduled, out.CommitBuilt = true, true
 		c.SignalDemand("a commit layer built beside writers is ready to route")
+		return true
+	}
+	if errors.Is(err, errCommitParentDeclined) {
+		out.Rescheduled = true
+		c.SignalDemand("the commit layer needs the primary as its base")
 		return true
 	}
 	if !errors.Is(err, errCommitTargetMoved) {
@@ -4562,6 +4582,7 @@ func (c *CheckoutCoordinator) buildDirtyLayerAttempts(
 	}
 	var stamped GenerationIdentity
 	var work *GenerationWorkCounters
+	stepFiles, stepCarries := byteTurnStep(ctx)
 	for attempt := 0; attempt < 2; attempt++ {
 		attemptCtx, cancelAttempt := context.WithCancelCause(ctx)
 		motion := &semanticMotionAttempt{ctx: attemptCtx, cancel: cancelAttempt}
@@ -4588,7 +4609,8 @@ func (c *CheckoutCoordinator) buildDirtyLayerAttempts(
 			// it carries, so a delta over a parent that covers the dirty set
 			// stays one delta.
 			importLarge:             true,
-			importStepFiles:         byteTurnStepFiles(ctx),
+			importStepFiles:         stepFiles,
+			importStep:              stepCarries,
 			priorPartialFingerprint: parent.partialFingerprint,
 			// Enrichment after publication (enrichment_followup.go).
 			deferEnrichment: c.defersEnrichment(),
@@ -4818,6 +4840,7 @@ func (c *CheckoutCoordinator) flip(
 	default:
 		noteRetirementReferenceReleased()
 	}
+	keepByteTurn(ctx)
 	return nil
 }
 

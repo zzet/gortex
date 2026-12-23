@@ -18,28 +18,38 @@ import (
 //   - the turn is one cycle. Until byteTurnLimit it is not interrupted, and
 //     writers that arrive wait for it; past the limit they interrupt it like
 //     any build;
-//   - as many writers as wait when it ends go before the next turn, and if it
-//     did not even get the build lane, the next one is byteTurnAfter away;
-//   - what it does is kept. A commit layer does not depend on the working tree,
-//     so it is built while writers pass and routed by the next turn. A working
-//     tree is built in steps; one that did not fit makes the next one smaller,
-//     one that fit easily lets it grow again.
+//   - the next turn is at least byteTurnAfter after the end of this one, and as
+//     many writers as wait at its end go first. A turn that kept nothing doubles
+//     that pause, up to byteTurnMaxPause;
+//   - what a turn does is kept. A commit layer does not depend on the working
+//     tree, so it is built while writers pass and routed by the next turn. A
+//     working tree is built in steps: one that took too long makes the next one
+//     smaller, one that left room lets it grow again.
 var (
-	byteTurnAfter = 3 * time.Second
-	// byteTurnLimit leaves a build time to notice the interruption, so that no
-	// writer waits 2 s for one turn.
+	byteTurnAfter    = 3 * time.Second
+	byteTurnMaxPause = 30 * time.Second
+	// byteTurnLimit is not the longest hold. A build notices the interruption
+	// only between its larger reads, up to 2 s later on a repository of 10,000
+	// files, and what follows a commit, such as a chain fold, is not interrupted.
 	byteTurnLimit = 1500 * time.Millisecond
 )
 
-// byteTurnScale is how much a step shrinks when a turn ran out, and how much it
-// grows when the larger step should still fit.
-const byteTurnScale = 4
+const (
+	// byteTurnShrink is how much smaller the step after an overrun is.
+	byteTurnShrink = 4
+	// byteTurnLoggedPaths bounds the paths the log names for one step.
+	byteTurnLoggedPaths = 3
+)
 
 type byteTurnUnlockKey struct{}
 
 // errCommitBuiltBesideWriters ends a turn whose commit layer was built without
 // the cycle lock: the layer is kept, and the next cycle routes it.
 var errCommitBuiltBesideWriters = errors.New("indexer: commit layer built beside writers")
+
+// errCommitParentDeclined ends a turn that found, after it gave the cycle lock
+// up, that the commit layer cannot be built over a borrowed parent.
+var errCommitParentDeclined = errors.New("indexer: borrowed commit parent declined beside writers")
 
 // noteHeldBackLocked records that writers hold a waiting refresh back. Caller
 // holds byteMu.
@@ -60,32 +70,78 @@ func (c *CheckoutCoordinator) byteTurnDueLocked(oldest time.Time) bool {
 	if oldest.After(since) {
 		since = oldest
 	}
-	return time.Since(since) >= byteTurnAfter
+	return time.Since(since) >= c.byteTurnPauseLocked()
 }
 
-// finishByteTurnLocked settles the turn state at the end of an attempt. Caller
-// holds byteMu.
-func (c *CheckoutCoordinator) finishByteTurnLocked(a *byteMutationAttempt, committed bool, oldest time.Time) {
-	if a.limit != nil {
-		a.limit.Stop()
+// byteTurnPauseLocked is how long writers go undisturbed before the next turn.
+// Caller holds byteMu.
+func (c *CheckoutCoordinator) byteTurnPauseLocked() time.Duration {
+	pause := byteTurnAfter
+	for range c.byteTurnsLost {
+		if pause *= 2; pause >= byteTurnMaxPause {
+			return byteTurnMaxPause
+		}
 	}
+	return pause
+}
+
+// finishByteTurnLocked settles the turn state at the end of an attempt and
+// reports whether a turn that held writers kept nothing. Caller holds byteMu.
+func (c *CheckoutCoordinator) finishByteTurnLocked(a *byteMutationAttempt, committed bool, oldest time.Time) (lost bool) {
 	if a.turn {
 		c.byteTurnPass = c.byteDemand
-		switch {
-		case a.started.IsZero():
-			// Another checkout's build kept the lane. Holding writers again at
-			// once would not get it any sooner.
-			if a.expired {
-				c.byteHeldSince = time.Now()
-			}
-		case context.Cause(a.ctx) == errByteMutationHandoff:
-			c.byteTurnFiles = max(1, a.files/byteTurnScale)
-		case committed && time.Since(a.started) < byteTurnLimit/byteTurnScale:
-			c.byteTurnFiles = min(importInteractivePaths, a.files*byteTurnScale)
+		if committed || a.kept || a.settled {
+			c.byteTurnsLost = 0
+		} else if a.limit != nil {
+			c.byteTurnsLost, lost = c.byteTurnsLost+1, true
+		}
+		if a.limit != nil { // it had the cycle lock
+			a.limit.Stop()
+			c.byteHeldSince = time.Now()
+		}
+		if took := time.Since(a.started); a.started.IsZero() {
+			// Another checkout's build kept the lane: this says nothing about
+			// the step.
+		} else if a.expired {
+			c.byteTurnFiles = max(1, a.files/byteTurnShrink)
+		} else if committed {
+			// A step costs at most in proportion to its files, so this many
+			// times as many still leave a quarter of the limit.
+			room := max(1, int(byteTurnLimit*3/4/max(took, time.Millisecond)))
+			c.byteTurnFiles = min(importInteractivePaths, a.files*room)
 		}
 	}
 	if oldest.IsZero() || committed && !a.turn {
-		c.byteHeldSince, c.byteTurnFiles = time.Time{}, 0
+		c.byteHeldSince, c.byteTurnFiles, c.byteTurnsLost = time.Time{}, 0, 0
+	}
+	return lost
+}
+
+// logByteTurn says how a turn that held writers ended. One that keeps running
+// into its limit keeps the refresh behind, so the log names what did not fit.
+func (c *CheckoutCoordinator) logByteTurn(a *byteMutationAttempt, lost bool, turnsLost int, pause time.Duration) {
+	if a.limit == nil || c.logger == nil {
+		return
+	}
+	fields := []zap.Field{
+		zap.String("checkout", c.checkoutID), zap.Duration("held", time.Since(a.locked)),
+		zap.String("phase", a.build.progressPhase()), zap.Int("step_files", a.files),
+		zap.Int("paths", a.carried), zap.Strings("first_paths", a.paths),
+	}
+	if !lost {
+		c.logger.Debug("checkout coordinator: build turn between writers ended", fields...)
+		return
+	}
+	fields = append(fields, zap.Int("turns_without_progress", turnsLost), zap.Duration("next_turn_in", pause))
+	switch {
+	case a.started.IsZero():
+		c.logger.Info("checkout coordinator: build turn between writers did not get the build lane", fields...)
+	case !a.expired:
+		c.logger.Info("checkout coordinator: build turn between writers kept nothing", fields...)
+	case a.carried > 1:
+		c.logger.Info("checkout coordinator: build step does not fit between writers; trying a smaller one", fields...)
+	default:
+		c.logger.Warn("checkout coordinator: refresh is stuck, a single build step does not fit between writers", fields...)
 	}
 }
 
@@ -97,13 +153,27 @@ func byteTurnFrom(ctx context.Context) *byteMutationAttempt {
 	return nil
 }
 
-// byteTurnStepFiles is how many files a turn's working-tree build may carry,
-// zero outside a turn.
-func byteTurnStepFiles(ctx context.Context) int {
+// keepByteTurn notes that a turn's cycle did something that outlasts it without
+// publishing a layer.
+func keepByteTurn(ctx context.Context) {
 	if a := byteTurnFrom(ctx); a != nil {
-		return a.files
+		a.kept = true
 	}
-	return 0
+}
+
+// byteTurnStep is how many files a turn's working-tree build may carry, and what
+// to tell the paths it does carry. Zero and nil outside a turn.
+func byteTurnStep(ctx context.Context) (files int, carries func([]LayerPathChange)) {
+	a := byteTurnFrom(ctx)
+	if a == nil {
+		return 0, nil
+	}
+	return a.files, func(step []LayerPathChange) {
+		a.carried, a.paths = len(step), nil
+		for _, change := range step[:min(len(step), byteTurnLoggedPaths)] {
+			a.paths = append(a.paths, change.Path)
+		}
+	}
 }
 
 // holdWriters makes writers that arrive from now on wait for the turn, so the
@@ -122,6 +192,7 @@ func (c *CheckoutCoordinator) limitTurn(turn *byteMutationAttempt) {
 	viewmetrics.Count(viewmetrics.CheckoutByteHandoffTotal, viewmetrics.ByteHandoffTurn)
 	c.byteMu.Lock()
 	defer c.byteMu.Unlock()
+	turn.locked = time.Now()
 	turn.limit = time.AfterFunc(byteTurnLimit, func() {
 		c.byteMu.Lock()
 		defer c.byteMu.Unlock()
@@ -132,19 +203,16 @@ func (c *CheckoutCoordinator) limitTurn(turn *byteMutationAttempt) {
 		if c.byteDemand > 0 {
 			turn.interrupt()
 		}
-		if c.logger != nil {
-			c.logger.Debug("checkout coordinator: build turn reached its limit",
-				zap.String("checkout", c.checkoutID), zap.Int("writers_waiting", c.byteDemand),
-				zap.Int("step_files", turn.files))
-		}
 	})
 }
 
-// startTurnStep notes that the turn got the build lane.
-func (c *CheckoutCoordinator) startTurnStep(turn *byteMutationAttempt) {
+// startTurnStep notes that the turn got the build lane, and the build whose
+// progress it is judged by.
+func (c *CheckoutCoordinator) startTurnStep(ctx context.Context, turn *byteMutationAttempt) {
 	if turn == nil {
 		return
 	}
+	turn.build = attemptFrom(ctx)
 	c.byteMu.Lock()
 	turn.started = time.Now()
 	c.byteMu.Unlock()

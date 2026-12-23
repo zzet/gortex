@@ -161,6 +161,8 @@ type DirtyLayerRequest struct {
 	// is left over is imported by the cycles after it. Zero keeps the ordinary
 	// sizes (importInteractivePaths, importBatchFiles).
 	importStepFiles int
+	// importStep, when set, is told the changes the build carries.
+	importStep func([]LayerPathChange)
 	// priorPartialFingerprint identifies the previous import batch even if the planner refused its parent.
 	priorPartialFingerprint string
 	// narrowMotion, when set, is told the paths a batched build actually
@@ -391,6 +393,9 @@ func (b *SparseGenerationBuilder) BuildDirtyLayer(
 				req.narrowMotion(paths)
 			}
 		}
+	}
+	if req.importStep != nil {
+		req.importStep(changes)
 	}
 	if req.stamped != nil {
 		*req.stamped = identity
