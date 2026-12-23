@@ -2,7 +2,11 @@ package store_sqlite
 
 import (
 	"context"
+	"database/sql"
 	"errors"
+	"fmt"
+	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -605,4 +609,189 @@ func TestContractCoreWindowCloseIdentifiesTheOpenedSequence(t *testing.T) {
 	s.ForgetContractReceiptWritesForTest("repo", "", []string{a.FilePath})
 	_, ok = s.ContractCoreWindowClosedAt("repo", "", a.FilePath, first)
 	require.False(t, ok, "a restarted sequence cannot match a previous process's close")
+}
+
+func TestUnacceptedContractBoundaryReceiptPathsBoundedAndIndexed(t *testing.T) {
+	s := openCatalogStore(t)
+	s.stopCheckpointLoop()
+	s.stopMaintenanceLane()
+	ctx := t.Context()
+
+	acceptedRows := make([]graph.ContractBoundaryReceipt, 70)
+	for i := range acceptedRows {
+		acceptedRows[i] = boundaryStorageReceipt(fmt.Sprintf("accepted_%02d.go", i), fmt.Sprintf("a%02d", i))
+	}
+	require.NoError(t, s.SetContractBoundaryReceiptsContext(ctx, acceptedRows))
+	require.NoError(t, s.AcceptContractBoundaryReceiptsContext(ctx, acceptedRows))
+
+	otherActor := boundaryStorageReceipt("other_actor.go", "oa")
+	otherActor.CheckoutID = "linked"
+	otherRepo := boundaryStorageReceipt("other_repo.go", "or")
+	otherRepo.RepoPrefix, otherRepo.FilePath = "other", "other/other_repo.go"
+	require.NoError(t, s.SetContractBoundaryReceiptsContext(ctx, []graph.ContractBoundaryReceipt{otherActor, otherRepo}))
+	require.NoError(t, s.AtGeneration(2).SetContractBoundaryReceiptsContext(ctx, []graph.ContractBoundaryReceipt{boundaryStorageReceipt("other_gen.go", "og")}))
+
+	var mu sync.Mutex
+	var queries []string
+	readStatementObserver = func(q string) {
+		if strings.Contains(q, "accepted=0") {
+			mu.Lock()
+			queries = append(queries, q)
+			mu.Unlock()
+		}
+	}
+	t.Cleanup(func() { readStatementObserver = nil })
+
+	got, err := s.UnacceptedContractBoundaryReceiptPathsContext(ctx, "repo", "")
+	require.NoError(t, err)
+	require.Empty(t, got)
+	mu.Lock()
+	used := append([]string(nil), queries...)
+	mu.Unlock()
+	require.NotEmpty(t, used)
+	for _, q := range used {
+		require.Contains(t, planOfUnbound(t, s, q), "USING COVERING INDEX contract_boundary_receipt_unaccepted")
+	}
+
+	unaccepted := make([]graph.ContractBoundaryReceipt, 64)
+	want := make([]string, 64)
+	for i := range unaccepted {
+		unaccepted[i] = boundaryStorageReceipt(fmt.Sprintf("pending_%02d.go", i), fmt.Sprintf("p%02d", i))
+		want[i] = unaccepted[i].FilePath
+	}
+	require.NoError(t, s.SetContractBoundaryReceiptsContext(ctx, unaccepted))
+	got, err = s.UnacceptedContractBoundaryReceiptPathsContext(ctx, "repo", "")
+	require.NoError(t, err)
+	require.Equal(t, want, got)
+
+	require.NoError(t, s.SetContractBoundaryReceiptsContext(ctx, []graph.ContractBoundaryReceipt{boundaryStorageReceipt("pending_64.go", "p64")}))
+	got, err = s.UnacceptedContractBoundaryReceiptPathsContext(ctx, "repo", "")
+	require.ErrorIs(t, err, ErrContractBoundaryReceiptLimit)
+	require.Nil(t, got)
+
+	canceled, cancel := context.WithCancel(ctx)
+	cancel()
+	got, err = s.UnacceptedContractBoundaryReceiptPathsContext(canceled, "repo", "")
+	require.ErrorIs(t, err, context.Canceled)
+	require.Nil(t, got)
+}
+
+func TestMigrateSchemaAddsContractBoundaryUnacceptedIndex(t *testing.T) {
+	previous, found := 0, false
+	for _, m := range schemaMigrations {
+		if m.version == contractBoundaryUnacceptedIndexSchemaVersion {
+			found = true
+			require.False(t, m.rebuild)
+			require.NotNil(t, m.inPlace)
+			require.True(t, m.preserveAnalysis)
+			break
+		}
+		previous = m.version
+	}
+	require.True(t, found)
+
+	t.Run("upgrade_and_reopen", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "store.sqlite")
+		s, err := Open(path)
+		require.NoError(t, err)
+		accepted := boundaryStorageReceipt("accepted.go", "a")
+		unaccepted := boundaryStorageReceipt("unaccepted.go", "u")
+		require.NoError(t, s.SetContractBoundaryReceiptsContext(t.Context(), []graph.ContractBoundaryReceipt{accepted, unaccepted}))
+		require.NoError(t, s.AcceptContractBoundaryReceiptsContext(t.Context(), []graph.ContractBoundaryReceipt{accepted}))
+		require.NoError(t, s.Close())
+
+		withRawDB(t, path, func(db *sql.DB) {
+			_, err := db.Exec(`DROP INDEX contract_boundary_receipt_unaccepted`)
+			require.NoError(t, err)
+			for range 2 {
+				tx, err := db.Begin()
+				require.NoError(t, err)
+				require.NoError(t, createContractBoundaryUnacceptedIndex(tx))
+				require.NoError(t, tx.Commit())
+			}
+			require.True(t, indexNames(t, db)["contract_boundary_receipt_unaccepted"])
+			_, err = db.Exec(`DROP INDEX contract_boundary_receipt_unaccepted`)
+			require.NoError(t, err)
+			require.NoError(t, setUserVersion(db, previous))
+		})
+
+		var sawStarted, sawFinished bool
+		var indexPresentBeforeStep bool
+		migrated, err := Open(path, WithMigrationObserver(func(p MigrationProgress) {
+			if p.Version != contractBoundaryUnacceptedIndexSchemaVersion {
+				return
+			}
+			switch p.Phase {
+			case MigrationStarted:
+				sawStarted = true
+				ro, roErr := sql.Open("sqlite", sqliteDSN(path, "mode=ro"))
+				require.NoError(t, roErr)
+				indexPresentBeforeStep = indexNames(t, ro)["contract_boundary_receipt_unaccepted"]
+				_ = ro.Close()
+			case MigrationFinished:
+				sawFinished = true
+			}
+		}))
+		require.NoError(t, err)
+		require.True(t, sawStarted, "expected v%d MigrationStarted event", contractBoundaryUnacceptedIndexSchemaVersion)
+		require.True(t, sawFinished, "expected v%d MigrationFinished event", contractBoundaryUnacceptedIndexSchemaVersion)
+		require.False(t, indexPresentBeforeStep, "index must not be built by schemaSQL before v%d runs", contractBoundaryUnacceptedIndexSchemaVersion)
+		require.False(t, migrated.NeedsRebuild())
+		version, err := readUserVersion(migrated.db)
+		require.NoError(t, err)
+		require.Equal(t, currentSchemaVersion, version)
+		require.True(t, indexNames(t, migrated.db)["contract_boundary_receipt_unaccepted"])
+		paths, err := migrated.UnacceptedContractBoundaryReceiptPathsContext(t.Context(), "repo", "")
+		require.NoError(t, err)
+		require.Equal(t, []string{unaccepted.FilePath}, paths)
+		got, ok, err := migrated.ContractBoundaryReceiptContext(t.Context(), "repo", "", accepted.FilePath)
+		require.NoError(t, err)
+		require.True(t, ok && got.Accepted)
+		require.NoError(t, migrated.Close())
+
+		var reopenedEvents int
+		reopened, err := Open(path, WithMigrationObserver(func(MigrationProgress) { reopenedEvents++ }))
+		require.NoError(t, err)
+		defer reopened.Close()
+		require.Zero(t, reopenedEvents)
+		require.True(t, indexNames(t, reopened.db)["contract_boundary_receipt_unaccepted"])
+		paths, err = reopened.UnacceptedContractBoundaryReceiptPathsContext(t.Context(), "repo", "")
+		require.NoError(t, err)
+		require.Equal(t, []string{unaccepted.FilePath}, paths)
+	})
+
+	t.Run("in_memory_open", func(t *testing.T) {
+		mem, err := Open(":memory:")
+		require.NoError(t, err)
+		defer mem.Close()
+		require.True(t, indexNames(t, mem.db)["contract_boundary_receipt_unaccepted"])
+		paths, err := mem.UnacceptedContractBoundaryReceiptPathsContext(t.Context(), "repo", "")
+		require.NoError(t, err)
+		require.Empty(t, paths)
+	})
+
+	t.Run("rebuild_and_reopen", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "rebuild.sqlite")
+		withRawDB(t, path, func(db *sql.DB) {
+			_, err := db.Exec(`CREATE TABLE nodes (id TEXT PRIMARY KEY)`)
+			require.NoError(t, err)
+			require.NoError(t, setUserVersion(db, 2))
+		})
+		rebuilt, err := Open(path, WithRebuild())
+		require.NoError(t, err)
+		require.True(t, rebuilt.wiped)
+		require.True(t, indexNames(t, rebuilt.db)["contract_boundary_receipt_unaccepted"])
+		paths, err := rebuilt.UnacceptedContractBoundaryReceiptPathsContext(t.Context(), "repo", "")
+		require.NoError(t, err)
+		require.Empty(t, paths)
+		require.NoError(t, rebuilt.Close())
+
+		reopened, err := Open(path)
+		require.NoError(t, err)
+		defer reopened.Close()
+		require.True(t, indexNames(t, reopened.db)["contract_boundary_receipt_unaccepted"])
+		paths, err = reopened.UnacceptedContractBoundaryReceiptPathsContext(t.Context(), "repo", "")
+		require.NoError(t, err)
+		require.Empty(t, paths)
+	})
 }

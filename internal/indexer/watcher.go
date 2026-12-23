@@ -81,6 +81,9 @@ type mutationWaiter struct {
 	ticket             *MutationTicket
 	tool               bool
 	native             bool
+	landed             bool        // body applied; a parked catch-up completes it
+	enqueued           os.FileInfo // the file when the ticket was issued
+	issued             time.Time
 	done               chan MutationResult
 	publication        *PublicationPhaseRecord
 	schedulingEntered  time.Time
@@ -236,6 +239,8 @@ type Watcher struct {
 	mu                     sync.Mutex
 	stopping               bool
 	asyncWork              sync.WaitGroup
+	readAhead              pointReadAhead
+	catchupDrain           // finishes parked catch-ups (watcher_catchup.go)
 	// patchMu serialises per-path patchGraph invocations so the
 	// post-patch reach rebuild (which scans every Node.Meta) cannot
 	// race with another debounced patch's IndexFile / EvictFile /
@@ -1121,6 +1126,11 @@ func (w *Watcher) Start(paths []string) (retErr error) {
 	}()
 	if len(paths) == 0 {
 		return errors.New("watcher: no paths to watch")
+	}
+	if idx := w.currentMutationIndexer(); idx != nil {
+		if _, _, _, carried := idx.carriedCatchup(w.newerGenerationQueued); carried {
+			w.armCatchupDrain() // an earlier watcher of this repository stopped first
+		}
 	}
 
 	// WSL2 / slow-mount degradation: on a 9p/drvfs mount (a Windows drive
@@ -3124,6 +3134,9 @@ func (w *Watcher) scheduleMutationEntered(path string, kind ChangeKind, record *
 }
 
 func (w *Watcher) scheduleMutationEnteredEvent(path string, kind ChangeKind, record *PublicationPhaseRecord, entered time.Time, tool, native bool) *MutationTicket {
+	// Of any kind: a save that renames a new file into place may arrive as a
+	// creation, a rename or a modification.
+	enqueued := statFileVersion(path)
 	w.mu.Lock()
 	if native && w.holdNativeForToolLocked(path, kind) {
 		w.mu.Unlock()
@@ -3187,7 +3200,7 @@ func (w *Watcher) scheduleMutationEnteredEvent(path string, kind ChangeKind, rec
 		}
 		w.observedMutationGeneration[path] = generation
 	}
-	w.mutationWaiters[path][generation] = mutationWaiter{done: done, ticket: ticket, publication: ticket.PublicationRecord, schedulingEntered: entered, backgroundEligible: backgroundEligible, tool: tool, native: native}
+	w.mutationWaiters[path][generation] = mutationWaiter{done: done, ticket: ticket, publication: ticket.PublicationRecord, schedulingEntered: entered, backgroundEligible: backgroundEligible, tool: tool, native: native, enqueued: enqueued, issued: time.Now()}
 	delay := time.Duration(w.config.DebounceMs) * time.Millisecond
 	if tool {
 		delay = 0
@@ -3420,6 +3433,10 @@ func (w *Watcher) runPointMutationAttempt(path string, kind ChangeKind, generati
 		w.noteMutationSuperseded()
 		supersededRecorded = true
 	}
+	if errors.Is(patchErr, errCatchupDetached) {
+		complete = false // the parked catch-up completes this ticket
+		return
+	}
 	if errors.Is(patchErr, errPatchLandedSuperseded) {
 		patchErr = nil
 	}
@@ -3550,6 +3567,9 @@ func (w *Watcher) completeMutationWaitersObserved(
 	var cleanGen uint64
 	for generation, waiter := range w.mutationWaiters[path] {
 		if generation <= appliedGeneration {
+			if err != nil && waiter.landed && generation < appliedGeneration {
+				continue // a later edit's failure is not this landed one's
+			}
 			if w.finishMutationTierLocked(path, waiter.ticket, err, fanout) && generation > cleanGen {
 				cleanGen = generation
 			}
@@ -4260,6 +4280,68 @@ func (w *Watcher) patchGraphPointAttempt(
 	if !current {
 		return errMutationSuperseded
 	}
+	cold := false
+	if !receiptChecked {
+		// The startup replay patches its files one after another, so a read
+		// for one of them would delay all the others.
+		cold = w.readPointInputs(path)
+	}
+	landing := &catchupLanding{watcher: w, path: path, generation: generation, publication: publication}
+	if cold && !retry {
+		landing.callers = make(chan struct{})
+	}
+	callersRead := landing.callers == nil
+	defer func() {
+		if !callersRead {
+			close(landing.callers)
+		}
+	}()
+	var err error
+	for {
+		err = w.patchGraphPointHold(landing, kind, receiptChecked, retry, tool, fanout)
+		if !errors.Is(err, errCatchupYielded) {
+			break
+		}
+		// The hold gave the lane back between two stages. While this edit is
+		// current its attempt queues again and finishes the rest; once a newer
+		// one waits, the parked catch-up keeps the ticket.
+		if !landing.parked {
+			continue
+		}
+		w.armCatchupDrain()
+		if !callersRead {
+			callersRead = true
+			w.readCallerImports(landing)
+		}
+		landing.idx.catchup.awaitCallerReads(w.done)
+		if !w.generationCurrent(path, generation) {
+			var finished bool
+			if err, finished = w.leaveLanding(landing, fanout); !finished {
+				return errCatchupDetached
+			}
+			break
+		}
+	}
+	if landing.parked && err != nil {
+		if _, _, finished := landing.outcome(); !finished {
+			// The lane refused the next hold. The drain finishes the rest.
+			if left, finished := w.leaveLanding(landing, fanout); finished {
+				err = left
+			}
+		}
+	}
+	// A transient writer-gate deadline keeps the generation live: its existing
+	// receipt and waiters are retried by the watcher without inventing a new
+	// mutation. Every terminal outcome releases the generation normally.
+	if !retryableMutationError(err) {
+		w.finishGeneration(path, generation)
+	}
+	return err
+}
+
+// patchGraphPointHold is one repository-lane hold of a point mutation.
+func (w *Watcher) patchGraphPointHold(landing *catchupLanding, kind ChangeKind, receiptChecked, retry, tool bool, fanout *DerivedFanoutCompleteness) error {
+	path, generation, publication := landing.path, landing.generation, landing.publication
 	var pending symbolChangeNotification
 	// w.indexer carries the stable lane installed when this watcher was
 	// created. Select the registered Indexer only after admission, because an
@@ -4272,24 +4354,28 @@ func (w *Watcher) patchGraphPointAttempt(
 		// repository lane ahead of background work.
 		laneCtx = withInteractiveRepositoryLane(laneCtx)
 	}
-	preparation := &watcherPointPreparation{watcher: w, path: path, kind: kind, generation: generation, receiptChecked: receiptChecked, retry: retry}
+	var preparation *watcherPointPreparation
+	if !landing.parked {
+		preparation = &watcherPointPreparation{watcher: w, path: path, kind: kind, generation: generation, receiptChecked: receiptChecked, retry: retry}
+	}
 	err := w.indexer.coordinateRepositoryMutationPreparedSource(laneCtx, OutputEntryWatcherPatchGraph, preparation, func(observe func(*OutputSourceContent)) error {
 		idx := w.currentMutationIndexer()
 		if idx == nil {
 			return errWatcherIndexerMissing
 		}
-		return w.patchGraphWithReceiptStateRawSource(laneCtx, idx, path, kind, generation, receiptChecked, &pending, fanout, observe, preparation, publication)
+		hold := w.newCatchupHold(landing)
+		if landing.parked {
+			return w.resumeLanding(idx, landing, hold, fanout)
+		}
+		if retry {
+			hold = nil // a retry repairs a failed catch-up and runs it whole
+		}
+		return w.patchGraphWithReceiptStateRawSource(laneCtx, idx, path, kind, generation, receiptChecked, &pending, fanout, observe, preparation, publication, hold)
 	})
 	cancelLane()
 	// User callbacks are deliberately outside the repository lane. Their
 	// payload was copied while the graph mutation still owned the lane.
 	pending.dispatch()
-	// A transient writer-gate deadline keeps the generation live: its existing
-	// receipt and waiters are retried by the watcher without inventing a new
-	// mutation. Every terminal outcome releases the generation normally.
-	if !retryableMutationError(err) {
-		w.finishGeneration(path, generation)
-	}
 	return err
 }
 
@@ -4316,7 +4402,7 @@ func pointMutationClassification(
 // reindexPointPathRaw runs after the caller has acquired the repository lane.
 // MultiWatcher supplies the cross-repository resolver and derived tail; a
 // standalone Watcher falls back to the equivalent single-repository tail.
-func (w *Watcher) reindexPointPathRaw(idx *Indexer, path string, generation uint64, stamps *PublicationStamps, preparation *watcherPointPreparation, observePublication bool) (*IndexResult, error) {
+func (w *Watcher) reindexPointPathRaw(idx *Indexer, path string, generation uint64, stamps *PublicationStamps, preparation *watcherPointPreparation, observePublication bool, hold *catchupHold) (*IndexResult, error) {
 	if w.pointReindexRaw != nil {
 		return w.pointReindexRaw(path, stamps)
 	}
@@ -4326,6 +4412,7 @@ func (w *Watcher) reindexPointPathRaw(idx *Indexer, path string, generation uint
 	mode := w.pointRelationsMode(path, generation, stamps)
 	mode.traceDerivedWAL = os.Getenv("GORTEX_TRACE_PATCH_WAL") == "1"
 	mode.pointPreparation = preparation
+	mode.hold = hold
 	if observePublication {
 		mode.pointPublicationTarget = idx.prefixPath(idx.relKey(path))
 	}
@@ -4348,7 +4435,7 @@ func (w *Watcher) patchGraphWithReceiptStateRawModern(
 	pending *symbolChangeNotification,
 	fanout *DerivedFanoutCompleteness,
 ) error {
-	return w.patchGraphWithReceiptStateRawSource(ctx, idx, path, kind, generation, receiptChecked, pending, fanout, nil, nil, nil)
+	return w.patchGraphWithReceiptStateRawSource(ctx, idx, path, kind, generation, receiptChecked, pending, fanout, nil, nil, nil, nil)
 }
 
 func (w *Watcher) patchGraphWithReceiptStateRawSource(
@@ -4363,6 +4450,7 @@ func (w *Watcher) patchGraphWithReceiptStateRawSource(
 	observe func(*OutputSourceContent),
 	preparation *watcherPointPreparation,
 	publication *pointPublicationAttempt,
+	hold *catchupHold,
 ) error {
 	stamps := PublicationStampsFrom(ctx)
 	if stamps.switchAttemptControl(patchInspection) {
@@ -4370,12 +4458,12 @@ func (w *Watcher) patchGraphWithReceiptStateRawSource(
 		// includes its real unlock, then outer mutation finalization continues.
 		defer stamps.switchAttemptControl(patchAttemptFinalize)
 	}
-	if !w.generationCurrent(path, generation) {
+	if !w.generationCurrent(path, generation) && !w.mutationOverdue(path, generation, hold) {
 		return errMutationSuperseded
 	}
 	w.patchMu.Lock()
 	defer w.patchMu.Unlock()
-	if !w.generationCurrent(path, generation) {
+	if !w.generationCurrent(path, generation) && !w.mutationOverdue(path, generation, hold) {
 		return errMutationSuperseded
 	}
 	stamps.bindWriterGraph(idx.graph)
@@ -4392,6 +4480,10 @@ func (w *Watcher) patchGraphWithReceiptStateRawSource(
 		if duplicate {
 			if observe != nil && content != nil {
 				observe(content)
+			}
+			if hold != nil && idx.joinCarriedCatchup(hold.landing, w.pointRelationsMode(path, generation, nil).onRelations) {
+				// The body is applied, but its relations are still parked.
+				return w.resumeLanding(idx, hold.landing, hold, fanout)
 			}
 			w.markRefusedRelationTiers(path, generation, true)
 			stamps.recordNativeMtimeDuplicate()
@@ -4428,10 +4520,14 @@ func (w *Watcher) patchGraphWithReceiptStateRawSource(
 	observation := beginDerivedFanoutObservation(idx)
 	defer observation.close()
 	stamps.switchAttemptControlAt(patchExecutorControl, markPointPublication(ctx, PublicationPatchExecutionStarted))
-	result, err := w.reindexPointPathRaw(idx, path, generation, PublicationStampsFrom(ctx), preparation, publication != nil && !publication.independent)
+	result, err := w.reindexPointPathRaw(idx, path, generation, PublicationStampsFrom(ctx), preparation, publication != nil && !publication.independent, hold)
 	stamps.switchAttemptControlAt(patchAttemptFinalize, markPointPublication(ctx, PublicationPatchExecutionFinished))
 	observed := observation.close()
-	if result != nil && len(result.FailedFiles) > 0 && (err == nil || errors.Is(err, resolver.ErrReindexWriteRefused)) {
+	if errors.Is(err, errCatchupYielded) {
+		return err // an earlier catch-up used this hold; nothing was applied
+	}
+	overtaken := result != nil && result.bodyOvertaken
+	if result != nil && !overtaken && len(result.FailedFiles) > 0 && (err == nil || errors.Is(err, resolver.ErrReindexWriteRefused)) {
 		return fmt.Errorf("watcher: exact-path reindex failed for %s", strings.Join(result.FailedFiles, ", "))
 	}
 	if err != nil {
@@ -4443,7 +4539,7 @@ func (w *Watcher) patchGraphWithReceiptStateRawSource(
 		return err
 	}
 	if fanout != nil {
-		*fanout = observed
+		*fanout = mergeDerivedFanout(result.fanoutOfCatchup(), observed)
 	}
 	// A newer generation can be scheduled while the reindex runs — FSEvents
 	// reports a single save as several notifications, and the wider the patch
@@ -4459,16 +4555,23 @@ func (w *Watcher) patchGraphWithReceiptStateRawSource(
 	if result == nil {
 		return errors.New("watcher: exact-path reindex returned no result")
 	}
-	if len(result.FailedFiles) > 0 {
+	if len(result.FailedFiles) > 0 && !overtaken {
 		return fmt.Errorf("watcher: exact-path reindex failed for %s", strings.Join(result.FailedFiles, ", "))
 	}
 	// A second absent-file notification reaches a graph with neither source
 	// rows nor sidecar ownership. It is an identity duplicate, not a deletion.
 	if result.StaleFileCount == 0 && result.DeletedFileCount == 0 {
+		if result.catchupParked {
+			return errCatchupYielded
+		}
 		return nil
 	}
 
-	ev := w.capturePointFileChange(idx, path, kind, before, result.DerivedInvalidation, start, pending)
+	var parked *catchupLanding
+	if result.catchupParked {
+		parked = hold.landing
+	}
+	ev := w.capturePointFileChange(idx, path, kind, before, result.DerivedInvalidation, start, pending, parked)
 	w.publishGraphChange(ev)
 	if w.logger != nil {
 		if laps, observed := PublicationStampsFrom(ctx).snapshotPatchLog(); observed {
@@ -4492,13 +4595,24 @@ func (w *Watcher) patchGraphWithReceiptStateRawSource(
 				zap.Inline(patchWriteLog{split: idx.writeCounterMark().Since(writes), derived: result.derivedWAL}))
 		}
 	}
-	if superseded {
+	if superseded || result.catchupParked || overtaken {
 		// Every core write of the patch landed before the newer generation
 		// overtook it: its files' core-write windows close, as a completed
 		// body's do, though nothing accepts this receipt.
 		if journal := idx.contractCoreInputs; journal != nil {
 			journal.settle()
 			journal.written()
+		}
+		if overtaken {
+			// The newer edit's own read covers this ticket.
+			w.armCatchupDrain()
+			return errMutationSuperseded
+		}
+		if result.catchupParked {
+			if publication != nil {
+				publication.publishedChange = result.pointPublicationCommitted
+			}
+			return errCatchupYielded
 		}
 		return errPatchLandedSuperseded
 	}
@@ -4530,7 +4644,7 @@ func capturePointFileBefore(idx *Indexer, path string, kind ChangeKind) pointFil
 	}
 }
 
-func (w *Watcher) capturePointFileChange(idx *Indexer, path string, kind ChangeKind, before pointFileBefore, plan DerivedInvalidationPlan, start time.Time, pending *symbolChangeNotification) GraphChangeEvent {
+func (w *Watcher) capturePointFileChange(idx *Indexer, path string, kind ChangeKind, before pointFileBefore, plan DerivedInvalidationPlan, start time.Time, pending *symbolChangeNotification, parked *catchupLanding) GraphChangeEvent {
 	freshNodes := idx.graph.GetFileNodes(before.graphKey)
 	freshFingerprint := storedExtractionGraphFingerprints(freshNodes)
 	classification := pointMutationClassification(kind, plan, before.fingerprint, freshFingerprint)
@@ -4565,16 +4679,27 @@ func (w *Watcher) capturePointFileChange(idx *Indexer, path string, kind ChangeK
 			} else {
 				ev.EdgesRemoved = before.edges.incident - freshEdges.incident
 			}
-			incomingBefore, incomingAfter := incomingRegressionForSurvivors(before.edges.incoming, freshEdges.incoming, freshNodes)
-			w.guardResolvedEdgeRegression(
-				path,
-				before.nodes,
-				len(freshNodes),
-				before.edges.resolvedOutgoing,
-				freshEdges.resolvedOutgoing,
-				incomingBefore,
-				incomingAfter,
-			)
+			guard := func(nodes []*graph.Node, edges pointFileEdges) {
+				incomingBefore, incomingAfter := incomingRegressionForSurvivors(before.edges.incoming, edges.incoming, nodes)
+				w.guardResolvedEdgeRegression(
+					path,
+					before.nodes,
+					len(nodes),
+					before.edges.resolvedOutgoing,
+					edges.resolvedOutgoing,
+					incomingBefore,
+					incomingAfter,
+				)
+			}
+			if parked == nil {
+				guard(freshNodes, freshEdges)
+			} else {
+				// Nothing resolved the fresh edges yet.
+				parked.guard = func() {
+					nodes := idx.graph.GetFileNodes(before.graphKey)
+					guard(nodes, countPointFileEdges(idx.graph, nodes, true))
+				}
+			}
 		}
 		if classification == "inert" {
 			w.captureSymbolChange(pending, before.callbackPath, before.symbols, before.symbols)

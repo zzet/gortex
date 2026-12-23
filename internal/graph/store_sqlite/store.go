@@ -132,6 +132,8 @@ type storeCore struct {
 	// fence transaction, seal, writer drain) this store ran; a fenced
 	// continuation skips them (RetirePayloadGenerationQuantumFenced).
 	retirementPreambles atomic.Int64
+	// generationRetired observes finished retirements (OnGenerationRetired).
+	generationRetired atomic.Pointer[func(RetiredGeneration)]
 	// backgroundCheckpoint coordinates the periodic PASSIVE worker and reclaim
 	// with the generation-scoped bulk owner and the final bulk durability
 	// checkpoint before any of them touches the physical writer. It lives on
@@ -149,6 +151,9 @@ type storeCore struct {
 	catalogRootCache  catalogReadCache[catalogRootKey, []Checkout]
 	catalogGraphCache catalogReadCache[string, []DedicatedGraph]
 	catalogRouteCache catalogReadCache[string, catalogRouteResult]
+	// cohortQueue applies persisted contract cohort rows off the publish and
+	// read paths (contract_published_cohort_queue.go).
+	cohortQueue contractCohortQueue
 	// previewRank is the long-lived graph-preview ranking connection
 	// (graph_preview_conn.go), opened on first use and closed with the store.
 	previewRank previewRankPool
@@ -161,6 +166,8 @@ type storeCore struct {
 	// walReclaim holds the reclaim's counters (WALReclaimStats).
 	walReclaim walReclaimState
 	walPassive walPassiveState
+	// Last successful maintenance observation. Status must not issue PRAGMAs.
+	freelistSample atomic.Pointer[FreelistSample]
 	// walCopy is the reclaim copy's budget and counters (wal_copy_pause.go).
 	walCopy walCopyState
 	// walBound holds background writers at the write gate while the reclaim
@@ -1122,6 +1129,22 @@ func openStore(path string, current int, migrations []schemaMigration, o openOpt
 		_ = db.Close()
 		return nil, fmt.Errorf("sqlite sidecar index: %w", err)
 	}
+	if current >= contractBoundaryUnacceptedIndexSchemaVersion && !planHasInPlaceVersion(plan.inPlace, contractBoundaryUnacceptedIndexSchemaVersion) {
+		tx, err := db.Begin()
+		if err != nil {
+			_ = db.Close()
+			return nil, fmt.Errorf("sqlite contract boundary index tx: %w", err)
+		}
+		if err := createContractBoundaryUnacceptedIndex(tx); err != nil {
+			_ = tx.Rollback()
+			_ = db.Close()
+			return nil, fmt.Errorf("sqlite contract boundary unaccepted index: %w", err)
+		}
+		if err := tx.Commit(); err != nil {
+			_ = db.Close()
+			return nil, fmt.Errorf("sqlite contract boundary index commit: %w", err)
+		}
+	}
 	// Only a fully known transition whose every step explicitly preserves
 	// analysis can retain the active generation (e.g. the additive v41 index).
 	// Older/mixed/unknown graph shapes keep conservative invalidation.
@@ -2077,6 +2100,8 @@ func (s *Store) Close() (closeErr error) {
 	if !s.ownsCore {
 		return nil
 	}
+	// Queued cohort rows are written while the store still accepts writes.
+	s.cohortQueue.close(s)
 	// Before GenerationInvalidationStoreClosed below: caches keyed by this
 	// core stop publishing for it (Closed).
 	if !s.coreless() {

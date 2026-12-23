@@ -2,7 +2,9 @@ package graph
 
 import (
 	"iter"
+	"maps"
 	"path"
+	"slices"
 	"strings"
 	"time"
 )
@@ -306,6 +308,11 @@ func IsValidNodeKind(s string) bool {
 	return validNodeKinds[NodeKind(s)]
 }
 
+// NodeKinds returns every known node kind in a stable order.
+func NodeKinds() []NodeKind {
+	return slices.Sorted(maps.Keys(validNodeKinds))
+}
+
 var validNodeKinds = map[NodeKind]bool{
 	KindFile: true, KindPackage: true, KindFunction: true,
 	KindMethod: true, KindType: true, KindInterface: true,
@@ -460,7 +467,7 @@ func JSModuleStem(file string) string {
 		}
 	}
 	switch ext := path.Ext(file); ext {
-	case ".ts", ".tsx", ".js", ".jsx", ".mts", ".cts", ".mjs", ".cjs":
+	case ".ts", ".tsx", ".js", ".jsx", ".mts", ".cts", ".mjs", ".cjs", ".imba", ".imba2":
 		return strings.TrimSuffix(file, ext)
 	}
 	return file

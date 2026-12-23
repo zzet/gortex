@@ -56,8 +56,9 @@ const initialDedicatedBaseAuthorityDomain = "gortex.dedicated-base.startup-autho
 // distinguish prepared bases from completed attempts. Core readiness does not
 // wait for publication. Skipped names a repository nothing was attempted for and why;
 // Err names one that was attempted and failed. A failure is recoverable — the
-// catalog's failed-claim recovery re-enters the same attempt on the next start
-// — so it is reported, never fatal to startup.
+// catalog's failed-claim recovery re-enters the same attempt on the next
+// request — so it is reported, never fatal to startup. RetryIn says when the
+// publisher makes that request itself (dedicated_base_retry.go).
 type InitialBasePublication struct {
 	GraphID        string
 	RepoPrefix     string
@@ -71,6 +72,11 @@ type InitialBasePublication struct {
 	Advanced bool
 	Skipped  string
 	Err      error
+	// Retries counts the earlier attempts of this same update that WAL
+	// pressure refused. RetryIn is the pause before the publisher attempts it
+	// again; zero means it will not.
+	Retries int
+	RetryIn time.Duration
 
 	// Live marks an outcome the git watcher's HEAD-change finalize path asked
 	// for, as opposed to one this daemon start scheduled.
@@ -128,9 +134,17 @@ type basePublishRequest struct {
 	// outcome can say which door asked, and so a consumer's request is not
 	// silenced by the once-per-daemon Schedule memo.
 	demand bool
-	// done, when set, is called with the outcome after the worker records it.
-	// It runs off the publisher's lock.
+	// done, when set, is called with the outcome after the worker records it,
+	// once per attempt: a refused update that waits for a retry reports its
+	// failure now and its later outcome when the retry has run. It runs off the
+	// publisher's lock.
 	done func(InitialBasePublication)
+	// retries counts the attempts WAL pressure has already refused. It rides
+	// on the request, so a newer commit starts again from the shortest pause.
+	retries int
+	// observed is the repository's HEAD-movement count when the request was
+	// queued; see InitialBasePublisher.observed.
+	observed uint64
 	// recovery carries a bare-owner transfer's fence capability into the worker, which the fenced graph requires.
 	recovery *bareOwnerFence
 }
@@ -196,6 +210,16 @@ type InitialBasePublisher struct {
 	// publishing every intermediate commit.
 	pendingOrder []string
 	pendingReq   map[string]basePublishRequest
+	// retries holds, per repository, the update WAL pressure refused until its
+	// pause is over (dedicated_base_retry.go). queued and attempted leave it
+	// out: the refused attempt is finished work, and the next one is counted
+	// when it joins the pending list. So no join waits for a pause.
+	retries map[string]waitingBaseUpdate
+	// observed counts, per repository, the HEAD movements this publisher was
+	// told of. An update whose count is no longer current is for a commit HEAD
+	// has left — whether the newer one is queued, being built or published —
+	// and is never retried.
+	observed map[string]uint64
 	// drainReleased is BeginDraining's flag. A startup request is only
 	// admitted by the worker once it is set, which is what keeps "ready, then
 	// publish" a property of the code. A LIVE request ignores it: the git
@@ -229,6 +253,9 @@ type InitialBasePublisher struct {
 	wake   chan struct{}
 	worker sync.Once
 	done   chan struct{}
+
+	// publishHook stands in for publish in tests; nil in production.
+	publishHook func(context.Context, basePublishRequest) InitialBasePublication
 }
 
 // NewInitialBasePublisher binds a publisher to the lifecycle's installed
@@ -434,6 +461,13 @@ func (p *InitialBasePublisher) enqueueLocked(req basePublishRequest) {
 	if p.pendingReq == nil {
 		p.pendingReq = map[string]basePublishRequest{}
 	}
+	if req.retries == 0 {
+		// A retry keeps the count of the observation it is for.
+		if req.live {
+			p.observeHeadLocked(req.prefix)
+		}
+		req.observed = p.observed[req.prefix]
+	}
 	if existing, queued := p.pendingReq[req.prefix]; queued {
 		if existing.recovery != nil && req.recovery == nil {
 			// The fence refuses an ordinary request, so it must not displace the transfer's own rebuild.
@@ -527,15 +561,14 @@ func (p *InitialBasePublisher) run() {
 	defer close(p.done)
 	for {
 		p.mu.Lock()
+		untilRetry := p.queueDueRetriesLocked()
 		req, ok := p.popLocked()
 		p.mu.Unlock()
 		if !ok {
-			select {
-			case <-p.ctx.Done():
+			if !p.park(untilRetry) {
 				return
-			case <-p.wake:
-				continue
 			}
+			continue
 		}
 		if p.ctx.Err() != nil {
 			// Cancelled between dequeue and publish. Record the skip so the
@@ -546,8 +579,18 @@ func (p *InitialBasePublisher) run() {
 			return
 		}
 		settle := p.firstCopySettler()
-		p.record(p.publish(withFirstCopySettled(p.ctx, settle), req), req.done, settle)
+		outcome := p.attempt(withFirstCopySettled(p.ctx, settle), req)
+		p.planRetry(req, &outcome)
+		p.record(outcome, req.done, settle)
 	}
+}
+
+// attempt runs one popped request.
+func (p *InitialBasePublisher) attempt(ctx context.Context, req basePublishRequest) InitialBasePublication {
+	if p.publishHook != nil {
+		return p.publishHook(ctx, req)
+	}
+	return p.publish(ctx, req)
 }
 
 // firstCopySettler returns the once-only callback that counts one request's
@@ -597,12 +640,11 @@ func (p *InitialBasePublisher) record(outcome InitialBasePublication, done func(
 	switch {
 	case outcome.Err != nil:
 		// Recoverable by construction: a failed claim is re-entered by the
-		// next start's ClaimDedicatedBaseBuild, which verifies and replaces a
+		// next attempt's ClaimDedicatedBaseBuild, which verifies and replaces a
 		// failed payload rather than allocating beside it.
-		p.logger.Warn("daemon: initial committed base publication failed; the dedicated base stays where it was",
-			zap.String("repo", outcome.RepoPrefix), zap.String("graph", outcome.GraphID), zap.Error(outcome.Err))
+		p.logFailure(outcome)
 	case outcome.Skipped != "":
-		p.logger.Debug("daemon: initial committed base publication skipped",
+		p.logger.Debug("daemon: committed base publication skipped",
 			zap.String("repo", outcome.RepoPrefix), zap.String("reason", outcome.Skipped))
 	default:
 		p.logger.Info("daemon: committed base published",
@@ -610,7 +652,8 @@ func (p *InitialBasePublisher) record(outcome InitialBasePublication, done func(
 			zap.Int64("generation", outcome.GenerationID),
 			zap.Bool("already_adopted", outcome.AlreadyAdopted),
 			zap.Bool("advanced", outcome.Advanced),
-			zap.Bool("live", outcome.Live))
+			zap.Bool("live", outcome.Live),
+			zap.Int("retries", outcome.Retries))
 	}
 	if done != nil {
 		done(outcome)
@@ -625,7 +668,8 @@ func (p *InitialBasePublisher) notifyLocked() {
 }
 
 // Pending reports how many scheduled publications have not been attempted yet
-// — the queue depth behind the readiness flip.
+// — the queue depth behind the readiness flip. An update waiting out a retry
+// pause is not one of them.
 func (p *InitialBasePublisher) Pending() int {
 	if p == nil {
 		return 0
@@ -729,7 +773,8 @@ func (p *InitialBasePublisher) JoinFirstCopyAttempts(ctx context.Context) error 
 
 // Wait blocks until every SCHEDULED publication has been attempted. It is the
 // join a test and an orderly shutdown use; nothing on the readiness path calls
-// it.
+// it. An update waiting out a retry pause has been attempted, so Wait does not
+// wait for its next attempt.
 //
 // Two things bound it. It parks on the movement channel rather than polling,
 // so it costs nothing while a publication runs; and it returns the

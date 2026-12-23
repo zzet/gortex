@@ -32,9 +32,27 @@ import (
 // drops the node's edge-source marker, since the generation no longer carries
 // the node). A pathless node that is new, or differs from its layer-below
 // copy, or has an out-edge at no file the layer below lacks, stays as before.
-func pruneRedundantPathless(ctx context.Context, corpus contextCorpus, base LayerBase) (nodesRemoved, edgesRemoved int, pruned []string, err error) {
+type redundantPathlessPlan struct {
+	pruned      []string
+	redundant   map[string]struct{}
+	unpathedOut map[string][]*graph.Edge
+	corpusEdges []*graph.Edge
+}
+
+func (p redundantPathlessPlan) withdrawal() *store_sqlite.PayloadWithdrawal {
+	if len(p.pruned) == 0 {
+		return nil
+	}
+	var remove []*graph.Edge
+	for _, id := range p.pruned {
+		remove = append(remove, p.unpathedOut[id]...)
+	}
+	return &store_sqlite.PayloadWithdrawal{NodeIDs: p.pruned, Edges: remove}
+}
+
+func planRedundantPathless(corpus contextCorpus, base LayerBase) (redundantPathlessPlan, error) {
 	if base == nil {
-		return 0, 0, nil, fmt.Errorf("indexer: pruning redundant pathless identities needs the layer below")
+		return redundantPathlessPlan{}, fmt.Errorf("indexer: pruning redundant pathless identities needs the layer below")
 	}
 	pathless := make(map[string]*graph.Node)
 	for _, node := range corpus.AllNodes() {
@@ -47,7 +65,7 @@ func pruneRedundantPathless(ctx context.Context, corpus contextCorpus, base Laye
 		}
 	}
 	if len(pathless) == 0 {
-		return 0, 0, nil, nil
+		return redundantPathlessPlan{}, nil
 	}
 	ids := make([]string, 0, len(pathless))
 	for id := range pathless {
@@ -59,7 +77,7 @@ func pruneRedundantPathless(ctx context.Context, corpus contextCorpus, base Laye
 		// Nothing below carries any of them (a dedicated base builds over an
 		// empty layer): no copy can be redundant, and there is no adjacency
 		// below to compare against.
-		return 0, 0, nil, nil
+		return redundantPathlessPlan{}, nil
 	}
 
 	corpusEdges := corpus.AllEdges()
@@ -80,7 +98,7 @@ func pruneRedundantPathless(ctx context.Context, corpus contextCorpus, base Laye
 			// stays carried, hiding the layer below's adjacency of the stub
 			// in files the generation never touched. Refuse rather than
 			// bring that back silently.
-			return 0, 0, nil, fmt.Errorf("indexer: the layer below (%T) serves no edges by recording file; redundant pathless identities cannot be pruned", base)
+			return redundantPathlessPlan{}, fmt.Errorf("indexer: the layer below (%T) serves no edges by recording file; redundant pathless identities cannot be pruned", base)
 		}
 		belowUnpathed = make(map[string][]*graph.Edge)
 		for _, edge := range reader.RecordedEdgesAt([]string{""}) {
@@ -93,6 +111,7 @@ func pruneRedundantPathless(ctx context.Context, corpus contextCorpus, base Laye
 		}
 	}
 	redundant := make(map[string]struct{})
+	var pruned []string
 	for _, id := range ids {
 		if !pathlessNodeEquivalent(pathless[id], below[id]) {
 			continue
@@ -103,28 +122,37 @@ func pruneRedundantPathless(ctx context.Context, corpus contextCorpus, base Laye
 		redundant[id] = struct{}{}
 		pruned = append(pruned, id)
 	}
-	if len(pruned) == 0 {
-		return 0, 0, nil, nil
+	return redundantPathlessPlan{
+		pruned:      pruned,
+		redundant:   redundant,
+		unpathedOut: unpathedOut,
+		corpusEdges: corpusEdges,
+	}, nil
+}
+
+func pruneRedundantPathless(ctx context.Context, corpus contextCorpus, base LayerBase) (nodesRemoved, edgesRemoved int, pruned []string, err error) {
+	plan, err := planRedundantPathless(corpus, base)
+	if err != nil || len(plan.pruned) == 0 {
+		return 0, 0, nil, err
 	}
+	pruned = plan.pruned
 	if handle, ok := corpus.(*store_sqlite.WithdrawalSession); ok {
 		// A recorded edge would be restored; leave it in place. Only the
 		// unpathed outgoing rows proven identical below are redundant.
-		var remove []*graph.Edge
-		for _, id := range pruned {
-			remove = append(remove, unpathedOut[id]...)
-		}
-		err := handle.WithdrawPayload(ctx, &store_sqlite.PayloadWithdrawal{NodeIDs: pruned, Edges: remove})
-		return len(pruned), len(remove), pruned, err
+		w := plan.withdrawal()
+		removeCount := len(w.Edges)
+		err := handle.WithdrawPayload(ctx, w)
+		return len(pruned), removeCount, pruned, err
 	}
 	// Every edge touching a pruned node leaves with it; the ones recorded at
 	// a path (the edited file's own) are put back.
 	var restore []*graph.Edge
-	for _, edge := range corpusEdges {
+	for _, edge := range plan.corpusEdges {
 		if edge == nil {
 			continue
 		}
-		_, fromPruned := redundant[edge.From]
-		_, toPruned := redundant[edge.To]
+		_, fromPruned := plan.redundant[edge.From]
+		_, toPruned := plan.redundant[edge.To]
 		if !fromPruned && !toPruned {
 			continue
 		}

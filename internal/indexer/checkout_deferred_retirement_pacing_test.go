@@ -68,6 +68,10 @@ func TestAgedRetirementWALPausePacesRetriesOutsideTheLane(t *testing.T) {
 	l.owed[id] = struct{}{}
 	since := l.deferredRetirementEligibleSince.Load()
 	l.walBytes = func() int64 { return deferredRetirementWALPause + 1 }
+	// The fixture's store was opened outside the bubble. That is safe only
+	// because every burst below stops at the WAL check before it reaches the
+	// database; a burst that queried the store from inside the bubble could
+	// deadlock it (see reopenStoreInBubble).
 	synctest.Test(t, func(t *testing.T) {
 		ctx, cancel := context.WithCancel(t.Context())
 		defer cancel()

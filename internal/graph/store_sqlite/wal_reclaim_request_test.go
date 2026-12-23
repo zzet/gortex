@@ -72,7 +72,7 @@ func stepFoldAgainstABusyLane(t *testing.T, s *Store, lane *fakeBuildLane, fold 
 }
 
 // Scaled: the fold's mark is 4 MiB (production 1 GiB), the reclaim threshold
-// 4 MiB and the pressure mark 16 MiB (production 256 MiB and 1 GiB), the
+// 8 MiB and the pressure mark 16 MiB (production 256 MiB and 512 MiB), the
 // reclaim polls every 25 ms (production 5 s). The log sits at 8 MiB, over the
 // fold's mark, and the lane never goes idle. A refused step asks for the
 // reclaim, the reclaim resets the log inside the busy lane, and the fold
@@ -273,7 +273,7 @@ func TestARequestRunsAfterALatePredicateCancelsAnAttempt(t *testing.T) {
 }
 
 // With the daemon's defaults (no environment override: the fold's mark 1 GiB,
-// the reclaim threshold 256 MiB, the pressure mark 1 GiB, the budget and the
+// the reclaim threshold 256 MiB, the pressure mark 512 MiB, the budget and the
 // 5 s poll), a fold steps through a busy lane with the log between the
 // reclaim threshold and the fold's mark: ~300 MiB, which a burst's own writes
 // reach. It is never refused and finishes. (Under the former rule it was
@@ -380,7 +380,7 @@ func TestARefusedFoldGetsItsResetInBoundedTimeWithTheDaemonDefaults(t *testing.T
 }
 
 // The burst test with the daemon's defaults (threshold 256 MiB, pressure mark
-// 1 GiB, 5 s poll, 512 MiB/min copy budget): a log over 1 GiB under a lane
+// 512 MiB, 5 s poll, 512 MiB/min copy budget): a log over 1 GiB under a lane
 // busy 70% of the time (0.7 s held, 0.3 s free) with ~7 MiB/s of writes (the
 // 440 MB/min of measured edit bursts). The log is reset inside the busy lane and
 // its size in frames stays under the mark plus one attempt. It writes more
