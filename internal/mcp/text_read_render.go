@@ -78,12 +78,19 @@ func (s *Server) explicitTextFormatOverride(ctx context.Context, req mcp.CallToo
 }
 
 func (s *Server) defaultTextReadBudget(ctx context.Context) int {
-	if s != nil {
-		if sess := s.sessionFor(ctx); sess != nil && isAntigravityClient(sess.snapshotClientName()) {
-			return antigravityTextMaxBytes
-		}
+	if s.isAntigravitySession(ctx) {
+		return antigravityTextMaxBytes
 	}
 	return defaultMaxBytes
+}
+
+// isAntigravitySession reports whether the request's session is Antigravity CLI.
+func (s *Server) isAntigravitySession(ctx context.Context) bool {
+	if s == nil {
+		return false
+	}
+	sess := s.sessionFor(ctx)
+	return sess != nil && isAntigravityClient(sess.snapshotClientName())
 }
 
 // withClientDefaultBudget gives a forwarded facade call that sets no byte or
@@ -92,7 +99,7 @@ func (s *Server) defaultTextReadBudget(ctx context.Context) int {
 // reservation all read it from the request; withExplicitBudget runs first, so
 // the call still counts as a default-budget call. Other clients are unchanged.
 func (s *Server) withClientDefaultBudget(ctx context.Context, req mcp.CallToolRequest) mcp.CallToolRequest {
-	if src, _ := resolveBudgetSource(req); src != budgetSourceDefault || s.defaultTextReadBudget(ctx) != antigravityTextMaxBytes {
+	if src, _ := resolveBudgetSource(req); src != budgetSourceDefault || !s.isAntigravitySession(ctx) {
 		return req
 	}
 	return withMaxBytes(req, antigravityTextMaxBytes)
