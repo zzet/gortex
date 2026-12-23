@@ -62,6 +62,22 @@ func IsStub(id string) bool {
 	return StubKind(id) != ""
 }
 
+// IsExternalOrStub reports whether n is a synthetic node for code outside the
+// repository: a stub ID, or a stdlib / dependency / external symbol the
+// external-call and goanalysis passes stamp Meta["external"]. No first-party
+// test can cover or call it, so analyzers that score first-party code
+// (dead_code, untested) skip it.
+func IsExternalOrStub(n *Node) bool {
+	if n == nil {
+		return false
+	}
+	if IsStub(n.ID) {
+		return true
+	}
+	external, _ := n.Meta["external"].(bool)
+	return external
+}
+
 // StubKind extracts the stub category (stdlib / builtin /
 // external_call / module) from id. Returns "" if id is not a
 // stub.

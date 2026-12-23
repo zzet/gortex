@@ -499,6 +499,10 @@ scope and expected job outcomes. It rejects missing or contradictory decisions,
 failed, cancelled, or unexpectedly skipped work. It does not replace separate security
 checks or change administrative rulesets.
 
+The job doesn't run in a cancelled run. The next run of a pull request starts only
+when the cancelled one has ended, so a last job that waits for a machine would hold
+it back.
+
 One exception: when a `test` or `build-native` macOS row never ran because
 GitHub could not give it a runner, the gate does not count it as a failure.
 GitHub reports these rows as "The job was not acquired by Runner of type

@@ -408,7 +408,10 @@ jobs:
     # Its gate takes another name, so that run never posts a "CI result"
     # check over the result of the PR's real run.
     name: ${{ (github.event.action == 'labeled' || github.event.action == 'unlabeled') && github.event.label.name != 'ci:macos' && github.event.label.name != 'ci:full' && 'CI label event (no work)' || 'CI result' }}
-    if: always()
+    # Also after a failed or skipped job, but not in a cancelled run. The next run
+    # of a pull request starts only when the cancelled one has ended, and with
+    # always() that one would wait for a machine first.
+    if: ${{ !cancelled() }}
     needs: [plan, test, smoke, build-native, lint, build-linux-static, build-onnx, benchmark, parser-stress]
     runs-on: ubuntu-24.04
     # actions: read lets the gate list this run's jobs, to tell a macOS row
