@@ -239,6 +239,12 @@ func contractFailureEnvelopeSource(path string) string {
 	return contractInputHash([]byte(contractFileIndexFailed + ":" + path))
 }
 
+// contractReceiptRowIsFailureEnvelope reports whether row itself (not its
+// predecessor) is a failure envelope.
+func contractReceiptRowIsFailureEnvelope(row *graph.ContractBoundaryReceipt) bool {
+	return row != nil && !row.Deleted && slices.Contains(row.Scope.Causes, contractFileIndexFailed)
+}
+
 // contractReceiptIsFailureEnvelope reports whether a stored receipt (or the
 // accepted predecessor of an in-flight one) is a failure envelope.
 func contractReceiptIsFailureEnvelope(row *graph.ContractBoundaryReceipt) bool {
@@ -248,7 +254,7 @@ func contractReceiptIsFailureEnvelope(row *graph.ContractBoundaryReceipt) bool {
 	if !row.Accepted && row.Previous != nil {
 		row = row.Previous
 	}
-	return !row.Deleted && slices.Contains(row.Scope.Causes, contractFileIndexFailed)
+	return contractReceiptRowIsFailureEnvelope(row)
 }
 
 // contractCoreFailureEnvelopeReader is the optional backend capability that
