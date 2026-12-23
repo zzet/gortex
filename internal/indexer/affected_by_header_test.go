@@ -173,6 +173,32 @@ func TestAffectedBy_HeaderEdit(t *testing.T) {
 	}
 }
 
+// A function rewritten as an arrow function with as many parameters keeps the
+// kind and ID its callers are bound to, so they need no resolving.
+func TestAffectedBy_FunctionToArrowKeepsCallerBound(t *testing.T) {
+	dir := t.TempDir()
+	defPath := filepath.Join(dir, "a.js")
+	writeFile(t, defPath, "export function load(a) { return 1 }\n")
+	writeFile(t, filepath.Join(dir, "b.js"), "import { load } from './a'\n\nexport function run() { return load(1) }\n")
+	idx, store := newSQLiteIndexer(t)
+	obs := &affectedByBoundObservation{}
+	idx.incrementalCatchupHook = obs.record
+	_, err := idx.Index(dir)
+	require.NoError(t, err)
+	before := store.GetNode("a.js::load")
+	require.NotNil(t, before)
+
+	bumpMtime(t, defPath, "export const load = (a) => 1\n")
+	_, err = idx.IncrementalReindexPaths(dir, []string{defPath})
+	require.NoError(t, err)
+	require.Empty(t, obs.resolvedSet())
+	after := store.GetNode("a.js::load")
+	require.NotNil(t, after)
+	require.Contains(t, after.Meta["signature"], "=>")
+	require.Equal(t, before.Kind, after.Kind)
+	require.Equal(t, "a.js::load", callTargetFrom(t, store, fnNodeID(t, store, "b.js", "run")))
+}
+
 func TestSymbolShape_OCamlHeader(t *testing.T) {
 	shape := func(src string) string {
 		extracted, err := languages.NewOCamlExtractor().Extract("a.ml", []byte(src))

@@ -90,7 +90,7 @@ func TestPersistedParkedReferencesFindJSExactCallsAfterARestart(t *testing.T) {
 				"a.js": "export function f(a) { return 1 }\n",
 				"b.js": "import { f } from './a'\nexport function g() { return f(1) }\n",
 			},
-			edit: "export const f = (a) => 1\n", caller: "b.js", module: "a.js", placehold: "unresolved::f",
+			edit: "export const f = (a, b) => 1\n", caller: "b.js", module: "a.js", placehold: "unresolved::f",
 		},
 		{
 			name: "typescript, aliased import",
