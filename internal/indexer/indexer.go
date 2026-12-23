@@ -6249,6 +6249,11 @@ func (idx *Indexer) indexFile(
 		reuseIdx, priorUnresolved = nil, nil
 	}
 	pruneJSReuseForStage(graphPath, reuseIdx, priorNodes, result.Nodes, result.Edges, idx.nuxtBindingChecker())
+	if len(reuseIdx) > 0 {
+		addedNames := make(map[string]struct{})
+		collectAddedNames(addedNames, priorNodes, result.Nodes)
+		dropReuseOfAddedNames(reuseIdx, addedNames)
+	}
 	if reused := applyResolvedOutEdges(idx.graph, result.Edges, reuseIdx, newNodeIDs); reused > 0 {
 		idx.logger.Debug("indexer: reused prior resolutions",
 			zap.Int("edges", reused), zap.String("file", graphPath))
@@ -6936,7 +6941,7 @@ func (idx *Indexer) restubIncomingRefsForReplacement(graphPath string, result *p
 				batch = append(batch, graph.EdgeReindex{Edge: e, OldTo: oldTo})
 				continue
 			}
-			edgeStub, isRenamed := restubStubForEdge(e, n.Name, defaultStub)
+			edgeStub, isRenamed := restubStubForEdge(e, n, defaultStub)
 			if isRenamed {
 				e.To = edgeStub
 				e.CrossRepo = false

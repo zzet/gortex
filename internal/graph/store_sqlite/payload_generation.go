@@ -1118,7 +1118,10 @@ func (s *Store) sweepFencedPayloadGeneration(
 	generationID := row.GenerationID
 	pass := budget.begin()
 	pass.state = &seal.sweep
-	if err := s.sweepPayloadGeneration(ctx, generationID, pass); err != nil {
+	started := time.Now()
+	err := s.sweepPayloadGeneration(ctx, generationID, pass)
+	seal.sweep.notePass(pass.rows, time.Since(started))
+	if err != nil {
 		err = contextInterrupt(ctx, err)
 		viewmetrics.Count(viewmetrics.GenerationRetireRefusedTotal, retireStopReason(ctx, err))
 		return s.noteRetirementFailure(generationID, err)
@@ -1155,6 +1158,7 @@ func (s *Store) sweepFencedPayloadGeneration(
 		}
 	}
 	viewmetrics.Count(viewmetrics.GenerationRetiredTotal, generationOwner(row.OwnerKind))
+	s.noteGenerationRetired(row, &seal.sweep)
 	return nil
 }
 
