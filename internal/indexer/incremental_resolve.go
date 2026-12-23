@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/zzet/gortex/internal/graph"
+	"github.com/zzet/gortex/internal/resolver"
 )
 
 // Incremental resolution reuse for the single-file edit path.
@@ -480,7 +481,7 @@ func applyResolvedOutEdges(g graph.Store, edges []*graph.Edge, idx map[reuseKey]
 	if len(targetIDs) > 0 {
 		existingTargets = graph.LookupExistingNodeIDs(g, targetIDs)
 	}
-	reused := 0
+	var retargeted []graph.EdgeReindex
 	for _, m := range matches {
 		if _, exists := existingTargets[m.val.to]; !exists {
 			if _, reAdded := newIDs[m.val.to]; !reAdded {
@@ -489,10 +490,13 @@ func applyResolvedOutEdges(g graph.Store, edges []*graph.Edge, idx map[reuseKey]
 			// Same-file target: evicted above, re-added by AddBatch below under
 			// an identical ID — reuse its prior resolution and provenance tier.
 		}
+		oldTo := m.edge.To
 		applyReuseVal(m.edge, m.val)
-		reused++
+		retargeted = append(retargeted, graph.EdgeReindex{Edge: m.edge, OldTo: oldTo})
 	}
-	return reused
+	// As in applyResolvedOutEdgesFromView.
+	resolver.RepointPlaceholderSourcesInBatch(edges, retargeted)
+	return len(retargeted)
 }
 
 // csharpVisibilityStamp canonicalises the file-node using stamps that

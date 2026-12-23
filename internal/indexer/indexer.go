@@ -5960,6 +5960,7 @@ func (idx *Indexer) indexFile(
 		idx.noteStdlibStubCandidates(nil, graphPath, legacyPath)
 		if len(legacyIDs) == 0 {
 			idx.graph.EvictFile(graphPath)
+			evictDetachedRecordedEdges(idx.graph, []string{graphPath})
 		} else {
 			idx.evictFileIdentities([]string{graphPath}, legacyIDs, []string{legacyPath})
 		}

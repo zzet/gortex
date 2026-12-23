@@ -19,6 +19,10 @@ func (r *Resolver) prepareIncrementalAttributionCache(frontier incrementalFileFr
 		r.incrementalNodesByFile[path] = frontier.nodesByFile[path]
 	}
 	r.incrementalOutByNode = frontier.outByNode
+	r.incrementalDetached = make(map[string][]*graph.Edge)
+	for _, edge := range frontier.detached {
+		r.incrementalDetached[edge.FilePath] = append(r.incrementalDetached[edge.FilePath], edge)
+	}
 	r.incrementalSiblingPaths = nil
 }
 
@@ -165,6 +169,7 @@ func (r *Resolver) clearIncrementalAttributionCache() {
 	r.flushIncrementalAttributionReindexes()
 	r.incrementalNodesByFile = nil
 	r.incrementalOutByNode = nil
+	r.incrementalDetached = nil
 	r.incrementalSiblingPaths = nil
 }
 
