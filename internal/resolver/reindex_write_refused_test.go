@@ -1130,7 +1130,7 @@ func TestIncrementalGuardRevertRetryBindsShadowedLocalBeforeGoBuiltins(t *testin
 		{ID: "c/imp.go::Other", Kind: graph.KindFunction, Name: "Other", FilePath: "c/imp.go", Language: "go"},
 	}, []*graph.Edge{
 		{From: "a/shadow.go", To: "c/imp.go", Kind: graph.EdgeImports, FilePath: "a/shadow.go", Line: 1},
-		{From: "a/shadow.go::F", To: "unresolved::min", Kind: graph.EdgeReads, FilePath: "a/shadow.go", Line: 5},
+		{From: "a/shadow.go::F", To: "unresolved::min", Kind: graph.EdgeReferences, FilePath: "a/shadow.go", Line: 5},
 		{From: "a/shadow.go::F", To: "unresolved::Other", Kind: graph.EdgeCalls, FilePath: "a/shadow.go", Line: 6},
 	})
 

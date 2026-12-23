@@ -6411,8 +6411,8 @@ func (r *Resolver) resolveFunctionCall(e *graph.Edge, funcName string, stats *Re
 	}
 	callerRepo := r.callerRepoPrefix(e)
 	candidates := withoutReExportForwarders(r.cachedFindNodesByNameInRepoForEdge(funcName, callerRepo, e))
-	if bareGoName(e, funcName) {
-		candidates = withoutMethods(candidates)
+	if foreign := func(n *graph.Node) bool { return !bareGoNameMeans(e, funcName, n) }; slices.ContainsFunc(candidates, foreign) {
+		candidates = slices.DeleteFunc(slices.Clone(candidates), foreign)
 	}
 	rustBare := e.Kind == graph.EdgeCalls && e.Meta["rust_bare_call"] == true
 	if rustBare {
@@ -6683,22 +6683,21 @@ func withoutReExportForwarders(candidates []*graph.Node) []*graph.Node {
 	return out
 }
 
-// bareGoName reports whether e names its target by a bare name in a Go file.
-// Such a name never means a method, which needs a receiver: `append(ids, id)`
-// is the builtin, whatever methods named append there are, and `wait` passed
-// to a call is the caller's own variable.
-func bareGoName(e *graph.Edge, name string) bool {
-	return strings.HasSuffix(e.FilePath, ".go") && isGoIdentifier(name)
-}
-
-// withoutMethods returns the candidates that are not methods. The input may be
-// shared, so it is never changed.
-func withoutMethods(candidates []*graph.Node) []*graph.Node {
-	isMethod := func(n *graph.Node) bool { return n.Kind == graph.KindMethod }
-	if !slices.ContainsFunc(candidates, isMethod) {
-		return candidates
+// bareGoNameMeans reports whether e's target, if it is a bare name in a Go
+// file, can mean the function or method n. A method needs a receiver:
+// `append(ids, id)` is the builtin, whatever methods named append there are,
+// and `wait` passed to a call is the caller's own variable. A function of
+// another package needs that package's name, or a dot import, which reaches
+// exported ones. Those stay for the links a save parks (`pkg.Load()` waits as
+// `Load` while the file of Load is replaced), and the cross-package guard
+// checks them. It does not see data flow, whose links never wait:
+// bindDataflowCalleeEdge gives an argument the function its call reached.
+func bareGoNameMeans(e *graph.Edge, name string, n *graph.Node) bool {
+	if n.Kind != graph.KindFunction && n.Kind != graph.KindMethod || !strings.HasSuffix(e.FilePath, ".go") || !isGoIdentifier(name) {
+		return true
 	}
-	return slices.DeleteFunc(slices.Clone(candidates), isMethod)
+	return n.Kind == graph.KindFunction && (filePathDir(n.FilePath) == filePathDir(e.FilePath) ||
+		isExportedGoName(name) && graph.IsResolvableRefEdge(e.Kind))
 }
 
 // pickTopLevelValueCallee returns the variable/constant candidate a JS/TS

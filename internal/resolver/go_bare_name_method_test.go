@@ -11,10 +11,10 @@ import (
 )
 
 // A bare Go name never means a method, whether the method is in the same file,
-// the same package or another one: `append` and `len` are the builtins, for the
-// call and for the values passed to it, and `count` and `flush` are the caller's
-// own variables.
-func TestGoBareNameNeverMeansAMethod(t *testing.T) {
+// the same package or another one, nor a function of another package: `append`
+// and `len` are the builtins, for the call and for the values passed to it, and
+// `count` and `flush` are the caller's own variables.
+func TestGoBareNameMeansAFunctionOfItsPackage(t *testing.T) {
 	const (
 		use = "package use\n\n" +
 			"func Use(ids []int, id int) []int {\n" +
@@ -36,6 +36,8 @@ func TestGoBareNameNeverMeansAMethod(t *testing.T) {
 		"same file":     {"use/use.go": use + methods},
 		"same package":  {"use/use.go": use, "use/spool.go": "package use\n" + methods},
 		"other package": {"use/use.go": use, "spool/spool.go": "package spool\n" + methods},
+		"functions of another package": {"use/use.go": use, "spool/spool.go": "package spool\n" +
+			strings.ReplaceAll(methods, "func (spool) ", "func ") + "\nfunc show(n int) {}\n"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			g := graph.New()
@@ -52,7 +54,7 @@ func TestGoBareNameNeverMeansAMethod(t *testing.T) {
 					continue
 				}
 				target, _, _ := strings.Cut(e.To, "#param:")
-				if n := g.GetNode(target); n != nil && n.Kind == graph.KindMethod {
+				if n := g.GetNode(target); n != nil && (n.Kind == graph.KindMethod || strings.HasPrefix(n.FilePath, "spool/")) {
 					t.Errorf("line %d: %s -%s-> %s", e.Line, e.From, e.Kind, e.To)
 				}
 				switch {

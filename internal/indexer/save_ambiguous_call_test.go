@@ -247,12 +247,12 @@ func TestSaveKeepsCallsAcrossFolders(t *testing.T) {
 	}
 }
 
-// A bare Go name never means a method, whatever methods carry it: not in a
-// whole index, nor after saves of the caller, of the methods, or of a file that
-// adds or takes away some. `append` stays the builtin, for the call and for the
-// values passed to it.
-func TestSavesKeepBareNamesOffMethods(t *testing.T) {
-	const use = "package use\n\nfunc Use(ids []int, id int) []int {\n\tids = append(ids, id)\n\tcount := len(ids)\n\tflush := func(n int) {}\n\tflush(count)\n\tshow(count)\n\treturn ids\n}\n\nfunc show(n int) {}\n"
+// A bare Go name never means a method, nor a function of another package that is
+// not imported with a dot, whatever carries it: not in a whole index, nor after
+// saves of the caller, of the methods, or of a file that adds or takes away
+// some. `append` stays the builtin, for the call and for the values passed to it.
+func TestSavesKeepBareNamesInTheirPackage(t *testing.T) {
+	const use = "package use\n\nfunc Use(ids []int, id int) []int {\n\tids = append(ids, id)\n\tcount := len(ids)\n\tflush, Show := func(n int) {}, func(n int) {}\n\tflush(count)\n\tShow(count)\n\tshow(count)\n\treturn ids\n}\n\nfunc show(n int) {}\n"
 	methods := func(pkg, typ string) string {
 		text := "package " + pkg + "\n\ntype " + typ + " struct{}\n"
 		for _, method := range []string{"append(ids []int, id int)", "len(ids []int)", "count()", "flush(n int)"} {
@@ -260,15 +260,18 @@ func TestSavesKeepBareNamesOffMethods(t *testing.T) {
 		}
 		return text
 	}
+	const own = "\ntype own struct{}\n\nfunc (own) append(ids []int, id int) {}\n\nfunc (own) len(ids []int) {}\n"
+	const functions = "\nfunc append(ids []int, id int) {}\n\nfunc count() {}\n\nfunc flush(n int) {}\n\nfunc Show(n int) {}\n"
 	r := newLinkRepo(t, map[string]string{
 		"go.mod": "module example.test/app\n\ngo 1.24\n", "use/use.go": use,
-		"use/near.go": methods("use", "near"), "store/store.go": methods("store", "Far"),
+		"use/near.go": methods("use", "near"), "store/store.go": methods("store", "Far") + functions,
+		"dot/dot.go": "package dot\n\nimport . \"example.test/app/store\"\n\nfunc Use(count int) {\n\tShow(count)\n}\n",
 	})
 	for _, saved := range []map[string]string{
 		nil,
-		{"use/use.go": use + "\nfunc Added() {}\n"},
+		{"use/use.go": use + own},
 		{"use/near.go": methods("use", "near") + "\nfunc (near) more() {}\n"},
-		{"store/store.go": methods("store", "Far") + "\nfunc (Far) more() {}\n"},
+		{"store/store.go": methods("store", "Far") + functions + "\nfunc (Far) more() {}\n"},
 		{"use/more.go": methods("use", "other")},
 		{"use/use.go": use, "use/near.go": ""},
 	} {
@@ -277,13 +280,16 @@ func TestSavesKeepBareNamesOffMethods(t *testing.T) {
 		}
 		for _, e := range r.store.AllEdges() {
 			target, _, _ := strings.Cut(e.To, "#param:")
-			if n := r.store.GetNode(target); e.FilePath == "repo/use/use.go" && n != nil && n.Kind == graph.KindMethod {
+			if n := r.store.GetNode(target); e.FilePath == "repo/use/use.go" && e.Line <= strings.Count(use, "\n") && n != nil &&
+				(n.Kind == graph.KindMethod || n.FilePath == "repo/store/store.go") {
 				t.Errorf("after saving %v, line %d: %s -%s-> %s", slices.Sorted(maps.Keys(saved)), e.Line, e.From, e.Kind, e.To)
 			}
 		}
 		r.requireEdge("repo/use/use.go::Use -calls-> repo::builtin::go::append")
 		r.requireEdge("repo/use/use.go::Use#param:id -arg_of-> repo::builtin::go::append")
 		r.requireEdge("repo/use/use.go::Use -calls-> repo/use/use.go::show")
+		r.requireEdge("repo/dot/dot.go::Use -calls-> repo/store/store.go::Show")
+		r.requireEdge("repo/dot/dot.go::Use#param:count -arg_of-> repo/store/store.go::Show#param:n")
 		r.requireFresh()
 	}
 }
