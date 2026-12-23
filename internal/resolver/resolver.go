@@ -692,6 +692,7 @@ type Resolver struct {
 	// never falls back to GetFileNodes/file adjacency once per pass per file.
 	incrementalNodesByFile        map[string][]*graph.Node
 	incrementalOutByNode          map[string][]*graph.Edge
+	incrementalDetached           map[string][]*graph.Edge // by recording file
 	incrementalAttributionReindex []graph.EdgeReindex
 	// incrementalSiblingPaths are the frontier's same-package files whose
 	// nodes are not loaded yet: the first attribution read of any of them
@@ -4060,14 +4061,16 @@ func (r *Resolver) ResolveFileAndIncoming(filePath string) *ResolveStats {
 	defer r.clearLookupCache()
 
 	forwardStarted := time.Now()
-	r.resolveFileEdgesLocked(filePath, stats)
+	r.resolveFileEdgesLocked(filePath, stats, frontier.detached...)
 	forwardDuration := time.Since(forwardStarted)
 	if stats.WriteRefused {
 		r.notePendingAttributionFilesLocked([]string{filePath})
 		return stats
 	}
 	attributionStarted := time.Now()
+	r.incrementalDetached = map[string][]*graph.Edge{filePath: frontier.detached}
 	r.runFileAttributionPassesForFileLocked(filePath)
+	r.incrementalDetached = nil
 	attributionDuration := time.Since(attributionStarted)
 	if stats.WriteRefused {
 		r.notePendingAttributionFilesLocked([]string{filePath})
@@ -4117,9 +4120,10 @@ type incrementalFileFrontier struct {
 	nodesByFile map[string][]*graph.Node
 	outByNode   map[string][]*graph.Edge
 	// detached are the unresolved edges recorded in the frontier files whose
-	// source is not a node: dataflow edges keyed from a call's placeholder or
-	// from the stub it was moved to. They are the files' own outgoing
-	// references like any node's out-edge, but no by-node read reaches them.
+	// source is not a node of theirs: dataflow edges keyed from a call's
+	// placeholder, from the stub it was moved to, or from a symbol of another
+	// file. They are the files' own outgoing references like any node's
+	// out-edge, but no by-node read reaches them.
 	detached []*graph.Edge
 	stubKeys []string
 	pending  []*graph.Edge
@@ -4783,7 +4787,7 @@ func (r *Resolver) fileOutEdges(filePath string) []*graph.Edge {
 // binds them, without the attribution tail — batch callers run the
 // attribution passes once after the whole batch instead of once per
 // file. Caller holds r.mu and has built the per-pass indexes.
-func (r *Resolver) resolveFileEdgesLocked(filePath string, stats *ResolveStats) {
+func (r *Resolver) resolveFileEdgesLocked(filePath string, stats *ResolveStats, detached ...*graph.Edge) {
 	nodesByFile := r.graph.GetFileNodesByPaths([]string{filePath})
 	ids := make([]string, 0, len(nodesByFile[filePath]))
 	for _, node := range nodesByFile[filePath] {
@@ -4792,7 +4796,7 @@ func (r *Resolver) resolveFileEdgesLocked(filePath string, stats *ResolveStats) 
 		}
 	}
 	byNode := r.graph.GetOutEdgesByNodeIDs(ids)
-	r.resolvePreparedFileEdgesLocked([]string{filePath}, nodesByFile, byNode, stats)
+	r.resolvePreparedFileEdgesLocked([]string{filePath}, nodesByFile, byNode, stats, detached...)
 }
 
 // resolvePreparedFileEdgesLocked resolves a preloaded multi-file frontier and
@@ -4868,6 +4872,12 @@ func (r *Resolver) resolvePreparedFileEdgesLocked(
 	}
 	legs.lap("resolve_edges")
 	r.applyIncrementalReindexesLocked(reindexBatch, jobs, stats)
+	// Binding a reference moved the stored dataflow edges that started at its
+	// placeholder. Move these copies too, or the attribution passes look for
+	// rows that are gone.
+	if !stats.WriteRefused {
+		RepointPlaceholderSourcesInBatch(detached, reindexBatch)
+	}
 }
 
 func (stats *ResolveStats) applyReindexesWithWindow(g graph.Store, batch []graph.EdgeReindex, maxWait time.Duration) bool {
@@ -8468,18 +8478,19 @@ func withoutSynthesizedExternalCalls(nodes []*graph.Node) []*graph.Node {
 }
 
 // detachedPendingAt reads the unresolved edges recorded at paths whose source
-// is not a node — a placeholder (`…unresolved::…`) or a stub — and that no
-// by-node read in outByNode already returned. A whole index resolves them in
-// the same pass as the call edges; a store that cannot serve rows by
-// recording file returns none (the in-memory graph).
+// is not a node — a placeholder (`…unresolved::…`) or a stub — and the dataflow
+// edges that start at a symbol of another file, when no by-node read in
+// outByNode already returned them. A whole index resolves them in the same
+// pass as the call edges; a store that cannot serve rows by recording file
+// returns none.
 func detachedPendingAt(g graph.Store, paths []string, outByNode map[string][]*graph.Edge) []*graph.Edge {
-	reader, ok := graph.RecordedEdgesOf(g)
-	if !ok || len(paths) == 0 {
+	if len(paths) == 0 {
 		return nil
 	}
+	recorded, _ := graph.EdgesRecordedAt(g, paths)
 	var out []*graph.Edge
-	for _, edge := range reader.RecordedEdgesAt(paths) {
-		if edge == nil || !graph.IsUnresolvedTarget(edge.To) || !graph.DetachedEdgeSource(edge.From) {
+	for _, edge := range recorded {
+		if edge == nil || !graph.IsUnresolvedTarget(edge.To) || (!graph.DetachedEdgeSource(edge.From) && !graph.IsDataflowKind(edge.Kind)) {
 			continue
 		}
 		if _, byNode := outByNode[edge.From]; byNode {

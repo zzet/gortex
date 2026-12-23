@@ -277,7 +277,7 @@ WHERE file_path IN (SELECT file_path FROM nodes WHERE id IN
 	files := append(slices.Clone(next.Paths), next.LegacyPaths...)
 	if replacing {
 		var kept replacedRows
-		if err := s.replaceDetachedEdgesTx(ctx, tx, files, next.Edges, &kept); err != nil {
+		if err := s.replaceDetachedEdgesTx(ctx, tx, files, `SELECT id FROM nodes WHERE `+candidateScoped, candidateArgs, next.Edges, &kept); err != nil {
 			return done, err
 		}
 		done.detached = kept.edgesRemoved > 0 || len(kept.edges) > 0

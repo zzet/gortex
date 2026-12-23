@@ -104,12 +104,12 @@ func TestCarryStaleExtractorVersionsKeepsExactlyTheStoredStaleness(t *testing.T)
 	}
 }
 
-// #2526: with a stored Go version behind the running binary, a warm start
-// that changed one file of four takes the scoped route, which restages only
-// that file and skips the version scan. The watcher's finalization then wrote
-// the current versions for the whole repository, so the next reconcile
-// believed the other files current and never restaged them.
-func TestScopedWarmStartLeavesStaleLanguageForTheNextReconcile(t *testing.T) {
+// #2526: with a stored Go version behind the running binary, a scoped pass
+// over one file of four restages only that file and skips the version scan.
+// The watcher's finalization then wrote the current versions for the whole
+// repository, so the next reconcile believed the other files current and
+// never restaged them.
+func TestScopedPassLeavesStaleLanguageForTheNextReconcile(t *testing.T) {
 	root := t.TempDir()
 	for i := range 4 {
 		writeFile(t, filepath.Join(root, fmt.Sprintf("f%d.go", i)), fmt.Sprintf("package sample\n\nfunc F%d() {}\n", i))
@@ -133,7 +133,10 @@ func TestScopedWarmStartLeavesStaleLanguageForTheNextReconcile(t *testing.T) {
 	require.True(t, found)
 	older := extractorVersionsSnapshot()
 	older["go"]--
-	require.GreaterOrEqual(t, older["go"], extractorRestateVersions["go"], "a plain bump, not a restating one")
+	// A plain bump, not a restating one.
+	restate := extractorRestateVersions["go"]
+	delete(extractorRestateVersions, "go")
+	t.Cleanup(func() { extractorRestateVersions["go"] = restate })
 	encoded, err := json.Marshal(older)
 	require.NoError(t, err)
 	state.ExtractorVersions = string(encoded)
@@ -144,10 +147,12 @@ func TestScopedWarmStartLeavesStaleLanguageForTheNextReconcile(t *testing.T) {
 	later := time.Now().Add(time.Minute)
 	require.NoError(t, os.Chtimes(changed, later, later))
 
-	warm := NewMultiIndexer(graph.Store(store), newTestRegistry(), search.NewNull(), cm, zap.NewNop())
-	_, err = warm.ReconcileRepoCtx(t.Context(), entry, prior)
+	idx := New(store, newTestRegistry(), config.Default().Index, zap.NewNop())
+	idx.SetRepoPrefix(seedIdx.repoPrefix)
+	idx.SetRootPath(root)
+	idx.SetFileMtimes(prior)
+	_, err = idx.IncrementalReindexPaths(root, []string{changed})
 	require.NoError(t, err)
-	idx := warm.GetIndexer("repo")
 	// What GitWatcher.finalizeReconcile and the poller run after the pass.
 	idx.reconcileRepoIndexState(t.Context(), root, false)
 

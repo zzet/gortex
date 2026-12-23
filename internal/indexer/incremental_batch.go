@@ -2215,8 +2215,10 @@ func planIncomingRestub(
 	}
 	typeOwners := newGoTypeOwners(g, evicted, freshNodes)
 	reindexes = append(reindexes, typeOwners.linksToAddedTypes()...)
-	for _, stage := range stages {
+	frontiers := make([]restubFrontier, len(stages))
+	for i, stage := range stages {
 		frontier := restubFrontierForStage(stage, view)
+		frontiers[i] = frontier
 		// A skipped parse says nothing about the exports: restub as for
 		// any other language and keep the callers' facts.
 		jsModule := closureJSTSPath(stage.graphPath) && !parseSkipped(extractionNodes(stage.result))
@@ -2491,6 +2493,7 @@ func planIncomingRestub(
 	if len(renamedCallerSet) > 0 {
 		renamedCallers = sortedStringKeys(renamedCallerSet)
 	}
+	carried = dataflowOffLostTargets(carried, stages, frontiers, evicted)
 	return mergeCarriedReExports(canonicalizeLegacyCarried(stages, evicted, carried)), reindexes, npmConsumers, renamedCallers, nil
 }
 
@@ -2624,23 +2627,28 @@ func evictFilesBatched(g graph.Store, paths []string) (int, int) {
 }
 
 // evictDetachedRecordedEdges removes the edges recorded in paths that the
-// file eviction leaves behind: the ones whose source is no node (a dataflow
-// edge keyed from a call's placeholder, or from the stdlib / dependency stub
-// the placeholder was moved to). The eviction takes every edge touching one
-// of the files' nodes; these touch none, so a re-parse used to keep them next
-// to the fresh extraction's rows — the old site's row survived an edit that
-// moved the call to another line, which a whole index never shows. It runs
-// after the eviction, when the paths are covered, so a writer that tracks
-// ownership by recording file owns these rows. A store that cannot serve rows
-// by recording file keeps the old behaviour.
+// file eviction leaves behind. The eviction takes every edge touching one of
+// the files' nodes; these touch none, so a re-parse used to keep them next to
+// the fresh extraction's rows: the old site's row survived an edit that moved
+// it to another line, which a whole index never shows. Two groups go:
+//
+//   - dataflow edges (arg_of, value_flow, returns_to). Only the parser writes
+//     them, for the file they are recorded in, and later passes only move
+//     their ends, so a field of one file passed to a function of another
+//     leaves both ends outside the recording file;
+//   - edges whose source is no node: a call's placeholder, or the stdlib /
+//     dependency stub it was moved to.
+//
+// Every other kind stays. Another pass can own such a row (a co_change pair
+// of two other files, say), and the re-parse would not write it again.
+//
+// It runs after the eviction, when the paths are covered, so a writer that
+// tracks ownership by recording file owns these rows.
 func evictDetachedRecordedEdges(g graph.Store, paths []string) int {
-	reader, ok := graph.RecordedEdgesOf(g)
-	if !ok {
-		return 0
-	}
+	recorded, _ := graph.EdgesRecordedAt(g, paths)
 	var doomed []*graph.Edge
-	for _, edge := range reader.RecordedEdgesAt(paths) {
-		if edge != nil && graph.DetachedEdgeSource(edge.From) {
+	for _, edge := range recorded {
+		if edge != nil && (graph.IsDataflowKind(edge.Kind) || graph.DetachedEdgeSource(edge.From)) {
 			doomed = append(doomed, edge)
 		}
 	}
@@ -2965,35 +2973,8 @@ func (idx *Indexer) materializeDataflowParamsForFiles(graphPaths []string) {
 	for start := 0; start < len(graphPaths); start += deletedBatchFiles {
 		end := min(start+deletedBatchFiles, len(graphPaths))
 		paths := graphPaths[start:end]
-		nodesByFile := idx.graph.GetFileNodesByPaths(paths)
-		legs.lap("file_nodes")
-		fromSet := make(map[string]struct{})
-		fileSet := make(map[string]struct{}, len(paths))
-		for _, graphPath := range paths {
-			fileSet[graphPath] = struct{}{}
-			for _, node := range nodesByFile[graphPath] {
-				if node != nil && node.ID != "" {
-					fromSet[node.ID] = struct{}{}
-				}
-			}
-		}
-		froms := make([]string, 0, len(fromSet))
-		for id := range fromSet {
-			froms = append(froms, id)
-		}
-		var edges []*graph.Edge
-		outgoing := idx.graph.GetOutEdgesByNodeIDs(froms)
+		edges := callDataflowEdgesAt(idx.graph, paths)
 		legs.lap("out_edges")
-		for _, rows := range outgoing {
-			for _, edge := range rows {
-				if edge == nil || (edge.Kind != graph.EdgeArgOf && edge.Kind != graph.EdgeReturnsTo) {
-					continue
-				}
-				if _, changedFile := fileSet[edge.FilePath]; changedFile {
-					edges = append(edges, edge)
-				}
-			}
-		}
 		rewriteDataflowBatchLegs(idx.graph, edges, legs, idx.dataflowParams)
 	}
 }

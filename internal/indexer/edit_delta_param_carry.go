@@ -72,6 +72,56 @@ func argOfIntoSurvivingOwner(frontier restubFrontier, param *graph.Node, edge *g
 	return &moved
 }
 
+// dataflowOffLostTargets corrects the re-stated dataflow edges whose target the
+// batch replaces too: a field and a function of one saved file, joined by an
+// argument in a file the save does not re-parse. Such an edge is re-stated for
+// its source, which says nothing about its target. A target that comes back is
+// kept, a parameter only at the same position. An argument into any other
+// parameter goes back to the owner, as in argOfIntoSurvivingOwner. Any other
+// edge is dropped, since its target is gone.
+func dataflowOffLostTargets(carried []*graph.Edge, stages []*incrementalBatchStage, frontiers []restubFrontier, evicted map[string]struct{}) []*graph.Edge {
+	type declared struct {
+		stage int
+		node  *graph.Node
+	}
+	var targets map[string]declared // built for the first such edge
+	var positions map[string]any    // of the fresh parameters
+	kept := carried[:0]
+	for _, edge := range carried {
+		if _, replaced := evicted[edge.To]; !replaced || !graph.IsDataflowKind(edge.Kind) {
+			kept = append(kept, edge)
+			continue
+		}
+		if targets == nil {
+			targets, positions = make(map[string]declared, len(evicted)), make(map[string]any)
+			for i, stage := range stages {
+				for _, node := range stage.priorNodes {
+					if node != nil {
+						targets[node.ID] = declared{i, node}
+					}
+				}
+				for _, node := range extractionNodes(stage.result) {
+					if node != nil && node.Kind == graph.KindParam {
+						positions[node.ID] = node.Meta["position"]
+					}
+				}
+			}
+		}
+		target := targets[edge.To]
+		frontier := frontiers[target.stage]
+		_, survives := frontier.survivingIDs[edge.To]
+		if position, isParam := positions[edge.To]; isParam && metaToInt(position) != metaToInt(target.node.Meta["position"]) {
+			survives = false
+		}
+		if survives {
+			kept = append(kept, edge)
+		} else if moved := argOfIntoSurvivingOwner(frontier, target.node, edge); moved != nil {
+			kept = append(kept, moved)
+		}
+	}
+	return kept
+}
+
 // unchangedLocalArgumentReplay uses the fresh extraction of a re-derived Go
 // file to restore a bound same-file argument. Scoped dataflow starts at file
 // nodes, so it can miss the fresh arg_of from a node-less source.
