@@ -49,6 +49,81 @@ func TestDetectSingleFlightShortLeaderKeepsLongWaiter(t *testing.T) {
 	require.EqualValues(t, 1, held.walks.Load())
 }
 
+// Every caller is ended by its own time limit or its own client. Neither may
+// end the shared computation for the callers that still wait.
+func TestDetectSingleFlightOutlivesTheFirstCall(t *testing.T) {
+	for _, test := range []struct {
+		name  string
+		first func(t *testing.T) (context.Context, func())
+		check func(t *testing.T, got detectCall)
+	}{
+		{
+			name: "its time is up",
+			first: func(t *testing.T) (context.Context, func()) {
+				ctx, cancel := context.WithTimeout(t.Context(), transportDeadlineMargin+5*time.Second)
+				t.Cleanup(cancel)
+				return ctx, func() {}
+			},
+			check: func(t *testing.T, got detectCall) {
+				require.NoError(t, got.err)
+				require.Equal(t, false, lifecycleResultPayload(t, got.result)["complete"])
+			},
+		},
+		{
+			name: "its client cancels",
+			first: func(t *testing.T) (context.Context, func()) {
+				return context.WithCancel(t.Context())
+			},
+			check: func(t *testing.T, got detectCall) {
+				require.ErrorIs(t, got.err, context.Canceled)
+			},
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			f := newBudgetDetectFixture(t)
+			previousCap := detectImpactCap
+			detectImpactCap = time.Minute
+			t.Cleanup(func() { detectImpactCap = previousCap })
+			held := newHeldImpact()
+			stubDetectImpact(t, held.walk)
+			var released sync.Once
+			release := func() { released.Do(func() { close(held.release) }) }
+			t.Cleanup(release)
+
+			// The calls go through the firewall that applies the time limit.
+			start := func(ctx context.Context) <-chan detectCall {
+				out := make(chan detectCall, 1)
+				go func() {
+					result, err := f.server.runBoundToolHandler(ctx, budgetDetectRequest(nil), f.server.handleDetectChanges)
+					out <- detectCall{result, err}
+				}()
+				return out
+			}
+			flights := &f.server.detectFlights
+			firstCtx, end := test.first(t)
+			first := start(firstCtx)
+			held.awaitEntered(t)
+			second := start(t.Context())
+			waitUntil(t, "the second caller", func() bool { return flights.coalesced.Load() == 1 })
+			end()
+			select {
+			case got := <-first:
+				test.check(t, got)
+			case <-time.After(20 * time.Second):
+				t.Fatal("the first call did not end")
+			}
+			release()
+
+			whole := lifecycleResultPayload(t, receiveDetect(t, second).result)
+			require.Equal(t, true, whole["coalesced"])
+			require.Equal(t, false, whole["truncated"])
+			require.NotEmpty(t, whole["changed_symbols"])
+			require.EqualValues(t, 1, flights.started.Load())
+			require.EqualValues(t, 1, held.walks.Load())
+		})
+	}
+}
+
 // Once Git has completed, an explicit answer deadline applies to the waiter,
 // including when its parent context has no deadline of its own.
 func TestDetectSingleFlightExplicitDeadlineKeepsFileEvidence(t *testing.T) {
