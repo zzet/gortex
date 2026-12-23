@@ -220,9 +220,10 @@ type resolutionCatchupOutcome struct {
 	factFiles []string
 	refused   bool
 	// rebound are the files, other than the caught-up ones, whose references
-	// the resolver bound. The facts step writes their facts too; a refusal
-	// before it adds them to factFiles, because the retry sees the references
-	// as bound and must be told whose facts are still to write.
+	// the resolver bound. The dataflow step moves their arguments and results
+	// to the callee's parameters, and the facts step writes their facts too; a
+	// refusal before it adds them to factFiles, because the retry sees the
+	// references as bound and must be told whose facts are still to write.
 	rebound []string
 }
 
@@ -296,7 +297,7 @@ func (idx *Indexer) incrementalResolutionCatchupSteps(
 	}
 	changedDataflow := func() {
 		idx.observeIncrementalCatchup("dataflow", files)
-		idx.materializeDataflowParamsForFiles(files)
+		idx.materializeDataflowParamsForFiles(appendUniqueSorted(files, out.rebound...))
 	}
 	record := func(stats *resolver.ResolveStats) {
 		batch.recordResolveStats(stats)
@@ -975,7 +976,7 @@ func (idx *Indexer) startStandaloneCatchup(work *catchupWork) *catchupRun {
 				names := mode.publication.beginPatchLap(patchResolve)
 				nameStats := idx.resolveReceiptNames(vanished)
 				batch.recordResolveStats(nameStats)
-				idx.persistRefFactsForFiles(idx.reboundFactFiles(nameStats))
+				idx.catchUpReboundFiles(nameStats)
 				if nameStats != nil && (nameStats.WriteRefused || len(nameStats.DroppedFiles) > 0) {
 					namesWriteRefused = true
 				}
@@ -1668,7 +1669,7 @@ func (mi *MultiIndexer) planIncrementalRepoResolution(
 				nameStats := mi.runMasterResolveNamesForRepo(repoPrefix, vanished)
 				recordStats(nameStats)
 				if idx != nil {
-					idx.persistRefFactsForFiles(idx.reboundFactFiles(nameStats))
+					idx.catchUpReboundFiles(nameStats)
 				}
 				if nameStats != nil && (nameStats.WriteRefused || len(nameStats.DroppedFiles) > 0) {
 					namesWriteRefused = true
