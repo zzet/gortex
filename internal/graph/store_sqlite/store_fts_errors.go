@@ -10,7 +10,8 @@ import (
 	"github.com/zzet/gortex/internal/graph"
 )
 
-// ErrSymbolSearchBusy identifies a retryable SQLite symbol-search read failure.
+// ErrSymbolSearchBusy identifies a retryable SQLite symbol-search read failure:
+// a busy or locked database, or a schema that kept changing during the read.
 var ErrSymbolSearchBusy = errors.New("symbol search store is busy")
 
 // IsSymbolSearchBusy recognizes the store sentinel and native BUSY/LOCKED causes.

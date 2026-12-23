@@ -7,6 +7,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 	sqlite3 "modernc.org/sqlite/lib"
@@ -44,6 +45,8 @@ func TestSymbolSearchSurvivesConcurrentSchemaChanges(t *testing.T) {
 		}
 	}()
 	defer func() { stop.Store(true); wg.Wait() }()
+	// Otherwise a slow runner could finish every search before the first change.
+	require.Eventually(t, func() bool { return changes.Load() > 0 }, 30*time.Second, time.Millisecond)
 
 	for i := 0; i < 300; i++ {
 		hits, err := s.SearchSymbolsContext(t.Context(), "missing wor", 5)
@@ -54,19 +57,18 @@ func TestSymbolSearchSurvivesConcurrentSchemaChanges(t *testing.T) {
 		require.Len(t, hits, 1)
 		require.Equal(t, id, hits[0].NodeID)
 	}
-	require.Positive(t, changes.Load())
 }
 
 func TestSymbolSearchSchemaChangeIsRetriedThenRetryable(t *testing.T) {
 	for _, tc := range []struct {
 		name      string
 		statement string
-		read      func(*Store) error
+		read      func(*testing.T, *Store) error
 	}{
 		{
 			name:      "search",
 			statement: "WHERE symbol_fts MATCH ?",
-			read: func(s *Store) error {
+			read: func(t *testing.T, s *Store) error {
 				_, err := s.SearchSymbolsContext(t.Context(), "missing worker", 5)
 				return err
 			},
@@ -74,7 +76,7 @@ func TestSymbolSearchSchemaChangeIsRetriedThenRetryable(t *testing.T) {
 		{
 			name:      "view batch",
 			statement: "CROSS JOIN symbol_fts_rowid",
-			read: func(s *Store) error {
+			read: func(t *testing.T, s *Store) error {
 				_, err := s.SearchSymbolsViewGenerationsRepoScopedContext(t.Context(), "missing worker", nil, []int64{0}, 5)
 				return err
 			},
@@ -82,7 +84,7 @@ func TestSymbolSearchSchemaChangeIsRetriedThenRetryable(t *testing.T) {
 		{
 			name:      "generation rows",
 			statement: "CROSS JOIN symbol_fts",
-			read: func(s *Store) error {
+			read: func(t *testing.T, s *Store) error {
 				_, _, err := s.SymbolFTSGenerationRows(t.Context(), 0, "", 0, 5)
 				return s.ClassifySymbolSearchReadError(t.Context(), err)
 			},
@@ -90,7 +92,7 @@ func TestSymbolSearchSchemaChangeIsRetriedThenRetryable(t *testing.T) {
 		{
 			name:      "view generation rows",
 			statement: "WHERE symbol_fts MATCH ?",
-			read: func(s *Store) error {
+			read: func(t *testing.T, s *Store) error {
 				_, _, err := s.SymbolFTSViewGenerationRows(t.Context(), []int64{0}, "missing", 5)
 				return s.ClassifySymbolSearchReadError(t.Context(), err)
 			},
@@ -98,7 +100,7 @@ func TestSymbolSearchSchemaChangeIsRetriedThenRetryable(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s, statements := NewSymbolSearchFaultStoreForTest(t, sqlite3.SQLITE_SCHEMA)
-			require.ErrorIs(t, tc.read(s), ErrSymbolSearchBusy)
+			require.ErrorIs(t, tc.read(t, s), ErrSymbolSearchBusy)
 			runs := 0
 			for _, statement := range statements() {
 				if strings.Contains(statement, tc.statement) {
