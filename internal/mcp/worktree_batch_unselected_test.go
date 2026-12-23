@@ -3,6 +3,7 @@
 package mcp
 
 import (
+	"context"
 	"path/filepath"
 	"testing"
 	"time"
@@ -42,4 +43,30 @@ func TestBatchIntoUnselectedWorktreeReportsItsPublication(t *testing.T) {
 	require.Len(t, receipt.Files, 2)
 	require.Equal(t, receipt.Files[0].ReindexReceipt, receipt.Files[1].ReindexReceipt, "one refresh covers the worktree")
 	requireWorktreeBatchGraph(t, f, f.primary, f.worktree, "repo/keep.go::BatchChanged", "repo/gone.go::BatchCaller")
+}
+
+// The start of a dormant worktree can outlast the ACK deadline. Its files must
+// still share one refresh, and the batch must not hold their locks meanwhile.
+func TestBatchIntoDormantWorktreeReleasesItsPathsBeforeTheStart(t *testing.T) {
+	t.Setenv(batchTransactionDirEnv, filepath.Join(t.TempDir(), "transactions"))
+	stack := newDormantWorktreeSearchStack(t)
+	t.Cleanup(stack.srv.DrainBackground)
+	expired, cancel := context.WithCancel(t.Context())
+	cancel()
+	state := &batchTransactionState{done: make(chan struct{}), receipt: batchTransactionReceipt{
+		TransactionID: "dormant-worktree", Status: "committed", GraphStatus: "pending",
+		Files: []batchTransactionFile{
+			{Path: filepath.Join(stack.worktree, "keep.go"), RelativePath: "keep.go"},
+			{Path: filepath.Join(stack.worktree, "gone.go"), RelativePath: "gone.go"},
+		},
+	}}
+	liveAtRelease := -1
+	stack.srv.publishCanonicalBatchGraph(expired, state, func() {
+		liveAtRelease = stack.lifecycle.LiveCoordinators(stack.familyID)
+	})
+	require.Zero(t, liveAtRelease, "the paths stayed locked until the worktree had started")
+	receipt := state.snapshot()
+	require.NotEqual(t, "failed", receipt.GraphStatus, "%+v", receipt)
+	require.NotEmpty(t, receipt.Files[0].ReindexReceipt)
+	require.Equal(t, receipt.Files[0].ReindexReceipt, receipt.Files[1].ReindexReceipt)
 }

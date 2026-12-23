@@ -1846,15 +1846,15 @@ func (s *Server) publishCanonicalBatchGraph(ctx context.Context, state *batchTra
 			outcomes[path] = outcome
 		}
 	}
-	s.admitBatchReconciliation(ctx, reconcilePaths, outcomes)
+	checkouts := s.admitBatchReconciliation(ctx, reconcilePaths, outcomes)
+	releasePaths()
+	s.admitBatchCheckoutRefreshes(ctx, checkouts, outcomes)
 	for i := range receipt.Files {
 		file := &receipt.Files[i]
 		outcome := outcomes[file.Path]
 		file.ReindexReceipt = outcome.Receipt
 		file.ReindexGeneration = outcome.Generation
 	}
-
-	releasePaths()
 
 	// Admit the entire file set before waiting. The bounded wait is shared by
 	// the batch, rather than multiplied by the number of files.
