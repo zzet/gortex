@@ -419,6 +419,23 @@ func (s *Store) ContractReceiptWriteStates(repo, checkout string, paths []string
 	return out
 }
 
+// SettledContractReceiptPaths returns the paths of one repository and actor
+// whose last receipt write was settled and has no open core-write window: their
+// core rows are complete, and nothing accepted the receipt since.
+func (s *Store) SettledContractReceiptPaths(repo, checkout string) []string {
+	w := &s.contractReceiptWrites
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	var out []string
+	for key, seq := range w.settled {
+		if _, writing := w.writing[key]; key.repo == repo && key.checkout == checkout && w.seq[key] == seq && !writing {
+			out = append(out, key.path)
+		}
+	}
+	slices.Sort(out)
+	return out
+}
+
 // ContractReceiptEvents returns the count of ended receipt writes and settles
 // in this process, and a channel closed by the next one.
 func (s *Store) ContractReceiptEvents() (uint64, <-chan struct{}) {

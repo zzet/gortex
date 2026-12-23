@@ -243,6 +243,49 @@ func normalizeRustUsePath(raw string) string {
 	return strings.Trim(raw, ":")
 }
 
+// RustRootUsePaths returns unambiguous explicit bindings at file scope.
+// The use spelling, unlike the edge target, survives module resolution and
+// does not require the imported crate to be present in the graph.
+func RustRootUsePaths(g graph.Reader, file string) map[string]string {
+	var paths map[string]string
+	for _, edge := range g.GetOutEdges(file) {
+		if edge.Kind != graph.EdgeImports {
+			continue
+		}
+		raw := rustVariantImportEvidence(edge)
+		if raw == "" {
+			continue
+		}
+		if strings.Contains(raw, "/") {
+			// The textual use-tree parser cannot rule out competing
+			// bindings in a tree containing comments.
+			return nil
+		}
+		if strings.ContainsAny(raw, "\n\r\t") {
+			raw = strings.Join(strings.Fields(raw), " ")
+		}
+		for _, binding := range parseRustUseBindings(raw) {
+			if binding.local == "_" {
+				continue
+			}
+			if paths == nil {
+				paths = make(map[string]string)
+			}
+			path := strings.TrimPrefix(binding.source, rustAbsoluteImport)
+			if prev, ok := paths[binding.local]; ok && prev != path {
+				path = "" // retain ambiguity through subsequent imports
+			}
+			paths[binding.local] = path
+		}
+	}
+	for name, path := range paths {
+		if path == "" || path == name {
+			delete(paths, name)
+		}
+	}
+	return paths
+}
+
 func parseRustUseBindings(raw string) []rustUseBinding {
 	bindings := expandRustUseTree("", normalizeRustUsePath(raw))
 	seen := make(map[rustUseBinding]struct{}, len(bindings))

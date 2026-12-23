@@ -2,11 +2,13 @@ package store_sqlite
 
 import (
 	"bytes"
+	"context"
 	"encoding/gob"
 	"path/filepath"
 	"reflect"
 	"sort"
 	"testing"
+	"time"
 
 	"github.com/zzet/gortex/internal/graph"
 )
@@ -139,6 +141,65 @@ func TestOverrideDispatchCallProjectionClosesPagesAndFreezesHighWater(t *testing
 	if len(s.GetOutEdges(caller.ID)) != 4 {
 		t.Fatal("early-stop cursor was not closed before the following write")
 	}
+}
+
+func TestOverrideDispatchCallProjectionDoesNotWaitForTheWriter(t *testing.T) {
+	s, err := Open(filepath.Join(t.TempDir(), "graph.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	seedOverrideDispatchProjection(s)
+	if err := s.buildKindGenerationIndexOnce(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if !s.kindGenerationIndexPresent() {
+		t.Fatal("edges_by_kind_generation was not built")
+	}
+
+	s.writeMu.Lock()
+	done := make(chan []graph.OverrideDispatchCall, 1)
+	go func() { done <- collectOverrideDispatchRows(s, nil, 1) }()
+	select {
+	case rows := <-done:
+		s.writeMu.Unlock()
+		if len(rows) != 2 {
+			t.Fatalf("scan beside a held writer returned %d rows, want 2: %#v", len(rows), rows)
+		}
+	case <-time.After(10 * time.Second):
+		s.writeMu.Unlock()
+		<-done
+		t.Fatal("scan waited for the store writer")
+	}
+}
+
+func TestOverrideDispatchCallProjectionStaysInItsGeneration(t *testing.T) {
+	base, err := Open(filepath.Join(t.TempDir(), "graph.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer base.Close()
+	handles := map[string]*Store{"base": base, "derived": base.AtGeneration(1)}
+	for name, s := range handles {
+		caller := &graph.Node{ID: "repo::Caller.run", Kind: graph.KindMethod, Language: "java", RepoPrefix: "repo"}
+		s.AddBatch([]*graph.Node{caller}, []*graph.Edge{
+			{From: caller.ID, To: "unresolved::*." + name, Kind: graph.EdgeCalls, FilePath: "a.java", Line: 1},
+		})
+	}
+	check := func(index string) {
+		t.Helper()
+		for name, s := range handles {
+			rows := collectOverrideDispatchRows(s, nil, 1)
+			if len(rows) != 1 || rows[0].To != "unresolved::*."+name {
+				t.Fatalf("%s generation through %s returned %#v", name, index, rows)
+			}
+		}
+	}
+	check(edgesByKindIndexName)
+	if err := base.buildKindGenerationIndexOnce(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	check(edgesByKindGenerationIndexName)
 }
 
 func seedOverrideDispatchProjection(store graph.Store) {

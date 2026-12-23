@@ -240,7 +240,7 @@ func (r *Resolver) attributeGoBuiltinCandidates(candidates []*graph.Edge) {
 		if owner := enclosingFunctionForBinding(e.From); owner != "" {
 			ids[owner] = struct{}{}
 		}
-		if detachedSource(e.From) && e.FilePath != "" {
+		if graph.DetachedEdgeSource(e.From) && e.FilePath != "" {
 			ids[e.FilePath] = struct{}{}
 		}
 	}
@@ -343,7 +343,7 @@ func (r *Resolver) attributeGoBuiltinIdentityCandidates(
 			if owner := enclosingFunctionForBinding(identity.From); owner != "" {
 				ids[owner] = struct{}{}
 			}
-			if detachedSource(identity.From) && identity.FilePath != "" {
+			if graph.DetachedEdgeSource(identity.From) && identity.FilePath != "" {
 				ids[identity.FilePath] = struct{}{}
 			}
 		}
@@ -591,7 +591,7 @@ func tryAttributeGoBuiltin(e *graph.Edge, sourceNodes map[string]*graph.Node, ma
 	if boundarySource == nil {
 		boundarySource = sourceNodes[enclosingFunctionForBinding(e.From)]
 	}
-	if boundarySource == nil && detachedSource(e.From) {
+	if boundarySource == nil && graph.DetachedEdgeSource(e.From) {
 		if file := sourceNodes[e.FilePath]; file != nil && file.Kind == graph.KindFile && file.FilePath == e.FilePath {
 			// A detached source spelling may name a different repository even
 			// when recorded at this site; never borrow that file's boundary.

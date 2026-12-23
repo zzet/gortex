@@ -292,6 +292,9 @@ func facadePublicCapabilitySchema(
 	if len(requiredTop) > 0 {
 		schema["required"] = sortedFacadeSetKeys(requiredTop)
 	}
+	if spec.Facade == "session" && spec.Operation == "change" {
+		ensureContainer("arguments")["anyOf"] = changeArgumentSchemas()
+	}
 	if spec.Facade == "edit" && spec.Operation == "batch" {
 		// Execution and preview need changes. Read-only status needs an ID.
 		execute := map[string]any{"type": "object", "properties": map[string]any{"status_only": map[string]any{"const": false}}}

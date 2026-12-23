@@ -454,26 +454,39 @@ func (s *Server) lowerSymbolSource(ctx context.Context, req mcp.CallToolRequest)
 	nodes := s.nodesForIDs(ctx, ids)
 	changed := make([]changedSymbolRef, 0, len(nodes))
 	files := make([]string, 0, len(nodes))
-	var bindings []string
+	// Like the diff and edit sources, keep locals and parameters (which
+	// change.detect reports) in the inventory the rules evaluate, but seed
+	// impact only from declarations: bindings have no callers of their own.
+	bindings := make(map[string]bool)
+	seedNodes := make([]*graph.Node, 0, len(nodes))
 	for _, n := range nodes {
 		if reach.IsImpactBinding(n.Kind) {
-			bindings = append(bindings, n.ID)
+			bindings[n.ID] = true
+		} else {
+			seedNodes = append(seedNodes, n)
 		}
 		changed = append(changed, refFromNode(n))
 		files = append(files, n.FilePath)
 	}
-	if len(bindings) != 0 {
-		return nil, errors.New(bindingImpactMessage(bindings))
+	impactIDs := make([]string, 0, len(ids))
+	for _, id := range ids {
+		if !bindings[id] {
+			impactIDs = append(impactIDs, id)
+		}
+	}
+	var impact *analysis.ImpactResult
+	if len(impactIDs) > 0 {
+		impact = s.analyzeImpactLazy(ctx, impactIDs)
 	}
 	return &prediction{
 		source:            "symbols",
 		changed:           changed,
 		changedIDs:        ids,
-		impactIDs:         ids,
-		nodes:             nodes,
-		impact:            s.analyzeImpactLazy(ctx, ids),
+		impactIDs:         impactIDs,
+		nodes:             seedNodes,
+		impact:            impact,
 		touchedFiles:      dedupeStrings(files),
-		verificationFiles: verificationFilesForNodes(nodes),
+		verificationFiles: verificationFilesForNodes(seedNodes),
 	}, nil
 }
 
@@ -563,7 +576,8 @@ func (s *Server) scoreChangeRisk(p *prediction) changeRisk {
 	}
 	centrality := s.changeCentrality(p)
 	maxPR, prNorm := centrality.maxPR, centrality.normalized()
-	score := int(100 * (0.6*saturate(float64(blast), 30) + 0.4*prNorm))
+	// saturate already answers on the 0..100 scale.
+	score := int(0.6*saturate(float64(blast), 30) + 40*prNorm)
 	if score > 100 {
 		score = 100
 	}
@@ -1010,6 +1024,9 @@ func (s *Server) assembleEnvelope(ctx context.Context, p *prediction, violations
 			"affected_processes":   p.impact.AffectedProcesses,
 			"test_files":           p.impact.TestFiles,
 			"lower_bound":          p.impact.LowerBound,
+		}
+		if p.impact.Pending {
+			env.Blast["pending"] = true
 		}
 		if p.impact.UnverifiedParameterType {
 			env.Blast["unverified_parameter_type"] = true

@@ -172,11 +172,15 @@ func (m *Manager) EnrichCheckoutContext(ctx context.Context, g graph.Store, req 
 	}
 	if len(admitted) == 0 {
 		report.Reason = "every language server workspace this checkout needs is over the global cap"
-		m.logger.Info("checkout enrichment starved by the workspace cap",
-			zap.String("checkout", req.CheckoutID),
-			zap.String("root", req.Root),
-			zap.Strings("languages", report.Starved),
-		)
+		// AcquireCommitted logged each refusal of a committed pass already, with
+		// the held and idle counts, so this line is for an edit's pass alone.
+		if !committed {
+			m.logger.Info("checkout enrichment starved by the workspace cap",
+				zap.String("checkout", req.CheckoutID),
+				zap.String("root", req.Root),
+				zap.Strings("languages", report.Starved),
+			)
+		}
 		return report, nil
 	}
 

@@ -161,6 +161,7 @@ const (
 	diffImpactBudgetHit
 	diffImpactSkipped
 	diffImpactBindingsOnly
+	diffImpactPending
 )
 
 // A walk can have informational evidence alongside blocking issues. An unstarted
@@ -176,6 +177,9 @@ func impactResultIssues(imp *analysis.ImpactResult) diffImpactIssues {
 	if imp.Truncated {
 		issues |= diffImpactTruncated
 	}
+	if imp.Pending {
+		issues |= diffImpactPending
+	}
 	return issues
 }
 
@@ -184,7 +188,7 @@ func (issues diffImpactIssues) incomplete() bool {
 }
 
 func (issues diffImpactIssues) lowerBound() bool {
-	return issues&(diffImpactDispatch|diffImpactTruncated|diffImpactBudgetHit) != 0
+	return issues&(diffImpactDispatch|diffImpactTruncated|diffImpactBudgetHit|diffImpactPending) != 0
 }
 
 // Truncation belongs to the enclosing response: in diff_context it describes
@@ -195,6 +199,9 @@ func (issues diffImpactIssues) applyLowerBound(payload map[string]any) {
 	}
 	if issues&diffImpactUnverifiedParameterType != 0 {
 		payload["unverified_parameter_type"] = true
+	}
+	if issues&diffImpactPending != 0 {
+		payload["pending"] = true
 	}
 	if issues&diffImpactDispatch != 0 {
 		payload["unresolved_dispatch"] = true
@@ -225,6 +232,9 @@ func (issues diffImpactIssues) reasons() string {
 	}
 	if issues&diffImpactTruncated != 0 {
 		reasons = append(reasons, "impact walk truncated")
+	}
+	if issues&diffImpactPending != 0 {
+		reasons = append(reasons, "relations of recent edits are still being resolved")
 	}
 	if issues&(diffImpactBudgetHit|diffImpactSkipped) != 0 {
 		reasons = append(reasons, "impact budget exhausted")
