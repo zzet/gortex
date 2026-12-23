@@ -175,3 +175,50 @@ func TestCrossRepoNameOnlyMethodAmbiguousAcrossImportedRepos(t *testing.T) {
 	call := storedOutEdge(t, g, run.ID, graph.EdgeCalls)
 	require.Equal(t, "unresolved::*.Close", call.To, "two imported repositories declare Close; the call must stay open")
 }
+
+func TestCrossRepoNameOnlyMethodTierBindsOrStopsBeforeFunctions(t *testing.T) {
+	build := func(importedMethodRepos []string, unimported []string, fnRepo string) (*graph.Graph, *graph.Node) {
+		g := graph.New()
+		file := func(id, repo string) *graph.Node {
+			return &graph.Node{ID: id, Kind: graph.KindFile, Name: id, FilePath: id, Language: "go", RepoPrefix: repo}
+		}
+		appFile := file("app/a.go", "app")
+		run := &graph.Node{ID: appFile.ID + "::Run", Kind: graph.KindFunction, Name: "Run", FilePath: appFile.ID, Language: "go", RepoPrefix: "app"}
+		nodes := []*graph.Node{appFile, run}
+		edges := []*graph.Edge{{From: run.ID, To: "unresolved::*.Close", Kind: graph.EdgeCalls, FilePath: appFile.ID, Line: 6}}
+		add := func(repo string, kind graph.NodeKind, imported bool) {
+			f := file(repo+"/x.go", repo)
+			nodes = append(nodes, f, &graph.Node{ID: f.ID + "::Close", Kind: kind, Name: "Close", FilePath: f.ID, Language: "go", RepoPrefix: repo})
+			if imported {
+				edges = append(edges, &graph.Edge{From: appFile.ID, To: f.ID, Kind: graph.EdgeImports, FilePath: appFile.ID, Line: 3})
+			}
+		}
+		for _, r := range importedMethodRepos {
+			add(r, graph.KindMethod, true)
+		}
+		for _, r := range unimported {
+			add(r, graph.KindMethod, false)
+		}
+		if fnRepo != "" {
+			add(fnRepo, graph.KindFunction, true)
+		}
+		g.AddBatch(nodes, edges)
+		return g, run
+	}
+
+	t.Run("single imported repo still binds", func(t *testing.T) {
+		g, run := build([]string{"liba"}, nil, "")
+		NewCrossRepo(g).ResolveAll()
+		require.Equal(t, "liba/x.go::Close", storedOutEdge(t, g, run.ID, graph.EdgeCalls).To)
+	})
+	t.Run("unimported repo is not counted", func(t *testing.T) {
+		g, run := build([]string{"liba"}, []string{"libc"}, "")
+		NewCrossRepo(g).ResolveAll()
+		require.Equal(t, "liba/x.go::Close", storedOutEdge(t, g, run.ID, graph.EdgeCalls).To)
+	})
+	t.Run("ambiguous methods do not fall through to a function", func(t *testing.T) {
+		g, run := build([]string{"liba", "libb"}, nil, "libf")
+		NewCrossRepo(g).ResolveAll()
+		require.Equal(t, "unresolved::*.Close", storedOutEdge(t, g, run.ID, graph.EdgeCalls).To)
+	})
+}

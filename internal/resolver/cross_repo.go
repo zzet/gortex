@@ -2743,8 +2743,12 @@ func (cr *CrossRepoResolver) resolveMethodCall(e *graph.Edge, methodName string,
 		}
 	}
 	ambiguousKindMethod := cr.ambiguousAcrossRepos(candidates, graph.KindMethod, callerWS, reachable)
+	if ambiguousKindMethod {
+		stats.Unresolved++
+		return
+	}
 	for _, c := range candidates {
-		if ambiguousKindMethod || c.Kind != graph.KindMethod {
+		if c.Kind != graph.KindMethod {
 			continue
 		}
 		if !reachable(c.RepoPrefix) {
