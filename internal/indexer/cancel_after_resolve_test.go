@@ -220,6 +220,62 @@ func TestCancelledDirectBuildKeepsItsRecordAndRestartRepairsIt(t *testing.T) {
 	}
 }
 
+func TestDirectBuildRecordsReplaceBeforeItsLastMtimesAndResolve(t *testing.T) {
+	for _, streaming := range []bool{false, true} {
+		for _, tracked := range []bool{false, true} {
+			name := "direct"
+			if streaming {
+				name = "streaming"
+			}
+			if tracked {
+				name += "/re-index"
+			} else {
+				name += "/first index"
+			}
+			t.Run(name, func(t *testing.T) {
+				dir := cancelAfterResolveFixture(t)
+				store := openCancelAfterResolveStore(t)
+				if tracked {
+					_, err := newCancelAfterResolveIndexer(t, store, zap.NewNop()).IndexCtx(context.Background(), dir)
+					require.NoError(t, err)
+				}
+				t.Setenv("GORTEX_SHADOW_MAX_FILES", "1")
+				if streaming {
+					t.Setenv("GORTEX_STREAMING_FLUSH", "1")
+				}
+
+				mtimesAtReplace := -1
+				setAfterRepoWorkBegun(t, func(_, phase string) {
+					if phase == graph.RetrackPhaseReplace && mtimesAtReplace < 0 {
+						mtimesAtReplace = len(store.LoadFileMtimes("repo"))
+					}
+				})
+				var duringResolve []string
+				core := zapcore.NewCore(zapcore.NewJSONEncoder(zapcore.EncoderConfig{}), zapcore.AddSync(discardWriter{}), zap.InfoLevel)
+				logger := zap.New(core, zap.Hooks(func(e zapcore.Entry) error {
+					if e.Message == "resolver: pass start" {
+						row, _ := graph.FindRepoWork(store.RepoWork("repo"), graph.RepoWorkRetrack)
+						duringResolve = append(duringResolve, row.Phase)
+					}
+					return nil
+				}))
+				idx := newCancelAfterResolveIndexer(t, store, logger)
+				idx.SetResolverLogger(logger)
+				_, err := idx.IndexCtx(context.Background(), dir)
+				require.NoError(t, err)
+
+				require.NotEmpty(t, duringResolve, "control: the resolve pass was not observed")
+				assert.Equal(t, graph.RetrackPhaseReplace, duringResolve[0], "a kill during resolve would resume and skip the passes still owed")
+				if !tracked {
+					assert.Zero(t, mtimesAtReplace, "every mtime was recorded while the record still said first_index")
+				}
+				assert.NotZero(t, len(store.LoadFileMtimes("repo")))
+				assert.Empty(t, store.RepoWork("repo"), "a published index left its record")
+			})
+		}
+	}
+}
+
 func TestCancelledShadowReindexServesTheEarlierIndex(t *testing.T) {
 	for _, stage := range []string{"inferring interfaces", "extracting contracts", "test edge pass", "framework dispatch synthesis"} {
 		t.Run(stage, func(t *testing.T) {
