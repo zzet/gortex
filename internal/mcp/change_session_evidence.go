@@ -170,8 +170,8 @@ func (s *Server) changeRelationsFor(ctx context.Context, budget *detectBudget, p
 	return rel, nil
 }
 
-// changeSignature is a declaration compared with a proposal. It depends on that
-// declaration alone, so an edit elsewhere does not invalidate it.
+// changeSignature compares a declaration with a proposal in the scope of
+// its declaring file, including that file's imports.
 type changeSignature struct {
 	ID       string                  `json:"id"`
 	View     string                  `json:"view"`
@@ -183,7 +183,7 @@ type changeSignature struct {
 
 // changeSignatureFor compares node with proposed, or reuses the comparison
 // made for the same declaration, file version and proposal.
-func changeSignatureFor(node *graph.Node, path, proposed string, tree *changeObservation, view string, prior []changeSignature, work *changeWork) changeSignature {
+func changeSignatureFor(reader graph.Reader, node *graph.Node, path, proposed string, tree *changeObservation, view string, prior []changeSignature, work *changeWork) changeSignature {
 	indexed, _ := node.Meta["signature"].(string)
 	sig := changeSignature{ID: node.ID, View: view, Content: "head:" + tree.Head, Indexed: indexed, Proposed: proposed}
 	if p, dirty := tree.Paths[path]; dirty {
@@ -197,7 +197,7 @@ func changeSignatureFor(node *graph.Node, path, proposed string, tree *changeObs
 		}
 	}
 	work.Signatures++
-	sig.Match = analysis.CompareSignature(node, proposed)
+	sig.Match = analysis.CompareSignature(reader, node, proposed)
 	return sig
 }
 
@@ -285,7 +285,7 @@ func changeSiteFixed(reader graph.Reader, declaration *graph.Node, site analysis
 
 func changeSiteNodeFixed(reader graph.Reader, declaration, node *graph.Node, kind string) bool {
 	if kind == "interface_violation" {
-		return analysis.SameParameters(node, declaration)
+		return analysis.SameParameters(reader, node, declaration)
 	}
 	for _, e := range reader.GetOutEdges(node.ID) {
 		if e.To == declaration.ID {
