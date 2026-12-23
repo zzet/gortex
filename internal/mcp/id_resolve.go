@@ -12,24 +12,33 @@ import (
 )
 
 // resolveNameToIDs returns the path-qualified node ids of every definition
-// (function / method / type / …) whose short name equals the given bare name
-// and that the session may see, sorted and de-duped — so a caller can pass
-// "Bar" instead of "pkg/foo.go::Bar". Returns nil for an empty name or no
-// match. The ids reach the agent in the ambiguity answer, so another
-// workspace's definitions must never be among them.
+// (function / method / type / …) that the given shorthand names and that the
+// session may see, sorted and de-duped — so a caller can pass "Bar" or
+// "Type.Bar" instead of "pkg/foo.go::Type.Bar". It matches the way the read
+// facade's shorthand does: a placeholder (an external or a stdlib stub)
+// counts only when no indexed definition has the name. Returns nil for an
+// empty name or no match. The ids reach the agent in the ambiguity answer, so
+// another workspace's definitions must never be among them.
 func (s *Server) resolveNameToIDs(ctx context.Context, name string) []string {
 	reader := s.readerFor(ctx)
 	if reader == nil || name == "" {
 		return nil
 	}
 	seen := map[string]bool{}
-	var ids []string
-	for _, n := range s.sessionNameCandidates(ctx, reader, name, reader.FindNodesByName) {
-		if n == nil || n.ID == "" || seen[n.ID] || !nodeIsDefinitionKind(n.Kind) || !s.nodeInSessionScope(ctx, n) {
+	var ids, placeholders []string
+	for _, n := range s.shorthandNameCandidates(ctx, reader, name) {
+		if n == nil || n.ID == "" || seen[n.ID] || !nodeIsDefinitionKind(n.Kind) || !nodeNamedByShorthand(n, name) || !s.nodeInSessionScope(ctx, n) {
 			continue
 		}
 		seen[n.ID] = true
+		if isPlaceholderNode(n) {
+			placeholders = append(placeholders, n.ID)
+			continue
+		}
 		ids = append(ids, n.ID)
+	}
+	if len(ids) == 0 {
+		ids = placeholders
 	}
 	sort.Strings(ids)
 	return ids
