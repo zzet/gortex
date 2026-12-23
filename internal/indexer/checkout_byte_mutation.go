@@ -78,7 +78,9 @@ func (l *CheckoutLifecycle) beginCheckoutPhysicalMutation(ctx context.Context, c
 		// A new batch does, like a single-file edit: it can be the first use of
 		// a dormant checkout.
 		if !recovery {
-			l.awaitMutationCoordinator(ctx, checkoutID)
+			if ready, closing := l.awaitMutationCoordinator(ctx, checkoutID); ready == nil && !closing {
+				return nil, fmt.Errorf("%w: checkout coordinator is not available; retry after activation", ErrCheckoutMutationBusy)
+			}
 		}
 		c, err = l.checkoutRefreshCoordinator(checkoutID, root)
 		if err != nil {

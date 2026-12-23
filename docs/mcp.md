@@ -763,6 +763,8 @@ holds. `on_disk: new` files hold the intended change and `original` files were
 not changed. `unknown` files hold neither, so something else wrote them: check
 those before editing again. An operation is `applied` when all its files are
 `new`, so a move that wrote its destination but kept its source is not.
+`skipped` does not mean untouched: `on_disk` decides, for example when another
+program overwrote the file after the operation wrote it.
 
 Mixed, symbol and whole-file batches still need the routed view. Use
 `require_fresh: true` to wait for the graph. A `wait_deadline`,

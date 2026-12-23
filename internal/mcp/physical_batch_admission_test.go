@@ -81,6 +81,41 @@ func TestPhysicalBatchIsFirstRequestOnDormantWorktree(t *testing.T) {
 	}
 }
 
+// The pre-write parse gate also covers a batch that commits from checkout and
+// file evidence. The override has to reach the transaction in the batch request.
+func TestPhysicalBatchParseGate(t *testing.T) {
+	for _, shape := range []string{"edit", "batch_edit"} {
+		t.Run(shape, func(t *testing.T) {
+			f := publicAdmissionFixture(t, shape)
+			open := freezePhysicalBatchRoute(t, f, "active")
+			defer open()
+			attempts := countPhysicalBatchAdmissions(f)
+			changes := worktreeBatchChanges("New")
+			const broken = "func broken( {"
+			changes[0].(map[string]any)["new_string"] = broken
+
+			refused := lifecycleResultPayload(t, f.facade(t, f.worktree, shape, admissionArgs(shape, changes, "gated")))
+			require.Equal(t, "aborted", refused["status"])
+			require.Equal(t, "unchanged", refused["disk_status"])
+			require.Contains(t, refused["error"], "parse gate: writing")
+			requireWorktreeBatchOriginals(t, f)
+
+			args := admissionArgs(shape, changes, "overridden")
+			options := args
+			if shape == "edit" {
+				options = args["options"].(map[string]any)
+			}
+			options["allow_parse_errors"] = true
+			written := lifecycleResultPayload(t, f.facade(t, f.worktree, shape, args))
+			require.Equal(t, "committed", written["disk_status"], "%+v", written)
+			data, err := os.ReadFile(filepath.Join(f.worktree, "edit.go"))
+			require.NoError(t, err)
+			require.Contains(t, string(data), broken)
+			require.EqualValues(t, 2, attempts.Load(), "both batches use the physical route")
+		})
+	}
+}
+
 func countPhysicalBatchAdmissions(f *realCheckoutMutationFixture) *atomic.Int32 {
 	var attempts atomic.Int32
 	f.srv.batchDurabilityOverride = &batchDurabilityOps{physicalStep: func(step, _ string) {

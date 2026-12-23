@@ -5,6 +5,7 @@ package indexer
 import (
 	"context"
 	"errors"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -100,5 +101,25 @@ func TestCheckoutMutationWaitForACoordinatorIsBounded(t *testing.T) {
 	}
 	if waited := time.Since(started); waited > testTimingSlack(5*time.Second) {
 		t.Fatalf("the refusal took %s; the caller's deadline was 300ms", waited)
+	}
+}
+
+// A new batch is bounded the same way, and is told to retry rather than to
+// recover a transaction that never started.
+func TestCheckoutPhysicalBatchWaitForACoordinatorIsBounded(t *testing.T) {
+	f, _, l := newCheckoutMutationFixture(t)
+	observeMutationActivation(t)
+	l.coordMu.Lock()
+	delete(l.coordinators, f.checkoutID)
+	l.coordMu.Unlock()
+	checkout, ok, err := f.catalog.GetCheckout(t.Context(), f.checkoutID)
+	if err != nil || !ok {
+		t.Fatalf("read checkout: found=%v err=%v", ok, err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 300*time.Millisecond)
+	defer cancel()
+	_, err = l.BeginCheckoutPhysicalBatch(ctx, f.checkoutID, f.worktree, checkout.Incarnation)
+	if !errors.Is(err, ErrCheckoutMutationBusy) || !strings.Contains(err.Error(), "retry after activation") {
+		t.Fatalf("a batch with no coordinator returned %v, want a retryable refusal", err)
 	}
 }
