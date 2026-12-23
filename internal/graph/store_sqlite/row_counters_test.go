@@ -24,6 +24,9 @@ func requireCountersExact(t *testing.T, s *Store, gens ...int64) {
 		h := s.AtGeneration(g)
 		require.Equal(t, exactCount(t, s, "nodes", g), h.NodeCount(), "nodes at generation %d", g)
 		require.Equal(t, exactCount(t, s, "edges", g), h.EdgeCount(), "edges at generation %d", g)
+		docs, err := h.SymbolFTSCount()
+		require.NoError(t, err)
+		require.Equal(t, exactCount(t, s, "symbol_fts_rowid", g), docs, "symbol documents at generation %d", g)
 	}
 	check, err := s.CheckRowCounters(context.Background(), false)
 	require.NoError(t, err)
@@ -78,6 +81,57 @@ func TestRowCountersFollowEveryWritePath(t *testing.T) {
 	require.Zero(t, store.AtGeneration(generationID).NodeCount())
 }
 
+// SymbolFTSCount reads its counter, which follows new, replaced, moved and
+// deleted documents.
+func TestSymbolDocumentCounterFollowsEveryWritePath(t *testing.T) {
+	store, generationID, handle := beginManifestGeneration(t)
+	nodes, edges := rowCounterFixture("repo/a.go", 20)
+	items := func(tokens string) (out []graph.SymbolFTSItem) {
+		for _, n := range nodes {
+			out = append(out, graph.SymbolFTSItem{NodeID: n.ID, Tokens: tokens})
+		}
+		return out
+	}
+	fixtureDocs := exactCount(t, store, "symbol_fts_rowid", 0)
+	store.AddBatch(nodes, edges)
+	handle.AddBatch(nodes, edges)
+	require.NoError(t, store.BatchUpsertSymbolFTS(items("first")[:12]))
+	require.NoError(t, handle.BatchUpsertSymbolFTS(items("first")[:5]))
+	require.NoError(t, store.EnsureRowCounters(t.Context()))
+	requireCountersExact(t, store, 0, generationID)
+
+	require.NoError(t, store.BatchUpsertSymbolFTS(items("second"))) // 12 replaced, 8 new
+	requireCountersExact(t, store, 0, generationID)
+	require.Equal(t, fixtureDocs+20, exactCount(t, store, "symbol_fts_rowid", 0))
+	ids := make([]string, len(nodes))
+	for i, n := range nodes {
+		ids[i] = n.ID
+	}
+	require.NoError(t, store.BatchDeleteSymbolFTS(ids))
+	requireCountersExact(t, store, 0, generationID)
+	require.Equal(t, fixtureDocs, exactCount(t, store, "symbol_fts_rowid", 0))
+
+	store.writeMu.Lock()
+	_, err := store.writerDB.Exec(`UPDATE symbol_fts_rowid SET view_gen = 0 WHERE view_gen = ? AND node_id IN ('repo/a.go::F0', 'repo/a.go::F1')`, generationID)
+	require.NoError(t, err)
+	_, err = store.writerDB.Exec(`UPDATE ` + symbolFTSCountsTable + ` SET docs = docs + 7 WHERE view_gen = 0`)
+	store.writeMu.Unlock()
+	require.NoError(t, err)
+	docs, err := store.SymbolFTSCount()
+	require.NoError(t, err)
+	require.Equal(t, fixtureDocs+2+7, docs, "SymbolFTSCount reads the counter")
+	check, err := store.CheckRowCounters(t.Context(), true)
+	require.NoError(t, err)
+	require.True(t, check.Repaired)
+	requireCountersExact(t, store, 0, generationID)
+
+	canceled, cancel := context.WithCancel(t.Context())
+	cancel()
+	_, err = store.SymbolFTSCountContext(canceled)
+	require.ErrorIs(t, err, context.Canceled)
+	require.True(t, store.RowCountersReady(), "a canceled count must not turn the counters off")
+}
+
 // Seeding pins its snapshot before it releases the writer: a write committed
 // right after the release is counted once (by the trigger), not twice.
 func TestRowCountersSeedCountsAWriteAfterTheReleaseOnce(t *testing.T) {
@@ -88,7 +142,11 @@ func TestRowCountersSeedCountsAWriteAfterTheReleaseOnce(t *testing.T) {
 	nodes, edges := rowCounterFixture("repo/a.go", 50)
 	s.AddBatch(nodes, edges)
 	late, lateEdges := rowCounterFixture("repo/late.go", 7)
-	rowCountersAfterPinHook = func() { s.AddBatch(late, lateEdges) }
+	require.NoError(t, s.UpsertSymbolFTS(nodes[0].ID, "early"))
+	rowCountersAfterPinHook = func() {
+		s.AddBatch(late, lateEdges)
+		require.NoError(t, s.UpsertSymbolFTS(late[0].ID, "late"))
+	}
 	t.Cleanup(func() { rowCountersAfterPinHook = nil })
 	require.NoError(t, s.EnsureRowCounters(ctx))
 	rowCountersAfterPinHook = nil
