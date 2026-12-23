@@ -2,6 +2,7 @@
 package rustparams
 
 import (
+	"maps"
 	"strings"
 
 	"github.com/zzet/gortex/internal/parser"
@@ -34,6 +35,12 @@ type Shape struct {
 // does not describe one complete Rust function declaration. foreign identifies
 // declarations whose enclosing extern block is not part of the stored text.
 func Parse(signature string, foreign bool) (Shape, bool) {
+	return ParseWithImports(signature, foreign, nil)
+}
+
+// ParseWithImports expands explicit use bindings in comparison keys only.
+// imports maps each unambiguous local name to its Rust source path.
+func ParseWithImports(signature string, foreign bool, imports map[string]string) (Shape, bool) {
 	sig := strings.TrimSpace(signature)
 	if sig == "" {
 		return Shape{}, false
@@ -76,6 +83,9 @@ func Parse(signature string, foreign bool) (Shape, bool) {
 	if fn == nil {
 		return Shape{}, false
 	}
+	if len(imports) != 0 {
+		imports = unshadowedImports(imports, fn.ChildByFieldName("type_parameters"), src)
+	}
 	params := fn.ChildByFieldName("parameters")
 	var shape Shape
 	for i := 0; i < int(params.ChildCount()); i++ {
@@ -104,9 +114,9 @@ func Parse(signature string, foreign bool) (Shape, bool) {
 		// Type-only arguments in trait signatures are themselves type nodes.
 		text := decl.Content(src)
 		key := text
-		if decl.ChildCount() != 0 {
+		if decl.ChildCount() != 0 || (imports[text] != "" && decl.Type() == "type_identifier") {
 			var b strings.Builder
-			writeTypeTokens(&b, decl, src)
+			writeTypeTokens(&b, decl, src, imports)
 			key = b.String()
 		}
 		shape.Types = append(shape.Types, text)
@@ -120,7 +130,48 @@ func Parse(signature string, foreign bool) (Shape, bool) {
 	return shape, true
 }
 
-func writeTypeTokens(b *strings.Builder, n *sitter.Node, src []byte) {
+// The proposed signature may introduce its own type parameters. Do not
+// mutate the map shared between the indexed and proposed signatures.
+func unshadowedImports(imports map[string]string, params *sitter.Node, src []byte) map[string]string {
+	if params == nil {
+		return imports
+	}
+	cloned := false
+	for param := range params.NamedChildren() {
+		name := param.ChildByFieldName("name")
+		if name == nil || name.Type() != "type_identifier" {
+			continue
+		}
+		shadow := name.Content(src)
+		for local, path := range imports {
+			head, _, _ := strings.Cut(path, "::")
+			if local != shadow && strings.TrimSpace(head) != shadow {
+				continue
+			}
+			if !cloned {
+				imports = maps.Clone(imports)
+				cloned = true
+			}
+			delete(imports, local)
+		}
+	}
+	return imports
+}
+
+// Only the head of a type path can name an import. In particular neither
+// other::Item nor Iterator<Item = T> looks up Item in the module scope.
+func typePathHead(n *sitter.Node) bool {
+	parent := n.Parent()
+	switch parent.Type() {
+	case "scoped_type_identifier", "scoped_identifier":
+		return n.Equal(parent.ChildByFieldName("path"))
+	case "type_binding":
+		return !n.Equal(parent.ChildByFieldName("name"))
+	}
+	return n.Type() == "type_identifier"
+}
+
+func writeTypeTokens(b *strings.Builder, n *sitter.Node, src []byte, imports map[string]string) {
 	switch n.Type() {
 	case "line_comment", "block_comment":
 		return
@@ -129,11 +180,29 @@ func writeTypeTokens(b *strings.Builder, n *sitter.Node, src []byte) {
 	default:
 		if count := int(n.ChildCount()); count != 0 {
 			for i := 0; i < count; i++ {
-				writeTypeTokens(b, n.Child(i), src)
+				writeTypeTokens(b, n.Child(i), src, imports)
 			}
 			return
 		}
 	}
-	b.Write(src[n.StartByte():n.EndByte()])
-	b.WriteByte(0) // distinguish adjacent tokens from one combined token
+	if b.Len() != 0 {
+		b.WriteByte(0) // distinguish adjacent tokens from one combined token
+	}
+	text := src[n.StartByte():n.EndByte()]
+	if path := imports[string(text)]; path != "" && typePathHead(n) {
+		// Match the grammar's identifier, ::, identifier token sequence.
+		for {
+			head, rest, more := strings.Cut(path, "::")
+			b.WriteString(strings.TrimSpace(head))
+			if !more {
+				return
+			}
+			if head != "" { // absolute paths start with ::
+				b.WriteByte(0)
+			}
+			b.WriteString("::\x00")
+			path = rest
+		}
+	}
+	b.Write(text)
 }

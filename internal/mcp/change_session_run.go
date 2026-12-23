@@ -926,7 +926,7 @@ func (r *changeRun) checkProposal(ctx context.Context, p *changeProposal, settle
 		}
 		return nil, !published, false
 	}
-	sig := changeSignatureFor(node, p.Target.File, p.Signature, r.tree, r.witness.View, st.Signatures, &r.work)
+	sig := changeSignatureFor(r.reader, node, p.Target.File, p.Signature, r.tree, r.witness.View, st.Signatures, &r.work)
 	if published {
 		kept = &sig
 	}

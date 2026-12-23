@@ -991,7 +991,7 @@ Gortex captures every large tool response into a bounded per-session ring; these
 
 | Tool | Description |
 |------|-------------|
-| `verify_change` | Check proposed signature changes against callers and interface implementors. In every language, `clean` is false if there are violations or verification errors (for example, an unknown symbol ID). Rust counts explicit arguments, excluding `self`; `errors` identifies signatures whose arity is unknown, which in every language includes a missing one, and no violation is derived from them. |
+| `verify_change` | Check proposed signature changes against callers and interface implementors. In every language, `clean` is false if there are violations or verification errors (for example, an unknown symbol ID). `errors` lists missing or unreadable signatures; no violation is inferred from them. Rust excludes `self` from the argument count and checks only methods tied to the same trait declaration. A short type name matches its qualified path when the declaring file has an unambiguous indexed `use` for it. |
 | `check_guards` | Evaluate project guard rules (`.gortex.yaml`) against changed symbols |
 | `audit_agent_config` | Scan CLAUDE.md / AGENTS.md / `.cursor/rules` / `.github/copilot-instructions.md` / `.windsurf/rules` / `.antigravity/rules` for stale symbol references, dead file paths, and bloat — validated against the live graph. Only files inside the indexed repositories are read; cited paths outside them are listed under `unchecked_paths` instead of being checked for existence |
 
@@ -1018,6 +1018,8 @@ The in-graph coverage tools above (`analyze kind=coverage*`, `index_health` lang
 | `batch_edit` | Atomically apply `edit_symbol`, `edit_file`, `move_file`, and `delete_file` operations with durable rollback receipts |
 | `diff_context` | Git diff enriched with callers, callees, community, processes, per-file risk |
 | `prefetch_context` | Predict needed symbols from task description and recent activity. Accepts `max_bytes` / `max_tokens` budget caps |
+
+`review(operation:"diff_context")` shows unstaged changes by default. Supply `options.base_ref` to review `base_ref...HEAD` without working-tree changes. You can omit `source.scope` or set it to `compare`; combining a base ref with `unstaged`, `staged`, or `all` is an error. Explicit `compare` without a base ref uses `main`.
 
 `batch_edit` selects each item by `op`: `edit_symbol` {id, old_source, new_source}, `edit_file` {path, old_string, new_string, replace_all?}, `move_file` {source, destination, expected_sha256?}, and `delete_file` {path, expected_sha256?}. The last two are the **whole-file** lifecycle operations — path-selected, language-agnostic, and rewriting no callers, unlike the symbol-selected `move_symbol` / `safe_delete_symbol` (see [Symbol refactors versus whole-file lifecycle](#symbol-refactors-versus-whole-file-lifecycle)). Compact-surface clients reach the same set through `edit(operation:"batch")` with the items under `changes`; `capabilities(domain:"edit", operation:"batch", detail:"schema")` returns one example per `op`.
 

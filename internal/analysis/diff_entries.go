@@ -249,7 +249,7 @@ const (
 
 // CompareSignature compares a proposal with the indexed declaration, using the
 // parameter rules of VerifyChanges. It reads no callers.
-func CompareSignature(node *graph.Node, proposed string) SignatureMatch {
+func CompareSignature(g graph.Reader, node *graph.Node, proposed string) SignatureMatch {
 	stored, _ := node.Meta["signature"].(string)
 	stored, proposed = strings.Join(strings.Fields(stored), " "), strings.Join(strings.Fields(proposed), " ")
 	if stored == "" || proposed == "" {
@@ -259,8 +259,9 @@ func CompareSignature(node *graph.Node, proposed string) SignatureMatch {
 		return SignatureSame
 	}
 	var scratch VerifyResult
-	have, haveOK := scratch.contractSignature(node, stored, "indexed")
-	want, wantOK := scratch.contractSignature(node, proposed, "proposed")
+	imports := rustContractImports(g, node)
+	have, haveOK := scratch.contractSignature(node, stored, "indexed", imports)
+	want, wantOK := scratch.contractSignature(node, proposed, "proposed", imports)
 	if !haveOK || !wantOK {
 		return SignatureUnknown
 	}
@@ -273,15 +274,15 @@ func CompareSignature(node *graph.Node, proposed string) SignatureMatch {
 // SameParameters reports whether two indexed declarations take the same
 // parameters, whatever their receivers. It is false when either signature is
 // missing or cannot be parsed.
-func SameParameters(a, b *graph.Node) bool {
+func SameParameters(g graph.Reader, a, b *graph.Node) bool {
 	aText, _ := a.Meta["signature"].(string)
 	bText, _ := b.Meta["signature"].(string)
 	if strings.TrimSpace(aText) == "" || strings.TrimSpace(bText) == "" {
 		return false
 	}
 	var scratch VerifyResult
-	aSig, aOK := scratch.contractSignature(a, aText, "indexed")
-	bSig, bOK := scratch.contractSignature(b, bText, "indexed")
+	aSig, aOK := scratch.contractSignature(a, aText, "indexed", rustContractImports(g, a))
+	bSig, bOK := scratch.contractSignature(b, bText, "indexed", rustContractImports(g, b))
 	return aOK && bOK && aSig.sameParams(&bSig)
 }
 

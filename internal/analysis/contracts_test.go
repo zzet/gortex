@@ -10,6 +10,7 @@ import (
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/parser/languages"
 	"github.com/zzet/gortex/internal/query"
+	"github.com/zzet/gortex/internal/resolver"
 	"pgregory.net/rapid"
 )
 
@@ -660,9 +661,7 @@ func indexedRustCallee(t *testing.T, src, name string) (*graph.Graph, string) {
 	extracted, err := languages.NewRustExtractor().Extract(file, []byte(src))
 	require.NoError(t, err)
 	g := graph.New()
-	for _, n := range extracted.Nodes {
-		g.AddNode(n)
-	}
+	g.AddBatch(extracted.Nodes, extracted.Edges)
 	id := file + "::" + name
 	require.NotNil(t, g.GetNode(id))
 	g.AddNode(&graph.Node{ID: "caller", Kind: graph.KindFunction})
@@ -707,6 +706,92 @@ func TestVerifyChanges_RustForeignVariadic(t *testing.T) {
 	}
 }
 
+func TestVerifyChanges_RustTraitIdentity(t *testing.T) {
+	const source = `struct RouteQualification;
+struct ApprovalRule;
+struct Group;
+impl RouteQualification { fn calculate(&self, x: u8) {} }
+impl ApprovalRule { fn calculate(&self, x: u8, y: u8) {} }
+impl Group { fn calculate(&self) {} }
+trait Compute { fn calculate(&self, x: u8); }
+struct First;
+struct Second;
+impl Compute for First { fn calculate(&self, x: u8) {} }
+impl Compute for Second { fn calculate(&self, x: u8) {} }`
+	g, id := indexedRustCallee(t, source, "RouteQualification.calculate")
+	resolver.ResolveRustScopeCalls(g)
+	// Simulate structural inference: neither a shared type-level link nor
+	// a name-based override proves that an inherent method belongs to Compute.
+	const declaration = "lib.rs::Compute.calculate"
+	for _, owner := range []string{"RouteQualification", "ApprovalRule", "Group"} {
+		typ := "lib.rs::" + owner
+		g.AddEdge(&graph.Edge{From: typ, To: "lib.rs::Compute", Kind: graph.EdgeImplements})
+		g.AddEdge(&graph.Edge{From: typ + ".calculate", To: declaration, Kind: graph.EdgeOverrides, Origin: graph.OriginASTInferred})
+	}
+	verify := func(target string) *VerifyResult {
+		return VerifyChanges(g, query.NewEngine(g), []SignatureChange{{
+			SymbolID: target, NewSignature: "fn calculate(&self, a: u8, b: u8, c: u8, d: u8, e: u8, f: u8)",
+		}})
+	}
+	r := verify(id)
+	require.Empty(t, r.Errors)
+	require.Zero(t, r.CheckedImpls)
+	require.Len(t, r.Violations, 1)
+	require.Equal(t, "caller_mismatch", r.Violations[0].Kind)
+	require.Equal(t, "caller", r.Violations[0].SymbolID)
+
+	const first, second = "lib.rs::First.calculate", "lib.rs::Second.calculate"
+	for target, want := range map[string][]string{declaration: {first, second}, first: {second}} {
+		r := verify(target)
+		require.Empty(t, r.Errors)
+		require.Equal(t, len(want), r.CheckedImpls)
+		var flagged []string
+		for _, v := range r.Violations {
+			require.Equal(t, "interface_violation", v.Kind)
+			require.Contains(t, v.Description, "has 1 params but interface method now requires 6")
+			flagged = append(flagged, v.SymbolID)
+		}
+		require.ElementsMatch(t, want, flagged)
+	}
+}
+
+func TestVerifyChanges_RustImportedParameter(t *testing.T) {
+	const source = `struct BookLimit;
+impl BookLimit { pub fn qualifications(&self, case: aitash_policy::CaseRef) {} }`
+	const proposal = "pub fn qualifications(&self, case: CaseRef)"
+	for _, tc := range []struct {
+		name, imports string
+		match         bool
+	}{
+		{"matching import", "use aitash_policy::CaseRef;", true},
+		{"different crate", "use other::CaseRef;", false},
+		{"missing import", "", false},
+		{"not in scope", "mod inner { use aitash_policy::CaseRef; }", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			g, id := indexedRustCallee(t, tc.imports+"\n"+source, "BookLimit.qualifications")
+			for _, caller := range []string{"second", "third"} {
+				g.AddNode(&graph.Node{ID: caller, Kind: graph.KindFunction})
+				g.AddEdge(&graph.Edge{From: caller, To: id, Kind: graph.EdgeCalls})
+			}
+			r := VerifyChanges(g, query.NewEngine(g), []SignatureChange{{SymbolID: id, NewSignature: proposal}})
+			require.Empty(t, r.Errors)
+			require.Equal(t, 3, r.CheckedCallers)
+			require.Equal(t, tc.match, r.Clean, "%+v", r.Violations)
+			if tc.match {
+				require.Equal(t, SignatureParameters, CompareSignature(g, g.GetNode(id), proposal))
+				return
+			}
+			require.Equal(t, SignatureDifferent, CompareSignature(g, g.GetNode(id), proposal))
+			require.Len(t, r.Violations, 3)
+			for _, v := range r.Violations {
+				require.Equal(t, "caller_mismatch", v.Kind)
+				require.Contains(t, v.Description, "parameter 1 type changed from aitash_policy::CaseRef to CaseRef")
+			}
+		})
+	}
+}
+
 func TestVerifyChanges_RustMethod(t *testing.T) {
 	const method = "lib.rs::A.run"
 	const impl = "lib.rs::B.run"
@@ -724,6 +809,10 @@ func TestVerifyChanges_RustMethod(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			g := siblingMethodGraph("rust", method, tc.old, impl, tc.other)
+			g.AddNode(&graph.Node{ID: "Trait.run", Kind: graph.KindMethod, Name: "run", Language: "rust", Meta: map[string]any{"trait_decl": "true"}})
+			for _, id := range []string{method, impl} {
+				g.AddEdge(&graph.Edge{From: id, To: "Trait.run", Kind: graph.EdgeOverrides, Meta: map[string]any{"rust_resolution": "trait_override"}})
+			}
 
 			r := VerifyChanges(g, query.NewEngine(g), []SignatureChange{{SymbolID: method, NewSignature: tc.new}})
 			require.Empty(t, r.Violations)
