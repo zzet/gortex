@@ -515,7 +515,7 @@ func (r *Resolver) flushGuardRevertEntryLocked(
 			if ri.Edge == nil {
 				continue
 			}
-			sites = append(sites, graph.EdgeSite{From: ri.Edge.From, Line: ri.Edge.Line, Kind: ri.Edge.Kind})
+			sites = append(sites, graph.EdgeSite{From: ri.Edge.From, Line: ri.Edge.Line, Kind: reindexOldKind(ri)})
 		}
 		candidates := r.graph.GetEdgeCandidates(nil, sites)
 		var live []graph.EdgeReindex
@@ -526,7 +526,7 @@ func (r *Resolver) flushGuardRevertEntryLocked(
 			if ri.Edge == nil {
 				continue
 			}
-			for _, cur := range candidates.Site(ri.Edge.From, ri.Edge.Line, ri.Edge.Kind) {
+			for _, cur := range candidates.Site(ri.Edge.From, ri.Edge.Line, reindexOldKind(ri)) {
 				if cur == nil || cur.To != ri.OldTo || cur.FilePath != ri.Edge.FilePath {
 					continue
 				}
@@ -539,12 +539,20 @@ func (r *Resolver) flushGuardRevertEntryLocked(
 				if origin != graph.OriginTextMatched && origin != graph.OriginASTInferred {
 					continue
 				}
+				// The caller can have been extracted again since: the row goes
+				// back to its own extracted kind. The queue may share the edge.
+				edge := *ri.Edge
+				edge.Kind = cur.Kind
+				if _, promoted := cur.Meta[PromotedReadMeta]; promoted {
+					edge.Kind = graph.EdgeReads
+				}
+				ri.Edge, ri.OldKind = &edge, cur.Kind
 				live = append(live, ri)
 				if paired {
 					liveSources = append(liveSources, entry.SourceReverts[idx])
 				}
 				if pairedSpool {
-					liveSpool = append(liveSpool, entry.spoolReverts[idx])
+					liveSpool = append(liveSpool, lspSpoolRevert{edge: ri.Edge, oldBoundTo: ri.OldTo, oldKind: ri.OldKind})
 				}
 				liveSites[placeholderSourceSite{from: ri.OldTo, filePath: ri.Edge.FilePath, line: ri.Edge.Line}] = struct{}{}
 				break
@@ -1078,8 +1086,15 @@ func (r *Resolver) guardCrossPackageCallEdges(jobs []reindexJob, closure map[str
 		// extension_method, and a stale tag would carry that exemption
 		// to whatever the edge binds to next.
 		delete(j.edge.Meta, "resolution")
-		reindexBatch = append(reindexBatch, graph.EdgeReindex{Edge: j.edge, OldTo: oldResolved})
-		spoolReverts = append(spoolReverts, lspSpoolRevert{edge: j.edge, oldBoundTo: oldResolved})
+		// The kind goes back with the target: `references` was only true of
+		// the callable this bind named.
+		boundKind := j.edge.Kind
+		if _, promoted := j.edge.Meta[PromotedReadMeta]; promoted {
+			j.edge.Kind = graph.EdgeReads
+			delete(j.edge.Meta, PromotedReadMeta)
+		}
+		reindexBatch = append(reindexBatch, graph.EdgeReindex{Edge: j.edge, OldTo: oldResolved, OldKind: boundKind})
+		spoolReverts = append(spoolReverts, lspSpoolRevert{edge: j.edge, oldBoundTo: oldResolved, oldKind: boundKind})
 		repoPrefixes = append(repoPrefixes, repoPrefix)
 	}
 	if len(sourceReverts) > 0 {
@@ -1244,6 +1259,29 @@ func isBareNameCallTarget(target string) bool {
 // through the very same name-only fallback.
 func isCallLikeEdge(k graph.EdgeKind) bool {
 	return k == graph.EdgeCalls || k == graph.EdgeReferences
+}
+
+// PromotedReadMeta marks a `references` edge the extractor emitted as `reads`.
+// The bind that promotes a read and the revert that takes the bind back can be
+// passes apart, so the extracted kind has to travel on the edge.
+const PromotedReadMeta = "promoted_read"
+
+// promoteReadToReference turns a read bound to a callable into a reference and
+// records that it was a read, for the guard to restore.
+func promoteReadToReference(e *graph.Edge) {
+	e.Kind = graph.EdgeReferences
+	if e.Meta == nil {
+		e.Meta = map[string]any{}
+	}
+	e.Meta[PromotedReadMeta] = true
+}
+
+// reindexOldKind is the kind the stored row still has before ri applies.
+func reindexOldKind(ri graph.EdgeReindex) graph.EdgeKind {
+	if ri.OldKind != "" {
+		return ri.OldKind
+	}
+	return ri.Edge.Kind
 }
 
 // edgeCallerFile returns the file path of the node that owns the edge's

@@ -112,7 +112,7 @@ func (e *Engine) FindNameOnlyCandidatesWithOptions(node *graph.Node, bound []*gr
 	byPlaceholder := e.placeholderInEdges(placeholders, opts)
 	for _, placeholder := range placeholders {
 		for _, edge := range byPlaceholder[placeholder] {
-			if edge == nil || !isCallLikeUsageKind(edge.Kind) {
+			if edge == nil || !isCallLikeUsageKind(callSiteKeyOf(edge).kind) {
 				continue
 			}
 			key := callSiteKeyOf(edge)
@@ -353,8 +353,14 @@ type callSiteKey struct {
 	kind graph.EdgeKind
 }
 
+// callSiteKeyOf counts a read the cross-package guard took back from a callable
+// as the reference it was bound as: it named a function or method value.
 func callSiteKeyOf(e *graph.Edge) callSiteKey {
-	return callSiteKey{from: e.From, file: e.FilePath, line: e.Line, kind: e.Kind}
+	kind := e.Kind
+	if graph.IsGuardRevertedRead(e) {
+		kind = graph.EdgeReferences
+	}
+	return callSiteKey{from: e.From, file: e.FilePath, line: e.Line, kind: kind}
 }
 
 // isCallLikeUsageKind narrows the candidate set to the edge kinds a

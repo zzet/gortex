@@ -30,6 +30,7 @@ func (r *Resolver) SetIncrementalSkip(priorUnresolved []*graph.Edge) {
 		return
 	}
 	skip := make(map[string]struct{}, len(priorUnresolved))
+	var reverted []string
 	terminalOverflow := false
 	for _, e := range priorUnresolved {
 		if e != nil {
@@ -37,6 +38,12 @@ func (r *Resolver) SetIncrementalSkip(priorUnresolved []*graph.Edge) {
 			// nor its reverse module key. Rebuild both, even when the spelling
 			// survived the edit (its lexical scope may not have).
 			if e.Meta[graph.JSPendingBindingMeta] != nil || e.Meta[graph.JSBindingModuleMeta] != nil || jsCallHasScopeEvidence(e) {
+				continue
+			}
+			// The guard's verdict is a stamp a fresh read does not carry: only
+			// binding it again and reverting it again puts the stamp back.
+			if graph.IsGuardRevertedRead(e) {
+				reverted = append(reverted, r.edgeShape(e))
 				continue
 			}
 			skip[r.edgeShape(e)] = struct{}{}
@@ -56,6 +63,10 @@ func (r *Resolver) SetIncrementalSkip(priorUnresolved []*graph.Edge) {
 				}
 			}
 		}
+	}
+	// A shape has no line, so one reverted read takes it out for every edge.
+	for _, shape := range reverted {
+		delete(skip, shape)
 	}
 	r.incrementalSkip = skip
 }

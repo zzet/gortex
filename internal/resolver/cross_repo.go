@@ -7,6 +7,7 @@ import (
 	"maps"
 	"os"
 	"runtime"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -1011,9 +1012,11 @@ func (cr *CrossRepoResolver) ResolveAllContext(ctx context.Context) (retStats *C
 						if ctx.Err() != nil {
 							break
 						}
-						if cloneImports && (edge.Kind == graph.EdgeImports || edge.Kind == graph.EdgeReExports) {
-							// Clone only import/re-export edges when sibling workers may
-							// walk adjacency (require() chunks or remote-stitch probes).
+						if cloneImports && (edge.Kind == graph.EdgeImports || edge.Kind == graph.EdgeReExports || graph.IsGuardRevertedRead(edge)) {
+							// Clone only the edges whose bind writes a field sibling
+							// workers may read while walking adjacency (require() chunks
+							// or remote-stitch probes): imports/re-exports, and a read
+							// whose kind the bind may change.
 							clone := cloneEdgeForResolve(edge)
 							scratchBatch = scratchBatch[:0]
 							demoted := cr.resolveEdge(clone, ws, &scratchBatch)
@@ -1128,7 +1131,7 @@ func (cr *CrossRepoResolver) ResolveAllContext(ctx context.Context) (retStats *C
 						}
 						demotedByEdge[job.orig] = job.demotedGoFile
 					}
-					scBatch = append(scBatch, graph.EdgeReindex{Edge: job.orig, OldTo: job.oldTo})
+					scBatch = append(scBatch, graph.EdgeReindex{Edge: job.orig, OldTo: job.oldTo, OldKind: undoByEdge[job.orig].kind})
 				}
 			}
 			if len(scBatch) > 0 {
@@ -2058,7 +2061,7 @@ func (u crossRepoEdgeUndo) restore() {
 }
 
 func (cr *CrossRepoResolver) resolveEdge(e *graph.Edge, stats *CrossRepoStats, batch *[]graph.EdgeReindex) (demotedGoFile string) {
-	oldTo := e.To
+	oldTo, oldKind := e.To, e.Kind
 	// Shared with the master resolver: a derived tests clone is never
 	// bound independently on any path (see resolutionExempt).
 	if resolutionExempt(e) {
@@ -2077,6 +2080,9 @@ func (cr *CrossRepoResolver) resolveEdge(e *graph.Edge, stats *CrossRepoStats, b
 		target = strings.TrimPrefix(e.To, unresolvedPrefix)
 	}
 
+	// The kind of the declaration a guard-reverted edge is bound to: set here for
+	// a remote stitch, read from the target node below for any other bind.
+	var targetKind graph.NodeKind
 	switch {
 	case e.Kind == graph.EdgeCalls && (e.Meta["rust_path"] != nil || e.Meta["rust_bare_call"] == true):
 		// Local paths belong to the Rust scope pass. Only an unambiguous
@@ -2113,18 +2119,28 @@ func (cr *CrossRepoResolver) resolveEdge(e *graph.Edge, stats *CrossRepoStats, b
 		// and a prober is wired. Never stitch a lexically shadowed or
 		// locally required JS/TS call.
 		if e.To == oldTo && cr.edgesEnabled && cr.prober != nil && e.Meta[graph.JSLexicalBindingMeta] == nil {
-			cr.tryRemoteStitch(e, target, stats)
+			targetKind = cr.tryRemoteStitch(e, target, stats)
 		}
 	}
 
 	if e.To != oldTo {
 		if !graph.IsUnresolvedTarget(e.To) && e.Meta != nil {
 			if _, has := e.Meta["guard_reverted"]; has {
+				reverted := graph.IsGuardRevertedRead(e)
 				e.Meta = maps.Clone(e.Meta)
 				delete(e.Meta, "guard_reverted")
+				// A remote declaration's node is not in every store.
+				if targetKind == "" {
+					if n := cr.cachedGetNode(e.To); n != nil {
+						targetKind = n.Kind
+					}
+				}
+				if reverted && (targetKind == graph.KindFunction || targetKind == graph.KindMethod) {
+					promoteReadToReference(e)
+				}
 			}
 		}
-		*batch = append(*batch, graph.EdgeReindex{Edge: e, OldTo: oldTo})
+		*batch = append(*batch, graph.EdgeReindex{Edge: e, OldTo: oldTo, OldKind: oldKind})
 	}
 	return demotedGoFile
 }
@@ -2135,6 +2151,8 @@ func (cr *CrossRepoResolver) resolveEdge(e *graph.Edge, stats *CrossRepoStats, b
 // target node (a dangling edge). Drop evicted edges; revert a resolution whose
 // target is gone. O(batch) — only the edges that actually resolved, NOT the
 // whole pending set (an O(pending*out-degree) per-edge check stalled the pass).
+// An edge whose row gained or lost the guard's stamp during the yield is
+// dropped too: a later pass binds it from the newer verdict.
 func (cr *CrossRepoResolver) filterLiveReindex(batch []graph.EdgeReindex) []graph.EdgeReindex {
 	return cr.filterLiveReindexWithUndo(batch, nil)
 }
@@ -2147,8 +2165,14 @@ func (cr *CrossRepoResolver) filterLiveReindexWithUndo(batch []graph.EdgeReindex
 			continue
 		}
 		sites = append(sites, graph.EdgeSite{
-			From: reindex.Edge.From, Line: reindex.Edge.Line, Kind: reindex.Edge.Kind,
+			From: reindex.Edge.From, Line: reindex.Edge.Line, Kind: reindexOldKind(reindex),
 		})
+		if reindexOldKind(reindex) != reindex.Edge.Kind {
+			// A store that hands out live edges already holds the new kind.
+			sites = append(sites, graph.EdgeSite{
+				From: reindex.Edge.From, Line: reindex.Edge.Line, Kind: reindex.Edge.Kind,
+			})
+		}
 		if !isSyntheticResolveTarget(reindex.Edge.To) {
 			targetIDs = append(targetIDs, reindex.Edge.To)
 		}
@@ -2161,10 +2185,11 @@ func (cr *CrossRepoResolver) filterLiveReindexWithUndo(batch []graph.EdgeReindex
 		if edge == nil {
 			continue
 		}
-		live := false
-		for _, candidate := range liveCandidates.Site(edge.From, edge.Line, edge.Kind) {
-			if candidate == edge || (candidate != nil && candidate.To == reindex.OldTo && candidate.FilePath == edge.FilePath) {
-				live = true
+		live := slices.Contains(liveCandidates.Site(edge.From, edge.Line, edge.Kind), edge)
+		loaded, known := undoByEdge[edge]
+		for _, candidate := range liveCandidates.Site(edge.From, edge.Line, reindexOldKind(reindex)) {
+			if candidate != nil && candidate.To == reindex.OldTo && candidate.FilePath == edge.FilePath {
+				live = !known || (candidate.Meta["guard_reverted"] == nil) == (loaded.meta["guard_reverted"] == nil)
 				break
 			}
 		}

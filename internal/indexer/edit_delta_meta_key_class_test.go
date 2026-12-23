@@ -56,6 +56,8 @@ var metaKeysRestatedOutsideTheFingerprint = map[string]string{
 	"provenance":     "resolver synthesizers (value-ref, framework)",
 	"synthesized_by": "resolver synthesizers (value-ref, framework)",
 	"resolution":     "resolver (renders_child / extension resolution)",
+	// The extracted kind of a read a callable turned into a reference.
+	"promoted_read": "resolver (written with the bind that makes a read a reference)",
 }
 
 // A body too short to shingle whose comment changes on the same line: the

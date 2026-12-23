@@ -328,7 +328,43 @@ var dependentEdgeKinds = slices.Concat(graph.BaseSymbolUseKinds(), []graph.EdgeK
 // GetDependencies returns outgoing dependencies (imports, calls,
 // references, plus infrastructure edges) up to depth hops.
 func (e *Engine) GetDependencies(nodeID string, opts QueryOptions) *SubGraph {
-	return e.bfs(nodeID, opts, true, dependencyEdgeKinds)
+	var expanded []string
+	opts.expanded = &expanded
+	sg := e.bfs(nodeID, opts, true, dependencyEdgeKinds)
+	if len(expanded) > 0 && !walkDone(e.walkContext(opts)) {
+		addRevertedReadBoundaries(sg, expanded, graph.OutEdgesByNodeIDsOfKinds(e.g, expanded, []graph.EdgeKind{graph.EdgeReads}))
+	}
+	return sg
+}
+
+// addRevertedReadBoundaries records the callees a dependency walk may have lost
+// at the guard-reverted reads of the nodes it expanded. Stored as reads, they
+// are no edges of the walk; outAdj must hold them for every expanded node.
+func addRevertedReadBoundaries(sg *SubGraph, expanded []string, outAdj map[string][]*graph.Edge) {
+	seen := make(map[[2]string]bool, len(sg.Boundaries))
+	for _, b := range sg.Boundaries {
+		seen[[2]string{b.SeedID, b.Target}] = true
+	}
+	for _, id := range expanded {
+		for _, edge := range outAdj[id] {
+			if !graph.IsGuardRevertedRead(edge) || !graph.IsUnresolvedTarget(edge.To) {
+				continue
+			}
+			sg.LowerBound = true
+			key := [2]string{id, graph.UnresolvedName(edge.To)}
+			if seen[key] || len(sg.Boundaries) >= 50 {
+				continue
+			}
+			seen[key] = true
+			sg.Boundaries = append(sg.Boundaries, graph.EpistemicBoundary{
+				SeedID:    id,
+				Target:    key[1],
+				EdgeKind:  string(edge.Kind),
+				Reason:    graph.BoundaryDynamicDispatch,
+				Direction: "callees",
+			})
+		}
+	}
 }
 
 // GetDependents returns incoming dependents (blast radius) up to depth hops.
@@ -1800,6 +1836,7 @@ func (e *Engine) bfs(nodeID string, opts QueryOptions, forward bool, edgeKinds [
 	for depth := 0; depth < opts.Depth && len(frontier) > 0 && len(allNodes) < opts.Limit && !walkDone(walkCtx); depth++ {
 		var next []string
 		if batched {
+			opts.noteExpanded(frontier...)
 			for _, h := range expander.ExpandFrontier(frontier, forward, edgeKinds, opts.Limit) {
 				if h.Edge == nil {
 					continue
@@ -1818,6 +1855,7 @@ func (e *Engine) bfs(nodeID string, opts QueryOptions, forward bool, edgeKinds [
 			}
 		} else {
 			for _, cur := range frontier {
+				opts.noteExpanded(cur)
 				var edges []*graph.Edge
 				edgeTotal := 0
 				if bidir {
@@ -2022,8 +2060,9 @@ func stripMeta(sg *SubGraph) {
 // The reachable hop-set is materialised into nodes (one batched
 // GetNodesByIDs) and discovery edges (one batched adjacency fetch of the
 // expanded frontier, reused for the callee-boundary scan on forward call
-// walks). Node / edge selection mirrors the layer walk's admit(): the
-// seed always enters, unresolved / external-prefixed targets never do.
+// walks and for the guard-reverted reads of GetDependencies). Node / edge
+// selection mirrors the layer walk's admit(): the seed always enters,
+// unresolved / external-prefixed targets never do.
 func (e *Engine) bfsViaCapability(
 	capStore graph.BFSCapable,
 	nodeID string,
@@ -2113,6 +2152,9 @@ func (e *Engine) bfsViaCapability(
 		if bs := calleeBoundariesFromAdjacency(expandedIDs, adj, kindSet); len(bs) > 0 {
 			sg.Boundaries = bs
 			sg.LowerBound = graph.LowerBoundCaveat(bs)
+		}
+		if opts.expanded != nil && !walkDone(walkCtx) {
+			addRevertedReadBoundaries(sg, expandedIDs, adj)
 		}
 	}
 

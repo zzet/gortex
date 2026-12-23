@@ -653,6 +653,11 @@ func reusableResolvedEdge(e *graph.Edge) bool {
 	if graph.IsUnresolvedTarget(e.To) || strings.HasPrefix(e.To, "external::") {
 		return false
 	}
+	// A reverted read is bound only by a scope the key does not encode (a
+	// parameter or a local of that name), and its guard stamp is not carried.
+	if graph.IsGuardRevertedRead(e) {
+		return false
+	}
 	// Lexical shadows, module shadows, and local require() bindings depend on
 	// enclosing-scope declarations that reuseKey does not encode; always re-resolve them.
 	if e.Meta[graph.JSLexicalBindingMeta] != nil || e.Meta[graph.JSAmbientShadowMeta] != nil {

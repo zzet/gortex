@@ -840,6 +840,17 @@ func (e *Edge) IsSpeculative() bool {
 	return v
 }
 
+// IsGuardRevertedRead reports a read the resolver had bound to a function or
+// method before its cross-package guard took the bind back. While its target is
+// unresolved it hides a possible use of a callable, unlike any other read.
+func IsGuardRevertedRead(e *Edge) bool {
+	if e == nil || e.Kind != EdgeReads {
+		return false
+	}
+	_, reverted := e.Meta["guard_reverted"]
+	return reverted
+}
+
 // MeetsMinTier returns true when origin is at least as confident as minTier.
 // Empty minTier always passes (no filter). Empty origin fails any non-empty
 // filter — callers wanting legacy fallback should first backfill via

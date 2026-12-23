@@ -72,6 +72,7 @@ func TestCallbackGateRejectsUnboundIdentifiers(t *testing.T) {
 	assert.Equal(t, graph.OriginASTInferred, bound.Origin, "callback edge must ride a filterable tier")
 	assert.Equal(t, SynthFnValueCallback, bound.Meta[MetaSynthesizedBy])
 	assert.Equal(t, "handler", bound.Meta["fn_value_name"])
+	assert.NotContains(t, bound.Meta, PromotedReadMeta, "the pass's own reference was never a read")
 
 	// The unbound and builtin candidates must not have produced any real edge.
 	for _, e := range g.GetOutEdges("router.go::register") {

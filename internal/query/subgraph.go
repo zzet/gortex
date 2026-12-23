@@ -248,6 +248,11 @@ type QueryOptions struct {
 	// engine's own request context, if any. Never serialised.
 	Context context.Context `json:"-"`
 
+	// expanded is set by GetDependencies only. A walk that holds the reads of
+	// the nodes it expanded reports the guard-reverted ones itself; any other
+	// walk lists those nodes here.
+	expanded *[]string
+
 	// SkipVectorChannel, when true, makes gatherBackendCandidates skip
 	// the vector channel entirely — no embedder call, no ANN search.
 	// Set by the MCP search_symbols handler on identifier-shape queries
@@ -337,6 +342,12 @@ type SearchTimings struct {
 // the engine's scoped traversal.
 func (o QueryOptions) ScopeAllows(n *graph.Node) bool {
 	return (graph.NodeScope{WorkspaceID: o.WorkspaceID, ProjectID: o.ProjectID, RepoAllow: o.RepoAllow}).Allows(n)
+}
+
+func (o QueryOptions) noteExpanded(ids ...string) {
+	if o.expanded != nil {
+		*o.expanded = append(*o.expanded, ids...)
+	}
 }
 
 func (o QueryOptions) hasScopeFilter() bool {

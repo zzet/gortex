@@ -132,6 +132,10 @@ func stagePriorBindings(g graph.Store, stages []*incrementalBatchStage, view inc
 				if edge.Meta[graph.JSLexicalBindingMeta] != nil || edge.Meta[graph.JSAmbientShadowMeta] != nil {
 					continue
 				}
+				// The same for a reverted read a parameter or a local bound.
+				if graph.IsGuardRevertedRead(edge) {
+					continue
+				}
 				key := refKey{from: node.ID, kind: edge.Kind, rel: edge.Line - node.StartLine}
 				if edge.Meta[graph.JSBindingNameMeta] != nil || edge.Meta[graph.JSBindingModuleMeta] != nil {
 					// Remember the site: a bare call there must not take a
@@ -297,6 +301,11 @@ func resolutionMetaAdded(prior, fresh map[string]any) map[string]any {
 		if k == graph.JSLexicalBindingMeta || k == graph.JSLexicalRequireSpecMeta ||
 			k == graph.JSLexicalRequireSymbolMeta || k == graph.JSLexicalRequireLocalMeta ||
 			k == graph.JSAmbientShadowMeta {
+			continue
+		}
+		if k == resolver.PromotedReadMeta {
+			// Prior and fresh edge have the same kind here, so the fresh one
+			// was extracted as a reference and has no read to go back to.
 			continue
 		}
 		if _, extracted := fresh[k]; extracted {

@@ -247,7 +247,8 @@ func (r *Resolver) reconcileTerminalStamps() (stamped, unstamped int) {
 // terminality evidence and must remain retryable. Exclusions are keyed by
 // the spool work key — {from, kind, file, line, target}, deliberately
 // To-less — so a record whose edge was heuristically bound and then
-// guard-reverted still matches its live, again-unresolved edge here.
+// guard-reverted still matches its live, again-unresolved edge here. A reverted
+// read was queued as the reference it was bound as, so it is looked up as both.
 func (r *Resolver) reconcileTerminalStampsExcluding(excluded map[deferredLSPWorkKey]struct{}) (stamped, unstamped int) {
 	var stillPending []*graph.Edge
 	var changed []*graph.Edge
@@ -255,7 +256,13 @@ func (r *Resolver) reconcileTerminalStampsExcluding(excluded map[deferredLSPWork
 		if e == nil {
 			continue
 		}
-		if _, skip := excluded[deferredLSPWorkKeyForEdge(e)]; skip {
+		key := deferredLSPWorkKeyForEdge(e)
+		_, skip := excluded[key]
+		if !skip && graph.IsGuardRevertedRead(e) {
+			key.kind = graph.EdgeReferences
+			_, skip = excluded[key]
+		}
+		if skip {
 			// A pass-budget skip is not evidence that the edge is terminal.
 			// Clear an older stamp so a later scoped pass may retry LSP.
 			if edgeTerminalFlag(e) {

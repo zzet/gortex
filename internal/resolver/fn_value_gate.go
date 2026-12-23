@@ -241,9 +241,28 @@ func resolveFnValueCandidates(g graph.Store, candidates []*graph.Edge, prior *Fn
 		if end > len(landed) {
 			end = len(landed)
 		}
+		keepPromotedReads(g, landed[start:end])
 		g.AddBatch(nil, landed[start:end])
 	}
 	return len(landed)
+}
+
+// keepPromotedReads copies the promotion record from the rows the landing
+// registrations replace: `use(c.Handle)` is a promoted read and a registration
+// under one identity, and the guard needs the record to restore the read. Only
+// the current row counts, not what a republished registration carried before.
+func keepPromotedReads(g graph.Store, landed []*graph.Edge) {
+	identities := make([]graph.EdgeIdentity, len(landed))
+	for i, edge := range landed {
+		identities[i] = graph.EdgeIdentityFor(edge)
+	}
+	current := findFrameworkEdgesByIdentities(g, identities)
+	for i, edge := range landed {
+		delete(edge.Meta, PromotedReadMeta)
+		if row := current[identities[i]]; row != nil && row.Meta[PromotedReadMeta] != nil {
+			edge.Meta[PromotedReadMeta] = true
+		}
+	}
 }
 
 type fnValueFileName struct {

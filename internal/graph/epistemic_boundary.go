@@ -46,8 +46,9 @@ type DynamicBoundary struct {
 type BoundaryReason string
 
 const (
-	// BoundaryDynamicDispatch: an out call/reference edge whose target the
-	// resolver left as `unresolved::*` — the callee set could be larger.
+	// BoundaryDynamicDispatch: an out call/reference edge, or a guard-reverted
+	// read, whose target the resolver left as `unresolved::*` — the callee set
+	// could be larger.
 	BoundaryDynamicDispatch BoundaryReason = "dynamic_dispatch"
 	// BoundaryInterfaceDispatch: the node implements/overrides an interface
 	// method, so callers may invoke it through the interface via dispatch that

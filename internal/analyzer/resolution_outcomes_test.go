@@ -7,10 +7,15 @@ package analyzer_test
 // KEYWORDS — resolution_outcomes, unit, shape
 
 import (
+	"path/filepath"
 	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
 	"github.com/zzet/gortex/internal/analyzer"
 	"github.com/zzet/gortex/internal/graph"
+	"github.com/zzet/gortex/internal/graph/store_sqlite"
 )
 
 func TestAnalyzeResolutionOutcomes_Shape(t *testing.T) {
@@ -118,5 +123,54 @@ func TestAnalyzeResolutionOutcomes_StdlibHeader(t *testing.T) {
 	}
 	if res.Rows[0].Reason != analyzer.OutcomeStdlibHeader || res.Rows[0].Name != "stdio.h" {
 		t.Errorf("row = %+v", res.Rows[0])
+	}
+}
+
+// A read the cross-package guard took back from a function or method is a
+// reference the resolver gave up on, stored under the kind it was extracted
+// with. Any other unresolved read is not an outcome.
+func TestAnalyzeResolutionOutcomes_GuardRevertedRead(t *testing.T) {
+	for backend, open := range map[string]func(*testing.T) graph.Store{
+		"memory": func(*testing.T) graph.Store { return newTestGraph() },
+		"sqlite": func(t *testing.T) graph.Store {
+			s, err := store_sqlite.Open(filepath.Join(t.TempDir(), "graph.sqlite"))
+			require.NoError(t, err)
+			t.Cleanup(func() { require.NoError(t, s.Close()) })
+			return s
+		},
+	} {
+		t.Run(backend, func(t *testing.T) {
+			g := open(t)
+			const caller = "a.go::caller"
+			g.AddNode(&graph.Node{ID: caller, Kind: graph.KindFunction, Name: "caller", FilePath: "a.go", Language: "go"})
+			g.AddNode(&graph.Node{ID: caller + "#param:Free", Kind: graph.KindParam, Name: "Free", FilePath: "a.go", Language: "go"})
+			g.AddNode(&graph.Node{ID: "r.go::T.Handle", Kind: graph.KindMethod, Name: "Handle", FilePath: "r.go", Language: "go"})
+			reverted := map[string]any{"guard_reverted": true}
+			for _, e := range []*graph.Edge{
+				{To: "unresolved::ghost", Kind: graph.EdgeCalls, Line: 2},
+				{To: "unresolved::*.Handle", Kind: graph.EdgeReads, Line: 3, Meta: reverted},
+				{To: "unresolved::limit", Kind: graph.EdgeReads, Line: 4},
+				{To: caller + "#param:Free", Kind: graph.EdgeReads, Line: 5, Meta: reverted},
+			} {
+				e.From, e.FilePath = caller, "a.go"
+				g.AddEdge(e)
+			}
+			call := analyzer.ResolutionRow{From: caller, To: "unresolved::ghost", Kind: "calls", Name: "ghost",
+				Reason: analyzer.OutcomeNoDefinition}
+			read := analyzer.ResolutionRow{From: caller, To: "unresolved::*.Handle", Kind: "reads", Name: "Handle",
+				Reason: analyzer.OutcomeCandidateOutOfScope, Candidates: 1}
+
+			res := analyzer.AnalyzeResolutionOutcomes(g, "", 50)
+			assert.ElementsMatch(t, []analyzer.ResolutionRow{call, read}, res.Rows)
+			assert.Equal(t, map[string]int{analyzer.OutcomeNoDefinition: 1, analyzer.OutcomeCandidateOutOfScope: 1}, res.ByReason)
+			assert.Equal(t, 2, res.Total)
+
+			res = analyzer.AnalyzeResolutionOutcomes(g, analyzer.OutcomeCandidateOutOfScope, 50)
+			assert.Equal(t, []analyzer.ResolutionRow{read}, res.Rows, "the reason filter applies to it")
+
+			res = analyzer.AnalyzeResolutionOutcomes(g, "", 1)
+			assert.Len(t, res.Rows, 1, "it counts against the row limit")
+			assert.Equal(t, 2, res.Total, "the total stays exact past the limit")
+		})
 	}
 }

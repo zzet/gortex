@@ -24,9 +24,10 @@ const (
 )
 
 // handleAnalyzeResolutionOutcomes classifies every unresolved call /
-// reference edge by the structured reason the resolver gave up, and
-// returns a per-reason rollup plus example rows. Optional `reason`
-// filters to one outcome; optional `limit` caps the example rows.
+// reference edge, and every unresolved guard-reverted read, by the
+// structured reason the resolver gave up, and returns a per-reason rollup
+// plus example rows. Optional `reason` filters to one outcome; optional
+// `limit` caps the example rows.
 //
 // The classification itself lives in
 // internal/analyzer.AnalyzeResolutionOutcomes — a pure Calculation — so the

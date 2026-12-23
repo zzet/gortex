@@ -415,7 +415,7 @@ func slashDir(p string) string {
 // flowSpine greedily walks forward from the focus over resolved CALLS/REFERENCES
 // edges (smallest target id first, for determinism), returning the chain of
 // node ids it traverses and the dynamic-dispatch boundaries — out-edges to
-// unresolved targets — encountered along the way.
+// unresolved targets, guard-reverted reads included — encountered along the way.
 func (s *Server) flowSpine(ctx context.Context, focus string, maxDepth int) (spine []string, boundaries []map[string]any) {
 	g := s.readerFor(ctx)
 	if g == nil {
@@ -428,10 +428,14 @@ func (s *Server) flowSpine(ctx context.Context, focus string, maxDepth int) (spi
 	for depth := 0; depth < maxDepth; depth++ {
 		next := ""
 		for _, e := range g.GetOutEdges(cur) {
-			if e == nil || (e.Kind != graph.EdgeCalls && e.Kind != graph.EdgeReferences) {
+			if e == nil {
 				continue
 			}
-			if graph.IsUnresolvedTarget(e.To) {
+			unresolved := graph.IsUnresolvedTarget(e.To)
+			if e.Kind != graph.EdgeCalls && e.Kind != graph.EdgeReferences && (!unresolved || !graph.IsGuardRevertedRead(e)) {
+				continue
+			}
+			if unresolved {
 				key := e.From + "\x00" + e.To
 				if !bseen[key] {
 					bseen[key] = true

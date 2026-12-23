@@ -97,3 +97,79 @@ func TestPriorBindingsCarryUnchangedReferencesAcrossAReparse(t *testing.T) {
 	require.Equal(t, rows(fresh), rows(g), "the carried rows must equal a whole index of the edited tree")
 	require.Contains(t, strings.Join(rows(g), "\n"), "-calls-> "+builderRepoPrefix+"/p/a.go::Later", "the reference the edit made resolvable is bound")
 }
+
+// A file whose argument `Handle` becomes the assertion `v.(Handle)` on the same
+// line had a read there and now has an extracted reference. The carry gives the
+// new edge the old binding, but not the old edge's claim to be a promoted read:
+// when the guard later rejects a bind, the edge must stay a reference, as in a
+// whole index of the same tree.
+func TestPriorBindingOfAReadLeavesAnExtractedReferenceAReference(t *testing.T) {
+	root := builderTempDir(t, "carried-read")
+	callerSource := func(argument string) string {
+		// The second use gives Caller two references named Handle with different
+		// targets, which only their lines tell apart.
+		return "package p\n\nfunc Caller(v any) {\n\tuse(" + argument + ")\n\tuse(conn.Handle)\n}\n"
+	}
+	builderWriteTree(t, root, map[string]string{
+		"go.mod":      "module example.test/m\n\ngo 1.23\n",
+		"p/caller.go": callerSource("Handle"),
+		"p/decl.go":   "package p\n\ntype T struct{}\n\nvar conn T\n\nfunc use(any) {}\n\nfunc (T) Handle() {}\n\nfunc Handle() {}\n",
+		"r/r.go":      "package r\n\nfunc Handle() {}\n",
+	})
+	core, logs := observer.New(zap.InfoLevel)
+	index := func(logger *zap.Logger) (*graph.Graph, *Indexer) {
+		g := graph.New()
+		cfg := config.Default().Index
+		cfg.Workers = 1
+		idx := New(g, builderGoRegistry(), cfg, zap.NewNop())
+		idx.SetRepoPrefix(builderRepoPrefix)
+		idx.resolver.SetLogger(logger)
+		_, err := idx.Index(root)
+		require.NoError(t, err)
+		return g, idx
+	}
+	site := func(g *graph.Graph) *graph.Edge {
+		t.Helper()
+		var rows []*graph.Edge
+		for _, e := range g.GetOutEdges(builderRepoPrefix + "/p/caller.go::Caller") {
+			if e.Line == 4 && (e.Kind == graph.EdgeReads || e.Kind == graph.EdgeReferences) {
+				rows = append(rows, e)
+			}
+		}
+		require.Len(t, rows, 1, "the site holds one row")
+		return rows[0]
+	}
+	edit := func(idx *Indexer, name, source string) {
+		t.Helper()
+		path := filepath.Join(root, "p", name)
+		bumpMtime(t, path, source)
+		_, err := idx.IncrementalReindexPaths(root, []string{path})
+		require.NoError(t, err)
+	}
+
+	g, idx := index(zap.New(core))
+	bound := builderRepoPrefix + "/p/decl.go::Handle"
+	require.Equal(t, bound, site(g).To)
+	logs.TakeAll()
+
+	edit(idx, "caller.go", callerSource("v.(Handle)"))
+	require.Equal(t, bound, site(g).To)
+	carried := int64(0)
+	for _, entry := range logs.FilterMessage("resolver: incremental phase complete").All() {
+		if entry.ContextMap()["phase"] == "carry_prior_bindings" {
+			carried += entry.ContextMap()["carried"].(int64)
+		}
+	}
+	require.Positive(t, carried, "the edited reference must take its prior binding")
+
+	// Only package r, which the caller does not import, still declares Handle.
+	edit(idx, "decl.go", "package p\n\ntype T struct{}\n\nvar conn T\n\nfunc use(any) {}\n")
+	whole, _ := index(zap.NewNop())
+	want, got := site(whole), site(g)
+	for _, e := range []*graph.Edge{want, got} {
+		require.Equal(t, true, e.Meta["guard_reverted"], "the guard must have reverted the bind, got %s -> %s", e.Kind, e.To)
+	}
+	require.Equal(t, graph.EdgeReferences, want.Kind)
+	require.Equal(t, want.Kind, got.Kind, "the edited tree's edge must have the kind a whole index gives it")
+	require.Equal(t, want.To, got.To)
+}

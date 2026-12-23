@@ -1,8 +1,9 @@
 package analyzer
 
 // PURPOSE — pure computation core for the resolution-outcomes analyzer:
-// classifies every unresolved call/reference edge by the structured reason
-// the resolver gave up and returns a per-reason rollup plus example rows.
+// classifies every unresolved call/reference edge, and every guard-reverted
+// read, by the structured reason the resolver gave up and returns a
+// per-reason rollup plus example rows.
 // RATIONALE — extracted from the MCP handler so the taxonomy logic is
 // independently testable and reusable across surfaces (MCP, CLI, etc.).
 // KEYWORDS — resolution_outcomes, unresolved, taxonomy, pure, calculation
@@ -57,8 +58,9 @@ type ResolutionOutcomesResult struct {
 }
 
 // AnalyzeResolutionOutcomes classifies every unresolved call/reference edge
-// in the graph by the structured reason the resolver gave up. reasonFilter
-// restricts the returned rows to a single outcome; limit caps the row count.
+// in the graph, and every unresolved guard-reverted read, by the structured
+// reason the resolver gave up. reasonFilter restricts the returned rows to a
+// single outcome; limit caps the row count.
 // It is a pure Calculation: no side effects, no I/O.
 func AnalyzeResolutionOutcomes(g graph.Reader, reasonFilter string, limit int) ResolutionOutcomesResult {
 	type pending struct {
@@ -67,9 +69,12 @@ func AnalyzeResolutionOutcomes(g graph.Reader, reasonFilter string, limit int) R
 	}
 	var todo []pending
 	fromIDs := map[string]struct{}{}
-	for _, kind := range []graph.EdgeKind{graph.EdgeCalls, graph.EdgeReferences} {
+	for _, kind := range []graph.EdgeKind{graph.EdgeCalls, graph.EdgeReferences, graph.EdgeReads} {
 		for e := range g.EdgesByKind(kind) {
 			if e == nil || !graph.IsUnresolvedTarget(e.To) {
+				continue
+			}
+			if kind == graph.EdgeReads && !graph.IsGuardRevertedRead(e) {
 				continue
 			}
 			name := graph.UnresolvedName(e.To)

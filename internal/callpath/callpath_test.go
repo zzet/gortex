@@ -1,6 +1,7 @@
 package callpath
 
 import (
+	"slices"
 	"testing"
 
 	"github.com/zzet/gortex/internal/graph"
@@ -281,6 +282,62 @@ func TestShortestPath_IncludeReferencesFalse(t *testing.T) {
 	// references excluded drops the wiring hop.
 	if res := New(g).ShortestPath("A", "C", Options{IncludeReferences: false}); res.Found {
 		t.Errorf("expected no pure-call path, got %+v", res.Paths)
+	}
+}
+
+// A read the cross-package guard took back from a function is a possible call
+// the resolver never bound, so where references are followed the search ends at
+// it as it does at an unresolved call. It never leads anywhere, and no other
+// read counts.
+func TestShortestPath_GuardRevertedRead(t *testing.T) {
+	reverted := map[string]any{"guard_reverted": true}
+	refs := Options{IncludeReferences: true}
+	callHit := BoundaryHit{From: "A", Target: "stdlib::fmt.Println", Reason: "stdlib", EdgeKind: "calls"}
+	readHit := BoundaryHit{From: "A", Target: "unresolved::Free", Reason: boundaryDynamicDispatch, EdgeKind: "reads"}
+	for _, tc := range []struct {
+		name     string
+		to       string
+		meta     map[string]any
+		opts     Options
+		boundary bool
+	}{
+		{"references followed", "unresolved::Free", reverted, refs, true},
+		{"references listed", "unresolved::Free", reverted, Options{EdgeKinds: callEdgeKinds}, true},
+		{"references left out", "unresolved::Free", reverted, Options{}, false},
+		{"only calls listed", "unresolved::Free", reverted, Options{EdgeKinds: []graph.EdgeKind{graph.EdgeCalls}, IncludeReferences: true}, false},
+		{"ordinary read", "unresolved::Free", nil, refs, false},
+		{"bound read", "sink", reverted, refs, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			g := newGraph("A", "Z", "sink")
+			calls(g, "Z", "sink")
+			g.AddEdge(&graph.Edge{From: "A", To: tc.to, Kind: graph.EdgeReads, FilePath: "test.go", Meta: tc.meta})
+			check := func(source string, reason ReachReason, hits ...BoundaryHit) {
+				t.Helper()
+				res := New(g).ShortestPath("A", "sink", tc.opts)
+				if res.Found {
+					t.Fatalf("%s: a read is no step of a path, got %+v", source, res.Paths)
+				}
+				if res.Gap.Reason != reason || res.Gap.ForwardReached != 0 {
+					t.Errorf("%s: reason = %s with %d reached, want %s with none", source, res.Gap.Reason, res.Gap.ForwardReached, reason)
+				}
+				if !slices.Equal(res.Gap.BoundaryHits, hits) {
+					t.Errorf("%s: boundary hits = %+v, want %+v", source, res.Gap.BoundaryHits, hits)
+				}
+			}
+			if tc.boundary {
+				check("only the read", ReasonDynamicDispatch, readHit)
+			} else {
+				check("only the read", ReasonSrcNoOut)
+			}
+
+			calls(g, "A", "stdlib::fmt.Println")
+			if tc.boundary {
+				check("a call beside it", ReasonDynamicDispatch, readHit, callHit)
+			} else {
+				check("a call beside it", ReasonExternalBoundary, callHit)
+			}
+		})
 	}
 }
 
