@@ -84,6 +84,7 @@ func (r *Resolver) ResolveFilesOutgoing(filePaths []string) *ResolveStats {
 		}
 		outcome = "no_pending"
 		r.attributeFrontierGoBuiltins(frontier)
+		r.mergeCSharpPartialTypesForFiles(frontier.nodesByFile)
 		if stats.WriteRefused {
 			r.notePendingAttributionFilesLocked(frontier.paths)
 			outcome = "write_refused"

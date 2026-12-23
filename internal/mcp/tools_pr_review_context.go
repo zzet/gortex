@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 
@@ -238,7 +239,11 @@ func assemblePRReviewVerify(pre *precomputedPRReviewVerify, kept []analysis.Chan
 		merged.CheckedCallers += res.CheckedCallers
 		merged.CheckedImpls += res.CheckedImpls
 		merged.ReturnUsage = append(merged.ReturnUsage, res.ReturnUsage...)
-		merged.Errors = append(merged.Errors, res.Errors...)
+		for _, e := range res.Errors {
+			if !slices.Contains(merged.Errors, e) {
+				merged.Errors = append(merged.Errors, e)
+			}
+		}
 		for _, v := range res.Violations {
 			k := vKey{symbolID: v.SymbolID, kind: v.Kind, description: v.Description}
 			if _, dup := seenViol[k]; !dup {

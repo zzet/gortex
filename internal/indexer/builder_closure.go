@@ -164,9 +164,10 @@ const (
 // for, and which of the two fired is recorded on the report.
 //
 // Other sparse builds read an explicitly configured value directly. With no
-// configured value, automatic checkout commits and large dirty batches also
-// use the change-sized bound: truncating them prevents their safe reuse as a
-// parent. Ref views and legacy commit layers retain the flat default.
+// configured value, commit layers over a published base (automatic checkouts
+// and ref views) and large dirty batches also use the change-sized bound:
+// truncating them prevents their safe reuse as a parent, and leaves a ref view
+// incomplete. Legacy commit layers retain the flat default.
 func (b *SparseGenerationBuilder) builderClosureCap(req BuildRequest) (int, string) {
 	operator := b.Config.AffectedByReresolveMax
 	if req.Identity.GenerationKind == DedicatedBaseGenerationKind && req.Identity.BaseGenerationID > 0 {
@@ -181,14 +182,16 @@ func (b *SparseGenerationBuilder) builderClosureCap(req BuildRequest) (int, stri
 	if operator > 0 {
 		return operator, ClosureCapFromOperator
 	}
-	// The flat default can truncate either a checkout's committed delta or
-	// a large working-tree batch. Neither can then be safely used as a chain
-	// parent. The explicit identity checks keep unrelated ref/legacy builds
-	// on their existing default. A one-file edit's cap is unchanged.
+	// The flat default can truncate a committed delta or a large working-tree
+	// batch. Neither can then be safely used as a chain parent, and a ref view
+	// is left incomplete. The explicit identity checks keep legacy builds on
+	// their existing default. A one-file edit's cap is unchanged.
 	checkoutCommit := req.Identity.GenerationKind == CommitLayerGenerationKind &&
 		req.Identity.OwnerKind == checkoutLayerOwnerKind &&
 		req.Identity.CheckoutID != "" && req.Identity.BaseGenerationID > 0
-	if req.Identity.GenerationKind == DirtyLayerGenerationKind || checkoutCommit {
+	refCommit := req.Identity.GenerationKind == CommitLayerGenerationKind &&
+		req.Identity.OwnerKind == refViewOwnerKind && req.Identity.BaseGenerationID > 0
+	if req.Identity.GenerationKind == DirtyLayerGenerationKind || checkoutCommit || refCommit {
 		changed := len(req.Changes)
 		if checkoutCommit && req.rejectTruncatedClosure {
 			changed = req.closureBudgetChanges
