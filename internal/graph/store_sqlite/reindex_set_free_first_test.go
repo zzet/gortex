@@ -182,7 +182,7 @@ func TestReindexChunkEndsCutsOnlyAtSafeIndices(t *testing.T) {
 		return out
 	}
 
-	assert.Nil(t, reindexChunkEnds(nil, 4, 8))
+	assert.Empty(t, reindexChunkEnds(nil, 4, 8))
 	assert.Equal(t, []int{3}, reindexChunkEnds(unique(3), 4, 8), "a short batch is one chunk")
 	assert.Equal(t, []int{4}, reindexChunkEnds(unique(4), 4, 8))
 	assert.Equal(t, []int{4, 8, 10}, reindexChunkEnds(unique(10), 4, 8), "unrelated entries cut at the chunk size")
@@ -199,7 +199,7 @@ func TestReindexChunkEndsCutsOnlyAtSafeIndices(t *testing.T) {
 		"a chain across the size boundary moves the cut past its last entry")
 
 	// One stored identity every entry leaves: no safe cut exists, so the
-	// hard bound cuts it.
+	// maximum size cuts it.
 	spanning := make([]graph.EdgeReindex, 20)
 	for i := range spanning {
 		spanning[i] = shift(500, 600+i)

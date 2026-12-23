@@ -80,11 +80,10 @@ func TestReindexEdgesMovesSourceIdentitySetOrientedAndWarmNoops(t *testing.T) {
 	}
 	stats, err := store.reindexEdgesSetOriented([]graph.EdgeReindex{mutation})
 	require.NoError(t, err)
-	assert.Zero(t, stats.selectStatements, "an isolated source move updates in place")
-	assert.Equal(t, 1, stats.writeStatements())
-	assert.Equal(t, 1, stats.refreshUpdatedRows)
-	assert.Zero(t, stats.deletedRows)
-	assert.Zero(t, stats.insertedRows)
+	assert.Equal(t, 1, stats.selectStatements)
+	assert.Equal(t, 2, stats.writeStatements())
+	assert.Equal(t, 1, stats.deletedRows)
+	assert.Equal(t, 1, stats.insertedRows)
 	assert.Empty(t, store.GetOutEdges(oldFrom))
 	out := store.GetOutEdges(newFrom)
 	require.Len(t, out, 1)
@@ -94,9 +93,7 @@ func TestReindexEdgesMovesSourceIdentitySetOrientedAndWarmNoops(t *testing.T) {
 
 	warmStats, err := store.reindexEdgesSetOriented([]graph.EdgeReindex{mutation})
 	require.NoError(t, err)
-	// The replay's UPDATE finds no source and its repair finds the
-	// destination already written: statements run, no row changes.
-	assert.Zero(t, warmStats.updatedRows)
+	assert.Zero(t, warmStats.writeStatements())
 	assert.Zero(t, warmStats.deletedRows)
 	assert.Zero(t, warmStats.insertedRows)
 }

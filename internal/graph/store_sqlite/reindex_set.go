@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"hash/maphash"
 	"math"
 	"time"
 	"unicode/utf8"
@@ -51,7 +52,6 @@ type sqliteReindexMutation struct {
 	oldKey             sqliteReindexKey
 	newRow             sqliteReindexRow
 	resolvedConversion bool
-	refreshIdentity    bool
 }
 
 type sqliteResolvedConversionPlan struct {
@@ -78,9 +78,6 @@ type sqliteReindexSetStats struct {
 	deletedRows                                int
 	insertedRows                               int
 	fastPath, genericFallback, receiptFallback int
-	// refreshUpdatedRows is the part of updatedRows that identity refreshes
-	// moved in place (reindex_rebind.go). Tests and benchmarks read it.
-	refreshUpdatedRows int
 }
 
 func (s sqliteReindexSetStats) writeStatements() int {
@@ -98,7 +95,6 @@ func (s *sqliteReindexSetStats) add(other sqliteReindexSetStats) {
 	s.fastPath += other.fastPath
 	s.genericFallback += other.genericFallback
 	s.receiptFallback += other.receiptFallback
-	s.refreshUpdatedRows += other.refreshUpdatedRows
 }
 
 func (s *Store) reindexEdgesSetOriented(batch []graph.EdgeReindex) (sqliteReindexSetStats, error) {
@@ -108,7 +104,7 @@ func (s *Store) reindexEdgesSetOriented(batch []graph.EdgeReindex) (sqliteReinde
 func (s *Store) reindexEdgesSetOrientedWithWindow(batch []graph.EdgeReindex, maxWait time.Duration) (sqliteReindexSetStats, error) {
 	var stats sqliteReindexSetStats
 	txStart := 0
-	for _, txEnd := range reindexChunkEnds(batch, reindexChunkSize, reindexChunkSize*reindexChunkHardBoundFactor) {
+	for _, txEnd := range reindexChunkEnds(batch, reindexChunkSize, reindexChunkMaxSize) {
 		txStats, err := s.reindexEdgesSetChunkWithWindow(batch[txStart:txEnd], maxWait)
 		stats.add(txStats)
 		if err != nil {
@@ -124,107 +120,58 @@ func (s *Store) reindexEdgesSetOrientedWithWindow(batch []graph.EdgeReindex, max
 	return stats, nil
 }
 
-// reindexChunkHardBoundFactor caps how far a reindex transaction may grow past
-// reindexChunkSize while it waits for a safe cut. A chunk is always cut at
-// reindexChunkSize*reindexChunkHardBoundFactor entries, so one writer-gate hold
-// stays bounded even when an identity group runs across the whole batch.
-//
-// TODO(measure): 4 is the design value. Measure the longest writer hold of a
-// 20,000-entry chunk at Seeded1M scale; keep 4 if that hold is within the
-// existing reindex hold, otherwise lower it. The ReindexEdges doc in
-// internal/graph/store.go quotes the resulting group bound (15,000 entries at
-// 4x) and must change with it.
-const reindexChunkHardBoundFactor = 4
+// reindexChunkMaxSize bounds how far a reindex transaction may grow past
+// reindexChunkSize to reach a safe cut, and with it one writer-gate hold.
+const reindexChunkMaxSize = 2 * reindexChunkSize
 
 // reindexChunkEnds splits batch into contiguous transactions, in input order,
-// and returns each transaction's exclusive end index.
+// and returns each one's exclusive end index.
 //
-// The simulator frees moving identities only inside one transaction, so a
-// chain or swap split across two transactions can lose an edge: the first
-// transaction sees the second's source as a stationary destination. A chunk
-// therefore ends only at a safe cut, an index i where no identity (old or new
-// key) of an entry before i occurs again at i or later. The first safe index at
-// least chunkSize entries past the chunk start ends the chunk; at hardBound
-// entries the chunk is cut whether or not the cut is safe, and only an identity
-// group longer than hardBound-chunkSize entries keeps the per-chunk caveat.
+// Moving identities are freed only inside one transaction, so a chain or swap
+// split across two can lose an edge: the first transaction sees the second's
+// source as a stationary destination. A chunk therefore ends at the first index
+// at least chunkSize entries in where no earlier entry shares an identity (old
+// or new key) with a later one, or at maxSize entries when there is none.
 //
-// Identities are compared by a 64-bit hash. A collision only merges two groups,
-// which can lengthen a chunk but never makes an unsafe cut look safe. A batch of
-// chunkSize entries or fewer is one transaction and skips both passes.
-func reindexChunkEnds(batch []graph.EdgeReindex, chunkSize, hardBound int) []int {
+// Identities are compared by hash: a collision can only lengthen a chunk.
+func reindexChunkEnds(batch []graph.EdgeReindex, chunkSize, maxSize int) []int {
 	if len(batch) == 0 {
-		return nil
+		return nil // takes no writer gate
 	}
-	if chunkSize <= 0 || len(batch) <= chunkSize {
+	if len(batch) <= chunkSize {
 		return []int{len(batch)}
 	}
-	if hardBound < chunkSize {
-		hardBound = chunkSize
+	seed := maphash.MakeSeed()
+	hashes := func(reindex graph.EdgeReindex) [2]uint64 {
+		return [2]uint64{
+			maphash.Comparable(seed, sqliteReindexOldKey(reindex)),
+			maphash.Comparable(seed, sqliteReindexNewKey(reindex.Edge)),
+		}
 	}
-	// last[h] is the last batch index where identity h occurs, as an old or a
-	// new key.
-	last := make(map[uint64]int32, 2*len(batch))
+	last := make(map[uint64]int, 2*len(batch)) // the last index using an identity
 	for i, reindex := range batch {
 		if reindex.Edge == nil {
 			continue
 		}
-		last[sqliteReindexOldKey(reindex).identityHash()] = int32(i)
-		last[sqliteReindexNewKey(reindex.Edge).identityHash()] = int32(i)
+		for _, h := range hashes(reindex) {
+			last[h] = i
+		}
 	}
-	ends := make([]int, 0, len(batch)/chunkSize+1)
-	// reach is the largest last[...] over the entries of the open chunk; a cut
-	// at i is safe iff reach < i.
-	start, reach := 0, -1
+	var ends []int
+	start, reach := 0, 0 // reach: the last index sharing an identity with the open chunk
 	for i, reindex := range batch {
-		if size := i - start; size >= chunkSize && (reach < i || size >= hardBound) {
+		if size := i - start; size >= maxSize || (size >= chunkSize && reach < i) {
 			ends = append(ends, i)
-			start, reach = i, -1
+			start, reach = i, 0
 		}
 		if reindex.Edge == nil {
 			continue
 		}
-		if at := int(last[sqliteReindexOldKey(reindex).identityHash()]); at > reach {
-			reach = at
-		}
-		if at := int(last[sqliteReindexNewKey(reindex.Edge).identityHash()]); at > reach {
-			reach = at
+		for _, h := range hashes(reindex) {
+			reach = max(reach, last[h])
 		}
 	}
 	return append(ends, len(batch))
-}
-
-const (
-	reindexIdentityHashOffset = 14695981039346656037
-	reindexIdentityHashPrime  = 1099511628211
-)
-
-// identityHash is FNV-1a over the five key fields, each length-prefixed so
-// adjacent fields cannot run together. It allocates nothing.
-func (k sqliteReindexKey) identityHash() uint64 {
-	h := uint64(reindexIdentityHashOffset)
-	h = reindexHashString(h, k.fromID)
-	h = reindexHashString(h, k.toID)
-	h = reindexHashString(h, k.kind)
-	h = reindexHashString(h, k.filePath)
-	return reindexHashUint64(h, uint64(int64(k.line)))
-}
-
-func reindexHashString(h uint64, s string) uint64 {
-	h = reindexHashUint64(h, uint64(len(s)))
-	for i := 0; i < len(s); i++ {
-		h ^= uint64(s[i])
-		h *= reindexIdentityHashPrime
-	}
-	return h
-}
-
-func reindexHashUint64(h, v uint64) uint64 {
-	for i := 0; i < 8; i++ {
-		h ^= v & 0xff
-		h *= reindexIdentityHashPrime
-		v >>= 8
-	}
-	return h
 }
 
 // reindexEdgesSetChunkWithWindow applies one bounded transaction of a reindex
@@ -364,16 +311,6 @@ func (s *Store) applySQLiteReindexSetTx(ctx context.Context, tx *sql.Tx, mutatio
 		resolvedConversionFastPath = false
 		stats.receiptFallback = 1
 	}
-	// A chunk that is not one uniform conversion is split per mutation: rows
-	// that share no identity with any other row are written in place, the
-	// rest run through the simulator (reindex_rebind.go). A chunk with nothing
-	// to write in place, and a uniform reverse conversion held back for an
-	// active receipt, keep the whole-chunk simulator below.
-	if allowFastPath && !resolvedConversionFastPath && stats.receiptFallback == 0 {
-		if split, ok := planSQLiteReindexSplit(mutations, receipt != nil); ok {
-			return s.applySQLiteReindexSplitTx(tx, split, variableLimit, receipt)
-		}
-	}
 
 	var deletes []sqliteReindexKey
 	var inserts []sqliteReindexRow
@@ -481,7 +418,6 @@ func sqliteReindexMutations(batch []graph.EdgeReindex) ([]sqliteReindexMutation,
 			newRow: newRow,
 			resolvedConversion: !reindex.RefreshIdentity &&
 				graph.IsUnresolvedTarget(oldKey.toID) != graph.IsUnresolvedTarget(newRow.key.toID),
-			refreshIdentity: reindex.RefreshIdentity,
 		})
 	}
 	return mutations, nil
