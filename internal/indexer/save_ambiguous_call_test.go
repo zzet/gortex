@@ -15,6 +15,7 @@ import (
 
 	"github.com/zzet/gortex/internal/config"
 	"github.com/zzet/gortex/internal/graph"
+	"github.com/zzet/gortex/internal/parser/languages"
 	"github.com/zzet/gortex/internal/search"
 )
 
@@ -37,7 +38,9 @@ func ambiguousCallIndexer(t *testing.T, repos ...config.RepoEntry) (*MultiIndexe
 	manager, err := config.NewConfigManager(cfg.ConfigPath())
 	require.NoError(t, err)
 	_, store := newSQLiteIndexer(t)
-	mi := NewMultiIndexer(store, newTestRegistry(), search.NewNull(), manager, zap.NewNop())
+	reg := newTestRegistry()
+	reg.Register(languages.NewRazorExtractor())
+	mi := NewMultiIndexer(store, reg, search.NewNull(), manager, zap.NewNop())
 	t.Cleanup(func() { require.NoError(t, mi.Close(context.Background())) })
 	_, err = mi.IndexAll()
 	require.NoError(t, err)
@@ -143,6 +146,42 @@ func TestSaveKeepsCrossRepositoryCalls(t *testing.T) {
 	t.Run("save of the caller", func(t *testing.T) {
 		writeFile(t, appFile, appText+"\nfunc Added() {}\n")
 		_, err := mi.IncrementalReindexRepo("app", []string{appFile})
+		require.NoError(t, err)
+		check(t)
+	})
+}
+
+// A Razor component calls another one without an import, so the main resolver
+// can't confirm a call into another folder. It has its link after a start and
+// after a save if only one component declares the method.
+func TestSaveKeepsRazorCallsAcrossFolders(t *testing.T) {
+	root := t.TempDir()
+	page := filepath.Join(root, "ui", "Page.razor")
+	text := "@code {\n    private Grid grid;\n    private Chart chart;\n\n    private void Use()\n    {\n        grid.Refresh();\n        chart.Reset();\n    }\n}\n"
+	writeFileMk(t, page, text)
+	writeFileMk(t, filepath.Join(root, "parts", "Grid.razor"), "@code {\n    public void Refresh() {}\n\n    public void Reset() {}\n}\n")
+	writeFileMk(t, filepath.Join(root, "charts", "Chart.razor"), "@code {\n    public void Reset() {}\n}\n")
+	mi, store := ambiguousCallIndexer(t, config.RepoEntry{Name: "repo", Path: root})
+	check := func(t *testing.T) {
+		t.Helper()
+		got := make(map[int]string)
+		for _, e := range store.AllEdges() {
+			if e.Kind == graph.EdgeCalls && e.FilePath == "repo/ui/Page.razor" {
+				got[e.Line] = e.To
+			}
+		}
+		require.Contains(t, got, 7)
+		require.True(t, strings.HasPrefix(got[7], "repo/parts/Grid.razor"), "bound to %s", got[7])
+		require.Contains(t, got, 8)
+		require.True(t, graph.IsUnresolvedTarget(got[8]), "bound to %s", got[8])
+	}
+	t.Run("start", func(t *testing.T) {
+		require.NoError(t, mi.RunPreEnrichResolve(t.Context(), nil, nil))
+		check(t)
+	})
+	t.Run("save", func(t *testing.T) {
+		writeFile(t, page, text+"\n<p>More</p>\n")
+		_, err := mi.IncrementalReindexRepo("repo", []string{page})
 		require.NoError(t, err)
 		check(t)
 	})

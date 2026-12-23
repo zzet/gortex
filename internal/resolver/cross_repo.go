@@ -7,6 +7,7 @@ import (
 	"maps"
 	"os"
 	"runtime"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -2337,6 +2338,41 @@ func (cr *CrossRepoResolver) csharpVerdictCaller(e *graph.Edge) bool {
 	return strings.HasSuffix(e.FilePath, ".cs")
 }
 
+// onlyOwnDeclaration returns the ID of the one declaration of this name in the
+// caller's own repository, or "" if there are several or the main resolver has
+// decided about the call.
+//
+// The package guard takes back a link into a folder that the caller's file
+// imports nothing from. That is a decision where an import, the package or the
+// receiver's type names the declaration, and for member calls in the languages
+// of loneMemberLang, whose methods the guard itself keeps if they are declared
+// once. Elsewhere it says nothing about the call: Razor, Swift and Ruby need no
+// import, C imports a header, and all that a member call in Python has is its
+// name. There the guard's own rule holds here: a name that is declared once
+// keeps its link, and of several declarations none is taken.
+func (cr *CrossRepoResolver) onlyOwnDeclaration(e *graph.Edge, candidates []*graph.Node, memberCall bool, kinds ...graph.NodeKind) string {
+	caller := cr.cachedGetNode(e.From)
+	if caller == nil || !isCallLikeEdge(e.Kind) {
+		return ""
+	}
+	switch caller.Language {
+	case "go", "java", "rust", "typescript", "tsx":
+		return ""
+	}
+	return uniqueDefinition(candidates, func(c *graph.Node) bool {
+		if c.RepoPrefix != caller.RepoPrefix || !slices.Contains(kinds, c.Kind) {
+			return true
+		}
+		if c.Kind != graph.KindMethod {
+			return false
+		}
+		if memberCall {
+			return loneMemberLang(caller.Language)
+		}
+		return bareCallSkipsMethods(caller.Language)
+	})
+}
+
 func (cr *CrossRepoResolver) resolveFunctionCall(e *graph.Edge, funcName string, stats *CrossRepoStats) {
 	// Lexical shadows (parameters and non-require locals) have no cross-repo
 	// callee; local require() bindings resolve strictly against their own
@@ -2403,8 +2439,15 @@ func (cr *CrossRepoResolver) resolveFunctionCall(e *graph.Edge, funcName string,
 	packageReachable := cr.guardedGoPackageChecker(e)
 
 	// 1. A same-repo match ends it: the main resolver saw that candidate and
-	// left the call unresolved (see resolveMethodCall). Only a call the package
-	// guard took back is bound here, to a package its file imports or is in.
+	// left the call unresolved (see resolveMethodCall). Bound here are only the
+	// one declaration of the name, where the main resolver gave no verdict, and
+	// a Go call the package guard took back, to a package its file imports or
+	// is in.
+	if only := cr.onlyOwnDeclaration(e, candidates, false, graph.KindFunction, graph.KindMethod); only != "" {
+		e.To = only
+		stats.Resolved++
+		return
+	}
 	for _, c := range candidates {
 		if c.Kind != graph.KindFunction && c.Kind != graph.KindMethod || c.RepoPrefix != callerRepo {
 			continue
@@ -2737,7 +2780,9 @@ func (cr *CrossRepoResolver) resolveMethodCall(e *graph.Edge, methodName string,
 	// left this call unresolved as a verdict: several methods share the name,
 	// or the only one is out of the caller's reach. Binding one of them here
 	// would be a guess the main resolver refused, and going on to another
-	// repository would be a worse one.
+	// repository would be a worse one. Only where the main resolver has no
+	// verdict to give is the one declaration of a name bound here (see
+	// onlyOwnDeclaration).
 	//
 	// C# member calls never take it: the main resolver owns C# member
 	// semantics (instance-member precedence, receiver shape, using
@@ -2749,6 +2794,11 @@ func (cr *CrossRepoResolver) resolveMethodCall(e *graph.Edge, methodName string,
 	// available to C#.
 	if cr.csharpVerdictCaller(e) {
 		stats.Unresolved++
+		return
+	}
+	if only := cr.onlyOwnDeclaration(e, candidates, true, graph.KindMethod); only != "" {
+		e.To = only
+		stats.Resolved++
 		return
 	}
 	for _, c := range candidates {
@@ -2780,6 +2830,11 @@ func (cr *CrossRepoResolver) resolveMethodCall(e *graph.Edge, methodName string,
 	// (see pythonObjectReceiverCall); only a module-qualified call may.
 	if pythonObjectReceiverCall(e) {
 		stats.Unresolved++
+		return
+	}
+	if only := cr.onlyOwnDeclaration(e, candidates, true, graph.KindFunction); only != "" {
+		e.To = only
+		stats.Resolved++
 		return
 	}
 	for _, c := range candidates {

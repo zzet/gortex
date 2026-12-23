@@ -1,6 +1,7 @@
 package resolver
 
 import (
+	"fmt"
 	"iter"
 	"testing"
 
@@ -259,6 +260,78 @@ func TestCrossRepoResolveAll_SameRepoMethodNameStaysUnresolved(t *testing.T) {
 			assert.Equal(t, "unresolved::*.Start", edge.To)
 			assert.Empty(t, edge.Origin)
 		})
+	}
+}
+
+// A call by name into a folder the caller's file imports nothing from. The main
+// resolver leaves it open. Where an import, the package or the receiver's type
+// names the declaration, it stays open here too. In the other languages the
+// only declaration of the name gets the link, and of two neither does.
+func TestCrossRepoResolveAll_OnlyDeclarationGetsItsLink(t *testing.T) {
+	for _, tc := range []struct {
+		name, lang, ext, call string
+		kind                  graph.NodeKind
+		receiver              string
+		linked                bool
+	}{
+		{"razor member call", "razor", ".razor", "*.Refresh", graph.KindMethod, "", true},
+		{"razor inherited method", "razor", ".razor", "Refresh", graph.KindMethod, "", true},
+		{"swift member call", "swift", ".swift", "*.Refresh", graph.KindMethod, "", true},
+		{"c function", "c", ".c", "Refresh", graph.KindFunction, "", true},
+		{"python member call", "python", ".py", "*.Refresh", graph.KindMethod, "", true},
+		// Kotlin and PHP write a call without a receiver like a member call.
+		{"kotlin function", "kotlin", ".kt", "*.Refresh", graph.KindFunction, "", true},
+		{"php function", "php", ".php", "*.Refresh", graph.KindFunction, "", true},
+		{"kotlin member call on an outside type", "kotlin", ".kt", "*.Refresh", graph.KindMethod, "Logger", false},
+		{"python function named like a method", "python", ".py", "Refresh", graph.KindMethod, "", false},
+		{"typescript member call", "typescript", ".ts", "*.Refresh", graph.KindMethod, "", false},
+		{"go function", "go", ".go", "Refresh", graph.KindFunction, "", false},
+	} {
+		for _, folders := range [][]string{{"store"}, {"store", "more"}} {
+			t.Run(fmt.Sprintf("%s/%d", tc.name, len(folders)), func(t *testing.T) {
+				g := graph.New()
+				add := func(folder, name string, kind graph.NodeKind, meta map[string]any) string {
+					file := "repo/" + folder + "/" + folder + tc.ext
+					g.AddNode(&graph.Node{ID: file, Kind: graph.KindFile, Name: folder + tc.ext, FilePath: file, Language: tc.lang, RepoPrefix: "repo"})
+					id := file + "::" + name
+					g.AddNode(&graph.Node{ID: id, Kind: kind, Name: name, FilePath: file, Language: tc.lang, RepoPrefix: "repo", Meta: meta})
+					return id
+				}
+				caller := add("ui", "Use", graph.KindFunction, nil)
+				if tc.lang == "c" {
+					// Another name for the definition, not a second one.
+					add("include", "Refresh", tc.kind, map[string]any{"prototype": true})
+				}
+				for _, folder := range folders {
+					add(folder, "Refresh", tc.kind, nil)
+				}
+				open := "unresolved::" + tc.call
+				call := &graph.Edge{From: caller, To: open, Kind: graph.EdgeCalls, FilePath: "repo/ui/ui" + tc.ext, Line: 3}
+				if tc.receiver != "" {
+					call.Meta = map[string]any{"receiver_type": tc.receiver}
+				}
+				g.AddEdge(call)
+				target := func() string {
+					var targets []string
+					for _, e := range g.GetOutEdges(caller) {
+						if e.Kind == graph.EdgeCalls {
+							targets = append(targets, e.To)
+						}
+					}
+					require.Len(t, targets, 1)
+					return targets[0]
+				}
+
+				New(g).ResolveAll()
+				require.Equal(t, open, target(), "the main resolver leaves the call open")
+				NewCrossRepo(g).ResolveAll()
+				want := open
+				if tc.linked && len(folders) == 1 {
+					want = "repo/store/store" + tc.ext + "::Refresh"
+				}
+				assert.Equal(t, want, target())
+			})
+		}
 	}
 }
 
