@@ -243,6 +243,16 @@ func (f *receiptUpgradeFixture) inputs() *graphview.SelectedContractInputs {
 	return inputs
 }
 
+// waitsForRebuild reports whether the analysis of the current inputs waits for
+// a rebuild.
+func (f *receiptUpgradeFixture) waitsForRebuild() bool {
+	key := contractInputsKey(f.inputs())
+	f.c.mu.Lock()
+	defer f.c.mu.Unlock()
+	a := f.c.actors[NewContractActor("", f.repos)]
+	return a != nil && a.want.key == key && a.state == contractActorDeferred && a.deferred == contractDeferredBaseline
+}
+
 // An upgrade in place can leave files whose receipts the new release does not
 // read. The first capture that meets them has each of their repositories
 // rebuilt, once, and then completes. A store without such files asks for
@@ -467,7 +477,12 @@ func TestContractBaselinePausesAfterAJobThatFailedForNoFile(t *testing.T) {
 			route := f.save("repo-a")
 			f.complete()
 			f.upgrade("repo-a", "helper.go")
-			f.duringRebuilds(func() error { return errors.New("no space left on device") })
+			f.duringRebuilds(func() error {
+				// This request waits for the rebuild that is about to fail.
+				f.request()
+				time.Sleep(20 * time.Millisecond)
+				return errors.New("no space left on device")
+			})
 			if tc.pending {
 				state := f.inputs().Witnesses[0].State
 				next := state
@@ -514,4 +529,28 @@ func TestContractBaselinePauseHoldsForAWaitingRequest(t *testing.T) {
 	f.options.BaselineJobs.Wait()
 	f.options.BaselineAdmissionMu.Unlock()
 	require.False(t, <-second)
+}
+
+// A save moves the inputs under a rebuild, which then fails. The capture of the
+// saved inputs has met the earlier receipts too and waits for that same
+// rebuild. Its end moves nothing any more, and still leads to the next one.
+func TestContractBaselineOvertakenByASaveIsFollowedByAnother(t *testing.T) {
+	f := newReceiptUpgradeFixture(t, "repo-a")
+	f.complete()
+	f.upgrade("repo-a", "helper.go")
+	var route string
+	var once sync.Once
+	f.duringRebuilds(func() error {
+		once.Do(func() {
+			route = f.save("repo-a")
+			for end := time.Now().Add(10 * time.Second); !f.waitsForRebuild() && time.Now().Before(end); {
+				time.Sleep(time.Millisecond)
+			}
+		})
+		return nil
+	})
+	f.save("repo-a")
+	contracts := f.complete()
+	require.Contains(t, contracts, route)
+	f.requireRebuilds(2, "the overtaken one and the next")
 }
