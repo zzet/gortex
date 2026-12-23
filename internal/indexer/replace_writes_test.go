@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"testing"
@@ -191,6 +192,69 @@ func TestReplaceFileRowsMatchesWholeIndex(t *testing.T) {
 			whole[edit.file] = text
 			require.Equal(t, indexReplaceFixture(t, whole).rows(t), f.rows(t))
 			f.edit(t, edit.file, hub)
+		})
+	}
+}
+
+// The argument of `add(One())` is recorded in the caller's file but leaves the
+// hub's function. While it names a local value it stays unresolved, and saving
+// the hub must not resolve the caller again for it. References the save does
+// take the target from follow it. Rows under no node, which the hub's own
+// nested library call leaves, change neither.
+func TestSaveResolvesOnlyFilesWithNewReferences(t *testing.T) {
+	const caller = "fixture/lib/caller.go"
+	for name, hub := range map[string]string{
+		"plain hub":              "package lib\n\nfunc One() int { return 1 }\n",
+		"hub with a nested call": "package lib\n\nimport \"strings\"\n\nfunc One() int { return 1 }\n\nfunc Up() string { return keep(strings.ToUpper(\"a\")) }\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			sources := map[string]string{
+				"go.mod":        "module example.com/fixture\n\ngo 1.22\n",
+				"lib/hub.go":    hub,
+				"lib/other.go":  "package lib\n\nfunc take(n int) int { return n }\n\nfunc keep(s string) string { return s }\n",
+				"lib/caller.go": "package lib\n\nfunc Local() int {\n\tadd := func(n int) {}\n\tadd(One())\n\treturn take(One())\n}\n",
+			}
+			links := func(f *pointEditWriteFixture) (out []string) {
+				for _, e := range f.store.AllEdges() {
+					if e.FilePath == caller && (e.Kind == graph.EdgeArgOf || e.Kind == graph.EdgeCalls) {
+						out = append(out, fmt.Sprintf("%s %s %s@%d", e.From, e.Kind, e.To, e.Line))
+					}
+				}
+				sort.Strings(out)
+				return out
+			}
+			f := indexReplaceFixture(t, sources)
+			f.mi.ResetBatch()
+			require.True(t, slices.ContainsFunc(f.store.GetOutEdges("fixture/lib/hub.go::One"), func(e *graph.Edge) bool {
+				return e.FilePath == caller && graph.IsUnresolvedTarget(e.To)
+			}), "the caller records an unresolved argument that leaves the hub: %v", links(f))
+			underNoNode := false
+			for _, e := range f.store.AllEdges() {
+				underNoNode = underNoNode || e.FilePath == "fixture/lib/hub.go" && graph.IsStub(e.From) && strings.HasPrefix(e.To, "fixture/lib/other.go")
+			}
+			require.Equal(t, name != "plain hub", underNoNode, "the hub's row that touches no node of its own")
+			var resolved []string
+			f.mi.GetIndexer("fixture").incrementalCatchupHook = func(kind string, files []string) {
+				if kind == "resolve" {
+					resolved = append(resolved, files...)
+				}
+			}
+			const one = "func One() int { return 1 }\n"
+			f.edit(t, "lib/hub.go", hub+"\nfunc Added() int { return 1 }\n")
+			require.Equal(t, []string{"fixture/lib/hub.go"}, resolved)
+
+			for _, step := range []struct{ name, hub, other string }{
+				{"renamed", strings.Replace(hub, "One", "Uno", 1), sources["lib/other.go"]},
+				{"renamed back", hub, sources["lib/other.go"]},
+				{"removed", strings.Replace(hub, one, "", 1), sources["lib/other.go"]},
+				{"restored", hub, sources["lib/other.go"]},
+				{"moved to another file", strings.Replace(hub, one, "", 1), sources["lib/other.go"] + "\n" + one},
+			} {
+				f.edit(t, "lib/other.go", step.other)
+				f.edit(t, "lib/hub.go", step.hub)
+				whole := map[string]string{"go.mod": sources["go.mod"], "lib/hub.go": step.hub, "lib/other.go": step.other, "lib/caller.go": sources["lib/caller.go"]}
+				require.Equal(t, links(indexReplaceFixture(t, whole)), links(f), step.name)
+			}
 		})
 	}
 }

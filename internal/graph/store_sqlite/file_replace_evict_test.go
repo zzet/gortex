@@ -155,7 +155,10 @@ func TestReplaceFilesEqualsRewrite(t *testing.T) {
 			require.Equal(t, wantNodes, nodes)
 			require.Equal(t, wantEdges, edges)
 			require.Equal(t, wantOrder, order, "readers that take rows in id order see the source's order")
-			wantReceipt.IncompleteReason, receipt.IncompleteReason = "", "" // names the source line
+			// RemoveEdgesExact fails a receipt closed; the replacement
+			// describes the same removal.
+			require.True(t, receipt.Complete, receipt.IncompleteReason)
+			wantReceipt.Complete, wantReceipt.IncompleteReason = true, ""
 			require.Equal(t, wantReceipt, receipt)
 			kept := 0
 			for id := range ids {
@@ -167,6 +170,42 @@ func TestReplaceFilesEqualsRewrite(t *testing.T) {
 			if tc.maxWrite > 0 {
 				require.LessOrEqual(t, writes, tc.maxWrite)
 			}
+		})
+	}
+}
+
+// An edge leaving a replaced file's function can be recorded in another file
+// (the argument of `gone(B())`). Restated as it was, it is no new unresolved
+// reference of that file; once the save takes its target away, it is.
+func TestReplaceFilesReceiptOfAnotherFilesEdge(t *testing.T) {
+	arg := func(to string) *graph.Edge {
+		return &graph.Edge{From: "b.go::B", To: to, Kind: graph.EdgeArgOf, FilePath: "a.go", Line: 3}
+	}
+	own := &graph.Edge{From: "b.go::B", To: "unresolved::X", Kind: graph.EdgeCalls, FilePath: "b.go", Line: 2}
+	nodes := []*graph.Node{
+		{ID: "b.go", Kind: graph.KindFile, Name: "b.go", FilePath: "b.go", Language: "go"},
+		{ID: "b.go::B", Kind: graph.KindFunction, Name: "B", FilePath: "b.go", Language: "go"},
+	}
+	for name, tc := range map[string]struct {
+		stored, stated string
+		want           []string
+	}{
+		"unchanged":         {"unresolved::gone", "unresolved::gone", []string{"b.go"}},
+		"loses its target":  {"b.go::B", "unresolved::B", []string{"a.go", "b.go"}},
+		"names another one": {"unresolved::gone", "unresolved::other", []string{"a.go", "b.go"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			s, err := Open(filepath.Join(t.TempDir(), "g.sqlite"))
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = s.Close() })
+			s.AddBatch(nodes, []*graph.Edge{own, arg(tc.stored)})
+			token := s.BeginMutationReceipt()
+			_, err = s.ReplaceFiles(FileReplacement{Paths: []string{"b.go"}, Nodes: nodes, Edges: []*graph.Edge{own, arg(tc.stated)}})
+			require.NoError(t, err)
+			receipt := s.EndMutationReceipt(token)
+			require.True(t, receipt.Complete, receipt.IncompleteReason)
+			require.Equal(t, tc.want, receipt.UnresolvedFiles)
+			require.Equal(t, []string{"a.go", "b.go"}, receipt.ChangedFiles)
 		})
 	}
 }

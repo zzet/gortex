@@ -176,7 +176,7 @@ type eviction struct {
 	bindingsChanged            bool
 	invalidatedAnalysis        bool
 	// detached says edges recorded in a replaced file under no node of its
-	// were rewritten. That has always failed active receipts closed.
+	// were rewritten.
 	detached bool
 	// receipt describes the change; nil fails active receipts closed.
 	receipt *sqliteMutationReceiptAccumulator
@@ -274,9 +274,10 @@ WHERE file_path IN (SELECT file_path FROM nodes WHERE id IN
 		return done, err
 	}
 	keep := next.Keep
+	files := append(slices.Clone(next.Paths), next.LegacyPaths...)
 	if replacing {
 		var kept replacedRows
-		if err := s.replaceDetachedEdgesTx(ctx, tx, append(slices.Clone(next.Paths), next.LegacyPaths...), next.Edges, &kept); err != nil {
+		if err := s.replaceDetachedEdgesTx(ctx, tx, files, next.Edges, &kept); err != nil {
 			return done, err
 		}
 		done.detached = kept.edgesRemoved > 0 || len(kept.edges) > 0
@@ -363,6 +364,13 @@ WHERE file_path IN (SELECT file_path FROM nodes WHERE id IN
 					recordSQLiteAddedEdge(delta, e, e.FilePath)
 				}
 			}
+			// Resolution binds nothing to or through a row under no node, so the
+			// files that record such rows describe their removal in full.
+			if done.detached {
+				for _, path := range files {
+					delta.changedFiles[path] = struct{}{}
+				}
+			}
 			receiptDelta = delta
 		}
 	}
@@ -375,7 +383,7 @@ WHERE file_path IN (SELECT file_path FROM nodes WHERE id IN
 	scopedNodes := `SELECT id FROM nodes WHERE ` + nodeScoped
 	var kept replacedRows
 	if replacing {
-		if err := s.replaceOutgoingEdgesTx(ctx, tx, scopedNodes, edgeArgs, next.Edges, &kept); err != nil {
+		if err := s.replaceOutgoingEdgesTx(ctx, tx, files, scopedNodes, edgeArgs, next.Edges, &kept); err != nil {
 			return done, err
 		}
 		done.edgesRemoved += kept.edgesRemoved
@@ -460,8 +468,7 @@ func (s *Store) finishEvictionLocked(done eviction) {
 	if done.changed {
 		if done.receipt != nil {
 			s.mergeMutationReceiptLocked(done.receipt)
-		}
-		if done.receipt == nil || done.detached {
+		} else {
 			s.markMutationReceiptsIncompleteLocked()
 		}
 	}
