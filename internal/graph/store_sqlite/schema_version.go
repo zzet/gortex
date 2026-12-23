@@ -36,7 +36,13 @@ import (
 // index changes in a way an old on-disk DB would not already have, and append a
 // matching schemaMigrations entry describing how to bring an older store
 // forward (in place, or by rebuild).
-const currentSchemaVersion = 50
+const currentSchemaVersion = contractBoundaryUnacceptedIndexSchemaVersion
+
+// contractBoundaryUnacceptedIndexSchemaVersion is the step that adds
+// contract_boundary_receipt_unaccepted. The step and currentSchemaVersion both
+// name it, so placing the step after a migration that lands first is a change
+// to this one line.
+const contractBoundaryUnacceptedIndexSchemaVersion = 51
 
 // repoWorkOutstandingSchemaVersion is the step that adds repo_work_outstanding.
 // The step and currentSchemaVersion both name it, so placing the step after a
@@ -166,6 +172,7 @@ var schemaMigrations = []schemaMigration{
 	{version: 48, name: "cover exact repository node histograms", inPlace: widenStatsHistogramIndex, preserveAnalysis: true},
 	{version: repoWorkOutstandingSchemaVersion, name: "record outstanding repository work", inPlace: createRepoWorkOutstanding, preserveAnalysis: true},
 	{version: 50, name: "persist checkout last use", inPlace: createCheckoutUse, preserveAnalysis: true},
+	{version: contractBoundaryUnacceptedIndexSchemaVersion, name: "index unaccepted contract boundary receipts", inPlace: createContractBoundaryUnacceptedIndex, preserveAnalysis: true},
 }
 
 // renameBuiltinStubLanguages gives stored builtin stubs the language names
@@ -1484,6 +1491,17 @@ func applyInPlaceMigrations(db *sql.DB, steps []schemaMigration, observers ...Mi
 		observe = observers[0]
 	}
 	return applyInPlaceMigrationsWith(db, steps, observe, nil)
+}
+
+// planHasInPlaceVersion reports whether the in-place steps include the step
+// for version.
+func planHasInPlaceVersion(steps []schemaMigration, version int) bool {
+	for _, step := range steps {
+		if step.version == version {
+			return true
+		}
+	}
+	return false
 }
 
 // applyInPlaceMigrationsWith is applyInPlaceMigrations with the crash-test
