@@ -147,3 +147,112 @@ int dispatch(struct Ops *o) { return o->run(1); }
 		t.Errorf("C++ dispatch o->run() not stamped")
 	}
 }
+
+// A member call through a struct declared in a header has no struct body in
+// the caller's file; the receiver's type and the member name are the slot.
+func TestCFnPtr_StructDeclaredInHeader(t *testing.T) {
+	src := `#include "ops.h"
+struct ops table[2];
+int by_pointer(struct ops *p) { return p->open(1); }
+int by_value(void) { struct ops o; return o.close(1); }
+int by_index(int i) { return table[i].read(1); }
+int by_typedef(ops_t *p) { return p->write(1); }
+`
+	res, err := NewCExtractor().Extract("use.c", []byte(src))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []struct{ st, field, from string }{
+		{"ops", "open", "use.c::by_pointer"},
+		{"ops", "close", "use.c::by_value"},
+		{"ops", "read", "use.c::by_index"},
+		{"ops_t", "write", "use.c::by_typedef"},
+	} {
+		d := fnPtrDisp(res.Edges, want.st, want.field)
+		if d == nil {
+			t.Errorf("no dispatch for %s.%s", want.st, want.field)
+			continue
+		}
+		if d.From != want.from {
+			t.Errorf("%s.%s dispatched from %q, want %q", want.st, want.field, d.From, want.from)
+		}
+	}
+}
+
+func TestCFnPtr_TypedefStructReceiver(t *testing.T) {
+	src := `typedef struct { int (*run)(int); int count; } plain_t;
+typedef struct tagged { int (*go)(int); } tagged_t;
+int impl(int x) { return x; }
+static plain_t plain = { impl };
+static struct tagged first = { .go = impl };
+int call_plain(plain_t *p) { return p->run(1); }
+int call_tagged(tagged_t *p) { return p->go(1); }
+`
+	res, err := NewCExtractor().Extract("t.c", []byte(src))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A typedef name and the tag it stands for share one slot.
+	for _, slot := range [][2]string{{"plain_t", "run"}, {"tagged", "go"}} {
+		if fnPtrReg(res.Edges, slot[0], slot[1]) == nil {
+			t.Errorf("no registration for %s.%s", slot[0], slot[1])
+		}
+		if fnPtrDisp(res.Edges, slot[0], slot[1]) == nil {
+			t.Errorf("no dispatch for %s.%s", slot[0], slot[1])
+		}
+	}
+}
+
+// Without the struct's body only a function of this file proves that a field
+// holds a function pointer, and only a plain variable has a known type.
+func TestCFnPtr_HeaderStructGuesses(t *testing.T) {
+	src := `#include "ops.h"
+int impl(int x) { return x; }
+void set(struct ops *p, int limit) { p->size = limit; p->run = impl; }
+int nested(struct ops *p) { return p->inner->go(1); }
+`
+	res, err := NewCExtractor().Extract("g.c", []byte(src))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fnPtrReg(res.Edges, "ops", "run") == nil {
+		t.Error("p->run = impl not registered")
+	}
+	if fnPtrReg(res.Edges, "ops", "size") != nil {
+		t.Error("p->size = limit registered as a function")
+	}
+	if fnPtrDisp(res.Edges, "ops", "go") != nil {
+		t.Error("p->inner->go() attributed to the type of p")
+	}
+}
+
+// Two functions often use one parameter name for different struct types.
+func TestCFnPtr_ReceiverTypeIsPerFunction(t *testing.T) {
+	src := `#include "ops.h"
+int one(struct a *p) { return p->run(1); }
+int two(struct b *p) { return p->run(1); }
+`
+	res, err := NewCExtractor().Extract("s.c", []byte(src))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for st, from := range map[string]string{"a": "s.c::one", "b": "s.c::two"} {
+		if d := fnPtrDisp(res.Edges, st, "run"); d == nil || d.From != from {
+			t.Errorf("%s.run dispatch = %v, want one from %s", st, d, from)
+		}
+	}
+}
+
+// A C++ member call may be a method call, so it needs the struct's body.
+func TestCppFnPtr_HeaderStructIsNotADispatch(t *testing.T) {
+	src := `#include "ops.h"
+int use(struct Ops *o) { return o->run(1); }
+`
+	res, err := NewCppExtractor().Extract("use.cpp", []byte(src))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fnPtrDisp(res.Edges, "Ops", "run") != nil {
+		t.Error("o->run() stamped as a function-pointer dispatch")
+	}
+}
