@@ -1680,6 +1680,8 @@ func (s *Server) refreshBatchGraph(ctx context.Context, state *batchTransactionS
 }
 
 // The committed frontier stays locked until the publication owner admits it.
+// Files of a linked worktree are released before that: their owner can first
+// have to start the worktree, which takes longer than an edit may wait.
 // The owner, not the ACK, settles the journal even if admission is slow.
 func (s *Server) refreshBatchGraphReleasing(ctx context.Context, state *batchTransactionState, releasePaths func()) {
 	initial := state.snapshot()
