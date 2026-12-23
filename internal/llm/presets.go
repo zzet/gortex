@@ -181,8 +181,7 @@ var gatewayPresets = map[string]CustomProvider{
 	},
 	// MartLLM (https://martllm.com/docs/quickstart) is an OpenAI-compatible
 	// gateway; model ids carry a vendor prefix (list: GET /v1/models, no key
-	// needed). It is the new name of UberLLM: the same account and keys
-	// (the removed "uberllm" preset: see RetiredPresetHint).
+	// needed). Existing UberLLM accounts and keys keep working.
 	"martllm": {
 		BaseURL:       "https://api.martllm.com/v1",
 		Model:         "deepseek/deepseek-v4-flash",
