@@ -419,6 +419,23 @@ func (s *Store) ContractReceiptWriteStates(repo, checkout string, paths []string
 	return out
 }
 
+// SettledContractReceiptPaths returns the paths of one repository and actor
+// whose last receipt write was settled and has no open core-write window: their
+// core rows are complete, and nothing accepted the receipt since.
+func (s *Store) SettledContractReceiptPaths(repo, checkout string) []string {
+	w := &s.contractReceiptWrites
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	var out []string
+	for key, seq := range w.settled {
+		if _, writing := w.writing[key]; key.repo == repo && key.checkout == checkout && w.seq[key] == seq && !writing {
+			out = append(out, key.path)
+		}
+	}
+	slices.Sort(out)
+	return out
+}
+
 // ContractReceiptEvents returns the count of ended receipt writes and settles
 // in this process, and a channel closed by the next one.
 func (s *Store) ContractReceiptEvents() (uint64, <-chan struct{}) {
@@ -574,6 +591,43 @@ func (s *Store) ContractCoreWindowGaps(repo string, paths []string, since time.T
 type ContractBoundaryReceiptStamp struct {
 	FilePath, Fingerprint, SourceFingerprint string
 	Accepted                                 bool
+}
+
+// UnacceptedContractBoundaryReceiptPathsContext returns up to 64 unaccepted
+// receipt file paths for one repository and actor in this generation, or
+// ErrContractBoundaryReceiptLimit when more than 64 unaccepted rows exist.
+// The partial index on accepted=0 keeps the query independent of total
+// repository size.
+func (s *Store) UnacceptedContractBoundaryReceiptPathsContext(ctx context.Context, repo, actor string) ([]string, error) {
+	if err := s.requireContractBoundaryContext(ctx); err != nil {
+		return nil, err
+	}
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT file_path FROM generation_contract_boundary_receipt INDEXED BY contract_boundary_receipt_unaccepted WHERE view_gen=? AND repo_prefix=? AND checkout_id=? AND accepted=0 ORDER BY file_path LIMIT 65`,
+		s.viewGen, repo, actor,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var paths []string
+	for rows.Next() {
+		var filePath string
+		if err := rows.Scan(&filePath); err != nil {
+			return nil, err
+		}
+		paths = append(paths, filePath)
+		if len(paths) > 64 {
+			return nil, ErrContractBoundaryReceiptLimit
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return paths, nil
 }
 
 // ContractBoundaryReceiptStampsContext reads the non-payload columns of this

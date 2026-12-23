@@ -2,6 +2,7 @@ package store_sqlite_test
 
 import (
 	"path/filepath"
+	"slices"
 	"testing"
 
 	"github.com/zzet/gortex/internal/graph"
@@ -38,5 +39,42 @@ func TestRemoveEdgesExactPreservesSameEndpointSibling(t *testing.T) {
 	remaining := store.GetOutEdges("caller")
 	if len(remaining) != 1 || remaining[0].Line != 20 {
 		t.Fatalf("remaining edges = %#v, want only line 20 sibling", remaining)
+	}
+}
+
+// Resolution never binds to or through an edge whose source is no node, so
+// removing one is fully described by the file that recorded it.
+func TestRemoveEdgesExactReceipt(t *testing.T) {
+	const file = "repo/a.go"
+	detached := &graph.Edge{From: "unresolved::X", To: "repo/a.go::A", Kind: graph.EdgeValueFlow, FilePath: file, Line: 3}
+	stub := &graph.Edge{From: "stdlib::os::Getenv", To: "repo/a.go::A", Kind: graph.EdgeArgOf, FilePath: file, Line: 4}
+	owned := &graph.Edge{From: "repo/a.go::A", To: "repo/b.go::B", Kind: graph.EdgeCalls, FilePath: file, Line: 5}
+	for name, tc := range map[string]struct {
+		remove   []*graph.Edge
+		complete bool
+	}{
+		"detached": {[]*graph.Edge{detached, stub}, true},
+		"owned":    {[]*graph.Edge{owned}, false},
+		"mixed":    {[]*graph.Edge{detached, owned}, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			store, err := store_sqlite.Open(filepath.Join(t.TempDir(), "store.sqlite"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = store.Close() })
+			store.AddBatch(nil, []*graph.Edge{detached, stub, owned})
+			token := store.BeginMutationReceipt()
+			if removed := store.RemoveEdgesExact(tc.remove); removed != len(tc.remove) {
+				t.Fatalf("removed %d, want %d", removed, len(tc.remove))
+			}
+			receipt := store.EndMutationReceipt(token)
+			if receipt.Complete != tc.complete {
+				t.Fatalf("complete = %v (%s), want %v", receipt.Complete, receipt.IncompleteReason, tc.complete)
+			}
+			if tc.complete && (receipt.ResolutionRelevant || !slices.Contains(receipt.ChangedFiles, file)) {
+				t.Fatalf("receipt = %+v, want only %s changed", receipt, file)
+			}
+		})
 	}
 }

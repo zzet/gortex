@@ -54,6 +54,10 @@ gortex daemon start --detach --http-addr 127.0.0.1:7411 --log-level debug
 gortex daemon status                # PID, uptime, memory, tracked repos, sessions, server roster, search backend, warmup + enrichment progress
                                     # Answers while a track / reload / enrichment holds the daemon, with live
                                     # per-repo counts: the repo table is built without the controller lock.
+                                    # The storage section lists, per repository, every full copy the store
+                                    # holds and why: active, retention window, held by a named worktree or
+                                    # ref view, or retired and waiting for cleanup (storage.stored_copies in
+                                    # JSON). Sizes are estimated from maintained row counts, not measured.
 gortex daemon status --exact        # recount nodes/edges from the store instead of reading the counters the
                                     # indexer maintains, and repair any that have drifted. Proportional to the
                                     # whole corpus — tens of seconds on a large store — so it waits without a

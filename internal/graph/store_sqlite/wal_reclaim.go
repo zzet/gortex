@@ -365,8 +365,10 @@ type walReclaimState struct {
 	pauseTruncate durationHistogram
 	observedPeak  atomic.Int64
 	peakObserved  atomic.Bool
-	mu            sync.Mutex
-	stats         WALReclaimStats
+	// starvation is when edits last kept pressure attempts from a reset.
+	starvation walReclaimStarvation
+	mu         sync.Mutex
+	stats      WALReclaimStats
 	// cycle is the build-lane yield shared by the reclaim and the PASSIVE
 	// loop (checkpoint_cycle_yield.go).
 	cycle checkpointCycleYield
@@ -558,6 +560,12 @@ type walReclaimResult struct {
 	// bulk connection; boundParked is how many waited when it ended.
 	bound       bool
 	boundParked int
+	// pressureShortHold: a pressure attempt is in its short open-gate hold,
+	// which yields to a parked writer but not to an announced one.
+	pressureShortHold bool
+	// writerTurn: the attempt is in its writer turn (reclaimWALWriterTurn),
+	// which yields to interactive reads but not to writers.
+	writerTurn bool
 	// producerWaiting: a bulk or warmup drain is between chunks and will
 	// not write again until reclaim restores logical and physical headroom.
 	producerWaiting bool
@@ -635,6 +643,7 @@ func (s *Store) reclaimWALOnce(cfg walReclaimConfig, ckptDB *sql.DB, walPath str
 	if res.outcome == walReclaimReset {
 		res.progressed = true
 	}
+	s.walReclaim.starvation.note(&res, time.Now())
 	res.aboveThreshold = cfg.thresholdBytes > 0 && max(res.bytesBefore, res.bytesAfter) >= cfg.thresholdBytes
 	s.walReclaim.update(func(st *WALReclaimStats) {
 		st.ThresholdBytes = cfg.thresholdBytes
@@ -1049,7 +1058,9 @@ func (s *Store) reclaimWALAttempt(cfg walReclaimConfig, ckptDB *sql.DB, walPath 
 		res.hardCap = true
 		attempt.copy.pausable.Store(false)
 		s.noteWALHardCapRun(size, lastResortMark)
-	} else if laneBusy {
+	} else if laneBusy || (pressure && !leaseOverride && !res.lastResort && s.writeDemandCause() != nil) {
+		// Announcements that overlapped past editIntentStandDownMax no longer
+		// count as a busy lane, yet the in-lane reset below still refuses them.
 		// A short pressure reset during spacing is not an admitted last
 		// resort: do not spend or accrue its interactive-read override.
 		res.lastResort = false
@@ -1676,7 +1687,7 @@ func (s *Store) yieldToWriters(parent context.Context) (context.Context, func())
 func (s *Store) yieldWALReclaim(parent context.Context, res *walReclaimResult) (context.Context, func()) {
 	exception := res != nil && res.burstException()
 	seed := res != nil && res.closedGateSeed
-	lastResort := res != nil && res.lastResort
+	lastResort := res != nil && (res.lastResort || res.writerTurn)
 	interactiveOverride := res != nil && res.interactiveOverride
 	watchReaders := res != nil && !seed
 	limit, bounded := parent.Deadline()
@@ -1692,7 +1703,7 @@ func (s *Store) yieldWALReclaim(parent context.Context, res *walReclaimResult) (
 			case <-ctx.Done():
 				return
 			case <-ticker.C:
-				if demand := s.writeDemandCause(); !seed && !exception && demand != nil {
+				if demand := s.reclaimDemandCause(res); !seed && !exception && demand != nil {
 					cancel(demand)
 					return
 				}
@@ -1701,7 +1712,7 @@ func (s *Store) yieldWALReclaim(parent context.Context, res *walReclaimResult) (
 						cancel(errWALReclaimInteractiveRead)
 						return
 					}
-					if !exception && longHold && s.editBurstActive() {
+					if !exception && longHold && !res.writerTurn && s.editBurstActive() {
 						cancel(errWALReclaimEditBurst)
 						return
 					}

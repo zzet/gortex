@@ -3,6 +3,7 @@ package store_sqlite
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"math"
 	"slices"
@@ -293,4 +294,59 @@ func generationPayloadCost(id int64, state ViewGenerationState, sourceBytes int6
 		cost.IndexedBytesEstimate = EstimateIndexedPayloadBytes(nodes.Int64, edges.Int64)
 	}
 	return cost
+}
+
+// BaseCorpusCost is what generation zero holds for one repository, by the
+// counts the indexer recorded when it last indexed it. Rows other passes add
+// later (resolution, enrichment) are missing from them.
+type BaseCorpusCost struct {
+	Nodes, Edges         int64
+	IndexedBytesEstimate int64
+}
+
+// BaseCorpusCosts reads generation zero's per-repository counters: one row per
+// indexed repository, never the corpus.
+func (c *Catalog) BaseCorpusCosts(ctx context.Context) (map[string]BaseCorpusCost, error) {
+	if c == nil || c.store.coreless() {
+		return nil, errMaintenanceNoCore
+	}
+	rows, err := c.store.readPool().QueryContext(ctx,
+		`SELECT repo_prefix, node_count, edge_count FROM repo_index_state WHERE view_gen = ?`, baseViewGeneration)
+	if err != nil {
+		return nil, fmt.Errorf("base corpus costs: %w", err)
+	}
+	defer rows.Close()
+	out := map[string]BaseCorpusCost{}
+	for rows.Next() {
+		var prefix string
+		var cost BaseCorpusCost
+		if err := rows.Scan(&prefix, &cost.Nodes, &cost.Edges); err != nil {
+			return nil, fmt.Errorf("base corpus costs: %w", err)
+		}
+		cost.IndexedBytesEstimate = EstimateIndexedPayloadBytes(cost.Nodes, cost.Edges)
+		out[prefix] = cost
+	}
+	return out, rows.Err()
+}
+
+// BaseCorpusTotal reads the maintained count of everything in generation zero,
+// which has no per-repository split. False means the counters are not seeded.
+func (c *Catalog) BaseCorpusTotal(ctx context.Context) (BaseCorpusCost, bool, error) {
+	if c == nil || c.store.coreless() {
+		return BaseCorpusCost{}, false, errMaintenanceNoCore
+	}
+	if !c.store.RowCountersReady() {
+		return BaseCorpusCost{}, false, nil
+	}
+	var cost BaseCorpusCost
+	err := c.store.readPool().QueryRowContext(ctx,
+		`SELECT nodes, edges FROM `+rowCountsTable+` WHERE view_gen = ?`, baseViewGeneration).Scan(&cost.Nodes, &cost.Edges)
+	if errors.Is(err, sql.ErrNoRows) {
+		return BaseCorpusCost{}, true, nil
+	}
+	if err != nil {
+		return BaseCorpusCost{}, false, fmt.Errorf("base corpus total: %w", err)
+	}
+	cost.IndexedBytesEstimate = EstimateIndexedPayloadBytes(cost.Nodes, cost.Edges)
+	return cost, true, nil
 }

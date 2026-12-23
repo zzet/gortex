@@ -627,7 +627,7 @@ func NewSharedServer(cfg SharedServerConfig) (*SharedServer, error) {
 	if unknown := config.UnknownGlobalKeys(globalPath); len(unknown) > 0 {
 		logger.Warn("serverstack: ~/.gortex/config.yaml contains keys gortex does not recognize",
 			zap.Strings("keys", unknown),
-			zap.String("hint", "see docs/semantic-search.md for embedding config placement"))
+			zap.String("hint", "these keys are ignored; daemon settings such as views belong in .gortex.yaml in the same folder, see docs/configuration.md"))
 	}
 
 	// Embeddings: explicit flag/env > `embedding:` config > default (off

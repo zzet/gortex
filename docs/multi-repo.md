@@ -259,7 +259,7 @@ New launchers and new Windows logon tasks capture both JSON and raw output in
 The daemon's defaults handle typical workflows without configuration. These knobs exist for monorepos, branch-heavy workflows, or filesystems without fsnotify support.
 
 ```yaml
-# ~/.gortex/config.yaml (or per-repo .gortex.yaml)
+# .gortex.yaml at the root of the tracked repository
 watch:
   debounce_ms: 150            # per-file patch debounce (default 150)
 
@@ -280,7 +280,7 @@ generation build also reads files whose declarations the change relies on.
 The two sets are capped separately:
 
 ```yaml
-# ~/.gortex/config.yaml (or per-repo .gortex.yaml)
+# .gortex.yaml at the root of the tracked repository
 index:
   affected_by_reresolve_max: 0   # cap on dependent files re-resolved per change
                                  # (0 = built-in default, 200)
@@ -434,7 +434,8 @@ about 58 times the source size in one sample. When row counts are unavailable
 count and age limits apply. There is no source-size fallback.
 
 ```yaml
-# ~/.gortex/config.yaml (or per-repo .gortex.yaml)
+# the daemon's own config: ~/.gortex/.gortex.yaml, or the file passed with --config
+# (ignored in ~/.gortex/config.yaml and in a tracked repository's .gortex.yaml)
 views:
   retain_inactive: 168h          # keep a generation this long after the last
                                  # selection of the view serving it (default 7 days)
@@ -460,7 +461,10 @@ that no session has used and no edit has touched for `idle_coordinator_minutes`
 is *parked*: its build loop and file watcher stop, while its route, its reuse
 caches and its language servers stay, so the next use resumes it without a
 rebuild. One idle for `idle_checkout_days` is *released*: its layers go back to
-the retirement sweep and its next use rebuilds them. The primary checkout, a
+the retirement sweep and its next use rebuilds them. A quiet worktree whose
+layers stand on a replaced copy of the repository, one the retention window no
+longer keeps, is released after 15 minutes instead, because it is all that keeps
+that copy on disk. The primary checkout, a
 dedicated checkout, a worktree that is activating or converging, and one with an
 uncommitted file modified within the interval are never parked or released.
 Last use is persisted (at most one write per worktree per minute), so a restart
@@ -476,9 +480,13 @@ Each is "unset" at zero (or at an unparseable duration, which is logged) and
 takes the shipped bound; a cap of zero would evict a generation the moment it
 was published. `superseded_chain_retention` is not a ref-view bound: it
 counts the replaced committed-base chains each graph keeps, so a branch that
-moves back to a recent commit re-adopts its base instead of rebuilding it. A
+moves back to a recent commit re-adopts its base instead of rebuilding it. Only
+chains built with the current configuration, extractors, resolver and workspace
+siblings count; any other chain cannot be re-adopted and is not kept. A
 negative value keeps none, which lets the store shrink sooner at the cost of
-that rebuild; a larger value keeps more of them on disk. Language-server
+that rebuild; a larger value keeps more of them on disk. The storage section of
+`gortex daemon status` lists every copy a repository has on disk and what keeps
+it, including the worktree that holds it. Language-server
 enrichment of a routed checkout has its own bounds — see
 [`semantic.checkout_lsp`](lsp.md#checkout-workspaces).
 

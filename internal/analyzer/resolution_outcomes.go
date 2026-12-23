@@ -72,7 +72,7 @@ func AnalyzeResolutionOutcomes(g graph.Reader, reasonFilter string, limit int) R
 			if e == nil || !graph.IsUnresolvedTarget(e.To) {
 				continue
 			}
-			name := graph.UnresolvedName(e.To)
+			name := graph.UnresolvedSymbolName(e.To)
 			if name == "" {
 				continue
 			}
