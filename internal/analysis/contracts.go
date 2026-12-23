@@ -56,11 +56,22 @@ type ReturnUsageSummary struct {
 	Unclassified int            `json:"unclassified,omitempty"`
 }
 
+// HasCallSignature reports whether node is a function or method. Other symbols,
+// such as fields, take no arguments, so VerifyChanges cannot check them.
+func HasCallSignature(node *graph.Node) bool {
+	return node != nil && (node.Kind == graph.KindFunction || node.Kind == graph.KindMethod)
+}
+
+// UnsupportedSignature explains why VerifyChanges does not check node.
+func UnsupportedSignature(node *graph.Node) string {
+	return fmt.Sprintf("signature verification does not support %s symbols, only functions and methods; nothing was checked", node.Kind)
+}
+
 // summarizeReturnUsage builds the return-usage distribution for one
 // function/method's incoming call edges. Returns nil when the symbol
 // has no call sites at all (nothing to report).
 func summarizeReturnUsage(g graph.Reader, node *graph.Node) *ReturnUsageSummary {
-	if node == nil || (node.Kind != graph.KindFunction && node.Kind != graph.KindMethod) {
+	if !HasCallSignature(node) {
 		return nil
 	}
 	summary := &ReturnUsageSummary{SymbolID: node.ID}
@@ -135,6 +146,10 @@ func VerifyChanges(g graph.Reader, engine *query.Engine, changes []SignatureChan
 		if node == nil {
 			// Report error for missing symbol, continue checking others
 			result.Errors = append(result.Errors, fmt.Sprintf("symbol not found: %s", change.SymbolID))
+			continue
+		}
+		if !HasCallSignature(node) {
+			result.addUnknown(fmt.Sprintf("%s: %s", node.ID, UnsupportedSignature(node)))
 			continue
 		}
 

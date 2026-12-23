@@ -356,6 +356,18 @@ func TestChangeSessionUnknownSignatureIsUnverified(t *testing.T) {
 	}
 }
 
+func TestChangeSessionFieldIsUnsupported(t *testing.T) {
+	f := newChangeFixture(t)
+	g := graph.New()
+	g.AddNode(&graph.Node{ID: "a.go::T.Size", Kind: graph.KindField, Name: "Size", Language: "go"})
+	work := changeWork{}
+	check := f.s.changeCheckFor(f.ctx, g, "a.go::T.Size", "Size int64", analysis.SignatureUnknown, changeWitness{Known: true}, true, nil, &work)
+	require.Equal(t, changeUnverified, check.State)
+	require.Contains(t, check.Detail, "does not support field symbols")
+	require.False(t, check.Complete)
+	require.Zero(t, work.Verified)
+}
+
 // A file over the read limit is told apart by size and time, and does not keep
 // a record from starting.
 func TestChangeSessionLargeFile(t *testing.T) {

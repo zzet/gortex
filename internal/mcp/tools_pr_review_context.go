@@ -135,12 +135,12 @@ type prReviewSimulation struct {
 }
 
 // changedSymbolsToSignatureChanges derives the verify_change input from the
-// changeset: for every changed symbol that has an indexed signature, a
+// changeset: for every changed function or method with an indexed signature, a
 // SignatureChange echoing the current signature. Echoing the existing
 // signature lets VerifyChanges walk the caller / implementor surface for the
 // changed set without the caller having to hand-author proposed signatures —
 // the broken-edge gate is "does this symbol's surface still hold for everyone
-// who depends on it". Symbols with no recorded signature are skipped.
+// who depends on it". Everything else is skipped.
 func changedSymbolsToSignatureChanges(g graph.Reader, changed []analysis.ChangedSymbol) []analysis.SignatureChange {
 	if g == nil {
 		return nil
@@ -151,7 +151,7 @@ func changedSymbolsToSignatureChanges(g graph.Reader, changed []analysis.Changed
 			continue
 		}
 		node := g.GetNode(cs.ID)
-		if node == nil || node.Meta == nil {
+		if !analysis.HasCallSignature(node) || node.Meta == nil {
 			continue
 		}
 		sig, ok := node.Meta["signature"].(string)
