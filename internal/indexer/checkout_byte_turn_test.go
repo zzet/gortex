@@ -455,7 +455,7 @@ type byteTurnClock struct {
 
 func inByteTurnClock(t *testing.T, test func(t *testing.T, c byteTurnClock)) {
 	synctest.Test(t, func(t *testing.T) {
-		c := &CheckoutCoordinator{refreshWaiters: map[uint64]*checkoutRefreshRequest{1: {admittedAt: time.Now()}}, byteHeldSince: time.Now(), byteLastEdit: time.Now()}
+		c := &CheckoutCoordinator{refreshWaiters: map[uint64]*checkoutRefreshRequest{1: {admittedAt: time.Now()}}, byteHeldSince: time.Now()}
 		test(t, byteTurnClock{c, t})
 	})
 }
@@ -587,26 +587,27 @@ func TestByteTurnPauses(t *testing.T) {
 	})
 }
 
-// A real pause in the edits ends the backoff, also when the build that ran in it
-// did not finish. A short one does not.
-func TestByteTurnBackoffEndsWithAPauseInTheEdits(t *testing.T) {
-	for _, tc := range []struct{ quiet, want time.Duration }{
-		{byteTurnEditPause - 10*time.Second, 28 * time.Second},
-		{byteTurnEditPause, byteTurnAfter},
+// A break in the edits that brings no progress does not end the backoff. It only
+// counts toward the pause.
+func TestByteTurnBackoffOutlastsABreakInTheEdits(t *testing.T) {
+	for _, tc := range []struct{ quiet, next time.Duration }{
+		{4 * time.Minute, byteTurnMaxPause - 4*time.Minute},
+		{2 * byteTurnMaxPause, 0},
 	} {
 		inByteTurnClock(t, func(t *testing.T, c byteTurnClock) {
-			for range 4 {
+			for range 7 {
 				c.run(true, time.Hour, false)
 			}
-			c.edit()
 			build, finish, ok := c.begin()
 			require.True(t, ok)
-			require.Nil(t, build, "the next turn is 48 s away")
+			require.Nil(t, build, "the next turn is 5 minutes away")
 			time.Sleep(tc.quiet)
 			c.acquirePhysicalDemand() // interrupts the build
 			finish()
 			c.decrementByteDemand()
-			require.Equal(t, tc.want, c.awaitTurn().Round(time.Second), "after %v without an edit", tc.quiet)
+			require.Equal(t, tc.next, c.awaitTurn().Round(time.Second), "after %v without an edit", tc.quiet)
+			c.run(true, time.Hour, false)
+			require.Equal(t, byteTurnMaxPause, c.awaitTurn().Round(time.Second), "the turn after the next one")
 		})
 	}
 }

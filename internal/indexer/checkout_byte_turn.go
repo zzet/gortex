@@ -20,8 +20,8 @@ import (
 //     any build;
 //   - the next turn is at least byteTurnAfter after the end of this one, and as
 //     many writers as wait at its end go first. A turn that kept nothing doubles
-//     that pause, up to byteTurnMaxPause. Kept progress ends the backoff, and so
-//     do byteTurnEditPause without an edit;
+//     that pause, up to byteTurnMaxPause. Only progress ends the backoff, in a
+//     turn or in a build that ran while nobody edited. A break alone does not;
 //   - what a turn does is kept. A commit layer does not depend on the working
 //     tree, so it is built while writers pass and routed by the next turn. A
 //     working tree is built in steps: one that took too long makes the next one
@@ -29,11 +29,10 @@ import (
 var (
 	byteTurnAfter = 3 * time.Second
 	// byteTurnMaxPause bounds what turns that never fit cost the writers: on a
-	// repository of 10,000 files about 1% of the time.
+	// repository of 10,000 files about 1% of the time, as long as no build gets
+	// through. Each one that does, in a break, starts the pauses over: with a
+	// 30 s break after every minute or two of edits that is about 10%.
 	byteTurnMaxPause = 5 * time.Minute
-	// byteTurnEditPause is longer than most builds take, so ordinary builds had
-	// their chance before the turns start over.
-	byteTurnEditPause = 30 * time.Second
 	// byteTurnLimit is not the longest hold. A build notices the interruption
 	// only between its larger reads, up to 2 s later on a repository of 10,000
 	// files, and what follows a commit, such as a chain fold, is not interrupted.
@@ -63,15 +62,6 @@ func (c *CheckoutCoordinator) noteHeldBackLocked(oldest time.Time) {
 	if c.byteHeldSince.IsZero() && !oldest.IsZero() {
 		c.byteHeldSince = time.Now()
 	}
-}
-
-// noteEditLocked records that a writer came or went. The first one after a real
-// pause in the edits ends the backoff. Caller holds byteMu.
-func (c *CheckoutCoordinator) noteEditLocked() {
-	if c.byteDemand == 0 && time.Since(c.byteLastEdit) >= byteTurnEditPause {
-		c.byteHeldSince, c.byteTurnsLost = time.Time{}, 0
-	}
-	c.byteLastEdit = time.Now()
 }
 
 // byteTurnDueLocked reports whether the next cycle is a turn. A refresh
@@ -108,6 +98,8 @@ func (c *CheckoutCoordinator) finishByteTurnLocked(a *byteMutationAttempt, commi
 		if committed || a.kept || a.settled {
 			c.byteTurnsLost = 0
 		} else if a.limit != nil {
+			// Also a turn that began as the writers stopped, built on through
+			// the break and was interrupted by the next edit.
 			c.byteTurnsLost, lost = c.byteTurnsLost+1, true
 		}
 		if a.limit != nil { // it had the cycle lock
