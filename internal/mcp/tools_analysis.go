@@ -660,9 +660,14 @@ func (s *Server) detectChanges(ctx context.Context, req mcp.CallToolRequest, tar
 	if err != nil {
 		return mcp.NewToolResultError(err.Error()), nil
 	}
-	if !checkoutScoped && waits.cutShort() && ctx.Err() == nil {
-		label = label.publicationPending()
-		if freshness.requireFresh {
+	if !checkoutScoped {
+		if waits.cutShort() && ctx.Err() == nil {
+			label = label.publicationPending()
+		}
+		if impact.Pending {
+			label = label.relationsPending()
+		}
+		if freshness.requireFresh && (label.publishing || label.catchingUp) {
 			return label.requireFreshError(), nil
 		}
 	}
@@ -920,9 +925,12 @@ func (s *Server) handleEnhancedChangeImpact(ctx context.Context, req mcp.CallToo
 	}
 	if waits.cutShort() && ctx.Err() == nil {
 		label = label.publicationPending()
-		if freshness.requireFresh {
-			return label.requireFreshError(), nil
-		}
+	}
+	if impact.Pending {
+		label = label.relationsPending()
+	}
+	if freshness.requireFresh && (label.publishing || label.catchingUp) {
+		return label.requireFreshError(), nil
 	}
 
 	result := map[string]any{

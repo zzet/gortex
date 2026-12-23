@@ -648,7 +648,8 @@ func (e *SubprocessExtractor) toNode(filePath string, pn pluginNode) *graph.Node
 }
 
 // toEdge converts one plugin edge into a graph.Edge. An edge missing
-// from/to/kind is dropped; the file path defaults to the source file.
+// from/to/kind is dropped; the file path defaults to the source file. An import
+// always keeps the source file: the store finds a file's imports under it.
 func (e *SubprocessExtractor) toEdge(filePath string, pe pluginEdge) *graph.Edge {
 	from := strings.TrimSpace(pe.From)
 	to := strings.TrimSpace(pe.To)
@@ -657,7 +658,7 @@ func (e *SubprocessExtractor) toEdge(filePath string, pe pluginEdge) *graph.Edge
 		return nil
 	}
 	fp := pe.FilePath
-	if fp == "" {
+	if fp == "" || graph.EdgeKind(kind) == graph.EdgeImports {
 		fp = filePath
 	}
 	return &graph.Edge{

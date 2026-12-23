@@ -10,9 +10,11 @@ import (
 	"time"
 
 	mcplib "github.com/mark3labs/mcp-go/mcp"
+	"github.com/stretchr/testify/require"
 
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
 	"github.com/zzet/gortex/internal/graphview"
+	"github.com/zzet/gortex/internal/reach"
 )
 
 // The end-to-end worktree fixture: a real git family whose primary checkout is
@@ -162,4 +164,34 @@ func TestSourceReadDoesNotActivateOutOfScopeOrRetiredCheckout(t *testing.T) {
 		}
 		assertDormant(t, stack)
 	})
+}
+
+// A linked worktree reads its unchanged files from the indexed repository, so
+// relations an edit there still owes are missing from the worktree's impact.
+func TestWorktreeImpactReportsParkedRelationsOfItsBase(t *testing.T) {
+	stack := newWorktreeSearchStack(t)
+	previous := stack.dirtyGeneration(t)
+	refWriteFiles(t, stack.worktree, map[string]string{"user.go": "package repo\n\nfunc User() { Keeper() }\n"})
+	stack.awaitDirtyGenerationAfter(t, previous)
+	impact := func(extra map[string]any) (bool, string) {
+		args := map[string]any{"ids": "repo/keep.go::Keeper", "format": "json"}
+		for key, value := range extra {
+			args[key] = value
+		}
+		res, text := invokeTool(t, stack.srv, WithSessionCWD(WithSessionID(t.Context(), "worktree"), stack.worktree), "explain_change_impact", args)
+		return res.IsError, text
+	}
+	refused, text := impact(nil)
+	require.False(t, refused, text)
+	require.Contains(t, text, "repo/user.go::User", "the answer reads the worktree")
+	require.Contains(t, text, `"complete":true`)
+
+	reach.ParkRepoTopology(stack.store, refTestPrefix)
+	defer reach.UnparkRepoTopology(stack.store, refTestPrefix)
+	refused, text = impact(nil)
+	require.False(t, refused, text)
+	require.Contains(t, text, `"pending":true`)
+	require.Contains(t, text, `"complete":false`)
+	refused, text = impact(map[string]any{"require_fresh": true, "wait_deadline": time.Now().Add(200 * time.Millisecond).UTC().Format(time.RFC3339Nano)})
+	require.True(t, refused, text)
 }
