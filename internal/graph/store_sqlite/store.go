@@ -596,6 +596,8 @@ type storeCore struct {
 	// health probe. Written only under writeMu, by syncBulkWindowLocked.
 	bulkWindowOpen atomic.Bool
 
+	firstLoadCopy firstLoadCopyState
+
 	// bulkQueryIndexesUnavailable is published before cold-load index removal
 	// and survives abort until repair finishes or falls back. Admission must not
 	// take writeMu: index rebuilds hold it for seconds or minutes.
@@ -1347,6 +1349,9 @@ func (s *Store) beginCheckpointAttempt(policy checkpointCyclePolicy, reclaim boo
 	overridesLease := policy == checkpointOverridesLease || policy == checkpointOverridesLeaseAndCycle
 	if yields && s.buildLaneBusy() {
 		return nil, errWALCheckpointYieldedToCycle
+	}
+	if s.firstLoadCopies(time.Now()) {
+		return nil, errWALCheckpointDeferredBulk
 	}
 	// Let background PASSIVE finish so SQLite can record WAL backfill progress.
 	// Shutdown, generation bulk admission and (for a yielding attempt) a
