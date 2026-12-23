@@ -50,16 +50,14 @@ func (s *Store) ScanOverrideDispatchCalls(
 	}
 }
 
+// overrideDispatchCallPage must not hold writeMu: a page can walk every call edge of a generation before it fills.
 func (s *Store) overrideDispatchCallPage(
 	repoPrefixes []string,
 	after, highWater int64,
 	limit int,
 ) ([]graph.OverrideDispatchCall, int64, bool) {
-	s.writeMu.Lock()
-	defer s.writeMu.Unlock()
-
 	query := `SELECT e.id, (SELECT text FROM symbol_ids WHERE key = e.from_key), (SELECT text FROM symbol_ids WHERE key = e.to_key), (SELECT text FROM edge_paths WHERE key = e.file_key), e.line, e.meta, caller.language
-FROM edges AS e INDEXED BY edges_by_kind
+FROM edges AS e` + edgesByKindHint + `
 CROSS JOIN nodes AS caller ON caller.id = (SELECT text FROM symbol_ids WHERE key = e.from_key) AND caller.view_gen = e.view_gen
 WHERE e.kind = ? AND e.id > ? AND e.id <= ? AND e.view_gen = ?
   AND e.is_unresolved = 1
@@ -73,11 +71,16 @@ WHERE e.kind = ? AND e.id > ? AND e.id <= ? AND e.view_gen = ?
 	query += ` ORDER BY e.id LIMIT ?`
 	args = append(args, limit)
 
-	rows, err := s.queryActiveWriteLocked(context.Background(), query, args...)
+	release := func() {}
+	rows, err := readIndexed(query, func(query string) (rows *sql.Rows, err error) {
+		rows, release, err = s.queryReadOrActiveBulk(context.Background(), query, args...)
+		return rows, err
+	})
 	if err != nil {
 		panicOnFatal(err)
 		return nil, after, false
 	}
+	defer release()
 	defer rows.Close()
 
 	page := make([]graph.OverrideDispatchCall, 0, limit)

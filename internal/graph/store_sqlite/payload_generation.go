@@ -1120,7 +1120,7 @@ func (s *Store) sweepFencedPayloadGeneration(
 	pass.state = &seal.sweep
 	started := time.Now()
 	err := s.sweepPayloadGeneration(ctx, generationID, pass)
-	seal.sweep.notePass(pass.rows, time.Since(started))
+	seal.sweep.notePass(pass.rows-pass.companionRows, time.Since(started))
 	if err != nil {
 		err = contextInterrupt(ctx, err)
 		viewmetrics.Count(viewmetrics.GenerationRetireRefusedTotal, retireStopReason(ctx, err))
@@ -1152,6 +1152,7 @@ func (s *Store) sweepFencedPayloadGeneration(
 		return s.noteRetirementFailure(generationID, err)
 	}
 	s.finishPayloadRetirement(row, seal, base)
+	s.noteGenerationRetired(row, &seal.sweep)
 	if budget.quantum != nil {
 		budget.quantum.CatalogRemoved = true
 		if baseSuperseded {

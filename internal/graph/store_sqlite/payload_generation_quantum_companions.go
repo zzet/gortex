@@ -51,6 +51,7 @@ type retirementCompanion struct {
 	seal    *payloadSeal
 	hints   payloadQuantumHints
 	walked  bool
+	removed int64
 	retired *retiredCatalogRow
 }
 
@@ -132,9 +133,11 @@ func (w *payloadQuantumWalk) retireWithCompanions(
 			continue
 		}
 		companion.hints, companion.walked = companion.seal.sweep.quantumHints(), true
+		before := w.removed
 		if _, err := w.run(ctx, tx, id, &companion.hints); err != nil {
 			return err
 		}
+		companion.removed = w.removed - before
 		if !w.finished(companion.hints) {
 			return nil
 		}
@@ -158,14 +161,16 @@ func (w *payloadQuantumWalk) deleteCatalogRow(ctx context.Context, tx *sql.Tx, g
 	return &retiredCatalogRow{base: base, baseSuperseded: superseded}, nil
 }
 
-// finishRetiredCompanions publishes what the committed transaction did.
-func (s *Store) finishRetiredCompanions(companions retirementCompanions, progress *PayloadRetirementProgress) {
+// finishRetiredCompanions publishes what the committed transaction did and
+// returns the companions it removed.
+func (s *Store) finishRetiredCompanions(companions retirementCompanions, progress *PayloadRetirementProgress) (finished retirementCompanions) {
 	for _, companion := range companions {
 		if !companion.walked {
 			continue
 		}
 		id := companion.row.GenerationID
 		companion.seal.sweep.noteQuantumHints(companion.hints)
+		companion.seal.sweep.notePass(companion.removed, 0)
 		s.constantInputCounter(id).Add(1)
 		if companion.retired == nil {
 			continue
@@ -177,10 +182,13 @@ func (s *Store) finishRetiredCompanions(companions retirementCompanions, progres
 			done.ReleasedSupersededBase = companion.retired.base
 		}
 		progress.Companions = append(progress.Companions, done)
+		finished = append(finished, companion)
 	}
+	return finished
 }
 
-// finishPayloadRetirement drops a removed generation's process-local state.
+// finishPayloadRetirement drops a removed generation's process-local state. The
+// caller tells the observer, once it holds no lock.
 func (s *Store) finishPayloadRetirement(row ViewGeneration, seal *payloadSeal, base int64) {
 	// The removed row's "based" reference on its base went with it.
 	noteGenerationReferencesReleased(GenerationReferenceRelease{Removed: row.GenerationID, Released: positiveIDs(base)})
@@ -190,5 +198,4 @@ func (s *Store) finishPayloadRetirement(row ViewGeneration, seal *payloadSeal, b
 	// generation.
 	s.resolveLanes.Delete(row.GenerationID)
 	viewmetrics.Count(viewmetrics.GenerationRetiredTotal, generationOwner(row.OwnerKind))
-	s.noteGenerationRetired(row, &seal.sweep)
 }

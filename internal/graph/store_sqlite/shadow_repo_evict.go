@@ -113,14 +113,24 @@ func (s *Store) EvictRepoForShadowReplacement(ctx context.Context, repo string) 
 	var cursor int64
 	endpointClock := s.shadowEndpointRevision()
 	endpointRevision := endpointClock.Load()
+	sweepIndexed := true
 	for position := 0; len(ids) > 0; {
+		if sweepIndexed {
+			sweepIndexed = false
+			endpointRevision = endpointClock.Load()
+			swept, removed, err := s.evictShadowEdgesByEndpoint(ctx, repo, ids)
+			edgesRemoved += removed
+			if err != nil {
+				return nodesRemoved, edgesRemoved, err
+			}
+			cursor = swept
+		}
 		var pageRows, nodeStep, edgeStep int
 		nextCursor := cursor
 		_, err := s.shadowEvictStep(ctx, func(tx *sql.Tx) (int, *sqliteMutationReceiptAccumulator, error) {
-			if current := endpointClock.Load(); current != endpointRevision {
-				cursor = 0
-				nextCursor = 0
-				endpointRevision = current
+			if endpointClock.Load() != endpointRevision {
+				sweepIndexed = true
+				return 0, newSQLiteMutationReceiptAccumulator(), nil
 			}
 			rows, err := tx.QueryContext(ctx, `SELECT id, view_gen,
 CASE view_gen WHEN ?1 THEN `+edgeFromText+` ELSE '' END, CASE view_gen WHEN ?1 THEN `+edgeToText+` ELSE '' END
@@ -169,47 +179,11 @@ FROM edges WHERE id > ?2 ORDER BY id LIMIT ?3`, s.viewGen, cursor, shadowEvictBa
 				identityKeys = append(identityKeys, nodeKeys...)
 			}
 			delta := newSQLiteMutationReceiptAccumulator()
-			if len(identityKeys) > 0 && s.hasActiveMutationReceiptsLocked() {
-				keys, err := json.Marshal(identityKeys)
-				if err != nil {
-					return 0, nil, err
-				}
-				rows, err := tx.QueryContext(ctx, `SELECT id,kind,name,qual_name,file_path FROM nodes WHERE id IN (SELECT CAST(value AS TEXT) FROM json_each(?)) AND view_gen=? AND repo_prefix=?`, string(keys), s.viewGen, repo)
-				if err != nil {
-					return 0, nil, err
-				}
-				for rows.Next() {
-					var id, kind, name, qual, file string
-					if err = rows.Scan(&id, &kind, &name, &qual, &file); err != nil {
-						break
-					}
-					recordSQLiteEvictedNode(delta, id, kind, name, qual, file)
-				}
-				if err == nil {
-					err = rows.Err()
-				}
-				closeErr := rows.Close()
-				if err == nil {
-					err = closeErr
-				}
-				if err != nil {
-					return 0, nil, err
-				}
+			if err := s.recordShadowEvictedNodes(ctx, tx, repo, identityKeys, delta); err != nil {
+				return 0, nil, err
 			}
-			if len(edgeKeys) > 0 {
-				keys, err := json.Marshal(edgeKeys)
-				if err != nil {
-					return 0, nil, err
-				}
-				result, err := countEdgeWrite(tx.ExecContext(ctx, `DELETE FROM edges WHERE id IN (SELECT CAST(value AS INTEGER) FROM json_each(?)) AND view_gen=?`, string(keys), s.viewGen))
-				if err != nil {
-					return 0, nil, err
-				}
-				n, err := result.RowsAffected()
-				if err != nil {
-					return 0, nil, err
-				}
-				edgeStep = int(n)
+			if edgeStep, err = s.deleteShadowEdges(ctx, tx, edgeKeys); err != nil {
+				return 0, nil, err
 			}
 			if len(nodeKeys) > 0 {
 				keys, err := json.Marshal(nodeKeys)
@@ -230,6 +204,9 @@ FROM edges WHERE id > ?2 ORDER BY id LIMIT ?3`, s.viewGen, cursor, shadowEvictBa
 		})
 		if err != nil {
 			return nodesRemoved, edgesRemoved, err
+		}
+		if sweepIndexed {
+			continue
 		}
 		cursor = nextCursor
 		nodesRemoved += nodeStep
@@ -268,6 +245,109 @@ FROM edges WHERE id > ?2 ORDER BY id LIMIT ?3`, s.viewGen, cursor, shadowEvictBa
 		}
 	}
 	return nodesRemoved, edgesRemoved, nil
+}
+
+// evictShadowEdgesByEndpoint returns the key after which edges may have been appended, or 0 when an endpoint index is missing.
+func (s *Store) evictShadowEdgesByEndpoint(ctx context.Context, repo string, ids []string) (swept int64, removed int, err error) {
+	indexed := true
+	if _, err := s.shadowEvictStep(ctx, func(tx *sql.Tx) (int, *sqliteMutationReceiptAccumulator, error) {
+		return 0, newSQLiteMutationReceiptAccumulator(), tx.QueryRowContext(ctx, `SELECT COALESCE(MAX(id), 0) FROM edges`).Scan(&swept)
+	}); err != nil {
+		return 0, 0, err
+	}
+	for position := 0; position < len(ids); {
+		batch := ids[position:min(position+shadowEvictBatchRows, len(ids))]
+		keys, err := json.Marshal(batch)
+		if err != nil {
+			return 0, removed, err
+		}
+		var pageRows, step int
+		if _, err := s.shadowEvictStep(ctx, func(tx *sql.Tx) (int, *sqliteMutationReceiptAccumulator, error) {
+			var err error
+			if indexed, err = hasBasePurgeEdgeIndexesTx(ctx, tx); err != nil || !indexed {
+				return 0, newSQLiteMutationReceiptAccumulator(), err
+			}
+			var edgeKeys []int64
+			var identityKeys []string
+			for _, endpoint := range []struct{ column, index string }{{"from_key", "edges_by_from"}, {"to_key", "edges_by_to"}} {
+				rows, err := tx.QueryContext(ctx, `SELECT e.id, (SELECT text FROM symbol_ids WHERE key = e.from_key), (SELECT text FROM symbol_ids WHERE key = e.to_key)
+FROM json_each(?) AS doomed CROSS JOIN symbol_ids AS known ON known.text = doomed.value
+CROSS JOIN edges AS e INDEXED BY `+endpoint.index+` ON e.view_gen = ? AND e.`+endpoint.column+` = known.key LIMIT ?`,
+					string(keys), s.viewGen, shadowEvictBatchRows-pageRows)
+				if err != nil {
+					return 0, nil, err
+				}
+				for rows.Next() {
+					var id int64
+					var from, to string
+					if err = rows.Scan(&id, &from, &to); err != nil {
+						break
+					}
+					pageRows++
+					edgeKeys = append(edgeKeys, id)
+					identityKeys = append(identityKeys, from, to)
+				}
+				if err := errors.Join(err, rows.Err(), rows.Close()); err != nil {
+					return 0, nil, err
+				}
+			}
+			delta := newSQLiteMutationReceiptAccumulator()
+			if err := s.recordShadowEvictedNodes(ctx, tx, repo, identityKeys, delta); err != nil {
+				return 0, nil, err
+			}
+			step, err = s.deleteShadowEdges(ctx, tx, edgeKeys)
+			return step, delta, err
+		}); err != nil {
+			return 0, removed, err
+		}
+		if !indexed {
+			return 0, removed, nil
+		}
+		removed += step
+		killpoint.Reached("eviction")
+		if pageRows < shadowEvictBatchRows {
+			position += len(batch)
+		}
+	}
+	return swept, removed, nil
+}
+
+func (s *Store) recordShadowEvictedNodes(ctx context.Context, tx *sql.Tx, repo string, ids []string, delta *sqliteMutationReceiptAccumulator) error {
+	if len(ids) == 0 || !s.hasActiveMutationReceiptsLocked() {
+		return nil
+	}
+	keys, err := json.Marshal(ids)
+	if err != nil {
+		return err
+	}
+	rows, err := tx.QueryContext(ctx, `SELECT id,kind,name,qual_name,file_path FROM nodes WHERE id IN (SELECT CAST(value AS TEXT) FROM json_each(?)) AND view_gen=? AND repo_prefix=?`, string(keys), s.viewGen, repo)
+	if err != nil {
+		return err
+	}
+	for rows.Next() {
+		var id, kind, name, qual, file string
+		if err = rows.Scan(&id, &kind, &name, &qual, &file); err != nil {
+			break
+		}
+		recordSQLiteEvictedNode(delta, id, kind, name, qual, file)
+	}
+	return errors.Join(err, rows.Err(), rows.Close())
+}
+
+func (s *Store) deleteShadowEdges(ctx context.Context, tx *sql.Tx, ids []int64) (int, error) {
+	if len(ids) == 0 {
+		return 0, nil
+	}
+	keys, err := json.Marshal(ids)
+	if err != nil {
+		return 0, err
+	}
+	result, err := countEdgeWrite(tx.ExecContext(ctx, `DELETE FROM edges WHERE id IN (SELECT CAST(value AS INTEGER) FROM json_each(?)) AND view_gen=?`, string(keys), s.viewGen))
+	if err != nil {
+		return 0, err
+	}
+	n, err := result.RowsAffected()
+	return int(n), err
 }
 
 // shadowEvictStep releases the writer gate after every bounded transaction.

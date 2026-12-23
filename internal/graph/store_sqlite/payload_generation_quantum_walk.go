@@ -102,6 +102,13 @@ func observePayloadQuantumChunk(ctx context.Context, n int64) {
 func (s *Store) sweepPayloadQuantumTransaction(ctx context.Context, generationID int64, pass *payloadSweepPass) (err error) {
 	companions := s.fenceRetirementCompanions(ctx, generationID)
 	defer companions.release()
+	var finished retirementCompanions
+	// The observer may read from the store, so it runs after the unlock below.
+	defer func() {
+		for _, companion := range finished {
+			s.noteGenerationRetired(companion.row, &companion.seal.sweep)
+		}
+	}()
 	if err := s.writeMu.LockContext(ctx); err != nil {
 		return err
 	}
@@ -176,7 +183,10 @@ func (s *Store) sweepPayloadQuantumTransaction(ctx context.Context, generationID
 	if removed > 0 {
 		s.constantInputCounter(generationID).Add(1)
 	}
-	s.finishRetiredCompanions(companions, pass.budget.quantum)
+	for _, companion := range companions {
+		pass.companionRows += companion.removed
+	}
+	finished = s.finishRetiredCompanions(companions, pass.budget.quantum)
 	if !walk.finished(hints) {
 		return fmt.Errorf("%w: generation %d", ErrPayloadSweepBudgetExhausted, generationID)
 	}

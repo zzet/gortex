@@ -1,6 +1,7 @@
 package query
 
 import (
+	"slices"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -162,4 +163,33 @@ func TestImportClosure_NoSeedsResolved(t *testing.T) {
 	res := e.ImportClosure([]string{"does/not::Exist", "unresolved::Nope"}, ClosureOptions{})
 	assert.Empty(t, res.Nodes)
 	assert.Empty(t, res.SeedIDs)
+}
+
+// TestImportClosure_CapIgnoresStoredEdgeOrder pins which nodes a capped
+// closure keeps: rewriting a file can reorder its edges, and that must not
+// change the answer. The first level fits under the cap, so the order the
+// walk leaves it in decides whose dependencies fill the rest.
+func TestImportClosure_CapIgnoresStoredEdgeOrder(t *testing.T) {
+	calls := [][2]string{
+		{"root", "a"}, {"root", "b"},
+		{"a", "a1"}, {"a", "a2"}, {"a", "a3"},
+		{"b", "b1"}, {"b", "b2"}, {"b", "b3"},
+	}
+	closure := func(calls [][2]string) map[string]int {
+		g := graph.New()
+		for _, id := range []string{"root", "a", "b", "a1", "a2", "a3", "b1", "b2", "b3"} {
+			g.AddNode(&graph.Node{ID: id, Kind: graph.KindFunction, Name: id, FilePath: "x.go"})
+		}
+		for _, c := range calls {
+			g.AddEdge(&graph.Edge{From: c[0], To: c[1], Kind: graph.EdgeCalls, FilePath: "x.go", Line: 1})
+		}
+		res := NewEngine(g).ImportClosure([]string{"root"}, ClosureOptions{MaxNodes: 5})
+		require.True(t, res.Truncated)
+		return distanceByID(res)
+	}
+
+	want := map[string]int{"root": 0, "a": 1, "b": 1, "a1": 2, "a2": 2}
+	assert.Equal(t, want, closure(calls))
+	slices.Reverse(calls)
+	assert.Equal(t, want, closure(calls))
 }
