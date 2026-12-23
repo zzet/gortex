@@ -119,6 +119,10 @@ func (s *parsedSignature) sameParam(i int, other *parsedSignature) bool {
 	return s.Params[i] == other.Params[i]
 }
 
+// MaxVerifiedCallers is how many direct callers VerifyChanges reads for one
+// change. A result that reached it may be missing callers.
+const MaxVerifiedCallers = 500
+
 // VerifyChanges checks parameter changes against direct callers and interface
 // implementors, and reports Go receiver changes on the method itself. It
 // summarizes return usage, not return-type compatibility.
@@ -150,7 +154,7 @@ func VerifyChanges(g graph.Reader, engine *query.Engine, changes []SignatureChan
 		}
 
 		// Check callers for parameter mismatches
-		callerSG := engine.GetCallers(change.SymbolID, query.QueryOptions{Depth: 1, Limit: 500})
+		callerSG := engine.GetCallers(change.SymbolID, query.QueryOptions{Depth: 1, Limit: MaxVerifiedCallers})
 		for _, callerNode := range callerSG.Nodes {
 			if callerNode.ID == change.SymbolID {
 				continue
