@@ -109,6 +109,6 @@ func unresolvedByName(e *graph.Edge, node *graph.Node) string {
 	if node == nil || node.Name == "" {
 		return ""
 	}
-	stub, _ := restubStubForEdge(e, node.Name, graph.UnresolvedMarker+node.Name)
+	stub, _ := restubStubForEdge(e, node, graph.UnresolvedMarker+node.Name)
 	return stub
 }
