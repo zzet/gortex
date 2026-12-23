@@ -25,19 +25,22 @@ func aliasDigestAtResolve(t *testing.T, idx *Indexer, store *store_sqlite.Store)
 	t.Helper()
 	var mu sync.Mutex
 	var seen []string
+	var readErr error
 	idx.incrementalCatchupHook = func(kind string, _ []string) {
 		if kind != "resolve" {
 			return
 		}
 		digest, err := store.TSAliasDigest(idx.repoPrefix)
-		require.NoError(t, err)
-		mu.Lock()
-		seen = append(seen, digest)
-		mu.Unlock()
-	}
-	return func() []string {
 		mu.Lock()
 		defer mu.Unlock()
+		readErr = errors.Join(readErr, err)
+		seen = append(seen, digest)
+	}
+	return func() []string {
+		t.Helper()
+		mu.Lock()
+		defer mu.Unlock()
+		require.NoError(t, readErr)
 		out := seen
 		seen = nil
 		return out
@@ -151,12 +154,12 @@ func TestFoldedFence_EvictFilesWithNodeIDsAndFence(t *testing.T) {
 	t.Cleanup(func() { _ = store.Close() })
 
 	require.NoError(t, store.SetTSAliasDigest("", "d1"))
-	_, _, err = store.EvictFilesWithNodeIDsAndFence([]string{"src/absent.ts"}, nil, "", nil)
+	_, _, err = store.EvictFilesWithNodeIDsAndFence([]string{"src/absent.ts"}, nil, "")
 	require.NoError(t, err)
 	requireAliasDigest(t, store, "", "no candidates still fences")
 
 	require.NoError(t, store.SetTSAliasDigest("", "d2"))
-	_, _, err = store.EvictFilesWithNodeIDsAndFence(nil, nil, "", nil)
+	_, _, err = store.EvictFilesWithNodeIDsAndFence(nil, nil, "")
 	require.NoError(t, err)
 	requireAliasDigest(t, store, "", "no paths still fences")
 

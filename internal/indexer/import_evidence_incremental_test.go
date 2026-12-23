@@ -356,7 +356,13 @@ func TestTrackedNpmLocalRequireSurvivesEvictionAndRebinds(t *testing.T) {
 				assert.NotContains(t, calls[0].Meta, "resolution")
 				assert.False(t, graph.HasRestubProvenance(calls[0]))
 				if mode == "replace" || mode == "untrack" {
-					assert.Empty(t, g.GetOutEdges("other/b.ts::run"), "non-npm cross-repo require must not be parked on repo eviction")
+					other := g.GetOutEdges("other/b.ts::run")
+					require.Len(t, other, 1)
+					want := graph.UnresolvedMarker + "lib/index.ts::f"
+					if mode == "untrack" {
+						want = graph.UnresolvedMarker + "f" // named once the repository is gone
+					}
+					assert.Equal(t, want, other[0].To, "a non-npm require waits for its target")
 				}
 			})
 		}

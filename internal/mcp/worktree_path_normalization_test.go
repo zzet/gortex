@@ -1269,12 +1269,14 @@ func TestWorktreePathNormalization_UnnormalizedSymbolIDEntryPoints(t *testing.T)
 		"pkg/core_test.go": "package pkg\n\nimport \"testing\"\n\nfunc TestCore(t *testing.T) { Core() }\n",
 		"app/main.go":      "package app\n\nfunc Run() {}\n",
 	})
+	core := viewRepoNode("repo/pkg/core.go::Core", "Core", graph.KindFunction, "repo/pkg/core.go", 3)
+	core.Meta = map[string]any{"signature": "func Core()"}
 	publishWorktreeDirtyLayer(t, stack, "dirty-ac-entry",
 		[]*graph.Node{
 			viewFileNode("repo/pkg/core.go", 4),
 			viewFileNode("repo/pkg/core_test.go", 6),
 			viewFileNode("repo/app/main.go", 4),
-			viewRepoNode("repo/pkg/core.go::Core", "Core", graph.KindFunction, "repo/pkg/core.go", 3),
+			core,
 			viewRepoNode("repo/pkg/core_test.go::TestCore", "TestCore", graph.KindFunction, "repo/pkg/core_test.go", 5),
 			viewRepoNode("repo/app/main.go::Run", "Run", graph.KindFunction, "repo/app/main.go", 3),
 		},

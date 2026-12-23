@@ -345,6 +345,54 @@ func (p *capabilityPrior) merge(other *capabilityPrior) *capabilityPrior {
 	return p
 }
 
+// hierarchyNow is the hierarchy rows, each moved by as many lines as the save
+// moved the type or method it belongs to.
+func (p *capabilityPrior) hierarchyNow(g graph.Store) []*graph.Edge {
+	ids := make([]string, 0, len(p.hierarchy))
+	for _, edge := range p.hierarchy {
+		ids = append(ids, edge.From)
+	}
+	nodes := g.GetNodesByIDs(ids)
+	rows := make([]*graph.Edge, 0, len(p.hierarchy))
+	for _, edge := range p.hierarchy {
+		start, known := p.starts[edge.From]
+		if node := nodes[edge.From]; known && node != nil && node.StartLine != start {
+			moved := *edge
+			moved.Line += node.StartLine - start
+			edge = &moved
+		}
+		rows = append(rows, edge)
+	}
+	return rows
+}
+
+// followedBy is the prior of two mutations whose derived pass runs once, after
+// both: p was captured before the first and next before the second. The
+// derived rows the first evicted were not back when next was captured, so p's
+// record of the files stands; next adds only the outside sources whose edges
+// the second eviction deleted. What p holds for a node the mutations changed
+// is not reused: every reader compares it with the node as it is now.
+//
+// It is nil when the two do not cover the same files.
+func (p *capabilityPrior) followedBy(next *capabilityPrior) *capabilityPrior {
+	if p == nil || next == nil || !sameStringSet(p.files, next.files) {
+		return nil
+	}
+	merged := *p
+	merged.restoration = make(map[string]map[string]struct{}, len(p.restoration)+len(next.restoration))
+	for _, restoration := range []map[string]map[string]struct{}{p.restoration, next.restoration} {
+		for id, targets := range restoration {
+			if merged.restoration[id] == nil {
+				merged.restoration[id] = make(map[string]struct{}, len(targets))
+			}
+			for target := range targets {
+				merged.restoration[id][target] = struct{}{}
+			}
+		}
+	}
+	return &merged
+}
+
 // covers reports whether the prior was captured for every file of a derived
 // frontier. A partial prior cannot bound the pass; the caller then runs the
 // full frontier.

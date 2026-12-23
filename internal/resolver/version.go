@@ -78,9 +78,13 @@ import (
 // and @/ aliases in the vue language scope), and store-factory EdgeCalls are
 // exempted from generic name resolution so SynthStoreFactory owns their binding.
 // Rust qualified and bare calls no longer fall through to workspace name matching.
+// Go argument links into the caller's own module resolve in the first pass when
+// their source is still a placeholder.
+// The Swift closure-collection, Gin middleware, SQL call-site and KMP
+// expect/actual steps read only the functions and methods of their language.
 // Go imports in a module with replace directives or a go.work bind only to the
 // package they name, not to a folder sharing the last path segment.
-const ResolutionSemanticsVersion = 24
+const ResolutionSemanticsVersion = 26
 
 // resolverVersionDomain versions the ENCODING below, not the contract. Two
 // fingerprints that disagree about how the preimage is rendered must not be

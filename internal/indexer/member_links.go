@@ -1,0 +1,260 @@
+package indexer
+
+import (
+	"path"
+	"path/filepath"
+	"strings"
+
+	"github.com/zzet/gortex/internal/graph"
+)
+
+// A Go method's member_of link is recorded in the method's file and names a
+// type that another file of the package may declare. The extractor sees one
+// file, so it writes `<method file>::Type`; a resolver pass then moves the
+// link to the type's own node. Nothing else derives the link, so a save has to
+// keep it whichever of the two files it replaces.
+
+// goTypeKey is a Go type's name in its package directory.
+type goTypeKey struct{ dir, name string }
+
+func goTypeKeyOf(filePath, name string) goTypeKey {
+	return goTypeKey{path.Dir(filepath.ToSlash(filePath)), name}
+}
+
+// goTypeOwners finds the type a Go method's member_of link belongs to when a
+// batch adds or removes types.
+type goTypeOwners struct {
+	g       graph.Store
+	evicted map[string]struct{}
+	added   map[goTypeKey]*graph.Node
+	// elsewhere caches lostTo.
+	elsewhere map[goTypeKey]string
+}
+
+func newGoTypeOwners(g graph.Store, evicted map[string]struct{}, fresh []*graph.Node) *goTypeOwners {
+	return &goTypeOwners{
+		g: g, evicted: evicted, added: addedGoTypes(evicted, fresh),
+		elsewhere: make(map[goTypeKey]string),
+	}
+}
+
+// lostTo is the one declaration the package keeps of a type whose own does not
+// come back: the type moved to another file, in this batch or an earlier one.
+// "" means there is none, or more than one.
+func (o *goTypeOwners) lostTo(lost *graph.Node) string {
+	if lost.Language != "go" {
+		return ""
+	}
+	key := goTypeKeyOf(lost.FilePath, lost.Name)
+	if id, known := o.elsewhere[key]; known {
+		return id
+	}
+	var ids []string
+	added, adds := o.added[key]
+	if added != nil {
+		ids = append(ids, added.ID)
+	}
+	var named []*graph.Node
+	if finder, ok := o.g.(graph.RepoNamesNodeFinder); ok {
+		named = finder.FindNodesByNamesInRepo([]string{lost.Name}, lost.RepoPrefix)[lost.Name]
+	} else {
+		named = o.g.FindNodesByNames([]string{lost.Name})[lost.Name]
+	}
+	for _, n := range named {
+		if n == nil || n.Language != "go" || (n.Kind != graph.KindType && n.Kind != graph.KindInterface) ||
+			n.RepoPrefix != lost.RepoPrefix || goTypeKeyOf(n.FilePath, n.Name) != key {
+			continue
+		}
+		if _, replaced := o.evicted[n.ID]; !replaced {
+			ids = append(ids, n.ID)
+		}
+	}
+	id := ""
+	if len(ids) == 1 && (added != nil || !adds) {
+		id = ids[0]
+	}
+	o.elsewhere[key] = id
+	return id
+}
+
+// addedGoTypes finds the Go types in fresh that the batch's files did not
+// declare under the same ID before. A name two of them share is left out ("").
+func addedGoTypes(evicted map[string]struct{}, fresh []*graph.Node) map[goTypeKey]*graph.Node {
+	var added map[goTypeKey]*graph.Node
+	for _, n := range fresh {
+		if n == nil || n.Language != "go" || n.Name == "" || (n.Kind != graph.KindType && n.Kind != graph.KindInterface) {
+			continue
+		}
+		if _, known := evicted[n.ID]; known {
+			continue
+		}
+		if added == nil {
+			added = make(map[goTypeKey]*graph.Node)
+		}
+		key := goTypeKeyOf(n.FilePath, n.Name)
+		if other, dup := added[key]; dup && (other == nil || other.ID != n.ID) {
+			added[key] = nil
+			continue
+		}
+		added[key] = n
+	}
+	return added
+}
+
+// linkOffLostTarget decides what becomes of edge, a link another file holds
+// into a definition that does not come back (graph.EdgeKeptByOtherFile). A
+// member_of link goes to the package's other declaration of the type, or else
+// to the target the extractor gives it, as in a whole index of the edited tree.
+// A tests link goes with its call. The other kinds name their target like a
+// reference does, and are to be parked like one.
+func linkOffLostTarget(edge *graph.Edge, target *graph.Node, owners *goTypeOwners) (move *graph.EdgeReindex, park bool) {
+	if edge.Kind != graph.EdgeMemberOf {
+		return nil, edge.Kind != graph.EdgeTests
+	}
+	name, inFile := strings.CutPrefix(edge.To, target.FilePath+"::")
+	if !inFile || edge.FilePath == "" || edge.FilePath == target.FilePath {
+		return nil, false
+	}
+	to := edge.FilePath + "::" + name
+	if other := owners.lostTo(target); other != "" {
+		to = other
+	}
+	move = &graph.EdgeReindex{Edge: edge, OldTo: edge.To}
+	edge.To = to
+	return move, false
+}
+
+// recordMethodOwners notes the types that moves gave a method to.
+func (b *reparsePendingEnrichmentBatch) recordMethodOwners(moves []graph.EdgeReindex) {
+	if b == nil {
+		return
+	}
+	for _, move := range moves {
+		if move.Edge != nil && move.Edge.Kind == graph.EdgeMemberOf {
+			b.methodOwners = append(b.methodOwners, move.Edge.To)
+		}
+	}
+}
+
+// prefixedGoTypes copies the Go types of an extraction that has not had the
+// repository prefix applied yet, with it applied.
+func (idx *Indexer) prefixedGoTypes(nodes []*graph.Node) []*graph.Node {
+	var out []*graph.Node
+	for _, n := range nodes {
+		if n == nil || n.Language != "go" || (n.Kind != graph.KindType && n.Kind != graph.KindInterface) {
+			continue
+		}
+		c := *n
+		c.ID, c.FilePath, c.RepoPrefix = idx.prefixPath(n.ID), idx.prefixPath(n.FilePath), idx.repoPrefix
+		out = append(out, &c)
+	}
+	return out
+}
+
+// linksToAddedTypes moves the member_of links that wait on the extractor's
+// target in the other files of a package to the type the batch adds there. It
+// lists the repository's file paths, so it runs only for a batch that adds a
+// Go type.
+func (o *goTypeOwners) linksToAddedTypes() []graph.EdgeReindex {
+	byDir := make(map[string][]*graph.Node)
+	repoSet := make(map[string]struct{})
+	for key, n := range o.added {
+		if n != nil {
+			byDir[key.dir] = append(byDir[key.dir], n)
+			repoSet[n.RepoPrefix] = struct{}{}
+		}
+	}
+	if len(byDir) == 0 {
+		return nil
+	}
+	repos := sortedStringKeys(repoSet)
+	if _, unprefixed := repoSet[""]; unprefixed {
+		repos = nil // the store's only repository
+	}
+	// The target the extractor gives the type's methods in each other file.
+	owners := make(map[string]*graph.Node)
+	var waiting []string
+	for file := range graph.FileNodeIdentitiesSeq(o.g, repos) {
+		if !strings.HasSuffix(file.FilePath, ".go") {
+			continue
+		}
+		for _, n := range byDir[path.Dir(filepath.ToSlash(file.FilePath))] {
+			id := file.FilePath + "::" + n.Name
+			if _, replaced := o.evicted[id]; !replaced && id != n.ID && file.RepoPrefix == n.RepoPrefix {
+				owners[id] = n
+				waiting = append(waiting, id)
+			}
+		}
+	}
+	if len(waiting) == 0 {
+		return nil
+	}
+	// A package that declares the type twice (once per platform, say) has no
+	// single owner to give the links to.
+	twice := make(map[*graph.Node]struct{})
+	for id := range graph.LookupExistingNodeIDs(o.g, waiting) {
+		twice[owners[id]] = struct{}{}
+	}
+	in := o.g.GetInEdgesByNodeIDs(waiting)
+	var moves []graph.EdgeReindex
+	for _, id := range waiting {
+		owner := owners[id]
+		if _, ambiguous := twice[owner]; ambiguous {
+			continue
+		}
+		for _, edge := range in[id] {
+			if edge == nil || edge.Kind != graph.EdgeMemberOf || edge.To != id {
+				continue
+			}
+			if _, reparsed := o.evicted[edge.From]; reparsed {
+				continue
+			}
+			moves = append(moves, graph.EdgeReindex{Edge: edge, OldTo: id})
+			edge.To = owner.ID
+		}
+	}
+	return moves
+}
+
+// keepMethodOwners points a replaced file's member_of links at the owner they
+// had before the save, where the extractor named a type the file does not
+// declare. It spares the save a wrong row and the pass that corrects it. known
+// returns a set that has those of the given nodes that exist after the save.
+//
+// Only a save that replaces the file's rows may call it. One that moves them
+// in place compares its links with the stored ones first, and leaves the rows
+// inferred from the file at their old lines: a file whose methods belong to a
+// type elsewhere must go on failing that comparison.
+func keepMethodOwners(edges []*graph.Edge, reuse map[reuseKey]*reuseVal, known func(ids []string) map[string]struct{}) {
+	if len(reuse) == 0 {
+		return
+	}
+	owners := make(map[*graph.Edge]*reuseVal)
+	var ids []string
+	for _, e := range edges {
+		if e == nil || e.Kind != graph.EdgeMemberOf || e.FilePath == "" {
+			continue
+		}
+		name, own := strings.CutPrefix(e.To, e.FilePath+"::")
+		if !own {
+			continue
+		}
+		prior := reuse[reuseKey{from: e.From, kind: e.Kind, recv: edgeReceiverType(e), qualifier: edgeBindingQualifier(e).reuseKey(), name: name}]
+		if prior != nil && prior.to != e.To {
+			owners[e] = prior
+			ids = append(ids, e.To, prior.to)
+		}
+	}
+	if len(owners) == 0 {
+		return
+	}
+	exists := known(ids)
+	for e, prior := range owners {
+		if _, declared := exists[e.To]; declared {
+			continue
+		}
+		if _, there := exists[prior.to]; there {
+			applyReuseVal(e, prior)
+		}
+	}
+}

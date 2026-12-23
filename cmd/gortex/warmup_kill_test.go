@@ -57,7 +57,7 @@ func TestHelperWarmupKillChild(t *testing.T) {
 	cm, err := config.NewConfigManager(os.Getenv(warmupKillConfigEnv))
 	require.NoError(t, err)
 	reg := parser.NewRegistry()
-	reg.Register(languages.NewGoExtractor())
+	languages.RegisterAll(reg)
 	idx := indexer.New(store, reg, config.Default().Index, logger)
 	mi := indexer.NewMultiIndexer(store, reg, idx.Search(), cm, logger)
 	state := &daemonState{graph: store, indexer: idx, multiIndexer: mi, configManager: cm}

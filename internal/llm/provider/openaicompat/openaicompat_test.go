@@ -242,6 +242,183 @@ func TestComplete_HandlesNonJSONAndTopLevelGatewayErrors(t *testing.T) {
 	}
 }
 
+func TestComplete_ReportsErrorInOKResponse(t *testing.T) {
+	cases := []struct {
+		name string
+		body string
+		want string
+	}{
+		{
+			name: "numeric code",
+			body: `{"error":{"code":502,"message":"Provider disconnected"}}`,
+			want: "API error (status 200): 502: Provider disconnected",
+		},
+		{
+			name: "string code",
+			body: `{"error":{"code":"server_error","message":"Provider disconnected"}}`,
+			want: "API error (status 200): server_error: Provider disconnected",
+		},
+		{
+			name: "error on a partial choice",
+			body: `{"choices":[{"finish_reason":"error","error":{"code":502,"message":"Provider disconnected"},"message":{"content":"Partial"}}]}`,
+			want: "API error (status 200): 502: Provider disconnected",
+		},
+		{
+			name: "top-level error next to a partial choice",
+			body: `{"error":{"code":502,"message":"Provider disconnected"},"choices":[{"message":{"content":"Partial"}}]}`,
+			want: "API error (status 200): 502: Provider disconnected",
+		},
+		{
+			name: "error as a string",
+			body: `{"error":"Provider disconnected"}`,
+			want: "API error (status 200): Provider disconnected",
+		},
+		{
+			name: "zero code with a message",
+			body: `{"error":{"code":0,"message":"Provider disconnected"}}`,
+			want: "API error (status 200): 0: Provider disconnected",
+		},
+		{
+			name: "zero code with a type",
+			body: `{"error":{"code":0,"type":"server_error"}}`,
+			want: "API error (status 200): server_error",
+		},
+		{
+			name: "top-level zero code next to an error on the choice",
+			body: `{"error":{"code":0},"choices":[{"error":{"code":502,"message":"Provider disconnected"},"message":{"content":"Partial"}}]}`,
+			want: "API error (status 200): 502: Provider disconnected",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			calls := 0
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				calls++
+				_, _ = io.WriteString(w, tc.body)
+			}))
+			defer srv.Close()
+
+			p := newTestClient(srv.URL, SchemaPromptOnly)
+			res, err := p.Complete(context.Background(), llm.CompletionRequest{
+				Messages: []llm.Message{{Role: llm.RoleUser, Content: "ping"}},
+			})
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Errorf("got text %q, error %v; want error with %q", res.Text, err, tc.want)
+			}
+			if calls != 1 {
+				t.Errorf("calls = %d, want 1 (a reported error is not a hollow 200)", calls)
+			}
+		})
+	}
+}
+
+func TestComplete_NumericCodeNextToReply(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, `{"code":0,"message":"success","error":null,"choices":[{"finish_reason":"stop","message":{"content":"pong"}}]}`)
+	}))
+	defer srv.Close()
+
+	p := newTestClient(srv.URL, SchemaPromptOnly)
+	res, err := p.Complete(context.Background(), llm.CompletionRequest{
+		Messages: []llm.Message{{Role: llm.RoleUser, Content: "ping"}},
+	})
+	if err != nil || res.Text != "pong" {
+		t.Fatalf("got text %q, error %v; want the reply", res.Text, err)
+	}
+}
+
+func TestComplete_ZeroErrorCodeWithoutMessage(t *testing.T) {
+	cases := []struct {
+		name      string
+		status    int
+		body      string
+		wantText  string
+		wantErr   string
+		wantCalls int
+	}{
+		{
+			name:      "number next to a reply",
+			status:    http.StatusOK,
+			body:      `{"error":{"code":0},"choices":[{"message":{"content":"pong"}}]}`,
+			wantText:  "pong",
+			wantCalls: 1,
+		},
+		{
+			name:      "string next to a reply",
+			status:    http.StatusOK,
+			body:      `{"error":{"code":"0","message":""},"choices":[{"message":{"content":"pong"}}]}`,
+			wantText:  "pong",
+			wantCalls: 1,
+		},
+		{
+			name:      "on the choice",
+			status:    http.StatusOK,
+			body:      `{"choices":[{"error":{"code":0},"message":{"content":"pong"}}]}`,
+			wantText:  "pong",
+			wantCalls: 1,
+		},
+		{
+			name:      "no choices is a hollow 200",
+			status:    http.StatusOK,
+			body:      `{"error":{"code":0}}`,
+			wantErr:   "empty completion after 3 attempts",
+			wantCalls: 3,
+		},
+		{
+			name:      "error status is still an error",
+			status:    http.StatusBadGateway,
+			body:      `{"error":{"code":0},"choices":[{"message":{"content":"pong"}}]}`,
+			wantErr:   "API error (status 502): 0",
+			wantCalls: 1,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			calls := 0
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				calls++
+				w.WriteHeader(tc.status)
+				_, _ = io.WriteString(w, tc.body)
+			}))
+			defer srv.Close()
+
+			p := newTestClient(srv.URL, SchemaPromptOnly)
+			res, err := p.Complete(context.Background(), llm.CompletionRequest{
+				Messages: []llm.Message{{Role: llm.RoleUser, Content: "ping"}},
+			})
+			if tc.wantErr == "" && err != nil {
+				t.Errorf("unexpected error: %v", err)
+			}
+			if tc.wantErr != "" && (err == nil || !strings.Contains(err.Error(), tc.wantErr)) {
+				t.Errorf("error = %v, want %q", err, tc.wantErr)
+			}
+			if res.Text != tc.wantText {
+				t.Errorf("text = %q, want %q", res.Text, tc.wantText)
+			}
+			if calls != tc.wantCalls {
+				t.Errorf("calls = %d, want %d", calls, tc.wantCalls)
+			}
+		})
+	}
+}
+
+func TestComplete_NumericCodeInErrorStatus(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusPaymentRequired)
+		_, _ = io.WriteString(w, `{"error":{"code":402,"message":"Insufficient credits"}}`)
+	}))
+	defer srv.Close()
+
+	p := newTestClient(srv.URL, SchemaPromptOnly)
+	_, err := p.Complete(context.Background(), llm.CompletionRequest{
+		Messages: []llm.Message{{Role: llm.RoleUser, Content: "ping"}},
+	})
+	want := "API error (status 402): 402: Insufficient credits"
+	if err == nil || !strings.Contains(err.Error(), want) {
+		t.Fatalf("error %v, want %q", err, want)
+	}
+}
+
 func TestComplete_FinishReasonLengthPolicy(t *testing.T) {
 	t.Run("structured partial reply is rejected", func(t *testing.T) {
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

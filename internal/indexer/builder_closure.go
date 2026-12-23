@@ -164,9 +164,10 @@ const (
 // for, and which of the two fired is recorded on the report.
 //
 // Other sparse builds read an explicitly configured value directly. With no
-// configured value, automatic checkout commits and large dirty batches also
-// use the change-sized bound: truncating them prevents their safe reuse as a
-// parent. Ref views and legacy commit layers retain the flat default.
+// configured value, commit layers over a published base (automatic checkouts
+// and ref views) and large dirty batches also use the change-sized bound:
+// truncating them prevents their safe reuse as a parent, and leaves a ref view
+// incomplete. Legacy commit layers retain the flat default.
 func (b *SparseGenerationBuilder) builderClosureCap(req BuildRequest) (int, string) {
 	operator := b.Config.AffectedByReresolveMax
 	if req.Identity.GenerationKind == DedicatedBaseGenerationKind && req.Identity.BaseGenerationID > 0 {
@@ -181,15 +182,21 @@ func (b *SparseGenerationBuilder) builderClosureCap(req BuildRequest) (int, stri
 	if operator > 0 {
 		return operator, ClosureCapFromOperator
 	}
-	// The flat default can truncate either a checkout's committed delta or
-	// a large working-tree batch. Neither can then be safely used as a chain
-	// parent. The explicit identity checks keep unrelated ref/legacy builds
-	// on their existing default. A one-file edit's cap is unchanged.
+	// The flat default can truncate a committed delta or a large working-tree
+	// batch. Neither can then be safely used as a chain parent, and a ref view
+	// is left incomplete. The explicit identity checks keep legacy builds on
+	// their existing default. A one-file edit's cap is unchanged.
 	checkoutCommit := req.Identity.GenerationKind == CommitLayerGenerationKind &&
 		req.Identity.OwnerKind == checkoutLayerOwnerKind &&
 		req.Identity.CheckoutID != "" && req.Identity.BaseGenerationID > 0
-	if req.Identity.GenerationKind == DirtyLayerGenerationKind || checkoutCommit {
-		if sized := builderCommittedBaseClosureCap(len(req.Changes)); sized > defaultAffectedByMax {
+	refCommit := req.Identity.GenerationKind == CommitLayerGenerationKind &&
+		req.Identity.OwnerKind == refViewOwnerKind && req.Identity.BaseGenerationID > 0
+	if req.Identity.GenerationKind == DirtyLayerGenerationKind || checkoutCommit || refCommit {
+		changed := len(req.Changes)
+		if checkoutCommit && req.rejectTruncatedClosure {
+			changed = req.closureBudgetChanges
+		}
+		if sized := builderCommittedBaseClosureCap(changed); sized > defaultAffectedByMax {
 			return sized, ClosureCapFromChangeSized
 		}
 	}
@@ -453,6 +460,9 @@ func (b *SparseGenerationBuilder) affectedClosureContext(
 	if err := b.collectDependents(ctx, req, seedNodeIDs.reverse, dependents); err != nil {
 		return nil, err
 	}
+	if err := b.collectGoModDependents(ctx, req, seedNodeIDs.goMod, dependents); err != nil {
+		return nil, err
+	}
 	clock.lap("closure_dependents")
 	// A changed file's clone counterparts are dependents: a body edit can make
 	// or break a near-duplicate pair whose other half is recorded in the
@@ -501,7 +511,11 @@ func (b *SparseGenerationBuilder) affectedClosureContext(
 		fields := append([]zap.Field{
 			zap.String("repo", req.RepoPrefix),
 		}, closureTruncationLogFields(*report)...)
-		b.Logger.Warn("indexer: sparse generation closure truncated", fields...)
+		if req.rejectTruncatedClosure {
+			b.Logger.Debug("indexer: sparse generation closure truncated (declined before write)", fields...)
+		} else {
+			b.Logger.Warn("indexer: sparse generation closure truncated", fields...)
+		}
 	}
 	return closure, nil
 }
@@ -2346,8 +2360,19 @@ func (b *SparseGenerationBuilder) collectDependents(
 	if len(seedNodeIDs) == 0 {
 		return nil
 	}
+	return b.collectReferencingFiles(ctx, req, seedNodeIDs, req.Base.GetInEdgesByNodeIDs(seedNodeIDs), out)
+}
+
+// collectReferencingFiles is collectDependents over the seeds' incoming edges
+// a caller has read.
+func (b *SparseGenerationBuilder) collectReferencingFiles(
+	ctx context.Context,
+	req BuildRequest,
+	seedNodeIDs []string,
+	edgesByNode map[string][]*graph.Edge,
+	out map[string]struct{},
+) error {
 	sourceIDs := make(map[string]struct{})
-	edgesByNode := req.Base.GetInEdgesByNodeIDs(seedNodeIDs)
 	if err := ctx.Err(); err != nil {
 		return err
 	}

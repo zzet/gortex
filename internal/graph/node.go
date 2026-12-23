@@ -2,7 +2,9 @@ package graph
 
 import (
 	"iter"
+	"maps"
 	"path"
+	"slices"
 	"strings"
 	"time"
 )
@@ -304,6 +306,11 @@ const (
 // `kind:class`).
 func IsValidNodeKind(s string) bool {
 	return validNodeKinds[NodeKind(s)]
+}
+
+// NodeKinds returns every known node kind in a stable order.
+func NodeKinds() []NodeKind {
+	return slices.Sorted(maps.Keys(validNodeKinds))
 }
 
 var validNodeKinds = map[NodeKind]bool{
