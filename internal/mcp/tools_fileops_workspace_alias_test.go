@@ -1,11 +1,15 @@
+//go:build !gortex_mcp_sharded || gortex_mcp_shard2
+
 package mcp
 
 import (
 	"context"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 
+	mcplib "github.com/mark3labs/mcp-go/mcp"
 	"github.com/stretchr/testify/require"
 
 	"github.com/zzet/gortex/internal/pathkey"
@@ -22,7 +26,7 @@ func TestResolveFilePath_WorkspaceFolderAlias(t *testing.T) {
 	ctx := WithSessionCWD(context.Background(), workspace)
 
 	require.NoError(t, os.WriteFile(filepath.Join(workspace, "web", ".config"), []byte("x"), 0o644))
-	for _, file := range []string{"lib.go", "new.md"} {
+	for _, file := range []string{"lib.go", "new.md", "migrations/0001.py"} {
 		abs, rel, err := srv.resolveFilePath(ctx, ".config/"+file)
 		require.NoError(t, err)
 		require.Equal(t, filepath.Join(workspace, ".config", file), abs)
@@ -32,7 +36,39 @@ func TestResolveFilePath_WorkspaceFolderAlias(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "web/.config", rel)
 	_, _, err = srv.resolveFilePath(ctx, "lib.go")
-	require.Error(t, err)
+	require.ErrorIs(t, err, errPathUnresolved)
+
+	committed := withRequestView(ctx, &requestView{files: &refViewFiles{}})
+	_, _, err = srv.resolveFilePath(committed, ".config/lib.go")
+	require.ErrorIs(t, err, errPathUnresolved)
+
+	if runtime.GOOS == "windows" {
+		_, rel, err := srv.resolveFilePath(ctx, `.config\lib.go`)
+		require.NoError(t, err)
+		require.Equal(t, "app-config/lib.go", rel)
+	}
+
+	req := mcplib.CallToolRequest{}
+	req.Params.Arguments = map[string]any{"path": ".config/migrations/0001.py", "content": "x = 1\n"}
+	result, err := srv.handleWriteFile(ctx, req)
+	require.NoError(t, err)
+	require.False(t, result.IsError, "%+v", result.Content)
+	require.FileExists(t, filepath.Join(workspace, ".config", "migrations", "0001.py"))
+}
+
+func TestResolveFilePath_ExplicitPrefixPrecedesWorkspaceAlias(t *testing.T) {
+	srv, _ := newWorktreeMCPServer(t)
+	workspace := t.TempDir()
+	for name, prefix := range map[string]string{"web": "web-ui", "other": "web"} {
+		root := filepath.Join(workspace, name)
+		gitInitWorktreeRepo(t, root)
+		trackRepoPrefix(t, srv, map[string]any{"path": root, "name": prefix})
+	}
+	ctx := WithSessionCWD(context.Background(), workspace)
+	abs, rel, err := srv.resolveFilePath(ctx, "web/lib.go")
+	require.NoError(t, err)
+	require.Equal(t, filepath.Join(workspace, "other", "lib.go"), abs)
+	require.Equal(t, "web/lib.go", rel)
 }
 
 // The folder myproj is tracked as org-myproj and also holds a myproj/ package.
@@ -62,9 +98,8 @@ func TestResolveFilePath_WorkspaceFolderAliasCollision(t *testing.T) {
 		linked := WithSessionCWD(ctx, link)
 		_, _, err := srv.resolveFilePath(linked, "myproj/both.py")
 		require.ErrorIs(t, err, errPathUnresolved)
-		_, rel, err := srv.resolveFilePath(linked, "myproj/lib.go")
-		require.NoError(t, err)
-		require.Equal(t, "org-myproj/lib.go", rel)
+		_, _, err = srv.resolveFilePath(linked, "myproj/lib.go")
+		require.ErrorIs(t, err, errPathUnresolved)
 	})
 
 	for name, path := range map[string]string{
@@ -88,10 +123,23 @@ func TestResolveFilePath_WorkspaceFolderAliasCollision(t *testing.T) {
 	})
 
 	t.Run("only the folder file exists", func(t *testing.T) {
-		abs, rel, err := srv.resolveFilePath(ctx, "myproj/lib.go")
+		_, _, err := srv.resolveFilePath(ctx, "myproj/lib.go")
+		require.ErrorIs(t, err, errPathUnresolved)
+	})
+
+	t.Run("write cannot overwrite the existing alias", func(t *testing.T) {
+		note := filepath.Join(root, "README.md")
+		require.NoError(t, os.WriteFile(note, []byte("original"), 0o644))
+		req := mcplib.CallToolRequest{}
+		req.Params.Arguments = map[string]any{"path": "myproj/README.md", "content": "replacement"}
+		result, err := srv.handleWriteFile(ctx, req)
 		require.NoError(t, err)
-		require.Equal(t, resolvePath(t, filepath.Join(root, "lib.go")), resolvePath(t, abs))
-		require.Equal(t, "org-myproj/lib.go", rel)
+		require.True(t, result.IsError)
+		require.Contains(t, extractTextFromContent(t, result.Content), errPathUnresolved.Error())
+		data, err := os.ReadFile(note)
+		require.NoError(t, err)
+		require.Equal(t, "original", string(data))
+		require.NoFileExists(t, filepath.Join(pkg, "README.md"))
 	})
 }
 

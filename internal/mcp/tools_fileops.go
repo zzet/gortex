@@ -54,6 +54,7 @@ var errPathAmbiguousCheckout = errors.New("path exists in more than one active c
 //   - absolute paths (still confined: refused if outside every repo root)
 //   - repo-prefixed paths (e.g. "gortex/internal/foo.go" in multi-repo mode)
 //   - repo-prefixed paths into a sibling linked worktree, read from the session directory
+//   - unambiguous paths starting with a tracked folder in the session directory
 //   - paths relative to the single indexer's root (single-repo mode only)
 //
 // Returns the absolute path, the repo-relative form for session
@@ -228,7 +229,7 @@ func (s *Server) resolveFilePath(ctx context.Context, rawPath string) (absPath, 
 // workspaceFolderPath reads an unprefixed path from the session directory, where a folder can differ from its graph name (.config, app-config).
 func (s *Server) workspaceFolderPath(ctx context.Context, repos multiRepoLookup, rawPath string) (abs, rel string, ok bool, err error) {
 	cwd := SessionCWDFromContext(ctx)
-	if !filepath.IsAbs(cwd) || !filepath.IsLocal(rawPath) {
+	if requestReadsCommittedTree(ctx) || !filepath.IsAbs(cwd) || !filepath.IsLocal(rawPath) {
 		return "", "", false, nil
 	}
 	first, suffix, separated := strings.Cut(filepath.ToSlash(filepath.Clean(rawPath)), "/")
@@ -278,8 +279,8 @@ func (s *Server) workspaceFolderPath(ctx context.Context, repos multiRepoLookup,
 		if otherExists && !literalExists {
 			return "", "", false, nil
 		}
-		// The writer can create missing subdirectories under a competing package.
-		if otherExists || (!literalExists && isDir(filepath.Join(otherRoot, first))) {
+		// An existing alias file must never turn a package write into an overwrite.
+		if otherExists || isDir(filepath.Join(otherRoot, first)) {
 			ambiguous = other
 		}
 	}
