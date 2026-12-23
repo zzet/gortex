@@ -10,6 +10,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/zzet/gortex/internal/graph/store_sqlite"
 	"github.com/zzet/gortex/internal/search/trigram"
 	"github.com/zzet/gortex/internal/viewmetrics"
 )
@@ -140,18 +141,23 @@ func TestTextSearchFirstOnParkedCheckoutWaitsForResume(t *testing.T) {
 	t.Run("refused at once when nothing is coming back", func(t *testing.T) {
 		f, id, query := parked(t, "text-park-gone")
 		defer f.close()
-		// Draining the parked record is what every teardown does; with no
-		// record, park or activation left, nothing will serve the checkout.
+		// Draining the parked record is what every teardown does, and the
+		// teardown's catalog row says the checkout is on its way out; with no
+		// record, park or activation left, nothing will serve the checkout. (A
+		// drained checkout whose row stays ready and routed is started by the
+		// search instead: checkout_text_search_dormant_test.go.)
+		setCheckoutState(t, f.lifecycleFixture, id, store_sqlite.CheckoutStateForgetting)
 		f.lc.coordMu.Lock()
 		record := f.lc.detachParkedLocked(id, "")
 		f.lc.coordMu.Unlock()
 		require.NotNil(t, record)
 		f.lc.drainParkedCheckout(record)
 		started := time.Now()
-		matches, served, err := f.lc.GrepCheckout(t.Context(), query)
+		answer, err := f.lc.SearchCheckoutText(t.Context(), query)
 		require.NoError(t, err)
-		require.False(t, served)
-		require.Empty(t, matches)
+		require.False(t, answer.Served)
+		require.Empty(t, answer.Matches)
+		require.Equal(t, searchStopUntracking, answer.Unserved)
 		require.Less(t, time.Since(started), time.Second, "a checkout nothing is bringing back was waited for")
 	})
 }

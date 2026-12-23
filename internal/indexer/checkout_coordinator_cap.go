@@ -2,6 +2,7 @@ package indexer
 
 import (
 	"context"
+	"fmt"
 	"math"
 	"runtime/debug"
 	"sort"
@@ -11,6 +12,7 @@ import (
 
 	"go.uber.org/zap"
 
+	"github.com/zzet/gortex/internal/graph/store_sqlite"
 	"github.com/zzet/gortex/internal/graphview"
 	"github.com/zzet/gortex/internal/platform"
 	"github.com/zzet/gortex/internal/runtimeactivity"
@@ -199,7 +201,23 @@ type coordinatorCapState struct {
 	// routeReady replaces the catalog route read (test seam; nil reads the
 	// catalog).
 	routeReady func(ctx context.Context, checkoutID string) bool
+	// searchAdmission replaces the catalog reads a search's activation is
+	// decided on (searchCatalogVerdict; test seam, nil reads the catalog).
+	searchAdmission func(ctx context.Context, checkoutID string) (qualifies bool, stop string)
+	// activationFences holds the checkouts a deliberate stop in progress keeps
+	// every activation from starting a coordinator for, with the stop's reason
+	// (fenceActivation). Guarded by coordMu.
+	activationFences map[string]*activationFence
+	// searchWait overrides checkoutTextResumeWait when positive; a negative value
+	// turns the search's start-and-wait off (SetSearchActivationWait).
+	searchWait atomic.Int64
 }
+
+// activateForTextSearch is how a text search asks for a coordinator, for a
+// parked checkout or a routed one with none (coordinatorForText); a variable
+// so a test can observe the request without building one. The default, like
+// every activation, refuses a checkout a stop has fenced.
+var activateForTextSearch = (*CheckoutLifecycle).activateForSearch
 
 // wakeParker asks the park loop for a pass. It never blocks, and does
 // nothing when the loop is not running.
@@ -399,4 +417,237 @@ func (c *CheckoutCoordinator) capBusy() string {
 		}
 	}
 	return ""
+}
+
+// Why a search of a checkout with no coordinator went unserved, as clauses a
+// refusal appends to "nothing indexes its working copy for text search".
+const (
+	searchUnservedClosing  = "the daemon is shutting down"
+	searchUnservedStopped  = "its coordinator stopped before it sampled the working copy"
+	searchUnservedDeadline = "the request's deadline ended the wait for its coordinator"
+	searchUnservedNotUp    = "its coordinator did not start"
+
+	// Deliberate stops: the search answers at once and starts nothing.
+	searchStopUntracked     = "the checkout is no longer tracked"
+	searchStopUntracking    = "the checkout is being untracked"
+	searchStopRetiring      = "the checkout's repository is being retired"
+	searchStopRemoved       = "the checkout's working copy is unavailable or being removed"
+	searchStopRouteRetired  = "the checkout's route was retired"
+	searchStopDemoting      = "the checkout is being demoted"
+	searchStopModeChanging  = "the checkout's mode is changing"
+	searchStopPrimaryMoving = "the checkout's family is moving to another primary"
+)
+
+// activationFence is one checkout's fence: the stop's reason, and how many stops
+// hold it.
+type activationFence struct {
+	why   string
+	holds int
+}
+
+// fenceActivation keeps every activation path from starting a coordinator for
+// any of checkoutIDs until the returned release runs. A search that arrives
+// answers at once with why, and one already waiting gives up with it.
+//
+// The fence is read under coordMu twice: where an activation is admitted
+// (beginCheckoutActivation), and where the coordinator it built is installed
+// (installFencedCoordinatorAtHead). An activation admitted before the fence
+// is therefore refused at its install and closes what it built, so the stop
+// that holds the fence is the only thing that installs a coordinator for the
+// checkout while it does; its own installs do not read the fence.
+func (l *CheckoutLifecycle) fenceActivation(checkoutIDs []string, why string) func() {
+	if l == nil || len(checkoutIDs) == 0 {
+		return func() {}
+	}
+	l.coordMu.Lock()
+	if l.capState.activationFences == nil {
+		l.capState.activationFences = map[string]*activationFence{}
+	}
+	for _, id := range checkoutIDs {
+		fence := l.capState.activationFences[id]
+		if fence == nil {
+			fence = &activationFence{why: why}
+			l.capState.activationFences[id] = fence
+		}
+		fence.holds++
+	}
+	l.coordMu.Unlock()
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			l.coordMu.Lock()
+			defer l.coordMu.Unlock()
+			for _, id := range checkoutIDs {
+				if fence := l.capState.activationFences[id]; fence != nil {
+					if fence.holds--; fence.holds <= 0 {
+						delete(l.capState.activationFences, id)
+					}
+				}
+			}
+		})
+	}
+}
+
+// SetSearchActivationWait replaces how long a text search waits for the
+// coordinator it starts. A negative wait turns the start-and-wait off: a
+// checkout with no coordinator answers at once that nothing indexes it. It is
+// for fixtures that route a checkout over a directory no coordinator can
+// sample; zero restores the default.
+func (l *CheckoutLifecycle) SetSearchActivationWait(wait time.Duration) {
+	if l == nil {
+		return
+	}
+	l.capState.searchWait.Store(int64(wait))
+}
+
+// searchActivationWait is the bound of a search's wait, and false when the
+// start-and-wait is off.
+func (l *CheckoutLifecycle) searchActivationWait() (time.Duration, bool) {
+	switch wait := time.Duration(l.capState.searchWait.Load()); {
+	case wait < 0:
+		return 0, false
+	case wait > 0:
+		return wait, true
+	case l.textResumeWait > 0:
+		return l.textResumeWait, true
+	default:
+		return checkoutTextResumeWait, true
+	}
+}
+
+// activateForSearch is ActivateCheckout for a search. A fenced checkout's
+// activation is refused at admission, as every activation's is.
+func (l *CheckoutLifecycle) activateForSearch(checkoutID, reason string) bool {
+	return l.ActivateCheckout(checkoutID, reason)
+}
+
+// activationStopLocked is the in-memory half of a deliberate stop: a lifecycle
+// that is closing, or a fence. Callers hold coordMu.
+func (l *CheckoutLifecycle) activationStopLocked(checkoutID string) string {
+	if l.coordinatorClosing {
+		return searchUnservedClosing
+	}
+	if fence := l.capState.activationFences[checkoutID]; fence != nil {
+		return fence.why
+	}
+	return ""
+}
+
+// searchStopInMemory is activationStopLocked plus the repository admission
+// shutdown, which has a lock of its own.
+func (l *CheckoutLifecycle) searchStopInMemory(checkoutID string) string {
+	l.coordMu.Lock()
+	stop := l.activationStopLocked(checkoutID)
+	l.coordMu.Unlock()
+	if stop != "" {
+		return stop
+	}
+	l.repositoryAdmissionMu.Lock()
+	closed := l.repositoryAdmissionsClosed
+	l.repositoryAdmissionMu.Unlock()
+	if closed {
+		return searchUnservedClosing
+	}
+	return ""
+}
+
+// searchStopNow reports a deliberate stop of checkoutID from memory and from
+// the catalog. A search re-checks it after every step it took without a lock,
+// so a stop that lands while it waits still wins.
+func (l *CheckoutLifecycle) searchStopNow(ctx context.Context, checkoutID string) string {
+	if stop := l.searchStopInMemory(checkoutID); stop != "" {
+		return stop
+	}
+	_, stop := l.searchCatalogVerdict(ctx, checkoutID)
+	return stop
+}
+
+// searchCatalogVerdict reads the rows a search's activation is decided on.
+// stop names a deliberate stop the catalog records: the checkout is gone or
+// on its way out, its mode is moving, its route was retired, or its
+// repository is being retired. qualifies reports a routed checkout a search
+// may start: ready, served automatically, and with a route that serves both
+// slots, which is the route the search reads next. Neither is a checkout the
+// selection path is still building; a read error is neither too.
+func (l *CheckoutLifecycle) searchCatalogVerdict(ctx context.Context, checkoutID string) (qualifies bool, stop string) {
+	if probe := l.capState.searchAdmission; probe != nil {
+		return probe(ctx, checkoutID)
+	}
+	if l.catalog == nil {
+		return false, ""
+	}
+	checkout, found, err := l.catalog.GetCheckout(ctx, checkoutID)
+	if err != nil {
+		return false, ""
+	}
+	if !found {
+		return false, searchStopUntracked
+	}
+	if stop := checkoutSearchStop(checkout); stop != "" {
+		return false, stop
+	}
+	route, found, err := l.catalog.GetCheckoutRoute(ctx, checkoutID)
+	if err != nil || !found {
+		return false, ""
+	}
+	if route.State == store_sqlite.RouteRetired {
+		return false, searchStopRouteRetired
+	}
+	if route.GraphID != "" {
+		l.repositoryAdmissionMu.Lock()
+		closing := l.repositoryClosing[route.GraphID] != nil
+		l.repositoryAdmissionMu.Unlock()
+		if closing {
+			return false, searchStopRetiring
+		}
+		graph, found, err := l.catalog.GetDedicatedGraph(ctx, route.GraphID)
+		if err == nil && found && graph.State == store_sqlite.DedicatedGraphClosing {
+			return false, searchStopRetiring
+		}
+	}
+	return checkout.EffectiveMode == store_sqlite.CheckoutModeAutomatic && graphview.RouteReady(route), ""
+}
+
+// checkoutSearchStop names the deliberate stop a checkout row records, or ""
+// for a ready row with no mode change in flight.
+func checkoutSearchStop(checkout store_sqlite.Checkout) string {
+	switch checkout.State {
+	case store_sqlite.CheckoutStateForgetting:
+		return searchStopUntracking
+	case store_sqlite.CheckoutStatePrimaryClosureRetiring:
+		return searchStopRetiring
+	case store_sqlite.CheckoutStateRemovalGrace, store_sqlite.CheckoutStateAvailabilityGrace,
+		store_sqlite.CheckoutStateUnavailable:
+		return searchStopRemoved
+	case store_sqlite.CheckoutStateDemoting:
+		return searchStopDemoting
+	case store_sqlite.CheckoutStateReconciling:
+		return searchStopModeChanging
+	}
+	if checkout.ActiveIntentTransitionID != "" || checkout.DesiredMode != checkout.EffectiveMode {
+		return searchStopModeChanging
+	}
+	return ""
+}
+
+// searchStartFailure says why an activation a search asked for left no
+// coordinator, with the recorded start failure when there is one.
+func (l *CheckoutLifecycle) searchStartFailure(checkoutID string) string {
+	l.coordinatorStartMu.Lock()
+	failure, found := l.coordinatorStartFailures[checkoutID]
+	l.coordinatorStartMu.Unlock()
+	if found && failure.Reason != "" {
+		return searchUnservedNotUp + ": " + failure.Reason
+	}
+	return searchUnservedNotUp
+}
+
+// searchWaitExpired says which bound ended a wait: the caller's deadline, or
+// the search's own.
+func searchWaitExpired(ctx context.Context, bound time.Duration) string {
+	if ctx.Err() != nil {
+		return searchUnservedDeadline
+	}
+	return fmt.Sprintf("its coordinator was started for this search but had not sampled "+
+		"the working copy after %s; retry shortly", bound)
 }
