@@ -184,7 +184,52 @@ func TestGoImportOfTrackedRepositoryIgnoresOwnFolder(t *testing.T) {
 	require.Equal(t, []string{"library/config/config.go"}, goImportTargets(g, "a/main.go"))
 }
 
-func goImportTargets(g graph.Store, file string) []string {
+// An incremental build sees only part of the repository, and must still reach
+// the bindings a clean index gives.
+func TestGoImportBindingSurvivesIncrementalBuild(t *testing.T) {
+	const importer = `package app
+
+import (
+	_ "database/sql"
+	_ "example.test/app/internal/mcp"
+	_ "example.test/lib/config"
+	_ "github.com/mark3labs/mcp-go/mcp"
+)
+`
+	before := map[string]string{
+		"go.mod": "module example.test/app\n\ngo 1.23\n\nrequire github.com/mark3labs/mcp-go v0.43.0\n" +
+			"\nreplace example.test/lib => ./forks/lib\n",
+		"main.go":                  importer,
+		"config/config.go":         "package config\n",
+		"internal/mcp/server.go":   "package mcp\n",
+		"internal/sql/sql.go":      "package sql\n",
+		"forks/lib/go.mod":         "module example.test/fork\n",
+		"forks/lib/config/load.go": "package config\n",
+	}
+	want := []string{
+		"dep::github.com/mark3labs/mcp-go",
+		"external::database/sql",
+		builderRepoPrefix + "/forks/lib/config/load.go",
+		builderRepoPrefix + "/internal/mcp/server.go",
+	}
+	for _, tc := range []struct {
+		name, importer, edited, body string
+	}{
+		{"importer edited", "main.go", "main.go", importer + "\nfunc Added() {}\n"},
+		{"importer added", "extra.go", "extra.go", importer},
+		{"imported package edited", "main.go", "forks/lib/config/load.go", "package config\n\nfunc Load() {}\n"},
+		{"same-named folder edited", "main.go", "internal/sql/sql.go", "package sql\n\nfunc Open() {}\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := buildClosureCase(t, before, with(before, tc.edited, tc.body))
+			file := builderRepoPrefix + "/" + tc.importer
+			require.ElementsMatch(t, want, goImportTargets(c.flat, file), "clean index")
+			require.ElementsMatch(t, want, goImportTargets(c.composed, file), "incremental build")
+		})
+	}
+}
+
+func goImportTargets(g graph.Reader, file string) []string {
 	var targets []string
 	for _, edge := range g.GetOutEdges(file) {
 		if edge.Kind == graph.EdgeImports {
