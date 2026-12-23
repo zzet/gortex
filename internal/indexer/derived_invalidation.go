@@ -1,6 +1,7 @@
 package indexer
 
 import (
+	"slices"
 	"sort"
 	"strings"
 
@@ -82,6 +83,59 @@ func (p DerivedInvalidationPlan) hierarchyUnchanged() bool {
 		}
 	}
 	return true
+}
+
+// hierarchyUnchangedByBoth is the files whose hierarchy neither of two
+// successive plans changed.
+func hierarchyUnchangedByBoth(first, second DerivedInvalidationPlan) []string {
+	var out []string
+	for _, f := range appendUniqueSorted(first.HierarchyUnchanged, second.HierarchyUnchanged...) {
+		if (slices.Contains(first.HierarchyUnchanged, f) || !slices.Contains(first.Files, f)) &&
+			(slices.Contains(second.HierarchyUnchanged, f) || !slices.Contains(second.Files, f)) {
+			out = append(out, f)
+		}
+	}
+	return out
+}
+
+// rederiveUncovered widens p so that every derived row its re-parsed files
+// lost comes back. The eviction took the rows, and the flags say only what
+// changed: a save that changed nothing a family reads relies on prior to put
+// that family's rows back. Without a prior for all the files (a retry or a
+// later save joined the mutation), the families are derived in full.
+//
+// It also names the types whose hierarchy the files' methods belong to: a
+// type can be declared in a file the mutation never touched.
+func (p DerivedInvalidationPlan) rederiveUncovered(g graph.Store, prior *capabilityPrior) DerivedInvalidationPlan {
+	if len(p.structuralFiles) == 0 {
+		return p
+	}
+	covered := prior.covers(p.Files)
+	if !covered {
+		p.Flags |= DerivedInvalidatesRuntime
+	}
+	if covered && (p.hierarchyUnchanged() || !p.Flags.Has(DerivedInvalidatesDeclarations) && len(prior.hierarchy) == 0) {
+		return p
+	}
+	p.Flags |= DerivedInvalidatesDeclarations
+	var methods []string
+	for _, nodes := range g.GetFileNodesByPaths(p.structuralFiles) {
+		for _, node := range nodes {
+			if node != nil && node.Kind == graph.KindMethod {
+				methods = append(methods, node.ID)
+			}
+		}
+	}
+	var owners []string
+	for _, edges := range g.GetOutEdgesByNodeIDs(methods) {
+		for _, edge := range edges {
+			if edge != nil && edge.Kind == graph.EdgeMemberOf && !graph.IsUnresolvedTarget(edge.To) {
+				owners = append(owners, edge.To)
+			}
+		}
+	}
+	p.TypeIDs = appendUniqueSorted(p.TypeIDs, owners...)
+	return p
 }
 
 func (p DerivedInvalidationPlan) Empty() bool {

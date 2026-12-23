@@ -32,7 +32,9 @@ type FnValuePrior struct {
 	// resolution inputs; conflicting inputs under one key are
 	// fnValueInputsConflict.
 	candidates map[string]string
-	// registrations is, per candidate key, the registrations it landed.
+	// registrations is, per candidate key, the registrations it landed and the
+	// promoted reads that may have kept one from being stored
+	// (fnValuePromotedReads).
 	registrations map[string][]*graph.Edge
 	// callables is, per name, the function/method identities the files
 	// defined.
@@ -62,14 +64,64 @@ func fnValueGroupKey(file, name string, edge *graph.Edge) string {
 // fnValueRegistrarNamed reports whether a registering function's identity
 // ends in name (the gate's self-exclusion can then apply to it).
 func fnValueRegistrarNamed(from, name string) bool {
-	last := from
-	if i := strings.LastIndex(last, "::"); i >= 0 {
-		last = last[i+2:]
+	return fnValueIDName(from) == name
+}
+
+// fnValueIDName is the last segment of a function/method identity.
+func fnValueIDName(id string) string {
+	if i := strings.LastIndex(id, "::"); i >= 0 {
+		id = id[i+2:]
 	}
-	if i := strings.LastIndex(last, "."); i >= 0 {
-		last = last[i+1:]
+	if i := strings.LastIndex(id, "."); i >= 0 {
+		id = id[i+1:]
 	}
-	return last == name
+	return id
+}
+
+// fnValueReadSite is a line of a registering function and a name it uses there.
+type fnValueReadSite struct {
+	line int
+	name string
+}
+
+// fnValuePromotedReads indexes a registering function's reference rows other
+// than the gate's own. `use(Handle)` is also a read the resolver promotes to a
+// reference, under the identity of the registration. SQLite keeps the row it
+// has, so such a value has no registration in the prior although it binds.
+func fnValuePromotedReads(graphPath string, out []*graph.Edge) map[fnValueReadSite][]*graph.Edge {
+	reads := make(map[fnValueReadSite][]*graph.Edge)
+	for _, edge := range out {
+		if edge == nil || edge.Kind != graph.EdgeReferences || edge.FilePath != graphPath ||
+			graph.IsUnresolvedTarget(edge.To) || isFnValueRegistration(edge) {
+			continue
+		}
+		name := fnValueIDName(edge.To)
+		site := fnValueReadSite{line: edge.Line, name: name}
+		reads[site] = append(reads[site], edge)
+		// A duplicate declaration's identity ends in _L<line>.
+		if i := strings.LastIndex(name, "_L"); i > 0 {
+			site.name = name[:i]
+			reads[site] = append(reads[site], edge)
+		}
+	}
+	return reads
+}
+
+func isFnValueRegistration(edge *graph.Edge) bool {
+	via, _ := edge.Meta["via"].(string)
+	return via == fnValueRegistrationVia
+}
+
+// fnValueRegistrationIdentity is the identity a prior row to target has at the
+// candidate's current place.
+func fnValueRegistrationIdentity(candidate *graph.Edge, target string) graph.EdgeIdentity {
+	return graph.EdgeIdentity{
+		From:     candidate.From,
+		To:       target,
+		Kind:     graph.EdgeReferences,
+		FilePath: candidate.FilePath,
+		Line:     candidate.Line,
+	}
 }
 
 // NewFnValuePrior returns an empty prior for the files.
@@ -113,6 +165,7 @@ func (p *FnValuePrior) AddFile(graphPath string, nodes []*graph.Node, outByNode 
 			}
 			ids[node.ID] = struct{}{}
 		}
+		var reads map[fnValueReadSite][]*graph.Edge
 		for _, edge := range outByNode[node.ID] {
 			if edge == nil || edge.Meta == nil || edge.Kind != graph.EdgeReferences || edge.FilePath != graphPath {
 				continue
@@ -141,23 +194,30 @@ func (p *FnValuePrior) AddFile(graphPath string, nodes []*graph.Node, outByNode 
 				if fnValueRegistrarNamed(edge.From, name) {
 					g.selfRisk = true
 				}
+				if reads == nil {
+					reads = fnValuePromotedReads(graphPath, outByNode[node.ID])
+				}
+				for _, read := range reads[fnValueReadSite{line: edge.Line, name: name}] {
+					p.addRegistration(key, g, read)
+				}
 			case fnValueRegistrationVia:
-				c := *edge
-				p.registrations[key] = append(p.registrations[key], &c)
-				g := p.group(fnValueGroupKey(graphPath, name, edge))
-				dup := false
-				for _, r := range g.regs {
-					if r.To == c.To {
-						dup = true
-						break
-					}
-				}
-				if !dup {
-					g.regs = append(g.regs, &c)
-				}
+				p.addRegistration(key, p.group(fnValueGroupKey(graphPath, name, edge)), edge)
 			}
 		}
 	}
+}
+
+// addRegistration records a row a candidate landed, or the promoted read in
+// its place, under the candidate's key and its group.
+func (p *FnValuePrior) addRegistration(key string, g *fnValueGroup, edge *graph.Edge) {
+	c := *edge
+	p.registrations[key] = append(p.registrations[key], &c)
+	for _, r := range g.regs {
+		if r.To == c.To {
+			return
+		}
+	}
+	g.regs = append(g.regs, &c)
 }
 
 // Merge adds other's files to p.
@@ -319,6 +379,42 @@ func (p *FnValuePrior) reusable(edge *graph.Edge, name string, changed map[strin
 	}
 	fnValueGroupReused.Add(1)
 	return g.regs, true
+}
+
+// reusableRegistrations returns, per candidate index, the prior rows of every
+// candidate that is reusable. One whose registration gave way to a promoted
+// read stays reusable only while the save wrote that read again: once
+// `use(Handle)` became `fn := Handle`, nothing but the registration refers to
+// Handle, so the candidate is resolved.
+func (p *FnValuePrior) reusableRegistrations(g graph.Store, candidates []*graph.Edge, changed map[string]struct{}) map[int][]*graph.Edge {
+	reusable := make(map[int][]*graph.Edge, len(candidates))
+	var reads []graph.EdgeIdentity
+	for i, edge := range candidates {
+		name, _ := edge.Meta[metaFnValueName].(string)
+		regs, ok := p.reusable(edge, name, changed)
+		if !ok {
+			continue
+		}
+		reusable[i] = regs
+		for _, reg := range regs {
+			if !isFnValueRegistration(reg) {
+				reads = append(reads, fnValueRegistrationIdentity(edge, reg.To))
+			}
+		}
+	}
+	if len(reads) == 0 {
+		return reusable
+	}
+	current := findFrameworkEdgesByIdentities(g, reads)
+	for i, regs := range reusable {
+		for _, reg := range regs {
+			if !isFnValueRegistration(reg) && current[fnValueRegistrationIdentity(candidates[i], reg.To)] == nil {
+				delete(reusable, i)
+				break
+			}
+		}
+	}
+	return reusable
 }
 
 // fnValueGroupReused counts the candidates reused through their file's

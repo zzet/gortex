@@ -208,9 +208,9 @@ const walCopyMarkCheckPages = 256
 // walCopyPacingMark is the log size over which a pass is not paced by the
 // editing budget: the fold's mark, or the mark at which a pause ends (the
 // reclaim's pressure mark, or its hard cap if lower; hardCapBytes) when that
-// is lower. With the daemon's defaults both are 1 GiB. Below it the budget
-// applies, so a writer faster than the budget grows the log up to this mark,
-// where the copy runs at full speed.
+// is lower (512 MiB with the daemon's defaults). Below it the budget applies,
+// so a writer faster than the budget grows the log up to this mark, where the
+// copy runs at full speed.
 func walCopyPacingMark(hardCapBytes int64) int64 {
 	if hardCapBytes > 0 && hardCapBytes < chainFoldWALMark {
 		return hardCapBytes

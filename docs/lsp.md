@@ -482,6 +482,15 @@ budget weighs what eviction could reach before taking any of it, so a pair that
 would still not fit once every unheld pair was stopped leaves them all warm and
 skips its stage alone.
 
+The type check of a committed tree (the shared base, its advance, a commit
+layer) takes a slot from the same budget and gives it back when it ends. To get
+one it may stop unheld pairs the same way, least recently acquired first; a
+checkout stopped like that warms up again at its next edit. Held pairs and other
+committed trees' checks stay out of its reach, and when what is left does not
+free enough it is refused, and the base or layer is published with its
+type-checker results marked `incomplete`. Edits come first: one that needs the
+slot ends the committed tree's check and takes it.
+
 ## Enrichment cost model
 
 The resolution path (use 1 at the top of this page) runs as a batch

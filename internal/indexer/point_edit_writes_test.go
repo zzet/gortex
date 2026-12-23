@@ -23,6 +23,7 @@ import (
 
 type pointEditWriteFixture struct {
 	root    string
+	dbPath  string
 	store   *store_sqlite.Store
 	passive *sql.DB
 	mi      *MultiIndexer
@@ -180,12 +181,12 @@ func TestPointEditRowBudget(t *testing.T) {
 			t.Logf("add_func direct rows: %d", rows)
 			f.edit(t, name, f.sources[name])
 			f.checkpoint(t)
-			// First isolated baseline on Apple M5 Pro: hub 5607, leaf 292
-			// direct rows. Rounded ceilings leave small schema bookkeeping
-			// headroom while catching a return to broader row rewrites.
-			ceiling := int64(6000)
+			// The hub writes 7 direct rows, the leaf 185 (its 50 calls are
+			// resolved again). Rewriting the whole file took 5607 and 292;
+			// the ceilings leave headroom and catch a return to that.
+			ceiling := int64(50)
 			if name == "leaf00.go" {
-				ceiling = 350
+				ceiling = 230
 			}
 			require.LessOrEqual(t, rows, ceiling)
 		})

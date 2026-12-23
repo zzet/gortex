@@ -250,8 +250,7 @@ func TestIndex_BinarySkipTelemetry(t *testing.T) {
 
 	// The skip is a successful read: no failure row is recorded, so the
 	// file does not re-enter the failure-ledger retry path on the next
-	// reconcile. (fileIndexFailureError returns the errFileVersionChanged
-	// sentinel for a path with no ledger row — "nothing failed".)
+	// reconcile.
 	for _, graphPath := range idx.fileIndexFailurePaths() {
 		require.NotEqual(t, "raw_document_symbols.pkl", graphPath,
 			"a binary skip must not land in the failure ledger")

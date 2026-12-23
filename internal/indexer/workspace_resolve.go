@@ -3,6 +3,7 @@ package indexer
 import (
 	"context"
 	"errors"
+	"iter"
 	"path/filepath"
 	"slices"
 	"sort"
@@ -961,6 +962,97 @@ func (mi *MultiIndexer) resolveIncomingGoModulesTracked(repo string) (bool, erro
 	return changed, nil
 }
 
+// resolveReplacedReferences binds the links other repositories keep into repo
+// that were parked while its rows were replaced or while it was untracked. The
+// scan reads the unresolved rows that carry the parking mark.
+func (mi *MultiIndexer) resolveReplacedReferences(ctx context.Context, repo string) (changed bool, err error) {
+	if mi.graph == nil {
+		return false, nil
+	}
+	cr := mi.newCrossRepoResolver()
+	var page []*graph.Edge
+	flush := func() error {
+		stats := cr.ResolveReplacedReferences(page)
+		changed = changed || stats.Resolved > 0
+		page = page[:0]
+		if stats.WriteRefused {
+			return resolver.ErrReindexWriteRefused
+		}
+		return nil
+	}
+	for edge, err := range unresolvedEdgesWithMeta(ctx, mi.graph, graph.ReplacedTargetMeta) {
+		if err != nil {
+			return changed, err
+		}
+		if target, _ := graph.ReplacedTarget(edge); graph.RepoPrefixOfID(target) != repo {
+			continue
+		}
+		if page = append(page, edge); len(page) == 2048 {
+			if err := flush(); err != nil {
+				return changed, err
+			}
+		}
+	}
+	return changed, flush()
+}
+
+// rebindAfterFailedReplacement puts back the parked links into idx's repository
+// whose target survived a replacement that failed with cause. The others wait
+// for the next rebuild. It returns cause with any error of its own.
+func (idx *Indexer) rebindAfterFailedReplacement(cause error) error {
+	mi := idx.repositoryMutationOwner
+	if mi == nil {
+		return cause
+	}
+	_, err := mi.resolveReplacedReferences(context.Background(), idx.repoPrefix)
+	_, goErr := mi.resolveIncomingGoModulesTracked(idx.repoPrefix)
+	return errors.Join(cause, err, goErr)
+}
+
+// unresolvedEdgesWithMeta streams the unresolved edges whose metadata holds
+// key. An error ends the stream.
+func unresolvedEdgesWithMeta(ctx context.Context, store graph.Store, key string) iter.Seq2[*graph.Edge, error] {
+	return func(yield func(*graph.Edge, error) bool) {
+		has := func(e *graph.Edge) bool { return e != nil && e.Meta != nil && e.Meta[key] != nil }
+		pager, ok := store.(graph.UnresolvedEdgePager)
+		if !ok {
+			for e := range store.EdgesWithUnresolvedTarget() {
+				if err := ctx.Err(); err != nil {
+					yield(nil, err)
+					return
+				}
+				if has(e) && !yield(e, nil) {
+					return
+				}
+			}
+			return
+		}
+		scan, err := pager.BeginUnresolvedEdgeScan(ctx)
+		if err != nil {
+			yield(nil, err)
+			return
+		}
+		scan.MetaContains = key
+		var afterID int64
+		for {
+			page, err := pager.ReadUnresolvedEdgePage(ctx, scan, afterID, 2048, 16<<20)
+			if err != nil {
+				yield(nil, err)
+				return
+			}
+			for _, e := range page.Edges {
+				if has(e) && !yield(e, nil) {
+					return
+				}
+			}
+			if page.Exhausted || page.NextID <= afterID {
+				return
+			}
+			afterID = page.NextID
+		}
+	}
+}
+
 // postPublishGoModules keeps every full-index caller on the same module tail.
 // New providers need the revision sweep; re-indexes probe their definitions.
 func (mi *MultiIndexer) postPublishGoModules(ctx context.Context, idx *Indexer, newProvider bool) error {
@@ -975,6 +1067,11 @@ func (mi *MultiIndexer) postPublishGoModulesTracked(ctx context.Context, idx *In
 	}
 	if idx.deferResolve.Load() {
 		return changed, nil // the batch's shared pass owns resolution
+	}
+	replacedChanged, err := mi.resolveReplacedReferences(ctx, idx.repoPrefix)
+	changed = changed || replacedChanged
+	if err != nil {
+		return changed, err
 	}
 	incomingChanged, err := mi.resolveIncomingGoModulesTracked(idx.repoPrefix)
 	if incomingChanged {

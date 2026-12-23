@@ -28,8 +28,18 @@ const contractBoundaryKeysFileIndexDDL = `CREATE INDEX IF NOT EXISTS contract_bo
 // records. Keep the stamp scan's complete projection in a narrow index.
 const contractBoundaryStampIndexDDL = `CREATE INDEX IF NOT EXISTS contract_boundary_receipt_stamps ON generation_contract_boundary_receipt(view_gen,repo_prefix,checkout_id,file_path,fingerprint,source_fingerprint,accepted);`
 
+// Unaccepted receipts are rare on warm repositories. Keep a partial index over
+// accepted=0 so bounded unaccepted-receipt reads do not scan accepted rows as
+// repository size grows.
+const contractBoundaryUnacceptedIndexDDL = `CREATE INDEX IF NOT EXISTS contract_boundary_receipt_unaccepted ON generation_contract_boundary_receipt(view_gen,repo_prefix,checkout_id,file_path) WHERE accepted=0;`
+
 func createContractBoundaryStampIndex(tx *sql.Tx) error {
 	_, err := tx.Exec(contractBoundaryStampIndexDDL)
+	return err
+}
+
+func createContractBoundaryUnacceptedIndex(tx *sql.Tx) error {
+	_, err := tx.Exec(contractBoundaryUnacceptedIndexDDL)
 	return err
 }
 

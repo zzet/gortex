@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
@@ -348,7 +349,7 @@ func reconcilePrimaryContractBaselineWithAdmission(ctx context.Context, options 
 			return err
 		}
 	}
-	return admit(func(entry OutputMutationEntry) error {
+	accept := func(entry OutputMutationEntry) error {
 		err := options.MultiIndexer.withContractBaselineOutput(ctx, options.Store, repo, entry, func() error {
 			current, found, err := store.ContractInputStateContext(ctx, repo, "")
 			if err != nil {
@@ -356,6 +357,9 @@ func reconcilePrimaryContractBaselineWithAdmission(ctx context.Context, options 
 			}
 			if !found || !reflect.DeepEqual(current, pending) {
 				return graph.ErrContractProjectionStale
+			}
+			if options.MultiIndexer.catchupParked(repo) {
+				return errContractBaselineParked
 			}
 			next := pending
 			next.InputFingerprint = contractInputHash([]byte(pending.InputFingerprint + ":" + hex.EncodeToString(digest.Sum(nil))))
@@ -373,7 +377,28 @@ func reconcilePrimaryContractBaselineWithAdmission(ctx context.Context, options 
 			onAccepted()
 		}
 		return err
-	})
+	}
+	for {
+		if err := admit(accept); !errors.Is(err, errContractBaselineParked) {
+			return err
+		}
+		// The catch-up needs the lane, so wait for it without the lane.
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(contractRepairLanePoll):
+		}
+	}
+}
+
+// errContractBaselineParked holds a baseline's accept back while an edit's
+// relations are parked: an accepted header says they are final.
+var errContractBaselineParked = errors.New("contract baseline: relations are still being caught up")
+
+// catchupParked reports whether relations of repo wait for a later lane hold.
+func (mi *MultiIndexer) catchupParked(repo string) bool {
+	idx := mi.GetIndexer(repo)
+	return idx != nil && idx.catchup.parked()
 }
 
 // contractBaselineFileError names the file whose reconstruction failed, so a
