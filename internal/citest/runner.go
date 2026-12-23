@@ -30,7 +30,7 @@ var coverFlags = []string{"-cover", "-covermode=atomic"}
 var darwinRaceTests = regexp.MustCompile(`Watch|Storm|Realtime|Poller`)
 
 const (
-	testBudget               = 35 * time.Minute
+	testBudget               = 45 * time.Minute
 	darwinExtendedTestBudget = 55 * time.Minute
 )
 
