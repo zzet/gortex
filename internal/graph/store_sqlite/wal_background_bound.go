@@ -76,8 +76,9 @@ var (
 	walBoundMissCooldown = 30 * time.Second
 	// walBoundPaceBytesPerSecond is how fast paced writers may grow the log.
 	walBoundPaceBytesPerSecond int64 = 2 << 20
-	// walBoundPaceMax bounds the wait of one paced acquisition.
-	walBoundPaceMax = 2 * time.Second
+	// walBoundPaceMax bounds the wait of one paced write. A build commits up to
+	// about 36 MiB at once, which no wait of a second or two keeps to the pace.
+	walBoundPaceMax = walReclaimLaneBudget
 	// walBoundPoll is how often a waiting writer rechecks the log and the
 	// edit conditions.
 	walBoundPoll = 5 * time.Millisecond

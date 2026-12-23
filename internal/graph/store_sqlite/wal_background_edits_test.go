@@ -66,14 +66,19 @@ func TestWALBoundPacesWritersBehindALongReader(t *testing.T) {
 	load.finish()
 	require.NoError(t, load.firstErr())
 
-	// A paced writer holds nothing, and the end of its context ends the wait.
+	// After a large write the next one waits for seconds. It holds nothing, and
+	// the end of its context ends the wait.
 	walBoundPaceBytesPerSecond = 1
 	s.walBound.mu.Lock()
 	s.walBound.paceAt, s.walBound.paceFrom = time.Now(), WALWriteMark{Valid: true, Salt: s.WALWriteMark().Salt}
 	s.walBound.mu.Unlock()
-	ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
 	defer cancel()
-	require.ErrorIs(t, s.writeMu.LockContext(ctx), context.DeadlineExceeded)
+	err := s.writeMu.LockContext(ctx)
+	if err == nil {
+		s.writeMu.Unlock() // or the store could not close
+	}
+	require.ErrorIs(t, err, context.DeadlineExceeded)
 }
 
 // Edits that keep ending the wait do not keep the blocked reset quiet.
