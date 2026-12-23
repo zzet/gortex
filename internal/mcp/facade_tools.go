@@ -1486,7 +1486,7 @@ func (s *Server) resolveFacadeSymbolShorthand(ctx context.Context, id string) (s
 	var placeholders []string
 	seen := make(map[string]bool)
 	candidates := make([]string, 0, 2)
-	for _, node := range s.sessionNameCandidates(ctx, eng.Reader(), id, eng.Reader().FindNodesByName) {
+	for _, node := range s.shorthandNameCandidates(ctx, eng.Reader(), id) {
 		if node == nil || seen[node.ID] || !s.nodeInSessionScope(ctx, node) {
 			continue
 		}
@@ -1515,6 +1515,18 @@ func (s *Server) resolveFacadeSymbolShorthand(ctx context.Context, id string) (s
 		return id, candidates
 	}
 	return resolved, nil
+}
+
+// shorthandNameCandidates returns the nodes a symbol shorthand may name. A
+// member is stored under its bare name (Close), so a qualified shorthand
+// (Server.Close) is also read under its last segment; the caller keeps
+// only nodes whose id after the first :: is exactly Server.Close.
+func (s *Server) shorthandNameCandidates(ctx context.Context, reader graph.Reader, id string) []*graph.Node {
+	nodes := s.sessionNameCandidates(ctx, reader, id, reader.FindNodesByName)
+	if i := strings.LastIndex(id, "."); i > 0 && i < len(id)-1 {
+		nodes = append(nodes, s.sessionNameCandidates(ctx, reader, id[i+1:], reader.FindNodesByName)...)
+	}
+	return nodes
 }
 
 // sessionNameCandidates returns the nodes named name that a bare-name target
