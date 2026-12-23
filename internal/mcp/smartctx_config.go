@@ -437,7 +437,7 @@ func (s *Server) flowSpine(ctx context.Context, focus string, maxDepth int) (spi
 					bseen[key] = true
 					boundaries = append(boundaries, map[string]any{
 						"from":   e.From,
-						"target": graph.UnresolvedName(e.To),
+						"target": graph.UnresolvedSymbolName(e.To),
 						"reason": "dynamic_dispatch",
 					})
 				}

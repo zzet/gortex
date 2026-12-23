@@ -212,6 +212,11 @@ type payloadSweepState struct {
 	// it for retirement (nil before): what a fenced continuation
 	// (RetirePayloadGenerationQuantumFenced) needs instead of re-reading it.
 	fenced *ViewGeneration
+	// fencedAt, resumed, rows and worked are what RetiredGeneration reports.
+	fencedAt time.Time
+	resumed  bool
+	rows     int64
+	worked   time.Duration
 }
 
 // noteFenced records that this process holds the generation's retirement
@@ -219,6 +224,10 @@ type payloadSweepState struct {
 func (p *payloadSweepState) noteFenced(row ViewGeneration) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	if p.fenced == nil {
+		p.fencedAt = time.Now()
+		p.resumed = row.State == ViewGenerationRetiring
+	}
 	p.fenced = &row
 }
 

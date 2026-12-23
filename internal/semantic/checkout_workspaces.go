@@ -72,7 +72,8 @@ type CheckoutWorkspaceRef struct {
 	// Committed marks the entry of a pass over a committed tree (a dedicated
 	// base, its advance, a commit layer), admitted by AcquireCommitted. It is
 	// its own entry beside the checkout's, so it never pins the checkout's
-	// pair, and an admission for an edit takes its slot even while it is held.
+	// pair. It may evict pairs nobody holds, and an admission for an edit takes
+	// its slot even while it is held.
 	Committed bool
 }
 
@@ -214,7 +215,7 @@ func (w *CheckoutWorkspaces) admit(ref CheckoutWorkspaceRef) (func(), []func(), 
 		return w.releaseFor(ref), nil, true
 	}
 	weight := w.weightFor(ref.Language)
-	stops, admissible := w.makeRoomLocked(weight)
+	stops, admissible := w.makeRoomLocked(weight, false)
 	if !admissible {
 		// The budget cannot reach this weight, so the admission is starved.
 		// It is the one outcome that costs a stage rather than a subprocess.
@@ -229,23 +230,43 @@ func (w *CheckoutWorkspaces) admit(ref CheckoutWorkspaceRef) (func(), []func(), 
 }
 
 // AcquireCommitted admits a committed tree's pass at one checkout root. The
-// entry is its own, beside the checkout's pair, and it yields: it takes only
-// slots nobody holds or wants (it never evicts a pair to make room), and an
-// admission for an edit that needs its slot takes it while it is held, calling
-// preempt to end the pass. The second return is false when no slot is free.
+// entry is its own, beside the checkout's pair, and it yields: an admission for
+// an edit that needs its slot takes it while it is held, calling preempt to end
+// the pass.
+//
+// It makes room by evicting pairs nobody holds, least recently used first. An
+// edit's pair stays admitted after its pass to keep the server warm, so without
+// that a few idle checkouts would refuse every committed pass. It never takes a
+// held pair or another committed pass's slot. The second return is false when
+// the pairs nobody holds cannot free enough, and then nothing is evicted.
 func (w *CheckoutWorkspaces) AcquireCommitted(language, root string, preempt func()) (func(), bool) {
 	if w == nil || language == "" || root == "" {
 		return nil, false
 	}
 	ref := CheckoutWorkspaceRef{Language: language, Root: cleanCheckoutRoot(root), Committed: true}
+	release, stops, refused := w.admitCommitted(ref, preempt)
+	if refused != nil {
+		refused()
+		return nil, false
+	}
+	stopEvicted(stops)
+	return release, true
+}
+
+// admitCommitted is admit for a committed tree's pass. The third return is nil
+// when the pass was admitted; otherwise it logs the refusal, and like the stops
+// it is the caller's to run once the mutex is released.
+func (w *CheckoutWorkspaces) admitCommitted(ref CheckoutWorkspaceRef, preempt func()) (func(), []func(), func()) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	var stops []func()
 	entry, live := w.live[ref]
 	if !live {
-		weight := w.weightFor(language)
-		if w.charged+weight > w.cap {
+		weight := w.weightFor(ref.Language)
+		var admissible bool
+		if stops, admissible = w.makeRoomLocked(weight, true); !admissible {
 			viewmetrics.Count(viewmetrics.LSPWorkspaceTotal, viewmetrics.WorkspaceStarved)
-			return nil, false
+			return nil, nil, w.refusedLocked(ref, weight)
 		}
 		entry = &checkoutWorkspace{weight: weight}
 		w.live[ref] = entry
@@ -280,7 +301,33 @@ func (w *CheckoutWorkspaces) AcquireCommitted(language, root string, preempt fun
 				w.charged -= entry.weight
 			}
 		})
-	}, true
+	}, stops, nil
+}
+
+// refusedLocked builds the log line of a refused committed pass. held and idle
+// count the live pairs, committed ones included: a refusal with idle pairs left
+// means that evicting all of them would still not have freed enough slots.
+func (w *CheckoutWorkspaces) refusedLocked(ref CheckoutWorkspaceRef, weight int) func() {
+	held, idle := 0, 0
+	for _, entry := range w.live {
+		if entry.held > 0 {
+			held++
+		} else {
+			idle++
+		}
+	}
+	logger, charged, budget := w.logger, w.charged, w.cap
+	return func() {
+		logger.Info("committed tree's pass refused a workspace slot",
+			zap.String("language", ref.Language),
+			zap.String("root", ref.Root),
+			zap.Int("held", held),
+			zap.Int("idle", idle),
+			zap.Int("slots_needed", weight),
+			zap.Int("slots_charged", charged),
+			zap.Int("slots_cap", budget),
+		)
+	}
 }
 
 // weightFor is the slots one workspace in this language charges. A language no
@@ -341,7 +388,9 @@ func (w *CheckoutWorkspaces) releaseFor(ref CheckoutWorkspaceRef) func() {
 // makeRoomLocked frees the budget an admission of this weight needs by
 // dropping the least recently used unheld pairs, and returns what stops their
 // servers. The second return is false when the budget cannot hold the weight
-// at all, in which case nothing is dropped.
+// at all, in which case nothing is dropped. committed says who is asking: a
+// committed tree's pass may take fewer pairs than an edit
+// (evictionOrderLocked).
 //
 // It picks the whole victim set before dropping any of it, because a refusal
 // must cost no servers. A pair a pass holds is out of reach — the pass is
@@ -354,12 +403,12 @@ func (w *CheckoutWorkspaces) releaseFor(ref CheckoutWorkspaceRef) func() {
 //
 // A victim gives back every slot it charged, not one: it is a whole server
 // that stops, so an admission behind a heavy victim takes no second one.
-func (w *CheckoutWorkspaces) makeRoomLocked(weight int) ([]func(), bool) {
+func (w *CheckoutWorkspaces) makeRoomLocked(weight int, committed bool) ([]func(), bool) {
 	need := w.charged + weight - w.cap
 	if need <= 0 {
 		return nil, true
 	}
-	victims := w.evictionOrderLocked()
+	victims := w.evictionOrderLocked(committed)
 	freed, taken := 0, 0
 	for _, ref := range victims {
 		if freed >= need {
@@ -371,24 +420,35 @@ func (w *CheckoutWorkspaces) makeRoomLocked(weight int) ([]func(), bool) {
 	if freed < need {
 		return nil, false
 	}
+	// The reason reaches the eviction's log line, where it tells a committed
+	// pass's eviction from an edit's.
+	why := "the workspace cap admitted another checkout"
+	if committed {
+		why = "the workspace cap admitted a committed tree's pass"
+	}
 	stops := make([]func(), 0, taken)
 	for _, ref := range victims[:taken] {
 		entry := w.live[ref]
 		delete(w.live, ref)
 		w.charged -= entry.weight
 		viewmetrics.Count(viewmetrics.LSPWorkspaceTotal, viewmetrics.WorkspaceEvicted)
-		stops = append(stops, w.stopLocked(ref, entry, "the workspace cap admitted another checkout"))
+		stops = append(stops, w.stopLocked(ref, entry, why))
 	}
 	return stops, true
 }
 
-// evictionOrderLocked lists the pairs the cap may take, least recently used
-// first, which is the order it takes them in. Held pairs are absent: they are
-// not victims at any point in the order.
-func (w *CheckoutWorkspaces) evictionOrderLocked() []CheckoutWorkspaceRef {
+// evictionOrderLocked lists the pairs an admission may take, least recently
+// used first, which is the order it takes them in. A held pair is absent: it is
+// not a victim at any point in the order. A committed tree's entry is there for
+// an edit alone, held or not; another committed pass never takes it.
+func (w *CheckoutWorkspaces) evictionOrderLocked(committed bool) []CheckoutWorkspaceRef {
 	out := make([]CheckoutWorkspaceRef, 0, len(w.live))
 	for ref, entry := range w.live {
-		if entry.held == 0 || ref.Committed {
+		takeable := entry.held == 0
+		if ref.Committed {
+			takeable = !committed
+		}
+		if takeable {
 			out = append(out, ref)
 		}
 	}

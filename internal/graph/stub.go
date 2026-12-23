@@ -287,6 +287,17 @@ func UnresolvedName(id string) string {
 	return id[idx+len("::"+UnresolvedMarker):]
 }
 
+// UnresolvedSymbolName is UnresolvedName for display. A link that waits for its
+// repository to come back holds the full ID of its target (ParkReplacedTarget);
+// what a reader wants there is the symbol's own name.
+func UnresolvedSymbolName(id string) string {
+	name := UnresolvedName(id)
+	if file, _, ok := strings.Cut(name, "::"); ok && strings.Contains(file, "/") {
+		return name[strings.LastIndex(name, "::")+2:]
+	}
+	return name
+}
+
 // UnresolvedRepoPrefix returns the per-repo prefix encoded in an
 // unresolved target id, or "" if the id is bare or not an
 // unresolved stub.
@@ -437,4 +448,11 @@ func ReceiptNamesForEvictedSymbol(kind NodeKind, name, qualName string) (names [
 		return nil, false
 	}
 	return nil, true
+}
+
+// DetachedEdgeSource reports whether an edge source is no node: the
+// placeholder of an unresolved reference, or a stub one was moved to. The edge
+// belongs to the file that records it and to nothing else.
+func DetachedEdgeSource(from string) bool {
+	return strings.Contains(from, UnresolvedMarker) || IsStub(from)
 }

@@ -220,6 +220,70 @@ func TestCancelledDirectBuildKeepsItsRecordAndRestartRepairsIt(t *testing.T) {
 	}
 }
 
+func TestDirectBuildRecordsReplaceOnceItsParseReturns(t *testing.T) {
+	for _, streaming := range []bool{false, true} {
+		for _, tracked := range []bool{false, true} {
+			name := "direct"
+			if streaming {
+				name = "streaming"
+			}
+			if tracked {
+				name += "/re-index"
+			} else {
+				name += "/first index"
+			}
+			t.Run(name, func(t *testing.T) {
+				dir := cancelAfterResolveFixture(t)
+				store := openCancelAfterResolveStore(t)
+				if tracked {
+					_, err := newCancelAfterResolveIndexer(t, store, zap.NewNop()).IndexCtx(context.Background(), dir)
+					require.NoError(t, err)
+				}
+				t.Setenv("GORTEX_SHADOW_MAX_FILES", "1")
+				if streaming {
+					t.Setenv("GORTEX_STREAMING_FLUSH", "1")
+				}
+
+				mtimesAtReplace := -1
+				setAfterRepoWorkBegun(t, func(_, phase string) {
+					if phase == graph.RetrackPhaseReplace && mtimesAtReplace < 0 {
+						mtimesAtReplace = len(store.LoadFileMtimes("repo"))
+					}
+				})
+				phases := map[string]string{}
+				core, logs := observer.New(zap.InfoLevel)
+				logger := zap.New(core, zap.Hooks(func(e zapcore.Entry) error {
+					switch e.Message {
+					case "indexer: parse subphases", "resolver: pass start":
+						if _, seen := phases[e.Message]; !seen {
+							row, _ := graph.FindRepoWork(store.RepoWork("repo"), graph.RepoWorkRetrack)
+							phases[e.Message] = row.Phase
+						}
+					}
+					return nil
+				}))
+				idx := newCancelAfterResolveIndexer(t, store, logger)
+				idx.SetResolverLogger(logger)
+				_, err := idx.IndexCtx(context.Background(), dir)
+				require.NoError(t, err)
+
+				decision := logs.FilterMessage("indexer: shadow-swap decision").All()
+				require.NotEmpty(t, decision)
+				require.Equal(t, false, decision[len(decision)-1].ContextMap()["shadow_taken"])
+				require.Equal(t, streaming, logs.FilterMessage("indexer: streaming-flush parse").Len() == 1)
+				require.Len(t, phases, 2, "control: the post-parse steps and the resolve pass were not both observed")
+				assert.Equal(t, graph.RetrackPhaseReplace, phases["indexer: parse subphases"], "a kill after the parse would resume and skip the passes still owed")
+				assert.Equal(t, graph.RetrackPhaseReplace, phases["resolver: pass start"], "a kill during resolve would resume and skip the passes still owed")
+				if !tracked {
+					assert.Zero(t, mtimesAtReplace, "every mtime was recorded while the record still said first_index")
+				}
+				assert.NotZero(t, len(store.LoadFileMtimes("repo")))
+				assert.Empty(t, store.RepoWork("repo"), "a published index left its record")
+			})
+		}
+	}
+}
+
 func TestCancelledShadowReindexServesTheEarlierIndex(t *testing.T) {
 	for _, stage := range []string{"inferring interfaces", "extracting contracts", "test edge pass", "framework dispatch synthesis"} {
 		t.Run(stage, func(t *testing.T) {
