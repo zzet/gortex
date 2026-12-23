@@ -1,0 +1,946 @@
+{
+  "contract_diff": {
+    "blast": {
+      "affected_communities": [
+        "community-0"
+      ],
+      "affected_processes": [
+        "process-0",
+        "process-1",
+        "process-2"
+      ],
+      "lower_bound": false,
+      "risk": "MEDIUM",
+      "test_files": [
+        "caller_test.go"
+      ],
+      "total_affected": 2
+    },
+    "changed_symbols": [
+      {
+        "file": "internal/alpha/a.go",
+        "id": "internal/alpha/a.go::Alpha",
+        "kind": "function",
+        "name": "Alpha"
+      },
+      {
+        "file": "internal/alpha/b.go",
+        "id": "internal/alpha/b.go::Beta",
+        "kind": "function",
+        "name": "Beta"
+      },
+      {
+        "file": "internal/beta/c.go",
+        "id": "internal/beta/c.go::Gamma",
+        "kind": "function",
+        "name": "Gamma"
+      }
+    ],
+    "classification": "behavioral",
+    "reasons": [
+      {
+        "confidence": 0.85,
+        "family": "co_change",
+        "message": "document alpha changes",
+        "severity": "error"
+      },
+      {
+        "confidence": 0.85,
+        "family": "architecture",
+        "message": "internal/alpha must not directly reference internal/beta: internal/alpha/a.go::Alpha calls internal/beta/c.go::Gamma",
+        "severity": "warn",
+        "symbol": "internal/alpha/a.go::Alpha"
+      },
+      {
+        "confidence": 0.85,
+        "family": "architecture",
+        "message": "internal/alpha/a.go::Alpha (layer alpha) calls internal/beta/c.go::Gamma (layer beta): layer \"alpha\" denies dependencies on \"beta\"",
+        "severity": "warn",
+        "symbol": "internal/alpha/a.go::Alpha"
+      },
+      {
+        "confidence": 0.7,
+        "family": "risk",
+        "message": "high change risk (score 100, blast 2) — review impact before landing",
+        "severity": "warn"
+      }
+    ],
+    "risk": {
+      "blast_size": 2,
+      "pagerank": 0.366315,
+      "score": 100,
+      "tier": "high"
+    },
+    "source": "diff",
+    "stop_condition": "Done when no new tree-sitter parse errors are introduced AND `go test -race .` exits 0 AND the blast radius has been reviewed (re-run change_contract to confirm the verdict clears).",
+    "verdict": "refuse",
+    "verification_command": "go test -race ."
+  },
+  "contract_diff_empty": {
+    "changed_symbols": [],
+    "classification": "metadata_only",
+    "reasons": [],
+    "risk": {
+      "blast_size": 0,
+      "score": 0,
+      "tier": "low"
+    },
+    "source": "diff",
+    "stop_condition": "Done when no new tree-sitter parse errors are introduced.",
+    "verdict": "allow"
+  },
+  "contract_ranges": {
+    "blast": {
+      "affected_communities": [
+        "community-0"
+      ],
+      "affected_processes": [
+        "process-0",
+        "process-1",
+        "process-2"
+      ],
+      "lower_bound": false,
+      "risk": "MEDIUM",
+      "test_files": [
+        "caller_test.go"
+      ],
+      "total_affected": 2
+    },
+    "changed_symbols": [
+      {
+        "file": "internal/alpha/a.go",
+        "id": "internal/alpha/a.go::Alpha",
+        "kind": "function",
+        "name": "Alpha"
+      }
+    ],
+    "classification": "behavioral",
+    "reasons": [
+      {
+        "confidence": 0.85,
+        "family": "co_change",
+        "message": "changes to internal/alpha require corresponding changes to internal/beta",
+        "severity": "error"
+      },
+      {
+        "confidence": 0.85,
+        "family": "co_change",
+        "message": "document alpha changes",
+        "severity": "error"
+      },
+      {
+        "confidence": 0.85,
+        "family": "architecture",
+        "message": "internal/alpha must not directly reference internal/beta: internal/alpha/a.go::Alpha calls internal/beta/c.go::Gamma",
+        "severity": "warn",
+        "symbol": "internal/alpha/a.go::Alpha"
+      },
+      {
+        "confidence": 0.85,
+        "family": "architecture",
+        "message": "internal/alpha/a.go::Alpha (layer alpha) calls internal/beta/c.go::Gamma (layer beta): layer \"alpha\" denies dependencies on \"beta\"",
+        "severity": "warn",
+        "symbol": "internal/alpha/a.go::Alpha"
+      },
+      {
+        "confidence": 0.7,
+        "family": "risk",
+        "message": "high change risk (score 100, blast 2) — review impact before landing",
+        "severity": "warn"
+      }
+    ],
+    "risk": {
+      "blast_size": 2,
+      "pagerank": 0.300167,
+      "score": 100,
+      "tier": "high"
+    },
+    "source": "ranges",
+    "stop_condition": "Done when no new tree-sitter parse errors are introduced AND `go test -race .` exits 0 AND the blast radius has been reviewed (re-run change_contract to confirm the verdict clears).",
+    "verdict": "refuse",
+    "verification_command": "go test -race ."
+  },
+  "contract_risk_acked": {
+    "blast": {
+      "affected_communities": [
+        "community-0"
+      ],
+      "affected_processes": [
+        "process-0",
+        "process-1",
+        "process-2"
+      ],
+      "lower_bound": false,
+      "risk": "MEDIUM",
+      "test_files": [
+        "caller_test.go"
+      ],
+      "total_affected": 2
+    },
+    "changed_symbols": [
+      {
+        "file": "internal/alpha/a.go",
+        "id": "internal/alpha/a.go::Alpha",
+        "kind": "function",
+        "name": "Alpha"
+      },
+      {
+        "file": "internal/alpha/b.go",
+        "id": "internal/alpha/b.go::Beta",
+        "kind": "function",
+        "name": "Beta"
+      },
+      {
+        "file": "internal/beta/c.go",
+        "id": "internal/beta/c.go::Gamma",
+        "kind": "function",
+        "name": "Gamma"
+      }
+    ],
+    "classification": "behavioral",
+    "reasons": [
+      {
+        "confidence": 0.85,
+        "family": "co_change",
+        "message": "document alpha changes",
+        "severity": "error"
+      },
+      {
+        "confidence": 0.85,
+        "family": "architecture",
+        "message": "internal/alpha must not directly reference internal/beta: internal/alpha/a.go::Alpha calls internal/beta/c.go::Gamma",
+        "severity": "warn",
+        "symbol": "internal/alpha/a.go::Alpha"
+      },
+      {
+        "confidence": 0.85,
+        "family": "architecture",
+        "message": "internal/alpha/a.go::Alpha (layer alpha) calls internal/beta/c.go::Gamma (layer beta): layer \"alpha\" denies dependencies on \"beta\"",
+        "severity": "warn",
+        "symbol": "internal/alpha/a.go::Alpha"
+      },
+      {
+        "confidence": 0.7,
+        "family": "risk",
+        "message": "high change risk (score 100, blast 2) — review impact before landing",
+        "severity": "warn"
+      },
+      {
+        "confidence": 1,
+        "family": "risk_gate",
+        "message": "internal/alpha/a.go::Alpha is risk-gated (load-bearing) and has a fresh ack — cleared",
+        "severity": "info",
+        "symbol": "internal/alpha/a.go::Alpha"
+      },
+      {
+        "confidence": 1,
+        "family": "risk_gate",
+        "message": "internal/beta/c.go::Gamma is risk-gated (load-bearing) and has a fresh ack — cleared",
+        "severity": "info",
+        "symbol": "internal/beta/c.go::Gamma"
+      }
+    ],
+    "risk": {
+      "blast_size": 2,
+      "pagerank": 0.366315,
+      "score": 100,
+      "tier": "high"
+    },
+    "source": "diff",
+    "stop_condition": "Done when no new tree-sitter parse errors are introduced AND `go test -race .` exits 0 AND the blast radius has been reviewed (re-run change_contract to confirm the verdict clears).",
+    "verdict": "refuse",
+    "verification_command": "go test -race ."
+  },
+  "contract_risk_gate": {
+    "blast": {
+      "affected_communities": [
+        "community-0"
+      ],
+      "affected_processes": [
+        "process-0",
+        "process-1",
+        "process-2"
+      ],
+      "lower_bound": false,
+      "risk": "MEDIUM",
+      "test_files": [
+        "caller_test.go"
+      ],
+      "total_affected": 2
+    },
+    "changed_symbols": [
+      {
+        "file": "internal/alpha/a.go",
+        "id": "internal/alpha/a.go::Alpha",
+        "kind": "function",
+        "name": "Alpha"
+      },
+      {
+        "file": "internal/alpha/b.go",
+        "id": "internal/alpha/b.go::Beta",
+        "kind": "function",
+        "name": "Beta"
+      },
+      {
+        "file": "internal/beta/c.go",
+        "id": "internal/beta/c.go::Gamma",
+        "kind": "function",
+        "name": "Gamma"
+      }
+    ],
+    "classification": "behavioral",
+    "reasons": [
+      {
+        "confidence": 0.85,
+        "family": "co_change",
+        "message": "document alpha changes",
+        "severity": "error"
+      },
+      {
+        "confidence": 0.85,
+        "family": "architecture",
+        "message": "internal/alpha must not directly reference internal/beta: internal/alpha/a.go::Alpha calls internal/beta/c.go::Gamma",
+        "severity": "warn",
+        "symbol": "internal/alpha/a.go::Alpha"
+      },
+      {
+        "confidence": 0.85,
+        "family": "architecture",
+        "message": "internal/alpha/a.go::Alpha (layer alpha) calls internal/beta/c.go::Gamma (layer beta): layer \"alpha\" denies dependencies on \"beta\"",
+        "severity": "warn",
+        "symbol": "internal/alpha/a.go::Alpha"
+      },
+      {
+        "confidence": 0.7,
+        "family": "risk",
+        "message": "high change risk (score 100, blast 2) — review impact before landing",
+        "severity": "warn"
+      },
+      {
+        "confidence": 0.9,
+        "family": "risk_gate",
+        "message": "internal/alpha/a.go::Alpha is risk-gated (load-bearing) and has no fresh impact-review ack — acknowledge with `change_contract ack:true symbols:internal/alpha/a.go::Alpha` (ack valid 1h0m0s)",
+        "severity": "error",
+        "symbol": "internal/alpha/a.go::Alpha"
+      },
+      {
+        "confidence": 0.9,
+        "family": "risk_gate",
+        "message": "internal/beta/c.go::Gamma is risk-gated (load-bearing) and has no fresh impact-review ack — acknowledge with `change_contract ack:true symbols:internal/beta/c.go::Gamma` (ack valid 1h0m0s)",
+        "severity": "error",
+        "symbol": "internal/beta/c.go::Gamma"
+      }
+    ],
+    "risk": {
+      "blast_size": 2,
+      "pagerank": 0.366315,
+      "score": 100,
+      "tier": "high"
+    },
+    "source": "diff",
+    "stop_condition": "Done when no new tree-sitter parse errors are introduced AND `go test -race .` exits 0 AND the blast radius has been reviewed (re-run change_contract to confirm the verdict clears).",
+    "verdict": "refuse",
+    "verification_command": "go test -race ."
+  },
+  "contract_symbols": {
+    "api_surface": [
+      {
+        "external_callers": 2,
+        "file": "internal/alpha/a.go",
+        "id": "internal/alpha/a.go::Alpha",
+        "kind": "function",
+        "name": "Alpha"
+      },
+      {
+        "external_callers": 1,
+        "file": "internal/beta/c.go",
+        "id": "internal/beta/c.go::Gamma",
+        "kind": "function",
+        "name": "Gamma"
+      },
+      {
+        "external_callers": 0,
+        "file": "internal/alpha/b.go",
+        "id": "internal/alpha/b.go::Beta",
+        "kind": "function",
+        "name": "Beta"
+      }
+    ],
+    "blast": {
+      "affected_communities": [
+        "community-0"
+      ],
+      "affected_processes": [
+        "process-0",
+        "process-1",
+        "process-2"
+      ],
+      "lower_bound": false,
+      "risk": "MEDIUM",
+      "test_files": [
+        "caller_test.go"
+      ],
+      "total_affected": 2
+    },
+    "changed_symbols": [
+      {
+        "file": "internal/alpha/a.go",
+        "id": "internal/alpha/a.go::Alpha",
+        "kind": "function",
+        "name": "Alpha"
+      },
+      {
+        "file": "internal/alpha/b.go",
+        "id": "internal/alpha/b.go::Beta",
+        "kind": "function",
+        "name": "Beta"
+      },
+      {
+        "file": "internal/beta/c.go",
+        "id": "internal/beta/c.go::Gamma",
+        "kind": "function",
+        "name": "Gamma"
+      }
+    ],
+    "classification": "behavioral",
+    "reasons": [
+      {
+        "confidence": 0.85,
+        "family": "co_change",
+        "message": "document alpha changes",
+        "severity": "error"
+      },
+      {
+        "confidence": 0.85,
+        "family": "architecture",
+        "message": "internal/alpha must not directly reference internal/beta: internal/alpha/a.go::Alpha calls internal/beta/c.go::Gamma",
+        "severity": "warn",
+        "symbol": "internal/alpha/a.go::Alpha"
+      },
+      {
+        "confidence": 0.85,
+        "family": "architecture",
+        "message": "internal/alpha/a.go::Alpha (layer alpha) calls internal/beta/c.go::Gamma (layer beta): layer \"alpha\" denies dependencies on \"beta\"",
+        "severity": "warn",
+        "symbol": "internal/alpha/a.go::Alpha"
+      },
+      {
+        "confidence": 0.7,
+        "family": "risk",
+        "message": "high change risk (score 100, blast 2) — review impact before landing",
+        "severity": "warn"
+      },
+      {
+        "confidence": 0.8,
+        "family": "api_drift",
+        "message": "exported function Alpha changed and has 2 external caller(s) — a signature change here breaks consumers",
+        "severity": "warn",
+        "symbol": "internal/alpha/a.go::Alpha"
+      },
+      {
+        "confidence": 0.8,
+        "family": "api_drift",
+        "message": "exported function Gamma changed and has 1 external caller(s) — a signature change here breaks consumers",
+        "severity": "warn",
+        "symbol": "internal/beta/c.go::Gamma"
+      }
+    ],
+    "risk": {
+      "blast_size": 2,
+      "pagerank": 0.366315,
+      "score": 100,
+      "tier": "high"
+    },
+    "source": "symbols",
+    "stop_condition": "Done when no new tree-sitter parse errors are introduced AND `go test -race .` exits 0 AND the blast radius has been reviewed (re-run change_contract to confirm the verdict clears).",
+    "verdict": "refuse",
+    "verification_command": "go test -race ."
+  },
+  "detect": {
+    "affected_communities": [
+      "community-0"
+    ],
+    "affected_processes": [
+      "process-0",
+      "process-1",
+      "process-2"
+    ],
+    "by_depth": {
+      "1": [
+        {
+          "confidence_label": "INFERRED",
+          "file_path": "caller.go",
+          "id": "caller.go::Caller",
+          "kind": "function",
+          "name": "Caller",
+          "start_line": 1
+        },
+        {
+          "confidence_label": "INFERRED",
+          "file_path": "caller_test.go",
+          "id": "caller_test.go::TestAlpha",
+          "kind": "function",
+          "name": "TestAlpha",
+          "start_line": 1
+        }
+      ]
+    },
+    "by_depth_counts": {
+      "1": 2,
+      "2": 0,
+      "3": 0
+    },
+    "changed_files": [
+      "internal/alpha/a.go",
+      "internal/alpha/b.go",
+      "internal/beta/c.go"
+    ],
+    "changed_symbols": [
+      {
+        "file_path": "internal/alpha/a.go",
+        "id": "internal/alpha/a.go::Alpha",
+        "kind": "function",
+        "name": "Alpha",
+        "start_line": 3
+      },
+      {
+        "file_path": "internal/alpha/b.go",
+        "id": "internal/alpha/b.go::Beta",
+        "kind": "function",
+        "name": "Beta",
+        "start_line": 3
+      },
+      {
+        "file_path": "internal/beta/c.go",
+        "id": "internal/beta/c.go::Gamma",
+        "kind": "function",
+        "name": "Gamma",
+        "start_line": 3
+      }
+    ],
+    "complete": true,
+    "counts": {
+      "affected": 2,
+      "files": 3,
+      "hunks": 3,
+      "repos": 1,
+      "seed_symbols": 3
+    },
+    "enrichment": "complete",
+    "file_changes": [
+      {
+        "change_kind": "modified",
+        "path": "internal/alpha/a.go"
+      },
+      {
+        "change_kind": "modified",
+        "path": "internal/alpha/b.go"
+      },
+      {
+        "change_kind": "modified",
+        "path": "internal/beta/c.go"
+      }
+    ],
+    "inferred_count": 0,
+    "lower_bound": false,
+    "reach_mode": "index",
+    "repo": "",
+    "repo_root": "$ROOT",
+    "risk": "MEDIUM",
+    "scope": "compare",
+    "summary": "2 direct dependents, 0 indirect dependents, 2 total affected, 1 test file, risk: MEDIUM",
+    "test_files": [
+      "caller_test.go"
+    ],
+    "total_affected": 2,
+    "truncated": false
+  },
+  "detect_empty": {
+    "changed_files": [],
+    "changed_symbols": [],
+    "complete": true,
+    "counts": {
+      "affected": 0,
+      "files": 0,
+      "hunks": 0,
+      "repos": 1,
+      "seed_symbols": 0
+    },
+    "file_changes": [],
+    "note": "ignored files are not observed; staged and compare scopes read tracked git diff entries only",
+    "repo": "",
+    "repo_root": "$ROOT",
+    "risk": "NONE",
+    "scope": "unstaged",
+    "summary": "no changes detected"
+  },
+  "guards": {
+    "total": 3,
+    "violations": [
+      {
+        "description": "document alpha changes",
+        "kind": "co-change",
+        "rule_name": "docs",
+        "severity": "error"
+      },
+      {
+        "description": "internal/alpha must not directly reference internal/beta: internal/alpha/a.go::Alpha calls internal/beta/c.go::Gamma",
+        "kind": "boundary",
+        "rule_name": "no-beta",
+        "severity": "warn",
+        "violator": "internal/alpha/a.go::Alpha"
+      },
+      {
+        "description": "internal/alpha/a.go::Alpha (layer alpha) calls internal/beta/c.go::Gamma (layer beta): layer \"alpha\" denies dependencies on \"beta\"",
+        "edge_type": "calls",
+        "kind": "layer",
+        "layer_from": "alpha",
+        "layer_to": "beta",
+        "rule_name": "layer:alpha",
+        "severity": "warn",
+        "violator": "internal/alpha/a.go::Alpha"
+      }
+    ]
+  },
+  "guards_clean": {
+    "total": 0,
+    "violations": null
+  },
+  "impact": {
+    "affected_communities": null,
+    "affected_processes": null,
+    "by_depth": {
+      "1": [
+        {
+          "confidence_label": "INFERRED",
+          "file_path": "caller.go",
+          "id": "caller.go::Caller",
+          "kind": "function",
+          "name": "Caller",
+          "start_line": 1
+        },
+        {
+          "confidence_label": "INFERRED",
+          "file_path": "caller_test.go",
+          "id": "caller_test.go::TestAlpha",
+          "kind": "function",
+          "name": "TestAlpha",
+          "start_line": 1
+        }
+      ]
+    },
+    "by_depth_counts": {
+      "1": 2,
+      "2": 0,
+      "3": 0
+    },
+    "complete": true,
+    "cross_community_warning": null,
+    "cross_repo_impact": false,
+    "inferred_count": 0,
+    "risk": "MEDIUM",
+    "summary": "2 direct dependents, 0 indirect dependents, 2 total affected, 1 test file, risk: MEDIUM",
+    "test_files": [
+      "caller_test.go"
+    ],
+    "total_affected": 2,
+    "truncated": false
+  },
+  "pr_review_context": {
+    "changed_files": [
+      "internal/alpha/a.go",
+      "internal/alpha/b.go",
+      "internal/beta/c.go"
+    ],
+    "changed_symbols": 3,
+    "complete": true,
+    "diff_context": [
+      {
+        "callees": [
+          "internal/beta/c.go::Gamma"
+        ],
+        "callers": [
+          "caller.go::Caller",
+          "caller_test.go::TestAlpha"
+        ],
+        "community": "community-0",
+        "file": "internal/alpha/a.go",
+        "id": "internal/alpha/a.go::Alpha",
+        "kind": "function",
+        "name": "Alpha",
+        "processes": [
+          "process-0",
+          "process-1",
+          "process-2"
+        ],
+        "risk": "MEDIUM",
+        "signature": "func Alpha() int",
+        "start_line": 3
+      },
+      {
+        "file": "internal/alpha/b.go",
+        "id": "internal/alpha/b.go::Beta",
+        "kind": "function",
+        "name": "Beta",
+        "risk": "LOW",
+        "signature": "func Beta() int",
+        "start_line": 3
+      },
+      {
+        "callers": [
+          "internal/alpha/a.go::Alpha"
+        ],
+        "community": "community-0",
+        "file": "internal/beta/c.go",
+        "id": "internal/beta/c.go::Gamma",
+        "kind": "function",
+        "name": "Gamma",
+        "processes": [
+          "process-0",
+          "process-1",
+          "process-2"
+        ],
+        "risk": "LOW",
+        "signature": "func Gamma() int",
+        "start_line": 3
+      }
+    ],
+    "gates": [
+      {
+        "detail": "blast radius MEDIUM",
+        "name": "impact",
+        "status": "PASS"
+      },
+      {
+        "detail": "3 changed symbol(s) across 3 file(s)",
+        "name": "diff_context",
+        "status": "PASS"
+      },
+      {
+        "detail": "no contract-boundary impact",
+        "name": "contracts",
+        "status": "PASS"
+      },
+      {
+        "detail": "no signature violations",
+        "name": "verify_change",
+        "status": "PASS"
+      },
+      {
+        "detail": "3 guard / architecture violation(s)",
+        "name": "guards",
+        "status": "BLOCK"
+      },
+      {
+        "detail": "skipped: no edits supplied",
+        "name": "simulate_chain",
+        "status": "PASS"
+      }
+    ],
+    "guards": [
+      {
+        "description": "document alpha changes",
+        "kind": "co-change",
+        "rule_name": "docs",
+        "severity": "error"
+      },
+      {
+        "description": "internal/alpha must not directly reference internal/beta: internal/alpha/a.go::Alpha calls internal/beta/c.go::Gamma",
+        "kind": "boundary",
+        "rule_name": "no-beta",
+        "severity": "warn",
+        "violator": "internal/alpha/a.go::Alpha"
+      },
+      {
+        "description": "internal/alpha/a.go::Alpha (layer alpha) calls internal/beta/c.go::Gamma (layer beta): layer \"alpha\" denies dependencies on \"beta\"",
+        "edge_type": "calls",
+        "kind": "layer",
+        "layer_from": "alpha",
+        "layer_to": "beta",
+        "rule_name": "layer:alpha",
+        "severity": "warn",
+        "violator": "internal/alpha/a.go::Alpha"
+      }
+    ],
+    "impact": {
+      "risk": "MEDIUM",
+      "summary": "2 direct dependents, 0 indirect dependents, 2 total affected, 1 test file, risk: MEDIUM",
+      "total_affected": 2
+    },
+    "simulation": {
+      "complete": false,
+      "graph_untouched": true,
+      "note": "no `edits` supplied — pass a JSON array of WorkspaceEdit objects to run the simulation section",
+      "ran": false
+    },
+    "verdict": "BLOCK",
+    "verify": {
+      "checked_callers": 3,
+      "checked_impls": 0,
+      "clean": true,
+      "return_usage": [
+        {
+          "call_sites": 2,
+          "symbol_id": "internal/alpha/a.go::Alpha",
+          "unclassified": 2
+        },
+        {
+          "call_sites": 1,
+          "symbol_id": "internal/beta/c.go::Gamma",
+          "unclassified": 1
+        }
+      ],
+      "violations": null
+    }
+  },
+  "review_pack": {
+    "changed_symbols": [],
+    "checks": {
+      "impact": {
+        "files_skipped": 3,
+        "reason": "changed code files not matched to indexed graph; 3 indexed at a different or unverified file version than the diff was matched against",
+        "status": "skipped"
+      },
+      "rulepack": {
+        "files_checked": 3,
+        "status": "ran"
+      }
+    },
+    "cost": {
+      "cache_read_tokens": 0,
+      "cache_write_tokens": 0,
+      "elapsed_ms": 0,
+      "estimated": false,
+      "input_tokens": 0,
+      "output_tokens": 0,
+      "usd": 0
+    },
+    "depth": "quick",
+    "file_risk": [
+      {
+        "affected": 0,
+        "file": "internal/alpha/a.go",
+        "findings": 0,
+        "risk": "LOW",
+        "symbols": 0,
+        "uncovered": 0
+      },
+      {
+        "affected": 0,
+        "file": "internal/alpha/b.go",
+        "findings": 0,
+        "risk": "LOW",
+        "symbols": 0,
+        "uncovered": 0
+      },
+      {
+        "affected": 0,
+        "file": "internal/beta/c.go",
+        "findings": 0,
+        "risk": "LOW",
+        "symbols": 0,
+        "uncovered": 0
+      }
+    ],
+    "findings": [],
+    "gate": {
+      "below_confidence": 0,
+      "below_severity": 0,
+      "category_filtered": 0,
+      "identity_suppressed": 0,
+      "input": 0,
+      "kept": 0,
+      "over_cap": 0
+    },
+    "guards": null,
+    "receipt": {
+      "affected_count": 0,
+      "blocker_reason": "",
+      "community_span": 0,
+      "merge_blocker": false,
+      "next_safe_action": "review-impact",
+      "receipt_version": 1,
+      "risk_tier": "LOW",
+      "security_flagged": false,
+      "top_factors": [
+        {
+          "axis": "callers",
+          "score": 0
+        },
+        {
+          "axis": "community",
+          "score": 0
+        },
+        {
+          "axis": "coverage",
+          "score": 0
+        },
+        {
+          "axis": "flow",
+          "score": 0
+        },
+        {
+          "axis": "security",
+          "score": 0
+        }
+      ],
+      "uncovered_count": 0
+    },
+    "summary": "APPROVE: no findings across 3 changed file(s) (impact analysis skipped: changed code files not matched to indexed graph; 3 indexed at a different or unverified file version than the diff was matched against)",
+    "test_targets": [],
+    "total": 0,
+    "verdict": "APPROVE",
+    "verification_command": "go test ./..."
+  },
+  "tests": {
+    "coverage_note": "2/3 changed symbols have statically linked tests",
+    "run_commands": [
+      "go -C $ROOT test -run TestAlpha ."
+    ],
+    "test_targets": [
+      {
+        "file": "caller_test.go",
+        "functions": [
+          "TestAlpha"
+        ]
+      }
+    ],
+    "total_files": 1,
+    "uncovered": [
+      "internal/alpha/b.go::Beta"
+    ]
+  },
+  "verify": {
+    "checked_callers": 2,
+    "checked_impls": 0,
+    "clean": false,
+    "errors": [
+      "symbol not found: internal/alpha/a.go::Missing"
+    ],
+    "return_usage": [
+      {
+        "call_sites": 2,
+        "symbol_id": "internal/alpha/a.go::Alpha",
+        "unclassified": 2
+      }
+    ],
+    "violations": [
+      {
+        "description": "parameter count changed from 0 to 1 in internal/alpha/a.go::Alpha",
+        "file_path": "caller.go",
+        "kind": "caller_mismatch",
+        "line": 1,
+        "name": "Caller",
+        "symbol_id": "caller.go::Caller"
+      },
+      {
+        "description": "parameter count changed from 0 to 1 in internal/alpha/a.go::Alpha",
+        "file_path": "caller_test.go",
+        "kind": "caller_mismatch",
+        "line": 1,
+        "name": "TestAlpha",
+        "symbol_id": "caller_test.go::TestAlpha"
+      }
+    ]
+  }
+}

@@ -223,6 +223,9 @@ func (d *goModDelta) movedModuleIDs() []string {
 // or whose import another rule bound first. A file can also use a module it
 // does not import, through a value of one of its types; there the type
 // checker's external symbol is what is linked to the module.
+//
+// Modules and external symbols are nodes every repository of the corpus
+// shares, so each read here names the repository whose rows it wants.
 func (b *SparseGenerationBuilder) collectGoModDependents(
 	ctx context.Context,
 	req BuildRequest,
@@ -232,14 +235,14 @@ func (b *SparseGenerationBuilder) collectGoModDependents(
 	if delta == nil || delta.before.module == delta.after.module && maps.Equal(delta.before.required, delta.after.required) {
 		return nil
 	}
-	for node := range req.Base.NodesByKind(graph.KindImport) {
+	// A delta nothing is written to serves the scoped read through the layers
+	// of a composed base.
+	scoped := graph.NewDeltaWriter(req.Base, nil)
+	for node := range scoped.NodesInScopeSeq([]string{req.RepoPrefix}, nil, graph.KindImport) {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if node == nil || node.FilePath == "" {
-			continue
-		}
-		if _, owned := builderRelPath(req.RepoPrefix, node.FilePath); !owned {
+		if node.FilePath == "" {
 			continue
 		}
 		if importPath, _ := node.Meta["path"].(string); importPath != "" && delta.moves(importPath) {
@@ -247,7 +250,8 @@ func (b *SparseGenerationBuilder) collectGoModDependents(
 		}
 	}
 	var symbols []string
-	for _, edges := range req.Base.GetInEdgesByNodeIDs(delta.movedModuleIDs()) {
+	// No repository owns an external symbol.
+	for _, edges := range graph.InEdgesFromRepos(req.Base, delta.movedModuleIDs(), []string{""}) {
 		for _, edge := range edges {
 			if edge == nil || edge.Kind != graph.EdgeDependsOnModule {
 				continue
@@ -261,8 +265,13 @@ func (b *SparseGenerationBuilder) collectGoModDependents(
 			}
 		}
 	}
+	if len(symbols) == 0 {
+		return ctx.Err()
+	}
 	slices.Sort(symbols)
-	return b.collectDependents(ctx, req, slices.Compact(symbols), out)
+	symbols = slices.Compact(symbols)
+	users := graph.InEdgesFromRepos(req.Base, symbols, []string{req.RepoPrefix})
+	return b.collectReferencingFiles(ctx, req, symbols, users, out)
 }
 
 // gitTreeFileReader reads files of one committed tree, from the repository's

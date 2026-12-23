@@ -7,6 +7,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"iter"
 	"maps"
 	"os"
 	"path/filepath"
@@ -38,7 +39,8 @@ require (
 
 // goModFixture is a module whose files mostly import a. One imports b, one
 // only a package below b, one c, and one a package below a/v2, which a covers
-// for as long as nothing requires a/v2.
+// for as long as nothing requires a/v2. One imports ab, which nothing requires
+// and a does not cover.
 func goModFixture() map[string]string {
 	tree := map[string]string{
 		"go.mod":         goModFixtureHead,
@@ -46,6 +48,7 @@ func goModFixture() map[string]string {
 		"usebsub/b.go":   goModImporter("usebsub", "sub", "example.org/b/sub"),
 		"usec/c.go":      goModImporter("usec", "c", "example.org/c"),
 		"useav2/a.go":    goModImporter("useav2", "x", "example.org/a/v2/x"),
+		"useab/ab.go":    goModImporter("useab", "ab", "example.org/ab"),
 		"plain/plain.go": "package plain\n\nfunc Plain() int { return 1 }\n",
 	}
 	for i := range 6 {
@@ -142,6 +145,18 @@ func TestAChangedGoModReDerivesOnlyTheImportersOfItsChangedModules(t *testing.T)
 			want: []string{"useav2/a.go"},
 		},
 		{
+			name: "version changed on a module whose path starts another's name",
+			edit: []string{"example.org/a v1.0.0", "example.org/a v1.1.0"},
+			want: []string{
+				"usea0/a.go", "usea1/a.go", "usea2/a.go", "usea3/a.go", "usea4/a.go", "usea5/a.go", "useav2/a.go",
+			},
+		},
+		{
+			name: "module added whose name another's path starts",
+			edit: []string{"\texample.org/b v1.0.0\n", "\texample.org/ab v1.0.0\n\texample.org/b v1.0.0\n"},
+			want: []string{"useab/ab.go"},
+		},
+		{
 			name: "module added that nothing imports",
 			edit: []string{"\texample.org/b v1.0.0\n", "\texample.org/b v1.0.0\n\texample.org/d v1.0.0\n"},
 		},
@@ -198,6 +213,7 @@ var goModEdits = []struct {
 	{name: "go version", after: []string{"go 1.22", "go 1.23"}},
 	{name: "toolchain", after: []string{"go 1.22\n", "go 1.22\n\ntoolchain go1.23.1\n"}},
 	{name: "exclude", after: []string{"go 1.22\n", "go 1.22\n\nexclude example.org/b v1.2.0\n"}},
+	{name: "retract", after: []string{"go 1.22\n", "go 1.22\n\nretract v0.1.0\n"}},
 	{name: "replace added", after: goModReplace("example.org/a", "v1.0.0")},
 	{name: "replace version", before: goModReplace("example.org/a", "v1.0.0"), after: goModReplace("example.org/a", "v1.1.0")},
 	{
@@ -396,6 +412,105 @@ func TestAGoModWhoseOldContentIsNotAtHandReDerivesEveryImporter(t *testing.T) {
 		t.Errorf("dependents = %v, want %v", got, goModDirectImporters)
 	}
 	builderSameStrings(t, "module links", goModLinks(c.composed), goModLinks(c.flat))
+}
+
+// repoRowSpy is a store that records the rows of another repository its
+// unscoped reads hand out.
+type repoRowSpy struct {
+	*store_sqlite.Store
+	foreign map[string]int
+}
+
+func (s repoRowSpy) saw(read, path string) {
+	if strings.HasPrefix(path, "other/") {
+		s.foreign[read]++
+	}
+}
+
+func (s repoRowSpy) NodesByKind(kind graph.NodeKind) iter.Seq[*graph.Node] {
+	return func(yield func(*graph.Node) bool) {
+		for n := range s.Store.NodesByKind(kind) {
+			s.saw("NodesByKind", n.FilePath)
+			if !yield(n) {
+				return
+			}
+		}
+	}
+}
+
+func (s repoRowSpy) GetNodesByIDs(ids []string) map[string]*graph.Node {
+	nodes := s.Store.GetNodesByIDs(ids)
+	for _, n := range nodes {
+		s.saw("GetNodesByIDs", n.FilePath)
+	}
+	return nodes
+}
+
+func (s repoRowSpy) GetInEdgesByNodeIDs(ids []string) map[string][]*graph.Edge {
+	rows := s.Store.GetInEdgesByNodeIDs(ids)
+	for _, edges := range rows {
+		for _, e := range edges {
+			s.saw("GetInEdgesByNodeIDs", e.FilePath)
+		}
+	}
+	return rows
+}
+
+// TestAGoModChangeReadsOnlyItsOwnRepository pins that a module every
+// repository of a workspace uses costs the build of one of them that
+// repository's rows: module and external symbol nodes are shared, so an
+// ordinary read into them returns every repository's.
+func TestAGoModChangeReadsOnlyItsOwnRepository(t *testing.T) {
+	const (
+		oldModule = "module::go:example.org/b@v1.0.0"
+		symbol    = "ext::go:example.org/b::T.Size"
+	)
+	store := builderOpenStore(t, "base")
+	nodes := []*graph.Node{
+		{ID: oldModule, Name: "example.org/b", Kind: graph.KindModule},
+		{ID: symbol, Name: "Size", Kind: graph.KindMethod, FilePath: "external::go:example.org/b"},
+	}
+	edges := []*graph.Edge{{From: symbol, To: oldModule, Kind: graph.EdgeDependsOnModule, FilePath: "external::go:example.org/b"}}
+	for _, repo := range []string{builderRepoPrefix, "other"} {
+		importer, caller := repo+"/useb/b.go", repo+"/through/t.go"
+		node := func(id, file string, kind graph.NodeKind, meta map[string]any) {
+			nodes = append(nodes, &graph.Node{ID: id, Name: id, Kind: kind, FilePath: file, RepoPrefix: repo, Meta: meta})
+		}
+		node(importer+"::import::example.org/b", importer, graph.KindImport, map[string]any{"path": "example.org/b"})
+		node(caller+"::Use", caller, graph.KindFunction, nil)
+		edges = append(edges,
+			&graph.Edge{From: importer + "::import::example.org/b", To: oldModule, Kind: graph.EdgeDependsOnModule, FilePath: importer},
+			&graph.Edge{From: caller + "::Use", To: symbol, Kind: graph.EdgeCalls, FilePath: caller, Line: 5},
+		)
+	}
+	if err := store.AddBatchChecked(nodes, edges); err != nil {
+		t.Fatal(err)
+	}
+
+	tree := goModEdit(t, "example.org/b v1.0.0", "example.org/b v1.1.0")
+	delta := &goModDelta{before: newGoModSide([]byte(goModFixtureHead)), after: newGoModSide([]byte(tree["go.mod"]))}
+	for name, compose := range map[string]func(repoRowSpy) LayerBase{
+		"over the store": func(s repoRowSpy) LayerBase { return s },
+		"over a layer on the store": func(s repoRowSpy) LayerBase {
+			return commitLayerBase{Reader: graph.NewOverlaidViewWithLayer(s, graph.NewOverlayLayer())}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			spy := repoRowSpy{Store: store, foreign: map[string]int{}}
+			out := map[string]struct{}{}
+			req := BuildRequest{Base: compose(spy), RepoPrefix: builderRepoPrefix}
+			if err := builderNewBuilder(store).collectGoModDependents(context.Background(), req, delta, out); err != nil {
+				t.Fatal(err)
+			}
+			want := []string{builderRepoPrefix + "/through/t.go", builderRepoPrefix + "/useb/b.go"}
+			if got := slices.Sorted(maps.Keys(out)); !slices.Equal(got, want) {
+				t.Errorf("files = %v, want %v", got, want)
+			}
+			if len(spy.foreign) != 0 {
+				t.Errorf("rows of another repository were read: %v", spy.foreign)
+			}
+		})
+	}
 }
 
 // goModProxyModule is one module version a test's module proxy serves.

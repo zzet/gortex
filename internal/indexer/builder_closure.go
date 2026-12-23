@@ -189,7 +189,11 @@ func (b *SparseGenerationBuilder) builderClosureCap(req BuildRequest) (int, stri
 		req.Identity.OwnerKind == checkoutLayerOwnerKind &&
 		req.Identity.CheckoutID != "" && req.Identity.BaseGenerationID > 0
 	if req.Identity.GenerationKind == DirtyLayerGenerationKind || checkoutCommit {
-		if sized := builderCommittedBaseClosureCap(len(req.Changes)); sized > defaultAffectedByMax {
+		changed := len(req.Changes)
+		if checkoutCommit && req.rejectTruncatedClosure {
+			changed = req.closureBudgetChanges
+		}
+		if sized := builderCommittedBaseClosureCap(changed); sized > defaultAffectedByMax {
 			return sized, ClosureCapFromChangeSized
 		}
 	}
@@ -520,7 +524,11 @@ func (b *SparseGenerationBuilder) affectedClosureContext(
 		fields := append([]zap.Field{
 			zap.String("repo", req.RepoPrefix),
 		}, closureTruncationLogFields(*report)...)
-		b.Logger.Warn("indexer: sparse generation closure truncated", fields...)
+		if req.rejectTruncatedClosure {
+			b.Logger.Debug("indexer: sparse generation closure truncated (declined before write)", fields...)
+		} else {
+			b.Logger.Warn("indexer: sparse generation closure truncated", fields...)
+		}
 	}
 	return closure, nil
 }
@@ -2098,7 +2106,7 @@ func (w *closureWalk) relativeArmProbeHits(stem string) bool {
 	switch ext := strings.ToLower(path.Ext(stem)); ext {
 	case ".vue", ".svelte", ".astro":
 		return isFile(stem)
-	case ".ts", ".tsx", ".js", ".jsx", ".mts", ".cts", ".mjs", ".cjs":
+	case ".ts", ".tsx", ".js", ".jsx", ".mts", ".cts", ".mjs", ".cjs", ".imba", ".imba2":
 		if isFile(stem) {
 			return true
 		}
@@ -2170,7 +2178,7 @@ func closureBareJSTSImport(importPath string, callers []string) bool {
 // TestTSAliasDiscovery_MayHaveCallersMatchesClosureJSTSPath).
 func closureJSTSPath(p string) bool {
 	switch strings.ToLower(path.Ext(p)) {
-	case ".ts", ".tsx", ".js", ".jsx", ".mts", ".cts", ".mjs", ".cjs",
+	case ".ts", ".tsx", ".js", ".jsx", ".mts", ".cts", ".mjs", ".cjs", ".imba", ".imba2",
 		".vue", ".svelte", ".astro":
 		return true
 	}
@@ -2228,7 +2236,7 @@ func closureJSTSDirEntryPoint(filePath string) bool {
 // closureModuleExts mirrors resolver.jsTSImportExts (jsts_imports.go:36-38),
 // the extensions a resolved JS/TS module specifier may carry on disk.
 var closureModuleExts = []string{
-	".ts", ".tsx", ".d.ts", ".js", ".jsx", ".mts", ".cts", ".mjs", ".cjs",
+	".ts", ".tsx", ".d.ts", ".js", ".jsx", ".mts", ".cts", ".mjs", ".cjs", ".imba", ".imba2",
 }
 
 // closureModuleProbes spells the file candidates one joined relative stem may
@@ -2365,8 +2373,19 @@ func (b *SparseGenerationBuilder) collectDependents(
 	if len(seedNodeIDs) == 0 {
 		return nil
 	}
+	return b.collectReferencingFiles(ctx, req, seedNodeIDs, req.Base.GetInEdgesByNodeIDs(seedNodeIDs), out)
+}
+
+// collectReferencingFiles is collectDependents over the seeds' incoming edges
+// a caller has read.
+func (b *SparseGenerationBuilder) collectReferencingFiles(
+	ctx context.Context,
+	req BuildRequest,
+	seedNodeIDs []string,
+	edgesByNode map[string][]*graph.Edge,
+	out map[string]struct{},
+) error {
 	sourceIDs := make(map[string]struct{})
-	edgesByNode := req.Base.GetInEdgesByNodeIDs(seedNodeIDs)
 	if err := ctx.Err(); err != nil {
 		return err
 	}

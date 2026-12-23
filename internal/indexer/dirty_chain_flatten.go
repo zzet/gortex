@@ -132,7 +132,7 @@ func (c *CheckoutCoordinator) flattenDirtyChainChecked(
 	}
 
 	phases.next("reservation")
-	generationID, handle, adopted, err := c.store.BeginPayloadGenerationWithStatus(ctx, store_sqlite.PayloadGenerationRequest{
+	reservation := store_sqlite.PayloadGenerationRequest{
 		OwnerKind: head.OwnerKind, GraphID: head.GraphID, LayerID: head.LayerID,
 		CheckoutID: head.CheckoutID, GenerationKind: head.GenerationKind,
 		BaseGenerationID:     root.GenerationID,
@@ -140,17 +140,21 @@ func (c *CheckoutCoordinator) flattenDirtyChainChecked(
 		ProvenanceCommitOID: head.ProvenanceCommitOID, ConfigHash: head.ConfigHash,
 		ExtractorVersions: head.ExtractorVersions, ResolverVersion: head.ResolverVersion,
 		DependencyRevision: head.DependencyRevision, CreatedAt: time.Now().Unix(),
-	})
+	}
+	generationID, handle, adopted, err := c.store.BeginPayloadGenerationWithStatus(ctx, reservation)
 	if err != nil {
 		return dirtyLayerBuild{}, nil, fmt.Errorf("indexer: begin the folded working-tree generation: %w", err)
 	}
 	if adopted {
 		return dirtyLayerBuild{}, nil, fmt.Errorf("%w: generation %d is being built by another writer", errFlattenRefused, generationID)
 	}
+	attempt := attemptFrom(ctx)
+	attempt.payload(GenerationIdentity(reservation), generationID, false)
 	phases.next("copy")
 	counts, finish, err := copy(ctx, oldestFirst, generationID)
 	abandon := func(cause error) {
 		phases.fail()
+		attempt.failed(generationID, generationFailureCause(ctx, cause))
 		if finish != nil {
 			finish(context.WithoutCancel(ctx), false)
 		}
@@ -205,7 +209,7 @@ func (c *CheckoutCoordinator) flattenDirtyChainChecked(
 		return dirtyLayerBuild{}, nil, cause
 	}
 	finish(context.WithoutCancel(ctx), true)
-	markPublicationPhase(ctx, PublicationPublished)
+	markPayloadPhase(ctx, generationID, PublicationPublished)
 	row, found, err := c.catalog.GetViewGeneration(ctx, generationID)
 	if err != nil || !found {
 		if err == nil {
