@@ -891,15 +891,14 @@ const nodesTableBody = ` (
     data_class    TEXT,
     clone_sig     TEXT,
     meta          BLOB,
-    PRIMARY KEY (id, view_gen)
+    PRIMARY KEY (view_gen, id)
 ) WITHOUT ROWID`
 
 // edgesTableBody is the same arrangement for edges. The synthetic AUTOINCREMENT
 // primary key is unchanged — it names a physical row, not a logical edge — and
-// the logical dedup key gains view_gen, again as its last column, so the same
-// edge may exist once per generation while a five-column identity probe still
-// seeks the key's prefix. The promoted and generated columns are added by
-// ensureEdgeColumns.
+// the logical dedup key gains view_gen, again as its first column, so the same
+// edge may exist once per generation and one generation's keys are adjacent. The
+// promoted and generated columns are added by ensureEdgeColumns.
 const edgesTableBody = ` (
     id               INTEGER PRIMARY KEY AUTOINCREMENT,
     from_id          TEXT NOT NULL,
@@ -914,7 +913,7 @@ const edgesTableBody = ` (
     cross_repo       INTEGER NOT NULL DEFAULT 0,
     ` + edgeViewGenColumnDDL + `,
     meta             BLOB,
-    UNIQUE(from_id, to_id, kind, file_path, line, view_gen)
+    UNIQUE(view_gen, from_id, to_id, kind, file_path, line)
 )`
 
 // nodesByQualIndexSQL backs GetNodeByQualName. Qualified names are
@@ -931,6 +930,22 @@ const nodesByQualIndexSQL = `CREATE INDEX IF NOT EXISTS nodes_by_qual ON nodes(q
 // and the query WHERE stay byte-identical — SQLite only uses a partial index
 // when the query's WHERE matches the index's.
 const edgesExternalIndexSQL = `CREATE INDEX IF NOT EXISTS edges_external ON edges(kind) WHERE ` + externalCallTargetPredicate
+
+// standaloneGraphIndexes are the core indexes the bulk-load registries leave
+// out.
+var standaloneGraphIndexes = []string{
+	nodesByQualIndexSQL,
+	edgesExternalIndexSQL,
+	// Keep this sparse frontier live during bulk loading. It must also be
+	// buildable before the view-generation migration adds view_gen.
+	`CREATE INDEX IF NOT EXISTS nodes_missing_workspace_slugs ON nodes(repo_prefix)
+			WHERE workspace_id = '' OR project_id = ''`,
+}
+
+// graphCoreIndexCount is how many indexes createGraphCoreIndexes creates.
+func graphCoreIndexCount() int {
+	return len(bulkDroppableIndexes) + len(bulkAlwaysLiveIndexes) + len(standaloneGraphIndexes)
+}
 
 // createGraphCoreIndexes builds every secondary index over nodes and edges.
 //
@@ -955,14 +970,7 @@ func createGraphCoreIndexes(db schemaColumnDB) error {
 			return fmt.Errorf("%s: %w", idx.name, err)
 		}
 	}
-	for _, ddl := range []string{
-		nodesByQualIndexSQL,
-		edgesExternalIndexSQL,
-		// Keep this sparse frontier live during bulk loading. It must also be
-		// buildable before the view-generation migration adds view_gen.
-		`CREATE INDEX IF NOT EXISTS nodes_missing_workspace_slugs ON nodes(repo_prefix)
-			WHERE workspace_id = '' OR project_id = ''`,
-	} {
+	for _, ddl := range standaloneGraphIndexes {
 		if _, err := db.Exec(ddl); err != nil {
 			return err
 		}
@@ -992,15 +1000,15 @@ var schemaSQL = graphSchemaSQL + sidecarSchemaSQL + generationMaskSchemaSQL +
 //
 // Schema choices
 //
-//   - (id, view_gen) is the nodes primary key; the upsert conflict target
+//   - (view_gen, id) is the nodes primary key; the upsert conflict target
 //     names both columns, giving idempotent re-adds with last-write-wins on
-//     every other column, matching the in-memory store's behaviour. Every row
-//     a plain index writes sits at generation 0, so one graph behaves exactly
-//     as it did when id alone was the key — down to the query plans, because
-//     id is still the key's leading column.
+//     every other column, matching the in-memory store's behaviour. The
+//     generation leads this key and every key below that a save writes: the
+//     rows of one save are then neighbours on a few pages, where a trailing
+//     generation spread them one per page over the whole table.
 //
 //   - edges has a synthetic INTEGER PRIMARY KEY plus a UNIQUE
-//     constraint over (from_id, to_id, kind, file_path, line, view_gen) --
+//     constraint over (view_gen, from_id, to_id, kind, file_path, line) --
 //     the logical edge key the in-memory store uses for dedup, taken per
 //     generation. INSERT OR IGNORE on that constraint matches the in-memory
 //     "second AddEdge for the same key is a no-op" semantics.

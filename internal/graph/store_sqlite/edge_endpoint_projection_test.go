@@ -334,9 +334,9 @@ func TestEdgeEndpointProjectionPlanLock(t *testing.T) {
 		return []lockedQuery{
 			{
 				name:   "recorded_at",
-				query:  edgeEndpointsRecordedAtPrefix + inPlaceholders(len(paths)) + edgeEndpointsRecordedAtSuffix,
+				query:  edgeEndpointsRecordedAtPrefix + inPlaceholders(len(paths)) + recordedAtSuffix,
 				args:   recordedArgs,
-				want:   "USING INDEX edges_by_file (file_path=?)",
+				want:   "USING INDEX edges_by_file (file_path=? AND view_gen=?)",
 				forbid: []string{"SCAN edges", "edges_by_generation"},
 			},
 			{
@@ -357,7 +357,7 @@ func TestEdgeEndpointProjectionPlanLock(t *testing.T) {
 				name:   "node_names",
 				query:  nodeNamesByIDsPrefix + inPlaceholders(len(ids)) + `) AND view_gen = ?`,
 				args:   namesArgs,
-				want:   "USING PRIMARY KEY (id=? AND view_gen=?)",
+				want:   "USING PRIMARY KEY (view_gen=? AND id=?)",
 				forbid: []string{"SCAN nodes"},
 			},
 			{
@@ -389,10 +389,8 @@ func TestEdgeEndpointProjectionPlanLock(t *testing.T) {
 	}
 
 	t.Run("no_stats", func(t *testing.T) {
-		if statsTableExists(t, s) {
-			t.Fatal("fixture created sqlite_stat1 without an explicit refresh")
-		}
 		withReceiverPlanLockWriter(t, s, func(ctx context.Context, conn *sql.Conn) {
+			pinnedStatsOnly(t, ctx, conn)
 			assertLocked(t, ctx, conn)
 		})
 	})
@@ -408,6 +406,9 @@ func TestEdgeEndpointProjectionPlanLock(t *testing.T) {
 				if _, err := conn.ExecContext(ctx, `INSERT INTO sqlite_stat1(tbl, idx, stat) VALUES (?, ?, ?)`, row[0], row[1], row[2]); err != nil {
 					t.Fatalf("insert stat row %v: %v", row, err)
 				}
+			}
+			if err := pinGenerationKeyStats(ctx, conn); err != nil {
+				t.Fatalf("pin generation key statistics: %v", err)
 			}
 			if _, err := conn.ExecContext(ctx, `ANALYZE sqlite_schema`); err != nil {
 				t.Fatalf("reload statistics: %v", err)

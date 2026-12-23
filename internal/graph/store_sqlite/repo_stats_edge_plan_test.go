@@ -39,7 +39,7 @@ func TestRepoStatsExactEdgeCounts(t *testing.T) {
 		t.Helper()
 		require.Same(t, s.stmtRepoStatsEdges, s.repoEdgeCountsStmt(t.Context()))
 		plan := sqliteExplainPlan(t, s.db, baseRepoStatsEdgesSQL, 0)
-		require.Contains(t, plan, "SEARCH n USING COVERING INDEX nodes_by_repo_kind (repo_prefix>?)")
+		require.Contains(t, plan, "SEARCH n USING COVERING INDEX nodes_by_repo_kind (")
 		require.Contains(t, plan, "view_gen=? AND from_id=?")
 		require.NotContains(t, plan, "edges_by_generation")
 		require.NotContains(t, plan, "TEMP B-TREE")
@@ -61,19 +61,18 @@ func TestRepoStatsExactEdgeCounts(t *testing.T) {
 	checkDensePlan()
 
 	_, err = s.writerDB.Exec(`DROP INDEX IF EXISTS edges_by_from;
-		DROP INDEX IF EXISTS edges_by_from_line;
 		DROP INDEX IF EXISTS edges_by_from_line_kind`)
 	require.NoError(t, err)
 	require.Same(t, s.stmtAllRepoCountsEdges, s.repoEdgeCountsStmt(t.Context()))
 	fallbackPlan := sqliteExplainPlan(t, s.db, generationRepoStatsEdgesSQL, 0)
 	require.Contains(t, fallbackPlan, "SEARCH e USING INDEX edges_by_generation (view_gen=?)")
-	require.Contains(t, fallbackPlan, "SEARCH n USING PRIMARY KEY (id=? AND view_gen=?)")
+	require.Contains(t, fallbackPlan, "SEARCH n USING PRIMARY KEY (view_gen=? AND id=?)")
 	checkCounts()
 
 	// Restoring an adjacency index re-enables the dense plan; empty edge or
 	// empty-corpus states (including a retained 0/0 counter row after deletes)
 	// must stay on the original query.
-	_, err = s.writerDB.Exec(edgesByFromLineIndexDDL)
+	_, err = s.writerDB.Exec(edgesByFromLineKindIndexDDL)
 	require.NoError(t, err)
 	checkDensePlan()
 

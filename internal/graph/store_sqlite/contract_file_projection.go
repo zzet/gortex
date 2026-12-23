@@ -58,17 +58,6 @@ func (s *Store) loadContractProjection(ctx context.Context, paths, ids []string,
 	defer func() { _ = tx.Rollback() }()
 	p := graph.ContractFileProjection{FileNodes: make(map[string][]*graph.Node), Targets: make(map[string]*graph.Node), SourceNodes: make(map[string]*graph.Node)}
 	budget := graph.ContractProjectionRowLimit
-	// Probe inside this read transaction so an optional index is never pinned
-	// based on a stale presence memo across a cold bulk schema change.
-	var composite bool
-	if err := tx.QueryRowContext(ctx, edgesByFileGenerationIndexPresenceSQL, edgesByFileGenerationIndexName).Scan(&composite); err != nil {
-		return graph.ContractFileProjection{}, err
-	}
-	edgeFileIndex := "edges_by_file"
-	if composite {
-		edgeFileIndex = edgesByFileGenerationIndexName
-	}
-
 	if byFile {
 		for start := 0; start < len(paths); start += lookupChunkSize {
 			chunk := paths[start:min(start+lookupChunkSize, len(paths))]
@@ -84,7 +73,7 @@ func (s *Store) loadContractProjection(ctx context.Context, paths, ids []string,
 					p.ScalarNodes = append(p.ScalarNodes, node)
 				}
 			}
-			query = `SELECT COALESCE(n.repo_prefix,''), ` + contractProjectionEdgeColumns() + ` FROM edges AS e INDEXED BY ` + edgeFileIndex + ` LEFT JOIN nodes AS n ON n.id = e.from_id AND n.view_gen = e.view_gen WHERE e.file_path IN (` + inPlaceholders(len(chunk)) + `) AND e.view_gen = ? AND e.kind IN ` + contractOwnerKindsSQL + ` LIMIT ?`
+			query = `SELECT COALESCE(n.repo_prefix,''), ` + contractProjectionEdgeColumns() + ` FROM edges AS e INDEXED BY edges_by_file LEFT JOIN nodes AS n ON n.id = e.from_id AND n.view_gen = e.view_gen WHERE e.file_path IN (` + inPlaceholders(len(chunk)) + `) AND e.view_gen = ? AND e.kind IN ` + contractOwnerKindsSQL + ` LIMIT ?`
 			args[len(args)-1] = budget + 1
 			rows, err := s.contractProjectionEdges(ctx, tx, query, args, &budget)
 			if err != nil {

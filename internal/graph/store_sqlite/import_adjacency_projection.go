@@ -25,7 +25,7 @@ import (
 //
 // The hot branch is pinned the same way, for the same kind of reason: the
 // requested paths drive, each one is an edges_by_file probe, and each import
-// row's source node is a primary-key lookup on (id, view_gen). Unpinned and
+// row's source node is a primary-key lookup on (view_gen, id). Unpinned and
 // without sqlite_stat1 rows — which is the state of a store the resolver runs
 // against straight after a cold direct-to-disk load — the planner read
 // `source.view_gen = ?` as a selective equality and drove the branch from

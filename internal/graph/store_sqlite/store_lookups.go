@@ -43,7 +43,7 @@ const lookupNodeColsLight = lookupNodeColsLightPrefix
 // Meta map (or retain docs/signatures) for every node.
 var lookupNodeSummaryCols = strings.SplitN(lookupNodeCols, ", signature", 2)[0]
 
-// nodesPrimaryKeyIndexName is the name SQLite gives the (id, view_gen) primary
+// nodesPrimaryKeyIndexName is the name SQLite gives the (view_gen, id) primary
 // key of the WITHOUT ROWID nodes table; pragma index_list reports it with
 // origin 'pk'. The key has no sqlite_schema row of its own: SQLite derives the
 // name from the table's declaration on every schema load, so it holds as well
@@ -627,7 +627,7 @@ func (s *Store) getEdgeCandidates(ctx context.Context, endpoints []graph.EdgeEnd
 // the plan-lock test can EXPLAIN the exact SQL GetEdgeCandidates executes
 // (store_bfs.go precedent). The wanted CTE is the scanned side by construction.
 // Endpoint batches CROSS JOIN to the logical endpoint unique index
-// (from_id,to_id): +view_gen remains a residual filter, so generation-first
+// (view_gen,from_id,to_id), named outright so generation-first
 // edges_by_from cannot turn a hot source into the probe's fan-out. Exact and
 // any-site batches use their ordinary view_gen predicates and therefore seek
 // the generation-first (view_gen,from_id,line[,kind]) site prefixes.
@@ -651,7 +651,7 @@ func edgeCandidatesEndpointQuery(pairs int) string {
 	      SELECT ` + lookupQualifiedEdgeCols + `
 	        FROM wanted AS w
 	        CROSS JOIN edges AS e INDEXED BY sqlite_autoindex_edges_1 ON e.from_id = w.from_id AND e.to_id = w.to_id
-	       WHERE +e.view_gen = ?
+	       WHERE e.view_gen = ?
 	       ORDER BY e.kind, e.id`
 }
 
@@ -663,12 +663,15 @@ func edgeCandidatesExactSiteQuery(triples int) string {
 	       WHERE e.view_gen = ?`
 }
 
+// A site's bucket lists its edges in row id order, which the index that serves
+// this probe interleaves with kind.
 func edgeCandidatesAnySiteQuery(pairs int) string {
 	return `WITH wanted(from_id, line) AS (VALUES ` + edgeCandidatesValues(pairs, "(?, ?)") + `)
 	      SELECT DISTINCT ` + lookupQualifiedEdgeCols + `
 	        FROM wanted AS w
 	        CROSS JOIN edges AS e ON e.from_id = w.from_id AND e.line = w.line
-	       WHERE e.view_gen = ?`
+	       WHERE e.view_gen = ?
+	       ORDER BY e.id`
 }
 
 // edgeCandidateIdentity mirrors the edges table's logical UNIQUE key. A row

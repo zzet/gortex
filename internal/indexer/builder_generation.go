@@ -205,6 +205,8 @@ type BuildRequest struct {
 	importBatch bool
 	// prePublishBarrier runs before lane reentry and the final freshness fence.
 	prePublishBarrier func()
+	// captureControlAbsences snapshots named absence proofs before the fence.
+	captureControlAbsences func(context.Context)
 	// importReadSetReady excludes filesystems without a short reentry proof.
 	importReadSetReady func(context.Context) bool
 	prePublishRecheck  func(context.Context) (bool, error)

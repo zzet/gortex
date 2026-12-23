@@ -13,7 +13,8 @@ import (
 )
 
 // privateBaselineEdgeCandidatesEndpointQuery freezes the old expression for
-// attribution and parity after the production builder changes.
+// attribution and parity after the production builder changes. It relied on
+// edges_by_from for its order within a pair; parity cases state that order.
 func privateBaselineEdgeCandidatesEndpointQuery(pairs int) string {
 	return `WITH wanted(from_id, to_id) AS (VALUES ` + edgeCandidatesValues(pairs, "(?, ?)") + `)
 		SELECT ` + lookupQualifiedEdgeCols + `
@@ -100,7 +101,7 @@ func TestPrivateEdgeCandidatesEndpointGenerationQualifierPreservesRowsAndMetadat
 	for _, generation := range []int64{0, 7, deepGeneration, deepGeneration + 1} {
 		t.Run(fmt.Sprintf("generation-%d", generation), func(t *testing.T) {
 			args := privateEdgeEndpointArgs(pairs, generation)
-			current, err := store.queryEdgeCandidatesSQL(privateBaselineEdgeCandidatesEndpointQuery(len(pairs)), args...)
+			current, err := store.queryEdgeCandidatesSQL(privateBaselineEdgeCandidatesEndpointQuery(len(pairs))+` ORDER BY e.kind, e.id`, args...)
 			if err != nil {
 				t.Fatalf("query current rows: %v", err)
 			}
@@ -129,7 +130,7 @@ func TestPrivateGetEdgeCandidatesPreservesFirstMatchAndSitePointer(t *testing.T)
 	}
 
 	pair := []privateEdgeEndpoint{{from: first.From, to: first.To}}
-	baseline, err := store.queryEdgeCandidatesSQL(privateBaselineEdgeCandidatesEndpointQuery(1), privateEdgeEndpointArgs(pair, generation)...)
+	baseline, err := store.queryEdgeCandidatesSQL(privateBaselineEdgeCandidatesEndpointQuery(1)+` ORDER BY e.kind, e.id`, privateEdgeEndpointArgs(pair, generation)...)
 	if err != nil {
 		t.Fatalf("query baseline candidates: %v", err)
 	}
@@ -171,7 +172,7 @@ func TestPrivateEdgeCandidatesEndpointGenerationQualifierRepeatedPairAcrossGener
 	pairs := []privateEdgeEndpoint{{from: "stable-source", to: "stable-target"}}
 	for _, generation := range []int64{0, generations / 2, generations - 1} {
 		args := privateEdgeEndpointArgs(pairs, generation)
-		baseline, err := store.queryEdgeCandidatesSQL(privateBaselineEdgeCandidatesEndpointQuery(1), args...)
+		baseline, err := store.queryEdgeCandidatesSQL(privateBaselineEdgeCandidatesEndpointQuery(1)+` ORDER BY e.kind, e.id`, args...)
 		if err != nil {
 			t.Fatalf("query baseline generation %d: %v", generation, err)
 		}
@@ -188,7 +189,7 @@ func TestPrivateEdgeCandidatesEndpointGenerationQualifierRepeatedPairAcrossGener
 	const iterations = 64
 	start := time.Now()
 	for i := 0; i < iterations; i++ {
-		if _, err := store.queryEdgeCandidatesSQL(privateBaselineEdgeCandidatesEndpointQuery(1), args...); err != nil {
+		if _, err := store.queryEdgeCandidatesSQL(privateBaselineEdgeCandidatesEndpointQuery(1)+` ORDER BY e.kind, e.id`, args...); err != nil {
 			t.Fatalf("warm baseline iteration %d: %v", i, err)
 		}
 	}

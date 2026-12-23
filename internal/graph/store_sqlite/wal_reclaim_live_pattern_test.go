@@ -246,15 +246,15 @@ func prepareSteadyStateLongReaderStore(t *testing.T, s *Store) {
 	if err := s.EnsureRowCounters(setupCtx); err != nil {
 		t.Fatalf("initialize row counters before steady-state workload: %v", err)
 	}
-	if err := s.buildLazyIndexOnce(setupCtx); err != nil {
+	if err := s.buildKindGenerationIndexOnce(setupCtx); err != nil {
 		t.Fatalf("build lazy index before steady-state workload: %v", err)
 	}
 	installed, err := s.rowCountersInstalled(setupCtx)
-	if err != nil || !installed || !s.rowCountersReady.Load() || !s.fileGenerationIndexPresent() {
+	if err != nil || !installed || !s.rowCountersReady.Load() || !s.kindGenerationIndexPresent() {
 		t.Fatalf("steady-state maintenance readiness: counters_installed=%t counters_ready=%t index_present=%t error=%v",
-			installed, s.rowCountersReady.Load(), s.fileGenerationIndexPresent(), err)
+			installed, s.rowCountersReady.Load(), s.kindGenerationIndexPresent(), err)
 	}
-	t.Log("steady-state maintenance ready: row counters installed and seeded; lazy file-generation index present; background workers remain enabled")
+	t.Log("steady-state maintenance ready: row counters installed and seeded; lazy kind-generation index present; background workers remain enabled")
 }
 
 func checkLongReaderContract(t *testing.T, s *Store, run longReaderRun, threshold int64, logs string) {

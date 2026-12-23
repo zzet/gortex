@@ -84,7 +84,7 @@ func TestHotQueryPlansLocked(t *testing.T) {
 			// edges_by_from without line) re-reads a hub caller's whole
 			// out-edge row set once per site — the production misplan that
 			// cost the cross-package guard ~980s of a cold index before
-			// edges_by_from_line existed. Lock the property, not the name.
+			// edges_by_from_line_kind existed. Lock the property, not the name.
 			name:   "edge_candidates_exact_site",
 			query:  edgeCandidatesExactSiteQuery(3),
 			args:   10,
@@ -107,7 +107,7 @@ func TestHotQueryPlansLocked(t *testing.T) {
 			name:   "repo_node_ids_by_kinds",
 			query:  repoNodeIDsByKindsQuery(),
 			args:   3,
-			want:   []string{"nodes_by_repo_kind (repo_prefix=? AND kind=?)"},
+			want:   []string{"nodes_by_repo_kind (repo_prefix=? AND kind=? AND view_gen=?)"},
 			forbid: []string{"SCAN n", "USE TEMP B-TREE"},
 		},
 		{

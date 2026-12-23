@@ -102,6 +102,10 @@ type daemonState struct {
 // owned-process migration/listener regressions. Production uses the same builder.
 var buildDaemonStateForStart = buildDaemonState
 
+// daemonUpgradeContext ends when the starting daemon is told to stop. It is nil
+// outside a daemon start.
+var daemonUpgradeContext context.Context
+
 // buildDaemonState builds the daemon's stack through the shared
 // serverstack constructor and returns the long-lived daemonState the
 // warmup loop and controller share.
@@ -142,6 +146,7 @@ func buildDaemonStateWithUpgradeCheckpoint(logger *zap.Logger, checkpoint func(s
 		Logger:            logger,
 		Version:           version,
 		MigrationObserver: observeMigration,
+		UpgradeContext:    daemonUpgradeContext,
 		Embedder: serverstack.EmbedderRequest{
 			FlagChanged: daemonEmbeddingsChanged,
 			FlagEnabled: daemonEmbeddings,
@@ -197,7 +202,11 @@ func buildDaemonStateWithUpgradeCheckpoint(logger *zap.Logger, checkpoint func(s
 	return state, nil
 }
 
-const daemonStartupHeartbeatInterval = 2 * time.Second
+const (
+	daemonStartupHeartbeatInterval = 2 * time.Second
+	// daemonMigrationLogInterval spaces the log lines of one long step.
+	daemonMigrationLogInterval = 10 * time.Second
+)
 
 type daemonStartupReporter struct {
 	mu         sync.Mutex
@@ -208,6 +217,12 @@ type daemonStartupReporter struct {
 	stopOnce   sync.Once
 	closing    atomic.Bool
 	writeState func(daemon.RuntimeState) error
+
+	// context ends when the daemon is told to stop, so a schema upgrade can
+	// stop too: it continues from the same place on the next start.
+	context       context.Context
+	cancelContext context.CancelFunc
+	loggedAt      time.Time
 }
 
 func newDaemonStartupReporter(logger *zap.Logger) *daemonStartupReporter {
@@ -229,6 +244,7 @@ func newDaemonStartupReporterWithWriter(logger *zap.Logger, write func(daemon.Ru
 		done:       make(chan struct{}),
 		writeState: write,
 	}
+	r.context, r.cancelContext = context.WithCancel(context.Background())
 	r.publishLocked()
 	go r.heartbeat()
 	return r
@@ -261,9 +277,20 @@ func (r *daemonStartupReporter) ObserveMigration(progress store_sqlite.Migration
 		r.state.StartupPhase = daemon.StartupMigrating
 		r.state.MigrationVersion = progress.Version
 		r.state.MigrationName = progress.Name
+		r.state.MigrationDetail, r.state.MigrationPercent = "", 0
 		r.state.StartupError = ""
 		r.logger.Info("daemon: schema migration starting",
 			zap.Int("version", progress.Version), zap.String("name", progress.Name))
+	case store_sqlite.MigrationProgressed:
+		// The heartbeat publishes these; a step reports far more often.
+		r.state.MigrationDetail, r.state.MigrationPercent = progress.Detail, progress.Percent
+		if now := time.Now(); now.Sub(r.loggedAt) >= daemonMigrationLogInterval {
+			r.loggedAt = now
+			r.logger.Info("daemon: schema migration progress",
+				zap.Int("version", progress.Version), zap.String("detail", progress.Detail),
+				zap.Int("percent", progress.Percent), zap.Duration("elapsed", progress.Elapsed))
+		}
+		return
 	case store_sqlite.MigrationFinished:
 		r.logger.Info("daemon: schema migration complete",
 			zap.Int("version", progress.Version), zap.String("name", progress.Name),
@@ -272,6 +299,9 @@ func (r *daemonStartupReporter) ObserveMigration(progress store_sqlite.Migration
 		// recreates indexes and stamps the schema. Keep the upgrade refusal
 		// phase until the successful builder return records StoreOpened.
 	case store_sqlite.MigrationFailed:
+		if errors.Is(progress.Error, context.Canceled) {
+			return // stopped on request; the start itself says so
+		}
 		r.logger.Error("daemon: schema migration failed",
 			zap.Int("version", progress.Version), zap.String("name", progress.Name),
 			zap.Duration("elapsed", progress.Elapsed), zap.Error(progress.Error))
@@ -300,7 +330,27 @@ func (r *daemonStartupReporter) StoreOpened() {
 	r.state.StartupPhase = daemon.StartupOpeningStore
 	r.state.MigrationVersion = 0
 	r.state.MigrationName = ""
+	r.state.MigrationDetail, r.state.MigrationPercent = "", 0
 	r.publishLocked()
+}
+
+// upgradeProgress is what a waiting client is told about the upgrade that is
+// running: how far it is, and what it is doing. ok is false when none is.
+func upgradeProgress(st daemon.RuntimeState) (text string, percent int, ok bool) {
+	if st.StartupPhase != daemon.StartupMigrating {
+		return "", 0, false
+	}
+	text = fmt.Sprintf("migrating schema v%d (%s)", st.MigrationVersion, st.MigrationName)
+	if st.MigrationDetail != "" {
+		text += fmt.Sprintf(": %s, %d%%", st.MigrationDetail, st.MigrationPercent)
+	}
+	return text, st.MigrationPercent, true
+}
+
+func (r *daemonStartupReporter) progress() (string, int, bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return upgradeProgress(r.state)
 }
 
 func (r *daemonStartupReporter) Fail(err error) {
@@ -318,6 +368,7 @@ func (r *daemonStartupReporter) Serving(backendPath string) {
 	r.state.StartupPhase = daemon.StartupServing
 	r.state.MigrationVersion = 0
 	r.state.MigrationName = ""
+	r.state.MigrationDetail, r.state.MigrationPercent = "", 0
 	r.state.StartupError = ""
 	r.publishLocked()
 }
@@ -326,6 +377,7 @@ func (r *daemonStartupReporter) Serving(backendPath string) {
 // or waiting for a filesystem write already in progress.
 func (r *daemonStartupReporter) Cancel() {
 	r.closing.Store(true)
+	r.cancelContext()
 	r.stopOnce.Do(func() { close(r.stop) })
 }
 
@@ -363,6 +415,10 @@ func boundedStartupError(err error) string {
 	var short *store_sqlite.InsufficientUpgradeSpaceError
 	if errors.As(err, &short) {
 		return short.Error() + " (--backend-path starts the daemon on another volume)"
+	}
+	var conversion *store_sqlite.GraphConversionError
+	if errors.As(err, &conversion) {
+		return conversion.Summary() + "; the cause is in the daemon log"
 	}
 	// Runtime state is consumed out of band and must not become a side
 	// channel for SQL text, filesystem paths, DSNs, or credentials embedded in

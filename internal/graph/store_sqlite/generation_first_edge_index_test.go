@@ -28,21 +28,18 @@ const (
 var privateEdgeIndexNames = []string{
 	"edges_by_to",
 	"edges_by_from",
-	"edges_by_from_line",
 	"edges_by_from_line_kind",
 }
 
 var privateBaselineEdgeIndexDDL = map[string]string{
 	"edges_by_to":             `CREATE INDEX edges_by_to ON edges(to_id, view_gen, kind)`,
 	"edges_by_from":           `CREATE INDEX edges_by_from ON edges(from_id, view_gen, kind)`,
-	"edges_by_from_line":      `CREATE INDEX edges_by_from_line ON edges(from_id, line)`,
 	"edges_by_from_line_kind": `CREATE INDEX edges_by_from_line_kind ON edges(from_id, line, kind)`,
 }
 
 var privateGenerationFirstEdgeIndexDDL = map[string]string{
 	"edges_by_to":             `CREATE INDEX edges_by_to ON edges(view_gen, to_id, kind)`,
 	"edges_by_from":           `CREATE INDEX edges_by_from ON edges(view_gen, from_id, kind)`,
-	"edges_by_from_line":      `CREATE INDEX edges_by_from_line ON edges(view_gen, from_id, line)`,
 	"edges_by_from_line_kind": `CREATE INDEX edges_by_from_line_kind ON edges(view_gen, from_id, line, kind)`,
 }
 
@@ -176,10 +173,10 @@ func TestPrivateGenerationFirstEdgeIndexV28CandidateMigration(t *testing.T) {
 	privateAssertEdgeRowsDigest(t, store, beforeRows)
 
 	// v26's registry already covers edges_by_from and edges_by_to but not the
-	// two site indexes. The staged v27 layout models that chain exactly.
+	// site index. The staged v27 layout models that chain exactly.
 	if got, err := privateMismatchedGenerationFirstEdgeCandidateIndexes(store.db); err != nil {
 		t.Fatalf("inspect mixed v26/v28 shape: %v", err)
-	} else if want := []string{"edges_by_from_line", "edges_by_from_line_kind"}; strings.Join(got, ",") != strings.Join(want, ",") {
+	} else if want := []string{"edges_by_from_line_kind"}; strings.Join(got, ",") != strings.Join(want, ",") {
 		t.Fatalf("mixed v26/v28 mismatches=%v want=%v", got, want)
 	}
 	if err := store.Close(); err != nil {
@@ -261,7 +258,6 @@ func TestPrivateGenerationFirstEdgeIndexV28OpenMigratesEveryPriorLayout(t *testi
 		{name: "v27_v26_endpoint_only", definitions: map[string]string{
 			"edges_by_from":           privateGenerationFirstEdgeIndexDDL["edges_by_from"],
 			"edges_by_to":             privateGenerationFirstEdgeIndexDDL["edges_by_to"],
-			"edges_by_from_line":      privateBaselineEdgeIndexDDL["edges_by_from_line"],
 			"edges_by_from_line_kind": privateBaselineEdgeIndexDDL["edges_by_from_line_kind"],
 		}},
 		{name: "v27_all_generation_leading", definitions: privateGenerationFirstEdgeIndexDDL},
@@ -316,16 +312,16 @@ func TestPrivateGenerationFirstEdgeIndexV28OpenFailureRollsBackLiveStore(t *test
 
 	index := -1
 	for i := range bulkDroppableIndexes {
-		if bulkDroppableIndexes[i].name == "edges_by_from_line" {
+		if bulkDroppableIndexes[i].name == "edges_by_from_line_kind" {
 			index = i
 			break
 		}
 	}
 	if index < 0 {
-		t.Fatal("edges_by_from_line missing from production bulk registry")
+		t.Fatal("edges_by_from_line_kind missing from production bulk registry")
 	}
 	original := bulkDroppableIndexes[index].ddl
-	bulkDroppableIndexes[index].ddl = `CREATE INDEX edges_by_from_line ON missing_edges(view_gen, from_id, line)`
+	bulkDroppableIndexes[index].ddl = `CREATE INDEX edges_by_from_line_kind ON missing_edges(view_gen, from_id, line, kind)`
 	t.Cleanup(func() { bulkDroppableIndexes[index].ddl = original })
 
 	if reopened, err := Open(path); err == nil {
@@ -362,7 +358,7 @@ func privateEdgeMigrationDiskSnapshot(tb testing.TB, path string) privateEdgeMig
 	if err := db.QueryRow(`SELECT count(*) FROM edges`).Scan(&snapshot.EdgeRows); err != nil {
 		tb.Fatalf("read snapshot edge rows: %v", err)
 	}
-	rows, err := db.Query(`SELECT name, sql FROM sqlite_master WHERE type = 'index' AND name IN ('edges_by_from', 'edges_by_to', 'edges_by_from_line', 'edges_by_from_line_kind') ORDER BY name`)
+	rows, err := db.Query(`SELECT name, sql FROM sqlite_master WHERE type = 'index' AND name IN ('edges_by_from', 'edges_by_to', 'edges_by_from_line_kind') ORDER BY name`)
 	if err != nil {
 		tb.Fatalf("read snapshot index definitions: %v", err)
 	}
@@ -401,7 +397,6 @@ func privateStageV27EdgeCandidateIndexes(tb testing.TB, store *Store) {
 	privateStageV27EdgeCandidateIndexesWith(tb, store, map[string]string{
 		"edges_by_from":           privateGenerationFirstEdgeIndexDDL["edges_by_from"],
 		"edges_by_to":             privateGenerationFirstEdgeIndexDDL["edges_by_to"],
-		"edges_by_from_line":      privateBaselineEdgeIndexDDL["edges_by_from_line"],
 		"edges_by_from_line_kind": privateBaselineEdgeIndexDDL["edges_by_from_line_kind"],
 	})
 }
@@ -466,7 +461,6 @@ func privateMismatchedGenerationFirstEdgeCandidateIndexesTx(tx *sql.Tx) ([]strin
 	want := map[string][]string{
 		"edges_by_from":           {"view_gen", "from_id", "kind"},
 		"edges_by_to":             {"view_gen", "to_id", "kind"},
-		"edges_by_from_line":      {"view_gen", "from_id", "line"},
 		"edges_by_from_line_kind": {"view_gen", "from_id", "line", "kind"},
 	}
 	var mismatched []string
@@ -1281,7 +1275,6 @@ func privateAssertEdgeReaderPlans(t *testing.T, db *sql.DB, layout privateEdgeIn
 	}{
 		{name: "incoming", index: "edges_by_to", query: `SELECT id FROM edges INDEXED BY edges_by_to WHERE view_gen=? AND to_id=?`, args: []any{int64(7), "target-hot"}},
 		{name: "outgoing", index: "edges_by_from", query: `SELECT id FROM edges INDEXED BY edges_by_from WHERE view_gen=? AND from_id=?`, args: []any{int64(7), "source-a"}},
-		{name: "any-site", index: "edges_by_from_line", query: `SELECT id FROM edges INDEXED BY edges_by_from_line WHERE view_gen=? AND from_id=? AND line=?`, args: []any{int64(7), "source-a", 90}},
 		{name: "exact-site", index: "edges_by_from_line_kind", query: `SELECT id FROM edges INDEXED BY edges_by_from_line_kind WHERE view_gen=? AND from_id=? AND line=? AND kind=?`, args: []any{int64(7), "source-a", 90, string(graph.EdgeCalls)}},
 	}
 	for _, tc := range forced {

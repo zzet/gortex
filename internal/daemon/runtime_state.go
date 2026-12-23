@@ -46,7 +46,10 @@ type RuntimeState struct {
 	StartupUpdatedAt int64        `json:"startup_updated_at,omitempty"`
 	MigrationVersion int          `json:"migration_version,omitempty"`
 	MigrationName    string       `json:"migration_name,omitempty"`
-	StartupError     string       `json:"startup_error,omitempty"`
+	// MigrationDetail and MigrationPercent say how far a long step is.
+	MigrationDetail  string `json:"migration_detail,omitempty"`
+	MigrationPercent int    `json:"migration_percent,omitempty"`
+	StartupError     string `json:"startup_error,omitempty"`
 }
 
 // StartupProgressFresh reports whether st is a live pre-socket progress record

@@ -244,6 +244,9 @@ func (s *Store) repairDenseIndex(ctx context.Context, idx bulkDroppableIndex) er
 	if _, err := s.writerDB.ExecContext(ctx, idx.ddl); err != nil {
 		return fmt.Errorf("store_sqlite: repair index %s: %w", idx.name, err)
 	}
+	if err := pinGenerationKeyStats(ctx, s.writerDB); err != nil {
+		log.Printf("store_sqlite: planner stats pin after index repair failed index=%s error=%q", idx.name, err)
+	}
 	// Under the hold that built it, so whichever window recorded the name, the
 	// index it names is present now.
 	var remaining []bulkDroppableIndex

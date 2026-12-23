@@ -11,40 +11,22 @@ import (
 	"time"
 )
 
-// edges_by_file_generation serves the by-recording-file reads of one
-// generation (EdgeEndpointsRecordedAt, RecordedEdgesAt). edges_by_file
-// (file_path, kind) carries no generation, so on a store that keeps many
-// generations those reads visit a file's whole history: on the live store
-// config.go's rows span 41 generations (53,336 rows) for the ~1,400 one
-// generation holds, and a composed view pays that once per level.
-//
-// The index is additive, optional and existence-detected; it is not part of
-// the schema version (it stays 29). An older binary opening a store that has
-// it simply carries an extra index SQLite maintains on every write, so a
-// binary rollback stays possible. It is NOT built inside Open: on a store of
-// millions of edges a CREATE INDEX takes minutes, and Open gates the daemon's
-// readiness. A store without it gets it from the lazy builder below, on the
-// maintenance lane, after open; until then the readers use the legacy
-// edges_by_file plan. A cold
-// bulk window drops it with the other dense indexes and the builder restores
-// it after the window closes.
-const (
-	edgesByFileGenerationIndexName        = "edges_by_file_generation"
-	edgesByFileGenerationIndexDDL         = `CREATE INDEX IF NOT EXISTS edges_by_file_generation ON edges(file_path, view_gen)`
-	edgesByFileGenerationIndexPresenceSQL = `SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = ?)`
-)
-
 // edges_by_kind_generation serves the by-kind reads of one generation
 // (edge_kind_pages.go). edges_by_kind (kind) carries no generation, so on a
 // store that keeps many generations a kind read of one generation walks that
 // kind's rows of every generation and filters them; (kind, view_gen) seeks
 // the generation's rows of the kind directly, still in edge id order. It is
-// lazy, optional and version-neutral like edges_by_file_generation, built by
-// the same builder and dropped by a cold bulk window the same way; until it
-// exists the readers keep their edges_by_kind / edges_by_generation plans.
+// lazy, optional, existence-detected and version-neutral: an older binary
+// opening a store that has it simply carries an extra index. It is not built
+// inside Open, because on a store of millions of edges a CREATE INDEX takes
+// minutes and Open gates the daemon's readiness; the builder below creates it
+// on the maintenance lane after open. A cold bulk window drops it with the
+// other dense indexes and the builder restores it. Until it exists the readers
+// keep their edges_by_kind / edges_by_generation plans.
 const (
 	edgesByKindGenerationIndexName = "edges_by_kind_generation"
 	edgesByKindGenerationIndexDDL  = `CREATE INDEX IF NOT EXISTS edges_by_kind_generation ON edges(kind, view_gen)`
+	lazyIndexPresenceSQL           = `SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = ?)`
 )
 
 // maintenanceLazyIndex is the lane job kind of the lazy index build.
@@ -55,7 +37,7 @@ const maintenanceLazyIndex maintenanceJob = "lazy_index"
 // edit or build arrived while it was running.
 var errLazyIndexYielded = errors.New("lazy index build yielded to interactive work")
 
-// lazyIndexState values for storeCore.fileGenerationIndex.
+// lazyIndexState values for storeCore.kindGenerationIndex.
 const (
 	lazyIndexUnknown int32 = iota
 	lazyIndexPresent
@@ -83,11 +65,6 @@ func lazyGraphIndexesEnabled() bool {
 	return true
 }
 
-// fileGenerationIndexPresent reports whether edges_by_file_generation exists.
-func (s *Store) fileGenerationIndexPresent() bool {
-	return s.lazyIndexPresent(edgesByFileGenerationIndexName, &s.fileGenerationIndex)
-}
-
 // kindGenerationIndexPresent reports whether edges_by_kind_generation exists.
 func (s *Store) kindGenerationIndexPresent() bool {
 	return s.lazyIndexPresent(edgesByKindGenerationIndexName, &s.kindGenerationIndex)
@@ -105,7 +82,7 @@ func (s *Store) lazyIndexPresent(name string, state *atomic.Int32) bool {
 		return true
 	}
 	var present bool
-	if err := s.db.QueryRow(edgesByFileGenerationIndexPresenceSQL, name).Scan(&present); err != nil || !present {
+	if err := s.db.QueryRow(lazyIndexPresenceSQL, name).Scan(&present); err != nil || !present {
 		return false
 	}
 	state.Store(lazyIndexPresent)
@@ -120,7 +97,7 @@ func (s *Store) lazyIndexPresentLocked(ctx context.Context, name string, state *
 		return true, nil
 	}
 	var present bool
-	if err := s.writerDB.QueryRowContext(ctx, edgesByFileGenerationIndexPresenceSQL, name).Scan(&present); err != nil {
+	if err := s.writerDB.QueryRowContext(ctx, lazyIndexPresenceSQL, name).Scan(&present); err != nil {
 		return false, fmt.Errorf("probe lazy index %s: %w", name, err)
 	}
 	if present {
@@ -129,16 +106,8 @@ func (s *Store) lazyIndexPresentLocked(ctx context.Context, name string, state *
 	return present, nil
 }
 
-// forgetFileGenerationIndex clears the presence cache before the index is
+// forgetKindGenerationIndex clears the presence cache before the index is
 // dropped, and after a reader found it missing.
-func (s *Store) forgetFileGenerationIndex() {
-	if !s.coreless() {
-		s.fileGenerationIndex.Store(lazyIndexUnknown)
-	}
-}
-
-// forgetKindGenerationIndex is forgetFileGenerationIndex for
-// edges_by_kind_generation.
 func (s *Store) forgetKindGenerationIndex() {
 	if !s.coreless() {
 		s.kindGenerationIndex.Store(lazyIndexUnknown)
@@ -153,7 +122,6 @@ func isNoSuchIndexErr(err error) bool {
 
 // LazyIndexStats is the lazy builder's telemetry.
 type LazyIndexStats struct {
-	Present               bool
 	KindGenerationPresent bool
 	Builds                int64
 	Deferrals             int64
@@ -168,15 +136,13 @@ type lazyIndexCounters struct {
 	lastError                   atomic.Value // string
 }
 
-// LazyIndexStats reports whether edges_by_file_generation and
-// edges_by_kind_generation are present and what the builder did (its counters
-// cover every lazy index it builds).
+// LazyIndexStats reports whether edges_by_kind_generation is present and what
+// the builder did.
 func (s *Store) LazyIndexStats() LazyIndexStats {
 	if s.coreless() {
 		return LazyIndexStats{}
 	}
 	st := LazyIndexStats{
-		Present:               s.fileGenerationIndexPresent(),
 		KindGenerationPresent: s.kindGenerationIndexPresent(),
 		Builds:                s.lazyIndex.builds.Load(),
 		Deferrals:             s.lazyIndex.deferrals.Load(),
@@ -232,9 +198,6 @@ func (s *Store) buildMissingLazyIndexes(hold *lazyIndexHold, now time.Time, wait
 }
 
 func (s *Store) buildMissingLazyIndexesWith(hold *lazyIndexHold, now time.Time, wait time.Duration, buildKind func(context.Context) error) {
-	if !s.fileGenerationIndexPresent() {
-		_ = s.runLazyIndexBuild(edgesByFileGenerationIndexName, wait, s.buildLazyIndexOnce)
-	}
 	if s.kindGenerationIndexPresent() {
 		*hold = lazyIndexHold{}
 		return
@@ -271,7 +234,6 @@ func (s *Store) buildMissingLazyIndexesWith(hold *lazyIndexHold, now time.Time, 
 // lets go, so costs the kind reads their (kind, view_gen) plan for that long
 // and no longer; they are correct without it. The hold is logged when it
 // starts and at most once per lazyIndexHoldLogEvery after that.
-// edges_by_file_generation is not held: its build is as before.
 
 // Post-yield backoff bounds for edges_by_kind_generation. On a busy large
 // store, retrying every 60 s poll after a yield would repeatedly scan and sort
@@ -393,11 +355,6 @@ func (s *Store) runLazyIndexBuild(name string, wait time.Duration, build func(co
 		log.Printf("store_sqlite: lazy index %s deferred error=%q next_attempt_in=%s", name, err, wait)
 	}
 	return err
-}
-
-// buildLazyIndexOnce builds edges_by_file_generation once.
-func (s *Store) buildLazyIndexOnce(ctx context.Context) error {
-	return s.buildLazyIndex(ctx, edgesByFileGenerationIndexName, edgesByFileGenerationIndexDDL, &s.fileGenerationIndex)
 }
 
 // buildKindGenerationIndexOnce builds edges_by_kind_generation once.

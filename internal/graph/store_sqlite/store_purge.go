@@ -479,13 +479,12 @@ func purgeRepoPlaceholderEdgesTxContext(ctx context.Context, tx *sql.Tx, prefix 
 const purgeEdgeChunkRows = 10000
 
 // purgeRepoEdgesTxContext deletes every edge touching one of ids, in every
-// generation. Outgoing edges are deleted in 900-ID batches that seek the
-// UNIQUE(from_id, ...) autoindex. No index can serve to_id alone: every other
-// edges index leads with view_gen, so a `to_id IN (...)` batch plans as a full
-// table scan, and one per 900-ID batch made a large purge read the whole edges
-// table again and again. Incoming edges are instead matched against a TEMP
-// copy of ids while walking the primary key in bounded ranges, so the table is
-// visited once and no single statement holds an unbounded change set.
+// generation. No index serves an endpoint alone: every endpoint-keyed index
+// leads with view_gen, so an endpoint batch plans as a full table scan, and one
+// per batch made a large purge read the whole edges table again and again.
+// Edges are instead matched against a TEMP copy of ids while walking the
+// primary key in bounded ranges, so the table is visited once and no single
+// statement holds an unbounded change set.
 //
 // The TEMP table and every delete belong to the caller's transaction, so a
 // rollback removes the table too and the writer connection stays reusable.
@@ -493,20 +492,6 @@ const purgeEdgeChunkRows = 10000
 func purgeRepoEdgesTxContext(ctx context.Context, tx *sql.Tx, ids []string) error {
 	if len(ids) == 0 {
 		return nil
-	}
-	const batchSize = 900
-	for start := 0; start < len(ids); start += batchSize {
-		batch := ids[start:minInt(start+batchSize, len(ids))]
-		placeholders := strings.TrimSuffix(strings.Repeat("?,", len(batch)), ",")
-		args := make([]any, len(batch))
-		for i, id := range batch {
-			args[i] = id
-		}
-		res, err := tx.ExecContext(ctx, `DELETE FROM edges WHERE from_id IN (`+placeholders+`)`, args...)
-		noteTableRows("edges", res, err)
-		if err != nil {
-			return err
-		}
 	}
 	// Drop first so a table some failed path left on this pooled writer
 	// connection cannot block every later purge.
@@ -546,7 +531,11 @@ func purgeRepoEdgesTxContext(ctx context.Context, tx *sql.Tx, ids []string) erro
 		if err != nil && !errors.Is(err, sql.ErrNoRows) {
 			return err
 		}
-		res, err := tx.ExecContext(ctx, `DELETE FROM edges WHERE id > ? AND id <= ? AND to_id IN (SELECT id FROM purge_node_ids)`, lower, upper)
+		// The unary plus keeps the range on the primary key: the endpoint keys
+		// lead with view_gen, and a skip-scan of them would probe every purged
+		// id in every generation again for each chunk.
+		res, err := tx.ExecContext(ctx, `DELETE FROM edges WHERE id > ? AND id <= ? AND
+			(+from_id IN (SELECT id FROM purge_node_ids) OR +to_id IN (SELECT id FROM purge_node_ids))`, lower, upper)
 		noteTableRows("edges", res, err)
 		if err != nil {
 			return err

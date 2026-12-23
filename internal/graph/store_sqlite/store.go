@@ -22,6 +22,7 @@
 package store_sqlite
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
 	"errors"
@@ -29,6 +30,7 @@ import (
 	"iter"
 	"log"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -217,10 +219,8 @@ type storeCore struct {
 	// map[string]int. See PublishedRepoLanguageCounts.
 	publishedLanguageCounts sync.Map
 
-	// fileGenerationIndex and kindGenerationIndex cache the presence of
-	// edges_by_file_generation and edges_by_kind_generation
-	// (lazy_graph_indexes.go); lazyIndex is their builder's telemetry.
-	fileGenerationIndex atomic.Int32
+	// kindGenerationIndex caches the presence of edges_by_kind_generation
+	// (lazy_graph_indexes.go); lazyIndex is its builder's telemetry.
 	kindGenerationIndex atomic.Int32
 	// lazyIndexBuildHold is the owner's hold on the edges_by_kind_generation
 	// build (SetLazyIndexBuildHold); nil when none is installed.
@@ -843,8 +843,12 @@ type Option func(*openOptions)
 type openOptions struct {
 	allowRebuild      bool
 	migrationObserver MigrationObserver
-	upgradeBackup     bool
-	upgradeHook       upgradeHook
+	// upgradeContext stops a chunked upgrade between or inside its chunks.
+	upgradeContext context.Context
+	// conversionChunkRows replaces graphConversionChunkRows when it is set.
+	conversionChunkRows int
+	upgradeBackup       bool
+	upgradeHook         upgradeHook
 	// diskAvail reports the free bytes on the volume holding a directory.
 	// nil means platform.DiskAvailBytes; tests inject a fixed figure.
 	diskAvail func(dir string) (uint64, error)
@@ -862,7 +866,10 @@ type openOptions struct {
 // the writable on-disk sqlite lifecycle and passes this option only in that
 // branch (see serverstack.NewSharedServer / OpenBackend). Without it, a wipe
 // plan yields ErrSchemaRebuildRequired and the file is left intact, so a
-// caller that does not hold the lock cannot corrupt a live store.
+// caller that does not hold the lock cannot corrupt a live store. An upgrade
+// that converts the graph tables needs the same access; without this option
+// Open takes <store>.lock itself for as long as it runs, and returns
+// ErrStoreInUse when something else holds it.
 func WithRebuild() Option { return func(o *openOptions) { o.allowRebuild = true } }
 
 // WithMigrationObserver reports in-place schema migration boundaries while
@@ -870,6 +877,18 @@ func WithRebuild() Option { return func(o *openOptions) { o.allowRebuild = true 
 // return promptly. It is not called when the store is already current.
 func WithMigrationObserver(observer MigrationObserver) Option {
 	return func(o *openOptions) { o.migrationObserver = observer }
+}
+
+// WithUpgradeContext makes a chunked schema upgrade stop when ctx ends. Open
+// then fails with the context's error; the work done so far stays, and the
+// next Open continues from it.
+func WithUpgradeContext(ctx context.Context) Option {
+	return func(o *openOptions) { o.upgradeContext = ctx }
+}
+
+// withConversionChunkRows makes a graph conversion copy n rows at a time.
+func withConversionChunkRows(n int) Option {
+	return func(o *openOptions) { o.conversionChunkRows = n }
 }
 
 // WithUpgradeBackup makes Open copy an existing store to
@@ -883,6 +902,17 @@ func WithMigrationObserver(observer MigrationObserver) Option {
 // the store: the copy is consistent only because no other process can write
 // the store while it is taken.
 func WithUpgradeBackup() Option { return func(o *openOptions) { o.upgradeBackup = true } }
+
+// WithOptions applies opts as one option.
+func WithOptions(opts ...Option) Option {
+	return func(o *openOptions) {
+		for _, opt := range opts {
+			if opt != nil {
+				opt(o)
+			}
+		}
+	}
+}
 
 // withUpgradeHook installs the crash-test hook on the schema transition.
 func withUpgradeHook(hook upgradeHook) Option {
@@ -944,15 +974,25 @@ func openStore(path string, current int, migrations []schemaMigration, o openOpt
 	if err := probe.refuseNewer(current); err != nil {
 		return nil, err
 	}
+	unlock, err := lockStoreForUpgrade(&probe, current, migrations, o)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
 	// Size a pending in-place upgrade while the store is still untouched: a
 	// refusal here leaves the file byte-identical. The writer handle below
-	// re-plans from its own read of the version; this plan only sizes.
-	if space, pending := measureUpgradeSpace(probe, current, planSchemaMigrationWith(probe.stored, current, migrations), o.diskAvail); pending {
-		if err := space.refuseShort(); err != nil {
-			return nil, err
-		}
-		if o.upgradeBackup {
-			backupBeforeUpgrade(space, observe, hook)
+	// re-plans from its own read of the version; this plan only sizes. An
+	// upgrade that has started is never refused: part of it is done, what is
+	// left cannot be told apart from the whole, and no other version opens the
+	// store any more. A disk that does fill up stops it cleanly.
+	if probe.upgrading == 0 {
+		if space, pending := measureUpgradeSpace(probe, current, planSchemaMigrationWith(probe.stored, current, migrations), o.diskAvail); pending {
+			if err := space.refuseShort(); err != nil {
+				return nil, err
+			}
+			if o.upgradeBackup {
+				backupBeforeUpgrade(space, observe, hook)
+			}
 		}
 	}
 
@@ -994,6 +1034,16 @@ func openStore(path string, current int, migrations []schemaMigration, o openOpt
 	if err != nil {
 		_ = db.Close()
 		return nil, fmt.Errorf("sqlite read schema version: %w", err)
+	}
+	conversion, err := readGraphConversion(db)
+	if err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("sqlite read graph conversion: %w", err)
+	}
+	if conversion != nil && stored <= current {
+		// An interrupted upgrade stamped its target already; what is left of
+		// it is planned from the version it started at.
+		stored = conversion.fromVersion
 	}
 	plan := planSchemaMigrationWith(stored, current, migrations)
 	if plan.err != nil {
@@ -1105,8 +1155,14 @@ func openStore(path string, current int, migrations []schemaMigration, o openOpt
 	// pass WithRebuild. A wipe plan carries no in-place steps, and after a wipe
 	// the store is empty and the daemon's normal indexing repopulates it.
 	if plan.stamp {
-		if err := applyInPlaceMigrationsWith(db, plan.inPlace, observe, hook); err != nil {
+		upgrade := schemaUpgrade{steps: plan.inPlace, from: stored, version: current, observe: observe, hook: hook,
+			ctx: o.upgradeContext, chunkRows: o.conversionChunkRows, resume: conversion, shared: !probe.locked && !o.allowRebuild && !isMemoryPath(path)}
+		if err := upgrade.apply(db); err != nil {
 			_ = db.Close()
+			err = upgradeSpaceError(err, path, stored, current)
+			if upgrade.converting {
+				err = graphConversionError(err, probe.filename, stored, current)
+			}
 			return nil, fmt.Errorf("sqlite schema migrate: %w", err)
 		}
 	}
@@ -1119,6 +1175,14 @@ func openStore(path string, current int, migrations []schemaMigration, o openOpt
 	if err := createGraphCoreIndexes(db); err != nil {
 		_ = db.Close()
 		return nil, fmt.Errorf("sqlite core index: %w", err)
+	}
+	if _, err := db.Exec(`ANALYZE sqlite_schema`); err != nil { // creates sqlite_stat1
+		_ = db.Close()
+		return nil, fmt.Errorf("sqlite statistics table: %w", err)
+	}
+	if err := pinGenerationKeyStats(context.Background(), db); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("sqlite generation key statistics: %w", err)
 	}
 	if plan.stamp {
 		hook.at(upgradeIndexRecreation, current)
@@ -1161,7 +1225,7 @@ func openStore(path string, current int, migrations []schemaMigration, o openOpt
 	// leaves the old version and safely retries the transition on the next Open.
 	if plan.stamp {
 		hook.at(upgradeBeforeStamp, current)
-		if err := setUserVersion(db, current); err != nil {
+		if err := finishGraphConversion(db, current); err != nil {
 			_ = db.Close()
 			return nil, fmt.Errorf("sqlite stamp schema version: %w", err)
 		}
@@ -2410,13 +2474,12 @@ func (s *Store) prepare() error {
 	// (from, to, kind) and differing only by source line used to make the
 	// choice depend on undefined row order.
 	//
-	// Both clauses are free: they lead with the column the chosen index
-	// already sorts on (edges_by_from_line for from_id, edges_by_to for
-	// to_id) and break ties on the rowid every index carries as its trailing
-	// key, so the planner satisfies them from the index walk with no temp
-	// b-tree.
+	// Both clauses are free: the index walk already yields them, so the
+	// planner needs no temp b-tree. edges_by_from_line_kind orders one line's
+	// rows by kind; GetOutEdges puts them in id order, which is much cheaper
+	// than a sorter carrying whole rows.
 	prep(&s.stmtOutEdges,
-		`SELECT `+edgeCols+` FROM edges WHERE from_id = ? AND view_gen = ? ORDER BY line, id`)
+		`SELECT id, `+edgeCols+` FROM edges WHERE from_id = ? AND view_gen = ? ORDER BY line`)
 	prep(&s.stmtInEdges,
 		`SELECT `+edgeCols+` FROM edges WHERE to_id = ? AND view_gen = ? ORDER BY kind, id`)
 	prep(&s.stmtSmallOutEdges, edgeLookupBatchSQL("from_id", smallEdgeLookupSize))
@@ -3494,7 +3557,43 @@ func (s *Store) scanNodeQuery(query string, args ...any) []*graph.Node {
 }
 
 func (s *Store) GetOutEdges(nodeID string) []*graph.Edge {
-	return s.queryEdges(s.stmtOutEdges, nodeID, s.viewGen)
+	rows, err := s.stmtOutEdges.Query(nodeID, s.viewGen)
+	if err != nil {
+		panicOnFatal(err)
+		return nil
+	}
+	defer rows.Close()
+	type idEdge struct {
+		id   int64
+		edge *graph.Edge
+	}
+	var found []idEdge
+	scanner := analysisEdgePageScanner{rows: rows}
+	for rows.Next() {
+		edge, err := s.scanEdgeCursor(&scanner)
+		if err != nil {
+			panicOnFatal(err)
+			break
+		}
+		if edge != nil {
+			found = append(found, idEdge{scanner.id, edge})
+		}
+	}
+	panicOnFatal(rows.Err())
+	if len(found) == 0 {
+		return nil
+	}
+	// The statement orders by line only. Its index has kind before the row id,
+	// and an ORDER BY that adds id would carry every column of every row through
+	// a sorter.
+	slices.SortFunc(found, func(a, b idEdge) int {
+		return cmp.Or(cmp.Compare(a.edge.Line, b.edge.Line), cmp.Compare(a.id, b.id))
+	})
+	out := make([]*graph.Edge, len(found))
+	for i := range found {
+		out[i] = found[i].edge
+	}
+	return out
 }
 
 // EdgeExists reports whether an edge with exactly this identity is present --
@@ -3961,7 +4060,7 @@ func (s *Store) repoEdgeCountsStmt(ctx context.Context) *sql.Stmt {
 		err := s.db.QueryRowContext(ctx, `SELECT edges > 0
 			AND edges >= (SELECT SUM(nodes) FROM `+rowCountsTable+`)
 			AND EXISTS(SELECT 1 FROM sqlite_schema WHERE type = 'index' AND tbl_name = 'edges'
-				AND name IN ('edges_by_from', 'edges_by_from_line', 'edges_by_from_line_kind'))
+				AND name IN ('edges_by_from', 'edges_by_from_line_kind'))
 			FROM `+rowCountsTable+` WHERE view_gen = ?`, s.viewGen).Scan(&dense)
 		if isNoSuchTableErr(err) {
 			s.rowCountersReady.Store(false)
@@ -4272,13 +4371,6 @@ func (s *Store) queryEdgesSQLChecked(q string, args ...any) ([]*graph.Edge, erro
 		return nil, err
 	}
 	return s.scanEdgeRowsContext(rows)
-}
-
-// scanEdgeRows is queryEdgesSQL's scan over already-open rows; it closes them.
-func (s *Store) scanEdgeRows(rows *sql.Rows) []*graph.Edge {
-	out, err := s.scanEdgeRowsContext(rows)
-	panicOnFatal(err)
-	return out
 }
 
 func (s *Store) scanEdgeRowsContext(rows *sql.Rows) ([]*graph.Edge, error) {

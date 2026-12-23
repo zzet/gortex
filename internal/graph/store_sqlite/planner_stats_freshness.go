@@ -334,7 +334,7 @@ var errPlannerStatsNoCore = errors.New("store_sqlite: planner statistics unavail
 // on a nodes pass is the bug this split exists to prevent: indexing grows nodes
 // and edges together, the rules read nodes first and the nodes verdict wins, so
 // the edges anchor would be pushed to the very total that was about to produce
-// the edges verdict — and edges_by_kind / edges_by_from_line /
+// the edges verdict — and edges_by_kind /
 // edges_by_from_line_kind would stay frozen at their cold-load figures forever
 // on a proportionally growing store, with nothing at Open to repair them.
 //

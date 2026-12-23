@@ -30,6 +30,9 @@ type PayloadRetirementProgress struct {
 	// ReleasedSupersededBase names a ref-view parent superseded by this
 	// catalog removal, or zero when no new retirement work was created.
 	ReleasedSupersededBase int64
+	// Companions are the other generations removed in the same transaction
+	// (WithRetirementCompanions).
+	Companions []RetiredCompanion
 }
 
 // RetirePayloadGenerationQuantum performs at most one 16-row payload

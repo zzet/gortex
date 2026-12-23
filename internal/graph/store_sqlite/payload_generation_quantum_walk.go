@@ -20,6 +20,18 @@ type payloadQuantumHints struct {
 	analysisPhase       int
 }
 
+func (p *payloadSweepState) quantumHints() payloadQuantumHints {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return payloadQuantumHints{p.step, p.analysisPointerDone, p.analysisID, p.analysisPhase}
+}
+
+func (p *payloadSweepState) noteQuantumHints(hints payloadQuantumHints) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.step, p.analysisPointerDone, p.analysisID, p.analysisPhase = hints.step, hints.analysisPointerDone, hints.analysisID, hints.analysisPhase
+}
+
 type payloadQuantumGuardKey struct{}
 
 // A quantum is one 16-row chunk because a writer may be waiting for it. When
@@ -88,6 +100,8 @@ func observePayloadQuantumChunk(ctx context.Context, n int64) {
 }
 
 func (s *Store) sweepPayloadQuantumTransaction(ctx context.Context, generationID int64, pass *payloadSweepPass) (err error) {
+	companions := s.fenceRetirementCompanions(ctx, generationID)
+	defer companions.release()
 	if err := s.writeMu.LockContext(ctx); err != nil {
 		return err
 	}
@@ -109,7 +123,6 @@ func (s *Store) sweepPayloadQuantumTransaction(ctx context.Context, generationID
 		batch = s.wideRetirementBatch()
 	}
 	ctx = context.WithValue(ctx, payloadQuantumGuardKey{}, s)
-	ctx = context.WithValue(ctx, sweepBatchKey{}, batch)
 	tx, err := s.beginWriteContext(ctx)
 	if err != nil {
 		return err
@@ -126,41 +139,108 @@ func (s *Store) sweepPayloadQuantumTransaction(ctx context.Context, generationID
 	if !retiring {
 		return fmt.Errorf("payload generation gc: generation %d left the retiring state", generationID)
 	}
+	walk := &payloadQuantumWalk{store: s, wide: wide, batch: batch, started: transactionStarted}
 	state := pass.state
-	state.mu.Lock()
-	hints := payloadQuantumHints{state.step, state.analysisPointerDone, state.analysisID, state.analysisPhase}
-	state.mu.Unlock()
+	hints := state.quantumHints()
+	advanced, err := walk.run(ctx, tx, generationID, &hints)
+	if err != nil {
+		return err
+	}
+	// The rest of the budget goes to the companions, in this same transaction:
+	// small generations share most of the pages their rows sit on, and a
+	// transaction logs a page once however many of them it clears.
+	catalogWrite := func() {}
+	if walk.finished(hints) && len(companions) > 0 && walk.wide {
+		if err := walk.retireWithCompanions(ctx, tx, generationID, pass, companions); err != nil {
+			return err
+		}
+		if pass.retired != nil {
+			catalogWrite = s.beginCatalogWrite()
+		}
+	}
+	removed := walk.removed
+	if err := payloadQuantumStatementGuard(ctx); err != nil && !s.commitsThroughWALPause(wide, removed, err) {
+		return err
+	}
+	err = tx.Commit()
+	catalogWrite()
+	if err != nil {
+		pass.retired = nil
+		return err
+	}
+	committed = true
+	viewmetrics.Count(viewmetrics.RetirementQuantaTotal)
+	state.noteQuantumHints(hints)
+	pass.spend(removed)
+	pass.budget.quantum.StepsAdvanced += advanced
+	if removed > 0 {
+		s.constantInputCounter(generationID).Add(1)
+	}
+	s.finishRetiredCompanions(companions, pass.budget.quantum)
+	if !walk.finished(hints) {
+		return fmt.Errorf("%w: generation %d", ErrPayloadSweepBudgetExhausted, generationID)
+	}
+	return nil
+}
+
+// payloadQuantumWalk deletes payload rows inside one quantum transaction. It
+// is shared by every generation that transaction serves, so its row count and
+// its clock bound the transaction and not one generation.
+type payloadQuantumWalk struct {
+	store   *Store
+	wide    bool
+	batch   int
+	started time.Time
+	removed int64
+}
+
+// finished reports that hints has walked every step of its generation.
+func (w *payloadQuantumWalk) finished(hints payloadQuantumHints) bool {
+	return hints.step >= payloadQuantumSteps()
+}
+
+// spent reports that a wide quantum has deleted rows for its whole budget.
+func (w *payloadQuantumWalk) spent(ctx context.Context) bool {
+	return w.wide && w.removed > 0 && payloadQuantumNow(ctx).Sub(w.started) >= payloadWideQuantumBudget
+}
+
+func payloadQuantumSteps() int {
+	return 1 + len(generationFTSDocidMaps) + len(payloadSweepTables()) + 2
+}
+
+// run walks one generation's steps from hints until they are finished, the
+// budget is spent or, in a narrow quantum, one chunk is deleted.
+func (w *payloadQuantumWalk) run(ctx context.Context, tx *sql.Tx, generationID int64, hints *payloadQuantumHints) (advanced int, err error) {
+	ctx = context.WithValue(ctx, sweepBatchKey{}, w.batch)
 	tables := payloadSweepTables()
-	totalSteps := 1 + len(generationFTSDocidMaps) + len(tables) + 2
+	totalSteps := payloadQuantumSteps()
 	if hints.step < 0 || hints.step > totalSteps {
 		hints.step = 0
 	}
-	advanced := 0
-	var removed int64
 walk:
 	for hints.step < totalSteps {
 		// A queued writer is the guard's to refuse: the quantum rolls back.
-		if wide && removed > 0 && payloadQuantumNow(ctx).Sub(transactionStarted) >= payloadWideQuantumBudget {
+		if w.spent(ctx) {
 			break
 		}
 		if err := payloadQuantumStatementGuard(ctx); err != nil {
-			if s.commitsThroughWALPause(wide, removed, err) {
+			if w.store.commitsThroughWALPause(w.wide, w.removed, err) {
 				break
 			}
-			return err
+			return advanced, err
 		}
 		var chunk payloadSweepChunk
 		switch {
 		case hints.step == 0:
 			var done bool
-			chunk, done, err = nextAnalysisQuantumChunk(ctx, tx, generationID, &hints)
+			chunk, done, err = nextAnalysisQuantumChunk(ctx, tx, generationID, hints)
 			if err != nil {
-				return err
+				return advanced, err
 			}
 			if done {
 				hints.step++
 				advanced++
-				if payloadQuantumCommitMargin(ctx, transactionStarted) {
+				if payloadQuantumCommitMargin(ctx, w.started) {
 					break walk
 				}
 				continue
@@ -171,7 +251,7 @@ walk:
 			table := tables[hints.step-1-len(generationFTSDocidMaps)]
 			query, e := payloadQuantumDeleteSQL(ctx, tx, table)
 			if e != nil {
-				return e
+				return advanced, e
 			}
 			chunk = deleteGenerationRowsChunk(table, query, generationID)
 		case hints.step == totalSteps-2:
@@ -180,28 +260,28 @@ walk:
 			chunk = deleteGenerationRowsChunk("nodes", deleteGenerationNodesSQL, generationID)
 		}
 		if err := payloadQuantumStatementGuard(ctx); err != nil {
-			if s.commitsThroughWALPause(wide, removed, err) {
+			if w.store.commitsThroughWALPause(w.wide, w.removed, err) {
 				break
 			}
-			return err
+			return advanced, err
 		}
 		chunkStarted := payloadQuantumNow(ctx)
 		n, err := chunk(ctx, tx)
 		if err != nil {
-			return err
+			return advanced, err
 		}
-		removed += n
+		w.removed += n
 		observePayloadQuantumChunk(ctx, n)
 		if n > 0 {
-			if !wide {
+			if !w.wide {
 				break
 			}
 			// Size the next chunk from this one's time, and keep deleting
 			// from the same step until it proves empty or the budget is spent.
-			if n >= int64(batch) {
-				batch = nextSweepBatchToward(batch, n, payloadQuantumNow(ctx).Sub(chunkStarted), payloadWideQuantumChunkTarget)
-				s.wideSweepBatch.Store(int64(batch))
-				ctx = context.WithValue(ctx, sweepBatchKey{}, batch)
+			if n >= int64(w.batch) {
+				w.batch = nextSweepBatchToward(w.batch, n, payloadQuantumNow(ctx).Sub(chunkStarted), payloadWideQuantumChunkTarget)
+				w.store.wideSweepBatch.Store(int64(w.batch))
+				ctx = context.WithValue(ctx, sweepBatchKey{}, w.batch)
 			}
 			continue
 		}
@@ -217,30 +297,11 @@ walk:
 			hints.step++
 		}
 		advanced++
-		if payloadQuantumCommitMargin(ctx, transactionStarted) {
+		if payloadQuantumCommitMargin(ctx, w.started) {
 			break
 		}
 	}
-	if err := payloadQuantumStatementGuard(ctx); err != nil && !s.commitsThroughWALPause(wide, removed, err) {
-		return err
-	}
-	if err := tx.Commit(); err != nil {
-		return err
-	}
-	committed = true
-	viewmetrics.Count(viewmetrics.RetirementQuantaTotal)
-	state.mu.Lock()
-	state.step, state.analysisPointerDone, state.analysisID, state.analysisPhase = hints.step, hints.analysisPointerDone, hints.analysisID, hints.analysisPhase
-	state.mu.Unlock()
-	pass.spend(removed)
-	pass.budget.quantum.StepsAdvanced += advanced
-	if removed > 0 {
-		s.constantInputCounter(generationID).Add(1)
-	}
-	if hints.step < totalSteps {
-		return fmt.Errorf("%w: generation %d", ErrPayloadSweepBudgetExhausted, generationID)
-	}
-	return nil
+	return advanced, nil
 }
 
 func nextAnalysisQuantumChunk(ctx context.Context, tx *sql.Tx, generationID int64, hints *payloadQuantumHints) (payloadSweepChunk, bool, error) {

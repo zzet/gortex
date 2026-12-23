@@ -268,7 +268,7 @@ func TestBulkUnindexedGraphScan(t *testing.T) {
 		{"SCAN n", true}, {"SCAN e", true},
 		{"SCAN nodes USING COVERING INDEX nodes_by_name", false},
 		{"SEARCH edges USING INDEX edges_by_generation (view_gen=?)", false},
-		{"SEARCH nodes USING PRIMARY KEY (id=? AND view_gen=?)", false},
+		{"SEARCH nodes USING PRIMARY KEY (view_gen=? AND id=?)", false},
 		{"SCAN symbol_fts VIRTUAL TABLE INDEX 32:rM3", false},
 	} {
 		if got := bulkUnindexedGraphScan(tc.detail); got != tc.want {

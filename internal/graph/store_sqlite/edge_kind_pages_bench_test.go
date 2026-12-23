@@ -377,9 +377,9 @@ func TestMeasureKindGenerationIndexBuild(t *testing.T) {
 	// only edges_by_generation and edges_by_kind before measuring (the other
 	// secondary indexes do not affect CREATE INDEX edges_by_kind_generation).
 	dropIdx := []string{
-		"edges_by_from", "edges_by_from_line", "edges_by_from_line_kind",
+		"edges_by_from", "edges_by_from_line_kind",
 		"edges_by_to", "edges_by_js_module", "edges_by_kind", "edges_by_file",
-		"edges_by_generation", "edges_by_file_generation",
+		"edges_by_generation",
 	}
 	for _, idx := range dropIdx {
 		if _, err := s.writerDB.Exec(`DROP INDEX IF EXISTS ` + idx); err != nil {

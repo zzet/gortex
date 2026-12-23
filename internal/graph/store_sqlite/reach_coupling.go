@@ -45,10 +45,12 @@ WHERE e.view_gen = ? AND e.id > ? AND e.id <= ?
 // the driving loop, as in the cross-repository candidate query. An unowned
 // node with an edge into the frontier may have just gained its first one, so
 // the repositories with edges into it are listed as coupled with it too.
+// +e.id keeps the UNION from taking its id order off edges_by_generation, which
+// would read the whole generation.
 const repoCouplingPairsForFilesSQL = `
 WITH frontier(id) AS (
-  SELECT e.id FROM edges e
-  WHERE e.file_path IN (SELECT CAST(value AS TEXT) FROM json_each(?))
+  SELECT +e.id FROM edges e
+  WHERE e.file_path IN (SELECT CAST(value AS TEXT) FROM json_each(?)) AND e.view_gen = ?
   UNION
   SELECT e.id FROM nodes n JOIN edges e ON e.from_id = n.id AND e.view_gen = n.view_gen
   WHERE n.file_path IN (SELECT CAST(value AS TEXT) FROM json_each(?))
@@ -117,7 +119,7 @@ func (s *Store) RepoCouplingPairsForFiles(ctx context.Context, files []string) (
 	if !ok {
 		return nil, nil
 	}
-	return repoCouplingPairs(ctx, s.db, repoCouplingPairsForFilesSQL, scope, scope, scope, s.viewGen, s.viewGen, s.viewGen)
+	return repoCouplingPairs(ctx, s.db, repoCouplingPairsForFilesSQL, scope, s.viewGen, scope, scope, s.viewGen, s.viewGen, s.viewGen)
 }
 
 func repoCouplingPairs(ctx context.Context, db *sql.DB, query string, args ...any) ([][2]string, error) {

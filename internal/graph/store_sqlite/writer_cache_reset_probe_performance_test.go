@@ -13,7 +13,7 @@ import (
 )
 
 // awaitStoreStartupWork waits for the store's one-time startup work on the
-// writer (row counters seeded, the lazy edges_by_file_generation index built;
+// writer (row counters seeded, the lazy edges_by_kind_generation index built;
 // 30 s after the open with the defaults), so a measurement of the writer's
 // page cache sees the steady state the daemon is in after its first minute.
 func awaitStoreStartupWork(t *testing.T, s *Store) {
@@ -21,7 +21,7 @@ func awaitStoreStartupWork(t *testing.T, s *Store) {
 	deadline := time.Now().Add(3 * time.Minute)
 	for {
 		counters := !rowCountersEnabled() || s.rowCountersReady.Load()
-		index := !lazyGraphIndexesEnabled() || s.fileGenerationIndexPresent()
+		index := !lazyGraphIndexesEnabled() || s.kindGenerationIndexPresent()
 		if counters && index {
 			return
 		}

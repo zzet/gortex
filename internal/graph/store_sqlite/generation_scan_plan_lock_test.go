@@ -35,14 +35,7 @@ func TestGenerationScanPlansLockedAcrossStatisticsRegimes(t *testing.T) {
 		apply func(t *testing.T, ctx context.Context, conn *sql.Conn)
 	}{
 		{"no_stats", func(t *testing.T, ctx context.Context, conn *sql.Conn) {
-			if _, err := conn.ExecContext(ctx, `DROP TABLE IF EXISTS sqlite_stat1`); err != nil {
-				// sqlite_stat1 cannot always be dropped; emptying it is the
-				// same regime for the planner.
-				if _, err := conn.ExecContext(ctx, `DELETE FROM sqlite_stat1`); err != nil {
-					t.Fatalf("clear statistics: %v", err)
-				}
-			}
-			reloadPlannerStats(t, ctx, conn)
+			pinnedStatsOnly(t, ctx, conn)
 		}},
 		{"real_store_partial_stats", func(t *testing.T, ctx context.Context, conn *sql.Conn) {
 			if _, err := conn.ExecContext(ctx, `ANALYZE edges_by_kind`); err != nil { // creates sqlite_stat1
@@ -52,7 +45,6 @@ func TestGenerationScanPlansLockedAcrossStatisticsRegimes(t *testing.T) {
 				t.Fatalf("clear statistics: %v", err)
 			}
 			for idx, stat := range map[string]string{
-				"edges_by_from_line":      "946296 1001 13 2",
 				"edges_by_from_line_kind": "946296 1001 13 2 2",
 				"edges_by_generation":     "946296 1001 1",
 				"edges_by_kind":           "946296 501",
@@ -60,6 +52,9 @@ func TestGenerationScanPlansLockedAcrossStatisticsRegimes(t *testing.T) {
 				if _, err := conn.ExecContext(ctx, `INSERT INTO sqlite_stat1(tbl, idx, stat) VALUES ('edges', ?, ?)`, idx, stat); err != nil {
 					t.Fatalf("write stat row %s: %v", idx, err)
 				}
+			}
+			if err := pinGenerationKeyStats(ctx, conn); err != nil {
+				t.Fatalf("pin generation key statistics: %v", err)
 			}
 			reloadPlannerStats(t, ctx, conn)
 		}},
@@ -78,7 +73,6 @@ func TestGenerationScanPlansLockedAcrossStatisticsRegimes(t *testing.T) {
 				t.Fatalf("clear samples: %v", err)
 			}
 			for _, row := range [][3]string{
-				{"edges", "edges_by_from_line", "6693420 1001 9 2"},
 				{"edges", "edges_by_from_line_kind", "6693420 1001 9 2 2"},
 				{"edges", "edges_by_generation", "6693420 1001 1"},
 				{"edges", "edges_by_kind", "13793188 1001"},
@@ -91,6 +85,9 @@ func TestGenerationScanPlansLockedAcrossStatisticsRegimes(t *testing.T) {
 				if _, err := conn.ExecContext(ctx, `INSERT INTO sqlite_stat1(tbl, idx, stat) VALUES (?, ?, ?)`, row[0], row[1], row[2]); err != nil {
 					t.Fatalf("write stat row %s: %v", row[1], err)
 				}
+			}
+			if err := pinGenerationKeyStats(ctx, conn); err != nil {
+				t.Fatalf("pin generation key statistics: %v", err)
 			}
 			reloadPlannerStats(t, ctx, conn)
 		}},
