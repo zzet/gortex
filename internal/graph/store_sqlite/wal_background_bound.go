@@ -61,7 +61,7 @@ import (
 // outlasted its wait, or walBoundMaxPark elapsed. One line then names what
 // blocked it, and for walBoundMissCooldown writers are paced instead
 // (paceWALOverBound): the log still grows while a reader pins it, but slowly.
-// The bulk window of a first index is not paced.
+// The bulk window of a first index has rules of its own (first_load_copy.go).
 
 // Vars, not consts, only so the in-package cases can shorten them;
 // production never assigns them.
@@ -344,26 +344,20 @@ func (s *Store) admitWALBound(ctx context.Context) error {
 	if !mark.Valid || walMarkBytes(mark) < limit {
 		return nil
 	}
-	if until := b.cooldown.Load(); until != 0 && time.Now().UnixNano() < until {
-		if s.firstLoadWindowOpen() {
+	cooling := false
+	if until := b.cooldown.Load(); until != 0 {
+		cooling = time.Now().UnixNano() < until
+	}
+	if s.firstLoadWindowOpen() {
+		if cooling || (s.firstLoadCopy.owned.Load() && !s.firstLoadCopyBlocked(time.Now())) {
 			return nil
 		}
+		return s.waitForWALBound(ctx, mark)
+	}
+	if cooling {
 		return s.paceWALOverBound(ctx, mark)
 	}
 	return s.waitForWALBound(ctx, mark)
-}
-
-// firstLoadWindowOpen reports the bulk window of a first index. Its loader
-// checkpoints the log itself and has the store to itself: pacing it only makes
-// the load longer. The window of a worktree build is paced like any writer.
-func (s *Store) firstLoadWindowOpen() bool {
-	if !s.bulkWindowOpen.Load() {
-		return false
-	}
-	c := &s.backgroundCheckpoint
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.generationLease == 0
 }
 
 // paceWALOverBound makes the next write wait until the log's growth since the
@@ -495,6 +489,9 @@ func (s *Store) waitForWALBound(ctx context.Context, at WALWriteMark) error {
 		mark := s.WALWriteMark()
 		if !mark.Valid || mark.Salt != at.Salt || walMarkBytes(mark) < b.threshold.Load() {
 			return nil
+		}
+		if s.firstLoadCopy.owned.Load() && s.firstLoadWindowOpen() && !s.firstLoadCopyBlocked(now) {
+			return nil // the loader's next copy gets through
 		}
 		if now.Sub(ep.started) >= walBoundMaxPark {
 			s.walBoundMiss(ep, "park_cap", s.walBoundOldestReader(now))

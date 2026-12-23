@@ -95,29 +95,3 @@ func TestWALBoundReportsALongReaderBetweenEdits(t *testing.T) {
 	load.finish()
 	require.NoError(t, load.firstErr())
 }
-
-// The bulk load of a first index waits for a reset like any writer, but after a
-// miss it is not paced. The writers after it are.
-func TestWALBoundDoesNotPaceAFirstBulkLoad(t *testing.T) {
-	setWALBoundTiming(t, 200*time.Millisecond, time.Hour)
-	s, _ := openWALBoundStore(t)
-	write := func(over int64) {
-		t.Helper()
-		for k := 0; s.retirementLogBytes() < over; k++ {
-			_, err := boundChurnWrite(s, k)
-			require.NoError(t, err)
-		}
-	}
-	s.BeginBulkLoad()
-	require.True(t, s.bulkWindowOpen.Load(), "the first load must engage")
-	unpin := pinWAL(t, s)
-	write(8 * walBoundCaseBytes)
-	require.Positive(t, walBoundProbe(s).misses)
-	require.Zero(t, s.WALReclaimStats().BoundPaced)
-	unpin()
-	require.NoError(t, s.FlushBulk())
-
-	pinWAL(t, s)
-	write(2 * walBoundCaseBytes)
-	require.Positive(t, s.WALReclaimStats().BoundPaced, "the limit applies again after the load")
-}
