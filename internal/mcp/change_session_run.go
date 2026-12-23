@@ -273,7 +273,7 @@ func (s *Server) changeBegin(ctx context.Context, intent, repo string, anchors c
 	run := s.newChangeRun(ctx, budget, st, baseline, baseline)
 	run.localizing = true
 	report := &changeReport{Files: changeFiles(ctx, binding.Root, baseline, baseline, diff), Symbols: []changedSymbolRef{}}
-	if err := run.preflight(ctx, report); err != nil {
+	if err := run.checkPlan(ctx, report); err != nil {
 		return nil, changeRunError(ctx, err)
 	}
 	return s.changePublish(ctx, op, run, report, false)
@@ -735,8 +735,8 @@ func (r *changeRun) coverVersions(check string, obs *changeObservation, v change
 	r.cover(entry)
 }
 
-// preflight evaluates the targets of a planned change before it is made.
-func (r *changeRun) preflight(ctx context.Context, report *changeReport) error {
+// checkPlan evaluates the targets of a planned change before it is made.
+func (r *changeRun) checkPlan(ctx context.Context, report *changeReport) error {
 	if r.reader == nil {
 		return nil
 	}

@@ -3092,10 +3092,11 @@ type exploreSelection struct {
 	protectedIDs map[string]struct{}
 }
 
-// selectExploreTargets ranks and hydrates the targets of a task.
+// selectExploreTargets ranks and hydrates the targets of a task inside
+// the resolved scope.
 func (s *Server) selectExploreTargets(
 	ctx context.Context,
-	req mcp.CallToolRequest,
+	resolved ResolvedScope,
 	task string,
 	localize bool,
 	maxSymbols int,
@@ -3110,10 +3111,6 @@ func (s *Server) selectExploreTargets(
 	var pathProbes explorePathProbes
 	if localize {
 		pathProbes = newExplorePathProbes(task)
-	}
-	resolved, errResult := s.resolveScope(ctx, req, IntentLocate)
-	if errResult != nil {
-		return nil, errResult, nil
 	}
 	eng := s.engineFor(ctx)
 	if eng == nil {
@@ -3523,7 +3520,11 @@ func (s *Server) handleExplore(ctx context.Context, req mcp.CallToolRequest) (*m
 	}
 	budget := clampInt(req.GetInt("token_budget", defaultBudget), exploreMinBudgetTokens, exploreMaxBudgetTokens)
 
-	selection, errResult, err := s.selectExploreTargets(ctx, req, task, localize, maxSymbols, sourceWindowHits)
+	resolved, errResult := s.resolveScope(ctx, req, IntentLocate)
+	if errResult != nil {
+		return errResult, nil
+	}
+	selection, errResult, err := s.selectExploreTargets(ctx, resolved, task, localize, maxSymbols, sourceWindowHits)
 	if err != nil || errResult != nil {
 		return errResult, err
 	}

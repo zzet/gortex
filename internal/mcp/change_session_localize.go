@@ -4,8 +4,6 @@ import (
 	"context"
 	"time"
 
-	"github.com/mark3labs/mcp-go/mcp"
-
 	"github.com/zzet/gortex/internal/analysis"
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/reach"
@@ -71,18 +69,18 @@ func (r *changeRun) localize(ctx context.Context, report *changeReport) error {
 // changeCandidates returns the declarations of the bound repository that task
 // exploration ranks for intent, best first. Every id is one a target can have.
 func (s *Server) changeCandidates(ctx context.Context, reader graph.Reader, b changeBinding, intent string) ([]changeCandidate, error) {
-	req := mcp.CallToolRequest{}
-	req.Params.Name = "explore"
-	if b.RepoPrefix != "" {
-		req.Params.Arguments = map[string]any{"repo": b.RepoPrefix}
-	}
 	out := []changeCandidate{}
-	selection, refusal, err := s.selectExploreTargets(ctx, req, intent, false, exploreDefaultMaxSymbols, nil)
+	scope, err := s.resolveRepoScope(ctx, b.RepoPrefix, IntentLocate)
+	if err != nil {
+		// The record was bound inside the session's scope.
+		return out, nil
+	}
+	selection, refusal, err := s.selectExploreTargets(ctx, scope, intent, false, exploreDefaultMaxSymbols, nil)
 	if err != nil {
 		return nil, err
 	}
 	if refusal != nil {
-		// Only the scope can refuse, and the record was bound inside it.
+		// It refuses only while nothing is indexed.
 		return out, nil
 	}
 	evidence := make(map[string]string)

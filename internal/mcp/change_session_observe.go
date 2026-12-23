@@ -14,8 +14,6 @@ import (
 	"strings"
 	"syscall"
 
-	"github.com/mark3labs/mcp-go/mcp"
-
 	"github.com/zzet/gortex/internal/analysis"
 	"github.com/zzet/gortex/internal/gitstate"
 	"github.com/zzet/gortex/internal/graph"
@@ -61,18 +59,14 @@ func (s *Server) bindChange(ctx context.Context, repo string) (changeBinding, er
 		return b, &changeError{changeNoWorkingCopy,
 			"unsaved editor buffers would be mixed with a diff of the files on disk", "save or drop the buffers"}
 	}
-	req := mcp.CallToolRequest{}
-	if repo != "" {
-		req.Params.Arguments = map[string]any{"repo": repo}
-	}
-	target, err := s.resolveDetectTarget(ctx, req)
+	root, prefix, err := s.resolveDetectRoot(ctx, repo)
 	if err != nil {
 		return b, &changeError{changeInvalid, err.Error(), "name one repository of this session"}
 	}
-	if err := s.checkEmbeddedDiffRoot(ctx, target.root); err != nil {
+	if err := s.checkEmbeddedDiffRoot(ctx, root); err != nil {
 		return b, err
 	}
-	root, err := filepath.Abs(target.root)
+	root, err = filepath.Abs(root)
 	if err != nil {
 		return b, err
 	}
@@ -80,7 +74,7 @@ func (s *Server) bindChange(ctx context.Context, repo string) (changeBinding, er
 		return b, noCopy("the selected view reads another working copy than the selected repository")
 	}
 	b.Workspace, _, _ = s.sessionScope(ctx)
-	b.RepoPrefix, b.Root = target.prefix, root
+	b.RepoPrefix, b.Root = prefix, root
 	if b.GitDir, b.CommonDir, err = gitstate.ResolveFamilyDirs(ctx, root); err != nil {
 		if _, rootErr := analysis.GitDiffRoot(ctx, root); rootErr != nil {
 			err = rootErr

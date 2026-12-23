@@ -72,11 +72,34 @@ type detectTarget struct {
 	root, prefix, file string
 }
 
+// resolveDetectRoot returns the working tree, and its prefix, that a repository
+// selector names for a diff. An empty selector takes the request's own.
+func (s *Server) resolveDetectRoot(ctx context.Context, repo string) (root, prefix string, err error) {
+	if s.embeddedIndexRoot != "" {
+		// The selector is a path here, so trailing spaces are part of the name.
+		if repo != "" && !sameEmbeddedDiffRoot(s.embeddedIndexRoot, repo) {
+			err = fmt.Errorf("repo %q does not match the embedded index", repo)
+		}
+		return s.embeddedIndexRoot, "", err
+	}
+	repo = strings.TrimSpace(repo)
+	if control := checkoutControlFromContext(ctx); control != nil && control.CheckoutScoped {
+		root, prefix = control.Checkout.RootPath, control.RepoPrefix
+		err = s.validateCheckoutRepoSelector(ctx, control, repo)
+	} else {
+		root, prefix, err = s.resolveDiffRoot(ctx, repo)
+	}
+	if err != nil {
+		return root, prefix, err
+	}
+	return root, prefix, s.repoPrefixInSessionScope(ctx, prefix, prefix)
+}
+
 func (s *Server) resolveDetectTarget(ctx context.Context, req mcp.CallToolRequest) (detectTarget, error) {
 	var target detectTarget
 	var prefix string
 	var err error
-	repo := strings.TrimSpace(req.GetString("repo", ""))
+	repo := req.GetString("repo", "")
 	control := checkoutControlFromContext(ctx)
 	checkout := control != nil && control.CheckoutScoped
 	if raw, supplied := req.GetArguments()["path"]; supplied {
@@ -91,31 +114,14 @@ func (s *Server) resolveDetectTarget(ctx context.Context, req mcp.CallToolReques
 		}
 		if !checkout && s.multiIndexer != nil && !filepath.IsAbs(target.file) {
 			prefix = matchedRepoPrefix(s.multiIndexer, target.file)
-			if repo == "" {
+			if strings.TrimSpace(repo) == "" && s.embeddedIndexRoot == "" {
 				repo = prefix
 			}
 		}
 	}
-	embeddedRoot := s.embeddedIndexRoot
-	if embeddedRoot != "" {
-		// The selector is a path here, so trailing spaces are part of the name.
-		if raw := req.GetString("repo", ""); raw != "" && !sameEmbeddedDiffRoot(embeddedRoot, raw) {
-			err = fmt.Errorf("repo %q does not match the embedded index", raw)
-		}
-		target.root = embeddedRoot
-	} else if checkout {
-		err = s.validateCheckoutRepoSelector(ctx, control, repo)
-		target.root, target.prefix = control.Checkout.RootPath, control.RepoPrefix
-	} else {
-		target.root, target.prefix, err = s.resolveDiffRoot(ctx, repo)
-	}
+	target.root, target.prefix, err = s.resolveDetectRoot(ctx, repo)
 	if err != nil {
 		return target, err
-	}
-	if embeddedRoot == "" {
-		if err := s.repoPrefixInSessionScope(ctx, target.prefix, target.prefix); err != nil {
-			return target, err
-		}
 	}
 	if target.file == "" {
 		return target, nil
