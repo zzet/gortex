@@ -2357,8 +2357,19 @@ func (b *SparseGenerationBuilder) collectDependents(
 	if len(seedNodeIDs) == 0 {
 		return nil
 	}
+	return b.collectReferencingFiles(ctx, req, seedNodeIDs, req.Base.GetInEdgesByNodeIDs(seedNodeIDs), out)
+}
+
+// collectReferencingFiles is collectDependents over the seeds' incoming edges
+// a caller has read.
+func (b *SparseGenerationBuilder) collectReferencingFiles(
+	ctx context.Context,
+	req BuildRequest,
+	seedNodeIDs []string,
+	edgesByNode map[string][]*graph.Edge,
+	out map[string]struct{},
+) error {
 	sourceIDs := make(map[string]struct{})
-	edgesByNode := req.Base.GetInEdgesByNodeIDs(seedNodeIDs)
 	if err := ctx.Err(); err != nil {
 		return err
 	}
