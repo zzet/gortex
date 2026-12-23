@@ -1261,13 +1261,13 @@ func warmupDaemonStateContext(ctx context.Context, state *daemonState, logger *z
 		}
 		resolveTimer := newWarmupResolveTimer(logger)
 		timedReady := resolveTimer.ready(markReady)
-		var resolveErr error
 		killpoint.Reached("warmup_resolve")
-		if exactWarmDelta {
-			resolveErr = state.multiIndexer.RunPreEnrichResolveFiles(ctx, deltaFiles, timedReady)
-		} else {
-			resolveErr = state.multiIndexer.RunPreEnrichResolve(ctx, resolveScope, timedReady)
-		}
+		resolveErr := repeatRefusedWrite(ctx, logger, func(ctx context.Context) error {
+			if exactWarmDelta {
+				return state.multiIndexer.RunPreEnrichResolveFiles(ctx, deltaFiles, timedReady)
+			}
+			return state.multiIndexer.RunPreEnrichResolve(ctx, resolveScope, timedReady)
+		})
 		timings.resolveCompute, timings.resolveTail = resolveTimer.finish(resolveErr)
 		if state.lspRouter != nil {
 			// Router counters are global: concurrent queries or opt-in enrichment
@@ -1446,7 +1446,7 @@ func warmupDaemonStateContext(ctx context.Context, state *daemonState, logger *z
 			logger.Info("daemon: contract-edge catch-up complete; skipped full cross-repo sweep",
 				zap.Int("contract_edges", reconciled))
 		case warmGlobalResolveFull:
-			if err := state.multiIndexer.RunGlobalResolveContext(ctx); err != nil && ctx.Err() == nil {
+			if err := repeatRefusedWrite(ctx, logger, state.multiIndexer.RunGlobalResolveContext); err != nil && ctx.Err() == nil {
 				timings.resolveErr = err
 				resolveOK = false
 				logger.Warn("daemon: warmup global resolve incomplete", zap.Error(err))
@@ -1532,7 +1532,7 @@ func warmupDaemonStateContext(ctx context.Context, state *daemonState, logger *z
 		logger.Info("daemon: reconciled post-batch contract edges",
 			zap.Int("contract_edges", reconciled))
 	case warmGlobalResolveFull:
-		if err := state.multiIndexer.RunGlobalResolveContext(ctx); err != nil {
+		if err := repeatRefusedWrite(ctx, logger, state.multiIndexer.RunGlobalResolveContext); err != nil {
 			timings.resolveErr = err
 			resolveOK = false
 			if ctx.Err() == nil {

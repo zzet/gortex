@@ -2,11 +2,13 @@ package main
 
 import (
 	"context"
+	"errors"
 	"time"
 
 	"go.uber.org/zap"
 
 	"github.com/zzet/gortex/internal/indexer"
+	"github.com/zzet/gortex/internal/resolver"
 )
 
 // warmupCatchupRetryDelays are the waits before each retry of a startup
@@ -71,6 +73,22 @@ func publishWarmupCompletion(ctx context.Context, state *daemonState, controller
 	logger.Info("daemon: enrichment complete", zap.Duration("warmup", elapsed))
 	publishEnrichmentComplete(state, controller, elapsed)
 	logWarmupSummary(logger, warmup, queryable, elapsed)
+}
+
+// repeatRefusedWrite runs one whole startup resolve pass, and once more when
+// the store refused one of its writes: a refused pass leaves references
+// unresolved. The repeat has to come before the steps that read them (the
+// name-only cross-repo pass, enrichment, the derived links, the base copies).
+// retryWarmupCatchup resolves the rest too, but after those steps, which it
+// does not run again; it stays the fallback for a second refusal and for every
+// other failure.
+func repeatRefusedWrite(ctx context.Context, logger *zap.Logger, pass func(context.Context) error) error {
+	err := pass(ctx)
+	if !errors.Is(err, resolver.ErrReindexWriteRefused) || ctx.Err() != nil {
+		return err
+	}
+	logger.Warn("daemon: the store refused a write of a startup resolve pass; repeating the pass", zap.Error(err))
+	return pass(ctx)
 }
 
 // retryWarmupCatchup reruns the startup resolve that failed, waiting
