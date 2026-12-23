@@ -514,7 +514,7 @@ func (e *PythonExtractor) emitFunction(m parser.QueryResult, filePath, fileID st
 			FilePath: filePath, StartLine: startLine1, EndLine: def.EndLine + 1,
 			Language: "python", Meta: map[string]any{
 				"receiver":   className,
-				"signature":  "def " + name + "(...)",
+				"signature":  pyFunctionHeader(def.Node, src),
 				"visibility": visibility,
 			},
 		}
@@ -547,7 +547,7 @@ func (e *PythonExtractor) emitFunction(m parser.QueryResult, filePath, fileID st
 		return
 	}
 	meta := map[string]any{
-		"signature":  "def " + name + "(...)",
+		"signature":  pyFunctionHeader(def.Node, src),
 		"visibility": visibility,
 	}
 	if doc != "" {

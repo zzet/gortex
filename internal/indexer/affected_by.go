@@ -34,13 +34,13 @@ import (
 // the same slot so only a genuine shape change counts.
 //
 // The comparable shape is derived from more than Meta["signature"]:
-// only Go and C stamp a parameter-bearing signature string there, so a
+// many extractors stamp no parameter-bearing signature string there, so a
 // signature-only delta is blind to a real parameter/return change in
-// every other language. symbolShapeFor folds in the language-agnostic
+// those languages. symbolShapeFor folds in the language-agnostic
 // structure the extractors emit around a definition — its parameter
 // nodes (kind, position, type) reached through EdgeParamOf, its return
 // types through EdgeReturns, and the C++ parameter-shape Meta keys — so
-// the delta fires on a Java/Python/TS/… parameter change too.
+// the delta fires on a Java/C#/Kotlin/… parameter change too.
 //
 // The referencing files come from two sources, unioned:
 //
@@ -461,9 +461,9 @@ func symbolShapeFor(g graph.Store, n *graph.Node) string {
 }
 
 // symbolShapeFromAdjacency derives the comparable shape string for a
-// referenceable symbol: the stamped signature (Go/C carry a parameter-bearing
-// one), the C++ parameter-shape Meta keys, and the language-agnostic parameter
-// and return structure emitted around the definition.
+// referenceable symbol: the stamped signature (parameter-bearing in Go, C,
+// TypeScript, Python and others), the C++ parameter-shape Meta keys, and the
+// language-agnostic parameter and return structure emitted around the definition.
 func symbolShapeFromAdjacency(n *graph.Node, adj symbolShapeAdjacency) string {
 	if n == nil {
 		return ""

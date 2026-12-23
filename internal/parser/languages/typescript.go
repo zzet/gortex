@@ -750,7 +750,7 @@ func (e *TypeScriptExtractor) emitNamedFunction(nameCap, def *parser.CapturedNod
 	if !ok {
 		return
 	}
-	meta := map[string]any{"signature": fmt.Sprintf("function %s()", name)}
+	meta := map[string]any{"signature": jsFunctionHeader(def.Node, src)}
 	docRow, exported := tsDocStartRow(def)
 	if doc := ExtractDocAbove(src, docRow, DocLangBlockStar); doc != "" {
 		meta["doc"] = doc
@@ -810,7 +810,7 @@ func (e *TypeScriptExtractor) emitArrow(m parser.QueryResult, filePath, fileID s
 	if !ok {
 		return ""
 	}
-	meta := map[string]any{"signature": fmt.Sprintf("const %s = () =>", name)}
+	meta := map[string]any{"signature": jsArrowBindingHeader(def.Node, m.Captures["arrow.body"].Node, name, src)}
 	docRow, exported := tsDocStartRow(def)
 	if doc := ExtractDocAbove(src, docRow, DocLangBlockStar); doc != "" {
 		meta["doc"] = doc
@@ -871,7 +871,7 @@ func (e *TypeScriptExtractor) emitArrowField(m parser.QueryResult, filePath, fil
 	// file by suffixing the start line. Cheap, deterministic, keeps
 	// the human-readable name visible as Node.Name.
 	id := fmt.Sprintf("%s::%s@%d", filePath, name, def.StartLine+1)
-	meta := map[string]any{"signature": fmt.Sprintf("%s: () =>", name)}
+	meta := map[string]any{"signature": name + ": " + jsArrowHeader(def.Node.ChildByFieldName("value"), src)}
 	if storeFactory != "" {
 		meta["store_factory"] = storeFactory
 		meta["store_member"] = prop
@@ -1112,6 +1112,7 @@ func emitTSInterfaceMethodNodes(ifaceNode *sitter.Node, src []byte, ifaceName, i
 			Language: "typescript",
 			Meta: map[string]any{
 				"receiver":     ifaceName,
+				"signature":    jsFunctionHeader(member, src),
 				"iface_member": true,
 				// A signature only: the dead-code report must not call it
 				// dead for having no caller of its own.
@@ -1482,7 +1483,7 @@ func (e *TypeScriptExtractor) emitMethod(m parser.QueryResult, filePath string, 
 		ID: methodID, Kind: graph.KindMethod, Name: name,
 		FilePath: filePath, StartLine: def.StartLine + 1, EndLine: def.EndLine + 1,
 		Language: "typescript",
-		Meta:     map[string]any{"receiver": className},
+		Meta:     map[string]any{"receiver": className, "signature": jsFunctionHeader(def.Node, src)},
 	}
 	if rt := extractTSMethodReturnType(def.Node, src); rt != "" {
 		node.Meta["return_type"] = rt
@@ -1558,7 +1559,7 @@ func (e *TypeScriptExtractor) emitObjectLiteralMethod(m parser.QueryResult, file
 		name = owner + "." + member
 	}
 	id = fmt.Sprintf("%s::%s@%d", filePath, name, def.StartLine+1)
-	meta := map[string]any{"signature": fmt.Sprintf("%s()", name)}
+	meta := map[string]any{"signature": jsObjectMethodHeader(def.Node, m.Captures["method.name"].Node, name, src)}
 	if storeFactory != "" {
 		meta["store_factory"] = storeFactory
 		meta["store_member"] = member

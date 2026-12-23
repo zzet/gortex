@@ -1,7 +1,6 @@
 package languages
 
 import (
-	"fmt"
 	"strings"
 
 	"github.com/zzet/gortex/internal/graph"
@@ -150,7 +149,7 @@ func (e *OCamlExtractor) extractValueDef(
 				Language: "ocaml",
 			}
 			if hasParams {
-				n.Meta = map[string]any{"signature": "let " + name + " ..."}
+				n.Meta = map[string]any{"signature": ocamlLetKeyword(node) + ocamlBindingHeader(child, src)}
 			}
 			result.Nodes = append(result.Nodes, n)
 			result.Edges = append(result.Edges, &graph.Edge{
@@ -421,7 +420,7 @@ func (e *OCamlExtractor) extractMethods(
 			ID: id, Kind: graph.KindMethod, Name: name,
 			FilePath: filePath, StartLine: startLine, EndLine: int(node.EndPoint().Row) + 1,
 			Language: "ocaml",
-			Meta:     map[string]any{"receiver": className},
+			Meta:     map[string]any{"receiver": className, "signature": ocamlBindingHeader(node, src)},
 		})
 		result.Edges = append(result.Edges, &graph.Edge{
 			From: fileNode.ID, To: id, Kind: graph.EdgeDefines,
@@ -468,7 +467,7 @@ func (e *OCamlExtractor) extractExternal(
 		ID: id, Kind: graph.KindFunction, Name: name,
 		FilePath: filePath, StartLine: startLine, EndLine: int(node.EndPoint().Row) + 1,
 		Language: "ocaml",
-		Meta:     map[string]any{"signature": fmt.Sprintf("external %s : ...", name)},
+		Meta:     map[string]any{"signature": ocamlTypeHeader(node, src)},
 	})
 	result.Edges = append(result.Edges, &graph.Edge{
 		From: fileNode.ID, To: id, Kind: graph.EdgeDefines,
@@ -510,7 +509,7 @@ func (e *OCamlExtractor) extractValueSpec(
 		ID: id, Kind: graph.KindFunction, Name: name,
 		FilePath: filePath, StartLine: startLine, EndLine: int(node.EndPoint().Row) + 1,
 		Language: "ocaml",
-		Meta:     map[string]any{"signature": fmt.Sprintf("val %s : ...", name)},
+		Meta:     map[string]any{"signature": ocamlTypeHeader(node, src)},
 	})
 	result.Edges = append(result.Edges, &graph.Edge{
 		From: fileNode.ID, To: id, Kind: graph.EdgeDefines,

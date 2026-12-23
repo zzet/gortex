@@ -302,10 +302,10 @@ func TestStaleLangsDetection(t *testing.T) {
 				t.Errorf("global policy salt for %s = %q, want %q", path, got, policySalt)
 			}
 		}
-		if got, want := merkleSaltFor("schema.ex"), policySalt+"|elixir@2"; got != want {
+		if got, want := merkleSaltFor("schema.ex"), policySalt+"|elixir@3"; got != want {
 			t.Errorf("Elixir extractor salt = %q, want %q", got, want)
 		}
-		if got, want := merkleSaltFor("model.rb"), policySalt+"|ruby@3"; got != want {
+		if got, want := merkleSaltFor("model.rb"), policySalt+"|ruby@4"; got != want {
 			t.Errorf("Ruby extractor salt = %q, want %q", got, want)
 		}
 		// Previous JS/TS rows lack evidence of directly named exports.
@@ -314,22 +314,24 @@ func TestStaleLangsDetection(t *testing.T) {
 			t.Errorf("snapshot stored before named export evidence = %v, want [javascript typescript]", got)
 		}
 		for path, want := range map[string]string{
-			"model.js":     policySalt + "|javascript@8",
-			"model.ts":     policySalt + "|typescript@15",
-			"model.tsx":    policySalt + "|typescript@15",
-			"model.mts":    policySalt + "|typescript@15",
-			"model.cts":    policySalt + "|typescript@15",
-			"App.vue":      policySalt + "|vue@4",
-			"App.svelte":   policySalt + "|svelte@3",
-			"App.astro":    policySalt + "|astro@3",
-			"model.py":     policySalt + "|python@7",
-			"model.pyi":    policySalt + "|python@7",
+			"model.js":     policySalt + "|javascript@9",
+			"model.ts":     policySalt + "|typescript@16",
+			"model.tsx":    policySalt + "|typescript@16",
+			"model.mts":    policySalt + "|typescript@16",
+			"model.cts":    policySalt + "|typescript@16",
+			"App.vue":      policySalt + "|vue@5",
+			"App.svelte":   policySalt + "|svelte@4",
+			"App.astro":    policySalt + "|astro@4",
+			"model.py":     policySalt + "|python@8",
+			"model.pyi":    policySalt + "|python@8",
 			"Model.java":   policySalt + "|java@3",
 			"Client.kt":    policySalt + "|kotlin@3",
 			"app.dart":     policySalt + "|dart@3",
 			"Client.swift": policySalt + "|swift@4",
 			"Client.scala": policySalt + "|scala@4",
-			"index.htm":    policySalt + "|html@2",
+			"index.htm":    policySalt + "|html@3",
+			"model.ml":     policySalt + "|ocaml@2",
+			"model.mli":    policySalt + "|ocaml@2",
 		} {
 			if got := merkleSaltFor(path); got != want {
 				t.Errorf("extractor salt for %s = %q, want %q", path, got, want)

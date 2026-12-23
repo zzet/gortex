@@ -14,12 +14,8 @@ import (
 )
 
 // TestAffectedBy_TypeScriptParamChange_ReresolvesCaller is the
-// cross-language proof for the signature delta. TypeScript stamps only a
-// name-bearing Meta["signature"] ("function F()") that does not move when
-// a parameter is added — so a signature-only delta is blind to it and the
-// caller is never re-resolved. The delta now folds in the parameter
-// structure the extractor emits (KindParam nodes via EdgeParamOf), so
-// adding a parameter to F re-resolves the file that calls it.
+// cross-language proof for the signature delta: adding a parameter to F
+// re-resolves the file that calls it.
 func TestAffectedBy_TypeScriptParamChange_ReresolvesCaller(t *testing.T) {
 	dir := t.TempDir()
 	aPath := filepath.Join(dir, "a.ts")
@@ -37,8 +33,7 @@ func TestAffectedBy_TypeScriptParamChange_ReresolvesCaller(t *testing.T) {
 	require.Equal(t, "a.ts::F", callTargetFrom(t, g, callerID),
 		"baseline: Caller must bind to the local F")
 
-	// Add a parameter — the name-only "function F()" signature is
-	// unchanged; only the parameter structure differs.
+	// Add a parameter.
 	bumpMtime(t, aPath, "export function F(x: number, y: number): number {\n  return x + y\n}\n")
 	_, err = idx.IncrementalReindexPaths(dir, []string{aPath})
 	require.NoError(t, err)

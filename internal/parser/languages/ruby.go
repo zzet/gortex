@@ -434,7 +434,7 @@ func (e *RubyExtractor) emitMethod(m parser.QueryResult, filePath, fileID string
 		}
 		meta := map[string]any{
 			"receiver":   className,
-			"signature":  "def " + name,
+			"signature":  rubyMethodHeader(def.Node, src),
 			"visibility": VisibilityPublic,
 		}
 		if doc := ExtractDocAbove(src, def.StartLine, DocLangHash); doc != "" {
@@ -460,7 +460,7 @@ func (e *RubyExtractor) emitMethod(m parser.QueryResult, filePath, fileID string
 		return
 	}
 	meta := map[string]any{
-		"signature":  "def " + name,
+		"signature":  rubyMethodHeader(def.Node, src),
 		"visibility": VisibilityPublic,
 	}
 	if doc := ExtractDocAbove(src, def.StartLine, DocLangHash); doc != "" {
@@ -498,7 +498,7 @@ func (e *RubyExtractor) emitSingletonMethod(m parser.QueryResult, filePath, file
 		FilePath: filePath, StartLine: startLine1, EndLine: def.EndLine + 1,
 		Language: "ruby", Meta: map[string]any{
 			"receiver":  className,
-			"signature": "def " + name,
+			"signature": rubyMethodHeader(def.Node, src),
 		},
 	})
 	result.Edges = append(result.Edges, &graph.Edge{

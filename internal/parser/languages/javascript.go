@@ -550,7 +550,7 @@ func (e *JavaScriptExtractor) emitNamedFunction(nameCap, def *parser.CapturedNod
 	node := &graph.Node{
 		ID: id, Kind: graph.KindFunction, Name: name,
 		FilePath: filePath, StartLine: def.StartLine + 1, EndLine: def.EndLine + 1,
-		Language: "javascript", Meta: map[string]any{"signature": fmt.Sprintf("function %s()", name)},
+		Language: "javascript", Meta: map[string]any{"signature": jsFunctionHeader(def.Node, src)},
 	}
 	result.Nodes = append(result.Nodes, node)
 	result.Edges = append(result.Edges, &graph.Edge{
@@ -574,7 +574,7 @@ func (e *JavaScriptExtractor) emitArrow(m parser.QueryResult, filePath, fileID s
 	node := &graph.Node{
 		ID: id, Kind: graph.KindFunction, Name: name,
 		FilePath: filePath, StartLine: def.StartLine + 1, EndLine: def.EndLine + 1,
-		Language: "javascript", Meta: map[string]any{"signature": fmt.Sprintf("const %s = () =>", name)},
+		Language: "javascript", Meta: map[string]any{"signature": jsArrowBindingHeader(def.Node, nil, name, src)},
 	}
 	result.Nodes = append(result.Nodes, node)
 	result.Edges = append(result.Edges, &graph.Edge{
@@ -676,7 +676,7 @@ func (e *JavaScriptExtractor) emitMethod(m parser.QueryResult, filePath, fileID 
 	node := &graph.Node{
 		ID: methodID, Kind: graph.KindMethod, Name: name,
 		FilePath: filePath, StartLine: def.StartLine + 1, EndLine: def.EndLine + 1,
-		Language: "javascript",
+		Language: "javascript", Meta: map[string]any{"signature": jsFunctionHeader(def.Node, src)},
 	}
 	if body := tsFunctionBody(def.Node); body != nil {
 		StampFunctionMetrics(node, body, "javascript")
@@ -711,6 +711,7 @@ func (e *JavaScriptExtractor) emitClassArrowField(m parser.QueryResult, filePath
 		Language: "javascript",
 	}
 	if arrow := def.Node.ChildByFieldName("value"); arrow != nil {
+		node.Meta = map[string]any{"signature": declHeader(def.Node, arrow, src) + " " + jsArrowHeader(arrow, src)}
 		if body := tsFunctionBody(arrow); body != nil {
 			StampFunctionMetrics(node, body, "javascript")
 		}
@@ -759,7 +760,7 @@ func (e *JavaScriptExtractor) emitObjectLiteralMethod(m parser.QueryResult, file
 	node := &graph.Node{
 		ID: id, Kind: graph.KindFunction, Name: name,
 		FilePath: filePath, StartLine: def.StartLine + 1, EndLine: def.EndLine + 1,
-		Language: "javascript", Meta: map[string]any{"signature": fmt.Sprintf("%s()", name)},
+		Language: "javascript", Meta: map[string]any{"signature": jsObjectMethodHeader(def.Node, m.Captures["method.name"].Node, name, src)},
 	}
 	if storeFactory != "" {
 		node.Meta["store_factory"] = storeFactory
@@ -809,7 +810,7 @@ func (e *JavaScriptExtractor) emitObjectArrowField(m parser.QueryResult, filePat
 	node := &graph.Node{
 		ID: id, Kind: graph.KindFunction, Name: name,
 		FilePath: filePath, StartLine: def.StartLine + 1, EndLine: def.EndLine + 1,
-		Language: "javascript", Meta: map[string]any{"signature": fmt.Sprintf("%s: () =>", name)},
+		Language: "javascript", Meta: map[string]any{"signature": name + ": " + jsArrowHeader(def.Node.ChildByFieldName("value"), src)},
 	}
 	if storeFactory != "" {
 		node.Meta["store_factory"] = storeFactory
