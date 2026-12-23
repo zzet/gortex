@@ -115,9 +115,12 @@ func TestReloadKeepsATrackedCheckoutsName(t *testing.T) {
 			if !loaded {
 				f.restart()
 			}
-			_, err = f.lc.ApplyReload(ctx)
-			var collision *PrefixCollisionError
-			require.ErrorAs(t, err, &collision, "the reload reports the entry it could not add")
+			reloaded, err := f.lc.ApplyReload(ctx)
+			require.NoError(t, err)
+			collision := &PrefixCollisionError{Prefix: "app", ExistingPath: feature, Path: main, OwnerState: "present"}
+			require.Equal(t, []string{collision.Error()}, reloaded.Errors, "the reload reports the entry it could not add")
+			assert.Zero(t, reloaded.Added)
+			assert.Zero(t, reloaded.Removed)
 
 			binding := f.familyOf("app")
 			assert.Equal(t, tracked.GraphID, binding.GraphID)
