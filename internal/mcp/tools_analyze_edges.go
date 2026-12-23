@@ -28,6 +28,7 @@ import (
 	"github.com/mark3labs/mcp-go/mcp"
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/graphpath"
+	"github.com/zzet/gortex/internal/query"
 )
 
 // analyzeOwnedEdgeVisible preserves parser-emitted unresolved/external targets
@@ -611,14 +612,20 @@ func (s *Server) handleAnalyzeRefFacts(ctx context.Context, req mcp.CallToolRequ
 	}
 
 	g := s.readerFor(ctx)
+	byID := func(a, b *graph.Node) int { return strings.Compare(a.ID, b.ID) }
 	var nodes []*graph.Node
 	if fileFilter != "" {
 		nodes = g.GetFileNodes(fileFilter)
+		slices.SortFunc(nodes, byID)
 	} else {
 		for _, k := range []graph.NodeKind{graph.KindFunction, graph.KindMethod} {
+			start := len(nodes)
 			for n := range g.NodesByKind(k) {
 				nodes = append(nodes, n)
 			}
+			// Per kind: the store already reads one kind in id order, so
+			// this only moves the rows an edited file added at the end.
+			slices.SortFunc(nodes[start:], byID)
 		}
 	}
 
@@ -634,10 +641,11 @@ func (s *Server) handleAnalyzeRefFacts(ctx context.Context, req mcp.CallToolRequ
 		if scoped && !s.analyzeNodeVisible(ctx, n) {
 			continue
 		}
-		for _, e := range g.GetOutEdges(n.ID) {
-			if e == nil || !graph.IsResolvableRefEdge(e.Kind) {
-				continue
-			}
+		edges := slices.DeleteFunc(g.GetOutEdges(n.ID), func(e *graph.Edge) bool {
+			return e == nil || !graph.IsResolvableRefEdge(e.Kind)
+		})
+		query.SortEdgesForPage(edges)
+		for _, e := range edges {
 			if e.To == "" || graph.IsUnresolvedTarget(e.To) || graph.IsStub(e.To) {
 				continue
 			}
