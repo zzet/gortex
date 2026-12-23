@@ -4020,6 +4020,7 @@ func (r *Resolver) ResolveFileAndIncoming(filePath string) *ResolveStats {
 			return stats
 		}
 		r.attributeFrontierGoBuiltins(frontier)
+		r.mergeCSharpPartialTypesForFiles(frontier.nodesByFile)
 		if stats.WriteRefused {
 			r.notePendingAttributionFilesLocked([]string{filePath})
 			return stats
@@ -4519,6 +4520,7 @@ func (r *Resolver) resolveFilesAndIncoming(filePaths []string, observe func(star
 		}
 		outcome = "no_pending"
 		r.attributeFrontierGoBuiltins(frontier)
+		r.mergeCSharpPartialTypesForFiles(frontier.nodesByFile)
 		if stats.WriteRefused {
 			r.notePendingAttributionFilesLocked(frontier.paths)
 			outcome = "write_refused"
@@ -5093,7 +5095,7 @@ func (r *Resolver) runFileAttributionPassesForFileLocked(filePath string) {
 	if r.writeRefused() {
 		return
 	}
-	r.mergeCSharpPartialTypesForFile(filePath)
+	r.mergeCSharpPartialTypesForFiles(map[string][]*graph.Node{filePath: r.incrementalFileNodes(filePath)})
 }
 
 // ResolveIncomingForFile is the reverse of ResolveFile: instead of
