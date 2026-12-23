@@ -599,7 +599,8 @@ type Resolver struct {
 	nodesByExternLanguageName map[string]map[string][]*graph.Node
 	// namesMiss keeps, for the rest of a page, the answers namesInScopeMiss
 	// read for names the warm-up did not: written by the parallel resolve
-	// workers, so namesMissMu guards it. Cleared with the page caches.
+	// workers, so namesMissMu guards it. Cleared with the page caches, and
+	// before an edit can interleave.
 	namesMiss   map[resolverNameLookupScope]map[string][]*graph.Node
 	namesMissMu sync.RWMutex
 	// namesMissFailLogged is set once namesInScopeMiss has logged a failed
@@ -2485,6 +2486,11 @@ func (r *Resolver) ResolveAllContext(ctx context.Context) (retStats *ResolveStat
 			if r.validateLiveness && (hi < len(pending) || !streamDone) {
 				r.bulkMode = false
 				r.passLSPHelper = nil
+				// An edit that runs now must not see the names this pass has
+				// kept from before it, nor the pass use them afterwards.
+				hotCache := r.hotCache
+				r.hotCache = nil
+				r.clearNamesMiss()
 				bridge.releaseForYield()
 				yielded = true
 				yieldHook := r.chunkYieldHook
@@ -2494,6 +2500,9 @@ func (r *Resolver) ResolveAllContext(ctx context.Context) (retStats *ResolveStat
 				}
 				runtime.Gosched()
 				r.mu.Lock()
+				// Back for a pass that ends here too; refreshAfterInterleave
+				// empties it if anything has changed.
+				r.hotCache = hotCache
 				if err := ctx.Err(); err != nil {
 					return resolveError(err)
 				}
@@ -3713,13 +3722,17 @@ func (r *Resolver) clearLookupCache() {
 	r.nodesByRepoLanguageName = nil
 	r.nodesByRepoName = nil
 	r.nodesByExternLanguageName = nil
-	r.namesMissMu.Lock()
-	r.namesMiss = nil
-	r.namesMissMu.Unlock()
+	r.clearNamesMiss()
 	r.clearImportEvidence()
 	r.csharpNSMu.Lock()
 	r.csharpNSByFile = nil
 	r.csharpNSMu.Unlock()
+}
+
+func (r *Resolver) clearNamesMiss() {
+	r.namesMissMu.Lock()
+	r.namesMiss = nil
+	r.namesMissMu.Unlock()
 }
 
 // clearCSharpVisibilityCaches drops the pass-lifetime C# caches — the
