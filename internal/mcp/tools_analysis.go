@@ -1034,6 +1034,8 @@ func (s *Server) handleEnhancedChangeImpact(ctx context.Context, req mcp.CallToo
 		}
 	}
 
+	s.fitImpactResult(ctx, req, result, label, max(0, req.GetInt("offset", 0)))
+
 	var res *mcp.CallToolResult
 	switch {
 	case s.isGCX(ctx, req):
