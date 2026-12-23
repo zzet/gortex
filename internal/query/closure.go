@@ -1,6 +1,7 @@
 package query
 
 import (
+	"slices"
 	"sort"
 	"strings"
 
@@ -166,11 +167,14 @@ func (e *Engine) ImportClosure(seedIDs []string, opts ClosureOptions) *ClosureRe
 
 		// Closure is a dependency-direction walk: follow outgoing edges
 		// (what the seed depends on). This mirrors GetDependencies, the
-		// established "what does X need" traversal.
-		for _, edge := range e.g.GetOutEdges(cur.id) {
-			if !kindSet[edge.Kind] {
-				continue
-			}
+		// established "what does X need" traversal. Sorted even when this
+		// node stays under the cap: the order it queues its neighbours in
+		// decides which of theirs still fit.
+		out := slices.DeleteFunc(e.g.GetOutEdges(cur.id), func(edge *graph.Edge) bool {
+			return !kindSet[edge.Kind]
+		})
+		SortEdgesForPage(out)
+		for _, edge := range out {
 			neighborID := edge.To
 			if graph.IsUnresolvedTarget(neighborID) ||
 				strings.HasPrefix(neighborID, "external::") {

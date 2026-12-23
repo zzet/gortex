@@ -1547,6 +1547,9 @@ func reviewFileRiskPayload(risks []review.FileRisk) []map[string]any {
 			row["unverified_parameter_type"] = true
 			row["inferred_count"] = fr.InferredCount
 		}
+		if fr.CoverageIncomplete {
+			row["coverage_incomplete"] = true
+		}
 		if fr.RiskDriver != nil {
 			row["risk_driver"] = fr.RiskDriver
 		}
