@@ -310,6 +310,16 @@ func (idx *Indexer) reindexIncrementalFilesBatched(
 		return invalidation, reparsed, failed, versionChanged
 	}
 
+	if markerBatch != nil && markerBatch.overtaken != nil && len(staleFiles) == 1 && len(failed) == 1 &&
+		slices.Equal(failed, versionChanged) && markerBatch.overtaken() {
+		// The queued newer edit applies this file from its own read. Applying
+		// it here too would only hold the lane for the same work twice.
+		markerBatch.bodyOvertaken = true
+		idx.reparsedThisRun.Store(true)
+		invalidation.Files = appendUniqueSorted(invalidation.Files, idx.graphFilePaths(failed)...)
+		return invalidation, reparsed, failed, versionChanged
+	}
+
 	var retryPaths, permissionFailed []string
 	for _, path := range failed {
 		if errors.Is(idx.fileIndexFailureError(path), os.ErrPermission) {
@@ -660,6 +670,9 @@ func (idx *Indexer) reindexIncrementalChunk(
 			readFailed = append(readFailed, filePath)
 		}
 	}
+	if markerBatch != nil && markerBatch.overtaken != nil && len(receipts) == 1 {
+		markerBatch.bodyRead = receipts[0].readVersion
+	}
 	freshPaths, stalePaths := idx.recordFileReadVersionsBatched(receipts)
 	mtimes.end()
 	receiptTiming.complete(nil, zap.Int("fresh_files", len(freshPaths)), zap.Int("stale_files", len(stalePaths)))
@@ -926,6 +939,10 @@ func (idx *Indexer) commitIncrementalStages(
 	}()
 
 	nuxtCheck := idx.nuxtBindingChecker()
+	addedNames := make(map[string]struct{})
+	for _, stage := range stages {
+		collectAddedNames(addedNames, stage.priorNodes, extractionNodes(stage.result))
+	}
 	for _, stage := range stages {
 		stage.reuse, stage.priorPending = captureIncrementalStateFromView(
 			stage.priorNodes, view.outByNode, view.nodesByID,
@@ -962,6 +979,7 @@ func (idx *Indexer) commitIncrementalStages(
 			stripReuseSemanticMeta(stage.reuse)
 		}
 		pruneJSReuseForStage(stage.graphPath, stage.reuse, stage.priorNodes, extractionNodes(stage.result), extractionEdges(stage.result), nuxtCheck)
+		dropReuseOfAddedNames(stage.reuse, addedNames)
 	}
 
 	// A metadata-only edge refresh cannot safely race a sibling structural
@@ -1773,11 +1791,19 @@ func parkMarkdownPathLinks(edges []*graph.Edge, fileID string, evicted map[strin
 	return moves
 }
 
-func restubStubForEdge(edge *graph.Edge, nodeName, defaultStub string) (string, bool) {
+// restubStubForEdge returns the stub an edge into node is parked on, and
+// whether the stub carries another name than node.
+//
+// A Go call to a method keeps the member form a parse gives it: parked as a
+// plain call, a guess at an unrelated method would be reported as certain.
+func restubStubForEdge(edge *graph.Edge, node *graph.Node, defaultStub string) (string, bool) {
 	if edge != nil && edge.Meta != nil {
 		if local, _ := edge.Meta[graph.JSLexicalRequireLocalMeta].(string); local != "" {
-			return graph.UnresolvedMarker + local, local != nodeName
+			return graph.UnresolvedMarker + local, local != node.Name
 		}
+	}
+	if edge != nil && edge.Kind == graph.EdgeCalls && node.Kind == graph.KindMethod && strings.HasSuffix(edge.FilePath, ".go") {
+		return graph.UnresolvedMarker + "*." + node.Name, false
 	}
 	return defaultStub, false
 }
@@ -2291,7 +2317,7 @@ func planIncomingRestub(
 					refSites = make(map[dataflowSourceSite]refSiteStub)
 				}
 				site := dataflowSourceSite{filePath: edge.FilePath, line: edge.Line}
-				edgeStub, _ := restubStubForEdge(edge, node.Name, defaultStub)
+				edgeStub, _ := restubStubForEdge(edge, node, defaultStub)
 				cand := refSiteStub{
 					prefix: graph.RepoPrefixOfID(edge.From),
 					stub:   edgeStub,
@@ -2407,7 +2433,7 @@ func planIncomingRestub(
 					carried = append(carried, edge)
 					continue
 				}
-				edgeStub, isRenamed := restubStubForEdge(edge, node.Name, defaultStub)
+				edgeStub, isRenamed := restubStubForEdge(edge, node, defaultStub)
 				if isRenamed {
 					edge.To = edgeStub
 					edge.CrossRepo = false
@@ -2584,7 +2610,7 @@ func evictDetachedRecordedEdges(g graph.Store, paths []string) int {
 	}
 	var doomed []*graph.Edge
 	for _, edge := range reader.RecordedEdgesAt(paths) {
-		if edge != nil && (strings.Contains(edge.From, graph.UnresolvedMarker) || graph.IsStub(edge.From)) {
+		if edge != nil && graph.DetachedEdgeSource(edge.From) {
 			doomed = append(doomed, edge)
 		}
 	}

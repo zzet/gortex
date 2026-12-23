@@ -190,4 +190,5 @@ func (s *Store) finishPayloadRetirement(row ViewGeneration, seal *payloadSeal, b
 	// generation.
 	s.resolveLanes.Delete(row.GenerationID)
 	viewmetrics.Count(viewmetrics.GenerationRetiredTotal, generationOwner(row.OwnerKind))
+	s.noteGenerationRetired(row, &seal.sweep)
 }

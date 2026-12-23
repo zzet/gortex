@@ -830,6 +830,11 @@ func (b *SparseGenerationBuilder) runEditDelta(
 		}
 	}
 	dw := graph.NewDeltaWriter(req.Base, handle)
+	// A base with a cache key is a stack of published generations the caller
+	// keeps leased; any other may read the live corpus.
+	if _, fixed := editDeltaBaseCacheKey(req.Base, b.Store); fixed {
+		dw.SetFixedBase()
+	}
 	layerRowsOf = func() int { return dw.DeltaStats().LayerRowsRead }
 	// The per-stack caches (edit_delta_contract_cache.go). Over a dirty chain
 	// they are kept for the stack below it and the delta composes the chain's
@@ -1382,7 +1387,8 @@ func (b *SparseGenerationBuilder) runEditDelta(
 			fields = append(fields, zap.Any("contract_registry_phases", idx.contractRegistryLoadPhases))
 		}
 		fields = append(fields, zap.String("stack_cache_key", editDeltaKeyDigest(out.StackCacheKey)),
-			zap.Int("chain_layers_overlaid", out.ChainLayersOverlaid))
+			zap.Int("chain_layers_overlaid", out.ChainLayersOverlaid),
+			zap.Bool("live_base", !dw.LayerOverFixedBase()))
 		if keeper := dw.ChainLayerRowsKeeper(); keeper != nil {
 			layers, rows, hits, loads, declined := keeper.Counters()
 			out.ChainKeeper = [5]int{layers, rows, hits, loads, declined}

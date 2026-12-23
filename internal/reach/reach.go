@@ -211,6 +211,9 @@ type topologyState struct {
 	repoBuild map[string]uint64
 
 	coupling repoCoupling
+	// parked holds the repositories whose last mutation gave its gates back
+	// before its relations were caught up (ParkRepoTopology).
+	parked map[parkedRepo]graph.Store
 	// writers names each mutation that holds or waits for gates, for
 	// Topology; it does not take part in admission.
 	writers map[*topologyWriter]struct{}
@@ -506,6 +509,20 @@ type viewGenerationPinned interface {
 	ViewGeneration() int64
 }
 
+// layerStore is a store whose writes stay in a layer of its own over a base it
+// only reads. LayerOverFixedBase says no row of that base can change meanwhile.
+type layerStore interface {
+	LayerOverFixedBase() bool
+}
+
+// readsLiveBase reports whether g is a layer over rows a base mutation may be
+// replacing. A pass over it must not overlap one, or it could read a file that
+// is evicted but not written again yet.
+func readsLiveBase(g graph.Store) bool {
+	layer, ok := g.(layerStore)
+	return ok && !layer.LayerOverFixedBase()
+}
+
 // WritesBaseTopology reports whether writes through g can change what the
 // reach index describes.
 //
@@ -517,11 +534,18 @@ type viewGenerationPinned interface {
 // needs neither side of the gate — its own reads are generation-scoped, so it
 // observes nothing a base mutation can tear either.
 //
-// A store that reports no generation is treated as the base corpus. Taking the
-// gate for a mutation that did not need it costs concurrency; skipping it for
-// one that did costs correctness.
+// A layerStore writes only its own layer, which is no base row either. Whether
+// it still has to keep base mutations out depends on what it reads
+// (readsLiveBase).
+//
+// Any other store that reports no generation is treated as the base corpus.
+// Taking the gate for a mutation that did not need it costs concurrency;
+// skipping it for one that did costs correctness.
 func WritesBaseTopology(g graph.Store) bool {
 	if g == nil {
+		return false
+	}
+	if _, layer := g.(layerStore); layer {
 		return false
 	}
 	pinned, ok := g.(viewGenerationPinned)
@@ -537,10 +561,12 @@ func WritesBaseTopology(g graph.Store) bool {
 // mutation body itself invokes resolver methods that acquire the store's
 // non-reentrant ResolveMutex.
 //
-// A mutation that cannot reach the base corpus takes nothing and invalidates
-// nothing. The gates are process-global, so a generation-pinned build that held
-// them would serialise every unrelated store and pass in the daemon behind a
-// pass whose duration is its payload's, not the corpus's.
+// A mutation that cannot reach the base corpus invalidates nothing. It takes
+// nothing either, except over a live base (readsLiveBase): that one holds the
+// whole graph as a reader, so base mutations wait for it and it for them. The
+// gates are process-global, so a generation-pinned build that held them would
+// serialise every unrelated store and pass in the daemon behind a pass whose
+// duration is its payload's, not the corpus's.
 func BeginTopologyMutation(g graph.Store) func(changed bool) {
 	finish, _ := BeginTopologyMutationContext(context.Background(), g)
 	return finish
@@ -549,6 +575,13 @@ func BeginTopologyMutation(g graph.Store) func(changed bool) {
 // BeginTopologyMutationContext also lets a caller leave before admission
 // without registering a writer that might run after its request ends.
 func BeginTopologyMutationContext(ctx context.Context, g graph.Store) (func(changed bool), error) {
+	if readsLiveBase(g) {
+		release, ok := beginTopologyRead(ctx, nil)
+		if !ok {
+			return nil, ctx.Err()
+		}
+		return func(bool) { release() }, nil
+	}
 	if !WritesBaseTopology(g) {
 		return func(bool) {}, ctx.Err()
 	}
@@ -573,6 +606,10 @@ func BeginTopologyMutationContext(ctx context.Context, g graph.Store) (func(chan
 // frontier says edges anywhere may have moved: every record is invalidated and
 // the coupling forgotten.
 func BeginRepoTopologyMutation(g graph.Store, prefix string) func(changed bool, frontier []string) {
+	if readsLiveBase(g) {
+		finish := BeginTopologyMutation(g)
+		return func(changed bool, _ []string) { finish(changed) }
+	}
 	if !WritesBaseTopology(g) {
 		return func(bool, []string) {}
 	}
@@ -1349,10 +1386,12 @@ func LookupCached(g graph.Store, seedID string) (d1, d2, d3 []Entry, hit bool, s
 	}
 	build := generation(scope)
 	mark := markFrontierReads(g)
+	parked := topologyParked(g, scope)
 	n := g.GetNode(seedID)
 	if n != nil && ImpactSeedKind(n.Kind) && !mark.pending {
 		d1, d2, d3, status, hit = readCached(n, build)
 	}
+	status.Pending = parked
 	stable := build == generation(scope)
 	if stable && mark.crossed(g) {
 		stable = false
@@ -1426,7 +1465,7 @@ func lookupContext(parent context.Context, g graph.Store, seedID string, selecte
 	}
 	scope := seedScope(ctx, reader, seedID)
 	for retried := false; ; retried = true {
-		releaseTopology, ok := observedTopologyRead(ctx, scope)
+		releaseTopology, parked, ok := beginSettledRead(ctx, g, scope)
 		if !ok {
 			return nil, nil, nil, false, Status{Truncated: true}
 		}
@@ -1455,6 +1494,7 @@ func lookupContext(parent context.Context, g graph.Store, seedID string, selecte
 			if d1, d2, d3, cachedStatus, cached := readCached(n, currentBuild); cached && currentBuild == generation(scope) && !mark.crossed(g) {
 				unlock()
 				releaseTopology()
+				cachedStatus.Pending = parked
 				return d1, d2, d3, true, cachedStatus
 			}
 		}
@@ -1474,6 +1514,7 @@ func lookupContext(parent context.Context, g graph.Store, seedID string, selecte
 		// what it read marked truncated, rather than chasing a repository that
 		// keeps changing until the deadline.
 		tiers, status := computeEntries(ctx, reader, seedID, keep)
+		status.Pending = parked
 		if ctx.Err() != nil {
 			status.Truncated = true
 			return tiers[0], tiers[1], tiers[2], true, status
@@ -1490,21 +1531,18 @@ func lookupContext(parent context.Context, g graph.Store, seedID string, selecte
 			}
 			lookupTruncated.Add(1)
 			status.Truncated = true
+			if topologyParked(g, scope) {
+				status.Pending = true
+				MarkParkedRead(ctx)
+			}
 		}
 		return tiers[0], tiers[1], tiers[2], true, status
 	}
 }
 
-// seedScope is the gate scope a lookup of seedID waits on: the seed's
-// repository, or the whole graph for a seed no repository owns or that is
-// missing. It only routes the lookup, so it reads the metadata-free projection
-// outside any gate; the lookup reads the seed itself under the gate.
+// seedScope is seedsScope for one seed.
 func seedScope(ctx context.Context, g graph.Reader, seedID string) []string {
-	rows, err := graph.GetNodeKindsByIDsContext(ctx, g, []string{seedID})
-	if err != nil || rows[seedID].RepoPrefix == "" {
-		return nil
-	}
-	return []string{rows[seedID].RepoPrefix}
+	return seedsScope(ctx, g, []string{seedID})
 }
 
 // nodeScope is the scope whose generation a record on n follows.

@@ -1736,7 +1736,7 @@ func (e *Engine) bfs(nodeID string, opts QueryOptions, forward bool, edgeKinds [
 						boundarySeen[key] = true
 						target := neighborID
 						if graph.IsUnresolvedTarget(neighborID) {
-							target = graph.UnresolvedName(neighborID)
+							target = graph.UnresolvedSymbolName(neighborID)
 						}
 						boundaries = append(boundaries, graph.EpistemicBoundary{
 							SeedID:    edge.From,
@@ -2175,7 +2175,7 @@ func calleeBoundariesFromAdjacency(
 			seen[key] = true
 			target := edge.To
 			if graph.IsUnresolvedTarget(edge.To) {
-				target = graph.UnresolvedName(edge.To)
+				target = graph.UnresolvedSymbolName(edge.To)
 			}
 			out = append(out, graph.EpistemicBoundary{
 				SeedID:    edge.From,

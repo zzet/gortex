@@ -2330,7 +2330,9 @@ func (idx *Indexer) withOutputGenerationSource(
 	// Complete has validated the existing source/output authority. Contract
 	// eligibility cannot be acknowledged by the inner mutation body earlier.
 	if journal := current.contractCoreInputs; journal != nil {
-		if contractCoreAcceptHeld(current.repoPrefix) {
+		if contractCoreAcceptHeld(current.repoPrefix) || current.catchup.parked() {
+			// Parked relations are not what a contract job may read as final.
+			// The pass that finishes them accepts the header left pending here.
 			journal.settle()
 			journal.written()
 			return nil

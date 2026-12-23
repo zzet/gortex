@@ -563,7 +563,8 @@ func (s *Server) scoreChangeRisk(p *prediction) changeRisk {
 	}
 	centrality := s.changeCentrality(p)
 	maxPR, prNorm := centrality.maxPR, centrality.normalized()
-	score := int(100 * (0.6*saturate(float64(blast), 30) + 0.4*prNorm))
+	// saturate already answers on the 0..100 scale.
+	score := int(0.6*saturate(float64(blast), 30) + 40*prNorm)
 	if score > 100 {
 		score = 100
 	}
@@ -1010,6 +1011,9 @@ func (s *Server) assembleEnvelope(ctx context.Context, p *prediction, violations
 			"affected_processes":   p.impact.AffectedProcesses,
 			"test_files":           p.impact.TestFiles,
 			"lower_bound":          p.impact.LowerBound,
+		}
+		if p.impact.Pending {
+			env.Blast["pending"] = true
 		}
 		if p.impact.UnverifiedParameterType {
 			env.Blast["unverified_parameter_type"] = true

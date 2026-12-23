@@ -1118,7 +1118,10 @@ func (s *Store) sweepFencedPayloadGeneration(
 	generationID := row.GenerationID
 	pass := budget.begin()
 	pass.state = &seal.sweep
-	if err := s.sweepPayloadGeneration(ctx, generationID, pass); err != nil {
+	started := time.Now()
+	err := s.sweepPayloadGeneration(ctx, generationID, pass)
+	seal.sweep.notePass(pass.rows, time.Since(started))
+	if err != nil {
 		err = contextInterrupt(ctx, err)
 		viewmetrics.Count(viewmetrics.GenerationRetireRefusedTotal, retireStopReason(ctx, err))
 		return s.noteRetirementFailure(generationID, err)
@@ -1127,7 +1130,6 @@ func (s *Store) sweepFencedPayloadGeneration(
 	// fence, and a rebase in between moved the "based" reference elsewhere.
 	var base int64
 	var baseSuperseded bool
-	var err error
 	if pass.retired != nil {
 		base, baseSuperseded = pass.retired.base, pass.retired.baseSuperseded
 		recordRefViewSuperseded(baseSuperseded)
