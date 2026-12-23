@@ -96,6 +96,9 @@ type perSaveRestoreCase struct {
 	extra string
 	// retry is a file whose resolution an earlier save left pending.
 	retry string
+	// doors are the entry points the batch runs through; empty means multi.
+	// A reconcile runs in a new process, which carries no pending retry.
+	doors []string
 }
 
 func perSaveRestoreCases(t *testing.T) []perSaveRestoreCase {
@@ -111,7 +114,9 @@ func perSaveRestoreCases(t *testing.T) []perSaveRestoreCase {
 	methods := tree["shape/methods.go"]
 
 	var cases []perSaveRestoreCase
-	// Each edit alone, and with a file the batch does not re-parse.
+	// Each edit alone, and with a file the batch does not re-parse. Alone,
+	// it runs through the reconcile only: that one hands the derived pass no
+	// captured rows, so they come back only if they are derived again.
 	for _, c := range []perSaveRestoreCase{
 		{name: "body", edits: map[string]string{"shape/shape.go": body}, unset: declarations | runtime},
 		{name: "declarations", edits: map[string]string{"shape/shape.go": added}, unset: runtime},
@@ -120,11 +125,13 @@ func perSaveRestoreCases(t *testing.T) []perSaveRestoreCase {
 			"shape/methods.go": perSaveRestoreReplace(t, methods, "any { return nil }", "any { return &Square{} }"),
 		}, unset: declarations | runtime},
 	} {
+		c.doors = []string{"reconcile"}
 		cases = append(cases, c)
 		c.name += "_and_go_mod"
 		c.edits = maps.Clone(c.edits)
 		c.edits["go.mod"] = perSaveRestoreReplace(t, tree["go.mod"], "v1.0.0", "v1.1.0")
 		c.extra = "go.mod"
+		c.doors = []string{"standalone", "multi", "reconcile"}
 		cases = append(cases, c)
 	}
 	return append(cases,
@@ -204,10 +211,11 @@ func perSaveRestoreCompare(t *testing.T, store, clean *store_sqlite.Store) {
 
 func TestPerSaveBatchRestoresReparsedFilesDerivedRows(t *testing.T) {
 	for _, c := range perSaveRestoreCases(t) {
-		for _, door := range []string{"standalone", "multi", "reconcile"} {
-			if door == "reconcile" && c.retry != "" {
-				continue // a new process carries no pending retry
-			}
+		doors := c.doors
+		if len(doors) == 0 {
+			doors = []string{"multi"}
+		}
+		for _, door := range doors {
 			t.Run(c.name+"/"+door, func(t *testing.T) {
 				dir := builderTempDir(t, "repo")
 				builderWriteTree(t, dir, perSaveRestoreTree())
