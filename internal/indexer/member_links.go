@@ -136,6 +136,35 @@ func (b *reparsePendingEnrichmentBatch) recordMethodOwners(moves []graph.EdgeRei
 	}
 }
 
+// recordRemovedMethodOwners notes the types, declared in other files, that the
+// stages take a method from.
+func (b *reparsePendingEnrichmentBatch) recordRemovedMethodOwners(stages []*incrementalBatchStage, view incrementalPriorView) {
+	if b == nil {
+		return
+	}
+	for _, stage := range stages {
+		kept := make(map[string]struct{})
+		for _, n := range extractionNodes(stage.result) {
+			if n != nil {
+				kept[n.ID] = struct{}{}
+			}
+		}
+		for _, n := range stage.priorNodes {
+			if n == nil || n.Kind != graph.KindMethod {
+				continue
+			}
+			if _, stays := kept[n.ID]; stays {
+				continue
+			}
+			for _, e := range view.outByNode[n.ID] {
+				if e != nil && e.Kind == graph.EdgeMemberOf && !graph.IsUnresolvedTarget(e.To) {
+					b.methodOwners = append(b.methodOwners, e.To)
+				}
+			}
+		}
+	}
+}
+
 // prefixedGoTypes copies the Go types of an extraction that has not had the
 // repository prefix applied yet, with it applied.
 func (idx *Indexer) prefixedGoTypes(nodes []*graph.Node) []*graph.Node {

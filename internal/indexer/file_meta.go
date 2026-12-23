@@ -283,8 +283,8 @@ type reparsePendingEnrichmentBatch struct {
 	// npmConsumerFiles are unchanged importers parked by this mutation.
 	npmConsumerFiles []string
 	bindingCallers   []string
-	// methodOwners are the types this mutation gave methods of unchanged
-	// files to: what they implement is to be inferred again.
+	// methodOwners are the types of other files this mutation gave a method to
+	// or took one from: what they implement is to be inferred again.
 	methodOwners []string
 	resolution   resolutionCompletion
 	// resolutionFenced records that this mutation already cleared the stored
