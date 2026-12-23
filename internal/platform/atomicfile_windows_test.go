@@ -20,17 +20,17 @@ import (
 
 func openExclusiveNoDelete(t *testing.T, path string) syscall.Handle {
 	t.Helper()
-	return openWithShareMode(t, path, syscall.FILE_SHARE_READ)
+	return openHandle(t, path, syscall.GENERIC_READ, syscall.FILE_SHARE_READ)
 }
 
-func openWithShareMode(t *testing.T, path string, shareMode uint32) syscall.Handle {
+func openHandle(t *testing.T, path string, access, shareMode uint32) syscall.Handle {
 	t.Helper()
 	p, err := syscall.UTF16PtrFromString(path)
 	if err != nil {
 		t.Fatalf("utf16 %s: %v", path, err)
 	}
 	h, err := syscall.CreateFile(p,
-		syscall.GENERIC_READ,
+		access,
 		shareMode,
 		nil,
 		syscall.OPEN_EXISTING,
@@ -70,27 +70,26 @@ func TestRemoveFileRetriesPastLongSharingViolation(t *testing.T) {
 	}
 }
 
-// TestReadFileRetriesPastLongSharingViolation holds the file so that nobody
-// else may open it, as a scanner or a replace in progress does.
+// TestReadFileRetriesPastLongSharingViolation holds the file the way a rename
+// holds the one it moves into place: with delete access, sharing everything. Go
+// does not share deletion when it opens a file, so a plain read fails until the
+// handle is closed. A handle that only reads would not do: a process with the
+// backup privilege, as on CI, gets past it with os.ReadFile even when the handle
+// shares nothing.
 func TestReadFileRetriesPastLongSharingViolation(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "held.txt")
 	if err := os.WriteFile(path, []byte("content"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	h := openWithShareMode(t, path, 0)
-	if _, err := os.ReadFile(path); !transientSharingError(err) {
+	h := openHandle(t, path, windows.DELETE,
+		syscall.FILE_SHARE_READ|syscall.FILE_SHARE_WRITE|syscall.FILE_SHARE_DELETE)
+	release := sync.OnceFunc(func() { _ = syscall.CloseHandle(h) })
+	t.Cleanup(release)
+	if _, err := os.ReadFile(path); !errors.Is(err, windows.ERROR_SHARING_VIOLATION) {
 		t.Fatalf("a plain read of the held file = %v, want a sharing violation", err)
 	}
-	var released sync.WaitGroup
-	released.Add(1)
-	go func() {
-		defer released.Done()
-		time.Sleep(350 * time.Millisecond)
-		_ = syscall.CloseHandle(h)
-	}()
-	data, err := ReadFile(path)
-	released.Wait()
-	if err != nil || string(data) != "content" {
+	time.AfterFunc(350*time.Millisecond, release)
+	if data, err := ReadFile(path); err != nil || string(data) != "content" {
 		t.Fatalf("ReadFile should retry past a transient hold: %q, %v", data, err)
 	}
 }
