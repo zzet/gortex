@@ -16,6 +16,7 @@ type MutationTierState struct {
 	RelationsAt       time.Time `json:"relations_at,omitempty"`
 	DerivedAt         time.Time `json:"derived_at,omitempty"`
 	Failed            bool      `json:"failed,omitempty"`
+	Superseded        bool      `json:"superseded,omitempty"` // ended unpublished because the checkout moved on; never set with Failed
 	Partial           bool      `json:"partial,omitempty"`
 	failedAt          time.Time
 	rebindRefused     bool
