@@ -4,6 +4,7 @@ package indexer
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -37,8 +38,9 @@ type receiptUpgradeFixture struct {
 	logs      *observer.ObservedLogs
 	repos     []string
 	roots     map[string]string
-	saves     int
+	saves     atomic.Int64
 	jobsFirst int64
+	step      atomic.Pointer[func() error]
 }
 
 func newReceiptUpgradeFixture(t *testing.T, repos ...string) *receiptUpgradeFixture {
@@ -71,14 +73,14 @@ func newReceiptUpgradeFixture(t *testing.T, repos ...string) *receiptUpgradeFixt
 	var admission sync.Mutex
 	var jobs sync.WaitGroup
 	leases := graphview.NewLeaseManager()
-	f.options = ContractFollowupCaptureOptions{Context: ctx, Store: store, Materializer: &graphview.Materializer{Store: store, Catalog: store.Catalog(), Leases: leases}, MultiIndexer: f.mi, Registry: registry, Config: config.Default().Index, Logger: zap.New(core), Yield: func(ctx context.Context) error { return ctx.Err() }, BaselineAdmissionMu: &admission, BaselineJobs: &jobs}
+	f.options = ContractFollowupCaptureOptions{Context: ctx, Store: store, Materializer: &graphview.Materializer{Store: store, Catalog: store.Catalog(), Leases: leases}, MultiIndexer: f.mi, Registry: registry, Config: config.Default().Index, Logger: zap.New(core), Yield: f.yield, BaselineAdmissionMu: &admission, BaselineJobs: &jobs}
 	for _, repo := range repos {
 		require.NoError(t, reconcilePrimaryContractBaseline(ctx, f.options, repo))
 	}
 	var repair atomic.Pointer[ContractStuckRepair]
 	capture := f.options
 	capture.SuspectStuck = func(repo string, paths []string) { repair.Load().Suspect(repo, paths) }
-	f.c, err = NewContractAnalysisCoordinator(ContractAnalysisCoordinatorOptions{Store: store, Leases: leases, Registry: registry, Config: f.options.Config, Logger: f.options.Logger, Capture: NewContractFollowupSourceCapture(capture), Inputs: NewContractPrimaryInputCapture(f.options.Materializer), ReconcileBaseline: NewContractBaselineReconciler(f.options), Yield: f.options.Yield})
+	f.c, err = NewContractAnalysisCoordinator(ContractAnalysisCoordinatorOptions{Store: store, Leases: leases, Registry: registry, Config: f.options.Config, Logger: f.options.Logger, Capture: NewContractFollowupSourceCapture(capture), Inputs: NewContractPrimaryInputCapture(f.options.Materializer), ReconcileBaseline: NewContractBaselineReconciler(f.options), Yield: func(ctx context.Context) error { return ctx.Err() }})
 	require.NoError(t, err)
 	f.mi.SetContractCoreRuntime(ContractCoreRuntimeHooks{Published: f.c.Published})
 	r, err := NewContractStuckRepair(ContractStuckRepairOptions{Store: store, MultiIndexer: f.mi, Baseline: capture, Coordinator: f.c, Logger: f.options.Logger, Period: contractRepairTestPeriod})
@@ -93,7 +95,20 @@ func newReceiptUpgradeFixture(t *testing.T, repos ...string) *receiptUpgradeFixt
 	return f
 }
 
-func receiptUpgradeRoutes(repo string, revision int) string {
+// duringRebuilds runs step before each file of the rebuilds from now on, which
+// fail with its error.
+func (f *receiptUpgradeFixture) duringRebuilds(step func() error) { f.step.Store(&step) }
+
+func (f *receiptUpgradeFixture) yield(ctx context.Context) error {
+	if step := f.step.Load(); step != nil {
+		if err := (*step)(); err != nil {
+			return err
+		}
+	}
+	return ctx.Err()
+}
+
+func receiptUpgradeRoutes(repo string, revision int64) string {
 	return fmt.Sprintf("package server\nfunc register(r Router) { r.GET(\"/%s/%d\", users) }\nfunc users() {}\n", repo, revision)
 }
 
@@ -153,16 +168,16 @@ func (f *receiptUpgradeFixture) receipt(repo, name string) *graph.ContractBounda
 // save moves the inputs of repo: it gives its route file another route.
 func (f *receiptUpgradeFixture) save(repo string) string {
 	f.t.Helper()
-	f.saves++
-	f.write(repo, "routes.go", receiptUpgradeRoutes(repo, f.saves))
-	return fmt.Sprintf("http::GET::/%s/%d", repo, f.saves)
+	revision := f.saves.Add(1)
+	f.write(repo, "routes.go", receiptUpgradeRoutes(repo, revision))
+	return fmt.Sprintf("http::GET::/%s/%d", repo, revision)
 }
 
 func (f *receiptUpgradeFixture) write(repo, name, text string) {
 	f.t.Helper()
 	path := filepath.Join(f.roots[repo], name)
 	writeFile(f.t, path, text)
-	future := time.Now().Add(time.Duration(f.saves) * time.Minute)
+	future := time.Now().Add(time.Duration(f.saves.Load()) * time.Minute)
 	require.NoError(f.t, os.Chtimes(path, future, future))
 	_, err := f.mi.IncrementalReindexRepo(repo, []string{path})
 	require.NoError(f.t, err)
@@ -210,6 +225,32 @@ func (f *receiptUpgradeFixture) outcome() ContractActorResult {
 			return status.Result
 		}
 	}
+}
+
+// request asks for the analysis of the current inputs and does not wait for it.
+func (f *receiptUpgradeFixture) request() {
+	f.t.Helper()
+	epoch := f.c.InputEpoch()
+	inputs := f.inputs()
+	_, err := f.c.Schedule(f.t.Context(), ContractScheduleRequest{Actor: NewContractActor("", f.repos), Key: graph.ContractAttachmentKey{RepoPrefix: f.repos[0], InputVersion: inputs.State.InputVersion, InputFingerprint: inputs.State.InputFingerprint}, Inputs: inputs, Epoch: epoch})
+	require.NoError(f.t, err)
+}
+
+func (f *receiptUpgradeFixture) inputs() *graphview.SelectedContractInputs {
+	f.t.Helper()
+	inputs, err := NewContractPrimaryInputCapture(f.options.Materializer)(f.t.Context(), f.repos, f.repos[0])
+	require.NoError(f.t, err)
+	return inputs
+}
+
+// waitsForRebuild reports whether the analysis of the current inputs waits for
+// a rebuild.
+func (f *receiptUpgradeFixture) waitsForRebuild() bool {
+	key := contractInputsKey(f.inputs())
+	f.c.mu.Lock()
+	defer f.c.mu.Unlock()
+	a := f.c.actors[NewContractActor("", f.repos)]
+	return a != nil && a.want.key == key && a.state == contractActorDeferred && a.deferred == contractDeferredBaseline
 }
 
 // An upgrade in place can leave files whose receipts the new release does not
@@ -415,4 +456,132 @@ func TestContractBaselinePausesAfterAJobThatChangedNothing(t *testing.T) {
 	admitted, err = reconcile(t.Context(), nil, "repo-a", "")
 	require.NoError(t, err)
 	require.False(t, admitted)
+}
+
+// A job that fails for no file, as on a full disk, has mostly moved the inputs,
+// and a consumer orders a job for moved inputs. One request stays interested
+// for a minute, so without the pause there would be one job after the other.
+// Only inputs that were pending before the job get a second one at once. The
+// repair goes on beside it, with pauses of its own, and renews the receipts as
+// soon as that works again.
+func TestContractBaselinePausesAfterAJobThatFailedForNoFile(t *testing.T) {
+	for name, tc := range map[string]struct {
+		pending bool
+		jobs    int64
+	}{
+		"accepted inputs": {jobs: 1},
+		"pending inputs":  {pending: true, jobs: 2},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newReceiptUpgradeFixture(t, "repo-a")
+			route := f.save("repo-a")
+			f.complete()
+			f.upgrade("repo-a", "helper.go")
+			f.duringRebuilds(func() error {
+				// This request waits for the rebuild that is about to fail.
+				f.request()
+				time.Sleep(20 * time.Millisecond)
+				return errors.New("no space left on device")
+			})
+			if tc.pending {
+				state := f.inputs().Witnesses[0].State
+				next := state
+				next.Accepted, next.InputFingerprint = false, contractInputHash([]byte("reopened"))
+				require.NoError(t, f.store.BeginContractInputMutationContext(t.Context(), &state, next, nil))
+			} else {
+				route = f.save("repo-a")
+			}
+			f.request()
+			require.Never(t, func() bool { return f.rebuilds() > tc.jobs }, 2*time.Second, 10*time.Millisecond, "the pause lasts a minute")
+			for range 20 {
+				f.request()
+				time.Sleep(50 * time.Millisecond)
+			}
+			require.Equal(t, tc.jobs, f.rebuilds(), "new requests order no other job")
+
+			f.duringRebuilds(func() error { return nil })
+			require.Contains(t, f.complete(), route)
+			require.Equal(t, contractBoundaryReceiptVersion, f.receipt("repo-a", "helper.go").Version)
+			require.Equal(t, tc.jobs, f.rebuilds(), "the repair renewed the receipts itself")
+		})
+	}
+}
+
+// The pause holds for a request too that came while the job still ran and that
+// waited for the admission until it had failed.
+func TestContractBaselinePauseHoldsForAWaitingRequest(t *testing.T) {
+	f := newReceiptUpgradeFixture(t, "repo-a")
+	f.upgrade("repo-a", "helper.go")
+	fail := make(chan struct{})
+	f.duringRebuilds(func() error { <-fail; return errors.New("no space left on device") })
+	reconcile := NewContractBaselineReconciler(f.options)
+	admitted, err := reconcile(t.Context(), nil, "repo-a", "")
+	require.NoError(t, err)
+	require.True(t, admitted)
+	f.options.BaselineAdmissionMu.Lock()
+	second := make(chan bool, 1)
+	go func() {
+		admitted, err := reconcile(t.Context(), nil, "repo-a", "")
+		second <- admitted || err != nil
+	}()
+	time.Sleep(50 * time.Millisecond) // it has reached the admission
+	close(fail)
+	f.options.BaselineJobs.Wait()
+	f.options.BaselineAdmissionMu.Unlock()
+	require.False(t, <-second)
+}
+
+// A save moves the inputs under a rebuild, which then fails. The analysis of
+// the saved inputs waits for that same rebuild by then. Its end moves nothing
+// any more, and still leads to the next one.
+func TestContractBaselineOvertakenByASaveIsFollowedByAnother(t *testing.T) {
+	f := newReceiptUpgradeFixture(t, "repo-a")
+	f.complete()
+	f.upgrade("repo-a", "helper.go")
+	var route string
+	var once sync.Once
+	f.duringRebuilds(func() error {
+		once.Do(func() {
+			route = f.save("repo-a")
+			for end := time.Now().Add(10 * time.Second); !f.waitsForRebuild() && time.Now().Before(end); {
+				time.Sleep(time.Millisecond)
+			}
+		})
+		return nil
+	})
+	f.save("repo-a")
+	contracts := f.complete()
+	require.Contains(t, contracts, route)
+	f.requireRebuilds(2, "the overtaken one and the next")
+}
+
+// A rebuild that a save overtook is followed by the next one at once, but not
+// without end: the repair moves the inputs too, and repeats that while it
+// fails. Here a save overtakes every rebuild, those of the repair as well.
+func TestContractBaselinePausesAfterTooManyOvertakenJobs(t *testing.T) {
+	f := newReceiptUpgradeFixture(t, "repo-a")
+	f.complete()
+	f.upgrade("repo-a", "helper.go")
+	var saving sync.Mutex
+	var route string
+	f.duringRebuilds(func() error {
+		saving.Lock()
+		defer saving.Unlock()
+		route = f.save("repo-a")
+		return nil
+	})
+	f.save("repo-a")
+	require.Eventually(t, func() bool { return f.rebuilds() >= contractBaselineOvertakenMax }, 30*time.Second, 10*time.Millisecond)
+	for range 20 {
+		f.request()
+		time.Sleep(50 * time.Millisecond)
+	}
+	require.EqualValues(t, contractBaselineOvertakenMax, f.rebuilds(), "the next one waits a minute")
+
+	f.duringRebuilds(func() error { return nil })
+	contracts := f.complete()
+	saving.Lock()
+	defer saving.Unlock()
+	require.Contains(t, contracts, route)
+	require.EqualValues(t, contractBaselineOvertakenMax, f.rebuilds(), "the repair went on by itself")
 }

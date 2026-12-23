@@ -44,20 +44,13 @@ func NewContractBaselineReconciler(options ContractFollowupCaptureOptions) func(
 		if view != nil || checkout != "" {
 			return false, nil
 		}
-		jobsMu.Lock()
-		running, hold := jobs[repo], holds[repo]
-		jobsMu.Unlock()
-		if !running && hold.stands(ctx, options, repo) {
-			countContractBaseline(viewmetrics.ContractBaselineRefused)
-			return false, nil
-		}
 		options.BaselineAdmissionMu.Lock()
 		defer options.BaselineAdmissionMu.Unlock()
 		if err := options.Context.Err(); err != nil {
 			return false, err
 		}
 		jobsMu.Lock()
-		running = jobs[repo]
+		running, last := jobs[repo], holds[repo]
 		jobsMu.Unlock()
 		if running {
 			countContractBaseline(viewmetrics.ContractBaselineCoalesced)
@@ -65,7 +58,10 @@ func NewContractBaselineReconciler(options ContractFollowupCaptureOptions) func(
 		}
 		// No job of this repository runs, and none starts during this
 		// admission: the reads below see what the last one left.
-		//
+		if last.stands(ctx, options, repo) {
+			countContractBaseline(viewmetrics.ContractBaselineRefused)
+			return false, nil
+		}
 		// No raw-source pin gates admission: a never-mutated or interrupted
 		// owner has no accepted witness, and refusing on that kept a cold
 		// store's consumers waiting on a producer that never started. The job
@@ -112,7 +108,7 @@ func NewContractBaselineReconciler(options ContractFollowupCaptureOptions) func(
 			defer lease.Release()
 			failure := errContractBaselineUnfinished // stays when the rebuild panics
 			defer func() {
-				hold := contractBaselineHoldAfter(options, repo, before, failure)
+				hold := contractBaselineHoldAfter(options, repo, before, last, failure)
 				jobsMu.Lock()
 				defer jobsMu.Unlock()
 				delete(jobs, repo)
@@ -150,17 +146,23 @@ func NewContractBaselineReconciler(options ContractFollowupCaptureOptions) func(
 }
 
 // contractBaselinePause is how long a repository gets no new baseline job
-// after one that failed before it changed anything.
+// after one that failed for no file.
 const contractBaselinePause = time.Minute
+
+// contractBaselineOvertakenMax is how many baseline jobs in a row a save may
+// overtake before the next one waits for the pause too.
+const contractBaselineOvertakenMax = 5
 
 // errContractBaselineUnfinished stands for a job that did not return.
 var errContractBaselineUnfinished = errors.New("contract baseline: the job did not return")
 
 // contractBaselineHold is why a repository's last baseline job did not
-// complete: a file it could not renew, in the state it had then, or a pause.
+// complete: a file it could not renew, in the state it had then, or, for no
+// file, how many jobs in a row ended so and the end of the pause after them.
 // The zero hold never stands.
 type contractBaselineHold struct {
 	path, state string
+	jobs        int
 	until       time.Time
 }
 
@@ -173,24 +175,35 @@ func (h contractBaselineHold) stands(ctx context.Context, options ContractFollow
 }
 
 // contractBaselineHoldAfter is the hold left by a job that was admitted at the
-// inputs before and ended with err. A job that a save overtook leaves none.
-func contractBaselineHoldAfter(options ContractFollowupCaptureOptions, repo string, before graph.ContractInputState, err error) contractBaselineHold {
-	store := options.Store.AtGeneration(0)
+// inputs before, after the hold last, and ended with err.
+func contractBaselineHoldAfter(options ContractFollowupCaptureOptions, repo string, before graph.ContractInputState, last contractBaselineHold, err error) contractBaselineHold {
 	var kept *contractBaselineKeptReceiptError
 	var failed *contractBaselineFileError
 	switch {
+	case err == nil:
+		return contractBaselineHold{}
 	case errors.As(err, &kept):
 		return contractBaselineHold{path: kept.Path, state: kept.State}
 	case errors.As(err, &failed):
-		return contractBaselineHold{path: failed.Path, state: options.MultiIndexer.contractFileState(options.Context, store, repo, failed.Path)}
-	case err == nil || !before.Accepted:
-		return contractBaselineHold{}
+		return contractBaselineHold{path: failed.Path, state: options.MultiIndexer.contractFileState(options.Context, options.Store.AtGeneration(0), repo, failed.Path)}
 	}
-	after, _, readErr := store.ContractInputStateContext(options.Context, repo, "")
-	if readErr == nil && after != before {
-		return contractBaselineHold{}
+	// Such a job has mostly moved the inputs already, and a consumer orders a
+	// job for moved inputs: without a pause they would follow each other.
+	limit := 1
+	switch {
+	case errors.Is(err, graph.ErrContractProjectionStale):
+		// A save overtook the job. The next one starts at once and has less to
+		// do. It has a limit because the stuck repair moves the inputs too, and
+		// repeats that while it fails.
+		limit = contractBaselineOvertakenMax
+	case !before.Accepted:
+		limit = 2 // inputs that were pending before get one more at once
 	}
-	return contractBaselineHold{until: time.Now().Add(contractBaselinePause)}
+	hold := contractBaselineHold{jobs: last.jobs + 1}
+	if hold.jobs >= limit {
+		hold.until = time.Now().Add(contractBaselinePause)
+	}
+	return hold
 }
 
 func reconcilePrimaryContractBaseline(ctx context.Context, options ContractFollowupCaptureOptions, repo string) error {
