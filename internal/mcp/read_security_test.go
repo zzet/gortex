@@ -1,3 +1,5 @@
+//go:build !gortex_mcp_sharded || gortex_mcp_shard1
+
 package mcp
 
 import (
@@ -11,39 +13,9 @@ import (
 
 	mcplib "github.com/mark3labs/mcp-go/mcp"
 	"github.com/stretchr/testify/require"
-	"go.uber.org/zap"
 
-	"github.com/zzet/gortex/internal/config"
 	"github.com/zzet/gortex/internal/daemon"
-	"github.com/zzet/gortex/internal/graph"
-	"github.com/zzet/gortex/internal/indexer"
-	"github.com/zzet/gortex/internal/query"
 )
-
-func newReadGuardServer(t *testing.T, repoRoot string) *Server {
-	t.Helper()
-	g := graph.New()
-	reg := testRegistry()
-	idx := indexer.New(g, reg, config.IndexConfig{}, zap.NewNop())
-	idx.SetRootPath(repoRoot)
-	return NewServer(query.NewEngine(g), g, idx, nil, zap.NewNop(), nil)
-}
-
-func readFileTool(t *testing.T, srv *Server, args map[string]any) *mcplib.CallToolResult {
-	t.Helper()
-	req := mcplib.CallToolRequest{}
-	req.Params.Name = "read_file"
-	req.Params.Arguments = args
-	res, err := srv.handleReadFile(context.Background(), req)
-	require.NoError(t, err)
-	return res
-}
-
-func readText(t *testing.T, res *mcplib.CallToolResult) string {
-	t.Helper()
-	text, _ := singleTextContent(res)
-	return text
-}
 
 // TestSymlinkGuardRefusesEscape proves the path-traversal guard: read_file
 // refuses any path whose REAL location escapes the indexed repository root —
@@ -237,7 +209,18 @@ func TestGraphReadHandlersRefuseFileSwappedForOutsideSymlink(t *testing.T) {
 		}, check: sourceOmitted},
 		{name: "diff_context", run: func(t *testing.T, f swapFixture) *mcplib.CallToolResult {
 			return callHandler(t, f.srv.handleDiffContext, map[string]any{"scope": "unstaged", "format": "json"})
-		}, check: sourceOmitted},
+		}, check: func(t *testing.T, f swapFixture, res *mcplib.CallToolResult) {
+			require.False(t, res.IsError, toolText(res))
+			text := toolText(res)
+			require.NotContains(t, text, `"source"`, "its source is omitted")
+			require.NotContains(t, text, swapCanary, "no outside bytes leak")
+			require.Contains(t, text, `"complete":false`, "unverified diff is incomplete")
+			var payload struct {
+				UnverifiedFiles []string `json:"unverified_files"`
+			}
+			require.NoError(t, json.Unmarshal([]byte(text), &payload))
+			require.Contains(t, payload.UnverifiedFiles, f.rel, "symlinked file is withheld as unverified")
+		}},
 		{name: "search_ast", run: searchAST, check: astSkipped},
 		{name: "search_ast_dir_link", dirLink: true, run: searchAST, check: astSkipped},
 		{name: "get_symbol_source", run: func(t *testing.T, f swapFixture) *mcplib.CallToolResult {

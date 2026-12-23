@@ -122,6 +122,11 @@ type Env struct {
 	// adapter currently honours it; other adapters ignore the field.
 	HookMode string
 
+	// TeamPlugin is true for `gortex init --team`: the Claude Code adapter
+	// enables its plugin for everyone in the repository, through the
+	// project's shared settings. Other adapters ignore the field.
+	TeamPlugin bool
+
 	// InstallGlobalInstructions toggles whether `gortex install`
 	// merges the rule block into each agent's user-level instructions
 	// file (~/.claude/CLAUDE.md, ~/.codex/AGENTS.md). Only honoured

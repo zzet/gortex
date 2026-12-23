@@ -208,9 +208,9 @@ const walCopyMarkCheckPages = 256
 // walCopyPacingMark is the log size over which a pass is not paced by the
 // editing budget: the fold's mark, or the mark at which a pause ends (the
 // reclaim's pressure mark, or its hard cap if lower; hardCapBytes) when that
-// is lower. With the daemon's defaults both are 1 GiB. Below it the budget
-// applies, so a writer faster than the budget grows the log up to this mark,
-// where the copy runs at full speed.
+// is lower (512 MiB with the daemon's defaults). Below it the budget applies,
+// so a writer faster than the budget grows the log up to this mark, where the
+// copy runs at full speed.
 func walCopyPacingMark(hardCapBytes int64) int64 {
 	if hardCapBytes > 0 && hardCapBytes < chainFoldWALMark {
 		return hardCapBytes
@@ -321,12 +321,12 @@ func (p *walCopyPacer) beforeWrite(n int64) {
 	// A blocked warm producer is not an edit burst: its own lane must not
 	// consume the background editing allowance before it can make progress.
 	// Recheck actual writer demand for every page and inside an existing wait.
-	warmupWaiting := st.warmupWALWaiters.Load() > 0 && !st.writeWanted()
+	warmupWaiting := st.warmupWALWaiters.Load() > 0 && st.writeDemandCause() == nil
 	if p.rate > 0 && !p.overPacingMark && !warmupWaiting && !p.durabilityWaiting() && st.walCopy.editing(now) && !p.stopped() {
 		if wait := st.walCopy.take(now, n, p.rate); wait > 0 {
 			deadline := now.Add(wait)
 			for time.Now().Before(deadline) && !p.stopped() && !p.durabilityWaiting() {
-				if st.warmupWALWaiters.Load() > 0 && !st.writeWanted() {
+				if st.warmupWALWaiters.Load() > 0 && st.writeDemandCause() == nil {
 					break
 				}
 				// Writers can cross the pressure mark while this page waits

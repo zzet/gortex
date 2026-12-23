@@ -33,10 +33,33 @@ func (s *Store) writeDemandCause() error {
 	if s.writeMu.waiting() > 0 {
 		return walParkedDemand
 	}
-	if s.writeIntents.Load() > 0 {
+	intents := &s.writeIntents
+	if s.warmupWALWaiters.Load() > 0 {
+		// A queued checkout ticket may need this producer to finish before it
+		// can write. Keep priority for ordinary mutations and parked writers.
+		intents = &s.foldWriteIntents
+	}
+	if intents.Load() > 0 {
 		return walIntentDemand
 	}
 	return nil
+}
+
+// reclaimDemandCause is writeDemandCause for one reclaim step. The short
+// open-gate hold of a pressure attempt yields only to a writer parked on the
+// gate: an announcement lasts an edit's whole build, so with several editors
+// one is always held, and yielding to it left the log without any reset.
+func (s *Store) reclaimDemandCause(r *walReclaimResult) error {
+	if r != nil && r.writerTurn {
+		return nil
+	}
+	if r != nil && r.pressureShortHold {
+		if s.writeMu.waiting() > 0 {
+			return walParkedDemand
+		}
+		return nil
+	}
+	return s.writeDemandCause()
 }
 
 func noteWALReclaimDemand(ctx context.Context, cause error) {

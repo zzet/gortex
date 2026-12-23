@@ -25,22 +25,17 @@ import (
 // minTierParamDescription is the `min_tier` parameter description shared by
 // every edge-returning tool. Mentioning the tier vocabulary inline lets agents
 // pick an appropriate filter without consulting external docs.
-const minTierParamDescription = "Filter edges by minimum confidence tier. " +
-	"Values (highest to lowest): lsp_resolved (compiler-verified), " +
-	"lsp_dispatch (interface→impl via semantic provider), " +
-	"ast_resolved (tree-sitter direct match), " +
-	"ast_inferred (type heuristic), " +
-	"text_matched (name-only). When omitted, text_matched edges are " +
-	"auto-suppressed whenever resolver-verified evidence exists — the " +
-	"response then carries text_matched_suppressed with the hidden count; " +
-	"pass min_tier:\"text_matched\" to include them. If the target's file was " +
-	"re-parsed after the last enrichment pass, the response also carries " +
-	"suppression_caveat warning the hidden rows may be real. " +
-	"find_usages / get_callers additionally report name_only_candidates: call " +
-	"sites that name the symbol but bound to nothing, so a thin edge list is " +
-	"legible as \"N verified, M unverified\" — min_tier:\"text_matched\" returns " +
-	"those rows too. " +
-	"Use lsp_resolved for high-stakes refactors where false positives are expensive."
+const minTierParamDescription = "Filter edges by minimum confidence tier: " +
+	"lsp_resolved (compiler-verified), lsp_dispatch (interface→impl via semantic " +
+	"provider), ast_resolved (tree-sitter direct match), ast_inferred (type " +
+	"heuristic), text_matched (name-only). For find_usages / get_callers, omitting " +
+	"min_tier applies adaptive selection: resolved and inferred rows are kept " +
+	"strongest first; known text_matched rows are hidden when inferred or stronger " +
+	"evidence exists and counted in heuristic_suppressed (text_matched_suppressed " +
+	"is its known-name-match subset); unstamped legacy rows stay last with " +
+	"origin_unstamped:true. Use ast_resolved for confirmed-only results, or " +
+	"min_tier:\"text_matched\" to expand known matches and up to 200 projected " +
+	"name_only rows; an explicit floor bypasses adaptive selection."
 
 const includeSpeculativeParamDescription = "Include best-guess speculative " +
 	"dynamic-dispatch edges (computed-member calls like obj[name](), getattr, " +
@@ -94,13 +89,15 @@ type toonNodeRow struct {
 
 // toonEdgeRow is a TOON-optimized flat representation of a graph edge.
 type toonEdgeRow struct {
-	From       string  `toon:"from"`
-	To         string  `toon:"to"`
-	Kind       string  `toon:"kind"`
-	Origin     string  `toon:"origin,omitempty"`
-	Tier       string  `toon:"tier,omitempty"`
-	Confidence float64 `toon:"confidence"`
-	Label      string  `toon:"label"`
+	From            string  `toon:"from"`
+	To              string  `toon:"to"`
+	Kind            string  `toon:"kind"`
+	Origin          string  `toon:"origin,omitempty"`
+	OriginUnstamped bool    `toon:"origin_unstamped,omitempty"`
+	Tier            string  `toon:"tier,omitempty"`
+	Confidence      float64 `toon:"confidence"`
+	Label           string  `toon:"label"`
+	NameOnly        bool    `toon:"name_only,omitempty"`
 }
 
 // toonCallerNoteRow is a TOON-optimized flat representation of one
@@ -138,13 +135,17 @@ type toonSubGraphResult struct {
 	// TotalEdges carries the full row count when a row cap cut the edge
 	// list; zero (and omitted) otherwise, so untrimmed responses and
 	// node-truncated BFS results keep their wire shape.
-	TotalEdges            int                 `toon:"total_edges,omitempty"`
-	Caveat                *toonZeroEdgeCaveat `toon:"caveat,omitempty"`
-	TextMatchedSuppressed int                 `toon:"text_matched_suppressed,omitempty"`
-	SuppressionCaveat     string              `toon:"suppression_caveat,omitempty"`
-	RelatedTools          string              `toon:"related_tools,omitempty"`
-	CallerNotes           []toonCallerNoteRow `toon:"caller_notes,omitempty"`
-	UsageSummary          *query.UsageSummary `toon:"usage_summary,omitempty"`
+	TotalEdges            int                       `toon:"total_edges,omitempty"`
+	Caveat                *toonZeroEdgeCaveat       `toon:"caveat,omitempty"`
+	TierFiltered          *graph.TierFilteredCaveat `toon:"tier_filtered,omitempty"`
+	HeuristicSuppressed   int                       `toon:"heuristic_suppressed,omitempty"`
+	TextMatchedSuppressed int                       `toon:"text_matched_suppressed,omitempty"`
+	NameOnlyCandidates    int                       `toon:"name_only_candidates,omitempty"`
+	CountsLowerBound      bool                      `toon:"counts_lower_bound,omitempty"`
+	SuppressionCaveat     string                    `toon:"suppression_caveat,omitempty"`
+	RelatedTools          string                    `toon:"related_tools,omitempty"`
+	CallerNotes           []toonCallerNoteRow       `toon:"caller_notes,omitempty"`
+	UsageSummary          *query.UsageSummary       `toon:"usage_summary,omitempty"`
 }
 
 // toonSearchResult wraps search results for TOON tabular output.
@@ -515,24 +516,48 @@ func returnTOON(payload any) (*mcp.CallToolResult, error) {
 // the full result in one shot (transport spill if oversized).
 func (s *Server) respondJSONOrTOON(ctx context.Context, req mcp.CallToolRequest, payload any) (*mcp.CallToolResult, error) {
 	payload = applyFieldsFilter(payload, parseFields(req.GetString("fields", "")))
-	if budget := effectiveBudget(req); budget > 0 {
+	asTOON := s.isTOON(ctx, req) || s.isGCX(ctx, req)
+	fullBudget := effectiveBudget(req)
+	fitCap := fullBudget
+	if fitCap > 0 && isRoutedPaginatedTool(req.Params.Name) {
+		if viewReserve := routedViewJSONReserve(ctx, asTOON); viewReserve > 0 {
+			fitCap = max(1, fitCap-viewReserve)
+		}
+	}
+	if fitCap > 0 {
 		// The token-budget decoration lands after the fit; reserve its
 		// bytes so the decorated payload stays in cap. A budget the
 		// reserve itself cannot fit inside drops the decoration instead
 		// of letting it become the bytes that break the contract.
 		reserve := tokenBudgetDecorationReserve(req)
-		decorate := reserve == 0 || reserve < budget
-		if reserve > 0 && decorate {
-			budget -= reserve
-		}
-		var trimmed bool
-		if shape, ok := degradeShapes[req.Params.Name]; ok {
-			payload, trimmed = applyDegradationObserved(payload, shape, budget, symbolBudgetRetainer(ctx, req))
+		decorate := reserve == 0 || reserve < fitCap
+		if listKey := offsetCursorListKey(ctx, req); listKey != "" {
+			payload = shedTopLevelPendingFiles(payload, fitCap, asTOON)
+			payload, _ = fitOffsetPaginatedPayload(ctx, payload, req, listKey, decodeCursor(req.GetString("cursor", "")), fitCap, degradeShapes[req.Params.Name].MetaStrip, decorate, asTOON)
 		} else {
-			payload, trimmed = applySymbolObservedBudget(payload, budget, symbolBudgetRetainer(ctx, req))
-		}
-		if trimmed && decorate {
-			payload = decorateTokenBudgetJSON(payload, req)
+			innerBudget := fitCap
+			if reserve > 0 && decorate {
+				innerBudget -= reserve
+			}
+			if innerBudget > 0 {
+				payload = shedTopLevelPendingFiles(payload, innerBudget, asTOON)
+			}
+			var trimmed bool
+			if shape, ok := degradeShapes[req.Params.Name]; ok {
+				payload, trimmed = applyDegradationObserved(payload, shape, innerBudget, symbolBudgetRetainer(ctx, req))
+			} else {
+				payload, trimmed = applySymbolObservedBudget(payload, innerBudget, symbolBudgetRetainer(ctx, req))
+			}
+			if trimmed && symbolBudgetRetainer(ctx, req) != nil {
+				if m, ok := payload.(map[string]any); ok {
+					if _, capped := m["_max_returned_results"]; capped {
+						m["truncated"] = true
+					}
+				}
+			}
+			if decorate {
+				payload = decorateTokenBudgetJSONWithContext(ctx, payload, req)
+			}
 		}
 	}
 	// TOON is the right fallback whenever the caller (or the
@@ -549,7 +574,7 @@ func (s *Server) respondJSONOrTOON(ctx context.Context, req mcp.CallToolRequest,
 	//
 	// Plain JSON is still the answer when neither toon nor gcx was
 	// requested (unknown clients, explicit `format=json`).
-	if s.isTOON(ctx, req) || s.isGCX(ctx, req) {
+	if asTOON {
 		return returnTOON(payload)
 	}
 	return mcp.NewToolResultJSON(payload)
@@ -570,13 +595,15 @@ func subGraphToTOON(sg *query.SubGraph, g graph.NodeGetter) string {
 			tier = graph.ResolvedBy(e.Origin)
 		}
 		edgeRows = append(edgeRows, toonEdgeRow{
-			From:       e.From,
-			To:         e.To,
-			Kind:       string(e.Kind),
-			Origin:     e.Origin,
-			Tier:       tier,
-			Confidence: e.Confidence,
-			Label:      label,
+			From:            e.From,
+			To:              e.To,
+			Kind:            string(e.Kind),
+			Origin:          e.Origin,
+			OriginUnstamped: e.OriginUnstamped,
+			Tier:            tier,
+			Confidence:      e.Confidence,
+			Label:           label,
+			NameOnly:        e.NameOnly,
 		})
 	}
 	nodeRows := nodesToTOONRows(sg.Nodes)
@@ -597,7 +624,11 @@ func subGraphToTOON(sg *query.SubGraph, g graph.NodeGetter) string {
 		Total:                 sg.TotalNodes,
 		Truncated:             sg.Truncated,
 		Caveat:                toonCaveat(sg.Caveat),
+		TierFiltered:          sg.TierFiltered,
+		HeuristicSuppressed:   sg.HeuristicSuppressed,
 		TextMatchedSuppressed: sg.TextMatchedSuppressed,
+		NameOnlyCandidates:    sg.NameOnlyCandidates,
+		CountsLowerBound:      sg.CountsLowerBound,
 		SuppressionCaveat:     sg.SuppressionCaveat,
 		RelatedTools:          sg.RelatedTools,
 		CallerNotes:           callerNotesToTOONRows(sg.CallerNotes),
@@ -636,10 +667,10 @@ var gitDiffScopes = map[string]bool{"unstaged": true, "staged": true, "all": tru
 // --workspace` / legacy) it falls back to resolveRepoFilterArgs with
 // the active-project default applied. A nil result there still means
 // "no filter — all repos".
-func (s *Server) resolveRepoFilter(ctx context.Context, req mcp.CallToolRequest) (map[string]bool, error) {
+func (s *Server) resolveRepoFilter(ctx context.Context, req mcp.CallToolRequest) (map[string]bool, bool, error) {
 	repo := strings.TrimSpace(req.GetString("repo", ""))
 	if repo != "*" {
-		if p := s.resolveRepoPrefix(repo); p != "" {
+		if p := s.resolveRepoPrefixForRequest(ctx, repo); p != "" {
 			repo = p
 		}
 	}
@@ -651,66 +682,70 @@ func (s *Server) resolveRepoFilter(ctx context.Context, req mcp.CallToolRequest)
 	if gitDiffScopes[scopeArg] {
 		scopeArg = ""
 	}
+	explicit := repo != "" || project != "" || ref != "" || scopeArg != ""
 	var scopeRepos map[string]bool
 	if scopeArg != "" && repo == "" && project == "" && ref == "" {
 		sc, ok := s.lookupScope(scopeArg)
 		if !ok {
-			return nil, fmt.Errorf("unknown scope %q — run list_scopes to see saved scopes, or create one with save_scope", scopeArg)
+			return nil, explicit, fmt.Errorf("unknown scope %q — run list_scopes to see saved scopes, or create one with save_scope", scopeArg)
 		}
 		scopeRepos = s.scopeRepoSet(sc)
 		if len(scopeRepos) == 0 {
-			return nil, fmt.Errorf("saved scope %q names no repositories", scopeArg)
+			return nil, explicit, fmt.Errorf("saved scope %q names no repositories", scopeArg)
 		}
 	}
 
 	if sessWS, _, bound := s.sessionScope(ctx); bound {
 		if workspaceArg != "" && workspaceArg != sessWS {
-			return nil, fmt.Errorf(
+			return nil, explicit, fmt.Errorf(
 				"workspace %q is outside the active workspace %q; cross-workspace queries are not permitted",
 				workspaceArg, sessWS)
 		}
-		wsRepos := map[string]bool{}
-		if s.multiIndexer != nil {
+		// A parent spanning workspaces has no single slug. Its contained
+		// repos are the ceiling; a regular workspace binding keeps its peers.
+		wsRepos := s.sessionRepoCeiling(ctx)
+		if wsRepos == nil && s.multiIndexer != nil {
 			wsRepos = s.multiIndexer.ReposInWorkspace(sessWS)
 		}
 		if scopeRepos != nil {
 			intersected := intersectRepoSets(scopeRepos, wsRepos)
 			if len(intersected) == 0 {
-				return nil, fmt.Errorf(
+				return nil, explicit, fmt.Errorf(
 					"saved scope %q resolves to nothing inside the active workspace %q",
 					scopeArg, sessWS)
 			}
-			return intersected, nil
+			return intersected, explicit, nil
 		}
 		if repo == "*" {
 			repo = ""
 		}
 		if repo == "" && project == "" && ref == "" {
-			return wsRepos, nil
+			return wsRepos, explicit, nil
 		}
 		narrowed, err := s.resolveRepoFilterArgs(repo, project, ref, false)
 		if err != nil {
-			return nil, err
+			return nil, explicit, err
 		}
 		if narrowed == nil {
-			return wsRepos, nil
+			return wsRepos, explicit, nil
 		}
 		intersected := intersectRepoSets(narrowed, wsRepos)
 		if len(intersected) == 0 {
-			return nil, fmt.Errorf(
+			return nil, explicit, fmt.Errorf(
 				"repo/project/ref filter resolves to nothing inside the active workspace %q; cross-workspace queries are not permitted",
 				sessWS)
 		}
-		return intersected, nil
+		return intersected, explicit, nil
 	}
 
 	if scopeRepos != nil {
-		return scopeRepos, nil
+		return scopeRepos, explicit, nil
 	}
 	if repo == "*" {
 		repo = ""
 	}
-	return s.resolveRepoFilterArgs(repo, project, ref, true)
+	allowed, err := s.resolveRepoFilterArgs(repo, project, ref, true)
+	return allowed, explicit, err
 }
 
 // resolveRepoFilterArgs folds explicit repo/project/ref args into a
@@ -1017,14 +1052,49 @@ func qualifiedName(n *graph.Node) string {
 // heuristic) provenance label derived from Origin so clients can filter
 // or group without recomputing the mapping.
 func enrichSubGraphEdges(sg *query.SubGraph) {
-	for _, e := range sg.Edges {
-		e.ConfidenceLabel = graph.ConfidenceLabelFor(e.Kind, e.Confidence)
-		e.Origin = e.EffectiveOrigin()
-		e.Tier = graph.ResolvedBy(e.Origin)
-		if e.Meta != nil {
-			if v, _ := e.Meta["via"].(string); v != "" {
-				e.Via = graph.ViaLabelFor(v)
-			}
+	if sg == nil {
+		return
+	}
+	for i, e := range sg.Edges {
+		if e == nil {
+			continue
+		}
+		sg.Edges[i] = decorateEdgeCopy(e)
+	}
+}
+
+// decorateEdgeCopy returns a response-owned shallow copy of e carrying the
+// display-only provenance fields. Meta is shared read-only; no stored edge
+// is mutated.
+func decorateEdgeCopy(e *graph.Edge) *graph.Edge {
+	if e == nil {
+		return nil
+	}
+	cp := *e
+	applyEdgeDisplay(&cp)
+	return &cp
+}
+
+// applyEdgeDisplay writes display-only provenance fields onto an edge the
+// response already owns (or a freshly made shallow copy).
+func applyEdgeDisplay(e *graph.Edge) {
+	if e == nil {
+		return
+	}
+	if e.IsIndeterminateUsageEvidence() {
+		e.OriginUnstamped = true
+	}
+	origin := e.EffectiveOrigin()
+	if query.IsSpeculativeUsageEdge(e) {
+		origin = graph.OriginSpeculative
+	}
+	e.ConfidenceLabel = graph.ConfidenceLabelFor(e.Kind, e.Confidence)
+	e.Origin = origin
+	e.Tier = graph.ResolvedBy(origin)
+	e.Via = ""
+	if e.Meta != nil {
+		if v, _ := e.Meta["via"].(string); v != "" {
+			e.Via = graph.ViaLabelFor(v)
 		}
 	}
 }
@@ -1103,6 +1173,33 @@ func compactSubGraph(sg *query.SubGraph) string {
 	}
 	if sg.Truncated {
 		fmt.Fprintf(&b, "... truncated (%d total)\n", sg.TotalNodes)
+	}
+	if sg.HeuristicSuppressed > 0 || sg.NameOnlyCandidates > 0 {
+		if sg.HeuristicSuppressed > 0 {
+			fmt.Fprintf(&b, "hidden: %d omitted by adaptive selection", sg.HeuristicSuppressed)
+			if sg.TextMatchedSuppressed > 0 {
+				fmt.Fprintf(&b, " (%d known text_matched)", sg.TextMatchedSuppressed)
+			}
+			fmt.Fprintf(&b, "; pass min_tier:\"text_matched\" to expand")
+		} else {
+			fmt.Fprintf(&b, "name_only_candidates: %d; pass min_tier:\"text_matched\" to include", sg.NameOnlyCandidates)
+		}
+		if sg.HeuristicSuppressed > 0 && sg.NameOnlyCandidates > 0 {
+			fmt.Fprintf(&b, "; %d unbound name-only candidates", sg.NameOnlyCandidates)
+		}
+		b.WriteByte('\n')
+	}
+	unstamped := 0
+	for _, e := range sg.Edges {
+		if e != nil && e.OriginUnstamped {
+			unstamped++
+		}
+	}
+	if unstamped > 0 {
+		fmt.Fprintf(&b, "unverified: %d unstamped legacy binding(s) (origin_unstamped)\n", unstamped)
+	}
+	if sg.CountsLowerBound {
+		b.WriteString("counts_lower_bound: true\n")
 	}
 	// Append edge confidence distribution.
 	if len(sg.Edges) > 0 {
@@ -1196,6 +1293,7 @@ func (s *Server) registerCoreTools() {
 			mcp.WithString("cursor", mcp.Description("Opaque pagination cursor returned in `next_cursor` from a previous call. Pass it back to fetch the next page. Omit for the first page.")),
 			mcp.WithBoolean("paginate", mcp.Description("When true, the server caps each page at the project default budget and returns `next_cursor` for any tail. Implies the caller will follow `next_cursor` to walk the rest. Default false (full result inline; transport spills to disk if oversized).")),
 			mcp.WithNumber("max_bytes", mcp.Description("Cap the marshaled response at this many bytes. The longest list is trimmed and `_truncated_by_budget` plus `_max_returned_<key>` / `_original_count_<key>` flags ride on the response. Omit for no cap.")),
+			mcp.WithNumber("max_tokens", mcp.Description(tokenBudgetParamDescription)),
 			mcp.WithString("fields", mcp.Description("Comma-separated list of fields to keep on each result (e.g. \"id,name,line\"). Drops the rest to save tokens.")),
 			mcp.WithBoolean("compact", mcp.Description("Return one-line-per-result text instead of JSON objects (saves 50-70% tokens)")),
 			mcp.WithString("format", mcp.Description("Output format: json (default), gcx (GCX1 compact wire format — round-trippable, ~40% fewer tokens), or toon")),
@@ -1299,7 +1397,7 @@ func (s *Server) registerCoreTools() {
 
 	s.addTool(
 		mcp.NewTool("get_callers",
-			mcp.WithDescription("Returns all callers of a function without reading source. Use instead of Grep when you need to know who calls a function. For every reference — not just call sites, but type uses, field access, and imports — use find_usages."),
+			mcp.WithDescription("Returns all callers of a function without reading source. Use instead of Grep when you need to know who calls a function. Uses adaptive evidence selection. For every reference — not just call sites, but type uses, field access, and imports — use find_usages."),
 			mcp.WithString("id", mcp.Required(), mcp.Description("Function node ID")),
 			mcp.WithNumber("depth", mcp.Description("Traversal depth (default: 2)")),
 			mcp.WithNumber("limit", mcp.Description("Max nodes (default: 50)")),
@@ -1331,6 +1429,7 @@ func (s *Server) registerCoreTools() {
 			mcp.WithString("scope", mcp.Description("Name of a saved scope (see save_scope) — restricts results to that scope's repositories. Ignored when an explicit repo / project / ref is also given.")),
 			mcp.WithString("min_tier", mcp.Description(minTierParamDescription)),
 			mcp.WithBoolean("include_speculative", mcp.Description(includeSpeculativeParamDescription)),
+			withCompactParam(),
 		),
 		s.handleFindImplementations,
 	)
@@ -1349,6 +1448,7 @@ func (s *Server) registerCoreTools() {
 			mcp.WithString("scope", mcp.Description("Name of a saved scope (see save_scope) — restricts results to that scope's repositories. Ignored when an explicit repo / project / ref is also given.")),
 			mcp.WithString("min_tier", mcp.Description(minTierParamDescription)),
 			mcp.WithBoolean("include_speculative", mcp.Description(includeSpeculativeParamDescription)),
+			withCompactParam(),
 		),
 		s.handleFindOverrides,
 	)
@@ -1369,13 +1469,14 @@ func (s *Server) registerCoreTools() {
 			mcp.WithString("scope", mcp.Description("Name of a saved scope (see save_scope) — restricts results to that scope's repositories. Ignored when an explicit repo / project / ref is also given.")),
 			mcp.WithString("min_tier", mcp.Description(minTierParamDescription)),
 			mcp.WithBoolean("include_speculative", mcp.Description(includeSpeculativeParamDescription)),
+			withCompactParam(),
 		),
 		s.handleGetClassHierarchy,
 	)
 
 	s.addTool(
 		mcp.NewTool("find_usages",
-			mcp.WithDescription("Use instead of Grep to find every reference to a symbol across the codebase. Returns precise locations with zero false positives. For just the call sites of a function use get_callers; for the concrete types that implement an interface use find_implementations."),
+			mcp.WithDescription("Use instead of Grep to find references to a symbol across the codebase. Uses adaptive evidence selection; pass min_tier:\"text_matched\" to expand. For just the call sites of a function use get_callers; for the concrete types that implement an interface use find_implementations."),
 			mcp.WithString("id", mcp.Required(), mcp.Description("Node ID")),
 			mcp.WithNumber("limit", mcp.Description("Max usage rows returned (default: 50; 0 = no cap). A capped response is marked truncated and total_edges keeps the full count.")),
 			mcp.WithBoolean("compact", mcp.Description("One-line-per-symbol text output (saves 50-70% tokens)")),
@@ -1530,7 +1631,9 @@ func (s *Server) handleReindexRepository(ctx context.Context, req mcp.CallToolRe
 
 	pathArg := req.GetString("path", "")
 	if control := checkoutControlFromContext(ctx); control != nil {
-		if err := control.validateReindexPaths(pathArg, paths); err != nil {
+		var err error
+		paths, err = s.normalizeAndValidateReindexPaths(ctx, control, pathArg, paths)
+		if err != nil {
 			return mcp.NewToolResultError(err.Error()), nil
 		}
 		if control.CheckoutScoped {
@@ -1719,13 +1822,13 @@ func reindexedReceiptPath(paths []string, root string, result *indexer.IndexResu
 }
 
 func (s *Server) handleGetSymbol(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-	id, err := s.symbolIDArg(ctx, req)
+	rawID, err := req.RequireString("id")
 	if err != nil {
 		return mcp.NewToolResultError("id is required"), nil
 	}
-
-	if parts := strings.SplitN(id, "::", 2); len(parts) == 2 {
-		ctx, err = s.ensureProjected(ctx, []string{parts[0]})
+	id, diskFile := s.projectionTarget(ctx, rawID)
+	if diskFile != "" {
+		ctx, err = s.ensureProjected(ctx, []string{diskFile})
 		if err != nil {
 			if errors.Is(err, errProjectedSourceMoved) {
 				return nil, err
@@ -1733,6 +1836,7 @@ func (s *Server) handleGetSymbol(ctx context.Context, req mcp.CallToolRequest) (
 			return s.metadataReadError(ctx, req, err), nil
 		}
 	}
+	id = s.resolveSymbolID(ctx, id)
 
 	node := s.engineFor(ctx).GetSymbol(id)
 	if node == nil {
@@ -1741,9 +1845,9 @@ func (s *Server) handleGetSymbol(ctx context.Context, req mcp.CallToolRequest) (
 			return s.metadataReadError(ctx, req, err), nil
 		}
 		if removed {
-			return removedProjectedSymbolGuidance(id, false), nil
+			return removedProjectedSymbolGuidance(id), nil
 		}
-		return symbolNotFoundGuidance(id), nil
+		return symbolLookupMiss(rawID, id), nil
 	}
 
 	resolved, errResult := s.resolveScope(ctx, req, toolIntentForName(req.Params.Name))
@@ -1751,7 +1855,7 @@ func (s *Server) handleGetSymbol(ctx context.Context, req mcp.CallToolRequest) (
 		return errResult, nil
 	}
 	if !s.contractScopeAllowsNode(ctx, resolved, node) {
-		return symbolNotFoundGuidance(id), nil
+		return symbolLookupMiss(rawID, id), nil
 	}
 
 	sess := s.sessionFor(ctx)
@@ -1779,6 +1883,28 @@ func (s *Server) handleGetSymbol(ctx context.Context, req mcp.CallToolRequest) (
 	}, resolved)
 }
 
+func (s *Server) resolveSymbolSearchScope(ctx context.Context, req mcp.CallToolRequest, rawFQ fieldQuery) (ResolvedScope, pathFilterResult, *mcp.CallToolResult, error) {
+	pf := s.resolvePathFilter(ctx, req, rawFQ)
+	resolved, refusal := s.resolveScope(ctx, requestWithInlineScopeClauses(req, pf.fq), IntentLocate, pf.hasForeign)
+	if refusal != nil || !applyPinnedRepo(&resolved, pf.pinnedRepo) {
+		return resolved, pf, refusal, nil
+	}
+	if isCompact(req) {
+		return resolved, pf, decorateResultWithScope(mcp.NewToolResultText(""), resolved), nil
+	}
+	if s.isGCX(ctx, req) {
+		res, err := s.gcxResponseWithBudget(req)(encodeSearchSymbols(nil, 0, 0))
+		res, err = withScopeResult(res, err, resolved)
+		return resolved, pf, res, err
+	}
+	resp := map[string]any{"results": []map[string]any{}, "total": 0, "truncated": false, "query_class": rerank.ClassifyQuery(pf.fq.Text).String()}
+	if len(resolved.RepoAllow) > 0 {
+		resp["scope_note"] = scopeZeroNote(resolved, -1)
+	}
+	res, err := s.respondScopedJSONOrTOON(ctx, req, resp, resolved)
+	return resolved, pf, res, err
+}
+
 func (s *Server) handleSearchSymbols(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 	if result, err, handled := s.continueSymbolPage(ctx, req); handled {
 		return result, err
@@ -1788,15 +1914,17 @@ func (s *Server) handleSearchSymbols(ctx context.Context, req mcp.CallToolReques
 		return mcp.NewToolResultError("query is required"), nil
 	}
 	if view := sourceRequestView(ctx); view != nil && view.sourceScope == "declarations" {
-		fq := parseFieldQuery(q)
-		resolved, refusal := s.resolveScope(ctx, requestWithInlineScopeClauses(req, fq), IntentLocate)
-		if refusal != nil {
-			return refusal, nil
+		resolved, pf, short, serr := s.resolveSymbolSearchScope(ctx, req, parseFieldQuery(q))
+		if short != nil || serr != nil {
+			return short, serr
 		}
-		return s.handleSourceSearchSymbols(ctx, req, view, fq.Text, fq, resolved)
+		return s.handleSourceSearchSymbols(ctx, req, view, pf.fq.Text, pf, resolved)
 	}
 	limit := req.GetInt("limit", 20)
-	offset := decodeCursor(req.GetString("cursor", ""))
+	offset, cursorTag := decodeTaggedCursor(req.GetString("cursor", ""))
+	if cursorTag == "source" {
+		return mcp.NewToolResultError("search_symbols cursor invalidated: index publication completed and ranking switched from lexical source search to graph ranking; restart without cursor"), nil
+	}
 
 	sess, _ := ctx.Value(symbolPageOwnerKey{}).(*sessionState)
 	if sess == nil {
@@ -1825,7 +1953,11 @@ func (s *Server) handleSearchSymbols(ctx context.Context, req mcp.CallToolReques
 	// residual free text drives search, rerank, and classification;
 	// the clauses become post-filters and scope, merged with the
 	// explicit kind / repo / project arguments.
-	fq := parseFieldQuery(q)
+	resolved, pf, short, serr := s.resolveSymbolSearchScope(ctx, req, parseFieldQuery(q))
+	if short != nil || serr != nil {
+		return short, serr
+	}
+	fq := pf.fq
 	q = fq.Text
 	// A field-only name query still needs a retrieval needle on native
 	// backends, which reject empty text. Keep the residual query unchanged
@@ -1834,18 +1966,7 @@ func (s *Server) handleSearchSymbols(ctx context.Context, req mcp.CallToolReques
 	if candidateQuery == "" && fq.Name != "" {
 		candidateQuery = fq.Name
 	}
-	scopeReq := requestWithInlineScopeClauses(req, fq)
-
-	// Apply server-default scope merged with caller args. `workspace`
-	// / `project` args win per-field; empty falls through to the
-	// server's --workspace flag. SearchSymbolsScoped over-fetches and
-	// post-filters, so ranking is preserved while results stay inside
-	// the boundary. With pagination we over-fetch to (offset + limit
-	// + 10) so the post-filter slack still leaves a full page.
-	resolved, errResult := s.resolveScope(ctx, scopeReq, IntentLocate)
-	if errResult != nil {
-		return errResult, nil
-	}
+	pathFilter := pf.paths
 	ctx, err = s.bindPendingSearch(ctx)
 	if err != nil {
 		if errors.Is(err, projectionSuperseded) {
@@ -1876,13 +1997,10 @@ func (s *Server) handleSearchSymbols(ctx context.Context, req mcp.CallToolReques
 	if offset == 0 && !isCompact(req) && !s.isGCX(ctx, req) && !s.isTOON(ctx, req) {
 		scope.SymbolSearchStats = &query.SymbolSearchStats{}
 	}
-	pathFilter := s.resolvePathFilter(req, fq)
+	activeRepos := scopedRepoPrefixes(pf.tracked, resolved.RepoAllow)
 	if prefixes := normalizePathPrefixes(pathFilter); len(prefixes) > 0 {
-		scope.SearchPathPrefixes = prefixes
 		scope.SymbolSearchStats = &query.SymbolSearchStats{}
-		scope.SearchNodeFilter = func(n *graph.Node) bool {
-			return pathMatchesAnyPrefix(repoRelativePath(n), prefixes)
-		}
+		applySearchPathFilter(&scope, prefixes, activeRepos)
 	}
 	var coreContractFilter func(*graph.Node) bool
 	if status := contractConsumerStatusFromContext(ctx); status != nil && status.mode == contractConsumerOptional {
@@ -2221,7 +2339,7 @@ func (s *Server) handleSearchSymbols(ctx context.Context, req mcp.CallToolReques
 		// substring match in applyFieldFilters -- this is a
 		// directory-boundary anchored prefix test.
 		if len(pathFilter) > 0 {
-			cands = applyPathFilter(cands, pathFilter)
+			cands = applyPathFilter(cands, pathFilter, activeRepos...)
 		}
 		cands = filterNodesByCorpus(cands, corpus)
 		return cands
@@ -2857,6 +2975,14 @@ func (s *Server) handleGetFileSummary(ctx context.Context, req mcp.CallToolReque
 				sg = definitions
 			}
 		}
+		if len(sg.Nodes) == 0 && errors.Is(storeErr, context.DeadlineExceeded) {
+			// The projection of this file was deferred, so no rescue above
+			// could prove its bytes. Serve the last published definitions,
+			// as an unbusy read does, under the same pending label.
+			if published := s.deferredSummaryDefinitions(ctx, s.readerFor(ctx), fp); published != nil {
+				sg = published
+			}
+		}
 	} else if storeErr != nil {
 		if errors.Is(storeErr, graph.ErrContractProjectionStale) {
 			if s.metadataReadRetryScope(req) && retryAfterCheckedProjectionChange(ctx) {
@@ -2887,7 +3013,7 @@ func (s *Server) handleGetFileSummary(ctx context.Context, req mcp.CallToolReque
 	}
 
 	// Apply repo/project/ref filter.
-	allowed, filterErr := s.resolveRepoFilter(ctx, req)
+	allowed, _, filterErr := s.resolveRepoFilter(ctx, req)
 	if filterErr != nil {
 		return mcp.NewToolResultError(filterErr.Error()), nil
 	}
@@ -2974,9 +3100,13 @@ func (s *Server) handleGetFileSummary(ctx context.Context, req mcp.CallToolReque
 }
 
 func (s *Server) handleGetDependencies(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-	id, err := s.symbolIDArg(ctx, req)
+	target, err := req.RequireString("id")
 	if err != nil {
 		return mcp.NewToolResultError("id is required"), nil
+	}
+	id, candidates := s.resolveSymbolTarget(ctx, target)
+	if len(candidates) > 0 {
+		return s.symbolDisambiguationResult(ctx, req, "get_dependencies", target, candidates)
 	}
 	minTier := req.GetString("min_tier", "")
 	resolved, errResult := s.resolveScope(ctx, req, IntentReach)
@@ -2984,7 +3114,8 @@ func (s *Server) handleGetDependencies(ctx context.Context, req mcp.CallToolRequ
 		return errResult, nil
 	}
 	eng := s.engineFor(ctx)
-	if node := eng.GetSymbol(id); node != nil && !resolvedScopeAllowsNode(resolved, node) {
+	node := eng.GetSymbol(id)
+	if node != nil && !resolvedScopeAllowsNode(resolved, node) {
 		return symbolNotFoundGuidance(id), nil
 	}
 	opts := query.QueryOptions{
@@ -2997,6 +3128,11 @@ func (s *Server) handleGetDependencies(ctx context.Context, req mcp.CallToolRequ
 		RepoAllow:   resolved.RepoAllow,
 	}
 	sg := eng.GetDependencies(id, opts)
+	if node == nil && len(sg.Edges) == 0 {
+		// Nothing in the index answers to this id: an empty traversal would
+		// read as a real "none" rather than "unknown symbol".
+		return symbolNotFoundGuidance(id), nil
+	}
 	sg = filterSubGraphByResolvedScope(sg, resolved)
 	sg.FilterByMinTier(minTier)
 	sg.FilterSpeculative(req.GetBool("include_speculative", false))
@@ -3005,9 +3141,13 @@ func (s *Server) handleGetDependencies(ctx context.Context, req mcp.CallToolRequ
 }
 
 func (s *Server) handleGetDependents(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-	id, err := s.symbolIDArg(ctx, req)
+	target, err := req.RequireString("id")
 	if err != nil {
 		return mcp.NewToolResultError("id is required"), nil
+	}
+	id, candidates := s.resolveSymbolTarget(ctx, target)
+	if len(candidates) > 0 {
+		return s.symbolDisambiguationResult(ctx, req, "get_dependents", target, candidates)
 	}
 	minTier := req.GetString("min_tier", "")
 	resolved, errResult := s.resolveScope(ctx, req, IntentReach)
@@ -3015,7 +3155,8 @@ func (s *Server) handleGetDependents(ctx context.Context, req mcp.CallToolReques
 		return errResult, nil
 	}
 	eng := s.engineFor(ctx)
-	if node := eng.GetSymbol(id); node != nil && !resolvedScopeAllowsNode(resolved, node) {
+	node := eng.GetSymbol(id)
+	if node != nil && !resolvedScopeAllowsNode(resolved, node) {
 		return symbolNotFoundGuidance(id), nil
 	}
 	opts := query.QueryOptions{
@@ -3028,6 +3169,11 @@ func (s *Server) handleGetDependents(ctx context.Context, req mcp.CallToolReques
 		RepoAllow:   resolved.RepoAllow,
 	}
 	sg := eng.GetDependents(id, opts)
+	if node == nil && len(sg.Edges) == 0 {
+		// Nothing in the index answers to this id: an empty traversal would
+		// read as a real "none" rather than "unknown symbol".
+		return symbolNotFoundGuidance(id), nil
+	}
 	sg = filterSubGraphByResolvedScope(sg, resolved)
 	sg.FilterByMinTier(minTier)
 	sg.FilterSpeculative(req.GetBool("include_speculative", false))
@@ -3039,6 +3185,9 @@ func (s *Server) handleGetCallChain(ctx context.Context, req mcp.CallToolRequest
 	var bindErr error
 	ctx, bindErr = s.bindPendingRelationReads(ctx)
 	if bindErr != nil {
+		if errors.Is(bindErr, errProjectedSourceMoved) {
+			return nil, bindErr
+		}
 		return s.metadataReadError(ctx, req, bindErr), nil
 	}
 	id, err := s.symbolIDArg(ctx, req)
@@ -3114,21 +3263,60 @@ func (s *Server) handleGetCallers(ctx context.Context, req mcp.CallToolRequest) 
 	// Lazy enrichment: confirm this symbol's callers on demand before
 	// answering, so a graph indexed without the eager LSP sweep still returns
 	// compiler-grade callers. No-op when already confirmed or eager ran.
-	s.confirmSymbolRefsOnDemand(ctx, eng.GetSymbol(id))
+	node := eng.GetSymbol(id)
+	s.confirmSymbolRefsOnDemand(ctx, node)
 	s.hydrateProxyTargets(ctx, id)
 	sg := eng.GetCallers(id, opts)
-	sg = filterSubGraphByResolvedScope(sg, resolved)
-	sg.FilterByMinTier(minTier)
-	sg.FilterSpeculative(req.GetBool("include_speculative", false))
-	if minTier == "" {
-		// Same adaptive default as find_usages: hide the name-only
-		// fan-out once resolver-verified callers exist.
-		sg.SuppressRedundantTextMatches()
-		s.attachSuppressionCaveat(ctx, sg, id)
+	if node != nil {
+		sg.SeedID = id
 	}
-	s.attachNameOnlyCandidates(eng, sg, id, minTier, opts)
-	enrichSubGraphEdges(sg)
-	annotateCallerConcurrency(eng.Reader(), sg, id)
+	sg = filterSubGraphByResolvedScope(sg, resolved)
+
+	expandCandidates := minTier == graph.OriginTextMatched && node != nil
+	var cands query.NameOnlyCandidates
+	if node != nil {
+		cands = eng.FindNameOnlyCandidatesWithOptions(node, sg.Edges, opts, query.NameOnlyOptions{IncludeRows: expandCandidates})
+		if cands.Total > 0 {
+			sg.NameOnlyCandidates = cands.Total
+		}
+	}
+	if expandCandidates && len(cands.Edges) > 0 {
+		if cands.Truncated {
+			sg.Truncated = true
+		}
+		sg.AddNameOnlyCandidateRows(cands)
+	}
+	includeSpec := req.GetBool("include_speculative", false)
+	hidden, textHidden := query.SelectCallerGraph(sg, id, minTier, includeSpec)
+	if minTier == "" {
+		sg.HeuristicSuppressed = hidden
+		sg.TextMatchedSuppressed = textHidden
+		if hidden > 0 {
+			s.attachSuppressionCaveat(ctx, sg, id)
+		}
+	}
+	// Counts describe the admitted caller graph after provenance selection
+	// and reachability pruning; expanded candidates omitted by the 200-row
+	// projection cap still contribute to total_edges. A traversal limit's
+	// Truncated marker stays independent.
+	selectedCandidates := 0
+	for _, e := range sg.Edges {
+		if e != nil && e.NameOnly {
+			selectedCandidates++
+		}
+	}
+	totalEdges := len(sg.Edges)
+	if expandCandidates && cands.Matched > selectedCandidates {
+		totalEdges += cands.Matched - selectedCandidates
+	}
+	sg.TotalEdges = totalEdges
+	sg.TotalNodes = len(sg.Nodes)
+	direct := make([]*graph.Edge, 0, len(sg.Edges))
+	for _, e := range sg.Edges {
+		if e != nil && e.To == id {
+			direct = append(direct, e)
+		}
+	}
 	if len(sg.Edges) == 0 && sg.TierFiltered == nil {
 		// A tier_filtered emptiness is not "no callers" — FilterByMinTier
 		// already recorded why, and the caller's own min_tier is what
@@ -3139,19 +3327,20 @@ func (s *Server) handleGetCallers(ctx context.Context, req mcp.CallToolRequest) 
 		// Classification reads the same request-scoped view the query
 		// ran on: the base graph misreports overlay-only symbols and
 		// still counts callers an overlay tombstone removed.
-		if eng.GetSymbol(id) != nil {
+		if node != nil {
 			sg.Caveat = graph.CaveatForZeroEdgeResolved(s.readerFor(ctx), id)
 		} else {
 			sg.Caveat = graph.CaveatForZeroEdge(s.readerFor(ctx), id)
 		}
-	} else if len(sg.Edges) > 0 && graph.WeakUsageEvidenceOnly(sg.Edges) {
-		// Populated, but every caller is a bare-name match — the shape a
-		// common method name (`Get`, `Run`, `Close`) produces. Left
-		// uncaveated this reads as proof the symbol is live, which is
-		// exactly how genuine dead code hides. Judged from the edges
-		// already in hand, so no extra graph reads on the hot path.
+	} else if len(direct) > 0 && graph.WeakUsageEvidenceOnly(direct) {
+		// Populated, but every direct caller is a bare-name match — the
+		// shape a common method name (`Get`, `Run`, `Close`) produces.
+		// Judged on the seed's incoming edges, not on a strong edge two
+		// hops away that could mask a weak direct caller list.
 		sg.Caveat = graph.CaveatForWeakUsageEvidence()
 	}
+	enrichSubGraphEdges(sg)
+	annotateCallerConcurrency(eng.Reader(), sg, id)
 	// Epistemic lower bound: a caller walk over in-edges cannot see callers
 	// that reach this symbol through interface dispatch the resolver left
 	// unbound. Flag the floor + name the interface so the agent can widen it.
@@ -3355,9 +3544,24 @@ func (s *Server) handleGetClassHierarchy(ctx context.Context, req mcp.CallToolRe
 }
 
 func (s *Server) handleFindUsages(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-	id, err := s.symbolIDArg(ctx, req)
+	target, err := req.RequireString("id")
 	if err != nil {
 		return mcp.NewToolResultError("id is required"), nil
+	}
+	// A usage added or removed by an acknowledged edit lives in the edited
+	// file, not the target's. Bind every pending file of this checkout first,
+	// as get_callers does, so the target lookup, the query, the on-demand
+	// reference check and the caveat reader below all read the same overlay.
+	// No audited replay owns a moved projection here, so every bind failure is
+	// answered as a metadata read error, as get_call_chain answers it.
+	var bindErr error
+	ctx, bindErr = s.bindPendingRelationReads(ctx)
+	if bindErr != nil {
+		return s.metadataReadError(ctx, req, bindErr), nil
+	}
+	id, candidates := s.resolveSymbolTarget(ctx, target)
+	if len(candidates) > 0 {
+		return s.symbolDisambiguationResult(ctx, req, "find_usages", target, candidates)
 	}
 	minTier := req.GetString("min_tier", "")
 
@@ -3401,6 +3605,11 @@ func (s *Server) handleFindUsages(ctx context.Context, req mcp.CallToolRequest) 
 		ExcludeTests: req.GetBool("exclude_tests", false),
 	}
 	sg := eng.FindUsagesScoped(id, opts)
+	if node == nil && len(sg.Edges) == 0 {
+		// Nothing in the index answers to this id: an empty result would
+		// read as "unused" rather than "unknown symbol".
+		return symbolNotFoundGuidance(id), nil
+	}
 	// Barrel re-export binding: a query on the public façade node
 	// (`src/middleware.ts::persist`) returns its own direct refs — consumer
 	// imports that bind to it — plus the canonical declaration's usages,
@@ -3413,30 +3622,62 @@ func (s *Server) handleFindUsages(ctx context.Context, req mcp.CallToolRequest) 
 	}
 
 	sg = filterSubGraphByResolvedScope(sg, resolved)
-	sg.FilterByMinTier(minTier)
+	contextFilter := strings.ToLower(strings.TrimSpace(req.GetString("context", "")))
+	returnFilter := strings.ToLower(strings.TrimSpace(req.GetString("return_usage", "")))
+	flavorArg := strings.TrimSpace(req.GetString("flavor", ""))
+	rowFilter := makeUsageRowFilter(getter, contextFilter, returnFilter, flavorArg)
+
+	// The scoped candidate count is decided against ALL scoped bound sites
+	// before filtering/suppression, so hiding a bound call can never make the
+	// same site reappear as an unbound candidate. Count-only requests skip
+	// sorting, projection and node materialization.
+	expandCandidates := minTier == graph.OriginTextMatched && node != nil
+	var cands query.NameOnlyCandidates
+	if node != nil {
+		no := query.NameOnlyOptions{IncludeRows: expandCandidates}
+		if expandCandidates && rowFilter != nil {
+			no.Match = rowFilter
+		}
+		cands = eng.FindNameOnlyCandidatesWithOptions(node, sg.Edges, opts, no)
+		if cands.Total > 0 {
+			sg.NameOnlyCandidates = cands.Total
+		}
+	}
+
+	// Apply the request's row predicates and speculative exclusion before
+	// adaptive selection: a stronger row the caller filtered away must not
+	// hide the rows that survive the filter.
+	if rowFilter != nil {
+		filterUsageEdgesByRowFilter(getter, sg, rowFilter)
+	}
+	if expandCandidates && len(cands.Edges) > 0 {
+		if cands.Truncated {
+			sg.Truncated = true
+		}
+		sg.AddNameOnlyCandidateRows(cands)
+	}
 	sg.FilterSpeculative(req.GetBool("include_speculative", false))
-	if minTier == "" {
-		// Adaptive default: with resolver-verified usages present, the
-		// text_matched fan-out is noise — suppress it and report the count
-		// via text_matched_suppressed. min_tier:"text_matched" restores it.
-		sg.SuppressRedundantTextMatches()
+	sg.ApplyUsageSelection(minTier)
+	if minTier == "" && sg.HeuristicSuppressed > 0 {
 		s.attachSuppressionCaveat(ctx, sg, id)
 	}
-	s.attachNameOnlyCandidates(eng, sg, id, minTier, opts)
-	enrichSubGraphEdges(sg)
-	// Classify each usage's reference context (parameter_type / return_type
-	// / field / value / type / attribute / call) and optionally filter to
-	// one context — `find_usages context:"parameter_type"`.
-	annotateAndFilterUsageContext(sg, strings.ToLower(strings.TrimSpace(req.GetString("context", ""))))
-	// Surface the extractor-stamped return-usage classification on each
-	// call usage and optionally filter to one consumption shape —
-	// `find_usages return_usage:"discarded"`.
-	annotateAndFilterReturnUsage(sg, strings.ToLower(strings.TrimSpace(req.GetString("return_usage", ""))))
-	// flavor: keeps only usages whose FROM site resolves to a matching
-	// structural flavor (the enclosing owner type for a type flavor; the
-	// FROM node's own ui_component for `component`). Orphan nodes left
-	// with no incident edge are pruned.
-	filterUsagesByFlavor(getter, sg, id, strings.TrimSpace(req.GetString("flavor", "")))
+
+	pruneUsageNodes(sg, id)
+	// Refresh totals on the selected set before pagination, even uncapped.
+	// Explicit candidate expansion counts every eligible match before the
+	// 200-row projection cap, not just the rows that fit in Edges.
+	selectedCandidates := 0
+	for _, e := range sg.Edges {
+		if e != nil && e.NameOnly {
+			selectedCandidates++
+		}
+	}
+	totalEdges := len(sg.Edges)
+	if expandCandidates && cands.Matched > selectedCandidates {
+		totalEdges += cands.Matched - selectedCandidates
+	}
+	sg.TotalEdges = totalEdges
+	sg.TotalNodes = len(sg.Nodes)
 	if len(sg.Edges) == 0 && sg.TierFiltered == nil {
 		// A tier_filtered emptiness is not "no usages" — FilterByMinTier
 		// already recorded why. Only reach for the extraction-gap / unused
@@ -3450,25 +3691,35 @@ func (s *Server) handleFindUsages(ctx context.Context, req mcp.CallToolRequest) 
 			sg.Caveat = graph.CaveatForZeroEdge(s.readerFor(ctx), id)
 		}
 	} else if len(sg.Edges) > 0 && graph.WeakUsageEvidenceOnly(sg.Edges) {
-		// Populated, but every usage is a bare-name match — the shape a
+		// Populated, but every usage is a name-only match — the shape a
 		// common symbol name produces. Left uncaveated this reads as proof
 		// the symbol is live, which is exactly how genuine dead code hides.
 		// Judged from the edges already in hand, so no extra graph reads.
 		sg.Caveat = graph.CaveatForWeakUsageEvidence()
 	}
-	// Completeness rollup (n_refs / n_files / n_test_refs) so an agent can
-	// tell at a glance whether the usage list already covers tests instead
-	// of re-grepping *_test.go files. Rides every wire format below; nil
-	// for an empty result (the Caveat above covers that case).
-	sg.UsageSummary = query.UsageSummaryOf(sg, getter)
+	// Completeness rollup (n_refs / n_files / n_test_refs) over the selected
+	// set, computed before the page cut so the summary describes the whole
+	// selected answer. Expanded candidate summaries include matches omitted
+	// by the 200-row projection cap.
+	if expandCandidates {
+		sg.UsageSummary = query.UsageSummaryWithNameOnlyCandidates(sg, getter, cands)
+	} else {
+		sg.UsageSummary = query.UsageSummaryOf(sg, getter)
+	}
 	// Proactive discovery cue: when the target is dispatch-heavy, point at
 	// find_implementations (once per session). Additive — the only response
 	// content the diet adds.
 	s.attachRelatedToolsCue(ctx, sg, id)
-	// Row cap last, after every filter and after the completeness rollup —
-	// the summary stays a statement about the whole usage set while the
-	// page below it is bounded. limit:0 opts out, mirroring max_bytes.
+	// One stable global order before the page cut, for every nontrivial
+	// selected list — uncapped results need the same deterministic order too.
+	if len(sg.Edges) > 1 {
+		query.SortEdgesForPage(sg.Edges)
+	}
+	// Row cap last, after every filter and after the completeness rollup.
+	// limit:0 opts out of the usage page cap, not the separate candidate cap.
 	truncateUsageRows(sg, req.GetInt("limit", 50), id)
+	// Decorate response-owned edge copies only for the page that survives.
+	decorateUsageEdges(sg, getter)
 	// group_by:"file" buckets the usages by the file each reference
 	// originates in -- an opt-in shape for callers that want a
 	// per-file rollup. The flat SubGraph stays the default so
@@ -3512,49 +3763,20 @@ type usageResponse struct {
 	Nodes []usageNode `json:"nodes"`
 }
 
-// attachNameOnlyCandidates records — and, under an explicit
-// min_tier:"text_matched", returns — the call sites that name id but
-// never bound to it.
-//
-// These sites are real calls the extractor saw and the resolver could not
-// place: they sit on a bare-name `unresolved::` placeholder, so no
-// reverse walk over id's in-edges can see them. Without the count, a
-// symbol whose calls all failed to resolve answers "1 caller" and
-// change_impact reports risk LOW for a change that breaks a dozen files.
-// With it, the same answer reads "1 verified, 22 unverified".
-//
-// The rows stay behind the explicit opt-in because a name match may
-// belong to any same-named symbol; only a caller who asked for the
-// weakest tier has said that is the trade they want.
-func (s *Server) attachNameOnlyCandidates(eng *query.Engine, sg *query.SubGraph, id, minTier string, opts query.QueryOptions) {
-	if sg == nil || eng == nil {
-		return
-	}
-	node := eng.GetSymbol(id)
-	if node == nil {
-		return
-	}
-	cands := eng.FindNameOnlyCandidates(node, sg.Edges, opts)
-	sg.AttachNameOnlyCandidates(cands, minTier == graph.OriginTextMatched)
-}
-
 // attachSuppressionCaveat adds a human-readable rider to sg when the adaptive
-// default hid text_matched edges AND the target's file is in the
+// default hid bound rows AND the target's file is in the
 // re-parsed-but-not-re-enriched window (see suppressionMayBeStale) — so a
 // hidden-but-real usage is diagnosable instead of silently dropped. No-op when
-// nothing was suppressed or the file is not stale; the existing
-// text_matched_suppressed count carries the number in every response either way.
+// nothing was hidden or the file is not stale; the heuristic_suppressed count
+// carries the total hidden count in every response either way.
 func (s *Server) attachSuppressionCaveat(ctx context.Context, sg *query.SubGraph, id string) {
-	if sg == nil || sg.TextMatchedSuppressed == 0 {
+	if sg == nil || sg.HeuristicSuppressed == 0 {
 		return
 	}
 	if !s.suppressionMayBeStale(ctx, id) {
 		return
 	}
-	sg.SuppressionCaveat = fmt.Sprintf(
-		"%d candidate usage(s) hidden pending re-verification; "+
-			"pass min_tier:\"text_matched\" to see them",
-		sg.TextMatchedSuppressed)
+	sg.SuppressionCaveat = query.SuppressionCaveatMessage(sg.HeuristicSuppressed)
 }
 
 // suppressionMayBeStale reports whether id's file was re-parsed on the live
@@ -3592,60 +3814,142 @@ func newUsageResponse(sg *query.SubGraph, g graph.NodeGetter) *usageResponse {
 	return &usageResponse{SubGraph: sg, Nodes: wrapped}
 }
 
-// annotateAndFilterUsageContext stamps each usage edge with its
-// reference context (RefContextOf, using the origin node's kind) and, when
-// contextFilter is non-empty, drops every usage whose context does not
-// match — the engine behind `find_usages context:"parameter_type"`.
-func annotateAndFilterUsageContext(sg *query.SubGraph, contextFilter string) {
-	if sg == nil {
+// makeUsageRowFilter builds the read-only predicate behind find_usages'
+// context, return_usage and flavor filters. It is shared by bound-edge
+// filtering and candidate-row projection so both apply the request's row
+// predicates before the deterministic candidate cap.
+func makeUsageRowFilter(g graph.NodeGetter, contextFilter, returnFilter, flavorArg string) func(*graph.Edge, *graph.Node) bool {
+	flavors := splitFlavors(flavorArg)
+	if contextFilter == "" && returnFilter == "" && len(flavors) == 0 {
+		return nil
+	}
+	return func(e *graph.Edge, from *graph.Node) bool {
+		if e == nil {
+			return false
+		}
+		if contextFilter != "" {
+			var fromKind graph.NodeKind
+			if from != nil {
+				fromKind = from.Kind
+			}
+			if graph.RefContextOf(e, fromKind) != contextFilter {
+				return false
+			}
+		}
+		if returnFilter != "" && graph.ReturnUsageOf(e) != returnFilter {
+			return false
+		}
+		if len(flavors) > 0 {
+			tf, uc := usageFromFlavor(g, e.From, from)
+			if !flavorMatchesResolved(tf, uc, flavors) {
+				return false
+			}
+		}
+		return true
+	}
+}
+
+// filterUsageEdgesByRowFilter compacts sg.Edges in place using a read-only
+// row predicate. Bound source nodes come from the response node set with a
+// graph-reader fallback, matching the previous flavor nil-safety.
+func filterUsageEdgesByRowFilter(g graph.NodeGetter, sg *query.SubGraph, match func(*graph.Edge, *graph.Node) bool) {
+	if sg == nil || match == nil {
 		return
 	}
 	nodeByID := make(map[string]*graph.Node, len(sg.Nodes))
 	for _, n := range sg.Nodes {
-		nodeByID[n.ID] = n
-	}
-	for _, e := range sg.Edges {
-		var fromKind graph.NodeKind
-		if fn := nodeByID[e.From]; fn != nil {
-			fromKind = fn.Kind
+		if n != nil {
+			nodeByID[n.ID] = n
 		}
-		e.Context = graph.RefContextOf(e, fromKind)
-	}
-	if contextFilter == "" {
-		return
 	}
 	kept := sg.Edges[:0]
 	for _, e := range sg.Edges {
-		if e.Context == contextFilter {
+		if e == nil {
+			continue
+		}
+		from := nodeByID[e.From]
+		if from == nil && g != nil {
+			from = g.GetNode(e.From)
+		}
+		if match(e, from) {
 			kept = append(kept, e)
 		}
 	}
 	sg.Edges = kept
 }
 
-// annotateAndFilterReturnUsage copies the extractor-stamped
-// return-usage label (Meta[MetaReturnUsage]) onto each usage edge's
-// JSON-visible ReturnUsage field and, when usageFilter is non-empty,
-// drops every usage whose label does not match — the engine behind
-// `find_usages return_usage:"discarded"`. Edges without a label (non-
-// call edges, unclassifiable sites) never match a filter.
-func annotateAndFilterReturnUsage(sg *query.SubGraph, usageFilter string) {
+// decorateUsageEdges replaces each selected edge with a response-owned shallow
+// copy carrying the display-only usage fields. Discarded rows never pay this
+// copy, and the borrowed store edge keeps its untouched Meta map.
+func decorateUsageEdges(sg *query.SubGraph, g graph.NodeGetter) {
 	if sg == nil {
 		return
 	}
-	for _, e := range sg.Edges {
-		e.ReturnUsage = graph.ReturnUsageOf(e)
-	}
-	if usageFilter == "" {
-		return
-	}
-	kept := sg.Edges[:0]
-	for _, e := range sg.Edges {
-		if e.ReturnUsage == usageFilter {
-			kept = append(kept, e)
+	nodeByID := make(map[string]*graph.Node, len(sg.Nodes))
+	for _, n := range sg.Nodes {
+		if n != nil {
+			nodeByID[n.ID] = n
 		}
 	}
-	sg.Edges = kept
+	for i, e := range sg.Edges {
+		if e == nil {
+			continue
+		}
+		// Projected candidate rows are already response-owned copies made by
+		// the query layer (their Meta map is private too), so they can be
+		// decorated in place. Borrowed bound edges get a fresh copy.
+		cp := e
+		if !e.NameOnly {
+			cp = decorateEdgeCopy(e)
+		} else {
+			applyEdgeDisplay(cp)
+		}
+		var fromKind graph.NodeKind
+		if fn := nodeByID[e.From]; fn != nil {
+			fromKind = fn.Kind
+		} else if g != nil {
+			if fn := g.GetNode(e.From); fn != nil {
+				fromKind = fn.Kind
+			}
+		}
+		cp.Context = graph.RefContextOf(e, fromKind)
+		cp.ReturnUsage = graph.ReturnUsageOf(e)
+		sg.Edges[i] = cp
+	}
+}
+
+// pruneUsageNodes keeps the queried target and nodes incident to surviving
+// edges. Hidden rows cannot leak through nodes, caller notes or compact output.
+func pruneUsageNodes(sg *query.SubGraph, targetID string) {
+	if sg == nil {
+		return
+	}
+	referenced := map[string]struct{}{targetID: {}}
+	for _, e := range sg.Edges {
+		if e == nil {
+			continue
+		}
+		referenced[e.From] = struct{}{}
+		referenced[e.To] = struct{}{}
+	}
+	nodes := sg.Nodes[:0]
+	for _, n := range sg.Nodes {
+		if n == nil {
+			continue
+		}
+		if _, ok := referenced[n.ID]; ok {
+			nodes = append(nodes, n)
+		}
+	}
+	sg.Nodes = nodes
+	for id := range sg.CallerNotes {
+		if _, ok := referenced[id]; !ok {
+			delete(sg.CallerNotes, id)
+		}
+	}
+	if len(sg.CallerNotes) == 0 {
+		sg.CallerNotes = nil
+	}
 }
 
 // usageFromFlavor resolves the structural flavor and UI-component
@@ -3678,41 +3982,15 @@ func usageFromFlavor(g graph.NodeGetter, fromID string, fromNode *graph.Node) (t
 	return typeFlavor, uiComponent
 }
 
-// filterUsagesByFlavor drops usage edges whose FROM site does not
-// resolve to a matching structural flavor, then prunes nodes left with
-// no incident edge (the queried target is always kept). An empty flavor
-// argument is a no-op.
+// filterUsagesByFlavor drops usage edges whose FROM site does not resolve to a
+// matching structural flavor, then prunes orphan nodes (the queried target is
+// always kept). An empty flavor argument is a no-op.
 func filterUsagesByFlavor(g graph.NodeGetter, sg *query.SubGraph, targetID, flavorArg string) {
-	flavors := splitFlavors(flavorArg)
-	if sg == nil || len(flavors) == 0 {
+	if sg == nil || len(splitFlavors(flavorArg)) == 0 {
 		return
 	}
-	nodeByID := make(map[string]*graph.Node, len(sg.Nodes))
-	for _, n := range sg.Nodes {
-		nodeByID[n.ID] = n
-	}
-	kept := sg.Edges[:0]
-	for _, e := range sg.Edges {
-		tf, uc := usageFromFlavor(g, e.From, nodeByID[e.From])
-		if flavorMatchesResolved(tf, uc, flavors) {
-			kept = append(kept, e)
-		}
-	}
-	sg.Edges = kept
-	// Prune orphan nodes: keep the queried target plus every node still
-	// incident to a surviving edge.
-	referenced := map[string]struct{}{targetID: {}}
-	for _, e := range sg.Edges {
-		referenced[e.From] = struct{}{}
-		referenced[e.To] = struct{}{}
-	}
-	keptNodes := sg.Nodes[:0]
-	for _, n := range sg.Nodes {
-		if _, ok := referenced[n.ID]; ok {
-			keptNodes = append(keptNodes, n)
-		}
-	}
-	sg.Nodes = keptNodes
+	filterUsageEdgesByRowFilter(g, sg, makeUsageRowFilter(g, "", "", flavorArg))
+	pruneUsageNodes(sg, targetID)
 }
 
 // groupUsagesByFile buckets a find_usages SubGraph by the file each
@@ -3740,7 +4018,17 @@ func groupUsagesByFile(sg *query.SubGraph) map[string]any {
 			g = &query.UsageFileGroup{File: file}
 			groups[file] = g
 		}
-		item := query.UsageGroupItem{Line: e.Line, EdgeKind: string(e.Kind), Context: e.Context, ReturnUsage: e.ReturnUsage}
+		item := query.UsageGroupItem{
+			Line:            e.Line,
+			EdgeKind:        string(e.Kind),
+			Context:         e.Context,
+			ReturnUsage:     e.ReturnUsage,
+			Origin:          e.Origin,
+			OriginUnstamped: e.OriginUnstamped,
+			Tier:            e.Tier,
+			ConfidenceLabel: e.ConfidenceLabel,
+			NameOnly:        e.NameOnly,
+		}
 		if from != nil {
 			item.SymbolID = from.ID
 			item.SymbolName = from.Name
@@ -3770,6 +4058,30 @@ func groupUsagesByFile(sg *query.SubGraph) map[string]any {
 	if sg.Truncated {
 		grouped["total_edges"] = sg.TotalEdges
 	}
+	if sg.HeuristicSuppressed > 0 {
+		grouped["heuristic_suppressed"] = sg.HeuristicSuppressed
+	}
+	if sg.TextMatchedSuppressed > 0 {
+		grouped["text_matched_suppressed"] = sg.TextMatchedSuppressed
+	}
+	if sg.NameOnlyCandidates > 0 {
+		grouped["name_only_candidates"] = sg.NameOnlyCandidates
+	}
+	if sg.CountsLowerBound {
+		grouped["counts_lower_bound"] = true
+	}
+	if sg.Caveat != nil {
+		grouped["caveat"] = sg.Caveat
+	}
+	if sg.SuppressionCaveat != "" {
+		grouped["suppression_caveat"] = sg.SuppressionCaveat
+	}
+	if sg.TierFiltered != nil {
+		grouped["tier_filtered"] = sg.TierFiltered
+	}
+	if sg.UsageSummary != nil {
+		grouped["usage_summary"] = sg.UsageSummary
+	}
 	return grouped
 }
 
@@ -3783,29 +4095,13 @@ func truncateUsageRows(sg *query.SubGraph, limit int, targetID string) {
 	if sg == nil || limit <= 0 || len(sg.Edges) <= limit {
 		return
 	}
-	sg.TotalEdges = len(sg.Edges)
-	sg.TotalNodes = len(sg.Nodes)
-	// One stable global order before the cut, so the kept subset is the
-	// strongest evidence and identical across store backends.
-	query.SortEdgesForPage(sg.Edges)
 	sg.Edges = sg.Edges[:limit]
-	referenced := map[string]struct{}{targetID: {}}
-	for _, e := range sg.Edges {
-		referenced[e.From] = struct{}{}
-		referenced[e.To] = struct{}{}
-	}
-	nodes := make([]*graph.Node, 0, len(referenced))
-	for _, n := range sg.Nodes {
-		if _, ok := referenced[n.ID]; ok {
-			nodes = append(nodes, n)
-		}
-	}
-	sg.Nodes = nodes
+	pruneUsageNodes(sg, targetID)
 	sg.Truncated = true
 }
 
 func (s *Server) handleGetCluster(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-	id, err := req.RequireString("id")
+	id, err := s.symbolIDArg(ctx, req)
 	if err != nil {
 		return mcp.NewToolResultError("id is required"), nil
 	}

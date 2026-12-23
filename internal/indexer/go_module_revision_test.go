@@ -1,3 +1,5 @@
+//go:build !gortex_indexer_sharded || gortex_indexer_shard2
+
 package indexer
 
 import (
@@ -12,41 +14,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"github.com/zzet/gortex/internal/config"
 	"github.com/zzet/gortex/internal/graph"
-	"github.com/zzet/gortex/internal/graph/store_sqlite"
-	"github.com/zzet/gortex/internal/parser/languages"
-	"github.com/zzet/gortex/internal/search"
-	"go.uber.org/zap"
 )
-
-func revisionColdGraph(t *testing.T, backend string, repos []config.RepoEntry) graph.Store {
-	t.Helper()
-	var g graph.Store = graph.New()
-	if backend == "sqlite" {
-		db, err := store_sqlite.Open(filepath.Join(t.TempDir(), "graph.sqlite"))
-		require.NoError(t, err)
-		t.Cleanup(func() { require.NoError(t, db.Close()) })
-		g = db
-	}
-	cm := newTestConfigManager(t)
-	cm.Global().ReplaceRepos(repos)
-	reg := newTestRegistry()
-	reg.Register(languages.NewTypeScriptExtractor())
-	mi := NewMultiIndexer(g, reg, search.NewNull(), cm, zap.NewNop())
-	t.Cleanup(func() { require.NoError(t, mi.Close(context.Background())) })
-	_, err := mi.IndexAll()
-	require.NoError(t, err)
-	return g
-}
-
-func revisionCallTargets(g graph.Store, caller string, kind graph.EdgeKind) []string {
-	var targets []string
-	for _, e := range g.GetOutEdges(caller) {
-		if e.Kind == kind {
-			targets = append(targets, e.To)
-		}
-	}
-	return targets
-}
 
 // Given nested package calls on one line, when provider availability changes,
 // then every call must match a cold index, independently of track order.
@@ -243,7 +211,8 @@ func TestGoModuleUntrackRetainsOnlyParkedIdentities(t *testing.T) {
 				_, err := mi.TrackRepoCtx(t.Context(), entry)
 				require.NoError(t, err)
 			}
-			parked := restubGoModuleRepoIncoming(g, "b")
+			parked, err := parkRepoIncoming(g, "b")
+			require.NoError(t, err)
 			require.Len(t, parked, 1)
 			assert.IsType(t, []graph.EdgeIdentity{}, parked, "teardown must not retain full metadata-bearing edge objects")
 			g.EvictFile("b/lib.go")
@@ -317,7 +286,8 @@ func TestGoModuleParkedLookupRejectsMismatchedRows(t *testing.T) {
 				_, err := mi.TrackRepoCtx(t.Context(), entry)
 				require.NoError(t, err)
 			}
-			parked := restubGoModuleRepoIncoming(g, "b")
+			parked, err := parkRepoIncoming(g, "b")
+			require.NoError(t, err)
 			require.Len(t, parked, 1)
 			require.NotEmpty(t, g.(graph.EdgeIdentityBatchFinder).FindEdgesByIdentities(parked), "parked row must exist before purge")
 			g.EvictFile("b/lib.go")
@@ -365,7 +335,8 @@ func TestGoModuleParkedLookupWithoutFinder(t *testing.T) {
 				_, err := mi.TrackRepoCtx(t.Context(), entry)
 				require.NoError(t, err)
 			}
-			parked := restubGoModuleRepoIncoming(g, "b")
+			parked, err := parkRepoIncoming(g, "b")
+			require.NoError(t, err)
 			g.EvictFile("b/lib.go")
 			mi.graph = &goModuleNoFinderStore{Store: g}
 			require.NoError(t, mi.finalizeUntrackedGoModuleCalls(parked))

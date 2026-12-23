@@ -1,7 +1,8 @@
+//go:build !gortex_mcp_sharded || gortex_mcp_shard1
+
 package mcp
 
 import (
-	"context"
 	"go/ast"
 	goparser "go/parser"
 	"go/token"
@@ -34,15 +35,6 @@ func syncMapLoadLine(t *testing.T) (string, int) {
 	}
 	t.Fatal("no (m *Map) Load declaration found in sync/map.go")
 	return "", 0
-}
-
-// confineToTestRoot points the external source confinement at root for
-// the duration of the test.
-func confineToTestRoot(t *testing.T, root string) {
-	t.Helper()
-	orig := externalSourceRoots
-	externalSourceRoots = func(_ context.Context) []string { return []string{root} }
-	t.Cleanup(func() { externalSourceRoots = orig })
 }
 
 func TestGetSymbolSourceExternalStdlib(t *testing.T) {

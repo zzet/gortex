@@ -3,6 +3,7 @@
 Gortex exposes a knowledge-graph query surface over the [Model Context Protocol](https://modelcontextprotocol.io): **100+ tools, 18 resources, 3 prompts**. Agents call the same surface from stdio, the daemon Unix socket, or the MCP 2026 Streamable HTTP endpoint.
 
 - [Daemon availability and embedded fallback](#daemon-availability-and-embedded-fallback)
+- [When the daemon is down or restarts](#when-the-daemon-is-down-or-restarts)
 - [Compact MCP surface](#compact-mcp-surface)
 - [Tool discovery (lazy mode)](#tool-discovery-lazy-mode)
 - [Restricting the tool surface (presets)](#restricting-the-tool-surface-presets)
@@ -30,7 +31,7 @@ Gortex exposes a knowledge-graph query surface over the [Model Context Protocol]
 
 ## Daemon availability and embedded fallback
 
-`gortex mcp` connects to and may auto-start the shared daemon. If no compatible daemon can be reached, it exits by default instead of starting a private in-process server. This prevents multiple MCP clients from silently indexing the same repository in parallel.
+`gortex mcp` connects to and may auto-start the shared daemon. If no compatible daemon can be reached, it does not start a private in-process server by default: it answers the MCP host itself until a daemon connects (see [When the daemon is down or restarts](#when-the-daemon-is-down-or-restarts)). This prevents multiple MCP clients from silently indexing the same repository in parallel.
 
 To retain the legacy standalone behavior, opt in from the user-level config (`~/.gortex/config.yaml`, or `$XDG_CONFIG_HOME/gortex/config.yaml`):
 
@@ -41,9 +42,127 @@ mcp:
 
 Repository-local `.gortex.yaml` files cannot enable this machine-level permission.
 
-With the opt-in, daemon-unavailable launches—including `gortex mcp --index ...`—use a private temporary SQLite store that is removed on exit and rebuild the tree on every launch.
+With the opt-in, daemon-unavailable launches—including `gortex mcp --index ...`—use a private temporary SQLite store that is removed on exit and rebuild the tree on every launch. `gortex mcp --proxy` never uses the embedded server, even with the opt-in. If the embedded server cannot be prepared, `gortex mcp` writes the reason to stderr and answers the host as it does without the opt-in.
+
+By default, an explicit `--index` stores the embedded notebook in the repository's `.gortex/` directory. Use `gortex mcp --index /path/to/repo --private-notebook` to keep the same index root and use the persistent user notebook cache instead. The daemon and embedded sessions with an inferred root also use this cache. Notebook entries saved there for one checkout can appear in sessions for other checkouts. The flag does not enable embedded mode or move existing entries.
 
 The embedded server is an agent session like any other MCP client: its working directory is the launch directory when that lies inside the indexed tree, caller-named paths stay confined to the indexed repository, and out-of-repository writes or `track_repository force` are refused. Use the `gortex` CLI against a running daemon for those.
+
+In embedded mode, `gortex mcp --index /path/to/worktree` binds `change(operation:"detect")` to that directory, even if the client starts elsewhere. The index can be a Git working tree root or a folder inside one; a folder reports only its own changes, with paths relative to it. Omit the repository selector or pass the same absolute path. A different selector is refused so Git cannot report changes from another checkout. If the client inherits `GIT_INDEX_FILE`, detection refuses to run unless it can verify that file is the selected checkout’s own Git index. Detection also refuses when the client inherits `GIT_DIR`, `GIT_COMMON_DIR`, `GIT_WORK_TREE`, `GIT_IMPLICIT_WORK_TREE`, `GIT_OBJECT_DIRECTORY`, `GIT_ALTERNATE_OBJECT_DIRECTORIES`, `GIT_SHALLOW_FILE`, `GIT_GRAFT_FILE`, `GIT_REPLACE_REF_BASE` or `GIT_NAMESPACE`, because each can point Git at another repository. Unset these variables when launching the client to use the default index.
+
+## When the daemon is down or restarts
+
+`gortex mcp` keeps the MCP host's stdio connection open whether or not a daemon is up: at startup, and when the daemon exits, restarts, or is replaced by an incompatible version. It connects in the background (the first attempt at once, then every 250 ms, doubling to 1 s, with no cutoff) and answers the host itself in the meantime. It exits only when stdin closes, when its parent process is gone (Unix), or when writing to stdout fails. A daemon that stops reading counts as gone once 5 s pass with no part of a frame written; a large frame on a slow but live daemon does not trip it.
+
+### Startup
+
+Unless the embedded server is allowed, `gortex mcp` reads stdin at once. (With `mcp.allow_embedded`, it still runs the daemon check first, to choose between the daemon and the embedded server.) The daemon check (auto-starting the daemon when `GORTEX_AUTOSTART` allows, or replacing a daemon older than the binary) runs in the background, and the first connect attempt waits for it. Frames the host sends in the first 500 ms, or until that first attempt resolves, are held in order, so a daemon that is about to answer gets the real `initialize`; after that the proxy answers them as described below.
+
+The first connection reports an older daemon once on stderr. On macOS and Linux, automatic replacement of a supervised daemon requires the loaded launchd or systemd service to launch the same executable as the client. Symlinks and identical copies qualify. The supervisor query and executable comparisons share a two-second budget. The service PID must match the process on the selected socket. A loaded service without a running PID cannot trigger an automatic restart. If the client cannot verify that the executable matches, it leaves the service running and reports both paths when available. On macOS, the restart uses the launchd domain that supplied the executable.
+
+The client asks the supervisor even when the home directory has no service definition. If the query fails or times out, the client checks for the user's unit file or plist. An installed or inaccessible definition prevents manual replacement. If the definition is absent, the client can stop the older daemon and start its replacement directly. A connection still requires compatible protocols.
+
+To move a pinned service to a new executable, wait until clients can reconnect. Update the executable path in the service definition and check its execute permission. On macOS, unload the existing LaunchAgent with `launchctl bootout` and load the updated plist with `launchctl bootstrap` in the same domain. On Linux, update `ExecStart`, run `systemctl --user daemon-reload`, then run `systemctl --user restart com.zzet.gortex`. Verify the running version with `gortex daemon status`. Restarting without updating the loaded definition runs the pinned executable again.
+
+When no daemon runs and none will be started for this session (autostart is off, or `gortex daemon stop` left a stop intent), `-32098` says so: `daemon_state` is `stopped`, `required_action` is `start_daemon`, and the message names the start command (`gortex daemon start`, or the service unit's start command when one is configured). When a service unit is configured and autostart is on, the supervisor owns the daemon and no `start_daemon` is given.
+
+### Starting the daemon again
+
+While no daemon is connected, the proxy re-runs the startup daemon check itself: 10 s after a connection is lost, and every 10 s after a check that left it without one. It covers a daemon that crashed and a start that never brought one up. The check never starts a daemon the user stopped (the stop intent is checked again once the spawn lock is held, and before a daemon older than the binary is replaced, so one the user is stopping is neither stopped nor replaced by the check), one a service unit owns, or one whose last start failed within the 5 s spawn cooldown. A daemon that comes up after a re-run and is lost within 30 s doubles the wait before the next check, up to 5 minutes, and records an `ensure_failed` event with cause `daemon_exited_after_start`; a connection that lasts at least 30 s resets the wait to 10 s. In the mismatch state it is skipped while the incompatible daemon is still reachable, and when that daemon is newer than the binary; once an older incompatible daemon has gone, the check starts this binary's daemon. A daemon it starts is dialed at once. When the host goes away while a check is running, the proxy waits up to 10 s for it, so a stale-daemon handoff is not cut off between stopping the old daemon and starting the new one.
+
+### While no daemon is connected
+
+| Request | Answer |
+|---|---|
+| `ping` | `{}` |
+| `initialize`, `server/discover`, `tools/list`, `resources/list`, `resources/templates/list`, `prompts/list` | Answered by the proxy from a catalogue built the way the daemon builds its own, with real schemas: the session's surface from `GORTEX_TOOLS` / `--tools`, over the global config's `mcp.tools` and `GORTEX_MCP_TOOLS_*`. The instructions end with a line saying the session started without the daemon, that `-32098` means it is starting or unavailable, and to re-read the list on `notifications/tools/list_changed`. Results of 2026-07-28 requests carry `ttlMs: 0`. |
+| `subscriptions/listen` | Acknowledged by the proxy, see [2026-07-28 sessions](#2026-07-28-sessions). |
+| `tools/call` and any other request | `-32098` at once, `retryable: true`. The request also triggers an immediate reconnect attempt, at most one per 250 ms. |
+| Notifications, and replies to daemon requests | Dropped. Stderr gets one line per kind per minute. |
+
+The proxy cannot see a platform `.gortex.yaml` or the daemon's own `--tools`, so a cold list can differ from the daemon's. The host is told to read the list again once a daemon is connected, whether it is the same instance or a new one.
+
+The catalogue is built off the relay the first time it is needed in an outage and dropped when a daemon connects, so a connected proxy holds none. Until it is ready, that request and every frame after it wait in arrival order; a daemon that connects first answers them itself. If the build fails, stderr says why and these requests get `-32098` like any other.
+
+### `-32098`: daemon unavailable
+
+| Situation | `retryable` | `delivery_unknown` |
+|---|---|---|
+| The request arrived while no daemon was connected | `true` | `false` |
+| A mutating request was in flight when the connection dropped | `false` | `true`: the daemon may have applied it. Do not retry automatically; check the state first. It is never re-sent. |
+| A request was in flight, but none of its bytes reached the daemon | `true` | `false` |
+| A read was in flight and no daemon came back within 5 s | `true` | `true` |
+| Any request while the daemon is incompatible | `false` | `false` (`true` for a read that was in flight) |
+
+`data` carries:
+
+| Field | Meaning |
+|---|---|
+| `retryable`, `delivery_unknown` | As in the table above. |
+| `daemon_state` | `starting` (no connect attempt has failed yet), `stopped` (nothing listens on the daemon socket, or the daemon closed the connection), `unreachable` (a daemon is there, but connecting or restoring the session failed), `incompatible` (see below). |
+| `cause` | The error behind the outage, or `version_mismatch`. |
+| `required_action` | `start_daemon` when no daemon will start by itself (see [Startup](#startup)). |
+
+When the reachable daemon speaks an incompatible protocol, waiting does not help, and every request (except `ping`) gets the non-retryable form, with these extra fields:
+
+| Field | Meaning |
+|---|---|
+| `required_action` | `restart_mcp_host` when the daemon is newer than this binary: restart the MCP host so it starts the upgraded `gortex`. `restart_daemon` otherwise: if the service uses another executable, update its path, reload the service definition and start the new version. Otherwise run `gortex daemon restart`. The protocol number decides; the release decides only when the protocols are equal or the daemon's is unknown, and a development build on either side then gets `restart_daemon`. |
+| `daemon_version`, `daemon_protocol` | The daemon's release and protocol number (`null` when unknown). |
+| `proxy_version`, `proxy_protocol` | This binary's release and protocol number. |
+
+The message text names the same action. The proxy writes one stderr line when it finds the mismatch, checks again every 30 s, and returns to normal once a compatible daemon answers. The state holds when the incompatible daemon merely goes away: the action it names is still what brings up a daemon this binary can use. The mismatch is found by connecting: at startup, a daemon the startup check replaced (an older daemon handed off to this binary's) is not a mismatch, and `gortex mcp` no longer exits on one.
+
+### `-32097`: session reset
+
+`data` carries `retryable: true`, `session_reset: true` and `required_action: "reorient_then_retry"`. It answers:
+
+- a read that was in flight when the connection dropped, when a new daemon instance took over: the read did not run there, and the session it ran in is gone;
+- the first mutating `tools/call` after a new daemon instance took over a session whose state could not be carried over (the write fence). `data.lost` then lists that state. The call was not executed; re-orient, then retry it, and the retry is forwarded.
+
+Replies the daemon had already sent when the connection dropped still reach the host: a mutation that finished before the drop gets its real result, not `-32098`. Requests still in flight are answered, and waiting reads replayed, in the order the host sent them.
+
+### Reads in flight
+
+A request in flight is replayed only if it is a read: `initialize`, `server/discover`, `ping`, the list methods, or a `tools/call` of `capabilities`, `explore`, `search`, `read`, `relations`, `trace`, `workspace` or `recall`. It waits up to 5 s for the next connection. On the same daemon instance it is sent again once; the daemon answers a request it already ran from its response cache. On a new instance it gets `-32097`, and when the wait runs out it gets `-32098` with `delivery_unknown: true`.
+
+### After a reconnect
+
+On the **same daemon instance** (it kept the session), the proxy re-opens the host's `subscriptions/listen` and replays waiting reads. If the host read a list or handshake from the proxy's catalogue during the outage, it first gets `notifications/tools/list_changed` (a 2026-07-28 host only when its listen opted in); otherwise it is sent nothing.
+
+On a **new daemon instance**, the proxy restores the session before it forwards anything: it sends the host's `initialize` and `notifications/initialized` (or its `server/discover`), then the last planning-mode toggle that succeeded, then re-opens the host's `subscriptions/listen`. The host does not initialize again. Then:
+
+- An initialize-era host gets `notifications/message` with `data.code: "gortex_session_reset"` (and `previous_daemon_instance`, `daemon_instance`, `logical_session_id`), then `notifications/tools/list_changed`. A 2026-07-28 host gets only what its listen opted in to. Several restarts within 2 s are reported by one set of notifications.
+- The first forwarded `tools/call` result carries one more text item: "Gortex daemon restarted; session state was reset (lost: …; restored: planning mode). Re-orient before relying on earlier context."
+- If state was lost, the write fence refuses the first mutating call once with `-32097`. Reads are always forwarded.
+
+| Session state | After a new daemon instance takes over |
+|---|---|
+| `initialize` / `server/discover` | Restored. |
+| Planning mode | Restored from the last toggle that succeeded. Nothing is sent when that toggle switched to editing, since a new daemon starts in editing mode. If the new daemon rejects it, or a toggle was in flight when the connection dropped (so the mode is unknown), planning mode is listed as lost and the write fence is armed; an unknown mode is never replayed. |
+| An open `subscriptions/listen` | Re-opened under the host's own id. |
+| `tools_search` promotions and subscriptions (`subscribe_*`, or `session` with operation `subscribe`) | Not restored and not fenced: the host re-reads the list after `tools/list_changed`. |
+| Anything else a successful call left in the daemon's session (for example overlays, or the active project), as the daemon's tool effect registry classifies it | Lost. Listed in `lost` and in the result note, and fenced. |
+
+A compact-surface call is classified by the legacy tool its operation runs, and `lost` names that tool: `overlay` with operation `push` is listed as `overlay_push`, and an `edit` call leaves no session state.
+
+### Event log
+
+The proxy appends one JSON line per episode to `mcp-proxy-events.jsonl` in the Gortex cache directory (`~/.gortex/cache`, or `$XDG_CACHE_HOME/gortex`): its exit, the loss of a daemon connection, an incompatible daemon, and a daemon start that failed. Each is written once per episode, not once per retry. Before a write would take the file past 1 MiB it is renamed to `mcp-proxy-events.jsonl.1`, replacing an older one, so the log never spans more than two files.
+
+A line carries `at`, `event` (`exit`, `disconnect`, `mismatch`, `ensure_failed`), `cause`, `pid`, `client_name` and `client_version` from the host's `initialize` (at most 64 bytes each), `proxy_version`, `daemon_version`, `daemon_instance` and `generation` (the connection count). `cause` is a fixed word, such as `stdin_eof`, `orphaned`, `eof`, `refused`, `missing_socket`, `write_timeout` or `version_mismatch`, with an errno name appended where there is one, never an error's text. A failed start (`ensure_failed`) names its step: `spawn_failed`, `spawn_cooldown`, `lock_timeout` or `handoff_failed`, or `daemon_exited_after_start` for a started daemon that was lost within 30 s. Request and tool arguments, tool names, results, file contents, paths and environment values are never recorded.
+
+`gortex doctor` shows the newest event and the newest abnormal one (anything but the host closing stdin, going away, or cancelling).
+
+### 2026-07-28 sessions
+
+A host on MCP 2026-07-28 (one that sends `server/discover`, `subscriptions/listen`, or requests whose `_meta` name that protocol) receives no notification it did not opt in to.
+
+- **Listen while no daemon is connected.** The proxy acknowledges it with `notifications/subscriptions/acknowledged`: the requested filter, narrowed to what the server supports (`toolsListChanged` and `resourceSubscriptions`), tagged with the listen's id as `io.modelcontextprotocol/subscriptionId`. A filter that establishes nothing is closed at once, as the daemon closes it.
+- **Re-open.** The daemon drops a listen when the connection closes, so the proxy re-opens it on every connect, under the host's own id, so the daemon's notifications carry the id the host already holds. The daemon's acknowledgement of the re-open is not forwarded when the host already has one; if the daemon establishes fewer notification types, stderr says so once.
+- **After a restart.** With `toolsListChanged`, the host gets one `notifications/tools/list_changed` tagged with its subscription id. Without a listen, or without that opt-in, it gets nothing, and the note in the next result is the only signal.
+- **Cancel.** A `notifications/cancelled` for the listen's id forgets it, even while no daemon is connected, so it is never re-opened.
+- **End.** The listen ends once, under its id: with the non-retryable `-32098` when the daemon is incompatible, or with the daemon's own response when it rejects or closes the re-opened listen.
 
 ## Compact MCP surface
 
@@ -56,15 +175,30 @@ GORTEX_TOOLS=compact gortex mcp
 With that surface, the client receives all 21 names in its first `tools/list`: `explore`, `search`, `read`, `relations`, `trace`, `analyze`, `ask`, `change`, `review`, `pr`, `recall`, `workspace`, `response`, `capabilities`, `edit`, `refactor`, `remember`, `workspace_admin`, `overlay`, `session`, and `publish_review`. They are static for the session—there is no `tools_search` promotion or `tools/list_changed` dependency. `capabilities` discovers operation schemas, not additional tool names. Session-lifetime controls use `session`, for example `{"operation":"subscribe","channel":"diagnostics"}`; durable workspace changes remain under `workspace_admin`.
 
 ```jsonc
+// Search file names with search.files, not workspace.list_files.
+{"name":"search","arguments":{"operation":"files","query":"server.go"}}
+
+// text matches a literal substring by default. Opt in for regex alternation.
+{"name":"search","arguments":{"operation":"text","query":"foo|bar"}}
+{"name":"search","arguments":{"operation":"text","query":"foo|bar","options":{"regexp":true}}}
+
 // Read a source file.
 {"name":"read","arguments":{"target":{"file":"internal/mcp/server.go"}}}
+
+// List a file's symbols with IDs (metadata only; options.include_source:true adds source).
+{"name":"read","arguments":{"operation":"symbols","target":{"file":"internal/mcp/server.go"}}}
 
 // Preview a file edit; omit dry_run (or set false) to apply it.
 {"name":"edit","arguments":{"target":{"file":"internal/mcp/server.go"},"match":"old text","replacement":"new text","dry_run":true}}
 
-// Fetch the exact schema for a read operation.
-{"name":"capabilities","arguments":{"domain":"read","operation":"file","detail":"schema"}}
+// Preview a batch. Each change uses its own op and fields, not match/replacement.
+{"name":"edit","arguments":{"operation":"batch","changes":[{"op":"edit_file","path":"internal/mcp/server.go","old_string":"old text","new_string":"new text"}],"dry_run":true}}
+
+// Ask for the exact schema and request_shape examples by domain and operation, not query.
+{"name":"capabilities","arguments":{"domain":"edit","operation":"batch","detail":"schema"}}
 ```
+
+In the default coding-agent text view, a literal miss such as `foo|bar` may include a hint about `options.regexp:true`. The search never retries as a regex. Setting `options.regexp:false` or choosing an explicit output format suppresses the hint.
 
 The compact surface delegates to the existing handlers. Existing `agent`, `core`, `full`, and specialist presets retain their legacy schemas; the CLI, HTTP routes, and legacy MCP names remain compatible. Names shared by both surfaces (such as `explore`, `analyze`, and `review`) advertise the compact schema only in a compact session. See the [compact MCP surface specification](mcp-facade-v1.md) for effects, schemas, migration, and acceptance gates.
 
@@ -114,7 +248,16 @@ Eight built-in presets:
 
 For legacy presets, `tool_profile` and `tools_search` are always kept. The compact surface uses `capabilities` instead and is closed: it always contains exactly its 21 public tools, so `allow` / `deny` deltas are ignored for `facade-v1`. Select a legacy or custom surface when per-tool deltas are required.
 
-**Client-aware default.** With no higher-precedence selection, every MCP client connection gets the compact 21-tool surface in `hide` mode. `clientInfo.name` is informational and does not select the surface: an empty name gets the same tools as a named client. Only internal session-less callers (the HTTP dashboard and `/v1` REST routes) retain the server default. Client identity and wire format are separate: an unknown named client still gets the compact tools but remains on JSON unless it is independently GCX-capable. `GORTEX_TOOLS` always overrides. The `gortex mcp` proxy forwards its `GORTEX_TOOLS` / `--tools` to the daemon in the handshake, so a client's preset applies over the shared daemon (it can both narrow and widen the surface, not just subtract).
+**Client-aware default.** With no higher-precedence selection, every MCP client connection gets the compact 21-tool surface in `hide` mode. `clientInfo.name` is informational and does not select the surface: an empty name gets the same tools as a named client. Only internal session-less callers (the HTTP dashboard and `/v1` REST routes) retain the server default. Client identity and wire format are separate: an unknown named client still gets the compact tools but remains on JSON unless it is independently GCX-capable (or requests `format: "text"` explicitly on `read_file` / `search_text`). `GORTEX_TOOLS` always overrides. The `gortex mcp` proxy forwards its `GORTEX_TOOLS` / `--tools` to the daemon in the handshake, so a client's preset applies over the shared daemon (it can both narrow and widen the surface, not just subtract).
+
+### Line-addressable text view (`read.file` and `search.text`)
+
+When `format` is omitted, recognized coding-agent MCP sessions (`knownAgentClients`, `antigravity` / `antigravity-client`, and `codex-mcp-client`) receive a multiline, line-addressable `text` view for `read(operation:"file")` (`read_file`) and `search(operation:"text")` (`search_text`) instead of single-line JSON or TOON. Every other tool keeps its existing format negotiation (`defaultFormatForClient`), and unknown clients, CLI `gortex call`, hooks, and session-less `/v1` HTTP routes stay on JSON by default.
+
+- **Default display budgets:** `9,000` bytes for `antigravity` / `antigravity-client` (leaving headroom under Antigravity CLI's ~10 KB spill threshold) and `40,000` bytes for other coding agents and explicit `format: "text"`. Pass `output: { max_bytes: 0 }` (or `max_bytes: 0` / `max_tokens: 0`) to disable the display cap.
+- **`read.file` layout:** Short key-value header (`path`, `lines`, `bytes`, `etag`, optional provenance/warnings, and `next:` / `retrieve_full_line:` / `retrieve_full:` hints) followed by `---` and literal source lines (1 source line per output line, no JSON/HTML escaping). Following `next:` reproduces exact source windows; when budget truncation splits a bounded `offset`+`limit` read, `next:` carries the remaining limit so continuation stops at the requested end (and single-line overflow omits `next:` once that range is exhausted). A single over-budget line returns a UTF-8-safe prefix plus `retrieve_full_line:` (`max_bytes: 0`) and, when lines remain in range, `next:`. On budget-truncated transformed or binary reads, `retrieve_full:` repeats the same request (preserving read/transform options) with `max_bytes: 0` to disable the display budget.
+- **`search.text` layout:** Short header (`query`, `matches`, optional `scope` / `warning`) followed by `---` and one `<path>:<line> [<symbol>] <text>` row per line. Byte-budget truncation is reported separately from match-`limit` truncation (`matches: <shown>/<total>` vs `<shown>/<total>+`); oversized rows in multi-match overflows are capped per row with an exact `inspect full line:` hint so one minified line does not hide later matches.
+- **Opting out and opting in:** Pass `output: { format: "json" }` (or `"gcx"` / `"toon"`) on any client to restore JSON or TOON. Pass `output: { format: "text" }` (or `format: "text"`, including `gortex call --format text`) on any client to opt into the line-addressable text view explicitly. `capabilities(detail:"schema")` advertises `output.format` (`["json", "text", "gcx", "toon"]`), `output.max_bytes`, and `output.max_tokens` for `read.file` and `search.text`.
 
 **Instruction profiles.** The machine's active instruction profile (`gortex instructions switch <core|localization|full>` — see [`cli.md`](cli.md#gortex-instructions--instruction-profiles)) can carry a tool preset; sessions pick it up between the forwarded spec and the client-aware default. Full precedence: **forwarded spec (`GORTEX_TOOLS` / `--tools`) > operator-pinned `mcp.tools` config > active instruction profile > client-aware default > server default**. The operator's policy is a ceiling for every agent session, a forwarded spec and the client-aware default included: its `deny` entries are never published, offered by `tools_search`, or callable, in `defer` mode as well as `hide`, and a compact-surface operation that dispatches to a denied tool is refused (and reported unavailable by `capabilities`); when it is restrictive (`hide` mode or the `readonly` preset), a session can only narrow it. A repository's own deny entries and narrowing form a second ceiling for the sessions working in that repository only. The `gortex` CLI's own sessions declare the operator role and are not capped; Gortex's hooks declare a hook role with a fixed, read-mostly tool allowlist (feedback recording is its one write), exempt from the ceilings but not from deny entries (see [SECURITY.md](../SECURITY.md#how-a-session-is-classified)).
 
@@ -223,12 +366,14 @@ Under full ACK, `search_symbols` can retry once before ranking when the serving 
 | `get_dependencies` | What a symbol depends on |
 | `get_dependents` | What depends on a symbol (blast radius) |
 | `get_call_chain` | Forward call graph. Accepts `max_bytes` / `max_tokens` budget caps |
-| `get_callers` | Reverse call graph. Carries a `caveat` whenever the answer must not be taken at face value, so a pre-edit safety check isn't silently disarmed: `likely_unused` (indexed, nothing uses it), `possible_extraction_gap` (no edges at all — the extractor probably missed it), or `coverage_incomplete` (the only evidence is import-level, unresolved same-name candidates, or callers matched by name alone — including a populated caller list where *every* row is a name-only match) |
-| `find_usages` | Every reference to a symbol. Each usage carries its reference `context` (parameter_type / return_type / field / value / type / attribute / call); pass `context:` to filter (e.g. "where is this type used as a parameter?"). `flavor:` filters by where a usage originates — a type flavor resolves the usage's enclosing owner type ("usages from inside a struct"), and `flavor:component` keeps usages originating inside a UI component; each usage surfaces the resolved `from_type_flavor` / `from_ui_component`. Accepts `max_bytes` / `max_tokens` budget caps. Carries the same `caveat` as `get_callers` — `likely_unused` / `possible_extraction_gap` / `coverage_incomplete`, the last also on a populated result whose every usage is a name-only match |
+| `get_callers` | Reverse call graph. Defaults to adaptive evidence selection decided independently per callee: resolved and inferred callers stay strongest first, known name-only callers are hidden and counted (`heuristic_suppressed`, `text_matched_suppressed`) when that callee also has inferred or stronger evidence, and unstamped legacy bindings stay last with `origin_unstamped:true`; explicit `min_tier` bypasses selection. `name_only_candidates` reports scoped unbound call sites exactly, and `min_tier:"text_matched"` expands up to 200 projected rows (`name_only:true`) while `total_edges` counts every eligible match. Carries a `caveat` whenever the answer must not be taken at face value, so a pre-edit safety check isn't silently disarmed: `likely_unused` (indexed, nothing uses it), `possible_extraction_gap` (no edges at all — the extractor probably missed it), or `coverage_incomplete` (the only evidence is import-level, unresolved same-name candidates, or callers matched by name alone — including a populated caller list where *every* row is a known name-only match) |
+| `find_usages` | Every reference to a symbol. Defaults to adaptive evidence selection: resolved and inferred references stay strongest first; known `text_matched` rows are hidden and counted when inferred or stronger evidence exists; unstamped zero-confidence legacy bindings stay last with `origin_unstamped:true`. Responses report `heuristic_suppressed`, `text_matched_suppressed` (known-name-match subset), and exact `name_only_candidates`; `min_tier:"text_matched"` expands possible matches (projected rows marked `name_only:true`, capped at 200) and includes all eligible matches in `total_edges` / `usage_summary.n_refs`. Each usage carries its reference `context` (parameter_type / return_type / field / value / type / attribute / call); pass `context:` to filter (e.g. "where is this type used as a parameter?"). `return_usage:` filters by how a call consumes the result, and `flavor:` filters by where a usage originates — a type flavor resolves the usage's enclosing owner type ("usages from inside a struct"), and `flavor:component` keeps usages originating inside a UI component; each usage surfaces the resolved `from_type_flavor` / `from_ui_component`. `limit` caps rows (`0` = no page cap), `group_by:"file"` groups after global selection and capping, and `max_bytes` / `max_tokens` budget caps remain distinct from hidden matches. Carries the same `caveat` as `get_callers` — `likely_unused` / `possible_extraction_gap` / `coverage_incomplete`, the last also on a populated result whose every usage is a known name-only match |
 | `find_implementations` | Types implementing an interface |
 | `find_overrides` | Methods that override (children) or are overridden by (parents) a method — backed by `EdgeOverrides` |
 | `get_class_hierarchy` | Multi-hop inheritance subgraph around a type, interface, or method. Walks `EdgeExtends` + `EdgeImplements` + `EdgeComposes` (type nodes) and `EdgeOverrides` (method nodes); `direction` ∈ up / down / both, `include_methods` pulls members + their override chain |
 | `get_cluster` | Bidirectional neighborhood |
+
+**Usage/caller evidence semantics.** Adaptive selection runs after scope, test, context, return-usage, flavor and speculative filters, and before the page cut. Default results retain `lsp_resolved` / `lsp_dispatch` / `ast_resolved` / `ast_inferred` rows strongest first. Known `text_matched` rows are hidden only when the eligible set has inferred or stronger evidence; unbound placeholders are counted as `name_only_candidates` and expanded only on explicit `min_tier:"text_matched"`. Unstamped zero-confidence legacy bindings are indeterminate: they survive, sort last, carry `origin_unstamped:true`, never trigger the all-name-match warning, and are not counted as known name matches. An explicit `min_tier` bypasses adaptive selection (`ast_resolved` = confirmed only, `ast_inferred` adds type inference, `text_matched` adds known name matches and projected candidates), and an explicit floor that empties an otherwise eligible set carries `tier_filtered`. Hidden rows are omitted from `edges`, `nodes` and compact/diagram output; counts are reported (`heuristic_suppressed`, with `text_matched_suppressed` as the known-name-match subset, never summed as two totals). For `get_callers` the adaptive decision is per callee and `heuristic_suppressed` includes callers disconnected by a suppressed direct edge; callers reachable through another retained branch survive. `name_only_candidates` counts distinct scoped unbound sites independent of row filters and stays exact past the 200-row projection cap; a candidate cut marks `truncated:true`, while `limit:0` removes only the usage page cap. Explicit expansion computes `total_edges` and `usage_summary.n_refs` from selected bound rows plus all eligible matched candidates, not just the projected 200. `suppression_caveat` warns when the target file is pending re-enrichment. `get_callers` emits `seed_id`; federation uses it to avoid merging different canonical symbols matched from one bare request. Federation reapplies the shared policy to the union, treats missing provenance as unknown (neither suppressed nor suppressing), lets known evidence win duplicate-site deduplication, and reports merged suppression/candidate counts as maximum observed source counts with `counts_lower_bound:true` when peer identities cannot be reconciled. Mixed-version federation preserves missing provenance as unknown. Older peers that already backfilled an unstamped edge to `text_matched` without transmitting `origin_unstamped` cannot be distinguished from explicit name matches. Such rows may still be adaptively suppressed during merge. Upgrade all peers for consistent provenance handling.
 
 ## Search & traversal extensions
 
@@ -287,15 +432,18 @@ After a daemon start, a repository is served once warmup registers it, which on 
 
 | State | When | `tools/call` | `initialize` instructions |
 |---|---|---|---|
-| loading | configured, warmup job queued or running | `repo_loading`, `retryable:true`, with `phase`, `percent`, `repo`, `repo_path` | a LOADING preamble ahead of the ordinary instructions |
-| prefix collision | the configured root's prefix belongs to another root | `prefix_collision`, `retryable:false`, with `prefix`, `owner_path`, `owner_state` | owner-specific naming guidance |
-| failed | the warmup job ended without registering it | `repo_unavailable`, `retryable:false`, with `reason` | how to repair it |
-| missing | the configured path does not exist | `repo_unavailable`, `retryable:false` | how to repair it |
+| loading | configured, warmup job queued or running (or a background retry attempt is in flight) | `repo_loading`, `retryable:true`, with `phase`, `percent`, `repo`, `repo_path` | a LOADING preamble ahead of the ordinary instructions |
+| rebuilding | configured, warmup is running a whole-repo re-track (forced, high churn, or resuming an interrupted one) | `repo_rebuilding`, `retryable:true`, with this repository's own `phase`, `percent`, `files_done`, `files_total` | a LOADING preamble with the rebuild's progress |
+| prefix collision | the configured root's prefix belongs to another root | `prefix_collision`, `retryable:false`, with `prefix`, `owner_path`, `owner_state` | owner-specific naming guidance (never retried automatically; native reads allowed) |
+| failed | the warmup job ended without registering it | `repo_unavailable`, `retryable:false`, with `reason` | failure reason, native-read allowance, and whether background retries are still scheduled |
+| missing | the configured path does not exist | `repo_unavailable`, `retryable:false` | restore-or-untrack guidance and native-read allowance (retried once the path returns) |
 | ready | registered | served normally | ordinary |
 
-While loading, `index_health` (also `workspace(operation:"index")`), `capabilities`, `tools_search` and the `subscribe_*` / `unsubscribe_*` tools answer; `index_health` lists only the caller's repository. `track_repository`, `index_repository` and `workspace_admin(operation:"track")` for the repository answer `{status:"already_configured", state:"loading"}`; once its load has failed they run normally, because tracking it again is the repair. Every other tool call, `resources/read` and `prompts/get` returns `repo_loading`, and mutations stay refused.
+While loading or unavailable, `index_health` (also `workspace(operation:"index")`), `explain_view`, `capabilities`, `tools_search` and the `subscribe_*` / `unsubscribe_*` tools answer; `index_health` lists only the caller's repository. `track_repository`, `index_repository` and `workspace_admin(operation:"track")` for a loading repository answer `{status:"already_configured", state:"loading"}`; once its load has failed they run normally for manual repair. Every other tool call, `resources/read` and `prompts/get` returns `repo_loading` (`repo_rebuilding` while rebuilding) or `repo_unavailable` / `prefix_collision` (while failed, missing, or colliding), and mutations stay refused.
 
-Tools start working **in place** when the repository registers: no reconnect is needed. The session's cached scope is dropped at registration, and a session whose `initialize` reported the repository as loading receives one `notifications/message` saying it is ready. A directory outside every configured repository still gets `repo_not_tracked`. The control-socket probe that hooks and the CLI pre-flight read reports the same per-repository `state` (`loading`, `ready`, `failed`, `missing`, `prefix_collision`), the hook lets native Read/Grep/Edit through for a loading repository instead of denying them, and the CLI maps `repo_loading` to "the daemon is still loading <repo>": on a terminal it waits up to `--loading-wait` (default 30 s), otherwise it exits with code 75 (`EX_TEMPFAIL`).
+For failed or missing configured repositories (prefix collisions excepted), the daemon runs a background retry loop after warmup: transient causes (WAL pressure and missing paths once the directory exists again) retry on a growing backoff schedule (`5s`, `15s`, `30s`, `60s`, `2m`, `5m`, `10m`), while other failures stop after 3 attempts (and a panicked load stops immediately). Removing the repository from configuration stops retrying it. While an attempt is running, the repository temporarily moves back to `loading` (tools return `repo_loading` and new sessions get the LOADING preamble) before ending `ready` or returning to `repo_unavailable`; once retries stop, the guidance no longer promises another automatic retry.
+
+Tools start working **in place** when the repository registers: no reconnect is needed. The session's cached scope is dropped at registration, and a session whose `initialize` reported the repository as loading receives one `notifications/message` saying it is ready. A directory outside every configured repository still gets `repo_not_tracked`. The control-socket probe that hooks and the CLI pre-flight read reports the same per-repository `state` (`loading`, `ready`, `failed`, `missing`, `prefix_collision`), the hook lets native Read/Grep/Edit through for `loading`, `failed`, `missing`, and `prefix_collision` repositories instead of denying them (never trapping an agent with both graph tools and native reads refused), and the CLI maps `repo_loading` to "the daemon is still loading <repo>" (and `repo_rebuilding` to "the daemon is rebuilding <repo>"): on a terminal it waits up to `--loading-wait` (default 30 s), otherwise it exits with code 75 (`EX_TEMPFAIL`).
 
 A known prefix collision takes precedence over loading guidance: re-tracking
 that configured root returns `prefix_collision`, never `already_configured`.
@@ -406,7 +554,8 @@ over a very large tree, or `ask` against a slow local model.
 | `get_symbol_source` | Source code of a single symbol (80% fewer tokens than Read). Returns `tokens_saved` per call. `compress_bodies` stubs bodies (with an optional `keep` subset); `max_lines` salience-truncates to a control-flow skeleton |
 | `batch_symbols` | Multiple symbols with source and a capped 1-hop callers/callees sample (`callers_truncated` / `callees_truncated` mark a cut; full neighbourhood is `get_callers` / `get_call_chain`) |
 | `find_import_path` | Correct import path for a symbol |
-| `explain_change_impact` | Risk-tiered blast radius with affected processes. Impact entries can have kind `file`: a file whose module-level code calls into the blast radius. A zero-edge target carries the same per-symbol `likely_unused` / `possible_extraction_gap` / `coverage_incomplete` caveat as `get_callers` |
+| `explain_change_impact` | `change.impact` counts distinct dependents outside the selected symbols. Direct means depth 1, indirect means depths 2 and 3. Module-level calls count as `file` entries. A verified parameter type counts its enclosing callable once. A plausible signature with one visible owner lists it at the type-use depth with `inferred_parameter_type: true` and `confidence_label: INFERRED`. These rows count toward `total_affected` and `inferred_count` before paging, but do not raise risk, supply test coverage or lead to more callers. `unverified_parameter_type` is informational, not a lower bound on its own. `complete` describes the search, not certainty about every binding. Aliases with no resolved edge can still be missed. Locals, parameters and value producers are not dependents merely because their values flow into a function. Target the enclosing declaration for impact or use `trace.flow` to inspect bindings. |
+| `change_contract` | With `risk_gate` enabled, review and acknowledge each load-bearing symbol and each symbol that a bounded caller scan or a failed published PageRank query could not clear (`ack:true` with the reviewed `symbols`). An unpublished PageRank generation is optional. A fresh acknowledgement preserves any evidence warning and clears only that symbol's gate. It cannot override a failed caller read or another blocking guard. |
 | `get_recent_changes` | Files/symbols changed since timestamp. Rows are clamped to the session workspace and narrowed further by `repo`/`project`/`scope`; each multi-repo row names its `repo` |
 | `edit_symbol` | Edit a symbol's source directly by ID — no Read needed. Line-ending tolerant: an LF-authored `old_source` matches a CRLF file (and vice versa) and the replacement adopts the file's endings (`eol_normalized: true` rides on the response). Optional `base_sha` content-hash guard refuses the write when the on-disk SHA has drifted; every success carries `new_sha` so the next edit can pipeline without re-reading |
 | `edit_file` | Edit any file (markdown, config, spec, template, source) by exact string replacement — accepts absolute paths or repo-rooted paths. Line-ending tolerant: an LF-authored `old_string` matches a CRLF file (and vice versa) and the replacement is written with the file's own endings (`eol_normalized: true` rides on the response). Same `base_sha` / `new_sha` drift guard. Kills Read-before-Edit for files not in the graph |
@@ -428,6 +577,22 @@ A real `safe_delete_symbol` (`dry_run:false`) does not count references while a 
 - **Whole-repository re-index.** While any repository is being rebuilt, the delete refuses at once with `reason:"reindex_in_flight"` and `repositories` naming the ones in flight.
 - **File re-index.** From the moment a re-index parks a file's incoming references until it has re-added the file's rows (one file, or a rename within one batch), a graph read can see the file half replaced. The delete takes its final reference count only while no file is in that window: it waits up to the relation wait (250 ms, or an earlier `wait_deadline`), and otherwise — or when such a window opens or closes during that count — refuses with `reason:"reindex_in_flight"`.
 - **References waiting to be bound again.** A re-index that changes a symbol (or replaces a Go module provider, or renames a JavaScript binding) parks the references bound to it on an unresolved placeholder until resolution binds them again, which for a watcher batch happens in a later catch-up. While a reference that was bound to the symbol, or to a cascade member, is still parked, the delete refuses with `reason:"references_pending_rebind"`, the parked count, and up to 20 of the parked call sites. Only references that were bound to that symbol count: an unresolved call that merely shares its name does not block the delete. The check also holds across a daemon restart that interrupts a re-index, because the parked edge keeps its previous target until resolution processes it. `force` overrides this check.
+
+An edit that names its target by symbol can arrive while an earlier edit of the same file is still publishing, when the file on disk declares the symbol but the graph does not hold it yet.
+
+- **`edit_symbol`, `move_symbol` and `batch_edit`'s `edit_symbol` op** resolve the target from the file's current contents and apply.
+- **`rename_symbol`, `safe_delete_symbol` and `inline_symbol`** also need the symbol's references, which are not published yet. They refuse with the retriable `symbol_edit_pending` error. The first group returns it too when the current contents cannot be read that way.
+- **The refusal writes nothing.** It names the earlier edit's `reindex_receipt` when one is known. In a batch, the failed item carries `error_code`, `retriable` and `reindex_receipt`, and the whole batch is aborted. Send it again with a new `transaction_id`: the same ID returns the aborted receipt.
+
+A symbol that the file does not declare still gets the plain `symbol not found`.
+
+On an automatic linked Git worktree, single-file `edit_symbol` (when called without `require_fresh`, `wait_deadline`, `require_complete`, non-source `capabilities`, editor buffer overlays, or `contract:` targets) verifies directly against the checkout's physical working copy instead of waiting on a pending worktree graph route:
+
+- **Canonical IDs and physical-only lookup.** Responses return canonical repo-prefixed `file` paths and `symbol` IDs, and `symbol not found` on that physical path omits fuzzy graph ID suggestions.
+- **Positional and embedded-script IDs.** Positional (`_L<n>`, `@<n>`, `@+<n>`, suffixed `doc:`), `#script:<line>`, and `TODO` symbol IDs remain editable when the indexed file bytes are unchanged, and fail closed with `symbol cannot be told apart from same-named declarations added or removed since the file was indexed` (or `symbol_edit_pending` when a pending receipt exists) once the file is cold or drifted on disk.
+- **Replaced worktree root on dry run.** `dry_run: true` on an automatic worktree whose root directory was replaced refuses with `view_read_only: checkout root was replaced`.
+- **Primary before-image guard.** `edit_symbol` commits on primary checkouts enforce the same pre-write before-image guard (`file changed since it was read — re-read and resubmit`, or `base_sha mismatch` when `base_sha` was supplied) as `edit_file` and `write_file`.
+- **Pending baseline delta reason.** On the first physical worktree edit (`edit_file`, `write_file`, or `edit_symbol`) before a pending file projection exists for that path, `file_view.delta_reason` reports `"baseline_graph_pending"` instead of comparing against the primary checkout's graph.
 
 `batch_edit`'s `move_file` and `delete_file` operate on a **whole file** of any language and rewrite nothing: no callers, no imports, no symbol analysis. They take a path selector, and source and destination must both resolve inside an indexed repository. A destination is never overwritten — an existing destination fails the transaction — and a symlink source or a destination path with any symlink component below the repository root is refused, so a lifecycle write cannot escape the repository. Optional `expected_sha256` pins the complete source bytes and fails the transaction on drift. The receipt records before/after digests per touched path, and a commit failure rolls every touched file back. Two batch paths that name one file are refused rather than given independent futures — a hard link, a case alias on a case-insensitive filesystem (which is what a case-only rename is), or a symlink and the file it points at. Two destinations that do not exist yet and whose names differ only by case or by Unicode normalisation (NFC versus NFD) — or that are the same name spelled through two paths to one directory — are refused on the same grounds, on every filesystem and even under a directory the batch would create: nothing on disk distinguishes them, so the batch cannot say which file was meant.
 
@@ -527,8 +692,8 @@ the durable transaction. The server allocates one if omitted and includes it in
 the success or `batch_transaction={...}` deadline response. Supply the ID
 before sending the edit if you need to recover from losing the entire reply.
 
-Clients can opt in with the tool argument `commit_evidence: "v1"` on `edit.batch`
-or `batch_edit`. Check the advertised enum first. Only the original committing
+Clients can request `commit_evidence: "v1"` or `commit_evidence: "v2"` on
+`edit.batch` or `batch_edit`. Check the advertised enum first. Only the original committing
 invocation receives `result._meta["gortex/commit_evidence"]`, even when graph
 publication is pending. **A deadline response carries no evidence**, even if
 the transaction subsequently commits. Previews, failures, rollback, status,
@@ -538,6 +703,8 @@ The envelope shares `version`, `transaction_id`, `disk_status` and, for linked
 worktrees, `checkout_id`, `checkout_incarnation` and `checkout_root` across its
 `files`. Each changed file has its resolved absolute `path`, `before_sha256` and
 `after_sha256` (empty for absence). No source text is returned in evidence.
+`version` echoes the requested version. In v2, optional `graph_status` mirrors
+the response at reply time. It is for display, not proof of the write.
 
 - `replacements` lists actual execution order, one entry per occurrence, including
   `replace_all`. `edit_index` indexes the original request array from zero. `offset`
@@ -553,6 +720,27 @@ worktrees, `checkout_id`, `checkout_incarnation` and `checkout_root` across its
   (the write committed but no replacement record was available). Skip these
   files unless you already have both verified images.
 
+For exact matches both versions use the request bytes verbatim. Version 1
+omits replacements for the entire file if any match needed line-ending
+normalization. In v2, each such `edit_file` or `edit_symbol` occurrence has
+an `eol` field. Exact occurrences never have it. To reverse a normalized match:
+
+1. Replace CRLF with LF **once** in both request fragments, preserving lone CRs.
+2. Restore each LF in the old fragment using `eol`: `lf` or `crlf` for a uniform
+   removed span, or `mixed` with `crlf_mask`. Only mixed spans have a mask.
+   Decode it as canonical padded standard Base64, one bit per LF, least
+   significant bit first in each byte. A set bit means CRLF; clear means LF.
+   The byte length is the LF count rounded up to whole bytes (eight LFs per
+   byte). Unused high bits are zero.
+3. Expand each LF in the new fragment to CRLF only if a strict majority of
+   the removed span's line endings were CRLF. Ties use LF. Check these actual
+   bytes against `inserted_bytes` and the file at `offset` before reversing.
+   Different occurrences of `replace_all` can have different lengths.
+
+If the original span cannot be reconstructed or the batch would exceed
+64 KiB of decoded masks, v2 reports `reason: "eol_normalized"` for the whole
+file instead of returning partial evidence.
+
 Query the original checkout with `change` operation `receipt` and
 `options.transaction_id`, or ask for batch status without edits. Neither lookup
 writes files or admits publication. If the journal was interrupted or
@@ -561,6 +749,15 @@ resume recovery or publication without repeating the source writes. Pending
 publication is still tracked and can finish on its own. A `failed` publication
 is terminal for that transaction; repair it separately with
 `workspace_admin` operation `reindex`.
+
+Once a batch commits, it can return `disk_status=committed` and
+`graph_status=pending` even during daemon startup, before the watcher is ready.
+For canonical batches, full ACK gives graph admission and publication a shared
+wait budget, and local ACK does not wait for publication unless the request
+sets `require_fresh`. A request that sets it uses the freshness deadline as
+its budget. Checkout batches return after ticket admission without waiting
+for publication. Check the same transaction ID for the final verdict; do not
+resend to make a pending batch finish.
 
 `physical_evidence` and `disk_status` answer different questions and compose:
 the first attests *what bytes* are on disk, the second whether the write
@@ -691,6 +888,61 @@ not a watcher's debounced attempt:
   `acknowledgement` counts `reindex_wait` as `not_applicable`, with a null
   duration.
 
+### Reading a symbol that a pending edit removed
+
+An edit can remove a declaration (delete, rename, move) while the indexed graph
+still holds it, between the edit's ACK and its graph publication. A source read
+of that symbol (`get_symbol_source`, or `read` with `operation:"source"`) in
+that window returns a typed error: `isError:true` with one text block holding
+
+```json
+{"error_code":"symbol_not_found","message":"symbol not found: <id>",
+ "data":{"id":"<id>","reason":"removed by pending edit",
+         "suggested_tools":["get_file_summary","search_symbols"],
+         "did_you_mean":["<candidate id>"]}}
+```
+
+The typed form appears when all of these hold: the edited file's view is live
+and matches the bytes on disk, that view no longer has the id, and the indexed
+graph still holds the exact id in that file within the caller's scope. The
+check reads the indexed graph under the request's own deadline, so a busy store
+makes it slower but does not change the answer. `did_you_mean` lists up to five
+nearby ids (after a rename it includes the new name) and is left out when there
+are none. The error is not retriable. A JSON body may also carry a `freshness`
+block; other output formats return the same body, because errors are not
+re-encoded.
+
+Every other definite miss is the plain one: an `isError` text reply whose
+first line is `symbol not found: <id>`, optionally followed on that line by
+` — did you mean: <ids>`. That covers a read after the edit is published, an id
+that never existed, a symbol outside the caller's scope, and a pending removal
+the server could not confirm because the indexed graph could not be read. (A
+read whose file view could not be built in time gets the retriable
+`file_view_pending` refusal instead; it is not an absence.) Treat both forms as
+the same definite absence: check `error_code` when the text is a JSON object,
+otherwise check the first line. `get_symbol` reports the same removal as
+non-error guidance (`condition:"symbol_not_found"`, `recoverable:true`), as it
+does for its plain miss.
+
+`batch_symbols` (and `read` with `operation:"symbols"`) keeps every failure on
+its own row so one missing or pending id never drops the rest of the batch.
+Both a plain miss and a pending-edit removal keep `"error":"symbol not found"`,
+`"error_code":"symbol_not_found"`, and `"retriable":false` (the row already
+carries `"id"`), so clients distinguish a confirmed removal by `"reason"`
+(`"removed by pending edit"`), `"suggested_tools"`
+(`["get_file_summary","search_symbols"]`), and optional `"did_you_mean"`.
+Transient per-row failures set `"retriable":true`: `"error_code":"file_view_pending"`
+(with `"reason":"projection_deferred"`) when that file's view was deferred, and
+`"error_code":"repo_loading"` while bulk query indexes are unavailable. When
+`include_source:true` encounters a deferred file on an existing symbol, that row
+keeps its metadata and sets `"source_state":"pending"` and
+`"source_reason":"external_write"` instead of `"source"`.
+
+CLI verbs (`gortex node`, `gortex call`) start the error message with the line
+`symbol not found: <id>` for both forms, in every output format. The plain
+form may add its ` — did you mean` suffix on that line; the typed form puts its
+JSON body on the next line.
+
 ## Agent-optimized (token efficiency)
 
 | Tool | Description |
@@ -723,7 +975,7 @@ Gortex captures every large tool response into a bounded per-session ring; these
 |------|-------------|
 | `get_communities` | Functional clusters (Louvain). Without `id`: list all. With `id`: members and cohesion for one community. Members and files are clamped to the session workspace; the partition is global, so a `repo`/`project`/`scope` narrowing is widened to the workspace and the response discloses it |
 | `get_processes` | Discovered execution flows. Without `id`: list all. With `id`: step-by-step trace. Clamped to the session workspace and narrowed further by `repo`/`project`/`scope` — out-of-scope steps are excised by subtree so the surviving chain keeps its real call shape |
-| `detect_changes` | Git diff mapped to affected symbols, plus a file-level view (`changed_files` / `file_changes` with added/modified/deleted/renamed) that stays populated for changes carrying no indexed symbol. Untracked and ignored files are not observed — every scope reads `git diff`. When Git cannot discover a repository from a plain folder, detect answers `not_a_git_repository` with a hint to `change(operation:"ranges")`, which reads the graph. |
+| `detect_changes` | Git diff mapped to affected symbols, plus a file-level view (`changed_files` / `file_changes` with added/modified/deleted/renamed) that stays populated for changes carrying no indexed symbol. Optional `path` (`change.detect` → `target.file`) selects one file, including both sides of a rename. `unstaged` and `all` include non-ignored untracked files; `staged` and `compare` use tracked diff entries only. When Git cannot discover a repository from a plain folder, detect answers `not_a_git_repository` with a hint to `change(operation:"ranges")`, which reads the graph. |
 | `index_repository` | Index or re-index a repository path |
 | `reindex_repository` | Incrementally re-index a tracked repository — whole-root, or scoped to an optional `paths` subset. Multi-repo aware |
 | `contracts` | API contracts. `action: "list"` (default): detected HTTP/gRPC/GraphQL/topics/WebSocket/env/OpenAPI. `action: "check"`: orphan providers/consumers |
@@ -733,11 +985,13 @@ Gortex captures every large tool response into a bounded per-session ring; these
 
 `detect_changes` and `explain_change_impact` wait up to 250 ms for edits in the answer's relation scope: the symbols' files, their callers, files naming the symbols, and the diff's changed files. Edits outside that scope do not delay the answer. Pending or failed edits return the usual analysis with `complete:false`, `graph_freshness:pending|failed`, `freshness_scope:relations`, `pending_files` (at most 16), and `pending_file_count`; failures include a recovery hint. Every answer reports `barrier_wait_ms`. An earlier `wait_deadline` shortens the wait; `require_fresh:true` instead waits until its request deadline and returns an error if the scope is still lagging. `wait_deadline` also bounds the impact walk's wait for a graph publication in flight: a walk still waiting at the deadline (or at its own 3 s budget when none is given) answers with what it read, `complete:false`, `graph_freshness:pending` and `reason:publication_in_flight`, or with an error under `require_fresh:true`. Text answers begin with `relations: pending|failed (N files)`; GCX preserves `GCX1` on line 1 and puts the relations comment on line 2. Stop and post-edit briefings bound detection to 300 ms and report pending relations instead of silently omitting the briefing. An opt-in absolute RFC3339 `answer_deadline` makes `detect_changes` answer by that time even when the full answer is not ready, with `files_pending:true`, `complete:false` and the `repo_root` it diffs instead of a file list, cancelling the full run; the briefings set it after their `wait_deadline`.
 
+`detect_changes` carries a completeness envelope on normal answers: `complete` (on the full answer the same rule as `explain_change_impact`, `!lower_bound`, narrowed by every phase that ran out of time; `true` on an empty symbol set only when every changed file was joined; `false` on the file-only answer), `timings_ms` (`freshness`, `git_diff`, `lower`, `impact`, `memberships`, `serialize`), and `counts` (`repos`, `hunks`, `files`, `seed_symbols`, `affected`). When impact ran it adds `truncated`, `lower_bound`, `boundaries` (at most 16), `reach_mode` (`index` or `live_walk`) and `enrichment` (`complete`, `partial` or `unavailable` community and process labels). When reachability analysis is skipped, including on zero-symbol and file-only answers, the response omits `reach_mode`. Each phase gets the smaller of its fixed cap and a share of what is left of the request deadline minus a 2 s reserve (git 40 % up to 30 s, symbol lowering 25 % up to 30 s, impact 25 % up to 3 s, memberships the rest). An earlier `answer_deadline` also bounds phases after the Git diff, with a shorter serialization reserve when needed. If the answer timer fires first, the outer fallback still reports `files_pending:true` without `timings_ms` or `counts`. A phase that runs out answers with what it has: lowering returns the symbols joined so far with `lowering_truncated:true` and `unjoined_files` (at most 32), and an empty prefix reports `risk:UNKNOWN`, never `NONE`; impact returns a truncated lower bound; memberships return `enrichment:unavailable`. Each of these sets `complete:false`. A git diff that runs out stays a tool error, and so does a caller's cancel. `diff_context` and `pr_review_context` share one impact budget across their per-file risk tiers: files it does not reach score `UNKNOWN`, and incomplete impact is reported with `complete:false`. In PR context, an incomplete impact result cannot pass its gate.
+
 ## Proactive safety
 
 | Tool | Description |
 |------|-------------|
-| `verify_change` | Check proposed signature changes against callers and interface implementors. In every language, `clean` is false if there are violations or verification errors (for example, an unknown symbol ID). Rust counts explicit arguments, excluding `self`; `errors` identifies signatures whose arity is unknown. |
+| `verify_change` | Check proposed signature changes against callers and interface implementors. In every language, `clean` is false if there are violations or verification errors (for example, an unknown symbol ID). Rust counts explicit arguments, excluding `self`; `errors` identifies signatures whose arity is unknown, which in every language includes a missing one, and no violation is derived from them. |
 | `check_guards` | Evaluate project guard rules (`.gortex.yaml`) against changed symbols |
 | `audit_agent_config` | Scan CLAUDE.md / AGENTS.md / `.cursor/rules` / `.github/copilot-instructions.md` / `.windsurf/rules` / `.antigravity/rules` for stale symbol references, dead file paths, and bloat — validated against the live graph. Only files inside the indexed repositories are read; cited paths outside them are listed under `unchecked_paths` instead of being checked for existence |
 
@@ -747,7 +1001,7 @@ Gortex captures every large tool response into a bounded per-session ring; these
 |------|-------------|
 | `analyze` | Unified graph analysis dispatcher. `kind` ∈ `dead_code`, `hotspots`, `cycles`, `would_create_cycle`, `connectivity_health`, `todos`, `blame`, `coverage`, `coverage_gaps`, `coverage_summary`, `stale_code`, `stale_flags`, `ownership`, `releases`, `cgo_users`, `wasm_users`, `orphan_tables`, `unreferenced_tables`, `channel_ops`, `goroutine_spawns`, `field_writers`, `race_writes`, `unclosed_channels`, `unsafe_patterns`, `health_score`, `impact`, `annotation_users`, `config_readers`, `env_var_users`, `sql_call_sites`, `fixes_history`, `edge_audit`, `domain`, `named`, `tests_as_edges`, `clusters`, `event_emitters`, `pubsub`, `string_emitters`, `error_surface`, `log_events`, `sql_rebuild`, `external_calls`, `routes`, `models`, `components`, `k8s_resources`, `images`, `kustomize`, `cross_repo`, `dbt_models`, `synthesizers`, `resolution_outcomes`. `clusters` takes an `algorithm` arg (`leiden` / `louvain` / `spectral`). `impact` takes an optional `target` (`{symbol}` or `{file}`): with one it ranks that target's blast radius — the target row first, then its transitive dependents with their `depth` — and reports the closure width plus whether it is exact; without one it ranks the whole repo. An unresolvable target is a structured error, never a silent fall-back to the repo-wide ranking. `synthesizers` rolls up every framework-dispatch-synthesized edge by the pass that produced it; `resolution_outcomes` classifies unresolved call/reference edges by why the resolver gave up (`ambiguous_multi_match` / `candidate_out_of_scope` / `cross_language_only` / `stub_only` / `no_definition`) |
 | `find_clones` | Near-duplicate function/method clusters from the MinHash + LSH `similar_to` layer; `dead_only: true` finds dead duplicates of live code |
-| `index_health` | Health score, parse failures, stale files, language coverage, tracked-repo path liveness (`tracked_repo_paths_ok` + `missing_repo_paths` — a repo whose directory was deleted still holds its registration and silently drops out of workspace-wide answers), per-(repo, provider) semantic-enrichment lifecycle (`semantic_enrichment`: running / completed / partial / abandoned / failed with edge counts, plus a `semantic_enrichment_ok` rollup) — a green file count with a `partial` enrichment state means LSP-tier edges are incomplete. `path_liveness` asks the same question one level down, per file: it stats the paths the graph itself claims and reports how many indexed files no longer exist on disk (`orphan_files` / `orphan_rate` / `orphans_by_repo`, sampled with `truncated: true` past 20k files). `stale_files` only covers files the daemon still tracks, so a deletion it never witnessed shows up here and nowhere else; a non-zero `orphan_files` caps `health_score`. On a SQLite-backed daemon a `planner_stats` object reports the query planner's own view of the store: `nodes` / `edges` carry `believed` (the leading token of the index's `sqlite_stat1` row) against `actual_from_counters` (the `repo_index_state` counter sum across ALL view generations, flagged by `counters_known`; no counter row describes the external-call bucket or nodes carrying no repo prefix, and a leftover empty-prefix row on a store that later became multi-repo is summed on top of the per-repo rows, so the pair is an approximation of index cardinality and a difference between the two is not a measured discrepancy), `receivers` carries a `bounded: true` LIMIT-capped probe of the Go receiver index plus `complete` (false means the probe stopped at its cap, so `actual` is a lower bound and must not be compared with `believed`) and is omitted entirely when the receiver index is not in the schema — a bulk load has dropped it, or this store never had it, and a `believed: 0` there would read as the poisoned near-zero row rather than as an absent index. `stale` says whether the graph has outgrown what the planner believes — which can invert join order on receiver/edge queries — while `reason` names every verdict, staleness or not: `bulk_window_active` is why a cold load in progress reports zeros, and `dense_indexes_missing` means a cold load closed without rebuilding some of its dense indexes (typically because the volume filled up during the final index rebuild): `dense_indexes_missing` in the same object names them, lookups that use them scan until they are back, and the store rebuilds them in the background once its volume has free space at least the size of the store (a daemon restart also rebuilds them). `last_refresh_at` / `last_refresh_reason` appear once this process has rebuilt them. The field is read-only: statistics refresh at the next repository index, commit/HEAD move, whole-graph resolve or generation build, never from reading this payload — and that refresh is cooperative, so a busy writer, a spent per-pass budget or a per-index timeout defers the rest of the work to the following boundary (which resumes where the last one stopped) rather than stalling the pipeline that noticed |
+| `index_health` | Health score, parse failures, stale files, language coverage, tracked-repo path liveness (`tracked_repo_paths_ok` + `missing_repo_paths` — a repo whose directory was deleted still holds its registration and silently drops out of workspace-wide answers), per-(repo, provider) semantic-enrichment lifecycle (`semantic_enrichment`: running / completed / partial / abandoned / failed with edge counts, plus a `semantic_enrichment_ok` rollup) — a green file count with a `partial` enrichment state means LSP-tier edges are incomplete. `work_outstanding` lists durable records of unfinished work: a configured repository, loaded or not, whose re-index or first index was cut short, or whose deferred passes (`resolve`, `contracts`, `enrich`) have not run, plus the workspace passes a startup still owes (empty `prefix`). Each entry carries `kind`, `phase`, `passes`, `attempts`, `recovery_stopped` and a one-line `summary`. While an entry is present, that repository's graph is not what its freshness row claims. The field is read on every call outside the 30 s cache and omitted when nothing is outstanding. `path_liveness` asks the same question one level down, per file: it stats the paths the graph itself claims and reports how many indexed files no longer exist on disk (`orphan_files` / `orphan_rate` / `orphans_by_repo`, sampled with `truncated: true` past 20k files). `stale_files` only covers files the daemon still tracks, so a deletion it never witnessed shows up here and nowhere else; a non-zero `orphan_files` caps `health_score`. On a SQLite-backed daemon a `planner_stats` object reports the query planner's own view of the store: `nodes` / `edges` carry `believed` (the leading token of the index's `sqlite_stat1` row) against `actual_from_counters` (the `repo_index_state` counter sum across ALL view generations, flagged by `counters_known`; no counter row describes the external-call bucket or nodes carrying no repo prefix, and a leftover empty-prefix row on a store that later became multi-repo is summed on top of the per-repo rows, so the pair is an approximation of index cardinality and a difference between the two is not a measured discrepancy), `receivers` carries a `bounded: true` LIMIT-capped probe of the Go receiver index plus `complete` (false means the probe stopped at its cap, so `actual` is a lower bound and must not be compared with `believed`) and is omitted entirely when the receiver index is not in the schema — a bulk load has dropped it, or this store never had it, and a `believed: 0` there would read as the poisoned near-zero row rather than as an absent index. `stale` says whether the graph has outgrown what the planner believes — which can invert join order on receiver/edge queries — while `reason` names every verdict, staleness or not: `bulk_window_active` is why a cold load in progress reports zeros, and `dense_indexes_missing` means a cold load closed without rebuilding some of its dense indexes (typically because the volume filled up during the final index rebuild): `dense_indexes_missing` in the same object names them, lookups that use them scan until they are back, and the store rebuilds them in the background once its volume has free space at least the size of the store (a daemon restart also rebuilds them). `last_refresh_at` / `last_refresh_reason` appear once this process has rebuilt them. The field is read-only: statistics refresh at the next repository index, commit/HEAD move, whole-graph resolve or generation build, never from reading this payload — and that refresh is cooperative, so a busy writer, a spent per-pass budget or a per-index timeout defers the rest of the work to the following boundary (which resumes where the last one stopped) rather than stalling the pipeline that noticed |
 | `get_symbol_history` | Symbols modified this session with counts; flags churning (3+ edits) |
 The `analyze` dispatcher also accepts a set of **facade-aliased kinds** that route to the captured legacy handler instead of the dispatcher switch: `processes` → `get_processes`, `communities` → `get_communities`, `contracts` → `contracts`, `architecture` → `get_architecture`, `clones` → `find_clones`, `health` → `audit_health`, `inspections` → `run_inspections`, `recent_changes` → `get_recent_changes`, and the other entries of the facade analyze migration table (see `mcp-facade-v1.md`). These aliases are **surface-independent**: they work for client (facade-v1), explicitly legacy-preset, and session-less HTTP callers alike, with no `tools_search` promotion — the HTTP dashboard endpoints depend on this under the `core`/`defer` default.
 
@@ -769,12 +1023,14 @@ The in-graph coverage tools above (`analyze kind=coverage*`, `index_health` lang
 
 ## PR review
 
-A graph-grounded pull-request review surface. The forge-data tools self-serve PR data via the daemon's own forge client (needs `GH_TOKEN` / `GITHUB_TOKEN` in the daemon environment), or accept caller-supplied data to skip the network; all are read-only. The review gate is AST-grounded — the deterministic correctness rulepack runs over the changeset and a graph-grounding pass drops false positives, with an opt-in LLM fold-in. The CLI exposes the same surface as `gortex prs` / `gortex review` ([cli.md](cli.md#pull-request-review)).
+The `pr` tools read PR data using the daemon's `GH_TOKEN`, then `GITHUB_TOKEN`, then (only with `GORTEX_USE_GH_AUTH=1`) its GitHub CLI login. Run `gh auth login` and start or restart the daemon under the same OS account with `gh` on `PATH` or a trusted absolute `GORTEX_GH_PATH`. These are operator settings, not tool arguments. Authorized clients can also use those credentials to post comments through an explicit `publish_review` call (legacy `post_review`). Supply PRs and changed files to avoid GitHub and `gh` lookups; see [authentication and offline inputs](actions/README.md#providing-a-github-token-to-the-daemon).
+
+The review gate is AST-grounded — the deterministic correctness rulepack runs over the changeset and a graph-grounding pass drops false positives, with an opt-in LLM fold-in. The CLI exposes the same surface as `gortex prs` / `gortex review` ([cli.md](cli.md#pull-request-review)).
 
 | Tool | Description |
 |------|-------------|
 | `list_prs` | List a repo's PRs with a one-shot review-state classification — a state label (DRAFT / BASE_MISMATCH / CHANGES_REQUESTED / APPROVED / STALE / READY), a normalized CI rollup (NONE / FAILURE / PENDING / SUCCESS), and merge blockers. Pass `prs` to classify an already-fetched set with no network call |
-| `get_pr_impact` | Graph-joined blast radius + risk score for one PR — maps the PR's changed files to symbols, scores five risk axes (blast-radius flow, caller fan-in, coverage gap, security keywords, community span), groups the affected surface by community and caller/test file. `receipt: true` emits a privacy-safe review receipt |
+| `get_pr_impact` | Maps PR files to changed symbols and groups affected callers and tests. Locals and parameters remain in the change inventory but do not increase blast radius, caller fan-in, coverage debt or community span. Security checks still consider all changed names and paths. `receipt: true` emits a privacy-safe review receipt; `review-impact` means the impact assessment is incomplete. |
 | `triage_prs` | Rank a repo's open PRs by graph-derived review priority — `get_pr_impact` per PR ordered by composite risk (deterministic; `use_llm` re-ranks with one compact LLM pass + per-PR rationale). Decides which PR to review first |
 | `pr_risk` | PR-level composite risk score for a set of changed symbols — five 0-100 axes into one score + a LOW/MEDIUM/HIGH/CRITICAL level and an ordered `review_priorities` list. Pass `ids` (mapped symbol IDs) or `base` (a git ref — changed set from the diff) |
 | `conflicts_prs` | Surface merge-order conflict risk — maps each open PR to the graph communities it touches and reports the communities touched by more than one PR, with colliding PR numbers, a suggested safe merge order, and a conflict-risk score. Plan a merge train that minimises rebases |
@@ -864,14 +1120,14 @@ The view is resolved before the session's overlay is prepared, so pushed editor 
 
 ### Freshness rider
 
-Every view-aware response says which view answered, in the same `freshness` block file-drift provenance already uses. It always rides on the response envelope's `_meta`, and is additionally merged into the payload where the wire format has a home for it — into a JSON object's own `freshness`, or into a GCX header's meta channel — so a client that reads only the payload still sees it. Shapes with no structural home (TOON, the one-line text form, a diagram) carry it on the envelope alone. An empty field is omitted.
+Every view-aware response says which view answered, in the same `freshness` block file-drift provenance already uses. It always rides on the response envelope's `_meta`, and is additionally merged into the payload where the wire format has a home for it — into a JSON object's own `freshness`, into a GCX header's meta channel, or as a leading `view:` header line on line-addressable `text` `read_file`/`search_text` responses (preceded by `declarations: pending (N files)` when a worktree route is behind) — so a client that reads only the payload still sees it. Shapes with no structural home (TOON, other plain-text responses, diagrams) carry it on the envelope alone. An empty field is omitted.
 
 | Field | Meaning |
 |---|---|
 | `requested_view` | the selector the caller sent, rendered as `kind` plus its payload — `auto`, `base:<graph-id>`, `worktree:<checkout-id>`, `git_ref:<ref>` or `git_ref:<graph-id>:<ref>` |
 | `actual_view` | what served the request — a selector string, or the view fingerprint when the server pinned one |
 | `exact` | whether `actual_view` is the view that was requested |
-| `fallback_reason` | why it is not; set exactly when `exact` is false |
+| `fallback_reason` | why it is not; set exactly when `exact` is false. `source_body_pending` means the selected view returned an incomplete source reply without source bytes. The view identity can stay the same. |
 | `view_fingerprint` | identity of the content that answered — the authority half of every `gortex-view://` URI in the same response |
 | `requested_ref` / `resolved_ref` / `resolved_commit` / `resolved_tree` | the ref or object id the selector named, and what it resolved to when the request was served (`resolved_ref` is empty for a `commit` selector) |
 | `build_token` | an in-progress build the caller can poll |
@@ -905,6 +1161,12 @@ Selector and freshness behavior depends on whether the request needs source byte
 | File read with a nonempty `context.keep`, or explicit graph capability requirements | With strict freshness | Uses graph selection and freshness rules above; a dedicated checkout's unsupported graph request remains `capability_unavailable`. |
 
 For dedicated/base graph reads, remove `require_fresh` (and its `wait_deadline`) to read the indexed graph. Selecting `base` alone does not make that graph working-copy fresh. The same consistency controls are accepted inside a facade request's `options` object. Scope, checkout accessibility, catalog failures, and primary readiness are checked before disclosing an unsupported worktree capability.
+
+For live source searches (`search.text` and lexical `search.symbols`), read `source_evidence.coverage` before treating zero matches as evidence of absence. `complete` means both admission walks agreed over a nonempty eligible scope and every searched file was independently verified (`corpus_complete:true`). `no_eligible_files` means nothing was searched; `excluded_by_policy` means the requested path spelling is excluded, **not** that the file exists. `limit_reached` is a verified checkout page cut by the result limit, with the limit fields and `count_is_exact:false`; it is not complete coverage. `partial` means the checkout scan or proof was interrupted (`partial_reason:"deadline_exceeded"`) or oversized text was skipped (`partial_reason:"oversized_file"`). A partial result sets `count_is_exact:false`, returns only a verified prefix of matches when there are hits, and **a partial zero never establishes absence**; `corpus_complete` is false in every partial case. `verified` means at least one checkout file was independently verified (not merely opened or read provisionally); `files_scanned` counts checkout text files actually searched, including empty text files but excluding binaries, oversized skips, interrupted files and verification-only reads. Separately granted files have their own `grant_evidence`: their rows are per-file verified, `files_scanned` is separate from the checkout count, and a deadline that stops grant work marks `grant_evidence.coverage:"partial"` with `partial_reason:"deadline_exceeded"` and `count_is_exact:false` instead of claiming unprocessed grants were verified or absent. `verified_per_file` covers the returned grant evidence, not unprocessed grants. If grant discovery is interrupted before eligibility is known, `partial_note` and `count_is_exact:false` report incomplete coverage without a `grant_evidence` claim.
+
+When a live source search exceeds its file or byte resource budget and falls back to indexed search, the fallback freshness wait uses the remaining original deadline, including the default deadline when none was explicitly supplied. It does not receive a new wait budget. A late fallback may therefore have little or no time left to wait for publication.
+
+`search.files` searches indexed names and authorized file grants, not the filesystem. On a miss, `coverage:no_indexed_files` means no file names were available in scope. `query_path_excluded_by_policy:true` qualifies the literal repository-relative spelling of a name query, not all possible substring matches. Neither field proves a file exists or is missing on disk.
 
 Defaults that were not required are still evaluated and reported under `degraded_capabilities`. A request the base corpus serves is exempt: the base is a plain whole index with no producer rows to read.
 
@@ -987,7 +1249,7 @@ Editor extensions push in-flight (unsaved) buffers as **overlays**. Gortex compo
 | `overlay_drop_branch` | Delete a named branch — refuses to drop the active branch or the implicit `main` |
 | `compare_branches` | Run `find_usages` / `get_callers` / `get_call_chain` / `get_dependencies` / `get_dependents` against two branches and report each side plus the delta |
 
-HTTP transport mirrors the surface at `/v1/overlay/sessions/*`. The `/v1/tools/<name>` entry point resolves the caller's real session identity from `Mcp-Session-Id` (preferred) or `?session_id=` — this identity drives every per-session subsystem: tool-policy gating, token-stats accounting, notes/memory scoping, and so on. `X-Gortex-Overlay-Session`, when present, is a narrower, independent override that scopes *only* overlay state to a different cohort id than the caller's own session (e.g. a CI harness orchestrating several overlay scopes from one connection) — it never substitutes for the real session identity anywhere else. Overlays are bound to their cohort id; the synchronous drop-on-disconnect only fires for a cohort that matches its own MCP transport session (`ReleaseSession` drops by session id) — a cohort explicitly named via `X-Gortex-Overlay-Session` lives until the idle TTL regardless of the owning connection's lifetime. Idle TTL is a fail-safe (default 30 m, configurable via `GORTEX_OVERLAY_IDLE_TTL`); every tool call against a live overlay refreshes it.
+HTTP transport mirrors the surface at `/v1/overlay/sessions/*`. The `/v1/tools/<name>` entry point resolves the caller's real session identity from `Mcp-Session-Id` (preferred) or `?session_id=` — this identity drives every per-session subsystem: tool-policy gating, token-stats accounting, notes/memory scoping, and so on. `X-Gortex-Overlay-Session`, when present, names an overlay cohort *within* the caller's own session (e.g. a CI harness orchestrating several overlay scopes from one connection) and scopes *only* overlay state — it never substitutes for the real session identity anywhere else. The session id is the capability and the cohort is a name under it: cohort state is stored under `<session-id>/<cohort>`, so naming the same cohort from another session reaches a different, empty overlay, never the first session's. The header is refused unless the request also carries a session id the daemon minted and still holds: with no session id the response is HTTP 400 `overlay_cohort_requires_session`, and with an unknown, expired, or ended one it is HTTP 404 `overlay_cohort_session_unknown`; a refused request creates no session and no overlay state. A cohort name is 1–64 letters, digits, `.`, `_` or `-`, starting with a letter or digit; any other name, in particular one containing `/`, gets HTTP 400 `overlay_cohort_invalid`. (The `gortex mcp --server-api` surface mints no MCP sessions, so it refuses every cohort.) Without the header, overlay state binds to the bare session id exactly as before. When the MCP session ends, `ReleaseSession` drops its own overlay and every `<session-id>/*` cohort it owns. One caveat: a request that passed the session check just before the session ended can still recreate its overlay or cohort after the drop; that state then lives until the idle TTL. A session's `/v1` calls do not refresh the MCP session's own idle timeout, so a harness that drives only `/v1` sees its session (and with it its cohorts) expire after the MCP idle window and then gets HTTP 404 `overlay_cohort_session_unknown`; keep the `/mcp` session alive or open a new one. The `/v1/overlay/sessions/*` routes stay bound to a session id and take no cohort: an id containing `/` (including an escaped `%2F`) is refused with HTTP 400, as is `POST /v1/overlay/sessions` with such a `session_id`. The same holds for `pr_review_context`'s explicit `session_id`; to simulate on a cohort, name it with the header instead. Idle TTL is a fail-safe (default 30 m, configurable via `GORTEX_OVERLAY_IDLE_TTL`); every tool call against a live overlay refreshes it.
 
 ## Speculative execution
 
@@ -996,7 +1258,9 @@ Built on the same shadow-graph substrate, `preview_edit` and `simulate_chain` an
 | Tool | Description |
 |------|-------------|
 | `preview_edit` | Single-shot WorkspaceEdit → impact report. Optional `diagnostics: false` skips the LSP round-trip. `inherit_overlay: true` layers on top of the caller's current overlay |
-| `simulate_chain` | Ordered sequence of WorkspaceEdits applied in order with per-step impact + cumulative rollup + per-step diagnostics delta. `stop_on_error: true` (default) aborts on the first new ERROR-severity diagnostic. `keep: true` promotes the final simulated state into a real overlay session bound to the caller |
+| `simulate_chain` | Ordered sequence of WorkspaceEdits with per-step impact, cumulative rollup and per-step diagnostics delta. `stop_on_error: true` (default) stops on the first new ERROR-severity diagnostic. `keep: true` promotes the last reported step into a real overlay session bound to the caller |
+
+For a valid edit, incomplete analysis does not discard observed breakage, diagnostics or the simulated overlay. Check `complete` and `incomplete_reasons` before treating empty results as safe. A partial impact reports `lower_bound: true`; `assessed: false` means no impact count was established. Invalid edits, unsafe paths, inconsistent overlay construction and request cancellation still stop the simulation.
 
 ## MCP resources (18)
 

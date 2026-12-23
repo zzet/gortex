@@ -1,0 +1,3 @@
+package mcp
+
+const exploreLongIgnoreTask = `Hidden files whitelisted by an ancestor .ignore file are not searched when "." is passed as the directory argument to ripgrep (but are found when no argument is given, or "./." is given). This relates to how paths are canonicalized/parsed and how the ignore/ancestor-parent logic determines the "root" for computing ancestor .ignore whitelist rules, likely in the ignore crate's directory traversal or the path argument handling in core (hiargs/paths). Need the exact file/function responsible for treating "." specially versus other paths when building parents/ancestors for gitignore matching.`

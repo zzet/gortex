@@ -1,3 +1,5 @@
+//go:build !gortex_mcp_sharded || gortex_mcp_shard2
+
 package mcp
 
 import (
@@ -23,14 +25,6 @@ import (
 // miss every mark that cycle made in between (cycle_started, admitted). The
 // tests below make the "in between" deterministic: the fake admission plays
 // the coordinator's demand-woken cycle before it returns.
-
-func publicationOffsets(snapshot indexer.PublicationPhaseSnapshot) map[indexer.PublicationPhase]int64 {
-	out := map[indexer.PublicationPhase]int64{}
-	for _, phase := range snapshot.Phases {
-		out[phase.Phase] = phase.OffsetNS
-	}
-	return out
-}
 
 // wakingCheckoutMutation admits like the coordinator: it binds the context's
 // record to the ticket, then — before returning — runs the cycle the demand
@@ -271,6 +265,7 @@ func TestWorktreeEditPublicationRecordTimesTheCommitSubPhases(t *testing.T) {
 			cwd := fixture.worktree
 			written := fixture.edit(t, cwd, map[string]any{
 				"path": "repo/edit.go", "old_string": "func New() {}", "new_string": "func SubPhasedInWorktree() {}",
+				"require_fresh": true,
 			})
 			require.False(t, written.IsError, viewResultText(t, written))
 			fixture.awaitMutation(t, cwd, written)
@@ -319,4 +314,41 @@ func TestWorktreeEditPublicationRecordTimesTheCommitSubPhases(t *testing.T) {
 			}
 		})
 	}
+	t.Run("physical_edit_timeline", func(t *testing.T) {
+		fixture := newRealCheckoutMutationFixture(t)
+		cwd := fixture.worktree
+		written := fixture.edit(t, cwd, map[string]any{
+			"path": "repo/edit.go", "old_string": "func New() {}", "new_string": "func PhysicalPhasedInWorktree() {}",
+		})
+		require.False(t, written.IsError, viewResultText(t, written))
+		fixture.awaitMutation(t, cwd, written)
+
+		var snapshot indexer.PublicationPhaseSnapshot
+		require.Eventually(t, func() bool {
+			for _, record := range indexer.DefaultPublicationPhases().Snapshot(fixture.checkoutID) {
+				if record.Source == indexer.PublicationSourceMCPEdit && record.Terminal {
+					snapshot = record
+					return true
+				}
+			}
+			return false
+		}, 20*time.Second, 10*time.Millisecond, "the physical edit's record never closed")
+		offsets := publicationOffsets(snapshot)
+		order := []indexer.PublicationPhase{
+			indexer.PublicationReceived, indexer.PublicationMutationLocked, indexer.PublicationMutationAdmitted,
+			indexer.PublicationViewResolved, indexer.PublicationHandlerStarted, indexer.PublicationParseGated,
+			indexer.PublicationWriteValidated, indexer.PublicationRouteWithdrawn,
+			indexer.PublicationDiskWriteStarted, indexer.PublicationReceiptCommitted, indexer.PublicationTicketCaptured,
+			indexer.PublicationTicketEnqueued,
+		}
+		previous := int64(-1)
+		for _, phase := range order {
+			offset, ok := offsets[phase]
+			require.True(t, ok, "the physical edit's record lacks %s: %+v", phase, snapshot.Phases)
+			require.GreaterOrEqual(t, offset, previous, "%s precedes the phase before it: %+v", phase, snapshot.Phases)
+			previous = offset
+		}
+		require.NotContains(t, offsets, indexer.PublicationViewSelected, "physical edit must skip view materialization selection")
+		require.NotContains(t, offsets, indexer.PublicationWriteSampled, "physical edit must skip whole-worktree git status sampling")
+	})
 }

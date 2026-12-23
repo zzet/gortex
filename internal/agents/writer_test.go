@@ -117,6 +117,26 @@ func TestMergeJSON_DryRunNeverWritesBackup(t *testing.T) {
 	}
 }
 
+// TestMergeJSON_NullFileIsAnEmptyObject: a file holding only `null` decodes
+// to a nil map, and merging into it panicked with "assignment to entry in
+// nil map". It is merged like an empty file, without a backup.
+func TestMergeJSON_NullFileIsAnEmptyObject(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "mcp.json")
+	if err := os.WriteFile(path, []byte("null\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	add := func(root map[string]any, _ bool) (bool, error) {
+		return UpsertMCPServer(root, "gortex", DefaultGortexMCPEntry(), ApplyOpts{}), nil
+	}
+	a, err := MergeJSON(io.Discard, path, add, ApplyOpts{})
+	if err != nil || a.Action != ActionMerge {
+		t.Fatalf("merge into a null file: action %q, err %v", a.Action, err)
+	}
+	if _, err := os.Stat(path + ".bak"); !os.IsNotExist(err) {
+		t.Errorf("a null file must not be backed up as malformed (err=%v)", err)
+	}
+}
+
 func TestMergeJSONCreatesMergesAndSkipsIdempotent(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "mcp.json")

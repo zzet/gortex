@@ -3,8 +3,13 @@
 package platform
 
 import (
+	"bufio"
+	"errors"
+	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"strings"
 	"sync"
 	"syscall"
 	"testing"
@@ -60,11 +65,148 @@ func TestRemoveFileRetriesPastLongSharingViolation(t *testing.T) {
 	}
 }
 
-func TestTransientSharingErrorIncludesMappedFile(t *testing.T) {
-	if !transientSharingError(&os.PathError{Op: "rename", Path: "held.txt", Err: windows.ERROR_USER_MAPPED_FILE}) {
-		t.Fatal("ERROR_USER_MAPPED_FILE should be retried")
+func TestRemoveFileGuardedRechecksAfterSharingDelay(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "stage")
+	if err := os.WriteFile(path, []byte("owned"), 0o600); err != nil {
+		t.Fatal(err)
 	}
-	if transientSharingError(&os.PathError{Op: "rename", Path: "missing.txt", Err: windows.ERROR_FILE_NOT_FOUND}) {
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	held := openExclusiveNoDelete(t, path)
+	defer func() {
+		if held != syscall.InvalidHandle {
+			_ = syscall.CloseHandle(held)
+		}
+	}()
+	checks := 0
+	err = RemoveFileGuarded(root, "stage", func() error {
+		checks++
+		switch checks {
+		case 1:
+			return nil
+		case 2:
+			if err := syscall.CloseHandle(held); err != nil {
+				t.Fatal(err)
+			}
+			held = syscall.InvalidHandle
+			if err := os.Rename(path, path+"-owned"); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(path, []byte("foreign"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		default:
+			t.Fatal("retried a refused cleanup")
+		}
+		return windows.ERROR_ACCESS_DENIED
+	})
+	if err != windows.ERROR_ACCESS_DENIED || checks != 2 {
+		t.Fatalf("cleanup = %v after %d checks", err, checks)
+	}
+	if data, err := os.ReadFile(path); err != nil || string(data) != "foreign" {
+		t.Fatalf("foreign stage after cleanup: %q, %v", data, err)
+	}
+}
+
+func TestTransientSharingErrorIncludesMappedFile(t *testing.T) {
+	for _, code := range []syscall.Errno{
+		windows.ERROR_SHARING_VIOLATION,
+		windows.ERROR_LOCK_VIOLATION,
+		windows.ERROR_USER_MAPPED_FILE,
+	} {
+		err := &os.PathError{Op: "rename", Path: "held.txt", Err: code}
+		if got := classifyTransientFileError(err); got != transientFileErrorSharing {
+			t.Fatalf("code %d classified as %v, want sharing", code, got)
+		}
+		if !transientSharingError(err) {
+			t.Fatalf("code %d should be retried", code)
+		}
+	}
+	accessErr := &os.PathError{Op: "rename", Path: "held.txt", Err: windows.ERROR_ACCESS_DENIED}
+	if got := classifyTransientFileError(accessErr); got != transientFileErrorAccessDenied {
+		t.Fatalf("ERROR_ACCESS_DENIED classified as %v, want access denied", got)
+	}
+	if !transientSharingError(accessErr) {
+		t.Fatal("ERROR_ACCESS_DENIED should be retried")
+	}
+	notFoundErr := &os.PathError{Op: "rename", Path: "missing.txt", Err: windows.ERROR_FILE_NOT_FOUND}
+	if transientSharingError(notFoundErr) {
 		t.Fatal("ERROR_FILE_NOT_FOUND should not be retried")
+	}
+}
+
+const holdFileHelperEnv = "GORTEX_TEST_HOLD_SHARING_FILE"
+
+func TestHelperHoldFileForSharingViolation(t *testing.T) {
+	path := os.Getenv(holdFileHelperEnv)
+	if path == "" {
+		return
+	}
+	h := openExclusiveNoDelete(t, path)
+	defer func() { _ = syscall.CloseHandle(h) }()
+	fmt.Fprintln(os.Stdout, "ready")
+	buf := make([]byte, 1)
+	_, _ = os.Stdin.Read(buf)
+}
+
+func TestReplaceFileBlockedByAnotherProcessNamesSharingViolation(t *testing.T) {
+	dir := t.TempDir()
+	src := filepath.Join(dir, "src.txt")
+	dst := filepath.Join(dir, "dst.txt")
+	if err := os.WriteFile(src, []byte("new"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(dst, []byte("old"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	cmd := exec.Command(os.Args[0], "-test.run=^TestHelperHoldFileForSharingViolation$")
+	cmd.Env = append(os.Environ(), holdFileHelperEnv+"="+dst)
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		_ = stdin.Close()
+		_ = cmd.Wait()
+	}()
+
+	line, err := bufio.NewReader(stdout).ReadString('\n')
+	if err != nil || strings.TrimSpace(line) != "ready" {
+		t.Fatalf("helper failed to acquire handle: line=%q err=%v", line, err)
+	}
+
+	err = ReplaceFile(src, dst)
+	if err == nil {
+		t.Fatal("ReplaceFile succeeded while another process held an exclusive handle")
+	}
+	if errors.Is(err, windows.ERROR_ACCESS_DENIED) {
+		if errors.Is(err, ErrSharingViolation) {
+			t.Fatalf("ERROR_ACCESS_DENIED must not wrap ErrSharingViolation: %v", err)
+		}
+		if !strings.Contains(err.Error(), "access denied after retrying") {
+			t.Fatalf("expected access denied retry message, got %q", err.Error())
+		}
+	} else {
+		if !errors.Is(err, ErrSharingViolation) {
+			t.Fatalf("expected ErrSharingViolation, got %v", err)
+		}
+		if !strings.Contains(err.Error(), "another handle") {
+			t.Fatalf("error must name another handle, got %q", err.Error())
+		}
+	}
+	if got, readErr := os.ReadFile(dst); readErr != nil || string(got) != "old" {
+		t.Fatalf("destination corrupted after failed replace: %q (err=%v)", got, readErr)
 	}
 }

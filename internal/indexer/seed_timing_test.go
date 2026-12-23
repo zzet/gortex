@@ -1,3 +1,5 @@
+//go:build !gortex_indexer_sharded || gortex_indexer_shard1
+
 package indexer
 
 import (
@@ -36,11 +38,12 @@ func TestCheckoutLifecycleSeedLogsStages(t *testing.T) {
 	require.NoError(t, f.lc.Seed(ctx))
 	retirements := logs.FilterMessage("checkout lifecycle generation retirement completed").All()
 	require.Len(t, retirements, 1)
-	assert.Equal(t, zap.DebugLevel, retirements[0].Level)
+	assert.Equal(t, zap.InfoLevel, retirements[0].Level)
 	fields := retirements[0].ContextMap()
 	assert.Equal(t, "seed-timing", fields["repo"])
 	assert.Equal(t, generationID, fields["generation_id"])
 	assert.IsType(t, float64(0), fields["elapsed_seconds"])
+	assert.IsType(t, int64(0), fields["rows_deleted"])
 
 	// Seed also emits per-checkout/per-family detail. Select the five
 	// aggregate stage records whose counters this upstream contract checks.

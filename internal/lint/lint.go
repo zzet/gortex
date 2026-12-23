@@ -42,9 +42,9 @@ type Diagnostic struct {
 type parserKind int
 
 const (
-	parseGCC       parserKind = iota // file:line[:col]: message
-	parseShellcheck                  // file:line:col: severity: message [SCxxxx]
-	parseRuffJSON                    // ruff --output-format=json
+	parseGCC        parserKind = iota // file:line[:col]: message
+	parseShellcheck                   // file:line:col: severity: message [SCxxxx]
+	parseRuffJSON                     // ruff --output-format=json
 )
 
 // Linter describes one external tool invocation.

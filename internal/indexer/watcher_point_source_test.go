@@ -1,3 +1,5 @@
+//go:build !gortex_indexer_sharded || gortex_indexer_shard2
+
 package indexer
 
 import (
@@ -15,24 +17,6 @@ import (
 	"github.com/zzet/gortex/internal/indexer/source"
 	"go.uber.org/zap"
 )
-
-func pointSourceProofFixture(t *testing.T) (string, *Indexer, *store_sqlite.Store) {
-	t.Helper()
-	root := t.TempDir()
-	path := filepath.Join(root, "main.go")
-	require.NoError(t, os.WriteFile(path, []byte("package p\nfunc Stable() {}\n"), 0600))
-	store, err := store_sqlite.Open(filepath.Join(t.TempDir(), "graph.sqlite"))
-	require.NoError(t, err)
-	t.Cleanup(func() { require.NoError(t, store.Close()) })
-	idx := newTestIndexer(store)
-	t.Cleanup(idx.Close) // registered after SQLite: join extraction workers before store close
-	idx.SetRootPath(root)
-	_, err = idx.Index(root)
-	require.NoError(t, err)
-	require.NoError(t, idx.IndexFile(path))
-	require.True(t, idx.indexedFileReceiptMatches(path))
-	return path, idx, store
-}
 
 func TestPointDuplicateSourceRequiresKnownUnchangedProof(t *testing.T) {
 	for _, name := range []string{"unchanged", "same_stat_changed_bytes", "missing_receipt", "unknown_backend", "derived_generation", "snapshot_source", "canceled", "outside_root"} {
@@ -155,7 +139,7 @@ func TestWatcherPointSourceDoesNotInferUnchangedFromResult(t *testing.T) {
 			observed := false
 			publication := &pointPublicationAttempt{}
 			err := watcher.patchGraphWithReceiptStateRawSource(t.Context(), idx, filepath.Join(root, "main.go"), ChangeModified, 0, true, nil, nil,
-				func(*OutputSourceContent) { observed = true }, nil, publication)
+				func(*OutputSourceContent) { observed = true }, nil, publication, nil)
 			require.True(t, entered)
 			require.False(t, observed, "absence of reported work is not a positive unchanged-source proof")
 			require.False(t, publication.publishedChange)

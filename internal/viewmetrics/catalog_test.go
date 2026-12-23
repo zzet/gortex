@@ -114,6 +114,18 @@ func TestAnUndeclaredCommittedBaseLabelCollapses(t *testing.T) {
 	}, r.Snapshot().Counters)
 }
 
+func TestCheckoutByteHandoffSeriesAreDeclared(t *testing.T) {
+	r := viewmetrics.New()
+	r.Count(viewmetrics.CheckoutByteHandoffTotal, viewmetrics.ByteHandoffInterrupted)
+	r.Count(viewmetrics.CheckoutByteHandoffTotal, viewmetrics.ByteHandoffDemandDeferred)
+	r.Count(viewmetrics.CheckoutByteHandoffTotal, "unexpected")
+	require.Equal(t, map[string]int64{
+		"views_checkout_byte_handoff_total{event=interrupted}":     1,
+		"views_checkout_byte_handoff_total{event=demand_deferred}": 1,
+		"views_checkout_byte_handoff_total{event=other}":           1,
+	}, r.Snapshot().Counters)
+}
+
 // TestCommittedBaseSeriesRefuseTheWrongShape pins the other silent drop: the
 // catalog declares a kind and an arity, and a call that gets either wrong
 // records nothing at all rather than failing loudly. Both mistakes are one
@@ -157,4 +169,55 @@ func TestCommittedBaseSeriesReachTheFlatStatusPayload(t *testing.T) {
 	require.Equal(t, int64(1), flat["views_dependent_recomposition_total"])
 	require.NotContains(t, flat, "views_dedicated_base_publish_total{shape=root}",
 		"a series nothing counted rides on every status poll")
+}
+
+func TestIncrementalReclaimSeriesAreDeclaredWithTheirWholeVocabulary(t *testing.T) {
+	modes := []string{
+		viewmetrics.ReclaimModeBoot,
+		viewmetrics.ReclaimModeDrain,
+		viewmetrics.ReclaimModePending,
+	}
+	outcomes := []string{
+		viewmetrics.ReclaimOutcomeReclaimed,
+		viewmetrics.ReclaimOutcomeTruncated,
+		viewmetrics.ReclaimOutcomeDeferred,
+		viewmetrics.ReclaimOutcomeSkipped,
+		viewmetrics.ReclaimOutcomeCanceled,
+		viewmetrics.ReclaimOutcomeError,
+	}
+	for _, mode := range modes {
+		for _, outcome := range outcomes {
+			key := "views_incremental_reclaim_attempts_total{mode=" + mode + ",outcome=" + outcome + "}"
+			r := viewmetrics.New()
+			r.Count(viewmetrics.IncrementalReclaimAttemptsTotal, mode, outcome)
+			require.Equal(t, map[string]int64{key: 1}, r.Snapshot().Counters)
+		}
+	}
+	reasons := []string{
+		viewmetrics.ReclaimDeferBootPending,
+		viewmetrics.ReclaimDeferInFlight,
+		viewmetrics.ReclaimDeferForegroundPressure,
+		viewmetrics.ReclaimDeferQuietWindow,
+		viewmetrics.ReclaimDeferBuildPressure,
+		viewmetrics.ReclaimDeferPageReuse,
+		viewmetrics.ReclaimDeferBusy,
+		viewmetrics.ReclaimDeferWALBudget,
+		viewmetrics.ReclaimDeferTruncateBusy,
+		viewmetrics.ReclaimDeferProbeFailed,
+	}
+	for _, reason := range reasons {
+		key := "views_incremental_reclaim_deferrals_total{reason=" + reason + "}"
+		r := viewmetrics.New()
+		r.Count(viewmetrics.IncrementalReclaimDeferralsTotal, reason)
+		require.Equal(t, map[string]int64{key: 1}, r.Snapshot().Counters)
+	}
+	r := viewmetrics.New()
+	r.Add(viewmetrics.IncrementalReclaimPagesTotal, 12)
+	r.Add(viewmetrics.IncrementalReclaimPhysicalBytesTotal, 4096)
+	r.Count(viewmetrics.IncrementalReclaimDeferralsTotal, "unknown_reason")
+	require.Equal(t, map[string]int64{
+		"views_incremental_reclaim_pages_total":                   12,
+		"views_incremental_reclaim_physical_bytes_total":          4096,
+		"views_incremental_reclaim_deferrals_total{reason=other}": 1,
+	}, r.Snapshot().Counters)
 }

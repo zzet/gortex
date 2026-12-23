@@ -2,6 +2,11 @@ package analysis
 
 import (
 	"fmt"
+	"go/ast"
+	"go/format"
+	"go/parser"
+	"go/token"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -22,7 +27,7 @@ type ContractViolation struct {
 	Name        string `json:"name"`
 	FilePath    string `json:"file_path"`
 	Line        int    `json:"line"`
-	Kind        string `json:"kind"` // "caller_mismatch", "interface_violation", "removed_param"
+	Kind        string `json:"kind"` // "caller_mismatch", "interface_violation", "removed_param", "receiver_change"
 	Description string `json:"description"`
 	RepoPrefix  string `json:"repo_prefix,omitempty"`
 }
@@ -86,12 +91,14 @@ func summarizeReturnUsage(g graph.Reader, node *graph.Node) *ReturnUsageSummary 
 	return summary
 }
 
-// parsedSignature holds the extracted parameter and return type info from a signature string.
+// parsedSignature keeps a Go method's receiver separate from explicit arguments.
 type parsedSignature struct {
-	Params   []string
-	Returns  []string
-	typeKeys []string // Rust grammar tokens, independent of display spelling
-	variadic bool     // Rust C variadics accept additional arguments after Params
+	Params       []string
+	Returns      []string
+	receiverBase string   // Go type name without type arguments
+	receiverKind string   // "value" or "pointer" when known
+	typeKeys     []string // Rust grammar tokens, independent of display spelling
+	variadic     bool     // Rust C variadics accept additional arguments after Params
 }
 
 func (s *parsedSignature) sameArity(other *parsedSignature) bool {
@@ -113,8 +120,13 @@ func (s *parsedSignature) sameParam(i int, other *parsedSignature) bool {
 	return s.Params[i] == other.Params[i]
 }
 
-// VerifyChanges checks proposed signature changes against all callers and interface
-// implementors, returning any contract violations found.
+// MaxVerifiedCallers is how many direct callers VerifyChanges reads for one
+// change. A result that reached it may be missing callers.
+const MaxVerifiedCallers = 500
+
+// VerifyChanges checks parameter changes against direct callers and interface
+// implementors, and reports Go receiver changes on the method itself. It
+// summarizes return usage, not return-type compatibility.
 func VerifyChanges(g graph.Reader, engine *query.Engine, changes []SignatureChange) *VerifyResult {
 	result := &VerifyResult{}
 
@@ -143,7 +155,7 @@ func VerifyChanges(g graph.Reader, engine *query.Engine, changes []SignatureChan
 		}
 
 		// Check callers for parameter mismatches
-		callerSG := engine.GetCallers(change.SymbolID, query.QueryOptions{Depth: 2, Limit: 500})
+		callerSG := engine.GetCallers(change.SymbolID, query.QueryOptions{Depth: 1, Limit: MaxVerifiedCallers})
 		for _, callerNode := range callerSG.Nodes {
 			if callerNode.ID == change.SymbolID {
 				continue
@@ -185,6 +197,21 @@ func VerifyChanges(g graph.Reader, engine *query.Engine, changes []SignatureChan
 		if !oldOK || !newOK {
 			continue
 		}
+		// A pointer/value change affects the method set, but the call edges
+		// don't tell us which receivers are addressable.
+		if node.Kind == graph.KindMethod && oldSig.receiverBase != "" &&
+			oldSig.receiverBase == newSig.receiverBase && oldSig.receiverKind != newSig.receiverKind {
+			result.Violations = append(result.Violations, ContractViolation{
+				SymbolID:    node.ID,
+				Name:        node.Name,
+				FilePath:    node.FilePath,
+				Line:        node.StartLine,
+				Kind:        "receiver_change",
+				Description: fmt.Sprintf("receiver changed from %s to %s in %s; review method sets and method expressions", oldSig.receiverKind, newSig.receiverKind, node.ID),
+				RepoPrefix:  node.RepoPrefix,
+			})
+		}
+
 		// Rust argument slots don't identify which bindings were removed. Report
 		// the arity change above, not a guess that the last slots disappeared.
 		if node.Language != "rust" && len(newSig.Params) < len(oldSig.Params) {
@@ -233,18 +260,36 @@ func VerifyChanges(g graph.Reader, engine *query.Engine, changes []SignatureChan
 	return result
 }
 
-// contractSignature distinguishes a known empty Rust argument list from one
-// we couldn't verify. Other languages retain the existing Go-style parser.
+// contractSignature uses the same parameter rules for indexed declarations,
+// proposals and sibling implementors. A missing signature is reported as
+// unknown, never read as a declaration without parameters.
 func (r *VerifyResult) contractSignature(node *graph.Node, sig, side string) (parsedSignature, bool) {
+	if node.Language != "rust" && strings.TrimSpace(sig) == "" {
+		r.addUnknown(fmt.Sprintf("%s: %s signature arity unknown", node.ID, side))
+		return parsedSignature{}, false
+	}
+	if node.Language == "go" || (node.Language == "" && strings.HasPrefix(sig, "func")) {
+		if parsed, ok := parseGoSignature(sig); ok {
+			return parsed, true
+		}
+	}
 	if node.Language != "rust" {
 		return parseSignature(sig), true
 	}
 	foreign, _ := node.Meta["external"].(bool)
 	shape, ok := rustparams.Parse(sig, foreign)
 	if !ok {
-		r.Errors = append(r.Errors, fmt.Sprintf("%s: %s Rust signature arity unknown", node.ID, side))
+		r.addUnknown(fmt.Sprintf("%s: %s Rust signature arity unknown", node.ID, side))
 	}
 	return parsedSignature{Params: shape.Types, typeKeys: shape.Keys, variadic: shape.Variadic}, ok
+}
+
+// addUnknown reports a signature once: an implementor is read again for every
+// interface it shares with the changed type.
+func (r *VerifyResult) addUnknown(message string) {
+	if !slices.Contains(r.Errors, message) {
+		r.Errors = append(r.Errors, message)
+	}
 }
 
 // checkInterfaceViolations checks if the changed symbol is a method that belongs to
@@ -343,6 +388,64 @@ func findMemberMethods(g graph.Reader, typeID string) []*graph.Node {
 		}
 	}
 	return methods
+}
+
+// parseGoSignature accepts declarations and unnamed function types. A leading
+// list is a receiver only when followed by a method name and an argument list.
+func parseGoSignature(sig string) (parsedSignature, bool) {
+	sig = strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(sig), "func"))
+	prefix := "package p\nfunc "
+	if strings.HasPrefix(sig, "(") {
+		recv, rest := extractBalancedParens(sig)
+		if name, _, ok := strings.Cut(rest, "("); !ok || !token.IsIdentifier(strings.TrimSpace(name)) {
+			prefix += "_"
+		} else if strings.HasPrefix(recv, "(") && strings.HasSuffix(recv, ")") {
+			// Older indexes stored ((r *T)). Removing one pair also preserves
+			// the meaning of a valid unnamed receiver such as ((T)).
+			sig = recv + rest
+		}
+	}
+	fset := token.NewFileSet()
+	file, err := parser.ParseFile(fset, "", prefix+sig, parser.SkipObjectResolution)
+	if err != nil {
+		return parsedSignature{}, false
+	}
+	decl := file.Decls[0].(*ast.FuncDecl)
+	fields := decl.Type.Params
+	params := make([]string, 0, fields.NumFields())
+	for _, field := range fields.List {
+		var typ strings.Builder
+		if err := format.Node(&typ, fset, field.Type); err != nil {
+			return parsedSignature{}, false
+		}
+		for range max(1, len(field.Names)) {
+			params = append(params, typ.String())
+		}
+	}
+	base, kind := goContractReceiver(decl.Recv)
+	return parsedSignature{Params: params, receiverBase: base, receiverKind: kind}, true
+}
+
+func goContractReceiver(recv *ast.FieldList) (base, kind string) {
+	if recv.NumFields() != 1 {
+		return "", ""
+	}
+	typ := ast.Unparen(recv.List[0].Type)
+	kind = "value"
+	if ptr, ok := typ.(*ast.StarExpr); ok {
+		typ = ast.Unparen(ptr.X)
+		kind = "pointer"
+	}
+	switch inst := typ.(type) {
+	case *ast.IndexExpr:
+		typ = inst.X
+	case *ast.IndexListExpr:
+		typ = inst.X
+	}
+	if id, ok := ast.Unparen(typ).(*ast.Ident); ok {
+		return id.Name, kind
+	}
+	return "", ""
 }
 
 // parseSignature extracts parameter types and return types from a Go-style

@@ -10,6 +10,8 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/zzet/gortex/internal/agents"
 )
@@ -177,19 +179,20 @@ func shellSafeHookBinary(path string) string {
 	return path
 }
 
+// ephemeralHookPrefixes are the directories wiped between sessions.
+var ephemeralHookPrefixes = []string{"/tmp/", "/var/folders/", "/private/tmp/", "/private/var/folders/"}
+
 // HookCommandPathIsEphemeral reports whether cmd's binary path lives
 // in a location that is wiped between sessions (system tmpdirs, the
 // macOS go-build cache) or no longer exists on disk. Used by
 // healStaleHookCommands to detect settings.json entries that
 // outlived their backing binary.
 func HookCommandPathIsEphemeral(cmd string) bool {
-	fields := strings.Fields(cmd)
-	if len(fields) == 0 {
+	bin, _, ok := firstShellToken(cmd)
+	if !ok {
 		return false
 	}
-	bin := fields[0]
-	ephemeralPrefixes := []string{"/tmp/", "/var/folders/", "/private/tmp/", "/private/var/folders/"}
-	for _, p := range ephemeralPrefixes {
+	for _, p := range ephemeralHookPrefixes {
 		if strings.HasPrefix(bin, p) {
 			return true
 		}
@@ -247,10 +250,7 @@ func healStaleHookCommands(hooks map[string]any, newCommand string) int {
 }
 
 func appendHookEntry(hooks map[string]any, event string, entry map[string]any) {
-	if _, ok := hooks[event]; !ok {
-		hooks[event] = []any{}
-	}
-	list := hooks[event].([]any)
+	list, _ := hooks[event].([]any)
 	hooks[event] = append(list, entry)
 }
 
@@ -353,14 +353,54 @@ func dedupGortexEntries(hooks map[string]any, event string) int {
 // standalone token and that "gortex" appears in the binary path
 // component.
 func commandInvokesGortexHook(cmd string) bool {
-	fields := strings.Fields(cmd)
-	if len(fields) < 2 {
+	bin, rest, ok := firstShellToken(cmd)
+	if !ok {
 		return false
 	}
-	if !strings.Contains(strings.ToLower(fields[0]), "gortex") {
+	if !strings.Contains(strings.ToLower(bin), "gortex") {
 		return false
 	}
-	return slices.Contains(fields[1:], "hook")
+	return slices.Contains(strings.Fields(rest), "hook")
+}
+
+// firstShellToken splits the binary token off a hook command. It understands
+// the single-quoted form shellSafeHookBinary writes for paths a shell would
+// split or expand, including the escape for an embedded quote ('\” ), and
+// otherwise reads the first whitespace-delimited field. rest is the remainder
+// of the command; ok is false for an empty or unterminated command.
+func firstShellToken(cmd string) (token, rest string, ok bool) {
+	cmd = strings.TrimLeftFunc(cmd, unicode.IsSpace)
+	if cmd == "" {
+		return "", "", false
+	}
+	if cmd[0] != '\'' {
+		fields := strings.Fields(cmd)
+		if len(fields) == 0 {
+			return "", "", false
+		}
+		return fields[0], strings.TrimPrefix(cmd, fields[0]), true
+	}
+	var b strings.Builder
+	i := 1
+	for i < len(cmd) {
+		switch {
+		case cmd[i] == '\'' && strings.HasPrefix(cmd[i:], `'\''`):
+			b.WriteByte('\'')
+			i += 4
+		case cmd[i] == '\'':
+			// Closing quote. The token ends here only at whitespace or the
+			// end of the command; anything glued on is not a plain path.
+			rest = cmd[i+1:]
+			if r, _ := utf8.DecodeRuneInString(rest); rest != "" && !unicode.IsSpace(r) {
+				return "", "", false
+			}
+			return b.String(), rest, true
+		default:
+			b.WriteByte(cmd[i])
+			i++
+		}
+	}
+	return "", "", false
 }
 
 // InstalledHookMode reads back the posture `gortex install --hook-mode`
@@ -410,7 +450,7 @@ func InstalledHookMode(home string) (mode string, ok bool) {
 // rewritten entries.
 func rewriteGortexHookMode(hooks map[string]any, newCommand string) int {
 	rewritten := 0
-	for _, event := range []string{"PreToolUse", "PostToolUse", "Stop", "SessionStart", "UserPromptSubmit", "SubagentStart", "SubagentStop"} {
+	for _, event := range gortexHookEvents {
 		list, ok := hooks[event].([]any)
 		if !ok {
 			continue
@@ -452,7 +492,7 @@ func rewriteGortexHookMode(hooks map[string]any, newCommand string) int {
 // is user-owned and kept.
 func rewriteGortexHookTimeouts(hooks map[string]any) int {
 	rewritten := 0
-	for _, event := range []string{"PreToolUse", "PostToolUse", "Stop", "SessionStart", "UserPromptSubmit", "SubagentStart", "SubagentStop"} {
+	for _, event := range gortexHookEvents {
 		list, ok := hooks[event].([]any)
 		if !ok {
 			continue
@@ -601,6 +641,9 @@ func removeGortexHookEntries(hooks map[string]any, event string) int {
 // so an install that has not been refreshed keeps working.
 var retiredGortexHookEvents = []string{"PreCompact"}
 
+// gortexHookEvents are the events installHookFile wires to `gortex hook`.
+var gortexHookEvents = []string{"PreToolUse", "PostToolUse", "Stop", "SessionStart", "UserPromptSubmit", "SubagentStart", "SubagentStop"}
+
 // removeGortexHookCommands strips every `gortex hook` command from the
 // groups under hooks[event]. A group left with no commands is dropped and
 // the event key is deleted once no group remains. Commands owned by other
@@ -696,27 +739,100 @@ func InstallHook(w io.Writer, settingsPath string, opts agents.ApplyOpts) (agent
 // read-shaped tools for graph augmentation. Switching modes rewrites only
 // installer-owned groups in place.
 func InstallHookWithMode(w io.Writer, settingsPath string, mode string, opts agents.ApplyOpts) (agents.FileAction, error) {
+	action, _, err := installHook(w, settingsPath, mode, opts, nil)
+	return action, err
+}
+
+// InstallProjectHook installs the project-scope hooks for root
+// (.claude/settings.local.json). Stop is always installed there. When the user
+// settings or the project's shared settings.json already declare a live Gortex
+// Stop hook, Claude Code will run both, so a warning names both files and how
+// to resolve it; neither file is changed beyond the normal install (#2154).
+// home may be empty.
+func InstallProjectHook(w io.Writer, root, home, mode string, opts agents.ApplyOpts) (agents.FileAction, error) {
+	action, warning, err := InstallProjectHookWarn(w, root, home, mode, opts)
+	if warning != "" {
+		logWarn(w, "%s", warning)
+	}
+	return action, err
+}
+
+// InstallProjectHookWarn is InstallProjectHook that returns the duplicate-Stop
+// warning instead of logging it, so a caller whose stderr is hidden can report
+// it through its own channel. The warning is empty on a dry run.
+func InstallProjectHookWarn(w io.Writer, root, home, mode string, opts agents.ApplyOpts) (agents.FileAction, string, error) {
+	var otherScope []string
+	if home != "" {
+		otherScope = append(otherScope, userSettingsPath(home))
+	}
+	otherScope = append(otherScope, filepath.Join(root, ".claude", "settings.json"))
+	return installHook(w, filepath.Join(root, ".claude", "settings.local.json"), mode, opts, otherScope)
+}
+
+// installHook is InstallHookWithMode aware of the other settings scope. After
+// the install it returns a warning when one of otherScope also declares a live
+// Gortex Stop hook, since Claude Code merges the files and reports end-of-turn
+// diagnostics once per declaration.
+func installHook(w io.Writer, settingsPath string, mode string, opts agents.ApplyOpts, otherScope []string) (agents.FileAction, string, error) {
+	action, err := installHookFile(w, settingsPath, mode, opts)
+	if err != nil || opts.DryRun {
+		return action, "", err
+	}
+	if other := stopHookElsewhere(settingsPath, otherScope); other != "" {
+		return action, StopScopeWarning(settingsPath, other), nil
+	}
+	return action, "", nil
+}
+
+// StopScopeWarning is the message for a Gortex Stop hook declared in two
+// settings files. written is the file the caller just installed into and other
+// the file that already declared one. Nothing is changed in either.
+func StopScopeWarning(written, other string) string {
+	return fmt.Sprintf("a Gortex Stop hook is declared in both %s and %s; Claude Code runs both, so end-of-turn diagnostics are reported twice. To run it once, remove the Gortex Stop entry from one of the two files (re-running `gortex init` or `gortex install` writes the entry back into its own file)", written, other)
+}
+
+func installHookFile(w io.Writer, settingsPath string, mode string, opts agents.ApplyOpts) (agents.FileAction, error) {
 	mode = normalizeHookMode(mode)
 	var settings map[string]any
 	existed := false
+	var existingPerm os.FileMode
+	var backupPath string
+	var backupData []byte
+	if info, statErr := os.Stat(settingsPath); statErr == nil {
+		existingPerm = info.Mode().Perm()
+	}
 	if data, err := os.ReadFile(settingsPath); err == nil {
 		existed = true
 		if err := json.Unmarshal(data, &settings); err != nil {
+			if len(strings.TrimSpace(string(data))) != 0 {
+				backupPath, backupData = settingsPath+".bak", data
+			}
 			settings = make(map[string]any)
 		}
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return agents.FileAction{}, fmt.Errorf("read %s: %w", settingsPath, err)
-	} else {
+	}
+	if settings == nil {
+		// Missing or null: an empty object.
 		settings = make(map[string]any)
 	}
 
 	baseCommand := ResolveHookCommand(w)
 	hookCommand := hookCommandWithMode(baseCommand, mode)
 
-	if _, ok := settings["hooks"]; !ok {
-		settings["hooks"] = make(map[string]any)
+	hooks, _ := settings["hooks"].(map[string]any)
+	if hooks == nil && settings["hooks"] != nil {
+		return agents.FileAction{}, fmt.Errorf("hooks in %s is not an object; fix it and run again", settingsPath)
 	}
-	hooks := settings["hooks"].(map[string]any)
+	if hooks == nil {
+		hooks = make(map[string]any)
+		settings["hooks"] = hooks
+	}
+	for _, event := range gortexHookEvents {
+		if _, ok := hooks[event].([]any); !ok && hooks[event] != nil {
+			return agents.FileAction{}, fmt.Errorf("hooks.%s in %s is not a list; fix it and run again", event, settingsPath)
+		}
+	}
 
 	retiredCount := 0
 	for _, event := range retiredGortexHookEvents {
@@ -875,8 +991,23 @@ func InstallHookWithMode(w io.Writer, settingsPath string, mode string, opts age
 	if err != nil {
 		return agents.FileAction{}, err
 	}
+	if backupPath != "" {
+		backupPerm := os.FileMode(0o600)
+		if existingPerm != 0 {
+			if restricted := existingPerm & 0o600; restricted != 0 {
+				backupPerm = restricted
+			}
+		}
+		backupPath, err = writeSettingsBackup(backupPath, backupData, backupPerm)
+		if err != nil {
+			return agents.FileAction{}, fmt.Errorf("backup %s: %w", backupPath, err)
+		}
+	}
 	if err := agents.AtomicWriteFile(settingsPath, data, 0o644); err != nil {
 		return agents.FileAction{}, err
+	}
+	if backupPath != "" {
+		logf(w, "[gortex init] %s was malformed; backup saved to %s", settingsPath, backupPath)
 	}
 
 	// Report exactly what changed — helpful for the doctor subcommand
@@ -941,4 +1072,27 @@ func InstallHookWithMode(w io.Writer, settingsPath string, mode string, opts age
 		action = agents.ActionMerge
 	}
 	return agents.FileAction{Path: settingsPath, Action: action, Keys: []string{"hooks"}}, nil
+}
+
+func writeSettingsBackup(base string, data []byte, perm os.FileMode) (string, error) {
+	path := base
+	for i := 1; ; i++ {
+		f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, perm)
+		if errors.Is(err, os.ErrExist) {
+			info, statErr := os.Lstat(path)
+			if statErr == nil && info.Mode().IsRegular() {
+				path = fmt.Sprintf("%s.%d", base, i)
+				continue
+			}
+		}
+		if err != nil {
+			return path, err
+		}
+		_, writeErr := f.Write(data)
+		if err := errors.Join(writeErr, f.Close()); err != nil {
+			_ = os.Remove(path)
+			return path, err
+		}
+		return path, nil
+	}
 }

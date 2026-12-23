@@ -140,6 +140,118 @@ func TestToolCallValid(t *testing.T) {
 	assert.Equal(t, "hello world", resp.Content[0].Text)
 }
 
+func TestToolCallRejectsExplicitUntrackedCWD(t *testing.T) {
+	tests := []struct {
+		name   string
+		target string
+		body   string
+		header string
+	}{
+		{name: "body", target: "/v1/tools/echo", body: `{"arguments":{"cwd":"/untracked/body"}}`},
+		{name: "header", target: "/v1/tools/echo", body: `{}`, header: "/untracked/header"},
+		{name: "query", target: "/v1/tools/echo?cwd=/untracked/query", body: `{}`},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			h := newTestHandler(t)
+			var checked string
+			h.SetCWDAdmission(func(_ context.Context, cwd, _ string, _ map[string]any) (int, []byte, bool) {
+				checked = cwd
+				body, _ := json.Marshal(map[string]any{
+					"error_code": "repo_not_tracked",
+					"message":    "repository not tracked: " + cwd + ". Use `gortex repos` to list tracked repositories.",
+					"data":       map[string]any{"path": cwd},
+				})
+				return http.StatusBadRequest, body, true
+			})
+			req := httptest.NewRequest(http.MethodPost, tt.target, strings.NewReader(tt.body))
+			if tt.header != "" {
+				req.Header.Set("X-Gortex-Cwd", tt.header)
+			}
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, req)
+
+			require.Equal(t, http.StatusBadRequest, rec.Code)
+			var resp struct {
+				ErrorCode string         `json:"error_code"`
+				Message   string         `json:"message"`
+				Data      map[string]any `json:"data"`
+			}
+			require.NoError(t, json.NewDecoder(rec.Body).Decode(&resp))
+			assert.Equal(t, "repo_not_tracked", resp.ErrorCode)
+			assert.Equal(t, checked, resp.Data["path"])
+			assert.Contains(t, resp.Message, checked)
+			assert.Contains(t, resp.Message, "gortex repos")
+		})
+	}
+}
+
+func TestToolCallCWDAdmissionAllowsCoveredAndAbsentCWD(t *testing.T) {
+	h := newTestHandler(t)
+	var checked []string
+	h.SetCWDAdmission(func(_ context.Context, cwd, _ string, _ map[string]any) (int, []byte, bool) {
+		checked = append(checked, cwd)
+		if cwd == "/tracked" {
+			return 0, nil, false
+		}
+		return http.StatusBadRequest, []byte(`{"error_code":"repo_not_tracked"}`), true
+	})
+
+	req := httptest.NewRequest(http.MethodPost, "/v1/tools/echo", strings.NewReader(`{"arguments":{"cwd":"/tracked","message":"covered"}}`))
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	require.Equal(t, http.StatusOK, rec.Code, "body: %s", rec.Body.String())
+
+	req = httptest.NewRequest(http.MethodPost, "/v1/tools/echo", strings.NewReader(`{"arguments":{"message":"no cwd"}}`))
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	require.Equal(t, http.StatusOK, rec.Code, "body: %s", rec.Body.String())
+	assert.Equal(t, []string{"/tracked"}, checked, "a request with no cwd must bypass admission")
+}
+
+func TestToolCallCWDAdmissionAllowsUntrackedBootstrap(t *testing.T) {
+	h := newTestHandler(t)
+	called := false
+	h.mcpServer.AddTool(
+		mcp.NewTool("track_repository", mcp.WithString("path"), mcp.WithString("cwd")),
+		func(_ context.Context, _ mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+			called = true
+			return mcp.NewToolResultText("tracked"), nil
+		},
+	)
+	h.SetCWDAdmission(func(_ context.Context, cwd, tool string, args map[string]any) (int, []byte, bool) {
+		assert.Equal(t, "/new/repo", cwd)
+		assert.Equal(t, "track_repository", tool)
+		assert.Equal(t, "/new/repo", args["path"])
+		return 0, nil, false
+	})
+
+	req := httptest.NewRequest(http.MethodPost, "/v1/tools/track_repository", strings.NewReader(`{"arguments":{"cwd":"/new/repo","path":"/new/repo"}}`))
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+
+	require.Equal(t, http.StatusOK, rec.Code, "body: %s", rec.Body.String())
+	assert.True(t, called)
+}
+
+func TestToolCallCrossSiteQueryCWDIgnored(t *testing.T) {
+	h := newTestHandler(t)
+	called := false
+	h.SetCWDAdmission(func(_ context.Context, _, _ string, _ map[string]any) (int, []byte, bool) {
+		called = true
+		return http.StatusBadRequest, []byte(`{"error_code":"repo_not_tracked"}`), true
+	})
+
+	req := httptest.NewRequest(http.MethodPost, "/v1/tools/echo?cwd=/private/path", strings.NewReader(`{"message":"allowed"}`))
+	req.Header.Set("Sec-Fetch-Site", "cross-site")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+
+	require.Equal(t, http.StatusOK, rec.Code, "body: %s", rec.Body.String())
+	assert.False(t, called, "cross-site query cwd must not reach admission")
+}
+
 func TestToolCallUnknownTool(t *testing.T) {
 	h := newTestHandler(t)
 	req := httptest.NewRequest(http.MethodPost, "/v1/tools/nonexistent", strings.NewReader("{}"))
@@ -383,7 +495,9 @@ func TestV1EventsEndpoint_NoHub(t *testing.T) {
 // SAME call answered about the caller's checkout when it happened to be served
 // locally and about the remote's base corpus when it was proxied. The handler
 // attaches daemon.ProxyIdentity before the routing decision;
-// ServerClient.ProxyToolCtx turns it back into those two headers.
+// ServerClient.ProxyToolCtx turns it back into those two headers. The session
+// header carries daemon.RemoteSessionID of the caller's id, a stable per-remote
+// stand-in, never the local id itself (#2420).
 func TestToolCallProxiesTheCallersViewIdentityToTheRemote(t *testing.T) {
 	type seen struct {
 		cwd     string
@@ -427,8 +541,10 @@ func TestToolCallProxiesTheCallersViewIdentityToTheRemote(t *testing.T) {
 	case s := <-got:
 		assert.Equal(t, "/work/checkout", s.cwd,
 			"the remote could not resolve the caller's view: no X-Gortex-Cwd forwarded")
-		assert.Equal(t, "session-7", s.session,
-			"the remote saw no session identity: no Mcp-Session-Id forwarded")
+		assert.Equal(t, daemon.RemoteSessionID("remote", upstream.URL, "session-7"), s.session,
+			"the remote did not see the per-remote session id in Mcp-Session-Id")
+		assert.NotContains(t, s.session, "session-7",
+			"the remote saw the caller's local session id")
 	case <-time.After(10 * time.Second):
 		t.Fatal("the upstream was never called")
 	}

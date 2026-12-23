@@ -2,7 +2,9 @@ package graph
 
 import (
 	"iter"
+	"maps"
 	"path"
+	"slices"
 	"strings"
 	"time"
 )
@@ -21,6 +23,21 @@ const (
 	// Read by the semantic tier's stub admission guard (issue #731).
 	MetaOwnershipStartLine = "ownership_start_line"
 	MetaOwnershipEndLine   = "ownership_end_line"
+
+	// MetaParamTypeRefs maps annotation names to binding evidence. True names
+	// a unique same-file type. False means a shadowing generic, or (for a
+	// qualified name) a different binding from the declaration in this file.
+	// A missing name is inconclusive, not a negative match.
+	MetaParamTypeRefs = "param_type_refs"
+	// MetaParamTypeImport preserves a Go parameter's package import, which
+	// normalization drops from the type name used by typed_as.
+	MetaParamTypeImport = "param_type_import"
+	// MetaGoPackage is the declaring file's package clause on Go types
+	// and parameters with qualified types, not the imported package.
+	MetaGoPackage = "go_package"
+	// MetaFileScopeType distinguishes a unique top-level Java declaration
+	// from nested types whose graph IDs also use the unqualified name.
+	MetaFileScopeType = "file_scope_type"
 )
 
 type NodeKind string
@@ -291,6 +308,11 @@ func IsValidNodeKind(s string) bool {
 	return validNodeKinds[NodeKind(s)]
 }
 
+// NodeKinds returns every known node kind in a stable order.
+func NodeKinds() []NodeKind {
+	return slices.Sorted(maps.Keys(validNodeKinds))
+}
+
 var validNodeKinds = map[NodeKind]bool{
 	KindFile: true, KindPackage: true, KindFunction: true,
 	KindMethod: true, KindType: true, KindInterface: true,
@@ -445,7 +467,7 @@ func JSModuleStem(file string) string {
 		}
 	}
 	switch ext := path.Ext(file); ext {
-	case ".ts", ".tsx", ".js", ".jsx", ".mts", ".cts", ".mjs", ".cjs":
+	case ".ts", ".tsx", ".js", ".jsx", ".mts", ".cts", ".mjs", ".cjs", ".imba", ".imba2":
 		return strings.TrimSuffix(file, ext)
 	}
 	return file
@@ -505,6 +527,36 @@ type Node struct {
 	// ring) was last pulled from the remote — drives the TTL freshness
 	// gate and the federated last_synced field. Zero on local nodes.
 	FetchedAt time.Time `json:"fetched_at,omitempty"`
+}
+
+// HasTypeParam recognizes generic parameters in both parser and decoded
+// metadata, including unconstrained parameters with no trait bounds.
+func (n *Node) HasTypeParam(name string) bool {
+	if name == "" {
+		return false
+	}
+	switch entries := n.Meta["type_params"].(type) {
+	case []map[string]string:
+		for _, entry := range entries {
+			if entry["name"] == name {
+				return true
+			}
+		}
+	case []any:
+		for _, raw := range entries {
+			switch entry := raw.(type) {
+			case map[string]any:
+				if entry["name"] == name {
+					return true
+				}
+			case map[string]string:
+				if entry["name"] == name {
+					return true
+				}
+			}
+		}
+	}
+	return false
 }
 
 // IsReExportNode reports whether n is a barrel re-export binding — a node

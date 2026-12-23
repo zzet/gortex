@@ -23,6 +23,76 @@ const Placeholder = "«redacted»"
 type valuePattern struct {
 	re   *regexp.Regexp
 	keep func(match string) bool
+	// guard is a cheap necessary condition for the regex to match. It keeps
+	// ordinary source from paying for a provider-shaped regex unless its
+	// literal prefix is present; a false or uncertain guard only costs a
+	// regex run. It never replaces keep or the regex itself.
+	guard func(body string) bool
+}
+
+// containsAny reports whether body contains one of the literal needles.
+func containsAny(body string, needles ...string) bool {
+	for _, needle := range needles {
+		if strings.Contains(body, needle) {
+			return true
+		}
+	}
+	return false
+}
+
+// guardContains builds a case-sensitive guard: every regex it protects
+// requires its literal prefix.
+func guardContains(needles ...string) func(string) bool {
+	return func(body string) bool { return containsAny(body, needles...) }
+}
+
+// containsFoldASCIIString reports whether s contains lowerNeedle ignoring
+// ASCII case. lowerNeedle must be lower-case ASCII. One forward pass with a
+// bounded compare at each candidate is linear for fixed guards and allocates
+// no lower-case copy.
+func containsFoldASCIIString(s, lowerNeedle string) bool {
+	n := len(lowerNeedle)
+	if n == 0 {
+		return true
+	}
+	if len(s) < n {
+		return false
+	}
+	first := lowerNeedle[0]
+	firstUpper := first
+	if firstUpper >= 'a' && firstUpper <= 'z' {
+		firstUpper -= 'a' - 'A'
+	}
+	for i := 0; i <= len(s)-n; i++ {
+		c := s[i]
+		if c != first && c != firstUpper {
+			continue
+		}
+		match := true
+		for j := 1; j < n; j++ {
+			c = s[i+j]
+			if c >= 'A' && c <= 'Z' {
+				c += 'a' - 'A'
+			}
+			if c != lowerNeedle[j] {
+				match = false
+				break
+			}
+		}
+		if match {
+			return true
+		}
+	}
+	return false
+}
+
+// guardContainsFold builds an ASCII case-folding guard for a regex written
+// with (?i). Go's (?i) uses Unicode simple folding, so the guard is a
+// necessary condition only when needle has no ASCII letter with a non-ASCII
+// simple-fold equivalent (s/ſ, k/K). Guards for such regexes must use a
+// containing literal without those letters: authorization, not basic.
+func guardContainsFold(needle string) func(string) bool {
+	return func(body string) bool { return containsFoldASCIIString(body, needle) }
 }
 
 // sourceValuePatterns are the high-precision provider formats and key blocks
@@ -31,33 +101,33 @@ type valuePattern struct {
 var sourceValuePatterns = []valuePattern{
 	// PEM private-key block (RSA / EC / OPENSSH / ENCRYPTED / generic) and
 	// PGP private-key armor, replaced whole (line count preserved).
-	{re: regexp.MustCompile(`(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----`)},
-	{re: regexp.MustCompile(`(?s)-----BEGIN PGP PRIVATE KEY BLOCK-----.*?-----END PGP PRIVATE KEY BLOCK-----`)},
+	{re: regexp.MustCompile(`(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----`), guard: guardContains("PRIVATE KEY-----")},
+	{re: regexp.MustCompile(`(?s)-----BEGIN PGP PRIVATE KEY BLOCK-----.*?-----END PGP PRIVATE KEY BLOCK-----`), guard: guardContains("PGP PRIVATE KEY BLOCK")},
 	// AWS access-key id; AWS's documentation ids end in EXAMPLE.
-	{re: regexp.MustCompile(`\b(?:AKIA|ASIA)[A-Z0-9]{16}\b`), keep: func(m string) bool { return strings.HasSuffix(m, "EXAMPLE") }},
+	{re: regexp.MustCompile(`\b(?:AKIA|ASIA)[A-Z0-9]{16}\b`), keep: func(m string) bool { return strings.HasSuffix(m, "EXAMPLE") }, guard: guardContains("AKIA", "ASIA")},
 	// GitHub personal-access / OAuth / user-to-server / server / refresh
 	// tokens and fine-grained PATs.
-	{re: regexp.MustCompile(`\bgh[pousr]_[A-Za-z0-9]{30,}\b`)},
-	{re: regexp.MustCompile(`\bgithub_pat_[A-Za-z0-9_]{40,}\b`)},
+	{re: regexp.MustCompile(`\bgh[pousr]_[A-Za-z0-9]{30,}\b`), guard: guardContains("ghp_", "gho_", "ghu_", "ghs_", "ghr_")},
+	{re: regexp.MustCompile(`\bgithub_pat_[A-Za-z0-9_]{40,}\b`), guard: guardContains("github_pat_")},
 	// GitLab personal access token.
-	{re: regexp.MustCompile(`\bglpat-[A-Za-z0-9_-]{20,}\b`)},
+	{re: regexp.MustCompile(`\bglpat-[A-Za-z0-9_-]{20,}\b`), guard: guardContains("glpat-")},
 	// OpenAI / Anthropic style secret keys: a known prefix, or a long key
 	// with a digit and an upper-case letter (sk-cube-grid is a CSS class).
-	{re: regexp.MustCompile(`\bsk-[A-Za-z0-9_-]{20,}\b`), keep: func(m string) bool {
+	{re: regexp.MustCompile(`\bsk-[A-Za-z0-9_-]{20,}\b`), guard: guardContains("sk-"), keep: func(m string) bool {
 		if strings.HasPrefix(m, "sk-proj-") || strings.HasPrefix(m, "sk-ant-") {
 			return false
 		}
 		return len(m) < 35 || !strings.ContainsAny(m, "0123456789") || !strings.ContainsAny(m, "ABCDEFGHIJKLMNOPQRSTUVWXYZ")
 	}},
 	// Stripe live secret / restricted keys.
-	{re: regexp.MustCompile(`\b[sr]k_live_[A-Za-z0-9]{16,}\b`)},
+	{re: regexp.MustCompile(`\b[sr]k_live_[A-Za-z0-9]{16,}\b`), guard: guardContains("sk_live_", "rk_live_")},
 	// Slack tokens and incoming-webhook URLs.
-	{re: regexp.MustCompile(`\bxox[abpers]-[A-Za-z0-9-]{10,}\b`)},
-	{re: regexp.MustCompile(`https://hooks\.slack\.com/services/T[A-Za-z0-9]+/B[A-Za-z0-9]+/[A-Za-z0-9]+`)},
+	{re: regexp.MustCompile(`\bxox[abpers]-[A-Za-z0-9-]{10,}\b`), guard: guardContains("xox")},
+	{re: regexp.MustCompile(`https://hooks\.slack\.com/services/T[A-Za-z0-9]+/B[A-Za-z0-9]+/[A-Za-z0-9]+`), guard: guardContains("hooks.slack.com/services/")},
 	// npm access token.
-	{re: regexp.MustCompile(`\bnpm_[A-Za-z0-9]{36}\b`)},
+	{re: regexp.MustCompile(`\bnpm_[A-Za-z0-9]{36}\b`), guard: guardContains("npm_")},
 	// SendGrid API key.
-	{re: regexp.MustCompile(`\bSG\.[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{16,}\b`)},
+	{re: regexp.MustCompile(`\bSG\.[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{16,}\b`), guard: guardContains("SG.")},
 }
 
 // configValuePatterns are shapes that also appear in ordinary source and docs
@@ -65,17 +135,17 @@ var sourceValuePatterns = []valuePattern{
 // applied to config files and to review comment bodies leaving the machine.
 var configValuePatterns = []valuePattern{
 	// Any sk- key: in a config file it is a key, not a CSS class.
-	{re: regexp.MustCompile(`\bsk-[A-Za-z0-9_-]{20,}\b`)},
+	{re: regexp.MustCompile(`\bsk-[A-Za-z0-9_-]{20,}\b`), guard: guardContains("sk-")},
 	// Google API key.
-	{re: regexp.MustCompile(`\bAIza[0-9A-Za-z_-]{35}\b`)},
+	{re: regexp.MustCompile(`\bAIza[0-9A-Za-z_-]{35}\b`), guard: guardContains("AIza")},
 	// JWT (three base64url segments).
-	{re: regexp.MustCompile(`\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b`)},
+	{re: regexp.MustCompile(`\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b`), guard: guardContains("eyJ")},
 	// Bearer token (same line, at least one digit) and an Authorization
 	// header with Basic credentials.
-	{re: regexp.MustCompile(`(?i)\bbearer[ \t]+[A-Za-z0-9._~+/=-]{12,}`), keep: func(m string) bool {
+	{re: regexp.MustCompile(`(?i)\bbearer[ \t]+[A-Za-z0-9._~+/=-]{12,}`), guard: guardContainsFold("bearer"), keep: func(m string) bool {
 		return !strings.ContainsAny(m[6:], "0123456789")
 	}},
-	{re: regexp.MustCompile(`(?i)\bauthorization["']?[ \t]*[:=][ \t]*["']?basic[ \t]+[A-Za-z0-9+/=]{8,}`)},
+	{re: regexp.MustCompile(`(?i)\bauthorization["']?[ \t]*[:=][ \t]*["']?basic[ \t]+[A-Za-z0-9+/=]{8,}`), guard: guardContainsFold("authorization")},
 }
 
 // applyValuePatterns replaces every match of patterns with Placeholder,
@@ -83,6 +153,9 @@ var configValuePatterns = []valuePattern{
 func applyValuePatterns(body string, patterns []valuePattern) (string, int) {
 	hits := 0
 	for _, p := range patterns {
+		if p.guard != nil && !p.guard(body) {
+			continue
+		}
 		body = p.re.ReplaceAllStringFunc(body, func(m string) string {
 			if p.keep != nil && p.keep(m) {
 				return m
@@ -343,8 +416,27 @@ func URLPasswordsStrict(body string) (string, int) {
 	return replaceURLPasswords(body, urlCredentialStrictPattern)
 }
 
+// redactURLKeys withholds a long userinfo-only DSN key. The :// and @ checks
+// are necessary conditions for urlKeyUserPattern; both contain no case-
+// foldable letters, so ASCII strings.Contains is safe here.
+func redactURLKeys(body string) (string, int) {
+	if !strings.Contains(body, "://") || !strings.Contains(body, "@") {
+		return body, 0
+	}
+	hits := 0
+	out := urlKeyUserPattern.ReplaceAllStringFunc(body, func(m string) string {
+		sub := urlKeyUserPattern.FindStringSubmatch(m)
+		if len(sub) < 3 || LooksLikePlaceholder(sub[2]) {
+			return m
+		}
+		hits++
+		return sub[1] + Placeholder + "@"
+	})
+	return out, hits
+}
+
 func replaceURLPasswords(body string, re *regexp.Regexp) (string, int) {
-	if !strings.Contains(body, "://") {
+	if !strings.Contains(body, "://") || !strings.Contains(body, "@") {
 		return body, 0
 	}
 	hits := 0
@@ -389,19 +481,19 @@ func redact(body string, code, env bool) (string, int) {
 		return body, 0
 	}
 	out, hits := Values(body)
+	out, more := redactAfterValues(out, code, env)
+	return out, hits + more
+}
+
+func redactAfterValues(out string, code, env bool) (string, int) {
+	hits := 0
 	more := 0
 	out, more = applyValuePatterns(out, configValuePatterns)
 	hits += more
 	out, more = URLPasswords(out)
 	hits += more
-	out = urlKeyUserPattern.ReplaceAllStringFunc(out, func(m string) string {
-		sub := urlKeyUserPattern.FindStringSubmatch(m)
-		if len(sub) < 3 || LooksLikePlaceholder(sub[2]) {
-			return m
-		}
-		hits++
-		return sub[1] + Placeholder + "@"
-	})
+	out, more = redactURLKeys(out)
+	hits += more
 	n := 0
 	out, n = redactAssignments(out, code, env, false)
 	return out, hits + n
@@ -653,10 +745,14 @@ func redactAssignments(body string, code, env, under bool) (string, int) {
 			bound(lineEnd)
 			bound(end)
 		}
-		// withhold replaces the value and goes on after it.
+		// withhold replaces the value and goes on after it, keeping the
+		// matched value's newline count so line numbers stay valid.
 		withhold := func() {
 			out.WriteString(body[copied:start])
 			out.WriteString(Placeholder)
+			if nl := strings.Count(body[start:end], "\n"); nl > 0 {
+				out.WriteString(strings.Repeat("\n", nl))
+			}
 			copied, pos, fresh = end, end, false
 			if quoted {
 				pos = idx[1]

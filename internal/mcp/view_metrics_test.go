@@ -1,3 +1,5 @@
+//go:build !gortex_mcp_sharded || gortex_mcp_shard2
+
 package mcp
 
 import (
@@ -16,16 +18,6 @@ import (
 // view that was asked for. The counters make the rate visible without anyone
 // reading a rider, and the reason label says which of the two ways a routed
 // view can be unavailable it was.
-
-func servedDelta(before, after viewmetrics.Snapshot, kind string) int64 {
-	key := viewmetrics.RequestServedTotal + "{kind=" + kind + "}"
-	return after.Counters[key] - before.Counters[key]
-}
-
-func fallbackDelta(before, after viewmetrics.Snapshot, reason string) int64 {
-	key := viewmetrics.RequestFallbackTotal + "{reason=" + reason + "}"
-	return after.Counters[key] - before.Counters[key]
-}
 
 // TestRoutedRequestCountsAsWorktreeServed pins the exact case: a session
 // inside a routed worktree is answered by its own view and nothing is counted

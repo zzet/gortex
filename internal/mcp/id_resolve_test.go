@@ -1,3 +1,5 @@
+//go:build !gortex_mcp_sharded || gortex_mcp_shard2
+
 package mcp
 
 import (
@@ -68,6 +70,27 @@ func TestResolveNameToIDs(t *testing.T) {
 	require.Equal(t, []string{"pkg/foo.go::Baz"}, s.resolveNameToIDs(ctx, "Baz"))
 	// No match → nil.
 	require.Nil(t, s.resolveNameToIDs(ctx, "Nope"))
+}
+
+// get_callers and why read a bare name the way read.symbol does: a member
+// by Type.Member, and a placeholder only when nothing indexed has the name.
+func TestResolveNameToIDsMatchesTheReadShorthand(t *testing.T) {
+	s := nameResolveServer(t)
+	for _, n := range []*graph.Node{
+		{ID: "pkg/m.go::Server.Close", Name: "Close", Kind: graph.KindMethod, FilePath: "pkg/m.go"},
+		{ID: "pkg/m.go::Client.Close", Name: "Close", Kind: graph.KindMethod, FilePath: "pkg/m.go"},
+		{ID: "ext::go:os::Baz", Name: "Baz", Kind: graph.KindFunction, FilePath: "external::go:os"},
+		{ID: "pkg::stdlib::os::Baz", Name: "Baz", Kind: graph.KindFunction},
+		{ID: "ext::go:os::Quux", Name: "Quux", Kind: graph.KindFunction, FilePath: "external::go:os"},
+	} {
+		s.graph.AddNode(n)
+	}
+	s.engine = query.NewEngine(s.graph)
+	ctx := context.Background()
+
+	require.Equal(t, []string{"pkg/m.go::Server.Close"}, s.resolveNameToIDs(ctx, "Server.Close"))
+	require.Equal(t, []string{"pkg/foo.go::Baz"}, s.resolveNameToIDs(ctx, "Baz"))
+	require.Equal(t, []string{"ext::go:os::Quux"}, s.resolveNameToIDs(ctx, "Quux"))
 }
 
 func TestSymbolTargetArgExactIDWins(t *testing.T) {

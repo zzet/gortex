@@ -911,7 +911,8 @@ func (s *Store) WriteWanted() bool {
 // CompetingWriteWanted reports a queued writer or an ordinary announced
 // mutation. A long-lived checkout refresh ticket alone is excluded: it may
 // depend on the initial base being written before it can use the writer.
-// Global WAL/retirement cooperation must continue using WriteWanted.
+// Use WriteWanted when demand includes checkout tickets that are not waiting
+// for the work in question.
 func (s *Store) CompetingWriteWanted() bool {
 	return !s.coreless() && s.foldWriteWanted()
 }
@@ -1117,14 +1118,17 @@ func (s *Store) sweepFencedPayloadGeneration(
 	generationID := row.GenerationID
 	pass := budget.begin()
 	pass.state = &seal.sweep
-	if err := s.sweepPayloadGeneration(ctx, generationID, pass); err != nil {
+	started := time.Now()
+	err := s.sweepPayloadGeneration(ctx, generationID, pass)
+	seal.sweep.notePass(pass.rows, time.Since(started))
+	if err != nil {
 		err = contextInterrupt(ctx, err)
 		viewmetrics.Count(viewmetrics.GenerationRetireRefusedTotal, retireStopReason(ctx, err))
 		return s.noteRetirementFailure(generationID, err)
 	}
 	// The base comes from the deleting transaction: row was read before the
 	// fence, and a rebase in between moved the "based" reference elsewhere.
-	base, err := catalog.deleteViewGeneration(ctx, generationID)
+	base, baseSuperseded, err := catalog.deleteViewGeneration(ctx, generationID)
 	if err != nil {
 		err = contextInterrupt(ctx, err)
 		reason := retireStopReason(ctx, err)
@@ -1149,8 +1153,12 @@ func (s *Store) sweepFencedPayloadGeneration(
 	s.resolveLanes.Delete(generationID)
 	if budget.quantum != nil {
 		budget.quantum.CatalogRemoved = true
+		if baseSuperseded {
+			budget.quantum.ReleasedSupersededBase = base
+		}
 	}
 	viewmetrics.Count(viewmetrics.GenerationRetiredTotal, generationOwner(row.OwnerKind))
+	s.noteGenerationRetired(row, &seal.sweep)
 	return nil
 }
 

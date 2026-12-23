@@ -127,15 +127,68 @@ type apiMessage struct {
 
 type apiResponse struct {
 	Choices []struct {
-		Message struct {
+		FinishReason string `json:"finish_reason"`
+		Message      struct {
 			Content string `json:"content"`
 		} `json:"message"`
+		Error *apiError `json:"error"`
 	} `json:"choices"`
-	Usage *apiUsage `json:"usage"`
-	Error *struct {
-		Type    string `json:"type"`
-		Message string `json:"message"`
-	} `json:"error"`
+	Usage   *apiUsage `json:"usage"`
+	Error   *apiError `json:"error"`
+	Code    apiCode   `json:"code"`
+	Message string    `json:"message"`
+}
+
+type apiError struct {
+	Type    string  `json:"type"`
+	Code    apiCode `json:"code"`
+	Message string  `json:"message"`
+}
+
+// UnmarshalJSON also accepts a bare string as the message, and ignores
+// other shapes: an unusual error field must not fail the whole decode.
+func (e *apiError) UnmarshalJSON(b []byte) error {
+	switch b[0] {
+	case '"':
+		return json.Unmarshal(b, &e.Message)
+	case '{':
+		type plain apiError
+		return json.Unmarshal(b, (*plain)(e))
+	}
+	return nil
+}
+
+// kind is the error's type, or its code when the endpoint sends no type.
+func (e *apiError) kind() string {
+	if kind := strings.TrimSpace(e.Type); kind != "" {
+		return kind
+	}
+	return string(e.Code)
+}
+
+// absent reports whether a 200 body carries no error: the field is
+// missing, or holds only a zero code, which means success.
+func (e *apiError) absent() bool {
+	return e == nil || *e == apiError{Code: "0"}
+}
+
+// apiCode is an error code. OpenAI sends a string and some gateways
+// (OpenRouter) send a number; a plain string field would fail the
+// decode of the whole body and hide the error message.
+type apiCode string
+
+func (c *apiCode) UnmarshalJSON(b []byte) error {
+	var v any
+	if err := json.Unmarshal(b, &v); err != nil {
+		return err
+	}
+	switch v := v.(type) {
+	case string:
+		*c = apiCode(v)
+	case float64:
+		*c = apiCode(b)
+	}
+	return nil
 }
 
 // apiUsage is the Chat Completions token accounting. prompt_tokens
@@ -201,7 +254,7 @@ func (c *Client) Complete(ctx context.Context, req llm.CompletionRequest) (llm.C
 	}
 
 	text, usage, err := httpx.CompleteWithUsage(ctx, c.label(), func(ctx context.Context) httpx.Result {
-		return c.attempt(ctx, raw)
+		return c.attempt(ctx, raw, structured)
 	})
 	if err != nil {
 		return llm.CompletionResponse{}, err
@@ -236,7 +289,7 @@ func (c *Client) label() string {
 
 // attempt issues one Chat Completions request and extracts the reply.
 // A fresh body reader is built per call so httpx.Complete can retry.
-func (c *Client) attempt(ctx context.Context, raw []byte) httpx.Result {
+func (c *Client) attempt(ctx context.Context, raw []byte, structured bool) httpx.Result {
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, c.URL, bytes.NewReader(raw))
 	if err != nil {
 		return httpx.Result{Err: fmt.Errorf("%s: build request: %w", c.label(), err)}
@@ -257,23 +310,60 @@ func (c *Client) attempt(ctx context.Context, raw []byte) httpx.Result {
 	}
 
 	var parsed apiResponse
+	if resp.StatusCode != http.StatusOK {
+		if err := json.Unmarshal(payload, &parsed); err == nil {
+			if parsed.Error != nil {
+				if apiErr := formatAPIError(c.label(), resp.StatusCode, parsed.Error.kind(), parsed.Error.Message); apiErr != nil {
+					return httpx.Result{Err: apiErr}
+				}
+			}
+			if apiErr := formatAPIError(c.label(), resp.StatusCode, string(parsed.Code), parsed.Message); apiErr != nil {
+				return httpx.Result{Err: apiErr}
+			}
+		}
+		return httpx.Result{Err: fmt.Errorf("%s: API error (status %d): %s", c.label(), resp.StatusCode, snippet(payload))}
+	}
 	if err := json.Unmarshal(payload, &parsed); err != nil {
 		return httpx.Result{Err: fmt.Errorf("%s: decode response (status %d): %w", c.label(), resp.StatusCode, err)}
 	}
-	if resp.StatusCode != http.StatusOK {
-		if parsed.Error != nil {
-			return httpx.Result{Err: fmt.Errorf("%s: API error (status %d): %s: %s", c.label(), resp.StatusCode, parsed.Error.Type, parsed.Error.Message)}
+	// A gateway that fails after it accepted the request reports the error
+	// in a 200 body: at the top level, or on a choice that holds the
+	// partial reply. Neither is a hollow 200, and the partial is not an answer.
+	failure := parsed.Error
+	if failure.absent() && len(parsed.Choices) > 0 {
+		failure = parsed.Choices[0].Error
+	}
+	if !failure.absent() {
+		if apiErr := formatAPIError(c.label(), resp.StatusCode, failure.kind(), failure.Message); apiErr != nil {
+			return httpx.Result{Err: apiErr}
 		}
-		return httpx.Result{Err: fmt.Errorf("%s: API error (status %d): %s", c.label(), resp.StatusCode, snippet(payload))}
 	}
 	if len(parsed.Choices) == 0 {
 		return httpx.Result{Hollow: true}
 	}
 	text := strings.TrimSpace(parsed.Choices[0].Message.Content)
+	if strings.EqualFold(strings.TrimSpace(parsed.Choices[0].FinishReason), "length") && (structured || text == "") {
+		return httpx.Result{Err: fmt.Errorf("%s: response truncated (finish_reason=length)", c.label())}
+	}
 	if text == "" {
 		return httpx.Result{Hollow: true}
 	}
 	return httpx.Result{Text: text, Usage: usageFrom(parsed.Usage)}
+}
+
+func formatAPIError(label string, status int, kind, msg string) error {
+	kind = strings.TrimSpace(kind)
+	msg = strings.TrimSpace(msg)
+	switch {
+	case kind != "" && msg != "":
+		return fmt.Errorf("%s: API error (status %d): %s: %s", label, status, kind, msg)
+	case msg != "":
+		return fmt.Errorf("%s: API error (status %d): %s", label, status, msg)
+	case kind != "":
+		return fmt.Errorf("%s: API error (status %d): %s", label, status, kind)
+	default:
+		return nil
+	}
 }
 
 // usageFrom maps the Chat Completions usage block onto httpx.Usage. The

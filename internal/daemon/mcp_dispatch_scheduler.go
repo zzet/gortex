@@ -6,6 +6,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/zzet/gortex/internal/runtimeactivity"
 	"github.com/zzet/gortex/internal/viewmetrics"
 )
 
@@ -31,6 +32,27 @@ type mcpDispatchCoordinator struct {
 	blocked  []*mcpScheduledGrant
 
 	observeOccupancy bool
+	// pressure receives the ordinary grants' interactive pressure; nil is
+	// the process-wide tracker. Isolated test pools set their own.
+	pressure *runtimeactivity.Tracker
+}
+
+// beginDispatchPressure and endDispatchPressure bracket one ordinary grant,
+// from its grant to its physical completion (a draining grant still counts).
+func (c *mcpDispatchCoordinator) beginDispatchPressure() {
+	if c.pressure != nil {
+		c.pressure.BeginDispatch()
+		return
+	}
+	runtimeactivity.BeginDispatch()
+}
+
+func (c *mcpDispatchCoordinator) endDispatchPressure() {
+	if c.pressure != nil {
+		c.pressure.EndDispatch()
+		return
+	}
+	runtimeactivity.EndDispatch()
 }
 
 var mcpDispatchProcess = mcpDispatchCoordinator{
@@ -178,6 +200,7 @@ func (s *mcpDispatchScheduler) grantLocked(class MCPDispatchClass, session strin
 	if s.owner.observeOccupancy {
 		s.occupants[occupant]++
 	}
+	s.owner.beginDispatchPressure()
 	return &mcpScheduledGrant{pool: s, class: class, session: session, occupant: occupant}
 }
 
@@ -523,6 +546,9 @@ func (g *mcpScheduledGrant) completeLocked(now time.Time) {
 		viewmetrics.AddGauge(viewmetrics.MCPDispatchDraining, -1, g.class.String())
 	}
 	g.state = mcpGrantReleased
+	if !g.protocol {
+		c.endDispatchPressure()
+	}
 	// Remove a completed capacity-charged cancellation before promotion.
 	for i, grant := range c.blocked {
 		if grant == g {

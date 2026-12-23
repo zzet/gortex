@@ -8,16 +8,29 @@ import (
 	"path/filepath"
 	"sort"
 	"sync"
+	"sync/atomic"
 	"time"
 	"weak"
 
 	"go.uber.org/zap"
 
 	"github.com/zzet/gortex/internal/config"
+	"github.com/zzet/gortex/internal/graph/store_sqlite"
 	"github.com/zzet/gortex/internal/pathkey"
 )
 
 var errWatcherAbsent = errors.New("no watcher for repo")
+
+// defaultWatcherPromoteConcurrency bounds how many per-repo watchers run
+// background live-watcher promotion attempts concurrently after a fleet-wide
+// fallback, preventing a retry herd without throttling initial Start.
+const defaultWatcherPromoteConcurrency = 2
+
+type multiWatchStatusEntry struct {
+	watcher *Watcher
+	failed  bool
+	reason  string
+}
 
 type topologyDispatchEpoch struct {
 	number        uint64
@@ -141,8 +154,31 @@ type MultiWatcher struct {
 	// degradedCb is fanned out to every per-repo Watcher (and re-applied at
 	// AddRepo) so a watcher entering a degraded state — inotify / FD
 	// exhaustion — pushes a single health notice through the daemon.
+	// degradedNotifyMu serializes aggregate degraded/recovery pushes so a
+	// stale recovery callback from one repo can never overwrite a newer
+	// degradation from another repo.
 	degradedCb       func(reason string)
+	degradedNotifyMu sync.Mutex
 	worktreeChangeCb WorktreeChangeCallback
+
+	// Lock-free per-repo watch status snapshot for health and status probes.
+	// watchStatusMu guards only watchStatusEntries and atomic publication of
+	// watchStatusesSnap (never held across I/O, Start, Stop, or mw.mu wait).
+	// Readers (RepoWatchStatuses) take zero locks.
+	watchStatusMu      sync.Mutex
+	watchStatusEntries map[string]multiWatchStatusEntry
+	watchStatusesSnap  atomic.Pointer[map[string]RepoWatchStatus]
+
+	// promoteSem limits concurrent background live-watcher promotion attempts
+	// across repositories so a fleet-wide fallback does not retry as a herd.
+	promoteSem chan struct{}
+
+	// readingAhead is the read of the resolver inputs Start launches.
+	readingAhead sync.WaitGroup
+
+	// onWatcherCreated is an optional test hook invoked in createWatcher before
+	// Start runs. Nil in production.
+	onWatcherCreated func(prefix string, w *Watcher)
 }
 
 // NewMultiWatcher creates a MultiWatcher that watches all configured repos.
@@ -167,6 +203,8 @@ func NewMultiWatcher(
 		logger:               logger,
 		events:               make(chan GraphChangeEvent, 128),
 		done:                 make(chan struct{}),
+		watchStatusEntries:   make(map[string]multiWatchStatusEntry),
+		promoteSem:           make(chan struct{}, defaultWatcherPromoteConcurrency),
 	}
 
 	for prefix, cfg := range configs {
@@ -238,6 +276,10 @@ func (mw *MultiWatcher) createWatcher(prefix string, cfg config.WatchConfig) err
 	if err != nil {
 		return fmt.Errorf("creating watcher for %s: %w", prefix, err)
 	}
+	if mw.promoteSem != nil {
+		w.nativePromoteSem = mw.promoteSem
+	}
+	w.setStatusChangeCallback(mw.refreshWatchStatuses)
 	// Resolve the current callback at delivery time: replacements and future
 	// watchers share registration without a stale fanout snapshot.
 	w.OnSourceEvent(mw.notifySourceEvent)
@@ -255,6 +297,9 @@ func (mw *MultiWatcher) createWatcher(prefix string, cfg config.WatchConfig) err
 	}
 	w.discoverReindex = func(paths []string) (*IndexResult, error) {
 		return mw.multi.incrementalDiscoverRepo(prefix, paths)
+	}
+	if mw.onWatcherCreated != nil {
+		mw.onWatcherCreated(prefix, w)
 	}
 
 	mw.watchers[prefix] = w
@@ -602,8 +647,14 @@ func (mw *MultiWatcher) Start() error {
 		}
 	}
 	sort.Strings(prefixes)
+	type launchEntry struct {
+		slot     int
+		prefix   string
+		w        *Watcher
+		rootPath string
+	}
 	results := make([]startResult, len(prefixes))
-	var wg sync.WaitGroup
+	launchable := make([]launchEntry, 0, len(prefixes))
 	for i, prefix := range prefixes {
 		w := mw.watchers[prefix]
 		meta := mw.multi.GetMetadata(prefix)
@@ -628,42 +679,54 @@ func (mw *MultiWatcher) Start() error {
 			continue
 		}
 
+		launchable = append(launchable, launchEntry{
+			slot:     i,
+			prefix:   prefix,
+			w:        w,
+			rootPath: meta.RootPath,
+		})
+	}
+
+	mw.readResolverInputsAhead(prefixes)
+
+	var wg sync.WaitGroup
+	for _, entry := range launchable {
 		wg.Add(1)
-		go func(slot int, prefix string, w *Watcher, rootPath string) {
+		go func(item launchEntry) {
 			defer wg.Done()
-			if err := w.Start([]string{rootPath}); err != nil {
+			if err := item.w.Start([]string{item.rootPath}); err != nil {
 				mw.logger.Warn("failed to start watcher for repo",
-					zap.String("prefix", prefix),
-					zap.String("root", rootPath),
+					zap.String("prefix", item.prefix),
+					zap.String("root", item.rootPath),
 					zap.Error(err),
 				)
-				results[slot] = startResult{prefix: prefix, failure: err.Error()}
+				results[item.slot] = startResult{prefix: item.prefix, failure: err.Error()}
 				return
 			}
-			res := startResult{prefix: prefix, w: w, ok: true}
+			res := startResult{prefix: item.prefix, w: item.w, ok: true}
 
 			// Start the .git/HEAD watcher alongside the file watcher.
 			// It's best-effort — repos without a .git dir (uninitialised
 			// worktrees, tarball checkouts) simply skip it.
-			if idx := mw.multi.GetIndexer(prefix); idx != nil {
-				gw, err := NewGitWatcher(rootPath, idx, mw.logger.With(zap.String("repo", prefix)))
+			if idx := mw.multi.GetIndexer(item.prefix); idx != nil {
+				gw, err := NewGitWatcher(item.rootPath, idx, mw.logger.With(zap.String("repo", item.prefix)))
 				if err == nil {
 					gw.setTopologyOwner(false)
-					mw.configureGitWatcher(prefix, gw)
+					mw.configureGitWatcher(item.prefix, gw)
 				}
 				if err != nil {
 					mw.logger.Debug("git-watcher: init failed",
-						zap.String("prefix", prefix), zap.Error(err))
+						zap.String("prefix", item.prefix), zap.Error(err))
 				} else if err := gw.Start(); err != nil {
 					mw.logger.Debug("git-watcher: start failed",
-						zap.String("prefix", prefix), zap.Error(err))
+						zap.String("prefix", item.prefix), zap.Error(err))
 					_ = gw.Stop()
 				} else {
 					res.gw = gw
 				}
 			}
-			results[slot] = res
-		}(i, prefix, w, meta.RootPath)
+			results[item.slot] = res
+		}(entry)
 	}
 	wg.Wait()
 
@@ -682,6 +745,21 @@ func (mw *MultiWatcher) Start() error {
 		// Forward events from this watcher and trigger cross-repo resolution.
 		mw.startForwarderLocked(res.prefix, res.w)
 	}
+	mw.watchStatusMu.Lock()
+	if mw.watchStatusEntries == nil {
+		mw.watchStatusEntries = make(map[string]multiWatchStatusEntry)
+	}
+	for _, res := range results {
+		if !res.ok {
+			if res.failure != "" {
+				mw.watchStatusEntries[res.prefix] = multiWatchStatusEntry{failed: true, reason: res.failure}
+			}
+			continue
+		}
+		mw.watchStatusEntries[res.prefix] = multiWatchStatusEntry{watcher: res.w}
+	}
+	mw.rebuildWatchStatusesLocked()
+	mw.watchStatusMu.Unlock()
 
 	return nil
 }
@@ -861,6 +939,44 @@ func (mw *MultiWatcher) forwardEvents(_ string, w *Watcher, forwarder *watcherFo
 	}
 }
 
+// readResolverInputsAhead reads, off the repository lanes, the store rows a
+// save's resolve lists. After a restart they are on disk only, and the first
+// save would read them while holding its lane. One repository at a time: a
+// save that comes earlier reads its own.
+func (mw *MultiWatcher) readResolverInputsAhead(prefixes []string) {
+	mw.readingAhead.Add(1)
+	go func() {
+		defer mw.readingAhead.Done()
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		go func() {
+			select {
+			case <-mw.done:
+				cancel()
+			case <-ctx.Done():
+			}
+		}()
+		for _, prefix := range prefixes {
+			idx := mw.multi.GetIndexer(prefix)
+			if idx == nil || idx.resolver == nil {
+				continue
+			}
+			if _, stored := idx.graph.(*store_sqlite.Store); !stored {
+				continue
+			}
+			started := time.Now()
+			if err := idx.resolver.ReadPassInputs(ctx, idx.repoPrefix); err != nil {
+				if ctx.Err() != nil {
+					return
+				}
+				mw.logger.Debug("multi-watcher: resolver inputs not read ahead", zap.String("repo", prefix), zap.Error(err))
+				continue
+			}
+			mw.logger.Info("multi-watcher: resolver inputs read ahead", zap.String("repo", prefix), zap.Duration("elapsed", time.Since(started)))
+		}
+	}()
+}
+
 // Stop halts all per-repo watchers and cleans up resources.
 func (mw *MultiWatcher) Stop() error {
 	return mw.StopContext(context.Background())
@@ -947,6 +1063,7 @@ func (mw *MultiWatcher) completeStop(plan multiWatcherStopPlan) error {
 	// reconciliation cannot touch a stopped watcher or stale controller state.
 	waitTopologyDispatchDrains(plan.topologyDrains...)
 	waitWatcherForwarders(plan.forwarders...)
+	mw.readingAhead.Wait()
 
 	var firstErr error
 	for _, entry := range plan.watchers {
@@ -1068,22 +1185,59 @@ func (mw *MultiWatcher) OnSymbolChange(cb SymbolChangeCallback) {
 }
 
 // OnDegraded registers a callback fired (once per repo) when a per-repo watcher
-// first degrades — inotify / FD exhaustion. Fanned out to current watchers and
-// re-applied at AddRepo, mirroring OnSymbolChange.
+// first degrades — inotify / FD exhaustion — and with an empty string once
+// every repository's watcher has recovered back to live watching. Fanned out to
+// current watchers and re-applied at AddRepo, mirroring OnSymbolChange.
 func (mw *MultiWatcher) OnDegraded(cb func(reason string)) {
 	mw.callbackMu.Lock()
 	mw.degradedCb = cb
 	mw.callbackMu.Unlock()
 
+	type repoWatcher struct {
+		prefix string
+		w      *Watcher
+	}
 	mw.mu.Lock()
-	watchers := make([]*Watcher, 0, len(mw.watchers))
-	for _, w := range mw.watchers {
-		watchers = append(watchers, w)
+	entries := make([]repoWatcher, 0, len(mw.watchers))
+	for prefix, w := range mw.watchers {
+		entries = append(entries, repoWatcher{prefix: prefix, w: w})
 	}
 	mw.mu.Unlock()
 
-	for _, w := range watchers {
-		w.OnDegraded(cb)
+	for _, e := range entries {
+		if cb == nil {
+			e.w.OnDegraded(nil)
+		} else {
+			e.w.OnDegraded(mw.repoDegradedCallback(e.prefix))
+		}
+	}
+}
+
+func (mw *MultiWatcher) repoDegradedCallback(prefix string) func(reason string) {
+	return func(reason string) {
+		mw.degradedNotifyMu.Lock()
+		defer mw.degradedNotifyMu.Unlock()
+
+		mw.callbackMu.Lock()
+		cb := mw.degradedCb
+		mw.callbackMu.Unlock()
+		if cb == nil {
+			return
+		}
+		// Always derive the pushed state from the latest aggregate snapshot
+		// while holding degradedNotifyMu. Every watcher publishes its status
+		// snapshot before invoking OnDegraded, so serializing the read+push
+		// guarantees that a stale recovery callback from one repo can never
+		// clear readiness after another repo degraded.
+		if snap := mw.watchStatusesSnap.Load(); snap != nil {
+			cb(degradedReasonFromSnap(*snap))
+			return
+		}
+		if reason != "" {
+			cb(qualifyRepoReason(prefix, reason))
+			return
+		}
+		cb("")
 	}
 }
 
@@ -1264,6 +1418,104 @@ func (mw *MultiWatcher) WatchedRepos() (live, configured int) {
 	return live, len(mw.watchers)
 }
 
+func (mw *MultiWatcher) setWatchStatusEntry(prefix string, entry multiWatchStatusEntry) {
+	mw.watchStatusMu.Lock()
+	if mw.watchStatusEntries == nil {
+		mw.watchStatusEntries = make(map[string]multiWatchStatusEntry)
+	}
+	mw.watchStatusEntries[prefix] = entry
+	mw.rebuildWatchStatusesLocked()
+	mw.watchStatusMu.Unlock()
+}
+
+func (mw *MultiWatcher) deleteWatchStatusEntry(prefix string) {
+	mw.watchStatusMu.Lock()
+	if mw.watchStatusEntries != nil {
+		delete(mw.watchStatusEntries, prefix)
+		mw.rebuildWatchStatusesLocked()
+	}
+	mw.watchStatusMu.Unlock()
+}
+
+func (mw *MultiWatcher) refreshWatchStatuses() {
+	mw.watchStatusMu.Lock()
+	if len(mw.watchStatusEntries) == 0 {
+		mw.watchStatusMu.Unlock()
+		return
+	}
+	mw.rebuildWatchStatusesLocked()
+	mw.watchStatusMu.Unlock()
+}
+
+func (mw *MultiWatcher) rebuildWatchStatusesLocked() {
+	out := make(map[string]RepoWatchStatus, len(mw.watchStatusEntries))
+	for prefix, entry := range mw.watchStatusEntries {
+		if entry.failed {
+			out[prefix] = RepoWatchStatus{
+				Prefix: prefix,
+				Mode:   WatchModeFailed,
+				Reason: entry.reason,
+			}
+			continue
+		}
+		if entry.watcher == nil {
+			continue
+		}
+		st := entry.watcher.WatchStatus()
+		st.Prefix = prefix
+		out[prefix] = st
+	}
+	mw.watchStatusesSnap.Store(&out)
+}
+
+func degradedReasonFromSnap(snap map[string]RepoWatchStatus) string {
+	if len(snap) == 0 {
+		return ""
+	}
+	prefixes := make([]string, 0, len(snap))
+	for prefix := range snap {
+		prefixes = append(prefixes, prefix)
+	}
+	sort.Strings(prefixes)
+	for _, prefix := range prefixes {
+		st := snap[prefix]
+		if st.Mode == WatchModeFailed {
+			return qualifyRepoReason(prefix,
+				"the file watcher failed to start — edits are not reaching the graph until the daemon restarts ("+st.Reason+")")
+		}
+	}
+	for _, prefix := range prefixes {
+		st := snap[prefix]
+		if st.Mode == WatchModePollerPermanent {
+			continue
+		}
+		if st.Reason != "" {
+			return qualifyRepoReason(prefix, st.Reason)
+		}
+	}
+	return ""
+}
+
+// RepoWatchStatuses returns a lock-free per-repository snapshot of live vs
+// adaptive-poller fallback vs permanent-poller vs failed watcher status for
+// daemon status and health reporting. It reads an atomic copy-on-write
+// snapshot without acquiring mw.mu or any per-watcher lock, so health and
+// status probes never block behind an in-flight Start or AddRepo.
+func (mw *MultiWatcher) RepoWatchStatuses() map[string]RepoWatchStatus {
+	if mw == nil {
+		return nil
+	}
+	snap := mw.watchStatusesSnap.Load()
+	if snap == nil || len(*snap) == 0 {
+		return make(map[string]RepoWatchStatus)
+	}
+	out := make(map[string]RepoWatchStatus, len(*snap))
+	for prefix, st := range *snap {
+		out[prefix] = st
+	}
+	return out
+}
+
 // AddRepo creates and starts a watcher for a newly tracked repo.
 func (mw *MultiWatcher) AddRepo(repoPrefix string, cfg config.WatchConfig) error {
 	return mw.AddRepoContext(context.Background(), repoPrefix, cfg)
@@ -1325,12 +1577,14 @@ func (mw *MultiWatcher) AddRepoContext(ctx context.Context, repoPrefix string, c
 		w := mw.watchers[repoPrefix]
 		meta := mw.multi.GetMetadata(repoPrefix)
 		if meta == nil {
+			w.setStatusChangeCallback(nil)
 			delete(mw.watchers, repoPrefix)
 			mw.mu.Unlock()
 			return fmt.Errorf("repository metadata not found: %s", repoPrefix)
 		}
 
 		if err := w.Start([]string{meta.RootPath}); err != nil {
+			w.setStatusChangeCallback(nil)
 			delete(mw.watchers, repoPrefix)
 			mw.mu.Unlock()
 			return fmt.Errorf("starting watcher for %s: %w", repoPrefix, err)
@@ -1338,6 +1592,7 @@ func (mw *MultiWatcher) AddRepoContext(ctx context.Context, repoPrefix string, c
 
 		mw.started[repoPrefix] = true
 		delete(mw.startFailures, repoPrefix)
+		mw.setWatchStatusEntry(repoPrefix, multiWatchStatusEntry{watcher: w})
 		if idx := mw.multi.GetIndexer(repoPrefix); idx != nil {
 			logger := mw.logger
 			if logger == nil {
@@ -1364,7 +1619,7 @@ func (mw *MultiWatcher) AddRepoContext(ctx context.Context, repoPrefix string, c
 			w.OnSymbolChange(cb)
 		}
 		if degradedCb != nil {
-			w.OnDegraded(degradedCb)
+			w.OnDegraded(mw.repoDegradedCallback(repoPrefix))
 		}
 		mw.startForwarderLocked(repoPrefix, w)
 		mw.mu.Unlock()
@@ -1426,10 +1681,12 @@ func (mw *MultiWatcher) RemoveRepoContext(ctx context.Context, repoPrefix string
 
 	if mw.stopped {
 		stopDone := mw.stopDone
+		w.setStatusChangeCallback(nil)
 		delete(mw.gitWatchers, repoPrefix)
 		delete(mw.watchers, repoPrefix)
 		delete(mw.started, repoPrefix)
 		delete(mw.startFailures, repoPrefix)
+		mw.deleteWatchStatusEntry(repoPrefix)
 		if token != nil {
 			mw.mu.Unlock()
 			return nil
@@ -1461,10 +1718,12 @@ func (mw *MultiWatcher) RemoveRepoContext(ctx context.Context, repoPrefix string
 		mw.retiringWatchers = make(map[string]*watcherRetirement)
 	}
 	mw.retiringWatchers[repoPrefix] = retirement
+	w.setStatusChangeCallback(nil)
 	delete(mw.gitWatchers, repoPrefix)
 	delete(mw.watchers, repoPrefix)
 	delete(mw.started, repoPrefix)
 	delete(mw.startFailures, repoPrefix)
+	mw.deleteWatchStatusEntry(repoPrefix)
 	reentrant := token != nil && drain == token.epoch.drained
 	mw.mu.Unlock()
 

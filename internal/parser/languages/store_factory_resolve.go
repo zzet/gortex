@@ -20,14 +20,14 @@ import (
 // `redux.createStore` and `create` both qualify. The name gate is what keeps
 // an ordinary `ctx.set({...})` object from being mistaken for a store.
 var jsStoreFactoryCallNames = map[string]bool{
-	"create":            true, // zustand
-	"createStore":       true, // redux / zustand vanilla
-	"configureStore":    true, // redux toolkit
-	"createSlice":       true, // redux toolkit
-	"defineStore":       true, // pinia
+	"create":             true, // zustand
+	"createStore":        true, // redux / zustand vanilla
+	"configureStore":     true, // redux toolkit
+	"createSlice":        true, // redux toolkit
+	"defineStore":        true, // pinia
 	"makeAutoObservable": true, // mobx
-	"makeObservable":    true, // mobx
-	"observable":        true, // mobx
+	"makeObservable":     true, // mobx
+	"observable":         true, // mobx
 }
 
 // jsGetStateChainRE recognises a store-accessor receiver:

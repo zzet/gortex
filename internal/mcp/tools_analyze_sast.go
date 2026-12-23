@@ -90,6 +90,9 @@ func (s *Server) prepareReviewSASTMatchesContext(
 		enrichCount = limit
 	}
 	s.enrichASTMatchesContext(ctx, matches[:enrichCount])
+	for i := enrichCount; i < len(matches); i++ {
+		matches[i].AttributionWithheld = true
+	}
 }
 
 // handleAnalyzeSAST runs the category bundle (sast or hygiene).
@@ -108,7 +111,7 @@ func (s *Server) handleAnalyzeSAST(ctx context.Context, req mcp.CallToolRequest,
 		kindsOnly = v
 	}
 
-	allowedRepos, err := s.resolveRepoFilter(ctx, req)
+	allowedRepos, _, err := s.resolveRepoFilter(ctx, req)
 	if err != nil {
 		return mcp.NewToolResultError(err.Error()), nil
 	}
@@ -144,6 +147,7 @@ func (s *Server) handleAnalyzeSAST(ctx context.Context, req mcp.CallToolRequest,
 		}
 	}
 
+	findingText := s.astFindingText(ctx, targets)
 	rows := make([]sastRow, 0, 64)
 	summary := make(map[string]*sastSummary, len(bundle))
 	cweBuckets := make(map[string]*sastCWEBucket, len(bundle))
@@ -238,13 +242,14 @@ func (s *Server) handleAnalyzeSAST(ctx context.Context, req mcp.CallToolRequest,
 	// up from the engine where the request's graph reader is reachable,
 	// we drop the rows the resolved call / loop metadata refutes. Only
 	// the review bundle is grounded; sast / hygiene / domain pass through.
+	groundingWithheld := 0
 	if kind == "review" {
 		// Establish the same global priority the final rows use before the
 		// bounded enrichment pass. Grounding preserves this order. Only the
 		// requested result prefix is enriched: grounding may drop a prefix
 		// row, but admitting later rows would exceed the caller's work bound.
 		s.prepareReviewSASTMatchesContext(ctx, collected, limit, !kindsOnly)
-		collected = review.GroundReviewMatches(s.readerFor(ctx), collected)
+		collected, groundingWithheld = review.GroundReviewMatchesDetailed(s.readerFor(ctx), collected)
 	}
 
 	for _, m := range collected {
@@ -268,7 +273,7 @@ func (s *Server) handleAnalyzeSAST(ctx context.Context, req mcp.CallToolRequest,
 			File:     m.File,
 			Line:     m.Line,
 			Symbol:   m.SymbolID,
-			Text:     m.Text,
+			Text:     findingText(m),
 		})
 		entry.Count++
 		if d.CWE != "" {
@@ -355,6 +360,10 @@ func (s *Server) handleAnalyzeSAST(ctx context.Context, req mcp.CallToolRequest,
 	}
 	if len(errsAcc) > 0 {
 		resp["errors"] = errsAcc
+	}
+	if groundingWithheld > 0 {
+		resp["grounding_withheld"] = groundingWithheld
+		resp["complete"] = false
 	}
 	return s.respondJSONOrTOON(ctx, req, resp)
 }

@@ -205,7 +205,7 @@ func hermesEnrich(input hermesPreToolInput, port int) enrichResult {
 	}
 	// Preserve this adapter's existing raw coverage contract. Its hard-only
 	// pre-tool hook has no legacy mutation-response observer of its own.
-	return enrichWithProbe(normalized, port, queryFileIndexScope)
+	return ModeDeny.enrichWithProbe(normalized, port, queryFileIndexScope)
 }
 
 // hermesNormalizeReadInput returns a tool-input map enrichRead
@@ -258,7 +258,7 @@ func hermesAdaptiveNudge(input hermesPreToolInput, isGortexTool bool, result enr
 
 	if extendNonSymbolicStreak(input.SessionID) {
 		logHookDecision(input.ToolName, "", DecisionNudged, 0, 0)
-		return enrichResult{deny: true, reason: nudgeReason(downgradeReason(result))}
+		return nudgeDeny(result)
 	}
 	return enrichResult{}
 }

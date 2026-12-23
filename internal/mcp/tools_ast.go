@@ -11,6 +11,7 @@ import (
 	"github.com/zzet/gortex/internal/astquery"
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/graphpath"
+	"github.com/zzet/gortex/internal/secretredact"
 )
 
 // registerASTTools wires the `search_ast` MCP tool: a structural,
@@ -40,7 +41,7 @@ func (s *Server) registerASTTools() {
 			mcp.WithDescription(buildSearchASTDescription()),
 			mcp.WithString("pattern", mcp.Description("Tree-sitter S-expression query. Capture nodes with `@name`, anchor the match span with `@match`. Predicates: `(#eq? @x \"literal\")`, `(#match? @x \"regex\")`. Mutually exclusive with `detector`.")),
 			mcp.WithString("detector", mcp.Description("Bundled rule name. Run with no args (or with `detector: \"\"`) and check the description for the canonical list. Mutually exclusive with `pattern`.")),
-			mcp.WithString("language", mcp.Description("Restrict pattern matching to a single language (\"go\", \"python\", \"javascript\", \"typescript\", \"ruby\", \"java\", \"kotlin\", \"scala\", \"rust\", \"elixir\", \"php\", \"c\", \"cpp\", \"csharp\", \"bash\"). Required when `pattern` is set; ignored for detectors (the detector decides which languages to scan).")),
+			mcp.WithString("language", mcp.Description("Restrict pattern matching to a single Tree-sitter language (for example \"go\", \"python\", \"javascript\" or \"rust\"). Required when `pattern` is set; ignored for detectors (the detector decides which languages to scan).")),
 			mcp.WithString("path_prefix", mcp.Description("Restrict the file set to graph paths under this prefix (e.g. `internal/payment/`).")),
 			mcp.WithBoolean("exclude_tests", mcp.Description("Drop matches in test files (`_test.go`, `*.spec.ts`, `tests/`, …). Defaults to true for detectors, false for raw patterns.")),
 			mcp.WithNumber("min_fan_in_of_enclosing_func", mcp.Description("Only return matches whose enclosing function has at least this many incoming edges (callers + references). Useful for narrowing audits to load-bearing code paths.")),
@@ -50,6 +51,7 @@ func (s *Server) registerASTTools() {
 			mcp.WithString("ref", mcp.Description("Filter results to repositories with a specific reference tag")),
 			mcp.WithString("format", mcp.Description("Output format: json (default), gcx (GCX1 compact wire format), or toon")),
 			mcp.WithNumber("max_bytes", mcp.Description("Cap the marshaled response at this many bytes. The longest list is trimmed; truncation metadata rides on the response. Omit for no cap.")),
+			withScopeParams("scope", "workspace"),
 		),
 		s.handleSearchAST,
 	)
@@ -87,7 +89,7 @@ func (s *Server) handleSearchAST(ctx context.Context, req mcp.CallToolRequest) (
 		return mcp.NewToolResultError("search_ast: `language` is required when using a raw `pattern`"), nil
 	}
 
-	allowedRepos, err := s.resolveRepoFilter(ctx, req)
+	allowedRepos, _, err := s.resolveRepoFilter(ctx, req)
 	if err != nil {
 		return mcp.NewToolResultError(err.Error()), nil
 	}
@@ -121,18 +123,24 @@ func (s *Server) handleSearchAST(ctx context.Context, req mcp.CallToolRequest) (
 	}
 	s.enrichASTMatchesContext(ctx, res.Matches)
 
+	withheld := 0
 	if minFanIn > 0 {
-		res.Matches = filterByMinFanIn(s.readerFor(ctx), res.Matches, minFanIn)
+		res.Matches, withheld = filterByMinFanIn(s.readerFor(ctx), res.Matches, minFanIn)
 		res.Total = len(res.Matches)
 	}
 
-	return s.respondJSONOrTOON(ctx, req, map[string]any{
+	resp := map[string]any{
 		"matches":      res.Matches,
 		"total":        res.Total,
 		"truncated":    res.Truncated,
 		"files_walked": res.FilesWalked,
 		"errors":       res.Errors,
-	})
+	}
+	if withheld > 0 {
+		resp["attribution_withheld"] = withheld
+		resp["complete"] = false
+	}
+	return s.respondJSONOrTOON(ctx, req, resp)
 }
 
 // buildASTTargets walks the graph's KindFile nodes once and assembles
@@ -146,6 +154,7 @@ func (s *Server) buildASTTargets(ctx context.Context, language, pathPrefix strin
 	if s.graph == nil {
 		return nil, fmt.Errorf("search_ast: no graph available")
 	}
+	pathPrefix = s.normalizeGraphPathPrefix(ctx, pathPrefix)
 	out := make([]astquery.Target, 0, 256)
 	// The engine re-reads every target from disk; confine each read to the
 	// indexed roots so a file swapped for a link out of the repository after
@@ -157,9 +166,9 @@ func (s *Server) buildASTTargets(ctx context.Context, language, pathPrefix strin
 	// Repo / language / path filters compose AND, so they stay Go-
 	// side — they can't be projected onto the bucket index without
 	// duplicating the predicate set across both call sites.
-	// Base read on purpose: these nodes only supply absolute paths, and the
-	// engine re-parses each file from disk anyway.
-	for n := range s.graph.NodesByKind(graph.KindFile) {
+	// Enumerate the selected view so worktree additions and deletions
+	// agree with the checkout whose files the engine will parse.
+	for n := range s.readerFor(ctx).NodesByKind(graph.KindFile) {
 		if n == nil {
 			continue
 		}
@@ -206,17 +215,23 @@ func (s *Server) buildASTTargets(ctx context.Context, language, pathPrefix strin
 	return out, nil
 }
 
-// filterByMinFanIn drops matches whose enclosing symbol has fewer
-// than `min` incoming edges. Without an enclosing symbol, the
-// match is preserved (we'd otherwise silently swallow file-level
-// matches that legitimately have no caller graph).
-func filterByMinFanIn(g graph.Reader, matches []astquery.Match, min int) []astquery.Match {
+// filterByMinFanIn drops matches whose enclosing symbol has fewer than `min`
+// incoming edges, and also drops matches whose attribution was withheld
+// (returning that withheld count so the caller can disclose incomplete
+// filtering). Genuine top-level matches (`SymbolID == "" && !AttributionWithheld`)
+// are preserved so file-level matches without a caller graph are not swallowed.
+func filterByMinFanIn(g graph.Reader, matches []astquery.Match, min int) ([]astquery.Match, int) {
 	if g == nil || min <= 0 {
-		return matches
+		return matches, 0
 	}
 	cache := make(map[string]int, len(matches))
 	out := matches[:0]
+	withheld := 0
 	for _, m := range matches {
+		if m.AttributionWithheld {
+			withheld++
+			continue
+		}
 		if m.SymbolID == "" {
 			out = append(out, m)
 			continue
@@ -230,7 +245,7 @@ func filterByMinFanIn(g graph.Reader, matches []astquery.Match, min int) []astqu
 			out = append(out, m)
 		}
 	}
-	return out
+	return out, withheld
 }
 
 // boolArg returns (value, set) — set is false when the caller didn't
@@ -264,35 +279,58 @@ func intArg(args map[string]any, key string, def int) int {
 	return def
 }
 
-// astRedactionFilter returns the search_ast match filter that withholds a
-// structural match overlapping a line whose secret-shaped values are redacted.
-// Query predicates (#match?, #eq?) run over the raw source, so serving such a
-// match — even with its values replaced by the placeholder — would confirm the
-// withheld value. The filter runs before the limit and the total, so neither
-// depends on it either. Each file's redacted lines are computed once.
-func (s *Server) astRedactionFilter(ctx context.Context, targets []astquery.Target) func(*astquery.Match) bool {
+// astRedactionLookup binds the file redaction lookup to the scoped scan targets.
+func (s *Server) astRedactionLookup(ctx context.Context, targets []astquery.Target) func(string, string) fileRedaction {
 	abs := make(map[string]string, len(targets))
 	for _, t := range targets {
 		abs[t.GraphPath] = t.AbsPath
 	}
-	lookup := s.fileRedactionLookup(ctx, func(path string) (string, bool) {
+	return s.fileRedactionLookup(ctx, func(path string) (string, bool) {
 		p, ok := abs[path]
 		return p, ok
 	})
+}
+
+func redactedASTSpan(fr fileRedaction, sourceHash [32]byte, start, end int) bool {
+	if !fr.ok || fr.all || fr.sourceHash != sourceHash {
+		return true
+	}
+	for line := start; line <= max(start, end); line++ {
+		if _, redacted := fr.lines[line]; redacted {
+			return true
+		}
+	}
+	return false
+}
+
+// astRedactionFilter withholds a structural match whose anchor or another
+// capture overlaps redacted source. Predicates run over raw captures, so even
+// a placeholder would confirm the match. Filtering precedes totals and limits.
+func (s *Server) astRedactionFilter(ctx context.Context, targets []astquery.Target) func(*astquery.Match) bool {
+	lookup := s.astRedactionLookup(ctx, targets)
 	return func(m *astquery.Match) bool {
 		fr := lookup(m.File, m.Language)
-		if !fr.ok || fr.all {
+		if redactedASTSpan(fr, m.SourceHash, m.Line, m.EndLine) {
 			return false
 		}
-		end := m.EndLine
-		if end < m.Line {
-			end = m.Line
-		}
-		for line := m.Line; line <= end; line++ {
-			if _, redacted := fr.lines[line]; redacted {
+		for _, span := range m.CaptureSpans {
+			if redactedASTSpan(fr, m.SourceHash, span.Start, span.End) {
 				return false
 			}
 		}
 		return true
+	}
+}
+
+// astFindingText withholds source from analyzer findings without dropping their
+// location, detector metadata or counts. Redaction uses whole-file context and
+// fails closed if the file changed between scanning and redaction.
+func (s *Server) astFindingText(ctx context.Context, targets []astquery.Target) func(astquery.Match) string {
+	lookup := s.astRedactionLookup(ctx, targets)
+	return func(m astquery.Match) string {
+		if redactedASTSpan(lookup(m.File, m.Language), m.SourceHash, m.Line, m.EndLine) {
+			return secretredact.Placeholder
+		}
+		return m.Text
 	}
 }

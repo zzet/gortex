@@ -132,9 +132,11 @@ func (sh *symbolHistory) All() map[string][]SymbolModification {
 
 // Server wraps the MCP server with Gortex-specific tools.
 type Server struct {
-	sharedIdentity   sharedServerIdentity
-	editAckMode      config.EditAckMode
-	editAckConfigErr error
+	// embeddedIndexRoot pins change detection to an explicit embedded --index.
+	embeddedIndexRoot string
+	sharedIdentity    sharedServerIdentity
+	editAckMode       config.EditAckMode
+	editAckConfigErr  error
 
 	// operatorRedactConfigSecrets / operatorReviewAllowPublic carry the
 	// operator's mcp.redact_config_secrets and review.post.allow_public.
@@ -428,6 +430,12 @@ type Server struct {
 	// defaults. sync.Map keeps directly-constructed servers usable.
 	mutationReceipts    sync.Map
 	mutationReindexWait time.Duration
+	// Pending or failed batch members only. A successful single edit needs
+	// no receipt-history scan when there is no batch gap to repair.
+	batchRepairCandidates atomic.Int64
+	// diffImpactBudget overrides defaultDiffImpactBudget on test servers;
+	// zero selects defaultDiffImpactBudget.
+	diffImpactBudget time.Duration
 	// mutationReceiptAfterFunc replaces retention scheduling in deterministic
 	// tests. Nil uses time.AfterFunc with the unchanged retention windows.
 	mutationReceiptAfterFunc func(time.Duration, func())
@@ -458,6 +466,23 @@ type Server struct {
 	// microseconds, so without this seam the gate is untestable and could
 	// regress unnoticed.
 	mutationPreCommitHook func(*mutationCommitRecord)
+
+	// mutationPostPrepareHook is a fault-injection seam, nil in production. It
+	// fires immediately after prepareCheckoutMutation returns and before the
+	// post-Prepare before-image guard and disk write, allowing tests to inject
+	// concurrent writes or git checkout motion inside the Prepare window.
+	mutationPostPrepareHook func(*mutationCommitRecord)
+
+	// physicalSymbolAfterPreverify is a fault-injection seam, nil in production.
+	// It fires in prepareByteEditAuthority immediately after preverifyPhysicalEditSymbol
+	// returns and before BeginCheckoutPhysicalMutation acquires cycleMu, allowing
+	// tests to mutate target bytes or checkout root evidence in that window.
+	physicalSymbolAfterPreverify func()
+
+	// physicalSymbolCacheHit is an observation seam, nil in production. It fires
+	// in handleEditSymbol when a pre-verified physical symbol span matches under
+	// the held path mutation lock.
+	physicalSymbolCacheHit func()
 
 	// outputPreWriteHook is a fault-injection seam, nil in production. It
 	// fires in writeOutputFile between the output tool's admission check and
@@ -727,6 +752,10 @@ type Server struct {
 	// saved-scope store (see scopes.go).
 	scopesOnce sync.Once
 	scopes     *scopeStore
+
+	// changes holds the change records of every session (see
+	// change_session.go).
+	changes changeStore
 }
 
 // sessionFor returns the session-scoped state for the current request.
@@ -762,6 +791,7 @@ func (s *Server) ReleaseSession(id string) {
 	if s.sessions != nil {
 		s.sessions.release(id)
 	}
+	s.changes.drop(id)
 	if s.diagBroadcaster != nil {
 		s.diagBroadcaster.unsubscribe(id)
 	}
@@ -787,10 +817,16 @@ func (s *Server) ReleaseSession(id string) {
 	// vector we don't want. The TTL is a fail-safe for "client
 	// crashed and we never observed the disconnect"; this is the
 	// fast path that closes the window when we DO observe it.
+	//
+	// The same holds for the named cohorts the session owns
+	// (`<session-id>/<cohort>`, see WithOverlayCohortID): they end
+	// with their session instead of lingering to the idle TTL.
 	if s.overlays != nil {
 		s.overlays.Drop(id)
+		s.overlays.DropPrefix(overlaySessionPrefix(id))
 	}
 	s.overlayCacheInvalidate(id)
+	s.overlayCacheInvalidatePrefix(overlaySessionPrefix(id))
 }
 
 // sessionState tracks recent agent activity for context recovery after compaction.
@@ -1597,7 +1633,7 @@ Worktree and branch routing:
 // codingAgentInstructions is intentionally terse because some MCP hosts repeat
 // initialize instructions beside every rendered tool. It describes what to do,
 // not how the server versions or implements its tool surface.
-const codingAgentInstructions = `When Gortex can serve the step: MUST use Gortex MCP. First explicit-file read per new user request: read(operation:"file", target:{file:"<path>"}, options:{new_user_task:true}); do not localize. Unknown file/symbol/evidence: explore(operation:"localize"); obey completion.required_action; stop at answer_ready. Diagnosis/change: explore(operation:"task"); 1 follow-up. Pre-edit: change(operation:"impact"); signature: change(operation:"verify"). Mutate only via edit/refactor. Post-edit: change(operation:"detect"), tests/guards/contract. capabilities only if fields unknown.
+const codingAgentInstructions = `When Gortex can serve the step: MUST use Gortex MCP. First explicit-file read per new user request: read(operation:"file", target:{file:"<path>"}, options:{new_user_task:true}); do not localize. Diagnosis/change: explore(operation:"task"); 1 focused follow-up. For a location-only answer: explore(operation:"localize"); obey completion.required_action and stop at answer_ready. For change lookups, follow explicit continuation. Pre-edit: change(operation:"impact"); signature: change(operation:"verify"). Mutate only via edit/refactor. Post-edit: change(operation:"detect"), tests/guards/contract. capabilities only if fields unknown.
 
 Worktree and branch routing:
 
@@ -1655,14 +1691,6 @@ func PendingAutomaticCheckoutInstructions(cwd string, roots ...string) (string, 
 		return "", false
 	}
 	return ServerInstructionsPendingAutomaticCheckout(cwd, roots...), true
-}
-
-// ServerInstructionsPendingFamilyLoad retains the terminal load failure as
-// context, without suggesting a second track operation for a declared family.
-func ServerInstructionsPendingFamilyLoad(cwd string, load indexer.RepoLoad, roots ...string) string {
-	return ServerInstructionsPendingAutomaticCheckout(cwd, roots...) + fmt.Sprintf(
-		"\n\nConfigured repository %q finished loading without registration (state=%s). Load diagnostic: %s",
-		load.Root, load.State, load.Reason)
 }
 
 func appendTrackedRootsDiagnostic(msg string, roots []string) string {
@@ -1770,6 +1798,9 @@ func (s *Server) stateAwareInstructionsWithCheckout(ctx context.Context, cwd, ba
 		if scope.repoPrefix != "" && !s.isTrackedRepoRoot(cwd, scope.repoPrefix) {
 			checkout, err := lookup(ctx, cwd)
 			if checkout.resolved {
+				if checkout.registered && !s.checkoutRouteReady(ctx, checkout.checkoutID) {
+					return ServerInstructionsCheckoutBuilding(cwd) + "\n\n" + s.appendLiveInstructions(base, checkout.cwdScope)
+				}
 				return s.appendLiveInstructions(base, checkout.cwdScope)
 			}
 			if s.blocksEnclosingScope(cwd, scope, checkout, err) {
@@ -1789,6 +1820,9 @@ func (s *Server) stateAwareInstructionsWithCheckout(ctx context.Context, cwd, ba
 			if checkout, err := lookup(ctx, cwd); err != nil {
 				return CheckoutAdmissionInstructions(cwd, err, base)
 			} else if checkout.resolved {
+				if checkout.registered && !s.checkoutRouteReady(ctx, checkout.checkoutID) {
+					return ServerInstructionsCheckoutBuilding(cwd) + "\n\n" + s.appendLiveInstructions(base, checkout.cwdScope)
+				}
 				return s.appendLiveInstructions(base, checkout.cwdScope)
 			} else if checkout.registered {
 				return s.pendingCheckoutInstructions(cwd)
@@ -1838,11 +1872,13 @@ func (s *Server) instructionsForRepoLoad(cwd, base string, rec indexer.RepoLoad)
 		return ServerInstructionsIdentityPending() + "\n\n" + base
 	}
 	if !rec.State.Loading() {
-		roots := agents.FamilyRepoRoots(s.trackedRepoRoots(), s.multiIndexer.ConfiguredRepoRoots())
-		if agents.PendingAutomaticCheckout(cwd, roots) {
-			return ServerInstructionsPendingFamilyLoad(cwd, rec, roots...)
+		if rec.RetryStopped {
+			return ServerInstructionsUnavailableStopped(rec.Root, rec.Reason)
 		}
 		return ServerInstructionsUnavailable(rec.Root, rec.Reason)
+	}
+	if stage, _, _, percent, rebuilding := rec.RebuildProgress(); rebuilding {
+		return ServerInstructionsRebuilding(rec.Label(), stage, percent) + "\n\n" + base
 	}
 	phase, percent := s.WarmupProgress()
 	return ServerInstructionsLoading(rec.Label(), phase, percent) + "\n\n" + base
@@ -1867,6 +1903,11 @@ func (s *Server) DegradedNote() string {
 	s.degradedMu.RLock()
 	defer s.degradedMu.RUnlock()
 	return s.degradedNote
+}
+
+// SetEmbeddedIndexRoot binds an embedded server to its explicit index before serving requests.
+func (s *Server) SetEmbeddedIndexRoot(root string) {
+	s.embeddedIndexRoot = root
 }
 
 // SetDegradedNote records a one-line explanation of a degraded operating
@@ -2038,12 +2079,12 @@ func NewServer(engine *query.Engine, g graph.Store, idx *indexer.Indexer, watche
 		// listChanged=true: tools_search promotes deferred tools into
 		// the live MCP server on demand, and a planning-mode flip
 		// re-filters the surface — both rely on tools/list_changed.
-		server.WithToolCapabilities(true),
+		server.WithToolCapabilities(serverToolsListChanged),
 		// subscribe=true lets clients call resources/subscribe for
 		// bootstrap URIs and receive notifications/resources/updated
 		// after each graph re-warm. listChanged=false — the resource
 		// set is static for the server's lifetime.
-		server.WithResourceCapabilities(true, false),
+		server.WithResourceCapabilities(serverResourcesSubscribe, serverResourcesListChanged),
 		server.WithRecovery(),
 		// Per-session tools/list filter — hides editing tools while a
 		// session is in planning mode (see tools_mode.go).
@@ -3692,11 +3733,9 @@ func (s *Server) ServeStdio() error {
 // marker, so caller-named paths stay confined to the indexed repository.
 func (s *Server) ServeStdioInDir(cwd string) error {
 	defer s.retireSymbolPages()
-	if cwd == "" {
-		return server.ServeStdio(s.mcpServer)
-	}
+	defer s.changes.drop("")
 	return server.ServeStdio(s.mcpServer, server.WithStdioContextFunc(func(ctx context.Context) context.Context {
-		return WithSessionCWD(ctx, cwd)
+		return WithSessionCWD(withEmbeddedStdio(ctx), cwd)
 	}))
 }
 

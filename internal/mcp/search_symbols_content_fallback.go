@@ -102,6 +102,18 @@ func (s *Server) searchSymbolsContentFallback(
 	// reporting the same notion of "exact".
 	exact := make([]trigram.Match, 0, len(search.matches))
 	for _, match := range search.matches {
+		// The literal backend can stamp the repository onto a hit. Match
+		// the symbol query's repo-relative prefixes, but keep the original
+		// path for scope checks, redaction and declaration lookup.
+		if len(scope.SearchPathPrefixes) > 0 {
+			path := match.Path
+			if relative := exploreSourceLiteralUnprefixedPath(path, search.lookupRepoPrefix); relative != "" {
+				path = relative
+			}
+			if !pathMatchesAnyPrefix(path, scope.SearchPathPrefixes) {
+				continue
+			}
+		}
 		if exploreTextHasExactLiteral(match.Text, term) {
 			exact = append(exact, match)
 		}

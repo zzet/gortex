@@ -106,11 +106,33 @@ claude plugin marketplace add gortexhq/claude-plugin
 claude plugin install gortex@gortex
 ```
 
-The plugin covers Claude Code's MCP server, workflow skills, sub-agents and hooks. Running `gortex install` and `gortex init` for Claude Code as well registers Gortex twice, which duplicates them. To avoid that, pass `--agents-skip claude-code` to both. This also skips the `CLAUDE.md` blocks and the per-repo community skills under `.claude/skills/generated/`, which the plugin does not provide.
+The plugin covers Claude Code's MCP server, workflow skills, sub-agents and hooks. While it is enabled, `gortex install` (enabled in your user settings) and `gortex init` (enabled in your user or project settings) leave those to it and write only what a plugin cannot: the permission rule for the plugin's read-only tools, the `CLAUDE.md` blocks and the per-repo community skills under `.claude/skills/generated/`. `gortex doctor` reports a setup that registers Gortex twice. If you remove the plugin, run `gortex install` again to restore the user-level setup.
 
 The plugin's hooks run in the default `deny` posture. To pick another, set `GORTEX_HOOK_MODE` to `deny`, `enrich`, `consult-unlock` or `nudge` (the same postures as `gortex install --hook-mode`), for example in the `env` block of Claude Code's `settings.json`: `{ "env": { "GORTEX_HOOK_MODE": "enrich" } }`. An unrecognised value is ignored with a warning and the default applies. Only the plugin reads the variable: hooks written by `gortex install` keep the posture they were installed with.
 
 The workflows appear as `/gortex:<name>`, for example `/gortex:explore`. The marketplace at [gortexhq/claude-plugin](https://github.com/gortexhq/claude-plugin) is generated from this repository by `gortex plugin emit` on each release.
+
+### For a team or an organization
+
+To give everyone who works in a repository the plugin, run `gortex init --team` there and commit `.claude/settings.json`. It adds the marketplace and the enabled plugin to that file and keeps every other key:
+
+```json
+{
+  "extraKnownMarketplaces": {
+    "gortex": {
+      "source": { "source": "github", "repo": "gortexhq/claude-plugin" },
+      "autoUpdate": true
+    }
+  },
+  "enabledPlugins": { "gortex@gortex": true }
+}
+```
+
+Claude Code [registers the marketplace](https://code.claude.com/docs/en/plugins/org#require-plugins-per-repository) for a collaborator once they trust the folder. Enabling a plugin in the project settings does not install it, so each collaborator then runs `claude plugin install gortex@gortex --scope project` once in their clone. After that, updates arrive through plugin auto-update. Each machine still needs the `gortex` binary on `PATH`, and `gortex init` leaves the MCP server and the hooks to the plugin from that run on. To opt out on one machine, set `"gortex@gortex": false` in `.claude/settings.local.json`. What `gortex init --team` commits, `.mcp.json` and the permission rule in `.claude/settings.json`, follows that shared file alone: your local and user settings decide only whether the run installs the hooks in your `.claude/settings.local.json`.
+
+`--team` only adds what is missing. A `gortex` marketplace entry the file already has stays as it is, with its own source and auto-update setting, and the plugin is enabled from it. When the file sets `"gortex@gortex"` to `false`, or enables a `gortex` plugin from another marketplace, `--team` adds nothing and says so; change that entry yourself to switch, because `--force` does not. A `.claude/settings.json` that is not valid JSON, or whose `permissions` is not an object with a list under `allow`, is left unchanged and `gortex init --team` stops with an error.
+
+An organization can cover every machine instead by putting the same two keys in Claude Code's [managed settings](https://code.claude.com/docs/en/plugins/org#require-a-marketplace-and-its-plugins): server-managed settings, an MDM policy or a `managed-settings.json` file. Claude Code then registers the marketplace and installs the plugin at the start of each user's next session, users cannot turn the plugin off in their own settings, and `"autoUpdate": true` on the managed marketplace entry keeps auto-update on for everyone. Gortex itself reads `enabledPlugins` from the user and project settings only. Where the plugin comes from managed settings alone, each developer also sets `"gortex@gortex": true` under `enabledPlugins` in their own `~/.claude/settings.json`; without it, `gortex install` and `gortex init` register Gortex a second time. Claude Code keeps applying the managed value either way.
 
 ## System requirements
 

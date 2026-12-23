@@ -1,13 +1,19 @@
+//go:build !gortex_mcp_sharded || gortex_mcp_shard2
+
 package mcp
 
 import (
 	"encoding/json"
+	"path/filepath"
+	"slices"
 	"testing"
 
 	mcplib "github.com/mark3labs/mcp-go/mcp"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/zzet/gortex/internal/graph"
+	"github.com/zzet/gortex/internal/graph/store_sqlite"
 	"github.com/zzet/gortex/internal/query"
 )
 
@@ -133,6 +139,36 @@ func TestGraphQuery_Limit(t *testing.T) {
 
 	sg := runGraphQuery(t, srv, "nodes kind=function", 1)
 	assert.LessOrEqual(t, len(sg.Nodes), 1, "limit must cap the node set")
+}
+
+// Which callers a limit keeps must not depend on the order the store holds
+// them in: a save moves the saved file's rows behind the others.
+func TestGraphQuery_LimitIgnoresStoredOrder(t *testing.T) {
+	callers := []string{"a.go::A", "b.go::B", "c.go::C", "d.go::D"}
+	limited := func(stored []string) []string {
+		store, err := store_sqlite.Open(filepath.Join(t.TempDir(), "graph.sqlite"))
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = store.Close() })
+		store.AddNode(&graph.Node{ID: "hub.go::Hub", Kind: graph.KindFunction, Name: "Hub", FilePath: "hub.go", Language: "go"})
+		for _, id := range stored {
+			file, name := id[:4], id[6:]
+			store.AddNode(&graph.Node{ID: id, Kind: graph.KindFunction, Name: name, FilePath: file, Language: "go"})
+			store.AddEdge(&graph.Edge{From: id, To: "hub.go::Hub", Kind: graph.EdgeCalls, FilePath: file, Line: 1, Origin: graph.OriginASTResolved})
+		}
+		stages, err := parseGraphQuery("nodes name~^Hub$ | traverse calls in")
+		require.NoError(t, err)
+		sg, err := evalGraphQuery(query.NewEngine(store), stages, 2)
+		require.NoError(t, err)
+		var ids []string
+		for _, n := range sg.Nodes {
+			ids = append(ids, n.ID)
+		}
+		return ids
+	}
+	want := []string{"a.go::A", "b.go::B"}
+	require.Equal(t, want, limited(callers))
+	slices.Reverse(callers)
+	require.Equal(t, want, limited(callers))
 }
 
 // TestGraphQuery_Malformed verifies that bad queries return clear errors.

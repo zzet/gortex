@@ -1,3 +1,5 @@
+//go:build !gortex_mcp_sharded || gortex_mcp_shard2
+
 package mcp
 
 import (
@@ -28,7 +30,7 @@ func TestBareNameTargetStaysInTheSessionScope(t *testing.T) {
 	}{
 		{"single repository", f.repoA, map[string]int{"Needle": 1, "Twin": 2, "Shared": 1, "Absent": 0}, []string{"", "repo-a"}},
 		{"two-repository ceiling", f.parent, map[string]int{"Needle": 2, "Twin": 3, "Shared": 1, "Absent": 0}, []string{"", "repo-a", "repo-b"}},
-		{"unbound", "", map[string]int{"Needle": 42, "Twin": 43, "Shared": 41, "Absent": 0}, nil},
+		{"unbound", "", map[string]int{"Needle": 42, "Twin": 43, "Shared": 40, "Absent": 0}, nil},
 	}
 	for _, tc := range cases {
 		for _, wrapped := range []bool{false, true} {
@@ -42,15 +44,15 @@ func TestBareNameTargetStaysInTheSessionScope(t *testing.T) {
 				reads := &shorthandNameReads{}
 				scoped := f.server(shorthandScopedStore{shorthandLegacyStore{f.g, reads}}, wrapped)
 				for name, count := range tc.candidates {
-					// The session's share of the every-repository answer.
-					var want []string
-					for _, id := range every.resolveNameToIDs(context.Background(), name) {
-						if every.nodeInSessionScope(ctx, f.g.GetNode(id)) {
-							want = append(want, id)
-						}
-					}
+					// The answer from a reader without the finder. It is not
+					// the session's share of the every-repository answer: a
+					// placeholder hidden next to another workspace's
+					// definitions answers a session that sees none of them.
+					want := every.resolveNameToIDs(ctx, name)
 					require.Lenf(t, want, count, "%s", name)
-					assert.Equalf(t, want, every.resolveNameToIDs(ctx, name), "%s: a reader without the finder", name)
+					for _, id := range want {
+						require.Truef(t, every.nodeInSessionScope(ctx, f.g.GetNode(id)), "%s: %s is outside the session", name, id)
+					}
 
 					reads.reset()
 					assert.Equalf(t, want, scoped.resolveNameToIDs(ctx, name), "%s", name)

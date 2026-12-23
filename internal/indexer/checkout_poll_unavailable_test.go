@@ -1,3 +1,5 @@
+//go:build !gortex_indexer_sharded || gortex_indexer_shard1
+
 package indexer
 
 import (
@@ -122,17 +124,17 @@ func TestCheckoutPollMissingRootStillAcceptsExplicitDemand(t *testing.T) {
 
 func TestCheckoutLifecycleRetiresMissingBackedOffCoordinator(t *testing.T) {
 	f := newLifecycleFixture(t)
-	// The lifecycle is closed inside the bubble below, which started its
-	// coordinator. Closing it again outside the bubble would touch channels
-	// the bubble owns, so the outer teardown closes it only when the bubble
-	// did not run.
-	lifecycleClosed := false
+	// The bubble below reopens the whole stack (store, indexer, lifecycle)
+	// and closes it again before it ends: a store opened outside the bubble
+	// must not be used inside it (see reopenStoreInBubble). The outer
+	// teardown closes the stack only when the bubble did not take it over.
+	bubbleOwnsStack := false
 	defer func() {
-		if !lifecycleClosed {
+		if !bubbleOwnsStack {
 			_ = f.lc.Close()
+			_ = f.mi.Close(context.Background())
+			_ = f.store.Close()
 		}
-		_ = f.mi.Close(context.Background())
-		_ = f.store.Close()
 	}()
 	ctx := context.Background()
 	main := f.gitRepo("backoff-main")
@@ -160,10 +162,22 @@ func TestCheckoutLifecycleRetiresMissingBackedOffCoordinator(t *testing.T) {
 	// Git's omission is portable authoritative removal evidence.
 	runGit(t, main, "worktree", "prune")
 
+	if err := f.lc.Close(); err != nil {
+		t.Fatalf("close the setup lifecycle: %v", err)
+	}
+	if err := f.mi.Close(context.Background()); err != nil {
+		t.Fatalf("close the setup indexer: %v", err)
+	}
+	if err := f.store.Close(); err != nil {
+		t.Fatalf("close the setup store: %v", err)
+	}
+	bubbleOwnsStack = true
 	synctest.Test(t, func(t *testing.T) {
+		f.open()
 		defer func() {
 			_ = f.lc.Close()
-			lifecycleClosed = true
+			_ = f.mi.Close(context.Background())
+			_ = f.store.Close()
 		}()
 		cycles := make(chan struct{}, 16)
 		c := scheduleOnlyCoordinator(checkoutID, root, 15*time.Second, time.Millisecond, func() { cycles <- struct{}{} })

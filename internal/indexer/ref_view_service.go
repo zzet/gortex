@@ -149,6 +149,7 @@ func (l *CheckoutLifecycle) refViewManager(repoPrefix string, idx *Indexer) (*Re
 		Leases:            l.leases,
 		Logger:            l.logger,
 		Gate:              l.buildGate(),
+		OweRetirement:     func(id int64) { l.oweRetirement(id) },
 		// The ref view's half of the committed-base consumer gate, wired the
 		// same way buildCoordinator wires a dependent checkout's.
 		//

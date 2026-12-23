@@ -24,12 +24,12 @@ import (
 // silent provider / model / dimension changes that would otherwise
 // produce confusing recall regressions.
 type EmbedderFingerprint struct {
-	Provider       string    `json:"provider"`
-	Model          string    `json:"model"`
-	ModelRevision  string    `json:"model_revision,omitempty"`
-	EmbeddingDim   int       `json:"embedding_dim"`
-	SampleVecSHA256 string   `json:"sample_vec_sha256,omitempty"`
-	RecordedAt     time.Time `json:"recorded_at"`
+	Provider        string    `json:"provider"`
+	Model           string    `json:"model"`
+	ModelRevision   string    `json:"model_revision,omitempty"`
+	EmbeddingDim    int       `json:"embedding_dim"`
+	SampleVecSHA256 string    `json:"sample_vec_sha256,omitempty"`
+	RecordedAt      time.Time `json:"recorded_at"`
 }
 
 // DriftWarning is the structured signal the detector emits when the

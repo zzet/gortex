@@ -30,6 +30,8 @@ import (
 	"sync"
 	"sync/atomic"
 
+	"github.com/zeebo/blake3"
+
 	"github.com/zzet/gortex/internal/parser"
 	sitter "github.com/zzet/gortex/internal/parser/tsitter"
 )
@@ -127,22 +129,33 @@ type Options struct {
 	Concurrency int
 }
 
+// LineSpan is the inclusive, one-based source span of a capture.
+type LineSpan struct {
+	Start int
+	End   int
+}
+
 // Match is a single hit. The fields are deliberately flat so the MCP
 // layer can hand them to the standard wire-format encoders without
 // translation.
 type Match struct {
-	File       string            `json:"file"`
-	Line       int               `json:"line"`
-	EndLine    int               `json:"end_line"`
-	Column     int               `json:"column"`
-	EndCol     int               `json:"end_col"`
-	SymbolID   string            `json:"symbol_id,omitempty"`
-	SymbolName string            `json:"symbol_name,omitempty"`
-	Detector   string            `json:"detector,omitempty"`
-	Severity   string            `json:"severity,omitempty"`
-	Language   string            `json:"language"`
-	Text       string            `json:"text"`
-	Captures   map[string]string `json:"captures,omitempty"`
+	File                string            `json:"file"`
+	Line                int               `json:"line"`
+	EndLine             int               `json:"end_line"`
+	Column              int               `json:"column"`
+	EndCol              int               `json:"end_col"`
+	SymbolID            string            `json:"symbol_id,omitempty"`
+	SymbolName          string            `json:"symbol_name,omitempty"`
+	Detector            string            `json:"detector,omitempty"`
+	Severity            string            `json:"severity,omitempty"`
+	Language            string            `json:"language"`
+	Text                string            `json:"text"`
+	Captures            map[string]string `json:"captures,omitempty"`
+	SourceHash          [32]byte          `json:"-"`
+	AttributionWithheld bool              `json:"-"`
+
+	// CaptureSpans includes every occurrence, even when Captures collapses repeated names.
+	CaptureSpans []LineSpan `json:"-"`
 }
 
 // Result wraps the match list with summary counts. `Truncated` is set
@@ -511,6 +524,10 @@ func matchPrepared(
 	cutoff *atomic.Pointer[matchCutoff],
 	emit func(Match),
 ) (dropped int) {
+	var (
+		srcHash     [32]byte
+		srcHashDone bool
+	)
 	parser.EachMatch(q, root, src, func(h parser.QueryResult) {
 		// Prefer a "@match" capture as the row's anchor; fall back
 		// to the largest captured node when the user didn't tag
@@ -530,6 +547,10 @@ func matchPrepared(
 				return
 			}
 		}
+		if !srcHashDone {
+			srcHash = blake3.Sum256(src)
+			srcHashDone = true
+		}
 		capCount := len(h.Captures)
 		if _, ok := h.Captures["match"]; ok {
 			capCount--
@@ -544,15 +565,22 @@ func matchPrepared(
 				caps[name] = truncateRune(cn.Text, maxMatchText)
 			}
 		}
+		spans := make([]LineSpan, len(h.CaptureNodes))
+		for i, cn := range h.CaptureNodes {
+			spans[i] = LineSpan{Start: cn.StartLine + 1, End: cn.EndLine + 1}
+		}
 		m := Match{
-			File:     t.GraphPath,
-			Line:     line,
-			EndLine:  anchor.EndLine + 1,
-			Column:   anchor.StartCol,
-			EndCol:   anchor.EndCol,
-			Language: t.Language,
-			Text:     truncateRune(anchor.Text, maxMatchText),
-			Captures: caps,
+			File:       t.GraphPath,
+			Line:       line,
+			EndLine:    anchor.EndLine + 1,
+			Column:     anchor.StartCol,
+			EndCol:     anchor.EndCol,
+			Language:   t.Language,
+			Text:       truncateRune(anchor.Text, maxMatchText),
+			Captures:   caps,
+			SourceHash: srcHash,
+
+			CaptureSpans: spans,
 		}
 		if detector != nil {
 			m.Detector = detector.Name

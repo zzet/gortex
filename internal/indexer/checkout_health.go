@@ -2,7 +2,8 @@ package indexer
 
 import (
 	"context"
-	"time"
+
+	"go.uber.org/zap"
 
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
 	"github.com/zzet/gortex/internal/viewmetrics"
@@ -86,8 +87,16 @@ type ViewsHealth struct {
 	PublicationStalls []CheckoutPublicationStall `json:"publication_stalls,omitempty"`
 	// RetirementBacklog is the deferred retirement sweep's outstanding work
 	// (checkout_deferred_retirement_backlog.go); nil when nothing is owed,
-	// parked or retiring.
+	// parked, retiring, failed or abandoned-building.
 	RetirementBacklog *RetirementBacklog `json:"retirement_backlog,omitempty"`
+	// StoredCopies is, per repository, the full copies the store holds and why
+	// (checkout_stored_copies.go). Status renders it in its storage section.
+	// Nil when it could not be read.
+	StoredCopies []RepositoryStoredCopies `json:"-"`
+	// LiveCorpus is all of generation zero by its maintained counters, nil
+	// while they are not seeded. It exceeds the sum of the repositories'
+	// shares by what was added after they were indexed.
+	LiveCorpus *store_sqlite.BaseCorpusCost `json:"-"`
 	// Counters is the view-lifecycle metric registry, flattened: series key to
 	// value. The registered idle producer's deferred count and observed
 	// reader-pool gauges preserve zero, which reports their availability.
@@ -105,6 +114,12 @@ type ViewsHealth struct {
 // the whole block on an error, which reads as "not available" instead.
 func (l *CheckoutLifecycle) ViewsHealth(ctx context.Context) (ViewsHealth, error) {
 	metrics := viewmetrics.Read()
+	if l != nil && l.catalog != nil {
+		metrics.Gauges[viewmetrics.CheckoutSearcherParkedBytes] = l.parkedCheckoutTextBytes()
+	}
+	// Counted at read time from atomics, so a 1 s sampler sees the level
+	// the searcher limits act on rather than the last pass's.
+	metrics.Gauges[viewmetrics.CheckoutSearchers] = l.checkoutSearcherCount()
 	if l != nil && l.store != nil {
 		l.store.AppendReaderPoolMetrics(&metrics)
 	}
@@ -116,8 +131,20 @@ func (l *CheckoutLifecycle) ViewsHealth(ctx context.Context) (ViewsHealth, error
 	if count, registered := metrics.Counters[idleDeferred]; registered {
 		out.Counters[idleDeferred] = count
 	}
+	// A running coordinator registers its WAL refresh series at zero, so
+	// status can say no refresh was refused rather than omit the series.
+	for _, event := range [...]string{viewmetrics.RefreshWALRefused, viewmetrics.RefreshWALRetry} {
+		key := viewmetrics.CheckoutRefreshWALTotal + "{event=" + event + "}"
+		if count, registered := metrics.Counters[key]; registered {
+			out.Counters[key] = count
+		}
+	}
 	// A sampled idle pool has a known level even in the sparse status map.
-	for _, key := range [...]string{"store_reader_inuse{pool=interactive}", "store_reader_inuse{pool=background}"} {
+	for _, key := range [...]string{
+		"store_reader_inuse{pool=interactive}",
+		"store_reader_inuse{pool=background}",
+		"store_reader_inuse{pool=catalog}",
+	} {
 		if inUse, observed := metrics.Gauges[key]; observed && inUse == 0 {
 			out.Counters[key] = 0
 		}
@@ -147,6 +174,8 @@ func (l *CheckoutLifecycle) ViewsHealth(ctx context.Context) (ViewsHealth, error
 	out.Families = len(families)
 	out.Checkouts = map[string]int{}
 	out.RefViews = map[string]int{}
+	held := storedCopiesInput{checkouts: map[string]store_sqlite.Checkout{}, routes: map[string]int64{}}
+	var heldErr error
 	for _, family := range families {
 		checkouts, err := l.catalog.ListCheckouts(ctx, family.FamilyID)
 		if err != nil {
@@ -154,11 +183,20 @@ func (l *CheckoutLifecycle) ViewsHealth(ctx context.Context) (ViewsHealth, error
 		}
 		for _, checkout := range checkouts {
 			out.Checkouts[string(checkout.State)]++
+			held.checkouts[checkout.CheckoutID] = checkout
+		}
+		routes, err := l.catalog.FamilyCommitRoutes(ctx, family.FamilyID)
+		if err != nil {
+			heldErr = err
+		}
+		for checkoutID, commit := range routes {
+			held.routes[checkoutID] = commit
 		}
 		graphs, err := l.catalog.ListDedicatedGraphs(ctx, family.FamilyID)
 		if err != nil {
 			return out, err
 		}
+		held.graphs = append(held.graphs, graphs...)
 		for _, dedicated := range graphs {
 			views, err := l.catalog.ListRefViews(ctx, dedicated.GraphID)
 			if err != nil {
@@ -167,10 +205,11 @@ func (l *CheckoutLifecycle) ViewsHealth(ctx context.Context) (ViewsHealth, error
 			for _, view := range views {
 				out.RefViews[string(view.State)]++
 			}
+			held.refViews = append(held.refViews, views...)
 		}
 	}
 
-	generations, err := l.catalog.ListViewGenerations(ctx, store_sqlite.ViewGenerationFilter{})
+	generations, err := l.listAllViewGenerations(ctx)
 	if err != nil {
 		return out, err
 	}
@@ -178,8 +217,18 @@ func (l *CheckoutLifecycle) ViewsHealth(ctx context.Context) (ViewsHealth, error
 	for _, generation := range generations {
 		out.Generations[string(generation.State)]++
 	}
-	if backlog := l.retirementBacklogFrom(generations, time.Now()); !backlog.Empty() {
+	if backlog := l.retirementBacklogFrom(ctx, generations, l.clock()); !backlog.Empty() {
 		out.RetirementBacklog = &backlog
+	}
+	held.generations = generations
+	if heldErr == nil {
+		out.StoredCopies, heldErr = l.storedCopies(ctx, held)
+	}
+	if total, known, err := l.catalog.BaseCorpusTotal(ctx); err == nil && known {
+		out.LiveCorpus = &total
+	}
+	if heldErr != nil {
+		l.logger.Debug("checkout lifecycle: stored copies unavailable", zap.Error(heldErr))
 	}
 	return out, nil
 }

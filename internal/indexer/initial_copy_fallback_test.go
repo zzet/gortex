@@ -1,3 +1,5 @@
+//go:build !gortex_indexer_sharded || gortex_indexer_shard1
+
 package indexer
 
 import (
@@ -12,26 +14,6 @@ import (
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
 )
-
-type initialYieldCopyProbe struct {
-	calls  int
-	before func()
-	err    error
-}
-
-func (p *initialYieldCopyProbe) CopyPayloadGeneration(context.Context, int64, int64, string) (GenerationCopyCounts, error) {
-	p.calls++
-	if p.before != nil {
-		p.before()
-	}
-	return GenerationCopyCounts{}, p.err
-}
-
-// shortCopyRetryBackoff keeps the retry count of production with waits a test
-// can afford.
-var shortCopyRetryBackoff = []time.Duration{
-	time.Millisecond, 2 * time.Millisecond, 4 * time.Millisecond, 8 * time.Millisecond, 16 * time.Millisecond,
-}
 
 // TestClaimedBaseReasonNamesYield: a copy that yields on every attempt is
 // retried after each backoff, then the build re-parses into the same

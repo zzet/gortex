@@ -1,3 +1,5 @@
+//go:build !gortex_indexer_sharded || gortex_indexer_shard2
+
 package indexer
 
 import (
@@ -58,6 +60,10 @@ func TestTrackedNpmImportsSurviveEviction(t *testing.T) {
 				}
 				var targets []string
 				for _, e := range g.GetOutEdges("app/a.ts") {
+					if e.Line == 2 && (mode == "replace" || mode == "untrack") {
+						assert.Equal(t, "unresolved::lib/index.ts", e.To, "an unmarked import waits for its target")
+						continue
+					}
 					require.Equal(t, 1, e.Line, "unmarked relative import must still be removed")
 					targets = append(targets, e.To)
 					assert.False(t, e.CrossRepo)
@@ -84,16 +90,24 @@ func TestTrackedNpmRepoParkingIsScoped(t *testing.T) {
 			g.AddEdge(&graph.Edge{From: "app/a.ts::run", To: "lib/index.ts::f", Kind: graph.EdgeReferences, FilePath: "app/a.ts", CrossRepo: true})
 			_, _, err := evictRepoCurrentGeneration(g, "lib")
 			require.NoError(t, err)
-			assert.Empty(t, g.GetOutEdges("other/a.ts::run"))
-			calls := g.GetOutEdges("app/a.ts::run")
-			if marked {
-				require.Len(t, calls, 1)
-				assert.Equal(t, graph.EdgeCalls, calls[0].Kind)
-				assert.Equal(t, "unresolved::f", calls[0].To)
-				assert.False(t, calls[0].CrossRepo)
-			} else {
-				assert.Empty(t, calls)
+			// Only the calls of the file with the marked import go back to the
+			// npm name; every other link waits for the target it had.
+			targets := map[string]string{}
+			for _, from := range []string{"app/a.ts::run", "other/a.ts::run"} {
+				for _, e := range g.GetOutEdges(from) {
+					targets[from+" "+string(e.Kind)] = e.To
+					assert.False(t, e.CrossRepo)
+				}
 			}
+			call := "unresolved::lib/index.ts::f"
+			if marked {
+				call = "unresolved::f"
+			}
+			assert.Equal(t, map[string]string{
+				"app/a.ts::run calls":      call,
+				"app/a.ts::run references": "unresolved::lib/index.ts::f",
+				"other/a.ts::run calls":    "unresolved::lib/index.ts::f",
+			}, targets)
 		})
 	}
 }
@@ -125,7 +139,9 @@ func TestNonNpmEvictionDoesNotHydrateIncoming(t *testing.T) {
 			_, _, err := evictRepoCurrentGeneration(g, "lib")
 			require.NoError(t, err)
 			assert.Zero(t, g.incomingReads, "non-npm eviction must not hydrate incoming adjacency")
-			assert.Empty(t, g.GetOutEdges("other/a.go::run"))
+			calls := g.GetOutEdges("other/a.go::run")
+			require.Len(t, calls, 1)
+			assert.Equal(t, "unresolved::lib/a.go::f", calls[0].To)
 		})
 	}
 }

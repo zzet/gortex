@@ -1,3 +1,5 @@
+//go:build !gortex_indexer_sharded || gortex_indexer_shard1
+
 package indexer
 
 import (
@@ -6,12 +8,11 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
-
-	"go.uber.org/zap"
 
 	"github.com/zzet/gortex/internal/config"
 	"github.com/zzet/gortex/internal/gitcmd"
@@ -19,85 +20,7 @@ import (
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
 	"github.com/zzet/gortex/internal/pathkey"
 	"github.com/zzet/gortex/internal/reconcile"
-	"github.com/zzet/gortex/internal/search"
 )
-
-func newCheckoutObservationFixture(t testing.TB) (*CheckoutLifecycle, *store_sqlite.Catalog, string, string, string, func()) {
-	t.Helper()
-	builderIsolateGit(t)
-	dir := builderTempDir(t, "observe")
-	primary := filepath.Join(dir, "primary")
-	if err := os.Mkdir(primary, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	builderGit(t, primary, "init", "--initial-branch=main")
-	builderWriteTree(t, primary, builderTreeA())
-	builderGit(t, primary, "add", "-A")
-	builderGit(t, primary, "commit", "-m", "primary")
-	store := builderOpenStore(t, "observe")
-	configPath := filepath.Join(dir, "config.yaml")
-	gc := &config.GlobalConfig{}
-	gc.SetConfigPath(configPath)
-	if err := gc.Save(); err != nil {
-		t.Fatal(err)
-	}
-	cm, err := config.NewConfigManager(configPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	mi := NewMultiIndexer(store, newTestRegistry(), search.NewNull(), cm, zap.NewNop())
-	lc, err := NewCheckoutLifecycle(CheckoutLifecycleConfig{MultiIndexer: mi, ConfigManager: cm, Graph: store, Logger: zap.NewNop()})
-	if err != nil {
-		t.Fatal(err)
-	}
-	var once sync.Once
-	closeFixture := func() { once.Do(func() { _ = lc.Close(); _ = mi.Close(context.Background()) }) }
-	t.Cleanup(closeFixture)
-	tracked, err := lc.Register(context.Background(), config.RepoEntry{Path: primary, Name: "primary"}, TrackSourceCLI)
-	if err != nil || tracked.CatalogErr != nil {
-		t.Fatalf("register primary: %v %v", err, tracked.CatalogErr)
-	}
-	// Only metadata is measured/asserted here. A closed TEST-LOCAL build gate
-	// makes any accidental synchronous indexing observable as a stalled call.
-	lc.SetBuildGate(NewViewBuildGate())
-	return lc, store.Catalog(), primary, tracked.FamilyID, configPath, closeFixture
-}
-
-// checkoutObservationTestWait bounds how long a test waits for discovery work
-// to settle. That work runs Git and may take up to its own work deadline, which
-// a loaded machine (the full package in parallel, CI runners) can approach; a
-// shorter fixed wait fails while the code is within its contract. What the
-// tests assert is that each request returns within its bounded wait.
-var checkoutObservationTestWait = testTimingSlack(checkoutObservationWorkTimeout)
-
-// checkoutObservationTestWorkBudget replaces a job's work budget
-// (observationWorkTimeout) in tests that need their jobs to stay live across
-// several Git-backed steps. On a loaded machine those steps together can
-// outlast the production budget, and the job would expire mid-test.
-const checkoutObservationTestWorkBudget = time.Minute
-
-// Slow Git startup may outlive a request's wait budget, but retries must join
-// the same lifecycle-owned work. Only a typed pending outcome is retryable.
-func observeCheckoutUntilSettled(t testing.TB, lc *CheckoutLifecycle, path string, authorize ...func(string) error) (store_sqlite.Checkout, bool, error) {
-	t.Helper()
-	ctx, cancel := context.WithTimeout(context.Background(), checkoutObservationTestWait)
-	defer cancel()
-	for {
-		started := time.Now()
-		checkout, found, err := lc.ObserveCheckoutPath(ctx, path, authorize...)
-		if elapsed := time.Since(started); elapsed > testTimingSlack(time.Second) {
-			t.Fatalf("discovery request exceeded bounded wait: %s", elapsed)
-		}
-		if !errors.Is(err, ErrCheckoutMutationBusy) || ctx.Err() != nil {
-			return checkout, found, err
-		}
-		select {
-		case <-ctx.Done():
-			return store_sqlite.Checkout{}, false, ctx.Err()
-		case <-time.After(time.Millisecond):
-		}
-	}
-}
 
 func TestObserveCheckoutPathDiscoversNewWorktreeWithoutTracking(t *testing.T) {
 	lc, catalog, primary, familyID, configPath, _ := newCheckoutObservationFixture(t)
@@ -307,8 +230,13 @@ func TestObserveCheckoutPathStuckFamilyLeavesOtherRequestsAlone(t *testing.T) {
 	if err != nil || tracked.CatalogErr != nil {
 		t.Fatalf("register other family: %v %v", err, tracked.CatalogErr)
 	}
-	stuck := filepath.Join(base, "stuck")
-	builderGit(t, primary, "worktree", "add", "-b", "stuck", stuck)
+	// Discovery is one entry per checkout root, so each request is its own
+	// worktree of the stuck family.
+	stuckWorktree := func(name string) string {
+		root := filepath.Join(base, "stuck-"+name)
+		builderGit(t, primary, "worktree", "add", "-q", "--detach", root)
+		return root
+	}
 	late := filepath.Join(base, "late")
 	builderGit(t, other, "worktree", "add", "-b", "late", late)
 	outside := []string{filepath.Join(base, "plain")}
@@ -339,10 +267,9 @@ func TestObserveCheckoutPathStuckFamilyLeavesOtherRequestsAlone(t *testing.T) {
 			}
 		}
 	}()
-	stuckRoot := pathkey.CanonicalExistingRoot(stuck)
 	var entered atomic.Int32
 	lc.observationInventory = func(ctx context.Context, path string) (*gitstate.FamilyInventory, error) {
-		if pathkey.HasPathPrefix(path, stuckRoot) {
+		if strings.HasPrefix(filepath.Base(path), "stuck-") {
 			lc.observationMu.Lock()
 			job := lc.observationJobs[path]
 			lc.observationMu.Unlock()
@@ -377,10 +304,7 @@ func TestObserveCheckoutPathStuckFamilyLeavesOtherRequestsAlone(t *testing.T) {
 	requests := make([]string, requestCount)
 	errs := make([]error, len(requests))
 	for i := range requests {
-		requests[i] = filepath.Join(stuck, fmt.Sprintf("request-%d", i))
-		if err := os.Mkdir(requests[i], 0o755); err != nil {
-			t.Fatal(err)
-		}
+		requests[i] = stuckWorktree(fmt.Sprintf("request-%d", i))
 	}
 	// Busy callers alone do not prove occupied slots: their 250ms budget
 	// also includes marker/catalog work before admission. Establish eight
@@ -459,13 +383,10 @@ func TestObserveCheckoutPathStuckFamilyLeavesOtherRequestsAlone(t *testing.T) {
 		}
 		time.Sleep(time.Millisecond)
 	}
-	extra := filepath.Join(stuck, "extra")
-	if err := os.Mkdir(extra, 0o755); err != nil {
-		t.Fatal(err)
-	}
+	extra := stuckWorktree("extra")
 	_, _, err = lc.ObserveCheckoutPath(t.Context(), extra)
 	var pending *CheckoutDiscoveryPendingError
-	if !errors.Is(err, ErrCheckoutMutationBusy) || !errors.As(err, &pending) || !pathkey.EqualPaths(pending.Root, stuckRoot) || pending.Family != familyID || pending.Reason != checkoutDiscoveryFamilyCapacity {
+	if !errors.Is(err, ErrCheckoutMutationBusy) || !errors.As(err, &pending) || !pathkey.EqualPaths(pending.Root, pathkey.CanonicalExistingRoot(extra)) || pending.Family != familyID || pending.Reason != checkoutDiscoveryFamilyCapacity {
 		t.Errorf("stuck family's new path: %v", err)
 	}
 	if _, _, err := lc.ObserveCheckoutPath(t.Context(), draining); !errors.Is(err, ErrCheckoutMutationBusy) || checkoutDiscoveryReason(err) != checkoutDiscoveryDraining {
@@ -530,10 +451,9 @@ func TestObserveCheckoutPathDeniedDiscoveriesLeaveFamilyCapacity(t *testing.T) {
 	builderGit(t, primary, "worktree", "add", "-b", "own", worktree)
 	denied := errors.New("outside authorized workspace")
 	for i := range checkoutObservationFamilyCapacity {
-		dir := filepath.Join(primary, fmt.Sprintf("denied-%d", i))
-		if err := os.Mkdir(dir, 0o755); err != nil {
-			t.Fatal(err)
-		}
+		// One entry per checkout root: each denied discovery is its own worktree.
+		dir := filepath.Join(filepath.Dir(primary), fmt.Sprintf("denied-%d", i))
+		builderGit(t, primary, "worktree", "add", "-q", "--detach", dir)
 		if _, found, err := observeCheckoutUntilSettled(t, lc, dir, func(string) error { return denied }); found || !errors.Is(err, denied) {
 			t.Fatalf("denied observation %d: found=%v err=%v", i, found, err)
 		}
@@ -934,12 +854,6 @@ func TestObserveCheckoutPathRejectsBindingChangesWhileProofIsPending(t *testing.
 			}
 		})
 	}
-}
-
-func checkoutObservationJobForTest(lc *CheckoutLifecycle, path string) *checkoutObservationJob {
-	lc.observationMu.Lock()
-	defer lc.observationMu.Unlock()
-	return lc.observationJobs[pathkey.CanonicalExistingRoot(path)]
 }
 
 func checkoutObservationJobStateForTest(job *checkoutObservationJob) string {

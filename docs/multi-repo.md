@@ -231,6 +231,16 @@ Launchers capture crashes and other output in `daemon.stderr.log`, in the same
 directory. Existing Unix and Windows installs that inherit `daemon.log` handles
 are redirected there automatically when rotation is enabled; no reinstall is
 needed for those installs.
+
+If a daemon disappears without a panic, check `daemon.stderr.log` for a
+`[gortex launcher] daemon exited` line matching its PID. A launcher that is
+still running (for example, an MCP client) records the exit code, signal when
+available, and on Windows the hexadecimal process status. An exit code alone
+does not identify who stopped the process. A short-lived launcher such as
+`daemon start --detach` normally exits first. On the next start the daemon
+warns if it finds runtime state left by a process known to be gone. The state
+update time is not the time of death.
+
 New Windows Task Scheduler logon tasks explicitly enable log capture: rotating
 JSON goes to `daemon.log`, and raw stdout/stderr and Go runtime panic output go
 to `daemon.stderr.log`. Reinstall an existing scheduled task with
@@ -249,7 +259,7 @@ New launchers and new Windows logon tasks capture both JSON and raw output in
 The daemon's defaults handle typical workflows without configuration. These knobs exist for monorepos, branch-heavy workflows, or filesystems without fsnotify support.
 
 ```yaml
-# ~/.gortex/config.yaml (or per-repo .gortex.yaml)
+# .gortex.yaml at the root of the tracked repository
 watch:
   debounce_ms: 150            # per-file patch debounce (default 150)
 
@@ -270,7 +280,7 @@ generation build also reads files whose declarations the change relies on.
 The two sets are capped separately:
 
 ```yaml
-# ~/.gortex/config.yaml (or per-repo .gortex.yaml)
+# .gortex.yaml at the root of the tracked repository
 index:
   affected_by_reresolve_max: 0   # cap on dependent files re-resolved per change
                                  # (0 = built-in default, 200)
@@ -291,18 +301,20 @@ Environment variables:
 - `GORTEX_ONNX_TELEMETRY=1` — permit telemetry from the optional `embeddings_onnx` backend (off by default). Set it in the daemon's environment before starting it. An asserted `DO_NOT_TRACK` still forces off; `GORTEX_TELEMETRY` controls a separate rollup. See [ONNX Runtime telemetry](telemetry.md#onnx-runtime-telemetry).
 - `GORTEX_RECONCILE_INTERVAL` — janitor tick that walks every tracked repo and runs the full-tree `IncrementalReindexPaths` pipeline against disk. Insurance against fsnotify gaps on NFS/SMB mounts, inotify watch-limit exhaustion, or daemon downtime where edits happened offline. Default `1h`; `"0"` or `"off"` disables; otherwise any Go duration string (e.g., `15m`).
 - The daemon also watches each tracked repo's `.git/HEAD`, so branch switches and rebases reconcile incrementally (via `git diff --name-status`) rather than by re-indexing every changed file individually — no configuration needed.
-- `GORTEX_WARMUP_FULL_RETRACK=1` — force every repo through a whole-repo re-track (evict + re-parse every file) on the next warm restart instead of the default scoped reconcile. An escape hatch for when the on-disk change census itself is suspect.
+- `GORTEX_WARMUP_FULL_RETRACK=1` — force every repo through a whole-repo re-track (evict + re-parse every file) on the next warm restart instead of the default scoped reconcile. An escape hatch for when the on-disk change census itself is suspect. Recovering from a killed daemon no longer needs it: the store records an interrupted re-index or unfinished deferred passes, and the next start re-tracks or re-runs only the repositories that need it (see [architecture.md](architecture.md)).
 - `GORTEX_WARMUP_FULL_RESOLVE=1` — force the warm-restart master resolve to re-examine the whole graph instead of scoping to changed repos; also makes the resolver ignore the durable terminal-edge stamp and re-attempt every previously-given-up-on edge. Use when a scoped resolve is suspected of missing edges.
 - `GORTEX_WARMUP_FORCE_ENRICH=1` — bypass the persisted per-repo enrichment-completion markers and re-run semantic enrichment for every repo on warm restart, even ones whose marker already matches HEAD on a clean tree. An in-process type pass (`typescript-types`, `csharp-types`, …) cut by its deadline normally resumes after its last committed page on the next start; with this set it starts again from the first page, so unset it again once the forced pass has run — while it stays set, a pass cut by its deadline repeats the same first pages on every start and never completes.
 - `GORTEX_DAEMON_HTTP_ADDR` — TCP listen address for the daemon HTTP surface (`/mcp` + `/v1`), e.g. `127.0.0.1:7411`. Overrides the `daemon.http_addr` global config value; a non-empty `--http-addr` flag wins over both. Resolved at startup only. Unset in all three leaves HTTP disabled. Non-loopback binds require `--http-auth-token` or `GORTEX_DAEMON_HTTP_TOKEN`.
 - `GORTEX_DAEMON_MEMLIMIT` — standing soft memory limit installed at daemon boot, as a human size (`4GiB`, `2048MiB`, `2G`) or `off` / `0` to disable. The daemon is a long-lived background service; a soft limit makes the GC pace against a ceiling and resist heap balloon growth rather than letting the high-water climb toward machine RAM. Overrides the `daemon.memory_limit` config value; an explicit `GOMEMLIMIT` overrides both (the runtime already honors it). Unset applies the default policy: a quarter of host RAM, clamped to `[1GiB, 8GiB]`. The cold-index window temporarily raises this to a larger budget and restores it afterward.
 - `GORTEX_SHADOW_BUDGET_BYTES` — process-wide byte ceiling for the daemon's in-memory shadow admission gate. Unset applies the host-memory-aware daemon policy: 25% of the active indexing memory limit (`12.5%` of host/cgroup RAM under the default policy, or `25%` of an explicit `GOMEMLIMIT` / `GORTEX_DAEMON_MEMLIMIT` / `daemon.memory_limit`), clamped to `[1GiB, 2GiB]`. Setting an explicit non-negative integer byte count overrides the ceiling verbatim (`0` disables in-memory shadows).
-- `GORTEX_POTION=0` — pin the rerank semantic-cosine channel to the small baked GloVe word vectors instead of the bundled `potion-code-16M-v2` code model, saving roughly 31 MiB of resident heap at the cost of natural-language rerank quality. For symbol search, natural-language and other nonliteral queries can initialize the model; symbol, path, and signature queries only reuse an already loaded provider. The effective `query_class` override controls this choice. Other reranking consumers retain their existing initialization behavior. This is independent of the `embedding:` section (that drives vector indexing; this drives rerank scoring), and the provider is dropped after 30 minutes with no rerank traffic. The supported config form is `search.rerank_embedder: false`, which disables the channel entirely.
+- `GORTEX_POTION=0` — pin the rerank semantic-cosine channel to the small baked GloVe word vectors instead of the `minishlab/potion-code-16M-v2` code model (~32 MB downloaded from Hugging Face on first use, or loaded from a local sidecar / `GORTEX_POTION_DIR`), saving roughly 31 MiB of resident heap at the cost of natural-language rerank quality. By default (`search.rerank_embedder` unset) when not using the `local` embeddings provider, Gortex makes no network request and uses the baked GloVe vectors unless a local `potion-code-16M-v2` copy is already installed. Opt into downloading `potion-code-16M-v2` with `search.rerank_embedder: true` or by using the `local` embeddings provider (`embedding.provider: local`; `static` and `api` providers do not trigger a download); opt out of downloads while keeping local sidecars with `GORTEX_POTION_DOWNLOAD=0`, or disable the rerank semantic-cosine channel entirely with `search.rerank_embedder: false` (even when using the `local` embeddings provider). For symbol search, natural-language and other nonliteral queries can initialize the model; symbol, path, and signature queries only reuse an already loaded provider. The effective `query_class` override controls this choice. Other reranking consumers retain their existing initialization behavior, and the provider is dropped after 30 minutes with no rerank traffic.
+- `GORTEX_POTION_DOWNLOAD=0` — prevent the rerank semantic-cosine channel from downloading `minishlab/potion-code-16M-v2` from Hugging Face even when opted in (`search.rerank_embedder: true` or using the `local` embeddings provider). Offline installs that ship the model sidecar next to the binary or point `GORTEX_POTION_DIR` at it still load the local files; otherwise the channel logs the skip and falls back to the baked GloVe vectors.
+- `GORTEX_SAVINGS_FLUSH_INTERVAL` — how long the token-savings ledger buffers observations before committing them to the sidecar database. Default `60s` in the daemon (`5s` in a one-shot `gortex mcp`); any Go duration string (e.g. `200ms`); `0` commits every observation on its own. An explicit value is never overridden. See [When new events show up](savings.md#when-new-events-show-up).
 - `GORTEX_TRIGRAM_MAX_MB` — ceiling on the summed estimated heap of every live trigram searcher (default `256`; `0` disables the byte ceiling). The trigram index is the in-memory literal-search structure behind `search_text` / `find_declaration`, built lazily per repo on first use. A count cap alone does not bound it — three indexes of an arbitrarily large repo is still arbitrarily large — so this is the rule that makes the worst case a number. `gortex daemon status` prints a `trigram` line with the live count, current heap and the active budget.
 - `GORTEX_EDIT_DELTA_CACHE_MAX_MB` — total byte ceiling across all edit-delta per-stack caches (projection, prior-view, below-rows, provides, callee parameter index, dependency contracts, contract registry, and Go file inventory; default `512` MiB). Each stack's `BaseProjectionCache` ceiling is uniformly half the total budget (`limit / 2`) across all positive values so sibling caches and at least two active worktrees stay warm concurrently without ping-pong eviction. Interactive edits evict the stack's own least-recently-used entries when a per-stack or edge sub-cap is reached, while speculative background pre-warming never evicts cached entries. When positive, `ChainLayerRows` retains its independent 64-layer / 300k-row (~150 MiB/store) cap; setting `GORTEX_EDIT_DELTA_CACHE_MAX_MB <= 0` disables all edit-delta stack caching including `ChainLayerRows`, prior-fingerprint, and Go ownership lookup caches, as well as background stack pre-warming.
 - `GORTEX_TRIGRAM_MAX_LIVE` — how many repos may hold a built trigram index at once (default `3`). `0` means never build one: every text search then streams over the repo's known file list, holding no index state at the cost of scan latency. Binary files are excluded from the index and from literal search regardless of these settings.
 - `GORTEX_TRIGRAM_IDLE_TTL` — how long an unused trigram index is kept before it is dropped (default `10m`, any Go duration string). A repo being actively grepped re-touches its entry on every query, so the TTL only reclaims repos that have gone quiet.
-- `GORTEX_WATCHER_STARTUP_BARRIER_TIMEOUT` — how long a macOS watcher waits at startup for FSEvents to hand back its own handshake marker, proving the stream is live and its replay has been ordered. Default `5s`; any Go duration string. Raise it if `daemon: some repositories are not being watched` appears on a very large tree or a busy machine. Exceeding it no longer stops the repo from being watched — the watcher continues in a degraded state, backed by the adaptive poller, and reports the reason.
+- `GORTEX_WATCHER_STARTUP_BARRIER_TIMEOUT` — how long a repository watcher waits at startup for its native backend to become ready (and, on macOS, for FSEvents to hand back its handshake marker proving the stream is live and ordered). Default is a flat `5s` at startup regardless of repository count so a degraded repository never stretches daemon startup; any positive Go duration string overrides it verbatim. On timeout the watcher falls back to the adaptive poller, surfaces the fallback in `gortex daemon status` and `/v1/health`, and retries promoting back to the live watcher in the background with jittered exponential backoff and an adaptive promotion budget scaled by promotion concurrency and repository file count (up to `30s`).
 - `GORTEX_CONTRACT_LINKED_POLICY` — when the daemon spends CPU on contract analysis for linked git worktrees: `idle` (default), `throttled` or `eager`. Overrides `contract_analysis.linked_policy`; see [Contract analysis in linked worktrees](#contract-analysis-in-linked-worktrees).
 - `GORTEX_DAEMON_MEMRELEASE=0` — disable the post-burst heap-to-OS release. By default the daemon calls `debug.FreeOSMemory()` at allocation-burst boundaries (warmup completion, a reconcile-janitor tick that reindexed something, the close of a cold-index window, and a whole-graph analysis pass) so a burst's high-water footprint is returned to the OS promptly instead of pinning resident memory at the peak. It only ever fires at those boundaries, never on a timer. On Linux builds against glibc the same quiet window also runs `malloc_trim(0)`, which returns memory freed by the C side of the process (tree-sitter parse buffers) to the OS; the setting disables that too.
 
@@ -316,9 +328,16 @@ from a graph that stopped advancing. The daemon reports it in three places:
 - **Startup.** `daemon: watching` logs `repos` (live) alongside `configured`.
   When they differ, a `daemon: some repositories are not being watched` warning
   names the first reason.
+- **Daemon status & health.** `gortex daemon status` (text and `--format json`)
+  marks any repository that fell back to the adaptive poller (`POLLER` state,
+  `watcher_fallback: true`, and retry schedule), and `/v1/health` includes a
+  non-terminal `watcher_poller_fallback` reason until background retry promotes
+  the repository back to live watching.
 - **Health push.** Subscribers receive a `degraded` readiness phase carrying
   `watch_degraded`, both for a watcher that never started and for one that
-  degraded later. The phase keeps the warmup state already reached
+  degraded later. The phase keeps the warmup state already reached, and clears
+  back to that warmup phase automatically once background retry promotes live
+  watching back.
   (`warmup_phase`, `enriched`), so a degradation after warmup does not defer
   whole-graph analyses again.
 - **Read tools.** `read_file`, `get_symbol_source` and friends attach
@@ -330,10 +349,14 @@ Causes worth knowing:
   daemon, or a root the daemon cannot write a startup marker into. The repo is
   not watched at all until the daemon restarts.
 - **A degraded watcher** — inotify or file-descriptor exhaustion (raise
-  `fs.inotify.max_user_watches` / `ulimit -n`), a slow mount, or a macOS
-  startup barrier that did not complete within
-  `GORTEX_WATCHER_STARTUP_BARRIER_TIMEOUT`. Live watching continues, with the
-  adaptive poller covering what the native backend misses.
+  `fs.inotify.max_user_watches` / `ulimit -n`), a slow mount, or a startup
+  readiness / ordering barrier that did not complete within
+  `GORTEX_WATCHER_STARTUP_BARRIER_TIMEOUT`. When the native backend falls back
+  to the adaptive poller due to transient startup load or exhaustion, the
+  daemon surfaces it in `gortex daemon status` and automatically retries
+  promoting back to the live watcher in the background (with exponential
+  backoff up to 10 minutes), clearing the fallback state once live watching
+  recovers.
 
 `GORTEX_RECONCILE_INTERVAL` bounds how long any of this can hide drift: the
 janitor walks every tracked repo against disk on that tick regardless of
@@ -365,7 +388,8 @@ through the build gate, for every one at startup — most of them never read. So
 automatic checkout the startup inventory sees keeps only its catalog row until a
 session or query selects it; the first selection wakes its coordinator, and the
 retry that follows finds the composed view built. A worktree already being served
-resumes on restart through its persisted route. A `git worktree add` performed
+is answered from its persisted route after a restart, with no coordinator until it
+is selected again. A `git worktree add` performed
 while the daemon is running is built eagerly on discovery by default — set
 `views.lazy_worktree_activation: true` (or `GORTEX_WORKTREE_LAZY_ACTIVATION=1`,
 which overrides the file either way) to defer those too, for worktree-heavy trees
@@ -400,29 +424,87 @@ every candidate is offered to the same guarded retire the coordinators use, so a
 routed, based-upon or leased generation is simply offered again next sweep. A
 selector whose payload was evicted resolves and rebuilds on its next selection.
 
+The [ref-view and checkout byte limits](configuration.md#views) use indexed
+payload estimates, not source sizes. Ref views default to **24 GiB per graph**.
+Unrouted checkout layers share **2 GiB across all checkouts**; a physical
+generation shared by several worktrees counts once. [Review custom limits
+on upgrade](upgrade-v0.64.15.md#retained-cache-byte-limits): indexed size was
+about 58 times the source size in one sample. When row counts are unavailable
+(for example, while seeding or with `GORTEX_SQLITE_ROW_COUNTERS=0`), only
+count and age limits apply. There is no source-size fallback.
+
 ```yaml
-# ~/.gortex/config.yaml (or per-repo .gortex.yaml)
+# the daemon's own config: ~/.gortex/.gortex.yaml, or the file passed with --config
+# (ignored in ~/.gortex/config.yaml and in a tracked repository's .gortex.yaml)
 views:
   retain_inactive: 168h          # keep a generation this long after the last
                                  # selection of the view serving it (default 7 days)
   max_cached_generations: 32     # per-graph cap on cached ref-view generations
-  max_bytes_per_graph: 5368709120  # per-graph payload budget in bytes (default 5 GiB)
+  max_bytes_per_graph: 25769803776 # estimated indexed bytes per graph (default 24 GiB)
   superseded_chain_retention: 2    # replaced base chains kept per graph so a revert
                                    # re-adopts instead of rebuilding (-1 keeps none)
   lazy_worktree_activation: false  # keep a runtime-discovered worktree dormant
                                    # until it is selected, too (default: eager on
                                    # discovery; startup inventory is always dormant)
+  idle_coordinator_minutes: 120    # park an idle worktree's build loop (0 disables)
+  idle_checkout_days: 7            # release an idle worktree's layers (0 disables)
+  coordinator_parking: on          # park idle worktree coordinators past the cap
+                                   # and bound checkout text indexes (off: keep all)
+  max_live_coordinators: 0         # live worktree coordinators (0: derive from
+                                   # the memory budget, clamped to 2..16)
+  coordinator_memory_budget: 0     # bytes the live coordinators may use together
+                                   # (0: half the daemon's memory limit)
 ```
+
+**Idle worktrees give back what they hold, in two steps.** A linked worktree
+that no session has used and no edit has touched for `idle_coordinator_minutes`
+is *parked*: its build loop and file watcher stop, while its route, its reuse
+caches and its language servers stay, so the next use resumes it without a
+rebuild. One idle for `idle_checkout_days` is *released*: its layers go back to
+the retirement sweep and its next use rebuilds them. A quiet worktree whose
+layers stand on a replaced copy of the repository, one the retention window no
+longer keeps, is released after 15 minutes instead, because it is all that keeps
+that copy on disk. The primary checkout, a
+dedicated checkout, a worktree that is activating or converging, and one with an
+uncommitted file modified within the interval are never parked or released.
+Last use is persisted (at most one write per worktree per minute), so a restart
+does not reset it, and nothing is parked or released in the first ten minutes
+after a start (or the shortest configured interval, if that is shorter).
+`GORTEX_IDLE_CHECKOUT_MINUTES` and then `GORTEX_IDLE_CHECKOUT_DAYS` override
+`idle_checkout_days`, in that order; `0` disables the release either way.
+
+Persisting last use adds a table to the store. A store opened by this version
+cannot be opened by an older one; to downgrade, delete the store and re-index.
 
 Each is "unset" at zero (or at an unparseable duration, which is logged) and
 takes the shipped bound; a cap of zero would evict a generation the moment it
 was published. `superseded_chain_retention` is not a ref-view bound: it
 counts the replaced committed-base chains each graph keeps, so a branch that
-moves back to a recent commit re-adopts its base instead of rebuilding it. A
+moves back to a recent commit re-adopts its base instead of rebuilding it. Only
+chains built with the current configuration, extractors, resolver and workspace
+siblings count; any other chain cannot be re-adopted and is not kept. A
 negative value keeps none, which lets the store shrink sooner at the cost of
-that rebuild; a larger value keeps more of them on disk. Language-server
+that rebuild; a larger value keeps more of them on disk. The storage section of
+`gortex daemon status` lists every copy a repository has on disk and what keeps
+it, including the worktree that holds it. Language-server
 enrichment of a routed checkout has its own bounds — see
 [`semantic.checkout_lsp`](lsp.md#checkout-workspaces).
+
+**Live worktree coordinators are capped.** Each selected linked worktree runs a
+coordinator that keeps its view current. Past `max_live_coordinators`, the
+least recently used coordinator that is idle is parked, as described above,
+without waiting for `idle_coordinator_minutes`. A coordinator is idle
+when it has had no call for two minutes, has no build or edit in flight, and its
+view is fully routed. Parking stops its loop and file watcher and keeps its
+published view, so reads keep answering from it. The next call reactivates it,
+and a `search_text` waits up to five seconds for that. A new coordinator is
+never refused: when nothing is parkable, the daemon runs over the cap until
+something is. The per-worktree text indexes behind `search_text` are bounded
+the same way: one unused for 15 minutes is dropped, and past the cap of one
+more than the coordinator cap (at least four), the least recently used one
+that has not been searched in the last two minutes goes first. A dropped index
+is rebuilt on the next search. The status payload reports
+`views_coordinator_cap`, `views_coordinators` and `views_checkout_searchers`.
 
 **A view and a checkout at the same commit build separately.** That is by
 design, not a missed cache hit: a checkout's commit layer is keyed per checkout

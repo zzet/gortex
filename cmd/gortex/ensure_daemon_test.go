@@ -60,6 +60,8 @@ func restoreSeams() {
 	binaryVersion = canonicalVersion
 	stopStaleDaemon = stopDaemonForHandoff
 	serviceActive = defaultServiceActive
+	serviceProgram = defaultServiceProgram
+	launchdKickstart = defaultLaunchdKickstart
 	serviceConfigured = defaultServiceConfigured
 	serviceRestart = defaultServiceRestart
 }
@@ -68,10 +70,13 @@ func restoreSeams() {
 // dir per test so concurrent runs and prior fail-markers don't interfere.
 func isolateSpawnLock(t *testing.T) {
 	t.Setenv("XDG_CACHE_HOME", t.TempDir())
+	prevServiceProgram := serviceProgram
+	serviceProgram = func() (serviceTarget, bool) { return serviceTarget{}, false }
 	prevServiceConfigured := serviceConfigured
 	serviceConfigured = func() bool { return false }
 	_ = os.Remove(daemon.SpawnFailMarkerPath())
 	t.Cleanup(func() {
+		serviceProgram = prevServiceProgram
 		serviceConfigured = prevServiceConfigured
 		_ = os.Remove(daemon.SpawnFailMarkerPath())
 		_ = os.Remove(daemon.SpawnLockPath())
@@ -117,6 +122,31 @@ func TestEnsureDaemon_StopIntentSuppressesAutostart(t *testing.T) {
 	}
 	if atomic.LoadInt32(&spawned) != 0 {
 		t.Fatal("a deliberately-stopped daemon must not be auto-respawned")
+	}
+}
+
+// A caller queued on the spawn lock behind another spawn must see a stop the
+// user issued while it waited: the stop intent is checked again under the
+// lock, so a late autostart never resurrects a daemon the user just stopped.
+func TestEnsureDaemon_StopIntentRecheckedUnderSpawnLock(t *testing.T) {
+	isolateSpawnLock(t)
+	defer restoreSeams()
+	var spawned int32
+	var stopped atomic.Bool
+	isDaemonRunning = func() bool { return false }
+	stopIntentActive = stopped.Load
+	waitForDaemonSpawnLock = func(context.Context, spawnLockTryer, spawnLockWaitOptions) (bool, error) {
+		// The user runs `gortex daemon stop` while this caller waits.
+		stopped.Store(true)
+		return true, nil
+	}
+	t.Cleanup(func() { waitForDaemonSpawnLock = waitForSpawnLock })
+	spawnDaemon = func() error { atomic.AddInt32(&spawned, 1); return nil }
+	if d := ensureDaemonReady(true); d != daemonUnavailable {
+		t.Fatalf("stop issued during the lock wait => daemonUnavailable, got %d", d)
+	}
+	if atomic.LoadInt32(&spawned) != 0 {
+		t.Fatal("a daemon stopped during the spawn-lock wait was respawned")
 	}
 }
 

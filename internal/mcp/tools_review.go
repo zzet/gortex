@@ -20,6 +20,7 @@ import (
 	"github.com/zzet/gortex/internal/graphview"
 	"github.com/zzet/gortex/internal/llm"
 	"github.com/zzet/gortex/internal/query"
+	"github.com/zzet/gortex/internal/reach"
 	"github.com/zzet/gortex/internal/review"
 	"github.com/zzet/gortex/internal/semantic/lsp"
 	"github.com/zzet/gortex/internal/testpath"
@@ -80,6 +81,7 @@ func (s *Server) registerReviewTools() {
 			mcp.WithString("format", mcp.Description("Output format: json (default), gcx (GCX1 compact wire format), or toon")),
 			mcp.WithNumber("max_bytes", mcp.Description("Cap the marshaled response at this many bytes. The longest list is trimmed first; truncation metadata rides on the response. Omit for no cap.")),
 			mcp.WithNumber("max_tokens", mcp.Description("Token budget for the response and the internal review pack handed to the LLM.")),
+			withScopeParams("project", "ref", "workspace"),
 		),
 		s.handleReviewPack,
 	)
@@ -123,6 +125,7 @@ func (s *Server) registerReviewTools() {
 			mcp.WithBoolean("dry_run", mcp.Description("Build and return the would-post (already-redacted) payloads without any network call. Default: false.")),
 			mcp.WithString("format", mcp.Description("Output format: json (default), gcx, or toon")),
 			mcp.WithNumber("max_bytes", mcp.Description("Cap the marshaled response at this many bytes. Omit for no cap.")),
+			withScopeParams("project", "ref", "workspace"),
 		),
 		s.handlePostReview,
 	)
@@ -263,7 +266,7 @@ func (s *Server) handleSiblingDiffContext(ctx context.Context, req mcp.CallToolR
 
 	// Resolve the focus set: explicit focus_files / focus_file plus the file
 	// of any focus_symbol_id.
-	focus := s.resolveFocusFiles(ctx, req)
+	focus := s.resolveFocusFiles(ctx, req, repoPrefix)
 	focusList := make([]string, 0, len(focus))
 	for f := range focus {
 		focusList = append(focusList, f)
@@ -284,7 +287,7 @@ func (s *Server) handleSiblingDiffContext(ctx context.Context, req mcp.CallToolR
 		if derr != nil || strings.TrimSpace(raw) == "" {
 			continue
 		}
-		relation, score := s.siblingRelation(ctx, f, focusList)
+		relation, score := s.siblingRelation(ctx, f, focusList, repoPrefix)
 		siblings = append(siblings, siblingDiffRow{
 			File:     f,
 			Relation: relation,
@@ -342,24 +345,32 @@ func cleanRepoRelPath(p string) string {
 }
 
 // resolveFocusFiles collects the focus file set from focus_files / focus_file
-// (paths) and focus_symbol_id (the symbol's file). Paths are cleaned so they
-// join the MapGitDiff ChangedFiles keys.
-func (s *Server) resolveFocusFiles(ctx context.Context, req mcp.CallToolRequest) map[string]bool {
+// (paths) and focus_symbol_id (the symbol's file). Paths are normalized and
+// folded into repo-relative form so they join the MapGitDiff ChangedFiles keys.
+func (s *Server) resolveFocusFiles(ctx context.Context, req mcp.CallToolRequest, repoPrefix string) map[string]bool {
 	focus := map[string]bool{}
 	add := func(p string) {
-		p = cleanRepoRelPath(p)
-		if p != "" && p != "." {
+		p = strings.TrimSpace(p)
+		if p == "" {
+			return
+		}
+		// Git paths are relative to the diff target, which need not be
+		// the checkout selected for graph reads.
+		if view := requestViewPathRoot(ctx); view.serves(repoPrefix) {
+			p = s.graphRelPath(ctx, p)
+		} else if filepath.IsAbs(p) {
+			p = s.repoRelative(p)
+		}
+		if p = cleanRepoRelPath(reviewRepoRelPath(p, repoPrefix)); p != "" && p != "." {
 			focus[p] = true
 		}
 	}
 	for _, p := range strings.Split(req.GetString("focus_files", ""), ",") {
 		add(p)
 	}
-	if ff := req.GetString("focus_file", ""); ff != "" {
-		add(ff)
-	}
+	add(req.GetString("focus_file", ""))
 	if id := strings.TrimSpace(req.GetString("focus_symbol_id", "")); id != "" {
-		if n := s.readerFor(ctx).GetNode(id); n != nil && n.FilePath != "" {
+		if n := s.readerFor(ctx).GetNode(s.resolveSymbolID(ctx, id)); n != nil && n.FilePath != "" {
 			add(n.FilePath)
 		}
 	}
@@ -377,10 +388,11 @@ func (s *Server) resolveFocusFiles(ctx context.Context, req mcp.CallToolRequest)
 //
 // Score is a coarse band per relation (plus a co-change magnitude bump) so the
 // ranking is deterministic and the bands stay separable.
-func (s *Server) siblingRelation(ctx context.Context, file string, focusFiles []string) (string, float64) {
+func (s *Server) siblingRelation(ctx context.Context, file string, focusFiles []string, repoPrefix string) (string, float64) {
 	if len(focusFiles) == 0 {
 		return "none", 0
 	}
+	fileKey := joinRepoPrefix(repoPrefix, file)
 
 	// community / process sharing, evaluated symbol-wise across both sides.
 	reader := s.readerFor(ctx)
@@ -389,7 +401,7 @@ func (s *Server) siblingRelation(ctx context.Context, file string, focusFiles []
 	focusCommunities := map[string]bool{}
 	focusProcesses := map[string]bool{}
 	for _, ff := range focusFiles {
-		for _, n := range reader.GetFileNodes(ff) {
+		for _, n := range reader.GetFileNodes(joinRepoPrefix(repoPrefix, ff)) {
 			if communities != nil {
 				if c, ok := communities.NodeToComm[n.ID]; ok && c != "" {
 					focusCommunities[c] = true
@@ -405,14 +417,14 @@ func (s *Server) siblingRelation(ctx context.Context, file string, focusFiles []
 		}
 	}
 	if communities != nil && len(focusCommunities) > 0 {
-		for _, n := range reader.GetFileNodes(file) {
+		for _, n := range reader.GetFileNodes(fileKey) {
 			if c, ok := communities.NodeToComm[n.ID]; ok && focusCommunities[c] {
 				return "community", 100
 			}
 		}
 	}
 	if processes != nil && len(focusProcesses) > 0 {
-		for _, n := range reader.GetFileNodes(file) {
+		for _, n := range reader.GetFileNodes(fileKey) {
 			for _, p := range processes.NodeToProcs[n.ID] {
 				if focusProcesses[p] {
 					return "process", 80
@@ -424,7 +436,7 @@ func (s *Server) siblingRelation(ctx context.Context, file string, focusFiles []
 	// co-change: historical commit overlap between the sibling and a focus file.
 	bestCo := 0.0
 	for _, ff := range focusFiles {
-		if sc, ok := s.coChangeScores(ff)[file]; ok && sc > bestCo {
+		if sc, ok := s.coChangeScores(joinRepoPrefix(repoPrefix, ff))[fileKey]; ok && sc > bestCo {
 			bestCo = sc
 		}
 	}
@@ -592,6 +604,9 @@ func (s *Server) handleReview(ctx context.Context, req mcp.CallToolRequest) (*mc
 	if prep.diskReadAllowed {
 		ruleRoot = repoRoot
 	}
+	if repoPrefix != "" {
+		repo = repoPrefix
+	}
 	suppStore, suppRepoKey := s.reviewSuppressions()
 	report, err := review.RunWithUsage(ctx, s.readerFor(ctx), gen, s.reviewPricing(), review.Options{
 		RepoRoot:        ruleRoot,
@@ -635,9 +650,14 @@ func (s *Server) handleReview(ctx context.Context, req mcp.CallToolRequest) (*mc
 // on PK miss), reads each file once through a repository-rooted descriptor,
 // and runs all review detectors in single-parse RunBundle passes.
 func (s *Server) reviewRulepackMatches(ctx context.Context, changedFiles []string, domain analysis.PathDomain, repoPrefix string, allowedRepos map[string]bool) []astquery.Match {
+	kept, _ := s.reviewRulepackMatchesDetailed(ctx, changedFiles, domain, repoPrefix, allowedRepos)
+	return kept
+}
+
+func (s *Server) reviewRulepackMatchesDetailed(ctx context.Context, changedFiles []string, domain analysis.PathDomain, repoPrefix string, allowedRepos map[string]bool) ([]astquery.Match, int) {
 	collected := s.runReviewRulepackChangedFiles(ctx, changedFiles, domain, repoPrefix, allowedRepos)
 	if len(collected) == 0 {
-		return nil
+		return nil, 0
 	}
 
 	// Graph-grounding post-pass: drop the N+1 / check-then-act rows the resolved
@@ -646,11 +666,11 @@ func (s *Server) reviewRulepackMatches(ctx context.Context, changedFiles []strin
 	// post-match enrichment must precede it; path rewriting still happens only
 	// after the surviving rows are known.
 	s.enrichASTMatchesContext(ctx, collected)
-	kept := review.GroundReviewMatches(s.readerFor(ctx), collected)
+	kept, withheld := review.GroundReviewMatchesDetailed(s.readerFor(ctx), collected)
 	for i := range kept {
 		kept[i].File = reviewRepoRelPath(kept[i].File, repoPrefix)
 	}
-	return kept
+	return kept, withheld
 }
 
 // reviewChangedGraphPaths maps a changeset's file paths onto the vocabulary the
@@ -814,21 +834,33 @@ func (s *Server) coverageKnownForDiff(ctx context.Context, repoPrefix string, ch
 }
 
 // reviewImpact builds the per-changed-symbol blast-radius map review.Run uses to
-// rank per-file risk. A symbol whose impact analysis is empty is omitted.
-func (s *Server) reviewImpact(ctx context.Context, changed []analysis.ChangedSymbol) map[string]*analysis.ImpactResult {
+// rank per-file risk. Implementation bindings remain in the diff only.
+func (s *Server) reviewImpact(ctx context.Context, changed []analysis.ChangedSymbol, checks *review.ReviewChecks) map[string]*analysis.ImpactResult {
 	if len(changed) == 0 {
 		return nil
 	}
 	communities := s.getCommunities()
 	processes := s.getProcesses()
-	out := make(map[string]*analysis.ImpactResult, len(changed))
+	reader := s.readerFor(ctx)
+	out := make(map[string]*analysis.ImpactResult)
+	var issues diffImpactIssues
 	for _, cs := range changed {
-		if cs.ID == "" {
+		if cs.ID == "" || reach.IsImpactBinding(graph.NodeKind(cs.Kind)) || out[cs.ID] != nil {
 			continue
 		}
-		if ir := analysis.AnalyzeImpact(s.readerFor(ctx), []string{cs.ID}, communities, processes); ir != nil {
-			out[cs.ID] = ir
+		imp := diffImpactContext(ctx, reader, []string{cs.ID}, communities, processes)
+		out[cs.ID] = imp
+		issues |= impactResultIssues(imp)
+	}
+	// A successful file match does not imply a complete impact walk.
+	if issues != 0 {
+		if issues.incomplete() && checks.Impact.Status == review.CheckRan {
+			checks.Impact.Status = review.CheckPartial
 		}
+		if checks.Impact.Reason != "" {
+			checks.Impact.Reason += "; "
+		}
+		checks.Impact.Reason += issues.detail()
 	}
 	if len(out) == 0 {
 		return nil
@@ -1049,10 +1081,14 @@ type reviewEnvelope struct {
 // the impact rollup the simulation produced from a no-op rewrite of the symbol's
 // own range.
 type reviewPreview struct {
-	SymbolID           string `json:"symbol_id"`
-	BrokenCallers      int    `json:"broken_callers"`
-	BrokenImplementors int    `json:"broken_implementors"`
-	Summary            string `json:"summary"`
+	SymbolID           string   `json:"symbol_id"`
+	BrokenCallers      int      `json:"broken_callers"`
+	BrokenImplementors int      `json:"broken_implementors"`
+	Complete           bool     `json:"complete"`
+	LowerBound         bool     `json:"lower_bound,omitempty"`
+	Truncated          bool     `json:"truncated"`
+	IncompleteReasons  []string `json:"incomplete_reasons,omitempty"`
+	Summary            string   `json:"summary"`
 }
 
 // highRiskD1Threshold is the direct-dependent (depth-1) count at or above which a
@@ -1118,13 +1154,9 @@ func (s *Server) handleReviewPack(ctx context.Context, req mcp.CallToolRequest) 
 
 	diff := prep.diff
 	impact := prep.impact
-	var ids []string
+	var ids, impactIDs []string
 	if diff != nil && prep.repoAllowed {
-		for _, cs := range diff.ChangedSymbols {
-			if cs.ID != "" {
-				ids = append(ids, cs.ID)
-			}
-		}
+		ids, impactIDs = reviewSymbolIDs(diff.ChangedSymbols)
 	}
 
 	// Impacted test targets → the concrete verification command, and the
@@ -1133,11 +1165,14 @@ func (s *Server) handleReviewPack(ctx context.Context, req mcp.CallToolRequest) 
 	// symbols for this change: whatever the repo-wide probe concludes, the
 	// envelope must never pair these files with a summary claiming there
 	// are none.
-	testTargets := s.reviewTestTargets(ctx, ids)
+	testTargets := s.reviewTestTargets(ctx, impactIDs)
 
 	ruleRoot := ""
 	if prep.diskReadAllowed {
 		ruleRoot = repoRoot
+	}
+	if repoPrefix != "" {
+		repo = repoPrefix
 	}
 	suppStore, suppRepoKey := s.reviewSuppressions()
 	report, err := review.RunWithUsage(ctx, s.readerFor(ctx), gen, s.reviewPricing(), review.Options{
@@ -1171,9 +1206,7 @@ func (s *Server) handleReviewPack(ctx context.Context, req mcp.CallToolRequest) 
 	// Gate: guard + architecture rules.
 	var guards []analysis.GuardViolation
 	if len(ids) > 0 && (s.hasGuardRules(ids) || !s.architecture.IsEmpty()) {
-		guardReader := s.readerFor(ctx)
-		guards = s.evaluateGuards(guardReader, ids)
-		guards = append(guards, analysis.EvaluateArchitecture(guardReader, s.architecture, ids)...)
+		guards = s.evaluateGuardRules(s.readerFor(ctx), ids)
 	}
 
 	// Verdict = the review report's worst-of, upgraded to BLOCK on any contract
@@ -1194,7 +1227,7 @@ func (s *Server) handleReviewPack(ctx context.Context, req mcp.CallToolRequest) 
 	changeView := prep.changeView
 	changedSyms := s.classifyChangedSymbols(ctx, diff, changeView, impact)
 
-	verCmd := review.VerificationCommand(testTargets, reviewPackLang(diff))
+	verCmd := review.VerificationCommand(testTargets, reviewPackLang(diff), s.goPackageLocator(ctx))
 
 	// Cost bound: run a speculative preview_edit for the high-risk (d=1-heavy)
 	// changed symbols only — skipped when disk reads are disallowed (e.g. git_ref).
@@ -1251,7 +1284,7 @@ func (s *Server) handleReviewPack(ctx context.Context, req mcp.CallToolRequest) 
 
 // classifyChangedSymbols stamps a change class + impact-risk tier on every
 // changed symbol. The class is graph-grounded on the symbol's diff-hunk text;
-// the risk tier is the symbol's AnalyzeImpact tier (LOW when no impact entry).
+// locals and parameters have no structural score, not a LOW score.
 func (s *Server) classifyChangedSymbols(ctx context.Context, diff *analysis.DiffResult, view *review.ChangeView, impact map[string]*analysis.ImpactResult) []classifiedSymbol {
 	if diff == nil {
 		return []classifiedSymbol{}
@@ -1261,10 +1294,10 @@ func (s *Server) classifyChangedSymbols(ctx context.Context, diff *analysis.Diff
 	for _, cs := range diff.ChangedSymbols {
 		hunk := review.SymbolHunk(reader, view, cs)
 		risk := string(analysis.RiskLow)
-		if impact != nil {
-			if ir := impact[cs.ID]; ir != nil && ir.Risk != "" {
-				risk = string(ir.Risk)
-			}
+		if reach.IsImpactBinding(graph.NodeKind(cs.Kind)) {
+			risk = riskUnknown
+		} else if ir := impact[cs.ID]; ir != nil && ir.Risk != "" {
+			risk = string(ir.Risk)
 		}
 		out = append(out, classifiedSymbol{
 			ID:    cs.ID,
@@ -1332,7 +1365,7 @@ func (s *Server) highRiskPreviews(ctx context.Context, diff *analysis.DiffResult
 			return nil, err
 		}
 		ir := impact[cs.ID]
-		if ir == nil || len(ir.ByDepth[1]) < highRiskD1Threshold {
+		if ir == nil || len(ir.ScoredAtDepth(1)) < highRiskD1Threshold {
 			continue
 		}
 		edit, ok := s.identityEditForSymbol(ctx, cs.ID)
@@ -1354,6 +1387,10 @@ func (s *Server) highRiskPreviews(ctx context.Context, diff *analysis.DiffResult
 			SymbolID:           cs.ID,
 			BrokenCallers:      len(step.brokenCallers),
 			BrokenImplementors: len(step.brokenImplementors),
+			Complete:           step.issues == 0,
+			LowerBound:         step.issues != 0,
+			Truncated:          step.issues.truncated(),
+			IncompleteReasons:  step.issues.reasons(),
 			Summary:            step.summary,
 		})
 	}
@@ -1369,13 +1406,12 @@ func (s *Server) identityEditForSymbol(ctx context.Context, id string) (lsp.Work
 	if requestReadsCommittedTree(ctx) {
 		return lsp.WorkspaceEdit{}, false
 	}
-	// Base read on purpose: this range is the "before" side the simulation
-	// is compared against.
-	n := s.graph.GetNode(id)
+	// The identity edit must use the same declaration and bytes as the simulation.
+	n := s.overlayBaseReaderFor(ctx).GetNode(id)
 	if n == nil || n.StartLine <= 0 || n.FilePath == "" {
 		return lsp.WorkspaceEdit{}, false
 	}
-	abs, err := s.resolveOverlayAbsPath(n.FilePath)
+	abs, err := s.resolveOverlayRequestAbsPath(ctx, n.FilePath)
 	if err != nil || abs == "" {
 		return lsp.WorkspaceEdit{}, false
 	}
@@ -1413,22 +1449,14 @@ func (s *Server) identityEditForSymbol(ctx context.Context, id string) (lsp.Work
 // privacy-safe receipt. A contract break or guard violation flags the
 // out-of-band hard blocker so the receipt's merge_blocker reflects the gates.
 func (s *Server) reviewReceipt(ctx context.Context, ids []string, diff *analysis.DiffResult, ci *contractImpact, guards []analysis.GuardViolation, scrub bool) analysis.ReviewReceipt {
-	var changedFiles []string
+	in := analysis.PRRiskInput{SymbolIDs: ids, Communities: s.getCommunities(), Processes: s.getProcesses()}
 	if diff != nil {
-		changedFiles = diff.ChangedFiles
+		// Security scans the original inventory, even when a binding is
+		// absent from the reader and cannot be resolved by ID.
+		in.ChangedSymbols = diff.ChangedSymbols
+		in.ChangedFiles = diff.ChangedFiles
 	}
-	communities := s.getCommunities()
-	var nodeToComm map[string]string
-	if communities != nil {
-		nodeToComm = communities.NodeToComm
-	}
-	result := analysis.ScorePRRisk(s.readerFor(ctx), analysis.PRRiskInput{
-		SymbolIDs:    ids,
-		ChangedFiles: changedFiles,
-		NodeToComm:   nodeToComm,
-		Communities:  communities,
-		Processes:    s.getProcesses(),
-	})
+	result := analysis.ScorePRRiskContext(ctx, s.readerFor(ctx), in)
 	blocker := (ci != nil && ci.Breaking > 0) || len(guards) > 0
 	return analysis.BuildReviewReceipt(result, "NONE", blocker, scrub)
 }
@@ -1515,6 +1543,10 @@ func reviewFileRiskPayload(risks []review.FileRisk) []map[string]any {
 			"symbols":   fr.Symbols,
 			"uncovered": fr.Uncovered,
 		}
+		if fr.UnverifiedParameterType {
+			row["unverified_parameter_type"] = true
+			row["inferred_count"] = fr.InferredCount
+		}
 		if fr.RiskDriver != nil {
 			row["risk_driver"] = fr.RiskDriver
 		}
@@ -1558,6 +1590,10 @@ func reviewPackPayload(env reviewEnvelope) map[string]any {
 			"symbol_id":           p.SymbolID,
 			"broken_callers":      p.BrokenCallers,
 			"broken_implementors": p.BrokenImplementors,
+			"complete":            p.Complete,
+			"lower_bound":         p.LowerBound,
+			"truncated":           p.Truncated,
+			"incomplete_reasons":  p.IncompleteReasons,
 			"summary":             p.Summary,
 		})
 	}

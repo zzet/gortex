@@ -34,6 +34,7 @@ type relationFreshness struct {
 	projected         bool   // current request served an exact file-local projection
 	storeBusy         bool   // selected store sections were unavailable
 	publishing        bool   // a graph publication kept the walk waiting until its deadline
+	catchingUp        bool   // the impact walk may cross relations a recent edit still owes
 	fileReason        string // an observed reason the request deferred a file projection
 	scope             string
 	state             string   // Empty is fresh internally; explicit responses may render fresh or unknown.
@@ -255,10 +256,11 @@ func (s *Server) relationScope(ctx context.Context, ids, files []string) func(ab
 		if id == "" {
 			continue
 		}
+		id = s.resolveSymbolID(ctx, id)
 		node := reader.GetNode(id)
 		if node == nil {
 			if file := graph.IDFile(id); file != "" {
-				scoped[file] = true
+				scoped[s.graphRelPath(ctx, file)] = true
 			}
 			names = append(names, identifierName(id[strings.LastIndex(id, ":")+1:]))
 			continue
@@ -283,7 +285,7 @@ func (s *Server) relationScope(ctx context.Context, ids, files []string) func(ab
 	}
 	named := make(map[string]bool)
 	return func(absPath string) bool {
-		rel := s.repoRelative(absPath)
+		rel := s.repoRelativeForRequest(ctx, absPath)
 		if scoped[rel] {
 			return true
 		}
@@ -351,6 +353,9 @@ func (f relationFreshness) requireFreshError() *mcp.CallToolResult {
 	if f.publishing {
 		message += "; a graph publication held the impact walk's read until its deadline"
 	}
+	if f.catchingUp {
+		message += "; relations of recent edits are still being resolved"
+	}
 	return mcp.NewToolResultError(message)
 }
 
@@ -364,6 +369,47 @@ func (f relationFreshness) publicationPending() relationFreshness {
 	}
 	f.publishing = true
 	return f
+}
+
+// relationsPending labels an answer whose impact walk may cross relations a
+// recent edit still owes (analysis.ImpactResult.Pending). The edit can lie
+// outside the direct relation scope the label was taken for.
+func (f relationFreshness) relationsPending() relationFreshness {
+	if f.state == "" || f.state == "fresh" {
+		f.state = "pending"
+	}
+	f.catchingUp = true
+	return f
+}
+
+// withFreshImpactWalks makes a require_fresh request's impact walks wait for
+// relations recent edits still owe. The returned function turns an answer that
+// was read without them into a refusal, unless the call may have had effects.
+func withFreshImpactWalks(ctx context.Context, tool string, req mcp.CallToolRequest, freshness requestFreshness) (context.Context, func(*mcp.CallToolResult, error) *mcp.CallToolResult) {
+	if !freshness.requireFresh {
+		return ctx, func(res *mcp.CallToolResult, _ error) *mcp.CallToolResult { return res }
+	}
+	started := time.Now()
+	ctx, parked := reach.WithParkedWait(ctx, freshness.effectiveDeadline(started, ctx))
+	return ctx, func(res *mcp.CallToolResult, err error) *mcp.CallToolResult {
+		if err != nil || res == nil || res.IsError || !parked() || !impactRefusalIsSafe(tool, req) {
+			return res
+		}
+		label := relationFreshness{scope: "relations", waited: time.Since(started)}
+		return label.relationsPending().requireFreshError()
+	}
+}
+
+// impactRefusalIsSafe is lateExactnessRefusalIsSafe for the impact walk, which
+// also knows the read-only shapes of the two conditional writers that walk.
+func impactRefusalIsSafe(tool string, req mcp.CallToolRequest) bool {
+	switch tool {
+	case "analyze":
+		return req.GetString("kind", "") == "impact"
+	case "change_contract":
+		return !req.GetBool("ack", false)
+	}
+	return lateExactnessRefusalIsSafe(tool)
 }
 
 // impactWalkContext bounds the coordination waits of the impact walk by the
@@ -444,18 +490,18 @@ type provisionalSite struct {
 // is among them it is one site without a line: until that edit publishes, the
 // graph's span of the node may not hold, and a line that names the node there
 // may be a new caller or the definition itself.
-func (s *Server) provisionalSites(g graph.Reader, gaps []*mutationReceipt, node *graph.Node) []provisionalSite {
+func (s *Server) provisionalSites(ctx context.Context, g graph.Reader, gaps []*mutationReceipt, node *graph.Node) []provisionalSite {
 	names := []string{identifierName(node.Name)}
 	known := make(map[string]bool)
 	for _, e := range g.GetInEdges(node.ID) {
-		if caller := g.GetNode(e.From); caller != nil && isReferencingEdgeKind(e.Kind) {
+		if caller := g.GetNode(e.From); caller != nil && graph.IsSymbolUse(e.Kind) {
 			known[fmt.Sprintf("%s:%d", caller.FilePath, e.Line)] = true
 		}
 	}
 	seen := make(map[string]bool)
 	var sites []provisionalSite
 	for _, receipt := range gaps {
-		file := s.repoRelative(receipt.path)
+		file := s.repoRelativeForRequest(ctx, receipt.path)
 		if seen[file] {
 			continue
 		}

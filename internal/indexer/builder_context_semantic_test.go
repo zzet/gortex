@@ -1,3 +1,5 @@
+//go:build !gortex_indexer_sharded || gortex_indexer_shard1
+
 package indexer
 
 import (
@@ -430,6 +432,7 @@ func TestBarrelEditThatMovesNoBindingLeavesItsImportersAlone(t *testing.T) {
 		t.Errorf("caller.ts is re-derived although the barrel moved no binding (dependents %v)", report.ClosureDependentPaths)
 	}
 }
+
 // TestProviderEdgeYieldsOnlyToARebindingOfTheSameCall pins what counts as the
 // current source contradicting a provider's edge below: the pass binds the
 // same call (same caller, kind, line and called name) to another target that
@@ -529,17 +532,6 @@ func TestSameNameCallsOnOneLineKeepAnAmbiguousProviderBinding(t *testing.T) {
 	}
 }
 
-// builderCallTargets maps each target from's calls reach to the call's origin.
-func builderCallTargets(reader graph.Reader, from string) map[string]string {
-	out := map[string]string{}
-	for _, e := range reader.GetOutEdges(from) {
-		if e.Kind == graph.EdgeCalls {
-			out[e.To] = e.Origin
-		}
-	}
-	return out
-}
-
 // builderUseRunCalls maps the receiver type of each Run method Use calls to
 // the call's origin.
 func builderUseRunCalls(reader graph.Reader, use string) map[string]string {
@@ -588,7 +580,7 @@ func TestProviderAnnotatedNodeIgnoresCloneTransportKeys(t *testing.T) {
 	corpus := graph.New()
 	corpus.AddBatch([]*graph.Node{carried}, nil)
 	payload := newBuilderPathPayload(corpus.AllNodes(), nil, map[string]struct{}{path: {}})
-	err := carrySemanticIntoRetained(corpus, payload, []string{path},
+	err := carrySemanticIntoRetained(t.Context(), corpus, payload, []string{path},
 		map[string][]*graph.Node{path: {below}}, nil, nil, map[string]struct{}{})
 	if err != nil {
 		t.Fatalf("carrySemanticIntoRetained: %v", err)

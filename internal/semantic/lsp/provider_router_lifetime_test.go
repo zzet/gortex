@@ -25,7 +25,7 @@ func lifetimeSpec(t *testing.T, name, mode string) (*ServerSpec, lifetimeHelper)
 	h := lifetimeHelper{trace: filepath.Join(dir, "methods"), entered: filepath.Join(dir, "initialize"), release: filepath.Join(dir, "release")}
 	return &ServerSpec{Name: name, Command: helperCommand(t), Args: helperArgs, Languages: []string{"go"}, Env: []string{
 		helperModeEnv + "=" + mode, helperTranscriptEnv + "=" + h.trace, helperInitEnteredEnv + "=" + h.entered, helperInitReleaseEnv + "=" + h.release,
-		"GORACE=" + os.Getenv("GORACE") + " atexit_sleep_ms=0",
+		"GORACE=" + helperGorace(os.Getenv("GORACE")),
 	}}, h
 }
 
@@ -151,8 +151,9 @@ func TestProviderCloseCancelsUnansweredInitializeAndReapsActualChild(t *testing.
 	beginLifetimeClose(t, p.BeginClose)
 	// No release is sent: only owner-driven transport interruption can end
 	// the real initialize RPC. Observing shutdown must not initiate it here.
-	require.ErrorIs(t, awaitOwnedClientClose(t, client), errLSPStopBudget)
+	closeErr := awaitOwnedClientClose(t, client)
 	assertLifetimeReaped(t, client)
+	assertChildEscalatedToKill(t, client.transport.(*SpawnTransport), closeErr)
 	select {
 	case err := <-result:
 		require.ErrorIs(t, err, errProviderClosed)
@@ -525,10 +526,15 @@ func TestRouterIdleVictimsReleaseTheirKeysIndependently(t *testing.T) {
 	}()
 	var next acquisition
 	replacedWhileFirstHeld := false
+	// The first child's close stays blocked on its held client lock until
+	// first.release below, so an acquire that depended on it could not
+	// return in this window however long it lasts. The bound only limits how
+	// long that failure takes to show: the replacement spawns and initializes
+	// a real child, which can take seconds on a loaded host.
 	select {
 	case next = <-acquired:
 		replacedWhileFirstHeld = true
-	case <-time.After(time.Second):
+	case <-time.After(30 * time.Second):
 		// Release the first child before failing so the reaper stays joined.
 	}
 	first.release()

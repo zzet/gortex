@@ -64,6 +64,11 @@ type OverlayLayer struct {
 	// removedByID is the immutable identity-side index for bounded point and
 	// adjacency projections. It avoids rescanning every name bucket per ID.
 	removedByID map[string]bool
+
+	// fileMetas carries optional accepted per-file FileMetaRow metadata stamped
+	// on pending projection layers so constant-value and attribution projections
+	// see the projected file's content hash and size. Bare layers leave it nil.
+	fileMetas map[ConstantFileKey]FileMetaRow
 }
 
 // overlayFileEntry carries one file's overlay state inside the
@@ -99,6 +104,31 @@ func NewOverlayLayer() *OverlayLayer {
 // path's node IDs as non-existent for GetNode.
 func (l *OverlayLayer) MarkFile(graphPath string, deleted bool) {
 	l.entries[graphPath] = &overlayFileEntry{Path: graphPath, Deleted: deleted}
+}
+
+// SetFileMeta attaches accepted FileMetaRow metadata for a file owned by this
+// layer. Bare layers that never call SetFileMeta leave fileMetas nil.
+func (l *OverlayLayer) SetFileMeta(repoPrefix, filePath string, meta FileMetaRow) {
+	if l == nil || meta.ContentHash == "" {
+		return
+	}
+	if l.fileMetas == nil {
+		l.fileMetas = make(map[ConstantFileKey]FileMetaRow)
+	}
+	if meta.FilePath == "" {
+		meta.FilePath = filePath
+	}
+	l.fileMetas[ConstantFileKey{RepoPrefix: repoPrefix, FilePath: filePath}] = meta
+}
+
+// FileMeta returns the optional FileMetaRow attached to this layer for
+// (repoPrefix, filePath).
+func (l *OverlayLayer) FileMeta(repoPrefix, filePath string) (FileMetaRow, bool) {
+	if l == nil || len(l.fileMetas) == 0 {
+		return FileMetaRow{}, false
+	}
+	row, ok := l.fileMetas[ConstantFileKey{RepoPrefix: repoPrefix, FilePath: filePath}]
+	return row, ok
 }
 
 // AddNode attaches one parsed overlay node to the layer. Must be
@@ -991,6 +1021,12 @@ func (v *OverlaidView) GetInEdgesByNodeIDs(ids []string) map[string][]*Edge {
 	if v.adjacencyBatch != nil {
 		return v.adjacencyBatch.edges(ids, true)
 	}
+	return v.composeInEdges(ids, Reader.GetInEdgesByNodeIDs)
+}
+
+// composeInEdges merges the base rows read returns, those the layer does not
+// speak for, with the layer's own.
+func (v *OverlaidView) composeInEdges(ids []string, read func(base Reader, ids []string) map[string][]*Edge) map[string][]*Edge {
 	if len(ids) == 0 {
 		return nil
 	}
@@ -1011,7 +1047,7 @@ func (v *OverlaidView) GetInEdgesByNodeIDs(ids []string) map[string][]*Edge {
 		return out
 	}
 	if v.base != nil {
-		base := v.base.GetInEdgesByNodeIDs(uniq)
+		base := read(v.base, uniq)
 		for _, id := range uniq {
 			edges := base[id]
 			if v.layer == nil {

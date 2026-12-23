@@ -83,6 +83,10 @@ type DeltaWriter struct {
 	// coverPaths call in progress (writeMu held).
 	coverServedPaths []string
 
+	// fixedBase says no row below the delta can change while it is open
+	// (SetFixedBase).
+	fixedBase bool
+
 	work  *Graph
 	layer *deltaLayer
 	view  *OverlaidView
@@ -114,6 +118,11 @@ type DeltaWriter struct {
 	// materialized pointed at: the candidates whose last referrer the delta
 	// may have removed (delta_writer_shared.go).
 	builtinTargets map[string]struct{}
+
+	// symbolFTSMu guards writtenSymbolFTS, the node IDs whose symbol FTS
+	// documents were written to the sidecar through this delta.
+	symbolFTSMu      sync.Mutex
+	writtenSymbolFTS map[string]struct{}
 
 	statsMu sync.Mutex
 	stats   DeltaWriterStats
@@ -185,6 +194,16 @@ func NewDeltaWriter(below Reader, sidecar any) *DeltaWriter {
 
 // Below is the reader the delta composes over.
 func (dw *DeltaWriter) Below() Reader { return dw.below }
+
+// SetFixedBase records that every row the delta composes over belongs to a
+// published generation the caller keeps pinned while the delta is open. Without
+// it the rows below count as live: another writer may be replacing them. Call it
+// before the delta is shared.
+func (dw *DeltaWriter) SetFixedBase() { dw.fixedBase = true }
+
+// LayerOverFixedBase reports whether the delta composes over rows that cannot
+// change (SetFixedBase). Either way it writes only its own layer.
+func (dw *DeltaWriter) LayerOverFixedBase() bool { return dw.fixedBase }
 
 // Sidecar is the handle side tables are written through, nil when none.
 func (dw *DeltaWriter) Sidecar() any { return dw.sidecar }

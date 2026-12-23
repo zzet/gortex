@@ -1,3 +1,5 @@
+//go:build !gortex_indexer_sharded || gortex_indexer_shard2
+
 package indexer
 
 import (
@@ -248,8 +250,7 @@ func TestIndex_BinarySkipTelemetry(t *testing.T) {
 
 	// The skip is a successful read: no failure row is recorded, so the
 	// file does not re-enter the failure-ledger retry path on the next
-	// reconcile. (fileIndexFailureError returns the errFileVersionChanged
-	// sentinel for a path with no ledger row — "nothing failed".)
+	// reconcile.
 	for _, graphPath := range idx.fileIndexFailurePaths() {
 		require.NotEqual(t, "raw_document_symbols.pkl", graphPath,
 			"a binary skip must not land in the failure ledger")
@@ -283,7 +284,6 @@ func TestIndexFile_BinarySkip(t *testing.T) {
 	// The extractor never ran on the binary bytes.
 	require.Equal(t, before, ext.calls.Load())
 }
-
 
 // csExtractor claims the .cs extension so the UTF-16 fixture reaches the
 // admission path like a real C# source would.

@@ -87,3 +87,30 @@ func exitCode(err error) int {
 	}
 	return -1
 }
+
+// SampleListedHEAD reports a worktree's HEAD as the inventory listing that
+// produced record saw it, adding only the tree of that same commit. Ref and
+// commit therefore come from one moment, and the tree always belongs to the
+// commit beside it, even when a commit lands while discovery runs. It costs
+// one Git process, none for an unborn branch.
+func SampleListedHEAD(ctx context.Context, dir string, record WorktreeRecord) (HEADState, error) {
+	if record.Bare {
+		return HEADState{}, fmt.Errorf("gitstate: bare record %s has no HEAD: %w", record.Path, ErrHEADUnavailable)
+	}
+	state := HEADState{Ref: record.HEADRef, Detached: record.Detached}
+	if record.HEADOID == "" {
+		state.Unborn = true
+		return state, nil
+	}
+	abs, err := absDir(dir)
+	if err != nil {
+		return HEADState{}, fmt.Errorf("gitstate: resolve %q: %w: %w", dir, ErrHEADUnavailable, err)
+	}
+	state.CommitOID = record.HEADOID
+	tree, err := gitcmd.Output(ctx, abs, "rev-parse", "--verify", "-q", record.HEADOID+"^{tree}")
+	if err != nil || !isOID(tree) || isZeroOID(tree) {
+		return HEADState{}, fmt.Errorf("gitstate: resolve tree of %s in %s: %w: %v", record.HEADOID, abs, ErrHEADUnavailable, err)
+	}
+	state.TreeOID = tree
+	return state, nil
+}

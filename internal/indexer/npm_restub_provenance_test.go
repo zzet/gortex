@@ -1,13 +1,13 @@
+//go:build !gortex_indexer_sharded || gortex_indexer_shard2
+
 package indexer
 
 import (
 	"context"
-	"os"
 	"path/filepath"
 	"slices"
 	"sync"
 	"testing"
-	"time"
 
 	"github.com/stretchr/testify/require"
 	"go.uber.org/zap"
@@ -18,24 +18,6 @@ import (
 	"github.com/zzet/gortex/internal/parser/languages"
 	"github.com/zzet/gortex/internal/search"
 )
-
-// advanceMtimeWrite writes content and strictly advances path's mtime past
-// max(prevModTime, time.Now()) + 2s so consecutive edits in fast tests never
-// tie on filesystem timestamp granularity.
-func advanceMtimeWrite(t *testing.T, path, content string) {
-	t.Helper()
-	var prev time.Time
-	if info, err := os.Stat(path); err == nil {
-		prev = info.ModTime()
-	}
-	require.NoError(t, os.WriteFile(path, []byte(content), 0o644))
-	base := time.Now()
-	if prev.After(base) {
-		base = prev
-	}
-	future := base.Add(2 * time.Second)
-	require.NoError(t, os.Chtimes(path, future, future))
-}
 
 // A provider save parks ES-import tracked-npm consumers with restub provenance
 // (keeping unchanged ES-import consumer files out of receipt.UnresolvedFiles),

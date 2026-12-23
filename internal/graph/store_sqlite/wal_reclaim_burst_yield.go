@@ -74,11 +74,11 @@ func (s *Store) interactiveReadYieldActiveFor(lastResort, override bool) bool {
 }
 
 func (s *Store) interactiveReadYieldActive(res *walReclaimResult) bool {
-	return s.interactiveReadYieldActiveFor(res.lastResort, res.interactiveOverride)
+	return s.interactiveReadYieldActiveFor(res.lastResort || res.writerTurn, res.interactiveOverride)
 }
 
 func (s *Store) editBurstActive() bool {
-	return s.buildLaneBusy() || s.editIntentActive() || s.writeWanted()
+	return s.buildLaneBusy() || s.editIntentActive() || s.writeDemandCause() != nil
 }
 
 func (r *walReclaimResult) burstException() bool {
@@ -92,7 +92,7 @@ func (s *Store) reclaimYieldCause(ctx context.Context, r *walReclaimResult) erro
 		return nil
 	}
 	if !r.burstException() {
-		if demand := s.writeDemandCause(); demand != nil {
+		if demand := s.reclaimDemandCause(r); demand != nil {
 			noteWALReclaimDemand(ctx, demand)
 			r.deferredEditBurst = true
 			r.reason = "writer_waiting"
@@ -119,8 +119,8 @@ func (s *Store) reclaimCompletionCause(ctx context.Context, r *walReclaimResult)
 	completionBurst := s.editBurstActive()
 	if r.warmupShrink && s.warmupWALWaiters.Load() > 0 {
 		// The producer holds no store lock while it waits for this shrink.
-		// Exempt only its build lane, never writer demand or interactive reads.
-		completionBurst = s.writeWanted() || s.editIntentActive()
+		// Exempt its build lane; competing writers and interactive reads still win.
+		completionBurst = s.writeDemandCause() != nil
 	}
 	if !r.burstException() && completionBurst {
 		r.deferredEditBurst = true
@@ -146,6 +146,11 @@ func (s *Store) lockWALReclaimWriter(ctx context.Context, r *walReclaimResult) e
 		state.mu.Unlock()
 		s.writeMu.Unlock()
 		return err
+	}
+	// A pressure override may finish on the open-gate path if the lane
+	// goes idle during the copy. Both paths charge the first admission.
+	if r.leaseOverride && r.pressure && r.completionAt == 0 {
+		r.completionAt = time.Now().UnixNano()
 	}
 	s.writeMu.beginReclaim(s.editBurstActive())
 	check := s.editBurstActive

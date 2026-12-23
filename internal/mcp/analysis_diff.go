@@ -3,10 +3,12 @@ package mcp
 import (
 	"context"
 	"sort"
+	"strings"
 	"time"
 
 	"github.com/zzet/gortex/internal/analysis"
 	"github.com/zzet/gortex/internal/graph"
+	"github.com/zzet/gortex/internal/reach"
 )
 
 // analysisMembershipsForNodes reuses current full views, but never hydrates them.
@@ -66,9 +68,9 @@ func (s *Server) analysisMembershipsForNodes(ctx context.Context, nodeIDs []stri
 			}
 		}
 	}
-	if err := ctx.Err(); err != nil {
-		return nil, nil, err
-	}
+	// Every batch was read: rows that arrived before a cancel or a deadline
+	// are complete, so they are returned and the caller decides whether its
+	// own caller is still waiting for them.
 	// Do not return rows from a generation invalidated during the query.
 	_, current, ok := s.activeAnalysisQuery()
 	if !ok || current.GenerationID != header.GenerationID {
@@ -77,24 +79,257 @@ func (s *Server) analysisMembershipsForNodes(ctx context.Context, nodeIDs []stri
 	return communities, processes, nil
 }
 
-// Keep the legacy traversal's three-second budget, inside the request lifetime.
+const (
+	// defaultDiffImpactBudget caps total impact-walk time for one diff-based
+	// review or detect call so per-file walks cannot multiply past one budget.
+	defaultDiffImpactBudget = 3 * time.Second
+	// diffImpactSerializeReserve leaves headroom before a caller's request
+	// deadline so callers, memberships, and response serialization finish
+	// before the outer MCP tool deadline expires.
+	diffImpactSerializeReserve = 500 * time.Millisecond
+	// riskUnknown labels unscored symbols, files and changesets, never LOW.
+	riskUnknown = "UNKNOWN"
+)
+
+// diffImpactBudgetCap returns the per-call cap for shared impact walks,
+// falling back to defaultDiffImpactBudget in production.
+func (s *Server) diffImpactBudgetCap() time.Duration {
+	if s != nil && s.diffImpactBudget > 0 {
+		return s.diffImpactBudget
+	}
+	return defaultDiffImpactBudget
+}
+
+// diffImpactPhaseBudget derives one shared impact-walk budget from the request
+// deadline minus a serialization reserve, capped at maxBudget. When ctx has no
+// deadline, maxBudget is returned unchanged.
+func diffImpactPhaseBudget(ctx context.Context, maxBudget time.Duration) time.Duration {
+	if maxBudget <= 0 {
+		return 0
+	}
+	deadline, ok := ctx.Deadline()
+	if !ok {
+		return maxBudget
+	}
+	remaining := time.Until(deadline)
+	if remaining <= 0 {
+		return 0
+	}
+	reserve := min(diffImpactSerializeReserve, remaining/4)
+	budget := remaining - reserve
+	if budget <= 0 {
+		return 0
+	}
+	return min(budget, maxBudget)
+}
+
+// withDiffImpactBudget derives one deadline-bounded context shared across all
+// impact walks in a single tool call, capped at maxBudget.
+func withDiffImpactBudget(ctx context.Context, maxBudget time.Duration) (context.Context, context.CancelFunc) {
+	budget := diffImpactPhaseBudget(ctx, maxBudget)
+	if budget <= 0 {
+		walkCtx, cancel := context.WithCancel(ctx)
+		cancel()
+		return walkCtx, cancel
+	}
+	return context.WithTimeout(ctx, budget)
+}
+
+// reviewSymbolIDs projects the deduplicated diff without losing inventory
+// needed by guards, contracts and the security scanner.
+func reviewSymbolIDs(changed []analysis.ChangedSymbol) (all, structural []string) {
+	for _, cs := range changed {
+		if cs.ID == "" {
+			continue
+		}
+		all = append(all, cs.ID)
+		if !reach.IsImpactBinding(graph.NodeKind(cs.Kind)) {
+			structural = append(structural, cs.ID)
+		}
+	}
+	return all, structural
+}
+
+// File walks can encounter different limits in the same request. Keep all
+// observed reasons, independent of file order and response pagination.
+type diffImpactIssues uint8
+
+const (
+	diffImpactDispatch diffImpactIssues = 1 << iota
+	diffImpactUnverifiedParameterType
+	diffImpactTruncated
+	diffImpactBudgetHit
+	diffImpactSkipped
+	diffImpactBindingsOnly
+	diffImpactPending
+)
+
+// A walk can have informational evidence alongside blocking issues. An unstarted
+// walk has no observed count and is handled separately by the budget gate.
+func impactResultIssues(imp *analysis.ImpactResult) diffImpactIssues {
+	var issues diffImpactIssues
+	if graph.LowerBoundCaveat(imp.Boundaries) {
+		issues |= diffImpactDispatch
+	}
+	if imp.UnverifiedParameterType {
+		issues |= diffImpactUnverifiedParameterType
+	}
+	if imp.Truncated {
+		issues |= diffImpactTruncated
+	}
+	if imp.Pending {
+		issues |= diffImpactPending
+	}
+	return issues
+}
+
+func (issues diffImpactIssues) incomplete() bool {
+	return issues&^diffImpactUnverifiedParameterType != 0
+}
+
+func (issues diffImpactIssues) lowerBound() bool {
+	return issues&(diffImpactDispatch|diffImpactTruncated|diffImpactBudgetHit|diffImpactPending) != 0
+}
+
+// Truncation belongs to the enclosing response: in diff_context it describes
+// the page, not the impact walk.
+func (issues diffImpactIssues) applyLowerBound(payload map[string]any) {
+	if issues.lowerBound() {
+		payload["lower_bound"] = true
+	}
+	if issues&diffImpactUnverifiedParameterType != 0 {
+		payload["unverified_parameter_type"] = true
+	}
+	if issues&diffImpactPending != 0 {
+		payload["pending"] = true
+	}
+	if issues&diffImpactDispatch != 0 {
+		payload["unresolved_dispatch"] = true
+	}
+}
+
+func (issues diffImpactIssues) note() string {
+	if issues.incomplete() {
+		return "incomplete: " + issues.detail()
+	}
+	return issues.detail()
+}
+
+func (issues diffImpactIssues) detail() string {
+	if issues.lowerBound() {
+		return "lower bound; " + issues.reasons()
+	}
+	return issues.reasons()
+}
+
+func (issues diffImpactIssues) reasons() string {
+	var reasons []string
+	if issues&diffImpactDispatch != 0 {
+		reasons = append(reasons, "unresolved dispatch may add callers")
+	}
+	if issues&diffImpactUnverifiedParameterType != 0 {
+		reasons = append(reasons, "unverified_parameter_type: signature evidence only; callers not followed")
+	}
+	if issues&diffImpactTruncated != 0 {
+		reasons = append(reasons, "impact walk truncated")
+	}
+	if issues&diffImpactPending != 0 {
+		reasons = append(reasons, "relations of recent edits are still being resolved")
+	}
+	if issues&(diffImpactBudgetHit|diffImpactSkipped) != 0 {
+		reasons = append(reasons, "impact budget exhausted")
+	}
+	if issues&diffImpactBindingsOnly != 0 {
+		reasons = append(reasons, "locals and parameters are not scored")
+	}
+	if issues&(diffImpactSkipped|diffImpactBindingsOnly) != 0 {
+		reasons = append(reasons, "unscored risks marked UNKNOWN")
+	}
+	return strings.Join(reasons, "; ")
+}
+
+// diffImpactWithinBudget returns nil only for an unstarted walk. A started
+// walk retains its observed risk and counts even when they are a lower bound.
+func diffImpactWithinBudget(walkCtx context.Context, reader graph.Reader, ids []string, communities *analysis.CommunityResult, processes *analysis.ProcessResult) (*analysis.ImpactResult, diffImpactIssues) {
+	if len(ids) == 0 {
+		return nil, diffImpactBindingsOnly
+	}
+	if walkCtx.Err() != nil {
+		return nil, diffImpactSkipped
+	}
+	imp := analysis.AnalyzeImpactContext(walkCtx, reader, ids, communities, processes)
+	issues := impactResultIssues(imp)
+	if walkCtx.Err() != nil {
+		issues |= diffImpactBudgetHit
+	}
+	return imp, issues
+}
+
+// Enrichment states of a diff impact answer: the community and process
+// labels its affected symbols carry.
+const (
+	enrichmentComplete    = "complete"
+	enrichmentPartial     = "partial"
+	enrichmentUnavailable = "unavailable"
+)
+
+// Keep the legacy traversal's three-second cap, derived from the request
+// deadline minus a serialization reserve.
 func diffImpactContext(ctx context.Context, reader graph.Reader, ids []string, communities *analysis.CommunityResult, processes *analysis.ProcessResult) *analysis.ImpactResult {
-	walkCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	walkCtx, cancel := withDiffImpactBudget(ctx, defaultDiffImpactBudget)
 	defer cancel()
 	return analysis.AnalyzeImpactContext(walkCtx, reader, ids, communities, processes)
 }
 
-func (s *Server) analyzeDiffImpact(ctx context.Context, symbolIDs []string) (*analysis.ImpactResult, error) {
-	result := diffImpactContext(ctx, s.readerFor(ctx), symbolIDs, nil, nil)
-	ids := append([]string(nil), symbolIDs...)
-	for depth := 1; depth <= 3; depth++ {
-		for _, entry := range result.ByDepth[depth] {
-			ids = append(ids, entry.ID)
-		}
+// diffEnrichment is how much of the membership enrichment an answer carries.
+// cut is set when the membership phase ran out of budget (or the request's
+// deadline passed) before it finished, which makes the answer partial; labels
+// that are missing because no analysis exists, or because the store could not
+// read them, do not.
+type diffEnrichment struct {
+	state string
+	cut   bool
+}
+
+// analyzeDiffImpactBudget walks the impact of p's seeds and enriches it with
+// community and process memberships, each phase bounded by budget (nil: a
+// budget derived from ctx). A phase that runs out returns what it has: impact
+// as a truncated lower bound, memberships as no enrichment. Only a caller's
+// cancel turns into an error; a result that finished is returned even when
+// the deadline passed after it did.
+func (s *Server) analyzeDiffImpactBudget(ctx context.Context, budget *detectBudget, p *prediction) (*analysis.ImpactResult, diffEnrichment, error) {
+	if budget == nil {
+		budget = newDetectBudget(ctx)
 	}
-	communities, processes, err := s.analysisMembershipsForNodes(ctx, ids)
+	impactCtx, cancelImpact := budget.phaseContext(ctx, detectImpactCap, detectImpactShare)
+	started := time.Now()
+	result := p.impactWalk(impactCtx, s.readerFor(ctx))
+	if softExpired(impactCtx, ctx) {
+		budget.hit(detectPhaseImpact)
+	}
+	cancelImpact()
+	budget.record(detectPhaseImpact, started)
+	if callerCancelled(ctx) {
+		return nil, diffEnrichment{}, ctx.Err()
+	}
+
+	ids := impactMembershipIDs(p.impactIDs, result)
+	membershipCtx, cancelMemberships := budget.phaseContext(ctx, 0, detectMembershipShare)
+	started = time.Now()
+	communities, processes, err := s.analysisMembershipsForNodes(membershipCtx, ids)
+	membershipsExpired := softExpired(membershipCtx, ctx)
+	cancelMemberships()
+	budget.record(detectPhaseMemberships, started)
+	var enrichment diffEnrichment
 	if err != nil {
-		return nil, err
+		if callerCancelled(ctx) {
+			return nil, diffEnrichment{}, err
+		}
+		communities, processes = nil, nil
+		enrichment.cut = true
+		if membershipsExpired {
+			budget.hit(detectPhaseMemberships)
+		}
 	}
 	commSet, procSet := make(map[string]bool), make(map[string]bool)
 	for _, id := range ids {
@@ -117,5 +352,21 @@ func (s *Server) analyzeDiffImpact(ctx context.Context, symbolIDs []string) (*an
 	}
 	sort.Strings(result.AffectedCommunities)
 	sort.Strings(result.AffectedProcesses)
-	return result, ctx.Err()
+	switch {
+	case communities != nil && processes != nil:
+		enrichment.state = enrichmentComplete
+	case communities != nil || processes != nil:
+		enrichment.state = enrichmentPartial
+	default:
+		enrichment.state = enrichmentUnavailable
+	}
+	if callerCancelled(ctx) {
+		return nil, enrichment, ctx.Err()
+	}
+	return result, enrichment, nil
+}
+
+func (s *Server) analyzeDiffImpact(ctx context.Context, symbolIDs []string) (*analysis.ImpactResult, error) {
+	result, _, err := s.analyzeDiffImpactBudget(ctx, nil, &prediction{impactIDs: symbolIDs})
+	return result, err
 }

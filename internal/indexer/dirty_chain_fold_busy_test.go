@@ -1,3 +1,5 @@
+//go:build !gortex_indexer_sharded || gortex_indexer_shard1
+
 package indexer
 
 import (
@@ -34,17 +36,6 @@ func inlineBusyReserve(t *testing.T, f *coordinatorFixture, head store_sqlite.Vi
 	require.False(t, adopted)
 	t.Cleanup(func() { f.copiedGenerationCleanup(t, to) })
 	return to
-}
-
-// Cleanup is local to the fixture's private reservations and never retires the
-// routed source chain. A real held fold is released by its own cleanup first.
-func (f *coordinatorFixture) copiedGenerationCleanup(t *testing.T, to int64) {
-	t.Helper()
-	row, found, err := f.catalog.GetViewGeneration(context.Background(), to)
-	require.NoError(t, err)
-	if found && row.State == store_sqlite.ViewGenerationBuilding {
-		require.NoError(t, f.catalog.SetViewGenerationState(context.Background(), to, store_sqlite.ViewGenerationFailed, store_sqlite.ViewGenerationBuilding))
-	}
 }
 
 func inlineBusyHoldRealFold(t *testing.T, f *coordinatorFixture, c *CheckoutCoordinator) (*store_sqlite.ChainFold, int64, []int64) {

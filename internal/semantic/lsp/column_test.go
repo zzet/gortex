@@ -1,6 +1,10 @@
 package lsp
 
-import "testing"
+import (
+	"testing"
+
+	"github.com/zzet/gortex/internal/graph"
+)
 
 func TestIdentifierColumn(t *testing.T) {
 	src := []byte("package main\n\n// blank doc\nfunc (f *Foo) Bar() error {\n\treturn nil\n}\n")
@@ -87,5 +91,48 @@ func TestIdentifierColumn_StaticReceiverOptionalChainAndCommentForms(t *testing.
 	dupOpt := []byte("Buffer?.from(1); Buffer?.from(2);\n")
 	if col := IdentifierColumn(dupOpt, 1, "Buffer.from"); col != 0 {
 		t.Fatalf("duplicate Buffer?.from must refuse unique locate, got col=%d", col)
+	}
+}
+
+// LSP positions count UTF-16 code units. A string literal with a multibyte
+// character ahead of the call site (`"héllo"`, `"😀"`) used to shift the
+// requested column past the identifier by the extra UTF-8 bytes.
+func TestIdentifierColumn_CountsUTF16UnitsAfterMultibyteText(t *testing.T) {
+	cases := []struct {
+		name string
+		line string
+		want int
+	}{
+		// é is 2 bytes, 1 UTF-16 unit.
+		{"run", `msg := "héllo"; run()`, 16},
+		// U+1F600 is 4 bytes, 2 UTF-16 units.
+		{"run", `msg := "😀"; run()`, 13},
+		// Receiver.member form takes the same path.
+		{"Buffer.from", `s = "é"; Buffer.from(x)`, 16},
+	}
+	for _, c := range cases {
+		got := identifierColumn([]byte(c.line+"\n"), 1, c.name)
+		if got != c.want {
+			t.Errorf("identifierColumn(%q, %q) = %d, want %d", c.line, c.name, got, c.want)
+		}
+	}
+}
+
+// The server reports the second member's column in UTF-16 units; the tie
+// break must compare it against columns in the same unit, or the first
+// member wins whenever the line carries non-ASCII text before them.
+func TestDisambiguateSameLine_ColumnAfterMultibyteText(t *testing.T) {
+	line := "/* é */ void Tally() {} void Fetch() {}\n"
+	tally := &graph.Node{ID: "a.cs::Tally", Name: "Tally", StartLine: 1, EndLine: 1}
+	fetch := &graph.Node{ID: "a.cs::Fetch", Name: "Fetch", StartLine: 1, EndLine: 1}
+	site := lspSite{
+		line: 1,
+		// "/* é */ void Tally() {} void " is 29 UTF-16 units (30 bytes).
+		col: 29,
+		src: func() []byte { return []byte(line) },
+	}
+	got := disambiguateSameLine([]*graph.Node{tally, fetch}, site)
+	if got != fetch {
+		t.Fatalf("disambiguateSameLine picked %v, want Fetch", got)
 	}
 }
