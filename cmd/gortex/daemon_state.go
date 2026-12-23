@@ -396,6 +396,9 @@ type warmupTimings struct {
 	globalResolve     time.Duration
 	endBatch          time.Duration
 	analysis          time.Duration
+	// globalWork is the record of the workspace passes this startup owes. A
+	// failed resolve leaves it in place; retryWarmupCatchup ends it.
+	globalWork *warmupGlobalWork
 	// reposChanged is the number of tracked repos whose reindex actually did
 	// work this warmup (cold track, or a reconcile with stale/deleted files).
 	reposChanged int
@@ -1125,6 +1128,7 @@ func warmupDaemonStateContext(ctx context.Context, state *daemonState, logger *z
 	// owes before any of it runs; the record goes after the end-of-batch
 	// passes.
 	globalWork := newWarmupGlobalWork(state.graph, logger)
+	timings.globalWork = globalWork
 	defer globalWork.settle(ctx)
 	// Owed passes are kept for every configured repository, loaded or not:
 	// one that failed to load this startup still owes them, and begin below
@@ -1552,7 +1556,8 @@ func warmupDaemonStateContext(ctx context.Context, state *daemonState, logger *z
 	})
 	if anyChanged && resolveOK {
 		// The workspace passes this startup owed have run. A failed resolve
-		// keeps the record, so the next start runs them again.
+		// keeps the record until retryWarmupCatchup or the next start has run
+		// them again.
 		globalWork.end()
 	}
 

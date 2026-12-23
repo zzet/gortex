@@ -273,6 +273,9 @@ type storeCore struct {
 	// contention into clean lock-wait and keeps the conformance
 	// concurrency test predictable.
 	writeMu sqliteWriteGate
+	// refusedRebinds counts the rebind batches dropped because writeMu stayed
+	// contended (RefusedRebinds).
+	refusedRebinds atomic.Int64
 
 	// mutationReceipts is guarded only by writeMu, making Begin/End atomic
 	// with every durable graph write without another lock-ordering edge.
@@ -3187,6 +3190,7 @@ func (s *Store) reindexEdgesAppliedWithWindow(batch []graph.EdgeReindex, maxWait
 	if _, err := s.reindexEdgesSetOrientedWithWindow(batch, maxWait); err != nil {
 		if errors.Is(err, errReindexWriterGateContended) || (maxWait > 0 && errors.Is(err, errSQLiteBusyRetryExhausted)) {
 			if maxWait <= 0 {
+				s.refusedRebinds.Add(1)
 				log.Printf("store_sqlite: reindex writer gate contended, dropping %d rebind(s) — a later resolve pass rebinds them: %v", len(batch), err)
 			}
 			return false
@@ -3195,6 +3199,18 @@ func (s *Store) reindexEdgesAppliedWithWindow(batch []graph.EdgeReindex, maxWait
 		return false
 	}
 	return true
+}
+
+// RefusedRebinds counts the rebind batches the store dropped because its writer
+// stayed busy for longer than a rebind waits. ReindexEdges does not report such
+// a batch, so a step that writes through it compares two samples: equal ones
+// mean that nothing it rebound was dropped. A batch that gave up at its caller's
+// own limit does not count; that caller got the answer.
+func (s *Store) RefusedRebinds() int64 {
+	if s.coreless() {
+		return 0
+	}
+	return s.refusedRebinds.Load()
 }
 
 // SetEdgeProvenanceBatch applies origin promotions through bounded VALUES

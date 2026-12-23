@@ -3,6 +3,7 @@ package indexer
 import (
 	"context"
 	"errors"
+	"fmt"
 	"iter"
 	"path/filepath"
 	"slices"
@@ -503,7 +504,10 @@ func (mi *MultiIndexer) RunGlobalResolveContext(ctx context.Context) error {
 // watchers may have started. master reruns the whole-graph master resolve
 // (RunPreEnrichResolve) ahead of the cross-repo pass; the cross-repo pass
 // alone does not replace it, because its same-repo tier matches by name only.
-// Without master it reruns the whole-graph cross-repo catch-up.
+// Without master it reruns the whole-graph cross-repo catch-up. Either way the
+// derived links follow (implements, overrides, tests, capabilities and so on):
+// the startup derived them from the references that were bound by then. A write
+// the store refuses anywhere in this fails the retry.
 //
 // It holds the batch transition gate's write side and the reachability
 // topology writer for the complete pass, as EndBatch does, so every watcher,
@@ -524,19 +528,38 @@ func (mi *MultiIndexer) RetryStartupResolve(ctx context.Context, master bool) er
 	}
 	finishTopologyMutation := reach.BeginTopologyMutation(mi.graph)
 	defer finishTopologyMutation(true)
-	if !master {
-		return mi.runCrossRepoResolveContext(ctx, true)
-	}
-	// The gate's write side is held here, so the go.mod drain inside takes
-	// repository lanes only (goModGateHeld): batch admission would wait on
-	// this hold.
-	if err := mi.runPreEnrichResolve(ctx, nil, nil, goModGateHeld); err != nil {
+	refusedBefore := refusedRebinds(mi.graph)
+	if master {
+		// The gate's write side is held here, so the go.mod drain inside takes
+		// repository lanes only (goModGateHeld): batch admission would wait on
+		// this hold.
+		if err := mi.runPreEnrichResolve(ctx, nil, nil, goModGateHeld); err != nil {
+			return err
+		}
+		// RunPreEnrichResolve's cross-repo pass leaves contract bridges to the
+		// later global pass, which a startup retry does not run.
+		mi.ReconcileContractEdges()
+	} else if err := mi.runCrossRepoResolveContext(ctx, true); err != nil {
 		return err
 	}
-	// RunPreEnrichResolve's cross-repo pass leaves contract bridges to the
-	// later global pass, which a startup retry does not run.
-	mi.ReconcileContractEdges()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	mi.runGlobalGraphPassesTopologyHeld(ctx, nil, false)
+	// Those passes do not report a refused write themselves.
+	if refusedRebinds(mi.graph) != refusedBefore {
+		return fmt.Errorf("derive links after the startup resolve: %w", resolver.ErrReindexWriteRefused)
+	}
 	return ctx.Err()
+}
+
+// refusedRebinds samples how many rebind batches the store dropped so far
+// (store_sqlite.Store.RefusedRebinds); a store without that count drops none.
+func refusedRebinds(g graph.Store) int64 {
+	if counter, ok := g.(interface{ RefusedRebinds() int64 }); ok {
+		return counter.RefusedRebinds()
+	}
+	return 0
 }
 
 // SetResolveRecoveredRepoHookForTest installs a hook on mi that fires inside

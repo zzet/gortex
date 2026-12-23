@@ -79,9 +79,9 @@ func publishWarmupCompletion(ctx context.Context, state *daemonState, controller
 // the store refused one of its writes: a refused pass leaves references
 // unresolved. The repeat has to come before the steps that read them (the
 // name-only cross-repo pass, enrichment, the derived links, the base copies).
-// retryWarmupCatchup resolves the rest too, but after those steps, which it
-// does not run again; it stays the fallback for a second refusal and for every
-// other failure.
+// retryWarmupCatchup is the fallback for a second refusal and for every other
+// failure. It comes after those steps, repeats only the derived links, and holds
+// edits back meanwhile.
 func repeatRefusedWrite(ctx context.Context, logger *zap.Logger, pass func(context.Context) error) error {
 	err := pass(ctx)
 	if !errors.Is(err, resolver.ErrReindexWriteRefused) || ctx.Err() != nil {
@@ -94,11 +94,16 @@ func repeatRefusedWrite(ctx context.Context, logger *zap.Logger, pass func(conte
 // retryWarmupCatchup reruns the startup resolve that failed, waiting
 // delays[i] before attempt i: the whole-graph master resolve plus the
 // cross-repo pass when the master resolve failed, otherwise the cross-repo
-// catch-up. RetryStartupResolve takes the mutation admission the watchers
-// take, so it is safe after they start. On success the startup relations are
-// certified and the warmup completes as enrichment_complete. After the last
-// failed attempt the reason says the retries are exhausted. A canceled ctx
-// stops without publishing.
+// catch-up, and in both cases the derived links. RetryStartupResolve takes the
+// mutation admission the watchers take, so it is safe after they start. Only
+// when all of it is written are the startup relations certified and does the
+// warmup complete as enrichment_complete. After the last failed attempt the
+// reason says the retries are exhausted. A canceled ctx stops without
+// publishing.
+//
+// What the startup made of the missing references in other places stays: a
+// reference it bound by name only is no longer unresolved, and a worktree base
+// it published is not built again for the same commit.
 //
 // It runs in its own task, not the warmup task, so the boot compaction that
 // waits on the warmup does not wait on the retry backoff.
@@ -122,8 +127,10 @@ func retryWarmupCatchup(ctx context.Context, state *daemonState, controller *rea
 			logger.Warn("daemon: warmup catch-up retry failed", zap.Int("attempt", attempt+1), zap.Int("attempts", len(delays)), zap.Bool("master", warmup.masterFailed), zap.Error(err))
 			continue
 		}
+		warmup.globalWork.end()
 		state.multiIndexer.CompleteStartupRelations()
 		elapsed := time.Since(start)
+		logger.Warn("daemon: the retry does not correct references the startup had bound by name only, nor worktree bases it had published; these stay until their files or commits change")
 		markWarmupEnriched(controller, logger, warmup, elapsed)
 		logger.Info("daemon: warmup catch-up retry succeeded; enrichment complete", zap.Int("attempt", attempt+1), zap.Bool("master", warmup.masterFailed), zap.Duration("warmup", elapsed))
 		publishEnrichmentComplete(state, controller, elapsed)

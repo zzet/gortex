@@ -125,6 +125,7 @@ func TestRebindOutlastsTheStoresOwnIndexBuild(t *testing.T) {
 				require.NoError(t, err)
 				defer release()
 				require.False(t, rebind.apply(s), "a build that is over must not extend the wait for another holder")
+				require.EqualValues(t, 1, s.RefusedRebinds(), "the store counts what it dropped, but not what ended at a caller's limit")
 			})
 		}
 	}
