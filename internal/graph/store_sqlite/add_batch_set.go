@@ -632,6 +632,18 @@ func (s *Store) addBatchSetOriented(nodes []*graph.Node, edges []*graph.Edge) (s
 }
 
 func (s *Store) addBatchSetOrientedContext(ctx context.Context, nodes []*graph.Node, edges []*graph.Edge, targetPath string) (stats sqliteAddBatchStats, err error) {
+	return s.addBatchAfterContext(ctx, nodes, edges, targetPath, nil)
+}
+
+// batchPrelude is a write that has to land with a batch: write runs first in
+// the batch's transaction, and committed, still under writeMu, once it is
+// durable.
+type batchPrelude struct {
+	write     func(ctx context.Context, tx *sql.Tx) error
+	committed func()
+}
+
+func (s *Store) addBatchAfterContext(ctx context.Context, nodes []*graph.Node, edges []*graph.Edge, targetPath string, prelude *batchPrelude) (stats sqliteAddBatchStats, err error) {
 	if err := ctx.Err(); err != nil {
 		return stats, err
 	}
@@ -784,6 +796,11 @@ func (s *Store) addBatchSetOrientedContext(ctx context.Context, nodes []*graph.N
 	}
 	defer owner.finish(&err)
 	tx := owner.tx
+	if prelude != nil {
+		if err := prelude.write(ctx, tx); err != nil {
+			return stats, err
+		}
+	}
 	if err := s.runBatchWriteHook(len(nodes), len(edges)); err != nil {
 		return stats, err
 	}
@@ -950,6 +967,9 @@ func (s *Store) addBatchSetOrientedContext(ctx context.Context, nodes []*graph.N
 	}
 	builtinKeysCommitted = true
 	stats.targetNodeChanged = targetChanged
+	if prelude != nil {
+		prelude.committed()
+	}
 	changed := stats.nodeRowsChanged > 0 || stats.edgeRowsInserted > 0
 	s.finishAnalysisMutationLocked(changed)
 	if changed {

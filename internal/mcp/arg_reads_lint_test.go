@@ -1279,7 +1279,7 @@ const (
 	// those excluded by the callee's name (the builtin len, delete or clear;
 	// x.M(...) with M a key accessor's name; a forwarding helper's name): the
 	// callee's reads are not attributed to the tool.
-	argReadMaxOnward = 44
+	argReadMaxOnward = 47
 	// argReadBaselineRows is len(argReadBaseline), pinned.
 	argReadBaselineRows = 19
 	// argReadMinScanned is the fewest closed tools the walk may cover.

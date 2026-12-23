@@ -14,9 +14,10 @@ import (
 	"github.com/zzet/gortex/internal/graphview"
 )
 
-// antigravityTextMaxBytes keeps default agent-facing read_file and search_text
-// text payloads inline below Antigravity CLI's ~10 KB transport spill cutoff,
-// leaving ~1 KB of headroom for view/freshness riders and wrapper overhead.
+// antigravityTextMaxBytes keeps default agent-facing payloads (read_file and
+// search_text text, and the default budget of a facade reply) inline below Antigravity CLI's
+// ~10 KB transport spill cutoff, leaving ~1 KB of headroom for view/freshness
+// riders and wrapper overhead.
 const antigravityTextMaxBytes = 9_000
 
 // maxSearchTextRowBytes caps any single oversized match row (for example a
@@ -77,12 +78,43 @@ func (s *Server) explicitTextFormatOverride(ctx context.Context, req mcp.CallToo
 }
 
 func (s *Server) defaultTextReadBudget(ctx context.Context) int {
-	if s != nil {
-		if sess := s.sessionFor(ctx); sess != nil && isAntigravityClient(sess.snapshotClientName()) {
-			return antigravityTextMaxBytes
-		}
+	if s.isAntigravitySession(ctx) {
+		return antigravityTextMaxBytes
 	}
 	return defaultMaxBytes
+}
+
+// isAntigravitySession reports whether the request's session is Antigravity CLI.
+func (s *Server) isAntigravitySession(ctx context.Context) bool {
+	if s == nil {
+		return false
+	}
+	sess := s.sessionFor(ctx)
+	return sess != nil && isAntigravityClient(sess.snapshotClientName())
+}
+
+// withClientDefaultBudget gives a forwarded facade call that sets no byte or
+// token budget the Antigravity default, so its reply is fitted inline rather
+// than spilled to a file by the client. The handlers and the freshness
+// reservation all read it from the request; withExplicitBudget runs first, so
+// the call still counts as a default-budget call. Other clients are unchanged.
+func (s *Server) withClientDefaultBudget(ctx context.Context, req mcp.CallToolRequest) mcp.CallToolRequest {
+	if src, _ := resolveBudgetSource(req); src != budgetSourceDefault || !s.isAntigravitySession(ctx) {
+		return req
+	}
+	return withMaxBytes(req, antigravityTextMaxBytes)
+}
+
+// withMaxBytes returns req with max_bytes set to n on a copy of its arguments,
+// so the caller's map is never mutated.
+func withMaxBytes(req mcp.CallToolRequest, n int) mcp.CallToolRequest {
+	args := maps.Clone(req.GetArguments())
+	if args == nil {
+		args = make(map[string]any)
+	}
+	args["max_bytes"] = n
+	req.Params.Arguments, req.Params.RawArguments = args, nil
+	return req
 }
 
 func (s *Server) effectiveToolBudget(ctx context.Context, toolName string, req mcp.CallToolRequest) int {
@@ -184,6 +216,10 @@ func explicitRequestViewSelector(ctx context.Context) graphview.Selector {
 	sel := view.requestedSelector
 	if sel.Kind == "" || sel.Kind == graphview.SelectorAuto {
 		return graphview.Selector{}
+	}
+	if sel.Kind == graphview.SelectorCommit && view.rider != nil && strings.HasPrefix(view.rider.ResolvedCommit, sel.Value) {
+		// A continuation names the commit that answered, not its abbreviation.
+		sel.Value = view.rider.ResolvedCommit
 	}
 	return sel
 }

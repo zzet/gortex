@@ -35,7 +35,7 @@ func TestStandaloneSQLitePointReportsCommittedTarget(t *testing.T) {
 			require.Nil(t, store.GetNode(id))
 			writeFile(t, path, before+"func Added() {}\n")
 
-			result, err := watcher.reindexPointPathRaw(idx, path, 0, nil, nil, true)
+			result, err := watcher.reindexPointPathRaw(idx, path, 0, nil, nil, true, nil)
 			require.NoError(t, err)
 			require.NotNil(t, result)
 			require.Empty(t, result.FailedFiles)

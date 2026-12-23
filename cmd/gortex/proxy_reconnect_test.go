@@ -249,11 +249,13 @@ func TestRelayResetFencesFirstMutationAfterUnrestorableState(t *testing.T) {
 
 	// Facade calls are classified by the operation they run: a
 	// subscription and an edit leave nothing a restart loses; an overlay
-	// push does, and is named as overlay_push.
+	// push and a change record do, and are named as overlay_push and
+	// change_session.
 	for i, call := range []string{
 		`{"name":"session","arguments":{"operation":"subscribe","channel":"daemon_health"}}`,
 		`{"name":"edit","arguments":{"operation":"file"}}`,
 		`{"name":"overlay","arguments":{"operation":"push"}}`,
+		`{"name":"session","arguments":{"operation":"change","arguments":{"action":"begin","intent":"x"}}}`,
 	} {
 		id := strconv.Itoa(i + 1)
 		relay.send(t, `{"jsonrpc":"2.0","id":`+id+`,"method":"tools/call","params":`+call+`}`)
@@ -271,13 +273,13 @@ func TestRelayResetFencesFirstMutationAfterUnrestorableState(t *testing.T) {
 	}
 
 	const edit = `{"jsonrpc":"2.0","id":%s,"method":"tools/call","params":{"name":"edit","arguments":{"operation":"file"}}}`
-	relay.send(t, strings.Replace(edit, "%s", "4", 1))
-	data := requireTestError(t, relay.next(t), "4", proxySessionResetCode)
+	relay.send(t, strings.Replace(edit, "%s", "7", 1))
+	data := requireTestError(t, relay.next(t), "7", proxySessionResetCode)
 	if data["session_reset"] != true || data["retryable"] != true {
 		t.Fatalf("fence data = %v, want session_reset and retryable", data)
 	}
-	if lost, _ := data["lost"].([]any); len(lost) != 1 || lost[0] != "overlay_push" {
-		t.Fatalf("fence lost = %v, want [overlay_push]", data["lost"])
+	if lost, _ := data["lost"].([]any); len(lost) != 2 || lost[0] != "change_session" || lost[1] != "overlay_push" {
+		t.Fatalf("fence lost = %v, want [change_session overlay_push]", data["lost"])
 	}
 	daemonB.expectNothing(t, 50*time.Millisecond)
 

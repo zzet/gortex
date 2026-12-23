@@ -308,6 +308,16 @@ func resolveUseSiteDecl(eng *query.Engine, fileIdx map[string]*fileSymbolIndex, 
 				// The store's row order can change with a save, so rank the
 				// candidates before taking one.
 				query.SortEdgesForPage(candidates)
+				if len(candidates) > 1 {
+					// On a line like a(b()), prefer the call the text names.
+					if ident := identifierBeforeParen(m.Text); ident != "" {
+						for _, e := range candidates {
+							if n := eng.GetSymbol(e.To); n != nil && n.Name == ident {
+								return e.To
+							}
+						}
+					}
+				}
 				return candidates[0].To
 			}
 		}

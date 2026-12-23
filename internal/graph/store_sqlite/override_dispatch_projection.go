@@ -5,6 +5,7 @@ import (
 	"context"
 	"database/sql"
 	"sort"
+	"strings"
 
 	"github.com/zzet/gortex/internal/graph"
 )
@@ -50,16 +51,18 @@ func (s *Store) ScanOverrideDispatchCalls(
 	}
 }
 
+// overrideDispatchCallPage must not hold writeMu: a page can walk every call edge of a generation before it fills.
 func (s *Store) overrideDispatchCallPage(
 	repoPrefixes []string,
 	after, highWater int64,
 	limit int,
 ) ([]graph.OverrideDispatchCall, int64, bool) {
-	s.writeMu.Lock()
-	defer s.writeMu.Unlock()
-
+	index := edgesByKindIndexName
+	if s.kindGenerationIndexPresent() {
+		index = edgesByKindGenerationIndexName
+	}
 	query := `SELECT e.id, e.from_id, e.to_id, e.file_path, e.line, e.meta, caller.language
-FROM edges AS e INDEXED BY edges_by_kind
+FROM edges AS e INDEXED BY ` + index + `
 JOIN nodes AS caller ON caller.id = e.from_id AND caller.view_gen = e.view_gen
 WHERE e.kind = ? AND e.id > ? AND e.id <= ? AND e.view_gen = ?
   AND (substr(e.to_id, 1, 12) = 'unresolved::'
@@ -74,11 +77,17 @@ WHERE e.kind = ? AND e.id > ? AND e.id <= ? AND e.view_gen = ?
 	query += ` ORDER BY e.id LIMIT ?`
 	args = append(args, limit)
 
-	rows, err := s.queryActiveWriteLocked(context.Background(), query, args...)
+	rows, release, err := s.queryReadOrActiveBulk(context.Background(), query, args...)
+	if index == edgesByKindGenerationIndexName && isNoSuchIndexErr(err) {
+		s.forgetKindGenerationIndex()
+		query = strings.Replace(query, index, edgesByKindIndexName, 1)
+		rows, release, err = s.queryReadOrActiveBulk(context.Background(), query, args...)
+	}
 	if err != nil {
 		panicOnFatal(err)
 		return nil, after, false
 	}
+	defer release()
 	defer rows.Close()
 
 	page := make([]graph.OverrideDispatchCall, 0, limit)

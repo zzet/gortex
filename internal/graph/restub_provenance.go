@@ -1,5 +1,7 @@
 package graph
 
+import "maps"
+
 // Restub provenance handoff.
 //
 // When a file is re-parsed, its symbols are evicted and every incoming
@@ -137,5 +139,82 @@ func RecordParkedPrevTo(e *Edge) {
 func ClearParkedPrevTo(e *Edge) {
 	if e != nil && e.Meta != nil {
 		delete(e.Meta, metaParkedPrevTo)
+	}
+}
+
+// ReplacedTargetMeta marks an edge parked because the whole repository of its
+// target was replaced or removed. The value is that target's ID.
+const ReplacedTargetMeta = "replaced_target"
+
+const (
+	metaReplacedStub      = "replaced_stub"
+	metaReplacedCrossRepo = "replaced_cross_repo"
+	metaReplacedLabel     = "replaced_conf_label"
+)
+
+// ParkReplacedTarget parks e, a link another repository keeps into the one
+// being replaced. Nobody reads e's own file again, so e carries what puts it
+// back as it was. The unresolved spelling is the target's full ID: two links
+// of one line to equally named targets stay two. byName is the unresolved
+// target e gets if its own does not come back; "" keeps the parked one.
+func ParkReplacedTarget(e *Edge, byName string) {
+	target := e.To
+	StashRestubProvenance(e)
+	e.Meta[ReplacedTargetMeta] = target
+	if byName != "" {
+		e.Meta[metaReplacedStub] = byName
+	}
+	if e.CrossRepo {
+		e.Meta[metaReplacedCrossRepo] = true
+	}
+	if e.ConfidenceLabel != "" {
+		e.Meta[metaReplacedLabel] = e.ConfidenceLabel
+	}
+	e.To, e.CrossRepo, e.ConfidenceLabel = UnresolvedMarker+target, false, ""
+}
+
+// ReplacedTarget returns the target e held before ParkReplacedTarget and its
+// unresolved spelling by name, or "" for an edge that is not parked so.
+func ReplacedTarget(e *Edge) (target, byName string) {
+	if e == nil || e.Meta == nil {
+		return "", ""
+	}
+	target, _ = e.Meta[ReplacedTargetMeta].(string)
+	byName, _ = e.Meta[metaReplacedStub].(string)
+	return target, byName
+}
+
+// RebindReplacedTarget puts a parked e back on the target it held. The caller
+// has checked that the target exists again.
+func RebindReplacedTarget(e *Edge) {
+	target, _ := ReplacedTarget(e)
+	if target == "" {
+		return
+	}
+	crossRepo, _ := e.Meta[metaReplacedCrossRepo].(bool)
+	label, _ := e.Meta[metaReplacedLabel].(string)
+	e.To = target
+	// Nothing has judged e since: it gets back exactly what it had.
+	e.Origin, _ = e.Meta[metaRestubPrevOrigin].(string)
+	e.Tier, _ = e.Meta[metaRestubPrevTier].(string)
+	e.Confidence, _ = e.Meta[metaRestubPrevConf].(float64)
+	ClearReplacedTarget(e)
+	e.CrossRepo, e.ConfidenceLabel = crossRepo, label
+}
+
+// ClearReplacedTarget drops the mark from an edge bound to a target.
+func ClearReplacedTarget(e *Edge) {
+	if e == nil || e.Meta == nil {
+		return
+	}
+	e.Meta = maps.Clone(e.Meta)
+	for _, key := range []string{
+		ReplacedTargetMeta, metaReplacedStub, metaReplacedCrossRepo, metaReplacedLabel,
+		metaRestubPrevTo, metaRestubPrevOrigin, metaRestubPrevTier, metaRestubPrevConf,
+	} {
+		delete(e.Meta, key)
+	}
+	if len(e.Meta) == 0 {
+		e.Meta = nil
 	}
 }
