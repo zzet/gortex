@@ -74,18 +74,12 @@ func (a *batchAgent) prepare(files int) {
 	a.Transaction = "batch-" + rand.Text()
 	a.Readbacks = make(map[string]float64, files)
 	a.view = map[string]any{"kind": "worktree"}
-	params := func(tool, op string, args map[string]any) map[string]any {
-		args["operation"] = op
-		args = dispatchArgs(request{Tool: tool, Operation: op, Arguments: args}, a.repo)
-		args["view"] = a.view
-		return map[string]any{"name": tool, "arguments": args}
-	}
 	changes := make([]any, files)
 	for i := range files {
 		t := batchTargetFor(a.Agent, i)
 		a.targets = append(a.targets, t)
 		changes[i] = map[string]any{"op": "edit_file", "path": t.file, "old_string": t.before, "new_string": t.after}
-		a.readback = append(a.readback, params("read", "source", map[string]any{
+		a.readback = append(a.readback, a.params("read", "source", map[string]any{
 			"target": map[string]any{"symbol": t.file + "::" + t.symbol}, "context": map[string]any{"context_lines": 0},
 		}))
 	}
@@ -93,8 +87,15 @@ func (a *batchAgent) prepare(files int) {
 	if a.opts.Routed {
 		args["required_capabilities"] = []any{"graph.syntax"}
 	}
-	a.execute = params("edit", "batch", args)
-	a.status = params("edit", "batch", map[string]any{"options": map[string]any{"transaction_id": a.Transaction, "status_only": true}})
+	a.execute = a.params("edit", "batch", args)
+	a.status = a.params("edit", "batch", map[string]any{"options": map[string]any{"transaction_id": a.Transaction, "status_only": true}})
+}
+
+func (a *batchAgent) params(tool, op string, args map[string]any) map[string]any {
+	args["operation"] = op
+	args = dispatchArgs(request{Tool: tool, Operation: op, Arguments: args}, a.repo)
+	args["view"] = a.view
+	return map[string]any{"name": tool, "arguments": args}
 }
 
 func (a *batchAgent) call(ctx context.Context, kind string, params map[string]any) (batchCall, map[string]any, error) {

@@ -7,6 +7,8 @@ import (
 	"path/filepath"
 	"testing"
 	"time"
+
+	"github.com/zzet/gortex/internal/daemon"
 )
 
 func TestBatchAdmissionMatrixAndTargets(t *testing.T) {
@@ -196,5 +198,37 @@ func TestBatchAdmissionDenominators(t *testing.T) {
 		s.Unconfirmed != 1 || s.Unpublished != 1 || s.Unread != 1 || s.Resends != 1 || s.Timeouts != 1 || s.NativeExecuted != 0 || s.NativeAllowed != 0 ||
 		s.ACK.Count != 1 || *s.ACK.P95.Value != 4 || s.Success.Count != 2 || *s.Success.P50.Value != 31 || s.Publication.Count != 1 || s.Readback.Count != 1 {
 		t.Fatalf("mixed offers, misses or clocks: %+v", cell.Summary)
+	}
+}
+
+func TestBatchAdmissionLaneHolds(t *testing.T) {
+	origin := time.Unix(100, 0)
+	at := func(ms int) time.Time { return origin.Add(time.Duration(ms) * time.Millisecond) }
+	hold := func(kind, checkout string, since int64, held float64) *daemon.BuildLaneHolderStatus {
+		return &daemon.BuildLaneHolderStatus{Kind: kind, CheckoutID: checkout, SinceUnixMS: since, HeldForMS: held}
+	}
+	var lane batchLane
+	for _, sample := range []struct {
+		sent, returned int
+		holder         *daemon.BuildLaneHolderStatus
+	}{
+		{0, 2, nil},
+		{30, 32, hold("undeclared", "", 10, 21)},
+		{60, 64, hold("checkout_cycle", "burst", 10, 52)}, // the same hold, named late
+		{90, 95, hold("checkout_cycle", "own", 80, 12)},   // no idle sample between two holders
+		{120, 121, nil},
+		{150, 151, nil},
+	} {
+		lane.observe(sample.holder, at(sample.sent), at(sample.returned))
+	}
+	lane.summarize("own")
+	if lane.Samples != 6 || lane.MaxGapMS != 35 || len(lane.Holds) != 2 {
+		t.Fatalf("samples: %+v", lane)
+	}
+	if h := lane.Longest; h == nil || h.Kind != "checkout_cycle" || h.Checkout != "burst" || h.HeldMS != 52 || h.AtMostMS != 87 {
+		t.Fatalf("longest hold: %+v", h)
+	}
+	if h := lane.Neighbour; h == nil || h.Checkout != "own" || h.HeldMS != 12 || h.AtMostMS != 43 {
+		t.Fatalf("neighbour hold: %+v", h)
 	}
 }

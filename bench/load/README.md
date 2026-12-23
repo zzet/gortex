@@ -1040,6 +1040,16 @@ inspect the status counters for lock waits, hold times and Git activity plus
 shared ticket IDs before attributing a regression. The command exits nonzero
 on setup errors, incomplete work or failed evidence checks.
 
+`--neighbour` adds one more linked checkout with one agent that makes
+single-file edits (`edit.file`) while the batches run, each after the last one
+is in the index, and five more on the idle daemon afterwards. The cell's
+`neighbour` block has the disk ACK, exact read-back and publication times of
+both phases. It also samples the daemon status every 25 ms and reports each
+build-lane hold: `held_ms` is the last value seen and `at_most_ms` adds the time
+to the next sample. The extra checkout needs a coordinator slot, so 32
+independent agents can't have a neighbour. The sampling and the extra edits are
+load of their own; don't pool these cells with runs without the option.
+
 ## Agent development loop
 
 ```sh

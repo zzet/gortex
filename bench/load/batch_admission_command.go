@@ -22,6 +22,7 @@ type batchOptions struct {
 	Topology    string        `json:"topology"`
 	State       string        `json:"state"`
 	Routed      bool          `json:"routed_control"`
+	Neighbour   bool          `json:"neighbour"`
 	EditACK     string        `json:"edit_ack"`
 	Deadline    time.Duration `json:"deadline_ns"`
 	CallTimeout time.Duration `json:"call_timeout_ns"`
@@ -82,6 +83,7 @@ type batchCell struct {
 	Misses         int                     `json:"already_active_first_edit_samples"`
 	Trials         []batchTrial            `json:"trials"`
 	Summary        map[string]batchSummary `json:"summary_by_starting_route"`
+	Neighbour      *batchNeighbour         `json:"neighbour,omitempty"`
 	Error          string                  `json:"error,omitempty"`
 }
 
@@ -118,6 +120,7 @@ func batchAdmissionCommand(ctx context.Context, args []string) error {
 	f.StringVar(&o.Topology, "topology", "both", "shared, independent or both")
 	f.StringVar(&o.State, "state", "both", "first, active or both")
 	f.BoolVar(&o.Routed, "routed", false, "explicit graph.syntax routed batch control")
+	f.BoolVar(&o.Neighbour, "neighbour", false, "single-file edits in one more checkout during the batches, and build-lane holds")
 	f.StringVar(&o.EditACK, "edit-ack", "local", "local or full")
 	f.DurationVar(&o.Setup, "setup-timeout", 2*time.Minute, "private setup and registration budget per cell")
 	f.DurationVar(&o.Deadline, "deadline", 45*time.Second, "budget per agent, including reconciliation and publication")
@@ -130,6 +133,11 @@ func batchAdmissionCommand(ctx context.Context, args []string) error {
 	if f.NArg() != 0 || len(cells) == 0 || product.Path == "" || o.Scratch == "" || o.Hardware == "" || o.Affinity == "" || o.Filesystem == "" ||
 		o.Setup <= 0 || o.CallTimeout <= 0 || o.Deadline <= o.CallTimeout || o.Poll <= 0 || o.EditACK != "local" && o.EditACK != "full" {
 		return errors.New("batch-admission requires --binary, --scratch, --hardware, --affinity, --filesystem, a valid matrix, --edit-ack local|full, positive durations and --deadline > --call-timeout")
+	}
+	for _, c := range cells {
+		if o.Neighbour && c.Topology == "independent" && c.Agents == batchCoordinatorCap {
+			return fmt.Errorf("--neighbour needs a checkout of its own, but %d independent agents take the whole coordinator limit", c.Agents)
+		}
 	}
 	var err error
 	harness.Path, err = os.Executable()
@@ -229,11 +237,15 @@ func (c *batchCell) run(ctx context.Context, o batchOptions, root, binary string
 	if _, _, err := p.awaitReady(boot, started, configured); err != nil {
 		return err
 	}
-	clients := make([]*socketClient, 0, c.Agents+1)
+	sessions := c.Agents + 1
+	if o.Neighbour {
+		sessions++
+	}
+	clients := make([]*socketClient, 0, sessions)
 	defer func() { closeClients(clients) }()
 	// Initialize in the primary before creating any link. This neither
 	// activates a linked checkout nor spends its cold window opening sockets.
-	for range c.Agents + 1 {
+	for range sessions {
 		client, err := openMCP(boot, p.Socket, p.Repos[0].Path)
 		if err != nil {
 			return err
@@ -255,8 +267,12 @@ func (c *batchCell) run(ctx context.Context, o batchOptions, root, binary string
 		agents[i].repo.Prefix = c.Prefix
 		agents[i].prepare(c.Files)
 	}
+	linked := count
+	if o.Neighbour {
+		linked++ // the last one
+	}
 	c.Created = time.Now()
-	if err := p.addWorktrees(boot, count); err != nil {
+	if err := p.addWorktrees(boot, linked); err != nil {
 		return err
 	}
 	rows, err := c.barrier(boot, p, clients[0], o.Poll, false)
@@ -282,8 +298,18 @@ func (c *batchCell) run(ctx context.Context, o batchOptions, root, binary string
 			}
 		})
 	}
+	burst, neighbour := make(chan struct{}), make(chan error, 1)
+	if o.Neighbour {
+		c.Neighbour = &batchNeighbour{Checkout: rows[count], opts: o, client: clients[c.Agents+1], socket: p.Socket, repo: p.Repos[count+1]}
+		c.Neighbour.repo.Prefix = c.Prefix
+		go func() { neighbour <- c.Neighbour.run(ctx, burst) }()
+	} else {
+		neighbour <- nil
+	}
 	close(begin)
 	wg.Wait()
+	close(burst)
+	neighbourErr := <-neighbour
 	capture, finish := context.WithTimeout(ctx, o.CallTimeout)
 	c.After, err = control(capture, p.Socket, "status", nil)
 	finish()
@@ -307,6 +333,9 @@ func (c *batchCell) run(ctx context.Context, o batchOptions, root, binary string
 		slices.SortFunc(attempts, func(a, b batchCall) int { return a.Send.Compare(b.Send) })
 		err = errors.Join(err, writeStartupJSON(path, attempts))
 		a.calls, a.sourceCalls = nil, nil
+	}
+	if c.Neighbour != nil {
+		err = errors.Join(err, neighbourErr, writeStartupJSON(filepath.Join(c.Root, "neighbour.json"), c.Neighbour.calls))
 	}
 	c.summarize()
 	return err
