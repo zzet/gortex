@@ -1431,7 +1431,7 @@ func (idx *Indexer) commitStructuralIncrementalBatch(
 	replaced = append(replaced, outgoingEndpointFiles(view.outByNode, view.nodesByID)...)
 	endReplace := idx.structuralReplace.begin(replaced...)
 	defer endReplace()
-	carried, npmConsumers, renamedCallers, err := restubIncomingRefsFromViewWithFence(idx.graph, stages, view, markerBatch, fenceBeforeWrite)
+	carried, moves, npmConsumers, renamedCallers, err := planIncomingRestub(idx.graph, stages, view, fenceBeforeWrite)
 	if err != nil {
 		idx.bindingWriteErr = err
 		return
@@ -1469,24 +1469,10 @@ func (idx *Indexer) commitStructuralIncrementalBatch(
 	idx.deleteStaleSymbolFTS(oldFTSNodeIDs, nodes)
 	idx.applyLap("fts_delete")
 	evictBatch := markerBatch
-	var keep []*graph.Edge
 	if fenceBeforeWrite == nil {
 		evictBatch = nil
-	} else {
-		keep = keptCarriedEdges(carried, view, nodes)
 	}
 	idx.noteStdlibStubCandidates(&view, append(append([]string(nil), paths...), legacyPaths...)...)
-	if err := idx.evictFileIdentitiesWithFence(paths, legacyIDs, legacyPaths, evictBatch, keep); err != nil {
-		idx.bindingWriteErr = err
-		return
-	}
-	inStructuralReplaceWindow("structuralBatch", paths)
-	idx.applyLap("evict")
-	// The carried in-edges ride the same AddBatch as the fresh payload: the
-	// eviction above deletes every edge incident to a doomed node, including
-	// the ones whose SOURCE survives, so an edge the restub frontier left
-	// alone has to be re-stated here or it is lost. See
-	// restubIncomingRefsFromView.
 	// A function re-derived unchanged keeps its clone rows (clone_carry.go).
 	carried = append(carried, idx.carryCloneRowsOfUnchangedBodies(stages, view, nodes)...)
 	// enrichAndMarkIncrementalStages clears the marker for files it
@@ -1496,7 +1482,18 @@ func (idx *Indexer) commitStructuralIncrementalBatch(
 			stampReparseLedger(stage.result.Nodes)
 		}
 	}
-	idx.addIncrementalNodes(nodes, append(edges, carried...), markerBatch)
+	// The carried in-edges ride the same write as the fresh payload: the
+	// eviction deletes every edge incident to a doomed node, including
+	// the ones whose SOURCE survives, so an edge the restub frontier left
+	// alone has to be re-stated here or it is lost. See
+	// restubIncomingRefsFromView.
+	if err := idx.replaceFileIdentities(store_sqlite.FileReplacement{
+		Paths: paths, NodeIDs: legacyIDs, LegacyPaths: legacyPaths,
+		Nodes: nodes, Edges: append(edges, carried...), Moves: moves, Keep: keptCarriedEdges(carried, view, nodes),
+	}, evictBatch, markerBatch); err != nil {
+		idx.bindingWriteErr = err
+		return
+	}
 	endReplace()
 	inStructuralReplaceWindow("structuralBatchAdded", paths)
 	idx.restateUnchangedContracts(stages)
@@ -2114,12 +2111,23 @@ func keptCarriedEdges(carried []*graph.Edge, view incrementalPriorView, nodes []
 			readded[n.ID] = struct{}{}
 		}
 	}
+	prior := make(map[*graph.Edge]struct{})
+	seen := make(map[string]struct{})
 	var keep []*graph.Edge
 	for _, e := range carried {
 		if e == nil {
 			continue
 		}
-		if _, ok := readded[e.To]; ok && slices.Contains(view.inByNode[e.To], e) {
+		if _, ok := readded[e.To]; !ok {
+			continue
+		}
+		if _, loaded := seen[e.To]; !loaded {
+			seen[e.To] = struct{}{}
+			for _, in := range view.inByNode[e.To] {
+				prior[in] = struct{}{}
+			}
+		}
+		if _, asRead := prior[e]; asRead {
 			keep = append(keep, e)
 		}
 	}
@@ -2132,20 +2140,26 @@ func restubIncomingRefsFromViewWithCallers(
 	view incrementalPriorView,
 	markerBatch *reparsePendingEnrichmentBatch,
 ) ([]*graph.Edge, []string, []string, error) {
-	return restubIncomingRefsFromViewWithFence(g, stages, view, markerBatch, nil)
+	carried, moves, npmConsumers, renamedCallers, err := planIncomingRestub(g, stages, view, nil)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	applyRestubMoves(g, moves, markerBatch)
+	return carried, npmConsumers, renamedCallers, nil
 }
 
-// restubIncomingRefsFromViewWithFence is restubIncomingRefsFromViewWithCallers
-// that calls fenceBeforeWrite, when set, before its first graph write: the
-// npm import parking and the edge reindex. A save that writes neither leaves
-// the fence to the eviction that follows.
-func restubIncomingRefsFromViewWithFence(
+// planIncomingRestub is restubIncomingRefsFromViewWithCallers that returns the
+// moves to the stubs instead of applying them, so the caller can commit them
+// with the eviction they protect against: parked ahead of it, a reference
+// loses the dataflow rows that follow it when the eviction then fails. It
+// still writes the npm import parking, and calls fenceBeforeWrite, when set,
+// ahead of that.
+func planIncomingRestub(
 	g graph.Store,
 	stages []*incrementalBatchStage,
 	view incrementalPriorView,
-	markerBatch *reparsePendingEnrichmentBatch,
 	fenceBeforeWrite func() error,
-) ([]*graph.Edge, []string, []string, error) {
+) ([]*graph.Edge, []graph.EdgeReindex, []string, []string, error) {
 	evicted := structuralPriorIDs(stages)
 	reparsed := reparsedPaths(stages)
 	// An incoming dataflow source can be a placeholder with no node to
@@ -2157,12 +2171,12 @@ func restubIncomingRefsFromViewWithFence(
 	}
 	if fenceBeforeWrite != nil && hasTrackedNpmIncoming(evicted, view.inByNode) {
 		if err := fenceBeforeWrite(); err != nil {
-			return nil, nil, nil, err
+			return nil, nil, nil, nil, err
 		}
 	}
 	npmConsumers, err := restubTrackedNpmImportsFromView(g, evicted, view.inByNode)
 	if err != nil {
-		return nil, nil, nil, err
+		return nil, nil, nil, nil, err
 	}
 	var reindexes []graph.EdgeReindex
 	var carried []*graph.Edge
@@ -2418,18 +2432,17 @@ func restubIncomingRefsFromViewWithFence(
 			}
 		}
 	}
-	if fenceBeforeWrite != nil && len(reindexes) > 0 {
-		if err := fenceBeforeWrite(); err != nil {
-			return nil, nil, nil, err
-		}
-	}
-	markerBatch.recordDropped(graph.ApplyEdgeReindexes(g, reindexes))
-	recordParkedReferences(g, reindexes)
 	var renamedCallers []string
 	if len(renamedCallerSet) > 0 {
 		renamedCallers = sortedStringKeys(renamedCallerSet)
 	}
-	return mergeCarriedReExports(canonicalizeLegacyCarried(stages, evicted, carried)), npmConsumers, renamedCallers, nil
+	return mergeCarriedReExports(canonicalizeLegacyCarried(stages, evicted, carried)), reindexes, npmConsumers, renamedCallers, nil
+}
+
+// applyRestubMoves parks the references a restub planned.
+func applyRestubMoves(g graph.Store, moves []graph.EdgeReindex, markerBatch *reparsePendingEnrichmentBatch) {
+	markerBatch.recordDropped(graph.ApplyEdgeReindexes(g, moves))
+	recordParkedReferences(g, moves)
 }
 
 // dataflowSourceSite is a reference's site: the file that records it and its
