@@ -4,6 +4,7 @@ package mcp
 
 import (
 	"context"
+	"fmt"
 	"testing"
 	"time"
 
@@ -30,8 +31,8 @@ func TestFreshCallersProjectionWindowStartsAfterWaitAndIsNotRenewed(t *testing.T
 		require.False(t, first.Before(started))
 		require.False(t, first.After(finished.Add(projectedReadBudget)))
 		require.False(t, first.After(originalWait))
-		// A complete rebound receives the original outer context. Neither a
-		// later inherited ceiling nor another barrier can renew its window.
+		// Nothing inside the attempt renews its window: neither a later
+		// inherited ceiling nor another barrier.
 		rebound := context.WithValue(call, projectedSourceDeadlineKey{}, originalWait)
 		second = projectedReadBudgetAfterFreshness(rebound).Value(projectedSourceDeadlineKey{}).(time.Time)
 		require.Equal(t, first, second)
@@ -41,35 +42,54 @@ func TestFreshCallersProjectionWindowStartsAfterWaitAndIsNotRenewed(t *testing.T
 	require.NoError(t, err)
 }
 
-func TestFreshCallersWholeAttemptCapAndOriginalDeadline(t *testing.T) {
-	s, _, _ := canonicalPromotionReadFixture(t)
-	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
-	defer cancel()
-	request := makeReq("get_callers", sharedReceiptCallersArguments())
-	calls := 0
-	var originalWait, projection time.Time
-	leaf := func(call context.Context, _ mcplib.CallToolRequest) (*mcplib.CallToolResult, error) {
-		calls++
-		wait := call.Value(freshSymbolDeadlineKey{}).(time.Time)
-		call = projectedReadBudgetAfterFreshness(call)
-		window := call.Value(projectedSourceDeadlineKey{}).(time.Time)
-		if calls == 1 {
-			originalWait, projection = wait, window
-		} else {
-			require.Equal(t, originalWait, wait)
-			require.Equal(t, projection, window)
-		}
-		// Exercise the real whole-attempt controller's exhaustion path. The
-		// production proof for emitting this signal is covered separately by
-		// the actual canonical/physical transition fixture.
-		return nil, errProjectedSourceMoved
+// A superseded read starts over until the caller's own wait ends. Every attempt
+// waits under the caller's unchanged deadline and only then starts a projection
+// window of its own.
+func TestFreshCallersStartOverUntilTheirWaitEnds(t *testing.T) {
+	for _, answered := range []bool{true, false} {
+		t.Run(fmt.Sprintf("answered=%t", answered), func(t *testing.T) {
+			s, _, _ := canonicalPromotionReadFixture(t)
+			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+			defer cancel()
+			callerDeadline, _ := ctx.Deadline()
+			ctx = context.WithValue(ctx, projectedReadBudgetKey{}, 5*time.Millisecond)
+			args := sharedReceiptCallersArguments()
+			if !answered {
+				args[waitDeadlineArgName] = time.Now().Add(500 * time.Millisecond).Format(time.RFC3339Nano)
+			}
+			calls := 0
+			var ceiling, window time.Time
+			leaf := func(call context.Context, _ mcplib.CallToolRequest) (*mcplib.CallToolResult, error) {
+				calls++
+				bound, _ := call.Deadline()
+				require.Equal(t, callerDeadline, bound)
+				require.Nil(t, call.Value(projectedSourceDeadlineKey{}), "no projection ceiling before the freshness barrier")
+				wait := call.Value(freshSymbolDeadlineKey{}).(time.Time)
+				next := projectedReadBudgetAfterFreshness(call).Value(projectedSourceDeadlineKey{}).(time.Time)
+				if calls == 1 {
+					ceiling = wait
+				}
+				require.Equal(t, ceiling, wait)
+				require.False(t, next.After(ceiling))
+				require.True(t, next.After(window) || next.Equal(ceiling))
+				window = next
+				if answered && calls == 5 {
+					return mcplib.NewToolResultText("answered"), nil
+				}
+				return nil, errProjectedSourceMoved
+			}
+			result, err := s.withProjectedSourceReadBudget(s.retryProjectedSymbolSource(leaf))(ctx, makeReq("get_callers", args))
+			require.NoError(t, err)
+			require.NoError(t, ctx.Err())
+			if answered {
+				require.Equal(t, 5, calls)
+				require.Equal(t, "answered", resultText(result))
+				return
+			}
+			require.False(t, time.Now().Before(ceiling), "the refusal must not come before the caller's wait is over")
+			requireReadFreshnessContract(t, result, string(ErrCodeProjectionSuperseded))
+		})
 	}
-	result, err := s.withProjectedSourceReadBudget(s.retryProjectedSymbolSource(leaf))(ctx, request)
-	require.NoError(t, err)
-	require.Equal(t, 2, calls)
-	require.True(t, result.IsError, "a third transition cannot create an unbounded success loop")
-	deadline, _ := ctx.Deadline()
-	require.False(t, originalWait.After(deadline))
 }
 
 func TestFreshCallersProjectionWindowHonorsExpiredInheritedBoundAndCancellation(t *testing.T) {
@@ -87,39 +107,6 @@ func TestFreshCallersProjectionWindowHonorsExpiredInheritedBoundAndCancellation(
 		require.False(t, retryAfterCheckedProjectionChange(selected))
 		cancel()
 	}
-}
-
-func TestFreshCallersReboundWaitUsesStartedProjectionWindow(t *testing.T) {
-	s, _, _ := canonicalPromotionReadFixture(t)
-	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
-	defer cancel()
-	originalDeadline, _ := ctx.Deadline()
-	request := makeReq("get_callers", sharedReceiptCallersArguments())
-	calls := 0
-	var projectionDeadline time.Time
-	leaf := func(call context.Context, _ mcplib.CallToolRequest) (*mcplib.CallToolResult, error) {
-		calls++
-		if calls == 1 {
-			call = projectedReadBudgetAfterFreshness(call)
-			projectionDeadline = call.Value(projectedSourceDeadlineKey{}).(time.Time)
-			return nil, errProjectedSourceMoved
-		}
-		deadline, ok := call.Deadline()
-		require.True(t, ok)
-		require.Equal(t, projectionDeadline, deadline)
-		// Model the real repeated freshness barrier's wait on its context,
-		// rather than accepting a newly pending scope or renewing the clock.
-		<-call.Done()
-		require.ErrorIs(t, call.Err(), context.DeadlineExceeded)
-		return mcplib.NewToolResultError("controlled rebound wait expired"), nil
-	}
-	result, err := s.withProjectedSourceReadBudget(s.retryProjectedSymbolSource(leaf))(ctx, request)
-	require.NoError(t, err)
-	require.Equal(t, 2, calls)
-	require.True(t, result.IsError)
-	require.NoError(t, ctx.Err(), "the original five-second caller must not be canceled or renewed")
-	stillOriginal, _ := ctx.Deadline()
-	require.Equal(t, originalDeadline, stillOriginal)
 }
 
 func TestFreshCallersWatchedWaitSurvivesZeroWaitReboundWithoutAssemblyTime(t *testing.T) {

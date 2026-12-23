@@ -71,7 +71,7 @@ func TestSharedReceiptCallerRefusalEvidence(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			first := map[string]any{"attempt": 1, "site": "bind.retain", "decision": "owner_before",
 				"selected_id": "old", "selected_source_seq": 20, "current_id": "new", "current_seq": 21, "current_source_seq": 21}
-			sample := map[string]any{"attempt": 1, "site": "recovery.bind_entry_budget", "decision": "expired",
+			sample := map[string]any{"attempt": 1, "site": "recovery.entry_budget", "decision": "expired",
 				"shared_remaining_ns": -10, "original_remaining_ns": 100}
 			meta := map[string]any{"freshness": map[string]any{"fresh": true}}
 			if tc.edit != nil {
@@ -186,10 +186,12 @@ func TestSharedReceiptRereadLimit(t *testing.T) {
 	require.NoError(t, sharedReceiptRereadLimit(sharedReceiptFollowupReads-1, pending, 7, 8))
 }
 
-// Exercise the actual registered refusal and later read for the same original
-// offer. Scheduling the transition after the leaf result keeps the original
-// freshness wait, deadline, attempt counter, and response checks in production.
-func TestSharedReceiptRegisteredRefusalAndVerifiedFollowup(t *testing.T) {
+// The registered read of an edit's own receipt is superseded by the other
+// agent's edit, or by a retirement that outlasts its projection window. It
+// answers exactly within the caller's own wait instead of refusing. Scheduling
+// the transition after the leaf result keeps the original freshness wait,
+// deadline, attempt counter, and response checks in production.
+func TestSharedReceiptSupersededReadStillAnswers(t *testing.T) {
 	for _, reason := range []string{"newer_physical_owner", "expired_projection_allowance"} {
 		t.Run(reason, func(t *testing.T) {
 			selectedProjectionRegistry(t)
@@ -209,7 +211,7 @@ func TestSharedReceiptRegisteredRefusalAndVerifiedFollowup(t *testing.T) {
 			// transition. For the owner fence this isolates B's real physical
 			// publish; for both reasons it keeps a late notification of the
 			// edit's own write from marking A suspect inside its first read.
-			// The held events are replayed once the first reply is captured.
+			// The held events are replayed once the reply is captured.
 			releaseSourceEvents := holdSharedReceiptFixtureSourceEvents(t, watcher, retirement.registry, path)
 			original := &sharedReceiptOffer{agent: 0, ordinal: 0, population: "loaded", ticket: make(chan *indexer.MutationTicket, 1)}
 			f.edit(original)
@@ -330,57 +332,17 @@ func TestSharedReceiptRegisteredRefusalAndVerifiedFollowup(t *testing.T) {
 				return nil, nil
 			})
 			require.NoError(t, err)
-			require.NotNil(t, allowance)
-			require.Equal(t, int32(1), allowance.attempts.Load())
-			first := append(json.RawMessage(nil), original.content["get_callers"]...)
 			releaseSourceEvents()
-			t.Logf("controlled actual first caller response: %s", first)
-			require.Error(t, original.err)
-			require.False(t, original.callerExact)
-			classified, _, _, _ := sharedReceiptRefusal(first)
-			require.Equal(t, reason, classified, "original registered reply: %s", first)
-			rows := []*sharedReceiptOffer{original}
+			reply := original.content["get_callers"]
+			require.NoError(t, original.err, "original registered reply: %s", reply)
+			require.True(t, original.callerExact)
+			require.NotNil(t, allowance)
+			require.Equal(t, int32(2), allowance.attempts.Load(), "the first attempt must be superseded: %s", reply)
 			if peer != nil {
-				// The newer owner remained pending for A's first response.
-				// Release the test-only hold only after its real ticket settles,
-				// before performing B's separate source-observation checks.
-				commit, found := f.server.mutationCommits.byReceipt(peer.receipt)
-				require.True(t, found)
-				peerCommit := commit.snapshot()
-				value, found := f.server.mutationReceipts.Load(peerCommit.publicationReceipt)
-				require.True(t, found)
-				publication := value.(*mutationReceipt)
-				wait := time.NewTimer(freshnessDefaultWait)
-				defer wait.Stop()
-				select {
-				case <-publication.done:
-				case <-wait.C:
-					t.Fatal("the actual peer publication did not finish")
-				}
-				peerOwner := liveEntry(pendingFileProjections, path)
-				require.NotNil(t, peerOwner)
-				require.Equal(t, peerCommit.CommitSeq, peerOwner.sourceCommitSeq)
-				require.Equal(t, 1, retirement.registry.retirePaths(retirement.backend, []string{path}))
-				require.Nil(t, liveEntry(pendingFileProjections, path), "the peer's published path must leave the projection cache")
-				t.Logf("settled peer projection retired with replay authority=%v", peerOwner.checkedRetired.Load())
-				peerEdges := f.server.graph.GetOutEdges("main.go::Stream1Edit00")
-				require.Len(t, peerEdges, 1)
-				require.Equal(t, "main.go::Target", peerEdges[0].To)
-				require.Equal(t, "calls", string(peerEdges[0].Kind))
 				f.observe(peer)
-				require.NoError(t, peer.err, "peer's original caller envelope: %s", peer.content["get_callers"])
-				rows = append(rows, peer)
+				require.NoError(t, peer.err, "peer's caller reply: %s", peer.content["get_callers"])
+				require.True(t, peer.callerExact)
 			}
-			require.Nil(t, liveEntry(pendingFileProjections, path))
-			f.verifyRefusedCallers(rows)
-			require.Equal(t, first, original.content["get_callers"])
-			require.Error(t, original.err)
-			require.NotNil(t, original.followup)
-			later, err := json.Marshal(original.followup)
-			require.NoError(t, err)
-			t.Logf("controlled original caller follow-up: %s", later)
-			require.True(t, original.followup.Verified, "%+v", original.followup)
-			require.Equal(t, original.receipt, original.followup.Original.Receipt)
 		})
 	}
 }

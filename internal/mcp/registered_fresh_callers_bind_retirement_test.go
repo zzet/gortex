@@ -5,6 +5,7 @@ package mcp
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"strings"
 	"testing"
@@ -30,12 +31,17 @@ func (s *callersRetirementCarryStore) LayerContractFileNodesContext(ctx context.
 	return rows, err
 }
 
+// A pending file can lose its owner while a read is binding it, whatever the
+// cause: the store caught up, with or without a file event since the edit, or
+// another edit came first. The read serves nothing from that attempt and
+// starts over while the caller's own wait lasts.
 func TestRegisteredFreshCallersRetirementDuringProjectionBind(t *testing.T) {
 	for _, legacy := range []string{"get_callers", "get_call_chain"} {
 		for _, surface := range []string{"raw", "facade"} {
 			for _, scenario := range []string{
-				"canonical_retirement", "read_built_retirement", "unchecked_removal", "physical_peer", "changed_bytes", "source_event", "read_cow",
-				"selection_canonical_retirement", "selection_read_built_retirement", "selection_unchecked_removal", "selection_physical_peer", "selection_event_then_retirement",
+				"canonical_retirement", "read_built_retirement", "suspect_retirement", "physical_peer", "changed_bytes", "source_event", "read_cow",
+				"selection_canonical_retirement", "selection_read_built_retirement", "selection_suspect_retirement", "selection_physical_peer", "selection_event_then_retirement",
+				"selection_repeated_edits",
 			} {
 				t.Run(legacy+"/"+surface+"/"+scenario, func(t *testing.T) {
 					transition, atSelection := strings.CutPrefix(scenario, "selection_")
@@ -85,18 +91,25 @@ func TestRegisteredFreshCallersRetirementDuringProjectionBind(t *testing.T) {
 					var onOwner func(func()) bool
 					var allowance *projectedSourceAllowance
 					var deadline time.Time
-					observed := false
+					moves, wanted := 0, 1
+					if transition == "repeated_edits" {
+						wanted = 3
+					}
 					moveOwner := func(ctx context.Context, selected *projectionEntry) bool {
 						return onOwner(func() {
-							require.False(t, observed, "a rebound must not carry the removed projection")
-							observed = true
+							if moves == wanted {
+								require.NotNil(t, liveEntry(pendingFileProjections, path), "a new attempt must not carry the removed projection")
+								return
+							}
+							moves++
 							require.Same(t, entry, selected)
 							allowance, _ = ctx.Value(projectedSourceAllowanceKey{}).(*projectedSourceAllowance)
 							require.NotNil(t, allowance)
 							require.True(t, allowance.afterFreshness)
-							deadline = ctx.Value(projectedSourceDeadlineKey{}).(time.Time)
-							require.False(t, deadline.IsZero())
-							require.Equal(t, int32(1), allowance.attempts.Load())
+							window := ctx.Value(projectedSourceDeadlineKey{}).(time.Time)
+							require.True(t, window.After(deadline), "every attempt starts a projection window of its own")
+							deadline = window
+							require.EqualValues(t, moves, allowance.attempts.Load())
 							require.Same(t, entry, liveEntry(pendingFileProjections, path))
 							require.False(t, s.hasRequestProjectionFact(ctx, "main.go"))
 							switch transition {
@@ -115,8 +128,12 @@ func TestRegisteredFreshCallersRetirementDuringProjectionBind(t *testing.T) {
 								current := store.GetNode("main.go::Caller")
 								require.NotNil(t, current)
 								require.Equal(t, callerLine, current.StartLine)
-							case "unchecked_removal":
-								pendingFileProjections.drop(entry)
+							case "suspect_retirement":
+								// The watcher reports the edit's own write as well. Once it
+								// has, the retirement cannot vouch for the entry any more.
+								pendingFileProjections.markSuspect(path)
+								require.NoError(t, s.indexer.IndexFile(path))
+								retirement.run()
 								require.Nil(t, liveEntry(pendingFileProjections, path))
 								require.False(t, entry.checkedRetired.Load())
 							case "source_event":
@@ -130,10 +147,10 @@ func TestRegisteredFreshCallersRetirementDuringProjectionBind(t *testing.T) {
 								require.NotNil(t, current)
 								require.NotSame(t, entry, current)
 								require.Zero(t, current.commitSeq)
-							case "physical_peer", "changed_bytes":
+							case "physical_peer", "changed_bytes", "repeated_edits":
 								after := raw
-								if transition == "changed_bytes" {
-									after = []byte(strings.Replace(string(raw), "value := 7", "value := 8", 1))
+								if transition != "physical_peer" {
+									after = []byte(strings.Replace(string(raw), "value := 7", fmt.Sprintf("value := %d", 7+moves), 1))
 								}
 								held, release, err := acquireMutationPath(t.Context(), path)
 								require.NoError(t, err)
@@ -142,6 +159,7 @@ func TestRegisteredFreshCallersRetirementDuringProjectionBind(t *testing.T) {
 								require.NoError(t, err)
 								require.Greater(t, commit.commitSeq, entry.commitSeq)
 								require.NotSame(t, entry, liveEntry(pendingFileProjections, path))
+								entry = liveEntry(pendingFileProjections, path)
 							}
 							require.True(t, time.Now().Before(deadline))
 						})
@@ -170,18 +188,12 @@ func TestRegisteredFreshCallersRetirementDuringProjectionBind(t *testing.T) {
 					})
 					require.NoError(t, err)
 					require.NotNil(t, result)
-					require.True(t, observed, "the selected projection must move at the controlled binding stage")
-					require.Equal(t, deadline, allowance.deadline)
+					require.Equal(t, wanted, moves, "the selected projection must move at the controlled binding stage")
+					require.True(t, allowance.deadline.After(deadline), "the last attempt has a projection window of its own as well")
 					require.True(t, allowance.deadline.Before(original))
 					t.Logf("tool=%s surface=%s transition=%s attempts=%d response=%s meta=%v", legacy, surface, scenario, allowance.attempts.Load(), resultText(result), result.Meta)
-					if transition != "canonical_retirement" && transition != "read_built_retirement" {
-						require.True(t, result.IsError)
-						require.Equal(t, int32(1), allowance.attempts.Load())
-						return
-					}
-
-					require.False(t, result.IsError, "a checked retirement before retain should allow one whole rebound")
-					require.Equal(t, int32(2), allowance.attempts.Load())
+					require.False(t, result.IsError, "a superseded fresh read starts over: %s", resultText(result))
+					require.EqualValues(t, wanted+1, allowance.attempts.Load())
 					var response struct {
 						Edges []struct {
 							From, To, Kind string
@@ -196,7 +208,7 @@ func TestRegisteredFreshCallersRetirementDuringProjectionBind(t *testing.T) {
 							count++
 						}
 					}
-					require.Equal(t, 1, count, "the rebound must see the exact shifted canonical caller")
+					require.Equal(t, 1, count, "the last attempt must see the exact shifted caller")
 				})
 			}
 		}

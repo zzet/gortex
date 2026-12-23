@@ -143,8 +143,7 @@ func sharedReceiptRefusal(raw json.RawMessage) (reason string, selected, success
 	if first.CurrentID == "nil" && len(reply.Meta.Trace.Recovery) > 0 {
 		sample := reply.Meta.Trace.Recovery[0]
 		var shared, original int64
-		if sample.Attempt == 1 && sample.Decision == "expired" &&
-			(sample.Site == "recovery.entry_budget" || sample.Site == "recovery.bind_entry_budget") &&
+		if sample.Attempt == 1 && sample.Decision == "expired" && sample.Site == "recovery.entry_budget" &&
 			json.Unmarshal(sample.Shared, &shared) == nil && json.Unmarshal(sample.Original, &original) == nil &&
 			shared < 0 && original > 0 {
 			return "expired_projection_allowance", first.SelectedSeq, 0, reply.Meta.Wait

@@ -16,13 +16,18 @@ import (
 
 // The ordinary registered-callers late-retirement control, with the actual
 // explicit-fresh relations arguments. The real leaf first returns the current
-// edge; checked canonical retirement then happens before response decoration.
-// This separates normal publication from a new physical execution; it does not
-// claim watcher-tier freshness in this held-ticket component fixture.
+// edge; the selected file is superseded only then, before response decoration.
+// Whatever superseded it, nothing was served yet and the read starts over. The
+// one exception is an attempt that has already asked an enrichment provider:
+// that work must not run twice. This does not claim watcher-tier freshness in
+// this held-ticket component fixture.
 func TestRegisteredFreshCallersLateProjectionTransitionBoundary(t *testing.T) {
 	for _, legacy := range []string{"get_callers", "get_call_chain"} {
 		for _, surface := range []string{"raw", "facade"} {
-			for _, transition := range []string{"unchanged", "canonical_retirement", "peer_same_bytes", "changed_bytes", "source_event", "read_cow", "expired_allowance"} {
+			for _, transition := range []string{"unchanged", "canonical_retirement", "peer_same_bytes", "changed_bytes", "source_event", "read_cow", "expired_allowance", "active_enrichment"} {
+				if legacy == "get_call_chain" && transition == "active_enrichment" {
+					continue
+				}
 				t.Run(legacy+"/"+surface+"/"+transition, func(t *testing.T) {
 					selectedProjectionRegistry(t)
 					t.Setenv("GORTEX_SEARCH_REFUSAL_EVIDENCE", "1")
@@ -79,8 +84,8 @@ func TestRegisteredFreshCallersLateProjectionTransitionBoundary(t *testing.T) {
 					}
 					// The owner transition runs inside the request's projection
 					// allowance, so widen it (see freshCallersFixtureReadBudget)
-					// and inherit the same deadline. The allowance is latched
-					// once, so the leaf still sees exactly this deadline, and
+					// and inherit the same deadline. It caps the window of every
+					// attempt, so the leaf still sees exactly this deadline, and
 					// expired_allowance still waits for it to pass.
 					deadline := time.Now().Add(freshCallersFixtureReadBudget)
 					original, cancel := context.WithTimeout(base, 10*time.Second)
@@ -164,17 +169,18 @@ func TestRegisteredFreshCallersLateProjectionTransitionBoundary(t *testing.T) {
 					t.Logf("tool=%s surface=%s transition=%s leaf_calls=%d result=%s", legacy, surface, transition, calls, resultText(result))
 					stillOriginal, _ := ctx.Deadline()
 					require.Equal(t, originalDeadline, stillOriginal)
-					if transition == "unchanged" || transition == "canonical_retirement" {
-						require.False(t, result.IsError, "an unchanged canonical publication should remain available: %s", resultText(result))
-						requireCallerEdge(result)
-						if transition == "canonical_retirement" {
-							require.Equal(t, 2, calls, "a fresh whole attempt must replace the retired selection")
-						} else {
-							require.Equal(t, 1, calls)
-						}
-					} else {
-						require.True(t, result.IsError, "physical supersession or expired allowance must refuse")
+					switch transition {
+					case "active_enrichment":
+						requireReadFreshnessContract(t, result, string(ErrCodeProjectionSuperseded))
 						require.Equal(t, 1, calls)
+					case "unchanged":
+						require.False(t, result.IsError, resultText(result))
+						requireCallerEdge(result)
+						require.Equal(t, 1, calls)
+					default:
+						require.False(t, result.IsError, "a superseded fresh read starts over: %s", resultText(result))
+						requireCallerEdge(result)
+						require.Equal(t, 2, calls, "a fresh whole attempt must replace the superseded selection")
 					}
 					if transition != "unchanged" {
 						require.ErrorIs(t, validateRequestProjections(context.WithoutCancel(first)), projectionSuperseded, "completion must not revive the old selection")

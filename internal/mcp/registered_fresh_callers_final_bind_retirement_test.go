@@ -17,7 +17,9 @@ import (
 )
 
 // The second sorted pending file provides an observation after the first
-// file's facts were retained and before the whole selection is validated.
+// file's facts were retained and before the whole selection is validated. The
+// store holds the first file's edit by then, so the read starts over and
+// answers from there, whether or not the removal of the entry was checked.
 func TestRegisteredFreshCallersFinalBindRetirementAfterWatchedReady(t *testing.T) {
 	for _, checked := range []bool{true, false} {
 		name := "unchecked_eviction"
@@ -177,17 +179,13 @@ func TestRegisteredFreshCallersFinalBindRetirementAfterWatchedReady(t *testing.T
 			require.Positive(t, wait["waited_ms"].(float64))
 			stillOriginal, _ := caller.Deadline()
 			require.Equal(t, deadline, stillOriginal)
-			require.Equal(t, originalProjectionDeadline, allowance.deadline)
-			if !checked {
-				require.True(t, first.IsError, "eviction without proof must preserve the refusal")
-				require.EqualValues(t, 1, allowance.attempts.Load())
-				return
-			}
+			require.True(t, allowance.deadline.After(originalProjectionDeadline), "the new attempt starts a projection window of its own")
+			require.True(t, allowance.deadline.Before(deadline))
 			count, _ := sharedReceiptFreshContractOwnEdges(t, first, "main.go::Stream0Edit00")
 			require.Equal(t, 1, count)
 			count, _ = sharedReceiptFreshContractOwnEdges(t, first, "main.go::Stream1Edit00")
 			require.Equal(t, 1, count)
-			require.EqualValues(t, 2, allowance.attempts.Load(), "checked retirement permits the one existing rebound")
+			require.EqualValues(t, 2, allowance.attempts.Load())
 		})
 	}
 }
