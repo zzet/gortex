@@ -78,7 +78,9 @@ import (
 // and @/ aliases in the vue language scope), and store-factory EdgeCalls are
 // exempted from generic name resolution so SynthStoreFactory owns their binding.
 // Rust qualified and bare calls no longer fall through to workspace name matching.
-const ResolutionSemanticsVersion = 23
+// A C function-pointer call whose slot has no registered function goes back to
+// its unresolved field, also when the graph has no registrations at all.
+const ResolutionSemanticsVersion = 24
 
 // resolverVersionDomain versions the ENCODING below, not the contract. Two
 // fingerprints that disagree about how the preimage is rendered must not be

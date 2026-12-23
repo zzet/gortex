@@ -31,45 +31,50 @@ const (
 // through a function pointer. That is so in C, which has no methods, and lets
 // the passes work with a struct whose body is in a header: the slot follows
 // from the receiver's type and the member name alone. In C++ the same call may
-// be an ordinary method call, so a slot needs the struct's body in this file.
+// be an ordinary method call, so a slot needs the struct's body in this file
+// and a receiver spelled `struct X`.
 func captureCFnPointerDispatch(result *parser.ExtractionResult, root *sitter.Node, filePath string, src []byte, memberCallsAreIndirect bool) {
 	if root == nil || result == nil {
 		return
 	}
-	// Pass 1: fn-pointer typedefs.
-	var typedefs map[string]bool
-	root.WithScratch(func() { typedefs = cFnPtrTypedefs(root, src) })
-	// Pass 2: struct fn-pointer fields (ordered fields + fn-ptr set).
-	types := &cStructTypes{openStructs: memberCallsAreIndirect}
-	root.WithScratch(func() { types.aliases = cStructAliases(root, src) })
-	root.WithScratch(func() { types.fields = cStructFnPtrFields(root, src, typedefs) })
-	if len(types.fields) == 0 && !types.openStructs {
+	// Pass 1: struct bodies, typedefs and variable types.
+	var types *cStructTypes
+	root.WithScratch(func() { types = cCollectStructTypes(root, src, memberCallsAreIndirect) })
+	if !types.hasSites || (len(types.fields) == 0 && !types.openStructs) {
 		return
 	}
 	if types.openStructs {
 		types.functions = cFunctionNames(result)
 	}
-	// Variable → struct type, for dispatch receiver inference.
-	root.WithScratch(func() { types.vars = cVarStructTypes(root, src, types.aliases) })
-
-	// Pass 3: registrations (initializers + assignments).
-	root.WithScratch(func() {
-		cEmitRegistrations(result, root, filePath, src, types)
-	})
-	// Pass 4: dispatch sites.
-	root.WithScratch(func() {
-		cEmitDispatch(result, root, filePath, src, types)
-	})
+	// Pass 2: registrations (initializers + assignments) and dispatch sites.
+	root.WithScratch(func() { cEmitFnPointerSites(result, root, filePath, src, types) })
 }
 
 // cStructTypes is what the passes know about the struct types of one file.
 type cStructTypes struct {
 	fields  map[string]*structFields // struct type → fields, for bodies in this file
 	aliases map[string]string        // typedef name → tag of the struct it names
-	vars    *cVarTypes
-	// openStructs allows slots on a struct whose body is not in this file.
+	vars    cVarTypes
+	// openStructs allows slots on a struct whose body is not in this file, or
+	// whose field has a type this file doesn't declare.
 	openStructs bool
 	functions   map[string]bool // functions this file defines or declares
+	// hasSites reports a member call, a field assignment or a braced
+	// initializer: without one of them there is nothing to emit.
+	hasSites bool
+}
+
+// structFields holds a struct's ordered field names and its fn-pointer set.
+type structFields struct {
+	order []string
+	fnptr map[string]bool
+}
+
+// isFnPtr reports whether field of struct type st is declared as a function
+// pointer in this file.
+func (t *cStructTypes) isFnPtr(st, field string) bool {
+	sf := t.fields[st]
+	return sf != nil && sf.fnptr[field]
 }
 
 // cFunctionNames collects the functions a file defines or declares.
@@ -83,26 +88,105 @@ func cFunctionNames(result *parser.ExtractionResult) map[string]bool {
 	return out
 }
 
-// cStructAliases maps the name of `typedef struct TAG {...} NAME` or
-// `typedef struct TAG NAME` to TAG, so both spellings share one slot. An
-// untagged struct has only the typedef name, which is then its type name.
-func cStructAliases(root *sitter.Node, src []byte) map[string]string {
-	out := map[string]string{}
-	cFnPtrWalk(root, func(n *sitter.Node) {
-		if n.Type() != "type_definition" {
-			return
-		}
-		t := n.ChildByFieldName("type")
-		if t == nil || (t.Type() != "struct_specifier" && t.Type() != "union_specifier") {
-			return
-		}
-		if tag := t.ChildByFieldName("name"); tag != nil {
-			if name := cTypedefName(n, src); name != "" {
-				out[name] = tag.Content(src)
+// cStructBody is a struct body whose fields wait for the file's typedefs.
+type cStructBody struct {
+	name   string
+	fields []cStructField
+}
+
+type cStructField struct {
+	name     string
+	typeName string // type_identifier of the field, or ""
+	fnptr    bool   // declared inline as a function pointer
+}
+
+// cCollectStructTypes gathers, in one walk, the function-pointer typedefs, the
+// struct bodies, the typedef names of structs and the type of each variable.
+func cCollectStructTypes(root *sitter.Node, src []byte, openStructs bool) *cStructTypes {
+	types := &cStructTypes{
+		fields:      map[string]*structFields{},
+		aliases:     map[string]string{},
+		vars:        cVarTypes{file: map[string]string{}, funcs: map[uint32]map[string]string{}},
+		openStructs: openStructs,
+	}
+	fnTypedefs := map[string]bool{}
+	var bodies []cStructBody
+
+	cWalkFunctions(root, nil, func(n, fn *sitter.Node) {
+		switch n.Type() {
+		case "type_definition":
+			if name := cFnPtrTypedefName(n, src); name != "" {
+				fnTypedefs[name] = true
+			}
+			if openStructs {
+				if name, tag := cStructAlias(n, src); name != "" {
+					types.aliases[name] = tag
+				}
+			}
+		case "struct_specifier", "union_specifier":
+			if body, ok := cStructBodyOf(n, src, openStructs); ok {
+				bodies = append(bodies, body)
+			}
+		case "declaration", "parameter_declaration", "field_declaration":
+			types.vars.record(n, fn, src, openStructs)
+		case "initializer_list":
+			types.hasSites = true
+		case "assignment_expression":
+			if left := n.ChildByFieldName("left"); left != nil && left.Type() == "field_expression" {
+				types.hasSites = true
+			}
+		case "call_expression":
+			if callee := n.ChildByFieldName("function"); callee != nil && callee.Type() == "field_expression" {
+				types.hasSites = true
 			}
 		}
 	})
-	return out
+
+	for _, body := range bodies {
+		sf := &structFields{fnptr: map[string]bool{}}
+		for _, f := range body.fields {
+			sf.order = append(sf.order, f.name)
+			if f.fnptr || fnTypedefs[f.typeName] {
+				sf.fnptr[f.name] = true
+			}
+		}
+		if len(sf.fnptr) > 0 || openStructs {
+			types.fields[types.tagOf(body.name)] = sf
+		}
+	}
+	return types
+}
+
+// tagOf returns the struct tag a typedef name stands for, or name itself.
+func (t *cStructTypes) tagOf(name string) string {
+	if tag := t.aliases[name]; tag != "" {
+		return tag
+	}
+	return name
+}
+
+// cFnPtrTypedefName returns NAME of `typedef RET (*NAME)(...)`, or "".
+func cFnPtrTypedefName(def *sitter.Node, src []byte) string {
+	decl := def.ChildByFieldName("declarator")
+	if !cIsFnPtrDeclarator(decl) {
+		return ""
+	}
+	return cTypeIdentifierIn(decl.ChildByFieldName("declarator"), src)
+}
+
+// cStructAlias returns NAME and TAG of `typedef struct TAG {...} NAME` or
+// `typedef struct TAG NAME`, so both spellings can share one slot. An untagged
+// struct has only the typedef name, which is then its type name.
+func cStructAlias(def *sitter.Node, src []byte) (name, tag string) {
+	t := def.ChildByFieldName("type")
+	if t == nil || (t.Type() != "struct_specifier" && t.Type() != "union_specifier") {
+		return "", ""
+	}
+	tagNode := t.ChildByFieldName("name")
+	if tagNode == nil {
+		return "", ""
+	}
+	return cTypedefName(def, src), tagNode.Content(src)
 }
 
 // cTypedefName returns NAME of `typedef TYPE NAME`, or "" when the first
@@ -114,80 +198,54 @@ func cTypedefName(def *sitter.Node, src []byte) string {
 	return ""
 }
 
-// structFields holds a struct's ordered field names and its fn-pointer set.
-type structFields struct {
-	order []string
-	fnptr map[string]bool
+// cStructBodyOf reads the fields of a struct or union with a body. An untagged
+// one is named by its typedef when typedefNames is set.
+func cStructBodyOf(n *sitter.Node, src []byte, typedefNames bool) (cStructBody, bool) {
+	body := n.ChildByFieldName("body")
+	if body == nil {
+		return cStructBody{}, false
+	}
+	out := cStructBody{}
+	if nameNode := n.ChildByFieldName("name"); nameNode != nil {
+		out.name = nameNode.Content(src)
+	} else if def := n.Parent(); typedefNames && def != nil && def.Type() == "type_definition" {
+		out.name = cTypedefName(def, src)
+	}
+	if out.name == "" {
+		return cStructBody{}, false
+	}
+	for i, _nc := 0, int(body.NamedChildCount()); i < _nc; i++ {
+		fd := body.NamedChild(i)
+		if fd == nil || fd.Type() != "field_declaration" {
+			continue
+		}
+		name := cFieldName(fd, src)
+		if name == "" {
+			continue
+		}
+		f := cStructField{name: name}
+		if cIsFnPtrDeclarator(fd.ChildByFieldName("declarator")) {
+			f.fnptr = true
+		} else if t := fd.ChildByFieldName("type"); t != nil && t.Type() == "type_identifier" {
+			f.typeName = t.Content(src)
+		}
+		out.fields = append(out.fields, f)
+	}
+	return out, true
 }
 
-// cFnPtrTypedefs collects the names of `typedef RET (*NAME)(...)` fn-pointer
-// typedefs.
-func cFnPtrTypedefs(root *sitter.Node, src []byte) map[string]bool {
-	out := map[string]bool{}
-	cFnPtrWalk(root, func(n *sitter.Node) {
-		if n.Type() != "type_definition" {
-			return
-		}
-		decl := n.ChildByFieldName("declarator")
-		if decl == nil || decl.Type() != "function_declarator" {
-			return
-		}
-		inner := decl.ChildByFieldName("declarator")
-		if inner == nil || inner.Type() != "parenthesized_declarator" {
-			return
-		}
-		if name := cTypeIdentifierIn(inner, src); name != "" {
-			out[name] = true
-		}
-	})
-	return out
+// cIsFnPtrDeclarator reports whether decl is `(*f)(...)`. Without the
+// parentheses it is `f(...)`, the declaration of a C++ method.
+func cIsFnPtrDeclarator(decl *sitter.Node) bool {
+	if decl == nil || decl.Type() != "function_declarator" {
+		return false
+	}
+	inner := decl.ChildByFieldName("declarator")
+	return inner != nil && inner.Type() == "parenthesized_declarator"
 }
 
-// cStructFnPtrFields maps a struct type name to its ordered fields and the
-// subset that are function pointers.
-func cStructFnPtrFields(root *sitter.Node, src []byte, typedefs map[string]bool) map[string]*structFields {
-	out := map[string]*structFields{}
-	cFnPtrWalk(root, func(n *sitter.Node) {
-		if n.Type() != "struct_specifier" && n.Type() != "union_specifier" {
-			return
-		}
-		nameNode := n.ChildByFieldName("name")
-		body := n.ChildByFieldName("body")
-		if body == nil {
-			return
-		}
-		structName := ""
-		if nameNode != nil {
-			structName = nameNode.Content(src)
-		} else if def := n.Parent(); def != nil && def.Type() == "type_definition" {
-			structName = cTypedefName(def, src)
-		}
-		if structName == "" {
-			return
-		}
-		sf := &structFields{fnptr: map[string]bool{}}
-		for i, _nc := 0, int(body.NamedChildCount()); i < _nc; i++ {
-			fd := body.NamedChild(i)
-			if fd == nil || fd.Type() != "field_declaration" {
-				continue
-			}
-			name := cFieldName(fd, src)
-			if name == "" {
-				continue
-			}
-			sf.order = append(sf.order, name)
-			if cFieldIsFnPtr(fd, src, typedefs) {
-				sf.fnptr[name] = true
-			}
-		}
-		if len(sf.fnptr) > 0 {
-			out[structName] = sf
-		}
-	})
-	return out
-}
-
-// cVarTypes holds the struct type of the variables a file declares. A name
+// cVarTypes holds the struct type of the variables a file declares
+// (`struct cmd cmds[]`, `struct cmd *c`, and in C also `cmd_t *c`). A name
 // declared in a function hides the file-scope one there, also when it has no
 // struct type or two different ones, which is recorded as "".
 type cVarTypes struct {
@@ -195,9 +253,48 @@ type cVarTypes struct {
 	funcs map[uint32]map[string]string // by start byte of the function
 }
 
-// typeOf returns the struct type of the variable name at node, or "".
-func (v *cVarTypes) typeOf(name string, at *sitter.Node) string {
-	if fn := cEnclosingFunction(at); fn != nil {
+// record stores the variables of a declaration, parameter or field node that
+// is inside the function fn, or at file scope when fn is nil.
+func (v *cVarTypes) record(n, fn *sitter.Node, src []byte, typedefNames bool) {
+	st := cStructTypeOf(n, src, typedefNames)
+	if fn == nil && st == "" {
+		return
+	}
+	for i, _nc := 0, int(n.NamedChildCount()); i < _nc; i++ {
+		c := n.NamedChild(i)
+		if c == nil {
+			continue
+		}
+		switch c.Type() {
+		case "init_declarator", "array_declarator", "pointer_declarator", "identifier":
+		default:
+			continue
+		}
+		name := cDeclName(c, src)
+		if name == "" {
+			continue
+		}
+		if fn == nil {
+			v.file[name] = st
+			continue
+		}
+		vars := v.funcs[fn.StartByte()]
+		if vars == nil {
+			vars = map[string]string{}
+			v.funcs[fn.StartByte()] = vars
+		}
+		if prev, ok := vars[name]; ok && prev != st {
+			vars[name] = ""
+		} else {
+			vars[name] = st
+		}
+	}
+}
+
+// typeOf returns the struct type of the variable name inside the function fn,
+// or "".
+func (v *cVarTypes) typeOf(name string, fn *sitter.Node) string {
+	if fn != nil {
 		if st, ok := v.funcs[fn.StartByte()][name]; ok {
 			return st
 		}
@@ -205,97 +302,76 @@ func (v *cVarTypes) typeOf(name string, at *sitter.Node) string {
 	return v.file[name]
 }
 
-func cEnclosingFunction(n *sitter.Node) *sitter.Node {
-	for ; n != nil; n = n.Parent() {
-		if n.Type() == "function_definition" {
-			return n
-		}
-	}
-	return nil
-}
-
-// cVarStructTypes records the struct type of each variable from declarations
-// and parameters (`struct cmd cmds[]`, `struct cmd *c`, `cmd_t *c`).
-func cVarStructTypes(root *sitter.Node, src []byte, aliases map[string]string) *cVarTypes {
-	out := &cVarTypes{file: map[string]string{}, funcs: map[uint32]map[string]string{}}
-	cFnPtrWalk(root, func(n *sitter.Node) {
-		switch n.Type() {
-		case "declaration", "parameter_declaration", "field_declaration":
-		default:
-			return
-		}
-		st := cStructTypeOf(n, src, aliases)
-		fn := cEnclosingFunction(n)
-		if fn == nil && st == "" {
-			return
-		}
-		for i, _nc := 0, int(n.NamedChildCount()); i < _nc; i++ {
-			c := n.NamedChild(i)
-			if c == nil {
-				continue
-			}
-			switch c.Type() {
-			case "init_declarator", "array_declarator", "pointer_declarator", "identifier":
-				name := cDeclName(c, src)
-				if name == "" {
-					continue
-				}
-				if fn == nil {
-					out.file[name] = st
-					continue
-				}
-				vars := out.funcs[fn.StartByte()]
-				if vars == nil {
-					vars = map[string]string{}
-					out.funcs[fn.StartByte()] = vars
-				}
-				if prev, ok := vars[name]; ok && prev != st {
-					vars[name] = ""
-				} else {
-					vars[name] = st
-				}
-			}
-		}
-	})
-	return out
-}
-
-// cEmitRegistrations records concrete functions bound to (struct, field)
-// slots, from struct initializers and `x.field = fn` assignments.
-func cEmitRegistrations(result *parser.ExtractionResult, root *sitter.Node, filePath string, src []byte, types *cStructTypes) {
-	cFnPtrWalk(root, func(n *sitter.Node) {
+// cEmitFnPointerSites records the concrete functions bound to (struct, field)
+// slots, from struct initializers and `x.field = fn` assignments, and stamps a
+// placeholder per indirect dispatch through a slot.
+func cEmitFnPointerSites(result *parser.ExtractionResult, root *sitter.Node, filePath string, src []byte, types *cStructTypes) {
+	funcRanges := buildFuncRanges(result)
+	seen := map[string]bool{}
+	var dispatches []*graph.Edge
+	cWalkFunctions(root, nil, func(n, fn *sitter.Node) {
 		switch n.Type() {
 		case "declaration":
-			st := cStructTypeOf(n, src, types.aliases)
-			sf := types.fields[st]
-			if st == "" || (sf == nil && !types.openStructs) {
+			cEmitDeclInits(result, filePath, src, types, n)
+		case "assignment_expression":
+			cEmitFieldAssignment(result, filePath, src, types, n, fn)
+		case "call_expression":
+			callee := n.ChildByFieldName("function")
+			if callee == nil || callee.Type() != "field_expression" {
 				return
 			}
-			for i, _nc := 0, int(n.NamedChildCount()); i < _nc; i++ {
-				id := n.NamedChild(i)
-				if id == nil || id.Type() != "init_declarator" {
-					continue
-				}
-				val := id.ChildByFieldName("value")
-				if val == nil || val.Type() != "initializer_list" {
-					continue
-				}
-				declTy := id.ChildByFieldName("declarator")
-				if declTy != nil && declTy.Type() == "array_declarator" {
-					// Array of structs: each element is a struct initializer.
-					for j, _nc := 0, int(val.NamedChildCount()); j < _nc; j++ {
-						if el := val.NamedChild(j); el != nil && el.Type() == "initializer_list" {
-							cEmitStructInit(result, filePath, src, st, types, el)
-						}
-					}
-				} else {
-					cEmitStructInit(result, filePath, src, st, types, val)
-				}
+			st, field := cFieldExprSlot(callee, src, types, fn)
+			if st == "" || field == "" {
+				return
 			}
-		case "assignment_expression":
-			cEmitFieldAssignment(result, filePath, src, types, n)
+			line := int(n.StartPoint().Row) + 1
+			from := findEnclosingFunc(funcRanges, line)
+			if from == "" {
+				return
+			}
+			k := from + "\x00" + st + "\x00" + field + "\x00" + strconv.Itoa(line)
+			if seen[k] {
+				return
+			}
+			seen[k] = true
+			dispatches = append(dispatches, &graph.Edge{
+				From: from, To: "unresolved::*." + field, Kind: graph.EdgeCalls,
+				FilePath: filePath, Line: line,
+				Meta: map[string]any{"via": fnPtrDispatchViaTag, "fnptr_struct": st, "fnptr_field": field},
+			})
 		}
 	})
+	result.Edges = append(result.Edges, dispatches...)
+}
+
+// cEmitDeclInits emits the registrations of a declaration's braced
+// initializers.
+func cEmitDeclInits(result *parser.ExtractionResult, filePath string, src []byte, types *cStructTypes, decl *sitter.Node) {
+	st := types.tagOf(cStructTypeOf(decl, src, types.openStructs))
+	if st == "" || (types.fields[st] == nil && !types.openStructs) {
+		return
+	}
+	for i, _nc := 0, int(decl.NamedChildCount()); i < _nc; i++ {
+		id := decl.NamedChild(i)
+		if id == nil || id.Type() != "init_declarator" {
+			continue
+		}
+		val := id.ChildByFieldName("value")
+		if val == nil || val.Type() != "initializer_list" {
+			continue
+		}
+		declTy := id.ChildByFieldName("declarator")
+		if declTy == nil || declTy.Type() != "array_declarator" {
+			cEmitStructInit(result, filePath, src, st, types, val)
+			continue
+		}
+		// Array of structs: each element is a struct initializer.
+		for j, _nc := 0, int(val.NamedChildCount()); j < _nc; j++ {
+			if el := val.NamedChild(j); el != nil && el.Type() == "initializer_list" {
+				cEmitStructInit(result, filePath, src, st, types, el)
+			}
+		}
+	}
 }
 
 // cEmitStructInit emits registrations for one struct initializer, mapping
@@ -320,7 +396,7 @@ func cEmitStructInit(result *parser.ExtractionResult, filePath string, src []byt
 		// Positional element → the field at this position.
 		if sf != nil && pos < len(sf.order) {
 			field := sf.order[pos]
-			if sf.fnptr[field] {
+			if types.registers(st, field, el, src) {
 				cEmitReg(result, filePath, src, st, field, el, init)
 			}
 		}
@@ -329,35 +405,32 @@ func cEmitStructInit(result *parser.ExtractionResult, filePath string, src []byt
 }
 
 // registers reports whether giving field of struct type st the value val binds
-// a function. Without the struct's body the field's type is unknown, so val has
-// to name a function of this file.
+// a function. When this file doesn't show that field is a function pointer,
+// val has to name a function of this file.
 func (t *cStructTypes) registers(st, field string, val *sitter.Node, src []byte) bool {
 	if field == "" {
 		return false
 	}
-	if sf := t.fields[st]; sf != nil {
-		return sf.fnptr[field]
-	}
-	return t.openStructs && t.functions[cFnValueName(val, src)]
+	return t.isFnPtr(st, field) || (t.openStructs && t.functions[cFnValueName(val, src)])
 }
 
 // cEmitFieldAssignment handles `recv.field = fn` / `recv->field = fn` and
 // the field-copy `a.field = b.field`.
-func cEmitFieldAssignment(result *parser.ExtractionResult, filePath string, src []byte, types *cStructTypes, assign *sitter.Node) {
+func cEmitFieldAssignment(result *parser.ExtractionResult, filePath string, src []byte, types *cStructTypes, assign, fn *sitter.Node) {
 	left := assign.ChildByFieldName("left")
 	right := assign.ChildByFieldName("right")
 	if left == nil || right == nil || left.Type() != "field_expression" {
 		return
 	}
-	st, field := cFieldExprSlot(left, src, types)
+	st, field := cFieldExprSlot(left, src, types, fn)
 	if st == "" || field == "" {
 		return
 	}
 	if right.Type() == "field_expression" {
 		// Field copy: a.field ← b.field.
 		// The copied field must be a known function pointer on one side.
-		fromSt, fromField := cFieldExprSlot(right, src, types)
-		if fromSt == "" || fromField == "" || (types.fields[st] == nil && types.fields[fromSt] == nil) {
+		fromSt, fromField := cFieldExprSlot(right, src, types, fn)
+		if fromSt == "" || fromField == "" || (!types.isFnPtr(st, field) && !types.isFnPtr(fromSt, fromField)) {
 			return
 		}
 		result.Edges = append(result.Edges, &graph.Edge{
@@ -389,47 +462,12 @@ func cEmitReg(result *parser.ExtractionResult, filePath string, src []byte, st, 
 	})
 }
 
-// cEmitDispatch stamps a placeholder per indirect dispatch through a known
-// fn-pointer field.
-func cEmitDispatch(result *parser.ExtractionResult, root *sitter.Node, filePath string, src []byte, types *cStructTypes) {
-	funcRanges := buildFuncRanges(result)
-	seen := map[string]bool{}
-	cFnPtrWalk(root, func(call *sitter.Node) {
-		if call.Type() != "call_expression" {
-			return
-		}
-		fn := call.ChildByFieldName("function")
-		if fn == nil || fn.Type() != "field_expression" {
-			return
-		}
-		st, field := cFieldExprSlot(fn, src, types)
-		if st == "" || field == "" {
-			return
-		}
-		line := int(call.StartPoint().Row) + 1
-		from := findEnclosingFunc(funcRanges, line)
-		if from == "" {
-			return
-		}
-		k := from + "\x00" + st + "\x00" + field + "\x00" + strconv.Itoa(line)
-		if seen[k] {
-			return
-		}
-		seen[k] = true
-		result.Edges = append(result.Edges, &graph.Edge{
-			From: from, To: "unresolved::*." + field, Kind: graph.EdgeCalls,
-			FilePath: filePath, Line: line,
-			Meta: map[string]any{"via": fnPtrDispatchViaTag, "fnptr_struct": st, "fnptr_field": field},
-		})
-	})
-}
-
 // cFieldExprSlot resolves a field_expression (`recv.field` / `recv->field` /
 // `table[i].field`) to a (struct type, field) slot when field is a known
-// fn-pointer field of recv's struct type. With openStructs a struct whose body
-// is not in this file has every field as a slot, but only for a receiver that
-// is itself a variable: the type of `a->b` in `a->b->field` is not known.
-func cFieldExprSlot(fe *sitter.Node, src []byte, types *cStructTypes) (string, string) {
+// fn-pointer field of recv's struct type. fn is the enclosing function. With
+// openStructs any other field is a slot too, but only for a receiver that is
+// itself a variable: the type of `a->b` in `a->b->field` is not known.
+func cFieldExprSlot(fe *sitter.Node, src []byte, types *cStructTypes, fn *sitter.Node) (string, string) {
 	fieldNode := fe.ChildByFieldName("field")
 	if fieldNode == nil {
 		return "", ""
@@ -440,20 +478,14 @@ func cFieldExprSlot(fe *sitter.Node, src []byte, types *cStructTypes) (string, s
 	if base == "" {
 		return "", ""
 	}
-	st := types.vars.typeOf(base, fe)
+	st := types.tagOf(types.vars.typeOf(base, fn))
 	if st == "" {
 		return "", ""
 	}
-	if sf := types.fields[st]; sf != nil {
-		if !sf.fnptr[field] {
-			return "", ""
-		}
+	if types.isFnPtr(st, field) || (types.openStructs && !cHasFieldAccess(recv)) {
 		return st, field
 	}
-	if !types.openStructs || cHasFieldAccess(recv) {
-		return "", ""
-	}
-	return st, field
+	return "", ""
 }
 
 // cHasFieldAccess reports whether a receiver that cBaseVar unwraps reads a
@@ -529,9 +561,9 @@ func cDesignatorField(pair *sitter.Node, src []byte) string {
 }
 
 // cStructTypeOf returns the type name declared by a declaration / parameter /
-// field node: X for `struct X`, and for a typedef name the tag it stands for
-// or, when this file doesn't show one, the name itself. Otherwise "".
-func cStructTypeOf(n *sitter.Node, src []byte, aliases map[string]string) string {
+// field node: X for `struct X`, and with typedefNames also T for `T x`.
+// Otherwise "".
+func cStructTypeOf(n *sitter.Node, src []byte, typedefNames bool) string {
 	t := n.ChildByFieldName("type")
 	if t == nil {
 		for i, _nc := 0, int(n.NamedChildCount()); i < _nc; i++ {
@@ -549,12 +581,8 @@ func cStructTypeOf(n *sitter.Node, src []byte, aliases map[string]string) string
 			return nm.Content(src)
 		}
 	}
-	if t.Type() == "type_identifier" {
-		name := t.Content(src)
-		if tag := aliases[name]; tag != "" {
-			return tag
-		}
-		return name
+	if typedefNames && t.Type() == "type_identifier" {
+		return t.Content(src)
 	}
 	return ""
 }
@@ -566,18 +594,6 @@ func cFieldName(fd *sitter.Node, src []byte) string {
 		return ""
 	}
 	return cDeclName(d, src)
-}
-
-// cFieldIsFnPtr reports whether a field_declaration declares a function
-// pointer — inline `RET (*f)(...)` or a fn-pointer typedef'd type.
-func cFieldIsFnPtr(fd *sitter.Node, src []byte, typedefs map[string]bool) bool {
-	if d := fd.ChildByFieldName("declarator"); d != nil && d.Type() == "function_declarator" {
-		return true
-	}
-	if t := fd.ChildByFieldName("type"); t != nil && t.Type() == "type_identifier" && typedefs[t.Content(src)] {
-		return true
-	}
-	return false
 }
 
 // cDeclName walks a declarator chain to its innermost identifier name.
@@ -616,13 +632,17 @@ func cTypeIdentifierIn(n *sitter.Node, src []byte) string {
 	return ""
 }
 
-// cFnPtrWalk visits n and all its named descendants.
-func cFnPtrWalk(n *sitter.Node, fn func(*sitter.Node)) {
+// cWalkFunctions visits n and all its named descendants, passing along the
+// function_definition each one is in, or nil at file scope.
+func cWalkFunctions(n, fn *sitter.Node, visit func(n, fn *sitter.Node)) {
 	if n == nil {
 		return
 	}
-	fn(n)
+	if n.Type() == "function_definition" {
+		fn = n
+	}
+	visit(n, fn)
 	for i, _nc := 0, int(n.NamedChildCount()); i < _nc; i++ {
-		cFnPtrWalk(n.NamedChild(i), fn)
+		cWalkFunctions(n.NamedChild(i), fn, visit)
 	}
 }

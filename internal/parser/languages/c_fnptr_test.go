@@ -256,3 +256,62 @@ int use(struct Ops *o) { return o->run(1); }
 		t.Error("o->run() stamped as a function-pointer dispatch")
 	}
 }
+
+// A field typed by a function-pointer typedef from a header can't be told from
+// data by its declaration, but calling it shows what it is.
+func TestCFnPtr_FieldTypedefInHeader(t *testing.T) {
+	src := `#include "cb.h"
+struct job { int id; cb_t done; cb_t fail; };
+int on_done(int x) { return x; }
+int on_fail(int x) { return x; }
+static struct job job = { 1, on_done };
+void set(struct job *j, int id) { j->fail = on_fail; j->id = id; }
+int finish(struct job *j) { return j->done(1); }
+`
+	res, err := NewCExtractor().Extract("job.c", []byte(src))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fnPtrReg(res.Edges, "job", "done") == nil {
+		t.Error("positional initializer of job.done not registered")
+	}
+	if fnPtrReg(res.Edges, "job", "fail") == nil {
+		t.Error("j->fail = on_fail not registered")
+	}
+	if fnPtrReg(res.Edges, "job", "id") != nil {
+		t.Error("job.id registered as a function")
+	}
+	if fnPtrDisp(res.Edges, "job", "done") == nil {
+		t.Error("j->done() not captured")
+	}
+}
+
+// A method declaration looks like a function-pointer field to the parser, so
+// a C++ method call must stay an ordinary member call however its receiver is
+// spelled.
+func TestCppFnPtr_MethodCallIsNotADispatch(t *testing.T) {
+	src := `struct Widget { void draw(); };
+typedef struct Panel { void paint(); } PanelT;
+typedef struct { void show(); } Sheet;
+void use(Widget *w, PanelT *p, Sheet *s) { w->draw(); p->paint(); s->show(); }
+void tagged(struct Widget *w) { w->draw(); }
+`
+	res, err := NewCppExtractor().Extract("w.cpp", []byte(src))
+	if err != nil {
+		t.Fatal(err)
+	}
+	member := 0
+	for _, e := range res.Edges {
+		if e.Kind != graph.EdgeCalls {
+			continue
+		}
+		if v, _ := e.Meta["via"].(string); v == "fn-pointer-dispatch" {
+			t.Errorf("method call to %s stamped as a function-pointer dispatch", e.To)
+			continue
+		}
+		member++
+	}
+	if member != 4 {
+		t.Errorf("got %d member calls, want 4", member)
+	}
+}
