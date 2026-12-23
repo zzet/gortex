@@ -304,13 +304,18 @@ func TestFindDeclaration_ChoiceIgnoresStoredOrder(t *testing.T) {
 	lines := []struct {
 		name string
 		line int
+		text string
 		want string
 	}{
-		{"equal calls", 3, "b.go::Second"},
-		{"stronger call", 4, "c.go::Third"},
-		{"equal references", 5, "b.go::Second"},
-		{"call before reference", 6, "c.go::Third"},
-		{"single call", 7, "c.go::Third"},
+		{"equal calls", 3, "", "b.go::Second"},
+		{"stronger call", 4, "", "c.go::Third"},
+		{"equal references", 5, "", "b.go::Second"},
+		{"call before reference", 6, "", "c.go::Third"},
+		{"single call", 7, "", "c.go::Third"},
+		{"named call before smaller ID", 3, "return Third(Second())", "c.go::Third"},
+		{"named call before stronger call", 4, "return First(Third())", "a.go::First"},
+		{"other name keeps the ranking", 4, "return other(First(Third()))", "c.go::Third"},
+		{"call before named reference", 6, "return First(Third())", "c.go::Third"},
 	}
 	stores := map[string]func(t *testing.T) graph.Store{
 		"memory": func(*testing.T) graph.Store { return graph.New() },
@@ -347,7 +352,7 @@ func TestFindDeclaration_ChoiceIgnoresStoredOrder(t *testing.T) {
 
 				eng := query.NewEngine(store)
 				for _, l := range lines {
-					match := trigram.Match{Path: file, Line: l.line}
+					match := trigram.Match{Path: file, Line: l.line, Text: l.text}
 					idx := buildDeclFileIndex(eng, nil, []trigram.Match{match})
 					assert.Equal(t, l.want, resolveUseSiteDecl(eng, idx, match), l.name)
 				}

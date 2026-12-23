@@ -30,16 +30,17 @@ func RemoveEdgesExact(store Store, edges []*Edge) int {
 // ReceiptFilesForRemovedEdges returns the files a mutation receipt names for
 // removed edges, and whether naming them describes the removal exactly.
 //
-// It does for module links. The resolver binds no reference through a
-// depends_on_module edge, so a file that loses one has nothing to bind again.
-// A removal of any other kind can leave work these files do not lead to, and
-// both backends fail the receipt closed for it.
+// It does for the edges resolution binds no reference to or through: module
+// links, and rows whose source is no node (DetachedEdgeSource). A file that
+// loses one has nothing to bind again. A removal of any other edge can leave
+// work these files do not lead to, and both backends fail the receipt closed
+// for it.
 func ReceiptFilesForRemovedEdges(edges []*Edge) (files []string, exact bool) {
 	for _, edge := range edges {
 		if edge == nil {
 			continue
 		}
-		if edge.Kind != EdgeDependsOnModule || edge.FilePath == "" {
+		if edge.FilePath == "" || (edge.Kind != EdgeDependsOnModule && !DetachedEdgeSource(edge.From)) {
 			return nil, false
 		}
 		files = append(files, edge.FilePath)

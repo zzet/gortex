@@ -72,6 +72,12 @@ type IndexResult struct {
 	// before evicting its files; only this pass's own derived catch-up uses it.
 	capabilityPrior *capabilityPrior
 	derivedWAL      *derivedPatchWAL
+	// A point attempt's catch-up state (catchup_carry.go): parked for a later
+	// hold, body overtaken by a queued newer edit before its version check,
+	// and the bounded-pass verdict including the earlier holds'.
+	catchupParked bool
+	bodyOvertaken bool
+	catchupFanout DerivedFanoutCompleteness
 	// StaleFileCount is the number of files that were actually
 	// re-indexed in this pass (only populated by IncrementalReindexPaths
 	// — full-index passes treat every file as stale and would
@@ -758,7 +764,9 @@ type Indexer struct {
 	lastRepoCounts atomic.Pointer[repoCountSnapshot]
 	// capabilityPriorPending collects, during one incremental mutation, the
 	// capability state of the files it evicts (see capabilityPrior).
-	capabilityPriorMu      sync.Mutex
+	capabilityPriorMu sync.Mutex
+	// catchup is the resolver and derived tail a watcher hold left behind.
+	catchup                catchupCarry
 	capabilityPriorPending *capabilityPrior
 
 	// skipResolveInDeferred, when set, makes RunDeferredPasses skip the
@@ -3070,6 +3078,7 @@ func (idx *Indexer) IndexCtx(ctx context.Context, root string) (*IndexResult, er
 
 		finishTopologyMutation := reach.BeginTopologyMutation(current.graph)
 		defer finishTopologyMutation(true)
+		current.finishParkedCatchup() // the rebuild replaces the rows it was planned for
 
 		var rawErr error
 		result, rawErr = current.indexCtxRaw(ctx, root)
@@ -3914,9 +3923,11 @@ func (idx *Indexer) indexCtxRaw(ctx context.Context, root string) (result *Index
 			endReplace := idx.repositoryReindex.begin(idx.RepoPrefix())
 			defer endReplace()
 			shadowEvictionBegun = true
-			if idx.repositoryMutationOwner != nil {
-				restubGoModuleRepoIncoming(diskTarget, idx.RepoPrefix())
-			}
+			defer func() {
+				if retErr != nil && !derivedGenerationTarget(diskTarget) {
+					retErr = idx.rebindAfterFailedReplacement(retErr)
+				}
+			}()
 			var evictedNodes, evictedEdges int
 			sqliteTarget, isSQLite := diskTarget.(*store_sqlite.Store)
 			retirement := isSQLite && sqliteTarget.SupportsShadowReplacementRetirement()
@@ -3927,6 +3938,10 @@ func (idx *Indexer) indexCtxRaw(ctx context.Context, root string) (result *Index
 				var err error
 				if err := restubTrackedNpmRepoIncoming(diskTarget, idx.RepoPrefix()); err != nil {
 					retErr = err
+					return
+				}
+				if _, err := parkRepoIncoming(diskTarget, idx.RepoPrefix()); err != nil {
+					retErr = fmt.Errorf("indexer: park references from other repositories: %w", err)
 					return
 				}
 				shadowReplacementStarted = true
@@ -5095,6 +5110,12 @@ func (idx *Indexer) indexCtxRaw(ctx context.Context, root string) (result *Index
 	// generations. Incremental/partial mutation APIs never cross this boundary.
 	contentWalkComplete = true
 
+	if !shadowTaken && !idx.deferResolve.Load() {
+		if err := idx.beginRepoReplacement(withReplacementIndex(ctx), markerTarget); err != nil {
+			return nil, err
+		}
+	}
+
 	// A pressure-sized shadow reserves its drain turn as soon as parsing has
 	// produced the graph. The later deferred drain marks this reservation ready
 	// only after the remaining in-memory work has completed; separating intent
@@ -5239,11 +5260,6 @@ func (idx *Indexer) indexCtxRaw(ctx context.Context, root string) (result *Index
 			}
 			graph.MaybeEnsurePlannerStatsFresh(statsCtx, idx.indexStateTarget(nil))
 		}
-		if !shadowTaken {
-			if err := idx.beginRepoReplacement(withReplacementIndex(ctx), markerTarget); err != nil {
-				return nil, err
-			}
-		}
 		resolveStarted := time.Now()
 		resolveStats, resolveErr := idx.resolver.ResolveAllContext(ctx)
 		switch {
@@ -5270,7 +5286,9 @@ func (idx *Indexer) indexCtxRaw(ctx context.Context, root string) (result *Index
 		// does (right after resolution, before the derived passes), so a
 		// whole index and an incremental edit write the same arg_of /
 		// returns_to rows.
-		idx.materializeDataflowParams()
+		if err := idx.materializeDataflowParamsContext(ctx); err != nil {
+			return nil, err
+		}
 
 		// Infer structural interface satisfaction + method-level
 		// overrides. Skipped under deferGlobalPasses so a batch caller
@@ -5392,7 +5410,11 @@ func (idx *Indexer) indexCtxRaw(ctx context.Context, root string) (result *Index
 			if err := ctx.Err(); err != nil {
 				return nil, err
 			}
-			if re, ep, fa := synthesizeCapabilityEdges(idx.graph); re > 0 || ep > 0 || fa > 0 {
+			re, ep, fa, err := synthesizeCapabilityEdgesContext(ctx, idx.graph)
+			if err != nil {
+				return nil, err
+			}
+			if re > 0 || ep > 0 || fa > 0 {
 				idx.logger.Info("capability edges emitted",
 					zap.Int("reads_env", re),
 					zap.Int("executes_process", ep),
@@ -5432,9 +5454,13 @@ func (idx *Indexer) indexCtxRaw(ctx context.Context, root string) (result *Index
 			if err := ctx.Err(); err != nil {
 				return nil, err
 			}
-			if rep := resolver.RunFrameworkSynthesizersWithSelection(
-				idx.graph, idx.frameworkSynthesizerSelection(),
-			); rep.Total > 0 {
+			rep, err := resolver.RunFrameworkSynthesizersWithSelectionContext(
+				ctx, idx.graph, idx.frameworkSynthesizerSelection(),
+			)
+			if err != nil {
+				return nil, err
+			}
+			if rep.Total > 0 {
 				idx.logger.Info("framework dispatch calls synthesized",
 					zap.Int("edges", rep.Total),
 					zap.Any("per_synthesizer", rep.Per),
@@ -6242,6 +6268,11 @@ func (idx *Indexer) indexFile(
 		reuseIdx, priorUnresolved = nil, nil
 	}
 	pruneJSReuseForStage(graphPath, reuseIdx, priorNodes, result.Nodes, result.Edges, idx.nuxtBindingChecker())
+	if len(reuseIdx) > 0 {
+		addedNames := make(map[string]struct{})
+		collectAddedNames(addedNames, priorNodes, result.Nodes)
+		dropReuseOfAddedNames(reuseIdx, addedNames)
+	}
 	if reused := applyResolvedOutEdges(idx.graph, result.Edges, reuseIdx, newNodeIDs); reused > 0 {
 		idx.logger.Debug("indexer: reused prior resolutions",
 			zap.Int("edges", reused), zap.String("file", graphPath))
@@ -6463,6 +6494,9 @@ func (idx *Indexer) indexFile(
 	// the fileMtimes map and IsStale / TrackedFileState all key on the
 	// slash form.
 	fallbackObservation.next(patchMtimes)
+	if markerBatch != nil {
+		markerBatch.bodyRead = readVersion
+	}
 	if !idx.recordFileReadVersion(mtimeKey, absPath, readVersion) {
 		return idx.fileIndexFailureError(absPath)
 	}
@@ -6929,7 +6963,7 @@ func (idx *Indexer) restubIncomingRefsForReplacement(graphPath string, result *p
 				batch = append(batch, graph.EdgeReindex{Edge: e, OldTo: oldTo})
 				continue
 			}
-			edgeStub, isRenamed := restubStubForEdge(e, n.Name, defaultStub)
+			edgeStub, isRenamed := restubStubForEdge(e, n, defaultStub)
 			if isRenamed {
 				e.To = edgeStub
 				e.CrossRepo = false
@@ -7990,6 +8024,12 @@ type incrementalPathMode struct {
 	relationsRead          *relationsReadFrontier // optional point-only validated read coverage
 	onRelations            func(bool)             // file publication complete; true means the owned rebind was refused
 	onRepairedFiles        func(absPaths []string, all bool)
+	// hold lets a watcher point attempt park its catch-up (catchup_carry.go);
+	// nil runs it to the end. carried and overtaken are its per-apply halves:
+	// the parked evidence this apply joins, and whether a newer edit is queued.
+	hold      *catchupHold
+	carried   *reparsePendingEnrichmentBatch
+	overtaken func() bool
 }
 
 // indexedFilesAbsentFromDisk returns the repo-relative keys of files the graph

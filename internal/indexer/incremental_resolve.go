@@ -260,6 +260,46 @@ func reuseBindDiffers(cur *reuseVal, e *graph.Edge, semMeta map[string]any) bool
 		cur.origin != e.Origin || cur.tier != e.Tier || !maps.Equal(cur.semanticMeta, semMeta)
 }
 
+// dropReuseOfAddedNames makes the resolver decide every reference whose name
+// gained a declaration in the reparse. The captured target may have been a
+// guess: a call to a method its type did not declare yet binds to another
+// type's method of that name.
+func dropReuseOfAddedNames(reuse map[reuseKey]*reuseVal, added map[string]struct{}) {
+	if len(added) == 0 {
+		return
+	}
+	for key := range reuse {
+		if _, ok := added[key.name]; ok {
+			poisonReuse(reuse, key)
+		}
+	}
+}
+
+// collectAddedNames adds to names every name that fresh declares more often
+// than prior does for one kind and receiver. It ignores IDs, because some
+// contain a line and change when the declaration only moves.
+func collectAddedNames(names map[string]struct{}, prior, fresh []*graph.Node) {
+	type declaration struct {
+		kind           graph.NodeKind
+		receiver, name string
+	}
+	counts := make(map[declaration]int)
+	count := func(nodes []*graph.Node, step int) {
+		for _, n := range nodes {
+			if n != nil && n.Name != "" && graph.IsReferenceableSymbol(n.Kind) {
+				counts[declaration{n.Kind, stringMeta(n.Meta, "receiver"), n.Name}] += step
+			}
+		}
+	}
+	count(prior, -1)
+	count(fresh, 1)
+	for d, n := range counts {
+		if n > 0 {
+			names[d.name] = struct{}{}
+		}
+	}
+}
+
 // lookupReuseVal finds the captured resolution a freshly extracted pending
 // edge may take, or nil. A bare JS/TS call consults its scoped key first; a
 // poisoned scoped key ends the lookup rather than falling through to the

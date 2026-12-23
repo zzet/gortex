@@ -408,7 +408,9 @@ func recordSQLiteChangedNodeIdentity(
 	}
 }
 
-func recordSQLiteAddedEdge(acc *sqliteMutationReceiptAccumulator, e *graph.Edge, exactFile string) {
+// describeSQLiteEdge records what an edge names and the file it is in, without
+// calling it new work for the resolver.
+func describeSQLiteEdge(acc *sqliteMutationReceiptAccumulator, e *graph.Edge, exactFile string) {
 	if acc == nil || e == nil {
 		return
 	}
@@ -431,6 +433,13 @@ func recordSQLiteAddedEdge(acc *sqliteMutationReceiptAccumulator, e *graph.Edge,
 	if exactFile != "" {
 		acc.changedFiles[exactFile] = struct{}{}
 	}
+}
+
+func recordSQLiteAddedEdge(acc *sqliteMutationReceiptAccumulator, e *graph.Edge, exactFile string) {
+	if acc == nil || e == nil {
+		return
+	}
+	describeSQLiteEdge(acc, e, exactFile)
 	if !graph.IsUnresolvedTarget(e.To) {
 		return
 	}

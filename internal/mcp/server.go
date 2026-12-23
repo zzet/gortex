@@ -752,6 +752,10 @@ type Server struct {
 	// saved-scope store (see scopes.go).
 	scopesOnce sync.Once
 	scopes     *scopeStore
+
+	// changes holds the change records of every session (see
+	// change_session.go).
+	changes changeStore
 }
 
 // sessionFor returns the session-scoped state for the current request.
@@ -787,6 +791,7 @@ func (s *Server) ReleaseSession(id string) {
 	if s.sessions != nil {
 		s.sessions.release(id)
 	}
+	s.changes.drop(id)
 	if s.diagBroadcaster != nil {
 		s.diagBroadcaster.unsubscribe(id)
 	}
@@ -2325,6 +2330,11 @@ func (s *Server) SetupLLM(cfg llm.Config) {
 		s.logger.Warn("custom LLM provider", zap.String("warning", w))
 	}
 	if !cfg.IsEnabled() {
+		if hint := llm.RetiredPresetHint(cfg.ProviderName()); hint != "" {
+			s.logger.Warn("LLM provider unavailable — `ask` tool and search assist disabled",
+				zap.String("provider", cfg.ProviderName()),
+				zap.String("hint", hint))
+		}
 		return
 	}
 	backend := svc.NewInProcessBackend(s.engine, s.effectiveContractRegistry)
@@ -3728,11 +3738,9 @@ func (s *Server) ServeStdio() error {
 // marker, so caller-named paths stay confined to the indexed repository.
 func (s *Server) ServeStdioInDir(cwd string) error {
 	defer s.retireSymbolPages()
-	if cwd == "" {
-		return server.ServeStdio(s.mcpServer)
-	}
+	defer s.changes.drop("")
 	return server.ServeStdio(s.mcpServer, server.WithStdioContextFunc(func(ctx context.Context) context.Context {
-		return WithSessionCWD(ctx, cwd)
+		return WithSessionCWD(withEmbeddedStdio(ctx), cwd)
 	}))
 }
 

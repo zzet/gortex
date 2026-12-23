@@ -697,23 +697,26 @@ func TestMutationReceiptFanoutRecordingIsConcurrencySafe(t *testing.T) {
 	}
 }
 
-// TestMutationReceiptNamesTheFilesThatLoseAModuleLink pins the one removal a
-// receipt describes: nothing is resolved through a module link. Removing any
-// other edge with it still fails the receipt closed.
+// TestMutationReceiptNamesTheFilesThatLoseAModuleLink pins the removals a
+// receipt describes: nothing is resolved through a module link, or through a
+// row whose source is no node. Removing any other edge with them still fails
+// the receipt closed.
 func TestMutationReceiptNamesTheFilesThatLoseAModuleLink(t *testing.T) {
 	link := &Edge{From: "repo/a.ts::import::lodash", To: "module::npm:lodash@4.0.0", Kind: EdgeDependsOnModule, FilePath: "repo/a.ts", Line: 1}
 	call := &Edge{From: "repo/a.ts::use", To: "repo/b.ts::run", Kind: EdgeCalls, FilePath: "repo/a.ts", Line: 2}
+	detached := &Edge{From: "unresolved::X", To: "repo/a.ts::use", Kind: EdgeValueFlow, FilePath: "repo/a.ts", Line: 3}
 	for _, tc := range []struct {
 		name     string
 		remove   []*Edge
 		complete bool
 	}{
 		{name: "module link", remove: []*Edge{link}, complete: true},
+		{name: "module link and detached row", remove: []*Edge{link, detached}, complete: true},
 		{name: "module link and call", remove: []*Edge{link, call}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			g := New()
-			g.AddBatch(nil, []*Edge{link, call})
+			g.AddBatch(nil, []*Edge{link, call, detached})
 			token := g.BeginMutationReceipt()
 			if got := g.RemoveEdgesExact(tc.remove); got != len(tc.remove) {
 				t.Fatalf("removed %d edges, want %d", got, len(tc.remove))

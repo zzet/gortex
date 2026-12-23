@@ -396,6 +396,54 @@ func (s *Server) handleDetectChanges(ctx context.Context, req mcp.CallToolReques
 	return s.detectChanges(ctx, req, target)
 }
 
+// checkEmbeddedDiffRoot refuses a diff of an explicit embedded index whose
+// root git would answer for from another repository or another index. It
+// accepts every root the server did not pin.
+func (s *Server) checkEmbeddedDiffRoot(ctx context.Context, repoRoot string) error {
+	if s.embeddedIndexRoot == "" {
+		return nil
+	}
+	// A foreign Git directory can select its own index even when --show-toplevel matches.
+	for _, key := range []string{"GIT_DIR", "GIT_COMMON_DIR", "GIT_WORK_TREE", "GIT_IMPLICIT_WORK_TREE", "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_SHALLOW_FILE", "GIT_GRAFT_FILE", "GIT_REPLACE_REF_BASE", "GIT_NAMESPACE"} {
+		if _, set := os.LookupEnv(key); set {
+			return errors.New("unset " + key + " before detecting changes in an explicit embedded index")
+		}
+	}
+	top, err := analysis.GitDiffRoot(ctx, repoRoot)
+	if err != nil {
+		return err
+	}
+	if !embeddedRootWithin(repoRoot, top) {
+		return errors.New("embedded index is outside the Git working tree " + top + ", so changes cannot be detected")
+	}
+	if !embeddedIndexMatches(repoRoot) {
+		return errors.New("GIT_INDEX_FILE must identify the embedded working tree's own index; unset it to use the default")
+	}
+	return nil
+}
+
+// checkoutGraphStatus reports whether the request's graph can speak for the
+// working copy it selected: "ready", or "pending" or "failed" with the reason.
+// A request that selected no checkout is always ready.
+func checkoutGraphStatus(ctx context.Context, pending bool, freshnessErr error) (status, detail string) {
+	status = "ready"
+	if pending {
+		status, detail = "pending", "checkout changes are committed but graph publication is pending"
+	}
+	if freshnessErr != nil {
+		status, detail = "failed", freshnessErr.Error()
+	}
+	if control := checkoutControlFromContext(ctx); control != nil && control.CheckoutScoped {
+		view := requestViewFromContext(ctx)
+		if view == nil || view.rider == nil || !view.rider.Exact || !view.routed() {
+			if status == "ready" {
+				status, detail = "pending", "the selected checkout has no exact published graph view"
+			}
+		}
+	}
+	return status, detail
+}
+
 func (s *Server) detectChanges(ctx context.Context, req mcp.CallToolRequest, target detectTarget) (*mcp.CallToolResult, error) {
 	scope := req.GetString("scope", "unstaged")
 	baseRef := req.GetString("base_ref", "main")
@@ -409,23 +457,8 @@ func (s *Server) detectChanges(ctx context.Context, req mcp.CallToolRequest, tar
 		freshness = takeRequestFreshness(&req)
 	}
 	// Discovery runs inside the cancellable run, so it needs no cap of its own.
-	if s.embeddedIndexRoot != "" {
-		// A foreign Git directory can select its own index even when --show-toplevel matches.
-		for _, key := range []string{"GIT_DIR", "GIT_COMMON_DIR", "GIT_WORK_TREE", "GIT_IMPLICIT_WORK_TREE", "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_SHALLOW_FILE", "GIT_GRAFT_FILE", "GIT_REPLACE_REF_BASE", "GIT_NAMESPACE"} {
-			if _, set := os.LookupEnv(key); set {
-				return mcp.NewToolResultError("unset " + key + " before detecting changes in an explicit embedded index"), nil
-			}
-		}
-		top, err := analysis.GitDiffRoot(ctx, repoRoot)
-		if err != nil {
-			return detectDiffError(err, repoRoot), nil
-		}
-		if !embeddedRootWithin(repoRoot, top) {
-			return mcp.NewToolResultError("embedded index is outside the Git working tree " + top + ", so changes cannot be detected"), nil
-		}
-		if !embeddedIndexMatches(repoRoot) {
-			return mcp.NewToolResultError("GIT_INDEX_FILE must identify the embedded working tree's own index; unset it to use the default"), nil
-		}
+	if err := s.checkEmbeddedDiffRoot(ctx, repoRoot); err != nil {
+		return detectDiffError(err, repoRoot), nil
 	}
 	var pending bool
 	var freshnessErr error
@@ -498,21 +531,7 @@ func (s *Server) detectChanges(ctx context.Context, req mcp.CallToolRequest, tar
 		return res, err
 	}
 	reader := s.readerFor(ctx)
-	graphStatus, graphDetail := "ready", ""
-	if pending {
-		graphStatus, graphDetail = "pending", "checkout changes are committed but graph publication is pending"
-	}
-	if freshnessErr != nil {
-		graphStatus, graphDetail = "failed", freshnessErr.Error()
-	}
-	if control != nil && control.CheckoutScoped {
-		view := requestViewFromContext(ctx)
-		if view == nil || view.rider == nil || !view.rider.Exact || !view.routed() {
-			if graphStatus == "ready" {
-				graphStatus, graphDetail = "pending", "the selected checkout has no exact published graph view"
-			}
-		}
-	}
+	graphStatus, graphDetail := checkoutGraphStatus(ctx, pending, freshnessErr)
 	if graphStatus != "ready" {
 		// Git can still report file changes, but stale/base symbols must not
 		// impersonate the selected checkout's changed symbols or impact.
@@ -641,9 +660,14 @@ func (s *Server) detectChanges(ctx context.Context, req mcp.CallToolRequest, tar
 	if err != nil {
 		return mcp.NewToolResultError(err.Error()), nil
 	}
-	if !checkoutScoped && waits.cutShort() && ctx.Err() == nil {
-		label = label.publicationPending()
-		if freshness.requireFresh {
+	if !checkoutScoped {
+		if waits.cutShort() && ctx.Err() == nil {
+			label = label.publicationPending()
+		}
+		if impact.Pending {
+			label = label.relationsPending()
+		}
+		if freshness.requireFresh && (label.publishing || label.catchingUp) {
 			return label.requireFreshError(), nil
 		}
 	}
@@ -888,7 +912,10 @@ func (s *Server) handleEnhancedChangeImpact(ctx context.Context, req mcp.CallToo
 	// reported as unknown.
 	var unresolved []string
 	if label.state == "" {
-		ids, unresolved = splitUnresolvedImpactIDs(impactReader, ids)
+		// Reads the limit cut short do not show that an id is unknown.
+		if known, unknown := splitUnresolvedImpactIDs(impactReader, ids); impactCtx.Err() == nil {
+			ids, unresolved = known, unknown
+		}
 	}
 	if impactTargetFileFromContext(ctx) == "" {
 		if refusal := refuseBindingImpactTargets(walkCtx, impactReader, ids); refusal != nil {
@@ -901,8 +928,24 @@ func (s *Server) handleEnhancedChangeImpact(ctx context.Context, req mcp.CallToo
 	}
 	if waits.cutShort() && ctx.Err() == nil {
 		label = label.publicationPending()
-		if freshness.requireFresh {
-			return label.requireFreshError(), nil
+	}
+	if impact.Pending {
+		label = label.relationsPending()
+	}
+	if freshness.requireFresh && (label.publishing || label.catchingUp) {
+		return label.requireFreshError(), nil
+	}
+
+	// Contract impact — if any of the changed symbols is referenced
+	// as a request/response body by a declared contract, surface the
+	// full list so the reviewer sees "this struct backs N routes"
+	// before the edit lands. Live validate pass runs on the affected
+	// contracts so existing breaking drift is reported alongside the
+	// pending-change blast radius.
+	ci := s.computeContractImpactContext(impactCtx, ids)
+	if ci == nil && impactCtx.Err() != nil {
+		if refusal := shortenImpactAtLimit(ctx, impact); refusal != nil {
+			return refusal, nil
 		}
 	}
 
@@ -956,24 +999,15 @@ func (s *Server) handleEnhancedChangeImpact(ctx context.Context, req mcp.CallToo
 		}
 	}
 
-	// Contract impact — if any of the changed symbols is referenced
-	// as a request/response body by a declared contract, surface the
-	// full list so the reviewer sees "this struct backs N routes"
-	// before the edit lands. Live validate pass runs on the affected
-	// contracts so existing breaking drift is reported alongside the
-	// pending-change blast radius.
-	if impactCtx.Err() == nil {
-		ci := s.computeContractImpactContext(impactCtx, ids)
-		if status := contractConsumerStatusFromContext(impactCtx); status != nil && status.consulted {
-			result["contract_analysis"] = optionalContractFacts(status)
-		}
-		if ci != nil {
-			result["contract_impact"] = ci
-			if ci.Breaking > 0 && (impact.Risk == analysis.RiskLow || impact.Risk == analysis.RiskMedium) {
-				impact.Risk = analysis.RiskHigh
-				impact.RefreshSummary()
-				result["contract_risk_upgrade"] = "risk raised to HIGH — type is a contract boundary with breaking drift"
-			}
+	if status := contractConsumerStatusFromContext(ctx); status != nil && status.consulted {
+		result["contract_analysis"] = optionalContractFacts(status)
+	}
+	if ci != nil {
+		result["contract_impact"] = ci
+		if ci.Breaking > 0 && (impact.Risk == analysis.RiskLow || impact.Risk == analysis.RiskMedium) {
+			impact.Risk = analysis.RiskHigh
+			impact.RefreshSummary()
+			result["contract_risk_upgrade"] = "risk raised to HIGH — type is a contract boundary with breaking drift"
 		}
 	}
 	if len(unresolved) > 0 && impact.Risk == analysis.RiskLow {
@@ -1014,6 +1048,38 @@ func (s *Server) handleEnhancedChangeImpact(ctx context.Context, req mcp.CallToo
 		res, err = s.respondJSONOrTOON(ctx, req, result)
 	}
 	return label.decorate(res), err
+}
+
+// shortenImpactAtLimit marks an impact whose own limit ran out before its
+// contract section was done. While the request itself is still live it also
+// drops the read errors that limit left behind: the marked answer already says
+// it is partial, and the middleware would replace it with the bare error.
+// A request that requires contracts gets the refusal returned here instead.
+func shortenImpactAtLimit(ctx context.Context, impact *analysis.ImpactResult) *mcp.CallToolResult {
+	impact.Truncated, impact.LowerBound = true, true
+	if impact.Risk == analysis.RiskLow {
+		impact.Risk = analysis.RiskMedium
+	}
+	impact.RefreshSummary()
+	if ctx.Err() != nil {
+		return nil
+	}
+	dropContractCoreDeadline(ctx)
+	contractAnalysisFromContext(ctx).dropDeadline()
+	status := contractConsumerStatusFromContext(ctx)
+	if status == nil || !status.consulted {
+		return nil
+	}
+	status.state, status.reason, status.fresh = graphview.StateIncomplete, "deadline_exceeded", false
+	if status.mode != contractConsumerRequired {
+		return nil
+	}
+	return NewStructuredErrorResult(StructuredError{
+		ErrorCode: ErrorCode(graphview.CodeRequiredCapabilityIncomplete),
+		Message:   "the time limit of the impact analysis ran out before its graph.contracts section was done; retry",
+		Retriable: true,
+		Data:      map[string]any{"capability": graphview.CapContracts, "state": status.state, "reason": status.reason},
+	})
 }
 
 // A single observed community proves locality only when every member is

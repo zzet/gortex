@@ -146,9 +146,9 @@ func TestReclaimCopyPauseEndsAtThePressureMark(t *testing.T) {
 	ckpt, err := openWALReclaimCheckpointDB(s.dbPath)
 	require.NoError(t, err)
 	defer func() { _ = ckpt.Close() }()
-	// Threshold 8 MiB, ceiling 64 MiB: the mark is 32 MiB, above the log the
+	// Threshold 16 MiB, ceiling 64 MiB: the mark is 32 MiB, above the log the
 	// attempt starts on.
-	cfg := walReclaimConfig{thresholdBytes: 8 << 20, ceilingBytes: 64 << 20, drainDeadline: 250 * time.Millisecond, truncateBudget: walReclaimTruncateBudget, readerWait: time.Second}
+	cfg := walReclaimConfig{thresholdBytes: 16 << 20, ceilingBytes: 64 << 20, drainDeadline: 250 * time.Millisecond, truncateBudget: walReclaimTruncateBudget, readerWait: time.Second}
 	require.Less(t, walFileSize(path+"-wal"), int64(32<<20), "precondition: under the mark at the start")
 	before := s.WALCopyStats()
 	done := make(chan walReclaimResult, 1)
@@ -262,7 +262,7 @@ func TestAttemptBegunWithoutALaneNeverPauses(t *testing.T) {
 	}
 }
 
-// pressureStore opens a store whose pressure mark is 16 MiB (threshold 4 MiB,
+// pressureStore opens a store whose pressure mark is 16 MiB (threshold 8 MiB,
 // ceiling 64 MiB, hard cap 256 MiB) with the reclaim loop running.
 func pressureStore(t *testing.T, copyBytesPerMinute int64) (*Store, string, *fakeBuildLane) {
 	t.Helper()
@@ -270,7 +270,7 @@ func pressureStore(t *testing.T, copyBytesPerMinute int64) (*Store, string, *fak
 		// Before the store opens: its reclaim loop reads these.
 		setCopyBudget(t, copyBytesPerMinute, 256<<10, 0)
 	}
-	t.Setenv("GORTEX_SQLITE_WAL_RECLAIM_MB", "4")
+	t.Setenv("GORTEX_SQLITE_WAL_RECLAIM_MB", "8")
 	t.Setenv("GORTEX_SQLITE_WAL_RECLAIM_CEILING_MB", "64")
 	setWALReclaimCadence(t, 25*time.Millisecond, 25*time.Millisecond, 200*time.Millisecond)
 	s, path := openWALReclaimStore(t)

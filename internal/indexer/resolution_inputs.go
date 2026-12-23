@@ -429,6 +429,7 @@ type resolutionRetry struct {
 	inputs     *resolutionInputs
 	files      map[string]bool // relative paths; nil means the pass did not complete discovery
 	scopedOnly bool            // true when created solely by a scoped refusal on already-certified inputs
+	parked     bool            // true when it only stands for a catch-up a watcher hold left behind (catchup_carry.go)
 }
 
 // persistedInputsStamp identifies an inputs record this indexer wrote or

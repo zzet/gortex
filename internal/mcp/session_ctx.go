@@ -57,6 +57,19 @@ func SessionIDFromContext(ctx context.Context) string {
 	return ""
 }
 
+// embeddedStdioCtxKey marks requests of the embedded stdio server, the one
+// transport whose missing session id still names a single client.
+type embeddedStdioCtxKey struct{}
+
+func withEmbeddedStdio(ctx context.Context) context.Context {
+	return context.WithValue(ctx, embeddedStdioCtxKey{}, true)
+}
+
+func isEmbeddedStdio(ctx context.Context) bool {
+	marked, _ := ctx.Value(embeddedStdioCtxKey{}).(bool)
+	return marked
+}
+
 // overlayCohortCtxKey carries the overlay cohort NAME a request asked
 // for (the X-Gortex-Overlay-Session header), when it differs from the
 // caller's own overlay state (see WithOverlayCohortID). The name is

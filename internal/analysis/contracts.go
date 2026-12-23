@@ -6,6 +6,7 @@ import (
 	"go/format"
 	"go/parser"
 	"go/token"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -119,6 +120,10 @@ func (s *parsedSignature) sameParam(i int, other *parsedSignature) bool {
 	return s.Params[i] == other.Params[i]
 }
 
+// MaxVerifiedCallers is how many direct callers VerifyChanges reads for one
+// change. A result that reached it may be missing callers.
+const MaxVerifiedCallers = 500
+
 // VerifyChanges checks parameter changes against direct callers and interface
 // implementors, and reports Go receiver changes on the method itself. It
 // summarizes return usage, not return-type compatibility.
@@ -150,7 +155,7 @@ func VerifyChanges(g graph.Reader, engine *query.Engine, changes []SignatureChan
 		}
 
 		// Check callers for parameter mismatches
-		callerSG := engine.GetCallers(change.SymbolID, query.QueryOptions{Depth: 1, Limit: 500})
+		callerSG := engine.GetCallers(change.SymbolID, query.QueryOptions{Depth: 1, Limit: MaxVerifiedCallers})
 		for _, callerNode := range callerSG.Nodes {
 			if callerNode.ID == change.SymbolID {
 				continue
@@ -256,8 +261,13 @@ func VerifyChanges(g graph.Reader, engine *query.Engine, changes []SignatureChan
 }
 
 // contractSignature uses the same parameter rules for indexed declarations,
-// proposals and sibling implementors.
+// proposals and sibling implementors. A missing signature is reported as
+// unknown, never read as a declaration without parameters.
 func (r *VerifyResult) contractSignature(node *graph.Node, sig, side string) (parsedSignature, bool) {
+	if node.Language != "rust" && strings.TrimSpace(sig) == "" {
+		r.addUnknown(fmt.Sprintf("%s: %s signature arity unknown", node.ID, side))
+		return parsedSignature{}, false
+	}
 	if node.Language == "go" || (node.Language == "" && strings.HasPrefix(sig, "func")) {
 		if parsed, ok := parseGoSignature(sig); ok {
 			return parsed, true
@@ -269,9 +279,17 @@ func (r *VerifyResult) contractSignature(node *graph.Node, sig, side string) (pa
 	foreign, _ := node.Meta["external"].(bool)
 	shape, ok := rustparams.Parse(sig, foreign)
 	if !ok {
-		r.Errors = append(r.Errors, fmt.Sprintf("%s: %s Rust signature arity unknown", node.ID, side))
+		r.addUnknown(fmt.Sprintf("%s: %s Rust signature arity unknown", node.ID, side))
 	}
 	return parsedSignature{Params: shape.Types, typeKeys: shape.Keys, variadic: shape.Variadic}, ok
+}
+
+// addUnknown reports a signature once: an implementor is read again for every
+// interface it shares with the changed type.
+func (r *VerifyResult) addUnknown(message string) {
+	if !slices.Contains(r.Errors, message) {
+		r.Errors = append(r.Errors, message)
+	}
 }
 
 // checkInterfaceViolations checks if the changed symbol is a method that belongs to

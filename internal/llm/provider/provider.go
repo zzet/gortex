@@ -81,6 +81,9 @@ func New(cfg llm.Config) (llm.Provider, error) {
 			}
 			return newCustom(name, id, cp)
 		}
+		if hint := llm.RetiredPresetHint(cfg.ProviderName()); hint != "" {
+			return nil, fmt.Errorf("llm: unknown provider %q: %s", cfg.ProviderName(), hint)
+		}
 		return nil, fmt.Errorf("llm: unknown provider %q (want local|anthropic|openai|azure|ollama|claudecli|codex|copilot|cursor|opencode|gemini|bedrock|deepseek, a gateway preset (%s), or a registered custom provider)", cfg.ProviderName(), strings.Join(llm.PresetNames(), "|"))
 	}
 }

@@ -1315,7 +1315,7 @@ func (s *Server) invokeFacadeSpec(ctx context.Context, req mcpgo.CallToolRequest
 				return NewStructuredErrorResult(StructuredError{
 					ErrorCode: ErrCodeInvalidArgument,
 					Message:   fmt.Sprintf("symbol shorthand %q is ambiguous", id),
-					Data:      map[string]any{"symbol": id, "candidates": ambiguous},
+					Data:      s.withHiddenPlaceholders(ctx, map[string]any{"symbol": id, "candidates": ambiguous}, id, ambiguous),
 				}), nil
 			}
 			resolved = append(resolved, canonical)
@@ -1338,7 +1338,7 @@ func (s *Server) invokeFacadeSpec(ctx context.Context, req mcpgo.CallToolRequest
 					return NewStructuredErrorResult(StructuredError{
 						ErrorCode: ErrCodeInvalidArgument,
 						Message:   fmt.Sprintf("symbol shorthand %q is ambiguous", id),
-						Data:      map[string]any{"symbol": id, "candidates": ambiguous},
+						Data:      s.withHiddenPlaceholders(ctx, map[string]any{"symbol": id, "candidates": ambiguous}, id, ambiguous),
 					}), nil
 				}
 				var node *graph.Node
@@ -1400,15 +1400,19 @@ func (s *Server) invokeFacadeSpec(ctx context.Context, req mcpgo.CallToolRequest
 	forwarded.Params.Name = spec.Legacy
 	forwarded.Params.Arguments = normalized
 	forwarded.Params.RawArguments = nil
-	if refusal := s.awaitWatchedFreshness(ctx, spec.Legacy, forwarded, takeRequestFreshness(&forwarded)); refusal != nil {
+	freshness := takeRequestFreshness(&forwarded)
+	if refusal := s.awaitWatchedFreshness(ctx, spec.Legacy, forwarded, freshness); refusal != nil {
 		return refusal, nil
 	}
 	ctx = withFacadeCall(ctx, spec)
 	ctx = withProjectedReadToolFacts(ctx, spec.Legacy)
 	ctx = s.captureToolFreshness(ctx)
 	ctx = withExplicitBudget(ctx, forwarded)
+	forwarded = s.withClientDefaultBudget(ctx, forwarded)
 	ctx, forwarded = s.reserveToolFreshnessBudget(ctx, spec.Legacy, forwarded)
-	result, err = legacy.handler(ctx, forwarded)
+	walkCtx, refuseParked := withFreshImpactWalks(ctx, spec.Legacy, forwarded, freshness)
+	result, err = legacy.handler(walkCtx, forwarded)
+	result = refuseParked(result, err)
 	if err == nil {
 		// Book the retrieval half of the savings ledger under the LEGACY tool
 		// name, so a facade call and a direct legacy call land in the same
@@ -1490,15 +1494,11 @@ func (s *Server) resolveFacadeSymbolShorthand(ctx context.Context, id string) (s
 		if node == nil || seen[node.ID] || !s.nodeInSessionScope(ctx, node) {
 			continue
 		}
-		storedName := node.Name
-		if parts := strings.SplitN(node.ID, "::", 2); len(parts) == 2 && parts[1] == id {
-			storedName = id
-		}
-		if storedName != id {
+		if !nodeNamedByShorthand(node, id) {
 			continue
 		}
 		seen[node.ID] = true
-		if isExternalSymbolNode(node) || graph.IsStub(node.ID) {
+		if isPlaceholderNode(node) {
 			placeholders = append(placeholders, node.ID)
 			continue
 		}
@@ -1515,6 +1515,23 @@ func (s *Server) resolveFacadeSymbolShorthand(ctx context.Context, id string) (s
 		return id, candidates
 	}
 	return resolved, nil
+}
+
+// isPlaceholderNode reports whether node only names a dependency or stdlib
+// symbol (ext::go:os::Signal, <repo>::stdlib::syscall::Signal) rather than
+// an indexed definition.
+func isPlaceholderNode(node *graph.Node) bool {
+	return isExternalSymbolNode(node) || graph.IsStub(node.ID)
+}
+
+// nodeNamedByShorthand reports whether a symbol shorthand names node: its
+// stored name (Close), or its id after the first :: (Server.Close).
+func nodeNamedByShorthand(node *graph.Node, id string) bool {
+	if node.Name == id {
+		return true
+	}
+	parts := strings.SplitN(node.ID, "::", 2)
+	return len(parts) == 2 && parts[1] == id
 }
 
 // shorthandNameCandidates returns the nodes a symbol shorthand may name. A
@@ -1680,6 +1697,9 @@ func (s *Server) facadeSelectorReaches(spec facadeOperationSpec, selector string
 	if field == "" {
 		return false
 	}
+	if spec.Facade+"."+spec.Operation == "relations.declaration" && field == "query" {
+		field = "use_site" // lowered through the same alias as a top-level query
+	}
 	legacy, available := s.facades.legacy(spec.Legacy)
 	if !available {
 		return true // availability is reported separately; do not guess here
@@ -1726,6 +1746,20 @@ func (s *Server) facadeOperationsAcceptingSelector(ctx context.Context, facade, 
 	return operations
 }
 
+// facadeOperationExample returns the request example capabilities shows for
+// an operation, or nil for analyze kinds (one dispatcher schema behind every
+// kind) and for an operation whose handler is unavailable.
+func (s *Server) facadeOperationExample(spec facadeOperationSpec) map[string]any {
+	if spec.Facade == "analyze" || spec.Legacy == "analyze" {
+		return nil
+	}
+	legacy, ok := s.facades.legacy(spec.Legacy)
+	if !ok {
+		return nil
+	}
+	return facadeRequestShape(spec, legacy.tool.InputSchema.Properties, legacy.tool.InputSchema.Required)
+}
+
 // rejectInertFacadeSelector fails closed when a caller aims an operation at a
 // selector that operation cannot consume. Silently dropping it is the failure
 // the whole lowering path exists to prevent: a repo-wide ranking returned for
@@ -1746,6 +1780,13 @@ func (s *Server) rejectInertFacadeSelector(ctx context.Context, spec facadeOpera
 		if len(accepted) > 0 {
 			data["accepted_by"] = accepted
 		}
+		// The caller already chose the operation; show the request it takes,
+		// the same example capabilities publishes, so the retry needs no
+		// capabilities lookup first.
+		example := s.facadeOperationExample(spec)
+		if example != nil {
+			data["example"] = example
+		}
 		// Two different mistakes reach here and they deserve different words.
 		// Usually the handler has no field for the selector, so it would be
 		// dropped. Sometimes the field exists but names another kind of
@@ -1757,6 +1798,14 @@ func (s *Server) rejectInertFacadeSelector(ctx context.Context, spec facadeOpera
 		field := facadeTargetField(spec.Legacy, selector)
 		message := fmt.Sprintf("%s does not accept %s.%s. The supplied selector would be ignored.",
 			subject, container, selector)
+		if example != nil {
+			var encoded strings.Builder
+			enc := json.NewEncoder(&encoded)
+			enc.SetEscapeHTML(false) // keep the <placeholders> readable
+			if enc.Encode(example) == nil {
+				message += " Send it as " + strings.TrimSpace(encoded.String()) + "."
+			}
+		}
 		if spec.Facade == "analyze" && spec.Legacy != "analyze" && s.legacyDeclaresField(spec.Legacy, field) {
 			data["entity_mismatch"] = field
 			message = fmt.Sprintf("%s selects by %s, which does not name a symbol — %s.%s would be resolved against the wrong entity, so the call is refused",
@@ -2295,12 +2344,38 @@ func validateFacadeSelector(field string, raw any) *mcpgo.CallToolResult {
 	}
 	if len(selectors) != 1 {
 		sort.Strings(selectors)
+		message := field + " must contain exactly one selector"
+		data := map[string]any{"field": field, "selectors": selectors}
+		// Agents often name a symbol and the file it lives in as two
+		// selectors. A symbol ID already carries its file, so point at it.
+		if suggested := fileScopedSymbol(target, selectors); suggested != "" {
+			message += fmt.Sprintf("; to name a symbol in a file, pass %s.symbol %q alone", field, suggested)
+			data["suggested_"+field] = map[string]any{"symbol": suggested}
+		}
 		return NewStructuredErrorResult(StructuredError{
-			ErrorCode: ErrCodeInvalidArgument, Message: field + " must contain exactly one selector",
-			Data: map[string]any{"field": field, "selectors": selectors},
+			ErrorCode: ErrCodeInvalidArgument, Message: message, Data: data,
 		})
 	}
 	return nil
+}
+
+// fileScopedSymbol joins a {file, symbol} selector pair into the
+// "<file>::<name>" symbol form, keeps a symbol that already names its file,
+// and returns "" when the present selectors (sorted) are anything else.
+func fileScopedSymbol(target map[string]any, selectors []string) string {
+	if len(selectors) != 2 || selectors[0] != "file" || selectors[1] != "symbol" {
+		return ""
+	}
+	file, _ := target["file"].(string)
+	name, _ := target["symbol"].(string)
+	file, name = strings.TrimSpace(file), strings.TrimSpace(name)
+	switch {
+	case file == "" || name == "":
+		return ""
+	case strings.Contains(name, "::"):
+		return name
+	}
+	return file + "::" + name
 }
 
 func facadeSelectorPresent(value any) bool {
@@ -3457,7 +3532,7 @@ func facadeRequestShape(spec facadeOperationSpec, properties map[string]any, req
 	switch spec.Facade {
 	case "explore":
 		switch spec.Operation {
-		case "task", "context":
+		case "task", "context", "localize":
 			args["task"] = "<task>"
 		case "closure":
 			args["options"] = map[string]any{"files": "<file>"}
