@@ -11238,10 +11238,13 @@ func (idx *Indexer) extractOneModuleManifestSource(
 	if ownPathFromSrc != nil {
 		ownModulePath = ownPathFromSrc(src)
 	}
-	// Scope the walk to this repo's own import nodes. The unscoped
-	// An unscoped import walk is O(R · N) under a warmup loop across
-	// hundreds of repos. The per-repo byRepo bucket
-	// keeps this O(repo size).
+	modules.LinkImportsIn(idx.graph, idx.repoImportNodes(), specs, ownModulePath)
+}
+
+// repoImportNodes returns this repo's own import nodes. An unscoped import
+// walk is O(R · N) under a warmup loop across hundreds of repos; the per-repo
+// byRepo bucket keeps this O(repo size).
+func (idx *Indexer) repoImportNodes() []*graph.Node {
 	importIDs := graph.ReadRepoNodeIDsByKinds(
 		idx.graph, []string{idx.repoPrefix}, []graph.NodeKind{graph.KindImport},
 	)
@@ -11252,7 +11255,7 @@ func (idx *Indexer) extractOneModuleManifestSource(
 			importNodes = append(importNodes, node)
 		}
 	}
-	modules.LinkImportsIn(idx.graph, importNodes, specs, ownModulePath)
+	return importNodes
 }
 
 // encodeComposerAutoloadRoots flattens the PSR-4 / PSR-0 map into the
@@ -11418,6 +11421,15 @@ func (idx *Indexer) extractGoModContracts(reg *contracts.Registry) {
 	found := goModExtractor.Extract(goModFilePath, goModSrc, nil, nil)
 	reg.AddAllScoped(found, idx.repoPrefix, idx.workspaceID, idx.projectID)
 
+	idx.seedDependencyEntries(found)
+	if manifest != nil {
+		manifest.dependencyDone = true
+	}
+}
+
+// seedDependencyEntries writes the minimal node of every dependency in found
+// that the graph does not hold yet.
+func (idx *Indexer) seedDependencyEntries(found []contracts.Contract) {
 	dependencyIDs := make([]string, 0, len(found))
 	for i := range found {
 		if found[i].Type == contracts.ContractDependency {
@@ -11447,9 +11459,6 @@ func (idx *Indexer) extractGoModContracts(reg *contracts.Registry) {
 	}
 	if len(nodes) > 0 {
 		idx.graph.AddBatch(nodes, nil)
-	}
-	if manifest != nil {
-		manifest.dependencyDone = true
 	}
 }
 
