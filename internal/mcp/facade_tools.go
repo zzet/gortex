@@ -1315,7 +1315,7 @@ func (s *Server) invokeFacadeSpec(ctx context.Context, req mcpgo.CallToolRequest
 				return NewStructuredErrorResult(StructuredError{
 					ErrorCode: ErrCodeInvalidArgument,
 					Message:   fmt.Sprintf("symbol shorthand %q is ambiguous", id),
-					Data:      map[string]any{"symbol": id, "candidates": ambiguous},
+					Data:      s.withHiddenPlaceholders(ctx, map[string]any{"symbol": id, "candidates": ambiguous}, id, ambiguous),
 				}), nil
 			}
 			resolved = append(resolved, canonical)
@@ -1338,7 +1338,7 @@ func (s *Server) invokeFacadeSpec(ctx context.Context, req mcpgo.CallToolRequest
 					return NewStructuredErrorResult(StructuredError{
 						ErrorCode: ErrCodeInvalidArgument,
 						Message:   fmt.Sprintf("symbol shorthand %q is ambiguous", id),
-						Data:      map[string]any{"symbol": id, "candidates": ambiguous},
+						Data:      s.withHiddenPlaceholders(ctx, map[string]any{"symbol": id, "candidates": ambiguous}, id, ambiguous),
 					}), nil
 				}
 				var node *graph.Node

@@ -4,11 +4,14 @@ package mcp
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
+
+	"github.com/zzet/gortex/internal/graph"
 )
 
 // A bare-name shorthand from a bound session reads only the session's
@@ -86,4 +89,58 @@ func TestFacadeShorthandPrefersAnIndexedDefinitionOverPlaceholders(t *testing.T)
 		require.Emptyf(t, ambiguous, "cwd %q", cwd)
 		require.Equalf(t, "repo-a/main.go::Signal", id, "cwd %q", cwd)
 	}
+}
+
+// An ambiguity answer leaves placeholders out of its candidates but lists
+// them under their own key, so the dependency's full id is still one call
+// away. An answer with no placeholder to report has no such key.
+func TestShorthandAmbiguityListsHiddenPlaceholders(t *testing.T) {
+	f := newShorthandScopeFixture(t)
+	// A store without the per-repository finder reads every repository,
+	// so the session-scope filter is what hides repo-b.
+	srv := f.server(shorthandLegacyStore{f.g, &shorthandNameReads{}}, false)
+	ctx := sessionCtx("s-shorthand-hint", f.repoA)
+
+	read := func(name string) map[string]any {
+		res, err := srv.handleFacade(ctx, "read", makeReq("read", map[string]any{
+			"operation": "symbol", "target": map[string]any{"symbol": name}, "output": map[string]any{"format": "json"},
+		}))
+		require.NoError(t, err)
+		require.True(t, res.IsError)
+		var se StructuredError
+		require.NoError(t, json.Unmarshal([]byte(extractTextFromContent(t, res.Content)), &se))
+		data := se.Data
+		require.Lenf(t, data["candidates"], 2, "%s", name)
+		return data
+	}
+	// Another workspace's stub stays hidden, and get_callers, which only
+	// resolves definitions, leaves out the external local.
+	f.g.AddNode(&graph.Node{ID: "repo-b::stdlib::x::Twin", Name: "Twin", Kind: graph.KindFunction, RepoPrefix: "repo-b", WorkspaceID: "beta"})
+	f.g.AddNode(&graph.Node{ID: "ext::go:dep::Twin#v", Name: "Twin", Kind: graph.KindLocal, FilePath: "external::go:dep"})
+	require.Equal(t, []any{"ext::go:dep::Twin", "ext::go:dep::Twin#v"}, read("Twin")["placeholders"])
+
+	res, err := srv.handleGetCallers(ctx, makeReq("get_callers", map[string]any{"id": "Twin"}))
+	require.NoError(t, err)
+	out := unmarshalResult(t, res)
+	require.Equal(t, true, out["ambiguous"])
+	require.Equal(t, []any{"ext::go:dep::Twin"}, out["placeholders"])
+
+	// A qualified shorthand does not offer an external of its last segment.
+	for _, n := range []*graph.Node{
+		{ID: "repo-a/s.go::Server.Close", Name: "Close", Kind: graph.KindMethod, RepoPrefix: "repo-a", WorkspaceID: "alpha", FilePath: "repo-a/s.go"},
+		{ID: "repo-a/t.go::Server.Close", Name: "Close", Kind: graph.KindMethod, RepoPrefix: "repo-a", WorkspaceID: "alpha", FilePath: "repo-a/t.go"},
+		{ID: "ext::go:io::Close", Name: "Close", Kind: graph.KindFunction, FilePath: "external::go:io"},
+	} {
+		f.g.AddNode(n)
+	}
+	require.NotContains(t, read("Server.Close"), "placeholders")
+
+	f.g.AddNode(&graph.Node{ID: "repo-a/other.go::Needle", Name: "Needle", Kind: graph.KindFunction, RepoPrefix: "repo-a", WorkspaceID: "alpha", FilePath: "repo-a/other.go"})
+	require.NotContains(t, read("Needle"), "placeholders")
+
+	// Placeholders that are the candidates are not repeated.
+	for _, id := range []string{"ext::go:a::Lone", "ext::go:b::Lone"} {
+		f.g.AddNode(&graph.Node{ID: id, Name: "Lone", Kind: graph.KindFunction, FilePath: "external::go"})
+	}
+	require.NotContains(t, read("Lone"), "placeholders")
 }
