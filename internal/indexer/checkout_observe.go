@@ -9,7 +9,6 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"sync"
 	"sync/atomic"
 	"time"
 
@@ -211,17 +210,16 @@ type checkoutObservationJob struct {
 	// The checkout and family the job was started for. Refusals of requests
 	// that join it name these, whatever those requests' markers read now.
 	checkoutObservationTarget
-	ctx           context.Context
-	cancel        context.CancelFunc
-	proofReady    chan struct{}
-	authorized    chan struct{}
-	authorizeOnce sync.Once
-	done          chan struct{}
-	proof         *checkoutObservationProof
-	proofErr      error
-	checkout      store_sqlite.Checkout
-	found         bool
-	err           error
+	ctx        context.Context
+	cancel     context.CancelFunc
+	proofReady chan struct{}
+	authorized chan struct{} // closed by approveCheckoutObservation only
+	done       chan struct{}
+	proof      *checkoutObservationProof
+	proofErr   error
+	checkout   store_sqlite.Checkout
+	found      bool
+	err        error
 
 	key     string // its observationJobs key
 	started time.Time
@@ -370,7 +368,9 @@ func (l *CheckoutLifecycle) ObserveCheckoutPath(ctx context.Context, path string
 	if err := ctx.Err(); err != nil {
 		return checkout, false, err
 	}
-	job.authorizeOnce.Do(func() { close(job.authorized) })
+	if err := l.approveCheckoutObservation(job); err != nil {
+		return checkout, false, err
+	}
 	select {
 	case <-ctx.Done():
 		return checkout, false, ctx.Err()
@@ -506,32 +506,10 @@ func (l *CheckoutLifecycle) checkoutObservation(key string, target checkoutObser
 	if !start {
 		return nil, nil
 	}
-	// One family's burst or stall never refuses another family's paths.
-	inFlight, stuck, familyStuck := 0, 0, false
-	var retained []*checkoutObservationJob
-	for _, job := range l.observationJobs {
-		if !job.holdsSlot() {
-			if channelClosed(job.done) && job.ctx.Err() == nil {
-				retained = append(retained, job)
-			}
-			continue
-		}
-		expired := job.draining()
-		if expired {
-			stuck++
-		}
-		if job.familyID == target.familyID {
-			inFlight++
-			familyStuck = familyStuck || expired
-		}
+	if err := l.observationCapacityRefusal(target); err != nil {
+		return nil, err
 	}
-	if inFlight >= checkoutObservationFamilyCapacity {
-		return nil, target.refusal(checkoutDiscoveryFamilyCapacity)
-	}
-	if familyStuck && stuck >= checkoutObservationStuckCapacity {
-		return nil, target.refusal(checkoutDiscoveryStuckCapacity)
-	}
-	l.retireRetainedObservations(retained)
+	l.retireRetainedObservations()
 	if l.observationJobs == nil {
 		l.observationJobs = make(map[string]*checkoutObservationJob)
 	}
@@ -555,10 +533,62 @@ func (l *CheckoutLifecycle) checkoutObservation(key string, target checkoutObser
 	return job, nil
 }
 
+// approveCheckoutObservation lets a proven discovery go on to allocate its
+// checkout. Until then it held no slot, so approval needs a free one just as
+// starting it did. A refused discovery stays proven, and a later request
+// approves it once a slot is free.
+func (l *CheckoutLifecycle) approveCheckoutObservation(job *checkoutObservationJob) error {
+	l.observationMu.Lock()
+	defer l.observationMu.Unlock()
+	// A finished or cancelled discovery starts no more Git work; its callers
+	// only wait for its result.
+	if channelClosed(job.authorized) || channelClosed(job.done) || job.ctx.Err() != nil {
+		return nil
+	}
+	if err := l.observationCapacityRefusal(job.checkoutObservationTarget); err != nil {
+		return err
+	}
+	close(job.authorized)
+	return nil
+}
+
+// observationCapacityRefusal refuses target when its family has no free
+// discovery slot. One family's burst or stall never refuses another family's
+// paths. Runs under observationMu, in the critical section that takes the slot.
+func (l *CheckoutLifecycle) observationCapacityRefusal(target checkoutObservationTarget) error {
+	inFlight, stuck, familyStuck := 0, 0, false
+	for _, job := range l.observationJobs {
+		if !job.holdsSlot() {
+			continue
+		}
+		expired := job.draining()
+		if expired {
+			stuck++
+		}
+		if job.familyID == target.familyID {
+			inFlight++
+			familyStuck = familyStuck || expired
+		}
+	}
+	if inFlight >= checkoutObservationFamilyCapacity {
+		return target.refusal(checkoutDiscoveryFamilyCapacity)
+	}
+	if familyStuck && stuck >= checkoutObservationStuckCapacity {
+		return target.refusal(checkoutDiscoveryStuckCapacity)
+	}
+	return nil
+}
+
 // retireRetainedObservations keeps the completed entries below their cap by
 // retiring the least recently used ones. Their workers forget them on exit.
 // Runs under observationMu.
-func (l *CheckoutLifecycle) retireRetainedObservations(retained []*checkoutObservationJob) {
+func (l *CheckoutLifecycle) retireRetainedObservations() {
+	var retained []*checkoutObservationJob
+	for _, job := range l.observationJobs {
+		if channelClosed(job.done) && job.ctx.Err() == nil {
+			retained = append(retained, job)
+		}
+	}
 	limit := checkoutObservationRetainedCapacity
 	if l.observation.retainedCapacity > 0 {
 		limit = l.observation.retainedCapacity
@@ -583,7 +613,7 @@ func (l *CheckoutLifecycle) retireRetainedObservations(retained []*checkoutObser
 
 // holdsSlot reports whether job counts against discovery capacity. A finished
 // job keeps at most its result, and a proven job that no caller has authorized
-// runs no Git work: it only waits for one.
+// runs no Git work: it only waits for one, and takes a slot when approved.
 func (job *checkoutObservationJob) holdsSlot() bool {
 	if channelClosed(job.done) {
 		return false
