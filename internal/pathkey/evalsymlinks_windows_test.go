@@ -93,6 +93,12 @@ func TestNoSymlinksWindowsPlainAndLinks(t *testing.T) {
 		if resolved, ok := EvalSymlinksPlain(filepath.ToSlash(file)); !ok || resolved != file {
 			t.Fatalf("EvalSymlinksPlain(forward slash) = %q, %t; want %q", resolved, ok, file)
 		}
+		// Editors often send c:\..., which must not cost the walk as well.
+		lower := strings.ToLower(file[:1]) + file[1:]
+		if resolved, ok := EvalSymlinksPlain(lower); !ok || resolved != strings.ToUpper(file[:1])+file[1:] {
+			t.Fatalf("EvalSymlinksPlain(%q) = %q, %t; want an upper-case drive letter", lower, resolved, ok)
+		}
+		checkWindowsSpelling(t, lower)
 	})
 	for name, path := range map[string]string{
 		"missing":  filepath.Join(dir, "missing.go"),

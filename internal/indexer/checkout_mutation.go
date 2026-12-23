@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"path/filepath"
 	"sync"
 	"time"
 
@@ -622,13 +621,15 @@ func sameMutationRoot(a, b string) bool {
 	if a == "" || b == "" {
 		return false
 	}
-	if pathkey.EqualPaths(a, b) {
+	// Only identical spellings are equal unresolved: EqualPaths folds case, and
+	// on a case-sensitive volume one of two such names can be a link.
+	if a == b {
 		return true
 	}
-	if resolved, err := filepath.EvalSymlinks(a); err == nil {
+	if resolved, err := pathkey.EvalSymlinks(a); err == nil {
 		a = resolved
 	}
-	if resolved, err := filepath.EvalSymlinks(b); err == nil {
+	if resolved, err := pathkey.EvalSymlinks(b); err == nil {
 		b = resolved
 	}
 	return pathkey.EqualPaths(a, b)

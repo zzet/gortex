@@ -74,8 +74,9 @@ func openNoReparse(path string) (windows.Handle, bool) {
 }
 
 // The handle follows a concurrent rename, but the mutation key must follow
-// the requested name. Accept only the exact DOS spelling we opened. Case
-// changes, 8.3 expansion and volume aliases need the ordinary path walk.
+// the requested name. Accept only the exact DOS spelling we opened, apart from
+// the drive letter's case: filepath.EvalSymlinks returns that in upper case.
+// Other case changes, 8.3 expansion and volume aliases need the ordinary walk.
 func finalDosPath(h windows.Handle, input string) (string, bool) {
 	// The input is shorter than 248 bytes. A longer result cannot match.
 	var buf [256]uint16
@@ -83,11 +84,12 @@ func finalDosPath(h windows.Handle, input string) (string, bool) {
 	if err != nil || n >= uint32(len(buf)) {
 		return "", false
 	}
+	want := strings.ToUpper(input[:1]) + input[1:]
 	path, ok := strings.CutPrefix(windows.UTF16ToString(buf[:n]), `\\?\`)
-	if !ok || path != input {
+	if !ok || path != want {
 		return "", false
 	}
-	return input, true
+	return want, true
 }
 
 // normalizePlainWindowsPath restricts the native fast proof to ordinary local
