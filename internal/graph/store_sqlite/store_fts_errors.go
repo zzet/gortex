@@ -18,6 +18,29 @@ func IsSymbolSearchBusy(err error) bool {
 	return errors.Is(err, ErrSymbolSearchBusy) || isSQLiteBusyErr(err)
 }
 
+// symbolSearchSchemaAttempts bounds how often one symbol read runs when SQLite
+// keeps answering SQLITE_SCHEMA.
+const symbolSearchSchemaAttempts = 5
+
+// isSQLiteSchemaErr matches SQLITE_SCHEMA. SQLite re-prepares an ordinary
+// statement itself after a schema change, but not when the change lands while
+// FTS5 is connecting symbol_fts: that surfaces as "vtable constructor failed".
+func isSQLiteSchemaErr(err error) bool {
+	var sqliteErr interface{ Code() int }
+	return errors.As(err, &sqliteErr) && sqliteErr.Code()&0xff == 17 // SQLITE_SCHEMA
+}
+
+// retrySymbolSchemaRead runs a read-only symbol_fts read again, with fresh
+// statements, while it fails with SQLITE_SCHEMA. read must be safe to repeat.
+func retrySymbolSchemaRead[T any](ctx context.Context, read func() (T, error)) (T, error) {
+	for attempt := 1; ; attempt++ {
+		result, err := read()
+		if !isSQLiteSchemaErr(err) || attempt >= symbolSearchSchemaAttempts || (ctx != nil && ctx.Err() != nil) {
+			return result, err
+		}
+	}
+}
+
 type symbolSearchErrorCounters struct {
 	busy      atomic.Uint64
 	fatal     atomic.Uint64
@@ -55,7 +78,7 @@ func (s *Store) symbolSearchReadError(ctx context.Context, err error) error {
 		return context.DeadlineExceeded
 	case errors.Is(err, sql.ErrConnDone), errors.Is(err, sql.ErrNoRows), isStoreClosedErr(err):
 		return nil
-	case isSQLiteBusyErr(err):
+	case isSQLiteBusyErr(err), isSQLiteSchemaErr(err):
 		s.symbolSearchErrorCounts.busy.Add(1)
 		return fmt.Errorf("%w: %w", ErrSymbolSearchBusy, err)
 	default:
