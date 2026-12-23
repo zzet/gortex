@@ -35,6 +35,10 @@ func LoadFileIndexFailuresWithError(g graph.Reader, repoPrefix string) ([]FileIn
 	return reader.FileIndexFailuresForRepo(repoPrefix)
 }
 
+// errFileIndexFailureUnknown is reported for a file that was not indexed while
+// nothing recorded why. It says nothing about the file on disk.
+var errFileIndexFailureUnknown = errors.New("file was not indexed, reason unknown")
+
 type fileIndexFailureState struct {
 	mu               sync.Mutex
 	loaded           bool
@@ -177,7 +181,7 @@ func (idx *Indexer) fileIndexFailureError(path string) error {
 		}
 		return errors.New(row.Error)
 	}
-	return errFileVersionChanged
+	return errFileIndexFailureUnknown
 }
 
 func (idx *Indexer) hasFileIndexFailure(path string) bool {

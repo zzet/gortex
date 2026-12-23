@@ -259,6 +259,9 @@ func ScorePRRiskContext(ctx context.Context, g graph.Reader, in PRRiskInput) PRR
 	if impact.Truncated {
 		flow += "; impact walk truncated"
 	}
+	if impact.Pending {
+		flow += "; relations of recent edits are still being resolved"
+	}
 	if impact.LowerBound {
 		flow = "lower bound; " + flow
 	}

@@ -258,6 +258,7 @@ func TestBatchTransactionPublishCopiesReceiptStorage(t *testing.T) {
 func TestAtomicBatchSnapshotIsolatedFromCommitInProgress(t *testing.T) {
 	s := newAtomicBatchTestServer(t, mutationTestWatcher{})
 	s.editAckMode = config.EditAckFull
+	s.mutationReindexWait = time.Minute // the final journal write must fit the wait
 	path := writeAtomicBatchFixture(t, t.TempDir(), "isolated.txt", "old\n")
 	edits := []batchEditItem{atomicFileEdit(path, "old", "new")}
 	fingerprint := batchEditFingerprint(edits)

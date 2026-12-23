@@ -214,11 +214,11 @@ func (s *Server) loadOrCreateBatchTransaction(ctx context.Context, transactionID
 	if fingerprint == "" || ctx.Value(batchContinuationKey{}) != nil {
 		return nil, "", fmt.Errorf("transaction %q not found", transactionID)
 	}
-	if checkoutControlFromContext(ctx) != nil && checkoutMutationFromContext(ctx) == nil {
+	if control := checkoutControlFromContext(ctx); control != nil && checkoutMutationFromContext(ctx) == nil {
 		// This request was let in as a replay of a known transaction, without a
 		// mutation lease. The transaction has since been refused and forgotten,
 		// so running the batch here would write unprotected.
-		return nil, "", errors.New(s.refuseCheckoutMutation(ctx, "", fmt.Errorf(
+		return nil, "", errors.New(s.refuseCheckoutMutation(ctx, control.Checkout.CheckoutID, fmt.Errorf(
 			"%w: transaction %q was refused before it wrote; send it again", indexer.ErrCheckoutMutationRouteMoved, transactionID)))
 	}
 	receipt := batchTransactionReceipt{

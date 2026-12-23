@@ -23,7 +23,7 @@ func TestOrdinaryWALAttemptHandsOverAfterPressureCrossing(t *testing.T) {
 	lane := &fakeBuildLane{}
 	lane.install(s)
 	path := s.dbPath + "-wal"
-	cfg := walReclaimConfig{thresholdBytes: 3 << 20, ceilingBytes: 64 << 20, readerWait: defaultWALReclaimReaderWait, truncateBudget: walReclaimTruncateBudget}
+	cfg := walReclaimConfig{thresholdBytes: 6 << 20, ceilingBytes: 64 << 20, readerWait: defaultWALReclaimReaderWait, truncateBudget: walReclaimTruncateBudget}
 	before, ok := readWALReclaimFrontier(s.dbPath)
 	require.True(t, ok)
 	require.Less(t, walFileSize(path), walPressureMark(cfg))
@@ -159,7 +159,7 @@ func TestOrdinaryWALAttemptHandsOverAfterPressureCrossing(t *testing.T) {
 func TestPressureHandoffPreservesCopyAndAdmissionGuards(t *testing.T) {
 	s, _ := finalBackfillFixture(t)
 	growWAL(t, s, 16)
-	cfg := walReclaimConfig{thresholdBytes: 3 << 20, ceilingBytes: 64 << 20}
+	cfg := walReclaimConfig{thresholdBytes: 6 << 20, ceilingBytes: 64 << 20}
 	path := s.dbPath + "-wal"
 	require.GreaterOrEqual(t, walFileSize(path), walPressureMark(cfg))
 	for _, kind := range []string{"complete", "reader_limited", "SQL_error", "unknown_contention", "unknown_no_error", "cancelled", "pressure_off", "bulk_override", "hard_cap", "already_pressure", "below_mark"} {
@@ -217,7 +217,7 @@ func TestPressureHandoffPreservesCopyAndAdmissionGuards(t *testing.T) {
 func TestPressureHandoffWakesFreshLoopAdmission(t *testing.T) {
 	s, _ := finalBackfillFixture(t)
 	path := s.dbPath + "-wal"
-	cfg := walReclaimConfig{thresholdBytes: 3 << 20, ceilingBytes: 64 << 20, readerWait: defaultWALReclaimReaderWait, truncateBudget: walReclaimTruncateBudget}
+	cfg := walReclaimConfig{thresholdBytes: 6 << 20, ceilingBytes: 64 << 20, readerWait: defaultWALReclaimReaderWait, truncateBudget: walReclaimTruncateBudget}
 	require.Less(t, walFileSize(path), walPressureMark(cfg))
 	wake := make(chan struct{}, 1)
 	s.walReclaimWake.Store(&wake)
