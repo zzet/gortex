@@ -1,6 +1,7 @@
 package indexer
 
 import (
+	"strings"
 	"time"
 
 	"go.uber.org/zap"
@@ -24,6 +25,18 @@ func stagePriorDeclarations(stages []*incrementalBatchStage) map[string]resolver
 			continue
 		}
 		prior[stage.graphPath] = resolver.DeclarationSurfaceOf(stage.priorNodes)
+	}
+	return prior
+}
+
+// deletedGoDeclarations returns what the deleted Go files declared: calls in
+// other files depend on it without naming it.
+func deletedGoDeclarations(stages []*incrementalBatchStage) map[string]resolver.DeclarationSurface {
+	prior := map[string]resolver.DeclarationSurface{}
+	for _, stage := range stages {
+		if strings.HasSuffix(stage.graphPath, ".go") {
+			prior[stage.graphPath] = resolver.DeclarationSurfaceOf(stage.priorNodes)
+		}
 	}
 	return prior
 }

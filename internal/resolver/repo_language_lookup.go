@@ -218,6 +218,14 @@ func (r *Resolver) warmRepoLanguageNameCache(pending []*graph.Edge) (groupCount 
 		if receiverType := edgeReceiverType(edge); receiverType != "" {
 			addResolverLookupName(groups, scope, languages, receiverType, true)
 		}
+		if language == "go" {
+			// A call through a field looks the field up. The page may have
+			// read its name for a bare reference, without the fields.
+			field, _ := edge.Meta["recv_field"].(string)
+			addResolverLookupName(groups, scope, languages, field, true)
+			function, _ := goReceiverFunc(edge)
+			addResolverLookupName(groups, scope, languages, function, true)
+		}
 	}
 
 	ordered := make([]resolverNameLookupScope, 0, len(groups))

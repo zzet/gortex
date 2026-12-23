@@ -559,8 +559,7 @@ func TestCrossRepoResolveFilesAndIncoming_BuildsDirectoryIndexForImportFallback(
 
 // The cross-repo name-only fallback never lands a Python attribute call on an
 // object (`d.get()`, marked py_object_receiver by the extractor) on a free
-// function; unmarked calls — a module-qualified Python call, Go's
-// `pkg.Func()` — keep binding as before.
+// function; an unmarked, module-qualified Python call keeps binding as before.
 func TestCrossRepoResolveAll_PythonObjectMethodCallSkipsFunctions(t *testing.T) {
 	cases := []struct {
 		name, ext, lang string
@@ -569,7 +568,6 @@ func TestCrossRepoResolveAll_PythonObjectMethodCallSkipsFunctions(t *testing.T) 
 	}{
 		{"python object receiver", ".py", "python", map[string]any{"py_object_receiver": true}, false},
 		{"python module receiver", ".py", "python", nil, true},
-		{"go package call", ".go", "go", nil, true},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

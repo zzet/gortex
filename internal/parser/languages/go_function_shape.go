@@ -173,7 +173,7 @@ func emitGoChannelOps(ownerID string, body *sitter.Node, src []byte, filePath st
 			// alternative — name-pattern heuristics — has worse
 			// precision than just leaving the gap. Tracked as a
 			// v1 limitation; a future pass that threads
-			// paramsByFunc into the channel walker can filter
+			// the scoped types into the channel walker can filter
 			// range RHSes by chan-typed variables only.
 		}
 		return true

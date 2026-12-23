@@ -18,6 +18,7 @@ import (
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
 	"github.com/zzet/gortex/internal/parser"
+	"github.com/zzet/gortex/internal/parser/languages"
 	"github.com/zzet/gortex/internal/search"
 )
 
@@ -110,9 +111,15 @@ func TestCarryStaleExtractorVersionsKeepsExactlyTheStoredStaleness(t *testing.T)
 // the current versions for the whole repository, so the next reconcile
 // believed the other files current and never restaged them.
 func TestScopedWarmStartLeavesStaleLanguageForTheNextReconcile(t *testing.T) {
+	// Python, because the latest bump of Go restates its files.
+	registry := func() *parser.Registry {
+		reg := parser.NewRegistry()
+		reg.Register(languages.NewPythonExtractor())
+		return reg
+	}
 	root := t.TempDir()
 	for i := range 4 {
-		writeFile(t, filepath.Join(root, fmt.Sprintf("f%d.go", i)), fmt.Sprintf("package sample\n\nfunc F%d() {}\n", i))
+		writeFile(t, filepath.Join(root, fmt.Sprintf("f%d.py", i)), fmt.Sprintf("def f%d():\n    pass\n", i))
 	}
 	entry := config.RepoEntry{Path: root, Name: "repo"}
 	cm := newTestConfigManager(t)
@@ -121,7 +128,7 @@ func TestScopedWarmStartLeavesStaleLanguageForTheNextReconcile(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, store.Close()) })
 
-	seed := NewMultiIndexer(graph.Store(store), newTestRegistry(), search.NewNull(), cm, zap.NewNop())
+	seed := NewMultiIndexer(graph.Store(store), registry(), search.NewNull(), cm, zap.NewNop())
 	_, err = seed.IndexAll()
 	require.NoError(t, err)
 	seedIdx := seed.GetIndexer("repo")
@@ -132,19 +139,19 @@ func TestScopedWarmStartLeavesStaleLanguageForTheNextReconcile(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, found)
 	older := extractorVersionsSnapshot()
-	older["go"]--
-	require.GreaterOrEqual(t, older["go"], extractorRestateVersions["go"], "a plain bump, not a restating one")
+	older["python"]--
+	require.GreaterOrEqual(t, older["python"], extractorRestateVersions["python"], "a plain bump, not a restating one")
 	encoded, err := json.Marshal(older)
 	require.NoError(t, err)
 	state.ExtractorVersions = string(encoded)
 	require.NoError(t, store.SetRepoIndexState(state))
 
-	changed := filepath.Join(root, "f0.go")
-	writeFile(t, changed, "package sample\n\nfunc F0() { F1() }\n")
+	changed := filepath.Join(root, "f0.py")
+	writeFile(t, changed, "def f0():\n    f1()\n")
 	later := time.Now().Add(time.Minute)
 	require.NoError(t, os.Chtimes(changed, later, later))
 
-	warm := NewMultiIndexer(graph.Store(store), newTestRegistry(), search.NewNull(), cm, zap.NewNop())
+	warm := NewMultiIndexer(graph.Store(store), registry(), search.NewNull(), cm, zap.NewNop())
 	_, err = warm.ReconcileRepoCtx(t.Context(), entry, prior)
 	require.NoError(t, err)
 	idx := warm.GetIndexer("repo")
@@ -153,13 +160,13 @@ func TestScopedWarmStartLeavesStaleLanguageForTheNextReconcile(t *testing.T) {
 
 	state, _, err = store.GetRepoIndexState(seedIdx.repoPrefix)
 	require.NoError(t, err)
-	assert.Contains(t, ExtractorVersionStaleLangs(state.ExtractorVersions), "go",
-		"the scoped pass restaged one file, so Go must stay stale")
+	assert.Contains(t, ExtractorVersionStaleLangs(state.ExtractorVersions), "python",
+		"the scoped pass restaged one file, so Python must stay stale")
 
-	next := NewMultiIndexer(graph.Store(store), newTestRegistry(), search.NewNull(), cm, zap.NewNop())
+	next := NewMultiIndexer(graph.Store(store), registry(), search.NewNull(), cm, zap.NewNop())
 	res, err := next.ReconcileRepoCtx(t.Context(), entry, idx.FileMtimes())
 	require.NoError(t, err)
-	assert.GreaterOrEqual(t, res.StaleFileCount, 3, "the untouched Go files are restaged under the current extractor")
+	assert.GreaterOrEqual(t, res.StaleFileCount, 3, "the untouched files are restaged under the current extractor")
 	state, _, err = store.GetRepoIndexState(seedIdx.repoPrefix)
 	require.NoError(t, err)
 	assert.Empty(t, ExtractorVersionStaleLangs(state.ExtractorVersions), "the whole-root restage records the current versions")

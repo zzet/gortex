@@ -631,21 +631,20 @@ func TestInferImplements_EmptyInterface(t *testing.T) {
 	assert.Equal(t, 0, added)
 }
 
-func TestResolveAll_PackageQualifiedFunctionCall(t *testing.T) {
+// The Go extractor emits pkg.Func() with the package's import path. A member
+// call without one is on a value, so it is never a package function: on two
+// large repositories none of 1,172 such bindings was right.
+func TestResolveAll_GoMemberCallIsNoFunction(t *testing.T) {
 	g := graph.New()
-	// Caller in languages package calls parser.ParseFile — dispatched as "*.ParseFile"
 	g.AddNode(&graph.Node{ID: "internal/parser/languages/golang.go::GoExtractor.Extract", Kind: graph.KindMethod, Name: "Extract", FilePath: "internal/parser/languages/golang.go", Language: "go"})
 	g.AddNode(&graph.Node{ID: "internal/parser/treesitter.go::ParseFile", Kind: graph.KindFunction, Name: "ParseFile", FilePath: "internal/parser/treesitter.go", Language: "go"})
-
-	// This is how the Go extractor encodes pkg.Func() calls: "unresolved::*.ParseFile"
 	callEdge := &graph.Edge{From: "internal/parser/languages/golang.go::GoExtractor.Extract", To: "unresolved::*.ParseFile", Kind: graph.EdgeCalls, FilePath: "internal/parser/languages/golang.go", Line: 94}
 	g.AddEdge(callEdge)
 
-	r := New(g)
-	stats := r.ResolveAll()
+	stats := New(g).ResolveAll()
 
-	assert.Equal(t, 1, stats.Resolved)
-	assert.Equal(t, "internal/parser/treesitter.go::ParseFile", callEdge.To)
+	assert.Zero(t, stats.Resolved)
+	assert.Equal(t, "unresolved::*.ParseFile", callEdge.To)
 }
 
 func TestResolveMethodCall_TypeAware(t *testing.T) {
@@ -943,12 +942,11 @@ func TestResolveFileAndIncomingResolvesPlainCallWithoutGraphWideScan(t *testing.
 		"a plain call must resolve without graph-wide directory enumeration")
 }
 
-// TestResolveMethodCall_ImportReachabilityFilter exercises Pass 0:
-// when two methods named "Register" exist in different packages and
-// only one of those packages is imported by the caller's file, the
-// resolver must pick the imported package's method — not the
-// alphabetically-first one across the whole graph (which was the
-// original RegisterAll → OverlayManager.Register bug).
+// TestResolveMethodCall_ImportReachabilityFilter: a call on a receiver of
+// unknown type does not go to a method for the only reason that its package,
+// alone among those that have one of that name, is imported. Such a guess was
+// wrong far more often than right on the repositories measured (2,339 to 93 on
+// the largest): the receiver is mostly of another package's type.
 func TestResolveMethodCall_ImportReachabilityFilter(t *testing.T) {
 	g := graph.New()
 
@@ -980,9 +978,7 @@ func TestResolveMethodCall_ImportReachabilityFilter(t *testing.T) {
 		FilePath: "pkg/parser/languages/register.go", Line: 3,
 	})
 
-	// Unresolved method call without receiver_type — exercises the
-	// fallback path. With Pass 0 in place, only Registry.Register
-	// survives the reachability filter.
+	// A method call without receiver_type.
 	callEdge := &graph.Edge{
 		From:     "pkg/parser/languages/register.go::RegisterAll",
 		To:       "unresolved::*.Register",
@@ -995,9 +991,8 @@ func TestResolveMethodCall_ImportReachabilityFilter(t *testing.T) {
 	r := New(g)
 	stats := r.ResolveAll()
 
-	assert.Equal(t, 1, stats.Resolved)
-	assert.Equal(t, "pkg/parser/registry.go::Registry.Register", callEdge.To,
-		"reachability filter should pick the imported package's method")
+	assert.Zero(t, stats.Resolved)
+	assert.Equal(t, "unresolved::*.Register", callEdge.To)
 }
 
 // TestResolveMethodCall_AmbiguousUntypedStaysUnresolved covers the locality
@@ -1065,9 +1060,12 @@ func TestResolveMethodCall_InterfaceDispatchFanOut(t *testing.T) {
 	g.AddNode(&graph.Node{
 		ID: "pkg/notifier.go::Notifier", Kind: graph.KindInterface, Name: "Notifier",
 		FilePath: "pkg/notifier.go", Language: "go",
+		Meta: map[string]any{"methods": []string{"Notify"}},
 	})
 
 	// Two implementations of Notify in the same package as the caller.
+	g.AddNode(&graph.Node{ID: "pkg/email.go::EmailNotifier", Kind: graph.KindType, Name: "EmailNotifier", FilePath: "pkg/email.go", Language: "go"})
+	g.AddNode(&graph.Node{ID: "pkg/sms.go::SMSNotifier", Kind: graph.KindType, Name: "SMSNotifier", FilePath: "pkg/sms.go", Language: "go"})
 	g.AddNode(&graph.Node{
 		ID: "pkg/email.go::EmailNotifier.Notify", Kind: graph.KindMethod, Name: "Notify",
 		FilePath: "pkg/email.go", Language: "go",

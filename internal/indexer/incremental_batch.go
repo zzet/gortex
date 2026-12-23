@@ -3575,6 +3575,7 @@ func (idx *Indexer) evictDeletedFilesBatchedWithCallers(
 		if err != nil {
 			return nodesRemoved, edgesRemoved, parked, renamedCallers, err
 		}
+		markerBatch.recordDeferredResolverEvidence(idx.resolver.EvidenceScoping(), graphPaths, deletedGoDeclarations(stages), nil)
 		for _, priorNodes := range nodesByFile {
 			for _, node := range priorNodes {
 				if node == nil {
