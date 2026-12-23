@@ -82,3 +82,29 @@ func TestSaveLinksTheArgumentsOfWaitingCalls(t *testing.T) {
 		}
 	}
 }
+
+// A function may use a variable, a function or a builtin next to a member of
+// that name. Saves keep the two apart: neither takes the link of the other, and
+// that one stays open does not keep the other open.
+func TestSavesKeepMembersApartFromBareNames(t *testing.T) {
+	const use = "package use\n\nimport \"example.org/missing\"\n\nfunc Use(key string, ids []int) {\n\tx := missing.New()\n\tids = append(ids, 1)\n\tx.append(ids)\n\tshow(x.key)\n\tshow(key); show(x.key)\n}\n\nfunc show(s string) {}\n\nfunc help() {}\n"
+	const edit = "\nfunc Edit(key string) {\n\tx := missing.New()\n\tx.help()\n\tshow(key)\n}\n"
+	const edited = "\nfunc Edit(key string) {\n\tx := missing.New()\n\tx.help()\n\tshow(x.key)\n\thelp()\n}\n"
+	const lists = "package use\n\ntype one struct{}\n\nfunc (one) help() {}\n\ntype two struct{}\n\nfunc (two) help() {}\n"
+	r := newLinkRepo(t, map[string]string{"go.mod": "module example.test/use\n\ngo 1.24\n", "use.go": use + edit, "lists.go": lists})
+	for _, saved := range []string{"", use + edit + "\nfunc Added() {}\n", use + edited, use + edit} {
+		if saved != "" {
+			r.save(map[string]string{"use.go": saved})
+		}
+		r.requireEdge("repo/use.go::Use -reads-> repo/use.go::Use#param:key")
+		r.requireEdge("repo/use.go::Use -reads-> unresolved::*.key")
+		r.requireEdge("repo/use.go::Use -calls-> repo::builtin::go::append")
+		r.requireEdge("repo/use.go::Use -calls-> unresolved::*.append")
+		r.requireEdge("repo/use.go::Edit -calls-> unresolved::*.help")
+		if saved == use+edited {
+			r.requireEdge("repo/use.go::Edit -reads-> unresolved::*.key")
+			r.requireEdge("repo/use.go::Edit -calls-> repo/use.go::help")
+		}
+		r.requireFresh()
+	}
+}
