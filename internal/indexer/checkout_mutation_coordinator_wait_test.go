@@ -40,6 +40,27 @@ func TestCheckoutMutationWaitsForItsCoordinatorToRegister(t *testing.T) {
 	}
 }
 
+// A new batch waits the same way. Recovery of an interrupted one does not
+// (TestCheckoutPhysicalBatchProofAndCoordinatorRefusal).
+func TestCheckoutPhysicalBatchWaitsForItsCoordinatorToRegister(t *testing.T) {
+	f, c, l := newCheckoutMutationFixture(t)
+	requested := observeMutationActivation(t)
+	l.coordMu.Lock()
+	delete(l.coordinators, f.checkoutID)
+	l.coordMu.Unlock()
+	go func() {
+		time.Sleep(200 * time.Millisecond)
+		l.coordMu.Lock()
+		l.coordinators[f.checkoutID] = c
+		l.coordMu.Unlock()
+	}()
+	m, _ := beginTestPhysicalBatch(t, f, l)
+	m.Close()
+	if got := requested(); len(got) != 1 || got[0] != f.checkoutID {
+		t.Fatalf("activation requests = %v, want one for %s", got, f.checkoutID)
+	}
+}
+
 // observeMutationActivation replaces the activation a coordinator-less
 // mutation asks for with a recorder, for the test's duration.
 func observeMutationActivation(t *testing.T) func() []string {

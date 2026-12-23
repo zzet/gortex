@@ -50,6 +50,16 @@ func freezePhysicalBatchRoute(t testing.TB, f *realCheckoutMutationFixture, rout
 // the replacement coordinator to publish before the test releases its gate.
 func startGatedPhysicalBatchRoute(t testing.TB, f *realCheckoutMutationFixture, route string) func() {
 	t.Helper()
+	open := startDormantPhysicalBatchRoute(t, f, route)
+	require.True(t, f.srv.lifecycle.ActivateCheckout(f.checkoutID, "physical batch fixture"))
+	awaitPhysicalBatchCoordinator(t, f)
+	return open
+}
+
+// A restarted daemon knows the checkout but has no coordinator for it: the
+// first request that uses the worktree has to bring one up.
+func startDormantPhysicalBatchRoute(t testing.TB, f *realCheckoutMutationFixture, route string) func() {
+	t.Helper()
 	ctx := t.Context()
 	catalog := f.store.Catalog()
 	active, found, err := catalog.GetCheckoutRoute(ctx, f.checkoutID)
@@ -89,8 +99,8 @@ func startGatedPhysicalBatchRoute(t testing.TB, f *realCheckoutMutationFixture, 
 	t.Cleanup(f.srv.DrainBackground)
 	f.srv.lifecycle = fresh
 	require.NoError(t, fresh.RegisterRepositoryOwner(ctx, active.GraphID))
-	require.True(t, fresh.ActivateCheckout(f.checkoutID, "physical batch fixture"))
-	awaitPhysicalBatchCoordinator(t, f)
+	_, registered := fresh.CheckoutPropagationStats(f.checkoutID)
+	require.False(t, registered, "the restarted checkout is not dormant")
 	current, found, err := catalog.GetCheckoutRoute(ctx, f.checkoutID)
 	require.NoError(t, err)
 	require.Equal(t, route != "cold", found)
