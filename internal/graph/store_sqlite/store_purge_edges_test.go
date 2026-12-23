@@ -97,15 +97,16 @@ func TestPurgeRepo_EdgeDeletePlansAreBounded(t *testing.T) {
 				tx, err := s.writerDB.Begin()
 				require.NoError(t, err)
 				defer tx.Rollback() //nolint:errcheck // rollback after commit is a no-op
+				writeTextEdges(t, tx)
 				for i := range count {
 					id := strconv.Itoa(i)
 					_, err := tx.Exec(`INSERT INTO nodes (id, kind, name, file_path, repo_prefix) VALUES (?, 'function', 'A', 'a.go', 'repoA')`, id)
 					require.NoError(t, err)
-					_, err = tx.Exec(`INSERT INTO edges (from_id, to_id, kind) VALUES (?, 'other', 'calls')`, id)
+					_, err = tx.Exec(`INSERT INTO edges_text (from_id, to_id, kind) VALUES (?, 'other', 'calls')`, id)
 					require.NoError(t, err)
 				}
 				_, err = tx.Exec(`WITH RECURSIVE n(i) AS (VALUES(0) UNION ALL SELECT i+1 FROM n WHERE i+1 < ?)
-INSERT INTO edges (id, from_id, to_id, kind, line)
+INSERT INTO edges_text (id, from_id, to_id, kind, line)
 SELECT 100000+i*3, 'other', CASE WHEN i >= ?2-?3 AND i < 2*?2-?3 THEN 'kept' ELSE '0' END, 'calls', i FROM n`, edgeCount, purgeEdgeChunkRows, count)
 				require.NoError(t, err)
 				require.NoError(t, tx.Commit())

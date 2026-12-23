@@ -120,7 +120,7 @@ WITH touched(id) AS (
     WHERE node.kind = ?
       AND NOT EXISTS (
           SELECT 1 FROM edges AS owner
-          WHERE owner.to_id = node.id AND owner.kind IN (?, ?)
+          WHERE owner.to_key = (SELECT key FROM symbol_ids WHERE text = node.id) AND owner.kind IN (?, ?)
             AND owner.view_gen = ?
       )
 )`
@@ -172,17 +172,17 @@ DELETE FROM nodes WHERE id IN (SELECT id FROM orphan) AND view_gen = ?`,
 // deleteEdgesIncidentToSetTx deletes the edges of generation viewGen whose
 // source or target is in the id set named setName, which cte (a WITH clause
 // bound by cteArgs) defines. It issues one DELETE per endpoint column: an
-// `from_id IN set OR to_id IN set` predicate is planned as a scan of every edge
+// `from IN set OR to IN set` predicate is planned as a scan of every edge
 // of the generation (52 s on a 946k-edge store for an empty bridge set), while
 // each single-column form is an index probe per id. The id set must not depend
 // on the edges being deleted (callers freeze such sets first), so the two
 // DELETEs remove exactly the rows of the former disjunction.
 func deleteEdgesIncidentToSetTx(tx *sql.Tx, cte, setName string, cteArgs []any, viewGen int64) (int64, error) {
 	var total int64
-	for _, column := range []string{"from_id", "to_id"} {
+	for _, column := range []string{"from_key", "to_key"} {
 		args := append(append([]any(nil), cteArgs...), viewGen)
 		removed, err := countEdgeWrite(tx.Exec(cte+`
-DELETE FROM edges WHERE `+column+` IN (SELECT id FROM `+setName+`) AND view_gen = ?`, args...))
+DELETE FROM edges WHERE `+column+` IN (SELECT key FROM symbol_ids WHERE text IN (SELECT id FROM `+setName+`)) AND view_gen = ?`, args...))
 		if err != nil {
 			return total, err
 		}

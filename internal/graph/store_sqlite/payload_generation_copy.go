@@ -251,9 +251,8 @@ func copyGenerationPayloadTx(ctx context.Context, tx *sql.Tx, from, to int64, re
 // generationCopyColumns reads a table's writable columns from the schema.
 //
 // hidden = 0 excludes both a virtual table's hidden columns and every GENERATED
-// column, which is what makes this safe on `edges` — its is_unresolved /
-// member_receiver / from_repo / to_repo_unresolved projections are VIRTUAL and
-// refuse to be written — and on the FTS5 vtables, whose `rank` and
+// column, which refuses to be written; that is what makes this safe on
+// `nodes` — its file_dir projection is VIRTUAL — and on the FTS5 vtables, whose `rank` and
 // table-named columns are hidden. Reading the list rather than naming it is
 // what keeps a column added by a later migration inside the copy without a
 // second edit here.
@@ -346,7 +345,7 @@ SELECT ` + strings.Join(projection, ", ") + ` FROM ` + table + ` WHERE ` + viewG
 const generationCopyEdgesFromSQL = `
   FROM nodes n
  CROSS JOIN edges e INDEXED BY edges_by_from
-    ON n.id = e.from_id AND n.` + viewGenColumnName + ` = e.` + viewGenColumnName + `
+    ON e.from_key = (SELECT key FROM symbol_ids WHERE text = n.id) AND n.` + viewGenColumnName + ` = e.` + viewGenColumnName + `
  WHERE n.` + viewGenColumnName + ` = ? AND n.repo_prefix = ?`
 
 func copyGenerationEdgesTx(ctx context.Context, tx *sql.Tx, from, to int64, repoPrefix string) (int64, error) {

@@ -47,14 +47,12 @@ func (s *Store) ScanUnresolvedEdgeIdentitiesBatched(
 }
 
 // unresolvedIdentityPageSQL is one keyset page of the attribution pass's
-// enumeration. The generation binds first so a pinned handle seeks into its own
-// rows; the base corpus keeps the raw rowid walk it owns.
-func unresolvedIdentityPageSQL(source, generation string, kinds int) string {
-	return `SELECT id, from_id, to_id, kind, file_path, line
-	FROM ` + source + `
-	WHERE ` + generation + ` AND id > ? AND id <= ? AND kind IN (` + inPlaceholders(kinds) + `)
-	  AND (substr(to_id, 1, 12) = 'unresolved::'
-	       OR instr(to_id, '::unresolved::') > 0)
+// enumeration.
+func unresolvedIdentityPageSQL(kinds int) string {
+	return `SELECT id, (SELECT text FROM symbol_ids WHERE key = from_key), target.text, kind,
+	       (SELECT text FROM edge_paths WHERE key = file_key), line
+	FROM ` + unresolvedEdgeSource + `
+	  AND id > ? AND id <= ? AND kind IN (` + inPlaceholders(kinds) + `)
 	ORDER BY id
 	LIMIT ?`
 }
@@ -64,13 +62,12 @@ func (s *Store) unresolvedEdgeIdentityPage(
 	after, highWater int64,
 	limit int,
 ) ([]graph.EdgeIdentity, int64, bool) {
-	source, generation := s.unresolvedScanSource(unresolvedIdentityBaseSource)
 	args := make([]any, 0, len(kinds)+4)
 	args = append(args, s.viewGen, after, highWater)
 	args = append(args, toAnyArgs(kinds)...)
 	args = append(args, limit)
 	rows, release, err := s.queryReadOrActiveBulk(
-		context.Background(), unresolvedIdentityPageSQL(source, generation, len(kinds)), args...)
+		context.Background(), unresolvedIdentityPageSQL(len(kinds)), args...)
 	if err != nil {
 		panicOnFatal(err)
 		return nil, after, false
@@ -297,6 +294,14 @@ func updateSQLiteUnresolvedTargetsTxLimited(
 		variableLimit = &fallback
 	}
 
+	targets := newEdgeTextSet()
+	for _, mutation := range mutations {
+		targets.add(mutation.newTo)
+	}
+	targetKeys, err := targets.intern(context.Background(), tx, "symbol_ids", false)
+	if err != nil {
+		return 0, 0, nil, err
+	}
 	rowLimit := batchRowsForVariableLimit(
 		*variableLimit, unresolvedTargetUpdateParamsPerRow, reindexRowMaxChunkSize,
 	)
@@ -310,7 +315,7 @@ func updateSQLiteUnresolvedTargetsTxLimited(
 			argStart := len(args)
 			args = append(args,
 				mutation.oldKey.fromID, mutation.oldKey.toID, mutation.oldKey.kind,
-				mutation.oldKey.filePath, mutation.oldKey.line, mutation.newTo,
+				mutation.oldKey.filePath, mutation.oldKey.line, targetKeys[mutation.newTo],
 			)
 			rowBytes := sqliteBoundArgsBytes(args[argStart:])
 			if rowCount > 0 && argBytes+rowBytes > sqliteBatchMaxBoundBytes {
@@ -361,25 +366,26 @@ var _ graph.UnresolvedEdgeTargetBatchReindexer = (*Store)(nil)
 
 // unresolvedTargetMatchSQL stages the retargets of rowCount edges by exact old
 // identity (edge_update_matches.go). It binds the patch rows (old_from_id,
-// old_to_id, kind, file_path, line, new_to_id) and one trailing generation.
+// old_to_id, kind, file_path, line, new_to_key) and one trailing generation.
+// New targets are real nodes (sqliteUnresolvedTargetMutations).
 // The former UPDATE OR IGNORE ... FROM patch was reordered under tiny stale
 // sqlite_stat1 into a scan of the identity index of every generation. Old
 // identities are unique per chunk (sqliteUnresolvedTargetMutations).
 func unresolvedTargetMatchSQL(rowCount int) string {
-	return `WITH patch(old_from_id, old_to_id, kind, file_path, line, new_to_id) AS (VALUES ` +
+	return `WITH patch(old_from_id, old_to_id, kind, file_path, line, new_to_key) AS (VALUES ` +
 		multiValues(rowCount, unresolvedTargetUpdateParamsPerRow) + `)
-	INSERT INTO temp.edge_update_matches(edge_id, to_id)
-	SELECT e.id, p.new_to_id
+	INSERT INTO temp.edge_update_matches(edge_id, to_key, is_unresolved)
+	SELECT e.id, p.new_to_key, 0
 	FROM patch AS p
-	CROSS JOIN edges AS e INDEXED BY sqlite_autoindex_edges_1
-	  ON e.from_id = p.old_from_id
-	 AND e.to_id = p.old_to_id
+	CROSS JOIN edges AS e INDEXED BY edges_by_from_line_kind
+	  ON e.from_key = (SELECT key FROM symbol_ids WHERE text = p.old_from_id)
+	 AND e.to_key = (SELECT key FROM symbol_ids WHERE text = p.old_to_id)
 	 AND e.kind = p.kind
-	 AND e.file_path = p.file_path
+	 AND e.file_key = (SELECT key FROM edge_paths WHERE text = p.file_path)
 	 AND e.line = p.line
 	 AND e.view_gen = ?`
 }
 
 // unresolvedTargetApplySQL retargets the staged edges. A retarget onto an
 // identity that already exists is ignored and repaired by the caller.
-var unresolvedTargetApplySQL = edgeUpdateMatchApplySQL("UPDATE OR IGNORE", "to_id")
+var unresolvedTargetApplySQL = edgeUpdateMatchApplySQL("UPDATE OR IGNORE", "to_key", "is_unresolved")

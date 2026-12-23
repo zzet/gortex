@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"math"
 	"path/filepath"
+	"slices"
+	"strings"
 )
 
 // Chunked conversion of nodes and edges to a new layout.
@@ -155,41 +157,87 @@ func graphRowIndex(table string) (name, ddl string) {
 
 func graphRebuiltTable(table string) string { return table + "_conversion" }
 
-// generationFirstLayout stores the rows as they are, with the generation
-// leading the node primary key and the edge dedup constraint.
-type generationFirstLayout struct{}
+// compactEdgeLayout stores node rows as they are, with the generation leading
+// their primary key, and edge rows with keys in place of their texts
+// (edge_dictionary.go).
+type compactEdgeLayout struct{}
 
-func (generationFirstLayout) name() string { return "generation_first" }
+func (compactEdgeLayout) name() string { return "compact_edges" }
 
-func (generationFirstLayout) created(db schemaColumnDB, table string) (bool, error) {
+func (compactEdgeLayout) created(db schemaColumnDB, table string) (bool, error) {
 	if table == "nodes" {
 		return schemaProbe(db, `SELECT EXISTS(SELECT 1 FROM pragma_table_info('nodes') WHERE name = ? AND pk = 1)`, viewGenColumnName)
 	}
-	return schemaProbe(db, `SELECT EXISTS(
-SELECT 1 FROM pragma_index_list('edges') AS il
-JOIN pragma_index_info(il.name) AS ii
-WHERE il.origin = 'u' AND ii.seqno = 0 AND ii.name = ?)`, viewGenColumnName)
+	text, err := textEdges(db)
+	return !text, err
 }
 
-func (generationFirstLayout) create(db schemaColumnDB, table, rebuilt string) error {
+func (compactEdgeLayout) create(db schemaColumnDB, table, rebuilt string) error {
 	if table == "nodes" {
 		return createRebuiltNodes(db, rebuilt)
 	}
-	return createRebuiltEdges(db, rebuilt)
+	for _, dictionary := range edgeDictionaryTables {
+		if _, err := db.Exec(`DROP TABLE IF EXISTS ` + dictionary.name); err != nil {
+			return err
+		}
+	}
+	_, err := db.Exec(edgeDictionarySchemaSQL + `CREATE TABLE ` + rebuilt + edgesTableBody)
+	return err
 }
 
-func (generationFirstLayout) copyRows(ctx context.Context, tx *sql.Tx, table, rebuilt string, rows graphRowRange) (int64, error) {
-	columns, err := sharedCopyColumns(tx, table, rebuilt)
-	if err != nil {
-		return 0, err
-	}
+func (compactEdgeLayout) copyRows(ctx context.Context, tx *sql.Tx, table, rebuilt string, rows graphRowRange) (int64, error) {
 	index, _ := graphRowIndex(table)
+	source := table + ` INDEXED BY ` + index
 	where, args := rows.where()
-	result, err := tx.ExecContext(ctx, copyGraphRowsSQL(table+` INDEXED BY `+index, rebuilt, columns, viewGenColumnName, "id", where), args...)
+	copyRows := ``
+	if table == "nodes" {
+		columns, err := sharedCopyColumns(tx, table, rebuilt)
+		if err != nil {
+			return 0, err
+		}
+		copyRows = copyGraphRowsSQL(source, rebuilt, columns, viewGenColumnName, "id", where)
+	} else {
+		// New texts are numbered in order of first use, as a writer does.
+		for _, ddl := range []string{
+			`INSERT INTO symbol_ids(text) SELECT text FROM (
+    SELECT from_id AS text, 2 * min(id) AS first FROM ` + source + ` WHERE ` + where + ` GROUP BY 1
+    UNION ALL
+    SELECT to_id, 2 * min(id) + 1 FROM ` + source + ` WHERE ` + where + ` GROUP BY 1) AS used
+WHERE NOT EXISTS (SELECT 1 FROM symbol_ids AS known WHERE known.text = used.text)
+GROUP BY text ORDER BY min(first)`,
+			`INSERT INTO edge_paths(text) SELECT text FROM (
+    SELECT file_path AS text, min(id) AS first FROM ` + source + ` WHERE ` + where + ` GROUP BY 1) AS used
+WHERE NOT EXISTS (SELECT 1 FROM edge_paths AS known WHERE known.text = used.text)
+ORDER BY first`,
+		} {
+			bound := args
+			if strings.Count(ddl, `view_gen = ?`) == 2 {
+				bound = slices.Concat(args, args)
+			}
+			if _, err := tx.ExecContext(ctx, ddl, bound...); err != nil {
+				return 0, err
+			}
+		}
+		copyRows = compactEdgeCopySQL(source, rebuilt, where)
+	}
+	result, err := tx.ExecContext(ctx, copyRows, args...)
 	if err != nil {
 		return 0, err
 	}
 	return result.RowsAffected()
+}
+
+// compactEdgeCopySQL copies rows of a text edges table whose texts the
+// dictionaries already hold. A text without a key is NULL, which the table
+// refuses.
+func compactEdgeCopySQL(source, rebuilt, where string) string {
+	return `INSERT INTO ` + rebuilt + `(id, view_gen, from_key, to_key, kind, file_key, line, confidence, confidence_label,
+    origin, tier, cross_repo, is_unresolved, resolve_terminal, resolve_terminal_reason, semantic_source, meta)
+SELECT id, view_gen,
+       (SELECT key FROM symbol_ids WHERE text = from_id), (SELECT key FROM symbol_ids WHERE text = to_id), kind,
+       (SELECT key FROM edge_paths WHERE text = file_path), line, confidence, confidence_label,
+       origin, tier, cross_repo, is_unresolved, resolve_terminal, resolve_terminal_reason, semantic_source, meta
+FROM ` + source + ` WHERE ` + where + ` ORDER BY id`
 }
 
 func schemaProbe(db schemaColumnDB, query string, args ...any) (bool, error) {
@@ -208,7 +256,7 @@ func schemaProbe(db schemaColumnDB, query string, args ...any) (bool, error) {
 }
 
 // currentGraphLayout is the layout schema version currentSchemaVersion stores.
-var currentGraphLayout graphLayout = generationFirstLayout{}
+var currentGraphLayout graphLayout = compactEdgeLayout{}
 
 // graphConversionPending reports whether either graph table still has to be
 // copied into layout.
@@ -267,6 +315,11 @@ func beginGraphConversion(tx *sql.Tx, layout graphLayout, from, version int) err
 		if _, err := tx.Exec(`DROP TABLE IF EXISTS ` + table); err != nil {
 			return err
 		}
+	}
+	// A table cannot take another's name while a view refers to it. Open creates
+	// the view again.
+	if _, err := tx.Exec(`DROP VIEW IF EXISTS edges_text`); err != nil {
+		return err
 	}
 	for _, ddl := range graphConversionDDL {
 		if _, err := tx.Exec(ddl); err != nil {
@@ -505,7 +558,14 @@ func (c *graphConverter) checkpoint() error {
 }
 
 // tx runs one transaction and folds what it wrote into the store.
-func (c *graphConverter) tx(run func(*sql.Tx) error) error {
+func (c *graphConverter) tx(run func(*sql.Tx) error) (err error) {
+	defer func() {
+		// A stop rolls the transaction back on its own, and the next use of it can
+		// find that out before it looks at the context.
+		if errors.Is(err, sql.ErrTxDone) && c.ctx.Err() != nil {
+			err = c.ctx.Err()
+		}
+	}()
 	tx, err := c.conn.BeginTx(c.ctx, nil)
 	if err != nil {
 		return err

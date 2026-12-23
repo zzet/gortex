@@ -245,10 +245,10 @@ func planOfUnbound(t *testing.T, s *Store, query string) string {
 	return strings.Join(out, " | ")
 }
 
-// sqlParamCount is the number of parameters a statement takes: the largest
-// ?N, or the number of bare ? outside string literals.
+// sqlParamCount is the number of parameters a statement takes: a bare ? outside
+// string literals takes the number after the largest one so far.
 func sqlParamCount(query string) int {
-	maxN, bare := 0, 0
+	maxN := 0
 	inString := false
 	for i := 0; i < len(query); i++ {
 		c := query[i]
@@ -268,17 +268,17 @@ func sqlParamCount(query string) int {
 		if j > i+1 {
 			maxN = max(maxN, n)
 		} else {
-			bare++
+			maxN++
 		}
 		i = j - 1
 	}
-	return max(maxN, bare)
+	return maxN
 }
 
 // starvedStats are the sqlite_stat1 rows of a store fresh from a whole index,
 // as dumped before its first edit (all of them).
 var starvedStats = [][3]string{
-	{"edges", "edges_by_kind", "2286357 501"},
+	{"edges", "edges_by_kind", "2286357 1001 501"},
 	{"nodes", "nodes_by_kind", "392261 501 501"},
 	{"nodes", "nodes_go_receiver_type", "4681 1001 17 1 1"},
 }

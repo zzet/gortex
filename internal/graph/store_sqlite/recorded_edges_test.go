@@ -80,7 +80,7 @@ func TestRecordedEdgesAtPlanLock(t *testing.T) {
 			paths := []any{"pkg/f0.go", "pkg/f2.go"}
 			q := recordedEdgesAtPrefix + inPlaceholders(len(paths)) + recordedAtSuffix
 			plan := strings.Join(explainOnConn(t, ctx, conn, q, append(paths, generation)...), "\n")
-			if !strings.Contains(plan, "USING INDEX edges_by_file (file_path=? AND view_gen=?)") {
+			if !strings.Contains(plan, "USING INDEX edges_by_file (view_gen=? AND file_key=?)") {
 				t.Errorf("generation %d: plan does not seek edges_by_file:\n%s", generation, plan)
 			}
 			for _, bad := range []string{"SCAN edges", "edges_by_generation"} {

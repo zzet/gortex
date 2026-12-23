@@ -62,8 +62,8 @@ func (s *Store) EvictConfigNodesByIDs(ids []string) (nodesRemoved, edgesRemoved 
 		args = append(args, s.viewGen)
 		configIDs := `SELECT id FROM nodes WHERE kind = ? AND id IN (` + placeholders + `) AND view_gen = ?`
 		edgeArgs := append(append([]any{}, args...), s.viewGen)
-		for _, column := range []string{"from_id", "to_id"} {
-			result, execErr := countEdgeWrite(tx.Exec(`DELETE FROM edges WHERE `+column+` IN (`+configIDs+`) AND view_gen = ?`, edgeArgs...))
+		for _, column := range []string{"from_key", "to_key"} {
+			result, execErr := countEdgeWrite(tx.Exec(`DELETE FROM edges WHERE `+column+` IN (SELECT key FROM symbol_ids WHERE text IN (`+configIDs+`)) AND view_gen = ?`, edgeArgs...))
 			if execErr != nil {
 				panicOnFatal(execErr)
 				return 0, edgesRemoved

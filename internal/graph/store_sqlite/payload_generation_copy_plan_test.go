@@ -7,7 +7,7 @@ import (
 
 func TestGenerationCopyEdgesStartsFromSelectedRepository(t *testing.T) {
 	s := openCatalogStore(t)
-	rows, err := s.db.QueryContext(t.Context(), "EXPLAIN QUERY PLAN SELECT e.from_id, e.to_id"+generationCopyEdgesFromSQL, 0, copyFixtureRepo)
+	rows, err := s.db.QueryContext(t.Context(), "EXPLAIN QUERY PLAN SELECT e.from_key, e.to_key"+generationCopyEdgesFromSQL, 0, copyFixtureRepo)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -24,7 +24,7 @@ func TestGenerationCopyEdgesStartsFromSelectedRepository(t *testing.T) {
 	if err := rows.Err(); err != nil {
 		t.Fatal(err)
 	}
-	if len(plan) != 2 || !strings.Contains(plan[0], "SEARCH n") || !strings.Contains(plan[0], "repo_prefix=?") || !strings.Contains(plan[1], "SEARCH e USING INDEX edges_by_from") || !strings.Contains(plan[1], "view_gen=? AND from_id=?") {
+	if len(plan) < 2 || !strings.Contains(plan[0], "SEARCH n") || !strings.Contains(plan[0], "repo_prefix=?") || !strings.Contains(plan[1], "SEARCH e USING INDEX edges_by_from") || !strings.Contains(plan[1], "view_gen=? AND from_key=?") {
 		t.Fatalf("copy must seek repository nodes then their generation-scoped adjacency, got %v", plan)
 	}
 }

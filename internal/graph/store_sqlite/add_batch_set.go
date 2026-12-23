@@ -31,8 +31,8 @@ const (
 	// statement retain more than 256 rows or the shared byte cap below.
 	nodeInsertMaxChunkSize = 256
 
-	edgeInsertColumns = viewGenColumnName + ", " + lookupEdgeCols
-	edgeInsertParams  = 15
+	edgeInsertColumns = viewGenColumnName + ", from_key, to_key, kind, file_key, line, confidence, confidence_label, origin, tier, cross_repo, meta, resolve_terminal, resolve_terminal_reason, semantic_source, is_unresolved"
+	edgeInsertParams  = 16
 	// The package-private compatibility writer retains the conservative shape.
 	// Edges carry half as many parameters as nodes, so the same variable and
 	// byte budgets permit twice as many rows per statement.
@@ -213,7 +213,7 @@ func appendNodeInsertArgs(args []any, viewGen int64, n *graph.Node) ([]any, erro
 	), nil
 }
 
-func appendEdgeInsertArgs(args []any, viewGen int64, e *graph.Edge) ([]any, error) {
+func appendEdgeInsertArgs(args []any, viewGen int64, e *graph.Edge, keys edgeKeys) ([]any, error) {
 	promoted, blobMeta := extractPromotedEdgeMeta(e.Meta)
 	metaBlob, err := encodeMeta(blobMeta)
 	if err != nil {
@@ -223,12 +223,25 @@ func appendEdgeInsertArgs(args []any, viewGen int64, e *graph.Edge) ([]any, erro
 	if e.CrossRepo {
 		crossRepo = 1
 	}
+	k := keys.of(e)
 	return append(args,
 		viewGen,
-		e.From, e.To, string(e.Kind), e.FilePath, e.Line,
+		k.from, k.to, string(k.kind), k.file, k.line,
 		e.Confidence, e.ConfidenceLabel, e.Origin, e.Tier,
 		crossRepo, metaBlob, promoted.resolveTerminal, promoted.resolveTerminalReason, promoted.semanticSource,
+		unresolvedFlag(e.To),
 	), nil
+}
+
+// edgeInsertReturning reports the rows an insert added, as an edgeIdentityKeys.
+const edgeInsertReturning = ` RETURNING from_key, to_key, kind, file_key, line`
+
+// unresolvedFlag is the is_unresolved value of an edge to target.
+func unresolvedFlag(target string) int64 {
+	if graph.IsUnresolvedTarget(target) {
+		return 1
+	}
+	return 0
 }
 
 func multiValues(rows, params int) string {
@@ -477,6 +490,14 @@ func insertEdgeChunksTxLimitedContext(ctx context.Context, tx *sql.Tx, viewGen i
 		variableLimit = &fallback
 	}
 
+	keys, err := internEdgeTexts(ctx, tx, edges, false)
+	if err != nil {
+		return 0, 0, insertedKeys, err
+	}
+	var texts edgeKeyTexts
+	if returnInserted {
+		texts = keys.texts()
+	}
 	rowLimit := batchRowsForVariableLimit(*variableLimit, edgeInsertParams, edgeInsertMaxChunkSize)
 	var fullStmt *sql.Stmt
 	defer func() {
@@ -502,7 +523,7 @@ func insertEdgeChunksTxLimitedContext(ctx context.Context, tx *sql.Tx, viewGen i
 				pos++
 				continue
 			}
-			candidate, appendErr := appendEdgeInsertArgs(args, viewGen, edge)
+			candidate, appendErr := appendEdgeInsertArgs(args, viewGen, edge, keys)
 			if appendErr != nil {
 				return rowsInserted, statements, insertedKeys, appendErr
 			}
@@ -521,7 +542,7 @@ func insertEdgeChunksTxLimitedContext(ctx context.Context, tx *sql.Tx, viewGen i
 
 		query := `INSERT OR IGNORE INTO edges (` + edgeInsertColumns + `) VALUES ` + multiValues(len(chunk), edgeInsertParams)
 		if returnInserted {
-			query += ` RETURNING from_id, to_id, kind, file_path, line`
+			query += edgeInsertReturning
 		}
 		statements++
 
@@ -567,13 +588,13 @@ func insertEdgeChunksTxLimitedContext(ctx context.Context, tx *sql.Tx, viewGen i
 				return rowsInserted, statements, insertedKeys, err
 			}
 			for rows.Next() {
-				var key sqliteEdgeIdentity
-				if scanErr := rows.Scan(&key.from, &key.to, &key.kind, &key.filePath, &key.line); scanErr != nil {
+				var key edgeIdentityKeys
+				if scanErr := rows.Scan(&key.from, &key.to, &key.kind, &key.file, &key.line); scanErr != nil {
 					_ = rows.Close()
 					return rowsInserted, statements, insertedKeys, scanErr
 				}
 				rowsInserted++
-				insertedKeys[key]++
+				insertedKeys[texts.identity(key)]++
 			}
 			if rowsErr := rows.Err(); rowsErr != nil {
 				_ = rows.Close()

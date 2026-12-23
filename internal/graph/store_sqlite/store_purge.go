@@ -459,12 +459,13 @@ func repoNodeIDsTxContext(ctx context.Context, tx *sql.Tx, repoPrefix string) ([
 // purgeRepoPlaceholderEdgesTxContext removes dataflow edges with node-less
 // sources recorded in the repository. The source namespace distinguishes
 // them from edges recorded by an independent repository with a nested name.
-// Both ranges can use existing indexes and cover every payload generation.
+// Naming every generation lets the delete seek an index.
 func purgeRepoPlaceholderEdgesTxContext(ctx context.Context, tx *sql.Tx, prefix string) (bool, error) {
 	res, err := tx.ExecContext(ctx, `DELETE FROM edges
-		WHERE from_id >= ? AND from_id < ?
-		AND file_path >= ? AND file_path < ?
-		AND kind IN ('arg_of', 'value_flow')`,
+		WHERE from_key IN (SELECT key FROM symbol_ids WHERE text >= ? AND text < ?)
+		AND file_key IN (SELECT key FROM edge_paths WHERE text >= ? AND text < ?)
+		AND kind IN ('arg_of', 'value_flow')
+		AND view_gen IN `+edgeGenerationsSQL,
 		prefix+"/unresolved::", prefix+"/unresolved:;", prefix+"/", prefix+"0")
 	noteTableRows("edges", res, err)
 	if err != nil {
@@ -474,6 +475,14 @@ func purgeRepoPlaceholderEdgesTxContext(ctx context.Context, tx *sql.Tx, prefix 
 	return n > 0, err
 }
 
+// edgeGenerationsSQL is a parenthesised set of the generations that hold edges, read
+// with one seek for each.
+const edgeGenerationsSQL = `(WITH RECURSIVE held(view_gen) AS (
+	SELECT MIN(view_gen) FROM edges
+	UNION ALL
+	SELECT (SELECT MIN(view_gen) FROM edges WHERE edges.view_gen > held.view_gen) FROM held WHERE held.view_gen IS NOT NULL
+) SELECT view_gen FROM held WHERE view_gen IS NOT NULL)`
+
 // purgeEdgeChunkRows bounds how many edge rows one incoming-edge DELETE
 // visits, which also bounds the rollback journal that statement builds.
 const purgeEdgeChunkRows = 10000
@@ -482,7 +491,7 @@ const purgeEdgeChunkRows = 10000
 // generation. No index serves an endpoint alone: every endpoint-keyed index
 // leads with view_gen, so an endpoint batch plans as a full table scan, and one
 // per batch made a large purge read the whole edges table again and again.
-// Edges are instead matched against a TEMP copy of ids while walking the
+// Edges are instead matched against a TEMP table of the ids' keys while walking the
 // primary key in bounded ranges, so the table is visited once and no single
 // statement holds an unbounded change set.
 //
@@ -498,10 +507,10 @@ func purgeRepoEdgesTxContext(ctx context.Context, tx *sql.Tx, ids []string) erro
 	if _, err := tx.ExecContext(ctx, `DROP TABLE IF EXISTS temp.purge_node_ids`); err != nil {
 		return err
 	}
-	if _, err := tx.ExecContext(ctx, `CREATE TEMP TABLE purge_node_ids(id TEXT PRIMARY KEY) WITHOUT ROWID`); err != nil {
+	if _, err := tx.ExecContext(ctx, `CREATE TEMP TABLE purge_node_ids(key INTEGER PRIMARY KEY)`); err != nil {
 		return err
 	}
-	insert, err := tx.PrepareContext(ctx, `INSERT OR IGNORE INTO purge_node_ids(id) VALUES (?)`)
+	insert, err := tx.PrepareContext(ctx, `INSERT OR IGNORE INTO purge_node_ids(key) SELECT key FROM symbol_ids WHERE text = ?`)
 	if err != nil {
 		return err
 	}
@@ -535,7 +544,7 @@ func purgeRepoEdgesTxContext(ctx context.Context, tx *sql.Tx, ids []string) erro
 		// lead with view_gen, and a skip-scan of them would probe every purged
 		// id in every generation again for each chunk.
 		res, err := tx.ExecContext(ctx, `DELETE FROM edges WHERE id > ? AND id <= ? AND
-			(+from_id IN (SELECT id FROM purge_node_ids) OR +to_id IN (SELECT id FROM purge_node_ids))`, lower, upper)
+			(+from_key IN (SELECT key FROM purge_node_ids) OR +to_key IN (SELECT key FROM purge_node_ids))`, lower, upper)
 		noteTableRows("edges", res, err)
 		if err != nil {
 			return err

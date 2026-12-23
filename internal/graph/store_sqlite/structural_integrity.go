@@ -14,12 +14,12 @@ const (
 	structuralExactDefaultSamples = 20
 	structuralExactMaxSamples     = 100
 	structuralAuditRepoExpr       = `COALESCE(NULLIF(n.repo_prefix, ''), 'unknown')`
-	structuralAuditReasonExpr     = `CASE WHEN instr(e.to_id, '#param:') > 0 THEN 'parameter_target' ELSE 'local_target' END`
+	structuralAuditReasonExpr     = `CASE WHEN instr((SELECT text FROM symbol_ids WHERE key = e.to_key), '#param:') > 0 THEN 'parameter_target' ELSE 'local_target' END`
 	structuralAuditOriginExpr     = `CASE WHEN trim(COALESCE(e.origin, '')) = '' THEN 'unknown' ELSE lower(substr(trim(e.origin), 1, 48)) END`
 	// The LEFT JOIN pairs generations: an edge whose source node is missing
 	// from this generation must audit as dangling, not borrow a same-id node
 	// from another generation and read as attributed.
-	structuralAuditFromSQL = ` FROM edges e LEFT JOIN nodes n ON n.id = e.from_id AND n.view_gen = e.view_gen WHERE e.kind IN (?, ?, ?, ?, ?) AND (instr(e.to_id, '#param:') > 0 OR instr(e.to_id, '#local:') > 0) AND e.view_gen = ?`
+	structuralAuditFromSQL = ` FROM edges e LEFT JOIN nodes n ON n.id = (SELECT text FROM symbol_ids WHERE key = e.from_key) AND n.view_gen = e.view_gen WHERE e.kind IN (?, ?, ?, ?, ?) AND (instr((SELECT text FROM symbol_ids WHERE key = e.to_key), '#param:') > 0 OR instr((SELECT text FROM symbol_ids WHERE key = e.to_key), '#local:') > 0) AND e.view_gen = ?`
 )
 
 var structuralAuditKinds = []any{
@@ -191,8 +191,8 @@ func (s *Store) AuditStructuralIntegrity(ctx context.Context, opts graph.Structu
 	if limit > structuralExactMaxSamples {
 		limit = structuralExactMaxSamples
 	}
-	sampleSQL := `SELECT ` + structuralAuditRepoExpr + `, e.kind, ` + structuralAuditReasonExpr + `, ` + structuralAuditOriginExpr + `, e.from_id, e.to_id, e.file_path, e.line` +
-		structuralAuditFromSQL + scopeSQL + ` ORDER BY 1, 2, 3, 4, e.from_id, e.to_id, e.file_path, e.line, e.id LIMIT ?`
+	sampleSQL := `SELECT ` + structuralAuditRepoExpr + `, e.kind, ` + structuralAuditReasonExpr + `, ` + structuralAuditOriginExpr + `, (SELECT text FROM symbol_ids WHERE key = e.from_key), (SELECT text FROM symbol_ids WHERE key = e.to_key), (SELECT text FROM edge_paths WHERE key = e.file_key), e.line` +
+		structuralAuditFromSQL + scopeSQL + ` ORDER BY 1, 2, 3, 4, (SELECT text FROM symbol_ids WHERE key = e.from_key), (SELECT text FROM symbol_ids WHERE key = e.to_key), (SELECT text FROM edge_paths WHERE key = e.file_key), e.line, e.id LIMIT ?`
 	args := structuralAuditArgs(s.viewGen, scopeArgs)
 	args = append(args, limit+1)
 	rows, err = s.db.QueryContext(ctx, sampleSQL, args...)

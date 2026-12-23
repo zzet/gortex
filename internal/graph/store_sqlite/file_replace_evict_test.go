@@ -39,7 +39,7 @@ func tableRows(t *testing.T, db *sql.DB, columns, table string) []string {
 // edgeOrder lists the edges by row id, grouped by source, kind and file.
 func edgeOrder(t *testing.T, db *sql.DB) []string {
 	t.Helper()
-	rows, err := db.Query(`SELECT printf('%s %s %s: %s@%d', from_id, kind, file_path, to_id, line) FROM edges ORDER BY from_id, kind, file_path, id`)
+	rows, err := db.Query(`SELECT printf('%s %s %s: %s@%d', from_id, kind, file_path, to_id, line) FROM edges_text ORDER BY from_id, kind, file_path, id`)
 	require.NoError(t, err)
 	defer rows.Close()
 	var out []string

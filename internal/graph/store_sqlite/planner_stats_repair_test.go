@@ -119,10 +119,6 @@ func statRowCount(t *testing.T, stat string) int {
 // test that drops an index rebuilds byte-identical DDL.
 func indexDDLByName(t *testing.T, name string) string {
 	t.Helper()
-	switch name { // the lazy indexes (lazy_graph_indexes.go)
-	case edgesByKindGenerationIndexName:
-		return edgesByKindGenerationIndexDDL
-	}
 	for _, group := range [][]bulkDroppableIndex{bulkDroppableIndexes, bulkAlwaysLiveIndexes} {
 		for _, idx := range group {
 			if idx.name == name {
@@ -746,10 +742,6 @@ func TestPlannerStatsProbesPairedWithIndexDDL(t *testing.T) {
 	// engine's own probes and require them to prepare.
 	s := openStatsRepairStore(t, filepath.Join(t.TempDir(), "probe_pairing.sqlite"))
 	seedGoReceiverStatsFixture(s, 8)
-	// The lazy planner index is not built by Open.
-	if _, err := s.writerDB.Exec(edgesByKindGenerationIndexDDL); err != nil {
-		t.Fatalf("create %s: %v", edgesByKindGenerationIndexName, err)
-	}
 	for _, name := range critical {
 		spec, known := plannerStatsIndexProbes[name]
 		if !known {

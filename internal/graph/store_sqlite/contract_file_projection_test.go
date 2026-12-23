@@ -50,7 +50,7 @@ func TestContractFileProjectionSQLiteFullRowsAndCheckedFailures(t *testing.T) {
 
 func TestContractFileProjectionSQLiteRecordingIndexPlan(t *testing.T) {
 	s := newTestProjectionStore(t)
-	rows, err := s.db.Query(`EXPLAIN QUERY PLAN SELECT e.from_id FROM edges AS e INDEXED BY edges_by_file WHERE e.file_path IN (?) AND e.view_gen=? AND e.kind IN `+contractOwnerKindsSQL, "/repo/a.go", 0)
+	rows, err := s.db.Query(`EXPLAIN QUERY PLAN SELECT e.from_key FROM edges AS e INDEXED BY edges_by_file WHERE e.file_key IN (SELECT key FROM edge_paths WHERE text IN (?)) AND e.view_gen=? AND e.kind IN `+contractOwnerKindsSQL, "/repo/a.go", 0)
 	require.NoError(t, err)
 	var plan strings.Builder
 	for rows.Next() {
@@ -61,7 +61,7 @@ func TestContractFileProjectionSQLiteRecordingIndexPlan(t *testing.T) {
 	}
 	require.NoError(t, rows.Err())
 	require.NoError(t, rows.Close())
-	require.Contains(t, plan.String(), "edges_by_file (file_path=? AND view_gen=?")
+	require.Contains(t, plan.String(), "edges_by_file (view_gen=? AND file_key=?")
 	p, err := s.LoadContractFileProjectionContext(context.Background(), "repo", []string{"/repo/a.go"})
 	require.NoError(t, err)
 	require.Empty(t, p.OwnerRows)

@@ -22,9 +22,9 @@ import (
 // plain JOIN misplans the same way without statistics; with these rows it
 // happens to plan well. The pinned query must hold under all three.)
 var receiverMutationCallStatRows = [][3]string{
-	{"edges", "edges_by_from_line_kind", "7963653 1001 19 2 2"},
-	{"edges", "edges_by_generation", "7963653 1001 1"},
-	{"edges", "edges_by_kind", "7963653 667"},
+	{"edges", "edges_by_from_line_kind", "7963653 1001 19 2 2 1 1"},
+	{"edges", "edges_by_generation", "7963653 1001"},
+	{"edges", "edges_by_kind", "7963653 1001 667"},
 	{"nodes", "nodes_by_file", "1466778 69 69"},
 	{"nodes", "nodes_by_generation", "1466778 1001 1"},
 	{"nodes", "nodes_by_kind", "1466778 1001 201"},

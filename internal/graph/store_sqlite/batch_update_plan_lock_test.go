@@ -63,9 +63,9 @@ func TestBatchUpdatePlansLockedAcrossStatisticsRegimes(t *testing.T) {
 		}},
 		{"real_store_partial_stats", func(t *testing.T, ctx context.Context, conn *sql.Conn) {
 			writeBatchUpdatePlanLockStats(t, ctx, conn, [][3]string{
-				{"edges", "edges_by_from_line_kind", "946296 1001 13 2 2"},
-				{"edges", "edges_by_generation", "946296 1001 1"},
-				{"edges", "edges_by_kind", "946296 501"},
+				{"edges", "edges_by_from_line_kind", "946296 1001 13 2 2 1 1"},
+				{"edges", "edges_by_generation", "946296 1001"},
+				{"edges", "edges_by_kind", "946296 1001 501"},
 			})
 		}},
 		{"live_multi_gen_analysis_limit_1000", func(t *testing.T, ctx context.Context, conn *sql.Conn) {
@@ -139,10 +139,9 @@ func seedBatchUpdatePlanLockStore(t *testing.T, s *Store) batchUpdatePlanLockFix
 // carries when it was analyzed while nearly empty. Every index gets a row with
 // its exact column count, so the planner trusts them all.
 var batchUpdateTinyStaleStats = [][3]string{
-	{"edges", "edges_by_generation", "1 1 1"},
+	{"edges", "edges_by_generation", "1 1"},
 	{"edges", "edges_by_to", "1 1 1 1"},
-	{"edges", "edges_by_from_line_kind", "1 1 1 1 1"},
-	{"edges", "sqlite_autoindex_edges_1", "1 1 1 1 1 1 1"},
+	{"edges", "edges_by_from_line_kind", "1 1 1 1 1 1 1"},
 	{"nodes", "nodes_by_generation", "1 1 1"},
 	{"nodes", "nodes_by_repo", "1 1 1"},
 	{"nodes", "sqlite_autoindex_nodes_1", "1 1 1"},
@@ -152,9 +151,9 @@ var batchUpdateTinyStaleStats = [][3]string{
 // which confirm_persist took 1,466 s: analysis_limit=1000 records 1001 rows
 // per generation although a generation held about 1.3M edges.
 var batchUpdateLiveAnalysisLimitStats = [][3]string{
-	{"edges", "edges_by_generation", "9235547 1001 1"},
-	{"edges", "edges_by_from_line_kind", "9235547 1001 20 3 3"},
-	{"edges", "edges_by_kind", "27480329 667"},
+	{"edges", "edges_by_generation", "9235547 1001"},
+	{"edges", "edges_by_from_line_kind", "9235547 1001 20 3 3 1 1"},
+	{"edges", "edges_by_kind", "27480329 1001 667"},
 	{"nodes", "nodes_by_generation", "4458299 1001 1"},
 	{"nodes", "nodes_by_repo", "1769650 1001 1001"},
 }
@@ -205,7 +204,7 @@ func writeBatchUpdatePlanLockStats(t *testing.T, ctx context.Context, conn *sql.
 }
 
 const (
-	edgeIdentitySeek = "sqlite_autoindex_edges_1 (view_gen=? AND from_id=? AND to_id=? AND kind=? AND file_path=? AND line=?)"
+	edgeIdentitySeek = "edges_by_from_line_kind (view_gen=? AND from_key=? AND line=? AND kind=? AND to_key=? AND file_key=?)"
 	edgeRowidSeek    = "SEARCH edges USING INTEGER PRIMARY KEY (rowid=?)"
 	nodeKeySeek      = "USING PRIMARY KEY (view_gen=? AND id=?)"
 )
@@ -249,14 +248,14 @@ func assertBatchUpdatePlansLocked(t *testing.T, ctx context.Context, conn *sql.C
 	unresolved := edgesAt(reindexRowMaxChunkSize)
 	args = make([]any, 0, len(unresolved)*unresolvedTargetUpdateParamsPerRow+1)
 	for _, e := range unresolved {
-		args = append(args, e.From, e.To, string(e.Kind), e.FilePath, e.Line, e.To+"-resolved")
+		args = append(args, e.From, e.To, string(e.Kind), e.FilePath, e.Line, int64(1))
 	}
 	args = append(args, viewGen)
 	stage("unresolved_targets", "SCAN p", unresolvedTargetMatchSQL(len(unresolved)), args...)
 	apply("unresolved_targets", unresolvedTargetApplySQL)
 
 	for _, updateKind := range []bool{false, true} {
-		payload, rows, err := encodeResolvedConversionRows(resolvedConversionPlanLockMutations(edgesAt(reindexRowMaxChunkSize), updateKind), updateKind)
+		payload, rows, err := encodeResolvedConversionRows(resolvedConversionPlanLockMutations(edgesAt(reindexRowMaxChunkSize), updateKind), nil, updateKind)
 		if err != nil {
 			t.Fatalf("encode resolved conversions: %v", err)
 		}
@@ -352,7 +351,7 @@ func resolvedConversionPlanLockMutations(edges []*graph.Edge, updateKind bool) [
 
 // edgeIndexScans are the edge indexes a batch write must never read: each
 // reaches edges by generation or by one endpoint, not by identity.
-var edgeIndexScans = []string{"edges_by_to", "edges_by_from", "edges_by_generation", "BLOOM FILTER"}
+var edgeIndexScans = []string{"edges_by_to", "edges_by_from ", "edges_by_generation", "BLOOM FILTER"}
 
 // assertEdgeStagePlan locks a staging INSERT: its own rows drive, and edges are
 // reached only by a probe of the full identity.
@@ -856,7 +855,7 @@ func readBatchPoisonedEdge(t *testing.T, s *Store, gen int64, e *graph.Edge) bat
 	t.Helper()
 	var row batchPoisonedEdgeRow
 	err := s.db.QueryRow(`SELECT confidence, origin, tier, meta, CAST(resolve_terminal AS TEXT), resolve_terminal_reason, semantic_source
-FROM edges WHERE from_id = ? AND to_id = ? AND kind = ? AND file_path = ? AND line = ? AND view_gen = ?`,
+FROM edges_text WHERE from_id = ? AND to_id = ? AND kind = ? AND file_path = ? AND line = ? AND view_gen = ?`,
 		e.From, e.To, string(e.Kind), e.FilePath, e.Line, gen).Scan(
 		&row.confidence, &row.origin, &row.tier, &row.meta, &row.terminal, &row.reason, &row.source)
 	if err != nil {
@@ -868,7 +867,7 @@ FROM edges WHERE from_id = ? AND to_id = ? AND kind = ? AND file_path = ? AND li
 func readBatchPoisonedEdgeExists(t *testing.T, s *Store, gen int64, e *graph.Edge) bool {
 	t.Helper()
 	var n int
-	if err := s.db.QueryRow(`SELECT COUNT(*) FROM edges WHERE from_id = ? AND to_id = ? AND kind = ? AND file_path = ? AND line = ? AND view_gen = ?`,
+	if err := s.db.QueryRow(`SELECT COUNT(*) FROM edges_text WHERE from_id = ? AND to_id = ? AND kind = ? AND file_path = ? AND line = ? AND view_gen = ?`,
 		e.From, e.To, string(e.Kind), e.FilePath, e.Line, gen).Scan(&n); err != nil {
 		t.Fatalf("probe edge: %v", err)
 	}

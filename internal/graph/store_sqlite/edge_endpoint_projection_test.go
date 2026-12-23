@@ -240,12 +240,13 @@ func TestOutEdgePathsFromAppliesTheStructuralReadFilter(t *testing.T) {
 	}
 	structural := []graph.EdgeKind{graph.EdgeImplements, graph.EdgeExtends, graph.EdgeOverrides, graph.EdgeInstantiates, graph.EdgeMemberOf, graph.EdgeCalls}
 	line := 1
+	writeTextEdges(t, s.writerDB)
 	for _, kind := range structural {
 		for _, target := range []string{"x.go::F#param:p", "y.go::G#local:v", "z.go::Valid"} {
 			// Each row in its own file so OutEdgePathsFrom's DISTINCT cannot
 			// hide a leaked row behind a valid one.
 			file := fmt.Sprintf("rec/%s_%d.go", kind, line)
-			if _, err := s.writerDB.Exec(`INSERT INTO edges(view_gen, from_id, to_id, kind, file_path, line) VALUES (0, ?, ?, ?, ?, ?)`,
+			if _, err := s.writerDB.Exec(`INSERT INTO edges_text(view_gen, from_id, to_id, kind, file_path, line) VALUES (0, ?, ?, ?, ?, ?)`,
 				"a.go::A", target, string(kind), file, line); err != nil {
 				t.Fatalf("raw insert: %v", err)
 			}
@@ -336,21 +337,21 @@ func TestEdgeEndpointProjectionPlanLock(t *testing.T) {
 				name:   "recorded_at",
 				query:  edgeEndpointsRecordedAtPrefix + inPlaceholders(len(paths)) + recordedAtSuffix,
 				args:   recordedArgs,
-				want:   "USING INDEX edges_by_file (file_path=? AND view_gen=?)",
+				want:   "USING INDEX edges_by_file (view_gen=? AND file_key=?)",
 				forbid: []string{"SCAN edges", "edges_by_generation"},
 			},
 			{
 				name:   "from_kinds",
-				query:  edgeEndpointsFromPrefix + inPlaceholders(len(ids)) + `) AND kind IN (` + inPlaceholders(len(kinds)) + `)`,
+				query:  edgeEndpointsFromPrefix + symbolKeysSQL(len(ids)) + ` AND kind IN (` + inPlaceholders(len(kinds)) + `)`,
 				args:   fromArgs,
-				want:   "from_id=?",
+				want:   "from_key=?",
 				forbid: []string{"SCAN edges"},
 			},
 			{
 				name:   "from_all_kinds",
-				query:  edgeEndpointsFromPrefix + inPlaceholders(len(ids)) + `)`,
+				query:  edgeEndpointsFromPrefix + symbolKeysSQL(len(ids)),
 				args:   append([]any{generation}, ids...),
-				want:   "from_id=?",
+				want:   "from_key=?",
 				forbid: []string{"SCAN edges"},
 			},
 			{
@@ -362,9 +363,9 @@ func TestEdgeEndpointProjectionPlanLock(t *testing.T) {
 			},
 			{
 				name:   "out_edge_paths",
-				query:  outEdgePathsFromPrefix + inPlaceholders(len(ids)) + `)`,
+				query:  outEdgePathsFromSQL(len(ids)),
 				args:   pathsArgs,
-				want:   "from_id=?",
+				want:   "from_key=?",
 				forbid: []string{"SCAN edges"},
 			},
 		}

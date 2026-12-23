@@ -37,11 +37,14 @@ import (
 // index changes in a way an old on-disk DB would not already have, and append a
 // matching schemaMigrations entry describing how to bring an older store
 // forward (in place, or by rebuild).
-const currentSchemaVersion = generationRowsTogetherSchemaVersion
+const currentSchemaVersion = edgeTextsOnceSchemaVersion
+
+// edgeTextsOnceSchemaVersion is the step that stores each edge text once. The
+// step and currentSchemaVersion both name it.
+const edgeTextsOnceSchemaVersion = 54
 
 // generationRowsTogetherSchemaVersion is the step that converts the graph
-// tables so that one generation's rows are stored together. The step and
-// currentSchemaVersion both name it.
+// tables so that one generation's rows are stored together.
 const generationRowsTogetherSchemaVersion = 53
 
 // contractPublishedCohortSchemaVersion adds the published cohort discovery table.
@@ -194,6 +197,7 @@ var schemaMigrations = []schemaMigration{
 	{version: contractBoundaryUnacceptedIndexSchemaVersion, name: "index unaccepted contract boundary receipts", inPlace: createContractBoundaryUnacceptedIndex, preserveAnalysis: true},
 	{version: contractPublishedCohortSchemaVersion, name: "persist published contract cohorts", inPlace: createContractPublishedCohortTable, preserveAnalysis: true},
 	{version: generationRowsTogetherSchemaVersion, name: "keep one generation's graph rows together", inPlace: keepGenerationRowsTogether, preserveAnalysis: true, convertsGraph: true},
+	{version: edgeTextsOnceSchemaVersion, name: "store each edge text once", inPlace: storeEdgeTextsOnce, preserveAnalysis: true, convertsGraph: true},
 }
 
 // renameBuiltinStubLanguages gives stored builtin stubs the language names
@@ -328,22 +332,9 @@ var generationFirstEdgeCandidateIndexNames = [...]string{
 
 func scopeEdgeCandidateIndexesByViewGeneration(tx *sql.Tx) error {
 	indexes := make([]bulkDroppableIndex, 0, len(generationFirstEdgeCandidateIndexNames))
-	registries := [][]bulkDroppableIndex{bulkDroppableIndexes, bulkAlwaysLiveIndexes}
 	for _, name := range generationFirstEdgeCandidateIndexNames {
-		found := false
-		for _, registry := range registries {
-			for _, idx := range registry {
-				if idx.name != name {
-					continue
-				}
-				indexes = append(indexes, idx)
-				found = true
-				break
-			}
-			if found {
-				break
-			}
-		}
+		idx, found := upgradeStepIndex(name)
+		indexes = append(indexes, idx)
 		if !found {
 			return fmt.Errorf("generation-first edge candidate index %q missing from registry", name)
 		}
@@ -417,22 +408,9 @@ var generationSelectiveGraphIndexNames = [...]string{
 
 func scopeKindAndFnValueIndexesByViewGeneration(tx *sql.Tx) error {
 	indexes := make([]bulkDroppableIndex, 0, len(generationSelectiveGraphIndexNames))
-	registries := [][]bulkDroppableIndex{bulkDroppableIndexes, bulkAlwaysLiveIndexes}
 	for _, name := range generationSelectiveGraphIndexNames {
-		found := false
-		for _, registry := range registries {
-			for _, idx := range registry {
-				if idx.name != name {
-					continue
-				}
-				indexes = append(indexes, idx)
-				found = true
-				break
-			}
-			if found {
-				break
-			}
-		}
+		idx, found := upgradeStepIndex(name)
+		indexes = append(indexes, idx)
 		if !found {
 			return fmt.Errorf("generation-selective graph index %q missing from registry", name)
 		}
@@ -469,22 +447,9 @@ var generationScopedGraphIndexNames = [...]string{
 // or removed registry entry fails without disturbing any installed index.
 func scopeHotGraphIndexesByViewGeneration(tx *sql.Tx) error {
 	indexes := make([]bulkDroppableIndex, 0, len(generationScopedGraphIndexNames))
-	registries := [][]bulkDroppableIndex{bulkDroppableIndexes, bulkAlwaysLiveIndexes}
 	for _, name := range generationScopedGraphIndexNames {
-		found := false
-		for _, registry := range registries {
-			for _, idx := range registry {
-				if idx.name != name {
-					continue
-				}
-				indexes = append(indexes, idx)
-				found = true
-				break
-			}
-			if found {
-				break
-			}
-		}
+		idx, found := upgradeStepIndex(name)
+		indexes = append(indexes, idx)
 		if !found {
 			return fmt.Errorf("generation-scoped graph index %q missing from registry", name)
 		}
@@ -704,6 +669,11 @@ func keepGenerationRowsTogether(tx *sql.Tx) error {
 	return createGraphCoreIndexes(tx)
 }
 
+// storeEdgeTextsOnce is what is left of moving the node ids and paths of edges
+// into dictionaries once the table has that form: a store that does not is
+// converted (convertGraph), which rebuilds every index.
+func storeEdgeTextsOnce(tx *sql.Tx) error { return createGraphCoreIndexes(tx) }
+
 // rebuildNodesAtBaseGeneration replaces nodes with a generation-keyed table
 // holding the same rows at generation 0.
 //
@@ -824,7 +794,7 @@ func rebuildEdgesTable(tx *sql.Tx, generation string) error {
 }
 
 func createRebuiltEdges(db schemaColumnDB, name string) error {
-	if _, err := db.Exec(`CREATE TABLE ` + name + edgesTableBody); err != nil {
+	if _, err := db.Exec(`CREATE TABLE ` + name + textEdgesTableBody); err != nil {
 		return err
 	}
 	return ensureEdgeColumns(db, name)

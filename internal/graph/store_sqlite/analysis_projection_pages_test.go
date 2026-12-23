@@ -208,7 +208,11 @@ func TestAnalysisProjectionPagePlansLockedAcrossStatisticsRegimes(t *testing.T) 
 				"edges": explainOnConn(t, ctx, conn, edgesLightPageSQL(true, 2), generation, int64(1), int64(999999), "calls", "imports", 5),
 			} {
 				plan := strings.Join(planRows, "\n")
-				require.Contains(t, plan, name+"_by_generation (view_gen=? AND id>? AND id<?)")
+				key := "id"
+				if name == "edges" {
+					key = "rowid"
+				}
+				require.Contains(t, plan, fmt.Sprintf("%s_by_generation (view_gen=? AND %s>? AND %[2]s<?)", name, key))
 				require.NotContains(t, plan, "SCAN "+name)
 				require.NotContains(t, plan, "USE TEMP B-TREE")
 			}

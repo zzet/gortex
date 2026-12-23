@@ -19,23 +19,24 @@ import (
 // index. Binds ?1 to the generation.
 func graphPreviewRankSQL(visible bool) string {
 	leg := func(col string) string {
-		q := `SELECT e.` + col + ` AS id, COUNT(*) AS c FROM edges e WHERE e.view_gen = ?1`
+		q := `SELECT e.` + col + ` AS key, COUNT(*) AS c FROM edges e WHERE e.view_gen = ?1`
 		if visible {
-			q += ` AND e.` + col + ` IN (SELECT id FROM preview_visible)`
+			q += ` AND e.` + col + ` IN (SELECT known.key FROM preview_visible AS visible CROSS JOIN symbol_ids AS known ON known.text = visible.id)`
 		}
 		return q + ` GROUP BY e.` + col
 	}
-	return `SELECT id, SUM(c) AS deg FROM (` + leg(`from_id`) + ` UNION ALL ` + leg(`to_id`) + `) GROUP BY id`
+	return `SELECT (SELECT text FROM symbol_ids WHERE symbol_ids.key = ranked.key) AS id, SUM(c) AS deg FROM (` + leg(`from_key`) + ` UNION ALL ` + leg(`to_key`) + `) AS ranked GROUP BY ranked.key`
 }
 
 // Each batch owns disjoint sources but repeats every destination. Unary +
 // keeps SQLite from probing the same high-degree destinations in each batch.
-// Preserve destination-index order at the edge cap and bound the sorter.
+// Keep the edges in destination order at the edge cap and bound the sorter.
 func graphPreviewEdgesSQL(flagExpr, crossFilter string, sources, targets int) string {
-	return `SELECT e.from_id, e.to_id, ` + flagExpr + ` FROM edges e
-		WHERE e.view_gen = ?1 AND e.from_id IN (?` + strings.Repeat(",?", sources-1) + `)
-		AND +e.to_id IN (?` + strings.Repeat(",?", targets-1) + `)` + crossFilter + `
-		ORDER BY +e.to_id, e.kind, e.id LIMIT ?`
+	return `SELECT (SELECT text FROM symbol_ids WHERE key = e.from_key), target.text, ` + flagExpr + ` FROM edges e
+		CROSS JOIN symbol_ids AS target ON target.key = e.to_key
+		WHERE e.view_gen = ?1 AND e.from_key IN ` + symbolKeysSQL(sources) + `
+		AND +e.to_key IN ` + symbolKeysSQL(targets) + crossFilter + `
+		ORDER BY target.text, e.kind, e.id LIMIT ?`
 }
 
 // A small exclusion leaves almost the entire corpus visible. Rank globally

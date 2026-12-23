@@ -25,7 +25,7 @@ const plannerStatsAnalysisLimit = 1000
 // access path or are explicitly selected with INDEXED BY; statistics do not
 // change those plans. The exceptions below participate in real planner choices:
 // node lookup/join order, edge-kind join order, and exact-site lookups where
-// edges_by_from_line_kind must beat the from_id-leading table key.
+// edges_by_from_line_kind competes with the other keys over the source.
 //
 // Keep this list paired with the EXPLAIN plan locks in
 // planner_stats_checkpoint_test.go. A new index belongs here only when a plan
@@ -47,9 +47,10 @@ var plannerStatsIndexQuery = buildPlannerStatsIndexQuery()
 var plannerStatsIndexesOutside = map[string]string{
 	contractSeedCandidateIndexName:      "partial covering, kind IN " + contractSeedCandidateKindsSQL + ": checked seed eligibility pins this projection explicitly; generic key-list reads do not imply its candidate-kind predicate",
 	contractOwnerGenerationIndexName:    "partial, kind IN " + contractOwnerKindsSQL + ": contract ownership projection pins this index explicitly; generic key-list reads do not imply its owner-kind predicate",
-	edgesByFileIndexName:                "(file_path, view_gen, id, kind): no other index leads with file_path",
-	"edges_by_from":                     "(view_gen, from_id, kind): its rival edges_by_from_line_kind carries a row and pinGenerationKeyStats gives this one its own",
-	"edges_by_to":                       "(view_gen, to_id, kind): no other index leads with to_id; pinGenerationKeyStats gives it a row",
+	edgesByFileIndexName:                "(view_gen, file_key, kind): pinGenerationKeyStats gives it a row",
+	"edges_by_from":                     "(view_gen, from_key, kind): pinGenerationKeyStats gives it a row",
+	"edges_by_from_to":                  "(view_gen, from_key, to_key): pinGenerationKeyStats gives it a row",
+	"edges_by_to":                       "(view_gen, to_key, kind): pinGenerationKeyStats gives it a row",
 	"nodes_by_qual":                     "partial, qual_name <> '': the qualified-name reads only",
 	"nodes_missing_workspace_slugs":     "partial, workspace_id = '' OR project_id = '': the slug backfill only",
 	"nodes_repo_files":                  "partial, kind = 'file': the repository file listing only",
@@ -58,8 +59,6 @@ var plannerStatsIndexesOutside = map[string]string{
 	"nodes_deadcode_eligible_workspace": "partial, external IS NOT 1: only explicitly eligible workspace dead-code reads imply this predicate and pin this key",
 	"edges_by_unresolved":               "partial, is_unresolved = 1: the resolver's unresolved scan only",
 	"edges_by_js_module":                "partial expression, non-null JS module stem: only reverse module dependency reads use this key",
-	"edges_fnvalue_prefixed":            "partial, to_id LIKE '%::unresolved::fnvalue::%': the fnvalue pass only",
-	"edges_external":                    "partial, the external-call target predicate: the external-call synthesizer only",
 }
 
 func buildPlannerStatsIndexQuery() string {
@@ -160,9 +159,6 @@ var plannerStatsIndexProbes = map[string]plannerStatsIndexProbe{
 	"edges_by_from_line_kind": {table: "edges"},
 	"edges_by_generation":     {table: "edges"},
 	"edges_by_kind":           {table: "edges"},
-	// The lazy (kind, view_gen) index: without its row a read by file and
-	// kind takes it over edges_by_file (planner_stats_checkpoint_test.go).
-	edgesByKindGenerationIndexName: {table: "edges"},
 	// Non-partial node indexes.
 	"nodes_by_file":       {table: "nodes"},
 	"nodes_by_generation": {table: "nodes"},
@@ -595,9 +591,13 @@ func healPlannerStats(db *sql.DB) (repaired bool, reason string) {
 var generationKeyStats = []struct{ table, index, stat string }{
 	{"nodes", "nodes", "2000000 1000000 1"},
 	{"nodes", "nodes_by_name", "2000000 1000000 2 1 1 1 1 1 1"},
-	{"edges", "sqlite_autoindex_edges_1", "2000000 1000000 50 2 1 1 1"},
+	{"edges", "edges_by_from_line_kind", "2000000 1000000 50 5 4 1 1"},
+	{"edges", "edges_by_from_to", "2000000 1000000 100 2"},
 	{"edges", "edges_by_from", "2000000 1000000 100 1"},
 	{"edges", "edges_by_to", "2000000 1000000 100 1"},
+	{"edges", edgesByFileIndexName, "2000000 1000000 500 50"},
+	{"edges", edgesByKindIndexName, "2000000 1000000 50000"},
+	{"edges", edgesByGenerationIndexName, "2000000 1000000"},
 }
 
 type contextExecer interface {

@@ -116,6 +116,7 @@ func useSchema50GraphLayout(t *testing.T, db *sql.DB) {
 		_, err := db.Exec(statement)
 		require.NoError(t, err, statement)
 	}
+	useTextEdges(t, db)
 	for table, build := range map[string]struct {
 		body             string
 		current, earlier string
@@ -127,7 +128,7 @@ func useSchema50GraphLayout(t *testing.T, db *sql.DB) {
 			}
 			return ensureNodeGeneratedColumns(db, name)
 		}},
-		"edges": {edgesTableBody, "UNIQUE(view_gen, from_id, to_id, kind, file_path, line)", "UNIQUE(from_id, to_id, kind, file_path, line, view_gen)", ensureEdgeColumns},
+		"edges": {textEdgesTableBody, "UNIQUE(view_gen, from_id, to_id, kind, file_path, line)", "UNIQUE(from_id, to_id, kind, file_path, line, view_gen)", ensureEdgeColumns},
 	} {
 		require.Contains(t, build.body, build.current)
 		exec(`CREATE TABLE old_` + table + strings.Replace(build.body, build.current, build.earlier, 1))
@@ -156,7 +157,9 @@ func conversionRowDigest(t *testing.T, path string) string {
 	require.NoError(t, err)
 	defer db.Close()
 	var out strings.Builder
-	for _, query := range []string{`SELECT * FROM nodes ORDER BY view_gen, id`, `SELECT * FROM edges ORDER BY id`,
+	for _, query := range []string{`SELECT * FROM nodes ORDER BY view_gen, id`,
+		`SELECT id, view_gen, from_id, to_id, kind, file_path, line, confidence, confidence_label, origin, tier, cross_repo,
+       is_unresolved, resolve_terminal, resolve_terminal_reason, semantic_source, meta FROM ` + edgeTextSource(t, db) + ` ORDER BY id`,
 		`SELECT seq FROM sqlite_sequence WHERE name = 'edges'`} {
 		digestRows(t, db, query, &out)
 	}
@@ -435,10 +438,10 @@ func TestGraphConversionInterruptedStore(t *testing.T) {
 }
 
 // losingLayout writes one row less than each range holds.
-type losingLayout struct{ generationFirstLayout }
+type losingLayout struct{ compactEdgeLayout }
 
 func (l losingLayout) copyRows(ctx context.Context, tx *sql.Tx, table, rebuilt string, rows graphRowRange) (int64, error) {
-	n, err := l.generationFirstLayout.copyRows(ctx, tx, table, rebuilt, rows)
+	n, err := l.compactEdgeLayout.copyRows(ctx, tx, table, rebuilt, rows)
 	if err != nil {
 		return n, err
 	}
@@ -451,7 +454,7 @@ func TestGraphConversionStopsWhenALayoutLosesARow(t *testing.T) {
 	want := conversionRowDigest(t, path)
 	currentGraphLayout = losingLayout{}
 	_, err := Open(path, withConversionChunkRows(30))
-	currentGraphLayout = generationFirstLayout{}
+	currentGraphLayout = compactEdgeLayout{}
 	require.ErrorContains(t, err, "29 of 30 rows written")
 	s, err := Open(path, withConversionChunkRows(30))
 	require.NoError(t, err)

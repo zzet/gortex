@@ -122,7 +122,9 @@ func (s *Store) EvictRepoForShadowReplacement(ctx context.Context, repo string) 
 				nextCursor = 0
 				endpointRevision = current
 			}
-			rows, err := tx.QueryContext(ctx, `SELECT id, view_gen, from_id, to_id FROM edges WHERE id > ? ORDER BY id LIMIT ?`, cursor, shadowEvictBatchRows)
+			rows, err := tx.QueryContext(ctx, `SELECT id, view_gen,
+CASE view_gen WHEN ?1 THEN `+edgeFromText+` ELSE '' END, CASE view_gen WHEN ?1 THEN `+edgeToText+` ELSE '' END
+FROM edges WHERE id > ?2 ORDER BY id LIMIT ?3`, s.viewGen, cursor, shadowEvictBatchRows)
 			if err != nil {
 				return 0, nil, err
 			}

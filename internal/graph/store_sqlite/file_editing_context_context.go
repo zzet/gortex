@@ -11,6 +11,7 @@ type editingContextScopeKey struct{}
 type editingContextTransaction struct {
 	core   *storeCore
 	tx     *sql.Tx
+	read   *edgeReader
 	parent *editingContextTransaction
 	budget int
 	err    error
@@ -40,12 +41,13 @@ func (s *Store) WithFileEditingContextReader(ctx context.Context, fn func(contex
 	}
 	owned := scope == nil
 	if owned {
+		read := s.newEdgeReader()
 		tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 		if err != nil {
 			return err
 		}
 		defer func() { _ = tx.Rollback() }()
-		scope = &editingContextTransaction{core: s.storeCore, tx: tx, parent: head, budget: graph.ContractProjectionRowLimit}
+		scope = &editingContextTransaction{core: s.storeCore, tx: tx, read: read, parent: head, budget: graph.ContractProjectionRowLimit}
 		ctx = context.WithValue(ctx, editingContextScopeKey{}, scope)
 	}
 	reader := &editingContextSQLReader{ctx: ctx, store: s, scope: scope, nodesByID: make(map[string]*graph.Node), knownIDs: make(map[string]bool)}
@@ -145,15 +147,15 @@ func (r *editingContextSQLReader) edges(column string, ids []string) map[string]
 	for start := 0; start < len(ids); start += lookupChunkSize {
 		chunk := ids[start:min(start+lookupChunkSize, len(ids))]
 		args := append(toAnyArgs(chunk), r.store.viewGen, r.scope.budget+1)
-		query := `SELECT COALESCE(n.repo_prefix,''), ` + contractProjectionEdgeColumns() + ` FROM edges AS e LEFT JOIN nodes AS n ON n.id=e.from_id AND n.view_gen=e.view_gen WHERE e.` + column + ` IN (` + inPlaceholders(len(chunk)) + `) AND e.view_gen=? LIMIT ?`
-		rows, err := r.store.contractProjectionEdges(r.ctx, r.scope.tx, query, args, &r.scope.budget)
+		query := `SELECT COALESCE(n.repo_prefix,''), ` + contractProjectionEdgeColumns() + ` FROM edges AS e LEFT JOIN nodes AS n ON n.id=(SELECT text FROM symbol_ids WHERE key=e.from_key) AND n.view_gen=e.view_gen WHERE e.` + column + ` IN ` + symbolKeysSQL(len(chunk)) + ` AND e.view_gen=? LIMIT ?`
+		rows, err := r.scope.read.contractProjectionEdges(r.ctx, r.scope.tx, query, args, &r.scope.budget)
 		if err != nil {
 			r.scope.err = err
 			return nil
 		}
 		for _, row := range rows {
 			id := row.Edge.From
-			if column == "to_id" {
+			if column == "to_key" {
 				id = row.Edge.To
 			}
 			out[id] = append(out[id], row.Edge)
@@ -165,8 +167,8 @@ func (r *editingContextSQLReader) GetOutEdges(id string) []*graph.Edge {
 	return r.GetOutEdgesByNodeIDs([]string{id})[id]
 }
 func (r *editingContextSQLReader) GetOutEdgesByNodeIDs(ids []string) map[string][]*graph.Edge {
-	return r.edges("from_id", ids)
+	return r.edges("from_key", ids)
 }
 func (r *editingContextSQLReader) GetInEdgesByNodeIDs(ids []string) map[string][]*graph.Edge {
-	return r.edges("to_id", ids)
+	return r.edges("to_key", ids)
 }

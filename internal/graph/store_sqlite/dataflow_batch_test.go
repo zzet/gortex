@@ -137,17 +137,17 @@ func TestDataflowBatchQueriesUseRowIDAndAdjacencyIndexes(t *testing.T) {
 			assert.NotContains(t, pagePlan, "TEMP B-TREE", "a per-page residual sort would make pagination quadratic")
 
 			paramPlan := queryPlan(t, store, `SELECT `+edgeColsLight+`
-				FROM edges WHERE to_id IN (?) AND view_gen = ? AND kind = ? ORDER BY id`,
+				FROM edges WHERE to_key IN `+symbolKeysSQL(1)+` AND view_gen = ? AND kind = ? ORDER BY id`,
 				"callee", viewGen, string(graph.EdgeParamOf))
 			assert.Contains(t, paramPlan, "edges_by_to")
-			assert.Contains(t, paramPlan, "to_id=?")
+			assert.Contains(t, paramPlan, "to_key=?")
 			assert.Contains(t, paramPlan, "view_gen=?")
 
 			callPlan := queryPlan(t, store, `SELECT `+edgeColsLight+`
-				FROM edges WHERE from_id IN (?) AND view_gen = ? AND kind = ? ORDER BY id`,
+				FROM edges WHERE from_key IN `+symbolKeysSQL(1)+` AND view_gen = ? AND kind = ? ORDER BY id`,
 				"caller", viewGen, string(graph.EdgeCalls))
 			assert.Contains(t, callPlan, "edges_by_from")
-			assert.Contains(t, callPlan, "from_id=?")
+			assert.Contains(t, callPlan, "from_key=?")
 			assert.Contains(t, callPlan, "view_gen=?")
 		})
 	}

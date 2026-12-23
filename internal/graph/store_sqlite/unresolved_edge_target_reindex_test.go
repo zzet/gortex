@@ -278,7 +278,7 @@ func unresolvedTargetStoredEdgeID(t *testing.T, store *Store, identity graph.Edg
 	t.Helper()
 	var id int64
 	err := store.db.QueryRow(
-		`SELECT id FROM edges WHERE from_id = ? AND to_id = ? AND kind = ? AND file_path = ? AND line = ?`,
+		`SELECT id FROM edges_text WHERE from_id = ? AND to_id = ? AND kind = ? AND file_path = ? AND line = ?`,
 		identity.From, identity.To, identity.Kind, identity.FilePath, identity.Line,
 	).Scan(&id)
 	require.NoError(t, err)

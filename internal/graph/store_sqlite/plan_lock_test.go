@@ -69,33 +69,32 @@ func TestHotQueryPlansLocked(t *testing.T) {
 			name:  "edge_candidates_endpoint",
 			query: edgeCandidatesEndpointQuery(3),
 			args:  7,
-			// The unique-key autoindex probes (from_id=? AND to_id=?) —
-			// better than edges_by_from's prefix probe. Lock the property
-			// (an index probe seeded on from_id), not the index name.
+			// edges_by_from_to seeks the pair, better than edges_by_from's
+			// prefix probe. Lock the property (both endpoints in the index
+			// probe), not the index name.
 			// Production explicitly orders the bounded endpoint matches by kind
 			// and row ID for deterministic first-match accessors. That output
 			// sort is intentional; both endpoint equalities must bound its input.
-			want:   []string{"SEARCH e USING INDEX", "from_id=? AND to_id=?"},
+			want:   []string{"SEARCH e USING INDEX", "from_key=? AND to_key=?"},
 			forbid: []string{"SCAN e"},
 		},
 		{
-			// Site probes must constrain BOTH from_id and line in the index
-			// probe. A from_id-only probe (the covering primary key, or
-			// edges_by_from without line) re-reads a hub caller's whole
+			// Site probes must constrain BOTH the source and the line in the index
+			// probe. A source-only probe (edges_by_from) re-reads a hub caller's whole
 			// out-edge row set once per site — the production misplan that
 			// cost the cross-package guard ~980s of a cold index before
 			// edges_by_from_line_kind existed. Lock the property, not the name.
 			name:   "edge_candidates_exact_site",
 			query:  edgeCandidatesExactSiteQuery(3),
 			args:   10,
-			want:   []string{"SEARCH e USING INDEX", "from_id=? AND line=?"},
+			want:   []string{"SEARCH e USING INDEX", "from_key=? AND line=?"},
 			forbid: []string{"SCAN e"},
 		},
 		{
 			name:   "edge_candidates_any_site",
 			query:  edgeCandidatesAnySiteQuery(3),
 			args:   7,
-			want:   []string{"SEARCH e USING INDEX", "from_id=? AND line=?"},
+			want:   []string{"SEARCH e USING INDEX", "from_key=? AND line=?"},
 			forbid: []string{"SCAN e"},
 		},
 		{
@@ -111,7 +110,7 @@ func TestHotQueryPlansLocked(t *testing.T) {
 			forbid: []string{"SCAN n", "USE TEMP B-TREE"},
 		},
 		{
-			// Node-first drive must keep the full (from_id, kind) seek on
+			// Node-first drive must keep the full (from_key, kind) seek on
 			// edges — losing the kind column would trade the global scan for
 			// per-node over-reads.
 			name:  "repo_edges_by_kinds",
@@ -119,29 +118,28 @@ func TestHotQueryPlansLocked(t *testing.T) {
 			args:  3,
 			want: []string{
 				"nodes_by_repo (repo_prefix=? AND view_gen=?)",
-				"SEARCH e USING INDEX edges_by_from (view_gen=? AND from_id=? AND kind=?)",
+				"SEARCH e USING INDEX edges_by_from (view_gen=? AND from_key=? AND kind=?)",
 			},
 			forbid: []string{"SCAN n", "SCAN e", "USE TEMP B-TREE"},
 		},
 		{
 			// The tstypes adjacency preload reads a few kinds of every page
-			// node's out-edges. The (view_gen, from_id) prefix must seed the
-			// probe on the kind-bearing line index, so an unrequested kind is
-			// rejected on the index entry and the (line, kind, id) order comes
-			// off the index: a sorter would buffer a hub caller's rows.
+			// node's out-edges: the full (view_gen, from_key, kind) seek, so a
+			// hub caller's other edges are never visited. The caller orders a
+			// source's rows by line.
 			name:   "out_edges_by_node_ids_kinds",
 			query:  edgesByNodeIDsKindsQuery(true, 3, 4),
 			args:   8,
-			want:   []string{"SEARCH edges USING INDEX edges_by_from_line_kind (view_gen=? AND from_id=?)"},
+			want:   []string{"SEARCH edges USING INDEX edges_by_from (view_gen=? AND from_key=? AND kind=?)"},
 			forbid: []string{"SCAN edges", "USE TEMP B-TREE"},
 		},
 		{
-			// Incoming twin: the full (view_gen, to_id, kind) seek, so a hub
+			// Incoming twin: the full (view_gen, to_key, kind) seek, so a hub
 			// type's calls/references in-edges are never visited at all.
 			name:   "in_edges_by_node_ids_kinds",
 			query:  edgesByNodeIDsKindsQuery(false, 3, 2),
 			args:   6,
-			want:   []string{"SEARCH edges USING INDEX edges_by_to (view_gen=? AND to_id=? AND kind=?)"},
+			want:   []string{"SEARCH edges USING INDEX edges_by_to (view_gen=? AND to_key=? AND kind=?)"},
 			forbid: []string{"SCAN edges", "USE TEMP B-TREE"},
 		},
 	}

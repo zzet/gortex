@@ -119,7 +119,7 @@ type storeCore struct {
 	// rowCountersReady: generation_row_counts is installed and seeded, so
 	// NodeCount / EdgeCount read it (row_counters.go).
 	rowCountersReady atomic.Bool
-	// rowCountersInstall serialises EnsureRowCounters (the lazy loop and a
+	// rowCountersInstall serialises EnsureRowCounters (the installer and a
 	// direct caller must not install over each other).
 	rowCountersInstall sync.Mutex
 	// sweepBatch is the retirement chunk size learned from the last chunk's
@@ -200,6 +200,9 @@ type storeCore struct {
 	// runaway -wal is observable rather than silently filling the disk.
 	dbPath string
 
+	// edgeTextLoader keeps texts of the edge dictionaries in memory (edge_text_cache.go).
+	edgeTextLoader edgeTextLoader
+
 	// builtinSeen records ::builtin:: sentinel targets already materialised
 	// as KindBuiltin stub nodes (see graph.BuiltinStubNodes), so warm
 	// re-indexes don't re-upsert identical stubs on every batch.
@@ -221,12 +224,6 @@ type storeCore struct {
 	// map[string]int. See PublishedRepoLanguageCounts.
 	publishedLanguageCounts sync.Map
 
-	// kindGenerationIndex caches the presence of edges_by_kind_generation
-	// (lazy_graph_indexes.go); lazyIndex is its builder's telemetry.
-	kindGenerationIndex atomic.Int32
-	// lazyIndexBuildHold is the owner's hold on the edges_by_kind_generation
-	// build (SetLazyIndexBuildHold); nil when none is installed.
-	lazyIndexBuildHold atomic.Pointer[func() bool]
 	// walReclaimNudged asks the WAL reclaim loop to attempt at its next poll
 	// regardless of backoff (a residue drain handed it a busy TRUNCATE).
 	walReclaimNudged atomic.Bool
@@ -246,7 +243,6 @@ type storeCore struct {
 	intentLeakLogged atomic.Bool
 	// walDrainHandoffs counts residue drains handed to the reclaim.
 	walDrainHandoffs atomic.Int64
-	lazyIndex        lazyIndexCounters
 
 	// payloadBuildFlights maps a catalog generation to its sole process-local
 	// physical writer. Every handle over this core joins the same rendezvous;
@@ -644,8 +640,8 @@ type storeCore struct {
 	unresolvedInserts       atomic.Uint64
 	stmtOutEdges            *sql.Stmt
 	stmtInEdges             *sql.Stmt
-	stmtSmallOutEdges       *sql.Stmt
-	stmtSmallInEdges        *sql.Stmt
+	stmtOutEdgesOf          [len(edgeLookupSizes)]*sql.Stmt
+	stmtInEdgesOf           [len(edgeLookupSizes)]*sql.Stmt
 	stmtRepoEdges           *sql.Stmt
 	stmtAllEdges            *sql.Stmt
 	stmtGenerationAllEdges  *sql.Stmt
@@ -1122,12 +1118,17 @@ func openStore(path string, current int, migrations []schemaMigration, o openOpt
 		_ = db.Close()
 		return nil, fmt.Errorf("sqlite node generated columns: %w", err)
 	}
-	// Same treatment for the edges table's is_unresolved generated column —
-	// must run before createGraphCoreIndexes below, which creates an index
-	// over it.
-	if err := ensureEdgeColumns(db, "edges"); err != nil {
+	// Same treatment for an edges table that still has its texts: the upgrade
+	// steps below and the conversion read these columns. The current form has
+	// all of its columns from the start.
+	if text, err := textEdges(db); err != nil {
 		_ = db.Close()
-		return nil, fmt.Errorf("sqlite edge columns: %w", err)
+		return nil, fmt.Errorf("sqlite edge layout: %w", err)
+	} else if text {
+		if err := ensureEdgeColumns(db, "edges"); err != nil {
+			_ = db.Close()
+			return nil, fmt.Errorf("sqlite edge columns: %w", err)
+		}
 	}
 	// Backfill the FTS rowid sidecar for databases built before it existed,
 	// so the first incremental UpsertSymbolFTS on an already-indexed symbol
@@ -1177,6 +1178,11 @@ func openStore(path string, current int, migrations []schemaMigration, o openOpt
 	if err := createGraphCoreIndexes(db); err != nil {
 		_ = db.Close()
 		return nil, fmt.Errorf("sqlite core index: %w", err)
+	}
+	// Not in schemaSQL: replacing the edges table fails while a view names it.
+	if _, err := db.Exec(edgesTextViewDDL); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("sqlite edges view: %w", err)
 	}
 	if _, err := db.Exec(`ANALYZE sqlite_schema`); err != nil { // creates sqlite_stat1
 		_ = db.Close()
@@ -1316,6 +1322,7 @@ func openStore(path string, current int, migrations []schemaMigration, o openOpt
 		s.stopCheckpoint = make(chan struct{})
 		s.checkpointDone = make(chan struct{})
 		go s.runCheckpointLoop(walCheckpointInterval)
+		s.startEdgeTextWorker()
 	}
 	// Start the whole-database maintenance lane with the store rather than with
 	// the first publish that needs it — see startMaintenanceLane for why the
@@ -1650,7 +1657,7 @@ func (s *Store) runCheckpointLoop(interval time.Duration) {
 	// and is joined by this loop's cleanup, so Close's stopCheckpointLoop
 	// still guarantees no checkpoint of either kind is in flight.
 	stopReclaim := s.startWALReclaimLoop(walPath)
-	stopLazyIndex := s.startLazyIndexBuilder()
+	stopRowCounters := s.startRowCounterInstaller()
 	s.runCheckpointLoopWithAttemptAndCleanup(
 		walPressurePollInterval,
 		walCheckpointRetryInitial,
@@ -1660,7 +1667,7 @@ func (s *Store) runCheckpointLoop(interval time.Duration) {
 		},
 		func() {
 			stopReclaim()
-			stopLazyIndex()
+			stopRowCounters()
 			checkpoint.close()
 		},
 	)
@@ -2198,6 +2205,7 @@ func (s *Store) Close() (closeErr error) {
 	// on a goroutine no caller holds. stopMaintenanceLane cancels it and waits
 	// for it under its own bound.
 	s.stopMaintenanceLane()
+	s.stopEdgeTextWorker()
 	// Close the preview ranking pool before the final WAL checkpoint so no late
 	// preview read can open and pin the log during teardown.
 	previewErr := s.previewRank.close()
@@ -2272,12 +2280,13 @@ func (s *Store) Close() (closeErr error) {
 		s.stmtAllRepoStateCounts, s.stmtIndexStateTotals,
 		s.stmtStatsByKind, s.stmtStatsByLanguage,
 		s.stmtInsertEdge, s.stmtOutEdges, s.stmtInEdges,
-		s.stmtSmallOutEdges, s.stmtSmallInEdges, s.stmtRepoEdges,
+		s.stmtRepoEdges,
 		s.stmtAllEdges, s.stmtGenerationAllEdges,
 		s.stmtEdgeCount, s.stmtGenerationEdgeCount, s.stmtRemoveEdge,
 		s.stmtUpdateEdgeOrigin, s.stmtUpdateEdgeAttrs, s.stmtSelectEdgeOrigin, s.stmtDeleteEdgeByKey,
 		s.stmtEdgeExists,
 	}
+	stmts = append(append(stmts, s.stmtOutEdgesOf[:]...), s.stmtInEdgesOf[:]...)
 	for _, st := range stmts {
 		if st != nil {
 			_ = st.Close()
@@ -2310,20 +2319,8 @@ WHERE view_gen > 0 AND view_gen = ?`
 	generationNodesByKindSQL = `SELECT ` + lookupNodeCols + `
 FROM nodes INDEXED BY nodes_by_generation
 WHERE view_gen > 0 AND view_gen = ? AND kind = ?`
-	// baseEdgesByKindSQL reads one kind of the base generation. "+view_gen"
-	// keeps view_gen out of index selection so the read drives from
-	// edges_by_kind: with view_gen usable the planner seeks the generation's
-	// view_gen prefix (edges_by_generation or edges_by_to) and reads every
-	// edge of the generation to find one kind — seconds for a rare kind such
-	// as provides on a large store, and no faster for a common one.
-	baseEdgesByKindSQL = `SELECT ` + lookupEdgeCols + `
-FROM edges WHERE kind = ? AND +view_gen = ?`
-	kindGenerationEdgesByKindSQL = `SELECT ` + lookupEdgeCols + `
-FROM edges INDEXED BY ` + edgesByKindGenerationIndexName + `
-WHERE kind = ? AND view_gen = ?`
-	generationEdgesByKindSQL = `SELECT ` + lookupEdgeCols + `
-FROM edges INDEXED BY edges_by_generation
-WHERE view_gen > 0 AND view_gen = ? AND kind = ?`
+	// edgesByKindSQL reads one kind of one generation (readIndexed).
+	edgesByKindSQL = `SELECT ` + lookupEdgeCols + ` FROM edges` + edgesByKindHint + ` WHERE kind = ? AND view_gen = ?`
 	// repoPrefixesSQL lists one generation's non-empty repository prefixes.
 	// nodes_by_repo_kind is always live and covers (repo_prefix, kind, id,
 	// view_gen), so no read loads a node payload. view_gen is the key's last
@@ -2444,9 +2441,9 @@ func (s *Store) prepare() error {
 	// (repo prefix, generation) binding contract as the node count above.
 	prep(&s.stmtRepoEdgeCount,
 		`SELECT COUNT(*) FROM edges
-		 WHERE view_gen = ?2 AND from_id IN (
+		 WHERE view_gen = ?2 AND from_key IN (SELECT key FROM symbol_ids WHERE text IN (
 		     SELECT id FROM nodes WHERE repo_prefix = ?1 AND view_gen = ?2
-		 )`)
+		 ))`)
 	prep(&s.stmtAllRepoCountsNodes,
 		`SELECT repo_prefix, COUNT(*) FROM nodes WHERE repo_prefix <> '' AND view_gen = ? GROUP BY repo_prefix`)
 	prep(&s.stmtAllRepoCountsEdges, generationRepoStatsEdgesSQL)
@@ -2469,7 +2466,7 @@ func (s *Store) prepare() error {
 	const edgeCols = lookupEdgeCols
 
 	prepWrite(&s.stmtInsertEdge,
-		`INSERT OR IGNORE INTO edges (`+edgeInsertColumns+`) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
+		`INSERT OR IGNORE INTO edges (`+edgeInsertColumns+`) VALUES `+multiValues(1, edgeInsertParams))
 	// The adjacency reads carry an explicit total order. Several callers take
 	// the FIRST edge matching a predicate (the semantic enricher's
 	// matching-edge lookup, for one), so several edges sharing
@@ -2481,20 +2478,23 @@ func (s *Store) prepare() error {
 	// rows by kind; GetOutEdges puts them in id order, which is much cheaper
 	// than a sorter carrying whole rows.
 	prep(&s.stmtOutEdges,
-		`SELECT id, `+edgeCols+` FROM edges WHERE from_id = ? AND view_gen = ? ORDER BY line`)
+		boundEdgeSQL(`SELECT id, `+edgeCols+` FROM edges WHERE from_key = (SELECT key FROM symbol_ids WHERE text = ?3) AND view_gen = ?4 ORDER BY line`, "from_key", "?3"))
 	prep(&s.stmtInEdges,
-		`SELECT `+edgeCols+` FROM edges WHERE to_id = ? AND view_gen = ? ORDER BY kind, id`)
-	prep(&s.stmtSmallOutEdges, edgeLookupBatchSQL("from_id", smallEdgeLookupSize))
-	prep(&s.stmtSmallInEdges, edgeLookupBatchSQL("to_id", smallEdgeLookupSize))
+		boundEdgeSQL(`SELECT `+edgeCols+` FROM edges WHERE to_key = (SELECT key FROM symbol_ids WHERE text = ?3) AND view_gen = ?4 ORDER BY kind, id`, "to_key", "?3"))
+	for i, size := range edgeLookupSizes {
+		prep(&s.stmtOutEdgesOf[i], edgeLookupSQL(edgesOfSource, size))
+		prep(&s.stmtInEdgesOf[i], edgeLookupSQL(edgesOfTarget, size))
+	}
 	prep(&s.stmtRepoEdges,
-		`SELECT `+lookupQualifiedEdgeCols+`
+		boundEdgeSQL(`SELECT `+lookupQualifiedEdgeCols+`
 		   FROM edges e
-		   JOIN nodes n ON n.id = e.from_id AND n.view_gen = e.view_gen
-		  WHERE n.repo_prefix = ? AND e.view_gen = ?`)
+		   JOIN symbol_ids source ON source.key = e.from_key
+		   JOIN nodes n ON n.id = source.text AND n.view_gen = e.view_gen
+		  WHERE n.repo_prefix = ? AND e.view_gen = ?`))
 	// The dense, always-live generation index yields insertion order within
 	// generation zero. Pin it so adjacency indexes cannot add an export sort.
-	prep(&s.stmtAllEdges, baseAllEdgesSQL)
-	prep(&s.stmtGenerationAllEdges, generationAllEdgesSQL)
+	prep(&s.stmtAllEdges, boundEdgeSQL(baseAllEdgesSQL))
+	prep(&s.stmtGenerationAllEdges, boundEdgeSQL(generationAllEdgesSQL))
 	prep(&s.stmtEdgeCount,
 		`SELECT COUNT(*) FROM edges WHERE view_gen = ?`)
 	prep(&s.stmtGenerationEdgeCount, generationEdgeCountSQL)
@@ -2504,22 +2504,21 @@ func (s *Store) prepare() error {
 	// corpus. The conjunct is appended, never woven into the existing key
 	// order, so each statement keeps the index it already sought through.
 	prepWrite(&s.stmtRemoveEdge,
-		`DELETE FROM edges WHERE from_id = ? AND to_id = ? AND kind = ? AND view_gen = ?`)
+		`DELETE FROM edges WHERE from_key = (SELECT key FROM symbol_ids WHERE text = ?) AND to_key = (SELECT key FROM symbol_ids WHERE text = ?) AND kind = ? AND view_gen = ?`)
 
 	prep(&s.stmtSelectEdgeOrigin,
-		`SELECT origin FROM edges WHERE from_id = ? AND to_id = ? AND kind = ? AND file_path = ? AND line = ? AND view_gen = ?`)
+		`SELECT origin FROM edges WHERE `+edgeIdentityMatchSQL)
 	prepWrite(&s.stmtUpdateEdgeOrigin,
-		`UPDATE edges SET origin = ?, tier = ? WHERE from_id = ? AND to_id = ? AND kind = ? AND file_path = ? AND line = ? AND view_gen = ?`)
+		`UPDATE edges SET origin = ?, tier = ? WHERE `+edgeIdentityMatchSQL)
 	prepWrite(&s.stmtUpdateEdgeAttrs,
-		`UPDATE edges SET confidence = ?, confidence_label = ?, origin = ?, tier = ?, meta = ?, resolve_terminal = ?, resolve_terminal_reason = ?, semantic_source = ? WHERE from_id = ? AND to_id = ? AND kind = ? AND file_path = ? AND line = ? AND view_gen = ?`)
+		`UPDATE edges SET confidence = ?, confidence_label = ?, origin = ?, tier = ?, meta = ?, resolve_terminal = ?, resolve_terminal_reason = ?, semantic_source = ? WHERE `+edgeIdentityMatchSQL)
 	prepWrite(&s.stmtDeleteEdgeByKey,
-		`DELETE FROM edges WHERE from_id = ? AND to_id = ? AND kind = ? AND file_path = ? AND line = ? AND view_gen = ?`)
-	// This one probes the edges UNIQUE key, which ends with the generation, so
-	// the conjunct completes the seek rather than filtering after it. It
+		`DELETE FROM edges WHERE `+edgeIdentityMatchSQL)
+	// This one probes the unique index edges_by_from_line_kind. It
 	// answers "would the INSERT OR IGNORE that writes this edge be a no-op",
 	// so an identical edge in another generation must not read as present.
 	prep(&s.stmtEdgeExists,
-		`SELECT 1 FROM edges WHERE from_id = ? AND to_id = ? AND kind = ? AND file_path = ? AND line = ? AND view_gen = ? LIMIT 1`)
+		`SELECT 1 FROM edges WHERE `+edgeIdentityMatchSQL+` LIMIT 1`)
 
 	return err
 }
@@ -2630,80 +2629,6 @@ func scanNodeSummary(scanner interface {
 	return &n, nil
 }
 
-// scanEdgeCursor is cursor-only: metadata is decoded before Rows.Next, so the
-// driver-owned RawBytes never escapes into the returned edge.
-func (s *Store) scanEdgeCursor(scanner rowScanner) (*graph.Edge, error) {
-	var metaBlob sql.RawBytes
-	return scanEdgeWithMeta(s, scanner, &metaBlob)
-}
-
-func scanEdgeWithMeta[B ~[]byte](store *Store, scanner rowScanner, metaBlob *B) (*graph.Edge, error) {
-	var (
-		e         graph.Edge
-		crossRepo int64
-		p         promotedEdgeMeta
-	)
-	err := scanner.Scan(
-		&e.From, &e.To, &e.Kind, &e.FilePath, &e.Line,
-		&e.Confidence, &e.ConfidenceLabel, &e.Origin, &e.Tier,
-		&crossRepo, metaBlob, &p.resolveTerminal, &p.resolveTerminalReason, &p.semanticSource,
-	)
-	if err != nil {
-		return nil, err
-	}
-	e.CrossRepo = crossRepo != 0
-	if len(*metaBlob) > 0 {
-		m, derr := decodeMeta([]byte(*metaBlob))
-		if derr != nil {
-			return nil, derr
-		}
-		e.Meta = m
-	}
-	// Restore the promoted columns into Meta. They are authoritative for
-	// rows written after the promotion; a NULL column (pre-promotion rows)
-	// is left alone so any blob-carried value survives.
-	restorePromotedEdgeMeta(&e, p)
-	if graph.StructuralEdgeTargetInvalid(e.Kind, e.To) {
-		store.noteStructuralReadDrop(graph.StructuralPathSQLiteFullRead, &e)
-		return nil, nil
-	}
-	return &e, nil
-}
-
-// scanEdgeLight scans an edge WITHOUT decoding its meta blob -- for hot
-// read paths (dataflow call-target lookup) that read only endpoints,
-// kind, and line. Skipping the meta column avoids the JSON decode + map
-// allocation that dominates large edge scans on this backend; the
-// returned edge's Meta is nil.
-func (s *Store) scanEdgeLight(scanner interface {
-	Scan(...any) error
-}) (*graph.Edge, error) {
-	return scanEdgeLightForStore(s, scanner)
-}
-
-func scanEdgeLightForStore(store *Store, scanner interface {
-	Scan(...any) error
-}) (*graph.Edge, error) {
-	var (
-		e         graph.Edge
-		crossRepo int64
-	)
-	err := scanner.Scan(
-		&e.From, &e.To, &e.Kind, &e.FilePath, &e.Line,
-		&e.Confidence, &e.ConfidenceLabel, &e.Origin, &e.Tier,
-		&crossRepo,
-	)
-	if err != nil {
-		return nil, err
-	}
-	e.CrossRepo = crossRepo != 0
-	if graph.StructuralEdgeTargetInvalid(e.Kind, e.To) {
-		store.noteStructuralReadDrop(graph.StructuralPathSQLiteLightRead, &e)
-		return nil, nil
-	}
-	return &e, nil
-}
-
 // -- writes ---------------------------------------------------------------
 
 // AddNode inserts or updates a node in place. Idempotent on the id column --
@@ -2779,25 +2704,19 @@ func (s *Store) UnresolvedEdgeInsertions() uint64 {
 	return s.unresolvedInserts.Load()
 }
 
-func (s *Store) insertEdgeLocked(stmt *sql.Stmt, e *graph.Edge) (bool, error) {
+func (s *Store) insertEdgeLocked(tx *sql.Tx, stmt *sql.Stmt, e *graph.Edge) (bool, error) {
 	if graph.IsUnresolvedTarget(e.To) {
 		s.unresolvedInserts.Add(1)
 	}
-	p, blobMeta := extractPromotedEdgeMeta(e.Meta)
-	metaBlob, err := encodeMeta(blobMeta)
+	keys, err := internEdgeTexts(context.Background(), tx, []*graph.Edge{e}, false)
 	if err != nil {
 		return false, err
 	}
-	var crossRepo int64
-	if e.CrossRepo {
-		crossRepo = 1
+	args, err := appendEdgeInsertArgs(make([]any, 0, edgeInsertParams), s.viewGen, e, keys)
+	if err != nil {
+		return false, err
 	}
-	res, err := countEdgeWrite(stmt.Exec(
-		s.viewGen,
-		e.From, e.To, string(e.Kind), e.FilePath, e.Line,
-		e.Confidence, e.ConfidenceLabel, e.Origin, e.Tier,
-		crossRepo, metaBlob, p.resolveTerminal, p.resolveTerminalReason, p.semanticSource,
-	))
+	res, err := countEdgeWrite(stmt.Exec(args...))
 	if err != nil {
 		return false, err
 	}
@@ -2876,7 +2795,7 @@ func (s *Store) SetEdgeProvenance(e *graph.Edge, newOrigin string) bool {
 		newTier = graph.ResolvedBy(newOrigin)
 	}
 	if _, err := countEdgeWrite(s.execActiveWriteLocked(context.Background(),
-		`UPDATE edges SET origin = ?, tier = ? WHERE from_id = ? AND to_id = ? AND kind = ? AND file_path = ? AND line = ? AND view_gen = ?`,
+		`UPDATE edges SET origin = ?, tier = ? WHERE `+edgeIdentityMatchSQL,
 		newOrigin, newTier, e.From, e.To, string(e.Kind), e.FilePath, e.Line, s.viewGen,
 	)); err != nil {
 		panicOnFatal(err)
@@ -2916,7 +2835,7 @@ func (s *Store) PersistEdgeAttributes(e *graph.Edge) {
 		return
 	}
 	res, err := countEdgeWrite(s.execActiveWriteLocked(context.Background(),
-		`UPDATE edges SET confidence = ?, confidence_label = ?, origin = ?, tier = ?, meta = ?, resolve_terminal = ?, resolve_terminal_reason = ?, semantic_source = ? WHERE from_id = ? AND to_id = ? AND kind = ? AND file_path = ? AND line = ? AND view_gen = ?`,
+		`UPDATE edges SET confidence = ?, confidence_label = ?, origin = ?, tier = ?, meta = ?, resolve_terminal = ?, resolve_terminal_reason = ?, semantic_source = ? WHERE `+edgeIdentityMatchSQL,
 		e.Confidence, e.ConfidenceLabel, e.Origin, e.Tier, metaBlob,
 		p.resolveTerminal, p.resolveTerminalReason, p.semanticSource,
 		e.From, e.To, string(e.Kind), e.FilePath, e.Line, s.viewGen,
@@ -3092,11 +3011,11 @@ func edgeAttributeMatchStatement(viewGen int64, edges []*graph.Edge) (string, []
 		u.confidence, u.confidence_label, u.origin, u.tier, u.meta,
 		u.resolve_terminal, u.resolve_terminal_reason, u.semantic_source
 	FROM updates AS u
-	CROSS JOIN edges AS e INDEXED BY sqlite_autoindex_edges_1
-	  ON e.from_id = u.from_id
-	 AND e.to_id = u.to_id
+	CROSS JOIN edges AS e INDEXED BY edges_by_from_line_kind
+	  ON e.from_key = (SELECT key FROM symbol_ids WHERE text = u.from_id)
+	 AND e.to_key = (SELECT key FROM symbol_ids WHERE text = u.to_id)
 	 AND e.kind = u.kind
-	 AND e.file_path = u.file_path
+	 AND e.file_key = (SELECT key FROM edge_paths WHERE text = u.file_path)
 	 AND e.line = u.line
 	 AND e.view_gen = ?
 	WHERE e.confidence IS NOT u.confidence
@@ -3158,7 +3077,7 @@ func (s *Store) ReindexEdge(e *graph.Edge, oldTo string) {
 		panicOnFatal(err)
 		return
 	}
-	inserted, err := s.insertEdgeLocked(insertStmt, e)
+	inserted, err := s.insertEdgeLocked(tx, insertStmt, e)
 	if err != nil {
 		panicOnFatal(err)
 		return
@@ -3264,7 +3183,7 @@ func (s *Store) RemoveEdge(from, to string, kind graph.EdgeKind) bool {
 		return false
 	}
 	res, err := countEdgeWrite(s.execActiveWriteLocked(context.Background(),
-		`DELETE FROM edges WHERE from_id = ? AND to_id = ? AND kind = ? AND view_gen = ?`,
+		`DELETE FROM edges WHERE from_key = (SELECT key FROM symbol_ids WHERE text = ?) AND to_key = (SELECT key FROM symbol_ids WHERE text = ?) AND kind = ? AND view_gen = ?`,
 		from, to, string(kind), s.viewGen,
 	))
 	if err != nil {
@@ -3559,7 +3478,9 @@ func (s *Store) scanNodeQuery(query string, args ...any) []*graph.Node {
 }
 
 func (s *Store) GetOutEdges(nodeID string) []*graph.Edge {
-	rows, err := s.stmtOutEdges.Query(nodeID, s.viewGen)
+	read := s.newEdgeReader()
+	symbols, paths := read.bounds()
+	rows, err := s.stmtOutEdges.Query(symbols, paths, nodeID, s.viewGen)
 	if err != nil {
 		panicOnFatal(err)
 		return nil
@@ -3572,7 +3493,7 @@ func (s *Store) GetOutEdges(nodeID string) []*graph.Edge {
 	var found []idEdge
 	scanner := analysisEdgePageScanner{rows: rows}
 	for rows.Next() {
-		edge, err := s.scanEdgeCursor(&scanner)
+		edge, err := read.scan(&scanner)
 		if err != nil {
 			panicOnFatal(err)
 			break
@@ -3628,36 +3549,9 @@ func (s *Store) GetInEdges(nodeID string) []*graph.Edge {
 // backend; this collapses it to one query per chunk. Edges are grouped by
 // their from_id; nodes with no out-edges are absent from the map.
 func (s *Store) GetOutEdgesForNodes(ids []string) map[string][]*graph.Edge {
-	out := make(map[string][]*graph.Edge, len(ids))
-	if len(ids) == 0 {
-		return out
-	}
-	seen := make(map[string]struct{}, len(ids))
-	uniq := make([]string, 0, len(ids))
-	for _, id := range ids {
-		if id == "" {
-			continue
-		}
-		if _, ok := seen[id]; ok {
-			continue
-		}
-		seen[id] = struct{}{}
-		uniq = append(uniq, id)
-	}
-	for i := 0; i < len(uniq); i += lookupChunkSize {
-		end := minInt(i+lookupChunkSize, len(uniq))
-		chunk := uniq[i:end]
-		ph := make([]string, len(chunk))
-		args := make([]any, 0, len(chunk)+1)
-		for j, id := range chunk {
-			ph[j] = "?"
-			args = append(args, id)
-		}
-		args = append(args, s.viewGen)
-		q := `SELECT ` + lookupEdgeCols + ` FROM edges WHERE from_id IN (` + strings.Join(ph, ",") + `) AND view_gen = ?`
-		for _, e := range s.queryEdgesSQL(q, args...) {
-			out[e.From] = append(out[e.From], e)
-		}
+	out := s.GetOutEdgesByNodeIDs(ids)
+	if out == nil {
+		out = make(map[string][]*graph.Edge)
 	}
 	return out
 }
@@ -3684,8 +3578,11 @@ func (s *Store) GetRepoEdges(repoPrefix string) []*graph.Edge {
 	return s.queryEdges(s.stmtRepoEdges, repoPrefix, s.viewGen)
 }
 
+// queryEdges runs a boundEdgeSQL statement.
 func (s *Store) queryEdges(stmt *sql.Stmt, args ...any) []*graph.Edge {
-	rows, err := stmt.Query(args...)
+	read := s.newEdgeReader()
+	symbols, paths := read.bounds()
+	rows, err := stmt.Query(append([]any{symbols, paths}, args...)...)
 	if err != nil {
 		panicOnFatal(err)
 		return nil
@@ -3693,7 +3590,7 @@ func (s *Store) queryEdges(stmt *sql.Stmt, args ...any) []*graph.Edge {
 	defer rows.Close()
 	var out []*graph.Edge
 	for rows.Next() {
-		e, err := s.scanEdgeCursor(rows)
+		e, err := read.scan(rows)
 		if err != nil {
 			panicOnFatal(err)
 			return out
@@ -4041,13 +3938,13 @@ func repoMemEstimateFor(nodeCount, edgeCount int) graph.RepoMemoryEstimate {
 // is present.
 const baseRepoStatsEdgesSQL = `SELECT n.repo_prefix, COUNT(*)
 	FROM nodes n INDEXED BY nodes_by_repo_kind
-	CROSS JOIN edges e ON n.id = e.from_id AND n.view_gen = e.view_gen
+	CROSS JOIN edges e ON e.from_key = (SELECT key FROM symbol_ids WHERE text = n.id) AND n.view_gen = e.view_gen
 	WHERE n.repo_prefix > '' AND n.view_gen = ?
 	GROUP BY n.repo_prefix`
 
 // A small overlay should not scan all generations of the repo/kind index.
 const generationRepoStatsEdgesSQL = `SELECT n.repo_prefix, COUNT(*)
-	FROM edges e JOIN nodes n ON n.id = e.from_id AND n.view_gen = e.view_gen
+	FROM edges e JOIN nodes n ON n.id = (SELECT text FROM symbol_ids WHERE key = e.from_key) AND n.view_gen = e.view_gen
 	WHERE n.repo_prefix <> '' AND e.view_gen = ?
 	GROUP BY n.repo_prefix`
 
@@ -4242,46 +4139,23 @@ func isStoreClosedErr(err error) bool {
 // keep the structural advantage that the row count flowing through
 // scanEdge is proportional to the result, not the table.
 
-// EdgesByKind uses the kind index for the base corpus and the generation index
-// for derived views, where scanning a tiny layer is cheaper than scanning every
-// edge of the requested kind in generation zero and filtering afterward. Default
-// handles keep a single-statement snapshot; a handle bound through
-// BindAnalysisPages reads page by page (edgeKindPages) so no read snapshot is
-// held across a whole kind.
+// EdgesByKind reads the handle's generation of one kind. Default handles keep a
+// single-statement snapshot; a handle bound through BindAnalysisPages reads page
+// by page (edgeKindPages) so no read snapshot is held across a whole kind.
 func (s *Store) EdgesByKind(kind graph.EdgeKind) iter.Seq[*graph.Edge] {
 	if s.analysisPaged {
 		return func(yield func(*graph.Edge) bool) {
-			s.yieldEdgesOfKind(kind, false, yield)
+			s.yieldEdgesOfKind(kind, yield)
 		}
 	}
 	return func(yield func(*graph.Edge) bool) {
-		if s.kindGenerationIndexPresent() {
-			out, err := s.queryEdgesSQLChecked(kindGenerationEdgesByKindSQL, string(kind), s.viewGen)
-			if isNoSuchIndexErr(err) {
-				s.forgetKindGenerationIndex()
-			} else if err != nil {
-				panicOnFatal(err)
-				return
-			} else {
-				for _, e := range out {
-					if !yield(e) {
-						return
-					}
-				}
-				return
-			}
+		out, err := readIndexed(edgesByKindSQL, func(query string) ([]*graph.Edge, error) {
+			return s.queryEdgesSQLChecked(query, string(kind), s.viewGen)
+		})
+		if err != nil {
+			panicOnFatal(err)
+			return
 		}
-		query := baseEdgesByKindSQL
-		args := []any{string(kind), s.viewGen}
-		if s.viewGen > baseViewGeneration {
-			if s.edgeGenerationIndexPresent() {
-				query = generationEdgesByKindSQL
-			} else {
-				query = `SELECT ` + lookupEdgeCols + ` FROM edges WHERE view_gen > 0 AND view_gen = ? AND kind = ?`
-			}
-			args = []any{s.viewGen, string(kind)}
-		}
-		out := s.queryEdgesSQL(query, args...)
 		for _, e := range out {
 			if !yield(e) {
 				return
@@ -4290,8 +4164,7 @@ func (s *Store) EdgesByKind(kind graph.EdgeKind) iter.Seq[*graph.Edge] {
 	}
 }
 
-// NodesByKind follows the same base-versus-derived access-path split as
-// EdgesByKind; derived generations are intentionally sparse.
+// NodesByKind is EdgesByKind for nodes.
 func (s *Store) NodesByKind(kind graph.NodeKind) iter.Seq[*graph.Node] {
 	return func(yield func(*graph.Node) bool) {
 		out := s.queryNodesSQL(nodesByKindSQL, string(kind), s.viewGen)
@@ -4305,19 +4178,17 @@ func (s *Store) NodesByKind(kind graph.NodeKind) iter.Seq[*graph.Node] {
 
 // EdgesWithUnresolvedTarget yields edges whose target is an unresolved stub
 // in either form graph.IsUnresolvedTarget recognises. Filters on the
-// is_unresolved generated column (see isUnresolvedColumnDDL) rather than
-// re-deriving the to_id pattern match in SQL: measured 2.7x faster than the
-// equivalent to_id-based OR query on a real 26-repo store (7.96s -> 2.95s for
-// the same 847,684-row result) because the boolean index's bookmark lookups
-// land in ascending rowid order, unlike a to_id-ordered index's.
+// is_unresolved column rather than matching the target's text in SQL: the
+// partial index's lookups land in ascending rowid order, unlike a
+// target-ordered index's.
 //
 // Gate-owned fn-value placeholders (graph.FnValuePlaceholderMarker,
 // `unresolved::fnvalue::<name>`) are excluded on top of is_unresolved: the
 // master resolver can never bind them, so they are pure pending-set bloat here
-// (a live store held millions). The bare form is dropped by the range predicate
-// — which rides edges_by_to(to_id) — using the ':;' range end from
-// isUnresolvedColumnDDL's idiom (';' == ':'+1); the multi-repo COPY-rewrite form
-// is dropped by the NOT LIKE, matching IsFnValuePlaceholder's infix shape.
+// (a live store held millions). The bare form is dropped by the range predicate,
+// whose end ':;' is one past the marker (';' == ':'+1); the multi-repo
+// COPY-rewrite form is dropped by the NOT LIKE, matching IsFnValuePlaceholder's
+// infix shape.
 func (s *Store) EdgesWithUnresolvedTarget() iter.Seq[*graph.Edge] {
 	return func(yield func(*graph.Edge) bool) {
 		scan, err := s.BeginUnresolvedEdgeScan(context.Background())
@@ -4368,18 +4239,20 @@ func (s *Store) queryEdgesSQL(q string, args ...any) []*graph.Edge {
 }
 
 func (s *Store) queryEdgesSQLChecked(q string, args ...any) ([]*graph.Edge, error) {
-	rows, err := s.db.Query(q, args...)
+	read := s.newEdgeReader()
+	rows, err := readIndexed(read.sql(q), func(q string) (*sql.Rows, error) { return s.db.Query(q, args...) })
 	if err != nil {
 		return nil, err
 	}
-	return s.scanEdgeRowsContext(rows)
+	return read.all(rows)
 }
 
-func (s *Store) scanEdgeRowsContext(rows *sql.Rows) ([]*graph.Edge, error) {
-	defer rows.Close()
+// all scans and closes rows. It returns the edges before an error.
+func (r *edgeReader) all(rows *sql.Rows) ([]*graph.Edge, error) {
+	defer func() { _ = rows.Close() }()
 	var out []*graph.Edge
 	for rows.Next() {
-		e, err := s.scanEdgeCursor(rows)
+		e, err := r.scan(rows)
 		if err != nil {
 			return out, err
 		}

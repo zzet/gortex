@@ -1089,7 +1089,7 @@ func TestRetainedBudgetDefaultIsSharedAcrossCheckouts(t *testing.T) {
 	other := f.keepCommit(second, 0, "other", 1)
 	// Scale only the maintained counts: two physical GiB, three holders.
 	for _, id := range []int64{shared, other} {
-		execRetainedTestSQL(t, f.store, "UPDATE generation_row_counts SET nodes=? WHERE view_gen=?", (1<<30)/store_sqlite.IndexedNodeCostBytes, id)
+		priceGenerationAt(t, f.store, id, 1<<30)
 	}
 	require.True(t, l.evictRetainedCoordinatorLayers(t.Context(), coords))
 	require.Empty(t, l.owed, "a shared generation must not be charged twice")

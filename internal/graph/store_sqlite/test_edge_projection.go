@@ -138,7 +138,7 @@ func (s *Store) ScanTestEdgeProjections(kinds []graph.EdgeKind, pageSize int, yi
 
 		var after int64
 		for after < highWater.Int64 {
-			rows, err := s.db.Query(`SELECT id, from_id, to_id, kind, file_path, line
+			rows, err := s.db.Query(`SELECT id, `+edgeIdentityTexts+`
 FROM edges
 WHERE kind = ? AND id > ? AND id <= ? AND view_gen = ?
 ORDER BY id
@@ -182,18 +182,18 @@ const testCallProjectionSQL = `
 WITH requested(from_id) AS (
     SELECT CAST(value AS TEXT) FROM json_each(?)
 )
-SELECT e.from_id, e.to_id, e.file_path, e.line
+SELECT r.from_id, (SELECT text FROM symbol_ids WHERE key = e.to_key), (SELECT text FROM edge_paths WHERE key = e.file_key), e.line
 FROM requested AS r
 CROSS JOIN edges AS e INDEXED BY edges_by_from
-WHERE e.from_id = r.from_id
+WHERE e.from_key = (SELECT key FROM symbol_ids WHERE text = r.from_id)
   AND e.kind = ?
   AND e.view_gen = ?
   AND e.id <= ?
-ORDER BY e.from_id, e.id`
+ORDER BY r.from_id, e.id`
 
 // ScanTestCallProjections projects calls only from known test symbols. Source
 // IDs are deduplicated and queried in bounded batches through
-// edges_by_from(from_id, kind); no edge metadata crosses the driver. Each
+// edges_by_from; no edge metadata crosses the driver. Each
 // cursor is fully closed before its compact results are yielded, and a frozen
 // high-water mark keeps callback writes out of the current scan.
 func (s *Store) ScanTestCallProjections(sourceIDs []string, sourceBatchSize, pageSize int, yield func([]graph.TestEdgeProjection) bool) {

@@ -362,7 +362,7 @@ func TestCopyPayloadGenerationScopesToOneRepository(t *testing.T) {
 	// No edge may land at the destination without the source node that scoped
 	// it: an orphan is an edge whose repository was never copied.
 	var orphans int64
-	if err := store.db.QueryRow(`SELECT COUNT(*) FROM edges e WHERE e.`+viewGenColumnName+` = ?
+	if err := store.db.QueryRow(`SELECT COUNT(*) FROM edges_text e WHERE e.`+viewGenColumnName+` = ?
  AND NOT EXISTS (SELECT 1 FROM nodes n WHERE n.id = e.from_id AND n.`+viewGenColumnName+` = e.`+viewGenColumnName+`)`,
 		destination).Scan(&orphans); err != nil {
 		t.Fatal(err)

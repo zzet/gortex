@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -30,16 +31,24 @@ func TestUpgradeKillPointSeamsFireInOrder(t *testing.T) {
 	var points []string
 	s, err := Open(path, WithRebuild(), WithUpgradeBackup(), withDiskAvail(fixedDiskAvail(1<<50)),
 		withUpgradeHook(func(point upgradePoint, version int) {
-			points = append(points, fmt.Sprintf("%s@%d", point, version))
+			at := fmt.Sprintf("%s@%d", point, version)
+			if strings.HasPrefix(at, "convert_") {
+				at = fmt.Sprintf("convert@%d", version)
+				if points[len(points)-1] == at {
+					return
+				}
+			}
+			points = append(points, at)
 		}))
 	require.NoError(t, err)
 	require.NoError(t, s.Close())
 
 	want := []string{fmt.Sprintf("%s@40", upgradeBackupCopied)}
-	for v := 41; v <= currentSchemaVersion; v++ {
+	for v := 41; v < generationRowsTogetherSchemaVersion; v++ {
 		want = append(want, fmt.Sprintf("%s@%d", upgradeInStep, v))
 	}
-	want = append(want,
+	want = append(want, // one conversion does the work of the last two steps
+		fmt.Sprintf("convert@%d", edgeTextsOnceSchemaVersion), fmt.Sprintf("%s@%d", upgradeInStep, edgeTextsOnceSchemaVersion),
 		fmt.Sprintf("%s@%d", upgradeIndexRecreation, currentSchemaVersion),
 		fmt.Sprintf("%s@%d", upgradeBeforeStamp, currentSchemaVersion))
 	require.Equal(t, want, points)
@@ -114,6 +123,9 @@ type upgradeKillPoint struct {
 // during index recreation and just before the stamp.
 func upgradeKillPoints(stored int) []upgradeKillPoint {
 	pending := pendingBetween(stored, currentSchemaVersion, schemaMigrations)
+	pending = slices.DeleteFunc(pending, func(m schemaMigration) bool {
+		return m.convertsGraph && m.version < currentSchemaVersion // the last such step converts for all of them
+	})
 	if len(pending) == 0 {
 		return nil
 	}
@@ -173,7 +185,7 @@ func readUpgradeOutcome(t testing.TB, path string) upgradeOutcome {
 	h := sha256.New()
 	for _, q := range []string{
 		`SELECT id, view_gen, kind FROM nodes ORDER BY id, view_gen`,
-		`SELECT from_id, to_id, kind, view_gen, file_path, line FROM edges ORDER BY from_id, to_id, kind, view_gen, file_path, line`,
+		`SELECT from_id, to_id, kind, view_gen, file_path, line FROM ` + edgeTextSource(t, db) + ` ORDER BY from_id, to_id, kind, view_gen, file_path, line`,
 	} {
 		digestRows(t, db, q, h)
 	}

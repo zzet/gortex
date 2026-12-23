@@ -127,7 +127,7 @@ type replacedRows struct {
 // only moved to another line has its line updated: that touches the indexes
 // over line instead of every index of the table.
 func (s *Store) replaceOutgoingEdgesTx(ctx context.Context, tx *sql.Tx, paths []string, scopedNodes string, edgeArgs []any, next []*graph.Edge, kept *replacedRows) error {
-	return s.replaceEdgesTx(ctx, tx, paths, `from_id IN (`+scopedNodes+`) AND view_gen = ?`, edgeArgs, nil, next, kept)
+	return s.replaceEdgesTx(ctx, tx, paths, `from_key IN (SELECT key FROM symbol_ids WHERE text IN (`+scopedNodes+`)) AND view_gen = ?`, edgeArgs, nil, next, kept)
 }
 
 // replaceDetachedEdgesTx does the same for the edges recorded in the files
@@ -139,7 +139,7 @@ func (s *Store) replaceDetachedEdgesTx(ctx context.Context, tx *sql.Tx, paths []
 	if !ok {
 		return errors.New("store_sqlite: invalid replacement paths")
 	}
-	return s.replaceEdgesTx(ctx, tx, paths, `file_path IN (SELECT value FROM json_each(?)) AND +view_gen = ?`, []any{pathsJSON, s.viewGen},
+	return s.replaceEdgesTx(ctx, tx, paths, `file_key IN (SELECT key FROM edge_paths WHERE text IN (SELECT value FROM json_each(?))) AND view_gen = ?`, []any{pathsJSON, s.viewGen},
 		func(from string) bool { return strings.Contains(from, graph.UnresolvedMarker) || graph.IsStub(from) }, next, kept)
 }
 
@@ -403,12 +403,24 @@ FROM json_each(?) AS moved WHERE edges.id = json_extract(moved.value, '$[0]')`, 
 			return err
 		}
 	}
+	texts := newEdgeTexts()
+	for i, u := range w.updated {
+		texts.symbols.add(w.stale[i].key.toID)
+		texts.symbols.add(u.row.key.toID)
+	}
+	for _, a := range w.added {
+		texts.add(a.row.key.fromID, a.row.key.toID, a.row.key.filePath)
+	}
+	keys, err := texts.intern(ctx, tx, false)
+	if err != nil {
+		return err
+	}
 	for i, u := range w.updated {
 		// SQLite rewrites the indexes over every column a statement names, so
 		// it names only those that changed.
 		var set []string
 		var args []any
-		was, now := edgeRowColumns(w.stale[i]), edgeRowColumns(u.row)
+		was, now := edgeRowColumns(w.stale[i], keys), edgeRowColumns(u.row, keys)
 		for c, column := range edgeReplaceColumns {
 			if !reflect.DeepEqual(was[c], now[c]) {
 				set = append(set, column+" = ?")
@@ -420,8 +432,8 @@ FROM json_each(?) AS moved WHERE edges.id = json_extract(moved.value, '$[0]')`, 
 		}
 	}
 	for _, a := range w.added {
-		args := append([]any{a.id, viewGen, a.row.key.fromID, a.row.key.kind, a.row.key.filePath}, edgeRowColumns(a.row)...)
-		if _, err := countEdgeWrite(tx.ExecContext(ctx, `INSERT INTO edges (id, `+viewGenColumnName+`, from_id, kind, file_path, `+
+		args := append([]any{a.id, viewGen, keys.symbols[a.row.key.fromID], a.row.key.kind, keys.paths[a.row.key.filePath]}, edgeRowColumns(a.row, keys)...)
+		if _, err := countEdgeWrite(tx.ExecContext(ctx, `INSERT INTO edges (id, `+viewGenColumnName+`, from_key, kind, file_key, `+
 			strings.Join(edgeReplaceColumns, ", ")+`) VALUES (`+inPlaceholders(len(args))+`)`, args...)); err != nil {
 			return err
 		}
@@ -431,13 +443,13 @@ FROM json_each(?) AS moved WHERE edges.id = json_extract(moved.value, '$[0]')`, 
 
 // edgeReplaceColumns are the columns that can differ within an edgeGroup.
 var edgeReplaceColumns = []string{
-	"to_id", "line", "confidence", "confidence_label", "origin", "tier", "cross_repo",
+	"to_key", "is_unresolved", "line", "confidence", "confidence_label", "origin", "tier", "cross_repo",
 	"meta", "resolve_terminal", "resolve_terminal_reason", "semantic_source",
 }
 
-func edgeRowColumns(r sqliteReindexRow) []any {
+func edgeRowColumns(r sqliteReindexRow, keys edgeKeys) []any {
 	return []any{
-		r.key.toID, r.key.line, r.confidence, r.confidenceLabel, r.origin, r.tier, r.crossRepo,
+		keys.symbols[r.key.toID], unresolvedFlag(r.key.toID), r.key.line, r.confidence, r.confidenceLabel, r.origin, r.tier, r.crossRepo,
 		r.meta, r.resolveTerminal, r.resolveTerminalReason, r.semanticSource,
 	}
 }

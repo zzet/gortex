@@ -48,10 +48,10 @@ func legacyDeadCodeCandidates(s *Store, kinds []graph.NodeKind, allowedIn map[gr
 		var q string
 		var args []any
 		if len(allowed) == 0 {
-			q = `SELECT ` + lookupNodeCols + ` FROM nodes n WHERE n.kind = ? AND NOT EXISTS (SELECT 1 FROM edges e WHERE e.to_id = n.id AND e.view_gen = n.view_gen) AND n.view_gen = ? ORDER BY n.id`
+			q = `SELECT ` + lookupNodeCols + ` FROM nodes n WHERE n.kind = ? AND NOT EXISTS (SELECT 1 FROM edges_text e WHERE e.to_id = n.id AND e.view_gen = n.view_gen) AND n.view_gen = ? ORDER BY n.id`
 			args = []any{string(nk), s.viewGen}
 		} else {
-			q = `SELECT ` + lookupNodeCols + ` FROM nodes n WHERE n.kind = ? AND NOT EXISTS (SELECT 1 FROM edges e WHERE e.to_id = n.id AND e.kind IN (` + inPlaceholders(len(allowed)) + `) AND e.view_gen = n.view_gen) AND n.view_gen = ? ORDER BY n.id`
+			q = `SELECT ` + lookupNodeCols + ` FROM nodes n WHERE n.kind = ? AND NOT EXISTS (SELECT 1 FROM edges_text e WHERE e.to_id = n.id AND e.kind IN (` + inPlaceholders(len(allowed)) + `) AND e.view_gen = n.view_gen) AND n.view_gen = ? ORDER BY n.id`
 			args = append(args, string(nk))
 			for _, ek := range allowed {
 				args = append(args, string(ek))

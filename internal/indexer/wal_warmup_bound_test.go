@@ -146,7 +146,7 @@ func TestColdIndexAndResolveKeepWALUnderBound(t *testing.T) {
 	const bound = int64(boundMB) << 20
 	t.Setenv("GORTEX_SQLITE_WAL_RECLAIM_MB", fmt.Sprint(thresholdMB))
 	t.Setenv("GORTEX_SQLITE_WAL_BOUND_MB", fmt.Sprint(boundMB))
-	packages, files, funcs := 10, 40, 30
+	packages, files, funcs := 14, 40, 30
 	if testing.Short() {
 		t.Skip("writes several hundred megabytes of WAL")
 	}

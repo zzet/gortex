@@ -578,7 +578,7 @@ func TestShadowEndpointRevisionIgnoresPositiveWritesAndRollback(t *testing.T) {
 	secondSeed.Line = 2
 	checkout.AddEdge(&secondSeed)
 	secondBatch := []graph.EdgeReindex{{OldTo: old, Edge: &graph.Edge{From: seed.From, To: "other::SecondTarget", Kind: seed.Kind, FilePath: seed.FilePath, Line: 2}}}
-	_, err = s.writerDB.Exec(`CREATE TRIGGER reject_test_retarget BEFORE UPDATE OF to_id ON edges BEGIN SELECT RAISE(ABORT,'controlled rollback'); END`)
+	_, err = s.writerDB.Exec(`CREATE TRIGGER reject_test_retarget BEFORE UPDATE OF to_key ON edges BEGIN SELECT RAISE(ABORT,'controlled rollback'); END`)
 	require.NoError(t, err)
 	_, err = s.reindexEdgesSetOriented(batch)
 	require.Error(t, err)

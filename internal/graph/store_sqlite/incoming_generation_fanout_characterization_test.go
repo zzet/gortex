@@ -140,7 +140,7 @@ func buildIncomingGenerationFanout(tb testing.TB, shape incomingGenerationFanout
 		}
 	}
 	var physical int
-	if err := s.db.QueryRowContext(tb.Context(), `SELECT COUNT(*) FROM edges WHERE to_id = ? AND kind = ?`, f.target, "calls").Scan(&physical); err != nil || physical != generations*edgesPerGeneration+1 {
+	if err := s.db.QueryRowContext(tb.Context(), `SELECT COUNT(*) FROM edges_text WHERE to_id = ? AND kind = ?`, f.target, "calls").Scan(&physical); err != nil || physical != generations*edgesPerGeneration+1 {
 		tb.Fatalf("retained physical range: %d %v", physical, err)
 	}
 	poison, err := s.FindIncomingSourcesBounded(tb.Context(), []string{f.target}, graph.EdgeKind("calls"), 1)
@@ -181,13 +181,13 @@ func incomingGenerationFanoutSource(generation, source int) string {
 func (f incomingGenerationFanoutFixture) selectedRange(tb testing.TB, selected int) incomingGenerationFanoutRange {
 	tb.Helper()
 	var r incomingGenerationFanoutRange
-	if err := f.control.db.QueryRowContext(tb.Context(), `SELECT MIN(id), MAX(id) FROM edges WHERE to_id = ? AND kind = ? AND view_gen = ?`, f.target, "calls", f.generations[selected]).Scan(&r.first, &r.last); err != nil {
+	if err := f.control.db.QueryRowContext(tb.Context(), `SELECT MIN(id), MAX(id) FROM edges_text WHERE to_id = ? AND kind = ? AND view_gen = ?`, f.target, "calls", f.generations[selected]).Scan(&r.first, &r.last); err != nil {
 		tb.Fatal(err)
 	}
-	if err := f.control.db.QueryRowContext(tb.Context(), `SELECT COUNT(*) FROM edges WHERE to_id = ? AND kind = ? AND id < ?`, f.target, "calls", r.first).Scan(&r.before); err != nil {
+	if err := f.control.db.QueryRowContext(tb.Context(), `SELECT COUNT(*) FROM edges_text WHERE to_id = ? AND kind = ? AND id < ?`, f.target, "calls", r.first).Scan(&r.before); err != nil {
 		tb.Fatal(err)
 	}
-	if err := f.control.db.QueryRowContext(tb.Context(), `SELECT COUNT(*) FROM edges WHERE to_id = ? AND kind = ? AND id > ?`, f.target, "calls", r.last).Scan(&r.after); err != nil {
+	if err := f.control.db.QueryRowContext(tb.Context(), `SELECT COUNT(*) FROM edges_text WHERE to_id = ? AND kind = ? AND id > ?`, f.target, "calls", r.last).Scan(&r.after); err != nil {
 		tb.Fatal(err)
 	}
 	if r.before != selected*f.edgesPerGeneration+1 || r.after != (len(f.generations)-selected-1)*f.edgesPerGeneration {

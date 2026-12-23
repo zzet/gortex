@@ -54,7 +54,7 @@ func notifyBaseDrainChunk(prefix, phase string, count int) {
 // transaction.
 //
 // Preservation invariants (checked inside each transaction under writeMu):
-//   - Phase 1 deletes only outgoing base edges (from_id in prefix). Cross-repo
+//   - Phase 1 deletes only outgoing base edges (sources in prefix). Cross-repo
 //     restub planning never reads a departing repository's outgoing edges.
 //   - Phase 2 deletes only base nodes with ZERO incoming edges in ANY
 //     generation (checked via edges_by_to for every generation present in edges
@@ -79,7 +79,7 @@ func (s *Store) DrainUnreferencedBaseRepoRowsContext(ctx context.Context, prefix
 	}
 
 	var walEpisode retirementWALEpisode
-	// Phase 1: drain outgoing base edges (from_id owned by prefix).
+	// Phase 1: drain outgoing base edges (sources owned by prefix).
 	for afterID := ""; ; {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -203,8 +203,7 @@ func (s *Store) drainBaseRepoOutgoingEdgesStep(ctx context.Context, prefix, afte
 	nextAfter = ids[len(ids)-1]
 	done := len(ids) < basePurgeNodeChunkSize
 
-	placeholders, args := sqlInList(ids)
-	res, err := owner.tx.ExecContext(ctx, `DELETE FROM edges WHERE view_gen = 0 AND from_id IN (`+placeholders+`)`, args...)
+	res, err := owner.tx.ExecContext(ctx, `DELETE FROM edges WHERE view_gen = 0 AND from_key IN `+symbolKeysSQL(len(ids)), toAnyArgs(ids)...)
 	noteTableRows("edges", res, err)
 	if err != nil {
 		return afterID, 0, false, fmt.Errorf("store_sqlite: drain base outgoing edges: %w", err)
@@ -414,7 +413,7 @@ func baseNodesReferencedByEdgesTx(ctx context.Context, tx *sql.Tx, ids []string)
 	if len(gens) == 0 {
 		return nil, nil
 	}
-	placeholders, idArgs := sqlInList(ids)
+	wanted, idArgs := symbolKeysSQL(len(ids)), toAnyArgs(ids)
 	var referenced map[string]struct{}
 	addRef := func(id string) {
 		if referenced == nil {
@@ -424,14 +423,14 @@ func baseNodesReferencedByEdgesTx(ctx context.Context, tx *sql.Tx, ids []string)
 	}
 
 	// Check incoming edges in every generation present in edges using
-	// edges_by_to(view_gen, to_id, kind).
+	// edges_by_to(view_gen, to_key, kind).
 	inArgs := make([]any, 1+len(idArgs))
 	copy(inArgs[1:], idArgs)
-	inQuery := `SELECT DISTINCT to_id FROM edges WHERE view_gen = ? AND to_id IN (` + placeholders + `)`
-	hasNonBase := false
+	inQuery := `SELECT text FROM symbol_ids WHERE key IN (SELECT to_key FROM edges WHERE view_gen = ? AND to_key IN ` + wanted + `)`
+	nonBase := make([]int64, 0, len(gens))
 	for _, g := range gens {
 		if g != baseViewGeneration {
-			hasNonBase = true
+			nonBase = append(nonBase, g)
 		}
 		inArgs[0] = g
 		rows, err := tx.QueryContext(ctx, inQuery, inArgs...)
@@ -456,10 +455,12 @@ func baseNodesReferencedByEdgesTx(ctx context.Context, tx *sql.Tx, ids []string)
 	}
 
 	// Preserve any node still referenced as an edge source in a non-base
-	// generation (covered by UNIQUE(from_id, ..., view_gen)).
-	if hasNonBase {
+	// generation. The generations are named because every index over the source
+	// leads with view_gen.
+	if len(nonBase) > 0 {
 		rows, err := tx.QueryContext(ctx,
-			`SELECT DISTINCT from_id FROM edges WHERE view_gen != 0 AND from_id IN (`+placeholders+`)`,
+			`SELECT text FROM symbol_ids WHERE key IN (SELECT from_key FROM edges
+			  WHERE view_gen IN (`+sqlInt64List(nonBase)+`) AND from_key IN `+wanted+`)`,
 			idArgs...,
 		)
 		if err != nil {

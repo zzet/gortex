@@ -24,10 +24,10 @@ WHERE id IN (
     SELECT e.id
     FROM wanted AS w
     CROSS JOIN edges AS e
-      ON e.from_id = w.from_id
-     AND e.to_id = w.to_id
+      ON e.from_key = (SELECT key FROM symbol_ids WHERE text = w.from_id)
+     AND e.to_key = (SELECT key FROM symbol_ids WHERE text = w.to_id)
      AND e.kind = w.kind
-     AND e.file_path = w.file_path
+     AND e.file_key = (SELECT key FROM edge_paths WHERE text = w.file_path)
      AND e.line = w.line
      AND e.view_gen = ?
 )`

@@ -19,11 +19,11 @@ func privateBaselineEdgeCandidatesEndpointQuery(pairs int) string {
 	return `WITH wanted(from_id, to_id) AS (VALUES ` + edgeCandidatesValues(pairs, "(?, ?)") + `)
 		SELECT ` + lookupQualifiedEdgeCols + `
 		  FROM wanted AS w
-		  JOIN edges AS e ON e.from_id = w.from_id AND e.to_id = w.to_id
+		  JOIN edges_text AS e ON e.from_id = w.from_id AND e.to_id = w.to_id
 		 WHERE e.view_gen = ?`
 }
 
-func TestPrivateEdgeCandidatesEndpointGenerationQualifierUsesLogicalUniqueIndex(t *testing.T) {
+func TestPrivateEdgeCandidatesEndpointGenerationQualifierUsesEndpointPairIndex(t *testing.T) {
 	db := privateOpenEdgeEndpointPlanDB(t)
 	pairs := make([]privateEdgeEndpoint, 0, 65)
 	for i := 0; i < 64; i++ {
@@ -32,17 +32,12 @@ func TestPrivateEdgeCandidatesEndpointGenerationQualifierUsesLogicalUniqueIndex(
 	pairs = append(pairs, privateEdgeEndpoint{from: "rare-source", to: "rare-target"})
 	args := privateEdgeEndpointArgs(pairs, int64(7))
 
-	current := privateEdgeEndpointQueryPlan(t, db, privateBaselineEdgeCandidatesEndpointQuery(len(pairs)), args...)
 	candidate := privateEdgeEndpointQueryPlan(t, db, edgeCandidatesEndpointQuery(len(pairs)), args...)
-	t.Logf("baseline plan:\n%s\ncandidate plan:\n%s", current, candidate)
-	if strings.Contains(current, "sqlite_autoindex_edges_1") ||
-		(!strings.Contains(current, "edges_by_to") && !strings.Contains(current, "edges_by_from")) {
-		t.Fatalf("current fixture no longer demonstrates a one-endpoint secondary-index plan:\n%s", current)
+	t.Logf("plan:\n%s", candidate)
+	if !strings.Contains(candidate, "edges_by_from_to (view_gen=? AND from_key=? AND to_key=?)") {
+		t.Fatalf("candidate does not seek both endpoints:\n%s", candidate)
 	}
-	if !strings.Contains(candidate, "sqlite_autoindex_edges_1") || !strings.Contains(candidate, "from_id=? AND to_id=?") {
-		t.Fatalf("candidate does not use the logical unique endpoint prefix:\n%s", candidate)
-	}
-	if strings.Contains(candidate, "edges_by_to") {
+	if strings.Contains(candidate, "edges_by_to ") {
 		t.Fatalf("candidate still uses the high-fan-in target index:\n%s", candidate)
 	}
 }
@@ -230,7 +225,7 @@ func TestPrivateEdgeCandidatesEndpointGenerationQualifierUsesIntegerBinding(t *t
 	// This is a contract boundary, not a supported call shape: removing column
 	// affinity deliberately means a text bind is not coerced to INTEGER.
 	var textCount int
-	if err := store.db.QueryRow(`SELECT count(*) FROM edges WHERE from_id=? AND to_id=? AND +view_gen=?`, edge.From, edge.To, "7").Scan(&textCount); err != nil {
+	if err := store.db.QueryRow(`SELECT count(*) FROM edges_text WHERE from_id=? AND to_id=? AND +view_gen=?`, edge.From, edge.To, "7").Scan(&textCount); err != nil {
 		t.Fatalf("query text-bound control: %v", err)
 	}
 	if textCount != 0 {
@@ -311,48 +306,17 @@ func privateCanonicalEdges(edges []*graph.Edge) []string {
 
 func privateOpenEdgeEndpointPlanDB(t *testing.T) *sql.DB {
 	t.Helper()
-	db, err := sql.Open("sqlite", "file:edge-endpoint-plan?mode=memory&cache=shared")
-	if err != nil {
-		t.Fatalf("open planner database: %v", err)
-	}
-	t.Cleanup(func() { _ = db.Close() })
-	statements := []string{
-		`CREATE TABLE edges (
-			id INTEGER PRIMARY KEY AUTOINCREMENT,
-			from_id TEXT NOT NULL,
-			to_id TEXT NOT NULL,
-			kind TEXT NOT NULL,
-			file_path TEXT,
-			line INTEGER,
-			confidence REAL,
-			confidence_label TEXT,
-			origin TEXT,
-			tier TEXT,
-			cross_repo INTEGER,
-			meta TEXT,
-			resolve_terminal INTEGER,
-			resolve_terminal_reason TEXT,
-			semantic_source TEXT,
-			view_gen INTEGER NOT NULL DEFAULT 0,
-			UNIQUE(from_id, to_id, kind, file_path, line, view_gen)
-		)`,
-		`CREATE INDEX edges_by_to ON edges(to_id, view_gen, kind)`,
-		`CREATE INDEX edges_by_from ON edges(from_id, view_gen, kind)`,
-		`CREATE INDEX edges_by_generation ON edges(view_gen)`,
-	}
-	for _, statement := range statements {
-		if _, err := db.Exec(statement); err != nil {
-			t.Fatalf("create planner schema: %v", err)
-		}
-	}
+	store, _ := openTempStore(t)
+	db := store.writerDB
+	writeTextEdges(t, db)
 	for _, generation := range []int64{0, 7, (1 << 40) + 7} {
 		if _, err := db.Exec(`
 WITH RECURSIVE seq(i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM seq WHERE i < 3999)
-INSERT INTO edges(from_id,to_id,kind,file_path,line,view_gen)
+INSERT INTO edges_text(from_id,to_id,kind,file_path,line,view_gen)
 SELECT printf('source-%04d',i),'hot-target','calls',printf('src/%04d.go',i),i+1,? FROM seq`, generation); err != nil {
 			t.Fatalf("seed hot target generation %d: %v", generation, err)
 		}
-		if _, err := db.Exec(`INSERT INTO edges(from_id,to_id,kind,file_path,line,view_gen) VALUES
+		if _, err := db.Exec(`INSERT INTO edges_text(from_id,to_id,kind,file_path,line,view_gen) VALUES
 ('rare-source','rare-target','imports','rare.go',1,?),
 ('other-source','other-target','calls','other.go',2,?)`, generation, generation); err != nil {
 			t.Fatalf("seed rare targets generation %d: %v", generation, err)

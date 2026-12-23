@@ -9,10 +9,11 @@ import (
 
 func TestRepoStatsExactEdgeCounts(t *testing.T) {
 	s := openCatalogStore(t)
+	writeTextEdges(t, s.writerDB)
 	_, err := s.writerDB.Exec(`INSERT INTO nodes(id, view_gen, kind, name, repo_prefix, file_path) VALUES
 		('source',0,'function','F','a','a/f'), ('target',0,'function','G','b','b/g'),
 		('global',0,'function','H','','h'), ('source',1,'function','F','other','other/f');
-		INSERT INTO edges(from_id,to_id,kind,view_gen,line) VALUES
+		INSERT INTO edges_text(from_id,to_id,kind,view_gen,line) VALUES
 		('source','target','calls',0,1), ('source','target','calls',0,2),
 		('global','target','calls',0,3), ('absent','target','calls',0,4),
 		('source','target','calls',1,1)`)
@@ -40,7 +41,7 @@ func TestRepoStatsExactEdgeCounts(t *testing.T) {
 		require.Same(t, s.stmtRepoStatsEdges, s.repoEdgeCountsStmt(t.Context()))
 		plan := sqliteExplainPlan(t, s.db, baseRepoStatsEdgesSQL, 0)
 		require.Contains(t, plan, "SEARCH n USING COVERING INDEX nodes_by_repo_kind (")
-		require.Contains(t, plan, "view_gen=? AND from_id=?")
+		require.Contains(t, plan, "view_gen=? AND from_key=?")
 		require.NotContains(t, plan, "edges_by_generation")
 		require.NotContains(t, plan, "TEMP B-TREE")
 		checkCounts()
@@ -103,8 +104,9 @@ func BenchmarkRepoStatsExactEdgeCounts(b *testing.B) {
 				INSERT INTO nodes(id,kind,name,repo_prefix,file_path)
 				SELECT printf('r%d/f::%d',i%12,i),'function','F',printf('r%d',i%12),'f' FROM seq`)
 			require.NoError(b, err)
+			writeTextEdges(b, s.writerDB)
 			for j := range fanout {
-				_, err := s.writerDB.Exec(`INSERT INTO edges(from_id,to_id,kind,line)
+				_, err := s.writerDB.Exec(`INSERT INTO edges_text(from_id,to_id,kind,line)
 					SELECT id, 'r1/f::1', 'calls', ? FROM nodes`, j+1)
 				require.NoError(b, err)
 			}

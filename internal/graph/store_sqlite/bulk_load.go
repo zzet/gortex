@@ -86,17 +86,15 @@ const coldFTSMergePages = 64
 //   - nodes_by_qual: resolver lookups use INDEXED BY and must fail closed
 //     rather than scan the full nodes table. Keeping the compact partial index
 //     live preserves that contract during every bulk-load phase.
-//   - the edges UNIQUE(view_gen, from_id, …) table constraint and every WITHOUT ROWID
-//     primary-key index: not standalone indexes; they cannot be dropped while
-//     the table/constraint exists.
-//   - edges_external (partial): a tiny index over external-call terminals,
-//     created from a shared predicate const; not worth dropping.
+//   - edges_by_from_line_kind: the unique index that makes an INSERT OR IGNORE
+//     of a known edge a no-op. Edges arrive file by file and their keys are given
+//     out in that order, so a cold load appends to it.
+//   - every WITHOUT ROWID primary-key index: not a standalone index; it cannot
+//     be dropped while the table exists.
 //
 // Dropping/recreating these is a runtime operation on identical DDL. Changing
 // their DDL is a schema change and requires a schemaMigrations entry so a warm
 // store does not retain the prior key shape.
-const edgesByFromLineKindIndexDDL = `CREATE INDEX IF NOT EXISTS edges_by_from_line_kind ON edges(view_gen, from_id, line, kind)`
-
 // Keep id before projection columns: the prior WITHOUT ROWID name index
 // carried id as its implicit suffix, defining same-name enumeration order.
 // workspace_id and project_id let a workspace- or project-scoped exact-name
@@ -128,29 +126,14 @@ var bulkDroppableIndexes = []bulkDroppableIndex{
 	// is not a query predicate and WITHOUT ROWID secondary indexes already
 	// carry the primary-key id. The partial predicate excludes nameless nodes.
 	{"nodes_by_repo_language_name", `CREATE INDEX IF NOT EXISTS nodes_by_repo_language_name ON nodes(repo_prefix, language, view_gen, name) WHERE name <> ''`},
-	{"edges_by_from", `CREATE INDEX IF NOT EXISTS edges_by_from ON edges(view_gen, from_id, kind)`},
-	// Site-shaped candidate probes (guard rehydration, resolve-job liveness,
-	// edge identity lookups) constrain (from_id, line). Without a line-bearing
-	// index the planner satisfies them through the covering WITHOUT-ROWID
-	// primary key probed on from_id alone, re-reading the caller's whole
-	// out-edge row set per site — hub callers (11k+ out-edges) turn a µs seek
-	// into tens of milliseconds, and the cross-package guard alone paid ~980s
-	// of a 28-repo cold index that way. With the index the full candidate
-	// path measured ~30 → ~116k sites/s on a production store copy.
-	// kind closes the key so a bounded exact-site read constrains it before
-	// LIMIT. Reads of (from_id) or (from_id, line) use the same index: it
-	// yields rows by line, and GetOutEdges orders the rows of one line by id.
-	{"edges_by_from_line_kind", edgesByFromLineKindIndexDDL},
-	{"edges_by_to", `CREATE INDEX IF NOT EXISTS edges_by_to ON edges(view_gen, to_id, kind)`},
-	{"edges_by_js_module", `CREATE INDEX IF NOT EXISTS edges_by_js_module ON edges(view_gen, ` + jsModuleExpr + `) WHERE ` + jsModuleExpr + ` IS NOT NULL`},
-	{"edges_by_kind", `CREATE INDEX IF NOT EXISTS edges_by_kind ON edges(kind)`},
+	{"edges_by_from", `CREATE INDEX IF NOT EXISTS edges_by_from ON edges(view_gen, from_key, kind)`},
+	{"edges_by_to", `CREATE INDEX IF NOT EXISTS edges_by_to ON edges(view_gen, to_key, kind)`},
+	{"edges_by_js_module", jsModuleIndexDDL},
+	{edgesByKindIndexName, `CREATE INDEX IF NOT EXISTS edges_by_kind ON edges(view_gen, kind)`},
 	// Exact changed-file frontiers (watcher and partial indexing) must not
-	// scan every edge merely to find source sites owned by one file. The
-	// generation follows the file: every by-file read names one, so it never
-	// visits the file's history, and a write of one generation lands on adjacent
-	// entries. id keeps a file's rows in row order; kind closes the key so a read
-	// of a few kinds skips the other rows without fetching them.
-	{edgesByFileIndexName, edgesByFileIndexDDL},
+	// scan every edge merely to find source sites owned by one file. kind closes
+	// the key so a read of a few kinds skips the other rows without fetching them.
+	{edgesByFileIndexName, `CREATE INDEX IF NOT EXISTS edges_by_file ON edges(view_gen, file_key, kind)`},
 }
 
 // nodes_by_generation / edges_by_generation serve payload enumeration,
@@ -166,10 +149,18 @@ const (
 	edgesByKindIndexName       = "edges_by_kind"
 	edgesByFileIndexName       = "edges_by_file"
 
-	edgesByFileIndexDDL = `CREATE INDEX IF NOT EXISTS edges_by_file ON edges(file_path, view_gen, id, kind)`
-
 	nodesByGenerationIndexDDL = `CREATE INDEX IF NOT EXISTS nodes_by_generation ON nodes(view_gen, id)`
-	edgesByGenerationIndexDDL = `CREATE INDEX IF NOT EXISTS edges_by_generation ON edges(view_gen, id)`
+	// SQLite ends every index entry with the row id: naming id would store it
+	// twice.
+	edgesByGenerationIndexDDL = `CREATE INDEX IF NOT EXISTS edges_by_generation ON edges(view_gen)`
+	// Site-shaped candidate probes (guard rehydration, resolve-job liveness,
+	// edge identity lookups) constrain (from, line). kind follows so a bounded
+	// exact-site read constrains it before LIMIT. Reads of a source or a source
+	// and line use the same index: it yields rows by line, and GetOutEdges orders
+	// the rows of one line by id. The rest of the key makes it the logical edge
+	// key: writers rely on it to ignore an edge the generation already has.
+	edgesByFromLineKindIndexDDL = `CREATE UNIQUE INDEX IF NOT EXISTS edges_by_from_line_kind ON edges(view_gen, from_key, line, kind, to_key, file_key)`
+	jsModuleIndexDDL            = `CREATE INDEX IF NOT EXISTS edges_by_js_module ON edges(view_gen, ` + jsModuleExpr + `) WHERE ` + jsModuleExpr + ` IS NOT NULL`
 	// Compact supplementary-name scans never visit the wide nodes payload.
 	// Repo equality narrows the scan, the name length then skips names too
 	// short to contain the substring; trailing columns cover scope predicates.
@@ -203,11 +194,14 @@ var bulkAlwaysLiveIndexes = []bulkDroppableIndex{
 	{nodesByGenerationIndexName, nodesByGenerationIndexDDL},
 	{"nodes_name_candidates", nodesNameCandidatesIndexDDL},
 	{edgesByGenerationIndexName, edgesByGenerationIndexDDL},
+	{"edges_by_from_line_kind", edgesByFromLineKindIndexDDL},
+	// The edges between two nodes, which semantic passes probe during a cold load
+	// too. A pair has few rows, so a read that wants one kind of them filters.
+	{"edges_by_from_to", `CREATE INDEX IF NOT EXISTS edges_by_from_to ON edges(view_gen, from_key, to_key)`},
 	{contractOwnerGenerationIndexName, contractOwnerGenerationIndexDDL},
 	{contractSeedCandidateIndexName, contractSeedCandidateIndexDDL},
 	{"nodes_repo_files", `CREATE INDEX IF NOT EXISTS nodes_repo_files ON nodes(repo_prefix, workspace_id, language, file_path, id) WHERE kind = 'file'`},
-	{"edges_by_unresolved", `CREATE INDEX IF NOT EXISTS edges_by_unresolved ON edges(is_unresolved) WHERE is_unresolved = 1`},
-	{"edges_fnvalue_prefixed", `CREATE INDEX IF NOT EXISTS edges_fnvalue_prefixed ON edges(view_gen, to_id) WHERE to_id LIKE '%::unresolved::fnvalue::%'`},
+	{"edges_by_unresolved", `CREATE INDEX IF NOT EXISTS edges_by_unresolved ON edges(view_gen) WHERE is_unresolved = 1`},
 	{"nodes_go_receiver_type", `CREATE INDEX IF NOT EXISTS nodes_go_receiver_type ON nodes(repo_prefix, file_dir, name, id) WHERE language = 'go' AND kind IN ('type', 'interface') AND name <> '' AND file_path <> ''`},
 }
 
@@ -519,10 +513,6 @@ func (s *Store) beginBulkLoadLocked() (outcome, reason string) {
 	for _, idx := range bulkDroppableIndexes {
 		_, _ = conn.ExecContext(ctx, "DROP INDEX IF EXISTS "+idx.name)
 	}
-	// The lazily built kind index goes too (the builder restores it once the
-	// window closes); clear the presence cache first so no new reader pins it.
-	s.forgetKindGenerationIndex()
-	_, _ = conn.ExecContext(ctx, "DROP INDEX IF EXISTS "+edgesByKindGenerationIndexName)
 
 	s.bulkConn = conn
 	s.syncBulkWindowLocked()

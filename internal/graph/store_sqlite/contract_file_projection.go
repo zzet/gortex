@@ -4,7 +4,6 @@ import (
 	"context"
 	"database/sql"
 	"sort"
-	"strings"
 
 	"github.com/zzet/gortex/internal/graph"
 )
@@ -13,13 +12,7 @@ var _ graph.ContractFileProjectionReader = (*Store)(nil)
 
 const contractOwnerKindsSQL = `('provides','consumes','handles_route')`
 
-func contractProjectionEdgeColumns() string {
-	columns := strings.Split(lookupEdgeCols, ", ")
-	for i := range columns {
-		columns[i] = "e." + columns[i]
-	}
-	return strings.Join(columns, ", ")
-}
+func contractProjectionEdgeColumns() string { return lookupQualifiedEdgeCols }
 
 // LoadContractFileProjectionContext reads one physical generation. File paths
 // are already repository-qualified; sibling owner rows intentionally retain all
@@ -51,6 +44,7 @@ func (s *Store) loadContractProjection(ctx context.Context, paths, ids []string,
 	}
 	// Even an empty request checks the connection lifetime. A closed physical
 	// layer must not certify an empty composed projection.
+	read := s.newEdgeReader()
 	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
 		return graph.ContractFileProjection{}, err
@@ -73,9 +67,9 @@ func (s *Store) loadContractProjection(ctx context.Context, paths, ids []string,
 					p.ScalarNodes = append(p.ScalarNodes, node)
 				}
 			}
-			query = `SELECT COALESCE(n.repo_prefix,''), ` + contractProjectionEdgeColumns() + ` FROM edges AS e INDEXED BY edges_by_file LEFT JOIN nodes AS n ON n.id = e.from_id AND n.view_gen = e.view_gen WHERE e.file_path IN (` + inPlaceholders(len(chunk)) + `) AND e.view_gen = ? AND e.kind IN ` + contractOwnerKindsSQL + ` LIMIT ?`
+			query = `SELECT COALESCE(n.repo_prefix,''), ` + contractProjectionEdgeColumns() + ` FROM edges AS e INDEXED BY edges_by_file LEFT JOIN nodes AS n ON n.id = (SELECT text FROM symbol_ids WHERE key = e.from_key) AND n.view_gen = e.view_gen WHERE e.file_key IN (SELECT key FROM edge_paths WHERE text IN (` + inPlaceholders(len(chunk)) + `)) AND e.view_gen = ? AND e.kind IN ` + contractOwnerKindsSQL + ` LIMIT ?`
 			args[len(args)-1] = budget + 1
-			rows, err := s.contractProjectionEdges(ctx, tx, query, args, &budget)
+			rows, err := read.contractProjectionEdges(ctx, tx, query, args, &budget)
 			if err != nil {
 				return graph.ContractFileProjection{}, err
 			}
@@ -99,16 +93,16 @@ func (s *Store) loadContractProjection(ctx context.Context, paths, ids []string,
 				p.Targets[node.ID] = node
 			}
 		}
-		query = `SELECT COALESCE(n.repo_prefix,''), ` + contractProjectionEdgeColumns() + ` FROM edges AS e INDEXED BY edges_by_to LEFT JOIN nodes AS n ON n.id = e.from_id AND n.view_gen = e.view_gen WHERE e.to_id IN (` + inPlaceholders(len(chunk)) + `) AND e.view_gen = ? AND e.kind IN ` + contractOwnerKindsSQL + ` LIMIT ?`
+		query = `SELECT COALESCE(n.repo_prefix,''), ` + contractProjectionEdgeColumns() + ` FROM edges AS e INDEXED BY edges_by_to LEFT JOIN nodes AS n ON n.id = (SELECT text FROM symbol_ids WHERE key = e.from_key) AND n.view_gen = e.view_gen WHERE e.to_key IN (SELECT key FROM symbol_ids WHERE text IN (` + inPlaceholders(len(chunk)) + `)) AND e.view_gen = ? AND e.kind IN ` + contractOwnerKindsSQL + ` LIMIT ?`
 		args[len(args)-1] = budget + 1
-		rows, err := s.contractProjectionEdges(ctx, tx, query, args, &budget)
+		rows, err := read.contractProjectionEdges(ctx, tx, query, args, &budget)
 		if err != nil {
 			return graph.ContractFileProjection{}, err
 		}
 		p.OwnerRows = append(p.OwnerRows, rows...)
-		query = `SELECT COALESCE(n.repo_prefix,''), ` + contractProjectionEdgeColumns() + ` FROM edges AS e INDEXED BY edges_by_from LEFT JOIN nodes AS n ON n.id = e.from_id AND n.view_gen = e.view_gen WHERE e.from_id IN (` + inPlaceholders(len(chunk)) + `) AND e.view_gen = ? AND e.kind IN ` + contractOwnerKindsSQL + ` LIMIT ?`
+		query = `SELECT COALESCE(n.repo_prefix,''), ` + contractProjectionEdgeColumns() + ` FROM edges AS e INDEXED BY edges_by_from LEFT JOIN nodes AS n ON n.id = (SELECT text FROM symbol_ids WHERE key = e.from_key) AND n.view_gen = e.view_gen WHERE e.from_key IN (SELECT key FROM symbol_ids WHERE text IN (` + inPlaceholders(len(chunk)) + `)) AND e.view_gen = ? AND e.kind IN ` + contractOwnerKindsSQL + ` LIMIT ?`
 		args[len(args)-1] = budget + 1
-		rows, err = s.contractProjectionEdges(ctx, tx, query, args, &budget)
+		rows, err = read.contractProjectionEdges(ctx, tx, query, args, &budget)
 		if err != nil {
 			return graph.ContractFileProjection{}, err
 		}
@@ -148,8 +142,8 @@ func (s *Store) contractProjectionNodes(ctx context.Context, tx *sql.Tx, query s
 	return out, nil
 }
 
-func (s *Store) contractProjectionEdges(ctx context.Context, tx *sql.Tx, query string, args []any, budget *int) ([]graph.RepoEdgeRow, error) {
-	rows, err := tx.QueryContext(ctx, query, args...)
+func (r *edgeReader) contractProjectionEdges(ctx context.Context, tx *sql.Tx, query string, args []any, budget *int) ([]graph.RepoEdgeRow, error) {
+	rows, err := tx.QueryContext(ctx, r.sql(query), args...)
 	if err != nil {
 		return nil, err
 	}
@@ -157,7 +151,7 @@ func (s *Store) contractProjectionEdges(ctx context.Context, tx *sql.Tx, query s
 	var out []graph.RepoEdgeRow
 	for rows.Next() {
 		var repo string
-		edge, err := s.scanEdgeCursor(repoPrefixedEdgeScanner{scanner: rows, repo: &repo})
+		edge, err := r.scan(repoPrefixedEdgeScanner{scanner: rows, repo: &repo})
 		if err != nil {
 			return nil, err
 		}

@@ -179,12 +179,11 @@ func (s *Store) ScanReceiverMutationWrites(
 	if !ok {
 		return
 	}
-	stmt, err := s.db.Prepare(`
-SELECT id, from_id, to_id, meta
-FROM edges
+	stmt, err := readIndexed(`SELECT id, `+edgeFromText+`, `+edgeToText+`, meta
+FROM edges`+edgesByKindHint+`
 WHERE kind = ? AND id > ? AND id <= ? AND view_gen = ?
 ORDER BY id
-LIMIT ?`)
+LIMIT ?`, s.db.Prepare)
 	if err != nil {
 		panicOnFatal(err)
 		return
@@ -240,11 +239,11 @@ const receiverMutationCallRowsSQL = `
 WITH requested(id) AS (
     SELECT CAST(value AS INTEGER) FROM json_each(?)
 )
-SELECT e.id, e.from_id, e.to_id, e.file_path, e.line,
+SELECT e.id, (SELECT text FROM symbol_ids WHERE key = e.from_key), (SELECT text FROM symbol_ids WHERE key = e.to_key), (SELECT text FROM edge_paths WHERE key = e.file_key), e.line,
        target.kind, target.name, target.meta
 FROM requested AS r
 CROSS JOIN edges AS e ON e.id = r.id AND e.view_gen = ?
-LEFT JOIN nodes AS target ON target.id = e.to_id AND target.view_gen = e.view_gen
+LEFT JOIN nodes AS target ON target.id = (SELECT text FROM symbol_ids WHERE key = e.to_key) AND target.view_gen = e.view_gen
 ORDER BY e.id`
 
 // ScanReceiverMutationCalls retains only calls stamped as own-receiver field

@@ -1118,7 +1118,7 @@ func (s *Store) bundlesForHits(ctx context.Context, hits []graph.SymbolHit, stat
 			stats.NodeRows = len(nodes)
 		}
 		legStart = bundleLegStart(stats)
-		out, err = s.edgesByNodeIDsContext(ctx, missIDs, "from_id", func(e *graph.Edge) string { return e.From })
+		out, err = s.edgesByNodeIDsContext(ctx, missIDs, "from_key", func(e *graph.Edge) string { return e.From })
 		if err != nil {
 			return nil, err
 		}
@@ -1129,7 +1129,7 @@ func (s *Store) bundlesForHits(ctx context.Context, hits []graph.SymbolHit, stat
 			}
 		}
 		legStart = bundleLegStart(stats)
-		in, err = s.edgesByNodeIDsContext(ctx, missIDs, "to_id", func(e *graph.Edge) string { return e.To })
+		in, err = s.edgesByNodeIDsContext(ctx, missIDs, "to_key", func(e *graph.Edge) string { return e.To })
 		if err != nil {
 			return nil, err
 		}

@@ -30,6 +30,7 @@ VALUES ('repo/types/model.go::Widget', 'type', 'Widget', 'types/model.go', 'repo
 	if err != nil {
 		t.Fatalf("populate planner fixture: %v", err)
 	}
+	writeTextEdges(t, store.writerDB)
 	_, err = store.writerDB.Exec(`
 WITH digits(d) AS (VALUES(0),(1),(2),(3),(4),(5),(6),(7),(8),(9)),
 seq(x) AS (
@@ -37,7 +38,7 @@ seq(x) AS (
     FROM digits AS a, digits AS b, digits AS c, digits AS d
     LIMIT 5000
 )
-INSERT INTO edges(from_id, to_id, kind, file_path, line)
+INSERT INTO edges_text(from_id, to_id, kind, file_path, line)
 SELECT 'hub', printf('node-%05d', x), 'calls', 'hub.go', x
 FROM seq`)
 	if err != nil {
@@ -72,8 +73,10 @@ FROM seq`)
 		t.Fatalf("close graph planner stats: %v", err)
 	}
 	wantIndexes := []string{
+		"edges_by_file",
 		"edges_by_from",
 		"edges_by_from_line_kind",
+		"edges_by_from_to",
 		"edges_by_generation",
 		"edges_by_kind",
 		"edges_by_to",
@@ -87,7 +90,6 @@ FROM seq`)
 		"nodes_by_repo_language_name",
 		"nodes_go_receiver_type",
 		"nodes_stats_histogram",
-		"sqlite_autoindex_edges_1",
 	}
 	if !reflect.DeepEqual(gotIndexes, wantIndexes) {
 		t.Fatalf("synchronous graph stats = %v, want %v", gotIndexes, wantIndexes)
@@ -100,12 +102,12 @@ FROM seq`)
 		t.Fatalf("selective file query missed nodes_by_file after stats refresh:\n%s", plan)
 	}
 
-	// The table's UNIQUE key also starts with from_id. On the production
-	// corpus a stats-blind planner chose that key and reread every edge owned by
-	// a hub source; the line-bearing stat must keep exact-site probes selective.
+	// Two more keys start with the source. On the production corpus a
+	// stats-blind planner chose such a key and reread every edge owned by a hub
+	// source; the line-bearing stat must keep exact-site probes selective.
 	plan = explainPlannerQueryPlan(t, store.db,
-		`SELECT to_id FROM edges WHERE from_id = ? AND line = ? AND kind = ? AND view_gen = ?`,
-		"hub", 1, "calls", baseViewGeneration)
+		`SELECT to_key FROM edges WHERE from_key = ? AND line = ? AND kind = ? AND view_gen = ?`,
+		1, 1, "calls", baseViewGeneration)
 	if !strings.Contains(plan, "edges_by_from_line_kind") {
 		t.Fatalf("exact-site query missed edges_by_from_line_kind after stats refresh:\n%s", plan)
 	}
@@ -113,14 +115,14 @@ FROM seq`)
 	// These indexes have no competing left-prefix path. They remain selected
 	// without paying synchronous ANALYZE page counts for them.
 	plan = explainPlannerQueryPlan(t, store.db,
-		`SELECT from_id FROM edges WHERE to_id = ? AND kind = ? AND view_gen = ?`,
-		"node-00001", "calls", baseViewGeneration)
+		`SELECT from_key FROM edges WHERE to_key = ? AND kind = ? AND view_gen = ?`,
+		2, "calls", baseViewGeneration)
 	if !strings.Contains(plan, "edges_by_to") {
 		t.Fatalf("in-edge query missed edges_by_to without a dedicated stat:\n%s", plan)
 	}
 	plan = explainPlannerQueryPlan(t, store.db,
-		`SELECT from_id FROM edges WHERE file_path = ? AND kind = ? AND view_gen = ?`,
-		"hub.go", "calls", baseViewGeneration)
+		`SELECT from_key FROM edges WHERE file_key = ? AND kind = ? AND view_gen = ?`,
+		1, "calls", baseViewGeneration)
 	if !strings.Contains(plan, "edges_by_file") {
 		t.Fatalf("file-edge query missed edges_by_file without a dedicated stat:\n%s", plan)
 	}
@@ -261,47 +263,6 @@ func TestBulkCheckpointTimeoutPolicy(t *testing.T) {
 	}
 	if bulkFinalCheckpointTimeout != 30*time.Second {
 		t.Fatalf("final PASSIVE timeout = %s, want 30s", bulkFinalCheckpointTimeout)
-	}
-}
-
-// The lazy edges_by_kind_generation (kind, view_gen) is built with its
-// statistics row. Without one a read by file and kind, refreshed statistics
-// everywhere else, takes it over edges_by_file and walks every edge of the
-// kind in the generation.
-func TestLazyKindGenerationIndexKeepsFileEdgeReadsOnTheFileIndex(t *testing.T) {
-	t.Setenv("GORTEX_SQLITE_LAZY_INDEXES", "off") // this case builds the index itself
-	store := openPlannerStatsTestStore(t)
-	_, err := store.writerDB.Exec(`
-WITH digits(d) AS (VALUES(0),(1),(2),(3),(4),(5),(6),(7),(8),(9)),
-seq(x) AS (
-    SELECT a.d*1000 + b.d*100 + c.d*10 + d.d + 1
-    FROM digits AS a, digits AS b, digits AS c, digits AS d
-    LIMIT 5000
-)
-INSERT INTO edges(from_id, to_id, kind, file_path, line)
-SELECT 'hub', printf('node-%05d', x), 'calls', printf('file-%05d.go', x / 10), x
-FROM seq`)
-	if err != nil {
-		t.Fatalf("populate edge planner fixture: %v", err)
-	}
-	store.writeMu.Lock()
-	err = store.refreshPlannerStatsLocked(t.Context())
-	store.writeMu.Unlock()
-	if err != nil {
-		t.Fatalf("refresh planner stats: %v", err)
-	}
-	if err := store.buildKindGenerationIndexOnce(t.Context()); err != nil {
-		t.Fatalf("build: %v", err)
-	}
-	var stat string
-	if err := store.db.QueryRow(`SELECT stat FROM sqlite_stat1 WHERE idx = ?`, edgesByKindGenerationIndexName).Scan(&stat); err != nil {
-		t.Fatalf("no statistics row for %s: %v", edgesByKindGenerationIndexName, err)
-	}
-	plan := explainPlannerQueryPlan(t, store.db,
-		`SELECT from_id FROM edges WHERE file_path = ? AND kind = ? AND view_gen = ?`,
-		"file-00042.go", "calls", baseViewGeneration)
-	if !strings.Contains(plan, "edges_by_file") || strings.Contains(plan, edgesByKindGenerationIndexName) {
-		t.Fatalf("file-edge query left edges_by_file once %s exists (stat %q):\n%s", edgesByKindGenerationIndexName, stat, plan)
 	}
 }
 

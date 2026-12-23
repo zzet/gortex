@@ -43,7 +43,10 @@ func seedOlderStore(t *testing.T, version, nodes int) string {
 	}
 	require.NoError(t, s.AddBatchChecked(batch, edges))
 	require.NoError(t, s.Close())
-	withRawDB(t, path, func(db *sql.DB) { require.NoError(t, setUserVersion(db, version)) })
+	withRawDB(t, path, func(db *sql.DB) {
+		useTextEdges(t, db)
+		require.NoError(t, setUserVersion(db, version))
+	})
 	return path
 }
 

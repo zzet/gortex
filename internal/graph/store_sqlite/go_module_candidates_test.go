@@ -22,11 +22,12 @@ func TestExternalCallCandidatePaging(t *testing.T) {
 	for line := 521; line <= 1040; line++ {
 		s.AddEdge(&graph.Edge{From: "a/main.go::Caller", To: "dep::example.org/library::Hello", Kind: graph.EdgeReferences, FilePath: "a/main.go", Line: line})
 	}
-	var highWater int64
-	require.NoError(t, s.db.QueryRow("SELECT MAX(id) FROM edges").Scan(&highWater))
-	page, err := s.externalCallCandidatePage(graph.EdgeCalls, 0, highWater)
+	ids, err := s.externalCallEdgeIDs()
 	require.NoError(t, err)
-	require.Len(t, page.Edges, 512)
+	page, left, err := s.externalCallCandidatePage(ids)
+	require.NoError(t, err)
+	require.Len(t, page, externalCallPageRows)
+	require.Len(t, left, 1040-externalCallPageRows)
 	seen := make(map[int]bool)
 	for edge := range s.ExternalCallCandidateEdgesSeq() {
 		require.False(t, seen[edge.Line], "reindexed edges must not re-enter the scan")

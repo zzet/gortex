@@ -41,9 +41,9 @@ func TestPerSaveFrontierPlansLockedAcrossStatisticsRegimes(t *testing.T) {
 			}
 			// The rows the measured real-repository store carried.
 			for _, row := range [][3]string{
-				{"edges", "edges_by_from_line_kind", "946322 1001 14 3 3"},
-				{"edges", "edges_by_generation", "946322 1001 1"},
-				{"edges", "edges_by_kind", "946322 501"},
+				{"edges", "edges_by_from_line_kind", "946322 1001 14 3 3 1 1"},
+				{"edges", "edges_by_generation", "946322 1001"},
+				{"edges", "edges_by_kind", "946322 1001 501"},
 				{"nodes", "nodes_by_file", "185194 13 13"},
 				{"nodes", "nodes_by_generation", "185194 1001 1"},
 				{"nodes", "nodes_by_kind", "185194 501 501"},
@@ -148,7 +148,7 @@ func TestPerSaveFrontierPlansLockedAcrossStatisticsRegimes(t *testing.T) {
 					if strings.HasPrefix(trimmed, "SEARCH nodes USING ") && strings.Contains(trimmed, "repo_prefix>?") {
 						restRanges++
 					}
-					if strings.HasPrefix(trimmed, "SEARCH e USING ") && (strings.Contains(trimmed, "from_id=?") || strings.Contains(trimmed, "to_id=?")) {
+					if strings.HasPrefix(trimmed, "SEARCH e USING ") && (strings.Contains(trimmed, "from_key=?") || strings.Contains(trimmed, "to_key=?")) {
 						restSeeks++
 					}
 				}
@@ -174,7 +174,7 @@ func TestPerSaveFrontierPlansLockedAcrossStatisticsRegimes(t *testing.T) {
 					if len(fields) < 2 || (fields[1] != "e" && fields[1] != "edges") {
 						continue
 					}
-					if fields[0] != "SEARCH" || !strings.Contains(line, "from_id=?") {
+					if fields[0] != "SEARCH" || !strings.Contains(line, "from_key=?") {
 						t.Errorf("contract_eviction_closure: edges not sought by source (%s):\n%s", trimPlanLine(line), strings.Join(closure, "\n"))
 					}
 					sourceSeeks++
@@ -278,7 +278,7 @@ func TestReplaceDerivedContractsRemovesIncidentEdgesBothWays(t *testing.T) {
 
 func allEdgeRows(t *testing.T, s *Store) []string {
 	t.Helper()
-	rows, err := s.db.Query(`SELECT from_id, to_id FROM edges WHERE view_gen = ?`, s.viewGen)
+	rows, err := s.db.Query(`SELECT from_id, to_id FROM edges_text WHERE view_gen = ?`, s.viewGen)
 	if err != nil {
 		t.Fatal(err)
 	}

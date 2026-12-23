@@ -242,9 +242,9 @@ func TestSQLiteBoundedAdjacencyPlansUsePredicateIndexes(t *testing.T) {
 		index       string
 		constraints string
 	}{
-		{name: "outgoing", query: boundedOutgoingAdjacencySQL(1), args: []any{"source", string(graph.EdgeCalls), baseViewGeneration, 2}, index: "EDGES_BY_FROM", constraints: "(VIEW_GEN=? AND FROM_ID=? AND KIND=?)"},
-		{name: "incoming", query: boundedIncomingAdjacencySQL(1), args: []any{"target", string(graph.EdgeCalls), baseViewGeneration, 2}, index: "EDGES_BY_TO", constraints: "(VIEW_GEN=? AND TO_ID=? AND KIND=?)"},
-		{name: "site", query: boundedOutgoingSiteAdjacencySQL(1), args: []any{"source", 10, string(graph.EdgeCalls), baseViewGeneration, 2}, index: "EDGES_BY_FROM_LINE_KIND", constraints: "(VIEW_GEN=? AND FROM_ID=? AND LINE=? AND KIND=?)"},
+		{name: "outgoing", query: boundedOutgoingAdjacencySQL(1), args: []any{"source", string(graph.EdgeCalls), baseViewGeneration, 2}, index: "EDGES_BY_FROM", constraints: "(VIEW_GEN=? AND FROM_KEY=? AND KIND=?)"},
+		{name: "incoming", query: boundedIncomingAdjacencySQL(1), args: []any{"target", string(graph.EdgeCalls), baseViewGeneration, 2}, index: "EDGES_BY_TO", constraints: "(VIEW_GEN=? AND TO_KEY=? AND KIND=?)"},
+		{name: "site", query: boundedOutgoingSiteAdjacencySQL(1), args: []any{"source", 10, string(graph.EdgeCalls), baseViewGeneration, 2}, index: "EDGES_BY_FROM_LINE_KIND", constraints: "(VIEW_GEN=? AND FROM_KEY=? AND LINE=? AND KIND=?)"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			rows, err := store.db.Query("EXPLAIN QUERY PLAN "+test.query, test.args...)
@@ -268,7 +268,7 @@ func TestSQLiteBoundedAdjacencyPlansUsePredicateIndexes(t *testing.T) {
 			if strings.Contains(plan, "SCAN EDGES") || strings.Contains(plan, "ORDER BY") || strings.Contains(plan, "TEMP B-TREE") {
 				t.Fatalf("bounded adjacency plan scans/sorts:\n%s", plan)
 			}
-			if !strings.Contains(plan, "USING INDEX "+test.index) || !strings.Contains(plan, test.constraints) {
+			if !strings.Contains(strings.ReplaceAll(plan, "COVERING INDEX", "INDEX"), "USING INDEX "+test.index+" ") || !strings.Contains(plan, test.constraints) {
 				t.Fatalf("bounded adjacency plan missed %s %s:\n%s", test.index, test.constraints, plan)
 			}
 		})
@@ -310,7 +310,7 @@ func TestSQLiteEdgesByFromLineKindIndexOpensIdempotently(t *testing.T) {
 			t.Fatalf("bounded-site index rows: %v", err)
 		}
 		_ = rows.Close()
-		if !reflect.DeepEqual(columns, []string{"view_gen", "from_id", "line", "kind"}) {
+		if !reflect.DeepEqual(columns, []string{"view_gen", "from_key", "line", "kind", "to_key", "file_key"}) {
 			t.Fatalf("reopen %d bounded-site columns = %#v", reopen, columns)
 		}
 		var schemaBefore, schemaAfter int

@@ -72,7 +72,6 @@ var editDeltaAbsentCapabilities = map[string]string{
 	"graph.OverlayDetachedSummaryReader":                   "a capability of the immutable overlay layers a delta composes over, asserted on the layers below, never on the delta",
 	"graph.OverlayOwnedIdentityLister":                     "a capability of the overlay layers a delta composes over and of its own layer (what each speaks for, PathKeysAboveChain), asserted on those layers, never on the delta",
 	"graph.RefFactsChainSplitter":                          "asserted by a delta on the view below it (its base) to split the chain's facts from the kept stack, never on the delta itself",
-	"anonymous{EdgesByKindKindFirst}":                      "asserted by the delta on the store at the bottom of its own stack (the kind-first scan of a whole corpus), never on the delta",
 	"graph.OverlayLayerProjectionReader":                   "a capability of an immutable overlay layer the delta composes over, asserted on the layers below, never on the delta",
 	"graph.OverlayLayerCheckedNameReader":                  "a capability of an immutable overlay layer the delta composes over (its checked name reads), asserted on the layers below, never on the delta",
 	"graph.CheckedNameReader":                              "asserted by the delta on the store at the bottom of its own stack (its checked name reads), never on the delta; the delta's checked name read is FindNodesByResolverNameScopes",

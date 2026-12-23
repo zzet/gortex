@@ -63,15 +63,15 @@ WITH owner_files(file_path) AS (
 )
 DELETE FROM edges
 WHERE kind IN (?, ?, ?)
-  AND file_path IN (SELECT file_path FROM owner_files)
+  AND file_key IN (SELECT key FROM edge_paths WHERE text IN (SELECT file_path FROM owner_files))
   AND view_gen = ?
   AND EXISTS (
       SELECT 1 FROM nodes AS source
-      WHERE source.id = edges.from_id AND source.repo_prefix = ? AND source.view_gen = ?
+      WHERE source.id = (SELECT text FROM symbol_ids WHERE key = edges.from_key) AND source.repo_prefix = ? AND source.view_gen = ?
   )
   AND EXISTS (
       SELECT 1 FROM nodes AS target
-      WHERE target.id = edges.to_id AND target.kind = ? AND target.view_gen = ?
+      WHERE target.id = (SELECT text FROM symbol_ids WHERE key = edges.to_key) AND target.kind = ? AND target.view_gen = ?
   )`, filesJSON,
 			string(graph.EdgeProvides), string(graph.EdgeConsumes), string(graph.EdgeHandlesRoute),
 			s.viewGen,
@@ -115,14 +115,14 @@ WITH touched(id) AS (
     WHERE node.kind = ?
       AND NOT EXISTS (
           SELECT 1 FROM edges AS owner
-          WHERE owner.to_id = node.id AND owner.kind IN (?, ?, ?)
+          WHERE owner.to_key = (SELECT key FROM symbol_ids WHERE text = node.id) AND owner.kind IN (?, ?, ?)
             AND owner.view_gen = ?
       )
 )`
 		removed, execErr := countEdgeWrite(tx.Exec(orphanContractIDs+`
 DELETE FROM edges
-WHERE (from_id IN (SELECT id FROM orphan)
-    OR to_id IN (SELECT id FROM orphan))
+WHERE (from_key IN (SELECT key FROM symbol_ids WHERE text IN (SELECT id FROM orphan))
+    OR to_key IN (SELECT key FROM symbol_ids WHERE text IN (SELECT id FROM orphan)))
   AND view_gen = ?`,
 			prunableJSON, s.viewGen, string(graph.KindContract),
 			string(graph.EdgeProvides), string(graph.EdgeConsumes), string(graph.EdgeHandlesRoute),

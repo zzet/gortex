@@ -63,7 +63,7 @@ func TestRowCountersFollowEveryWritePath(t *testing.T) {
 	requireCountersExact(t, store, 0, generationID)
 
 	store.writeMu.Lock()
-	_, err := store.writerDB.Exec(`DELETE FROM edges WHERE view_gen = 0 AND file_path = 'repo/b.go' AND line < 10`)
+	_, err := store.writerDB.Exec(`DELETE FROM edges WHERE view_gen = 0 AND file_key = (SELECT key FROM edge_paths WHERE text = 'repo/b.go') AND line < 10`)
 	require.NoError(t, err)
 	_, err = store.writerDB.Exec(`DELETE FROM nodes WHERE view_gen = 0 AND file_path = 'repo/b.go' AND name IN ('F1','F2','F3')`)
 	require.NoError(t, err)
