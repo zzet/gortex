@@ -32,7 +32,7 @@ func emitGoFunctionShape(ownerID string, defNode *sitter.Node, paramsCap, result
 	// body takes the capture-plan path, which binds the receiver and named
 	// results there.
 	emitGoReceiverNode(ownerID, defNode, src, filePath, result)
-	emitGoParamNodes(ownerID, paramsCap, src, filePath, declLine, result)
+	emitGoParamNodes(ownerID, paramsCap, src, filePath, imports, result)
 	emitGoReturnEdges(ownerID, resultCap, src, filePath, declLine, result)
 	emitGoResultNodes(ownerID, capturedGoNode(resultCap), src, filePath, result)
 	emitGoGenericParamNodes(ownerID, defNode, src, filePath, declLine, result)
@@ -184,14 +184,13 @@ func emitGoChannelOps(ownerID string, body *sitter.Node, src []byte, filePath st
 // per identifier. Multi-name parameter declarations like
 // `(a, b int)` produce two param nodes that share a typed_as target.
 // Variadic parameters carry meta.variadic=true on the param node.
-// The blank identifier `_` is skipped. The line argument is the
-// declaration's anchor line, kept for parity with the other
-// helpers though the param's own start line wins where present.
-func emitGoParamNodes(ownerID string, paramsCap *parser.CapturedNode, src []byte, filePath string, _ int, result *parser.ExtractionResult) {
+// The blank identifier `_` is skipped.
+func emitGoParamNodes(ownerID string, paramsCap *parser.CapturedNode, src []byte, filePath string, imports map[string]string, result *parser.ExtractionResult) {
 	if paramsCap == nil || paramsCap.Node == nil {
 		return
 	}
 	list := paramsCap.Node
+	receiverArgs := goReceiverTypeArgs(list.Parent())
 	pos := 0
 	for i, _nc := 0, int(list.NamedChildCount()); i < _nc; i++ {
 		decl := list.NamedChild(i)
@@ -204,9 +203,14 @@ func emitGoParamNodes(ownerID string, paramsCap *parser.CapturedNode, src []byte
 			continue
 		}
 		typeNode := decl.ChildByFieldName("type")
-		typeName := ""
+		typeName, importPath := "", ""
+		qualified := false
 		if typeNode != nil {
-			typeName = canonicalizeGoTypeRef(typeNode.Content(src))
+			raw := typeNode.Content(src)
+			typeName = canonicalizeGoTypeRef(raw)
+			if typeName != "" && strings.Contains(raw, ".") {
+				importPath, qualified = goParamTypeImport(typeNode, src, typeName, imports)
+			}
 		}
 		// One declaration may carry multiple identifier names sharing
 		// a single type. Walk all identifier children, skipping the
@@ -233,6 +237,16 @@ func emitGoParamNodes(ownerID string, paramsCap *parser.CapturedNode, src []byte
 			}
 			if typeName != "" {
 				meta["type"] = typeName
+				if qualified {
+					meta[graph.MetaParamTypeImport] = importPath
+				} else if receiverArgs != nil {
+					for k, count := 0, int(receiverArgs.NamedChildCount()); k < count; k++ {
+						if receiverArgs.NamedChild(k).Content(src) == typeName {
+							meta[graph.MetaParamTypeRefs] = map[string]any{typeName: false}
+							break
+						}
+					}
+				}
 			}
 			result.Nodes = append(result.Nodes, &graph.Node{
 				ID:        paramID,
@@ -266,6 +280,55 @@ func emitGoParamNodes(ownerID string, paramsCap *parser.CapturedNode, src []byte
 	}
 }
 
+// Follow only the declared type, never qualifiers in array lengths or type
+// arguments. The bool records a syntactic qualifier, even if its alias
+// has no known import path. An unqualified type has no import key at all.
+func goParamTypeImport(n *sitter.Node, src []byte, name string, imports map[string]string) (string, bool) {
+	for n != nil {
+		switch n.Type() {
+		case "pointer_type", "parenthesized_type":
+			n = firstNonCommentNamedChild(n)
+		case "slice_type", "array_type":
+			n = n.ChildByFieldName("element")
+		case "generic_type":
+			n = n.ChildByFieldName("type")
+		case "qualified_type":
+			pkg, id := n.ChildByFieldName("package"), n.ChildByFieldName("name")
+			if pkg != nil && id != nil && id.Content(src) == name {
+				return imports[pkg.Content(src)], true
+			}
+			return "", false
+		default:
+			return "", false
+		}
+	}
+	return "", false
+}
+
+// Receiver type arguments declare method-local type parameters, independently
+// of the names chosen by the generic type declaration.
+func goReceiverTypeArgs(decl *sitter.Node) *sitter.Node {
+	if decl == nil || decl.Type() != "method_declaration" {
+		return nil
+	}
+	receiver := decl.ChildByFieldName("receiver")
+	if receiver == nil {
+		return nil
+	}
+	param := firstChildOfType(receiver, "parameter_declaration")
+	if param == nil {
+		return nil
+	}
+	n := param.ChildByFieldName("type")
+	for n != nil && (n.Type() == "pointer_type" || n.Type() == "parenthesized_type") {
+		n = firstNonCommentNamedChild(n)
+	}
+	if n == nil || n.Type() != "generic_type" {
+		return nil
+	}
+	return firstChildOfType(n, "type_arguments")
+}
+
 // emitGoReceiverNode emits a method's named receiver as a KindParam node,
 // `<method-id>#param:<name>`, and returns its name and canonical type ("" for
 // a function, or an unnamed or blank receiver). Rust's self and Python's
@@ -283,15 +346,12 @@ func emitGoReceiverNode(ownerID string, defNode *sitter.Node, src []byte, filePa
 	if list == nil {
 		return "", ""
 	}
+	_, typeText := goReceiver(list, src)
+	typeName := canonicalizeGoTypeRef(typeText)
 	for i, _nc := 0, int(list.NamedChildCount()); i < _nc; i++ {
 		decl := list.NamedChild(i)
 		if decl == nil {
 			continue
-		}
-		typeNode := decl.ChildByFieldName("type")
-		typeName := ""
-		if typeNode != nil {
-			typeName = canonicalizeGoTypeRef(typeNode.Content(src))
 		}
 		for j, _nc := 0, int(decl.NamedChildCount()); j < _nc; j++ {
 			c := decl.NamedChild(j)

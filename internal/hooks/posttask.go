@@ -183,11 +183,11 @@ const detectChangesAnswerBy = detectChangesBudget - 50*time.Millisecond
 
 // detectChangeSet asks the bridge for the current diff and decodes it.
 // answered is false when the bridge did not reply within detectChangesBudget,
-// or replied with nothing once detectChangesWait had passed; changes is nil
-// when it is unreachable or the payload is unusable.
+// or a daemon it reached replied with nothing once detectChangesWait had
+// passed; changes is nil when it is unreachable or the payload is unusable.
 func detectChangeSet(port int) (changes *changeSet, answered bool) {
 	started := time.Now()
-	raw, answered := callServerToolWithin(port, "detect_changes", map[string]any{
+	raw, replied, reached := callServerToolWithin(port, "detect_changes", map[string]any{
 		"scope": postTaskDiffScope,
 		// The briefings never read by_depth; summary_only drops the
 		// largest part of the response.
@@ -199,9 +199,24 @@ func detectChangeSet(port int) (changes *changeSet, answered bool) {
 		"answer_deadline": started.Add(detectChangesAnswerBy).UTC().Format(time.RFC3339Nano),
 	}, detectChangesBudget)
 	if raw == "" {
-		// The daemon refuses a wait_deadline that passed before it took
-		// the call up: a busy daemon, not an unreachable one.
-		return nil, answered && time.Since(started) < detectChangesWait
+		switch {
+		case !replied:
+			// Nothing came back inside the budget: a stalled daemon.
+			return nil, false
+		case !reached:
+			// No transport got an answer (or the HTTP dial never connected
+			// inside the budget): unreachable, which is silence however long
+			// the dial took to fail (#2250). Elapsed time is no evidence — a
+			// refused dial on WSL2 can outlast both detectChangesWait and
+			// detectChangesBudget.
+			return nil, true
+		default:
+			// A daemon answered, with nothing usable. It refuses a
+			// wait_deadline that passed before it took the call up — a busy
+			// daemon, not an unreachable one — and such a refusal cannot
+			// arrive before the deadline.
+			return nil, time.Since(started) < detectChangesWait
+		}
 	}
 	if err := json.Unmarshal([]byte(raw), &changes); err != nil {
 		return nil, true
@@ -398,8 +413,8 @@ func renderUnattributedFiles(attr attribution) string {
 }
 
 // stopReport is a Stop briefing split where the repeat gate needs it: the
-// session-scoped body, the repo-wide contract section (which repeats across
-// unrelated turns, so it is shown once until it changes) and the closing note.
+// session-scoped body, the contract section (which repeats across unrelated
+// turns, so it is shown once until it changes) and the closing note.
 // All three are empty when there is nothing to report.
 type stopReport struct {
 	Body      string
@@ -538,13 +553,11 @@ func buildPostTaskReport(port int, scope sessionScope) stopReport {
 	}
 	report := stopReport{Body: sb.String()}
 
-	// Contract mismatches. `contracts check` has no id filter, so this
-	// section stays repo-wide even when everything above is session-scoped —
-	// label it rather than drop a real signal or imply it is yours.
-	if contracts := renderContractMismatches(port); contracts != "" {
+	// Contract mismatches, in this session's files when they are known.
+	if contracts := renderContractMismatches(port, attr, changes.Repo); contracts != "" {
 		heading := "### API Contract Issues\n\n"
 		if attr.Attributed {
-			heading = "### API Contract Issues (repo-wide, not attributed to this session)\n\n"
+			heading = "### API Contract Issues (in files edited this session)\n\n"
 		}
 		report.Contracts = heading + contracts + "\n"
 	}
@@ -638,7 +651,7 @@ func buildMutationBriefing(port int, scope sessionScope) string {
 		out.WriteString(guards)
 		out.WriteString("\n")
 	}
-	if contracts := renderContractMismatches(port); contracts != "" {
+	if contracts := renderContractMismatches(port, attr, changes.Repo); contracts != "" {
 		out.WriteString("### Contracts\n\n")
 		out.WriteString(contracts)
 		out.WriteString("\n")
@@ -819,7 +832,11 @@ func renderStaleFlagHits(port int, ids []string) string {
 // truncates the orphan lists — the only actionable part — off the bottom in
 // any repo with enough matched pairs. Locate the orphan block and render from
 // there instead.
-func renderContractMismatches(port int) string {
+//
+// `contracts check` has no file filter, so when the changes are attributed the
+// orphans outside this session's files are dropped here: the agent cannot act
+// on them, and every session on the repo would be shown the same list.
+func renderContractMismatches(port int, attr attribution, repoPrefix string) string {
 	raw := strings.TrimSpace(callServerTool(port, "contracts", map[string]any{
 		"action":  "check",
 		"compact": true,
@@ -848,5 +865,49 @@ func renderContractMismatches(port int) string {
 	if orphanStart < 0 || (providers == 0 && consumers == 0) {
 		return ""
 	}
-	return cappedText(strings.TrimSpace(strings.Join(lines[orphanStart:], "\n")), 10, 1500)
+	lines = lines[orphanStart:]
+	if attr.Attributed {
+		files := slices.Concat(attr.OwnedFiles, attr.OtherRepoFiles)
+		if lines = orphansInFiles(lines, files, repoPrefix); len(lines) == 0 {
+			return ""
+		}
+	}
+	return cappedText(strings.TrimSpace(strings.Join(lines, "\n")), 10, 1500)
+}
+
+// orphansInFiles keeps the rows of a compact orphan block declared in one of
+// files, under recounted headers; a list left empty loses its header too. A row
+// reads `  [repo] <contract id> <path>:<line>`, where the path carries the repo
+// prefix in multi-repo mode. Files of the diffed repo, the one at repoPrefix, never
+// do; files of other repos always do.
+func orphansInFiles(lines, files []string, repoPrefix string) []string {
+	var out, rows []string
+	label := ""
+	flush := func() {
+		if len(rows) > 0 {
+			out = append(out, fmt.Sprintf("%s: %d", label, len(rows)))
+			out = append(out, rows...)
+		}
+		rows = nil
+	}
+	for _, line := range lines {
+		if strings.HasPrefix(line, "orphan ") {
+			flush()
+			label, _, _ = strings.Cut(line, ":")
+			continue
+		}
+		row := strings.TrimSpace(line)
+		if i := strings.LastIndexByte(row, ':'); i >= 0 {
+			row = strings.ReplaceAll(row[:i], `\`, "/")
+		}
+		if slices.ContainsFunc(files, func(f string) bool {
+			f = strings.ReplaceAll(f, `\`, "/")
+			return strings.HasSuffix(row, " "+f) ||
+				repoPrefix != "" && strings.HasSuffix(row, " "+repoPrefix+"/"+f)
+		}) {
+			rows = append(rows, line)
+		}
+	}
+	flush()
+	return out
 }

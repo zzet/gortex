@@ -1,3 +1,5 @@
+//go:build !gortex_indexer_sharded || gortex_indexer_shard1
+
 package indexer
 
 import (
@@ -37,13 +39,6 @@ import (
 // written against: both InvalidateDependencyCohort methods existed with zero
 // production callers, so a poll could never re-describe.
 
-// cohortStale reads a coordinator's stale mark under the lock that guards it.
-func cohortStale(c *CheckoutCoordinator) bool {
-	c.revisionMu.RLock()
-	defer c.revisionMu.RUnlock()
-	return c.cohortStale
-}
-
 // cachedIdentityKeys counts a ref-view manager's memo entries.
 func cachedIdentityKeys(m *RefViewManager) int {
 	m.identityMu.Lock()
@@ -66,8 +61,6 @@ type cohortWorkspaceFixture struct {
 	graphID    string
 	automatic  store_sqlite.Checkout
 }
-
-const cohortTestWorkspace = "cohort-workspace"
 
 func newCohortWorkspaceFixture(t *testing.T) *cohortWorkspaceFixture {
 	t.Helper()
@@ -116,24 +109,6 @@ func (f *cohortWorkspaceFixture) sibling(t *testing.T, name, workspace string) (
 	require.NoError(t, err)
 	require.NoError(t, tracked.CatalogErr)
 	return path, tracked.Prefix
-}
-
-// settledCoordinator stops one checkout's build loop and leaves its cohort
-// cache described and settled.
-//
-// The loop is stopped for the reason runCoordinator stops it: its poll is a
-// wall-clock timer, and a cycle it fires on its own describes the cohort at a
-// moment the test did not order — which is exactly the mark being asserted on.
-// Describing once afterwards is what a build does, and it is what makes "the
-// event marked it stale" a statement about the event.
-func settledCoordinator(t *testing.T, l *CheckoutLifecycle, checkoutID string) *CheckoutCoordinator {
-	t.Helper()
-	coordinator := lifecycleCoordinator(t, l, checkoutID)
-	require.NoError(t, coordinator.Close())
-	coordinator.describeDependencyCohort(context.Background())
-	require.False(t, cohortStale(coordinator),
-		"the coordinator's cohort was stale before the test did anything to it")
-	return coordinator
 }
 
 // TestTrackingARepositoryInvalidatesItsWorkspaceCohorts is the registration

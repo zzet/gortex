@@ -114,7 +114,7 @@ func (s *Server) handleAnalyzeNamed(ctx context.Context, req mcp.CallToolRequest
 	limit := intArg(args, "limit", 200)
 	excludeTests, excludeTestsSet := boolArg(args, "exclude_tests")
 
-	allowedRepos, err := s.resolveRepoFilter(ctx, req)
+	allowedRepos, _, err := s.resolveRepoFilter(ctx, req)
 	if err != nil {
 		return mcp.NewToolResultError(err.Error()), nil
 	}
@@ -122,6 +122,7 @@ func (s *Server) handleAnalyzeNamed(ctx context.Context, req mcp.CallToolRequest
 	if err != nil {
 		return mcp.NewToolResultError(err.Error()), nil
 	}
+	findingText := s.astFindingText(ctx, targets)
 	rows := make([]sastRow, 0, 64)
 	summary := make(map[string]*sastSummary, len(detectors))
 	var errsAcc []string
@@ -170,7 +171,7 @@ func (s *Server) handleAnalyzeNamed(ctx context.Context, req mcp.CallToolRequest
 				File:     m.File,
 				Line:     m.Line,
 				Symbol:   m.SymbolID,
-				Text:     m.Text,
+				Text:     findingText(m),
 			})
 			entry.Count++
 		}

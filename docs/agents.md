@@ -302,6 +302,19 @@ The primary integration, split across the two commands.
 - `.claude/skills/generated/<DirName>/SKILL.md` — one per detected
   community, regenerated each run so the content tracks the graph
 
+**Stop hook in two scopes.** `gortex init` always writes its hooks, Stop
+included, to `.claude/settings.local.json`. Claude Code merges user and
+project settings and runs every declaration, so a Gortex Stop hook already in
+`~/.claude/settings.json` or the project's `.claude/settings.json` means Stop
+runs twice. `gortex init` and `gortex install` warn about this, naming both
+files; they neither skip Stop nor delete any entry. To run Stop once, remove
+the Gortex Stop entry from one of the two files (re-running either command
+writes it back into its own file). `gortex doctor` reads the user and project
+settings of the agent and reports a Gortex Stop declared in both scopes. The
+other events are written identically by both commands by design and are not
+flagged. A Stop whose command is not a `gortex hook`, or whose binary no
+longer exists, does not count as declared.
+
 Hooks installed today: **PreToolUse**, **PostToolUse**, **Stop**,
 **SessionStart**, **UserPromptSubmit**, **SubagentStart**,
 **SubagentStop**.
@@ -329,8 +342,10 @@ entries for one session (user and project settings) emit one report. To turn
 the briefing off, set `GORTEX_HOOK_STOP_DIAGNOSTICS=off` (in the `env` block
 of the agent's settings file, or the shell the agent runs in). The Stop hook
 keeps resetting per-turn state and every other hook keeps working. With the
-briefing off, `gortex doctor` reports a silent Stop hook as expected when the
-variable is in the user-level Claude Code settings or in the shell it runs in.
+briefing off, `gortex doctor` reports a silent Stop hook as expected. For
+Claude Code, a string in the `env` block of the user-level `settings.json`,
+including an empty string, takes precedence over the shell `gortex doctor`
+runs in. Otherwise doctor uses the value from that shell.
 
 > **Daemon outage = per-call enforcement stands down.** Every per-call
 > surface (PreToolUse denies and graph advisories, PostToolUse follow-ups,

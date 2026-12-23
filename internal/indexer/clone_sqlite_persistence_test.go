@@ -1,3 +1,5 @@
+//go:build !gortex_indexer_sharded || gortex_indexer_shard1
+
 package indexer
 
 import (
@@ -122,7 +124,7 @@ func TestSQLiteCloneCorpusSurvivesReloadAndWarmReplay(t *testing.T) {
 	beforeEdges := reopened.EdgeCount()
 	replayed := newTestIndexer(counted)
 	_, cloneBaseline := detectClonesAndEmitEdgesWithBaselineCtx(
-		context.Background(), counted, "", replayed.cloneThreshold(),
+		context.Background(), counted, "", replayed.cloneThreshold(), nil,
 	)
 	replayed.cloneIndex.AdoptBaselineOrRebuild(counted, "", cloneBaseline)
 	require.Equal(t, 1, counted.pageCalls, "warm global pass must scan the finalized corpus exactly once")

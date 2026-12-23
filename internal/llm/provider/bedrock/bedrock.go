@@ -107,8 +107,8 @@ type apiTextBlock struct {
 }
 
 type apiContentBlock struct {
-	Text    string       `json:"text,omitempty"`
-	ToolUse *apiToolUse  `json:"toolUse,omitempty"`
+	Text    string      `json:"text,omitempty"`
+	ToolUse *apiToolUse `json:"toolUse,omitempty"`
 }
 
 type apiToolUse struct {

@@ -27,13 +27,17 @@ func NewVueExtractor() *VueExtractor {
 func (e *VueExtractor) Language() string     { return "vue" }
 func (e *VueExtractor) Extensions() []string { return []string{".vue"} }
 
+// Extract parses a Vue SFC. ParseChecked and ParseErrors reflect tree-sitter
+// parsing of carved <script> / <script setup> blocks only (not <template> or
+// <style> markup), and fileNode.Meta["parse_checked_scope"] records "script".
 func (e *VueExtractor) Extract(filePath string, src []byte) (*parser.ExtractionResult, error) {
-	result := &parser.ExtractionResult{}
+	result := &parser.ExtractionResult{ParseChecked: true, ParseErrors: 0}
 	lineCount := 1 + strings.Count(string(src), "\n")
 
 	fileNode := &graph.Node{
 		ID: filePath, Kind: graph.KindFile, Name: filePath,
 		FilePath: filePath, StartLine: 1, EndLine: lineCount, Language: "vue",
+		Meta: map[string]any{"parse_checked_scope": "script"},
 	}
 	result.Nodes = append(result.Nodes, fileNode)
 
@@ -60,12 +64,14 @@ func (e *VueExtractor) Extract(filePath string, src []byte) (*parser.ExtractionR
 		}
 		content := src[contentStart:contentEnd]
 		lineOffset := strings.Count(string(src[:contentStart]), "\n")
-		var delegate parser.Extractor = e.js
-		ts, setup := markupScriptAttributes(attrs)
-		if ts {
-			delegate = e.ts
+		ts, tsx, setup := markupScriptLang(attrs)
+		delegate := selectMarkupScriptDelegate(e.ts, e.js, ts, tsx)
+		script, checked, parseErrs := delegateInlineScriptSliceWithVerdict(delegate, content, lineOffset, filePath, fileNode.ID, "vue", result)
+		if !checked {
+			result.ParseChecked = false
+		} else {
+			result.ParseErrors += parseErrs
 		}
-		script := delegateInlineScriptSlice(delegate, content, lineOffset, filePath, fileNode.ID, "vue", result)
 		if script != nil && !setup {
 			if fileNode.Meta == nil {
 				fileNode.Meta = make(map[string]any)

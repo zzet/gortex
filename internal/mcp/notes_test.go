@@ -1,8 +1,9 @@
+//go:build !gortex_mcp_sharded || gortex_mcp_shard2
+
 package mcp
 
 import (
 	"context"
-	"encoding/json"
 	"strings"
 	"testing"
 	"time"
@@ -292,45 +293,6 @@ func TestAutoLink_CapsAtMaxLinks(t *testing.T) {
 // ---------------------------------------------------------------------------
 // Handler tests — end-to-end against an embedded Server
 // ---------------------------------------------------------------------------
-
-func newTestServer(t *testing.T) *Server {
-	t.Helper()
-	g := graph.New()
-	g.AddNode(&graph.Node{ID: "pkg/foo.go::Bar", Name: "Bar", Kind: graph.KindFunction, FilePath: "pkg/foo.go"})
-	g.AddNode(&graph.Node{ID: "pkg/foo.go::Baz", Name: "Baz", Kind: graph.KindMethod, FilePath: "pkg/foo.go"})
-
-	s := &Server{
-		graph:      g,
-		session:    newSessionState(),
-		tokenStats: &tokenStats{},
-		symHistory: &symbolHistory{entries: make(map[string][]SymbolModification)},
-		sessions:   newSessionMap(),
-		toolScopes: newScopeRegistry(),
-	}
-	s.notes = newNotesManager("", "")
-	return s
-}
-
-func callHandler(t *testing.T, h func(context.Context, mcp.CallToolRequest) (*mcp.CallToolResult, error), args map[string]any) *mcp.CallToolResult {
-	t.Helper()
-	req := mcp.CallToolRequest{}
-	req.Params.Arguments = args
-	res, err := h(context.Background(), req)
-	require.NoError(t, err)
-	require.NotNil(t, res)
-	return res
-}
-
-func unmarshalResult(t *testing.T, res *mcp.CallToolResult) map[string]any {
-	t.Helper()
-	require.False(t, res.IsError, "handler returned an error result: %+v", res.Content)
-	require.NotEmpty(t, res.Content)
-	tc, ok := res.Content[0].(mcp.TextContent)
-	require.True(t, ok, "expected TextContent, got %T", res.Content[0])
-	var m map[string]any
-	require.NoError(t, json.Unmarshal([]byte(tc.Text), &m))
-	return m
-}
 
 func TestHandleSaveNote_CreateAndAutoLink(t *testing.T) {
 	s := newTestServer(t)

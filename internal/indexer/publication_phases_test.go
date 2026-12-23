@@ -1,3 +1,5 @@
+//go:build !gortex_indexer_sharded || gortex_indexer_shard2
+
 package indexer
 
 import (
@@ -5,14 +7,6 @@ import (
 	"testing"
 	"time"
 )
-
-func phaseOffsets(snapshot PublicationPhaseSnapshot) map[PublicationPhase]int64 {
-	out := make(map[PublicationPhase]int64, len(snapshot.Phases))
-	for _, phase := range snapshot.Phases {
-		out[phase.Phase] = phase.OffsetNS
-	}
-	return out
-}
 
 func TestPublicationPhaseMarksAreFirstWinsAndMonotonic(t *testing.T) {
 	r := NewPublicationPhaseRecorder(0, 0)

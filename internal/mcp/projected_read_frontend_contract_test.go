@@ -1,3 +1,5 @@
+//go:build !gortex_mcp_sharded || gortex_mcp_shard2
+
 package mcp
 
 import (
@@ -100,7 +102,7 @@ func TestSymbolSourceRechecksSelectedHashAfterSameStampWrite(t *testing.T) {
 }
 
 func TestRemovedProjectedSymbolHasSpecificReason(t *testing.T) {
-	for _, tool := range []string{"get_symbol", "get_symbol_source"} {
+	for _, tool := range []string{"get_symbol", "get_symbol_source", "batch_symbols"} {
 		t.Run(tool, func(t *testing.T) {
 			selectedProjectionRegistry(t)
 			s, root := setupTestServer(t)
@@ -109,13 +111,20 @@ func TestRemovedProjectedSymbolHasSpecificReason(t *testing.T) {
 			require.False(t, ack.IsError, "%s", resultText(ack))
 			require.NotNil(t, s.graph.GetNode("main.go::helper"), "prove base still contains the actually removed declaration")
 			handler := s.handleGetSymbol
-			if tool == "get_symbol_source" {
+			switch tool {
+			case "get_symbol_source":
 				handler = s.handleGetSymbolSource
+			case "batch_symbols":
+				handler = s.handleBatchSymbols
 			}
 			invoke := func(id string) *mcplib.CallToolResult {
 				req := mcplib.CallToolRequest{}
 				req.Params.Name = tool
-				req.Params.Arguments = map[string]any{"id": id, "format": "json"}
+				args := map[string]any{"id": id, "format": "json"}
+				if tool == "batch_symbols" {
+					args = map[string]any{"ids": []any{id}, "format": "json"}
+				}
+				req.Params.Arguments = args
 				result, err := s.wrapToolHandler(handler)(t.Context(), req)
 				require.NoError(t, err)
 				return result
@@ -124,9 +133,24 @@ func TestRemovedProjectedSymbolHasSpecificReason(t *testing.T) {
 			require.NotContains(t, resultText(unknown), "removed by pending edit", "absence alone is not evidence of removal")
 			removed := invoke("main.go::helper")
 			require.Contains(t, resultText(removed), "removed by pending edit", "the current parsed projection must explain the known removed declaration")
-			if tool == "get_symbol_source" {
+			switch tool {
+			case "get_symbol_source":
 				data := requireRemovedSymbolError(t, removed, "main.go::helper")
 				require.Contains(t, data["did_you_mean"], "main.go::Survivor", "a renamed declaration's typed miss must point at the new name, as the plain miss does")
+				return
+			case "batch_symbols":
+				require.False(t, removed.IsError, "%s", resultText(removed))
+				resp := extractTextResult(t, removed)
+				rows := resp["symbols"].([]any)
+				require.Len(t, rows, 1)
+				row := rows[0].(map[string]any)
+				require.Equal(t, "main.go::helper", row["id"])
+				require.Equal(t, "symbol not found", row["error"])
+				require.Equal(t, string(ErrCodeSymbolNotFound), row["error_code"])
+				require.Equal(t, false, row["retriable"])
+				require.Equal(t, removedProjectedSymbolReason, row["reason"])
+				require.Equal(t, []any{"get_file_summary", "search_symbols"}, row["suggested_tools"])
+				require.Contains(t, row["did_you_mean"], "main.go::Survivor")
 				return
 			}
 			// get_symbol keeps its success-shaped guidance, like its plain miss.
@@ -136,26 +160,6 @@ func TestRemovedProjectedSymbolHasSpecificReason(t *testing.T) {
 			require.NotContains(t, guidance, "error_code")
 		})
 	}
-}
-
-// slowFileNodesStore answers whole-file node reads only after delay, as a
-// busy store does. Every other read goes straight to the graph.
-type slowFileNodesStore struct {
-	*graph.Graph
-	delay time.Duration
-	reads atomic.Int32
-}
-
-func (s *slowFileNodesStore) LayerContractFileNodesContext(ctx context.Context, repo string, paths []string) (map[string][]*graph.Node, error) {
-	s.reads.Add(1)
-	timer := time.NewTimer(s.delay)
-	defer timer.Stop()
-	select {
-	case <-ctx.Done():
-		return nil, ctx.Err()
-	case <-timer.C:
-	}
-	return s.Graph.LayerContractFileNodesContext(ctx, repo, paths)
 }
 
 // The typed removal must not depend on how fast the store answers the base

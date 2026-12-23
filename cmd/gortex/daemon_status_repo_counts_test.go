@@ -1,10 +1,12 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -181,4 +183,125 @@ func TestStatus_TwoReposEachReportTheirOwnBucket(t *testing.T) {
 	assert.Equal(t, bucketB, rows[prefixB].Nodes, "B's row reports its own live bucket")
 	assert.Equal(t, g.NodeCount(), rows[prefixA].Nodes+rows[prefixB].Nodes,
 		"with every repo prefixed, the rows account for the whole store exactly — no unattributed pool")
+}
+
+// A re-track or reload holds the controller mutex for its whole length — 55
+// minutes in one field report (#1737). The per-repo table used to be computed
+// only under that mutex, so for the whole window status printed either
+// "counts not computed" (no pass had finished yet) or a table frozen at the
+// last pass that did. Neither input needs the mutex: the indexer registry has
+// its own lock and publishes metadata copy-on-write, and the store's per-repo
+// estimates are read before the mutex is taken anyway. Status must report
+// every indexed repo's live counts while the mutex is held (#1057).
+func TestStatusCountsDuringRetrack(t *testing.T) {
+	dirA := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(dirA, "a.go"),
+		[]byte("package a\n\nfunc A() {}\nfunc A2() { A() }\n"), 0o644))
+	dirB := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(dirB, "b.go"),
+		[]byte("package b\n\nfunc B() {}\nfunc B2() { B() }\nfunc B3() { B2() }\n"), 0o644))
+
+	cfgPath := filepath.Join(t.TempDir(), "config.yaml")
+	gc := &config.GlobalConfig{Repos: []config.RepoEntry{{Path: dirA}, {Path: dirB}}}
+	gc.SetConfigPath(cfgPath)
+	require.NoError(t, gc.Save())
+	cm, err := config.NewConfigManager(cfgPath)
+	require.NoError(t, err)
+
+	g := graph.New()
+	reg := parser.NewRegistry()
+	languages.RegisterAll(reg)
+	mi := indexer.NewMultiIndexer(g, reg, search.NewNull(), cm, zap.NewNop())
+	_, err = mi.TrackRepoCtx(context.Background(), config.RepoEntry{Path: dirA})
+	require.NoError(t, err)
+	_, err = mi.TrackRepoCtx(context.Background(), config.RepoEntry{Path: dirB})
+	require.NoError(t, err)
+
+	var prefixA, prefixB string
+	for p, m := range mi.AllMetadata() {
+		if m.RootPath == dirA {
+			prefixA = p
+		} else {
+			prefixB = p
+		}
+	}
+	require.NotEmpty(t, prefixA)
+	require.NotEmpty(t, prefixB)
+
+	c := &realController{graph: g, multiIndexer: mi, configManager: cm, logger: zap.NewNop()}
+	c.ready.Store(true)
+	c.enriched.Store(true)
+
+	// statusWhileHeld asks for status from another goroutine while the test
+	// holds c.mu, the way a re-track does, and fails instead of hanging if
+	// the call queues behind it.
+	statusWhileHeld := func() daemon.StatusResponse {
+		t.Helper()
+		ctx, cancel := context.WithTimeout(context.Background(), 600*time.Millisecond)
+		defer cancel()
+		done := make(chan statusResult, 1)
+		go func() {
+			st, err := c.Status(ctx)
+			done <- statusResult{st, err}
+		}()
+		select {
+		case got := <-done:
+			require.NoError(t, got.err)
+			return got.st
+		case <-time.After(5 * time.Second):
+			t.Fatal("Status blocked behind the controller mutex")
+			return daemon.StatusResponse{}
+		}
+	}
+	rowsByPrefix := func(st daemon.StatusResponse) map[string]daemon.TrackedRepoStatus {
+		rows := map[string]daemon.TrackedRepoStatus{}
+		for _, r := range st.TrackedRepos {
+			rows[r.Prefix] = r
+		}
+		return rows
+	}
+
+	// The mutex is taken before any status pass has run: the daemon's first
+	// status arrives during a re-track.
+	c.mu.Lock()
+	first := statusWhileHeld()
+	c.mu.Unlock()
+
+	rows := rowsByPrefix(first)
+	for _, prefix := range []string{prefixA, prefixB} {
+		require.Contains(t, rows, prefix, "every indexed repo has a row")
+		assert.False(t, rows[prefix].Unloaded, "an indexed repo must not read as unloaded during another repo's re-track")
+		assert.Equal(t, g.RepoMemoryEstimate(prefix).NodeCount, rows[prefix].Nodes,
+			"the row must carry the repo's live count, not zero")
+	}
+	var buf bytes.Buffer
+	renderDaemonRepos(&buf, first)
+	assert.NotContains(t, buf.String(), "counts not computed")
+
+	// A pass that held the mutex, then the graph moves under a re-track: the
+	// next status must follow the graph, not the table that pass computed.
+	_, err = c.Status(context.Background())
+	require.NoError(t, err)
+	before := g.RepoMemoryEstimate(prefixA).NodeCount
+	g.AddNode(&graph.Node{
+		ID:         prefixA + "/extra.go::Extra",
+		Kind:       graph.KindFunction,
+		Name:       "Extra",
+		FilePath:   prefixA + "/extra.go",
+		RepoPrefix: prefixA,
+		Language:   "go",
+	})
+	after := g.RepoMemoryEstimate(prefixA).NodeCount
+	require.Greater(t, after, before, "sanity: the new node must land in A's bucket")
+
+	c.mu.Lock()
+	second := statusWhileHeld()
+	c.mu.Unlock()
+
+	rows = rowsByPrefix(second)
+	require.Contains(t, rows, prefixA)
+	assert.Equal(t, after, rows[prefixA].Nodes, "the count must be live while the mutex is held, not the cached table")
+	buf.Reset()
+	renderDaemonRepos(&buf, second)
+	assert.NotContains(t, buf.String(), "cached ", "a live table must not be labelled as a snapshot")
 }

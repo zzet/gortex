@@ -1,3 +1,5 @@
+//go:build !gortex_indexer_sharded || gortex_indexer_shard2
+
 package indexer
 
 import (
@@ -45,19 +47,6 @@ func startCheckoutSelectionCycle(t *testing.T, gate *ViewBuildGate, entered chan
 		}
 	})
 	return c, cancel
-}
-
-func awaitCheckoutSelectionQueues(t *testing.T, gate *ViewBuildGate, interactive, background int) {
-	t.Helper()
-	deadline := time.Now().Add(3 * time.Second)
-	for time.Now().Before(deadline) {
-		stats := gate.Stats()
-		if stats.InteractiveQueued == interactive && stats.BackgroundQueued == background {
-			return
-		}
-		time.Sleep(time.Millisecond)
-	}
-	t.Fatalf("queue did not reach interactive=%d background=%d: %+v", interactive, background, gate.Stats())
 }
 
 func awaitCheckoutSelectionName(t *testing.T, entered <-chan string, want string) {
@@ -171,6 +160,36 @@ func TestCheckoutSelectionBeforeFirstCycleUsesInteractiveAdmission(t *testing.T)
 	awaitCheckoutSelectionName(t, entered, "new-selection")
 	cancelSelected()
 	awaitCheckoutSelectionStopped(t, selected)
+}
+
+func TestCheckoutPromotionKeepsBackgroundHolder(t *testing.T) {
+	for _, source := range []string{"selection", "refresh_ticket"} {
+		t.Run(source, func(t *testing.T) {
+			gate := NewViewBuildGate()
+			gate.Open()
+			release, err := gate.Acquire(t.Context(), ViewBuildBackground)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer release()
+			entered := make(chan string, 1)
+			c, cancel := startCheckoutSelectionCycle(t, gate, entered, "promoted", false)
+			defer cancel()
+			awaitCheckoutSelectionQueues(t, gate, 0, 1)
+			c.prioritizeSelection(source)
+			release()
+			awaitCheckoutSelectionName(t, entered, "promoted")
+
+			stats, history := gate.Stats(), gate.RecentBuilds()
+			if stats.AdmittedInteractive != 1 || len(history) != 1 || history[0].PromotedBy != source || history[0].OriginalPriority != "background" {
+				t.Fatalf("missing interactive promotion: %+v history=%+v", stats, history)
+			}
+			lifecycle := &CheckoutLifecycle{gate: gate}
+			if lifecycle.EditCycleActive() || stats.Holder == nil || stats.Holder.Priority != "background" {
+				t.Fatalf("promotion reclassified background work as an edit: %+v", stats.Holder)
+			}
+		})
+	}
 }
 
 func TestCheckoutSelectionDemandCoalescesWithoutSignal(t *testing.T) {

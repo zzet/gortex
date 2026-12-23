@@ -31,6 +31,7 @@ import (
 
 var (
 	mcpIndex           string
+	mcpPrivateNotebook bool
 	mcpTransport       string
 	mcpPort            int
 	mcpBind            string
@@ -64,6 +65,7 @@ var mcpCmd = &cobra.Command{
 
 func init() {
 	mcpCmd.Flags().StringVar(&mcpIndex, "index", "", "repository path to index on startup")
+	mcpCmd.Flags().BoolVar(&mcpPrivateNotebook, "private-notebook", false, "use the user notebook cache instead of the repository notebook for embedded --index")
 	mcpCmd.Flags().StringVar(&mcpTransport, "transport", "stdio", "transport: stdio")
 	mcpCmd.Flags().IntVar(&mcpPort, "port", 8765, "port for HTTP server API when --server is set")
 	mcpCmd.Flags().BoolVar(&mcpWatch, "watch", false, "keep graph in sync with filesystem changes")
@@ -71,7 +73,7 @@ func init() {
 	mcpCmd.Flags().BoolVar(&mcpServerAPI, "server", false, "start HTTP server API alongside MCP stdio")
 	mcpCmd.Flags().StringVar(&mcpBind, "bind", "127.0.0.1", "bind address for --server; requires --auth-token when not localhost")
 	mcpCmd.Flags().StringVar(&mcpAuthToken, "auth-token", "", "bearer token for --server's /v1/* requests; prefer $GORTEX_SERVER_TOKEN, since a flag value is visible to other local users in the process list")
-	mcpCmd.Flags().StringSliceVar(&mcpAllowedHosts, "http-allowed-host", nil, "extra Host name the token-less --server listener answers to (localhost, 127.0.0.1, [::1] and host.docker.internal always work); repeatable")
+	mcpCmd.Flags().StringSliceVar(&mcpAllowedHosts, "http-allowed-host", nil, "extra Host name the token-less --server listener answers to (localhost, 127.0.0.1 and [::1] always work); repeatable")
 	mcpCmd.Flags().StringVar(&mcpCORSOrigin, "cors-origin", "", "trusted web origin allowed to call the server API (default: refuse browser origins; '*' does not grant browser access)")
 	mcpCmd.Flags().StringSliceVar(&mcpTrack, "track", nil, "additional repository paths to track")
 	mcpCmd.Flags().StringVar(&mcpProject, "project", "", "active project name")
@@ -294,7 +296,7 @@ func prepareEmbeddedMCP(ctx context.Context, configPath, flagIndex string, logge
 	if cwdErr != nil {
 		launchCWD = ""
 	}
-	plan := resolveEmbeddedIndex(flagIndex, launchCWD, global)
+	plan := resolveEmbeddedIndex(flagIndex, launchCWD, mcpPrivateNotebook, global)
 	// The chosen root is checked as a served root, and so is the worktree a
 	// bare root maps to. The launch directory counts only when it is that
 	// root (an inferred index): a refused one serves nothing, and a host that
@@ -504,10 +506,7 @@ func serveEmbeddedMCP(cmd *cobra.Command, logger *zap.Logger, start embeddedMCPS
 	// stack reads (flag overrides config; GORTEX_TOOLS still overrides).
 	applyToolPresetFlags(cfg, mcpTools, mcpToolsMode)
 
-	// Side-store layout for the embedded path: every store partitions
-	// per-repo under the indexed repo path, and the notebook is repo-local
-	// (committed to git). When --cache-dir is unset, notes / memories still
-	// persist via the shared cache dir's sidecar.
+	// The notebook root comes from the index plan, independently of --cache-dir.
 	sideStoreCacheDir := mcpCacheDir
 	if sideStoreCacheDir == "" {
 		sideStoreCacheDir = platform.CacheDir()
@@ -584,6 +583,9 @@ func serveEmbeddedMCP(cmd *cobra.Command, logger *zap.Logger, start embeddedMCPS
 	// tell an embedded single-tree answer from a daemon-backed one, and
 	// neither can the agent reading the results.
 	srv.SetDegradedNote(embeddedModeNote(plan))
+	if !plan.Inferred {
+		srv.SetEmbeddedIndexRoot(plan.Index)
+	}
 
 	// Persist the resolved active project so the MCP server and
 	// set_active_project agree on the default scope.
@@ -634,6 +636,8 @@ func serveEmbeddedMCP(cmd *cobra.Command, logger *zap.Logger, start embeddedMCPS
 
 		serverHandler := server.NewHandler(srv.MCPServer(), g, version, logger)
 		serverHandler.SetToolPromoter(srv.EnsureToolPromotedForSession)
+		// Direct store reads wait out a bare-root owner transfer like tool calls do.
+		serverHandler.SetDirectReadAdmission(srv.AdmitDirectRead)
 		if cm != nil {
 			serverHandler.SetConfigManager(cm)
 		}

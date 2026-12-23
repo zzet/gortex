@@ -392,6 +392,9 @@ func requireTestMCPMismatchRelay(t *testing.T, wantAction string, wantInMessage 
 		t.Fatalf("required_action = %v, want %s (data %v)", data["required_action"], wantAction, data)
 	}
 	for _, want := range wantInMessage {
+		if !strings.Contains(session.stderr.String(), want) {
+			t.Fatalf("mismatch stderr %q missing %q", session.stderr.String(), want)
+		}
 		if !strings.Contains(message, want) {
 			t.Fatalf("mismatch message %q missing %q", message, want)
 		}

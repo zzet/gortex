@@ -12,9 +12,9 @@ import (
 // back onto a graph node. Graph nodes carry line spans only, so every member
 // written on one line — `public void Tally() { } public Box Fetch() { ... }` —
 // contains that line equally; the column and the server's own name for the
-// item are what tell them apart. Columns are 0-based characters, compared
-// against byte offsets of the source line the same way identifierColumn
-// positions requests (exact for ASCII lines).
+// item are what tell them apart. Columns are 0-based UTF-16 code units, compared
+// against the columns identifierIndices derives from the source line, which
+// are in the same unit.
 type lspSite struct {
 	line int    // 1-based line
 	col  int    // 0-based character on line; < 0 when unknown
@@ -140,10 +140,26 @@ func identifierIndices(line, name string) []int {
 		if idx < 0 {
 			break
 		}
-		out = append(out, from+idx)
+		out = append(out, utf16Column(line, from+idx))
 		from += idx + len(name)
 	}
 	return out
+}
+
+// utf16Column converts a byte offset into line to the column LSP positions
+// carry: UTF-16 code units, which the two sides of every request and every
+// comparison against a server-reported range share. A line with a multibyte
+// character ahead of the identifier (`"héllo"; run()`) otherwise sends a
+// column past the token, so the server answers for the wrong one.
+func utf16Column(line string, byteOff int) int {
+	col := 0
+	for _, r := range line[:byteOff] {
+		col++
+		if r >= 0x10000 {
+			col++
+		}
+	}
+	return col
 }
 
 // siteDefinitionAnswer is the server's textDocument/definition answer for

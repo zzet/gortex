@@ -33,6 +33,16 @@ var gatewayPresets = map[string]CustomProvider{
 		PromptProfile:   "frontier",
 		ReasoningEffort: "low",
 	},
+	// airub (https://airub.ru/docs) is an OpenAI-compatible API for GPT,
+	// Claude, Gemini, Grok and other models; model ids are bare (list:
+	// GET /v1/models, needs the key).
+	"airub": {
+		BaseURL:       "https://api.airub.ru/v1",
+		Model:         "gpt-5.4-mini",
+		APIKeyEnv:     "AIRUB_API_KEY",
+		SchemaMode:    "json_schema",
+		PromptProfile: "frontier",
+	},
 	// API Route (https://www.api-route.com/docs/overview) uses the
 	// OpenAI Chat Completions API with bare model ids.
 	"api-route": {
@@ -50,6 +60,18 @@ var gatewayPresets = map[string]CustomProvider{
 		BaseURL:       "https://api.atlara.ai/v1",
 		Model:         "deepseek/deepseek-v4-flash",
 		APIKeyEnv:     "ATLARA_API_KEY",
+		SchemaMode:    "json_schema",
+		PromptProfile: "frontier",
+	},
+	// Brocoding (https://brocod.ing/models) is a pay-as-you-go gateway for
+	// Claude, GPT, Gemini, DeepSeek, GLM, Kimi and other models over the
+	// OpenAI Chat Completions API; model ids are bare (list: GET /v1/models,
+	// needs the key). The default model answers the expand pass with JSON
+	// without a reasoning setting.
+	"brocoding": {
+		BaseURL:       "https://brocod.ing/v1",
+		Model:         "deepseek-v4.1",
+		APIKeyEnv:     "BROCODING_API_KEY",
 		SchemaMode:    "json_schema",
 		PromptProfile: "frontier",
 	},
@@ -85,6 +107,28 @@ var gatewayPresets = map[string]CustomProvider{
 		SchemaMode:    "json_schema",
 		PromptProfile: "frontier",
 	},
+	// Fluence Inference (https://inference.fluence.cloud) is an
+	// OpenAI-compatible API; model ids are "vendor/model" (list: GET
+	// /v1/models, no key needed). The default model does not reason, so the
+	// 192-token expand budget goes to the JSON.
+	"fluence": {
+		BaseURL:       "https://api.fluence.cloud/v1",
+		Model:         "openai/gpt-4.1-mini",
+		APIKeyEnv:     "FLUENCE_API_KEY",
+		SchemaMode:    "json_schema",
+		PromptProfile: "frontier",
+	},
+	// Hopscotch (https://docs.hopscotchlabs.ai/integrations/overview) is an
+	// OpenAI-compatible LLM router; model ids are pinned "provider/model"
+	// (a bare id is rejected; list: GET /v1/models, needs the key).
+	// Prompt mode keeps open tool arguments out of Claude's response schema.
+	"hopscotch": {
+		BaseURL:       "https://api.hopscotchlabs.ai/v1",
+		Model:         "anthropic/claude-haiku-5-5",
+		APIKeyEnv:     "HOPSCOTCH_API_KEY",
+		SchemaMode:    "prompt",
+		PromptProfile: "frontier",
+	},
 	// Impact Relay (https://impact-relay.com/docs) is an OpenAI-compatible
 	// gateway; model ids are bare (list: GET /v1/models). The default
 	// model is zero-priced and reasons by default, which can spend the
@@ -106,6 +150,15 @@ var gatewayPresets = map[string]CustomProvider{
 		Model:         "infer/gpt-6.1-terra:low-cost",
 		APIKeyEnv:     "INFER_API_KEY",
 		SchemaMode:    "json_schema",
+		PromptProfile: "frontier",
+	},
+	// Kunavo (https://kunavo.com/docs/quickstart) uses bare model IDs.
+	// Prompt mode keeps open tool arguments out of Claude's response schema.
+	"kunavo": {
+		BaseURL:       "https://api.kunavo.com/v1",
+		Model:         "claude-haiku-4-5",
+		APIKeyEnv:     "KUNAVO_API_KEY",
+		SchemaMode:    "prompt",
 		PromptProfile: "frontier",
 	},
 	// llm.buzz (https://llm.buzz) is an OpenAI-compatible gateway; model
@@ -134,6 +187,30 @@ var gatewayPresets = map[string]CustomProvider{
 		Model:         "deepseek-ai/deepseek-v4.1-flash-uncensored",
 		APIKeyEnv:     "MORSE_API_KEY",
 		SchemaMode:    "prompt", // this model doesn't list response_format or structured_outputs in GET /v1/models
+		PromptProfile: "frontier",
+	},
+	// NotHoly (https://docs.notholy.com) serves abliterated open-weight
+	// models over the OpenAI Chat Completions API; model ids are bare (list:
+	// GET /v1/models, no key needed). The default model reasons at "low"
+	// unless told otherwise, and it lists "off", so "none" turns reasoning off
+	// and leaves the 192-token expand budget for the JSON. response_format is
+	// passed to the model as is, so the schema goes in the prompt.
+	"notholy": {
+		BaseURL:         "https://api.notholy.com/v1",
+		Model:           "notholy-vector-1214",
+		APIKeyEnv:       "NOTHOLY_API_KEY",
+		SchemaMode:      "prompt",
+		PromptProfile:   "frontier",
+		ReasoningEffort: "none",
+	},
+	// OpenDesign Router (https://router.open-design.ai) is an OpenAI-compatible
+	// multi-model gateway serving Claude, GPT, Gemini, DeepSeek and other models
+	// with bare model ids (list: GET /v1/models, needs the key).
+	"opendesign-router": {
+		BaseURL:       "https://amr-link.open-design.ai/v1",
+		Model:         "deepseek-v4.1-flash",
+		APIKeyEnv:     "OPENDESIGN_ROUTER_API_KEY",
+		SchemaMode:    "json_schema",
 		PromptProfile: "frontier",
 	},
 	// Opper (https://docs.opper.ai) is an EU-hosted OpenAI-compatible
@@ -165,6 +242,19 @@ var gatewayPresets = map[string]CustomProvider{
 		APIKeyEnv:     "RUNCRATE_API_KEY",
 		SchemaMode:    "json_schema",
 		PromptProfile: "frontier",
+	},
+	// Scrokroad (https://scrokroad.com/docs/quickstart) serves open-weight
+	// models, including uncensored variants, over the OpenAI Chat
+	// Completions API; model ids are bare (list: GET /v1/models, needs a key).
+	// The default model reasons unless told otherwise and accepts "none",
+	// which leaves the 192-token expand budget for the JSON.
+	"scrokroad": {
+		BaseURL:         "https://api.scrokroad.com/v1",
+		Model:           "deepseek-v4.1-flash-uncensored",
+		APIKeyEnv:       "SCROKROAD_API_KEY",
+		SchemaMode:      "prompt",
+		PromptProfile:   "frontier",
+		ReasoningEffort: "none",
 	},
 	// Standard Compute (https://docs.standardcompute.com) is an
 	// OpenAI-compatible gateway; model ids carry a vendor prefix (list:
@@ -208,6 +298,16 @@ var gatewayPresets = map[string]CustomProvider{
 		Model:         "claude-sonnet-4-6:value-lite",
 		APIKeyEnv:     "WORLDROUTER_API_KEY",
 		SchemaMode:    "json_object",
+		PromptProfile: "frontier",
+	},
+	// Xindu exposes a different model set for each key group. Use the
+	// documented Chat example and prompt-based JSON so changing groups
+	// does not assume support for a particular response_format.
+	"xindu": {
+		BaseURL:       "https://xindu.xyz/v1",
+		Model:         "gpt-6.1-sol",
+		APIKeyEnv:     "XINDU_API_KEY",
+		SchemaMode:    "prompt",
 		PromptProfile: "frontier",
 	},
 }

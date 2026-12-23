@@ -268,6 +268,9 @@ func lookupReuseVal(reuse map[reuseKey]*reuseVal, e *graph.Edge) *reuseVal {
 	if e == nil || !graph.IsUnresolvedTarget(e.To) || e.Meta[graph.JSLexicalBindingMeta] != nil {
 		return nil
 	}
+	if e.Meta != nil && (e.Meta["via"] == "store-factory" || e.Meta["ref_context"] == "vue_import") {
+		return nil
+	}
 	ambient := e.Meta[graph.JSAmbientShadowMeta]
 	if ambient != nil && ambient != graph.JSShadowModule {
 		return nil
@@ -631,8 +634,14 @@ func reuseKeyClaimant(e *graph.Edge) bool {
 // implementation, not the caller's binding or scope, so it only poisons the
 // plain key. recordReuseEdge captures the exact and module-shadow binds under
 // their own scoped keys (jsScopeExact, jsScopeModuleShadow) instead.
+// A Rust import can change providers while the call itself is unchanged.
+// Neither the reuse key nor the same-line carry encodes the use tree.
+func rustImportedCall(e *graph.Edge) bool {
+	return e.CrossRepo && e.Kind == graph.EdgeCalls && (e.Meta["rust_bare_call"] == true || e.Meta["rust_path"] != nil)
+}
+
 func reusableResolvedEdge(e *graph.Edge) bool {
-	if e == nil || e.To == "" {
+	if e == nil || e.To == "" || rustImportedCall(e) {
 		return false
 	}
 	if _, exact := e.Meta[graph.JSBindingNameMeta]; exact {
@@ -647,6 +656,9 @@ func reusableResolvedEdge(e *graph.Edge) bool {
 	// Lexical shadows, module shadows, and local require() bindings depend on
 	// enclosing-scope declarations that reuseKey does not encode; always re-resolve them.
 	if e.Meta[graph.JSLexicalBindingMeta] != nil || e.Meta[graph.JSAmbientShadowMeta] != nil {
+		return false
+	}
+	if e.Meta != nil && (e.Meta["via"] == "store-factory" || e.Meta["ref_context"] == "vue_import") {
 		return false
 	}
 	return true
@@ -666,6 +678,11 @@ func edgeReceiverType(e *graph.Edge) string {
 	if rb, ok := e.Meta["receiver_builtin"].(string); ok {
 		return rb
 	}
+	// A bare Rust call cannot reuse an untyped selector's method, even
+	// when the edit preserves the caller, line and trailing name.
+	if e.Meta["rust_bare_call"] == true {
+		return "rust:bare"
+	}
 	// A Python call on an object is kept off module-level functions, so its
 	// key must not share the binding a module-qualified call of the same name
 	// from the same caller resolved to.
@@ -679,6 +696,7 @@ func edgeReceiverType(e *graph.Edge) string {
 // an unresolved target has been replaced by a symbol ID.
 type bindingQualifier struct {
 	factory, rustPath, rustReceiver, rustReceiverExpr string
+	storeBinding, refContext                          string
 	rustParentGlob                                    bool
 }
 
@@ -688,6 +706,8 @@ func edgeBindingQualifier(e *graph.Edge) bindingQualifier {
 		rustPath:         stringMeta(e.Meta, "rust_path"),
 		rustReceiver:     stringMeta(e.Meta, "rust_recv"),
 		rustReceiverExpr: stringMeta(e.Meta, "rust_recv_expr"),
+		storeBinding:     stringMeta(e.Meta, "store_binding"),
+		refContext:       stringMeta(e.Meta, "ref_context"),
 		rustParentGlob:   e.Meta["rust_parent_glob"] == true,
 	}
 }
@@ -699,9 +719,9 @@ func (q bindingQualifier) reuseKey() string {
 	if q == (bindingQualifier{}) {
 		return ""
 	}
-	var scratch [96]byte
+	var scratch [128]byte
 	key := scratch[:0]
-	for _, field := range [...]string{q.factory, q.rustPath, q.rustReceiver, q.rustReceiverExpr} {
+	for _, field := range [...]string{q.factory, q.rustPath, q.rustReceiver, q.rustReceiverExpr, q.storeBinding, q.refContext} {
 		key = binary.AppendUvarint(key, uint64(len(field)))
 		key = append(key, field...)
 	}

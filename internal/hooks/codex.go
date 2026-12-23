@@ -64,12 +64,14 @@ func RunCodex(port int, selected ...CodexMode) {
 
 func runCodex(data []byte, port int, selected ...CodexMode) {
 	var peek struct {
-		HookEventName string `json:"hook_event_name"`
-		ToolName      string `json:"tool_name"`
-		SessionID     string `json:"session_id"`
-		PromptID      string `json:"prompt_id"`
-		AgentID       string `json:"agent_id"`
-		CWD           string `json:"cwd"`
+		HookEventName string          `json:"hook_event_name"`
+		ToolName      string          `json:"tool_name"`
+		ToolUseID     string          `json:"tool_use_id"`
+		ToolInput     json.RawMessage `json:"tool_input"`
+		SessionID     string          `json:"session_id"`
+		PromptID      string          `json:"prompt_id"`
+		AgentID       string          `json:"agent_id"`
+		CWD           string          `json:"cwd"`
 		// Codex sends the active model slug on every hook event. Claude Code
 		// does not, which is why its hint has to be recovered from the
 		// transcript; here it is simply handed to us.
@@ -87,13 +89,17 @@ func runCodex(data []byte, port int, selected ...CodexMode) {
 	defer setHookCWD("")
 
 	// Codex has specialized Bash and Gortex-read handlers, so enforce the
-	// shared terminal contract before dispatch. Decode only the identity and
-	// tool name here: Codex permits tool_input to be any JSON value, and a
-	// scalar or array must not bypass an enforceable terminal marker merely
-	// because later tool-specific handlers expect an arguments object.
+	// shared terminal contract before dispatch. Codex permits tool_input to be
+	// any JSON value. Only a structured continuation can pass the marker.
+	var localizationArguments map[string]any
+	if peek.HookEventName == "PreToolUse" && localizationNavigationTool(peek.ToolName) {
+		_ = json.Unmarshal(peek.ToolInput, &localizationArguments)
+	}
 	if peek.HookEventName == "PreToolUse" && enforceLocalizationTerminalPreToolUse(HookInput{
 		HookEventName: peek.HookEventName,
 		ToolName:      peek.ToolName,
+		ToolUseID:     peek.ToolUseID,
+		ToolInput:     localizationArguments,
 		SessionID:     peek.SessionID,
 		PromptID:      peek.PromptID,
 		AgentID:       peek.AgentID,
@@ -120,6 +126,8 @@ func runCodex(data []byte, port int, selected ...CodexMode) {
 		default:
 			runPreToolUseForHost(data, port, ModeEnrich, preToolUseCodex)
 		}
+	case peek.HookEventName == "PreToolUse" && CodeModeExecTool(peek.ToolName):
+		runCodexCodeMode(data, port, mode)
 	case peek.HookEventName == "PreToolUse" && codexLocalizationPreToolUseTool(peek.ToolName):
 		runCodexLocalizationPreToolUse(data, mode)
 	case peek.HookEventName == "PostToolUse" && (peek.ToolName == "Bash" || peek.ToolName == "apply_patch" || localizationNavigationTool(peek.ToolName) || gortexMutationHookName(peek.ToolName)):
@@ -176,22 +184,7 @@ func runCodexBashHardDeny(data []byte, port int) {
 		return
 	}
 
-	result := enrich(input, port)
-	classification := classifyBashCommand(fmt.Sprint(input.ToolInput["command"]))
-	searchShape := classification.Action == BashActionGrepLike || classification.Action == BashActionFindName
-	workspaceScoped := !searchShape || bashSearchTargetsWorkspace(fmt.Sprint(input.ToolInput["command"]), input.CWD, classification.Action)
-	if result.deny && searchShape && !workspaceScoped {
-		// A graph hit does not prove an explicitly external grep/find target is
-		// indexed. Keep the reminder but never block that command.
-		result = enrichResult{context: defaultGrepGuidance()}
-	}
-	if !result.deny && workspaceScoped &&
-		classification.Action == BashActionGrepLike && result.context != "" &&
-		codexTextSearchHitFn(port, classification.Pattern) {
-		result.deny = true
-		result.reason = "[Gortex] BLOCKED by opt-in Codex deny posture. Use the public MCP search/relations operations instead of a raw source search.\n" + result.context
-		result.context = ""
-	}
+	result := codexBashPreToolResult(input, port, CodexModeDeny)
 	if result.context == "" && !result.deny {
 		return
 	}
@@ -204,6 +197,30 @@ func runCodexBashHardDeny(data []byte, port int) {
 	}
 	emitted = true
 	emitPreToolUse(HookOutput{HookSpecificOutput: hso})
+}
+
+func codexBashPreToolResult(input HookInput, port int, mode CodexMode) enrichResult {
+	if mode != CodexModeDeny {
+		return ModeEnrich.evaluateToolCall(input, false, port)
+	}
+	result := enrich(input, port)
+	command := fmt.Sprint(input.ToolInput["command"])
+	classification := classifyBashCommand(command)
+	searchShape := classification.Action == BashActionGrepLike || classification.Action == BashActionFindName
+	workspaceScoped := !searchShape || bashSearchTargetsWorkspace(command, input.CWD, classification.Action)
+	if result.deny && searchShape && !workspaceScoped {
+		// A graph hit does not prove an explicitly external grep/find target is
+		// indexed. Keep the reminder but never block that command.
+		result = enrichResult{context: defaultGrepGuidance()}
+	}
+	if !result.deny && workspaceScoped &&
+		classification.Action == BashActionGrepLike && result.context != "" &&
+		codexTextSearchHitFn(port, classification.Pattern) {
+		result.deny = true
+		result.reason = "[Gortex] BLOCKED by opt-in Codex deny posture. Use the public MCP search/relations operations instead of a raw source search.\n" + result.context
+		result.context = ""
+	}
+	return result
 }
 
 // codexTextSearchHitFn confirms that a raw regex/literal search actually has
@@ -449,7 +466,7 @@ func runCodexBashRewrite(data []byte, port int) {
 		return
 	}
 
-	result := applyMode(input, false, ModeEnrich, enrichWithProbe(input, port, probe))
+	result := applyMode(input, false, ModeEnrich, ModeEnrich.enrichWithProbe(input, port, probe))
 	if result.context == "" {
 		return
 	}
@@ -573,9 +590,9 @@ func runCodexPostToolUse(data []byte, port int, mode CodexMode) {
 		return
 	}
 	if mode != CodexModeSuppress {
-		// runPostToolUse records its own run.
+		// Carry the original tool across the second decode.
 		recorded = true
-		runPostToolUse(normalized)
+		runPostToolUseWithOrigin(normalized, true)
 		return
 	}
 	daemonUp := daemonReachableFn()
@@ -583,6 +600,7 @@ func runCodexPostToolUse(data []byte, port int, mode CodexMode) {
 	// Same stand-down as runPostToolUse's own gate (#486): the follow-ups
 	// need daemon answers and point at tools an outage cannot serve.
 	if daemonUp {
+		input.fromBash = true
 		ctx = postToolContext(input)
 	}
 	emitted := ctx != ""

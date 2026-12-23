@@ -1,3 +1,5 @@
+//go:build !gortex_mcp_sharded || gortex_mcp_shard1
+
 package mcp
 
 import (
@@ -8,26 +10,6 @@ import (
 	"github.com/zzet/gortex/internal/astquery"
 	"github.com/zzet/gortex/internal/graph"
 )
-
-type astTargetBoundedStore struct {
-	graph.Store
-	calls []boundedFileCall
-	read  func(context.Context, string, graph.LocalizationNodeScope, int) (graph.BoundedNodeProjection, error)
-}
-
-func (store *astTargetBoundedStore) AllNodes() []*graph.Node {
-	panic("AST enclosing lookup must not call AllNodes")
-}
-
-func (store *astTargetBoundedStore) FindFileNodesBounded(
-	ctx context.Context,
-	path string,
-	scope graph.LocalizationNodeScope,
-	limit int,
-) (graph.BoundedNodeProjection, error) {
-	store.calls = append(store.calls, boundedFileCall{path: path, scope: scope, limit: limit})
-	return store.read(ctx, path, scope, limit)
-}
 
 type astTargetUnboundedStore struct{ graph.Store }
 

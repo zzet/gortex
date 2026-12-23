@@ -142,3 +142,46 @@ func TestResolveEmbedder_ConfigProviderHonored(t *testing.T) {
 	_, isAPI := emb.(*embedding.APIProvider)
 	assert.True(t, isAPI, "config provider:api must build an APIProvider, got %T", emb)
 }
+
+func TestChooseEmbedder_LocalFlagOnlyForLocalProvider(t *testing.T) {
+	origURL, origModel, origEnabled, origKind := evalRecallEmbeddingsURL, evalRecallModel, evalRecallEmbeddings, evalRecallEmbedder
+	t.Cleanup(func() {
+		evalRecallEmbeddingsURL = origURL
+		evalRecallModel = origModel
+		evalRecallEmbeddings = origEnabled
+		evalRecallEmbedder = origKind
+	})
+	t.Setenv("XDG_DATA_HOME", t.TempDir())
+	t.Setenv("GORTEX_EMBEDDING_OFFLINE", "1")
+
+	t.Run("disabled", func(t *testing.T) {
+		evalRecallEmbeddingsURL, evalRecallEmbeddings, evalRecallEmbedder = "", false, "auto"
+		p, isLocal := chooseEmbedder()
+		assert.Nil(t, p)
+		assert.False(t, isLocal)
+	})
+
+	t.Run("api", func(t *testing.T) {
+		evalRecallEmbeddingsURL, evalRecallEmbeddings, evalRecallEmbedder = "http://localhost:11434", true, "auto"
+		p, isLocal := chooseEmbedder()
+		require.NotNil(t, p)
+		defer p.Close()
+		assert.False(t, isLocal)
+	})
+
+	t.Run("static", func(t *testing.T) {
+		evalRecallEmbeddingsURL, evalRecallEmbeddings, evalRecallEmbedder = "", true, "static"
+		p, isLocal := chooseEmbedder()
+		require.NotNil(t, p)
+		defer p.Close()
+		assert.False(t, isLocal)
+	})
+
+	t.Run("auto_local", func(t *testing.T) {
+		evalRecallEmbeddingsURL, evalRecallEmbeddings, evalRecallEmbedder = "", true, "auto"
+		p, isLocal := chooseEmbedder()
+		require.NotNil(t, p)
+		defer p.Close()
+		assert.True(t, isLocal)
+	})
+}

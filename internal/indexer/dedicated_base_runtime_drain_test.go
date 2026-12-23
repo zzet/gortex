@@ -1,3 +1,5 @@
+//go:build !gortex_indexer_sharded || gortex_indexer_shard2
+
 package indexer
 
 import (
@@ -11,25 +13,12 @@ import (
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
 )
 
-func dedicatedDrainOwner() store_sqlite.DedicatedBaseOwner {
-	return store_sqlite.DedicatedBaseOwner{CheckoutID: "owner", Incarnation: "incarnation"}
-}
-
 func assertDedicatedDrainOpen(t testing.TB, drained <-chan struct{}) {
 	t.Helper()
 	select {
 	case <-drained:
 		t.Fatal("drain finished while an admitted actor still owns the runtime")
 	default:
-	}
-}
-
-func awaitDedicatedDrain(t testing.TB, drained <-chan struct{}) {
-	t.Helper()
-	select {
-	case <-drained:
-	case <-time.After(5 * time.Second):
-		t.Fatal("runtime drain did not complete")
 	}
 }
 

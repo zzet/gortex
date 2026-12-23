@@ -28,6 +28,21 @@ type CrossRepoStats struct {
 	WriteRefused    bool           `json:"write_refused,omitempty"`
 	peakPendingPage int
 	peakLookupKeys  int
+	mutated         bool
+}
+
+// Mutated reports whether the pass added, rebound, restubbed, or flushed any
+// graph edges.
+func (s *CrossRepoStats) Mutated() bool {
+	return s != nil && (s.Resolved > 0 || s.CrossRepoEdges > 0 || s.mutated)
+}
+
+// MarkMutated records an edge mutation performed by a follow-up tail outside
+// the resolver's primary resolution counters.
+func (s *CrossRepoStats) MarkMutated() {
+	if s != nil {
+		s.mutated = true
+	}
 }
 
 // CrossWorkspaceDepRule names one allowed dependency from a source
@@ -119,6 +134,7 @@ type CrossRepoResolver struct {
 	// same-repo name-only binding just because the repository is reachable.
 	importedDirsByFile map[string]map[string]struct{}
 	jsTSBindingsByFile map[string]map[string]string
+	rustImportsByFile  map[string]*rustCallImports
 	// Per-pass cache for JS/TS local require() resolution so parallel workers
 	// share out-edge adjacency, node lookups, and tracked-npm target/probe lookups without N+1 reads.
 	requireCacheMu     sync.RWMutex
@@ -151,6 +167,7 @@ type CrossRepoResolver struct {
 	goModuleReplacements map[string][]GoModuleReplacement
 	goModuleRetry        *GoModuleDepRetry
 	goModuleRevision     uint64
+	goModuleScope        *goModuleScopeTracker
 	goModuleDemotedMu    sync.Mutex
 	goModuleDemotedFiles map[string]struct{}
 	goModuleSourceFiles  map[string]struct{}
@@ -1309,16 +1326,17 @@ func (cr *CrossRepoResolver) ResolveForFile(repoPrefix, relPath string) *CrossRe
 	return stats
 }
 
-func (cr *CrossRepoResolver) drainNonFrontierRepointsLocked(allowedRepoint func(graph.PlaceholderRepoint) bool, drainRefused *bool) {
+func (cr *CrossRepoResolver) drainNonFrontierRepointsLocked(allowedRepoint func(graph.PlaceholderRepoint) bool, drainRefused *bool) int {
 	if !cr.placeholderSrcIdx.hasDeferred() {
-		return
+		return 0
 	}
-	if _, ok := cr.placeholderSrcIdx.flushBoundedDirectApplied(
+	flushed, ok := cr.placeholderSrcIdx.flushBoundedDirectApplied(
 		cr.graph,
 		incrementalFlushRepointBudget,
 		allowedRepoint,
 		opportunisticDrainWriteTimeout,
-	); !ok {
+	)
+	if !ok {
 		*drainRefused = true
 	}
 	if *drainRefused && cr.logger != nil {
@@ -1330,6 +1348,7 @@ func (cr *CrossRepoResolver) drainNonFrontierRepointsLocked(allowedRepoint func(
 				zap.Int("remaining_repoints", len(cr.placeholderSrcIdx.deferred)))
 		}
 	}
+	return flushed
 }
 
 // resolveScopedLocked lifts every unresolved target among edges to its
@@ -1347,6 +1366,9 @@ func (cr *CrossRepoResolver) resolveScopedLocked(edges []*graph.Edge) *CrossRepo
 	if err != nil {
 		stats.WriteRefused = true
 		return stats
+	}
+	if len(restubbed) > 0 {
+		stats.mutated = true
 	}
 	pending := make([]*graph.Edge, 0, len(edges)+len(restubbed))
 	seen := make(map[graph.EdgeIdentity]struct{}, len(edges)+len(restubbed))
@@ -1404,6 +1426,9 @@ func (cr *CrossRepoResolver) resolveScopedLocked(edges []*graph.Edge) *CrossRepo
 			stats.Unresolved += len(pending)
 			return stats
 		}
+		if len(importReindexBatch) > 0 {
+			stats.mutated = true
+		}
 		stats.Resolved += phase1Stats.Resolved
 		stats.Unresolved += phase1Stats.Unresolved
 		stats.CrossRepoEdges += phase1Stats.CrossRepoEdges
@@ -1449,6 +1474,9 @@ func (cr *CrossRepoResolver) resolveScopedLocked(edges []*graph.Edge) *CrossRepo
 			stats.WriteRefused = true
 			stats.Unresolved += len(restPending)
 			return stats
+		}
+		if len(restReindexBatch) > 0 {
+			stats.mutated = true
 		}
 		stats.Resolved += phase2Stats.Resolved
 		stats.Unresolved += phase2Stats.Unresolved
@@ -1574,10 +1602,14 @@ func (cr *CrossRepoResolver) buildReachableReposIndex() {
 	// placement fields. A per-edge point lookup here is a query round-trip per
 	// import on a disk backend, which under the cross-repo pass's import
 	// population was a multi-minute cold-warmup stall.
-	var imports []*graph.Edge
+	var imports, rustImports []*graph.Edge
 	ids := make(map[string]struct{})
 	for e := range graph.EdgesLightSeq(cr.graph, graph.EdgeImports) {
 		imports = append(imports, e)
+		if strings.HasSuffix(e.From, ".rs") {
+			rustImports = append(rustImports, e)
+			ids[e.From] = struct{}{}
+		}
 		if e.To != "" {
 			ids[e.To] = struct{}{}
 		}
@@ -1592,16 +1624,17 @@ func (cr *CrossRepoResolver) buildReachableReposIndex() {
 		idList = append(idList, id)
 	}
 	placements := graph.NodePlacementsByIDs(cr.graph, idList)
+	cr.indexRustLibraries(rustImports, placements)
 	for start := 0; start < len(imports); start += resolvePendingPageRows {
 		page := imports[start:min(start+resolvePendingPageRows, len(imports))]
 		var sites []graph.EdgeSite
 		for _, e := range page {
-			if e.CrossRepo && isJSTSPath(e.From) {
+			if e.CrossRepo && isJSTSPath(e.From) || cr.rustImportsByFile[e.From] != nil {
 				sites = append(sites, graph.EdgeSite{From: e.From, Line: e.Line, Kind: graph.EdgeImports})
 			}
 		}
-		// Markers belong to the persisted import, including imports outside a
-		// scoped resolution frontier. Hydrate only cross-repo JS/TS imports.
+		// Hydrate Rust use trees only for callers with a reachable library,
+		// and JS/TS binding markers only for cross-repo imports.
 		full := cr.graph.GetEdgeCandidates(nil, sites)
 		for _, e := range page {
 			for _, candidate := range full.Site(e.From, e.Line, graph.EdgeImports) {
@@ -1609,6 +1642,9 @@ func (cr *CrossRepoResolver) buildReachableReposIndex() {
 					e = candidate
 					break
 				}
+			}
+			if file := cr.rustImportsByFile[e.From]; file != nil {
+				file.addUse(e)
 			}
 			// Only resolved imports carry evidence — an unresolved import
 			// target tells us nothing about which repo the caller reaches.
@@ -1666,6 +1702,7 @@ func (cr *CrossRepoResolver) clearReachableReposIndex() {
 	cr.reachableReposByFile = nil
 	cr.importedDirsByFile = nil
 	cr.jsTSBindingsByFile = nil
+	cr.rustImportsByFile = nil
 	cr.clearRequireCache()
 }
 
@@ -2041,6 +2078,19 @@ func (cr *CrossRepoResolver) resolveEdge(e *graph.Edge, stats *CrossRepoStats, b
 	}
 
 	switch {
+	case e.Kind == graph.EdgeCalls && (e.Meta["rust_path"] != nil || e.Meta["rust_bare_call"] == true):
+		// Local paths belong to the Rust scope pass. Only an unambiguous
+		// foreign binding may bypass it, never a trailing-name match.
+		if pick := cr.rustCrossRepoCall(e, target); pick != nil {
+			e.To, e.CrossRepo = pick.ID, true
+			e.Origin, e.Confidence = graph.OriginASTInferred, 0.75
+			e.ConfidenceLabel = graph.ConfidenceLabelFor(e.Kind, e.Confidence)
+			stats.Resolved++
+			stats.CrossRepoEdges++
+			stats.ByRepo[pick.RepoPrefix]++
+		} else {
+			stats.Unresolved++
+		}
 	case strings.HasSuffix(e.FilePath, ".go") && strings.HasPrefix(target, "extern::"):
 		demotedGoFile = cr.resolveGoExtern(e, strings.TrimPrefix(target, "extern::"), stats)
 	case strings.HasPrefix(target, "import::"):
@@ -2318,6 +2368,11 @@ func (cr *CrossRepoResolver) resolveFunctionCall(e *graph.Edge, funcName string,
 }
 
 func (cr *CrossRepoResolver) resolveImport(e *graph.Edge, importPath string, stats *CrossRepoStats) {
+	if isNeluaRequire(e) {
+		// An unmatched module is not evidence of a foreign package.
+		stats.Unresolved++
+		return
+	}
 	callerRepo := cr.callerRepoPrefix(e)
 	callerWS := cr.callerWorkspaceID(e)
 	callerFile := jsTSImportCallerFile(e)

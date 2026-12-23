@@ -57,7 +57,7 @@ func TestEditProbePlanIsFiniteSeededAndSourceIndependent(t *testing.T) {
 }
 
 func TestEditProbePlanRejectsUnselectedOrInvalidCells(t *testing.T) {
-	for _, name := range []string{"count", "language", "missing_anchor", "no_callee", "missing_call", "no_body", "two_markers", "bad_go"} {
+	for _, name := range []string{"count", "language", "missing_anchor", "no_callee", "missing_call", "method", "no_body", "two_markers", "bad_go"} {
 		t.Run(name, func(t *testing.T) {
 			c := editProbeCorpus()
 			count := 100
@@ -72,6 +72,8 @@ func TestEditProbePlanRejectsUnselectedOrInvalidCells(t *testing.T) {
 				c.Symbol = ""
 			case "missing_call":
 				c.EditTemplate = "func {{marker}}() int { return 1 }"
+			case "method":
+				c.EditTemplate = "func (Receiver) {{marker}}() int { return Example() }"
 			case "no_body":
 				c.EditTemplate = "func {{marker}}() int"
 			case "two_markers":

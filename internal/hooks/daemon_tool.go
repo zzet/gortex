@@ -39,7 +39,13 @@ func loadHookCWD() string {
 }
 
 // callServerToolDaemonFn is the seam production uses to reach the daemon over
-// its unix socket; tests swap it so a hook never touches a real daemon.
+// its unix socket; tests swap it so a hook never touches a real daemon. It
+// returns the first text content block of the tools/call answer ("" when the
+// daemon answered with a tool error or an unusable shape) and whether the
+// daemon was reached: its dial and handshake succeeded and a response frame
+// was read, whatever that frame said. A failed dial and a tool error both
+// yield "", so reached is the only way a caller can tell an unreachable
+// bridge from a busy daemon.
 var callServerToolDaemonFn = callServerToolViaDaemon
 
 // callServerToolTimeout bounds the whole daemon round-trip (dial + handshake +
@@ -163,11 +169,16 @@ func hookMCPHandshake(cwd string) daemon.Handshake {
 
 // callServerToolViaDaemon runs one MCP tools/call against the local daemon over
 // its AF_UNIX socket and returns the first text content block, or "" on any
-// error. cwd scopes the handshake to the caller's workspace so tools that read
-// the working tree (detect_changes) or the active project (analyze) resolve the
+// error, and whether the daemon was reached. reached is true once the dial
+// and handshake succeeded and a response frame was read, whatever it said: a
+// tool error, which parseToolCallText folds into "", counts as much as an
+// answer, because something is listening. It is false only when nothing
+// answered — the dial failed, or the connection broke before a frame arrived.
+// cwd scopes the handshake to the caller's workspace so tools that read the
+// working tree (detect_changes) or the active project (analyze) resolve the
 // right repo. Mirrors fileIndexedViaDaemon's transport; kept separate so the
 // file-indexed probe stays a tight count-only path.
-func callServerToolViaDaemon(cwd, name string, args map[string]any) string {
+func callServerToolViaDaemon(cwd, name string, args map[string]any) (raw string, reached bool) {
 	if args == nil {
 		args = map[string]any{}
 	}
@@ -176,11 +187,11 @@ func callServerToolViaDaemon(cwd, name string, args map[string]any) string {
 	// before the per-call timeout even started.
 	deadline := hookCallDeadline(callServerToolTimeout)
 	if time.Until(deadline) < hookCallMinBudget {
-		return ""
+		return "", false
 	}
 	client, err := daemon.DialToWithDeadline(daemon.SocketPath(), hookMCPHandshake(cwd), deadline)
 	if err != nil {
-		return ""
+		return "", false
 	}
 	defer client.Close()
 	_ = client.Conn.SetDeadline(deadline)
@@ -195,21 +206,22 @@ func callServerToolViaDaemon(cwd, name string, args map[string]any) string {
 		},
 	})
 	if err != nil {
-		return ""
+		return "", false
 	}
 	if err := client.WriteMCPFrame(frame); err != nil {
-		return ""
+		return "", false
 	}
 	resp, err := client.ReadMCPFrame()
 	if err != nil {
-		return ""
+		return "", false
 	}
-	return parseToolCallText(resp)
+	return parseToolCallText(resp), true
 }
 
 // parseToolCallText unwraps a tools/call JSON-RPC response to the first content
-// block's text. Returns "" on a tool error or a shape mismatch so the caller
-// treats it the same as an unreachable bridge.
+// block's text. Returns "" on a tool error or a shape mismatch; the caller
+// tells that from an unreachable bridge by callServerToolViaDaemon's reached,
+// not by the text.
 func parseToolCallText(resp []byte) string {
 	var rpc struct {
 		Result struct {

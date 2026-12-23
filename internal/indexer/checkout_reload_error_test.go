@@ -1,7 +1,10 @@
+//go:build !gortex_indexer_sharded || gortex_indexer_shard1
+
 package indexer
 
 import (
 	"database/sql"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -36,6 +39,13 @@ func TestCheckoutLifecycleReloadContinuesAfterCatalogReadError(t *testing.T) {
 			require.NoError(t, err, "one failed read must not abort the reload")
 			assert.Zero(t, result.Removed)
 			assert.Zero(t, result.Pending)
+			require.Len(t, result.Errors, 2, "a failed read must reach the reload result, not just the log")
+			for _, message := range result.Errors {
+				assert.Contains(t, message, "no such table")
+			}
+			reported := strings.Join(result.Errors, "\n")
+			assert.Contains(t, reported, " of one: ")
+			assert.Contains(t, reported, " of two: ")
 			warnings := logs.All()
 			require.Len(t, warnings, 2, "every affected root must be visited, independent of map order")
 			var prefixes []string

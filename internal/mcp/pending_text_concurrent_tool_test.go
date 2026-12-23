@@ -1,3 +1,5 @@
+//go:build !gortex_mcp_sharded || gortex_mcp_shard2
+
 package mcp
 
 import (
@@ -134,12 +136,12 @@ func TestPendingTextReadCapturesBeforeConcurrentToolWrite(t *testing.T) {
 	require.True(t, queued, "the actual same-path writer must wait only for byte capture")
 	require.Equal(t, before, raw)
 	require.Equal(t, fmt.Sprintf("%x", sha256.Sum256(raw)), evidence.contentSHA256)
-	newRows, err := s.scanSourceSearchText(ctx, s.indexer, path, "main.go", raw, "func Target(", nil, 10000)
+	newRows, err := s.scanSourceSearchText(ctx, s.indexer, path, "main.go", raw, "func Target(", nil, 10000, &sourceTextUsage{})
 	require.NoError(t, err)
 	require.Len(t, newRows, 1)
 	require.Equal(t, "main.go", newRows[0].Path)
 	require.Equal(t, 3, newRows[0].Line)
-	oldRows, err := s.scanSourceSearchText(ctx, s.indexer, path, "main.go", raw, "func TargetBefore(", nil, 10000)
+	oldRows, err := s.scanSourceSearchText(ctx, s.indexer, path, "main.go", raw, "func TargetBefore(", nil, 10000, &sourceTextUsage{})
 	require.NoError(t, err)
 	require.Empty(t, oldRows, "complete old-text absence is proven by the same captured bytes")
 	require.Zero(t, mutationRefs(path))

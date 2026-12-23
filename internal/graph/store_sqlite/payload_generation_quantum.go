@@ -27,6 +27,9 @@ type PayloadRetirementProgress struct {
 	ChunksCommitted int64
 	StepsAdvanced   int
 	CatalogRemoved  bool
+	// ReleasedSupersededBase names a ref-view parent superseded by this
+	// catalog removal, or zero when no new retirement work was created.
+	ReleasedSupersededBase int64
 }
 
 // RetirePayloadGenerationQuantum performs at most one 16-row payload

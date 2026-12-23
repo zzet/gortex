@@ -1,3 +1,5 @@
+//go:build !gortex_mcp_sharded || gortex_mcp_shard1
+
 package mcp
 
 import (
@@ -8,28 +10,6 @@ import (
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/query"
 )
-
-type boundedFileCall struct {
-	path  string
-	scope graph.LocalizationNodeScope
-	limit int
-}
-
-type boundedFileStoreProbe struct {
-	graph.Store
-	calls []boundedFileCall
-	read  func(context.Context, string, graph.LocalizationNodeScope, int) (graph.BoundedNodeProjection, error)
-}
-
-func (store *boundedFileStoreProbe) FindFileNodesBounded(
-	ctx context.Context,
-	path string,
-	scope graph.LocalizationNodeScope,
-	limit int,
-) (graph.BoundedNodeProjection, error) {
-	store.calls = append(store.calls, boundedFileCall{path: path, scope: scope, limit: limit})
-	return store.read(ctx, path, scope, limit)
-}
 
 func TestBoundedFileSymbolIndexFailsClosedOnSaturationAndPushesScope(t *testing.T) {
 	const path = "repo/dense_test.go"

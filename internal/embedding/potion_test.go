@@ -123,10 +123,10 @@ func TestPotionProvider_MeanPoolAndNormalize(t *testing.T) {
 	vocab := map[string]int{"[PAD]": 0, "[UNK]": 1, "bind": 2, "##body": 3}
 	writeTestTokenizer(t, dir, vocab)
 	writeTestWeights(t, dir, [][]float32{
-		{0, 0, 0, 0},  // PAD
-		{1, 0, 0, 0},  // UNK
-		{0, 2, 0, 0},  // bind
-		{0, 0, 2, 0},  // ##body
+		{0, 0, 0, 0}, // PAD
+		{1, 0, 0, 0}, // UNK
+		{0, 2, 0, 0}, // bind
+		{0, 0, 2, 0}, // ##body
 	})
 	p, err := NewPotionProviderFromDir(dir)
 	if err != nil {

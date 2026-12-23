@@ -122,7 +122,10 @@ func requireBriefingContains(t *testing.T, briefing string, wants ...string) {
 func stubDaemonTools(t *testing.T, answer func(name string) string) {
 	t.Helper()
 	old := callServerToolDaemonFn
-	callServerToolDaemonFn = func(_, name string, _ map[string]any) string { return answer(name) }
+	callServerToolDaemonFn = func(_, name string, _ map[string]any) (string, bool) {
+		raw := answer(name)
+		return raw, raw != ""
+	}
 	t.Cleanup(func() { callServerToolDaemonFn = old })
 }
 

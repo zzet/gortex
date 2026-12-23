@@ -69,8 +69,8 @@ func TestResolveEmbedder_APIDescIsTruthful(t *testing.T) {
 // and the report records the degradation.
 func TestResolveEmbedder_LocalDegradesToStatic(t *testing.T) {
 	clearEmbeddingEnv(t)
-	t.Setenv("XDG_DATA_HOME", t.TempDir())     // absolute → uncached models dir
-	t.Setenv("GORTEX_EMBEDDING_OFFLINE", "1")  // no network download
+	t.Setenv("XDG_DATA_HOME", t.TempDir())    // absolute → uncached models dir
+	t.Setenv("GORTEX_EMBEDDING_OFFLINE", "1") // no network download
 
 	cfg := &config.Config{Embedding: config.EmbeddingConfig{Enabled: boolPtr(true), Provider: "local"}}
 

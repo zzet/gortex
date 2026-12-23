@@ -1,3 +1,5 @@
+//go:build !gortex_indexer_sharded || gortex_indexer_shard2
+
 package indexer
 
 import (
@@ -408,8 +410,9 @@ func TestMultiIndexer_GoModuleSameRepoProvenance(t *testing.T) {
 				}
 				require.Len(t, calls, 1)
 				assert.Equal(t, "a/util/u.go::Help", calls[0].To)
-				assert.Zero(t, calls[0].Confidence)
-				assert.Empty(t, calls[0].Origin)
+				assert.Equal(t, 0.9, calls[0].Confidence)
+				assert.Equal(t, graph.OriginASTResolved, calls[0].Origin,
+					"exact own-module package selector is proven")
 				assert.False(t, calls[0].CrossRepo)
 			})
 		}
@@ -789,22 +792,6 @@ func TestMultiIndexer_GoModuleDeferredBeforeCancelledGlobalPass(t *testing.T) {
 	}
 	require.Len(t, calls, 1)
 	assert.Equal(t, "b/lib.go::Fn", calls[0].To, "a global pass must resolve receipts it drains, even if its later scan is cancelled")
-}
-
-type goModulePublishScanCountingStore struct {
-	graph.Store
-	scans int
-}
-
-func (s *goModulePublishScanCountingStore) ExternalCallCandidateEdgesSeq() iter.Seq[*graph.Edge] {
-	return func(yield func(*graph.Edge) bool) {
-		s.scans++
-		for e := range s.Store.(graph.ExternalCallCandidateIterator).ExternalCallCandidateEdgesSeq() {
-			if !yield(e) {
-				return
-			}
-		}
-	}
 }
 
 func TestMultiIndexer_GoModuleNonModulePublishRetries(t *testing.T) {

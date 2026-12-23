@@ -1,3 +1,5 @@
+//go:build !gortex_mcp_sharded || gortex_mcp_shard1
+
 package mcp
 
 import (
@@ -7,9 +9,9 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
-	"time"
 
 	"github.com/stretchr/testify/require"
+	"github.com/zzet/gortex/internal/config"
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/indexer"
 )
@@ -31,7 +33,7 @@ func TestBatchPendingViewsRequireCompleteDurableFrontier(t *testing.T) {
 			done := make(chan indexer.MutationResult)
 			t.Cleanup(func() { close(done) })
 			s.SetWatcher(mutationTestWatcher{done: done})
-			s.mutationReindexWait = time.Nanosecond
+			s.editAckMode = config.EditAckLocal
 			a := filepath.Join(root, "main.go")
 			b := writeAtomicBatchFixture(t, root, "second.go", "package main\nfunc SecondBefore() {}\n")
 			_, err := s.indexer.IncrementalReindexPaths(root, []string{b})
@@ -111,7 +113,7 @@ func TestBatchPendingViewsRequireCompleteDurableFrontier(t *testing.T) {
 			require.False(t, status.IsError)
 			require.Equal(t, 2, writes, "status cannot repeat forward source effects")
 			require.Equal(t, response.CommitSeq, s.batchProjectionResponse(receipt).CommitSeq)
-			restarted := &Server{watcher: mutationTestWatcher{done: done}, session: newSessionState(), mutationReindexWait: time.Nanosecond}
+			restarted := &Server{}
 			recovered, err := restarted.batchTransactionStatus(t.Context(), receipt.TransactionID)
 			require.NoError(t, err)
 			require.Equal(t, "committed", recovered.DiskStatus)
@@ -138,7 +140,7 @@ func TestBatchPendingCohortRefusalKeepsEveryPriorEntry(t *testing.T) {
 			done := make(chan indexer.MutationResult)
 			t.Cleanup(func() { close(done) })
 			s.SetWatcher(mutationTestWatcher{done: done})
-			s.mutationReindexWait = time.Nanosecond
+			s.editAckMode = config.EditAckLocal
 			a := filepath.Join(root, "main.go")
 			b := writeAtomicBatchFixture(t, root, "sibling.go", "package main\nfunc SiblingBefore() {}\n")
 			_, err := s.indexer.IncrementalReindexPaths(root, []string{b})

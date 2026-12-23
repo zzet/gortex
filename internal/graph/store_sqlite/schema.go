@@ -985,7 +985,7 @@ var schemaSQL = graphSchemaSQL + sidecarSchemaSQL + generationMaskSchemaSQL +
 	generationInputManifestSchemaSQL +
 	analysisGenerationSchemaSQL + checkoutCatalogSchemaSQL + "\n" +
 	dedicatedBasePublicationsSchemaSQL + ";\n" + bareOwnerTransitionsSchemaSQL +
-	repoWorkOutstandingSchemaSQL + ";\n"
+	repoWorkOutstandingSchemaSQL + ";\n" + checkoutUseSchemaSQL
 
 // graphSchemaSQL is the node/edge core plus the two FTS5 virtual tables — the
 // part of the schema that is not a generation-keyed payload sidecar.

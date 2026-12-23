@@ -185,6 +185,7 @@ type PublicationPhaseRecord struct {
 	generation            int64
 	origin                time.Time
 	marks                 []publicationMark
+	owingCycles           int // checkout cycles that captured the ticket while the record was open; marks keep the first
 	terminal              bool
 	canonicalBound        bool
 	patchLaps             *canonicalPatchEvidence    // immutable, exact accepted attempt only
@@ -459,6 +460,9 @@ func (p *PublicationPhaseRecord) markIfServed(through uint64, phase PublicationP
 	defer p.mu.Unlock()
 	if p.ticket == 0 || p.ticket > through {
 		return false
+	}
+	if phase == PublicationCycleStarted && !p.terminal {
+		p.owingCycles++
 	}
 	return p.markLocked(phase, at)
 }

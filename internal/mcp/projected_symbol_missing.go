@@ -3,7 +3,6 @@ package mcp
 import (
 	"context"
 	"path/filepath"
-	"strings"
 
 	mcplib "github.com/mark3labs/mcp-go/mcp"
 	"github.com/zeebo/blake3"
@@ -12,6 +11,22 @@ import (
 	"github.com/zzet/gortex/internal/indexer/source"
 	"github.com/zzet/gortex/internal/pathkey"
 )
+
+type pendingRemovalFileCacheEntry struct {
+	entry   *projectionEntry
+	baseIDs map[string]bool
+	err     error
+}
+
+type pendingRemovalProofCache map[string]*pendingRemovalFileCacheEntry
+
+func (s *Server) sessionResolvedScope(ctx context.Context) ResolvedScope {
+	opts, _ := s.sessionScopeOptions(ctx)
+	return s.excludeBareOwnerRepos(ctx, ResolvedScope{
+		WorkspaceID: opts.WorkspaceID,
+		RepoAllow:   opts.RepoAllow,
+	})
+}
 
 // Absence in a projection is not by itself evidence of removal. The same
 // selected checked base must positively contain the requested, visible ID.
@@ -26,40 +41,75 @@ import (
 // request) leaves removal unproven, and the caller then answers its plain
 // miss.
 func (s *Server) removedByPendingProjection(ctx context.Context, req mcplib.CallToolRequest, id string) (bool, error) {
-	file, _, ok := strings.Cut(id, "::")
-	if !ok {
+	scope, refused := s.resolveScope(ctx, req, toolIntentForName(req.Params.Name))
+	if refused != nil {
+		return false, nil
+	}
+	return s.removedByPendingProjectionCached(ctx, id, scope, nil)
+}
+
+func (s *Server) removedByPendingProjectionCached(ctx context.Context, id string, scope ResolvedScope, cache pendingRemovalProofCache) (bool, error) {
+	id = s.graphRelID(ctx, id)
+	_, file, _, _, ok := parsePhysicalSymbolID(id)
+	if !ok || file == "ext" {
+		return false, nil
+	}
+	if cache != nil {
+		if cached, seen := cache[file]; seen {
+			if cached.err != nil {
+				return false, cached.err
+			}
+			if cached.entry == nil || !liveProjectionForAcknowledgement(cached.entry) || cached.entry.layer.NodeByID(id) != nil {
+				return false, nil
+			}
+			return cached.baseIDs[id], nil
+		}
+	}
+	storeEmpty := func() (bool, error) {
+		if cache != nil {
+			cache[file] = &pendingRemovalFileCacheEntry{}
+		}
 		return false, nil
 	}
 	abs, err := s.resolveGraphPath(ctx, file)
 	if err != nil {
-		return false, nil
+		return storeEmpty()
 	}
 	facts, ok := ctx.Value(requestProjectionFactsKey{}).(*requestProjectionFacts)
 	if !ok {
-		return false, nil
+		return storeEmpty()
 	}
 	facts.mu.RLock()
 	entry := facts.entries[pathkey.MutationKey(abs)]
 	facts.mu.RUnlock()
-	if entry == nil || entry.graphPath != file || !liveProjectionForAcknowledgement(entry) || entry.layer.NodeByID(id) != nil {
+	if entry == nil || entry.graphPath != file || !liveProjectionForAcknowledgement(entry) {
+		return storeEmpty()
+	}
+	if cache == nil && entry.layer.NodeByID(id) != nil {
 		return false, nil
 	}
 	if !entry.tombstone {
 		owner, _ := s.indexerForRel(file)
 		if owner == nil {
-			return false, nil
+			return storeEmpty()
 		}
 		root, rel, key, err := selectedProjectionReadPath(ctx, owner.RootPath(), owner.RepoPrefix(), abs)
 		if err != nil || key != entry.key {
-			return false, nil
+			return storeEmpty()
 		}
 		files, err := source.NewFilesystemSource(root)
 		if err != nil {
+			if cache != nil {
+				cache[file] = &pendingRemovalFileCacheEntry{err: err}
+			}
 			return false, err
 		}
 		raw, _, err := files.ReadRegularFile(ctx, filepath.ToSlash(rel), 1<<20)
 		files.Close()
 		if err != nil {
+			if cache != nil {
+				cache[file] = &pendingRemovalFileCacheEntry{err: err}
+			}
 			return false, err
 		}
 		if blake3.Sum256(raw) != entry.rawHash {
@@ -68,11 +118,20 @@ func (s *Server) removedByPendingProjection(ctx context.Context, req mcplib.Call
 	}
 	rows, err := graph.ContractFileNodesContext(ctx, s.requestSelectedBaseReader(ctx), entry.repoPrefix, []string{file})
 	if err != nil {
-		return false, nil
+		return storeEmpty()
 	}
-	scope, refused := s.resolveScope(ctx, req, toolIntentForName(req.Params.Name))
-	if refused != nil {
-		return false, nil
+	if cache != nil {
+		baseIDs := make(map[string]bool, len(rows[file]))
+		for _, node := range rows[file] {
+			if node != nil && node.FilePath == file && s.nodeInSessionScope(ctx, node) && s.contractScopeAllowsNode(ctx, scope, node) {
+				baseIDs[node.ID] = true
+			}
+		}
+		cache[file] = &pendingRemovalFileCacheEntry{entry: entry, baseIDs: baseIDs}
+		if entry.layer.NodeByID(id) != nil || !liveProjectionForAcknowledgement(entry) {
+			return false, nil
+		}
+		return baseIDs[id], nil
 	}
 	for _, node := range rows[file] {
 		if node != nil && node.ID == id && node.FilePath == file && s.nodeInSessionScope(ctx, node) && s.contractScopeAllowsNode(ctx, scope, node) && liveProjectionForAcknowledgement(entry) {
@@ -101,13 +160,7 @@ func removedProjectedSymbolGuidance(id string) *mcplib.CallToolResult {
 	})
 }
 
-// removedProjectedSymbolError is get_symbol_source's answer for the same
-// absence. A source read reports a miss as an error, so this one is typed:
-// the ordinary not-found headline for the id, and the removal in data. data
-// also carries the recovery hints the plain miss gives: the tools to look
-// with and, when there are any, the "did you mean" candidates, which include
-// the new name after a rename.
-func (s *Server) removedProjectedSymbolError(ctx context.Context, id string) *mcplib.CallToolResult {
+func (s *Server) removedProjectedSymbolData(ctx context.Context, id string) map[string]any {
 	data := map[string]any{
 		"id":              id,
 		"reason":          removedProjectedSymbolReason,
@@ -116,9 +169,36 @@ func (s *Server) removedProjectedSymbolError(ctx context.Context, id string) *mc
 	if candidates := s.suggestedSymbolIDs(ctx, id); len(candidates) != 0 {
 		data["did_you_mean"] = candidates
 	}
+	return data
+}
+
+// removedProjectedSymbolError is get_symbol_source's answer for the same
+// absence. A source read reports a miss as an error, so this one is typed:
+// the ordinary not-found headline for the id, and the removal in data. data
+// also carries the recovery hints the plain miss gives: the tools to look
+// with and, when there are any, the "did you mean" candidates, which include
+// the new name after a rename.
+func (s *Server) removedProjectedSymbolError(ctx context.Context, id string) *mcplib.CallToolResult {
 	return NewStructuredErrorResult(StructuredError{
 		ErrorCode: ErrCodeSymbolNotFound,
 		Message:   "symbol not found: " + id,
-		Data:      data,
+		Data:      s.removedProjectedSymbolData(ctx, id),
 	})
+}
+
+func (s *Server) removedProjectedSymbolRow(ctx context.Context, id string) map[string]any {
+	row := s.removedProjectedSymbolData(ctx, id)
+	row["error"] = "symbol not found"
+	row["error_code"] = string(ErrCodeSymbolNotFound)
+	row["retriable"] = false
+	return row
+}
+
+func plainBatchSymbolMissRow(id string) map[string]any {
+	return map[string]any{
+		"id":         id,
+		"error":      "symbol not found",
+		"error_code": string(ErrCodeSymbolNotFound),
+		"retriable":  false,
+	}
 }

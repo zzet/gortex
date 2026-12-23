@@ -14,9 +14,12 @@ func resetSharedCode(t *testing.T) {
 		sharedCodeInst = nil
 		sharedCodeLoaded = false
 		sharedCodeEnable = true
+		sharedCodeDownload = false
+		sharedCodeDownloadReason = ""
 		sharedCodeReaper = false
 		sharedCodeReady.Store(nil)
 		sharedCodeMu.Unlock()
+		SetLogger(nil)
 	}
 	restore()
 	t.Cleanup(restore)

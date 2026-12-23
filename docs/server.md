@@ -32,7 +32,7 @@ gortex mcp --index /path/to/repo --server --port 8765
 
 | Endpoint | Method | Description |
 |----------|--------|-------------|
-| `/v1/health` | GET | Status, node/edge counts, uptime. Counts come from the store's maintained counters, so a health poll never scans the corpus |
+| `/v1/health` | GET | Status, node/edge counts, uptime. Counts come from the store's maintained counters, so a health poll never scans the corpus. `status` is `ok`, or `degraded` with a `reasons` list (see **Health** below); the endpoint always answers 200 |
 | `/v1/tools` | GET | List all available tools with descriptions |
 | `/v1/tools/{name}` | POST | Invoke any MCP tool with JSON arguments. Accepts `?format=gcx` or top-level `"format"` in the body. Under the `core`/`defer` default surface, aliased `analyze` kinds (`processes`, `communities`, `contracts`, …) are routed through the facade to their legacy handlers without requiring `tools_search` promotion — the dashboard's `/v1/processes`, `/v1/communities`, and `/v1/contracts` endpoints rely on this. Non-aliased kinds dispatch as usual. |
 | `/v1/stats` | GET | Graph statistics by kind and language, plus `server_id` + `started_at` |
@@ -44,22 +44,32 @@ gortex mcp --index /path/to/repo --server --port 8765
 
 **Auth & binding.** A localhost `--http-addr` (e.g. `127.0.0.1:7411`) permits local clients without a token. Pass `--http-auth-token <token>` or set `$GORTEX_DAEMON_HTTP_TOKEN` to require `Authorization: Bearer <token>` on every `/mcp` and `/v1/*` request (constant-time compare; CORS preflights bypass auth). A token is recommended even on loopback; non-localhost binds without one are rejected at startup. `/healthz` is exempt from auth so liveness probes work.
 
+**Health.** `/v1/health` and `/healthz` report the same health, and `gortex daemon status` shows it on a `health:` line.
+
+| Reason | When | `/healthz` |
+|--------|------|------------|
+| `repo_failed` | A configured repository's load ended without an index (for example a first index that hit a disk error). `daemon status` lists it as `FAILED` with the reason | 503 once held for 30 s |
+| `disk_low` | Free space on the store's volume is below the larger of 1 GiB and 5% of the volume. It clears only once free space is back above that threshold plus the larger of 512 MiB and 1% | 503 once held for 30 s |
+| `repo_prefix_collision` | A configured repository was skipped because another root owns its prefix | stays 200 |
+| `recovery_stopped` | Automatic recovery of an interrupted index stopped; queries over that repository may be incomplete until it is indexed again | stays 200 |
+
+`/v1/health` answers 200 even when degraded: federation peers treat any other status as an unreachable remote. `/healthz` answers 200 with its usual body until a terminal reason has held for 30 s, then 503 with `{"status":"unavailable","reasons":[{"code":"disk_low"}],…}`. Because `/healthz` needs no token, its 503 body carries reason codes only. Use `/v1/health` or `daemon status` for the repository and the message.
+
+**Supervisors and liveness probes.** A supervisor that restarts the daemon on a failing `/healthz` (a container `HEALTHCHECK` with a restart policy, a Kubernetes liveness probe, a platform health check) restarts it while the disk stays low or a repository keeps failing to load. A restart does not free disk, and it re-runs the index that filled it. Prefer `/healthz` as a readiness or alerting signal, or give the volume the headroom below before relying on it for restarts.
+
+**Disk headroom for a first index.** A cold first index into an empty store needs much more free space than the store it leaves: the write-ahead log grows during the bulk load and is checkpointed away afterwards. In a representative cold first index of one Go repository with an empty store and production checkpoint and reclaim settings, the database plus WAL reached a sampled peak of 4.390 GB, **1.275×** the 3.444 GB database measured after graceful shutdown. The run covered 3,338 admitted files (38.2 MB of source), reached query readiness and full enrichment, and left zero residual WAL. Peaks vary by repository and workload. In one reported cold index (#1820), a 2.5 GB store peaked at about 19 GB of store plus WAL.
+
+A new repository index is refused before it starts with `track_store_space` when the forecast exceeds the available space. The forecast uses 64 bytes of final store per admitted source byte and a 1 GiB reserve. A volume that passes this check can still run short at the peak, so leave room beyond it. The forecast is a preflight only: a disk-full error during the index is still reported as itself, and low disk shows on the health surfaces.
+
 **HTTP sessions are agent sessions.** Every `/mcp` and `/v1/tools` call is confined like an MCP agent, with or without an `X-Gortex-Cwd` header: caller-named paths must resolve inside a tracked repository, Git metadata and agent / editor configuration are not writable, and `track_repository` refuses `force` and non-repository roots. Out-of-repository writes (`gortex export --out`, generated docs) and force-tracking a broad root need the `gortex` CLI, which declares the operator role on its daemon connection. See [SECURITY.md](../SECURITY.md#how-a-session-is-classified).
+
+`POST /v1/tools/{name}` refuses an explicit cwd outside every tracked repository with HTTP 400 and a `StructuredError` body containing `error_code`, `message`, and recovery `data`. A configured repository that is still loading instead returns its typed, retriable HTTP 503 loading response; bootstrap calls that can track the cwd remain available.
 
 **Browser access.** Loopback is reachable by web pages. Both `/mcp` and `/v1`, including preflights, reject every browser Origin by default. To permit a trusted web UI, set both `--http-allowed-origin https://ui.example` (authorization to call the API) and `--cors-origin https://ui.example` (CORS response headers). Origin checks still apply when a valid token is supplied. CORS defaults to disabled; an explicit `--cors-origin '*'` does not bypass the Origin allowlist. Requests without an Origin header, such as ordinary CLI clients, retain their existing access and token checks. A request with no Origin but `Sec-Fetch-Site: cross-site` or `same-site` (a browser loading the URL as an `<img>`, `<script>` or iframe from another site) is refused; the one exception is a top-level navigation (`GET` with `Sec-Fetch-Mode: navigate` and `Sec-Fetch-Dest: document`), e.g. following a link or a script-driven redirect, whose response the page that started it cannot read. A `?cwd=` query on such a cross-site request is ignored; the `X-Gortex-Cwd` header is not. Every response carries `X-Content-Type-Options: nosniff` and `Cross-Origin-Resource-Policy: same-origin`. A `*` or `null` entry in `--http-allowed-origin` names no single site, so it is ignored with a startup warning.
 
-**Host check (DNS rebinding).** While no token is configured, the listener answers only to local `Host` names — `localhost` (also `localhost.`), `127.0.0.1`, `[::1]`, Docker's `host.docker.internal` and `gateway.docker.internal` (each also with a trailing dot), with any port, or no `Host` at all (an HTTP/1.0 health check) — and returns 403 for any other name. Where the Docker names are not pinned in the hosts file, an attacker controlling DNS on your network could rebind one of them to a page they serve; such a page reaches only GET routes (tool calls and other POSTs carry its Origin and are refused). Set a token to rule that out. A page whose domain has been re-pointed at 127.0.0.1 is same-origin with the listener and sends no Origin, but its `Host` still names that domain. To reach a token-less listener by another name (an `/etc/hosts` alias, a devcontainer or VM hostname), pass `--http-allowed-host <name>` (repeatable; on the daemon it applies to `/mcp` and every `/v1` route, and `--conversation-host` is its older spelling). `gortex mcp --server` and `gortex eval-server` take the same flag. With a token set the Host is not checked, so a non-loopback bind with `--http-auth-token` works under its own name.
+**Host check (DNS rebinding).** A tokenless listener accepts loopback Host names and addresses, including `localhost.`, and requests with no Host (used by HTTP/1.0 health checks). Other Host names return 403 unless explicitly allowed. This Host check applies to `/mcp` and every `/v1` route. Configure a bearer token when connecting by a Docker Desktop, devcontainer, or VM hostname. For a trusted name pinned by your local configuration, you can explicitly allow it with the repeatable `--http-allowed-host <name>` flag. The daemon also supports its older spelling, `--conversation-host`. The same Host check and flag apply to `gortex mcp --server` and `gortex eval-server`. A token-authenticated client can use the listener's own hostname.
 
-From a container on Docker Desktop, the host's daemon answers at `host.docker.internal` with no extra flag:
-
-```bash
-# on the host
-gortex daemon start --http-addr 127.0.0.1:7411
-# inside the container or devcontainer
-curl http://host.docker.internal:7411/v1/health
-```
-
-Any other name the container uses for the host (for example a `--add-host gortex-host:host-gateway` alias) must be listed: `gortex daemon start --http-addr 127.0.0.1:7411 --http-allowed-host gortex-host`. Note that a `127.0.0.1` bind is reachable from containers only where Docker forwards host loopback (Docker Desktop does); otherwise bind the bridge address, which requires a token.
+A loopback bind is reachable from a container only where the runtime forwards host loopback. Otherwise bind the appropriate interface and configure a token.
 
 The embedded `gortex mcp --server` REST listener follows the same deny-by-default browser policy. Its `--cors-origin https://ui.example` flag both permits that specific origin and enables its CORS response headers; `'*'` does not grant browser access. Use `--auth-token` or `$GORTEX_SERVER_TOKEN` to require a token there; without one it, like `gortex eval-server`, answers only to local `Host` names (extend them with `--http-allowed-host`), and a `--cors-origin null` is ignored with a warning. Prefer the environment variables to the token flags: a flag value is visible to other local users in the process list. Authorizing a web origin grants that site's scripts access to the tool API with the server's filesystem privileges; name only a site you trust.
 

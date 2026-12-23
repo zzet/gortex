@@ -1,3 +1,5 @@
+//go:build !gortex_mcp_sharded || gortex_mcp_shard2
+
 package mcp
 
 import (
@@ -210,7 +212,7 @@ func TestPropertyQueryScopingByRepoProjectRef(t *testing.T) {
 			for _, targetPrefix := range prefixes {
 				req1 := mcplib.CallToolRequest{}
 				req1.Params.Arguments = map[string]any{"repo": targetPrefix}
-				allowed1, err := srv.resolveRepoFilter(context.Background(), req1)
+				allowed1, _, err := srv.resolveRepoFilter(context.Background(), req1)
 				require.NoError(t, err)
 				require.NotNil(t, allowed1, "repo filter should return non-nil allowed set")
 				assert.True(t, allowed1[targetPrefix], "target repo should be in allowed set")
@@ -227,7 +229,7 @@ func TestPropertyQueryScopingByRepoProjectRef(t *testing.T) {
 			for targetProject, expectedPrefixes := range map[string][]string{"alpha": alphaRepos, "beta": betaRepos} {
 				req2 := mcplib.CallToolRequest{}
 				req2.Params.Arguments = map[string]any{"project": targetProject}
-				allowed2, err := srv.resolveRepoFilter(context.Background(), req2)
+				allowed2, _, err := srv.resolveRepoFilter(context.Background(), req2)
 				require.NoError(t, err)
 				require.NotNil(t, allowed2)
 				for _, p := range expectedPrefixes {
@@ -243,7 +245,7 @@ func TestPropertyQueryScopingByRepoProjectRef(t *testing.T) {
 			// --- Test 3: project + ref filter ---
 			req3 := mcplib.CallToolRequest{}
 			req3.Params.Arguments = map[string]any{"project": "alpha", "ref": "work"}
-			allowed3, err := srv.resolveRepoFilter(context.Background(), req3)
+			allowed3, _, err := srv.resolveRepoFilter(context.Background(), req3)
 			require.NoError(t, err)
 			require.NotNil(t, allowed3)
 			for _, p := range alphaRepos {
@@ -259,7 +261,7 @@ func TestPropertyQueryScopingByRepoProjectRef(t *testing.T) {
 			// --- Test 4: ref without project ---
 			req4 := mcplib.CallToolRequest{}
 			req4.Params.Arguments = map[string]any{"ref": "opensource"}
-			allowed4, err := srv.resolveRepoFilter(context.Background(), req4)
+			allowed4, _, err := srv.resolveRepoFilter(context.Background(), req4)
 			require.NoError(t, err)
 			require.NotNil(t, allowed4)
 			for _, p := range betaRepos {
@@ -274,7 +276,7 @@ func TestPropertyQueryScopingByRepoProjectRef(t *testing.T) {
 			// --- Test 5: no filter → nil (all repos) ---
 			req5 := mcplib.CallToolRequest{}
 			req5.Params.Arguments = map[string]any{}
-			allowed5, err := srv.resolveRepoFilter(context.Background(), req5)
+			allowed5, _, err := srv.resolveRepoFilter(context.Background(), req5)
 			require.NoError(t, err)
 			assert.Nil(t, allowed5, "no filter should return nil (all repos)")
 		})
@@ -358,7 +360,7 @@ func TestPropertyActiveProjectDefaultScoping(t *testing.T) {
 			// Call resolveRepoFilter with empty params — should scope to projA.
 			reqEmpty := mcplib.CallToolRequest{}
 			reqEmpty.Params.Arguments = map[string]any{}
-			allowed, err := srv.resolveRepoFilter(context.Background(), reqEmpty)
+			allowed, _, err := srv.resolveRepoFilter(context.Background(), reqEmpty)
 			require.NoError(t, err)
 			require.NotNil(t, allowed, "active project should produce non-nil filter")
 
@@ -380,7 +382,7 @@ func TestPropertyActiveProjectDefaultScoping(t *testing.T) {
 			// --- Phase 2: Switch active project to projB ---
 			srv.activeProject = "projB"
 
-			allowed2, err := srv.resolveRepoFilter(context.Background(), reqEmpty)
+			allowed2, _, err := srv.resolveRepoFilter(context.Background(), reqEmpty)
 			require.NoError(t, err)
 			require.NotNil(t, allowed2, "active project projB should produce non-nil filter")
 
@@ -396,7 +398,7 @@ func TestPropertyActiveProjectDefaultScoping(t *testing.T) {
 			// --- Phase 3: Explicit project param overrides active project ---
 			reqExplicit := mcplib.CallToolRequest{}
 			reqExplicit.Params.Arguments = map[string]any{"project": "projA"}
-			allowed3, err := srv.resolveRepoFilter(context.Background(), reqExplicit)
+			allowed3, _, err := srv.resolveRepoFilter(context.Background(), reqExplicit)
 			require.NoError(t, err)
 			require.NotNil(t, allowed3)
 

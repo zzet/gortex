@@ -223,11 +223,11 @@ func TestDisambiguateFallsBackToFileWhenNoHub(t *testing.T) {
 	// resolvable name), the cascade falls back to file basenames.
 	communities := []Community{
 		{
-			ID:    "a", Label: "parser/languages", Hub: "",
+			ID: "a", Label: "parser/languages", Hub: "",
 			Files: []string{"gortex/internal/parser/languages/cpp.go"},
 		},
 		{
-			ID:    "b", Label: "parser/languages", Hub: "",
+			ID: "b", Label: "parser/languages", Hub: "",
 			Files: []string{"gortex/internal/parser/languages/dart.go"},
 		},
 	}
@@ -239,10 +239,10 @@ func TestDisambiguateFallsBackToFileWhenNoHub(t *testing.T) {
 
 func TestCleanHubName(t *testing.T) {
 	cases := map[string]string{
-		"":                 "",
-		"runServer":        "runServer",
-		"(*Extractor).Extract":    "Extractor.Extract",
-		"(Receiver).Method":       "Receiver.Method",
+		"":                     "",
+		"runServer":            "runServer",
+		"(*Extractor).Extract": "Extractor.Extract",
+		"(Receiver).Method":    "Receiver.Method",
 		"WayTooLongFunctionNameOfAReallyLongType.WithAMethod": "WayTooLongFunctionNameOfAReally…",
 	}
 	for in, want := range cases {

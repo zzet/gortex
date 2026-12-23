@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"path/filepath"
+	"slices"
 	"sort"
 	"sync"
 	"sync/atomic"
@@ -325,6 +326,35 @@ func (mi *MultiIndexer) ReposInWorkspace(workspaceID string) map[string]bool {
 	return out
 }
 
+// RepoWorkspaceGroups splits contract analysis by configured workspace.
+// Unconfigured repos share one default group. Session scope is unchanged.
+func (mi *MultiIndexer) RepoWorkspaceGroups(repos []string) [][]string {
+	if len(repos) == 0 {
+		return nil
+	}
+	sorted := slices.Clone(repos)
+	sort.Strings(sorted)
+	sorted = slices.Compact(sorted)
+	index := make(map[string]int)
+	var groups [][]string
+	mi.mu.RLock()
+	defer mi.mu.RUnlock()
+	for _, repo := range sorted {
+		var ws string
+		if idx := mi.indexers[repo]; idx != nil {
+			ws = idx.contractWorkspace
+		}
+		at, ok := index[ws]
+		if !ok {
+			at = len(groups)
+			index[ws] = at
+			groups = append(groups, nil)
+		}
+		groups[at] = append(groups[at], repo)
+	}
+	return groups
+}
+
 // BackfillWorkspaceSlugs walks every node and contract attached to
 // the MultiIndexer's tracked repos and stamps WorkspaceID / ProjectID
 // from the per-repo `.gortex.yaml` whenever those fields are empty.
@@ -381,7 +411,7 @@ func (mi *MultiIndexer) backfillWorkspaceSlugsWithImpact() (nodesStamped, contra
 	// Operator overrides (global-config entries) and the one-owner-per-name
 	// rule for repo-local names are applied together, once for all repos.
 	for prefix, sp := range mi.liveRepoSlugs() {
-		bySlug[prefix] = slugs(sp)
+		bySlug[prefix] = slugs{ws: sp.ws, proj: sp.proj}
 	}
 	// Stored names that no longer match the grant (a restart after a name
 	// changed) are re-stamped in the background.
@@ -508,6 +538,99 @@ func (mi *MultiIndexer) RetryStartupResolve(ctx context.Context, master bool) er
 	return ctx.Err()
 }
 
+// SetResolveRecoveredRepoHookForTest installs a hook on mi that fires inside
+// ResolveRecoveredRepo at deterministic phase boundaries ("before_publish"
+// before acquiring the reachability topology writer, and "mid_publish" inside
+// the topology mutation between cross-repo frontier resolution and the Go
+// module / contract follow-ups). It returns a restore function. Production
+// never installs one.
+func (mi *MultiIndexer) SetResolveRecoveredRepoHookForTest(hook func(phase, prefix string)) (restore func()) {
+	var ptr *func(phase, prefix string)
+	if hook != nil {
+		ptr = &hook
+	}
+	previous := mi.resolveRecoveredRepoHook.Swap(ptr)
+	return func() { mi.resolveRecoveredRepoHook.Store(previous) }
+}
+
+func (mi *MultiIndexer) fireResolveRecoveredRepoHook(phase, prefix string) {
+	if ptr := mi.resolveRecoveredRepoHook.Load(); ptr != nil && *ptr != nil {
+		(*ptr)(phase, prefix)
+	}
+}
+
+// ResolveRecoveredRepo refreshes cross-repo references, Go/npm consumers, and
+// contract bridges for one repository that recovered in the background after
+// startup. Unlike RetryStartupResolve, it runs under the recovered repository's
+// own topology mutation lane (shared batch admission) rather than holding
+// batchMutationGate exclusively, so edits and watcher batches in unrelated
+// repositories never wait at admission. Edge publication runs under
+// beginRepositoryTopologyMutation, matching TrackRepoCtx, so reachability
+// readers and consumer-repository mutations cannot observe half-published
+// cross-repo edges and reachability caches are invalidated when edges change.
+func (mi *MultiIndexer) ResolveRecoveredRepo(ctx context.Context, prefix string) error {
+	if mi == nil || prefix == "" {
+		return nil
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	mi.mu.RLock()
+	idx := mi.indexers[prefix]
+	mi.mu.RUnlock()
+	if idx == nil {
+		return nil
+	}
+	return mi.coordinateRepositoryTopologyMutation(ctx, idx, func() error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		files := graph.ReadRepoFilePaths(mi.graph, prefix, "", nil, nil)
+		if npmFiles := mi.npmConsumerFilesForRepoContext(ctx, prefix); len(npmFiles) > 0 {
+			files = append(files, npmFiles...)
+		}
+		mi.fireResolveRecoveredRepoHook("before_publish", prefix)
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		finishTopologyMutation := mi.beginRepositoryTopologyMutation(ctx)
+		topologyChanged := false
+		defer func() { finishTopologyMutation(topologyChanged) }()
+		var resolveErr error
+		if len(files) > 0 {
+			stats := mi.runCrossRepoResolveFiles(files)
+			if stats.Mutated() {
+				topologyChanged = true
+			}
+			if stats != nil && stats.WriteRefused {
+				resolveErr = errors.Join(resolveErr, resolver.ErrReindexWriteRefused)
+			}
+		}
+		mi.fireResolveRecoveredRepoHook("mid_publish", prefix)
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		goRes, err := mi.postPublishGoModulesForRecovery(ctx, idx)
+		if err != nil {
+			mi.logger.Warn("post-recovery Go module follow-up", zap.String("repo", prefix), zap.Error(err))
+			resolveErr = errors.Join(resolveErr, err)
+		}
+		if goRes.RefusedForScope || goRes.StillOwed {
+			resolveErr = errors.Join(resolveErr, resolver.ErrReindexWriteRefused)
+		}
+		if goRes.Mutated {
+			topologyChanged = true
+		}
+		if contractChanged, _ := mi.reconcileContractEdgesTracked(); contractChanged {
+			topologyChanged = true
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		return resolveErr
+	})
+}
+
 // runCrossRepoResolve runs the cross-repo resolver over the shared graph,
 // lifting references that span repo boundaries. When reconcileContracts is
 // true it also reconciles contract-bridge edges; the pre-enrichment resolve
@@ -615,8 +738,13 @@ func (mi *MultiIndexer) runCrossRepoResolveFilesBounded(filePaths []string) (*re
 		return nil, resolver.CrossRepoIncomingAdmission{}
 	}
 	stats, admission := cr.ResolveMutationFrontiersBounded(filePaths, filePaths, filePaths)
-	mi.finishGoModuleCalls(cr)
-	mi.reconcileRetargetedTestCalls(cr.TakeRetargetedTestCallFiles())
+	if mi.finishGoModuleCalls(cr) {
+		stats.MarkMutated()
+	}
+	if retargeted := cr.TakeRetargetedTestCallFiles(); len(retargeted) > 0 {
+		mi.reconcileRetargetedTestCalls(retargeted)
+		stats.MarkMutated()
+	}
 	return stats, admission
 }
 
@@ -644,8 +772,13 @@ func (mi *MultiIndexer) runCrossRepoResolveMutationFrontiersObservedWithTimeout(
 	if maxWait > 0 && stats != nil && stats.WriteRefused {
 		return stats
 	}
-	mi.finishGoModuleCalls(cr)
-	mi.reconcileRetargetedTestCalls(cr.TakeRetargetedTestCallFiles())
+	if mi.finishGoModuleCalls(cr) {
+		stats.MarkMutated()
+	}
+	if retargeted := cr.TakeRetargetedTestCallFiles(); len(retargeted) > 0 {
+		mi.reconcileRetargetedTestCalls(retargeted)
+		stats.MarkMutated()
+	}
 	return stats
 }
 
@@ -776,55 +909,161 @@ func (mi *MultiIndexer) crossWorkspaceLookup() resolver.CrossWorkspaceDepLookup 
 
 // resolveDeferredGoModules is the post-publication tail shared by cold-shadow callers.
 func (mi *MultiIndexer) resolveDeferredGoModules(idx *Indexer) error {
+	_, err := mi.resolveDeferredGoModulesTracked(idx)
+	return err
+}
+
+func (mi *MultiIndexer) resolveDeferredGoModulesTracked(idx *Indexer) (bool, error) {
 	edges := idx.resolver.TakeDeferredGoModuleEdges()
 	if len(edges) == 0 {
-		return nil
+		return false, nil
 	}
 	cr := mi.newCrossRepoResolver()
-	if err := cr.ResolveDeferredGoModuleEdges(edges); err != nil {
-		return err
+	changed, err := cr.ResolveDeferredGoModuleEdgesChanged(edges)
+	if err != nil {
+		return changed, err
 	}
 	mi.synthesizeDeferredGoModuleCalls(idx, edges)
-	mi.finishGoModuleCalls(cr)
-	mi.reconcileRetargetedTestCalls(cr.TakeRetargetedTestCallFiles())
-	return nil
+	if idx.externalCallSynthesisEnabled() {
+		changed = true
+	}
+	if mi.finishGoModuleCalls(cr) {
+		changed = true
+	}
+	if retargeted := cr.TakeRetargetedTestCallFiles(); len(retargeted) > 0 {
+		mi.reconcileRetargetedTestCalls(retargeted)
+		changed = true
+	}
+	return changed, nil
 }
 
 func (mi *MultiIndexer) resolveIncomingGoModules(repo string) error {
+	_, err := mi.resolveIncomingGoModulesTracked(repo)
+	return err
+}
+
+func (mi *MultiIndexer) resolveIncomingGoModulesTracked(repo string) (bool, error) {
 	if mi.graph == nil || len(mi.graph.RepoPrefixes()) < 2 || mi.trackedGoModules()[repo] == "" {
-		return nil
+		return false, nil
 	}
 	cr := mi.newCrossRepoResolver()
-	if err := cr.ResolveGoModuleIncomingForRepo(repo); err != nil {
-		return err
+	changed, err := cr.ResolveGoModuleIncomingForRepoChanged(repo)
+	if err != nil {
+		return changed, err
 	}
-	mi.finishGoModuleCalls(cr)
-	mi.reconcileRetargetedTestCalls(cr.TakeRetargetedTestCallFiles())
-	return nil
+	if mi.finishGoModuleCalls(cr) {
+		changed = true
+	}
+	if retargeted := cr.TakeRetargetedTestCallFiles(); len(retargeted) > 0 {
+		mi.reconcileRetargetedTestCalls(retargeted)
+		changed = true
+	}
+	return changed, nil
 }
 
 // postPublishGoModules keeps every full-index caller on the same module tail.
 // New providers need the revision sweep; re-indexes probe their definitions.
 func (mi *MultiIndexer) postPublishGoModules(ctx context.Context, idx *Indexer, newProvider bool) error {
-	if err := mi.resolveDeferredGoModules(idx); err != nil {
-		return err
+	_, err := mi.postPublishGoModulesTracked(ctx, idx, newProvider)
+	return err
+}
+
+func (mi *MultiIndexer) postPublishGoModulesTracked(ctx context.Context, idx *Indexer, newProvider bool) (bool, error) {
+	changed, err := mi.resolveDeferredGoModulesTracked(idx)
+	if err != nil {
+		return changed, err
 	}
 	if idx.deferResolve.Load() {
-		return nil // the batch's shared pass owns resolution
+		return changed, nil // the batch's shared pass owns resolution
 	}
-	if err := mi.resolveIncomingGoModules(idx.repoPrefix); err != nil {
-		return err
+	incomingChanged, err := mi.resolveIncomingGoModulesTracked(idx.repoPrefix)
+	if incomingChanged {
+		changed = true
+	}
+	if err != nil {
+		return changed, err
 	}
 	if !newProvider {
-		return nil
+		return changed, nil
 	}
 	cr := mi.newCrossRepoResolver()
-	if err := cr.RetryGoModuleDeps(ctx); err != nil {
-		return err
+	retryChanged, err := cr.RetryGoModuleDepsChanged(ctx)
+	if retryChanged {
+		changed = true
 	}
-	mi.finishGoModuleCalls(cr)
-	mi.reconcileRetargetedTestCalls(cr.TakeRetargetedTestCallFiles())
-	return nil
+	if err != nil {
+		return changed, err
+	}
+	if mi.finishGoModuleCalls(cr) {
+		changed = true
+	}
+	if retargeted := cr.TakeRetargetedTestCallFiles(); len(retargeted) > 0 {
+		mi.reconcileRetargetedTestCalls(retargeted)
+		changed = true
+	}
+	return changed, nil
+}
+
+// postPublishGoModulesForRecovery runs the Go module follow-up for one
+// recovered repository, finalizing every subset that commits while reporting a
+// repository-scoped refusal/owed outcome to ResolveRecoveredRepo. Shared
+// startup/track callers stay on postPublishGoModulesTracked and keep their
+// best-effort behavior.
+func (mi *MultiIndexer) postPublishGoModulesForRecovery(ctx context.Context, idx *Indexer) (resolver.GoModulePassResult, error) {
+	var total resolver.GoModulePassResult
+	prefix := idx.repoPrefix
+
+	if edges := idx.resolver.TakeDeferredGoModuleEdges(); len(edges) > 0 {
+		cr := mi.newCrossRepoResolver()
+		res, err := cr.ResolveDeferredGoModuleEdgesForScope(edges, prefix)
+		total.Merge(res)
+		mi.synthesizeDeferredGoModuleCalls(idx, edges)
+		if idx.externalCallSynthesisEnabled() {
+			total.Mutated = true
+		}
+		if mi.finishGoModuleCalls(cr) {
+			total.Mutated = true
+		}
+		if retargeted := cr.TakeRetargetedTestCallFiles(); len(retargeted) > 0 {
+			mi.reconcileRetargetedTestCalls(retargeted)
+			total.Mutated = true
+		}
+		if err != nil {
+			return total, err
+		}
+	}
+	if idx.deferResolve.Load() {
+		return total, nil // the batch's shared pass owns resolution
+	}
+	if mi.graph != nil && len(mi.graph.RepoPrefixes()) >= 2 && mi.trackedGoModules()[prefix] != "" {
+		cr := mi.newCrossRepoResolver()
+		res, err := cr.ResolveGoModuleIncomingForScope(prefix)
+		total.Merge(res)
+		if mi.finishGoModuleCalls(cr) {
+			total.Mutated = true
+		}
+		if retargeted := cr.TakeRetargetedTestCallFiles(); len(retargeted) > 0 {
+			mi.reconcileRetargetedTestCalls(retargeted)
+			total.Mutated = true
+		}
+		if err != nil {
+			return total, err
+		}
+	}
+	cr := mi.newCrossRepoResolver()
+	res, err := cr.RetryGoModuleDepsForScope(ctx, prefix)
+	total.Merge(res)
+	if mi.finishGoModuleCalls(cr) {
+		total.Mutated = true
+	}
+	if retargeted := cr.TakeRetargetedTestCallFiles(); len(retargeted) > 0 {
+		mi.reconcileRetargetedTestCalls(retargeted)
+		total.Mutated = true
+	}
+	// Re-evaluate StillOwed after the final RetryGoModuleDepsForScope drain so
+	// an edge refused earlier and then bound here does not stay owed.
+	total.StillOwed = res.StillOwed
+	return total, err
 }
 
 func (mi *MultiIndexer) synthesizeDeferredGoModuleCalls(idx *Indexer, edges []*graph.Edge) {

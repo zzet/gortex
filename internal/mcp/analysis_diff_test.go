@@ -1,3 +1,5 @@
+//go:build !gortex_mcp_sharded || gortex_mcp_shard1
+
 package mcp
 
 import (
@@ -14,43 +16,6 @@ import (
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
 	"github.com/zzet/gortex/internal/query"
 )
-
-type diffMembershipStore struct {
-	*store_sqlite.Store
-	t      *testing.T
-	calls  int
-	cancel context.CancelFunc
-}
-
-func (s *diffMembershipStore) ListAnalysisCommunitySummaries(int64, int, string) ([]graph.AnalysisCommunitySummary, string, error) {
-	s.t.Fatal("diff entered the whole-generation community summary loop")
-	return nil, "", nil
-}
-
-func (s *diffMembershipStore) AnalysisCommunityMembers(int64, string, int, string) ([]graph.AnalysisNodeMetric, string, error) {
-	s.t.Fatal("diff entered the whole-generation community member loop")
-	return nil, "", nil
-}
-
-func (s *diffMembershipStore) ListAnalysisProcessSummaries(int64, int, string) ([]graph.AnalysisProcessSummary, string, error) {
-	s.t.Fatal("diff entered the whole-generation process summary loop")
-	return nil, "", nil
-}
-
-func (s *diffMembershipStore) AnalysisProcessSteps(int64, string, int, int) ([]graph.AnalysisProcessStep, int, error) {
-	s.t.Fatal("diff entered the whole-generation process step loop")
-	return nil, -1, nil
-}
-
-func (s *diffMembershipStore) AnalysisMembershipsContext(ctx context.Context, generationID int64, ids []string) ([]graph.AnalysisMembership, error) {
-	s.calls++
-	require.LessOrEqual(s.t, len(ids), analysisGenerationQueryMax)
-	rows, err := s.Store.AnalysisMembershipsContext(ctx, generationID, ids)
-	if s.cancel != nil {
-		s.cancel()
-	}
-	return rows, err
-}
 
 func TestDiffConsumersMatchFullViewsWithoutHydration(t *testing.T) {
 	dir, a, b, c := siblingDiffGitRepo(t)
@@ -79,9 +44,10 @@ func TestDiffConsumersMatchFullViewsWithoutHydration(t *testing.T) {
 	wantImpact := analysis.AnalyzeImpact(store, []string{"Alpha"}, communities, processes)
 	require.NotEmpty(t, wantImpact.ByDepth[1])
 	require.True(t, server.releaseTransientAnalysisIfIdle())
-	gotImpact, err := server.analyzeDiffImpact(t.Context(), []string{"Alpha"})
+	gotImpact, enrichment, err := server.analyzeDiffImpactBudget(t.Context(), nil, []string{"Alpha"})
 	require.NoError(t, err)
 	require.Equal(t, wantImpact, gotImpact)
+	require.Equal(t, diffEnrichment{state: enrichmentComplete}, enrichment)
 	assertNoMaterializedAnalysis(t, server)
 
 	for _, tc := range []struct {
@@ -108,9 +74,12 @@ func TestDiffConsumersMatchFullViewsWithoutHydration(t *testing.T) {
 			lazy, err := tc.handler(t.Context(), req)
 			require.NoError(t, err)
 			require.False(t, lazy.IsError, toolText(lazy))
-			var want, got any
+			var want, got map[string]any
 			require.NoError(t, json.Unmarshal([]byte(toolText(full)), &want))
 			require.NoError(t, json.Unmarshal([]byte(toolText(lazy)), &got))
+			// Phase timings measure this run, not the answer.
+			delete(want, "timings_ms")
+			delete(got, "timings_ms")
 			require.Equal(t, want, got)
 			require.Greater(t, counting.calls, before)
 			assertNoMaterializedAnalysis(t, server)

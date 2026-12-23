@@ -201,6 +201,7 @@ func (s *Server) handleAnalyzeConstructorsMissingFields(ctx context.Context, req
 //   - meta["nullable"]   bool — explicit opt-out
 //   - meta["optional"]   bool — same intent, different convention
 //   - meta["json_tag"]   string containing "omitempty" — Go convention
+//
 // isUnsettableMember reports whether a field-kind member cannot be
 // assigned at construction, which makes it a guaranteed false positive
 // here: this heuristic asks which of a type's members an instantiation
