@@ -465,7 +465,7 @@ func (s *Server) detectChanges(ctx context.Context, req mcp.CallToolRequest, tar
 	var freshnessErr error
 	var label relationFreshness
 	var keys []string
-	var deadline time.Time
+	var relationsBy time.Time
 	var diff *analysis.DiffResult
 	var err error
 	if checkoutScoped {
@@ -483,9 +483,10 @@ func (s *Server) detectChanges(ctx context.Context, req mcp.CallToolRequest, tar
 		// Keep untracked paths out of relation waits, while retaining both
 		// sides of a tracked rename.
 		keys = detectFreshnessKeys(repoPrefix, diff)
-		deadline = budget.bound(relationWaitDeadline(ctx, freshness))
+		// The walk's own relation wait (detectCompute) ends at the same time.
+		relationsBy = relationWaitDeadline(ctx, freshness)
 		if len(keys) > 0 {
-			label = s.awaitRelationFreshness(ctx, nil, keys, deadline)
+			label = s.awaitRelationFreshness(ctx, nil, keys, budget.bound(relationsBy))
 			if freshness.requireFresh && label.state != "" {
 				return label.requireFreshError(), nil
 			}
@@ -539,14 +540,33 @@ func (s *Server) detectChanges(ctx context.Context, req mcp.CallToolRequest, tar
 		reader = nil
 	}
 
+	comp := &detectComputation{diff: diff}
+	var coalesced bool
+	var coalescedAge time.Duration
 	if reader != nil {
-		joined, rest, err := s.detectLower(ctx, budget, reader, repoPrefix, diff)
+		// The symbol join and impact walk are shared with identical calls
+		// already running (detect_singleflight.go).
+		key, shareable := s.detectFlightKeyFor(ctx, checkoutScoped, repoRoot, repoPrefix, scope, baseRef, freshness.requireFresh, diff)
+		var err error
+		comp, coalesced, coalescedAge, err = s.detectComputeShared(ctx, budget, key, shareable, detectComputeInput{
+			reader: reader, repoPrefix: repoPrefix, diff: diff,
+			canonical: !checkoutScoped, keys: keys, relationsBy: relationsBy, freshness: freshness,
+		})
 		if err != nil {
 			return detectDiffError(err, repoRoot), nil
 		}
-		diff, unjoined = joined, rest
+		diff = comp.diff
 	}
+	unjoined = comp.unjoined
 	loweringTruncated := len(unjoined) > 0
+	// Only a call that joined another's computation says so; the caller that
+	// started it answers exactly as an unshared call does.
+	markCoalesced := func(result map[string]any) {
+		if coalesced {
+			result["coalesced"] = true
+			result["coalesced_age_ms"] = coalescedAge.Milliseconds()
+		}
+	}
 
 	changedFiles := diff.ChangedFiles
 	if changedFiles == nil {
@@ -562,8 +582,7 @@ func (s *Server) detectChanges(ctx context.Context, req mcp.CallToolRequest, tar
 	// Run impact analysis strictly on tracked changed symbols: untracked files
 	// are reported in changed_files/file_changes/changed_symbols but never
 	// seed impact traversal or relation-freshness waits.
-	change := diffPrediction(repoPrefix, diff)
-	symbolIDs := change.impactIDs
+	symbolIDs := diffPrediction(repoPrefix, diff).impactIDs
 	counts := func(affected int) map[string]int {
 		return map[string]int{
 			"repos":        1,
@@ -616,7 +635,11 @@ func (s *Server) detectChanges(ctx context.Context, req mcp.CallToolRequest, tar
 			result["risk"] = "UNKNOWN"
 			result["complete"] = false
 			result["summary"] = fmt.Sprintf("%d changed file(s); symbol mapping stopped at its time budget before any symbol was joined — see unjoined_files", len(changedFiles))
+			if coalesced && comp.waitCut {
+				result["summary"] = fmt.Sprintf("%d changed file(s); this call joined an identical detect still running, which did not finish before this call's deadline — see unjoined_files", len(changedFiles))
+			}
 		}
+		markCoalesced(result)
 		return respond(result)
 	}
 
@@ -644,25 +667,29 @@ func (s *Server) detectChanges(ctx context.Context, req mcp.CallToolRequest, tar
 			detectResult["risk"] = "UNKNOWN"
 			detectResult["summary"] = "symbol mapping stopped at its time budget before all tracked files were joined — see unjoined_files"
 		}
+		markCoalesced(detectResult)
 		return respond(detectResult)
 	}
 	if !checkoutScoped {
-		// The walk reads the changed symbols' callers, and an edit outside
-		// the diff (a staged or compare scope leaves the working tree out)
-		// can be changing those. They share what is left of the budget.
-		label = label.merge(s.awaitRelationFreshness(ctx, symbolIDs, keys, deadline))
+		// The walk waited for edits that can change the changed symbols'
+		// callers (detectCompute). A call that joined another's walk also
+		// labels what is lagging now, in its own scope.
+		label = label.merge(comp.walkLabel)
+		if coalesced {
+			label = label.merge(s.freshnessFor(ctx, "relations", symbolIDs, keys))
+		}
 		if freshness.requireFresh && label.state != "" {
 			return label.requireFreshError(), nil
 		}
 	}
-
-	walkCtx, waits := withImpactCoordinationWaits(impactWalkContext(ctx, freshness))
-	impact, enrichment, err := s.analyzeDiffImpactBudget(walkCtx, budget, change)
-	if err != nil {
-		return mcp.NewToolResultError(err.Error()), nil
+	impact, enrichment := comp.impact, comp.enrichment
+	if impact == nil {
+		// Only a require_fresh walk stops before impact, and the label check
+		// above has refused it; keep the refusal if that ever changes.
+		return label.requireFreshError(), nil
 	}
 	if !checkoutScoped {
-		if waits.cutShort() && ctx.Err() == nil {
+		if comp.cutShort && ctx.Err() == nil {
 			label = label.publicationPending()
 		}
 		if impact.Pending {
@@ -706,6 +733,7 @@ func (s *Server) detectChanges(ctx context.Context, req mcp.CallToolRequest, tar
 	if len(impact.Boundaries) > 0 {
 		detectResult["boundaries"] = impact.Boundaries[:min(detectMaxBoundaries, len(impact.Boundaries))]
 	}
+	markCoalesced(detectResult)
 	applyImpactDepthPaging(detectResult, impact.ByDepth,
 		req.GetBool("summary_only", false),
 		req.GetInt("offset", 0),
@@ -775,6 +803,9 @@ func (s *Server) logDetect(repo, scope string, result map[string]any, budget *de
 			zap.Any("counts", result["counts"]),
 			zap.Strings("budget_hits", budget.budgetHits()),
 			zap.Any("timings_ms", timings),
+			zap.Any("coalesced", result["coalesced"]),
+			zap.Int64("flights_started", s.detectFlights.started.Load()),
+			zap.Int64("calls_coalesced", s.detectFlights.coalesced.Load()),
 		)
 	}
 }
