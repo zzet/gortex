@@ -5095,6 +5095,12 @@ func (idx *Indexer) indexCtxRaw(ctx context.Context, root string) (result *Index
 	// generations. Incremental/partial mutation APIs never cross this boundary.
 	contentWalkComplete = true
 
+	if !shadowTaken && !idx.deferResolve.Load() {
+		if err := idx.beginRepoReplacement(withReplacementIndex(ctx), markerTarget); err != nil {
+			return nil, err
+		}
+	}
+
 	// A pressure-sized shadow reserves its drain turn as soon as parsing has
 	// produced the graph. The later deferred drain marks this reservation ready
 	// only after the remaining in-memory work has completed; separating intent
@@ -5238,11 +5244,6 @@ func (idx *Indexer) indexCtxRaw(ctx context.Context, root string) (result *Index
 				statsCtx = graph.WithPlannerStatsLoadBoundary(ctx)
 			}
 			graph.MaybeEnsurePlannerStatsFresh(statsCtx, idx.indexStateTarget(nil))
-		}
-		if !shadowTaken {
-			if err := idx.beginRepoReplacement(withReplacementIndex(ctx), markerTarget); err != nil {
-				return nil, err
-			}
 		}
 		resolveStarted := time.Now()
 		resolveStats, resolveErr := idx.resolver.ResolveAllContext(ctx)
