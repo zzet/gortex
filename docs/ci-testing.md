@@ -474,6 +474,17 @@ The job log line `runs N tests (Xs by the duration table; M tests not in it)`
 says how many tests the table does not know yet; regenerate the table when M
 grows.
 
+## Outdated runs
+
+A new push to a pull request cancels the unfinished runs for its older commits,
+in every workflow. When a pull request is merged or closed, `cancel-closed.yml`
+cancels what is left of its runs. On `main` a run that has started always
+finishes; a newer push replaces only a run that is still waiting.
+
+A workflow with a `pull_request` trigger needs one concurrency group per pull
+request, and `cancel-closed.yml` has to list that group. A test in
+`scripts/ci-result` checks both.
+
 ## What stays enabled
 
 The dynamic matrix omits test partitions with no selected packages. Selected
