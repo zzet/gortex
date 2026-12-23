@@ -3,9 +3,20 @@ package languages
 import (
 	"strings"
 
+	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/parser/declparams"
 	sitter "github.com/zzet/gortex/internal/parser/tsitter"
 )
+
+// headerMeta returns the Meta of a function with the given header. decl is the
+// node that holds the parameters.
+func headerMeta(lang, header string, decl *sitter.Node, src []byte) map[string]any {
+	meta := map[string]any{"signature": header}
+	if count, ok := declparams.Count(lang, decl, src); ok {
+		meta[graph.MetaParamCount] = count
+	}
+	return meta
+}
 
 // declHeader returns a declaration up to its body, on one line and without
 // comments. A declaration without a body is returned whole.
@@ -32,24 +43,14 @@ func jsArrowHeader(arrow *sitter.Node, src []byte) string {
 }
 
 // jsArrowBindingHeader returns the header of an arrow function bound by
-// `const name = ...`. The declaration can bind other names too. arrow is the
-// function inside wrappers such as parentheses or `as T`, which are left out;
-// nil means the bound value itself.
-func jsArrowBindingHeader(def, arrow *sitter.Node, name string, src []byte) string {
-	if def == nil || def.ChildCount() == 0 {
+// `const name = ...`. binding is the one declarator of def that binds it.
+// arrow is the function inside wrappers such as parentheses or `as T`, which
+// are left out.
+func jsArrowBindingHeader(def, binding, arrow *sitter.Node, src []byte) string {
+	if def == nil || def.ChildCount() == 0 || binding == nil {
 		return ""
 	}
-	for binding := range def.NamedChildren() {
-		bound, value := binding.ChildByFieldName("name"), binding.ChildByFieldName("value")
-		if bound == nil || value == nil || bound.Content(src) != name {
-			continue
-		}
-		if arrow == nil {
-			arrow = value
-		}
-		return def.Child(0).Content(src) + " " + declHeader(binding, value, src) + " " + jsArrowHeader(arrow, src)
-	}
-	return ""
+	return def.Child(0).Content(src) + " " + declHeader(binding, binding.ChildByFieldName("value"), src) + " " + jsArrowHeader(arrow, src)
 }
 
 // jsObjectMethodHeader returns the header of an object literal's method under

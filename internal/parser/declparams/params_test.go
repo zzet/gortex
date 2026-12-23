@@ -1,7 +1,9 @@
 package declparams
 
 import (
+	"strings"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/stretchr/testify/require"
 
@@ -34,6 +36,8 @@ func TestParse(t *testing.T) {
 		{"python", "def load()", nil},
 		{"python", "async def load(self, a, /, b: int, c=1, d: int = 2, *args: str, e, **kw) -> None", []string{"a", "int", "c=1", "int", "*str", "e", "**kw"}},
 		{"python", "def load(cls, a):", []string{"a"}},
+		{"python", "def load(self: Self, a: int)", []string{"int"}},
+		{"python", "def load(a, self: Loader)", []string{"a", "Loader"}},
 		{"python", "def load(a, *, b)", []string{"a", "b"}},
 		{"python", "load(a, b)", []string{"a", "b"}},
 		{"ruby", "def load", nil},
@@ -115,6 +119,32 @@ func TestHeader(t *testing.T) {
 			require.Equal(t, tc.want, got)
 			_, ok := Parse(tc.lang, got)
 			require.True(t, ok)
+		})
+	}
+}
+
+// A cut header is never read as one with fewer parameters.
+func TestHeader_CutIsUnknown(t *testing.T) {
+	long := strings.Repeat("é, ", maxHeader)
+	for _, tc := range []struct{ lang, src string }{
+		{"typescript", "function load(a: string, s = [" + long + "]) {}"},
+		{"typescript", "function load(a: string, s = `" + long + "`) {}"},
+		{"javascript", "function load(a, s = \"" + long + "\") {}"},
+		{"python", "def load(a, s=\"\"\"" + long + "\"\"\"): pass"},
+		{"ruby", "def load a, s = \"" + long + "\"\nend"},
+		{"elixir", "def load(a, s \\\\ \"" + long + "\") do\nend"},
+		{"ocaml", "let load " + strings.Repeat("a ", maxHeader) + "= 0"},
+	} {
+		t.Run(tc.lang, func(t *testing.T) {
+			tree, err := parser.ParseFile([]byte(tc.src), languages[tc.lang].grammar())
+			require.NoError(t, err)
+			defer tree.Close()
+			require.False(t, tree.RootNode().HasError())
+			got := Header([]byte(tc.src), tree.RootNode(), 0, uint32(len(tc.src)))
+			require.LessOrEqual(t, len(got), maxHeader+len(cutMark))
+			require.True(t, utf8.ValidString(got))
+			_, ok := Parse(tc.lang, got)
+			require.False(t, ok)
 		})
 	}
 }

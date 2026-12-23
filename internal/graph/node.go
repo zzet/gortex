@@ -30,6 +30,10 @@ const (
 	// MetaParamTypeImport preserves a Go parameter's package import, which
 	// normalization drops from the type name used by typed_as.
 	MetaParamTypeImport = "param_type_import"
+	// MetaParamCount is the number of declared parameters. The languages
+	// whose signature is the declared header store it, so that an edit can be
+	// compared without parsing the header.
+	MetaParamCount = "param_count"
 	// MetaGoPackage is the declaring file's package clause on Go types
 	// and parameters with qualified types, not the imported package.
 	MetaGoPackage = "go_package"

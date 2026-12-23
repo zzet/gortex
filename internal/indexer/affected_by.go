@@ -10,6 +10,7 @@ import (
 	"go.uber.org/zap"
 
 	"github.com/zzet/gortex/internal/graph"
+	"github.com/zzet/gortex/internal/parser/declparams"
 	"github.com/zzet/gortex/internal/resolver"
 )
 
@@ -36,11 +37,12 @@ import (
 // The comparable shape is derived from more than Meta["signature"]:
 // many extractors stamp no parameter-bearing signature string there, so a
 // signature-only delta is blind to a real parameter/return change in
-// those languages. symbolShapeFor folds in the language-agnostic
-// structure the extractors emit around a definition — its parameter
-// nodes (kind, position, type) reached through EdgeParamOf, its return
-// types through EdgeReturns, and the C++ parameter-shape Meta keys — so
-// the delta fires on a Java/C#/Kotlin/… parameter change too.
+// those languages, and some stamp the whole declared header, which also
+// changes when a parameter is renamed. symbolShapeFor folds in the
+// language-agnostic structure the extractors emit around a definition —
+// its parameter nodes (kind, position, type) reached through EdgeParamOf,
+// its return types through EdgeReturns, and the C++ parameter-shape Meta
+// keys — so the delta fires on a Java/C#/Kotlin/… parameter change too.
 //
 // The referencing files come from two sources, unioned:
 //
@@ -461,15 +463,30 @@ func symbolShapeFor(g graph.Store, n *graph.Node) string {
 }
 
 // symbolShapeFromAdjacency derives the comparable shape string for a
-// referenceable symbol: the stamped signature (parameter-bearing in Go, C,
-// TypeScript, Python and others), the C++ parameter-shape Meta keys, and the
+// referenceable symbol: the stamped signature (Go and C carry a
+// parameter-bearing one), the C++ parameter-shape Meta keys, and the
 // language-agnostic parameter and return structure emitted around the definition.
+//
+// Where the signature is the declared header, its text is left out: parameter
+// names, defaults, modifiers and spacing change nothing a caller binds to. The
+// parameter count stands in for it, since not every parameter has a node (a
+// destructured one has none), and so does return_type, through which chained
+// calls resolve.
 func symbolShapeFromAdjacency(n *graph.Node, adj symbolShapeAdjacency) string {
 	if n == nil {
 		return ""
 	}
 	var b strings.Builder
-	if sig, _ := n.Meta["signature"].(string); sig != "" {
+	count, counted := n.Meta[graph.MetaParamCount]
+	headerSignature := counted && declparams.Supports(n.Language)
+	if headerSignature {
+		b.WriteString("|n:")
+		b.WriteString(strconv.Itoa(metaToInt(count)))
+		if returnType, _ := n.Meta["return_type"].(string); returnType != "" {
+			b.WriteString("|rt:")
+			b.WriteString(returnType)
+		}
+	} else if sig, _ := n.Meta["signature"].(string); sig != "" {
 		b.WriteString(sig)
 	}
 	// C++ stamps its parameter shape under dedicated Meta keys rather
@@ -516,6 +533,9 @@ func symbolShapeFromAdjacency(n *graph.Node, adj symbolShapeAdjacency) string {
 		}
 		if t, ok := p.Meta["type"].(string); ok {
 			ps.typ = t
+			if headerSignature {
+				ps.typ = strings.Join(strings.Fields(t), "")
+			}
 		}
 		if _, ok := p.Meta["variadic"]; ok {
 			ps.variadic = true

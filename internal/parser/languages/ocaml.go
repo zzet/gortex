@@ -149,7 +149,7 @@ func (e *OCamlExtractor) extractValueDef(
 				Language: "ocaml",
 			}
 			if hasParams {
-				n.Meta = map[string]any{"signature": ocamlLetKeyword(node) + ocamlBindingHeader(child, src)}
+				n.Meta = headerMeta("ocaml", ocamlLetKeyword(node)+ocamlBindingHeader(child, src), child, src)
 			}
 			result.Nodes = append(result.Nodes, n)
 			result.Edges = append(result.Edges, &graph.Edge{
@@ -416,11 +416,13 @@ func (e *OCamlExtractor) extractMethods(
 
 		startLine := int(node.StartPoint().Row) + 1
 
+		meta := headerMeta("ocaml", ocamlBindingHeader(node, src), node, src)
+		meta["receiver"] = className
 		result.Nodes = append(result.Nodes, &graph.Node{
 			ID: id, Kind: graph.KindMethod, Name: name,
 			FilePath: filePath, StartLine: startLine, EndLine: int(node.EndPoint().Row) + 1,
 			Language: "ocaml",
-			Meta:     map[string]any{"receiver": className, "signature": ocamlBindingHeader(node, src)},
+			Meta:     meta,
 		})
 		result.Edges = append(result.Edges, &graph.Edge{
 			From: fileNode.ID, To: id, Kind: graph.EdgeDefines,
@@ -467,7 +469,7 @@ func (e *OCamlExtractor) extractExternal(
 		ID: id, Kind: graph.KindFunction, Name: name,
 		FilePath: filePath, StartLine: startLine, EndLine: int(node.EndPoint().Row) + 1,
 		Language: "ocaml",
-		Meta:     map[string]any{"signature": ocamlTypeHeader(node, src)},
+		Meta:     headerMeta("ocaml", ocamlTypeHeader(node, src), node, src),
 	})
 	result.Edges = append(result.Edges, &graph.Edge{
 		From: fileNode.ID, To: id, Kind: graph.EdgeDefines,
@@ -509,7 +511,7 @@ func (e *OCamlExtractor) extractValueSpec(
 		ID: id, Kind: graph.KindFunction, Name: name,
 		FilePath: filePath, StartLine: startLine, EndLine: int(node.EndPoint().Row) + 1,
 		Language: "ocaml",
-		Meta:     map[string]any{"signature": ocamlTypeHeader(node, src)},
+		Meta:     headerMeta("ocaml", ocamlTypeHeader(node, src), node, src),
 	})
 	result.Edges = append(result.Edges, &graph.Edge{
 		From: fileNode.ID, To: id, Kind: graph.EdgeDefines,

@@ -22,9 +22,31 @@ type Shape struct {
 	Keys   []string
 }
 
-func (s *Shape) add(text, key string) {
-	s.Params = append(s.Params, strings.Join(strings.Fields(text), " "))
-	s.Keys = append(s.Keys, key)
+// param is one declared argument. A nil node stands for an argument the
+// source does not spell out.
+type param struct {
+	node   *sitter.Node
+	typ    *sitter.Node // nil without a type
+	prefix string       // the marker of a variadic parameter, kept with its type
+}
+
+func newShape(params []param, src []byte) Shape {
+	var s Shape
+	for _, p := range params {
+		text, key := "_", ""
+		switch {
+		case p.typ != nil:
+			var b strings.Builder
+			b.WriteString(p.prefix)
+			writeTokens(&b, p.typ, src)
+			text, key = p.prefix+p.typ.Content(src), b.String()
+		case p.node != nil:
+			text = p.node.Content(src)
+		}
+		s.Params = append(s.Params, strings.Join(strings.Fields(text), " "))
+		s.Keys = append(s.Keys, key)
+	}
+	return s
 }
 
 type language struct {
@@ -37,7 +59,7 @@ type language struct {
 	// the declaration itself.
 	containers map[string]bool
 	// read returns false for a node that declares no function.
-	read func(n *sitter.Node, src []byte) (Shape, bool)
+	read func(n *sitter.Node, src []byte) ([]param, bool)
 }
 
 var scriptFrames = [][2]string{
@@ -87,6 +109,17 @@ func Supports(lang string) bool {
 	return ok
 }
 
+// Count returns how many arguments a declaration in a source file takes, or
+// false for a node that declares no function. It counts what Parse lists.
+func Count(lang string, decl *sitter.Node, src []byte) (int, bool) {
+	l, ok := languages[lang]
+	if !ok || decl == nil {
+		return 0, false
+	}
+	params, ok := l.read(decl, src)
+	return len(params), ok
+}
+
 // Parse returns the arguments of a function header, or false when the text is
 // not one complete declaration. A receiver (Python's self and cls, TypeScript's
 // this) and a Ruby block are not arguments.
@@ -120,12 +153,12 @@ func (l *language) parse(src []byte) (Shape, bool) {
 	if root.HasError() {
 		return Shape{}, false
 	}
-	var shape Shape
+	var params []param
 	found := 0
 	var visit func(*sitter.Node)
 	visit = func(n *sitter.Node) {
-		if s, ok := l.read(n, src); ok {
-			shape = s
+		if p, ok := l.read(n, src); ok {
+			params = p
 			found++
 		} else if l.containers[n.Type()] {
 			for child := range n.NamedChildren() {
@@ -134,27 +167,29 @@ func (l *language) parse(src []byte) (Shape, bool) {
 		}
 	}
 	visit(root)
-	return shape, found == 1
+	if found != 1 {
+		return Shape{}, false
+	}
+	return newShape(params, src), true
 }
 
-func readScript(n *sitter.Node, src []byte) (Shape, bool) {
+func readScript(n *sitter.Node, _ []byte) ([]param, bool) {
 	switch n.Type() {
 	case "function_declaration", "generator_function_declaration", "function_signature",
 		"function_expression", "generator_function", "arrow_function", "function_type",
 		"method_definition", "method_signature", "abstract_method_signature":
 	default:
-		return Shape{}, false
+		return nil, false
 	}
-	var shape Shape
 	if single := n.ChildByFieldName("parameter"); single != nil {
-		shape.add(single.Content(src), "")
-		return shape, true
+		return []param{{node: single}}, true
 	}
-	params := n.ChildByFieldName("parameters")
-	if params == nil {
-		return Shape{}, false
+	list := n.ChildByFieldName("parameters")
+	if list == nil {
+		return nil, false
 	}
-	for p := range params.NamedChildren() {
+	var params []param
+	for p := range list.NamedChildren() {
 		if isComment(p.Type()) {
 			continue
 		}
@@ -164,104 +199,102 @@ func readScript(n *sitter.Node, src []byte) (Shape, bool) {
 		}
 		typ := p.ChildByFieldName("type")
 		if typ == nil || typ.NamedChildCount() == 0 {
-			shape.add(p.Content(src), "")
+			params = append(params, param{node: p})
 			continue
 		}
 		prefix := ""
 		if pattern != nil && pattern.Type() == "rest_pattern" {
 			prefix = "..."
 		}
-		shape.addType(prefix, typ.NamedChild(0), src)
+		params = append(params, param{node: p, typ: typ.NamedChild(0), prefix: prefix})
 	}
-	return shape, true
+	return params, true
 }
 
-func readPython(n *sitter.Node, src []byte) (Shape, bool) {
+func readPython(n *sitter.Node, src []byte) ([]param, bool) {
 	if n.Type() != "function_definition" {
-		return Shape{}, false
+		return nil, false
 	}
-	var shape Shape
+	var params []param
 	first := true
 	for p := range n.ChildByFieldName("parameters").NamedChildren() {
 		switch p.Type() {
 		case "comment", "positional_separator", "keyword_separator":
 			continue
 		}
-		text := p.Content(src)
-		receiver := first && (text == "self" || text == "cls")
+		name := p
+		if p.Type() == "typed_parameter" {
+			name = p.NamedChild(0) // `self: Self`
+		}
+		receiver := first && name.Type() == "identifier" && (name.Content(src) == "self" || name.Content(src) == "cls")
 		first = false
 		if receiver {
 			continue
 		}
-		typ := p.ChildByFieldName("type")
-		if typ == nil {
-			shape.add(text, "")
-			continue
-		}
+		text := p.Content(src)
 		stars := text[:len(text)-len(strings.TrimLeft(text, "*"))]
-		shape.addType(stars, typ, src)
+		params = append(params, param{node: p, typ: p.ChildByFieldName("type"), prefix: stars})
 	}
-	return shape, true
+	return params, true
 }
 
-func readRuby(n *sitter.Node, src []byte) (Shape, bool) {
+func readRuby(n *sitter.Node, _ []byte) ([]param, bool) {
 	if t := n.Type(); t != "method" && t != "singleton_method" {
-		return Shape{}, false
+		return nil, false
 	}
-	var shape Shape
-	if params := n.ChildByFieldName("parameters"); params != nil {
-		for p := range params.NamedChildren() {
+	var params []param
+	if list := n.ChildByFieldName("parameters"); list != nil {
+		for p := range list.NamedChildren() {
 			if t := p.Type(); t != "comment" && t != "block_parameter" {
-				shape.add(p.Content(src), "")
+				params = append(params, param{node: p})
 			}
 		}
 	}
-	return shape, true
+	return params, true
 }
 
-func readElixir(n *sitter.Node, src []byte) (Shape, bool) {
+func readElixir(n *sitter.Node, src []byte) ([]param, bool) {
 	target := n.ChildByFieldName("target")
 	if n.Type() != "call" || target == nil {
-		return Shape{}, false
+		return nil, false
 	}
 	switch target.Content(src) {
 	case "def", "defp", "defmacro", "defmacrop":
 	default:
-		return Shape{}, false
+		return nil, false
 	}
 	decl := firstNamed(childOfType(n, "arguments"))
 	if decl != nil && decl.Type() == "binary_operator" {
 		if op := decl.ChildByFieldName("operator"); op == nil || op.Content(src) != "when" {
-			return Shape{}, false
+			return nil, false
 		}
 		decl = decl.ChildByFieldName("left")
 	}
 	switch {
 	case decl == nil:
-		return Shape{}, false
+		return nil, false
 	case decl.Type() == "identifier":
-		return Shape{}, true
+		return nil, true
 	case decl.Type() != "call":
-		return Shape{}, false
+		return nil, false
 	}
-	var shape Shape
+	var params []param
 	if args := childOfType(decl, "arguments"); args != nil {
 		for p := range args.NamedChildren() {
 			if isComment(p.Type()) {
 				continue
 			}
-			text := p.Content(src)
-			if text == "..." {
-				return Shape{}, false // stored by older indexes for any arity
+			if p.Content(src) == "..." {
+				return nil, false // stored by older indexes for any arity
 			}
-			shape.add(text, "")
+			params = append(params, param{node: p})
 		}
 	}
-	return shape, true
+	return params, true
 }
 
-func readOCaml(n *sitter.Node, src []byte) (Shape, bool) {
-	var shape Shape
+func readOCaml(n *sitter.Node, _ []byte) ([]param, bool) {
+	var params []param
 	switch n.Type() {
 	case "let_binding", "method_definition":
 		for fn := n; fn != nil; {
@@ -269,23 +302,22 @@ func readOCaml(n *sitter.Node, src []byte) (Shape, bool) {
 				if p.Type() != "parameter" {
 					continue
 				}
-				pattern := p.ChildByFieldName("pattern")
-				if pattern != nil && pattern.Type() == "typed_pattern" {
-					shape.addType("", pattern.ChildByFieldName("type"), src)
-				} else {
-					shape.add(p.Content(src), "")
+				var typ *sitter.Node
+				if pattern := p.ChildByFieldName("pattern"); pattern != nil && pattern.Type() == "typed_pattern" {
+					typ = pattern.ChildByFieldName("type")
 				}
+				params = append(params, param{node: p, typ: typ})
 			}
 			// `let f a = fun b -> ...` takes two arguments.
 			fn = fn.ChildByFieldName("body")
 			if fn != nil && fn.Type() == "function_expression" {
-				shape.add("_", "")
+				params = append(params, param{})
 			}
 			if fn != nil && fn.Type() != "fun_expression" {
 				fn = nil
 			}
 		}
-		return shape, true
+		return params, true
 	case "external", "value_specification":
 		typ := n.ChildByFieldName("type")
 		for typ != nil && typ.Type() == "function_type" {
@@ -293,12 +325,12 @@ func readOCaml(n *sitter.Node, src []byte) (Shape, bool) {
 			if domain != nil && domain.Type() == "labeled_argument_type" {
 				domain = domain.ChildByFieldName("type")
 			}
-			shape.addType("", domain, src)
+			params = append(params, param{node: domain, typ: domain})
 			typ = typ.ChildByFieldName("codomain")
 		}
-		return shape, true
+		return params, true
 	}
-	return Shape{}, false
+	return nil, false
 }
 
 func firstNamed(n *sitter.Node) *sitter.Node {
@@ -319,17 +351,6 @@ func childOfType(n *sitter.Node, kind string) *sitter.Node {
 		}
 	}
 	return nil
-}
-
-func (s *Shape) addType(prefix string, typ *sitter.Node, src []byte) {
-	if typ == nil {
-		s.add("_", "")
-		return
-	}
-	var key strings.Builder
-	key.WriteString(prefix)
-	writeTokens(&key, typ, src)
-	s.add(prefix+typ.Content(src), key.String())
 }
 
 func writeTokens(b *strings.Builder, n *sitter.Node, src []byte) {

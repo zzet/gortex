@@ -432,11 +432,9 @@ func (e *RubyExtractor) emitMethod(m parser.QueryResult, filePath, fileID string
 		if !ok {
 			return
 		}
-		meta := map[string]any{
-			"receiver":   className,
-			"signature":  rubyMethodHeader(def.Node, src),
-			"visibility": VisibilityPublic,
-		}
+		meta := headerMeta("ruby", rubyMethodHeader(def.Node, src), def.Node, src)
+		meta["receiver"] = className
+		meta["visibility"] = VisibilityPublic
 		if doc := ExtractDocAbove(src, def.StartLine, DocLangHash); doc != "" {
 			meta["doc"] = doc
 		}
@@ -459,10 +457,8 @@ func (e *RubyExtractor) emitMethod(m parser.QueryResult, filePath, fileID string
 	if !ok {
 		return
 	}
-	meta := map[string]any{
-		"signature":  rubyMethodHeader(def.Node, src),
-		"visibility": VisibilityPublic,
-	}
+	meta := headerMeta("ruby", rubyMethodHeader(def.Node, src), def.Node, src)
+	meta["visibility"] = VisibilityPublic
 	if doc := ExtractDocAbove(src, def.StartLine, DocLangHash); doc != "" {
 		meta["doc"] = doc
 	}
@@ -493,13 +489,12 @@ func (e *RubyExtractor) emitSingletonMethod(m parser.QueryResult, filePath, file
 	if !ok {
 		return
 	}
+	meta := headerMeta("ruby", rubyMethodHeader(def.Node, src), def.Node, src)
+	meta["receiver"] = className
 	result.Nodes = append(result.Nodes, &graph.Node{
 		ID: id, Kind: graph.KindMethod, Name: name,
 		FilePath: filePath, StartLine: startLine1, EndLine: def.EndLine + 1,
-		Language: "ruby", Meta: map[string]any{
-			"receiver":  className,
-			"signature": rubyMethodHeader(def.Node, src),
-		},
+		Language: "ruby", Meta: meta,
 	})
 	result.Edges = append(result.Edges, &graph.Edge{
 		From: fileID, To: id, Kind: graph.EdgeDefines, FilePath: filePath, Line: startLine1,

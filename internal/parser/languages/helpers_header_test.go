@@ -1,15 +1,18 @@
 package languages
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
 
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/parser"
+	"github.com/zzet/gortex/internal/parser/declparams"
 )
 
-// Every function is stored with the header it was declared with.
+// Every function is stored with the header it was declared with, and with the
+// number of parameters that header lists.
 func TestExtractedSignatureIsDeclarationHeader(t *testing.T) {
 	ts, js := NewTypeScriptExtractor(), NewJavaScriptExtractor()
 	py, rb, ex, ml := NewPythonExtractor(), NewRubyExtractor(), NewElixirExtractor(), NewOCamlExtractor()
@@ -57,6 +60,9 @@ func TestExtractedSignatureIsDeclarationHeader(t *testing.T) {
 			for _, n := range extracted.Nodes {
 				if n.Name == tc.name && (n.Kind == graph.KindFunction || n.Kind == graph.KindMethod) {
 					got = append(got, n.Meta["signature"])
+					shape, ok := declparams.Parse(n.Language, strings.Replace(tc.want, "api.", "", 1))
+					require.True(t, ok)
+					require.Equal(t, len(shape.Params), n.Meta[graph.MetaParamCount])
 				}
 			}
 			require.Equal(t, []any{tc.want}, got)

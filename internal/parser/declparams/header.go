@@ -4,6 +4,7 @@ package declparams
 
 import (
 	"strings"
+	"unicode/utf8"
 
 	sitter "github.com/zzet/gortex/internal/parser/tsitter"
 )
@@ -21,16 +22,32 @@ var lineSeparated = map[string]bool{
 	"object_type": true, "interface_body": true, "class_body": true, "statement_block": true,
 }
 
+// maxHeader bounds a stored header, which a default value can make as long as
+// a function body.
+const maxHeader = 2048
+
+// cutMark ends a header that was cut. No grammar accepts it outside a string,
+// so Parse reports the parameters of such a header as unknown.
+const cutMark = " …"
+
 // Header returns the source of root between two byte offsets on one line and
 // without comments. Members that only a line break separated get a semicolon,
-// so the result still parses.
+// so the result still parses. A very long header is cut and marked.
 func Header(src []byte, root *sitter.Node, from, to uint32) string {
 	if root == nil || from >= to || int(to) > len(src) {
 		return ""
 	}
 	w := headerWriter{src: src, from: from, to: to, pos: from}
 	w.node(root)
-	return strings.TrimSpace(w.out.String())
+	header := strings.TrimSpace(w.out.String())
+	if len(header) <= maxHeader {
+		return header
+	}
+	cut := maxHeader
+	for !utf8.RuneStart(header[cut]) {
+		cut--
+	}
+	return header[:cut] + cutMark
 }
 
 type headerWriter struct {
@@ -44,7 +61,7 @@ type headerWriter struct {
 
 func (w *headerWriter) node(n *sitter.Node) {
 	start, end := n.StartByte(), n.EndByte()
-	if start == end || end <= w.from || start >= w.to {
+	if start == end || end <= w.from || start >= w.to || w.out.Len() > maxHeader {
 		return
 	}
 	kind := n.Type()

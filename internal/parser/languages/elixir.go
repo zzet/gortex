@@ -172,10 +172,8 @@ func (e *ElixirExtractor) handleDef(callNode *sitter.Node, src []byte, filePath,
 		}
 		seen[id] = true
 
-		meta := map[string]any{
-			"receiver":  currentModule,
-			"signature": e.header(callNode, src),
-		}
+		meta := headerMeta("elixir", e.header(callNode, src), callNode, src)
+		meta["receiver"] = currentModule
 		if isPrivate {
 			meta["visibility"] = "private"
 		}
@@ -202,7 +200,7 @@ func (e *ElixirExtractor) handleDef(callNode *sitter.Node, src []byte, filePath,
 		}
 		seen[id] = true
 
-		meta := map[string]any{"signature": e.header(callNode, src)}
+		meta := headerMeta("elixir", e.header(callNode, src), callNode, src)
 		if isPrivate {
 			meta["visibility"] = "private"
 		}
