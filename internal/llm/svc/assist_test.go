@@ -1,6 +1,7 @@
 package svc
 
 import (
+	"context"
 	"reflect"
 	"sync"
 	"testing"
@@ -223,6 +224,50 @@ func TestFilterKeepToInput_AllHallucinated(t *testing.T) {
 	if len(got) != 0 {
 		t.Fatalf("expected empty result, got %v", got)
 	}
+}
+
+// replyProvider answers every request with its own text.
+type replyProvider string
+
+func (p replyProvider) Name() string { return "reply" }
+func (p replyProvider) Close() error { return nil }
+func (p replyProvider) Complete(context.Context, llm.CompletionRequest) (llm.CompletionResponse, error) {
+	return llm.CompletionResponse{Text: string(p)}, nil
+}
+
+// TestVerifyRelevance_UnreadableReply pins the "could not verify" contract: a
+// reply cut off by the token cap keeps every candidate, reports the error and
+// is not cached, while an explicit empty list still means "nothing matches".
+func TestVerifyRelevance_UnreadableReply(t *testing.T) {
+	cands := []llm.VerifyCandidate{{ID: "a"}, {ID: "b"}}
+	verify := func(s *Service, reply string) (*llm.VerifyResult, error) {
+		s.provider = replyProvider(reply)
+		return s.VerifyRelevance(context.Background(), "q", cands)
+	}
+
+	for name, reply := range map[string]string{
+		"truncated":    `{"keep": ["a", "b`,
+		"no keep list": `{}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			s := NewService(llm.Config{}, nil)
+			res, err := verify(s, reply)
+			if err == nil || !reflect.DeepEqual(res.Keep, []string{"a", "b"}) {
+				t.Fatalf("keep=%v err=%v, want every candidate and an error", res.Keep, err)
+			}
+			res, err = verify(s, `{"keep": ["a"]}`)
+			if err != nil || res.Cached || !reflect.DeepEqual(res.Keep, []string{"a"}) {
+				t.Fatalf("next call: keep=%v cached=%v err=%v, want a fresh verdict", res.Keep, res.Cached, err)
+			}
+		})
+	}
+
+	t.Run("empty keep list", func(t *testing.T) {
+		res, err := verify(NewService(llm.Config{}, nil), `{"keep": []}`)
+		if err != nil || len(res.Keep) != 0 {
+			t.Fatalf("keep=%v err=%v, want an empty verdict", res.Keep, err)
+		}
+	})
 }
 
 func TestVerifyCacheKey_DiffersWhenBodyChanges(t *testing.T) {
