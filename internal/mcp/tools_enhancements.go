@@ -250,6 +250,7 @@ func (s *Server) registerEnhancementTools() {
 			mcp.WithString("transaction_id", mcp.Description("Optional idempotency key: set it if you may lose the reply, else use the returned ID.")),
 			mcp.WithBoolean("status_only", mcp.Description("Read-only transaction status. Edits may also simply be omitted.")),
 			mcp.WithBoolean("dry_run", mcp.Description("Return the dependency-ordered plan without applying changes")),
+			mcp.WithBoolean("allow_parse_errors", mcp.Description("Bypass the pre-write parse gate. By default a batch in which any file would gain new tree-sitter parse errors (leaving it more syntactically broken than before) is refused before any file is written; set true to write anyway. A retry under the same transaction_id replays the refusal, so pass a new one.")),
 			mcp.WithBoolean("compact", mcp.Description("One-line transaction and per-edit summary")),
 		),
 		s.handleBatchEdit,
