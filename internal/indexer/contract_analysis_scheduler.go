@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/zzet/gortex/internal/graph"
+	"github.com/zzet/gortex/internal/graph/store_sqlite"
 	"github.com/zzet/gortex/internal/graphview"
 	"github.com/zzet/gortex/internal/viewmetrics"
 	"go.uber.org/zap"
@@ -1962,6 +1963,26 @@ func (c *ContractAnalysisCoordinator) endJob(a *contractActor, want contractActo
 	var owned *ContractPublishedCohort
 	if outcome == viewmetrics.ContractJobPublished && len(publication) > 0 && contractPublishedCohortComplete(publication[0]) {
 		owned = cloneContractPublishedCohort(publication[0])
+	}
+	if owned != nil && c.options.Store != nil {
+		// Persist the cohort so a restarted daemon can serve it without this
+		// in-memory proof. The row is discovery metadata only — serving
+		// re-validates every target key, payload generation and custody — so a
+		// failed write degrades to pre-persistence behaviour, never to a
+		// mis-serve. Stamps/Census stay in-memory: no consumer reads them.
+		targets := make([]store_sqlite.StoredContractCohortTarget, 0, len(owned.Targets))
+		for _, target := range owned.Targets {
+			targets = append(targets, store_sqlite.StoredContractCohortTarget{Key: target.Key, PayloadGeneration: target.PayloadGeneration})
+		}
+		cohort := store_sqlite.StoredContractCohort{
+			CohortKey:   graph.ContractCohortPersistKey(a.id.Checkout, a.id.Repos()),
+			PublishedAt: c.now().Unix(),
+			Witnesses:   owned.Witnesses,
+			Targets:     targets,
+		}
+		// Queued, not written here: the store's background writer takes the
+		// write gate, so a publish never waits on edits for discovery metadata.
+		c.options.Store.QueueContractPublishedCohort(cohort)
 	}
 	var dropped *ContractCaptureSource
 	defer func() { dropped.Release() }()
