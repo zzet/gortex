@@ -3914,9 +3914,11 @@ func (idx *Indexer) indexCtxRaw(ctx context.Context, root string) (result *Index
 			endReplace := idx.repositoryReindex.begin(idx.RepoPrefix())
 			defer endReplace()
 			shadowEvictionBegun = true
-			if idx.repositoryMutationOwner != nil {
-				restubGoModuleRepoIncoming(diskTarget, idx.RepoPrefix())
-			}
+			defer func() {
+				if retErr != nil && !derivedGenerationTarget(diskTarget) {
+					retErr = idx.rebindAfterFailedReplacement(retErr)
+				}
+			}()
 			var evictedNodes, evictedEdges int
 			sqliteTarget, isSQLite := diskTarget.(*store_sqlite.Store)
 			retirement := isSQLite && sqliteTarget.SupportsShadowReplacementRetirement()
@@ -3927,6 +3929,10 @@ func (idx *Indexer) indexCtxRaw(ctx context.Context, root string) (result *Index
 				var err error
 				if err := restubTrackedNpmRepoIncoming(diskTarget, idx.RepoPrefix()); err != nil {
 					retErr = err
+					return
+				}
+				if _, err := parkRepoIncoming(diskTarget, idx.RepoPrefix()); err != nil {
+					retErr = fmt.Errorf("indexer: park references from other repositories: %w", err)
 					return
 				}
 				shadowReplacementStarted = true
@@ -5095,6 +5101,12 @@ func (idx *Indexer) indexCtxRaw(ctx context.Context, root string) (result *Index
 	// generations. Incremental/partial mutation APIs never cross this boundary.
 	contentWalkComplete = true
 
+	if !shadowTaken && !idx.deferResolve.Load() {
+		if err := idx.beginRepoReplacement(withReplacementIndex(ctx), markerTarget); err != nil {
+			return nil, err
+		}
+	}
+
 	// A pressure-sized shadow reserves its drain turn as soon as parsing has
 	// produced the graph. The later deferred drain marks this reservation ready
 	// only after the remaining in-memory work has completed; separating intent
@@ -5238,11 +5250,6 @@ func (idx *Indexer) indexCtxRaw(ctx context.Context, root string) (result *Index
 				statsCtx = graph.WithPlannerStatsLoadBoundary(ctx)
 			}
 			graph.MaybeEnsurePlannerStatsFresh(statsCtx, idx.indexStateTarget(nil))
-		}
-		if !shadowTaken {
-			if err := idx.beginRepoReplacement(withReplacementIndex(ctx), markerTarget); err != nil {
-				return nil, err
-			}
 		}
 		resolveStarted := time.Now()
 		resolveStats, resolveErr := idx.resolver.ResolveAllContext(ctx)
@@ -6242,6 +6249,11 @@ func (idx *Indexer) indexFile(
 		reuseIdx, priorUnresolved = nil, nil
 	}
 	pruneJSReuseForStage(graphPath, reuseIdx, priorNodes, result.Nodes, result.Edges, idx.nuxtBindingChecker())
+	if len(reuseIdx) > 0 {
+		addedNames := make(map[string]struct{})
+		collectAddedNames(addedNames, priorNodes, result.Nodes)
+		dropReuseOfAddedNames(reuseIdx, addedNames)
+	}
 	if reused := applyResolvedOutEdges(idx.graph, result.Edges, reuseIdx, newNodeIDs); reused > 0 {
 		idx.logger.Debug("indexer: reused prior resolutions",
 			zap.Int("edges", reused), zap.String("file", graphPath))
@@ -6929,7 +6941,7 @@ func (idx *Indexer) restubIncomingRefsForReplacement(graphPath string, result *p
 				batch = append(batch, graph.EdgeReindex{Edge: e, OldTo: oldTo})
 				continue
 			}
-			edgeStub, isRenamed := restubStubForEdge(e, n.Name, defaultStub)
+			edgeStub, isRenamed := restubStubForEdge(e, n, defaultStub)
 			if isRenamed {
 				e.To = edgeStub
 				e.CrossRepo = false

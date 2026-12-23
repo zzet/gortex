@@ -4020,6 +4020,7 @@ func (r *Resolver) ResolveFileAndIncoming(filePath string) *ResolveStats {
 			return stats
 		}
 		r.attributeFrontierGoBuiltins(frontier)
+		r.mergeCSharpPartialTypesForFiles(frontier.nodesByFile)
 		if stats.WriteRefused {
 			r.notePendingAttributionFilesLocked([]string{filePath})
 			return stats
@@ -4519,6 +4520,7 @@ func (r *Resolver) resolveFilesAndIncoming(filePaths []string, observe func(star
 		}
 		outcome = "no_pending"
 		r.attributeFrontierGoBuiltins(frontier)
+		r.mergeCSharpPartialTypesForFiles(frontier.nodesByFile)
 		if stats.WriteRefused {
 			r.notePendingAttributionFilesLocked(frontier.paths)
 			outcome = "write_refused"
@@ -5093,7 +5095,7 @@ func (r *Resolver) runFileAttributionPassesForFileLocked(filePath string) {
 	if r.writeRefused() {
 		return
 	}
-	r.mergeCSharpPartialTypesForFile(filePath)
+	r.mergeCSharpPartialTypesForFiles(map[string][]*graph.Node{filePath: r.incrementalFileNodes(filePath)})
 }
 
 // ResolveIncomingForFile is the reverse of ResolveFile: instead of
@@ -5518,11 +5520,21 @@ func resolutionExempt(e *graph.Edge) bool {
 
 func (r *Resolver) resolveEdge(e *graph.Edge, stats *ResolveStats) (oldTo string, changed bool) {
 	oldTo = e.To
-	if resolutionExempt(e) {
+	// A link parked while another repository is replaced points out of this
+	// one; the cross-repository pass puts it back or names it again.
+	replaced, byName := graph.ReplacedTarget(e)
+	if replaced != "" && e.To != byName || resolutionExempt(e) {
 		if stats != nil && graph.IsUnresolvedTarget(e.To) {
 			stats.Unresolved++
 		}
 		return oldTo, false
+	}
+	if replaced != "" {
+		defer func() {
+			if changed && !graph.IsUnresolvedTarget(e.To) {
+				graph.ClearReplacedTarget(e)
+			}
+		}()
 	}
 	// Resolution processes the edge now, whichever path binds it or leaves
 	// it unresolved: it no longer waits as a parked reference.
