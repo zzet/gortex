@@ -13,13 +13,18 @@ import (
 
 func openBatchTargetNoDelete(t *testing.T, path string) syscall.Handle {
 	t.Helper()
+	return openBatchFileSharing(t, path, syscall.FILE_SHARE_READ)
+}
+
+func openBatchFileSharing(t *testing.T, path string, shareMode uint32) syscall.Handle {
+	t.Helper()
 	p, err := syscall.UTF16PtrFromString(path)
 	if err != nil {
 		t.Fatalf("utf16 %s: %v", path, err)
 	}
 	h, err := syscall.CreateFile(p,
 		syscall.GENERIC_READ,
-		syscall.FILE_SHARE_READ,
+		shareMode,
 		nil,
 		syscall.OPEN_EXISTING,
 		syscall.FILE_ATTRIBUTE_NORMAL,
@@ -83,5 +88,53 @@ func TestBatchDurabilityRemoveRetriesPastLongSharingViolation(t *testing.T) {
 	released.Wait()
 	if _, err := os.Stat(path); !os.IsNotExist(err) {
 		t.Fatalf("held file survived batch remove: %v", err)
+	}
+}
+
+// TestBatchJournalReadsRetryPastLongSharingViolation holds the journal the way
+// a scanner or a replace in progress does: nobody else may open the file. A
+// status request reads the manifest and a rollback the backups; both must wait
+// for the release instead of failing.
+func TestBatchJournalReadsRetryPastLongSharingViolation(t *testing.T) {
+	t.Setenv(batchTransactionDirEnv, t.TempDir())
+	receipt := batchTransactionReceipt{
+		Version: batchTransactionVersion, TransactionID: "held-journal", Status: "prepared",
+		Files: []batchTransactionFile{{RelativePath: "held.txt", Backup: "before-0000.bin", BeforeSHA256: digestBatchBytes([]byte("old"))}},
+	}
+	if err := new(Server).persistBatchManifest(receipt); err != nil {
+		t.Fatal(err)
+	}
+	backup := filepath.Join(batchTransactionDir(receipt.TransactionID), receipt.Files[0].Backup)
+	if err := os.WriteFile(backup, []byte("old"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name, path string
+		read       func() (bool, error)
+	}{
+		{"manifest", batchManifestPath(receipt.TransactionID), func() (bool, error) {
+			_, found, err := readBatchManifest(receipt.TransactionID)
+			return found, err
+		}},
+		{"backup", backup, func() (bool, error) {
+			content, err := readBatchBackup(receipt, receipt.Files[0])
+			return string(content) == "old", err
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := openBatchFileSharing(t, tc.path, 0)
+			var released sync.WaitGroup
+			released.Add(1)
+			go func() {
+				defer released.Done()
+				time.Sleep(350 * time.Millisecond)
+				_ = syscall.CloseHandle(h)
+			}()
+			ok, err := tc.read()
+			released.Wait()
+			if err != nil || !ok {
+				t.Fatalf("read past a transient hold: ok=%v, err=%v", ok, err)
+			}
+		})
 	}
 }
