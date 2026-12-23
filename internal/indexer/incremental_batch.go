@@ -1504,6 +1504,7 @@ func (idx *Indexer) commitStructuralIncrementalBatch(
 		if delta := stage.jsModuleExportDelta(); !delta.empty() {
 			changedDeltas = append(changedDeltas, delta)
 		}
+		bindingCallers = append(bindingCallers, idx.parkReturnedImports(stage.graphPath, stage.priorNodes, stage.result.Nodes, markerBatch)...)
 	}
 	// A forwarding module reparsed in this mutation has lost its bound
 	// forwarding edges until the catch-up re-resolves it. Keep the evicted
@@ -1519,11 +1520,14 @@ func (idx *Indexer) commitStructuralIncrementalBatch(
 	bindingCallers = append(bindingCallers, idx.parkModuleDependents(changedDeltas, priorForwarders, markerBatch)...)
 	idx.rebindParkedCalls(bindingCallers, markerBatch)
 	sameRepoRenamed := filterSameRepoPaths(idx.repoPrefix, renamedCallers)
+	var rebound []string
 	if !deferResolverCatchup {
 		idx.observeIncrementalCatchup("resolve", paths)
 		idx.resolver.SetIncrementalSkip(priorPending)
 		idx.resolver.SetPriorDeclarations(stagePriorDeclarations(stages))
-		markerBatch.recordResolveStats(idx.resolver.ResolveFilesAndIncoming(paths))
+		stats := idx.resolver.ResolveFilesAndIncoming(paths)
+		markerBatch.recordResolveStats(stats)
+		rebound = idx.reboundFactFiles(stats)
 		idx.resolver.SetIncrementalSkip(nil)
 		idx.resolver.SetPriorDeclarations(nil)
 		if len(sameRepoRenamed) > 0 {
@@ -1572,10 +1576,10 @@ func (idx *Indexer) commitStructuralIncrementalBatch(
 	}
 
 	if !deferResolverCatchup {
-		factFiles := paths
-		if len(sameRepoRenamed) > 0 {
-			factFiles = appendUniqueSorted(append([]string(nil), paths...), sameRepoRenamed...)
-		}
+		factFiles := appendUniqueSorted(nil, paths...)
+		factFiles = appendUniqueSorted(factFiles, sameRepoRenamed...)
+		factFiles = appendUniqueSorted(factFiles, bindingCallers...)
+		factFiles = appendUniqueSorted(factFiles, rebound...)
 		idx.observeIncrementalCatchup("ref_facts", factFiles)
 		idx.persistRefFactsForFiles(factFiles)
 		if !idx.deferGlobalPasses.Load() {
