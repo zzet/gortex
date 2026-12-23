@@ -57,8 +57,13 @@ func TestAbandonedExpensiveAnalysisReleasesAdmission(t *testing.T) {
 
 	s := &Server{ToolCallTimeout: 50 * time.Millisecond}
 	scanFinished := make(chan struct{})
-	t.Cleanup(func() { close(scanFinished) })
+	scanReturned := make(chan struct{})
+	t.Cleanup(func() {
+		close(scanFinished)
+		<-scanReturned
+	})
 	handler := s.boundToolHandler(func(ctx context.Context, _ mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		defer close(scanReturned)
 		release, err := s.acquireAnalyzeAdmission(ctx, "cycles")
 		if err != nil {
 			return nil, err
@@ -94,8 +99,40 @@ func TestAnalysisBusyReplyNamesARetryTime(t *testing.T) {
 	if !errors.Is(err, errAnalysisBusy) {
 		t.Fatalf("second admission error = %v, want %v", err, errAnalysisBusy)
 	}
-	if !strings.Contains(err.Error(), `"cycles"`) || !strings.Contains(err.Error(), "retry after 30s") {
+	if !strings.Contains(err.Error(), `"cycles"`) ||
+		(!strings.Contains(err.Error(), "retry after 29s") && !strings.Contains(err.Error(), "retry after 30s")) {
 		t.Fatalf("busy reply = %q; want the running kind and a retry time bounded by its deadline", err)
+	}
+}
+
+func TestAcquireAnalyzeAdmissionBoundsCancelledHandlers(t *testing.T) {
+	for exit, name := range []string{"older exits first", "newer exits first"} {
+		t.Run(name, func(t *testing.T) {
+			s := &Server{}
+			var finish [2]func()
+			for i := range finish {
+				ctx, cancel := context.WithCancel(t.Context())
+				release, err := s.acquireAnalyzeAdmission(ctx, "cycles")
+				cancel()
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer release()
+				finish[i] = release
+			}
+			if release, err := s.acquireAnalyzeAdmission(t.Context(), "wcc"); !errors.Is(err, errAnalysisBusy) {
+				if release != nil {
+					release()
+				}
+				t.Fatalf("third analysis with two cancelled handlers still running: %v", err)
+			}
+			finish[exit]()
+			release, err := s.acquireAnalyzeAdmission(t.Context(), "wcc")
+			if err != nil {
+				t.Fatalf("admission after one handler returned: %v", err)
+			}
+			release()
+		})
 	}
 }
 

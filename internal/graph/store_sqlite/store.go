@@ -722,9 +722,7 @@ type Store struct {
 	analysisWriteCtx context.Context
 }
 
-// WithReadContext returns a handle over the same generation whose paged
-// whole-store reads stop within one page once ctx ends. It shares everything
-// else with s; it never owns the core.
+// WithReadContext binds paged reads to ctx. AllNodes, AllNodesLight and AllEdges stop early only with graph.WithCancellableScans.
 func (s *Store) WithReadContext(ctx context.Context) *Store {
 	if s == nil {
 		return nil
@@ -759,8 +757,7 @@ func (s *Store) readContext() context.Context {
 	return context.Background()
 }
 
-// scanContext bounds AllNodes, AllNodesLight and AllEdges. Most bound callers
-// expect the full set, so these scans stop early only when the context asks.
+// Most bound readers require complete results even after cancellation.
 func (s *Store) scanContext() context.Context {
 	if ctx := s.readContext(); graph.CancellableScansRequested(ctx) {
 		return ctx
