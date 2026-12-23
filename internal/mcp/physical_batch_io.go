@@ -310,15 +310,24 @@ func reservePhysicalBatchStageIn(dir *physicalBatchDirectory, path, parentID, na
 	if !validPhysicalStageName(name) || strings.EqualFold(name, filepath.Base(path)) {
 		return physicalBatchStage{}, nil, errors.New("invalid batch stage name")
 	}
+	target, err := dir.root.Lstat(filepath.Base(path))
+	if err != nil {
+		return physicalBatchStage{}, nil, err
+	}
 	file, err := dir.root.OpenFile(name, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0o600)
 	if err != nil {
 		return physicalBatchStage{}, nil, err
 	}
+	// The identity includes the creation time, so match it before recording.
+	err = platform.MatchCreationTime(file, target)
 	stage := physicalBatchStage{Name: name, Identity: gitstate.OpenFileIdentity(file)}
 	if stage.Identity == "" {
-		return physicalBatchStage{}, nil, errors.Join(errors.New("batch stage identity unavailable"), file.Close())
+		return physicalBatchStage{}, nil, errors.Join(errors.New("batch stage identity unavailable"), err, file.Close())
 	}
-	if err = file.Chmod(mode); err == nil {
+	if err == nil {
+		err = file.Chmod(mode)
+	}
+	if err == nil {
 		err = dir.checkReservation(parentID, name, file, mode)
 	}
 	if err != nil {
