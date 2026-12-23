@@ -1376,6 +1376,29 @@ func (c *ContractAnalysisCoordinator) admitPendingBaselines(want contractActorWa
 	return c.admitBaselines(want, namespaces)
 }
 
+// rebuildReceipts asks for the baselines of the repositories whose files a
+// capture, refused with err, found without a usable receipt. An upgrade can
+// leave such files: their receipts have the version of the earlier release
+// while their repository's inputs stay accepted, so nothing else asks. It
+// reports whether a baseline was admitted, and otherwise what to end the
+// capture with: a baseline that is current, or could not renew such a file
+// before, is refused.
+func (c *ContractAnalysisCoordinator) rebuildReceipts(ctx context.Context, a *contractActor, want contractActorWant, err error) (bool, error) {
+	var missing *contractMissingReceipts
+	if !errors.As(err, &missing) || ctx.Err() != nil {
+		return false, err
+	}
+	if c.admitBaselines(want, missing.repos) {
+		c.options.Logger.Info("contract analysis waits for new boundary receipts", zap.String("actor", a.id.String()), zap.Strings("repos", missing.repos), zap.Error(err))
+		return true, err
+	}
+	if moved := want.inputs.Validate(ctx); moved != nil {
+		// A baseline or a save that ended meanwhile may have renewed them.
+		return false, moved
+	}
+	return false, err
+}
+
 // attached reports whether every cohort attachment of the wanted inputs
 // exists already.
 func (c *ContractAnalysisCoordinator) attached(want contractActorWant) bool {
@@ -1699,8 +1722,9 @@ func (c *ContractAnalysisCoordinator) runActor(a *contractActor, want contractAc
 	if err == nil && len(targets) > 0 {
 		id, err = contractAnalysisCohortID(snapshot, c.options.Config)
 	}
+	rebuilding, err := c.rebuildReceipts(ctx, a, want, err)
 	switch {
-	case errors.Is(err, graph.ErrContractProjectionStale):
+	case rebuilding, errors.Is(err, graph.ErrContractProjectionStale):
 		countContractCapture(viewmetrics.ContractCaptureStale)
 	case err != nil:
 		countContractCapture(viewmetrics.ContractCaptureError)
@@ -1716,6 +1740,10 @@ func (c *ContractAnalysisCoordinator) runActor(a *contractActor, want contractAc
 		source.Release()
 		if ctx.Err() != nil {
 			c.endCapture(a, want, ContractActorPending)
+			return
+		}
+		if rebuilding {
+			c.park(a, want, true)
 			return
 		}
 		if !a.primary() && c.options.LinkedInputs != nil && errors.Is(err, graph.ErrContractProjectionStale) {
