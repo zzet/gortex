@@ -9,90 +9,15 @@ import (
 	"strings"
 	"testing"
 
-	mcpgo "github.com/mark3labs/mcp-go/mcp"
 	"github.com/stretchr/testify/require"
-	"go.uber.org/zap"
 
 	"github.com/zzet/gortex/internal/analysis"
-	"github.com/zzet/gortex/internal/config"
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
-	"github.com/zzet/gortex/internal/indexer"
-	"github.com/zzet/gortex/internal/query"
-	"github.com/zzet/gortex/internal/reach"
 )
 
 // No test here uses t.Parallel(): they swap package-level seams and the
-// fixture changes directory.
-
-const (
-	analysisAlpha = "internal/alpha/a.go::Alpha"
-	analysisBeta  = "internal/alpha/b.go::Beta"
-	analysisGamma = "internal/beta/c.go::Gamma"
-)
-
-// newChangeAnalysisServer serves a compare range that changes Alpha, Beta and
-// Gamma in three files. Alpha calls Gamma across a guarded boundary, and is
-// itself called by production code and by a test.
-func newChangeAnalysisServer(t *testing.T) *Server {
-	t.Helper()
-	t.Setenv("GORTEX_RISK_GATE", "")
-	t.Setenv("GORTEX_RISK_GATE_MIN_CALLERS", "1")
-	t.Setenv("GORTEX_RISK_ACK_TTL", "1h")
-	dir, a, b, c := siblingDiffGitRepo(t)
-	t.Chdir(dir)
-	store, err := store_sqlite.Open(t.TempDir() + "/analysis.sqlite")
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = store.Close() })
-	fn := func(id, name, file string, start, end int, signature string) *graph.Node {
-		return &graph.Node{ID: id, Name: name, Kind: graph.KindFunction, FilePath: file, StartLine: start, EndLine: end,
-			Language: "go", Meta: map[string]any{"signature": signature}}
-	}
-	store.AddBatch([]*graph.Node{
-		fn(analysisAlpha, "Alpha", a, 3, 7, "func Alpha() int"),
-		fn(analysisBeta, "Beta", b, 3, 7, "func Beta() int"),
-		fn(analysisGamma, "Gamma", c, 3, 7, "func Gamma() int"),
-		fn("caller.go::Caller", "Caller", "caller.go", 1, 3, "func Caller()"),
-		fn("caller_test.go::TestAlpha", "TestAlpha", "caller_test.go", 1, 3, "func TestAlpha(t *testing.T)"),
-	}, []*graph.Edge{
-		{From: "caller.go::Caller", To: analysisAlpha, Kind: graph.EdgeCalls, FilePath: "caller.go", Line: 2},
-		{From: "caller_test.go::TestAlpha", To: analysisAlpha, Kind: graph.EdgeCalls, FilePath: "caller_test.go", Line: 2},
-		{From: "caller_test.go::TestAlpha", To: analysisAlpha, Kind: graph.EdgeTests, FilePath: "caller_test.go", Line: 2},
-		{From: analysisAlpha, To: analysisGamma, Kind: graph.EdgeCalls, FilePath: a, Line: 4},
-	})
-	server, metrics := populateAnalysisForTest(store)
-	require.NoError(t, metrics.cacheSaveErr)
-	require.True(t, server.releaseTransientAnalysisIfIdle())
-	server.session = newSessionState()
-	server.engine = query.NewEngine(store)
-	server.memories = newMemoryManager("", "")
-	// review_pack diffs the checkout the indexer names.
-	server.indexer = indexer.New(store, testRegistry(), config.Default().Index, zap.NewNop())
-	server.indexer.SetRootPath(dir)
-	server.guardRules = []config.GuardRule{
-		// Satisfied only by a rule that sees all three files at once.
-		{Name: "alpha-beta", Kind: "co-change", Source: "internal/alpha", Target: "internal/beta", Severity: "error"},
-		{Name: "docs", Kind: "co-change", Source: "internal/alpha", Target: "docs", Severity: "error", Message: "document alpha changes"},
-		{Name: "no-beta", Kind: "boundary", Source: "internal/alpha", Target: "internal/beta", Severity: "warn"},
-	}
-	server.architecture = config.ArchitectureConfig{Layers: map[string]config.LayerRule{
-		"alpha": {Paths: []string{"internal/alpha/**"}, Deny: []string{"beta"}},
-		"beta":  {Paths: []string{"internal/beta/**"}},
-	}}
-	return server
-}
-
-type changeHandler func(context.Context, mcpgo.CallToolRequest) (*mcpgo.CallToolResult, error)
-
-func callChangeHandler(t *testing.T, handler changeHandler, args map[string]any) string {
-	t.Helper()
-	req := mcpgo.CallToolRequest{}
-	req.Params.Arguments = args
-	res, err := handler(t.Context(), req)
-	require.NoError(t, err)
-	require.False(t, res.IsError, toolText(res))
-	return toolText(res)
-}
+// fixture (change_golden_test.go) changes directory.
 
 func marshalString(t *testing.T, v any) string {
 	t.Helper()
@@ -286,64 +211,66 @@ func TestGuardFindingsAreEvaluatedOncePerPrediction(t *testing.T) {
 	require.False(t, cut.guarded)
 }
 
-func TestImpactWalkIsKeptOnlyWhenItFinished(t *testing.T) {
-	calls := 0
-	finished := func() *analysis.ImpactResult {
+func TestImpactWalkIsKeptOnlyWhenComplete(t *testing.T) {
+	complete := func() *analysis.ImpactResult {
 		return &analysis.ImpactResult{Risk: analysis.RiskMedium, TotalAffected: 1, TestFiles: []string{"a_test.go"},
 			ByDepth: map[int][]analysis.ImpactEntry{1: {{ID: "Caller"}}}}
 	}
-	truncated := &analysis.ImpactResult{Risk: analysis.RiskMedium, Truncated: true, LowerBound: true}
-
-	t.Run("budget", func(t *testing.T) {
-		calls = 0
-		stubDetectImpact(t, func(ctx context.Context, _ graph.Reader, _ []string, _ *analysis.CommunityResult, _ *analysis.ProcessResult) *analysis.ImpactResult {
+	stub := func(t *testing.T, walks ...*analysis.ImpactResult) *int {
+		calls := 0
+		stubDetectImpact(t, func(context.Context, graph.Reader, []string, *analysis.CommunityResult, *analysis.ProcessResult) *analysis.ImpactResult {
 			calls++
-			if ctx.Err() != nil {
-				return truncated
-			}
-			return finished()
+			return walks[min(calls, len(walks))-1]
 		})
+		return &calls
+	}
+
+	t.Run("truncated under a live context", func(t *testing.T) {
+		// The per-lookup timeout and a topology change that crosses a lookup
+		// twice both end this way: the caller's context is fine.
+		calls := stub(t, &analysis.ImpactResult{Risk: analysis.RiskMedium, Truncated: true, LowerBound: true}, complete())
+		p := &prediction{impactIDs: []string{"Alpha"}}
+		require.True(t, p.impactWalk(t.Context(), nil).Truncated)
+		require.False(t, p.impactWalk(t.Context(), nil).Truncated)
+		require.False(t, p.impactWalk(t.Context(), nil).Truncated)
+		require.Equal(t, 2, *calls)
+	})
+
+	t.Run("expired context", func(t *testing.T) {
+		calls := stub(t, complete())
 		p := &prediction{impactIDs: []string{"Alpha"}}
 		expired, cancel := context.WithCancel(t.Context())
 		cancel()
-		require.True(t, p.impactWalk(expired, nil).Truncated)
-		require.False(t, p.impactWalk(t.Context(), nil).Truncated)
-		require.False(t, p.impactWalk(t.Context(), nil).Truncated)
-		require.Equal(t, 2, calls)
-	})
-
-	t.Run("publication", func(t *testing.T) {
-		calls = 0
-		stubDetectImpact(t, func(ctx context.Context, _ graph.Reader, _ []string, _ *analysis.CommunityResult, _ *analysis.ProcessResult) *analysis.ImpactResult {
-			calls++
-			if calls == 1 {
-				impactCoordinationWaitsFromContext(ctx).observe(reach.CoordinationWait{Phase: "gate_wait", Attempted: true})
-				return truncated
-			}
-			return finished()
-		})
-		p := &prediction{impactIDs: []string{"Alpha"}}
-		ctx, waits := withImpactCoordinationWaits(t.Context())
-		require.True(t, p.impactWalk(ctx, nil).Truncated)
-		require.True(t, waits.cutShort(), "the caller that asked for the waits still sees them")
-		require.False(t, p.impactWalk(t.Context(), nil).Truncated)
-		require.False(t, p.impactWalk(t.Context(), nil).Truncated)
-		require.Equal(t, 2, calls)
+		p.impactWalk(expired, nil)
+		p.impactWalk(t.Context(), nil)
+		p.impactWalk(t.Context(), nil)
+		require.Equal(t, 2, *calls)
 	})
 
 	t.Run("copies", func(t *testing.T) {
-		stubDetectImpact(t, func(context.Context, graph.Reader, []string, *analysis.CommunityResult, *analysis.ProcessResult) *analysis.ImpactResult {
-			walk := finished()
-			walk.TestFiles = append(make([]string, 0, 4), walk.TestFiles...)
-			return walk
-		})
+		// A walk that carries labels, with room to append, is the worst case:
+		// labelImpact refills those slices from their start.
+		walk := complete()
+		walk.AffectedCommunities = append(make([]string, 0, 4), "walk")
+		walk.AffectedProcesses = append(make([]string, 0, 4), "walk")
+		walk.TestFiles = append(make([]string, 0, 4), walk.TestFiles...)
+		stub(t, walk)
 		p := &prediction{impactIDs: []string{"Alpha"}}
-		first, second := p.impactWalk(t.Context(), nil), p.impactWalk(t.Context(), nil)
-		first.Risk = analysis.RiskHigh
-		first.AffectedCommunities = append(first.AffectedCommunities, "community-0")
-		first.TestFiles = append(first.TestFiles, "first_test.go")
-		second.TestFiles = append(second.TestFiles, "second_test.go")
-		require.Equal(t, []string{"a_test.go", "first_test.go"}, first.TestFiles)
-		require.Equal(t, finished(), p.impactWalk(t.Context(), nil))
+		label := func(name string) *analysis.ImpactResult {
+			own := p.impactWalk(t.Context(), nil)
+			own.Risk = analysis.RiskHigh
+			own.AffectedCommunities = append(own.AffectedCommunities[:0], name)
+			own.AffectedProcesses = append(own.AffectedProcesses[:0], name)
+			own.TestFiles = append(own.TestFiles, name)
+			return own
+		}
+		first, second := label("first"), label("second")
+		for name, own := range map[string]*analysis.ImpactResult{"first": first, "second": second} {
+			require.Equal(t, []string{name}, own.AffectedCommunities)
+			require.Equal(t, []string{name}, own.AffectedProcesses)
+			require.Equal(t, []string{"a_test.go", name}, own.TestFiles)
+		}
+		require.Equal(t, []string{"walk"}, walk.AffectedCommunities)
+		require.Equal(t, complete(), p.impactWalk(t.Context(), nil))
 	})
 }

@@ -52,25 +52,23 @@ func (s *Server) predictDiff(ctx context.Context, p *prediction) {
 	}
 }
 
-// impactWalk returns the blast radius of the prediction's seeds, without
-// community or process labels. Every caller gets its own copy to label or
-// grade; the depth rows are shared and must not be modified.
+// impactWalk returns the blast radius of the prediction's seeds. Every caller
+// gets its own copy, without community or process labels, to label or grade;
+// the depth rows are shared and must not be modified.
 //
-// A walk that ran out of time, or that a graph publication kept from reading,
-// is returned but not kept: a later caller may have the budget to finish it.
+// A truncated walk is returned but not kept: a later caller may have the budget
+// to finish it, or find the graph settled. The status does not say which bound
+// cut it, so a walk that only hit a size cap is repeated too.
 func (p *prediction) impactWalk(ctx context.Context, reader graph.Reader) *analysis.ImpactResult {
-	if p.walk == nil {
-		waits := impactCoordinationWaitsFromContext(ctx)
-		if waits == nil {
-			ctx, waits = withImpactCoordinationWaits(ctx)
+	walk := p.walk
+	if walk == nil {
+		walk = detectImpactFn(ctx, reader, p.impactIDs, nil, nil)
+		if ctx.Err() == nil && !walk.Truncated {
+			p.walk = walk
 		}
-		walk := detectImpactFn(ctx, reader, p.impactIDs, nil, nil)
-		if ctx.Err() != nil || waits.cutShort() {
-			return walk
-		}
-		p.walk = walk
 	}
-	own := *p.walk
+	own := *walk
+	own.AffectedCommunities, own.AffectedProcesses = nil, nil
 	own.TestFiles = slices.Clip(own.TestFiles)
 	return &own
 }

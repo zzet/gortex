@@ -19,19 +19,9 @@ type impactCoordinationWaits struct {
 	gate, resolve impactWaitPhase
 }
 
-type impactCoordinationWaitsKey struct{}
-
 func withImpactCoordinationWaits(ctx context.Context) (context.Context, *impactCoordinationWaits) {
 	waits := new(impactCoordinationWaits)
-	ctx = context.WithValue(ctx, impactCoordinationWaitsKey{}, waits)
 	return reach.WithCoordinationWaitObserver(ctx, waits.observe), waits
-}
-
-// impactCoordinationWaitsFromContext returns the waits ctx already records, or
-// nil. A second observer would hide them from the caller that asked first.
-func impactCoordinationWaitsFromContext(ctx context.Context) *impactCoordinationWaits {
-	waits, _ := ctx.Value(impactCoordinationWaitsKey{}).(*impactCoordinationWaits)
-	return waits
 }
 
 func (w *impactCoordinationWaits) observe(wait reach.CoordinationWait) {
