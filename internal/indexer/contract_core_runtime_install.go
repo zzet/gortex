@@ -84,11 +84,27 @@ func (l *CheckoutLifecycle) installContractCoreBuilder(builder *SparseGeneration
 
 // Called only by the outer MI output receipt after its core source acceptance.
 // Raw candidate Indexers may replace the previous live pointer during the body.
-func (mi *MultiIndexer) acceptInstalledContractCoreInputs(ctx context.Context, repo string) error {
+func (mi *MultiIndexer) acceptInstalledContractCoreInputs(ctx context.Context, repo string, completeCold bool) (retErr error) {
 	mi.mu.RLock()
 	idx := mi.indexers[repo]
 	mi.mu.RUnlock()
-	if idx == nil || idx.contractCoreInputs == nil {
+	if idx == nil {
+		return nil
+	}
+	defer func() {
+		if completeCold && retErr != nil {
+			idx.coldCompletionReady.Store(false)
+		}
+	}()
+	if completeCold {
+		if err := idx.prepareColdCompletionAcceptance(ctx); err != nil {
+			return err
+		}
+	}
+	if idx.contractCoreInputs == nil {
+		if completeCold {
+			return idx.publishColdCompletion(ctx)
+		}
 		return nil
 	}
 	journal := idx.contractCoreInputs
@@ -98,6 +114,9 @@ func (mi *MultiIndexer) acceptInstalledContractCoreInputs(ctx context.Context, r
 	idx.contractCoreInputs = nil
 	if hooks := mi.contractCoreRuntime.Load(); hooks != nil && hooks.Published != nil {
 		hooks.Published(ctx, repo, "")
+	}
+	if completeCold {
+		return idx.publishColdCompletion(ctx)
 	}
 	return nil
 }

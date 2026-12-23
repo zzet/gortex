@@ -3348,6 +3348,16 @@ func (mi *MultiIndexer) runGlobalGraphPassesTopologyHeld(
 	mi.logger.Info("global pass: cross-repo edges", fields...)
 	mi.logger.Info("global passes complete",
 		zap.Duration("total", time.Since(globalStart)))
+	if ctx.Err() == nil {
+		mi.mu.RLock()
+		for prefix, idx := range mi.indexers {
+			_, selected := scope[prefix]
+			if scope == nil || selected {
+				idx.coldCompletionDerived.Store(true)
+			}
+		}
+		mi.mu.RUnlock()
+	}
 }
 
 // externalCallSynthesisEnabled resolves whether external-call placeholder
@@ -3623,7 +3633,7 @@ func (mi *MultiIndexer) IndexRepoCtx(ctx context.Context, repoPrefix string) (*I
 		}
 		// The outer receipt has settled: accept the cold namespace's journal
 		// inside the lane, as every other cold door does, and announce it.
-		return mi.acceptInstalledContractCoreInputs(context.Background(), repoPrefix)
+		return mi.acceptInstalledContractCoreInputs(context.Background(), repoPrefix, true)
 	})
 	if err != nil {
 		return result, err
@@ -4756,6 +4766,17 @@ func (mi *MultiIndexer) ReconcileRepoCtx(ctx context.Context, entry config.RepoE
 		churn := len(changed) + len(deleted)
 		priorCount := len(priorMtimes)
 		forceFull := os.Getenv("GORTEX_WARMUP_FULL_RETRACK") == "1"
+		// Durable mtimes without successful provenance are interrupted progress,
+		// not a completed repository with high churn. Only proven absence opts
+		// into this route; a failed ledger read must not masquerade as absence.
+		interrupted := false
+		if reader, ok := idx.graph.(graph.RepoIndexStateReader); ok && priorCount > 0 && coldProgressStore(idx.graph) {
+			_, found, stateErr := reader.GetRepoIndexState(prefix)
+			if stateErr != nil && !forceFull {
+				return stateErr
+			}
+			interrupted = stateErr == nil && !found
+		}
 		manifestOnly := churn > 0
 		for _, relPath := range append(append([]string(nil), changed...), deleted...) {
 			absChangedPath := filepath.Join(absPath, filepath.FromSlash(relPath))
@@ -4780,6 +4801,62 @@ func (mi *MultiIndexer) ReconcileRepoCtx(ctx context.Context, entry config.RepoE
 			finishRecovery = beginMarkerRecovery(idx.repoWorkStoreFor(idx.graph), marker.row, idx.logger)
 		}
 		recoveryReason := ""
+
+		// An interrupted direct cold first index resumes from its proven
+		// progress and owes a cold completion before it publishes
+		// (first_index_recovery.go). Where the store keeps work-outstanding
+		// records, its first_index re-track record is what selects this route;
+		// a replacement record, a stopped recovery, a failed census and a
+		// forced re-track keep the routes below.
+		var coldResolution *resolutionCompletion
+		coldRecovery := interrupted && !forceFull && censusErr == nil && !marker.fullRetrack && !marker.exhausted &&
+			(marker.resumeFirstIndex || idx.repoWorkStoreFor(idx.graph) == nil)
+		if coldRecovery {
+			idx.coldCompletionPending.Store(true)
+			idx.coldCompletionReady.Store(false)
+			idx.coldCompletionDerived.Store(false)
+			if err := idx.validateColdProgress(ctx, priorMtimes, append(append([]string(nil), changed...), deleted...)); err != nil {
+				var refused *ColdRecoveryInputError
+				if !errors.As(err, &refused) {
+					return err
+				}
+				// Progress the accepted inputs cannot prove is never served
+				// or resumed: the repository is rebuilt from source instead.
+				idx.coldCompletionPending.Store(false)
+				idx.logger.Warn("indexer: interrupted cold first index cannot be resumed; re-tracking",
+					zap.String("repo", prefix), zap.Error(err))
+				coldRecovery = false
+				marker.fullRetrack, marker.reason = true, recoveryReasonColdInputsRefused
+			}
+		}
+		if coldRecovery {
+			if journal := idx.contractCoreInputs; journal != nil {
+				if backend, ok := journal.backend.(*contractCoreStorageBackend); ok {
+					if err := backend.beginFullCoreNamespace(ctx); err != nil {
+						return err
+					}
+				}
+			}
+			// A killed direct parse can have durable graph/mtime batches but
+			// no FTS: its deferred full publication never ran. Seed retained
+			// rows before incremental reconciliation can certify success. That
+			// reconciliation then replaces changed/new rows and removes deletions.
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if err := idx.markSymbolFTSNormalizationPending(idx.graph); err != nil {
+				return err
+			}
+			if err := idx.populateSymbolFTS(progress.FromContext(ctx)); err != nil {
+				return err
+			}
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if err := idx.markSymbolFTSNormalization(idx.graph); err != nil {
+				return err
+			}
+		}
 		switch {
 		case marker.fullRetrack:
 			// Ahead of a failed census too: the preserving full-root
@@ -4797,6 +4874,30 @@ func (mi *MultiIndexer) ReconcileRepoCtx(ctx context.Context, entry config.RepoE
 		case forceFull:
 			route = "full_retrack"
 			result, err = fullRetrack()
+		case coldRecovery:
+			route = "interrupted_scoped"
+			if churn == 0 {
+				nodes, edges := idx.repoNodeEdgeCount()
+				result = &IndexResult{FileCount: detected, NodeCount: nodes, EdgeCount: edges}
+				// The interrupted index fenced the resolution certificate and
+				// nothing here reparses, so no pass would certify it again: a
+				// clean restart would then re-check the whole tree. Refresh the
+				// inputs as a full index does; they certify after the recovery's
+				// resolve below.
+				scopeHasJSTS := false
+				for rel := range idx.FileMtimes() {
+					if closureJSTSPath(rel) {
+						scopeHasJSTS = true
+						break
+					}
+				}
+				var inputs *resolutionInputs
+				if inputs, err = idx.refreshResolutionInputsFor(absPath, scopeHasJSTS, ""); err == nil {
+					coldResolution = &resolutionCompletion{inputs: inputs, success: true, alwaysSuppressRefusal: true}
+				}
+			} else {
+				result, receipt, batch, err = idx.incrementalReindexPathsWithReceiptMode(absPath, append(changed, deleted...), incrementalPathMode{detectDeletions: true, forceExplicitFiles: true})
+			}
 		case churn == 0 && !marker.resumeFirstIndex && !idx.merkleEnabled() && len(idx.extractorVersionStaleLangSet()) == 0 && idx.censusResolutionCurrent(absPath):
 			route = "census_noop"
 			result, err = idx.cleanCensusResult(ctx, detected, start)
@@ -4835,9 +4936,10 @@ func (mi *MultiIndexer) ReconcileRepoCtx(ctx context.Context, entry config.RepoE
 			return fmt.Errorf("reconciling %s returned a nil result", absPath)
 		}
 		switch {
-		case marker.resumeFirstIndex && !result.FullRetrack:
+		case marker.resumeFirstIndex && !result.FullRetrack && !coldRecovery:
 			// The census route resumed a cut-short first index; publish its
-			// end, which the cut-short index never reached.
+			// end, which the cut-short index never reached. A cold recovery
+			// publishes at its completion instead.
 			owed, pubErr := idx.finishFirstIndexResume(ctx, absPath, result, batchMode.deferResolve)
 			if pubErr != nil {
 				return fmt.Errorf("reconciling %s: %w", absPath, pubErr)
@@ -4912,7 +5014,20 @@ func (mi *MultiIndexer) ReconcileRepoCtx(ctx context.Context, entry config.RepoE
 		// Parallel warmup deliberately defers both tails to its later workspace
 		// resolve/global phases. A full retrack already ran its own resolve/derived
 		// pipeline and only needs the existing cross-repository contract reconcile.
-		if !result.FullRetrack && !batchMode.deferResolve {
+		if idx.coldCompletionPending.Load() && !result.FullRetrack {
+			if len(result.FailedFiles) > 0 {
+				return fmt.Errorf("cold recovery: file reconciliation incomplete")
+			}
+			if err := idx.prepareRecoveredDeferredInputs(ctx); err != nil {
+				return err
+			}
+			result.ColdCompletionPending = true
+			if !batchMode.deferResolve && !batchMode.deferGlobalPasses {
+				if err := mi.finishRecoveredGraphTopologyHeld(ctx, idx); err != nil {
+					return err
+				}
+			}
+		} else if !result.FullRetrack && !batchMode.deferResolve {
 			mi.resolveIncrementalRepoMutation(prefix, result, receipt, batch)
 			if !batchMode.deferGlobalPasses {
 				idx.observeIncrementalCatchup("derived", result.DerivedInvalidation.Files)
@@ -4934,6 +5049,14 @@ func (mi *MultiIndexer) ReconcileRepoCtx(ctx context.Context, entry config.RepoE
 		if batch != nil {
 			batch.resolution.warm = batchMode.deferResolve && (result.StaleFileCount > 0 || result.DeletedFileCount > 0)
 			if err := idx.finishResolutionPass(batch.resolution); err != nil {
+				return err
+			}
+		}
+		if batch == nil && coldResolution != nil {
+			// A batch defers the recovery's resolve to its shared warmup, which
+			// certifies a pending warm pass; a direct recovery resolved above.
+			coldResolution.warm = batchMode.deferResolve
+			if err := idx.finishResolutionPass(*coldResolution); err != nil {
 				return err
 			}
 		}
@@ -4970,6 +5093,9 @@ func (mi *MultiIndexer) ReconcileRepoCtx(ctx context.Context, entry config.RepoE
 	}
 	if err != nil {
 		return nil, err
+	}
+	if result != nil {
+		result.ColdCompletionPending = idx.coldCompletionPending.Load()
 	}
 	return result, nil
 }

@@ -76,11 +76,13 @@ func (a warmupRepoAccounting) load(ctx context.Context, state *daemonState, entr
 			a.changed.Add(1)
 			a.files.Add(int64(reconcileFileCount(res)))
 			a.frontier.record(res)
-			if len(res.RearmedDeferredPasses) > 0 {
+			if len(res.RearmedDeferredPasses) > 0 || res.ColdCompletionPending {
 				// An earlier start was cut before this repository's deferred
 				// passes ran. They are owed for the whole repository, not for
 				// a changed-file frontier, so the workspace passes take their
 				// repository-scoped form, which also clears the owed record.
+				// A resumed cold first index is the same case: its retained
+				// files were never resolved.
 				a.frontier.invalidate()
 			}
 			indexed = warmupRepoPrefix(state, entry, res.RepoPrefix)
@@ -128,7 +130,7 @@ func (a warmupRepoAccounting) load(ctx context.Context, state *daemonState, entr
 	}
 	// Scheduling does no indexing here; the existing publisher drains only
 	// after readiness. A skipped root must never enqueue the owner's prefix.
-	if indexed != "" {
+	if indexed != "" && (res == nil || !res.ColdCompletionPending) {
 		state.basePublisher.Schedule(indexed)
 	}
 	return pathFn, err
@@ -136,14 +138,16 @@ func (a warmupRepoAccounting) load(ctx context.Context, state *daemonState, entr
 
 // reconcileResultChanged reports whether a warm reconcile left work for the
 // workspace passes: files re-indexed or deleted, failures, a whole-repository
-// re-track, or deferred passes an interrupted start still owed.
+// re-track, deferred passes an interrupted start still owed, or a cold first
+// index waiting for its completion.
 func reconcileResultChanged(res *indexer.IndexResult) bool {
-	// Only a re-armed resolve needs the changed path. Re-armed enrichment
-	// runs through the pending-enrichment count (SeedPendingEnrichAll reads
-	// the record), and counting it here would invalidate the exact frontier
-	// and add a resolve for nothing.
+	// A cold first index still waiting for its completion owes the workspace
+	// resolve and global passes. Of the re-armed passes only a resolve needs
+	// the changed path. Re-armed enrichment runs through the pending-enrichment
+	// count (SeedPendingEnrichAll reads the record), and counting it here would
+	// invalidate the exact frontier and add a resolve for nothing.
 	return res != nil && (res.StaleFileCount > 0 || res.DeletedFileCount > 0 || len(res.FailedFiles) > 0 ||
-		res.FullRetrack || slices.Contains(res.RearmedDeferredPasses, graph.DeferredPassResolve))
+		res.FullRetrack || res.ColdCompletionPending || slices.Contains(res.RearmedDeferredPasses, graph.DeferredPassResolve))
 }
 
 // warmupLoadRepo is the per-repository warmup load. A package variable only so

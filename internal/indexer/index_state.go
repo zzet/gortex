@@ -71,11 +71,28 @@ func (idx *Indexer) persistFullRepoIndexState(diskTarget graph.Store, rootAbs, w
 // writeRepoIndexState records the freshness row. A nil prior records the
 // running binary's extractor versions; otherwise each language stale in the
 // state prior returns keeps its stored version.
+//
+// While a cold first index waits for its completion (first_index_recovery.go)
+// no freshness row is written: its absence is what routes a restart through
+// cold recovery. The workspace fingerprint is kept for the completion's
+// publish instead.
 func (idx *Indexer) writeRepoIndexState(diskTarget graph.Store, rootAbs, workspaceFP string, nodes, edges int, prior func() (graph.RepoIndexState, bool, error)) {
+	if idx.deferToColdCompletion(workspaceFP) {
+		return
+	}
+	if err := idx.writeRepoIndexStateChecked(diskTarget, rootAbs, workspaceFP, nodes, edges, prior); err != nil {
+		idx.logger.Warn("persist repo index state failed",
+			zap.String("repo", idx.repoPrefix), zap.Error(err))
+	}
+}
+
+// writeRepoIndexStateChecked is writeRepoIndexState without the cold
+// completion deferral, returning the write's error.
+func (idx *Indexer) writeRepoIndexStateChecked(diskTarget graph.Store, rootAbs, workspaceFP string, nodes, edges int, prior func() (graph.RepoIndexState, bool, error)) error {
 	target := idx.indexStateTarget(diskTarget)
 	w, ok := target.(graph.RepoIndexStateWriter)
 	if !ok {
-		return
+		return nil
 	}
 	st := idx.repoIndexStateFor(rootAbs, workspaceFP, nodes, edges)
 	if prior != nil {
@@ -84,16 +101,25 @@ func (idx *Indexer) writeRepoIndexState(diskTarget graph.Store, rootAbs, workspa
 			// Stamping the current versions could hide a pending restage.
 			idx.logger.Warn("read repo index state failed; skipping the freshness write",
 				zap.String("repo", idx.repoPrefix), zap.Error(err))
-			return
+			return nil
 		}
 		if found {
 			st.ExtractorVersions = carryStaleExtractorVersions(prev.ExtractorVersions)
 		}
 	}
-	if err := w.SetRepoIndexState(st); err != nil {
-		idx.logger.Warn("persist repo index state failed",
-			zap.String("repo", idx.repoPrefix), zap.Error(err))
+	return w.SetRepoIndexState(st)
+}
+
+// deferToColdCompletion reports whether a freshness write must wait for the
+// cold completion's publish, keeping a non-empty workspace fingerprint for it.
+func (idx *Indexer) deferToColdCompletion(workspaceFP string) bool {
+	if !idx.coldCompletionPending.Load() {
+		return false
 	}
+	if workspaceFP != "" {
+		idx.coldCompletionWorkspaceFP = workspaceFP
+	}
+	return true
 }
 
 // repoIndexStateFor builds the freshness row a pass over rootAbs records.
@@ -120,7 +146,14 @@ func (idx *Indexer) repoIndexStateFor(rootAbs, workspaceFP string, nodes, edges 
 // retries, because the record it leaves would make the next start re-track a
 // repository that indexed fine. Stores without the records, and derived
 // generations, keep the plain freshness write.
+//
+// A direct cold first index publishes nothing here: its re-track record stays
+// until the cold completion has resolved, derived and searched the repository,
+// and publishColdCompletionIndexState ends it then.
 func (idx *Indexer) publishFullIndexState(ctx context.Context, diskTarget graph.Store, rootAbs, workspaceFP string, nodes, edges int, deferred []string) error {
+	if idx.deferToColdCompletion(workspaceFP) {
+		return nil
+	}
 	target := idx.indexStateTarget(diskTarget)
 	ws := idx.repoWorkStoreFor(target)
 	if ws == nil {
@@ -137,10 +170,31 @@ func (idx *Indexer) publishFullIndexState(ctx context.Context, diskTarget graph.
 	return nil
 }
 
+// publishColdCompletionIndexState is the success publish of a cold first
+// index, fresh or recovered, once its completion has run every pass. Nothing
+// is left deferred, so on a store that keeps work-outstanding records it only
+// ends the re-track record, in the freshness row's transaction. Unlike the
+// deferred writes it returns a failure: the repository then stays pending.
+func (idx *Indexer) publishColdCompletionIndexState(ctx context.Context, nodes, edges int) error {
+	ws := idx.repoWorkStoreFor(idx.graph)
+	if ws == nil {
+		return idx.writeRepoIndexStateChecked(nil, idx.rootPath, idx.coldCompletionWorkspaceFP, nodes, edges, nil)
+	}
+	st := idx.repoIndexStateFor(idx.rootPath, idx.coldCompletionWorkspaceFP, nodes, edges)
+	if err := publishRepoIndexStateRetrying(ctx, ws, st, nil); err != nil {
+		return fmt.Errorf("indexer: publish cold completion for %s: %w", idx.repoPrefix, err)
+	}
+	killpoint.Reached("published")
+	return nil
+}
+
 // persistExtractorVersion advances one extraction-policy key without
 // restamping unrelated repository provenance. It is used after a scoped warm
 // refresh has proved every stored generated-parser projection current.
 func (idx *Indexer) persistExtractorVersion(lang string) {
+	if idx.coldCompletionPending.Load() {
+		return
+	}
 	r, readOK := idx.graph.(graph.RepoIndexStateReader)
 	w, writeOK := idx.graph.(graph.RepoIndexStateWriter)
 	if !readOK || !writeOK {

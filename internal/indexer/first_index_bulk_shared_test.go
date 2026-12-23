@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/zap"
 
@@ -16,6 +17,20 @@ import (
 	"github.com/zzet/gortex/internal/parser"
 	"github.com/zzet/gortex/internal/parser/languages"
 )
+
+// markInterruptedFirstIndex leaves store as a direct first index cut before
+// its publish does: no freshness row, and the first_index re-track record the
+// index wrote before its first destructive write.
+func markInterruptedFirstIndex(t *testing.T, store *store_sqlite.Store, prefix string) {
+	t.Helper()
+	db, err := sql.Open("sqlite", store.Path()+"?_pragma=busy_timeout(5000)")
+	require.NoError(t, err)
+	_, err = db.Exec(`DELETE FROM repo_index_state WHERE repo_prefix = ?`, prefix)
+	require.NoError(t, db.Close())
+	require.NoError(t, err)
+	require.NoError(t, store.BeginRepoWork(graph.RepoWork{RepoPrefix: prefix, Kind: graph.RepoWorkRetrack,
+		Phase: graph.RetrackPhaseFirstIndex}))
+}
 
 // newFirstIndexStore opens a fresh on-disk store for the shadow route with a
 // read-only pool beside it for schema probes.
@@ -111,4 +126,34 @@ func (r firstIndexCancelReporter) Report(stage string, _, _ int) {
 	if stage == "parsing" {
 		r.cancel()
 	}
+}
+
+func assertFirstIndexRestored(t *testing.T, store *store_sqlite.Store, db *sql.DB, indexes []string) {
+	t.Helper()
+	require.False(t, firstIndexBulkActive(t, store), "standalone window must be closed before restoration probes")
+	assert.Equal(t, indexes, firstIndexSchemaIndexes(t, db))
+	// PRAGMA synchronous is connection-local, so this read-only pool cannot
+	// check writer restoration; firstIndexWriterSynchronous reads the writer.
+}
+
+func assertFirstIndexReceipts(t *testing.T, store *store_sqlite.Store, result *IndexResult) {
+	t.Helper()
+	state, found, err := store.GetRepoIndexState("repo")
+	require.NoError(t, err)
+	require.True(t, found)
+	assert.Equal(t, result.NodeCount, state.NodeCount)
+	assert.Equal(t, result.EdgeCount, state.EdgeCount)
+	assert.NotEmpty(t, store.LoadFileMtimes("repo"))
+}
+
+// firstIndexDrainFTSTrigger makes every symbol FTS append on store fail, the
+// way a storage error inside the drain's FTS writes would.
+func firstIndexDrainFTSTrigger(t *testing.T, store *store_sqlite.Store) {
+	t.Helper()
+	writer, err := sql.Open("sqlite", "file:"+filepath.ToSlash(store.Path()))
+	require.NoError(t, err)
+	_, err = writer.Exec(`CREATE TRIGGER fail_first_index_fts BEFORE INSERT ON symbol_fts_rowid
+BEGIN SELECT RAISE(ABORT, 'injected drain FTS error'); END`)
+	require.NoError(t, err)
+	require.NoError(t, writer.Close())
 }

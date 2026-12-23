@@ -535,4 +535,6 @@ var (
 	_ graph.FileNodeIdentitySequencer      = (*Store)(nil)
 	_ graph.NodePlacementBatchReader       = (*Store)(nil)
 	_ graph.InEdgeIdentityBatchReader      = (*Store)(nil)
+
+	_ graph.DependencyModuleIdentitySequencer = (*Store)(nil)
 )

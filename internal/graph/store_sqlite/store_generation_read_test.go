@@ -92,6 +92,7 @@ func oppositeMark(mark string) string {
 func genReadNodes(mark string) []*graph.Node {
 	nodes := []*graph.Node{
 		{ID: "env::generation_contract_" + mark, Kind: graph.KindContract, Name: "Contract" + mark, FilePath: genReadFileA, RepoPrefix: genReadRepo, Meta: map[string]any{"type": "env", "role": "provider", "contract_meta": map[string]any{"marker": mark}}},
+		{ID: "dep::generation_module_" + mark, Kind: graph.KindContract, Name: "Module" + mark, FilePath: genReadFileA, RepoPrefix: genReadRepo, Meta: map[string]any{"type": "dependency", "role": "consumer", "contract_meta": map[string]any{"marker": mark}}},
 		{ID: genReadFileA, Kind: graph.KindFile, Name: "a.go", FilePath: genReadFileA, RepoPrefix: genReadRepo, Language: "go"},
 		{ID: genImportFile(mark), Kind: graph.KindFile, Name: "b" + mark + ".go", FilePath: genImportFile(mark), RepoPrefix: genReadRepo, Language: "go"},
 		{
@@ -1647,6 +1648,13 @@ func generationReadProbes() []genProbe {
 			}
 			return out
 		}},
+		{name: "DependencyModuleIdentitiesSeq", run: func(t *testing.T, s *Store) []string {
+			var out []string
+			for node := range s.DependencyModuleIdentitiesSeq() {
+				out = append(out, "depmodule "+node.ID+"|"+node.RepoPrefix)
+			}
+			return out
+		}},
 		{name: "FrameworkCensusEdgesSeq", run: func(t *testing.T, s *Store) []string {
 			var out []string
 			for row := range s.FrameworkCensusEdgesSeq(graph.EdgeCalls, graph.EdgeReferences) {
@@ -2342,6 +2350,7 @@ func generationCapabilityChecklist() []capabilityCase {
 		{iface: (*graph.FileMtimeReader)(nil), skip: skipSidecar},
 		{iface: (*graph.FileMtimeReplacer)(nil), skip: skipSidecar},
 		{iface: (*graph.FileMtimeWriter)(nil), skip: skipSidecar},
+		{iface: (*graph.DependencyModuleIdentitySequencer)(nil), probe: "DependencyModuleIdentitiesSeq"},
 		{iface: (*graph.FileNodeIdentitySequencer)(nil), probe: "NodesInScopeSeq"},
 		{iface: (*graph.FileReceiptPager)(nil), skip: skipSidecar},
 		{iface: (*graph.FileSubGraphCountReader)(nil), probe: "GetFileSubGraphCounts"},

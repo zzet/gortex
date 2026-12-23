@@ -5,6 +5,7 @@ import (
 	"context"
 	"database/sql"
 	"sort"
+	"strings"
 
 	"github.com/zzet/gortex/internal/graph"
 )
@@ -75,6 +76,9 @@ WHERE e.kind = ? AND e.id > ? AND e.id <= ? AND e.view_gen = ?
 	args = append(args, limit)
 
 	rows, err := s.queryActiveWriteLocked(context.Background(), query, args...)
+	if isNoSuchIndexErr(err) {
+		rows, err = s.queryActiveWriteLocked(context.Background(), strings.Replace(query, " INDEXED BY edges_by_kind", "", 1), args...)
+	}
 	if err != nil {
 		panicOnFatal(err)
 		return nil, after, false

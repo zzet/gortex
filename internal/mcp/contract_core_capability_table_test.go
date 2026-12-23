@@ -293,6 +293,7 @@ func contractCoreUnprobedCapabilities() []contractCoreCapName {
 		{"ExistingNodeIDFinder", capOf[graph.ExistingNodeIDFinder]},
 		{"ExternalCallCandidateIterator", capOf[graph.ExternalCallCandidateIterator]},
 		{"ExternalCallCandidates", capOf[graph.ExternalCallCandidates]},
+		{"DependencyModuleIdentitySequencer", capOf[graph.DependencyModuleIdentitySequencer]},
 		{"FileBatchEvicter", capOf[graph.FileBatchEvicter]},
 		{"FileIdentityBatchEvicter", capOf[graph.FileIdentityBatchEvicter]},
 		{"FileIndexFailureWriter", capOf[graph.FileIndexFailureWriter]},

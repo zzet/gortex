@@ -84,10 +84,17 @@ func publishWarmupCompletion(ctx context.Context, state *daemonState, controller
 //
 // It runs in its own task, not the warmup task, so the boot compaction that
 // waits on the warmup does not wait on the retry backoff.
+//
+// Cold first indexes that a failed step left pending complete in the same
+// retry, after the resolve and Go module seed they wait on: each step that
+// succeeded is not rerun by a later attempt.
 func retryWarmupCatchup(ctx context.Context, state *daemonState, controller *realController, logger *zap.Logger, warmup *warmupTimings, start time.Time, delays []time.Duration) {
-	if warmup == nil || warmup.resolveErr == nil || state == nil || state.multiIndexer == nil {
+	if !warmup.needsCatchup() || state == nil || state.multiIndexer == nil {
 		return
 	}
+	resolvePending := warmup.resolveErr != nil
+	seedPending := warmup.seedFailed
+	coldPending := warmup.coldPending
 	for attempt, delay := range delays {
 		timer := time.NewTimer(delay)
 		select {
@@ -96,13 +103,19 @@ func retryWarmupCatchup(ctx context.Context, state *daemonState, controller *rea
 			return
 		case <-timer.C:
 		}
-		err := state.multiIndexer.RetryStartupResolve(ctx, warmup.masterFailed)
+		err := retryWarmupCatchupSteps(ctx, state, warmup.masterFailed, &resolvePending, &seedPending, &coldPending)
 		if ctx.Err() != nil {
 			return
 		}
 		if err != nil {
 			logger.Warn("daemon: warmup catch-up retry failed", zap.Int("attempt", attempt+1), zap.Int("attempts", len(delays)), zap.Bool("master", warmup.masterFailed), zap.Error(err))
 			continue
+		}
+		if warmup.coldPending {
+			logger.Info("daemon: cold completion published by the catch-up retry", zap.Int("attempt", attempt+1))
+		}
+		if warmup.resolveErr == nil {
+			return
 		}
 		state.multiIndexer.CompleteStartupRelations()
 		elapsed := time.Since(start)
@@ -111,9 +124,56 @@ func retryWarmupCatchup(ctx context.Context, state *daemonState, controller *rea
 		publishEnrichmentComplete(state, controller, elapsed)
 		return
 	}
+	if coldPending {
+		logger.Warn("daemon: warmup catch-up retries exhausted; cold indexes stay pending until restart", zap.Strings("repos", state.multiIndexer.PendingColdIndexes()))
+	}
+	if warmup.resolveErr == nil {
+		return
+	}
 	controller.MarkWarmupIncomplete(warmupIncompleteExhausted)
 	logger.Warn("daemon: warmup catch-up retries exhausted; references may stay incomplete until restart", zap.Int("attempts", len(delays)))
 	publishWarmupIncomplete(state, warmupIncompleteExhausted, false, time.Since(start))
+}
+
+// retryWarmupCatchupSteps runs the steps still pending, in warmup order, and
+// clears each one that succeeds.
+func retryWarmupCatchupSteps(ctx context.Context, state *daemonState, master bool, resolvePending, seedPending, coldPending *bool) error {
+	if *resolvePending {
+		if err := state.multiIndexer.RetryStartupResolve(ctx, master); err != nil {
+			return err
+		}
+		*resolvePending = false
+	}
+	if *seedPending {
+		if err := state.multiIndexer.SeedGoModuleDeps(ctx); err != nil {
+			return err
+		}
+		*seedPending = false
+	}
+	if *coldPending {
+		if err := completeColdIndexes(ctx, state); err != nil {
+			return err
+		}
+		*coldPending = false
+	}
+	return nil
+}
+
+// completeColdIndexes completes every pending cold first index and schedules
+// base publication for each one that completed.
+func completeColdIndexes(ctx context.Context, state *daemonState) error {
+	outcomes, err := state.multiIndexer.CompleteColdIndexesWithResults(ctx)
+	for _, outcome := range outcomes {
+		if outcome.Completed {
+			state.basePublisher.Schedule(outcome.RepoPrefix)
+		}
+	}
+	return err
+}
+
+// needsCatchup reports whether the warmup left a step for the catch-up retry.
+func (w *warmupTimings) needsCatchup() bool {
+	return w != nil && (w.resolveErr != nil || w.coldPending)
 }
 
 // crossCatchupSucceeded records a successful whole-graph cross-repo

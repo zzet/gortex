@@ -75,14 +75,6 @@ func assertFirstIndexNoReceipts(t *testing.T, store *store_sqlite.Store, prefix 
 	assert.Empty(t, store.LoadFileMtimes(prefix), "mtimes must not precede successful drain")
 }
 
-func assertFirstIndexRestored(t *testing.T, store *store_sqlite.Store, db *sql.DB, indexes []string) {
-	t.Helper()
-	require.False(t, firstIndexBulkActive(t, store), "standalone window must be closed before restoration probes")
-	assert.Equal(t, indexes, firstIndexSchemaIndexes(t, db))
-	// PRAGMA synchronous is connection-local, so this read-only pool cannot
-	// check writer restoration; firstIndexWriterSynchronous reads the writer.
-}
-
 // A drain chunk the store refuses comes back as a typed storage error, for an
 // ordinary drain and for the initial claimed one, instead of panicking out of
 // the void AddBatch, and none of the refused chunk is committed.
@@ -166,16 +158,6 @@ func (w *firstIndexWindowWitness) assertEngaged(t *testing.T) {
 	for index, n := range w.seals {
 		assert.Equal(t, 1, n, "index %s sealed %d times", index, n)
 	}
-}
-
-func assertFirstIndexReceipts(t *testing.T, store *store_sqlite.Store, result *IndexResult) {
-	t.Helper()
-	state, found, err := store.GetRepoIndexState("repo")
-	require.NoError(t, err)
-	require.True(t, found)
-	assert.Equal(t, result.NodeCount, state.NodeCount)
-	assert.Equal(t, result.EdgeCount, state.EdgeCount)
-	assert.NotEmpty(t, store.LoadFileMtimes("repo"))
 }
 
 // A cold first index drains through a standalone bulk window on every route
@@ -299,18 +281,6 @@ func (firstIndexPanicReporter) Report(stage string, _, _ int) {
 	if stage == "building search index" {
 		panic("injected body panic")
 	}
-}
-
-// firstIndexDrainFTSTrigger makes every symbol FTS append on store fail, the
-// way a storage error inside the drain's FTS writes would.
-func firstIndexDrainFTSTrigger(t *testing.T, store *store_sqlite.Store) {
-	t.Helper()
-	writer, err := sql.Open("sqlite", "file:"+filepath.ToSlash(store.Path()))
-	require.NoError(t, err)
-	_, err = writer.Exec(`CREATE TRIGGER fail_first_index_fts BEFORE INSERT ON symbol_fts_rowid
-BEGIN SELECT RAISE(ABORT, 'injected drain FTS error'); END`)
-	require.NoError(t, err)
-	require.NoError(t, writer.Close())
 }
 
 // Every way a first index can fail, on the real store: the bulk window must
