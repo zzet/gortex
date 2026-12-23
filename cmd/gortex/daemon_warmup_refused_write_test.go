@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -25,14 +26,31 @@ import (
 	"github.com/zzet/gortex/internal/resolver"
 )
 
-// refusal picks the batches of rebound references a store refuses. Batches count
-// from the first scan for unresolved references; target is where the batch's
-// first reference goes.
-type refusal func(batch int64, target string) bool
+// refusal picks the batches of rebound references a store refuses, by where their
+// references go or by their number. Batches count from the first scan for
+// unresolved references.
+type refusal func(batch int64, targets []string) bool
 
-func refuseNone(int64, string) bool { return false }
+func refuseNone(int64, []string) bool { return false }
 
-func refuseBatch(n int64) refusal { return func(batch int64, _ string) bool { return batch == n } }
+func refuseAll(int64, []string) bool { return true }
+
+func refuseBatch(n int64) refusal { return func(batch int64, _ []string) bool { return batch == n } }
+
+// refuseFirst refuses the first batch with a matching target.
+func refuseFirst(match func(target string) bool) refusal {
+	var refused atomic.Bool
+	return func(_ int64, targets []string) bool {
+		return slices.ContainsFunc(targets, match) && refused.CompareAndSwap(false, true)
+	}
+}
+
+// toParameter matches what the dataflow step writes: it leads an argument on from
+// the called function to the parameter.
+func toParameter(target string) bool { return strings.Contains(target, "#param:") }
+
+// toOutsideCall matches the derived links for calls into other modules.
+func toOutsideCall(target string) bool { return strings.HasPrefix(target, "external-call::") }
 
 // refusingWriteStore refuses batches of rebound references, as the store does
 // when its writer stays busy for longer than a rebind waits.
@@ -49,8 +67,8 @@ func (s *refusingWriteStore) BeginUnresolvedEdgeScan(ctx context.Context) (graph
 	return s.Store.BeginUnresolvedEdgeScan(ctx)
 }
 
-func (s *refusingWriteStore) refuses(target string) bool {
-	return s.scanned.Load() && s.refuse.Load().(refusal)(s.batches.Add(1), target)
+func (s *refusingWriteStore) refuses(targets []string) bool {
+	return len(targets) > 0 && s.scanned.Load() && s.refuse.Load().(refusal)(s.batches.Add(1), targets)
 }
 
 func (s *refusingWriteStore) RefusedRebinds() int64 { return s.refused.Load() }
@@ -66,10 +84,11 @@ func (s *refusingWriteStore) ReindexEdgesApplied(batch []graph.EdgeReindex) bool
 }
 
 func (s *refusingWriteStore) ReindexEdgesTryApplied(batch []graph.EdgeReindex, maxWait time.Duration) bool {
-	if len(batch) > 0 && s.refuses(batch[0].Edge.To) {
-		return false
+	targets := make([]string, len(batch))
+	for i := range batch {
+		targets[i] = batch[i].Edge.To
 	}
-	return s.Store.ReindexEdgesTryApplied(batch, maxWait)
+	return !s.refuses(targets) && s.Store.ReindexEdgesTryApplied(batch, maxWait)
 }
 
 func (s *refusingWriteStore) ReindexUnresolvedEdgeTargets(batch []graph.UnresolvedEdgeTargetReindex) {
@@ -77,7 +96,11 @@ func (s *refusingWriteStore) ReindexUnresolvedEdgeTargets(batch []graph.Unresolv
 }
 
 func (s *refusingWriteStore) ReindexUnresolvedEdgeTargetsApplied(batch []graph.UnresolvedEdgeTargetReindex) bool {
-	if len(batch) > 0 && s.refuses(batch[0].NewTo) {
+	targets := make([]string, len(batch))
+	for i := range batch {
+		targets[i] = batch[i].NewTo
+	}
+	if s.refuses(targets) {
 		s.refused.Add(1)
 		return false
 	}
@@ -131,14 +154,24 @@ func runColdStart(t *testing.T, repo string, refuse refusal) *coldStart {
 }
 
 // graph has one sorted line per node and link, with everything the store keeps
-// about it.
+// about it. Only the evidence is left out for an argument that is itself the
+// result of a call: a first pass binds its link while the called function is
+// still open, and a repeated pass, which knows the function, records stronger
+// evidence for the same link.
 func (s *coldStart) graph() []string {
 	var lines []string
+	called := map[string]bool{}
 	for _, n := range s.store.AllNodes() {
 		lines = append(lines, fmt.Sprintf("node %+v", *n))
+		called[n.ID] = n.Kind == graph.KindFunction || n.Kind == graph.KindMethod
 	}
 	for _, e := range s.store.AllEdges() {
-		lines = append(lines, fmt.Sprintf("link %+v", *e))
+		link := *e
+		if link.Kind == graph.EdgeArgOf && called[link.From] {
+			link.Origin, link.Confidence, link.Meta = "", 0, maps.Clone(link.Meta)
+			delete(link.Meta, "go_selector")
+		}
+		lines = append(lines, fmt.Sprintf("link %+v", link))
 	}
 	slices.Sort(lines)
 	return lines
@@ -175,7 +208,6 @@ type Item struct {
 type Repo interface {
 	Load(id string) (Item, error)
 	Save(item Item) error
-	Path() string
 }
 
 type base struct{ path string }
@@ -284,7 +316,8 @@ func TestFill(t *testing.T) {
 }
 
 // A refused write must not show in the graph a startup ends with: the warmup
-// repeats the refused pass before any later step reads its links.
+// repeats the refused pass before any later step reads its links. That includes
+// the dataflow step, which does not report a refused write itself.
 func TestRefusedStartupWriteLeavesTheSameGraph(t *testing.T) {
 	t.Setenv("GORTEX_PARSER_ISOLATION", "0")
 	t.Setenv("GORTEX_RESOLVE_CHUNK_SIZE", "16")
@@ -294,19 +327,23 @@ func TestRefusedStartupWriteLeavesTheSameGraph(t *testing.T) {
 	require.Greater(t, normal.readyBatches, int64(4), "the refused batch needs written ones before it and unwritten ones after it")
 	require.Greater(t, normal.batches, normal.readyBatches, "the pass must still write after its references became queryable")
 	want := normal.graph()
-	links := strings.Join(want, "\n")
+	kinds := map[graph.EdgeKind]bool{}
+	for _, e := range normal.store.AllEdges() {
+		kinds[e.Kind] = true
+	}
 	for _, kind := range []graph.EdgeKind{graph.EdgeImplements, graph.EdgeOverrides, graph.EdgeTests, graph.EdgeAccessesField, graph.EdgeReadsEnv, graph.EdgeExecutesProcess} {
-		require.Contains(t, links, "Kind:"+string(kind)+" ", "the repository must give the later steps something to derive")
+		require.True(t, kinds[kind], "the repository must give the later steps %s links to derive", kind)
 	}
 
-	for name, batch := range map[string]int64{
-		"first":             1,
-		"middle":            normal.readyBatches / 2,
-		"last before ready": normal.readyBatches,
-		"first after ready": normal.readyBatches + 1,
+	for name, refuse := range map[string]refusal{
+		"first":             refuseBatch(1),
+		"middle":            refuseBatch(normal.readyBatches / 2),
+		"last before ready": refuseBatch(normal.readyBatches),
+		"first after ready": refuseBatch(normal.readyBatches + 1),
+		"dataflow":          refuseFirst(toParameter),
 	} {
 		t.Run(name, func(t *testing.T) {
-			start := runColdStart(t, repo, refuseBatch(batch))
+			start := runColdStart(t, repo, refuse)
 			require.Len(t, start.logs.FilterMessage("daemon: the store refused a write of a startup resolve pass; repeating the pass").All(), 1)
 			assert.NoError(t, start.warmup.resolveErr)
 			got := start.graph()
@@ -326,7 +363,7 @@ func TestIncompleteStartupWaitsForTheDerivedLinks(t *testing.T) {
 	repo := writeShelfRepository(t)
 	want := runColdStart(t, repo, refuseNone).graph()
 
-	start := runColdStart(t, repo, func(int64, string) bool { return true })
+	start := runColdStart(t, repo, refuseAll)
 	require.ErrorIs(t, start.warmup.resolveErr, resolver.ErrReindexWriteRefused)
 	controller := &realController{graph: start.store}
 	publishWarmupCompletion(t.Context(), start.state, controller, start.logger, indexer.NewViewBuildGate(), start.warmup, time.Millisecond, time.Second)
@@ -344,8 +381,7 @@ func TestIncompleteStartupWaitsForTheDerivedLinks(t *testing.T) {
 		start.store.refuse.Store(refuse)
 		retryWarmupCatchup(t.Context(), start.state, controller, start.logger, start.warmup, time.Now(), []time.Duration{0})
 	}
-	// The call into the other module is one of the links derived at the end.
-	retry(func(_ int64, target string) bool { return strings.HasPrefix(target, "external-call::") })
+	retry(func(_ int64, targets []string) bool { return slices.ContainsFunc(targets, toOutsideCall) })
 	requireComplete(false, "after a retry that lost a derived link")
 	retry(refuseNone)
 	requireComplete(true, "after a retry without a refusal")

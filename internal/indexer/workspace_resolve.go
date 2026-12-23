@@ -553,6 +553,19 @@ func (mi *MultiIndexer) RetryStartupResolve(ctx context.Context, master bool) er
 	return ctx.Err()
 }
 
+// FailOnRefusedWrite runs steps that do not say themselves when the store
+// refused one of their writes, and returns resolver.ErrReindexWriteRefused if it
+// did. The store counts for all its writers, so a write that another one lost
+// meanwhile fails the steps as well.
+func (mi *MultiIndexer) FailOnRefusedWrite(what string, steps func()) error {
+	before := refusedRebinds(mi.graph)
+	steps()
+	if refusedRebinds(mi.graph) != before {
+		return fmt.Errorf("%s: %w", what, resolver.ErrReindexWriteRefused)
+	}
+	return nil
+}
+
 // refusedRebinds samples how many rebind batches the store dropped so far
 // (store_sqlite.Store.RefusedRebinds); a store without that count drops none.
 func refusedRebinds(g graph.Store) int64 {
