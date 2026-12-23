@@ -103,6 +103,8 @@ type changeProposal struct {
 	// unchanged, matches, parameters_match, differs, missing, pending or
 	// unable_to_verify. Empty before the first observation after begin.
 	Outcome string `json:"outcome,omitempty"`
+	// Edited says that the graph shows the declaration changed since then.
+	Edited bool `json:"edited,omitempty"`
 	// Untouched are the predicted conflicts in files that have not changed
 	// since begin, once the declaration has.
 	Untouched []analysis.ContractViolation `json:"untouched_sites,omitempty"`
@@ -144,13 +146,16 @@ type changeReport struct {
 	Reasons  []changeReason `json:"reasons"`
 	Risk     changeRisk     `json:"risk"`
 
-	Files     []changeFile       `json:"files"`
-	Symbols   []changedSymbolRef `json:"changed_symbols"`
-	Removed   []changedSymbolRef `json:"removed_declarations,omitempty"`
-	Targets   []changeTarget     `json:"targets,omitempty"`
-	Proposals []changeProposal   `json:"proposals,omitempty"`
-	Planned   *changeImpact      `json:"planned,omitempty"`  // reach of the targets
-	Observed  *changeImpact      `json:"observed,omitempty"` // reach of the edits
+	Files   []changeFile       `json:"files"`
+	Symbols []changedSymbolRef `json:"changed_symbols"`
+	Removed []changedSymbolRef `json:"removed_declarations,omitempty"`
+	Targets []changeTarget     `json:"targets,omitempty"`
+	// Candidates are suggestions found from the intent. Nothing was checked
+	// for them, and none is a target until a refresh names it.
+	Candidates []changeCandidate `json:"candidates,omitempty"`
+	Proposals  []changeProposal  `json:"proposals,omitempty"`
+	Planned    *changeImpact     `json:"planned,omitempty"`  // reach of the targets
+	Observed   *changeImpact     `json:"observed,omitempty"` // reach of the edits
 
 	Coverage []changeCoverage `json:"coverage"`
 	Work     changeWork       `json:"work"`
@@ -161,14 +166,16 @@ type changeReport struct {
 
 // changeState is everything a record retains. It is only ever held encoded.
 type changeState struct {
-	Mode      string             `json:"mode"`
-	Intent    string             `json:"intent,omitempty"`
-	Scope     string             `json:"scope"`
-	BaseRef   string             `json:"base_ref,omitempty"`
-	Binding   changeBinding      `json:"binding"`
-	Baseline  *changeObservation `json:"baseline"`
-	Targets   []changeTarget     `json:"targets,omitempty"`
-	Proposals []changeProposal   `json:"proposals,omitempty"`
+	Mode     string             `json:"mode"`
+	Intent   string             `json:"intent,omitempty"`
+	Scope    string             `json:"scope"`
+	BaseRef  string             `json:"base_ref,omitempty"`
+	Binding  changeBinding      `json:"binding"`
+	Baseline *changeObservation `json:"baseline"`
+	Targets  []changeTarget     `json:"targets,omitempty"`
+	// Candidates is null until a localization finished.
+	Candidates []changeCandidate `json:"candidates"`
+	Proposals  []changeProposal  `json:"proposals,omitempty"`
 	// Checks holds, by declaration, the last complete check of a proposal
 	// against the declaration as it was when the proposal was made.
 	Checks     map[string]*changeCheck     `json:"checks,omitempty"`
@@ -264,8 +271,9 @@ func (s *Server) changeBegin(ctx context.Context, intent, repo string, anchors c
 		return nil, changeRunError(ctx, err)
 	}
 	run := s.newChangeRun(ctx, budget, st, baseline, baseline)
+	run.localizing = true
 	report := &changeReport{Files: changeFiles(ctx, binding.Root, baseline, baseline, diff), Symbols: []changedSymbolRef{}}
-	if err := run.preflight(ctx, report); err != nil {
+	if err := run.checkPlan(ctx, report); err != nil {
 		return nil, changeRunError(ctx, err)
 	}
 	return s.changePublish(ctx, op, run, report, false)
@@ -485,6 +493,7 @@ func (s *Server) changeReconcile(ctx context.Context, op *changeOp, st *changeSt
 			"the baseline no longer applies; begin again, or validate the diff"}
 	}
 	run := s.newChangeRun(ctx, budget, st, obs, obs)
+	run.localizing = !closing
 	run.files = changeFiles(ctx, st.Binding.Root, st.Baseline, obs, diff)
 	report, err := run.evaluate(ctx, narrowChange(run.files, diff))
 	if err != nil {
@@ -576,6 +585,9 @@ func (s *Server) changeResolveTargets(ctx context.Context, st *changeState, anch
 		}
 	}
 	st.Proposals, st.Checks, st.Predicted = proposals, nil, nil
+	if len(st.Targets) > 0 {
+		st.Candidates = nil
+	}
 	return nil
 }
 
@@ -638,12 +650,14 @@ type changeRun struct {
 	// versions is what the graph holds of obs.
 	versions changeVersions
 	settled  bool // no edit that could add a relation is waiting for the graph
-	gaps     []*mutationReceipt
-	seeds    []string // every declaration whose relations were read
-	label    relationFreshness
-	deadline time.Time
-	coverage []changeCoverage
-	work     changeWork
+	// localizing says that suggestions from the intent are still of use.
+	localizing bool
+	gaps       []*mutationReceipt
+	seeds      []string // every declaration whose relations were read
+	label      relationFreshness
+	deadline   time.Time
+	coverage   []changeCoverage
+	work       changeWork
 }
 
 func changeTotal(n int) *int { return &n }
@@ -722,8 +736,8 @@ func (r *changeRun) coverVersions(check string, obs *changeObservation, v change
 	r.cover(entry)
 }
 
-// preflight evaluates the targets of a planned change before it is made.
-func (r *changeRun) preflight(ctx context.Context, report *changeReport) error {
+// checkPlan evaluates the targets of a planned change before it is made.
+func (r *changeRun) checkPlan(ctx context.Context, report *changeReport) error {
 	if r.reader == nil {
 		return nil
 	}
@@ -741,7 +755,9 @@ func (r *changeRun) planned(ctx context.Context, report *changeReport) (*predict
 	st := r.st
 	p := &prediction{source: "symbols", repoPrefixes: []string{st.Binding.RepoPrefix}}
 	if len(st.Targets) == 0 {
-		return p, nil
+		r.cover(changeCoverage{Check: "targets", Unit: "symbols", State: changeCovered, Total: changeTotal(0),
+			Detail: "no target is confirmed, so nothing was checked against the plan"})
+		return p, r.localize(ctx, report)
 	}
 	var unresolved []string
 	for _, target := range st.Targets {
@@ -909,7 +925,7 @@ func (r *changeRun) checkProposals(ctx context.Context, settled bool) {
 func (r *changeRun) checkProposal(ctx context.Context, p *changeProposal, settled bool, changed map[string]bool) (kept *changeSignature, waits, ok bool) {
 	st := r.st
 	observed := r.files != nil
-	p.Outcome, p.Untouched, p.Unconfirmed = "", nil, nil
+	p.Outcome, p.Edited, p.Untouched, p.Unconfirmed = "", false, nil, nil
 	if p.Target.ID == "" {
 		p.Check = &changeCheck{State: changeUnverified, Sites: []analysis.ContractViolation{}, Detail: p.Target.Problem}
 		if observed {
@@ -932,6 +948,7 @@ func (r *changeRun) checkProposal(ctx context.Context, p *changeProposal, settle
 		kept = &sig
 	}
 	edited := sig.Indexed != p.Indexed
+	p.Edited = edited
 	if edited {
 		// The graph now shows the edited declaration. What the proposal would
 		// have broken is only known from before.
@@ -1094,8 +1111,8 @@ func (r *changeRun) oldSide(ctx context.Context, report *changeReport) error {
 
 // placeInPlan relates the observed edits to the plan.
 func (r *changeRun) placeInPlan(report *changeReport, joined *analysis.DiffResult) {
-	if r.st.Mode != changeModePlanned {
-		return
+	if r.st.Mode != changeModePlanned || len(r.st.Targets) == 0 {
+		return // without a target there is no plan to compare with
 	}
 	edited := make(map[string]bool, len(joined.ChangedSymbols))
 	for _, symbol := range joined.ChangedSymbols {
@@ -1242,6 +1259,10 @@ func (r *changeRun) conclude(report *changeReport, closing bool) {
 	switch {
 	case slices.Contains(open, "targets"):
 		report.NextAction = "refresh with exact symbol ids"
+	case !closing && len(st.Targets) == 0 && len(report.Candidates) > 0:
+		report.NextAction = "refresh with the ids of the candidates that will change, or edit without a preflight, then finish"
+	case !closing && len(st.Targets) == 0:
+		report.NextAction = "refresh with a file or symbols to check the plan, or edit without a preflight, then finish"
 	case !closing:
 		report.NextAction = "edit, then finish"
 	case report.Complete:

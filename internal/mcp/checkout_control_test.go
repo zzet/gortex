@@ -66,9 +66,13 @@ func TestCheckoutControlScopesBeforeReadiness(t *testing.T) {
 			stack := newViewStack(t)
 			stack.setWorktreeState(t, state)
 			require.NoError(t, stack.store.Catalog().DeleteCheckoutRoute(context.Background(), viewTestWorktree))
-			for _, tool := range []string{"mutation_status", "reindex_repository", "detect_changes"} {
+			for _, tool := range []string{"mutation_status", "reindex_repository", "detect_changes", changeToolName} {
 				ran := false
-				res, err := stack.callWithView(t, stack.otherRoot, tool, worktreeViewArgs(),
+				args := worktreeViewArgs()
+				if tool == changeToolName {
+					args["action"], args["scope"] = "validate", "all"
+				}
+				res, err := stack.callWithView(t, stack.otherRoot, tool, args,
 					func(context.Context) (*mcp.CallToolResult, error) {
 						ran = true
 						return mcp.NewToolResultText(`{"ok":true}`), nil
@@ -139,11 +143,14 @@ func TestCheckoutControlBaseNeverFallsBackToCWDWorkingTree(t *testing.T) {
 	route, found, err := stack.store.Catalog().GetCheckoutRoute(context.Background(), viewTestWorktree)
 	require.NoError(t, err)
 	require.True(t, found)
-	for _, operation := range []string{"reindex_repository", "detect_changes", "mutation_status"} {
+	for _, operation := range []string{"reindex_repository", "detect_changes", "mutation_status", changeToolName} {
 		t.Run(operation, func(t *testing.T) {
 			ran := false
-			res, err := stack.callWithView(t, stack.worktreeRoot, operation,
-				map[string]any{"view": map[string]any{"kind": "base", "graph_id": route.GraphID}},
+			args := map[string]any{"view": map[string]any{"kind": "base", "graph_id": route.GraphID}}
+			if operation == changeToolName {
+				args["action"], args["scope"] = "validate", "all"
+			}
+			res, err := stack.callWithView(t, stack.worktreeRoot, operation, args,
 				func(context.Context) (*mcp.CallToolResult, error) {
 					ran = true
 					return mcp.NewToolResultText(`{"ok":true}`), nil
@@ -432,6 +439,8 @@ func TestCheckoutControlClassifiesOnlySupportedOperations(t *testing.T) {
 		{"mutation_status", nil, "mutation_status"},
 		{"change", map[string]any{"operation": "receipt"}, "mutation_status"},
 		{"change", map[string]any{"operation": "detect"}, "detect_changes"},
+		{"session", map[string]any{"operation": "change", "arguments": map[string]any{"action": "begin"}}, changeToolName},
+		{"session", map[string]any{"operation": "workflow"}, ""},
 		{"workspace_admin", map[string]any{"operation": "reindex"}, "reindex_repository"},
 		{"edit", map[string]any{"target": map[string]any{"file": "edit.go"}, "match": "a", "replacement": "b"}, ""},
 		{"change", map[string]any{"operation": "impact"}, ""},

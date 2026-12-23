@@ -125,6 +125,7 @@ var toolDispatchClasses = map[string]MCPDispatchClass{
 	"ctx_slice":                       MCPDispatchFast,
 	"ctx_stats":                       MCPDispatchFast,
 	"detect_changes":                  MCPDispatchFast,
+	"change_session":                  MCPDispatchFast,
 	"diff_context":                    MCPDispatchFast,
 	"distill_session":                 MCPDispatchFast,
 	"explain_change_impact":           MCPDispatchFast,

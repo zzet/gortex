@@ -3374,6 +3374,9 @@ func (s *Server) facadeCapability(spec facadeOperationSpec, includeSchema bool) 
 			}
 			out["input_schema"] = inputSchema
 			out["request_shape"] = requestShape
+			if spec.Legacy == changeToolName {
+				out["examples"] = changeExamples()
+			}
 			out["request_shape_note"] = fmt.Sprintf("Pass each request_shape field directly in the %s tool call; do not nest the object under arguments or params.", spec.Facade)
 			if raw, err := json.Marshal(inputSchema); err == nil {
 				sum := sha256.Sum256(raw)
@@ -3722,6 +3725,9 @@ func facadeRequestShape(spec facadeOperationSpec, properties map[string]any, req
 		args["arguments"] = map[string]any{}
 		if spec.Operation == "subscribe" || spec.Operation == "unsubscribe" {
 			args["channel"] = "<channel>"
+		}
+		if spec.Operation == "change" {
+			args["arguments"] = map[string]any{"action": "validate", "scope": "all"}
 		}
 	case "capabilities":
 		delete(args, "operation")
