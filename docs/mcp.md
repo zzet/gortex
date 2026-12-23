@@ -706,15 +706,20 @@ Legacy `batch_edit`:
 ```
 
 Every target must be an existing regular file in that checkout, with a stable
-file identity. Save editor buffers first. Replacements on the same file run in
-input order. The server checks the checkout, HEAD and original files before
-installation. Other programs can see individual file replacements. If a failure
-interrupts installation, recovery restores only files it can prove it installed.
-If HEAD changes or a file no longer belongs to the transaction, recovery can
-report `recovery_conflict` and leave partial changes and backups for manual
+file identity. Absolute paths must start with the checkout root as Gortex
+reports it: one that reaches the root through a symlink, such as `/tmp` for
+`/private/tmp` on macOS, is refused. Repo-relative paths always work. Save
+editor buffers first. Replacements on the same file run in input order. The
+server checks the checkout, HEAD and original files before installation. Other
+programs can see individual file replacements. If a failure interrupts
+installation, recovery restores only files it can prove it installed. If HEAD
+changes or a file no longer belongs to the transaction, recovery can report
+`recovery_conflict` and leave partial changes and backups for manual
 reconciliation. The receipt then says for each entry in `files` what the file
-holds: `on_disk` is `new`, `original` or `unknown` (neither, so something else
-wrote it). Repair the files that are not `original` before editing again.
+holds. `on_disk: new` files hold the intended change and `original` files were
+not changed. `unknown` files hold neither, so something else wrote them: check
+those before editing again. An operation is `applied` when all its files are
+`new`, so a move that wrote its destination but kept its source is not.
 
 Mixed, symbol and whole-file batches still need the routed view. Use
 `require_fresh: true` to wait for the graph. A `wait_deadline`,
@@ -733,6 +738,11 @@ For `edit.batch` (legacy `batch_edit`), the optional `transaction_id` identifies
 the durable transaction. The server allocates one if omitted and includes it in
 the success or `batch_transaction={...}` deadline response. Supply the ID
 before sending the edit if you need to recover from losing the entire reply.
+
+If a linked worktree's route moves while its batch is being prepared, the batch
+is refused with `view_read_only`, exactly as if it had moved before admission.
+No file was changed and the transaction is not recorded, so send the identical
+request again, with the same `transaction_id` if you set one.
 
 Clients can request `commit_evidence: "v1"` or `commit_evidence: "v2"` on
 `edit.batch` or `batch_edit`. Check the advertised enum first. Only the original committing

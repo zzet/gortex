@@ -273,6 +273,78 @@ func TestWorktreeBatchFacadeMoveAndDelete(t *testing.T) {
 	}
 }
 
+// When neither the commit nor the rollback finishes, the report says for every
+// file and operation what is on disk, moves and deletes included.
+func TestWorktreeBatchConflictReportsMoveAndDelete(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		failRemove    string
+		failSync      bool
+		onDisk        [3]string // caller.go, edit.go, moved.go
+		move, deleted string
+	}{
+		{"delete refused", "caller.go", false, [3]string{"original", "original", "new"}, "skipped", "failed"},
+		{"move source kept", "edit.go", false, [3]string{"new", "original", "new"}, "failed", "applied"},
+		{"written but not synced", "", true, [3]string{"new", "new", "new"}, "applied", "applied"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newWorktreeBatchFixture(t)
+			f.srv.batchRemoveOverride = func(path string) error {
+				if filepath.Base(path) == tc.failRemove {
+					return errors.New("injected remove failure")
+				}
+				return os.Remove(path)
+			}
+			inWorktree := func(path string) bool { return filepath.Base(filepath.Dir(path)) == filepath.Base(f.worktree) }
+			f.srv.batchDurabilityOverride = &batchDurabilityOps{
+				writeFile: func(path string, content []byte, mode os.FileMode) error {
+					if inWorktree(path) {
+						return errors.New("injected restore failure")
+					}
+					return durableAtomicWriteFile(path, content, mode)
+				},
+				removeFile: func(path string) error {
+					if inWorktree(path) {
+						return errors.New("injected restore failure")
+					}
+					return os.Remove(path)
+				},
+				syncDirectory: func(dir string) error {
+					if tc.failSync && filepath.Base(dir) == filepath.Base(f.worktree) {
+						return errors.New("injected sync failure")
+					}
+					return syncBatchDirectory(dir)
+				},
+			}
+			f.srv.batchWriteOverride = durableAtomicWriteFile
+			hash := func(content string) string { return fmt.Sprintf("%x", sha256.Sum256([]byte(content))) }
+			payload := lifecycleResultPayload(t, f.facade(t, f.worktree, "edit", worktreeBatchArgs([]any{
+				map[string]any{"op": "move_file", "source": "repo/edit.go", "destination": "repo/moved.go", "expected_sha256": hash("package repo\n\nfunc New() {}\n")},
+				map[string]any{"op": "delete_file", "path": "repo/caller.go", "expected_sha256": hash("package repo\n\nfunc CallerNew() { New() }\n")},
+			}, "move-delete-conflict")))
+			require.Equal(t, "recovery_conflict", payload["status"], "%+v", payload)
+			require.Equal(t, "conflict", payload["disk_status"])
+			for i, name := range []string{"caller.go", "edit.go", "moved.go"} {
+				file := payload["files"].([]any)[i].(map[string]any)
+				require.Equal(t, "repo/"+name, file["relative_path"])
+				require.Equal(t, tc.onDisk[i], file["on_disk"], name)
+				_, err := os.Stat(filepath.Join(f.worktree, name))
+				require.Equal(t, (tc.onDisk[i] == "new") == (name == "moved.go"), err == nil, "%s: %v", name, err)
+			}
+			results := make(map[string]map[string]any)
+			for _, raw := range payload["results"].([]any) {
+				result := raw.(map[string]any)
+				results[result["op"].(string)] = result
+			}
+			require.Equal(t, tc.move, results["move_file"]["status"])
+			require.Equal(t, tc.deleted, results["delete_file"]["status"])
+			if tc.failSync {
+				require.Contains(t, results["move_file"]["error"], "injected sync failure")
+			}
+		})
+	}
+}
+
 func TestWorktreeBatchFacadeMixedSymbolAndFileEdit(t *testing.T) {
 	for _, checkout := range []string{"primary", "worktree"} {
 		t.Run(checkout, func(t *testing.T) {
