@@ -226,6 +226,56 @@ func TestSavingACalleeLeavesNoDataflowToALostParameter(t *testing.T) {
 	}
 }
 
+// A field that is used before it exists, then added together with a change of
+// the file that uses it. The reference was unresolved before that save, so it
+// binds after the file's other references. The argument that starts at it must
+// start at the field and reach the parameter, without a second edge.
+func TestArgumentStartsAtAFieldAddedInTheSameSave(t *testing.T) {
+	const use = "package a\n\nfunc Use(n *Node) {\n\tDrop(n.ID)\n}\n"
+	builderIsolateGit(t)
+	dir := builderTempDir(t, "repo")
+	builderWriteTree(t, dir, map[string]string{
+		"go.mod":     "module example.com/detached\n\ngo 1.22\n",
+		"a/types.go": "package a\n\ntype Node struct{}\n",
+		"a/keep.go":  "package a\n\nfunc Drop(id string) {}\n\nfunc Keep(id string) {}\n",
+		"a/use.go":   use,
+	})
+	store := builderOpenStore(t, "field")
+	idx := New(store, builderRegistry(), config.Default().Index, zap.NewNop())
+	defer idx.Close()
+	idx.SetRepoPrefix(builderRepoPrefix)
+	idx.SetWorkspaceID(builderRepoPrefix)
+	idx.SetProjectID(builderRepoPrefix)
+	if _, err := idx.Index(dir); err != nil {
+		t.Fatal(err)
+	}
+	saved := map[string]string{
+		"a/types.go": "package a\n\ntype Node struct {\n\tID string\n}\n",
+		"a/use.go":   strings.Replace(use, "Drop", "Keep", 1),
+	}
+	for path, content := range saved {
+		if err := os.WriteFile(filepath.Join(dir, filepath.FromSlash(path)), []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := idx.IncrementalReindexPaths(dir, []string{"a/types.go", "a/use.go"}); err != nil {
+		t.Fatal(err)
+	}
+	clean := builderOpenStore(t, "clean")
+	builderIndex(t, clean, dir)
+	served, _ := detachedDataflowRows(store)
+	whole, _ := detachedDataflowRows(clean)
+	if !slices.ContainsFunc(clean.GetOutEdges(builderGraphPath(builderRepoPrefix, "a/types.go")+"::Node.ID"), func(e *graph.Edge) bool {
+		return e.Kind == graph.EdgeArgOf && strings.HasSuffix(e.To, "Keep#param:id")
+	}) {
+		t.Fatalf("the fixture has no argument from the field to the parameter:\n  %s", strings.Join(whole, "\n  "))
+	}
+	if !slices.Equal(served, whole) {
+		t.Errorf("dataflow edges differ from a whole index\nserved:\n  %s\nwhole index:\n  %s",
+			strings.Join(served, "\n  "), strings.Join(whole, "\n  "))
+	}
+}
+
 // Replacing those edges changes nothing for other files, so the save's receipt
 // stays complete and its follow-up resolution stays exact.
 func TestReplacingDetachedDataflowKeepsTheReceiptComplete(t *testing.T) {
