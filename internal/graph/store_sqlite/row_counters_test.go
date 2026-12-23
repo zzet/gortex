@@ -154,6 +154,37 @@ func TestRowCountersSeedCountsAWriteAfterTheReleaseOnce(t *testing.T) {
 	requireCountersExact(t, s, 0)
 }
 
+// An interrupted seed leaves empty document counts. An older binary then seeds
+// nodes and edges only and sets the shared flag, which must not make the empty
+// document counts count as seeded.
+func TestRowCountersIgnoreASeedByABinaryWithoutDocumentCounts(t *testing.T) {
+	t.Setenv("GORTEX_SQLITE_LAZY_INDEXES", "off")
+	s, err := openPristine(t, filepath.Join(t.TempDir(), "older.sqlite"))
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, s.Close()) })
+	nodes, edges := rowCounterFixture("repo/a.go", 3)
+	s.AddBatch(nodes, edges)
+	require.NoError(t, s.UpsertSymbolFTS(nodes[0].ID, "token"))
+
+	ctx, cancel := context.WithCancel(t.Context())
+	rowCountersAfterPinHook = cancel
+	t.Cleanup(func() { rowCountersAfterPinHook = nil })
+	require.ErrorIs(t, s.EnsureRowCounters(ctx), context.Canceled)
+	rowCountersAfterPinHook = nil
+	_, err = s.writerDB.ExecContext(t.Context(), `UPDATE `+rowCountsState+` SET seeded = 1`)
+	require.NoError(t, err)
+
+	installed, err := s.rowCountersInstalled(t.Context())
+	require.NoError(t, err)
+	require.False(t, installed)
+	require.NoError(t, s.EnsureRowCounters(t.Context()))
+	requireCountersExact(t, s, 0)
+	require.Equal(t, 1, exactCount(t, s, "symbol_fts_rowid", 0))
+	installed, err = s.rowCountersInstalled(t.Context())
+	require.NoError(t, err)
+	require.True(t, installed)
+}
+
 func TestRowCountersSeedStorageFailureLeavesCountersUnreadyUntilRetry(t *testing.T) {
 	t.Setenv("GORTEX_SQLITE_LAZY_INDEXES", "off")
 	s, err := openPristine(t, filepath.Join(t.TempDir(), "seed.sqlite"))

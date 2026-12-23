@@ -45,6 +45,10 @@ const (
 	rowCountsState          = "generation_row_counts_state"
 	symbolFTSRevisionsTable = "symbol_fts_generation_revisions"
 	symbolFTSCountsTable    = "symbol_fts_generation_counts"
+	// symbolFTSCountsReady exists only while the document counts are seeded.
+	// An older binary seeds nodes and edges and then sets the shared seeded
+	// flag, so that flag proves nothing about the documents.
+	symbolFTSCountsReady = symbolFTSCountsTable + "_ready"
 )
 
 var rowCounterDDL = []string{
@@ -122,7 +126,7 @@ func rowCountersEnabled() bool {
 }
 
 // rowCountersInstalled reports whether the state says seeded and every
-// trigger exists. A read on the pool.
+// trigger and the document counts' ready mark exist. A read on the pool.
 func (s *Store) rowCountersInstalled(ctx context.Context) (bool, error) {
 	var seeded int
 	err := s.db.QueryRowContext(ctx, `SELECT seeded FROM `+rowCountsState+` WHERE id = 1`).Scan(&seeded)
@@ -136,15 +140,16 @@ func (s *Store) rowCountersInstalled(ctx context.Context) (bool, error) {
 		return false, nil
 	}
 	var n int
-	names := make([]any, 0, len(rowCounterTriggers))
+	names := make([]any, 0, len(rowCounterTriggers)+1)
+	names = append(names, symbolFTSCountsReady)
 	for name := range rowCounterTriggers {
 		names = append(names, name)
 	}
-	if err := s.db.QueryRowContext(ctx, `SELECT count(*) FROM sqlite_schema WHERE type = 'trigger' AND name IN (`+
+	if err := s.db.QueryRowContext(ctx, `SELECT count(*) FROM sqlite_schema WHERE type IN ('trigger', 'table') AND name IN (`+
 		strings.TrimSuffix(strings.Repeat("?,", len(names)), ",")+`)`, names...).Scan(&n); err != nil {
 		return false, err
 	}
-	return n == len(rowCounterTriggers), nil
+	return n == len(names), nil
 }
 
 func isNoSuchTableErr(err error) bool {
@@ -254,6 +259,10 @@ func (s *Store) EnsureRowCounters(ctx context.Context) error {
 			return fmt.Errorf("row counters: create %s: %w", name, err)
 		}
 	}
+	if _, err := tx.ExecContext(ctx, `DROP TABLE IF EXISTS `+symbolFTSCountsReady); err != nil {
+		_ = tx.Rollback()
+		return err
+	}
 	for _, table := range []string{rowCountsTable, symbolFTSCountsTable} {
 		if _, err := tx.ExecContext(ctx, `DELETE FROM `+table); err != nil {
 			_ = tx.Rollback()
@@ -328,6 +337,9 @@ SELECT v, 1 FROM g WHERE v IS NOT NULL`); err != nil {
 	defer releaseSeed()
 	defer wtx.Rollback() //nolint:errcheck // rollback after Commit is a no-op
 	if err := addGenerationCountsTx(ctx, wtx, seed); err != nil {
+		return err
+	}
+	if _, err := wtx.ExecContext(ctx, `CREATE TABLE `+symbolFTSCountsReady+` (id INTEGER PRIMARY KEY)`); err != nil {
 		return err
 	}
 	if _, err := wtx.ExecContext(ctx, `UPDATE `+rowCountsState+` SET seeded = 1, seeded_at = ? WHERE id = 1`, time.Now().UnixNano()); err != nil {
