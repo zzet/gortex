@@ -11448,13 +11448,15 @@ func (idx *Indexer) seedDependencyEntries(found []contracts.Contract) {
 			continue
 		}
 		nodes = append(nodes, &graph.Node{
-			ID:         c.ID,
-			Kind:       graph.KindContract,
-			Name:       c.ID,
-			FilePath:   c.FilePath,
-			Language:   "contract",
-			RepoPrefix: idx.repoPrefix,
-			Meta:       map[string]any{"type": string(c.Type), "role": string(c.Role)},
+			ID:          c.ID,
+			Kind:        graph.KindContract,
+			Name:        c.ID,
+			FilePath:    c.FilePath,
+			Language:    "contract",
+			RepoPrefix:  idx.repoPrefix,
+			WorkspaceID: idx.workspaceID,
+			ProjectID:   idx.projectID,
+			Meta:        map[string]any{"type": string(c.Type), "role": string(c.Role)},
 		})
 	}
 	if len(nodes) > 0 {

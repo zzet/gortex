@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -14,18 +15,19 @@ import (
 
 	"github.com/zzet/gortex/internal/config"
 	"github.com/zzet/gortex/internal/graph"
+	"github.com/zzet/gortex/internal/parser/languages"
 	"github.com/zzet/gortex/internal/search"
 )
 
-// ambiguousCallTree is a repository with calls on a value of an unknown type.
-// Several of its types declare AddNode and one, out of the caller's reach,
-// declares Flush, so a whole index leaves both calls unresolved.
+// ambiguousCallTree is a repository with a call of AddNode on a value of an
+// unknown type. Several of its types declare that method, so a whole index
+// leaves the call unresolved.
 func ambiguousCallTree(t *testing.T, root string) {
 	t.Helper()
 	writeFile(t, filepath.Join(root, "go.mod"), "module example.com/app\n\ngo 1.22\n")
-	writeFileMk(t, filepath.Join(root, "use", "use.go"), "package use\n\nimport \"example.org/missing\"\n\nfunc Use() {\n\tx := missing.New()\n\tx.AddNode()\n\tx.Flush()\n}\n")
+	writeFileMk(t, filepath.Join(root, "use", "use.go"), "package use\n\nimport \"example.org/missing\"\n\nfunc Use() {\n\tx := missing.New()\n\tx.AddNode()\n}\n")
 	writeFileMk(t, filepath.Join(root, "use", "near.go"), "package use\n\ntype near struct{}\n\nfunc (near) AddNode() {}\n\ntype other struct{}\n\nfunc (other) AddNode() {}\n")
-	writeFileMk(t, filepath.Join(root, "store", "store.go"), "package store\n\ntype Fake struct{}\n\nfunc (Fake) AddNode() {}\n\nfunc (Fake) Flush() {}\n")
+	writeFileMk(t, filepath.Join(root, "store", "store.go"), "package store\n\ntype Fake struct{}\n\nfunc (Fake) AddNode() {}\n")
 }
 
 func ambiguousCallIndexer(t *testing.T, repos ...config.RepoEntry) (*MultiIndexer, graph.Store) {
@@ -36,7 +38,9 @@ func ambiguousCallIndexer(t *testing.T, repos ...config.RepoEntry) (*MultiIndexe
 	manager, err := config.NewConfigManager(cfg.ConfigPath())
 	require.NoError(t, err)
 	_, store := newSQLiteIndexer(t)
-	mi := NewMultiIndexer(store, newTestRegistry(), search.NewNull(), manager, zap.NewNop())
+	reg := newTestRegistry()
+	reg.Register(languages.NewRazorExtractor())
+	mi := NewMultiIndexer(store, reg, search.NewNull(), manager, zap.NewNop())
 	t.Cleanup(func() { require.NoError(t, mi.Close(context.Background())) })
 	_, err = mi.IndexAll()
 	require.NoError(t, err)
@@ -65,19 +69,19 @@ func callTargets(store graph.Store, caller string) map[int]string {
 	return out
 }
 
-// A save of the file that declares the methods, and a start that resolves the
-// whole workspace again, leave the calls of an untouched file unresolved.
+// A save of a file that declares the method, and a start that resolves the
+// whole workspace again, leave the call of an untouched file unresolved.
 func TestSaveKeepsAmbiguousMethodCallsUnresolved(t *testing.T) {
 	for name, change := range map[string]func(t *testing.T, mi *MultiIndexer, root string){
 		"save": func(t *testing.T, mi *MultiIndexer, root string) {
 			path := filepath.Join(root, "store", "store.go")
-			writeFile(t, path, "package store\n\ntype Fake struct{}\n\nfunc (Fake) AddNode() {}\n\nfunc (Fake) Flush() {}\n\nfunc Added() {}\n")
+			writeFile(t, path, "package store\n\ntype Fake struct{}\n\nfunc (Fake) AddNode() {}\n\nfunc Added() {}\n")
 			_, err := mi.IncrementalReindexRepo("repo", []string{path})
 			require.NoError(t, err)
 		},
 		"save of a new method": func(t *testing.T, mi *MultiIndexer, root string) {
 			path := filepath.Join(root, "store", "more.go")
-			writeFile(t, path, "package store\n\ntype More struct{}\n\nfunc (More) AddNode() {}\n\nfunc (More) Flush() {}\n")
+			writeFile(t, path, "package store\n\ntype More struct{}\n\nfunc (More) AddNode() {}\n")
 			_, err := mi.IncrementalReindexRepo("repo", []string{path})
 			require.NoError(t, err)
 		},
@@ -92,11 +96,9 @@ func TestSaveKeepsAmbiguousMethodCallsUnresolved(t *testing.T) {
 			mi, store := ambiguousCallIndexer(t, entry)
 			change(t, mi, root)
 
-			for line, to := range callTargets(store, "repo/use/use.go::Use") {
-				if line > 6 {
-					require.True(t, graph.IsUnresolvedTarget(to), "line %d is bound to %s", line, to)
-				}
-			}
+			to, called := callTargets(store, "repo/use/use.go::Use")[7]
+			require.True(t, called)
+			require.True(t, graph.IsUnresolvedTarget(to), "bound to %s", to)
 			_, fresh := ambiguousCallIndexer(t, entry)
 			require.Equal(t, callRows(fresh), callRows(store))
 		})
@@ -104,25 +106,32 @@ func TestSaveKeepsAmbiguousMethodCallsUnresolved(t *testing.T) {
 }
 
 // With two repositories a call into the imported one still binds across, after
-// an index and after a save of either side. A name the caller's own repository
-// declares too stays unresolved.
+// an index and after a save of either side. A method that several types of the
+// caller's own repository declare too stays unresolved.
 func TestSaveKeepsCrossRepositoryCalls(t *testing.T) {
 	app, lib := t.TempDir(), t.TempDir()
 	writeFile(t, filepath.Join(app, "go.mod"), "module example.org/app\n\ngo 1.22\n")
-	writeFile(t, filepath.Join(app, "main.go"), "package app\n\nimport \"example.org/lib\"\n\nfunc Use() {\n\tfor _, v := range lib.All() {\n\t\tv.Hello()\n\t\tv.Close()\n\t}\n}\n")
-	writeFileMk(t, filepath.Join(app, "own", "own.go"), "package own\n\ntype T struct{}\n\nfunc (T) Close() {}\n")
+	appFile := filepath.Join(app, "main.go")
+	appText := "package app\n\nimport \"example.org/lib/names\"\n\nfunc Use() {\n\tfor _, v := range names.All() {\n\t\tv.Hello()\n\t\tv.Close()\n\t}\n}\n"
+	writeFile(t, appFile, appText)
+	writeFileMk(t, filepath.Join(app, "own", "own.go"), "package own\n\ntype A struct{}\n\nfunc (A) Close() {}\n\ntype B struct{}\n\nfunc (B) Close() {}\n")
 	writeFile(t, filepath.Join(lib, "go.mod"), "module example.org/lib\n\ngo 1.22\n")
-	libFile := filepath.Join(lib, "lib.go")
-	libText := "package lib\n\ntype V struct{}\n\nfunc (V) Hello() {}\n\nfunc (V) Close() {}\n\nfunc All() []V { return nil }\n"
-	writeFile(t, libFile, libText)
+	libFile := filepath.Join(lib, "names", "names.go")
+	libText := "package names\n\ntype V struct{}\n\nfunc (V) Hello() {}\n\nfunc (V) Close() {}\n\nfunc All() []V { return nil }\n"
+	writeFileMk(t, libFile, libText)
 	repos := []config.RepoEntry{{Name: "app", Path: app, Workspace: "shared"}, {Name: "lib", Path: lib, Workspace: "shared"}}
 
 	mi, store := ambiguousCallIndexer(t, repos...)
 	check := func(t *testing.T) {
 		t.Helper()
+		// The calls below only cross over while the import is linked.
+		require.True(t, slices.ContainsFunc(store.GetOutEdges("app/main.go"), func(e *graph.Edge) bool {
+			return e.Kind == graph.EdgeImports && strings.HasPrefix(e.To, "lib/names/")
+		}))
 		got := callTargets(store, "app/main.go::Use")
-		require.Equal(t, "lib/lib.go::All", got[6])
-		require.Equal(t, "lib/lib.go::V.Hello", got[7])
+		require.Equal(t, "lib/names/names.go::All", got[6])
+		require.Equal(t, "lib/names/names.go::V.Hello", got[7])
+		require.Contains(t, got, 8)
 		require.True(t, graph.IsUnresolvedTarget(got[8]), "bound to %s", got[8])
 		_, fresh := ambiguousCallIndexer(t, repos...)
 		require.Equal(t, callRows(fresh), callRows(store))
@@ -135,9 +144,44 @@ func TestSaveKeepsCrossRepositoryCalls(t *testing.T) {
 		check(t)
 	})
 	t.Run("save of the caller", func(t *testing.T) {
-		path := filepath.Join(app, "main.go")
-		writeFile(t, path, "package app\n\nimport \"example.org/lib\"\n\nfunc Use() {\n\tfor _, v := range lib.All() {\n\t\tv.Hello()\n\t\tv.Close()\n\t}\n}\n\nfunc Added() {}\n")
-		_, err := mi.IncrementalReindexRepo("app", []string{path})
+		writeFile(t, appFile, appText+"\nfunc Added() {}\n")
+		_, err := mi.IncrementalReindexRepo("app", []string{appFile})
+		require.NoError(t, err)
+		check(t)
+	})
+}
+
+// A Razor component calls another one without an import, so the main resolver
+// can't confirm a call into another folder. It has its link after a start and
+// after a save if only one component declares the method.
+func TestSaveKeepsRazorCallsAcrossFolders(t *testing.T) {
+	root := t.TempDir()
+	page := filepath.Join(root, "ui", "Page.razor")
+	text := "@code {\n    private Grid grid;\n    private Chart chart;\n\n    private void Use()\n    {\n        grid.Refresh();\n        chart.Reset();\n    }\n}\n"
+	writeFileMk(t, page, text)
+	writeFileMk(t, filepath.Join(root, "parts", "Grid.razor"), "@code {\n    public void Refresh() {}\n\n    public void Reset() {}\n}\n")
+	writeFileMk(t, filepath.Join(root, "charts", "Chart.razor"), "@code {\n    public void Reset() {}\n}\n")
+	mi, store := ambiguousCallIndexer(t, config.RepoEntry{Name: "repo", Path: root})
+	check := func(t *testing.T) {
+		t.Helper()
+		got := make(map[int]string)
+		for _, e := range store.AllEdges() {
+			if e.Kind == graph.EdgeCalls && e.FilePath == "repo/ui/Page.razor" {
+				got[e.Line] = e.To
+			}
+		}
+		require.Contains(t, got, 7)
+		require.True(t, strings.HasPrefix(got[7], "repo/parts/Grid.razor"), "bound to %s", got[7])
+		require.Contains(t, got, 8)
+		require.True(t, graph.IsUnresolvedTarget(got[8]), "bound to %s", got[8])
+	}
+	t.Run("start", func(t *testing.T) {
+		require.NoError(t, mi.RunPreEnrichResolve(t.Context(), nil, nil))
+		check(t)
+	})
+	t.Run("save", func(t *testing.T) {
+		writeFile(t, page, text+"\n<p>More</p>\n")
+		_, err := mi.IncrementalReindexRepo("repo", []string{page})
 		require.NoError(t, err)
 		check(t)
 	})

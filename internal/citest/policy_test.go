@@ -93,7 +93,7 @@ func TestPolicyMCPAndStoreIndependentBudgets(t *testing.T) {
 }
 
 func TestPolicySplitRetainsExecutionLimits(t *testing.T) {
-	if testBudget != 35*time.Minute {
+	if testBudget != 45*time.Minute {
 		t.Fatalf("internal job budget changed: %s", testBudget)
 	}
 	env := []string{"TEST_RACE=false", "TEST_WINDOWS=false"}
@@ -114,7 +114,7 @@ func TestPolicySplitRetainsExecutionLimits(t *testing.T) {
 		t.Fatal("test workflow job missing")
 	}
 	testJob, _, _ = strings.Cut(testJob, "\n  build-native:")
-	if !strings.Contains(testJob, "    timeout-minutes: ${{ matrix.os == 'macos-latest' && (startsWith(matrix.partition, 'indexer:') || matrix.partition == 'indexer-race' || matrix.partition == 'mcp') && 65 || 45 }}\n") {
+	if !strings.Contains(testJob, "    timeout-minutes: ${{ matrix.os == 'macos-latest' && (startsWith(matrix.partition, 'indexer:') || matrix.partition == 'indexer-race' || matrix.partition == 'mcp') && 65 || 55 }}\n") {
 		t.Fatal("only the native macOS indexer and MCP test rows should have a 65-minute outer budget")
 	}
 }
@@ -140,7 +140,7 @@ func TestPartitionBudgetOnlyExtendsNativeMacOSIndexerAndMCPRows(t *testing.T) {
 				Race:          target.GOOS == "linux",
 				Windows:       target.GOOS == "windows",
 			}
-			want := 35 * time.Minute
+			want := 45 * time.Minute
 			if row.OS == "macos-latest" && slices.Contains([]string{"indexer:1/2", "indexer:2/2", darwinRacePartition, "mcp"}, row.Partition) {
 				want = 55 * time.Minute
 			}

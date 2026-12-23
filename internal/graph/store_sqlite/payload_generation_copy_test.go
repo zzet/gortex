@@ -473,6 +473,9 @@ func TestCopyPayloadGenerationTakesTheSharedSymbolsItsLinksNeed(t *testing.T) {
 			}
 			out = append(out, row)
 		}
+		if err := found.Err(); err != nil {
+			t.Fatal(err)
+		}
 		return out
 	}
 	assert.Equal(t, []string{

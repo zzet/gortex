@@ -3,27 +3,30 @@
 package mcp
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"sync"
 	"syscall"
 	"testing"
 	"time"
+
+	"golang.org/x/sys/windows"
 )
 
 func openBatchTargetNoDelete(t *testing.T, path string) syscall.Handle {
 	t.Helper()
-	return openBatchFileSharing(t, path, syscall.FILE_SHARE_READ)
+	return openBatchFile(t, path, syscall.GENERIC_READ, syscall.FILE_SHARE_READ)
 }
 
-func openBatchFileSharing(t *testing.T, path string, shareMode uint32) syscall.Handle {
+func openBatchFile(t *testing.T, path string, access, shareMode uint32) syscall.Handle {
 	t.Helper()
 	p, err := syscall.UTF16PtrFromString(path)
 	if err != nil {
 		t.Fatalf("utf16 %s: %v", path, err)
 	}
 	h, err := syscall.CreateFile(p,
-		syscall.GENERIC_READ,
+		access,
 		shareMode,
 		nil,
 		syscall.OPEN_EXISTING,
@@ -92,9 +95,10 @@ func TestBatchDurabilityRemoveRetriesPastLongSharingViolation(t *testing.T) {
 }
 
 // TestBatchJournalReadsRetryPastLongSharingViolation holds the journal the way
-// a scanner or a replace in progress does: nobody else may open the file. A
-// status request reads the manifest and a rollback the backups; both must wait
-// for the release instead of failing.
+// a replace in progress does: with delete access, sharing everything. Go does
+// not share deletion when it opens a file, so a plain read fails until the
+// handle is closed. A status request reads the manifest and a rollback the
+// backups; both must wait for the release instead of failing.
 func TestBatchJournalReadsRetryPastLongSharingViolation(t *testing.T) {
 	t.Setenv(batchTransactionDirEnv, t.TempDir())
 	receipt := batchTransactionReceipt{
@@ -122,17 +126,15 @@ func TestBatchJournalReadsRetryPastLongSharingViolation(t *testing.T) {
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			h := openBatchFileSharing(t, tc.path, 0)
-			var released sync.WaitGroup
-			released.Add(1)
-			go func() {
-				defer released.Done()
-				time.Sleep(350 * time.Millisecond)
-				_ = syscall.CloseHandle(h)
-			}()
-			ok, err := tc.read()
-			released.Wait()
-			if err != nil || !ok {
+			h := openBatchFile(t, tc.path, windows.DELETE,
+				syscall.FILE_SHARE_READ|syscall.FILE_SHARE_WRITE|syscall.FILE_SHARE_DELETE)
+			release := sync.OnceFunc(func() { _ = syscall.CloseHandle(h) })
+			t.Cleanup(release)
+			if _, err := os.ReadFile(tc.path); !errors.Is(err, windows.ERROR_SHARING_VIOLATION) {
+				t.Fatalf("a plain read of the held file = %v, want a sharing violation", err)
+			}
+			time.AfterFunc(350*time.Millisecond, release)
+			if ok, err := tc.read(); err != nil || !ok {
 				t.Fatalf("read past a transient hold: ok=%v, err=%v", ok, err)
 			}
 		})
