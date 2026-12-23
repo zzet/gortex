@@ -92,6 +92,29 @@ func TestAffectedBy_HeaderEdit(t *testing.T) {
 			},
 		},
 		{
+			name: "python optional return", def: "a.py", caller: "b.py",
+			before: "class Loader:\n    def load(self) -> B | None:\n        return a\n",
+			call:   "from a import Loader\n\ndef run(l: Loader):\n    return l.load()\n",
+			quiet: map[string]string{
+				"spacing": "class Loader:\n    def load(self) -> B|None:\n        return a\n",
+			},
+			loud: map[string]string{
+				"return": "class Loader:\n    def load(self) -> C | None:\n        return a\n",
+			},
+		},
+		{
+			// The script's functions are stored with the language vue.
+			name: "vue", def: "a.vue", caller: "b.ts",
+			before: "<script lang=\"ts\">\nexport function load(id: string, n = 1) { return id }\n</script>\n",
+			call:   "import { load } from './a.vue'\n\nexport function run() { return load('1') }\n",
+			quiet: map[string]string{
+				"rename": "<script lang=\"ts\">\nexport function load(key: string, n = 1) { return key }\n</script>\n",
+			},
+			loud: map[string]string{
+				"count": "<script lang=\"ts\">\nexport function load(id: string) { return id }\n</script>\n",
+			},
+		},
+		{
 			name: "javascript", def: "a.js", caller: "b.js",
 			before: "export function load(a, b = 1) { return a }\n",
 			call:   "import { load } from './a.js'\n\nexport function run() { return load(1) }\n",

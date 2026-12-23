@@ -484,7 +484,7 @@ func symbolShapeFromAdjacency(n *graph.Node, adj symbolShapeAdjacency) string {
 		b.WriteString(strconv.Itoa(metaToInt(count)))
 		if returnType, _ := n.Meta["return_type"].(string); returnType != "" {
 			b.WriteString("|rt:")
-			b.WriteString(returnType)
+			b.WriteString(withoutSpace(returnType))
 		}
 	} else if sig, _ := n.Meta["signature"].(string); sig != "" {
 		b.WriteString(sig)
@@ -534,7 +534,7 @@ func symbolShapeFromAdjacency(n *graph.Node, adj symbolShapeAdjacency) string {
 		if t, ok := p.Meta["type"].(string); ok {
 			ps.typ = t
 			if headerSignature {
-				ps.typ = strings.Join(strings.Fields(t), "")
+				ps.typ = withoutSpace(t)
 			}
 		}
 		if _, ok := p.Meta["variadic"]; ok {
@@ -598,6 +598,11 @@ func symbolShapeFromAdjacency(n *graph.Node, adj symbolShapeAdjacency) string {
 	}
 	writeReExportShape(&b, n, adj)
 	return b.String()
+}
+
+// withoutSpace drops the spacing of a type, which is stored as written.
+func withoutSpace(typ string) string {
+	return strings.Join(strings.Fields(typ), "")
 }
 
 // writeReExportShape folds where a re-exported name comes from into its shape:

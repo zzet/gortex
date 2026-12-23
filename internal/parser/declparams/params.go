@@ -70,9 +70,16 @@ var scriptFrames = [][2]string{
 	{"class _ {", "}"},
 }
 
+var typeScript = language{
+	typescript.GetLanguage, append(scriptFrames[:len(scriptFrames):len(scriptFrames)], [2]string{"type _ = ", ""}), scriptContainers, readScript,
+}
+
 var languages = map[string]language{
 	"javascript": {javascript.GetLanguage, scriptFrames, scriptContainers, readScript},
-	"typescript": {typescript.GetLanguage, append(scriptFrames[:len(scriptFrames):len(scriptFrames)], [2]string{"type _ = ", ""}), scriptContainers, readScript},
+	"typescript": typeScript,
+	// The functions of an embedded script are stored with the language of
+	// their host file. TypeScript's grammar reads JavaScript headers too.
+	"vue": typeScript, "svelte": typeScript, "astro": typeScript,
 	"python": {python.GetLanguage, [][2]string{
 		{"", ": pass"}, {"", " pass"}, {"", ""}, {"def ", ": pass"}, {"def _", ": pass"},
 	}, set("module", "decorated_definition"), readPython},

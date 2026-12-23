@@ -28,6 +28,7 @@ func TestVerifyChanges_ExtractedSignature(t *testing.T) {
 		{"typescript object arrow", "a.ts", "export const api = { load: (id: string) => id }", "api.load", "load: (id: string) =>", "api.load: (id: string, x: A) =>", "1 to 2", ts},
 		{"typescript class method", "a.ts", "export class A { load(id: string): void {} }", "load", "load(id: string): void", "load(id: string, x: A): void", "1 to 2", ts},
 		{"typescript interface method", "a.ts", "export interface A { load(id: string): void }", "load", "load(id: string): void", "load(id: string, x: A): void", "1 to 2", ts},
+		{"vue function", "a.vue", "<script lang=\"ts\">\nexport function load(id: string, m: Map<string, number>): void {}\n</script>\n", "load", "function load(id: string, m: Map<string,number>): void", "function load(id: string, m: Map<string, number>, x: A): void", "2 to 3", languages.NewVueExtractor()},
 		{"javascript function", "a.js", "function load(id, n) {}", "load", "function load(id, n)", "function load(id, n, x)", "2 to 3", js},
 		{"javascript arrow", "a.js", "const load = (id, n) => n", "load", "const load = (id, n) =>", "const load = (id, n, x) =>", "2 to 3", js},
 		{"javascript object method", "a.js", "const api = { load(id) { return id } }", "api.load", "load(id)", "load(id, x)", "1 to 2", js},

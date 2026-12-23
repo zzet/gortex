@@ -65,6 +65,18 @@ func TestParse(t *testing.T) {
 	}
 }
 
+// Functions of an embedded script are stored with the language of its host.
+func TestParse_EmbeddedScript(t *testing.T) {
+	for _, lang := range []string{"vue", "svelte", "astro"} {
+		require.True(t, Supports(lang), lang)
+		for _, header := range []string{"function load(id, m: Map<string, number>)", "const load = (id, m) =>", "load = (id, m) =>", "async load({ id }, m)"} {
+			shape, ok := Parse(lang, header)
+			require.True(t, ok, header)
+			require.Len(t, shape.Params, 2, header)
+		}
+	}
+}
+
 func TestParse_Unknown(t *testing.T) {
 	for _, tc := range [][2]string{
 		{"python", ""},
