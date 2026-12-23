@@ -409,13 +409,15 @@ func (s *Store) buildKindGenerationIndexOnce(ctx context.Context) error {
 // lane (after the in-flight publishes and builds, so an interactive build is
 // not stalled behind it mid-write), holding the application writer. It skips
 // while a bulk window is open. The CREATE INDEX holds SQLite's write lock for
-// its whole duration; that is the one-time cost, logged with a heartbeat.
+// its whole duration; that is the one-time cost, logged with a heartbeat. Edge
+// rebinds wait for its end instead of being dropped (sqliteWriteGate.lockWithin).
 func (s *Store) buildLazyIndex(ctx context.Context, name, ddl string, state *atomic.Int32) error {
 	err := s.runMaintenance(ctx, maintenanceLazyIndex, true, func(ctx context.Context) error {
 		if err := s.writeMu.LockContext(ctx); err != nil {
 			return err
 		}
 		defer s.writeMu.Unlock()
+		defer s.writeMu.beginIndexBuild()()
 		if s.bulkConn != nil {
 			return fmt.Errorf("bulk window open")
 		}

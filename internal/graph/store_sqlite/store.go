@@ -3132,6 +3132,8 @@ const reindexChunkSize = 5000
 
 // errReindexWriterGateContended marks a reindex abandoned because the writer
 // gate stayed contended past its bounded window (see reindexEdgesSetOriented).
+// Without a limit from the caller, a window in which one of the store's own
+// index builds held the gate does not count (sqliteWriteGate.lockWithin).
 // It is recoverable by design -- the batch is dropped and its edges are rebound
 // by a later resolve pass -- so ReindexEdges swallows it instead of escalating
 // through panicOnFatal. The bounded gate exists precisely so a mandatory

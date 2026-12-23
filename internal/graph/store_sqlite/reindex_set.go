@@ -125,6 +125,9 @@ func (s *Store) reindexEdgesSetOrientedWithWindow(batch []graph.EdgeReindex, max
 // longer than one chunk: chunks were already committed independently, so no
 // caller could observe the batch as atomic, and each chunk re-reads the rows
 // it rewrites inside its own transaction.
+//
+// Without a caller's limit (maxWait <= 0) the chunk also waits out an index
+// build of the store itself (sqliteWriteGate.lockWithin).
 func (s *Store) reindexEdgesSetChunkWithWindow(chunk []graph.EdgeReindex, maxWait time.Duration) (sqliteReindexSetStats, error) {
 	var stats sqliteReindexSetStats
 	window := s.sqliteBusyRetryWindow()
@@ -135,10 +138,7 @@ func (s *Store) reindexEdgesSetChunkWithWindow(chunk []graph.EdgeReindex, maxWai
 			window = maxWait
 		}
 	}
-	gateCtx, cancelGate := context.WithTimeout(context.Background(), window)
-	gateErr := s.writeMu.LockContext(gateCtx)
-	cancelGate()
-	if gateErr != nil {
+	if gateErr := s.writeMu.lockWithin(window, maxWait <= 0); gateErr != nil {
 		// Wrap the recoverable sentinel so ReindexEdges can tell a contended
 		// gate (drop the batch, rebind later) apart from a fatal store error
 		// (panic). gateErr stays wrapped too, so callers still see the

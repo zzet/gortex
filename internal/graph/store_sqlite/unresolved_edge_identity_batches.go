@@ -163,10 +163,7 @@ func (s *Store) reindexUnresolvedEdgeTargetsOriented(
 		return stats, err
 	}
 
-	gateCtx, cancelGate := context.WithTimeout(context.Background(), s.sqliteBusyRetryWindow())
-	gateErr := s.writeMu.LockContext(gateCtx)
-	cancelGate()
-	if gateErr != nil {
+	if gateErr := s.writeMu.lockWithin(s.sqliteBusyRetryWindow(), true); gateErr != nil {
 		return stats, fmt.Errorf("%w: %w", errReindexWriterGateContended, gateErr)
 	}
 	defer s.writeMu.Unlock()
