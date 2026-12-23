@@ -506,6 +506,20 @@ type viewGenerationPinned interface {
 	ViewGeneration() int64
 }
 
+// layerStore is a store whose writes stay in a layer of its own over a base it
+// only reads. LayerOverFixedBase says no row of that base can change meanwhile.
+type layerStore interface {
+	LayerOverFixedBase() bool
+}
+
+// readsLiveBase reports whether g is a layer over rows a base mutation may be
+// replacing. A pass over it must not overlap one, or it could read a file that
+// is evicted but not written again yet.
+func readsLiveBase(g graph.Store) bool {
+	layer, ok := g.(layerStore)
+	return ok && !layer.LayerOverFixedBase()
+}
+
 // WritesBaseTopology reports whether writes through g can change what the
 // reach index describes.
 //
@@ -517,11 +531,18 @@ type viewGenerationPinned interface {
 // needs neither side of the gate — its own reads are generation-scoped, so it
 // observes nothing a base mutation can tear either.
 //
-// A store that reports no generation is treated as the base corpus. Taking the
-// gate for a mutation that did not need it costs concurrency; skipping it for
-// one that did costs correctness.
+// A layerStore writes only its own layer, which is no base row either. Whether
+// it still has to keep base mutations out depends on what it reads
+// (readsLiveBase).
+//
+// Any other store that reports no generation is treated as the base corpus.
+// Taking the gate for a mutation that did not need it costs concurrency;
+// skipping it for one that did costs correctness.
 func WritesBaseTopology(g graph.Store) bool {
 	if g == nil {
+		return false
+	}
+	if _, layer := g.(layerStore); layer {
 		return false
 	}
 	pinned, ok := g.(viewGenerationPinned)
@@ -537,10 +558,12 @@ func WritesBaseTopology(g graph.Store) bool {
 // mutation body itself invokes resolver methods that acquire the store's
 // non-reentrant ResolveMutex.
 //
-// A mutation that cannot reach the base corpus takes nothing and invalidates
-// nothing. The gates are process-global, so a generation-pinned build that held
-// them would serialise every unrelated store and pass in the daemon behind a
-// pass whose duration is its payload's, not the corpus's.
+// A mutation that cannot reach the base corpus invalidates nothing. It takes
+// nothing either, except over a live base (readsLiveBase): that one holds the
+// whole graph as a reader, so base mutations wait for it and it for them. The
+// gates are process-global, so a generation-pinned build that held them would
+// serialise every unrelated store and pass in the daemon behind a pass whose
+// duration is its payload's, not the corpus's.
 func BeginTopologyMutation(g graph.Store) func(changed bool) {
 	finish, _ := BeginTopologyMutationContext(context.Background(), g)
 	return finish
@@ -549,6 +572,13 @@ func BeginTopologyMutation(g graph.Store) func(changed bool) {
 // BeginTopologyMutationContext also lets a caller leave before admission
 // without registering a writer that might run after its request ends.
 func BeginTopologyMutationContext(ctx context.Context, g graph.Store) (func(changed bool), error) {
+	if readsLiveBase(g) {
+		release, ok := beginTopologyRead(ctx, nil)
+		if !ok {
+			return nil, ctx.Err()
+		}
+		return func(bool) { release() }, nil
+	}
 	if !WritesBaseTopology(g) {
 		return func(bool) {}, ctx.Err()
 	}
@@ -573,6 +603,10 @@ func BeginTopologyMutationContext(ctx context.Context, g graph.Store) (func(chan
 // frontier says edges anywhere may have moved: every record is invalidated and
 // the coupling forgotten.
 func BeginRepoTopologyMutation(g graph.Store, prefix string) func(changed bool, frontier []string) {
+	if readsLiveBase(g) {
+		finish := BeginTopologyMutation(g)
+		return func(changed bool, _ []string) { finish(changed) }
+	}
 	if !WritesBaseTopology(g) {
 		return func(bool, []string) {}
 	}
