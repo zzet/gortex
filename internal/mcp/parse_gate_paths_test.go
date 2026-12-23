@@ -47,8 +47,9 @@ func TestParseGateCoversEveryEditPath(t *testing.T) {
 	}
 }
 
-// allow_parse_errors still lets each path write, and moving a file that is
-// already broken is not refused: the move adds no parse errors.
+// allow_parse_errors still lets each path write and says so in the reply, and
+// moving a file that is already broken is not refused: the move adds no parse
+// errors.
 func TestParseGateOverrideAndMoves(t *testing.T) {
 	broken := "func Target() {}\nfunc broken( {\n"
 	for name, args := range map[string]map[string]any{
@@ -61,14 +62,35 @@ func TestParseGateOverrideAndMoves(t *testing.T) {
 			s, _, file, _ := setupOverlayServer(t)
 			before, err := os.ReadFile(file)
 			require.NoError(t, err)
+			args["output"] = map[string]any{"format": "json"}
 			res, err := s.handleFacade(t.Context(), "edit", makeReq("edit", args))
 			require.NoError(t, err)
 			require.False(t, res.IsError, toolResultText(res))
 			after, err := os.ReadFile(file)
 			require.NoError(t, err)
 			require.NotEqual(t, string(before), string(after))
+			var reply struct {
+				ParseGate json.RawMessage `json:"parse_gate"`
+			}
+			require.NoError(t, json.Unmarshal([]byte(toolResultText(res)), &reply), toolResultText(res))
+			gate := string(reply.ParseGate)
+			if name == "batch" {
+				require.Contains(t, gate, `"path":"target.go"`)
+			}
+			require.Contains(t, gate, `"overridden":true`)
 		})
 	}
+
+	t.Run("clean batch", func(t *testing.T) {
+		s, _, _, _ := setupOverlayServer(t)
+		res, err := s.handleFacade(t.Context(), "edit", makeReq("edit", map[string]any{
+			"operation": "batch", "options": map[string]any{"allow_parse_errors": true}, "output": map[string]any{"format": "json"},
+			"changes": []any{map[string]any{"op": "edit_file", "path": "target.go", "old_string": "func Target() {}", "new_string": "func Target() { _ = 1 }"}}}))
+		require.NoError(t, err)
+		text := toolResultText(res)
+		require.Contains(t, text, `"status":"committed"`)
+		require.NotContains(t, text, "parse_gate", "only files the override let through are listed")
+	})
 
 	t.Run("move", func(t *testing.T) {
 		s, dir, _, _ := setupOverlayServer(t)
