@@ -80,6 +80,13 @@ type storeCore struct {
 	firstIndexDrainsMu sync.Mutex
 	firstIndexDrains   map[string]graph.FirstIndexDrain
 
+	// repoWork mirrors generation zero's repo_work_outstanding rows. Loaded at
+	// Open and updated after every committed write, purge and rekey, all of
+	// which hold writeMu; readers take only repoWorkMu, so a status path never
+	// queries SQL for them (repo_work_outstanding.go).
+	repoWorkMu sync.Mutex
+	repoWork   map[repoWorkKey]graph.RepoWork
+
 	// baseFTSPages retains only exact ranked rows keyed by same-transaction
 	// global FTS state and mutable base ownership revision.
 	baseFTSPages symbolFTSPageCache
@@ -130,12 +137,21 @@ type storeCore struct {
 	// checkpoint before any of them touches the physical writer. It lives on
 	// the shared core so every AtGeneration handle sees one token.
 	backgroundCheckpoint backgroundCheckpointCoordination
-	// The interactive and background readers have separate connection limits.
+	// Interactive, background and catalog readers have separate connection limits.
 	// The writer remains capped at one. Memory stores share one max-one
 	// handle because independent :memory: connections see different databases.
 	db           *sql.DB
 	backgroundDB *sql.DB
+	catalogDB    *sql.DB
 	writerDB     *sql.DB
+	// Shared across the base handle and every generation.
+	catalogReadEpoch  atomic.Uint64
+	catalogRootCache  catalogReadCache[catalogRootKey, []Checkout]
+	catalogGraphCache catalogReadCache[string, []DedicatedGraph]
+	catalogRouteCache catalogReadCache[string, catalogRouteResult]
+	// previewRank is the long-lived graph-preview ranking connection
+	// (graph_preview_conn.go), opened on first use and closed with the store.
+	previewRank previewRankPool
 
 	// readGate is the common admission point of the on-disk reader pools (nil for
 	// in-memory stores, whose single pool has no WAL). The bounded WAL reclaim
@@ -145,6 +161,8 @@ type storeCore struct {
 	// walReclaim holds the reclaim's counters (WALReclaimStats).
 	walReclaim walReclaimState
 	walPassive walPassiveState
+	// Last successful maintenance observation. Status must not issue PRAGMAs.
+	freelistSample atomic.Pointer[FreelistSample]
 	// walCopy is the reclaim copy's budget and counters (wal_copy_pause.go).
 	walCopy walCopyState
 	// walBound holds background writers at the write gate while the reclaim
@@ -591,6 +609,9 @@ type storeCore struct {
 	denseIndexesMissing atomic.Pointer[[]bulkDroppableIndex]
 
 	// Prepared statements (compiled once in Open, closed in Close).
+	stmtRefViewAdmission    *sql.Stmt
+	stmtAdoptRefView        *sql.Stmt
+	stmtSupersedeRefView    *sql.Stmt
 	stmtInsertNode          *sql.Stmt
 	stmtGetNode             *sql.Stmt
 	stmtGetNodeByQual       *sql.Stmt
@@ -881,11 +902,22 @@ var ErrSchemaRebuildRequired = errors.New("store_sqlite: on-disk schema is incom
 // defaults (currentSchemaVersion, schemaMigrations) and the WithRebuild flag.
 const (
 	// Each reader can map a SQLite window and grow its own page cache.
-	// Bound both classes and expire connections after a quiet period.
+	// Bound each pool and expire connections after a quiet period.
 	sqliteMaxOpenConns           = 8
 	sqliteBackgroundMaxOpenConns = 2
+	sqliteCatalogMaxOpenConns    = 2
 	sqliteReaderMaxIdleTime      = 5 * time.Minute
 )
+
+// catalogReadDB returns the dedicated metadata reader pool so checkout/catalog
+// lookups never queue behind long interactive graph queries. In-memory and
+// lightweight stores share one handle.
+func (s *Store) catalogReadDB() *sql.DB {
+	if s.catalogDB != nil {
+		return s.catalogDB
+	}
+	return s.db
+}
 
 func openWith(path string, current int, migrations []schemaMigration, allowRebuild bool) (*Store, error) {
 	return openStore(path, current, migrations, openOptions{allowRebuild: allowRebuild})
@@ -1009,6 +1041,10 @@ func openStore(path string, current int, migrations []schemaMigration, o openOpt
 		_ = db.Close()
 		return nil, fmt.Errorf("sqlite schema: %w", err)
 	}
+	if err := ensureBareOwnerTargetIntent(db); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("sqlite bare owner journal: %w", err)
+	}
 	// Add the promoted node columns to databases created before they
 	// existed (CREATE TABLE IF NOT EXISTS won't alter an existing table).
 	// Must run before prepare(), whose node INSERT references the promoted
@@ -1112,11 +1148,11 @@ func openStore(path string, current int, migrations []schemaMigration, o openOpt
 		}
 	}
 
-	readDB, backgroundDB := db, db
+	readDB, backgroundDB, catalogDB := db, db, db
 	opened := false
 	defer func() {
 		if !opened {
-			_ = closeSQLitePools(readDB, backgroundDB, db)
+			_ = closeSQLitePools(readDB, backgroundDB, catalogDB, db)
 		}
 	}()
 	var readGate *sqliteReadGate
@@ -1136,6 +1172,10 @@ func openStore(path string, current int, migrations []schemaMigration, o openOpt
 		if err != nil {
 			return nil, fmt.Errorf("sqlite open background read pool: %w", err)
 		}
+		catalogDB, err = openReadPool(path, readGate, sqliteCatalogMaxOpenConns)
+		if err != nil {
+			return nil, fmt.Errorf("sqlite open catalog read pool: %w", err)
+		}
 	}
 
 	// The handle openWith returns owns the core: it is the only one allowed to
@@ -1143,7 +1183,7 @@ func openStore(path string, current int, migrations []schemaMigration, o openOpt
 	// AtGeneration share this core and leave teardown to this one.
 	s := &Store{
 		storeCore: &storeCore{
-			db: readDB, backgroundDB: backgroundDB, writerDB: db,
+			db: readDB, backgroundDB: backgroundDB, catalogDB: catalogDB, writerDB: db,
 			readGate: readGate, dbPath: path, wiped: didWipe,
 		},
 		ownsCore: true,
@@ -1158,13 +1198,16 @@ func openStore(path string, current int, migrations []schemaMigration, o openOpt
 	if err := s.initAnalysisGenerationState(); err != nil {
 		return nil, fmt.Errorf("sqlite analysis generation state: %w", err)
 	}
+	if err := s.loadRepoWork(); err != nil {
+		return nil, fmt.Errorf("sqlite load work-outstanding records: %w", err)
+	}
 	if err := s.prepare(); err != nil {
 		return nil, fmt.Errorf("sqlite prepare: %w", err)
 	}
 	watchHolds(s.storeCore)
 	// A populated store opened without planner statistics would plan blind
 	// until its next cold bulk load; backfill sqlite_stat1 once here. The
-	// repair ran on a writer connection, so both reader pools are recycled
+	// repair ran on a writer connection, so all reader pools are recycled
 	// to see the new statistics (see recycleStatsReadPools), and the
 	// freshness ledger is stamped so the first runtime check does not pay a
 	// second ANALYZE for statistics that were just rebuilt.
@@ -1643,15 +1686,16 @@ func (s *walCheckpointSchedule) attempt(now time.Time, walPath string, checkpoin
 
 // attemptYielding is attempt with the build lane consulted (see
 // checkpoint_cycle_yield.go): a due attempt is deferred — without backoff,
-// to the next poll — while a mutation cycle holds the lane, until the
-// deferral bound passes with the WAL above its threshold, when one forced
-// (non-yielding) PASSIVE runs. An attempt a cycle cut short counts toward the
-// same bound and does not back off either.
+// to the next poll — while a mutation cycle holds the lane, until the lane
+// has kept it off for the bound without WAL progress and the WAL is above its
+// threshold, when one forced (non-yielding, writer-free, paced) PASSIVE runs,
+// even over the reclaim's threshold. An attempt a cycle cut short counts
+// toward the same bound and does not back off either.
 func (s *walCheckpointSchedule) attemptYielding(now time.Time, walPath string, lane cycleLane, checkpoint func(forced bool) (complete, retry bool)) bool {
 	if now.Before(s.nextPeriodic) && !s.gate.due(now, walPath) {
 		return false
 	}
-	if owned, policyBytes, threshold := lane.reclaimOwner(walPath); owned {
+	if owned, policyBytes, threshold := lane.reclaimOwner(walPath); owned && !s.cycle.starvedPast(now, lane) {
 		if s.passive != nil {
 			s.passive.update(func(st *WALPassiveStats) { st.StoodAsideReclaim++; st.LastOutcome = "stood_aside_reclaim" })
 		}
@@ -1662,7 +1706,7 @@ func (s *walCheckpointSchedule) attemptYielding(now time.Time, walPath string, l
 		// the copy.
 		return false
 	}
-	run, forced := s.cycle.decide(now, lane.busy(), lane.maxDeferral, func() bool { return s.gate.over(walPath) })
+	run, forced := s.cycle.decide(now, lane.busy(), lane.maxDeferral, lane.progressMark, func() bool { return s.gate.over(walPath) })
 	if !run {
 		lane.noteDeferral()
 		if s.passive != nil {
@@ -2067,6 +2111,9 @@ func (s *Store) Close() (closeErr error) {
 	// on a goroutine no caller holds. stopMaintenanceLane cancels it and waits
 	// for it under its own bound.
 	s.stopMaintenanceLane()
+	// Close the preview ranking pool before the final WAL checkpoint so no late
+	// preview read can open and pin the log during teardown.
+	previewErr := s.previewRank.close()
 	emitGenerationInvalidation(GenerationInvalidation{
 		StoreCore: s.CoreIdentity(),
 		Kind:      GenerationInvalidationStoreClosed,
@@ -2126,6 +2173,7 @@ func (s *Store) Close() (closeErr error) {
 		log.Printf("store_sqlite: close checkpoint skipped policy=skip wal_bytes=%d", walFileSize(s.dbPath+"-wal"))
 	}
 	stmts := []*sql.Stmt{
+		s.stmtRefViewAdmission, s.stmtAdoptRefView, s.stmtSupersedeRefView,
 		s.stmtInsertNode, s.stmtGetNode, s.stmtGetNodeByQual,
 		s.stmtFindByName, s.stmtFindByNameInRepo,
 		s.stmtFileNodes, s.stmtRepoNodes,
@@ -2148,7 +2196,7 @@ func (s *Store) Close() (closeErr error) {
 			_ = st.Close()
 		}
 	}
-	return errors.Join(bulkErr, checkpointErr, closeSQLitePools(s.db, s.backgroundDB, s.writerDB))
+	return errors.Join(bulkErr, checkpointErr, previewErr, closeSQLitePools(s.db, s.backgroundDB, s.catalogDB, s.writerDB))
 }
 
 const (
@@ -2242,6 +2290,10 @@ func (s *Store) prepare() error {
 		prepOn(s.writerDB, out, q)
 	}
 
+	prepWrite(&s.stmtRefViewAdmission, refViewAdmissionSQL)
+	prepWrite(&s.stmtAdoptRefView, adoptRefViewSQL)
+	prepWrite(&s.stmtSupersedeRefView, supersedeRefViewSQL)
+
 	// The insert list leads with view_gen; the read list does not, because a
 	// scanned row becomes a graph.Node, which carries no generation.
 	const nodeCols = lookupNodeCols
@@ -2295,16 +2347,7 @@ func (s *Store) prepare() error {
 
 	prep(&s.stmtRepoStatsNodes,
 		`SELECT repo_prefix, kind, language, COUNT(*) FROM nodes WHERE repo_prefix <> '' AND view_gen = ? GROUP BY repo_prefix, kind, language`)
-	// The nodes-edges endpoint JOINs pair generations in the ON clause and
-	// bind the pair once in the WHERE. Without the pairing an edge in this
-	// generation could be attributed to a repository through a node of
-	// another, and the row would count twice as generations accumulate.
-	prep(&s.stmtRepoStatsEdges,
-		`SELECT n.repo_prefix, COUNT(*)
-		 FROM edges e
-		 JOIN nodes n ON n.id = e.from_id AND n.view_gen = e.view_gen
-		 WHERE n.repo_prefix <> '' AND e.view_gen = ?
-		 GROUP BY n.repo_prefix`)
+	prep(&s.stmtRepoStatsEdges, baseRepoStatsEdgesSQL)
 	prep(&s.stmtRepoNodeCount,
 		`SELECT COUNT(*) FROM nodes WHERE repo_prefix = ? AND view_gen = ?`)
 	// Select the repository's source IDs before counting edges. A flat join
@@ -2319,12 +2362,7 @@ func (s *Store) prepare() error {
 		 )`)
 	prep(&s.stmtAllRepoCountsNodes,
 		`SELECT repo_prefix, COUNT(*) FROM nodes WHERE repo_prefix <> '' AND view_gen = ? GROUP BY repo_prefix`)
-	prep(&s.stmtAllRepoCountsEdges,
-		`SELECT n.repo_prefix, COUNT(*)
-		 FROM edges e
-		 JOIN nodes n ON n.id = e.from_id AND n.view_gen = e.view_gen
-		 WHERE n.repo_prefix <> '' AND e.view_gen = ?
-		 GROUP BY n.repo_prefix`)
+	prep(&s.stmtAllRepoCountsEdges, generationRepoStatsEdgesSQL)
 	// The counters the indexer persists on the way in. repo_index_state is
 	// WITHOUT ROWID, so its primary key IS the table: this reads one row per
 	// tracked repo with no scan of nodes or edges.
@@ -3688,7 +3726,7 @@ func (s *Store) RepoStatsContext(ctx context.Context) (map[string]graph.GraphSta
 	}
 	_ = rows.Close()
 
-	rows, err = s.stmtRepoStatsEdges.QueryContext(ctx, s.viewGen)
+	rows, err = s.repoEdgeCountsStmt(ctx).QueryContext(ctx, s.viewGen)
 	if err != nil {
 		return nil, err
 	}
@@ -3873,6 +3911,46 @@ func repoMemEstimateFor(nodeCount, edgeCount int) graph.RepoMemoryEstimate {
 	}
 }
 
+// The always-live repo/kind index includes the WITHOUT ROWID primary key.
+// Driving from it groups in repo order and seeks outgoing edges, avoiding a
+// wide node lookup per edge and a temporary GROUP BY tree. Leave the edge
+// index unpinned so the prepared statement survives bulk index drops;
+// repoEdgeCountsStmt selects it only while a generation-first adjacency key
+// is present.
+const baseRepoStatsEdgesSQL = `SELECT n.repo_prefix, COUNT(*)
+	FROM nodes n INDEXED BY nodes_by_repo_kind
+	CROSS JOIN edges e ON n.id = e.from_id AND n.view_gen = e.view_gen
+	WHERE n.repo_prefix > '' AND n.view_gen = ?
+	GROUP BY n.repo_prefix`
+
+// A small overlay should not scan all generations of the repo/kind index.
+const generationRepoStatsEdgesSQL = `SELECT n.repo_prefix, COUNT(*)
+	FROM edges e JOIN nodes n ON n.id = e.from_id AND n.view_gen = e.view_gen
+	WHERE n.repo_prefix <> '' AND e.view_gen = ?
+	GROUP BY n.repo_prefix`
+
+func (s *Store) repoEdgeCountsStmt(ctx context.Context) *sql.Stmt {
+	// The repo-leading scan visits nodes in every generation. Use it only
+	// when base has edges, there are at least as many base edges as nodes
+	// to visit, and a generation-first outgoing edge index exists (without
+	// one, stale stats can turn the join into a nested generation scan).
+	// The counters choose the plan only; both statements count exact rows.
+	if s.viewGen == baseViewGeneration && s.rowCountersReady.Load() {
+		var dense bool
+		err := s.db.QueryRowContext(ctx, `SELECT edges > 0
+			AND edges >= (SELECT SUM(nodes) FROM `+rowCountsTable+`)
+			AND EXISTS(SELECT 1 FROM sqlite_schema WHERE type = 'index' AND tbl_name = 'edges'
+				AND name IN ('edges_by_from', 'edges_by_from_line', 'edges_by_from_line_kind'))
+			FROM `+rowCountsTable+` WHERE view_gen = ?`, s.viewGen).Scan(&dense)
+		if isNoSuchTableErr(err) {
+			s.rowCountersReady.Store(false)
+		} else if err == nil && dense {
+			return s.stmtRepoStatsEdges
+		}
+	}
+	return s.stmtAllRepoCountsEdges
+}
+
 // ScanRepoMemoryEstimates recomputes the per-repo estimates from the stored
 // nodes and edges, ignoring the persisted counters. This is the expensive
 // path AllRepoMemoryEstimates used to be: on a 9.4 GB store it is tens of
@@ -3887,7 +3965,7 @@ func (s *Store) ScanRepoMemoryEstimates(ctx context.Context) (map[string]graph.R
 	if err != nil {
 		return nil, err
 	}
-	edges, err := s.scanRepoCounts(ctx, s.stmtAllRepoCountsEdges)
+	edges, err := s.scanRepoCounts(ctx, s.repoEdgeCountsStmt(ctx))
 	if err != nil {
 		return nil, err
 	}
@@ -4001,9 +4079,10 @@ func panicOnFatal(err error) {
 	if errors.Is(err, sql.ErrConnDone) || isStoreClosedErr(err) {
 		return
 	}
-	// Keep sealed lifecycle refusals and actual SQLite-full failures typed so
-	// index/build recovery recognizes them without absorbing other panics.
-	if errors.Is(err, ErrPayloadGenerationSealed) || isSQLiteFullFailure(err) {
+	// Keep sealed lifecycle refusals and actual SQLite full-volume and I/O
+	// failures typed so index/build and watcher recovery recognize them
+	// without absorbing other panics. A full disk can surface as either code.
+	if errors.Is(err, ErrPayloadGenerationSealed) || isSQLiteFullFailure(err) || isSQLiteIOFailure(err) {
 		panic(&StorageError{err: err})
 	}
 	panic(fmt.Errorf("store_sqlite: %w", err))

@@ -1,11 +1,14 @@
 package platform
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 func TestReplaceFileReplacesAnExistingDestination(t *testing.T) {
@@ -259,5 +262,84 @@ func TestClaimFileRefusesAHeldClaim(t *testing.T) {
 	release()
 	if !ClaimFile(path) {
 		t.Fatal("a released claim was not reclaimable")
+	}
+}
+
+func TestReplaceFileClassifiesExhaustedTransientErrors(t *testing.T) {
+	sharingErr := errors.New("The process cannot access the file because it is being used by another process.")
+	accessDeniedErr := errors.New("Access is denied.")
+	classify := func(err error) transientFileErrorKind {
+		switch {
+		case errors.Is(err, sharingErr):
+			return transientFileErrorSharing
+		case errors.Is(err, accessDeniedErr):
+			return transientFileErrorAccessDenied
+		default:
+			return transientFileErrorNone
+		}
+	}
+
+	var attempts int
+	err := replaceFileWith(func() error {
+		attempts++
+		return sharingErr
+	}, "/tmp/target.go", classify, 25*time.Millisecond, 5*time.Millisecond, 10*time.Millisecond)
+	if err == nil {
+		t.Fatal("expected error when sharing violation persists")
+	}
+	if attempts < 2 {
+		t.Fatalf("expected retries before failing, got %d attempt(s)", attempts)
+	}
+	if !errors.Is(err, ErrSharingViolation) {
+		t.Fatalf("expected ErrSharingViolation, got %v", err)
+	}
+	if !errors.Is(err, sharingErr) {
+		t.Fatalf("expected underlying error to remain wrapped, got %v", err)
+	}
+	if !strings.Contains(strings.ToLower(err.Error()), "sharing violation") {
+		t.Fatalf("error must name sharing violation, got %q", err.Error())
+	}
+	if !strings.Contains(err.Error(), "another handle") {
+		t.Fatalf("error must name another handle, got %q", err.Error())
+	}
+
+	attempts = 0
+	err = replaceFileWith(func() error {
+		attempts++
+		return accessDeniedErr
+	}, "/tmp/target.go", classify, 25*time.Millisecond, 5*time.Millisecond, 10*time.Millisecond)
+	if err == nil {
+		t.Fatal("expected error when access denied persists")
+	}
+	if attempts < 2 {
+		t.Fatalf("ERROR_ACCESS_DENIED must still retry, got %d attempt(s)", attempts)
+	}
+	if errors.Is(err, ErrSharingViolation) {
+		t.Fatalf("ERROR_ACCESS_DENIED must not be wrapped as ErrSharingViolation: %v", err)
+	}
+	if !errors.Is(err, accessDeniedErr) {
+		t.Fatalf("expected underlying access denied error to remain wrapped, got %v", err)
+	}
+	if !strings.Contains(err.Error(), "access denied after retrying") {
+		t.Fatalf("expected access denied retry message, got %q", err.Error())
+	}
+	if !strings.Contains(err.Error(), "held open, pending deletion, or read-only") {
+		t.Fatalf("expected possible causes in access denied message, got %q", err.Error())
+	}
+
+	nonTransient := errors.New("file not found")
+	attempts = 0
+	err = replaceFileWith(func() error {
+		attempts++
+		return nonTransient
+	}, "/tmp/target.go", classify, 25*time.Millisecond, 5*time.Millisecond, 10*time.Millisecond)
+	if attempts != 1 {
+		t.Fatalf("non-transient error must not retry, got %d attempts", attempts)
+	}
+	if errors.Is(err, ErrSharingViolation) {
+		t.Fatalf("non-transient error must not wrap ErrSharingViolation: %v", err)
+	}
+	if !errors.Is(err, nonTransient) {
+		t.Fatalf("expected underlying error, got %v", err)
 	}
 }

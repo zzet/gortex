@@ -130,7 +130,7 @@ func runKimiPreToolUse(toolName string, toolInput map[string]any, sessionID stri
 		CWD:           loadHookCWD(),
 		SessionID:     sessionID,
 	}
-	result := applyMode(input, false, mode, enrich(input, port))
+	result := mode.evaluateToolCall(input, false, port)
 	if result.deny {
 		emitKimiDeny(result.reason)
 		return

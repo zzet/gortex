@@ -1,9 +1,10 @@
+//go:build !gortex_mcp_sharded || gortex_mcp_shard1
+
 package mcp
 
 import (
 	"os"
 	"path/filepath"
-	"regexp"
 	"sort"
 	"strings"
 	"testing"
@@ -31,13 +32,6 @@ import (
 // does not link the server (a hook talks over a socket; keeping it free of
 // internal/mcp is what allows a slim hook client). Reading the hook sources as
 // text introduces no such dependency in either direction.
-
-// hookToolCallSite matches the two shapes a hook uses to name a tool: the
-// shared dispatcher — callServerTool(port, "name", args) — and the raw
-// tools/call frame's "name" member.
-var hookToolCallSite = regexp.MustCompile(
-	`callServerTool[A-Za-z]*\([^,]+,\s*"([a-z][a-z0-9_]*)"|"name":\s*"([a-z][a-z0-9_]*)"`,
-)
 
 // hookDispatchedToolNames reads the non-test sources of internal/hooks and
 // returns every tool name a hook asks the daemon to run, mapped to the files

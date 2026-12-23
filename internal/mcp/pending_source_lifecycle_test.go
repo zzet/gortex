@@ -1,3 +1,5 @@
+//go:build !gortex_mcp_sharded || gortex_mcp_shard1
+
 package mcp
 
 import (
@@ -14,23 +16,6 @@ import (
 	"github.com/zzet/gortex/internal/indexer"
 	"github.com/zzet/gortex/internal/reconcile"
 )
-
-// Test-only accessor: read version counts under the same lock order as the
-// registry rather than exposing mutable maps to concurrent lifecycle tests.
-func pendingSourceVersionCount(s *Server, checkoutID string) int {
-	p := &s.pendingSourceFiles
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	count := 0
-	for _, record := range p.versions {
-		record.mu.RLock()
-		if record.checkoutID == checkoutID {
-			count++
-		}
-		record.mu.RUnlock()
-	}
-	return count
-}
 
 func TestPendingSourceRegistryExpiryRacesRebindingAndRefresh(t *testing.T) {
 	for range 25 {
@@ -69,29 +54,12 @@ func TestPendingSourceRegistryExpiryRacesRebindingAndRefresh(t *testing.T) {
 	}
 }
 
-// Leave the commit pending while its ticket has already failed. Recovery must
-// consume that ticket's evidence without relying on a later registry sweep.
-func unobservedFailedSource(s *Server, checkoutID, incarnation, path string, generation uint64) (*mutationCommitRecord, *mutationReceipt) {
-	ctx := context.WithValue(context.Background(), checkoutMutationContextKey{}, &checkoutMutationState{
-		checkoutID: checkoutID, incarnation: incarnation,
-	})
-	record := s.beginMutationCommit(ctx, "edit", "", "", filepath.Base(path), path)
-	record.markCommitted("bytes", 5)
-	id := fmt.Sprintf("mutation-%d", mutationReceiptSequence.Add(1))
-	receipt := pendingFreshnessReceipt(s, id, "fixture", path, generation)
-	receipt.checkoutID, receipt.checkoutIncarnation = checkoutID, incarnation
-	receipt.checkoutScoped = checkoutID != ""
-	record.recordGraph(checkoutOutcome(record, mutationReindexOutcome{Pending: true, Receipt: id}))
-	completeFreshnessReceipt(receipt, indexer.MutationResult{RequestedGeneration: generation, Err: context.DeadlineExceeded})
-	return record, receipt
-}
-
 func TestPendingSourceRegistryRecoveryRetiresAtResolution(t *testing.T) {
 	t.Run("supersession only captures older failed receipts", func(t *testing.T) {
 		s := &Server{}
 		old, _ := unobservedFailedSource(s, "", "", "/fixture/file.go", 4)
 		newer, receipt := unobservedFailedSource(s, "", "", "/fixture/file.go", 12)
-		s.resolveSupersededFailedReceipts("/fixture/file.go", 9, indexer.MutationResult{Reindexed: true, AppliedGeneration: 9})
+		s.resolveSupersededFailedReceipts(&mutationReceipt{path: "/fixture/file.go", generation: 9}, indexer.MutationResult{Reindexed: true, AppliedGeneration: 9})
 		require.NotContains(t, s.pendingSourceFiles.versions, old.id)
 		require.Contains(t, s.pendingSourceFiles.versions, newer.id, "a later failed ticket was not resolved by this success")
 		require.Equal(t, 1, pendingSourceVersionCount(s, ""))

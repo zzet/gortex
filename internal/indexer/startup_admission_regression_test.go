@@ -1,3 +1,5 @@
+//go:build !gortex_indexer_sharded || gortex_indexer_shard1
+
 package indexer
 
 import (
@@ -398,7 +400,7 @@ func TestViewBuildGateRefusesMarkFromBeforeReset(t *testing.T) {
 func TestStartupAdmissionResetWakeKeepsIneligibleCoordinatorDeferred(t *testing.T) {
 	f := newStartupAdmissionFixture(t) // B's base never published.
 
-	synctest.Test(t, func(t *testing.T) {
+	f.bubble(t, func(t *testing.T) {
 		gate := NewViewBuildGate()
 		b := f.coordinator(t, f.b, gate)
 		b.Signal("checkout registered")
@@ -512,7 +514,7 @@ func TestStartupAdmissionAdmittedIdleCoordinatorSeesRevocation(t *testing.T) {
 	f := newStartupAdmissionFixture(t)
 	f.publishRealBase(t, f.a)
 
-	synctest.Test(t, func(t *testing.T) {
+	f.bubble(t, func(t *testing.T) {
 		gate := NewViewBuildGate()
 		a := f.coordinator(t, f.a, gate)
 		synctest.Wait()
@@ -549,7 +551,7 @@ func TestStartupAdmissionRevocationBeforeLaneDefersCycle(t *testing.T) {
 	f := newStartupAdmissionFixture(t)
 	f.publishRealBase(t, f.a)
 
-	synctest.Test(t, func(t *testing.T) {
+	f.bubble(t, func(t *testing.T) {
 		gate := NewViewBuildGate()
 		a := f.coordinator(t, f.a, gate)
 		synctest.Wait()
@@ -585,7 +587,7 @@ func TestStartupAdmissionRevocationBeforeLaneDefersCycle(t *testing.T) {
 func TestStartupAdmissionQueuedCycleYieldsToSourceMutation(t *testing.T) {
 	f := newStartupAdmissionFixture(t)
 	f.publishRealBase(t, f.a)
-	synctest.Test(t, func(t *testing.T) {
+	f.bubble(t, func(t *testing.T) {
 		gate := NewViewBuildGate()
 		a := f.coordinator(t, f.a, gate)
 		synctest.Wait()
@@ -619,7 +621,7 @@ func TestStartupAdmissionQueuedCycleYieldsToSourceMutation(t *testing.T) {
 func TestStartupAdmissionEarlyGrantRefusesUnpublishedBase(t *testing.T) {
 	f := newStartupAdmissionFixture(t) // B's base never published.
 
-	synctest.Test(t, func(t *testing.T) {
+	f.bubble(t, func(t *testing.T) {
 		gate := NewViewBuildGate()
 		require.True(t, gate.MarkFamilyReady(f.b.familyID, gate.FamilyReadinessEpoch(f.b.familyID)))
 		b := f.coordinator(t, f.b, gate)

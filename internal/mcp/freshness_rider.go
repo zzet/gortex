@@ -538,8 +538,16 @@ func mergeFreshnessResultMeta(res *mcp.CallToolResult, fields map[string]any) *m
 	return mergeResultMeta(res, map[string]any{"freshness": fields})
 }
 
-func renderFreshnessLine(res *mcp.CallToolResult, fields map[string]any) *mcp.CallToolResult {
+func freshnessGraphState(fields map[string]any) string {
 	state, _ := fields["graph_freshness"].(string)
+	return state
+}
+
+func freshnessLineText(fields map[string]any) string {
+	if len(fields) == 0 {
+		return ""
+	}
+	state := freshnessGraphState(fields)
 	scope, _ := fields["freshness_scope"].(string)
 	projected := fields["file_view"] == "projected" && fields["readback_exact"] == true
 	if state == "" && projected {
@@ -547,23 +555,33 @@ func renderFreshnessLine(res *mcp.CallToolResult, fields map[string]any) *mcp.Ca
 	}
 	if state == "" {
 		if fields["stale"] != true && fields["missing"] != true && fields["index_frozen"] != true {
-			return res
+			return ""
 		}
 		state, scope = "pending", "file"
 	}
 	if state == "" {
-		return res
+		return ""
 	}
 	if scope == "" {
 		scope = "relations"
+	}
+	if state == "projected" {
+		return "file: projected (readback exact)"
 	}
 	count := fields["pending_file_count"]
 	if count == nil {
 		count = 1
 	}
-	line := fmt.Sprintf("%s: %s (%v files)", scope, state, count)
-	if state == "projected" {
-		line = "file: projected (readback exact)"
+	return fmt.Sprintf("%s: %s (%v files)", scope, state, count)
+}
+
+func renderFreshnessLine(res *mcp.CallToolResult, fields map[string]any) *mcp.CallToolResult {
+	if looksLikeRenderedTextReadOrSearch(res) {
+		res = mergeFreshnessResultMeta(res, fields)
+	}
+	line := freshnessLineText(fields)
+	if line == "" {
+		return res
 	}
 	body, ok := singleTextContent(res)
 	if !ok || strings.HasPrefix(body, line+"\n") {
@@ -573,7 +591,7 @@ func renderFreshnessLine(res *mcp.CallToolResult, fields map[string]any) *mcp.Ca
 		body, _ = injectGCXHeaderMeta(body, fields)
 		head, rows, _ := strings.Cut(body, wire.RowSep)
 		if strings.HasPrefix(rows, wire.CommentPrefix+" "+line+wire.RowSep) {
-			return rebuildTextResult(res, body)
+			return replaceFirstTextContent(res, body)
 		}
 		body = head + wire.RowSep + wire.CommentPrefix + " " + line + wire.RowSep + rows
 	} else if res.IsError {
@@ -586,12 +604,20 @@ func renderFreshnessLine(res *mcp.CallToolResult, fields map[string]any) *mcp.Ca
 	} else {
 		body = line + "\n" + body
 	}
-	return rebuildTextResult(res, body)
+	return replaceFirstTextContent(res, body)
 }
 
 // freshnessFor is the single tier producer. Canonical paths are read from
 // their watcher; checkout routes retain their own scoped receipt authority.
 func (s *Server) freshnessFor(ctx context.Context, scope string, ids, files []string, snapshots ...[]*mutationReceipt) relationFreshness {
+	if len(files) > 0 {
+		norm := make([]string, len(files))
+		for i, f := range files {
+			diskFile, _ := splitVirtualSymbolScope(f)
+			norm[i] = s.graphRelPath(ctx, diskFile)
+		}
+		files = norm
+	}
 	label := relationFreshness{scope: scope}
 	var projectedFiles []string
 	if len(files) > 0 {
@@ -636,7 +662,7 @@ func (s *Server) freshnessFor(ctx context.Context, scope string, ids, files []st
 	states := make(map[string]pathState)
 	scopedKey := func(path string) (string, bool) {
 		if len(ids)+len(files) == 0 {
-			if prefix := baseNarrowedRepoPrefix(requestViewFromContext(ctx)); prefix != "" && !strings.HasPrefix(s.repoRelative(path), prefix+"/") {
+			if prefix := baseNarrowedRepoPrefix(requestViewFromContext(ctx)); prefix != "" && !strings.HasPrefix(s.repoRelativeForRequest(ctx, path), prefix+"/") {
 				return "", false
 			}
 		}
@@ -646,7 +672,7 @@ func (s *Server) freshnessFor(ctx context.Context, scope string, ids, files []st
 		if scope == "file" && s.hasRequestProjectionFact(ctx, path) {
 			return "", false
 		}
-		return s.repoRelative(path), true
+		return s.repoRelativeForRequest(ctx, path), true
 	}
 	put := func(path, state string, generation uint64) {
 		key, ok := scopedKey(path)
@@ -677,7 +703,7 @@ func (s *Server) freshnessFor(ctx context.Context, scope string, ids, files []st
 				continue
 			}
 			if len(ids)+len(files) == 0 {
-				if prefix := baseNarrowedRepoPrefix(requestViewFromContext(ctx)); prefix != "" && !strings.HasPrefix(s.repoRelative(file), prefix+"/") {
+				if prefix := baseNarrowedRepoPrefix(requestViewFromContext(ctx)); prefix != "" && !strings.HasPrefix(s.repoRelativeForRequest(ctx, file), prefix+"/") {
 					continue
 				}
 			}
@@ -686,7 +712,7 @@ func (s *Server) freshnessFor(ctx context.Context, scope string, ids, files []st
 			continue
 		}
 		put(file, "pending", 0)
-		if _, included := states[s.repoRelative(file)]; included {
+		if _, included := states[s.repoRelativeForRequest(ctx, file)]; included {
 			label.fileReason = reason
 		}
 	}
@@ -695,11 +721,11 @@ func (s *Server) freshnessFor(ctx context.Context, scope string, ids, files []st
 			continue
 		}
 		if len(ids)+len(files) == 0 {
-			if prefix := baseNarrowedRepoPrefix(requestViewFromContext(ctx)); prefix != "" && !strings.HasPrefix(s.repoRelative(file), prefix+"/") {
+			if prefix := baseNarrowedRepoPrefix(requestViewFromContext(ctx)); prefix != "" && !strings.HasPrefix(s.repoRelativeForRequest(ctx, file), prefix+"/") {
 				continue
 			}
 		}
-		key := s.repoRelative(file)
+		key := s.repoRelativeForRequest(ctx, file)
 		prior := states[key]
 		if prior.state != "failed" {
 			states[key] = pathState{"pending", prior.generation}
@@ -948,20 +974,18 @@ func (s *Server) decorateToolFreshnessChecked(ctx context.Context, name string, 
 			res = decorateResultWithFreshness(res, fields)
 		}
 	}
-	// The outer facade wrapper retains the compact request. Use the same
-	// lowering as the handler so nested output budgets, including explicit
-	// opt-outs and top-level overrides, survive this final fit.
-	if output, ok := req.GetArguments()["output"].(map[string]any); ok {
-		_, bytesPresent := output["max_bytes"]
-		_, tokensPresent := output["max_tokens"]
-		if (bytesPresent || tokensPresent) && isFacadeToolName(req.Params.Name) {
-			if spec, ok := s.viewFacadeOperation(&req); ok {
-				req.Params.Arguments = normalizeFacadeArguments(spec, req.GetArguments())
-				req.Params.RawArguments = nil
-			}
+	return s.fitToolFreshnessBudgetForServer(ctx, s.normalizeFacadeFitRequest(req), res), nil
+}
+
+func (s *Server) normalizeFacadeFitRequest(req mcp.CallToolRequest) mcp.CallToolRequest {
+	if isFacadeToolName(req.Params.Name) {
+		if spec, ok := s.viewFacadeOperation(&req); ok {
+			req.Params.Name = spec.Legacy
+			req.Params.Arguments = normalizeFacadeArguments(spec, req.GetArguments())
+			req.Params.RawArguments = nil
 		}
 	}
-	return fitToolFreshnessBudget(ctx, req, res), nil
+	return req
 }
 
 func (s *Server) explicitFreshness(ctx context.Context, req mcp.CallToolRequest, label relationFreshness) relationFreshness {
@@ -1075,37 +1099,155 @@ func (s *Server) captureExplicitFreshness(ctx context.Context, req mcp.CallToolR
 
 type toolFreshnessBudgetKey struct{}
 
+type toolFreshnessBudget struct {
+	cap          int
+	source       budgetSource
+	sourceVal    int
+	textLineMode bool
+}
+
+func isRoutedPaginatedTool(name string) bool {
+	switch name {
+	case "diff_context", "winnow_symbols", "prefetch_context", "search_symbols":
+		return true
+	default:
+		return false
+	}
+}
+
+// shedTopLevelPendingFiles drops bulky top-level pending_files arrays stamped
+// by label.apply(response) before generic longest-list-first trimming runs.
+func shedTopLevelPendingFiles(payload any, maxBytes int, asTOON bool) any {
+	if maxBytes <= 0 {
+		return payload
+	}
+	m, ok := payload.(map[string]any)
+	if !ok {
+		return payload
+	}
+	if _, hasFresh := m["graph_freshness"]; !hasFresh {
+		return payload
+	}
+	if _, hasPending := m["pending_files"]; !hasPending {
+		return payload
+	}
+	if sz, err := payloadWireSize(m, asTOON); err == nil && sz <= maxBytes {
+		return payload
+	}
+	cloned := maps.Clone(m)
+	delete(cloned, "pending_files")
+	return cloned
+}
+
+// routedViewJSONReserve computes the mandatory JSON view-rider byte overhead
+// at render time without mutating caller arguments. TOON carries view
+// provenance only in _meta and pays zero inline bytes.
+func routedViewJSONReserve(ctx context.Context, asTOON bool) int {
+	if asTOON {
+		return 0
+	}
+	view := requestViewFromContext(ctx)
+	if view == nil || view.rider == nil {
+		return 0
+	}
+	vf := viewRiderFields(view)
+	delete(vf, "pending_files")
+	vEncoded, err := json.Marshal(vf)
+	if err != nil {
+		return 0
+	}
+	// Headroom covers the `"freshness":` key (13 B) plus a mid-request
+	// markBaseCorpusChange expansion (`fallback_reason`, `base_changed`, and
+	// `exact` true->false: 55 B) with safety margin.
+	return len(vEncoded) + 104
+}
+
 // Reserve the rider before the existing per-shape fitters choose rows. The
 // original cap remains request-local so a late publication gap is fitted too.
 func (s *Server) reserveToolFreshnessBudget(ctx context.Context, name string, req mcp.CallToolRequest) (context.Context, mcp.CallToolRequest) {
-	if _, reserved := ctx.Value(toolFreshnessBudgetKey{}).(int); reserved {
+	if _, reserved := ctx.Value(toolFreshnessBudgetKey{}).(toolFreshnessBudget); reserved {
 		return ctx, req
 	}
-	budget := effectiveBudget(req)
+	isTextRead := (name == "read_file" || name == "search_text") && s.useTextReadFormat(ctx, req)
+	budget := s.effectiveToolBudget(ctx, name, req)
 	if budget <= 0 {
 		return ctx, req
 	}
+	origSource, origVal := resolveBudgetSource(req)
 	scope, ids, files := freshnessTargets(name, req)
-	if scope == "" {
+	if scope == "" && !isTextRead {
 		return ctx, req
 	}
-	if requested := takeRequestFreshness(&req).scope; requested != "" {
-		scope = requested
+	var label relationFreshness
+	if scope != "" {
+		if requested := takeRequestFreshness(&req).scope; requested != "" {
+			scope = requested
+		}
+		label = s.freshnessFor(ctx, scope, ids, files)
+		if snapshot, ok := ctx.Value(toolFreshnessSnapshotKey{}).(toolFreshnessSnapshot); ok {
+			label = s.freshnessFor(ctx, scope, ids, files, snapshot.receipts)
+		}
+		label = s.explicitFreshness(ctx, req, label)
 	}
-	label := s.freshnessFor(ctx, scope, ids, files)
-	if snapshot, ok := ctx.Value(toolFreshnessSnapshotKey{}).(toolFreshnessSnapshot); ok {
-		label = s.freshnessFor(ctx, scope, ids, files, snapshot.receipts)
-	}
-	label = s.explicitFreshness(ctx, req, label)
-	if label.state == "" {
-		return ctx, req
-	}
-	reserve := len(label.line()) + 1
-	if !isCompact(req) {
-		fields := make(map[string]any)
-		label.apply(fields)
-		encoded, _ := json.Marshal(fields)
-		reserve += 2*len(encoded) + 64 // JSON block or escaped GCX header metadata
+	var reserve int
+	if isTextRead {
+		seenLines := make(map[string]struct{}, 2)
+		lineReserve := 0
+		addLine := func(fields map[string]any) {
+			if line := freshnessLineText(fields); line != "" {
+				if _, exists := seenLines[line]; !exists {
+					seenLines[line] = struct{}{}
+					lineReserve += len(line) + 1
+				}
+			}
+		}
+		if scope != "" && (label.state != "" || label.projected) {
+			fields := make(map[string]any)
+			label.apply(fields)
+			fields["freshness_scope"] = scope
+			addLine(fields)
+		}
+		if !label.projected {
+			if rider := s.freshnessRiderFor(name, req); rider != nil {
+				addLine(rider)
+			}
+		}
+		if name == "read_file" && req.GetBool("compress_bodies", false) && req.GetString("keep", "") != "" {
+			addLine(map[string]any{"file_view": "projected", "readback_exact": true})
+		}
+		if lineReserve <= 0 {
+			return ctx, req
+		}
+		reserve = lineReserve
+	} else {
+		if label.state == "" {
+			return ctx, req
+		}
+		lineReserve := len(label.line()) + 1
+		maxReserve := max(lineReserve, budget/4)
+		switch {
+		case isCompact(req) || s.isTOON(ctx, req):
+			reserve = lineReserve
+		case s.isGCX(ctx, req):
+			compactFields := make(map[string]any)
+			label.apply(compactFields)
+			delete(compactFields, "pending_files")
+			compactEncoded, _ := json.Marshal(compactFields)
+			reserve = min(lineReserve+len(compactEncoded)+32, maxReserve)
+		default:
+			fullFields := make(map[string]any)
+			label.apply(fullFields)
+			fullEncoded, _ := json.Marshal(fullFields)
+			fullReserve := lineReserve + 2*len(fullEncoded) + 64
+			if fullReserve <= maxReserve {
+				reserve = fullReserve
+			} else {
+				compactFields := maps.Clone(fullFields)
+				delete(compactFields, "pending_files")
+				compactEncoded, _ := json.Marshal(compactFields)
+				reserve = min(lineReserve+len(compactEncoded)+32, maxReserve)
+			}
+		}
 	}
 	args := maps.Clone(req.GetArguments())
 	if args == nil {
@@ -1113,12 +1255,271 @@ func (s *Server) reserveToolFreshnessBudget(ctx context.Context, name string, re
 	}
 	args["max_bytes"] = max(1, budget-reserve)
 	req.Params.Arguments, req.Params.RawArguments = args, nil
-	return context.WithValue(ctx, toolFreshnessBudgetKey{}, budget), req
+	return context.WithValue(ctx, toolFreshnessBudgetKey{}, toolFreshnessBudget{
+		cap:          budget,
+		source:       origSource,
+		sourceVal:    origVal,
+		textLineMode: isTextRead,
+	}), req
+}
+
+func isCommittedSymbolPage(req mcp.CallToolRequest, fields map[string]any) bool {
+	if _, isV2 := parseSymbolCursor(req.GetString("cursor", "")); isV2 {
+		return true
+	}
+	if next, _ := fields["next_cursor"].(string); next != "" {
+		if _, isV2 := parseSymbolCursor(next); isV2 {
+			return true
+		}
+	}
+	return false
+}
+
+type diffContextTrimHintKey struct{}
+
+// diffContextTrimHint carries handler-known upfront pagination coordinates from
+// handleDiffContext to fitDiffContextFreshnessJSON through the request context
+// so late freshness trimming can binary-search a partial prefix with exact
+// upfront offsets even after a late hydration drop or on single-page diffs.
+type diffContextTrimHint struct {
+	populated            bool
+	orderSig             string
+	totalSymbols         int
+	resortsToPathOnSplit bool
+	nextOffset           func(kept int) int
+	pathNextOffset       func(kept int) int
+}
+
+func withDiffContextTrimHint(ctx context.Context) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if _, ok := ctx.Value(diffContextTrimHintKey{}).(*diffContextTrimHint); ok {
+		return ctx
+	}
+	return context.WithValue(ctx, diffContextTrimHintKey{}, &diffContextTrimHint{})
+}
+
+func diffContextTrimHintFromContext(ctx context.Context) *diffContextTrimHint {
+	if ctx == nil {
+		return nil
+	}
+	h, _ := ctx.Value(diffContextTrimHintKey{}).(*diffContextTrimHint)
+	return h
+}
+
+// fitDiffContextFreshnessJSON trims a freshness-decorated diff_context JSON
+// payload cleanly (stripping source bodies first, then dropping trailing
+// symbols across file groups) while keeping next_cursor aligned in the upfront
+// coordinate space and preserving omitted_files projection and after-window
+// semantics.
+func fitDiffContextFreshnessJSON(ctx context.Context, fields map[string]any, req mcp.CallToolRequest, budget int) ([]byte, bool) {
+	filesRaw, ok := fields["files"].([]any)
+	if !ok || len(filesRaw) == 0 {
+		return nil, false
+	}
+	hint := diffContextTrimHintFromContext(ctx)
+	useHint := hint != nil && hint.populated && hint.nextOffset != nil
+
+	offset, cursorSig := decodeTaggedCursor(req.GetString("cursor", ""))
+	if !useHint && cursorSig == "" {
+		if nextStr, _ := fields["next_cursor"].(string); nextStr != "" {
+			_, cursorSig = decodeTaggedCursor(nextStr)
+		}
+	}
+	intField := func(key string) (int, bool) {
+		switch v := fields[key].(type) {
+		case float64:
+			return int(v), true
+		case int:
+			return v, true
+		default:
+			return 0, false
+		}
+	}
+	totalSymbols, _ := intField("total_symbols")
+	origOmitted, hasOmittedFiles := intField("omitted_files")
+
+	// Build symbol-stripped copy of file groups first (only if groups carry symbols).
+	type fileEntry struct {
+		group map[string]any
+		syms  []any
+	}
+	entries := make([]fileEntry, 0, len(filesRaw))
+	pageSyms := 0
+	hasAnySource := false
+	for _, item := range filesRaw {
+		gm, ok := item.(map[string]any)
+		if !ok {
+			return nil, false
+		}
+		syms, ok := gm["symbols"].([]any)
+		if !ok {
+			return nil, false
+		}
+		clonedSyms := make([]any, len(syms))
+		for i, sItem := range syms {
+			if sm, ok := sItem.(map[string]any); ok {
+				cm := maps.Clone(sm)
+				if _, has := cm["source"]; has {
+					hasAnySource = true
+					delete(cm, "source")
+				}
+				clonedSyms[i] = cm
+			} else {
+				clonedSyms[i] = sItem
+			}
+		}
+		entries = append(entries, fileEntry{group: maps.Clone(gm), syms: clonedSyms})
+		pageSyms += len(clonedSyms)
+	}
+	if pageSyms == 0 {
+		return nil, false
+	}
+
+	var nextOffsetForKept func(int) int
+	resortsToPathOnSplit := false
+	if useHint {
+		cursorSig = hint.orderSig
+		totalSymbols = hint.totalSymbols
+		nextOffsetForKept = hint.nextOffset
+		resortsToPathOnSplit = hint.resortsToPathOnSplit && hint.pathNextOffset != nil
+	} else {
+		if totalSymbols < offset+pageSyms {
+			totalSymbols = offset + pageSyms
+		}
+		if cursorSig == "" && offset == 0 && pageSyms == totalSymbols {
+			// Standalone wire-JSON fallback (no handler context hint): keep
+			// risk order ("r:") when complete, matching handleDiffContext's
+			// upfrontComplete condition, or switch to canonical file_path order
+			// ("p:") otherwise.
+			mode := diffCursorModePath
+			if complete, ok := fields["complete"].(bool); ok && complete {
+				mode = diffCursorModeRisk
+			} else {
+				slices.SortFunc(entries, func(a, b fileEntry) int {
+					ap, _ := a.group["file_path"].(string)
+					bp, _ := b.group["file_path"].(string)
+					return strings.Compare(ap, bp)
+				})
+			}
+			fpGroups := make([]diffFingerprintGroup, len(entries))
+			for i, e := range entries {
+				fp, _ := e.group["file_path"].(string)
+				ids := make([]string, 0, len(e.syms))
+				for _, sItem := range e.syms {
+					if sm, ok := sItem.(map[string]any); ok {
+						id, _ := sm["id"].(string)
+						ids = append(ids, id)
+					}
+				}
+				fpGroups[i] = diffFingerprintGroup{filePath: fp, ids: ids}
+			}
+			cursorSig = diffGroupsFingerprint(mode, fpGroups)
+		}
+		nextOffsetForKept = func(keep int) int { return offset + keep }
+	}
+
+	buildCandidate := func(keep int) ([]byte, bool) {
+		cand := maps.Clone(fields)
+		if hasAnySource {
+			cand["source_omitted"] = true
+		}
+		cand[budgetTruncatedKey] = true
+		outFiles := make([]any, 0, len(entries))
+		rem := keep
+		for _, e := range entries {
+			if rem <= 0 {
+				break
+			}
+			take := min(len(e.syms), rem)
+			if take == 0 {
+				continue
+			}
+			g := maps.Clone(e.group)
+			g["symbols"] = e.syms[:take]
+			outFiles = append(outFiles, g)
+			rem -= take
+		}
+		cand["files"] = outFiles
+		if hasOmittedFiles {
+			cand["omitted_files"] = max(0, origOmitted+(len(entries)-len(outFiles)))
+		}
+		nextOff := nextOffsetForKept(keep)
+		truncated := nextOff < totalSymbols
+		cand["truncated"] = truncated
+		if truncated && cursorSig != "" {
+			cand["next_cursor"] = encodeResumeCursor(nextOff, cursorSig)
+		} else {
+			delete(cand, "next_cursor")
+		}
+		encoded, err := json.Marshal(cand)
+		if err != nil || len(encoded) > budget {
+			return nil, false
+		}
+		return encoded, true
+	}
+
+	// First try keeping all symbols with source stripped (without changing
+	// single-page risk order when the page is not split).
+	if encoded, ok := buildCandidate(pageSyms); ok {
+		return encoded, true
+	}
+	if resortsToPathOnSplit {
+		slices.SortFunc(entries, func(a, b fileEntry) int {
+			ap, _ := a.group["file_path"].(string)
+			bp, _ := b.group["file_path"].(string)
+			return strings.Compare(ap, bp)
+		})
+		nextOffsetForKept = hint.pathNextOffset
+	}
+	// Binary-search the largest symbol prefix [0..pageSyms-1] that fits.
+	lo, hi := 0, pageSyms-1
+	var best []byte
+	for lo <= hi {
+		mid := lo + (hi-lo)/2
+		if encoded, ok := buildCandidate(mid); ok {
+			best = encoded
+			lo = mid + 1
+		} else {
+			hi = mid - 1
+		}
+	}
+	return best, len(best) > 0
 }
 
 func fitToolFreshnessBudget(ctx context.Context, req mcp.CallToolRequest, res *mcp.CallToolResult) *mcp.CallToolResult {
-	budget, reserved := ctx.Value(toolFreshnessBudgetKey{}).(int)
-	if !reserved {
+	return fitToolFreshnessBudgetWithMode(nil, ctx, req, res, 0, false)
+}
+
+func (s *Server) fitToolFreshnessBudgetForServer(ctx context.Context, req mcp.CallToolRequest, res *mcp.CallToolResult) *mcp.CallToolResult {
+	isTextRead := s != nil && (req.Params.Name == "read_file" || req.Params.Name == "search_text") && s.useTextReadFormat(ctx, req)
+	capOverride := 0
+	if isTextRead {
+		if _, reserved := ctx.Value(toolFreshnessBudgetKey{}).(toolFreshnessBudget); !reserved {
+			capOverride = s.effectiveToolBudget(ctx, req.Params.Name, req)
+		}
+	}
+	return fitToolFreshnessBudgetWithMode(s, ctx, req, res, capOverride, isTextRead)
+}
+
+func isLeadingRiderLine(line string) bool {
+	return strings.HasPrefix(line, "view: ") ||
+		strings.HasPrefix(line, "file: ") ||
+		strings.HasPrefix(line, "relations: ") ||
+		strings.HasPrefix(line, "derived: ") ||
+		strings.HasPrefix(line, "declarations: ") ||
+		strings.HasPrefix(line, "warming: ")
+}
+
+func fitToolFreshnessBudgetWithMode(s *Server, ctx context.Context, req mcp.CallToolRequest, res *mcp.CallToolResult, capOverride int, textLineMode bool) *mcp.CallToolResult {
+	tb, reserved := ctx.Value(toolFreshnessBudgetKey{}).(toolFreshnessBudget)
+	budget := 0
+	if reserved {
+		budget = tb.cap
+	} else if capOverride > 0 {
+		budget = capOverride
+	} else {
 		budget = effectiveBudget(req)
 	}
 	body, ok := singleTextContent(res)
@@ -1131,24 +1532,141 @@ func fitToolFreshnessBudget(ctx context.Context, req mcp.CallToolRequest, res *m
 		if !labelled {
 			return res
 		}
-		fitted, _ := applyBudget(fields, budget)
-		encoded, err := json.Marshal(fitted)
-		if err == nil && len(encoded) <= budget {
-			return rebuildTextResult(res, string(encoded))
+		// Step 1a: shed bulky optional pending_files before sacrificing any result rows.
+		if _, hasPending := rider["pending_files"]; hasPending {
+			strippedRider := maps.Clone(rider)
+			delete(strippedRider, "pending_files")
+			fields["freshness"] = strippedRider
+			rider = strippedRider
+			if encoded, err := json.Marshal(fields); err == nil && len(encoded) <= budget {
+				return rebuildTextResult(res, string(encoded))
+			}
 		}
-		// An indivisible scalar can leave no answer rows to trim. Keep an
-		// explicit partial response, including the full pending-file count.
+		// Step 1b: compact late stale_files/missing_files while preserving CLI drift detection.
+		staleArr, hasStale := rider["stale_files"].([]any)
+		missingArr, hasMissing := rider["missing_files"].([]any)
+		if hasStale || hasMissing {
+			compactDriftEntries := func(items []any) []map[string]any {
+				out := make([]map[string]any, 0, len(items))
+				for _, item := range items {
+					m, ok := item.(map[string]any)
+					if !ok {
+						continue
+					}
+					entry := make(map[string]any, 2)
+					if f, ok := m["file"]; ok {
+						entry["file"] = f
+					}
+					if r, ok := m["repo"]; ok {
+						entry["repo"] = r
+					}
+					out = append(out, entry)
+				}
+				return out
+			}
+			stage1 := maps.Clone(rider)
+			if hasStale {
+				stage1["stale_files"] = compactDriftEntries(staleArr)
+			}
+			if hasMissing {
+				stage1["missing_files"] = compactDriftEntries(missingArr)
+			}
+			fields["freshness"] = stage1
+			rider = stage1
+			if encoded, err := json.Marshal(fields); err == nil && len(encoded) <= budget {
+				return rebuildTextResult(res, string(encoded))
+			}
+			stage2 := maps.Clone(rider)
+			delete(stage2, "stale_files")
+			delete(stage2, "missing_files")
+			delete(stage2, "stale_hint")
+			delete(stage2, "missing_hint")
+			delete(stage2, "stale_file_count")
+			delete(stage2, "missing_file_count")
+			if len(staleArr) > 0 {
+				stage2["stale"] = true
+			}
+			if len(missingArr) > 0 {
+				stage2["missing"] = true
+			}
+			driftCount := len(staleArr) + len(missingArr)
+			existingCount := 0
+			switch v := stage2["pending_file_count"].(type) {
+			case float64:
+				existingCount = int(v)
+			case int:
+				existingCount = v
+			}
+			if existingCount < driftCount {
+				existingCount = driftCount
+			}
+			if existingCount > 0 {
+				stage2["pending_file_count"] = existingCount
+			}
+			fields["freshness"] = stage2
+			rider = stage2
+			if encoded, err := json.Marshal(fields); err == nil && len(encoded) <= budget {
+				return rebuildTextResult(res, string(encoded))
+			}
+		}
+		// Step 1c: shed verbose optional worktree layer prose/lists (keeping layer_file_count
+		// and mandatory view identity) before trimming rows or refusing committed pages.
+		if _, hasNote := rider["layer_note"]; hasNote {
+			strippedRider := maps.Clone(rider)
+			delete(strippedRider, "layer_note")
+			fields["freshness"] = strippedRider
+			rider = strippedRider
+			if encoded, err := json.Marshal(fields); err == nil && len(encoded) <= budget {
+				return rebuildTextResult(res, string(encoded))
+			}
+		}
+		if _, hasLayerFiles := rider["layer_files"]; hasLayerFiles {
+			if _, hasLayerCount := rider["layer_file_count"]; hasLayerCount {
+				strippedRider := maps.Clone(rider)
+				delete(strippedRider, "layer_files")
+				fields["freshness"] = strippedRider
+				rider = strippedRider
+				if encoded, err := json.Marshal(fields); err == nil && len(encoded) <= budget {
+					return rebuildTextResult(res, string(encoded))
+				}
+			}
+		}
+		// Never generically discard committed v:2 search_symbols rows; diff_context trims
+		// trailing symbols cleanly with an adjusted cursor before falling back.
+		if isCommittedSymbolPage(req, fields) {
+			return mcp.NewToolResultError("freshness exceeds max_bytes")
+		}
+		if req.Params.Name == "diff_context" {
+			if encoded, ok := fitDiffContextFreshnessJSON(ctx, fields, req, budget); ok {
+				return rebuildTextResult(res, string(encoded))
+			}
+		} else if key := offsetCursorListKey(ctx, req); key != "" {
+			// Step 2: offset-paginated tools reuse the unified prefix fitter so next_cursor stays exact.
+			reserve := tokenBudgetDecorationReserve(req)
+			decorate := reserve == 0 || reserve < budget
+			fitted, _ := fitOffsetPaginatedPayload(ctx, fields, req, key, decodeCursor(req.GetString("cursor", "")), budget, nil, decorate, false)
+			if encoded, err := json.Marshal(fitted); err == nil && len(encoded) <= budget {
+				return rebuildTextResult(res, string(encoded))
+			}
+		} else {
+			fitted, _ := applyBudget(fields, budget)
+			if encoded, err := json.Marshal(fitted); err == nil && len(encoded) <= budget {
+				return rebuildTextResult(res, string(encoded))
+			}
+		}
+		// Step 3: wrapped text JSON fallback.
+		if wrapped, ok := fitWrappedTextJSON(fields, budget); ok {
+			return rebuildTextResult(res, string(wrapped))
+		}
+		// Step 4: indivisible scalar fallback keeping compact freshness metadata.
 		minimal := map[string]any{"freshness": maps.Clone(rider), budgetTruncatedKey: true}
 		minimalRider := minimal["freshness"].(map[string]any)
 		delete(minimalRider, "pending_files")
-		encoded, err = json.Marshal(minimal)
-		if err == nil && len(encoded) <= budget {
+		if encoded, err := json.Marshal(minimal); err == nil && len(encoded) <= budget {
 			return rebuildTextResult(res, string(encoded))
 		}
 		return mcp.NewToolResultError("freshness exceeds max_bytes")
 	}
-	line, _, _ := strings.Cut(body, "\n")
-	labelled := strings.HasPrefix(line, "file: ") || strings.HasPrefix(line, "relations: ") || strings.HasPrefix(line, "derived: ")
 	if strings.HasPrefix(body, wire.Tag) {
 		trimmed, _ := trimGCXBytes([]byte(body), budget)
 		if len(trimmed) <= budget {
@@ -1156,16 +1674,61 @@ func fitToolFreshnessBudget(ctx context.Context, req mcp.CallToolRequest, res *m
 		}
 		return mcp.NewToolResultError("freshness exceeds max_bytes")
 	}
-	if !labelled {
+	isTextRead := strings.EqualFold(req.GetString("format", ""), "text") || textLineMode || tb.textLineMode
+	var riderPrefix, rest string
+	if isTextRead {
+		riderPrefix, rest = splitLeadingRiderPrefix(body)
+	} else if line, tail, hasNL := strings.Cut(body, "\n"); strings.HasPrefix(line, "file: ") || strings.HasPrefix(line, "relations: ") || strings.HasPrefix(line, "derived: ") {
+		if hasNL {
+			riderPrefix, rest = line+"\n", tail
+		} else {
+			riderPrefix = line
+		}
+	}
+	if riderPrefix == "" {
 		return res
 	}
-	if isCompact(req) || req.GetString("format", "") == "text" {
-		return rebuildTextResult(res, line+"\n"+trimTextToBudget(strings.TrimPrefix(body, line+"\n"), max(0, budget-len(line)-1)))
+	if isCompact(req) || isTextRead {
+		locContract := hasLocalizationContract(res)
+		if len(riderPrefix) > budget {
+			if locContract {
+				if _, trailing := splitTrailingLocalizationContract(rest); trailing != "" {
+					return replaceFirstTextContent(res, riderPrefix+trailing)
+				}
+			}
+			return replaceFirstTextContent(res, trimTextToBudget(body, budget))
+		}
+		if rest == "" {
+			return replaceFirstTextContent(res, riderPrefix)
+		}
+		avail := max(0, budget-len(riderPrefix))
+		if isTextRead {
+			if trimmed, ok := s.trimRenderedTextReadOrSearch(ctx, req, res, rest, avail, budget); ok {
+				return replaceFirstTextContent(res, riderPrefix+trimmed)
+			}
+		}
+		if locContract {
+			if core, trailing := splitTrailingLocalizationContract(rest); trailing != "" {
+				if strings.HasPrefix(core, "path: ") || strings.HasPrefix(core, "query: ") {
+					collapsed := collapseRenderedTextToZeroRows(core)
+					return replaceFirstTextContent(res, riderPrefix+collapsed+trailing)
+				}
+				if innerAvail := max(0, avail-len(trailing)); innerAvail > 0 {
+					return replaceFirstTextContent(res, riderPrefix+trimTextToBudget(core, innerAvail)+trailing)
+				}
+				return replaceFirstTextContent(res, riderPrefix+trailing)
+			}
+		}
+		return replaceFirstTextContent(res, riderPrefix+trimTextToBudget(rest, avail))
 	}
 	// TOON has no generic byte-cut operation. A newly admitted gap may have
 	// outgrown the reservation; return a labelled refusal rather than a torn table.
-	if len(line) <= budget {
-		return mcp.NewToolResultError(line)
+	firstLine := strings.TrimSuffix(riderPrefix, "\n")
+	if i := strings.IndexByte(firstLine, '\n'); i >= 0 {
+		firstLine = firstLine[:i]
+	}
+	if len(firstLine) <= budget {
+		return mcp.NewToolResultError(firstLine)
 	}
 	return mcp.NewToolResultError("freshness exceeds max_bytes")
 }

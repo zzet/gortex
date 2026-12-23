@@ -26,6 +26,7 @@ import (
 	"github.com/zzet/gortex/internal/indexer"
 	"github.com/zzet/gortex/internal/pathguard"
 	"github.com/zzet/gortex/internal/pathkey"
+	"github.com/zzet/gortex/internal/secretredact"
 	"github.com/zzet/gortex/internal/tokens"
 )
 
@@ -84,11 +85,21 @@ func (s *Server) resolveFilePath(ctx context.Context, rawPath string) (absPath, 
 	// central choke point; no caller, read or write, may bypass it. It is a
 	// no-op for control clients that have no known roots (the same posture
 	// guardSymlinkWithinRepo takes on the read path).
+	activeView := requestViewPathRoot(ctx)
+	if requestReadsCommittedTree(ctx) {
+		activeView = viewPathRoot{}
+	}
 	defer func() {
-		if err == nil {
-			if guardErr := s.guardSymlinkWithinRepo(ctx, absPath); guardErr != nil {
-				absPath, relPath, err = "", "", guardErr
-			}
+		if err != nil {
+			return
+		}
+		if activeView.root != "" {
+			err = s.guardViewPathConfinement(ctx, absPath)
+		} else {
+			err = s.guardSymlinkWithinRepo(ctx, absPath)
+		}
+		if err != nil {
+			absPath, relPath = "", ""
 		}
 	}()
 	if rawPath == "" {
@@ -96,24 +107,37 @@ func (s *Server) resolveFilePath(ctx context.Context, rawPath string) (absPath, 
 	}
 
 	if filepath.IsAbs(rawPath) {
+		if requestReadsCommittedTree(ctx) {
+			return "", "", errViewHasNoWorkingCopy
+		}
 		abs := filepath.Clean(rawPath)
-		return abs, s.repoRelative(abs), nil
+		if pathguard.IsNetworkOrDevicePath(abs) {
+			if err := refuseUnrootedNetworkPath(s.guardRepoRoots(ctx), true, abs); err != nil {
+				return "", "", err
+			}
+		}
+		// Compute the graph spelling lexically on the common path. The
+		// deferred check still resolves links before releasing either path.
+		if activeView.root != "" && pathContainedIn(abs, activeView.root) {
+			rel, _ := filepath.Rel(activeView.root, abs)
+			return abs, joinRepoPrefix(activeView.repoPrefix, filepath.ToSlash(rel)), nil
+		}
+		return abs, s.repoRelativeForRequest(ctx, abs), nil
+	}
+
+	if activeView.root != "" && (s.multiIndexer != nil || s.indexer != nil) {
+		abs, rel, foreign, err := s.resolveViewRelativePath(ctx, activeView, rawPath)
+		if err != nil || foreign == "" {
+			return abs, rel, err
+		}
+		rawPath = foreign
 	}
 
 	if s.multiIndexer != nil {
-		// A repo-prefixed path resolves directly. A bare-relative path is
-		// ambiguous across several tracked repos and must be refused rather
-		// than fall through to the daemon process CWD — but with exactly one
-		// tracked repo there is nothing to be ambiguous about, so it anchors
-		// to that repo's root. This is what lets an agent (or a hook, or the
-		// review pack) name `internal/foo.go` in a solo workspace without
-		// first learning the prefix, including for a file it is about to
-		// create.
-		prefix := matchedRepoPrefix(s.multiIndexer, rawPath)
+		slashRaw := filepath.ToSlash(rawPath)
+		prefix := matchedRepoPrefix(s.multiIndexer, slashRaw)
 		if prefix == "" {
-			// Infer bare paths only within the session's workspace. Keep
-			// checkout-family lookups intact so their ambiguity guards still
-			// apply; unbound control clients retain the global lookup.
+			// Infer bare paths only within the session's workspace.
 			var inferredRepos multiRepoLookup = s.multiIndexer
 			if allowed, bound := s.sessionWorkspaceRepoSet(ctx); bound {
 				prefixes := make([]string, 0, len(allowed))
@@ -130,32 +154,20 @@ func (s *Server) resolveFilePath(ctx context.Context, rawPath string) (absPath, 
 					return "", "", fmt.Errorf("%w: %q resolves to %q, outside repo root %q", errPathEscape, rawPath, abs, root)
 				}
 				var rootErr error
-				// refuseAmbiguous=true: rawPath carries no explicit repo
-				// prefix here, so the anchoring to soleRepo is inferred,
-				// not caller-stated — exactly the 2026-09-24 incident
-				// shape (an unrouted, unprefixed edit that can silently
-				// land in main while a ready worktree also has the file).
+				// An inferred repo is not an explicit checkout choice. Refuse
+				// ambiguity: otherwise an unprefixed edit can silently land in
+				// main when a linked worktree also has the file (2026-09-24).
 				abs, rootErr = s.checkoutRootedPath(ctx, abs, root, soleRepo, true)
 				if rootErr != nil {
 					return "", "", rootErr
 				}
-				// relPath is the GRAPH's spelling, not the caller's: it is
-				// what downstream node lookups (get_file_summary, savings
-				// recording, session bookkeeping) key on, and graph file
-				// keys are prefixed. Echoing the bare input back resolved
-				// the bytes correctly and then reported file_not_indexed
-				// for a file that was indexed.
+				// Return the graph spelling, not the caller's bare path, or
+				// downstream lookups report file_not_indexed for indexed bytes.
 				return abs, soleRepo + "/" + rawPath, nil
 			}
-			// No matched prefix and no lone repo: an unprefixed path is
-			// normally ambiguous across tracked repos. But when it names
-			// an existing file under exactly one repo there is no
-			// ambiguity — anchor it there, so an agent can edit
-			// gortex/internal/x.go as internal/x.go without first
-			// learning the prefix. A brand-new file (matches == 0) still
-			// requires an explicit prefix; a path present in several
-			// repos (matches > 1) is reported as such.
-			abs, rel, matches, anchorErr := anchorUnprefixedExisting(inferredRepos, requestViewPathRoot(ctx), rawPath)
+			// Several repos: only one existing match can disambiguate a bare
+			// path. A new file needs an explicit prefix, never the daemon cwd.
+			abs, rel, matches, anchorErr := anchorUnprefixedExisting(inferredRepos, activeView, rawPath)
 			if anchorErr != nil {
 				return "", "", anchorErr
 			}
@@ -165,43 +177,28 @@ func (s *Server) resolveFilePath(ctx context.Context, rawPath string) (absPath, 
 				return "", "", fmt.Errorf("%w: path %q names a file in multiple tracked repos; prefix it with one of: %s/",
 					errPathUnresolved, rawPath, strings.Join(inferredRepos.RepoPrefixes(), "/, "))
 			}
-			prefixes := inferredRepos.RepoPrefixes()
 			return "", "", fmt.Errorf("%w: path %q does not start with a known repo prefix; expected one of: %s/, or an absolute path",
-				errPathUnresolved, rawPath, strings.Join(prefixes, "/, "))
+				errPathUnresolved, rawPath, strings.Join(inferredRepos.RepoPrefixes(), "/, "))
 		}
 		root, ok := s.multiIndexer.RepoRoot(prefix)
 		if !ok {
 			return "", "", fmt.Errorf("%w: repo prefix %q has no root path", errPathUnresolved, prefix)
 		}
-		// A leading segment matching a tracked prefix IS that prefix, and
-		// stripping it is unambiguous. This used to need a stat()-based
-		// collision guard: a lone repo's indexed paths were raw relative
-		// paths, so for a repo "api" containing its own api/ directory,
-		// "api/handlers.go" could mean either the prefixed form or the raw
-		// one, and the guard picked whichever existed on disk. Against
-		// prefixed paths that guard inverts — it would return
-		// <root>/api/handlers.go where the caller meant <root>/handlers.go.
-		abs := filepath.Clean(filepath.Join(root, strings.TrimPrefix(rawPath, prefix+"/")))
+		// Tracked prefixes are graph identity. The old stat-based collision
+		// check could turn api/handlers.go into api/api/handlers.go when the
+		// repo also had an api directory. Only worktree aliases need that check.
+		abs := filepath.Clean(filepath.Join(root, strings.TrimPrefix(slashRaw, prefix+"/")))
 		if !pathContainedIn(abs, root) {
 			return "", "", fmt.Errorf("%w: %q resolves to %q, outside repo root %q", errPathEscape, rawPath, abs, root)
 		}
-		// Re-root the write into the linked worktree the file belongs
-		// to when the resolved root is a main checkout that shares its
-		// index identity with one. relPath stays the repo-prefixed form
-		// for session bookkeeping — the prefix names the same repo
-		// regardless of which worktree the bytes land in.
-		//
-		// refuseAmbiguous=false: prefix came from matchedRepoPrefix
-		// against the caller's OWN rawPath — an explicit, caller-stated
-		// checkout selection, not an inferred one. Refusing here would
-		// break a legitimate "edit this exact named checkout" request
-		// (see TestEditFile_MainCheckoutPrefixStillEditsMainCheckout).
+		// An explicit prefix is not an inferred target: the same path in a
+		// linked checkout must not prevent a deliberate primary checkout edit.
 		var rootErr error
 		abs, rootErr = s.checkoutRootedPath(ctx, abs, root, prefix, false)
 		if rootErr != nil {
 			return "", "", rootErr
 		}
-		return abs, rawPath, nil
+		return abs, slashRaw, nil
 	}
 
 	if s.indexer != nil {
@@ -210,7 +207,7 @@ func (s *Server) resolveFilePath(ctx context.Context, rawPath string) (absPath, 
 			if !pathContainedIn(abs, root) {
 				return "", "", fmt.Errorf("%w: %q resolves to %q, outside repo root %q", errPathEscape, rawPath, abs, root)
 			}
-			return requestViewPathRoot(ctx).rooted(abs, root), rawPath, nil
+			return activeView.rooted(abs, root), rawPath, nil
 		}
 	}
 
@@ -490,11 +487,20 @@ func refuseUnrootedNetworkPath(roots []string, known bool, absPath string) error
 // root set is resolved once instead of once per path.
 func (s *Server) symlinkGuardForRequest(ctx context.Context) func(absPath string) error {
 	roots, known := s.guardRepoRootSet(ctx)
+	view := requestViewPathRoot(ctx)
+	var realRoot string
+	if view.root != "" {
+		realRoot = guardRealPath(view.root)
+	}
 	return func(absPath string) error {
 		if err := refuseUnrootedNetworkPath(roots, known, absPath); err != nil {
 			return err
 		}
-		return s.guardResolvedPathWithinRoots(ctx, roots, known, absPath, guardRealPath(absPath))
+		real := guardRealPath(absPath)
+		if realRoot != "" && pathContainedIn(absPath, view.root) && !pathContainedIn(real, realRoot) {
+			return fmt.Errorf("%w: %q is outside the selected checkout %q", errPathEscape, absPath, view.root)
+		}
+		return s.guardResolvedPathWithinRoots(ctx, roots, known, absPath, real)
 	}
 }
 
@@ -534,6 +540,9 @@ func (s *Server) readFileWithinRepo(ctx context.Context, absPath string) ([]byte
 // removal deletes the final link itself rather than its target, so only its
 // parent directory has to stay inside.
 func (s *Server) guardMutationWithinRepo(ctx context.Context, absPath string, remove bool) error {
+	if scope, _ := ctx.Value(physicalBatchScopeKey{}).(*physicalBatchScope); scope != nil && scope.recovery {
+		return scope.guardRecoveryPath(ctx, absPath, remove)
+	}
 	if remove {
 		return s.guardSymlinkWithinRepo(ctx, filepath.Dir(absPath))
 	}
@@ -963,6 +972,15 @@ func (s *Server) recordPendingSavings(ctx context.Context, pending []pendingSavi
 	}
 }
 
+func (s *Server) repoRelativeForRequest(ctx context.Context, absPath string) string {
+	if view := requestViewPathRoot(ctx); view.root != "" && !requestReadsCommittedTree(ctx) {
+		if rel, ok := view.graphPath(absPath); ok {
+			return rel
+		}
+	}
+	return s.repoRelative(absPath)
+}
+
 // repoRelative converts an absolute path to a repo-prefixed or root-relative
 // string if it falls under any indexed repo, otherwise returns the absolute
 // path unchanged.
@@ -991,16 +1009,16 @@ func incrementalReindexSucceeded(result *indexer.IndexResult, err error) bool {
 	return err == nil && result != nil && len(result.FailedFiles) == 0
 }
 
-// reindexFile refreshes the graph for a single file after a write. Best-effort:
-// non-source files or files outside any indexed repo are silently skipped.
-func (s *Server) reindexFile(absPath string) bool { return s.reindexFileObserved(absPath, nil) }
-
 func (s *Server) reindexFileObserved(absPath string, observer *indexer.ReadRepairObserver) bool {
+	return s.reindexFileResult(absPath, observer) != nil
+}
+
+func (s *Server) reindexFileResult(absPath string, observer *indexer.ReadRepairObserver) *indexer.IndexResult {
 	if s.multiIndexer != nil {
 		if prefix := s.multiIndexer.RepoForFile(absPath); prefix != "" {
 			result, err := s.multiIndexer.IncrementalReindexRepoObserved(prefix, []string{absPath}, observer)
 			if incrementalReindexSucceeded(result, err) {
-				return true
+				return result
 			}
 		}
 	}
@@ -1009,12 +1027,12 @@ func (s *Server) reindexFileObserved(absPath string, observer *indexer.ReadRepai
 			if _, ok := relativeWithinRoot(root, absPath); ok {
 				result, reindexErr := s.indexer.IncrementalReindexPaths(root, []string{absPath})
 				if incrementalReindexSucceeded(result, reindexErr) {
-					return true
+					return result
 				}
 			}
 		}
 	}
-	return false
+	return nil
 }
 
 // fileSyntaxHealth reads back the parse-error stamp the indexer places on a
@@ -1196,7 +1214,15 @@ func (s *Server) handleEditFile(ctx context.Context, req mcp.CallToolRequest) (*
 		perm = info.Mode().Perm()
 	}
 	fallback := s.captureCommittedSourceReconcile(ctx, absPath)
-	commit, writeErr := s.commitFileMutation(ctx, "edit_file", mutationID, fingerprint, relPath, absPath, newContentBytes, perm, sourceMutationOperation{kind: sourceWrite, projection: prepared})
+	commit, writeErr := s.commitFileMutation(ctx, "edit_file", mutationID, fingerprint, relPath, absPath, newContentBytes, perm, sourceMutationOperation{
+		kind:       sourceWrite,
+		projection: prepared,
+		beforeImage: targetBeforeImage{
+			mode:        beforeImageBytes,
+			raw:         content,
+			fromBaseSHA: baseSHA != "",
+		},
+	})
 	defer commit.finishResponseWait()
 	if writeErr != nil {
 		if errors.Is(writeErr, errMutationNotApplied) {
@@ -1303,8 +1329,24 @@ func (s *Server) handleWriteFile(ctx context.Context, req mcp.CallToolRequest) (
 		perm = info.Mode().Perm()
 		fileExists = true
 		fileExistenceKnown = true
+	} else if errors.Is(err, os.ErrNotExist) {
+		fileExistenceKnown = true
 	} else {
-		fileExistenceKnown = errors.Is(err, os.ErrNotExist)
+		return mcp.NewToolResultError(fmt.Sprintf("could not inspect file: %v", err)), nil
+	}
+
+	// Read the prior bytes once: base_sha drift checking, parse-gate comparison,
+	// UTF-16 protection, physical evidence before_sha256, and the commit-time
+	// before-image guard all bind to this exact snapshot.
+	var priorContent []byte
+	priorContentKnown := fileExistenceKnown && !fileExists
+	if fileExists {
+		var readErr error
+		priorContent, readErr = readRegularFile(absPath)
+		if readErr != nil {
+			return mcp.NewToolResultError(fmt.Sprintf("could not read file: %v", readErr)), nil
+		}
+		priorContentKnown = true
 	}
 
 	// Drift guard: when the caller observed the file at base_sha,
@@ -1312,30 +1354,13 @@ func (s *Server) handleWriteFile(ctx context.Context, req mcp.CallToolRequest) (
 	// passed base_sha for a file that no longer exists, that is
 	// also drift (the file they read is gone).
 	if baseSHA != "" {
-		if !fileExists {
-			return mcp.NewToolResultError(errBaseSHADrift), nil
-		}
-		existing, readErr := readRegularFile(absPath)
-		if readErr != nil {
-			return mcp.NewToolResultError(fmt.Sprintf("could not read file for drift check: %v", readErr)), nil
-		}
-		if gitBlobSHA(existing) != baseSHA {
+		if !fileExists || gitBlobSHA(priorContent) != baseSHA {
 			return mcp.NewToolResultError(errBaseSHADrift), nil
 		}
 	}
 
 	contentBytes := []byte(content)
 	newSHA := gitBlobSHA(contentBytes)
-
-	// Read the prior bytes once: the parse gate compares against them, and an
-	// evidence receipt digests them as before_sha256.
-	var priorContent []byte
-	priorContentKnown := fileExistenceKnown && !fileExists
-	if fileExists {
-		var readErr error
-		priorContent, readErr = readRegularFile(absPath)
-		priorContentKnown = readErr == nil
-	}
 	// Before anything is written, so a withheld receipt never leaves an
 	// overwritten file behind.
 	if evidenceRequested && fileExists {
@@ -1354,6 +1379,10 @@ func (s *Server) handleWriteFile(ctx context.Context, req mcp.CallToolRequest) (
 		}
 	}
 
+	if fileExists && indexer.LooksUTF16Source(priorContent) {
+		return mcp.NewToolResultError(refuseUTF16Edit("write_file", relPath).Error()), nil
+	}
+
 	if dryRun {
 		// Dry-run: skip the write + reindex but report what would happen,
 		// including a unified-diff preview of the change.
@@ -1361,9 +1390,7 @@ func (s *Server) handleWriteFile(ctx context.Context, req mcp.CallToolRequest) (
 		oldContent := ""
 		if status == "overwritten" {
 			dryStatus = "would_overwrite"
-			if existing, e := readRegularFile(absPath); e == nil {
-				oldContent = string(existing)
-			}
+			oldContent = string(priorContent)
 		}
 		preview := map[string]any{
 			"path":          relPath,
@@ -1380,7 +1407,19 @@ func (s *Server) handleWriteFile(ctx context.Context, req mcp.CallToolRequest) (
 		return s.respondJSONOrTOON(ctx, req, preview)
 	}
 
-	commit, writeErr := s.commitFileMutation(ctx, "write_file", mutationID, fingerprint, relPath, absPath, contentBytes, perm, sourceMutationOperation{kind: sourceWrite, projection: prepared})
+	beforeImage := targetBeforeImage{mode: beforeImageAbsent}
+	if fileExists {
+		beforeImage = targetBeforeImage{
+			mode:        beforeImageBytes,
+			raw:         priorContent,
+			fromBaseSHA: baseSHA != "",
+		}
+	}
+	commit, writeErr := s.commitFileMutation(ctx, "write_file", mutationID, fingerprint, relPath, absPath, contentBytes, perm, sourceMutationOperation{
+		kind:        sourceWrite,
+		projection:  prepared,
+		beforeImage: beforeImage,
+	})
 	defer commit.finishResponseWait()
 	if writeErr != nil {
 		if errors.Is(writeErr, errMutationNotApplied) {
@@ -1502,6 +1541,19 @@ func (s *Server) attachFileDependents(ctx context.Context, result map[string]any
 		result["dependents"] = deps
 		result["dependents_header"] = fileDependentsNote(deps)
 	}
+}
+
+// maxReadFileWholeFileRedactionBytes bounds whole-file secret redaction on
+// windowed read_file calls so multi-MB lockfiles or state files fall back to
+// per-window redaction instead of rescanning the entire file on every page.
+var maxReadFileWholeFileRedactionBytes int64 = 1 << 20
+
+func readFileWholeFileRedactionLimit() int64 {
+	limit := maxReadFileWholeFileRedactionBytes
+	if maxConfigRedactionFileSize > 0 && (limit <= 0 || maxConfigRedactionFileSize < limit) {
+		limit = maxConfigRedactionFileSize
+	}
+	return limit
 }
 
 // windowFileLines slices content to the 1-based line window [offset,
@@ -1800,18 +1852,12 @@ func (s *Server) handleReadFile(ctx context.Context, req mcp.CallToolRequest) (*
 		if resolveErr != nil {
 			return mcp.NewToolResultError(resolveErr.Error()), nil
 		}
-		if guardErr := s.guardSymlinkWithinRepo(ctx, absPath); guardErr != nil {
-			return mcp.NewToolResultError(guardErr.Error()), nil
-		}
+		// resolveFilePath has already checked the selected checkout. Recheck
+		// against the opened file's identity below, not the same input again.
 		sourceView := sourceRequestView(ctx)
 		overlayContent, overlayPresent, overlayDeleted, overlayBaseSHA := s.sourceOverlayFile(ctx, absPath)
-		if sourceView != nil {
-			if !requestViewPathRoot(ctx).contains(absPath) {
-				return mcp.NewToolResultError("source path is outside the selected checkout"), nil
-			}
-			if overlayDeleted {
-				return mcp.NewToolResultError("file is deleted in the current editor buffer"), nil
-			}
+		if sourceView != nil && overlayDeleted {
+			return mcp.NewToolResultError("file is deleted in the current editor buffer"), nil
 		}
 		if !overlayPresent {
 			releaseInteractiveRead = s.beginEditedFileRead(ctx, absPath)
@@ -1841,6 +1887,9 @@ func (s *Server) handleReadFile(ctx context.Context, req mcp.CallToolRequest) (*
 			// bytes. Re-resolving only absPath is insufficient when a symlink is
 			// retargeted outside the repo for the read and restored afterward.
 			if guardErr := s.guardResolvedPathWithinRepo(ctx, absPath, physicalEvidence.resolvedPath); guardErr != nil {
+				return mcp.NewToolResultError(guardErr.Error()), nil
+			}
+			if guardErr := s.guardViewPathConfinement(ctx, physicalEvidence.resolvedPath); guardErr != nil {
 				return mcp.NewToolResultError(guardErr.Error()), nil
 			}
 			if sourceView != nil && !requestViewPathRoot(ctx).contains(physicalEvidence.resolvedPath) {
@@ -1909,10 +1958,14 @@ func (s *Server) handleReadFile(ctx context.Context, req mcp.CallToolRequest) (*
 	// the file's lines. This is the bounded-read path for large files — the
 	// salience/compress transforms below reshape a whole body, whereas a
 	// window is a plain "lines M..N" cut the caller asked for explicitly.
+	rawFull := content
+	origHasTrailingNewline := bytes.HasSuffix(content, []byte("\n"))
+	requestedOffset := req.GetInt("offset", 0)
+	requestedLimit := req.GetInt("limit", 0)
 	windowed := false
 	var winStart, winEnd, winTotal int
-	if offset := req.GetInt("offset", 0); offset > 0 || req.GetInt("limit", 0) > 0 {
-		content, windowed, winStart, winEnd, winTotal = windowFileLines(content, offset, req.GetInt("limit", 0))
+	if requestedOffset > 0 || requestedLimit > 0 {
+		content, windowed, winStart, winEnd, winTotal = windowFileLines(content, requestedOffset, requestedLimit)
 	}
 
 	isBinary := looksBinary(content)
@@ -1927,9 +1980,17 @@ func (s *Server) handleReadFile(ctx context.Context, req mcp.CallToolRequest) (*
 	} else {
 		language = s.detectLanguageForPath(ctx, absPath, relPath)
 	}
+	compressBodies := req.GetBool("compress_bodies", false)
+	keepSpec := req.GetString("keep", "")
+	fidelityGlobsSpec := req.GetString("fidelity_globs", "")
+	textMode := s.useTextReadFormat(ctx, req)
+	preTransformLines := 0
+	if textMode && !isBinary && !windowed {
+		preTransformLines = countSourceLines(content, origHasTrailingNewline)
+	}
 	// Graph-dependent compression must use the same current file as its
 	// source bytes. Ordinary raw reads and unsupported eliders stay untouched.
-	if req.GetBool("compress_bodies", false) && req.GetString("keep", "") != "" && elide.IsSupported(language) && sourceRequestView(ctx) == nil && refViewFilesFor(ctx) == nil && !granted && !installedSkillPath(rawPath) {
+	if compressBodies && keepSpec != "" && elide.IsSupported(language) && sourceRequestView(ctx) == nil && refViewFilesFor(ctx) == nil && !granted && !installedSkillPath(rawPath) {
 		ctx, err = s.ensureProjected(ctx, []string{relPath})
 		if err != nil {
 			return s.metadataReadError(ctx, req, err), nil
@@ -1962,12 +2023,12 @@ func (s *Server) handleReadFile(ctx context.Context, req mcp.CallToolRequest) (*
 		// request reader without fetching every symbol's unused adjacency.
 		fileSymbols = s.engineFor(ctx).Reader().GetFileNodes(relPath)
 	}
-	if !compressionPending && req.GetBool("compress_bodies", false) && language != "" && elide.IsSupported(language) {
+	if !compressionPending && compressBodies && language != "" && elide.IsSupported(language) {
 		symbols := fileSymbols
 		if compressionBound {
 			symbols = compressionSymbols // Never re-query ranges after their proof.
 		}
-		keepPred, resolved := resolveKeepPredicate(req.GetString("keep", ""), symbols)
+		keepPred, resolved := resolveKeepPredicate(keepSpec, symbols)
 		decide := fidelityDecideForPath(fidelityRules, relPath)
 		if out, eerr := elide.CompressWith(content, language, elide.Options{Keep: keepPred, Decide: decide}); eerr == nil && len(out) != len(content) {
 			content = out
@@ -1979,7 +2040,8 @@ func (s *Server) handleReadFile(ctx context.Context, req mcp.CallToolRequest) (*
 	// Salience truncation: collapse leaf-statement runs (and head-cut
 	// non-code files) when the file is still over the max_lines budget.
 	salienceTruncated := false
-	if maxLines := req.GetInt("max_lines", 0); maxLines > 0 {
+	maxLines := req.GetInt("max_lines", 0)
+	if maxLines > 0 {
 		if out, truncated, _ := elide.SalienceTruncate(content, language, maxLines); truncated {
 			content = out
 			salienceTruncated = true
@@ -2004,12 +2066,39 @@ func (s *Server) handleReadFile(ctx context.Context, req mcp.CallToolRequest) (*
 	// Withhold secret-shaped values from config / data-leaf files unless the
 	// caller explicitly opts out. Keys stay readable; only secret-shaped values
 	// are replaced.
-	if !granted && !isBinary {
-		if red, did := s.maybeRedactConfigLeaf(language, relPath, allowSecrets, string(content)); did {
+	//
+	// For windowed reads within the whole-file redaction size bound (and whose
+	// full buffer is non-binary and may carry multi-line secret context), redact
+	// on the full buffer first so context above the window (e.g. a Kubernetes
+	// `kind: Secret` header, a PEM BEGIN marker, or a multi-line YAML/JSON
+	// credential key) still applies, then slice the exact same line window.
+	// Ordinary source and config files without multi-line markers stay on the
+	// per-window path with zero full-file string copy or regex scan. Binary
+	// detection (isBinary) stays per-window, so a text window after an early NUL
+	// byte still falls back to per-window redaction instead of being skipped,
+	// and multi-MB files stay O(window) instead of rescanning every page.
+	//
+	// !allowSecrets and redactConfigSecretsEnabled are intentional short-circuits
+	// before scanning or copying rawFull (maybeRedactConfigLeaf enforces both too).
+	if !granted && !isBinary && !allowSecrets && s.redactConfigSecretsEnabled(relPath) {
+		configLeaf := isConfigLeafContent(language, relPath, "")
+		if windowed && !bodiesElided && !salienceTruncated &&
+			int64(len(rawFull)) <= readFileWholeFileRedactionLimit() &&
+			!looksBinary(rawFull) &&
+			secretredact.NeedsWholeFileRedaction(relPath, rawFull, configLeaf) {
+			if redFull, did := s.maybeRedactConfigLeaf(language, relPath, allowSecrets, string(rawFull)); did {
+				redWin, _, _, _, _ := windowFileLines([]byte(redFull), requestedOffset, requestedLimit)
+				if !bytes.Equal(redWin, content) {
+					content = redWin
+					secretsRedacted = true
+				}
+			}
+		} else if red, did := s.maybeRedactConfigLeaf(language, relPath, allowSecrets, string(content)); did {
 			content = []byte(red)
 			secretsRedacted = true
 		}
 	}
+
 	// The digest's scope is the full disk buffer, so the secret-intent gate has
 	// to be judged on those bytes rather than on whatever survived into the
 	// response. Keying it off secretsRedacted let any transform that dropped the
@@ -2026,7 +2115,11 @@ func (s *Server) handleReadFile(ctx context.Context, req mcp.CallToolRequest) (*
 	}
 
 	maxChars := req.GetInt("max_chars", 0)
-	content, contentTruncated := capReadFileContent(content, maxChars, isBinary)
+	preMaxCharsLines := 0
+	if textMode && !isBinary && !windowed && maxChars > 0 {
+		preMaxCharsLines = countSourceLines(content, origHasTrailingNewline)
+	}
+	content, maxCharsTruncated := capReadFileContent(content, maxChars, isBinary)
 
 	if view := sourceRequestView(ctx); view != nil {
 		if err := ctx.Err(); err != nil {
@@ -2039,6 +2132,148 @@ func (s *Server) handleReadFile(ctx context.Context, req mcp.CallToolRequest) (*
 			view.freshness.fresh = true
 		}
 	}
+
+	// Base non-window omission notes are computed ahead of text-mode windowing
+	// so fitReadFileTextWindow measures exact header bytes before slicing.
+	baseOmissions := pathOmissions(relPath)
+	if servedFromOverlay {
+		baseOmissions = append(baseOmissions, omission("overlay",
+			"served from an active editor-buffer overlay, not the file currently on disk"))
+	}
+	if isBinary {
+		baseOmissions = append(baseOmissions, omission("binary",
+			"file is binary — the content field holds raw bytes, not source text"))
+	}
+	if bodiesElided {
+		baseOmissions = append(baseOmissions, omission("compressed",
+			"function and method bodies replaced with elided stubs; signatures and structure kept"))
+	}
+	if salienceTruncated {
+		baseOmissions = append(baseOmissions, omission("truncated",
+			"oversized source reduced toward its control-flow skeleton; runs of leaf statements collapsed"))
+	}
+	if maxCharsTruncated {
+		baseOmissions = append(baseOmissions, omission("content_truncated",
+			fmt.Sprintf("content limited to max_chars=%d encoded bytes at a valid UTF-8 boundary", maxChars)))
+	}
+	if utf16Decoded {
+		baseOmissions = append(baseOmissions, utf16DecodedOmission())
+	}
+	var secretsOmission map[string]any
+	if secretsRedacted {
+		detail := "secret-shaped values in this config file were withheld; pass allow_secrets:true to read them"
+		if !grantConfigRedacted && !isConfigLeafContent(language, relPath, string(diskContent)) {
+			detail = "credential-shaped values (private keys, provider tokens) in this file were withheld; pass allow_secrets:true to read them"
+		}
+		secretsOmission = omission("secrets_withheld", detail)
+	}
+
+	var sourceEvidence map[string]any
+	if sourceRequestView(ctx) != nil {
+		source := "disk"
+		if servedFromOverlay {
+			source = "overlay"
+		}
+		sourceEvidence = map[string]any{"verified": true, "content_source": source, "byte_count": originalBytes}
+	}
+	servedFrom := ""
+	if servedFromOverlay {
+		servedFrom = "overlay"
+	}
+	if viewURI != "" {
+		servedFrom = "view"
+	}
+
+	var (
+		precomputedDeps       []string
+		dependentsHeader      string
+		budgetWindowed        bool
+		singleLineTruncated   bool
+		binaryBudgetTruncated bool
+		budgetTruncated       bool
+		budgetOmission        map[string]any
+		textWindowMeta        readFileTextFitOutput
+	)
+	if textMode {
+		if sourceRequestView(ctx) == nil {
+			precomputedDeps = s.fileDependents(ctx, relPath)
+			if len(precomputedDeps) > 0 {
+				dependentsHeader = fileDependentsNote(precomputedDeps)
+			}
+		}
+		fitOmissions := append([]map[string]any(nil), baseOmissions...)
+		if secretsOmission != nil {
+			fitOmissions = append(fitOmissions, secretsOmission)
+		}
+		var physMeta readFileTextPhysicalMeta
+		if physicalEvidenceRequested {
+			contentSource := "disk"
+			if servedFromOverlay {
+				contentSource = "overlay"
+			}
+			physMeta = readFileTextPhysicalMeta{
+				requested:       true,
+				resolvedPath:    physicalEvidence.resolvedPath,
+				byteCount:       physicalEvidence.byteCount,
+				contentSHA256:   physicalEvidence.contentSHA256,
+				contentSource:   contentSource,
+				symlinkResolved: physicalEvidence.symlinkResolved,
+				readAt:          readFileReadAtPlaceholder,
+			}
+		}
+		baseAltered := servedFromOverlay || isBinary || bodiesElided || salienceTruncated || secretsRedacted || maxCharsTruncated || utf16Decoded || !utf8.Valid(content)
+		budget := s.effectiveToolBudget(ctx, "read_file", req)
+		textWindowMeta = fitReadFileTextWindow(readFileTextFitInput{
+			relPath:                relPath,
+			language:               language,
+			content:                content,
+			originalBytes:          originalBytes,
+			origHasTrailingNewline: origHasTrailingNewline,
+			preTransformLines:      preTransformLines,
+			preMaxCharsLines:       preMaxCharsLines,
+			windowed:               windowed,
+			winStart:               winStart,
+			winEnd:                 winEnd,
+			winTotal:               winTotal,
+			requestedOffset:        requestedOffset,
+			requestedLimit:         requestedLimit,
+			compressBodies:         compressBodies,
+			keepSpec:               keepSpec,
+			maxLines:               maxLines,
+			maxChars:               maxChars,
+			fidelityGlobs:          fidelityGlobsSpec,
+			isBinary:               isBinary,
+			bodiesElided:           bodiesElided,
+			salienceTruncated:      salienceTruncated,
+			maxCharsTruncated:      maxCharsTruncated,
+			compressionPending:     compressionPending,
+			servedFrom:             servedFrom,
+			viewURI:                viewURI,
+			dependentsHeader:       dependentsHeader,
+			sourceEvidence:         sourceEvidence,
+			physical:               physMeta,
+			baseContentAltered:     baseAltered,
+			baseOmissions:          fitOmissions,
+			budget:                 budget,
+			displayBudget:          displayBudgetForNotice(ctx, budget),
+			viewReserve:            viewRiderReserveBytes(ctx),
+			facade:                 isFacadeCall(ctx),
+			allowSecrets:           allowSecrets,
+			explicitText:           s.explicitTextFormatOverride(ctx, req),
+			viewSelector:           explicitRequestViewSelector(ctx),
+		})
+		content = textWindowMeta.content
+		windowed = textWindowMeta.windowed
+		winStart = textWindowMeta.winStart
+		winEnd = textWindowMeta.winEnd
+		winTotal = textWindowMeta.winTotal
+		budgetWindowed = textWindowMeta.budgetWindowed
+		singleLineTruncated = textWindowMeta.singleLineTruncated
+		binaryBudgetTruncated = textWindowMeta.binaryBudgetTruncated
+		budgetTruncated = textWindowMeta.budgetTruncated
+		budgetOmission = textWindowMeta.budgetOmission
+	}
+
 	result := map[string]any{
 		"path":           relPath,
 		"language":       language,
@@ -2050,14 +2285,10 @@ func (s *Server) handleReadFile(ctx context.Context, req mcp.CallToolRequest) (*
 		result["compression_state"] = "pending"
 		result["compression_reason"] = "source_projection_unavailable"
 	}
-	if sourceRequestView(ctx) != nil {
-		source := "disk"
-		if servedFromOverlay {
-			source = "overlay"
-		}
-		result["source_evidence"] = map[string]any{"verified": true, "content_source": source, "byte_count": originalBytes}
+	if sourceEvidence != nil {
+		result["source_evidence"] = sourceEvidence
 	}
-	if contentTruncated {
+	if maxCharsTruncated {
 		result["content_truncated"] = true
 		result["max_chars"] = maxChars
 	}
@@ -2091,7 +2322,7 @@ func (s *Server) handleReadFile(ctx context.Context, req mcp.CallToolRequest) (*
 		}
 	}
 	if physicalEvidenceRequested {
-		contentAltered := servedFromOverlay || isBinary || bodiesElided || salienceTruncated || windowed || secretsRedacted || contentTruncated || utf16Decoded || !utf8.Valid(content)
+		contentAltered := servedFromOverlay || isBinary || bodiesElided || salienceTruncated || windowed || secretsRedacted || maxCharsTruncated || budgetWindowed || singleLineTruncated || binaryBudgetTruncated || budgetTruncated || utf16Decoded || !utf8.Valid(content)
 		contentSource := "disk"
 		if servedFromOverlay {
 			contentSource = "overlay"
@@ -2111,40 +2342,17 @@ func (s *Server) handleReadFile(ctx context.Context, req mcp.CallToolRequest) (*
 
 	// Omission notes: tell the model what the payload deliberately
 	// leaves out or reshapes, so it does not reason about absent code.
-	omissions := pathOmissions(relPath)
-	if servedFromOverlay {
-		omissions = append(omissions, omission("overlay",
-			"served from an active editor-buffer overlay, not the file currently on disk"))
-	}
-	if isBinary {
-		omissions = append(omissions, omission("binary",
-			"file is binary — the content field holds raw bytes, not source text"))
-	}
-	if bodiesElided {
-		omissions = append(omissions, omission("compressed",
-			"function and method bodies replaced with elided stubs; signatures and structure kept"))
-	}
-	if salienceTruncated {
-		omissions = append(omissions, omission("truncated",
-			"oversized source reduced toward its control-flow skeleton; runs of leaf statements collapsed"))
-	}
-	if contentTruncated {
-		omissions = append(omissions, omission("content_truncated",
-			fmt.Sprintf("content limited to max_chars=%d encoded bytes at a valid UTF-8 boundary", maxChars)))
-	}
-	if utf16Decoded {
-		omissions = append(omissions, utf16DecodedOmission())
-	}
-	if windowed {
+	omissions := make([]map[string]any, 0, len(baseOmissions)+2)
+	omissions = append(omissions, baseOmissions...)
+	if windowed && !budgetWindowed && !singleLineTruncated {
 		omissions = append(omissions, omission("windowed",
 			fmt.Sprintf("returned lines %d-%d of %d; the rest of the file was not included (offset/limit window)", winStart, winEnd, winTotal)))
 	}
-	if secretsRedacted {
-		detail := "secret-shaped values in this config file were withheld; pass allow_secrets:true to read them"
-		if !grantConfigRedacted && !isConfigLeafContent(language, relPath, string(diskContent)) {
-			detail = "credential-shaped values (private keys, provider tokens) in this file were withheld; pass allow_secrets:true to read them"
-		}
-		omissions = append(omissions, omission("secrets_withheld", detail))
+	if secretsOmission != nil {
+		omissions = append(omissions, secretsOmission)
+	}
+	if budgetOmission != nil {
+		omissions = append(omissions, budgetOmission)
 	}
 	if len(omissions) > 0 {
 		result["omissions"] = omissions
@@ -2171,7 +2379,7 @@ func (s *Server) handleReadFile(ctx context.Context, req mcp.CallToolRequest) (*
 		contentStr := string(content)
 		returned := tokens.CachedCountInt64(contentStr)
 		fullFile := returned
-		if bodiesElided || salienceTruncated || windowed || contentTruncated {
+		if bodiesElided || salienceTruncated || windowed || maxCharsTruncated || budgetWindowed || singleLineTruncated || binaryBudgetTruncated || budgetTruncated {
 			fullFile = int64(tokens.EstimateFromSample(originalBytes, contentStr))
 		}
 		stats := s.tokenStatsFor(ctx)
@@ -2182,9 +2390,19 @@ func (s *Server) handleReadFile(ctx context.Context, req mcp.CallToolRequest) (*
 	}
 
 	if sourceRequestView(ctx) == nil {
-		s.attachFileDependents(ctx, result, relPath)
+		if textMode {
+			if len(precomputedDeps) > 0 {
+				result["dependents"] = precomputedDeps
+				result["dependents_header"] = dependentsHeader
+			}
+		} else {
+			s.attachFileDependents(ctx, result, relPath)
+		}
 	}
 
+	if textMode {
+		return s.renderReadFileText(ctx, result, textWindowMeta), nil
+	}
 	if s.isTOON(ctx, req) {
 		return returnTOON(result)
 	}

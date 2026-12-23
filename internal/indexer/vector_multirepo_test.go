@@ -1,3 +1,5 @@
+//go:build !gortex_indexer_sharded || gortex_indexer_shard2
+
 package indexer
 
 import (
@@ -12,23 +14,6 @@ import (
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
 	"github.com/zzet/gortex/internal/search"
 )
-
-func requirePublishedVectorStats(
-	t *testing.T,
-	sw *search.Swappable,
-	wantVectorCount int,
-	wantChunks bool,
-) {
-	t.Helper()
-	backend, release := sw.AcquireBackend()
-	defer release()
-	hybrid, ok := backend.(*search.HybridBackend)
-	require.True(t, ok, "shared search backend must publish one hybrid layer")
-	require.NotNil(t, hybrid.VectorIndex())
-	require.Equal(t, wantVectorCount, hybrid.VectorIndex().Count())
-	require.Equal(t, wantChunks, hybrid.VectorIndex().HasChunks())
-	require.Zero(t, hybrid.VectorSizeBytes(), "multi-repo publication must never retain a repo-local heap HNSW")
-}
 
 func TestIndexMultiRepoPublishesCombinedDurableVectorCorpus(t *testing.T) {
 	repos := coldOrchestrationRepos(t, 2)

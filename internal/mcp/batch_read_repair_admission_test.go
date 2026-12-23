@@ -1,3 +1,5 @@
+//go:build !gortex_mcp_sharded || gortex_mcp_shard1
+
 package mcp
 
 import (
@@ -59,7 +61,7 @@ func testBatchReaderAcrossAdmission(t *testing.T, finishBeforeAdmission bool) {
 	require.NotNil(t, idx)
 	watcher := &canonicalPublicationWatcher{hold: true}
 	s := newAtomicBatchTestServer(t, watcher)
-	s.mutationReindexWait = time.Nanosecond
+	s.editAckMode = config.EditAckLocal
 	type execution struct {
 		observation indexer.ReadRepairObservation
 		err         error

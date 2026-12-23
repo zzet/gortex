@@ -1,3 +1,5 @@
+//go:build !gortex_mcp_sharded || gortex_mcp_shard1
+
 package mcp
 
 import (
@@ -19,17 +21,6 @@ import (
 // every routed content search, was the one nothing held. These tests drive the
 // real tool middleware (wrapToolHandler, through callWithView) rather than the
 // primitives, because the claim is about a request's lifetime.
-
-// viewTestOwner is the dedicated owner of the fixture's repository: the
-// registration a base pin finds when it looks up the view's repo prefix.
-func viewTestOwner() graphview.RepositoryOwner {
-	return graphview.RepositoryOwner{
-		GraphID:     "repo",
-		CheckoutID:  viewTestPrimary,
-		Incarnation: "inc-primary",
-		RepoPrefix:  "repo",
-	}
-}
 
 func TestRoutedRequestPinsTheBaseCorpusForItsLifetime(t *testing.T) {
 	stack := newViewStack(t)

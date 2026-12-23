@@ -20,6 +20,7 @@
 package elide
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -35,10 +36,12 @@ import (
 	csharplang "github.com/zzet/gortex/internal/parser/tsitter/csharp"
 	elixirlang "github.com/zzet/gortex/internal/parser/tsitter/elixir"
 	golang "github.com/zzet/gortex/internal/parser/tsitter/golang"
+	imbalang "github.com/zzet/gortex/internal/parser/tsitter/imba"
 	javalang "github.com/zzet/gortex/internal/parser/tsitter/java"
 	jslang "github.com/zzet/gortex/internal/parser/tsitter/javascript"
 	kotlinlang "github.com/zzet/gortex/internal/parser/tsitter/kotlin"
 	mqllang "github.com/zzet/gortex/internal/parser/tsitter/mql"
+	nelualang "github.com/zzet/gortex/internal/parser/tsitter/nelua"
 	phplang "github.com/zzet/gortex/internal/parser/tsitter/php"
 	pylang "github.com/zzet/gortex/internal/parser/tsitter/python"
 	rubylang "github.com/zzet/gortex/internal/parser/tsitter/ruby"
@@ -202,8 +205,10 @@ type stubStyle int
 
 const (
 	stubBrace  stubStyle = iota // { /* N lines elided */ }
+	stubNelua                   // --[[ N lines elided ]]
 	stubPython                  // ...  # N lines elided
 	stubRuby                    // # N lines elided
+	stubImba                    // # N lines elided
 	stubElixir                  // # N lines elided  (between `do` and `end`)
 )
 
@@ -362,7 +367,20 @@ var (
 )
 
 func initSpecs() {
+	neluaBody := namedChildFinder("function_body")
+	neluaBlock := namedChildFinder("block")
 	specs = map[string]*languageSpec{
+		"nelua": {
+			grammarFn: nelualang.GetLanguage,
+			parents:   parents("function_declaration", "function_expression"),
+			findBody: func(node *sitter.Node) *sitter.Node {
+				if body := neluaBody(node); body != nil {
+					return neluaBlock(body)
+				}
+				return nil
+			},
+			style: stubNelua,
+		},
 		"go": {
 			grammarFn: golang.GetLanguage,
 			parents:   parents("function_declaration", "method_declaration"),
@@ -394,6 +412,12 @@ func initSpecs() {
 			),
 			findBody: fieldFinder("body", "statement_block"),
 			style:    stubBrace,
+		},
+		"imba": {
+			grammarFn: imbalang.GetLanguage,
+			parents:   parents("function_declaration", "method_definition", "getter", "setter", "variable_declarator", "arrow_function"),
+			findBody:  imbalang.Body,
+			style:     stubImba,
 		},
 		"javascript": {
 			grammarFn: jslang.GetLanguage,
@@ -644,6 +668,9 @@ func declName(node *sitter.Node, src []byte) string {
 		return ""
 	}
 	if n := node.ChildByFieldName("name"); n != nil {
+		if n.Type() == "typed_identifier" {
+			return imbalang.Name(n, src)
+		}
 		return n.Content(src)
 	}
 	// C / C++: the name lives inside nested declarator wrappers.
@@ -708,6 +735,9 @@ func collectRanges(root *sitter.Node, spec *languageSpec, src []byte, opts Optio
 			if eligible {
 				if body := spec.findBody(node); body != nil {
 					name := declName(node, src)
+					if spec.style == stubNelua {
+						_, name = nelualang.FunctionName(node, src)
+					}
 					switch opts.verdict(Decl{
 						Name:     name,
 						Kind:     kind,
@@ -731,10 +761,20 @@ func collectRanges(root *sitter.Node, spec *languageSpec, src []byte, opts Optio
 						})
 						return
 					default: // FidelityCompress
-						stub, lineCount := renderStub(spec.style, body, src)
-						_ = lineCount
+						stub, _ := renderStub(spec.style, body, src)
+						start := body.StartByte()
+						if spec.style == stubImba && body.Type() == "arrow_function" {
+							// The hidden block starts after the do parameters.
+							first := body.ChildByFieldName("body")
+							header := src[start:first.StartByte()]
+							start += uint32(len(bytes.TrimRight(header, " \t\r\n")))
+							// Don't let a comment swallow a callback's closing delimiter.
+							if rest := bytes.TrimLeft(src[body.EndByte():], " \t"); len(rest) > 0 && rest[0] != '\r' && rest[0] != '\n' {
+								stub += "\n"
+							}
+						}
 						out = append(out, elideRange{
-							startByte: body.StartByte(),
+							startByte: start,
 							endByte:   body.EndByte(),
 							stub:      stub,
 						})
@@ -759,8 +799,10 @@ func collectRanges(root *sitter.Node, spec *languageSpec, src []byte, opts Optio
 func omitMarker(style stubStyle, name string) string {
 	prefix := "//"
 	switch style {
-	case stubPython, stubRuby, stubElixir:
+	case stubPython, stubRuby, stubElixir, stubImba:
 		prefix = "#"
+	case stubNelua:
+		prefix = "--"
 	}
 	if name == "" {
 		return prefix + " declaration omitted"
@@ -772,6 +814,10 @@ func renderStub(style stubStyle, body *sitter.Node, src []byte) (string, int) {
 	startRow := int(body.StartPoint().Row)
 	endRow := int(body.EndPoint().Row)
 	switch style {
+	case stubNelua:
+		// A block comment keeps the trailing end visible on one-line functions.
+		lines := max(endRow-startRow+1, 1)
+		return fmt.Sprintf("--[[ %d lines elided ]]", lines), lines
 	case stubBrace:
 		// {…} body: lines strictly between the opening and closing brace.
 		// Single-line body { foo } collapses to 1.
@@ -784,6 +830,10 @@ func renderStub(style stubStyle, body *sitter.Node, src []byte) (string, int) {
 		// we emit only the ellipsis stub.
 		lines := max(endRow-startRow+1, 1)
 		return fmt.Sprintf("...  # %d lines elided", lines), lines
+	case stubImba:
+		// Imba's statement_block includes the newline and first indent.
+		lines := max(endRow-startRow, 1)
+		return fmt.Sprintf(" # %d lines elided", lines), lines
 	case stubRuby:
 		// body_statement byte range is the inner statements; the
 		// surrounding `def name`/`end` keywords stay verbatim. The

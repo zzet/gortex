@@ -127,6 +127,9 @@ type editProbeSummary struct {
 	// here rather than failed.
 	AccountingStates      map[string]int `json:"accounting_states,omitempty"`
 	AccountingUnavailable map[string]int `json:"accounting_unavailable,omitempty"`
+	// Readback answers that claimed an exact, unlabelled view and were wrong
+	// (markExactClaimedIncorrect); omitted when there were none.
+	ExactClaimedIncorrect int `json:"exact_claimed_incorrect,omitempty"`
 }
 
 // One pending kind across the run: how many records were pending, how many
@@ -211,6 +214,7 @@ func summarizeEditProbe(records []editProbeRecord, seed int64) *editProbeSummary
 	values := map[string]*measure{}
 	for _, record := range records {
 		out.Outcomes[record.Outcome]++
+		out.ExactClaimedIncorrect += record.ExactClaimedIncorrect
 		add := func(name string, metric Metric) {
 			m := values[name]
 			if m == nil {

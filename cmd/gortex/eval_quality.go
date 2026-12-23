@@ -76,10 +76,10 @@ var evalQualityDriftCmd = &cobra.Command{
 		w := quality.DriftWarning{Previous: prev, Current: prev}
 		if strings.ToLower(evalQualityFormat) == "json" {
 			body, _ := json.MarshalIndent(map[string]any{
-				"stored":    prev,
-				"drift":     w.HasDrift(),
-				"changes":   w.Changes,
-				"note":      "drift inspector — write fingerprints via `gortex eval embedders` or the daemon warmup; this read-only path reports the stored record",
+				"stored":  prev,
+				"drift":   w.HasDrift(),
+				"changes": w.Changes,
+				"note":    "drift inspector — write fingerprints via `gortex eval embedders` or the daemon warmup; this read-only path reports the stored record",
 			}, "", "  ")
 			_, _ = cmd.OutOrStdout().Write(append(body, '\n'))
 			return nil

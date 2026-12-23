@@ -635,11 +635,15 @@ type ViewBinding struct {
 	Route           *RouteOverview `json:"route,omitempty"`
 	CoordinatorLive bool           `json:"coordinator_live"`
 
+	// LoadState and LoadReason report a configured repository that is still
+	// loading or failed to load (empty once registered and ready).
+	LoadState  string `json:"load_state,omitempty"`
+	LoadReason string `json:"load_reason,omitempty"`
+
 	// Composed reports that a composed checkout view answers rather than the
 	// base corpus on its own.
 	Composed bool `json:"composed"`
-	// Reason states why the base corpus answers, empty when a composed view
-	// does.
+	// Reason explains why the checkout's view is pending or unavailable.
 	Reason string `json:"reason,omitempty"`
 	// Chain is the binding steps in the order they were walked.
 	Chain []string `json:"chain"`
@@ -647,10 +651,9 @@ type ViewBinding struct {
 
 // ExplainView walks the binding chain for one filesystem path.
 //
-// Nothing is built and nothing is probed: every step reads a catalog row or
-// this process's coordinator registry, so the answer describes the daemon a
-// caller is actually talking to rather than one that would exist after a
-// reconciliation.
+// The catalog describes what is published. For a live automatic checkout,
+// existing coordinator evidence also indicates when the published route is
+// behind. This does not start a build or take a working-tree sample.
 func (l *CheckoutLifecycle) ExplainView(ctx context.Context, path string) (ViewBinding, error) {
 	if l == nil {
 		return ViewBinding{}, fmt.Errorf("indexer: checkout lifecycle is not wired")
@@ -663,12 +666,34 @@ func (l *CheckoutLifecycle) ExplainView(ctx context.Context, path string) (ViewB
 		abs = path
 	}
 	out := ViewBinding{Path: abs}
+	var pendingLoad RepoLoad
+	hasPendingLoad := false
+	if l.mi != nil {
+		if rec, ok := l.mi.PendingRepoForPath(abs); ok && !rec.State.Ready() {
+			pendingLoad, hasPendingLoad = rec, true
+			out.LoadState = string(rec.State)
+			out.LoadReason = rec.Reason
+		}
+	}
+	applyUnavailable := func(b ViewBinding) ViewBinding {
+		if hasPendingLoad && pendingLoad.State.Unavailable() {
+			b.Composed = false
+			b.Reason = fmt.Sprintf("repository load %s: %s", pendingLoad.State, pendingLoad.Reason)
+			b.Chain = append(b.Chain, fmt.Sprintf("configured repository %s load state is %s: %s", pendingLoad.Root, pendingLoad.State, pendingLoad.Reason))
+		}
+		return b
+	}
 
 	checkout, found, err := l.checkoutForPath(ctx, abs)
 	if err != nil {
-		return out, err
+		return applyUnavailable(out), err
 	}
 	if !found {
+		if hasPendingLoad {
+			out.Reason = fmt.Sprintf("repository load %s: %s", pendingLoad.State, pendingLoad.Reason)
+			out.Chain = append(out.Chain, fmt.Sprintf("configured repository %s load state is %s: %s", pendingLoad.Root, pendingLoad.State, pendingLoad.Reason))
+			return out, nil
+		}
 		out.Reason = "no registered checkout contains this path"
 		out.Chain = append(out.Chain, "path "+abs+" is inside no registered checkout")
 		if prefix := l.ResolvePrefix(abs); prefix != "" {
@@ -722,7 +747,7 @@ func (l *CheckoutLifecycle) ExplainView(ctx context.Context, path string) (ViewB
 		}
 		out.Reason = "the checkout is " + string(checkout.State) + ", so its graph is available only as a read-only fallback"
 		out.Chain = append(out.Chain, "state is "+string(checkout.State)+": no checkout-specific layers are composed")
-		return out, nil
+		return applyUnavailable(out), nil
 	}
 
 	if checkout.EffectiveMode != store_sqlite.CheckoutModeAutomatic {
@@ -732,23 +757,23 @@ func (l *CheckoutLifecycle) ExplainView(ctx context.Context, path string) (ViewB
 			out.GraphID, out.RepoPrefix = owned.GraphID, owned.RepoPrefix
 			out.Chain = append(out.Chain, "corpus "+owned.RepoPrefix+" holds its nodes")
 		}
-		return out, nil
+		return applyUnavailable(out), nil
 	}
 	out.Chain = append(out.Chain, "mode is automatic: the family's primary corpus is the base")
 
 	if primary == nil {
 		out.Reason = "the family has no primary corpus to compose over"
-		return out, nil
+		return applyUnavailable(out), nil
 	}
 	out.GraphID, out.RepoPrefix = primary.GraphID, primary.RepoPrefix
 
 	route, routed, err := l.catalog.GetCheckoutRoute(ctx, checkout.CheckoutID)
 	if err != nil {
-		return out, err
+		return applyUnavailable(out), err
 	}
 	if !routed {
 		out.Reason = "the checkout has no route, so the base corpus answers"
-		return out, nil
+		return applyUnavailable(out), nil
 	}
 	out.Route = routeOverviewOf(route)
 	out.GraphID = route.GraphID
@@ -757,11 +782,39 @@ func (l *CheckoutLifecycle) ExplainView(ctx context.Context, path string) (ViewB
 		route.GraphID, route.CommitGenerationID, route.DirtyGenerationID))
 	if !graphview.RouteReady(route) {
 		out.Reason = "the route is " + string(route.State) + " and does not name both generations yet"
-		return out, nil
+		return applyUnavailable(out), nil
+	}
+	if hasPendingLoad && pendingLoad.State.Unavailable() {
+		return applyUnavailable(out), nil
 	}
 	out.Composed = true
+	dirty, found, err := l.catalog.GetViewGeneration(ctx, route.DirtyGenerationID)
+	if err != nil {
+		return out, err
+	}
+	if found && l.CheckoutRouteBehind(checkout.CheckoutID, checkout.RootPath, dirty.LowerViewFingerprint) {
+		out.Route.State = string(store_sqlite.RoutePending)
+		out.Route.Ready = false
+		out.Reason = "the last published composed view is behind the checkout"
+		out.Chain = append(out.Chain, out.Reason)
+		return out, nil
+	}
 	out.Chain = append(out.Chain, "both layers are published: the composed checkout view answers")
 	return out, nil
+}
+
+// CheckoutRouteBehind compares a linked route's fingerprint with the live
+// coordinator's working-tree evidence. A dormant coordinator or an unknown
+// fingerprint supplies no evidence. The coordinator lock is released before
+// consulting the sampler and checking the recorded HEAD files.
+func (l *CheckoutLifecycle) CheckoutRouteBehind(checkoutID, root, fingerprint string) bool {
+	if l == nil || fingerprint == "" {
+		return false
+	}
+	l.coordMu.Lock()
+	c := l.coordinators[checkoutID]
+	l.coordMu.Unlock()
+	return c != nil && pathkey.EqualPaths(c.root, root) && c.sampler.ObservedRouteBehind(fingerprint)
 }
 
 // checkoutForPath finds the registered checkout a path sits in, preferring the

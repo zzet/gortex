@@ -336,6 +336,7 @@ type checkoutOutcome struct {
 	Preserved       []dependentPayload `json:"preserved"`
 	Blockers        []string           `json:"blockers"`
 	Demoted         bool               `json:"demoted"`
+	Pending         bool               `json:"pending"`
 	NodesRemoved    int                `json:"nodes_removed"`
 	EdgesRemoved    int                `json:"edges_removed"`
 	RevokedIntents  []string           `json:"revoked_intents"`
@@ -400,6 +401,8 @@ type viewBindingPayload struct {
 	Route           *routePayload `json:"route"`
 	CoordinatorLive bool          `json:"coordinator_live"`
 	Composed        bool          `json:"composed"`
+	LoadState       string        `json:"load_state"`
+	LoadReason      string        `json:"load_reason"`
 	Reason          string        `json:"reason"`
 	Chain           []string      `json:"chain"`
 }
@@ -667,6 +670,12 @@ func renderViewBinding(w io.Writer, payload viewBindingPayload) {
 			payload.Route.CommitGenerationID, payload.Route.DirtyGenerationID, payload.Route.Ready)
 	}
 	fmt.Fprintf(w, "composed: %t  coordinator: %t\n", payload.Composed, payload.CoordinatorLive)
+	if payload.LoadState != "" {
+		fmt.Fprintf(w, "load_state: %s\n", payload.LoadState)
+	}
+	if payload.LoadReason != "" {
+		fmt.Fprintf(w, "load_reason: %s\n", payload.LoadReason)
+	}
 	if payload.Reason != "" {
 		fmt.Fprintf(w, "reason: %s\n", payload.Reason)
 	}

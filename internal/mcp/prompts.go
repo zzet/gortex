@@ -3,14 +3,46 @@ package mcp
 import (
 	"context"
 	"fmt"
+	"path/filepath"
+	"sort"
 	"strings"
 
 	"github.com/mark3labs/mcp-go/mcp"
 	"github.com/zzet/gortex/internal/analysis"
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/query"
+	"github.com/zzet/gortex/internal/reach"
 	"github.com/zzet/gortex/internal/textsafe"
 )
+
+func writePromptImpactRisk(b *strings.Builder, impact *analysis.ImpactResult) {
+	fmt.Fprintf(b, "**Risk: %s**\n\n", impact.Risk)
+	if issues := impactResultIssues(impact); issues != 0 {
+		fmt.Fprintf(b, "%s\n\n", issues.detail())
+	}
+}
+
+func writePromptBlastRadius(b *strings.Builder, impact *analysis.ImpactResult) {
+	if len(impact.ByDepth) == 0 {
+		return
+	}
+	b.WriteString("### Blast Radius\n")
+	for i, label := range [...]string{"WILL BREAK", "LIKELY AFFECTED", "MAY NEED TESTING"} {
+		depth := i + 1
+		entries := impact.ByDepth[depth]
+		scored := impact.ScoredAtDepth(depth)
+		if len(scored) > 0 {
+			fmt.Fprintf(b, "\n**d=%d (%s):**\n", depth, label)
+		}
+		for j, entry := range entries {
+			if j == len(scored) {
+				fmt.Fprintf(b, "\n**d=%d (%d inferred from parameter types; callers not followed):**\n", depth, len(entries)-j)
+			}
+			fmt.Fprintf(b, "- `%s`\n", instructionLabel(entry.ID))
+		}
+	}
+	b.WriteByte('\n')
+}
 
 func (s *Server) registerPrompts() {
 	s.addPrompt(
@@ -97,13 +129,18 @@ func (s *Server) handlePromptPreCommit(ctx context.Context, req mcp.GetPromptReq
 		return promptResult("Pre-commit review: no symbols affected", b.String()), nil
 	}
 
-	symbolIDs := make([]string, len(diff.ChangedSymbols))
-	for i, cs := range diff.ChangedSymbols {
-		symbolIDs[i] = cs.ID
+	symbolIDs := make([]string, 0, len(diff.ChangedSymbols))
+	for _, cs := range diff.ChangedSymbols {
+		if !reach.IsImpactBinding(graph.NodeKind(cs.Kind)) {
+			symbolIDs = append(symbolIDs, cs.ID)
+		}
+	}
+	if len(symbolIDs) == 0 {
+		return promptResult("Pre-commit review: unscored", "Only local bindings changed; select the enclosing declarations to assess impact."), nil
 	}
 	impact := s.analyzeImpactLazy(ctx, symbolIDs)
 
-	fmt.Fprintf(&b, "**Risk: %s**\n\n", impact.Risk)
+	writePromptImpactRisk(&b, impact)
 	fmt.Fprintf(&b, "Changed: %d symbols in %d files\n\n", len(diff.ChangedSymbols), len(diff.ChangedFiles))
 
 	b.WriteString("### Changed Symbols\n")
@@ -111,24 +148,8 @@ func (s *Server) handlePromptPreCommit(ctx context.Context, req mcp.GetPromptReq
 		fmt.Fprintf(&b, "- `%s` (%s)\n", instructionLabel(cs.ID), instructionLabel(cs.Kind))
 	}
 
-	if len(impact.ByDepth) > 0 {
-		b.WriteString("\n### Blast Radius\n")
-		for depth, entries := range impact.ByDepth {
-			var label string
-			switch depth {
-			case 1:
-				label = "WILL BREAK"
-			case 2:
-				label = "LIKELY AFFECTED"
-			default:
-				label = "MAY NEED TESTING"
-			}
-			fmt.Fprintf(&b, "\n**d=%d (%s):**\n", depth, label)
-			for _, entry := range entries {
-				fmt.Fprintf(&b, "- `%s`\n", instructionLabel(entry.ID))
-			}
-		}
-	}
+	b.WriteByte('\n')
+	writePromptBlastRadius(&b, impact)
 
 	testFiles := s.findTestFiles(ctx, symbolIDs)
 	if len(testFiles) > 0 {
@@ -136,11 +157,17 @@ func (s *Server) handlePromptPreCommit(ctx context.Context, req mcp.GetPromptReq
 		for file, names := range testFiles {
 			fmt.Fprintf(&b, "- `%s`", instructionLabel(file))
 			if len(names) > 0 && strings.HasSuffix(file, "_test.go") {
-				dir := file[:strings.LastIndex(file, "/")]
-				run, runOK := textsafe.ShellQuote(strings.Join(names, "|"))
-				pkg, pkgOK := textsafe.ShellQuote("./" + dir + "/")
-				if runOK && pkgOK {
-					fmt.Fprintf(&b, "\n  ```\n  go test -run %s %s\n  ```", run, pkg)
+				// Run from the package's directory in this request's checkout,
+				// as get_test_targets does: the graph path carries the repo
+				// prefix and says nothing about where go.mod sits.
+				if abs, err := s.resolveGraphPath(ctx, file); err == nil {
+					sorted := append([]string(nil), names...)
+					sort.Strings(sorted)
+					run, runOK := textsafe.ShellQuote(strings.Join(sorted, "|"))
+					dir, dirOK := textsafe.ShellQuote(filepath.Dir(abs))
+					if runOK && dirOK {
+						fmt.Fprintf(&b, "\n  ```\n  go -C %s test -run %s .\n  ```", dir, run)
+					}
 				}
 			}
 			b.WriteString("\n")
@@ -258,13 +285,20 @@ func (s *Server) handlePromptSafeToChange(ctx context.Context, req mcp.GetPrompt
 
 	// A symbol outside the session's workspace is treated as not found
 	// — the prompt must not reveal cross-workspace symbols.
-	var validIDs, notFound []string
+	var validIDs, notFound, bindings []string
 	for _, id := range ids {
-		if n := s.engineFor(ctx).GetSymbol(id); n != nil && s.nodeInSessionScope(ctx, n) {
-			validIDs = append(validIDs, id)
-		} else {
+		n := s.engineFor(ctx).GetSymbol(id)
+		switch {
+		case n == nil || !s.nodeInSessionScope(ctx, n):
 			notFound = append(notFound, id)
+		case reach.IsImpactBinding(n.Kind):
+			bindings = append(bindings, id)
+		default:
+			validIDs = append(validIDs, id)
 		}
+	}
+	if len(bindings) != 0 {
+		return promptError(bindingImpactMessage(bindings)), nil
 	}
 
 	var b strings.Builder
@@ -279,28 +313,10 @@ func (s *Server) handlePromptSafeToChange(ctx context.Context, req mcp.GetPrompt
 
 	impact := s.analyzeImpactLazy(ctx, validIDs)
 
-	fmt.Fprintf(&b, "**Risk: %s**\n\n", impact.Risk)
+	writePromptImpactRisk(&b, impact)
 	fmt.Fprintf(&b, "Symbols to change: %s\n\n", instructionLabel(strings.Join(validIDs, ", ")))
 
-	if len(impact.ByDepth) > 0 {
-		b.WriteString("### Blast Radius\n")
-		for depth, entries := range impact.ByDepth {
-			var label string
-			switch depth {
-			case 1:
-				label = "WILL BREAK"
-			case 2:
-				label = "LIKELY AFFECTED"
-			default:
-				label = "MAY NEED TESTING"
-			}
-			fmt.Fprintf(&b, "\n**d=%d (%s):**\n", depth, label)
-			for _, entry := range entries {
-				fmt.Fprintf(&b, "- `%s`\n", instructionLabel(entry.ID))
-			}
-		}
-		b.WriteString("\n")
-	}
+	writePromptBlastRadius(&b, impact)
 
 	b.WriteString("### Edit Order\n")
 	for _, id := range validIDs {

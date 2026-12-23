@@ -1,3 +1,5 @@
+//go:build !gortex_indexer_sharded || gortex_indexer_shard1
+
 package indexer
 
 import (
@@ -8,23 +10,6 @@ import (
 	"strings"
 	"testing"
 )
-
-// dirtyChainReasonProducers names, for every fallback reason, the test that
-// produces it and asserts it was produced. Parent selection produces all but
-// one; fold_unverified comes only from the inline fold's background check.
-var dirtyChainReasonProducers = map[string]string{
-	dirtyChainFallbackCleanCheckout:             "TestSelectDirtyParentReasonCodes",
-	dirtyChainFallbackNoParent:                  "TestSelectDirtyParentReasonCodes",
-	dirtyChainFallbackParentManifestMissing:     "TestSelectDirtyParentReasonCodes",
-	dirtyChainFallbackPolicyChanged:             "TestSelectDirtyParentReasonCodes",
-	dirtyChainFallbackDependencyManifestChanged: "TestSelectDirtyParentReasonCodes",
-	dirtyChainFallbackHeadOrBaseMoved:           "TestSelectDirtyParentReasonCodes",
-	dirtyChainFallbackChainDepthExhausted:       "TestSelectDirtyParentReasonCodes",
-	dirtyChainFallbackDeltaNotSmaller:           "TestSelectDirtyParentReasonCodes",
-	dirtyChainFallbackClosureTruncatedParent:    "TestSelectDirtyParentReasonCodes",
-	dirtyChainFallbackSymlinkOrSubmoduleChanged: "TestSelectDirtyParentReasonCodes",
-	dirtyChainFallbackFoldUnverified:            "TestUnverifiedInlineFoldSendsTheNextBuildDirect",
-}
 
 // Every fallback reason has a producing test, and that test exists in the
 // package and names the reason's constant (the test itself asserts it was

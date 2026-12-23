@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
 	"net/url"
 	"os"
 	"strings"
@@ -33,7 +34,16 @@ type ghClient struct {
 // resolved auth token and base, when non-empty, is the enterprise base
 // URL (also used as the upload URL).
 var makeGitHubClient = func(tok, base string) (*github.Client, error) {
-	opts := []github.ClientOptionsFunc{github.WithAuthToken(tok)}
+	// WithAuthToken adds the credential on every round trip, including
+	// redirects. Only follow repository moves within the original origin.
+	httpClient := &http.Client{CheckRedirect: func(req *http.Request, via []*http.Request) error {
+		origin := via[0].URL
+		if len(via) >= 10 || req.URL.Scheme != origin.Scheme || !strings.EqualFold(req.URL.Host, origin.Host) || req.URL.User != nil {
+			return http.ErrUseLastResponse
+		}
+		return nil
+	}}
+	opts := []github.ClientOptionsFunc{github.WithAuthToken(tok), github.WithHTTPClient(httpClient)}
 	if base != "" {
 		opts = append(opts, github.WithEnterpriseURLs(base, base))
 	}
@@ -46,17 +56,13 @@ var makeGitHubClient = func(tok, base string) (*github.Client, error) {
 // names a GitHub Enterprise host the client is switched to that host's
 // base URL.
 func newGHClient(ctx context.Context, repoDir string) (*ghClient, error) {
-	tok := resolveToken()
-	if tok == "" {
-		return nil, ErrNotAuthenticated
+	gh, err := authenticatedClient(ctx)
+	if err != nil {
+		return nil, err
 	}
 	owner, repo, err := resolveSlug(ctx, repoDir)
 	if err != nil {
 		return nil, err
-	}
-	gh, err := makeGitHubClient(tok, enterpriseBase())
-	if err != nil {
-		return nil, fmt.Errorf("forge: building github client: %w", err)
 	}
 	return &ghClient{gh: gh, owner: owner, repo: repo, timeout: callTimeout}, nil
 }
@@ -70,37 +76,46 @@ func resolveToken() string {
 	return strings.TrimSpace(os.Getenv("GITHUB_TOKEN"))
 }
 
-// enterpriseBase returns the GitHub Enterprise API base URL when
-// GITHUB_API_URL or GH_HOST names a non-github.com host, else "". The
-// returned URL carries a trailing slash, as go-github's base-URL contract
-// requires.
-func enterpriseBase() string {
+// enterpriseBase pairs the SDK's API base (empty for public GitHub) with
+// the only host gh may be asked about. An empty authHost disables the CLI
+// without changing how explicit environment tokens select their base.
+func enterpriseBase() (base, authHost string) {
+	authHost = "github.com"
 	if v := strings.TrimSpace(os.Getenv("GITHUB_API_URL")); v != "" {
-		if h := hostOf(v); h != "" && !isPublicGitHub(h) {
-			return ensureTrailingSlash(v)
+		h, cli := hostOf(v, true)
+		if h != "" && !isPublicGitHub(h) {
+			return ensureTrailingSlash(v), cli
 		}
+		authHost = cli
 	}
 	if v := strings.TrimSpace(os.Getenv("GH_HOST")); v != "" {
-		h := hostOf(v)
+		h, cli := hostOf(v, false)
 		if h == "" {
 			h = v
 		}
-		if h != "" && !isPublicGitHub(h) {
-			return "https://" + h + "/api/v3/"
+		if !isPublicGitHub(h) {
+			base = "https://" + h + "/api/v3/"
+		}
+		if authHost != "" {
+			authHost = cli
 		}
 	}
-	return ""
+	return base, authHost
 }
 
-func hostOf(raw string) string {
-	if !strings.Contains(raw, "://") {
+func hostOf(raw string, api bool) (host, authHost string) {
+	bare := !strings.Contains(raw, "://")
+	if bare {
 		raw = "https://" + raw
 	}
 	u, err := url.Parse(raw)
 	if err != nil {
-		return ""
+		return "", ""
 	}
-	return u.Host
+	if api && bare || !api && u.Path != "" && u.Path != "/" || u.Scheme != "https" || u.User != nil || strings.ContainsAny(raw, "?#\\") {
+		return u.Host, ""
+	}
+	return u.Host, ghAuthHost(u)
 }
 
 func isPublicGitHub(host string) bool {

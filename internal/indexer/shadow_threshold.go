@@ -35,6 +35,11 @@ const defaultStreamingChunkSize = 5000
 // staging thousands of fixture files.
 var mtimeStreamPersistEvery = 500
 
+// persistChunkRows caps the rows of one node or edge batch the shadow drain
+// writes to the store. A var, not a const, so a crash-recovery test can lower
+// it and stop a small fixture between its first and last batch.
+var persistChunkRows = 8192
+
 // shadowSkipCause names why a full pass did not take the in-memory shadow,
 // for the route-decision log lines. Each value is one gate.
 type shadowSkipCause string

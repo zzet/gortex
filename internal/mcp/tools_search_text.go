@@ -1,7 +1,11 @@
 package mcp
 
 import (
+	"bufio"
+	"bytes"
 	"context"
+	"encoding/hex"
+	"errors"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -11,7 +15,11 @@ import (
 	"sync"
 
 	"github.com/mark3labs/mcp-go/mcp"
+	"github.com/zeebo/blake3"
 
+	"github.com/zzet/gortex/internal/astquery"
+	"github.com/zzet/gortex/internal/indexer"
+	"github.com/zzet/gortex/internal/pathkey"
 	"github.com/zzet/gortex/internal/query"
 	"github.com/zzet/gortex/internal/search/trigram"
 	"github.com/zzet/gortex/internal/secretredact"
@@ -33,9 +41,10 @@ type enrichedTextMatch struct {
 // line it changes (lines), or all when it changes the line structure. ok is
 // false when the file could not be read.
 type fileRedaction struct {
-	ok    bool
-	all   bool
-	lines map[int]string
+	ok         bool
+	all        bool
+	lines      map[int]string
+	sourceHash [32]byte
 	// raw holds the original text of each line in lines.
 	raw map[int]string
 }
@@ -92,6 +101,7 @@ func (s *Server) fileRedactionLookup(ctx context.Context, abs func(string) (stri
 		if file, ok := abs(path); ok {
 			if raw, err := s.readFileWithinRepo(ctx, file); err == nil {
 				fr = s.computeFileRedaction(language, path, raw)
+				fr.sourceHash = blake3.Sum256(raw)
 			}
 		}
 		cache[path] = fr
@@ -113,30 +123,467 @@ func (s *Server) fileRedactionLookup(ctx context.Context, abs func(string) (stri
 // substring test (e.g. a word-boundary match). It returns the kept matches,
 // their Text redacted, and how many were withheld.
 func (s *Server) redactTextMatches(ctx context.Context, matches []trigram.Match, query string, regexpMode bool, literal func(text, query string) bool) ([]trigram.Match, int) {
+	kept, dropped, _ := s.redactTextMatchesWithProofs(ctx, matches, query, regexpMode, literal, false)
+	return kept, dropped
+}
+
+func buildTextFileProofFromBytes(
+	owner *indexer.Indexer,
+	rel, gp string,
+	raw []byte,
+	linesOK bool,
+	needRawHash bool,
+) textFileProof {
+	hash, size, safe := coordinateSafeIdentity(owner, rel, gp, raw)
+	if !safe {
+		return textFileProof{}
+	}
+	proof := textFileProof{
+		valid:   true,
+		hash:    hash,
+		size:    size,
+		linesOK: linesOK,
+	}
+	if bytes.Contains(raw, []byte("\r\n")) {
+		proof.lfHash, proof.lfSize = lfIdentityFromBytes(raw, owner != nil)
+	} else if indexer.LooksUTF16Source(raw) {
+		decoded := indexer.DecodeUTF16Source(raw)
+		if !bytes.Equal(decoded, raw) && bytes.Contains(decoded, []byte("\r\n")) {
+			proof.lfHash, proof.lfSize = lfIdentityFromBytes(decoded, false)
+		}
+	}
+	if needRawHash {
+		proof.rawHash = blake3.Sum256(raw)
+		proof.hasRawHash = true
+	}
+	return proof
+}
+
+func (s *Server) verifyTextLinesFromBytes(path string, raw []byte, fr fileRedaction, matches []trigram.Match) bool {
+	if len(matches) == 0 {
+		return true
+	}
+	decoded := indexer.DecodeUTF16Source(raw)
+	if len(decoded) == 0 {
+		return false
+	}
+	lines := strings.Split(string(decoded), "\n")
+	var (
+		decodedFR     fileRedaction
+		decodedFRDone bool
+	)
+	sameBytes := len(decoded) == len(raw) && bytes.Equal(decoded, raw)
+	for _, m := range matches {
+		if m.Line < 1 || m.Line > len(lines) {
+			return false
+		}
+		line := strings.TrimSuffix(lines[m.Line-1], "\r")
+		if line == m.Text || s.redactForRead("", path, line) == m.Text {
+			continue
+		}
+		if sameBytes && fr.ok {
+			redLine, present := fr.lines[m.Line]
+			if fr.all || !present || redLine != m.Text {
+				return false
+			}
+			continue
+		}
+		if !decodedFRDone {
+			decodedFR = s.computeFileRedaction("", path, decoded)
+			decodedFRDone = true
+		}
+		redLine, present := decodedFR.lines[m.Line]
+		if !decodedFR.ok || decodedFR.all || !present || redLine != m.Text {
+			return false
+		}
+	}
+	return true
+}
+
+// maxConfigRedactionFileSize bounds whole-file config-leaf redaction reads in
+// search_text, matching trigram's 64 MiB indexed-file ceiling so large JSON /
+// YAML / lockfiles (e.g. >4 MiB package-lock.json) stay searchable and redacted
+// identically to main without allowing unbounded RAM growth. Overridable in tests.
+var maxConfigRedactionFileSize int64 = 64 << 20
+
+type textRedactionOutcome struct {
+	keep bool
+	text string
+}
+
+// streamRedactAndProveTextFile handles >4 MiB non-config source files in one
+// streaming pass: checks line-level redaction + multi-line PEM state, verifies
+// line coherence for kept matches, and computes compact streaming BLAKE3 proof
+// without loading >4 MiB into RAM.
+func (s *Server) streamRedactAndProveTextFile(
+	ctx context.Context,
+	f *os.File,
+	st os.FileInfo,
+	owner *indexer.Indexer,
+	rel, gp, path string,
+	idxs []int,
+	matches []trigram.Match,
+	outcomes []textRedactionOutcome,
+	query string,
+	regexpMode bool,
+	literal func(text, query string) bool,
+	wantProof bool,
+	needRawHash bool,
+) textFileProof {
+	wantLines := make(map[int]struct{}, len(idxs))
+	for _, idx := range idxs {
+		if ln := matches[idx].Line; ln > 0 {
+			wantLines[ln] = struct{}{}
+		}
+	}
+
+	rawSize := st.Size()
+	stripBOM := owner != nil
+	var rawHasher *blake3.Hasher
+	if needRawHash {
+		rawHasher = blake3.New()
+	}
+	contentHasher := blake3.New()
+	lfHasher := blake3.New()
+
+	sniff := make([]byte, 0, utf16StreamSniffLen)
+	sniffChecked := false
+	utf16Oversized := false
+	bomStripped := int64(0)
+	var totalRead, crlfCount int64
+	pendingCR := false
+
+	feedHash := func(b []byte) {
+		if len(b) == 0 || !wantProof || utf16Oversized {
+			return
+		}
+		if !sniffChecked {
+			need := utf16StreamSniffLen - len(sniff)
+			if len(b) < need {
+				sniff = append(sniff, b...)
+				return
+			}
+			sniff = append(sniff, b[:need]...)
+			sniffChecked = true
+			if indexer.LooksUTF16Source(sniff) {
+				utf16Oversized = true
+				return
+			}
+			if rawHasher != nil {
+				_, _ = rawHasher.Write(sniff)
+			}
+			content := sniff
+			if stripBOM && len(content) >= 3 && content[0] == 0xEF && content[1] == 0xBB && content[2] == 0xBF {
+				content = content[3:]
+				bomStripped = 3
+			}
+			_, _ = contentHasher.Write(content)
+			crlfCount += writeLFNormalized(lfHasher, content, &pendingCR)
+			rem := b[need:]
+			if len(rem) > 0 {
+				if rawHasher != nil {
+					_, _ = rawHasher.Write(rem)
+				}
+				_, _ = contentHasher.Write(rem)
+				crlfCount += writeLFNormalized(lfHasher, rem, &pendingCR)
+			}
+			return
+		}
+		if rawHasher != nil {
+			_, _ = rawHasher.Write(b)
+		}
+		_, _ = contentHasher.Write(b)
+		crlfCount += writeLFNormalized(lfHasher, b, &pendingCR)
+	}
+
+	redactEnabled := s.redactConfigSecretsEnabled(path)
+	br := bufio.NewReaderSize(f, 32<<10)
+	captured := make(map[int]string, len(wantLines))
+	pemCovered := make(map[int]bool)
+	lineNum := 0
+	inPEM := false
+	readOK := true
+	matchedOverflow := false
+
+	for {
+		nextLine := lineNum + 1
+		_, wanted := wantLines[nextLine]
+		trimmed, hasBytes, _, pemBegin, pemEnd, overflow, eof, err := readBoundedStreamLine(
+			ctx, br, wanted, redactEnabled,
+			func(chunk []byte) {
+				totalRead += int64(len(chunk))
+				feedHash(chunk)
+			},
+		)
+		if err != nil {
+			readOK = false
+			break
+		}
+		if hasBytes {
+			lineNum = nextLine
+			if redactEnabled && pemBegin {
+				inPEM = true
+			}
+			if wanted {
+				if overflow {
+					matchedOverflow = true
+				} else {
+					captured[lineNum] = trimmed
+				}
+				if redactEnabled && inPEM {
+					pemCovered[lineNum] = true
+				}
+			}
+			if redactEnabled && inPEM && pemEnd {
+				inPEM = false
+			}
+		}
+		if eof {
+			break
+		}
+	}
+	if readOK && wantProof && !sniffChecked && !utf16Oversized {
+		sniffChecked = true
+		if indexer.LooksUTF16Source(sniff) {
+			utf16Oversized = true
+		} else {
+			if rawHasher != nil {
+				_, _ = rawHasher.Write(sniff)
+			}
+			content := sniff
+			if stripBOM && len(content) >= 3 && content[0] == 0xEF && content[1] == 0xBB && content[2] == 0xBF {
+				content = content[3:]
+				bomStripped = 3
+			}
+			_, _ = contentHasher.Write(content)
+			crlfCount += writeLFNormalized(lfHasher, content, &pendingCR)
+		}
+	}
+	if pendingCR {
+		_, _ = lfHasher.Write([]byte{'\r'})
+	}
+
+	linesOK := readOK && !matchedOverflow && totalRead == rawSize
+	keptCount := 0
+	for _, idx := range idxs {
+		m := matches[idx]
+		text := s.redactForRead("", m.Path, m.Text)
+		redacted := text != m.Text
+		if readOK && redactEnabled && pemCovered[m.Line] {
+			redacted = true
+			text = secretredact.Placeholder
+		}
+		if redacted && !redactedLineSupportsQuery(text, query, regexpMode, literal) {
+			outcomes[idx] = textRedactionOutcome{keep: false}
+			continue
+		}
+		outcomes[idx] = textRedactionOutcome{keep: true, text: text}
+		keptCount++
+		if linesOK {
+			diskLine, ok := captured[m.Line]
+			if !ok {
+				linesOK = false
+			} else if redactEnabled && pemCovered[m.Line] {
+				if text != secretredact.Placeholder {
+					linesOK = false
+				}
+			} else if diskLine != text && s.redactForRead("", path, diskLine) != text {
+				linesOK = false
+			}
+		}
+	}
+	if !wantProof || keptCount == 0 || !readOK || totalRead != rawSize || utf16Oversized || (owner != nil && owner.HasDisallowedTransform(rel, gp)) {
+		return textFileProof{oversized: true}
+	}
+	proof := textFileProof{
+		valid:     true,
+		hash:      hex.EncodeToString(contentHasher.Sum(nil)),
+		size:      int(totalRead - bomStripped),
+		linesOK:   linesOK,
+		oversized: true,
+	}
+	if crlfCount > 0 {
+		proof.lfHash = hex.EncodeToString(lfHasher.Sum(nil))
+		proof.lfSize = int(totalRead - bomStripped - crlfCount)
+	}
+	if rawHasher != nil {
+		copy(proof.rawHash[:], rawHasher.Sum(nil))
+		proof.hasRawHash = true
+	}
+	return proof
+}
+
+func (s *Server) redactTextMatchesWithProofs(
+	ctx context.Context,
+	matches []trigram.Match,
+	query string,
+	regexpMode bool,
+	literal func(text, query string) bool,
+	wantProofs bool,
+) ([]trigram.Match, int, map[string]textFileProof) {
+	if len(matches) == 0 {
+		return matches, 0, nil
+	}
 	if literal == nil {
 		literal = strings.Contains
 	}
-	lookup := s.fileRedactionLookup(ctx, nil)
-	kept := matches[:0:0]
-	dropped := 0
-	for _, m := range matches {
-		text := s.redactForRead("", m.Path, m.Text)
-		redacted := text != m.Text
-		if fr := lookup(m.Path, ""); fr.ok {
-			if fr.all {
-				redacted, text = true, ""
-			} else if line, ok := fr.lines[m.Line]; ok {
-				redacted, text = true, line
+	wantProofs = wantProofs && s.hasIndexedFilesystem(ctx) && !requestReadsCommittedTree(ctx)
+	var pendingSnap *projectionSnapshot
+	if wantProofs {
+		if snap := pendingFileProjections.snap.Load(); snap != nil && len(snap.entries) > 0 {
+			pendingSnap = snap
+		}
+	}
+
+	indicesByPath := make(map[string][]int, len(matches))
+	for i, m := range matches {
+		indicesByPath[m.Path] = append(indicesByPath[m.Path], i)
+	}
+	outcomes := make([]textRedactionOutcome, len(matches))
+	processed := make(map[string]bool, len(indicesByPath))
+	var proofs map[string]textFileProof
+	if wantProofs {
+		proofs = make(map[string]textFileProof, len(indicesByPath))
+	}
+
+	processPath := func(path string) {
+		idxs := indicesByPath[path]
+		gp := graphPathKey(path)
+		applySingleLineFallback := func(fr fileRedaction) {
+			for _, idx := range idxs {
+				m := matches[idx]
+				text := s.redactForRead("", m.Path, m.Text)
+				redacted := text != m.Text
+				if fr.ok {
+					if fr.all {
+						redacted, text = true, ""
+					} else if line, ok := fr.lines[m.Line]; ok {
+						redacted, text = true, line
+					}
+				}
+				if redacted && !redactedLineSupportsQuery(text, query, regexpMode, literal) {
+					outcomes[idx] = textRedactionOutcome{keep: false}
+					continue
+				}
+				outcomes[idx] = textRedactionOutcome{keep: true, text: text}
 			}
 		}
-		if redacted && !redactedLineSupportsQuery(text, query, regexpMode, literal) {
+
+		file, err := s.resolveGraphPath(ctx, path)
+		if err != nil {
+			applySingleLineFallback(fileRedaction{})
+			if wantProofs {
+				proofs[gp] = textFileProof{}
+			}
+			return
+		}
+		if err := s.guardSymlinkWithinRepo(ctx, file); err != nil {
+			applySingleLineFallback(fileRedaction{})
+			if wantProofs {
+				proofs[gp] = textFileProof{}
+			}
+			return
+		}
+		f, err := openRegularFile(file)
+		if err != nil {
+			applySingleLineFallback(fileRedaction{})
+			if wantProofs {
+				proofs[gp] = textFileProof{}
+			}
+			return
+		}
+		st, statErr := f.Stat()
+		if statErr != nil || !st.Mode().IsRegular() {
+			_ = f.Close()
+			applySingleLineFallback(fileRedaction{})
+			if wantProofs {
+				proofs[gp] = textFileProof{}
+			}
+			return
+		}
+
+		needsWholeFileConfigRedaction := s.redactConfigSecretsEnabled(path) && isConfigLeafContent("", path, "")
+		needRawHash := pendingSnap != nil && pendingSnap.entries[pathkey.MutationKey(file)] != nil
+		maxReadSize := int64(astquery.DefaultMaxFileSize)
+		if needsWholeFileConfigRedaction {
+			maxReadSize = maxConfigRedactionFileSize
+			if st.Size() > maxReadSize {
+				_ = f.Close()
+				applySingleLineFallback(fileRedaction{ok: true, all: true})
+				if wantProofs {
+					proofs[gp] = textFileProof{oversized: true}
+				}
+				return
+			}
+		} else if st.Size() > astquery.DefaultMaxFileSize {
+			owner, _, rel, _ := s.fileMetaTarget(ctx, path)
+			proof := s.streamRedactAndProveTextFile(
+				ctx, f, st, owner, rel, gp, path, idxs, matches, outcomes,
+				query, regexpMode, literal, wantProofs, needRawHash,
+			)
+			_ = f.Close()
+			if wantProofs {
+				proofs[gp] = proof
+			}
+			return
+		}
+
+		raw, readErr := readAllSizedBounded(f, st.Size(), maxReadSize)
+		_ = f.Close()
+		if readErr != nil {
+			if needsWholeFileConfigRedaction && errors.Is(readErr, indexer.ErrSourceSearchBudget) {
+				applySingleLineFallback(fileRedaction{ok: true, all: true})
+				if wantProofs {
+					proofs[gp] = textFileProof{oversized: true}
+				}
+				return
+			}
+			applySingleLineFallback(fileRedaction{})
+			if wantProofs {
+				proofs[gp] = textFileProof{}
+			}
+			return
+		}
+		fr := s.computeFileRedaction("", path, raw)
+		applySingleLineFallback(fr)
+		if !wantProofs {
+			return
+		}
+		keptForFile := make([]trigram.Match, 0, len(idxs))
+		for _, idx := range idxs {
+			if outcomes[idx].keep {
+				m := matches[idx]
+				m.Text = outcomes[idx].text
+				keptForFile = append(keptForFile, m)
+			}
+		}
+		if len(keptForFile) == 0 {
+			return
+		}
+		owner, _, rel, _ := s.fileMetaTarget(ctx, path)
+		if owner != nil && owner.HasDisallowedTransform(rel, gp) {
+			proofs[gp] = textFileProof{}
+			return
+		}
+		linesOK := s.verifyTextLinesFromBytes(path, raw, fr, keptForFile)
+		proofs[gp] = buildTextFileProofFromBytes(owner, rel, gp, raw, linesOK, needRawHash)
+	}
+
+	kept := matches[:0:0]
+	dropped := 0
+	for i, m := range matches {
+		if !processed[m.Path] {
+			processed[m.Path] = true
+			processPath(m.Path)
+		}
+		if !outcomes[i].keep {
 			dropped++
 			continue
 		}
-		m.Text = text
+		m.Text = outcomes[i].text
 		kept = append(kept, m)
 	}
-	return kept, dropped
+	return kept, dropped, proofs
 }
 
 func redactedLineSupportsQuery(text, query string, regexpMode bool, literal func(string, string) bool) bool {
@@ -189,7 +636,8 @@ func (s *Server) handleSearchText(ctx context.Context, req mcp.CallToolRequest) 
 	if s.indexer == nil && s.multiIndexer == nil {
 		return mcp.NewToolResultError("search_text: no indexer available"), nil
 	}
-	resolved, errResult := s.resolveScope(ctx, req, IntentLocate)
+	pf := s.resolvePathFilter(ctx, req, fieldQuery{})
+	resolved, errResult := s.resolveScope(ctx, req, IntentLocate, pf.hasForeign)
 	if errResult != nil {
 		return errResult, nil
 	}
@@ -220,7 +668,14 @@ func (s *Server) handleSearchText(ctx context.Context, req mcp.CallToolRequest) 
 	// the results flow through the identical enclosing-symbol
 	// enrichment so callers get the same shape either way.
 	useRegexp := req.GetBool("regexp", false)
-	pathFilter := s.resolvePathFilter(req, fieldQuery{})
+	pathFilter := pf.paths
+	if applyPinnedRepo(&resolved, pf.pinnedRepo) {
+		resp := map[string]any{"query": query, "matches": []enrichedTextMatch{}, "count": 0}
+		if len(resolved.RepoAllow) > 0 {
+			resp["scope_note"] = scopeZeroNote(resolved, -1)
+		}
+		return s.respondScopedJSONOrTOON(ctx, req, resp, resolved)
+	}
 	if view := sourceRequestView(ctx); view != nil {
 		return s.handleSourceSearchText(ctx, req, view, query, useRegexp, limit, requestedLimit, resolved, pathFilter)
 	}
@@ -233,6 +688,7 @@ func (s *Server) handleSearchText(ctx context.Context, req mcp.CallToolRequest) 
 	}
 	var usage sourceTextUsage
 	var pendingMatches []enrichedTextMatch
+	var pendingProofs map[string]textFileProof
 	var excluded map[string]map[string]struct{}
 	if len(pendingFiles) > 0 {
 		var expression *regexp.Regexp
@@ -242,7 +698,7 @@ func (s *Server) handleSearchText(ctx context.Context, req mcp.CallToolRequest) 
 				return mcp.NewToolResultError("search_text: invalid regexp: " + pendingErr.Error()), nil
 			}
 		}
-		pendingMatches, excluded, pendingErr = s.scanPendingTextFiles(ctx, pendingFiles, query, expression, limit, &usage)
+		pendingMatches, excluded, pendingProofs, pendingErr = s.scanPendingTextFilesWithProofs(ctx, pendingFiles, query, expression, limit, &usage)
 		if pendingErr != nil {
 			if typed := s.typedProjectionReadRefusal(ctx, req, pendingErr); typed != nil {
 				return typed, nil
@@ -261,8 +717,38 @@ func (s *Server) handleSearchText(ctx context.Context, req mcp.CallToolRequest) 
 	// unqualified filters apply to every searched repo.
 	var sharedPathPrefixes []string
 	var perRepoPathPrefixes map[string][]string
+	var repoPrefixes []string
 	if s.multiIndexer != nil && len(pathFilter) > 0 {
-		sharedPathPrefixes, perRepoPathPrefixes = splitPathFilterForRepos(pathFilter, s.multiIndexer.RepoPrefixes())
+		repoPrefixes = pf.tracked
+		if repoPrefixes == nil {
+			repoPrefixes = s.multiIndexer.RepoPrefixes()
+		} else {
+			repoPrefixes = scopedRepoPrefixes(repoPrefixes, resolved.RepoAllow)
+		}
+		sharedPathPrefixes, perRepoPathPrefixes = splitPathFilterForRepos(pathFilter, repoPrefixes)
+	}
+	// The checkout searcher owns its repository. Only explicitly named
+	// siblings may also be searched through the canonical searchers.
+	view := requestViewFromContext(ctx)
+	searchView := view.routed()
+	var siblings map[string]bool
+	if searchView && view.kind == requestViewKindWorktree && !viewReadsCommittedTree(view) && s.multiIndexer != nil {
+		own := viewRepoPrefix(view)
+		if own != "" && len(resolved.RepoAllow) != 0 && !resolved.RepoAllow[own] {
+			searchView = false
+		} else if pf.hasForeign && len(perRepoPathPrefixes) > 0 {
+			searchView = len(sharedPathPrefixes) > 0 || len(perRepoPathPrefixes[own]) > 0
+			if searchView {
+				for prefix := range perRepoPathPrefixes {
+					if prefix != own {
+						if siblings == nil {
+							siblings = make(map[string]bool)
+						}
+						siblings[prefix] = true
+					}
+				}
+			}
+		}
 	}
 	// search runs the trigram search with the searcher limit n. It is a
 	// closure so a search whose redaction filter dropped rows can be re-run
@@ -285,15 +771,23 @@ func (s *Server) handleSearchText(ctx context.Context, req mcp.CallToolRequest) 
 			if err != nil {
 				return nil, mcp.NewToolResultError("search_text: " + err.Error())
 			}
-		} else if view := requestViewFromContext(ctx); view.routed() {
-			// A request reading through a view answers out of that view's own
-			// working copy, or not at all. The canonical searchers below are built
-			// over a different tree.
+		} else if searchView {
 			viewMatches, refusal := s.searchTextInView(ctx, view, query, useRegexp, n)
 			if refusal != nil {
 				return nil, refusal
 			}
-			matches = viewMatches
+			if len(siblings) == 0 {
+				return viewMatches, nil
+			}
+			if useRegexp {
+				matches, err = s.multiIndexer.GrepRegexpForReposPaths(query, siblings, sharedPathPrefixes, perRepoPathPrefixes, n)
+				if err != nil {
+					return nil, mcp.NewToolResultError("search_text: " + err.Error())
+				}
+			} else {
+				matches = s.multiIndexer.GrepTextForReposPaths(query, siblings, sharedPathPrefixes, perRepoPathPrefixes, n)
+			}
+			matches = append(viewMatches, matches...)
 		} else if useRegexp {
 			if scopedMultiGrep {
 				matches, err = s.multiIndexer.GrepRegexpForReposPaths(query, resolved.RepoAllow, sharedPathPrefixes, perRepoPathPrefixes, n)
@@ -314,14 +808,11 @@ func (s *Server) handleSearchText(ctx context.Context, req mcp.CallToolRequest) 
 		}
 		return matches, nil
 	}
-	var repoPrefixes []string
-	if len(pathFilter) > 0 && s.multiIndexer != nil {
-		repoPrefixes = s.multiIndexer.RepoPrefixes()
-	}
 	// filter applies the path and scope filters, then withholds rows whose
 	// line had secret values redacted and that the redacted text alone does
 	// not support (redactTextMatches), so neither the rows, the counts nor
 	// the limit cut depend on a withheld value.
+	var redactionProofs map[string]textFileProof
 	filter := func(matches []trigram.Match) ([]trigram.Match, int) {
 		// Sub-path scoping: a `path` argument or a `scope:`-named saved
 		// scope's paths narrow the literal hits to a monorepo service
@@ -332,7 +823,9 @@ func (s *Server) handleSearchText(ctx context.Context, req mcp.CallToolRequest) 
 			matches = filterTextMatchesByPath(matches, pathFilter, repoPrefixes)
 		}
 		matches = s.filterTextMatchesByResolvedScope(ctx, matches, resolved)
-		return s.redactTextMatches(ctx, matches, query, useRegexp, nil)
+		kept, dropped, proofs := s.redactTextMatchesWithProofs(ctx, matches, query, useRegexp, nil, true)
+		redactionProofs = proofs
+		return kept, dropped
 	}
 	matches, searchedRaw, refusal := searchRedactedTextMatches(limit, search, filter)
 	if refusal != nil {
@@ -350,7 +843,19 @@ func (s *Server) handleSearchText(ctx context.Context, req mcp.CallToolRequest) 
 	// A re-run with room for withheld rows can return more than limit.
 	matches = limitTextMatches(matches, limit)
 
-	enriched, fileIndexes := s.enrichTextMatchesContext(ctx, matches, queryOptionsForResolvedScope(resolved))
+	allProofs := redactionProofs
+	if len(pendingProofs) > 0 {
+		if allProofs == nil {
+			allProofs = pendingProofs
+		} else {
+			for gp, proof := range pendingProofs {
+				allProofs[gp] = proof
+			}
+		}
+	}
+	enriched, enrichedPending, fileIndexes := s.enrichTextMatchesWithPendingProofs(
+		ctx, matches, pendingMatches, queryOptionsForResolvedScope(resolved), allProofs,
+	)
 	grantMatches, grantErr := s.grantTextMatches(ctx, req, resolved, pathFilter, query, useRegexp, limit, &usage)
 	if grantErr != nil {
 		return mcp.NewToolResultError("search_text: " + grantErr.Error()), nil
@@ -358,8 +863,7 @@ func (s *Server) handleSearchText(ctx context.Context, req mcp.CallToolRequest) 
 	rawMatches += len(grantMatches)
 	if len(grantMatches) > 0 || len(pendingFiles) > 0 {
 		enriched = append(enriched, grantMatches...)
-		// Current-byte rows carry no stale canonical enclosing-symbol label.
-		enriched = append(enriched, pendingMatches...)
+		enriched = append(enriched, enrichedPending...)
 		sort.SliceStable(enriched, func(i, j int) bool {
 			if enriched[i].Path != enriched[j].Path {
 				return enriched[i].Path < enriched[j].Path
@@ -391,7 +895,7 @@ func (s *Server) handleSearchText(ctx context.Context, req mcp.CallToolRequest) 
 		resp["scope_note"] = scopeZeroNote(resolved, -1)
 	}
 	stampIndexFileFailureWarning(resp, s.indexFileFailureWarning(ctx, resolved, pathFilter))
-	return s.respondScopedJSONOrTOON(ctx, req, resp, resolved)
+	return s.respondSearchText(ctx, req, resp, enriched, resolved)
 }
 
 // searchTextDefaultMaxLimit is the ceiling `limit` is clamped to. It has been
@@ -582,22 +1086,46 @@ func (s *Server) enrichTextMatchesContext(
 	matches []trigram.Match,
 	opts query.QueryOptions,
 ) ([]enrichedTextMatch, map[string]*fileSymbolIndex) {
+	out, _, indexes := s.enrichTextMatchesWithPendingProofs(ctx, matches, nil, opts, nil)
+	return out, indexes
+}
+
+func (s *Server) enrichTextMatchesWithPendingProofs(
+	ctx context.Context,
+	matches []trigram.Match,
+	pendingMatches []enrichedTextMatch,
+	opts query.QueryOptions,
+	preProofs map[string]textFileProof,
+) ([]enrichedTextMatch, []enrichedTextMatch, map[string]*fileSymbolIndex) {
 	out := make([]enrichedTextMatch, 0, len(matches))
-	exactPaths := make([]string, 0, len(matches))
-	aliasPaths := make([]string, 0, len(matches))
-	exactSeen := make(map[string]struct{}, len(matches))
-	aliasSeen := make(map[string]struct{}, len(matches))
-	for _, match := range matches {
-		if _, duplicate := exactSeen[match.Path]; !duplicate {
-			exactSeen[match.Path] = struct{}{}
-			exactPaths = append(exactPaths, match.Path)
+	if len(matches) == 0 && len(pendingMatches) == 0 {
+		return out, pendingMatches, nil
+	}
+	exactPaths := make([]string, 0, len(matches)+len(pendingMatches))
+	aliasPaths := make([]string, 0, len(matches)+len(pendingMatches))
+	exactSeen := make(map[string]struct{}, len(matches)+len(pendingMatches))
+	aliasSeen := make(map[string]struct{}, len(matches)+len(pendingMatches))
+	byPath := make(map[string][]int, len(matches))
+	addPath := func(path string) {
+		gp := graphPathKey(path)
+		if _, duplicate := exactSeen[path]; !duplicate {
+			exactSeen[path] = struct{}{}
+			exactPaths = append(exactPaths, path)
 		}
-		if alias := graphPathKey(match.Path); alias != match.Path {
-			if _, duplicate := aliasSeen[alias]; !duplicate {
-				aliasSeen[alias] = struct{}{}
-				aliasPaths = append(aliasPaths, alias)
+		if gp != path {
+			if _, duplicate := aliasSeen[gp]; !duplicate {
+				aliasSeen[gp] = struct{}{}
+				aliasPaths = append(aliasPaths, gp)
 			}
 		}
+	}
+	for i, match := range matches {
+		gp := graphPathKey(match.Path)
+		byPath[gp] = append(byPath[gp], i)
+		addPath(match.Path)
+	}
+	for _, pm := range pendingMatches {
+		addPath(pm.Path)
 	}
 	orderedPaths := make([]string, 0, len(exactPaths)+len(aliasPaths))
 	orderedPaths = append(orderedPaths, exactPaths...)
@@ -606,7 +1134,46 @@ func (s *Server) enrichTextMatchesContext(
 			orderedPaths = append(orderedPaths, alias)
 		}
 	}
-	indexes := s.buildFileSymbolIndexForOrderedPathsScopedContext(ctx, orderedPaths, opts)
+	var checkTextFile func(path string, raw []byte) bool
+	if preProofs == nil && len(matches) > 0 {
+		checkTextFile = func(path string, raw []byte) bool {
+			idxs := byPath[graphPathKey(path)]
+			if len(idxs) == 0 {
+				return true
+			}
+			decoded := indexer.DecodeUTF16Source(raw)
+			if len(decoded) == 0 {
+				return false
+			}
+			lines := strings.Split(string(decoded), "\n")
+			var (
+				fr     fileRedaction
+				frDone bool
+			)
+			for _, idx := range idxs {
+				m := matches[idx]
+				if m.Line < 1 || m.Line > len(lines) {
+					return false
+				}
+				line := strings.TrimSuffix(lines[m.Line-1], "\r")
+				if line == m.Text || s.redactForRead("", m.Path, line) == m.Text {
+					continue
+				}
+				if !frDone {
+					fr = s.computeFileRedaction("", m.Path, decoded)
+					frDone = true
+				}
+				redLine, present := fr.lines[m.Line]
+				if !fr.ok || fr.all || !present || redLine != m.Text {
+					return false
+				}
+			}
+			return true
+		}
+	}
+	baseReader := s.readerFor(ctx)
+	projectedReader, boundPending := s.bindPendingFiles(ctx, baseReader, "", "", orderedPaths, false)
+	indexes := s.verifyFileIndexesWithProofs(ctx, projectedReader, baseReader, boundPending, orderedPaths, opts, preProofs, checkTextFile)
 	for _, match := range matches {
 		enriched := enrichedTextMatch{Path: match.Path, Line: match.Line, Text: s.redactForRead("", match.Path, match.Text)}
 		index := fileSymbolIndexForPath(indexes, match.Path)
@@ -615,7 +1182,18 @@ func (s *Server) enrichTextMatchesContext(
 		}
 		out = append(out, enriched)
 	}
-	return out, indexes
+	enrichedPending := pendingMatches
+	if len(pendingMatches) > 0 {
+		enrichedPending = make([]enrichedTextMatch, len(pendingMatches))
+		copy(enrichedPending, pendingMatches)
+		for i := range enrichedPending {
+			index := fileSymbolIndexForPath(indexes, enrichedPending[i].Path)
+			if index != nil {
+				enrichedPending[i].SymbolID, enrichedPending[i].SymbolName = index.find(enrichedPending[i].Line)
+			}
+		}
+	}
+	return out, enrichedPending, indexes
 }
 
 func fileSymbolIndexForPath(indexes map[string]*fileSymbolIndex, path string) *fileSymbolIndex {

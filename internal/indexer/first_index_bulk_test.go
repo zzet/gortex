@@ -1,3 +1,5 @@
+//go:build !gortex_indexer_sharded || gortex_indexer_shard1
+
 package indexer
 
 import (
@@ -17,8 +19,6 @@ import (
 	"github.com/zzet/gortex/internal/config"
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
-	"github.com/zzet/gortex/internal/parser"
-	"github.com/zzet/gortex/internal/parser/languages"
 	"github.com/zzet/gortex/internal/progress"
 	"github.com/zzet/gortex/internal/search"
 )
@@ -67,76 +67,6 @@ func newFirstIndexBulkFixture(t *testing.T) (*firstIndexBulkProbe, *sql.DB) {
 	return &firstIndexBulkProbe{Store: store}, db
 }
 
-// newFirstIndexStore opens a fresh on-disk store for the shadow route with a
-// read-only pool beside it for schema probes.
-func newFirstIndexStore(t *testing.T) (*store_sqlite.Store, *sql.DB) {
-	t.Helper()
-	t.Setenv("GORTEX_SHADOW_MAX_FILES", "1000000")
-	t.Setenv("GORTEX_SHADOW_MAX_BYTES", "1073741824")
-	t.Setenv("GORTEX_STREAMING_FLUSH", "0")
-	path := filepath.Join(t.TempDir(), "store.sqlite")
-	store, err := store_sqlite.Open(path)
-	require.NoError(t, err)
-	t.Cleanup(func() { require.NoError(t, store.Close()) })
-	db, err := sql.Open("sqlite", "file:"+filepath.ToSlash(path)+"?mode=ro&_pragma=synchronous(NORMAL)")
-	require.NoError(t, err)
-	t.Cleanup(func() { require.NoError(t, db.Close()) })
-	return store, db
-}
-
-// firstIndexWriterSynchronous reads PRAGMA synchronous off the store's writer
-// connection. It takes the write gate under a deadline, so it also fails,
-// rather than hangs, when a failure path leaked the gate.
-func firstIndexWriterSynchronous(t *testing.T, store *store_sqlite.Store) int64 {
-	t.Helper()
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	sync, err := store.WriterPragmaForTest(ctx, "synchronous")
-	require.NoError(t, err, "the store's write gate is still held")
-	return sync
-}
-
-func firstIndexFixtureRepo(t *testing.T) string {
-	t.Helper()
-	dir := t.TempDir()
-	writeFile(t, filepath.Join(dir, "app.py"), "def fetch(url):\n    return url\n")
-	return dir
-}
-
-func newFirstIndexBulkIndexer(t *testing.T, store graph.Store, prefix string) *Indexer {
-	t.Helper()
-	reg := parser.NewRegistry()
-	reg.Register(languages.NewPythonExtractor())
-	cfg := config.Default().Index
-	cfg.Workers = 1
-	idx := New(store, reg, cfg, zap.NewNop())
-	idx.SetRepoPrefix(prefix)
-	t.Cleanup(idx.Close)
-	return idx
-}
-
-func firstIndexBulkActive(t *testing.T, store *store_sqlite.Store) bool {
-	t.Helper()
-	health, err := store.PlannerStatsHealth(context.Background())
-	require.NoError(t, err)
-	return health.Reason == "bulk_window_active"
-}
-
-func firstIndexSchemaIndexes(t *testing.T, db *sql.DB) []string {
-	t.Helper()
-	rows, err := db.Query("SELECT name FROM sqlite_schema WHERE type='index' ORDER BY name")
-	require.NoError(t, err)
-	defer func() { require.NoError(t, rows.Close()) }()
-	var names []string
-	for rows.Next() {
-		var name string
-		require.NoError(t, rows.Scan(&name))
-		names = append(names, name)
-	}
-	require.NoError(t, rows.Err())
-	return names
-}
-
 func assertFirstIndexNoReceipts(t *testing.T, store *store_sqlite.Store, prefix string) {
 	t.Helper()
 	_, found, err := store.GetRepoIndexState(prefix)
@@ -151,24 +81,6 @@ func assertFirstIndexRestored(t *testing.T, store *store_sqlite.Store, db *sql.D
 	assert.Equal(t, indexes, firstIndexSchemaIndexes(t, db))
 	// PRAGMA synchronous is connection-local, so this read-only pool cannot
 	// check writer restoration; firstIndexWriterSynchronous reads the writer.
-}
-
-// sqliteFullError provokes a genuine SQLITE_FULL from the driver on a
-// throwaway in-memory database capped at a few pages, so a test can hand a
-// store the exact error a full volume produces without filling a disk.
-func sqliteFullError(t *testing.T) error {
-	t.Helper()
-	db, err := sql.Open("sqlite", ":memory:")
-	require.NoError(t, err)
-	defer func() { require.NoError(t, db.Close()) }()
-	db.SetMaxOpenConns(1)
-	_, err = db.Exec(`PRAGMA max_page_count = 2`)
-	require.NoError(t, err)
-	_, err = db.Exec(`CREATE TABLE filler(v BLOB)`)
-	require.NoError(t, err)
-	_, err = db.Exec(`INSERT INTO filler VALUES (randomblob(65536))`)
-	require.Error(t, err)
-	return err
 }
 
 // A drain chunk the store refuses comes back as a typed storage error, for an
@@ -379,14 +291,6 @@ func TestOuterCoordinatedWindowNotClosedByRepo(t *testing.T) {
 	assert.Equal(t, during, firstIndexSchemaIndexes(t, db))
 	require.NoError(t, probe.EndCoordinatedBulkLoad())
 	assertFirstIndexRestored(t, probe.Store, db, indexes)
-}
-
-type firstIndexCancelReporter struct{ cancel context.CancelFunc }
-
-func (r firstIndexCancelReporter) Report(stage string, _, _ int) {
-	if stage == "parsing" {
-		r.cancel()
-	}
 }
 
 type firstIndexPanicReporter struct{}

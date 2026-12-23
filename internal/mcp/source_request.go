@@ -15,6 +15,7 @@ import (
 	"github.com/zzet/gortex/internal/graphview"
 	"github.com/zzet/gortex/internal/indexer"
 	"github.com/zzet/gortex/internal/pathguard"
+	"github.com/zzet/gortex/internal/pathkey"
 	"github.com/zzet/gortex/internal/search/rerank"
 )
 
@@ -116,7 +117,7 @@ func (s *Server) resolveSourceRequestView(ctx context.Context, selector graphvie
 	if _, err := s.familyPrimary(ctx, checkout.FamilyID); err != nil {
 		return nil, err
 	}
-	resolvedRoot, err := filepath.EvalSymlinks(checkout.RootPath)
+	resolvedRoot, err := pathguard.EvalLinks(checkout.RootPath)
 	if err != nil {
 		return nil, err
 	}
@@ -134,22 +135,25 @@ func (s *Server) resolveSourceRequestView(ctx context.Context, selector graphvie
 		}
 	}
 	graphPending := len(paths) > 0 || control.Route == nil || control.Route.State != store_sqlite.RouteActive || control.Route.DirtyGenerationID == 0
-	if scope != "file" && !graphPending && len(s.resolvePathFilter(*req, fq)) == 0 {
-		return nil, nil
-	}
 	view := &requestView{
 		sourceRootInfo: rootInfo, sourceResolvedRoot: resolvedRoot,
-		kind: requestViewKindWorktree, sourceRequestFreshness: freshness, sourceCapabilities: capabilities, rider: rider, viewRoot: checkout.RootPath,
+		kind: requestViewKindWorktree, selectedAutomatically: selector.Kind == graphview.SelectorAuto,
+		sourceRequestFreshness: freshness, sourceCapabilities: capabilities, rider: rider, viewRoot: checkout.RootPath,
 		sourceScope: scope, sourceCheckoutIncarnation: checkout.Incarnation, sourceRepoPrefix: control.RepoPrefix, sourcePendingPaths: paths,
 		sourceGraphPending: graphPending,
 		declared:           graphview.Completeness{graphview.CapSourceSnapshot: graphview.StateComplete},
 	}
+	viewCtx := withRequestView(ctx, view)
+	pf := s.resolvePathFilter(viewCtx, *req, fq)
+	if scope != "file" && !graphPending && len(pf.paths) == 0 {
+		return nil, nil
+	}
 	if scope != "file" {
-		resolved, err := s.resolveScopeForRequest(ctx, *req, IntentLocate)
+		resolved, err := s.resolveScopeForRequest(viewCtx, *req, IntentLocate, pf.hasForeign)
 		if err != nil {
 			return nil, err
 		}
-		if !s.sourceSearchDomainContained(view, resolved) {
+		if applyPinnedRepo(&resolved, pf.pinnedRepo) || !s.sourceSearchDomainContained(view, resolved) {
 			return nil, nil
 		}
 		if scope == "text" {
@@ -186,16 +190,15 @@ func (s *Server) readsSiblingRepo(ctx context.Context, rawPath, checkoutRoot, ow
 	}
 	abs := filepath.Clean(rawPath)
 	if !filepath.IsAbs(abs) {
-		slashPath := filepath.ToSlash(abs)
-		prefix := matchedRepoPrefix(s.multiIndexer, slashPath)
-		if prefix == "" || prefix == ownPrefix {
+		c := classifyViewPath(s.repoPrefixesSnapshot(), viewPathRoot{repoPrefix: ownPrefix}, "", "", filepath.ToSlash(abs), false, true)
+		if c.kind != viewPathTrackedForeign || c.repoPrefix == "" || c.repoPrefix == ownPrefix {
 			return false
 		}
-		root, ok := s.multiIndexer.RepoRoot(prefix)
+		root, ok := s.multiIndexer.RepoRoot(c.repoPrefix)
 		if !ok {
 			return false
 		}
-		abs = filepath.Join(root, filepath.FromSlash(strings.TrimPrefix(slashPath, prefix+"/")))
+		abs = filepath.Join(root, filepath.FromSlash(c.rel))
 	}
 	// Ownership is the physical target's: an alias beneath a sibling that
 	// resolves into this checkout's family stays on the lane and its refusal.
@@ -204,11 +207,21 @@ func (s *Server) readsSiblingRepo(ctx context.Context, rawPath, checkoutRoot, ow
 	if err != nil {
 		return false
 	}
+	if pathContainedIn(abs, checkoutRoot) || pathContainedIn(resolved, resolveNearestExistingAncestor(checkoutRoot)) {
+		return false
+	}
+	return s.siblingRepoOwnsPath(ctx, abs, resolved, ownPrefix)
+}
+
+// A separately tracked repo can be nested under the primary. Check the
+// innermost owner of both spellings: a link back into the primary is not
+// permission to serve that checkout's bytes through a sibling.
+func (s *Server) siblingRepoOwnsPath(ctx context.Context, abs, resolved, ownPrefix string) bool {
+	if s.multiIndexer == nil || ownPrefix == "" {
+		return false
+	}
 	allowed, bound := s.sessionWorkspaceRepoSet(ctx)
 	for _, path := range []string{abs, resolved} {
-		if (viewPathRoot{root: checkoutRoot}).contains(path) {
-			return false
-		}
 		prefix := s.multiIndexer.RepoForFile(path)
 		if prefix == "" || prefix == ownPrefix || (bound && !allowed[prefix]) {
 			return false
@@ -242,13 +255,41 @@ func (s *Server) requestOverlayFile(ctx context.Context, absPath string) *daemon
 	if !ok || snapshot == nil || !snapshot.canonical {
 		return nil
 	}
-	for i, file := range snapshot.files {
+	absPath = filepath.Clean(absPath)
+	leaf := filepath.Base(absPath)
+	var targetKey string
+	for i := range snapshot.files {
+		file := &snapshot.files[i]
+		// MutationKey resolves parent directories only. Distinct leaf names
+		// can't match, so skip unrelated buffers before touching disk.
+		name := filepath.Base(file.Path)
+		if !strings.ContainsRune(name, '\\') && !pathkey.EqualPaths(name, leaf) {
+			continue
+		}
 		resolved, err := s.resolveOverlayRequestAbsPath(ctx, file.Path)
-		if err == nil && filepath.Clean(resolved) == filepath.Clean(absPath) {
-			return &snapshot.files[i]
+		if err != nil || resolved == "" {
+			continue
+		}
+		if pathkey.EqualPaths(resolved, absPath) {
+			return file
+		}
+		if targetKey == "" {
+			targetKey = pathkey.MutationKey(absPath)
+		}
+		if pathkey.MutationKey(resolved) == targetKey {
+			return file
 		}
 	}
 	return nil
+}
+
+type sourceSearchFallbackDeadlineKey struct{}
+
+func withSourceSearchFallbackDeadline(ctx context.Context, deadline time.Time) context.Context {
+	if deadline.IsZero() {
+		return ctx
+	}
+	return context.WithValue(ctx, sourceSearchFallbackDeadlineKey{}, deadline)
 }
 
 // Broad source queries that exceed the scanner's resource budget retain the
@@ -256,7 +297,10 @@ func (s *Server) requestOverlayFile(ctx context.Context, absPath string) *daemon
 func (s *Server) fallbackSourceSearch(ctx context.Context, req mcp.CallToolRequest, source *requestView, handler func(context.Context, mcp.CallToolRequest) (*mcp.CallToolResult, error)) (*mcp.CallToolResult, error) {
 	freshness := source.sourceRequestFreshness
 	freshness.requireFresh = true
-	if source.freshness != nil {
+	if deadline, ok := ctx.Value(sourceSearchFallbackDeadlineKey{}).(time.Time); ok && !deadline.IsZero() {
+		freshness.deadline = deadline
+		freshness.hasDeadline = true
+	} else if source.freshness != nil {
 		freshness.deadline = source.freshness.deadline
 		freshness.hasDeadline = true
 	}

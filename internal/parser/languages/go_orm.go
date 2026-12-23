@@ -398,28 +398,8 @@ func walkAST(n *sitter.Node, visit func(*sitter.Node) bool) {
 // and a method on `User` both attach to the User type for the
 // EdgeModelsTable lookup.
 func receiverTypeFromMethodNode(n *sitter.Node, src []byte) string {
-	recv := n.ChildByFieldName("receiver")
-	if recv == nil {
-		return ""
-	}
-	for i, _nc := 0, int(recv.NamedChildCount()); i < _nc; i++ {
-		decl := recv.NamedChild(i)
-		if decl == nil || decl.Type() != "parameter_declaration" {
-			continue
-		}
-		typeNode := decl.ChildByFieldName("type")
-		if typeNode == nil {
-			continue
-		}
-		text := strings.TrimSpace(typeNode.Content(src))
-		text = strings.TrimPrefix(text, "*")
-		// Strip generic parameter list, e.g. `User[T]` → `User`.
-		if i := strings.Index(text, "["); i > 0 {
-			text = text[:i]
-		}
-		return text
-	}
-	return ""
+	_, typeText := goReceiver(n.ChildByFieldName("receiver"), src)
+	return stripTypeArgs(typeText)
 }
 
 // firstStringReturnLiteral returns the literal text of the first

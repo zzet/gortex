@@ -74,14 +74,14 @@ func (s *frontierStore) RepoCouplingPairsForFiles(ctx context.Context, files []s
 	return s.Store.RepoCouplingPairsForFiles(ctx, files)
 }
 
-func (s *frontierStore) GetInEdgesByNodeIDsContext(ctx context.Context, ids []string, limit int) (map[string][]*graph.Edge, bool, error) {
-	if slices.Contains(ids, s.seed) {
+func (s *frontierStore) ReadImpactEdges(ctx context.Context, ids []string, q graph.ImpactEdgeQuery) (graph.ImpactEdgeBatch, error) {
+	if !q.Outgoing && slices.Contains(ids, s.seed) {
 		s.walks.Add(1)
 		if s.midWalk != nil {
 			s.walked.Do(s.midWalk)
 		}
 	}
-	return s.Store.GetInEdgesByNodeIDsContext(ctx, ids, limit)
+	return s.Store.ReadImpactEdges(ctx, ids, q)
 }
 
 // parkFrontierOfB runs a mutation of b that binds an edge from b into a and
@@ -120,11 +120,11 @@ func TestLiveLookupBesidePendingFrontierReadSeesACrossingMutation(t *testing.T) 
 		finish(true, []string{"b/c.go"})
 	}
 	before := Topology(store).LookupCrossings
-	_, _, _, hit, truncated := LookupContext(context.Background(), store, seedA)
+	_, _, _, hit, status := LookupContext(context.Background(), store, seedA)
 	if !hit {
 		t.Fatal("the lookup of a found no record")
 	}
-	if !truncated && store.walks.Load() < 2 {
+	if !status.Truncated && store.walks.Load() < 2 {
 		t.Fatal("a walk of a that a mutation of b crossed came back exact without a retry, while b's frontier read was pending")
 	}
 	after := Topology(store).LookupCrossings
@@ -151,20 +151,19 @@ func TestDroppedFrontierReadRetiresEveryRecord(t *testing.T) {
 	}
 }
 
-// A frontier read that fails gives up what is known: every record is retired.
-// One that runs out of budget, as a burst of large frontiers can, forgets the
-// coupling so it is read again; any other failure keeps whole-graph mutations
-// for the rest of the process.
+// A frontier read that fails, for whatever reason, gives up what is known:
+// every record is retired, and mutations hold the whole graph until the
+// coupling is read again.
 func TestFailedFrontierReadRetiresEveryRecord(t *testing.T) {
 	for _, tc := range []struct {
-		name     string
-		err      error
-		coupling string
+		name string
+		err  error
 	}{
-		{name: "past its budget", err: context.DeadlineExceeded, coupling: "ready"},
-		{name: "failed", err: errors.New("read failed"), coupling: "missed"},
+		{name: "past its budget", err: context.DeadlineExceeded},
+		{name: "failed", err: errors.New("read failed")},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			setCouplingRetryDelay(t, 0)
 			store := newFrontierStore(t, "")
 			awaitRepoCoupling(t, store)
 			BuildIndex(store)
@@ -176,15 +175,13 @@ func TestFailedFrontierReadRetiresEveryRecord(t *testing.T) {
 			if _, _, _, hit, _ := LookupCached(store, seedA); hit {
 				t.Fatal("a failed frontier read left the records of a current")
 			}
+			if got := Topology(store).Coupling; got != "missed" {
+				t.Fatalf("coupling after a frontier read %s = %q, want missed", tc.name, got)
+			}
 			store.err = nil
-			if tc.coupling == "ready" {
-				// The next repository mutation reads the coupling again.
-				BeginRepoTopologyMutation(store, "a")(false, nil)
-				awaitCoupling(t, store, func(c *repoCoupling) bool { return c.ready || c.missed })
-			}
-			if got := Topology(store).Coupling; got != tc.coupling {
-				t.Fatalf("coupling after a frontier read %s = %q, want %q", tc.name, got, tc.coupling)
-			}
+			// The next repository mutation reads the coupling again.
+			BeginRepoTopologyMutation(store, "a")(false, nil)
+			awaitCoupling(t, store, func(c *repoCoupling) bool { return c.ready })
 		})
 	}
 }
@@ -204,9 +201,9 @@ func TestLiveLookupBesideAnUnrelatedFinishedPatchStaysExact(t *testing.T) {
 		}
 	}
 	before := Topology(store).LookupCrossings
-	_, _, _, hit, truncated := LookupContext(context.Background(), store, seedA)
-	if !hit || truncated {
-		t.Fatalf("lookup of a beside an unrelated patch: hit=%v truncated=%v, want an exact hit", hit, truncated)
+	_, _, _, hit, status := LookupContext(context.Background(), store, seedA)
+	if !hit || status.Incomplete() {
+		t.Fatalf("lookup of a beside an unrelated patch: hit=%v status=%+v, want an exact hit", hit, status)
 	}
 	if after := Topology(store).LookupCrossings; after != before {
 		t.Fatalf("lookup crossings %+v -> %+v beside an unrelated patch, want none", before, after)
@@ -298,11 +295,11 @@ func TestLiveLookupSeesAJoinUndoneBehindAPendingRead(t *testing.T) {
 			t.Error("the frontier reads never landed")
 		}
 	}
-	_, _, _, hit, truncated := LookupContext(context.Background(), store, seedA)
+	_, _, _, hit, status := LookupContext(context.Background(), store, seedA)
 	if !hit {
 		t.Fatal("the lookup of a found no record")
 	}
-	if !truncated && store.walks.Load() < 2 {
+	if !status.Truncated && store.walks.Load() < 2 {
 		t.Fatal("a walk of a crossed by a join of b that was undone behind a pending read came back exact without a retry")
 	}
 }

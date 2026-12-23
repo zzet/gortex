@@ -1,3 +1,5 @@
+//go:build !gortex_indexer_sharded || gortex_indexer_shard2
+
 package indexer
 
 import (
@@ -11,9 +13,6 @@ import (
 	"github.com/zzet/gortex/internal/graph"
 )
 
-func namePageNode(id string) *graph.Node {
-	return &graph.Node{ID: "a/" + id, Name: "Match", Kind: graph.KindFunction, RepoPrefix: "a", FilePath: "a/f.go", Meta: map[string]any{"doc": id}}
-}
 func TestContractNameImportPagesKeepFirstAndDerivedRows(t *testing.T) {
 	first := namePageNode("duplicate")
 	second := namePageNode("duplicate")

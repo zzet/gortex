@@ -1,3 +1,5 @@
+//go:build !gortex_mcp_sharded || gortex_mcp_shard1
+
 package mcp
 
 import (
@@ -6,7 +8,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -17,133 +18,12 @@ import (
 	"go.uber.org/zap"
 
 	"github.com/zzet/gortex/internal/config"
-	"github.com/zzet/gortex/internal/contracts"
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
 	"github.com/zzet/gortex/internal/graphview"
 	"github.com/zzet/gortex/internal/indexer"
-	"github.com/zzet/gortex/internal/query"
 	"github.com/zzet/gortex/internal/runtimeactivity"
-	"github.com/zzet/gortex/internal/search"
 )
-
-type contractConsumerFixture struct {
-	srv      *Server
-	store    *store_sqlite.Store
-	root     string
-	states   map[string]graph.ContractInputState
-	sequence int
-}
-
-func newContractConsumerFixture(t *testing.T) *contractConsumerFixture {
-	t.Helper()
-	root := t.TempDir()
-	store, err := store_sqlite.Open(filepath.Join(root, "store.sqlite"))
-	require.NoError(t, err)
-	t.Cleanup(func() { require.NoError(t, store.Close()) })
-	f := &contractConsumerFixture{store: store, root: root, states: make(map[string]graph.ContractInputState)}
-	for _, repo := range []string{"repo", "b"} {
-		path := filepath.Join(root, repo, "handler.go")
-		require.NoError(t, os.MkdirAll(filepath.Dir(path), 0o755))
-		require.NoError(t, os.WriteFile(path, []byte("package fixture\nfunc Handle() {}\n"), 0o644))
-		file := repo + "/handler.go"
-		store.AddBatch([]*graph.Node{
-			{ID: file, Name: "handler.go", Kind: graph.KindFile, FilePath: file, RepoPrefix: repo},
-			{ID: file + "::Handle", Name: "Handle", Kind: graph.KindFunction, FilePath: file, RepoPrefix: repo, WorkspaceID: "ws", ProjectID: "project", StartLine: 2, EndLine: 2},
-		}, nil)
-		state := graph.ContractInputState{RepoPrefix: repo, InputVersion: "boundary-v1", InputFingerprint: repo + "-new", Accepted: true}
-		require.NoError(t, store.BeginContractInputMutationContext(t.Context(), nil, state, nil))
-		require.NoError(t, store.AcceptContractInputMutationContext(t.Context(), state))
-		f.states[repo] = state
-	}
-	store.AddBatch([]*graph.Node{{ID: "repo/caller.go::InvokeCaller", Name: "InvokeCaller", Kind: graph.KindFunction, FilePath: "repo/caller.go", RepoPrefix: "repo", WorkspaceID: "ws", ProjectID: "project"}}, []*graph.Edge{{From: "repo/caller.go::InvokeCaller", To: "repo/handler.go::Handle", Kind: graph.EdgeCalls, FilePath: "repo/caller.go"}})
-	// Legacy core contract data is deliberately stale. Optional searches must
-	// exclude it, and explicit consumers must read the isolated replacement.
-	store.AddNode(&graph.Node{ID: "http::GET::/before", Name: "Handle stale route", Kind: graph.KindContract, RepoPrefix: "repo", FilePath: "repo/handler.go", Meta: map[string]any{"type": "http", "role": "provider", "contract_meta": map[string]any{"path": "/before", "method": "GET"}}})
-	engine := query.NewEngine(store)
-	engine.SetSearch(search.NewSymbolSearcherBackend(store))
-	f.srv = NewServer(engine, store, nil, nil, zap.NewNop(), nil)
-	f.srv.SetMaterializer(&graphview.Materializer{Store: store, Catalog: store.Catalog(), Leases: graphview.NewLeaseManager()})
-	return f
-}
-
-func (f *contractConsumerFixture) request(ctx context.Context, name string, args map[string]any, handler mcpserver.ToolHandlerFunc) (*mcplib.CallToolResult, error) {
-	req := mcplib.CallToolRequest{}
-	req.Params.Name = name
-	req.Params.Arguments = args
-	return f.srv.wrapToolHandler(handler)(ctx, req)
-}
-
-func (f *contractConsumerFixture) publish(t *testing.T, selected *graphview.RepoView, actor string, route string) {
-	f.publishRows(t, selected, actor, route, nil, nil)
-}
-
-func (f *contractConsumerFixture) publishRows(t *testing.T, selected *graphview.RepoView, actor, route string, nodes []*graph.Node, edges []*graph.Edge) {
-	f.publishRowsForTargets(t, selected, actor, route, nodes, edges, []string{"repo", "b"})
-}
-
-func (f *contractConsumerFixture) publishRowsForTargets(t *testing.T, selected *graphview.RepoView, actor, route string, nodes []*graph.Node, edges []*graph.Edge, targets []string) {
-	t.Helper()
-	var captures []*graphview.SelectedContractInputs
-	for _, repo := range []string{"repo", "b"} {
-		var input *graphview.SelectedContractInputs
-		var err error
-		if selected != nil && selected.ID.RepoPrefix != repo {
-			input, err = f.srv.materializer.CaptureContractCompanionInputs(t.Context(), selected, repo, actor)
-		} else {
-			input, err = f.srv.materializer.CaptureContractInputs(t.Context(), selected, repo, actor)
-		}
-		require.NoError(t, err)
-		captures = append(captures, input)
-	}
-	id := "http::GET::" + route
-	meta := map[string]any{"path": route, "method": "GET", "framework": "test-framework", "response_type": "repo/types.go::Response", "response_envelope": []map[string]any{{"name": "fresh"}}}
-	canonical := &graph.Node{ID: id, Name: "GET " + route, Kind: graph.KindContract, FilePath: "repo/handler.go", RepoPrefix: "repo", WorkspaceID: "ws", ProjectID: "project", Meta: map[string]any{"type": "http", "role": "provider", "symbol_id": "repo/handler.go::Handle", "workspace": "ws", "project": "project", "contract_owner_record": true, "contract_meta": meta}}
-	bridge := &graph.Node{ID: "bridge::ws::project::" + id, Name: "GET " + route, Kind: graph.KindContractBridge, FilePath: indexer.ContractBridgeFilePath, RepoPrefix: "repo", WorkspaceID: "ws", ProjectID: "project", Meta: map[string]any{"contract_type": "http", "canonical_key": "GET " + route, "contract_id": id, "workspace": "ws", "project": "project", "repos": []string{"repo", "b"}, "provider_count": 1, "consumer_count": 1, "cross_repo": true}}
-	for _, repo := range targets {
-		input, err := graphview.ComposeSelectedContractInputs(repo, actor, captures...)
-		require.NoError(t, err)
-		f.sequence++
-		generation, handle, err := f.store.BeginPayloadGeneration(t.Context(), store_sqlite.PayloadGenerationRequest{OwnerKind: "ref_view", GraphID: "contract-test", LayerID: fmt.Sprintf("analysis-%d", f.sequence), GenerationKind: "commit", TreeOID: fmt.Sprintf("analysis-tree-%d", f.sequence), CreatedAt: 1})
-		require.NoError(t, err)
-		ownerMeta := make(map[string]any, len(meta))
-		for key, value := range meta {
-			ownerMeta[key] = value
-		}
-		kind := graph.EdgeProvides
-		if repo == "b" {
-			kind = graph.EdgeConsumes
-			ownerMeta["response_type"] = "b/types.go::Response"
-		}
-		owner := &graph.Edge{From: repo + "/handler.go::Handle", To: id, Kind: kind, FilePath: repo + "/handler.go", Meta: map[string]any{"contract_owner_repo_prefix": repo, "contract_owner_workspace": "ws", "contract_owner_project": "project", "contract_owner_type": "http", "contract_owner_symbol_id": repo + "/handler.go::Handle", "contract_owner_meta": ownerMeta}}
-		field := "fresh"
-		if repo == "b" {
-			field = "missing"
-		}
-		shape := &graph.Node{ID: repo + "/types.go::Response", Name: "Response", Kind: graph.KindType, FilePath: repo + "/types.go", RepoPrefix: repo, Meta: map[string]any{"shape": &contracts.Shape{Kind: "struct", Fields: []contracts.ShapeField{{Name: field, Type: "string"}}}}}
-		handle.AddBatch(append([]*graph.Node{canonical, bridge, shape}, nodes...), append([]*graph.Edge{owner, {From: bridge.ID, To: id, Kind: graph.EdgeBridges, FilePath: indexer.ContractBridgeFilePath, Meta: map[string]any{"side": "both"}}}, edges...))
-		require.NoError(t, handle.BatchUpsertSymbolFTS([]graph.SymbolFTSItem{
-			{NodeID: canonical.ID, Tokens: strings.Join(search.Tokenize(canonical.Name), " ")},
-			{NodeID: bridge.ID, Tokens: strings.Join(search.Tokenize(bridge.Name), " ")},
-		}))
-		require.NoError(t, handle.SetProducerState(store_sqlite.ProducerCompleteness{Producer: string(graphview.CapContracts), State: store_sqlite.ProducerStateComplete}))
-		attachment := graph.ContractAttachment{RepoPrefix: repo, CheckoutID: actor, PayloadGeneration: generation, InputVersion: input.State.InputVersion, InputFingerprint: input.State.InputFingerprint}
-		receiver := f.store
-		if selected != nil {
-			receiver = f.store.AtGeneration(selected.GenerationSources()[len(selected.GenerationSources())-1].Handle.ViewGeneration())
-		}
-		require.NoError(t, receiver.PublishContractAttachmentWithInputsContext(t.Context(), input.State, input.Witnesses, attachment, nil, 2))
-	}
-}
-
-func requireContractBody(t *testing.T, result *mcplib.CallToolResult, err error) string {
-	t.Helper()
-	require.NoError(t, err)
-	require.NotNil(t, result)
-	text := viewResultText(t, result)
-	require.False(t, result.IsError, text)
-	return text
-}
 
 func TestContractConsumerHeldWorkerKeepsOrdinaryHandlersIndependent(t *testing.T) {
 	f := newContractConsumerFixture(t)
@@ -601,8 +481,16 @@ func TestContractConsumerOrdinaryCallersAndTraversalExcludeLegacyDerivedLinks(t 
 
 func TestContractConsumerYieldCountsOrdinaryWorkAndBalancesFailure(t *testing.T) {
 	f := newContractConsumerFixture(t)
-	runtimeactivity.Begin("mcp")
-	defer runtimeactivity.End("mcp")
+	// The contract call's own dispatch grant and two others: at the pressure
+	// threshold once the waiting call is left out, past it otherwise.
+	for range 3 {
+		runtimeactivity.BeginDispatch()
+	}
+	defer func() {
+		for range 3 {
+			runtimeactivity.EndDispatch()
+		}
+	}()
 	fake := &contractRuntimeFake{t: t, waitActor: func(context.Context, indexer.ContractActor, uint64) (indexer.ContractActorStatus, error) {
 		return indexer.ContractActorStatus{}, context.Canceled
 	}}
@@ -610,15 +498,15 @@ func TestContractConsumerYieldCountsOrdinaryWorkAndBalancesFailure(t *testing.T)
 		if f.srv.ContractAnalysisShouldYield() {
 			t.Error("contract waiter self-starved")
 		}
-		runtimeactivity.Begin("mcp")
+		runtimeactivity.BeginDispatch()
 		if !f.srv.ContractAnalysisShouldYield() {
 			t.Error("ordinary concurrent tool did not retain priority")
 		}
-		runtimeactivity.End("mcp")
+		runtimeactivity.EndDispatch()
 		return scheduledAt(1)(ctx, req)
 	}
 	f.srv.SetContractAnalysisRuntime(fake.runtime())
-	_, _, err := f.srv.scheduleAndWaitContractAnalysis(t.Context(), indexer.NewContractActor("", []string{"repo"}), nil, &pendingContractBinding{}, 0)
+	_, _, err := f.srv.scheduleAndWaitContractAnalysis(t.Context(), indexer.NewContractActor("", []string{"repo"}), nil, &pendingContractBinding{}, 0, nil)
 	require.ErrorIs(t, err, context.Canceled)
 	require.Zero(t, f.srv.contractAnalysisWaiters.Load())
 	ctx, cancel := context.WithCancel(t.Context())
@@ -628,23 +516,20 @@ func TestContractConsumerYieldCountsOrdinaryWorkAndBalancesFailure(t *testing.T)
 	require.True(t, f.srv.ContractAnalysisShouldYield())
 }
 
-// TestContractAnalysisDemandSeesCallsBetweenSamples: a tool call that starts
-// and ends between two samples is in flight at neither, but it moves the
-// demand sequence the contract scheduler's idle window watches.
+// TestContractAnalysisDemandSeesCallsBetweenSamples: a pressure pulse (here
+// an edit receipt) that rises and falls between two samples is busy at
+// neither, but it moves the demand sequence the contract scheduler's idle
+// window watches.
 func TestContractAnalysisDemandSeesCallsBetweenSamples(t *testing.T) {
 	f := newContractConsumerFixture(t)
 	_, before := f.srv.ContractAnalysisDemand()
-	runtimeactivity.Begin("mcp")
+	runtimeactivity.BeginEditReceipt()
 	busy, during := f.srv.ContractAnalysisDemand()
-	runtimeactivity.End("mcp")
+	runtimeactivity.EndEditReceipt()
 	_, after := f.srv.ContractAnalysisDemand()
 	require.True(t, busy)
-	require.Greater(t, during, before, "a call's start moves the sequence")
-	require.Greater(t, after, during, "so does its end")
-}
-
-func (f *contractConsumerFixture) strictList(ctx context.Context, wait time.Duration) (*mcplib.CallToolResult, error) {
-	return f.request(ctx, "contracts", map[string]any{"action": "list", "format": "json", "wait_deadline": time.Now().Add(wait).Format(time.RFC3339Nano)}, f.srv.handleContracts)
+	require.Greater(t, during, before, "the rise moves the sequence")
+	require.Greater(t, after, during, "so does the fall")
 }
 
 // TestContractConsumerWaitsOnTheActorPromiseNotByRecapture: unrelated core
@@ -890,4 +775,143 @@ func TestContractConsumerWorktreeStaleCaptureWakesTheWaiter(t *testing.T) {
 	require.Contains(t, body, "/linked-only")
 	require.EqualValues(t, 2, fake.schedules.Load(), "the stale promise asked for the view's inputs again")
 	require.EqualValues(t, 2, sources.Load(), "each request carried its view's own source")
+}
+
+// TestRequiredContractListWaitsForAPendingEdit: with the default local ACK an
+// edit returns before the watcher patch moves the contract inputs, so a
+// required contracts list issued right after it finds an analysis current for
+// the pre-edit inputs. It must not answer complete from them: it waits, within
+// its deadline, for the edit to report. Out of time it serves them marked
+// building, reason source_edit_pending. A pending edit in another repository
+// or on another checkout does not hold it.
+func TestRequiredContractListWaitsForAPendingEdit(t *testing.T) {
+	setup := func(t *testing.T) (*contractConsumerFixture, *mutationReceipt) {
+		t.Helper()
+		f := newContractConsumerFixture(t)
+		f.publish(t, nil, "", "/current")
+		installForbiddenContractRuntime(t, f.srv)
+		edit := &mutationReceipt{id: "mutation-pending-edit", repo: "repo", path: filepath.Join(f.root, "repo", "handler.go"), done: make(chan struct{})}
+		f.srv.mutationReceipts.Store(edit.id, edit)
+		other := &mutationReceipt{id: "mutation-other-repo", repo: "elsewhere", done: make(chan struct{})}
+		f.srv.mutationReceipts.Store(other.id, other)
+		checkout := &mutationReceipt{id: "mutation-checkout", repo: "repo", checkoutScoped: true, checkoutID: "wt", done: make(chan struct{})}
+		f.srv.mutationReceipts.Store(checkout.id, checkout)
+		return f, edit
+	}
+	within := func(d time.Duration) requestFreshness {
+		return requestFreshness{hasDeadline: true, deadline: time.Now().Add(d)}
+	}
+
+	t.Run("deadline", func(t *testing.T) {
+		f, _ := setup(t)
+		ctx, refusal := prepareConsumerForTest(t.Context(), f, within(150*time.Millisecond), capabilityRequest{})
+		require.Nil(t, refusal)
+		binding := contractAnalysisFromContext(ctx)
+		require.NotNil(t, binding, "the pre-edit analysis is still served")
+		t.Cleanup(binding.close)
+		status := contractConsumerStatusFromContext(ctx)
+		require.False(t, status.fresh, "an edit pending in scope makes the list not fresh")
+		require.Equal(t, graphview.StateBuilding, status.state)
+		require.Equal(t, "source_edit_pending", status.reason)
+		require.Zero(t, f.srv.contractAnalysisWaiters.Load())
+	})
+
+	t.Run("edit reports", func(t *testing.T) {
+		f, edit := setup(t)
+		type answer struct {
+			ctx     context.Context
+			refusal *mcplib.CallToolResult
+		}
+		done := make(chan answer, 1)
+		go func() {
+			ctx, refusal := prepareConsumerForTest(t.Context(), f, within(20*time.Second), capabilityRequest{})
+			done <- answer{ctx, refusal}
+		}()
+		require.Eventually(t, func() bool { return f.srv.contractAnalysisWaiters.Load() == 1 }, 10*time.Second, time.Millisecond,
+			"the list waits for the pending edit instead of answering")
+		select {
+		case <-done:
+			t.Fatal("the list answered while the edit was pending")
+		default:
+		}
+		edit.mu.Lock()
+		edit.completed = true
+		edit.mu.Unlock()
+		close(edit.done)
+		select {
+		case got := <-done:
+			require.Nil(t, got.refusal)
+			binding := contractAnalysisFromContext(got.ctx)
+			require.NotNil(t, binding)
+			t.Cleanup(binding.close)
+			status := contractConsumerStatusFromContext(got.ctx)
+			require.True(t, status.fresh, "the reported edit, another repository's and another checkout's pending edits leave it fresh")
+			require.Equal(t, graphview.StateComplete, status.state)
+		case <-time.After(10 * time.Second):
+			t.Fatal("the list did not answer after the edit reported")
+		}
+		require.Zero(t, f.srv.contractAnalysisWaiters.Load())
+	})
+}
+
+// TestContractReadsWaitOnlyForTheirOwnSessionsEdit: freshness after an edit is
+// read-your-writes. Session x's pending edit neither holds nor flags session
+// y's contract reads, required or optional: y gets the analysis as it stands.
+// x's own required read still waits for the edit and then answers fresh.
+func TestContractReadsWaitOnlyForTheirOwnSessionsEdit(t *testing.T) {
+	f := newContractConsumerFixture(t)
+	f.publish(t, nil, "", "/current")
+	installForbiddenContractRuntime(t, f.srv)
+	edit := &mutationReceipt{id: "mutation-session-x", repo: "repo", session: "x", path: filepath.Join(f.root, "repo", "handler.go"), done: make(chan struct{})}
+	f.srv.mutationReceipts.Store(edit.id, edit)
+	within := func(d time.Duration) requestFreshness {
+		return requestFreshness{hasDeadline: true, deadline: time.Now().Add(d)}
+	}
+
+	other := WithSessionID(t.Context(), "y")
+	started := time.Now()
+	ctx, refusal := prepareConsumerForTest(other, f, within(5*time.Second), capabilityRequest{})
+	require.Nil(t, refusal)
+	require.Less(t, time.Since(started), 2*time.Second, "another session's pending edit must not hold the read")
+	binding := contractAnalysisFromContext(ctx)
+	require.NotNil(t, binding)
+	t.Cleanup(binding.close)
+	status := contractConsumerStatusFromContext(ctx)
+	require.True(t, status.fresh, "another session's pending edit leaves a required read fresh")
+	require.Equal(t, graphview.StateComplete, status.state)
+	require.Zero(t, f.srv.contractAnalysisWaiters.Load())
+
+	optional := prepareOptionalForTest(t, other, f, false)
+	t.Cleanup(contractAnalysisFromContext(optional).close)
+	require.NotNil(t, f.srv.optionalContractRegistryForContext(optional))
+	require.True(t, contractConsumerStatusFromContext(optional).fresh, "another session's pending edit leaves an optional read fresh")
+
+	own := WithSessionID(t.Context(), "x")
+	type answer struct {
+		ctx     context.Context
+		refusal *mcplib.CallToolResult
+	}
+	done := make(chan answer, 1)
+	go func() {
+		ctx, refusal := prepareConsumerForTest(own, f, within(20*time.Second), capabilityRequest{})
+		done <- answer{ctx, refusal}
+	}()
+	require.Eventually(t, func() bool { return f.srv.contractAnalysisWaiters.Load() == 1 }, 10*time.Second, time.Millisecond,
+		"the editing session's own read waits for its edit")
+	edit.mu.Lock()
+	edit.completed = true
+	edit.mu.Unlock()
+	close(edit.done)
+	select {
+	case got := <-done:
+		require.Nil(t, got.refusal)
+		binding := contractAnalysisFromContext(got.ctx)
+		require.NotNil(t, binding)
+		t.Cleanup(binding.close)
+		status := contractConsumerStatusFromContext(got.ctx)
+		require.True(t, status.fresh)
+		require.Equal(t, graphview.StateComplete, status.state)
+	case <-time.After(10 * time.Second):
+		t.Fatal("the editing session's read did not answer after its edit reported")
+	}
 }

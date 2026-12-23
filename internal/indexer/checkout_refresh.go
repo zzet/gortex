@@ -20,6 +20,7 @@ import (
 	"github.com/zzet/gortex/internal/gitstate"
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
 	"github.com/zzet/gortex/internal/pathkey"
+	"github.com/zzet/gortex/internal/viewmetrics"
 )
 
 const (
@@ -64,8 +65,9 @@ type checkoutRefreshRequest struct {
 	// lease's admission sample; a require_fresh ticket binds nothing more.
 	bindAtCompletion bool
 	// headUnbound marks a ticket whose admission pinned no HEAD (a
-	// require_fresh ticket admitted without a sample): the completion sample's
-	// fingerprint, which covers HEAD's tree, is the whole check.
+	// require_fresh ticket admitted without a sample, or a physical single-file
+	// lease): the completion sample's fingerprint (plus contentHash for edit
+	// leases) validates the published state without rejecting unrelated HEAD motion.
 	headUnbound bool
 	// admittedAt is when the ticket joined the waiters.
 	admittedAt time.Time
@@ -75,17 +77,22 @@ type checkoutRefreshRequest struct {
 	// commit), or its admission when it brought no sample of its own start.
 	// A cycle may decide on, and complete the ticket with, any sample begun at
 	// or after it.
-	freshAfter  time.Time
-	contentHash string
-	batchFiles  []CheckoutBatchFile
+	freshAfter    time.Time
+	contentHash   string
+	batchFiles    []CheckoutBatchFile
+	physicalBatch *physicalBatchLease
 	// record is the caller's publication record (WithPublicationRecord),
 	// bound to the ticket at admission, before the coordinator is woken.
 	record *PublicationPhaseRecord
-	// releaseWrite ends the store write announcement the ticket holds from
-	// its admission until it completes or fails (AnnounceCheckoutRefresh):
-	// WAL reclaim still yields while a ticket waits. Chain folds instead yield
-	// to ordinary announcements and actual writer-gate waiters, so a ticket
-	// does not block its own inline fold or background copy during CPU work.
+	// interactiveEdit marks a ticket an edit waits on: its committed bytes,
+	// or the route recomposition its admission asked for. Under WAL
+	// backoff it caps the retry clock and lets demand run a cycle as soon as
+	// headroom returns (CheckoutCoordinator.run).
+	interactiveEdit bool
+	// releaseWrite ends this ticket's write announcement. Only a cohort
+	// waiting for WAL space drops it before completion, so reclaim can run.
+	// Chain folds yield only to ordinary announcements and actual writer-gate
+	// waiters, so a ticket does not block its own inline fold or a background copy.
 	releaseWrite func()
 }
 
@@ -105,7 +112,7 @@ func (m *CheckoutMutation) Identity() (checkoutID, incarnation string) {
 func (m *CheckoutMutation) EnqueueRefresh(ctx context.Context, path string) (*CheckoutRefreshTicket, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if m.closed || !m.prepared || !m.refreshReserved || m.fresh || m.refreshQueued {
+	if m.closed || !m.prepared || !m.refreshReserved || m.fresh || m.refreshQueued || m.physicalBatch != nil {
 		return nil, fmt.Errorf("%w: no unqueued committed checkout mutation", ErrCheckoutMutationStale)
 	}
 	if ctx == nil {
@@ -118,10 +125,11 @@ func (m *CheckoutMutation) EnqueueRefresh(ctx context.Context, path string) (*Ch
 	if err := m.validateCheckout(ctx); err != nil {
 		return nil, err
 	}
-	// The prepared lease already pins checkout identity and HEAD. Bind only
-	// the committed file here; sampling the entire working copy belongs to
-	// the coordinator after this reserved ticket owns publication. A slow
-	// sampler must never strand a committed write before ticket admission.
+	// The prepared lease already pins checkout identity (and HEAD for routed
+	// leases; physical-only leases leave HEAD unbound). Bind only the committed
+	// file here; sampling the entire working copy belongs to the coordinator
+	// after this reserved ticket owns publication. A slow sampler must never
+	// strand a committed write before ticket admission.
 	canonical, hash, err := checkoutRefreshFileHash(ctx, m.checkout.RootPath, m.rootInfo, path)
 	if err != nil {
 		return nil, err
@@ -140,13 +148,22 @@ func (m *CheckoutMutation) EnqueueRefresh(ctx context.Context, path string) (*Ch
 
 // committedRefreshRequest transfers the prepared lease's authority to a
 // completion-bound ticket. The coordinator must publish a sample begun after
-// admission, with this HEAD and these bytes, before completing it successfully.
+// admission covering the checkout identity and committed bytes (plus the pinned
+// HEAD for routed leases and physical batches) before completing it successfully.
 func (m *CheckoutMutation) committedRefreshRequest(ctx context.Context, path string) *checkoutRefreshRequest {
+	batch := m.physicalBatch
+	if batch != nil {
+		// The live lease can refresh its HEAD witness under m.mu. The
+		// coordinator validates its own snapshot without taking that lock.
+		snapshot := *batch
+		batch = &snapshot
+	}
 	done := make(chan MutationResult, 1)
 	return &checkoutRefreshRequest{
 		checkout: m.checkout, rootInfo: m.rootInfo,
 		headRef: m.headRef, headCommit: m.headCommit, headTree: m.headTree,
-		bindAtCompletion: true, record: publicationRecordFrom(ctx), done: done,
+		bindAtCompletion: true, headUnbound: m.physicalOnly && batch == nil, physicalBatch: batch, record: publicationRecordFrom(ctx), done: done,
+		interactiveEdit: true,
 		ticket: &CheckoutRefreshTicket{
 			CheckoutID: m.checkout.CheckoutID, Incarnation: m.checkout.Incarnation,
 			Root: m.checkout.RootPath, RepoPrefix: m.coordinator.repoPrefix,
@@ -196,7 +213,21 @@ func (l *CheckoutLifecycle) requestCheckoutRefresh(
 	if err != nil {
 		return nil, err
 	}
+	request.interactiveEdit = editRefreshDemand(ctx)
 	return c.enqueueCheckoutRefresh(request, false)
+}
+
+type editRefreshDemandKey struct{}
+
+// WithEditRefreshDemand marks an explicit refresh as one an edit's admission
+// waits on (a route recomposition before the edit reads its target).
+func WithEditRefreshDemand(ctx context.Context) context.Context {
+	return context.WithValue(ctx, editRefreshDemandKey{}, true)
+}
+
+func editRefreshDemand(ctx context.Context) bool {
+	marked, _ := ctx.Value(editRefreshDemandKey{}).(bool)
+	return marked
 }
 
 // checkoutRefreshTarget resolves and validates the live coordinator an
@@ -223,18 +254,9 @@ func (l *CheckoutLifecycle) checkoutRefreshTarget(ctx context.Context, checkoutI
 	if err != nil || !rootInfo.IsDir() {
 		return nil, nil, checkout, nil, nil, fmt.Errorf("%w: checkout root is unavailable", ErrCheckoutMutationStale)
 	}
-	l.coordMu.Lock()
-	c, closing := l.coordinators[checkoutID], l.coordinatorClosing
-	l.coordMu.Unlock()
-	if closing {
-		return nil, nil, checkout, nil, nil, ErrCheckoutRefreshStopped
-	}
-	if c == nil {
-		l.ActivateCheckout(checkoutID, "explicit checkout refresh requested")
-		return nil, nil, checkout, nil, nil, fmt.Errorf("%w: checkout coordinator is activating; retry recovery", ErrCheckoutMutationBusy)
-	}
-	if !sameMutationRoot(c.root, expectedRoot) {
-		return nil, nil, checkout, nil, nil, ErrCheckoutRefreshStopped
+	c, err := l.checkoutRefreshCoordinator(checkoutID, expectedRoot)
+	if err != nil {
+		return nil, nil, checkout, nil, nil, err
 	}
 	bounded, cancel := context.WithTimeout(ctx, checkoutRefreshCaptureTimeout)
 	bounded, cancelLifetime := checkoutMutationContext(bounded, c.lifetimeContext())
@@ -245,6 +267,23 @@ func (l *CheckoutLifecycle) checkoutRefreshTarget(ctx context.Context, checkoutI
 		return nil, nil, checkout, nil, nil, err
 	}
 	return bounded, c, checkout, rootInfo, release, nil
+}
+
+func (l *CheckoutLifecycle) checkoutRefreshCoordinator(checkoutID, expectedRoot string) (*CheckoutCoordinator, error) {
+	l.coordMu.Lock()
+	c, closing := l.coordinators[checkoutID], l.coordinatorClosing
+	l.coordMu.Unlock()
+	if closing {
+		return nil, ErrCheckoutRefreshStopped
+	}
+	if c == nil {
+		l.ActivateCheckout(checkoutID, "explicit checkout refresh requested")
+		return nil, fmt.Errorf("%w: checkout coordinator is activating; retry recovery", ErrCheckoutMutationBusy)
+	}
+	if !sameMutationRoot(c.root, expectedRoot) {
+		return nil, ErrCheckoutRefreshStopped
+	}
+	return c, nil
 }
 
 // RequestBoundCheckoutRefresh admits a ticket bound at completion
@@ -423,7 +462,9 @@ func (c *CheckoutCoordinator) enqueueCheckoutRefresh(request *checkoutRefreshReq
 	c.ticketDemand.Store(request.admittedAt.UnixNano())
 	c.refreshHighWater = sequence
 	c.refreshWaiters[sequence] = request
-	request.releaseWrite = c.announceTicketWrite()
+	if !c.refreshWALPaused {
+		request.releaseWrite = c.announceTicketWrite()
+	}
 	// Bind before the wake: the cycle SignalDemand starts marks every record
 	// bound at or below its high-water mark, and one bound after this call
 	// returns could miss cycle_started and admitted.
@@ -444,7 +485,7 @@ func (c *CheckoutCoordinator) enqueueCheckoutRefresh(request *checkoutRefreshReq
 	// background priority (a filesystem change the loop found first) now
 	// serves a waiting caller: promote it to the interactive queue rather
 	// than leave it behind other checkouts' background work.
-	c.PrioritizeSelection()
+	c.prioritizeSelection("refresh_ticket")
 	return request.ticket, nil
 }
 
@@ -461,16 +502,14 @@ func (c *CheckoutCoordinator) reportCheckoutCycle(ctx context.Context, through u
 	if a, _ := ctx.Value(byteMutationAttemptKey{}).(*byteMutationAttempt); a != nil {
 		out = a.outcome(out)
 	}
-	if out.Err == nil && !out.Rescheduled && !out.Deferred && out.DirtyGenerationID > 0 {
-		c.byteAnchorMu.Lock()
-		hasAnchor := c.byteAnchor != nil
-		c.byteAnchorMu.Unlock()
-		if hasAnchor {
-			if route, found, err := c.catalog.GetCheckoutRoute(ctx, c.checkoutID); err == nil && found && route.State == store_sqlite.RouteActive && route.CommitGenerationID == out.CommitGenerationID && route.DirtyGenerationID == out.DirtyGenerationID {
-				_ = c.captureByteAnchor(ctx, route)
-			}
+	if out.Rescheduled && out.YieldedTo == "byte_mutation" {
+		viewmetrics.Count(viewmetrics.CheckoutByteHandoffTotal, viewmetrics.ByteHandoffInterrupted)
+		if c.logger != nil {
+			c.logger.Debug("checkout coordinator: uncommitted cycle interrupted by physical byte mutation",
+				zap.String("checkout", c.checkoutID))
 		}
 	}
+	attemptFrom(ctx).finish(&out, out.Err)
 	c.completeCheckoutRefreshTickets(ctx, through, out)
 	finishObservedChangeRecord(ctx, out)
 	if c.cycleDone != nil {
@@ -526,10 +565,21 @@ func (c *CheckoutCoordinator) completeCheckoutRefreshTickets(ctx context.Context
 		c.failCheckoutRefreshRequests(owed, ErrCheckoutRefreshStopped)
 		return
 	}
+	// A publication ends the refusal run even if a later ticket missed
+	// its sample. An import batch also publishes before rescheduling.
+	if out.Err == nil && out.DirtyGenerationID > 0 && (!out.Rescheduled || out.DirtyBatchRemaining > 0) {
+		c.refreshWALDelay = 0
+	}
 	if out.Deferred || out.Rescheduled {
 		return
 	}
 	if out.Err != nil {
+		if len(owed) > 0 && errors.Is(out.Err, store_sqlite.ErrWarmupWALPressure) {
+			// Keep the tickets. The loop owns their next wake, not the
+			// debounce window that polls and new demand can move.
+			c.setRefreshWALPaused(true)
+			return
+		}
 		if retryableCheckoutRefreshError(out.Err) && c.lifetimeContext().Err() == nil {
 			return
 		}
@@ -678,7 +728,16 @@ func (c *CheckoutCoordinator) completeCheckoutRefreshTickets(ctx context.Context
 	// callers are waiting for the same content.
 	type fileHashes struct{ raw, blob string }
 	hashes := make(map[string]fileHashes)
-	for _, request := range requests {
+	// Physical batch fences can spawn Git. Move those tickets to the back
+	// of this cycle-local slice as we go, without a second pass or queue.
+	// Generation, not position, still decides who rode the cycle.
+	last := len(requests) - 1
+	for i, request := range requests {
+		for request.physicalBatch != nil && i < last {
+			requests[i], requests[last] = requests[last], request
+			request = requests[i]
+			last--
+		}
 		if current.Incarnation != request.checkout.Incarnation || !os.SameFile(request.rootInfo, rootInfo) {
 			c.finishCheckoutRefresh(request, 0, ErrCheckoutRefreshSuperseded)
 			continue
@@ -714,9 +773,11 @@ func (c *CheckoutCoordinator) completeCheckoutRefreshTickets(ctx context.Context
 				continue
 			}
 		}
-		if err := validateCheckoutBatchFiles(ctx, current.RootPath, rootInfo, request.batchFiles); err != nil {
-			c.finishCheckoutRefresh(request, 0, err)
-			continue
+		if len(request.batchFiles) != 0 {
+			if err := validateCheckoutBatchFiles(ctx, current.RootPath, rootInfo, request.batchFiles); err != nil {
+				c.finishCheckoutRefresh(request, 0, err)
+				continue
+			}
 		}
 		var batchErr error
 		for _, file := range request.batchFiles {
@@ -730,6 +791,11 @@ func (c *CheckoutCoordinator) completeCheckoutRefreshTickets(ctx context.Context
 			}
 			if batchErr = checkoutSampleContainsFile(ctx, current.RootPath, sample, file, blob); batchErr != nil {
 				break
+			}
+		}
+		if batchErr == nil && request.physicalBatch != nil {
+			if err := request.physicalBatch.validate(ctx, c, current, rootInfo); err != nil {
+				batchErr = fmt.Errorf("%w: %w", ErrCheckoutRefreshSuperseded, err)
 			}
 		}
 		if batchErr != nil {
@@ -770,6 +836,10 @@ func (c *CheckoutCoordinator) finishCheckoutRefreshTiered(request *checkoutRefre
 		return
 	}
 	delete(c.refreshWaiters, sequence)
+	if len(c.refreshWaiters) == 0 {
+		// Reset before Done can prompt another admission.
+		c.refreshWALDelay = 0
+	}
 	c.refreshMu.Unlock()
 	if request.releaseWrite != nil {
 		request.releaseWrite()
@@ -979,6 +1049,46 @@ func checkoutRefreshFileHash(ctx context.Context, root string, rootInfo os.FileI
 		*blobHash[0] = hex.EncodeToString(blob.Sum(nil))
 	}
 	return path, hex.EncodeToString(hash.Sum(nil)), nil
+}
+
+// setRefreshWALPaused runs on the coordinator loop. Reclaim yields to
+// announced writers, so keeping these tickets announced while waiting for
+// reclaim would block their own progress. Include riders and serialize with
+// enqueue; other checkouts' intents and the actual writer are untouched.
+func (c *CheckoutCoordinator) setRefreshWALPaused(paused bool) {
+	c.refreshMu.Lock()
+	defer c.refreshMu.Unlock()
+	c.refreshWALPaused = paused
+	for _, r := range c.refreshWaiters {
+		if !paused {
+			r.releaseWrite = c.announceTicketWrite()
+		} else if r.releaseWrite != nil {
+			r.releaseWrite()
+			r.releaseWrite = nil
+		}
+	}
+}
+
+// interactiveEditRefreshWaiting reports whether an edit waits on this
+// checkout's next publication.
+func (c *CheckoutCoordinator) interactiveEditRefreshWaiting() bool {
+	c.refreshMu.Lock()
+	defer c.refreshMu.Unlock()
+	for _, r := range c.refreshWaiters {
+		if r.interactiveEdit {
+			return true
+		}
+	}
+	return false
+}
+
+// refreshWALReady checks withdrawal headroom without a writer;
+// refreshWALReadyCheck is the test seam.
+func (c *CheckoutCoordinator) refreshWALReady() bool {
+	if c.refreshWALReadyCheck != nil {
+		return c.refreshWALReadyCheck()
+	}
+	return c.store.RefreshWALReady()
 }
 
 // announceTicketWrite announces a waiting ticket's mutation to the store (see

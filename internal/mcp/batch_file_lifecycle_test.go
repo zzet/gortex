@@ -1,9 +1,9 @@
+//go:build !gortex_mcp_sharded || gortex_mcp_shard1
+
 package mcp
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"errors"
 	"os"
 	"path/filepath"
@@ -14,24 +14,6 @@ import (
 	"github.com/zzet/gortex/internal/agents"
 	"github.com/zzet/gortex/internal/config"
 )
-
-func atomicFileMove(source, destination, expectedSHA256 string) batchEditItem {
-	return batchEditItem{
-		Op:              "move_file",
-		SourcePath:      source,
-		DestinationPath: destination,
-		ExpectedSHA256:  expectedSHA256,
-	}
-}
-
-func atomicFileDelete(path, expectedSHA256 string) batchEditItem {
-	return batchEditItem{Op: "delete_file", Path: path, ExpectedSHA256: expectedSHA256}
-}
-
-func testSHA256(content string) string {
-	sum := sha256.Sum256([]byte(content))
-	return hex.EncodeToString(sum[:])
-}
 
 func TestAtomicBatchMovesAndDeletesWholeFiles(t *testing.T) {
 	var scheduled atomic.Int64

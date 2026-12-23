@@ -1,3 +1,5 @@
+//go:build !gortex_mcp_sharded || gortex_mcp_shard2
+
 package mcp
 
 import (
@@ -49,7 +51,7 @@ func TestWholeFileWriteSourceAuthorityAcrossPendingGraph(t *testing.T) {
 				t.Setenv("GORTEX_TOOLS", "facade-v1")
 			}
 			f, blocked := newBlockedLifecycleFixture(t)
-			headUsable := byteEditFixtureHeadProof(t, f, mode.unavailableHead)
+			byteEditFixtureHeadProof(t, f, mode.unavailableHead)
 			var prior *mcplib.CallToolResult
 			if facade {
 				prior = f.facade(t, f.worktree, "edit", map[string]any{"operation": "file", "target": map[string]any{"file": "repo/edit.go"}, "match": "func New() {}", "replacement": "func LifecycleBlocked() {}", "format": "json"})
@@ -99,16 +101,9 @@ func TestWholeFileWriteSourceAuthorityAcrossPendingGraph(t *testing.T) {
 			require.NotNil(t, r)
 			require.False(t, r.IsError, viewResultText(t, r))
 			fresh := resultFreshness(t, r)
-			if headUsable {
-				require.Zero(t, ordinaryAdmissions, "supported whole-file authority must not materialize a graph before handler admission")
-				require.Equal(t, "file", fresh["freshness_scope"])
-			}
-			if fresh["freshness_scope"] == "file" {
-				require.Equal(t, "pending", fresh["graph_freshness"])
-			} else {
-				require.False(t, headUsable, "only unavailable optional HEAD proof may retain ordinary admission")
-				require.Positive(t, ordinaryAdmissions)
-			}
+			require.Zero(t, ordinaryAdmissions, "physical whole-file authority must not materialize a graph before handler admission")
+			require.Equal(t, "file", fresh["freshness_scope"])
+			require.Equal(t, "pending", fresh["graph_freshness"])
 			require.Equal(t, f.checkoutID, fresh["checkout_id"])
 			data, err := os.ReadFile(filepath.Join(f.worktree, "whole.go"))
 			require.NoError(t, err)
@@ -179,7 +174,7 @@ func TestWholeFileWriteSourceAuthorityKeepsRefusalsAndExclusions(t *testing.T) {
 	primaryBefore, err := os.ReadFile(filepath.Join(f.primary, "edit.go"))
 	require.NoError(t, err)
 	ctx := WithSessionCWD(WithSessionID(t.Context(), "whole-file-refusals"), f.worktree)
-	for _, kind := range []string{"sha", "missing_sha_target", "parse", "foreign", "evidence", "utf16"} {
+	for _, kind := range []string{"sha", "missing_sha_target", "parse", "foreign", "evidence", "utf16", "utf16_dry_run"} {
 		t.Run(kind, func(t *testing.T) {
 			args := map[string]any{"path": "repo/edit.go", "content": "package repo\nfunc MustNotWrite() {}\n", "format": "json"}
 			switch kind {
@@ -195,15 +190,18 @@ func TestWholeFileWriteSourceAuthorityKeepsRefusalsAndExclusions(t *testing.T) {
 			case "evidence":
 				args["physical_evidence"] = true
 				args["digest"] = "md5"
-			case "utf16":
+			case "utf16", "utf16_dry_run":
 				args["path"] = "repo/utf16.go"
+				if kind == "utf16_dry_run" {
+					args["dry_run"] = true
+				}
 				require.NoError(t, os.WriteFile(filepath.Join(f.worktree, "utf16.go"), utf16LEWithBOM(t, "package repo\nfunc LegacySource() {}\n"), 0o644))
 			}
 			req, handler := wholeFileAuthorityRequest(f, false, args)
 			r, err := handler(ctx, req)
 			require.NoError(t, err)
 			require.True(t, r.IsError, viewResultText(t, r))
-			if kind == "utf16" {
+			if kind == "utf16" || kind == "utf16_dry_run" {
 				require.Contains(t, viewResultText(t, r), "UTF-16")
 				data, err := os.ReadFile(filepath.Join(f.worktree, "utf16.go"))
 				require.NoError(t, err)
@@ -219,17 +217,34 @@ func TestWholeFileWriteSourceAuthorityKeepsRefusalsAndExclusions(t *testing.T) {
 			require.True(t, os.IsNotExist(err))
 		})
 	}
-	for _, kind := range []string{"dry_run", "fresh", "deadline", "graph", "optional_graph", "complete", "batch", "symbol", "glob", "missing_content"} {
-		t.Run(kind, func(t *testing.T) {
+	for _, tc := range []struct {
+		kind string
+		want bool
+	}{
+		{"dry_run", true},
+		{"bracketed_route", true},
+		{"fresh", false},
+		{"deadline", false},
+		{"graph", false},
+		{"optional_graph", false},
+		{"complete", false},
+		{"batch", false},
+		{"symbol", false},
+		{"glob", false},
+		{"missing_content", false},
+	} {
+		t.Run(tc.kind, func(t *testing.T) {
 			req := mcplib.CallToolRequest{}
 			req.Params.Name = "write_file"
 			args := map[string]any{"path": "repo/new.go", "content": "package repo\n"}
 			req.Params.Arguments = args
 			fresh := requestFreshness{}
 			caps := capabilityRequest{}
-			switch kind {
+			switch tc.kind {
 			case "dry_run":
 				args["dry_run"] = true
+			case "bracketed_route":
+				args["path"] = "app/users/[id]/page.tsx"
 			case "fresh":
 				fresh.requireFresh = true
 			case "deadline":
@@ -250,7 +265,7 @@ func TestWholeFileWriteSourceAuthorityKeepsRefusalsAndExclusions(t *testing.T) {
 				delete(args, "content")
 			}
 			_, eligible := f.srv.byteEditRequest(&req, fresh, caps)
-			require.False(t, eligible)
+			require.Equal(t, tc.want, eligible)
 		})
 	}
 }

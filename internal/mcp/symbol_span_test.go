@@ -1,3 +1,5 @@
+//go:build !gortex_mcp_sharded || gortex_mcp_shard1
+
 package mcp
 
 import (
@@ -15,10 +17,6 @@ import (
 	"github.com/zzet/gortex/internal/indexer"
 	"github.com/zzet/gortex/internal/query"
 )
-
-// repeatedFragmentSource has the same body in two functions, so a fragment
-// matched against the wrong range edits the wrong function.
-const repeatedFragmentSource = "package sample\n\nfunc first() error {\n\treturn nil\n}\n\n// second documents itself.\nfunc second() error {\n\treturn nil\n}\n"
 
 func TestLocateSymbolEdit(t *testing.T) {
 	src := repeatedFragmentSource

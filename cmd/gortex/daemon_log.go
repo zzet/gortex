@@ -1,13 +1,17 @@
 package main
 
 import (
+	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"runtime"
 	"time"
 
 	"github.com/zzet/gortex/internal/config"
 	"github.com/zzet/gortex/internal/daemon"
+	"github.com/zzet/gortex/internal/platform"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
 	"gopkg.in/natefinch/lumberjack.v2"
@@ -233,6 +237,72 @@ func refreshDaemonStderrLogger(logger *zap.Logger, previous, current *os.File) *
 		zap.WrapCore(func(zapcore.Core) zapcore.Core { return newDaemonLogCore(output) }),
 		zap.ErrorOutput(output),
 	)
+}
+
+// watchDetachedDaemon owns the launcher's copy of the child's stderr log.
+// A long-lived MCP launcher can observe an OS termination even when the daemon
+// cannot run a defer or print a panic. Never make startup wait for log I/O.
+func watchDetachedDaemon(child *exec.Cmd, stderr *os.File, automatic bool) <-chan error {
+	started := time.Now()
+	exited := make(chan error, 1)
+	go func() {
+		defer close(exited)
+		defer func() { _ = stderr.Close() }()
+		err := child.Wait()
+		now := time.Now()
+		exited <- err
+
+		stamp := now.UTC().Format(time.RFC3339Nano)
+		state := child.ProcessState
+		if state == nil {
+			fmt.Fprintf(stderr, "%s [gortex launcher] wait failed pid=%d launcher_pid=%d error=%q\n",
+				stamp, child.Process.Pid, os.Getpid(), err)
+			return
+		}
+		code := state.ExitCode()
+		var native string
+		if runtime.GOOS == "windows" {
+			native = fmt.Sprintf(" windows_status=0x%08x", uint32(code))
+		}
+		fmt.Fprintf(stderr, "%s [gortex launcher] daemon exited pid=%d launcher_pid=%d automatic=%t elapsed_ms=%d exit_code=%d%s status=%q\n",
+			stamp, state.Pid(), os.Getpid(), automatic, now.Sub(started).Milliseconds(), code, native, state.String())
+	}()
+	return exited
+}
+
+// A detached CLI launcher may have exited hours ago. Before the first startup
+// heartbeat replaces the record, report incomplete cleanup, not a guessed cause.
+func logPreviousDaemonState(logger *zap.Logger) {
+	record, err := captureDaemonStopFile(daemon.RuntimeStatePath(), true)
+	if err != nil || record.info == nil {
+		return
+	}
+	var prev daemon.RuntimeState
+	if json.Unmarshal(record.content, &prev) != nil {
+		return
+	}
+	switch prev.StartupPhase {
+	case daemon.StartupOpeningStore, daemon.StartupMigrating, daemon.StartupServing:
+	default:
+		return // A failed startup intentionally leaves a record for its parent.
+	}
+	owner, err := platform.CaptureProcessIdentity(prev.PID)
+	if err == nil {
+		// An exited process can still have a native identity until reaped.
+		var running bool
+		running, err = owner.Running()
+		if running {
+			return
+		}
+	}
+	if err != nil && !errors.Is(err, os.ErrProcessDone) {
+		return // An inaccessible process is not proof of exit.
+	}
+	logger.Warn("daemon: previous process left runtime state behind; check the launcher and crash logs",
+		zap.Int("previous_pid", prev.PID), zap.Int("pid", os.Getpid()),
+		zap.String("previous_phase", string(prev.StartupPhase)),
+		zap.Int64("previous_start_unix_ms", prev.StartupStartedAt),
+		zap.Int64("previous_state_updated_unix_ms", prev.StartupUpdatedAt))
 }
 
 // logDaemonStartConflict appends a structured error entry to daemon.log when
