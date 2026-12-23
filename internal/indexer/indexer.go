@@ -3782,15 +3782,6 @@ func (idx *Indexer) indexCtxRaw(ctx context.Context, root string) (result *Index
 			idx.abandonRepoReplacement(markerTarget)
 		}
 	}()
-	inlinePassesOwed := false
-	defer func() {
-		if inlinePassesOwed && !shadowTaken && retErr != nil {
-			if err := idx.beginRepoReplacement(withReplacementIndex(ctx), markerTarget); err != nil {
-				idx.logger.Warn("indexer: record re-track for an interrupted index failed",
-					zap.String("repo", idx.RepoPrefix()), zap.Error(err))
-			}
-		}
-	}()
 
 	if shadowTaken {
 		// Keep the persisted repository queryable while the replacement graph is
@@ -5047,6 +5038,12 @@ func (idx *Indexer) indexCtxRaw(ctx context.Context, root string) (result *Index
 			); err != nil {
 				return nil, fmt.Errorf("indexer: streaming-flush compact sidecars %d..%d: %w", chunkStart, chunkEnd, err)
 			}
+			if chunkEnd == len(files) && !idx.deferResolve.Load() {
+				if err := idx.beginRepoReplacement(withReplacementIndex(ctx), markerTarget); err != nil {
+					idx.graph = streamingDisk
+					return nil, err
+				}
+			}
 			// This chunk's nodes are durable on disk now, so persist its
 			// files' mtimes — a kill mid-track then resumes from this chunk
 			// boundary instead of re-tracking the whole large first index
@@ -5242,7 +5239,11 @@ func (idx *Indexer) indexCtxRaw(ctx context.Context, root string) (result *Index
 			}
 			graph.MaybeEnsurePlannerStatsFresh(statsCtx, idx.indexStateTarget(nil))
 		}
-		inlinePassesOwed = true
+		if !shadowTaken {
+			if err := idx.beginRepoReplacement(withReplacementIndex(ctx), markerTarget); err != nil {
+				return nil, err
+			}
+		}
 		resolveStarted := time.Now()
 		resolveStats, resolveErr := idx.resolver.ResolveAllContext(ctx)
 		switch {
