@@ -1490,15 +1490,11 @@ func (s *Server) resolveFacadeSymbolShorthand(ctx context.Context, id string) (s
 		if node == nil || seen[node.ID] || !s.nodeInSessionScope(ctx, node) {
 			continue
 		}
-		storedName := node.Name
-		if parts := strings.SplitN(node.ID, "::", 2); len(parts) == 2 && parts[1] == id {
-			storedName = id
-		}
-		if storedName != id {
+		if !nodeNamedByShorthand(node, id) {
 			continue
 		}
 		seen[node.ID] = true
-		if isExternalSymbolNode(node) || graph.IsStub(node.ID) {
+		if isPlaceholderNode(node) {
 			placeholders = append(placeholders, node.ID)
 			continue
 		}
@@ -1515,6 +1511,23 @@ func (s *Server) resolveFacadeSymbolShorthand(ctx context.Context, id string) (s
 		return id, candidates
 	}
 	return resolved, nil
+}
+
+// isPlaceholderNode reports whether node only names a dependency or stdlib
+// symbol (ext::go:os::Signal, <repo>::stdlib::syscall::Signal) rather than
+// an indexed definition.
+func isPlaceholderNode(node *graph.Node) bool {
+	return isExternalSymbolNode(node) || graph.IsStub(node.ID)
+}
+
+// nodeNamedByShorthand reports whether a symbol shorthand names node: its
+// stored name (Close), or its id after the first :: (Server.Close).
+func nodeNamedByShorthand(node *graph.Node, id string) bool {
+	if node.Name == id {
+		return true
+	}
+	parts := strings.SplitN(node.ID, "::", 2)
+	return len(parts) == 2 && parts[1] == id
 }
 
 // shorthandNameCandidates returns the nodes a symbol shorthand may name. A
