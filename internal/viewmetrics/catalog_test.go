@@ -172,3 +172,54 @@ func TestCommittedBaseSeriesReachTheFlatStatusPayload(t *testing.T) {
 	require.NotContains(t, flat, "views_dedicated_base_publish_total{shape=root}",
 		"a series nothing counted rides on every status poll")
 }
+
+func TestIncrementalReclaimSeriesAreDeclaredWithTheirWholeVocabulary(t *testing.T) {
+	modes := []string{
+		viewmetrics.ReclaimModeBoot,
+		viewmetrics.ReclaimModeDrain,
+		viewmetrics.ReclaimModePending,
+	}
+	outcomes := []string{
+		viewmetrics.ReclaimOutcomeReclaimed,
+		viewmetrics.ReclaimOutcomeTruncated,
+		viewmetrics.ReclaimOutcomeDeferred,
+		viewmetrics.ReclaimOutcomeSkipped,
+		viewmetrics.ReclaimOutcomeCanceled,
+		viewmetrics.ReclaimOutcomeError,
+	}
+	for _, mode := range modes {
+		for _, outcome := range outcomes {
+			key := "views_incremental_reclaim_attempts_total{mode=" + mode + ",outcome=" + outcome + "}"
+			r := viewmetrics.New()
+			r.Count(viewmetrics.IncrementalReclaimAttemptsTotal, mode, outcome)
+			require.Equal(t, map[string]int64{key: 1}, r.Snapshot().Counters)
+		}
+	}
+	reasons := []string{
+		viewmetrics.ReclaimDeferBootPending,
+		viewmetrics.ReclaimDeferInFlight,
+		viewmetrics.ReclaimDeferForegroundPressure,
+		viewmetrics.ReclaimDeferQuietWindow,
+		viewmetrics.ReclaimDeferBuildPressure,
+		viewmetrics.ReclaimDeferPageReuse,
+		viewmetrics.ReclaimDeferBusy,
+		viewmetrics.ReclaimDeferWALBudget,
+		viewmetrics.ReclaimDeferTruncateBusy,
+		viewmetrics.ReclaimDeferProbeFailed,
+	}
+	for _, reason := range reasons {
+		key := "views_incremental_reclaim_deferrals_total{reason=" + reason + "}"
+		r := viewmetrics.New()
+		r.Count(viewmetrics.IncrementalReclaimDeferralsTotal, reason)
+		require.Equal(t, map[string]int64{key: 1}, r.Snapshot().Counters)
+	}
+	r := viewmetrics.New()
+	r.Add(viewmetrics.IncrementalReclaimPagesTotal, 12)
+	r.Add(viewmetrics.IncrementalReclaimPhysicalBytesTotal, 4096)
+	r.Count(viewmetrics.IncrementalReclaimDeferralsTotal, "unknown_reason")
+	require.Equal(t, map[string]int64{
+		"views_incremental_reclaim_pages_total":                   12,
+		"views_incremental_reclaim_physical_bytes_total":          4096,
+		"views_incremental_reclaim_deferrals_total{reason=other}": 1,
+	}, r.Snapshot().Counters)
+}

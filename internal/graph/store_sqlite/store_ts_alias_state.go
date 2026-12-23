@@ -106,6 +106,6 @@ func (s *Store) MayHaveTSAliasCallers(ctx context.Context, repo string) (bool, e
 	var present bool
 	err := s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM nodes
 		WHERE repo_prefix=? AND name<>'' AND language IN
-		('javascript','typescript','jsx','tsx','vue','svelte','astro'))`, repo).Scan(&present)
+		('javascript','typescript','jsx','tsx','vue','svelte','astro','imba'))`, repo).Scan(&present)
 	return present, err
 }

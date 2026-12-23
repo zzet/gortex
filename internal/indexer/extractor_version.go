@@ -50,6 +50,7 @@ var extractorVersions = map[string]int{
 	"cpp":        5,                                      // Unreal reflection/export macros and delegates, multi-base export heads, a definition replaces its forward declaration (was: explicit C++ dispatch for .C and .H)
 	"thrift":     2,                                      // fallback namespace selection orders scopes instead of depending on map iteration
 	"elixir":     2,                                      // Phoenix plug and HEEx component edges are emitted in a stable order
+	"imba":       1,                                      // initial Tree-sitter extractor
 	"ruby":       3,                                      // HTTP client consumers keep interpolated path parameters, record host/external metadata, and skip unresolved dynamic root calls (was: Rails callback edges are emitted in a stable action order)
 	"swift":      4,                                      // dotted generic calls with value arguments emit call edges (was: HTTP consumers record host/external metadata and skip unresolved dynamic root calls)
 	"java":       3,                                      // parameter scope evidence and class ownership of extends/implements references (was: HTTP client consumers record host/external metadata and skip unresolved dynamic root calls)
@@ -58,6 +59,7 @@ var extractorVersions = map[string]int{
 	"objc":       2,                                      // an @interface's adopted protocols emit declared implements edges
 	"objcpp":     2,                                      // .mm files run the Objective-C extractor: adopted protocols emit declared implements edges
 	"sql":        2,                                      // dollar-quoted bodies are blanked before parsing so a plpgsql body the grammar cannot read no longer drops its CREATE FUNCTION; CREATE PROCEDURE is indexed
+	"nelua":      1,                                      // initial Tree-sitter extractor
 	"julia":      3,                                      // callee and macro decoding from CST children (chained/parametric callees, Base.@time, Base.:(==)), macro/operator exports, member_of for module consts and nested modules, @doc and public metadata (was: bespoke tree-sitter extractor replaced the regex extractor)
 	"javascript": 8,                                      // Vue SFC default-import value/JSX reference capture, lexical Pinia store action binding and in-place EdgeCalls upgrade, ParseChecked verdict (was: HTTP consumers record host/external metadata and skip unresolved dynamic root calls; optional env-var consumer reads record has_default for ?? / || fallbacks; known constructor receivers encode into unresolved To so same-line Buffer.from/Array.from survive staging; module export lists, CommonJS exports, require-bound locals and lexical shadowing for exact call binding)
 	"typescript": 15,                                     // parameter annotations record optionality, wrapped types and shadowing (was: Vue SFC default-import value/JSX reference capture, lexical Pinia store action binding and in-place EdgeCalls upgrade; HTTP consumers record host/external metadata and skip unresolved dynamic root calls; an exported class with @Component is detected as an Angular component; optional env-var consumer reads record has_default for ?? / || fallbacks; gRPC import detection is limited to TS/JS files and picks the TSX grammar for any-case .tsx; a comment between a decorator and its class member no longer drops the decorator; decorated methods carry decorated_from_line so a route on a decorator line attributes to its handler; known constructor receivers encode into unresolved To; named-import/unshadowed-global evidence for .static builtins; same export and shadowing evidence as JavaScript, plus ambient function declarations)
@@ -113,6 +115,8 @@ var extractorSaltExtLang = map[string]string{
 	".pyi":    "python",
 	".js":     "javascript",
 	".jsx":    "javascript",
+	".imba":   "imba",
+	".imba2":  "imba",
 	".mjs":    "javascript",
 	".cjs":    "javascript",
 	".ts":     "typescript",
@@ -155,6 +159,7 @@ var extractorSaltExtLang = map[string]string{
 	".m":      "objc",
 	".mm":     "objcpp",
 	".lua":    "lua",
+	".nelua":  "nelua",
 	".dart":   "dart",
 	".ex":     "elixir",
 	".exs":    "elixir",
