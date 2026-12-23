@@ -30,7 +30,10 @@ func wireImport(g graph.Store, callerFile, targetRepo, targetFile string) {
 	})
 }
 
-func TestCrossRepoResolveAll_SameRepoPreferred(t *testing.T) {
+// The main resolver owns every match inside a repository. A call it left
+// unresolved although its own repository has the name stays unresolved: the
+// first same-named candidate is a guess, in the own repository and in another.
+func TestCrossRepoResolveAll_SameRepoNameStaysUnresolved(t *testing.T) {
 	g := graph.New()
 
 	// Repo A: caller and a target function.
@@ -39,6 +42,7 @@ func TestCrossRepoResolveAll_SameRepoPreferred(t *testing.T) {
 
 	// Repo B: same-named function.
 	g.AddNode(&graph.Node{ID: "repoB/lib/c.go::Helper", Kind: graph.KindFunction, Name: "Helper", FilePath: "repoB/lib/c.go", Language: "go", RepoPrefix: "repoB"})
+	wireImport(g, "repoA/pkg/a.go", "repoB", "repoB/lib/c.go")
 
 	edge := &graph.Edge{From: "repoA/pkg/a.go::Caller", To: "unresolved::Helper", Kind: graph.EdgeCalls, FilePath: "repoA/pkg/a.go", Line: 5}
 	g.AddEdge(edge)
@@ -46,9 +50,9 @@ func TestCrossRepoResolveAll_SameRepoPreferred(t *testing.T) {
 	cr := NewCrossRepo(g)
 	stats := cr.ResolveAll()
 
-	assert.Equal(t, 1, stats.Resolved)
+	assert.Equal(t, 0, stats.Resolved)
 	assert.Equal(t, 0, stats.CrossRepoEdges)
-	assert.Equal(t, "repoA/pkg/b.go::Helper", edge.To)
+	assert.Equal(t, "unresolved::Helper", edge.To)
 	assert.False(t, edge.CrossRepo)
 }
 
@@ -224,6 +228,40 @@ func TestCrossRepoResolveAll_ImportQualNameLeavesEquivalentForeignCandidatesUnre
 	}
 }
 
+// The method form: one same-named method in the caller's repository is as much
+// a verdict of the main resolver as several, and so is a same-named function.
+func TestCrossRepoResolveAll_SameRepoMethodNameStaysUnresolved(t *testing.T) {
+	for name, own := range map[string][]*graph.Node{
+		"one method": {
+			{ID: "repoA/x/x.go::X.Start", Kind: graph.KindMethod, Name: "Start", FilePath: "repoA/x/x.go", Language: "go", RepoPrefix: "repoA"},
+		},
+		"several methods": {
+			{ID: "repoA/x/x.go::X.Start", Kind: graph.KindMethod, Name: "Start", FilePath: "repoA/x/x.go", Language: "go", RepoPrefix: "repoA"},
+			{ID: "repoA/pkg/y.go::Y.Start", Kind: graph.KindMethod, Name: "Start", FilePath: "repoA/pkg/y.go", Language: "go", RepoPrefix: "repoA"},
+		},
+		"function": {
+			{ID: "repoA/x/x.go::Start", Kind: graph.KindFunction, Name: "Start", FilePath: "repoA/x/x.go", Language: "go", RepoPrefix: "repoA"},
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			g := graph.New()
+			g.AddNode(&graph.Node{ID: "repoA/pkg/a.go::Caller", Kind: graph.KindFunction, Name: "Caller", FilePath: "repoA/pkg/a.go", Language: "go", RepoPrefix: "repoA"})
+			for _, n := range own {
+				g.AddNode(n)
+			}
+			g.AddNode(&graph.Node{ID: "repoB/lib/b.go::Start", Kind: graph.KindFunction, Name: "Start", FilePath: "repoB/lib/b.go", Language: "go", RepoPrefix: "repoB"})
+			wireImport(g, "repoA/pkg/a.go", "repoB", "repoB/lib/b.go")
+			edge := &graph.Edge{From: "repoA/pkg/a.go::Caller", To: "unresolved::*.Start", Kind: graph.EdgeCalls, FilePath: "repoA/pkg/a.go", Line: 10}
+			g.AddEdge(edge)
+
+			stats := NewCrossRepo(g).ResolveAll()
+			assert.Equal(t, 0, stats.Resolved)
+			assert.Equal(t, "unresolved::*.Start", edge.To)
+			assert.Empty(t, edge.Origin)
+		})
+	}
+}
+
 func TestCrossRepoResolveAll_MethodCrossRepo(t *testing.T) {
 	g := graph.New()
 
@@ -298,8 +336,8 @@ func TestCrossRepoResolveForRepo(t *testing.T) {
 
 // --- Property test for Task 7.2 ---
 
-// Feature: multi-repo-support, Property 10: Cross-repo resolution with same-repo preference
-func TestPropertyCrossRepoResolutionSameRepoPreference(t *testing.T) {
+// Feature: multi-repo-support, Property 10: Cross-repo resolution never overrides a same-repo name
+func TestPropertyCrossRepoResolutionSameRepoVerdict(t *testing.T) {
 	rapid.Check(t, func(rt *rapid.T) {
 		g := graph.New()
 
@@ -355,19 +393,19 @@ func TestPropertyCrossRepoResolutionSameRepoPreference(t *testing.T) {
 		cr := NewCrossRepo(g)
 		stats := cr.ResolveAll()
 
-		require.Equal(rt, 1, stats.Resolved, "edge should be resolved")
-		require.Equal(rt, 0, stats.Unresolved, "no edges should remain unresolved")
-
 		if hasSameRepoMatch {
-			// Same-repo match preferred.
-			require.Equal(rt, sameRepoTargetID, edge.To,
-				"same-repo match should be preferred")
+			// The main resolver left the call unresolved although it saw the
+			// same-repo match.
+			require.Equal(rt, "unresolved::"+funcName, edge.To,
+				"a call with a same-repo match is not bound by name")
 			require.False(rt, edge.CrossRepo,
 				"same-repo edge should not be marked cross-repo")
 			require.Equal(rt, 0, stats.CrossRepoEdges,
 				"no cross-repo edges when same-repo match exists")
 		} else {
 			// Cross-repo fallback — eligible because the caller imports repoB.
+			require.Equal(rt, 1, stats.Resolved, "edge should be resolved")
+			require.Equal(rt, 0, stats.Unresolved, "no edges should remain unresolved")
 			require.Equal(rt, crossRepoTargetID, edge.To,
 				"cross-repo target should be used when no same-repo match")
 			require.True(rt, edge.CrossRepo,
@@ -574,9 +612,11 @@ func TestCrossRepoResolveAll_PythonObjectMethodCallSkipsFunctions(t *testing.T) 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			g := graph.New()
-			caller, target := "repoA/pkg/b"+tc.ext, "repoA/pkg/a"+tc.ext+"::get"
+			caller, targetFile := "repoA/pkg/b"+tc.ext, "repoB/pkg/a"+tc.ext
+			target := targetFile + "::get"
 			g.AddNode(&graph.Node{ID: caller + "::use", Kind: graph.KindFunction, Name: "use", FilePath: caller, Language: tc.lang, RepoPrefix: "repoA"})
-			g.AddNode(&graph.Node{ID: target, Kind: graph.KindFunction, Name: "get", FilePath: "repoA/pkg/a" + tc.ext, Language: tc.lang, RepoPrefix: "repoA"})
+			g.AddNode(&graph.Node{ID: target, Kind: graph.KindFunction, Name: "get", FilePath: targetFile, Language: tc.lang, RepoPrefix: "repoB"})
+			wireImport(g, caller, "repoB", targetFile)
 			edge := &graph.Edge{From: caller + "::use", To: "unresolved::*.get", Kind: graph.EdgeCalls, FilePath: caller, Line: 2, Meta: tc.meta}
 			g.AddEdge(edge)
 

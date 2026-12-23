@@ -78,7 +78,9 @@ import (
 // and @/ aliases in the vue language scope), and store-factory EdgeCalls are
 // exempted from generic name resolution so SynthStoreFactory owns their binding.
 // Rust qualified and bare calls no longer fall through to workspace name matching.
-const ResolutionSemanticsVersion = 23
+// The cross-repository pass no longer binds a call to the first same-named
+// method or function of the caller's own repository.
+const ResolutionSemanticsVersion = 24
 
 // resolverVersionDomain versions the ENCODING below, not the contract. Two
 // fingerprints that disagree about how the preimage is rendered must not be
