@@ -25,11 +25,11 @@ import (
 // This pass closes that gap cheaply and without touching the hot per-edge
 // resolver, via three call-site-local / index lookups (O(1) per edge):
 //
-//   - bare `unresolved::<name>` callee → the sole SAME-FILE function/method of
-//     that name, else the sole SAME-PACKAGE function (Go package function names
-//     are unique, so a same-dir function match is unambiguous). Matched by
-//     FilePath / dir equality, so no repo-prefix logic — identical behaviour in
-//     bare and prefixed graphs.
+//   - bare `unresolved::<name>` callee → the sole SAME-FILE function of that
+//     name, else the sole SAME-PACKAGE function (Go package function names are
+//     unique, so a same-dir function match is unambiguous). Never a method,
+//     which a bare Go name cannot mean. Matched by FilePath / dir equality, so
+//     no repo-prefix logic — identical behaviour in bare and prefixed graphs.
 //   - `unresolved::*.<method>` callee → the method the call resolver already
 //     bound for a `calls` / `references` edge at the SAME call site (file+line),
 //     reusing the receiver-type work resolveMethodCall already did there.
@@ -60,14 +60,12 @@ func (r *Resolver) bindDataflowCalleeRefs() {
 
 func (r *Resolver) buildCalleeIndex() *calleeIndex {
 	idx := newCalleeIndex()
-	for node := range graph.CallableBindingNodesSeq(r.graph, graph.KindFunction, graph.KindMethod) {
+	for node := range graph.CallableBindingNodesSeq(r.graph, graph.KindFunction) {
 		if node.Name == "" || node.FilePath == "" {
 			continue
 		}
 		indexName(idx.byFile, node.FilePath, node.Name, node.ID)
-		if node.Kind == graph.KindFunction {
-			indexName(idx.byDir, filePathDir(node.FilePath), node.Name, node.ID)
-		}
+		indexName(idx.byDir, filePathDir(node.FilePath), node.Name, node.ID)
 	}
 	return idx
 }
@@ -99,10 +97,7 @@ func (r *Resolver) bindDataflowCalleeRefsFromCensus(census *postBareAttributionC
 func (r *Resolver) bindDataflowCalleeRefsForFile(filePath string) {
 	idx := newCalleeIndex()
 	for _, n := range r.incrementalFileNodes(filePath) {
-		if n == nil || n.Name == "" || n.FilePath == "" {
-			continue
-		}
-		if n.Kind == graph.KindFunction || n.Kind == graph.KindMethod {
+		if n != nil && n.Kind == graph.KindFunction && n.Name != "" && n.FilePath != "" {
 			indexName(idx.byFile, n.FilePath, n.Name, n.ID)
 		}
 	}
@@ -186,7 +181,7 @@ func dataflowPackageCalleeNames(edges []*graph.Edge, idx *calleeIndex) []string 
 
 // calleeIndex holds the per-pass lookup tables bindDataflowCallee* uses.
 type calleeIndex struct {
-	byFile map[string]map[string][]string // file -> name -> func/method ids
+	byFile map[string]map[string][]string // file -> name -> function ids
 	byDir  map[string]map[string][]string // dir  -> name -> function ids
 	bySite map[string][]string            // "<file>\x00<line>" -> resolved callee ids
 }

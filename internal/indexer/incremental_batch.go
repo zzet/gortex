@@ -1796,22 +1796,26 @@ func parkMarkdownPathLinks(edges []*graph.Edge, fileID string, evicted map[strin
 // restubStubForEdge returns the stub an edge into node is parked on, and
 // whether the stub carries another name than node.
 //
-// A Go call to a method and any read or write of a field keep the member form
-// a parse gives them. Parked as a plain call, a guess at an unrelated method
-// would be reported as certain, and a plain name is never looked up among the
-// fields.
+// A Go call, launch or write of a method and any read or write of a field keep
+// the member form a parse gives them. Under the bare name the first would never
+// bind to a method again, and a bare name is never looked up among the fields.
 func restubStubForEdge(edge *graph.Edge, node *graph.Node, defaultStub string) (string, bool) {
 	if edge != nil && edge.Meta != nil {
 		if local, _ := edge.Meta[graph.JSLexicalRequireLocalMeta].(string); local != "" {
 			return graph.UnresolvedMarker + local, local != node.Name
 		}
 	}
+	member := false
 	if edge != nil {
-		call := edge.Kind == graph.EdgeCalls && node.Kind == graph.KindMethod && strings.HasSuffix(edge.FilePath, ".go")
-		access := (edge.Kind == graph.EdgeReads || edge.Kind == graph.EdgeWrites) && node.Kind == graph.KindField
-		if call || access {
-			return graph.UnresolvedMarker + "*." + node.Name, false
+		switch node.Kind {
+		case graph.KindMethod:
+			member = strings.HasSuffix(edge.FilePath, ".go") && slices.Contains([]graph.EdgeKind{graph.EdgeCalls, graph.EdgeSpawns, graph.EdgeWrites}, edge.Kind)
+		case graph.KindField:
+			member = edge.Kind == graph.EdgeReads || edge.Kind == graph.EdgeWrites
 		}
+	}
+	if member {
+		return graph.UnresolvedMarker + "*." + node.Name, false
 	}
 	return defaultStub, false
 }

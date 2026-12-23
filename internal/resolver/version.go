@@ -87,6 +87,8 @@ import (
 // only one in the languages where the main resolver decides about it.
 // Overloads in one file count as one declaration there, if nothing else has
 // their name.
+// A bare name in a Go file no longer binds to a method: `append(ids, id)` is
+// the builtin, and a variable passed by name is the variable.
 const ResolutionSemanticsVersion = 27
 
 // resolverVersionDomain versions the ENCODING below, not the contract. Two

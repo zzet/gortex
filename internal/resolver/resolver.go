@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"runtime/pprof"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -6410,6 +6411,9 @@ func (r *Resolver) resolveFunctionCall(e *graph.Edge, funcName string, stats *Re
 	}
 	callerRepo := r.callerRepoPrefix(e)
 	candidates := withoutReExportForwarders(r.cachedFindNodesByNameInRepoForEdge(funcName, callerRepo, e))
+	if bareGoName(e, funcName) {
+		candidates = withoutMethods(candidates)
+	}
 	rustBare := e.Kind == graph.EdgeCalls && e.Meta["rust_bare_call"] == true
 	if rustBare {
 		// Rust associated items need a receiver or a qualified path.
@@ -6677,6 +6681,24 @@ func withoutReExportForwarders(candidates []*graph.Node) []*graph.Node {
 		}
 	}
 	return out
+}
+
+// bareGoName reports whether e names its target by a bare name in a Go file.
+// Such a name never means a method, which needs a receiver: `append(ids, id)`
+// is the builtin, whatever methods named append there are, and `wait` passed
+// to a call is the caller's own variable.
+func bareGoName(e *graph.Edge, name string) bool {
+	return strings.HasSuffix(e.FilePath, ".go") && isGoIdentifier(name)
+}
+
+// withoutMethods returns the candidates that are not methods. The input may be
+// shared, so it is never changed.
+func withoutMethods(candidates []*graph.Node) []*graph.Node {
+	isMethod := func(n *graph.Node) bool { return n.Kind == graph.KindMethod }
+	if !slices.ContainsFunc(candidates, isMethod) {
+		return candidates
+	}
+	return slices.DeleteFunc(slices.Clone(candidates), isMethod)
 }
 
 // pickTopLevelValueCallee returns the variable/constant candidate a JS/TS

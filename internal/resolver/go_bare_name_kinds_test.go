@@ -184,7 +184,7 @@ func TestGoBareNameLookupSkipsIgnoredKindsWithSameEdges(t *testing.T) {
 	// Each kind a Go bare-name tier accepts is bound through the read.
 	for _, row := range []string{
 		"app/d/a.go::Run -arg_of-> app/e/b.go::helper ",     // function
-		"app/d/a.go::Run -calls-> app/d/c.go::T.Do ",        // method
+		"app/d/a.go::Run -references-> app/d/c.go::T.Do ",   // method (a parked method value)
 		"app/d/a.go::Run -typed_as-> app/e/b.go::Widget ",   // type
 		"app/d/a.go::Run -implements-> app/e/b.go::Reader ", // interface
 	} {

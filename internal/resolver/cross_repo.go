@@ -2481,6 +2481,7 @@ func (cr *CrossRepoResolver) resolveFunctionCall(e *graph.Edge, funcName string,
 	callerWS := cr.callerWorkspaceID(e)
 	reachable := cr.reachabilityChecker(e)
 	packageReachable := cr.guardedGoPackageChecker(e)
+	bareGo := bareGoName(e, funcName)
 
 	// 1. A same-repo match ends it: the main resolver saw that candidate and
 	// left the call unresolved (see resolveMethodCall). Bound here are only the
@@ -2500,6 +2501,9 @@ func (cr *CrossRepoResolver) resolveFunctionCall(e *graph.Edge, funcName string,
 			stats.Unresolved++
 			return
 		}
+		if bareGo && c.Kind == graph.KindMethod {
+			continue
+		}
 		if packageReachable(c) {
 			e.To = c.ID
 			stats.Resolved++
@@ -2507,8 +2511,8 @@ func (cr *CrossRepoResolver) resolveFunctionCall(e *graph.Edge, funcName string,
 		}
 	}
 
-	// 2. Cross-repo fallback: first function/method match that clears
-	// BOTH evidence gates —
+	// 2. Cross-repo fallback: first function/method match (a bare Go name
+	// takes no method) that clears BOTH evidence gates —
 	//   (a) import-reachability: the caller's file must actually import
 	//       the candidate's repo. Without this, a bare name like `len`
 	//       or `String` resolves to whichever repo sorts first.
@@ -2516,7 +2520,7 @@ func (cr *CrossRepoResolver) resolveFunctionCall(e *graph.Edge, funcName string,
 	//       cross-workspace requires a declared cross_workspace_deps
 	//       entry covering the workspace pair.
 	for _, c := range candidates {
-		if c.Kind != graph.KindFunction && c.Kind != graph.KindMethod {
+		if c.Kind != graph.KindFunction && (bareGo || c.Kind != graph.KindMethod) {
 			continue
 		}
 		if packageReachable != nil && !packageReachable(c) {
