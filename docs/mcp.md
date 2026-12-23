@@ -227,7 +227,7 @@ Authorization follows observable effects. `analyze` is strictly read-only: `blam
 | `status` | `change_id`, and optionally `cursor` | Reads the last report, or its next page, without checking anything. Without `change_id` it lists this session's records. |
 | `discard` | `change_id` | Drops the record. No file is touched. |
 
-An argument that the action does not take is refused. `capabilities(domain:"session", operation:"change", detail:"schema")` returns the exact schema and an example of each action.
+An argument that the action does not take is refused. That includes the request-level freshness settings (`require_fresh`, `require_exact`, `wait_deadline`, `freshness_scope`): the operation does its own bounded wait for the graph, and `coverage` lists what was still pending. `capabilities(domain:"session", operation:"change", detail:"schema")` returns the exact schema and an example of each action.
 
 **Reading the report.**
 
@@ -238,7 +238,7 @@ An argument that the action does not take is refused. `capabilities(domain:"sess
 
 **Pages.** The first page always holds the verdict, the worst findings, the counts, the coverage and the next action. The evidence behind them is paged: pass `next_cursor` to `status` with the same `change_id`. A cursor is valid until the record is checked again. A budget too small for the first page returns `budget_too_small` with the size needed; the report is saved and can be read with `status`. Reports are JSON by default, or text with `output:{"compact":true}`.
 
-**Records.** A record belongs to the MCP session that made it, expires after 30 idle minutes, and is lost when the daemon restarts. It is bound to one checkout: a later call that gives no `view` reads that checkout, even if the session has moved to another one, and a `view` of another checkout is refused. The operation needs no workflow phase, changes none, and does not acknowledge risk. It is refused when tool policy blocks one of the checks that it reports.
+**Records.** A record belongs to the MCP session that made it, expires after 30 idle minutes, and is lost when the daemon restarts. It is bound to one checkout: a later call that gives no `view` reads that checkout, even if the session has moved from the main checkout to a linked worktree or back, and a `view` of another checkout is refused. The operation needs no workflow phase, changes none, and does not acknowledge risk. It is refused when tool policy blocks one of the checks that it reports.
 
 ## Tool discovery (lazy mode)
 

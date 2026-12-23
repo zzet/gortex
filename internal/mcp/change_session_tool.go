@@ -13,6 +13,7 @@ import (
 
 	"github.com/zzet/gortex/internal/analysis"
 	"github.com/zzet/gortex/internal/graphview"
+	"github.com/zzet/gortex/internal/pathkey"
 )
 
 // The public side of change records: session(operation:"change"). It parses
@@ -345,41 +346,79 @@ func (s *Server) changeRequestCall(req mcp.CallToolRequest) (changeCall, error) 
 	return parseChangeCall(s.normalizeFacadeFitRequest(req).GetArguments())
 }
 
+// changeView is how a change_session request selects what it reads.
+type changeView struct {
+	selector graphview.Selector
+	// root, when set, is the directory an automatic selection starts from in
+	// place of the session's own.
+	root string
+	// unbound says that the request reads no working copy and needs no view.
+	unbound bool
+}
+
+// from returns the context to select the view with. Only the selection may use
+// it: what the session may read still follows from the session's directory.
+func (v changeView) from(ctx context.Context) context.Context {
+	if v.root == "" || SessionCWDFromContext(ctx) == "" {
+		return ctx
+	}
+	return WithSessionCWD(ctx, v.root)
+}
+
 // changeRequestView decides which view a change_session request reads. A call
 // that names a record and no view reads the record's own checkout, wherever
 // the session is now; this does not change the routing of any other call.
-// unbound calls need no view. Invalid arguments are left to the handler.
-func (s *Server) changeRequestView(ctx context.Context, req mcp.CallToolRequest, selector graphview.Selector) (selected graphview.Selector, unbound bool, err error) {
+// Invalid arguments are left to the handler.
+func (s *Server) changeRequestView(ctx context.Context, req mcp.CallToolRequest, selector graphview.Selector) (changeView, error) {
+	view := changeView{selector: selector}
 	call, err := s.changeRequestCall(req)
 	if err != nil {
-		return selector, true, nil
+		view.unbound = true
+		return view, nil
 	}
 	if call.unbound() {
+		view.unbound = true
 		if selector.Kind != graphview.SelectorAuto {
-			return selector, true, changeArgError("%s reads no working copy and takes no view", call.action)
+			return view, changeArgError("%s reads no working copy and takes no view", call.action)
 		}
-		return selector, true, nil
+		return view, nil
 	}
-	if selector.Kind != graphview.SelectorAuto || call.id == "" {
-		return selector, false, nil
+	if call.id == "" {
+		return view, nil
 	}
 	owner, err := changeOwner(ctx)
 	if err != nil {
-		return selector, true, nil
+		view.unbound = true
+		return view, nil
 	}
-	checkout, known := s.changes.checkout(owner, call.id)
-	if !known {
-		return selector, true, nil
+	binding, known := s.changes.binding(owner, call.id)
+	switch {
+	case !known:
+		view.unbound = true
+	case binding.CheckoutID != "":
+		if selector.Kind == graphview.SelectorAuto {
+			view.selector = graphview.Selector{Kind: graphview.SelectorWorktree, CheckoutID: binding.CheckoutID}
+		}
+	case selector.Kind == graphview.SelectorAuto || s.selectsCheckoutAt(ctx, selector, binding.Root):
+		// The record was made in a checkout that is read from the indexed
+		// graph, not through a view of its own. Select it the same way again.
+		view.selector, view.root = graphview.Selector{Kind: graphview.SelectorAuto}, binding.Root
 	}
-	if checkout != "" {
-		selector = graphview.Selector{Kind: graphview.SelectorWorktree, CheckoutID: checkout}
-	}
-	return selector, false, nil
+	return view, nil
 }
 
-// checkout returns the checkout a record is bound to, empty when it is the
-// repository's own. It does not extend the record's lifetime.
-func (cs *changeStore) checkout(owner, id string) (string, bool) {
+// selectsCheckoutAt reports whether a selector names the checkout at root.
+func (s *Server) selectsCheckoutAt(ctx context.Context, selector graphview.Selector, root string) bool {
+	if selector.Kind != graphview.SelectorWorktree || s.materializer == nil || s.materializer.Catalog == nil {
+		return false
+	}
+	checkout, err := s.registeredWorktreeSelector(ctx, selector)
+	return err == nil && pathkey.SamePathIdentity(checkout.RootPath, root)
+}
+
+// binding returns the working copy a record belongs to. It does not extend the
+// record's lifetime.
+func (cs *changeStore) binding(owner, id string) (changeBinding, bool) {
 	for _, record := range cs.list(owner) {
 		if record.ID != id {
 			continue
@@ -387,10 +426,8 @@ func (cs *changeStore) checkout(owner, id string) (string, bool) {
 		var state struct {
 			Binding changeBinding `json:"binding"`
 		}
-		if json.Unmarshal(record.state, &state) != nil {
-			return "", false
-		}
-		return state.Binding.CheckoutID, true
+		err := json.Unmarshal(record.state, &state)
+		return state.Binding, err == nil
 	}
-	return "", false
+	return changeBinding{}, false
 }

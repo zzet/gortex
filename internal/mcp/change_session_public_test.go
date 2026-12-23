@@ -6,7 +6,9 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -593,4 +595,65 @@ func TestChangeToolContinuesInTheOriginalCheckout(t *testing.T) {
 	require.Contains(t, toolResultText(change(f.primary, nil, map[string]any{"action": "status"})), begun.ID)
 	gone := change(f.primary, nil, map[string]any{"action": "discard", "change_id": begun.ID})
 	require.False(t, gone.IsError, toolResultText(gone))
+}
+
+// The same from the other side: the main checkout has no view of its own, so
+// its records name none, and a session that is now in a linked worktree still
+// reads the main checkout.
+func TestChangeToolContinuesInTheMainCheckout(t *testing.T) {
+	f := newRealCheckoutMutationFixture(t)
+	f.srv.multiIndexer.CompleteStartupRelations()
+	t.Cleanup(f.srv.DrainBackground)
+	in := func(cwd string) context.Context {
+		return WithSessionCWD(WithSessionID(context.Background(), "owner"), cwd)
+	}
+	c := newChangeClient(t, f.srv, in(f.primary))
+	change := func(cwd string, view, arguments map[string]any) *mcplib.CallToolResult {
+		t.Helper()
+		call := map[string]any{"operation": "change", "arguments": arguments}
+		if view != nil {
+			call["view"] = view
+		}
+		return c.callIn(in(cwd), "session", call)
+	}
+	// Another file than the worktree's own edit, so that the reports differ.
+	require.NoError(t, os.WriteFile(filepath.Join(f.primary, "main_only.go"), []byte("package repo\n\nfunc MainOnly() {}\n"), 0o600))
+	begun := decodeChangePage(t, change(f.primary, nil, map[string]any{"action": "begin", "intent": "x", "symbols": []any{"Old"}}))
+	require.True(t, begun.has("files", "main_only.go"), "%+v", begun)
+
+	mainView := map[string]any{"kind": "worktree", "path": f.primary}
+	for _, view := range []map[string]any{nil, mainView} {
+		for _, action := range []string{"refresh", "status"} {
+			moved := decodeChangePage(t, change(f.worktree, view, map[string]any{"action": action, "change_id": begun.ID}))
+			require.Equal(t, begun.ID, moved.ID)
+			require.Equal(t, 1, moved.Counts["files"], "%s with view %v: %+v", action, view, moved)
+			require.True(t, moved.has("files", "main_only.go"), "%s with view %v read another checkout: %+v", action, view, moved)
+			require.True(t, moved.has("targets", "Old"), "%+v", moved)
+		}
+	}
+	other := decodeChangePage(t, change(f.worktree, nil, map[string]any{"action": "validate", "scope": "all"}))
+	require.True(t, other.has("files", "edit.go"), "the default changed another call: %+v", other)
+	require.False(t, other.has("files", "main_only.go"), "%+v", other)
+
+	c.refused(change(f.primary, map[string]any{"kind": "worktree", "path": f.worktree},
+		map[string]any{"action": "finish", "change_id": begun.ID}), string(changeWrongCheckout))
+	done := decodeChangePage(t, change(f.worktree, nil, map[string]any{"action": "finish", "change_id": begun.ID}))
+	require.True(t, done.has("files", "main_only.go"), "%+v", done)
+}
+
+// The operation waits for the graph by itself, so the request-level freshness
+// settings are arguments it does not take.
+func TestChangeToolRefusesFreshnessSettings(t *testing.T) {
+	f := newChangeFixture(t)
+	c := newChangeClient(t, f.s, f.ctx)
+	for field, value := range map[string]any{"require_fresh": true, "require_exact": true, "freshness_scope": "file",
+		"wait_deadline": time.Now().Add(time.Minute).Format(time.RFC3339)} {
+		nested := c.change(map[string]any{"action": "validate", "scope": "all", field: value})
+		outer := c.call("session", map[string]any{"operation": "change", field: value,
+			"arguments": map[string]any{"action": "validate", "scope": "all"}})
+		for _, result := range []*mcplib.CallToolResult{nested, outer} {
+			c.refused(result, "invalid_argument")
+			require.Contains(t, toolResultText(result), field)
+		}
+	}
 }

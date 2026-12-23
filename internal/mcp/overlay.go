@@ -254,12 +254,13 @@ func (s *Server) wrapToolHandlerMode(h mcpserver.ToolHandlerFunc, injectOverlay 
 		// A facade call is lowered to its legacy name once here; both of the
 		// gates below read that name rather than resolving it twice.
 		legacyName, _ := s.legacyToolName(&req)
-		changeUnbound := false
+		var change changeView // zero for every other tool
 		if legacyName == changeToolName {
 			var changeErr error
-			if selector, changeUnbound, changeErr = s.changeRequestView(ctx, req, selector); changeErr != nil {
+			if change, changeErr = s.changeRequestView(ctx, req, selector); changeErr != nil {
 				return changeErrorResult(ctx, "", changeErr)
 			}
+			selector = change.selector
 		}
 		ctx = withPendingSymbolCapture(ctx, legacyName)
 		auditedProjectionRead := auditedProjectionReadRetry(legacyName, req)
@@ -268,8 +269,8 @@ func (s *Server) wrapToolHandlerMode(h mcpserver.ToolHandlerFunc, injectOverlay 
 		if batchContinuation {
 			controlOperation = "mutation_status"
 		}
-		if controlOperation != "" && !changeUnbound {
-			control, controlErr := s.resolveCheckoutControlScope(ctx, selector, &req)
+		if controlOperation != "" && !change.unbound {
+			control, controlErr := s.resolveCheckoutControlScope(change.from(ctx), selector, &req)
 			if controlErr != nil {
 				return mcp.NewToolResultError(controlErr.Error()), nil
 			}
@@ -278,9 +279,9 @@ func (s *Server) wrapToolHandlerMode(h mcpserver.ToolHandlerFunc, injectOverlay 
 		// Catalog authority that needs no view at all: a recovery or receipt
 		// read that must stay reachable while publication is pending, and the
 		// tools that must not be hostage to the binding they exist to fix.
-		viewless := plainFacadeCatalog || changeUnbound || catalogOnlyCheckoutControl(controlOperation) || viewlessCatalogTool(legacyName)
-		if !plainFacadeCatalog && !changeUnbound && controlOperation != "mutation_status" && legacyName != "explain_view" {
-			excluded, err := s.checkBareOwnerSelection(ctx, selector, req, bareFences)
+		viewless := plainFacadeCatalog || change.unbound || catalogOnlyCheckoutControl(controlOperation) || viewlessCatalogTool(legacyName)
+		if !plainFacadeCatalog && !change.unbound && controlOperation != "mutation_status" && legacyName != "explain_view" {
+			excluded, err := s.checkBareOwnerSelection(change.from(ctx), selector, req, bareFences)
 			if err != nil {
 				return mcp.NewToolResultError(err.Error()), nil
 			}
@@ -301,7 +302,7 @@ func (s *Server) wrapToolHandlerMode(h mcpserver.ToolHandlerFunc, injectOverlay 
 				// Only this selection may serve a linked checkout's withdrawn
 				// working tree, and only to the reads that bind projections.
 				selectCtx := s.withLinkedPendingRead(ctx, &req, legacyName, freshness, capabilities)
-				view, viewErr = s.resolveRequestView(selectCtx, selector, s.requestViewPolicy(&req, freshness))
+				view, viewErr = s.resolveRequestView(change.from(selectCtx), selector, s.requestViewPolicy(&req, freshness))
 			}
 			if viewErr != nil {
 				control := checkoutControlFromContext(ctx)
