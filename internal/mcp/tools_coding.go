@@ -1644,25 +1644,24 @@ func (s *Server) collectSymbolTests(ctx context.Context, node *graph.Node, depth
 	return linked
 }
 
-func (s *Server) handleGetTestTargets(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-	idsStr, err := req.RequireString("ids")
-	if err != nil {
-		return mcp.NewToolResultError("ids is required"), nil
-	}
+// testTarget is one test file and the tests in it that reach the change.
+type testTarget struct {
+	File      string   `json:"file"`
+	Functions []string `json:"functions"`
+}
 
-	ids := splitSymbolIDField(idsStr)
-	for i := range ids {
-		ids[i] = s.resolveSymbolID(ctx, ids[i])
-	}
+// testTargetReport is what the graph says about the tests of a change set.
+type testTargetReport struct {
+	targets          []testTarget
+	runCommands      []string
+	uncovered        []string // symbols with no static test link, in request order
+	covered          int      // distinct symbols with one
+	candidates       []inferredTestCandidate
+	inferredCommands []string
+}
 
-	depth := req.GetInt("depth", 3)
-
-	// For each symbol, trace callers and collect test nodes.
-	type testTarget struct {
-		File      string   `json:"file"`
-		Functions []string `json:"functions"`
-	}
-
+// testTargetsFor selects the tests that reach ids within depth caller hops.
+func (s *Server) testTargetsFor(ctx context.Context, ids []string, depth int) testTargetReport {
 	// Map: test file -> set of test function names.
 	testFiles := make(map[string]map[string]bool)
 	// Track which changed symbols are covered.
@@ -1735,6 +1734,27 @@ func (s *Server) handleGetTestTargets(ctx context.Context, req mcp.CallToolReque
 			uncovered = append(uncovered, id)
 		}
 	}
+	return testTargetReport{
+		targets:          targets,
+		runCommands:      runCommands,
+		uncovered:        uncovered,
+		covered:          len(coveredSymbols),
+		candidates:       candidates,
+		inferredCommands: inferredCommands,
+	}
+}
+
+func (s *Server) handleGetTestTargets(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+	idsStr, err := req.RequireString("ids")
+	if err != nil {
+		return mcp.NewToolResultError("ids is required"), nil
+	}
+
+	ids := splitSymbolIDField(idsStr)
+	for i := range ids {
+		ids[i] = s.resolveSymbolID(ctx, ids[i])
+	}
+	report := s.testTargetsFor(ctx, ids, req.GetInt("depth", 3))
 
 	// Compact text for callers that paste this into a prompt or a hook
 	// briefing — notably the Stop hook, which has always passed compact:true
@@ -1742,47 +1762,47 @@ func (s *Server) handleGetTestTargets(ctx context.Context, req mcp.CallToolReque
 	if isCompact(req) {
 		var b strings.Builder
 		// An empty static set does not suppress inferred candidates below.
-		if len(targets) == 0 {
+		if len(report.targets) == 0 {
 			b.WriteString(noStaticTests + "\n")
 		}
-		for _, t := range targets {
+		for _, t := range report.targets {
 			if len(t.Functions) > 0 {
 				fmt.Fprintf(&b, "static: %s %s\n", compactField(t.File), compactField(strings.Join(t.Functions, " ")))
 			} else {
 				fmt.Fprintf(&b, "static: %s\n", compactField(t.File))
 			}
 		}
-		for _, candidate := range candidates {
+		for _, candidate := range report.candidates {
 			fmt.Fprintf(&b, "inferred: %s — %s (%s)\n", compactField(candidate.File), compactField(candidate.Reason), compactField(candidate.SuggestingSymbol))
 		}
-		for _, c := range runCommands {
+		for _, c := range report.runCommands {
 			fmt.Fprintf(&b, "run: %s\n", c)
 		}
-		for _, c := range inferredCommands {
+		for _, c := range report.inferredCommands {
 			fmt.Fprintf(&b, "inferred run: %s\n", c)
 		}
-		if len(uncovered) > 0 {
-			fmt.Fprintf(&b, "without static links: %s\n", compactField(strings.Join(uncovered, " ")))
+		if len(report.uncovered) > 0 {
+			fmt.Fprintf(&b, "without static links: %s\n", compactField(strings.Join(report.uncovered, " ")))
 		}
 		return mcp.NewToolResultText(b.String()), nil
 	}
 
-	note := fmt.Sprintf("%d/%d changed symbols have statically linked tests", len(coveredSymbols), len(ids))
-	if len(targets) == 0 {
+	note := fmt.Sprintf("%d/%d changed symbols have statically linked tests", report.covered, len(ids))
+	if len(report.targets) == 0 {
 		note += "; " + noStaticTests
 	}
 	result := map[string]any{
-		"test_targets":  targets,
-		"run_commands":  runCommands,
-		"total_files":   len(targets),
-		"uncovered":     uncovered,
+		"test_targets":  report.targets,
+		"run_commands":  report.runCommands,
+		"total_files":   len(report.targets),
+		"uncovered":     report.uncovered,
 		"coverage_note": note,
 	}
-	if len(candidates) != 0 {
-		result["inferred_candidates"] = candidates
+	if len(report.candidates) != 0 {
+		result["inferred_candidates"] = report.candidates
 	}
-	if len(inferredCommands) != 0 {
-		result["inferred_run_commands"] = inferredCommands
+	if len(report.inferredCommands) != 0 {
+		result["inferred_run_commands"] = report.inferredCommands
 	}
 	return s.respondJSONOrTOON(ctx, req, result)
 }

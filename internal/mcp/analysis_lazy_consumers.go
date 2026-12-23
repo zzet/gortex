@@ -85,7 +85,12 @@ func impactMembershipIDs(seeds []string, result *analysis.ImpactResult) []string
 // deterministic community/process ordering of analysis.AnalyzeImpactContext
 // without retaining whole-graph maps on the Server.
 func (s *Server) analyzeImpactLazy(ctx context.Context, symbolIDs []string) *analysis.ImpactResult {
-	result := analysis.AnalyzeImpactContext(ctx, s.readerFor(ctx), symbolIDs, nil, nil)
+	return s.labelImpact(symbolIDs, analysis.AnalyzeImpactContext(ctx, s.readerFor(ctx), symbolIDs, nil, nil))
+}
+
+// labelImpact adds the community and process labels to an unlabelled walk of
+// symbolIDs, in place.
+func (s *Server) labelImpact(symbolIDs []string, result *analysis.ImpactResult) *analysis.ImpactResult {
 	ids := impactMembershipIDs(symbolIDs, result)
 
 	if metrics, err := s.analysisNodeMetricsBatched(ids); err == nil {

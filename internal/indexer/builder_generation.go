@@ -254,6 +254,11 @@ type BuildRequest struct {
 	// Changes is the per-path difference between the base state and the target.
 	Changes []LayerPathChange
 
+	// readBaseFile reads a file as the base state of Changes holds it. nil
+	// when that state is not a committed tree; a build then does without what
+	// it could learn from the old content.
+	readBaseFile func(ctx context.Context, rel string) ([]byte, error)
+
 	// RootPath is the repository root every source path is relative to. It is
 	// the currency the parse pipeline works in; under a content source no read
 	// reaches it, but paths are still spelled against it.
