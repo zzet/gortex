@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
+	"github.com/zzet/gortex/internal/parser"
 )
 
 // Every write path refuses an edit that leaves a parseable file broken, as
@@ -110,4 +111,24 @@ func TestBatchParseGateBlamesTheBreakingItem(t *testing.T) {
 	callerAfter, err := os.ReadFile(filepath.Join(dir, "caller.go"))
 	require.NoError(t, err)
 	require.Equal(t, string(callerBefore), string(callerAfter))
+}
+
+// A gated batch reuses the projection's parse: a clean one-file batch parses
+// once, as it does with the gate overridden. Not parallel: the parse counter
+// is process-wide.
+func TestBatchParseGateParsesOnce(t *testing.T) {
+	srv, _ := setupTestServer(t)
+	srv.SetWatcher(mutationTestWatcher{})
+	edit := func(oldString, newString string, options map[string]any) uint64 {
+		t.Helper()
+		before := parser.ParseCount()
+		res, err := srv.handleFacade(t.Context(), "edit", makeReq("edit", map[string]any{
+			"operation": "batch", "options": options, "output": map[string]any{"format": "json"},
+			"changes": []any{map[string]any{"op": "edit_file", "path": "main.go", "old_string": oldString, "new_string": newString}}}))
+		require.NoError(t, err)
+		require.Contains(t, toolResultText(res), `"status":"committed"`)
+		return parser.ParseCount() - before
+	}
+	require.EqualValues(t, 1, edit("func helper() {}", "func helper() { _ = 1 }", nil), "the gate reuses the projection parse")
+	require.EqualValues(t, 1, edit("func helper() { _ = 1 }", "func helper() {}", map[string]any{"allow_parse_errors": true}))
 }
