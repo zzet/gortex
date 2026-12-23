@@ -342,6 +342,46 @@ func TestReadRegularFileGitRetiresOversizedBatchAndRecreates(t *testing.T) {
 		t.Fatalf("legacy recovery=%q", content)
 	}
 }
+func TestReadRegularFileGitWalkSkipsLinkWithoutOpeningBlob(t *testing.T) {
+	root := regularGitRepo(t)
+	oid := regularGit(t, root, "target", "hash-object", "-w", "--stdin")
+	src := regularGitTree(t, root, regularGit(t, root, fmt.Sprintf("120000 blob %s\tlink.go\n", oid), "mktree"))
+	err := src.WalkRegularFiles(t.Context(), func(meta FileMeta) error {
+		return fmt.Errorf("unexpected file %s", meta.Path)
+	})
+	if err != nil || src.spawnCount() != 0 {
+		t.Fatalf("link-only walk: err=%v, spawns=%d", err, src.spawnCount())
+	}
+}
+
+func TestReadRegularFileGitPrefixRejectionRetiresStream(t *testing.T) {
+	root := regularGitRepo(t)
+	body := strings.Repeat("x", 256<<10)
+	oid := regularGit(t, root, body, "hash-object", "-w", "--stdin")
+	tree := regularGit(t, root, fmt.Sprintf("100644 blob %s\tdata\n", oid), "mktree")
+	src := regularGitTree(t, root, tree)
+	for _, accept := range []bool{false, true} {
+		probed := false
+		data, _, err := src.ReadRegularFileWithProbe(t.Context(), "data", int64(len(body)), 512, func(prefix []byte) bool {
+			probed = true
+			if string(prefix) != body[:512] {
+				t.Fatalf("unexpected probe of %d bytes", len(prefix))
+			}
+			return accept
+		})
+		if !probed {
+			t.Fatal("prefix check skipped")
+		}
+		if !accept {
+			if data != nil || !errors.Is(err, ErrPrefixRejected) || src.batch != nil {
+				t.Fatalf("rejected prefix: bytes=%d, err=%v, batch=%p", len(data), err, src.batch)
+			}
+		} else if err != nil || string(data) != body || src.spawnCount() != 2 {
+			t.Fatalf("accepted prefix: bytes=%d, err=%v, spawns=%d", len(data), err, src.spawnCount())
+		}
+	}
+}
+
 func TestReadRegularFileGitCanceledBeforeReadDoesNotSpawn(t *testing.T) {
 	root := regularGitRepo(t)
 	oid := regularGit(t, root, "module small\n", "hash-object", "-w", "--stdin")

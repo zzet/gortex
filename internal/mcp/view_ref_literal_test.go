@@ -83,6 +83,33 @@ func TestRefLiteralSearchHonorsTextFormat(t *testing.T) {
 	text := viewResultText(t, res)
 	require.False(t, json.Valid([]byte(text)), text)
 	require.Contains(t, text, "func Fresh")
+	require.Contains(t, text, "coverage=complete")
+	require.NotContains(t, text, "partial_reason=")
+	require.NotContains(t, text, "%!")
+
+	res, err = stack.call(t, "search_text", refSelector("git_ref", ref),
+		map[string]any{"query": "func ", "format": "text", "limit": 1}, stack.srv.handleSearchText)
+	require.NoError(t, err)
+	require.False(t, res.IsError, viewResultText(t, res))
+	require.Contains(t, viewResultText(t, res), "coverage=limit_reached")
+}
+
+func TestRefLiteralSearchPartialTextExplainsZeroMatches(t *testing.T) {
+	stack := newRefStack(t)
+	const ref = "refs/heads/main"
+	stack.awaitRefViewReady(t, graphview.SelectorGitRef, ref)
+	res, err := stack.call(t, "search_text", refSelector("git_ref", ref),
+		map[string]any{"query": "func Old", "format": "text"},
+		func(ctx context.Context, req mcplib.CallToolRequest) (*mcplib.CallToolResult, error) {
+			usage := sourceTextUsage{bytes: sourceSearchMaxBytes - 1}
+			return stack.srv.searchRefLiteral(ctx, req, requestViewFromContext(ctx), "func Old", 10, 10, ResolvedScope{}, []string{"edit.go"}, usage)
+		})
+	require.NoError(t, err)
+	require.False(t, res.IsError, viewResultText(t, res))
+	text := viewResultText(t, res)
+	require.Contains(t, text, "coverage=partial partial_reason=oversized_file")
+	require.Contains(t, text, "partial coverage: oversized_file; count_is_exact=false; zero matches does not establish absence")
+	require.NotContains(t, text, "%!")
 }
 
 func TestRefLiteralSearchPreservesScopeAndRedaction(t *testing.T) {
@@ -149,6 +176,21 @@ func TestRefLiteralSearchSkipsLinksAndExcludedFiles(t *testing.T) {
 		require.Equal(t, false, answer["incomplete"])
 		require.Equal(t, float64(len(tc.paths)), answer["source_evidence"].(map[string]any)["files_scanned"], tc.filter)
 	}
+}
+
+func TestRefLiteralSearchDoesNotCountBinaryAsScanned(t *testing.T) {
+	stack := newRefStack(t)
+	refWriteFiles(t, stack.repo, map[string]string{"binary.go": "marker\x00"})
+	refGit(t, stack.repo, "add", "binary.go")
+	refGit(t, stack.repo, "commit", "-m", "add binary with a known extension")
+	const ref = "refs/heads/main"
+	stack.awaitRefViewReady(t, graphview.SelectorGitRef, ref)
+	res, err := stack.call(t, "search_text", refSelector("git_ref", ref),
+		map[string]any{"query": "marker", "path": "binary.go"}, stack.srv.handleSearchText)
+	require.NoError(t, err)
+	require.False(t, res.IsError, viewResultText(t, res))
+	require.Empty(t, searchTextMatchPaths(t, res))
+	require.Equal(t, float64(0), refResultObject(t, res)["source_evidence"].(map[string]any)["files_scanned"])
 }
 
 func TestRefLiteralSearchQualifiedPathSelectsOnlyOneFile(t *testing.T) {
@@ -284,6 +326,8 @@ func TestRefLiteralSearchListsTheCommittedTree(t *testing.T) {
 	require.NoError(t, primary.IndexFile(filepath.Join(stack.repo, "scratch.go")))
 	require.NoError(t, os.Remove(filepath.Join(stack.repo, "keep.go")))
 	primary.EvictFile(filepath.Join(stack.repo, "keep.go"))
+	require.NotEmpty(t, stack.store.GetFileNodes("repo/scratch.go"))
+	require.Empty(t, stack.store.GetFileNodes("repo/keep.go"))
 
 	res, err := stack.call(t, "search_text", refSelector("git_ref", ref),
 		map[string]any{"query": "func "}, stack.srv.handleSearchText)
@@ -316,21 +360,101 @@ func TestRefLiteralSearchContinuesPastAnOversizedFile(t *testing.T) {
 func TestRefLiteralSearchChargesRejectedReadsToTheByteBound(t *testing.T) {
 	stack := newRefStack(t)
 	body := strings.Repeat("x", 80)
-	refWriteFiles(t, stack.repo, map[string]string{"a.zzz": body, "b.zzz": body})
+	refWriteFiles(t, stack.repo, map[string]string{
+		".gortex.yaml": "workspace: main-ws\nindex:\n  content:\n    max_document_bytes: 4\n",
+		"a.txt":        body,
+		"b.txt":        body,
+	})
+	stack.srv.configManager.LoadWorkspaceConfig(refTestPrefix, stack.repo)
 	refGit(t, stack.repo, "add", "-A")
-	refGit(t, stack.repo, "commit", "-m", "add files no language claims")
+	refGit(t, stack.repo, "commit", "-m", "add documents over the configured limit")
 	const ref = "refs/heads/main"
 	stack.awaitRefViewReady(t, graphview.SelectorGitRef, ref)
 	res, err := stack.call(t, "search_text", refSelector("git_ref", ref), map[string]any{"query": "func "},
 		func(ctx context.Context, req mcplib.CallToolRequest) (*mcplib.CallToolResult, error) {
 			usage := sourceTextUsage{bytes: sourceSearchMaxBytes - 100}
-			return stack.srv.searchRefLiteral(ctx, req, requestViewFromContext(ctx), "func ", 10, 10, ResolvedScope{}, []string{"a.zzz", "b.zzz"}, usage)
+			return stack.srv.searchRefLiteral(ctx, req, requestViewFromContext(ctx), "func ", 10, 10, ResolvedScope{}, []string{"a.txt", "b.txt"}, usage)
 		})
 	require.NoError(t, err)
 	require.False(t, res.IsError, viewResultText(t, res))
 	answer := refResultObject(t, res)
 	require.Equal(t, true, answer["incomplete"])
 	require.Equal(t, float64(0), answer["source_evidence"].(map[string]any)["files_scanned"])
+}
+
+func TestRefLiteralSearchSnapshotsIgnorePatternsDuringReload(t *testing.T) {
+	stack := newRefStack(t)
+	idx := stack.srv.multiIndexer.GetIndexer(refTestPrefix)
+	cfg := stack.srv.configManager.GetRepoConfig(refTestPrefix)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for range 32 {
+			idx.SetIgnorePatterns([]string{"generated"}, nil)
+		}
+	}()
+	for range 32 {
+		idx.TreeSearchAdmission(nil)
+		idx.TreeSearchAdmission(&cfg.Index)
+	}
+	<-done
+}
+
+func TestRefLiteralSearchSkipsUnclaimedBlobsBeforeReading(t *testing.T) {
+	stack := newRefStack(t)
+	const ref = "refs/heads/main"
+	refWriteFiles(t, stack.repo, map[string]string{
+		"a.zzz":       strings.Repeat("x", 4096),
+		"blank":       "",
+		"chunk":       strings.Repeat("x", 4096),
+		"handler.zzz": "#!/usr/bin/env python3\n# marker" + strings.Repeat(" ", 520),
+		"script":      "#!/usr/bin/env python3\n# marker" + strings.Repeat(" ", 520),
+	})
+	refGit(t, stack.repo, "add", "-A")
+	refGit(t, stack.repo, "commit", "-m", "add unsupported files and an extensionless script")
+	stack.awaitRefViewReady(t, graphview.SelectorGitRef, ref)
+	stack.dirty(t, "blank", "#!/bin/sh\n")
+	stack.dirty(t, "script", "working copy")
+	var scanned []string
+	res, err := stack.call(t, "search_text", refSelector("git_ref", ref), map[string]any{"query": "marker"},
+		func(ctx context.Context, req mcplib.CallToolRequest) (*mcplib.CallToolResult, error) {
+			ctx = withSourceSearchHook(ctx, func(_ sourceSearchStage, target string) error {
+				scanned = append(scanned, target)
+				return nil
+			})
+			usage := sourceTextUsage{bytes: sourceSearchMaxBytes - 5000}
+			return stack.srv.searchRefLiteral(ctx, req, requestViewFromContext(ctx), "marker", 10, 10, ResolvedScope{}, []string{"a.zzz", "blank", "chunk", "handler.zzz", "script"}, usage)
+		})
+	require.NoError(t, err)
+	require.False(t, res.IsError, viewResultText(t, res))
+	require.Equal(t, []string{"a.zzz", "chunk", "handler.zzz", "script"}, scanned)
+	require.Equal(t, []string{"repo/handler.zzz", "repo/script"}, searchTextMatchPaths(t, res))
+	require.Equal(t, false, refResultObject(t, res)["incomplete"])
+}
+
+func TestRefLiteralSearchChargesDecodedOverflow(t *testing.T) {
+	stack := newRefStack(t)
+	raw := string(utf16LEWithBOM(t, strings.Repeat("中", 64)))
+	refWriteFiles(t, stack.repo, map[string]string{"a.go": raw, "b.go": "package marker\n"})
+	refGit(t, stack.repo, "add", "-A")
+	refGit(t, stack.repo, "commit", "-m", "add oversized decoded source before small file")
+	const ref = "refs/heads/main"
+	stack.awaitRefViewReady(t, graphview.SelectorGitRef, ref)
+	for _, files := range []int{0, sourceSearchMaxFiles - 1} {
+		res, err := stack.call(t, "search_text", refSelector("git_ref", ref), map[string]any{"query": "marker"},
+			func(ctx context.Context, req mcplib.CallToolRequest) (*mcplib.CallToolResult, error) {
+				remaining := len(raw)
+				if files != 0 {
+					remaining += 20
+				}
+				usage := sourceTextUsage{bytes: sourceSearchMaxBytes - int64(remaining), files: files}
+				return stack.srv.searchRefLiteral(ctx, req, requestViewFromContext(ctx), "marker", 10, 10, ResolvedScope{}, []string{"a.go", "b.go"}, usage)
+			})
+		require.NoError(t, err)
+		require.False(t, res.IsError, viewResultText(t, res))
+		require.Empty(t, searchTextMatchPaths(t, res))
+		require.Equal(t, true, refResultObject(t, res)["incomplete"])
+	}
 }
 
 func TestRefLiteralSearchReturnsPartialMatchesOnCancellation(t *testing.T) {
@@ -355,6 +479,9 @@ func TestRefLiteralSearchReturnsPartialMatchesOnCancellation(t *testing.T) {
 	answer := refResultObject(t, res)
 	require.Equal(t, true, answer["incomplete"])
 	require.Equal(t, false, answer["count_is_exact"])
+	evidence := answer["source_evidence"].(map[string]any)
+	require.Equal(t, "partial", evidence["coverage"])
+	require.Equal(t, "cancelled", evidence["partial_reason"])
 }
 
 func TestWorkingCopyLaneScanWithholdsRedactedValues(t *testing.T) {

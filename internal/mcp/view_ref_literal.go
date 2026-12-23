@@ -49,8 +49,7 @@ func (s *Server) searchRefLiteral(ctx context.Context, req mcp.CallToolRequest, 
 	prefixes := slices.Concat(shared, perRepo[files.repoPrefix])
 	// A different repo's qualified filters select no paths here. An empty remainder selects this entire repo.
 	filtered := (len(prefixes) > 0 || len(perRepo) > 0) && !slices.Contains(prefixes, "")
-	var bounded bool
-	var rejected int
+	var partialReason string
 	matches := make([]enrichedTextMatch, 0)
 	incompleteRead := func(rel string, err error) error {
 		if errors.Is(err, source.ErrObjectMissing) {
@@ -62,7 +61,11 @@ func (s *Server) searchRefLiteral(ctx context.Context, req mcp.CallToolRequest, 
 	// The walk is in path order, so a bounded answer repeats.
 	scan := func(entry source.FileMeta) error {
 		rel := entry.Path
-		if entry.Symlink || (filtered && !pathMatchesAnyPrefix(rel, prefixes)) || !admitPath(rel, entry.Size) {
+		if filtered && !pathMatchesAnyPrefix(rel, prefixes) {
+			return nil
+		}
+		admitted, probeBytes := admitPath(rel, entry.Size)
+		if !admitted {
 			return nil
 		}
 		if err := runSourceSearchHook(ctx, sourceSearchStageBeforeScanFile, rel); err != nil {
@@ -72,17 +75,27 @@ func (s *Server) searchRefLiteral(ctx context.Context, req mcp.CallToolRequest, 
 			return err
 		}
 		// A read the content gate rejects still spends the file and byte bounds.
-		spent := usage
-		spent.files += rejected
-		maxBytes, err := spent.nextReadLimit()
+		maxBytes, err := usage.nextReadLimit()
 		if err != nil {
-			bounded = true
+			partialReason = "byte_limit"
+			if usage.files >= sourceSearchMaxFiles {
+				partialReason = "file_limit"
+			}
 			return fs.SkipAll
 		}
-		data, _, err := tree.ReadRegularFile(ctx, rel, maxBytes)
+		var probe func([]byte) bool
+		if probeBytes > 0 {
+			probe = func(prefix []byte) bool { return admitContent(rel, prefix) }
+		}
+		data, _, err := tree.ReadRegularFileWithProbe(ctx, rel, maxBytes, probeBytes, probe)
 		if err != nil {
+			if errors.Is(err, source.ErrPrefixRejected) {
+				usage.files++
+				usage.bytes += probeBytes
+				return nil
+			}
 			if errors.Is(err, source.ErrRegularFileTooLarge) {
-				bounded = true
+				partialReason = "oversized_file"
 				return nil
 			}
 			if ctx.Err() != nil {
@@ -90,19 +103,18 @@ func (s *Server) searchRefLiteral(ctx context.Context, req mcp.CallToolRequest, 
 			}
 			return incompleteRead(rel, err)
 		}
+		usage.files++
+		usage.bytes += int64(len(data))
 		if !admitContent(rel, data) {
-			rejected++
-			usage.bytes += int64(len(data))
 			return nil
 		}
 		// UTF-16 can expand beyond either the per-file ceiling or the remaining scan budget.
 		decoded := idx.DecodeSourceSearchText(rel, data)
 		if int64(len(decoded)) > maxBytes {
-			bounded = true
+			partialReason = "oversized_file"
 			return nil
 		}
-		usage.files++
-		usage.bytes += int64(max(len(data), len(decoded)))
+		usage.bytes += int64(max(0, len(decoded)-len(data)))
 		hits, err := s.scanDecodedSourceText(ctx, rel, files.graphPath(rel), decoded, query, nil, limit-len(matches), &usage)
 		if err != nil {
 			return err
@@ -114,7 +126,7 @@ func (s *Server) searchRefLiteral(ctx context.Context, req mcp.CallToolRequest, 
 		return nil
 	}
 	if inScope {
-		err = tree.Walk(ctx, scan)
+		err = tree.WalkRegularFiles(ctx, scan)
 	}
 	// A deadline or cancellation keeps the matches found so far.
 	interrupted := ctx.Err() != nil
@@ -124,16 +136,29 @@ func (s *Server) searchRefLiteral(ctx context.Context, req mcp.CallToolRequest, 
 		}
 		return mcp.NewToolResultError(err.Error()), nil
 	}
-	incomplete := interrupted || bounded || len(matches) >= limit
+	outcome := sourceTextOutcome{verified: true, scanned: usage.scanned, coverage: "complete"}
+	switch {
+	case interrupted:
+		outcome.coverage, outcome.partialReason = "partial", "deadline_exceeded"
+		if errors.Is(ctx.Err(), context.Canceled) {
+			outcome.partialReason = "cancelled"
+		}
+	case partialReason != "":
+		outcome.coverage, outcome.partialReason = "partial", partialReason
+	case len(matches) >= limit:
+		outcome.coverage = "limit_reached"
+	}
+	evidence := outcome.evidence()
+	evidence["tree"] = files.treeOID
 	resp := map[string]any{
-		"query": query, "matches": matches, "count": len(matches), "symbols_enriched": false, "incomplete": incomplete,
-		"source_evidence": map[string]any{"verified": true, "files_scanned": usage.files, "corpus_complete": !incomplete, "tree": files.treeOID},
+		"query": query, "matches": matches, "count": len(matches), "symbols_enriched": false, "incomplete": outcome.coverage != "complete",
+		"source_evidence": evidence,
 	}
 	switch {
 	case interrupted:
 		resp["count_is_exact"] = false
 		resp["truncation_note"] = "committed scan was cancelled or reached its deadline; narrow the path"
-	case bounded:
+	case partialReason != "":
 		resp["count_is_exact"] = false
 		resp["truncation_note"] = "committed scan reached its file or byte bound; narrow the path"
 	case len(matches) >= limit:

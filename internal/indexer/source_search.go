@@ -133,23 +133,37 @@ func sourceSearchExcluded(matcher *excludes.Matcher, ignores *excludes.Hierarchi
 	return shouldExcludeRules(path, root, isDir, matcher, ignores)
 }
 
-// TreeSearchAdmission returns the path and content gates an index built from cfg applies to
-// a committed tree. A nil cfg keeps the indexer's own configuration.
-func (idx *Indexer) TreeSearchAdmission(cfg *config.IndexConfig) (func(string, int64) bool, func(string, []byte) bool) {
+// TreeSearchAdmission returns a path gate with a shebang probe size and a content gate for committed bytes.
+func (idx *Indexer) TreeSearchAdmission(cfg *config.IndexConfig) (func(string, int64) (bool, int64), func(string, []byte) bool) {
 	policy := &Indexer{rootPath: idx.rootPath, warningRoot: idx.rootPath, repoPrefix: idx.repoPrefix,
-		registry: idx.registry, transforms: idx.transforms, logger: idx.logger, config: idx.config}
+		registry: idx.registry, transforms: idx.transforms, logger: idx.logger}
 	if cfg != nil {
 		policy.config = *cfg
+	} else {
+		idx.excludeMu.Lock()
+		policy.config = idx.config
+		idx.excludeMu.Unlock()
 	}
 	matcher := policy.newExcludeMatcher(policy.config.Exclude)
 	gate := policy.newContentAdmissionGate()
 	abs := func(rel string) string { return filepath.Join(policy.rootPath, filepath.FromSlash(rel)) }
 	// Ignore files, links and nested checkouts on disk belong to the working copy, not the tree.
-	admitPath := func(rel string, size int64) bool {
-		return !shouldExcludeRules(abs(rel), policy.rootPath, false, matcher, nil) &&
-			(policy.config.MaxFileSize <= 0 || size <= policy.config.MaxFileSize)
+	admitPath := func(rel string, size int64) (bool, int64) {
+		path := abs(rel)
+		if size == 0 || (policy.config.MaxFileSize > 0 && size > policy.config.MaxFileSize) ||
+			shouldExcludeRules(path, policy.rootPath, false, matcher, nil) {
+			return false, 0
+		}
+		if _, ok := policy.registry.DetectLanguage(path); ok || policy.transforms.languageFor(path) != "" {
+			return true, 0
+		}
+		// Unknown suffixes can carry a shebang too.
+		return true, sniffPrefixBytes
 	}
 	admitContent := func(rel string, content []byte) bool {
+		if len(content) == 0 {
+			return false
+		}
 		lang, ok := policy.effectiveLanguage(abs(rel), content)
 		if !ok {
 			return false
