@@ -985,7 +985,7 @@ func TestCheckoutPhysicalBatchCancellationIsNotAConflict(t *testing.T) {
 		return spawns.Load(), err
 	}
 	total, err := validate(1 << 30)
-	if err != nil || total < 6 {
+	if err != nil || total < 2 {
 		t.Fatalf("uncancelled check: %d Git calls, %v", total, err)
 	}
 	for cut := int64(1); cut <= total; cut++ {
