@@ -1,4 +1,4 @@
-//go:build !gortex_mcp_sharded || gortex_mcp_shard2
+//go:build !gortex_mcp_sharded || gortex_mcp_shard1
 
 package mcp
 

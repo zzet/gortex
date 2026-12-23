@@ -641,12 +641,11 @@ func (s *Server) handleAnalyzeRefFacts(ctx context.Context, req mcp.CallToolRequ
 		if scoped && !s.analyzeNodeVisible(ctx, n) {
 			continue
 		}
-		edges := g.GetOutEdges(n.ID)
+		edges := slices.DeleteFunc(g.GetOutEdges(n.ID), func(e *graph.Edge) bool {
+			return e == nil || !graph.IsResolvableRefEdge(e.Kind)
+		})
 		query.SortEdgesForPage(edges)
 		for _, e := range edges {
-			if e == nil || !graph.IsResolvableRefEdge(e.Kind) {
-				continue
-			}
 			if e.To == "" || graph.IsUnresolvedTarget(e.To) || graph.IsStub(e.To) {
 				continue
 			}
