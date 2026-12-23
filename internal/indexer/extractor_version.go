@@ -96,11 +96,11 @@ var extractorVersions = map[string]int{
 // provider such as go-types confirms or adds on top of the parsed rows —
 // those stored rows are the stale part: an index whose stored version for the
 // language is below the entry restates each of its files, dropping that
-// output, and queues them for semantic enrichment, which writes the current
-// output. Record the language's new version here in the same change that
-// raises it in extractorVersions.
+// output, and owes the whole-repository semantic pass, which writes the
+// current output. Record the language's new version here in the same change
+// that raises it in extractorVersions.
 var extractorRestateVersions = map[string]int{
-	"go":   12, // contract shapes of one-line Go types are no longer taken from the next struct; grouped type specs keep their own lines
+	"go":   15, // drop stored calls and argument links of older resolver rules; links an earlier upgrade left without their go-types mark are checked again
 	"rust": 14, // drop previously stored calls to unrelated same-named methods
 }
 
