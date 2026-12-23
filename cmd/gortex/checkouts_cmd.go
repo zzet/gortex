@@ -462,9 +462,11 @@ func renderFamilies(w io.Writer, payload familiesPayload) {
 // branch other than the family's default, and names the command that moves
 // it. Nothing moves the primary on its own once it is chosen. A primary set
 // with set-primary (a nonzero epoch) is the operator's choice and draws no
-// warning.
+// warning, and neither does the only checkout of a repository: no worktree
+// composes over it.
 func primaryBranchWarning(family familyPayload) string {
-	if !family.PrimaryOffDefault || family.PrimaryGraphID == "" || family.DefaultBranch == "" || family.PrimaryEpoch > 0 {
+	if !family.PrimaryOffDefault || family.PrimaryGraphID == "" || family.DefaultBranch == "" || family.PrimaryEpoch > 0 ||
+		max(len(family.Checkouts), family.OriginalCountCheckouts) < 2 {
 		return ""
 	}
 	on := "a detached HEAD"

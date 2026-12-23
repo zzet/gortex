@@ -38,13 +38,15 @@ const (
 		"state":"checkout_ready","effective_mode":"dedicated","head_ref":"refs/heads/main","graph_id":"graph-m"}`
 	automaticMainCheckout = `{"checkout_id":"cm","admin_name":"main","root_path":"/r/main",
 		"state":"checkout_ready","effective_mode":"automatic","head_ref":"refs/heads/main"}`
+	automaticOtherCheckout = `{"checkout_id":"co","admin_name":"feature-y","root_path":"/r/feature-y",
+		"state":"checkout_ready","effective_mode":"automatic","head_ref":"refs/heads/feature-y"}`
 )
 
 // The families listing flags an automatically chosen primary that is not on
 // the default branch and names the set-primary command that moves it — the
 // default-branch corpus when one is tracked, else the checkout to track
-// first. An explicit set-primary choice (nonzero epoch) and a primary on the
-// default branch draw no warning.
+// first. An explicit set-primary choice (nonzero epoch), a primary on the
+// default branch and a repository with one checkout draw no warning.
 func TestRenderFamiliesWarnsWhenThePrimaryIsOffTheDefaultBranch(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
@@ -66,8 +68,12 @@ func TestRenderFamiliesWarnsWhenThePrimaryIsOffTheDefaultBranch(t *testing.T) {
 		},
 		{
 			name:    "no default-branch checkout",
-			payload: offDefaultFamily(0, featureCheckout),
+			payload: offDefaultFamily(0, featureCheckout+","+automaticOtherCheckout),
 			want:    []string{"warning: primary feature-x", "`gortex repos set-primary <path>`"},
+		},
+		{
+			name:    "a single checkout",
+			payload: offDefaultFamily(0, featureCheckout),
 		},
 		{
 			name:    "explicit set-primary",
