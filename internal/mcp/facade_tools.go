@@ -2295,12 +2295,38 @@ func validateFacadeSelector(field string, raw any) *mcpgo.CallToolResult {
 	}
 	if len(selectors) != 1 {
 		sort.Strings(selectors)
+		message := field + " must contain exactly one selector"
+		data := map[string]any{"field": field, "selectors": selectors}
+		// Agents often name a symbol and the file it lives in as two
+		// selectors. A symbol ID already carries its file, so point at it.
+		if suggested := fileScopedSymbol(target, selectors); suggested != "" {
+			message += fmt.Sprintf("; to name a symbol in a file, pass %s.symbol %q alone", field, suggested)
+			data["suggested_"+field] = map[string]any{"symbol": suggested}
+		}
 		return NewStructuredErrorResult(StructuredError{
-			ErrorCode: ErrCodeInvalidArgument, Message: field + " must contain exactly one selector",
-			Data: map[string]any{"field": field, "selectors": selectors},
+			ErrorCode: ErrCodeInvalidArgument, Message: message, Data: data,
 		})
 	}
 	return nil
+}
+
+// fileScopedSymbol joins a {file, symbol} selector pair into the
+// "<file>::<name>" symbol form, keeps a symbol that already names its file,
+// and returns "" when the present selectors (sorted) are anything else.
+func fileScopedSymbol(target map[string]any, selectors []string) string {
+	if len(selectors) != 2 || selectors[0] != "file" || selectors[1] != "symbol" {
+		return ""
+	}
+	file, _ := target["file"].(string)
+	name, _ := target["symbol"].(string)
+	file, name = strings.TrimSpace(file), strings.TrimSpace(name)
+	switch {
+	case file == "" || name == "":
+		return ""
+	case strings.Contains(name, "::"):
+		return name
+	}
+	return file + "::" + name
 }
 
 func facadeSelectorPresent(value any) bool {
