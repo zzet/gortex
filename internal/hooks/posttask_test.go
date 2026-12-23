@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -71,16 +72,18 @@ func TestRunPostTask_SlowUnreachableBridge_Silent(t *testing.T) {
 	}
 }
 
-// TestRunPostTask_SocketRefusedLate_ReportsBusy covers the other answer the
+// TestRunPostTask_SocketRefusedLate_StaysSilent covers the other answer the
 // daemon-socket seam can give, on the path a live Stop hook takes: a busy
 // daemon takes the detect_changes call up only after wait_deadline has passed
 // and refuses it with a tool error. The daemon was reached, with nothing
-// usable, so the seam reports ("", true) and the briefing says "relations:
-// pending" — the case that answer is kept for. The call must end at the
-// socket: nothing usually listens on the HTTP port in a live session, and
-// falling through to it would report an unreachable bridge and go silent
-// instead.
-func TestRunPostTask_SocketRefusedLate_ReportsBusy(t *testing.T) {
+// usable, so detectChangeSet reports (nil, false) — a busy daemon, not an
+// unreachable bridge — and the Stop hook used to turn that into "relations:
+// pending". That advisory carries no result to act on, so Stop stays silent
+// (#2766); the seam's verdict is still pinned here, as it is what keeps this
+// case distinct from an unreachable bridge. The call must end at the socket:
+// nothing usually listens on the HTTP port in a live session, and falling
+// through to it would report an unreachable bridge instead.
+func TestRunPostTask_SocketRefusedLate_StaysSilent(t *testing.T) {
 	old := callServerToolDaemonFn
 	callServerToolDaemonFn = func(_, _ string, _ map[string]any) (string, bool) {
 		time.Sleep(detectChangesWait + slowTransportFailureSlack)
@@ -101,8 +104,61 @@ func TestRunPostTask_SocketRefusedLate_ReportsBusy(t *testing.T) {
 
 	data := []byte(`{"hook_event_name":"Stop","stop_hook_active":false}`)
 	out := captureStdout(t, func() { runPostTask(data, 1) })
-	if !strings.Contains(out, "relations: pending") {
-		t.Errorf("expected the busy-daemon advisory when the daemon refuses detect_changes late, got: %q", out)
+	if out != "" {
+		t.Errorf("Stop reported a late refusal that carries no result, which Claude Code answers with another turn, got: %q", out)
+	}
+}
+
+// TestRunPostTask_PendingWithoutResult_StaysSilent is the deterministic repro
+// for #2766. A Claude Code Stop hook reached the daemon, which did not answer
+// detect_changes within detectChangesBudget. laggingChangesBriefing turned
+// that into "relations: pending (detect_changes did not answer within 300ms)"
+// before any symbol-level check ran, claudeStopBriefing wrapped it in
+// hookSpecificOutput.additionalContext, and Claude Code, which answers
+// additionalContext on Stop, began another turn with nothing to act on.
+//
+// The daemon is reached (it took the call), the session is fresh (no earlier
+// report for the repeat gate to suppress) and no claim check applies, so the
+// pending advisory is the only candidate output, and Stop must print nothing.
+// The same bridge answering in time with a change set is still briefed.
+func TestRunPostTask_PendingWithoutResult_StaysSilent(t *testing.T) {
+	withSessionDir(t)
+	saveSessionState("writer", sessionState{WrittenPaths: []string{"a.go"}})
+
+	// The connected bridge of TestRunPostTask_SocketRefusedLate_StaysSilent,
+	// holding the change result past the detection deadline: the hook gives
+	// the call up at detectChangesBudget, before the answer exists for it.
+	const changeSet = `{"changed_files":["a.go"],"changed_symbols":[{"id":"a.go::A","name":"A","kind":"function"}],"risk":"LOW","summary":"1"}`
+	var took atomic.Int32
+	old := callServerToolDaemonFn
+	callServerToolDaemonFn = func(_, _ string, _ map[string]any) (string, bool) {
+		took.Add(1)
+		time.Sleep(detectChangesBudget + slowTransportFailureSlack)
+		return changeSet, true
+	}
+	t.Cleanup(func() { callServerToolDaemonFn = old })
+	setHookCWD(t.TempDir())
+	defer setHookCWD("")
+
+	for _, session := range []string{"", "writer"} {
+		t.Run("session="+session, func(t *testing.T) {
+			data := mustJSON(t, map[string]any{"hook_event_name": "Stop", "stop_hook_active": false, "session_id": session})
+			before := took.Load()
+			out := captureStdout(t, func() { runPostTask(data, 1) })
+			if took.Load() == before {
+				t.Fatal("the Stop hook never reached the daemon; the silence below would be an unreachable bridge's")
+			}
+			if out != "" {
+				t.Errorf("Stop reported a detect_changes that returned no result, which Claude Code answers with another turn:\n%s", out)
+			}
+		})
+	}
+
+	// A change set that arrives in time is a real finding, and is still briefed.
+	callServerToolDaemonFn = func(_, _ string, _ map[string]any) (string, bool) { return changeSet, true }
+	data := []byte(`{"hook_event_name":"Stop","stop_hook_active":false}`)
+	if out := captureStdout(t, func() { runPostTask(data, 1) }); !strings.Contains(out, "Diagnostics") {
+		t.Errorf("a detect_changes that answered in time was not briefed:\n%q", out)
 	}
 }
 
@@ -497,10 +553,12 @@ func captureBriefingHook(t *testing.T, event string, port int, session string) s
 	return briefing.AdditionalContext
 }
 
-// A detect_changes that does not answer within its budget is reported, and
-// the briefing returns well inside the half-second hook budget. So is one the
-// daemon reached only after its wait_deadline had passed, which it refuses.
-// A session that recorded no writes is not told about a slow daemon.
+// A detect_changes that does not answer within its budget, and one the daemon
+// reached only after its wait_deadline had passed and refused, both return well
+// inside the half-second hook budget. Neither carries a result to act on, so
+// Stop stays silent whatever the session wrote (#2766). PostToolUse, which
+// lands mid-turn, still reports the busy detect_changes, except to a session
+// that recorded no writes.
 func TestPostTaskBriefingBoundedWhenDetectStalls(t *testing.T) {
 	t.Setenv(hookSessionDirEnvVar, t.TempDir())
 	saveSessionState("writer", sessionState{WrittenPaths: []string{"a.go"}})
@@ -530,15 +588,19 @@ func TestPostTaskBriefingBoundedWhenDetectStalls(t *testing.T) {
 	for name, srv := range map[string]*httptest.Server{"stalled": stalled, "refused late": late} {
 		port := portFromURL(t, srv.URL)
 		for _, event := range []string{"Stop", "PostToolUse"} {
-			for session, report := range map[string]bool{"": true, "writer": true, "reader": false} {
+			for _, session := range []string{"", "writer", "reader"} {
 				if name != "stalled" && session != "" {
 					continue
 				}
+				// Stop has nothing to act on either way, so it is silent whatever
+				// the session wrote (#2766); only PostToolUse reports, and not to
+				// a session that recorded no writes.
+				report := event == "PostToolUse" && session != "reader"
 				t.Run(name+"/"+event+"/session="+session, func(t *testing.T) {
 					briefing := captureBriefingHook(t, event, port, session)
 					switch {
 					case !report && briefing != "":
-						t.Errorf("briefing warned a session that wrote nothing:\n%q", briefing)
+						t.Errorf("briefing reported a detect_changes without a result to a %s hook (session %q):\n%q", event, session, briefing)
 					case report && !strings.Contains(briefing, "relations: pending"):
 						t.Errorf("briefing did not report the busy detect_changes:\n%q", briefing)
 					case report && strings.Contains(briefing, "publishing"):

@@ -54,9 +54,11 @@ func (d pendingHookDispatcher) Dispatch(ctx context.Context, session *daemon.Ses
 // A real watched edit is held after its SQLite apply and before relations
 // publish. Both briefing hook entry points (the Stop enrich hook and the
 // apply_patch PostToolUse enrich hook) reach the daemon over its socket during
-// that same held interval. Each must return within the half-second hook budget with a
-// pending relations briefing. The daemon can return the changed files,
-// name only the tree by answer_deadline, or miss the hook budget.
+// that same held interval. Each must return within the half-second hook budget. The
+// daemon can return the changed files, name only the tree by answer_deadline, or
+// miss the hook budget. In the last case detect_changes carries no result, so the
+// PostToolUse hook reports it while the Stop hook, whose host would answer that
+// advisory with another turn, stays silent (#2766).
 func TestPendingWatchedEditReachesBothHookBriefings(t *testing.T) {
 	selectedProjectionRegistry(t)
 	home := t.TempDir()
@@ -154,6 +156,13 @@ func TestPendingWatchedEditReachesBothHookBriefings(t *testing.T) {
 			t.Fatalf("%s did not dispatch detect_changes through the daemon socket", sample.event)
 		}
 		require.LessOrEqual(t, elapsed, 500*time.Millisecond, "%s briefing exceeded the hook budget", sample.event)
+		if sample.event == "Stop" && strings.TrimSpace(string(raw)) == "" {
+			// The daemon, reached above, gave detect_changes no result inside the
+			// hook's budget: no answer, or a refusal once wait_deadline had passed.
+			// Nothing to act on, so Stop is silent (#2766); PostToolUse, which
+			// lands mid-turn, still reports it below.
+			continue
+		}
 		var reply struct {
 			Output struct {
 				Event   string `json:"hookEventName"`
