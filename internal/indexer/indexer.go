@@ -3923,6 +3923,11 @@ func (idx *Indexer) indexCtxRaw(ctx context.Context, root string) (result *Index
 			endReplace := idx.repositoryReindex.begin(idx.RepoPrefix())
 			defer endReplace()
 			shadowEvictionBegun = true
+			defer func() {
+				if retErr != nil && !derivedGenerationTarget(diskTarget) {
+					retErr = idx.rebindAfterFailedReplacement(retErr)
+				}
+			}()
 			var evictedNodes, evictedEdges int
 			sqliteTarget, isSQLite := diskTarget.(*store_sqlite.Store)
 			retirement := isSQLite && sqliteTarget.SupportsShadowReplacementRetirement()

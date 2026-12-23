@@ -2060,7 +2060,9 @@ func (u crossRepoEdgeUndo) restore() {
 func (cr *CrossRepoResolver) resolveEdge(e *graph.Edge, stats *CrossRepoStats, batch *[]graph.EdgeReindex) (demotedGoFile string) {
 	oldTo := e.To
 	if target, byName := graph.ReplacedTarget(e); target != "" {
-		if node := cr.cachedGetNode(target); node != nil {
+		// Read past the page's cache, and before the record below: a target
+		// missing because its replacement runs then always finds the record.
+		if node := cr.graph.GetNode(target); node != nil {
 			graph.RebindReplacedTarget(e)
 			stats.Resolved++
 			if e.CrossRepo {
@@ -2070,7 +2072,7 @@ func (cr *CrossRepoResolver) resolveEdge(e *graph.Edge, stats *CrossRepoStats, b
 			*batch = append(*batch, graph.EdgeReindex{Edge: e, OldTo: oldTo})
 			return ""
 		}
-		if byName == "" {
+		if byName == "" || oldTo != byName && cr.beingReplaced(graph.RepoPrefixOfID(target)) {
 			stats.Unresolved++
 			return ""
 		}
@@ -2158,8 +2160,22 @@ func (cr *CrossRepoResolver) resolveEdge(e *graph.Edge, stats *CrossRepoStats, b
 	return demotedGoFile
 }
 
+// beingReplaced reports whether a replacement of repo is running or stopped
+// halfway: a target missing now can come back with the rebuild. The answer is
+// not kept for the pass, because a replacement can start while the pass runs;
+// the store holds the records in memory.
+func (cr *CrossRepoResolver) beingReplaced(repo string) bool {
+	work, ok := cr.graph.(graph.RepoWorkStore)
+	if !ok {
+		return false
+	}
+	_, held := graph.FindRepoWork(work.RepoWork(repo), graph.RepoWorkRetrack)
+	return held
+}
+
 // ResolveReplacedReferences binds the links that were parked while the whole
-// repository of their target was replaced (graph.ParkReplacedTarget).
+// repository of their target was replaced (graph.ParkReplacedTarget). While
+// that replacement has not finished, only links whose target exists are bound.
 func (cr *CrossRepoResolver) ResolveReplacedReferences(edges []*graph.Edge) *CrossRepoStats {
 	stats := &CrossRepoStats{ByRepo: make(map[string]int)}
 	if len(edges) == 0 {

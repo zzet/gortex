@@ -996,6 +996,19 @@ func (mi *MultiIndexer) resolveReplacedReferences(ctx context.Context, repo stri
 	return changed, flush()
 }
 
+// rebindAfterFailedReplacement puts back the parked links into idx's repository
+// whose target survived a replacement that failed with cause. The others wait
+// for the next rebuild. It returns cause with any error of its own.
+func (idx *Indexer) rebindAfterFailedReplacement(cause error) error {
+	mi := idx.repositoryMutationOwner
+	if mi == nil {
+		return cause
+	}
+	_, err := mi.resolveReplacedReferences(context.Background(), idx.repoPrefix)
+	_, goErr := mi.resolveIncomingGoModulesTracked(idx.repoPrefix)
+	return errors.Join(cause, err, goErr)
+}
+
 // unresolvedEdgesWithMeta streams the unresolved edges whose metadata holds
 // key. An error ends the stream.
 func unresolvedEdgesWithMeta(ctx context.Context, store graph.Store, key string) iter.Seq2[*graph.Edge, error] {
