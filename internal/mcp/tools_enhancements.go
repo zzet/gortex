@@ -3109,6 +3109,7 @@ type diffFileRefGroup struct {
 type diffGeneratedSummary struct {
 	Files       int    `json:"files"`
 	Symbols     int    `json:"symbols"`
+	MaxRisk     string `json:"max_risk"`
 	ExampleFile string `json:"example_file,omitempty"`
 }
 
@@ -3116,24 +3117,27 @@ func (g diffGeneratedSummary) writeCompact(b *strings.Builder) {
 	if g.Files == 0 {
 		return
 	}
-	fmt.Fprintf(b, "generated: %d files, %d symbols", g.Files, g.Symbols)
+	fmt.Fprintf(b, "generated: %d files, %d symbols, max_risk=%s", g.Files, g.Symbols, g.MaxRisk)
 	if g.ExampleFile != "" {
 		fmt.Fprintf(b, " (e.g. %q; details on later pages)", g.ExampleFile)
 	}
 	b.WriteByte('\n')
 }
 
+// Unscored files take precedence over LOW in both the review order and the
+// generated summary, without hiding a known MEDIUM or higher risk.
+var diffRiskOrder = map[string]int{"CRITICAL": 0, "HIGH": 1, "MEDIUM": 2, riskUnknown: 3, "LOW": 4}
+
 // Both the impact walk and cursor order put generated files last. Risk only
 // orders files within a tier when the walk is complete or no cursor is needed.
 func sortDiffRefGroups(groups []diffFileRefGroup, byRisk bool) {
-	riskOrder := map[string]int{"CRITICAL": 0, "HIGH": 1, "MEDIUM": 2, riskUnknown: 3, "LOW": 4}
 	sort.Slice(groups, func(i, j int) bool {
 		a, b := &groups[i], &groups[j]
 		if a.generated != b.generated {
 			return !a.generated
 		}
 		if byRisk && a.risk != b.risk {
-			return riskOrder[a.risk] < riskOrder[b.risk]
+			return diffRiskOrder[a.risk] < diffRiskOrder[b.risk]
 		}
 		return a.filePath < b.filePath
 	})
@@ -3488,6 +3492,10 @@ func (s *Server) handleDiffContext(ctx context.Context, req mcp.CallToolRequest)
 	for _, g := range allGroups {
 		totalSymbols += len(g.refs)
 		if g.generated {
+			if generated.Files == 0 || diffRiskOrder[g.risk] < diffRiskOrder[generated.MaxRisk] {
+				generated.MaxRisk = g.risk
+				generated.ExampleFile = g.filePath
+			}
 			generated.Files++
 			generated.Symbols += len(g.refs)
 		}
@@ -3499,7 +3507,8 @@ func (s *Server) handleDiffContext(ctx context.Context, req mcp.CallToolRequest)
 	pageEnd := min(offset+50, totalSymbols)
 	if firstGenerated := totalSymbols - generated.Symbols; generated.Files > 0 && offset < firstGenerated {
 		pageEnd = min(pageEnd, firstGenerated)
-		generated.ExampleFile = allGroups[totalFiles-generated.Files].filePath
+	} else {
+		generated.ExampleFile = ""
 	}
 
 	// Groups are already in canonical (tier, path) order. Preserve that order
@@ -3982,9 +3991,7 @@ func (s *Server) handleDiffContext(ctx context.Context, req mcp.CallToolRequest)
 
 	buildPathSortedWindow := func(gs []diffFileGroup) ([]diffFileRefGroup, []windowGroup) {
 		pathAll := slices.Clone(allGroups)
-		sort.Slice(pathAll, func(i, j int) bool {
-			return pathAll[i].filePath < pathAll[j].filePath
-		})
+		sortDiffRefGroups(pathAll, false)
 		byPath := make(map[string]diffFileGroup, len(gs))
 		for _, g := range gs {
 			byPath[g.FilePath] = g

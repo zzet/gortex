@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -119,7 +120,7 @@ func TestDiffContextGeneratedPages(t *testing.T) {
 	require.Equal(t, float64(53), first["total_files"])
 	require.Equal(t, float64(51), first["omitted_files"])
 	require.Equal(t, map[string]any{
-		"files": float64(51), "symbols": float64(198), "example_file": ".sqlx/query-000.json",
+		"files": float64(51), "symbols": float64(198), "max_risk": "LOW", "example_file": ".sqlx/query-000.json",
 	}, first["generated_summary"])
 	var seen []string
 	current := first
@@ -146,21 +147,26 @@ func TestDiffContextGeneratedPages(t *testing.T) {
 		require.NoError(t, err)
 		text := toolText(res)
 		require.Contains(t, text, "src/ledger.go::Post")
-		require.Contains(t, text, "generated: 51 files, 198 symbols")
+		require.Contains(t, text, "generated: 51 files, 198 symbols, max_risk=LOW")
 		require.Contains(t, text, "next_cursor=")
 		require.NotContains(t, text, "::db_name")
 	})
 	t.Run("incomplete impact then complete continuation", func(t *testing.T) {
+		previousBudget := srv.diffImpactBudget
+		t.Cleanup(func() { srv.diffImpactBudget = previousBudget })
 		srv.diffImpactBudget = 150 * time.Millisecond
 		slow := &slowImpactReader{Reader: g, stallAt: 2}
 		ctx := withRequestView(t.Context(), &requestView{kind: requestViewKindWorktree, viewRoot: dir, reader: slow})
 		got := page(ctx, "sqlx-ref", "", 0)
 		require.Equal(t, false, got["complete"])
+		require.Equal(t, "UNKNOWN", got["generated_summary"].(map[string]any)["max_risk"])
 		require.Equal(t, implementation[0], diffPayloadSymbolIDs(t, got)[0])
 		require.Equal(t, "LOW", got["files"].([]any)[0].(map[string]any)["risk"], "implementation must get the first impact walk")
 		cursor, _ := got["next_cursor"].(string)
 		require.NotEmpty(t, cursor)
 		next := page(t.Context(), "sqlx-ref", cursor, 0)
+		require.Equal(t, true, next["complete"])
+		require.Equal(t, "LOW", next["generated_summary"].(map[string]any)["max_risk"])
 		require.ElementsMatch(t, stubs, diffPayloadSymbolIDs(t, next))
 	})
 	t.Run("byte budget splits implementation before generated", func(t *testing.T) {
@@ -174,4 +180,47 @@ func TestDiffContextGeneratedPages(t *testing.T) {
 		require.ElementsMatch(t, implementation, append(ids, diffPayloadSymbolIDs(t, next)...))
 		require.NotEmpty(t, next["next_cursor"])
 	})
+}
+
+func TestDiffContextGeneratedRiskAcrossImplementationPages(t *testing.T) {
+	dir, run, write := initDiffBudgetRepo(t)
+	run("commit", "--allow-empty", "-m", "base")
+	write("pkg/a.pb.go", "package pkg\n\nfunc Cold() {}\n")
+	write("pkg/z.pb.go", "package pkg\n\nfunc Hot() {}\n")
+
+	// Five direct callers make the alphabetically last generated file HIGH.
+	var src strings.Builder
+	src.WriteString("package pkg\n\n")
+	var implementation []string
+	for i := range 51 {
+		body := ""
+		if i < 5 {
+			body = "Hot()"
+		}
+		fmt.Fprintf(&src, "func Entry%02d() { %s }\n", i, body)
+		implementation = append(implementation, fmt.Sprintf("pkg/main.go::Entry%02d", i))
+	}
+	write("pkg/main.go", src.String())
+	run("add", ".")
+	srv, _, _ := indexSingleRepoServer(t, dir, config.Default().Index)
+	page := func(cursor string) map[string]any {
+		t.Helper()
+		res, err := srv.handleDiffContext(t.Context(), makeReq("diff_context", map[string]any{
+			"scope": "staged", "cursor": cursor, "format": "json",
+		}))
+		require.NoError(t, err)
+		return resultJSON(t, res)
+	}
+
+	first := page("")
+	summary := first["generated_summary"].(map[string]any)
+	require.Equal(t, "HIGH", summary["max_risk"])
+	require.Equal(t, "pkg/z.pb.go", summary["example_file"])
+	ids := diffPayloadSymbolIDs(t, first)
+	require.Len(t, ids, 50)
+	second := page(first["next_cursor"].(string))
+	require.ElementsMatch(t, implementation, append(ids, diffPayloadSymbolIDs(t, second)...))
+	third := page(second["next_cursor"].(string))
+	require.Equal(t, []string{"pkg/z.pb.go::Hot", "pkg/a.pb.go::Cold"}, diffPayloadSymbolIDs(t, third))
+	require.NotContains(t, third, "next_cursor")
 }
