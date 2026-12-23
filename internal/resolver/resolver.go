@@ -4015,7 +4015,10 @@ func (r *Resolver) ResolveFileAndIncoming(filePath string) *ResolveStats {
 			r.drainNonFrontierRetryWritesLocked(allowedRepo, allowedRepoint, &drainRefused)
 			return stats
 		}
-		r.attributeFrontierGoBuiltins(frontier)
+		r.rebindFrontierGoReceivers(frontier)
+		if !stats.WriteRefused {
+			r.attributeFrontierGoBuiltins(frontier)
+		}
 		if stats.WriteRefused {
 			r.notePendingAttributionFilesLocked([]string{filePath})
 			return stats
@@ -4514,7 +4517,10 @@ func (r *Resolver) resolveFilesAndIncoming(filePaths []string, observe func(star
 			return stats
 		}
 		outcome = "no_pending"
-		r.attributeFrontierGoBuiltins(frontier)
+		r.rebindFrontierGoReceivers(frontier)
+		if !stats.WriteRefused {
+			r.attributeFrontierGoBuiltins(frontier)
+		}
 		if stats.WriteRefused {
 			r.notePendingAttributionFilesLocked(frontier.paths)
 			outcome = "write_refused"

@@ -1296,7 +1296,12 @@ func applyResolvedOutEdgesFromView(
 	for _, edge := range edges {
 		value := lookupReuseVal(reuse, edge)
 		if value == nil {
-			continue
+			if value = reusedMemberLink(reuse, edge); value == nil {
+				continue
+			}
+			if _, declared := existing[edge.To]; declared {
+				continue
+			}
 		}
 		if _, ok := existing[value.to]; !ok {
 			continue
@@ -2171,6 +2176,12 @@ func planIncomingRestub(
 	var carried []*graph.Edge
 	var renamedCallerSet map[string]struct{}
 	carriedSeen := make(map[*graph.Edge]struct{})
+	var freshNodes []*graph.Node
+	for _, stage := range stages {
+		freshNodes = append(freshNodes, extractionNodes(stage.result)...)
+	}
+	typeOwners := newGoTypeOwners(g, evicted, freshNodes)
+	reindexes = append(reindexes, typeOwners.linksToAddedTypes()...)
 	for _, stage := range stages {
 		frontier := restubFrontierForStage(stage, view)
 		// A skipped parse says nothing about the exports: restub as for
@@ -2376,10 +2387,32 @@ func planIncomingRestub(
 					}
 					continue
 				}
-				if edge == nil || !graph.IsResolvableRefEdge(edge.Kind) || graph.IsUnresolvedTarget(edge.To) {
+				if edge == nil || graph.IsUnresolvedTarget(edge.To) {
 					continue
 				}
 				if _, sourceEvicted := evicted[edge.From]; sourceEvicted {
+					continue
+				}
+				if graph.EdgeKeptByOtherFile(edge.Kind) {
+					// Derived from the other file and the identity alone, so
+					// it holds while the identity does, whatever its contract.
+					// A tests edge follows its call instead: when that is
+					// decided again, so is the edge.
+					if _, survives := frontier.survivingIDs[node.ID]; survives {
+						if _, duplicate := carriedSeen[edge]; !duplicate && (edge.Kind != graph.EdgeTests || !restub) {
+							carriedSeen[edge] = struct{}{}
+							carried = append(carried, edge)
+						}
+						continue
+					}
+					move, park := linkOffLostTarget(edge, node, typeOwners)
+					if move != nil {
+						reindexes = append(reindexes, *move)
+					}
+					if !park {
+						continue
+					}
+				} else if !graph.IsResolvableRefEdge(edge.Kind) {
 					continue
 				}
 				oldTo := edge.To

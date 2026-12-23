@@ -1,0 +1,233 @@
+//go:build !gortex_indexer_sharded || gortex_indexer_shard1
+
+package indexer
+
+import (
+	"fmt"
+	"maps"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+
+	"github.com/stretchr/testify/require"
+	"go.uber.org/zap"
+
+	"github.com/zzet/gortex/internal/config"
+	"github.com/zzet/gortex/internal/graph"
+	"github.com/zzet/gortex/internal/graph/store_sqlite"
+	"github.com/zzet/gortex/internal/parser"
+	"github.com/zzet/gortex/internal/parser/languages"
+	"github.com/zzet/gortex/internal/search"
+)
+
+type linkRepo struct {
+	t     *testing.T
+	mi    *MultiIndexer
+	store *store_sqlite.Store
+	root  string
+	files map[string]string
+}
+
+func newLinkRepo(t *testing.T, files map[string]string) *linkRepo {
+	t.Helper()
+	r := &linkRepo{t: t, root: t.TempDir(), files: maps.Clone(files)}
+	for name := range files {
+		r.write(name)
+	}
+	store, err := store_sqlite.Open(filepath.Join(t.TempDir(), "links.sqlite"))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = store.Close() })
+	registry := parser.NewRegistry()
+	registry.Register(languages.NewGoExtractor())
+	registry.Register(languages.NewTypeScriptExtractor())
+	cm := newTestConfigManager(t)
+	cm.Global().ReplaceRepos([]config.RepoEntry{{Path: r.root, Name: "repo"}})
+	r.store = store
+	r.mi = NewMultiIndexer(store, registry, search.NewNull(), cm, zap.NewNop())
+	_, err = r.mi.IndexAll()
+	require.NoError(t, err)
+	r.mi.ResetBatch()
+	return r
+}
+
+func (r *linkRepo) write(name string) {
+	r.t.Helper()
+	path := filepath.Join(r.root, name)
+	content, kept := r.files[name]
+	if !kept {
+		require.NoError(r.t, os.Remove(path))
+		return
+	}
+	require.NoError(r.t, os.MkdirAll(filepath.Dir(path), 0o755))
+	writeFile(r.t, path, content)
+}
+
+// save writes the changed files ("" removes one) and indexes them in one batch.
+func (r *linkRepo) save(changed map[string]string) {
+	r.t.Helper()
+	var paths []string
+	for name, content := range changed {
+		if content == "" {
+			delete(r.files, name)
+		} else {
+			r.files[name] = content
+		}
+		r.write(name)
+		paths = append(paths, filepath.Join(r.root, name))
+	}
+	slices.Sort(paths)
+	_, err := r.mi.IncrementalReindexRepo("repo", paths)
+	require.NoError(r.t, err)
+}
+
+func (r *linkRepo) edges() []string {
+	var out []string
+	for _, e := range r.store.AllEdges() {
+		via, _ := e.Meta["via"].(string)
+		out = append(out, fmt.Sprintf("%s -%s-> %s @%s:%d %s", e.From, e.Kind, e.To, e.FilePath, e.Line, via))
+	}
+	slices.Sort(out)
+	return out
+}
+
+func (r *linkRepo) requireFresh() {
+	r.t.Helper()
+	require.Equal(r.t, newLinkRepo(r.t, r.files).edges(), r.edges())
+}
+
+func (r *linkRepo) requireEdge(want string) {
+	r.t.Helper()
+	require.True(r.t, slices.ContainsFunc(r.edges(), func(e string) bool { return strings.HasPrefix(e, want+" @") }), "no edge %s", want)
+}
+
+const (
+	linkType  = "package shapes\n\ntype Box struct{ n int }\n\nfunc NewBox() *Box { return &Box{n: 1} }\n"
+	linkOther = "package shapes\n\nfunc helper() int { return 1 }\n"
+	linkNote  = "\n// note\n"
+)
+
+// linkFiles is a type, its methods and an interface they satisfy in three
+// files of one package, with a caller, a test and a goroutine launch.
+func linkFiles(dir string) map[string]string {
+	return map[string]string{
+		"go.mod":              "module example.test/shapes\n\ngo 1.24\n",
+		dir + "box.go":        linkType,
+		dir + "methods.go":    "package shapes\n\nfunc (b *Box) Area() int { return b.n }\n\nfunc (b *Box) Double() int { return 2 * b.Area() }\n",
+		dir + "shape.go":      "package shapes\n\ntype Shape interface {\n\tArea() int\n\tDouble() int\n}\n",
+		dir + "work.go":       "package shapes\n\nfunc work() {}\n",
+		dir + "use.go":        "package shapes\n\nfunc Use() int {\n\tgo work()\n\treturn NewBox().Double()\n}\n",
+		dir + "shape_test.go": "package shapes\n\nimport \"testing\"\n\nfunc TestUse(t *testing.T) {\n\tif Use() != 2 || NewBox() == nil {\n\t\tt.Fatal()\n\t}\n}\n",
+	}
+}
+
+// Saving a file with only a comment added leaves every link as a whole index
+// of the tree has it, whichever file of the type, its methods and its
+// interface is saved, alone or after the others.
+func TestSaveKeepsTheLinksBetweenATypeAndItsMethods(t *testing.T) {
+	for _, dir := range []string{"", "pkg/shapes/"} {
+		saved := []string{"box.go", "methods.go", "shape.go", "work.go", "use.go", "shape_test.go"}
+		for _, name := range saved {
+			t.Run(dir+name, func(t *testing.T) {
+				r := newLinkRepo(t, linkFiles(dir))
+				r.requireEdge("repo/" + dir + "methods.go::Box.Area -member_of-> repo/" + dir + "box.go::Box")
+				r.requireEdge("repo/" + dir + "box.go::Box -implements-> repo/" + dir + "shape.go::Shape")
+				r.requireEdge("repo/" + dir + "use.go::Use -spawns-> repo/" + dir + "work.go::work")
+				r.requireEdge("repo/" + dir + "shape_test.go::TestUse -tests-> repo/" + dir + "use.go::Use")
+				r.save(map[string]string{dir + name: r.files[dir+name] + linkNote})
+				r.requireFresh()
+			})
+		}
+		t.Run(dir+"single file", func(t *testing.T) {
+			r := newLinkRepo(t, linkFiles(dir))
+			for _, name := range saved {
+				r.files[dir+name] += linkNote
+				r.write(dir + name)
+				require.NoError(t, r.mi.GetIndexer("repo").IndexFile(filepath.Join(r.root, dir+name)))
+			}
+			r.requireFresh()
+		})
+		t.Run(dir+"in succession", func(t *testing.T) {
+			r := newLinkRepo(t, linkFiles(dir))
+			for range 2 {
+				for _, name := range saved {
+					r.save(map[string]string{dir + name: r.files[dir+name] + linkNote})
+				}
+			}
+			r.requireFresh()
+		})
+		t.Run(dir+"together", func(t *testing.T) {
+			r := newLinkRepo(t, linkFiles(dir))
+			changed := map[string]string{}
+			for _, name := range saved {
+				changed[dir+name] = r.files[dir+name] + linkNote
+			}
+			r.save(changed)
+			r.requireFresh()
+		})
+	}
+}
+
+// Edits that change the type, its methods or the file the type is in.
+func TestEditsKeepTheLinksBetweenATypeAndItsMethods(t *testing.T) {
+	for name, saves := range map[string][]map[string]string{
+		"method added next to the type":  {{"box.go": linkType + "\nfunc (b *Box) Half() int { return b.n / 2 }\n"}},
+		"method added away from it":      {{"half.go": "package shapes\n\nfunc (b *Box) Half() int { return 0 }\n"}},
+		"method in a file without links": {{"half.go": linkOther}, {"half.go": linkOther + "\nfunc (b *Box) Half() {}\n"}},
+		"type moved in one save":         {{"box.go": linkOther, "moved.go": linkType}},
+		"type moved, new file first":     {{"moved.go": linkType}, {"box.go": linkOther}},
+		"type moved, old file first":     {{"box.go": linkOther}, {"moved.go": linkType}},
+		"type's file renamed":            {{"box.go": "", "moved.go": linkType}},
+		"type gone":                      {{"box.go": linkOther}},
+		"type's file gone":               {{"box.go": ""}},
+		"type gone and back":             {{"box.go": linkOther}, {"box.go": linkType}},
+		"goroutine renamed":              {{"work.go": "package shapes\n\nfunc other() {}\n"}},
+		"goroutine renamed and back":     {{"work.go": "package shapes\n\nfunc other() {}\n"}, {"work.go": "package shapes\n\nfunc work() {}\n"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			r := newLinkRepo(t, linkFiles(""))
+			for _, changed := range saves {
+				r.save(changed)
+			}
+			r.requireFresh()
+		})
+	}
+}
+
+// A component's file is saved; the file that renders it is not.
+func TestSaveKeepsTheLinkToARenderedComponent(t *testing.T) {
+	r := newLinkRepo(t, map[string]string{
+		"button.tsx": "export function Button() {\n  return <b>ok</b>;\n}\n",
+		"page.tsx":   "import { Button } from './button';\n\nexport function Page() {\n  return <Button />;\n}\n",
+	})
+	r.requireEdge("repo/page.tsx::Page -renders_child-> repo/button.tsx::Button")
+	r.save(map[string]string{"button.tsx": r.files["button.tsx"] + linkNote})
+	r.requireFresh()
+}
+
+// The same in a linked worktree, whose saves write a layer over the shared
+// index: the type's file, a method's file and the interface's file in turn.
+func TestWorktreeSaveKeepsTheLinksBetweenATypeAndItsMethods(t *testing.T) {
+	const dir = "pkg/shapes/"
+	files := linkFiles(dir)
+	f, _, l := mcpChainFixture(t, files, false)
+	var saved []string
+	for _, name := range []string{"box.go", "methods.go", "shape.go"} {
+		path := dir + name
+		files[path] += linkNote
+		out := mcpEdit(t, l, f, func() { builderWriteFile(t, f.worktree, path, files[path]) })
+		saved = append(saved, path)
+		view := chainMaterialize(t, f)
+		var owners []string
+		for _, e := range view.Reader.GetOutEdges(builderRepoPrefix + "/" + dir + "methods.go::Box.Area") {
+			if e.Kind == graph.EdgeMemberOf {
+				owners = append(owners, e.To)
+			}
+		}
+		require.Equal(t, []string{builderRepoPrefix + "/" + dir + "box.go::Box"}, owners, "after saving %s", name)
+		kindParityCheck(t, "member-links/"+name, f.worktree, view.Reader,
+			generationCovered(t, f.store, out.DirtyGenerationID), saved)
+		view.Close()
+	}
+}
