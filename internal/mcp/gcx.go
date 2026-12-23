@@ -2050,6 +2050,14 @@ func encodeChangeImpact(result map[string]any) ([]byte, error) {
 		more, _ := result["by_depth_truncated"].(bool)
 		meta = append(meta, "by_depth_offset", strconv.Itoa(offset), "by_depth_returned", strconv.Itoa(returned), "by_depth_truncated", boolString(more))
 	}
+	if result[budgetTruncatedKey] == true {
+		meta = append(meta, "truncated_by_budget", "true")
+		for _, key := range impactSideLists {
+			if total := impactOriginalCount(result, key, 0); total > 0 {
+				meta = append(meta, key+"_total", strconv.Itoa(total))
+			}
+		}
+	}
 	sumEnc := newGCX(&buf, "explain_change_impact.summary",
 		[]string{"risk", "summary", "total_affected", "cross_repo", "processes", "communities", "test_files", "warning", "note", "risk_upgrade",
 			"by_depth_counts", "complete", "truncated", "lower_bound", "zero_impact_warning", "unverified_parameter_type", "inferred_count", "unresolved_dispatch"},
@@ -2119,7 +2127,7 @@ func encodeChangeImpact(result map[string]any) ([]byte, error) {
 		ciEnc := newGCX(&buf, "explain_change_impact.contracts",
 			[]string{"breaking", "warning", "info", "affected"},
 		)
-		if err := ciEnc.WriteRow(ci.Breaking, ci.Warning, ci.Info, len(ci.Affected)); err != nil {
+		if err := ciEnc.WriteRow(ci.Breaking, ci.Warning, ci.Info, impactOriginalCount(result, "contract_affected", len(ci.Affected))); err != nil {
 			return nil, err
 		}
 		if err := ciEnc.Close(); err != nil {
@@ -2148,7 +2156,7 @@ func encodeChangeImpact(result map[string]any) ([]byte, error) {
 	if boundaries, ok := result["boundaries"].([]graph.EpistemicBoundary); ok && len(boundaries) > 0 {
 		bEnc := newGCX(&buf, "explain_change_impact.boundaries",
 			[]string{"seed_id", "seed_name", "target", "edge_kind", "reason", "direction"},
-			"count", fmt.Sprintf("%d", len(boundaries)),
+			"count", strconv.Itoa(impactOriginalCount(result, "boundaries", len(boundaries))),
 			"lower_bound", boolString(lowerBound),
 		)
 		for _, b := range boundaries {

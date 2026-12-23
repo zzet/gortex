@@ -1629,7 +1629,8 @@ func fitToolFreshnessBudgetWithMode(s *Server, ctx context.Context, req mcp.Call
 		// Never generically discard committed v:2 search_symbols rows; diff_context trims
 		// trailing symbols cleanly with an adjusted cursor before falling back.
 		if isCommittedSymbolPage(req, fields) {
-			return mcp.NewToolResultError("freshness exceeds max_bytes")
+			encoded, _ := json.Marshal(fields)
+			return responseBudgetError(len(encoded), budget)
 		}
 		if req.Params.Name == "diff_context" {
 			if encoded, ok := fitDiffContextFreshnessJSON(ctx, fields, req, budget); ok {
@@ -1653,21 +1654,27 @@ func fitToolFreshnessBudgetWithMode(s *Server, ctx context.Context, req mcp.Call
 		if wrapped, ok := fitWrappedTextJSON(fields, budget); ok {
 			return rebuildTextResult(res, string(wrapped))
 		}
-		// Step 4: indivisible scalar fallback keeping compact freshness metadata.
+		// Step 4: drop the largest values, keeping small answer fields such as
+		// a verdict or a count next to the compact freshness metadata.
+		if encoded, ok := dropLargestFields(fields, budget); ok {
+			return rebuildTextResult(res, string(encoded))
+		}
+		// Step 5: indivisible scalar fallback keeping compact freshness metadata.
 		minimal := map[string]any{"freshness": maps.Clone(rider), budgetTruncatedKey: true}
 		minimalRider := minimal["freshness"].(map[string]any)
 		delete(minimalRider, "pending_files")
 		if encoded, err := json.Marshal(minimal); err == nil && len(encoded) <= budget {
 			return rebuildTextResult(res, string(encoded))
+		} else {
+			return responseBudgetError(len(encoded), budget)
 		}
-		return mcp.NewToolResultError("freshness exceeds max_bytes")
 	}
 	if strings.HasPrefix(body, wire.Tag) {
-		trimmed, _ := trimGCXBytes([]byte(body), budget)
+		trimmed := trimGCXSections([]byte(body), budget, true)
 		if len(trimmed) <= budget {
 			return rebuildTextResult(res, string(trimmed))
 		}
-		return mcp.NewToolResultError("freshness exceeds max_bytes")
+		return responseBudgetError(len(trimmed), budget)
 	}
 	isTextRead := strings.EqualFold(req.GetString("format", ""), "text") || textLineMode || tb.textLineMode
 	var riderPrefix, rest string
@@ -1725,7 +1732,46 @@ func fitToolFreshnessBudgetWithMode(s *Server, ctx context.Context, req mcp.Call
 	if len(firstLine) <= budget {
 		return mcp.NewToolResultError(firstLine)
 	}
-	return mcp.NewToolResultError("freshness exceeds max_bytes")
+	return responseBudgetError(len(body), budget)
+}
+
+// responseBudgetError refuses a reply that no trim can bring under the cap,
+// naming the size that would work.
+func responseBudgetError(needed, budget int) *mcp.CallToolResult {
+	return mcp.NewToolResultError(fmt.Sprintf(
+		"response does not fit the output budget of %d bytes; retry with max_bytes of at least %d, or 0 for no limit", budget, needed))
+}
+
+// dropLargestFields removes the largest top-level values other than freshness
+// until the object fits, and lists what it removed in _omitted_fields.
+func dropLargestFields(fields map[string]any, budget int) ([]byte, bool) {
+	kept := maps.Clone(fields)
+	kept[budgetTruncatedKey] = true
+	var omitted []string
+	for {
+		largest, size := "", 0
+		for key, value := range kept {
+			if key == "freshness" || key == budgetTruncatedKey || key == "_omitted_fields" {
+				continue
+			}
+			encoded, err := json.Marshal(value)
+			if err != nil {
+				return nil, false
+			}
+			if len(encoded) > size || len(encoded) == size && key < largest {
+				largest, size = key, len(encoded)
+			}
+		}
+		if largest == "" {
+			return nil, false
+		}
+		delete(kept, largest)
+		omitted = append(omitted, largest)
+		kept["_omitted_fields"] = omitted
+		if encoded, err := json.Marshal(kept); err == nil && len(encoded) <= budget {
+			return encoded, true
+		}
+	}
 }
 
 func (s *Server) awaitWatchedFreshness(ctx context.Context, name string, req mcp.CallToolRequest, freshness requestFreshness) *mcp.CallToolResult {
