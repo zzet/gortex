@@ -1,6 +1,7 @@
 package mcp
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -1656,18 +1657,20 @@ func fitToolFreshnessBudgetWithMode(s *Server, ctx context.Context, req mcp.Call
 		}
 		// Step 4: drop the largest values, keeping small answer fields such as
 		// a verdict or a count next to the compact freshness metadata.
-		if encoded, ok := dropLargestFields(fields, budget); ok {
-			return rebuildTextResult(res, string(encoded))
+		if !hasCursorPaging(ctx, req, fields) {
+			if encoded, ok := dropLargestFields(fields, budget); ok {
+				return rebuildTextResult(res, string(encoded))
+			}
 		}
 		// Step 5: indivisible scalar fallback keeping compact freshness metadata.
 		minimal := map[string]any{"freshness": maps.Clone(rider), budgetTruncatedKey: true}
 		minimalRider := minimal["freshness"].(map[string]any)
 		delete(minimalRider, "pending_files")
-		if encoded, err := json.Marshal(minimal); err == nil && len(encoded) <= budget {
+		encoded, err := json.Marshal(minimal)
+		if err == nil && len(encoded) <= budget {
 			return rebuildTextResult(res, string(encoded))
-		} else {
-			return responseBudgetError(len(encoded), budget)
 		}
+		return responseBudgetError(len(encoded), budget)
 	}
 	if strings.HasPrefix(body, wire.Tag) {
 		trimmed := trimGCXSections([]byte(body), budget, true)
@@ -1742,36 +1745,77 @@ func responseBudgetError(needed, budget int) *mcp.CallToolResult {
 		"response does not fit the output budget of %d bytes; retry with max_bytes of at least %d, or 0 for no limit", budget, needed))
 }
 
-// dropLargestFields removes the largest top-level values other than freshness
-// until the object fits, and lists what it removed in _omitted_fields.
+// keptWhenDroppingFields are the fields dropLargestFields never removes: the
+// answer's verdict, the flags whose absence reads as "false", and the offset
+// paging fields, which must describe the rows actually sent.
+var keptWhenDroppingFields = map[string]bool{
+	"freshness": true, budgetTruncatedKey: true,
+	"risk": true, "verdict": true, "total_affected": true,
+	"complete": true, "truncated": true, "lower_bound": true,
+	"unverified_parameter_type": true, "unresolved_dispatch": true,
+	"by_depth_offset": true, "by_depth_returned": true, "by_depth_truncated": true,
+}
+
+// hasCursorPaging reports whether a reply continues through next_cursor. Its
+// cursor points past the page, so the page's rows may only be cut by a fitter
+// that also moves the cursor.
+func hasCursorPaging(ctx context.Context, req mcp.CallToolRequest, fields map[string]any) bool {
+	_, hasNext := fields["next_cursor"]
+	return hasNext || req.Params.Name == "diff_context" || offsetCursorListKey(ctx, req) != ""
+}
+
+// dropLargestFields removes the largest top-level values until the object
+// fits, and lists what it removed in _omitted_fields. It gives up when only
+// keptWhenDroppingFields are left. Not for cursor-paged replies.
 func dropLargestFields(fields map[string]any, budget int) ([]byte, bool) {
+	type field struct {
+		key  string
+		size int
+	}
 	kept := maps.Clone(fields)
 	kept[budgetTruncatedKey] = true
-	var omitted []string
-	for {
-		largest, size := "", 0
-		for key, value := range kept {
-			if key == "freshness" || key == budgetTruncatedKey || key == "_omitted_fields" {
-				continue
-			}
-			encoded, err := json.Marshal(value)
-			if err != nil {
-				return nil, false
-			}
-			if len(encoded) > size || len(encoded) == size && key < largest {
-				largest, size = key, len(encoded)
-			}
+	var droppable []field
+	for key, value := range kept {
+		if keptWhenDroppingFields[key] {
+			continue
 		}
-		if largest == "" {
+		encoded, err := json.Marshal(value)
+		if err != nil {
 			return nil, false
 		}
-		delete(kept, largest)
-		omitted = append(omitted, largest)
+		droppable = append(droppable, field{key, len(encoded)})
+	}
+	slices.SortFunc(droppable, func(a, b field) int {
+		return cmp.Or(cmp.Compare(b.size, a.size), strings.Compare(a.key, b.key))
+	})
+	encoded, err := json.Marshal(kept)
+	if err != nil {
+		return nil, false
+	}
+	// remaining excludes what _omitted_fields adds, so it never overstates.
+	remaining := len(encoded)
+	omitted := make([]string, 0, len(droppable))
+	for _, f := range droppable {
+		delete(kept, f.key)
+		remaining -= len(f.key) + f.size + len(`"":,`)
+		omitted = append(omitted, f.key)
+		if f.key == "by_depth" {
+			// None of the page's rows are sent: continue from the same offset.
+			if _, paged := kept["by_depth_offset"]; !paged {
+				kept["by_depth_offset"] = 0
+			}
+			kept["by_depth_returned"] = 0
+			kept["by_depth_truncated"] = true
+		}
+		if remaining > budget {
+			continue
+		}
 		kept["_omitted_fields"] = omitted
 		if encoded, err := json.Marshal(kept); err == nil && len(encoded) <= budget {
 			return encoded, true
 		}
 	}
+	return nil, false
 }
 
 func (s *Server) awaitWatchedFreshness(ctx context.Context, name string, req mcp.CallToolRequest, freshness requestFreshness) *mcp.CallToolResult {

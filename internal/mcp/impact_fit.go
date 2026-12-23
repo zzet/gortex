@@ -34,7 +34,7 @@ func (s *Server) fitImpactResult(ctx context.Context, req mcp.CallToolRequest, r
 	asTOON := !asGCX && s.isTOON(ctx, req)
 	budget -= routedViewJSONReserve(ctx, asTOON)
 	if _, reserved := ctx.Value(toolFreshnessBudgetKey{}).(toolFreshnessBudget); !reserved && label.state != "" {
-		budget -= impactLabelReserve(label)
+		budget -= impactLabelReserve(label, asGCX, asTOON)
 	}
 	budget = max(1, budget)
 	fits := func() bool {
@@ -101,13 +101,22 @@ func (s *Server) fitImpactResult(ctx context.Context, req mcp.CallToolRequest, r
 }
 
 // impactLabelReserve is the room a freshness label takes when it appeared
-// after the wrapper made its reservation.
-func impactLabelReserve(label relationFreshness) int {
+// after the wrapper made its reservation: a line for TOON, a freshness object
+// for JSON, and both a comment line and header fields for GCX.
+func impactLabelReserve(label relationFreshness, asGCX, asTOON bool) int {
+	line := len(label.line()) + len("# \n")
+	if asTOON {
+		return line
+	}
 	fields := make(map[string]any)
 	label.apply(fields)
 	delete(fields, "pending_files")
 	encoded, _ := json.Marshal(fields)
-	return len(label.line()) + len(encoded) + 32
+	reserve := len(encoded) + len(`"freshness":,`)
+	if asGCX {
+		reserve += line
+	}
+	return reserve
 }
 
 // capImpactSideLists shortens every unpaged list to limit entries and records
@@ -129,7 +138,10 @@ func capImpactSideLists(result map[string]any, limit int) {
 			capped.Affected = ci.Affected[:limit]
 			noteImpactOriginalCount(result, "contract_affected", len(ci.Affected))
 		}
-		capped.SampleIssues = ci.SampleIssues[:min(limit, len(ci.SampleIssues))]
+		if len(ci.SampleIssues) > limit {
+			capped.SampleIssues = ci.SampleIssues[:limit]
+			noteImpactOriginalCount(result, "contract_sample_issues", len(ci.SampleIssues))
+		}
 		result["contract_impact"] = &capped
 	}
 }
