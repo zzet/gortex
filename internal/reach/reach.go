@@ -13,7 +13,6 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
-	"errors"
 	"math"
 	"slices"
 	"sort"
@@ -694,9 +693,9 @@ func mergeScopes(a, b []string) []string {
 //
 // It is read from the store in the background once per epoch, grows with what
 // each repository mutation learns from its frontier, and is forgotten by any
-// mutation that may have moved edges anywhere. A store whose read fails is not
-// read again. Only one store is tracked; a mutation of another store holds the
-// whole graph until it is read again.
+// mutation that may have moved edges anywhere. After a failed read, the first
+// mutation past retryAt reads it again. Only one store is tracked; a mutation
+// of another store holds the whole graph until it is read again.
 //
 // Frontiers are read in the background too, after their mutations return, by
 // one worker that reads the frontiers queued meanwhile in batches of at most
@@ -710,7 +709,15 @@ type repoCoupling struct {
 	resets  uint64
 	ready   bool
 	seeding bool
-	missed  bool
+	// stopRead cancels the store read in flight; a reset calls it, since that
+	// read would be dropped when it lands.
+	stopRead context.CancelFunc
+	// missed says a read failed and none succeeded since; failures counts the
+	// failed reads since a frontier read last landed, and retryAt is when a
+	// mutation may read the store again.
+	missed   bool
+	failures int
+	retryAt  time.Time
 	// pending holds what mutations learned while the read was in flight.
 	pending [][2]string
 	parent  map[string]string
@@ -733,9 +740,22 @@ type repoCoupling struct {
 	lastRead couplingRead
 }
 
-// couplingReadBudget bounds each coupling read. A store whose read misses it
-// keeps whole-graph mutations until the process restarts.
+// couplingReadBudget bounds each read of a frontier's coupling.
 const couplingReadBudget = 2 * time.Second
+
+// couplingStoreReadBudget bounds a read of the whole store's coupling. That
+// read visits every edge: on a store of two million, about three seconds, and
+// over thirty while its pages are not in memory yet, as after a start. Nothing
+// waits for it, and it holds no snapshot longer than one page of edges takes.
+// Tests shorten it.
+var couplingStoreReadBudget = 2 * time.Minute
+
+// After a failed read, no mutation starts another before couplingRetryDelay
+// has passed. The delay doubles with each further failure, up to
+// couplingRetryDelayMax. It is guarded by topologyState.mu; tests change it.
+var couplingRetryDelay = 5 * time.Second
+
+const couplingRetryDelayMax = 5 * time.Minute
 
 // repoCouplingSource reports the distinct repository pairs the store's edges
 // join: all of them, or those at the nodes of some files.
@@ -782,10 +802,14 @@ func (c *repoCoupling) component(prefix string) []string {
 }
 
 // reset starts a new epoch for g with nothing known. A store whose read failed
-// stays missed.
+// stays missed, and keeps its retry delay, until a read succeeds.
 func (c *repoCoupling) reset(g graph.Store) {
+	if c.stopRead != nil {
+		c.stopRead()
+		c.stopRead = nil
+	}
 	if c.store != g {
-		c.missed, c.lastRead = false, couplingRead{}
+		c.missed, c.failures, c.retryAt, c.lastRead = false, 0, time.Time{}, couplingRead{}
 	}
 	c.store, c.epoch, c.resets = g, c.epoch+1, c.resets+1
 	c.ready, c.seeding, c.pending, c.parent = false, false, nil, nil
@@ -825,14 +849,22 @@ func (c *repoCoupling) forget(g graph.Store) {
 	}
 }
 
-// miss gives up on the current store's coupling for the life of the process.
+// miss drops the current store's coupling after a failed read and delays the
+// next one.
 func (c *repoCoupling) miss() {
 	c.reset(c.store)
 	c.missed = true
+	delay := couplingRetryDelay
+	for i := 0; i < c.failures && delay < couplingRetryDelayMax; i++ {
+		delay *= 2
+	}
+	c.failures++
+	c.retryAt = time.Now().Add(min(delay, couplingRetryDelayMax))
 }
 
 // ensureRepoCoupling starts reading g's coupling in the background, once per
-// epoch. Nothing waits for the read.
+// epoch and not before a failed read's retry delay has passed. Nothing waits
+// for the read, and only a mutation that needs the coupling starts one.
 func ensureRepoCoupling(g graph.Store) {
 	source, ok := g.(repoCouplingSource)
 	if !ok {
@@ -850,22 +882,23 @@ func ensureRepoCoupling(g graph.Store) {
 		}
 		c.reset(g)
 	}
-	if c.ready || c.seeding || c.missed {
+	if c.ready || c.seeding || time.Now().Before(c.retryAt) {
 		return
 	}
 	c.seeding = true
-	go readRepoCoupling(g, source, c.resets)
+	ctx, cancel := context.WithTimeout(context.Background(), couplingStoreReadBudget)
+	c.stopRead = cancel
+	go readRepoCoupling(ctx, cancel, g, source, c.resets)
 }
 
 // readRepoCoupling reads g's coupling for the reset it started in. It takes no
-// gate, so its snapshot can miss edges of a mutation that runs beside it; such
+// gate, so its snapshots can miss edges of a mutation that runs beside it; such
 // a mutation learns its own couplings into pending, which the read adds on
 // landing.
-func readRepoCoupling(g graph.Store, source repoCouplingSource, resets uint64) {
+func readRepoCoupling(ctx context.Context, cancel context.CancelFunc, g graph.Store, source repoCouplingSource, resets uint64) {
+	defer cancel()
 	started := time.Now()
-	ctx, cancel := context.WithTimeout(context.Background(), couplingReadBudget)
 	pairs, err := source.RepoCouplingPairs(ctx)
-	cancel()
 	t := topology
 	t.mu.Lock()
 	defer t.mu.Unlock()
@@ -885,7 +918,7 @@ func readRepoCoupling(g graph.Store, source repoCouplingSource, resets uint64) {
 	for _, pair := range append(pairs, c.pending...) {
 		c.union(pair[0], pair[1])
 	}
-	c.ready, c.seeding, c.pending = true, false, nil
+	c.ready, c.seeding, c.missed, c.pending, c.stopRead = true, false, false, nil, nil
 }
 
 // frontierReadBatchFiles bounds the files one frontier read covers, so a
@@ -916,9 +949,8 @@ func (t *topologyState) learnRepoCoupling(g graph.Store, prefix string, frontier
 // The repositories a read joins are retired once it lands: the mutations that
 // bound the edges retired only what they knew to be coupled when they
 // finished. Every record is retired when that cannot be known: the read was
-// dropped because the coupling was reset while it ran, or it failed. A read
-// past its budget forgets the coupling, which is read again; any other failure
-// gives it up.
+// dropped because the coupling was reset while it ran, or it failed. A failed
+// read drops the coupling, which is read again after the retry delay.
 func (t *topologyState) readRepoCouplingFrontiers() {
 	t.mu.Lock()
 	defer t.mu.Unlock()
@@ -940,10 +972,6 @@ func (t *topologyState) readRepoCouplingFrontiers() {
 			// Forgotten meanwhile: the next read sees these edges, but what
 			// they joined was never retired.
 			t.retire(nil)
-		case errors.Is(err, context.DeadlineExceeded):
-			c.lastRead = endCouplingRead(couplingScopeFrontier, started, err, false)
-			c.forget(g)
-			t.retire(nil)
 		case err != nil:
 			c.lastRead = endCouplingRead(couplingScopeFrontier, started, err, false)
 			c.miss()
@@ -951,6 +979,7 @@ func (t *topologyState) readRepoCouplingFrontiers() {
 		case c.seeding:
 			c.pending = append(c.pending, pairs...)
 		default:
+			c.failures = 0
 			epoch := c.epoch
 			for _, pair := range pairs {
 				c.union(pair[0], pair[1])

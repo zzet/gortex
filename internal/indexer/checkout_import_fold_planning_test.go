@@ -48,6 +48,7 @@ func TestImportFoldPlanningRestoresFallbackAndDeclineOwnership(t *testing.T) {
 			defer cancel()
 			c.cycleMu.Lock()
 			defer c.cycleMu.Unlock()
+			ctx = c.gate.withAttempt(ctx, "poll", f.checkoutID, nil)
 			release, err := c.gate.Acquire(ctx, ViewBuildBackground)
 			if err != nil {
 				t.Fatal(err)
@@ -130,6 +131,14 @@ func TestImportFoldPlanningRestoresFallbackAndDeclineOwnership(t *testing.T) {
 					t.Fatal("one-shot fallback did not publish and route its fold")
 				}
 				chainAssertFlat(t, f, "mutable-import-fold-fallback")
+				history := c.gate.RecentBuilds()
+				if len(history) == 0 {
+					t.Fatal("missing import attempt")
+				}
+				last := history[len(history)-1]
+				if last.RouteDirty != out.DirtyGenerationID || last.Dirty == nil || last.Dirty.GenerationID != last.RouteDirty || last.Dirty.BaseGeneration != out.CommitGenerationID || last.Dirty.CommittedStage != "published" {
+					t.Fatalf("fold receipt does not identify routed generation %d: %+v payload=%+v", out.DirtyGenerationID, last, last.Dirty)
+				}
 			} else if f.route().DirtyGenerationID != before || out.ImportFolded {
 				t.Fatal("declined preparation changed the routed chain")
 			}

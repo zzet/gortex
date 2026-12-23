@@ -481,6 +481,12 @@ func redact(body string, code, env bool) (string, int) {
 		return body, 0
 	}
 	out, hits := Values(body)
+	out, more := redactAfterValues(out, code, env)
+	return out, hits + more
+}
+
+func redactAfterValues(out string, code, env bool) (string, int) {
+	hits := 0
 	more := 0
 	out, more = applyValuePatterns(out, configValuePatterns)
 	hits += more

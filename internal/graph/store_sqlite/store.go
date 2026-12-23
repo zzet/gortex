@@ -161,6 +161,8 @@ type storeCore struct {
 	// walReclaim holds the reclaim's counters (WALReclaimStats).
 	walReclaim walReclaimState
 	walPassive walPassiveState
+	// Last successful maintenance observation. Status must not issue PRAGMAs.
+	freelistSample atomic.Pointer[FreelistSample]
 	// walCopy is the reclaim copy's budget and counters (wal_copy_pause.go).
 	walCopy walCopyState
 	// walBound holds background writers at the write gate while the reclaim
@@ -1121,6 +1123,22 @@ func openStore(path string, current int, migrations []schemaMigration, o openOpt
 	if err := createSidecarIndexes(db); err != nil {
 		_ = db.Close()
 		return nil, fmt.Errorf("sqlite sidecar index: %w", err)
+	}
+	if current >= contractBoundaryUnacceptedIndexSchemaVersion && !planHasInPlaceVersion(plan.inPlace, contractBoundaryUnacceptedIndexSchemaVersion) {
+		tx, err := db.Begin()
+		if err != nil {
+			_ = db.Close()
+			return nil, fmt.Errorf("sqlite contract boundary index tx: %w", err)
+		}
+		if err := createContractBoundaryUnacceptedIndex(tx); err != nil {
+			_ = tx.Rollback()
+			_ = db.Close()
+			return nil, fmt.Errorf("sqlite contract boundary unaccepted index: %w", err)
+		}
+		if err := tx.Commit(); err != nil {
+			_ = db.Close()
+			return nil, fmt.Errorf("sqlite contract boundary index commit: %w", err)
+		}
 	}
 	// Only a fully known transition whose every step explicitly preserves
 	// analysis can retain the active generation (e.g. the additive v41 index).

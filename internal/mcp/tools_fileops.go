@@ -52,6 +52,7 @@ var errPathAmbiguousCheckout = errors.New("path exists in more than one active c
 // path the write should target. Accepts:
 //   - absolute paths (still confined: refused if outside every repo root)
 //   - repo-prefixed paths (e.g. "gortex/internal/foo.go" in multi-repo mode)
+//   - repo-prefixed paths into a sibling linked worktree, read from the session directory
 //   - paths relative to the single indexer's root (single-repo mode only)
 //
 // Returns the absolute path, the repo-relative form for session
@@ -77,6 +78,7 @@ var errPathAmbiguousCheckout = errors.New("path exists in more than one active c
 // routed to a worktree view reads that checkout's working copy, every other
 // request the canonical one. An absolute input names a location outright and is
 // never moved between checkouts.
+// Exception: a prefixed path into a sibling linked worktree resolves from the session directory.
 func (s *Server) resolveFilePath(ctx context.Context, rawPath string) (absPath, relPath string, err error) {
 	// Post-resolution confinement (the SECURITY.md "confined to indexed
 	// repository roots" invariant): whatever path the body resolves below —
@@ -191,6 +193,11 @@ func (s *Server) resolveFilePath(ctx context.Context, rawPath string) (absPath, 
 		if !pathContainedIn(abs, root) {
 			return "", "", fmt.Errorf("%w: %q resolves to %q, outside repo root %q", errPathEscape, rawPath, abs, root)
 		}
+		if !requestViewPathRoot(ctx).serves(prefix) {
+			if literal, ok := siblingCheckoutPath(ctx, rawPath, prefix, abs, root); ok {
+				return literal, s.repoRelative(literal), nil
+			}
+		}
 		// An explicit prefix is not an inferred target: the same path in a
 		// linked checkout must not prevent a deliberate primary checkout edit.
 		var rootErr error
@@ -212,6 +219,44 @@ func (s *Server) resolveFilePath(ctx context.Context, rawPath string) (absPath, 
 	}
 
 	return "", "", fmt.Errorf("%w: no indexer is attached and path %q is not absolute", errPathUnresolved, rawPath)
+}
+
+// siblingCheckoutPath picks the sibling linked worktree a session-relative prefixed path enters, by folder, not by file existence.
+func siblingCheckoutPath(ctx context.Context, rawPath, prefix, rootJoined, root string) (string, bool) {
+	cwd := SessionCWDFromContext(ctx)
+	if cwd == "" {
+		return "", false
+	}
+	base := filepath.Join(cwd, prefix)
+	literal := filepath.Clean(filepath.Join(cwd, rawPath))
+	if literal == rootJoined || !pathContainedIn(literal, base) {
+		return "", false
+	}
+	// base is the repository folder, never its own sibling.
+	for dir := filepath.Dir(literal); dir != base && pathContainedIn(dir, base); dir = filepath.Dir(dir) {
+		if _, err := os.Lstat(filepath.Join(dir, ".git")); err != nil {
+			continue
+		}
+		// A submodule or nested clone belongs to the checkout around it, so keep walking.
+		if !indexer.ResolveWorktree(dir).IsWorktree {
+			continue
+		}
+		return literal, sameGitFamily(dir, root)
+	}
+	return "", false
+}
+
+// Bare-clone worktrees each report themselves as MainRepoPath, so compare the common Git directory.
+func sameGitFamily(a, b string) bool {
+	common := func(p string) string {
+		c := indexer.ResolveWorktree(p).GitCommonDir
+		if real, err := filepath.EvalSymlinks(c); err == nil {
+			return real
+		}
+		return filepath.Clean(c)
+	}
+	ca := common(a)
+	return ca != "." && ca == common(b)
 }
 
 // matchedRepoPrefix returns the longest repo prefix that prefixes rawPath
@@ -2082,10 +2127,13 @@ func (s *Server) handleReadFile(ctx context.Context, req mcp.CallToolRequest) (*
 	// before scanning or copying rawFull (maybeRedactConfigLeaf enforces both too).
 	if !granted && !isBinary && !allowSecrets && s.redactConfigSecretsEnabled(relPath) {
 		configLeaf := isConfigLeafContent(language, relPath, "")
-		if windowed && !bodiesElided && !salienceTruncated &&
-			int64(len(rawFull)) <= readFileWholeFileRedactionLimit() &&
-			!looksBinary(rawFull) &&
-			secretredact.NeedsWholeFileRedaction(relPath, rawFull, configLeaf) {
+		wholeFileWindow := windowed && !bodiesElided && !salienceTruncated &&
+			int64(len(rawFull)) <= readFileWholeFileRedactionLimit() && !looksBinary(rawFull)
+		if configLeaf && (windowed || bodiesElided || salienceTruncated) && !wholeFileWindow &&
+			secretredact.MayContainMultilineConfig(relPath, rawFull) {
+			return mcp.NewToolResultError("cannot safely redact multiline credentials in this partial file read"), nil
+		}
+		if wholeFileWindow && secretredact.NeedsWholeFileRedaction(relPath, rawFull, configLeaf) {
 			if redFull, did := s.maybeRedactConfigLeaf(language, relPath, allowSecrets, string(rawFull)); did {
 				redWin, _, _, _, _ := windowFileLines([]byte(redFull), requestedOffset, requestedLimit)
 				if !bytes.Equal(redWin, content) {

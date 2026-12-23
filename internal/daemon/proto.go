@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/zzet/gortex/internal/graph"
+	"github.com/zzet/gortex/internal/graph/store_sqlite"
 	"github.com/zzet/gortex/internal/indexer"
 	"github.com/zzet/gortex/internal/reach"
 )
@@ -622,6 +623,7 @@ type PublicationPhaseOffset struct {
 
 // StorageStatus is the store's write-ahead-log state for daemon status.
 type StorageStatus struct {
+	Freelist            *store_sqlite.FreelistSample     `json:"freelist,omitempty"`
 	DenseIndexesMissing []string                         `json:"dense_indexes_missing,omitempty"`
 	LastFirstIndexDrain map[string]graph.FirstIndexDrain `json:"last_first_index_drain,omitempty"`
 	DBBytes             int64                            `json:"db_bytes"`
@@ -788,8 +790,17 @@ type WALReclaimStatus struct {
 	ShrinkSliceHoldMaxMS float64 `json:"shrink_slice_hold_max_ms"`
 }
 
+// RefreshWALStatus counts interactive attempts, not generations or writes.
+type RefreshWALStatus struct {
+	Refused int64 `json:"refused"`
+	Retry   int64 `json:"retry"`
+}
+
 // BuildLaneStatus is the view-build lane's state for daemon status.
 type BuildLaneStatus struct {
+	RecentAttempts []indexer.BuildAttemptStatus `json:"recent_attempts,omitempty"`
+	RefreshWAL     *RefreshWALStatus            `json:"refresh_wal,omitempty"`
+
 	Open   bool `json:"open"`
 	Active bool `json:"active"`
 	// Holder is what holds the lane, nil when it is idle. An active lane

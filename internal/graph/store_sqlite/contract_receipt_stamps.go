@@ -593,6 +593,43 @@ type ContractBoundaryReceiptStamp struct {
 	Accepted                                 bool
 }
 
+// UnacceptedContractBoundaryReceiptPathsContext returns up to 64 unaccepted
+// receipt file paths for one repository and actor in this generation, or
+// ErrContractBoundaryReceiptLimit when more than 64 unaccepted rows exist.
+// The partial index on accepted=0 keeps the query independent of total
+// repository size.
+func (s *Store) UnacceptedContractBoundaryReceiptPathsContext(ctx context.Context, repo, actor string) ([]string, error) {
+	if err := s.requireContractBoundaryContext(ctx); err != nil {
+		return nil, err
+	}
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT file_path FROM generation_contract_boundary_receipt INDEXED BY contract_boundary_receipt_unaccepted WHERE view_gen=? AND repo_prefix=? AND checkout_id=? AND accepted=0 ORDER BY file_path LIMIT 65`,
+		s.viewGen, repo, actor,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var paths []string
+	for rows.Next() {
+		var filePath string
+		if err := rows.Scan(&filePath); err != nil {
+			return nil, err
+		}
+		paths = append(paths, filePath)
+		if len(paths) > 64 {
+			return nil, ErrContractBoundaryReceiptLimit
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return paths, nil
+}
+
 // ContractBoundaryReceiptStampsContext reads the non-payload columns of this
 // generation's receipt rows for one repository and actor: every row when
 // paths is nil, otherwise the named paths. The covering stamp index keeps

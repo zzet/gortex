@@ -271,10 +271,10 @@ func (b *contractCoreStorageBackend) BeginBoundaryMutation(ctx context.Context, 
 		if err != nil {
 			return err
 		}
-		if slices.Contains(row.Scope.Causes, "contract_receipt_envelope_exceeded") {
+		if slices.Contains(row.Scope.Causes, contractReceiptOpaque) {
 			bounded[i].Delta.Scope = row.Scope
 			bounded[i].Current = nil
-			bounded[i].Uncertainty = "contract_receipt_envelope_exceeded"
+			bounded[i].Uncertainty = contractReceiptOpaque
 			bounded[i].Delta.ChangedProducedKeys = nil
 		}
 		rows = append(rows, row)
@@ -532,14 +532,17 @@ func (b *contractCoreStorageBackend) flushColdRows(ctx context.Context) error {
 //
 // It accepts only when no core-write window of the repository and checkout is
 // open (an orphaned window is open), and every path of the header's pending
-// work is complete: its window closed, and its stored
-// receipt either already accepted or unaccepted and settled at its current
-// write seq for this repository and checkout. A path written again since, a
-// failed body's open window, or namespace-wide work refuses the whole accept.
-// The header itself is accepted only through the store's exact-state check,
-// so a newer mutation that moved it is never accepted in its place.
-// The returned outcome names how far the attempt got, for the accept-path log
-// line; it is empty for the cheap in-memory and header-already-accepted exits.
+// work and every unaccepted receipt of the repository and checkout is
+// complete: its window closed, and its stored receipt either already accepted
+// or unaccepted (and not a non-pending-work failure envelope) and settled at
+// its current write seq for this repository and checkout. A path written
+// again since, a restart-left or unsettled row, a non-pending-work failure
+// envelope, a failed body's open window, too many pending-work or
+// unaccepted-receipt paths, or namespace-wide work refuses the whole accept.
+// The header itself is accepted only through the store's exact-state check, so
+// a newer mutation that moved it is never accepted in its place. The returned
+// outcome names how far the attempt got, for the accept-path log line; it is
+// empty for the cheap in-memory and header-already-accepted exits.
 func (b *contractCoreStorageBackend) acceptSettledPendingHeader(ctx context.Context, acceptedOwn bool) (string, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -574,6 +577,21 @@ func (b *contractCoreStorageBackend) acceptSettledPendingHeader(ctx context.Cont
 	if len(paths) > 64 {
 		return "wide_header", nil // leave a wide header to the repair rather than read it unbounded
 	}
+	workPaths := make(map[string]struct{}, len(paths))
+	for _, path := range paths {
+		workPaths[path] = struct{}{}
+	}
+	unaccepted, err := b.store.UnacceptedContractBoundaryReceiptPathsContext(ctx, b.repo, b.checkout)
+	if err != nil {
+		if errors.Is(err, store_sqlite.ErrContractBoundaryReceiptLimit) {
+			return "wide_receipts", nil // leave wide unaccepted receipts to the repair rather than read them unbounded
+		}
+		return "unaccepted_receipt_read_failed", err
+	}
+	paths = appendUniqueSorted(paths, unaccepted...)
+	if len(paths) > 64 {
+		return "wide_receipts", nil // leave wide unaccepted receipts to the repair rather than read them unbounded
+	}
 	writes := b.store.ContractReceiptWriteStates(b.repo, b.checkout, paths)
 	stored, err := b.store.ContractBoundaryReceiptsForPathsContext(ctx, b.repo, b.checkout, paths)
 	if err != nil {
@@ -587,6 +605,9 @@ func (b *contractCoreStorageBackend) acceptSettledPendingHeader(ctx context.Cont
 		}
 		if row.Accepted {
 			continue
+		}
+		if _, inWork := workPaths[path]; !inWork && contractReceiptRowIsFailureEnvelope(row) {
+			return "failure_envelope", nil
 		}
 		if !write.Settled {
 			return "path_unsettled", nil
@@ -620,7 +641,8 @@ func (b *contractCoreStorageBackend) coreWindowOpen() bool {
 // the relations themselves. It needs no pending header: a save that keeps its
 // file's contract identity leaves the header accepted, and a header with
 // namespace-wide work stays pending without holding the receipts back. Like
-// the header accept, it accepts nothing past a mutation still incomplete.
+// the header accept, it accepts nothing past a mutation still incomplete, and
+// no failure envelope: only pending work or the repair certifies one.
 func (b *contractCoreStorageBackend) acceptSettledFiles(ctx context.Context) (int, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -635,7 +657,7 @@ func (b *contractCoreStorageBackend) acceptSettledFiles(ctx context.Context) (in
 		}
 		rows := make([]graph.ContractBoundaryReceipt, 0, len(chunk))
 		for _, path := range chunk {
-			if row := stored[path]; row != nil && !row.Accepted {
+			if row := stored[path]; row != nil && !row.Accepted && !contractReceiptRowIsFailureEnvelope(row) {
 				rows = append(rows, *row)
 			}
 		}

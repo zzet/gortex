@@ -18,6 +18,12 @@ const contractCoreReceiptKeyBytes = 8192
 // indexed sentinel records uncertainty, not an invented dependency certificate.
 const contractOverflowLookupKey = graph.ContractBoundaryUnknownMembershipKey
 
+// contractReceiptOpaque is the uncertainty of a receipt that names only its
+// file's accepted source and policy: its dependency facts exceed the envelope,
+// or could not be collected. The file stays live, and any changed key reaches
+// it.
+const contractReceiptOpaque = "contract_receipt_envelope_exceeded"
+
 // An overflow certifies accepted source identity only, never dependency facts.
 // SourceFingerprint intentionally remains in the payload's content identity:
 // two oversized versions must not become a no-change certificate.
@@ -29,14 +35,14 @@ func contractReceiptOverflowPolicy(row *graph.ContractBoundaryReceipt) (string, 
 	if row == nil || row.Deleted || row.Version != contractBoundaryReceiptVersion || len(row.Payload) > contractCoreReceiptPayloadLimit || row.Fingerprint != contractInputHash(row.Payload) {
 		return "", false
 	}
-	if !row.Scope.Unknown || row.Scope.Deleted || len(row.Scope.Causes) != 1 || row.Scope.Causes[0] != "contract_receipt_envelope_exceeded" || len(row.Scope.Groups)+len(row.Scope.SymbolIDs)+len(row.Scope.LookupKeys) != 0 {
+	if !row.Scope.Unknown || row.Scope.Deleted || len(row.Scope.Causes) != 1 || row.Scope.Causes[0] != contractReceiptOpaque || len(row.Scope.Groups)+len(row.Scope.SymbolIDs)+len(row.Scope.LookupKeys) != 0 {
 		return "", false
 	}
 	if len(row.LookupKeys) != 1 || row.LookupKeys[0] != contractOverflowLookupKey || len(row.ProducedKeys) != 0 {
 		return "", false
 	}
 	var marker contractOverflowSourceReceipt
-	if json.Unmarshal(row.Payload, &marker) != nil || marker.Version != row.Version || marker.FilePath != row.FilePath || marker.Uncertainty != "contract_receipt_envelope_exceeded" || marker.SourceFingerprint == "" || marker.SourceFingerprint != row.SourceFingerprint || marker.Policy == "" {
+	if json.Unmarshal(row.Payload, &marker) != nil || marker.Version != row.Version || marker.FilePath != row.FilePath || marker.Uncertainty != contractReceiptOpaque || marker.SourceFingerprint == "" || marker.SourceFingerprint != row.SourceFingerprint || marker.Policy == "" {
 		return "", false
 	}
 	canonical, err := json.Marshal(marker)
@@ -73,10 +79,10 @@ func contractCoreStoredReceipt(repo, checkout string, change contractCoreInputCh
 			keysTooLarge = keysTooLarge || key == "" || len(key) > contractCoreReceiptKeyBytes
 		}
 	}
-	if change.Current == nil || len(row.Payload) > contractCoreReceiptPayloadLimit || keysTooLarge {
+	if change.Current == nil || change.Uncertainty == contractReceiptOpaque || len(row.Payload) > contractCoreReceiptPayloadLimit || keysTooLarge {
 		reason := change.Uncertainty
 		if reason == "" && !change.Deleted {
-			reason = "contract_receipt_envelope_exceeded"
+			reason = contractReceiptOpaque
 		}
 		if reason != "" {
 			// The optional-analysis envelope itself must stay bounded. Unknown
@@ -85,7 +91,7 @@ func contractCoreStoredReceipt(repo, checkout string, change contractCoreInputCh
 		}
 		row.LookupKeys, row.ProducedKeys = nil, nil
 		var err error
-		if reason == "contract_receipt_envelope_exceeded" && change.Current != nil && change.Current.Source == row.SourceFingerprint && change.Current.Policy != "" {
+		if reason == contractReceiptOpaque && change.Current != nil && change.Current.Source == row.SourceFingerprint && change.Current.Policy != "" {
 			row.Payload, err = json.Marshal(contractOverflowSourceReceipt{contractBoundaryReceiptVersion, row.FilePath, reason, row.SourceFingerprint, change.Current.Policy})
 			row.LookupKeys = []string{contractOverflowLookupKey}
 		} else {

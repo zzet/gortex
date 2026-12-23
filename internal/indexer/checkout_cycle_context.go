@@ -132,6 +132,14 @@ func markPublicationPhase(ctx context.Context, phase PublicationPhase) {
 	markPublicationPhaseAt(ctx, phase, time.Now())
 }
 
+// markPayloadPhase records the same instant on the generation receipt and
+// the existing ticket timeline, whose phases remain first-observation wins.
+func markPayloadPhase(ctx context.Context, generation int64, phase PublicationPhase) {
+	at := time.Now()
+	attemptFrom(ctx).phase(generation, phase, at)
+	markPublicationPhaseAt(ctx, phase, at)
+}
+
 // markPublicationPhaseAt is markPublicationPhase at a known instant, which must
 // come from time.Now() in this process.
 func markPublicationPhaseAt(ctx context.Context, phase PublicationPhase, at time.Time) {
