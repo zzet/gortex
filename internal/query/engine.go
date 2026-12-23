@@ -332,23 +332,22 @@ func (e *Engine) GetDependencies(nodeID string, opts QueryOptions) *SubGraph {
 	opts.expanded = &expanded
 	sg := e.bfs(nodeID, opts, true, dependencyEdgeKinds)
 	if len(expanded) > 0 && !walkDone(e.walkContext(opts)) {
-		e.addRevertedReadBoundaries(sg, expanded)
+		addRevertedReadBoundaries(sg, expanded, graph.OutEdgesByNodeIDsOfKinds(e.g, expanded, []graph.EdgeKind{graph.EdgeReads}))
 	}
 	return sg
 }
 
 // addRevertedReadBoundaries records the callees a dependency walk may have lost
 // at the guard-reverted reads of the nodes it expanded. Stored as reads, they
-// are no edges of the walk, so they are fetched apart from it.
-func (e *Engine) addRevertedReadBoundaries(sg *SubGraph, expanded []string) {
+// are no edges of the walk; outAdj must hold them for every expanded node.
+func addRevertedReadBoundaries(sg *SubGraph, expanded []string, outAdj map[string][]*graph.Edge) {
 	seen := make(map[[2]string]bool, len(sg.Boundaries))
 	for _, b := range sg.Boundaries {
 		seen[[2]string{b.SeedID, b.Target}] = true
 	}
-	out := e.g.GetOutEdgesByNodeIDs(expanded)
 	for _, id := range expanded {
-		for _, edge := range out[id] {
-			if !graph.IsUnresolvedTarget(edge.To) || !graph.IsGuardRevertedRead(edge) {
+		for _, edge := range outAdj[id] {
+			if !graph.IsGuardRevertedRead(edge) || !graph.IsUnresolvedTarget(edge.To) {
 				continue
 			}
 			sg.LowerBound = true
@@ -2061,8 +2060,9 @@ func stripMeta(sg *SubGraph) {
 // The reachable hop-set is materialised into nodes (one batched
 // GetNodesByIDs) and discovery edges (one batched adjacency fetch of the
 // expanded frontier, reused for the callee-boundary scan on forward call
-// walks). Node / edge selection mirrors the layer walk's admit(): the
-// seed always enters, unresolved / external-prefixed targets never do.
+// walks and for the guard-reverted reads of GetDependencies). Node / edge
+// selection mirrors the layer walk's admit(): the seed always enters,
+// unresolved / external-prefixed targets never do.
 func (e *Engine) bfsViaCapability(
 	capStore graph.BFSCapable,
 	nodeID string,
@@ -2105,7 +2105,6 @@ func (e *Engine) bfsViaCapability(
 			expandedIDs = append(expandedIDs, h.NodeID)
 		}
 	}
-	opts.noteExpanded(expandedIDs...)
 	nodesByID := e.g.GetNodesByIDs(ids)
 
 	var adj map[string][]*graph.Edge
@@ -2153,6 +2152,9 @@ func (e *Engine) bfsViaCapability(
 		if bs := calleeBoundariesFromAdjacency(expandedIDs, adj, kindSet); len(bs) > 0 {
 			sg.Boundaries = bs
 			sg.LowerBound = graph.LowerBoundCaveat(bs)
+		}
+		if opts.expanded != nil && !walkDone(walkCtx) {
+			addRevertedReadBoundaries(sg, expandedIDs, adj)
 		}
 	}
 

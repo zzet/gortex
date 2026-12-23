@@ -248,7 +248,9 @@ type QueryOptions struct {
 	// engine's own request context, if any. Never serialised.
 	Context context.Context `json:"-"`
 
-	// expanded, when non-nil, collects the nodes a walk expanded.
+	// expanded is set by GetDependencies only. A walk that holds the reads of
+	// the nodes it expanded reports the guard-reverted ones itself; any other
+	// walk lists those nodes here.
 	expanded *[]string
 
 	// SkipVectorChannel, when true, makes gatherBackendCandidates skip

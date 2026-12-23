@@ -30,9 +30,9 @@ type EdgesByNodeIDsKindsReader interface {
 }
 
 // OutEdgesByNodeIDsOfKinds returns each node's outgoing edges of the given
-// kinds through the store's EdgesByNodeIDsKindsReader capability, or through
-// GetOutEdgesByNodeIDs filtered in order when the store does not offer it.
-func OutEdgesByNodeIDsOfKinds(s Store, ids []string, kinds []EdgeKind) map[string][]*Edge {
+// kinds through the reader's EdgesByNodeIDsKindsReader capability, or through
+// GetOutEdgesByNodeIDs filtered in order when the reader does not offer it.
+func OutEdgesByNodeIDsOfKinds(s Reader, ids []string, kinds []EdgeKind) map[string][]*Edge {
 	if len(kinds) == 0 {
 		return s.GetOutEdgesByNodeIDs(ids)
 	}
@@ -43,7 +43,7 @@ func OutEdgesByNodeIDsOfKinds(s Store, ids []string, kinds []EdgeKind) map[strin
 }
 
 // InEdgesByNodeIDsOfKinds is the incoming twin of OutEdgesByNodeIDsOfKinds.
-func InEdgesByNodeIDsOfKinds(s Store, ids []string, kinds []EdgeKind) map[string][]*Edge {
+func InEdgesByNodeIDsOfKinds(s Reader, ids []string, kinds []EdgeKind) map[string][]*Edge {
 	if len(kinds) == 0 {
 		return s.GetInEdgesByNodeIDs(ids)
 	}
