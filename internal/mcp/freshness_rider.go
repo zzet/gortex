@@ -1956,6 +1956,8 @@ func attachMutationTierState(payload map[string]any, tiers indexer.MutationTierS
 		}
 		if tiers.Failed {
 			state = "failed"
+		} else if tiers.Superseded {
+			state = "superseded"
 		} else if name == "derived" && tiers.Partial {
 			state = "partial"
 		}

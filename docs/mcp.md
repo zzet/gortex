@@ -560,7 +560,7 @@ over a very large tree, or `ask` against a slow local model.
 | `edit_symbol` | Edit a symbol's source directly by ID — no Read needed. Line-ending tolerant: an LF-authored `old_source` matches a CRLF file (and vice versa) and the replacement adopts the file's endings (`eol_normalized: true` rides on the response). Optional `base_sha` content-hash guard refuses the write when the on-disk SHA has drifted; every success carries `new_sha` so the next edit can pipeline without re-reading |
 | `edit_file` | Edit any file (markdown, config, spec, template, source) by exact string replacement — accepts absolute paths or repo-rooted paths. Line-ending tolerant: an LF-authored `old_string` matches a CRLF file (and vice versa) and the replacement is written with the file's own endings (`eol_normalized: true` rides on the response). Same `base_sha` / `new_sha` drift guard. Kills Read-before-Edit for files not in the graph |
 | `write_file` | Create or overwrite any file — atomic temp+rename, re-indexes on write. Same `base_sha` / `new_sha` drift guard |
-| `mutation_status` | What a file mutation actually did, after the fact. Reports `disk_status` (`committed` / `not_applied` / `failed` / `in_flight`) separately from `graph_status` (`fresh` / `pending` / `stale` / `failed`), selected by `receipt`, `mutation_id`, `path`, or a batch `transaction_id`. A batch can also report `graph_status=untracked`: replay the identical batch with the same ID to re-admit publication. Use it instead of retrying when an edit call was abandoned at its deadline |
+| `mutation_status` | What a file mutation actually did, after the fact. Reports `disk_status` (`committed` / `not_applied` / `failed` / `in_flight`) separately from `graph_status` (`fresh` / `pending` / `stale` / `failed` / `superseded`), selected by `receipt`, `mutation_id`, `path`, or a batch `transaction_id`. A batch can also report `graph_status=untracked`: replay the identical batch with the same ID to re-admit publication. Use it instead of retrying when an edit call was abandoned at its deadline |
 | `rename_symbol` | Coordinated multi-file rename with all references — definition, graph usages, receiver lines, and test names that embed the old identifier. A C++ method also gets its in-class declaration (not a graph node), and a virtual method its whole override family; a C++ rename that cannot cover all of that (base method outside the graph, overloaded declaration, class not in the graph, a non-virtual method linked as an override of its namesake, a declaration or family site in a file still being reindexed) is refused. An out-of-line method of a lower-case class (`void my_class::run()`) is indexed as a free function, so its declaration is not renamed. Replacement is whole-identifier, so renaming `Get` leaves `GetUser` intact. Every target line is re-verified against disk and every affected file is parse-gated before anything is written, so the rename lands completely or is refused; `dry_run: true` returns the identical edit list without writing. Successful responses carry `status` (`applied` / `would_apply` / `no_edits`) plus per-file `bytes_written` / `new_sha` / `reindexed`. An existing unindexed target returns a structured `symbol_not_indexed` error only when the configured extractor anchors the requested declaration. Its `safe_fallback.request` is a guarded exact edit of that declaration line (`scope: declaration_only`); same-file and cross-file references remain explicitly unproven, and the refusal itself writes no bytes |
 | `move_symbol` | Relocate a function / method / type / variable / const to another file. Cross-package moves rewrite every qualified reference, drop the source import, add the target import, synthesise the target file if missing. Go for now |
 | `inline_symbol` | Replace every callsite of a trivial single-statement / single-expression callee with the body — refuses cleanly on defer, spawn, close-over-scope, multi-return, or side-effecting arg. `delete_after: true` removes the declaration. Go for now |
@@ -663,6 +663,12 @@ Whether the graph caught up with the write is a separate question, answered by
 `graph_status` (and the `reindexed` / `reindex_pending` / `reindex_generation`
 fields behind it) on every mutation response. Whether the write happened *at
 all* is a third question — see the next section.
+
+In a linked worktree, `graph_status=superseded` means the checkout changed
+before the edit's graph refresh ran, usually because a newer edit replaced its
+bytes. It is terminal but not a failure, so there is nothing to retry or repair.
+When a newer edit of the same file is on record, `mutation_status` names its
+receipt in `superseded_by`.
 
 ### Mutating tools and the transport deadline
 
@@ -841,7 +847,8 @@ deferred semantic enrichment or the edit's affected closure was truncated;
 clone rows still to be recomputed do not make it partial. `partial` is
 terminal on the receipt: it does not turn `fresh` when a later follow-up
 lands. Every graph tier reads `failed` when its ticket ends without a
-publication. Unknown receipt or mutation IDs return `state:"lost"` immediately;
+publication, or `superseded` when the checkout moved on first.
+Unknown receipt or mutation IDs return `state:"lost"` immediately;
 a lost receipt cannot certify freshness. After restart, relation queries remain
 pending until the shared startup resolver has published. File reads still check
 current disk state. CLI verbs print the freshness line on stderr;
