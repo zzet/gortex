@@ -95,11 +95,13 @@ func summarizeReturnUsage(g graph.Reader, node *graph.Node) *ReturnUsageSummary 
 type parsedSignature struct {
 	Params       []string
 	Returns      []string
-	receiverBase string // Go type name without type arguments
-	receiverKind string // "value" or "pointer" when known
-	rust         *rustparams.Shape
-	declaration  *graph.Node // Rust import scope; proposals share the indexed node
-	variadic     bool        // Rust C variadics accept additional arguments after Params
+	receiverBase string   // Go type name without type arguments
+	receiverKind string   // "value" or "pointer" when known
+	typeKeys     []string // Rust grammar tokens, independent of display spelling
+	variadic     bool     // Rust C variadics accept additional arguments after Params
+
+	rust        *rustparams.Shape
+	declaration *graph.Node // Rust import scope; proposals share the indexed node
 }
 
 func (s *parsedSignature) sameArity(other *parsedSignature) bool {
@@ -115,12 +117,13 @@ func (s *parsedSignature) arity() string {
 }
 
 func (s *parsedSignature) sameParam(i int, other *parsedSignature) bool {
-	if s.rust != nil && other.rust != nil {
-		if s.declaration.ID == other.declaration.ID {
-			// Proposals can shadow an import with a new generic parameter.
-			return s.rust.Keys[i] == other.rust.Keys[i]
-		}
+	// Compare import evidence only across declarations. Within a proposal
+	// the expanded keys must still catch a new generic shadowing an import.
+	if s.rust != nil && other.rust != nil && s.declaration.ID != other.declaration.ID {
 		return s.rust.SameType(i, other.rust, s.declaration.FilePath == other.declaration.FilePath)
+	}
+	if s.typeKeys != nil && other.typeKeys != nil {
+		return s.typeKeys[i] == other.typeKeys[i]
 	}
 	return s.Params[i] == other.Params[i]
 }
@@ -293,7 +296,7 @@ func (r *VerifyResult) contractSignature(node *graph.Node, sig, side string, imp
 	if !ok {
 		r.addUnknown(fmt.Sprintf("%s: %s Rust signature arity unknown", node.ID, side))
 	}
-	return parsedSignature{Params: shape.Types, rust: &shape, declaration: node, variadic: shape.Variadic}, ok
+	return parsedSignature{Params: shape.Types, typeKeys: shape.Keys, rust: &shape, declaration: node, variadic: shape.Variadic}, ok
 }
 
 // addUnknown reports a signature once: an implementor is read again for every
@@ -362,14 +365,21 @@ func (r *VerifyResult) checkRustTrait(g graph.Reader, node *graph.Node, oldSig, 
 	declaration := node.ID
 	if node.Meta["trait_decl"] != "true" {
 		declaration = ""
+		var unresolved string
 		for _, e := range g.GetOutEdges(node.ID) {
 			if e.Kind == graph.EdgeOverrides && graph.IsUnresolvedTarget(e.To) {
-				r.addUnknown(fmt.Sprintf("%s: unresolved Rust trait override %s", node.ID, graph.UnresolvedName(e.To)))
+				unresolved = e.To
 			} else if isRustTraitOverride(e) {
 				declaration = e.To
+				break
 			}
 		}
 		if declaration == "" {
+			// External traits remain unresolved even in a complete index.
+			// A body-only edit needs no new parameter compatibility proof.
+			if unresolved != "" && !oldSig.sameParams(newSig) {
+				r.addUnknown(fmt.Sprintf("%s: unresolved Rust trait override %s", node.ID, graph.UnresolvedName(unresolved)))
+			}
 			return
 		}
 		if !oldSig.sameParams(newSig) {

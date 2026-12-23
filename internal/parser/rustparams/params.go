@@ -51,9 +51,9 @@ func (s *Shape) source(i int) typeSource {
 	return typeSource{raw: s.Keys[i]}
 }
 
-// SameType compares independent declarations. Equal source tokens stand
-// unless both declarations bind the same name to conflicting paths. A glob,
-// an inline module or an unparsed use tree gives no evidence of a conflict.
+// SameType compares independent declarations. Across files, only two
+// absolute bindings can contradict identical source tokens: relative paths
+// may refer to the same item through different modules or re-exports.
 func (s *Shape) SameType(i int, other *Shape, sameFile bool) bool {
 	equal := s.Keys[i] == other.Keys[i]
 	if equal && sameFile {
@@ -68,7 +68,7 @@ func (s *Shape) SameType(i int, other *Shape, sameFile bool) bool {
 	// The parser records uses in source order. Compare only shared slots.
 	for len(a.uses) > 0 && len(b.uses) > 0 {
 		x, y := a.uses[0], b.uses[0]
-		if x.start == y.start && x.path != y.path {
+		if x.start == y.start && x.path != y.path && (sameFile || x.absolute() && y.absolute()) {
 			return false
 		}
 		if x.start <= y.start {
@@ -81,9 +81,13 @@ func (s *Shape) SameType(i int, other *Shape, sameFile bool) bool {
 	return true
 }
 
+func (u importUse) absolute() bool {
+	return strings.HasPrefix(u.path, "::")
+}
+
 func (t typeSource) absoluteOnly() bool {
 	for _, u := range t.uses {
-		if !strings.HasPrefix(u.path, "::") {
+		if !u.absolute() {
 			return false
 		}
 	}

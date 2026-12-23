@@ -10,7 +10,56 @@ import (
 
 	"github.com/zzet/gortex/internal/analysis"
 	"github.com/zzet/gortex/internal/graph"
+	"github.com/zzet/gortex/internal/parser/languages"
+	"github.com/zzet/gortex/internal/resolver"
 )
+
+func TestVerifyRustExternalTrait(t *testing.T) {
+	const source = `use std::fmt;
+struct X;
+impl fmt::Display for X {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { todo!() }
+}
+impl Drop for X { fn drop(&mut self) {} }
+impl From<u8> for X { fn from(_: u8) -> Self { X } }
+impl Iterator for X {
+    type Item = u8;
+    fn next(&mut self) -> Option<Self::Item> { None }
+}
+impl serde::Serialize for X {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> { todo!() }
+}`
+	file, err := languages.NewRustExtractor().Extract("lib.rs", []byte(source))
+	require.NoError(t, err)
+	g := graph.New()
+	g.AddBatch(file.Nodes, file.Edges)
+	resolver.ResolveRustScopeCalls(g)
+	srv := gateServer(t, g)
+	ctx := t.Context()
+
+	// PR review echoes the indexed signature even for a body-only change.
+	var changed []analysis.ChangedSymbol
+	for _, name := range []string{"fmt", "drop", "from", "next", "serialize"} {
+		changed = append(changed, analysis.ChangedSymbol{ID: "lib.rs::X." + name})
+	}
+	pre := precomputePRReviewVerify(g, srv.engineFor(ctx), changed)
+	require.Len(t, pre.bySymbol, len(changed))
+	result, gate := assemblePRReviewVerify(pre, changed)
+	require.Equal(t, prReviewPass, gate.Status, gate.Detail)
+	require.True(t, result.Clean, "%+v", result)
+
+	const id = "lib.rs::X.fmt"
+	check := func(proposal string) *changeCheck {
+		match := analysis.CompareSignature(g, g.GetNode(id), proposal)
+		return srv.changeCheckFor(ctx, g, id, proposal, match, changeWitness{}, true, nil, &changeWork{})
+	}
+	unchanged := check("fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result")
+	require.Equal(t, changeCompatible, unchanged.State, unchanged.Detail)
+	require.True(t, unchanged.Complete)
+	modified := check("fn fmt(&self, out: &fmt::Formatter<'_>) -> fmt::Result")
+	require.Equal(t, changeUnverified, modified.State)
+	require.Contains(t, modified.Detail, "unresolved Rust trait override Display.fmt")
+}
 
 func TestFacadeVerifyRustUnknown(t *testing.T) {
 	const id = "lib.rs::first"
