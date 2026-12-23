@@ -162,6 +162,7 @@ var editDeltaAbsentCapabilities = map[string]string{
 	"graph.LightEdgeSequencer":                             "read accelerator: without it the caller takes the Store/Reader form, which DeltaWriter answers through the composed view (a cost, not a different answer)",
 	"graph.MemberMethodsByType":                            "read accelerator: without it the caller takes the Store/Reader form, which DeltaWriter answers through the composed view (a cost, not a different answer)",
 	"graph.NamedLanguageNodeSequencer":                     "read accelerator: without it the caller takes the Store/Reader form, which DeltaWriter answers through the composed view (a cost, not a different answer)",
+	"graph.LanguageKindNodesReader":                        "read accelerator: without it nodesByKindsInLanguage filters the kind scan by language, which DeltaWriter answers through the composed view (a cost, not a different answer)",
 	"graph.NamesExcludingKindsFinder":                      "read accelerator: without it the caller takes the Store/Reader form, which DeltaWriter answers through the composed view (a cost, not a different answer)",
 	"graph.NodeIDNamesByKindsSequencer":                    "read accelerator: without it the caller takes the Store/Reader form, which DeltaWriter answers through the composed view (a cost, not a different answer)",
 	"graph.NodeIDsByKinds":                                 "read accelerator: without it the caller takes the Store/Reader form, which DeltaWriter answers through the composed view (a cost, not a different answer)",

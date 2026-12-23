@@ -80,7 +80,9 @@ import (
 // Rust qualified and bare calls no longer fall through to workspace name matching.
 // Go argument links into the caller's own module resolve in the first pass when
 // their source is still a placeholder.
-const ResolutionSemanticsVersion = 24
+// The Swift closure-collection, Gin middleware, SQL call-site and KMP
+// expect/actual steps read only the functions and methods of their language.
+const ResolutionSemanticsVersion = 25
 
 // resolverVersionDomain versions the ENCODING below, not the contract. Two
 // fingerprints that disagree about how the preimage is rendered must not be

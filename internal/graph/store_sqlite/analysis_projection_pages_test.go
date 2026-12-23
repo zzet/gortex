@@ -13,7 +13,6 @@ import (
 
 	"github.com/stretchr/testify/require"
 
-	"github.com/zzet/gortex/internal/analysis"
 	"github.com/zzet/gortex/internal/graph"
 )
 
@@ -75,6 +74,10 @@ func TestAnalysisProjectionParkedConsumerReleasesSnapshot(t *testing.T) {
 	}
 }
 
+// PacedLeidenScan runs the paced community detection over s. The external test
+// package sets it, because the analysis package depends on this one.
+var PacedLeidenScan func(s *Store, editing func() bool)
+
 // Exercise the actual Leiden Tick/Pace park, rather than only a stand-in
 // blocking callback. The second predicate call witnesses entry into park().
 func TestPacedLeidenReleasesSQLiteSnapshotWhileParked(t *testing.T) {
@@ -89,12 +92,12 @@ func TestPacedLeidenReleasesSQLiteSnapshotWhileParked(t *testing.T) {
 	editing.Store(true)
 	var checks atomic.Int32
 	parked, done := make(chan struct{}), make(chan struct{})
-	pace := analysis.NewPace(func() bool {
+	editingNow := func() bool {
 		if checks.Add(1) == 2 {
 			close(parked)
 		}
 		return editing.Load()
-	})
+	}
 	defer func() {
 		editing.Store(false)
 		select {
@@ -105,7 +108,7 @@ func TestPacedLeidenReleasesSQLiteSnapshotWhileParked(t *testing.T) {
 	}()
 	go func() {
 		defer close(done)
-		analysis.DetectCommunitiesLeidenIncrementalPaced(s, nil, pace)
+		PacedLeidenScan(s, editingNow)
 	}()
 	select {
 	case <-parked:
