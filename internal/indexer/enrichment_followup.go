@@ -35,6 +35,11 @@ import (
 // one rule. A view counts a deferred layer satisfied when a complete layer
 // above it covers its paths (graphview.followupSatisfied).
 //
+// An edit that enriches in its own build owes the same debt when its Go pass
+// was cut short (unfinishedGoPassReason). It then schedules a follow-up even
+// with GORTEX_ENRICHMENT_FOLLOWUP off, and the checkout's edits defer their
+// enrichment until that debt is paid.
+//
 // No edit waits for a follow-up: the follow-up takes the build lane at
 // background priority and yields to the checkout's foreground work
 // (yieldToForeground); an edit that arrives while it builds cancels it, and
@@ -106,8 +111,10 @@ type enrichmentFollowup struct {
 	// contractDemandAt records owned attempt deferral for this checkout,
 	// separately from byte movement. It lasts until a follow-up pays its debt.
 	contractDemandAt time.Time
-	// recoveredDebt is restored from persisted deferred producer rows when
-	// a route is reused after restart, without inventing a cancellation cause.
+	// recoveredDebt is set when a build that ran its enrichment still owes it
+	// (noteOwedEnrichment), and restored from persisted deferred producer rows
+	// when a route is reused after restart, without inventing a cancellation
+	// cause.
 	recoveredDebt bool
 
 	// quiet is a test seam: the quiet interval (<0: none, 0: the default).
@@ -146,7 +153,8 @@ type derivedDebtLayer struct {
 // derivedDebt is the debt of a routed chain, per producer, bottom-up:
 //
 //	debt[p] = debt[p] − deleted(g)   always (a removed file owes nothing)
-//	debt[p] = debt[p] − covered(g)   when g records p complete
+//	debt[p] = debt[p] − covered(g)   when g records p complete, or failed in a
+//	                                 way a retry would repeat
 //	debt[p] = debt[p] ∪ covered(g)   when g records p incomplete with the token
 //	debt[p] unchanged                otherwise (no row, or incomplete for good)
 //
@@ -167,7 +175,8 @@ func derivedDebt(layers []derivedDebtLayer) map[graphview.CapabilityID]DerivedDe
 				continue
 			}
 			switch {
-			case row.State == store_sqlite.ProducerStateComplete:
+			case row.State == store_sqlite.ProducerStateComplete,
+				row.State == store_sqlite.ProducerStateIncomplete && row.Reason == graphview.ReasonGoTypecheckFailed:
 				for _, p := range g.covered {
 					delete(owed, p)
 				}
@@ -326,10 +335,16 @@ func (c *CheckoutCoordinator) recoverEnrichmentDebt(ctx context.Context) {
 		return
 	}
 	if debt, _, err := c.PendingDerived(ctx); err == nil && len(debt) > 0 {
-		c.followup.mu.Lock()
-		c.followup.recoveredDebt = true
-		c.followup.mu.Unlock()
+		c.noteOwedEnrichment()
 	}
+}
+
+// noteOwedEnrichment records that the checkout owes a follow-up although no
+// setting or movement defers its enrichment.
+func (c *CheckoutCoordinator) noteOwedEnrichment() {
+	c.followup.mu.Lock()
+	c.followup.recoveredDebt = true
+	c.followup.mu.Unlock()
 }
 
 func (c *CheckoutCoordinator) resumeEnrichmentAfterCycle(ctx context.Context, out CheckoutCycle) {

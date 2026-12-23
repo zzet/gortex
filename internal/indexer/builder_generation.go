@@ -7,6 +7,7 @@ import (
 	"io"
 	"path"
 	"reflect"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -386,6 +387,9 @@ type EnrichmentOutcome struct {
 	// compiler state after the pass returned (started, running, warm, or
 	// why not); nil when the build did not ask.
 	CompilerWarmup map[string]string
+	// GoPass is how the selected Go provider's pass ended: the evidence behind
+	// graph.semantic, which Ran cannot give (semantic.GoPassState).
+	GoPass semantic.GoPassState
 	// readWorkingCopy reports that a provider was handed the working copy:
 	// it may have read the changed files from disk after the parse
 	// (buildContentProof.noteUnscopedReader).
@@ -1396,7 +1400,7 @@ func (b *SparseGenerationBuilder) runEnrichment(
 			Compiler:         scope,
 		})
 	}()
-	out.Compiler = pass.Compiler
+	out.Compiler, out.GoPass = pass.Compiler, pass.GoPass
 	// After the pass, never before it: the warm-up yields to compiler loads,
 	// so starting it ahead of this build's own load would only be preempted.
 	if ctx.Err() == nil {
@@ -3976,9 +3980,10 @@ func (s *fileSetSource) Walk(ctx context.Context, fn func(source.FileMeta) error
 //
 // A working-tree build that deferred its enrichment owes it to the follow-up
 // (incomplete, with the token); the follow-up, and a build whose enrichment
-// ran inline, declare it complete for the paths they cover. A committed
-// tree's build declares what its own stage did, or, on a dedicated base's
-// copy route, what the corpus it copied carried.
+// ran inline, declare it complete for the paths they cover, unless a Go pass
+// they needed did not finish (unfinishedGoPassReason). A committed tree's
+// build declares what its own stage did, or, on a dedicated base's copy
+// route, what the corpus it copied carried.
 func (b *SparseGenerationBuilder) semanticProducerRow(req BuildRequest, report *BuildReport) (store_sqlite.ProducerCompleteness, bool) {
 	incomplete := func(reason string) (store_sqlite.ProducerCompleteness, bool) {
 		return store_sqlite.ProducerCompleteness{
@@ -3991,6 +3996,7 @@ func (b *SparseGenerationBuilder) semanticProducerRow(req BuildRequest, report *
 		Producer: string(graphview.CapSemantic),
 		State:    store_sqlite.ProducerStateComplete,
 	}
+	unfinished := unfinishedGoPassReason(report.Enrichment.GoPass, req.followup)
 	switch {
 	case !enrichesWorkingCopy(req.Identity):
 		return incomplete("a committed tree no checkout holds is not type-checked")
@@ -4012,12 +4018,51 @@ func (b *SparseGenerationBuilder) semanticProducerRow(req BuildRequest, report *
 		return incomplete(req.committedTypes.reason)
 	case req.deferEnrichment:
 		return incomplete(graphview.ReasonDeferredToFollowup)
+	case unfinished != "":
+		return incomplete(unfinished)
 	case req.followup || len(report.Enrichment.Ran) > 0:
 		return complete, true
 	case !report.Enrichment.Requested:
 		return incomplete("the build ran no type checker's stage")
 	}
 	return incomplete("the type checker's stage did not run: " + enrichmentReason(report.Enrichment))
+}
+
+// unfinishedGoPassReason is why a working-tree build whose Go pass ended as
+// pass has no complete graph.semantic, empty when that pass finished or none
+// was needed. Only a pass that a retry can finish is owed to the follow-up.
+func unfinishedGoPassReason(pass semantic.GoPassState, followup bool) string {
+	switch pass {
+	case semantic.GoPassCanceled:
+		return graphview.ReasonDeferredToFollowup
+	case semantic.GoPassTimedOut:
+		// The follow-up is the retry: it runs once the checkout is quiet. If it
+		// runs out of time too, another one would, and owing the paths again
+		// would defer every later edit behind follow-ups that never pay.
+		if followup {
+			return graphview.ReasonGoTypecheckFailed
+		}
+		return graphview.ReasonDeferredToFollowup
+	case semantic.GoPassRefused:
+		// A follow-up that was not admitted has paid nothing. An edit's own
+		// build asks for a slot again with the next edit.
+		if followup {
+			return graphview.ReasonDeferredToFollowup
+		}
+		return "the workspace cap refused the Go type checker's pass"
+	case semantic.GoPassFailed:
+		return graphview.ReasonGoTypecheckFailed
+	}
+	return ""
+}
+
+// owesSemantic reports whether the build recorded graph.semantic as owed to
+// the follow-up.
+func (r *BuildReport) owesSemantic() bool {
+	return slices.ContainsFunc(r.Producers, func(row store_sqlite.ProducerCompleteness) bool {
+		return row.Producer == string(graphview.CapSemantic) &&
+			row.State == store_sqlite.ProducerStateIncomplete && row.Reason == graphview.ReasonDeferredToFollowup
+	})
 }
 
 // measurePrepublish runs a build's pre-publish check and records its CPU,
