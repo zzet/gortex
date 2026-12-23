@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"iter"
+	"maps"
 	"reflect"
 	"testing"
 	"testing/synctest"
@@ -19,10 +20,12 @@ import (
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
 )
 
-// impactReadStore calls before ahead of every graph read of a change impact.
+// impactReadStore calls before ahead of every graph read of a change impact,
+// and walk ahead of every edge read of its walk.
 type impactReadStore struct {
 	*store_sqlite.Store
 	before func()
+	walk   func()
 }
 
 func (s *impactReadStore) GetNode(id string) *graph.Node {
@@ -72,6 +75,7 @@ func (s *impactReadStore) NodesByKind(kind graph.NodeKind) iter.Seq[*graph.Node]
 
 func (s *impactReadStore) ReadImpactEdges(ctx context.Context, ids []string, q graph.ImpactEdgeQuery) (graph.ImpactEdgeBatch, error) {
 	s.before()
+	s.walk()
 	return s.Store.ReadImpactEdges(ctx, ids, q)
 }
 
@@ -84,6 +88,8 @@ type impactLimitFixture struct {
 	inside   bool // the handler is running
 	reads    int
 	slowRead int
+	slowWalk bool
+	loads    int   // registry loads
 	loadErr  error // returned by a registry load instead of its rows
 }
 
@@ -102,7 +108,11 @@ func newImpactLimitFixture(t *testing.T, withContracts bool, args map[string]any
 		[]*graph.Node{{ID: "repo/types.go::Response", Name: "Response", Kind: graph.KindType, FilePath: "repo/types.go", RepoPrefix: "repo", WorkspaceID: "ws", ProjectID: "project"}},
 		[]*graph.Edge{{From: "repo/caller.go::InvokeCaller", To: "repo/gone.go::Gone", Kind: graph.EdgeCalls, FilePath: "repo/caller.go"}},
 	)
-	f.srv.graph = &impactReadStore{Store: f.store, before: f.read}
+	f.srv.graph = &impactReadStore{Store: f.store, before: f.read, walk: func() {
+		if f.slowWalk {
+			time.Sleep(4 * time.Second)
+		}
+	}}
 	if withContracts {
 		f.publish(t, nil, "", "/current")
 		runtime := (&contractRuntimeFake{t: t}).runtime()
@@ -113,6 +123,7 @@ func newImpactLimitFixture(t *testing.T, withContracts bool, args map[string]any
 		}
 		f.srv.SetContractAnalysisRuntime(runtime)
 		f.srv.contractRegistries.load = func(ctx context.Context, reader graph.Reader, opts contracts.RegistryLoadOptions) (*contracts.Registry, error) {
+			f.loads++
 			f.read()
 			if f.loadErr != nil {
 				return nil, f.loadErr
@@ -135,9 +146,10 @@ func (f *impactLimitFixture) read() {
 }
 
 func (f *impactLimitFixture) impact(ctx context.Context, slowRead int) (*mcplib.CallToolResult, error) {
-	f.reads, f.slowRead = 0, slowRead
+	f.reads, f.loads, f.slowRead = 0, 0, slowRead
 	f.srv.contractRegistries.entries = nil // every request loads its registry
-	return f.request(ctx, "explain_change_impact", f.args, func(ctx context.Context, req mcplib.CallToolRequest) (*mcplib.CallToolResult, error) {
+	// Cloned: the request takes required_capabilities out of its arguments.
+	return f.request(ctx, "explain_change_impact", maps.Clone(f.args), func(ctx context.Context, req mcplib.CallToolRequest) (*mcplib.CallToolResult, error) {
 		f.inside = true
 		defer func() { f.inside = false }()
 		return f.srv.handleEnhancedChangeImpact(ctx, req)
@@ -145,7 +157,8 @@ func (f *impactLimitFixture) impact(ctx context.Context, slowRead int) (*mcplib.
 }
 
 // The tool's own limit shortens its answer, whichever read it runs out in:
-// the answer is marked partial, and is never the bare deadline error.
+// the answer is marked partial, and is never the bare deadline error. A call
+// that requires contracts is refused instead, with an error it can retry.
 func TestChangeImpactLimitAtAnyReadShortensTheAnswer(t *testing.T) {
 	// The process-wide idle-heap release would outlive the bubble.
 	t.Setenv("GORTEX_DAEMON_MEMRELEASE", "0")
@@ -153,26 +166,27 @@ func TestChangeImpactLimitAtAnyReadShortensTheAnswer(t *testing.T) {
 		name      string
 		contracts bool
 		args      map[string]any
+		refused   bool
 	}{
 		{name: "core"},
 		{name: "optional contracts", contracts: true},
-		{name: "required contracts", contracts: true, args: map[string]any{"required_capabilities": []any{"graph.contracts"}}},
+		{name: "required contracts", contracts: true, args: map[string]any{"required_capabilities": []any{"graph.contracts"}}, refused: true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				f := newImpactLimitFixture(t, test.contracts, test.args)
-				answer := func(slowRead int) map[string]any {
+				call := func(slowRead int) (map[string]any, bool) {
 					result, err := f.impact(t.Context(), slowRead)
 					require.NoError(t, err)
 					text := viewResultText(t, result)
-					require.False(t, result.IsError, "limit at read %d: %s", slowRead, text)
 					var payload map[string]any
-					require.NoError(t, json.Unmarshal([]byte(text), &payload), text)
+					require.NoError(t, json.Unmarshal([]byte(text), &payload), "limit at read %d: %s", slowRead, text)
 					delete(payload, "barrier_wait_ms")
-					return payload
+					return payload, result.IsError
 				}
 
-				full := answer(0)
+				full, refused := call(0)
+				require.False(t, refused, "%v", full)
 				require.Equal(t, true, full["complete"], "%v", full)
 				require.Equal(t, float64(1), full["total_affected"], "%v", full)
 				if test.contracts {
@@ -181,20 +195,49 @@ func TestChangeImpactLimitAtAnyReadShortensTheAnswer(t *testing.T) {
 
 				reads, limited := f.reads, false
 				for slowRead := 1; slowRead <= reads; slowRead++ {
-					payload := answer(slowRead)
+					payload, refused := call(slowRead)
 					if !limited && reflect.DeepEqual(payload, full) {
 						continue // the limit starts after the first reads
 					}
 					limited = true
+					require.Equal(t, test.refused, refused, "limit at read %d of %d: %v", slowRead, reads, payload)
+					if refused {
+						require.Equal(t, "required_capability_incomplete", payload["error_code"], "limit at read %d of %d: %v", slowRead, reads, payload)
+						require.Equal(t, true, payload["retriable"], "limit at read %d of %d: %v", slowRead, reads, payload)
+						require.Equal(t, map[string]any{"capability": "graph.contracts", "state": "incomplete", "reason": "deadline_exceeded"},
+							payload["data"], "limit at read %d of %d: %v", slowRead, reads, payload)
+						continue
+					}
 					require.Equal(t, true, payload["truncated"], "limit at read %d of %d: %v", slowRead, reads, payload)
 					require.Equal(t, false, payload["complete"], "limit at read %d of %d: %v", slowRead, reads, payload)
 					require.NotContains(t, payload, "unresolved_ids", "limit at read %d of %d", slowRead, reads)
 				}
 				require.True(t, limited, "no read ran under the limit")
-				require.Equal(t, full, answer(0), "a shortened answer changed the next one")
+				again, _ := call(0)
+				require.Equal(t, full, again, "a shortened answer changed the next one")
 			})
 		})
 	}
+}
+
+// The limit can run out in the walk, before the contract section starts. The
+// changed symbol is still known: only what the walk reached is partial.
+func TestChangeImpactLimitInTheWalkKeepsTheChangedSymbolKnown(t *testing.T) {
+	t.Setenv("GORTEX_DAEMON_MEMRELEASE", "0")
+	synctest.Test(t, func(t *testing.T) {
+		f := newImpactLimitFixture(t, true, map[string]any{"ids": "repo/handler.go::Handle"})
+		f.slowWalk = true
+		result, err := f.impact(t.Context(), 0)
+		require.NoError(t, err)
+		text := viewResultText(t, result)
+		require.False(t, result.IsError, text)
+		var payload map[string]any
+		require.NoError(t, json.Unmarshal([]byte(text), &payload), text)
+		require.Zero(t, f.loads, "the contract section was reached")
+		require.Equal(t, true, payload["truncated"], text)
+		require.Equal(t, false, payload["complete"], text)
+		require.NotContains(t, payload, "unresolved_ids", text)
+	})
 }
 
 // Only the limit is forgiven: analysis that could not be read for another

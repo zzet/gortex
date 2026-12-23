@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 
@@ -238,7 +239,11 @@ func assemblePRReviewVerify(pre *precomputedPRReviewVerify, kept []analysis.Chan
 		merged.CheckedCallers += res.CheckedCallers
 		merged.CheckedImpls += res.CheckedImpls
 		merged.ReturnUsage = append(merged.ReturnUsage, res.ReturnUsage...)
-		merged.Errors = append(merged.Errors, res.Errors...)
+		for _, e := range res.Errors {
+			if !slices.Contains(merged.Errors, e) {
+				merged.Errors = append(merged.Errors, e)
+			}
+		}
 		for _, v := range res.Violations {
 			k := vKey{symbolID: v.SymbolID, kind: v.Kind, description: v.Description}
 			if _, dup := seenViol[k]; !dup {
@@ -512,8 +517,7 @@ func (s *Server) handlePRReviewContext(ctx context.Context, req mcp.CallToolRequ
 					applyCriticalImpactLowerBound(&out, "blast radius CRITICAL (verified lower bound; revalidation limit reached after repeated concurrent drift)")
 				}
 				if s.hasGuardRules(curIDs) || !s.architecture.IsEmpty() {
-					guards := s.evaluateGuards(reader, curIDs)
-					guards = append(guards, analysis.EvaluateArchitecture(reader, s.architecture, curIDs)...)
+					guards := s.evaluateGuardRules(reader, curIDs)
 					out.Guards = guards
 					out.Gates = append(out.Gates, prReviewGuardGate(guards))
 				}
@@ -764,8 +768,7 @@ func (s *Server) populatePRReviewSections(
 
 	// --- guards gate (architecture + co-change / boundary rules) ---
 	if len(ids) > 0 && (s.hasGuardRules(ids) || !s.architecture.IsEmpty()) {
-		guards := s.evaluateGuards(reader, ids)
-		guards = append(guards, analysis.EvaluateArchitecture(reader, s.architecture, ids)...)
+		guards := s.evaluateGuardRules(reader, ids)
 		out.Guards = guards
 		out.Gates = append(out.Gates, prReviewGuardGate(guards))
 	}

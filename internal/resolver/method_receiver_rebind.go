@@ -71,6 +71,91 @@ func (r *Resolver) rebindGoMethodReceivers() {
 	r.rebindMemberOf(typesIdx, memberOf)
 }
 
+// rebindGoMethodReceiversForFiles rebinds the receivers of the files' methods
+// and reports whether the backend did it in one batch.
+func (r *Resolver) rebindGoMethodReceiversForFiles(paths []string) (batched bool) {
+	if r.passReindexMaxWait == 0 {
+		if rebinder, ok := r.graph.(graph.GoMethodReceiverBatchRebinder); ok {
+			_, err := rebinder.RebindGoMethodReceiversForFiles(paths)
+			if err == nil {
+				return true
+			}
+			r.logger.Warn("resolver: backend batch Go receiver rebind failed; using cached fallback", zap.Error(err))
+		}
+	}
+	for _, path := range paths {
+		if r.writeRefused() {
+			break
+		}
+		r.rebindGoMethodReceiversForFile(path)
+	}
+	return false
+}
+
+// rebindFrontierGoReceivers is the receiver rebind for a save that leaves no
+// reference to resolve and so skips the attribution passes. A receiver that
+// still names a type its own file does not declare is no pending reference:
+// it is looked for here, in the rows the caller has already read, and only
+// the files holding one are rebound.
+func (r *Resolver) rebindFrontierGoReceivers(frontier incrementalFileFrontier) {
+	var paths []string
+	repos := make(map[string]struct{}, 1)
+	for _, path := range frontier.paths {
+		nodes := frontier.nodesByFile[path]
+		if !hasUnboundGoReceiver(path, nodes, frontier.outByNode) {
+			continue
+		}
+		paths = append(paths, path)
+		for _, n := range nodes {
+			if n != nil {
+				repos[n.RepoPrefix] = struct{}{}
+			}
+		}
+	}
+	if len(paths) == 0 {
+		return
+	}
+	// Only the fallback for stores without the batch rebind reads the
+	// package's files from the directory index.
+	prefixes := make([]string, 0, len(repos))
+	for prefix := range repos {
+		prefixes = append(prefixes, prefix)
+	}
+	indexes := newPendingFrontierPassIndexes(r)
+	r.buildPendingDirIndex = func() { indexes.ensureDir(prefixes) }
+	defer r.clearDirIndexes()
+	r.rebindGoMethodReceiversForFiles(paths)
+}
+
+// hasUnboundGoReceiver reports whether a Go method of the file is a member of
+// a type the extractor placed in the file and the file does not declare.
+func hasUnboundGoReceiver(path string, nodes []*graph.Node, outByNode map[string][]*graph.Edge) bool {
+	var declared map[string]struct{}
+	declares := func(id string) bool {
+		if declared == nil {
+			declared = make(map[string]struct{}, len(nodes))
+			for _, n := range nodes {
+				if n != nil {
+					declared[n.ID] = struct{}{}
+				}
+			}
+		}
+		_, ok := declared[id]
+		return ok
+	}
+	for _, n := range nodes {
+		if n == nil || n.Kind != graph.KindMethod || n.Language != "go" {
+			continue
+		}
+		for _, e := range outByNode[n.ID] {
+			if e != nil && e.Kind == graph.EdgeMemberOf && strings.HasPrefix(e.To, path+"::") && !declares(e.To) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // rebindGoMethodReceiversForFile is the single-file scope of
 // rebindGoMethodReceivers. A Go method's receiver type lives in the same
 // package (directory) as the method, and only the edited file's methods

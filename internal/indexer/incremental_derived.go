@@ -253,6 +253,7 @@ func (mi *MultiIndexer) runIncrementalDerivedPassesWithPriorTopologyHeld(
 	if len(prefixSet) == 0 {
 		return report
 	}
+	merged = merged.rederiveUncovered(mi.graph, prior)
 	report.Repos = len(prefixSet)
 	report.Files = len(merged.Files)
 	report.TypeIDs = len(merged.TypeIDs)
@@ -320,12 +321,13 @@ func (mi *MultiIndexer) runIncrementalDerivedPassesWithPriorTopologyHeld(
 	// masks the lower copy and the rows are lost.
 	if !merged.Flags.Has(DerivedInvalidatesDeclarations) && republishHierarchy && len(prior.hierarchy) > 0 {
 		phase := time.Now()
-		mi.graph.AddBatch(nil, prior.hierarchy)
+		hierarchy := prior.hierarchyNow(mi.graph)
+		mi.graph.AddBatch(nil, hierarchy)
 		report.HierarchyRepublished = len(prior.hierarchy)
 		// The prior rows of a store indexed by an earlier version can hold
 		// implements guesses for languages that implement by declaration;
 		// republishing must not keep them alive.
-		resolver.New(mi.graph).DropDeclaredLanguageGuesses(prior.hierarchy)
+		resolver.New(mi.graph).DropDeclaredLanguageGuesses(hierarchy)
 		report.HierarchyMs += time.Since(phase).Milliseconds()
 	} else if merged.Flags.Has(DerivedInvalidatesDeclarations) && len(merged.TypeIDs) > 0 && republishHierarchy {
 		// The files' hierarchy is as it was, so the inference would land
@@ -334,8 +336,9 @@ func (mi *MultiIndexer) runIncrementalDerivedPassesWithPriorTopologyHeld(
 		// interfaces.
 		phase := time.Now()
 		if len(prior.hierarchy) > 0 {
-			mi.graph.AddBatch(nil, prior.hierarchy)
-			resolver.New(mi.graph).DropDeclaredLanguageGuesses(prior.hierarchy)
+			hierarchy := prior.hierarchyNow(mi.graph)
+			mi.graph.AddBatch(nil, hierarchy)
+			resolver.New(mi.graph).DropDeclaredLanguageGuesses(hierarchy)
 		}
 		report.HierarchyRepublished = len(prior.hierarchy)
 		report.HierarchyMs += time.Since(phase).Milliseconds()
@@ -364,6 +367,13 @@ func (mi *MultiIndexer) runIncrementalDerivedPassesWithPriorTopologyHeld(
 	notePassFaults("prelude")
 	phase := time.Now()
 	retargeted := mi.drainRetargetedTestCallFiles(prefixSet)
+	// A re-parsed test file lost its tests rows with the eviction, also when
+	// the save changed nothing they are derived from.
+	for _, file := range merged.structuralFiles {
+		if looksLikeTestPath(file) {
+			retargeted = appendUniqueSorted(retargeted, file)
+		}
+	}
 	if merged.Flags.Has(DerivedInvalidatesRuntime) || merged.Flags.Has(DerivedInvalidatesTests) {
 		files := merged.Files
 		if len(files) > 0 && len(retargeted) > 0 {

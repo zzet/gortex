@@ -114,6 +114,9 @@ func (s *Store) finishMovesLocked(moves []graph.EdgeReindex, done appliedMoves) 
 type replacedRows struct {
 	nodes map[string]*graph.Node
 	edges []*graph.Edge
+	// standing are the unresolved ones among edges that other files record and
+	// that the replacement restates exactly as stored.
+	standing map[*graph.Edge]struct{}
 
 	edgesRemoved int
 }
@@ -123,8 +126,8 @@ type replacedRows struct {
 // already present, so a stale row has to change here). An edge whose call site
 // only moved to another line has its line updated: that touches the indexes
 // over line instead of every index of the table.
-func (s *Store) replaceOutgoingEdgesTx(ctx context.Context, tx *sql.Tx, scopedNodes string, edgeArgs []any, next []*graph.Edge, kept *replacedRows) error {
-	return s.replaceEdgesTx(ctx, tx, `from_id IN (`+scopedNodes+`) AND view_gen = ?`, edgeArgs, nil, next, kept)
+func (s *Store) replaceOutgoingEdgesTx(ctx context.Context, tx *sql.Tx, paths []string, scopedNodes string, edgeArgs []any, next []*graph.Edge, kept *replacedRows) error {
+	return s.replaceEdgesTx(ctx, tx, paths, `from_id IN (`+scopedNodes+`) AND view_gen = ?`, edgeArgs, nil, next, kept)
 }
 
 // replaceDetachedEdgesTx does the same for the edges recorded in the files
@@ -136,11 +139,11 @@ func (s *Store) replaceDetachedEdgesTx(ctx context.Context, tx *sql.Tx, paths []
 	if !ok {
 		return errors.New("store_sqlite: invalid replacement paths")
 	}
-	return s.replaceEdgesTx(ctx, tx, `file_path IN (SELECT value FROM json_each(?)) AND +view_gen = ?`, []any{pathsJSON, s.viewGen},
+	return s.replaceEdgesTx(ctx, tx, paths, `file_path IN (SELECT value FROM json_each(?)) AND +view_gen = ?`, []any{pathsJSON, s.viewGen},
 		func(from string) bool { return strings.Contains(from, graph.UnresolvedMarker) || graph.IsStub(from) }, next, kept)
 }
 
-func (s *Store) replaceEdgesTx(ctx context.Context, tx *sql.Tx, where string, whereArgs []any, from func(string) bool, next []*graph.Edge, kept *replacedRows) error {
+func (s *Store) replaceEdgesTx(ctx context.Context, tx *sql.Tx, paths []string, where string, whereArgs []any, from func(string) bool, next []*graph.Edge, kept *replacedRows) error {
 	rows, err := tx.QueryContext(ctx, `SELECT id, `+lookupEdgeCols+` FROM edges WHERE `+where, whereArgs...)
 	if err != nil {
 		return err
@@ -196,9 +199,10 @@ func (s *Store) replaceEdgesTx(ctx context.Context, tx *sql.Tx, where string, wh
 	}
 
 	var write edgeRowWrites
-	for _, g := range groups {
+	for key, g := range groups {
 		slices.SortFunc(g.stored, func(a, b storedEdgeRow) int { return cmp.Compare(a.id, b.id) })
 		into := g.assign()
+		foreign := !slices.Contains(paths, key.filePath)
 		taken := make([]bool, len(g.stored))
 		for i, at := range into {
 			if at < 0 {
@@ -206,6 +210,13 @@ func (s *Store) replaceEdgesTx(ctx context.Context, tx *sql.Tx, where string, wh
 			}
 			taken[at] = true
 			kept.edges = append(kept.edges, g.next[i].receiptEdge)
+			if foreign && graph.IsUnresolvedTarget(g.next[i].key.toID) &&
+				slices.ContainsFunc(g.stored, func(r storedEdgeRow) bool { return equalSQLiteReindexRows(r.row, g.next[i]) }) {
+				if kept.standing == nil {
+					kept.standing = make(map[*graph.Edge]struct{})
+				}
+				kept.standing[g.next[i].receiptEdge] = struct{}{}
+			}
 			write.put(g.stored[at], g.next[i], stated)
 		}
 		for at, r := range g.stored {
@@ -507,12 +518,19 @@ WHERE id IN (SELECT value FROM json_each(?)) AND view_gen = ?`, unsigned, s.view
 
 // recordReceipt describes the rows left in place as the batch would have
 // described writing them: it finds them present and records nothing, but
-// every reader of a receipt treats a re-derived file as rewritten.
+// every reader of a receipt treats a re-derived file as rewritten. A standing
+// edge is the exception: its file was not re-derived, so an unresolved target
+// it had before is no reason to resolve that whole file again. A definition
+// the replacement adds binds it by name.
 func (k replacedRows) recordReceipt(delta *sqliteMutationReceiptAccumulator) {
 	for _, n := range k.nodes {
 		recordSQLiteAddedNode(delta, n)
 	}
 	for _, e := range k.edges {
+		if _, ok := k.standing[e]; ok {
+			describeSQLiteEdge(delta, e, e.FilePath)
+			continue
+		}
 		recordSQLiteAddedEdge(delta, e, e.FilePath)
 	}
 }

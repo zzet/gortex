@@ -66,24 +66,7 @@ func (r *Resolver) runFileAttributionPassesForFilesLocked(frontier incrementalFi
 	// when the graph counts them, the rest of its wall being outside them.
 	readsBefore, readWallBefore := fileNodeReadStats(r.graph)
 	rebindStarted := time.Now()
-	rebound := false
-	if r.passReindexMaxWait == 0 {
-		if rebinder, ok := r.graph.(graph.GoMethodReceiverBatchRebinder); ok {
-			if _, err := rebinder.RebindGoMethodReceiversForFiles(frontier.paths); err == nil {
-				rebound = true
-			} else {
-				r.logger.Warn("resolver: backend batch Go receiver rebind failed; using cached fallback", zap.Error(err))
-			}
-		}
-	}
-	if !rebound {
-		for _, path := range frontier.paths {
-			if r.writeRefused() {
-				return
-			}
-			r.rebindGoMethodReceiversForFile(path)
-		}
-	}
+	rebound := r.rebindGoMethodReceiversForFiles(frontier.paths)
 	legs.lap("rebind_receivers")
 	{
 		wall := time.Since(rebindStarted)
@@ -129,6 +112,12 @@ func (r *Resolver) runFileAttributionPassesForFilesLocked(frontier incrementalFi
 	// before the builtin and external materialisation passes inspect them.
 	r.flushIncrementalAttributionReindexes()
 	legs.lap("flush")
+	if r.writeRefused() {
+		return
+	}
+
+	r.mergeCSharpPartialTypesForFiles(frontier.nodesByFile)
+	legs.lap("csharp_partials")
 	if r.writeRefused() {
 		return
 	}
