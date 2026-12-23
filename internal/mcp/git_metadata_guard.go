@@ -12,6 +12,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/mark3labs/mcp-go/mcp"
 	"github.com/zzet/gortex/internal/pathkey"
 	"github.com/zzet/gortex/internal/platform"
 )
@@ -453,7 +454,46 @@ func mutationLockError(op string, err error) string {
 	if errors.Is(err, errGitMetadataMutation) || errors.Is(err, errAgentConfigMutation) {
 		return err.Error()
 	}
+	if errors.Is(err, errMutationLockBusy) {
+		return op + " refused: " + err.Error()
+	}
 	return op + " cancelled while waiting for exclusive file access: " + err.Error()
+}
+
+// mutationLockBusyResult returns the typed, retriable error result when err is
+// a busy-lock refusal, or nil for any other lock failure.
+func mutationLockBusyResult(op string, err error) *mcp.CallToolResult {
+	var busy *mutationLockBusyError
+	if !errors.As(err, &busy) {
+		return nil
+	}
+	data := map[string]any{
+		"operation":        busy.holder.operationLabel(),
+		"mutation_id":      busy.holder.mutationIDLabel(),
+		"held_for":         formatHoldDuration(busy.elapsed),
+		"max_hold":         formatHoldDuration(busy.holder.MaxHold),
+		"disk_status":      mutationDiskNotApplied,
+		"delivery_unknown": false,
+	}
+	if busy.diskWriteInFlight {
+		data["disk_write_in_flight"] = true
+	}
+	return NewStructuredErrorResult(StructuredError{
+		ErrorCode: ErrCodeFileLockBusy,
+		Message:   mutationLockError(op, err),
+		Retriable: true,
+		Data:      data,
+	})
+}
+
+// mutationLockToolResult formats an acquireMutationPaths failure for a tool
+// response: busy-lock refusals return a typed retriable StructuredError, while
+// wait cancellations and policy refusals keep their plain text error shape.
+func mutationLockToolResult(op string, err error) *mcp.CallToolResult {
+	if busy := mutationLockBusyResult(op, err); busy != nil {
+		return busy
+	}
+	return mcp.NewToolResultError(mutationLockError(op, err))
 }
 
 // userConfigTarget reports whether path lies in the user's Gortex config

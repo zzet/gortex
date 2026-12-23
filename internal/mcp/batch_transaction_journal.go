@@ -419,6 +419,7 @@ func (s *Server) recoverBatchTransaction(ctx context.Context, state *batchTransa
 	}
 	recoveryCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
 	defer cancel()
+	recoveryCtx = s.withMutationLockMeta(recoveryCtx, "batch_recovery", receipt.TransactionID)
 	recoveryCtx, release, err := acquireMutationPaths(recoveryCtx, paths)
 	if err != nil {
 		s.finishBatchTransaction(state, receipt, "recovery_conflict", "conflict", "not_started", "could not acquire recovery locks: "+err.Error())
@@ -472,6 +473,13 @@ func (s *Server) recoverBatchTransaction(ctx context.Context, state *batchTransa
 			state.publish(receipt, true)
 			return
 		}
+		leaveDiskCommit, fenceErr := enterMutationDiskCommit(recoveryCtx)
+		if fenceErr != nil {
+			receipt.Error = fenceErr.Error()
+			state.publish(receipt, true)
+			return
+		}
+		defer leaveDiskCommit()
 		status, rollbackErr := s.rollbackBatchReceipt(receipt, recoveryCtx)
 		receipt.Recovered = true
 		message := "recovered interrupted mixed commit by restoring original bytes"

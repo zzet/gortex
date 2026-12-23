@@ -12,6 +12,8 @@ import (
 	"sync/atomic"
 	"time"
 
+	"go.uber.org/zap"
+
 	"github.com/zzet/gortex/internal/daemon"
 	"github.com/zzet/gortex/internal/indexer"
 	"github.com/zzet/gortex/internal/pathkey"
@@ -25,6 +27,12 @@ const (
 )
 
 var mutationReceiptSequence = epochMutationSequence()
+var mutationLockSequence atomic.Uint64
+
+var (
+	errMutationLockBusy          = errors.New("exclusive file lock busy: held past half its max hold")
+	errMutationLockForcedRelease = errors.New("exclusive file lock forcibly released after exceeding maximum hold time")
+)
 
 // mutationPathLocks serializes read-modify-write tool calls per on-disk path.
 // MCP requests can run concurrently, and atomic rename only makes each write
@@ -37,8 +45,369 @@ var mutationPathLocks = struct {
 }{byPath: make(map[string]*mutationPathLock)}
 
 type mutationPathLock struct {
-	token chan struct{}
-	refs  int
+	mu      sync.Mutex
+	holder  *mutationLockLease
+	changed chan struct{}
+	refs    int
+}
+
+func (l *mutationPathLock) isHeld() bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.holder != nil
+}
+
+func (l *mutationPathLock) holderSnapshotLocked() mutationLockHolderSnapshot {
+	if l.holder == nil {
+		return mutationLockHolderSnapshot{}
+	}
+	return l.holder.snapshotLocked()
+}
+
+type mutationLockMetaKey struct{}
+
+type mutationLockMeta struct {
+	operation   string
+	mutationID  string
+	mutationSeq uint64
+	maxHold     time.Duration
+	logger      *zap.Logger
+	note        *mutationCommitNote
+}
+
+func mutationLockMetaFrom(ctx context.Context) mutationLockMeta {
+	meta, _ := ctx.Value(mutationLockMetaKey{}).(mutationLockMeta)
+	return meta
+}
+
+func (s *Server) withMutationLockMeta(ctx context.Context, operation, mutationID string) context.Context {
+	existing := mutationLockMetaFrom(ctx)
+	if (operation == "" || operation == existing.operation) && (mutationID == "" || mutationID == existing.mutationID) &&
+		(existing.logger != nil || s == nil || s.logger == nil) &&
+		(existing.note != nil || mutationCommitNoteFrom(ctx) == nil) && existing.maxHold > 0 {
+		return ctx
+	}
+	if operation != "" {
+		existing.operation = operation
+	}
+	if mutationID != "" {
+		existing.mutationID = mutationID
+		existing.mutationSeq = 0
+	}
+	if existing.logger == nil && s != nil && s.logger != nil {
+		existing.logger = s.logger
+	}
+	if existing.note == nil {
+		existing.note = mutationCommitNoteFrom(ctx)
+	}
+	if existing.maxHold <= 0 {
+		if timeout := s.toolCallTimeout(); timeout > 0 {
+			existing.maxHold = timeout
+		} else if deadline, ok := ctx.Deadline(); ok {
+			if remaining := time.Until(deadline); remaining > 0 {
+				existing.maxHold = remaining
+			}
+		}
+	}
+	return context.WithValue(ctx, mutationLockMetaKey{}, existing)
+}
+
+func (s *Server) withMutationLockMetaPreset(ctx context.Context, operation string, maxHold time.Duration, note *mutationCommitNote) context.Context {
+	existing := mutationLockMetaFrom(ctx)
+	if operation != "" {
+		existing.operation = operation
+	}
+	if existing.logger == nil && s != nil {
+		existing.logger = s.logger
+	}
+	if existing.note == nil {
+		existing.note = note
+	}
+	if existing.maxHold <= 0 {
+		existing.maxHold = maxHold
+	}
+	return context.WithValue(ctx, mutationLockMetaKey{}, existing)
+}
+
+func effectiveMutationLockMaxHold(ctx context.Context, meta mutationLockMeta, now time.Time) time.Duration {
+	maxHold := meta.maxHold
+	if deadline, ok := ctx.Deadline(); ok {
+		if remaining := deadline.Sub(now); remaining > 0 && (maxHold <= 0 || remaining < maxHold) {
+			maxHold = remaining
+		}
+	}
+	return maxHold
+}
+
+type mutationLockHolderSnapshot struct {
+	Operation   string
+	MutationID  string
+	MutationSeq uint64
+	AcquiredAt  time.Time
+	MaxHold     time.Duration
+}
+
+func (h mutationLockHolderSnapshot) operationLabel() string {
+	if h.Operation == "" {
+		return "unknown"
+	}
+	return h.Operation
+}
+
+func (h mutationLockHolderSnapshot) mutationIDLabel() string {
+	if h.MutationID != "" {
+		return h.MutationID
+	}
+	if h.MutationSeq > 0 {
+		return fmt.Sprintf("lock-%d", h.MutationSeq)
+	}
+	return "none"
+}
+
+func formatHoldDuration(d time.Duration) string {
+	if d < 0 {
+		d = 0
+	}
+	if d == 0 {
+		return "0s"
+	}
+	if d < time.Millisecond {
+		return d.Round(time.Microsecond).String()
+	}
+	if d < time.Second {
+		return d.Round(time.Millisecond).String()
+	}
+	return d.Round(10 * time.Millisecond).String()
+}
+
+type mutationLockWaitError struct {
+	err     error
+	holder  mutationLockHolderSnapshot
+	elapsed time.Duration
+}
+
+func (e *mutationLockWaitError) Error() string {
+	return fmt.Sprintf("%s (held by operation=%s mutation_id=%s for %s)",
+		e.err.Error(), e.holder.operationLabel(), e.holder.mutationIDLabel(), formatHoldDuration(e.elapsed))
+}
+
+func (e *mutationLockWaitError) Unwrap() error { return e.err }
+
+type mutationLockBusyError struct {
+	path              string
+	holder            mutationLockHolderSnapshot
+	elapsed           time.Duration
+	diskWriteInFlight bool
+}
+
+func (e *mutationLockBusyError) Error() string {
+	if e.diskWriteInFlight {
+		return fmt.Sprintf("%s; disk write in flight (operation=%s mutation_id=%s held_for=%s max_hold=%s)",
+			errMutationLockBusy.Error(), e.holder.operationLabel(), e.holder.mutationIDLabel(),
+			formatHoldDuration(e.elapsed), formatHoldDuration(e.holder.MaxHold))
+	}
+	return fmt.Sprintf("%s (operation=%s mutation_id=%s held_for=%s max_hold=%s)",
+		errMutationLockBusy.Error(), e.holder.operationLabel(), e.holder.mutationIDLabel(),
+		formatHoldDuration(e.elapsed), formatHoldDuration(e.holder.MaxHold))
+}
+
+func (e *mutationLockBusyError) Unwrap() error { return errMutationLockBusy }
+
+type mutationLockForcedReleaseError struct {
+	path    string
+	holder  mutationLockHolderSnapshot
+	elapsed time.Duration
+}
+
+func (e *mutationLockForcedReleaseError) Error() string {
+	return fmt.Sprintf("%s (operation=%s mutation_id=%s held_for=%s max_hold=%s)",
+		errMutationLockForcedRelease.Error(), e.holder.operationLabel(), e.holder.mutationIDLabel(),
+		formatHoldDuration(e.elapsed), formatHoldDuration(e.holder.MaxHold))
+}
+
+func (e *mutationLockForcedReleaseError) Unwrap() error { return errMutationLockForcedRelease }
+
+type mutationLockLease struct {
+	path        string
+	entry       *mutationPathLock
+	operation   string
+	mutationID  string
+	mutationSeq uint64
+	acquiredAt  time.Time
+	maxHold     time.Duration
+	logger      *zap.Logger
+	note        *mutationCommitNote
+	admission   *mutationPathAdmission
+
+	// Protected by entry.mu.
+	committing      int
+	forcedErr       error
+	deferredForce   bool
+	diskWriteWarned bool
+	released        bool
+	timer           *time.Timer
+
+	dropRefOnce sync.Once
+}
+
+func (l *mutationLockLease) snapshotLocked() mutationLockHolderSnapshot {
+	if l.mutationID == "" && l.mutationSeq == 0 {
+		l.mutationSeq = mutationLockSequence.Add(1)
+	}
+	return mutationLockHolderSnapshot{
+		Operation:   l.operation,
+		MutationID:  l.mutationID,
+		MutationSeq: l.mutationSeq,
+		AcquiredAt:  l.acquiredAt,
+		MaxHold:     l.maxHold,
+	}
+}
+
+func (l *mutationLockLease) dropRef() {
+	l.dropRefOnce.Do(func() {
+		releaseMutationPathRef(l.path, l.entry)
+	})
+}
+
+func (l *mutationLockLease) release() {
+	l.entry.mu.Lock()
+	timer := l.timer
+	l.timer = nil
+	evicted := false
+	if l.entry.holder == l && !l.released {
+		l.entry.holder = nil
+		l.released = true
+		if l.entry.changed != nil {
+			close(l.entry.changed)
+			l.entry.changed = nil
+		}
+		evicted = true
+	}
+	l.entry.mu.Unlock()
+	if timer != nil {
+		timer.Stop()
+	}
+	if evicted {
+		l.dropRef()
+	}
+}
+
+func (l *mutationLockLease) evictOrDefer(forcedErr error) {
+	l.entry.mu.Lock()
+	timer := l.timer
+	l.timer = nil
+	if l.entry.holder != l || l.released {
+		l.entry.mu.Unlock()
+		if timer != nil {
+			timer.Stop()
+		}
+		return
+	}
+	if l.forcedErr == nil {
+		l.forcedErr = forcedErr
+	}
+	if l.committing > 0 {
+		l.deferredForce = true
+		if l.entry.changed != nil {
+			close(l.entry.changed)
+			l.entry.changed = nil
+		}
+		l.entry.mu.Unlock()
+		if timer != nil {
+			timer.Stop()
+		}
+		return
+	}
+	l.entry.holder = nil
+	l.released = true
+	if l.entry.changed != nil {
+		close(l.entry.changed)
+		l.entry.changed = nil
+	}
+	l.entry.mu.Unlock()
+	if timer != nil {
+		timer.Stop()
+	}
+	l.dropRef()
+}
+
+func (l *mutationLockLease) forceRelease() {
+	var (
+		forcedErr    error
+		logger       *zap.Logger
+		note         *mutationCommitNote
+		admission    *mutationPathAdmission
+		warnInFlight bool
+		elapsed      time.Duration
+	)
+	l.entry.mu.Lock()
+	if l.entry.holder != l || l.released {
+		l.entry.mu.Unlock()
+		return
+	}
+	elapsed = time.Since(l.acquiredAt)
+	if elapsed < 0 {
+		elapsed = 0
+	}
+	snap := l.snapshotLocked()
+	if l.forcedErr == nil {
+		l.forcedErr = &mutationLockForcedReleaseError{
+			path:    l.path,
+			holder:  snap,
+			elapsed: elapsed,
+		}
+	}
+	forcedErr = l.forcedErr
+	logger = l.logger
+	if l.committing > 0 {
+		l.deferredForce = true
+		if !l.diskWriteWarned {
+			l.diskWriteWarned = true
+			warnInFlight = true
+		}
+		// Keep the lock while the OS disk write is in flight, but wake any
+		// queued waiters so they receive an immediate retryable busy refusal.
+		if l.entry.changed != nil {
+			close(l.entry.changed)
+			l.entry.changed = nil
+		}
+		l.entry.mu.Unlock()
+		if warnInFlight && logger != nil {
+			logger.Warn("mcp: exclusive file lock held past max_hold while disk write is in flight; keeping lock until write finishes",
+				zap.String("path", l.path),
+				zap.String("operation", snap.operationLabel()),
+				zap.String("mutation_id", snap.mutationIDLabel()),
+				zap.Duration("held_for", elapsed),
+				zap.Duration("max_hold", l.maxHold))
+		}
+		return
+	}
+	l.entry.holder = nil
+	l.released = true
+	l.timer = nil
+	if l.entry.changed != nil {
+		close(l.entry.changed)
+		l.entry.changed = nil
+	}
+	note = l.note
+	admission = l.admission
+	l.entry.mu.Unlock()
+
+	l.dropRef()
+	if note != nil {
+		note.recordForcedLockRelease(forcedErr)
+	}
+	if logger != nil {
+		logger.Warn("mcp: exclusive file lock forcibly released after exceeding max_hold",
+			zap.String("path", l.path),
+			zap.String("operation", snap.operationLabel()),
+			zap.String("mutation_id", snap.mutationIDLabel()),
+			zap.Duration("held_for", elapsed),
+			zap.Duration("max_hold", l.maxHold))
+	}
+	if admission != nil {
+		admission.markForced(forcedErr, l)
+	}
 }
 
 // mutationReindexOutcome is the complete freshness state produced after a disk
@@ -166,15 +535,79 @@ type mutationPathAdmissionKey struct{}
 // release bit is shared with every derived context, so saved contexts cannot
 // authorize a later write after their owner returned the token.
 type mutationPathAdmission struct {
-	keys     map[string]struct{}
-	parent   *mutationPathAdmission
-	released atomic.Bool
+	singleKey   string
+	singleLease *mutationLockLease
+	keys        map[string]struct{}
+	parent      *mutationPathAdmission
+	released    atomic.Bool
+	mu          sync.Mutex
+	leases      []*mutationLockLease
+	cancel      context.CancelCauseFunc
+	forcedErr   atomic.Pointer[error]
+}
+
+func (a *mutationPathAdmission) addLease(lease *mutationLockLease) error {
+	if a == nil {
+		return nil
+	}
+	a.mu.Lock()
+	a.leases = append(a.leases, lease)
+	forced := a.forcedErr.Load()
+	a.mu.Unlock()
+	if forced != nil {
+		lease.release()
+		return *forced
+	}
+	return nil
+}
+
+func (a *mutationPathAdmission) markForced(forcedErr error, trigger *mutationLockLease) {
+	if a == nil {
+		return
+	}
+	a.released.Store(true)
+	errCopy := forcedErr
+	first := a.forcedErr.CompareAndSwap(nil, &errCopy)
+	if first && a.cancel != nil {
+		a.cancel(forcedErr)
+	}
+	if a.singleKey != "" {
+		if a.singleLease != nil && a.singleLease != trigger {
+			a.singleLease.evictOrDefer(forcedErr)
+		}
+		return
+	}
+	a.mu.Lock()
+	siblings := append([]*mutationLockLease(nil), a.leases...)
+	a.mu.Unlock()
+	for _, sibling := range siblings {
+		if sibling != trigger {
+			sibling.evictOrDefer(forcedErr)
+		}
+	}
+}
+
+func mutationLockForcedErr(ctx context.Context) error {
+	admission, _ := ctx.Value(mutationPathAdmissionKey{}).(*mutationPathAdmission)
+	for ; admission != nil; admission = admission.parent {
+		if errPtr := admission.forcedErr.Load(); errPtr != nil {
+			return *errPtr
+		}
+	}
+	var forced *mutationLockForcedReleaseError
+	if cause := context.Cause(ctx); errors.As(cause, &forced) {
+		return cause
+	}
+	return nil
 }
 
 func mutationPathAdmitted(ctx context.Context, key string) bool {
 	admission, _ := ctx.Value(mutationPathAdmissionKey{}).(*mutationPathAdmission)
 	for ; admission != nil; admission = admission.parent {
 		if !admission.released.Load() {
+			if admission.singleKey != "" && admission.singleKey == key {
+				return true
+			}
 			if _, ok := admission.keys[key]; ok {
 				return true
 			}
@@ -183,51 +616,357 @@ func mutationPathAdmitted(ctx context.Context, key string) bool {
 	return false
 }
 
+func leaveSingleMutationDiskCommit(lease *mutationLockLease) {
+	lease.entry.mu.Lock()
+	lease.committing--
+	var timer *time.Timer
+	evicted := false
+	if lease.committing == 0 && lease.deferredForce && lease.entry.holder == lease && !lease.released {
+		lease.entry.holder = nil
+		lease.released = true
+		timer = lease.timer
+		lease.timer = nil
+		if lease.entry.changed != nil {
+			close(lease.entry.changed)
+			lease.entry.changed = nil
+		}
+		evicted = true
+	}
+	lease.entry.mu.Unlock()
+	if timer != nil {
+		timer.Stop()
+	}
+	if evicted {
+		lease.dropRef()
+		if lease.note != nil && lease.forcedErr != nil {
+			lease.note.recordForcedLockRelease(lease.forcedErr)
+		}
+		if lease.admission != nil && lease.forcedErr != nil {
+			lease.admission.markForced(lease.forcedErr, lease)
+		}
+	}
+}
+
+// enterMutationDiskCommit marks every lease in ctx's admission chain as
+// non-preemptible while OS disk writes or rollbacks are in flight. Entry locks
+// are taken in the same sorted lexical path order as acquireMutationPaths so
+// multi-file commits are atomic against forced release and cannot deadlock.
+// If any lease was already forcibly released, no leases remain marked and the
+// forced release error is returned so the caller aborts before touching disk.
+func enterMutationDiskCommit(ctx context.Context) (func(), error) {
+	admission, _ := ctx.Value(mutationPathAdmissionKey{}).(*mutationPathAdmission)
+	if admission == nil {
+		return func() {}, nil
+	}
+	if admission.parent == nil {
+		if errPtr := admission.forcedErr.Load(); errPtr != nil {
+			return nil, *errPtr
+		}
+		single := admission.singleLease
+		if single == nil {
+			admission.mu.Lock()
+			n := len(admission.leases)
+			if n == 1 {
+				single = admission.leases[0]
+			}
+			admission.mu.Unlock()
+			if n == 0 {
+				return func() {}, nil
+			}
+		}
+		if single != nil {
+			single.entry.mu.Lock()
+			if single.entry.holder != single || single.released {
+				evictErr := single.forcedErr
+				single.entry.mu.Unlock()
+				if evictErr == nil {
+					evictErr = mutationLockForcedErr(ctx)
+				}
+				if evictErr == nil {
+					evictErr = errMutationLockForcedRelease
+				}
+				return nil, evictErr
+			}
+			single.committing++
+			single.entry.mu.Unlock()
+			var left atomic.Bool
+			return func() {
+				if left.CompareAndSwap(false, true) {
+					leaveSingleMutationDiskCommit(single)
+				}
+			}, nil
+		}
+	}
+	seen := make(map[*mutationPathLock]struct{})
+	var leases []*mutationLockLease
+	for a := admission; a != nil; a = a.parent {
+		if errPtr := a.forcedErr.Load(); errPtr != nil {
+			return nil, *errPtr
+		}
+		if lease := a.singleLease; lease != nil {
+			if _, dup := seen[lease.entry]; !dup {
+				seen[lease.entry] = struct{}{}
+				leases = append(leases, lease)
+			}
+		}
+		a.mu.Lock()
+		for _, lease := range a.leases {
+			if _, dup := seen[lease.entry]; dup {
+				continue
+			}
+			seen[lease.entry] = struct{}{}
+			leases = append(leases, lease)
+		}
+		a.mu.Unlock()
+	}
+	if len(leases) == 0 {
+		return func() {}, nil
+	}
+	sort.Slice(leases, func(i, j int) bool { return leases[i].path < leases[j].path })
+
+	for i, lease := range leases {
+		lease.entry.mu.Lock()
+		if lease.entry.holder != lease || lease.released {
+			evictErr := lease.forcedErr
+			for j := i; j >= 0; j-- {
+				leases[j].entry.mu.Unlock()
+			}
+			if evictErr == nil {
+				evictErr = mutationLockForcedErr(ctx)
+			}
+			if evictErr == nil {
+				evictErr = errMutationLockForcedRelease
+			}
+			return nil, evictErr
+		}
+	}
+	for _, lease := range leases {
+		lease.committing++
+	}
+	for i := len(leases) - 1; i >= 0; i-- {
+		leases[i].entry.mu.Unlock()
+	}
+
+	var left atomic.Bool
+	return func() {
+		if !left.CompareAndSwap(false, true) {
+			return
+		}
+		var evicted []*mutationLockLease
+		for _, lease := range leases {
+			lease.entry.mu.Lock()
+			lease.committing--
+			var timer *time.Timer
+			if lease.committing == 0 && lease.deferredForce && lease.entry.holder == lease && !lease.released {
+				lease.entry.holder = nil
+				lease.released = true
+				timer = lease.timer
+				lease.timer = nil
+				if lease.entry.changed != nil {
+					close(lease.entry.changed)
+					lease.entry.changed = nil
+				}
+				evicted = append(evicted, lease)
+			}
+			lease.entry.mu.Unlock()
+			if timer != nil {
+				timer.Stop()
+			}
+		}
+		for _, lease := range evicted {
+			lease.dropRef()
+			if lease.note != nil && lease.forcedErr != nil {
+				lease.note.recordForcedLockRelease(lease.forcedErr)
+			}
+			if lease.admission != nil && lease.forcedErr != nil {
+				lease.admission.markForced(lease.forcedErr, lease)
+			}
+		}
+	}, nil
+}
+
 // acquireMutationPath waits for exclusive mutation access and returns the
 // context proving ownership of that captured path identity until release.
 func acquireMutationPath(ctx context.Context, path string) (context.Context, func(), error) {
 	return acquireMutationPaths(ctx, []string{path})
 }
 
+// acquireMutationPathRead serializes a read-only lookup behind any active
+// writer for path without creating a mutation admission, lease timer, or child
+// cancel context.
+func acquireMutationPathRead(ctx context.Context, path string) (func(), error) {
+	if err := guardGitMetadataMutation(ctx, path); err != nil {
+		return nil, err
+	}
+	if err := guardCheckoutMutationPath(ctx, path); err != nil {
+		return nil, err
+	}
+	key := pathkey.MutationKey(path)
+	if mutationPathAdmitted(ctx, key) {
+		return func() {}, nil
+	}
+	return acquireMutationPathKeyWithMeta(ctx, key, mutationLockMetaFrom(ctx))
+}
+
 // acquireMutationPathKey acquires an already-admitted, captured path identity.
 // Keeping that key through acquisition also keeps release independent of any
 // later symlink change.
 func acquireMutationPathKey(ctx context.Context, path string) (func(), error) {
+	return acquireMutationPathKeyWithMeta(ctx, path, mutationLockMetaFrom(ctx))
+}
+
+func acquireMutationPathKeyWithMeta(ctx context.Context, path string, meta mutationLockMeta) (func(), error) {
+	lease, err := acquireMutationLease(ctx, path, meta, nil)
+	if err != nil {
+		return nil, err
+	}
+	return lease.release, nil
+}
+
+func acquireMutationLease(ctx context.Context, path string, meta mutationLockMeta, admission *mutationPathAdmission) (*mutationLockLease, error) {
 	mutationPathLocks.Lock()
 	entry := mutationPathLocks.byPath[path]
 	if entry == nil {
-		entry = &mutationPathLock{token: make(chan struct{}, 1)}
-		entry.token <- struct{}{}
+		entry = &mutationPathLock{}
 		mutationPathLocks.byPath[path] = entry
 	}
 	entry.refs++
 	mutationPathLocks.Unlock()
 
-	select {
-	case <-entry.token:
-		if err := ctx.Err(); err != nil {
-			entry.token <- struct{}{}
-			releaseMutationPathRef(path, entry)
-			return nil, err
-		}
-	case <-ctx.Done():
-		releaseMutationPathRef(path, entry)
-		return nil, ctx.Err()
+	seq := meta.mutationSeq
+	note := meta.note
+	if note == nil {
+		note = mutationCommitNoteFrom(ctx)
 	}
 
-	var once sync.Once
-	return func() {
-		once.Do(func() {
-			entry.token <- struct{}{}
+	for {
+		entry.mu.Lock()
+		if entry.holder == nil {
+			if err := ctx.Err(); err != nil {
+				entry.mu.Unlock()
+				releaseMutationPathRef(path, entry)
+				return nil, err
+			}
+			now := time.Now()
+			maxHold := effectiveMutationLockMaxHold(ctx, meta, now)
+			lease := &mutationLockLease{
+				path:        path,
+				entry:       entry,
+				operation:   meta.operation,
+				mutationID:  meta.mutationID,
+				mutationSeq: seq,
+				acquiredAt:  now,
+				maxHold:     maxHold,
+				logger:      meta.logger,
+				note:        note,
+				admission:   admission,
+			}
+			entry.holder = lease
+			if admission != nil && admission.singleKey != "" {
+				admission.singleLease = lease
+			}
+			if admission != nil && maxHold > 0 {
+				lease.timer = time.AfterFunc(maxHold, lease.forceRelease)
+			}
+			entry.mu.Unlock()
+			return lease, nil
+		}
+
+		now := time.Now()
+		elapsed := now.Sub(entry.holder.acquiredAt)
+		if elapsed < 0 {
+			elapsed = 0
+		}
+		if err := ctx.Err(); err != nil {
+			snap := entry.holderSnapshotLocked()
+			entry.mu.Unlock()
 			releaseMutationPathRef(path, entry)
-		})
-	}, nil
+			return nil, &mutationLockWaitError{err: err, holder: snap, elapsed: elapsed}
+		}
+		diskWriteInFlight := entry.holder.committing > 0
+		if entry.holder.deferredForce || (entry.holder.maxHold > 0 && elapsed >= entry.holder.maxHold/2) {
+			snap := entry.holderSnapshotLocked()
+			entry.mu.Unlock()
+			releaseMutationPathRef(path, entry)
+			return nil, &mutationLockBusyError{
+				path:              path,
+				holder:            snap,
+				elapsed:           elapsed,
+				diskWriteInFlight: diskWriteInFlight,
+			}
+		}
+		if entry.changed == nil {
+			entry.changed = make(chan struct{})
+		}
+		changed := entry.changed
+		entry.mu.Unlock()
+
+		select {
+		case <-changed:
+		case <-ctx.Done():
+			waitErr := ctx.Err()
+			entry.mu.Lock()
+			var snap mutationLockHolderSnapshot
+			var heldFor time.Duration
+			hasHolder := entry.holder != nil
+			if hasHolder {
+				snap = entry.holderSnapshotLocked()
+				heldFor = time.Since(entry.holder.acquiredAt)
+				if heldFor < 0 {
+					heldFor = 0
+				}
+			}
+			entry.mu.Unlock()
+			releaseMutationPathRef(path, entry)
+			if hasHolder {
+				return nil, &mutationLockWaitError{err: waitErr, holder: snap, elapsed: heldFor}
+			}
+			return nil, waitErr
+		}
+	}
 }
 
 // acquireMutationPaths locks a mutation set in lexical path order. A stable
 // order prevents deadlock between overlapping batches; cancellation while
 // waiting releases every previously acquired path in reverse order.
 func acquireMutationPaths(ctx context.Context, paths []string) (context.Context, func(), error) {
+	if len(paths) == 1 {
+		if err := guardGitMetadataMutation(ctx, paths[0]); err != nil {
+			return ctx, nil, err
+		}
+		if err := guardCheckoutMutationPath(ctx, paths[0]); err != nil {
+			return ctx, nil, err
+		}
+		key := pathkey.MutationKey(paths[0])
+		if mutationPathAdmitted(ctx, key) {
+			return ctx, func() {}, nil
+		}
+		meta := mutationLockMetaFrom(ctx)
+		parent, _ := ctx.Value(mutationPathAdmissionKey{}).(*mutationPathAdmission)
+		heldCtx := ctx
+		var cancel context.CancelCauseFunc
+		if _, hasDeadline := ctx.Deadline(); meta.maxHold > 0 || hasDeadline {
+			heldCtx, cancel = context.WithCancelCause(ctx)
+		}
+		admission := &mutationPathAdmission{singleKey: key, parent: parent, cancel: cancel}
+		heldCtx = context.WithValue(heldCtx, mutationPathAdmissionKey{}, admission)
+		lease, err := acquireMutationLease(heldCtx, key, meta, admission)
+		if err != nil {
+			admission.released.Store(true)
+			if cancel != nil {
+				cancel(nil)
+			}
+			if forced := mutationLockForcedErr(heldCtx); forced != nil {
+				return ctx, nil, forced
+			}
+			return ctx, nil, err
+		}
+		return heldCtx, func() {
+			if admission.released.CompareAndSwap(false, true) {
+				lease.release()
+			}
+		}, nil
+	}
 	unique := make(map[string]struct{}, len(paths))
 	ordered := make([]string, 0, len(paths))
 	for _, path := range paths {
@@ -250,28 +989,56 @@ func acquireMutationPaths(ctx context.Context, paths []string) (context.Context,
 		ordered = append(ordered, key)
 	}
 	sort.Strings(ordered)
+	if len(ordered) == 0 {
+		return ctx, func() {}, nil
+	}
+	meta := mutationLockMetaFrom(ctx)
+	if meta.mutationID == "" && meta.mutationSeq == 0 && len(ordered) > 1 {
+		meta.mutationSeq = mutationLockSequence.Add(1)
+	}
+	parent, _ := ctx.Value(mutationPathAdmissionKey{}).(*mutationPathAdmission)
+	heldCtx, cancel := context.WithCancelCause(ctx)
+	admission := &mutationPathAdmission{
+		keys:   unique,
+		parent: parent,
+		cancel: cancel,
+	}
+	heldCtx = context.WithValue(heldCtx, mutationPathAdmissionKey{}, admission)
 
-	releases := make([]func(), 0, len(ordered))
+	leases := make([]*mutationLockLease, 0, len(ordered))
+	rollbackAcquired := func() {
+		admission.released.Store(true)
+		for i := len(leases) - 1; i >= 0; i-- {
+			leases[i].release()
+		}
+		cancel(nil)
+	}
 	for _, key := range ordered {
-		release, err := acquireMutationPathKey(ctx, key)
+		lease, err := acquireMutationLease(heldCtx, key, meta, admission)
 		if err != nil {
-			for i := len(releases) - 1; i >= 0; i-- {
-				releases[i]()
+			forced := mutationLockForcedErr(heldCtx)
+			rollbackAcquired()
+			if forced != nil {
+				return ctx, nil, forced
 			}
 			return ctx, nil, err
 		}
-		releases = append(releases, release)
+		leases = append(leases, lease)
+		if err := admission.addLease(lease); err != nil {
+			rollbackAcquired()
+			return ctx, nil, err
+		}
 	}
-	parent, _ := ctx.Value(mutationPathAdmissionKey{}).(*mutationPathAdmission)
-	admission := &mutationPathAdmission{keys: unique, parent: parent}
-	ctx = context.WithValue(ctx, mutationPathAdmissionKey{}, admission)
 	var once sync.Once
-	return ctx, func() {
+	return heldCtx, func() {
 		once.Do(func() {
 			admission.released.Store(true)
-			for i := len(releases) - 1; i >= 0; i-- {
-				releases[i]()
+			for i := len(leases) - 1; i >= 0; i-- {
+				leases[i].release()
 			}
+			admission.mu.Lock()
+			admission.leases = nil
+			admission.mu.Unlock()
 		})
 	}, nil
 }
