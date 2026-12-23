@@ -1037,3 +1037,33 @@ func privateGeneratedEdge(n int, generation int64, payload string) *graph.Edge {
 		},
 	}
 }
+
+// A site lists its edges in row order, whichever generation named a target first.
+func TestEdgeCandidateSitesKeepRowOrder(t *testing.T) {
+	store, err := Open(filepath.Join(t.TempDir(), "sites.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	edge := func(to string) *graph.Edge {
+		return privateIndexEdge("source", to, graph.EdgeCalls, "source.go", 5, 0, to)
+	}
+	for _, write := range []struct {
+		generation int64
+		target     string
+	}{{77, "unresolved::c"}, {77, "unresolved::b"}, {0, "unresolved::a"}, {0, "unresolved::b"}, {0, "unresolved::c"}} {
+		if err := store.AtGeneration(write.generation).AddBatchChecked(nil, []*graph.Edge{edge(write.target)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	set := store.GetEdgeCandidates(nil, []graph.EdgeSite{{From: "source", Line: 5, Kind: graph.EdgeCalls}, {From: "source", Line: 5}})
+	for _, kind := range []graph.EdgeKind{graph.EdgeCalls, ""} {
+		var got []string
+		for _, edge := range set.Site("source", 5, kind) {
+			got = append(got, edge.To)
+		}
+		if want := []string{"unresolved::a", "unresolved::b", "unresolved::c"}; !slices.Equal(got, want) {
+			t.Errorf("kind %q: %v, want %v", kind, got, want)
+		}
+	}
+}

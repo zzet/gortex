@@ -8,6 +8,7 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -24,6 +25,18 @@ import (
 // "state", "state:kind" or "state:kind:graph"; bases names, by position, the
 // earlier entry a generation is based on. It returns the generation ids.
 func conversionStore(t *testing.T, rows int, states []string, bases map[int]int) (string, []int64) {
+	t.Helper()
+	return conversionStoreIn(t, useSchema50GraphLayout, rows, states, bases)
+}
+
+// useSchema53GraphLayout keeps the nodes: schema 53 stored them as they are now.
+func useSchema53GraphLayout(t *testing.T, db *sql.DB) {
+	t.Helper()
+	useTextEdges(t, db)
+	require.NoError(t, setUserVersion(db, generationRowsTogetherSchemaVersion))
+}
+
+func conversionStoreIn(t *testing.T, layout func(*testing.T, *sql.DB), rows int, states []string, bases map[int]int) (string, []int64) {
 	t.Helper()
 	path := filepath.Join(t.TempDir(), "store.sqlite")
 	s, err := Open(path)
@@ -70,7 +83,7 @@ func conversionStore(t *testing.T, rows int, states []string, bases map[int]int)
 				"graph_id": graphID, "base_generation_id": base,
 			})
 		}
-		useSchema50GraphLayout(t, db)
+		layout(t, db)
 	})
 	return path, ids
 }
@@ -631,4 +644,95 @@ func TestPruneUpgradeBackupsWaitsForAnUnfinishedUpgrade(t *testing.T) {
 	removed, err = PruneUpgradeBackups(path, UpgradeBackupRetention, later)
 	require.NoError(t, err)
 	require.Equal(t, []string{backup}, removed)
+}
+
+// The nodes of a schema 53 store are in the new layout already. They keep their
+// indexes, which could need more space than the check asks for when all other rows
+// belong to dead generations, and neither the check nor the progress counts them.
+func TestGraphConversionLeavesConvertedNodesAlone(t *testing.T) {
+	indexes := func(path, table string) (names []string) {
+		withRawDB(t, path, func(db *sql.DB) {
+			rows, err := db.Query(`SELECT name FROM sqlite_schema WHERE type = 'index' AND sql IS NOT NULL AND tbl_name = ? ORDER BY name`, table)
+			require.NoError(t, err)
+			defer rows.Close()
+			for rows.Next() {
+				var name string
+				require.NoError(t, rows.Scan(&name))
+				names = append(names, name)
+			}
+			require.NoError(t, rows.Err())
+		})
+		return names
+	}
+	path, _ := conversionStoreIn(t, useSchema53GraphLayout, 20, []string{"superseded", "ready"}, nil)
+	want := indexes(path, "nodes")
+	require.Greater(t, len(want), 3)
+	withRawDB(t, path, func(db *sql.DB) { // one that is not as it should be is built again
+		_, err := db.Exec(`DROP INDEX nodes_by_name`)
+		require.NoError(t, err)
+		_, err = db.Exec(`CREATE INDEX nodes_by_name ON nodes(name)`)
+		require.NoError(t, err)
+	})
+	want = slices.DeleteFunc(want, func(name string) bool { return name == "nodes_by_name" })
+
+	interruptConversion(t, path, convertSwappedPoint("edges"))
+	require.Equal(t, want, indexes(path, "nodes"))
+	require.Empty(t, indexes(path, "edges"), "they are built after the copy")
+	withRawDB(t, path, func(db *sql.DB) {
+		var total, done int64
+		require.NoError(t, db.QueryRow(`SELECT rows_total, rows_done FROM `+graphConversionTable).Scan(&total, &done))
+		require.EqualValues(t, 2*20+2*5, done)
+		require.Equal(t, done, total)
+	})
+
+	s, err := Open(path)
+	require.NoError(t, err)
+	require.NoError(t, s.EnsureRowCounters(t.Context()))
+	require.NoError(t, s.Close())
+	fresh, err := Open(filepath.Join(t.TempDir(), "fresh.sqlite"))
+	require.NoError(t, err)
+	require.NoError(t, fresh.EnsureRowCounters(t.Context()))
+	freshPath := fresh.dbPath
+	require.NoError(t, fresh.Close())
+	require.Equal(t, graphSchemaText(t, freshPath), graphSchemaText(t, path))
+}
+
+// The text layout marked targets as unresolved without regard to case. The marks
+// decide which edges have a reference fact.
+func TestGraphConversionMarksUnresolvedTargetsAsWritersDo(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "store.sqlite")
+	s, err := Open(path)
+	require.NoError(t, err)
+	const callback = "app/orders.rb::Unresolved::OrdersController.check"
+	node := func(id, file string) *graph.Node {
+		return &graph.Node{ID: id, Kind: graph.KindFunction, Name: "check", FilePath: file, RepoPrefix: "app"}
+	}
+	var edges []*graph.Edge
+	for line, target := range []string{callback, "unresolved::check", "app::unresolved::check", "UNRESOLVED::check", "app::UNRESOLVED::check", "app/orders.rb::unresolved"} {
+		edges = append(edges, &graph.Edge{From: "app/routes.rb::draw", To: target, Kind: graph.EdgeCalls, FilePath: "app/routes.rb", Line: line})
+	}
+	require.NoError(t, s.AddBatchChecked([]*graph.Node{node("app/routes.rb::draw", "app/routes.rb"), node(callback, "app/orders.rb")}, edges))
+	require.NoError(t, s.Close())
+	withRawDB(t, path, func(db *sql.DB) { useSchema53GraphLayout(t, db) })
+
+	s, err = Open(path)
+	require.NoError(t, err)
+	defer func() { require.NoError(t, s.Close()) }()
+	rows, err := s.db.Query(`SELECT to_id, is_unresolved FROM edges_text`)
+	require.NoError(t, err)
+	defer rows.Close()
+	read := 0
+	for rows.Next() {
+		var target string
+		var unresolved bool
+		require.NoError(t, rows.Scan(&target, &unresolved))
+		require.Equal(t, graph.IsUnresolvedTarget(target), unresolved, target)
+		read++
+	}
+	require.NoError(t, rows.Err())
+	require.Equal(t, len(edges), read)
+	require.NoError(t, s.RebuildRefFactsForRepos(nil))
+	var facts int
+	require.NoError(t, s.db.QueryRow(`SELECT count(*) FROM ref_facts WHERE to_id = ?`, callback).Scan(&facts))
+	require.Equal(t, 1, facts)
 }

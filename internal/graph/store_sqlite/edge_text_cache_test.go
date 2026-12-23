@@ -273,3 +273,56 @@ func TestEdgeTextCacheColumns(t *testing.T) {
 	}
 	require.Equal(t, 4, strings.Count(boundEdgeSQL(baseAllEdgesSQL), "?1")+strings.Count(boundEdgeSQL(baseAllEdgesSQL), "?2")+1)
 }
+
+// requireLoadedTexts compares every edge read with the loaded texts with the same
+// edge read from the store.
+func requireLoadedTexts(t *testing.T, s *Store, msgAndArgs ...any) {
+	t.Helper()
+	loader := &s.edgeTextLoader
+	texts := loader.loaded.Load()
+	got := s.AllEdges()
+	loader.loaded.Store(nil)
+	want := s.AllEdges()
+	loader.loaded.Store(texts)
+	require.Equal(t, want, got, msgAndArgs...)
+}
+
+// Texts that grow past the limit leave memory whole: a node id never outlives the
+// path it starts with, and what stays keeps to the limit.
+func TestEdgeTextCacheGrowsToItsLimit(t *testing.T) {
+	t.Setenv("GORTEX_SQLITE_EDGE_TEXTS_MB", "0") // only this test loads
+	s := openEdgeTextStore(t)
+	loader := &s.edgeTextLoader
+	var limits []int64
+	for limit := int64(16 << 10); limit <= 1<<20; limit = limit * 5 / 4 {
+		limits = append(limits, limit)
+	}
+	loaded := make([]*edgeTextCache, len(limits))
+	for step := range 12 {
+		var edges []*graph.Edge
+		for i := range 70 {
+			file := fmt.Sprintf("repo/%s/step%d/file%d.go", strings.Repeat("d", 200), step, i)
+			for symbol := range 3 {
+				edges = append(edges, &graph.Edge{From: fmt.Sprintf("%s::F%d", file, symbol), To: file + "::F0", Kind: graph.EdgeCalls, FilePath: file, Line: symbol})
+			}
+		}
+		require.NoError(t, s.AddBatchChecked(nil, edges))
+		for i, limit := range limits {
+			if loaded[i] == nil {
+				loaded[i] = noEdgeTextCache
+			}
+			texts, err := loaded[i].load(t.Context(), s.backgroundDB, limit, false)
+			require.NoError(t, err)
+			var used int64
+			for _, chunk := range append(texts.paths.chunks[:len(texts.paths.chunks):len(texts.paths.chunks)], texts.symbols.chunks...) {
+				used += chunk.bytes()
+			}
+			require.LessOrEqual(t, used, limit, "step %d", step)
+			loaded[i] = texts
+			loader.loaded.Store(texts)
+			requireLoadedTexts(t, s, "step %d, limit %d", step, limit)
+		}
+	}
+	require.True(t, loaded[0].full)
+	require.False(t, loaded[len(loaded)-1].full)
+}

@@ -3,7 +3,6 @@ package store_sqlite
 import (
 	"context"
 	"database/sql"
-	"encoding/json"
 	"iter"
 	"sort"
 	"strconv"
@@ -527,41 +526,30 @@ func (s *Store) EdgesByKinds(kinds []graph.EdgeKind) iter.Seq[*graph.Edge] {
 // costs a seek per external target of the whole store. A generation with few edges
 // of the kinds is read from its edges instead.
 func (s *Store) externalEdgesSQL(selected string, args []any) string {
-	const seekWorthEdges = 4096
-	kinds := `e.view_gen = ? AND e.kind IN (` + inPlaceholders(len(args)-1) + `)`
-	edges, err := readIndexed(`SELECT COUNT(*) FROM (SELECT 1 FROM edges AS e`+edgesByKindHint+` WHERE `+kinds+` LIMIT `+strconv.Itoa(seekWorthEdges)+`)`,
+	source := externalEdgesByKind
+	if s.manyEdgesOfKinds(args) {
+		source = externalEdgesByTarget
+	}
+	return `SELECT ` + selected + ` FROM ` + source + ` WHERE e.view_gen = ? AND e.kind IN (` + inPlaceholders(len(args)-1) + `) AND ` + symbolExternalPredicate
+}
+
+const (
+	externalEdgesByTarget = `symbol_ids AS target INDEXED BY ` + symbolExternalIndexName + ` CROSS JOIN edges AS e INDEXED BY edges_by_to ON e.to_key = target.key`
+	externalEdgesByKind   = `edges AS e` + edgesByKindHint + ` CROSS JOIN symbol_ids AS target ON target.key = e.to_key`
+)
+
+// manyEdgesOfKinds reports whether a generation has so many edges of some kinds
+// that finding the external ones by their targets pays. args are the generation
+// and the kinds.
+func (s *Store) manyEdgesOfKinds(args []any) bool {
+	const many = 4096
+	edges, err := readIndexed(`SELECT COUNT(*) FROM (SELECT 1 FROM edges AS e`+edgesByKindHint+` WHERE e.view_gen = ? AND e.kind IN (`+inPlaceholders(len(args)-1)+`) LIMIT `+strconv.Itoa(many)+`)`,
 		func(query string) (edges int, err error) {
 			err = s.db.QueryRow(query, args...).Scan(&edges)
 			return edges, err
 		})
 	panicOnFatal(err)
-	source := `symbol_ids AS target INDEXED BY ` + symbolExternalIndexName + ` CROSS JOIN edges AS e INDEXED BY edges_by_to ON e.to_key = target.key`
-	if edges < seekWorthEdges {
-		source = `edges AS e` + edgesByKindHint + ` CROSS JOIN symbol_ids AS target ON target.key = e.to_key`
-	}
-	return `SELECT ` + selected + ` FROM ` + source + ` WHERE ` + kinds + ` AND ` + symbolExternalPredicate
-}
-
-// externalCallEdgeIDs returns the ids of the call and reference edges with an
-// external target, each kind in id order.
-func (s *Store) externalCallEdgeIDs() ([]int64, error) {
-	args := []any{s.viewGen, string(graph.EdgeCalls), string(graph.EdgeReferences)}
-	rows, err := readIndexed(s.externalEdgesSQL(`e.id`, args)+` ORDER BY e.kind, e.id`, func(query string) (*sql.Rows, error) {
-		return s.db.Query(query, args...)
-	})
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var ids []int64
-	for rows.Next() {
-		var id int64
-		if err := rows.Scan(&id); err != nil {
-			return nil, err
-		}
-		ids = append(ids, id)
-	}
-	return ids, rows.Err()
+	return edges == many
 }
 
 // ExternalCallCandidateEdges implements graph.ExternalCallCandidates: it
@@ -579,57 +567,73 @@ const (
 	externalCallPageBytes = 4 << 20
 )
 
-// ExternalCallCandidateEdgesSeq is the slice projection with a fixed set of edges
-// and bounded decoded pages. Edges a callback adds are not visited, and one whose
-// target it changes is left out.
+// ExternalCallCandidateEdgesSeq is the slice projection in bounded pages, calls
+// before references and each by target. A callback may write between pages. Edges
+// and targets that were added since the walk began are not visited, but an edge
+// that a callback moves to a later one of the old targets is visited there too.
 func (s *Store) ExternalCallCandidateEdgesSeq() iter.Seq[*graph.Edge] {
 	return func(yield func(*graph.Edge) bool) {
-		ids, err := s.externalCallEdgeIDs()
-		for err == nil && len(ids) > 0 {
-			var page []*graph.Edge
-			if page, ids, err = s.externalCallCandidatePage(ids); err != nil {
-				break
-			}
-			for _, edge := range page {
-				if !yield(edge) {
+		var last externalCallPosition
+		if err := s.db.QueryRow(`SELECT (SELECT max(key) FROM symbol_ids), (SELECT coalesce(max(id), 0) FROM edges)`).Scan(&last.target, &last.edge); err != nil {
+			panicOnFatal(err)
+			return
+		}
+		for _, kind := range []graph.EdgeKind{graph.EdgeCalls, graph.EdgeReferences} {
+			byTarget := s.manyEdgesOfKinds([]any{s.viewGen, string(kind)})
+			for after, more := (externalCallPosition{}), true; more; {
+				var page []*graph.Edge
+				var err error
+				if page, after, more, err = s.externalCallCandidatePage(kind, byTarget, after, last); err != nil {
+					panicOnFatal(err)
 					return
+				}
+				for _, edge := range page {
+					if !yield(edge) {
+						return
+					}
 				}
 			}
 		}
-		panicOnFatal(err)
 	}
 }
 
-// externalCallCandidatePage reads the next edges of ids and returns the ids that
-// are left.
-func (s *Store) externalCallCandidatePage(ids []int64) ([]*graph.Edge, []int64, error) {
-	chunk := ids[:min(len(ids), externalCallPageRows)]
-	wanted, err := json.Marshal(chunk)
-	if err != nil {
-		return nil, nil, err
-	}
+// externalCallPosition is where a walk over the external calls of one kind is:
+// at an edge of a target. A walk by kind has no target.
+type externalCallPosition struct{ target, edge int64 }
+
+// externalCallCandidatePage reads the edges after a position, up to last. It
+// returns the position of the last one and whether there may be more.
+func (s *Store) externalCallCandidatePage(kind graph.EdgeKind, byTarget bool, after, last externalCallPosition) (page []*graph.Edge, at externalCallPosition, more bool, err error) {
 	read := s.newEdgeReader()
-	rows, err := s.db.Query(read.sql(`SELECT wanted.key, `+lookupQualifiedEdgeCols+` FROM json_each(?) AS wanted
-CROSS JOIN edges AS e ON e.id = wanted.value
-CROSS JOIN symbol_ids AS target ON target.key = e.to_key
-WHERE e.view_gen = ? AND e.kind IN ('calls','references') AND `+symbolExternalPredicate), string(wanted), s.viewGen)
+	rows, err := readIndexed(read.sql(externalCallPageSQL(byTarget)), func(query string) (*sql.Rows, error) {
+		return s.db.Query(query, s.viewGen, string(kind), after.target, after.edge, last.target, last.edge)
+	})
 	if err != nil {
-		return nil, nil, err
+		return nil, after, false, err
 	}
 	defer rows.Close()
-	var page []*graph.Edge
-	bytesUsed := 0
+	scanner, bytesUsed := analysisEdgePageScanner{rows: rows}, 0
 	for rows.Next() {
-		at, edge, size, err := read.scanUnresolved(rows)
+		id, edge, size, err := read.scanUnresolved(&scanner)
 		if err != nil {
-			return nil, nil, err
+			return nil, after, false, err
 		}
-		page = append(page, edge)
+		page, at = append(page, edge), externalCallPosition{target: scanner.id, edge: id}
 		if bytesUsed += size; bytesUsed >= externalCallPageBytes {
-			return page, ids[at+1:], nil
+			return page, at, true, nil
 		}
 	}
-	return page, ids[len(chunk):], rows.Err()
+	return page, at, len(page) == externalCallPageRows, rows.Err()
+}
+
+func externalCallPageSQL(byTarget bool) string {
+	const cols, of, limit = `, e.id, ` + lookupQualifiedEdgeCols + ` FROM `,
+		` WHERE e.view_gen = ?1 AND e.kind = ?2 AND e.id <= ?6 AND ` + symbolExternalPredicate + ` AND `, ` LIMIT `
+	if byTarget {
+		return `SELECT target.key` + cols + externalEdgesByTarget + of + `target.key BETWEEN ?3 AND ?5
+ AND e.id > CASE target.key WHEN ?3 THEN ?4 ELSE 0 END ORDER BY target.key, e.id` + limit + strconv.Itoa(externalCallPageRows)
+	}
+	return `SELECT 0` + cols + externalEdgesByKind + of + `e.id > ?4 ORDER BY e.id` + limit + strconv.Itoa(externalCallPageRows)
 }
 
 // DistinctExternalTargets performs the Go external-attribution discovery as

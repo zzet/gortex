@@ -221,7 +221,7 @@ func edgesLightPageSQL(indexed bool, kinds int) string {
 
 // The physical id is a keyset cursor, not part of graph.Edge's projection.
 type analysisEdgePageScanner struct {
-	rows *sql.Rows
+	rows rowScanner
 	id   int64
 	dest []any
 }

@@ -174,7 +174,7 @@ func TestKeySweepIsDueAfterEnoughWrites(t *testing.T) {
 		return w.due(t.Context(), s)
 	}
 
-	w := edgeKeySweep{seen: -1}
+	w := newEdgeKeySweep()
 	write("a", 40)
 	require.False(t, w.due(t.Context(), s), "it was just written")
 	require.False(t, quiet(&w), "40 rows")
@@ -190,7 +190,7 @@ func TestKeySweepIsDueAfterEnoughWrites(t *testing.T) {
 	s, err = Open(path)
 	require.NoError(t, err)
 	defer func() { require.NoError(t, s.Close()) }()
-	w = edgeKeySweep{seen: -1}
+	w = newEdgeKeySweep()
 	require.False(t, quiet(&w), "60 rows since the sweep")
 	write("d", 40)
 	require.True(t, quiet(&w), "100 rows since the sweep, over two processes")
@@ -287,4 +287,110 @@ func TestKeySweepPlanLock(t *testing.T) {
 			require.Contains(t, plan, step, "%s:\n%s", table, plan)
 		}
 	}
+}
+
+// A sweep may give way after any delete, and a load may fail. Neither may leave a
+// node id in memory whose path is gone.
+func TestKeySweepThatGaveWayLeavesNoOldTexts(t *testing.T) {
+	t.Setenv("GORTEX_SQLITE_EDGE_TEXTS_MB", "0") // only this test loads
+	s := openKeySweepStore(t)
+	add := func(edges ...*graph.Edge) { require.NoError(t, s.AddBatchChecked(nil, edges)) }
+	load := func() { require.NoError(t, s.loadEdgeTexts(t.Context(), defaultEdgeTextBytes)) }
+
+	// A load reads the last chunk again. The ids that matter are in an earlier one.
+	fill := func(name string) {
+		var edges []*graph.Edge
+		for i := range edgeTextChunkKeys {
+			edges = append(edges, sweepEdge(fmt.Sprintf("a.go::%s%d", name, i), "x.go::X", "a.go"))
+		}
+		add(edges...)
+	}
+	gone := sweepEdge("b.go::F", "x.go::X", "b.go")
+	add(gone, sweepEdge("a.go::A", "b.go::F", "a.go"))
+	fill("First")
+	load()
+	s.RemoveEdgesExact([]*graph.Edge{gone})
+	var w edgeKeySweep
+	require.NoError(t, w.read(t.Context(), s))
+	for _, unused := range w.unused {
+		_, err := s.deleteUnusedKeys(t.Context(), t.Context(), unused.table, unused.keys)
+		require.NoError(t, err)
+	}
+	add(sweepEdge("c.go::C", "b.go::F", "c.go"))
+	canceled, cancel := context.WithCancel(t.Context())
+	cancel()
+	require.Error(t, s.loadEdgeTexts(canceled, defaultEdgeTextBytes))
+	require.True(t, s.edgeTextLoader.removed.Load(), "a load that failed forgot nothing")
+	load()
+	requireLoadedTexts(t, s)
+	require.False(t, s.edgeTextLoader.removed.Load())
+
+	// Another process may have deleted a path too.
+	gone = sweepEdge("d.go::F", "x.go::X", "d.go")
+	add(gone, sweepEdge("a.go::A2", "d.go::F", "a.go"))
+	fill("Second")
+	load()
+	s.RemoveEdgesExact([]*graph.Edge{gone})
+	_, err := s.writerDB.Exec(`DELETE FROM edge_paths WHERE text = 'd.go'`)
+	require.NoError(t, err)
+	add(sweepEdge("e.go::E", "d.go::F", "e.go"))
+	load()
+	requireLoadedTexts(t, s)
+}
+
+// An interrupted read of the edges changes nothing: the sweep stays due.
+func TestKeySweepInterruptedReadStaysDue(t *testing.T) {
+	s := openKeySweepStore(t)
+	require.NoError(t, s.AddBatchChecked(nil, []*graph.Edge{sweepEdge("a.go::A", "a.go::B", "a.go")}))
+	w := newEdgeKeySweep()
+	before := w
+	canceled, cancel := context.WithCancel(t.Context())
+	cancel()
+	require.Error(t, w.read(canceled, s))
+	require.Equal(t, before, w)
+}
+
+// Deletions before the first look count, and so do those of a process that ended
+// before it swept.
+func TestKeySweepIsDueAfterEnoughDeletions(t *testing.T) {
+	old := edgeKeySweepMinRows
+	edgeKeySweepMinRows = 100
+	t.Cleanup(func() { edgeKeySweepMinRows = old })
+	path := filepath.Join(t.TempDir(), "due.sqlite")
+	var s *Store
+	open := func() edgeKeySweep {
+		var err error
+		s, err = Open(path)
+		require.NoError(t, err)
+		return newEdgeKeySweep()
+	}
+	quiet := func(w *edgeKeySweep) bool {
+		w.due(t.Context(), s)
+		return w.due(t.Context(), s)
+	}
+
+	w := open()
+	var edges []*graph.Edge
+	for i := range 150 {
+		edges = append(edges, sweepEdge(fmt.Sprintf("a.go::F%d", i), "x.go::X", "a.go"))
+	}
+	require.NoError(t, s.AddBatchChecked(nil, edges))
+	require.True(t, quiet(&w))
+	require.NoError(t, s.sweepEdgeKeys(t.Context(), &w))
+	require.NoError(t, s.Close())
+
+	w = open()
+	fresh := w
+	require.False(t, quiet(&w), "nothing since the sweep")
+	s.RemoveEdgesExact(edges[:120])
+	require.True(t, quiet(&w), "deleted after the first look")
+	require.True(t, quiet(&fresh), "deleted before the first look")
+	require.NoError(t, s.Close())
+
+	w = open()
+	defer func() { require.NoError(t, s.Close()) }()
+	require.True(t, quiet(&w), "deleted by the process before")
+	require.NoError(t, s.sweepEdgeKeys(t.Context(), &w))
+	require.False(t, quiet(&w))
+	requireExactKeys(t, s)
 }

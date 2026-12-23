@@ -91,7 +91,8 @@ func (s *Store) edgesByNodeIDsKinds(ids []string, kinds []graph.EdgeKind, outgoi
 		}
 	}
 	if outgoing {
-		// GetOutEdges yields a source's edges by line, then kind, then id.
+		// By line, then kind, then id: the rows come by kind and id. GetOutEdges
+		// has no kind in its order.
 		for _, edges := range out {
 			slices.SortStableFunc(edges, func(a, b *graph.Edge) int { return cmp.Compare(a.Line, b.Line) })
 		}

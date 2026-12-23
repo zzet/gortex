@@ -206,7 +206,7 @@ func (s *Store) ReadUnresolvedEdgePage(ctx context.Context, scan graph.Unresolve
 }
 
 // scanUnresolved reads a row of an id and lookupEdgeCols, and measures it.
-func (r *edgeReader) scanUnresolved(rows *sql.Rows) (id int64, edge *graph.Edge, encodedBytes int, err error) {
+func (r *edgeReader) scanUnresolved(rows rowScanner) (id int64, edge *graph.Edge, encodedBytes int, err error) {
 	row := analysisEdgePageScanner{rows: rows}
 	if edge, err = r.scanAny(&row); err != nil {
 		return 0, nil, 0, fmt.Errorf("scan unresolved edge %d: %w", row.id, err)

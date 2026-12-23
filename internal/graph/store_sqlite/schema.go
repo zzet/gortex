@@ -763,6 +763,15 @@ func graphCoreIndexCount() int {
 	return len(bulkDroppableIndexes) + len(bulkAlwaysLiveIndexes) + len(standaloneGraphIndexes) + len(symbolIndexes)
 }
 
+// graphCoreIndexDDL returns the definitions of the core indexes of nodes and edges.
+func graphCoreIndexDDL() []string {
+	ddl := slices.Clone(standaloneGraphIndexes)
+	for _, idx := range slices.Concat(bulkDroppableIndexes, bulkAlwaysLiveIndexes) {
+		ddl = append(ddl, idx.ddl)
+	}
+	return ddl
+}
+
 // createGraphCoreIndexes builds every secondary index over nodes and edges.
 //
 // Called after the migration steps because the v16 step drops and rebuilds both

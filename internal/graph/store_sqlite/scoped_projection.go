@@ -379,6 +379,7 @@ func (s *Store) streamScopedEdges(query string, args []any, maxID int64, yield f
 			return false
 		}
 		page := make([]*graph.Edge, 0, scopedProjectionPage)
+		rowsRead := 0
 		for rows.Next() {
 			var edgeID int64
 			edge, scanErr := read.scan(edgeIDScanner{scanner: rows, id: &edgeID})
@@ -388,6 +389,7 @@ func (s *Store) streamScopedEdges(query string, args []any, maxID int64, yield f
 				return false
 			}
 			lastID = edgeID
+			rowsRead++
 			if edge != nil {
 				page = append(page, edge)
 			}
@@ -398,9 +400,6 @@ func (s *Store) streamScopedEdges(query string, args []any, maxID int64, yield f
 			return false
 		}
 		_ = rows.Close()
-		if len(page) == 0 {
-			return true
-		}
 		endpointIDs := make([]string, 0, len(page)*2)
 		for _, edge := range page {
 			endpointIDs = append(endpointIDs, edge.From)
@@ -416,7 +415,8 @@ func (s *Store) streamScopedEdges(query string, args []any, maxID int64, yield f
 				return false
 			}
 		}
-		if len(page) < scopedProjectionPage {
+		// Not len(page): the reader leaves invalid edges out.
+		if rowsRead < scopedProjectionPage {
 			return true
 		}
 	}

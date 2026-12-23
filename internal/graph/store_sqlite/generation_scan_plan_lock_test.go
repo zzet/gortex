@@ -361,3 +361,41 @@ WHERE e.view_gen = 0 AND e.kind = 'calls' AND n.repo_prefix = 'repo' ORDER BY e.
 		t.Fatalf("without edges_by_generation EdgesInScopeSeq returned %d rows, want %d in id order", len(got), len(want))
 	}
 }
+
+// A row the reader leaves out still counts towards its page.
+func TestEdgesInScopeSeqGoesPastAnInvalidEdge(t *testing.T) {
+	s, err := Open(filepath.Join(t.TempDir(), "invalid.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+	source := &graph.Node{ID: "a.go::T", Kind: graph.KindType, Name: "T", FilePath: "a.go", RepoPrefix: "repo"}
+	var edges []*graph.Edge
+	for line := range scopedProjectionPage + 1 {
+		edges = append(edges, &graph.Edge{From: source.ID, To: "a.go::I", Kind: graph.EdgeImplements, FilePath: "a.go", Line: line})
+	}
+	if err := s.AddBatchChecked([]*graph.Node{source}, edges); err != nil {
+		t.Fatal(err)
+	}
+	read := func() (count int) {
+		for range s.EdgesInScopeSeq([]string{"repo"}, nil, graph.EdgeImplements) {
+			count++
+		}
+		return count
+	}
+	if got := read(); got != len(edges) {
+		t.Fatalf("read %d edges of %d", got, len(edges))
+	}
+	// Writers refuse such a target now, but an old store may hold one.
+	for _, statement := range []string{
+		`INSERT INTO symbol_ids(text) VALUES ('a.go::F#param:p')`,
+		`UPDATE edges SET to_key = (SELECT key FROM symbol_ids WHERE text = 'a.go::F#param:p') WHERE line = 7`,
+	} {
+		if _, err := s.writerDB.Exec(statement); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := read(); got != len(edges)-1 {
+		t.Fatalf("read %d edges of %d with one invalid", got, len(edges))
+	}
+}

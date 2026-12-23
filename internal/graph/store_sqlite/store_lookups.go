@@ -652,16 +652,18 @@ func edgeCandidatesEndpointQuery(pairs int) string {
 	       ORDER BY e.kind, e.id`
 }
 
+// A site's bucket lists its edges in row id order. The index that serves the
+// site probes has the target's key before the row id, and that key depends on
+// which generation named the target first.
 func edgeCandidatesExactSiteQuery(triples int) string {
 	return `WITH wanted(from_id, line, kind) AS (VALUES ` + edgeCandidatesValues(triples, "(?, ?, ?)") + `)
 	      SELECT DISTINCT ` + lookupQualifiedEdgeCols + `
 	        FROM wanted AS w
 	        CROSS JOIN edges AS e ON e.from_key = (SELECT key FROM symbol_ids WHERE text = w.from_id) AND e.kind = w.kind AND e.line = w.line
-	       WHERE e.view_gen = ?`
+	       WHERE e.view_gen = ?
+	       ORDER BY e.id`
 }
 
-// A site's bucket lists its edges in row id order, which the index that serves
-// this probe interleaves with kind.
 func edgeCandidatesAnySiteQuery(pairs int) string {
 	return `WITH wanted(from_id, line) AS (VALUES ` + edgeCandidatesValues(pairs, "(?, ?)") + `)
 	      SELECT DISTINCT ` + lookupQualifiedEdgeCols + `

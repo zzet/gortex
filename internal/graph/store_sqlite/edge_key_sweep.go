@@ -28,9 +28,9 @@ import (
 // turn.
 type edgeKeySweep struct {
 	seen  int64 // edgeRowsWritten at the last look
-	swept int64 // edgeRowsWritten at the last sweep
-	edges int64 // how many edges the last sweep read
-	known bool  // swept counts what earlier processes wrote
+	swept int64 // edgeRowsWritten at the last sweep, or when the store was opened
+	edges int64 // how many edges there were at the last sweep, or at the first look
+	known bool  // swept counts what earlier processes left
 
 	// unused is what is left to delete. until is the row number to record when it
 	// is all gone.
@@ -43,6 +43,11 @@ type edgeKeySweep struct {
 type unusedEdgeKeys struct {
 	table string
 	keys  []int64
+}
+
+// newEdgeKeySweep is for a store that is being opened.
+func newEdgeKeySweep() edgeKeySweep {
+	return edgeKeySweep{seen: -1, swept: edgeRowsWritten.Load()}
 }
 
 var (
@@ -66,11 +71,13 @@ const (
 	edgeKeySweepLimit = time.Second
 )
 
-// edgeKeySweepTableSQL records which edge rows existed at the last sweep, as the
-// row number the next edge had.
+// edgeKeySweepTableSQL records the last sweep: the row number the last edge had
+// and how many edges there were. The next process finds from them how many were
+// added and how many deleted since.
 const edgeKeySweepTableSQL = `CREATE TABLE IF NOT EXISTS edge_key_sweep (
-    id       INTEGER PRIMARY KEY CHECK (id = 1),
-    edge_seq INTEGER NOT NULL
+    id        INTEGER PRIMARY KEY CHECK (id = 1),
+    edge_seq  INTEGER NOT NULL,
+    edge_rows INTEGER NOT NULL
 );
 `
 
@@ -99,11 +106,15 @@ func (w *edgeKeySweep) due(ctx context.Context, s *Store) bool {
 		return true
 	}
 	if !w.known {
-		var before int64
-		if err := s.backgroundDB.QueryRowContext(ctx, `SELECT `+edgeSeqSQL+` - coalesce((SELECT edge_seq FROM edge_key_sweep WHERE id = 1), 0)`).Scan(&before); err != nil {
+		var seq, sweptSeq, sweptRows int64
+		if err := s.backgroundDB.QueryRowContext(ctx, `SELECT `+edgeSeqSQL+`, (SELECT count(*) FROM edges),
+ coalesce((SELECT edge_seq FROM edge_key_sweep), 0), coalesce((SELECT edge_rows FROM edge_key_sweep), 0)`).Scan(&seq, &w.edges, &sweptSeq, &sweptRows); err != nil {
 			return false
 		}
-		w.known, w.swept = true, written-before
+		// An edge that got another target counts only in the process that wrote it.
+		added := seq - sweptSeq
+		deleted := max(sweptRows+added-w.edges, 0)
+		w.known, w.swept = true, min(w.swept, written-added-deleted)
 	}
 	return written-w.swept >= max(edgeKeySweepMinRows, w.edges/edgeKeySweepShare)
 }
@@ -150,12 +161,13 @@ func (s *Store) sweepEdgeKeys(ctx context.Context, w *edgeKeySweep) error {
 	})
 }
 
-// read finds the keys no edge names.
+// read finds the keys no edge names. One that is interrupted changes nothing, so
+// the sweep stays due.
 func (w *edgeKeySweep) read(ctx context.Context, s *Store) error {
-	*w = edgeKeySweep{seen: w.seen, swept: edgeRowsWritten.Load(), known: true, reading: time.Now()}
+	next := edgeKeySweep{seen: w.seen, swept: edgeRowsWritten.Load(), known: true, reading: time.Now()}
 	var symbols, paths int64
 	if err := s.backgroundDB.QueryRowContext(ctx, `SELECT `+edgeSeqSQL+`,
- (SELECT max(key) FROM symbol_ids), (SELECT max(key) FROM edge_paths)`).Scan(&w.until, &symbols, &paths); err != nil {
+ (SELECT max(key) FROM symbol_ids), (SELECT max(key) FROM edge_paths)`).Scan(&next.until, &symbols, &paths); err != nil {
 		return err
 	}
 	namedSymbols, namedPaths := newKeySet(symbols), newKeySet(paths)
@@ -164,7 +176,7 @@ func (w *edgeKeySweep) read(ctx context.Context, s *Store) error {
 		return err
 	}
 	for _, generation := range generations {
-		if err := w.readGeneration(ctx, s, generation, namedSymbols, namedPaths); err != nil {
+		if err := next.readGeneration(ctx, s, generation, namedSymbols, namedPaths); err != nil {
 			return err
 		}
 	}
@@ -179,11 +191,11 @@ func (w *edgeKeySweep) read(ctx context.Context, s *Store) error {
 				unused.keys = append(unused.keys, key)
 			}
 		}, dictionary.last); err != nil {
-			w.unused = nil
 			return err
 		}
-		w.unused = append(w.unused, unused)
+		next.unused = append(next.unused, unused)
 	}
+	*w = next
 	return nil
 }
 
@@ -229,6 +241,9 @@ func (s *Store) deleteUnusedKeys(ctx, runCtx context.Context, table string, keys
 	}
 	var removed int64
 	err = s.sweepWrite(ctx, runCtx, func(ctx context.Context) error {
+		// Before the delete: one that was cancelled may still have committed, and
+		// the sweep may give way after any of them.
+		s.edgeTextLoader.removed.Store(true)
 		result, err := s.writerDB.ExecContext(ctx, deleteUnusedKeysSQL[table], string(payload))
 		if err != nil {
 			return err
@@ -260,14 +275,13 @@ func (s *Store) sweepWrite(ctx, runCtx context.Context, write func(context.Conte
 
 func (w *edgeKeySweep) finish(ctx, runCtx context.Context, s *Store) error {
 	if err := s.sweepWrite(ctx, runCtx, func(ctx context.Context) error {
-		_, err := s.writerDB.ExecContext(ctx, `INSERT INTO edge_key_sweep(id, edge_seq) VALUES (1, ?)
-ON CONFLICT (id) DO UPDATE SET edge_seq = excluded.edge_seq`, w.until)
+		_, err := s.writerDB.ExecContext(ctx, `INSERT INTO edge_key_sweep(id, edge_seq, edge_rows) VALUES (1, ?, ?)
+ON CONFLICT (id) DO UPDATE SET edge_seq = excluded.edge_seq, edge_rows = excluded.edge_rows`, w.until, w.edges)
 		return err
 	}); err != nil {
 		return err
 	}
 	if w.removed > 0 {
-		s.edgeTextLoader.removed.Store(true)
 		log.Printf("store_sqlite: unused edge keys deleted keys=%d edges=%d duration=%s", w.removed, w.edges, time.Since(w.reading).Round(time.Millisecond))
 	}
 	return nil

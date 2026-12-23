@@ -122,9 +122,10 @@ type storeSpaceStats struct {
 	freelistPages uint64
 	mainBytes     uint64 // main database file size
 	walBytes      uint64 // -wal file size; 0 when absent
-	// converts is set when nodes and edges still have to be copied into the
-	// layout this binary writes, and copiedShare is the share of their rows
-	// that will be: the rest belongs to generations that are already dead.
+	// converts is set when nodes or edges still have to be copied into the
+	// layout this binary writes, and copiedShare is the share of the rows of
+	// those tables that will be: the rest belongs to generations that are
+	// already dead.
 	converts    bool
 	copiedShare float64
 }
@@ -162,7 +163,7 @@ func readStoreSpaceStats(probe storeProbe, converts bool) (storeSpaceStats, erro
 		if stats.converts, err = graphConversionPending(db, currentGraphLayout); err != nil {
 			return stats, err
 		}
-		stats.copiedShare = graphConversionCopiedShare(db)
+		stats.copiedShare = graphConversionCopiedShare(db, currentGraphLayout)
 	}
 	info, err := os.Stat(probe.filename)
 	if err != nil {

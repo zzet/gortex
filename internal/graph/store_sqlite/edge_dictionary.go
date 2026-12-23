@@ -209,24 +209,28 @@ func (k edgeKeys) of(e *graph.Edge) edgeIdentityKeys {
 	return edgeIdentityKeys{from: k.symbols[e.From], to: k.symbols[e.To], file: k.paths[e.FilePath], kind: e.Kind, line: e.Line}
 }
 
-// texts returns the way back from a key to the text it was resolved from.
-func (k edgeKeys) texts() edgeKeyTexts {
-	texts := edgeKeyTexts{symbols: make(map[int64]string, len(k.symbols)), paths: make(map[int64]string, len(k.paths))}
-	for text, key := range k.symbols {
-		texts.symbols[key] = text
-	}
-	for text, key := range k.paths {
-		texts.paths[key] = text
-	}
-	return texts
+// insertedEdges says which edges of a batch became rows. Several edges of a batch
+// may be one row: they are equal, or differ in bytes that JSON replaces.
+type insertedEdges struct {
+	keys edgeKeys
+	rows map[edgeIdentityKeys]struct{}
 }
 
-type edgeKeyTexts struct {
-	symbols, paths map[int64]string
+func (i insertedEdges) add(rows *sql.Rows) error {
+	var key edgeIdentityKeys
+	if err := rows.Scan(&key.from, &key.to, &key.kind, &key.file, &key.line); err != nil {
+		return err
+	}
+	i.rows[key] = struct{}{}
+	return nil
 }
 
-func (t edgeKeyTexts) identity(k edgeIdentityKeys) sqliteEdgeIdentity {
-	return sqliteEdgeIdentity{from: t.symbols[k.from], to: t.symbols[k.to], kind: k.kind, filePath: t.paths[k.file], line: k.line}
+// take reports whether e became a row, once for each row.
+func (i insertedEdges) take(e *graph.Edge) bool {
+	key := i.keys.of(e)
+	_, inserted := i.rows[key]
+	delete(i.rows, key)
+	return inserted
 }
 
 // edgeTexts collects the texts of the edges a writer is about to store.

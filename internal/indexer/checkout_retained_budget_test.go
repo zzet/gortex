@@ -1408,7 +1408,7 @@ func TestRetainedBudgetConcurrentRouteMoveAndResurrection(t *testing.T) {
 	require.True(t, c.holdsRetainedOrRouted(tip))
 }
 
-const retainedTraceBytes = int64(23552) // eight nodes, seven edges, one file
+const retainedTraceBytes = int64(28416) // eight nodes, seven edges, one file
 
 func BenchmarkRetainedLayerBudgetSweep(b *testing.B) {
 	for _, tc := range []struct {

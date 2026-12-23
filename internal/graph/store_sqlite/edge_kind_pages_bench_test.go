@@ -116,7 +116,7 @@ func BenchmarkEdgeKindReaders(b *testing.B) {
 		}
 	}
 	previousCensus := func(row func()) int {
-		rows, err := s.db.Query(`SELECT from_id, to_id, file_path, line, meta FROM edges INDEXED BY edges_by_kind
+		rows, err := s.db.Query(`SELECT `+edgeFromText+`, `+edgeToText+`, `+edgeFileText+`, line, meta FROM edges INDEXED BY edges_by_kind
 WHERE kind = ? AND view_gen = ? ORDER BY id`, string(graph.EdgeCalls), int64(0))
 		if err != nil {
 			b.Fatal(err)

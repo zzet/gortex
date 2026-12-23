@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 
@@ -182,4 +183,20 @@ func TestRowCountersReinstallAfterLostTriggersAndKillSwitch(t *testing.T) {
 	require.NoError(t, s2.EnsureRowCounters(ctx))
 	require.False(t, s2.RowCountersReady())
 	require.Equal(t, 12, s2.NodeCount())
+}
+
+// A failed read of the counters turns them off for the moment, not until the store
+// is opened again.
+func TestRowCounterInstallerChecksCountersAgain(t *testing.T) {
+	t.Setenv("GORTEX_SQLITE_LAZY_INDEXES", "on")
+	delay, poll := rowCountersInitialDelay, rowCountersPollInterval
+	rowCountersInitialDelay, rowCountersPollInterval = time.Millisecond, time.Millisecond
+	t.Cleanup(func() { rowCountersInitialDelay, rowCountersPollInterval = delay, poll })
+	s, err := Open(filepath.Join(t.TempDir(), "installer.sqlite"))
+	require.NoError(t, err)
+	defer func() { require.NoError(t, s.Close()) }()
+	for range 2 {
+		require.Eventually(t, s.RowCountersReady, 30*time.Second, time.Millisecond)
+		s.rowCountersReady.Store(false)
+	}
 }

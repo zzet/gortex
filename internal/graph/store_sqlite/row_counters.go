@@ -615,7 +615,8 @@ func rowCounterInstallEnabled() bool {
 }
 
 // startRowCounterInstaller installs and seeds the counters beside the checkpoint
-// loop, trying again until it succeeds. The returned join waits for it after
+// loop. It keeps looking after it succeeded: a failed read of the counters turns
+// them off until they are checked again. The returned join waits for it after
 // stopCheckpoint closes.
 func (s *Store) startRowCounterInstaller() (join func()) {
 	if s.coreless() || s.stopCheckpoint == nil || s.db == s.writerDB || !rowCounterInstallEnabled() {
@@ -625,7 +626,7 @@ func (s *Store) startRowCounterInstaller() (join func()) {
 	go func() {
 		defer close(done)
 		wait := rowCountersInitialDelay
-		for !s.rowCountersReady.Load() {
+		for {
 			timer := time.NewTimer(wait)
 			select {
 			case <-s.stopCheckpoint:
@@ -634,6 +635,9 @@ func (s *Store) startRowCounterInstaller() (join func()) {
 			case <-timer.C:
 			}
 			wait = rowCountersPollInterval
+			if s.rowCountersReady.Load() {
+				continue
+			}
 			if err := s.ensureRowCountersUntilStopped(); err != nil {
 				log.Printf("store_sqlite: row counters deferred error=%q next_attempt_in=%s", err, wait)
 			}

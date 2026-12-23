@@ -147,12 +147,16 @@ func upgradeKillPoints(stored int) []upgradeKillPoint {
 		upgradeKillPoint{upgradeBeforeStamp, currentSchemaVersion, "before_stamp"})
 }
 
-// conversionKillPoints is one kill in every phase of a graph conversion and on
-// both sides of every change of phase.
-func conversionKillPoints() []upgradeKillPoint {
+// conversionKillPoints is one kill in every phase of a graph conversion from
+// stored and on both sides of every change of phase.
+func conversionKillPoints(stored int) []upgradeKillPoint {
 	points := []upgradeKillPoint{{convertBegun, currentSchemaVersion, "convert_begun"},
 		{convertOldIndexDropped, currentSchemaVersion, "convert_dropping"}}
-	for _, table := range []string{"nodes", "edges"} {
+	tables := []string{"nodes", "edges"}
+	if stored >= generationRowsTogetherSchemaVersion {
+		tables = tables[1:] // its nodes need no conversion
+	}
+	for _, table := range tables {
 		points = append(points,
 			upgradeKillPoint{convertInChunkPoint(table), currentSchemaVersion, "convert_in_" + table + "_chunk"},
 			upgradeKillPoint{convertChunkPoint(table), currentSchemaVersion, "convert_" + table + "_chunk"},
@@ -395,7 +399,7 @@ func TestUpgradeKillPointsRecoverEveryFixture(t *testing.T) {
 			}
 
 			if source.name == converts {
-				points = append(points, conversionKillPoints()...)
+				points = append(points, conversionKillPoints(source.version)...)
 			}
 			for _, kp := range points {
 				t.Run(kp.label, func(t *testing.T) {

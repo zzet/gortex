@@ -98,13 +98,18 @@ func (t *edgeTextCache) load(ctx context.Context, db *sql.DB, limit int64, fresh
 		return nil, err
 	}
 	next.paths = paths.edgeTextTable
+	keptSymbols := t.symbols
+	if t.paths.lost(&next.paths) {
+		// A text in memory may start with a path that no longer is.
+		keptSymbols = noEdgeTextCache.symbols
+	}
 	pathKeys := make(map[string]uint32)
 	for key := int64(1); key <= next.paths.last; key++ {
 		if _, text, ok := next.paths.raw(key); ok && text != "" && key < edgeTextRemoved {
 			pathKeys[text] = uint32(key)
 		}
 	}
-	symbols, _, err := t.symbols.load(ctx, db, "symbol_ids", pathKeys, limit-used)
+	symbols, _, err := keptSymbols.load(ctx, db, "symbol_ids", pathKeys, limit-used)
 	if err != nil {
 		return nil, err
 	}
@@ -120,16 +125,30 @@ type loadedEdgeTextTable struct {
 	full bool
 }
 
+// load returns t extended up to the last key of table, or up to the last chunk
+// that fits limit, and the memory it uses.
 func (t edgeTextTable) load(ctx context.Context, db *sql.DB, table string, paths map[string]uint32, limit int64) (next loadedEdgeTextTable, used int64, err error) {
 	var last int64
 	if err := db.QueryRowContext(ctx, `SELECT coalesce(max(key), 0) FROM `+table).Scan(&last); err != nil {
 		return next, 0, err
 	}
+	chunks := make([]*edgeTextChunk, 0, last/edgeTextChunkKeys+1)
+	// add takes the next chunk unless it is over the limit.
+	add := func(chunk *edgeTextChunk) bool {
+		if used+chunk.bytes() > limit {
+			next.chunks, next.last, next.full = chunks, int64(len(chunks))*edgeTextChunkKeys-1, true
+			return false
+		}
+		used += chunk.bytes()
+		chunks = append(chunks, chunk)
+		return true
+	}
 	// The last chunk may have been loaded half full. Read it again.
 	kept := (t.last + 1) / edgeTextChunkKeys
-	chunks := append(make([]*edgeTextChunk, 0, last/edgeTextChunkKeys+1), t.chunks[:min(kept, int64(len(t.chunks)))]...)
-	for _, chunk := range chunks {
-		used += chunk.bytes()
+	for _, chunk := range t.chunks[:min(kept, int64(len(t.chunks)))] {
+		if !add(chunk) {
+			return next, used, nil
+		}
 	}
 	for int64(len(chunks))*edgeTextChunkKeys <= last {
 		batch := make([]*edgeTextChunk, min(edgeTextLoadChunks, last/edgeTextChunkKeys+1-int64(len(chunks))))
@@ -137,12 +156,9 @@ func (t edgeTextTable) load(ctx context.Context, db *sql.DB, table string, paths
 			return next, 0, err
 		}
 		for _, chunk := range batch {
-			if used+chunk.bytes() > limit {
-				next.chunks, next.last, next.full = chunks, int64(len(chunks))*edgeTextChunkKeys-1, true
+			if !add(chunk) {
 				return next, used, nil
 			}
-			used += chunk.bytes()
-			chunks = append(chunks, chunk)
 		}
 	}
 	next.chunks, next.last = chunks, max(last, t.last)
@@ -203,6 +219,24 @@ func loadEdgeTextChunks(ctx context.Context, db *sql.DB, table string, chunks []
 	return rows.Err()
 }
 
+// lost reports whether next, which was loaded from t, misses a text of t.
+func (t *edgeTextTable) lost(next *edgeTextTable) bool {
+	for at, chunk := range t.chunks {
+		if at < len(next.chunks) && next.chunks[at] == chunk {
+			continue
+		}
+		for first, slot := int64(at)*edgeTextChunkKeys, int64(0); slot < edgeTextChunkKeys; slot++ {
+			if _, _, held := t.raw(first + slot); !held {
+				continue
+			}
+			if _, _, holds := next.raw(first + slot); !holds {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func (c *edgeTextChunk) bytes() int64 {
 	size := int64(unsafe.Sizeof(c))
 	if c != nil {
@@ -230,7 +264,10 @@ func (t *edgeTextCache) text(table *edgeTextTable, key int64) (string, error) {
 	if path == 0 {
 		return strings.Clone(rest), nil
 	}
-	_, prefix, _ := t.paths.raw(int64(path))
+	_, prefix, ok := t.paths.raw(int64(path))
+	if !ok {
+		return "", fmt.Errorf("the text of key %d starts with path %d, which has no text", key, path)
+	}
 	return prefix + rest, nil
 }
 
@@ -409,7 +446,7 @@ func (r *edgeReader) bounds() (symbols, paths int64) { return r.symbols.last, r.
 type edgeTextLoader struct {
 	loaded  atomic.Pointer[edgeTextCache]
 	lookups atomic.Int64
-	removed atomic.Bool // rows were deleted: read everything again
+	removed atomic.Bool // keys may have been deleted: read everything again
 
 	wake   chan struct{} // nil when this store looks up every text
 	cancel context.CancelFunc
@@ -440,11 +477,11 @@ func (s *Store) startEdgeTextWorker() {
 	if limit > 0 {
 		l.wake = wake
 	}
+	sweep := newEdgeKeySweep()
 	go func() {
 		defer close(l.done)
 		look := time.NewTicker(edgeKeySweepPoll)
 		defer look.Stop()
-		sweep := edgeKeySweep{seen: -1}
 		for {
 			select {
 			case <-ctx.Done():
@@ -456,7 +493,7 @@ func (s *Store) startEdgeTextWorker() {
 				}
 				if err := s.sweepEdgeKeys(ctx, &sweep); err != nil && ctx.Err() == nil && !errors.Is(err, ErrMaintenanceBusy) {
 					log.Printf("store_sqlite: unused edge keys not deleted error=%q", err)
-					sweep = edgeKeySweep{seen: sweep.seen, swept: edgeRowsWritten.Load(), known: true}
+					sweep = edgeKeySweep{seen: sweep.seen, swept: edgeRowsWritten.Load(), edges: sweep.edges, known: true}
 				}
 				if !l.removed.Load() || l.loaded.Load() == nil {
 					continue
@@ -479,6 +516,9 @@ func (s *Store) loadEdgeTexts(ctx context.Context, limit int64) error {
 	started := time.Now()
 	next, err := texts.load(ctx, s.backgroundDB, limit, fresh)
 	if err != nil {
+		if fresh {
+			l.removed.Store(true)
+		}
 		return err
 	}
 	l.loaded.Store(next)

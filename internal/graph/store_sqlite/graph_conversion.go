@@ -23,13 +23,18 @@ import (
 //
 // The phases, in order:
 //
-//	drop    the old indexes and triggers go, one transaction each. The pages
-//	        they free are where the copies are written, so the file does not
-//	        grow by a second copy of the graph.
+//	drop    the triggers of both tables and the old indexes of the ones that
+//	        will be copied go, one transaction each. The pages they free are
+//	        where the copies are written, so the file does not grow by a second
+//	        copy of the graph.
 //	nodes   rows are copied by (view_gen, id) into a table of the new layout;
 //	        the last transaction swaps it in under the old name.
 //	edges   the same for edges; row ids are kept.
 //	index   the indexes of the new layout, one transaction each.
+//
+// A table that is in the new layout already is left as it is, with its indexes
+// unless their definition changed. It keeps the rows of its dead generations, and
+// the space check does not count what building its indexes over them would take.
 //
 // Until a table is swapped its old copy is complete, so a binary whose layout
 // differs from the one a conversion was started for discards the partial copy
@@ -189,7 +194,7 @@ func (compactEdgeLayout) copyRows(ctx context.Context, tx *sql.Tx, table, rebuil
 	index, _ := graphRowIndex(table)
 	source := table + ` INDEXED BY ` + index
 	where, args := rows.where()
-	copyRows := ``
+	var copyRows string
 	if table == "nodes" {
 		columns, err := sharedCopyColumns(tx, table, rebuilt)
 		if err != nil {
@@ -227,6 +232,11 @@ ORDER BY first`,
 	return result.RowsAffected()
 }
 
+// unresolvedTargetSQL is graph.IsUnresolvedTarget. The text layout computed
+// is_unresolved with LIKE, which ignores case: a Ruby target like
+// app.rb::Unresolved::Orders.check was marked too.
+const unresolvedTargetSQL = `(substr(to_id, 1, 12) = 'unresolved::' OR instr(to_id, '::unresolved::') > 0)`
+
 // compactEdgeCopySQL copies rows of a text edges table whose texts the
 // dictionaries already hold. A text without a key is NULL, which the table
 // refuses.
@@ -236,7 +246,7 @@ func compactEdgeCopySQL(source, rebuilt, where string) string {
 SELECT id, view_gen,
        (SELECT key FROM symbol_ids WHERE text = from_id), (SELECT key FROM symbol_ids WHERE text = to_id), kind,
        (SELECT key FROM edge_paths WHERE text = file_path), line, confidence, confidence_label,
-       origin, tier, cross_repo, is_unresolved, resolve_terminal, resolve_terminal_reason, semantic_source, meta
+       origin, tier, cross_repo, ` + unresolvedTargetSQL + `, resolve_terminal, resolve_terminal_reason, semantic_source, meta
 FROM ` + source + ` WHERE ` + where + ` ORDER BY id`
 }
 
@@ -258,19 +268,25 @@ func schemaProbe(db schemaColumnDB, query string, args ...any) (bool, error) {
 // currentGraphLayout is the layout schema version currentSchemaVersion stores.
 var currentGraphLayout graphLayout = compactEdgeLayout{}
 
-// graphConversionPending reports whether either graph table still has to be
-// copied into layout.
-func graphConversionPending(db schemaColumnDB, layout graphLayout) (bool, error) {
+// tablesToConvert returns the graph tables that still have to be copied into
+// layout.
+func tablesToConvert(db schemaColumnDB, layout graphLayout) ([]string, error) {
+	var tables []string
 	for _, table := range []string{"nodes", "edges"} {
 		created, err := layout.created(db, table)
 		if err != nil {
-			return false, fmt.Errorf("%s: %w", table, err)
+			return nil, fmt.Errorf("%s: %w", table, err)
 		}
 		if !created {
-			return true, nil
+			tables = append(tables, table)
 		}
 	}
-	return false, nil
+	return tables, nil
+}
+
+func graphConversionPending(db schemaColumnDB, layout graphLayout) (bool, error) {
+	tables, err := tablesToConvert(db, layout)
+	return len(tables) > 0, err
 }
 
 // graphConversionState is the resume record.
@@ -329,7 +345,7 @@ func beginGraphConversion(tx *sql.Tx, layout graphLayout, from, version int) err
 	if err := skipDeadGenerations(tx); err != nil {
 		return fmt.Errorf("skip dead generations: %w", err)
 	}
-	total, err := graphConversionRows(tx)
+	total, err := graphConversionRows(tx, layout)
 	if err != nil {
 		return fmt.Errorf("count rows: %w", err)
 	}
@@ -387,24 +403,29 @@ func collectDeadGenerations(tx *sql.Tx) error {
 
 // graphConversionRows is how many rows the conversion will copy, from the
 // per-generation counters, or 0 when the store has none it can trust.
-func graphConversionRows(tx *sql.Tx) (int64, error) {
+func graphConversionRows(tx *sql.Tx, layout graphLayout) (int64, error) {
 	seeded, err := schemaProbe(tx, `SELECT (SELECT count(*) FROM sqlite_schema WHERE type = 'table' AND name IN (?, ?)) = 2
  AND (SELECT count(*) FROM sqlite_schema WHERE type = 'trigger' AND tbl_name IN ('nodes', 'edges') AND name LIKE '`+rowCountsTable+`_%') = 6`,
 		rowCountsTable, rowCountsState)
 	if err != nil || !seeded {
 		return 0, err
 	}
+	tables, err := tablesToConvert(tx, layout)
+	if err != nil || len(tables) == 0 {
+		return 0, err
+	}
 	var total int64
-	err = tx.QueryRow(`SELECT COALESCE(SUM(nodes + edges), 0) FROM ` + rowCountsTable + `
+	err = tx.QueryRow(`SELECT COALESCE(SUM(` + strings.Join(tables, " + ") + `), 0) FROM ` + rowCountsTable + `
 WHERE (SELECT seeded FROM ` + rowCountsState + ` WHERE id = 1) = 1
   AND view_gen NOT IN (SELECT view_gen FROM ` + graphConversionSkippedTable + `)`).Scan(&total)
 	return max(total, 0), err
 }
 
-// graphConversionCopiedShare is the share of the graph rows a conversion of the
-// store db reads would copy. db may be read only: the generations to skip are
-// collected in a temporary table. Whatever cannot be told counts as copied.
-func graphConversionCopiedShare(db *sql.DB) float64 {
+// graphConversionCopiedShare is the share of the rows of the tables to convert
+// that a conversion of the store db reads would copy. db may be read only: the
+// generations to skip are collected in a temporary table. Whatever cannot be
+// told counts as copied.
+func graphConversionCopiedShare(db *sql.DB, layout graphLayout) float64 {
 	tx, err := db.Begin()
 	if err != nil {
 		return 1
@@ -413,11 +434,11 @@ func graphConversionCopiedShare(db *sql.DB) float64 {
 	if _, err := tx.Exec(`CREATE TEMP TABLE ` + graphConversionSkippedTable + ` (view_gen INTEGER PRIMARY KEY)`); err != nil {
 		return 1
 	}
-	all, err := graphConversionRows(tx)
+	all, err := graphConversionRows(tx, layout)
 	if err != nil || all == 0 || collectDeadGenerations(tx) != nil {
 		return 1
 	}
-	copied, err := graphConversionRows(tx)
+	copied, err := graphConversionRows(tx, layout)
 	if err != nil {
 		return 1
 	}
@@ -665,17 +686,28 @@ func (c *graphConverter) enter(phase string, run func(*sql.Tx) error) error {
 	return nil
 }
 
-// dropOldIndexes drops every index and trigger of the two tables except the
-// index each one's rows are walked by.
+// dropOldIndexes drops the triggers of the two tables and their indexes, except
+// the ones their rows are walked by. A table that needs no conversion also keeps
+// every index that is as the new layout defines it.
 func (c *graphConverter) dropOldIndexes() error {
 	c.report("dropping the old indexes", 0)
 	keepNodes, nodesDDL := graphRowIndex("nodes")
 	keepEdges, edgesDDL := graphRowIndex("edges")
+	converted, err := tablesToConvert(c, c.layout)
+	if err != nil {
+		return err
+	}
+	current := graphCoreIndexDDL()
+	for i, ddl := range current {
+		current[i] = strings.Replace(ddl, "IF NOT EXISTS ", "", 1) // as sqlite_schema has it
+	}
+	args := slices.Concat([]any{keepNodes, keepEdges}, toAnyArgs(converted), toAnyArgs(current))
 	for {
 		var kind, name string
 		err := c.conn.QueryRowContext(c.ctx, `SELECT type, name FROM sqlite_schema
-WHERE tbl_name IN ('nodes', 'edges') AND sql IS NOT NULL AND type IN ('index', 'trigger') AND name NOT IN (?, ?)
-ORDER BY type DESC, rowid LIMIT 1`, keepNodes, keepEdges).Scan(&kind, &name)
+WHERE tbl_name IN ('nodes', 'edges') AND sql IS NOT NULL AND name NOT IN (?, ?)
+  AND (type = 'trigger' OR type = 'index' AND (tbl_name IN (`+inPlaceholders(len(converted))+`) OR sql NOT IN (`+inPlaceholders(len(current))+`)))
+ORDER BY type DESC, rowid LIMIT 1`, args...).Scan(&kind, &name)
 		if errors.Is(err, sql.ErrNoRows) {
 			break
 		}

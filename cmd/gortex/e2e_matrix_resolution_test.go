@@ -863,7 +863,7 @@ func e2eResolutionNonServedArms() []e2eResolutionNonServedArm {
 	const repo = issue767FixturePrefix
 	return []e2eResolutionNonServedArm{
 		{Table: "nodes", Select: "SELECT 'node gen'||CAST(view_gen AS TEXT)||' '||id||' kind='||kind FROM nodes WHERE view_gen<>0 AND repo_prefix='" + repo + "'"},
-		{Table: "edges", Select: "SELECT 'edge gen'||CAST(view_gen AS TEXT)||' '||from_id||' -'||kind||'-> '||to_id FROM edges_text WHERE view_gen<>0 AND from_id LIKE '" + repo + "%'"},
+		{Table: "edges_text", Select: "SELECT 'edge gen'||CAST(view_gen AS TEXT)||' '||from_id||' -'||kind||'-> '||to_id FROM edges_text WHERE view_gen<>0 AND from_id LIKE '" + repo + "%'"},
 		{Table: "ref_facts", Select: "SELECT 'ref_fact gen'||CAST(view_gen AS TEXT)||' '||from_id||' -'||kind||'-> '||to_id||' ref='||ref_name FROM ref_facts WHERE view_gen<>0 AND repo_prefix='" + repo + "'"},
 		{Table: "files", Select: "SELECT 'file gen'||CAST(view_gen AS TEXT)||' '||file_path||' nodes='||CAST(node_count AS TEXT) FROM files WHERE view_gen<>0 AND repo_prefix='" + repo + "'"},
 		{Table: "file_index_failures", Select: "SELECT 'index_failure gen'||CAST(view_gen AS TEXT)||' '||file_path||' denied='||CAST(permission_denied AS TEXT) FROM file_index_failures WHERE view_gen<>0 AND repo_prefix='" + repo + "'"},
