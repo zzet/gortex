@@ -282,26 +282,6 @@ func TestTrigramBudgetEvictsOnBytes(t *testing.T) {
 	}
 }
 
-// TestTrigramBudgetNeverEvictsTheCaller pins the deliberate choice that a
-// repo larger than the whole budget parks over it rather than thrashing:
-// evicting the build being paid for right now would rebuild it immediately.
-func TestTrigramBudgetNeverEvictsTheCaller(t *testing.T) {
-	now := time.Unix(1_700_000_000, 0)
-	b := newTestTrigramBudget(time.Hour, 10, &now)
-	b.maxBytes = 10
-
-	released := false
-	huge := &Indexer{}
-	b.touch(huge, func() { released = true }, 1<<30)
-
-	if released {
-		t.Error("the budget evicted the searcher its own caller is using")
-	}
-	if b.live() != 1 {
-		t.Errorf("live = %d, want 1", b.live())
-	}
-}
-
 // TestTrigramBudgetReTouchAdjustsBytes verifies the byte total follows a
 // repo whose index grew or shrank between searches rather than double
 // counting it.
@@ -475,4 +455,29 @@ func TestWarmTrigramSearcherRebuildsOnLargeDelta(t *testing.T) {
 
 	require.NotNil(t, idx.warmTrigramSearcher())
 	require.NotSame(t, built, idx.trigramSearcher, "a large delta must rebuild")
+}
+
+// A repo whose index alone exceeds the byte budget must not take the other
+// repos' indexes with it, nor be rebuilt for its next searches.
+func TestTrigramBudgetDropsAnIndexLargerThanTheBudget(t *testing.T) {
+	b := newTrigramBudget(time.Hour, 3, 100)
+	b.promoteAfter = 1
+	small, large := &Indexer{}, &Indexer{}
+	var released []string
+
+	b.touch(small, func() { released = append(released, "small") }, 60)
+	b.touch(large, func() { released = append(released, "large") }, 101)
+
+	if len(released) != 1 || released[0] != "large" {
+		t.Fatalf("released %v, want only the oversized index", released)
+	}
+	if got := b.stats(); got.Live != 1 || got.Bytes != 60 {
+		t.Fatalf("live=%d bytes=%d, want the small index alone", got.Live, got.Bytes)
+	}
+	if b.earnsBuild(large) {
+		t.Fatal("the oversized index would be built again")
+	}
+	if !b.earnsBuild(small) {
+		t.Fatal("the small repo lost its right to an index")
+	}
 }

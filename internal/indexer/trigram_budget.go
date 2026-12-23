@@ -85,6 +85,7 @@ type trigramBudget struct {
 	promoteWindow time.Duration
 	entries       map[*Indexer]*trigramEntry
 	demand        map[*Indexer]*trigramDemand
+	oversized     map[*Indexer]bool // repos whose index alone exceeds maxBytes; their searches stream
 	bytes         int64
 	evictions     int64
 	now           func() time.Time // swappable in tests
@@ -132,6 +133,7 @@ func newTrigramBudget(ttl time.Duration, maxLive int, maxBytes int64) *trigramBu
 		promoteWindow: defaultTrigramPromoteWindow,
 		entries:       make(map[*Indexer]*trigramEntry),
 		demand:        make(map[*Indexer]*trigramDemand),
+		oversized:     make(map[*Indexer]bool),
 		now:           time.Now,
 		afterFunc:     time.AfterFunc,
 	}
@@ -150,7 +152,7 @@ func (b *trigramBudget) earnsBuild(owner *Indexer) bool {
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if b.maxLive <= 0 {
+	if b.maxLive <= 0 || b.oversized[owner] {
 		return false
 	}
 	if b.promoteAfter <= 1 {
@@ -228,6 +230,11 @@ func (b *trigramBudget) touch(owner *Indexer, release func(), bytes int64) {
 		b.entries[owner] = &trigramEntry{lastUsed: now, release: release, bytes: bytes}
 		b.bytes += bytes
 	}
+	if b.maxBytes > 0 && bytes > b.maxBytes {
+		// Kept, it would evict every other index at each use, and they it at each of theirs.
+		b.oversized[owner] = true
+		evictions = append(evictions, b.dropLocked(owner))
+	}
 
 	for other, entry := range b.entries {
 		if other == owner {
@@ -247,9 +254,7 @@ func (b *trigramBudget) touch(owner *Indexer, release func(), bytes int64) {
 	}
 
 	// Byte eviction runs last so it sees the count rule's effect first.
-	// owner is never evicted: it is the build being paid for right now, so
-	// a single repo larger than the whole budget parks over it rather than
-	// thrashing. The idle TTL still reclaims it once the repo goes quiet.
+	// owner is never evicted here: it is the build being paid for right now.
 	for b.maxBytes > 0 && b.bytes > b.maxBytes {
 		release := b.evictLRULocked(owner)
 		if release == nil {
@@ -370,6 +375,7 @@ func (b *trigramBudget) forget(owner *Indexer) {
 		}
 		delete(b.entries, owner)
 	}
+	delete(b.oversized, owner)
 	delete(b.demand, owner)
 	b.scheduleExpiryLocked(b.now())
 	b.mu.Unlock()
