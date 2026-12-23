@@ -42,6 +42,8 @@ func (s *Server) admitBatchReconciliation(ctx context.Context, paths []string, o
 		members []member
 	}
 	groups := make(map[owner]*frontier)
+	// All members in one linked checkout share its single refresh.
+	checkouts := make(map[string]mutationReindexOutcome)
 	for _, path := range paths {
 		var target owner
 		idx := s.indexer
@@ -56,7 +58,15 @@ func (s *Server) admitBatchReconciliation(ctx context.Context, paths []string, o
 		}
 		if !idx.AdmitsSourcePath(path) {
 			if s.multiIndexer != nil {
-				s.requestOwningCheckoutRefresh(ctx, path)
+				if checkout, found := s.owningCheckout(ctx, path); found {
+					outcome, admitted := checkouts[checkout.CheckoutID]
+					if !admitted {
+						outcome = s.admitOwningCheckoutRefresh(ctx, checkout)
+						checkouts[checkout.CheckoutID] = outcome
+					}
+					outcomes[path] = outcome
+					continue
+				}
 			}
 			outcomes[path] = mutationReindexOutcome{Err: fmt.Errorf("batch graph admission refused: %s: %s", committedReconcileNotTracked, path)}
 			continue

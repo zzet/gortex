@@ -299,6 +299,13 @@ func (l *CheckoutLifecycle) RequestBoundCheckoutRefresh(ctx context.Context, che
 	return l.requestBoundCheckoutRefresh(ctx, checkoutID, expectedRoot)
 }
 
+// RequestCommittedCheckoutRefresh is RequestBoundCheckoutRefresh for bytes
+// already on disk: a dormant checkout is started and waited for, not refused.
+func (l *CheckoutLifecycle) RequestCommittedCheckoutRefresh(ctx context.Context, checkoutID, expectedRoot string) (*CheckoutRefreshTicket, error) {
+	l.awaitMutationCoordinator(ctx, checkoutID)
+	return l.requestBoundCheckoutRefresh(ctx, checkoutID, expectedRoot)
+}
+
 // requestBoundCheckoutRefresh is RequestCheckoutRefresh admitting the ticket
 // without a working-copy sample (bindAtCompletion, HEAD unbound): the caller's
 // promise — the route describes the working copy at some instant after its

@@ -756,8 +756,10 @@ For canonical batches, full ACK gives graph admission and publication a shared
 wait budget, and local ACK does not wait for publication unless the request
 sets `require_fresh`. A request that sets it uses the freshness deadline as
 its budget. Checkout batches return after ticket admission without waiting
-for publication. Check the same transaction ID for the final verdict; do not
-resend to make a pending batch finish.
+for publication. Files that another registered worktree owns are published by
+that worktree's refresh, and the batch reports its result. Check the same
+transaction ID for the final verdict; do not resend to make a pending batch
+finish.
 
 `physical_evidence` and `disk_status` answer different questions and compose:
 the first attests *what bytes* are on disk, the second whether the write
