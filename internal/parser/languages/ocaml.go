@@ -524,7 +524,10 @@ func (e *OCamlExtractor) extractCalls(
 	result *parser.ExtractionResult, funcRanges []funcRange,
 ) {
 	walkNodes(root, func(node *sitter.Node) {
-		if node.Type() != "application" {
+		// The bundled tree-sitter-ocaml grammar names function application
+		// "application_expression" (function applied to one or more
+		// arguments); there is no "application" node (#2764).
+		if node.Type() != "application_expression" {
 			return
 		}
 
