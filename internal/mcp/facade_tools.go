@@ -1434,7 +1434,8 @@ func (s *Server) invokeFacadeSpec(ctx context.Context, req mcpgo.CallToolRequest
 	forwarded.Params.Name = spec.Legacy
 	forwarded.Params.Arguments = normalized
 	forwarded.Params.RawArguments = nil
-	if refusal := s.awaitWatchedFreshness(ctx, spec.Legacy, forwarded, takeRequestFreshness(&forwarded)); refusal != nil {
+	freshness := takeRequestFreshness(&forwarded)
+	if refusal := s.awaitWatchedFreshness(ctx, spec.Legacy, forwarded, freshness); refusal != nil {
 		return refusal, nil
 	}
 	ctx = withFacadeCall(ctx, spec)
@@ -1443,7 +1444,9 @@ func (s *Server) invokeFacadeSpec(ctx context.Context, req mcpgo.CallToolRequest
 	ctx = withExplicitBudget(ctx, forwarded)
 	forwarded = s.withClientDefaultBudget(ctx, forwarded)
 	ctx, forwarded = s.reserveToolFreshnessBudget(ctx, spec.Legacy, forwarded)
-	result, err = handler(ctx, forwarded)
+	walkCtx, refuseParked := withFreshImpactWalks(ctx, spec.Legacy, forwarded, freshness)
+	result, err = handler(walkCtx, forwarded)
+	result = refuseParked(result, err)
 	if err == nil {
 		// Book the retrieval half of the savings ledger under the LEGACY tool
 		// name, so a facade call and a direct legacy call land in the same

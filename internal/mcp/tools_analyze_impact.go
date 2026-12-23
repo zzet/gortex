@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"math"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -455,16 +456,33 @@ func (s *Server) handleAnalyzeImpactComposite(ctx context.Context, req mcp.CallT
 		return unsupportedBindingImpactResult(unsupported), nil
 	}
 
+	repos := make([]string, 0, 1)
+	for _, n := range scoped {
+		if n == nil {
+			continue
+		}
+		if n.RepoPrefix == "" {
+			repos = nil // a node of no repository can be reached from any
+			break
+		}
+		if !slices.Contains(repos, n.RepoPrefix) {
+			repos = append(repos, n.RepoPrefix)
+		}
+	}
 	// Only the selected, unfiltered base store can consume its published
 	// records. Never bypass a contract mask, projection or routed view.
 	base, _ := reader.(graph.Store)
 	if OverlayViewFromContext(ctx) != nil || requestViewFromContext(ctx).routed() {
 		base = nil
 	}
+	parked := reach.RelationsParked(reader, repos)
 	fanIn, neighborComms, partial, err := impactRankingNeighbors(ctx, reader, candidateIDs, candidateSet, bindings, nodeToComm, target != nil)
 	if err != nil {
 		return mcp.NewToolResultError("reading impact neighbors: " + err.Error()), nil
 	}
+	// The neighbors come from reader itself, so this covers a masked or layered
+	// view too, which has no published records to report it.
+	relationsPending := target != nil && target.Issues&diffImpactPending != 0 || parked || reach.RelationsParked(reader, repos)
 	rows := make([]impactRow, 0, len(candidateIDs)+len(inferred))
 	for _, n := range scoped {
 		if n == nil {
@@ -496,7 +514,8 @@ func (s *Server) handleAnalyzeImpactComposite(ctx context.Context, req mcp.CallT
 				unverified = inferredCount > 0 || status.AmbiguousOwner
 			}
 			// A failed cache read is not evidence of a small reach set.
-			reachLowerBound = reachLowerBound || status.Truncated
+			reachLowerBound = reachLowerBound || status.Truncated || status.Pending
+			relationsPending = relationsPending || status.Pending
 		}
 		reachScore := saturate(float64(reachCount), impactReachK)
 
@@ -608,6 +627,9 @@ func (s *Server) handleAnalyzeImpactComposite(ctx context.Context, req mcp.CallT
 		}
 	}
 
+	if relationsPending {
+		reach.MarkParkedRead(ctx) // the ranking's cached reads carry no context
+	}
 	total := len(rows)
 	truncated := false
 	if limit > 0 && len(rows) > limit {
@@ -644,6 +666,9 @@ func (s *Server) handleAnalyzeImpactComposite(ctx context.Context, req mcp.CallT
 		if len(rows) == 0 {
 			b.WriteString("no symbols scored\n")
 		}
+		if relationsPending {
+			b.WriteString("pending: relations of recent edits are still being resolved; reach counts are lower bounds\n")
+		}
 		return mcp.NewToolResultText(b.String()), nil
 	}
 
@@ -658,6 +683,9 @@ func (s *Server) handleAnalyzeImpactComposite(ctx context.Context, req mcp.CallT
 			"co_change":  impactWeightCoChange,
 			"community":  impactWeightCommunity,
 		},
+	}
+	if relationsPending {
+		resp["pending"] = true
 	}
 	if target != nil {
 		resp["scope"] = "target_closure"

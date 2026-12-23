@@ -75,3 +75,63 @@ func TestGenerationMutationLeavesTheWriterFree(t *testing.T) {
 		t.Fatalf("a generation mutation moved the reach build counter from %d to %d", before, after)
 	}
 }
+
+// TestLayerMutationTakesTheGateItsBaseNeeds: a layer over a fixed base takes no
+// gate. One over a live base keeps base writers out and waits for them. Neither
+// retires a record.
+func TestLayerMutationTakesTheGateItsBaseNeeds(t *testing.T) {
+	store := openTopologyScopeStore(t)
+	fixed, live := graph.NewDeltaWriter(store, nil), graph.NewDeltaWriter(store, nil)
+	fixed.SetFixedBase()
+	begin := map[string]func(graph.Store) func(bool){
+		"graph": BeginTopologyMutation,
+		"repository": func(g graph.Store) func(bool) {
+			finish := BeginRepoTopologyMutation(g, "repo")
+			return func(changed bool) { finish(changed, nil) }
+		},
+	}
+	admitted := func(begin func(graph.Store) func(bool), g graph.Store) <-chan func(bool) {
+		out := make(chan func(bool), 1)
+		go func() { out <- begin(g) }()
+		return out
+	}
+	for name, begin := range begin {
+		for _, tc := range []struct {
+			name          string
+			first, second graph.Store
+			waits         bool
+		}{
+			{"fixed layer, base writer", fixed, store, false},
+			{"base writer, fixed layer", store, fixed, false},
+			{"live layer, base writer", live, store, true},
+			{"base writer, live layer", store, live, true},
+			{"live layer, live layer", live, live, false},
+		} {
+			t.Run(name+"/"+tc.name, func(t *testing.T) {
+				before := BuildCounter()
+				release := begin(tc.first)
+				second := admitted(begin, tc.second)
+				wait := topologyScopeWait
+				if tc.waits {
+					wait = 50 * time.Millisecond
+				}
+				var releaseSecond func(bool)
+				select {
+				case releaseSecond = <-second:
+				case <-time.After(wait):
+				}
+				release(tc.first != graph.Store(store))
+				if waited := releaseSecond == nil; waited != tc.waits {
+					t.Errorf("the second mutation waited = %v, want %v", waited, tc.waits)
+				}
+				if releaseSecond == nil {
+					releaseSecond = <-second
+				}
+				releaseSecond(tc.second != graph.Store(store))
+				if after := BuildCounter(); after != before {
+					t.Errorf("a layer mutation moved the build counter from %d to %d", before, after)
+				}
+			})
+		}
+	}
+}
