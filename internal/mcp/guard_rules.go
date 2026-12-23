@@ -174,3 +174,22 @@ func (f guardsFamily) Name() string { return "guards" }
 func (f guardsFamily) Evaluate(g graph.Reader, changedSet []string) []analysis.GuardViolation {
 	return f.srv.evaluateGuards(g, changedSet)
 }
+
+// guardRuleFamilies is the always-on pair every guard surface evaluates:
+// check_guards, the change contract and the PR review tools.
+func (s *Server) guardRuleFamilies() []analysis.RuleFamily {
+	return []analysis.RuleFamily{
+		guardsFamily{srv: s},
+		analysis.ArchitectureFamily{Config: s.architecture},
+	}
+}
+
+// evaluateGuardRules runs that pair over ids. It returns nil when nothing is
+// violated, which check_guards publishes as a null list.
+func (s *Server) evaluateGuardRules(r graph.Reader, ids []string) []analysis.GuardViolation {
+	var violations []analysis.GuardViolation
+	for _, fam := range s.guardRuleFamilies() {
+		violations = append(violations, fam.Evaluate(r, ids)...)
+	}
+	return violations
+}

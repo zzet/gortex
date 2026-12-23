@@ -424,6 +424,11 @@ func (b *SparseGenerationBuilder) BuildDirtyLayer(
 		proof.recordRead(proof.abs(rel), nil, fs.ErrNotExist)
 	}
 	outpaced := false
+	// Over a parent the base state is the parent's sample, which no tree holds.
+	var readBaseFile func(context.Context, string) ([]byte, error)
+	if req.parent == 0 {
+		readBaseFile = gitTreeFileReader(req.CheckoutRoot, before.HeadTree)
+	}
 	generationID, report, err := b.buildWorkingTreeLayer(ctx, BuildRequest{
 		Identity:        identity,
 		importBatch:     importBatch,
@@ -461,14 +466,15 @@ func (b *SparseGenerationBuilder) BuildDirtyLayer(
 		// A delta over a parent stands on the parent's dirty chain: its
 		// per-stack caches are the commit stack's, with the chain composed
 		// per read (edit_delta_contract_cache.go).
-		Base:        withChainDepth(req.Base, req.parent, req.parentDepth),
-		Target:      target,
-		Changes:     changes,
-		RootPath:    req.CheckoutRoot,
-		RepoPrefix:  req.RepoPrefix,
-		WorkspaceID: req.WorkspaceID,
-		ProjectID:   req.ProjectID,
-		Enrich:      enrich,
+		Base:         withChainDepth(req.Base, req.parent, req.parentDepth),
+		Target:       target,
+		Changes:      changes,
+		readBaseFile: readBaseFile,
+		RootPath:     req.CheckoutRoot,
+		RepoPrefix:   req.RepoPrefix,
+		WorkspaceID:  req.WorkspaceID,
+		ProjectID:    req.ProjectID,
+		Enrich:       enrich,
 		PrePublish: func(ctx context.Context, generationID int64) error {
 			var err error
 			outpaced, err = b.confirmDirtyBuildInputs(ctx, req.Sampler, req.CheckoutRoot, generationID, before, proof)

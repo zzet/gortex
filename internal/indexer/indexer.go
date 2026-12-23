@@ -3782,15 +3782,6 @@ func (idx *Indexer) indexCtxRaw(ctx context.Context, root string) (result *Index
 			idx.abandonRepoReplacement(markerTarget)
 		}
 	}()
-	inlinePassesOwed := false
-	defer func() {
-		if inlinePassesOwed && !shadowTaken && retErr != nil {
-			if err := idx.beginRepoReplacement(withReplacementIndex(ctx), markerTarget); err != nil {
-				idx.logger.Warn("indexer: record re-track for an interrupted index failed",
-					zap.String("repo", idx.RepoPrefix()), zap.Error(err))
-			}
-		}
-	}()
 
 	if shadowTaken {
 		// Keep the persisted repository queryable while the replacement graph is
@@ -5047,6 +5038,12 @@ func (idx *Indexer) indexCtxRaw(ctx context.Context, root string) (result *Index
 			); err != nil {
 				return nil, fmt.Errorf("indexer: streaming-flush compact sidecars %d..%d: %w", chunkStart, chunkEnd, err)
 			}
+			if chunkEnd == len(files) && !idx.deferResolve.Load() {
+				if err := idx.beginRepoReplacement(withReplacementIndex(ctx), markerTarget); err != nil {
+					idx.graph = streamingDisk
+					return nil, err
+				}
+			}
 			// This chunk's nodes are durable on disk now, so persist its
 			// files' mtimes — a kill mid-track then resumes from this chunk
 			// boundary instead of re-tracking the whole large first index
@@ -5242,7 +5239,11 @@ func (idx *Indexer) indexCtxRaw(ctx context.Context, root string) (result *Index
 			}
 			graph.MaybeEnsurePlannerStatsFresh(statsCtx, idx.indexStateTarget(nil))
 		}
-		inlinePassesOwed = true
+		if !shadowTaken {
+			if err := idx.beginRepoReplacement(withReplacementIndex(ctx), markerTarget); err != nil {
+				return nil, err
+			}
+		}
 		resolveStarted := time.Now()
 		resolveStats, resolveErr := idx.resolver.ResolveAllContext(ctx)
 		switch {
@@ -6266,6 +6267,7 @@ func (idx *Indexer) indexFile(
 	if delta := jsModuleExportDelta(graphPath, priorNodes, result.Nodes, result.Edges, resolutionStale); !delta.empty() {
 		bindingCallers = append(bindingCallers, idx.parkModuleDependents([]jsModuleDelta{delta}, markerBatch.priorJSForwardersOf(), markerBatch)...)
 	}
+	bindingCallers = append(bindingCallers, idx.parkReturnedImports(graphPath, priorNodes, result.Nodes, markerBatch)...)
 	idx.rebindParkedCalls(bindingCallers, markerBatch)
 	// No subsequent stage reads source bytes or the parse tree. Release both
 	// here instead of retaining them through resolver/enrichment work; the
@@ -6326,7 +6328,8 @@ func (idx *Indexer) indexFile(
 			idx.resolver.SetPriorDeclarations(map[string]resolver.DeclarationSurface{graphPath: priorDeclarations})
 		}
 		resolveStarted := time.Now()
-		markerBatch.recordResolveStats(idx.resolver.ResolveFileAndIncoming(graphPath))
+		resolveStats := idx.resolver.ResolveFileAndIncoming(graphPath)
+		markerBatch.recordResolveStats(resolveStats)
 		resolveDuration = time.Since(resolveStarted)
 		idx.resolver.SetIncrementalSkip(nil)
 		idx.resolver.SetPriorDeclarations(nil)
@@ -6382,7 +6385,8 @@ func (idx *Indexer) indexFile(
 		// would also fan out is already a no-op.
 		if !skipped {
 			refFactsStarted := time.Now()
-			idx.persistRefFactsForFiles([]string{graphPath})
+			factFiles := appendUniqueSorted([]string{graphPath}, bindingCallers...)
+			idx.persistRefFactsForFiles(appendUniqueSorted(factFiles, idx.reboundFactFiles(resolveStats)...))
 			refFactsDuration = time.Since(refFactsStarted)
 			// Affected-by re-resolution: if this save changed a symbol's
 			// signature or kind, or removed a symbol, re-resolve the files
@@ -8530,6 +8534,12 @@ func (idx *Indexer) incrementalReindexPathsMode(
 		sourceStaleFiles, deletedFiles, markerBatch, mode.surfaceFirstVersionChange,
 	)
 	if err := idx.batchRefusal(); err != nil {
+		if markerBatch.deferResolverCatchup && len(reparsedFiles) > 0 {
+			// The files finished before the refusal count as current, so no
+			// later pass takes them again, and their catch-up never runs.
+			finished := appendUniqueSorted(idx.graphFilePaths(reparsedFiles), markerBatch.bindingCallers...)
+			idx.recordPendingResolutionRetry(finished, true, invalidation)
+		}
 		return nil, err
 	}
 	finalizeTiming := idx.startReconcilePhase(idx.logger, idx.repoPrefix, "contracts_and_metadata",
