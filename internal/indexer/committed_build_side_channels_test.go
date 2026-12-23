@@ -5,6 +5,7 @@ package indexer
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -25,6 +26,7 @@ import (
 	"github.com/zzet/gortex/internal/indexer/source"
 	"github.com/zzet/gortex/internal/parser"
 	"github.com/zzet/gortex/internal/parser/languages"
+	"github.com/zzet/gortex/internal/parser/tsalias"
 )
 
 // A build that indexes a committed tree reads its payload through the
@@ -734,7 +736,8 @@ func TestBuiltGenerationDeclaresTheSourceConfigNarrowing(t *testing.T) {
 	}
 
 	// The other half of the claim: nothing moved the narrowing onto
-	// resolution, because there is no residual reader to declare there.
+	// resolution. Only a config the tree lacks is declared there
+	// (TestCommitLayerDeclaresAnIgnoredExtendedConfig).
 	var resolution store_sqlite.ProducerCompleteness
 	for _, row := range rows {
 		if row.Producer == string(graphview.CapResolutionLocal) {
@@ -854,6 +857,111 @@ func TestCommitLayerPathAliasResolutionComesFromTheCommittedTree(t *testing.T) {
 		"the commit layer must expand the alias the way an isolated index of its tree does")
 	assert.NotEqual(t, builderRepoPrefix+"/src/a/x.ts", got,
 		"src/a/x.ts is the file the divergent working copy's tsconfig names")
+}
+
+// TestCommitLayerDeclaresAnIgnoredExtendedConfig builds a commit whose
+// tsconfig extends a generated config. When git ignores that file the build
+// cannot read it, the imports through its aliases stay unresolved, and the
+// layer says so on resolution and incoming edges. When the file is committed
+// the same alias resolves and nothing is marked.
+func TestCommitLayerDeclaresAnIgnoredExtendedConfig(t *testing.T) {
+	const generated = ".svelte-kit/tsconfig.json"
+	tree := func(marker string) map[string]string {
+		return map[string]string{
+			"tsconfig.json": `{"extends":"./` + generated + `"}` + "\n",
+			generated:       `{"compilerOptions":{"paths":{"@x":["../src/a/x.ts"]}}}` + "\n",
+			"src/a/x.ts":    "export const x = 1 + " + marker + ";\n",
+			"src/app.ts":    "import { x } from '@x';\nexport const y = x + " + marker + ";\n",
+		}
+	}
+	for _, ignored := range []bool{true, false} {
+		t.Run(fmt.Sprintf("ignored=%t", ignored), func(t *testing.T) {
+			builderIsolateGit(t)
+			repoDir := builderTempDir(t, "repo")
+			builderGit(t, repoDir, "init", "--initial-branch=main")
+			commit := func(marker string) string {
+				files := tree(marker)
+				if ignored {
+					files[".gitignore"] = ".svelte-kit/\n"
+				}
+				builderWriteTree(t, repoDir, files)
+				builderGit(t, repoDir, "add", "-A")
+				builderGit(t, repoDir, "commit", "-m", marker)
+				return builderGit(t, repoDir, "rev-parse", "HEAD^{tree}")
+			}
+			treeA := commit("0")
+			store := builderOpenStore(t, "base")
+			builderIndex(t, store, repoDir)
+			require.Equal(t, builderRepoPrefix+"/src/a/x.ts", tsAliasImportEdge(t, store.AtGeneration(0)),
+				"the working copy holds the generated config and resolves the alias")
+			treeB := commit("1")
+
+			generationID, report, err := builderNewBuilder(store).BuildCommitLayer(
+				context.Background(), CommitLayerRequest{
+					Identity: GenerationIdentity{
+						OwnerKind: "dedicated_graph", GraphID: "graph-fixture",
+						LayerID: "layer-" + treeB, CheckoutID: "checkout-fixture",
+					},
+					Base:          store,
+					RepoDir:       repoDir,
+					BaseTreeOID:   treeA,
+					TargetTreeOID: treeB,
+					RootPath:      repoDir,
+					RepoPrefix:    builderRepoPrefix,
+					WorkspaceID:   builderRepoPrefix,
+					ProjectID:     builderRepoPrefix,
+				})
+			require.NoError(t, err)
+
+			wantState, wantReason := store_sqlite.ProducerStateComplete, ""
+			var wantMissing []tsalias.MissingParent
+			if ignored {
+				wantState, wantReason = store_sqlite.ProducerStateIncomplete, graphview.ReasonExtendedConfigMissing
+				wantMissing = []tsalias.MissingParent{{Config: "tsconfig.json", Parent: generated}}
+			} else {
+				require.Equal(t, builderRepoPrefix+"/src/a/x.ts", tsAliasImportEdge(t, builderComposed(t, store, generationID)))
+			}
+			assert.Equal(t, wantMissing, report.MissingExtendedConfigs)
+			handle := store.AtGeneration(generationID)
+			rows, err := handle.ProducerStates()
+			require.NoError(t, err)
+			marked := 0
+			for _, row := range rows {
+				switch row.Producer {
+				case string(graphview.CapResolutionLocal), string(graphview.CapIncomingEdges):
+					marked++
+					assert.Equal(t, wantState, row.State, row.Producer)
+					assert.Equal(t, wantReason, row.Reason, row.Producer)
+				}
+			}
+			assert.Equal(t, 2, marked)
+			assert.True(t, completeCommittedParentProducers(rows), "the layer is as whole as its tree allows and must stay reusable")
+			assert.False(t, truncatedClosureProducers(handle), "a missing config is not a truncated closure")
+		})
+	}
+}
+
+// TestMissingParentsOfCountsOnlyWrittenScriptFiles pins which builds are
+// marked: one that writes a JS/TS file under the config that lacks its parent.
+func TestMissingParentsOfCountsOnlyWrittenScriptFiles(t *testing.T) {
+	root := t.TempDir()
+	writeSideChannelTree(t, root, map[string]string{
+		"web/tsconfig.json": `{"extends":"./.nuxt/tsconfig.json"}`,
+	})
+	inputs, err := discoverResolutionInputs(root, nil)
+	require.NoError(t, err)
+	idx := &Indexer{deltaResolution: inputs}
+	want := []tsalias.MissingParent{{Config: "web/tsconfig.json", Parent: "web/.nuxt/tsconfig.json"}}
+	assert.Equal(t, want, idx.missingParentsOf(buildPlan{indexed: []string{"main.go", "web/app.ts"}}))
+	for name, plan := range map[string]buildPlan{
+		"no script file":        {indexed: []string{"main.go", "web/main.go"}},
+		"outside the config":    {indexed: []string{"tools/app.ts"}},
+		"read for context only": {indexed: []string{"web/app.ts"}, declared: map[string]struct{}{"web/app.ts": {}}},
+	} {
+		assert.Empty(t, idx.missingParentsOf(plan), name)
+	}
+	idx.deltaResolution = nil
+	assert.Empty(t, idx.missingParentsOf(buildPlan{indexed: []string{"web/app.ts"}}), "no inputs were loaded")
 }
 
 // TestCommittedBuildPathAliasComesFromTheSnapshotConfig drives the resolver

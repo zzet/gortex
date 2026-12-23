@@ -150,3 +150,61 @@ func TestSharedExtendsVisitsBoundedParents(t *testing.T) {
 	require.Equal(t, "src/auth", Resolve(m, "~/auth"))
 	require.Equal(t, len(files), tree.reads)
 }
+
+func TestLoadTreeMissingListsAbsentParents(t *testing.T) {
+	const generated = "web/.svelte-kit/tsconfig.json"
+	cases := []struct {
+		name  string
+		files map[string]string
+		want  []MissingParent
+	}{
+		{
+			name:  "generated config is absent",
+			files: map[string]string{"web/tsconfig.json": `{"extends":"./.svelte-kit/tsconfig.json"}`},
+			want:  []MissingParent{{Config: "web/tsconfig.json", Parent: generated}},
+		},
+		{
+			name: "generated config is present",
+			files: map[string]string{
+				"web/tsconfig.json": `{"extends":"./.svelte-kit/tsconfig.json"}`,
+				generated:           `{"compilerOptions":{"paths":{"$lib/*":["../src/lib/*"]}}}`,
+			},
+		},
+		{
+			name: "parent of a parent, named without its suffix",
+			files: map[string]string{
+				"tsconfig.json": `{"extends":"./base.json"}`,
+				"base.json":     `{"extends":"./generated"}`,
+			},
+			want: []MissingParent{{Config: "tsconfig.json", Parent: "generated.json"}},
+		},
+		{
+			name: "each scope that extends it",
+			files: map[string]string{
+				"a/tsconfig.json": `{"extends":"../generated.json"}`,
+				"b/tsconfig.json": `{"extends":"../generated.json"}`,
+			},
+			want: []MissingParent{
+				{Config: "a/tsconfig.json", Parent: "generated.json"},
+				{Config: "b/tsconfig.json", Parent: "generated.json"},
+			},
+		},
+		{
+			name:  "child sets both options itself",
+			files: map[string]string{"tsconfig.json": `{"extends":"./generated.json","compilerOptions":{"baseUrl":".","paths":{"~/*":["app/*"]}}}`},
+		},
+		{
+			name:  "package specifier and path outside the root",
+			files: map[string]string{"tsconfig.json": `{"extends":["@nuxt/tsconfig","../shared.json"]}`},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, missing := LoadTreeMissing(memTree{files: tc.files})
+			require.Equal(t, tc.want, missing)
+		})
+	}
+	require.True(t, MissingParent{Config: "web/tsconfig.json"}.Covers("web/src/app.ts"))
+	require.False(t, MissingParent{Config: "web/tsconfig.json"}.Covers("website/app.ts"))
+	require.True(t, MissingParent{Config: "tsconfig.json"}.Covers("app.ts"))
+}
