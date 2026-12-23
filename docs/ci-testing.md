@@ -346,7 +346,8 @@ their policy check. A full test selection does not change cache behavior.
 ## Test partitions
 
 Every target runs `indexer:1/2`, `indexer:2/2`, `mcp`, `store` and `rest`.
-The default is a 35-minute internal test budget inside a 45-minute job limit.
+The default is a 45-minute internal test budget inside a 55-minute job limit. On
+GitHub's slower Linux machines an indexer shard alone takes up to 35 minutes.
 The two native macOS indexer shards, `indexer-race`, and `mcp` get 55 minutes
 internally and 65 minutes overall. Cold compilation can exhaust the default
 budget before watcher test discovery or leave too little time for MCP retries.
