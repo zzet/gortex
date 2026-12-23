@@ -80,9 +80,12 @@ func TestParseGateOverrideAndMoves(t *testing.T) {
 	})
 }
 
-// A refused batch blames the item that breaks the file, not the first item.
+// A refused batch blames the item that breaks the file, not the first item,
+// and writes neither file.
 func TestBatchParseGateBlamesTheBreakingItem(t *testing.T) {
-	s, _, _, _ := setupOverlayServer(t)
+	s, dir, _, _ := setupOverlayServer(t)
+	callerBefore, err := os.ReadFile(filepath.Join(dir, "caller.go"))
+	require.NoError(t, err)
 	res, err := s.handleFacade(t.Context(), "edit", makeReq("edit", map[string]any{
 		"operation": "batch", "output": map[string]any{"format": "json"}, "changes": []any{
 			map[string]any{"op": "edit_file", "path": "caller.go", "old_string": "func Caller() {", "new_string": "func Caller2() {"},
@@ -91,6 +94,7 @@ func TestBatchParseGateBlamesTheBreakingItem(t *testing.T) {
 	require.NoError(t, err)
 	var receipt struct {
 		Status  string `json:"status"`
+		Error   string `json:"error"`
 		Results []struct {
 			Path   string `json:"path"`
 			Status string `json:"status"`
@@ -102,4 +106,8 @@ func TestBatchParseGateBlamesTheBreakingItem(t *testing.T) {
 	require.Equal(t, "skipped", receipt.Results[0].Status)
 	require.Equal(t, "target.go", receipt.Results[1].Path)
 	require.Equal(t, "failed", receipt.Results[1].Status)
+	require.Contains(t, receipt.Error, "new transaction_id")
+	callerAfter, err := os.ReadFile(filepath.Join(dir, "caller.go"))
+	require.NoError(t, err)
+	require.Equal(t, string(callerBefore), string(callerAfter))
 }
