@@ -3,7 +3,9 @@ package goanalysis
 import (
 	"context"
 	"crypto/sha256"
+	"errors"
 	"io"
+	"maps"
 	"os"
 	"path/filepath"
 	"strings"
@@ -20,10 +22,12 @@ const (
 	demandClosureDisabled = "disabled"
 	demandClosureNoGo     = "no_go_files"
 	demandClosureFull     = "full"
+	demandClosureManifest = "manifest_changed"
 	demandClosureBusy     = "busy"
 	demandClosureWarm     = "warm"
 	demandClosureListed   = "listed"
 	demandClosureFailed   = "failed"
+	demandClosureGaveUp   = "failed_before"
 )
 
 // demandClosureEnabled reports whether a checkout may list a pass's closure
@@ -103,7 +107,10 @@ func (p *Provider) PrepareCheckoutClosure(ctx context.Context, root string, file
 	if len(overlay[filepath.Join(loadDir, "go.mod")]) == 0 || !standaloneDemandModule(loadDir) {
 		return "ineligible_module"
 	}
-	st := p.typecheckState(loadDir, digest)
+	st := p.preparationState(loadDir, digest)
+	if st == nil {
+		return demandClosureManifest
+	}
 	if !st.mu.TryLock() {
 		return demandClosureBusy
 	}
@@ -113,7 +120,7 @@ func (p *Provider) PrepareCheckoutClosure(ctx context.Context, root string, file
 	if len(st.meta) == 0 {
 		reason = "cold"
 	}
-	missing := false
+	missing, untried := false, false
 	for dir := range plan.rootDirs {
 		if st.byDir[dir] != nil {
 			continue
@@ -124,11 +131,18 @@ func (p *Provider) PrepareCheckoutClosure(ctx context.Context, root string, file
 			}
 		}
 		missing = true
-		break
+		if _, failed := st.unprepared[dir]; !failed {
+			untried = true
+			break
+		}
 	}
 	if !missing {
 		st.mu.Unlock()
 		return demandClosureWarm
+	}
+	if !untried {
+		st.mu.Unlock()
+		return demandClosureGaveUp
 	}
 	ctx, release := p.warm.startDemand(ctx, loadDir)
 	st.mu.Unlock()
@@ -137,6 +151,7 @@ func (p *Provider) PrepareCheckoutClosure(ctx context.Context, root string, file
 	}
 	defer release()
 	if !pinDemandRoots(ctx, plan.rootDirs, overlay) {
+		st.noteUnprepared(ctx, plan.rootDirs)
 		return "ineligible_sources"
 	}
 	cfg := listingConfig(ctx, loadDir, nil)
@@ -154,6 +169,8 @@ func (p *Provider) PrepareCheckoutClosure(ctx context.Context, root string, file
 			}
 			st.mu.Unlock()
 		}
+	} else {
+		st.noteUnprepared(ctx, plan.rootDirs)
 	}
 	if p.logger != nil {
 		fields := []zap.Field{
@@ -171,6 +188,20 @@ func (p *Provider) PrepareCheckoutClosure(ctx context.Context, root string, file
 		p.logger.Info("go-types: demand closure listing", fields...)
 	}
 	return outcome
+}
+
+// noteUnprepared remembers a failed attempt until the next pass or another
+// root. One that a foreground load or shutdown cancelled doesn't count, and a
+// pass that holds the state is about to list for itself.
+func (st *checkoutTypecheckState) noteUnprepared(ctx context.Context, roots map[string]struct{}) {
+	if errors.Is(ctx.Err(), context.Canceled) || !st.mu.TryLock() {
+		return
+	}
+	defer st.mu.Unlock()
+	if st.unprepared == nil {
+		st.unprepared = make(map[string]struct{}, len(roots))
+	}
+	maps.Copy(st.unprepared, roots)
 }
 
 // Do not substitute our module snapshot for a different workspace or a

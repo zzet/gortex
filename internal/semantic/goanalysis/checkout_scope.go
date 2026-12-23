@@ -293,7 +293,8 @@ func hasLineDirective(src []byte) bool {
 // file with a hand-written line directive. The first call per manifest digest
 // walks the module (skipping what "./..." skips); later calls refresh only the
 // handle's files, which are exactly the files that changed since the parent.
-// An incomplete inventory requires a whole-module load for this pass.
+// An incomplete inventory requires a whole-module load for this pass. A handle
+// file that is gone has no directive; its removal is what changed it.
 func (p *Provider) lineDirectiveDirs(loadDir, digest string, handleAbs map[string]struct{}) ([]string, bool) {
 	p.scopeMu.Lock()
 	defer p.scopeMu.Unlock()
@@ -313,11 +314,11 @@ func (p *Provider) lineDirectiveDirs(loadDir, digest string, handleAbs map[strin
 			rel = filepath.ToSlash(rel)
 			dir := path.Dir(rel)
 			data, readErr := os.ReadFile(abs)
-			if readErr != nil {
+			if readErr != nil && !errors.Is(readErr, fs.ErrNotExist) {
 				entry.lineFiles = nil
 				return nil, false
 			}
-			if hasLineDirective(data) {
+			if readErr == nil && hasLineDirective(data) {
 				if entry.lineFiles[dir] == nil {
 					entry.lineFiles[dir] = map[string]struct{}{}
 				}
@@ -340,14 +341,28 @@ func (p *Provider) lineDirectiveDirs(loadDir, digest string, handleAbs map[strin
 	return out, true
 }
 
+// goCannotRead reports a path that is gone or closed to this process. The Go
+// command runs as the same user, so it loads no source from there either.
+func goCannotRead(err error) bool {
+	return errors.Is(err, fs.ErrNotExist) || errors.Is(err, fs.ErrPermission)
+}
+
 // scanLineDirectives returns nil for an incomplete walk or read. The cache
 // must distinguish that from a successful scan with no directives: subsequent
 // passes revisit only the handle's files, not missed packages outside it.
+// What the Go command cannot read either is skipped: it would otherwise cost
+// every pass a full walk and a whole-module load.
 func (p *Provider) scanLineDirectives(loadDir string) map[string]map[string]struct{} {
 	var files []string
 	err := filepath.WalkDir(loadDir, func(abs string, d fs.DirEntry, err error) error {
 		if err != nil {
-			return err
+			if abs == loadDir || !goCannotRead(err) {
+				return err
+			}
+			if d != nil && d.IsDir() {
+				return fs.SkipDir
+			}
+			return nil
 		}
 		if abs == loadDir {
 			return nil
@@ -397,17 +412,14 @@ func readLineDirectiveFiles(loadDir string, files []string, readFile func(string
 	wg.Wait()
 	found := map[string]map[string]struct{}{}
 	for i, r := range results {
-		if r.err != nil {
+		if errors.Is(r.err, syscall.EMFILE) || errors.Is(r.err, syscall.ENFILE) {
 			// The pool may have exhausted the available descriptors. Now that
 			// all workers have closed their files, retry just those reads serially.
-			if !errors.Is(r.err, syscall.EMFILE) && !errors.Is(r.err, syscall.ENFILE) {
-				return nil
-			}
 			data, err := readFile(files[i])
-			if err != nil {
-				return nil
-			}
-			r.hit = hasLineDirective(data)
+			r = result{hit: err == nil && hasLineDirective(data), err: err}
+		}
+		if r.err != nil && !goCannotRead(r.err) {
+			return nil
 		}
 		if !r.hit {
 			continue

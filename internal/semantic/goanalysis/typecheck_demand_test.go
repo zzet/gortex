@@ -2,6 +2,7 @@ package goanalysis
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -111,6 +112,54 @@ func TestDemandClosureListingLeavesAHeldStateAlone(t *testing.T) {
 	st.mu.Unlock()
 	require.Equal(t, demandClosureBusy, outcome)
 	require.Equal(t, 0, lists())
+}
+
+// A write burst defers many builds. A listing that failed is not repeated at
+// each of them, only when another package joins or after a pass.
+func TestDemandClosureFailedListingWaitsForAnotherRoot(t *testing.T) {
+	root := typecheckCacheFixture(t)
+	p := newTestProvider(t)
+	t.Cleanup(func() { _ = p.Close() })
+	lists := 0
+	p.packagesLoad = func(*packages.Config, ...string) ([]*packages.Package, error) {
+		lists++
+		return nil, errors.New("go list failed")
+	}
+	helper := filepath.Join(root, "helper", "helper.go")
+	prepare := func(files ...string) string {
+		return p.PrepareCheckoutClosure(t.Context(), root, files, cachedScope)
+	}
+	require.Equal(t, demandClosureFailed, prepare(helper))
+	require.Equal(t, demandClosureGaveUp, prepare(helper))
+	require.Equal(t, 1, lists)
+	writeFile(t, root, "another/another.go", "package another\n\nfunc Another() {}\n")
+	require.Equal(t, demandClosureFailed, prepare(helper, filepath.Join(root, "another", "another.go")))
+	require.Equal(t, 2, lists, "a new root tries once more")
+
+	p.packagesLoad = packages.Load
+	require.Equal(t, demandClosureGaveUp, prepare(helper))
+	retentionPass(t, p, root, helperHandle, true, "pass after the failed listing")
+	require.Equal(t, demandClosureListed, prepare(filepath.Join(root, "another", "another.go")), "a pass starts over")
+}
+
+// Preparation runs ahead of the pass, so it must not decide that the retained
+// cache is out of date: the manifest can still change back.
+func TestDemandClosureKeepsACacheOfOtherManifests(t *testing.T) {
+	root := typecheckCacheFixture(t)
+	p := newTestProvider(t)
+	t.Cleanup(func() { _ = p.Close() })
+	retentionPass(t, p, root, helperHandle, true, "warm the cache")
+	loadDir, reason := p.warmupEligible(root)
+	require.Empty(t, reason)
+	digest := goManifestDigest(loadDir)
+	warm := p.typecheckState(loadDir, digest)
+	mod, err := os.ReadFile(filepath.Join(root, "go.mod"))
+	require.NoError(t, err)
+	writeFile(t, root, "go.mod", string(mod)+"\n// changed\n")
+	lists := countingPassListings(p)
+	require.Equal(t, demandClosureManifest, p.PrepareCheckoutClosure(t.Context(), root, []string{filepath.Join(root, "helper", "helper.go")}, cachedScope))
+	require.Zero(t, lists())
+	require.Same(t, warm, p.typecheckState(loadDir, digest))
 }
 
 func TestDemandClosureListingSwitchAndScope(t *testing.T) {

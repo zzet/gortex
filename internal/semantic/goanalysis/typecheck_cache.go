@@ -130,6 +130,9 @@ type checkoutTypecheckState struct {
 	digest  string
 
 	prepared *preparedClosure // at most one speculative result, consumed under mu
+	// unprepared holds the roots whose speculative listing failed since the
+	// last pass, so a write burst doesn't repeat it at every deferral.
+	unprepared map[string]struct{}
 
 	// Closure metadata, keyed by package path (no test variants).
 	meta      map[string]*packages.Package
@@ -199,7 +202,7 @@ func newCheckoutTypecheckState(loadDir, digest string) *checkoutTypecheckState {
 }
 
 func (st *checkoutTypecheckState) resetMetadata() {
-	st.prepared = nil
+	st.prepared, st.unprepared = nil, nil
 	st.meta = map[string]*packages.Package{}
 	st.byDir = map[string]*packages.Package{}
 	st.manifests = map[string]*tcManifest{}
@@ -228,6 +231,22 @@ func (st *checkoutTypecheckState) estimatedBytes() int64 {
 func (p *Provider) typecheckState(loadDir, digest string) *checkoutTypecheckState {
 	p.tcMu.Lock()
 	defer p.tcMu.Unlock()
+	return p.typecheckStateLocked(loadDir, digest)
+}
+
+// preparationState is typecheckState for work ahead of a pass: it returns nil
+// rather than replace a state listed under other manifests. Only the pass
+// itself may decide that a retained cache is out of date.
+func (p *Provider) preparationState(loadDir, digest string) *checkoutTypecheckState {
+	p.tcMu.Lock()
+	defer p.tcMu.Unlock()
+	if st := p.tcStates[loadDir]; st != nil && st.digest != digest {
+		return nil
+	}
+	return p.typecheckStateLocked(loadDir, digest)
+}
+
+func (p *Provider) typecheckStateLocked(loadDir, digest string) *checkoutTypecheckState {
 	if p.tcStates == nil {
 		p.tcStates = map[string]*checkoutTypecheckState{}
 	}
@@ -1622,6 +1641,7 @@ func (p *Provider) loadCheckoutProgramCached(ctx context.Context, loadDir, diges
 		}
 		// Only a finished preparation is eligible. A still-running one yields
 		// to listClosure; it never holds this lock across the Go command.
+		st.unprepared = nil
 		if ready := st.prepared; ready != nil {
 			st.prepared = nil
 			st.mergeListing(ready.listing)

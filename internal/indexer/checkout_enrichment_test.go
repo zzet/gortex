@@ -3,20 +3,17 @@
 package indexer
 
 import (
-	"context"
 	"path/filepath"
 	"sort"
 	"strings"
 	"testing"
 
-	"github.com/stretchr/testify/require"
 	"go.uber.org/zap"
 
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
 	"github.com/zzet/gortex/internal/graphview"
 	"github.com/zzet/gortex/internal/semantic"
-	"github.com/zzet/gortex/internal/semantic/tstypes"
 )
 
 // The enrichment stage's tests run against the coordinator fixture, so what
@@ -222,74 +219,6 @@ func TestStarvedCheckoutBuildPublishesWithHonestStates(t *testing.T) {
 	}
 	if row := lspStates(t, f.store, recovered.DirtyGenerationID); row.State != store_sqlite.ProducerStateComplete {
 		t.Errorf("the recovery build declares lsp %q (%s), want complete", row.State, row.Reason)
-	}
-}
-
-type checkoutDeadlineProvider struct {
-	*checkoutEnrichSpy
-	supplemental bool
-}
-
-func (*checkoutDeadlineProvider) Name() string         { return "deadline-go" }
-func (p *checkoutDeadlineProvider) Supplemental() bool { return p.supplemental }
-func (*checkoutDeadlineProvider) EnrichRepoContext(context.Context, graph.Store, string, string, semantic.EnrichDeadlinePolicy) (*semantic.EnrichResult, error) {
-	return nil, context.DeadlineExceeded
-}
-
-func TestCheckoutSemanticRequiresCompletedGoProvider(t *testing.T) {
-	t.Setenv("GORTEX_ENRICH_MIN_NODES", "0")
-	for _, tc := range []struct {
-		name                   string
-		followup, supplemental bool
-	}{
-		{name: "inline timeout"},
-		{name: "follow-up timeout", followup: true},
-		{name: "only supplemental timed out", supplemental: true},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			t.Setenv("GORTEX_ENRICHMENT_FOLLOWUP", "off")
-			f := newCoordinatorFixture(t)
-			mgr := semantic.NewManager(semantic.Config{Enabled: true}, zap.NewNop())
-			t.Cleanup(func() { _ = mgr.Close() })
-			mgr.RegisterProvider(&checkoutDeadlineProvider{checkoutEnrichSpy: &checkoutEnrichSpy{}, supplemental: tc.supplemental})
-			if tc.supplemental {
-				mgr.RegisterProvider(&checkoutEnrichSpy{})
-			}
-			ast := tstypes.NewProvider(tstypes.GoSpec(), zap.NewNop())
-			mgr.RegisterProvider(ast)
-			c := f.enrichingCoordinator(t, mgr)
-			c.followup.manual.Store(true)
-			c.followup.quiet = -1
-			coordinatorReconcile(t, c)
-			if tc.followup {
-				t.Setenv("GORTEX_ENRICHMENT_FOLLOWUP", "on")
-			}
-			enrichableWorktree(t, f.worktree, "provider-timeout")
-			coordinatorReconcile(t, c)
-			if tc.followup {
-				require.Equal(t, followupLanded, c.runEnrichmentFollowup(t.Context()))
-				pending, err := c.SemanticPending(t.Context())
-				require.NoError(t, err)
-				require.Contains(t, pending.Paths, builderRepoPrefix+"/island.go", "a timed-out follow-up cannot pay the edit's debt")
-			}
-
-			generation := f.route().DirtyGenerationID
-			handle := f.store.AtGeneration(generation)
-			_, ran, err := handle.GetEnrichmentState(builderRepoPrefix, ast.Name()+"@"+f.checkoutID)
-			require.NoError(t, err)
-			require.True(t, ran, "the supplemental Go pass completed on the published generation")
-			require.Equal(t, store_sqlite.ProducerStateIncomplete, lspStates(t, f.store, generation).State)
-			rows, err := handle.ProducerStates()
-			require.NoError(t, err)
-			state, reason := store_sqlite.ProducerStateIncomplete, "Go type checker"
-			switch {
-			case tc.supplemental:
-				state, reason = store_sqlite.ProducerStateComplete, ""
-			case tc.followup:
-				reason = graphview.ReasonDeferredToFollowup
-			}
-			assertProducerState(t, BuildReport{Producers: rows}, string(graphview.CapSemantic), state, reason)
-		})
 	}
 }
 

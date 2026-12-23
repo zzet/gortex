@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"sort"
 	"strings"
@@ -483,15 +484,46 @@ func TestCheckoutScopeLineDirectiveReadPressure(t *testing.T) {
 			require.Contains(t, found["b"], "b/b.go")
 		})
 	}
-	for _, failure := range []error{syscall.EMFILE, os.ErrPermission} {
-		found := readLineDirectiveFiles(root, files, func(name string) ([]byte, error) {
+	failing := func(failure error) map[string]map[string]struct{} {
+		return readLineDirectiveFiles(root, files, func(name string) ([]byte, error) {
 			if name == b {
 				return nil, failure
 			}
 			return os.ReadFile(name)
 		})
-		require.Nil(t, found, "a partial inventory would lose package b")
 	}
+	for _, failure := range []error{syscall.EMFILE, syscall.EIO} {
+		require.Nil(t, failing(failure), "a partial inventory would lose package b")
+	}
+	for _, failure := range []error{os.ErrPermission, os.ErrNotExist} {
+		found := failing(failure)
+		require.Contains(t, found["a"], "a/a.go", "the Go command can't read b either")
+		require.NotContains(t, found, "b")
+	}
+}
+
+// Neither a directory the Go command can't read nor a handle file that is
+// already gone may cost every pass a full walk and a whole-module load.
+func TestCheckoutScopeDirectiveInventorySurvivesUnreadablePaths(t *testing.T) {
+	root := resolvedTempDir(t)
+	writeFile(t, root, "gen/gen.go", "package gen\n//line ../api/api.go:15\nfunc Gen() {}\n")
+	writeFile(t, root, "gone/gone.go", "package gone\n//line ../api/api.go:15\nfunc Gone() {}\n")
+	closed := filepath.Join(root, "closed")
+	require.NoError(t, os.Mkdir(closed, 0o755))
+	if runtime.GOOS != "windows" {
+		require.NoError(t, os.Chmod(closed, 0))
+		t.Cleanup(func() { _ = os.Chmod(closed, 0o755) })
+	}
+	p := newTestProvider(t)
+	dirs, complete := p.lineDirectiveDirs(root, "digest", nil)
+	require.True(t, complete)
+	require.Equal(t, []string{"gen", "gone"}, dirs)
+
+	gone := filepath.Join(root, "gone", "gone.go")
+	require.NoError(t, os.Remove(gone))
+	dirs, complete = p.lineDirectiveDirs(root, "digest", map[string]struct{}{gone: {}})
+	require.True(t, complete)
+	require.Equal(t, []string{"gen"}, dirs)
 }
 
 func TestCheckoutScopeIncompleteDirectiveWalkIsNotCached(t *testing.T) {

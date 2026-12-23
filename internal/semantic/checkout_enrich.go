@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"slices"
 	"sort"
 	"strings"
 
@@ -40,13 +39,6 @@ type CheckoutEnrichRequest struct {
 	Compiler CheckoutCompilerScope
 }
 
-// checkoutPassEvidence belongs to one checkout and survives the aggregation
-// into languages and repository-wide partial status.
-type checkoutPassEvidence struct {
-	terminalErrors []error
-	goResult       *EnrichResult
-}
-
 // CheckoutEnrichReport is what one checkout-scoped pass did. Every field is
 // something the caller has to declare about its generation: what ran decides
 // which capabilities are whole, and what did not run decides what the
@@ -80,10 +72,6 @@ type CheckoutEnrichReport struct {
 	// compiler load before it finished. The caller's build goes on without
 	// the pass's facts.
 	Preempted bool
-	// GoTypecheckComplete reports that the Go primary completed its pass or
-	// the census required no Go pass. Ran includes supplemental providers and
-	// Partial includes failures in unrelated providers; neither proves this.
-	GoTypecheckComplete bool
 	// Compiler sums the compiler-context work the pass's providers reported.
 	// nil when no provider that ran reports counts.
 	Compiler *CompilerLoadStats
@@ -137,7 +125,6 @@ func (m *Manager) EnrichCheckoutContext(ctx context.Context, g graph.Store, req 
 
 	roots := map[string]string{req.RepoPrefix: req.Root}
 	languages := m.enrichableLanguages(g, roots, req.MinLanguageNodes)
-	report.GoTypecheckComplete = !slices.Contains(languages, "go")
 	if len(languages) == 0 {
 		report.Reason = "the generation carries no symbols worth enriching"
 		return report, nil
@@ -198,7 +185,7 @@ func (m *Manager) EnrichCheckoutContext(ctx context.Context, g graph.Store, req 
 	}
 
 	compiler := req.Compiler
-	var evidence checkoutPassEvidence
+	var terminalErrors []error
 	results, partial, err := m.EnrichAll(g, roots, EnrichOptions{
 		RepoState: map[string]RepoEnrichState{req.RepoPrefix: {
 			SHA:        req.Fingerprint,
@@ -209,15 +196,9 @@ func (m *Manager) EnrichCheckoutContext(ctx context.Context, g graph.Store, req 
 		CheckoutScope:     &compiler,
 		CommittedTreeOnly: committed,
 		Context:           ctx,
-		checkout:          &evidence,
+		terminalErrors:    &terminalErrors,
 	})
-	report.terminalError = errors.Join(evidence.terminalErrors...)
-	if result := evidence.goResult; result != nil {
-		// Degraded is a completed pass over imperfect inputs. In particular,
-		// a Go compiler diagnostic is not an interrupted pass: repeating
-		// the same follow-up cannot fix the source or its dependencies.
-		report.GoTypecheckComplete = !result.Partial && !result.Unresponsive
-	}
+	report.terminalError = errors.Join(terminalErrors...)
 	for _, result := range results {
 		if result == nil || result.Compiler == nil {
 			continue

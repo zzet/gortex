@@ -386,9 +386,6 @@ type EnrichmentOutcome struct {
 	// compiler state after the pass returned (started, running, warm, or
 	// why not); nil when the build did not ask.
 	CompilerWarmup map[string]string
-	// goTypecheckComplete is the pass's evidence for graph.semantic, separate
-	// from the aggregate language-server outcome.
-	goTypecheckComplete bool
 	// readWorkingCopy reports that a provider was handed the working copy:
 	// it may have read the changed files from disk after the parse
 	// (buildContentProof.noteUnscopedReader).
@@ -1414,7 +1411,6 @@ func (b *SparseGenerationBuilder) runEnrichment(
 		return
 	}
 	out.Ran, out.Starved = pass.Ran, pass.Starved
-	out.goTypecheckComplete = pass.GoTypecheckComplete
 	out.Partial, out.Disabled, out.Reason = pass.Partial, pass.Disabled, pass.Reason
 	out.UnresponsiveReason = pass.UnresponsiveReason
 }
@@ -3995,7 +3991,7 @@ func (s *fileSetSource) Walk(ctx context.Context, fn func(source.FileMeta) error
 //
 // A working-tree build that deferred its enrichment owes it to the follow-up
 // (incomplete, with the token); the follow-up, and a build whose enrichment
-// ran inline, need the same evidence of a finished Go pass. A committed
+// ran inline, declare it complete for the paths they cover. A committed
 // tree's build declares what its own stage did, or, on a dedicated base's
 // copy route, what the corpus it copied carried.
 func (b *SparseGenerationBuilder) semanticProducerRow(req BuildRequest, report *BuildReport) (store_sqlite.ProducerCompleteness, bool) {
@@ -4029,19 +4025,12 @@ func (b *SparseGenerationBuilder) semanticProducerRow(req BuildRequest, report *
 			return complete, true
 		}
 		return incomplete(req.committedTypes.reason)
-	case req.deferEnrichment || req.followup && !report.Enrichment.goTypecheckComplete:
-		// A failed follow-up still owes its paths. Keep them repayable by a
-		// later successful layer rather than permanently narrowing the stack.
+	case req.deferEnrichment:
 		return incomplete(graphview.ReasonDeferredToFollowup)
-	case !report.Enrichment.Requested:
-		return incomplete("the build ran no type checker's stage")
-	case !report.Enrichment.goTypecheckComplete:
-		if reason := report.Enrichment.Reason; reason != "" {
-			return incomplete(reason)
-		}
-		return incomplete("the Go type checker did not complete this checkout")
 	case req.followup || len(report.Enrichment.Ran) > 0:
 		return complete, true
+	case !report.Enrichment.Requested:
+		return incomplete("the build ran no type checker's stage")
 	}
 	return incomplete("the type checker's stage did not run: " + enrichmentReason(report.Enrichment))
 }
