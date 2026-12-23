@@ -2544,23 +2544,27 @@ func evictFilesBatched(g graph.Store, paths []string) (int, int) {
 }
 
 // evictDetachedRecordedEdges removes the edges recorded in paths that the
-// file eviction leaves behind: the ones whose source is no node (a dataflow
-// edge keyed from a call's placeholder, or from the stdlib / dependency stub
-// the placeholder was moved to). The eviction takes every edge touching one
-// of the files' nodes; these touch none, so a re-parse used to keep them next
-// to the fresh extraction's rows — the old site's row survived an edit that
-// moved the call to another line, which a whole index never shows. It runs
-// after the eviction, when the paths are covered, so a writer that tracks
-// ownership by recording file owns these rows. A store that cannot serve rows
-// by recording file keeps the old behaviour.
+// file eviction leaves behind. The eviction takes every edge touching one of
+// the files' nodes; these touch none, so a re-parse used to keep them next to
+// the fresh extraction's rows: the old site's row survived an edit that moved
+// it to another line, which a whole index never shows. Two groups go:
+//
+//   - dataflow edges (arg_of, value_flow, returns_to). Only the parser writes
+//     them, for the file they are recorded in, and later passes only move
+//     their ends, so a field of one file passed to a function of another
+//     leaves both ends outside the recording file;
+//   - edges whose source is no node: a call's placeholder, or the stdlib /
+//     dependency stub it was moved to.
+//
+// Every other kind stays. Another pass can own such a row (a co_change pair
+// of two other files, say), and the re-parse would not write it again.
+//
+// It runs after the eviction, when the paths are covered, so a writer that
+// tracks ownership by recording file owns these rows.
 func evictDetachedRecordedEdges(g graph.Store, paths []string) int {
-	reader, ok := graph.RecordedEdgesOf(g)
-	if !ok {
-		return 0
-	}
 	var doomed []*graph.Edge
-	for _, edge := range reader.RecordedEdgesAt(paths) {
-		if edge != nil && (strings.Contains(edge.From, graph.UnresolvedMarker) || graph.IsStub(edge.From)) {
+	for _, edge := range recordedEdgesAt(g, paths) {
+		if edge != nil && (graph.IsDataflowKind(edge.Kind) || strings.Contains(edge.From, graph.UnresolvedMarker) || graph.IsStub(edge.From)) {
 			doomed = append(doomed, edge)
 		}
 	}
@@ -2568,6 +2572,26 @@ func evictDetachedRecordedEdges(g graph.Store, paths []string) int {
 		return 0
 	}
 	return graph.RemoveEdgesExact(g, doomed)
+}
+
+// recordedEdgesAt reads the edges recorded in paths. The in-memory graph has
+// no index by recording file, so there it scans the dataflow edges only. Any
+// other store without the reader yields nothing.
+func recordedEdgesAt(g graph.Store, paths []string) []*graph.Edge {
+	if reader, ok := graph.RecordedEdgesOf(g); ok {
+		return reader.RecordedEdgesAt(paths)
+	}
+	memory, ok := g.(*graph.Graph)
+	if !ok {
+		return nil
+	}
+	var out []*graph.Edge
+	for edge := range memory.EdgesByKinds([]graph.EdgeKind{graph.EdgeArgOf, graph.EdgeValueFlow, graph.EdgeReturnsTo}) {
+		if slices.Contains(paths, edge.FilePath) {
+			out = append(out, edge)
+		}
+	}
+	return out
 }
 
 // deleteStaleSymbolFTS leaves surviving documents for the upsert to compare

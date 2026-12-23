@@ -1,0 +1,180 @@
+//go:build !gortex_indexer_sharded || gortex_indexer_shard1
+
+package indexer
+
+import (
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+
+	"go.uber.org/zap"
+
+	"github.com/zzet/gortex/internal/config"
+	"github.com/zzet/gortex/internal/graph"
+)
+
+// detachedDataflowTree has a file whose dataflow edges touch no node of its
+// own: a field and a function of types.go feed each other in use.go.
+func detachedDataflowTree() map[string]string {
+	return map[string]string{
+		"go.mod":     "module example.com/detached\n\ngo 1.22\n",
+		"a/types.go": "package a\n\ntype Node struct {\n\tID    string\n\tAlias string\n}\n\nvar Last string\n\nfunc Prefix(id string) string {\n\treturn id\n}\n",
+		"a/use.go":   detachedDataflowUse(0),
+		"a/other.go": "package a\n\nfunc Other(n *Node) string {\n\treturn Prefix(n.Alias)\n}\n",
+	}
+}
+
+// detachedDataflowUse is use.go with its statements lines further down.
+func detachedDataflowUse(lines int) string {
+	return "package a\n\nfunc Use(n *Node) string {\n" + strings.Repeat("\t// moved\n", lines) +
+		"\tLast = Prefix(n.ID)\n\tn.Alias = Prefix(n.Alias)\n\tp := Prefix(n.ID)\n\t_ = len(p)\n\treturn n.ID\n}\n"
+}
+
+// detachedDataflowRows renders the dataflow edges of r, and the kinds of
+// those recorded in a file that holds neither end.
+func detachedDataflowRows(r graph.Reader) (rows []string, detached map[graph.EdgeKind]int) {
+	detached = map[graph.EdgeKind]int{}
+	inFile := func(id, path string) bool {
+		n := r.GetNode(id)
+		return n != nil && n.FilePath == path
+	}
+	for _, e := range r.AllEdges() {
+		if e == nil || !graph.IsDataflowKind(e.Kind) {
+			continue
+		}
+		rows = append(rows, builderRenderEdge(e))
+		if from := r.GetNode(e.From); from != nil && !inFile(e.From, e.FilePath) && !inFile(e.To, e.FilePath) {
+			detached[e.Kind]++
+		}
+	}
+	slices.Sort(rows)
+	return rows, detached
+}
+
+// A dataflow edge between two other files is recorded in the file that holds
+// the call. Every save of that file must replace it, and deleting the file
+// must remove it, while a row another pass records there stays.
+func TestSavesReplaceDataflowEdgesBetweenOtherFiles(t *testing.T) {
+	const use = "a/use.go"
+	both := []string{use, "a/other.go"}
+	steps := []struct {
+		name  string
+		paths []string
+		use   string // "" removes the file
+	}{
+		{"moved", []string{use}, detachedDataflowUse(1)},
+		{"moved again", []string{use}, detachedDataflowUse(3)},
+		{"batch", both, detachedDataflowUse(2)},
+		{"back", []string{use}, detachedDataflowUse(0)},
+		{"deleted", []string{use}, ""},
+	}
+	for _, backend := range []string{"sqlite", "memory"} {
+		t.Run(backend, func(t *testing.T) {
+			builderIsolateGit(t)
+			dir := builderTempDir(t, "repo")
+			builderWriteTree(t, dir, detachedDataflowTree())
+			var store graph.Store = graph.New()
+			if backend == "sqlite" {
+				store = builderOpenStore(t, "saves")
+			}
+			idx := New(store, builderRegistry(), config.Default().Index, zap.NewNop())
+			defer idx.Close()
+			idx.SetRepoPrefix(builderRepoPrefix)
+			idx.SetWorkspaceID(builderRepoPrefix)
+			idx.SetProjectID(builderRepoPrefix)
+			if _, err := idx.Index(dir); err != nil {
+				t.Fatal(err)
+			}
+			_, detached := detachedDataflowRows(store)
+			for _, kind := range []graph.EdgeKind{graph.EdgeArgOf, graph.EdgeValueFlow, graph.EdgeReturnsTo} {
+				if detached[kind] == 0 {
+					t.Errorf("the fixture has no %s edge between other files: %v", kind, detached)
+				}
+			}
+			foreign := &graph.Edge{
+				From: builderGraphPath(builderRepoPrefix, "a/types.go"), To: builderGraphPath(builderRepoPrefix, "a/other.go"),
+				Kind: graph.EdgeCoChange, FilePath: builderGraphPath(builderRepoPrefix, use), Origin: graph.OriginASTInferred,
+			}
+			store.AddEdge(foreign)
+			for i, step := range steps {
+				full := filepath.Join(dir, filepath.FromSlash(use))
+				var err error
+				if step.use == "" {
+					err = os.Remove(full)
+				} else {
+					err = os.WriteFile(full, []byte(step.use), 0o644)
+				}
+				if err == nil && len(step.paths) > 1 {
+					err = os.WriteFile(filepath.Join(dir, "a", "other.go"), []byte("package a\n\n// Other is moved.\nfunc Other(n *Node) string {\n\treturn Prefix(n.Alias)\n}\n"), 0o644)
+				}
+				if err != nil {
+					t.Fatal(err)
+				}
+				if _, err := idx.IncrementalReindexPaths(dir, step.paths); err != nil {
+					t.Fatalf("%s: %v", step.name, err)
+				}
+				clean := builderOpenStore(t, "clean")
+				builderIndex(t, clean, dir)
+				served, _ := detachedDataflowRows(store)
+				whole, _ := detachedDataflowRows(clean)
+				if !slices.Equal(served, whole) {
+					t.Errorf("step %d %q: dataflow edges differ from a whole index\nserved:\n  %s\nwhole index:\n  %s",
+						i, step.name, strings.Join(served, "\n  "), strings.Join(whole, "\n  "))
+				}
+				if i == 0 && !slices.ContainsFunc(store.GetOutEdges(foreign.From), func(e *graph.Edge) bool {
+					return e.Kind == graph.EdgeCoChange && e.To == foreign.To && e.FilePath == foreign.FilePath
+				}) {
+					t.Errorf("step %d %q removed the edge another pass recorded in the file", i, step.name)
+				}
+			}
+		})
+	}
+}
+
+// Replacing those edges changes nothing for other files, so the save's receipt
+// stays complete and its follow-up resolution stays exact.
+func TestReplacingDetachedDataflowKeepsTheReceiptComplete(t *testing.T) {
+	builderIsolateGit(t)
+	dir := builderTempDir(t, "repo")
+	builderWriteTree(t, dir, detachedDataflowTree())
+	store := builderOpenStore(t, "receipt")
+	idx := New(store, builderRegistry(), config.Default().Index, zap.NewNop())
+	defer idx.Close()
+	if _, err := idx.Index(dir); err != nil {
+		t.Fatal(err)
+	}
+	use := filepath.Join(dir, "a", "use.go")
+	if err := os.WriteFile(use, []byte(detachedDataflowUse(1)), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	_, receipt, _, err := idx.incrementalReindexPathsWithReceiptMode(dir, []string{use}, incrementalPathMode{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !receipt.Complete || !slices.Equal(receipt.ResolutionFiles(), []string{"a/use.go"}) {
+		t.Fatalf("complete = %t (%s), resolution files %v; want a complete receipt for a/use.go",
+			receipt.Complete, receipt.IncompleteReason, receipt.ResolutionFiles())
+	}
+}
+
+// The same saves through working-tree layers: the served view equals a whole
+// index after each.
+func TestWorkingTreeLayersReplaceDataflowEdgesBetweenOtherFiles(t *testing.T) {
+	f := newCoordinatorFixtureWithTree(t, detachedDataflowTree())
+	c := f.inertCoordinator(t, CheckoutCoordinatorConfig{})
+	c.compaction.quiet = -1
+	coordinatorReconcile(t, c)
+	h := &replayHarness{f: f, c: c, sampleLimit: 40, clean: func(t *testing.T, label string) (graph.Reader, func()) {
+		store := builderOpenStore(t, label)
+		builderIndex(t, store, f.worktree)
+		return store, nil
+	}}
+	o := newReplayOriginals(f.worktree)
+	h.run(t, []replayStep{
+		replayAddFile(o, "a/use.go", detachedDataflowUse(1)),
+		replayAddFile(o, "a/use.go", detachedDataflowUse(3)),
+		replayRemoveFile(o, "a/use.go"),
+	})
+}

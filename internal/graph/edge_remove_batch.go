@@ -1,5 +1,7 @@
 package graph
 
+import "slices"
+
 // ExactEdgeBatchRemover is an optional backend capability for deleting a
 // bounded set of complete logical edge identities in one operation. Unlike
 // RemoveEdge, it distinguishes sibling call sites that share from/to/kind but
@@ -27,6 +29,25 @@ func RemoveEdgesExact(store Store, edges []*Edge) int {
 	return removed
 }
 
+// DataflowRemovalFiles returns the recording files of edges when all of them
+// are dataflow edges. Removing one leaves nothing to resolve: no name is bound
+// through it, and its recording file is the whole change. A mutation receipt
+// can therefore describe the removal exactly instead of being voided.
+func DataflowRemovalFiles(edges []*Edge) (files []string, only bool) {
+	for _, edge := range edges {
+		if edge == nil {
+			continue
+		}
+		if !IsDataflowKind(edge.Kind) || edge.FilePath == "" {
+			return nil, false
+		}
+		if !slices.Contains(files, edge.FilePath) {
+			files = append(files, edge.FilePath)
+		}
+	}
+	return files, true
+}
+
 // RemoveEdgesExact deletes complete edge identities from the in-memory
 // adjacency indexes. The loop is entirely in-process; disk backends provide a
 // single-transaction implementation rather than inheriting it.
@@ -38,7 +59,11 @@ func (g *Graph) RemoveEdgesExact(edges []*Edge) int {
 	if receiptActive {
 		defer g.endReceiptMutation()
 	}
-	g.markMutationReceiptsIncomplete()
+	if files, only := DataflowRemovalFiles(edges); only {
+		g.recordChangedFilesForReceipts(files)
+	} else {
+		g.markMutationReceiptsIncomplete()
+	}
 
 	removed := 0
 	seen := make(map[edgeKey]struct{}, len(edges))
