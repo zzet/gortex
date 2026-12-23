@@ -6245,6 +6245,15 @@ func (idx *Indexer) indexFile(
 		idx.logger.Debug("indexer: reused prior resolutions",
 			zap.Int("edges", reused), zap.String("file", graphPath))
 	}
+	keepMethodOwners(result.Edges, reuseIdx, func(ids []string) map[string]struct{} {
+		existing := graph.LookupExistingNodeIDs(idx.graph, ids)
+		for _, id := range ids {
+			if _, readded := newNodeIDs[id]; readded {
+				existing[id] = struct{}{}
+			}
+		}
+		return existing
+	})
 
 	// Content (incremental): clear this file's prior content rows, then
 	// re-stream + lean — mirrors the full-index per-file path so an edited

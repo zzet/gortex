@@ -1047,6 +1047,7 @@ func (idx *Indexer) commitIncrementalStages(
 	}
 	for _, stage := range structural {
 		applyResolvedOutEdgesFromView(stage.result.Edges, stage.reuse, existing)
+		keepMethodOwners(stage.result.Edges, stage.reuse, func([]string) map[string]struct{} { return existing })
 		if !idx.deferGlobalPasses.Load() {
 			stage.abSnap = snapshotAffectedByFromView(stage.priorNodes, view)
 		}
@@ -1059,6 +1060,7 @@ func (idx *Indexer) commitIncrementalStages(
 			stage.metadataOnly = false
 			structural = append(structural, stage)
 			applyResolvedOutEdgesFromView(stage.result.Edges, stage.reuse, existing)
+			keepMethodOwners(stage.result.Edges, stage.reuse, func([]string) map[string]struct{} { return existing })
 			if !idx.deferGlobalPasses.Load() {
 				stage.abSnap = snapshotAffectedByFromView(stage.priorNodes, view)
 			}
@@ -1296,12 +1298,7 @@ func applyResolvedOutEdgesFromView(
 	for _, edge := range edges {
 		value := lookupReuseVal(reuse, edge)
 		if value == nil {
-			if value = reusedMemberLink(reuse, edge); value == nil {
-				continue
-			}
-			if _, declared := existing[edge.To]; declared {
-				continue
-			}
+			continue
 		}
 		if _, ok := existing[value.to]; !ok {
 			continue

@@ -425,13 +425,6 @@ func applyResolvedOutEdges(g graph.Store, edges []*graph.Edge, idx map[reuseKey]
 	for _, e := range edges {
 		v := lookupReuseVal(idx, e)
 		if v == nil {
-			if v = reusedMemberLink(idx, e); v != nil {
-				if _, declared := newIDs[e.To]; declared {
-					continue
-				}
-			}
-		}
-		if v == nil {
 			continue // miss, poisoned key, or a target a global pass owns
 		}
 		matches = append(matches, match{edge: e, val: v})

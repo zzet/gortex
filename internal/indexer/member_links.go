@@ -216,17 +216,45 @@ func (o *goTypeOwners) linksToAddedTypes() []graph.EdgeReindex {
 	return moves
 }
 
-// reusedMemberLink is the owner a method's member_of link had before the save,
-// for a fresh link the extractor pointed at the method's own file. The caller
-// checks that the file does not declare the type and that the owner is there.
-// Carrying it over spares the save a wrong row and the pass that corrects it.
-func reusedMemberLink(reuse map[reuseKey]*reuseVal, e *graph.Edge) *reuseVal {
-	if e == nil || e.Kind != graph.EdgeMemberOf || e.FilePath == "" {
-		return nil
+// keepMethodOwners points a replaced file's member_of links at the owner they
+// had before the save, where the extractor named a type the file does not
+// declare. It spares the save a wrong row and the pass that corrects it. known
+// returns a set that has those of the given nodes that exist after the save.
+//
+// Only a save that replaces the file's rows may call it. One that moves them
+// in place compares its links with the stored ones first, and leaves the rows
+// inferred from the file at their old lines: a file whose methods belong to a
+// type elsewhere must go on failing that comparison.
+func keepMethodOwners(edges []*graph.Edge, reuse map[reuseKey]*reuseVal, known func(ids []string) map[string]struct{}) {
+	if len(reuse) == 0 {
+		return
 	}
-	name, own := strings.CutPrefix(e.To, e.FilePath+"::")
-	if !own {
-		return nil
+	owners := make(map[*graph.Edge]*reuseVal)
+	var ids []string
+	for _, e := range edges {
+		if e == nil || e.Kind != graph.EdgeMemberOf || e.FilePath == "" {
+			continue
+		}
+		name, own := strings.CutPrefix(e.To, e.FilePath+"::")
+		if !own {
+			continue
+		}
+		prior := reuse[reuseKey{from: e.From, kind: e.Kind, recv: edgeReceiverType(e), qualifier: edgeBindingQualifier(e).reuseKey(), name: name}]
+		if prior != nil && prior.to != e.To {
+			owners[e] = prior
+			ids = append(ids, e.To, prior.to)
+		}
 	}
-	return reuse[reuseKey{from: e.From, kind: e.Kind, recv: edgeReceiverType(e), qualifier: edgeBindingQualifier(e).reuseKey(), name: name}]
+	if len(owners) == 0 {
+		return
+	}
+	exists := known(ids)
+	for e, prior := range owners {
+		if _, declared := exists[e.To]; declared {
+			continue
+		}
+		if _, there := exists[prior.to]; there {
+			applyReuseVal(e, prior)
+		}
+	}
 }
