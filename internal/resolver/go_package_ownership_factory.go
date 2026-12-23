@@ -99,16 +99,7 @@ func (r *Resolver) prepareGoPackageOwnership(ctx context.Context, pending []*gra
 		prefixes = append(prefixes, prefix)
 	}
 	sort.Strings(prefixes)
-	// Factories opt into compact inventory explicitly. Both paths preserve
-	// actual Language and selected placement, never a filename-based inference.
-	var files iter.Seq[*graph.Node]
-	if r.goPackageOwnershipInventory {
-		files = graph.NodesLightByKindsInScopeSeq(r.graph, prefixes, nil, graph.KindFile)
-	} else {
-		files = graph.NodesInScopeSeq(r.graph, prefixes, nil, graph.KindFile)
-	}
-
-	lookups, err := r.goPackageOwnershipFactory(ctx, prefixes, files)
+	lookups, err := r.goPackageOwnershipFactory(ctx, prefixes, r.goPackageFiles(prefixes))
 	if err != nil {
 		return err
 	}
@@ -122,6 +113,16 @@ func (r *Resolver) prepareGoPackageOwnership(ctx context.Context, pending []*gra
 		r.goPackageOwnershipPrepared[prefix] = lookups[prefix]
 	}
 	return nil
+}
+
+// goPackageFiles lists the repositories' files for the ownership factory.
+// Factories opt into compact inventory explicitly. Both paths preserve
+// actual Language and selected placement, never a filename-based inference.
+func (r *Resolver) goPackageFiles(prefixes []string) iter.Seq[*graph.Node] {
+	if r.goPackageOwnershipInventory {
+		return graph.NodesLightByKindsInScopeSeq(r.graph, prefixes, nil, graph.KindFile)
+	}
+	return graph.NodesInScopeSeq(r.graph, prefixes, nil, graph.KindFile)
 }
 
 func (r *Resolver) prepareGoPackageFileFrontier(filePaths []string, nodesByFile map[string][]*graph.Node, outByNode map[string][]*graph.Edge) (int, error) {

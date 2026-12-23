@@ -55,23 +55,22 @@ func (r *Resolver) mergeCSharpPartialTypes() {
 	r.mergeCSharpPartialGroups(groups)
 }
 
-// mergeCSharpPartialTypesForFile is the single-file scope of
-// mergeCSharpPartialTypes. Only groups keyed by a type the edited file
+// mergeCSharpPartialTypesForFiles is the changed-file scope of
+// mergeCSharpPartialTypes. Only groups keyed by a type an edited file
 // (re-)defines can have gained a fresh unmerged fragment, so the sweep
 // collects just those keys' fragments instead of grouping every C# type
-// in the graph on each save. A file with no C# types (the common case in
-// a polyglot workspace) exits before touching the type index at all.
-func (r *Resolver) mergeCSharpPartialTypesForFile(filePath string) {
-	var keys map[csharpTypeKey]bool
-	for _, n := range r.incrementalFileNodes(filePath) {
-		if n == nil || n.Kind != graph.KindType || n.Language != "csharp" ||
-			n.Name == "" || n.FilePath == "" {
-			continue
+// in the graph on each save. Files with no C# types (the common case in
+// a polyglot workspace) exit before touching the type index at all.
+func (r *Resolver) mergeCSharpPartialTypesForFiles(nodesByFile map[string][]*graph.Node) {
+	keys := make(map[csharpTypeKey]bool)
+	for _, nodes := range nodesByFile {
+		for _, n := range nodes {
+			if n == nil || n.Kind != graph.KindType || n.Language != "csharp" ||
+				n.Name == "" || n.FilePath == "" {
+				continue
+			}
+			keys[csharpTypeKeyOf(n)] = true
 		}
-		if keys == nil {
-			keys = make(map[csharpTypeKey]bool)
-		}
-		keys[csharpTypeKeyOf(n)] = true
 	}
 	if len(keys) == 0 {
 		return

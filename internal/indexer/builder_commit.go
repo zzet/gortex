@@ -118,6 +118,7 @@ func (b *SparseGenerationBuilder) BuildCommitLayer(
 		Base:                   req.Base,
 		Target:                 target,
 		Changes:                changes,
+		readBaseFile:           gitTreeFileReader(req.RepoDir, req.BaseTreeOID),
 		RootPath:               req.RootPath,
 		RepoPrefix:             req.RepoPrefix,
 		WorkspaceID:            req.WorkspaceID,
