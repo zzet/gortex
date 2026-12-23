@@ -149,16 +149,20 @@ func NewContractBaselineReconciler(options ContractFollowupCaptureOptions) func(
 // after one that failed for no file.
 const contractBaselinePause = time.Minute
 
+// contractBaselineOvertakenMax is how many baseline jobs in a row a save may
+// overtake before the next one waits for the pause too.
+const contractBaselineOvertakenMax = 5
+
 // errContractBaselineUnfinished stands for a job that did not return.
 var errContractBaselineUnfinished = errors.New("contract baseline: the job did not return")
 
 // contractBaselineHold is why a repository's last baseline job did not
-// complete: a file it could not renew, in the state it had then, or a failure
-// that names no file, and the end of the pause after it. The zero hold never
-// stands.
+// complete: a file it could not renew, in the state it had then, or, for no
+// file, how many jobs in a row ended so and the end of the pause after them.
+// The zero hold never stands.
 type contractBaselineHold struct {
 	path, state string
-	failed      bool
+	jobs        int
 	until       time.Time
 }
 
@@ -176,18 +180,27 @@ func contractBaselineHoldAfter(options ContractFollowupCaptureOptions, repo stri
 	var kept *contractBaselineKeptReceiptError
 	var failed *contractBaselineFileError
 	switch {
+	case err == nil:
+		return contractBaselineHold{}
 	case errors.As(err, &kept):
 		return contractBaselineHold{path: kept.Path, state: kept.State}
 	case errors.As(err, &failed):
 		return contractBaselineHold{path: failed.Path, state: options.MultiIndexer.contractFileState(options.Context, options.Store.AtGeneration(0), repo, failed.Path)}
-	case err == nil, errors.Is(err, graph.ErrContractProjectionStale):
-		return contractBaselineHold{} // complete, or overtaken by a save
 	}
 	// Such a job has mostly moved the inputs already, and a consumer orders a
 	// job for moved inputs: without a pause they would follow each other.
-	// Inputs that were pending before it get one more job at once.
-	hold := contractBaselineHold{failed: true}
-	if before.Accepted || last.failed {
+	limit := 1
+	switch {
+	case errors.Is(err, graph.ErrContractProjectionStale):
+		// A save overtook the job. The next one starts at once and has less to
+		// do. It has a limit because the stuck repair moves the inputs too, and
+		// repeats that while it fails.
+		limit = contractBaselineOvertakenMax
+	case !before.Accepted:
+		limit = 2 // inputs that were pending before get one more at once
+	}
+	hold := contractBaselineHold{jobs: last.jobs + 1}
+	if hold.jobs >= limit {
 		hold.until = time.Now().Add(contractBaselinePause)
 	}
 	return hold

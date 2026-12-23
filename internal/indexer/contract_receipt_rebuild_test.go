@@ -38,7 +38,7 @@ type receiptUpgradeFixture struct {
 	logs      *observer.ObservedLogs
 	repos     []string
 	roots     map[string]string
-	saves     int
+	saves     atomic.Int64
 	jobsFirst int64
 	step      atomic.Pointer[func() error]
 }
@@ -80,7 +80,7 @@ func newReceiptUpgradeFixture(t *testing.T, repos ...string) *receiptUpgradeFixt
 	var repair atomic.Pointer[ContractStuckRepair]
 	capture := f.options
 	capture.SuspectStuck = func(repo string, paths []string) { repair.Load().Suspect(repo, paths) }
-	f.c, err = NewContractAnalysisCoordinator(ContractAnalysisCoordinatorOptions{Store: store, Leases: leases, Registry: registry, Config: f.options.Config, Logger: f.options.Logger, Capture: NewContractFollowupSourceCapture(capture), Inputs: NewContractPrimaryInputCapture(f.options.Materializer), ReconcileBaseline: NewContractBaselineReconciler(f.options), Yield: f.options.Yield})
+	f.c, err = NewContractAnalysisCoordinator(ContractAnalysisCoordinatorOptions{Store: store, Leases: leases, Registry: registry, Config: f.options.Config, Logger: f.options.Logger, Capture: NewContractFollowupSourceCapture(capture), Inputs: NewContractPrimaryInputCapture(f.options.Materializer), ReconcileBaseline: NewContractBaselineReconciler(f.options), Yield: func(ctx context.Context) error { return ctx.Err() }})
 	require.NoError(t, err)
 	f.mi.SetContractCoreRuntime(ContractCoreRuntimeHooks{Published: f.c.Published})
 	r, err := NewContractStuckRepair(ContractStuckRepairOptions{Store: store, MultiIndexer: f.mi, Baseline: capture, Coordinator: f.c, Logger: f.options.Logger, Period: contractRepairTestPeriod})
@@ -108,7 +108,7 @@ func (f *receiptUpgradeFixture) yield(ctx context.Context) error {
 	return ctx.Err()
 }
 
-func receiptUpgradeRoutes(repo string, revision int) string {
+func receiptUpgradeRoutes(repo string, revision int64) string {
 	return fmt.Sprintf("package server\nfunc register(r Router) { r.GET(\"/%s/%d\", users) }\nfunc users() {}\n", repo, revision)
 }
 
@@ -168,16 +168,16 @@ func (f *receiptUpgradeFixture) receipt(repo, name string) *graph.ContractBounda
 // save moves the inputs of repo: it gives its route file another route.
 func (f *receiptUpgradeFixture) save(repo string) string {
 	f.t.Helper()
-	f.saves++
-	f.write(repo, "routes.go", receiptUpgradeRoutes(repo, f.saves))
-	return fmt.Sprintf("http::GET::/%s/%d", repo, f.saves)
+	revision := f.saves.Add(1)
+	f.write(repo, "routes.go", receiptUpgradeRoutes(repo, revision))
+	return fmt.Sprintf("http::GET::/%s/%d", repo, revision)
 }
 
 func (f *receiptUpgradeFixture) write(repo, name, text string) {
 	f.t.Helper()
 	path := filepath.Join(f.roots[repo], name)
 	writeFile(f.t, path, text)
-	future := time.Now().Add(time.Duration(f.saves) * time.Minute)
+	future := time.Now().Add(time.Duration(f.saves.Load()) * time.Minute)
 	require.NoError(f.t, os.Chtimes(path, future, future))
 	_, err := f.mi.IncrementalReindexRepo(repo, []string{path})
 	require.NoError(f.t, err)
@@ -531,9 +531,9 @@ func TestContractBaselinePauseHoldsForAWaitingRequest(t *testing.T) {
 	require.False(t, <-second)
 }
 
-// A save moves the inputs under a rebuild, which then fails. The capture of the
-// saved inputs has met the earlier receipts too and waits for that same
-// rebuild. Its end moves nothing any more, and still leads to the next one.
+// A save moves the inputs under a rebuild, which then fails. The analysis of
+// the saved inputs waits for that same rebuild by then. Its end moves nothing
+// any more, and still leads to the next one.
 func TestContractBaselineOvertakenByASaveIsFollowedByAnother(t *testing.T) {
 	f := newReceiptUpgradeFixture(t, "repo-a")
 	f.complete()
@@ -553,4 +553,35 @@ func TestContractBaselineOvertakenByASaveIsFollowedByAnother(t *testing.T) {
 	contracts := f.complete()
 	require.Contains(t, contracts, route)
 	f.requireRebuilds(2, "the overtaken one and the next")
+}
+
+// A rebuild that a save overtook is followed by the next one at once, but not
+// without end: the repair moves the inputs too, and repeats that while it
+// fails. Here a save overtakes every rebuild, those of the repair as well.
+func TestContractBaselinePausesAfterTooManyOvertakenJobs(t *testing.T) {
+	f := newReceiptUpgradeFixture(t, "repo-a")
+	f.complete()
+	f.upgrade("repo-a", "helper.go")
+	var saving sync.Mutex
+	var route string
+	f.duringRebuilds(func() error {
+		saving.Lock()
+		defer saving.Unlock()
+		route = f.save("repo-a")
+		return nil
+	})
+	f.save("repo-a")
+	require.Eventually(t, func() bool { return f.rebuilds() >= contractBaselineOvertakenMax }, 30*time.Second, 10*time.Millisecond)
+	for range 20 {
+		f.request()
+		time.Sleep(50 * time.Millisecond)
+	}
+	require.EqualValues(t, contractBaselineOvertakenMax, f.rebuilds(), "the next one waits a minute")
+
+	f.duringRebuilds(func() error { return nil })
+	contracts := f.complete()
+	saving.Lock()
+	defer saving.Unlock()
+	require.Contains(t, contracts, route)
+	require.EqualValues(t, contractBaselineOvertakenMax, f.rebuilds(), "the repair went on by itself")
 }
