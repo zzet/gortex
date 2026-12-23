@@ -195,6 +195,12 @@ func TestConfig_ActiveCustom_PresetResolution(t *testing.T) {
 		t.Errorf("teamorouter preset: %+v ok=%v profile=%v", cp, ok, ProfileFor(tr))
 	}
 
+	ml := Config{Provider: "martllm"}
+	cp, ok = ml.ActiveCustom()
+	if !ok || cp.BaseURL != "https://api.martllm.com/v1" || cp.Model != "deepseek/deepseek-v4-flash" || cp.APIKeyEnv != "MARTLLM_API_KEY" || cp.SchemaMode != "json_schema" || ProfileFor(ml) != ProfileFrontier {
+		t.Errorf("martllm preset: %+v ok=%v profile=%v", cp, ok, ProfileFor(ml))
+	}
+
 	ul := Config{Provider: "uberllm"}
 	cp, ok = ul.ActiveCustom()
 	if !ok || cp.BaseURL != "https://api.uberllm.dev/v1" || cp.Model != "deepseek/deepseek-v4-flash" || cp.APIKeyEnv != "UBERLLM_API_KEY" || cp.SchemaMode != "json_schema" || ProfileFor(ul) != ProfileFrontier {

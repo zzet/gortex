@@ -179,6 +179,16 @@ var gatewayPresets = map[string]CustomProvider{
 		SchemaMode:    "json_schema",
 		PromptProfile: "frontier",
 	},
+	// MartLLM (https://martllm.com/docs/quickstart) is an OpenAI-compatible
+	// gateway; model ids carry a vendor prefix (list: GET /v1/models, no key
+	// needed). It is the new name of UberLLM: the same account and keys.
+	"martllm": {
+		BaseURL:       "https://api.martllm.com/v1",
+		Model:         "deepseek/deepseek-v4-flash",
+		APIKeyEnv:     "MARTLLM_API_KEY",
+		SchemaMode:    "json_schema",
+		PromptProfile: "frontier",
+	},
 	// Morse (https://trymorse.ai/inference/docs) is a private
 	// OpenAI-compatible API whose catalog includes uncensored open-weight
 	// models; model ids carry a vendor prefix (list: GET /v1/models).
@@ -278,8 +288,9 @@ var gatewayPresets = map[string]CustomProvider{
 		PromptProfile:   "frontier",
 		ReasoningEffort: "none",
 	},
-	// UberLLM (https://uberllm.dev/docs/quickstart) is an OpenAI-compatible
-	// gateway; model ids carry a vendor prefix (list: GET /v1/models).
+	// UberLLM is MartLLM's former name (see "martllm" above). The preset is
+	// kept so existing `llm.provider: uberllm` configs and UBERLLM_API_KEY
+	// keep working; the old address still serves the same API.
 	"uberllm": {
 		BaseURL:       "https://api.uberllm.dev/v1",
 		Model:         "deepseek/deepseek-v4-flash",
