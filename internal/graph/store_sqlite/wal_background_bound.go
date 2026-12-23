@@ -61,6 +61,7 @@ import (
 // outlasted its wait, or walBoundMaxPark elapsed. One line then names what
 // blocked it, and for walBoundMissCooldown writers are paced instead
 // (paceWALOverBound): the log still grows while a reader pins it, but slowly.
+// The bulk window of a first index is not paced.
 
 // Vars, not consts, only so the in-package cases can shorten them;
 // production never assigns them.
@@ -344,9 +345,25 @@ func (s *Store) admitWALBound(ctx context.Context) error {
 		return nil
 	}
 	if until := b.cooldown.Load(); until != 0 && time.Now().UnixNano() < until {
+		if s.firstLoadWindowOpen() {
+			return nil
+		}
 		return s.paceWALOverBound(ctx, mark)
 	}
 	return s.waitForWALBound(ctx, mark)
+}
+
+// firstLoadWindowOpen reports the bulk window of a first index. Its loader
+// checkpoints the log itself and has the store to itself: pacing it only makes
+// the load longer. The window of a worktree build is paced like any writer.
+func (s *Store) firstLoadWindowOpen() bool {
+	if !s.bulkWindowOpen.Load() {
+		return false
+	}
+	c := &s.backgroundCheckpoint
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.generationLease == 0
 }
 
 // paceWALOverBound makes the next write wait until the log's growth since the

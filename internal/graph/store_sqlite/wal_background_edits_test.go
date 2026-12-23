@@ -18,7 +18,9 @@ func TestWALBoundHoldsBetweenEdits(t *testing.T) {
 	defer load.finish()
 	load.startReaders(2)
 	load.startWriters(1, 0, func(k int) (int64, error) { return boundChurnWrite(s, k) })
-	for k := range 12 {
+	deadline := time.Now().Add(2 * time.Minute)
+	for k := 0; k < 12 || load.written.Load() <= 8*walBoundCaseBytes; k++ {
+		require.True(t, time.Now().Before(deadline), "the writer makes too little progress")
 		release := s.AnnounceWrite()
 		lane.held.Store(true)
 		started := time.Now()
@@ -29,12 +31,15 @@ func TestWALBoundHoldsBetweenEdits(t *testing.T) {
 		require.NoError(t, err)
 		require.Less(t, took, 2*time.Second, "an edit never waits for the bound")
 		time.Sleep(150 * time.Millisecond)
+		// Between two edits the writer waits again, so a reset gets through
+		// however long it takes on a loaded machine.
+		require.Eventually(t, func() bool { return s.retirementLogBytes() < walBoundCaseBytes }, 15*time.Second, 5*time.Millisecond)
 	}
 	load.finish()
 	require.NoError(t, load.firstErr())
 	b := walBoundProbe(s)
 	t.Logf("peak=%d written=%d waits=%d resets=%d misses=%d", load.peak.Load(), load.written.Load(), b.parks, b.resets, b.misses)
-	require.Greater(t, load.written.Load(), int64(8*walBoundCaseBytes))
+	require.Positive(t, b.resets)
 	require.Less(t, load.peak.Load(), int64(3*walBoundCaseBytes))
 }
 
@@ -89,4 +94,30 @@ func TestWALBoundReportsALongReaderBetweenEdits(t *testing.T) {
 	}, 20*time.Second, time.Millisecond)
 	load.finish()
 	require.NoError(t, load.firstErr())
+}
+
+// The bulk load of a first index waits for a reset like any writer, but after a
+// miss it is not paced. The writers after it are.
+func TestWALBoundDoesNotPaceAFirstBulkLoad(t *testing.T) {
+	setWALBoundTiming(t, 200*time.Millisecond, time.Hour)
+	s, _ := openWALBoundStore(t)
+	write := func(over int64) {
+		t.Helper()
+		for k := 0; s.retirementLogBytes() < over; k++ {
+			_, err := boundChurnWrite(s, k)
+			require.NoError(t, err)
+		}
+	}
+	s.BeginBulkLoad()
+	require.True(t, s.bulkWindowOpen.Load(), "the first load must engage")
+	unpin := pinWAL(t, s)
+	write(8 * walBoundCaseBytes)
+	require.Positive(t, walBoundProbe(s).misses)
+	require.Zero(t, s.WALReclaimStats().BoundPaced)
+	unpin()
+	require.NoError(t, s.FlushBulk())
+
+	pinWAL(t, s)
+	write(2 * walBoundCaseBytes)
+	require.Positive(t, s.WALReclaimStats().BoundPaced, "the limit applies again after the load")
 }
