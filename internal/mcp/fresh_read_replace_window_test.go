@@ -4,6 +4,7 @@ package mcp
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -19,6 +20,7 @@ import (
 	"go.uber.org/zap"
 
 	"github.com/zzet/gortex/internal/config"
+	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
 	"github.com/zzet/gortex/internal/indexer"
 	"github.com/zzet/gortex/internal/query"
@@ -29,6 +31,10 @@ import (
 // the window answers after it and a failing test does not hang.
 const freshReplaceHoldFor = time.Second
 
+// freshReplaceMaxFile is the size over which the fixture's indexer skips a
+// file: it drops the file's rows and then records why.
+const freshReplaceMaxFile = 1 << 10
+
 // quietTierWatcher is a watcher with no outstanding tickets: the tier wait
 // before the handler finds nothing pending, as it does when a re-index runs
 // with no watcher ticket or opens after the wait.
@@ -37,8 +43,9 @@ type quietTierWatcher struct{ mutationTestWatcher }
 func (quietTierWatcher) TierPaths() map[string]indexer.MutationTierState { return nil }
 
 // freshReplaceFixture is a SQLite-backed server over main.go, whose Caller
-// calls Target, and a hook that holds main.go's re-index between its eviction
-// and its re-add until open is called.
+// calls Target, and a hook that holds main.go's re-index inside its replace
+// window until open is called. A replacement in one transaction is held before
+// it, a file skipped for its size between its eviction and its re-add.
 type freshReplaceFixture struct {
 	s       *Server
 	idx     *indexer.Indexer
@@ -66,7 +73,9 @@ func newFreshReplaceFixture(t *testing.T) *freshReplaceFixture {
 	f.store, err = store_sqlite.Open(filepath.Join(t.TempDir(), "fresh.sqlite"))
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, f.store.Close()) })
-	f.idx = indexer.New(f.store, testRegistry(), config.Default().Index, zap.NewNop())
+	cfg := config.Default().Index
+	cfg.MaxFileSize = freshReplaceMaxFile
+	f.idx = indexer.New(f.store, testRegistry(), cfg, zap.NewNop())
 	t.Cleanup(f.idx.Close)
 	_, err = f.idx.Index(root)
 	require.NoError(t, err)
@@ -96,8 +105,8 @@ func newFreshReplaceFixture(t *testing.T) *freshReplaceFixture {
 }
 
 // replaceHeld saves main.go with a second caller and re-indexes it in the
-// background with no watcher ticket. It returns once the re-index holds
-// main.go evicted, and a channel closed when the re-index finishes.
+// background with no watcher ticket. It returns once the re-index is held in
+// main.go's window, and a channel closed when the re-index finishes.
 func (f *freshReplaceFixture) replaceHeld() (<-chan struct{}, error) {
 	return f.replaceFileHeld(f.path, "package main\n\nfunc Target() {}\n\nfunc Caller() { Target() }\n\nfunc Second() { Target() }\n")
 }
@@ -122,16 +131,20 @@ func (f *freshReplaceFixture) replaceFileHeld(path, body string) (<-chan struct{
 
 func (f *freshReplaceFixture) callers(t *testing.T) *mcplib.CallToolResult {
 	t.Helper()
-	res, err := externalVersionRegisteredCall(f.s, f.ctx, 7, "get_callers", map[string]any{
-		"id": "main.go::Target", "format": "json", "max_bytes": 0, "require_fresh": true, "freshness_scope": "relations",
-	})
+	return f.callersArgs(t, map[string]any{"require_fresh": true, "freshness_scope": "relations"})
+}
+
+func (f *freshReplaceFixture) callersArgs(t *testing.T, args map[string]any) *mcplib.CallToolResult {
+	t.Helper()
+	args["id"], args["format"], args["max_bytes"] = "main.go::Target", "json", 0
+	res, err := externalVersionRegisteredCall(f.s, f.ctx, 7, "get_callers", args)
 	require.NoError(t, err)
 	require.NotNil(t, res)
 	return res
 }
 
 // assertNoFreshTornRead holds the invariant: a fresh relation read never sees
-// the empty middle of a replacement. A typed retriable refusal is allowed.
+// the middle of a replacement. A typed retriable refusal is allowed.
 // (fresh:true beside graph_freshness:pending is the documented contract:
 // fresh certifies the view wait, graph_freshness labels the relations.)
 func assertNoFreshTornRead(t *testing.T, res *mcplib.CallToolResult) {
@@ -146,23 +159,74 @@ func assertNoFreshTornRead(t *testing.T, res *mcplib.CallToolResult) {
 	require.NotContains(t, string(body["caveat"]), "possible_extraction_gap", "the read saw main.go evicted: %s", text)
 }
 
-// Given a re-index of main.go held between the eviction of its rows and their
-// re-add, with no ticket pending at the tier wait, when callers of Target are
-// read with require_fresh relations, then the answer is never the empty,
-// fresh-marked middle: the read waits until the file is whole again.
-func TestFreshCallersNeverServeHalfReplacedFile(t *testing.T) {
-	f := newFreshReplaceFixture(t)
-	done, err := f.replaceHeld()
+// assertOldNeverComplete holds that an answer without the call the edit added
+// does not claim to be complete: a read can run once the rows are replaced and
+// the added call is not bound yet.
+func assertOldNeverComplete(t *testing.T, res *mcplib.CallToolResult, added string) {
+	t.Helper()
+	body, err := sharedReceiptJSONBody(res)
 	require.NoError(t, err)
-	require.Nil(t, f.store.GetNode("main.go::Target"), "precondition: main.go is evicted while the re-index is held")
-	timer := time.AfterFunc(freshReplaceHoldFor, f.open)
-	defer timer.Stop()
+	var freshness struct {
+		Complete bool `json:"complete"`
+	}
+	require.NoError(t, json.Unmarshal(body["freshness"], &freshness), resultText(res))
+	if freshness.Complete {
+		require.Contains(t, resultText(res), added)
+	}
+}
 
-	res := f.callers(t)
-	f.open()
-	awaitGap(t, done, "the held re-index of main.go")
-	assertNoFreshTornRead(t, res)
-	require.False(t, res.IsError, "the window ended within the wait: %s", resultText(res))
+// Given a replacement of main.go held before its transaction, or inside it
+// after the old rows are deleted, with no ticket pending at the tier wait, when
+// callers of Target are read, then an ordinary read has the whole old answer
+// and names main.go stale, and a read with require_fresh relations waits
+// for the new file.
+func TestFreshCallersNeverServeHalfReplacedFile(t *testing.T) {
+	for _, held := range []string{"before the transaction", "inside the transaction"} {
+		t.Run(held, func(t *testing.T) {
+			f := newFreshReplaceFixture(t)
+			if held == "inside the transaction" {
+				f.hold.Store("no file")
+				t.Cleanup(f.store.SetBatchWriteHookForTest(func(int, int) error {
+					select {
+					case f.entered <- struct{}{}:
+						<-f.release
+					default:
+					}
+					return nil
+				}))
+			}
+			done, err := f.replaceHeld()
+			require.NoError(t, err)
+			require.NotNil(t, f.store.GetNode("main.go::Target"))
+			require.Nil(t, f.store.GetNode("main.go::Second"))
+			calls := 0
+			for _, e := range f.store.GetInEdges("main.go::Target") {
+				if e.Kind == graph.EdgeCalls {
+					calls++
+				}
+			}
+			require.Equal(t, 2, calls, "both calls stay readable until the commit")
+			old := f.callersArgs(t, map[string]any{})
+			require.Contains(t, resultText(old), "main.go::Caller")
+			require.Contains(t, resultText(old), "remote.go::Remote")
+			require.Contains(t, resultText(old), `"stale_files":[{"file":"main.go"}]`)
+			assertOldNeverComplete(t, old, "main.go::Second")
+
+			whole := false
+			freshReadReplaceProbe = func() { whole = f.store.GetNode("main.go::Second") != nil }
+			t.Cleanup(func() { freshReadReplaceProbe = nil })
+			timer := time.AfterFunc(freshReplaceHoldFor, f.open)
+			defer timer.Stop()
+
+			res := f.callers(t)
+			f.open()
+			awaitGap(t, done, "the held re-index of main.go")
+			assertNoFreshTornRead(t, res)
+			require.False(t, res.IsError, "the window ended within the wait: %s", resultText(res))
+			require.True(t, whole, "the read ran on the new file")
+			assertOldNeverComplete(t, res, "main.go::Second")
+		})
+	}
 }
 
 // Given no window at the read's start, when a re-index of main.go evicts it
@@ -270,29 +334,49 @@ func TestFreshCallersIgnoreWindowsOverUnrelatedFiles(t *testing.T) {
 	require.Equal(t, 1, probes, "a window over other.go does not void the read")
 }
 
-// Given a re-index of remote.go, a caller of Target in another file, held
-// between eviction and re-add, when callers of Target are read fresh, then
-// the read waits: evicting a caller deletes its outgoing edges, so the window
-// covers the endpoint's file, main.go, and the answer keeps remote.go's call.
-func TestFreshCallersWaitForAnEvictedCallerFile(t *testing.T) {
-	f := newFreshReplaceFixture(t)
-	remote := filepath.Join(filepath.Dir(f.path), "remote.go")
-	done, err := f.replaceFileHeld(remote, "package main\n\nfunc Remote() { Target() }\n\nfunc Extra() {}\n")
-	require.NoError(t, err)
-	require.Nil(t, f.store.GetNode("remote.go::Remote"), "precondition: remote.go is evicted while the re-index is held")
-	var waits int
-	freshReadReplaceWaitHook = func() { waits++ }
-	t.Cleanup(func() { freshReadReplaceWaitHook = nil })
-	timer := time.AfterFunc(freshReplaceHoldFor, f.open)
-	defer timer.Stop()
+// Given a re-index of remote.go, a caller of Target in another file, held in
+// its window, when callers of Target are read fresh, then the read waits:
+// replacing a caller replaces its outgoing edges, so the window covers the
+// endpoint's file, main.go. An edit leaves remote.go's old rows readable until
+// they are replaced. A file that outgrew the size limit is evicted first.
+func TestFreshCallersWaitForAReplacedCallerFile(t *testing.T) {
+	const edited = "package main\n\nfunc Remote() { Target() }\n\nfunc Extra() { Target() }\n"
+	for _, tc := range []struct {
+		name, body string
+		evicted    bool
+	}{
+		{"edited", edited, false},
+		{"over the size limit", edited + strings.Repeat("// more\n", freshReplaceMaxFile/8), true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFreshReplaceFixture(t)
+			remote := filepath.Join(filepath.Dir(f.path), "remote.go")
+			done, err := f.replaceFileHeld(remote, tc.body)
+			require.NoError(t, err)
+			require.Equal(t, tc.evicted, f.store.GetNode("remote.go::Remote") == nil, "precondition: only a skipped file has an evicted window")
+			var waits int
+			freshReadReplaceWaitHook = func() { waits++ }
+			t.Cleanup(func() { freshReadReplaceWaitHook = nil })
+			timer := time.AfterFunc(freshReplaceHoldFor, f.open)
+			defer timer.Stop()
 
-	res := f.callers(t)
-	f.open()
-	awaitGap(t, done, "the held re-index of remote.go")
-	assertNoFreshTornRead(t, res)
-	require.False(t, res.IsError, resultText(res))
-	require.NotZero(t, waits, "the window over the evicted caller covers Target's file")
-	require.Contains(t, resultText(res), "remote.go::Remote", "the evicted caller's call is not missing from the answer")
+			res := f.callers(t)
+			f.open()
+			awaitGap(t, done, "the held re-index of remote.go")
+			assertNoFreshTornRead(t, res)
+			require.False(t, res.IsError, resultText(res))
+			require.NotZero(t, waits, "the window over the caller covers Target's file")
+			text := resultText(res)
+			require.Contains(t, text, "main.go::Caller")
+			if tc.evicted {
+				require.NotContains(t, text, "remote.go::", "a skipped file has no calls")
+				require.NotNil(t, f.store.GetNode("remote.go"), "the skipped file is recorded")
+				return
+			}
+			require.Contains(t, text, "remote.go::Remote")
+			assertOldNeverComplete(t, res, "remote.go::Extra")
+		})
+	}
 }
 
 // A window that stays open past the deadline answers typed and retriable.

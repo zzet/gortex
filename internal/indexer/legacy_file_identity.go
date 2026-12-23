@@ -5,6 +5,7 @@ import (
 	"strings"
 
 	"github.com/zzet/gortex/internal/graph"
+	"github.com/zzet/gortex/internal/graph/store_sqlite"
 	"github.com/zzet/gortex/internal/parser"
 )
 
@@ -109,17 +110,16 @@ func mergeLegacyFilePrior(native string, prior, legacyNodes []*graph.Node) ([]*g
 }
 
 func (idx *Indexer) evictFileIdentities(paths, legacyIDs, legacyPaths []string) {
-	_ = idx.evictFileIdentitiesWithFence(paths, legacyIDs, legacyPaths, nil, nil)
+	_ = idx.evictFileIdentitiesWithFence(paths, legacyIDs, legacyPaths, nil)
 }
 
 // evictFileIdentitiesWithFence evicts like evictFileIdentities and, when the
 // batch's resolution fence is still deferred on a concrete SQLite store,
-// clears the alias digest in the eviction's own transaction and leaves the
-// keep edges (keptCarriedEdges) in place. It returns only that folded write's
-// error, before anything was evicted.
-func (idx *Indexer) evictFileIdentitiesWithFence(paths, legacyIDs, legacyPaths []string, markerBatch *reparsePendingEnrichmentBatch, keep []*graph.Edge) error {
+// clears the alias digest in the eviction's own transaction. It returns only
+// that folded write's error, before anything was evicted.
+func (idx *Indexer) evictFileIdentitiesWithFence(paths, legacyIDs, legacyPaths []string, markerBatch *reparsePendingEnrichmentBatch) error {
 	if store, fold := idx.foldsResolutionFence(markerBatch); fold {
-		if _, _, err := store.EvictFilesWithNodeIDsAndFence(paths, legacyIDs, idx.repoPrefix, keep); err != nil {
+		if _, _, err := store.EvictFilesWithNodeIDsAndFence(paths, legacyIDs, idx.repoPrefix); err != nil {
 			return err
 		}
 		idx.noteFoldedResolutionFence(markerBatch)
@@ -136,10 +136,59 @@ func (idx *Indexer) evictFileIdentitiesWithFence(paths, legacyIDs, legacyPaths [
 		return nil
 	}
 	evictDetachedRecordedEdges(idx.graph, append(append([]string(nil), paths...), legacyPaths...))
+	idx.deleteLegacyIdentitySidecars(legacyIDs, legacyPaths)
+	return nil
+}
+
+func (idx *Indexer) deleteLegacyIdentitySidecars(legacyIDs, legacyPaths []string) {
 	idx.deleteIncrementalSidecars(legacyPaths)
 	idx.deleteRefFactsForFiles(idx.repoPrefix, legacyPaths)
 	idx.clearIncrementalContent(legacyPaths)
 	idx.deleteEnrichmentByNodeIDs(legacyIDs)
+}
+
+// replaceFileIdentities evicts the files and adds their new rows. A SQLite
+// store does both in one transaction and leaves unchanged rows alone; any
+// other store runs the two steps. Either way it is where a deferred resolution
+// fence folds in, and it returns that folded write's error, with nothing
+// evicted and nothing added.
+func (idx *Indexer) replaceFileIdentities(next store_sqlite.FileReplacement, fence, batch *reparsePendingEnrichmentBatch) error {
+	store, ok := idx.graph.(*store_sqlite.Store)
+	if !ok || len(next.Nodes) == 0 {
+		if fence != nil && len(next.Moves) > 0 {
+			if err := idx.ensureResolutionFenced(fence); err != nil {
+				return err
+			}
+		}
+		applyRestubMoves(idx.graph, next.Moves, batch)
+		if err := idx.evictFileIdentitiesWithFence(next.Paths, next.NodeIDs, next.LegacyPaths, fence); err != nil {
+			return err
+		}
+		inStructuralReplaceWindow("structuralBatch", next.Paths)
+		idx.addIncrementalNodes(next.Nodes, next.Edges, batch)
+		return nil
+	}
+	inStructuralReplaceWindow("structuralBatch", next.Paths)
+	_, next.ClearAliasFence = idx.foldsResolutionFence(fence)
+	next.FenceRepo = idx.repoPrefix
+	observe := batch != nil && batch.pointPublicationTarget != "" && !batch.pointPublicationCommitted
+	if observe {
+		next.Target = batch.pointPublicationTarget
+	}
+	changed, err := store.ReplaceFiles(next)
+	if err != nil {
+		return err
+	}
+	recordParkedReferences(store, next.Moves)
+	if observe {
+		batch.pointPublicationCommitted = changed
+	}
+	if next.ClearAliasFence {
+		idx.noteFoldedResolutionFence(fence)
+	}
+	if len(next.NodeIDs) > 0 {
+		idx.deleteLegacyIdentitySidecars(next.NodeIDs, next.LegacyPaths)
+	}
 	return nil
 }
 
