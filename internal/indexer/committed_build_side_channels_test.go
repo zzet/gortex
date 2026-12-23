@@ -942,11 +942,13 @@ func TestCommitLayerDeclaresAnIgnoredExtendedConfig(t *testing.T) {
 }
 
 // TestMissingParentsOfCountsOnlyWrittenScriptFiles pins which builds are
-// marked: one that writes a JS/TS file under the config that lacks its parent.
+// marked: one that writes a JS/TS file whose alias lookup reaches the config
+// that lacks its parent.
 func TestMissingParentsOfCountsOnlyWrittenScriptFiles(t *testing.T) {
 	root := t.TempDir()
 	writeSideChannelTree(t, root, map[string]string{
-		"web/tsconfig.json": `{"extends":"./.nuxt/tsconfig.json"}`,
+		"web/tsconfig.json":     `{"extends":"./.nuxt/tsconfig.json"}`,
+		"web/lib/tsconfig.json": `{"compilerOptions":{"paths":{"~/*":["./*"]}}}`,
 	})
 	inputs, err := discoverResolutionInputs(root, nil)
 	require.NoError(t, err)
@@ -956,6 +958,7 @@ func TestMissingParentsOfCountsOnlyWrittenScriptFiles(t *testing.T) {
 	for name, plan := range map[string]buildPlan{
 		"no script file":        {indexed: []string{"main.go", "web/main.go"}},
 		"outside the config":    {indexed: []string{"tools/app.ts"}},
+		"own complete config":   {indexed: []string{"web/lib/app.ts"}},
 		"read for context only": {indexed: []string{"web/app.ts"}, declared: map[string]struct{}{"web/app.ts": {}}},
 	} {
 		assert.Empty(t, idx.missingParentsOf(plan), name)

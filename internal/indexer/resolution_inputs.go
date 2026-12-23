@@ -904,7 +904,7 @@ func workingResolutionInputs(root string, proof *buildContentProof) *resolutionI
 }
 
 // missingParentsOf lists the extended configs the tree of this build lacks and
-// a JS/TS file the plan writes may resolve through. It reads the inputs the
+// a JS/TS file the plan writes would look its aliases up in. It reads the inputs the
 // build's resolution loaded and loads none itself: a pass that never asked for
 // them resolved nothing through a config.
 func (idx *Indexer) missingParentsOf(plan buildPlan) []tsalias.MissingParent {
@@ -921,7 +921,7 @@ func (idx *Indexer) missingParentsOf(plan buildPlan) []tsalias.MissingParent {
 	for _, missing := range inputs.missingParents {
 		if slices.ContainsFunc(plan.indexed, func(rel string) bool {
 			_, readOnly := plan.declared[rel]
-			return !readOnly && closureJSTSPath(rel) && missing.Covers(rel)
+			return !readOnly && closureJSTSPath(rel) && inputs.aliases.Misses(missing, rel)
 		}) {
 			out = append(out, missing)
 		}

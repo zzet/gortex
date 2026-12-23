@@ -511,11 +511,20 @@ type MissingParent struct {
 	Parent string // the missing file, likewise
 }
 
-// Covers reports whether file lies in the directory of the scope config, so
-// that its imports may resolve through the options the parent would supply.
-func (p MissingParent) Covers(file string) bool {
+// Misses reports whether imports in file could resolve through the options the
+// missing parent would supply. FindForFile decides: the nearest config that
+// sets alias options answers alone, so such a config below p.Config rules the
+// parent out. A nearer config without alias options has no scope, and the
+// lookup passes it by.
+func (c *Collection) Misses(p MissingParent, file string) bool {
 	dir := path.Dir(p.Config)
-	return dir == "." || strings.HasPrefix(file, dir+"/")
+	if dir == "." {
+		dir = ""
+	} else if !strings.HasPrefix(file, dir+"/") {
+		return false
+	}
+	nearest := c.FindForFile(path.Dir(file))
+	return nearest == nil || len(nearest.DirPrefix) <= len(dir)
 }
 
 // LoadTreeMissing is LoadTree plus the missing parents of the scope configs.

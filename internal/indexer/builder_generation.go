@@ -462,8 +462,8 @@ type BuildReport struct {
 	// ClosureDeclaredCapSource, not this field.
 	ClosureCapSource string
 
-	// MissingExtendedConfigs are the configs the build's tree lacks although a
-	// tsconfig or jsconfig over its JS/TS files extends them. Aliases they
+	// MissingExtendedConfigs are the configs the build's tree lacks although
+	// the tsconfig or jsconfig its JS/TS files use extends them. Aliases they
 	// declare did not resolve, so local resolution and incoming edges are
 	// declared incomplete (graphview.ReasonExtendedConfigMissing).
 	MissingExtendedConfigs []tsalias.MissingParent

@@ -204,7 +204,43 @@ func TestLoadTreeMissingListsAbsentParents(t *testing.T) {
 			require.Equal(t, tc.want, missing)
 		})
 	}
-	require.True(t, MissingParent{Config: "web/tsconfig.json"}.Covers("web/src/app.ts"))
-	require.False(t, MissingParent{Config: "web/tsconfig.json"}.Covers("website/app.ts"))
-	require.True(t, MissingParent{Config: "tsconfig.json"}.Covers("app.ts"))
+}
+
+// TestMissesFollowsTheAliasLookup: a missing parent concerns the files whose
+// lookup reaches the config that extends it, and no others.
+func TestMissesFollowsTheAliasLookup(t *testing.T) {
+	const paths = `{"compilerOptions":{"paths":{"~/*":["./src/*"]}}}`
+	files := map[string]string{
+		"tsconfig.json":                 `{"extends":"./generated.json"}`,
+		"packages/own/tsconfig.json":    paths,
+		"packages/plain/tsconfig.json":  `{"compilerOptions":{"strict":true}}`,
+		"packages/child/tsconfig.json":  `{"extends":"../../tsconfig.json"}`,
+		"packages/nested/tsconfig.json": `{"extends":"./generated.json","compilerOptions":{"paths":{"~/*":["./src/*"]}}}`,
+	}
+	coll, missing := LoadTreeMissing(memTree{files: files})
+	configsFor := func(file string) []string {
+		var configs []string
+		for _, parent := range missing {
+			if coll.Misses(parent, file) {
+				configs = append(configs, parent.Config)
+			}
+		}
+		return configs
+	}
+	for file, want := range map[string][]string{
+		"app.ts":                     {"tsconfig.json"},
+		"packages/own/src/app.ts":    nil,
+		"packages/plain/src/app.ts":  {"tsconfig.json"}, // no alias options: the lookup goes on to the root
+		"packages/child/src/app.ts":  {"packages/child/tsconfig.json", "tsconfig.json"},
+		"packages/nested/src/app.ts": {"packages/nested/tsconfig.json"}, // paths without a baseUrl
+		"packages/owner/app.ts":      {"tsconfig.json"},
+	} {
+		require.Equal(t, want, configsFor(file), file)
+	}
+
+	// The lookup itself agrees once the generated config exists.
+	files["generated.json"] = `{"compilerOptions":{"paths":{"~/*":["./root/*"]}}}`
+	coll = LoadTree(memTree{files: files})
+	require.Equal(t, "packages/own/src/x", Resolve(coll.FindForFile("packages/own/src"), "~/x"))
+	require.Equal(t, "root/x", Resolve(coll.FindForFile("packages/plain/src"), "~/x"))
 }
