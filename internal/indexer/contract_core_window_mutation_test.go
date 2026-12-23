@@ -431,7 +431,7 @@ func TestContractSettledHeaderAcceptRefusesWideOrIncompleteReceipts(t *testing.T
 		t.Helper()
 		backend, err := newPrimaryContractCoreStorageBackend(t.Context(), f.store, "fixture")
 		require.NoError(t, err)
-		outcome, err := backend.acceptSettledPendingHeader(t.Context())
+		outcome, err := backend.acceptSettledPendingHeader(t.Context(), false)
 		require.NoError(t, err)
 		require.Equal(t, wantOutcome, outcome)
 	}
@@ -475,6 +475,10 @@ func TestContractSettledHeaderAcceptRefusesWideOrIncompleteReceipts(t *testing.T
 		row.Scope = graph.ContractWorkScope{Unknown: true, Causes: []string{contractFileIndexFailed}}
 		settleAndClose(t, f, []graph.ContractBoundaryReceipt{row})
 		acceptHeader(t, f, "failure_envelope")
+		backend, err := newPrimaryContractCoreStorageBackend(t.Context(), f.store, "fixture")
+		require.NoError(t, err)
+		_, err = backend.acceptSettledFiles(t.Context())
+		require.NoError(t, err)
 		requireAcceptedState(t, f, false, row.FilePath)
 		helper, _, err := f.store.ContractBoundaryReceiptContext(t.Context(), "fixture", "", row.FilePath)
 		require.NoError(t, err)

@@ -449,3 +449,10 @@ func ReceiptNamesForEvictedSymbol(kind NodeKind, name, qualName string) (names [
 	}
 	return nil, true
 }
+
+// DetachedEdgeSource reports whether an edge source is no node: the
+// placeholder of an unresolved reference, or a stub one was moved to. The edge
+// belongs to the file that records it and to nothing else.
+func DetachedEdgeSource(from string) bool {
+	return strings.Contains(from, UnresolvedMarker) || IsStub(from)
+}
