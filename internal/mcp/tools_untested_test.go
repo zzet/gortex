@@ -291,3 +291,64 @@ func TestCovered(t *testing.T) { _ = Covered() }
 	assert.Equal(t, 1, resp.TotalUncovered)
 	assert.InDelta(t, 0.5, resp.CoverageRatio, 1e-9)
 }
+
+func TestGetUntestedSymbols_PythonConstructorCallsCoverInit(t *testing.T) {
+	dir := t.TempDir()
+	files := map[string]string{
+		"pkg/__init__.py": "",
+		"pkg/models.py": `class Direct:
+    def __init__(self, x=0):
+        self.x = x
+
+    def ping(self):
+        return self.x
+
+
+class Base:
+    def __init__(self, label=""):
+        self.label = label
+
+
+class Child(Base):
+    def describe(self):
+        return self.label
+
+
+class Uncalled:
+    def __init__(self):
+        self.ready = True
+`,
+		"pkg/tests/test_models.py": `from pkg.models import Child, Direct, Uncalled
+
+
+def annotate_only(x: Uncalled):
+    return x
+
+
+def test_constructors():
+    d = Direct(1)
+    assert d.ping() == 1
+    c = Child("ok")
+    assert c.describe() == "ok"
+`,
+	}
+	for name, body := range files {
+		p := filepath.Join(dir, filepath.FromSlash(name))
+		require.NoError(t, os.MkdirAll(filepath.Dir(p), 0o755))
+		require.NoError(t, os.WriteFile(p, []byte(body), 0o644))
+	}
+
+	g := graph.New()
+	idx := indexer.New(g, testRegistry(), config.Default().Index, zap.NewNop())
+	_, err := idx.Index(dir)
+	require.NoError(t, err)
+	srv := NewServer(query.NewEngine(g), g, idx, nil, zap.NewNop(), nil)
+
+	resp := decodeUntested(t, callTool(t, srv, "get_untested_symbols", nil))
+	var flagged []string
+	for _, e := range resp.Untested {
+		flagged = append(flagged, e.ID)
+	}
+	assert.Equal(t, []string{"pkg/models.py::Uncalled.__init__"}, flagged,
+		"Direct.__init__ and inherited Base.__init__ must be covered by constructor calls, while type-annotated Uncalled.__init__ stays uncovered")
+}

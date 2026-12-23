@@ -110,6 +110,7 @@ const (
 	SynthRTKQuery            = "rtk-query"
 	SynthVuexDispatch        = "vuex-dispatch"
 	SynthCelery              = "celery-dispatch"
+	SynthPythonInit          = "python-init-call"
 	SynthSpringEvent         = "spring-event"
 	SynthMediatR             = "mediatr-dispatch"
 	SynthCSharpIfaceDispatch = "csharp-iface-dispatch"
@@ -336,6 +337,7 @@ var frameworkSynthLanguageFamilies = map[string][]string{
 	SynthRTKQuery:            {"web"},
 	SynthVuexDispatch:        {"web"},
 	SynthCelery:              {"python"},
+	SynthPythonInit:          {"python"},
 	SynthSpringEvent:         {"jvm"},
 	SynthMediatR:             {"dotnet"},
 	SynthCSharpIfaceDispatch: {"dotnet"},
@@ -1139,6 +1141,9 @@ func defaultFrameworkSynthesizers() []FrameworkSynthesizer {
 		// Celery task dispatch: `task.delay()` / `send_task("name")` →
 		// the decorator-gated task function. Typed tier.
 		synthFunc{name: SynthCelery, fn: ResolveCeleryCalls},
+		// Python constructor calls (`Cls()`, `mod.Cls()`) → `Cls.__init__`
+		// when the class defines or inherits one. Typed tier.
+		synthFunc{name: SynthPythonInit, fn: ResolvePythonInitCalls},
 		// Spring application events: publishEvent(new X()) → every
 		// @EventListener / ApplicationListener<X>, type-keyed fan-out.
 		synthFunc{name: SynthSpringEvent, fn: ResolveSpringEventCalls},

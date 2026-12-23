@@ -6544,6 +6544,29 @@ func (r *Resolver) resolveFunctionCall(e *graph.Edge, funcName string, stats *Re
 		stats.Resolved++
 		return
 	}
+	// In Python, instantiating a class (`Foo()`) is syntactically a bare call
+	// with no `new` keyword. When no same-file function/method matches, bind
+	// a same-file class definition so constructor calls resolve and
+	// SynthPythonInit can link them to `__init__`.
+	if e.Kind == graph.EdgeCalls && isPythonSourcePath(e.FilePath) {
+		var sameFileType *graph.Node
+		sameFileTypeCount := 0
+		for _, c := range candidates {
+			if c.Kind == graph.KindType && c.Language == "python" &&
+				c.FilePath != "" && c.FilePath == e.FilePath {
+				if sameFileType == nil {
+					sameFileType = c
+				}
+				sameFileTypeCount++
+			}
+		}
+		if sameFileType != nil {
+			e.To = sameFileType.ID
+			stampLocalFunctionPick(e, sameFileTypeCount)
+			stats.Resolved++
+			return
+		}
+	}
 
 	// C# `using static Ns.Cls;` puts Cls's static members in scope by
 	// simple name — an explicit directive naming the owner, which
@@ -6560,6 +6583,15 @@ func (r *Resolver) resolveFunctionCall(e *graph.Edge, funcName string, stats *Re
 	if pick := r.pickImportEvidenceCallee(e.FilePath, funcName, candidates); pick != nil {
 		bindImportCall(e, pick, resolutionImportClosure, stats)
 		return
+	}
+	if e.Kind == graph.EdgeCalls && isPythonSourcePath(e.FilePath) {
+		if pick := r.pickImportedPythonTypeCallee(e.FilePath, candidates); pick != nil {
+			e.To = pick.ID
+			e.Origin = graph.OriginASTResolved
+			e.Confidence = 0.9
+			stats.Resolved++
+			return
+		}
 	}
 
 	// Prefer same-package (same directory) match. A unique direct call to the
