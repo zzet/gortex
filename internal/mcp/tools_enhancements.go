@@ -3266,7 +3266,7 @@ func (s *Server) handleDiffContext(ctx context.Context, req mcp.CallToolRequest)
 		*hint = diffContextTrimHint{}
 	}
 	scope := strings.TrimSpace(req.GetString("scope", ""))
-	baseRef := req.GetString("base_ref", "")
+	baseRef := strings.TrimSpace(req.GetString("base_ref", ""))
 	switch {
 	case scope == "" && baseRef != "":
 		scope = "compare"

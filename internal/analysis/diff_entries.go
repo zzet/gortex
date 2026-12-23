@@ -259,7 +259,7 @@ func CompareSignature(g graph.Reader, node *graph.Node, proposed string) Signatu
 		return SignatureSame
 	}
 	var scratch VerifyResult
-	imports := rustContractImports(g, node)
+	imports := rustContractImports(g, node, rustImportCache{})
 	have, haveOK := scratch.contractSignature(node, stored, "indexed", imports)
 	want, wantOK := scratch.contractSignature(node, proposed, "proposed", imports)
 	if !haveOK || !wantOK {
@@ -281,8 +281,9 @@ func SameParameters(g graph.Reader, a, b *graph.Node) bool {
 		return false
 	}
 	var scratch VerifyResult
-	aSig, aOK := scratch.contractSignature(a, aText, "indexed", rustContractImports(g, a))
-	bSig, bOK := scratch.contractSignature(b, bText, "indexed", rustContractImports(g, b))
+	cache := rustImportCache{}
+	aSig, aOK := scratch.contractSignature(a, aText, "indexed", rustContractImports(g, a, cache))
+	bSig, bOK := scratch.contractSignature(b, bText, "indexed", rustContractImports(g, b, cache))
 	return aOK && bOK && aSig.sameParams(&bSig)
 }
 

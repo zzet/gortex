@@ -28,7 +28,90 @@ func Binding(decl *sitter.Node) (pattern, typ *sitter.Node) {
 type Shape struct {
 	Types    []string
 	Keys     []string
-	Variadic bool // Types contains only the fixed prefix
+	Variadic bool               // Types contains only the fixed prefix
+	sources  map[int]typeSource // only parameters with an expanded import
+}
+
+// An import use records which token in the original type was expanded. The
+// offset lets us compare evidence for the same name even in nested types.
+type importUse struct {
+	start, end int
+	path       string
+}
+
+type typeSource struct {
+	raw  string
+	uses []importUse
+}
+
+func (s *Shape) source(i int) typeSource {
+	if original, ok := s.sources[i]; ok {
+		return original
+	}
+	return typeSource{raw: s.Keys[i]}
+}
+
+// SameType compares independent declarations. Equal source tokens stand
+// unless both declarations bind the same name to conflicting paths. A glob,
+// an inline module or an unparsed use tree gives no evidence of a conflict.
+func (s *Shape) SameType(i int, other *Shape, sameFile bool) bool {
+	equal := s.Keys[i] == other.Keys[i]
+	if equal && sameFile {
+		return true
+	}
+	a, b := s.source(i), other.source(i)
+	if a.raw != b.raw {
+		// Only absolute paths are independent of the declaring module.
+		// Even a bare head can name a local module rather than a crate.
+		return equal && a.absoluteOnly() && b.absoluteOnly()
+	}
+	// The parser records uses in source order. Compare only shared slots.
+	for len(a.uses) > 0 && len(b.uses) > 0 {
+		x, y := a.uses[0], b.uses[0]
+		if x.start == y.start && x.path != y.path {
+			return false
+		}
+		if x.start <= y.start {
+			a.uses = a.uses[1:]
+		}
+		if y.start <= x.start {
+			b.uses = b.uses[1:]
+		}
+	}
+	return true
+}
+
+func (t typeSource) absoluteOnly() bool {
+	for _, u := range t.uses {
+		if !strings.HasPrefix(u.path, "::") {
+			return false
+		}
+	}
+	return true
+}
+
+func (t typeSource) expanded() string {
+	var b strings.Builder
+	pos := 0
+	for _, u := range t.uses {
+		b.WriteString(t.raw[pos:u.start])
+		path := u.path
+		for {
+			head, rest, more := strings.Cut(path, "::")
+			b.WriteString(head)
+			if !more {
+				break
+			}
+			if head != "" { // absolute paths start with ::
+				b.WriteByte(0)
+			}
+			b.WriteString("::\x00")
+			path = rest
+		}
+		pos = u.end
+	}
+	b.WriteString(t.raw[pos:])
+	return b.String()
 }
 
 // Parse returns ordered explicit parameter types, or false when the signature
@@ -116,8 +199,17 @@ func ParseWithImports(signature string, foreign bool, imports map[string]string)
 		key := text
 		if decl.ChildCount() != 0 || (imports[text] != "" && decl.Type() == "type_identifier") {
 			var b strings.Builder
-			writeTypeTokens(&b, decl, src, imports)
+			var uses []importUse
+			writeTypeTokens(&b, decl, src, imports, &uses)
 			key = b.String()
+			if len(uses) != 0 {
+				original := typeSource{raw: key, uses: uses}
+				if shape.sources == nil {
+					shape.sources = make(map[int]typeSource)
+				}
+				shape.sources[len(shape.Keys)] = original
+				key = original.expanded()
+			}
 		}
 		shape.Types = append(shape.Types, text)
 		shape.Keys = append(shape.Keys, key)
@@ -171,7 +263,7 @@ func typePathHead(n *sitter.Node) bool {
 	return n.Type() == "type_identifier"
 }
 
-func writeTypeTokens(b *strings.Builder, n *sitter.Node, src []byte, imports map[string]string) {
+func writeTypeTokens(b *strings.Builder, n *sitter.Node, src []byte, imports map[string]string, uses *[]importUse) {
 	switch n.Type() {
 	case "line_comment", "block_comment":
 		return
@@ -180,7 +272,7 @@ func writeTypeTokens(b *strings.Builder, n *sitter.Node, src []byte, imports map
 	default:
 		if count := int(n.ChildCount()); count != 0 {
 			for i := 0; i < count; i++ {
-				writeTypeTokens(b, n.Child(i), src, imports)
+				writeTypeTokens(b, n.Child(i), src, imports, uses)
 			}
 			return
 		}
@@ -190,19 +282,9 @@ func writeTypeTokens(b *strings.Builder, n *sitter.Node, src []byte, imports map
 	}
 	text := src[n.StartByte():n.EndByte()]
 	if path := imports[string(text)]; path != "" && typePathHead(n) {
-		// Match the grammar's identifier, ::, identifier token sequence.
-		for {
-			head, rest, more := strings.Cut(path, "::")
-			b.WriteString(strings.TrimSpace(head))
-			if !more {
-				return
-			}
-			if head != "" { // absolute paths start with ::
-				b.WriteByte(0)
-			}
-			b.WriteString("::\x00")
-			path = rest
-		}
+		*uses = append(*uses, importUse{
+			start: b.Len(), end: b.Len() + len(text), path: strings.ReplaceAll(path, " ", ""),
+		})
 	}
 	b.Write(text)
 }

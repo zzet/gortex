@@ -4,6 +4,7 @@ package mcp
 
 import (
 	"encoding/json"
+	"strings"
 	"testing"
 
 	mcplib "github.com/mark3labs/mcp-go/mcp"
@@ -53,6 +54,9 @@ func TestReviewDiffContextScopeSelection(t *testing.T) {
 		wantFiles         []string
 	}{
 		{"implicit compare", "", "HEAD^", []string{"feature.go"}},
+		{"padded ref", "", "  HEAD^\t", []string{"feature.go"}},
+		{"blank ref", "", " \t ", []string{"guide.md"}},
+		{"blank ref with staged scope", "staged", " ", []string{"staged.go"}},
 		{"explicit compare", "compare", "HEAD^", []string{"feature.go"}},
 		{"compare defaults to main at HEAD", "compare", "", nil},
 		{"default", "", "", []string{"guide.md"}},
@@ -72,7 +76,7 @@ func TestReviewDiffContextScopeSelection(t *testing.T) {
 				paths = append(paths, file.FilePath)
 			}
 			require.ElementsMatch(t, tc.wantFiles, paths)
-			if tc.base != "" {
+			if strings.TrimSpace(tc.base) != "" {
 				require.Len(t, got.Files[0].Symbols, 1)
 				require.Equal(t, "Feature", got.Files[0].Symbols[0].Name)
 			}

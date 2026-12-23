@@ -95,10 +95,11 @@ func summarizeReturnUsage(g graph.Reader, node *graph.Node) *ReturnUsageSummary 
 type parsedSignature struct {
 	Params       []string
 	Returns      []string
-	receiverBase string   // Go type name without type arguments
-	receiverKind string   // "value" or "pointer" when known
-	typeKeys     []string // Rust grammar tokens, independent of display spelling
-	variadic     bool     // Rust C variadics accept additional arguments after Params
+	receiverBase string // Go type name without type arguments
+	receiverKind string // "value" or "pointer" when known
+	rust         *rustparams.Shape
+	declaration  *graph.Node // Rust import scope; proposals share the indexed node
+	variadic     bool        // Rust C variadics accept additional arguments after Params
 }
 
 func (s *parsedSignature) sameArity(other *parsedSignature) bool {
@@ -114,8 +115,12 @@ func (s *parsedSignature) arity() string {
 }
 
 func (s *parsedSignature) sameParam(i int, other *parsedSignature) bool {
-	if s.typeKeys != nil && other.typeKeys != nil {
-		return s.typeKeys[i] == other.typeKeys[i]
+	if s.rust != nil && other.rust != nil {
+		if s.declaration.ID == other.declaration.ID {
+			// Proposals can shadow an import with a new generic parameter.
+			return s.rust.Keys[i] == other.rust.Keys[i]
+		}
+		return s.rust.SameType(i, other.rust, s.declaration.FilePath == other.declaration.FilePath)
 	}
 	return s.Params[i] == other.Params[i]
 }
@@ -129,6 +134,7 @@ const MaxVerifiedCallers = 500
 // summarizes return usage, not return-type compatibility.
 func VerifyChanges(g graph.Reader, engine *query.Engine, changes []SignatureChange) *VerifyResult {
 	result := &VerifyResult{}
+	cache := rustImportCache{}
 
 	for _, change := range changes {
 		node := g.GetNode(change.SymbolID)
@@ -139,7 +145,7 @@ func VerifyChanges(g graph.Reader, engine *query.Engine, changes []SignatureChan
 		}
 
 		stored, _ := node.Meta["signature"].(string)
-		imports := rustContractImports(g, node)
+		imports := rustContractImports(g, node, cache)
 		oldSig, oldOK := result.contractSignature(node, stored, "indexed", imports)
 		newSig, newOK := result.contractSignature(node, change.NewSignature, "proposed", imports)
 
@@ -235,8 +241,13 @@ func VerifyChanges(g graph.Reader, engine *query.Engine, changes []SignatureChan
 			}
 		}
 
-		// Check interface implementors
-		checkInterfaceViolations(g, engine, node, &newSig, result)
+		if node.Kind == graph.KindMethod {
+			if node.Language == "rust" {
+				result.checkRustTrait(g, node, &oldSig, &newSig, cache)
+			} else {
+				checkInterfaceViolations(g, engine, node, &newSig, result)
+			}
+		}
 	}
 
 	// Deduplicate violations by (SymbolID, Kind, Description)
@@ -282,7 +293,7 @@ func (r *VerifyResult) contractSignature(node *graph.Node, sig, side string, imp
 	if !ok {
 		r.addUnknown(fmt.Sprintf("%s: %s Rust signature arity unknown", node.ID, side))
 	}
-	return parsedSignature{Params: shape.Types, typeKeys: shape.Keys, variadic: shape.Variadic}, ok
+	return parsedSignature{Params: shape.Types, rust: &shape, declaration: node, variadic: shape.Variadic}, ok
 }
 
 // addUnknown reports a signature once: an implementor is read again for every
@@ -296,15 +307,6 @@ func (r *VerifyResult) addUnknown(message string) {
 // Rust implements traits explicitly. For other languages follow the owning
 // type's interfaces to their sibling implementations.
 func checkInterfaceViolations(g graph.Reader, engine *query.Engine, node *graph.Node, newSig *parsedSignature, result *VerifyResult) {
-	if node.Kind != graph.KindMethod {
-		return
-	}
-
-	if node.Language == "rust" {
-		result.checkRustTrait(g, node, newSig)
-		return
-	}
-
 	// Find parent type via EdgeMemberOf
 	outEdges := g.GetOutEdges(node.ID)
 	for _, edge := range outEdges {
@@ -342,7 +344,7 @@ func checkInterfaceViolations(g graph.Reader, engine *query.Engine, node *graph.
 						continue
 					}
 
-					result.checkImplementor(g, method, implNode.Name, newSig)
+					result.checkImplementor(method, implNode.Name, newSig, nil)
 				}
 			}
 		}
@@ -356,18 +358,22 @@ func isRustTraitOverride(e *graph.Edge) bool {
 	return e.Kind == graph.EdgeOverrides && e.Meta["rust_resolution"] == "trait_override"
 }
 
-func (r *VerifyResult) checkRustTrait(g graph.Reader, node *graph.Node, newSig *parsedSignature) {
+func (r *VerifyResult) checkRustTrait(g graph.Reader, node *graph.Node, oldSig, newSig *parsedSignature, cache rustImportCache) {
 	declaration := node.ID
 	if node.Meta["trait_decl"] != "true" {
 		declaration = ""
 		for _, e := range g.GetOutEdges(node.ID) {
-			if isRustTraitOverride(e) {
+			if e.Kind == graph.EdgeOverrides && graph.IsUnresolvedTarget(e.To) {
+				r.addUnknown(fmt.Sprintf("%s: unresolved Rust trait override %s", node.ID, graph.UnresolvedName(e.To)))
+			} else if isRustTraitOverride(e) {
 				declaration = e.To
-				break
 			}
 		}
 		if declaration == "" {
-			return // inherent method or unresolved trait
+			return
+		}
+		if !oldSig.sameParams(newSig) {
+			r.checkRustDeclaration(g, declaration, node.ID, oldSig, newSig, cache)
 		}
 	}
 	for _, e := range g.GetInEdges(declaration) {
@@ -377,14 +383,47 @@ func (r *VerifyResult) checkRustTrait(g graph.Reader, node *graph.Node, newSig *
 		if method := g.GetNode(e.From); method != nil {
 			owner, _ := method.Meta["receiver"].(string)
 			r.CheckedImpls++
-			r.checkImplementor(g, method, owner, newSig)
+			r.checkImplementor(method, owner, newSig, rustContractImports(g, method, cache))
 		}
 	}
 }
 
-func (r *VerifyResult) checkImplementor(g graph.Reader, method *graph.Node, owner string, newSig *parsedSignature) {
+// A lone impl still has to satisfy its declaration. Generic and associated
+// types can be specialized in the impl, so only report a type discrepancy
+// when the indexed parameter previously matched the trait.
+func (r *VerifyResult) checkRustDeclaration(g graph.Reader, id, impl string, oldSig, newSig *parsedSignature, cache rustImportCache) {
+	decl := g.GetNode(id)
+	if decl == nil {
+		r.addUnknown(fmt.Sprintf("%s: missing Rust trait declaration %s", impl, id))
+		return
+	}
+	stored, _ := decl.Meta["signature"].(string)
+	sig, ok := r.contractSignature(decl, stored, "trait", rustContractImports(g, decl, cache))
+	if !ok {
+		return
+	}
+	var description string
+	if !sig.sameArity(newSig) {
+		description = fmt.Sprintf("trait method %s requires %s params but proposed implementation %s has %s", id, sig.arity(), impl, newSig.arity())
+	} else if sig.sameArity(oldSig) {
+		for i := range sig.Params {
+			if sig.sameParam(i, oldSig) && !sig.sameParam(i, newSig) {
+				description = fmt.Sprintf("trait method %s requires %s for param %d but proposed implementation %s has %s", id, sig.Params[i], i+1, impl, newSig.Params[i])
+				break
+			}
+		}
+	}
+	if description != "" {
+		r.Violations = append(r.Violations, ContractViolation{
+			SymbolID: id, Name: decl.Name, FilePath: decl.FilePath, Line: decl.StartLine,
+			Kind: "interface_violation", Description: description, RepoPrefix: decl.RepoPrefix,
+		})
+	}
+}
+
+func (r *VerifyResult) checkImplementor(method *graph.Node, owner string, newSig *parsedSignature, imports map[string]string) {
 	stored, _ := method.Meta["signature"].(string)
-	implSig, ok := r.contractSignature(method, stored, "implementor", rustContractImports(g, method))
+	implSig, ok := r.contractSignature(method, stored, "implementor", imports)
 	if !ok {
 		return
 	}
