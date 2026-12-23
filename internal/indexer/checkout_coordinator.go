@@ -536,6 +536,7 @@ type CheckoutCoordinator struct {
 	byteTurnPass  int
 	byteTurnFiles int
 	byteTurnsLost int
+	byteLastEdit  time.Time
 	// declinedParentTree is the committed tree a turn could not build over a
 	// borrowed parent (pendingPrimaryCommit). Only the loop's cycles use it.
 	declinedParentTree string

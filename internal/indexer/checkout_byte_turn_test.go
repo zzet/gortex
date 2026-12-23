@@ -455,7 +455,7 @@ type byteTurnClock struct {
 
 func inByteTurnClock(t *testing.T, test func(t *testing.T, c byteTurnClock)) {
 	synctest.Test(t, func(t *testing.T) {
-		c := &CheckoutCoordinator{refreshWaiters: map[uint64]*checkoutRefreshRequest{1: {admittedAt: time.Now()}}, byteHeldSince: time.Now()}
+		c := &CheckoutCoordinator{refreshWaiters: map[uint64]*checkoutRefreshRequest{1: {admittedAt: time.Now()}}, byteHeldSince: time.Now(), byteLastEdit: time.Now()}
 		test(t, byteTurnClock{c, t})
 	})
 }
@@ -465,10 +465,20 @@ func (c byteTurnClock) begin() (*byteMutationAttempt, func(), bool) {
 	return byteTurnFrom(ctx), finish, ok
 }
 
-// awaitTurn waits until the next turn is due, and returns how long that took.
+func (c byteTurnClock) edit() {
+	if idle, _ := c.acquirePhysicalDemand(); idle {
+		c.cycleMu.Unlock()
+	} else {
+		c.decrementByteDemand()
+	}
+}
+
+// awaitTurn keeps editing until the next turn is due, and returns how long that
+// took.
 func (c byteTurnClock) awaitTurn() time.Duration {
 	start := time.Now()
-	for {
+	for time.Since(start) < time.Hour {
+		c.edit()
 		c.byteMu.Lock()
 		due := c.byteTurnDueLocked(c.oldestCheckoutRefresh())
 		c.byteMu.Unlock()
@@ -477,16 +487,19 @@ func (c byteTurnClock) awaitTurn() time.Duration {
 		}
 		time.Sleep(100 * time.Millisecond)
 	}
+	c.t.Fatal("no turn is ever due")
+	return 0
 }
 
 // run holds the writers for one turn that works for as long as it is told, or
 // until it is interrupted, and returns its step size.
 func (c byteTurnClock) run(lane bool, work time.Duration, publishes bool) int {
 	c.awaitTurn()
-	c.acquirePhysicalDemand()
 	turn, finish, ok := c.begin()
 	require.True(c.t, ok)
 	require.NotNil(c.t, turn)
+	idle, _ := c.acquirePhysicalDemand()
+	require.False(c.t, idle)
 	c.holdWriters(turn)
 	c.limitTurn(turn)
 	if lane {
@@ -565,12 +578,37 @@ func TestByteTurnPauses(t *testing.T) {
 		pause(true, time.Hour, false)
 		pause(false, time.Hour, false) // another checkout's build kept the lane
 		pause(true, quick, false)      // failed, or outdated before it could publish
-		pause(true, time.Hour, false)
-		pause(true, time.Hour, false)
+		for range 5 {
+			pause(true, time.Hour, false)
+		}
 		pause(true, quick, true)
 		s := time.Second
-		require.Equal(t, []time.Duration{3 * s, 6 * s, 12 * s, 24 * s, 30 * s, 30 * s, 3 * s}, pauses)
+		require.Equal(t, []time.Duration{3 * s, 6 * s, 12 * s, 24 * s, 48 * s, 96 * s, 192 * s, 300 * s, 300 * s, 3 * s}, pauses)
 	})
+}
+
+// A real pause in the edits ends the backoff, also when the build that ran in it
+// did not finish. A short one does not.
+func TestByteTurnBackoffEndsWithAPauseInTheEdits(t *testing.T) {
+	for _, tc := range []struct{ quiet, want time.Duration }{
+		{byteTurnEditPause - 10*time.Second, 28 * time.Second},
+		{byteTurnEditPause, byteTurnAfter},
+	} {
+		inByteTurnClock(t, func(t *testing.T, c byteTurnClock) {
+			for range 4 {
+				c.run(true, time.Hour, false)
+			}
+			c.edit()
+			build, finish, ok := c.begin()
+			require.True(t, ok)
+			require.Nil(t, build, "the next turn is 48 s away")
+			time.Sleep(tc.quiet)
+			c.acquirePhysicalDemand() // interrupts the build
+			finish()
+			c.decrementByteDemand()
+			require.Equal(t, tc.want, c.awaitTurn().Round(time.Second), "after %v without an edit", tc.quiet)
+		})
+	}
 }
 
 // A step that took too long makes the next one smaller even if it published. One

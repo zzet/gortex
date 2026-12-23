@@ -20,14 +20,20 @@ import (
 //     any build;
 //   - the next turn is at least byteTurnAfter after the end of this one, and as
 //     many writers as wait at its end go first. A turn that kept nothing doubles
-//     that pause, up to byteTurnMaxPause;
+//     that pause, up to byteTurnMaxPause. Kept progress ends the backoff, and so
+//     do byteTurnEditPause without an edit;
 //   - what a turn does is kept. A commit layer does not depend on the working
 //     tree, so it is built while writers pass and routed by the next turn. A
 //     working tree is built in steps: one that took too long makes the next one
 //     smaller, one that left room lets it grow again.
 var (
-	byteTurnAfter    = 3 * time.Second
-	byteTurnMaxPause = 30 * time.Second
+	byteTurnAfter = 3 * time.Second
+	// byteTurnMaxPause bounds what turns that never fit cost the writers: on a
+	// repository of 10,000 files about 1% of the time.
+	byteTurnMaxPause = 5 * time.Minute
+	// byteTurnEditPause is longer than most builds take, so ordinary builds had
+	// their chance before the turns start over.
+	byteTurnEditPause = 30 * time.Second
 	// byteTurnLimit is not the longest hold. A build notices the interruption
 	// only between its larger reads, up to 2 s later on a repository of 10,000
 	// files, and what follows a commit, such as a chain fold, is not interrupted.
@@ -57,6 +63,15 @@ func (c *CheckoutCoordinator) noteHeldBackLocked(oldest time.Time) {
 	if c.byteHeldSince.IsZero() && !oldest.IsZero() {
 		c.byteHeldSince = time.Now()
 	}
+}
+
+// noteEditLocked records that a writer came or went. The first one after a real
+// pause in the edits ends the backoff. Caller holds byteMu.
+func (c *CheckoutCoordinator) noteEditLocked() {
+	if c.byteDemand == 0 && time.Since(c.byteLastEdit) >= byteTurnEditPause {
+		c.byteHeldSince, c.byteTurnsLost = time.Time{}, 0
+	}
+	c.byteLastEdit = time.Now()
 }
 
 // byteTurnDueLocked reports whether the next cycle is a turn. A refresh

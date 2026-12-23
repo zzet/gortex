@@ -135,6 +135,7 @@ func (c *CheckoutCoordinator) acquirePhysicalDemand() (idle bool, attemptDone <-
 	oldest := c.oldestCheckoutRefresh()
 	c.byteMu.Lock()
 	defer c.byteMu.Unlock()
+	c.noteEditLocked()
 	if c.byteAttempt == nil && c.byteDemand == 0 && c.cycleMu.TryLock() {
 		return true, nil
 	}
@@ -159,6 +160,7 @@ func (c *CheckoutCoordinator) decrementByteDemand() (wake bool) {
 	oldest := c.oldestCheckoutRefresh()
 	c.byteMu.Lock()
 	defer c.byteMu.Unlock()
+	c.noteEditLocked()
 	c.byteDemand--
 	c.byteTurnPass = max(0, c.byteTurnPass-1)
 	return c.byteDemand == 0 || c.byteAttempt == nil && c.byteTurnDueLocked(oldest)
