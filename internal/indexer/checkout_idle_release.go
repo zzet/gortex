@@ -39,6 +39,9 @@ import (
 // layers stood on) only once the last layer standing on it is gone and no route
 // names it.
 //
+// A checkout with no coordinator whose layers stand on a replaced base past the
+// retention window is released much sooner (checkout_stale_base_release.go).
+//
 // Opening a released checkout again is the dormant-checkout path that exists
 // already: the request finds the route pending, gets the labelled base
 // fallback (an explicit selector gets view_building) and activates the
@@ -169,7 +172,11 @@ func (s idleSettings) scanEvery() time.Duration {
 	if shortest <= 0 {
 		return idleCheckoutScanMax
 	}
-	return min(max(shortest/2, idleCheckoutScanMin), idleCheckoutScanMax)
+	every := min(max(shortest/2, idleCheckoutScanMin), idleCheckoutScanMax)
+	if s.releaseAfter > 0 {
+		every = min(every, staleBaseReleaseAfter)
+	}
+	return every
 }
 
 // grace is how long after a start nothing is parked or released.
@@ -458,6 +465,7 @@ func (l *CheckoutLifecycle) ReleaseIdleCheckouts(ctx context.Context) ([]string,
 	start := l.idle.cursor % len(checkouts)
 	l.idle.mu.Unlock()
 	sinceStart := now.Sub(time.Unix(l.buildingRecoveryCutoff, 0))
+	stale := &staleBaseScan{l: l}
 	var released []string
 	visited := 0
 	for ; visited < len(checkouts); visited++ {
@@ -465,7 +473,7 @@ func (l *CheckoutLifecycle) ReleaseIdleCheckouts(ctx context.Context) ([]string,
 			break
 		}
 		checkout := checkouts[(start+visited)%len(checkouts)]
-		action, in, held := l.idleDecision(passCtx, checkout, uses[checkout.CheckoutID], settings, sinceStart, now)
+		action, in, held := l.idleDecision(passCtx, checkout, uses[checkout.CheckoutID], settings, stale, sinceStart, now)
 		switch action {
 		case idleRelease:
 			if l.releaseIdleCheckout(passCtx, checkout, now.Sub(in.LastUse), held) {
@@ -489,7 +497,7 @@ func (l *CheckoutLifecycle) ReleaseIdleCheckouts(ctx context.Context) ([]string,
 // working tree last and only for a checkout idle by use — and decides.
 func (l *CheckoutLifecycle) idleDecision(
 	ctx context.Context, checkout store_sqlite.Checkout, use store_sqlite.CheckoutUse,
-	settings idleSettings, sinceStart time.Duration, now time.Time,
+	settings idleSettings, stale *staleBaseScan, sinceStart time.Duration, now time.Time,
 ) (idleAction, idleCheckoutInput, idleHoldings) {
 	in := idleCheckoutInput{Checkout: checkout}
 	var held idleHoldings
@@ -504,8 +512,11 @@ func (l *CheckoutLifecycle) idleDecision(
 	l.coordMu.Unlock()
 	in.Busy = activating || parking || checkout.ActiveIntentTransitionID != "" ||
 		(held.coordinator != nil && held.coordinator.compactionInFlight())
-	if held.coordinator == nil && !held.parked {
-		route, found, err := l.catalog.GetCheckoutRoute(ctx, checkout.CheckoutID)
+	var route store_sqlite.CheckoutRoute
+	if held.coordinator == nil {
+		var found bool
+		var err error
+		route, found, err = l.catalog.GetCheckoutRoute(ctx, checkout.CheckoutID)
 		if err != nil {
 			return idleKeep, in, held
 		}
@@ -533,6 +544,10 @@ func (l *CheckoutLifecycle) idleDecision(
 		if created := time.Unix(row.CreatedAt, 0); created.After(in.LastUse) {
 			in.LastUse = created
 		}
+	}
+	if held.routed && settings.releaseAfter > staleBaseReleaseAfter && now.Sub(in.LastUse) >= staleBaseReleaseAfter &&
+		stale.holds(ctx, route.GraphID, route.CommitGenerationID) {
+		settings.releaseAfter = staleBaseReleaseAfter
 	}
 	action, reason := decideIdleAction(in, held, settings, sinceStart, now)
 	if action == idleKeep {
@@ -693,6 +708,9 @@ func uncommittedPathTime(root, index, rel string, seen time.Time) (time.Time, er
 // A live coordinator is stopped first: it would rebuild the cleared route on
 // its next cycle. A parked record is drained only after the flip succeeds, so
 // a refused flip leaves it parked.
+//
+// A use that resumed the checkout while its working tree was being sampled
+// wins: its coordinator serves the route being given up.
 func (l *CheckoutLifecycle) releaseIdleCheckout(ctx context.Context, checkout store_sqlite.Checkout, idleFor time.Duration, held idleHoldings) bool {
 	route, found, err := l.catalog.GetCheckoutRoute(ctx, checkout.CheckoutID)
 	if err != nil {
@@ -708,6 +726,9 @@ func (l *CheckoutLifecycle) releaseIdleCheckout(ctx context.Context, checkout st
 		return false
 	}
 	live := held.coordinator != nil
+	if !live && l.checkoutInUseAgain(checkout.CheckoutID) {
+		return false
+	}
 	if live {
 		// Its owed retirements move to the lifecycle.
 		l.stopCoordinator(checkout.CheckoutID, checkout.Incarnation, false)
@@ -737,4 +758,16 @@ func (l *CheckoutLifecycle) releaseIdleCheckout(ctx context.Context, checkout st
 		zap.String("checkout", checkout.CheckoutID), zap.Duration("idle", idleFor),
 		zap.Int64("commit_generation", route.CommitGenerationID), zap.Int64("dirty_generation", route.DirtyGenerationID))
 	return true
+}
+
+// checkoutInUseAgain reports a coordinator registered or being built for a
+// checkout.
+func (l *CheckoutLifecycle) checkoutInUseAgain(checkoutID string) bool {
+	l.coordMu.Lock()
+	defer l.coordMu.Unlock()
+	if l.coordinators[checkoutID] != nil {
+		return true
+	}
+	_, activating := l.coordinatorActivating[checkoutID]
+	return activating
 }

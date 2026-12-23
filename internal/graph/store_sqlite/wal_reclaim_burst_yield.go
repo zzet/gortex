@@ -74,7 +74,7 @@ func (s *Store) interactiveReadYieldActiveFor(lastResort, override bool) bool {
 }
 
 func (s *Store) interactiveReadYieldActive(res *walReclaimResult) bool {
-	return s.interactiveReadYieldActiveFor(res.lastResort, res.interactiveOverride)
+	return s.interactiveReadYieldActiveFor(res.lastResort || res.writerTurn, res.interactiveOverride)
 }
 
 func (s *Store) editBurstActive() bool {
@@ -92,7 +92,7 @@ func (s *Store) reclaimYieldCause(ctx context.Context, r *walReclaimResult) erro
 		return nil
 	}
 	if !r.burstException() {
-		if demand := s.writeDemandCause(); demand != nil {
+		if demand := s.reclaimDemandCause(r); demand != nil {
 			noteWALReclaimDemand(ctx, demand)
 			r.deferredEditBurst = true
 			r.reason = "writer_waiting"

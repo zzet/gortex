@@ -695,7 +695,7 @@ func TestWALReclaimUnshrunkDeadTailUsesLiveBytesForPolicyMarks(t *testing.T) {
 	live, ok := s.liveWALBytes()
 	require.True(t, ok)
 	require.Positive(t, live)
-	cfg := walReclaimConfig{thresholdBytes: live / 2, ceilingBytes: live * 3, readerWait: time.Second, truncateBudget: walReclaimTruncateBudget}
+	cfg := walReclaimConfig{thresholdBytes: live * 3 / 4, ceilingBytes: live * 3, readerWait: time.Second, truncateBudget: walReclaimTruncateBudget}
 	mark := walReclaimLastResortBytes(cfg)
 	require.Less(t, live, walPressureMark(cfg))
 	require.Greater(t, int64(physical), mark)

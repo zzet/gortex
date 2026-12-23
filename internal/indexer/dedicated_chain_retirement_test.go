@@ -367,3 +367,44 @@ func TestNewCheckoutLifecycleCarriesSupersededChainRetention(t *testing.T) {
 		}
 	}
 }
+
+// TestDedicatedChainRetirementWindowCountsOnlyReadoptableChains pins what the
+// window is for. A chain built under another dependency identity cannot be
+// re-adopted by a revert, so it neither stays nor takes the place of an older
+// one that can be.
+func TestDedicatedChainRetirementWindowCountsOnlyReadoptableChains(t *testing.T) {
+	f := newDedicatedChainFixture(t)
+	ctx := context.Background()
+	current := f.request.DependencyRevision
+
+	matching := f.base(store_sqlite.ViewGenerationSuperseded, 0)
+	f.request.DependencyRevision = "another-cohort"
+	foreignRoot := f.base(store_sqlite.ViewGenerationReady, 0)
+	foreignHead := f.base(store_sqlite.ViewGenerationSuperseded, foreignRoot)
+	f.request.DependencyRevision = current
+	live := f.base(store_sqlite.ViewGenerationReady, 0)
+	f.activate(live)
+
+	if retired := f.lifecycle(0).sweepRetirements(ctx); retired != 2 {
+		t.Fatalf("retired = %d, want the foreign chain's 2 generations", retired)
+	}
+	requireGenerationRetired(t, f.store, foreignHead)
+	requireGenerationRetired(t, f.store, foreignRoot)
+	for _, generationID := range []int64{matching, live} {
+		requireCatalogGenerationPresent(t, f.store, generationID)
+	}
+}
+
+// TestDedicatedChainRetirementKeepsTheWindowUnderADegradedBase: a base built
+// while its cohort could not be described says nothing about the identity
+// wanted next, so the chain it replaced stays re-adoptable.
+func TestDedicatedChainRetirementKeepsTheWindowUnderADegradedBase(t *testing.T) {
+	f := newDedicatedChainFixture(t)
+	replaced := f.base(store_sqlite.ViewGenerationSuperseded, 0)
+	f.request.DependencyRevision = DependencyRevisionDegradedPrefix + ":transient"
+	f.activate(f.base(store_sqlite.ViewGenerationReady, 0))
+	if retired := f.lifecycle(0).sweepRetirements(context.Background()); retired != 0 {
+		t.Fatalf("retired = %d, want none", retired)
+	}
+	requireCatalogGenerationPresent(t, f.store, replaced)
+}

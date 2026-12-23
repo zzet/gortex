@@ -45,6 +45,23 @@ func (s *Store) writeDemandCause() error {
 	return nil
 }
 
+// reclaimDemandCause is writeDemandCause for one reclaim step. The short
+// open-gate hold of a pressure attempt yields only to a writer parked on the
+// gate: an announcement lasts an edit's whole build, so with several editors
+// one is always held, and yielding to it left the log without any reset.
+func (s *Store) reclaimDemandCause(r *walReclaimResult) error {
+	if r != nil && r.writerTurn {
+		return nil
+	}
+	if r != nil && r.pressureShortHold {
+		if s.writeMu.waiting() > 0 {
+			return walParkedDemand
+		}
+		return nil
+	}
+	return s.writeDemandCause()
+}
+
 func noteWALReclaimDemand(ctx context.Context, cause error) {
 	attempt, _ := ctx.Value(walReclaimAttemptKey{}).(*backgroundCheckpointAttempt)
 	if attempt == nil {
