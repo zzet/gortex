@@ -5,7 +5,14 @@ import (
 	"errors"
 	"testing"
 	"testing/synctest"
+
+	"github.com/zzet/gortex/internal/graph"
 )
+
+func beginTopologyWrite(g graph.Store, prefix string) func(changed bool, frontier []string) {
+	finish, _ := beginTopologyWriteContext(context.Background(), g, prefix)
+	return finish
+}
 
 func TestTopologyCancelledWriterLeavesNoAdmission(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {

@@ -606,22 +606,26 @@ func BeginTopologyMutationContext(ctx context.Context, g graph.Store) (func(chan
 // frontier says edges anywhere may have moved: every record is invalidated and
 // the coupling forgotten.
 func BeginRepoTopologyMutation(g graph.Store, prefix string) func(changed bool, frontier []string) {
+	finish, _ := BeginRepoTopologyMutationContext(context.Background(), g, prefix)
+	return finish
+}
+
+// BeginRepoTopologyMutationContext returns ctx.Err() when ctx ends before admission.
+func BeginRepoTopologyMutationContext(ctx context.Context, g graph.Store, prefix string) (func(changed bool, frontier []string), error) {
 	if readsLiveBase(g) {
-		finish := BeginTopologyMutation(g)
-		return func(changed bool, _ []string) { finish(changed) }
+		finish, err := BeginTopologyMutationContext(ctx, g)
+		if err != nil {
+			return nil, err
+		}
+		return func(changed bool, _ []string) { finish(changed) }, nil
 	}
 	if !WritesBaseTopology(g) {
-		return func(bool, []string) {}
+		return func(bool, []string) {}, ctx.Err()
 	}
 	if prefix != "" {
 		ensureRepoCoupling(g)
 	}
-	return beginTopologyWrite(g, prefix)
-}
-
-func beginTopologyWrite(g graph.Store, prefix string) func(changed bool, frontier []string) {
-	finish, _ := beginTopologyWriteContext(context.Background(), g, prefix)
-	return finish
+	return beginTopologyWriteContext(ctx, g, prefix)
 }
 
 func beginTopologyWriteContext(ctx context.Context, g graph.Store, prefix string) (func(changed bool, frontier []string), error) {

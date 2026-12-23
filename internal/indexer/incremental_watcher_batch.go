@@ -758,8 +758,11 @@ func (idx *Indexer) incrementalWatcherPaths(root string, paths []string, mode in
 	// Take the reachability topology gate second and retain it through resolver
 	// and derived catch-up so readers observe the complete old or new graph.
 	gate := mode.publication.beginPatchLap(patchGateWait)
-	finishTopologyMutation := reach.BeginTopologyMutation(idx.graph)
+	finishTopologyMutation, err := reach.BeginTopologyMutationContext(mode.topologyWaitContext(), idx.graph)
 	gate.end()
+	if err != nil {
+		return nil, err
+	}
 	topology := &catchupTopology{unknown: true}
 	defer func() { finishTopologyMutation(topology.changed || topology.unknown) }()
 
@@ -1172,7 +1175,10 @@ func (w *Watcher) reindexMutationPathsObserved(paths []string, force bool, front
 		if !force && idx.deferGlobalPasses.Load() {
 			w.markDeferredMutationTiers(frontier)
 		}
+		topologyWait, cancelTopologyWait := w.mutationLaneContext()
+		defer cancelTopologyWait()
 		mode := incrementalPathMode{detectDeletions: true, forceExplicitFiles: force, returnResolutionRefusal: true, publication: stamps,
+			topologyWait: topologyWait,
 			onRelations: func(refused bool) {
 				if !refused {
 					w.markRelationsFrontier(frontier)

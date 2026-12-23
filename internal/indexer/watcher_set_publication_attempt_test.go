@@ -183,11 +183,11 @@ func TestMutationSetBackgroundRequiresOriginalTimerAndFreshMember(t *testing.T) 
 func TestMutationSetTimerObservationRequiresOwnedPublication(t *testing.T) {
 	for _, observed := range []bool{false, true} {
 		t.Run(map[bool]string{false: "unobserved", true: "owned"}[observed], func(t *testing.T) {
-			w := &Watcher{stormExplicit: true, stormPublicationObserved: observed, stormGenerations: map[string]uint64{"/owned/a.go": 2}}
+			w := &Watcher{stormEdits: stormQueue{stormPublicationObserved: observed, stormGenerations: map[string]uint64{"/owned/a.go": 2}}}
 			w.stormMu.Lock()
-			w.armStormTimerLocked(time.Hour)
-			observation := w.stormTimerObservation
-			w.stopStormTimerLocked()
+			w.armStormTimerLocked(&w.stormEdits, time.Hour)
+			observation := w.stormEdits.stormTimerObservation
+			w.stopStormTimerLocked(&w.stormEdits)
 			w.stormMu.Unlock()
 			w.stormWork.Wait()
 			if !observed {

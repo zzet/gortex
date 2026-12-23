@@ -51,7 +51,6 @@ func TestWatcherHandleEventIgnoresAtomicTempSequenceAndProcessesTarget(t *testin
 	watcher := &Watcher{
 		indexer:         &Indexer{rootPath: root, registry: registry},
 		pending:         make(map[string]*time.Timer),
-		stormBatch:      make(map[string]ChangeKind),
 		pendingScanDirs: make(map[string]struct{}),
 	}
 	watcher.config.DebounceMs = 60_000

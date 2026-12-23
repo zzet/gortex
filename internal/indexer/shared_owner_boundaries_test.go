@@ -8,6 +8,7 @@ import (
 	"errors"
 	"io"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -157,5 +158,52 @@ func TestSharedOwnerBatchApplicabilityUsesActualCoordinatorBranch(t *testing.T) 
 				require.False(t, stamps.admissions[canonicalBatchAdmission].finished.IsZero())
 			}
 		})
+	}
+}
+
+// A set that arrives while another set drains has its timer fire once without
+// a drain. The timer that replaces it is still the first that admits the set.
+func TestSharedOwnerProofSurvivesWaitingForAnotherSet(t *testing.T) {
+	root, _, w := inertMutationSetWatcher(t, "a.go", "package set\nfunc A(){}\n")
+	w.config.StormQuietPeriodMs = 1
+	entered, release := make(chan struct{}, 2), make(chan struct{})
+	unblock := sync.OnceFunc(func() { close(release) })
+	w.stormBeforeLock = func() { entered <- struct{}{}; <-release }
+	t.Cleanup(func() { unblock(); require.NoError(t, w.Stop()) })
+	owner := NewPublicationPhaseRecorder(8, 2)
+	enqueue := func(names ...string) (map[string]*MutationTicket, *PublicationPhaseRecord) {
+		records := make(map[string]*PublicationPhaseRecord, len(names))
+		paths := make([]string, len(names))
+		for i, name := range names {
+			paths[i] = filepath.Join(root, name+".go")
+			writeTestFile(t, paths[i], "package set\nfunc "+name+"(){}\n")
+			record := owner.Begin("", name, PublicationSourceMCPEdit, time.Now())
+			record.BindSharedPhysicalOwner(SharedPhysicalOwner{Server: "s", PID: 1, Birth: "b", Receipt: name,
+				Sequence: uint64(i + 1), Hash: strings.Repeat("0", 64), Path: paths[i]})
+			records[paths[i]] = record
+		}
+		tickets, err := w.EnqueueFileMutations(WithFilePublicationRecords(context.Background(), records), paths)
+		require.NoError(t, err)
+		return tickets, records[paths[0]]
+	}
+	_, first := enqueue("A", "B")
+	<-entered
+	tickets, second := enqueue("C", "D")
+	require.Eventually(t, func() bool {
+		w.stormMu.Lock()
+		defer w.stormMu.Unlock()
+		return w.stormEdits.stormDrainDeferred
+	}, 5*time.Second, time.Millisecond)
+	unblock()
+	for _, ticket := range tickets {
+		require.NoError(t, awaitMutationSetTicket(t, ticket).Err)
+	}
+	for _, record := range []*PublicationPhaseRecord{first, second} {
+		var state, reason string
+		require.Eventually(t, func() bool {
+			state, reason = record.SharedOwnerProofAvailability()
+			return state == "frozen" || state == "unavailable"
+		}, 5*time.Second, time.Millisecond)
+		require.Equal(t, "frozen", state, "%s: %s", record.Key(), reason)
 	}
 }
