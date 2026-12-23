@@ -350,7 +350,6 @@ func (c Config) withLegacyPresetBlock(name string, cp CustomProvider) CustomProv
 	return cp
 }
 
-// PresetNames returns the gateway preset names, sorted.
 // RetiredPresetHint returns the upgrade hint for a gateway preset that was
 // removed, or "" for any other name, so a config that still selects it
 // is told what to use instead of only "unknown provider".
@@ -361,6 +360,7 @@ func RetiredPresetHint(name string) string {
 	return ""
 }
 
+// PresetNames returns the gateway preset names, sorted.
 func PresetNames() []string {
 	names := make([]string, 0, len(gatewayPresets))
 	for name := range gatewayPresets {
