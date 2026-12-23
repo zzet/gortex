@@ -137,6 +137,12 @@ func (r *Resolver) runFileAttributionPassesForFilesLocked(frontier incrementalFi
 		return
 	}
 
+	r.mergeCSharpPartialTypesForFiles(frontier.nodesByFile)
+	legs.lap("csharp_partials")
+	if r.writeRefused() {
+		return
+	}
+
 	if !r.graphHasLanguage("go") {
 		return
 	}

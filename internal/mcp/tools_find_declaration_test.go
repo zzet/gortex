@@ -4,8 +4,10 @@ package mcp
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 
 	mcplib "github.com/mark3labs/mcp-go/mcp"
@@ -15,11 +17,13 @@ import (
 
 	"github.com/zzet/gortex/internal/config"
 	"github.com/zzet/gortex/internal/graph"
+	"github.com/zzet/gortex/internal/graph/store_sqlite"
 	"github.com/zzet/gortex/internal/indexer"
 	"github.com/zzet/gortex/internal/parser"
 	"github.com/zzet/gortex/internal/parser/languages"
 	"github.com/zzet/gortex/internal/query"
 	"github.com/zzet/gortex/internal/search"
+	"github.com/zzet/gortex/internal/search/trigram"
 )
 
 // setupDeclServer indexes a multi-file Go project where one function is
@@ -271,4 +275,109 @@ func consumer() int { return uniqueDecl() + uniqueDecl() }
 	names := declNames(payload)
 	require.Contains(t, names, "uniqueDecl")
 	require.Equal(t, 2, names["uniqueDecl"], "two use sites must group under one declaration")
+}
+
+// TestFindDeclaration_ChoiceIgnoresStoredOrder stores the same code in two
+// orders, as an index and a later save can, and expects the same declaration.
+func TestFindDeclaration_ChoiceIgnoresStoredOrder(t *testing.T) {
+	const file, caller = "app.go", "app.go::Caller"
+	edge := func(to string, kind graph.EdgeKind, line int, confidence float64) *graph.Edge {
+		return &graph.Edge{From: caller, To: to, Kind: kind, FilePath: file, Line: line, Confidence: confidence}
+	}
+	nodes := []*graph.Node{
+		{ID: caller, Kind: graph.KindFunction, Name: "Caller", FilePath: file, StartLine: 1, EndLine: 9},
+		{ID: "a.go::First", Kind: graph.KindFunction, Name: "First", FilePath: "a.go", StartLine: 1, EndLine: 2},
+		{ID: "b.go::Second", Kind: graph.KindFunction, Name: "Second", FilePath: "b.go", StartLine: 1, EndLine: 2},
+		{ID: "c.go::Third", Kind: graph.KindFunction, Name: "Third", FilePath: "c.go", StartLine: 1, EndLine: 2},
+	}
+	edges := []*graph.Edge{
+		edge("b.go::Second", graph.EdgeCalls, 3, 1),
+		edge("c.go::Third", graph.EdgeCalls, 3, 1),
+		edge("a.go::First", graph.EdgeCalls, 4, 0.5),
+		edge("c.go::Third", graph.EdgeCalls, 4, 1),
+		edge("b.go::Second", graph.EdgeReferences, 5, 1),
+		edge("c.go::Third", graph.EdgeReferences, 5, 1),
+		edge("a.go::First", graph.EdgeReferences, 6, 1),
+		edge("c.go::Third", graph.EdgeCalls, 6, 1),
+		edge("c.go::Third", graph.EdgeCalls, 7, 1),
+	}
+	lines := []struct {
+		name string
+		line int
+		text string
+		want string
+	}{
+		{"equal calls", 3, "", "b.go::Second"},
+		{"stronger call", 4, "", "c.go::Third"},
+		{"equal references", 5, "", "b.go::Second"},
+		{"call before reference", 6, "", "c.go::Third"},
+		{"single call", 7, "", "c.go::Third"},
+		{"named call before smaller ID", 3, "return Third(Second())", "c.go::Third"},
+		{"named call before stronger call", 4, "return First(Third())", "a.go::First"},
+		{"other name keeps the ranking", 4, "return other(First(Third()))", "c.go::Third"},
+		{"call before named reference", 6, "return First(Third())", "c.go::Third"},
+	}
+	stores := map[string]func(t *testing.T) graph.Store{
+		"memory": func(*testing.T) graph.Store { return graph.New() },
+		"sqlite": func(t *testing.T) graph.Store {
+			store, err := store_sqlite.Open(filepath.Join(t.TempDir(), "order.sqlite"))
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = store.Close() })
+			return store
+		},
+	}
+	for backend, open := range stores {
+		for _, reversed := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/reversed=%t", backend, reversed), func(t *testing.T) {
+				// Copies: a store may keep or change the rows it is given.
+				var storedNodes []*graph.Node
+				for _, n := range nodes {
+					n := *n
+					storedNodes = append(storedNodes, &n)
+				}
+				var storedEdges []*graph.Edge
+				for _, e := range edges {
+					e := *e
+					storedEdges = append(storedEdges, &e)
+				}
+				if reversed {
+					slices.Reverse(storedNodes)
+					slices.Reverse(storedEdges)
+				}
+				store := open(t)
+				store.AddBatch(storedNodes, nil)
+				for _, e := range storedEdges {
+					store.AddEdge(e)
+				}
+
+				eng := query.NewEngine(store)
+				for _, l := range lines {
+					match := trigram.Match{Path: file, Line: l.line, Text: l.text}
+					idx := buildDeclFileIndex(eng, nil, []trigram.Match{match})
+					assert.Equal(t, l.want, resolveUseSiteDecl(eng, idx, match), l.name)
+				}
+			})
+		}
+	}
+}
+
+// orderedNames returns name matches in a fixed order. The in-memory store keeps
+// them in insertion order only within a shard, which a test cannot choose.
+type orderedNames struct {
+	graph.Store
+	nodes []*graph.Node
+}
+
+func (o orderedNames) FindNodesByName(string) []*graph.Node { return o.nodes }
+
+func TestFindDeclaration_NameFallbackIgnoresStoredOrder(t *testing.T) {
+	nodes := []*graph.Node{
+		{ID: "a.go::Dup", Kind: graph.KindFunction, Name: "Dup"},
+		{ID: "b.go::Dup", Kind: graph.KindFunction, Name: "Dup"},
+	}
+	for range 2 {
+		eng := query.NewEngine(orderedNames{graph.New(), slices.Clone(nodes)})
+		assert.Equal(t, "a.go::Dup", resolveUseSiteDecl(eng, nil, trigram.Match{Path: "app.go", Line: 1, Text: "Dup()"}))
+		slices.Reverse(nodes)
+	}
 }

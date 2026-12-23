@@ -284,6 +284,15 @@ func canCarryJSImportEdge(fresh jsFreshImportIndex, node *graph.Node, edge *grap
 		// A module-level import naming a symbol node must re-resolve.
 		return false
 	}
+	id, target := fresh.importTarget(symbol)
+	// Compare id, not target.ID: on the indexFile path the fresh node's
+	// own ID is not yet repository-prefixed while node.ID is.
+	return target != nil && id == node.ID
+}
+
+// importTarget is the node a named import of symbol binds to in this parse,
+// or nil when the import falls back to the file.
+func (fresh jsFreshImportIndex) importTarget(symbol string) (string, *graph.Node) {
 	local := symbol
 	scope, _ := fresh.file.Meta[graph.JSExportScopeMeta].(string)
 	explicit := false
@@ -294,15 +303,15 @@ func canCarryJSImportEdge(fresh jsFreshImportIndex, node *graph.Node, edge *grap
 			explicit = true
 		}
 	}
-	wantID := graph.JSExportID(fresh.file, local)
+	id := graph.JSExportID(fresh.file, local)
 	if fresh.prefixID != nil {
-		wantID = fresh.prefixID(wantID)
+		id = fresh.prefixID(id)
 	}
-	target := fresh.byID[wantID]
-	// Compare wantID, not target.ID: on the indexFile path the fresh node's
-	// own ID is not yet repository-prefixed while node.ID is.
-	return target != nil && wantID == node.ID &&
-		(scope == "" || explicit || target.Meta["visibility"] == "public" || graph.IsReExportNode(target))
+	target := fresh.byID[id]
+	if target == nil || scope != "" && !explicit && target.Meta["visibility"] != "public" && !graph.IsReExportNode(target) {
+		return "", nil
+	}
+	return id, target
 }
 
 // partitionJSImports decides the importers' edges into a node of a re-indexed

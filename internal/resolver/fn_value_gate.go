@@ -126,16 +126,19 @@ func resolveFnValueCandidates(g graph.Store, candidates []*graph.Edge, prior *Fn
 	var landed []*graph.Edge
 	if prior != nil {
 		changed := prior.changedNames(g)
+		reusable := prior.reusableRegistrations(g, candidates, changed)
 		resolve := candidates[:0:0]
-		for _, edge := range candidates {
-			name, _ := edge.Meta[metaFnValueName].(string)
-			regs, ok := prior.reusable(edge, name, changed)
+		for i, edge := range candidates {
+			regs, ok := reusable[i]
 			if !ok {
 				resolve = append(resolve, edge)
 				continue
 			}
 			seenTarget := make(map[string]struct{}, len(regs))
 			for _, reg := range regs {
+				if !isFnValueRegistration(reg) {
+					continue
+				}
 				if _, dup := seenTarget[reg.To]; dup || reg.To == edge.From {
 					continue
 				}

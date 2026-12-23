@@ -2701,6 +2701,7 @@ func renderDaemonStorage(w io.Writer, st daemon.StatusResponse) {
 			fmt.Fprintf(w, "    first drift: %s\n", rc.FirstDrift)
 		}
 	}
+	renderStoredCopies(w, s)
 	if p := s.WALCheckpoint; p != nil {
 		fmt.Fprintf(w, "  wal checkpoint: attempts=%d complete=%d incomplete=%d zero-progress=%d failures=%d last=%s\n", p.Attempts, p.Complete, p.Incomplete, p.ZeroProgress, p.Failed, orDash(p.LastOutcome))
 		fmt.Fprintf(w, "    deferred build lane=%d longest=%.1fms lease refusals=%d in-flight refusals=%d reclaim stand-asides=%d yields=%d frames=%d unobserved=%d\n", p.DeferredBuildLane, p.LongestBuildLaneDeferralMS, p.RefusedLease, p.RefusedInflight, p.StoodAsideReclaim, p.YieldCancelled, p.FramesBackfilledTotal, p.FramesUnobserved)
