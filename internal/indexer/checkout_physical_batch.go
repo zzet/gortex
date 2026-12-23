@@ -142,7 +142,9 @@ func (c *CheckoutCoordinator) capturePhysicalBatch(ctx context.Context, checkout
 			return lease, physicalBatchWitnessError(ctx, err)
 		}
 		if again != head {
-			return lease, fmt.Errorf("%w: inconsistent HEAD samples", ErrPhysicalBatchConflict)
+			// A cancelled Git call leaves a sample incomplete. That says
+			// nothing about HEAD, and a conflict would be permanent.
+			return lease, physicalBatchWitnessError(ctx, errors.New("inconsistent HEAD samples"))
 		}
 	}
 	// Never cache a tree sampled under replacement semantics: even removing

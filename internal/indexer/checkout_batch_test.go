@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -856,6 +857,54 @@ func TestCheckoutPhysicalBatchRefreshesHeadEvidence(t *testing.T) {
 	}
 	if got, ok := m.PhysicalBatchAuthority(); !ok || got != p {
 		t.Fatalf("repack changed durable proof: %+v", got)
+	}
+}
+
+// A request that ends while its lease is checked says nothing about HEAD. A
+// conflict there would leave the batch to manual recovery for no reason.
+func TestCheckoutPhysicalBatchCancellationIsNotAConflict(t *testing.T) {
+	t.Setenv("GIT_DEFAULT_REF_FORMAT", "files")
+	f, _, l := newCheckoutMutationFixture(t)
+	// Without change stamps, as on Windows, every check samples HEAD twice.
+	if err := os.MkdirAll(filepath.Join(f.primary, ".git", "reftable"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	m, _ := beginTestPhysicalBatch(t, f, l)
+	m.physicalBatch.byValue = false
+	validate := func(cut int64) (int64, error) {
+		m.physicalBatch.byValue = false
+		var spawns atomic.Int64
+		ctx, cancel := context.WithCancel(gitcmd.WithSpawnCounter(t.Context(), &spawns))
+		defer cancel()
+		done, watched := make(chan struct{}), make(chan struct{})
+		go func() {
+			defer close(watched)
+			for spawns.Load() < cut {
+				select {
+				case <-done:
+					return
+				default:
+					runtime.Gosched()
+				}
+			}
+			cancel()
+		}()
+		err := m.ValidatePhysicalBatch(ctx)
+		close(done)
+		<-watched
+		return spawns.Load(), err
+	}
+	total, err := validate(1 << 30)
+	if err != nil || total < 6 {
+		t.Fatalf("uncancelled check: %d Git calls, %v", total, err)
+	}
+	for cut := int64(1); cut <= total; cut++ {
+		if _, err := validate(cut); err != nil && !errors.Is(err, context.Canceled) {
+			t.Fatalf("cancelled at Git call %d of %d: %v", cut, total, err)
+		}
+	}
+	if err := m.ValidatePhysicalBatch(t.Context()); err != nil {
+		t.Fatalf("lease unusable after cancelled checks: %v", err)
 	}
 }
 
