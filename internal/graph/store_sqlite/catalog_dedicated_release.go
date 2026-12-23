@@ -93,7 +93,7 @@ const unusedDedicatedBaseSQL = `SELECT d.graph_id,d.owner_checkout_id,d.repo_pre
 	JOIN repository_families f ON f.family_id=d.family_id AND f.state='family_ready'
 	JOIN checkouts o ON o.checkout_id=d.owner_checkout_id AND o.incarnation=p.owner_incarnation AND o.family_id=d.family_id
 	WHERE d.state=? AND o.state=? AND o.desired_mode=? AND o.effective_mode=? AND COALESCE(o.active_intent_transition_id,'')=''
-	AND p.desired_epoch>0 AND (i.since IS NULL OR i.since<=?)
+	AND p.desired_epoch>0 AND (i.since IS NULL OR i.since<=? OR i.since>?)
 	AND ((d.active_generation_id>p.owner_generation_floor AND p.release_epoch=0)
 	     OR (d.active_generation_id IS NULL AND p.attempt_state IN ('building','ready')))
 	AND p.attempt_state IN ('adopted','idle','failed','building','ready')
@@ -108,7 +108,7 @@ func unusedDedicatedBase(ctx context.Context, q dedicatedBaseQuerier, query, gra
 	r := DedicatedBaseRelease{observedAt: observedAt, idleBefore: idleBefore}
 	g := &r.Graph
 	err := q.QueryRowContext(ctx, query, DedicatedGraphReady, CheckoutStateReady, CheckoutModeDedicated, CheckoutModeDedicated,
-		idleBefore, CheckoutStateForgetting, CheckoutStatePrimaryClosureRetiring, CheckoutModeAutomatic,
+		idleBefore, observedAt, CheckoutStateForgetting, CheckoutStatePrimaryClosureRetiring, CheckoutModeAutomatic,
 		CheckoutModeAutomatic, CheckoutStateDemoting, CheckoutModeAutomatic, graphID).Scan(
 		&g.GraphID, &g.OwnerCheckoutID, &g.RepoPrefix, &g.FamilyID, &g.IsPrimaryBase, &g.ActiveGenerationID, &g.State, &r.PrimaryEpoch, &r.idleSince)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -154,8 +154,11 @@ func (c *Catalog) ReleaseUnusedDedicatedBase(ctx context.Context, expected Dedic
 		if err != nil || !found || current != expected {
 			return err
 		}
-		if current.idleSince == 0 {
-			_, err := tx.ExecContext(ctx, `INSERT INTO dedicated_base_idle(graph_id,family_id,since) VALUES (?,?,?)`,
+		if current.idleSince == 0 || current.idleSince > current.observedAt {
+			// A clock correction invalidates the old start, not the grace
+			// period. The snapshot check above also fences a concurrent reset.
+			_, err := tx.ExecContext(ctx, `INSERT INTO dedicated_base_idle(graph_id,family_id,since) VALUES (?,?,?)
+				ON CONFLICT(graph_id) DO UPDATE SET since=excluded.since`,
 				g.GraphID, g.FamilyID, current.observedAt)
 			outcome = DedicatedBaseIdleStarted
 			return err

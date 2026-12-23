@@ -591,7 +591,7 @@ Retention of pinned ref views (branches, tags, commits), linked-worktree activat
 
 | Key | Type | Default | Description |
 | --- | --- | --- | --- |
-| `views.retain_inactive` | `string` | `""` (built-in `168h`) | Go duration a generation survives after its view was last selected. |
+| `views.retain_inactive` | `string` | `""` (built-in `168h`) | Inactivity window for ref views, including names that never built successfully. A running build keeps its selector. |
 | `views.max_cached_generations` | `int` | `0` (built-in `32`) | Cached ref-view generations per graph. |
 | `views.max_bytes_per_graph` | `int64` | `0` (built-in 24 GiB) | Estimated SQLite indexed payload in bytes per graph, based on maintained node and edge counts, not source file sizes. |
 | `views.superseded_chain_retention` | `int` | `0` (built-in `2`) | Replaced dedicated base chains kept per graph, counting only those a revert could re-adopt; `< 0` keeps none. |

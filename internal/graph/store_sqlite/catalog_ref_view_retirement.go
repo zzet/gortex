@@ -144,6 +144,86 @@ SELECT ref_view_id, active_generation_id, route_epoch, last_selected
 	return out, rows.Err()
 }
 
+const noLiveRefViewBuildSQL = `NOT EXISTS (
+     SELECT 1 FROM ref_view_builds
+      WHERE ref_view_id = ref_views.ref_view_id
+        AND state = 'building'
+        AND last_progress >= ?
+   )`
+
+// UnbuiltRefView is an inactive selector snapshot, not a payload candidate.
+type UnbuiltRefView struct {
+	RefViewID    string
+	routeEpoch   int64
+	lastSelected int64
+	lastResolved int64
+}
+
+// ListInactiveUnbuiltRefViews pages selectors that generation inventory cannot
+// see. Failed resolutions refresh last_resolved but not last_selected.
+func (c *Catalog) ListInactiveUnbuiltRefViews(
+	ctx context.Context, after string, inactiveBefore, activeBuildSince int64, limit int,
+) ([]UnbuiltRefView, error) {
+	if activeBuildSince <= 0 || limit < 0 {
+		return nil, ErrCatalogInvalidValue
+	}
+	if limit == 0 || limit > maxViewGenerationListing {
+		limit = maxViewGenerationListing
+	}
+	rows, err := c.store.readPool().QueryContext(ctx, `
+SELECT ref_view_id, route_epoch, last_selected, last_resolved
+  FROM ref_views
+ WHERE ref_view_id > ? AND active_generation_id IS NULL
+   AND last_selected < ? AND last_resolved < ?
+   AND `+noLiveRefViewBuildSQL+`
+ ORDER BY ref_view_id LIMIT ?`, after, inactiveBefore, inactiveBefore, activeBuildSince, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []UnbuiltRefView
+	for rows.Next() {
+		var view UnbuiltRefView
+		if err := rows.Scan(&view.RefViewID, &view.routeEpoch, &view.lastSelected, &view.lastResolved); err != nil {
+			return nil, err
+		}
+		out = append(out, view)
+	}
+	return out, rows.Err()
+}
+
+// ExpireUnbuiltRefView forgets only the observed selector. Legacy pending
+// rows have no clock: give them one full window from first observation.
+func (c *Catalog) ExpireUnbuiltRefView(ctx context.Context, view UnbuiltRefView, now, activeBuildSince int64) (bool, error) {
+	if now <= 0 || activeBuildSince <= 0 {
+		return false, ErrCatalogInvalidValue
+	}
+	const guard = `
+ WHERE ref_view_id = ? AND active_generation_id IS NULL
+   AND route_epoch = ? AND last_selected = ? AND last_resolved = ?
+   AND ` + noLiveRefViewBuildSQL
+	if view.lastSelected == 0 && view.lastResolved == 0 {
+		_, err := c.exec(ctx, `UPDATE ref_views SET last_selected = ?`+guard,
+			now, view.RefViewID, view.routeEpoch, 0, 0, activeBuildSince)
+		return false, err
+	}
+	result, err := c.exec(ctx, `DELETE FROM ref_views`+guard,
+		view.RefViewID, view.routeEpoch, view.lastSelected, view.lastResolved, activeBuildSince)
+	if err != nil {
+		return false, err
+	}
+	n, err := result.RowsAffected()
+	return n == 1, err
+}
+
+// RenewUnresolvedRefView keeps an unresolved selector registered while a
+// retry samples its base and resolves the name. Never rewrite a newer desire.
+func (c *Catalog) RenewUnresolvedRefView(ctx context.Context, id string, selected int64) error {
+	return c.execGuarded(ctx, "ref view "+id, `
+UPDATE ref_views SET last_selected = MAX(last_selected, ?)
+ WHERE ref_view_id = ? AND active_generation_id IS NULL AND desired_build_fingerprint = ''`, selected, id)
+}
+
 // RefViewGenerationDisposition describes the payload independently of whether
 // a selector moved or was released. Only Superseded is retirement work.
 type RefViewGenerationDisposition string
@@ -346,12 +426,7 @@ DELETE FROM ref_views
    AND active_generation_id = ?
    AND route_epoch = ?
    AND last_selected = ?
-   AND NOT EXISTS (
-     SELECT 1 FROM ref_view_builds
-      WHERE ref_view_id = ref_views.ref_view_id
-        AND state = 'building'
-        AND last_progress >= ?
-   )`,
+   AND `+noLiveRefViewBuildSQL,
 			req.RefViewID, req.GenerationID, req.ExpectedRouteEpoch, req.ExpectedLastSelected,
 			req.ActiveBuildSince,
 		)

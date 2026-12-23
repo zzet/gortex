@@ -219,6 +219,8 @@ type CheckoutLifecycle struct {
 	buildingRecoveryCutoff int64
 	// retiredLog spaces the lines of small finished retirements.
 	retiredLog retiredGenerationLog
+	// copyOmissions suppresses repeated warnings across status polls.
+	copyOmissions storedCopyOmissions
 	// idle records checkout use for the idle release (checkout_idle_release.go).
 	idle idleCheckoutState
 	// idleCfg is the idle work's configuration; parker is the loop that runs

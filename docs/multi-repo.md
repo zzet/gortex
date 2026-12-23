@@ -423,6 +423,8 @@ order pays down the per-graph byte budget. Eviction never forces anything —
 every candidate is offered to the same guarded retire the coordinators use, so a
 routed, based-upon or leased generation is simply offered again next sweep. A
 selector whose payload was evicted resolves and rebuilds on its next selection.
+The same inactivity limit applies to a name that never produced a view (for
+example, a mistyped branch). A live build keeps the name until it finishes.
 
 The [ref-view and checkout byte limits](configuration.md#views) use indexed
 payload estimates, not source sizes. Ref views default to **24 GiB per graph**.
@@ -502,7 +504,10 @@ After an upgrade, existing unused bases start their timers on discovery.
 Several may become eligible together, but the worker releases at most one
 graph per turn. Readers and dependent layers can delay physical deletion.
 The primary checkout still uses its live index. Returning after cleanup
-may require a fresh committed base, even at the same commit.
+may require a fresh committed base, even at the same commit. Until that
+base is ready, a new worktree uses the primary checkout's live index, so
+its results can include the primary's uncommitted changes to files the
+worktree hasn't changed.
 
 **Live worktree coordinators are capped.** Each selected linked worktree runs a
 coordinator that keeps its view current. Past `max_live_coordinators`, the

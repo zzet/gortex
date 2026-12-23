@@ -33,7 +33,10 @@ func (l *CheckoutLifecycle) requestDedicatedReleaseScan() {
 func (l *CheckoutLifecycle) nextDedicatedRelease(ctx context.Context, synchronous bool) (*store_sqlite.DedicatedBaseRelease, error) {
 	scan := &l.baseRelease
 	now := l.clock()
-	if !scan.requested.Swap(false) && !synchronous && now.Before(scan.next) {
+	// A deadline more than one retry ahead belongs to a clock that moved
+	// backwards. Let discovery rebase the persisted idle start as well.
+	wait := scan.next.Sub(now)
+	if !scan.requested.Swap(false) && !synchronous && wait > 0 && wait <= dedicatedReleaseRetry {
 		return nil, nil
 	}
 	if l.store == nil || l.DedicatedBasePublisherRuntime() == nil {

@@ -505,6 +505,61 @@ func TestARefViewSelectorThatResolvesToNothingAsksForNoBase(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, views, 1)
 	require.Equal(t, f.viewID("refs/heads/no-such-branch"), views[0].RefViewID)
+
+	// A later publication still has a consumer until the selector expires.
+	base := publishCommittedBase(t, f)
+	graph, found, err := f.catalog.GetDedicatedGraph(ctx, f.graphID)
+	require.NoError(t, err)
+	require.True(t, found)
+	const ttl = 3 * time.Hour
+	now := time.Unix(views[0].LastResolved, 0).Add(ttl)
+	l := &CheckoutLifecycle{
+		store: f.store, catalog: f.catalog, logger: manager.logger,
+		now: func() time.Time { return now }, refViewRetention: RefViewRetention{RetainInactive: ttl}.withDefaults(),
+	}
+	require.Zero(t, l.sweepRefViewRetention(ctx))
+	consumers, err := l.dedicatedBaseConsumers(ctx, graph)
+	require.NoError(t, err)
+	require.True(t, consumers, "the exact TTL boundary is still protected")
+	require.False(t, l.baseRelease.requested.Load())
+
+	now = now.Add(time.Second)
+	require.Zero(t, l.sweepRefViewRetention(ctx), "selector expiry is not a payload retirement")
+	consumers, err = l.dedicatedBaseConsumers(ctx, graph)
+	require.NoError(t, err)
+	require.False(t, consumers, "a missing branch kept the dedicated base in demand")
+	require.True(t, l.baseRelease.requested.Load())
+	require.Equal(t, store_sqlite.ViewGenerationReady, f.generation(base).State)
+}
+
+func TestRefViewRegistrationProtectsPendingSelectionAndRetry(t *testing.T) {
+	ctx := t.Context()
+	f := newRefViewFixture(t)
+	manager, _ := demandingManager(t, f)
+	req := f.request("refs/heads/unresolved")
+	req.EnrichmentProfile = defaultEnrichmentProfile
+	id := refViewID(req)
+	// Stop at the same point in EnsureRefView as a slow Git resolution.
+	pending, err := manager.row(ctx, id, req)
+	require.NoError(t, err)
+	require.Positive(t, pending.LastSelected)
+	require.Zero(t, pending.LastResolved)
+
+	pending.State = store_sqlite.RefViewFailed
+	pending.LastSelected -= 3600
+	pending.LastResolved = pending.LastSelected
+	require.NoError(t, f.catalog.UpsertRefView(ctx, pending))
+	now := time.Now()
+	activeSince := now.Add(-refViewBuildLiveness).Unix()
+	page, err := f.catalog.ListInactiveUnbuiltRefViews(ctx, "", now.Add(-time.Minute).Unix(), activeSince, 1)
+	require.NoError(t, err)
+	require.Len(t, page, 1)
+	_, err = manager.row(ctx, id, req)
+	require.NoError(t, err)
+	removed, err := f.catalog.ExpireUnbuiltRefView(ctx, page[0], now.Unix(), activeSince)
+	require.NoError(t, err)
+	require.False(t, removed, "retention removed a retry before Git could answer")
+	require.Greater(t, f.view(id).LastSelected, pending.LastSelected)
 }
 
 // TestTheBaseDemandThrottleForgetsStampsItCanNoLongerRefuse states the bound on

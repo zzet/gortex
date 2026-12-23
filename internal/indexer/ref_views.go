@@ -501,11 +501,8 @@ func (m *RefViewManager) EnsureRefView(ctx context.Context, req RefViewRequest) 
 // row finds the view's catalog row, reading before it writes.
 //
 // The read pool answers while the writer is saturated and the writer does
-// not, and for every selection after the first the row is already there. The
-// upsert this used to open with therefore charged every selection of an
-// established view a place in the writer's queue for a row it was not going
-// to change — and the pass ahead of it in that queue is usually the very
-// build the selection is about to report.
+// not. An established view, including one with a build to coalesce onto,
+// must not queue behind the build it is about to report.
 func (m *RefViewManager) row(
 	ctx context.Context,
 	viewID string,
@@ -516,7 +513,19 @@ func (m *RefViewManager) row(
 		return store_sqlite.RefView{}, err
 	}
 	if found {
-		return stored, nil
+		if stored.ActiveGenerationID != 0 || stored.DesiredBuildFingerprint != "" {
+			return stored, nil
+		}
+		// No resolution yet, so there is no build to coalesce onto. Renew
+		// demand before sampling the base, just like a first selection.
+		stored.LastSelected = time.Now().Unix()
+		err = m.withWriter(ctx, func(writeCtx context.Context) error {
+			return m.catalog.RenewUnresolvedRefView(writeCtx, viewID, stored.LastSelected)
+		})
+		if !errors.Is(err, store_sqlite.ErrCatalogStaleGuard) {
+			return stored, err
+		}
+		// Retention deleted it or another selection resolved it first.
 	}
 	// Validate metadata only; the base the build uses must be chosen AFTER
 	// registration. A malformed graph must not acquire a durable consumer.
@@ -538,6 +547,7 @@ func (m *RefViewManager) row(
 			EnrichmentProfile: req.EnrichmentProfile,
 			State:             store_sqlite.RefViewPending,
 			ExactView:         true,
+			LastSelected:      time.Now().Unix(),
 		})
 		return writeErr
 	})

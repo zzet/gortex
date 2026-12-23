@@ -15,6 +15,41 @@ import (
 	"github.com/zzet/gortex/internal/reconcile"
 )
 
+func TestDedicatedReleaseClockCorrectionRestartsGrace(t *testing.T) {
+	t.Setenv("GORTEX_IDLE_CHECKOUT_MINUTES", "15")
+	ctx := t.Context()
+	f := newLegacyBareFixture(t, false)
+	f.lc.markInitialInventory(reconcile.FamilyReport{FamilyID: FamilyIDFor(f.common), PrimaryGraphID: f.graphID})
+	sweep := func(wantHead int64) {
+		t.Helper()
+		_, _, err := f.lc.SweepDeferredRetirements(ctx)
+		require.NoError(t, err)
+		g, found, err := f.catalog.GetDedicatedGraph(ctx, f.graphID)
+		require.NoError(t, err)
+		require.True(t, found)
+		require.Equal(t, wantHead, g.ActiveGenerationID)
+	}
+
+	f.clock.advance(24 * time.Hour)
+	sweep(f.oldGeneration) // record the idle start
+	sweep(f.oldGeneration) // arm the in-memory cooldown too
+	stale, found, err := f.catalog.NextUnusedDedicatedBase(ctx, "", f.clock.Now().Add(staleBaseReleaseAfter), staleBaseReleaseAfter)
+	require.NoError(t, err)
+	require.True(t, found)
+
+	f.clock.advance(-24 * time.Hour)
+	sweep(f.oldGeneration)
+	// The previous due snapshot must not be able to shorten the new interval.
+	outcome, err := f.catalog.ReleaseUnusedDedicatedBase(ctx, stale)
+	require.NoError(t, err)
+	require.Equal(t, store_sqlite.DedicatedBaseUnchanged, outcome)
+	f.clock.advance(staleBaseReleaseAfter - time.Second)
+	sweep(f.oldGeneration)
+	f.clock.advance(time.Second)
+	f.lc.requestDedicatedReleaseScan()
+	sweep(0)
+}
+
 func TestDedicatedReleaseBusyWaitsForIdleRetry(t *testing.T) {
 	for _, tc := range []struct {
 		name          string
