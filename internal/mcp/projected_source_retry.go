@@ -27,7 +27,8 @@ type projectedSourceAllowance struct {
 	diagnostic     *projectionPredicateTrace
 	symbolMetadata bool // Bound once to the actual audited full-JSON request.
 	// A plain require_fresh caller first waits on the original watcher bound.
-	// Its projection window starts only afterward and is shared by rebounds.
+	// Each attempt starts its projection window only after that wait, and a
+	// superseded attempt starts over until the caller's own wait ends.
 	afterFreshness bool
 	// Every other allowance this middleware creates is fixed at request
 	// entry, before the view is bound; its window restarts once the view is
@@ -50,8 +51,8 @@ func auditedProjectionReadRetry(tool string, req mcplib.CallToolRequest) bool {
 	case "get_callers", "get_call_chain":
 		freshness := takeRequestFreshness(&req)
 		// Exact-view requests retain their existing freshness controller. A
-		// plain fresh traversal can replay a checked retirement after its wait,
-		// never a physical replacement or an unobserved owner transition.
+		// plain fresh traversal starts over whenever its pending files were
+		// superseded, while the caller's own wait lasts.
 		return freshness.err == nil && !freshness.requireExact && (freshness.requireFresh || !freshness.hasDeadline)
 	case "get_symbol":
 		// Full JSON assembly has no cursor/compression state. The handler
@@ -99,7 +100,7 @@ func (s *Server) withProjectedSourceReadBudget(next mcpserver.ToolHandlerFunc) m
 				started := time.Now()
 				ctx = withToolReceivedAt(ctx, started)
 				// Latch the caller's wait ceiling once, rather than renewing it
-				// when a complete attempt is rebound after checked retirement.
+				// when a superseded attempt starts over.
 				originalDeadline := freshness.effectiveDeadline(started, ctx)
 				ctx = context.WithValue(ctx, freshSymbolDeadlineKey{}, originalDeadline)
 				diagnostic := newProjectionPredicateTrace()
@@ -132,8 +133,9 @@ func (s *Server) withProjectedSourceReadBudget(next mcpserver.ToolHandlerFunc) m
 
 // Neither view binding nor the freshness wait is charged against the
 // projection window: it starts once both are done. Once established, this same
-// absolute ceiling covers every attempt; inherited projection/caller deadlines
-// may shorten it, never extend it.
+// absolute ceiling covers every attempt, unless the window is rearmed for the
+// next one; inherited projection/caller deadlines may shorten it, never extend
+// it.
 func projectedReadBudgetAfterFreshness(ctx context.Context) context.Context {
 	allowance, _ := ctx.Value(projectedSourceAllowanceKey{}).(*projectedSourceAllowance)
 	if allowance == nil || !allowance.afterFreshness && !allowance.restartAfterBind {
@@ -186,10 +188,12 @@ func recordProjectedWatchedWait(ctx context.Context, waited time.Duration) time.
 	return allowance.watchedWait
 }
 
+// claim admits an attempt. Reads get two; a fresh caller read is bounded by the
+// caller's own wait instead.
 func (a *projectedSourceAllowance) claim() bool {
 	for {
 		before := a.attempts.Load()
-		if before >= 2 {
+		if before >= 2 && !a.afterFreshness {
 			if a.diagnostic != nil {
 				r := predicateSample("attempt.limit", nil, nil)
 				r.decision = "exhausted"
@@ -227,30 +231,6 @@ func retryAfterCheckedProjectionChange(ctx context.Context) bool {
 	return checkedProjectionChange(ctx) && ctx.Err() == nil && predicateDeadlineBefore(ctx, deadline, time.Now(), "recovery.final_budget")
 }
 
-// A file can retire while its checked bytes or carried edges are being bound,
-// before it enters the retained facts used by checkedProjectionChange. The
-// caller must have observed the missing owner. When selection captured an
-// event revision, it must still match the retired entry.
-func retryAfterCheckedProjectionBindRetirement(ctx context.Context, entry *projectionEntry, sourceEvents *uint64) bool {
-	allowance, _ := ctx.Value(projectedSourceAllowanceKey{}).(*projectedSourceAllowance)
-	if allowance == nil || !allowance.afterFreshness || (allowance.tool != "get_callers" && allowance.tool != "get_call_chain") || ctx.Err() != nil {
-		return false
-	}
-	if state, _ := ctx.Value(freshSymbolAttemptKey{}).(*freshSymbolAttempt); state != nil && state.replayUnsafe {
-		return false
-	}
-	deadline, ok := ctx.Value(projectedSourceDeadlineKey{}).(time.Time)
-	if !ok || !predicateDeadlineBefore(ctx, deadline, time.Now(), "recovery.bind_entry_budget") {
-		return false
-	}
-	pendingFileProjections.mu.Lock()
-	retired := pendingFileProjections.snap.Load().entries[entry.key] == nil && entry.checkedRetired.Load() && !entry.suspect.Load()
-	retired = retired && (sourceEvents == nil || entry.sourceEvents == *sourceEvents)
-	pendingFileProjections.mu.Unlock()
-	return retired && validateRequestProjections(ctx) == nil && ctx.Err() == nil &&
-		predicateDeadlineBefore(ctx, deadline, time.Now(), "recovery.bind_final_budget")
-}
-
 // Structural ownership proof, independent of permission or time for another attempt.
 func checkedProjectionChange(ctx context.Context) bool {
 	if ctx.Err() != nil {
@@ -262,8 +242,6 @@ func checkedProjectionChange(ctx context.Context) bool {
 	}
 	facts.mu.RLock()
 	defer facts.mu.RUnlock()
-	allowance, _ := ctx.Value(projectedSourceAllowanceKey{}).(*projectedSourceAllowance)
-	retirementOnly := allowance != nil && allowance.afterFreshness
 	changed := false
 	for _, entry := range facts.entries {
 		if entry == nil || ctx.Err() != nil {
@@ -297,7 +275,7 @@ func checkedProjectionChange(ctx context.Context) bool {
 			sample.decision = "refused"
 			if retired {
 				sample.decision = "checked_retirement"
-			} else if !retirementOnly && readCOW {
+			} else if readCOW {
 				sample.decision = "checked_read_cow"
 			}
 			recordPredicate(ctx, sample, false)
@@ -305,7 +283,7 @@ func checkedProjectionChange(ctx context.Context) bool {
 		if unchanged {
 			continue
 		}
-		if !retired && (retirementOnly || !readCOW) {
+		if !retired && !readCOW {
 			return false
 		}
 		changed = true
@@ -315,7 +293,10 @@ func checkedProjectionChange(ctx context.Context) bool {
 
 // Audited reads retry once after a checked version transition; source retains
 // its typed byte-mismatch retry. Every attempt has fresh facts/layers/leases
-// under the original shared deadline and two-attempt allowance.
+// under the original shared deadline and two-attempt allowance. A fresh caller
+// read asked to wait for current relations: once superseded, whatever the
+// cause, it starts over with a projection window of its own until that wait
+// ends, and only then reports the refusal.
 func (s *Server) retryProjectedSymbolSource(attempt mcpserver.ToolHandlerFunc) mcpserver.ToolHandlerFunc {
 	return func(ctx context.Context, req mcplib.CallToolRequest) (result *mcplib.CallToolResult, err error) {
 		defer func() { attachPredicateDiagnostic(ctx, result) }()
@@ -329,22 +310,7 @@ func (s *Server) retryProjectedSymbolSource(attempt mcpserver.ToolHandlerFunc) m
 			}
 			copy := req
 			copy.Params.Arguments = cloneFreshSymbolArguments(req.GetArguments())
-			attemptCtx, cancel := ctx, func() {}
-			if allowance.afterFreshness {
-				allowance.deadlineMu.Lock()
-				deadline := allowance.deadline
-				allowance.deadlineMu.Unlock()
-				if !deadline.IsZero() {
-					if !predicateDeadlineBefore(ctx, deadline, time.Now(), "attempt.rebound_budget") {
-						return mcplib.NewToolResultError(errProjectedSourceMoved.Error()), nil
-					}
-					// A rebound's watcher barrier and assembly share the already
-					// started ceiling too. The original caller remains unchanged.
-					attemptCtx, cancel = context.WithDeadline(ctx, deadline)
-				}
-			}
-			result, err := runProjectedSourceAttempt(attemptCtx, copy, attempt)
-			cancel()
+			result, err := runProjectedSourceAttempt(ctx, copy, attempt)
 			if !errors.Is(err, errProjectedSourceMoved) {
 				return result, err
 			}
@@ -355,24 +321,53 @@ func (s *Server) retryProjectedSymbolSource(attempt mcpserver.ToolHandlerFunc) m
 			if ctx.Value(requestProjectionFactsKey{}) != nil {
 				return mcplib.NewToolResultError(errProjectedSourceMoved.Error()), nil
 			}
+			if !allowance.afterFreshness {
+				continue
+			}
+			ceiling, _ := ctx.Value(freshSymbolDeadlineKey{}).(time.Time)
+			if err := waitFreshnessRetry(ctx, ceiling); err != nil {
+				return nil, err
+			}
+			if !time.Now().Before(ceiling) {
+				if supersededFreshCallerRead(ctx, result) {
+					return result, nil // the last attempt's own refusal
+				}
+				return s.projectedReadAllowanceSpent(ctx, req), nil
+			}
+			rearmProjectedReadBudget(ctx)
 		}
 	}
 }
 
-// A spent allowance ends the read. Summary, editing-context and ordinary
-// caller reads report the typed retriable refusal: both attempts were
-// superseded before anything was served. Other reads keep the generic error.
+// A spent allowance ends the read. Summary, editing-context and caller reads
+// report the typed retriable refusal: every attempt was superseded before
+// anything was served. Other reads keep the generic error.
 func (s *Server) projectedReadAllowanceSpent(ctx context.Context, req mcplib.CallToolRequest) *mcplib.CallToolResult {
-	if ctx.Err() == nil && (s.metadataReadRetryScope(req) || s.ordinaryCallerRead(ctx, req)) {
+	allowance, _ := ctx.Value(projectedSourceAllowanceKey{}).(*projectedSourceAllowance)
+	freshCaller := allowance != nil && allowance.afterFreshness
+	if ctx.Err() == nil && (freshCaller || s.metadataReadRetryScope(req) || s.ordinaryCallerRead(ctx, req)) {
 		return metadataTransientResult(ErrCodeProjectionSuperseded, errProjectedSourceMoved.Error(), "")
 	}
 	return mcplib.NewToolResultError(errProjectedSourceMoved.Error())
 }
 
+// supersededFreshCallerRead reports a fresh caller read that was refused
+// because its pending files were superseded before anything was served.
+func supersededFreshCallerRead(ctx context.Context, result *mcplib.CallToolResult) bool {
+	allowance, _ := ctx.Value(projectedSourceAllowanceKey{}).(*projectedSourceAllowance)
+	return allowance != nil && allowance.afterFreshness && ctx.Value(requestProjectionFactsKey{}) == nil &&
+		metadataTransientRefusalCode(result) == ErrCodeProjectionSuperseded
+}
+
 func runProjectedSourceAttempt(ctx context.Context, req mcplib.CallToolRequest, attempt mcpserver.ToolHandlerFunc) (*mcplib.CallToolResult, error) {
 	state, _ := ctx.Value(freshSymbolAttemptKey{}).(*freshSymbolAttempt)
 	if state == nil {
-		return runFreshSymbolAttempt(ctx, req, &freshSymbolAttempt{}, attempt)
+		state = &freshSymbolAttempt{}
+		result, err := runFreshSymbolAttempt(ctx, req, state, attempt)
+		if err == nil && !state.replayUnsafe && supersededFreshCallerRead(ctx, result) {
+			return result, errProjectedSourceMoved
+		}
+		return result, err
 	}
 	accepted, finish := len(state.accepted), len(state.finish)
 	result, err := attempt(ctx, req)

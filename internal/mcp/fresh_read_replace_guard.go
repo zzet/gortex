@@ -31,8 +31,9 @@ import (
 // over one of them that opened or closed during the read voids the answer.
 // Windows over other files neither delay nor void it. The voided
 // attempt is replayed once; a second overlap answers with a typed retriable
-// pending refusal, never the half-replaced read. Windows never wait on
-// readers: edit latency is unchanged.
+// pending refusal, never the half-replaced read. A caller read is replayed
+// through its projection allowance instead, until the caller's own wait ends.
+// Windows never wait on readers: edit latency is unchanged.
 
 // errFreshReadReplaced voids an attempt whose handler ran while a replace
 // window opened or closed. retryFreshReadReplaced replays it.
@@ -292,12 +293,11 @@ func retryFreshReadReplaced(attempt mcpserver.ToolHandlerFunc) mcpserver.ToolHan
 	}
 }
 
-// rearmProjectedReadBudget clears the projection window a voided attempt
-// started, so its replay waits for the re-index and then starts its own
-// window, as a first attempt does. The voided attempt's window would
+// rearmProjectedReadBudget clears the projection window a voided or superseded
+// attempt started, so its replay waits for the re-index and then starts its own
+// window, as a first attempt does. The earlier attempt's window would
 // otherwise cut the replay's waits short. The caller's ceiling still caps
-// both the waits and the new window, and the allowance still bounds the
-// number of attempts.
+// both the waits and the new window.
 func rearmProjectedReadBudget(ctx context.Context) {
 	allowance, _ := ctx.Value(projectedSourceAllowanceKey{}).(*projectedSourceAllowance)
 	if allowance == nil {

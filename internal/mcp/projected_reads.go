@@ -56,8 +56,8 @@ func auditedSourceProjectionMismatch(ctx context.Context, err error) bool {
 		return false
 	}
 	if allowance.afterFreshness {
-		// This policy grants only a complete rebound after a checked canonical
-		// retirement of retained facts, not an early unknown-owner retry.
+		// A fresh caller read keeps its typed refusal. The attempt owner starts
+		// it over on that refusal, whatever superseded the selection.
 		return false
 	}
 	// A competing read can replace the same suspect ACK owner with a checked
@@ -143,7 +143,7 @@ func (s *Server) ensureProjected(ctx context.Context, paths []string) (context.C
 				continue
 			}
 			if allowance, _ := ctx.Value(projectedSourceAllowanceKey{}).(*projectedSourceAllowance); allowance != nil && allowance.afterFreshness && errors.Is(err, projectionSuperseded) {
-				return ctx, err // Unknown/physical replacement is not fresh evidence.
+				return ctx, err // Never a deferred file: a fresh read starts over.
 			}
 			if auditedSourceProjectionMismatch(ctx, err) {
 				return ctx, errProjectedSourceMoved
@@ -208,12 +208,7 @@ func (s *Server) ensureProjected(ctx context.Context, paths []string) (context.C
 			layers = append(layers, layer)
 		}
 	}
-	if guard, err := requestProjectionStageRefusal(ctx, projectionReadSelection); err != nil {
-		allowance, _ := ctx.Value(projectedSourceAllowanceKey{}).(*projectedSourceAllowance)
-		if allowance != nil && allowance.afterFreshness && (allowance.tool == "get_callers" || allowance.tool == "get_call_chain") &&
-			(guard == projectionOwnerAbsentBefore || guard == projectionOwnerAbsentAfter) && retryAfterCheckedProjectionChange(ctx) {
-			return ctx, errProjectedSourceMoved
-		}
+	if err := validateRequestProjectionStage(ctx, projectionReadSelection); err != nil {
 		// A file retained earlier in this loop can be superseded while later
 		// files are projected. Nothing has been served yet, so restart the
 		// whole attempt exactly as for the file being projected above.
@@ -372,12 +367,7 @@ func (s *Server) projectCurrentTrackedFileVersion(buildCtx, requestCtx context.C
 				if current := checkedPendingSearchCOWSuccessor(buildCtx, expected); current != nil {
 					return current, nil
 				}
-				refusal := predicateError("selection.owner_before_retain", expected, currentOwner, func(r *projectionPredicateSample) { r.currentSeen = true; r.decision = "owner_changed_before_retain" })
-				if currentOwner == nil && retryAfterCheckedProjectionBindRetirement(buildCtx, expected, &observed.sourceEvents) {
-					retainPredicateError(buildCtx, refusal)
-					return nil, errProjectedSourceMoved
-				}
-				return nil, refusal
+				return nil, predicateError("selection.owner_before_retain", expected, currentOwner, func(r *projectionPredicateSample) { r.currentSeen = true; r.decision = "owner_changed_before_retain" })
 			}
 			if err := buildCtx.Err(); err != nil {
 				return nil, err
@@ -618,10 +608,6 @@ func requestStoreBusyFiles(ctx context.Context) []string {
 func retainRequestProjection(ctx context.Context, entry *projectionEntry) (context.Context, error) {
 	ctx = withRequestProjectionFacts(ctx)
 	if guard, _ := predicateRefusal(ctx, projectionReadRetain, entry); guard != projectionOwnerLive {
-		absent := guard == projectionOwnerAbsentBefore || guard == projectionOwnerAbsentAfter
-		if absent && retryAfterCheckedProjectionBindRetirement(ctx, entry, nil) {
-			return ctx, errProjectedSourceMoved
-		}
 		return ctx, annotateProjectionReadRefusal(projectionReadRetain, guard, projectionSuperseded)
 	}
 	facts := ctx.Value(requestProjectionFactsKey{}).(*requestProjectionFacts)
@@ -642,29 +628,24 @@ func validateRequestProjections(ctx context.Context) error {
 }
 
 func validateRequestProjectionStage(ctx context.Context, stage projectionReadStage) error {
-	_, err := requestProjectionStageRefusal(ctx, stage)
-	return err
-}
-
-func requestProjectionStageRefusal(ctx context.Context, stage projectionReadStage) (projectionLivenessGuard, error) {
 	facts, ok := ctx.Value(requestProjectionFactsKey{}).(*requestProjectionFacts)
 	if !ok {
-		return projectionOwnerLive, nil
+		return nil
 	}
 	facts.mu.RLock()
 	defer facts.mu.RUnlock()
 	if len(facts.entries) == 0 {
-		return projectionOwnerLive, nil
+		return nil
 	}
 	if err := ctx.Err(); err != nil {
-		return projectionOwnerLive, err
+		return err
 	}
 	for _, entry := range facts.entries {
 		if guard, _ := predicateRefusal(ctx, stage, entry); guard != projectionOwnerLive {
-			return guard, annotateProjectionReadRefusal(stage, guard, projectionSuperseded)
+			return annotateProjectionReadRefusal(stage, guard, projectionSuperseded)
 		}
 	}
-	return projectionOwnerLive, nil
+	return nil
 }
 
 func withProjectedReadToolFacts(ctx context.Context, name string) context.Context {
