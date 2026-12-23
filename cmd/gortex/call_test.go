@@ -59,6 +59,68 @@ func TestCall_NotFoundFreshnessKeepsErrorHeadline(t *testing.T) {
 	}
 }
 
+// A typed not-found (a source read of a symbol a pending edit removed) keeps
+// the "symbol not found: <id>" headline as the error's first line in every
+// output mode, through both `gortex call` and `gortex node`. The typed body
+// follows it unchanged, so nothing it carries is lost.
+func TestCLI_TypedNotFoundKeepsErrorHeadline(t *testing.T) {
+	repo := t.TempDir()
+	stub := startStubDaemon(t, []string{repo})
+	const id = "fixture/main.go::Before"
+	const headline = "symbol not found: " + id
+	const body = `{"error_code":"symbol_not_found","message":"` + headline + `","data":{"id":"` + id + `","reason":"removed by pending edit","suggested_tools":["get_file_summary","search_symbols"],"did_you_mean":["fixture/main.go::After"]}}`
+	setResult := func(text string) {
+		stub.mu.Lock()
+		stub.mcpResult = json.RawMessage(text)
+		stub.mcpToolError = true
+		stub.mu.Unlock()
+	}
+	callRead := func(t *testing.T, format string) error {
+		t.Helper()
+		cmd, output := newCallTestCmd(t)
+		callIndex = repo
+		callJSON = `{"operation":"source","target":{"symbol":"` + id + `"}}`
+		cmd.Flags().StringVar(&callFormat, "format", "json", "")
+		require.NoError(t, cmd.Flags().Set("format", format))
+		err := runCall(cmd, []string{"read"})
+		require.Empty(t, output.String(), "CLI failures stay on the error channel")
+		return err
+	}
+	requireHeadline := func(t *testing.T, err error) {
+		t.Helper()
+		require.Error(t, err)
+		first, details, ok := strings.Cut(err.Error(), "\n")
+		require.True(t, ok, "the details follow the headline: %q", err.Error())
+		require.Equal(t, headline, first)
+		require.JSONEq(t, body, details)
+	}
+	setResult(body)
+	for _, format := range []string{"json", "toon", "text", "gcx"} {
+		t.Run("call/"+format, func(t *testing.T) {
+			requireHeadline(t, callRead(t, format))
+		})
+	}
+	for _, format := range []string{"", "json", "toon", "gcx"} {
+		t.Run("node/"+format, func(t *testing.T) {
+			savedIndex, savedFormat, savedCallers, savedContext := nodeIndex, nodeFormat, nodeCallers, nodeContext
+			t.Cleanup(func() {
+				nodeIndex, nodeFormat, nodeCallers, nodeContext = savedIndex, savedFormat, savedCallers, savedContext
+			})
+			nodeIndex, nodeFormat, nodeCallers, nodeContext = repo, format, false, 3
+			output := &bytes.Buffer{}
+			cmd := &cobra.Command{Use: "node", RunE: runNode}
+			cmd.SetOut(output)
+			cmd.SetErr(output)
+			requireHeadline(t, runNode(cmd, []string{id}))
+			require.Empty(t, output.String(), "CLI failures stay on the error channel")
+		})
+	}
+	// Any other typed error keeps its body verbatim.
+	const other = `{"error_code":"file_view_pending","message":"source file view is pending for this read","retriable":true}`
+	setResult(other)
+	require.EqualError(t, callRead(t, "json"), other)
+}
+
 func TestCall_ReportsRepoLoadingRefusal(t *testing.T) {
 	original := callDaemonTool
 	t.Cleanup(func() { callDaemonTool = original })
@@ -700,6 +762,282 @@ func TestCall_DaemonRequired(t *testing.T) {
 	err := runCall(cmd, []string{"search_symbols"})
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "gortex track")
+}
+
+func TestCall_CompactOutputFormatJSONUsesJSONLoadingRefusal(t *testing.T) {
+	origLegacy, origFacade := callDaemonTool, callFacadeDaemonTool
+	t.Cleanup(func() { callDaemonTool, callFacadeDaemonTool = origLegacy, origFacade })
+	callDaemonTool = func(string, string, map[string]any, io.Writer) (json.RawMessage, error) {
+		t.Fatal("compact call must not use legacy relay")
+		return nil, nil
+	}
+	pct := 42
+	loadingErr := &repoLoadingError{
+		repo: "app",
+		details: repoLoadingDetails{
+			Phase:   "parallel_parse",
+			Percent: &pct,
+		},
+	}
+	callFacadeDaemonTool = func(string, string, map[string]any, io.Writer) (json.RawMessage, error) {
+		return nil, loadingErr
+	}
+
+	t.Run("output format json emits JSON refusal on stderr without note pollution", func(t *testing.T) {
+		cmd, _ := newCallTestCmd(t)
+		var stdout, stderr bytes.Buffer
+		cmd.SetOut(&stdout)
+		cmd.SetErr(&stderr)
+		callJSON = `{"operation":"status","output":{"format":"json"}}`
+
+		err := runCall(cmd, []string{"session"})
+		require.ErrorIs(t, err, loadingErr)
+		require.True(t, cmd.SilenceErrors)
+		require.Empty(t, stdout.String())
+		require.NotContains(t, stderr.String(), "note:")
+
+		var details map[string]any
+		require.NoError(t, json.Unmarshal(stderr.Bytes(), &details), "stderr must be valid JSON refusal, got: %s", stderr.String())
+		require.Equal(t, "parallel_parse", details["phase"])
+		require.Equal(t, float64(42), details["percent"])
+	})
+
+	t.Run("output compact true preserves non-JSON stderr behavior", func(t *testing.T) {
+		cmd, _ := newCallTestCmd(t)
+		var stdout, stderr bytes.Buffer
+		cmd.SetOut(&stdout)
+		cmd.SetErr(&stderr)
+		callJSON = `{"operation":"status","output":{"format":"json","compact":true}}`
+
+		err := runCall(cmd, []string{"session"})
+		require.ErrorIs(t, err, loadingErr)
+		require.False(t, cmd.SilenceErrors)
+		require.Empty(t, stdout.String())
+		require.Contains(t, stderr.String(), "note: session can change session state")
+		require.False(t, json.Valid(stderr.Bytes()))
+	})
+
+	t.Run("context compact true also preserves non-JSON stderr behavior", func(t *testing.T) {
+		cmd, _ := newCallTestCmd(t)
+		var stdout, stderr bytes.Buffer
+		cmd.SetOut(&stdout)
+		cmd.SetErr(&stderr)
+		callJSON = `{"operation":"status","output":{"format":"json"},"context":{"compact":true}}`
+
+		err := runCall(cmd, []string{"session"})
+		require.ErrorIs(t, err, loadingErr)
+		require.False(t, cmd.SilenceErrors)
+		require.Empty(t, stdout.String())
+		require.Contains(t, stderr.String(), "note: session can change session state")
+		require.False(t, json.Valid(stderr.Bytes()))
+	})
+}
+
+func TestCall_LegacyDefaultDoesNotTriggerExplicitJSON(t *testing.T) {
+	origLegacy := callDaemonTool
+	t.Cleanup(func() { callDaemonTool = origLegacy })
+
+	legacyDefaults := []struct {
+		name     string
+		tool     string
+		jsonArg  string
+		extraArg []string
+		legacy   bool
+		daemonJS string
+		checkOut func(t *testing.T, raw []byte)
+	}{
+		{
+			name:     "gortex_wakeup forwards format:json with default-format meta",
+			tool:     "gortex_wakeup",
+			daemonJS: `{"markdown":"# Repo","tokens_est":42}`,
+			checkOut: func(t *testing.T, raw []byte) {
+				var obj map[string]any
+				require.NoError(t, json.Unmarshal(raw, &obj))
+				require.Equal(t, "# Repo", obj["markdown"])
+				require.Equal(t, float64(42), obj["tokens_est"])
+			},
+		},
+		{
+			name:     "export_context forwards format:json with default-format meta",
+			tool:     "export_context",
+			jsonArg:  `{"task":"retry"}`,
+			daemonJS: `{"relevant_symbols":[]}`,
+			checkOut: func(t *testing.T, raw []byte) {
+				var obj map[string]any
+				require.NoError(t, json.Unmarshal(raw, &obj))
+				require.Contains(t, obj, "relevant_symbols")
+			},
+		},
+		{
+			name:     "generate_docs forwards format:json with default-format meta",
+			tool:     "generate_docs",
+			daemonJS: `{"title":"docs","sections":[]}`,
+			checkOut: func(t *testing.T, raw []byte) {
+				var obj map[string]any
+				require.NoError(t, json.Unmarshal(raw, &obj))
+				require.Equal(t, "docs", obj["title"])
+			},
+		},
+		{
+			name:     "explore --legacy forwards format:json with default-format meta and wraps Markdown",
+			tool:     "explore",
+			jsonArg:  `{"task":"retry backoff"}`,
+			legacy:   true,
+			daemonJS: exploreTaskMarkdown,
+			checkOut: func(t *testing.T, raw []byte) {
+				var envelope map[string]any
+				require.NoError(t, json.Unmarshal(raw, &envelope))
+				require.Equal(t, "explore", envelope["tool"])
+				require.Equal(t, "text", envelope["format"])
+				require.Equal(t, exploreTaskMarkdown, envelope["text"])
+			},
+		},
+		{
+			name:     "find_usages --arg format=mermaid is overwritten with format:json and default-format meta (main behavior)",
+			tool:     "find_usages",
+			extraArg: []string{"id=pkg/foo.go::Bar", "format=mermaid"},
+			daemonJS: `{"nodes":[]}`,
+			checkOut: func(t *testing.T, raw []byte) {
+				var obj map[string]any
+				require.NoError(t, json.Unmarshal(raw, &obj))
+				require.Contains(t, obj, "nodes")
+			},
+		},
+	}
+
+	for _, tc := range legacyDefaults {
+		t.Run(tc.name, func(t *testing.T) {
+			var (
+				gotArgs        map[string]any
+				gotDefaultMeta bool
+			)
+			callDaemonTool = func(_ string, tool string, args map[string]any, _ io.Writer) (json.RawMessage, error) {
+				if tool == "tool_profile" {
+					return json.RawMessage(`{"live":["` + tc.tool + `"],"descriptors":[{"name":"` + tc.tool + `","mutating":false}]}`), nil
+				}
+				gotArgs = args
+				gotDefaultMeta = callLegacyDefaultFormat
+				return json.RawMessage(tc.daemonJS), nil
+			}
+			cmd, buf := newCallTestCmd(t)
+			callLegacy = tc.legacy
+			callJSON = tc.jsonArg
+			callArgs = tc.extraArg
+			require.NoError(t, runCall(cmd, []string{tc.tool}))
+			require.Equal(t, "json", gotArgs["format"], "legacy CLI must still forward default format:json")
+			require.True(t, gotDefaultMeta, "unflagged legacy call must mark format:json as CLI default")
+			tc.checkOut(t, buf.Bytes())
+
+			frame, err := buildToolCallFrameWithOptions(1, tc.tool, gotArgs, true, gotDefaultMeta)
+			require.NoError(t, err)
+			require.Contains(t, string(frame), `"`+gortexmcp.MetaKeyDefaultFormat+`":true`)
+		})
+	}
+
+	t.Run("explicit --format json forwards format:json without default-format meta", func(t *testing.T) {
+		var (
+			gotArgs        map[string]any
+			gotDefaultMeta bool
+		)
+		callDaemonTool = func(_ string, tool string, args map[string]any, _ io.Writer) (json.RawMessage, error) {
+			if tool == "tool_profile" {
+				return json.RawMessage(`{"live":["explore"],"descriptors":[{"name":"explore","mutating":false}]}`), nil
+			}
+			gotArgs = args
+			gotDefaultMeta = callLegacyDefaultFormat
+			return json.RawMessage(`{"task":"retry backoff","targets":[]}`), nil
+		}
+		cmd, buf := newCallTestCmd(t)
+		callLegacy = true
+		callJSON = `{"task":"retry backoff"}`
+		cmd.Flags().StringVar(&callFormat, "format", "json", "")
+		require.NoError(t, cmd.Flags().Set("format", "json"))
+		require.NoError(t, runCall(cmd, []string{"explore"}))
+		require.Equal(t, "json", gotArgs["format"])
+		require.False(t, gotDefaultMeta, "explicit --format json must NOT set default-format meta")
+
+		var payload map[string]any
+		require.NoError(t, json.Unmarshal(buf.Bytes(), &payload))
+		require.Equal(t, "retry backoff", payload["task"])
+		require.NotContains(t, payload, "text")
+	})
+
+	t.Run("caller-supplied format:json in --json clears default-format meta", func(t *testing.T) {
+		var (
+			gotArgs        map[string]any
+			gotDefaultMeta bool
+		)
+		callDaemonTool = func(_ string, tool string, args map[string]any, _ io.Writer) (json.RawMessage, error) {
+			if tool == "tool_profile" {
+				return json.RawMessage(`{"live":["explore"],"descriptors":[{"name":"explore","mutating":false}]}`), nil
+			}
+			gotArgs = args
+			gotDefaultMeta = callLegacyDefaultFormat
+			return json.RawMessage(`{"task":"retry backoff","targets":[]}`), nil
+		}
+		cmd, _ := newCallTestCmd(t)
+		callLegacy = true
+		callJSON = `{"task":"retry backoff","format":"json"}`
+		require.NoError(t, runCall(cmd, []string{"explore"}))
+		require.Equal(t, "json", gotArgs["format"])
+		require.False(t, gotDefaultMeta, "caller-supplied format:json must NOT set default-format meta")
+	})
+}
+
+func TestCall_LegacyDefaultFormatMetaOverRealClosure(t *testing.T) {
+	repo := t.TempDir()
+	stub := startStubDaemon(t, []string{repo})
+	stub.mu.Lock()
+	stub.mcpResult = json.RawMessage(`{"ok":true}`)
+	stub.mu.Unlock()
+
+	t.Run("unflagged legacy call sends gortex_default_format meta over real relay", func(t *testing.T) {
+		cmd, _ := newCallTestCmd(t)
+		callIndex = repo
+		callLegacy = true
+		callJSON = `{"task":"retry backoff"}`
+		require.NoError(t, runCall(cmd, []string{"explore"}))
+
+		stub.mu.Lock()
+		tool, args, meta := stub.lastTool, stub.lastArgs, stub.lastMeta
+		stub.mu.Unlock()
+		require.Equal(t, "explore", tool)
+		require.Equal(t, "json", args["format"])
+		require.Equal(t, true, meta[gortexmcp.MetaKeyDefaultFormat],
+			"real callDaemonTool closure must send gortex_default_format meta on unflagged legacy call")
+	})
+
+	t.Run("explicit --format json omits gortex_default_format meta over real relay", func(t *testing.T) {
+		cmd, _ := newCallTestCmd(t)
+		callIndex = repo
+		callLegacy = true
+		callJSON = `{"task":"retry backoff"}`
+		cmd.Flags().StringVar(&callFormat, "format", "json", "")
+		require.NoError(t, cmd.Flags().Set("format", "json"))
+		require.NoError(t, runCall(cmd, []string{"explore"}))
+
+		stub.mu.Lock()
+		tool, args, meta := stub.lastTool, stub.lastArgs, stub.lastMeta
+		stub.mu.Unlock()
+		require.Equal(t, "explore", tool)
+		require.Equal(t, "json", args["format"])
+		require.NotContains(t, meta, gortexmcp.MetaKeyDefaultFormat)
+	})
+
+	t.Run("caller-supplied format:json omits gortex_default_format meta over real relay", func(t *testing.T) {
+		cmd, _ := newCallTestCmd(t)
+		callIndex = repo
+		callLegacy = true
+		callJSON = `{"task":"retry backoff","format":"json"}`
+		require.NoError(t, runCall(cmd, []string{"explore"}))
+
+		stub.mu.Lock()
+		tool, args, meta := stub.lastTool, stub.lastArgs, stub.lastMeta
+		stub.mu.Unlock()
+		require.Equal(t, "explore", tool)
+		require.Equal(t, "json", args["format"])
+		require.NotContains(t, meta, gortexmcp.MetaKeyDefaultFormat)
+	})
 }
 
 // writeTempJSON writes content to a temp file and returns its path.

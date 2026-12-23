@@ -198,6 +198,7 @@ func TestEditProbeTOONOracleBudgetPreservesAnotherWitness(t *testing.T) {
 	s := run.states[0]
 	s.rawLimit = 256 << 10
 	s.started = time.Now()
+	s.editWrite = s.started // This test starts the probes without sending an edit RPC.
 	run.activate(ctx, step)
 	defer s.stopProbes()
 	budgetReached := false

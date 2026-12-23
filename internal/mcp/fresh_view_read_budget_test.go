@@ -1,3 +1,5 @@
+//go:build !gortex_mcp_sharded || gortex_mcp_shard2
+
 package mcp
 
 import (
@@ -57,6 +59,9 @@ func TestCleanLinkedSourceInheritedDeadlineCapsRestartedBudget(t *testing.T) {
 	body := extractTextResult(t, result)
 	require.Equal(t, "pending", body["source_state"])
 	require.Equal(t, "external_write", body["source_reason"])
+	freshness, _ := body["freshness"].(map[string]any)
+	require.Equal(t, "pending", freshness["graph_freshness"], "a pending source answer carries a pending freshness label: %s", resultText(result))
+	require.Equal(t, "external_write", freshness["file_reason"])
 }
 
 // Given a restartable allowance, when the window restarts after view binding,

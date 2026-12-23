@@ -43,6 +43,7 @@ func (s *Server) registerAuditTool() {
 			mcp.WithString("project", mcp.Description("Narrow the audit to the repositories in a project, clamped to the session workspace.")),
 			mcp.WithString("workspace", mcp.Description("Restrict the audit to the active workspace slug; daemon sessions may only name their own workspace.")),
 			mcp.WithString("scope", mcp.Description("Name of a saved scope (see save_scope) — its repositories narrow the audit, clamped to the session workspace.")),
+			withScopeParams("ref"),
 		),
 		s.handleAuditHealth,
 	)

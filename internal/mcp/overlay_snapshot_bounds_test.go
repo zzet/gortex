@@ -1,3 +1,5 @@
+//go:build !gortex_mcp_sharded || gortex_mcp_shard2
+
 package mcp
 
 import (
@@ -468,16 +470,4 @@ func (c *cancelAfterNErrContext) Err() error {
 		return context.Canceled
 	}
 	return nil
-}
-
-func fullFileSimulationEdit(path, content string) lsp.WorkspaceEdit {
-	return lsp.WorkspaceEdit{Changes: map[string][]lsp.TextEdit{
-		path: {{
-			Range: lsp.Range{
-				Start: lsp.Position{},
-				End:   lsp.Position{Line: 100_000},
-			},
-			NewText: content,
-		}},
-	}}
 }

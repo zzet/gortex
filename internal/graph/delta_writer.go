@@ -115,6 +115,11 @@ type DeltaWriter struct {
 	// may have removed (delta_writer_shared.go).
 	builtinTargets map[string]struct{}
 
+	// symbolFTSMu guards writtenSymbolFTS, the node IDs whose symbol FTS
+	// documents were written to the sidecar through this delta.
+	symbolFTSMu      sync.Mutex
+	writtenSymbolFTS map[string]struct{}
+
 	statsMu sync.Mutex
 	stats   DeltaWriterStats
 	// unsupported records every write the delta cannot express. A delta with

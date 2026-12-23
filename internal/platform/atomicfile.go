@@ -1,9 +1,27 @@
 package platform
 
 import (
+	"errors"
+	"fmt"
 	"os"
 	"time"
 )
+
+// ErrSharingViolation reports that a file replace or delete exhausted its
+// retry budget because another handle held the path open.
+var ErrSharingViolation = errors.New("sharing violation: file is held open by another handle")
+
+type transientFileErrorKind int
+
+const (
+	transientFileErrorNone transientFileErrorKind = iota
+	transientFileErrorSharing
+	transientFileErrorAccessDenied
+)
+
+func transientSharingError(err error) bool {
+	return classifyTransientFileError(err) != transientFileErrorNone
+}
 
 // ClaimMarkerSuffix is appended to a path to name the exclusive marker
 // ClaimFile and ConsumeFile create while they claim it. A directory sweeper
@@ -50,14 +68,76 @@ const (
 // ERROR_FILE_NOT_FOUND, which means another caller already moved it and no
 // amount of waiting brings it back.
 func ReplaceFile(oldpath, newpath string) error {
-	return retryTransientWithin(func() error { return os.Rename(oldpath, newpath) }, transientRetryBudget, transientRetryDelay, transientRetryMaxDelay)
+	return replaceFileWith(func() error { return os.Rename(oldpath, newpath) }, newpath, classifyTransientFileError, transientRetryBudget, transientRetryDelay, transientRetryMaxDelay)
+}
+
+func replaceFileWith(op func() error, newpath string, classify func(error) transientFileErrorKind, budget, delay, maxDelay time.Duration) error {
+	return mutateFileWith("rename", newpath, nil, op, classify, budget, delay, maxDelay)
 }
 
 // RemoveFile deletes path, absorbing transient Windows sharing refusals caused
 // by readers that have not yet released their handle. On POSIX no error is
 // transient, so the remove runs exactly once.
 func RemoveFile(path string) error {
-	return retryTransientWithin(func() error { return os.Remove(path) }, transientRetryBudget, transientRetryDelay, transientRetryMaxDelay)
+	return removeFileWith(func() error { return os.Remove(path) }, path, classifyTransientFileError, transientRetryBudget, transientRetryDelay, transientRetryMaxDelay)
+}
+
+func removeFileWith(op func() error, path string, classify func(error) transientFileErrorKind, budget, delay, maxDelay time.Duration) error {
+	return mutateFileWith("remove", path, nil, op, classify, budget, delay, maxDelay)
+}
+
+// ReplaceFileGuarded renames two entries in the pinned directory only after
+// guard approves that attempt, including every retry after a sharing delay.
+func ReplaceFileGuarded(dir *os.Root, oldname, newname string, guard func() error) error {
+	return mutateFileWith("rename", newname, guard, func() error { return dir.Rename(oldname, newname) },
+		classifyTransientFileError, transientRetryBudget, transientRetryDelay, transientRetryMaxDelay)
+}
+
+// RemoveFileGuarded rechecks ownership of a directory entry before each unlink.
+func RemoveFileGuarded(dir *os.Root, name string, guard func() error) error {
+	return mutateFileWith("remove", name, guard, func() error { return dir.Remove(name) },
+		classifyTransientFileError, transientRetryBudget, transientRetryDelay, transientRetryMaxDelay)
+}
+
+func mutateFileWith(action, path string, guard, op func() error, classify func(error) transientFileErrorKind, budget, delay, maxDelay time.Duration) error {
+	start := time.Now()
+	var kind transientFileErrorKind
+	err := retryTransientWithinFunc(func() error {
+		// Only the mutation's error is eligible for retry. A guard may itself
+		// return a Windows access or sharing error; propagate it unchanged.
+		kind = transientFileErrorNone
+		if guard != nil {
+			if err := guard(); err != nil {
+				return err
+			}
+		}
+		err := op()
+		if err != nil {
+			kind = classify(err)
+		}
+		return err
+	}, func(error) bool { return kind != transientFileErrorNone }, budget, delay, maxDelay)
+	if kind != transientFileErrorNone {
+		return wrapTransientFileError(action, path, kind, err, time.Since(start))
+	}
+	return err
+}
+
+func wrapTransientFileError(op, path string, kind transientFileErrorKind, err error, waited time.Duration) error {
+	if err == nil {
+		return nil
+	}
+	rounded := waited.Round(time.Millisecond)
+	switch kind {
+	case transientFileErrorSharing:
+		return fmt.Errorf("%s %s failed due to %w (retried for %s): %w",
+			op, path, ErrSharingViolation, rounded, err)
+	case transientFileErrorAccessDenied:
+		return fmt.Errorf("%s %s failed: access denied after retrying for %s: the file may be held open, pending deletion, or read-only: %w",
+			op, path, rounded, err)
+	default:
+		return err
+	}
 }
 
 // ClaimFile grants exactly one caller the right to consume path and retires it
@@ -224,9 +304,13 @@ func removeFile(path string) error {
 // capped by the remaining budget. On POSIX no error is transient, so op runs
 // exactly once.
 func retryTransientWithin(op func() error, budget, delay, maxDelay time.Duration) error {
+	return retryTransientWithinFunc(op, transientSharingError, budget, delay, maxDelay)
+}
+
+func retryTransientWithinFunc(op func() error, isSharing func(error) bool, budget, delay, maxDelay time.Duration) error {
 	deadline := time.Now().Add(budget)
 	err := op()
-	for err != nil && transientSharingError(err) {
+	for err != nil && isSharing(err) {
 		remaining := time.Until(deadline)
 		if remaining <= 0 {
 			break

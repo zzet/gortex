@@ -26,9 +26,16 @@ type routingStubDaemon struct {
 	knowsProbe   bool
 	statusDelay  time.Duration
 
-	mu     sync.Mutex
-	kinds  []string
-	mcpCWD string
+	mu         sync.Mutex
+	probeRepos []daemon.ProbeRepo
+	kinds      []string
+	mcpCWD     string
+}
+
+func (s *routingStubDaemon) setProbeRepos(repos []daemon.ProbeRepo) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.probeRepos = append([]daemon.ProbeRepo(nil), repos...)
 }
 
 func startRoutingStubDaemon(t *testing.T, trackedRepos []string, knowsProbe bool, statusDelay time.Duration) *routingStubDaemon {
@@ -88,8 +95,15 @@ func (s *routingStubDaemon) handle(conn net.Conn) {
 		switch {
 		case req.Kind == daemon.ControlProbe && s.knowsProbe:
 			pr := daemon.ProbeResponse{Version: "stub", Ready: true}
-			for _, p := range s.trackedRepos {
-				pr.TrackedRepos = append(pr.TrackedRepos, daemon.ProbeRepo{Path: p, Prefix: filepath.Base(p)})
+			s.mu.Lock()
+			custom := append([]daemon.ProbeRepo(nil), s.probeRepos...)
+			s.mu.Unlock()
+			if custom != nil {
+				pr.TrackedRepos = custom
+			} else {
+				for _, p := range s.trackedRepos {
+					pr.TrackedRepos = append(pr.TrackedRepos, daemon.ProbeRepo{Path: p, Prefix: filepath.Base(p)})
+				}
 			}
 			raw, _ := json.Marshal(pr)
 			_ = daemon.WriteJSONLine(conn, daemon.ControlResponse{OK: true, Result: raw})

@@ -1,3 +1,5 @@
+//go:build !gortex_mcp_sharded || gortex_mcp_shard2
+
 package mcp
 
 import (
@@ -78,22 +80,6 @@ func TestMutationReplayRefreshesActualTicketTiersWithoutAnotherParse(t *testing.
 	require.Equal(t, before, parser.ParseCount(), "live receipt replay cannot parse or rewrite source")
 	require.Equal(t, "local", current["ack_mode"])
 	require.NotEmpty(t, current["content_sha256"])
-}
-
-func requireMutationFileViewState(t *testing.T, payload map[string]any, expected string) {
-	t.Helper()
-	switch view := payload["file_view"].(type) {
-	case mutationFileView:
-		require.Equal(t, expected, view.State)
-		require.NotEmpty(t, view.DeltaState)
-		require.NotEmpty(t, view.SyntaxHealth.State)
-	case map[string]any:
-		require.Equal(t, expected, view["state"])
-		require.NotEmpty(t, view["delta_state"])
-		require.Contains(t, view, "syntax_health")
-	default:
-		t.Fatalf("file_view must be a structured object, got %T", view)
-	}
 }
 
 func TestMutationFileViewCacheRetainsOnlyBoundedRegistryEvidence(t *testing.T) {

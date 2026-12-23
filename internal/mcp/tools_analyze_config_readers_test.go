@@ -1,3 +1,5 @@
+//go:build !gortex_mcp_sharded || gortex_mcp_shard2
+
 package mcp
 
 import (
@@ -6,7 +8,6 @@ import (
 	"testing"
 
 	mcplib "github.com/mark3labs/mcp-go/mcp"
-	"github.com/zzet/gortex/internal/graph"
 )
 
 func callAnalyzeConfigReaders(t *testing.T, srv *Server, args map[string]any) map[string]any {
@@ -28,19 +29,6 @@ func callAnalyzeConfigReaders(t *testing.T, srv *Server, args map[string]any) ma
 		t.Fatalf("json: %v\n%s", err, textBlock.Text)
 	}
 	return out
-}
-
-func addConfigKeyNode(g graph.Store, id, name, source string) {
-	g.AddNode(&graph.Node{
-		ID:   id,
-		Kind: graph.KindConfigKey,
-		Name: name,
-		Meta: map[string]any{"key": name, "source": source},
-	})
-}
-
-func addReadConfigEdge(g graph.Store, from, to string) {
-	g.AddEdge(&graph.Edge{From: from, To: to, Kind: graph.EdgeReadsConfig})
 }
 
 func TestAnalyzeConfigReaders_GroupsByKey(t *testing.T) {

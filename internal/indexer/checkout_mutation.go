@@ -11,7 +11,6 @@ import (
 
 	"github.com/zzet/gortex/internal/gitstate"
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
-	"github.com/zzet/gortex/internal/graphview"
 	"github.com/zzet/gortex/internal/pathkey"
 )
 
@@ -51,9 +50,9 @@ var ErrCheckoutMutationBusy = errors.New("indexer: checkout mutation lane is bus
 // Callers must Close it on every exit, including dry runs. It never writes
 // source itself and must not be used to update the primary corpus.
 type CheckoutMutation struct {
-	byteAnchor      *checkoutByteAnchor
-	byteSnapshot    *gitstate.DirtySnapshot
-	byteRelease     func()
+	physicalOnly    bool
+	physicalBatch   *physicalBatchLease
+	byteDemandHeld  bool
 	mu              sync.Mutex
 	coordinator     *CheckoutCoordinator
 	checkout        store_sqlite.Checkout
@@ -199,7 +198,7 @@ func (l *CheckoutLifecycle) beginCheckoutMutation(ctx context.Context, checkoutI
 		}
 	}()
 	StampPublicationPhase(ctx, PublicationMutationLocked)
-	m, err := l.admitCheckoutMutationLocked(waitCtx, c, checkout, rootInfo, expectedRouteEpoch, nil)
+	m, err := l.admitCheckoutMutationLocked(waitCtx, c, checkout, rootInfo, expectedRouteEpoch)
 	if err != nil {
 		return nil, err
 	}
@@ -209,11 +208,9 @@ func (l *CheckoutLifecycle) beginCheckoutMutation(ctx context.Context, checkoutI
 }
 
 // admitCheckoutMutationLocked is the ordinary mutation's unchanged checked
-// admission after cycleMu is owned. A nonnil selected route is the file-only
-// caller's exact selection and requires ancestry custody previously supplied by
-// a materialized view. The caller owns source admission and cycleMu on error;
-// a returned mutation owns both until Close.
-func (l *CheckoutLifecycle) admitCheckoutMutationLocked(ctx context.Context, c *CheckoutCoordinator, checkout store_sqlite.Checkout, rootInfo os.FileInfo, expectedRouteEpoch int64, selected *store_sqlite.CheckoutRoute) (_ *CheckoutMutation, resultErr error) {
+// admission after cycleMu is owned. The caller owns source admission and
+// cycleMu on error; a returned mutation owns both until Close.
+func (l *CheckoutLifecycle) admitCheckoutMutationLocked(ctx context.Context, c *CheckoutCoordinator, checkout store_sqlite.Checkout, rootInfo os.FileInfo, expectedRouteEpoch int64) (_ *CheckoutMutation, resultErr error) {
 	m := &CheckoutMutation{coordinator: c, checkout: checkout, rootInfo: rootInfo}
 	if err := m.validateCheckout(ctx); err != nil {
 		return nil, err
@@ -224,9 +221,6 @@ func (l *CheckoutLifecycle) admitCheckoutMutationLocked(ctx context.Context, c *
 	}
 	if err != nil {
 		return nil, err
-	}
-	if selected != nil && route != *selected {
-		return nil, ErrCheckoutMutationRouteMoved
 	}
 	m.route = route
 	defer func() { resultErr = withMutationRefusalRoute(resultErr, route) }()
@@ -255,22 +249,6 @@ func (l *CheckoutLifecycle) admitCheckoutMutationLocked(ctx context.Context, c *
 			return nil, err
 		}
 	}
-	// Ordinary whole-view callers already hold these pins in their materialized
-	// view. The file-only caller must hold the same ancestry/base-owner custody
-	// without opening graph readers. Pin before issuing the output receipt.
-	var releaseRoute func()
-	defer func() {
-		if releaseRoute != nil {
-			releaseRoute()
-		}
-	}()
-	if selected != nil {
-		var err error
-		releaseRoute, err = c.pinMutationRoute(ctx, route)
-		if err != nil {
-			return nil, err
-		}
-	}
 	// The lease names exactly one output generation: this checkout's routed
 	// DIRTY generation, the one Prepare withdraws and Refresh republishes. The
 	// receipt is opened last, under the cycle lock, so its issue order is the
@@ -286,28 +264,8 @@ func (l *CheckoutLifecycle) admitCheckoutMutationLocked(ctx context.Context, c *
 		return nil, err
 	}
 	m.receipt = receipt
-	m.byteRelease = releaseRoute
-	releaseRoute = nil // Close owns route/base custody only after the receipt exists.
 	StampPublicationPhase(ctx, PublicationMutationAdmitted)
 	return m, nil
-}
-
-func (c *CheckoutCoordinator) pinMutationRoute(ctx context.Context, route store_sqlite.CheckoutRoute) (func(), error) {
-	lease, moved, err := c.baseViewMaterializer().PinCheckoutRoute(ctx, c.checkoutID, route)
-	if moved {
-		return nil, fmt.Errorf("%w: %w", ErrCheckoutMutationRouteMoved, err)
-	}
-	if err != nil {
-		return nil, err
-	}
-	var basePin *graphview.BasePin
-	for _, id := range lease.IDs() {
-		if id == graphview.BaseCorpusGeneration {
-			basePin = c.leases.AcquireBaseCorpus(c.repoPrefix)
-			break
-		}
-	}
-	return func() { lease.Release(); basePin.Release() }, nil
 }
 
 // Receipt reports this lease's output-generation receipt, nil once Close has
@@ -338,10 +296,9 @@ func (m *CheckoutMutation) ReceiptError() error {
 // already took over is refused before it withdraws the route or republishes,
 // so no byte of that generation moves under lost authority. Caller holds m.mu.
 //
-// It is called three times: before Prepare withdraws the route, before Refresh
-// starts, and again inside Refresh AFTER the shared build gate is acquired and
-// immediately before the build that republishes — the gate is an unbounded
-// wait, so a check taken before it does not cover the publish.
+// Check before withdrawing the route, at each physical batch boundary, and
+// before publication. Synchronous Refresh also checks after acquiring the
+// shared build gate: an earlier check cannot cover an unbounded wait.
 //
 // In today's production shape this can only refuse work in a shape the cycle
 // lock does not already exclude — BeginCheckoutMutation holds c.cycleMu from
@@ -361,8 +318,12 @@ func (m *CheckoutMutation) receiptStillCurrent() error {
 	if m.receipt == nil || !m.receipt.Superseded() {
 		return nil
 	}
-	return fmt.Errorf("%w: checkout %q generation %d was taken over by a newer mutation",
+	err := fmt.Errorf("%w: checkout %q generation %d was taken over by a newer mutation",
 		ErrOutputMutationReceiptSuperseded, m.checkout.CheckoutID, m.receipt.Target().Generation)
+	if m.physicalBatch != nil {
+		return physicalBatchAdmissionError(err)
+	}
+	return err
 }
 
 // Prepare withdraws the old dirty generation immediately before the disk
@@ -371,6 +332,13 @@ func (m *CheckoutMutation) receiptStillCurrent() error {
 func (m *CheckoutMutation) Prepare(ctx context.Context) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if m.physicalBatch != nil && m.recovery {
+		return ErrCheckoutMutationStale
+	}
+	return m.prepareLocked(ctx)
+}
+
+func (m *CheckoutMutation) prepareLocked(ctx context.Context) error {
 	if m.closed || m.fresh || m.refreshQueued {
 		return fmt.Errorf("%w: mutation lease is no longer writable", ErrCheckoutMutationStale)
 	}
@@ -382,21 +350,30 @@ func (m *CheckoutMutation) Prepare(ctx context.Context) error {
 	}
 	ctx, cancel := checkoutMutationContext(ctx, m.coordinator.lifetimeContext())
 	defer cancel()
-	if err := m.validateCheckout(ctx); err != nil {
+	if m.physicalBatch != nil {
+		if err := m.validatePhysicalBatchLocked(ctx); err != nil {
+			return err
+		}
+	} else if err := m.validateCheckout(ctx); err != nil {
 		return err
-	}
-	// The lease's one working-copy sample before the write, taken fresh: a
-	// tree that was stale at admission, or an external writer between
-	// admission and the disk commit (while the caller computed its edit from
-	// the routed view), is refused before any byte is written. The ticket
-	// transfers the lease's HEAD and committed bytes to the serving cycle,
-	// which takes the first sample after the write.
-	// Any sample begun from here on will do, so one another caller starts
-	// while this one waits for the sampling lease is shared, not repeated.
-	if err := m.validateSnapshot(ctx, time.Now()); err != nil {
-		// Policy is published only by a caller that also proves the operation
-		// wrote nothing. A batch may already have committed another file.
-		return m.prepareRefusal(ctx, err)
+	} else if m.physicalOnly {
+		if err := m.validatePhysicalRoute(ctx); err != nil {
+			return err
+		}
+	} else {
+		// The lease's one working-copy sample before the write, taken fresh: a
+		// tree that was stale at admission, or an external writer between
+		// admission and the disk commit (while the caller computed its edit from
+		// the routed view), is refused before any byte is written. The ticket
+		// transfers the lease's HEAD and committed bytes to the serving cycle,
+		// which takes the first sample after the write.
+		// Any sample begun from here on will do, so one another caller starts
+		// while this one waits for the sampling lease is shared, not repeated.
+		if err := m.validateSnapshot(ctx, time.Now()); err != nil {
+			// Policy is published only by a caller that also proves the operation
+			// wrote nothing. A batch may already have committed another file.
+			return m.prepareRefusal(ctx, err)
+		}
 	}
 	StampPublicationPhase(ctx, PublicationWriteValidated)
 	if err := m.coordinator.reserveCheckoutRefresh(); err != nil {
@@ -415,10 +392,40 @@ func (m *CheckoutMutation) Prepare(ctx context.Context) error {
 			m.refreshReserved = false
 			return fmt.Errorf("%w: withdraw dirty route: %w", ErrCheckoutMutationStale, err)
 		}
+		// The withdrawn layer is the last working tree the route published.
+		// Record it with the route the withdrawal left, so a reader of this
+		// checkout's acknowledged edits can compose them over it until the
+		// edit's build republishes.
+		if withdrawn > 0 {
+			m.coordinator.recordWithdrawnWorkingTree(WithdrawnWorkingTree{
+				CheckoutID:        m.checkout.CheckoutID,
+				Incarnation:       m.checkout.Incarnation,
+				Route:             m.route,
+				DirtyGenerationID: withdrawn,
+			})
+		}
 	}
 	m.coordinator.setPreferredDirtyParent(withdrawn, "withdrawn by a checkout mutation")
 	m.prepared = true
 	StampPublicationPhase(ctx, PublicationRouteWithdrawn)
+	return nil
+}
+
+func (m *CheckoutMutation) validatePhysicalRoute(ctx context.Context) error {
+	route, found, err := m.coordinator.catalog.GetCheckoutRoute(ctx, m.checkout.CheckoutID)
+	if err != nil {
+		return err
+	}
+	if found && route.State == store_sqlite.RouteRetired {
+		return fmt.Errorf("%w: checkout route retired", ErrCheckoutMutationStale)
+	}
+	if m.route.DirtyGenerationID > 0 {
+		if !found || route != m.route {
+			return fmt.Errorf("%w: checkout route changed before write", ErrCheckoutMutationStale)
+		}
+	} else if found && route.State == store_sqlite.RouteActive && route.DirtyGenerationID > 0 {
+		return fmt.Errorf("%w: checkout route changed before write", ErrCheckoutMutationStale)
+	}
 	return nil
 }
 
@@ -441,10 +448,10 @@ func checkoutMutationAdmissionError(ctx context.Context, stage string, err error
 // lock-then-lane order the coordinator's own builds use. A wait that runs out
 // reports the same busy identity and stage admission used to, and leaves the
 // withdrawn route for Close to retry.
-func (m *CheckoutMutation) Refresh(ctx context.Context) (CheckoutCycle, error) {
+func (m *CheckoutMutation) Refresh(ctx context.Context) (out CheckoutCycle, err error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if m.closed || !m.prepared || m.refreshQueued {
+	if m.closed || !m.prepared || m.refreshQueued || m.physicalBatch != nil {
 		return CheckoutCycle{}, fmt.Errorf("%w: no prepared checkout mutation", ErrCheckoutMutationStale)
 	}
 	// Preventive: a lease that lost its generation does not republish it.
@@ -460,6 +467,7 @@ func (m *CheckoutMutation) Refresh(ctx context.Context) (CheckoutCycle, error) {
 	laneQueued := time.Now()
 	laneBefore := m.coordinator.gate.Stats()
 	finishWait := BeginPublicationWait(ctx, m.checkout.CheckoutID, "shared_build_lane")
+	ctx = m.coordinator.gate.withAttempt(ctx, "checkout_mutation", m.checkout.CheckoutID, nil)
 	releaseLane, err := m.coordinator.gate.AcquireForFamily(ctx, ViewBuildInteractive, m.coordinator.familyID)
 	finishWait()
 	if err != nil {
@@ -475,6 +483,7 @@ func (m *CheckoutMutation) Refresh(ctx context.Context) (CheckoutCycle, error) {
 		}
 	}
 	defer releaseLane()
+	defer func() { attemptFrom(ctx).finish(&out, err) }()
 	defer m.coordinator.gate.NoteHolder(ViewBuildLaneHolder{
 		Kind: "checkout_mutation", CheckoutID: m.checkout.CheckoutID,
 		Priority: viewBuildPriorityLabel(ViewBuildInteractive), Generation: m.route.DirtyGenerationID,
@@ -492,7 +501,7 @@ func (m *CheckoutMutation) Refresh(ctx context.Context) (CheckoutCycle, error) {
 	// An edit's republish: its build takes the interactive shadow-admission
 	// budget (shadowAdmissionWaitFor), which the lease's context does not
 	// otherwise announce (it carries no refresh ticket).
-	out := m.coordinator.reconcile(withInteractiveBuild(ctx))
+	out = m.coordinator.reconcile(withInteractiveBuild(ctx))
 	out.Admission = admission
 	recordCoordinatorCycle(out)
 	m.coordinator.logSlowAdmission("synchronous checkout mutation", 0, admission)
@@ -571,9 +580,15 @@ func (m *CheckoutMutation) Close() {
 	// republish — so a superseded receipt cannot publish even though it settles
 	// later.
 	m.settleReceipt()
+	refreshQueued, demandHeld := m.refreshQueued, m.byteDemandHeld
+	m.byteDemandHeld = false
+	var remaining int
+	if demandHeld {
+		remaining = m.coordinator.decrementByteDemand()
+	}
 	m.coordinator.cycleMu.Unlock()
-	if m.byteRelease != nil {
-		m.byteRelease()
+	if demandHeld && remaining == 0 {
+		m.coordinator.wakeAfterPhysicalDemand(refreshQueued)
 	}
 	m.coordinator.releaseSourceMutation()
 }
@@ -586,7 +601,7 @@ func (m *CheckoutMutation) validateCheckout(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	if !found || checkout.Incarnation != m.checkout.Incarnation || checkout.State != store_sqlite.CheckoutStateReady || checkout.EffectiveMode != store_sqlite.CheckoutModeAutomatic || checkout.DesiredMode != store_sqlite.CheckoutModeAutomatic || checkout.ActiveIntentTransitionID != "" || checkout.UnavailableSince != 0 || checkout.RemovalDetectedAt != 0 || !sameMutationRoot(checkout.RootPath, m.checkout.RootPath) {
+	if !found || !physicalCheckoutEligible(checkout, m.checkout.RootPath, m.checkout.Incarnation) {
 		return fmt.Errorf("%w: checkout identity or availability changed", ErrCheckoutMutationStale)
 	}
 	info, err := checkoutRootFileInfo(checkout.RootPath)
@@ -635,9 +650,6 @@ func (m *CheckoutMutation) validateSnapshot(ctx context.Context, since time.Time
 		return &checkoutMutationSampleFailure{err: fmt.Errorf("%w: sample checkout: %w", ErrCheckoutMutationStale, err)}
 	}
 	StampPublicationPhase(ctx, PublicationWriteSampled)
-	if m.byteAnchor != nil {
-		return m.checkByteAuthority(ctx, sample)
-	}
 	if err := c.checkRoutedSnapshot(ctx, m.route, sample); err != nil {
 		return err
 	}
@@ -745,6 +757,9 @@ func (c *CheckoutCoordinator) refuseStaleAdmission(ctx context.Context, expected
 	if _, err := c.checkRouteLayers(ctx, route); err != nil {
 		return err
 	}
+	if c.beforeAdmissionPrecheckSample != nil {
+		c.beforeAdmissionPrecheckSample()
+	}
 	sample, err := sampleMutationAdmission(ctx, c.sampler, time.Time{})
 	if err != nil {
 		// A deadline that runs out inside the git call is the caller's
@@ -755,7 +770,24 @@ func (c *CheckoutCoordinator) refuseStaleAdmission(ctx context.Context, expected
 		}
 		return &checkoutMutationSampleFailure{err: fmt.Errorf("%w: sample checkout: %w", ErrCheckoutMutationStale, err)}
 	}
-	return c.checkRoutedSnapshot(ctx, route, sample)
+	err = c.checkRoutedSnapshot(ctx, route, sample)
+	if errors.Is(err, ErrCheckoutMutationDiskMoved) && c.routeChangedSince(ctx, route) {
+		// The route was read before the sample, without the lock. The lock
+		// holder withdrew or republished it while the sample ran: an edit
+		// whose own write is the disk change. The tree is not stale against
+		// a stable route, so do not refuse here. Admission waits for the lock
+		// and checks the route again under it, and Prepare's sample stays the
+		// authority on the disk.
+		return nil
+	}
+	return err
+}
+
+// routeChangedSince reports whether the checkout's route is no longer before.
+// A failed read reports false and keeps the caller's refusal.
+func (c *CheckoutCoordinator) routeChangedSince(ctx context.Context, before store_sqlite.CheckoutRoute) bool {
+	current, found, err := c.catalog.GetCheckoutRoute(ctx, c.checkoutID)
+	return err == nil && (!found || current != before)
 }
 
 func checkoutMutationContext(ctx, lifetime context.Context) (context.Context, context.CancelFunc) {

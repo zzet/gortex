@@ -1,3 +1,5 @@
+//go:build !gortex_mcp_sharded || gortex_mcp_shard1
+
 package mcp
 
 import (
@@ -35,15 +37,6 @@ func TestContractAnalysisContextUsesSelectedRegistryAndKnownZero(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, reg, "certified empty attachment must remain distinguishable from missing analysis")
 	require.Empty(t, reg.All())
-}
-
-type failedContractAnalysisRegistry struct {
-	graph.Reader
-	failure error
-}
-
-func (r failedContractAnalysisRegistry) LoadContractRepoProjectionContext(context.Context, string) (graph.ContractFileProjection, error) {
-	return graph.ContractFileProjection{ScalarNodes: []*graph.Node{{ID: "partial", Kind: graph.KindContract}}}, r.failure
 }
 
 func TestContractAnalysisContextNeverFallsBackAfterSelectedReadFailure(t *testing.T) {

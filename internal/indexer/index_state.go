@@ -3,12 +3,14 @@ package indexer
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"time"
 
 	"go.uber.org/zap"
 
 	"github.com/zzet/gortex/internal/gitcmd"
 	"github.com/zzet/gortex/internal/graph"
+	"github.com/zzet/gortex/internal/killpoint"
 )
 
 // indexStateTarget names the store the per-repo counters are written to.
@@ -26,25 +28,79 @@ func (idx *Indexer) indexStateTarget(diskTarget graph.Store) graph.Store {
 	return idx.graph
 }
 
-// persistRepoIndexState records the per-repo freshness provenance. Callers:
-// a full (re)index at its end, and on the shadow path only after the drain
-// succeeds; an edit-delta pass for the payload generation it built;
-// reconcileRepoIndexState after an incremental reconcile; and the census,
-// which stores counts when none are stored. diskTarget is the durable
-// destination (the shadow's store or the edit delta's generation handle);
-// nil falls back to idx.graph.
+// persistRepoIndexState records the per-repo freshness provenance after work
+// that re-extracted only some files: an edit-delta pass for the payload
+// generation it built, reconcileRepoIndexState after an incremental
+// reconcile, and the census, which stores counts when none are stored. A
+// language whose stored extractor version differs from the running binary's
+// keeps its stored version, so the next whole-root pass still restages its
+// files (#2526). Writers that extracted every file use
+// persistFullRepoIndexState. diskTarget is the durable destination (the
+// shadow's store or the edit delta's generation handle); nil falls back to
+// idx.graph.
 // Backends without durable state (the in-memory graph) do not implement
 // RepoIndexStateWriter, so the write is skipped — exactly like the file-mtime
 // ledger.
 func (idx *Indexer) persistRepoIndexState(diskTarget graph.Store, rootAbs, workspaceFP string, nodes, edges int) {
+	idx.writeRepoIndexState(diskTarget, rootAbs, workspaceFP, nodes, edges, func() (graph.RepoIndexState, bool, error) {
+		r, ok := graph.Store(idx.graph).(graph.RepoIndexStateReader)
+		if !ok {
+			return graph.RepoIndexState{}, false, nil
+		}
+		return r.GetRepoIndexState(idx.repoPrefix)
+	})
+}
+
+// persistRepoIndexStateOver is persistRepoIndexState for a write whose
+// previous state the caller already read elsewhere than idx.graph: an edit
+// delta's generation carries the stale versions of the view it was built over.
+func (idx *Indexer) persistRepoIndexStateOver(prev graph.RepoIndexState, found bool, diskTarget graph.Store, rootAbs, workspaceFP string, nodes, edges int) {
+	idx.writeRepoIndexState(diskTarget, rootAbs, workspaceFP, nodes, edges, func() (graph.RepoIndexState, bool, error) {
+		return prev, found, nil
+	})
+}
+
+// persistFullRepoIndexState is persistRepoIndexState after the running binary
+// extracted every file — a full (re)index at its end, on the shadow path only
+// after the drain succeeds, or a whole-root pass that restaged every stale
+// language — so it records the current version of every extractor.
+func (idx *Indexer) persistFullRepoIndexState(diskTarget graph.Store, rootAbs, workspaceFP string, nodes, edges int) {
+	idx.writeRepoIndexState(diskTarget, rootAbs, workspaceFP, nodes, edges, nil)
+}
+
+// writeRepoIndexState records the freshness row. A nil prior records the
+// running binary's extractor versions; otherwise each language stale in the
+// state prior returns keeps its stored version.
+func (idx *Indexer) writeRepoIndexState(diskTarget graph.Store, rootAbs, workspaceFP string, nodes, edges int, prior func() (graph.RepoIndexState, bool, error)) {
 	target := idx.indexStateTarget(diskTarget)
 	w, ok := target.(graph.RepoIndexStateWriter)
 	if !ok {
 		return
 	}
+	st := idx.repoIndexStateFor(rootAbs, workspaceFP, nodes, edges)
+	if prior != nil {
+		prev, found, err := prior()
+		if err != nil {
+			// Stamping the current versions could hide a pending restage.
+			idx.logger.Warn("read repo index state failed; skipping the freshness write",
+				zap.String("repo", idx.repoPrefix), zap.Error(err))
+			return
+		}
+		if found {
+			st.ExtractorVersions = carryStaleExtractorVersions(prev.ExtractorVersions)
+		}
+	}
+	if err := w.SetRepoIndexState(st); err != nil {
+		idx.logger.Warn("persist repo index state failed",
+			zap.String("repo", idx.repoPrefix), zap.Error(err))
+	}
+}
+
+// repoIndexStateFor builds the freshness row a pass over rootAbs records.
+func (idx *Indexer) repoIndexStateFor(rootAbs, workspaceFP string, nodes, edges int) graph.RepoIndexState {
 	sha, dirty := idx.headAndDirty(rootAbs)
 	vers, _ := json.Marshal(extractorVersionsSnapshot())
-	st := graph.RepoIndexState{
+	return graph.RepoIndexState{
 		RepoPrefix:        idx.repoPrefix,
 		IndexedSHA:        sha,
 		Dirty:             dirty,
@@ -54,10 +110,31 @@ func (idx *Indexer) persistRepoIndexState(diskTarget graph.Store, rootAbs, works
 		EdgeCount:         edges,
 		ExtractorVersions: string(vers),
 	}
-	if err := w.SetRepoIndexState(st); err != nil {
-		idx.logger.Warn("persist repo index state failed",
-			zap.String("repo", idx.repoPrefix), zap.Error(err))
+}
+
+// publishFullIndexState is the freshness write at the end of a
+// whole-repository index. On a store that keeps work-outstanding records it
+// publishes in one transaction with them: the re-track record ends and the
+// passes a batch index deferred are recorded (work_outstanding.go). Unlike
+// persistRepoIndexState it returns a write that keeps failing after its
+// retries, because the record it leaves would make the next start re-track a
+// repository that indexed fine. Stores without the records, and derived
+// generations, keep the plain freshness write.
+func (idx *Indexer) publishFullIndexState(ctx context.Context, diskTarget graph.Store, rootAbs, workspaceFP string, nodes, edges int, deferred []string) error {
+	target := idx.indexStateTarget(diskTarget)
+	ws := idx.repoWorkStoreFor(target)
+	if ws == nil {
+		idx.persistFullRepoIndexState(diskTarget, rootAbs, workspaceFP, nodes, edges)
+		return nil
 	}
+	st := idx.repoIndexStateFor(rootAbs, workspaceFP, nodes, edges)
+	if err := publishRepoIndexStateRetrying(ctx, ws, st, deferred); err != nil {
+		return fmt.Errorf("indexer: publish index state for %s: %w", idx.repoPrefix, err)
+	}
+	// After the publish commits, before the post-publication steps listed in
+	// work_outstanding.go run.
+	killpoint.Reached("published")
+	return nil
 }
 
 // persistExtractorVersion advances one extraction-policy key without
@@ -107,7 +184,11 @@ func (idx *Indexer) persistExtractorVersion(lang string) {
 // last full index is preserved — the incremental reconcile diffs against
 // it but never rebuilds it. No-op on backends without durable index
 // state (the in-memory graph is not a RepoIndexStateWriter).
-func (idx *Indexer) reconcileRepoIndexState(ctx context.Context, rootAbs string) {
+//
+// versionsApplied says the pass restaged every file of every stale language,
+// so the current extractor versions are recorded; otherwise stale languages
+// keep their stored versions (persistRepoIndexState).
+func (idx *Indexer) reconcileRepoIndexState(ctx context.Context, rootAbs string, versionsApplied bool) {
 	prevFP := ""
 	if r, ok := graph.Store(idx.graph).(graph.RepoIndexStateReader); ok {
 		if prev, found, _ := r.GetRepoIndexState(idx.repoPrefix); found {
@@ -115,7 +196,11 @@ func (idx *Indexer) reconcileRepoIndexState(ctx context.Context, rootAbs string)
 		}
 	}
 	nodes, edges := idx.repoNodeEdgeCount()
-	idx.persistRepoIndexState(nil, rootAbs, prevFP, nodes, edges)
+	if versionsApplied {
+		idx.persistFullRepoIndexState(nil, rootAbs, prevFP, nodes, edges)
+	} else {
+		idx.persistRepoIndexState(nil, rootAbs, prevFP, nodes, edges)
+	}
 	// The per-commit / HEAD-move incremental path — git-watcher and poller
 	// both land here — reaches none of the other freshness call sites: it
 	// never drains a shadow and never runs the full pass that ends at the

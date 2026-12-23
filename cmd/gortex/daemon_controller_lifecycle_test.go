@@ -195,10 +195,11 @@ func TestControllerReloadDrivesTheCheckoutLifecycle(t *testing.T) {
 
 // reloadPayload is what the controller's reload reports over the socket.
 type reloadPayload struct {
-	Added     int `json:"added"`
-	Removed   int `json:"removed"`
-	Pending   int `json:"pending"`
-	Refreshed int `json:"refreshed"`
+	Added     int      `json:"added"`
+	Removed   int      `json:"removed"`
+	Pending   int      `json:"pending"`
+	Refreshed int      `json:"refreshed"`
+	Errors    []string `json:"errors"`
 }
 
 // reloadCounts drives the controller's reload and decodes what it reported.

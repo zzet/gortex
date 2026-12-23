@@ -1,8 +1,9 @@
+//go:build !gortex_mcp_sharded || gortex_mcp_shard2
+
 package mcp
 
 import (
 	"context"
-	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
@@ -11,12 +12,6 @@ import (
 	mcplib "github.com/mark3labs/mcp-go/mcp"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"go.uber.org/zap"
-
-	"github.com/zzet/gortex/internal/config"
-	"github.com/zzet/gortex/internal/graph"
-	"github.com/zzet/gortex/internal/indexer"
-	"github.com/zzet/gortex/internal/query"
 )
 
 func TestReplaceIdentifierAll(t *testing.T) {
@@ -122,51 +117,6 @@ func TestSplitLineTerminator(t *testing.T) {
 	assert.Equal(t, "x", body)
 	assert.Equal(t, "", term)
 }
-
-// setupRenameServer indexes a two-file repo where caller.go calls a symbol
-// defined in target.go, so a rename has to reach across files.
-func setupRenameServer(t *testing.T, targetSrc, callerSrc string) (*Server, string) {
-	t.Helper()
-	dir := t.TempDir()
-	require.NoError(t, os.WriteFile(filepath.Join(dir, "target.go"), []byte(targetSrc), 0o644))
-	require.NoError(t, os.WriteFile(filepath.Join(dir, "caller.go"), []byte(callerSrc), 0o644))
-
-	g := graph.New()
-	reg := testRegistry()
-	cfg := config.Default()
-	idx := indexer.New(g, reg, cfg.Index, zap.NewNop())
-	_, err := idx.Index(dir)
-	require.NoError(t, err)
-	idx.ResolveAll()
-
-	eng := query.NewEngine(g)
-	srv := NewServer(eng, g, idx, nil, zap.NewNop(), nil)
-	srv.RunAnalysis()
-	return srv, dir
-}
-
-func decodeRenameResp(t *testing.T, res *mcplib.CallToolResult) map[string]any {
-	t.Helper()
-	require.False(t, res.IsError, "%v", res.Content)
-	require.NotEmpty(t, res.Content)
-	var resp map[string]any
-	require.NoError(t, json.Unmarshal([]byte(res.Content[0].(mcplib.TextContent).Text), &resp))
-	return resp
-}
-
-const renameTargetSrc = `package main
-
-func Target() string {
-	return "t"
-}
-`
-
-const renameCallerSrc = `package main
-
-func Caller() string {
-	return Target()
-}
-`
 
 // TestRenameSymbol_AppliesToDisk is the regression test for issue #463:
 // rename_symbol returned an edit list and wrote nothing.

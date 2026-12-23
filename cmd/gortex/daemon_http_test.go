@@ -7,17 +7,17 @@ import "testing"
 // externally reachable address.
 func TestIsLocalhostBind(t *testing.T) {
 	cases := map[string]bool{
-		"127.0.0.1":      true,
-		"::1":            true,
-		"localhost":      true,
-		"127.0.0.1:7411": true,
-		"localhost:7411": true,
-		"[::1]:7411":     true,
-		"127.0.0.2:80":   true, // 127.0.0.0/8 is loopback
-		"0.0.0.0:7411":   false,
-		":7411":          false, // wildcard bind = all interfaces
-		"0.0.0.0":        false,
-		"192.168.1.5:80": false,
+		"127.0.0.1":       true,
+		"::1":             true,
+		"localhost":       true,
+		"127.0.0.1:7411":  true,
+		"localhost:7411":  true,
+		"[::1]:7411":      true,
+		"127.0.0.2:80":    true, // 127.0.0.0/8 is loopback
+		"0.0.0.0:7411":    false,
+		":7411":           false, // wildcard bind = all interfaces
+		"0.0.0.0":         false,
+		"192.168.1.5:80":  false,
 		"example.com:443": false,
 	}
 	for bind, want := range cases {

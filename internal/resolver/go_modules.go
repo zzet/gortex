@@ -5,7 +5,10 @@ import (
 	"strings"
 
 	"github.com/zzet/gortex/internal/graph"
+	"go.uber.org/zap"
 )
+
+const goSelectorMeta = "go_selector"
 
 // SetGoModules supplies root go.mod identities keyed by tracked repository
 // prefix. Graph paths are relative to these roots, not to the module name.
@@ -99,10 +102,10 @@ func (r *Resolver) resolveGoModuleExtern(e *graph.Edge, importPath, callerRepo s
 	}
 	replacement, replaced := goModuleReplacementFor(r.goModuleReplacements, callerRepo, importPath)
 	match := goModulePreciseLocal(r.goModules, importPath, candidates, callerRepo, replacement.Directory)
-	if match == nil && replaced {
+	if match.node == nil && replaced {
 		return false
 	}
-	if match == nil && r.pendingGoModuleExtern(e) {
+	if match.node == nil && r.pendingGoModuleExtern(e) {
 		var remote []*graph.Node
 		for _, candidate := range candidates {
 			if candidate.RepoPrefix != callerRepo {
@@ -111,46 +114,100 @@ func (r *Resolver) resolveGoModuleExtern(e *graph.Edge, importPath, callerRepo s
 		}
 		match = goModuleCandidate(r.goModules, importPath, remote,
 			callerRepo, candidateWorkspaceID(r.cachedGetNode(e.From)), r.crossWorkspaceLookup)
-	} else if match == nil {
+	} else if match.node == nil {
 		match = goModuleCandidate(r.goModules, importPath, candidates,
 			callerRepo, candidateWorkspaceID(r.cachedGetNode(e.From)), r.crossWorkspaceLookup)
 	}
-	if match == nil {
+	if match.node == nil {
 		return false
 	}
-	bindGoModuleEdge(e, match, callerRepo, r.goModules[callerRepo], r.goModuleReplacements)
+	bindGoModuleEdge(e, match.node, match.proven, callerRepo, r.goModules[callerRepo], r.goModuleReplacements)
 	stats.Resolved++
 	return true
 }
 
-func goModulePreciseLocal(modules map[string]string, importPath string, candidates []*graph.Node, callerRepo, replacementDir string) *graph.Node {
+// goModuleMatch carries the selected declaration together with whether the
+// selection proved a package-level identity: an unambiguous exact own-module
+// package selector landing on a valid package-level declaration. Replacement,
+// suffix, duplicate, and cross-module matches can still bind, but never rise
+// above their earned tier.
+type goModuleMatch struct {
+	node   *graph.Node
+	proven bool
+}
+
+func goPackageLevelKind(k graph.NodeKind) bool {
+	switch k {
+	case graph.KindFunction, graph.KindType, graph.KindInterface:
+		return true
+	}
+	return false
+}
+
+func pickGoModuleCandidate(current, candidate *graph.Node) *graph.Node {
+	if current == nil || candidate.ID < current.ID {
+		return candidate
+	}
+	return current
+}
+
+func goModulePreciseLocal(modules map[string]string, importPath string, candidates []*graph.Node, callerRepo, replacementDir string) goModuleMatch {
 	ownModule := modules[callerRepo]
 	ownDir := ""
-	if ownModule != "" && (importPath == ownModule || strings.HasPrefix(importPath, ownModule+"/")) {
-		ownDir = callerRepo + strings.TrimPrefix(importPath, ownModule)
+	ownSelector := ownModule != "" && (importPath == ownModule || strings.HasPrefix(importPath, ownModule+"/"))
+	if ownSelector {
+		rel := strings.TrimPrefix(importPath, ownModule)
+		switch {
+		case rel == "":
+			ownDir = callerRepo
+		case callerRepo == "":
+			ownDir = strings.TrimPrefix(rel, "/")
+		default:
+			if !strings.HasPrefix(rel, "/") {
+				rel = "/" + rel
+			}
+			ownDir = callerRepo + rel
+		}
 	}
-	// Only precise same-repo forms outrank a tracked module identity.
+	var exact, fallback *graph.Node
+	exactCount := 0
+	// Only precise same-repo forms outrank a tracked module identity. Methods
+	// are not package-level declarations: a package selector cannot name one.
 	for _, c := range candidates {
-		if c.RepoPrefix != callerRepo || (c.Language != "" && c.Language != "go") ||
-			(c.Kind != graph.KindFunction && c.Kind != graph.KindMethod && c.Kind != graph.KindType && c.Kind != graph.KindInterface) {
+		if c == nil || c.RepoPrefix != callerRepo || (c.Language != "" && c.Language != "go") || !goPackageLevelKind(c.Kind) {
 			continue
 		}
 		dir := filePathDir(c.FilePath)
 		if replacementDir != "" {
 			if dir == replacementDir {
-				return c
+				fallback = pickGoModuleCandidate(fallback, c)
 			}
 			continue
 		}
-		if dir == ownDir || dir == importPath || strings.HasSuffix(dir, "/"+importPath) {
-			return c
+		if ownSelector && dir == ownDir {
+			if exact == nil || c.ID != exact.ID {
+				exactCount++
+			}
+			exact = pickGoModuleCandidate(exact, c)
+			continue
+		}
+		// Legacy same-repo directory hints remain a fallback selection, never
+		// proof of package identity.
+		if dir == importPath || strings.HasSuffix(dir, "/"+importPath) {
+			fallback = pickGoModuleCandidate(fallback, c)
 		}
 	}
-	return nil
+	if exact != nil {
+		return goModuleMatch{node: exact, proven: exactCount == 1}
+	}
+	if fallback != nil {
+		return goModuleMatch{node: fallback}
+	}
+	return goModuleMatch{}
 }
 
-func goModuleCandidate(modules map[string]string, importPath string, candidates []*graph.Node, callerRepo, sourceWS string, lookup CrossWorkspaceDepLookup) *graph.Node {
-	if match := goModulePreciseLocal(modules, importPath, candidates, callerRepo, ""); match != nil {
+func goModuleCandidate(modules map[string]string, importPath string, candidates []*graph.Node, callerRepo, sourceWS string, lookup CrossWorkspaceDepLookup) goModuleMatch {
+	if match := goModulePreciseLocal(modules, importPath, candidates, callerRepo, ""); match.node != nil {
 		return match
 	}
 	var match *graph.Node
@@ -190,12 +247,24 @@ func goModuleCandidate(modules map[string]string, importPath string, candidates 
 		}
 	}
 	if ambiguous {
-		return nil
+		return goModuleMatch{}
 	}
-	return match
+	return goModuleMatch{node: match}
 }
 
-func bindGoModuleEdge(e *graph.Edge, match *graph.Node, callerRepo, ownModule string, replacements map[string][]GoModuleReplacement) {
+func goModuleProvenanceStronger(kind graph.EdgeKind, meta map[string]any, origin string, confidence float64, thanOrigin string, thanConfidence float64) bool {
+	a := graph.OriginRank(graph.EffectiveOriginFor(kind, origin, confidence, meta))
+	b := graph.OriginRank(graph.EffectiveOriginFor(kind, thanOrigin, thanConfidence, meta))
+	if a != b {
+		return a > b
+	}
+	return confidence > thanConfidence
+}
+
+func bindGoModuleEdge(e *graph.Edge, match *graph.Node, proven bool, callerRepo, ownModule string, replacements map[string][]GoModuleReplacement) {
+	oldTo := e.To
+	oldOrigin, oldConfidence, oldLabel, oldTier := e.Origin, e.Confidence, e.ConfidenceLabel, e.Tier
+	hadStash := graph.HasRestubProvenance(e)
 	e.CrossRepo = callerRepo != "" && match.RepoPrefix != "" && match.RepoPrefix != callerRepo
 	// Only foreign or replacement bindings depend on a module-map recheck.
 	spec := goModuleEdgeSpec(e)
@@ -210,19 +279,75 @@ func bindGoModuleEdge(e *graph.Edge, match *graph.Node, callerRepo, ownModule st
 			}
 			e.Meta["go_import"] = spec
 		}
+		// Preserve the package-qualified selector behind a proven same-repo
+		// binding. Eviction restubs the edge to a bare unresolved name; the
+		// genuine import path must survive so restoring the provider can
+		// re-enter the module binder and earn the same proof as a cold index.
+		if proven && !e.CrossRepo && !replaced {
+			if e.Meta == nil {
+				e.Meta = make(map[string]any)
+			}
+			e.Meta[goSelectorMeta] = spec
+		} else if e.Meta != nil {
+			delete(e.Meta, goSelectorMeta)
+		}
 	}
 	e.To = match.ID
-	if e.CrossRepo {
+	e.Tier = ""
+	switch {
+	case proven && !e.CrossRepo:
+		e.Confidence = 0.9
+		// Keep the same wire shape as the clean-index import-evidence path:
+		// confidence 0.9 and ast_resolved, without a stale extracted label.
+		e.ConfidenceLabel = ""
+		e.Origin = graph.OriginASTResolved
+	case e.CrossRepo:
 		e.Confidence = 0.6
 		e.ConfidenceLabel = graph.ConfidenceLabelFor(e.Kind, e.Confidence)
 		e.Origin = graph.OriginASTInferred
-	} else {
+	default:
 		e.Confidence = 0
 		e.ConfidenceLabel = ""
 		e.Origin = ""
 	}
 	clearEdgeTerminal(e)
-	graph.RestoreRestubProvenance(e)
+	if hadStash {
+		graph.RestoreRestubProvenance(e)
+	} else if match.ID == oldTo && goModuleProvenanceStronger(e.Kind, e.Meta, oldOrigin, oldConfidence, e.Origin, e.Confidence) {
+		// An idempotent same-target rebind must not demote stronger live
+		// evidence (for example an LSP-confirmed edge). A changed target
+		// never enters this branch, so stale provenance never transfers.
+		e.Origin = oldOrigin
+		e.Confidence = oldConfidence
+		e.ConfidenceLabel = oldLabel
+		e.Tier = oldTier
+	}
+}
+
+func (r *Resolver) tryResolvePreservedGoSelector(e *graph.Edge, funcName string, stats *ResolveStats) bool {
+	if e == nil || e.Meta == nil || !strings.HasSuffix(e.FilePath, ".go") {
+		return false
+	}
+	spec, _ := e.Meta[goSelectorMeta].(string)
+	sep := strings.LastIndex(spec, "::")
+	if sep < 0 || spec[sep+2:] != funcName {
+		return false
+	}
+	importPath := spec[:sep]
+	candidates, err := r.cachedFindExternNodesByName(funcName, e)
+	if err != nil {
+		r.logger.Warn("resolver: preserved Go selector candidate lookup failed",
+			zap.String("selector", spec), zap.Error(err))
+		return false
+	}
+	probe := *e
+	probe.To = graph.UnresolvedMarker + "extern::" + spec
+	gate := r.goImportGateForEdge(&probe, importPath)
+	if !r.resolveGoModuleExtern(&probe, importPath, r.callerRepoPrefix(e), gate.filterNodes(candidates), stats) {
+		return false
+	}
+	*e = probe
+	return true
 }
 
 // Index module paths once per snapshot; import lookups depend only on path depth.

@@ -1,3 +1,5 @@
+//go:build !gortex_mcp_sharded || gortex_mcp_shard2
+
 package mcp
 
 import (
@@ -10,16 +12,10 @@ import (
 
 	"github.com/mark3labs/mcp-go/mcp"
 	"github.com/stretchr/testify/require"
-	"go.uber.org/zap"
 
-	"github.com/zzet/gortex/internal/config"
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/graphview"
-	"github.com/zzet/gortex/internal/indexer"
-	"github.com/zzet/gortex/internal/parser"
-	"github.com/zzet/gortex/internal/parser/languages"
 	"github.com/zzet/gortex/internal/query"
-	"github.com/zzet/gortex/internal/search"
 	"github.com/zzet/gortex/internal/textsafe"
 )
 
@@ -54,19 +50,6 @@ func newTestTargetsServer(t *testing.T) *Server {
 	}
 }
 
-func testTargetsText(t *testing.T, s *Server, args map[string]any) string {
-	t.Helper()
-	req := mcp.CallToolRequest{}
-	req.Params.Arguments = args
-	res, err := s.handleGetTestTargets(context.Background(), req)
-	require.NoError(t, err)
-	require.NotNil(t, res)
-	require.False(t, res.IsError)
-	tc, ok := res.Content[0].(mcp.TextContent)
-	require.True(t, ok)
-	return tc.Text
-}
-
 // TestGetTestTargets_CompactIsText is the regression test for the Stop hook's
 // raw-JSON leak: the tool has always been asked for compact:true and, before
 // the compact branch existed, silently answered with a JSON payload.
@@ -88,7 +71,7 @@ func TestGetTestTargets_CompactIsText(t *testing.T) {
 	for _, want := range []string{
 		"pkg/a_test.go TestAlpha TestZeta", // one line per file, functions sorted
 		"pkg/b_test.go TestBeta",
-		"uncovered: pkg/u.go::Uncovered",
+		"without static links: pkg/u.go::Uncovered",
 	} {
 		if !strings.Contains(out, want) {
 			t.Errorf("compact output missing %q\n---\n%s", want, out)
@@ -120,12 +103,11 @@ func TestGetTestTargets_CompactNoTargets(t *testing.T) {
 		"ids":     "pkg/u.go::Uncovered",
 		"compact": true,
 	})
-	if !strings.HasPrefix(out, "no test targets found\n") {
+	if !strings.HasPrefix(out, "no statically linked tests found\n") {
 		t.Errorf("expected the no-targets sentinel to lead the output, got:\n%s", out)
 	}
-	// The uncovered list still rides along — "nothing covers your change" is
-	// the actionable signal, not a reason to say nothing.
-	if !strings.Contains(out, "uncovered: pkg/u.go::Uncovered") {
+	// Keep the IDs with no static link visible alongside the sentinel.
+	if !strings.Contains(out, "without static links: pkg/u.go::Uncovered") {
 		t.Errorf("expected the uncovered list alongside the sentinel:\n%s", out)
 	}
 }
@@ -136,6 +118,11 @@ func TestGetTestTargets_CompactNoTargets(t *testing.T) {
 // lone-tracked-repo → session cwd, so a cwd-derived label can name a repo the
 // diff never touched.
 func TestDetectChanges_EchoesMeasuredScope(t *testing.T) {
+	dir := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "README.md"), []byte("scope\n"), 0o644))
+	initCleanGitRepo(t, dir)
+	t.Chdir(dir)
+
 	g := graph.New()
 	s := &Server{
 		graph:   g,
@@ -177,6 +164,10 @@ func TestGetTestTargets_JSONShapeUnchanged(t *testing.T) {
 	if err := json.Unmarshal([]byte(out), &payload); err != nil {
 		t.Fatalf("non-compact output must stay JSON: %v\n%s", err, out)
 	}
+	var fields map[string]json.RawMessage
+	require.NoError(t, json.Unmarshal([]byte(out), &fields))
+	require.NotContains(t, fields, "inferred_candidates")
+	require.NotContains(t, fields, "inferred_run_commands")
 	require.Len(t, payload.TestTargets, 2)
 	// Sorting applies to the JSON path too — it was nondeterministic before.
 	require.Equal(t, "pkg/a_test.go", payload.TestTargets[0].File)
@@ -201,7 +192,7 @@ func TestGetTestTargetsIndirectRustTests(t *testing.T) {
 	}
 
 	out := testTargetsText(t, s, map[string]any{"ids": seed, "depth": 8})
-	require.Contains(t, out, "1/1 changed symbols have test coverage")
+	require.Contains(t, out, "1/1 changed symbols have statically linked tests")
 	require.Contains(t, out, "repro/tests/controls.rs")
 	require.Contains(t, out, "integration_calls_cleanup")
 	require.Contains(t, out, "inline_calls_cleanup")
@@ -227,48 +218,6 @@ func TestGetTestTargetsDirectAndIndirectTests(t *testing.T) {
 	require.Contains(t, out, "pkg/s_test.go")
 	require.Contains(t, out, "pkg/app_test.go")
 	require.Contains(t, out, "TestGreet")
-}
-
-// newNestedModuleTestTargetsServer indexes one repo under the prefix "demo"
-// whose Go module sits in go/, below the repo root. Graph paths then carry a
-// prefix that is no directory on disk, and the repo root holds no go.mod.
-func newNestedModuleTestTargetsServer(t *testing.T) (*Server, string) {
-	t.Helper()
-	dir := filepath.Join(t.TempDir(), "checkout")
-	pkgDir := filepath.Join(dir, "go", "internal", "service")
-	require.NoError(t, os.MkdirAll(pkgDir, 0o755))
-	for path, body := range map[string]string{
-		filepath.Join(dir, "go", "go.mod"):         "module example.com/demo\n\ngo 1.26\n",
-		filepath.Join(pkgDir, "service.go"):        "package service\n\nfunc Run() int { return 1 }\n",
-		filepath.Join(pkgDir, "service_test.go"):   "package service\n\nimport \"testing\"\n\nfunc TestService(t *testing.T) {\n\tif Run() != 1 {\n\t\tt.Fatal(\"unexpected\")\n\t}\n}\n\nfunc TestServiceAgain(t *testing.T) {\n\t_ = Run()\n}\n",
-		filepath.Join(pkgDir, "unrelated_test.go"): "package service\n\nimport \"testing\"\n\nfunc TestUnrelated(t *testing.T) {}\n",
-	} {
-		require.NoError(t, os.WriteFile(path, []byte(body), 0o644))
-	}
-
-	tmpCfg := filepath.Join(t.TempDir(), "config.yaml")
-	gc := &config.GlobalConfig{
-		Repos: []config.RepoEntry{{Path: dir, Name: "demo"}},
-	}
-	gc.SetConfigPath(tmpCfg)
-	require.NoError(t, gc.Save())
-	cm, err := config.NewConfigManager(tmpCfg)
-	require.NoError(t, err)
-
-	reg := parser.NewRegistry()
-	reg.Register(languages.NewGoExtractor())
-	g := graph.New()
-	mi := indexer.NewMultiIndexer(g, reg, search.NewNull(), cm, zap.NewNop())
-	for _, entry := range cm.Global().ReposSnapshot() {
-		_, err := mi.TrackRepoCtx(context.Background(), entry)
-		require.NoError(t, err)
-	}
-
-	srv := NewServer(query.NewEngine(g), g, nil, nil, zap.NewNop(), nil, MultiRepoOptions{
-		ConfigManager: cm,
-		MultiIndexer:  mi,
-	})
-	return srv, dir
 }
 
 // TestGetTestTargets_RunCommandUsesPackageDirectory covers a repo indexed

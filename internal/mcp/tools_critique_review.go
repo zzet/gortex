@@ -40,6 +40,7 @@ func (s *Server) registerCritiqueReviewTool() {
 			mcp.WithNumber("max_tokens", mcp.Description("Cap the critique LLM request at approximately this many tokens (default 1500).")),
 			mcp.WithString("format", mcp.Description("Output format: json (default), gcx (GCX1 compact wire format), or toon")),
 			mcp.WithNumber("max_bytes", mcp.Description("Cap the marshaled response at this many bytes. The longest list is trimmed; truncation metadata rides on the response. Omit for no cap.")),
+			withScopeParams("project", "ref", "workspace"),
 		),
 		s.handleCritiqueReview,
 	)

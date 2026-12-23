@@ -13,7 +13,7 @@ import (
 // in the daemon, and an embedded `gortex mcp`, which runs with its MCP
 // client's environment, ignores them.
 func TestTrustEnvironmentOnlyInDaemon(t *testing.T) {
-	useHelper(t, helperCat, 0)
+	useHelper(t, helperLSPGraceful, 0)
 	for _, env := range []string{allTrustEnvName, swiftTrustEnvName} {
 		t.Run(env, func(t *testing.T) {
 			clearBuildTrustEnv(t)
@@ -50,7 +50,7 @@ func TestTrustEnvironmentOnlyInDaemon(t *testing.T) {
 // working directory, directly or through a symbolic link — trusts nothing. A
 // user config elsewhere still does.
 func TestUserConfigInsideRepositoryGrantsNoTrust(t *testing.T) {
-	useHelper(t, helperCat, 0)
+	useHelper(t, helperLSPGraceful, 0)
 	files := map[string]string{"Package.swift": testManifest, "Sources/App/a.swift": testSource}
 	trustAll := []byte("lsp:\n  build_trust:\n    global: [all]\n")
 	// configAt points XDG_CONFIG_HOME at xdg and writes a config trusting

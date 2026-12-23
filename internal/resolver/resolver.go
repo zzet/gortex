@@ -381,6 +381,7 @@ type Resolver struct {
 	logger                      *zap.Logger
 	dirIndex                    map[string][]graph.FileNodeIdentity
 	lastDirIndex                map[string][]graph.FileNodeIdentity
+	neluaByBase                 map[string][]graph.FileNodeIdentity
 	buildPendingDirIndex        func()
 	// OnComputeDone, when set, fires once per ResolveAll immediately after
 	// the parallel compute loop has committed — BEFORE the deferred LSP
@@ -3408,10 +3409,12 @@ func (r *Resolver) scopedFiles() []string {
 //   - lastDirIndex keys on the last path component of that directory
 //     so an import of "logger" matches any file under .../logger/.
 func (r *Resolver) buildDirIndexes() {
+	r.neluaByBase = nil
 	r.dirIndex = make(map[string][]graph.FileNodeIdentity, 128)
 	r.lastDirIndex = make(map[string][]graph.FileNodeIdentity, 128)
 	for file := range graph.FileNodeIdentitiesSeq(r.graph, nil) {
 		dir := filePathDir(file.FilePath)
+		r.indexNeluaModule(file)
 		r.dirIndex[dir] = append(r.dirIndex[dir], file)
 		last := lastPathComponent(dir)
 		if last != "" && last != dir {
@@ -3430,6 +3433,7 @@ func (r *Resolver) buildDirIndexes() {
 func (r *Resolver) clearDirIndexes() {
 	r.dirIndex = nil
 	r.lastDirIndex = nil
+	r.neluaByBase = nil
 	r.buildPendingDirIndex = nil
 	r.receiverTypeIdxByDir = nil
 }
@@ -5495,12 +5499,15 @@ func releaseResolverClone(clone *graph.Edge) {
 // calls edge itself refuses). The tests layer follows its calls edge; the
 // resolver never binds it.
 func resolutionExempt(e *graph.Edge) bool {
-	return e != nil && e.Kind == graph.EdgeTests
+	return e != nil && (e.Kind == graph.EdgeTests || (e.Kind == graph.EdgeCalls && e.Meta != nil && e.Meta["via"] == storeFactoryVia))
 }
 
 func (r *Resolver) resolveEdge(e *graph.Edge, stats *ResolveStats) (oldTo string, changed bool) {
 	oldTo = e.To
 	if resolutionExempt(e) {
+		if stats != nil && graph.IsUnresolvedTarget(e.To) {
+			stats.Unresolved++
+		}
 		return oldTo, false
 	}
 	// Resolution processes the edge now, whichever path binds it or leaves
@@ -5558,6 +5565,9 @@ func (r *Resolver) resolveEdge(e *graph.Edge, stats *ResolveStats) (oldTo string
 	}
 
 	switch {
+	case r.tryResolvePreservedGoSelector(e, target, stats):
+		// A proven same-module selector restored from restub metadata re-enters
+		// the module binder with the same proof a cold index records.
 	case e.Kind == graph.EdgeCalls && phpEdgeMetaString(e, "eloquent_model") != "" && r.resolvePHPDeclaredStatic(e, stats):
 		// A PHP class's declared method wins over the Eloquent shortcut.
 	case strings.HasPrefix(target, "grpc::"):
@@ -5657,7 +5667,7 @@ func (r *Resolver) resolveEdge(e *graph.Edge, stats *ResolveStats) (oldTo string
 		// function/method passes would miss because they only accept
 		// method/function candidates.
 		r.resolveTokenRef(e, target, stats)
-	case e.Kind == graph.EdgeReferences && strings.HasSuffix(e.FilePath, ".vue") && e.Meta["template"] == true:
+	case e.Kind == graph.EdgeReferences && ((strings.HasSuffix(e.FilePath, ".vue") && e.Meta["template"] == true) || e.Meta["ref_context"] == "vue_import"):
 		if !r.resolveVueTemplateImport(e, target, stats) {
 			r.resolveTypeOrFunc(e, target, stats)
 		}
@@ -5923,6 +5933,18 @@ func (r *Resolver) resolveImport(e *graph.Edge, importPath string, stats *Resolv
 		stats.Unresolved++
 		return
 	}
+	if isNeluaRequire(e) {
+		// Resolve before the call guard builds its import closure, including
+		// on incremental saves where no whole-graph Lua pass runs.
+		r.ensurePendingDirIndex()
+		if target := r.resolveNeluaRequire(e.From, r.callerRepoPrefix(e), importPath); target != "" {
+			e.To, e.Origin = target, graph.OriginASTResolved
+			stats.Resolved++
+		} else {
+			stats.Unresolved++
+		}
+		return
+	}
 	if isLuaRequireEdge(e) {
 		// resolveLuaRequires owns this one; see the note on the helper.
 		stats.Unresolved++
@@ -6186,6 +6208,22 @@ func (r *Resolver) resolveImport(e *graph.Edge, importPath string, stats *Resolv
 		stats.Resolved++
 		return
 	}
+	// Scoped directory indexes omit foreign repositories. This probe only
+	// covers a crate at a tracked repo root whose prefix equals the import
+	// name. Other layouts continue through the usual import resolution.
+	if callerRepo != "" && callerRepo != importPath && (e.Meta["extern_crate"] == true || e.Meta["rust_source_use_path"] == importPath) {
+		manifest := r.requireGetNode(importPath + "/Cargo.toml")
+		if manifest != nil && manifest.RepoPrefix == importPath && manifest.Meta["cargo_library_name"] != nil {
+			if !r.externWorkspaceEligible(e, manifest, importPath) {
+				e.To = "external::" + importPath
+				stats.External++
+				return
+			}
+			e.To, e.CrossRepo = manifest.ID, true
+			stats.Resolved++
+			return
+		}
+	}
 	if crossRepoFound {
 		to := crossRepoFile.ID
 		if bareJSTS && bareSym != "" {
@@ -6252,6 +6290,23 @@ func (r *Resolver) resolveImport(e *graph.Edge, importPath string, stats *Resolv
 	stats.External++
 }
 
+// stampLocalFunctionPick assigns provenance for a bare-name local pick. A
+// unique direct call is structurally grounded; an ambiguous pick is a known
+// name match; a unique non-call (for example a function value read) stays
+// unstamped so indeterminate evidence is not promoted by name uniqueness.
+func stampLocalFunctionPick(e *graph.Edge, count int) {
+	if e == nil || e.Origin != "" {
+		return
+	}
+	switch {
+	case count > 1:
+		e.Origin = graph.OriginTextMatched
+	case count == 1 && e.Kind == graph.EdgeCalls:
+		e.Origin = graph.OriginASTResolved
+		e.Confidence = 0.9
+	}
+}
+
 func (r *Resolver) resolveFunctionCall(e *graph.Edge, funcName string, stats *ResolveStats) {
 	// A restubbed C# using-static bind keeps its tag through the restub;
 	// the tier re-stamps it on a rebind, and nothing else may inherit it.
@@ -6290,7 +6345,8 @@ func (r *Resolver) resolveFunctionCall(e *graph.Edge, funcName string, stats *Re
 	}
 	callerRepo := r.callerRepoPrefix(e)
 	candidates := withoutReExportForwarders(r.cachedFindNodesByNameInRepoForEdge(funcName, callerRepo, e))
-	if e.Kind == graph.EdgeCalls && e.Meta["rust_bare_call"] == true {
+	rustBare := e.Kind == graph.EdgeCalls && e.Meta["rust_bare_call"] == true
+	if rustBare {
 		// Rust associated items need a receiver or a qualified path.
 		// A parsed bare name never proves a same-named impl method.
 		var functions []*graph.Node
@@ -6417,21 +6473,22 @@ func (r *Resolver) resolveFunctionCall(e *graph.Edge, funcName string, stats *Re
 			sameFileCount++
 		}
 	}
+	// Sibling Rust files are distinct modules. A named import also
+	// outranks a single unrelated function in a neighbouring file.
+	if rustBare && sameFileCount != 1 && (len(candidates) > 1 || r.rustImportedName(e.FilePath, funcName)) {
+		stats.Unresolved++
+		return
+	}
 	if sameFile != nil {
 		e.To = sameFile.ID
-		// A bare-name call to the sole same-file definition is structurally
-		// unambiguous — grammar-grounded, no type system needed — so stamp it
-		// ast_resolved rather than leaving it to backfill to the name-only
-		// tier that find_usages suppresses by default. This is what keeps a
-		// freshly-added same-file call site (the common edit) visible instead
-		// of silently hidden. Two same-name same-file definitions (a func and
-		// a method sharing a name) stay untagged so suppression can still drop
-		// the ambiguous pick. Only genuine call edges are promoted; bare-value
-		// reads (cobra RunE wire-ups) keep the heuristic tier.
-		if sameFileCount == 1 && e.Kind == graph.EdgeCalls && e.Origin == "" {
-			e.Origin = graph.OriginASTResolved
-			e.Confidence = 0.9
-		}
+		// A unique direct call to the sole same-file definition is
+		// grammar-grounded and structurally unambiguous, so stamp
+		// ast_resolved to keep a fresh local call visible. Ambiguous picks
+		// become known suppressible name matches. A unique bare function
+		// value stays unstamped: the extractor saw a value read, not a
+		// direct call, so uniqueness alone must not promote it to confirmed
+		// or inferred provenance.
+		stampLocalFunctionPick(e, sameFileCount)
 		stats.Resolved++
 		return
 	}
@@ -6453,13 +6510,13 @@ func (r *Resolver) resolveFunctionCall(e *graph.Edge, funcName string, stats *Re
 		return
 	}
 
-	// Prefer same-package (same directory) match. When exactly one
-	// same-package function/method carries this name, a bare-name call to the
-	// sole same-package definition is structurally unambiguous, so stamp it
+	// Prefer same-package (same directory) match. A unique direct call to the
+	// sole same-package definition is structurally unambiguous and gets
 	// ast_resolved (same rationale as the same-file pick above). Multiple
-	// same-name same-package candidates stay untagged so redundant-text
-	// suppression can still drop them. Method-name fan-out (x.Get()) never
-	// reaches here — it resolves in resolveMethodCall and stays text_matched,
+	// same-name same-package candidates become known suppressible
+	// text_matched picks. A unique bare function value stays unstamped, like
+	// the same-file value read. Method-name fan-out (x.Get()) never reaches
+	// here — it resolves in resolveMethodCall and stays text_matched,
 	// preserving that precision guard.
 	callerDir := r.dirFor(e.FilePath)
 	var samePkg *graph.Node
@@ -6478,10 +6535,7 @@ func (r *Resolver) resolveFunctionCall(e *graph.Edge, funcName string, stats *Re
 	}
 	if samePkg != nil {
 		e.To = samePkg.ID
-		if samePkgCount == 1 && e.Kind == graph.EdgeCalls && e.Origin == "" {
-			e.Origin = graph.OriginASTResolved
-			e.Confidence = 0.9
-		}
+		stampLocalFunctionPick(e, samePkgCount)
 		stats.Resolved++
 		return
 	}
@@ -6491,7 +6545,9 @@ func (r *Resolver) resolveFunctionCall(e *graph.Edge, funcName string, stats *Re
 	// — the weakest tier — so the redundant-text suppression drops it when a
 	// language server later confirms the real target, and the cross-package
 	// guard can revert it when unreachable. Same-file / same-directory picks
-	// above stay untagged (structural locality evidence) and survive.
+	// above use stampLocalFunctionPick: unique calls are ast_resolved,
+	// ambiguous picks are text_matched, and unique bare function values
+	// remain unstamped indeterminate evidence.
 	for _, c := range candidates {
 		if csharpMember && isCSharpExtension(c) {
 			continue
@@ -6603,6 +6659,13 @@ func pickTopLevelValueCallee(candidates []*graph.Node, funcName, callerDir strin
 // genuine cross-repo case with import-reachability evidence.
 func (r *Resolver) resolveTypeOrFunc(e *graph.Edge, name string, stats *ResolveStats) {
 	callerRepo := r.callerRepoPrefix(e)
+	if e.Kind == graph.EdgeInstantiates {
+		if target := r.imbaImportedType(e.FilePath, name); target != nil && target.RepoPrefix == callerRepo {
+			e.To = target.ID
+			stats.Resolved++
+			return
+		}
+	}
 	candidates, aliased := r.phpAliasTypeCandidates(e, name, callerRepo)
 	if !aliased {
 		candidates = r.cachedFindNodesByNameInRepoForEdge(name, callerRepo, e)

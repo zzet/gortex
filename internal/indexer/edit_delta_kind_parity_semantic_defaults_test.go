@@ -1,3 +1,5 @@
+//go:build !gortex_indexer_sharded || gortex_indexer_shard2
+
 package indexer
 
 import (
@@ -5,7 +7,6 @@ import (
 	"testing"
 
 	"github.com/zzet/gortex/internal/graph"
-	"github.com/zzet/gortex/internal/semantic"
 )
 
 // The twin of TestKindParitySemantic with the settings the daemon starts
@@ -36,18 +37,4 @@ func TestKindParitySemanticProductDefaults(t *testing.T) {
 		t.Logf("semantic defaults depth %d/%s: %d nodes carry go/types stamps", out.DirtyChainDepth, edit.name, stamped)
 		view.Close()
 	}
-}
-
-// semanticChainFixtureProduct is semanticChainFixture without its three
-// overrides: the product's compiler load, the default admission floor and the
-// default compaction quiet period.
-func semanticChainFixtureProduct(t *testing.T, tree map[string]string) (*coordinatorFixture, *CheckoutCoordinator, *semantic.Manager) {
-	t.Helper()
-	mgr := goTypesManager(t)
-	f := newCoordinatorFixtureIndexedBy(t, tree, builderIndexSemantic(mgr))
-	builder := builderNewBuilder(f.store)
-	builder.Semantic = mgr
-	builder.wholeModuleCompilerLoad = false
-	c := f.inertCoordinator(t, CheckoutCoordinatorConfig{Builder: builder})
-	return f, c, mgr
 }

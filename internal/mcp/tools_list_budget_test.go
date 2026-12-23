@@ -1,3 +1,5 @@
+//go:build !gortex_mcp_sharded || gortex_mcp_shard2
+
 package mcp
 
 import (
@@ -55,8 +57,12 @@ func serializeToolsList(t *testing.T, preset, mode string) (int, []string) {
 // bounded `**` glob description landed on find_files / get_editing_context /
 // read_file (~194 bytes across the three). Measured core cost is 97440
 // bytes; the rounded margin stays below 1%.
+//
+// Re-based 97500 → 98200 when the tools that honour the scope keys and
+// compact declared them (#2289, ~625 bytes across core). Measured core cost
+// is 98104 bytes; the rounded margin stays below 1%.
 const (
-	corePresetBaselineBytes = 97500
+	corePresetBaselineBytes = 98200
 	fullPresetBaselineBytes = 289808
 )
 
@@ -96,7 +102,17 @@ const (
 // capped neighbourhood and the `callers_truncated` / `callees_truncated`
 // markers (+136 bytes). Measured cost is 29968 bytes; the rounded margin
 // remains below 1%.
-const agentPresetByteCeiling = 30000
+//
+// Re-based 30000 → 30100 when batch_symbols declared its handler-honored
+// `allow_secrets` option (#635: a closed schema must declare every
+// key its handler reads). Measured cost is 30059 bytes; ~41 bytes of slack,
+// the rounded margin remains below 1%.
+//
+// Re-based 30100 → 30400 when the tools that honour the scope keys and
+// compact declared them (#2289), smart_context and find_implementations
+// among the agent tools. Measured cost is 30328 bytes; the rounded margin
+// remains below 1%.
+const agentPresetByteCeiling = 30400
 
 // localizationPresetByteCeiling is the hard budget for the diet
 // localization preset (the `localization` instruction profile's tool
@@ -121,28 +137,44 @@ const agentPresetByteCeiling = 30000
 // Re-based 21450 → 21600 alongside the batch_symbols neighbourhood-truncation
 // description growth (+136 bytes, the same shared tool the agent surface
 // carries). Measured cost is 21525 bytes; the rounded margin remains below 1%.
-const localizationPresetByteCeiling = 21600
+//
+// Re-based 21600 → 21700 when batch_symbols declared its handler-honored
+// `allow_secrets` option (#635), the same shared tool the agent
+// surface carries. Measured cost is 21616 bytes; ~84 bytes of slack, the
+// rounded margin remains below 1%.
+//
+// Re-based 21700 → 22050 for the same #2289 scope-key declarations on the
+// shared tools. Measured cost is 21985 bytes; the rounded margin remains
+// below 1%.
+const localizationPresetByteCeiling = 22050
 
 // TestToolsListByteCeilings is the permanent measurement gate: it prints the
-// cold tools/list byte cost of every preset and asserts the agent preset
-// stays inside its ceiling while core and full shrink below their pre-diet
-// baselines.
+// cold tools/list byte headroom of every preset (the bytes it can still grow
+// by before this test fails) and asserts the agent preset stays inside its
+// ceiling while core and full shrink below their pre-diet baselines.
 func TestToolsListByteCeilings(t *testing.T) {
 	agentBytes, agentNames := serializeToolsList(t, "agent", "defer")
 	coreBytes, _ := serializeToolsList(t, "core", "defer")
 	fullBytes, _ := serializeToolsList(t, "full", "")
 	locBytes, locNames := serializeToolsList(t, "localization", "defer")
 
-	t.Logf("tools/list byte cost per preset (cold):")
-	t.Logf("  agent  mode=defer tools=%-3d bytes=%d  (ceiling %d)", len(agentNames), agentBytes, agentPresetByteCeiling)
-	t.Logf("  loc    mode=defer tools=%-3d bytes=%d  (ceiling %d)", len(locNames), locBytes, localizationPresetByteCeiling)
-	t.Logf("  core   mode=defer          bytes=%d  (baseline %d)", coreBytes, corePresetBaselineBytes)
-	t.Logf("  full                       bytes=%d  (baseline %d)", fullBytes, fullPresetBaselineBytes)
+	agentHeadroom := agentPresetByteCeiling - agentBytes
+	locHeadroom := localizationPresetByteCeiling - locBytes
+	// core and full must stay strictly below their baselines, so the last
+	// byte before the baseline is the largest size that passes.
+	coreHeadroom := corePresetBaselineBytes - 1 - coreBytes
+	fullHeadroom := fullPresetBaselineBytes - 1 - fullBytes
+
+	t.Logf("tools/list byte headroom per preset (cold):")
+	t.Logf("  agent  mode=defer tools=%-3d headroom=%-6d bytes=%d  (ceiling %d)", len(agentNames), agentHeadroom, agentBytes, agentPresetByteCeiling)
+	t.Logf("  loc    mode=defer tools=%-3d headroom=%-6d bytes=%d  (ceiling %d)", len(locNames), locHeadroom, locBytes, localizationPresetByteCeiling)
+	t.Logf("  core   mode=defer           headroom=%-6d bytes=%d  (below baseline %d)", coreHeadroom, coreBytes, corePresetBaselineBytes)
+	t.Logf("  full                        headroom=%-6d bytes=%d  (below baseline %d)", fullHeadroom, fullBytes, fullPresetBaselineBytes)
 
 	require.LessOrEqualf(t, agentBytes, agentPresetByteCeiling,
-		"agent preset cold tools/list is %d bytes, over the %d ceiling", agentBytes, agentPresetByteCeiling)
+		"agent preset cold tools/list is %d bytes, over the %d ceiling: headroom %d bytes", agentBytes, agentPresetByteCeiling, agentHeadroom)
 	require.LessOrEqualf(t, locBytes, localizationPresetByteCeiling,
-		"localization preset cold tools/list is %d bytes, over the %d ceiling", locBytes, localizationPresetByteCeiling)
+		"localization preset cold tools/list is %d bytes, over the %d ceiling: headroom %d bytes", locBytes, localizationPresetByteCeiling, locHeadroom)
 	require.Lessf(t, locBytes, agentBytes,
 		"localization (%d bytes) must stay leaner than the agent floor (%d bytes)", locBytes, agentBytes)
 
@@ -154,9 +186,9 @@ func TestToolsListByteCeilings(t *testing.T) {
 	require.True(t, locSet[LazyToolsSearchName], "tools_search must survive every preset")
 	require.False(t, locSet["edit_file"], "the localization surface is read-only")
 	require.Lessf(t, coreBytes, corePresetBaselineBytes,
-		"core preset must shrink below its pre-diet baseline (%d), got %d", corePresetBaselineBytes, coreBytes)
+		"core preset must shrink below its pre-diet baseline (%d), got %d: headroom %d bytes", corePresetBaselineBytes, coreBytes, coreHeadroom)
 	require.Lessf(t, fullBytes, fullPresetBaselineBytes,
-		"full preset must shrink below its pre-diet baseline (%d), got %d", fullPresetBaselineBytes, fullBytes)
+		"full preset must shrink below its pre-diet baseline (%d), got %d: headroom %d bytes", fullPresetBaselineBytes, fullBytes, fullHeadroom)
 
 	// The agent surface is well-formed: the discovery + introspection tools
 	// are always present, and a workhorse floor tool ships eagerly.

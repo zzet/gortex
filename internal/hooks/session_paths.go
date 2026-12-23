@@ -1,11 +1,15 @@
 package hooks
 
 import (
+	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 
 	"github.com/zzet/gortex/internal/daemon"
+	"github.com/zzet/gortex/internal/gitstate"
+	"github.com/zzet/gortex/internal/pathkey"
 )
 
 // sessionScope is the caller identity a briefing builder needs in order to
@@ -167,34 +171,179 @@ func recordSessionWriteTargets(input HookInput) {
 		return
 	}
 
-	st := loadSessionState(input.SessionID)
+	// Hosts set agent_id only inside a subagent (or an in-process teammate).
+	subagent := strings.TrimSpace(input.AgentID) != ""
+	updateSessionState(input.SessionID, func(st *sessionState) bool {
+		// Unchanged when an agent re-edits the same path: nothing to rewrite.
+		return st.recordWrites(targets, subagent)
+	})
+}
+
+// recordWrites adds one tool call's write targets to the session's attribution
+// set and reports whether that changed anything.
+func (st *sessionState) recordWrites(targets []string, subagent bool) (changed bool) {
 	existing := make(map[string]bool, len(st.WrittenPaths))
 	for _, p := range st.WrittenPaths {
 		existing[p] = true
 	}
-	changed := false
 	for _, t := range targets {
-		if existing[t] {
+		known := existing[t]
+		if !known {
+			if len(st.WrittenPaths) >= sessionWrittenPathsCap {
+				// Stop appending rather than evicting the oldest: an early-turn
+				// edit is precisely the one most likely to still be dirty.
+				if !st.WrittenPathsTruncated {
+					st.WrittenPathsTruncated = true
+					changed = true
+				}
+				continue
+			}
+			st.WrittenPaths = append(st.WrittenPaths, t)
+			existing[t] = true
+			changed = true
+		}
+		if st.creditWrite(t, subagent, known) {
+			changed = true
+		}
+	}
+	return changed
+}
+
+// hookRepoLookup shares local Git evidence within one hook event. Its entries
+// expire with the event so a later hook sees moved or removed worktrees.
+type hookRepoLookup struct {
+	repos         []daemon.TrackedRepoStatus
+	checkoutRoots map[string]string
+	checkouts     map[string]hookLinkedCheckout
+	families      map[string]daemon.TrackedRepoStatus
+}
+
+type hookLinkedCheckout struct {
+	root         string
+	commonDir    string
+	physicalPath string
+	candidate    bool
+}
+
+func newHookRepoLookup() *hookRepoLookup {
+	return &hookRepoLookup{repos: hookTrackedReposFn()}
+}
+
+func (lookup *hookRepoLookup) linkedCheckout(abs string) hookLinkedCheckout {
+	if checkout, ok := lookup.checkouts[abs]; ok {
+		return checkout
+	}
+	physicalPath := pathkey.CanonicalPath(abs)
+	dir := physicalPath
+	if info, err := os.Stat(physicalPath); os.IsNotExist(err) || (err == nil && !info.IsDir()) {
+		dir = filepath.Dir(physicalPath)
+	}
+	root, ok := lookup.checkoutRoots[dir]
+	if !ok {
+		root, _ = gitstate.CheckoutMarkerRoot(dir)
+		if lookup.checkoutRoots == nil {
+			lookup.checkoutRoots = make(map[string]string)
+		}
+		// Cache misses too so a Glob or Grep batch walks each directory once.
+		lookup.checkoutRoots[dir] = root
+	}
+	checkout, ok := lookup.checkouts[root]
+	if !ok && root != "" {
+		common, candidate := gitstate.ReadLinkedCheckoutMarker(root)
+		checkout = hookLinkedCheckout{root: root, commonDir: common, physicalPath: root, candidate: candidate}
+	}
+	if lookup.checkouts == nil {
+		lookup.checkouts = make(map[string]hookLinkedCheckout)
+	}
+	// Paths in the same checkout share its marker, even across
+	// directories in a single Grep or Glob result.
+	if root != "" {
+		lookup.checkouts[root] = checkout
+	}
+	checkout.physicalPath = physicalPath
+	lookup.checkouts[abs] = checkout
+	return checkout
+}
+
+// resolve returns both the tracked entry and the root for
+// relative file queries. An external checkout uses its own root for queries
+// so the daemon can select the view that holds the file.
+func (lookup *hookRepoLookup) resolve(abs string) (daemon.TrackedRepoStatus, string) {
+	if repo := configuredTrackedRepoForPath(abs, lookup.repos); repo.Path != "" {
+		return repo, repo.Path
+	}
+	if len(lookup.repos) == 0 || !filepath.IsAbs(abs) {
+		return daemon.TrackedRepoStatus{}, ""
+	}
+	checkout := lookup.linkedCheckout(abs)
+	if checkout.commonDir == "" {
+		return daemon.TrackedRepoStatus{}, ""
+	}
+	repo, ok := lookup.families[checkout.commonDir]
+	if !ok {
+		repo = trackedRepoForCommonDir(checkout.commonDir, lookup.repos)
+		if lookup.families == nil {
+			lookup.families = make(map[string]daemon.TrackedRepoStatus)
+		}
+		lookup.families[checkout.commonDir] = repo
+	}
+	if repo.Path == "" {
+		return repo, ""
+	}
+	return repo, checkout.root
+}
+
+func trackedRepoForCommonDir(common string, repos []daemon.TrackedRepoStatus) daemon.TrackedRepoStatus {
+	info, err := os.Stat(common)
+	if err != nil {
+		return daemon.TrackedRepoStatus{}
+	}
+	bare := gitstate.IsBareGitDir(common)
+	for _, repo := range repos {
+		if repo.Path == "" {
 			continue
 		}
-		if len(st.WrittenPaths) >= sessionWrittenPathsCap {
-			// Stop appending rather than evicting the oldest: an early-turn
-			// edit is precisely the one most likely to still be dirty.
-			if !st.WrittenPathsTruncated {
-				st.WrittenPathsTruncated = true
-				changed = true
-			}
-			break
+		if bare && sameCommonDir(repo.Path, common, info) {
+			return repo
 		}
-		st.WrittenPaths = append(st.WrittenPaths, t)
-		existing[t] = true
-		changed = true
+		// A configured directory inside a checkout only tracks that subtree.
+		// Inspect only that directory's marker, without a parent walk.
+		repoCommon := gitstate.CheckoutCommonDir(repo.Path)
+		if repoCommon == "" {
+			// A primary checkout can also have a .git symlink directly to
+			// the family's common directory. Compare the directory it names.
+			marker := filepath.Join(repo.Path, ".git")
+			if _, err := os.Readlink(marker); err != nil {
+				continue
+			}
+			repoCommon = marker
+		}
+		if sameCommonDir(repoCommon, common, info) {
+			return repo
+		}
 	}
-	// Avoid rewriting the file when a session re-edits the same path.
-	if !changed {
-		return
+	return daemon.TrackedRepoStatus{}
+}
+
+func sameCommonDir(path, common string, commonInfo os.FileInfo) bool {
+	if path == "" {
+		return false
 	}
-	saveSessionState(input.SessionID, st)
+	if path == common {
+		return true
+	}
+	info, err := os.Stat(path)
+	return err == nil && os.SameFile(info, commonInfo)
+}
+
+func configuredTrackedRepoForPath(abs string, repos []daemon.TrackedRepoStatus) daemon.TrackedRepoStatus {
+	var best daemon.TrackedRepoStatus
+	for _, repo := range repos {
+		if len(repo.Path) > len(best.Path) && (abs == repo.Path || strings.HasPrefix(abs, repo.Path+string(filepath.Separator))) {
+			best = repo
+		}
+	}
+	return best
 }
 
 // trackedRepoForPath returns the tracked repo containing abs, preferring the
@@ -312,32 +461,43 @@ func repoRelativeForOwnership(raw, repoRoot string) string {
 // named. ok is false when the session cannot be identified, when the answer
 // names no absolute tree, or when the write log was capped and holds none of
 // them: the caller then cannot rule out a write the diff would report.
-func writesInDiffedRepo(scope sessionScope, changes *changeSet) (files []string, ok bool) {
+func writesInDiffedRepo(scope sessionScope, changes *changeSet) (written attribution, ok bool) {
 	if changes == nil || strings.TrimSpace(scope.SessionID) == "" {
-		return nil, false
+		return attribution{}, false
 	}
 	st := loadSessionState(scope.SessionID)
 	if len(st.WrittenPaths) == 0 {
-		return nil, true
+		return attribution{Attributed: true}, true
 	}
 	// Only the daemon's echo: with no file list to intersect, a cwd-derived
 	// guess at the tree is exactly what #1655 showed cannot be made safe.
 	repoRoot := strings.TrimSpace(changes.RepoRoot)
 	if repoRoot == "" || !filepath.IsAbs(repoRoot) {
-		return nil, false
+		return attribution{}, false
 	}
-	seen := make(map[string]bool, len(st.WrittenPaths))
+	byMain, bySubagent := make(map[string]bool), make(map[string]bool)
+	var files []string
 	for _, raw := range st.WrittenPaths {
-		if rel := repoRelativeForOwnership(raw, repoRoot); rel != "" && !seen[rel] {
-			seen[rel] = true
+		rel := repoRelativeForOwnership(raw, repoRoot)
+		if rel == "" {
+			continue
+		}
+		if !byMain[rel] && !bySubagent[rel] {
 			files = append(files, rel)
 		}
+		main, subagent := st.writersOf(raw)
+		byMain[rel] = byMain[rel] || main
+		bySubagent[rel] = bySubagent[rel] || subagent
 	}
 	if len(files) == 0 && st.WrittenPathsTruncated {
-		return nil, false
+		return attribution{}, false
 	}
 	sort.Strings(files)
-	return files, true
+	written = attribution{Attributed: true, Capped: st.WrittenPathsTruncated}
+	for _, f := range files {
+		written.addOwned(f, byMain[f], bySubagent[f])
+	}
+	return written, true
 }
 
 // attribution is the resolved ownership view of one detect_changes result.
@@ -347,8 +507,46 @@ type attribution struct {
 	Attributed   bool
 	OwnedSymbols []changedSymbol
 	OwnedFiles   []string
-	Unattributed []string
-	Capped       bool
+	// SubagentFiles and SharedFiles are the OwnedFiles the main agent did not
+	// write alone: written by subagents only, and by both.
+	SubagentFiles []string
+	SharedFiles   []string
+	Unattributed  []string
+	// OtherRepoFiles are the session's writes in tracked repos other than the
+	// diffed one, repo-prefixed. The diff does not cover those repos, so
+	// whether the files are still dirty is unknown.
+	OtherRepoFiles []string
+	Capped         bool
+}
+
+// addOwned appends file to OwnedFiles and, by who wrote it, to SubagentFiles
+// or SharedFiles.
+func (a *attribution) addOwned(file string, main, subagent bool) {
+	a.OwnedFiles = append(a.OwnedFiles, file)
+	switch {
+	case subagent && main:
+		a.SharedFiles = append(a.SharedFiles, file)
+	case subagent:
+		a.SubagentFiles = append(a.SubagentFiles, file)
+	}
+}
+
+// writersOf reports which agents wrote a WrittenPaths entry.
+func (st *sessionState) writersOf(raw string) (main, subagent bool) {
+	mainToo, subagent := st.SubagentPaths[raw]
+	return !subagent || mainToo, subagent
+}
+
+// mainFiles returns the OwnedFiles only the main agent wrote.
+func (a attribution) mainFiles() []string {
+	return slices.DeleteFunc(slices.Clone(a.OwnedFiles), func(f string) bool {
+		return slices.Contains(a.SubagentFiles, f) || slices.Contains(a.SharedFiles, f)
+	})
+}
+
+// delegated reports whether a subagent wrote any of the session's files.
+func (a attribution) delegated() bool {
+	return len(a.SubagentFiles)+len(a.SharedFiles) > 0
 }
 
 // attributeChanges partitions a change set into this session's work and
@@ -380,8 +578,22 @@ func attributeChanges(scope sessionScope, changes *changeSet) attribution {
 	}
 
 	owned := make(map[string]bool, len(st.WrittenPaths))
+	// The agents may spell one file differently, so collect them per dirty file.
+	byMain, bySubagent := make(map[string]bool), make(map[string]bool)
+	own := func(key, raw string) {
+		owned[key] = true
+		main, subagent := st.writersOf(raw)
+		byMain[key] = byMain[key] || main
+		bySubagent[key] = bySubagent[key] || subagent
+	}
+	var otherRepoFiles []string
 	for _, raw := range st.WrittenPaths {
 		rel := repoRelativeForOwnership(raw, repoRoot)
+		if dirty[rel] == "" {
+			if f := otherRepoFile(raw, repoRoot); f != "" {
+				otherRepoFiles = append(otherRepoFiles, f)
+			}
+		}
 		if rel == "" {
 			continue
 		}
@@ -391,24 +603,26 @@ func attributeChanges(scope sessionScope, changes *changeSet) attribution {
 		// dirty set, so a false hit can only misattribute within the diffed
 		// repo, never across repos.
 		if _, ok := dirty[rel]; ok {
-			owned[rel] = true
+			own(rel, raw)
 		}
 		if repoPrefix != "" && strings.HasPrefix(rel, repoPrefix+"/") {
 			if stripped := strings.TrimPrefix(rel, repoPrefix+"/"); dirty[stripped] != "" {
-				owned[stripped] = true
+				own(stripped, raw)
 			}
 		}
 	}
 
-	result := attribution{Attributed: true, Capped: st.WrittenPathsTruncated}
+	result := attribution{Attributed: true, OtherRepoFiles: otherRepoFiles, Capped: st.WrittenPathsTruncated}
 	for key, original := range dirty {
-		if owned[key] {
-			result.OwnedFiles = append(result.OwnedFiles, original)
-		} else {
+		if !owned[key] {
 			result.Unattributed = append(result.Unattributed, original)
+			continue
 		}
+		result.addOwned(original, byMain[key], bySubagent[key])
 	}
 	sort.Strings(result.OwnedFiles)
+	sort.Strings(result.SubagentFiles)
+	sort.Strings(result.SharedFiles)
 	sort.Strings(result.Unattributed)
 
 	for _, cs := range changes.ChangedSymbols {
@@ -417,6 +631,35 @@ func attributeChanges(scope sessionScope, changes *changeSet) attribution {
 		}
 	}
 	return result
+}
+
+// otherRepoFile maps a captured write target into the repo-prefixed spelling
+// the graph uses, when it belongs to a tracked repo other than the one at
+// diffedRoot. Returns "" otherwise.
+func otherRepoFile(raw, diffedRoot string) string {
+	path, _, _ := strings.Cut(strings.TrimSpace(raw), "::")
+	if path == "" {
+		return ""
+	}
+	path = filepath.Clean(path)
+	if filepath.IsAbs(path) {
+		repo, ok := trackedRepoForPath(path)
+		if !ok || repo.Prefix == "" || repo.Path == filepath.Clean(diffedRoot) {
+			return ""
+		}
+		rel := repoRelativeForOwnership(path, repo.Path)
+		if rel == "" {
+			return ""
+		}
+		return repo.Prefix + "/" + rel
+	}
+	path = filepath.ToSlash(path)
+	for _, repo := range hookTrackedReposFn() {
+		if repo.Prefix != "" && repo.Path != filepath.Clean(diffedRoot) && strings.HasPrefix(path, repo.Prefix+"/") {
+			return path
+		}
+	}
+	return ""
 }
 
 // symbolOwnerFile resolves a changed symbol to the repo-relative,

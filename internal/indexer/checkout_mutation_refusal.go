@@ -121,7 +121,7 @@ func eligibleCheckoutMutationRefusal(err error) bool {
 	var failedSample *checkoutMutationSampleFailure
 	return errors.Is(err, ErrCheckoutMutationStale) && !errors.Is(err, ErrCheckoutMutationBusy) &&
 		!errors.Is(err, ErrCheckoutMutationPending) && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) &&
-		!errors.Is(err, ErrCheckoutByteAnchorUnavailable) && !errors.As(err, &failedSample)
+		!errors.Is(err, ErrCheckoutMutationRouteRetired) && !errors.As(err, &failedSample)
 }
 
 // prepareRefusal carries proof but does NOT publish policy. Only an active

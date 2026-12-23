@@ -49,6 +49,101 @@ func familyDirsSameDirectory(t testing.TB, actual, expected string) {
 	}
 }
 
+func TestCheckoutBoundary(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git unavailable")
+	}
+	primary, linked := familyDirsFixture(t)
+	for _, root := range []string{primary, linked} {
+		boundary := NewCheckoutBoundary(root)
+		nested := filepath.Join(root, "copies", "feature")
+		familyDirsGit(t, root, "worktree", "add", "--detach", nested, "HEAD")
+		if boundary.NestedRoot(root) || boundary.NestedFile("src/index.ts") ||
+			!boundary.NestedRoot(nested) || !boundary.NestedFile("copies/feature/pkg/tsconfig.json") {
+			t.Fatalf("incorrect checkout ownership under %s", root)
+		}
+		familyDirsGit(t, root, "init", "independent")
+		familyDirsGit(t, root, "init", "--separate-git-dir", filepath.Join(t.TempDir(), "gitdir"), "sub")
+		if boundary.NestedFile("independent/tsconfig.json") || boundary.NestedFile("sub/pkg/tsconfig.json") {
+			t.Fatalf("pruned a different Git family under %s", root)
+		}
+	}
+	bare := filepath.Join(t.TempDir(), "hub")
+	familyDirsGit(t, primary, "clone", "--bare", primary, bare)
+	familyDirsGit(t, bare, "worktree", "add", "--detach", filepath.Join(bare, "main"), "HEAD")
+	if !NewCheckoutBoundary(bare).NestedFile("main/tsconfig.json") {
+		t.Fatal("bare hub admitted a linked checkout")
+	}
+}
+
+func TestReadLinkedCheckoutMarker(t *testing.T) {
+	primary, linked := familyDirsFixture(t)
+	for _, dir := range []string{primary, linked, t.TempDir()} {
+		want, ok := checkoutMarkerRoot(dir)
+		if root, found := CheckoutMarkerRoot(dir); root != want || found != ok {
+			t.Errorf("CheckoutMarkerRoot(%q) = (%q, %t), want (%q, %t)", dir, root, found, want, ok)
+		}
+	}
+	common := filepath.Join(primary, ".git")
+	t.Run("reciprocal", func(t *testing.T) {
+		got, candidate := ReadLinkedCheckoutMarker(linked)
+		if !candidate {
+			t.Fatal("reciprocal marker is missing linked checkout evidence")
+		}
+		familyDirsSameDirectory(t, got, common)
+		familyDirsSameDirectory(t, LinkedCheckoutMain(linked), primary)
+	})
+	t.Run("copied marker", func(t *testing.T) {
+		copied := t.TempDir()
+		marker, err := os.ReadFile(filepath.Join(linked, ".git"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(copied, ".git"), marker, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if got, candidate := ReadLinkedCheckoutMarker(copied); got != "" || !candidate {
+			t.Fatalf("copied marker = (%q, %t), want a candidate without a common dir", got, candidate)
+		}
+		if main := LinkedCheckoutMain(copied); main != "" {
+			t.Fatalf("copied marker reported main checkout %q", main)
+		}
+	})
+	t.Run("symlinked worktrees directory", func(t *testing.T) {
+		primary, linked := familyDirsFixture(t)
+		common := filepath.Join(primary, ".git")
+		worktrees := filepath.Join(common, "worktrees")
+		moved := worktrees + "-real"
+		if err := os.Rename(worktrees, moved); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(moved, worktrees); err != nil {
+			t.Skipf("directory symlinks unavailable: %v", err)
+		}
+		got, candidate := ReadLinkedCheckoutMarker(linked)
+		if !candidate {
+			t.Fatal("marker through the admin symlink is missing linked checkout evidence")
+		}
+		familyDirsSameDirectory(t, got, common)
+		familyDirsSameDirectory(t, LinkedCheckoutMain(linked), primary)
+	})
+	t.Run("bare repository named dotgit", func(t *testing.T) {
+		base := t.TempDir()
+		bare := filepath.Join(base, ".git")
+		linked := filepath.Join(base, "linked")
+		familyDirsGit(t, base, "clone", "--bare", primary, bare)
+		familyDirsGit(t, bare, "worktree", "add", "--detach", linked, "HEAD")
+		got, candidate := ReadLinkedCheckoutMarker(linked)
+		if !candidate {
+			t.Fatal("bare family marker is missing linked checkout evidence")
+		}
+		familyDirsSameDirectory(t, got, bare)
+		if main := LinkedCheckoutMain(linked); main != "" {
+			t.Fatalf("bare family reported main checkout %q", main)
+		}
+	})
+}
+
 func TestResolveFamilyDirsMatchesMainLinkedAndSubdirectory(t *testing.T) {
 	primary, linked := familyDirsFixture(t)
 	// CI may keep the repository on D: and temporary directories on C:.

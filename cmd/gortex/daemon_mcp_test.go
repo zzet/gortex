@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"net/http"
 	"os"
 	"path/filepath"
 	"testing"
@@ -88,6 +89,35 @@ func TestDispatcher_UntrackedCWD_ReturnsStructuredError(t *testing.T) {
 	// The response id must echo the inbound id so the client can pair
 	// it with the in-flight request.
 	assert.EqualValues(t, 7, parsed["id"])
+}
+
+func TestRESTCWDAdmissionPreservesUntrackedBootstrapCalls(t *testing.T) {
+	tracked := t.TempDir()
+	untracked := t.TempDir()
+	d, _ := trackedPathMCPSetup(t, tracked)
+
+	for _, tc := range []struct {
+		name string
+		args map[string]any
+	}{
+		{name: "capabilities"},
+		{name: "track_repository", args: map[string]any{"path": untracked}},
+		{name: "index_repository", args: map[string]any{"path": untracked}},
+		{name: "workspace_admin", args: map[string]any{"operation": "track", "path": untracked}},
+	} {
+		status, body, handled := d.restCWDAdmission(t.Context(), untracked, tc.name, tc.args)
+		assert.False(t, handled, "%s must reach its handler", tc.name)
+		assert.Zero(t, status)
+		assert.Nil(t, body)
+	}
+
+	status, body, handled := d.restCWDAdmission(t.Context(), untracked, "search_symbols", map[string]any{"query": "x"})
+	require.True(t, handled)
+	assert.Equal(t, http.StatusBadRequest, status)
+	var refusal gortexmcp.StructuredError
+	require.NoError(t, json.Unmarshal(body, &refusal))
+	assert.Equal(t, gortexmcp.ErrCodeRepoNotTracked, refusal.ErrorCode)
+	assert.Equal(t, untracked, refusal.Data["path"])
 }
 
 func TestDispatcher_TrackedCWD_Passes(t *testing.T) {
