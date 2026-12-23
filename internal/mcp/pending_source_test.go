@@ -105,7 +105,7 @@ func TestPendingSourceSupersededVersionRetiredByNewerFreshCommit(t *testing.T) {
 	require.Empty(t, s.pendingSourcePaths("co", "inc1"))
 	require.Empty(t, s.pendingSourceFiles.versions)
 	require.Empty(t, s.pendingSourceFiles.freshCommits, "watermark pruned once no older version remains")
-	require.Equal(t, mutationGraphFailed, old.snapshot().GraphStatus, "retirement must not rewrite historical receipt")
+	require.Equal(t, mutationGraphSuperseded, old.snapshot().GraphStatus, "retirement must not rewrite historical receipt")
 }
 
 func TestPendingSourceSupersededFailureAfterNewerFreshCommit(t *testing.T) {

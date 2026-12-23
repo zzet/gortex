@@ -5,6 +5,8 @@ package indexer
 import (
 	"os"
 	"path/filepath"
+	"slices"
+	"sync"
 	"testing"
 	"time"
 
@@ -100,17 +102,21 @@ func TestStructuralReplaceWindowCoversTheCalleeFiles(t *testing.T) {
 func TestStructuralReplaceGateMarksTheEvictionGap(t *testing.T) {
 	idx, g, b := replaceGateRepo(t)
 	type seen struct {
+		paths []string
 		nodes int
 		busy  bool
 	}
+	var mu sync.Mutex
 	windows := map[string][]seen{}
 	restore := SetStructuralReplaceHookForTest(func(writer string, paths []string) {
 		if writer != "indexFile" && writer != "structuralBatch" {
 			return
 		}
-		require.Equal(t, []string{"b.go"}, paths)
 		_, idle := idx.StructuralReplaceState()
-		windows[writer] = append(windows[writer], seen{nodes: len(g.GetFileNodes("b.go")), busy: idle != nil})
+		window := seen{paths: slices.Clone(paths), nodes: len(g.GetFileNodes("b.go")), busy: idle != nil}
+		mu.Lock()
+		defer mu.Unlock()
+		windows[writer] = append(windows[writer], window)
 	})
 
 	before, _ := idx.StructuralReplaceState()
@@ -120,7 +126,10 @@ func TestStructuralReplaceGateMarksTheEvictionGap(t *testing.T) {
 	_, err := idx.IncrementalReindexPaths(filepath.Dir(b), []string{b})
 	require.NoError(t, err)
 	restore()
-	assert.Equal(t, map[string][]seen{"indexFile": {{0, true}}, "structuralBatch": {{0, true}}}, windows)
+	want := []string{"b.go"}
+	mu.Lock()
+	assert.Equal(t, map[string][]seen{"indexFile": {{want, 0, true}}, "structuralBatch": {{want, 0, true}}}, windows)
+	mu.Unlock()
 	after, idle := idx.StructuralReplaceState()
 	assert.Nil(t, idle)
 	assert.Greater(t, after, before+3, "each window moved the sequence at its start and end")

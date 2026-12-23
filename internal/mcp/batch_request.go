@@ -18,10 +18,11 @@ const (
 // The deadline, checkout selection and handler share one decision. In
 // particular, facade lowering cannot turn a preview into an execution.
 type batchRequest struct {
-	mode     batchMode
-	id       string
-	edits    []batchEditItem
-	textOnly bool
+	mode             batchMode
+	id               string
+	edits            []batchEditItem
+	textOnly         bool
+	allowParseErrors bool
 }
 
 type batchRequestKey struct{}
@@ -134,6 +135,7 @@ func (s *Server) decodeBatchRequest(ctx context.Context, req *mcp.CallToolReques
 		return nil, batchEditInvalidArgumentResult(err)
 	}
 	batch.edits, batch.textOnly = edits, true
+	batch.allowParseErrors, _ = args["allow_parse_errors"].(bool)
 	for _, edit := range edits {
 		if edit.Op != "edit_file" {
 			batch.textOnly = false

@@ -70,7 +70,7 @@ func (s *Server) checkoutControlOperation(req *mcp.CallToolRequest) string {
 // without resolving the facade operation twice.
 func checkoutControlOperationName(name string) string {
 	switch name {
-	case "mutation_status", "reindex_repository", "detect_changes":
+	case "mutation_status", "reindex_repository", "detect_changes", "change_session":
 		return name
 	default:
 		return ""

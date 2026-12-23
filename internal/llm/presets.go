@@ -179,6 +179,16 @@ var gatewayPresets = map[string]CustomProvider{
 		SchemaMode:    "json_schema",
 		PromptProfile: "frontier",
 	},
+	// MartLLM (https://martllm.com/docs/quickstart) is an OpenAI-compatible
+	// gateway; model ids carry a vendor prefix (list: GET /v1/models, no key
+	// needed). Existing UberLLM accounts and keys keep working.
+	"martllm": {
+		BaseURL:       "https://api.martllm.com/v1",
+		Model:         "deepseek/deepseek-v4-flash",
+		APIKeyEnv:     "MARTLLM_API_KEY",
+		SchemaMode:    "json_schema",
+		PromptProfile: "frontier",
+	},
 	// Morse (https://trymorse.ai/inference/docs) is a private
 	// OpenAI-compatible API whose catalog includes uncensored open-weight
 	// models; model ids carry a vendor prefix (list: GET /v1/models).
@@ -278,15 +288,6 @@ var gatewayPresets = map[string]CustomProvider{
 		PromptProfile:   "frontier",
 		ReasoningEffort: "none",
 	},
-	// UberLLM (https://uberllm.dev/docs/quickstart) is an OpenAI-compatible
-	// gateway; model ids carry a vendor prefix (list: GET /v1/models).
-	"uberllm": {
-		BaseURL:       "https://api.uberllm.dev/v1",
-		Model:         "deepseek/deepseek-v4-flash",
-		APIKeyEnv:     "UBERLLM_API_KEY",
-		SchemaMode:    "json_schema",
-		PromptProfile: "frontier",
-	},
 	// WorldRouter (https://router.worldclaw.ai) is an OpenAI-compatible
 	// multi-model gateway; model ids are bare (list: GET /v1/models). The
 	// ":value-lite" suffix picks one of its pricing routes for the same model.
@@ -347,6 +348,16 @@ func (c Config) withLegacyPresetBlock(name string, cp CustomProvider) CustomProv
 		cp.ReasoningEffort = v
 	}
 	return cp
+}
+
+// RetiredPresetHint returns the upgrade hint for a gateway preset that was
+// removed, or "" for any other name, so a config that still selects it
+// is told what to use instead of only "unknown provider".
+func RetiredPresetHint(name string) string {
+	if strings.EqualFold(strings.TrimSpace(name), "uberllm") {
+		return `the "uberllm" preset was removed: UberLLM is now MartLLM, set llm.provider: martllm and MARTLLM_API_KEY (same key), see docs/upgrade-v0.64.15.md`
+	}
+	return ""
 }
 
 // PresetNames returns the gateway preset names, sorted.

@@ -62,6 +62,7 @@ type batchFileBuffer struct {
 	existsBefore bool
 	existsAfter  bool
 	existenceSet bool
+	origin       *batchFileBuffer // first existing file a moved buffer's content came from
 }
 
 type batchTransactionFile struct {
@@ -1105,6 +1106,10 @@ func applyBatchPlans(plans []plannedBatchEdit, buffers map[string]*batchFileBuff
 					destination.fileMode = buffer.fileMode
 					destination.content = append([]byte(nil), buffer.content...)
 					destination.existsAfter = true
+					destination.origin = buffer.origin
+					if destination.origin == nil && buffer.existsBefore {
+						destination.origin = buffer
+					}
 				}
 			}
 			if err == nil {
@@ -1266,7 +1271,16 @@ func (s *Server) runBatchTransaction(ctx context.Context, edits []batchEditItem,
 	if applyErr != nil {
 		return s.finishBatchTransaction(state, receipt, "aborted", "unchanged", "not_started", applyErr.Error()), nil
 	}
-	preparedProjections := s.prepareBatchProjections(ctx, buffers, orderedPaths)
+	batch := batchRequestFromContext(ctx)
+	gateBatch := parseGateEnabled() && (batch == nil || !batch.allowParseErrors)
+	preparedProjections, verdicts := s.prepareBatchProjections(ctx, buffers, orderedPaths, gateBatch)
+	if gateBatch {
+		if refusedPath, refused := batchParseGateRefusal(buffers, orderedPaths, verdicts); refused != "" {
+			receipt.Results = markBatchCommitFailure(receipt.Results, refusedPath, refused)
+			receipt.Summary = batchSummary(receipt.Results)
+			return s.finishBatchTransaction(state, receipt, "aborted", "unchanged", "not_started", refused), nil
+		}
+	}
 	if physical != nil {
 		if err := s.preparePhysicalBatch(ctx, state, &receipt, buffers, orderedPaths); err != nil {
 			return s.refusePhysicalBatch(ctx, state, receipt, err), nil
@@ -2206,4 +2220,38 @@ func (s *Server) handleAtomicBatchEdit(ctx context.Context, req mcp.CallToolRequ
 	}
 	result, err := s.respondJSONOrTOON(ctx, req, response)
 	return handoff.attach(result), err
+}
+
+// batchGateBefore is the content a batch's parse gate compares a file with:
+// its own bytes when it existed, else those of the file it was moved from.
+func batchGateBefore(buffer *batchFileBuffer) []byte {
+	switch {
+	case buffer.existsBefore:
+		return buffer.original
+	case buffer.origin != nil:
+		return buffer.origin.original
+	}
+	return nil
+}
+
+// batchParseGateRefusal applies the pre-write parse gate edit_file uses to
+// every file the batch leaves in place, before anything is journaled or
+// written, and returns the first refused file (relative path) with the
+// refusal. Verdicts come from the projection workers; a file without one (no
+// usable projection, or a cohort over its caps) is checked here.
+func batchParseGateRefusal(buffers map[string]*batchFileBuffer, paths []string, verdicts map[string]parseGateResult) (string, string) {
+	for _, path := range paths {
+		buffer := buffers[path]
+		if buffer == nil || !buffer.existsAfter {
+			continue
+		}
+		gate, checked := verdicts[path]
+		if !checked {
+			gate = checkParseGate(buffer.relPath, batchGateBefore(buffer), buffer.content)
+		}
+		if gate.Blocked {
+			return buffer.relPath, parseGateError(buffer.relPath, gate) + " A retry under the same transaction_id replays this refusal: send it again with a new transaction_id."
+		}
+	}
+	return "", ""
 }
