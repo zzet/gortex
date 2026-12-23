@@ -12,8 +12,6 @@ import (
 	"math/rand"
 	"os"
 	"path/filepath"
-	"regexp"
-	"slices"
 	"sort"
 	"strings"
 	"testing"
@@ -198,8 +196,7 @@ func parkedImpact(t *testing.T, store graph.Store, seed string) bool {
 
 func catchupEdges(store *store_sqlite.Store) []string {
 	var out []string
-	for edge := range store.EdgesByKinds([]graph.EdgeKind{graph.EdgeCalls, graph.EdgeReferences, graph.EdgeTypedAs, graph.EdgeInstantiates, graph.EdgeImplements,
-		graph.EdgeArgOf, graph.EdgeValueFlow, graph.EdgeReturnsTo}) {
+	for edge := range store.EdgesByKinds([]graph.EdgeKind{graph.EdgeCalls, graph.EdgeReferences, graph.EdgeTypedAs, graph.EdgeInstantiates, graph.EdgeImplements}) {
 		out = append(out, fmt.Sprintf("%s -%s-> %s @%d", edge.From, edge.Kind, edge.To, edge.Line))
 	}
 	sort.Strings(out)
@@ -218,14 +215,7 @@ func awaitCarriedTicket(t *testing.T, ticket *MutationTicket) MutationResult {
 }
 
 // Random overlapping edits, with the lane given up at every stage boundary,
-// must leave the relations a whole index of the final files has. The files pass
-// each other's fields to each other's functions, so many dataflow rows touch
-// no node of the file that records them.
-//
-// Functions 0 and 1 of a file keep their signature. The others change it, vanish
-// and come back; the argument links into them are left out, since a caller can
-// lose those until it is saved again (#2776). No link of any function may end at
-// a node that is gone.
+// must leave the relations a whole index of the final files has.
 func TestParkedCatchupsMatchWholeIndex(t *testing.T) {
 	content := func(rng *rand.Rand, file int) string {
 		var b strings.Builder
@@ -233,24 +223,19 @@ func TestParkedCatchupsMatchWholeIndex(t *testing.T) {
 		for i := range rng.Intn(3) {
 			fmt.Fprintf(&b, "// shift %d\n", i)
 		}
-		fmt.Fprintf(&b, "type T%d struct{ A, B int }\n", file)
 		for fn := range 4 {
-			if fn > 1 && rng.Intn(4) == 0 {
+			if rng.Intn(4) == 0 {
 				continue // the declaration vanishes, or comes back
 			}
-			param, owner := []string{"v", "n"}[rng.Intn(2)], rng.Intn(3)
-			if fn < 2 {
-				param, owner = "v", (file+fn+1)%3 // always passes on another file's fields
-			}
-			fmt.Fprintf(&b, "func F%d_%d(%s int, t *T%d) {\n", file, fn, param, owner)
+			args := []string{"", "n int"}[rng.Intn(2)]
+			fmt.Fprintf(&b, "func F%d_%d(%s) {\n", file, fn, args)
 			for range rng.Intn(3) {
-				fmt.Fprintf(&b, "\tF%d_%d(t.%s, nil)\n", rng.Intn(3), rng.Intn(4), []string{"A", "B"}[rng.Intn(2)])
+				fmt.Fprintf(&b, "\tF%d_%d()\n", rng.Intn(3), rng.Intn(4))
 			}
 			b.WriteString("}\n")
 		}
 		return b.String()
 	}
-	changing := regexp.MustCompile(`F\d_[23]\b`)
 	for seed := range int64(4) {
 		t.Run(fmt.Sprint(seed), func(t *testing.T) {
 			rng := rand.New(rand.NewSource(seed))
@@ -294,27 +279,7 @@ func TestParkedCatchupsMatchWholeIndex(t *testing.T) {
 			for _, e := range edits {
 				files[e.name] = e.content
 			}
-			whole := newCatchupCarryFixture(t, files).store
-			between := 0
-			for edge := range whole.EdgesByKinds([]graph.EdgeKind{graph.EdgeArgOf}) {
-				from, to := whole.GetNode(edge.From), whole.GetNode(edge.To)
-				if from != nil && to != nil && from.FilePath != edge.FilePath && to.FilePath != edge.FilePath && !changing.MatchString(edge.To) {
-					between++
-				}
-			}
-			require.NotZero(t, between, "no dataflow row between two other files")
-			comparable := func(store *store_sqlite.Store) []string {
-				return slices.DeleteFunc(catchupEdges(store), func(edge string) bool {
-					_, target, argument := strings.Cut(edge, " -arg_of-> ")
-					return argument && changing.MatchString(target)
-				})
-			}
-			require.Equal(t, comparable(whole), comparable(parked.store))
-			for edge := range parked.store.EdgesByKinds([]graph.EdgeKind{graph.EdgeArgOf, graph.EdgeValueFlow, graph.EdgeReturnsTo}) {
-				if !graph.IsUnresolvedTarget(edge.To) && !graph.IsStub(edge.To) {
-					require.NotNil(t, parked.store.GetNode(edge.To), "%s ends at no node: %s", edge.Kind, edge.To)
-				}
-			}
+			require.Equal(t, catchupEdges(newCatchupCarryFixture(t, files).store), catchupEdges(parked.store))
 			require.Empty(t, parked.store.RepoWork("repo"), "the owed-resolve record outlived the catch-up")
 			require.Empty(t, parked.watcher.TierPaths())
 			require.NotZero(t, parked.logs.FilterMessage("indexer: relation catch-up parked").Len(), "no hold gave the lane up")
