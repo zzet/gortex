@@ -33,6 +33,9 @@ type contractCoreEdges struct {
 	exclusions *contractCoreExclusionCache
 }
 
+// Base is the selected reader whose adjacency r filters.
+func (r *contractCoreEdges) Base() graph.Reader { return r.Reader }
+
 func (r *contractCoreEdges) readReviewFileVersions(ctx context.Context, keys []graph.ConstantFileKey) (map[graph.ConstantFileKey]graph.FileMetaRow, bool) {
 	return readSelectedReviewFileVersions(ctx, r.Reader, keys)
 }
