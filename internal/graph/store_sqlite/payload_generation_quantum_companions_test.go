@@ -54,12 +54,29 @@ func TestWideQuantumRetiresCompanionsInItsTransaction(t *testing.T) {
 	leased := ids[3]
 	inUse := func(id int64) bool { return id == leased }
 	ctx := WithRetirementCompanions(WithWideRetirementQuantum(frozenQuantumClock(t.Context(), 0)), ids, inUse)
+	observed := map[int64]int64{}
+	s.OnGenerationRetired(func(retired RetiredGeneration) {
+		// A save must not have to wait for what the observer does.
+		wait, cancel := context.WithTimeout(t.Context(), time.Second)
+		defer cancel()
+		if err := s.writeMu.LockContext(wait); err != nil {
+			t.Errorf("generation %d is reported while the writer lock is held: %v", retired.Generation.GenerationID, err)
+		} else {
+			s.writeMu.Unlock()
+		}
+		observed[retired.Generation.GenerationID] = retired.Rows
+	})
 
 	progress, err := s.RetirePayloadGenerationQuantum(ctx, ids[0], inUse)
 	require.NoError(t, err)
 	require.True(t, progress.CatalogRemoved)
 	require.EqualValues(t, 1, progress.ChunksCommitted, "one transaction serves them all")
 	require.Equal(t, []RetiredCompanion{{GenerationID: ids[1]}, {GenerationID: ids[2]}, {GenerationID: ids[4]}}, progress.Companions)
+	require.Len(t, observed, 4)
+	for _, companion := range progress.Companions {
+		require.GreaterOrEqual(t, observed[companion.GenerationID], int64(2), "its node and its edge")
+	}
+	s.OnGenerationRetired(nil)
 	for _, id := range ids {
 		state, found := generationState(t, s, id)
 		if id == leased {
