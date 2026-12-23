@@ -2414,6 +2414,20 @@ func planIncomingRestub(
 					}
 					continue
 				}
+				if edge != nil && edge.Kind == graph.EdgeValueFlow {
+					// A value another file assigns to this definition, a
+					// field say. The assignment says nothing about the
+					// contract, so the edge holds while the identity does.
+					if _, duplicate := carriedSeen[edge]; !duplicate && !graph.IsUnresolvedTarget(edge.To) && callerSurvives(edge) {
+						carriedSeen[edge] = struct{}{}
+						if _, survives := frontier.survivingIDs[node.ID]; survives {
+							carried = append(carried, edge)
+						} else {
+							carried = append(carried, valueFlowToName(edge, node))
+						}
+					}
+					continue
+				}
 				if edge != nil && callerOwnedDataflowIn(edge.Kind) {
 					// A dataflow edge another file records into this
 					// definition (an argument it passes, a value a closure

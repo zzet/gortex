@@ -11,6 +11,7 @@ import (
 	"go.uber.org/zap"
 
 	"github.com/zzet/gortex/internal/config"
+	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/parser"
 	"github.com/zzet/gortex/internal/parser/languages"
 )
@@ -106,5 +107,37 @@ func TestSavesKeepMembersApartFromBareNames(t *testing.T) {
 			r.requireEdge("repo/use.go::Edit -calls-> repo/use.go::help")
 		}
 		r.requireFresh()
+	}
+}
+
+// A value that another file assigns to a field can be linked to the field once
+// the Go check has confirmed what the assignment refers to. A save of the
+// field's file keeps that link while the field is there, whatever its type, and
+// leaves the assignment open, as an index does, once the field is gone.
+func TestSaveKeepsTheValuesOtherFilesAssignToAField(t *testing.T) {
+	const box = "package p\n\ntype Box struct{ n int }\n\nfunc size() int { return 1 }\n"
+	r := newLinkRepo(t, map[string]string{
+		"go.mod": "module example.test/p\n\ngo 1.24\n", "box.go": box,
+		"use.go": "package p\n\nfunc Set(b *Box, v int) {\n\tb.n = v\n\tb.n = 1 + size()\n}\n",
+	})
+	sources := []string{"repo/use.go::Set#param:v", "repo/box.go::size"}
+	var bound []graph.EdgeReindex
+	for _, e := range r.store.AllEdges() {
+		if e.Kind == graph.EdgeValueFlow && e.To == "unresolved::*.n" {
+			bound = append(bound, graph.EdgeReindex{Edge: e, OldTo: e.To})
+			e.To = "repo/box.go::Box.n"
+		}
+	}
+	require.Len(t, bound, len(sources))
+	require.Empty(t, graph.ApplyEdgeReindexes(r.store, bound))
+	for _, step := range []struct{ saved, target string }{
+		{box + "\n// note\n", "repo/box.go::Box.n"},
+		{"package p\n\ntype Box struct{ n int64 }\n\nfunc size() int { return 1 }\n", "repo/box.go::Box.n"},
+		{"package p\n\ntype Box struct{}\n\nfunc size() int { return 1 }\n", "unresolved::*.n"},
+	} {
+		r.save(map[string]string{"box.go": step.saved})
+		for _, source := range sources {
+			r.requireEdge(source + " -value_flow-> " + step.target)
+		}
 	}
 }
