@@ -262,7 +262,12 @@ func (s *Server) observeChange(ctx context.Context, budget *detectBudget, b chan
 	return obs, diff, nil
 }
 
-// diskContent identifies the working file at rel, or says why it cannot.
+// changeMaxFileBytes is the largest file or blob read whole.
+const changeMaxFileBytes = 16 << 20
+
+// diskContent identifies the working file at rel, or says why it cannot. A file
+// over changeMaxFileBytes is identified by size and modification time, which is
+// also what git goes by: a gap would let one large artifact block every record.
 func diskContent(ctx context.Context, root, rel string) (content, gap string) {
 	path := filepath.Join(root, filepath.FromSlash(rel))
 	info, err := os.Lstat(path)
@@ -281,16 +286,24 @@ func diskContent(ctx context.Context, root, rel string) (content, gap string) {
 	case !info.Mode().IsRegular():
 		return "", "not a regular file"
 	}
-	f, err := openRegularFile(path)
-	if err != nil {
-		return "", "the file cannot be read"
+	if info.Size() > changeMaxFileBytes {
+		content = fmt.Sprintf("large:%d:%d", info.Size(), info.ModTime().UnixNano())
+	} else {
+		f, err := openRegularFile(path)
+		if err != nil {
+			return "", "the file cannot be read"
+		}
+		defer f.Close()
+		h := sha256.New()
+		n, err := io.Copy(h, io.LimitReader(contextReader{ctx, f}, changeMaxFileBytes+1))
+		if err != nil {
+			return "", "the file cannot be read"
+		}
+		if n > changeMaxFileBytes {
+			return "", "the file grew while it was read"
+		}
+		content = "file:" + hex.EncodeToString(h.Sum(nil))
 	}
-	defer f.Close()
-	h := sha256.New()
-	if _, err := io.Copy(h, contextReader{ctx, f}); err != nil {
-		return "", "the file cannot be read"
-	}
-	content = "file:" + hex.EncodeToString(h.Sum(nil))
 	if info.Mode().Perm()&0o111 != 0 {
 		content += "+x"
 	}
@@ -427,9 +440,6 @@ type changeVersions struct {
 	reasons    []string
 }
 
-// changeMaxVersionBytes is the largest file read to compare its version.
-const changeMaxVersionBytes = 16 << 20
-
 // changeGraphVersions proves, path by path, that reader answers for the
 // selected content. The graph follows the working files, so a scope that
 // selects staged or committed content also needs the files to match it.
@@ -481,7 +491,7 @@ func (s *Server) changeGraphVersions(ctx context.Context, reader graph.Reader, b
 			unverified(f.path, "the working copy differs from the selected content")
 			continue
 		}
-		if !info.Mode().IsRegular() || info.Size() > changeMaxVersionBytes {
+		if !info.Mode().IsRegular() || info.Size() > changeMaxFileBytes {
 			if indexed {
 				unverified(f.path, "the file is too large to compare, or not a plain file")
 			} else {

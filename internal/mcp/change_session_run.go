@@ -106,6 +106,10 @@ type changeProposal struct {
 	// Untouched are the predicted conflicts in files that have not changed
 	// since begin, once the declaration has.
 	Untouched []analysis.ContractViolation `json:"untouched_sites,omitempty"`
+	// Unconfirmed are those in files that did change, for whatever reason, or
+	// that belong to another repository, as long as the graph does not show
+	// that the conflict is gone.
+	Unconfirmed []analysis.ContractViolation `json:"unconfirmed_sites,omitempty"`
 }
 
 // changeImpact summarizes one set of relations.
@@ -208,6 +212,18 @@ func (st *changeState) encode() ([]byte, error) {
 	return json.Marshal(&kept)
 }
 
+// changeOwner is the session that owns the records of this request. The
+// embedded stdio server has one unnamed session. Any other request without an
+// id would share its records with every caller like it, so it gets none.
+func changeOwner(ctx context.Context) (string, error) {
+	id := SessionIDFromContext(ctx)
+	if id == "" && !isEmbeddedStdio(ctx) {
+		return "", &changeError{changeNoSession, "a change record belongs to an MCP session, and this request names none",
+			"send the Mcp-Session-Id header, or use the change operations that keep no record"}
+	}
+	return id, nil
+}
+
 // changeBegin records a planned change: the working copy as it is now and a
 // check of what the plan will affect.
 func (s *Server) changeBegin(ctx context.Context, intent, repo string, anchors changeAnchors) (*changeReport, error) {
@@ -218,12 +234,16 @@ func (s *Server) changeBegin(ctx context.Context, intent, repo string, anchors c
 	if err := anchors.validate(); err != nil {
 		return nil, err
 	}
+	owner, err := changeOwner(ctx)
+	if err != nil {
+		return nil, err
+	}
 	binding, err := s.bindChange(ctx, repo)
 	if err != nil {
 		return nil, err
 	}
 	st := &changeState{Mode: changeModePlanned, Intent: intent, Scope: "all", Binding: binding}
-	op, ctx, err := s.changes.start(ctx, SessionIDFromContext(ctx))
+	op, ctx, err := s.changes.start(ctx, owner)
 	if err != nil {
 		return nil, err
 	}
@@ -266,12 +286,16 @@ func (s *Server) changeValidate(ctx context.Context, repo, scope, baseRef string
 	default:
 		return nil, &changeError{changeInvalid, "validate needs a scope", "use all, unstaged, staged or compare"}
 	}
+	owner, err := changeOwner(ctx)
+	if err != nil {
+		return nil, err
+	}
 	binding, err := s.bindChange(ctx, repo)
 	if err != nil {
 		return nil, err
 	}
 	st := &changeState{Mode: changeModeDiff, Scope: scope, BaseRef: baseRef, Binding: binding}
-	op, ctx, err := s.changes.start(ctx, SessionIDFromContext(ctx))
+	op, ctx, err := s.changes.start(ctx, owner)
 	if err != nil {
 		return nil, err
 	}
@@ -303,8 +327,10 @@ func (s *Server) changeRefresh(ctx context.Context, id string, anchors changeAnc
 	})
 }
 
-// changeFinish validates a record and closes it once nothing is left to check,
-// also when it found violations. A closed record answers its last report.
+// changeFinish validates a record and closes it once nothing more can be
+// checked, also when it found violations or when a gap remains that no later
+// call could close. Such a report stays incomplete. A closed record answers its
+// last report.
 func (s *Server) changeFinish(ctx context.Context, id string) (*changeReport, error) {
 	return s.changeContinue(ctx, id, func(ctx context.Context, op *changeOp, st *changeState) (*changeReport, error) {
 		if op.closed {
@@ -320,7 +346,11 @@ func (s *Server) changeFinish(ctx context.Context, id string) (*changeReport, er
 
 // changeStatus returns a record's last report without checking anything.
 func (s *Server) changeStatus(ctx context.Context, id string) (*changeReport, error) {
-	snapshot, err := s.changes.read(SessionIDFromContext(ctx), id)
+	owner, err := changeOwner(ctx)
+	if err != nil {
+		return nil, err
+	}
+	snapshot, err := s.changes.read(owner, id)
 	if err != nil {
 		return nil, err
 	}
@@ -350,8 +380,12 @@ type changeSummary struct {
 
 // changeList names the session's records in repositories it may still read.
 func (s *Server) changeList(ctx context.Context) ([]changeSummary, error) {
+	owner, err := changeOwner(ctx)
+	if err != nil {
+		return nil, err
+	}
 	out := []changeSummary{}
-	for _, snapshot := range s.changes.list(SessionIDFromContext(ctx)) {
+	for _, snapshot := range s.changes.list(owner) {
 		st, err := decodeChangeState(snapshot.state)
 		if err != nil {
 			return nil, err
@@ -369,13 +403,21 @@ func (s *Server) changeList(ctx context.Context) ([]changeSummary, error) {
 // changeDiscard drops a record and cancels the call working on it. It touches
 // no file, and needs no access to the repository.
 func (s *Server) changeDiscard(ctx context.Context, id string) error {
-	return s.changes.discard(SessionIDFromContext(ctx), id)
+	owner, err := changeOwner(ctx)
+	if err != nil {
+		return err
+	}
+	return s.changes.discard(owner, id)
 }
 
 // changeContinue claims a record, checks that the request may use it and hands
 // its decoded state to work.
 func (s *Server) changeContinue(ctx context.Context, id string, work func(context.Context, *changeOp, *changeState) (*changeReport, error)) (*changeReport, error) {
-	op, ctx, err := s.changes.resume(ctx, SessionIDFromContext(ctx), id)
+	owner, err := changeOwner(ctx)
+	if err != nil {
+		return nil, err
+	}
+	op, ctx, err := s.changes.resume(ctx, owner, id)
 	if err != nil {
 		return nil, err
 	}
@@ -631,7 +673,7 @@ func (s *Server) newChangeRun(ctx context.Context, budget *detectBudget, st *cha
 	r.gaps = s.laggingMutationReceipts(ctx)
 	// Read the revision first: a publication during the version check below
 	// then makes the witness stale rather than wrong.
-	r.witness = newChangeWitness(ctx, r.reader, st.Binding, tree)
+	r.witness = s.newChangeWitness(ctx, r.reader, st.Binding, tree)
 	versions := s.changeGraphVersions(ctx, r.reader, st.Binding, tree)
 	r.settled = r.label.state == "" && len(versions.pending)+len(versions.unverified) == 0 && !tree.Truncated
 	r.coverVersions("relations", tree, versions)
@@ -760,7 +802,8 @@ func (r *changeRun) relations(ctx context.Context, key string, p *prediction, se
 		entry.State, entry.WaitingHelps = changePartial, true
 		entry.Detail = "stopped at a limit: " + strings.Join(rel.Cut, ", ")
 	case rel.Impact != nil && !impactComplete(rel.Impact):
-		entry.State, entry.Detail = changeUnsure, "the graph shows calls it could not resolve, so there may be more dependents"
+		entry.State, entry.Final = changeUnsure, true
+		entry.Detail = "the graph shows calls it could not resolve, so there may be more dependents"
 	}
 	r.cover(entry)
 	return rel, nil
@@ -852,6 +895,7 @@ func (r *changeRun) checkProposals(ctx context.Context, settled bool) {
 	entry := changeCoverage{Check: "proposals", Unit: "proposals", State: changeCovered, Processed: verified, Total: changeTotal(len(st.Proposals))}
 	if len(open) > 0 {
 		entry.State, entry.Items, entry.Detail = changeUnsure, open, "the listed proposals could not be fully checked"
+		entry.Final = !waiting
 		if waiting {
 			entry.State, entry.WaitingHelps = changePending, true
 		}
@@ -864,7 +908,7 @@ func (r *changeRun) checkProposals(ctx context.Context, settled bool) {
 func (r *changeRun) checkProposal(ctx context.Context, p *changeProposal, settled bool, changed map[string]bool) (kept *changeSignature, waits, ok bool) {
 	st := r.st
 	observed := r.files != nil
-	p.Outcome, p.Untouched = "", nil
+	p.Outcome, p.Untouched, p.Unconfirmed = "", nil, nil
 	if p.Target.ID == "" {
 		p.Check = &changeCheck{State: changeUnverified, Sites: []analysis.ContractViolation{}, Detail: p.Target.Problem}
 		if observed {
@@ -923,12 +967,19 @@ func (r *changeRun) checkProposal(ctx context.Context, p *changeProposal, settle
 	}
 	if edited {
 		for _, site := range p.Check.Sites {
-			if !changed[analysis.RepoRelPath(st.Binding.RepoPrefix, site.FilePath, analysis.GraphKeyedPath)] {
+			// The diff says nothing about a site in another repository.
+			prefix := st.Binding.RepoPrefix
+			elsewhere := prefix != "" && !strings.HasPrefix(site.FilePath, prefix+"/")
+			switch {
+			case !elsewhere && !changed[analysis.RepoRelPath(prefix, site.FilePath, analysis.GraphKeyedPath)]:
 				p.Untouched = append(p.Untouched, site)
+			case !settled || !changeSiteFixed(r.reader, node, site):
+				p.Unconfirmed = append(p.Unconfirmed, site)
 			}
 		}
 	}
-	return kept, !edited && !settled, p.Check.Complete && p.Outcome != changeUnverified
+	return kept, !settled && (!edited || len(p.Unconfirmed) > 0),
+		p.Check.Complete && p.Outcome != changeUnverified && len(p.Unconfirmed) == 0
 }
 
 // evaluate validates diff, the files of which are r.files or, for a planned
@@ -1035,6 +1086,7 @@ func (r *changeRun) oldSide(ctx context.Context, report *changeReport) error {
 		details = append(details, fmt.Sprintf("%d declarations are gone and their users cannot be looked up", len(old.removed)))
 	}
 	entry.Detail = strings.Join(details, "; ")
+	entry.Final = entry.State == changeUnsure && !entry.WaitingHelps
 	r.cover(entry)
 	return nil
 }
@@ -1169,20 +1221,23 @@ func (r *changeRun) conclude(report *changeReport, closing bool) {
 		if len(p.Untouched) > 0 {
 			warn("proposal", fmt.Sprintf("%d call sites or implementors that conflicted with the proposal are in files that have not changed", len(p.Untouched)), p.Target.ID)
 		}
+		if len(p.Unconfirmed) > 0 {
+			warn("proposal", fmt.Sprintf("%d call sites or implementors that conflicted with the proposal are in changed files or another repository, and the graph does not show that they were fixed", len(p.Unconfirmed)), p.Target.ID)
+		}
 	}
 	var open []string
-	waiting := false
+	waiting, final := false, true
 	for _, c := range report.Coverage {
 		if c.State != changeCovered {
 			open = append(open, c.Check)
-			waiting = waiting || c.WaitingHelps
+			waiting, final = waiting || c.WaitingHelps, final && c.Final
 		}
 	}
 	report.Complete = len(open) == 0
 	if !report.Complete {
 		warn("coverage", "the check is incomplete: "+strings.Join(open, ", "), "")
 	}
-	report.Closed = closing && report.Complete
+	report.Closed = closing && final
 	switch {
 	case slices.Contains(open, "targets"):
 		report.NextAction = "refresh with exact symbol ids"
@@ -1190,9 +1245,11 @@ func (r *changeRun) conclude(report *changeReport, closing bool) {
 		report.NextAction = "edit, then finish"
 	case report.Complete:
 		report.NextAction = "run the external checks; this record is closed"
+	case report.Closed:
+		report.NextAction = "check the listed gaps with the compiler and the tests; this record is closed and cannot close them"
 	case waiting:
 		report.NextAction = "finish again with the same change_id once the pending work is done"
 	default:
-		report.NextAction = "waiting will not close the listed gaps: check them with the compiler and the tests, then discard the record"
+		report.NextAction = "resolve what the listed checks name, then finish again with the same change_id, or discard the record"
 	}
 }

@@ -95,50 +95,94 @@ func GitDiffEndpoints(ctx context.Context, repoRoot, scope, baseRef string) (hea
 	return head, base, nil
 }
 
-// gitBlobBatch is how many blobs one git process returns, which bounds how
-// much content is held at a time.
+// gitBlobBatch is how many blobs one git process returns.
 const gitBlobBatch = 32
 
 // ReadGitBlobs calls visit with the content of each blob, in order, and with
-// nil for one this repository does not hold. It never fetches.
-func ReadGitBlobs(ctx context.Context, repoRoot string, oids []string, visit func(i int, content []byte)) error {
-	for start := 0; start < len(oids); start += gitBlobBatch {
-		batch := oids[start:min(start+gitBlobBatch, len(oids))]
-		var stdout, stderr bytes.Buffer
-		err := gitcmd.RunCommand(gitcmd.WithClass(ctx, gitcmd.Interactive), repoRoot,
-			[]string{"cat-file", "--batch"}, func(cmd *exec.Cmd) {
-				cmd.Env = append(cmd.Environ(), "GIT_NO_LAZY_FETCH=1")
-				cmd.Stdin = strings.NewReader(strings.Join(batch, "\n") + "\n")
-				cmd.Stdout, cmd.Stderr = &stdout, &stderr
-			})
-		if err != nil {
-			return fmt.Errorf("git cat-file: %w: %s", err, bytes.TrimSpace(stderr.Bytes()))
-		}
-		out := stdout.Bytes()
-		for i := range batch {
-			header, rest, ok := bytes.Cut(out, []byte("\n"))
-			fields := strings.Fields(string(header))
-			if ok && len(fields) == 2 && fields[1] == "missing" {
-				visit(start+i, nil)
-				out = rest
+// nil for one that is larger than maxBytes or that this repository does not
+// hold. Sizes are asked for first, so at most maxBytes of content is held at a
+// time. It never fetches.
+func ReadGitBlobs(ctx context.Context, repoRoot string, oids []string, maxBytes int64, visit func(i int, content []byte)) error {
+	if len(oids) == 0 {
+		return nil
+	}
+	sizes, err := gitBlobSizes(ctx, repoRoot, oids)
+	if err != nil {
+		return err
+	}
+	readable := func(i int) bool { return sizes[i] >= 0 && sizes[i] <= maxBytes }
+	for start := 0; start < len(oids); {
+		end, held := start, int64(0)
+		var batch []string
+		for ; end < len(oids) && len(batch) < gitBlobBatch; end++ {
+			if !readable(end) {
 				continue
 			}
-			if !ok || len(fields) != 3 {
+			if held+sizes[end] > maxBytes {
+				break
+			}
+			held += sizes[end]
+			batch = append(batch, oids[end])
+		}
+		var out []byte
+		if len(batch) > 0 {
+			if out, err = gitCatFile(ctx, repoRoot, "--batch", batch); err != nil {
+				return err
+			}
+		}
+		for i := start; i < end; i++ {
+			if !readable(i) {
+				visit(i, nil)
+				continue
+			}
+			header, rest, ok := bytes.Cut(out, []byte("\n"))
+			size := int(sizes[i])
+			if !ok || string(header) != fmt.Sprintf("%s blob %d", oids[i], size) || len(rest) <= size {
 				return errors.New("unexpected git cat-file response")
 			}
-			size, err := strconv.Atoi(fields[2])
-			if err != nil || size < 0 || size >= len(rest) {
-				return errors.New("unexpected git cat-file response")
-			}
-			var content []byte
-			if fields[1] == "blob" {
-				content = rest[:size:size]
-			}
-			visit(start+i, content)
+			visit(i, rest[:size:size])
 			out = rest[size+1:]
 		}
+		start = end
 	}
 	return nil
+}
+
+// gitBlobSizes returns the size of each object, or -1 when it is missing or
+// not a blob.
+func gitBlobSizes(ctx context.Context, repoRoot string, oids []string) ([]int64, error) {
+	out, err := gitCatFile(ctx, repoRoot, "--batch-check", oids)
+	if err != nil {
+		return nil, err
+	}
+	lines := strings.Split(strings.TrimSuffix(string(out), "\n"), "\n")
+	if len(lines) != len(oids) {
+		return nil, errors.New("unexpected git cat-file response")
+	}
+	sizes := make([]int64, len(oids))
+	for i, line := range lines {
+		sizes[i] = -1
+		if fields := strings.Fields(line); len(fields) == 3 && fields[1] == "blob" {
+			if sizes[i], err = strconv.ParseInt(fields[2], 10, 64); err != nil {
+				return nil, errors.New("unexpected git cat-file response")
+			}
+		}
+	}
+	return sizes, nil
+}
+
+func gitCatFile(ctx context.Context, repoRoot, mode string, oids []string) ([]byte, error) {
+	var stdout, stderr bytes.Buffer
+	err := gitcmd.RunCommand(gitcmd.WithClass(ctx, gitcmd.Interactive), repoRoot,
+		[]string{"cat-file", mode}, func(cmd *exec.Cmd) {
+			cmd.Env = append(cmd.Environ(), "GIT_NO_LAZY_FETCH=1")
+			cmd.Stdin = strings.NewReader(strings.Join(oids, "\n") + "\n")
+			cmd.Stdout, cmd.Stderr = &stdout, &stderr
+		})
+	if err != nil {
+		return nil, fmt.Errorf("git cat-file: %w: %s", err, bytes.TrimSpace(stderr.Bytes()))
+	}
+	return stdout.Bytes(), nil
 }
 
 // Narrow returns the part of a file-only diff that touches keep, with the
@@ -220,13 +264,35 @@ func CompareSignature(node *graph.Node, proposed string) SignatureMatch {
 	if !haveOK || !wantOK {
 		return SignatureUnknown
 	}
-	if !have.sameArity(&want) || have.receiverKind != "" && want.receiverKind != "" && have.receiverKind != want.receiverKind {
+	if !have.sameParams(&want) || have.receiverKind != "" && want.receiverKind != "" && have.receiverKind != want.receiverKind {
 		return SignatureDifferent
 	}
-	for i := range have.Params {
-		if !have.sameParam(i, &want) {
-			return SignatureDifferent
+	return SignatureParameters
+}
+
+// SameParameters reports whether two indexed declarations take the same
+// parameters, whatever their receivers. It is false when either signature is
+// missing or cannot be parsed.
+func SameParameters(a, b *graph.Node) bool {
+	aText, _ := a.Meta["signature"].(string)
+	bText, _ := b.Meta["signature"].(string)
+	if strings.TrimSpace(aText) == "" || strings.TrimSpace(bText) == "" {
+		return false
+	}
+	var scratch VerifyResult
+	aSig, aOK := scratch.contractSignature(a, aText, "indexed")
+	bSig, bOK := scratch.contractSignature(b, bText, "indexed")
+	return aOK && bOK && aSig.sameParams(&bSig)
+}
+
+func (s *parsedSignature) sameParams(other *parsedSignature) bool {
+	if !s.sameArity(other) {
+		return false
+	}
+	for i := range s.Params {
+		if !s.sameParam(i, other) {
+			return false
 		}
 	}
-	return SignatureParameters
+	return true
 }

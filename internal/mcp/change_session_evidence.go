@@ -5,7 +5,9 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"maps"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"sort"
 	"strings"
@@ -31,14 +33,16 @@ const (
 
 // changeCoverage says how much of its input one check saw.
 type changeCoverage struct {
-	Check        string   `json:"check"`
-	Unit         string   `json:"unit"`
-	Processed    int      `json:"processed"`
-	Total        *int     `json:"total,omitempty"` // absent when unknown
-	State        string   `json:"state"`
-	WaitingHelps bool     `json:"waiting_helps,omitempty"`
-	Detail       string   `json:"detail,omitempty"`
-	Items        []string `json:"items,omitempty"`
+	Check        string `json:"check"`
+	Unit         string `json:"unit"`
+	Processed    int    `json:"processed"`
+	Total        *int   `json:"total,omitempty"` // absent when unknown
+	State        string `json:"state"`
+	WaitingHelps bool   `json:"waiting_helps,omitempty"`
+	// Final marks a gap that nothing done with this record can close.
+	Final  bool     `json:"final,omitempty"`
+	Detail string   `json:"detail,omitempty"`
+	Items  []string `json:"items,omitempty"`
 }
 
 // changeWork counts what one call computed and what it took from the record.
@@ -66,13 +70,24 @@ func (w changeWitness) proves(earlier changeWitness) bool {
 	return w.Known && w == earlier
 }
 
-func newChangeWitness(ctx context.Context, reader graph.Reader, b changeBinding, tree *changeObservation) changeWitness {
-	view := sha256.Sum256([]byte(requestOverlayViewCacheKey(ctx) + "\x00" + b.CheckoutID + "\x00" + b.Incarnation))
+func (s *Server) newChangeWitness(ctx context.Context, reader graph.Reader, b changeBinding, tree *changeObservation) changeWitness {
+	view := sha256.Sum256([]byte(strings.Join([]string{requestOverlayViewCacheKey(ctx), b.CheckoutID, b.Incarnation, s.changeScope(ctx)}, "\x00")))
 	w := changeWitness{View: hex.EncodeToString(view[:]), Tree: tree.Digest}
 	if reader != nil && tree.proven() {
 		w.Revision, w.Known = readerSearchMutationRevision(reader)
 	}
 	return w
+}
+
+// changeScope names what the session may read. Evidence gathered under one
+// scope is not reused under another.
+func (s *Server) changeScope(ctx context.Context) string {
+	workspace, project, bound := s.sessionScope(ctx)
+	if !bound {
+		return ""
+	}
+	repos := slices.Sorted(maps.Keys(s.sessionRepoCeiling(ctx)))
+	return strings.Join(append([]string{workspace, project}, repos...), "\x00")
 }
 
 // changeRelations is the callers, impact and test reach of one set of seeds.
@@ -211,6 +226,12 @@ func (s *Server) changeCheckFor(ctx context.Context, reader graph.Reader, id, pr
 		work.VerifiedReused++
 		return prior
 	}
+	if match == analysis.SignatureUnknown {
+		// VerifyChanges would read a missing signature as one without
+		// parameters, and find or miss conflicts by accident.
+		return &changeCheck{State: changeUnverified, Sites: []analysis.ContractViolation{}, Witness: witness,
+			Detail: "the indexed or the proposed signature is missing or cannot be read"}
+	}
 	work.Verified++
 	result := analysis.VerifyChanges(reader, s.engineFor(ctx), []analysis.SignatureChange{{SymbolID: id, NewSignature: proposed}})
 	check := &changeCheck{Sites: result.Violations, Callers: result.CheckedCallers, Implementors: result.CheckedImpls, Witness: witness}
@@ -237,6 +258,43 @@ func (s *Server) changeCheckFor(ctx context.Context, reader graph.Reader, id, pr
 	return check
 }
 
+// changeSiteFixed reports whether the graph shows that a conflict predicted for
+// an earlier version of declaration is gone. A call that is still there is not
+// fixed: the graph does not say which arguments it passes.
+func changeSiteFixed(reader graph.Reader, declaration *graph.Node, site analysis.ContractViolation) bool {
+	if site.Kind == "receiver_change" {
+		return false // the graph does not know which receivers are addressable
+	}
+	if node := reader.GetNode(site.SymbolID); node != nil {
+		return changeSiteNodeFixed(reader, declaration, node, site.Kind)
+	}
+	// The site may only have moved to another file.
+	_, name, _ := strings.Cut(site.SymbolID, "::")
+	name = changeIDLine.ReplaceAllString(name, "")
+	for _, node := range reader.FindNodesByName(site.Name) {
+		if changeDeclarationOf(node).name == name && !changeSiteNodeFixed(reader, declaration, node, site.Kind) {
+			return false
+		}
+	}
+	return true
+}
+
+func changeSiteNodeFixed(reader graph.Reader, declaration, node *graph.Node, kind string) bool {
+	if kind == "interface_violation" {
+		return analysis.SameParameters(node, declaration)
+	}
+	for _, e := range reader.GetOutEdges(node.ID) {
+		if e.To == declaration.ID {
+			return false
+		}
+		// A resolver may unlink a call whose arguments no longer fit.
+		if name := graph.UnresolvedName(e.To); name[strings.LastIndexAny(name, ":.")+1:] == declaration.Name {
+			return false
+		}
+	}
+	return true
+}
+
 // changeOldSide is what a diff removed that the current graph no longer shows.
 type changeOldSide struct {
 	removed   []changedSymbolRef
@@ -244,6 +302,26 @@ type changeOldSide struct {
 	retry     []string // files the time ran out for
 	compared  int
 	attempted int
+}
+
+// changeDeclaration identifies a declaration within its file, across versions
+// and renames of that file.
+type changeDeclaration struct {
+	kind graph.NodeKind
+	name string // qualified by its owner, as in the id
+}
+
+// changeIDLine is the position extractors append to an id that is taken.
+var changeIDLine = regexp.MustCompile(`(_L\d+(C\d+)?|@\d+)$`)
+
+func changeDeclarationOf(n *graph.Node) changeDeclaration {
+	name, ok := strings.CutPrefix(n.ID, n.FilePath+"::")
+	if !ok {
+		if _, name, ok = strings.Cut(n.ID, "::"); !ok {
+			name = n.Name
+		}
+	}
+	return changeDeclaration{n.Kind, changeIDLine.ReplaceAllString(name, "")}
 }
 
 // changeOldDeclarations lists the declarations each changed file had in the
@@ -285,7 +363,7 @@ func (s *Server) changeOldDeclarations(ctx context.Context, budget *detectBudget
 		old, oids = append(old, oldFile{f.Path, now}), append(oids, p.Base)
 	}
 	done := 0
-	err := analysis.ReadGitBlobs(ctx, b.Root, oids, func(i int, content []byte) {
+	err := analysis.ReadGitBlobs(ctx, b.Root, oids, changeMaxFileBytes, func(i int, content []byte) {
 		done = i + 1
 		f := old[i]
 		owner, _, rel, graphPath := s.fileMetaTarget(ctx, analysis.GraphKey(b.RepoPrefix, f.path, analysis.RepoRelativePath))
@@ -303,14 +381,10 @@ func (s *Server) changeOldDeclarations(ctx context.Context, budget *detectBudget
 			return
 		}
 		out.compared++
-		type declaration struct {
-			kind graph.NodeKind
-			name string
-		}
-		have := make(map[declaration]int)
+		have := make(map[changeDeclaration]int)
 		for _, n := range reader.GetFileNodes(analysis.GraphKey(b.RepoPrefix, f.now, analysis.RepoRelativePath)) {
 			if n != nil {
-				have[declaration{n.Kind, n.Name}]++
+				have[changeDeclarationOf(n)]++
 			}
 		}
 		seen := make(map[string]bool)
@@ -319,7 +393,7 @@ func (s *Server) changeOldDeclarations(ctx context.Context, budget *detectBudget
 				continue
 			}
 			seen[n.ID] = true
-			key := declaration{n.Kind, n.Name}
+			key := changeDeclarationOf(n)
 			if have[key]--; have[key] < 0 {
 				out.removed = append(out.removed, changedSymbolRef{ID: n.ID, Name: n.Name, Kind: string(n.Kind), File: graphPath})
 			}

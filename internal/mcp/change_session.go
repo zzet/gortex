@@ -42,6 +42,7 @@ type changeErrorReason string
 
 const (
 	changeInvalid        changeErrorReason = "invalid_argument"
+	changeNoSession      changeErrorReason = "session_required"
 	changeUnknown        changeErrorReason = "unknown_change"
 	changeBusy           changeErrorReason = "busy"
 	changeLimit          changeErrorReason = "limit"
@@ -87,7 +88,7 @@ type changeStore struct {
 	bytes   int64
 	closed  bool
 	timer   *time.Timer
-	ceiling int64            // derived on first use when zero
+	ceiling int64            // replaces the derived limit when set
 	now     func() time.Time // time.Now when nil
 }
 
@@ -122,6 +123,14 @@ func changeStoreCeiling(memoryLimit int64, hostMemory uint64) int64 {
 	return max(1, min(memoryLimit/64, changeStoreMaxBytes))
 }
 
+// limit follows a memory limit that changes while the daemon runs.
+func (cs *changeStore) limit() int64 {
+	if cs.ceiling != 0 {
+		return cs.ceiling
+	}
+	return changeStoreCeiling(debug.SetMemoryLimit(-1), platform.HostPhysicalMemoryBytes())
+}
+
 func (cs *changeStore) clock() time.Time {
 	if cs.now != nil {
 		return cs.now()
@@ -140,9 +149,6 @@ func (cs *changeStore) start(ctx context.Context, owner string) (*changeOp, cont
 	defer cs.mu.Unlock()
 	if cs.closed {
 		return nil, nil, errChangeClosing
-	}
-	if cs.ceiling == 0 {
-		cs.ceiling = changeStoreCeiling(debug.SetMemoryLimit(-1), platform.HostPhysicalMemoryBytes())
 	}
 	cs.expireLocked()
 	if err := cs.admitLocked(owner, nil, changeRecordOverhead+changeOpReserve, 1); err != nil {
@@ -195,6 +201,9 @@ func (op *changeOp) publish(state []byte, closed bool) error {
 	cs := op.store
 	cs.mu.Lock()
 	defer cs.mu.Unlock()
+	// Expired records go before closed ones that are still in use. This record
+	// can be among them, so its claim is checked afterwards.
+	cs.expireLocked()
 	if op.rec.op != op {
 		return errChangeGone
 	}
@@ -332,7 +341,7 @@ func (cs *changeStore) lookupLocked(owner, id string) (*changeRecord, error) {
 
 // admitLocked makes room for more bytes and records of owner, reclaiming
 // closed records, oldest first. keep is never reclaimed, and neither is an
-// open record: the call fails instead.
+// open record: the call fails instead. Callers expire idle records first.
 func (cs *changeStore) admitLocked(owner string, keep *changeRecord, bytes int64, records int) error {
 	for {
 		held := int64(0)
@@ -346,7 +355,7 @@ func (cs *changeStore) admitLocked(owner string, keep *changeRecord, bytes int64
 			return errChangeSessionFull
 		}
 	}
-	for cs.bytes+bytes > cs.ceiling {
+	for ceiling := cs.limit(); cs.bytes+bytes > ceiling; {
 		owners := make([]string, 0, len(cs.owners))
 		for name := range cs.owners {
 			owners = append(owners, name)

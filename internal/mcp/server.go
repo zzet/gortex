@@ -3734,11 +3734,8 @@ func (s *Server) ServeStdio() error {
 func (s *Server) ServeStdioInDir(cwd string) error {
 	defer s.retireSymbolPages()
 	defer s.changes.drop("")
-	if cwd == "" {
-		return server.ServeStdio(s.mcpServer)
-	}
 	return server.ServeStdio(s.mcpServer, server.WithStdioContextFunc(func(ctx context.Context) context.Context {
-		return WithSessionCWD(ctx, cwd)
+		return WithSessionCWD(withEmbeddedStdio(ctx), cwd)
 	}))
 }
 

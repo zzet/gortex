@@ -16,6 +16,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.uber.org/zap"
 
+	"github.com/zzet/gortex/internal/analysis"
 	"github.com/zzet/gortex/internal/config"
 	"github.com/zzet/gortex/internal/daemon"
 	"github.com/zzet/gortex/internal/graph"
@@ -239,17 +240,156 @@ func TestChangeSessionProposalOutcome(t *testing.T) {
 	require.Equal(t, "edited", r.Targets[0].Status)
 	require.Equal(t, "in_plan", changeFileOf(t, r, "target.go").Plan)
 
+	// The graph knows that User still calls Target, not with what arguments.
 	f.write("user.go", "package p\n\nfunc User() int { return Target(1, \"x\") }\n")
 	f.publish("user.go")
 	r = f.finish(r.ID)
 	require.Empty(t, r.Proposals[0].Untouched, changeDump(r))
+	require.Len(t, r.Proposals[0].Unconfirmed, 1)
 	require.Equal(t, "affected", changeFileOf(t, r, "user.go").Plan)
+	require.False(t, r.Complete)
 	require.True(t, r.Closed, changeDump(r))
 
 	again := f.finish(r.ID)
 	require.True(t, again.Saved)
 	require.Equal(t, r.Revision, again.Revision)
 	require.Equal(t, r.ObservedAt.UnixNano(), again.ObservedAt.UnixNano())
+}
+
+// A conflict predicted in a file that changes for another reason stays open
+// until the graph shows that it is gone.
+func TestChangeSessionConflictInEditedFile(t *testing.T) {
+	proposal := changeAnchors{Proposals: []changeProposalInput{{Symbol: "Target", Signature: "func Target(a int, b string) int"}}}
+	for name, tc := range map[string]struct {
+		edit func(*changeFixture) []string
+		open int
+	}{
+		"unrelated edit": {func(f *changeFixture) []string {
+			f.write("user.go", changeUserSrc+"\nfunc Unrelated() {}\n")
+			return []string{"user.go"}
+		}, 1},
+		"caller moved": {func(f *changeFixture) []string {
+			f.remove("user.go")
+			f.write("moved.go", changeUserSrc)
+			return []string{"user.go", "moved.go"}
+		}, 1},
+		"call removed": {func(f *changeFixture) []string {
+			f.write("user.go", "package p\n\nfunc User() int { return 1 }\n")
+			return []string{"user.go"}
+		}, 0},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newChangeFixture(t)
+			r := f.begin(proposal)
+			f.write("target.go", "package p\n\nfunc Target(a int, b string) int { return a }\n")
+			f.publish(append(tc.edit(f), "target.go")...)
+			r = f.finish(r.ID)
+			require.Empty(t, r.Proposals[0].Untouched, changeDump(r))
+			require.Len(t, r.Proposals[0].Unconfirmed, tc.open, changeDump(r))
+			require.True(t, r.Closed, changeDump(r))
+			proposals := changeCoverageOf(t, r, "proposals")
+			if tc.open == 0 {
+				require.Equal(t, changeCovered, proposals.State)
+				require.True(t, r.Complete, changeDump(r))
+				return
+			}
+			require.Equal(t, changeUnsure, proposals.State)
+			require.True(t, proposals.Final)
+			require.False(t, r.Complete)
+			require.Equal(t, verdictWarn, r.Verdict)
+		})
+	}
+}
+
+func TestChangeSiteFixed(t *testing.T) {
+	method := func(id, signature string) *graph.Node {
+		return &graph.Node{ID: id, Name: "Do", Kind: graph.KindMethod, FilePath: "a.go", Language: "go",
+			Meta: map[string]any{"signature": signature}}
+	}
+	g := graph.New()
+	declaration := method("a.go::A.Do", "func (a *A) Do(x int)")
+	g.AddNode(declaration)
+	g.AddNode(method("a.go::Same.Do", "func (s Same) Do(y int)"))
+	g.AddNode(method("a.go::Old.Do", "func (o *Old) Do()"))
+	g.AddNode(method("a.go::Unread.Do", ""))
+	for _, caller := range []string{"Linked", "Unlinked", "Dropped"} {
+		g.AddNode(&graph.Node{ID: "a.go::" + caller, Name: caller, Kind: graph.KindFunction, FilePath: "a.go", Language: "go"})
+	}
+	g.AddEdge(&graph.Edge{From: "a.go::Linked", To: declaration.ID, Kind: graph.EdgeCalls})
+	g.AddEdge(&graph.Edge{From: "a.go::Unlinked", To: graph.UnresolvedMarker + "*.Do", Kind: graph.EdgeCalls})
+	for _, tc := range []struct {
+		kind, id string
+		want     bool
+	}{
+		{"interface_violation", "a.go::Same.Do", true},
+		{"interface_violation", "a.go::Old.Do", false},
+		{"interface_violation", "a.go::Unread.Do", false},
+		{"receiver_change", declaration.ID, false},
+		{"caller_mismatch", "a.go::Linked", false},
+		{"caller_mismatch", "a.go::Unlinked", false},
+		{"removed_param", "a.go::Dropped", true},
+		{"removed_param", "a.go::Deleted", true},
+		// These moved here from b.go.
+		{"interface_violation", "b.go::Same.Do", true},
+		{"interface_violation", "b.go::Old.Do", false},
+		{"interface_violation", "b.go::Deleted.Do", true},
+		{"caller_mismatch", "b.go::Linked", false},
+		{"caller_mismatch", "b.go::Unlinked_L7", false},
+		{"caller_mismatch", "b.go::Dropped", true},
+	} {
+		name := changeIDLine.ReplaceAllString(tc.id[strings.LastIndexAny(tc.id, ":.")+1:], "")
+		site := analysis.ContractViolation{Kind: tc.kind, SymbolID: tc.id, Name: name}
+		require.Equal(t, tc.want, changeSiteFixed(g, declaration, site), "%s %s", tc.kind, tc.id)
+	}
+}
+
+// A missing signature is not one without parameters, with callers or without.
+func TestChangeSessionUnknownSignatureIsUnverified(t *testing.T) {
+	f := newChangeFixture(t)
+	for _, name := range []string{"Target", "Lone"} {
+		work := changeWork{}
+		check := f.s.changeCheckFor(f.ctx, f.s.readerFor(f.ctx), f.s.resolveNameToIDs(f.ctx, name)[0], "func "+name+"(a int, b int) int",
+			analysis.SignatureUnknown, changeWitness{Known: true}, true, nil, &work)
+		require.Equal(t, changeUnverified, check.State, name)
+		require.Empty(t, check.Sites)
+		require.False(t, check.Complete)
+	}
+}
+
+// A file over the read limit is told apart by size and time, and does not keep
+// a record from starting.
+func TestChangeSessionLargeFile(t *testing.T) {
+	f := newChangeFixture(t)
+	f.write("big.dat", "x")
+	big := filepath.Join(f.dir, "big.dat")
+	require.NoError(t, os.Truncate(big, changeMaxFileBytes+1))
+	r := f.begin(changeAnchors{})
+	r = f.refresh(r.ID)
+	require.Equal(t, changeClassPreExisting, changeFileOf(t, r, "big.dat").Class, changeDump(r))
+	when := time.Now().Add(-time.Hour)
+	require.NoError(t, os.Chtimes(big, when, when))
+	r = f.refresh(r.ID)
+	require.Equal(t, changeClassMixed, changeFileOf(t, r, "big.dat").Class, changeDump(r))
+}
+
+// Only the embedded stdio server has a session without an id.
+func TestChangeSessionNeedsSession(t *testing.T) {
+	f := newChangeFixture(t)
+	unnamed := context.Background()
+	for name, call := range map[string]func() error{
+		"begin":    func() error { _, err := f.s.changeBegin(unnamed, "x", "", changeAnchors{}); return err },
+		"validate": func() error { _, err := f.s.changeValidate(unnamed, "", "all", ""); return err },
+		"finish":   func() error { _, err := f.s.changeFinish(unnamed, "cs_1"); return err },
+		"status":   func() error { _, err := f.s.changeStatus(unnamed, "cs_1"); return err },
+		"list":     func() error { _, err := f.s.changeList(unnamed); return err },
+		"discard":  func() error { return f.s.changeDiscard(unnamed, "cs_1") },
+	} {
+		t.Run(name, func(t *testing.T) { requireChangeReason(t, call(), changeNoSession) })
+	}
+	stdio := withEmbeddedStdio(unnamed)
+	r, err := f.s.changeBegin(stdio, "x", "", changeAnchors{})
+	require.NoError(t, err)
+	require.NoError(t, f.s.changeDiscard(stdio, r.ID))
 }
 
 // Signature evidence belongs to one declaration and survives an unrelated edit;
@@ -297,7 +437,8 @@ func TestChangeSessionDirtyBeforeBegin(t *testing.T) {
 	old := changeCoverageOf(t, r, "removed_declarations")
 	require.Equal(t, changeUnsure, old.State, "the version of begin was not kept")
 	require.Equal(t, []string{"target.go"}, old.Items)
-	require.False(t, r.Closed)
+	require.False(t, r.Complete)
+	require.True(t, r.Closed, "no later call can close this gap: %s", changeDump(r))
 }
 
 // tryChangeGit is mustGit for a command that is expected to fail.
@@ -395,8 +536,9 @@ func TestChangeSessionRenameAndDelete(t *testing.T) {
 	}
 	require.ElementsMatch(t, []string{"Lone", "Other"}, removed, "the moved declaration still exists")
 	require.False(t, r.Complete, "who used a removed declaration cannot be looked up")
-	require.False(t, changeCoverageOf(t, r, "removed_declarations").WaitingHelps)
-	require.False(t, r.Closed)
+	require.True(t, changeCoverageOf(t, r, "removed_declarations").Final)
+	require.Equal(t, verdictWarn, r.Verdict)
+	require.True(t, r.Closed, changeDump(r))
 }
 
 // Deleting one function from a file leaves nothing of it in the new graph.
@@ -409,6 +551,23 @@ func TestChangeSessionReportsRemovedDeclaration(t *testing.T) {
 	require.Len(t, r.Removed, 1, changeDump(r))
 	require.Equal(t, "Lone", r.Removed[0].Name)
 	require.False(t, r.Complete)
+	require.True(t, r.Closed)
+}
+
+// Methods are told apart by their type, and a declaration that only moved to
+// another line, which can be part of its id, is still the same one.
+func TestChangeSessionRemovedMethodOfAnotherType(t *testing.T) {
+	f := newChangeFixture(t)
+	const types = "type A struct{}\n\ntype B struct{}\n\nfunc init() {}\n\nfunc init() {}\n\n"
+	f.write("types.go", "package p\n\n"+types+"func (A) String() string { return \"a\" }\n")
+	mustGit(t, f.dir, "add", "types.go")
+	mustGit(t, f.dir, "commit", "-m", "types")
+	f.write("types.go", "package p\n\n// Moves every line.\n\n"+types+"func (B) String() string { return \"b\" }\n")
+	f.publish("types.go")
+	r, err := f.s.changeValidate(f.ctx, "", "all", "")
+	require.NoError(t, err)
+	require.Len(t, r.Removed, 1, changeDump(r))
+	require.True(t, strings.HasSuffix(r.Removed[0].ID, "A.String"), r.Removed[0].ID)
 }
 
 func TestChangeSessionNoSymbols(t *testing.T) {
@@ -578,6 +737,7 @@ func TestChangeSessionRefusesUnprovenBaseline(t *testing.T) {
 	require.Empty(t, f.s.changes.owners, "a refused begin leaves no record")
 	require.Zero(t, f.s.changes.bytes)
 }
+
 func TestChangeSessionUnresolvedTargets(t *testing.T) {
 	f := newChangeFixture(t)
 	f.write("sub/dup.go", "package sub\n\nfunc Lone() {}\n")
@@ -720,6 +880,7 @@ func TestChangeSessionLostScope(t *testing.T) {
 	}
 	session := WithSessionID(context.Background(), "owner")
 	inA, inB := WithSessionCWD(session, paths["repo-a"]), WithSessionCWD(session, paths["repo-b"])
+	require.NotEqual(t, srv.changeScope(inA), srv.changeScope(inB), "evidence is not shared between scopes")
 	r, err := srv.changeBegin(inA, "x", "", changeAnchors{Symbols: []string{"Target"}})
 	require.NoError(t, err)
 	require.False(t, r.Complete, "relations between repositories are not resolved yet")

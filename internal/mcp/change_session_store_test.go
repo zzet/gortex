@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"runtime/debug"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -135,6 +136,45 @@ func TestChangeStoreExpiry(t *testing.T) {
 	require.Nil(t, cs.timer)
 	_, _, err = cs.start(t.Context(), "a")
 	require.Equal(t, errChangeClosing, err)
+}
+
+// A publication frees expired records before it reclaims a closed one that is
+// still in use, and does not bring back its own record once that has expired.
+func TestChangeStorePublishExpiresFirst(t *testing.T) {
+	const size = 1 << 20
+	idle := int64(changeRecordIdle.Seconds())
+	cs, clock := changeStoreAt(2*size + changeRecordOverhead + changeOpReserve)
+	defer cs.close()
+	_, err := putChange(t, cs, "expired", size-changeRecordOverhead, false)
+	require.NoError(t, err)
+	clock.Store(100)
+	closed, err := putChange(t, cs, "closed", size-changeRecordOverhead, true)
+	require.NoError(t, err)
+	op, _, err := cs.start(t.Context(), "a")
+	require.NoError(t, err)
+	clock.Store(idle)
+	require.NoError(t, op.publish(make([]byte, size), false))
+	op.release()
+	_, err = cs.read("closed", closed)
+	require.NoError(t, err, "the expired record made enough room")
+	require.Empty(t, cs.owners["expired"])
+	requireChangeBytes(t, cs)
+
+	op, _, err = cs.resume(t.Context(), "a", op.id)
+	require.NoError(t, err)
+	clock.Add(idle)
+	require.Equal(t, errChangeGone, op.publish([]byte("late"), false))
+	op.release()
+	require.Zero(t, cs.bytes)
+}
+
+func TestChangeStoreFollowsMemoryLimit(t *testing.T) {
+	was := debug.SetMemoryLimit(8 << 30)
+	defer debug.SetMemoryLimit(was)
+	cs := &changeStore{}
+	require.EqualValues(t, 128<<20, cs.limit())
+	debug.SetMemoryLimit(4 << 30)
+	require.EqualValues(t, 64<<20, cs.limit())
 }
 
 func TestChangeStoreRemovalCancelsWork(t *testing.T) {

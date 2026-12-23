@@ -60,12 +60,20 @@ func TestGitDiffEntriesListsBothSidesOfARename(t *testing.T) {
 	missing := "1111111111111111111111111111111111111111"
 	oids := []string{got["gone name.go"].OldOID, missing, got["keep.go"].OldOID}
 	var contents []string
-	require.NoError(t, ReadGitBlobs(t.Context(), dir, oids, func(i int, content []byte) {
+	gone := "package p\n\nfunc Gone() {}\n"
+	// The limit holds either blob but not both, which takes two reads.
+	require.NoError(t, ReadGitBlobs(t.Context(), dir, oids, int64(len(gone)), func(i int, content []byte) {
 		require.Len(t, contents, i)
 		require.Equal(t, i == 1, content == nil)
 		contents = append(contents, string(content))
 	}))
-	require.Equal(t, []string{"package p\n\nfunc Gone() {}\n", "", "package p\n"}, contents)
+	require.Equal(t, []string{gone, "", "package p\n"}, contents)
+
+	var read []bool
+	require.NoError(t, ReadGitBlobs(t.Context(), dir, oids, int64(len(gone)-1), func(_ int, content []byte) {
+		read = append(read, content != nil)
+	}))
+	require.Equal(t, []bool{false, false, true}, read, "a blob over the limit is not read")
 
 	_, err = parseRawDiff("not a record\x00path\x00")
 	require.Error(t, err)
@@ -127,4 +135,7 @@ func TestCompareSignature(t *testing.T) {
 	} {
 		require.Equal(t, tc.want, CompareSignature(node(tc.indexed), tc.proposed), "%s against %s", tc.proposed, tc.indexed)
 	}
+	require.True(t, SameParameters(node("func (a *A) F(x int)"), node("func (b B) F(y int) error")), "receivers may differ")
+	require.False(t, SameParameters(node("func F(a int)"), node("func F(a string)")))
+	require.False(t, SameParameters(node(""), node("func F()")), "a missing signature is not an empty one")
 }
