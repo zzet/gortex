@@ -1,6 +1,7 @@
 package indexer
 
 import (
+	"context"
 	"sort"
 	"strings"
 	"sync/atomic"
@@ -50,6 +51,10 @@ func (idx *Indexer) materializeDataflowParams() {
 	materializeDataflowParamsLogged(idx.graph, idx.logger)
 }
 
+func (idx *Indexer) materializeDataflowParamsContext(ctx context.Context) error {
+	return materializeDataflowParamsLoggedContext(ctx, idx.graph, idx.logger)
+}
+
 // dataflowLogger receives the whole-graph pass line when the caller has no
 // logger of its own (the multi-repository master resolve). A no-op until
 // SetDataflowLogger installs the daemon's.
@@ -84,8 +89,12 @@ func materializeDataflowParamsInGraph(g graph.Store) {
 // FTS statement rows, txns the begun write transactions. Concurrent writers
 // contribute to the interval.
 func materializeDataflowParamsLogged(g graph.Store, logger *zap.Logger) {
+	_ = materializeDataflowParamsLoggedContext(context.Background(), g, logger)
+}
+
+func materializeDataflowParamsLoggedContext(ctx context.Context, g graph.Store, logger *zap.Logger) error {
 	if g == nil {
-		return
+		return ctx.Err()
 	}
 	if logger == nil {
 		logger = dataflowLogger.Load()
@@ -97,10 +106,16 @@ func materializeDataflowParamsLogged(g graph.Store, logger *zap.Logger) {
 	started, writes := time.Now(), sample()
 	scanned, rewritten := 0, 0
 	forEachDataflowEdgeBatch(g, dataflowRewriteBatchSize, func(edges []*graph.Edge) bool {
+		if ctx.Err() != nil {
+			return false
+		}
 		scanned += len(edges)
 		rewritten += rewriteDataflowBatch(g, edges)
 		return true
 	})
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	d := sample().Since(writes)
 	logger.Info("dataflow: whole-graph pass complete",
 		zap.Duration("elapsed", time.Since(started)),
@@ -110,6 +125,7 @@ func materializeDataflowParamsLogged(g graph.Store, logger *zap.Logger) {
 		zap.Int64("wal_bytes", d.WALBytes()),
 		zap.Int64("rows", d.Rows.Total()),
 		zap.Int64("txns", d.Transactions))
+	return nil
 }
 
 // materializeDataflowParamsForFilesInGraph materializes arg_of / returns_to
