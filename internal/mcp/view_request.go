@@ -1632,6 +1632,9 @@ func (r *baseGraphReader) AllowingWithdrawnRepos(prefixes ...string) graph.Reade
 	return &baseGraphReader{base: next, repoPrefix: r.repoPrefix}
 }
 
+// Base is the corpus reader r narrows.
+func (r *baseGraphReader) Base() graph.Reader { return r.base }
+
 // inScope is the view's membership predicate.
 //
 // The repository a node was indexed under decides it. The file fallback covers

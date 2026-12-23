@@ -673,6 +673,61 @@ func assertHookTimeoutsInSeconds(t *testing.T, hooks map[string]any) {
 	require.NotZero(t, checked, "no hook entries checked")
 }
 
+func TestInstallHook_BacksUpMalformedSettings(t *testing.T) {
+	original := "{\"theme\":\"dark\",\"permissions\":{\"allow\":[\"Bash\"]}\n"
+	for _, tc := range []struct {
+		name   string
+		dryRun bool
+	}{
+		{name: "write"},
+		{name: "dry-run", dryRun: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			settingsPath := filepath.Join(t.TempDir(), "settings.local.json")
+			require.NoError(t, os.WriteFile(settingsPath, []byte(original), 0o644))
+
+			var logs strings.Builder
+			_, err := InstallHookWithMode(&logs, settingsPath, HookModeDeny, agents.ApplyOpts{DryRun: tc.dryRun})
+			require.NoError(t, err)
+
+			if tc.dryRun {
+				after, err := os.ReadFile(settingsPath)
+				require.NoError(t, err)
+				assert.Equal(t, original, string(after))
+				_, err = os.Stat(settingsPath + ".bak")
+				assert.True(t, os.IsNotExist(err), "dry run must not write a backup")
+				return
+			}
+
+			backup, err := os.ReadFile(settingsPath + ".bak")
+			require.NoError(t, err)
+			assert.Equal(t, original, string(backup))
+			info, err := os.Stat(settingsPath + ".bak")
+			require.NoError(t, err)
+			wantPerm := os.FileMode(0o600)
+			if runtime.GOOS == "windows" {
+				// Windows reports writable files as 0666 regardless of Unix permission bits.
+				wantPerm = 0o666
+			}
+			assert.Equal(t, wantPerm, info.Mode().Perm())
+			assert.Contains(t, logs.String(), "malformed; backup saved to "+settingsPath+".bak")
+			assert.NotEmpty(t, readSettingsHooks(t, settingsPath))
+		})
+	}
+}
+
+func TestInstallHook_EmptySettingsGetsNoBackup(t *testing.T) {
+	settingsPath := filepath.Join(t.TempDir(), "settings.local.json")
+	require.NoError(t, os.WriteFile(settingsPath, []byte("\n  \n"), 0o644))
+
+	_, err := InstallHookWithMode(io.Discard, settingsPath, HookModeDeny, agentsApplyOptsZero())
+	require.NoError(t, err)
+
+	_, err = os.Stat(settingsPath + ".bak")
+	assert.True(t, os.IsNotExist(err), "empty settings file must not be backed up as malformed")
+	assert.NotEmpty(t, readSettingsHooks(t, settingsPath))
+}
+
 func TestInstallHook_TimeoutsInSeconds(t *testing.T) {
 	settingsPath := filepath.Join(t.TempDir(), "settings.local.json")
 	_, err := InstallHookWithMode(io.Discard, settingsPath, HookModeDeny, agentsApplyOptsZero())
@@ -744,6 +799,54 @@ func TestInstallHook_KeepsCustomGortexTimeout(t *testing.T) {
 	assert.Equal(t, agents.ActionSkip, action.Action)
 	got := readSettingsHooks(t, settingsPath)["Stop"].([]any)[0].(map[string]any)["hooks"].([]any)[0].(map[string]any)
 	assert.Equal(t, float64(45), got["timeout"])
+}
+
+// TestInstallHook_LeavesMalformedHooks: a hooks value that is not an object, an
+// event in it that is not a list, and a file holding only null panicked the
+// install. A file with a wrong type is left as it is and the error names it.
+// Empty and null are absent values, for the whole file, for hooks and for an
+// event, and a file that is not a JSON object is replaced.
+func TestInstallHook_LeavesMalformedHooks(t *testing.T) {
+	for _, before := range []string{`{"hooks":"x"}`, `{"hooks":["x"]}`, `{"hooks":{"Stop":"x"}}`, `{"hooks":{"PreToolUse":"x"}}`} {
+		t.Run(before, func(t *testing.T) {
+			settingsPath := filepath.Join(t.TempDir(), "settings.local.json")
+			require.NoError(t, os.WriteFile(settingsPath, []byte(before), 0o644))
+			for _, dryRun := range []bool{true, false} {
+				_, err := InstallHook(io.Discard, settingsPath, agents.ApplyOpts{DryRun: dryRun})
+				require.Error(t, err, "dry run %v", dryRun)
+				assert.Contains(t, err.Error(), settingsPath, "dry run %v", dryRun)
+			}
+			after, err := os.ReadFile(settingsPath)
+			require.NoError(t, err)
+			assert.Equal(t, before, string(after))
+			assert.NoFileExists(t, settingsPath+".bak")
+		})
+	}
+	for _, before := range []string{"", "\n", `null`, `{"hooks":null}`, `{"hooks":{"Stop":null}}`, `{`, `[1]`, `"x"`} {
+		t.Run(before, func(t *testing.T) {
+			settingsPath := filepath.Join(t.TempDir(), "settings.local.json")
+			require.NoError(t, os.WriteFile(settingsPath, []byte(before), 0o644))
+			_, err := InstallHook(io.Discard, settingsPath, agents.ApplyOpts{DryRun: true})
+			require.NoError(t, err)
+			after, err := os.ReadFile(settingsPath)
+			require.NoError(t, err)
+			assert.Equal(t, before, string(after))
+			_, err = InstallHook(io.Discard, settingsPath, agentsApplyOptsZero())
+			require.NoError(t, err)
+			assert.True(t, hasGortexHookEntry(readSettingsHooks(t, settingsPath), "Stop"))
+		})
+	}
+}
+
+func TestInstallHook_WritesEveryGortexHookEvent(t *testing.T) {
+	settingsPath := filepath.Join(t.TempDir(), "settings.local.json")
+	_, err := InstallHook(io.Discard, settingsPath, agentsApplyOptsZero())
+	require.NoError(t, err)
+	var events []string
+	for event := range readSettingsHooks(t, settingsPath) {
+		events = append(events, event)
+	}
+	assert.ElementsMatch(t, gortexHookEvents, events)
 }
 
 func TestFirstShellTokenAndGortexHookRecognition(t *testing.T) {
@@ -878,4 +981,34 @@ func TestInspectCountsQuotedHooks(t *testing.T) {
 	if state.Hooks["SessionStart"] != 1 || state.Hooks["Stop"] != 0 {
 		t.Fatalf("Hooks = %v, want the quoted SessionStart counted and the foreign Stop not", state.Hooks)
 	}
+}
+
+func TestInstallHook_BackupFailurePreservesSettings(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "settings.local.json")
+	original := []byte("{broken")
+	require.NoError(t, os.WriteFile(path, original, 0o600))
+	require.NoError(t, os.Mkdir(path+".bak", 0o700))
+	var logs strings.Builder
+	_, err := InstallHookWithMode(&logs, path, HookModeDeny, agents.ApplyOpts{})
+	require.ErrorContains(t, err, path+".bak")
+	after, err := os.ReadFile(path)
+	require.NoError(t, err)
+	assert.Equal(t, original, after)
+	assert.NotContains(t, logs.String(), "backup saved")
+}
+
+func TestInstallHook_PreservesExistingBackups(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "settings.local.json")
+	for _, suffix := range []string{"", ".bak", ".bak.1"} {
+		require.NoError(t, os.WriteFile(path+suffix, []byte("{broken"+suffix), 0o600))
+	}
+	var logs strings.Builder
+	_, err := InstallHookWithMode(&logs, path, HookModeDeny, agents.ApplyOpts{})
+	require.NoError(t, err)
+	for suffix, want := range map[string]string{".bak": "{broken.bak", ".bak.1": "{broken.bak.1", ".bak.2": "{broken"} {
+		data, err := os.ReadFile(path + suffix)
+		require.NoError(t, err)
+		assert.Equal(t, want, string(data), suffix)
+	}
+	assert.Contains(t, logs.String(), "backup saved to "+path+".bak.2")
 }

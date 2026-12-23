@@ -656,7 +656,7 @@ func (s *Server) componentsForOne(ctx context.Context, req mcp.CallToolRequest, 
 		name, _ := e.Meta["child_name"].(string)
 		if name == "" {
 			if strings.HasPrefix(e.To, "unresolved::") {
-				name = strings.TrimPrefix(e.To, "unresolved::")
+				name = graph.UnresolvedSymbolName(e.To)
 			} else if n := reader.GetNode(e.To); n != nil {
 				name = n.Name
 			}

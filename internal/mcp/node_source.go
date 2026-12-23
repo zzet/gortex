@@ -315,8 +315,9 @@ func (s *Server) pendingRecordReceipt(ctx context.Context, record *mutationCommi
 // waitErr reports a request that ended while it waited for the file. The
 // lookup did not run then, so the symbol is not known to be missing.
 func (s *Server) pendingSymbolTarget(ctx context.Context, id string) (node *graph.Node, receipt string, waitErr error) {
-	graphPath, local, ok := strings.Cut(id, "::")
-	if !ok || graphPath == "" || local == "" {
+	id = s.graphRelID(ctx, id)
+	_, graphPath, _, _, ok := parsePhysicalSymbolID(id)
+	if !ok || graphPath == "ext" {
 		return nil, "", nil
 	}
 	absPath, err := s.resolveGraphPath(ctx, graphPath)
@@ -353,7 +354,10 @@ func (s *Server) pendingSymbolTarget(ctx context.Context, id string) (node *grap
 	if owner == nil {
 		return nil, "", nil
 	}
-	return nil, s.pendingPathReceipt(lockCtx, &graph.Node{ID: id, FilePath: graphPath, RepoPrefix: owner.RepoPrefix()}, absPath), nil
+	// The pending declaration has no graph row yet. Its owner supplies the
+	// real workspace, which need not have the same name as the repository.
+	target := physicalScopeNode(physicalSymbolTarget{canonicalID: id, graphPath: graphPath, owner: owner})
+	return nil, s.pendingPathReceipt(lockCtx, target, absPath), nil
 }
 
 // pendingReferenceTarget resolves the target of a refactor that also needs
@@ -362,6 +366,7 @@ func (s *Server) pendingSymbolTarget(ctx context.Context, id string) (node *grap
 // only the projection holds is refused until the file publishes. Both results
 // are nil when the symbol is not found.
 func (s *Server) pendingReferenceTarget(ctx context.Context, id, op string) (*graph.Node, *mcp.CallToolResult) {
+	id = s.graphRelID(ctx, id)
 	node, receipt, waitErr := s.pendingSymbolTarget(ctx, id)
 	if waitErr != nil {
 		return nil, mcp.NewToolResultError(mutationLockError(op, waitErr))

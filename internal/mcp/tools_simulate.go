@@ -611,6 +611,7 @@ const (
 	simulationBudget
 	simulationImpactCut
 	simulationDispatch
+	simulationPending
 )
 
 func (issues simulationIssues) unknownTargets() bool {
@@ -637,6 +638,7 @@ func (issues simulationIssues) reasons() []string {
 		{simulationBudget, "step analysis deadline reached"},
 		{simulationImpactCut, "impact walk truncated"},
 		{simulationDispatch, "unresolved dispatch may add callers"},
+		{simulationPending, "relations of recent edits are still being resolved"},
 	} {
 		if issues&reason.flag != 0 {
 			reasons = append(reasons, reason.text)
@@ -672,6 +674,9 @@ func (issues *simulationIssues) observeImpact(result *analysis.ImpactResult) {
 	}
 	if graph.LowerBoundCaveat(result.Boundaries) {
 		*issues |= simulationDispatch
+	}
+	if result.Pending {
+		*issues |= simulationPending
 	}
 }
 

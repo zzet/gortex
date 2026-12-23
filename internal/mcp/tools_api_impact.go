@@ -76,7 +76,7 @@ func (s *Server) handleAPIImpact(ctx context.Context, req mcp.CallToolRequest) (
 	if route == "" && file == "" {
 		return mcp.NewToolResultError("either route or file is required"), nil
 	}
-	allowed, err := s.resolveRepoFilter(ctx, req)
+	allowed, _, err := s.resolveRepoFilter(ctx, req)
 	if err != nil {
 		return mcp.NewToolResultError(err.Error()), nil
 	}
@@ -259,7 +259,9 @@ func (s *Server) buildAPIImpactReport(ctx context.Context, p contracts.Contract,
 	// Blast radius + execution flows from the real impact analysis.
 	var impact *analysis.ImpactResult
 	if p.SymbolID != "" {
-		impact = analysis.AnalyzeImpact(s.readerFor(ctx), []string{p.SymbolID}, s.getCommunities(), s.getProcesses())
+		impactCtx, cancel := context.WithTimeout(ctx, impactClosureTimeout)
+		defer cancel()
+		impact = analysis.AnalyzeImpactContext(impactCtx, s.readerFor(ctx), []string{p.SymbolID}, s.getCommunities(), s.getProcesses())
 	}
 	if impact != nil {
 		rep.ExecutionFlows = impact.AffectedProcesses

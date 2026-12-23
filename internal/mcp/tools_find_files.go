@@ -105,7 +105,8 @@ func (s *Server) handleFindFiles(ctx context.Context, req mcp.CallToolRequest) (
 	if debug {
 		phase = time.Now()
 	}
-	resolved, errResult := s.resolveScope(ctx, req, IntentLocate)
+	pf := s.resolvePathFilter(ctx, req, fieldQuery{})
+	resolved, errResult := s.resolveScope(ctx, req, IntentLocate, pf.hasForeign)
 	if debug {
 		scopeMS = float64(time.Since(phase)) / float64(time.Millisecond)
 	}
@@ -119,7 +120,11 @@ func (s *Server) handleFindFiles(ctx context.Context, req mcp.CallToolRequest) (
 	if limit > 500 {
 		limit = 500
 	}
-	pathFilter := s.resolvePathFilter(req, fieldQuery{})
+	if applyPinnedRepo(&resolved, pf.pinnedRepo) {
+		return s.respondScopedJSONOrTOON(ctx, req, map[string]any{"query": query, "glob": glob, "files": []fileHit{}, "count": 0, "truncated": false}, resolved)
+	}
+	pathFilter := normalizePathPrefixes(pf.paths)
+	activeRepos := scopedRepoPrefixes(pf.tracked, resolved.RepoAllow)
 	scopeOpts := querypkg.QueryOptions{
 		WorkspaceID: resolved.WorkspaceID,
 		ProjectID:   resolved.ProjectID,
@@ -190,7 +195,7 @@ func (s *Server) handleFindFiles(ctx context.Context, req mcp.CallToolRequest) (
 		if !granted {
 			rel = repoRelativePath(n)
 		}
-		if len(pathFilter) > 0 && !pathMatchesAnyPrefix(rel, pathFilter) {
+		if len(pathFilter) > 0 && ((granted && !pathMatchesAnyPrefix(rel, pathFilter)) || (!granted && !nodeMatchesPathFilter(n, pathFilter, activeRepos))) {
 			continue
 		}
 		pathAccepted++

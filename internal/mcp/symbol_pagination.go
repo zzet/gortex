@@ -351,9 +351,13 @@ func (s *Server) continueSymbolPage(ctx context.Context, req mcplib.CallToolRequ
 	entry.owner.recordSearch(q)
 	ctx = context.WithValue(ctx, symbolPageOwnerKey{}, entry.owner)
 	ctx = context.WithValue(ctx, symbolPageCacheKey{}, s.symbolPages(ctx))
-	scope, refusal := s.resolveScope(ctx, requestWithInlineScopeClauses(req, parseFieldQuery(q)), IntentLocate)
-	if refusal != nil {
-		return refusal, nil, true
+	scope, _, short, serr := s.resolveSymbolSearchScope(ctx, req, parseFieldQuery(q))
+	if serr != nil || (short != nil && short.IsError) {
+		return short, serr, true
+	}
+	if short != nil {
+		// A disjoint first page is empty, but cannot continue a prior sequence.
+		return symbolPageError("query, scope, or view changed"), nil, true
 	}
 	identity, err := s.symbolPageIdentity(ctx, req, scope)
 	if err != nil {

@@ -96,7 +96,7 @@ func (s *Server) handleGraphQuery(ctx context.Context, req mcp.CallToolRequest) 
 		}
 	}
 
-	allowed, filterErr := s.resolveRepoFilter(ctx, req)
+	allowed, _, filterErr := s.resolveRepoFilter(ctx, req)
 	if filterErr != nil {
 		return mcp.NewToolResultError(filterErr.Error()), nil
 	}
@@ -387,6 +387,9 @@ func evalGraphQuery(eng *query.Engine, stages []gqStage, limit int) (*query.SubG
 				} else {
 					edges = eng.GetInEdges(src.ID)
 				}
+				// The limit keeps the first nodes reached. Stored order
+				// depends on which files were saved last.
+				query.SortEdgesForPage(edges)
 				for _, e := range edges {
 					if !kindSet[e.Kind] {
 						continue

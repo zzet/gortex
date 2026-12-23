@@ -39,7 +39,8 @@ type prReviewOut struct {
 		Callers []string `json:"callers"`
 	} `json:"diff_context"`
 	Verify *struct {
-		Clean      bool `json:"clean"`
+		Clean      bool     `json:"clean"`
+		Errors     []string `json:"errors"`
 		Violations []struct {
 			SymbolID string `json:"symbol_id"`
 			Kind     string `json:"kind"`
@@ -286,6 +287,39 @@ func TestPRReviewContext_VerifyBrokenImplementor(t *testing.T) {
 	require.Equal(t, prReviewBlock, out.Verdict, "a broken implementor blocks")
 }
 
+// TestPRReviewContext_VerifyMissingSignature: an implementor without a stored
+// signature is unverified, not broken, and changed symbols without one are not
+// verified at all.
+func TestPRReviewContext_VerifyMissingSignature(t *testing.T) {
+	srv, dog := buildInterfaceBreakGraph(t)
+	const cat, cow = "pkg/cat.go::Cat.Speak", "pkg/cow.go::Cow.Speak"
+	srv.graph.AddNode(&graph.Node{ID: "pkg/cow.go::Cow", Name: "Cow", Kind: graph.KindType, FilePath: "pkg/cow.go", Language: "go"})
+	srv.graph.AddNode(&graph.Node{ID: cow, Name: "Speak", Kind: graph.KindMethod, FilePath: "pkg/cow.go", Language: "go",
+		Meta: map[string]any{"signature": "func (c Cow) Speak(loud bool)"}})
+	srv.graph.AddEdge(&graph.Edge{From: cow, To: "pkg/cow.go::Cow", Kind: graph.EdgeMemberOf})
+	srv.graph.AddEdge(&graph.Edge{From: "pkg/cow.go::Cow", To: "pkg/iface.go::Speaker", Kind: graph.EdgeImplements})
+	srv.graph.AddNode(&graph.Node{ID: cat, Name: "Speak", Kind: graph.KindMethod, FilePath: "pkg/cat.go", Language: "go"})
+
+	review := func(ids ...string) prReviewOut {
+		return decodePRReview(t, callPRReviewContext(t, srv, t.Context(), map[string]any{
+			"ids": strings.Join(ids, ","), "audit_config": false,
+		}))
+	}
+
+	// Both changed methods share the unverified implementor; it is listed once.
+	out := review(dog, cow)
+	require.NotNil(t, out.Verify)
+	require.Empty(t, out.Verify.Violations)
+	require.False(t, out.Verify.Clean)
+	require.Equal(t, []string{cat + ": implementor signature arity unknown"}, out.Verify.Errors)
+	status, _ := gateStatus(out, "verify_change")
+	require.Equal(t, prReviewWarn, status)
+
+	out = review("pkg/dog.go::Dog", cat)
+	require.Nil(t, out.Verify)
+	status, _ = gateStatus(out, "verify_change")
+	require.Equal(t, prReviewPass, status)
+}
 func TestPRReviewVerifyGate_GoReceiverWithoutCallers(t *testing.T) {
 	const id = "server.go::Server.M"
 	g := graph.New()

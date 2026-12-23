@@ -66,7 +66,7 @@ func (s *Server) handleAnalyzeUnsafePatterns(ctx context.Context, req mcp.CallTo
 	limit := intArg(args, "limit", 200)
 	excludeTests, excludeTestsSet := boolArg(args, "exclude_tests")
 
-	allowedRepos, err := s.resolveRepoFilter(ctx, req)
+	allowedRepos, _, err := s.resolveRepoFilter(ctx, req)
 	if err != nil {
 		return mcp.NewToolResultError(err.Error()), nil
 	}
@@ -101,6 +101,7 @@ func (s *Server) handleAnalyzeUnsafePatterns(ctx context.Context, req mcp.CallTo
 		}
 	}
 
+	findingText := s.astFindingText(ctx, targets)
 	rows := make([]unsafePatternRow, 0, 64)
 	summary := make(map[string]*unsafePatternSummary, len(astquery.UnsafePatternDetectors))
 	var errsAcc []string
@@ -170,7 +171,7 @@ func (s *Server) handleAnalyzeUnsafePatterns(ctx context.Context, req mcp.CallTo
 				File:     m.File,
 				Line:     m.Line,
 				Symbol:   m.SymbolID,
-				Text:     m.Text,
+				Text:     findingText(m),
 			})
 			entry.Count++
 		}

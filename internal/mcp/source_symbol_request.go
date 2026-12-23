@@ -2,7 +2,6 @@ package mcp
 
 import (
 	"context"
-	"path"
 	"path/filepath"
 	"strings"
 
@@ -14,8 +13,9 @@ import (
 )
 
 type linkedSymbolSource struct {
-	node  *graph.Node
-	entry *projectionEntry
+	node        *graph.Node
+	entry       *projectionEntry
+	requestedID string
 }
 
 // resolvePendingLinkedSymbolSource admits only the exact file and symbol of
@@ -40,9 +40,9 @@ func (s *Server) resolvePendingLinkedSymbolSource(ctx context.Context, selector 
 	if OverlayViewFromContext(ctx) != nil || (s.overlays != nil && s.overlays.Has(OverlayCohortIDFromContext(ctx))) {
 		return nil
 	}
-	id := req.GetString("id", "")
-	file, local, ok := strings.Cut(id, "::")
-	if !ok || local == "" || file == "" || !filepath.IsLocal(file) || path.Clean(file) != file || strings.Contains(file, "\\") {
+	id := strings.TrimSpace(req.GetString("id", ""))
+	_, diskFile, virtualScope, localPart, ok := parsePhysicalSymbolID(id)
+	if !ok || diskFile == "ext" {
 		return nil
 	}
 	if len(pendingFileProjections.snap.Load().entries) == 0 {
@@ -57,7 +57,12 @@ func (s *Server) resolvePendingLinkedSymbolSource(ctx context.Context, selector 
 		return nil
 	}
 	checkout := control.Checkout
-	owner, rel := s.indexerForRelCtx(ctx, file)
+	c := s.classifyViewPath(ctx, viewPathRoot{root: checkout.RootPath, repoPrefix: control.RepoPrefix}, diskFile, false)
+	if c.kind == viewPathEscaped || c.kind == viewPathTrackedForeign || c.rel == "" || c.rel == "." || !filepath.IsLocal(filepath.FromSlash(c.rel)) {
+		return nil
+	}
+	graphPath := joinRepoPrefix(control.RepoPrefix, c.rel)
+	owner, rel := s.indexerForRelCtx(ctx, graphPath)
 	if owner == nil || owner.RepoPrefix() != control.RepoPrefix {
 		return nil
 	}
@@ -65,11 +70,12 @@ func (s *Server) resolvePendingLinkedSymbolSource(ctx context.Context, selector 
 	abs := filepath.Join(root, filepath.FromSlash(rel))
 	key := pathkey.MutationKey(abs)
 	entry := pendingFileProjections.snap.Load().entries[key]
-	if entry == nil || entry.commitSeq == 0 || entry.tombstone || entry.graphPath != file || entry.repoPrefix != control.RepoPrefix || entry.layer == nil {
+	if entry == nil || entry.commitSeq == 0 || entry.tombstone || entry.graphPath != graphPath || entry.repoPrefix != control.RepoPrefix || entry.layer == nil {
 		return nil
 	}
-	node := entry.layer.NodeByID(id)
-	if node == nil || node.FilePath != file || node.RepoPrefix != control.RepoPrefix || externalNode(node) ||
+	canonicalID := graphPath + virtualScope + "::" + localPart
+	node := entry.layer.NodeByID(canonicalID)
+	if node == nil || node.FilePath != graphPath || node.RepoPrefix != control.RepoPrefix || externalNode(node) ||
 		node.StartLine <= 0 || node.EndLine < node.StartLine || !s.nodeInSessionScope(ctx, node) {
 		return nil
 	}
@@ -96,7 +102,7 @@ func (s *Server) resolvePendingLinkedSymbolSource(ctx context.Context, selector 
 		sourceScope: "file", sourceGraphPending: true, sourcePendingPaths: []string{rel},
 		sourceRootInfo: rootInfo, sourceResolvedRoot: resolvedRoot,
 		sourceCheckoutIncarnation: checkout.Incarnation, sourceRepoPrefix: control.RepoPrefix,
-		linkedSymbolSource: &linkedSymbolSource{node: node, entry: entry},
+		linkedSymbolSource: &linkedSymbolSource{node: node, entry: entry, requestedID: id},
 		declared:           graphview.Completeness{graphview.CapSourceSnapshot: graphview.StateComplete},
 	}
 }

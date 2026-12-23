@@ -78,7 +78,7 @@ func parseDiffArg(req mcp.CallToolRequest) (diffText string, diffProvided bool, 
 // disk; on a standalone single-repo server (s.multiIndexer == nil) an empty
 // repoPrefix remains permitted even when callers pass repo: "." or a path.
 func (s *Server) reviewAccessPolicy(ctx context.Context, req mcp.CallToolRequest, repoRoot, repoPrefix string) (allowedRepos map[string]bool, repoAllowed, diskReadAllowed bool, err error) {
-	allowedRepos, err = s.resolveRepoFilter(ctx, req)
+	allowedRepos, _, err = s.resolveRepoFilter(ctx, req)
 	if err != nil {
 		return nil, false, false, err
 	}

@@ -260,6 +260,46 @@ func reuseBindDiffers(cur *reuseVal, e *graph.Edge, semMeta map[string]any) bool
 		cur.origin != e.Origin || cur.tier != e.Tier || !maps.Equal(cur.semanticMeta, semMeta)
 }
 
+// dropReuseOfAddedNames makes the resolver decide every reference whose name
+// gained a declaration in the reparse. The captured target may have been a
+// guess: a call to a method its type did not declare yet binds to another
+// type's method of that name.
+func dropReuseOfAddedNames(reuse map[reuseKey]*reuseVal, added map[string]struct{}) {
+	if len(added) == 0 {
+		return
+	}
+	for key := range reuse {
+		if _, ok := added[key.name]; ok {
+			poisonReuse(reuse, key)
+		}
+	}
+}
+
+// collectAddedNames adds to names every name that fresh declares more often
+// than prior does for one kind and receiver. It ignores IDs, because some
+// contain a line and change when the declaration only moves.
+func collectAddedNames(names map[string]struct{}, prior, fresh []*graph.Node) {
+	type declaration struct {
+		kind           graph.NodeKind
+		receiver, name string
+	}
+	counts := make(map[declaration]int)
+	count := func(nodes []*graph.Node, step int) {
+		for _, n := range nodes {
+			if n != nil && n.Name != "" && graph.IsReferenceableSymbol(n.Kind) {
+				counts[declaration{n.Kind, stringMeta(n.Meta, "receiver"), n.Name}] += step
+			}
+		}
+	}
+	count(prior, -1)
+	count(fresh, 1)
+	for d, n := range counts {
+		if n > 0 {
+			names[d.name] = struct{}{}
+		}
+	}
+}
+
 // lookupReuseVal finds the captured resolution a freshly extracted pending
 // edge may take, or nil. A bare JS/TS call consults its scoped key first; a
 // poisoned scoped key ends the lookup rather than falling through to the
@@ -634,8 +674,14 @@ func reuseKeyClaimant(e *graph.Edge) bool {
 // implementation, not the caller's binding or scope, so it only poisons the
 // plain key. recordReuseEdge captures the exact and module-shadow binds under
 // their own scoped keys (jsScopeExact, jsScopeModuleShadow) instead.
+// A Rust import can change providers while the call itself is unchanged.
+// Neither the reuse key nor the same-line carry encodes the use tree.
+func rustImportedCall(e *graph.Edge) bool {
+	return e.CrossRepo && e.Kind == graph.EdgeCalls && (e.Meta["rust_bare_call"] == true || e.Meta["rust_path"] != nil)
+}
+
 func reusableResolvedEdge(e *graph.Edge) bool {
-	if e == nil || e.To == "" {
+	if e == nil || e.To == "" || rustImportedCall(e) {
 		return false
 	}
 	if _, exact := e.Meta[graph.JSBindingNameMeta]; exact {
@@ -671,6 +717,11 @@ func edgeReceiverType(e *graph.Edge) string {
 	// stale typed bind after an edit changes the local's builtin type.
 	if rb, ok := e.Meta["receiver_builtin"].(string); ok {
 		return rb
+	}
+	// A bare Rust call cannot reuse an untyped selector's method, even
+	// when the edit preserves the caller, line and trailing name.
+	if e.Meta["rust_bare_call"] == true {
+		return "rust:bare"
 	}
 	// A Python call on an object is kept off module-level functions, so its
 	// key must not share the binding a module-qualified call of the same name

@@ -147,6 +147,11 @@ type prediction struct {
 	touchedFiles      []string
 	verificationFiles []verificationFile
 	repoPrefixes      []string
+
+	// Kept by impactWalk and guardFindings (change_analysis.go).
+	walk    *analysis.ImpactResult
+	guards  []analysis.GuardViolation
+	guarded bool // guards holds a finished evaluation, possibly an empty one
 }
 
 // nodesForIDs resolves symbol IDs to graph nodes, dropping any that no longer
@@ -442,6 +447,9 @@ func (s *Server) lowerSymbolSource(ctx context.Context, req mcp.CallToolRequest)
 	if len(ids) == 0 {
 		return nil, fmt.Errorf("source=symbols requires a comma-separated `symbols` list")
 	}
+	for i, id := range ids {
+		ids[i] = s.resolveSymbolID(ctx, id)
+	}
 	ids = dedupeStrings(ids)
 	nodes := s.nodesForIDs(ctx, ids)
 	changed := make([]changedSymbolRef, 0, len(nodes))
@@ -482,53 +490,19 @@ func (s *Server) lowerDiffSource(ctx context.Context, req mcp.CallToolRequest) (
 	if rootErr != nil {
 		return nil, rootErr
 	}
-	diff, err := analysis.MapGitWorktreeChangesContext(ctx, s.readerFor(ctx), repoRoot, repoPrefix, scope, base)
+	diff, err := contractGitDiffFn(ctx, s.readerFor(ctx), repoRoot, repoPrefix, scope, base)
 	if err != nil {
 		return nil, err
 	}
-	ids := make([]string, 0, len(diff.ChangedSymbols))
-	impactSeedIDs := make([]string, 0, len(diff.ChangedSymbols))
-	changed := make([]changedSymbolRef, 0, len(diff.ChangedSymbols))
-	for _, cs := range diff.ChangedSymbols {
-		ids = append(ids, cs.ID)
-		if !cs.Untracked && !reach.IsImpactBinding(graph.NodeKind(cs.Kind)) {
-			impactSeedIDs = append(impactSeedIDs, cs.ID)
-		}
-		changed = append(changed, changedSymbolRef{ID: cs.ID, Name: cs.Name, Kind: cs.Kind, File: cs.FilePath})
-	}
-	ids = dedupeStrings(ids)
-	impactSeedIDs = dedupeStrings(impactSeedIDs)
-	var impact *analysis.ImpactResult
-	if len(impactSeedIDs) > 0 {
-		impact = s.analyzeImpactLazy(ctx, impactSeedIDs)
-	}
-	return &prediction{
-		source:       "diff",
-		changed:      changed,
-		changedIDs:   ids,
-		impactIDs:    impactSeedIDs,
-		nodes:        s.nodesForIDs(ctx, impactSeedIDs),
-		impact:       impact,
-		touchedFiles: diff.ChangedFiles,
-		repoPrefixes: []string{repoPrefix},
-	}, nil
+	p := diffPrediction(repoPrefix, diff)
+	s.predictDiff(ctx, p)
+	return p, nil
 }
 
-// ruleFamilies returns the change-gate rule families configured for this
-// server, in evaluation order. Each implements analysis.RuleFamily; adding a
-// family (events, taint) is a registration here, not a new pipeline branch.
-func (s *Server) ruleFamilies() []analysis.RuleFamily {
-	fams := []analysis.RuleFamily{
-		guardsFamily{srv: s},
-		analysis.ArchitectureFamily{Config: s.architecture},
-	}
-	fams = append(fams, s.extraRuleFamilies()...)
-	return fams
-}
-
-// extraRuleFamilies returns rule families beyond the always-on guards +
-// architecture pair — populated as families (event boundaries, taint) come
-// online.
+// extraRuleFamilies returns the change-gate rule families beyond the always-on
+// guards + architecture pair (guardRuleFamilies). Each implements
+// analysis.RuleFamily; adding a family (events, taint) is a registration here,
+// not a new pipeline branch.
 func (s *Server) extraRuleFamilies() []analysis.RuleFamily {
 	var fams []analysis.RuleFamily
 	if len(s.eventRules) > 0 {
@@ -544,9 +518,9 @@ func (s *Server) evaluateChange(ctx context.Context, p *prediction) []analysis.G
 	if len(p.changedIDs) == 0 {
 		return nil
 	}
+	violations := s.guardFindings(ctx, p)
 	reader := s.readerFor(ctx)
-	var violations []analysis.GuardViolation
-	for _, fam := range s.ruleFamilies() {
+	for _, fam := range s.extraRuleFamilies() {
 		violations = append(violations, fam.Evaluate(reader, p.changedIDs)...)
 	}
 	return violations
@@ -589,7 +563,8 @@ func (s *Server) scoreChangeRisk(p *prediction) changeRisk {
 	}
 	centrality := s.changeCentrality(p)
 	maxPR, prNorm := centrality.maxPR, centrality.normalized()
-	score := int(100 * (0.6*saturate(float64(blast), 30) + 0.4*prNorm))
+	// saturate already answers on the 0..100 scale.
+	score := int(0.6*saturate(float64(blast), 30) + 40*prNorm)
 	if score > 100 {
 		score = 100
 	}
@@ -1036,6 +1011,9 @@ func (s *Server) assembleEnvelope(ctx context.Context, p *prediction, violations
 			"affected_processes":   p.impact.AffectedProcesses,
 			"test_files":           p.impact.TestFiles,
 			"lower_bound":          p.impact.LowerBound,
+		}
+		if p.impact.Pending {
+			env.Blast["pending"] = true
 		}
 		if p.impact.UnverifiedParameterType {
 			env.Blast["unverified_parameter_type"] = true

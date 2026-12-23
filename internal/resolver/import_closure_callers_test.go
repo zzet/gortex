@@ -54,10 +54,11 @@ func importClosureFixtureInto(g graph.Store, seed int64) []string {
 			}
 		}
 		provenance := from
-		if i%7 == 0 {
-			// Edge provenance naming another file than the source node's:
-			// the caller is still the source node's file.
-			provenance = files[rng.Intn(len(files))]
+		if other := files[rng.Intn(len(files))]; i%3 == 0 && src == from {
+			// Edge provenance naming another file than the source node's: the
+			// caller is still the source node's file. Only a file node's import
+			// can have it; extractors record a symbol's under its own file.
+			provenance = other
 		}
 		edges = append(edges, &graph.Edge{From: src, To: to, Kind: graph.EdgeImports, FilePath: provenance, Line: i})
 	}

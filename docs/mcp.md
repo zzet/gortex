@@ -48,6 +48,8 @@ By default, an explicit `--index` stores the embedded notebook in the repository
 
 The embedded server is an agent session like any other MCP client: its working directory is the launch directory when that lies inside the indexed tree, caller-named paths stay confined to the indexed repository, and out-of-repository writes or `track_repository force` are refused. Use the `gortex` CLI against a running daemon for those.
 
+In embedded mode, `gortex mcp --index /path/to/worktree` binds `change(operation:"detect")` to that directory, even if the client starts elsewhere. The index can be a Git working tree root or a folder inside one; a folder reports only its own changes, with paths relative to it. Omit the repository selector or pass the same absolute path. A different selector is refused so Git cannot report changes from another checkout. If the client inherits `GIT_INDEX_FILE`, detection refuses to run unless it can verify that file is the selected checkout’s own Git index. Detection also refuses when the client inherits `GIT_DIR`, `GIT_COMMON_DIR`, `GIT_WORK_TREE`, `GIT_IMPLICIT_WORK_TREE`, `GIT_OBJECT_DIRECTORY`, `GIT_ALTERNATE_OBJECT_DIRECTORIES`, `GIT_SHALLOW_FILE`, `GIT_GRAFT_FILE`, `GIT_REPLACE_REF_BASE` or `GIT_NAMESPACE`, because each can point Git at another repository. Unset these variables when launching the client to use the default index.
+
 ## When the daemon is down or restarts
 
 `gortex mcp` keeps the MCP host's stdio connection open whether or not a daemon is up: at startup, and when the daemon exits, restarts, or is replaced by an incompatible version. It connects in the background (the first attempt at once, then every 250 ms, doubling to 1 s, with no cutoff) and answers the host itself in the meantime. It exits only when stdin closes, when its parent process is gone (Unix), or when writing to stdout fails. A daemon that stops reading counts as gone once 5 s pass with no part of a frame written; a large frame on a slow but live daemon does not trip it.
@@ -56,7 +58,11 @@ The embedded server is an agent session like any other MCP client: its working d
 
 Unless the embedded server is allowed, `gortex mcp` reads stdin at once. (With `mcp.allow_embedded`, it still runs the daemon check first, to choose between the daemon and the embedded server.) The daemon check (auto-starting the daemon when `GORTEX_AUTOSTART` allows, or replacing a daemon older than the binary) runs in the background, and the first connect attempt waits for it. Frames the host sends in the first 500 ms, or until that first attempt resolves, are held in order, so a daemon that is about to answer gets the real `initialize`; after that the proxy answers them as described below.
 
-A daemon that is running but older than the binary is reported on stderr once, on the first connect, with the restart command.
+The first connection reports an older daemon once on stderr. On macOS and Linux, automatic replacement of a supervised daemon requires the loaded launchd or systemd service to launch the same executable as the client. Symlinks and identical copies qualify. The supervisor query and executable comparisons share a two-second budget. The service PID must match the process on the selected socket. A loaded service without a running PID cannot trigger an automatic restart. If the client cannot verify that the executable matches, it leaves the service running and reports both paths when available. On macOS, the restart uses the launchd domain that supplied the executable.
+
+The client asks the supervisor even when the home directory has no service definition. If the query fails or times out, the client checks for the user's unit file or plist. An installed or inaccessible definition prevents manual replacement. If the definition is absent, the client can stop the older daemon and start its replacement directly. A connection still requires compatible protocols.
+
+To move a pinned service to a new executable, wait until clients can reconnect. Update the executable path in the service definition and check its execute permission. On macOS, unload the existing LaunchAgent with `launchctl bootout` and load the updated plist with `launchctl bootstrap` in the same domain. On Linux, update `ExecStart`, run `systemctl --user daemon-reload`, then run `systemctl --user restart com.zzet.gortex`. Verify the running version with `gortex daemon status`. Restarting without updating the loaded definition runs the pinned executable again.
 
 When no daemon runs and none will be started for this session (autostart is off, or `gortex daemon stop` left a stop intent), `-32098` says so: `daemon_state` is `stopped`, `required_action` is `start_daemon`, and the message names the start command (`gortex daemon start`, or the service unit's start command when one is configured). When a service unit is configured and autostart is on, the supervisor owns the daemon and no `start_daemon` is given.
 
@@ -101,7 +107,7 @@ When the reachable daemon speaks an incompatible protocol, waiting does not help
 
 | Field | Meaning |
 |---|---|
-| `required_action` | `restart_mcp_host` when the daemon is newer than this binary: restart the MCP host so it starts the upgraded `gortex`. `restart_daemon` otherwise: run `gortex daemon restart`. The protocol number decides; the release decides only when the protocols are equal or the daemon's is unknown, and a development build on either side then gets `restart_daemon`. |
+| `required_action` | `restart_mcp_host` when the daemon is newer than this binary: restart the MCP host so it starts the upgraded `gortex`. `restart_daemon` otherwise: if the service uses another executable, update its path, reload the service definition and start the new version. Otherwise run `gortex daemon restart`. The protocol number decides; the release decides only when the protocols are equal or the daemon's is unknown, and a development build on either side then gets `restart_daemon`. |
 | `daemon_version`, `daemon_protocol` | The daemon's release and protocol number (`null` when unknown). |
 | `proxy_version`, `proxy_protocol` | This binary's release and protocol number. |
 
@@ -178,6 +184,9 @@ With that surface, the client receives all 21 names in its first `tools/list`: `
 
 // Read a source file.
 {"name":"read","arguments":{"target":{"file":"internal/mcp/server.go"}}}
+
+// List a file's symbols with IDs (metadata only; options.include_source:true adds source).
+{"name":"read","arguments":{"operation":"symbols","target":{"file":"internal/mcp/server.go"}}}
 
 // Preview a file edit; omit dry_run (or set false) to apply it.
 {"name":"edit","arguments":{"target":{"file":"internal/mcp/server.go"},"match":"old text","replacement":"new text","dry_run":true}}
@@ -982,7 +991,7 @@ Gortex captures every large tool response into a bounded per-session ring; these
 
 | Tool | Description |
 |------|-------------|
-| `verify_change` | Check proposed signature changes against callers and interface implementors. In every language, `clean` is false if there are violations or verification errors (for example, an unknown symbol ID). Rust counts explicit arguments, excluding `self`; `errors` identifies signatures whose arity is unknown. |
+| `verify_change` | Check proposed signature changes against callers and interface implementors. In every language, `clean` is false if there are violations or verification errors (for example, an unknown symbol ID). Rust counts explicit arguments, excluding `self`; `errors` identifies signatures whose arity is unknown, which in every language includes a missing one, and no violation is derived from them. |
 | `check_guards` | Evaluate project guard rules (`.gortex.yaml`) against changed symbols |
 | `audit_agent_config` | Scan CLAUDE.md / AGENTS.md / `.cursor/rules` / `.github/copilot-instructions.md` / `.windsurf/rules` / `.antigravity/rules` for stale symbol references, dead file paths, and bloat — validated against the live graph. Only files inside the indexed repositories are read; cited paths outside them are listed under `unchecked_paths` instead of being checked for existence |
 

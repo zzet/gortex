@@ -255,6 +255,17 @@ func TestRenameSymbol_UnindexedRecoveryUsesOwningRepoIndexer(t *testing.T) {
 	fallback := recovery["safe_fallback"].(map[string]any)
 	request := fallback["request"].(map[string]any)
 	require.Equal(t, "repo-a/late.go", request["target"].(map[string]any)["file"])
+	require.NotContains(t, recovery, "requested_id")
+
+	res = callToolByName(t, srv, context.Background(), "rename_symbol", map[string]any{
+		"id": "late.go::Late", "new_name": "Renamed",
+	})
+	resp = decodeRenameErrorResp(t, res)
+	require.Equal(t, "symbol_not_indexed", resp["error_code"])
+	recovery = resp["data"].(map[string]any)
+	require.Equal(t, "repo-a/late.go::Late", recovery["symbol_id"])
+	require.Equal(t, "late.go::Late", recovery["requested_id"])
+	require.Contains(t, resp["message"], "requested \"late.go::Late\"")
 }
 
 func TestRenameSymbol_UnindexedRecoveryHonorsOwningRepoLimit(t *testing.T) {

@@ -723,25 +723,8 @@ func TestVerifyChanges_RustMethod(t *testing.T) {
 		{"unparseable implementor", stored, proposed, "fn run(", impl + ": implementor"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			g := graph.New()
-			for _, n := range []*graph.Node{
-				{ID: "A", Kind: graph.KindType}, {ID: "B", Kind: graph.KindType}, {ID: "Trait", Kind: graph.KindInterface},
-				{ID: method, Name: "run", Kind: graph.KindMethod, Language: "rust"},
-				{ID: impl, Name: "run", Kind: graph.KindMethod, Language: "rust", Meta: map[string]any{"signature": tc.other}},
-				{ID: "caller", Kind: graph.KindFunction},
-			} {
-				if n.ID == method && tc.old != "" {
-					n.Meta = map[string]any{"signature": tc.old}
-				}
-				g.AddNode(n)
-			}
-			for _, e := range []*graph.Edge{
-				{From: method, To: "A", Kind: graph.EdgeMemberOf}, {From: impl, To: "B", Kind: graph.EdgeMemberOf},
-				{From: "A", To: "Trait", Kind: graph.EdgeImplements}, {From: "B", To: "Trait", Kind: graph.EdgeImplements},
-				{From: "caller", To: method, Kind: graph.EdgeCalls, Meta: map[string]any{graph.MetaReturnUsage: graph.ReturnUsageReturned}},
-			} {
-				g.AddEdge(e)
-			}
+			g := siblingMethodGraph("rust", method, tc.old, impl, tc.other)
+
 			r := VerifyChanges(g, query.NewEngine(g), []SignatureChange{{SymbolID: method, NewSignature: tc.new}})
 			require.Empty(t, r.Violations)
 			require.Equal(t, 1, r.CheckedCallers)
@@ -757,6 +740,91 @@ func TestVerifyChanges_RustMethod(t *testing.T) {
 				require.Contains(t, r.Errors[0], tc.unknown)
 				require.Contains(t, r.Errors[0], "arity unknown")
 			}
+		})
+	}
+}
+
+// siblingMethodGraph has two implementors of Trait and one caller of method.
+// An empty signature is left out of the node's metadata.
+func siblingMethodGraph(language, method, methodSig, impl, implSig string) *graph.Graph {
+	g := graph.New()
+	for _, id := range []string{"A", "B"} {
+		g.AddNode(&graph.Node{ID: id, Name: id, Kind: graph.KindType})
+	}
+	g.AddNode(&graph.Node{ID: "Trait", Kind: graph.KindInterface})
+	g.AddNode(&graph.Node{ID: "caller", Kind: graph.KindFunction})
+	for _, m := range []struct{ id, sig, owner string }{{method, methodSig, "A"}, {impl, implSig, "B"}} {
+		n := &graph.Node{ID: m.id, Name: "run", Kind: graph.KindMethod, Language: language}
+		if m.sig != "" {
+			n.Meta = map[string]any{"signature": m.sig}
+		}
+		g.AddNode(n)
+		g.AddEdge(&graph.Edge{From: m.id, To: m.owner, Kind: graph.EdgeMemberOf})
+		g.AddEdge(&graph.Edge{From: m.owner, To: "Trait", Kind: graph.EdgeImplements})
+	}
+	g.AddEdge(&graph.Edge{From: "caller", To: method, Kind: graph.EdgeCalls, Meta: map[string]any{graph.MetaReturnUsage: graph.ReturnUsageReturned}})
+	return g
+}
+
+func TestVerifyChanges_MissingSignature(t *testing.T) {
+	const method, impl = "a::A.run", "b::B.run"
+	const none, one = "run()", "run(int)"
+	for _, tc := range []struct {
+		name, indexed, proposed, implementor string
+		unknown                              []string
+	}{
+		{"indexed, proposal with a parameter", "", one, one, []string{method + ": indexed"}},
+		{"indexed, proposal without parameters", "", none, none, []string{method + ": indexed"}},
+		{"implementor, proposal with a parameter", one, one, "", []string{impl + ": implementor"}},
+		{"implementor, proposal without parameters", none, none, "", []string{impl + ": implementor"}},
+		{"proposal, indexed with a parameter", one, "", one, []string{method + ": proposed"}},
+		{"blank proposal, indexed without parameters", none, " \n", none, []string{method + ": proposed"}},
+		{"indexed and proposal", "", "", none, []string{method + ": indexed", method + ": proposed"}},
+	} {
+		for _, language := range []string{"go", "java", ""} {
+			t.Run(tc.name+"/"+language, func(t *testing.T) {
+				g := siblingMethodGraph(language, method, tc.indexed, impl, tc.implementor)
+				// A second shared interface must not repeat the report.
+				g.AddNode(&graph.Node{ID: "Other", Kind: graph.KindInterface})
+				g.AddEdge(&graph.Edge{From: "A", To: "Other", Kind: graph.EdgeImplements})
+				g.AddEdge(&graph.Edge{From: "B", To: "Other", Kind: graph.EdgeImplements})
+
+				r := VerifyChanges(g, query.NewEngine(g), []SignatureChange{{SymbolID: method, NewSignature: tc.proposed}})
+				require.Empty(t, r.Violations)
+				require.False(t, r.Clean)
+				require.Len(t, r.Errors, len(tc.unknown), "%v", r.Errors)
+				for i, want := range tc.unknown {
+					require.Equal(t, want+" signature arity unknown", r.Errors[i])
+				}
+				require.Equal(t, 1, r.CheckedCallers)
+				require.Len(t, r.ReturnUsage, 1)
+			})
+		}
+	}
+}
+
+// A signature that is present and lists no parameters is known.
+func TestVerifyChanges_NoParameters(t *testing.T) {
+	const method, impl = "a::A.run", "b::B.run"
+	for _, tc := range []struct{ language, none, one string }{
+		{"go", "func (a A) run()", "func (a A) run(n int)"},
+		{"go", "func()", "func(int)"},
+		{"", "func()", "func(int)"},
+		{"java", "void run()", "void run(int n)"},
+		{"typescript", "run()", "run(n)"},
+		{"python", "def run()", "def run(n)"},
+		{"ruby", "def run", "def run(n)"},
+	} {
+		t.Run(tc.language+"/"+tc.none, func(t *testing.T) {
+			g := siblingMethodGraph(tc.language, method, tc.none, impl, tc.none)
+			r := VerifyChanges(g, query.NewEngine(g), []SignatureChange{{SymbolID: method, NewSignature: tc.none}})
+			require.True(t, r.Clean, "%+v", r)
+
+			r = VerifyChanges(g, query.NewEngine(g), []SignatureChange{{SymbolID: method, NewSignature: tc.one}})
+			require.Empty(t, r.Errors)
+			require.Len(t, r.Violations, 2)
+			require.Contains(t, r.Violations[0].Description, "parameter count changed from 0 to 1")
+			require.Equal(t, "interface_violation", r.Violations[1].Kind)
 		})
 	}
 }

@@ -82,6 +82,8 @@ func (s *Server) handleFlowBetween(ctx context.Context, req mcp.CallToolRequest)
 	if err != nil {
 		return mcp.NewToolResultError("sink_id is required"), nil
 	}
+	source = s.resolveSymbolID(ctx, source)
+	sink = s.resolveSymbolID(ctx, sink)
 	maxDepth := req.GetInt("max_depth", dataflow.DefaultMaxDepth)
 	maxPaths := req.GetInt("max_paths", dataflow.DefaultMaxPaths)
 	minTier := req.GetString("min_tier", "")
@@ -120,6 +122,8 @@ func (s *Server) handleTracePath(ctx context.Context, req mcp.CallToolRequest) (
 	if err != nil {
 		return mcp.NewToolResultError("sink_id is required"), nil
 	}
+	source = s.resolveSymbolID(ctx, source)
+	sink = s.resolveSymbolID(ctx, sink)
 	opts := callpath.Options{
 		MaxDepth:          req.GetInt("max_depth", callpath.DefaultMaxDepth),
 		K:                 req.GetInt("k", callpath.DefaultK),

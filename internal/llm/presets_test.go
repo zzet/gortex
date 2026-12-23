@@ -87,6 +87,12 @@ func TestConfig_ActiveCustom_PresetResolution(t *testing.T) {
 		t.Errorf("atlara preset: %+v ok=%v profile=%v", cp, ok, ProfileFor(atl))
 	}
 
+	flu := Config{Provider: "fluence"}
+	cp, ok = flu.ActiveCustom()
+	if !ok || cp.BaseURL != "https://api.fluence.cloud/v1" || cp.Model != "openai/gpt-4.1-mini" || cp.APIKeyEnv != "FLUENCE_API_KEY" || cp.SchemaMode != "json_schema" || cp.ReasoningEffort != "" || ProfileFor(flu) != ProfileFrontier {
+		t.Errorf("fluence preset: %+v ok=%v profile=%v", cp, ok, ProfileFor(flu))
+	}
+
 	hop := Config{Provider: "hopscotch"}
 	cp, ok = hop.ActiveCustom()
 	if !ok || cp.BaseURL != "https://api.hopscotchlabs.ai/v1" || cp.Model != "anthropic/claude-haiku-5-5" || cp.APIKeyEnv != "HOPSCOTCH_API_KEY" || cp.SchemaMode != "prompt" || ProfileFor(hop) != ProfileFrontier {
@@ -133,6 +139,18 @@ func TestConfig_ActiveCustom_PresetResolution(t *testing.T) {
 	cp, ok = nh.ActiveCustom()
 	if !ok || cp.BaseURL != "https://api.notholy.com/v1" || cp.Model != "notholy-vector-1214" || cp.APIKeyEnv != "NOTHOLY_API_KEY" || cp.SchemaMode != "prompt" || cp.ReasoningEffort != "none" || ProfileFor(nh) != ProfileFrontier {
 		t.Errorf("notholy preset: %+v ok=%v profile=%v", cp, ok, ProfileFor(nh))
+	}
+
+	odr := Config{Provider: "opendesign-router"}
+	cp, ok = odr.ActiveCustom()
+	if !ok || cp.BaseURL != "https://amr-link.open-design.ai/v1" || cp.Model != "deepseek-v4.1-flash" || cp.APIKeyEnv != "OPENDESIGN_ROUTER_API_KEY" || cp.SchemaMode != "json_schema" || ProfileFor(odr) != ProfileFrontier {
+		t.Errorf("opendesign-router preset: %+v ok=%v profile=%v", cp, ok, ProfileFor(odr))
+	}
+
+	sr := Config{Provider: "scrokroad"}
+	cp, ok = sr.ActiveCustom()
+	if !ok || cp.BaseURL != "https://api.scrokroad.com/v1" || cp.Model != "deepseek-v4.1-flash-uncensored" || cp.APIKeyEnv != "SCROKROAD_API_KEY" || cp.SchemaMode != "prompt" || cp.ReasoningEffort != "none" || ProfileFor(sr) != ProfileFrontier {
+		t.Errorf("scrokroad preset: %+v ok=%v profile=%v", cp, ok, ProfileFor(sr))
 	}
 
 	opper := Config{Provider: "opper"}

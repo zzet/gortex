@@ -3,7 +3,6 @@ package mcp
 import (
 	"context"
 	"path/filepath"
-	"strings"
 
 	mcplib "github.com/mark3labs/mcp-go/mcp"
 	"github.com/zeebo/blake3"
@@ -50,8 +49,9 @@ func (s *Server) removedByPendingProjection(ctx context.Context, req mcplib.Call
 }
 
 func (s *Server) removedByPendingProjectionCached(ctx context.Context, id string, scope ResolvedScope, cache pendingRemovalProofCache) (bool, error) {
-	file, _, ok := strings.Cut(id, "::")
-	if !ok {
+	id = s.graphRelID(ctx, id)
+	_, file, _, _, ok := parsePhysicalSymbolID(id)
+	if !ok || file == "ext" {
 		return false, nil
 	}
 	if cache != nil {

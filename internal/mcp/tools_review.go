@@ -266,7 +266,7 @@ func (s *Server) handleSiblingDiffContext(ctx context.Context, req mcp.CallToolR
 
 	// Resolve the focus set: explicit focus_files / focus_file plus the file
 	// of any focus_symbol_id.
-	focus := s.resolveFocusFiles(ctx, req)
+	focus := s.resolveFocusFiles(ctx, req, repoPrefix)
 	focusList := make([]string, 0, len(focus))
 	for f := range focus {
 		focusList = append(focusList, f)
@@ -287,7 +287,7 @@ func (s *Server) handleSiblingDiffContext(ctx context.Context, req mcp.CallToolR
 		if derr != nil || strings.TrimSpace(raw) == "" {
 			continue
 		}
-		relation, score := s.siblingRelation(ctx, f, focusList)
+		relation, score := s.siblingRelation(ctx, f, focusList, repoPrefix)
 		siblings = append(siblings, siblingDiffRow{
 			File:     f,
 			Relation: relation,
@@ -345,24 +345,32 @@ func cleanRepoRelPath(p string) string {
 }
 
 // resolveFocusFiles collects the focus file set from focus_files / focus_file
-// (paths) and focus_symbol_id (the symbol's file). Paths are cleaned so they
-// join the MapGitDiff ChangedFiles keys.
-func (s *Server) resolveFocusFiles(ctx context.Context, req mcp.CallToolRequest) map[string]bool {
+// (paths) and focus_symbol_id (the symbol's file). Paths are normalized and
+// folded into repo-relative form so they join the MapGitDiff ChangedFiles keys.
+func (s *Server) resolveFocusFiles(ctx context.Context, req mcp.CallToolRequest, repoPrefix string) map[string]bool {
 	focus := map[string]bool{}
 	add := func(p string) {
-		p = cleanRepoRelPath(p)
-		if p != "" && p != "." {
+		p = strings.TrimSpace(p)
+		if p == "" {
+			return
+		}
+		// Git paths are relative to the diff target, which need not be
+		// the checkout selected for graph reads.
+		if view := requestViewPathRoot(ctx); view.serves(repoPrefix) {
+			p = s.graphRelPath(ctx, p)
+		} else if filepath.IsAbs(p) {
+			p = s.repoRelative(p)
+		}
+		if p = cleanRepoRelPath(reviewRepoRelPath(p, repoPrefix)); p != "" && p != "." {
 			focus[p] = true
 		}
 	}
 	for _, p := range strings.Split(req.GetString("focus_files", ""), ",") {
 		add(p)
 	}
-	if ff := req.GetString("focus_file", ""); ff != "" {
-		add(ff)
-	}
+	add(req.GetString("focus_file", ""))
 	if id := strings.TrimSpace(req.GetString("focus_symbol_id", "")); id != "" {
-		if n := s.readerFor(ctx).GetNode(id); n != nil && n.FilePath != "" {
+		if n := s.readerFor(ctx).GetNode(s.resolveSymbolID(ctx, id)); n != nil && n.FilePath != "" {
 			add(n.FilePath)
 		}
 	}
@@ -380,10 +388,11 @@ func (s *Server) resolveFocusFiles(ctx context.Context, req mcp.CallToolRequest)
 //
 // Score is a coarse band per relation (plus a co-change magnitude bump) so the
 // ranking is deterministic and the bands stay separable.
-func (s *Server) siblingRelation(ctx context.Context, file string, focusFiles []string) (string, float64) {
+func (s *Server) siblingRelation(ctx context.Context, file string, focusFiles []string, repoPrefix string) (string, float64) {
 	if len(focusFiles) == 0 {
 		return "none", 0
 	}
+	fileKey := joinRepoPrefix(repoPrefix, file)
 
 	// community / process sharing, evaluated symbol-wise across both sides.
 	reader := s.readerFor(ctx)
@@ -392,7 +401,7 @@ func (s *Server) siblingRelation(ctx context.Context, file string, focusFiles []
 	focusCommunities := map[string]bool{}
 	focusProcesses := map[string]bool{}
 	for _, ff := range focusFiles {
-		for _, n := range reader.GetFileNodes(ff) {
+		for _, n := range reader.GetFileNodes(joinRepoPrefix(repoPrefix, ff)) {
 			if communities != nil {
 				if c, ok := communities.NodeToComm[n.ID]; ok && c != "" {
 					focusCommunities[c] = true
@@ -408,14 +417,14 @@ func (s *Server) siblingRelation(ctx context.Context, file string, focusFiles []
 		}
 	}
 	if communities != nil && len(focusCommunities) > 0 {
-		for _, n := range reader.GetFileNodes(file) {
+		for _, n := range reader.GetFileNodes(fileKey) {
 			if c, ok := communities.NodeToComm[n.ID]; ok && focusCommunities[c] {
 				return "community", 100
 			}
 		}
 	}
 	if processes != nil && len(focusProcesses) > 0 {
-		for _, n := range reader.GetFileNodes(file) {
+		for _, n := range reader.GetFileNodes(fileKey) {
 			for _, p := range processes.NodeToProcs[n.ID] {
 				if focusProcesses[p] {
 					return "process", 80
@@ -427,7 +436,7 @@ func (s *Server) siblingRelation(ctx context.Context, file string, focusFiles []
 	// co-change: historical commit overlap between the sibling and a focus file.
 	bestCo := 0.0
 	for _, ff := range focusFiles {
-		if sc, ok := s.coChangeScores(ff)[file]; ok && sc > bestCo {
+		if sc, ok := s.coChangeScores(joinRepoPrefix(repoPrefix, ff))[fileKey]; ok && sc > bestCo {
 			bestCo = sc
 		}
 	}
@@ -594,6 +603,9 @@ func (s *Server) handleReview(ctx context.Context, req mcp.CallToolRequest) (*mc
 	ruleRoot := ""
 	if prep.diskReadAllowed {
 		ruleRoot = repoRoot
+	}
+	if repoPrefix != "" {
+		repo = repoPrefix
 	}
 	suppStore, suppRepoKey := s.reviewSuppressions()
 	report, err := review.RunWithUsage(ctx, s.readerFor(ctx), gen, s.reviewPricing(), review.Options{
@@ -1165,6 +1177,9 @@ func (s *Server) handleReviewPack(ctx context.Context, req mcp.CallToolRequest) 
 	if prep.diskReadAllowed {
 		ruleRoot = repoRoot
 	}
+	if repoPrefix != "" {
+		repo = repoPrefix
+	}
 	suppStore, suppRepoKey := s.reviewSuppressions()
 	report, err := review.RunWithUsage(ctx, s.readerFor(ctx), gen, s.reviewPricing(), review.Options{
 		RepoRoot:        ruleRoot,
@@ -1197,9 +1212,7 @@ func (s *Server) handleReviewPack(ctx context.Context, req mcp.CallToolRequest) 
 	// Gate: guard + architecture rules.
 	var guards []analysis.GuardViolation
 	if len(ids) > 0 && (s.hasGuardRules(ids) || !s.architecture.IsEmpty()) {
-		guardReader := s.readerFor(ctx)
-		guards = s.evaluateGuards(guardReader, ids)
-		guards = append(guards, analysis.EvaluateArchitecture(guardReader, s.architecture, ids)...)
+		guards = s.evaluateGuardRules(s.readerFor(ctx), ids)
 	}
 
 	// Verdict = the review report's worst-of, upgraded to BLOCK on any contract

@@ -333,6 +333,14 @@ func (mi *MultiIndexer) untrackRepoWithOwner(
 			}
 			state.parkedGoCalls = nil
 		}
+		if !state.replacedSettled {
+			// No later pass reads the links that ended here: they become
+			// references by name now.
+			if _, err := mi.resolveReplacedReferences(context.Background(), repoPrefix); err != nil {
+				return err
+			}
+			state.replacedSettled = true
+		}
 		if !state.vectorPublished {
 			if publishErr := mi.publishVectorCorpusAfterRepoRemoval(ctx, repoPrefix, sw); publishErr != nil {
 				return publishErr
@@ -454,7 +462,9 @@ func (mi *MultiIndexer) purgeRepositoryPayloadStorage(ctx context.Context, repoP
 		if err := restubTrackedNpmRepoIncoming(rawGraph, repoPrefix); err != nil {
 			return result, err
 		}
-		result.parkedGoCalls = restubGoModuleRepoIncoming(rawGraph, repoPrefix)
+		if result.parkedGoCalls, err = parkRepoIncoming(rawGraph, repoPrefix); err != nil {
+			return result, err
+		}
 		if purger, ok := rawGraph.(interface{ PurgeRepo(string) error }); ok {
 			err = purger.PurgeRepo(repoPrefix)
 		} else {
@@ -476,7 +486,8 @@ func (mi *MultiIndexer) purgeRepositoryPayloadStorage(ctx context.Context, repoP
 func (mi *MultiIndexer) purgeRepositoryPayload(repoPrefix string, meta *RepoMetadata) (int, int, error) {
 	result, err := mi.purgeRepositoryPayloadStorage(context.Background(), repoPrefix, meta)
 	if result.committed {
-		err = errors.Join(err, mi.finalizeUntrackedGoModuleCalls(result.parkedGoCalls))
+		_, replacedErr := mi.resolveReplacedReferences(context.Background(), repoPrefix)
+		err = errors.Join(err, mi.finalizeUntrackedGoModuleCalls(result.parkedGoCalls), replacedErr)
 	}
 	return result.nodesRemoved, result.edgesRemoved, err
 }

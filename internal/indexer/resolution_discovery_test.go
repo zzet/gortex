@@ -90,6 +90,202 @@ func TestResolutionDiscovery_CertifiedDigestRecordsInputs(t *testing.T) {
 	require.NotEmpty(t, inputs["tsconfig.json"])
 }
 
+func TestResolutionDiscovery_NestedLinkedCheckout(t *testing.T) {
+	git := familyTestGit(t)
+	root := familyTestRepo(t, git, filepath.Join(realTempDir(t), "primary"), map[string]string{
+		".gitignore":     ".nuxt/\n",
+		"tsconfig.json":  `{"compilerOptions":{"paths":{"~/*":["lib/*"]}}}`,
+		"nuxt.config.ts": "export default {}\n",
+		"lib/auth.ts":    "export function useAuth() {}\n",
+		"page.ts":        "import { useAuth } from '~/auth'; export function run() { useAuth() }\n",
+	})
+	idx, store := newSQLiteIndexer(t)
+	_, err := idx.Index(root)
+	require.NoError(t, err)
+	before, err := store.TSAliasInputs("")
+	require.NoError(t, err)
+	require.Contains(t, before, "tsconfig.json")
+	check := func(paths ...string) {
+		t.Helper()
+		result, err := idx.IncrementalReindexPaths(root, paths)
+		require.NoError(t, err)
+		require.Zero(t, result.StaleFileCount)
+		after, err := store.TSAliasInputs("")
+		require.NoError(t, err)
+		require.Equal(t, before, after)
+		require.Equal(t, "lib/auth.ts::useAuth", callTargetForName(t, store, "page.ts", "run"))
+	}
+
+	nested := filepath.Join(root, "scratch", "feature")
+	git(root, "worktree", "add", "-q", "-b", "feature", nested)
+	check()
+	config := filepath.Join(nested, "tsconfig.json")
+	list := filepath.Join(nested, ".nuxt/imports.d.ts")
+	writeFileMk(t, config, `{"extends":"./.nuxt/tsconfig.app.json"}`)
+	writeFileMk(t, filepath.Join(nested, ".nuxt/tsconfig.app.json"), `{"compilerOptions":{"paths":{"~/*":["../lib/*"]}}}`)
+	writeFileMk(t, list, "export { useAuth } from '../lib/auth'\n")
+	walks := resolutionDiscoveryWalkCount(root)
+	check(config, list)
+	require.Equal(t, walks, resolutionDiscoveryWalkCount(root), "a point in another checkout must not trigger discovery")
+	check()
+	writeFileMk(t, list, "export { useAuth } from '../other'\n")
+	check()
+	check()
+
+	// The linked checkout is still an independent resolution root.
+	own, err := discoverResolutionInputs(nested, nil)
+	require.NoError(t, err)
+	require.Contains(t, own.reads, ".nuxt/tsconfig.app.json")
+	require.Equal(t, "other", own.nuxt.Resolve("page.ts", "useAuth").File)
+
+	// Reproduce a cached or persisted census taken before the boundary
+	// existed. Config contents and timestamps stay identical.
+	marker := filepath.Join(nested, ".git")
+	require.NoError(t, os.Rename(marker, marker+".saved"))
+	old, err := discoverResolutionInputs(root, nil)
+	require.NoError(t, err)
+	require.Contains(t, old.reads, "scratch/feature/.nuxt/imports.d.ts")
+	require.NoError(t, os.Rename(marker+".saved", marker))
+	require.Nil(t, restoreResolutionInputs(root, old.digest, old.reads))
+	cacheResolutionInputs(root, old)
+	current, err := checkoutResolutionInputs(root, nil, []string{"page.ts"})
+	require.NoError(t, err)
+	require.Equal(t, before, current.reads)
+}
+
+func TestResolutionDiscovery_IndependentNestedProjects(t *testing.T) {
+	git := familyTestGit(t)
+	tmp := realTempDir(t)
+	root := familyTestRepo(t, git, filepath.Join(tmp, "primary"), map[string]string{"root.ts": "export const root = 1"})
+	other := familyTestRepo(t, git, filepath.Join(tmp, "other"), map[string]string{"tsconfig.json": `{"compilerOptions":{"baseUrl":"."}}`})
+	git(other, "worktree", "add", "--detach", filepath.Join(root, "external"))
+	git("", "init", "-q", "--separate-git-dir", filepath.Join(tmp, "admin"), "--", filepath.Join(root, "sub"))
+	writeFileMk(t, filepath.Join(root, "sub/.nuxt/imports.d.ts"), "export { useAuth } from '../auth'\n")
+	inputs, err := discoverResolutionInputs(root, nil)
+	require.NoError(t, err)
+	for _, in := range []*resolutionInputs{inputs, restoreResolutionInputs(root, inputs.digest, inputs.reads)} {
+		require.NotNil(t, in)
+		require.NotNil(t, in.aliases.FindForFile("external/src"))
+		require.Equal(t, "sub/auth", in.nuxt.Resolve("sub/page.ts", "useAuth").File)
+	}
+}
+
+// A re-export keeps its spelling while its target moves. The caller outside
+// the changed scope must bind to the new definition, not the barrel node.
+func TestResolutionDiscovery_CrossScopeBarrel(t *testing.T) {
+	root := t.TempDir()
+	aliasRebindFixture(t, root)
+	writeFileMk(t, filepath.Join(root, ".gortexignore"), "tsconfig.json\n")
+	config := filepath.Join(root, "app/tsconfig.json")
+	writeFileMk(t, config, `{"extends":"../tsconfig.json"}`)
+	barrel := filepath.Join(root, "app/index.ts")
+	writeFileMk(t, barrel, "export { useRedirect } from '~/auth'\n")
+	writeFileMk(t, filepath.Join(root, "pages/x.ts"), "import { useRedirect } from '../app'\nexport function run() { return useRedirect() }\n")
+	idx, store := newSQLiteIndexer(t)
+	_, err := idx.Index(root)
+	require.NoError(t, err)
+	check := func(target string) {
+		t.Helper()
+		require.Equal(t, target+"/auth.ts::useRedirect", callTargetForName(t, store, "pages/x.ts", "run"))
+		require.Equal(t, "old/auth.ts::useRedirect", callTargetForName(t, store, "pages/index.ts", "run"))
+	}
+	check("old")
+	writeFileMk(t, config, `{"compilerOptions":{"paths":{"~/*":["../new/*"]}}}`)
+	result, err := idx.IncrementalReindexPaths(root, []string{config})
+	require.NoError(t, err)
+	require.Equal(t, []string{barrel}, result.ReparsedFiles)
+	check("new")
+	require.NoError(t, os.Remove(config))
+	result, err = idx.IncrementalReindexPaths(root, nil)
+	require.NoError(t, err)
+	require.Equal(t, []string{barrel}, result.ReparsedFiles)
+	check("old")
+
+	// A direct rebuild does not run incremental module parking.
+	writeFileMk(t, config, `{"compilerOptions":{"paths":{"~/*":["../new/*"]}}}`)
+	_, err = idx.Index(root)
+	require.NoError(t, err)
+	check("new")
+}
+
+func TestResolutionDiscovery_ScopedInheritedAliases(t *testing.T) {
+	root := t.TempDir()
+	aliasRebindFixture(t, root)
+	// These files are resolution dependencies, not source to reparse.
+	writeFileMk(t, filepath.Join(root, ".gortexignore"), ".nuxt/\ntsconfig.json\n")
+	const caller = "import { useRedirect } from '~/auth'; export function run() { useRedirect() }\n"
+	writeFileMk(t, filepath.Join(root, "app/page.ts"), caller)
+	writeFileMk(t, filepath.Join(root, "app/admin/page.ts"), caller)
+	writeFileMk(t, filepath.Join(root, "app/admin/tsconfig.json"), `{"extends":"../../tsconfig.json"}`)
+	idx, store := newSQLiteIndexer(t)
+	_, err := idx.Index(root)
+	require.NoError(t, err)
+	check := func(want string, stale int, paths ...string) {
+		t.Helper()
+		result, err := idx.IncrementalReindexPaths(root, paths)
+		require.NoError(t, err)
+		require.Equal(t, stale, result.StaleFileCount, "reparsed %v", result.ReparsedFiles)
+		if stale != 0 {
+			require.Equal(t, []string{filepath.Join(root, "app/page.ts")}, result.ReparsedFiles)
+		}
+		require.Equal(t, want+"/auth.ts::useRedirect", callTargetForName(t, store, "app/page.ts", "run"))
+		for _, file := range []string{"pages/index.ts", "app/admin/page.ts"} {
+			require.Equal(t, "old/auth.ts::useRedirect", callTargetForName(t, store, file, "run"))
+		}
+	}
+	config := filepath.Join(root, "app/tsconfig.json")
+	parent := filepath.Join(root, "app/.nuxt/tsconfig.app.json")
+	setParent := func(target string) {
+		writeFileMk(t, parent, `{"compilerOptions":{"paths":{"~/*":["../../`+target+`/*"]}}}`)
+	}
+	setParent("new")
+	writeFileMk(t, config, `{"extends":"./.nuxt/tsconfig.app.json"}`)
+	check("new", 1, config)
+	setParent("old")
+	check("old", 1)
+	setParent("new")
+	check("new", 1, parent)
+	require.NoError(t, os.Remove(config))
+	check("old", 1, config)
+	check("old", 0)
+}
+
+func TestResolutionDiscovery_ScopedNuxtBindings(t *testing.T) {
+	root := t.TempDir()
+	writeFileMk(t, filepath.Join(root, ".gortexignore"), ".nuxt/\n")
+	for _, mod := range []string{"old", "new"} {
+		writeFileMk(t, filepath.Join(root, mod+".ts"), "export function useAuth() {}\n")
+	}
+	writeFileMk(t, filepath.Join(root, ".nuxt/imports.d.ts"), "export { useAuth } from '../old'\n")
+	for _, file := range []string{"page.ts", "app/page.ts", "app/server/api.ts", "app/admin/page.ts"} {
+		writeFileMk(t, filepath.Join(root, file), "export function run() { useAuth() }\n")
+	}
+	writeFileMk(t, filepath.Join(root, "app/admin/.nuxt/imports.d.ts"), "export { useAuth } from '../../../old'\n")
+	idx, store := newSQLiteIndexer(t)
+	_, err := idx.Index(root)
+	require.NoError(t, err)
+	check := func(want string, stale int, paths ...string) {
+		t.Helper()
+		result, err := idx.IncrementalReindexPaths(root, paths)
+		require.NoError(t, err)
+		require.Equal(t, stale, result.StaleFileCount, "reparsed %v", result.ReparsedFiles)
+		require.Equal(t, want+".ts::useAuth", callTargetForName(t, store, "app/page.ts", "run"))
+		for _, file := range []string{"page.ts", "app/admin/page.ts"} {
+			require.Equal(t, "old.ts::useAuth", callTargetForName(t, store, file, "run"))
+		}
+	}
+	list := filepath.Join(root, "app/.nuxt/imports.d.ts")
+	writeFileMk(t, list, "export { useAuth } from '../../new'\n")
+	check("new", 2, list) // the new project also stops applying root imports to app/server
+	writeFileMk(t, list, "export { useAuth } from '../../old'\n")
+	check("old", 1)
+	writeFileMk(t, list, "export { useAuth } from '../../new'\n")
+	check("new", 1, list)
+	require.NoError(t, os.Remove(list))
+	check("old", 2, list)
+	check("old", 0)
+}
+
 // A failed full resolve does not fail an index whose resolution inputs are
 // unchanged; it withholds certification so the next pass resolves again.
 func TestResolutionDiscovery_FailedFullResolveWithUnchangedInputsCompletes(t *testing.T) {

@@ -29,6 +29,7 @@ type renameEdit struct {
 // identifies exactly one requested declaration, it returns a guarded exact-line
 // edit for that declaration only. References remain outside the recovery scope.
 func (s *Server) unindexedRenameRecovery(ctx context.Context, id, newName string, dryRun bool) map[string]any {
+	id = s.graphRelID(ctx, id)
 	filePart, requestedSymbol, ok := strings.Cut(id, "::")
 	if !ok || strings.TrimSpace(filePart) == "" || strings.TrimSpace(requestedSymbol) == "" {
 		return nil

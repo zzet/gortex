@@ -3,11 +3,14 @@ package analysis
 import (
 	"context"
 	"fmt"
+	"path/filepath"
 	"slices"
 	"testing"
 
 	"github.com/stretchr/testify/require"
 	"github.com/zzet/gortex/internal/graph"
+	"github.com/zzet/gortex/internal/graph/store_sqlite"
+	"github.com/zzet/gortex/internal/reach"
 )
 
 // A composed reader can return the same visible edges in different physical
@@ -79,5 +82,137 @@ func TestLiveImpactCapIsReaderIndependent(t *testing.T) {
 		require.True(t, got.Truncated)
 		require.Len(t, got.ByDepth[1], maxImpactEntriesPerTier)
 		require.Equal(t, want.ByDepth[1], got.ByDepth[1])
+	})
+}
+
+// Reproduces zzet/gortex#2580: capped live impact still depends on reader
+// storage order at the exact candidate budget on bounded readers and when
+// frontier discovery order picks a source's representative edge.
+func TestLiveImpactStorageOrderIndependence(t *testing.T) {
+	measure := func(r graph.Reader) *ImpactResult {
+		res := &ImpactResult{ByDepth: make(map[int][]ImpactEntry)}
+		fillImpactLive(context.Background(), r, res, []string{"seed"})
+		return res
+	}
+
+	buildNodesAndEdges := func(edges []*graph.Edge) ([]*graph.Node, []*graph.Edge, []*graph.Edge) {
+		seen := map[string]bool{"seed": true}
+		nodes := []*graph.Node{{ID: "seed", Name: "seed", Kind: graph.KindFunction}}
+		for _, e := range edges {
+			for _, id := range [...]string{e.From, e.To} {
+				if !seen[id] {
+					seen[id] = true
+					nodes = append(nodes, &graph.Node{ID: id, Name: id, Kind: graph.KindFunction})
+				}
+			}
+		}
+		reversed := slices.Clone(edges)
+		slices.Reverse(reversed)
+		return nodes, edges, reversed
+	}
+
+	exactBudgetEdges := func() []*graph.Edge {
+		edges := make([]*graph.Edge, 0, maxImpactEntriesPerTier+1)
+		for i := range maxImpactEntriesPerTier + 1 {
+			edges = append(edges, &graph.Edge{
+				From:       fmt.Sprintf("c-%02d", i),
+				To:         "seed",
+				Kind:       graph.EdgeCalls,
+				Confidence: 1,
+			})
+		}
+		return edges
+	}
+
+	t.Run("exact budget on bounded in-memory graph", func(t *testing.T) {
+		nodes, forwardEdges, reversedEdges := buildNodesAndEdges(exactBudgetEdges())
+		gForward, gReversed := graph.New(), graph.New()
+		gForward.AddBatch(nodes, forwardEdges)
+		gReversed.AddBatch(nodes, reversedEdges)
+
+		want, got := measure(gForward), measure(gReversed)
+		require.True(t, want.Truncated)
+		require.True(t, got.Truncated)
+		require.Len(t, want.ByDepth[1], maxImpactEntriesPerTier)
+		require.Len(t, got.ByDepth[1], maxImpactEntriesPerTier)
+		require.Equal(t, want.ByDepth, got.ByDepth)
+	})
+
+	t.Run("exact budget on bounded sqlite store", func(t *testing.T) {
+		nodes, forwardEdges, reversedEdges := buildNodesAndEdges(exactBudgetEdges())
+		sForward, err := store_sqlite.Open(filepath.Join(t.TempDir(), "forward.db"))
+		require.NoError(t, err)
+		defer sForward.Close()
+		sReversed, err := store_sqlite.Open(filepath.Join(t.TempDir(), "reversed.db"))
+		require.NoError(t, err)
+		defer sReversed.Close()
+
+		sForward.AddBatch(nodes, forwardEdges)
+		sReversed.AddBatch(nodes, reversedEdges)
+
+		want, got := measure(sForward), measure(sReversed)
+		require.True(t, want.Truncated)
+		require.True(t, got.Truncated)
+		require.Len(t, want.ByDepth[1], maxImpactEntriesPerTier)
+		require.Len(t, got.ByDepth[1], maxImpactEntriesPerTier)
+		require.Equal(t, want.ByDepth, got.ByDepth)
+	})
+
+	t.Run("frontier order determines representative edge for multi-target source", func(t *testing.T) {
+		edges := []*graph.Edge{
+			{From: "a", To: "seed", Kind: graph.EdgeCalls, Confidence: 1.0},
+			{From: "z", To: "seed", Kind: graph.EdgeCalls, Confidence: 1.0},
+			{From: "shared", To: "a", Kind: graph.EdgeCalls, Confidence: 0.5},
+			{From: "shared", To: "z", Kind: graph.EdgeCalls, Confidence: 1.0},
+		}
+		nodes, forwardEdges, reversedEdges := buildNodesAndEdges(edges)
+
+		t.Run("bounded in-memory graph", func(t *testing.T) {
+			gForward, gReversed := graph.New(), graph.New()
+			gForward.AddBatch(nodes, forwardEdges)
+			gReversed.AddBatch(nodes, reversedEdges)
+
+			want, got := measure(gForward), measure(gReversed)
+			require.ElementsMatch(t, want.ByDepth[1], got.ByDepth[1])
+			require.Equal(t, want.ByDepth[2], got.ByDepth[2])
+		})
+
+		t.Run("legacy unordered reader", func(t *testing.T) {
+			g := graph.New()
+			g.AddBatch(nodes, forwardEdges)
+			ordered := make(map[string][]*graph.Edge)
+			for _, e := range forwardEdges {
+				ordered[e.To] = append(ordered[e.To], e)
+			}
+			reversed := make(map[string][]*graph.Edge, len(ordered))
+			for id, bucket := range ordered {
+				reversed[id] = slices.Clone(bucket)
+				slices.Reverse(reversed[id])
+			}
+
+			want := measure(impactUnorderedReader{g, ordered})
+			got := measure(impactUnorderedReader{g, reversed})
+			require.ElementsMatch(t, want.ByDepth[1], got.ByDepth[1])
+			require.Equal(t, want.ByDepth[2], got.ByDepth[2])
+		})
+	})
+
+	t.Run("capped hydration preserves caller tier slice", func(t *testing.T) {
+		g := graph.New()
+		tier := make([]reach.Entry, 0, maxImpactEntriesPerTier+1)
+		for i := maxImpactEntriesPerTier; i >= 0; i-- {
+			id := fmt.Sprintf("c-%02d", i)
+			g.AddNode(&graph.Node{ID: id, Name: id, Kind: graph.KindFunction})
+			tier = append(tier, reach.Entry{ID: id, Conf: 1, Label: "EXTRACTED"})
+		}
+		original := slices.Clone(tier)
+		res := &ImpactResult{ByDepth: make(map[int][]ImpactEntry)}
+		hydrateImpactTiers(context.Background(), g, res, [3][]reach.Entry{tier}, reach.Status{})
+
+		require.True(t, res.Truncated)
+		require.Len(t, res.ByDepth[1], maxImpactEntriesPerTier)
+		require.Equal(t, "c-00", res.ByDepth[1][0].ID)
+		require.Equal(t, "c-49", res.ByDepth[1][maxImpactEntriesPerTier-1].ID)
+		require.Equal(t, original, tier, "must not mutate caller-owned tier slice")
 	})
 }

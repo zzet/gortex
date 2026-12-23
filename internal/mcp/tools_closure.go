@@ -2,7 +2,6 @@ package mcp
 
 import (
 	"context"
-	"path/filepath"
 	"sort"
 	"strings"
 
@@ -77,7 +76,7 @@ func (s *Server) handleContextClosure(ctx context.Context, req mcp.CallToolReque
 
 	var resolvedFiles, missingFiles []string
 	for _, raw := range splitCSVArg(req.GetString("files", "")) {
-		fp := s.normalizeClosureFilePath(raw)
+		fp := s.normalizeClosureFilePath(ctx, raw)
 		sg := eng.GetFileSymbols(fp)
 		if sg == nil || len(sg.Nodes) == 0 {
 			missingFiles = append(missingFiles, raw)
@@ -94,11 +93,12 @@ func (s *Server) handleContextClosure(ctx context.Context, req mcp.CallToolReque
 
 	var missingSymbols []string
 	for _, id := range splitCSVArg(req.GetString("symbols", "")) {
-		if eng.GetSymbol(id) == nil {
+		resolvedID := s.resolveSymbolID(ctx, id)
+		if eng.GetSymbol(resolvedID) == nil {
 			missingSymbols = append(missingSymbols, id)
 			continue
 		}
-		addSeed(id)
+		addSeed(resolvedID)
 	}
 
 	if len(seedIDs) == 0 {
@@ -237,13 +237,13 @@ func (s *Server) closureProximity(ctx context.Context, rankMode string, seeds []
 // everything else passes through unchanged (already a repo-prefixed or
 // repo-relative path the agent supplied — the same contract
 // get_file_summary honours).
-func (s *Server) normalizeClosureFilePath(raw string) string {
+func (s *Server) normalizeClosureFilePath(ctx context.Context, raw string) string {
 	raw = strings.TrimSpace(raw)
 	if raw == "" {
 		return raw
 	}
-	if filepath.IsAbs(raw) {
-		return s.repoRelative(raw)
+	if gp := s.graphRelPath(ctx, raw); gp != "" {
+		return gp
 	}
 	return raw
 }

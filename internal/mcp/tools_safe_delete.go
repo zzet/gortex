@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 	"os"
-	"path/filepath"
 	"reflect"
 	"sort"
 	"strings"
@@ -109,6 +108,7 @@ func (s *Server) handleSafeDeleteSymbol(ctx context.Context, req mcp.CallToolReq
 	if node == nil {
 		return mcp.NewToolResultError("symbol not found: " + id), nil
 	}
+	id = node.ID
 	if node.StartLine == 0 || node.EndLine == 0 {
 		return mcp.NewToolResultError(externalRefusal(node, id, "symbol has no line range: "+id)), nil
 	}
@@ -119,7 +119,7 @@ func (s *Server) handleSafeDeleteSymbol(ctx context.Context, req mcp.CallToolReq
 	// delete like a graph reference does: a provisional reference here, a
 	// manual patch in propagate mode. The same snapshot labels the answer.
 	gaps := s.laggingMutationReceipts(ctx)
-	provisional := s.provisionalSites(g, gaps, node)
+	provisional := s.provisionalSites(ctx, g, gaps, node)
 	for _, site := range provisional {
 		refs = append(refs, safeDeleteReference{Kind: "provisional", FilePath: site.File, Line: site.Line})
 	}
@@ -236,7 +236,7 @@ func (s *Server) handleSafeDeleteSymbol(ctx context.Context, req mcp.CallToolReq
 			if member == nil {
 				continue
 			}
-			sites := s.provisionalSites(g, gaps, member)
+			sites := s.provisionalSites(ctx, g, gaps, member)
 			if len(sites) > 0 {
 				members = append(members, entry.ID)
 			}
@@ -397,7 +397,7 @@ func (s *Server) handleSafeDeleteSymbol(ctx context.Context, req mcp.CallToolReq
 		return respond(map[string]any{"status": "source_authority_changed", "symbol": id, "written": false, "hint": "the selected declaration changed while acquiring the complete source frontier; request a new plan"})
 	}
 	currentGaps := s.laggingMutationReceipts(ctx)
-	currentProvisional := s.provisionalSites(g, currentGaps, currentNode)
+	currentProvisional := s.provisionalSites(ctx, g, currentGaps, currentNode)
 	currentRefs := collectReferencingEdges(g, currentNode)
 	for _, site := range currentProvisional {
 		currentRefs = append(currentRefs, safeDeleteReference{Kind: "provisional", FilePath: site.File, Line: site.Line})
@@ -411,7 +411,7 @@ func (s *Server) handleSafeDeleteSymbol(ctx context.Context, req mcp.CallToolReq
 			return respond(map[string]any{"status": "source_authority_changed", "symbol": id, "written": false, "hint": "cascade membership changed while acquiring the complete source frontier; request a new plan"})
 		}
 		for _, member := range pending[1:] {
-			if len(s.provisionalSites(g, currentGaps, member.node)) > 0 {
+			if len(s.provisionalSites(ctx, g, currentGaps, member.node)) > 0 {
 				return respond(map[string]any{"status": "rejected_has_references", "symbol": id, "written": false, "hint": "a cascade member gained an unpublished reference; publish it and request a new plan"})
 			}
 		}
@@ -597,14 +597,7 @@ func (s *Server) applyPendingDeletesHeld(ctx context.Context, pending []*pending
 		// cancellation gate, the atomic rename, and the mutation receipt
 		// with every other mutating writer (#846: "every writer funnels
 		// here" is meant literally).
-		rel := abs
-		if s.indexer != nil {
-			if root := s.indexer.RootPath(); root != "" {
-				if r, rerr := filepath.Rel(root, abs); rerr == nil {
-					rel = r
-				}
-			}
-		}
+		rel := s.repoRelativeForRequest(ctx, abs)
 		// Keep the file's existing mode: the atomic commit applies perm to
 		// the replacement, so a fixed 0o644 would strip a script's
 		// executable bit.
