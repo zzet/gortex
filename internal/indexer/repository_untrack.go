@@ -74,7 +74,6 @@ type committedRepositoryUntrack struct {
 	edgesRemoved     int
 	goModuleAffected bool
 	parkedGoCalls    []graph.EdgeIdentity
-	replacedSettled  bool
 	contract         DerivedInvalidationPlan
 }
 

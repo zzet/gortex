@@ -2112,7 +2112,15 @@ func (cr *CrossRepoResolver) resolveEdge(e *graph.Edge, stats *CrossRepoStats, b
 	case strings.HasSuffix(e.FilePath, ".go") && strings.HasPrefix(target, "extern::"):
 		demotedGoFile = cr.resolveGoExtern(e, strings.TrimPrefix(target, "extern::"), stats)
 	case strings.HasPrefix(target, "import::"):
+		before := *e
+		before.Meta = maps.Clone(e.Meta)
 		cr.resolveImport(e, strings.TrimPrefix(target, "import::"), stats)
+		if replaced, _ := graph.ReplacedTarget(&before); replaced != "" && strings.HasPrefix(e.To, "external::") {
+			// The package is gone, and its directory is not the import path
+			// an external target needs: wait for the repository instead.
+			*e = before
+			e.To = oldTo
+		}
 	case strings.HasPrefix(target, "*."):
 		cr.resolveMethodCall(e, strings.TrimPrefix(target, "*."), stats)
 	case e.Kind == graph.EdgeExtends || e.Kind == graph.EdgeImplements || e.Kind == graph.EdgeComposes:
