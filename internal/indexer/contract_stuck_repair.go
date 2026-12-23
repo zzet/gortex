@@ -844,6 +844,9 @@ func (r *ContractStuckRepair) selectHeaderRepair(ctx context.Context, state *con
 	if !r.headerRepairDue(state, now) {
 		return nil
 	}
+	if mi.catchupParked(repo) {
+		return nil // not stuck: the catch-up accepts the header when it ends
+	}
 	idx, root, err := r.repoIndexer(repo)
 	lane := mi.existingRepositoryMutationCoordinator(repo)
 	if err != nil || lane == nil || idx.attachedRepositoryMutationCoordinator() != lane ||

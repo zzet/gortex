@@ -129,7 +129,8 @@ func (b *SparseGenerationBuilder) BuildClaimedDedicatedDelta(ctx context.Context
 			LowerViewFingerprint: row.LowerViewFingerprint, TreeOID: row.TreeOID, ProvenanceCommitOID: row.ProvenanceCommitOID,
 			ConfigHash: row.ConfigHash, ExtractorVersions: row.ExtractorVersions, ResolverVersion: row.ResolverVersion, DependencyRevision: row.DependencyRevision, CreatedAt: row.CreatedAt},
 		Base: request.Base, Changes: changes, RootPath: commit.RootPath,
-		RepoPrefix: claim.Desire.Authority.RepoPrefix, WorkspaceID: request.WorkspaceID,
+		readBaseFile: gitTreeFileReader(commit.RepoDir, commit.BaseTreeOID),
+		RepoPrefix:   claim.Desire.Authority.RepoPrefix, WorkspaceID: request.WorkspaceID,
 		ProjectID: request.ProjectID, PrePublish: request.PrePublish,
 		committedTypecheck: &committedTypecheckStage{CheckoutID: row.CheckoutID},
 	}

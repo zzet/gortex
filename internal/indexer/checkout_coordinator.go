@@ -3633,20 +3633,11 @@ func (c *CheckoutCoordinator) resolveCommitLayerWithBudget(
 		budgetChanges = canonicalChanges
 	}
 	started := time.Now()
-	var baseReader LayerBase = c.store.AtGeneration(base.generationID)
-	if base.generationID > 0 {
-		view, openErr := c.baseViewMaterializer().MaterializeRefView(ctx, base.graphID, base.generationID)
-		if openErr != nil {
-			return 0, false, fmt.Errorf("indexer: open primary generation %d: %w", base.generationID, openErr)
-		}
-		defer view.Close()
-		// Closure reads need the complete committed ancestry, and so do the
-		// ref-fact hints: they are scoped to the same materialized stack the
-		// structural reads compose rather than to the base generation alone,
-		// whose handle answers with that one generation's rows — none, for
-		// every generation a sparse build produces. See ancestryLayerBase.
-		baseReader = c.ancestryLayerBase(view)
+	baseReader, closeBase, err := openPrimaryLayerBase(ctx, c.baseViewMaterializer(), base)
+	if err != nil {
+		return 0, false, err
 	}
+	defer closeBase()
 	flight, takeErr := c.takeResumableCommitFlight(ctx, identity, base, baseReader, targetTree)
 	if takeErr != nil {
 		return 0, false, takeErr
@@ -4704,25 +4695,50 @@ func (c *CheckoutCoordinator) baseViewMaterializer() *graphview.Materializer {
 	return c.baseViews
 }
 
+// openPrimaryLayerBase opens the base a commit layer is built over, for a
+// checkout and for a ref view alike.
+//
+// A published base can itself be a delta, so its own handle answers with a few
+// files' rows instead of the repository's: the closure misses dependents and
+// calls into unchanged files stay unresolved. Generation zero holds the whole
+// corpus and is read directly. The base stays leased until the returned
+// release runs.
+func openPrimaryLayerBase(
+	ctx context.Context, views *graphview.Materializer, base primaryBase,
+) (LayerBase, func(), error) {
+	if base.generationID <= 0 {
+		return views.Store.AtGeneration(base.generationID), func() {}, nil
+	}
+	view, err := views.MaterializeRefView(ctx, base.graphID, base.generationID)
+	if err != nil {
+		return nil, nil, fmt.Errorf("indexer: open primary generation %d: %w", base.generationID, err)
+	}
+	return ancestryLayerBase(views.Store, view), view.Close, nil
+}
+
+func (c *CheckoutCoordinator) ancestryLayerBase(view *graphview.RepoView) LayerBase {
+	return ancestryLayerBase(c.store, view)
+}
+
 // ancestryLayerBase is the LayerBase a build reads a materialized view
 // through: the view's own structural reader, plus reference-fact hints scoped
 // to the SAME materialized ancestry that reader composes.
 //
-// There is one definition, and both call sites — the commit-layer build's
-// primary base (resolveCommitLayer) and the working-tree build's commit base
+// There is one definition, and both call sites — a commit-layer build's
+// primary base (openPrimaryLayerBase) and the working-tree build's commit base
 // (commitLayerReader) — go through it, so neither can drift back into handing
 // a build a single generation handle. That is not a style preference: a handle
 // pinned to one generation answers the closure's fact question from one layer
 // of a stack the structural reads compose in full, and since no sparse
 // generation writes facts at all, it answers "no facts" for every file in the
 // repository. See ancestryRefFacts.
-func (c *CheckoutCoordinator) ancestryLayerBase(view *graphview.RepoView) LayerBase {
+func ancestryLayerBase(store *store_sqlite.Store, view *graphview.RepoView) LayerBase {
 	base := commitLayerBase{
-		Reader: view.Reader, facts: newAncestryRefFacts(c.store, view),
+		Reader: view.Reader, facts: newAncestryRefFacts(store, view),
 		cloneSources: view.GenerationSources(),
 	}
 	if view.ComposesBaseCorpus() {
-		base.cloneCorpusBase = c.store.AtGeneration(graphview.BaseCorpusGeneration)
+		base.cloneCorpusBase = store.AtGeneration(graphview.BaseCorpusGeneration)
 	}
 	if !view.ComposesBaseCorpus() {
 		base.stack = view.Generations()

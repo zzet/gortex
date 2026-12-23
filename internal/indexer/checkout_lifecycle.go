@@ -217,6 +217,8 @@ type CheckoutLifecycle struct {
 	// generation older than it cannot have been created by this process and is
 	// crash residue unless a process-local payload flight has adopted it.
 	buildingRecoveryCutoff int64
+	// retiredLog spaces the lines of small finished retirements.
+	retiredLog retiredGenerationLog
 	// idle records checkout use for the idle release (checkout_idle_release.go).
 	idle idleCheckoutState
 	// idleCfg is the idle work's configuration; parker is the loop that runs
@@ -606,6 +608,9 @@ func NewCheckoutLifecycle(cfg CheckoutLifecycleConfig) (*CheckoutLifecycle, erro
 	// that answers with a catalog but is not the SQLite store keeps every
 	// pre-layer behaviour and grows no coordinators.
 	l.store, _ = cfg.Graph.(*store_sqlite.Store)
+	if l.store != nil {
+		l.store.OnGenerationRetired(l.logRetiredGeneration)
+	}
 
 	rcfg := cfg.Reconcile
 	if rcfg.AvailabilityGrace <= 0 || rcfg.RemovalGrace <= 0 {
@@ -3927,25 +3932,15 @@ func (l *CheckoutLifecycle) sweepRetirements(ctx context.Context) int {
 	}
 	for _, generationID := range owed {
 		started := time.Now()
-		var generation store_sqlite.ViewGeneration
-		prefix := ""
-		if l.catalog != nil {
-			generation, _, _ = l.catalog.GetViewGeneration(ctx, generationID)
-			if graph, found, _ := l.catalog.GetDedicatedGraph(ctx, generation.GraphID); found {
-				prefix = graph.RepoPrefix
-			}
-		}
+		// A finished retirement logs itself (logRetiredGeneration).
 		err := l.store.RetirePayloadGeneration(ctx, generationID, inUse)
-		elapsed := time.Since(started)
-		if l.logger != nil {
+		if err != nil && l.logger != nil {
+			elapsed := time.Since(started)
 			log := l.logger.Debug
 			if elapsed > 5*time.Second {
 				log = l.logger.Info
 			}
-			log("checkout lifecycle generation retirement completed",
-				zap.String("repo", prefix),
-				zap.String("graph", generation.GraphID),
-				zap.String("checkout", generation.CheckoutID),
+			log("checkout lifecycle generation retirement did not finish",
 				zap.Int64("generation_id", generationID),
 				zap.Float64("elapsed_seconds", elapsed.Seconds()),
 				zap.Error(err))
@@ -4482,20 +4477,7 @@ func (l *CheckoutLifecycle) dedicatedGraphRetirementCandidates(
 	// Newest first: the window keeps the most recently replaced heads, and a
 	// chain can only ever be collected child before parent.
 	sort.Slice(rows, func(i, j int) bool { return rows[i].GenerationID > rows[j].GenerationID })
-	kept := 0
-	for _, row := range rows {
-		if kept >= window {
-			break
-		}
-		if row.State != store_sqlite.ViewGenerationSuperseded {
-			continue
-		}
-		if _, live := retained[row.GenerationID]; live {
-			continue
-		}
-		kept++
-		l.walkDedicatedChain(ctx, row.GenerationID, byID, retained)
-	}
+	l.retainReplacedChains(ctx, graph.ActiveGenerationID, rows, window, byID, retained)
 	out := make([]store_sqlite.ViewGeneration, 0, len(rows))
 	for _, row := range rows {
 		if row.State == store_sqlite.ViewGenerationRetiring {
@@ -4522,6 +4504,54 @@ func (l *CheckoutLifecycle) dedicatedGraphRetirementCandidates(
 		out = append(out, row)
 	}
 	return out
+}
+
+// retainReplacedChains adds the newest window replaced chains to retained; rows
+// are newest first.
+//
+// Only a chain a revert of the branch could take back counts. Re-adoption
+// requires the wanted config, extractor, resolver and dependency identity, so a
+// root built under another one would sit here as a full copy of the repository.
+// It could come back only if a workspace sibling returned to its exact old
+// state, and is rebuilt then. An active base that is unreadable, or was built
+// while its cohort could not be described, says nothing about the identity
+// wanted next and leaves every replaced chain eligible.
+func (l *CheckoutLifecycle) retainReplacedChains(
+	ctx context.Context,
+	activeID int64,
+	rows []store_sqlite.ViewGeneration,
+	window int,
+	byID map[int64]store_sqlite.ViewGeneration,
+	retained map[int64]struct{},
+) {
+	active, known := byID[activeID]
+	known = known && !strings.HasPrefix(active.DependencyRevision, DependencyRevisionDegradedPrefix)
+	kept := 0
+	for _, row := range rows {
+		if kept >= window {
+			return
+		}
+		if row.State != store_sqlite.ViewGenerationSuperseded {
+			continue
+		}
+		if _, live := retained[row.GenerationID]; live {
+			continue
+		}
+		if known && !sameDedicatedBasePolicy(row, active) {
+			continue
+		}
+		kept++
+		l.walkDedicatedChain(ctx, row.GenerationID, byID, retained)
+	}
+}
+
+// sameDedicatedBasePolicy reports whether two bases were built under one
+// identity apart from their tree.
+func sameDedicatedBasePolicy(a, b store_sqlite.ViewGeneration) bool {
+	return a.ConfigHash == b.ConfigHash &&
+		a.ExtractorVersions == b.ExtractorVersions &&
+		a.ResolverVersion == b.ResolverVersion &&
+		a.DependencyRevision == b.DependencyRevision
 }
 
 // walkDedicatedChain adds a generation and everything under it to into.

@@ -140,12 +140,18 @@ var (
 // path identifies: netrc password tokens, htpasswd and pgpass password fields,
 // Terraform state values, PuTTY private blocks, unarmored key material, a
 // Kubernetes Secret's data, and YAML / JSON values that sit on the lines after
-// a credential key (block scalars, next-line values, list items).
+// a credential key (block scalars, next-line values, list items), plus
+// multiline TOML strings, HCL heredocs, and quoted dotenv values.
 func ConfigLeaf(path, body string) (string, int) {
 	base := strings.ToLower(filepath.Base(filepath.ToSlash(path)))
-	// Dotenv text: .env, .envrc, .env.* and *.env (prod.env).
-	env := base == ".env" || base == ".envrc" || strings.HasPrefix(base, ".env.") || strings.HasSuffix(base, ".env")
-	out, hits := redact(body, false, env)
+	env := isDotenv(base)
+	// Withhold private-key blocks before inspecting the surrounding config
+	// syntax, then handle multiline values before scanning assignments.
+	out, hits := Values(body)
+	out, n := redactMultiline(base, out)
+	hits += n
+	out, n = redactAfterValues(out, false, env)
+	hits += n
 	count := func(n int) { hits += n }
 	switch {
 	case isNetrcPath(base):
@@ -165,7 +171,7 @@ func ConfigLeaf(path, body string) (string, int) {
 		// while keeping the file's line count so windowed offsets stay aligned.
 		return redactBareKeyMaterialLines(out), 1
 	}
-	out, n := redactFollowingLines(out, kubeSecretPattern.MatchString(out))
+	out, n = redactFollowingLines(out, kubeSecretPattern.MatchString(out))
 	return out, hits + n
 }
 
@@ -195,7 +201,7 @@ func NeedsWholeFileRedaction(path string, raw []byte, configLeaf bool) bool {
 		strings.HasSuffix(base, ".tfstate") || strings.HasSuffix(base, ".tfstate.backup") {
 		return true
 	}
-	if bytes.Contains(raw, []byte("PuTTY-User-Key-File")) || bytes.Contains(raw, []byte(`"""`)) {
+	if bytes.Contains(raw, []byte("PuTTY-User-Key-File")) || bytes.Contains(raw, []byte(`"""`)) || MayContainMultilineConfig(path, raw) {
 		return true
 	}
 	if bytes.IndexByte(raw, ':') < 0 {

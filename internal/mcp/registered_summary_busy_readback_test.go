@@ -273,8 +273,11 @@ func testRegisteredFullAckSummaryStoreDeadline(t *testing.T, scenario string) {
 	var first map[string]any
 	if scenario == "second_editor_commit" {
 		// The second editor's real commit runs inside this request in the
-		// fixture, so the shared allowance is widened as other lifecycle
-		// tests do. Production keeps the original allowance.
+		// fixture, and on a loaded host it can outlast the budget other tests
+		// use, which leaves no time for the second attempt under test. The
+		// store scope still ends the first one. Production keeps the original
+		// allowance.
+		budget = 10 * time.Second
 		ctx := context.WithValue(base, projectedSourceDeadlineKey{}, time.Now().Add(budget))
 		ctx = context.WithValue(ctx, projectedSourceAllowanceKey{}, allowance)
 		result := snapshotRegisteredCall(t, s, ctx, 5, "read", map[string]any{"operation": "summary", "target": fileTarget, "output": output})

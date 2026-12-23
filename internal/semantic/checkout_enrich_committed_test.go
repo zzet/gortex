@@ -7,6 +7,8 @@ import (
 
 	"github.com/stretchr/testify/require"
 	"go.uber.org/zap"
+	"go.uber.org/zap/zapcore"
+	"go.uber.org/zap/zaptest/observer"
 
 	"github.com/zzet/gortex/internal/graph"
 )
@@ -93,4 +95,42 @@ func TestPreemptedCommittedPassIsReported(t *testing.T) {
 	require.True(t, report.Preempted)
 	require.Empty(t, report.Ran)
 	require.Equal(t, ErrCommittedPassPreempted.Error(), report.Reason)
+}
+
+// A refused committed pass is logged once, by the registry that counts what
+// held the slots. A refused edit's pass keeps its own line.
+func TestRefusedPassIsLoggedOnce(t *testing.T) {
+	const (
+		committedLine = "committed tree's pass refused a workspace slot"
+		editLine      = "checkout enrichment starved by the workspace cap"
+	)
+	for _, tc := range []struct {
+		name          string
+		committed     bool
+		logged, other string
+	}{
+		{"committed", true, committedLine, editLine},
+		{"edit", false, editLine, committedLine},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			provider := &committedTreeProvider{committed: true}
+			mgr := committedManager(t, provider)
+			core, logs := observer.New(zapcore.InfoLevel)
+			mgr.logger = zap.New(core)
+			mgr.checkouts.logger = mgr.logger
+			for _, root := range []string{"/family/b", "/family/c"} {
+				defer acquire(t, mgr.CheckoutWorkspaces(), "go", root)()
+			}
+			req := committedRequest()
+			req.Compiler.Committed = tc.committed
+
+			report, err := mgr.EnrichCheckoutContext(context.Background(), checkoutStore(t), req)
+			require.NoError(t, err)
+			require.Equal(t, []string{"go"}, report.Starved)
+			require.Contains(t, report.Reason, "global cap")
+			require.False(t, provider.ran)
+			require.Equal(t, 1, logs.FilterMessage(tc.logged).Len())
+			require.Zero(t, logs.FilterMessage(tc.other).Len())
+		})
+	}
 }

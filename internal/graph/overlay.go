@@ -1021,6 +1021,12 @@ func (v *OverlaidView) GetInEdgesByNodeIDs(ids []string) map[string][]*Edge {
 	if v.adjacencyBatch != nil {
 		return v.adjacencyBatch.edges(ids, true)
 	}
+	return v.composeInEdges(ids, Reader.GetInEdgesByNodeIDs)
+}
+
+// composeInEdges merges the base rows read returns, those the layer does not
+// speak for, with the layer's own.
+func (v *OverlaidView) composeInEdges(ids []string, read func(base Reader, ids []string) map[string][]*Edge) map[string][]*Edge {
 	if len(ids) == 0 {
 		return nil
 	}
@@ -1041,7 +1047,7 @@ func (v *OverlaidView) GetInEdgesByNodeIDs(ids []string) map[string][]*Edge {
 		return out
 	}
 	if v.base != nil {
-		base := v.base.GetInEdgesByNodeIDs(uniq)
+		base := read(v.base, uniq)
 		for _, id := range uniq {
 			edges := base[id]
 			if v.layer == nil {
