@@ -304,8 +304,8 @@ func (d *mcpDispatcher) admitCWD(ctx context.Context, sess *daemon.Session, cwd 
 }
 
 // restCWDAdmission adapts the shared JSON-RPC admission result to the legacy
-// REST response shape. A successful loading-only response (currently
-// index_health) keeps its normal 200 result; refusals become StructuredError.
+// REST response shape. A successful loading-only response
+// (index_health, list_repos) keeps its normal 200 result; refusals become StructuredError.
 func (d *mcpDispatcher) restCWDAdmission(ctx context.Context, cwd, toolName string, arguments map[string]any) (int, []byte, bool) {
 	frame, err := json.Marshal(map[string]any{
 		"jsonrpc": "2.0",
