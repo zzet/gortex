@@ -203,6 +203,17 @@ func catchupEdges(store *store_sqlite.Store) []string {
 	return out
 }
 
+// accessAndFlowEdges lists what catchupEdges leaves out: the fields a file reads
+// and writes, and the values it passes between other files.
+func accessAndFlowEdges(store *store_sqlite.Store) []string {
+	var out []string
+	for edge := range store.EdgesByKinds([]graph.EdgeKind{graph.EdgeReads, graph.EdgeWrites, graph.EdgeArgOf, graph.EdgeValueFlow, graph.EdgeReturnsTo}) {
+		out = append(out, fmt.Sprintf("%s -%s-> %s @%d", edge.From, edge.Kind, edge.To, edge.Line))
+	}
+	sort.Strings(out)
+	return out
+}
+
 func awaitCarriedTicket(t *testing.T, ticket *MutationTicket) MutationResult {
 	t.Helper()
 	select {
@@ -323,6 +334,34 @@ func TestSaveWithPassedResultsGivesTheLaneBack(t *testing.T) {
 	parked := f.logs.FilterMessage("indexer: relation catch-up parked").All()
 	require.Len(t, parked, 1)
 	require.Equal(t, false, parked[0].ContextMap()["started"], "the hold ran the resolver after the body")
+}
+
+// A body whose file changed while it was parsed is applied from a second read.
+// The next body of the file can join its pending relations, which must then
+// cover what the first body refers to.
+func TestBodyAfterASecondReadKeepsItsRelations(t *testing.T) {
+	const body = "func Run(t *T) {\n\tt.Do()\n\tUse(t.A)\n}\n"
+	files := map[string]string{
+		"callee.go": "package sample\ntype T struct{ A int }\nfunc (t *T) Do() {}\nfunc Use(v int) {}\n",
+		"caller.go": "package sample\n",
+	}
+	f := newCatchupCarryFixture(t, files)
+	extractor, ok := f.idx.registry.GetByLanguage("go")
+	require.True(t, ok)
+	saver := &savingExtractor{Extractor: extractor, trigger: "caller.go", path: filepath.Join(f.root, "caller.go")}
+	saver.armed.Store(true)
+	f.idx.registry.Register(saver)
+	f.logs.TakeAll()
+	f.park(t, "caller.go", files["caller.go"]+body)
+	f.idx.registry.Register(extractor)
+	require.NotZero(t, f.logs.FilterField(zap.String("phase", "chunk_fallback_parse_apply")).Len(), "the first body was applied from its parse")
+
+	files["caller.go"] += "// shift\n" + body
+	f.park(t, "caller.go", files["caller.go"])
+	require.True(t, f.idx.finishParkedCatchup())
+	whole := newCatchupCarryFixture(t, files).store
+	require.Equal(t, catchupEdges(whole), catchupEdges(f.store))
+	require.Equal(t, accessAndFlowEdges(whole), accessAndFlowEdges(f.store))
 }
 
 // An edit's ticket names the file it was issued for, also once a newer save

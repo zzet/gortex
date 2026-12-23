@@ -6481,6 +6481,9 @@ func (idx *Indexer) indexFile(
 			result:    result,
 			abSnap:    abSnap,
 		}}))
+		// Nothing has tried the references of this body yet. A body that joins
+		// this catch-up must not take them for ones that had stayed unresolved.
+		markerBatch.recordDeferredResolverEvidence(idx.resolver.EvidenceScoping(), []string{graphPath}, nil, nil)
 		// Stamped in the fact write above when the file has a type tier.
 		if !ledgerStamped && markerBatch.add(graphPath, false) {
 			idx.flushReparsePendingEnrichment(markerBatch)
