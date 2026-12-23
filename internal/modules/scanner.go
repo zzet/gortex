@@ -994,17 +994,7 @@ func LinkImportsIn(g graph.Store, importNodes []*graph.Node, specs []Spec, ownMo
 	if g == nil || len(specs) == 0 || len(importNodes) == 0 {
 		return 0
 	}
-	// Index specs by path once. When two specs share a path (which
-	// should not happen in a well-formed manifest), the first wins —
-	// matching the previous sorted-slice implementation.
-	specByPath := make(map[string]Spec, len(specs))
-	for _, s := range specs {
-		if _, ok := specByPath[s.Path]; ok {
-			continue
-		}
-		specByPath[s.Path] = s
-	}
-
+	specByPath := SpecsByPath(specs)
 	edges := make([]*graph.Edge, 0, len(importNodes))
 	for _, n := range importNodes {
 		if n.Kind != graph.KindImport {
@@ -1014,12 +1004,8 @@ func LinkImportsIn(g graph.Store, importNodes []*graph.Node, specs []Spec, ownMo
 		if importPath == "" {
 			continue
 		}
-		if ownModulePath != "" && (importPath == ownModulePath ||
-			strings.HasPrefix(importPath, ownModulePath+"/")) {
-			continue
-		}
-		spec, ok, _ := matchLongestPrefix(importPath, specByPath)
-		if !ok {
+		spec := ImportProvider(importPath, specByPath, ownModulePath)
+		if spec.Path == "" {
 			continue
 		}
 		moduleID := ModuleNodeID(spec.Ecosystem, spec.Path, spec.Version)
@@ -1034,6 +1020,30 @@ func LinkImportsIn(g graph.Store, importNodes []*graph.Node, specs []Spec, ownMo
 	}
 	g.AddBatch(nil, edges)
 	return len(edges)
+}
+
+// SpecsByPath indexes specs by path. When two specs share a path (which
+// should not happen in a well-formed manifest), the first wins.
+func SpecsByPath(specs []Spec) map[string]Spec {
+	byPath := make(map[string]Spec, len(specs))
+	for _, s := range specs {
+		if _, ok := byPath[s.Path]; !ok {
+			byPath[s.Path] = s
+		}
+	}
+	return byPath
+}
+
+// ImportProvider returns the spec LinkImportsIn links an import path to, or a
+// zero Spec when it links it to none: no spec covers the path, or the path is
+// inside the module ownModulePath names.
+func ImportProvider(importPath string, specByPath map[string]Spec, ownModulePath string) Spec {
+	if ownModulePath != "" && (importPath == ownModulePath ||
+		strings.HasPrefix(importPath, ownModulePath+"/")) {
+		return Spec{}
+	}
+	spec, _, _ := matchLongestPrefix(importPath, specByPath)
+	return spec
 }
 
 // matchLongestPrefix returns the spec whose path is the longest exact

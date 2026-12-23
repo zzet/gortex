@@ -28,7 +28,7 @@ func TestFacadeShorthandReadsOnlyTheSessionRepositories(t *testing.T) {
 	}{
 		{"single repository", f.repoA, map[string]int{"Needle": 1, "Twin": 2, "Shared": 1, "Absent": 0}, []string{"", "repo-a"}},
 		{"two-repository ceiling", f.parent, map[string]int{"Needle": 2, "Twin": 3, "Shared": 1, "Absent": 0}, []string{"", "repo-a", "repo-b"}},
-		{"unbound", "", map[string]int{"Needle": 42, "Twin": 43, "Shared": 41, "Absent": 0}, nil},
+		{"unbound", "", map[string]int{"Needle": 42, "Twin": 43, "Shared": 40, "Absent": 0}, nil},
 	}
 	for _, tc := range cases {
 		for _, wrapped := range []bool{false, true} {
@@ -68,5 +68,22 @@ func TestFacadeShorthandReadsOnlyTheSessionRepositories(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// A placeholder (an external or a stdlib stub) answers a shorthand only
+// when no indexed definition has the name (Shared in a bound session above);
+// next to one it is not another candidate (Shared unbound).
+func TestFacadeShorthandPrefersAnIndexedDefinitionOverPlaceholders(t *testing.T) {
+	f := newShorthandScopeFixture(t)
+	srv := f.server(f.g, false)
+	for _, cwd := range []string{f.repoA, f.parent, ""} {
+		ctx := context.Background()
+		if cwd != "" {
+			ctx = sessionCtx("s-shorthand-ext", cwd)
+		}
+		id, ambiguous := srv.resolveFacadeSymbolShorthand(ctx, "Signal")
+		require.Emptyf(t, ambiguous, "cwd %q", cwd)
+		require.Equalf(t, "repo-a/main.go::Signal", id, "cwd %q", cwd)
 	}
 }

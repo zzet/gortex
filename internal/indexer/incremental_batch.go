@@ -276,21 +276,21 @@ func (idx *Indexer) reindexIncrementalFilesBatched(
 		staleFiles, markerBatch, surfaceFirstVersionChange,
 	)
 	invalidation.Merge(passPlan)
+	if refused := idx.batchRefusal(); refused != nil {
+		// The caller fails the pass with this error. The files after the
+		// refused chunk were never tried: nothing is wrong with them, they
+		// stay stale, and a retry here would only meet the same refusal.
+		if len(reparsed) > 0 {
+			idx.reparsedThisRun.Store(true)
+		}
+		idx.logger.Warn("incremental reindex: pass stopped, the remaining files stay stale",
+			zap.String("repo", idx.repoPrefix), zap.Int("finished_files", len(staleFiles)-len(failed)),
+			zap.Int("remaining_files", len(failed)), zap.Error(refused))
+		return invalidation, reparsed, failed, versionChanged
+	}
 	for _, filePath := range failed {
 		idx.logger.Debug("incremental reindex: failed to index file",
 			zap.String("file", filePath), zap.Error(idx.fileIndexFailureError(filePath)))
-	}
-	if idx.bindingWriteErr != nil || errors.Is(idx.batchRefusal(), store_sqlite.ErrWarmupWALPressure) {
-		// The reconcile already fails with either error (its caller returns
-		// it before using the result). A retry pass would only meet the same
-		// refusal — after a second full wait for WAL pressure, or with the
-		// binding write error still set, poisoning every file it touched.
-		// The first pass's file-failure notes are kept rather than cleared by
-		// a retry. Only a warm reconcile's own indexer has the boundary, and
-		// a failed reconcile never installs it, so leaving its reparsedThisRun
-		// unraised loses nothing. A contract restatement error keeps the
-		// retry pass and the flag.
-		return invalidation, reparsed, failed, versionChanged
 	}
 	if len(failed) == 0 {
 		if len(reparsed) > 0 {
@@ -367,6 +367,13 @@ func (idx *Indexer) reindexIncrementalStalePass(
 	for start := 0; start < len(files); {
 		if idx.warmupWriteBoundary != nil {
 			if err := idx.warmupWriteBoundary(); err != nil {
+				idx.contractRestatementErr = err
+				return plan, reparsed, append(failed, files[start:]...), versionChanged
+			}
+		}
+		if journal := idx.contractCoreInputs; journal != nil {
+			// Nothing can be written once the mutation has ended.
+			if err := journal.ctx.Err(); err != nil {
 				idx.contractRestatementErr = err
 				return plan, reparsed, append(failed, files[start:]...), versionChanged
 			}
@@ -1517,6 +1524,7 @@ func (idx *Indexer) commitStructuralIncrementalBatch(
 		if delta := stage.jsModuleExportDelta(); !delta.empty() {
 			changedDeltas = append(changedDeltas, delta)
 		}
+		bindingCallers = append(bindingCallers, idx.parkReturnedImports(stage.graphPath, stage.priorNodes, stage.result.Nodes, markerBatch)...)
 	}
 	// A forwarding module reparsed in this mutation has lost its bound
 	// forwarding edges until the catch-up re-resolves it. Keep the evicted
@@ -1532,11 +1540,14 @@ func (idx *Indexer) commitStructuralIncrementalBatch(
 	bindingCallers = append(bindingCallers, idx.parkModuleDependents(changedDeltas, priorForwarders, markerBatch)...)
 	idx.rebindParkedCalls(bindingCallers, markerBatch)
 	sameRepoRenamed := filterSameRepoPaths(idx.repoPrefix, renamedCallers)
+	var rebound []string
 	if !deferResolverCatchup {
 		idx.observeIncrementalCatchup("resolve", paths)
 		idx.resolver.SetIncrementalSkip(priorPending)
 		idx.resolver.SetPriorDeclarations(stagePriorDeclarations(stages))
-		markerBatch.recordResolveStats(idx.resolver.ResolveFilesAndIncoming(paths))
+		stats := idx.resolver.ResolveFilesAndIncoming(paths)
+		markerBatch.recordResolveStats(stats)
+		rebound = idx.reboundFactFiles(stats)
 		idx.resolver.SetIncrementalSkip(nil)
 		idx.resolver.SetPriorDeclarations(nil)
 		if len(sameRepoRenamed) > 0 {
@@ -1585,10 +1596,10 @@ func (idx *Indexer) commitStructuralIncrementalBatch(
 	}
 
 	if !deferResolverCatchup {
-		factFiles := paths
-		if len(sameRepoRenamed) > 0 {
-			factFiles = appendUniqueSorted(append([]string(nil), paths...), sameRepoRenamed...)
-		}
+		factFiles := appendUniqueSorted(nil, paths...)
+		factFiles = appendUniqueSorted(factFiles, sameRepoRenamed...)
+		factFiles = appendUniqueSorted(factFiles, bindingCallers...)
+		factFiles = appendUniqueSorted(factFiles, rebound...)
 		idx.observeIncrementalCatchup("ref_facts", factFiles)
 		idx.persistRefFactsForFiles(factFiles)
 		if !idx.deferGlobalPasses.Load() {

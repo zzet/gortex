@@ -1,9 +1,12 @@
+//go:build !gortex_indexer_sharded || gortex_indexer_shard2
+
 package indexer
 
 import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"testing"
@@ -11,6 +14,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/zzet/gortex/internal/graph"
+	"github.com/zzet/gortex/internal/graph/store_sqlite"
 )
 
 const derivedRowsBox = `package sample
@@ -65,6 +69,61 @@ func allEdges(g graph.Store) []string {
 	return out
 }
 
+// requireFactsOfEdges checks that the stored reference facts are the ones the
+// stored edges give.
+func requireFactsOfEdges(t *testing.T, store *store_sqlite.Store) {
+	t.Helper()
+	facts := func() (out []string) {
+		rows, err := store.LoadRefFactsByFiles("repo", nil)
+		require.NoError(t, err)
+		for _, row := range rows {
+			out = append(out, fmt.Sprintf("%+v", row))
+		}
+		slices.Sort(out)
+		return out
+	}
+	stored := facts()
+	require.NotEmpty(t, stored)
+	require.NoError(t, store.RebuildRefFactsForRepos([]string{"repo"}))
+	require.Equal(t, facts(), stored)
+}
+
+// A declaration binds a call that waits in a file no save touched. That file's
+// facts are written with the catch-up, also when it was parked before or after
+// the resolver ran, or a later save joined it.
+func TestParkedCatchupWritesReboundFacts(t *testing.T) {
+	const declared = "package sample\n\nfunc Added() {}\n"
+	for name, tc := range map[string]struct {
+		saves  []string
+		stages int
+	}{
+		"parked once":            {saves: []string{declared}},
+		"joined":                 {saves: []string{declared, declared + "\n// note\n"}},
+		"parked after resolving": {saves: []string{declared}, stages: 1},
+		"parked before facts":    {saves: []string{declared}, stages: 2},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newCatchupCarryFixture(t, map[string]string{
+				"main.go":  "package sample\n",
+				"other.go": "package sample\n\nfunc Use() { Added() }\n\nfunc Again() { Use() }\n",
+			})
+			var hold *catchupHold
+			for _, content := range tc.saves {
+				hold = f.park(t, "main.go", content)
+			}
+			for range tc.stages {
+				parked, err := f.idx.resumeCatchup(hold)
+				require.NoError(t, err)
+				require.True(t, parked)
+			}
+			_, err := f.idx.resumeCatchup(nil)
+			require.NoError(t, err)
+			require.Contains(t, catchupEdges(f.store), "repo/other.go::Use -calls-> repo/main.go::Added @3")
+			requireFactsOfEdges(t, f.store)
+		})
+	}
+}
+
 // A re-parse evicts the rows derived from a file. A save that changes nothing
 // they are derived from flags none of their passes, so they come back from the
 // state read before the eviction, or by deriving them again when a later save
@@ -73,14 +132,22 @@ func TestDerivedRowsSurviveJoinedSaves(t *testing.T) {
 	comment := func(n int) string { return derivedRowsBox + fmt.Sprintf("\n// note %d\n", n) }
 	shifted := "// moved down\n" + derivedRowsBox
 	extra := derivedRowsFiles()["extra.go"]
+	// Passed by name, handle is also a plain read on the registration's line.
+	byName := strings.Replace(derivedRowsBox, "fn := handle\n	register(fn)", "register(handle)", 1)
+	require.NotEqual(t, derivedRowsBox, byName)
 	type save struct{ name, content string }
 	for name, tc := range map[string]struct {
+		box   string // box.go before the saves, derivedRowsBox if empty
 		saves []save
 		retry func(*Indexer)
 	}{
-		"two comments":   {saves: []save{{"box.go", comment(1)}, {"box.go", comment(2)}}},
-		"three comments": {saves: []save{{"box.go", comment(1)}, {"box.go", shifted}, {"box.go", comment(3)}}},
-		"two files":      {saves: []save{{"box.go", comment(1)}, {"extra.go", extra + "\n// note\n"}}},
+		"callback moves out of the call, then a comment": {box: byName, saves: []save{{"box.go", derivedRowsBox}, {"box.go", comment(1)}}},
+		"a comment, then callback moves out of the call": {box: byName, saves: []save{{"box.go", byName + "\n// note\n"}, {"box.go", derivedRowsBox}}},
+		"callback moves out of the call and back":        {box: byName, saves: []save{{"box.go", derivedRowsBox}, {"box.go", byName}}},
+		"callback moves into the call and back":          {saves: []save{{"box.go", byName}, {"box.go", derivedRowsBox}}},
+		"two comments":                                   {saves: []save{{"box.go", comment(1)}, {"box.go", comment(2)}}},
+		"three comments":                                 {saves: []save{{"box.go", comment(1)}, {"box.go", shifted}, {"box.go", comment(3)}}},
+		"two files":                                      {saves: []save{{"box.go", comment(1)}, {"extra.go", extra + "\n// note\n"}}},
 		"second removes a method": {saves: []save{{"box.go", comment(1)}, {"box.go", `package sample
 
 type Box struct {
@@ -116,12 +183,17 @@ func Wire() {
 	} {
 		t.Run(name, func(t *testing.T) {
 			files := derivedRowsFiles()
+			if tc.box != "" {
+				files["box.go"] = tc.box
+			}
 			f := newCatchupCarryFixture(t, files)
 			before := allEdges(f.store)
 			for _, kind := range []graph.EdgeKind{graph.EdgeAccessesField, graph.EdgeReadsEnv, graph.EdgeExecutesProcess, graph.EdgeImplements, graph.EdgeOverrides} {
 				require.Contains(t, fmt.Sprint(before), fmt.Sprintf(" -%s-> ", kind), "the sample derives no such row")
 			}
-			require.Contains(t, fmt.Sprint(before), "callback_registration")
+			if tc.box == "" {
+				require.Contains(t, fmt.Sprint(before), "callback_registration")
+			}
 
 			for _, s := range tc.saves {
 				files[s.name] = s.content

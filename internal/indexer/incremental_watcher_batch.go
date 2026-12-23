@@ -219,6 +219,11 @@ func (idx *Indexer) runIncrementalResolutionCatchup(
 type resolutionCatchupOutcome struct {
 	factFiles []string
 	refused   bool
+	// rebound are the files, other than the caught-up ones, whose references
+	// the resolver bound. The facts step writes their facts too; a refusal
+	// before it adds them to factFiles, because the retry sees the references
+	// as bound and must be told whose facts are still to write.
+	rebound []string
 }
 
 // openBookkeepingLap returns the end of the batch's bookkeeping lap, opening
@@ -259,6 +264,7 @@ func (idx *Indexer) incrementalResolutionCatchupSteps(
 		resolve := batch.publicationStamps().beginPatchLap(patchResolve)
 		idx.resolveWithDeferredEvidence(batch, func() {
 			stats := resolveFiles(files)
+			out.rebound = idx.reboundFactFiles(stats)
 			batch.recordResolveStats(stats)
 			if stats != nil && (stats.WriteRefused || len(stats.DroppedFiles) > 0) {
 				out.refused = true
@@ -267,6 +273,9 @@ func (idx *Indexer) incrementalResolutionCatchupSteps(
 		resolve.end()
 		affected = batch.deferredAffectedPlan()
 		out.factFiles = appendUniqueSorted(files, affected.files...)
+		if out.refused {
+			out.factFiles = appendUniqueSorted(out.factFiles, out.rebound...)
+		}
 	}
 	resolveRefused := false
 	affectedStep := func() {
@@ -291,9 +300,10 @@ func (idx *Indexer) incrementalResolutionCatchupSteps(
 		// avoids one delete/set transaction per structural chunk and also ensures an
 		// affected caller that degraded to a stub drops its stale durable fact.
 		endBookkeeping := batch.openBookkeepingLap()
-		idx.observeIncrementalCatchup("ref_facts", out.factFiles)
-		if !idx.persistRefFactsAndCertify(out.factFiles, batch, canCertify && !out.refused) {
-			idx.persistRefFactsForFiles(out.factFiles)
+		persisted := appendUniqueSorted(out.factFiles, out.rebound...)
+		idx.observeIncrementalCatchup("ref_facts", persisted)
+		if !idx.persistRefFactsAndCertify(persisted, batch, canCertify && !out.refused) {
+			idx.persistRefFactsForFiles(persisted)
 		}
 		endBookkeeping()
 	}
@@ -915,6 +925,7 @@ func (idx *Indexer) startStandaloneCatchup(work *catchupWork) *catchupRun {
 				names := mode.publication.beginPatchLap(patchResolve)
 				nameStats := idx.resolveReceiptNames(vanished)
 				batch.recordResolveStats(nameStats)
+				idx.persistRefFactsForFiles(idx.reboundFactFiles(nameStats))
 				if nameStats != nil && (nameStats.WriteRefused || len(nameStats.DroppedFiles) > 0) {
 					namesWriteRefused = true
 				}
@@ -1605,6 +1616,9 @@ func (mi *MultiIndexer) planIncrementalRepoResolution(
 				names := batch.publicationStamps().beginPatchLap(patchResolve)
 				nameStats := mi.runMasterResolveNamesForRepo(repoPrefix, vanished)
 				recordStats(nameStats)
+				if idx != nil {
+					idx.persistRefFactsForFiles(idx.reboundFactFiles(nameStats))
+				}
 				if nameStats != nil && (nameStats.WriteRefused || len(nameStats.DroppedFiles) > 0) {
 					namesWriteRefused = true
 				}

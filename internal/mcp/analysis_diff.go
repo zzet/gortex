@@ -291,19 +291,19 @@ type diffEnrichment struct {
 	cut   bool
 }
 
-// analyzeDiffImpactBudget walks the impact of symbolIDs and enriches it with
+// analyzeDiffImpactBudget walks the impact of p's seeds and enriches it with
 // community and process memberships, each phase bounded by budget (nil: a
 // budget derived from ctx). A phase that runs out returns what it has: impact
 // as a truncated lower bound, memberships as no enrichment. Only a caller's
 // cancel turns into an error; a result that finished is returned even when
 // the deadline passed after it did.
-func (s *Server) analyzeDiffImpactBudget(ctx context.Context, budget *detectBudget, symbolIDs []string) (*analysis.ImpactResult, diffEnrichment, error) {
+func (s *Server) analyzeDiffImpactBudget(ctx context.Context, budget *detectBudget, p *prediction) (*analysis.ImpactResult, diffEnrichment, error) {
 	if budget == nil {
 		budget = newDetectBudget(ctx)
 	}
 	impactCtx, cancelImpact := budget.phaseContext(ctx, detectImpactCap, detectImpactShare)
 	started := time.Now()
-	result := detectImpactFn(impactCtx, s.readerFor(ctx), symbolIDs, nil, nil)
+	result := p.impactWalk(impactCtx, s.readerFor(ctx))
 	if softExpired(impactCtx, ctx) {
 		budget.hit(detectPhaseImpact)
 	}
@@ -313,7 +313,7 @@ func (s *Server) analyzeDiffImpactBudget(ctx context.Context, budget *detectBudg
 		return nil, diffEnrichment{}, ctx.Err()
 	}
 
-	ids := impactMembershipIDs(symbolIDs, result)
+	ids := impactMembershipIDs(p.impactIDs, result)
 	membershipCtx, cancelMemberships := budget.phaseContext(ctx, 0, detectMembershipShare)
 	started = time.Now()
 	communities, processes, err := s.analysisMembershipsForNodes(membershipCtx, ids)
@@ -367,6 +367,6 @@ func (s *Server) analyzeDiffImpactBudget(ctx context.Context, budget *detectBudg
 }
 
 func (s *Server) analyzeDiffImpact(ctx context.Context, symbolIDs []string) (*analysis.ImpactResult, error) {
-	result, _, err := s.analyzeDiffImpactBudget(ctx, nil, symbolIDs)
+	result, _, err := s.analyzeDiffImpactBudget(ctx, nil, &prediction{impactIDs: symbolIDs})
 	return result, err
 }

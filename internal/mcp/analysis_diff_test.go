@@ -44,7 +44,7 @@ func TestDiffConsumersMatchFullViewsWithoutHydration(t *testing.T) {
 	wantImpact := analysis.AnalyzeImpact(store, []string{"Alpha"}, communities, processes)
 	require.NotEmpty(t, wantImpact.ByDepth[1])
 	require.True(t, server.releaseTransientAnalysisIfIdle())
-	gotImpact, enrichment, err := server.analyzeDiffImpactBudget(t.Context(), nil, []string{"Alpha"})
+	gotImpact, enrichment, err := server.analyzeDiffImpactBudget(t.Context(), nil, &prediction{impactIDs: []string{"Alpha"}})
 	require.NoError(t, err)
 	require.Equal(t, wantImpact, gotImpact)
 	require.Equal(t, diffEnrichment{state: enrichmentComplete}, enrichment)

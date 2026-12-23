@@ -34,11 +34,9 @@ func TestWarmupWALBoundaryRefusesBeforeChunkReadsOrWrites(t *testing.T) {
 	require.Zero(t, counting.addBatch.Load())
 }
 
-// Only the warmup WAL refusal skips the per-file retry pass
-// (TestReconcileRefusedByWarmupWALConvergesOnRetry). Any other
-// contract-restatement error keeps it, and a pass whose first chunk already
+// A refused pass is not retried file by file. One whose first chunk already
 // re-parsed files still forces the deferred enrich past its completion marker.
-func TestContractRestatementErrorKeepsRetryPassAndReparseFlag(t *testing.T) {
+func TestRefusedPassSkipsRetryAndKeepsReparseFlag(t *testing.T) {
 	dir := t.TempDir()
 	paths := make([]string, incrementalBatchFiles+8) // two chunks
 	for i := range paths {
@@ -57,7 +55,7 @@ func TestContractRestatementErrorKeepsRetryPassAndReparseFlag(t *testing.T) {
 	}
 	_, err := idx.IncrementalReindexPaths(dir, paths)
 	require.ErrorIs(t, err, restatementErr)
-	assert.Equal(t, 3, calls, "the per-file retry pass must still run")
+	assert.Equal(t, 2, calls, "a retry would only meet the same refusal")
 	assert.True(t, idx.reparsedThisRun.Load(),
 		"the first chunk re-parsed files, so reparsedThisRun must be raised")
 }

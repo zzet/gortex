@@ -13,7 +13,6 @@ import (
 	"github.com/zzet/gortex/internal/contracts"
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/graphview"
-	"github.com/zzet/gortex/internal/reach"
 	"go.uber.org/zap"
 )
 
@@ -543,12 +542,8 @@ func (s *Server) detectChanges(ctx context.Context, req mcp.CallToolRequest, tar
 	// Run impact analysis strictly on tracked changed symbols: untracked files
 	// are reported in changed_files/file_changes/changed_symbols but never
 	// seed impact traversal or relation-freshness waits.
-	symbolIDs := make([]string, 0, len(diff.ChangedSymbols))
-	for _, cs := range diff.ChangedSymbols {
-		if !cs.Untracked && !reach.IsImpactBinding(graph.NodeKind(cs.Kind)) {
-			symbolIDs = append(symbolIDs, cs.ID)
-		}
-	}
+	change := diffPrediction(repoPrefix, diff)
+	symbolIDs := change.impactIDs
 	counts := func(affected int) map[string]int {
 		return map[string]int{
 			"repos":        1,
@@ -642,7 +637,7 @@ func (s *Server) detectChanges(ctx context.Context, req mcp.CallToolRequest, tar
 	}
 
 	walkCtx, waits := withImpactCoordinationWaits(impactWalkContext(ctx, freshness))
-	impact, enrichment, err := s.analyzeDiffImpactBudget(walkCtx, budget, symbolIDs)
+	impact, enrichment, err := s.analyzeDiffImpactBudget(walkCtx, budget, change)
 	if err != nil {
 		return mcp.NewToolResultError(err.Error()), nil
 	}
