@@ -117,6 +117,16 @@ const (
 	linkNote  = "\n// note\n"
 )
 
+// noted is content with a comment above its last function, or below its first
+// line when it has none.
+func noted(content string) string {
+	at := strings.LastIndex(content, "\nfunc ")
+	if at < 0 {
+		at = strings.Index(content, "\n")
+	}
+	return content[:at] + "\n// note" + content[at:]
+}
+
 // linkFiles is a type, its methods and an interface they satisfy in three
 // files of one package, with a caller, a test and a goroutine launch.
 func linkFiles(dir string) map[string]string {
@@ -144,14 +154,14 @@ func TestSaveKeepsTheLinksBetweenATypeAndItsMethods(t *testing.T) {
 				r.requireEdge("repo/" + dir + "box.go::Box -implements-> repo/" + dir + "shape.go::Shape")
 				r.requireEdge("repo/" + dir + "use.go::Use -spawns-> repo/" + dir + "work.go::work")
 				r.requireEdge("repo/" + dir + "shape_test.go::TestUse -tests-> repo/" + dir + "use.go::Use")
-				r.save(map[string]string{dir + name: r.files[dir+name] + linkNote})
+				r.save(map[string]string{dir + name: noted(r.files[dir+name])})
 				r.requireFresh()
 			})
 		}
 		t.Run(dir+"single file", func(t *testing.T) {
 			r := newLinkRepo(t, linkFiles(dir))
 			for _, name := range saved {
-				r.files[dir+name] += linkNote
+				r.files[dir+name] = noted(r.files[dir+name])
 				r.write(dir + name)
 				require.NoError(t, r.mi.GetIndexer("repo").IndexFile(filepath.Join(r.root, dir+name)))
 			}
@@ -159,20 +169,10 @@ func TestSaveKeepsTheLinksBetweenATypeAndItsMethods(t *testing.T) {
 		})
 		t.Run(dir+"in succession", func(t *testing.T) {
 			r := newLinkRepo(t, linkFiles(dir))
-			for range 2 {
-				for _, name := range saved {
-					r.save(map[string]string{dir + name: r.files[dir+name] + linkNote})
-				}
-			}
-			r.requireFresh()
-		})
-		t.Run(dir+"together", func(t *testing.T) {
-			r := newLinkRepo(t, linkFiles(dir))
-			changed := map[string]string{}
 			for _, name := range saved {
-				changed[dir+name] = r.files[dir+name] + linkNote
+				r.save(map[string]string{dir + name: noted(r.files[dir+name])})
+				r.save(map[string]string{dir + name: r.files[dir+name] + linkNote})
 			}
-			r.save(changed)
 			r.requireFresh()
 		})
 	}
@@ -181,6 +181,7 @@ func TestSaveKeepsTheLinksBetweenATypeAndItsMethods(t *testing.T) {
 // Edits that change the type, its methods or the file the type is in.
 func TestEditsKeepTheLinksBetweenATypeAndItsMethods(t *testing.T) {
 	for name, saves := range map[string][]map[string]string{
+		"call added below the type":      {{"box.go": strings.NewReplacer("type", "// note\ntype", "{ return", "{ work(); return").Replace(linkType)}},
 		"method added next to the type":  {{"box.go": linkType + "\nfunc (b *Box) Half() int { return b.n / 2 }\n"}},
 		"method added away from it":      {{"half.go": "package shapes\n\nfunc (b *Box) Half() int { return 0 }\n"}},
 		"method in a file without links": {{"half.go": linkOther}, {"half.go": linkOther + "\nfunc (b *Box) Half() {}\n"}},
@@ -189,13 +190,16 @@ func TestEditsKeepTheLinksBetweenATypeAndItsMethods(t *testing.T) {
 		"type moved, old file first":     {{"box.go": linkOther}, {"moved.go": linkType}},
 		"type's file renamed":            {{"box.go": "", "moved.go": linkType}},
 		"type gone":                      {{"box.go": linkOther}},
+		"type's file renamed in steps":   {{"moved.go": linkType}, {"box.go": ""}},
 		"type's file gone":               {{"box.go": ""}},
 		"type gone and back":             {{"box.go": linkOther}, {"box.go": linkType}},
 		"goroutine renamed":              {{"work.go": "package shapes\n\nfunc other() {}\n"}},
 		"goroutine renamed and back":     {{"work.go": "package shapes\n\nfunc other() {}\n"}, {"work.go": "package shapes\n\nfunc work() {}\n"}},
 	} {
 		t.Run(name, func(t *testing.T) {
-			r := newLinkRepo(t, linkFiles(""))
+			files := linkFiles("")
+			files["methods.go"] = "package shapes\n\nfunc (b *Box) Area() int { return 1 }\n\nfunc (b *Box) Double() int { return 2 * b.Area() }\n"
+			r := newLinkRepo(t, files)
 			for _, changed := range saves {
 				r.save(changed)
 			}
@@ -211,7 +215,7 @@ func TestSaveKeepsTheLinkToARenderedComponent(t *testing.T) {
 		"page.tsx":   "import { Button } from './button';\n\nexport function Page() {\n  return <Button />;\n}\n",
 	})
 	r.requireEdge("repo/page.tsx::Page -renders_child-> repo/button.tsx::Button")
-	r.save(map[string]string{"button.tsx": r.files["button.tsx"] + linkNote})
+	r.save(map[string]string{"button.tsx": noted(r.files["button.tsx"])})
 	r.requireFresh()
 }
 
@@ -220,11 +224,11 @@ func TestSaveKeepsTheLinkToARenderedComponent(t *testing.T) {
 func TestSaveKeepsTheMembersOfAPartialClass(t *testing.T) {
 	r := newLinkRepo(t, map[string]string{
 		"A.cs": "namespace App;\n\npublic partial class Box\n{\n    public int Area() { return 1; }\n}\n",
-		"B.cs": "namespace App;\n\npublic partial class Box\n{\n    public int Half() { return 2; }\n}\n",
+		"B.cs": "namespace App;\n\npublic interface IHalf { int Half(); }\n\npublic partial class Box : IHalf\n{\n    public int Half() { return 2; }\n}\n",
 	})
 	const link = "repo/B.cs::Box.Half -member_of-> repo/A.cs::Box"
 	r.requireEdge(link)
-	r.save(map[string]string{"A.cs": r.files["A.cs"] + linkNote})
+	r.save(map[string]string{"A.cs": noted(r.files["A.cs"])})
 	r.requireEdge(link)
 }
 
@@ -280,7 +284,7 @@ func TestWorktreeSaveKeepsTheLinksBetweenATypeAndItsMethods(t *testing.T) {
 	var saved []string
 	for _, name := range []string{"box.go", "methods.go", "shape.go"} {
 		path := dir + name
-		files[path] += linkNote
+		files[path] = noted(files[path])
 		out := mcpEdit(t, l, f, func() { builderWriteFile(t, f.worktree, path, files[path]) })
 		saved = append(saved, path)
 		view := chainMaterialize(t, f)

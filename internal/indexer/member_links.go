@@ -124,6 +124,18 @@ func linkOffLostTarget(edge *graph.Edge, target *graph.Node, owners *goTypeOwner
 	return move, false
 }
 
+// recordMethodOwners notes the types that moves gave a method to.
+func (b *reparsePendingEnrichmentBatch) recordMethodOwners(moves []graph.EdgeReindex) {
+	if b == nil {
+		return
+	}
+	for _, move := range moves {
+		if move.Edge != nil && move.Edge.Kind == graph.EdgeMemberOf {
+			b.methodOwners = append(b.methodOwners, move.Edge.To)
+		}
+	}
+}
+
 // prefixedGoTypes copies the Go types of an extraction that has not had the
 // repository prefix applied yet, with it applied.
 func (idx *Indexer) prefixedGoTypes(nodes []*graph.Node) []*graph.Node {

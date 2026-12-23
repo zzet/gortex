@@ -345,6 +345,27 @@ func (p *capabilityPrior) merge(other *capabilityPrior) *capabilityPrior {
 	return p
 }
 
+// hierarchyNow is the hierarchy rows, each moved by as many lines as the save
+// moved the type or method it belongs to.
+func (p *capabilityPrior) hierarchyNow(g graph.Store) []*graph.Edge {
+	ids := make([]string, 0, len(p.hierarchy))
+	for _, edge := range p.hierarchy {
+		ids = append(ids, edge.From)
+	}
+	nodes := g.GetNodesByIDs(ids)
+	rows := make([]*graph.Edge, 0, len(p.hierarchy))
+	for _, edge := range p.hierarchy {
+		start, known := p.starts[edge.From]
+		if node := nodes[edge.From]; known && node != nil && node.StartLine != start {
+			moved := *edge
+			moved.Line += node.StartLine - start
+			edge = &moved
+		}
+		rows = append(rows, edge)
+	}
+	return rows
+}
+
 // covers reports whether the prior was captured for every file of a derived
 // frontier. A partial prior cannot bound the pass; the caller then runs the
 // full frontier.
