@@ -206,7 +206,6 @@ A gateway preset is a built-in, ready-made custom provider for a well-known Open
 | `scrokroad` | `https://api.scrokroad.com/v1` | `deepseek-v4.1-flash-uncensored` | `SCROKROAD_API_KEY` | `frontier` |
 | `standardcompute` | `https://api.stdcmpt.com/v1` (US: `https://us.stdcmpt.com/v1`) | `deepseek/deepseek-v4-flash` | `STANDARDCOMPUTE_API_KEY` | `frontier` |
 | `teamorouter` | `https://api.teamorouter.com/v1` | `deepseek-v4-flash` | `TEAMOROUTER_API_KEY` | `frontier` |
-| `uberllm` (MartLLM's former name, kept for existing configs) | `https://api.uberllm.dev/v1` | `deepseek/deepseek-v4-flash` | `UBERLLM_API_KEY` | `frontier` |
 | `worldrouter` | `https://inference-api.worldrouter.ai/v1` | `claude-sonnet-4-6:value-lite` | `WORLDROUTER_API_KEY` | `frontier` |
 | `xindu` | `https://xindu.xyz/v1` | `gpt-6.1-sol` | `XINDU_API_KEY` | `frontier` |
 

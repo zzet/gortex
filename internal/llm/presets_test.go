@@ -201,12 +201,6 @@ func TestConfig_ActiveCustom_PresetResolution(t *testing.T) {
 		t.Errorf("martllm preset: %+v ok=%v profile=%v", cp, ok, ProfileFor(ml))
 	}
 
-	ul := Config{Provider: "uberllm"}
-	cp, ok = ul.ActiveCustom()
-	if !ok || cp.BaseURL != "https://api.uberllm.dev/v1" || cp.Model != "deepseek/deepseek-v4-flash" || cp.APIKeyEnv != "UBERLLM_API_KEY" || cp.SchemaMode != "json_schema" || ProfileFor(ul) != ProfileFrontier {
-		t.Errorf("uberllm preset: %+v ok=%v profile=%v", cp, ok, ProfileFor(ul))
-	}
-
 	wr := Config{Provider: "worldrouter"}
 	cp, ok = wr.ActiveCustom()
 	if !ok || cp.BaseURL != "https://inference-api.worldrouter.ai/v1" || cp.Model != "claude-sonnet-4-6:value-lite" || cp.APIKeyEnv != "WORLDROUTER_API_KEY" || cp.SchemaMode != "json_object" || ProfileFor(wr) != ProfileFrontier {
