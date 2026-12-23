@@ -3914,9 +3914,11 @@ func (idx *Indexer) indexCtxRaw(ctx context.Context, root string) (result *Index
 			endReplace := idx.repositoryReindex.begin(idx.RepoPrefix())
 			defer endReplace()
 			shadowEvictionBegun = true
-			if idx.repositoryMutationOwner != nil {
-				restubGoModuleRepoIncoming(diskTarget, idx.RepoPrefix())
-			}
+			defer func() {
+				if retErr != nil && !derivedGenerationTarget(diskTarget) {
+					retErr = idx.rebindAfterFailedReplacement(retErr)
+				}
+			}()
 			var evictedNodes, evictedEdges int
 			sqliteTarget, isSQLite := diskTarget.(*store_sqlite.Store)
 			retirement := isSQLite && sqliteTarget.SupportsShadowReplacementRetirement()
@@ -3927,6 +3929,10 @@ func (idx *Indexer) indexCtxRaw(ctx context.Context, root string) (result *Index
 				var err error
 				if err := restubTrackedNpmRepoIncoming(diskTarget, idx.RepoPrefix()); err != nil {
 					retErr = err
+					return
+				}
+				if _, err := parkRepoIncoming(diskTarget, idx.RepoPrefix()); err != nil {
+					retErr = fmt.Errorf("indexer: park references from other repositories: %w", err)
 					return
 				}
 				shadowReplacementStarted = true
