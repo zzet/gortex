@@ -2097,6 +2097,16 @@ func (s *Store) Closed() bool {
 	return s.closed.Load()
 }
 
+// BeginClose tells the store that its owner is about to close it, and that the
+// owner first waits for the writers it still has. It closes nothing: it only
+// ends the longer wait a rebind has for one of the store's own index builds
+// (sqliteWriteGate.lockWithin).
+func (s *Store) BeginClose() {
+	if !s.coreless() {
+		s.writeMu.closing.Store(true)
+	}
+}
+
 // Close closes every prepared statement and the underlying *sql.DB. It
 // first stops the WAL-checkpoint loop and joins the actual store owners.
 // By default committed WAL frames remain for the next open; an explicit full

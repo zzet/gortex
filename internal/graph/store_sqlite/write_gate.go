@@ -39,6 +39,8 @@ type sqliteWriteGate struct {
 	// gateClock reading, zero before the first), or math.MaxInt64 while one
 	// holds it.
 	indexBuildUntil atomic.Int64
+	// closing is set once the store is about to close (Store.BeginClose).
+	closing atomic.Bool
 	// A WAL reclaim takes the gate through lockReclaim. reclaimSince is when
 	// its hold began and reclaimQueued when another writer first queued
 	// behind it (gateClock readings, zero when unset); Unlock turns them into
@@ -160,14 +162,16 @@ func (g *sqliteWriteGate) beginIndexBuild() (end func()) {
 // lockWithin takes the gate, or gives up after window. With outlastIndexBuild
 // a window in which one of the store's own index builds held the gate does not
 // count, and another one follows: such a build can hold it for longer than any
-// window, but it always ends, by itself or when the store closes.
+// window, but it ends. Once the store is about to close the window counts again,
+// because the owner waits for its writers before it closes the store, and only
+// the close ends a build early.
 func (g *sqliteWriteGate) lockWithin(window time.Duration, outlastIndexBuild bool) error {
 	for {
 		started := gateClock()
 		ctx, cancel := context.WithTimeout(context.Background(), window)
 		err := g.LockContext(ctx)
 		cancel()
-		if err == nil || !outlastIndexBuild || g.indexBuildUntil.Load() < started {
+		if err == nil || !outlastIndexBuild || g.closing.Load() || g.indexBuildUntil.Load() < started {
 			return err
 		}
 	}
