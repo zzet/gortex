@@ -55,6 +55,9 @@ type backgroundCheckpointAttempt struct {
 	// copy is the attempt's paced copy, set before the lane watcher starts
 	// (its passes pause only once the attempt marks it pausable).
 	copy *walCopyAttempt
+	// started and reclaim say what is running, for a waiter that names it.
+	started time.Time
+	reclaim bool
 }
 
 type backgroundCheckpointCoordination struct {
@@ -1335,6 +1338,8 @@ func (s *Store) beginCheckpointAttempt(policy checkpointCyclePolicy, reclaim boo
 		timeoutCancel: timeoutCancel,
 		done:          make(chan struct{}),
 		copy:          &walCopyAttempt{},
+		started:       time.Now(),
+		reclaim:       reclaim,
 	}
 
 	if reclaim {
