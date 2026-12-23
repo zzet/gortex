@@ -22,7 +22,12 @@ func untestedCandidates(ctx context.Context, reader graph.Reader, scope graph.No
 			if err := ctx.Err(); err != nil {
 				return nil, err
 			}
-			if node != nil && scope.Allows(node) && !graph.NodeIsTest(reader, node) && graphpath.HasPrefix(node.FilePath, filePrefix) {
+			// External and stub symbols are not first-party code, so no test
+			// of this workspace can cover them; dead_code drops them too.
+			if node == nil || isExternalSymbolNode(node) || graph.IsStub(node.ID) {
+				continue
+			}
+			if scope.Allows(node) && !graph.NodeIsTest(reader, node) && graphpath.HasPrefix(node.FilePath, filePrefix) {
 				out = append(out, node)
 			}
 		}

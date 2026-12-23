@@ -239,3 +239,26 @@ func TestGetUntestedSymbols_ClassifiesTestCodeLikeTheIndexer(t *testing.T) {
 		})
 	}
 }
+
+// Symbols the external-call pass mints for imported packages are not
+// first-party code: they are neither listed nor counted as candidates.
+func TestGetUntestedSymbols_SkipsExternalSymbols(t *testing.T) {
+	srv := setupUntestedFixture(t)
+	before := decodeUntested(t, callTool(t, srv, "get_untested_symbols", nil))
+
+	ext := &graph.Node{ID: "dep::github.com/spf13/cobra::CheckErr", Kind: graph.KindFunction, Name: "CheckErr",
+		Language: "go", Meta: map[string]any{"external": true, "module_role": "dep"}}
+	srv.graph.AddNode(ext)
+	for _, n := range srv.graph.AllNodes() {
+		if n.Name == "caller1" || n.Name == "caller2" {
+			srv.graph.AddEdge(&graph.Edge{From: n.ID, To: ext.ID, Kind: graph.EdgeCalls})
+		}
+	}
+
+	after := decodeUntested(t, callTool(t, srv, "get_untested_symbols", nil))
+	for _, e := range after.Untested {
+		assert.NotEqual(t, ext.ID, e.ID, "external symbol listed as untested")
+	}
+	assert.Equal(t, before.TotalCandidates, after.TotalCandidates)
+	assert.Equal(t, before.TotalUncovered, after.TotalUncovered)
+}
