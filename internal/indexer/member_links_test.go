@@ -295,6 +295,20 @@ func TestWorktreeSaveDropsWhatATypeNoLongerImplements(t *testing.T) {
 	}
 }
 
+// The result of a call into another module, passed on to a function outside the
+// repository or to a builtin, stays an argument of the same function. A save
+// links the inner call first, and its target names no repository.
+func TestSaveKeepsArgumentsOfOutsideFunctions(t *testing.T) {
+	const use = "package use\n\nimport (\n\t\"strings\"\n\n\t\"example.org/names\"\n)\n\nfunc Use(id string) bool {\n\tif len(names.Of(id)) == 0 {\n\t\treturn false\n\t}\n\treturn strings.HasPrefix(names.Of(id), \"a\")\n}\n"
+	r := newLinkRepo(t, map[string]string{"go.mod": "module example.test/use\n\ngo 1.24\n", "use.go": use})
+	for _, added := range []string{"\nfunc Added() {}\n", ""} {
+		r.save(map[string]string{"use.go": use + added})
+		r.requireEdge("dep::example.org/names::Of -arg_of-> repo::stdlib::strings::HasPrefix")
+		r.requireEdge("dep::example.org/names::Of -arg_of-> repo::builtin::go::len")
+		r.requireFresh()
+	}
+}
+
 // The compiler pass confirms the links of an index and takes none back. A
 // type that embeds nothing cannot have the removed method; one that embeds
 // something may, so its confirmed link stays.
