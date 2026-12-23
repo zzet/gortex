@@ -58,6 +58,49 @@ func TestASavedPackageJSONKeepsItsReceiptComplete(t *testing.T) {
 	}
 }
 
+// TestAManifestThatMovesLinksInvalidatesTheImports pins the plan of a save,
+// delete or eviction of package.json: it invalidates the imports and names the
+// manifest alone. The flag comes from the manifest having no fingerprints to
+// compare (derivedPlanForDelta), not from the links that moved.
+func TestAManifestThatMovesLinksInvalidatesTheImports(t *testing.T) {
+	tree := npmFixture()
+	without := maps.Clone(tree)
+	delete(without, "package.json")
+	for _, tc := range []struct {
+		name  string
+		after map[string]string
+		evict bool
+	}{
+		{name: "version changed", after: withManifestEdit(t, tree, "package.json", `"lodash": "^4.0.0"`, `"lodash": "^4.1.0"`)},
+		{name: "deleted", after: without},
+		{name: "evicted", after: without, evict: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			builderIsolateGit(t)
+			dir := builderTempDir(t, "repo")
+			builderWriteTree(t, dir, tree)
+			idx, _ := openSaveIndex(t, dir, builderRepoPrefix)
+			saved := saveTree(t, dir, tree, tc.after)
+			var plan DerivedInvalidationPlan
+			if tc.evict {
+				plan = idx.evictFileIncrementalRaw("package.json").result.DerivedInvalidation
+			} else {
+				result, err := idx.IncrementalReindexPaths(dir, saved)
+				if err != nil {
+					t.Fatal(err)
+				}
+				plan = result.DerivedInvalidation
+			}
+			if !plan.Flags.Has(DerivedInvalidatesImports) {
+				t.Errorf("flags = %b, want the imports invalidated", plan.Flags)
+			}
+			if want := []string{idx.prefixPath("package.json")}; !slices.Equal(plan.Files, want) {
+				t.Errorf("files = %v, want %v", plan.Files, want)
+			}
+		})
+	}
+}
+
 // TestASavedPackageJSONLeavesAnotherRepositoryAlone pins two repositories of
 // one store that require the same package: a save in one moves its own links.
 func TestASavedPackageJSONLeavesAnotherRepositoryAlone(t *testing.T) {
