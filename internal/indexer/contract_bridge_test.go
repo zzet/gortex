@@ -15,6 +15,7 @@ import (
 	"github.com/zzet/gortex/internal/config"
 	"github.com/zzet/gortex/internal/contracts"
 	"github.com/zzet/gortex/internal/graph"
+	"github.com/zzet/gortex/internal/graph/store_sqlite"
 	"github.com/zzet/gortex/internal/search"
 )
 
@@ -391,7 +392,11 @@ func TestReconcileContractEdges_ConcurrentNoRaceOrTear(t *testing.T) {
 	cm, err := config.NewConfigManager(tmpCfg)
 	require.NoError(t, err)
 
-	g := graph.New()
+	// The store of the daemon. An in-memory graph rewrites the edges it has handed
+	// out, so only its one owner may use it.
+	g, err := store_sqlite.Open(filepath.Join(t.TempDir(), "g.sqlite"))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = g.Close() })
 	mi := NewMultiIndexer(g, newMultiLangRegistry(), search.NewNull(), cm, zap.NewNop())
 	for _, entry := range cm.Global().Repos {
 		_, err := mi.TrackRepoCtx(context.Background(), entry)
