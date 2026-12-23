@@ -140,6 +140,7 @@ func TestBatchStaysAbortedWhenARetryCouldNotRun(t *testing.T) {
 		remove     error
 	}{
 		{"checkout HEAD changed", fmt.Errorf("%w: checkout HEAD changed", indexer.ErrCheckoutMutationStale), nil},
+		{"checkout disk changed", indexer.ErrCheckoutMutationDiskMoved, nil},
 		{"journal not removable", indexer.ErrCheckoutMutationRouteMoved, errors.New("sharing violation")},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
