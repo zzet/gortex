@@ -2143,11 +2143,6 @@ func batchGateBefore(buffer *batchFileBuffer) []byte {
 	return nil
 }
 
-// batchParseGateRefusal applies the pre-write parse gate edit_file uses to
-// every file the batch leaves in place, before anything is journaled or
-// written, and returns the first refused file (relative path) with the
-// refusal. Verdicts come from the projection workers; a file without one (no
-// usable projection, or a cohort over its caps) is checked here.
 // batchParseGateVerdict is the gate verdict for one file the batch leaves in
 // place: the projection worker's, or a fresh check when there is none.
 func batchParseGateVerdict(path string, buffer *batchFileBuffer, verdicts map[string]parseGateResult) parseGateResult {
@@ -2176,6 +2171,11 @@ func batchParseGateOverrides(buffers map[string]*batchFileBuffer, paths []string
 	return overridden
 }
 
+// batchParseGateRefusal applies the pre-write parse gate edit_file uses to
+// every file the batch leaves in place, before anything is journaled or
+// written, and returns the first refused file (relative path) with the
+// refusal. Verdicts come from the projection workers; a file without one (no
+// usable projection, or a cohort over its caps) is checked here.
 func batchParseGateRefusal(buffers map[string]*batchFileBuffer, paths []string, verdicts map[string]parseGateResult) (string, string) {
 	for _, path := range paths {
 		buffer := buffers[path]
