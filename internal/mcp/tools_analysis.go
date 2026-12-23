@@ -907,7 +907,10 @@ func (s *Server) handleEnhancedChangeImpact(ctx context.Context, req mcp.CallToo
 	// reported as unknown.
 	var unresolved []string
 	if label.state == "" {
-		ids, unresolved = splitUnresolvedImpactIDs(impactReader, ids)
+		// Reads the limit cut short do not show that an id is unknown.
+		if known, unknown := splitUnresolvedImpactIDs(impactReader, ids); impactCtx.Err() == nil {
+			ids, unresolved = known, unknown
+		}
 	}
 	if impactTargetFileFromContext(ctx) == "" {
 		if refusal := refuseBindingImpactTargets(walkCtx, impactReader, ids); refusal != nil {
@@ -922,6 +925,19 @@ func (s *Server) handleEnhancedChangeImpact(ctx context.Context, req mcp.CallToo
 		label = label.publicationPending()
 		if freshness.requireFresh {
 			return label.requireFreshError(), nil
+		}
+	}
+
+	// Contract impact — if any of the changed symbols is referenced
+	// as a request/response body by a declared contract, surface the
+	// full list so the reviewer sees "this struct backs N routes"
+	// before the edit lands. Live validate pass runs on the affected
+	// contracts so existing breaking drift is reported alongside the
+	// pending-change blast radius.
+	ci := s.computeContractImpactContext(impactCtx, ids)
+	if ci == nil && impactCtx.Err() != nil {
+		if refusal := shortenImpactAtLimit(ctx, impact); refusal != nil {
+			return refusal, nil
 		}
 	}
 
@@ -975,24 +991,15 @@ func (s *Server) handleEnhancedChangeImpact(ctx context.Context, req mcp.CallToo
 		}
 	}
 
-	// Contract impact — if any of the changed symbols is referenced
-	// as a request/response body by a declared contract, surface the
-	// full list so the reviewer sees "this struct backs N routes"
-	// before the edit lands. Live validate pass runs on the affected
-	// contracts so existing breaking drift is reported alongside the
-	// pending-change blast radius.
-	if impactCtx.Err() == nil {
-		ci := s.computeContractImpactContext(impactCtx, ids)
-		if status := contractConsumerStatusFromContext(impactCtx); status != nil && status.consulted {
-			result["contract_analysis"] = optionalContractFacts(status)
-		}
-		if ci != nil {
-			result["contract_impact"] = ci
-			if ci.Breaking > 0 && (impact.Risk == analysis.RiskLow || impact.Risk == analysis.RiskMedium) {
-				impact.Risk = analysis.RiskHigh
-				impact.RefreshSummary()
-				result["contract_risk_upgrade"] = "risk raised to HIGH — type is a contract boundary with breaking drift"
-			}
+	if status := contractConsumerStatusFromContext(ctx); status != nil && status.consulted {
+		result["contract_analysis"] = optionalContractFacts(status)
+	}
+	if ci != nil {
+		result["contract_impact"] = ci
+		if ci.Breaking > 0 && (impact.Risk == analysis.RiskLow || impact.Risk == analysis.RiskMedium) {
+			impact.Risk = analysis.RiskHigh
+			impact.RefreshSummary()
+			result["contract_risk_upgrade"] = "risk raised to HIGH — type is a contract boundary with breaking drift"
 		}
 	}
 	if len(unresolved) > 0 && impact.Risk == analysis.RiskLow {
@@ -1033,6 +1040,38 @@ func (s *Server) handleEnhancedChangeImpact(ctx context.Context, req mcp.CallToo
 		res, err = s.respondJSONOrTOON(ctx, req, result)
 	}
 	return label.decorate(res), err
+}
+
+// shortenImpactAtLimit marks an impact whose own limit ran out before its
+// contract section was done. While the request itself is still live it also
+// drops the read errors that limit left behind: the marked answer already says
+// it is partial, and the middleware would replace it with the bare error.
+// A request that requires contracts gets the refusal returned here instead.
+func shortenImpactAtLimit(ctx context.Context, impact *analysis.ImpactResult) *mcp.CallToolResult {
+	impact.Truncated, impact.LowerBound = true, true
+	if impact.Risk == analysis.RiskLow {
+		impact.Risk = analysis.RiskMedium
+	}
+	impact.RefreshSummary()
+	if ctx.Err() != nil {
+		return nil
+	}
+	dropContractCoreDeadline(ctx)
+	contractAnalysisFromContext(ctx).dropDeadline()
+	status := contractConsumerStatusFromContext(ctx)
+	if status == nil || !status.consulted {
+		return nil
+	}
+	status.state, status.reason, status.fresh = graphview.StateIncomplete, "deadline_exceeded", false
+	if status.mode != contractConsumerRequired {
+		return nil
+	}
+	return NewStructuredErrorResult(StructuredError{
+		ErrorCode: ErrorCode(graphview.CodeRequiredCapabilityIncomplete),
+		Message:   "the time limit of the impact analysis ran out before its graph.contracts section was done; retry",
+		Retriable: true,
+		Data:      map[string]any{"capability": graphview.CapContracts, "state": status.state, "reason": status.reason},
+	})
 }
 
 // A single observed community proves locality only when every member is
