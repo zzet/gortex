@@ -487,6 +487,7 @@ func (b *SparseGenerationBuilder) buildEditDelta(ctx context.Context, req BuildR
 		return 0, BuildReport{}, fmt.Errorf("indexer: begin payload generation: %w", err)
 	}
 	report.GenerationID = generationID
+	attemptFrom(ctx).payload(req.Identity, generationID, adopted)
 	flight, leader, ready, err := b.Store.JoinPayloadBuildFlight(ctx, generationID, adopted)
 	if errors.Is(err, store_sqlite.ErrInterruptedWithdrawal) {
 		// A previous sparse fallback owned this identity. Re-enter the
@@ -531,6 +532,7 @@ func (b *SparseGenerationBuilder) buildEditDelta(ctx context.Context, req BuildR
 				if cause == nil {
 					cause = fmt.Errorf("indexer: payload generation %d exited before publication", generationID)
 				}
+				attemptFrom(ctx).failed(generationID, generationFailureCause(ctx, cause))
 				b.abandon(cleanupCtx, generationID, generationFailureReason(ctx, cause, "working-tree build abandoned before publication"))
 			}
 		}()
@@ -540,7 +542,7 @@ func (b *SparseGenerationBuilder) buildEditDelta(ctx context.Context, req BuildR
 			return err
 		}
 		recordLastEditDelta(delta)
-		markPublicationPhase(ctx, PublicationExtracted)
+		markPayloadPhase(ctx, generationID, PublicationExtracted)
 		if err := ctx.Err(); err != nil {
 			return err
 		}
@@ -599,7 +601,7 @@ func (b *SparseGenerationBuilder) buildEditDelta(ctx context.Context, req BuildR
 				zap.Int("node_claims", delta.EnrichmentNodeClaims))
 		}
 		report.Work.mark("enrich")
-		markPublicationPhase(ctx, PublicationSemanticDone)
+		markPayloadPhase(ctx, generationID, PublicationSemanticDone)
 		if err := b.declareProducers(req, handle, &report); err != nil {
 			return err
 		}
@@ -625,7 +627,7 @@ func (b *SparseGenerationBuilder) buildEditDelta(ctx context.Context, req BuildR
 		if err := stampBuiltGeneration(ctx, handle); err != nil {
 			return err
 		}
-		markPublicationPhase(ctx, PublicationPayloadFlushed)
+		markPayloadPhase(ctx, generationID, PublicationPayloadFlushed)
 		var publishErr error
 		if delta.contractInputWitness != nil {
 			publishErr = b.Store.PublishPayloadGenerationWithInputWitness(ctx, generationID, time.Now().Unix(), delta.contractInputWitness)
@@ -645,7 +647,7 @@ func (b *SparseGenerationBuilder) buildEditDelta(ctx context.Context, req BuildR
 			delta.carryRegistry(generationID)
 		}
 		report.Work.mark("publish")
-		markPublicationPhase(ctx, PublicationPublished)
+		markPayloadPhase(ctx, generationID, PublicationPublished)
 		published = true
 		return nil
 	}()
@@ -821,6 +823,11 @@ func (b *SparseGenerationBuilder) runEditDelta(
 		}
 	}
 	dw := graph.NewDeltaWriter(req.Base, handle)
+	// A base with a cache key is a stack of published generations the caller
+	// keeps leased; any other may read the live corpus.
+	if _, fixed := editDeltaBaseCacheKey(req.Base, b.Store); fixed {
+		dw.SetFixedBase()
+	}
 	layerRowsOf = func() int { return dw.DeltaStats().LayerRowsRead }
 	// The per-stack caches (edit_delta_contract_cache.go). Over a dirty chain
 	// they are kept for the stack below it and the delta composes the chain's
@@ -1373,7 +1380,8 @@ func (b *SparseGenerationBuilder) runEditDelta(
 			fields = append(fields, zap.Any("contract_registry_phases", idx.contractRegistryLoadPhases))
 		}
 		fields = append(fields, zap.String("stack_cache_key", editDeltaKeyDigest(out.StackCacheKey)),
-			zap.Int("chain_layers_overlaid", out.ChainLayersOverlaid))
+			zap.Int("chain_layers_overlaid", out.ChainLayersOverlaid),
+			zap.Bool("live_base", !dw.LayerOverFixedBase()))
 		if keeper := dw.ChainLayerRowsKeeper(); keeper != nil {
 			layers, rows, hits, loads, declined := keeper.Counters()
 			out.ChainKeeper = [5]int{layers, rows, hits, loads, declined}

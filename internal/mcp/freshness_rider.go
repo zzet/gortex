@@ -1249,12 +1249,7 @@ func (s *Server) reserveToolFreshnessBudget(ctx context.Context, name string, re
 			}
 		}
 	}
-	args := maps.Clone(req.GetArguments())
-	if args == nil {
-		args = make(map[string]any)
-	}
-	args["max_bytes"] = max(1, budget-reserve)
-	req.Params.Arguments, req.Params.RawArguments = args, nil
+	req = withMaxBytes(req, max(1, budget-reserve))
 	return context.WithValue(ctx, toolFreshnessBudgetKey{}, toolFreshnessBudget{
 		cap:          budget,
 		source:       origSource,

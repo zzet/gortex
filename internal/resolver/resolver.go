@@ -192,6 +192,10 @@ type ResolveStats struct {
 	// RefusedRebindFiles names sources whose incremental rebind batch the
 	// store could not confirm. Only stores with a checked apply report it.
 	RefusedRebindFiles map[string]struct{} `json:"-"`
+	// ReboundFiles names the sources of waiting references the incoming leg
+	// bound to a declaration other than the one they held before the edit.
+	// Their files are not in the edit's own frontier.
+	ReboundFiles map[string]struct{} `json:"-"`
 	// LSP* exposes the deferred whole-pass circuit-breaker outcome. These are
 	// diagnostic counters: skipped edges keep the heuristic result produced by
 	// the normal resolve cascade and remain eligible for a later full pass.
@@ -381,6 +385,7 @@ type Resolver struct {
 	logger                      *zap.Logger
 	dirIndex                    map[string][]graph.FileNodeIdentity
 	lastDirIndex                map[string][]graph.FileNodeIdentity
+	neluaByBase                 map[string][]graph.FileNodeIdentity
 	buildPendingDirIndex        func()
 	// OnComputeDone, when set, fires once per ResolveAll immediately after
 	// the parallel compute loop has committed — BEFORE the deferred LSP
@@ -3408,10 +3413,12 @@ func (r *Resolver) scopedFiles() []string {
 //   - lastDirIndex keys on the last path component of that directory
 //     so an import of "logger" matches any file under .../logger/.
 func (r *Resolver) buildDirIndexes() {
+	r.neluaByBase = nil
 	r.dirIndex = make(map[string][]graph.FileNodeIdentity, 128)
 	r.lastDirIndex = make(map[string][]graph.FileNodeIdentity, 128)
 	for file := range graph.FileNodeIdentitiesSeq(r.graph, nil) {
 		dir := filePathDir(file.FilePath)
+		r.indexNeluaModule(file)
 		r.dirIndex[dir] = append(r.dirIndex[dir], file)
 		last := lastPathComponent(dir)
 		if last != "" && last != dir {
@@ -3430,6 +3437,7 @@ func (r *Resolver) buildDirIndexes() {
 func (r *Resolver) clearDirIndexes() {
 	r.dirIndex = nil
 	r.lastDirIndex = nil
+	r.neluaByBase = nil
 	r.buildPendingDirIndex = nil
 	r.receiverTypeIdxByDir = nil
 }
@@ -4012,6 +4020,7 @@ func (r *Resolver) ResolveFileAndIncoming(filePath string) *ResolveStats {
 			return stats
 		}
 		r.attributeFrontierGoBuiltins(frontier)
+		r.mergeCSharpPartialTypesForFiles(frontier.nodesByFile)
 		if stats.WriteRefused {
 			r.notePendingAttributionFilesLocked([]string{filePath})
 			return stats
@@ -4511,6 +4520,7 @@ func (r *Resolver) resolveFilesAndIncoming(filePaths []string, observe func(star
 		}
 		outcome = "no_pending"
 		r.attributeFrontierGoBuiltins(frontier)
+		r.mergeCSharpPartialTypesForFiles(frontier.nodesByFile)
 		if stats.WriteRefused {
 			r.notePendingAttributionFilesLocked(frontier.paths)
 			outcome = "write_refused"
@@ -5085,7 +5095,7 @@ func (r *Resolver) runFileAttributionPassesForFileLocked(filePath string) {
 	if r.writeRefused() {
 		return
 	}
-	r.mergeCSharpPartialTypesForFile(filePath)
+	r.mergeCSharpPartialTypesForFiles(map[string][]*graph.Node{filePath: r.incrementalFileNodes(filePath)})
 }
 
 // ResolveIncomingForFile is the reverse of ResolveFile: instead of
@@ -5342,6 +5352,16 @@ func (r *Resolver) resolveIncomingStubEdgesLocked(stubKeys []string, inByStub ma
 			restored := graph.RestoreRestubProvenance(edge)
 			switch {
 			case changed:
+				roundTrip := stashed && prevTo != "" && prevTo == edge.To
+				// A binding to the module's file, or to a name outside the
+				// graph, says nothing about the declaration it waits for.
+				declaration := !graph.IsUnresolvedTarget(edge.To) && !graph.IsStub(edge.To) && strings.Contains(edge.To, "::")
+				if !roundTrip && declaration && edge.FilePath != "" {
+					if stats.ReboundFiles == nil {
+						stats.ReboundFiles = make(map[string]struct{})
+					}
+					stats.ReboundFiles[edge.FilePath] = struct{}{}
+				}
 				reindexBatch = append(reindexBatch, graph.EdgeReindex{Edge: edge, OldTo: oldTo, OldKind: oldKind})
 				jobs = append(jobs, reindexJob{
 					edge:       edge,
@@ -5358,7 +5378,7 @@ func (r *Resolver) resolveIncomingStubEdgesLocked(stubKeys []string, inByStub ma
 					// on the restub's bare-name placeholder — a whole index
 					// never sees that placeholder (it resolves the
 					// extractor's own, often import-pinned, target).
-					restubRoundTrip: stashed && prevTo != "" && prevTo == edge.To,
+					restubRoundTrip: roundTrip,
 				})
 			case restored:
 				// Persist an in-place provenance restore even when To is unchanged.
@@ -5500,11 +5520,21 @@ func resolutionExempt(e *graph.Edge) bool {
 
 func (r *Resolver) resolveEdge(e *graph.Edge, stats *ResolveStats) (oldTo string, changed bool) {
 	oldTo = e.To
-	if resolutionExempt(e) {
+	// A link parked while another repository is replaced points out of this
+	// one; the cross-repository pass puts it back or names it again.
+	replaced, byName := graph.ReplacedTarget(e)
+	if replaced != "" && e.To != byName || resolutionExempt(e) {
 		if stats != nil && graph.IsUnresolvedTarget(e.To) {
 			stats.Unresolved++
 		}
 		return oldTo, false
+	}
+	if replaced != "" {
+		defer func() {
+			if changed && !graph.IsUnresolvedTarget(e.To) {
+				graph.ClearReplacedTarget(e)
+			}
+		}()
 	}
 	// Resolution processes the edge now, whichever path binds it or leaves
 	// it unresolved: it no longer waits as a parked reference.
@@ -5927,6 +5957,18 @@ func (r *Resolver) resolveImport(e *graph.Edge, importPath string, stats *Resolv
 	if isGodotResPlaceholder(e.To) {
 		// resolveGodotResPaths owns this one; see the note on the helper.
 		stats.Unresolved++
+		return
+	}
+	if isNeluaRequire(e) {
+		// Resolve before the call guard builds its import closure, including
+		// on incremental saves where no whole-graph Lua pass runs.
+		r.ensurePendingDirIndex()
+		if target := r.resolveNeluaRequire(e.From, r.callerRepoPrefix(e), importPath); target != "" {
+			e.To, e.Origin = target, graph.OriginASTResolved
+			stats.Resolved++
+		} else {
+			stats.Unresolved++
+		}
 		return
 	}
 	if isLuaRequireEdge(e) {
@@ -6643,6 +6685,13 @@ func pickTopLevelValueCallee(candidates []*graph.Node, funcName, callerDir strin
 // genuine cross-repo case with import-reachability evidence.
 func (r *Resolver) resolveTypeOrFunc(e *graph.Edge, name string, stats *ResolveStats) {
 	callerRepo := r.callerRepoPrefix(e)
+	if e.Kind == graph.EdgeInstantiates {
+		if target := r.imbaImportedType(e.FilePath, name); target != nil && target.RepoPrefix == callerRepo {
+			e.To = target.ID
+			stats.Resolved++
+			return
+		}
+	}
 	candidates, aliased := r.phpAliasTypeCandidates(e, name, callerRepo)
 	if !aliased {
 		candidates = r.cachedFindNodesByNameInRepoForEdge(name, callerRepo, e)
@@ -8406,7 +8455,7 @@ func detachedPendingAt(g graph.Store, paths []string, outByNode map[string][]*gr
 	}
 	var out []*graph.Edge
 	for _, edge := range reader.RecordedEdgesAt(paths) {
-		if edge == nil || !graph.IsUnresolvedTarget(edge.To) || !detachedSource(edge.From) {
+		if edge == nil || !graph.IsUnresolvedTarget(edge.To) || !graph.DetachedEdgeSource(edge.From) {
 			continue
 		}
 		if _, byNode := outByNode[edge.From]; byNode {
@@ -8415,12 +8464,6 @@ func detachedPendingAt(g graph.Store, paths []string, outByNode map[string][]*gr
 		out = append(out, edge)
 	}
 	return out
-}
-
-// detachedSource reports whether a source id names no node: a placeholder or
-// a stub.
-func detachedSource(from string) bool {
-	return strings.Contains(from, graph.UnresolvedMarker) || graph.IsStub(from)
 }
 
 // stubRepoPrefix is the repository prefix a stub target minted for e carries:

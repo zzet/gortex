@@ -101,6 +101,7 @@ func (s *Server) handleAnalyzeUnsafePatterns(ctx context.Context, req mcp.CallTo
 		}
 	}
 
+	findingText := s.astFindingText(ctx, targets)
 	rows := make([]unsafePatternRow, 0, 64)
 	summary := make(map[string]*unsafePatternSummary, len(astquery.UnsafePatternDetectors))
 	var errsAcc []string
@@ -170,7 +171,7 @@ func (s *Server) handleAnalyzeUnsafePatterns(ctx context.Context, req mcp.CallTo
 				File:     m.File,
 				Line:     m.Line,
 				Symbol:   m.SymbolID,
-				Text:     m.Text,
+				Text:     findingText(m),
 			})
 			entry.Count++
 		}

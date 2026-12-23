@@ -1,9 +1,9 @@
-# Claude Sonnet 4 — strong all-around model
+# Claude Sonnet 5.5 — strong all-around model
 # Via Anthropic directly (set ANTHROPIC_API_KEY in .env)
-# For OpenRouter, change to: openrouter/anthropic/claude-sonnet-4
+# For OpenRouter, change to: openrouter/anthropic/claude-sonnet-5.5
+# No temperature: Claude 4.7 and later reject any non-default value.
 model:
-  model_name: 'anthropic/claude-sonnet-4-20250514'
+  model_name: 'anthropic/claude-sonnet-5-5'
   cost_tracking: 'ignore_errors'
   model_kwargs:
     max_tokens: 16384
-    temperature: 0

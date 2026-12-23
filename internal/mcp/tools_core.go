@@ -3548,6 +3548,17 @@ func (s *Server) handleFindUsages(ctx context.Context, req mcp.CallToolRequest) 
 	if err != nil {
 		return mcp.NewToolResultError("id is required"), nil
 	}
+	// A usage added or removed by an acknowledged edit lives in the edited
+	// file, not the target's. Bind every pending file of this checkout first,
+	// as get_callers does, so the target lookup, the query, the on-demand
+	// reference check and the caveat reader below all read the same overlay.
+	// No audited replay owns a moved projection here, so every bind failure is
+	// answered as a metadata read error, as get_call_chain answers it.
+	var bindErr error
+	ctx, bindErr = s.bindPendingRelationReads(ctx)
+	if bindErr != nil {
+		return s.metadataReadError(ctx, req, bindErr), nil
+	}
 	id, candidates := s.resolveSymbolTarget(ctx, target)
 	if len(candidates) > 0 {
 		return s.symbolDisambiguationResult(ctx, req, "find_usages", target, candidates)

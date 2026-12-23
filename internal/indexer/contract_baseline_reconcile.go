@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
@@ -245,6 +246,17 @@ func reconcilePrimaryContractBaselineWithAdmission(ctx context.Context, options 
 				receipt, collectErr = collectContractBaselineAcceptedReceipt(ctx, idx, file, accepted)
 			}
 			idx.Close()
+			uncertainty := ""
+			var factsErr *contractReceiptFactsError
+			if errors.As(collectErr, &factsErr) {
+				// The same bytes fail again on every attempt. Extraction succeeded,
+				// so the file's contracts stay in the answers; only its receipt
+				// cannot say what they depend on.
+				if options.Logger != nil {
+					options.Logger.Warn("contract baseline: file accepted without dependency facts", zap.String("repo", repo), zap.String("path", file.Path), zap.Error(factsErr))
+				}
+				uncertainty, collectErr = contractReceiptOpaque, nil
+			}
 			if collectErr != nil {
 				eligible, timeout := contractBaselineEnvelopeEligible(ctx, collectErr)
 				if !eligible {
@@ -269,7 +281,7 @@ func reconcilePrimaryContractBaselineWithAdmission(ctx context.Context, options 
 				reconstructed[file.Path] = row.Payload
 				continue
 			}
-			row, err := contractCoreStoredReceipt(repo, "", contractCoreInputChange{FilePath: file.Path, Current: &receipt, SourceFingerprint: accepted.SourceFingerprint})
+			row, err := contractCoreStoredReceipt(repo, "", contractCoreInputChange{FilePath: file.Path, Current: &receipt, SourceFingerprint: accepted.SourceFingerprint, Uncertainty: uncertainty})
 			if err != nil {
 				return contractBaselineFileFailure(ctx, file.Path, err)
 			}
@@ -337,7 +349,7 @@ func reconcilePrimaryContractBaselineWithAdmission(ctx context.Context, options 
 			return err
 		}
 	}
-	return admit(func(entry OutputMutationEntry) error {
+	accept := func(entry OutputMutationEntry) error {
 		err := options.MultiIndexer.withContractBaselineOutput(ctx, options.Store, repo, entry, func() error {
 			current, found, err := store.ContractInputStateContext(ctx, repo, "")
 			if err != nil {
@@ -345,6 +357,9 @@ func reconcilePrimaryContractBaselineWithAdmission(ctx context.Context, options 
 			}
 			if !found || !reflect.DeepEqual(current, pending) {
 				return graph.ErrContractProjectionStale
+			}
+			if options.MultiIndexer.catchupParked(repo) {
+				return errContractBaselineParked
 			}
 			next := pending
 			next.InputFingerprint = contractInputHash([]byte(pending.InputFingerprint + ":" + hex.EncodeToString(digest.Sum(nil))))
@@ -362,7 +377,28 @@ func reconcilePrimaryContractBaselineWithAdmission(ctx context.Context, options 
 			onAccepted()
 		}
 		return err
-	})
+	}
+	for {
+		if err := admit(accept); !errors.Is(err, errContractBaselineParked) {
+			return err
+		}
+		// The catch-up needs the lane, so wait for it without the lane.
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(contractRepairLanePoll):
+		}
+	}
+}
+
+// errContractBaselineParked holds a baseline's accept back while an edit's
+// relations are parked: an accepted header says they are final.
+var errContractBaselineParked = errors.New("contract baseline: relations are still being caught up")
+
+// catchupParked reports whether relations of repo wait for a later lane hold.
+func (mi *MultiIndexer) catchupParked(repo string) bool {
+	idx := mi.GetIndexer(repo)
+	return idx != nil && idx.catchup.parked()
 }
 
 // contractBaselineFileError names the file whose reconstruction failed, so a
@@ -416,9 +452,19 @@ func (mi *MultiIndexer) contractBaselineOwnerCount(repo string) int {
 	return mi.contractBaselines[repo]
 }
 
+// contractReceiptFactsError reports that an accepted, extracted file has no
+// complete receipt. It depends on the file's bytes and the extraction policy
+// alone, so another attempt cannot succeed before one of them changes.
+type contractReceiptFactsError struct{ err error }
+
+func (e *contractReceiptFactsError) Error() string { return e.err.Error() }
+func (e *contractReceiptFactsError) Unwrap() error { return e.err }
+
 // Durable core rows include resolver and enrichment output and may be ordered
 // differently from the accepted parser result. Reconstruct parser-owned facts
 // from the already verified extractor bytes, without indexing or resolving.
+// With a contractReceiptFactsError, the receipt names the file's source and
+// policy only.
 func collectContractBaselineAcceptedReceipt(ctx context.Context, idx *Indexer, file ContractFollowupFile, accepted ContractAcceptedSource) (contractBoundaryReceipt, error) {
 	if err := ctx.Err(); err != nil {
 		return contractBoundaryReceipt{}, err
@@ -441,7 +487,15 @@ func collectContractBaselineAcceptedReceipt(ctx context.Context, idx *Indexer, f
 	if result == nil {
 		return contractBoundaryReceipt{}, errors.New("accepted extraction incomplete")
 	}
-	return idx.collectContractBoundaryReceipt(ctx, file.Path, file.Language, accepted.Bytes, result)
+	receipt, err := idx.collectContractBoundaryReceipt(ctx, file.Path, file.Language, accepted.Bytes, result)
+	if err == nil || ctx.Err() != nil {
+		return receipt, err
+	}
+	policy, policyErr := contractBoundaryPolicy(idx, file.Language, 0)
+	if policyErr != nil {
+		return contractBoundaryReceipt{}, policyErr
+	}
+	return contractBoundaryReceipt{Version: contractBoundaryReceiptVersion, FilePath: file.Path, Language: file.Language, Source: accepted.SourceFingerprint, Policy: policy}, &contractReceiptFactsError{err}
 }
 
 // withContractBaselineOutput names the contract-only output after its repository

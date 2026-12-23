@@ -92,6 +92,14 @@ func (mi *MultiIndexer) acceptInstalledContractCoreInputs(ctx context.Context, r
 		return nil
 	}
 	journal := idx.contractCoreInputs
+	if idx.catchup.parked() {
+		// As on the Indexer's own lane: the pass that finishes the parked
+		// relations accepts the header left pending here.
+		journal.settle()
+		journal.written()
+		idx.contractCoreInputs = nil
+		return nil
+	}
 	if err := journal.accept(nil); err != nil {
 		return err
 	}

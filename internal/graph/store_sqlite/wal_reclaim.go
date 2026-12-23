@@ -169,8 +169,8 @@ var (
 	walReclaimPollInterval   = 5 * time.Second
 	walReclaimBackoffInitial = 5 * time.Second
 	walReclaimBackoffMax     = 5 * time.Minute
-	// walReclaimPressureBackoffMax caps the wait between attempts while the
-	// log is over its threshold (the only time the loop attempts).
+	// Bound retry spacing while the log is over its threshold or a producer
+	// needs withdrawal headroom.
 	walReclaimPressureBackoffMax = 20 * time.Second
 	// walReclaimSkipQuiescence disables step 3 for the mutation check that
 	// proves the read gate is load-bearing. Never set in production.
@@ -2039,7 +2039,10 @@ func (s *Store) sampleWALReclaim(walPath string, cfg walReclaimConfig) walReclai
 	fileBytes := s.observedWALFileSize(walPath)
 	shrink, policyBytes := s.walShrinkState(fileBytes)
 	due := policyBytes > cfg.thresholdBytes
-	if !due && s.warmupWALWaiters.Load() > 0 {
+	// The physical headroom limit can be below the ordinary threshold.
+	// A producer that backed off instead of waiting needs a reset too, but
+	// only during the request window and without a waiter's lease override.
+	if !due && (s.warmupWALWaiters.Load() > 0 || s.walReclaimRequestPending(time.Now())) {
 		due = !s.warmupWALReady(fileBytes, retirementWALMark(cfg.thresholdBytes, cfg.ceilingBytes), cfg.ceilingBytes)
 	}
 	return walReclaimSample{fileBytes: fileBytes, policyBytes: policyBytes, shrink: shrink, due: due}
