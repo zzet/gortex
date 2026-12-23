@@ -220,7 +220,7 @@ func TestCancelledDirectBuildKeepsItsRecordAndRestartRepairsIt(t *testing.T) {
 	}
 }
 
-func TestDirectBuildRecordsReplaceBeforeItsLastMtimesAndResolve(t *testing.T) {
+func TestDirectBuildRecordsReplaceOnceItsParseReturns(t *testing.T) {
 	for _, streaming := range []bool{false, true} {
 		for _, tracked := range []bool{false, true} {
 			name := "direct"
@@ -250,12 +250,15 @@ func TestDirectBuildRecordsReplaceBeforeItsLastMtimesAndResolve(t *testing.T) {
 						mtimesAtReplace = len(store.LoadFileMtimes("repo"))
 					}
 				})
-				var duringResolve []string
-				core := zapcore.NewCore(zapcore.NewJSONEncoder(zapcore.EncoderConfig{}), zapcore.AddSync(discardWriter{}), zap.InfoLevel)
+				phases := map[string]string{}
+				core, logs := observer.New(zap.InfoLevel)
 				logger := zap.New(core, zap.Hooks(func(e zapcore.Entry) error {
-					if e.Message == "resolver: pass start" {
-						row, _ := graph.FindRepoWork(store.RepoWork("repo"), graph.RepoWorkRetrack)
-						duringResolve = append(duringResolve, row.Phase)
+					switch e.Message {
+					case "indexer: parse subphases", "resolver: pass start":
+						if _, seen := phases[e.Message]; !seen {
+							row, _ := graph.FindRepoWork(store.RepoWork("repo"), graph.RepoWorkRetrack)
+							phases[e.Message] = row.Phase
+						}
 					}
 					return nil
 				}))
@@ -264,8 +267,13 @@ func TestDirectBuildRecordsReplaceBeforeItsLastMtimesAndResolve(t *testing.T) {
 				_, err := idx.IndexCtx(context.Background(), dir)
 				require.NoError(t, err)
 
-				require.NotEmpty(t, duringResolve, "control: the resolve pass was not observed")
-				assert.Equal(t, graph.RetrackPhaseReplace, duringResolve[0], "a kill during resolve would resume and skip the passes still owed")
+				decision := logs.FilterMessage("indexer: shadow-swap decision").All()
+				require.NotEmpty(t, decision)
+				require.Equal(t, false, decision[len(decision)-1].ContextMap()["shadow_taken"])
+				require.Equal(t, streaming, logs.FilterMessage("indexer: streaming-flush parse").Len() == 1)
+				require.Len(t, phases, 2, "control: the post-parse steps and the resolve pass were not both observed")
+				assert.Equal(t, graph.RetrackPhaseReplace, phases["indexer: parse subphases"], "a kill after the parse would resume and skip the passes still owed")
+				assert.Equal(t, graph.RetrackPhaseReplace, phases["resolver: pass start"], "a kill during resolve would resume and skip the passes still owed")
 				if !tracked {
 					assert.Zero(t, mtimesAtReplace, "every mtime was recorded while the record still said first_index")
 				}
