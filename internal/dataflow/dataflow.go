@@ -32,10 +32,12 @@
 package dataflow
 
 import (
+	"slices"
 	"sort"
 	"strings"
 
 	"github.com/zzet/gortex/internal/graph"
+	"github.com/zzet/gortex/internal/query"
 )
 
 // DefaultMaxDepth bounds how far BFS will look — each hop on a
@@ -156,11 +158,13 @@ func (e *Engine) FlowBetweenWithTier(sourceID, sinkID string, maxDepth, maxPaths
 		if depth >= maxDepth {
 			return
 		}
-		out := e.g.GetOutEdges(nodeID)
+		out := slices.DeleteFunc(e.g.GetOutEdges(nodeID), func(ed *graph.Edge) bool {
+			return !graph.IsDataflowKind(ed.Kind)
+		})
+		// maxPaths stops the walk, so the order edges are followed in
+		// decides which paths come back.
+		query.SortEdgesForPage(out)
 		for _, ed := range out {
-			if !graph.IsDataflowKind(ed.Kind) {
-				continue
-			}
 			if visited[ed.To] {
 				continue
 			}

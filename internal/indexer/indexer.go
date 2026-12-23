@@ -5286,7 +5286,9 @@ func (idx *Indexer) indexCtxRaw(ctx context.Context, root string) (result *Index
 		// does (right after resolution, before the derived passes), so a
 		// whole index and an incremental edit write the same arg_of /
 		// returns_to rows.
-		idx.materializeDataflowParams()
+		if err := idx.materializeDataflowParamsContext(ctx); err != nil {
+			return nil, err
+		}
 
 		// Infer structural interface satisfaction + method-level
 		// overrides. Skipped under deferGlobalPasses so a batch caller
@@ -5408,7 +5410,11 @@ func (idx *Indexer) indexCtxRaw(ctx context.Context, root string) (result *Index
 			if err := ctx.Err(); err != nil {
 				return nil, err
 			}
-			if re, ep, fa := synthesizeCapabilityEdges(idx.graph); re > 0 || ep > 0 || fa > 0 {
+			re, ep, fa, err := synthesizeCapabilityEdgesContext(ctx, idx.graph)
+			if err != nil {
+				return nil, err
+			}
+			if re > 0 || ep > 0 || fa > 0 {
 				idx.logger.Info("capability edges emitted",
 					zap.Int("reads_env", re),
 					zap.Int("executes_process", ep),
@@ -5448,9 +5454,13 @@ func (idx *Indexer) indexCtxRaw(ctx context.Context, root string) (result *Index
 			if err := ctx.Err(); err != nil {
 				return nil, err
 			}
-			if rep := resolver.RunFrameworkSynthesizersWithSelection(
-				idx.graph, idx.frameworkSynthesizerSelection(),
-			); rep.Total > 0 {
+			rep, err := resolver.RunFrameworkSynthesizersWithSelectionContext(
+				ctx, idx.graph, idx.frameworkSynthesizerSelection(),
+			)
+			if err != nil {
+				return nil, err
+			}
+			if rep.Total > 0 {
 				idx.logger.Info("framework dispatch calls synthesized",
 					zap.Int("edges", rep.Total),
 					zap.Any("per_synthesizer", rep.Per),
