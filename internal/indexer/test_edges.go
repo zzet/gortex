@@ -715,8 +715,8 @@ func markTestSymbolsLocked(g graph.Store) (testNodes map[string]bool, markedTest
 }
 
 // emitTestEdgesLocked runs Pass 2: for each (test, non-test) call it emits a
-// parallel EdgeTests, deduped per (From, To) because a single test can call the
-// same subject repeatedly. The testNodes set from Pass 1 is authoritative — no
+// parallel EdgeTests at the first call, deduped per (From, To) because a single
+// test can call the same subject repeatedly. The testNodes set from Pass 1 is authoritative — no
 // inline GetNode is needed because "From must be a test symbol" already enforces
 // the kind filter (only function/method ids land in testNodes). The caller must
 // hold g.ResolveMutex().
@@ -732,7 +732,7 @@ func emitTestEdgesLocked(g graph.Store, testNodes map[string]bool, changedPrefix
 // emitTestEdgesAndPersistLocked additionally persists changedNodes in the same
 // AddBatch as the derived edges so disk-backed stores retain the classification.
 func emitTestEdgesAndPersistLocked(g graph.Store, testNodes map[string]bool, changedNodes []*graph.Node, changedPrefixes map[string]bool) int {
-	seen := make(map[graph.EdgeEndpoint]struct{})
+	seen := make(map[graph.EdgeEndpoint]int)
 	type pending struct {
 		from, to, file string
 		line           int
@@ -753,10 +753,14 @@ func emitTestEdgesAndPersistLocked(g graph.Store, testNodes map[string]bool, cha
 			return
 		}
 		key := graph.EdgeEndpoint{From: from, To: to}
-		if _, duplicate := seen[key]; duplicate {
+		if at, duplicate := seen[key]; duplicate {
+			// The scans yield rows in store order, which edits change.
+			if line < out[at].line {
+				out[at].file, out[at].line = file, line
+			}
 			return
 		}
-		seen[key] = struct{}{}
+		seen[key] = len(out)
 		out = append(out, pending{from: from, to: to, file: file, line: line})
 	}
 	process := func(e *graph.Edge) {
