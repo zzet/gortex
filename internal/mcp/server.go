@@ -2193,6 +2193,7 @@ func NewServer(engine *query.Engine, g graph.Store, idx *indexer.Indexer, watche
 	s.registerPostFilterTools()
 	s.registerPlanningModeTool()
 	s.registerWorkflowTool()
+	s.registerChangeSessionTool()
 	s.registerScopeTools()
 	s.registerAnalysisTools()
 	s.registerEnhancementTools()

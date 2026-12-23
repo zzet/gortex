@@ -142,7 +142,7 @@ On a **new daemon instance**, the proxy restores the session before it forwards 
 | Planning mode | Restored from the last toggle that succeeded. Nothing is sent when that toggle switched to editing, since a new daemon starts in editing mode. If the new daemon rejects it, or a toggle was in flight when the connection dropped (so the mode is unknown), planning mode is listed as lost and the write fence is armed; an unknown mode is never replayed. |
 | An open `subscriptions/listen` | Re-opened under the host's own id. |
 | `tools_search` promotions and subscriptions (`subscribe_*`, or `session` with operation `subscribe`) | Not restored and not fenced: the host re-reads the list after `tools/list_changed`. |
-| Anything else a successful call left in the daemon's session (for example overlays, or the active project), as the daemon's tool effect registry classifies it | Lost. Listed in `lost` and in the result note, and fenced. |
+| Anything else a successful call left in the daemon's session (for example overlays, change records, or the active project), as the daemon's tool effect registry classifies it | Lost. Listed in `lost` and in the result note, and fenced. |
 
 A compact-surface call is classified by the legacy tool its operation runs, and `lost` names that tool: `overlay` with operation `push` is listed as `overlay_push`, and an `edit` call leaves no session state.
 
@@ -203,6 +203,42 @@ In the default coding-agent text view, a literal miss such as `foo|bar` may incl
 The compact surface delegates to the existing handlers. Existing `agent`, `core`, `full`, and specialist presets retain their legacy schemas; the CLI, HTTP routes, and legacy MCP names remain compatible. Names shared by both surfaces (such as `explore`, `analyze`, and `review`) advertise the compact schema only in a compact session. See the [compact MCP surface specification](mcp-facade-v1.md) for effects, schemas, migration, and acceptance gates.
 
 Authorization follows observable effects. `analyze` is strictly read-only: `blame`, coverage enrichment, SQL rebuild, and Temporal verification are exposed through `workspace_admin`; model-assisted concepts/search and lazy graph enrichment are fixed off on local read operations. Stateful `nav` is exposed as `session(operation="cursor")`. `change.contract` cannot acknowledge risk; durable acknowledgement is explicit through `remember(operation="risk_ack")`.
+
+### Checking a change
+
+`session(operation:"change")` checks a code change and remembers what it checked. Use it on a diff that already exists, or around a planned edit. The answer has a verdict, the affected code, the tests worth running, the coverage of every check and the next action. It works the same for edits made through Gortex and in an editor.
+
+```jsonc
+// An existing diff, in one call.
+{"name":"session","arguments":{"operation":"change","arguments":{"action":"validate","scope":"all"}}}
+
+// A planned change: begin before editing, finish afterwards.
+{"name":"session","arguments":{"operation":"change","arguments":{"action":"begin","intent":"Require an origin when publishing",
+  "proposals":[{"symbol":"Registry::publish","signature":"fn publish(&self, entry: Entry, origin: Origin)"}]}}}
+{"name":"session","arguments":{"operation":"change","arguments":{"action":"finish","change_id":"<change_id>"}}}
+```
+
+| Action | Arguments | What it does |
+|---|---|---|
+| `begin` | `intent`, and optionally `repo`, `file` or `symbols`, `proposals` | Records the working copy and checks the plan. Edits that were already there stay apart from the ones that follow. |
+| `validate` | `scope` (`all`, `unstaged`, `staged`, or `compare` with `base_ref`), and optionally `repo` | Checks a diff. |
+| `refresh` | `change_id`, and optionally `file` or `symbols`, `proposals` | Compares a planned change with its baseline and leaves it open. New targets or proposals replace the old ones. |
+| `finish` | `change_id` | Checks what changed since `begin`, or continues a partial `validate`. |
+| `status` | `change_id`, and optionally `cursor` | Reads the last report, or its next page, without checking anything. Without `change_id` it lists this session's records. |
+| `discard` | `change_id` | Drops the record. No file is touched. |
+
+An argument that the action does not take is refused. `capabilities(domain:"session", operation:"change", detail:"schema")` returns the exact schema and an example of each action.
+
+**Reading the report.**
+
+- `complete:false` means that something was not checked. `coverage` names what, and `next_action` says whether another call can help. Missing evidence is never reported as a pass.
+- `compiler_and_tests` is always `not_run`. Gortex runs neither; the report lists the commands for you to run.
+- A signature change that keeps its callers usually closes with `complete:false` and the call sites listed. The graph does not store arguments, so Gortex cannot tell whether an edited call passes the new ones. Check the listed sites, or let the compiler do it.
+- `begin` with an intent and no targets returns ranked `candidates`. They are suggestions and are not analyzed. Confirm one by passing its `id` in `symbols` to `refresh`.
+
+**Pages.** The first page always holds the verdict, the worst findings, the counts, the coverage and the next action. The evidence behind them is paged: pass `next_cursor` to `status` with the same `change_id`. A cursor is valid until the record is checked again. A budget too small for the first page returns `budget_too_small` with the size needed; the report is saved and can be read with `status`. Reports are JSON by default, or text with `output:{"compact":true}`.
+
+**Records.** A record belongs to the MCP session that made it, expires after 30 idle minutes, and is lost when the daemon restarts. It is bound to one checkout: a later call that gives no `view` reads that checkout, even if the session has moved to another one, and a `view` of another checkout is refused. The operation needs no workflow phase, changes none, and does not acknowledge risk. It is refused when tool policy blocks one of the checks that it reports.
 
 ## Tool discovery (lazy mode)
 
@@ -566,6 +602,7 @@ over a very large tree, or `ask` against a slow local model.
 | `inline_symbol` | Replace every callsite of a trivial single-statement / single-expression callee with the body — refuses cleanly on defer, spawn, close-over-scope, multi-return, or side-effecting arg. `delete_after: true` removes the declaration. Go for now |
 | `safe_delete_symbol` | Atomic dead-code removal with a graph-aware safety gate. A `cascade` parameter (`off` / `preview` / `apply`) drives a fixed-point orphan-propagation pass; cross-workspace and out-of-closure callers (and, by default, test-only callers) disqualify a candidate |
 | `set_planning_mode` | Switch the session between a guaranteed no-writes planning phase and editing mode |
+| `change_session` | One checked record of a code change: `validate` an existing diff in one call, or `begin` before editing and `finish` afterwards. Compact clients call it as `session(operation:"change")`; see [Checking a change](#checking-a-change) |
 | `workflow` | Drive a phase-enforcement state machine (explore → implement → verify) — editing tools are gated until the implement phase |
 
 ### Symbol refactors versus whole-file lifecycle

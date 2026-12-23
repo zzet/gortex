@@ -213,8 +213,24 @@ func (s *Server) observeChange(ctx context.Context, budget *detectBudget, b chan
 	if err != nil {
 		return nil, nil, err
 	}
+	// Count before reading, so that a refusal does not first read every file.
+	// Entries and untracked files can name the same path.
+	distinct := make(map[string]struct{}, len(entries))
+	for _, e := range entries {
+		distinct[e.Path] = struct{}{}
+	}
+	for _, fc := range diff.FileChanges {
+		if fc.Untracked {
+			distinct[fc.Path] = struct{}{}
+		}
+	}
+	if len(distinct) > changeMaxPaths {
+		return nil, nil, &changeError{changeLimit,
+			fmt.Sprintf("%d changed paths are more than the %d a change record holds", len(distinct), changeMaxPaths),
+			"use change.detect, or commit part of the work first"}
+	}
 	obs := &changeObservation{Scope: scope, Head: head, Base: base, Truncated: diff.UntrackedTruncated,
-		Paths: make(map[string]changePath, len(entries))}
+		Paths: make(map[string]changePath, len(distinct))}
 	onDisk := scope == "all" || scope == "unstaged"
 	for _, e := range entries {
 		p := changePath{Status: string(e.Status)}
@@ -247,11 +263,6 @@ func (s *Server) observeChange(ctx context.Context, budget *detectBudget, b chan
 	if err := ctx.Err(); err != nil {
 		return nil, nil, err
 	}
-	if len(obs.Paths) > changeMaxPaths {
-		return nil, nil, &changeError{changeLimit,
-			fmt.Sprintf("%d changed paths are more than the %d a change record holds", len(obs.Paths), changeMaxPaths),
-			"use change.detect, or commit part of the work first"}
-	}
 	h := sha256.New()
 	fmt.Fprintf(h, "%s\x00%s\x00%s\x00%t\x00", scope, head, base, obs.Truncated)
 	for _, path := range obs.sortedPaths() {
@@ -265,10 +276,18 @@ func (s *Server) observeChange(ctx context.Context, budget *detectBudget, b chan
 // changeMaxFileBytes is the largest file or blob read whole.
 const changeMaxFileBytes = 16 << 20
 
+// diskContentProbe sees every path diskContent is asked about. Tests use it.
+var diskContentProbe func(rel string)
+
 // diskContent identifies the working file at rel, or says why it cannot. A file
 // over changeMaxFileBytes is identified by size and modification time, which is
 // also what git goes by: a gap would let one large artifact block every record.
+// A rewrite of such a file to the same size within the file system's time
+// resolution is therefore not noticed.
 func diskContent(ctx context.Context, root, rel string) (content, gap string) {
+	if diskContentProbe != nil {
+		diskContentProbe(rel)
+	}
 	path := filepath.Join(root, filepath.FromSlash(rel))
 	info, err := os.Lstat(path)
 	switch {

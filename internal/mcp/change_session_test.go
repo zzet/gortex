@@ -972,7 +972,7 @@ func TestChangeSessionLinkedWorktree(t *testing.T) {
 	call := func(cwd string, operation func(context.Context) (*changeReport, error)) (report *changeReport, err error) {
 		t.Helper()
 		req := mcplib.CallToolRequest{}
-		req.Params.Name, req.Params.Arguments = "detect_changes", map[string]any{}
+		req.Params.Name, req.Params.Arguments = changeToolName, map[string]any{"action": "begin", "intent": "x"}
 		handler := f.srv.wrapToolHandler(func(ctx context.Context, _ mcplib.CallToolRequest) (*mcplib.CallToolResult, error) {
 			report, err = operation(ctx)
 			return mcplib.NewToolResultText("{}"), nil

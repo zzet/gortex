@@ -254,6 +254,13 @@ func (s *Server) wrapToolHandlerMode(h mcpserver.ToolHandlerFunc, injectOverlay 
 		// A facade call is lowered to its legacy name once here; both of the
 		// gates below read that name rather than resolving it twice.
 		legacyName, _ := s.legacyToolName(&req)
+		changeUnbound := false
+		if legacyName == changeToolName {
+			var changeErr error
+			if selector, changeUnbound, changeErr = s.changeRequestView(ctx, req, selector); changeErr != nil {
+				return changeErrorResult(ctx, "", changeErr)
+			}
+		}
 		ctx = withPendingSymbolCapture(ctx, legacyName)
 		auditedProjectionRead := auditedProjectionReadRetry(legacyName, req)
 		controlOperation := checkoutControlOperationName(legacyName)
@@ -261,7 +268,7 @@ func (s *Server) wrapToolHandlerMode(h mcpserver.ToolHandlerFunc, injectOverlay 
 		if batchContinuation {
 			controlOperation = "mutation_status"
 		}
-		if controlOperation != "" {
+		if controlOperation != "" && !changeUnbound {
 			control, controlErr := s.resolveCheckoutControlScope(ctx, selector, &req)
 			if controlErr != nil {
 				return mcp.NewToolResultError(controlErr.Error()), nil
@@ -271,8 +278,8 @@ func (s *Server) wrapToolHandlerMode(h mcpserver.ToolHandlerFunc, injectOverlay 
 		// Catalog authority that needs no view at all: a recovery or receipt
 		// read that must stay reachable while publication is pending, and the
 		// tools that must not be hostage to the binding they exist to fix.
-		viewless := plainFacadeCatalog || catalogOnlyCheckoutControl(controlOperation) || viewlessCatalogTool(legacyName)
-		if !plainFacadeCatalog && controlOperation != "mutation_status" && legacyName != "explain_view" {
+		viewless := plainFacadeCatalog || changeUnbound || catalogOnlyCheckoutControl(controlOperation) || viewlessCatalogTool(legacyName)
+		if !plainFacadeCatalog && !changeUnbound && controlOperation != "mutation_status" && legacyName != "explain_view" {
 			excluded, err := s.checkBareOwnerSelection(ctx, selector, req, bareFences)
 			if err != nil {
 				return mcp.NewToolResultError(err.Error()), nil
@@ -298,12 +305,13 @@ func (s *Server) wrapToolHandlerMode(h mcpserver.ToolHandlerFunc, injectOverlay 
 			}
 			if viewErr != nil {
 				control := checkoutControlFromContext(ctx)
-				if controlOperation != "detect_changes" || control == nil || !control.CheckoutScoped {
+				if controlOperation != "detect_changes" && controlOperation != changeToolName || control == nil || !control.CheckoutScoped {
 					return mcp.NewToolResultError(viewErr.Error()), nil
 				}
-				// A pending graph cannot certify symbol impact. The detect handler
-				// can still report this checkout's Git file changes, explicitly
-				// incomplete, without substituting the primary's working tree.
+				// A pending graph cannot certify symbol impact. The detect and
+				// change handlers can still report this checkout's Git file
+				// changes, explicitly incomplete, without substituting the
+				// primary's working tree.
 				view, _ = viewFallback(false, graphview.NewViewRider(control.Selector), viewErr)
 				view.rider.CheckoutID = control.Checkout.CheckoutID
 				view.rider.GraphID = control.GraphID
