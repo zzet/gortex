@@ -965,39 +965,50 @@ func (mi *MultiIndexer) resolveIncomingGoModulesTracked(repo string) (bool, erro
 // resolveReplacedReferences binds the links other repositories keep into repo
 // that were parked while its rows were replaced or while it was untracked. The
 // scan reads the unresolved rows that carry the parking mark.
-func (mi *MultiIndexer) resolveReplacedReferences(ctx context.Context, repo string) bool {
+func (mi *MultiIndexer) resolveReplacedReferences(ctx context.Context, repo string) (changed bool, err error) {
 	if mi.graph == nil {
-		return false
+		return false, nil
 	}
 	cr := mi.newCrossRepoResolver()
 	var page []*graph.Edge
-	changed := false
-	flush := func() {
-		if len(page) > 0 && cr.ResolveReplacedReferences(page).Resolved > 0 {
-			changed = true
-		}
+	flush := func() error {
+		stats := cr.ResolveReplacedReferences(page)
+		changed = changed || stats.Resolved > 0
 		page = page[:0]
+		if stats.WriteRefused {
+			return resolver.ErrReindexWriteRefused
+		}
+		return nil
 	}
-	for edge := range unresolvedEdgesWithMeta(ctx, mi.graph, graph.ReplacedTargetMeta) {
+	for edge, err := range unresolvedEdgesWithMeta(ctx, mi.graph, graph.ReplacedTargetMeta) {
+		if err != nil {
+			return changed, err
+		}
 		if target, _ := graph.ReplacedTarget(edge); graph.RepoPrefixOfID(target) != repo {
 			continue
 		}
 		if page = append(page, edge); len(page) == 2048 {
-			flush()
+			if err := flush(); err != nil {
+				return changed, err
+			}
 		}
 	}
-	flush()
-	return changed
+	return changed, flush()
 }
 
-// unresolvedEdgesWithMeta streams the unresolved edges whose metadata holds key.
-func unresolvedEdgesWithMeta(ctx context.Context, store graph.Store, key string) iter.Seq[*graph.Edge] {
-	return func(yield func(*graph.Edge) bool) {
+// unresolvedEdgesWithMeta streams the unresolved edges whose metadata holds
+// key. An error ends the stream.
+func unresolvedEdgesWithMeta(ctx context.Context, store graph.Store, key string) iter.Seq2[*graph.Edge, error] {
+	return func(yield func(*graph.Edge, error) bool) {
 		has := func(e *graph.Edge) bool { return e != nil && e.Meta != nil && e.Meta[key] != nil }
 		pager, ok := store.(graph.UnresolvedEdgePager)
 		if !ok {
 			for e := range store.EdgesWithUnresolvedTarget() {
-				if ctx.Err() != nil || has(e) && !yield(e) {
+				if err := ctx.Err(); err != nil {
+					yield(nil, err)
+					return
+				}
+				if has(e) && !yield(e, nil) {
 					return
 				}
 			}
@@ -1005,6 +1016,7 @@ func unresolvedEdgesWithMeta(ctx context.Context, store graph.Store, key string)
 		}
 		scan, err := pager.BeginUnresolvedEdgeScan(ctx)
 		if err != nil {
+			yield(nil, err)
 			return
 		}
 		scan.MetaContains = key
@@ -1012,10 +1024,11 @@ func unresolvedEdgesWithMeta(ctx context.Context, store graph.Store, key string)
 		for {
 			page, err := pager.ReadUnresolvedEdgePage(ctx, scan, afterID, 2048, 16<<20)
 			if err != nil {
+				yield(nil, err)
 				return
 			}
 			for _, e := range page.Edges {
-				if has(e) && !yield(e) {
+				if has(e) && !yield(e, nil) {
 					return
 				}
 			}
@@ -1042,8 +1055,10 @@ func (mi *MultiIndexer) postPublishGoModulesTracked(ctx context.Context, idx *In
 	if idx.deferResolve.Load() {
 		return changed, nil // the batch's shared pass owns resolution
 	}
-	if mi.resolveReplacedReferences(ctx, idx.repoPrefix) {
-		changed = true
+	replacedChanged, err := mi.resolveReplacedReferences(ctx, idx.repoPrefix)
+	changed = changed || replacedChanged
+	if err != nil {
+		return changed, err
 	}
 	incomingChanged, err := mi.resolveIncomingGoModulesTracked(idx.repoPrefix)
 	if incomingChanged {

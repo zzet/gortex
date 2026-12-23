@@ -4,6 +4,7 @@ package indexer
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"path/filepath"
 	"testing"
@@ -84,7 +85,9 @@ func TestReplacedRepositoryKeepsIncomingLinksOfEveryKind(t *testing.T) {
 				}
 			}
 			g.AddBatch([]*graph.Node{kept, twin}, nil)
-			assert.True(t, mi.resolveReplacedReferences(context.Background(), "lib"))
+			changed, err := mi.resolveReplacedReferences(context.Background(), "lib")
+			require.NoError(t, err)
+			assert.True(t, changed)
 			for _, kind := range kinds {
 				after := linksOf(kind)
 				require.Len(t, after, len(lib), kind)
@@ -101,4 +104,25 @@ func TestReplacedRepositoryKeepsIncomingLinksOfEveryKind(t *testing.T) {
 			}
 		})
 	}
+}
+
+type failingEdgeReads struct{ *store_sqlite.Store }
+
+func (failingEdgeReads) GetEdgeCandidatesErr(context.Context, []graph.EdgeEndpoint, []graph.EdgeSite) (graph.EdgeCandidateSet, error) {
+	return graph.EdgeCandidateSet{}, errors.New("disk I/O error")
+}
+
+// Links that could not be read are not parked, so their repository must stay.
+func TestReplacedRepositoryStaysWhenItsIncomingLinksCannotBeRead(t *testing.T) {
+	db, err := store_sqlite.Open(filepath.Join(t.TempDir(), "graph.sqlite"))
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, db.Close()) })
+	target := &graph.Node{ID: "lib/a.java::A", Name: "A", Kind: graph.KindFunction, RepoPrefix: "lib", FilePath: "lib/a.java", Language: "java"}
+	caller := &graph.Node{ID: "app/b.java::B", Name: "B", Kind: graph.KindFunction, RepoPrefix: "app", FilePath: "app/b.java", Language: "java"}
+	db.AddBatch([]*graph.Node{target, caller}, []*graph.Edge{{From: caller.ID, To: target.ID, Kind: graph.EdgeSpawns, FilePath: caller.FilePath, Line: 1}})
+
+	_, _, err = evictRepoCurrentGeneration(failingEdgeReads{db}, "lib")
+	require.ErrorContains(t, err, "disk I/O error")
+	require.NotNil(t, db.GetNode(target.ID))
+	require.Len(t, db.GetInEdges(target.ID), 1)
 }

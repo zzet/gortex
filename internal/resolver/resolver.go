@@ -5513,6 +5513,13 @@ func (r *Resolver) resolveEdge(e *graph.Edge, stats *ResolveStats) (oldTo string
 		}
 		return oldTo, false
 	}
+	if replaced != "" {
+		defer func() {
+			if changed && !graph.IsUnresolvedTarget(e.To) {
+				graph.ClearReplacedTarget(e)
+			}
+		}()
+	}
 	// Resolution processes the edge now, whichever path binds it or leaves
 	// it unresolved: it no longer waits as a parked reference.
 	graph.ClearParkedPrevTo(e)

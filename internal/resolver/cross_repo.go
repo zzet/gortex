@@ -2196,7 +2196,7 @@ func (cr *CrossRepoResolver) filterLiveReindexWithUndo(batch []graph.EdgeReindex
 		sites = append(sites, graph.EdgeSite{
 			From: reindex.Edge.From, Line: reindex.Edge.Line, Kind: reindex.Edge.Kind,
 		})
-		if !isSyntheticResolveTarget(reindex.Edge.To) {
+		if !isSyntheticResolveTarget(reindex.Edge.To) && !namesReplacedTargetAgain(reindex.Edge) {
 			targetIDs = append(targetIDs, reindex.Edge.To)
 		}
 	}
@@ -2218,7 +2218,7 @@ func (cr *CrossRepoResolver) filterLiveReindexWithUndo(batch []graph.EdgeReindex
 		if !live {
 			continue
 		}
-		if !isSyntheticResolveTarget(edge.To) && targets[edge.To] == nil {
+		if !isSyntheticResolveTarget(edge.To) && !namesReplacedTargetAgain(edge) && targets[edge.To] == nil {
 			if u, ok := undoByEdge[edge]; ok {
 				u.restore()
 			} else {
@@ -2236,7 +2236,15 @@ func (cr *CrossRepoResolver) filterLiveReindexWithUndo(batch []graph.EdgeReindex
 // target-liveness guard must not treat its absence as an evicted candidate).
 func isSyntheticResolveTarget(to string) bool {
 	return strings.HasPrefix(to, "external::") || strings.HasPrefix(to, "extern::") ||
-		strings.HasPrefix(to, "dep::") || graph.IsStdlibStub(to) || graph.IsUnresolvedTarget(to)
+		strings.HasPrefix(to, "dep::") || graph.IsStdlibStub(to)
+}
+
+// namesReplacedTargetAgain reports whether e, parked while the repository of
+// its target was replaced, goes back to an unresolved reference by name: a
+// rewrite that has no target node to check.
+func namesReplacedTargetAgain(e *graph.Edge) bool {
+	target, byName := graph.ReplacedTarget(e)
+	return target != "" && e.To == byName
 }
 
 // resolveChunkEnabled reports whether the global resolve passes process their

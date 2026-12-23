@@ -1,7 +1,9 @@
 package indexer
 
 import (
+	"context"
 	"path"
+	"slices"
 	"strings"
 
 	"github.com/zzet/gortex/internal/graph"
@@ -10,13 +12,23 @@ import (
 // parkRepoIncoming parks the links other repositories keep into repo before
 // all of its rows are replaced or removed. The eviction deletes every edge
 // that ends in the repository, and nothing reads the files that recorded
-// these again. It returns the parked Go module references.
+// these again. It returns the parked Go module references. After an error the
+// eviction must not run, because it would delete links that are not parked.
 //
 // Tracked npm bindings have their own parking (restubTrackedNpmRepoIncoming),
 // and an edge that already sits on a stub is no longer an incoming one here.
-func parkRepoIncoming(g graph.Store, repo string) []graph.EdgeIdentity {
+func parkRepoIncoming(target graph.Store, repo string) ([]graph.EdgeIdentity, error) {
 	if repo == "" {
-		return nil
+		return nil, nil
+	}
+	// The plain Store reads cannot report a failure; the checked ones can.
+	g := target
+	checked, planned := target.(*repositoryUntrackRestubs)
+	if !planned {
+		if store, ok := target.(repositoryPayloadSQLite); ok {
+			checked = &repositoryUntrackRestubs{sqlite: store, ctx: context.Background(), target: target}
+			g = checked
+		}
 	}
 	var parkedGo []graph.EdgeIdentity
 	var ids []string
@@ -40,6 +52,12 @@ func parkRepoIncoming(g graph.Store, repo string) []graph.EdgeIdentity {
 			return
 		}
 		candidates := g.GetEdgeCandidates(nil, sites)
+		linked := make([]string, 0, len(links))
+		for _, link := range links {
+			linked = append(linked, link.To)
+		}
+		slices.Sort(linked)
+		nodes := g.GetNodesByIDs(slices.Compact(linked))
 		batch := make([]graph.EdgeReindex, 0, len(links))
 		for _, link := range links {
 			for _, e := range candidates.Site(link.From, link.Line, link.Kind) {
@@ -52,14 +70,16 @@ func parkRepoIncoming(g graph.Store, repo string) []graph.EdgeIdentity {
 					e.To, e.CrossRepo, e.ConfidenceLabel = stub, false, ""
 					parkedGo = append(parkedGo, graph.EdgeIdentityFor(e))
 				} else {
-					graph.ParkReplacedTarget(e, unresolvedByName(g, e))
+					graph.ParkReplacedTarget(e, unresolvedByName(e, nodes[e.To]))
 				}
 				batch = append(batch, graph.EdgeReindex{Edge: e, OldTo: link.To})
 				break
 			}
 		}
 		g.ReindexEdges(batch)
-		recordParkedReferences(g, batch)
+		if checked == nil || checked.err == nil {
+			recordParkedReferences(target, batch)
+		}
 	}
 	for n := range graph.RepoNodeIdentitiesSeq(g, []string{repo}, graph.NodeKinds()...) {
 		ids = append(ids, n.ID)
@@ -70,20 +90,22 @@ func parkRepoIncoming(g graph.Store, repo string) []graph.EdgeIdentity {
 	if len(ids) > 0 {
 		flush()
 	}
-	return parkedGo
+	if checked != nil {
+		return parkedGo, checked.err
+	}
+	return parkedGo, nil
 }
 
 // unresolvedByName spells the unresolved target of a link by the name of what
-// it points at, or returns "" for a link that is not looked up by name. A Go
+// node, its target, or returns "" for a link that is not looked up by name. A Go
 // import names a package, so any file of the directory answers it.
-func unresolvedByName(g graph.Store, e *graph.Edge) string {
+func unresolvedByName(e *graph.Edge, node *graph.Node) string {
 	if e.Kind == graph.EdgeImports && strings.HasSuffix(e.FilePath, ".go") && strings.HasSuffix(e.To, ".go") {
 		return graph.UnresolvedMarker + graph.ImportStubNamePrefix + path.Dir(e.To)
 	}
 	if !graph.IsResolvableRefEdge(e.Kind) && e.Kind != graph.EdgeSpawns {
 		return ""
 	}
-	node := g.GetNode(e.To)
 	if node == nil || node.Name == "" {
 		return ""
 	}

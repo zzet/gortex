@@ -3935,7 +3935,10 @@ func (idx *Indexer) indexCtxRaw(ctx context.Context, root string) (result *Index
 					retErr = err
 					return
 				}
-				parkRepoIncoming(diskTarget, idx.RepoPrefix())
+				if _, err := parkRepoIncoming(diskTarget, idx.RepoPrefix()); err != nil {
+					retErr = fmt.Errorf("indexer: park references from other repositories: %w", err)
+					return
+				}
 				shadowReplacementStarted = true
 				evictedNodes, evictedEdges, err = sqliteTarget.EvictRepoForShadowReplacement(ctx, idx.RepoPrefix())
 				if err != nil {

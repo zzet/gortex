@@ -10,6 +10,7 @@ import (
 
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
+	"github.com/zzet/gortex/internal/resolver"
 )
 
 // repositoryPayloadSQLite keeps the checked projections and atomic writes on
@@ -25,14 +26,17 @@ type repositoryPayloadSQLite interface {
 	GetInEdgesByNodeIDsWithMetaContext(context.Context, []string, int) (map[string][]*graph.Edge, bool, error)
 	GetEdgeCandidatesErr(context.Context, []graph.EdgeEndpoint, []graph.EdgeSite) (graph.EdgeCandidateSet, error)
 	GetNodeContext(context.Context, string) (*graph.Node, error)
+	GetNodesByIDsContext(context.Context, []string) (map[string]*graph.Node, error)
 }
 
 // repositoryUntrackRestubs uses the existing Go/npm selection over checked
 // SQLite reads. It has no underlying graph.Store writer: only the explicitly
-// implemented operations below are valid during planning.
+// implemented operations below are valid during planning. With a target, it
+// writes each batch there at once instead of keeping it for the purge.
 type repositoryUntrackRestubs struct {
 	graph.Store
 	sqlite    repositoryPayloadSQLite
+	target    graph.Store
 	ctx       context.Context
 	batches   [][]graph.EdgeReindex
 	parkedNpm map[graph.EdgeIdentity]struct{}
@@ -130,9 +134,29 @@ func (r *repositoryUntrackRestubs) GetNode(id string) *graph.Node {
 	return node
 }
 
+func (r *repositoryUntrackRestubs) GetNodesByIDs(ids []string) map[string]*graph.Node {
+	if r.err != nil {
+		return nil
+	}
+	nodes, err := r.sqlite.GetNodesByIDsContext(r.ctx, ids)
+	r.err = err
+	return nodes
+}
+
 func (r *repositoryUntrackRestubs) ReindexEdges(batch []graph.EdgeReindex) {
-	if r.err == nil && len(batch) > 0 {
+	if r.err != nil || len(batch) == 0 {
+		return
+	}
+	if r.target == nil {
 		r.batches = append(r.batches, batch)
+		return
+	}
+	if store, ok := r.target.(interface {
+		ReindexEdgesApplied([]graph.EdgeReindex) bool
+	}); !ok {
+		r.target.ReindexEdges(batch)
+	} else if !store.ReindexEdgesApplied(batch) {
+		r.err = resolver.ErrReindexWriteRefused
 	}
 }
 
@@ -174,9 +198,9 @@ func replaceSQLiteRepositoryPayload(ctx context.Context, store repositoryPayload
 			}
 		}
 	}
-	parked = parkRepoIncoming(plan, prefix)
-	if plan.err != nil {
-		return nil, false, fmt.Errorf("plan surviving Go references: %w", plan.err)
+	parked, err = parkRepoIncoming(plan, prefix)
+	if err != nil {
+		return nil, false, fmt.Errorf("plan surviving references: %w", err)
 	}
 	committed, err = commit(ctx, prefix, witness, plan.batches)
 	if !committed {

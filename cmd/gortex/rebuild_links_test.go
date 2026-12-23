@@ -148,7 +148,7 @@ func rebuildLinks(t *testing.T, mode string) {
 			// Gone: unresolved, by name where the kind is looked up by name.
 			"app/use/refs.go::Refs -references-> unresolved::Helper :10",
 			"app/py/m.py::PyKid.go -calls-> unresolved::py_make :6",
-			"app/py/m.py -imports-> unresolved::replaced::lib/acmelib/core.py::py_make :1",
+			"app/py/m.py -imports-> unresolved::lib/acmelib/core.py::py_make :1",
 			"app/web/a.ts::Child.area -calls-> unresolved::make :4",
 			// Moved to another file.
 			"app/use/refs.go -imports-> lib/other/o1.go :4",
@@ -167,6 +167,10 @@ func rebuildLinks(t *testing.T, mode string) {
 	case "untrack":
 		report("untracked and tracked", cold, start(func(mi *indexer.MultiIndexer, g graph.Store) {
 			mi.UntrackRepo("lib")
+			// Meanwhile the links are references by name.
+			untracked := read(g)
+			assert.Contains(t, untracked, "app/use/refs.go::Refs -references-> unresolved::Helper :10")
+			assert.Contains(t, untracked, "app/web/a.ts::Child.area -calls-> unresolved::make :4")
 			_, err := mi.TrackRepoCtx(context.Background(), config.RepoEntry{Path: filepath.Join(dir, "lib"), Name: "lib", Workspace: "w"})
 			require.NoError(t, err)
 		}))

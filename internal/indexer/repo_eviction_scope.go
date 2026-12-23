@@ -14,7 +14,9 @@ func evictRepoCurrentGeneration(target graph.Store, repoPrefix string) (nodesRem
 	if err := restubTrackedNpmRepoIncoming(target, repoPrefix); err != nil {
 		return 0, 0, err
 	}
-	parkRepoIncoming(target, repoPrefix)
+	if _, err := parkRepoIncoming(target, repoPrefix); err != nil {
+		return 0, 0, err
+	}
 	if scoped, ok := target.(graph.CurrentGenerationRepoEvicter); ok {
 		nodesRemoved, edgesRemoved = scoped.EvictRepoCurrentGeneration(repoPrefix)
 	} else {

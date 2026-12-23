@@ -154,7 +154,7 @@ const (
 
 // ParkReplacedTarget parks e, a link another repository keeps into the one
 // being replaced. Nobody reads e's own file again, so e carries what puts it
-// back as it was. The parked spelling holds the target's full ID: two links
+// back as it was. The unresolved spelling is the target's full ID: two links
 // of one line to equally named targets stay two. byName is the unresolved
 // target e gets if its own does not come back; "" keeps the parked one.
 func ParkReplacedTarget(e *Edge, byName string) {
@@ -170,7 +170,7 @@ func ParkReplacedTarget(e *Edge, byName string) {
 	if e.ConfidenceLabel != "" {
 		e.Meta[metaReplacedLabel] = e.ConfidenceLabel
 	}
-	e.To, e.CrossRepo, e.ConfidenceLabel = UnresolvedMarker+"replaced::"+target, false, ""
+	e.To, e.CrossRepo, e.ConfidenceLabel = UnresolvedMarker+target, false, ""
 }
 
 // ReplacedTarget returns the target e held before ParkReplacedTarget and its
