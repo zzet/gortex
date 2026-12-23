@@ -226,6 +226,21 @@ func TestOCamlExtractor_FunctionCalls_ApplicationShape(t *testing.T) {
 			wantCalls:   []string{"unresolved::load"},
 			wantImports: []string{"unresolved::import::A"},
 		},
+		{
+			name:      "qualified call names its last path segment",
+			src:       "let run x = A.load x\n",
+			wantCalls: []string{"unresolved::*.load"},
+		},
+		{
+			name:      "nested module path names its last segment",
+			src:       "let run x = A.B.load x\n",
+			wantCalls: []string{"unresolved::*.load"},
+		},
+		{
+			name:      "constructor application is not a call",
+			src:       "let run x = Some (f x)\n",
+			wantCalls: []string{"unresolved::f"},
+		},
 	}
 
 	for _, tc := range cases {

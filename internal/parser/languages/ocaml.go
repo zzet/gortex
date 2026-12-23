@@ -562,15 +562,13 @@ func (e *OCamlExtractor) extractCalls(
 		}
 
 		// Check if it's a qualified call (Module.function).
-		if strings.Contains(callName, ".") {
-			parts := strings.SplitN(callName, ".", 2)
-			if len(parts) == 2 {
-				result.Edges = append(result.Edges, &graph.Edge{
-					From: callerID, To: "unresolved::*." + parts[1],
-					Kind: graph.EdgeCalls, FilePath: filePath, Line: line,
-				})
-				return
-			}
+		// The callee is the last name of the path: A.B.f calls f.
+		if dot := strings.LastIndex(callName, "."); dot >= 0 && dot < len(callName)-1 {
+			result.Edges = append(result.Edges, &graph.Edge{
+				From: callerID, To: "unresolved::*." + callName[dot+1:],
+				Kind: graph.EdgeCalls, FilePath: filePath, Line: line,
+			})
+			return
 		}
 
 		result.Edges = append(result.Edges, &graph.Edge{
