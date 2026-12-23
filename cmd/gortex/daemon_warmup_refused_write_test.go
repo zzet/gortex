@@ -5,7 +5,9 @@ import (
 	"fmt"
 	"maps"
 	"os"
+	"path"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -153,36 +155,207 @@ func runColdStart(t *testing.T, repo string, refuse refusal) *coldStart {
 	return start
 }
 
-// graph has one sorted line per node and link, with everything the store keeps
-// about it. Only the evidence is left out for an argument that is itself the
-// result of a call: a first pass binds its link while the called function is
-// still open, and a repeated pass, which knows the function, records stronger
-// evidence for the same link.
-func (s *coldStart) graph() []string {
-	var lines []string
-	called := map[string]bool{}
-	for _, n := range s.store.AllNodes() {
-		lines = append(lines, fmt.Sprintf("node %+v", *n))
-		called[n.ID] = n.Kind == graph.KindFunction || n.Kind == graph.KindMethod
-	}
-	for _, e := range s.store.AllEdges() {
-		link := *e
-		if link.Kind == graph.EdgeArgOf && called[link.From] {
-			link.Origin, link.Confidence, link.Meta = "", 0, maps.Clone(link.Meta)
-			delete(link.Meta, "go_selector")
+// reports returns the warnings and errors about a refused write.
+func (s *coldStart) reports() []string {
+	var reports []string
+	for _, entry := range s.logs.All() {
+		if err := fmt.Sprint(entry.ContextMap()["error"]); entry.Level >= zap.WarnLevel && strings.Contains(err, resolver.ErrReindexWriteRefused.Error()) {
+			reports = append(reports, entry.Message+": "+err)
 		}
-		lines = append(lines, fmt.Sprintf("link %+v", link))
 	}
-	slices.Sort(lines)
-	return lines
+	return reports
 }
 
-// onlyIn returns the lines of a that b does not have. Both are sorted.
-func onlyIn(a, b []string) []string {
-	return slices.DeleteFunc(slices.Clone(a), func(line string) bool {
-		_, found := slices.BinarySearch(b, line)
-		return found
-	})
+// resolvePasses counts the runs of the whole resolve pass, derivedPasses the ones
+// of the steps that derive links.
+func (s *coldStart) resolvePasses() int {
+	return s.logs.FilterMessage("DEFERRED-TIMING master setup").Len()
+}
+
+func (s *coldStart) derivedPasses() int {
+	return s.logs.FilterMessage("global passes complete").Len()
+}
+
+// graphLines is a graph with one sorted line per node and link, with everything
+// the store keeps about it. stronger has the only other line that differences
+// accepts for a link: the one of strongerEvidence.
+type graphLines struct {
+	lines    []string
+	stronger map[string]string
+}
+
+func (s *coldStart) graph() graphLines { return linesOf(s.store.AllNodes(), s.store.AllEdges()) }
+
+func linesOf(nodes []*graph.Node, edges []*graph.Edge) graphLines {
+	g := graphLines{stronger: map[string]string{}}
+	called := map[string]bool{}
+	for _, n := range nodes {
+		g.lines = append(g.lines, fmt.Sprintf("node %+v", *n))
+		called[n.ID] = n.Kind == graph.KindFunction || n.Kind == graph.KindMethod
+	}
+	for _, e := range edges {
+		line := fmt.Sprintf("link %+v", *e)
+		g.lines = append(g.lines, line)
+		if e.Kind == graph.EdgeArgOf && called[e.From] {
+			if proven, ok := strongerEvidence(*e); ok {
+				g.stronger[line] = fmt.Sprintf("link %+v", proven)
+			}
+		}
+	}
+	slices.Sort(g.lines)
+	return g
+}
+
+// strongerEvidence returns what a repeated pass records for an argument that is
+// itself the result of a call. A first pass binds its link while the called
+// function is still open and can only infer it. A repeated pass knows that
+// function and finds the same link through the import, or through the receiver if
+// both are methods of one type. It reports false if the link does not have the
+// evidence of a first pass or was found in another way.
+func strongerEvidence(link graph.Edge) (graph.Edge, bool) {
+	if _, proven := link.Meta["go_selector"]; proven || link.Origin != graph.OriginASTInferred || link.Confidence != 0 {
+		return link, false
+	}
+	function, _, _ := strings.Cut(link.To, "#param:")
+	file, name, _ := strings.Cut(function, "::")
+	method, imported := strings.Contains(name, "."), path.Dir(file) != path.Dir(link.FilePath)
+	if method == imported {
+		return link, false
+	}
+	link.Confidence = 0.9
+	if imported {
+		meta := map[string]any{"go_selector": "example.com/" + path.Dir(file) + "::" + name}
+		maps.Copy(meta, link.Meta)
+		link.Origin, link.Meta = graph.OriginASTResolved, meta
+	}
+	return link, true
+}
+
+// differences returns the lines that got lacks and the ones it has in addition.
+func (g graphLines) differences(got graphLines) (missing, extra []string) {
+	left := map[string]int{}
+	for _, line := range got.lines {
+		left[line]++
+	}
+	for _, line := range g.lines {
+		if stronger := g.stronger[line]; left[line] == 0 && left[stronger] > 0 {
+			line = stronger
+		}
+		if left[line] == 0 {
+			missing = append(missing, line)
+			continue
+		}
+		left[line]--
+	}
+	for line, n := range left {
+		for range n {
+			extra = append(extra, line)
+		}
+	}
+	slices.Sort(extra)
+	return missing, extra
+}
+
+// The comparison of two startups may accept the stronger evidence of an argument
+// that is itself the result of a call. It must see every other difference, or a
+// lost link could hide behind it.
+func TestStartupGraphComparisonSeesEveryOtherDifference(t *testing.T) {
+	const newCart, total, variable = "shop/shelf0/shelf.go::NewCart", "shop/shelf1/shelf.go::Cart.Total", "shop/main.go::main#local:cart"
+	nodes := []*graph.Node{
+		{ID: newCart, Kind: graph.KindFunction, Name: "NewCart"},
+		{ID: total, Kind: graph.KindMethod, Name: "Total"},
+		{ID: variable, Kind: graph.KindVariable, Name: "cart"},
+	}
+	link := func(from, to, file string, kind graph.EdgeKind) graph.Edge {
+		return graph.Edge{From: from, To: to, Kind: kind, FilePath: file, Line: 13, Origin: graph.OriginASTInferred, Meta: map[string]any{"arg_position": 0}}
+	}
+	byReceiver := func(link graph.Edge) graph.Edge {
+		link.Confidence = 0.9
+		return link
+	}
+	byImport := func(link graph.Edge, selector string) graph.Edge {
+		link.Origin, link.Confidence = graph.OriginASTResolved, 0.9
+		link.Meta = map[string]any{"arg_position": 0, "go_selector": selector}
+		return link
+	}
+	const fill, withTotal, selector = "shop/shelf0/shelf.go::Fill#param:c", "shop/shelf1/shelf.go::Cart.totalWith#param:extra", "example.com/shop/shelf0::Fill"
+	imported := link(newCart, fill, "shop/main.go", graph.EdgeArgOf)
+	received := link(total, withTotal, "shop/shelf1/shelf.go", graph.EdgeArgOf)
+	links := []graph.Edge{
+		imported,
+		received,
+		link(variable, fill, "shop/main.go", graph.EdgeArgOf),
+		link(newCart, fill, "shop/main.go", graph.EdgeCalls),
+	}
+	graphOf := func(links ...graph.Edge) graphLines {
+		edges := make([]*graph.Edge, len(links))
+		for i := range links {
+			edges[i] = &links[i]
+		}
+		return linesOf(nodes, edges)
+	}
+	want := graphOf(links...)
+	// with is the graph with another link in place of link i.
+	with := func(i int, other graph.Edge) graphLines {
+		changed := slices.Clone(links)
+		changed[i] = other
+		return graphOf(changed...)
+	}
+	requireDifference := func(got graphLines, missing, extra int, what string) {
+		t.Helper()
+		lacks, adds := want.differences(got)
+		require.Len(t, lacks, missing, "%s: missing", what)
+		require.Len(t, adds, extra, "%s: extra", what)
+	}
+
+	requireDifference(want, 0, 0, "the same graph")
+	requireDifference(with(0, byImport(imported, selector)), 0, 0, "a result proven through the import")
+	requireDifference(with(1, byReceiver(received)), 0, 0, "a result proven through the receiver")
+
+	requireDifference(with(0, byReceiver(imported)), 1, 1, "an imported function without the import")
+	requireDifference(with(0, byImport(imported, "example.com/shop/shelf0::NewCart")), 1, 1, "the import of another function")
+	requireDifference(with(1, byImport(received, selector)), 1, 1, "a method with an import")
+	requireDifference(with(2, byImport(links[2], selector)), 1, 1, "stronger evidence for a variable")
+	requireDifference(with(3, byImport(links[3], selector)), 1, 1, "stronger evidence for a call")
+	requireDifference(graphOf(append(slices.Clone(links), byImport(imported, selector))...), 0, 1, "a link in both forms")
+	for i := range links {
+		requireDifference(graphOf(slices.Delete(slices.Clone(links), i, i+1)...), 1, 0, "a lost link")
+	}
+	lacks, adds := with(0, byImport(imported, selector)).differences(want)
+	require.Len(t, lacks, 1, "weaker evidence: missing")
+	require.Len(t, adds, 1, "weaker evidence: extra")
+
+	for i, forms := range [][]graph.Edge{{imported, byImport(imported, selector)}, {received, byReceiver(received)}} {
+		for _, form := range forms {
+			for n := range reflect.TypeFor[graph.Edge]().NumField() {
+				changed := form
+				field, name := reflect.ValueOf(&changed).Elem().Field(n), reflect.TypeFor[graph.Edge]().Field(n).Name
+				switch field.Kind() {
+				case reflect.String:
+					field.SetString(field.String() + "x")
+				case reflect.Int:
+					field.SetInt(field.Int() + 1)
+				case reflect.Float64:
+					field.SetFloat(field.Float() + 0.05)
+				case reflect.Bool:
+					field.SetBool(!field.Bool())
+				case reflect.Map:
+					changed.Meta = maps.Clone(form.Meta)
+					changed.Meta["arg_position"] = 1
+				default:
+					t.Fatalf("no other value for the link's %s", name)
+				}
+				requireDifference(with(i, changed), 1, 1, "another "+name)
+			}
+		}
+	}
+
+	renamed := *nodes[0]
+	renamed.Name = "OpenCart"
+	nodes = []*graph.Node{&renamed, nodes[1], nodes[2]}
+	requireDifference(graphOf(links...), 1, 1, "another node")
+	nodes = nodes[1:]
+	requireDifference(graphOf(links...), 1, 0, "a lost node")
 }
 
 // writeShelfRepository writes a small Go module whose packages build on each
@@ -190,6 +363,9 @@ func onlyIn(a, b []string) []string {
 // and their implementations, an override through an embedded type, field reads
 // and writes, an environment variable, a started process, tests, and a call into
 // a module from outside.
+//
+// It passes no function as a value, so an argument that comes from a function is
+// always the result of a call.
 func writeShelfRepository(t *testing.T) string {
 	t.Helper()
 	const shelf = `package shelfN
@@ -324,6 +500,8 @@ func TestRefusedStartupWriteLeavesTheSameGraph(t *testing.T) {
 	repo := writeShelfRepository(t)
 	normal := runColdStart(t, repo, refuseNone)
 	require.NoError(t, normal.warmup.resolveErr)
+	require.Empty(t, normal.reports())
+	require.Equal(t, 1, normal.derivedPasses(), "a startup without a refusal must not repeat its derived steps")
 	require.Greater(t, normal.readyBatches, int64(4), "the refused batch needs written ones before it and unwritten ones after it")
 	require.Greater(t, normal.batches, normal.readyBatches, "the pass must still write after its references became queryable")
 	want := normal.graph()
@@ -346,11 +524,38 @@ func TestRefusedStartupWriteLeavesTheSameGraph(t *testing.T) {
 			start := runColdStart(t, repo, refuse)
 			require.Len(t, start.logs.FilterMessage("daemon: the store refused a write of a startup resolve pass; repeating the pass").All(), 1)
 			assert.NoError(t, start.warmup.resolveErr)
-			got := start.graph()
-			assert.Empty(t, onlyIn(want, got), "missing after the refused write")
-			assert.Empty(t, onlyIn(got, want), "added by the refused write")
+			assert.Equal(t, normal.resolvePasses()+1, start.resolvePasses())
+			assert.Equal(t, 1, start.derivedPasses())
+			missing, extra := want.differences(start.graph())
+			assert.Empty(t, missing, "missing after the refused write")
+			assert.Empty(t, extra, "added by the refused write")
 		})
 	}
+}
+
+// The dataflow step can lose many links with one refused write. The startup says
+// so once for each pass, not for each link, repeats the pass only once, and ends
+// incomplete.
+func TestLostArgumentLinksAreReportedOncePerPass(t *testing.T) {
+	t.Setenv("GORTEX_PARSER_ISOLATION", "0")
+	repo := writeShelfRepository(t)
+	normal := runColdStart(t, repo, refuseNone)
+	var lost atomic.Int64
+	start := runColdStart(t, repo, func(_ int64, targets []string) bool {
+		if !slices.ContainsFunc(targets, toParameter) {
+			return false
+		}
+		lost.Add(int64(len(targets)))
+		return true
+	})
+	require.ErrorIs(t, start.warmup.resolveErr, resolver.ErrReindexWriteRefused)
+	require.Equal(t, normal.resolvePasses()+1, start.resolvePasses(), "the repeat must end after a second refusal")
+	reports := start.reports()
+	require.Len(t, reports, start.resolvePasses())
+	for _, report := range reports {
+		require.Contains(t, report, "lift dataflow placeholders")
+	}
+	require.Greater(t, lost.Load(), int64(10*len(reports)))
 }
 
 // A startup whose repeat is refused as well ends incomplete. It stays that way
@@ -385,7 +590,7 @@ func TestIncompleteStartupWaitsForTheDerivedLinks(t *testing.T) {
 	requireComplete(false, "after a retry that lost a derived link")
 	retry(refuseNone)
 	requireComplete(true, "after a retry without a refusal")
-	got := start.graph()
-	assert.Empty(t, onlyIn(want, got), "missing after the retry")
-	assert.Empty(t, onlyIn(got, want), "added by the retry")
+	missing, extra := want.differences(start.graph())
+	assert.Empty(t, missing, "missing after the retry")
+	assert.Empty(t, extra, "added by the retry")
 }
