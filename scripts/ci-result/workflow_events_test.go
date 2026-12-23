@@ -249,7 +249,9 @@ func TestUnrelatedLabelsDoNoCIWorkAndCannotCancelOrMaskTheRun(t *testing.T) {
 	if want := "${{ " + ciUnrelatedLabel + " && 'CI label event (no work)' || 'CI result' }}"; gate.Name != want {
 		t.Errorf("an unrelated label run must not post a CI result check: name=%q", gate.Name)
 	}
-	if gate.If != "always()" || len(gate.Steps) < 2 || gate.Steps[0].If != "${{ !("+ciLabelGate+") }}" {
+	// always() would keep a cancelled run waiting for a machine, and with it the
+	// next run of the pull request.
+	if gate.If != "${{ !cancelled() }}" || len(gate.Steps) < 2 || gate.Steps[0].If != "${{ !("+ciLabelGate+") }}" {
 		t.Fatalf("gate job must run and announce skipped label runs: %+v", gate)
 	}
 	for i, step := range gate.Steps[1:] {
