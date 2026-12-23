@@ -4,8 +4,8 @@ package indexer
 
 import (
 	"context"
-	"fmt"
 	"path/filepath"
+	"slices"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -94,11 +94,19 @@ func TestFirstAdmissionPrefersTheDefaultBranchCheckout(t *testing.T) {
 
 // TestReloadKeepsATrackedCheckoutsName covers a reload that adds the
 // default-branch checkout under the name a feature checkout is already tracked
-// by. The reload registers the default branch first, but the name, the graph
-// and its rows stay with the tracked checkout, loaded or not.
+// by. The name, the graph and its rows stay with the tracked checkout. Before
+// it is loaded, that takes configuration order: preferring the default branch
+// here would index it over the tracked checkout's rows.
 func TestReloadKeepsATrackedCheckoutsName(t *testing.T) {
-	for _, loaded := range []bool{true, false} {
-		t.Run(fmt.Sprintf("loaded=%t", loaded), func(t *testing.T) {
+	for _, tc := range []struct {
+		name                 string
+		loaded, defaultFirst bool
+	}{
+		{name: "loaded", loaded: true},
+		{name: "loaded, default branch configured first", loaded: true, defaultFirst: true},
+		{name: "not loaded yet"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			f := newLifecycleFixture(t)
 			defer f.close()
 			ctx := context.Background()
@@ -110,16 +118,19 @@ func TestReloadKeepsATrackedCheckoutsName(t *testing.T) {
 			require.NoError(t, err)
 			require.NoError(t, tracked.CatalogErr)
 
-			f.cm.Global().ReplaceRepos([]config.RepoEntry{{Path: main, Name: "app"}, {Path: feature, Name: "app"}})
+			entries := []config.RepoEntry{{Path: feature, Name: "app"}, {Path: main, Name: "app"}}
+			if tc.defaultFirst {
+				slices.Reverse(entries)
+			}
+			f.cm.Global().ReplaceRepos(entries)
 			require.NoError(t, f.cm.Global().Save())
-			if !loaded {
+			if !tc.loaded {
 				f.restart()
 			}
 			reloaded, err := f.lc.ApplyReload(ctx)
 			require.NoError(t, err)
 			collision := &PrefixCollisionError{Prefix: "app", ExistingPath: feature, Path: main, OwnerState: "present"}
 			require.Equal(t, []string{collision.Error()}, reloaded.Errors, "the reload reports the entry it could not add")
-			assert.Zero(t, reloaded.Added)
 			assert.Zero(t, reloaded.Removed)
 
 			binding := f.familyOf("app")

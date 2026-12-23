@@ -20,7 +20,9 @@ import (
 // otherwise decide which branch every automatic worktree composes over. This
 // makes the default branch — the bare repository's HEAD, or origin/HEAD —
 // win that first admission. A family with one configured checkout, or whose
-// default branch the ref files do not name, keeps configuration order.
+// default branch the ref files do not name, keeps configuration order. So does
+// a checkout that shares its name with another entry: the first one registered
+// takes the name, and that must stay the configuration's choice.
 //
 // Only small marker and ref files are read; no git process runs.
 func orderDefaultBranchFirst(entries []config.RepoEntry) []config.RepoEntry {
@@ -30,7 +32,9 @@ func orderDefaultBranchFirst(entries []config.RepoEntry) []config.RepoEntry {
 	type probe struct{ head, common string }
 	probes := make([]probe, len(entries))
 	members := make(map[string]int, len(entries))
+	named := make(map[string]int, len(entries))
 	for i, entry := range entries {
+		named[config.ResolvePrefix(entry)]++
 		head, common := gitstate.CheckoutHEADRef(entry.Path)
 		if common == "" && gitstate.IsBareGitDir(entry.Path) {
 			// A configured bare repository is tracked as the worktree of its
@@ -52,7 +56,7 @@ func orderDefaultBranchFirst(entries []config.RepoEntry) []config.RepoEntry {
 	preferred := make([]bool, len(entries))
 	reorder := false
 	for i, p := range probes {
-		if p.head == "" || members[p.common] < 2 {
+		if p.head == "" || members[p.common] < 2 || named[config.ResolvePrefix(entries[i])] > 1 {
 			continue
 		}
 		defaultRef, known := defaults[p.common]
