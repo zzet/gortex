@@ -204,8 +204,8 @@ func (s *Server) registerEnhancementTools() {
 	s.addTool(
 		mcp.NewTool("diff_context",
 			mcp.WithDescription("Returns graph-enriched context for symbols affected by a git diff: source, callers, callees, community, processes, and per-file risk."),
-			mcp.WithString("scope", mcp.Description("unstaged (default), staged, all, or compare")),
-			mcp.WithString("base_ref", mcp.Description("Branch/commit for compare scope (default: main)")),
+			mcp.WithString("scope", mcp.Description("unstaged, staged, all, or compare. Defaults to compare with base_ref, otherwise unstaged.")),
+			mcp.WithString("base_ref", mcp.Description("Git ref for base_ref...HEAD (default: main). Omit scope or set it to compare.")),
 			mcp.WithString("cursor", mcp.Description("Opaque pagination cursor from a previous `next_cursor` to fetch the next page.")),
 			mcp.WithString("fields", mcp.Description("Comma-separated list of fields to keep on each file group (e.g. \"file_path,risk\").")),
 			mcp.WithBoolean("compact", mcp.Description("One-line-per-symbol condensed output")),
@@ -250,6 +250,7 @@ func (s *Server) registerEnhancementTools() {
 			mcp.WithString("transaction_id", mcp.Description("Optional idempotency key: set it if you may lose the reply, else use the returned ID.")),
 			mcp.WithBoolean("status_only", mcp.Description("Read-only transaction status. Edits may also simply be omitted.")),
 			mcp.WithBoolean("dry_run", mcp.Description("Return the dependency-ordered plan without applying changes")),
+			mcp.WithBoolean("allow_parse_errors", mcp.Description("Bypass the pre-write parse gate. By default a batch in which any file would gain new tree-sitter parse errors (leaving it more syntactically broken than before) is refused before any file is written; set true to write anyway. A retry under the same transaction_id replays the refusal, so pass a new one.")),
 			mcp.WithBoolean("compact", mcp.Description("One-line transaction and per-edit summary")),
 		),
 		s.handleBatchEdit,
@@ -3273,8 +3274,18 @@ func (s *Server) handleDiffContext(ctx context.Context, req mcp.CallToolRequest)
 	if hint := diffContextTrimHintFromContext(ctx); hint != nil {
 		*hint = diffContextTrimHint{}
 	}
-	scope := req.GetString("scope", "unstaged")
-	baseRef := req.GetString("base_ref", "main")
+	scope := strings.TrimSpace(req.GetString("scope", ""))
+	baseRef := strings.TrimSpace(req.GetString("base_ref", ""))
+	switch {
+	case scope == "" && baseRef != "":
+		scope = "compare"
+	case scope == "":
+		scope = "unstaged"
+	case baseRef != "" && scope != "compare":
+		return mcp.NewToolResultError(fmt.Sprintf("diff_context: base_ref requires scope=compare, not %q; omit scope to compare", scope)), nil
+	case !gitDiffScopes[scope]:
+		return mcp.NewToolResultError(fmt.Sprintf("diff_context: unknown scope %q; use unstaged, staged, all, or compare", scope)), nil
+	}
 	rawCursor := strings.TrimSpace(req.GetString("cursor", ""))
 	offset, cursorSig := decodeTaggedCursor(rawCursor)
 

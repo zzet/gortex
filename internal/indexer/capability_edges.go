@@ -1,6 +1,7 @@
 package indexer
 
 import (
+	"context"
 	"sort"
 	"strings"
 
@@ -128,6 +129,10 @@ func synthesizeCapabilityEdges(g graph.Store) (readsEnv, execProc, fieldAccess i
 	return synthesizeCapabilityEdgesScoped(g, nil)
 }
 
+func synthesizeCapabilityEdgesContext(ctx context.Context, g graph.Store) (readsEnv, execProc, fieldAccess int, err error) {
+	return synthesizeCapabilityEdgesScopedContext(ctx, g, nil)
+}
+
 // synthesizeCapabilityEdgesScoped is synthesizeCapabilityEdges restricted to the
 // changed repos in an end-of-batch pass. A nil scope runs the whole-graph pass,
 // so the fresh-index / single-repo path is byte-identical.
@@ -145,13 +150,19 @@ func synthesizeCapabilityEdges(g graph.Store) (readsEnv, execProc, fieldAccess i
 // file this pass does not own) and re-affirming an unchanged repo's indirect
 // edges is idempotent via the add() dedup.
 func synthesizeCapabilityEdgesScoped(g graph.Store, changedPrefixes map[string]bool, changedFiles ...string) (readsEnv, execProc, fieldAccess int) {
+	readsEnv, execProc, fieldAccess, _ = synthesizeCapabilityEdgesScopedContext(context.Background(), g, changedPrefixes, changedFiles...)
+	return readsEnv, execProc, fieldAccess
+}
+
+func synthesizeCapabilityEdgesScopedContext(ctx context.Context, g graph.Store, changedPrefixes map[string]bool, changedFiles ...string) (readsEnv, execProc, fieldAccess int, err error) {
 	if g == nil {
-		return 0, 0, 0
+		return 0, 0, 0, ctx.Err()
 	}
 	g.ResolveMutex().Lock()
 	defer g.ResolveMutex().Unlock()
 	if len(changedFiles) > 0 {
-		return synthesizeCapabilityEdgesForFiles(g, changedFiles)
+		readsEnv, execProc, fieldAccess = synthesizeCapabilityEdgesForFiles(g, changedFiles)
+		return readsEnv, execProc, fieldAccess, nil
 	}
 
 	type edgeKey struct {
@@ -225,6 +236,9 @@ func synthesizeCapabilityEdgesScoped(g graph.Store, changedPrefixes map[string]b
 	// confidence, provenance, or Meta. The fallback preserves adapter behavior.
 	baseByKey := make(map[edgeKey]baseSpec)
 	graph.ScanRepoCapabilityEdges(g, repoPrefixes, 0, func(page []graph.RepoCapabilityEdge) bool {
+		if ctx.Err() != nil {
+			return false
+		}
 		for _, row := range page {
 			input := row.Identity
 			candidate := baseSpec{
@@ -270,6 +284,9 @@ func synthesizeCapabilityEdgesScoped(g graph.Store, changedPrefixes map[string]b
 		}
 		return true
 	})
+	if err := ctx.Err(); err != nil {
+		return 0, 0, 0, err
+	}
 
 	base := make([]baseSpec, 0, len(baseByKey))
 	for _, candidate := range baseByKey {
@@ -311,6 +328,9 @@ func synthesizeCapabilityEdgesScoped(g graph.Store, changedPrefixes map[string]b
 		}
 	}
 
+	if err := ctx.Err(); err != nil {
+		return 0, 0, 0, err
+	}
 	nodes := make([]*graph.Node, 0, len(procNodes))
 	for _, n := range procNodes {
 		nodes = append(nodes, n)
@@ -323,5 +343,5 @@ func synthesizeCapabilityEdgesScoped(g graph.Store, changedPrefixes map[string]b
 		})
 	}
 	g.AddBatch(nodes, collapseCapabilityIdentities(edges))
-	return readsEnv, execProc, fieldAccess
+	return readsEnv, execProc, fieldAccess, nil
 }

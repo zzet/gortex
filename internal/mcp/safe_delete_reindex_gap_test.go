@@ -122,7 +122,7 @@ func (f *reindexGapFixture) hold(t *testing.T) {
 
 // saveCaller is an external save of b.go (one more function; the call to
 // Target stays), re-indexed in the background with no MCP receipt. It returns
-// once the re-index holds b.go evicted, and a channel closed when it finishes.
+// once the re-index is held in b.go's window, and a channel closed when it finishes.
 func (f *reindexGapFixture) saveCaller(t *testing.T) <-chan struct{} {
 	t.Helper()
 	n := f.saves.Add(1)
@@ -184,8 +184,8 @@ func (f *reindexGapFixture) targetOnDisk(t *testing.T) bool {
 	return strings.Contains(string(raw), "func Target(")
 }
 
-// Given an external save whose re-index holds b.go, the only caller file,
-// between its eviction and its re-add, when Target is deleted for real, then
+// Given an external save whose re-index of b.go, the only caller file, is held
+// in its replace window, when Target is deleted for real, then
 // nothing is deleted and the answer is a typed retriable refusal; a dry run in
 // the same window still answers its preview. After the window the delete
 // sees the reference. The cross-repository case is the daemon's shape, where

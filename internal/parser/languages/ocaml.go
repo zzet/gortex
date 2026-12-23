@@ -524,7 +524,10 @@ func (e *OCamlExtractor) extractCalls(
 	result *parser.ExtractionResult, funcRanges []funcRange,
 ) {
 	walkNodes(root, func(node *sitter.Node) {
-		if node.Type() != "application" {
+		// The bundled tree-sitter-ocaml grammar names function application
+		// "application_expression" (function applied to one or more
+		// arguments); there is no "application" node (#2764).
+		if node.Type() != "application_expression" {
 			return
 		}
 
@@ -559,15 +562,13 @@ func (e *OCamlExtractor) extractCalls(
 		}
 
 		// Check if it's a qualified call (Module.function).
-		if strings.Contains(callName, ".") {
-			parts := strings.SplitN(callName, ".", 2)
-			if len(parts) == 2 {
-				result.Edges = append(result.Edges, &graph.Edge{
-					From: callerID, To: "unresolved::*." + parts[1],
-					Kind: graph.EdgeCalls, FilePath: filePath, Line: line,
-				})
-				return
-			}
+		// The callee is the last name of the path: A.B.f calls f.
+		if dot := strings.LastIndex(callName, "."); dot >= 0 && dot < len(callName)-1 {
+			result.Edges = append(result.Edges, &graph.Edge{
+				From: callerID, To: "unresolved::*." + callName[dot+1:],
+				Kind: graph.EdgeCalls, FilePath: filePath, Line: line,
+			})
+			return
 		}
 
 		result.Edges = append(result.Edges, &graph.Edge{

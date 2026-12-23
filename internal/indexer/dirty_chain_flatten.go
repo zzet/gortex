@@ -2,6 +2,7 @@ package indexer
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"sort"
@@ -271,7 +272,17 @@ func verifyFold(ctx context.Context, verify foldVerifier, root int64, oldestFirs
 }
 
 func renderFoldNode(n *graph.Node) string {
-	return fmt.Sprintf("node %s|%s|%s|%s|%d-%d|%s|%v", n.ID, n.Kind, n.Name, n.FilePath, n.StartLine, n.EndLine, n.QualName, n.Meta)
+	return fmt.Sprintf("node %s|%s|%s|%s|%d-%d|%s|%s", n.ID, n.Kind, n.Name, n.FilePath, n.StartLine, n.EndLine, n.QualName, renderFoldMeta(n.Meta))
+}
+
+// renderFoldMeta renders metadata by value. A contract shape is a pointer, at
+// any depth, and fmt would print its address, which differs in every read.
+func renderFoldMeta(meta map[string]any) string {
+	rendered, err := json.Marshal(meta)
+	if err != nil {
+		return fmt.Sprintf("%v", meta)
+	}
+	return string(rendered)
 }
 
 func renderFoldEdge(e *graph.Edge) string {
