@@ -1680,6 +1680,9 @@ func (s *Server) facadeSelectorReaches(spec facadeOperationSpec, selector string
 	if field == "" {
 		return false
 	}
+	if spec.Facade+"."+spec.Operation == "relations.declaration" && field == "query" {
+		field = "use_site" // lowered through the same alias as a top-level query
+	}
 	legacy, available := s.facades.legacy(spec.Legacy)
 	if !available {
 		return true // availability is reported separately; do not guess here
@@ -1726,6 +1729,20 @@ func (s *Server) facadeOperationsAcceptingSelector(ctx context.Context, facade, 
 	return operations
 }
 
+// facadeOperationExample returns the request example capabilities shows for
+// an operation, or nil for analyze kinds (one dispatcher schema behind every
+// kind) and for an operation whose handler is unavailable.
+func (s *Server) facadeOperationExample(spec facadeOperationSpec) map[string]any {
+	if spec.Facade == "analyze" || spec.Legacy == "analyze" {
+		return nil
+	}
+	legacy, ok := s.facades.legacy(spec.Legacy)
+	if !ok {
+		return nil
+	}
+	return facadeRequestShape(spec, legacy.tool.InputSchema.Properties, legacy.tool.InputSchema.Required)
+}
+
 // rejectInertFacadeSelector fails closed when a caller aims an operation at a
 // selector that operation cannot consume. Silently dropping it is the failure
 // the whole lowering path exists to prevent: a repo-wide ranking returned for
@@ -1746,6 +1763,13 @@ func (s *Server) rejectInertFacadeSelector(ctx context.Context, spec facadeOpera
 		if len(accepted) > 0 {
 			data["accepted_by"] = accepted
 		}
+		// The caller already chose the operation; show the request it takes,
+		// the same example capabilities publishes, so the retry needs no
+		// capabilities lookup first.
+		example := s.facadeOperationExample(spec)
+		if example != nil {
+			data["example"] = example
+		}
 		// Two different mistakes reach here and they deserve different words.
 		// Usually the handler has no field for the selector, so it would be
 		// dropped. Sometimes the field exists but names another kind of
@@ -1757,6 +1781,14 @@ func (s *Server) rejectInertFacadeSelector(ctx context.Context, spec facadeOpera
 		field := facadeTargetField(spec.Legacy, selector)
 		message := fmt.Sprintf("%s does not accept %s.%s. The supplied selector would be ignored.",
 			subject, container, selector)
+		if example != nil {
+			var encoded strings.Builder
+			enc := json.NewEncoder(&encoded)
+			enc.SetEscapeHTML(false) // keep the <placeholders> readable
+			if enc.Encode(example) == nil {
+				message += " Send it as " + strings.TrimSpace(encoded.String()) + "."
+			}
+		}
 		if spec.Facade == "analyze" && spec.Legacy != "analyze" && s.legacyDeclaresField(spec.Legacy, field) {
 			data["entity_mismatch"] = field
 			message = fmt.Sprintf("%s selects by %s, which does not name a symbol — %s.%s would be resolved against the wrong entity, so the call is refused",
@@ -3457,7 +3489,7 @@ func facadeRequestShape(spec facadeOperationSpec, properties map[string]any, req
 	switch spec.Facade {
 	case "explore":
 		switch spec.Operation {
-		case "task", "context":
+		case "task", "context", "localize":
 			args["task"] = "<task>"
 		case "closure":
 			args["options"] = map[string]any{"files": "<file>"}
