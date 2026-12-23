@@ -1407,6 +1407,7 @@ func (s *Server) invokeFacadeSpec(ctx context.Context, req mcpgo.CallToolRequest
 	ctx = withProjectedReadToolFacts(ctx, spec.Legacy)
 	ctx = s.captureToolFreshness(ctx)
 	ctx = withExplicitBudget(ctx, forwarded)
+	forwarded = s.withClientDefaultBudget(ctx, forwarded)
 	ctx, forwarded = s.reserveToolFreshnessBudget(ctx, spec.Legacy, forwarded)
 	result, err = legacy.handler(ctx, forwarded)
 	if err == nil {
