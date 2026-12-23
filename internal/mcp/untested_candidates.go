@@ -24,7 +24,7 @@ func untestedCandidates(ctx context.Context, reader graph.Reader, scope graph.No
 			}
 			// External and stub symbols are not first-party code, so no test
 			// of this workspace can cover them; dead_code drops them too.
-			if node == nil || isExternalSymbolNode(node) || graph.IsStub(node.ID) {
+			if node == nil || graph.IsExternalOrStub(node) {
 				continue
 			}
 			if scope.Allows(node) && !graph.NodeIsTest(reader, node) && graphpath.HasPrefix(node.FilePath, filePrefix) {
