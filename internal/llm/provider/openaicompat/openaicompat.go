@@ -166,6 +166,12 @@ func (e *apiError) kind() string {
 	return string(e.Code)
 }
 
+// absent reports whether a 200 body carries no error: the field is
+// missing, or holds only a zero code, which means success.
+func (e *apiError) absent() bool {
+	return e == nil || *e == apiError{Code: "0"}
+}
+
 // apiCode is an error code. OpenAI sends a string and some gateways
 // (OpenRouter) send a number; a plain string field would fail the
 // decode of the whole body and hide the error message.
@@ -324,10 +330,10 @@ func (c *Client) attempt(ctx context.Context, raw []byte, structured bool) httpx
 	// in a 200 body: at the top level, or on a choice that holds the
 	// partial reply. Neither is a hollow 200, and the partial is not an answer.
 	failure := parsed.Error
-	if failure == nil && len(parsed.Choices) > 0 {
+	if failure.absent() && len(parsed.Choices) > 0 {
 		failure = parsed.Choices[0].Error
 	}
-	if failure != nil {
+	if !failure.absent() {
 		if apiErr := formatAPIError(c.label(), resp.StatusCode, failure.kind(), failure.Message); apiErr != nil {
 			return httpx.Result{Err: apiErr}
 		}

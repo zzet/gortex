@@ -273,6 +273,21 @@ func TestComplete_ReportsErrorInOKResponse(t *testing.T) {
 			body: `{"error":"Provider disconnected"}`,
 			want: "API error (status 200): Provider disconnected",
 		},
+		{
+			name: "zero code with a message",
+			body: `{"error":{"code":0,"message":"Provider disconnected"}}`,
+			want: "API error (status 200): 0: Provider disconnected",
+		},
+		{
+			name: "zero code with a type",
+			body: `{"error":{"code":0,"type":"server_error"}}`,
+			want: "API error (status 200): server_error",
+		},
+		{
+			name: "top-level zero code next to an error on the choice",
+			body: `{"error":{"code":0},"choices":[{"error":{"code":502,"message":"Provider disconnected"},"message":{"content":"Partial"}}]}`,
+			want: "API error (status 200): 502: Provider disconnected",
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -309,6 +324,81 @@ func TestComplete_NumericCodeNextToReply(t *testing.T) {
 	})
 	if err != nil || res.Text != "pong" {
 		t.Fatalf("got text %q, error %v; want the reply", res.Text, err)
+	}
+}
+
+func TestComplete_ZeroErrorCodeWithoutMessage(t *testing.T) {
+	cases := []struct {
+		name      string
+		status    int
+		body      string
+		wantText  string
+		wantErr   string
+		wantCalls int
+	}{
+		{
+			name:      "number next to a reply",
+			status:    http.StatusOK,
+			body:      `{"error":{"code":0},"choices":[{"message":{"content":"pong"}}]}`,
+			wantText:  "pong",
+			wantCalls: 1,
+		},
+		{
+			name:      "string next to a reply",
+			status:    http.StatusOK,
+			body:      `{"error":{"code":"0","message":""},"choices":[{"message":{"content":"pong"}}]}`,
+			wantText:  "pong",
+			wantCalls: 1,
+		},
+		{
+			name:      "on the choice",
+			status:    http.StatusOK,
+			body:      `{"choices":[{"error":{"code":0},"message":{"content":"pong"}}]}`,
+			wantText:  "pong",
+			wantCalls: 1,
+		},
+		{
+			name:      "no choices is a hollow 200",
+			status:    http.StatusOK,
+			body:      `{"error":{"code":0}}`,
+			wantErr:   "empty completion after 3 attempts",
+			wantCalls: 3,
+		},
+		{
+			name:      "error status is still an error",
+			status:    http.StatusBadGateway,
+			body:      `{"error":{"code":0},"choices":[{"message":{"content":"pong"}}]}`,
+			wantErr:   "API error (status 502): 0",
+			wantCalls: 1,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			calls := 0
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				calls++
+				w.WriteHeader(tc.status)
+				_, _ = io.WriteString(w, tc.body)
+			}))
+			defer srv.Close()
+
+			p := newTestClient(srv.URL, SchemaPromptOnly)
+			res, err := p.Complete(context.Background(), llm.CompletionRequest{
+				Messages: []llm.Message{{Role: llm.RoleUser, Content: "ping"}},
+			})
+			if tc.wantErr == "" && err != nil {
+				t.Errorf("unexpected error: %v", err)
+			}
+			if tc.wantErr != "" && (err == nil || !strings.Contains(err.Error(), tc.wantErr)) {
+				t.Errorf("error = %v, want %q", err, tc.wantErr)
+			}
+			if res.Text != tc.wantText {
+				t.Errorf("text = %q, want %q", res.Text, tc.wantText)
+			}
+			if calls != tc.wantCalls {
+				t.Errorf("calls = %d, want %d", calls, tc.wantCalls)
+			}
+		})
 	}
 }
 
