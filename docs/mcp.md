@@ -692,6 +692,11 @@ the durable transaction. The server allocates one if omitted and includes it in
 the success or `batch_transaction={...}` deadline response. Supply the ID
 before sending the edit if you need to recover from losing the entire reply.
 
+If a linked worktree's route moves while its batch is being prepared, the batch
+is refused with `view_read_only`, exactly as if it had moved before admission.
+No file was changed and the transaction is not recorded, so send the identical
+request again, with the same `transaction_id` if you set one.
+
 Clients can request `commit_evidence: "v1"` or `commit_evidence: "v2"` on
 `edit.batch` or `batch_edit`. Check the advertised enum first. Only the original committing
 invocation receives `result._meta["gortex/commit_evidence"]`, even when graph
