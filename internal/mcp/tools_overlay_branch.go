@@ -11,6 +11,7 @@ import (
 
 	"github.com/zzet/gortex/internal/daemon"
 	"github.com/zzet/gortex/internal/graph"
+	"github.com/zzet/gortex/internal/pathkey"
 	"github.com/zzet/gortex/internal/query"
 )
 
@@ -277,8 +278,12 @@ func (s *Server) handleOverlayMerge(ctx context.Context, req mcp.CallToolRequest
 			}
 			paths = append(paths, path)
 		}
+		ctx = s.withMutationLockMeta(ctx, "overlay_merge", "")
 		ctx, release, err = acquireMutationPaths(ctx, paths)
 		if err != nil {
+			if busy := mutationLockBusyResult("overlay_merge", err); busy != nil {
+				return busy, nil
+			}
 			return mcp.NewToolResultError(err.Error()), nil
 		}
 		defer release()
@@ -298,6 +303,24 @@ func (s *Server) handleOverlayMerge(ctx context.Context, req mcp.CallToolRequest
 		s.completeCommittedSourceMutations(ctx, writes, release)
 	}
 	if mergeErr != nil {
+		if toDisk && len(writes) > 0 {
+			appliedKeys := make(map[string]struct{}, len(writes))
+			for _, write := range writes {
+				appliedKeys[write.target.key] = struct{}{}
+			}
+			var notApplied []string
+			for _, file := range opts.ExpectedFiles {
+				path, _, resolveErr := s.resolveFilePath(ctx, file.Path)
+				if resolveErr != nil {
+					notApplied = append(notApplied, file.Path)
+					continue
+				}
+				if _, ok := appliedKeys[pathkey.MutationKey(path)]; !ok {
+					notApplied = append(notApplied, file.Path)
+				}
+			}
+			return mcp.NewToolResultError(multiFilePartialApplyMessage("overlay_merge", appliedMutationLabels(writes), notApplied, mergeErr)), nil
+		}
 		switch {
 		case errors.Is(mergeErr, daemon.ErrSessionNotFound):
 			return mcp.NewToolResultError("overlay session has been dropped — call overlay_register first"), nil
@@ -321,6 +344,11 @@ func (s *Server) handleOverlayMerge(ctx context.Context, req mcp.CallToolRequest
 			return mcp.NewToolResultError(mergeErr.Error()), nil
 		default:
 			return mcp.NewToolResultError(mergeErr.Error()), nil
+		}
+	}
+	if toDisk && len(writes) > 0 {
+		if forcedErr := mutationLockForcedErr(ctx); forcedErr != nil {
+			return mcp.NewToolResultError(multiFilePostWriteForcedMessage("overlay_merge", appliedMutationLabels(writes), forcedErr)), nil
 		}
 	}
 	if toDisk || res.ResolvedByForce {
@@ -357,7 +385,7 @@ func (s *Server) diskWriteForMerge(ctx context.Context) daemon.DiskWriteFn {
 		if err != nil {
 			return fmt.Errorf("merge to_disk: %s: %w", file.Path, err)
 		}
-		held, release, err := acquireMutationPath(ctx, path)
+		held, release, err := acquireMutationPath(s.withMutationLockMeta(ctx, "overlay_merge", ""), path)
 		if err != nil {
 			return err
 		}
@@ -365,6 +393,11 @@ func (s *Server) diskWriteForMerge(ctx context.Context) daemon.DiskWriteFn {
 		write, err := s.writeOverlayMergeFileHeld(held, file)
 		if write.record != nil {
 			s.completeCommittedSourceMutations(held, []committedSourceMutation{write}, release)
+			if err == nil {
+				if forcedErr := mutationLockForcedErr(held); forcedErr != nil {
+					return errors.New(multiFilePostWriteForcedMessage("overlay_merge", appliedMutationLabels([]committedSourceMutation{write}), forcedErr))
+				}
+			}
 		}
 		return err
 	}

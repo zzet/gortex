@@ -324,9 +324,12 @@ func (s *Server) pendingSymbolTarget(ctx context.Context, id string) (node *grap
 	if err != nil {
 		return nil, "", nil
 	}
-	lockCtx, release, err := acquireMutationPath(ctx, absPath)
+	release, err := acquireMutationPathRead(ctx, absPath)
 	if err != nil {
-		return nil, "", ctx.Err()
+		if ctx.Err() != nil || errors.Is(err, errMutationLockBusy) {
+			return nil, "", err
+		}
+		return nil, "", nil
 	}
 	defer release()
 	if live := s.readerFor(ctx).GetNode(id); live != nil {
@@ -345,7 +348,7 @@ func (s *Server) pendingSymbolTarget(ctx context.Context, id string) (node *grap
 		if resolved.RepoPrefix == "" {
 			resolved.RepoPrefix = entry.repoPrefix
 		}
-		if resolved.FilePath != graphPath || resolved.RepoPrefix != entry.repoPrefix || !s.nodeInSessionScope(lockCtx, &resolved) {
+		if resolved.FilePath != graphPath || resolved.RepoPrefix != entry.repoPrefix || !s.nodeInSessionScope(ctx, &resolved) {
 			return nil, "", nil
 		}
 		return &resolved, "", nil
@@ -357,7 +360,7 @@ func (s *Server) pendingSymbolTarget(ctx context.Context, id string) (node *grap
 	// The pending declaration has no graph row yet. Its owner supplies the
 	// real workspace, which need not have the same name as the repository.
 	target := physicalScopeNode(physicalSymbolTarget{canonicalID: id, graphPath: graphPath, owner: owner})
-	return nil, s.pendingPathReceipt(lockCtx, target, absPath), nil
+	return nil, s.pendingPathReceipt(ctx, target, absPath), nil
 }
 
 // pendingReferenceTarget resolves the target of a refactor that also needs
@@ -369,7 +372,7 @@ func (s *Server) pendingReferenceTarget(ctx context.Context, id, op string) (*gr
 	id = s.graphRelID(ctx, id)
 	node, receipt, waitErr := s.pendingSymbolTarget(ctx, id)
 	if waitErr != nil {
-		return nil, mcp.NewToolResultError(mutationLockError(op, waitErr))
+		return nil, mutationLockToolResult(op, waitErr)
 	}
 	if receipt != "" {
 		return nil, symbolEditPendingResult(id, receipt)

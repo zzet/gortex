@@ -451,9 +451,14 @@ func (r *mutationCommitRecord) markSourceRecoveredForReceipt(expectedReceipt str
 	}
 }
 
-// A missing bound ticket is terminal failure, never publication evidence. The
-// identity/state recheck avoids overriding a concurrent rebind or completion.
+// A missing bound ticket is terminal failure unless disk and graph
+// reconciliation prove the committed bytes are indexed. The identity/state
+// recheck avoids overriding a concurrent rebind or completion.
 func (r *mutationCommitRecord) markReceiptLost(id string) {
+	r.markReceiptLostWithDetail(id, "")
+}
+
+func (r *mutationCommitRecord) markReceiptLostWithDetail(id, detail string) {
 	if !r.isPhysicalCommit() {
 		return
 	}
@@ -467,6 +472,51 @@ func (r *mutationCommitRecord) markReceiptLost(id string) {
 	r.graphRecorded = true
 	r.graphReason = "receipt_lost"
 	r.errText = "graph freshness receipt " + id + " is no longer retained"
+	if detail != "" {
+		r.errText += "; " + detail
+	}
+}
+
+func (r *mutationCommitRecord) markReconciledFromGraph(id string) {
+	if !r.isPhysicalCommit() {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if id == "" || r.reindexReceipt != id ||
+		(r.graph != mutationGraphPending && (r.graph != mutationGraphStale || r.graphRecorded)) {
+		return
+	}
+	r.graph = mutationGraphFresh
+	r.graphRecorded = true
+	r.graphReason = "reconciled_from_graph"
+	r.errText = ""
+}
+
+func commitRecordMatchesDisk(record *mutationCommitRecord, snap mutationCommitSnapshot) ([]byte, bool, string) {
+	if snap.DiskStatus != mutationDiskCommitted {
+		return nil, false, "disk commit was not confirmed"
+	}
+	if snap.NewSHA == "" && snap.ContentSHA256 == "" {
+		return nil, false, "record has no committed content SHA"
+	}
+	record.mu.RLock()
+	absPath := record.absPath
+	record.mu.RUnlock()
+	if absPath == "" {
+		return nil, false, "record has no file path"
+	}
+	data, err := readRegularFile(absPath)
+	if err != nil {
+		return nil, false, "on-disk file unreadable: " + err.Error()
+	}
+	if snap.NewSHA != "" && gitBlobSHA(data) != snap.NewSHA {
+		return nil, false, "on-disk SHA differs from committed record"
+	}
+	if snap.ContentSHA256 != "" && sha256Hex(data) != snap.ContentSHA256 {
+		return nil, false, "on-disk SHA-256 differs from committed record"
+	}
+	return data, true, ""
 }
 
 // retainResponse stores the successful payload for idempotent replay. Only
@@ -831,8 +881,9 @@ func (l *mutationCommitLedger) recent(limit int) []*mutationCommitRecord {
 // the deadline wrapper that may answer for it. boundHandler installs one on
 // every call context; only handlers that reach a disk commit ever write to it.
 type mutationCommitNote struct {
-	mu      sync.Mutex
-	records []*mutationCommitRecord
+	mu            sync.Mutex
+	records       []*mutationCommitRecord
+	forcedLockErr error
 }
 
 type mutationCommitNoteKey struct{}
@@ -854,6 +905,26 @@ func (n *mutationCommitNote) observe(record *mutationCommitRecord) {
 	n.mu.Lock()
 	defer n.mu.Unlock()
 	n.records = append(n.records, record)
+}
+
+func (n *mutationCommitNote) recordForcedLockRelease(err error) {
+	if n == nil || err == nil {
+		return
+	}
+	n.mu.Lock()
+	if n.forcedLockErr == nil {
+		n.forcedLockErr = err
+	}
+	n.mu.Unlock()
+}
+
+func (n *mutationCommitNote) forcedLockRelease() error {
+	if n == nil {
+		return nil
+	}
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	return n.forcedLockErr
 }
 
 // mutationCommitVerdict is what the deadline wrapper reports. It is read at
@@ -1096,6 +1167,10 @@ func (s *Server) commitFileMutation(
 	// so refusing here is the "cancellation guarantees no mutation" half of the
 	// contract. After it the window is one atomic rename wide, and that window
 	// is exactly what the in_flight receipt covers.
+	if err := mutationLockForcedErr(ctx); err != nil {
+		record.markNotApplied(err)
+		return record, fmt.Errorf("%w: %w", errMutationNotApplied, err)
+	}
 	if err := ctx.Err(); err != nil {
 		record.markNotApplied(err)
 		return record, fmt.Errorf("%w: %w", errMutationNotApplied, err)
@@ -1153,6 +1228,10 @@ func (s *Server) commitFileMutation(
 	}
 	// Preparing may wait for durable route invalidation. Cancellation during
 	// that wait still guarantees that this handler has not written any bytes.
+	if err := mutationLockForcedErr(ctx); err != nil {
+		record.markNotApplied(err)
+		return record, fmt.Errorf("%w: %w", errMutationNotApplied, err)
+	}
 	if err := ctx.Err(); err != nil {
 		record.markNotApplied(err)
 		return record, fmt.Errorf("%w: %w", errMutationNotApplied, err)
@@ -1191,6 +1270,10 @@ func (s *Server) commitFileMutation(
 	}
 	// A bounded projection may have waited. Recheck cancellation and the live
 	// captured path proof before the first byte effect, never after writing.
+	if err := mutationLockForcedErr(ctx); err != nil {
+		record.markNotApplied(err)
+		return record, fmt.Errorf("%w: %w", errMutationNotApplied, err)
+	}
 	if err := ctx.Err(); err != nil {
 		record.markNotApplied(err)
 		return record, fmt.Errorf("%w: %w", errMutationNotApplied, err)
@@ -1212,6 +1295,12 @@ func (s *Server) commitFileMutation(
 		record.markNotApplied(err)
 		return record, err
 	}
+	leaveDiskCommit, err := enterMutationDiskCommit(ctx)
+	if err != nil {
+		record.markNotApplied(err)
+		return record, fmt.Errorf("%w: %w", errMutationNotApplied, err)
+	}
+	defer leaveDiskCommit()
 	// Repeat the before-image check after Prepare and projection right next to
 	// the final write target guard so the unguarded window is strictly the
 	// final read-to-rename (closing clearDirtySlot / resumeImportBuildLane waits).
@@ -1230,6 +1319,8 @@ func (s *Server) commitFileMutation(
 		if errors.Is(writeErr, os.ErrNotExist) {
 			writeErr = nil
 		}
+	} else if s.mutationWriteHook != nil {
+		writeErr = s.mutationWriteHook(target, data, perm)
 	} else {
 		writeErr = agents.AtomicWriteFile(target, data, perm)
 	}
@@ -1387,7 +1478,7 @@ func (s *Server) renderMutationReplay(record *mutationCommitRecord, resp map[str
 	// live observations and cannot be replayed after another commit replaced
 	// the registry entry. Refresh only those scalars on this response clone.
 	delete(resp, "file_reason")
-	s.refreshPendingSourceRecord(record)
+	s.refreshAndReconcilePendingSourceRecord(record)
 	snap := record.snapshot()
 	id := snap.ReindexReceipt
 	if id == "" {

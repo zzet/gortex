@@ -1153,9 +1153,10 @@ func (s *Server) handleEditFile(ctx context.Context, req mcp.CallToolRequest) (*
 	if resolveErr != nil {
 		return mcp.NewToolResultError(resolveErr.Error()), nil
 	}
+	ctx = s.withMutationLockMeta(ctx, "edit_file", mutationID)
 	ctx, releaseMutation, lockErr := acquireMutationPath(ctx, absPath)
 	if lockErr != nil {
-		return mcp.NewToolResultError(mutationLockError("edit", lockErr)), nil
+		return mutationLockToolResult("edit", lockErr), nil
 	}
 	defer releaseMutation()
 
@@ -1285,6 +1286,9 @@ func (s *Server) handleEditFile(ctx context.Context, req mcp.CallToolRequest) (*
 	fallback.commit = commit
 	admission := s.admitSourceMutationsWithReconcile(ctx, absPath, fallback)
 	releaseMutation()
+	if forcedErr := mutationLockForcedErr(ctx); forcedErr != nil {
+		return mcp.NewToolResultError(fmt.Sprintf("edit applied to disk (disk_status=%s, receipt=%s), but its exclusive file lock was forcibly released so post-write follow-up was abandoned — do not retry blindly: %v", commit.diskStatus(), commit.id, forcedErr)), nil
+	}
 	reindexOutcome := s.awaitSourceMutations(ctx, admission)
 	if admission.receipt == nil || admission.receipt.reconcileCommitSeq == 0 {
 		commit.recordGraph(reindexOutcome)
@@ -1342,9 +1346,10 @@ func (s *Server) handleWriteFile(ctx context.Context, req mcp.CallToolRequest) (
 	if resolveErr != nil {
 		return mcp.NewToolResultError(resolveErr.Error()), nil
 	}
+	ctx = s.withMutationLockMeta(ctx, "write_file", mutationID)
 	ctx, releaseMutation, lockErr := acquireMutationPath(ctx, absPath)
 	if lockErr != nil {
-		return mcp.NewToolResultError(mutationLockError("write", lockErr)), nil
+		return mutationLockToolResult("write", lockErr), nil
 	}
 	defer releaseMutation()
 
@@ -1481,6 +1486,9 @@ func (s *Server) handleWriteFile(ctx context.Context, req mcp.CallToolRequest) (
 
 	admission := s.admitSourceMutations(ctx, absPath)
 	releaseMutation()
+	if forcedErr := mutationLockForcedErr(ctx); forcedErr != nil {
+		return mcp.NewToolResultError(fmt.Sprintf("write applied to disk (disk_status=%s, receipt=%s), but its exclusive file lock was forcibly released so post-write follow-up was abandoned — do not retry blindly: %v", commit.diskStatus(), commit.id, forcedErr)), nil
+	}
 	reindexOutcome := s.awaitSourceMutations(ctx, admission)
 	commit.recordGraph(reindexOutcome)
 

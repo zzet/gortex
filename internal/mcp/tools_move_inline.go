@@ -85,7 +85,7 @@ func (s *Server) handleMoveSymbol(ctx context.Context, req mcp.CallToolRequest) 
 		var waitErr error
 		node, receipt, waitErr = s.pendingSymbolTarget(ctx, id)
 		if waitErr != nil {
-			return mcp.NewToolResultError(mutationLockError("move", waitErr)), nil
+			return mutationLockToolResult("move", waitErr), nil
 		}
 		if receipt != "" {
 			return symbolEditPendingResult(s.graphRelID(ctx, id), receipt), nil
@@ -394,8 +394,12 @@ func (s *Server) handleMoveSymbol(ctx context.Context, req mcp.CallToolRequest) 
 	for _, edit := range callerEdits {
 		plans = append(plans, plannedSource{path: edit.absPath, before: edit.origContent, existed: true})
 	}
+	ctx = s.withMutationLockMeta(ctx, "move_symbol", "")
 	ctx, release, lockErr := lockPlannedSources(ctx, plans)
 	if lockErr != nil {
+		if busy := mutationLockBusyResult("move", lockErr); busy != nil {
+			return busy, nil
+		}
 		return mcp.NewToolResultError(lockErr.Error()), nil
 	}
 	defer release()
@@ -422,11 +426,46 @@ func (s *Server) handleMoveSymbol(ctx context.Context, req mcp.CallToolRequest) 
 			measurement.observeAdmission(target.path, &admissions[i])
 		}
 		release()
+		if mutationLockForcedErr(ctx) != nil {
+			return
+		}
 		for i, outcome := range s.awaitSourceMutationFrontier(ctx, admissions) {
 			physical[targets[i].path].recordGraph(outcome)
 		}
 	}
 	defer finish() // Admit an already-committed subset even after a later I/O fault.
+	plannedAbs := make([]string, 0, 2+len(callerEdits))
+	plannedAbs = append(plannedAbs, tgtAbs, srcAbs)
+	for _, ce := range callerEdits {
+		plannedAbs = append(plannedAbs, ce.absPath)
+	}
+	moveAppliedLabels := func() []string {
+		labels := make([]string, 0, len(targets))
+		for _, target := range targets {
+			label := s.repoRelative(target.path)
+			if rec := physical[target.path]; rec != nil && rec.id != "" {
+				label = fmt.Sprintf("%s (receipt=%s)", label, rec.id)
+			}
+			labels = append(labels, label)
+		}
+		return labels
+	}
+	moveWriteError := func(err error) *mcp.CallToolResult {
+		if len(targets) == 0 {
+			return mcp.NewToolResultError(err.Error())
+		}
+		appliedSet := make(map[string]struct{}, len(targets))
+		for _, target := range targets {
+			appliedSet[target.path] = struct{}{}
+		}
+		var notApplied []string
+		for _, abs := range plannedAbs {
+			if _, ok := appliedSet[abs]; !ok {
+				notApplied = append(notApplied, s.repoRelative(abs))
+			}
+		}
+		return mcp.NewToolResultError(multiFilePartialApplyMessage("move_symbol", moveAppliedLabels(), notApplied, err))
+	}
 	write := func(path string, content []byte) error {
 		record, err := measurement.write(ctx, s, path, content)
 		if record != nil {
@@ -440,22 +479,25 @@ func (s *Server) handleMoveSymbol(ctx context.Context, req mcp.CallToolRequest) 
 	// Apply writes atomically. Order: target first (so file exists for any
 	// caller that triggers a follow-up open), then source, then callers.
 	if err := write(tgtAbs, newTgtContent); err != nil {
-		return mcp.NewToolResultError(err.Error()), nil
+		return moveWriteError(err), nil
 	}
 	observeEditSourceReplacement(ctx, tgtContent, newTgtContent, tgtExists, true)
 	if err := write(srcAbs, newSrcContent); err != nil {
-		return mcp.NewToolResultError(err.Error()), nil
+		return moveWriteError(err), nil
 	}
 	observeEditSourceReplacement(ctx, srcContent, newSrcContent, true, true)
 	for _, ce := range callerEdits {
 		if err := write(ce.absPath, ce.newContent); err != nil {
-			return mcp.NewToolResultError(err.Error()), nil
+			return moveWriteError(err), nil
 		}
 		observeEditSourceReplacement(ctx, ce.origContent, ce.newContent, true, true)
 	}
 	measurement.finishWrites(true)
 	observeEditSourceComplete(ctx)
 	finish()
+	if forcedErr := mutationLockForcedErr(ctx); forcedErr != nil && len(targets) > 0 {
+		return mcp.NewToolResultError(multiFilePostWriteForcedMessage("move_symbol", moveAppliedLabels(), forcedErr)), nil
+	}
 
 	sess := s.sessionFor(ctx)
 	for _, t := range touched {
@@ -1389,8 +1431,12 @@ func (s *Server) handleInlineSymbol(ctx context.Context, req mcp.CallToolRequest
 	if calleeDeleted && !calleeInCaller {
 		plans = append(plans, plannedSource{path: calleeAbs, before: calleeContent, existed: true})
 	}
+	ctx = s.withMutationLockMeta(ctx, "inline_symbol", "")
 	ctx, release, lockErr := lockPlannedSources(ctx, plans)
 	if lockErr != nil {
+		if busy := mutationLockBusyResult("inline", lockErr); busy != nil {
+			return busy, nil
+		}
 		return mcp.NewToolResultError(lockErr.Error()), nil
 	}
 	defer release()
@@ -1405,16 +1451,54 @@ func (s *Server) handleInlineSymbol(ctx context.Context, req mcp.CallToolRequest
 		completed = true
 		admissions := s.admitSourceMutationFrontier(ctx, targets)
 		release()
+		if mutationLockForcedErr(ctx) != nil {
+			return
+		}
 		for i, outcome := range s.awaitSourceMutationFrontier(ctx, admissions) {
 			physical[targets[i].path].recordGraph(outcome)
 		}
 	}
 	defer finish()
 
+	plannedInlineAbs := make([]string, 0, len(patches)+1)
+	for _, patch := range patches {
+		plannedInlineAbs = append(plannedInlineAbs, patch.absPath)
+	}
+	if calleeDeleted && !calleeInCaller {
+		plannedInlineAbs = append(plannedInlineAbs, calleeAbs)
+	}
+	inlineAppliedLabels := func() []string {
+		labels := make([]string, 0, len(targets))
+		for _, target := range targets {
+			label := s.repoRelative(target.path)
+			if rec := physical[target.path]; rec != nil && rec.id != "" {
+				label = fmt.Sprintf("%s (receipt=%s)", label, rec.id)
+			}
+			labels = append(labels, label)
+		}
+		return labels
+	}
+	inlineWriteError := func(err error) *mcp.CallToolResult {
+		if len(targets) == 0 {
+			return mcp.NewToolResultError(err.Error())
+		}
+		appliedSet := make(map[string]struct{}, len(targets))
+		for _, target := range targets {
+			appliedSet[target.path] = struct{}{}
+		}
+		var notApplied []string
+		for _, abs := range plannedInlineAbs {
+			if _, ok := appliedSet[abs]; !ok {
+				notApplied = append(notApplied, s.repoRelative(abs))
+			}
+		}
+		return mcp.NewToolResultError(multiFilePartialApplyMessage("inline_symbol", inlineAppliedLabels(), notApplied, err))
+	}
+
 	for _, patch := range patches {
 		record, err := s.writeMoveFile(ctx, "inline_symbol", patch.absPath, patch.patched)
 		if err != nil {
-			return mcp.NewToolResultError(err.Error()), nil
+			return inlineWriteError(err), nil
 		}
 		physical[patch.absPath] = record
 		targets = append(targets, captureSourceMutationTarget(ctx, patch.absPath))
@@ -1422,12 +1506,15 @@ func (s *Server) handleInlineSymbol(ctx context.Context, req mcp.CallToolRequest
 	if calleeDeleted && !calleeInCaller {
 		record, err := s.writeMoveFile(ctx, "inline_symbol", calleeAbs, calleeNewContent)
 		if err != nil {
-			return mcp.NewToolResultError(err.Error()), nil
+			return inlineWriteError(err), nil
 		}
 		physical[calleeAbs] = record
 		targets = append(targets, captureSourceMutationTarget(ctx, calleeAbs))
 	}
 	finish()
+	if forcedErr := mutationLockForcedErr(ctx); forcedErr != nil && len(targets) > 0 {
+		return mcp.NewToolResultError(multiFilePostWriteForcedMessage("inline_symbol", inlineAppliedLabels(), forcedErr)), nil
+	}
 
 	sess := s.sessionFor(ctx)
 	for _, p := range patches {
