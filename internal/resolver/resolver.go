@@ -4019,8 +4019,13 @@ func (r *Resolver) ResolveFileAndIncoming(filePath string) *ResolveStats {
 			r.drainNonFrontierRetryWritesLocked(allowedRepo, allowedRepoint, &drainRefused)
 			return stats
 		}
-		r.attributeFrontierGoBuiltins(frontier)
-		r.mergeCSharpPartialTypesForFiles(frontier.nodesByFile)
+		r.rebindFrontierGoReceivers(frontier)
+		if !stats.WriteRefused {
+			r.attributeFrontierGoBuiltins(frontier)
+		}
+		if !stats.WriteRefused {
+			r.mergeCSharpPartialTypesForFiles(frontier.nodesByFile)
+		}
 		if stats.WriteRefused {
 			r.notePendingAttributionFilesLocked([]string{filePath})
 			return stats
@@ -4519,8 +4524,13 @@ func (r *Resolver) resolveFilesAndIncoming(filePaths []string, observe func(star
 			return stats
 		}
 		outcome = "no_pending"
-		r.attributeFrontierGoBuiltins(frontier)
-		r.mergeCSharpPartialTypesForFiles(frontier.nodesByFile)
+		r.rebindFrontierGoReceivers(frontier)
+		if !stats.WriteRefused {
+			r.attributeFrontierGoBuiltins(frontier)
+		}
+		if !stats.WriteRefused {
+			r.mergeCSharpPartialTypesForFiles(frontier.nodesByFile)
+		}
 		if stats.WriteRefused {
 			r.notePendingAttributionFilesLocked(frontier.paths)
 			outcome = "write_refused"
@@ -8224,6 +8234,20 @@ func edgesByKinds(g graph.Store, kinds []graph.EdgeKind) iter.Seq[*graph.Edge] {
 			}
 		}
 	}
+}
+
+// nodesByKindsInLanguage reads one language's nodes without decoding the others when the backend can select by language.
+func nodesByKindsInLanguage(g graph.Store, language string, kinds ...graph.NodeKind) []*graph.Node {
+	if reader, ok := g.(graph.LanguageKindNodesReader); ok {
+		return reader.NodesByKindsInLanguage(language, kinds)
+	}
+	var out []*graph.Node
+	for _, n := range nodesByKindsOrAll(g, kinds...) {
+		if n != nil && n.Language == language {
+			out = append(out, n)
+		}
+	}
+	return out
 }
 
 // nodesByKindsOrAll returns every node whose Kind is in the given

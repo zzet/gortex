@@ -5286,7 +5286,9 @@ func (idx *Indexer) indexCtxRaw(ctx context.Context, root string) (result *Index
 		// does (right after resolution, before the derived passes), so a
 		// whole index and an incremental edit write the same arg_of /
 		// returns_to rows.
-		idx.materializeDataflowParams()
+		if err := idx.materializeDataflowParamsContext(ctx); err != nil {
+			return nil, err
+		}
 
 		// Infer structural interface satisfaction + method-level
 		// overrides. Skipped under deferGlobalPasses so a batch caller
@@ -5408,7 +5410,11 @@ func (idx *Indexer) indexCtxRaw(ctx context.Context, root string) (result *Index
 			if err := ctx.Err(); err != nil {
 				return nil, err
 			}
-			if re, ep, fa := synthesizeCapabilityEdges(idx.graph); re > 0 || ep > 0 || fa > 0 {
+			re, ep, fa, err := synthesizeCapabilityEdgesContext(ctx, idx.graph)
+			if err != nil {
+				return nil, err
+			}
+			if re > 0 || ep > 0 || fa > 0 {
 				idx.logger.Info("capability edges emitted",
 					zap.Int("reads_env", re),
 					zap.Int("executes_process", ep),
@@ -5448,9 +5454,13 @@ func (idx *Indexer) indexCtxRaw(ctx context.Context, root string) (result *Index
 			if err := ctx.Err(); err != nil {
 				return nil, err
 			}
-			if rep := resolver.RunFrameworkSynthesizersWithSelection(
-				idx.graph, idx.frameworkSynthesizerSelection(),
-			); rep.Total > 0 {
+			rep, err := resolver.RunFrameworkSynthesizersWithSelectionContext(
+				ctx, idx.graph, idx.frameworkSynthesizerSelection(),
+			)
+			if err != nil {
+				return nil, err
+			}
+			if rep.Total > 0 {
 				idx.logger.Info("framework dispatch calls synthesized",
 					zap.Int("edges", rep.Total),
 					zap.Any("per_synthesizer", rep.Per),
@@ -6267,6 +6277,15 @@ func (idx *Indexer) indexFile(
 		idx.logger.Debug("indexer: reused prior resolutions",
 			zap.Int("edges", reused), zap.String("file", graphPath))
 	}
+	keepMethodOwners(result.Edges, reuseIdx, func(ids []string) map[string]struct{} {
+		existing := graph.LookupExistingNodeIDs(idx.graph, ids)
+		for _, id := range ids {
+			if _, readded := newNodeIDs[id]; readded {
+				existing[id] = struct{}{}
+			}
+		}
+		return existing
+	})
 
 	// Content (incremental): clear this file's prior content rows, then
 	// re-stream + lean — mirrors the full-index per-file path so an edited
@@ -6893,6 +6912,8 @@ func (idx *Indexer) restubIncomingRefsForReplacement(graphPath string, result *p
 		// The fresh parse is not yet repository-prefixed; node IDs are.
 		fresh = newJSFreshImportIndex(extractionNodes(result), idx.prefixPath)
 	}
+	typeOwners := newGoTypeOwners(idx.graph, evicted, idx.prefixedGoTypes(extractionNodes(result)))
+	batch = append(batch, typeOwners.linksToAddedTypes()...)
 	for _, n := range nodes {
 		if jsModule && n != nil && (!fileSurvives || n.Kind != graph.KindFile) {
 			var files []string
@@ -6936,7 +6957,7 @@ func (idx *Indexer) restubIncomingRefsForReplacement(graphPath string, result *p
 				}
 				continue
 			}
-			if e == nil || !graph.IsResolvableRefEdge(e.Kind) {
+			if e == nil {
 				continue
 			}
 			if _, fromEvicted := evicted[e.From]; fromEvicted {
@@ -6944,6 +6965,24 @@ func (idx *Indexer) restubIncomingRefsForReplacement(graphPath string, result *p
 			}
 			if graph.IsUnresolvedTarget(e.To) {
 				continue // already a pending stub
+			}
+			if graph.EdgeKeptByOtherFile(e.Kind) {
+				if _, survives := survivingIDs[n.ID]; survives {
+					if _, dup := carriedSeen[e]; !dup {
+						carriedSeen[e] = struct{}{}
+						carried = append(carried, e)
+					}
+					continue
+				}
+				move, park := linkOffLostTarget(e, n, typeOwners)
+				if move != nil {
+					batch = append(batch, *move)
+				}
+				if !park {
+					continue
+				}
+			} else if !graph.IsResolvableRefEdge(e.Kind) {
+				continue
 			}
 			oldTo := e.To
 			if jsBindings && parkExactCall(e) {
@@ -6982,6 +7021,7 @@ func (idx *Indexer) restubIncomingRefsForReplacement(graphPath string, result *p
 			batch = append(batch, graph.EdgeReindex{Edge: e, OldTo: oldTo})
 		}
 	}
+	markerBatch.recordMethodOwners(batch)
 	markerBatch.recordDropped(idx.applyParkingReindexes(batch))
 	var renamedCallers []string
 	if len(renamedCallerSet) > 0 {
@@ -8572,6 +8612,12 @@ func (idx *Indexer) incrementalReindexPathsMode(
 		}
 		return nil, err
 	}
+	if len(extractorRestateLangs) > 0 {
+		// The rows inferred from the restated files are inferred again too:
+		// unchanged fingerprints do not show that the stored ones are right.
+		invalidation.HierarchyUnchanged = nil
+		invalidation.Flags |= DerivedInvalidatesDeclarations | DerivedInvalidatesRuntime | DerivedInvalidatesTests
+	}
 	finalizeTiming := idx.startReconcilePhase(idx.logger, idx.repoPrefix, "contracts_and_metadata",
 		zap.Int("manifest_files", len(manifestFiles)), zap.Int("reparsed_files", len(reparsedFiles)))
 	defer finalizeTiming.abort()
@@ -8580,6 +8626,7 @@ func (idx *Indexer) incrementalReindexPathsMode(
 	failedFiles = appendUniqueSorted(failedFiles, manifestFailed...)
 	failedFiles = appendUniqueSorted(failedFiles, discoveryFailed...)
 	failedFiles = appendUniqueSorted(failedFiles, missingRetry...)
+	invalidation.TypeIDs = appendUniqueSorted(invalidation.TypeIDs, markerBatch.methodOwners...)
 	invalidation.Files = appendUniqueSorted(invalidation.Files, markerBatch.bindingCallers...)
 	invalidation.Files = appendUniqueSorted(invalidation.Files, idx.graphFilePaths(reparsedFiles)...)
 	invalidation.structuralFiles = appendUniqueSorted(invalidation.structuralFiles, idx.graphFilePaths(reparsedFiles)...)

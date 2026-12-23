@@ -283,7 +283,10 @@ type reparsePendingEnrichmentBatch struct {
 	// npmConsumerFiles are unchanged importers parked by this mutation.
 	npmConsumerFiles []string
 	bindingCallers   []string
-	resolution       resolutionCompletion
+	// methodOwners are the types this mutation gave methods of unchanged
+	// files to: what they implement is to be inferred again.
+	methodOwners []string
+	resolution   resolutionCompletion
 	// resolutionFenced records that this mutation already cleared the stored
 	// alias digest (resolution_inputs.go ensureResolutionFenced), so later
 	// binding writers of the same mutation need not fence again.

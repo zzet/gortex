@@ -52,8 +52,9 @@ var requestFreshnessArgKeys = func() map[string]struct{} {
 
 // freshnessArgContainers are the envelopes a facade caller may nest a
 // request-level knob inside. The top level is read first; these mirror the
-// shape require_exact has always accepted.
-var freshnessArgContainers = []string{"options", "arguments"}
+// shape require_exact has always accepted. A view carries them until
+// takeViewSelector removes it and lifts them to the top level.
+var freshnessArgContainers = []string{"options", "arguments", viewArgName}
 
 // requestBoolArg reads a request-level boolean from the top level or from one
 // of the facade envelopes.

@@ -10,13 +10,19 @@ import (
 // MutationTierState is the publication evidence for one admitted path. An
 // absent timestamp is unobserved, rather than evidence of a fresh tier.
 type MutationTierState struct {
-	Generation        uint64    `json:"generation"`
-	AckAt             time.Time `json:"ack_at"`
-	FileGraphAt       time.Time `json:"file_graph_at,omitempty"`
-	RelationsAt       time.Time `json:"relations_at,omitempty"`
-	DerivedAt         time.Time `json:"derived_at,omitempty"`
-	Failed            bool      `json:"failed,omitempty"`
-	Partial           bool      `json:"partial,omitempty"`
+	Generation  uint64    `json:"generation"`
+	AckAt       time.Time `json:"ack_at"`
+	FileGraphAt time.Time `json:"file_graph_at,omitempty"`
+	RelationsAt time.Time `json:"relations_at,omitempty"`
+	DerivedAt   time.Time `json:"derived_at,omitempty"`
+	Failed      bool      `json:"failed,omitempty"`
+	// Superseded means the ticket ended unpublished because the checkout moved
+	// on. It is never set with Failed. Only a checkout ticket ends this way, so
+	// TierPaths, which lists watcher tickets, never returns it: a checkout read
+	// is fresh when its route describes the working copy, whatever its edits'
+	// receipts say.
+	Superseded        bool `json:"superseded,omitempty"`
+	Partial           bool `json:"partial,omitempty"`
 	failedAt          time.Time
 	rebindRefused     bool
 	nonRefusalPartial bool

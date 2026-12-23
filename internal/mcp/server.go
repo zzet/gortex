@@ -2193,6 +2193,7 @@ func NewServer(engine *query.Engine, g graph.Store, idx *indexer.Indexer, watche
 	s.registerPostFilterTools()
 	s.registerPlanningModeTool()
 	s.registerWorkflowTool()
+	s.registerChangeSessionTool()
 	s.registerScopeTools()
 	s.registerAnalysisTools()
 	s.registerEnhancementTools()
@@ -2330,6 +2331,11 @@ func (s *Server) SetupLLM(cfg llm.Config) {
 		s.logger.Warn("custom LLM provider", zap.String("warning", w))
 	}
 	if !cfg.IsEnabled() {
+		if hint := llm.RetiredPresetHint(cfg.ProviderName()); hint != "" {
+			s.logger.Warn("LLM provider unavailable — `ask` tool and search assist disabled",
+				zap.String("provider", cfg.ProviderName()),
+				zap.String("hint", hint))
+		}
 		return
 	}
 	backend := svc.NewInProcessBackend(s.engine, s.effectiveContractRegistry)

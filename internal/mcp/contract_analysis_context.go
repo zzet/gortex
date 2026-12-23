@@ -2,6 +2,7 @@ package mcp
 
 import (
 	"context"
+	"errors"
 	"reflect"
 	"sort"
 	"sync"
@@ -85,6 +86,8 @@ func (binding *contractAnalysisContext) close() {
 	})
 }
 
+// recordReadError keeps the first error only, so a failure that follows a
+// deadline is lost once dropDeadline forgets that deadline.
 func (binding *contractAnalysisContext) recordReadError(err error) {
 	if err == nil {
 		return
@@ -94,6 +97,23 @@ func (binding *contractAnalysisContext) recordReadError(err error) {
 		binding.readErr = err
 	}
 	binding.mu.Unlock()
+}
+
+// dropDeadline forgets an open or read cut short by a handler's own time
+// limit. Every other failure stays recorded, and so does registryErr: the
+// registry it stopped is loaded once and only partly filled.
+func (binding *contractAnalysisContext) dropDeadline() {
+	if binding == nil {
+		return
+	}
+	if errors.Is(binding.lazyErr, context.DeadlineExceeded) {
+		binding.lazyErr = nil
+	}
+	binding.mu.Lock()
+	defer binding.mu.Unlock()
+	if errors.Is(binding.readErr, context.DeadlineExceeded) {
+		binding.readErr = nil
+	}
 }
 
 func (binding *contractAnalysisContext) readError() error {
