@@ -3411,16 +3411,30 @@ func (idx *Indexer) executeAffectedByPlan(plan affectedByBatchPlan) *resolver.Re
 	if len(plan.files) == 0 {
 		return nil
 	}
-	idx.observeIncrementalCatchup("affected_by", plan.files)
+	stats := idx.rebindAffectedFiles(plan.files)
+	idx.synthesizeAffectedExternalCalls(plan.files)
+	return stats
+}
+
+func (idx *Indexer) rebindAffectedFiles(files []string) *resolver.ResolveStats {
+	idx.observeIncrementalCatchup("affected_by", files)
 	// The affected files are referrers of the changed declarations: their own
 	// references re-bind, while the references parked on the names they
 	// declare did not move (ResolveFilesOutgoing).
-	stats := idx.resolver.ResolveFilesOutgoing(plan.files)
+	stats := idx.resolver.ResolveFilesOutgoing(files)
 	// A changed contract moved the referrers' arguments back to the callee
 	// (argOfIntoSurvivingOwner); map them onto its current parameters.
-	idx.materializeDataflowParamsForFiles(plan.files)
-	resolver.SynthesizeExternalCallsForFiles(idx.graph, idx.externalCallSynthesisEnabled(), plan.files)
+	idx.materializeDataflowParamsForFiles(files)
 	return stats
+}
+
+func (idx *Indexer) synthesizeAffectedExternalCalls(files []string) {
+	started := time.Now()
+	landed := resolver.SynthesizeExternalCallsForFiles(idx.graph, idx.externalCallSynthesisEnabled(), files)
+	if ce := idx.logger.Check(zap.DebugLevel, "indexer: external calls of dependent files"); ce != nil {
+		ce.Write(zap.String("repo", idx.repoPrefix), zap.Int("files", len(files)),
+			zap.Int("landed", landed), zap.Duration("elapsed", time.Since(started)))
+	}
 }
 
 func (idx *Indexer) reresolveAffectedByStages(stages []*incrementalBatchStage) *resolver.ResolveStats {

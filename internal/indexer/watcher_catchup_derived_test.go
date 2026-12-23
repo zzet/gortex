@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"slices"
 	"sort"
 	"strings"
 	"testing"
@@ -73,19 +72,9 @@ func allEdges(g graph.Store) []string {
 // stored edges give.
 func requireFactsOfEdges(t *testing.T, store *store_sqlite.Store) {
 	t.Helper()
-	facts := func() (out []string) {
-		rows, err := store.LoadRefFactsByFiles("repo", nil)
-		require.NoError(t, err)
-		for _, row := range rows {
-			out = append(out, fmt.Sprintf("%+v", row))
-		}
-		slices.Sort(out)
-		return out
-	}
-	stored := facts()
-	require.NotEmpty(t, stored)
+	stored := storedFacts(t, store)
 	require.NoError(t, store.RebuildRefFactsForRepos([]string{"repo"}))
-	require.Equal(t, facts(), stored)
+	require.Equal(t, storedFacts(t, store), stored)
 }
 
 // A declaration binds a call that waits in a file no save touched. That file's

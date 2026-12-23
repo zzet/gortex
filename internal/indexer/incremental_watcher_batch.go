@@ -207,7 +207,7 @@ func (idx *Indexer) runIncrementalResolutionCatchup(
 	canCertify bool,
 	resolveFiles func([]string) *resolver.ResolveStats,
 ) ([]string, bool) {
-	steps, out := idx.incrementalResolutionCatchupSteps(files, batch, canCertify, resolveFiles)
+	steps, out := idx.incrementalResolutionCatchupSteps(files, batch, canCertify, false, resolveFiles)
 	for _, step := range steps {
 		step()
 	}
@@ -245,11 +245,14 @@ func (b *reparsePendingEnrichmentBatch) openBookkeepingLap() func() {
 
 // incrementalResolutionCatchupSteps is runIncrementalResolutionCatchup cut at
 // its stage boundaries, so a watcher hold can release the repository lane
-// between two of them (catchup_carry.go).
+// between two of them (catchup_carry.go). splitAffected also cuts the
+// affected-by stage, for work that runs in such holds: a pass over one file
+// costs its own index preparation, which buys nothing where no hold can end.
 func (idx *Indexer) incrementalResolutionCatchupSteps(
 	files []string,
 	batch *reparsePendingEnrichmentBatch,
 	canCertify bool,
+	splitAffected bool,
 	resolveFiles func([]string) *resolver.ResolveStats,
 ) ([]func(), *resolutionCatchupOutcome) {
 	out := &resolutionCatchupOutcome{}
@@ -257,7 +260,9 @@ func (idx *Indexer) incrementalResolutionCatchupSteps(
 	if len(files) == 0 {
 		return nil, out
 	}
-	var affected affectedByBatchPlan
+	// The apply completed the affected set before its catch-up was planned.
+	affected := batch.deferredAffectedPlan()
+	resolveRefused := false
 	resolveStep := func() {
 		inStructuralReplaceWindow("resolverCatchup", files)
 		idx.observeIncrementalCatchup("resolve", files)
@@ -271,26 +276,50 @@ func (idx *Indexer) incrementalResolutionCatchupSteps(
 			}
 		})
 		resolve.end()
-		affected = batch.deferredAffectedPlan()
+		resolveRefused = out.refused
 		out.factFiles = appendUniqueSorted(files, affected.files...)
 		if out.refused {
 			out.factFiles = appendUniqueSorted(out.factFiles, out.rebound...)
 		}
 	}
-	resolveRefused := false
-	affectedStep := func() {
-		if resolveRefused = out.refused; resolveRefused {
-			return
-		}
-		// Measure this concrete follow-up block, not a gap inferred between two
-		// resolver laps. The attempt's existing ordered collector rejects overlap.
-		batch.openBookkeepingLap()
+	steps := []func(){resolveStep}
+	affectedStep := func(run func()) {
+		steps = append(steps, func() {
+			if resolveRefused {
+				return
+			}
+			// Measure this concrete follow-up block, not a gap inferred between two
+			// resolver laps. The attempt's existing ordered collector rejects overlap.
+			batch.openBookkeepingLap()
+			run()
+		})
+	}
+	changedDataflow := func() {
 		idx.observeIncrementalCatchup("dataflow", files)
 		idx.materializeDataflowParamsForFiles(files)
-
-		stats := idx.executeAffectedByPlan(affected)
+	}
+	record := func(stats *resolver.ResolveStats) {
 		batch.recordResolveStats(stats)
 		out.refused = stats != nil && (stats.WriteRefused || len(stats.DroppedFiles) > 0)
+	}
+	if splitAffected && len(affected.files) > 0 {
+		for i, group := range affectedHolds(affected.files) {
+			affectedStep(func() {
+				if i == 0 {
+					changedDataflow()
+				}
+				// After a refusal the retry owns every affected file (factFiles).
+				if !out.refused {
+					record(idx.rebindAffectedFiles(group))
+				}
+			})
+		}
+		affectedStep(func() { idx.synthesizeAffectedExternalCalls(affected.files) })
+	} else {
+		affectedStep(func() {
+			changedDataflow()
+			record(idx.executeAffectedByPlan(affected))
+		})
 	}
 	factsStep := func() {
 		if resolveRefused {
@@ -307,7 +336,28 @@ func (idx *Indexer) incrementalResolutionCatchupSteps(
 		}
 		endBookkeeping()
 	}
-	return []func(){resolveStep, affectedStep, factsStep}, out
+	return append(steps, factsStep), out
+}
+
+// affectedHolds groups the affected files so that resolving the groups one
+// after the other binds what resolving them together does. The rules for Go
+// read no edge another file's pass writes, so each Go file stands alone. Those
+// for other languages do (inherited PHP methods, re-exported JS names, C#
+// usings, Rust modules), so their files share one group.
+func affectedHolds(files []string) [][]string {
+	var groups [][]string
+	var together []string
+	for _, file := range files {
+		if strings.HasSuffix(file, ".go") {
+			groups = append(groups, []string{file})
+		} else {
+			together = append(together, file)
+		}
+	}
+	if len(together) > 0 {
+		groups = append(groups, together)
+	}
+	return groups
 }
 
 // persistRefFactsAndCertify refreshes the ref facts and certifies the
@@ -903,7 +953,7 @@ func (idx *Indexer) startStandaloneCatchup(work *catchupWork) *catchupRun {
 		canCertify := len(vanished) == 0 && len(otherRetryFiles) == 0 && !hadCarriedRetry &&
 			(result == nil || (result.resolutionErr == nil && len(result.FailedFiles) == 0)) && !idx.semanticRunsOnWatch()
 		var steps []func()
-		steps, caught = idx.incrementalResolutionCatchupSteps(files, batch, canCertify, func(frontier []string) *resolver.ResolveStats {
+		steps, caught = idx.incrementalResolutionCatchupSteps(files, batch, canCertify, len(work.bodies) > 0, func(frontier []string) *resolver.ResolveStats {
 			if idx.incrementalResolveFilesHook != nil {
 				return &resolver.ResolveStats{DroppedFiles: idx.incrementalResolveFilesHook(frontier)}
 			}
@@ -1304,7 +1354,7 @@ func (mi *MultiIndexer) resolveIncrementalRepoMutationMode(
 	batch *reparsePendingEnrichmentBatch,
 	exactPointSemantic bool,
 ) (crossRepoFrontier []string, repairedFiles []string, repairedAll bool) {
-	tail := mi.planIncrementalRepoResolution(repoPrefix, result, receipt, batch, exactPointSemantic)
+	tail := mi.planIncrementalRepoResolution(repoPrefix, result, receipt, batch, exactPointSemantic, false)
 	for _, step := range tail.steps {
 		step()
 	}
@@ -1329,6 +1379,7 @@ func (mi *MultiIndexer) planIncrementalRepoResolution(
 	receipt *graph.MutationReceipt,
 	batch *reparsePendingEnrichmentBatch,
 	exactPointSemantic bool,
+	splitAffected bool,
 ) *repoResolutionTail {
 	tail := &repoResolutionTail{}
 	step := func(fn func()) { tail.steps = append(tail.steps, fn) }
@@ -1541,7 +1592,7 @@ func (mi *MultiIndexer) planIncrementalRepoResolution(
 		canCertify := mi.canCertifySingleRepoAtRefFacts() && len(vanished) == 0 && len(otherRetryFiles) == 0 && !hadCarriedRetry &&
 			(batch == nil || (len(batch.npmConsumerFiles) == 0 && len(batch.renamedRequireCallers) == 0)) &&
 			(result == nil || (result.resolutionErr == nil && len(result.FailedFiles) == 0)) && !idx.semanticRunsOnWatch()
-		steps, caught := idx.incrementalResolutionCatchupSteps(files, batch, canCertify, func(frontier []string) *resolver.ResolveStats {
+		steps, caught := idx.incrementalResolutionCatchupSteps(files, batch, canCertify, splitAffected, func(frontier []string) *resolver.ResolveStats {
 			if idx.incrementalResolveFilesHook != nil {
 				return &resolver.ResolveStats{DroppedFiles: idx.incrementalResolveFilesHook(frontier)}
 			}
