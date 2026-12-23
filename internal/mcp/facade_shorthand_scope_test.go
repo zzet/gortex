@@ -135,6 +135,20 @@ func TestShorthandAmbiguityListsHiddenPlaceholders(t *testing.T) {
 	}
 	require.NotContains(t, read("Server.Close"), "placeholders")
 
+	// A long list is cut to the first maxListedPlaceholders ids, with the
+	// total alongside.
+	for _, file := range []string{"repo-a/m1.go", "repo-a/m2.go"} {
+		f.g.AddNode(&graph.Node{ID: file + "::Many", Name: "Many", Kind: graph.KindFunction, RepoPrefix: "repo-a", WorkspaceID: "alpha", FilePath: file})
+	}
+	for i := range maxListedPlaceholders + 5 {
+		f.g.AddNode(&graph.Node{ID: fmt.Sprintf("ext::go:p%02d::Many", i), Name: "Many", Kind: graph.KindFunction, FilePath: "external::go"})
+	}
+	many := read("Many")
+	require.Len(t, many["placeholders"], maxListedPlaceholders)
+	require.Equal(t, "ext::go:p00::Many", many["placeholders"].([]any)[0])
+	require.EqualValues(t, maxListedPlaceholders+5, many["placeholders_total"])
+	require.NotContains(t, read("Twin"), "placeholders_total")
+
 	f.g.AddNode(&graph.Node{ID: "repo-a/other.go::Needle", Name: "Needle", Kind: graph.KindFunction, RepoPrefix: "repo-a", WorkspaceID: "alpha", FilePath: "repo-a/other.go"})
 	require.NotContains(t, read("Needle"), "placeholders")
 

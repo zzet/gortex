@@ -71,12 +71,28 @@ func (s *Server) hiddenPlaceholders(ctx context.Context, name string, candidates
 	return ids
 }
 
+// maxListedPlaceholders caps the placeholders an ambiguity answer lists: a
+// common name (Error, New) can match hundreds of dependency stubs.
+const maxListedPlaceholders = 20
+
+// setPlaceholders lists placeholders under the placeholders key, the first
+// maxListedPlaceholders of them, with placeholders_total when the cap
+// applies. It adds nothing when the list is empty.
+func setPlaceholders(answer map[string]any, placeholders []string) {
+	if len(placeholders) == 0 {
+		return
+	}
+	if len(placeholders) > maxListedPlaceholders {
+		answer["placeholders_total"] = len(placeholders)
+		placeholders = placeholders[:maxListedPlaceholders]
+	}
+	answer["placeholders"] = placeholders
+}
+
 // withHiddenPlaceholders adds the placeholders key to a facade ambiguity
 // answer's data when the shorthand also names any.
 func (s *Server) withHiddenPlaceholders(ctx context.Context, data map[string]any, name string, candidates []string) map[string]any {
-	if placeholders := s.hiddenPlaceholders(ctx, name, candidates, nil); len(placeholders) > 0 {
-		data["placeholders"] = placeholders
-	}
+	setPlaceholders(data, s.hiddenPlaceholders(ctx, name, candidates, nil))
 	return data
 }
 
@@ -127,9 +143,7 @@ func (s *Server) symbolDisambiguationResult(ctx context.Context, req mcp.CallToo
 		"candidates": out,
 		"hint":       fmt.Sprintf("%q matches %d definitions; re-call %s with one of the candidate ids", name, len(candidates), tool),
 	}
-	if placeholders := s.hiddenPlaceholders(ctx, name, candidates, func(n *graph.Node) bool { return nodeIsDefinitionKind(n.Kind) }); len(placeholders) > 0 {
-		payload["placeholders"] = placeholders
-	}
+	setPlaceholders(payload, s.hiddenPlaceholders(ctx, name, candidates, func(n *graph.Node) bool { return nodeIsDefinitionKind(n.Kind) }))
 	return s.respondJSONOrTOON(ctx, req, payload)
 }
 
