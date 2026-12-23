@@ -130,6 +130,7 @@ func (s *Server) registerCodingTools() {
 			mcp.WithString("new_source", mcp.Required(), mcp.Description("Replacement source fragment")),
 			mcp.WithString("base_sha", mcp.Description("Optional git blob SHA-1 the caller observed at read time. When set, the call refuses to write if the on-disk file's current SHA differs (drift guard against silent clobbers).")),
 			mcp.WithBoolean("dry_run", mcp.Description("Validate the edit and return a unified-diff preview without writing (status: would_apply). Use to review the change before committing it.")),
+			mcp.WithBoolean("allow_parse_errors", mcp.Description("Bypass the pre-write parse gate. By default an edit that would introduce new tree-sitter parse errors (leaving the file more syntactically broken than before) is refused before the atomic write; set true to write anyway.")),
 			mcp.WithBoolean("physical_evidence", mcp.Description(mutationEvidenceParamDescription)),
 			mcp.WithString("digest", mcp.Description(evidenceDigestParamDescription)),
 			mcp.WithString("mutation_id", mcp.Description(mutationIDParamDescription)),
@@ -3539,13 +3540,26 @@ func (s *Server) handleEditSymbol(ctx context.Context, req mcp.CallToolRequest) 
 		return s.respondJSONOrTOON(ctx, req, preview)
 	}
 
+	// The same pre-write parse gate as edit_file: a symbol edit is a write
+	// too. A dry run writes nothing and stays parse-free.
+	var prepared *preparedFileProjection
+	if parseGateEnabled() {
+		var gate parseGateResult
+		prepared, gate = s.prepareAcknowledgedProjection(ctx, node.FilePath, absPath, content, newContentBytes)
+		if gate.Blocked && !req.GetBool("allow_parse_errors", false) {
+			return mcp.NewToolResultError(parseGateError(node.FilePath, gate)), nil
+		}
+		indexer.StampPublicationPhase(ctx, indexer.PublicationParseGated)
+	}
+
 	// Write the file atomically while holding the path mutation lock.
 	perm := os.FileMode(0o644)
 	if info, statErr := os.Stat(absPath); statErr == nil {
 		perm = info.Mode().Perm()
 	}
 	commit, writeErr := s.commitFileMutation(ctx, "edit_symbol", mutationID, fingerprint, node.FilePath, absPath, newContentBytes, perm, sourceMutationOperation{
-		kind: sourceWrite,
+		kind:       sourceWrite,
+		projection: prepared,
 		beforeImage: targetBeforeImage{
 			mode:        beforeImageBytes,
 			raw:         content,

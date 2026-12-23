@@ -1,6 +1,7 @@
 package mcp
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
@@ -1226,6 +1227,11 @@ func (s *Server) runBatchTransaction(ctx context.Context, edits []batchEditItem,
 	if applyErr != nil {
 		return s.finishBatchTransaction(state, receipt, "aborted", "unchanged", "not_started", applyErr.Error()), nil
 	}
+	if refusedPath, refused := batchParseGateRefusal(ctx, buffers, orderedPaths); refused != "" {
+		receipt.Results = batchFailureResults(plans, batchPlanWriting(plans, refusedPath), refused)
+		receipt.Summary = batchSummary(receipt.Results)
+		return s.finishBatchTransaction(state, receipt, "aborted", "unchanged", "not_started", refused), nil
+	}
 	preparedProjections := s.prepareBatchProjections(ctx, buffers, orderedPaths)
 	if physical != nil {
 		if err := s.preparePhysicalBatch(ctx, state, &receipt, buffers, orderedPaths); err != nil {
@@ -2066,6 +2072,9 @@ func (s *Server) handleAtomicBatchEdit(ctx context.Context, req mcp.CallToolRequ
 	}
 
 	ctx, handoff := requestBatchHandoff(ctx, req)
+	if allow, _ := args["allow_parse_errors"].(bool); allow {
+		ctx = context.WithValue(ctx, batchAllowParseErrorsKey{}, true)
+	}
 	receipt, err := s.runBatchTransaction(ctx, edits, batchExecutionID(ctx, args))
 	if err != nil {
 		return mcp.NewToolResultError(err.Error()), nil
@@ -2090,4 +2099,52 @@ func (s *Server) handleAtomicBatchEdit(ctx context.Context, req mcp.CallToolRequ
 	}
 	result, err := s.respondJSONOrTOON(ctx, req, response)
 	return handoff.attach(result), err
+}
+
+// batchAllowParseErrorsKey carries batch_edit's allow_parse_errors to the
+// transaction, which has no request of its own.
+type batchAllowParseErrorsKey struct{}
+
+// batchParseGateRefusal applies the pre-write parse gate edit_file uses to
+// every file the batch leaves in place, before anything is journaled or
+// written, and returns the first file it blocks with the refusal. A file the
+// batch creates by moving another is compared with the file it came from, so
+// moving an already broken file is not mistaken for breaking it.
+func batchParseGateRefusal(ctx context.Context, buffers map[string]*batchFileBuffer, paths []string) (string, string) {
+	if allow, _ := ctx.Value(batchAllowParseErrorsKey{}).(bool); allow || !parseGateEnabled() {
+		return "", ""
+	}
+	for _, path := range paths {
+		buffer := buffers[path]
+		if buffer == nil || !buffer.existsAfter {
+			continue
+		}
+		var before []byte
+		if buffer.existsBefore {
+			before = buffer.original
+		} else {
+			for _, other := range paths {
+				if source := buffers[other]; source != nil && source.existsBefore && !source.existsAfter && bytes.Equal(source.original, buffer.content) {
+					before = source.original
+					break
+				}
+			}
+		}
+		if gate := checkParseGate(buffer.relPath, before, buffer.content); gate.Blocked {
+			return path, parseGateError(buffer.relPath, gate)
+		}
+	}
+	return "", ""
+}
+
+// batchPlanWriting returns the index of the last batch item that writes path,
+// the item whose result leaves the file in its refused state.
+func batchPlanWriting(plans []plannedBatchEdit, path string) int {
+	at := 0
+	for i, plan := range plans {
+		if plan.absPath == path || plan.destinationPath == path {
+			at = i
+		}
+	}
+	return at
 }

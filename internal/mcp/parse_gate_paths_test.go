@@ -1,0 +1,105 @@
+//go:build !gortex_mcp_sharded || gortex_mcp_shard1
+
+package mcp
+
+import (
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"testing"
+
+	"github.com/stretchr/testify/require"
+)
+
+// Every write path refuses an edit that leaves a parseable file broken, as
+// edit.file does.
+func TestParseGateCoversEveryEditPath(t *testing.T) {
+	broken := "func Target() {}\nfunc broken( {\n"
+	for name, args := range map[string]map[string]any{
+		"file": {"operation": "file", "target": map[string]any{"file": "target.go"},
+			"match": "func Target() {}\n", "replacement": broken},
+		"batch": {"operation": "batch", "changes": []any{map[string]any{
+			"op": "edit_file", "path": "target.go", "old_string": "func Target() {}\n", "new_string": broken}}},
+		"symbol": {"operation": "symbol", "target": map[string]any{"symbol": "target.go::Target"},
+			"match": "func Target() {}", "replacement": "func Target() {\n\tif {\n}"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			s, _, file, _ := setupOverlayServer(t)
+			before, err := os.ReadFile(file)
+			require.NoError(t, err)
+			args["output"] = map[string]any{"format": "json"}
+			res, err := s.handleFacade(t.Context(), "edit", makeReq("edit", args))
+			require.NoError(t, err)
+			after, err := os.ReadFile(file)
+			require.NoError(t, err)
+			require.Equal(t, string(before), string(after), "file changed on disk; reply: %s", toolResultText(res))
+			text := toolResultText(res)
+			if name == "batch" {
+				// A batch reports every refusal as an aborted transaction receipt.
+				require.Contains(t, text, `"status":"aborted"`)
+				require.Contains(t, text, `"disk_status":"unchanged"`)
+			} else {
+				require.True(t, res.IsError, text)
+			}
+			require.Contains(t, text, "parse gate: writing target.go would introduce")
+		})
+	}
+}
+
+// allow_parse_errors still lets each path write, and moving a file that is
+// already broken is not refused: the move adds no parse errors.
+func TestParseGateOverrideAndMoves(t *testing.T) {
+	broken := "func Target() {}\nfunc broken( {\n"
+	for name, args := range map[string]map[string]any{
+		"batch": {"operation": "batch", "options": map[string]any{"allow_parse_errors": true}, "changes": []any{map[string]any{
+			"op": "edit_file", "path": "target.go", "old_string": "func Target() {}\n", "new_string": broken}}},
+		"symbol": {"operation": "symbol", "target": map[string]any{"symbol": "target.go::Target"}, "options": map[string]any{"allow_parse_errors": true},
+			"match": "func Target() {}", "replacement": "func Target() {\n\tif {\n}"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			s, _, file, _ := setupOverlayServer(t)
+			before, err := os.ReadFile(file)
+			require.NoError(t, err)
+			res, err := s.handleFacade(t.Context(), "edit", makeReq("edit", args))
+			require.NoError(t, err)
+			require.False(t, res.IsError, toolResultText(res))
+			after, err := os.ReadFile(file)
+			require.NoError(t, err)
+			require.NotEqual(t, string(before), string(after))
+		})
+	}
+
+	t.Run("move", func(t *testing.T) {
+		s, dir, _, _ := setupOverlayServer(t)
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "old.go"), []byte("package main\n\nfunc broken( {\n"), 0o644))
+		res, err := s.handleFacade(t.Context(), "edit", makeReq("edit", map[string]any{"operation": "batch", "changes": []any{
+			map[string]any{"op": "move_file", "source": "old.go", "destination": "moved.go"}}}))
+		require.NoError(t, err)
+		require.False(t, res.IsError, toolResultText(res))
+		require.FileExists(t, filepath.Join(dir, "moved.go"))
+	})
+}
+
+// A refused batch blames the item that breaks the file, not the first item.
+func TestBatchParseGateBlamesTheBreakingItem(t *testing.T) {
+	s, _, _, _ := setupOverlayServer(t)
+	res, err := s.handleFacade(t.Context(), "edit", makeReq("edit", map[string]any{
+		"operation": "batch", "output": map[string]any{"format": "json"}, "changes": []any{
+			map[string]any{"op": "edit_file", "path": "caller.go", "old_string": "func Caller() {", "new_string": "func Caller2() {"},
+			map[string]any{"op": "edit_file", "path": "target.go", "old_string": "func Target() {}\n", "new_string": "func Target() {}\nfunc broken( {\n"},
+		}}))
+	require.NoError(t, err)
+	var receipt struct {
+		Status  string `json:"status"`
+		Results []struct {
+			Path   string `json:"path"`
+			Status string `json:"status"`
+		} `json:"results"`
+	}
+	require.NoError(t, json.Unmarshal([]byte(toolResultText(res)), &receipt), toolResultText(res))
+	require.Equal(t, "aborted", receipt.Status)
+	require.Len(t, receipt.Results, 2)
+	require.Equal(t, "skipped", receipt.Results[0].Status)
+	require.Equal(t, "target.go", receipt.Results[1].Path)
+	require.Equal(t, "failed", receipt.Results[1].Status)
+}
