@@ -226,6 +226,10 @@ func (s *Server) changeCheckFor(ctx context.Context, reader graph.Reader, id, pr
 		work.VerifiedReused++
 		return prior
 	}
+	if node := reader.GetNode(id); node != nil && !analysis.HasCallSignature(node) {
+		return &changeCheck{State: changeUnverified, Sites: []analysis.ContractViolation{}, Witness: witness,
+			Detail: analysis.UnsupportedSignature(node)}
+	}
 	if match == analysis.SignatureUnknown {
 		// VerifyChanges would read a missing signature as one without
 		// parameters, and find or miss conflicts by accident.

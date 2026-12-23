@@ -1033,6 +1033,8 @@ Gortex captures every large tool response into a bounded per-session ring; these
 
 ## Proactive safety
 
+`verify_change` covers functions and methods only. A field, type or other symbol is reported in `errors` as unsupported.
+
 | Tool | Description |
 |------|-------------|
 | `verify_change` | Check proposed signature changes against callers and interface implementors. In every language, `clean` is false if there are violations or verification errors (for example, an unknown symbol ID). Rust counts explicit arguments, excluding `self`; `errors` identifies signatures whose arity is unknown, which in every language includes a missing one, and no violation is derived from them. |

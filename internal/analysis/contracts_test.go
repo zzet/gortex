@@ -829,6 +829,36 @@ func TestVerifyChanges_NoParameters(t *testing.T) {
 	}
 }
 
+// Only functions and methods have parameters to compare. Anything else is
+// reported as unsupported, not as an unreadable signature or as clean.
+func TestVerifyChanges_UnsupportedSymbols(t *testing.T) {
+	const caseField, bookField, fn = "lib.rs::Case.commercial_revision", "lib.rs::Origin.Book.revision", "lib.rs::load"
+	g, _ := indexedRustCallee(t, `struct Case { commercial_revision: i64 }
+enum Origin { Book { revision: Revision }, Stored(u8) }
+fn load(a: u8) {}`, "load")
+	g.AddNode(&graph.Node{ID: "A.java::A.size", Kind: graph.KindField, Name: "size", Language: "java", Meta: map[string]any{"signature": "int size"}})
+	for _, id := range []string{caseField, "A.java::A.size"} {
+		g.AddEdge(&graph.Edge{From: "caller", To: id, Kind: graph.EdgeReferences})
+	}
+
+	r := VerifyChanges(g, query.NewEngine(g), []SignatureChange{
+		{SymbolID: caseField, NewSignature: "commercial_revision: Revision"},
+		{SymbolID: bookField, NewSignature: "revision: i64"},
+		{SymbolID: "A.java::A.size", NewSignature: "long size"},
+		{SymbolID: "lib.rs::Case", NewSignature: "struct Case { commercial_revision: Revision }"},
+		{SymbolID: fn, NewSignature: "fn load(a: u8, b: u8)"},
+	})
+	const field = ": signature verification does not support field symbols, only functions and methods; nothing was checked"
+	require.Equal(t, []string{
+		caseField + field, bookField + field, "A.java::A.size" + field,
+		"lib.rs::Case: signature verification does not support type symbols, only functions and methods; nothing was checked",
+	}, r.Errors)
+	require.False(t, r.Clean)
+	require.Equal(t, 1, r.CheckedCallers, "only the function's caller is checked")
+	require.Len(t, r.Violations, 1)
+	require.Contains(t, r.Violations[0].Description, "parameter count changed from 1 to 2")
+}
+
 // --- Unit Test for missing symbol ID ---
 
 func TestVerifyChanges_MissingSymbolContinues(t *testing.T) {
