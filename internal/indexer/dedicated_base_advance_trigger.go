@@ -153,8 +153,12 @@ type DedicatedBaseAdvanceTrigger struct {
 
 	mu sync.Mutex
 	// accepted memoises, per repository, the commit whose publication
-	// SUCCEEDED. A dispatch naming it again is dropped as a repeat; a failed
-	// publication leaves no memo, so the next observation retries.
+	// SUCCEEDED. A dispatch naming it again is dropped as a repeat. A failed
+	// publication leaves no memo, but no second observation of that commit
+	// follows either: the watcher reports a commit once. The publisher retries
+	// an update WAL pressure refused (dedicated_base_retry.go), and the attempt
+	// that succeeds leaves the memo; any other failure waits for the next HEAD
+	// movement.
 	accepted map[string]string
 	advances []DedicatedBaseAdvance
 	closed   bool
@@ -269,6 +273,9 @@ func (t *DedicatedBaseAdvanceTrigger) HeadChanged(repoPrefix, root, commitOID st
 	repeat := t.accepted[repoPrefix] == commitOID
 	t.mu.Unlock()
 	if stopped || repeat {
+		if repeat {
+			p.headReturned(repoPrefix)
+		}
 		// Both drops are counted, and separately: a repeat is the memo doing
 		// its job (the same commit observed twice costs nothing), while a
 		// refusal is an observation that arrived after advancement stopped and
