@@ -3,6 +3,7 @@
 package indexer
 
 import (
+	"encoding/json"
 	"fmt"
 	"maps"
 	"os"
@@ -24,6 +25,7 @@ import (
 
 type linkRepo struct {
 	t     *testing.T
+	cm    *config.ConfigManager
 	mi    *MultiIndexer
 	store *store_sqlite.Store
 	root  string
@@ -39,17 +41,24 @@ func newLinkRepo(t *testing.T, files map[string]string) *linkRepo {
 	store, err := store_sqlite.Open(filepath.Join(t.TempDir(), "links.sqlite"))
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = store.Close() })
-	registry := parser.NewRegistry()
-	registry.Register(languages.NewGoExtractor())
-	registry.Register(languages.NewTypeScriptExtractor())
-	cm := newTestConfigManager(t)
-	cm.Global().ReplaceRepos([]config.RepoEntry{{Path: r.root, Name: "repo"}})
+	r.cm = newTestConfigManager(t)
+	r.cm.Global().ReplaceRepos([]config.RepoEntry{r.entry()})
 	r.store = store
-	r.mi = NewMultiIndexer(store, registry, search.NewNull(), cm, zap.NewNop())
+	r.open()
 	_, err = r.mi.IndexAll()
 	require.NoError(t, err)
 	r.mi.ResetBatch()
 	return r
+}
+
+func (r *linkRepo) entry() config.RepoEntry { return config.RepoEntry{Path: r.root, Name: "repo"} }
+
+func (r *linkRepo) open() {
+	registry := parser.NewRegistry()
+	registry.Register(languages.NewGoExtractor())
+	registry.Register(languages.NewTypeScriptExtractor())
+	registry.Register(languages.NewCSharpExtractor())
+	r.mi = NewMultiIndexer(r.store, registry, search.NewNull(), r.cm, zap.NewNop())
 }
 
 func (r *linkRepo) write(name string) {
@@ -206,8 +215,64 @@ func TestSaveKeepsTheLinkToARenderedComponent(t *testing.T) {
 	r.requireFresh()
 }
 
-// The same in a linked worktree, whose saves write a layer over the shared
-// index: the type's file, a method's file and the interface's file in turn.
+// The members a fragment of a partial C# class declares belong to the class's
+// first fragment, whose file is the one saved.
+func TestSaveKeepsTheMembersOfAPartialClass(t *testing.T) {
+	r := newLinkRepo(t, map[string]string{
+		"A.cs": "namespace App;\n\npublic partial class Box\n{\n    public int Area() { return 1; }\n}\n",
+		"B.cs": "namespace App;\n\npublic partial class Box\n{\n    public int Half() { return 2; }\n}\n",
+	})
+	const link = "repo/B.cs::Box.Half -member_of-> repo/A.cs::Box"
+	r.requireEdge(link)
+	r.save(map[string]string{"A.cs": r.files["A.cs"] + linkNote})
+	r.requireEdge(link)
+}
+
+// Links an earlier version lost or misdirected come back when an update
+// derives every Go file again, though no file changed.
+func TestRestatedFilesRecoverTheLinksBetweenATypeAndItsMethods(t *testing.T) {
+	r := newLinkRepo(t, linkFiles(""))
+	want := r.edges()
+	const area, double, box = "repo/methods.go::Box.Area", "repo/methods.go::Box.Double", "repo/box.go::Box"
+	for _, e := range r.store.AllEdges() {
+		switch {
+		case e.Kind == graph.EdgeMemberOf && (e.From == area || e.From == double),
+			e.Kind == graph.EdgeImplements, e.Kind == graph.EdgeSpawns, e.Kind == graph.EdgeTests:
+			require.True(t, r.store.RemoveEdge(e.From, e.To, e.Kind))
+			if e.From == double {
+				wrong := *e
+				wrong.To = "repo/methods.go::Box"
+				r.store.AddBatch(nil, []*graph.Edge{&wrong})
+			}
+		}
+	}
+	r.requireEdge(double + " -member_of-> repo/methods.go::Box")
+	require.False(t, slices.ContainsFunc(r.edges(), func(e string) bool {
+		return strings.HasPrefix(e, area+" -member_of->") || strings.HasPrefix(e, box+" -implements->")
+	}))
+
+	last := extractorRestateVersions["go"]
+	extractorRestateVersions["go"] = extractorVersions["go"]
+	t.Cleanup(func() { extractorRestateVersions["go"] = last })
+	state, found, err := r.store.GetRepoIndexState("repo")
+	require.NoError(t, err)
+	require.True(t, found)
+	older := extractorVersionsSnapshot()
+	older["go"]--
+	encoded, err := json.Marshal(older)
+	require.NoError(t, err)
+	state.ExtractorVersions = string(encoded)
+	require.NoError(t, r.store.SetRepoIndexState(state))
+
+	prior := r.mi.GetIndexer("repo").FileMtimes()
+	r.open()
+	_, err = r.mi.ReconcileRepoCtx(t.Context(), r.entry(), prior)
+	require.NoError(t, err)
+	require.Equal(t, want, r.edges())
+}
+
+// Saves in a linked worktree, which write a layer over the shared index: the
+// type's file, a method's file and the interface's file in turn.
 func TestWorktreeSaveKeepsTheLinksBetweenATypeAndItsMethods(t *testing.T) {
 	const dir = "pkg/shapes/"
 	files := linkFiles(dir)

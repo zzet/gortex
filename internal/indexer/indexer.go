@@ -8552,6 +8552,12 @@ func (idx *Indexer) incrementalReindexPathsMode(
 	if err := idx.batchRefusal(); err != nil {
 		return nil, err
 	}
+	if len(extractorRestateLangs) > 0 {
+		// The rows inferred from the restated files are inferred again too:
+		// unchanged declarations do not show that the stored ones are right.
+		invalidation.HierarchyUnchanged = nil
+		invalidation.Flags |= DerivedInvalidatesDeclarations | DerivedInvalidatesTests
+	}
 	finalizeTiming := idx.startReconcilePhase(idx.logger, idx.repoPrefix, "contracts_and_metadata",
 		zap.Int("manifest_files", len(manifestFiles)), zap.Int("reparsed_files", len(reparsedFiles)))
 	defer finalizeTiming.abort()

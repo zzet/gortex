@@ -140,8 +140,9 @@ func (idx *Indexer) prefixedGoTypes(nodes []*graph.Node) []*graph.Node {
 }
 
 // linksToAddedTypes moves the member_of links that wait on the extractor's
-// target in the other files of a package to the type the batch adds there. It lists the repository's file paths, so it runs only for a
-// batch that adds a Go type.
+// target in the other files of a package to the type the batch adds there. It
+// lists the repository's file paths, so it runs only for a batch that adds a
+// Go type.
 func (o *goTypeOwners) linksToAddedTypes() []graph.EdgeReindex {
 	byDir := make(map[string][]*graph.Node)
 	repoSet := make(map[string]struct{})
