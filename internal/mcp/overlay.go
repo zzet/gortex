@@ -457,7 +457,9 @@ func (s *Server) wrapToolHandlerMode(h mcpserver.ToolHandlerFunc, injectOverlay 
 		if view != nil && len(view.pendingGraphProjectionKeys) > 0 {
 			ctx = withRequestProjectionFacts(ctx)
 		}
-		res, hErr := s.invokeAcknowledgedLeaf(ctx, req, h)
+		walkCtx, refuseParked := withFreshImpactWalks(ctx, legacyName, req, freshness)
+		res, hErr := s.invokeAcknowledgedLeaf(walkCtx, req, h)
+		res = refuseParked(res, hErr)
 		// A refusal carries no answer to tear, so it stands. Audited reads
 		// with a projection allowance are checked later, once their own
 		// ownership checks have passed (below).

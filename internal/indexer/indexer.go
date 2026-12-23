@@ -72,6 +72,12 @@ type IndexResult struct {
 	// before evicting its files; only this pass's own derived catch-up uses it.
 	capabilityPrior *capabilityPrior
 	derivedWAL      *derivedPatchWAL
+	// A point attempt's catch-up state (catchup_carry.go): parked for a later
+	// hold, body overtaken by a queued newer edit before its version check,
+	// and the bounded-pass verdict including the earlier holds'.
+	catchupParked bool
+	bodyOvertaken bool
+	catchupFanout DerivedFanoutCompleteness
 	// StaleFileCount is the number of files that were actually
 	// re-indexed in this pass (only populated by IncrementalReindexPaths
 	// — full-index passes treat every file as stale and would
@@ -758,7 +764,9 @@ type Indexer struct {
 	lastRepoCounts atomic.Pointer[repoCountSnapshot]
 	// capabilityPriorPending collects, during one incremental mutation, the
 	// capability state of the files it evicts (see capabilityPrior).
-	capabilityPriorMu      sync.Mutex
+	capabilityPriorMu sync.Mutex
+	// catchup is the resolver and derived tail a watcher hold left behind.
+	catchup                catchupCarry
 	capabilityPriorPending *capabilityPrior
 
 	// skipResolveInDeferred, when set, makes RunDeferredPasses skip the
@@ -3070,6 +3078,7 @@ func (idx *Indexer) IndexCtx(ctx context.Context, root string) (*IndexResult, er
 
 		finishTopologyMutation := reach.BeginTopologyMutation(current.graph)
 		defer finishTopologyMutation(true)
+		current.finishParkedCatchup() // the rebuild replaces the rows it was planned for
 
 		var rawErr error
 		result, rawErr = current.indexCtxRaw(ctx, root)
@@ -6476,6 +6485,9 @@ func (idx *Indexer) indexFile(
 	// the fileMtimes map and IsStale / TrackedFileState all key on the
 	// slash form.
 	fallbackObservation.next(patchMtimes)
+	if markerBatch != nil {
+		markerBatch.bodyRead = readVersion
+	}
 	if !idx.recordFileReadVersion(mtimeKey, absPath, readVersion) {
 		return idx.fileIndexFailureError(absPath)
 	}
@@ -8003,6 +8015,12 @@ type incrementalPathMode struct {
 	relationsRead          *relationsReadFrontier // optional point-only validated read coverage
 	onRelations            func(bool)             // file publication complete; true means the owned rebind was refused
 	onRepairedFiles        func(absPaths []string, all bool)
+	// hold lets a watcher point attempt park its catch-up (catchup_carry.go);
+	// nil runs it to the end. carried and overtaken are its per-apply halves:
+	// the parked evidence this apply joins, and whether a newer edit is queued.
+	hold      *catchupHold
+	carried   *reparsePendingEnrichmentBatch
+	overtaken func() bool
 }
 
 // indexedFilesAbsentFromDisk returns the repo-relative keys of files the graph

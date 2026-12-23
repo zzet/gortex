@@ -29,16 +29,17 @@ func RemoveEdgesExact(store Store, edges []*Edge) int {
 	return removed
 }
 
-// DataflowRemovalFiles returns the recording files of edges when all of them
-// are dataflow edges. Removing one leaves nothing to resolve: no name is bound
-// through it, and its recording file is the whole change. A mutation receipt
-// can therefore describe the removal exactly instead of being voided.
-func DataflowRemovalFiles(edges []*Edge) (files []string, only bool) {
+// SelfContainedRemovalFiles returns the recording files of edges when each is a
+// dataflow edge or has a source that is no node. Removing one leaves nothing to
+// resolve: no name is bound to it or through it, and its recording file is the
+// whole change. A mutation receipt can therefore describe the removal exactly
+// instead of being voided.
+func SelfContainedRemovalFiles(edges []*Edge) (files []string, only bool) {
 	for _, edge := range edges {
 		if edge == nil {
 			continue
 		}
-		if !IsDataflowKind(edge.Kind) || edge.FilePath == "" {
+		if edge.FilePath == "" || (!IsDataflowKind(edge.Kind) && !DetachedEdgeSource(edge.From)) {
 			return nil, false
 		}
 		if !slices.Contains(files, edge.FilePath) {
@@ -59,7 +60,7 @@ func (g *Graph) RemoveEdgesExact(edges []*Edge) int {
 	if receiptActive {
 		defer g.endReceiptMutation()
 	}
-	if files, only := DataflowRemovalFiles(edges); only {
+	if files, only := SelfContainedRemovalFiles(edges); only {
 		g.recordChangedFilesForReceipts(files)
 	} else {
 		g.markMutationReceiptsIncomplete()
