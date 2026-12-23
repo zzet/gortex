@@ -53,6 +53,17 @@ func fixtureDirInRepo(t *testing.T, srv *Server) string {
 // server's indexed root and returns the absolute path. Tests register a
 // KindFile node pointing at the returned path so the engine can find and
 // parse it.
+func writeTempGoFile(t *testing.T, srv *Server, name, src string) string {
+	t.Helper()
+	dir := fixtureDirInRepo(t, srv)
+	abs := filepath.Join(dir, name)
+	if err := os.WriteFile(abs, []byte(src), 0o644); err != nil {
+		t.Fatalf("write fixture: %v", err)
+	}
+	seedTestFileMeta(t, srv.graph, "", abs, src)
+	return abs
+}
+
 func seedTestFileMeta(t *testing.T, store graph.Store, repoPrefix, filePath, src string) {
 	t.Helper()
 	fw, ok := store.(graph.FileMetaWriter)

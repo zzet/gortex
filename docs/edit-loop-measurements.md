@@ -417,6 +417,21 @@ status collection call or I/O; the new MCP block does not call the daemon's
 file-size/WAL-index collection path. Other daemon storage/status fields keep
 their existing semantics.
 
+### View build receipts
+
+In `gortex daemon status`, the holder's priority describes the work that
+started the cycle. A queued background cycle can receive interactive admission
+without becoming an edit. In JSON, `build_lane.recent_attempts` shows the original
+priority and any promotion. A yield request identifies a waiter, not a grant:
+the waiter can still cancel. A published payload is not necessarily the routed
+view. Compare its generation with `route_commit` and `route_dirty`.
+
+`storage.freelist` reports the last successful main-file free-space sample
+from compaction statistics or incremental vacuum. Check `sampled_at_unix_ms`
+before interpreting `bytes`. Status never requests a sample. If maintenance
+has not sampled the store since it opened, the field is absent and text shows
+`unknown`, not zero. WAL resets and physical WAL shrinkage are separate.
+
 ### Background write bound
 
 Outside an edit session, a background writer (resolve, deferred passes, cold

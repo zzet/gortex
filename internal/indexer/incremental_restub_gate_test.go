@@ -115,7 +115,7 @@ func TestRestubFrontierRestubsLineShiftedNodeID(t *testing.T) {
 
 	st, carried := runRestubStage(t, prior, fresh, nil, []*graph.Edge{edge}, true)
 
-	assert.Equal(t, 1, st.restubWrites("Owner.member"),
+	assert.Equal(t, 1, st.restubWrites("*.Owner.member"),
 		"an in-edge pointing at a node id the reparse did not reproduce must be restubbed")
 	assert.Empty(t, carried)
 }

@@ -78,6 +78,7 @@ type repositoryUntrackState struct {
 	parkedGoCalls    []graph.EdgeIdentity
 
 	indexerClosed   bool
+	replacedSettled bool
 	payloadPurged   bool
 	vectorPublished bool
 	configFinalized bool
@@ -3704,9 +3705,8 @@ func (mi *MultiIndexer) indexRepoRaw(repoPrefix string, reporter progress.Report
 	if err := idx.beginRepoReplacement(withReplacementIndex(context.Background()), mi.graph); err != nil {
 		return nil, err
 	}
-	restubGoModuleRepoIncoming(mi.graph, repoPrefix)
 	if _, _, err := evictRepoCurrentGeneration(mi.graph, repoPrefix); err != nil {
-		return nil, err
+		return nil, idx.rebindAfterFailedReplacement(err)
 	}
 	killpoint.Reached("indexrepo_evicted")
 	inStructuralReplaceWindow("repository", []string{repoPrefix})
@@ -4666,6 +4666,9 @@ func (mi *MultiIndexer) ReconcileRepoCtx(ctx context.Context, entry config.RepoE
 	entryCopy := entry
 	mi.applyRepoSlugGrants(idx, &entryCopy, cfg, prefix, absPath)
 	idx.SetRootPath(absPath)
+	// The project name shapes every symbol's search text. Only a whole index
+	// detects it, and a restored repository does not run one.
+	idx.projectName = search.DetectProjectName(absPath)
 	idx.SetFileMtimes(priorMtimes)
 	if store, ok := mi.graph.(*store_sqlite.Store); ok {
 		idx.warmupWriteBoundary = func() error { return awaitWarmupWAL(store, ctx) }
