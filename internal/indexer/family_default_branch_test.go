@@ -9,6 +9,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/zzet/gortex/internal/config"
+	"github.com/zzet/gortex/internal/gitstate"
 )
 
 // setOriginHEAD records origin/HEAD -> origin/<branch> in repo, which is how a
@@ -43,6 +44,11 @@ func TestFirstAdmissionPrefersTheDefaultBranchCheckout(t *testing.T) {
 		git(repo, "worktree", "add", "-q", feature, "feature")
 		return layout{defaultRoot: mainWT, featureRoot: feature}
 	}
+	bareRootLayout := func(t *testing.T, f *lifecycleFixture) layout {
+		roots := bareLayout(t, f)
+		_, roots.defaultRoot = gitstate.CheckoutHEADRef(roots.defaultRoot)
+		return roots
+	}
 	seed := func(t *testing.T, f *lifecycleFixture) { require.NoError(t, f.lc.Seed(context.Background())) }
 	reload := func(t *testing.T, f *lifecycleFixture) {
 		_, err := f.lc.ApplyReload(context.Background())
@@ -58,6 +64,7 @@ func TestFirstAdmissionPrefersTheDefaultBranchCheckout(t *testing.T) {
 		{name: "boot over origin HEAD", build: originLayout("dfl-boot", true), admit: seed, defaultPrimary: true},
 		{name: "reload over origin HEAD", build: originLayout("dfl-reload", true), admit: reload, defaultPrimary: true},
 		{name: "boot over bare HEAD", build: bareLayout, admit: seed, defaultPrimary: true},
+		{name: "reload over a configured bare repository", build: bareRootLayout, admit: reload, defaultPrimary: true},
 		{name: "unknown default keeps configuration order", build: originLayout("dfl-unknown", false), admit: seed},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

@@ -53,6 +53,10 @@ var (
 	trackFamilyOverviewFn    = trackedFamilyOverview
 )
 
+// trackFamilyOverviewTimeout bounds the family listing a finished track reads
+// for its primary-branch warning.
+const trackFamilyOverviewTimeout = 2 * time.Second
+
 // trackPollInterval is how often --wait re-queries the daemon. A package var so
 // tests can drop it to a sub-millisecond tick instead of waiting whole seconds.
 var trackPollInterval = time.Second
@@ -620,9 +624,18 @@ func notifyDaemonTrack(absPath, name string, deadline time.Time) error {
 }
 
 // trackedFamilyOverview reads the tracked checkout's family from the daemon,
-// the same listing `gortex repos families --family <path>` renders.
+// the same listing `gortex repos families --family <path>` renders. It serves
+// only a warning, so it neither waits for a loading repository nor outlasts
+// trackFamilyOverviewTimeout.
 func trackedFamilyOverview(absPath string) (json.RawMessage, error) {
-	return checkoutsDaemonTool(absPath, "list_checkouts", map[string]any{"family": absPath})
+	exec, err := resolveExecutorWithToolSurface(checkoutsRelayPath(absPath), cliLegacyToolSurface, cliLegacyToolMode, io.Discard)
+	if err != nil {
+		return nil, err
+	}
+	defer exec.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), trackFamilyOverviewTimeout)
+	defer cancel()
+	return exec.CallTool(ctx, "list_checkouts", map[string]any{"family": absPath})
 }
 
 // emitPrimaryBranchWarning tells the user, after a track, that the family's

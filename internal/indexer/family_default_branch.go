@@ -32,6 +32,11 @@ func orderDefaultBranchFirst(entries []config.RepoEntry) []config.RepoEntry {
 	members := make(map[string]int, len(entries))
 	for i, entry := range entries {
 		head, common := gitstate.CheckoutHEADRef(entry.Path)
+		if common == "" && gitstate.IsBareGitDir(entry.Path) {
+			// A configured bare repository is tracked as the worktree of its
+			// HEAD branch.
+			head, common = gitstate.DefaultBranchRef(entry.Path), entry.Path
+		}
 		if common == "" {
 			continue
 		}
