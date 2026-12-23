@@ -1072,6 +1072,7 @@ func (idx *Indexer) commitIncrementalStages(
 	}
 	for _, stage := range structural {
 		applyResolvedOutEdgesFromView(stage.result.Edges, stage.reuse, existing)
+		keepMethodOwners(stage.result.Edges, stage.reuse, func([]string) map[string]struct{} { return existing })
 		if !idx.deferGlobalPasses.Load() {
 			stage.abSnap = snapshotAffectedByFromView(stage.priorNodes, view)
 		}
@@ -1084,6 +1085,7 @@ func (idx *Indexer) commitIncrementalStages(
 			stage.metadataOnly = false
 			structural = append(structural, stage)
 			applyResolvedOutEdgesFromView(stage.result.Edges, stage.reuse, existing)
+			keepMethodOwners(stage.result.Edges, stage.reuse, func([]string) map[string]struct{} { return existing })
 			if !idx.deferGlobalPasses.Load() {
 				stage.abSnap = snapshotAffectedByFromView(stage.priorNodes, view)
 			}
@@ -1454,6 +1456,7 @@ func (idx *Indexer) commitStructuralIncrementalBatch(
 		idx.bindingWriteErr = err
 		return
 	}
+	markerBatch.recordMethodOwners(moves)
 	if markerBatch != nil {
 		if len(npmConsumers) > 0 {
 			markerBatch.npmConsumerFiles = appendUniqueSorted(markerBatch.npmConsumerFiles, npmConsumers...)
@@ -2208,6 +2211,12 @@ func planIncomingRestub(
 	var carried []*graph.Edge
 	var renamedCallerSet map[string]struct{}
 	carriedSeen := make(map[*graph.Edge]struct{})
+	var freshNodes []*graph.Node
+	for _, stage := range stages {
+		freshNodes = append(freshNodes, extractionNodes(stage.result)...)
+	}
+	typeOwners := newGoTypeOwners(g, evicted, freshNodes)
+	reindexes = append(reindexes, typeOwners.linksToAddedTypes()...)
 	frontiers := make([]restubFrontier, len(stages))
 	for i, stage := range stages {
 		frontier := restubFrontierForStage(stage, view)
@@ -2415,10 +2424,32 @@ func planIncomingRestub(
 					}
 					continue
 				}
-				if edge == nil || !graph.IsResolvableRefEdge(edge.Kind) || graph.IsUnresolvedTarget(edge.To) {
+				if edge == nil || graph.IsUnresolvedTarget(edge.To) {
 					continue
 				}
 				if _, sourceEvicted := evicted[edge.From]; sourceEvicted {
+					continue
+				}
+				if graph.EdgeKeptByOtherFile(edge.Kind) {
+					// Derived from the other file and the identity alone, so
+					// it holds while the identity does, whatever its contract.
+					// A tests edge follows its call instead: when that is
+					// decided again, so is the edge.
+					if _, survives := frontier.survivingIDs[node.ID]; survives {
+						if _, duplicate := carriedSeen[edge]; !duplicate && (edge.Kind != graph.EdgeTests || !restub) {
+							carriedSeen[edge] = struct{}{}
+							carried = append(carried, edge)
+						}
+						continue
+					}
+					move, park := linkOffLostTarget(edge, node, typeOwners)
+					if move != nil {
+						reindexes = append(reindexes, *move)
+					}
+					if !park {
+						continue
+					}
+				} else if !graph.IsResolvableRefEdge(edge.Kind) {
 					continue
 				}
 				oldTo := edge.To
@@ -2470,6 +2501,7 @@ func planIncomingRestub(
 
 // applyRestubMoves parks the references a restub planned.
 func applyRestubMoves(g graph.Store, moves []graph.EdgeReindex, markerBatch *reparsePendingEnrichmentBatch) {
+	markerBatch.recordMethodOwners(moves)
 	markerBatch.recordDropped(graph.ApplyEdgeReindexes(g, moves))
 	recordParkedReferences(g, moves)
 }
@@ -3621,6 +3653,9 @@ func (idx *Indexer) evictDeletedFilesBatchedWithCallers(
 			if markerBatch != nil {
 				markerBatch.renamedRequireCallers = appendUniqueSorted(markerBatch.renamedRequireCallers, batchRenamed...)
 			}
+		}
+		if markerBatch != nil {
+			plan.TypeIDs = appendUniqueSorted(plan.TypeIDs, markerBatch.methodOwners...)
 		}
 		idx.deleteEnrichmentByNodeIDs(nodeIDs)
 		// Canonical FTS lifetime is decided with its owners in the backend.

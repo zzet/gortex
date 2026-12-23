@@ -131,6 +131,12 @@ func TestParkedCatchupWritesReboundFacts(t *testing.T) {
 func TestDerivedRowsSurviveJoinedSaves(t *testing.T) {
 	comment := func(n int) string { return derivedRowsBox + fmt.Sprintf("\n// note %d\n", n) }
 	shifted := "// moved down\n" + derivedRowsBox
+	twice := "// moved\n// further\n// down\n" + derivedRowsBox
+	body := func(box string) string { return strings.Replace(box, "return b.n", "return b.n + 1", 1) }
+	// Another type of the same shape above Box.
+	joined := func(box string) string {
+		return strings.Replace(box, "type Box struct", "type Crate struct{ Base }\n\nfunc (Crate) Area() int { return 3 }\n\ntype Box struct", 1)
+	}
 	extra := derivedRowsFiles()["extra.go"]
 	// Passed by name, handle is also a plain read on the registration's line.
 	byName := strings.Replace(derivedRowsBox, "fn := handle\n	register(fn)", "register(handle)", 1)
@@ -147,6 +153,13 @@ func TestDerivedRowsSurviveJoinedSaves(t *testing.T) {
 		"callback moves into the call and back":          {saves: []save{{"box.go", byName}, {"box.go", derivedRowsBox}}},
 		"two comments":                                   {saves: []save{{"box.go", comment(1)}, {"box.go", comment(2)}}},
 		"three comments":                                 {saves: []save{{"box.go", comment(1)}, {"box.go", shifted}, {"box.go", comment(3)}}},
+		"moved twice":                                    {saves: []save{{"box.go", shifted}, {"box.go", twice}}},
+		"moved and back":                                 {saves: []save{{"box.go", shifted}, {"box.go", derivedRowsBox}}},
+		"moved, then a body changed":                     {saves: []save{{"box.go", shifted}, {"box.go", body(shifted)}}},
+		"moved, then moved with a body changed":          {saves: []save{{"box.go", shifted}, {"box.go", body(twice)}}},
+		"a body changed, then moved":                     {saves: []save{{"box.go", body(derivedRowsBox)}, {"box.go", body(twice)}}},
+		"moved, then a type added above":                 {saves: []save{{"box.go", shifted}, {"box.go", joined(shifted)}}},
+		"a type added above, then moved":                 {saves: []save{{"box.go", joined(derivedRowsBox)}, {"box.go", joined(twice)}}},
 		"two files":                                      {saves: []save{{"box.go", comment(1)}, {"extra.go", extra + "\n// note\n"}}},
 		"second removes a method": {saves: []save{{"box.go", comment(1)}, {"box.go", `package sample
 
