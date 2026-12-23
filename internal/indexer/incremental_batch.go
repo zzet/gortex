@@ -1749,12 +1749,10 @@ func restubFrontierForStage(
 	if len(priorShapes) == 0 {
 		return restubFrontier{conservative: true, survivingIDs: survivingIDs}
 	}
-	fresh := semanticShapeSet(
-		stage.result.Nodes,
-		symbolShapeAdjacencyFromExtraction(stage.result.Nodes, stage.result.Edges),
-	)
+	nodes, edges := storedExtractionIdentities(stage.result.Nodes, stage.result.Edges)
+	fresh := semanticShapeSet(nodes, symbolShapeAdjacencyFromExtraction(nodes, edges))
 	priorVisibility := visibilityByStableKey(stage.priorNodes)
-	freshVisibility := visibilityByStableKey(stage.result.Nodes)
+	freshVisibility := visibilityByStableKey(nodes)
 
 	changedNames := make(map[string]struct{})
 	for _, key := range semanticShapeDelta(priorShapes, fresh) {
@@ -3156,43 +3154,8 @@ func affectedByDeltaFromExtraction(
 	if snap == nil {
 		return nil
 	}
-	adj := symbolShapeAdjacency{
-		inEdges:  make(map[string][]*graph.Edge),
-		outEdges: make(map[string][]*graph.Edge),
-		nodes:    make(map[string]*graph.Node, len(nodes)),
-	}
-	for _, node := range nodes {
-		if node != nil {
-			adj.nodes[node.ID] = node
-		}
-	}
-	for _, edge := range edges {
-		if edge == nil {
-			continue
-		}
-		adj.outEdges[edge.From] = append(adj.outEdges[edge.From], edge)
-		adj.inEdges[edge.To] = append(adj.inEdges[edge.To], edge)
-	}
-	current := make(map[string]symbolShape)
-	for _, node := range nodes {
-		if node == nil || node.Name == "" || !graph.IsReferenceableSymbol(node.Kind) {
-			continue
-		}
-		key := stableSymbolKey(node)
-		shape := current[key]
-		shape.kind = node.Kind
-		shape.shape += symbolShapeFromAdjacency(node, adj) + "\n"
-		current[key] = shape
-	}
-	var delta []string
-	for key, old := range snap.symbols {
-		fresh, exists := current[key]
-		if !exists || fresh.kind != old.kind || fresh.shape != old.shape {
-			delta = append(delta, key)
-		}
-	}
-	sort.Strings(delta)
-	return delta
+	nodes, edges = storedExtractionIdentities(nodes, edges)
+	return semanticShapeDelta(snap.symbols, semanticShapeSet(nodes, symbolShapeAdjacencyFromExtraction(nodes, edges)))
 }
 
 // affectedByBatchPlan is the file set one affected-by pass will re-resolve,
@@ -3443,16 +3406,30 @@ func (idx *Indexer) executeAffectedByPlan(plan affectedByBatchPlan) *resolver.Re
 	if len(plan.files) == 0 {
 		return nil
 	}
-	idx.observeIncrementalCatchup("affected_by", plan.files)
+	stats := idx.rebindAffectedFiles(plan.files)
+	idx.synthesizeAffectedExternalCalls(plan.files)
+	return stats
+}
+
+func (idx *Indexer) rebindAffectedFiles(files []string) *resolver.ResolveStats {
+	idx.observeIncrementalCatchup("affected_by", files)
 	// The affected files are referrers of the changed declarations: their own
 	// references re-bind, while the references parked on the names they
 	// declare did not move (ResolveFilesOutgoing).
-	stats := idx.resolver.ResolveFilesOutgoing(plan.files)
+	stats := idx.resolver.ResolveFilesOutgoing(files)
 	// A changed contract moved the referrers' arguments back to the callee
 	// (argOfIntoSurvivingOwner); map them onto its current parameters.
-	idx.materializeDataflowParamsForFiles(plan.files)
-	resolver.SynthesizeExternalCallsForFiles(idx.graph, idx.externalCallSynthesisEnabled(), plan.files)
+	idx.materializeDataflowParamsForFiles(files)
 	return stats
+}
+
+func (idx *Indexer) synthesizeAffectedExternalCalls(files []string) {
+	started := time.Now()
+	landed := resolver.SynthesizeExternalCallsForFiles(idx.graph, idx.externalCallSynthesisEnabled(), files)
+	if ce := idx.logger.Check(zap.DebugLevel, "indexer: external calls of dependent files"); ce != nil {
+		ce.Write(zap.String("repo", idx.repoPrefix), zap.Int("files", len(files)),
+			zap.Int("landed", landed), zap.Duration("elapsed", time.Since(started)))
+	}
 }
 
 func (idx *Indexer) reresolveAffectedByStages(stages []*incrementalBatchStage) *resolver.ResolveStats {

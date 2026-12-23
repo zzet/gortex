@@ -473,6 +473,9 @@ func (mi *MultiIndexer) newPerRepoIndexerGuardedWithMode(
 	idx.repositoryMutationOwner = mi
 	idx.installGoResolverContext()
 	if idx.resolver != nil {
+		if mi.logger != nil && mi.logger.Core().Enabled(zap.DebugLevel) {
+			idx.SetResolverLogger(mi.logger)
+		}
 		idx.resolver.SetRetryStateBridge(
 			mi.takePendingMasterRetry,
 			mi.savePendingMasterRetry,
@@ -4091,7 +4094,7 @@ func (mi *MultiIndexer) publishIncrementalRepoMetadata(repoPrefix string, idx *I
 // Derived invalidations run once after both binding layers are current.
 func (mi *MultiIndexer) startRepoCatchup(repoPrefix string, idx *Indexer, work *catchupWork) *catchupRun {
 	result, mode := work.result, &work.mode
-	tail := mi.planIncrementalRepoResolution(repoPrefix, result, work.receipt, work.batch, mode.exactPointSemantic)
+	tail := mi.planIncrementalRepoResolution(repoPrefix, result, work.receipt, work.batch, mode.exactPointSemantic, len(work.bodies) > 0)
 	run := &catchupRun{work: work, steps: tail.steps}
 	run.steps = append(run.steps, func() {
 		// Module changes and full retracks may rebind edges outside the frontier.

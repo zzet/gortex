@@ -104,9 +104,9 @@ func builderWildcardReExportsMoved(fileNode *graph.Node, baseOut []*graph.Edge, 
 
 // storedExtractionIdentities is an extraction as a graph store holds it: one
 // node per id and one edge per logical edge identity (from, to, kind, file,
-// line), the later write replacing the earlier one, which is what both the
-// SQLite store and the in-memory graph do on a re-add. The target-side shapes
-// must be computed from that, because the layer-below shapes they are compared
+// line). The later one is kept, as the in-memory graph does; the SQLite store
+// keeps the first edge, so nothing compared may depend on what tells two such
+// edges apart. The target-side shapes must be computed from that, because the layer-below shapes they are compared
 // with were: an extraction that emits two edges with one identity — the two
 // `returns string` edges of `(ref, commit string, err error)`, both on the
 // signature's line — or two nodes with one id would otherwise differ from the
