@@ -214,8 +214,10 @@ func (idx *Indexer) runIncrementalResolutionCatchup(
 	idx.observeIncrementalCatchup("resolve", files)
 	resolve := batch.publicationStamps().beginPatchLap(patchResolve)
 	resolveRefused := false
+	var rebound []string
 	idx.resolveWithDeferredEvidence(batch, func() {
 		stats := resolveFiles(files)
+		rebound = idx.reboundFactFiles(stats)
 		batch.recordResolveStats(stats)
 		if stats != nil && (stats.WriteRefused || len(stats.DroppedFiles) > 0) {
 			resolveRefused = true
@@ -226,7 +228,9 @@ func (idx *Indexer) runIncrementalResolutionCatchup(
 	affected := batch.deferredAffectedPlan()
 	factFiles := appendUniqueSorted(files, affected.files...)
 	if resolveRefused {
-		return factFiles, true
+		// The retry sees the rebound references as bound, so it must be told
+		// whose facts are still to write.
+		return appendUniqueSorted(factFiles, rebound...), true
 	}
 
 	// Measure this concrete follow-up block, not a gap inferred between two
@@ -242,9 +246,10 @@ func (idx *Indexer) runIncrementalResolutionCatchup(
 	// Facts are rebuilt once, after both resolver frontiers are current. This
 	// avoids one delete/set transaction per structural chunk and also ensures an
 	// affected caller that degraded to a stub drops its stale durable fact.
-	idx.observeIncrementalCatchup("ref_facts", factFiles)
-	if !idx.persistRefFactsAndCertify(factFiles, batch, canCertify && !writeRefused) {
-		idx.persistRefFactsForFiles(factFiles)
+	persisted := appendUniqueSorted(factFiles, rebound...)
+	idx.observeIncrementalCatchup("ref_facts", persisted)
+	if !idx.persistRefFactsAndCertify(persisted, batch, canCertify && !writeRefused) {
+		idx.persistRefFactsForFiles(persisted)
 	}
 	bookkeeping.end()
 	return factFiles, writeRefused
@@ -850,6 +855,7 @@ func (idx *Indexer) incrementalWatcherPaths(root string, paths []string, mode in
 			names := mode.publication.beginPatchLap(patchResolve)
 			nameStats := idx.resolveReceiptNames(vanished)
 			batch.recordResolveStats(nameStats)
+			idx.persistRefFactsForFiles(idx.reboundFactFiles(nameStats))
 			if nameStats != nil && (nameStats.WriteRefused || len(nameStats.DroppedFiles) > 0) {
 				namesWriteRefused = true
 			}
@@ -1515,6 +1521,9 @@ func (mi *MultiIndexer) resolveIncrementalRepoMutationMode(
 			names := batch.publicationStamps().beginPatchLap(patchResolve)
 			nameStats := mi.runMasterResolveNamesForRepo(repoPrefix, vanished)
 			recordStats(nameStats)
+			if idx != nil {
+				idx.persistRefFactsForFiles(idx.reboundFactFiles(nameStats))
+			}
 			if nameStats != nil && (nameStats.WriteRefused || len(nameStats.DroppedFiles) > 0) {
 				namesWriteRefused = true
 			}
