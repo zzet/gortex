@@ -1683,11 +1683,13 @@ func (idx *Indexer) runDeferredEnrichErr(ctx context.Context, startup bool) (err
 	// reparsedThisRun covers a scoped incremental re-parse that dropped only the
 	// changed files' edges. Either forces the pass; the provider re-hovers only
 	// the freshly-unstamped nodes, so a scoped force stays bounded to those files.
+	// An owed pass is forced too: the re-parse it follows may have happened in
+	// an earlier run, after the one the persisted marker records.
 	opts := semantic.EnrichOptions{
 		RepoState: map[string]semantic.RepoEnrichState{
 			idx.repoPrefix: {
 				SHA: sha, Dirty: dirty,
-				Force: idx.fullReindexed.Load() || idx.reparsedThisRun.Load(),
+				Force: idx.fullReindexed.Load() || idx.reparsedThisRun.Load() || idx.owesFullEnrich(),
 				// A scoped re-parse either stamps its file on the per-file
 				// ledger, which no earlier point covers, or re-enriches it
 				// in place and clears the marker, which raises the latch
@@ -1801,7 +1803,12 @@ func (idx *Indexer) MaybeSeedPendingEnrich() bool {
 		return false
 	}
 	if idx.pendingEnrich.Load() {
-		// This run's re-indexing work already armed the gate.
+		// This run's re-indexing work already armed the gate. An owed
+		// whole-repository pass covers the files it queued as well; their
+		// file form would leave it owed.
+		if idx.owesFullEnrich() {
+			idx.markPendingEnrichFull()
+		}
 		return true
 	}
 	if os.Getenv("GORTEX_WARMUP_FORCE_ENRICH") == "1" {
@@ -5034,18 +5041,7 @@ func (idx *Indexer) indexCtxRaw(ctx context.Context, root string) (result *Index
 			// Flush the chunk to disk through the same explicit caps as the
 			// admitted whole-repository shadow. Node and edge buffers never
 			// overlap, and compact sidecars drain independently afterwards.
-			bl.BeginBulkLoad()
-			const (
-				streamPersistRows  = 8192
-				streamPersistBytes = 16 << 20
-			)
-			for nodes := range chunkShadow.DrainNodeBatches(streamPersistRows, streamPersistBytes) {
-				streamingDisk.AddBatch(nodes, nil)
-			}
-			for edges := range chunkShadow.DrainEdgeBatches(streamPersistRows, streamPersistBytes) {
-				streamingDisk.AddBatch(nil, edges)
-			}
-			if err := bl.FlushBulk(); err != nil {
+			if err := idx.flushStreamingChunk(bl, chunkShadow, streamingDisk); err != nil {
 				return nil, fmt.Errorf("indexer: streaming-flush chunk %d..%d: %w", chunkStart, chunkEnd, err)
 			}
 			if err := persistShadowCompactSidecarChunk(
@@ -5960,6 +5956,7 @@ func (idx *Indexer) indexFile(
 		idx.noteStdlibStubCandidates(nil, graphPath, legacyPath)
 		if len(legacyIDs) == 0 {
 			idx.graph.EvictFile(graphPath)
+			evictDetachedRecordedEdges(idx.graph, []string{graphPath})
 		} else {
 			idx.evictFileIdentities([]string{graphPath}, legacyIDs, []string{legacyPath})
 		}
@@ -8600,6 +8597,19 @@ func (idx *Indexer) incrementalReindexPathsMode(
 		idx.forcedReparse = forced
 		defer func() { idx.forcedReparse = prior }()
 	}
+	// Re-deriving a file drops the links a semantic provider confirmed or added
+	// to it, and only the whole-repository pass writes all of those again (the
+	// Go file form writes variable types only). Owe that pass before the first
+	// file is replaced: after a stop the next start finds the replaced files
+	// current and would order nothing.
+	enrichedLangs := idx.enrichedLangs(extractorStaleLangs)
+	enriched := func(path string) bool { return idx.extractorLangStale(enrichedLangs, path) }
+	newlyOwed := false
+	if slices.ContainsFunc(sourceStaleFiles, enriched) {
+		if newlyOwed, err = idx.oweFullEnrich(); err != nil {
+			return nil, err
+		}
+	}
 	invalidation, reparsedFiles, failedFiles, versionChangedFiles := idx.reindexIncrementalFilesBatched(
 		sourceStaleFiles, deletedFiles, markerBatch, mode.surfaceFirstVersionChange,
 	)
@@ -8766,8 +8776,16 @@ func (idx *Indexer) incrementalReindexPathsMode(
 	// frontier. runDeferredEnrich partitions surviving files by language in one
 	// read; deleted files need no provider call after their graph state is evicted.
 	// A partial pass never publishes or requires a whole-repository marker.
-	if len(staleFiles) > 0 || len(deletedFiles) > 0 {
+	// Files re-derived for a new extractor version need the whole-repository
+	// pass instead. When none was, every file kept its links.
+	switch {
+	case slices.ContainsFunc(reparsedFiles, enriched):
+		idx.markPendingEnrichFull()
+	case len(staleFiles) > 0 || len(deletedFiles) > 0:
 		idx.markPendingEnrichFiles(invalidation.Files)
+		if newlyOwed {
+			idx.clearDeferredPass(graph.DeferredPassEnrich)
+		}
 	}
 	if len(failedFiles) == 0 && !idx.hasStaleGeneratedParserProjections() {
 		idx.persistExtractorVersion("c")
