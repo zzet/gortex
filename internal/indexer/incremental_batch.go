@@ -2195,8 +2195,10 @@ func planIncomingRestub(
 	var carried []*graph.Edge
 	var renamedCallerSet map[string]struct{}
 	carriedSeen := make(map[*graph.Edge]struct{})
-	for _, stage := range stages {
+	frontiers := make([]restubFrontier, len(stages))
+	for i, stage := range stages {
 		frontier := restubFrontierForStage(stage, view)
+		frontiers[i] = frontier
 		// A skipped parse says nothing about the exports: restub as for
 		// any other language and keep the callers' facts.
 		jsModule := closureJSTSPath(stage.graphPath) && !parseSkipped(extractionNodes(stage.result))
@@ -2449,6 +2451,7 @@ func planIncomingRestub(
 	if len(renamedCallerSet) > 0 {
 		renamedCallers = sortedStringKeys(renamedCallerSet)
 	}
+	carried = dataflowOffLostTargets(carried, stages, frontiers, evicted)
 	return mergeCarriedReExports(canonicalizeLegacyCarried(stages, evicted, carried)), reindexes, npmConsumers, renamedCallers, nil
 }
 

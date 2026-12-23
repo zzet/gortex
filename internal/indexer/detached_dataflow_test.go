@@ -22,10 +22,16 @@ import (
 func detachedDataflowTree() map[string]string {
 	return map[string]string{
 		"go.mod":     "module example.com/detached\n\ngo 1.22\n",
-		"a/types.go": "package a\n\ntype Node struct {\n\tID    string\n\tAlias string\n}\n\nvar Last string\n\nfunc Prefix(id string) string {\n\treturn id\n}\n\ntype Box struct{ n int }\n\nfunc (b *Box) Set(v int) {\n\tb.n = v\n}\n",
+		"a/types.go": detachedDataflowTypes("func Prefix(id string) string {\n\treturn id\n}\n\n"),
 		"a/use.go":   detachedDataflowUse(0),
 		"a/other.go": "package a\n\nfunc Other(n *Node) string {\n\treturn Prefix(n.Alias)\n}\n",
 	}
+}
+
+// detachedDataflowTypes is types.go with the given declaration of Prefix.
+func detachedDataflowTypes(prefix string) string {
+	return "package a\n\ntype Node struct {\n\tID    string\n\tAlias string\n}\n\nvar Last string\n\n" + prefix +
+		"type Box struct{ n int }\n\nfunc (b *Box) Set(v int) {\n\tb.n = v\n}\n"
 }
 
 // detachedDataflowUse is use.go with its statements lines further down. Its
@@ -149,6 +155,74 @@ func TestSavesReplaceDataflowEdgesBetweenOtherFiles(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// A save of the file that holds both ends must move the edge with the callee's
+// parameters, and leave none to a parameter or function that is gone. The edge
+// lost with the function comes back when the file with the call is saved. So do
+// the returns_to edges, which a changed declaration takes from its callers
+// (#2776).
+func TestSavingACalleeLeavesNoDataflowToALostParameter(t *testing.T) {
+	builderIsolateGit(t)
+	dir := builderTempDir(t, "repo")
+	builderWriteTree(t, dir, detachedDataflowTree())
+	store := builderOpenStore(t, "callee")
+	idx := New(store, builderRegistry(), config.Default().Index, zap.NewNop())
+	defer idx.Close()
+	idx.SetRepoPrefix(builderRepoPrefix)
+	idx.SetWorkspaceID(builderRepoPrefix)
+	idx.SetProjectID(builderRepoPrefix)
+	if _, err := idx.Index(dir); err != nil {
+		t.Fatal(err)
+	}
+	for _, step := range []struct {
+		name, prefix string
+		whole        bool // the edges are those of a whole index
+	}{
+		{"renamed", "func Prefix(name string) string {\n\treturn name\n}\n\n", true},
+		{"second parameter", "func Prefix(first string, more ...int) string {\n\treturn first\n}\n\n", true},
+		{"reordered", "func Prefix(more int, first string) string {\n\treturn first\n}\n\n", true},
+		{"no parameter", "func Prefix() string {\n\treturn Last\n}\n\n", true},
+		{"removed", "", false},
+		{"restored", "func Prefix(id string) string {\n\treturn id\n}\n\n", false},
+		{"callers saved", "", true},
+	} {
+		saved := map[string]string{"a/types.go": detachedDataflowTypes(step.prefix)}
+		if step.name == "callers saved" {
+			saved = map[string]string{
+				"a/use.go":   detachedDataflowUse(1),
+				"a/other.go": "package a\n\n// Other is moved.\nfunc Other(n *Node) string {\n\treturn Prefix(n.Alias)\n}\n",
+			}
+		}
+		for path, content := range saved {
+			if err := os.WriteFile(filepath.Join(dir, filepath.FromSlash(path)), []byte(content), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := idx.IncrementalReindexPaths(dir, []string{path}); err != nil {
+				t.Fatalf("%s: %v", step.name, err)
+			}
+		}
+		for _, e := range store.AllEdges() {
+			if graph.IsDataflowKind(e.Kind) && !graph.IsUnresolvedTarget(e.To) && !graph.IsStub(e.To) && store.GetNode(e.To) == nil {
+				t.Errorf("%s: an edge ends at no node: %s", step.name, builderRenderEdge(e))
+			}
+		}
+		if !step.whole {
+			continue
+		}
+		clean := builderOpenStore(t, "clean")
+		builderIndex(t, clean, dir)
+		served, _ := detachedDataflowRows(store)
+		whole, _ := detachedDataflowRows(clean)
+		if step.name != "callers saved" {
+			returned := func(row string) bool { return strings.Contains(row, "Kind:"+string(graph.EdgeReturnsTo)+" ") }
+			served, whole = slices.DeleteFunc(served, returned), slices.DeleteFunc(whole, returned)
+		}
+		if !slices.Equal(served, whole) {
+			t.Errorf("%s: dataflow edges differ from a whole index\nserved:\n  %s\nwhole index:\n  %s",
+				step.name, strings.Join(served, "\n  "), strings.Join(whole, "\n  "))
+		}
 	}
 }
 
