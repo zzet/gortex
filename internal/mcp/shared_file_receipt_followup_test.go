@@ -251,6 +251,12 @@ func TestSharedReceiptSupersededReadStillAnswers(t *testing.T) {
 			require.True(t, ok)
 			f.server.addTool(leaf.tool, func(ctx context.Context, req mcplib.CallToolRequest) (*mcplib.CallToolResult, error) {
 				offer, _ := ctx.Value(sharedReceiptOfferKey{}).(*sharedReceiptOffer)
+				if offer == original && peer != nil {
+					// The restarted read has waited for the peer's relations. This
+					// fixture keeps published files pending, so retire the peer's
+					// here, as its publication or this read does in production.
+					retirement.run()
+				}
 				if offer != original || allowance != nil {
 					return leaf.handler(ctx, req)
 				}
