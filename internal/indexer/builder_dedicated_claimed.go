@@ -120,16 +120,24 @@ type GenerationCopyCounts = store_sqlite.GenerationCopyCounts
 // the later incremental committed-base advancement path.
 //
 // A copy that yields to queued writers is retried after each delay in
-// claimedBaseCopyRetryBackoff, and the build falls back to one cooperative
-// re-parse only when the last retry yields too, or when the write-ahead log is
-// already past claimedBaseCopyRetryLogCeiling. The fixed number of retries is
-// what keeps a busy store from starving the build by restarting the copy
-// forever; the re-parse writes in bounded batches and cannot be starved.
+// claimedBaseCopyRetryBackoff, once the writers have paused for
+// claimedBaseCopyRetryQuiet: a retry started inside a burst of small writes
+// yields again. All waits together take at most claimedBaseCopyRetryWaitLimit.
+// They hold neither the write gate nor a bulk window, so no save waits for
+// them. The build falls back to one cooperative re-parse only when the last
+// retry yields too, or when the write-ahead log is already past
+// claimedBaseCopyRetryLogCeiling. The fixed number of retries and the wait
+// limit are what keep a busy store from starving the build; the re-parse
+// writes in bounded batches and cannot be starved.
 func (b *SparseGenerationBuilder) BuildClaimedDedicatedBase(ctx context.Context, request ClaimedDedicatedBaseRequest) (int64, BuildReport, error) {
 	generationID := request.Claim.GenerationID
 	retryBackoff := claimedBaseCopyRetryBackoff
 	if b != nil && b.copyRetryBackoff != nil {
 		retryBackoff = b.copyRetryBackoff
+	}
+	waitLeft := claimedBaseCopyRetryWaitLimit
+	if b != nil && b.copyRetryWaitLimit > 0 {
+		waitLeft = b.copyRetryWaitLimit
 	}
 	attempts := 0
 	var refused string
@@ -152,32 +160,96 @@ func (b *SparseGenerationBuilder) BuildClaimedDedicatedBase(ctx context.Context,
 			b.Logger.Info("initial committed base copy yielded on its last attempt; reparse in cooperative batches", fields...)
 			break
 		}
-		if logBytes := b.Store.WALWriteMark().LogBytes(); logBytes > claimedBaseCopyRetryLogCeiling {
-			refused = fmt.Sprintf("the copy yielded to queued writers after %d attempts, and the write-ahead log holds %d bytes, over the %d-byte retry ceiling",
-				attempts, logBytes, claimedBaseCopyRetryLogCeiling)
-			b.Logger.Info("initial committed base copy yielded and the write-ahead log is over the retry ceiling; reparse in cooperative batches",
-				append(fields, zap.Int64("wal_bytes", logBytes))...)
+		if refused = b.claimedBaseLogRefusal(attempts, fields); refused != "" {
 			break
 		}
 		backoff := retryBackoff[attempts-1]
 		b.Logger.Info("initial committed base copy yielded; retrying the copy", append(fields, zap.Duration("backoff", backoff))...)
-		timer := time.NewTimer(backoff)
-		select {
-		case <-ctx.Done():
-			timer.Stop()
-			return generation, report, ctx.Err()
-		case <-timer.C:
+		// Each retry may use an equal share of the time left, so a wait that
+		// ends early leaves more to the later ones and every retry still runs.
+		started := time.Now()
+		quiet, err := b.awaitQuietWriters(ctx, backoff, waitLeft/time.Duration(len(retryBackoff)-attempts+1))
+		if err != nil {
+			return generation, report, err
+		}
+		waited := time.Since(started)
+		waitLeft = max(0, waitLeft-waited)
+		b.Logger.Info("initial committed base copy waited for the writers",
+			zap.Int64("generation", generationID), zap.Int("attempt", attempts),
+			zap.Duration("waited", waited), zap.Bool("quiet", quiet))
+		// The writers went on committing during the wait.
+		if refused = b.claimedBaseLogRefusal(attempts, fields); refused != "" {
+			break
 		}
 	}
 	return b.buildClaimedDedicatedBase(ctx, request, refused)
 }
 
-// claimedBaseCopyRetryBackoff is the wait before each retry of a claimed base
-// copy that yielded to queued writers: five retries, so six copy attempts in
-// all, about 31 s of waiting, before the re-parse.
+// claimedBaseLogRefusal says why a yielded copy is not retried when the
+// write-ahead log is past claimedBaseCopyRetryLogCeiling, and is empty below it.
+func (b *SparseGenerationBuilder) claimedBaseLogRefusal(attempts int, fields []zap.Field) string {
+	logBytes := b.Store.WALWriteMark().LogBytes()
+	if logBytes <= claimedBaseCopyRetryLogCeiling {
+		return ""
+	}
+	b.Logger.Info("initial committed base copy yielded and the write-ahead log is over the retry ceiling; reparse in cooperative batches",
+		append(fields, zap.Int64("wal_bytes", logBytes))...)
+	return fmt.Sprintf("the copy yielded to queued writers after %d attempts, and the write-ahead log holds %d bytes, over the %d-byte retry ceiling",
+		attempts, logBytes, claimedBaseCopyRetryLogCeiling)
+}
+
+// awaitQuietWriters waits at least atLeast, then until no writer has queued
+// for, or finished with, the write gate for claimedBaseCopyRetryQuiet, and
+// never longer than limit in all. It reports whether the writers paused. The
+// caller holds no gate, so writers run freely meanwhile. Counting finished
+// turns matters: a burst of small writes is rarely caught in the queue.
+func (b *SparseGenerationBuilder) awaitQuietWriters(ctx context.Context, atLeast, limit time.Duration) (bool, error) {
+	quiet := claimedBaseCopyRetryQuiet
+	if b.copyRetryQuiet > 0 {
+		quiet = b.copyRetryQuiet
+	}
+	started := time.Now()
+	turns, since := b.Store.WriterTurns(), started
+	poll := min(quiet, claimedBaseCopyRetryPoll)
+	for {
+		now := time.Now()
+		if seen := b.Store.WriterTurns(); seen != turns || b.Store.CompetingWriteWanted() {
+			turns, since = seen, now
+		}
+		waited := now.Sub(started)
+		if waited >= atLeast && now.Sub(since) >= quiet {
+			return true, nil
+		}
+		if waited >= limit {
+			return false, nil
+		}
+		timer := time.NewTimer(min(poll, limit-waited))
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return false, ctx.Err()
+		case <-timer.C:
+		}
+	}
+}
+
+// claimedBaseCopyRetryBackoff is the least wait before each retry of a claimed
+// base copy that yielded to queued writers: five retries, so six copy attempts
+// in all, before the re-parse.
 var claimedBaseCopyRetryBackoff = []time.Duration{
 	time.Second, 2 * time.Second, 4 * time.Second, 8 * time.Second, 16 * time.Second,
 }
+
+const (
+	// claimedBaseCopyRetryQuiet is how long the writers must pause before a
+	// yielded copy is retried.
+	claimedBaseCopyRetryQuiet = time.Second
+	// claimedBaseCopyRetryWaitLimit bounds all waits before the retries of one
+	// build together, the backoff included.
+	claimedBaseCopyRetryWaitLimit = 3 * time.Minute
+	// claimedBaseCopyRetryPoll is how often a wait looks at the writers.
+	claimedBaseCopyRetryPoll = 25 * time.Millisecond
+)
 
 // claimedBaseCopyRetryLogCeiling: no copy is retried when the committed
 // write-ahead log since its last reset is already past this. A yielded copy
