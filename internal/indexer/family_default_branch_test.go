@@ -2,6 +2,7 @@ package indexer
 
 import (
 	"context"
+	"fmt"
 	"path/filepath"
 	"testing"
 
@@ -85,6 +86,41 @@ func TestFirstAdmissionPrefersTheDefaultBranchCheckout(t *testing.T) {
 				"the default-branch checkout's primary role")
 			assert.Equal(t, !tc.defaultPrimary, featureGraph.IsPrimaryBase,
 				"the feature checkout's primary role")
+		})
+	}
+}
+
+// TestReloadKeepsATrackedCheckoutsName covers a reload that adds the
+// default-branch checkout under the name a feature checkout is already tracked
+// by. The reload registers the default branch first, but the name, the graph
+// and its rows stay with the tracked checkout, loaded or not.
+func TestReloadKeepsATrackedCheckoutsName(t *testing.T) {
+	for _, loaded := range []bool{true, false} {
+		t.Run(fmt.Sprintf("loaded=%t", loaded), func(t *testing.T) {
+			f := newLifecycleFixture(t)
+			defer f.close()
+			ctx := context.Background()
+
+			main := f.gitRepo("dfl-name-main")
+			setOriginHEAD(t, main, "main")
+			feature := f.worktreeOf(main, "dfl-name-feature")
+			tracked, err := f.lc.Register(ctx, config.RepoEntry{Path: feature, Name: "app"}, TrackSourceCLI)
+			require.NoError(t, err)
+			require.NoError(t, tracked.CatalogErr)
+
+			f.cm.Global().ReplaceRepos([]config.RepoEntry{{Path: main, Name: "app"}, {Path: feature, Name: "app"}})
+			require.NoError(t, f.cm.Global().Save())
+			if !loaded {
+				f.restart()
+			}
+			_, err = f.lc.ApplyReload(ctx)
+			var collision *PrefixCollisionError
+			require.ErrorAs(t, err, &collision, "the reload reports the entry it could not add")
+
+			binding := f.familyOf("app")
+			assert.Equal(t, tracked.GraphID, binding.GraphID)
+			assert.Equal(t, tracked.CheckoutID, binding.OwnerCheckoutID)
+			assert.NotEmpty(t, f.store.GetFileNodes("app/dfl-name-feature.go"), "the tracked checkout keeps its rows")
 		})
 	}
 }
