@@ -1189,7 +1189,7 @@ Every refusal on the view path carries a stable code as the first token of the m
 | Code | Meaning |
 |---|---|
 | `invalid_view_selector` | malformed selector — unknown kind or field, a non-string value, a missing required field, a ref name git itself would reject, a commit prefix that is shorter than 7 digits or ambiguous, or an unresolvable repository for a bare ref |
-| `selector_conflict` | the selector carries a field its kind does not use |
+| `selector_conflict` | the selector carries a field its kind does not use, or a freshness value inside `view` disagrees with one sent elsewhere in the request |
 | `selector_out_of_scope` | the selector names a repository or checkout outside the caller's workspace |
 | `ref_not_commit` | the selector resolved to an object that is not a commit |
 | `ref_not_available_locally` | the ref or object is well-formed but the local object store does not have it |

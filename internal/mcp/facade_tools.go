@@ -1308,12 +1308,12 @@ func (s *Server) invokeFacadeSpec(ctx context.Context, req mcpgo.CallToolRequest
 		field := "id"
 		if spec.Operation == "symbols" {
 			if target, _ := req.GetArguments()["target"].(map[string]any); facadeSelectorPresent(target["file"]) {
-				_, fileIDs, refusal := s.fileSymbolIDs(ctx, target["file"])
+				selected, refusal := s.fileSymbolIDs(ctx, target["file"])
 				if refusal != nil {
 					outcome = facadeOutcomeInvalidArgument
 					return refusal, nil
 				}
-				encoded, _ := json.Marshal(fileIDs)
+				encoded, _ := json.Marshal(selected.IDs)
 				normalized["ids"] = string(encoded)
 				delete(normalized, "path")
 			}
@@ -1413,20 +1413,20 @@ func (s *Server) invokeFacadeSpec(ctx context.Context, req mcpgo.CallToolRequest
 	handler := legacy.handler
 	if spec.Facade == "change" && changeResolvesFileSymbols(spec.Operation) {
 		if raw, supplied := normalized["path"]; supplied {
-			file, refusal := s.changeFileSymbols(ctx, raw, normalized)
-			if refusal != nil && spec.Operation == "impact" && file != "" && s.unindexedFileState(ctx, file) == fileStateAbsent {
+			selected, refusal := s.changeFileSymbols(ctx, raw, normalized)
+			if refusal != nil && spec.Operation == "impact" && selected.State == fileStateAbsent {
 				// The file is about to be created. That has an answer, so the
 				// pre-edit check does not fail on it.
 				refusal = nil
 				delete(normalized, "path")
-				handler = s.newFileImpactHandler(file)
+				handler = s.newFileImpactHandler(selected.File)
 			}
 			if refusal != nil {
 				outcome = facadeOutcomeInvalidArgument
 				return refusal, nil
 			}
 			if spec.Operation == "impact" {
-				ctx = withImpactTargetFile(ctx, file)
+				ctx = withImpactTargetFile(ctx, selected.File)
 			}
 		}
 	}

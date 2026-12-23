@@ -62,8 +62,8 @@ func (s *Server) viewForRefSelector(ctx context.Context, selector graphview.Sele
 
 	value := selector.Value
 	if selector.Kind == graphview.SelectorCommit {
-		// The stored view is keyed by the full id, so an abbreviation shares it
-		// and never has to be expanded again.
+		// The stored view is keyed by the full id, so every abbreviation of one
+		// commit shares it.
 		value, err = gitstate.ExpandCommitOID(gitcmd.WithClass(ctx, gitcmd.Interactive), s.repoDirForPrefix(ctx, dedicated), value)
 		if err != nil {
 			return nil, refViewError(selector, err)

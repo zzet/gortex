@@ -127,14 +127,20 @@ func TestChangeImpactAnswersForANewFile(t *testing.T) {
 		require.Equal(t, "absent", p["file_state"])
 		require.Equal(t, file, p["target_file"])
 		require.Equal(t, float64(0), p["total_affected"])
-		require.Contains(t, p["summary"], "does not exist yet")
+		// A mistyped path gets this answer too, so nothing in it may read as safe.
+		require.Equal(t, riskUnknown, p["risk"])
+		require.Equal(t, false, p["complete"])
+		require.True(t, strings.HasPrefix(p["zero_impact_warning"].(string), "no file at "+file), p["zero_impact_warning"])
 	}
 	res, err := s.handleFacade(t.Context(), "change", makeReq("change", map[string]any{
 		"operation": "impact", "target": map[string]any{"file": file}, "output": map[string]any{"format": "gcx"},
 	}))
 	require.NoError(t, err)
 	require.False(t, res.IsError, toolResultText(res))
-	require.Contains(t, toolResultText(res), "does not exist yet")
+	header, _, _ := strings.Cut(toolResultText(res), "\n")
+	require.Contains(t, header, "file_state=absent")
+	require.Contains(t, header, "target_file="+file)
+	require.Contains(t, toolResultText(res), "\n"+riskUnknown+"\t")
 
 	refusedAs := func(op, file, state string) {
 		t.Helper()
@@ -155,4 +161,42 @@ func TestChangeImpactAnswersForANewFile(t *testing.T) {
 	deleted := changeFileCall(t, s, "impact", "target.go", nil)
 	require.False(t, deleted.IsError, toolResultText(deleted))
 	require.NotContains(t, unmarshalResult(t, deleted), "file_state")
+	// Once the watcher has dropped its nodes too, HEAD still tells it from a
+	// new file, and its impact is refused.
+	s.graph.EvictFile("target.go")
+	refusedAs("impact", "target.go", "deleted")
+}
+
+func TestAmbiguousCommitPrefixIsAnInvalidSelector(t *testing.T) {
+	stack := newRefStack(t)
+	// Two fixed commits of the empty tree whose ids share seven digits.
+	var oids []string
+	for _, stamp := range []string{"1700001903", "1700009504"} {
+		who := " T <t@example.com> " + stamp + " +0000\n"
+		file := filepath.Join(t.TempDir(), "commit")
+		body := "tree " + refGit(t, stack.repo, "hash-object", "-t", "tree", "-w", os.DevNull) + "\nauthor" + who + "committer" + who + "\n"
+		require.NoError(t, os.WriteFile(file, []byte(body), 0o644))
+		oids = append(oids, refGit(t, stack.repo, "hash-object", "-t", "commit", "-w", "--no-filters", file))
+	}
+	require.Equal(t, oids[0][:7], oids[1][:7])
+	res, err := stack.readFile(t, refSelector("commit", oids[0][:7]), "repo/edit.go")
+	require.NoError(t, err)
+	require.True(t, res.IsError)
+	require.Contains(t, toolResultText(res), graphview.CodeInvalidViewSelector)
+	require.Contains(t, toolResultText(res), oids[0])
+	require.Contains(t, toolResultText(res), oids[1])
+}
+
+// The refusal for a deleted file points at a commit view, so that must work.
+func TestChangeImpactReadsAFileFromACommitView(t *testing.T) {
+	stack := newRefStack(t)
+	stack.awaitRefViewReady(t, graphview.SelectorCommit, stack.featureCommit)
+	stack.srv.NoteSessionToolPolicy(refTestSession, FacadeSurfaceVersion, "hide")
+	res, err := stack.call(t, "change", refSelector("commit", stack.featureCommit), map[string]any{
+		"operation": "impact", "target": map[string]any{"file": "repo/added.go"}, "output": map[string]any{"format": "json"},
+	}, func(ctx context.Context, req mcplib.CallToolRequest) (*mcplib.CallToolResult, error) {
+		return stack.srv.handleFacade(ctx, "change", req)
+	})
+	require.NoError(t, err)
+	require.False(t, res.IsError, toolResultText(res))
 }

@@ -2048,6 +2048,11 @@ func encodeChangeImpact(result map[string]any) ([]byte, error) {
 	if waited, ok := result["barrier_wait_ms"].(int64); ok {
 		meta = append(meta, "barrier_wait_ms", strconv.FormatInt(waited, 10))
 	}
+	for _, key := range []string{"file_state", "target_file"} {
+		if value, ok := result[key].(string); ok {
+			meta = append(meta, key, value)
+		}
+	}
 	if offset, ok := result["by_depth_offset"].(int); ok {
 		returned, _ := result["by_depth_returned"].(int)
 		more, _ := result["by_depth_truncated"].(bool)

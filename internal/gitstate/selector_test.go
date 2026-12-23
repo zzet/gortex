@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strconv"
@@ -209,40 +208,75 @@ func TestExpandCommitOID(t *testing.T) {
 	}
 }
 
-// TestExpandCommitOIDRefusesASharedPrefix creates commits until two share four
-// digits, which takes a few hundred at most, and expects neither to be chosen.
+// TestExpandCommitOIDRefusesASharedPrefix writes two fixed commits whose ids
+// share seven digits and expects neither to be chosen.
 func TestExpandCommitOIDRefusesASharedPrefix(t *testing.T) {
 	dir := selectorRepo(t)
-	var stream strings.Builder
-	for i := range 1500 {
-		stream.WriteString("commit refs/heads/many\ncommitter T <t@example.com> " + strconv.Itoa(1700000000+i) + " +0000\ndata 0\n\n")
+	git(t, dir, "read-tree", "--empty")
+	tree := git(t, dir, "write-tree")
+	var oids []string
+	for _, stamp := range []string{"1700001903", "1700009504"} {
+		who := " T <t@example.com> " + stamp + " +0000\n"
+		file := filepath.Join(t.TempDir(), "commit")
+		if err := os.WriteFile(file, []byte("tree "+tree+"\nauthor"+who+"committer"+who+"\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		oids = append(oids, git(t, dir, "hash-object", "-t", "commit", "-w", "--no-filters", file))
 	}
-	input := filepath.Join(t.TempDir(), "stream")
-	if err := os.WriteFile(input, []byte(stream.String()), 0o644); err != nil {
+	if oids[0][:7] != oids[1][:7] {
+		t.Fatalf("the fixture commits %v do not share a prefix", oids)
+	}
+	_, err := ExpandCommitOID(context.Background(), dir, oids[0][:7])
+	if !errors.Is(err, ErrCommitAmbiguous) || !strings.Contains(err.Error(), oids[0]) || !strings.Contains(err.Error(), oids[1]) {
+		t.Fatalf("shared prefix = %v, want ErrCommitAmbiguous naming %v", err, oids)
+	}
+	if got, err := ExpandCommitOID(context.Background(), dir, oids[0][:8]); err != nil || got != oids[0] {
+		t.Fatalf("one more digit = %q, %v, want %s", got, err, oids[0])
+	}
+}
+
+// TestExpandCommitOIDBetweenHashLengths covers 41 to 63 digits, which name
+// nothing in a SHA-1 repository and can be a prefix in a SHA-256 one.
+func TestExpandCommitOIDBetweenHashLengths(t *testing.T) {
+	ctx := context.Background()
+	dir := selectorRepo(t)
+	if _, err := ExpandCommitOID(ctx, dir, headCommit(t, dir)+"a"); !errors.Is(err, ErrRefNotAvailableLocally) {
+		t.Errorf("41 digits in a SHA-1 repository = %v, want ErrRefNotAvailableLocally", err)
+	}
+
+	wide := filepath.Join(tempRoot(t), "wide")
+	if out, err := tryGit(t, "", "init", "-q", "--object-format=sha256", wide); err != nil {
+		t.Skipf("git cannot create a SHA-256 repository: %s", out)
+	}
+	git(t, wide, "commit", "-q", "--allow-empty", "-m", "seed")
+	commit := headCommit(t, wide)
+	if got, err := ExpandCommitOID(ctx, wide, commit[:50]); err != nil || got != commit {
+		t.Errorf("50 digits in a SHA-256 repository = %q, %v, want %s", got, err, commit)
+	}
+}
+
+func TestPathInHEAD(t *testing.T) {
+	dir := selectorRepo(t)
+	if err := os.MkdirAll(filepath.Join(dir, "gone"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	in, err := os.Open(input)
-	if err != nil {
+	if err := os.WriteFile(filepath.Join(dir, "gone", "a[1].txt"), []byte("a\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	defer func() { _ = in.Close() }()
-	cmd := exec.Command("git", "-C", dir, "fast-import", "--quiet")
-	cmd.Stdin = in
-	if out, err := cmd.CombinedOutput(); err != nil {
-		t.Fatalf("fast-import: %v\n%s", err, out)
-	}
-	seen := map[string]string{}
-	for _, oid := range strings.Fields(git(t, dir, "rev-list", "refs/heads/many")) {
-		other, shared := seen[oid[:4]]
-		if !shared {
-			seen[oid[:4]] = oid
-			continue
+	git(t, dir, "add", ".")
+	git(t, dir, "commit", "-q", "-m", "nested")
+	git(t, dir, "rm", "-rq", "gone") // the directory and the index entry go too
+	unborn := initBareRepo(t, filepath.Join(tempRoot(t), "unborn"), false)
+	for path, want := range map[string]bool{
+		filepath.Join(dir, "seed.txt"):         true,
+		filepath.Join(dir, "gone", "a[1].txt"): true,
+		filepath.Join(dir, "gone", "a1.txt"):   false,
+		filepath.Join(dir, "new", "file.txt"):  false,
+		filepath.Join(unborn, "file.txt"):      false,
+	} {
+		got, err := PathInHEAD(context.Background(), path)
+		if err != nil || got != want {
+			t.Errorf("PathInHEAD(%s) = %v, %v, want %v", path, got, err, want)
 		}
-		_, err := ExpandCommitOID(context.Background(), dir, oid[:4])
-		if !errors.Is(err, ErrCommitAmbiguous) || !strings.Contains(err.Error(), oid) || !strings.Contains(err.Error(), other) {
-			t.Fatalf("shared prefix %s = %v, want ErrCommitAmbiguous naming %s and %s", oid[:4], err, oid, other)
-		}
-		return
 	}
-	t.Fatal("no two of 1500 commits share four digits")
 }

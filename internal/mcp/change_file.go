@@ -14,6 +14,8 @@ import (
 	"github.com/mark3labs/mcp-go/server"
 
 	"github.com/zzet/gortex/internal/analysis"
+	"github.com/zzet/gortex/internal/gitcmd"
+	"github.com/zzet/gortex/internal/gitstate"
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/reach"
 )
@@ -157,31 +159,40 @@ func (s *Server) resolveDetectTarget(ctx context.Context, req mcp.CallToolReques
 
 // File targets for impact, guards and tests mean all localizable definitions
 // in the selected file, not just changed lines or the file node itself.
-func (s *Server) changeFileSymbols(ctx context.Context, raw any, args map[string]any) (string, *mcp.CallToolResult) {
-	file, ids, refusal := s.fileSymbolIDs(ctx, raw)
+func (s *Server) changeFileSymbols(ctx context.Context, raw any, args map[string]any) (fileSymbols, *mcp.CallToolResult) {
+	selected, refusal := s.fileSymbolIDs(ctx, raw)
 	if refusal != nil {
-		return file, refusal
+		return selected, refusal
 	}
 	needsJSON := false
-	for _, id := range ids {
+	for _, id := range selected.IDs {
 		needsJSON = needsJSON || strings.Contains(id, ",")
 	}
 	// Commas can be part of a path or a signature, not just separators.
 	if needsJSON {
-		encoded, _ := json.Marshal(ids)
+		encoded, _ := json.Marshal(selected.IDs)
 		args["ids"] = string(encoded)
 	} else {
-		args["ids"] = strings.Join(ids, ",")
+		args["ids"] = strings.Join(selected.IDs, ",")
 	}
 	delete(args, "path")
-	return file, nil
+	return selected, nil
+}
+
+// fileSymbols is what a file selector resolved to. State is set only when IDs
+// is empty; it is one of the fileState values, or "" when the server could not
+// tell or may not say.
+type fileSymbols struct {
+	File  string
+	IDs   []string
+	State string
 }
 
 // fileSymbolIDs resolves a file selector to the localizable definitions indexed
 // in that file, within the session scope. change.impact/guards/tests and
 // read.symbols share this resolution so both list the same symbol inventory. A
-// file_not_indexed refusal still returns the graph path it resolved.
-func (s *Server) fileSymbolIDs(ctx context.Context, raw any) (string, []string, *mcp.CallToolResult) {
+// file_not_indexed refusal still returns the path and why it has no symbols.
+func (s *Server) fileSymbolIDs(ctx context.Context, raw any) (fileSymbols, *mcp.CallToolResult) {
 	file, err := changeFilePath(raw)
 	if err == nil {
 		view := requestViewPathRoot(ctx)
@@ -202,7 +213,7 @@ func (s *Server) fileSymbolIDs(ctx context.Context, raw any) (string, []string, 
 		}
 	}
 	if err != nil {
-		return "", nil, NewStructuredErrorResult(StructuredError{
+		return fileSymbols{}, NewStructuredErrorResult(StructuredError{
 			ErrorCode: ErrCodeInvalidArgument, Message: err.Error(), Data: map[string]any{"field": "target.file"},
 		})
 	}
@@ -218,35 +229,38 @@ func (s *Server) fileSymbolIDs(ctx context.Context, raw any) (string, []string, 
 	if len(ids) == 0 {
 		message := fmt.Sprintf("no indexed symbols found for file %q", file)
 		data := map[string]any{"file": file}
-		if state := s.unindexedFileState(ctx, file); state != "" {
+		state := s.unindexedFileState(ctx, file)
+		if state != "" {
 			data["file_state"] = state
 			message += unindexedFileReason[state]
 		}
-		return file, nil, NewStructuredErrorResult(StructuredError{
+		return fileSymbols{File: file, State: state}, NewStructuredErrorResult(StructuredError{
 			ErrorCode: ErrCodeFileNotIndexed, Message: message, Data: data,
 		})
 	}
 	sort.Strings(ids)
-	return file, ids, nil
+	return fileSymbols{File: file, IDs: ids}, nil
 }
 
-// Why a file selector found no definitions. An empty state means the server
-// could not tell, or may not say.
+// Why a file selector found no definitions.
 const (
 	fileStateAbsent    = "absent"
+	fileStateDeleted   = "deleted"
 	fileStateUnindexed = "not_indexed"
 	fileStateNoSymbols = "no_symbols"
 )
 
 var unindexedFileReason = map[string]string{
 	fileStateAbsent:    "; it does not exist, so create it first or check the path",
-	fileStateUnindexed: "; it exists but is not indexed: it may be new, ignored, or in a language without an extractor",
+	fileStateDeleted:   "; it is in the HEAD commit but not on disk, and its symbols have left the graph. Select a commit that has it with view to see what depended on it",
+	fileStateUnindexed: "; it exists but is not indexed: it may be new, ignored, in a language without an extractor, or indexed under a spelling with different letter case",
 	fileStateNoSymbols: "; it is indexed but defines no symbols",
 }
 
 // unindexedFileState says why a graph path has no definitions. absent is a
 // claim about the working copy this request reads, so a committed tree, an
-// unresolvable path, and a repository outside the session get no state.
+// unresolvable path, and a repository outside the session get no state. A
+// missing file that HEAD still holds was deleted, not planned.
 func (s *Server) unindexedFileState(ctx context.Context, file string) string {
 	if requestReadsCommittedTree(ctx) {
 		return ""
@@ -275,6 +289,13 @@ func (s *Server) unindexedFileState(ctx context.Context, file string) string {
 	case err == nil:
 		return fileStateUnindexed
 	case errors.Is(err, os.ErrNotExist):
+		held, err := gitstate.PathInHEAD(gitcmd.WithClass(ctx, gitcmd.Interactive), abs)
+		if err != nil {
+			return ""
+		}
+		if held {
+			return fileStateDeleted
+		}
 		return fileStateAbsent
 	default:
 		return ""
@@ -282,16 +303,17 @@ func (s *Server) unindexedFileState(ctx context.Context, file string) string {
 }
 
 // newFileImpactHandler answers change.impact for a file that does not exist
-// yet, in the shape explain_change_impact answers in. The summary names the
-// missing file, because a mistyped path arrives here too.
+// yet, in the shape explain_change_impact answers in. A mistyped path arrives
+// here too, and the server cannot tell the two apart, so the answer is never
+// complete and its risk is unknown, not low.
 func (s *Server) newFileImpactHandler(file string) server.ToolHandlerFunc {
 	return func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 		byDepth := map[int][]analysis.ImpactEntry{}
 		result := map[string]any{
 			"target_file":             file,
 			"file_state":              fileStateAbsent,
-			"risk":                    analysis.RiskLow,
-			"summary":                 fmt.Sprintf("%s does not exist yet, so no indexed code depends on it. If you meant an existing file, check the path.", file),
+			"risk":                    analysis.RiskLevel(riskUnknown),
+			"summary":                 fmt.Sprintf("No file at %s. If you are creating it, nothing depends on it yet. If you meant an existing file, the path is wrong and its impact was not checked.", file),
 			"total_affected":          0,
 			"inferred_count":          0,
 			"affected_processes":      []string{},
@@ -299,10 +321,10 @@ func (s *Server) newFileImpactHandler(file string) server.ToolHandlerFunc {
 			"test_files":              []string{},
 			"cross_repo_impact":       false,
 			"cross_community_warning": nil,
-			"complete":                true,
+			"complete":                false,
 			"truncated":               false,
 			"barrier_wait_ms":         int64(0),
-			"zero_impact_warning":     "new declarations can still collide with existing names; run change.detect after creating the file",
+			"zero_impact_warning":     fmt.Sprintf("no file at %s; if you meant an existing file, the path is wrong. For a new file, its declarations can still collide with existing names: run change.detect after creating it", file),
 		}
 		applyImpactDepthPaging(result, byDepth,
 			req.GetBool("summary_only", false), req.GetInt("offset", 0), req.GetInt("limit", 100))

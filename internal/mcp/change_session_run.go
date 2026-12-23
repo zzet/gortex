@@ -533,10 +533,11 @@ func (s *Server) changePublish(ctx context.Context, op *changeOp, run *changeRun
 func (s *Server) changeResolveTargets(ctx context.Context, st *changeState, anchors changeAnchors) error {
 	var targets []changeTarget
 	if anchors.File != "" {
-		_, ids, refusal := s.fileSymbolIDs(ctx, anchors.File)
+		selected, refusal := s.fileSymbolIDs(ctx, anchors.File)
 		if refusal != nil {
 			return &changeError{changeInvalid, "the file selects no indexed declaration of this repository", "check the path, or name symbols"}
 		}
+		ids := selected.IDs
 		if len(ids) > changeMaxTargets {
 			return &changeError{changeLimit, fmt.Sprintf("the file has %d declarations, more than %d", len(ids), changeMaxTargets), "name the symbols that change"}
 		}
