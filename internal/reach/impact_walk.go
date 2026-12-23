@@ -20,8 +20,12 @@ type Status struct {
 	// Pending says a repository the walk may cross has relations an earlier
 	// mutation still owes, so a dependent may be missing. It describes one
 	// read and is never part of a published record.
-	Pending  bool
-	Inferred [3][]string
+	Pending bool
+	// MutationRunning means a mutation held the topology gate, so rows it was
+	// replacing may be missing. Truncated is set too, unless the lookup is a
+	// plain miss.
+	MutationRunning bool
+	Inferred        [3][]string
 }
 
 func (s Status) InferredCount() int {

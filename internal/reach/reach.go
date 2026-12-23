@@ -474,12 +474,17 @@ type detachedNodeReader interface {
 	NodeReadsDetached() bool
 }
 
+func nodeReadsDetached(g graph.Store) bool {
+	detached, ok := g.(detachedNodeReader)
+	return ok && detached.NodeReadsDetached()
+}
+
 // lockResolve takes g's ResolveMutex for a read, unless g's reads are detached
 // from it. A record write always takes the mutex: it rewrites whole node rows
 // that a pass holding the mutex may be rewriting too.
 func lockResolve(ctx context.Context, g graph.Store) (unlock func(), ok bool) {
 	observer := coordinationWaitObserver(ctx)
-	if detached, isDetached := g.(detachedNodeReader); isDetached && detached.NodeReadsDetached() {
+	if nodeReadsDetached(g) {
 		if observer != nil {
 			observer(CoordinationWait{Phase: "resolve_mutex_wait", Acquired: true})
 		}
@@ -490,7 +495,7 @@ func lockResolve(ctx context.Context, g graph.Store) (unlock func(), ok bool) {
 		started = time.Now()
 	}
 	mu := g.ResolveMutex()
-	waitCtx, cancel := coordinationWaitContext(ctx)
+	waitCtx, cancel := coordinationWaitContext(ctx, 0)
 	ok = lockContext(waitCtx, mu)
 	cancel()
 	if observer != nil {
@@ -1464,10 +1469,22 @@ func lookupContext(parent context.Context, g graph.Store, seedID string, selecte
 		reader = g
 	}
 	scope := seedScope(ctx, reader, seedID)
+	// Beside a mutation the reads of a detached store are still consistent rows,
+	// only possibly fewer of them.
+	var walkHeld func() bool
+	indexed := true
+	if _, bounded := ctx.Value(coordinationDeadlineKey{}).(time.Time); bounded && nodeReadsDetached(g) {
+		walkHeld = func() bool {
+			d1, d2, d3, hit, indexed, status = lookupBesideMutation(ctx, reader, seedID, keep)
+			return !indexed || len(d1)+len(d2)+len(d3)+status.InferredCount() > 0
+		}
+	}
 	for retried := false; ; retried = true {
-		releaseTopology, parked, ok := beginSettledRead(ctx, g, scope)
+		releaseTopology, parked, ok := beginSettledRead(ctx, g, scope, walkHeld)
 		if !ok {
-			return nil, nil, nil, false, Status{Truncated: true}
+			// A seed no record covers is a plain miss, as with the gate free.
+			status.Truncated, status.MutationRunning, status.Pending = indexed, true, parked
+			return d1, d2, d3, hit, status
 		}
 		unlock, ok := lockResolve(ctx, g)
 		if !ok {
@@ -1538,6 +1555,22 @@ func lookupContext(parent context.Context, g graph.Store, seedID string, selecte
 		}
 		return tiers[0], tiers[1], tiers[2], true, status
 	}
+}
+
+// lookupBesideMutation is lookupContext's walk without the gate. The generation
+// moves only when a mutation ends, so it cannot tell that one replaced rows
+// under the walk: the caller marks every such answer MutationRunning. indexed
+// is false for a seed of a kind that has no reach record.
+func lookupBesideMutation(ctx context.Context, reader graph.Reader, seedID string, keep EdgeFilter) (d1, d2, d3 []Entry, hit, indexed bool, status Status) {
+	n, err := getNodeContext(ctx, reader, seedID)
+	if err != nil || n == nil {
+		return nil, nil, nil, false, true, Status{}
+	}
+	if !ImpactSeedKind(n.Kind) {
+		return nil, nil, nil, false, false, Status{}
+	}
+	tiers, status := computeEntries(ctx, reader, seedID, keep)
+	return tiers[0], tiers[1], tiers[2], true, true, status
 }
 
 // seedScope is seedsScope for one seed.
