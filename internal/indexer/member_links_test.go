@@ -208,6 +208,19 @@ func TestEditsKeepTheLinksBetweenATypeAndItsMethods(t *testing.T) {
 	}
 }
 
+// The deletion of a single file, as the watcher reports it.
+func TestDeletedTypeFileLeavesTheLinksToTheMovedType(t *testing.T) {
+	files := linkFiles("")
+	files["methods.go"] = "package shapes\n\nfunc (b *Box) Area() int { return 1 }\n\nfunc (b *Box) Double() int { return 2 }\n"
+	r := newLinkRepo(t, files)
+	r.save(map[string]string{"moved.go": linkType})
+	delete(r.files, "box.go")
+	r.write("box.go")
+	_, _, err := r.mi.incrementalEvictRepoRaw("repo", "box.go")
+	require.NoError(t, err)
+	r.requireFresh()
+}
+
 // A component's file is saved; the file that renders it is not.
 func TestSaveKeepsTheLinkToARenderedComponent(t *testing.T) {
 	r := newLinkRepo(t, map[string]string{

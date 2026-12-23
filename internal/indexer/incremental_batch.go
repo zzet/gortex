@@ -3639,6 +3639,9 @@ func (idx *Indexer) evictDeletedFilesBatchedWithCallers(
 				markerBatch.renamedRequireCallers = appendUniqueSorted(markerBatch.renamedRequireCallers, batchRenamed...)
 			}
 		}
+		if markerBatch != nil {
+			plan.TypeIDs = appendUniqueSorted(plan.TypeIDs, markerBatch.methodOwners...)
+		}
 		idx.deleteEnrichmentByNodeIDs(nodeIDs)
 		// Canonical FTS lifetime is decided with its owners in the backend.
 		idx.deleteSymbolFTS(ftsNodeIDs)
