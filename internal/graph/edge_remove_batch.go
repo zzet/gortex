@@ -27,6 +27,26 @@ func RemoveEdgesExact(store Store, edges []*Edge) int {
 	return removed
 }
 
+// ReceiptFilesForRemovedEdges returns the files a mutation receipt names for
+// removed edges, and whether naming them describes the removal exactly.
+//
+// It does for module links. The resolver binds no reference through a
+// depends_on_module edge, so a file that loses one has nothing to bind again.
+// A removal of any other kind can leave work these files do not lead to, and
+// both backends fail the receipt closed for it.
+func ReceiptFilesForRemovedEdges(edges []*Edge) (files []string, exact bool) {
+	for _, edge := range edges {
+		if edge == nil {
+			continue
+		}
+		if edge.Kind != EdgeDependsOnModule || edge.FilePath == "" {
+			return nil, false
+		}
+		files = append(files, edge.FilePath)
+	}
+	return files, true
+}
+
 // RemoveEdgesExact deletes complete edge identities from the in-memory
 // adjacency indexes. The loop is entirely in-process; disk backends provide a
 // single-transaction implementation rather than inheriting it.
@@ -38,7 +58,11 @@ func (g *Graph) RemoveEdgesExact(edges []*Edge) int {
 	if receiptActive {
 		defer g.endReceiptMutation()
 	}
-	g.markMutationReceiptsIncomplete()
+	if files, exact := ReceiptFilesForRemovedEdges(edges); exact {
+		g.recordChangedFilesForReceipts(files)
+	} else {
+		g.markMutationReceiptsIncomplete()
+	}
 
 	removed := 0
 	seen := make(map[edgeKey]struct{}, len(edges))

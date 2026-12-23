@@ -62,21 +62,26 @@ func (idx *Indexer) relinkImportNodesToModules(nodes []*graph.Node) {
 //
 // Every manifest's rows are written again, in a whole index's order: a module
 // two manifests name is stored at the later one's path, so either's eviction
-// takes it from both. go.mod's are left out. No other manifest shares its
-// modules, and refreshIncrementalContractManifests has written them.
+// takes it from both. go.mod shares no module with another manifest. Its own
+// rows are left to refreshIncrementalContractManifests, and a batch that names
+// no other root manifest rewrites none.
 func (idx *Indexer) refreshManifestModules(saved, deleted []string) {
 	if idx == nil || idx.rootPath == "" || !idx.config.Coverage.IsEnabled("modules") {
 		return
 	}
 	manifests := rootManifests()
-	isManifest := func(rel string) bool {
-		return slices.ContainsFunc(manifests, func(m rootManifest) bool { return m.path == rel })
+	var changed []string
+	for _, m := range manifests {
+		if slices.Contains(deleted, m.path) || slices.ContainsFunc(saved, func(path string) bool {
+			return filepath.Base(path) == m.path && idx.relKey(path) == m.path
+		}) {
+			changed = append(changed, m.path)
+		}
 	}
-	if !slices.ContainsFunc(deleted, isManifest) && !slices.ContainsFunc(saved, func(path string) bool {
-		return isManifest(filepath.Base(path)) && isManifest(idx.relKey(path))
-	}) {
+	if len(changed) == 0 {
 		return
 	}
+	rewrite := len(changed) > 1 || changed[0] != goModPath
 	links := newModuleLinks()
 	for _, m := range manifests {
 		src, err := idx.readFileContent(filepath.Join(idx.rootPath, m.path))
@@ -84,12 +89,14 @@ func (idx *Indexer) refreshManifestModules(saved, deleted []string) {
 			continue
 		}
 		specs := m.parse(src)
-		if m.path != goModPath {
+		if rewrite && m.path != goModPath {
 			idx.addManifestModules(m.path, src, specs)
 		}
 		links.add(m, src, specs)
 	}
-	idx.extractPackageWorkspace()
+	if rewrite {
+		idx.extractPackageWorkspace()
+	}
 	for batch := range slices.Chunk(idx.repoImportNodes(), moduleLinkReadBatch) {
 		stale, missing := links.diff(idx.graph, batch)
 		graph.RemoveEdgesExact(idx.graph, stale)

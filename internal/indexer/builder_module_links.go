@@ -145,18 +145,17 @@ func (b *SparseGenerationBuilder) collectRelinkedImporters(
 		return nil
 	}
 	links := targetModuleLinks(req)
+	// The scoped read collectGoModDependents makes, for the same reason: every
+	// repository of the corpus has import nodes.
+	scoped := graph.NewDeltaWriter(req.Base, nil)
 	var imports []*graph.Node
-	for node := range req.Base.NodesByKind(graph.KindImport) {
+	for node := range scoped.NodesInScopeSeq([]string{req.RepoPrefix}, nil, graph.KindImport) {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if node == nil || node.FilePath == "" {
-			continue
+		if node.FilePath != "" {
+			imports = append(imports, node)
 		}
-		if _, owned := builderRelPath(req.RepoPrefix, node.FilePath); !owned {
-			continue
-		}
-		imports = append(imports, node)
 	}
 	for batch := range slices.Chunk(imports, moduleLinkReadBatch) {
 		if err := ctx.Err(); err != nil {
