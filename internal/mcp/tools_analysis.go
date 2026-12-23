@@ -13,7 +13,6 @@ import (
 	"github.com/zzet/gortex/internal/contracts"
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/graphview"
-	"github.com/zzet/gortex/internal/reach"
 	"go.uber.org/zap"
 )
 
@@ -397,6 +396,54 @@ func (s *Server) handleDetectChanges(ctx context.Context, req mcp.CallToolReques
 	return s.detectChanges(ctx, req, target)
 }
 
+// checkEmbeddedDiffRoot refuses a diff of an explicit embedded index whose
+// root git would answer for from another repository or another index. It
+// accepts every root the server did not pin.
+func (s *Server) checkEmbeddedDiffRoot(ctx context.Context, repoRoot string) error {
+	if s.embeddedIndexRoot == "" {
+		return nil
+	}
+	// A foreign Git directory can select its own index even when --show-toplevel matches.
+	for _, key := range []string{"GIT_DIR", "GIT_COMMON_DIR", "GIT_WORK_TREE", "GIT_IMPLICIT_WORK_TREE", "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_SHALLOW_FILE", "GIT_GRAFT_FILE", "GIT_REPLACE_REF_BASE", "GIT_NAMESPACE"} {
+		if _, set := os.LookupEnv(key); set {
+			return errors.New("unset " + key + " before detecting changes in an explicit embedded index")
+		}
+	}
+	top, err := analysis.GitDiffRoot(ctx, repoRoot)
+	if err != nil {
+		return err
+	}
+	if !embeddedRootWithin(repoRoot, top) {
+		return errors.New("embedded index is outside the Git working tree " + top + ", so changes cannot be detected")
+	}
+	if !embeddedIndexMatches(repoRoot) {
+		return errors.New("GIT_INDEX_FILE must identify the embedded working tree's own index; unset it to use the default")
+	}
+	return nil
+}
+
+// checkoutGraphStatus reports whether the request's graph can speak for the
+// working copy it selected: "ready", or "pending" or "failed" with the reason.
+// A request that selected no checkout is always ready.
+func checkoutGraphStatus(ctx context.Context, pending bool, freshnessErr error) (status, detail string) {
+	status = "ready"
+	if pending {
+		status, detail = "pending", "checkout changes are committed but graph publication is pending"
+	}
+	if freshnessErr != nil {
+		status, detail = "failed", freshnessErr.Error()
+	}
+	if control := checkoutControlFromContext(ctx); control != nil && control.CheckoutScoped {
+		view := requestViewFromContext(ctx)
+		if view == nil || view.rider == nil || !view.rider.Exact || !view.routed() {
+			if status == "ready" {
+				status, detail = "pending", "the selected checkout has no exact published graph view"
+			}
+		}
+	}
+	return status, detail
+}
+
 func (s *Server) detectChanges(ctx context.Context, req mcp.CallToolRequest, target detectTarget) (*mcp.CallToolResult, error) {
 	scope := req.GetString("scope", "unstaged")
 	baseRef := req.GetString("base_ref", "main")
@@ -410,23 +457,8 @@ func (s *Server) detectChanges(ctx context.Context, req mcp.CallToolRequest, tar
 		freshness = takeRequestFreshness(&req)
 	}
 	// Discovery runs inside the cancellable run, so it needs no cap of its own.
-	if s.embeddedIndexRoot != "" {
-		// A foreign Git directory can select its own index even when --show-toplevel matches.
-		for _, key := range []string{"GIT_DIR", "GIT_COMMON_DIR", "GIT_WORK_TREE", "GIT_IMPLICIT_WORK_TREE", "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_SHALLOW_FILE", "GIT_GRAFT_FILE", "GIT_REPLACE_REF_BASE", "GIT_NAMESPACE"} {
-			if _, set := os.LookupEnv(key); set {
-				return mcp.NewToolResultError("unset " + key + " before detecting changes in an explicit embedded index"), nil
-			}
-		}
-		top, err := analysis.GitDiffRoot(ctx, repoRoot)
-		if err != nil {
-			return detectDiffError(err, repoRoot), nil
-		}
-		if !embeddedRootWithin(repoRoot, top) {
-			return mcp.NewToolResultError("embedded index is outside the Git working tree " + top + ", so changes cannot be detected"), nil
-		}
-		if !embeddedIndexMatches(repoRoot) {
-			return mcp.NewToolResultError("GIT_INDEX_FILE must identify the embedded working tree's own index; unset it to use the default"), nil
-		}
+	if err := s.checkEmbeddedDiffRoot(ctx, repoRoot); err != nil {
+		return detectDiffError(err, repoRoot), nil
 	}
 	var pending bool
 	var freshnessErr error
@@ -499,21 +531,7 @@ func (s *Server) detectChanges(ctx context.Context, req mcp.CallToolRequest, tar
 		return res, err
 	}
 	reader := s.readerFor(ctx)
-	graphStatus, graphDetail := "ready", ""
-	if pending {
-		graphStatus, graphDetail = "pending", "checkout changes are committed but graph publication is pending"
-	}
-	if freshnessErr != nil {
-		graphStatus, graphDetail = "failed", freshnessErr.Error()
-	}
-	if control != nil && control.CheckoutScoped {
-		view := requestViewFromContext(ctx)
-		if view == nil || view.rider == nil || !view.rider.Exact || !view.routed() {
-			if graphStatus == "ready" {
-				graphStatus, graphDetail = "pending", "the selected checkout has no exact published graph view"
-			}
-		}
-	}
+	graphStatus, graphDetail := checkoutGraphStatus(ctx, pending, freshnessErr)
 	if graphStatus != "ready" {
 		// Git can still report file changes, but stale/base symbols must not
 		// impersonate the selected checkout's changed symbols or impact.
@@ -543,12 +561,8 @@ func (s *Server) detectChanges(ctx context.Context, req mcp.CallToolRequest, tar
 	// Run impact analysis strictly on tracked changed symbols: untracked files
 	// are reported in changed_files/file_changes/changed_symbols but never
 	// seed impact traversal or relation-freshness waits.
-	symbolIDs := make([]string, 0, len(diff.ChangedSymbols))
-	for _, cs := range diff.ChangedSymbols {
-		if !cs.Untracked && !reach.IsImpactBinding(graph.NodeKind(cs.Kind)) {
-			symbolIDs = append(symbolIDs, cs.ID)
-		}
-	}
+	change := diffPrediction(repoPrefix, diff)
+	symbolIDs := change.impactIDs
 	counts := func(affected int) map[string]int {
 		return map[string]int{
 			"repos":        1,
@@ -642,7 +656,7 @@ func (s *Server) detectChanges(ctx context.Context, req mcp.CallToolRequest, tar
 	}
 
 	walkCtx, waits := withImpactCoordinationWaits(impactWalkContext(ctx, freshness))
-	impact, enrichment, err := s.analyzeDiffImpactBudget(walkCtx, budget, symbolIDs)
+	impact, enrichment, err := s.analyzeDiffImpactBudget(walkCtx, budget, change)
 	if err != nil {
 		return mcp.NewToolResultError(err.Error()), nil
 	}

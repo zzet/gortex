@@ -13,9 +13,10 @@ import (
 // files half replaced: from the restub that parks their incoming references
 // (parked_references.go), through the eviction of their rows, to the AddBatch
 // that re-adds them (indexFile, commitStructuralIncrementalBatch), or a whole
-// delete-then-add rename batch. The steps are separate store writes, so a
-// reader inside the window can see a caller file with no rows, or a parked
-// reference not yet recorded. References still parked after the window are
+// delete-then-add rename batch. A structural batch on a SQLite store does all
+// three in one transaction and its files stay whole; elsewhere the steps are
+// separate store writes, so a reader inside the window can see a caller file
+// with no rows, or a parked reference not yet recorded. References still parked after the window are
 // in the parked-reference ledger. Windows never wait on
 // readers; a reader that must not act on such a read observes
 // StructuralReplaceState before and after it.
@@ -321,9 +322,9 @@ var structuralReplaceHook atomic.Pointer[func(writer string, graphPaths []string
 // SetStructuralReplaceHookForTest installs a hook that runs at fixed points of
 // a re-index and returns a function that restores the previous hook. Writers
 // "indexFile" and "structuralBatch" run it after a file eviction and before
-// the re-add, "repository" after a whole-repository eviction, and
-// "structuralBatchAdded" after the batch re-add and before resolution. Tests
-// use it to hold a re-index at that point.
+// the re-add, or before the transaction that does both; "repository" runs it
+// after a whole-repository eviction, and "structuralBatchAdded" after the batch
+// re-add and before resolution. Tests use it to hold a re-index at that point.
 func SetStructuralReplaceHookForTest(hook func(writer string, graphPaths []string)) (restore func()) {
 	previous := structuralReplaceHook.Swap(&hook)
 	return func() { structuralReplaceHook.Store(previous) }

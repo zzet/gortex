@@ -14,3 +14,26 @@ package graph
 type RepoScopedInEdgeReader interface {
 	GetInEdgesByNodeIDsFromRepos(ids, repos []string) (rows map[string][]*Edge, handled bool, err error)
 }
+
+// InEdgesFromRepos is r.GetInEdgesByNodeIDs(ids) read through the
+// RepoScopedInEdgeReader at the bottom of r, if there is one: a composed view
+// applies its ownership rule to the narrowed rows as it does to the full ones.
+// The narrow is best effort. A layer's own rows come whole, and a bottom that
+// cannot narrow returns every repository's, so a caller still checks sources.
+func InEdgesFromRepos(r Reader, ids, repos []string) map[string][]*Edge {
+	switch v := r.(type) {
+	case *OverlaidView:
+		return v.composeInEdges(ids, func(base Reader, ids []string) map[string][]*Edge {
+			return InEdgesFromRepos(base, ids, repos)
+		})
+	case Unwrapper:
+		if inner := v.Unwrap(); inner != nil {
+			return InEdgesFromRepos(inner, ids, repos)
+		}
+	case RepoScopedInEdgeReader:
+		if rows, handled, err := v.GetInEdgesByNodeIDsFromRepos(ids, repos); handled && err == nil {
+			return rows
+		}
+	}
+	return r.GetInEdgesByNodeIDs(ids)
+}

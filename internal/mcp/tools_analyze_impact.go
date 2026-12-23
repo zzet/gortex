@@ -241,7 +241,7 @@ func (s *Server) resolveImpactTarget(ctx context.Context, symbol, file string) (
 			return nil, NewStructuredErrorResult(StructuredError{
 				ErrorCode: ErrCodeInvalidArgument,
 				Message:   fmt.Sprintf("impact target %q is ambiguous", symbol),
-				Data:      map[string]any{"field": "target.symbol", "symbol": symbol, "candidates": ambiguous},
+				Data:      s.withHiddenPlaceholders(ctx, map[string]any{"field": "target.symbol", "symbol": symbol, "candidates": ambiguous}, symbol, ambiguous),
 			})
 		}
 		node := reader.GetNode(canonical)

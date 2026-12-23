@@ -512,7 +512,7 @@ func (s *search) buildGap(maxFrontier int, depthExceeded bool) *Gap {
 		if b.Reason == boundaryDynamicDispatch {
 			hasDyn = true
 			if len(dynNames) < 3 {
-				dynNames = append(dynNames, graph.UnresolvedName(b.Target))
+				dynNames = append(dynNames, graph.UnresolvedSymbolName(b.Target))
 			}
 		} else {
 			hasExt = true
