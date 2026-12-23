@@ -253,6 +253,7 @@ func (mi *MultiIndexer) runIncrementalDerivedPassesWithPriorTopologyHeld(
 	if len(prefixSet) == 0 {
 		return report
 	}
+	merged = merged.rederiveUncovered(mi.graph, prior)
 	report.Repos = len(prefixSet)
 	report.Files = len(merged.Files)
 	report.TypeIDs = len(merged.TypeIDs)

@@ -1012,6 +1012,9 @@ func (s *Server) assembleEnvelope(ctx context.Context, p *prediction, violations
 			"test_files":           p.impact.TestFiles,
 			"lower_bound":          p.impact.LowerBound,
 		}
+		if p.impact.Pending {
+			env.Blast["pending"] = true
+		}
 		if p.impact.UnverifiedParameterType {
 			env.Blast["unverified_parameter_type"] = true
 			env.Blast["inferred_count"] = p.impact.InferredCount

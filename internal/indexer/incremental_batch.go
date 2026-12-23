@@ -310,6 +310,16 @@ func (idx *Indexer) reindexIncrementalFilesBatched(
 		return invalidation, reparsed, failed, versionChanged
 	}
 
+	if markerBatch != nil && markerBatch.overtaken != nil && len(staleFiles) == 1 && len(failed) == 1 &&
+		slices.Equal(failed, versionChanged) && markerBatch.overtaken() {
+		// The queued newer edit applies this file from its own read. Applying
+		// it here too would only hold the lane for the same work twice.
+		markerBatch.bodyOvertaken = true
+		idx.reparsedThisRun.Store(true)
+		invalidation.Files = appendUniqueSorted(invalidation.Files, idx.graphFilePaths(failed)...)
+		return invalidation, reparsed, failed, versionChanged
+	}
+
 	var retryPaths, permissionFailed []string
 	for _, path := range failed {
 		if errors.Is(idx.fileIndexFailureError(path), os.ErrPermission) {
@@ -659,6 +669,9 @@ func (idx *Indexer) reindexIncrementalChunk(
 			idx.noteFileIndexFailure(filePath, err)
 			readFailed = append(readFailed, filePath)
 		}
+	}
+	if markerBatch != nil && markerBatch.overtaken != nil && len(receipts) == 1 {
+		markerBatch.bodyRead = receipts[0].readVersion
 	}
 	freshPaths, stalePaths := idx.recordFileReadVersionsBatched(receipts)
 	mtimes.end()
@@ -2629,7 +2642,7 @@ func evictDetachedRecordedEdges(g graph.Store, paths []string) int {
 	}
 	var doomed []*graph.Edge
 	for _, edge := range reader.RecordedEdgesAt(paths) {
-		if edge != nil && (strings.Contains(edge.From, graph.UnresolvedMarker) || graph.IsStub(edge.From)) {
+		if edge != nil && graph.DetachedEdgeSource(edge.From) {
 			doomed = append(doomed, edge)
 		}
 	}

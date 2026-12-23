@@ -366,6 +366,33 @@ func (p *capabilityPrior) hierarchyNow(g graph.Store) []*graph.Edge {
 	return rows
 }
 
+// followedBy is the prior of two mutations whose derived pass runs once, after
+// both: p was captured before the first and next before the second. The
+// derived rows the first evicted were not back when next was captured, so p's
+// record of the files stands; next adds only the outside sources whose edges
+// the second eviction deleted. What p holds for a node the mutations changed
+// is not reused: every reader compares it with the node as it is now.
+//
+// It is nil when the two do not cover the same files.
+func (p *capabilityPrior) followedBy(next *capabilityPrior) *capabilityPrior {
+	if p == nil || next == nil || !sameStringSet(p.files, next.files) {
+		return nil
+	}
+	merged := *p
+	merged.restoration = make(map[string]map[string]struct{}, len(p.restoration)+len(next.restoration))
+	for _, restoration := range []map[string]map[string]struct{}{p.restoration, next.restoration} {
+		for id, targets := range restoration {
+			if merged.restoration[id] == nil {
+				merged.restoration[id] = make(map[string]struct{}, len(targets))
+			}
+			for target := range targets {
+				merged.restoration[id][target] = struct{}{}
+			}
+		}
+	}
+	return &merged
+}
+
 // covers reports whether the prior was captured for every file of a derived
 // frontier. A partial prior cannot bound the pass; the caller then runs the
 // full frontier.
