@@ -132,6 +132,8 @@ type storeCore struct {
 	// fence transaction, seal, writer drain) this store ran; a fenced
 	// continuation skips them (RetirePayloadGenerationQuantumFenced).
 	retirementPreambles atomic.Int64
+	// generationRetired observes finished retirements (OnGenerationRetired).
+	generationRetired atomic.Pointer[func(RetiredGeneration)]
 	// backgroundCheckpoint coordinates the periodic PASSIVE worker and reclaim
 	// with the generation-scoped bulk owner and the final bulk durability
 	// checkpoint before any of them touches the physical writer. It lives on
@@ -149,6 +151,9 @@ type storeCore struct {
 	catalogRootCache  catalogReadCache[catalogRootKey, []Checkout]
 	catalogGraphCache catalogReadCache[string, []DedicatedGraph]
 	catalogRouteCache catalogReadCache[string, catalogRouteResult]
+	// cohortQueue applies persisted contract cohort rows off the publish and
+	// read paths (contract_published_cohort_queue.go).
+	cohortQueue contractCohortQueue
 	// previewRank is the long-lived graph-preview ranking connection
 	// (graph_preview_conn.go), opened on first use and closed with the store.
 	previewRank previewRankPool
@@ -2095,6 +2100,8 @@ func (s *Store) Close() (closeErr error) {
 	if !s.ownsCore {
 		return nil
 	}
+	// Queued cohort rows are written while the store still accepts writes.
+	s.cohortQueue.close(s)
 	// Before GenerationInvalidationStoreClosed below: caches keyed by this
 	// core stop publishing for it (Closed).
 	if !s.coreless() {

@@ -645,9 +645,67 @@ type StorageStatus struct {
 	// whether NodeCount/EdgeCount read them, and — on an exact status only —
 	// the drift check against a recount.
 	RowCounters *RowCounterStatus `json:"row_counters,omitempty"`
+	// StoredCopies is, per repository, the full copies the store holds and why
+	// each is kept. Absent when it could not be read.
+	StoredCopies []RepoStoredCopies `json:"stored_copies,omitempty"`
+	// LiveCorpus is all of generation 0. It exceeds the sum of the
+	// repositories' shares by the rows added after they were indexed.
+	LiveCorpus *StoredRows `json:"live_corpus,omitempty"`
 
 	// SymbolSearchErrors reports cumulative failures for the shared search store.
 	SymbolSearchErrors *SymbolSearchErrorStatus `json:"symbol_search_errors,omitempty"`
+}
+
+// RepoStoredCopies is what the store holds for one repository. Row counts come
+// from maintained counters and sizes are estimated from them, never measured.
+type RepoStoredCopies struct {
+	// Repo is empty for a removed repository whose copies await cleanup, and
+	// for the workspace's contract analysis results (graph_id
+	// "contract_analysis").
+	Repo    string `json:"repo"`
+	GraphID string `json:"graph_id"`
+	// FullCopies counts the live corpus, when present, and every entry of
+	// Generations.
+	FullCopies int `json:"full_copies"`
+	// LiveCorpus is the repository's share of generation 0, by the counts
+	// recorded when it was last indexed; rows added since are not in it.
+	LiveCorpus  *StoredRows  `json:"live_corpus,omitempty"`
+	Generations []StoredCopy `json:"generations,omitempty"`
+	// Layers counts the repository's other generations, which hold changes or
+	// analysis results rather than a full copy. LayerRows leaves out the
+	// LayersUnknown whose counts were unavailable.
+	Layers        int         `json:"layers"`
+	LayerRows     *StoredRows `json:"layer_rows,omitempty"`
+	LayersUnknown int         `json:"layers_unknown,omitempty"`
+}
+
+// StoredRows is a row count and the size estimated from it.
+type StoredRows struct {
+	Nodes                int64 `json:"nodes"`
+	Edges                int64 `json:"edges"`
+	IndexedBytesEstimate int64 `json:"indexed_bytes_estimate"`
+}
+
+// StoredCopy is one full copy beside the live corpus.
+type StoredCopy struct {
+	GenerationID int64  `json:"generation_id"`
+	State        string `json:"state"`
+	// Reason is active, retention_window, worktree, ref_view, building or
+	// retired (waiting for cleanup).
+	Reason string `json:"reason"`
+	// Worktrees and RefViews stand on a replaced copy.
+	Worktrees []StoredCopyWorktree `json:"worktrees,omitempty"`
+	RefViews  []string             `json:"ref_views,omitempty"`
+	// Rows is absent when the counters could not answer.
+	Rows *StoredRows `json:"rows,omitempty"`
+}
+
+// StoredCopyWorktree is a worktree whose view stands on a replaced copy.
+type StoredCopyWorktree struct {
+	CheckoutID string `json:"checkout_id"`
+	RootPath   string `json:"root_path,omitempty"`
+	// Dormant reports a worktree with no running build loop.
+	Dormant bool `json:"dormant,omitempty"`
 }
 
 // SymbolSearchErrorStatus separates request cancellation from storage faults.
@@ -1003,6 +1061,10 @@ type ViewsStatus struct {
 	// debt and when a generation was last removed. Absent when nothing is
 	// owed, parked, retiring, failed or abandoned-building.
 	RetirementBacklog *RetirementBacklog `json:"retirement_backlog,omitempty"`
+	// StoredCopies comes from the same listings but names generations and
+	// worktrees, so the controller moves it to StorageStatus, where it is sent.
+	StoredCopies []RepoStoredCopies `json:"-"`
+	LiveCorpus   *StoredRows        `json:"-"`
 	// Counters is the view-lifecycle metric registry flattened to series key
 	// and value, zero-valued series omitted. Every label in a key comes from
 	// a fixed vocabulary, so the map's size is a property of the build rather

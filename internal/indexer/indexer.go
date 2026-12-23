@@ -3782,15 +3782,6 @@ func (idx *Indexer) indexCtxRaw(ctx context.Context, root string) (result *Index
 			idx.abandonRepoReplacement(markerTarget)
 		}
 	}()
-	inlinePassesOwed := false
-	defer func() {
-		if inlinePassesOwed && !shadowTaken && retErr != nil {
-			if err := idx.beginRepoReplacement(withReplacementIndex(ctx), markerTarget); err != nil {
-				idx.logger.Warn("indexer: record re-track for an interrupted index failed",
-					zap.String("repo", idx.RepoPrefix()), zap.Error(err))
-			}
-		}
-	}()
 
 	if shadowTaken {
 		// Keep the persisted repository queryable while the replacement graph is
@@ -3923,9 +3914,11 @@ func (idx *Indexer) indexCtxRaw(ctx context.Context, root string) (result *Index
 			endReplace := idx.repositoryReindex.begin(idx.RepoPrefix())
 			defer endReplace()
 			shadowEvictionBegun = true
-			if idx.repositoryMutationOwner != nil {
-				restubGoModuleRepoIncoming(diskTarget, idx.RepoPrefix())
-			}
+			defer func() {
+				if retErr != nil && !derivedGenerationTarget(diskTarget) {
+					retErr = idx.rebindAfterFailedReplacement(retErr)
+				}
+			}()
 			var evictedNodes, evictedEdges int
 			sqliteTarget, isSQLite := diskTarget.(*store_sqlite.Store)
 			retirement := isSQLite && sqliteTarget.SupportsShadowReplacementRetirement()
@@ -3936,6 +3929,10 @@ func (idx *Indexer) indexCtxRaw(ctx context.Context, root string) (result *Index
 				var err error
 				if err := restubTrackedNpmRepoIncoming(diskTarget, idx.RepoPrefix()); err != nil {
 					retErr = err
+					return
+				}
+				if _, err := parkRepoIncoming(diskTarget, idx.RepoPrefix()); err != nil {
+					retErr = fmt.Errorf("indexer: park references from other repositories: %w", err)
 					return
 				}
 				shadowReplacementStarted = true
@@ -5047,6 +5044,12 @@ func (idx *Indexer) indexCtxRaw(ctx context.Context, root string) (result *Index
 			); err != nil {
 				return nil, fmt.Errorf("indexer: streaming-flush compact sidecars %d..%d: %w", chunkStart, chunkEnd, err)
 			}
+			if chunkEnd == len(files) && !idx.deferResolve.Load() {
+				if err := idx.beginRepoReplacement(withReplacementIndex(ctx), markerTarget); err != nil {
+					idx.graph = streamingDisk
+					return nil, err
+				}
+			}
 			// This chunk's nodes are durable on disk now, so persist its
 			// files' mtimes — a kill mid-track then resumes from this chunk
 			// boundary instead of re-tracking the whole large first index
@@ -5097,6 +5100,12 @@ func (idx *Indexer) indexCtxRaw(ctx context.Context, root string) (result *Index
 	// means the exact sparse generation payload, not the repository's other
 	// generations. Incremental/partial mutation APIs never cross this boundary.
 	contentWalkComplete = true
+
+	if !shadowTaken && !idx.deferResolve.Load() {
+		if err := idx.beginRepoReplacement(withReplacementIndex(ctx), markerTarget); err != nil {
+			return nil, err
+		}
+	}
 
 	// A pressure-sized shadow reserves its drain turn as soon as parsing has
 	// produced the graph. The later deferred drain marks this reservation ready
@@ -5242,7 +5251,6 @@ func (idx *Indexer) indexCtxRaw(ctx context.Context, root string) (result *Index
 			}
 			graph.MaybeEnsurePlannerStatsFresh(statsCtx, idx.indexStateTarget(nil))
 		}
-		inlinePassesOwed = true
 		resolveStarted := time.Now()
 		resolveStats, resolveErr := idx.resolver.ResolveAllContext(ctx)
 		switch {
@@ -6241,6 +6249,11 @@ func (idx *Indexer) indexFile(
 		reuseIdx, priorUnresolved = nil, nil
 	}
 	pruneJSReuseForStage(graphPath, reuseIdx, priorNodes, result.Nodes, result.Edges, idx.nuxtBindingChecker())
+	if len(reuseIdx) > 0 {
+		addedNames := make(map[string]struct{})
+		collectAddedNames(addedNames, priorNodes, result.Nodes)
+		dropReuseOfAddedNames(reuseIdx, addedNames)
+	}
 	if reused := applyResolvedOutEdges(idx.graph, result.Edges, reuseIdx, newNodeIDs); reused > 0 {
 		idx.logger.Debug("indexer: reused prior resolutions",
 			zap.Int("edges", reused), zap.String("file", graphPath))
@@ -6275,6 +6288,7 @@ func (idx *Indexer) indexFile(
 	if delta := jsModuleExportDelta(graphPath, priorNodes, result.Nodes, result.Edges, resolutionStale); !delta.empty() {
 		bindingCallers = append(bindingCallers, idx.parkModuleDependents([]jsModuleDelta{delta}, markerBatch.priorJSForwardersOf(), markerBatch)...)
 	}
+	bindingCallers = append(bindingCallers, idx.parkReturnedImports(graphPath, priorNodes, result.Nodes, markerBatch)...)
 	idx.rebindParkedCalls(bindingCallers, markerBatch)
 	// No subsequent stage reads source bytes or the parse tree. Release both
 	// here instead of retaining them through resolver/enrichment work; the
@@ -6335,7 +6349,8 @@ func (idx *Indexer) indexFile(
 			idx.resolver.SetPriorDeclarations(map[string]resolver.DeclarationSurface{graphPath: priorDeclarations})
 		}
 		resolveStarted := time.Now()
-		markerBatch.recordResolveStats(idx.resolver.ResolveFileAndIncoming(graphPath))
+		resolveStats := idx.resolver.ResolveFileAndIncoming(graphPath)
+		markerBatch.recordResolveStats(resolveStats)
 		resolveDuration = time.Since(resolveStarted)
 		idx.resolver.SetIncrementalSkip(nil)
 		idx.resolver.SetPriorDeclarations(nil)
@@ -6391,7 +6406,8 @@ func (idx *Indexer) indexFile(
 		// would also fan out is already a no-op.
 		if !skipped {
 			refFactsStarted := time.Now()
-			idx.persistRefFactsForFiles([]string{graphPath})
+			factFiles := appendUniqueSorted([]string{graphPath}, bindingCallers...)
+			idx.persistRefFactsForFiles(appendUniqueSorted(factFiles, idx.reboundFactFiles(resolveStats)...))
 			refFactsDuration = time.Since(refFactsStarted)
 			// Affected-by re-resolution: if this save changed a symbol's
 			// signature or kind, or removed a symbol, re-resolve the files
@@ -6954,7 +6970,7 @@ func (idx *Indexer) restubIncomingRefsForReplacement(graphPath string, result *p
 				batch = append(batch, graph.EdgeReindex{Edge: e, OldTo: oldTo})
 				continue
 			}
-			edgeStub, isRenamed := restubStubForEdge(e, n.Name, defaultStub)
+			edgeStub, isRenamed := restubStubForEdge(e, n, defaultStub)
 			if isRenamed {
 				e.To = edgeStub
 				e.CrossRepo = false
@@ -8560,6 +8576,12 @@ func (idx *Indexer) incrementalReindexPathsMode(
 		sourceStaleFiles, deletedFiles, markerBatch, mode.surfaceFirstVersionChange,
 	)
 	if err := idx.batchRefusal(); err != nil {
+		if markerBatch.deferResolverCatchup && len(reparsedFiles) > 0 {
+			// The files finished before the refusal count as current, so no
+			// later pass takes them again, and their catch-up never runs.
+			finished := appendUniqueSorted(idx.graphFilePaths(reparsedFiles), markerBatch.bindingCallers...)
+			idx.recordPendingResolutionRetry(finished, true, invalidation)
+		}
 		return nil, err
 	}
 	if len(extractorRestateLangs) > 0 {

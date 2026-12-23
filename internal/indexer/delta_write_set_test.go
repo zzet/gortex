@@ -445,6 +445,12 @@ func TestCommittedBaseClosureCapIsSizedOffTheChangeSet(t *testing.T) {
 			Changes:  changes(n),
 		}
 	}
+	refCommit := func(base int64, n int) BuildRequest {
+		return BuildRequest{
+			Identity: GenerationIdentity{OwnerKind: refViewOwnerKind, GenerationKind: CommitLayerGenerationKind, BaseGenerationID: base},
+			Changes:  changes(n),
+		}
+	}
 	for _, tc := range []struct {
 		name       string
 		knob       int
@@ -463,8 +469,8 @@ func TestCommittedBaseClosureCapIsSizedOffTheChangeSet(t *testing.T) {
 			BuildRequest{Identity: GenerationIdentity{GenerationKind: "commit", BaseGenerationID: 7}, Changes: changes(50)},
 			200, ClosureCapFromDefault},
 
-		// Automatic checkout commits grow only their unset default. Ref and
-		// legacy identities above retain the flat default.
+		// Checkout and ref-view commits over a published base grow only their
+		// unset default. The legacy identities above retain the flat default.
 		{"an empty checkout delta keeps the default", 0, checkout(0), 200, ClosureCapFromDefault},
 		{"a one-file checkout delta keeps the default", 0, checkout(1), 200, ClosureCapFromDefault},
 		{"a twenty-six-file checkout delta grows the default", 0, checkout(26), 832, ClosureCapFromChangeSized},
@@ -477,9 +483,10 @@ func TestCommittedBaseClosureCapIsSizedOffTheChangeSet(t *testing.T) {
 		{"a commit without a checkout keeps the default", 0,
 			BuildRequest{Identity: GenerationIdentity{OwnerKind: checkoutLayerOwnerKind, GenerationKind: CommitLayerGenerationKind, BaseGenerationID: 7}, Changes: changes(26)},
 			200, ClosureCapFromDefault},
-		{"a ref commit keeps the default even with a checkout id", 0,
-			BuildRequest{Identity: GenerationIdentity{OwnerKind: refViewOwnerKind, CheckoutID: "checkout", GenerationKind: CommitLayerGenerationKind, BaseGenerationID: 7}, Changes: changes(26)},
-			200, ClosureCapFromDefault},
+		{"a ref commit grows the default like a checkout", 0, refCommit(7, 26), 832, ClosureCapFromChangeSized},
+		{"a one-file ref commit keeps the default", 0, refCommit(7, 1), 200, ClosureCapFromDefault},
+		{"a ref commit keeps a low operator cap", 17, refCommit(7, 26), 17, ClosureCapFromOperator},
+		{"a ref commit without a published base keeps the default", 0, refCommit(0, 26), 200, ClosureCapFromDefault},
 
 		// A committed base with no knob set: the computed cap, clamped.
 		{"a one-file commit gets the floor", 0, committed(1), 200, ClosureCapFromChangeSized},

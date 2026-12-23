@@ -416,9 +416,7 @@ func (s *Server) handleCheckGuards(ctx context.Context, req mcp.CallToolRequest)
 		return s.respondJSONOrTOON(ctx, req, empty)
 	}
 
-	guardReader := s.readerFor(ctx)
-	violations := s.evaluateGuards(guardReader, ids)
-	violations = append(violations, analysis.EvaluateArchitecture(guardReader, s.architecture, ids)...)
+	violations := s.evaluateGuardRules(s.readerFor(ctx), ids)
 
 	if isCompact(req) {
 		var b strings.Builder

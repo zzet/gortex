@@ -177,6 +177,23 @@ func TestChangeContractRiskFloorPreservesStrongerEvidence(t *testing.T) {
 	}
 }
 
+func TestChangeContractRiskScoreGrowsWithBlast(t *testing.T) {
+	srv := &Server{}
+	for _, tc := range []struct {
+		blast, score int
+		tier         string
+	}{
+		{1, 1, "low"},
+		{30, 30, "low"},
+		{90, 45, "medium"},
+	} {
+		p := &prediction{impact: &analysis.ImpactResult{Risk: analysis.RiskLow, TotalAffected: tc.blast}}
+		got := srv.scoreChangeRisk(p)
+		require.Equal(t, tc.score, got.Score, "blast %d", tc.blast)
+		require.Equal(t, tc.tier, got.Tier, "blast %d", tc.blast)
+	}
+}
+
 func TestChangeContractInferredSignaturesDoNotRaiseRisk(t *testing.T) {
 	srv := &Server{}
 	p := &prediction{source: "symbols", impact: &analysis.ImpactResult{

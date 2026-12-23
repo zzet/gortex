@@ -393,8 +393,8 @@ func TestIdleSettingsPrecedence(t *testing.T) {
 	if s.grace() != 5*time.Minute || s.scanEvery() != 150*time.Second {
 		t.Fatalf("a 5-minute park interval: grace=%v scan=%v, want 5m and 2m30s", s.grace(), s.scanEvery())
 	}
-	if d := resolveIdleSettings(IdleCheckoutConfig{}, env(nil)); d.grace() != 10*time.Minute || d.scanEvery() != time.Hour {
-		t.Fatalf("defaults: grace=%v scan=%v, want 10m and 1h", d.grace(), d.scanEvery())
+	if d := resolveIdleSettings(IdleCheckoutConfig{}, env(nil)); d.grace() != 10*time.Minute || d.scanEvery() != staleBaseReleaseAfter {
+		t.Fatalf("defaults: grace=%v scan=%v, want 10m and 15m", d.grace(), d.scanEvery())
 	}
 }
 
