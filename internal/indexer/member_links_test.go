@@ -445,3 +445,19 @@ func TestWorktreeSaveKeepsTheLinksBetweenATypeAndItsMethods(t *testing.T) {
 		view.Close()
 	}
 }
+
+// A test keeps its links to the functions of another module when a save changes
+// a function it also calls. The calls themselves end at the package by then.
+func TestSaveKeepsTestLinksIntoOtherModules(t *testing.T) {
+	const lib = "package shapes\n\nfunc Size() int { return 1 }\n"
+	r := newLinkRepo(t, map[string]string{
+		"go.mod": "module example.test/shapes\n\ngo 1.24\n", "lib.go": lib,
+		"lib_test.go": "package shapes\n\nimport (\n\t\"testing\"\n\n\t\"example.org/check\"\n)\n\nfunc TestSize(t *testing.T) {\n\tcheck.Equal(t, 1, Size())\n\tcheck.True(t, Size() > 0)\n}\n",
+	})
+	for _, content := range []string{lib + "\nfunc Added() {}\n", lib} {
+		r.save(map[string]string{"lib.go": content})
+		r.requireEdge("repo/lib_test.go::TestSize -tests-> dep::example.org/check::Equal")
+		r.requireEdge("repo/lib_test.go::TestSize -tests-> dep::example.org/check::True")
+		r.requireFresh()
+	}
+}

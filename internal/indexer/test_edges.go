@@ -349,9 +349,10 @@ func markTestSymbolsAndEmitEdgesForFilesLocked(g graph.Store, changedFiles []str
 			if edge == nil || edge.Kind != graph.EdgeCalls {
 				continue
 			}
-			if _, seen := seenTargets[edge.To]; !seen {
-				seenTargets[edge.To] = struct{}{}
-				targetIDs = append(targetIDs, edge.To)
+			target := testedTarget(edge)
+			if _, seen := seenTargets[target]; !seen {
+				seenTargets[target] = struct{}{}
+				targetIDs = append(targetIDs, target)
 			}
 		}
 	}
@@ -364,20 +365,21 @@ func markTestSymbolsAndEmitEdgesForFilesLocked(g graph.Store, changedFiles []str
 	edges := make([]*graph.Edge, 0)
 	for _, source := range sourceIDs {
 		for _, edge := range sourceAdjacency[source] {
-			if edge == nil || edge.Kind != graph.EdgeCalls || isTestTarget(edge.To) {
+			if edge == nil || edge.Kind != graph.EdgeCalls {
 				continue
 			}
+			target := testedTarget(edge)
 			// Unresolved calls never clone — see emitTestEdgesAndPersistLocked.
-			if graph.IsUnresolvedTarget(edge.To) {
+			if isTestTarget(target) || graph.IsUnresolvedTarget(target) {
 				continue
 			}
-			key := edge.From + "\x00" + edge.To
+			key := edge.From + "\x00" + target
 			if seenEdges[key] {
 				continue
 			}
 			seenEdges[key] = true
 			edges = append(edges, &graph.Edge{
-				From: edge.From, To: edge.To, Kind: graph.EdgeTests,
+				From: edge.From, To: target, Kind: graph.EdgeTests,
 				FilePath: edge.FilePath, Line: edge.Line, Origin: graph.OriginASTInferred,
 			})
 		}
@@ -393,6 +395,16 @@ func markTestSymbolsAndEmitEdgesForFilesLocked(g graph.Store, changedFiles []str
 		return markedTests, 0, err
 	}
 	return markedTests, len(edges), publishTestProjectionLocked(g, changedNodes, edges, localNodes)
+}
+
+// testedTarget is what a call of a test reaches. A Go call into another module
+// is moved to one node for the whole package after the test edges are made, and
+// keeps the function it named.
+func testedTarget(call *graph.Edge) string {
+	if target, _ := call.Meta["go_extern_target"].(string); target != "" {
+		return target
+	}
+	return call.To
 }
 
 func setTestMetadata(n *graph.Node, key string, value any) bool {
@@ -818,7 +830,7 @@ func emitTestEdgesAndPersistLockedContext(ctx context.Context, g graph.Store, te
 	}
 	process := func(e *graph.Edge) {
 		if e != nil && e.Kind == graph.EdgeCalls {
-			processFields(e.From, e.To, e.FilePath, e.Line)
+			processFields(e.From, testedTarget(e), e.FilePath, e.Line)
 		}
 	}
 	if changedPrefixes == nil {
