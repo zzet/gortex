@@ -31,6 +31,7 @@ import (
 // here relabels generation 0, and nothing here routes a request.
 
 var errInitialBasePublisherInput = errors.New("indexer: invalid initial dedicated base publisher")
+var errDedicatedBaseReleased = errors.New("committed base released before observation")
 
 // initialDedicatedBaseAuthorityDomain versions the deterministic authority
 // token the startup publisher claims with.
@@ -1005,10 +1006,10 @@ func (p *InitialBasePublisher) publish(ctx context.Context, req basePublishReque
 
 	observe := func(ctx context.Context) (dedicatedBaseObservation, error) {
 		observed, err := p.observe(ctx, graphID, repoPrefix, target)
-		if err == nil && graph.ActiveGenerationID > 0 && observed.ExpectedActiveGenerationID == 0 {
-			// A release won after the census but before owner admission. Do
-			// not turn this stale advance into an unsolicited cold rebuild.
-			return dedicatedBaseObservation{}, store_sqlite.ErrCatalogStaleGuard
+		if err == nil && out.Advanced && observed.ExpectedActiveGenerationID == 0 {
+			// Release won before admission to the advance. Don't turn it into
+			// a cold rebuild, even if ensureInitial discovered the warm head.
+			return dedicatedBaseObservation{}, errDedicatedBaseReleased
 		}
 		return observed, err
 	}
@@ -1044,6 +1045,9 @@ func (p *InitialBasePublisher) publish(ctx context.Context, req basePublishReque
 	out.Coalesced = result.Report.Coalesced
 	switch {
 	case err == nil:
+	case errors.Is(err, errDedicatedBaseReleased):
+		out.Advanced = false
+		out.Skipped = errDedicatedBaseReleased.Error()
 	case errors.Is(err, context.Canceled), errors.Is(err, errDedicatedBaseRuntimeClosed):
 		// Shutdown cancelled the publication. The attempt record survives and
 		// the next start recovers it; this is not a failure to report.

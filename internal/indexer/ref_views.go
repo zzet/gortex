@@ -518,8 +518,13 @@ func (m *RefViewManager) row(
 	if found {
 		return stored, nil
 	}
-	// Do not create a durable consumer of a missing or invalid graph.
-	if _, _, err := m.base(ctx, req.GraphID); err != nil {
+	// Validate metadata only; the base the build uses must be chosen AFTER
+	// registration. A malformed graph must not acquire a durable consumer.
+	graph, err := m.viewGraph(ctx, req.GraphID)
+	if err != nil {
+		return store_sqlite.RefView{}, err
+	}
+	if err := m.validateNewViewGraph(ctx, graph); err != nil {
 		return store_sqlite.RefView{}, err
 	}
 	var created store_sqlite.RefView
@@ -566,6 +571,32 @@ func (m *RefViewManager) validate(req *RefViewRequest) error {
 	return nil
 }
 
+func (m *RefViewManager) viewGraph(ctx context.Context, graphID string) (store_sqlite.DedicatedGraph, error) {
+	graph, found, err := m.catalog.GetDedicatedGraph(ctx, graphID)
+	if err == nil && !found {
+		err = fmt.Errorf("indexer: graph %s has no dedicated-graph row to build over", graphID)
+	}
+	return graph, err
+}
+
+func (m *RefViewManager) validateNewViewGraph(ctx context.Context, graph store_sqlite.DedicatedGraph) error {
+	_, err := graphBase(ctx, m.catalog, graph)
+	if err == nil || graph.ActiveGenerationID == 0 {
+		return err
+	}
+	// The graph and its generation are separate reads. An already-due
+	// release can detach and retire the generation between them. Validate
+	// the replacement only if the pointer actually moved.
+	current, readErr := m.viewGraph(ctx, graph.GraphID)
+	if readErr != nil {
+		return readErr
+	}
+	if current.ActiveGenerationID != graph.ActiveGenerationID {
+		_, err = graphBase(ctx, m.catalog, current)
+	}
+	return err
+}
+
 // base resolves the corpus a view's layer sits on, and names the repository
 // that is OWED a committed base because the graph has published none.
 //
@@ -576,12 +607,9 @@ func (m *RefViewManager) validate(req *RefViewRequest) error {
 // A graph whose base is already a published generation returns an empty
 // prefix, which is what "nothing to ask for" is.
 func (m *RefViewManager) base(ctx context.Context, graphID string) (primaryBase, string, error) {
-	dedicated, found, err := m.catalog.GetDedicatedGraph(ctx, graphID)
+	dedicated, err := m.viewGraph(ctx, graphID)
 	if err != nil {
 		return primaryBase{}, "", err
-	}
-	if !found {
-		return primaryBase{}, "", fmt.Errorf("indexer: graph %s has no dedicated-graph row to build over", graphID)
 	}
 	base, err := graphBase(ctx, m.catalog, dedicated)
 	if err != nil || base.generationID != 0 {

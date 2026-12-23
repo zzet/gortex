@@ -150,8 +150,9 @@ func (l *CheckoutLifecycle) serveDeferredRetirementBurst(
 		return 0, true, discoveryErr
 	}
 	if detach != nil {
-		if err := l.releaseDedicatedBase(burstCtx, *detach); err != nil || len(ordered) == 0 {
-			return 0, true, err
+		l.tryDedicatedRelease(burstCtx, *detach)
+		if len(ordered) == 0 || burstCtx.Err() != nil {
+			return 0, true, ctx.Err()
 		}
 	}
 	mark := l.store.WALWriteMark()

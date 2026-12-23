@@ -490,11 +490,18 @@ it, including the worktree that holds it. Language-server
 enrichment of a routed checkout has its own bounds — see
 [`semantic.checkout_lsp`](lsp.md#checkout-workspaces).
 
-When the last automatic checkout and named ref view are gone, the repository
-can give up its committed base and rollback copies. The primary checkout
-still uses its live index. A dormant worktree or a retained ref view still
-counts, even without a running coordinator. Returning after cleanup may
-require a fresh committed base, even at the same commit.
+After a sweep first finds no automatic checkout or named ref view, the
+repository keeps its committed base for at least 15 more minutes, even
+with the rollback window disabled. A dormant worktree, a checkout moving
+back to automatic mode or a retained ref view still counts. A return resets
+the timer, even between sweeps. The timer survives restart. Setting
+`idle_checkout_days: 0` disables this release too.
+
+After an upgrade, existing unused bases start their timers on discovery.
+Several may become eligible together, but the worker releases at most one
+graph per turn. Readers and dependent layers can delay physical deletion.
+The primary checkout still uses its live index. Returning after cleanup
+may require a fresh committed base, even at the same commit.
 
 **Live worktree coordinators are capped.** Each selected linked worktree runs a
 coordinator that keeps its view current. Past `max_live_coordinators`, the

@@ -6,6 +6,8 @@ import (
 	"sync/atomic"
 	"time"
 
+	"go.uber.org/zap"
+
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
 	"github.com/zzet/gortex/internal/viewmetrics"
@@ -28,26 +30,24 @@ func (l *CheckoutLifecycle) requestDedicatedReleaseScan() {
 
 func (l *CheckoutLifecycle) nextDedicatedRelease(ctx context.Context, synchronous bool) (*store_sqlite.DedicatedBaseRelease, error) {
 	scan := &l.baseRelease
-	if scan.requested.Swap(false) {
-		// A new removal can lie behind the cursor, including the same graph
-		// just reactivated and released again.
-		scan.after = ""
-		scan.next = time.Time{}
-	} else if !synchronous && time.Now().Before(scan.next) {
+	now := l.clock()
+	if !scan.requested.Swap(false) && !synchronous && now.Before(scan.next) {
 		return nil, nil
 	}
-	if l.store == nil || l.DedicatedBasePublisherRuntime() == nil {
+	if l.store == nil || l.DedicatedBasePublisherRuntime() == nil || l.idleSettings().releaseAfter <= 0 {
 		return nil, nil
 	}
 	catalog := l.store.WithReadContext(graph.WithBackgroundReadPool(ctx)).Catalog()
-	candidate, found, err := catalog.NextUnusedDedicatedBase(ctx, scan.after)
-	if err != nil {
-		return nil, err
-	}
-	if !found {
+	candidate, found, err := catalog.NextUnusedDedicatedBase(ctx, scan.after, now, staleBaseReleaseAfter)
+	if err == nil && !found && scan.after != "" {
+		// A new removal can lie behind the cursor. Wrap once, not on every
+		// notification: a busy graph must not hide another eligible graph.
 		scan.after = ""
-		scan.next = time.Now().Add(30 * time.Second)
-		return nil, nil
+		candidate, found, err = catalog.NextUnusedDedicatedBase(ctx, "", now, staleBaseReleaseAfter)
+	}
+	if err != nil || !found {
+		scan.next = now.Add(30 * time.Second)
+		return nil, err
 	}
 	// Never detach on the startup sweep that precedes family reconciliation.
 	l.admitMu.Lock()
@@ -61,13 +61,30 @@ func (l *CheckoutLifecycle) nextDedicatedRelease(ctx context.Context, synchronou
 }
 
 func (l *CheckoutLifecycle) sweepUnusedDedicatedBase(ctx context.Context) error {
-	l.retirementSweepMu.Lock()
+	l.lockExplicitRetirementSweep()
 	defer l.retirementSweepMu.Unlock()
 	candidate, err := l.nextDedicatedRelease(ctx, true)
 	if err != nil || candidate == nil {
 		return err
 	}
 	return l.releaseDedicatedBase(ctx, *candidate)
+}
+
+// A malformed chain must not stop unrelated payload deletion or put the
+// worker on exponential backoff. Rotate past it and retry on the next scan.
+func (l *CheckoutLifecycle) noteDedicatedReleaseError(ctx context.Context, err error) {
+	if err == nil || ctx.Err() != nil {
+		return
+	}
+	l.baseRelease.next = l.clock().Add(30 * time.Second)
+	l.logger.Warn("checkout lifecycle: dedicated base release deferred",
+		zap.String("after_graph", l.baseRelease.after), zap.Error(err))
+}
+
+func (l *CheckoutLifecycle) tryDedicatedRelease(ctx context.Context, candidate store_sqlite.DedicatedBaseRelease) {
+	if err := l.releaseDedicatedBase(ctx, candidate); err != nil {
+		l.noteDedicatedReleaseError(ctx, err)
+	}
 }
 
 // Called under retirementSweepMu and, for the daemon, the retirement permit.
@@ -79,7 +96,7 @@ func (l *CheckoutLifecycle) releaseDedicatedBase(ctx context.Context, candidate 
 	l.baseRelease.after = g.GraphID
 	l.baseRelease.next = time.Time{}
 	r, ok := l.DedicatedBasePublisherRuntime().(*DedicatedBaseRuntime)
-	if !ok || r == nil || r.dedicatedBaseRuntime == nil || r.store != l.store || l.store.PayloadBuildFlightActive(g.ActiveGenerationID) {
+	if !ok || r == nil || r.dedicatedBaseRuntime == nil || r.store != l.store {
 		return nil
 	}
 	leave, state, err := r.admitOwnerState(ctx, g.GraphID, candidate.Publication.Desire.Authority.Owner, nil)
@@ -95,14 +112,23 @@ func (l *CheckoutLifecycle) releaseDedicatedBase(ctx context.Context, candidate 
 		return err
 	}
 	defer unlock()
+	claim := candidate.Publication.Claim
+	if l.store.PayloadBuildFlightActive(g.ActiveGenerationID) || l.store.PayloadBuildFlightActive(claim.GenerationID) {
+		return nil
+	}
 	released, err := l.catalog.ReleaseUnusedDedicatedBase(ctx, candidate)
 	if err != nil || !released {
 		return err
 	}
-	if g.IsPrimaryBase {
-		l.buildGate().ResetFamilyReadiness(g.FamilyID)
+	if g.ActiveGenerationID > 0 {
+		if g.IsPrimaryBase {
+			l.buildGate().ResetFamilyReadiness(g.FamilyID)
+		}
+		viewmetrics.Count(viewmetrics.GenerationSupersededTotal, viewmetrics.OwnerCheckout)
+		l.oweRetirement(g.ActiveGenerationID)
 	}
-	viewmetrics.Count(viewmetrics.GenerationSupersededTotal, viewmetrics.OwnerCheckout)
-	l.oweRetirement(g.ActiveGenerationID)
+	if candidate.Publication.AttemptState == "building" || candidate.Publication.AttemptState == "ready" {
+		l.oweRetirement(claim.GenerationID)
+	}
 	return nil
 }

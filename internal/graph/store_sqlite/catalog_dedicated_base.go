@@ -370,10 +370,7 @@ func validateDedicatedBaseChainTx(ctx context.Context, tx *sql.Tx, desire Dedica
 		if err != nil {
 			return ViewGeneration{}, err
 		}
-		servableState := g.State == ViewGenerationReady || g.State == ViewGenerationSuperseded || (depth == 0 && allowBuildingCandidate && g.State == ViewGenerationBuilding)
-		if g.OwnerKind != "dedicated_graph" || g.GenerationKind != "dedicated" || g.GraphID != desire.Authority.GraphID ||
-			g.CheckoutID != desire.Authority.Owner.CheckoutID || !servableState || g.TreeOID == "" ||
-			g.ConfigHash != desire.Identity.ConfigHash || g.ExtractorVersions != desire.Identity.ExtractorVersions || g.ResolverVersion != desire.Identity.ResolverVersion || g.BaseGenerationID < 0 {
+		if !desire.matchesBaseLayer(&g, depth == 0 && allowBuildingCandidate) {
 			return ViewGeneration{}, fmt.Errorf("%w: generation %d has incompatible ownership, policy or state", ErrDedicatedBaseCandidate, id)
 		}
 		// The output candidate must always match current dependency inputs, and

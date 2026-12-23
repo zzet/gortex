@@ -236,6 +236,60 @@ func TestInitialBasePublisherAdvancesACommittedTreeThatMovedWhileDown(t *testing
 		old.State, "the replaced base is retained, not retired")
 }
 
+func TestInitialBasePublisherRacesBeforeObservation(t *testing.T) {
+	for _, race := range []string{"release", "authority change"} {
+		t.Run(race, func(t *testing.T) {
+			ctx := t.Context()
+			f := newLifecycleFixture(t)
+			defer f.close()
+			installStartupPublisherRuntime(t, f)
+			root := f.gitRepo("observation")
+			registered, err := f.lc.Register(ctx, config.RepoEntry{Path: root}, TrackSourceCLI)
+			require.NoError(t, err)
+			require.NoError(t, f.lc.reconcileFamilyNow(ctx, registered.FamilyID, root))
+			dependent := allocateDependentCheckout(t, f, registered.FamilyID, "reader")
+			publisher := startupPublisher(t, f)
+			first := publisher.PublishRepo(ctx, registered.Prefix)
+			require.NoError(t, first.Err)
+			require.Positive(t, first.GenerationID)
+
+			// A warm publication settles its copy obligation after the census
+			// and authority install, just before it enters the observation gate.
+			advance := withFirstCopySettled(ctx, func() {
+				if race == "release" {
+					require.NoError(t, f.catalog.DeleteCheckout(ctx, dependent))
+					require.NoError(t, f.lc.sweepUnusedDedicatedBase(ctx))
+					f.clock.advance(staleBaseReleaseAfter)
+					f.lc.requestDedicatedReleaseScan()
+					require.NoError(t, f.lc.sweepUnusedDedicatedBase(ctx))
+					require.Zero(t, f.familyOf(registered.Prefix).ActiveGenerationID)
+					return
+				}
+				publication, found, err := f.catalog.DedicatedBasePublication(ctx, first.GraphID)
+				require.NoError(t, err)
+				require.True(t, found)
+				a := publication.Desire.Authority
+				_, err = f.catalog.AcquireDedicatedBaseAuthority(ctx, store_sqlite.AcquireDedicatedBaseAuthorityRequest{
+					GraphID: a.GraphID, Owner: a.Owner, ExpectedEpoch: a.Epoch, ExpectedToken: a.Token, Token: "another publisher",
+				})
+				require.NoError(t, err)
+			})
+			out := publisher.PublishRepo(advance, registered.Prefix)
+			require.Zero(t, out.GenerationID)
+			if race == "release" {
+				require.NoError(t, out.Err, "a release is a skip, not a publication failure")
+				require.NotEmpty(t, out.Skipped)
+				require.False(t, out.Advanced)
+				require.Zero(t, f.familyOf(registered.Prefix).ActiveGenerationID, "a stale advance rebuilt the released base")
+			} else {
+				require.ErrorIs(t, out.Err, store_sqlite.ErrCatalogStaleGuard)
+				require.Empty(t, out.Skipped)
+				require.Equal(t, first.GenerationID, f.familyOf(registered.Prefix).ActiveGenerationID)
+			}
+		})
+	}
+}
+
 // TestInitialBasePublisherRecoversAnInterruptedPublication drives the failing
 // physical leader the acceptance criteria name. A publication whose build
 // cannot open its committed tree leaves an attempt behind; the next start must

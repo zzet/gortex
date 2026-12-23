@@ -132,7 +132,9 @@ func (l *CheckoutLifecycle) SweepDeferredRetirements(ctx context.Context) (retir
 	discovered, discoveryErr := l.discoverDeferredRetirementsFor(discoveryCtx, discoveryServed, owed, retained)
 	var detach *store_sqlite.DedicatedBaseRelease
 	if discoveryErr == nil {
-		detach, discoveryErr = l.nextDedicatedRelease(discoveryCtx, false)
+		var releaseErr error
+		detach, releaseErr = l.nextDedicatedRelease(discoveryCtx, false)
+		l.noteDedicatedReleaseError(ctx, releaseErr)
 	}
 	cancelDiscovery()
 
@@ -234,8 +236,9 @@ func (l *CheckoutLifecycle) SweepDeferredRetirements(ctx context.Context) (retir
 			l.standDownRetirementPass(reason)
 			return 0, true, nil
 		}
-		if err := l.releaseDedicatedBase(ctx, *detach); err != nil || len(ordered) == 0 {
-			return 0, true, err
+		l.tryDedicatedRelease(ctx, *detach)
+		if len(ordered) == 0 || ctx.Err() != nil {
+			return 0, true, ctx.Err()
 		}
 	}
 	// While a checkout is being edited: smallest first, large ones held for a

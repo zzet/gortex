@@ -36,7 +36,9 @@ import (
 // index changes in a way an old on-disk DB would not already have, and append a
 // matching schemaMigrations entry describing how to bring an older store
 // forward (in place, or by rebuild).
-const currentSchemaVersion = contractPublishedCohortSchemaVersion
+const currentSchemaVersion = dedicatedBaseReleaseSchemaVersion
+
+const dedicatedBaseReleaseSchemaVersion = 53
 
 // contractPublishedCohortSchemaVersion adds the published cohort discovery table.
 const contractPublishedCohortSchemaVersion = 52
@@ -177,6 +179,7 @@ var schemaMigrations = []schemaMigration{
 	{version: 50, name: "persist checkout last use", inPlace: createCheckoutUse, preserveAnalysis: true},
 	{version: contractBoundaryUnacceptedIndexSchemaVersion, name: "index unaccepted contract boundary receipts", inPlace: createContractBoundaryUnacceptedIndex, preserveAnalysis: true},
 	{version: contractPublishedCohortSchemaVersion, name: "persist published contract cohorts", inPlace: createContractPublishedCohortTable, preserveAnalysis: true},
+	{version: dedicatedBaseReleaseSchemaVersion, name: "preserve idle dedicated base fences", inPlace: addDedicatedBaseReleaseColumns, preserveAnalysis: true},
 }
 
 // renameBuiltinStubLanguages gives stored builtin stubs the language names

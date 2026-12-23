@@ -32,12 +32,15 @@ func TestBareOwnerSeedAndLoadedReloadRebuildBothViews(t *testing.T) {
 			f := newLegacyBareFixture(t, tc.nested)
 			ctx := t.Context()
 			if tc.released {
-				candidate, found, err := f.catalog.NextUnusedDedicatedBase(ctx, "")
-				require.NoError(t, err)
-				require.True(t, found)
-				released, err := f.catalog.ReleaseUnusedDedicatedBase(ctx, candidate)
-				require.NoError(t, err)
-				require.True(t, released)
+				for _, due := range []bool{false, true} {
+					candidate, found, err := f.catalog.NextUnusedDedicatedBase(ctx, "", f.clock.Now(), staleBaseReleaseAfter)
+					require.NoError(t, err)
+					require.True(t, found)
+					released, err := f.catalog.ReleaseUnusedDedicatedBase(ctx, candidate)
+					require.NoError(t, err)
+					require.Equal(t, due, released)
+					f.clock.advance(staleBaseReleaseAfter)
+				}
 				require.NoError(t, f.store.RetirePayloadGeneration(ctx, f.oldGeneration, nil))
 			}
 			if tc.loaded {
@@ -105,6 +108,9 @@ func TestBareOwnerSeedAndLoadedReloadRebuildBothViews(t *testing.T) {
 
 			// A later sweep may detach the owner-only head, but cannot take
 			// the materialized view out from under its reader.
+			_, err = f.lc.Sweep(ctx)
+			require.NoError(t, err)
+			f.clock.advance(staleBaseReleaseAfter)
 			_, err = f.lc.Sweep(ctx)
 			require.NoError(t, err)
 			g, found, err = f.catalog.GetDedicatedGraph(ctx, f.graphID)

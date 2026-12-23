@@ -281,7 +281,7 @@ func validateBareOwnerSource(ctx context.Context, tx *sql.Tx, o BareOwnerObserva
 	if err := tx.QueryRowContext(ctx, `SELECT COALESCE(active_generation_id,0) FROM dedicated_graphs WHERE graph_id=?`, o.Graph.GraphID).Scan(&active); err != nil {
 		return err
 	}
-	if active != p.Claim.GenerationID {
+	if active != o.Graph.ActiveGenerationID {
 		return bareOwnerStale("active generation changed")
 	}
 	if active == 0 {

@@ -4,6 +4,7 @@ package indexer
 
 import (
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 
@@ -47,6 +48,24 @@ func TestDedicatedBaseReleaseLastConsumer(t *testing.T) {
 				require.NoError(t, f.catalog.DeleteCheckout(ctx, dependent))
 			}
 
+			// Even a zero rollback window must not force a full rebuild on
+			// the next short task. A return between sweeps resets the timer.
+			f.lc.supersededChainRetention = -1
+			require.NoError(t, f.lc.sweepUnusedDedicatedBase(ctx))
+			f.clock.advance(time.Minute)
+			another := allocateDependentCheckout(t, f, registered.FamilyID, "short-task")
+			replayed := publisher.PublishRepo(ctx, registered.Prefix)
+			require.NoError(t, replayed.Err)
+			require.True(t, replayed.AlreadyAdopted)
+			require.Equal(t, published.GenerationID, replayed.GenerationID)
+			require.NoError(t, f.catalog.DeleteCheckout(ctx, another))
+			f.clock.advance(staleBaseReleaseAfter)
+			require.NoError(t, f.lc.sweepUnusedDedicatedBase(ctx))
+			f.clock.advance(staleBaseReleaseAfter - time.Second)
+			require.NoError(t, f.lc.sweepUnusedDedicatedBase(ctx))
+			require.Equal(t, published.GenerationID, f.familyOf(registered.Prefix).ActiveGenerationID)
+			f.clock.advance(time.Second)
+
 			// A publisher between claim and adoption can have dropped its
 			// observation gate without surrendering the owner.
 			leave, err := runtime.admitOwner(ctx, graphID, store_sqlite.DedicatedBaseOwner{
@@ -83,6 +102,28 @@ func TestDedicatedBaseReleaseLastConsumer(t *testing.T) {
 			require.Equal(t, back.GenerationID, f.familyOf(registered.Prefix).ActiveGenerationID)
 		})
 	}
+}
+
+func TestDedicatedBaseReleaseRespectsDisabledIdlePolicy(t *testing.T) {
+	t.Setenv("GORTEX_IDLE_CHECKOUT_MINUTES", "0")
+	f := newLifecycleFixture(t)
+	defer f.close()
+	installStartupPublisherRuntime(t, f)
+	ctx := t.Context()
+	root := f.gitRepo("disabled")
+	registered, err := f.lc.Register(ctx, config.RepoEntry{Path: root}, TrackSourceCLI)
+	require.NoError(t, err)
+	require.NoError(t, f.lc.reconcileFamilyNow(ctx, registered.FamilyID, root))
+	dependent := allocateDependentCheckout(t, f, registered.FamilyID, "temporary")
+	out := startupPublisher(t, f).PublishRepo(ctx, registered.Prefix)
+	require.NoError(t, out.Err)
+	require.Positive(t, out.GenerationID)
+	require.NoError(t, f.catalog.DeleteCheckout(ctx, dependent))
+	for range 2 {
+		f.clock.advance(time.Hour)
+		require.NoError(t, f.lc.sweepUnusedDedicatedBase(ctx))
+	}
+	require.Equal(t, out.GenerationID, f.familyOf(registered.Prefix).ActiveGenerationID)
 }
 
 func TestDedicatedBaseReleaseRearmsOneShotRefDemand(t *testing.T) {

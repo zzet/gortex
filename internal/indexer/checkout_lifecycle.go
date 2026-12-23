@@ -1696,11 +1696,9 @@ func (l *CheckoutLifecycle) familyGraphsFor(
 //     snapshot through the same graphBase, so a named view is a reader of the
 //     base whether or not any checkout is.
 //
-// A non-owner checkout that owns a dedicated graph of its own is deliberately
-// NOT a consumer: it is served from its own corpus, and applyCoordinators
-// withdraws any route it still holds. A row in one of the two terminal states
-// is not one either — it is on its way out of the catalog and nothing will
-// route it again.
+// A steady dedicated sibling serves its own corpus. Count a switch back
+// to automatic mode from the recorded intent, before its route is installed.
+// A checkout being forgotten or retired with the primary is not returning.
 //
 // It is a CENSUS OF CATALOG ROWS, not of live coordinators. A worktree the
 // startup inventory left dormant has a durable row and no coordinator
@@ -2076,13 +2074,15 @@ func (l *CheckoutLifecycle) sweep(ctx context.Context, retirePayload bool) (Swee
 	// either recorded or retracted rather than the ones it inherited.
 	out.CoordinatorStartFailures = l.CoordinatorStartFailures()
 	if retirePayload {
+		out.Retired = l.sweepRetirements(ctx)
 		out.RefViewsRetired = l.sweepRefViewRetention(ctx)
+		// Record a last-selector departure in this pass without crediting a
+		// ref eviction to ordinary retirement or repeating the payload scan.
 		if len(errs) == 0 {
 			if err := l.sweepUnusedDedicatedBase(ctx); err != nil {
 				errs = append(errs, err)
 			}
 		}
-		out.Retired = l.sweepRetirements(ctx)
 	} else {
 		l.queueRefViewRetirements(ctx)
 	}
@@ -3851,6 +3851,12 @@ func (l *CheckoutLifecycle) liveCoordinators(familyID string) int {
 	return len(live)
 }
 
+func (l *CheckoutLifecycle) lockExplicitRetirementSweep() {
+	l.retirementSweepWaiting.Add(1)
+	l.retirementSweepMu.Lock()
+	l.retirementSweepWaiting.Add(-1)
+}
+
 // sweepRetirements retries the generations whose retirement was refused when
 // the coordinator offered them — leased by a view that has since closed, or
 // still named as the base of a layer that has since been collected itself.
@@ -3869,9 +3875,7 @@ func (l *CheckoutLifecycle) sweepRetirements(ctx context.Context) int {
 	if l.deferredSeedRetirementsEnabled() {
 		ctx = store_sqlite.WithRetirementWALYield(ctx)
 	}
-	l.retirementSweepWaiting.Add(1)
-	l.retirementSweepMu.Lock()
-	l.retirementSweepWaiting.Add(-1)
+	l.lockExplicitRetirementSweep()
 	defer l.retirementSweepMu.Unlock()
 
 	l.coordMu.Lock()
@@ -4420,45 +4424,17 @@ func (l *CheckoutLifecycle) dedicatedGraphRetirementCandidates(
 	byID map[int64]store_sqlite.ViewGeneration,
 	pins *basePinRegistry,
 ) []store_sqlite.ViewGeneration {
-	graph, found, err := l.catalog.GetDedicatedGraph(ctx, graphID)
+	head, _, err := l.catalog.GetDedicatedBaseRetention(ctx, graphID)
 	if err != nil {
-		// A failed read is not evidence that the graph has no live chain. Leave
-		// this graph's bases alone; a later sweep can retry it.
+		// A failed read is not evidence that the graph has no live chain.
 		l.logger.Debug("checkout lifecycle: could not read dedicated graph for retirement",
 			zap.String("graph_id", graphID), zap.Error(err))
 		return nil
 	}
-	retained := make(map[int64]struct{}, len(rows))
-	window := l.supersededChainRetentionWindow()
-	if found {
-		l.walkDedicatedChain(ctx, graph.ActiveGenerationID, byID, retained)
-		if graph.ActiveGenerationID == 0 {
-			// A confirmed release has no revert window, including on restart
-			// before the first retirement turn. A legacy NULL proves nothing.
-			publication, ok, err := l.catalog.DedicatedBasePublication(ctx, graphID)
-			if err != nil {
-				return nil
-			}
-			if ok && publication.ReleaseEpoch > 0 {
-				window = 0
-			}
-		}
-	} else {
-		// The graph row is gone: there is no active pointer to compose these
-		// bases into anything, and no revert can re-adopt one, so the whole
-		// reason the window exists is void. Retain nothing. The MissingGraph
-		// scan cannot be relied on to have collected them either — it filters
-		// to ready rows, and a superseded base is exactly what this pass
-		// produces — so every one of them reaches retirement only here.
-		// Offering is still not collecting: RetirePayloadGeneration's reference
-		// predicate remains the authority, so a base a lease or a dependent's
-		// route is still holding is refused there and re-offered later.
-		window = 0
-	}
-	// Newest first: the window keeps the most recently replaced heads, and a
-	// chain can only ever be collected child before parent.
+	// The two inventory scans are individually ordered but interleaved by
+	// state. Restore publisher preference and child-before-parent order.
 	sort.Slice(rows, func(i, j int) bool { return rows[i].GenerationID > rows[j].GenerationID })
-	l.retainReplacedChains(ctx, graph.ActiveGenerationID, rows, window, byID, retained)
+	retained, complete := l.retainReplacedChains(head, rows, byID)
 	out := make([]store_sqlite.ViewGeneration, 0, len(rows))
 	for _, row := range rows {
 		if row.State == store_sqlite.ViewGenerationRetiring {
@@ -4467,7 +4443,7 @@ func (l *CheckoutLifecycle) dedicatedGraphRetirementCandidates(
 			out = append(out, row)
 			continue
 		}
-		if _, keep := retained[row.GenerationID]; keep {
+		if !complete || retained[row.GenerationID] != "" {
 			continue
 		}
 		// A base a live checkout's routed delta is still composed over (the
@@ -4479,7 +4455,7 @@ func (l *CheckoutLifecycle) dedicatedGraphRetirementCandidates(
 		if pins.pinned(row, fmt.Sprintf(
 			"the committed base %d this checkout is composed over is past the retention window",
 			row.GenerationID)) {
-			l.walkDedicatedChain(ctx, row.GenerationID, byID, retained)
+			walkDedicatedChain(row.GenerationID, byID, retained, StoredCopyWorktree, nil)
 			continue
 		}
 		out = append(out, row)
@@ -4487,84 +4463,180 @@ func (l *CheckoutLifecycle) dedicatedGraphRetirementCandidates(
 	return out
 }
 
-// retainReplacedChains adds the newest window replaced chains to retained; rows
-// are newest first.
-//
-// Only a chain a revert of the branch could take back counts. Re-adoption
-// requires the wanted config, extractor, resolver and dependency identity, so a
-// root built under another one would sit here as a full copy of the repository.
-// It could come back only if a workspace sibling returned to its exact old
-// state, and is rebuilt then. An active base that is unreadable, or was built
-// while its cohort could not be described, says nothing about the identity
-// wanted next and leaves every replaced chain eligible.
+// retainReplacedChains decides the window for retirement, quiet routes and
+// stored-copy status. Rows are newest first. A missing graph has no window;
+// neither does a deliberately released head, even during a failed return.
+// A missing hop under the live pointer is an incomplete inventory, not a
+// license to retire the rest of the graph.
 func (l *CheckoutLifecycle) retainReplacedChains(
-	ctx context.Context,
-	activeID int64,
+	head store_sqlite.DedicatedBaseRetention,
 	rows []store_sqlite.ViewGeneration,
-	window int,
 	byID map[int64]store_sqlite.ViewGeneration,
-	retained map[int64]struct{},
-) {
-	active, known := byID[activeID]
+) (map[int64]StoredCopyReason, bool) {
+	kept := make(map[int64]StoredCopyReason)
+	if head.GraphID == "" {
+		return kept, true
+	}
+	if head.ActiveGenerationID > 0 && byID[head.ActiveGenerationID].GraphID != head.GraphID {
+		return kept, false
+	}
+	if !walkDedicatedChain(head.ActiveGenerationID, byID, kept, StoredCopyActive, nil) {
+		return kept, false
+	}
+	if head.PendingGenerationID > 0 {
+		// Building rows need not be in the sweep's ready/discarded inventory.
+		if kept[head.PendingGenerationID] == "" {
+			kept[head.PendingGenerationID] = StoredCopyBuilding
+		}
+		if !walkDedicatedChain(head.PendingBaseID, byID, kept, StoredCopyBuilding, nil) {
+			return kept, false
+		}
+	}
+	window := l.supersededChainRetentionWindow()
+	if window == 0 || head.ActiveGenerationID == 0 && head.ReleaseEpoch > 0 ||
+		head.PendingGenerationID == 0 && len(kept) == len(rows) {
+		return kept, true
+	}
+
+	active, known := byID[head.ActiveGenerationID]
 	known = known && !strings.HasPrefix(active.DependencyRevision, DependencyRevisionDegradedPrefix)
-	kept := 0
-	for _, row := range rows {
-		if kept >= window {
+	if known && head.GenerationFloor >= 0 && active.ConfigHash != "" && active.ExtractorVersions != "" &&
+		active.ResolverVersion != "" && active.DependencyRevision != "" {
+		depths := reusableDedicatedDepths(head, &active, rows, byID)
+		if depths[head.ActiveGenerationID] > 0 {
+			retainDistinctTrees(window, rows, byID, kept, depths)
+			return kept, true
+		}
+		known = false
+	}
+
+	// Legacy pointers do not prove tree equivalence. Keep the count-based
+	// window and its tip policy check. A degraded cohort or unexplained NULL
+	// cannot even establish the policy wanted next.
+	for i := range rows {
+		row := &rows[i]
+		if row.State != store_sqlite.ViewGenerationSuperseded || kept[row.GenerationID] != "" {
+			continue
+		}
+		if known && (row.ConfigHash != active.ConfigHash || row.ExtractorVersions != active.ExtractorVersions ||
+			row.ResolverVersion != active.ResolverVersion || row.DependencyRevision != active.DependencyRevision) {
+			continue
+		}
+		walkDedicatedChain(row.GenerationID, byID, kept, StoredCopyRetention, nil)
+		window--
+		if window == 0 {
+			break
+		}
+	}
+	return kept, true
+}
+
+// reusableDedicatedDepths indexes the publisher's matching tips. Parents are
+// allocated before children, so one oldest-first pass validates shared tails
+// once. A positive depth proves the entire composition; -1 is incompatible,
+// zero is missing evidence. Neither a cycle nor an over-deep tail can qualify.
+func reusableDedicatedDepths(
+	head store_sqlite.DedicatedBaseRetention, active *store_sqlite.ViewGeneration,
+	rows []store_sqlite.ViewGeneration, byID map[int64]store_sqlite.ViewGeneration,
+) map[int64]int {
+	desire := store_sqlite.DedicatedBaseDesire{
+		Authority: store_sqlite.DedicatedBaseAuthority{
+			GraphID: head.GraphID, Owner: store_sqlite.DedicatedBaseOwner{CheckoutID: head.OwnerCheckoutID},
+			GenerationFloor: head.GenerationFloor,
+		},
+		Identity: store_sqlite.DedicatedBaseIdentity{
+			ConfigHash: active.ConfigHash, ExtractorVersions: active.ExtractorVersions,
+			ResolverVersion: active.ResolverVersion, DependencyRevision: active.DependencyRevision,
+		},
+	}
+	depths := make(map[int64]int, len(rows))
+	for i := len(rows) - 1; i >= 0; i-- {
+		row := &rows[i]
+		if !desire.ReusableBaseLayer(row) {
+			continue
+		}
+		parent := row.BaseGenerationID
+		if parent == 0 {
+			depths[row.GenerationID] = 1
+			continue
+		}
+		depth, matches := depths[parent]
+		switch {
+		case !matches:
+			if _, listed := byID[parent]; listed || parent >= row.GenerationID {
+				depth = -1
+			}
+		case depth >= min(maxDedicatedChainAncestry, graphview.MaxDedicatedBaseChainDepth):
+			depth = -1
+		case depth > 0:
+			depth++
+		}
+		depths[row.GenerationID] = depth
+	}
+	return depths
+}
+
+// Within one verified policy and owner only the tree distinguishes targets.
+// Count ready rows towards claim's search bound, but never give them a slot.
+func retainDistinctTrees(
+	window int, rows []store_sqlite.ViewGeneration, byID map[int64]store_sqlite.ViewGeneration,
+	kept map[int64]StoredCopyReason, depths map[int64]int,
+) {
+	covered := make(map[string]bool)
+	for id, reason := range kept {
+		if reason == StoredCopyActive {
+			covered[byID[id].TreeOID] = true
+		}
+	}
+	rank := make(map[string]int)
+	for i := range rows {
+		row := &rows[i]
+		depth, matches := depths[row.GenerationID]
+		if !matches || covered[row.TreeOID] {
+			continue
+		}
+		rank[row.TreeOID]++
+		if depth < 0 || row.State != store_sqlite.ViewGenerationSuperseded || kept[row.GenerationID] != "" {
+			continue
+		}
+		if depth == 0 {
+			// Incomplete evidence must not displace a proven older target.
+			walkDedicatedChain(row.GenerationID, byID, kept, StoredCopyRetention, nil)
+			continue
+		}
+		walkDedicatedChain(row.GenerationID, byID, kept, StoredCopyRetention, covered)
+		if rank[row.TreeOID] > store_sqlite.DedicatedBaseReuseCandidateLimit {
+			// Preserve the fallback while the invalid prefix drains. It isn't
+			// reachable by a claim yet; rerank it on the next inventory.
+			continue
+		}
+		window--
+		if window == 0 {
 			return
 		}
-		if row.State != store_sqlite.ViewGenerationSuperseded {
-			continue
-		}
-		if _, live := retained[row.GenerationID]; live {
-			continue
-		}
-		if known && !sameDedicatedBasePolicy(row, active) {
-			continue
-		}
-		kept++
-		l.walkDedicatedChain(ctx, row.GenerationID, byID, retained)
 	}
 }
 
-// sameDedicatedBasePolicy reports whether two bases were built under one
-// identity apart from their tree.
-func sameDedicatedBasePolicy(a, b store_sqlite.ViewGeneration) bool {
-	return a.ConfigHash == b.ConfigHash &&
-		a.ExtractorVersions == b.ExtractorVersions &&
-		a.ResolverVersion == b.ResolverVersion &&
-		a.DependencyRevision == b.DependencyRevision
-}
-
-// walkDedicatedChain adds a generation and everything under it to into.
-//
-// The rows the sweep already listed answer almost every hop, so a chain the
-// active pointer names normally costs no query at all; a hop that is not among
-// them is read once and cached for the rest of the pass. An id is marked before
-// its row is read, so a row that cannot be read is retained rather than
-// offered: failing to prove a generation is unreachable is not evidence that it
-// is.
-func (l *CheckoutLifecycle) walkDedicatedChain(
-	ctx context.Context,
-	id int64,
-	byID map[int64]store_sqlite.ViewGeneration,
-	into map[int64]struct{},
-) {
+// walkDedicatedChain never fills gaps with reads from a different snapshot.
+func walkDedicatedChain(
+	id int64, byID map[int64]store_sqlite.ViewGeneration,
+	kept map[int64]StoredCopyReason, reason StoredCopyReason, covered map[string]bool,
+) bool {
 	for depth := 0; id > 0 && depth < maxDedicatedChainAncestry; depth++ {
-		if _, walked := into[id]; walked {
-			return
+		if kept[id] != "" {
+			return true
 		}
-		into[id] = struct{}{}
-		row, cached := byID[id]
-		if !cached {
-			fetched, found, err := l.catalog.GetViewGeneration(ctx, id)
-			if err != nil || !found {
-				return
-			}
-			row = fetched
-			byID[id] = row
+		kept[id] = reason
+		row, listed := byID[id]
+		if !listed || !dedicatedBaseGenerationRow(row) || !servableGeneration(row.State) || row.BaseGenerationID >= id {
+			return false
+		}
+		if covered != nil {
+			covered[row.TreeOID] = true
 		}
 		id = row.BaseGenerationID
 	}
+	return id == 0
 }
 
 // --- startup ------------------------------------------------------------

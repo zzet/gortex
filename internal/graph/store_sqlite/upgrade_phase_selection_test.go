@@ -9,16 +9,17 @@ import (
 // Keep the native scenario's eventual selector tied to the existing real
 // migration matrix. Labels are roles; three roles may name fewer actual steps.
 func TestUpgradePhaseSelectionUsesActualPendingSteps(t *testing.T) {
+	const v = currentSchemaVersion
 	for _, tc := range []struct {
 		name   string
 		stored int
 		steps  []int
 	}{
-		{"five_pending", 47, []int{48, 50, 52}},
-		{"three_pending", 49, []int{50, 51, 52}},
-		{"two_pending", 50, []int{51, 52}},
-		{"one_pending", 51, []int{52}},
-		{"current", currentSchemaVersion, nil},
+		{"five_pending", v - 5, []int{v - 4, v - 2, v}},
+		{"three_pending", v - 3, []int{v - 2, v - 1, v}},
+		{"two_pending", v - 2, []int{v - 1, v}},
+		{"one_pending", v - 1, []int{v}},
+		{"current", v, nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			points := upgradeKillPoints(tc.stored)

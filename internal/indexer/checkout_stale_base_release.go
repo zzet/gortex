@@ -2,7 +2,6 @@ package indexer
 
 import (
 	"context"
-	"sort"
 	"time"
 
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
@@ -32,31 +31,33 @@ type staleBaseScan struct {
 
 type staleGraphBases struct {
 	byID     map[int64]store_sqlite.ViewGeneration
-	retained map[int64]struct{}
+	retained map[int64]StoredCopyReason
 }
 
 // holds reports whether commitID's chain ends on a replaced base of graphID
 // past the window. Every failed read answers no.
 func (s *staleBaseScan) holds(ctx context.Context, graphID string, commitID int64) bool {
-	if s == nil || graphID == "" {
+	if s == nil || graphID == "" || commitID <= 0 {
 		return false
 	}
+	bases, ok := s.graph(ctx, graphID)
+	if !ok {
+		return false
+	}
+	anchored := false
 	for id, depth := commitID, 0; id > 0 && depth < maxDedicatedChainAncestry; depth++ {
-		row, found, err := s.l.catalog.GetViewGeneration(ctx, id)
-		if err != nil || !found {
+		row, found := bases.byID[id]
+		if !found || !servableGeneration(row.State) {
 			return false
 		}
-		if dedicatedBaseGenerationRow(row) {
-			if row.GraphID != graphID {
+		if !anchored && dedicatedBaseGenerationRow(row) {
+			if bases.retained[id] != "" {
 				return false
 			}
-			bases, ok := s.graph(ctx, graphID)
-			if !ok {
-				return false
-			}
-			_, listed := bases.byID[row.GenerationID]
-			_, keep := bases.retained[row.GenerationID]
-			return listed && !keep
+			anchored = true
+		}
+		if row.BaseGenerationID == 0 {
+			return anchored
 		}
 		id = row.BaseGenerationID
 	}
@@ -73,11 +74,11 @@ func (s *staleBaseScan) graph(ctx context.Context, graphID string) (staleGraphBa
 		s.graphs = map[string]staleGraphBases{}
 	}
 	s.graphs[graphID] = staleGraphBases{}
-	graph, found, err := s.l.catalog.GetDedicatedGraph(ctx, graphID)
-	if err != nil || !found || graph.ActiveGenerationID <= 0 {
+	head, found, err := s.l.catalog.GetDedicatedBaseRetention(ctx, graphID)
+	if err != nil || !found || head.ActiveGenerationID <= 0 {
 		return staleGraphBases{}, false
 	}
-	bases := staleGraphBases{byID: map[int64]store_sqlite.ViewGeneration{}, retained: map[int64]struct{}{}}
+	bases := staleGraphBases{byID: map[int64]store_sqlite.ViewGeneration{}}
 	var rows []store_sqlite.ViewGeneration
 	for before := int64(0); ; {
 		page, err := s.l.catalog.ListViewGenerations(ctx, store_sqlite.ViewGenerationFilter{
@@ -92,22 +93,23 @@ func (s *staleBaseScan) graph(ctx context.Context, graphID string) (staleGraphBa
 		for _, row := range page {
 			if dedicatedBaseGenerationRow(row) {
 				rows = append(rows, row)
-				bases.byID[row.GenerationID] = row
+			} else if row.GenerationKind != CommitLayerGenerationKind {
+				continue
 			}
+			bases.byID[row.GenerationID] = row
 		}
 		if len(page) < staleBaseListingPage {
 			break
 		}
 		before = page[len(page)-1].GenerationID
 	}
-	// The pointer moved past the listing: decide on the next pass.
-	if _, listed := bases.byID[graph.ActiveGenerationID]; !listed {
+	// The listing is newest first. If the pointer moved past it, decide on
+	// the next pass rather than withdrawing a route on incomplete evidence.
+	var complete bool
+	bases.retained, complete = s.l.retainReplacedChains(head, rows, bases.byID)
+	if !complete {
 		return staleGraphBases{}, false
 	}
-	sort.Slice(rows, func(i, j int) bool { return rows[i].GenerationID > rows[j].GenerationID })
-	s.l.walkDedicatedChain(ctx, graph.ActiveGenerationID, bases.byID, bases.retained)
-	s.l.retainReplacedChains(ctx, graph.ActiveGenerationID, rows,
-		s.l.supersededChainRetentionWindow(), bases.byID, bases.retained)
 	s.graphs[graphID] = bases
 	return bases, true
 }

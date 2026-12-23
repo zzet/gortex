@@ -2,6 +2,7 @@ package indexer
 
 import (
 	"context"
+	"fmt"
 	"sort"
 
 	"go.uber.org/zap"
@@ -105,9 +106,7 @@ func (l *CheckoutLifecycle) storedCopies(ctx context.Context, in storedCopiesInp
 		}
 		repos[repo.GraphID] = repo
 	}
-	active := map[string]int64{}
 	for _, graph := range in.graphs {
-		active[graph.GraphID] = graph.ActiveGenerationID
 		if repo := repos[graph.GraphID]; repo != nil {
 			repo.Repo = graph.RepoPrefix
 		} else {
@@ -133,25 +132,22 @@ func (l *CheckoutLifecycle) storedCopies(ctx context.Context, in storedCopiesInp
 	}
 	worktrees, refViews := l.storedCopyHolders(in, byID)
 
+	var heads map[string]store_sqlite.DedicatedBaseRetention
+	if len(bases) > 0 {
+		heads, err = l.catalog.ListDedicatedBaseRetentions(ctx)
+		if err != nil {
+			return nil, err
+		}
+	}
 	kept := map[int64]StoredCopyReason{}
 	for graphID, rows := range bases {
-		// Newest first, as the sweep walks them.
-		sort.Slice(rows, func(i, j int) bool { return rows[i].GenerationID > rows[j].GenerationID })
-		activeID, found := active[graphID]
-		window := l.supersededChainRetentionWindow()
-		if !found {
-			window = 0
+		// The census preserves ListViewGenerations' newest-first order.
+		retained, complete := l.retainReplacedChains(heads[graphID], rows, byID)
+		if !complete {
+			return nil, fmt.Errorf("incomplete dedicated base inventory for %s", graphID)
 		}
-		retained := map[int64]struct{}{}
-		l.walkDedicatedChain(ctx, activeID, byID, retained)
-		for id := range retained {
-			kept[id] = StoredCopyActive
-		}
-		l.retainReplacedChains(ctx, activeID, rows, window, byID, retained)
-		for id := range retained {
-			if _, isActive := kept[id]; !isActive {
-				kept[id] = StoredCopyRetention
-			}
+		for id, reason := range retained {
+			kept[id] = reason
 		}
 	}
 
