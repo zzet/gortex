@@ -4697,7 +4697,8 @@ func (mi *MultiIndexer) ReconcileRepoCtx(ctx context.Context, entry config.RepoE
 	idx.projectName = search.DetectProjectName(absPath)
 	idx.SetFileMtimes(priorMtimes)
 	if store, ok := mi.graph.(*store_sqlite.Store); ok {
-		idx.warmupWriteBoundary = func() error { return awaitWarmupWAL(store, ctx) }
+		waitCtx := store_sqlite.WithStartupWALWait(ctx, func() bool { return idx.repositoryMutations().editQueued() })
+		idx.warmupWriteBoundary = func() error { return awaitWarmupWAL(store, waitCtx) }
 		defer func() {
 			if idx.warmupWriteBoundary != nil {
 				idx.warmupWriteBoundary = nil
