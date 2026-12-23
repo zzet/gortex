@@ -614,3 +614,140 @@ func TestSummarizeWithChecks_AllCombinations(t *testing.T) {
 	}, false)
 	require.Equal(t, "APPROVE: no findings across 1 changed file(s) (impact analysis skipped: off-disk diff)", s4)
 }
+
+func TestReviewDowngradesBlockWhenCoverageIncomplete(t *testing.T) {
+	t.Run("unresolved same-name caller downgrades CRITICAL untested BLOCK to REVIEW", func(t *testing.T) {
+		g := graph.New()
+		g.AddNode(&graph.Node{ID: "flat/v1mod.py", Kind: graph.KindFile, Name: "flat/v1mod.py", FilePath: "flat/v1mod.py", Language: "python"})
+		g.AddNode(&graph.Node{ID: "flat/v1mod.py::V1.ping", Kind: graph.KindMethod, Name: "ping", FilePath: "flat/v1mod.py", Language: "python"})
+		g.AddEdge(&graph.Edge{From: "flat/v1mod.py", To: "flat/v1mod.py::V1.ping", Kind: graph.EdgeDefines, FilePath: "flat/v1mod.py", Line: 1})
+		// An unresolved call to `.ping` makes ClassifyZeroEdge report coverage_incomplete.
+		g.AddNode(&graph.Node{ID: "flat/tests/test_v1.py::test_all", Kind: graph.KindFunction, Name: "test_all", FilePath: "flat/tests/test_v1.py", Language: "python"})
+		g.AddEdge(&graph.Edge{From: "flat/tests/test_v1.py::test_all", To: "unresolved::*.ping", Kind: graph.EdgeCalls, FilePath: "flat/tests/test_v1.py", Line: 5})
+
+		diff := &analysis.DiffResult{
+			ChangedSymbols: []analysis.ChangedSymbol{
+				{ID: "flat/v1mod.py::V1.ping", FilePath: "flat/v1mod.py", Kind: "method", Line: 4},
+			},
+			ChangedFiles: []string{"flat/v1mod.py"},
+		}
+		impact := map[string]*analysis.ImpactResult{
+			"flat/v1mod.py::V1.ping": {Risk: analysis.RiskCritical, TotalAffected: 25},
+		}
+
+		rep, err := Run(context.Background(), g, nil, Options{
+			DiffProvided:  true,
+			DiffResult:    diff,
+			Impact:        impact,
+			CoverageKnown: true,
+		})
+		require.NoError(t, err)
+		require.Equal(t, VerdictReview, rep.Verdict, "CRITICAL file with coverage_incomplete must downgrade from BLOCK to REVIEW")
+		require.True(t, rep.FileRisk[0].CoverageIncomplete)
+		require.Contains(t, rep.Summary, "coverage incomplete")
+		require.Contains(t, rep.Summary, "downgraded from BLOCK")
+
+		// Real error-severity rule findings must still BLOCK even when coverage is incomplete.
+		repWithFinding, err := Run(context.Background(), g, nil, Options{
+			DiffProvided:  true,
+			DiffResult:    diff,
+			Impact:        impact,
+			CoverageKnown: true,
+			RulepackMatches: []astquery.Match{
+				{Detector: "py-real-finding", File: "flat/v1mod.py", Line: 4, EndLine: 4, Severity: "error", Text: "real finding", SymbolID: "flat/v1mod.py::V1.ping"},
+			},
+		})
+		require.NoError(t, err)
+		require.Equal(t, VerdictBlock, repWithFinding.Verdict, "error rule finding must still BLOCK when coverage is incomplete")
+	})
+
+	t.Run("genuinely uncovered CRITICAL symbol still blocks", func(t *testing.T) {
+		g := graph.New()
+		g.AddNode(&graph.Node{ID: "flat/v1mod.py", Kind: graph.KindFile, Name: "flat/v1mod.py", FilePath: "flat/v1mod.py", Language: "python"})
+		g.AddNode(&graph.Node{ID: "flat/v1mod.py::V1.dead_fn", Kind: graph.KindMethod, Name: "dead_fn", FilePath: "flat/v1mod.py", Language: "python"})
+		g.AddEdge(&graph.Edge{From: "flat/v1mod.py", To: "flat/v1mod.py::V1.dead_fn", Kind: graph.EdgeDefines, FilePath: "flat/v1mod.py", Line: 1})
+
+		diff := &analysis.DiffResult{
+			ChangedSymbols: []analysis.ChangedSymbol{
+				{ID: "flat/v1mod.py::V1.dead_fn", FilePath: "flat/v1mod.py", Kind: "method", Line: 4},
+			},
+			ChangedFiles: []string{"flat/v1mod.py"},
+		}
+		impact := map[string]*analysis.ImpactResult{
+			"flat/v1mod.py::V1.dead_fn": {Risk: analysis.RiskCritical, TotalAffected: 25},
+		}
+
+		rep, err := Run(context.Background(), g, nil, Options{
+			DiffProvided:  true,
+			DiffResult:    diff,
+			Impact:        impact,
+			CoverageKnown: true,
+		})
+		require.NoError(t, err)
+		require.Equal(t, VerdictBlock, rep.Verdict, "CRITICAL file with likely_unused uncovered symbol must still BLOCK")
+	})
+
+	t.Run("mixed file with one incomplete and one genuinely uncovered CRITICAL symbol still blocks", func(t *testing.T) {
+		g := graph.New()
+		g.AddNode(&graph.Node{ID: "flat/v1mod.py", Kind: graph.KindFile, Name: "flat/v1mod.py", FilePath: "flat/v1mod.py", Language: "python"})
+		g.AddNode(&graph.Node{ID: "flat/v1mod.py::V1.ping", Kind: graph.KindMethod, Name: "ping", FilePath: "flat/v1mod.py", Language: "python"})
+		g.AddNode(&graph.Node{ID: "flat/v1mod.py::V1.dead_fn", Kind: graph.KindMethod, Name: "dead_fn", FilePath: "flat/v1mod.py", Language: "python"})
+		g.AddEdge(&graph.Edge{From: "flat/v1mod.py", To: "flat/v1mod.py::V1.ping", Kind: graph.EdgeDefines, FilePath: "flat/v1mod.py", Line: 1})
+		g.AddEdge(&graph.Edge{From: "flat/v1mod.py", To: "flat/v1mod.py::V1.dead_fn", Kind: graph.EdgeDefines, FilePath: "flat/v1mod.py", Line: 8})
+		g.AddNode(&graph.Node{ID: "flat/tests/test_v1.py::test_all", Kind: graph.KindFunction, Name: "test_all", FilePath: "flat/tests/test_v1.py", Language: "python"})
+		g.AddEdge(&graph.Edge{From: "flat/tests/test_v1.py::test_all", To: "unresolved::*.ping", Kind: graph.EdgeCalls, FilePath: "flat/tests/test_v1.py", Line: 5})
+
+		diff := &analysis.DiffResult{
+			ChangedSymbols: []analysis.ChangedSymbol{
+				{ID: "flat/v1mod.py::V1.ping", FilePath: "flat/v1mod.py", Kind: "method", Line: 4},
+				{ID: "flat/v1mod.py::V1.dead_fn", FilePath: "flat/v1mod.py", Kind: "method", Line: 8},
+			},
+			ChangedFiles: []string{"flat/v1mod.py"},
+		}
+		impact := map[string]*analysis.ImpactResult{
+			"flat/v1mod.py::V1.ping":    {Risk: analysis.RiskCritical, TotalAffected: 25},
+			"flat/v1mod.py::V1.dead_fn": {Risk: analysis.RiskCritical, TotalAffected: 25},
+		}
+
+		rep, err := Run(context.Background(), g, nil, Options{
+			DiffProvided:  true,
+			DiffResult:    diff,
+			Impact:        impact,
+			CoverageKnown: true,
+		})
+		require.NoError(t, err)
+		require.Equal(t, VerdictBlock, rep.Verdict)
+		require.False(t, rep.FileRisk[0].CoverageIncomplete)
+	})
+
+	t.Run("MEDIUM risk coverage_incomplete reports REVIEW without claiming downgrade from BLOCK", func(t *testing.T) {
+		g := graph.New()
+		g.AddNode(&graph.Node{ID: "flat/v1mod.py", Kind: graph.KindFile, Name: "flat/v1mod.py", FilePath: "flat/v1mod.py", Language: "python"})
+		g.AddNode(&graph.Node{ID: "flat/v1mod.py::V1.ping", Kind: graph.KindMethod, Name: "ping", FilePath: "flat/v1mod.py", Language: "python"})
+		g.AddEdge(&graph.Edge{From: "flat/v1mod.py", To: "flat/v1mod.py::V1.ping", Kind: graph.EdgeDefines, FilePath: "flat/v1mod.py", Line: 1})
+		g.AddNode(&graph.Node{ID: "flat/tests/test_v1.py::test_all", Kind: graph.KindFunction, Name: "test_all", FilePath: "flat/tests/test_v1.py", Language: "python"})
+		g.AddEdge(&graph.Edge{From: "flat/tests/test_v1.py::test_all", To: "unresolved::*.ping", Kind: graph.EdgeCalls, FilePath: "flat/tests/test_v1.py", Line: 5})
+
+		diff := &analysis.DiffResult{
+			ChangedSymbols: []analysis.ChangedSymbol{
+				{ID: "flat/v1mod.py::V1.ping", FilePath: "flat/v1mod.py", Kind: "method", Line: 4},
+			},
+			ChangedFiles: []string{"flat/v1mod.py"},
+		}
+		impact := map[string]*analysis.ImpactResult{
+			"flat/v1mod.py::V1.ping": {Risk: analysis.RiskMedium, TotalAffected: 4},
+		}
+
+		rep, err := Run(context.Background(), g, nil, Options{
+			DiffProvided:  true,
+			DiffResult:    diff,
+			Impact:        impact,
+			CoverageKnown: true,
+		})
+		require.NoError(t, err)
+		require.Equal(t, VerdictReview, rep.Verdict)
+		require.True(t, rep.FileRisk[0].CoverageIncomplete)
+		require.Contains(t, rep.Summary, "coverage incomplete")
+		require.NotContains(t, rep.Summary, "downgraded from BLOCK")
+	})
+}
