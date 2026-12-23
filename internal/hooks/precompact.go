@@ -311,8 +311,14 @@ func cappedText(s string, maxLines, maxBytes int) string {
 // callServerTool resolves a Gortex tool call for a hook handler and returns
 // "" on any error so callers degrade silently. See callServerToolReach for
 // how the call is carried and for the reachability verdict a caller that
-// reports a stalled daemon needs instead.
+// reports a stalled daemon needs instead. Under a hook deadline
+// (beginStopDeadline) the call returns by that deadline whatever the
+// transports do.
 func callServerTool(port int, name string, args map[string]any) string {
+	if !hookDeadline().IsZero() {
+		raw, _, _ := callServerToolWithin(port, name, args, callServerToolTimeout)
+		return raw
+	}
 	raw, _ := callServerToolReach(port, name, args)
 	return raw
 }
@@ -398,7 +404,22 @@ type toolReply struct {
 // reached=false). reached is callServerToolReach's verdict, and false whenever
 // answered is, since an abandoned call says nothing. The abandoned call ends
 // with the hook process.
+//
+// A hook deadline that comes before timeout bounds the call instead, and skips
+// it when too little is left; either way the loss is recorded for the briefing.
 func callServerToolWithin(port int, name string, args map[string]any, timeout time.Duration) (raw string, answered, reached bool) {
+	byDeadline := false
+	deadline := hookDeadline()
+	if !deadline.IsZero() {
+		left := time.Until(deadline)
+		if left < hookCallMinBudget {
+			markHookDeadlineCut()
+			return "", false, false
+		}
+		if left < timeout {
+			timeout, byDeadline = left, true
+		}
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 	cwd := loadHookCWD()
 	daemonFn := callServerToolDaemonFn
@@ -415,8 +436,16 @@ func callServerToolWithin(port int, name string, args map[string]any, timeout ti
 	select {
 	case reply := <-done:
 		cancel()
+		if byDeadline && !reply.reached && time.Until(deadline) < hookCallMinBudget {
+			// The socket call ended at the same deadline just before the timer.
+			markHookDeadlineCut()
+			return "", false, false
+		}
 		return reply.raw, true, reply.reached
 	case <-timer.C:
+		if byDeadline {
+			markHookDeadlineCut()
+		}
 		unreached := probe.inHTTP.Load() && !probe.dialConnected.Load()
 		cancel()
 		if unreached {

@@ -66,7 +66,8 @@ type shorthandScopeFixture struct {
 // newShorthandScopeFixture tracks repo-a (workspace alpha, Twin defined
 // twice) and repo-b (workspace beta) side by side under one untracked
 // parent, and adds forty repositories no session here can see, each holding
-// every name the test resolves, plus one synthetic global external.
+// every name the test resolves, plus one synthetic global external. repo-a
+// also defines Signal, which an external and a stdlib stub share.
 func newShorthandScopeFixture(t *testing.T) shorthandScopeFixture {
 	t.Helper()
 	write := func(path, body string) {
@@ -77,7 +78,7 @@ func newShorthandScopeFixture(t *testing.T) shorthandScopeFixture {
 	repoA := filepath.Join(parent, "repo-a")
 	repoB := filepath.Join(parent, "repo-b")
 	write(filepath.Join(repoA, ".gortex.yaml"), "workspace: alpha\n")
-	write(filepath.Join(repoA, "main.go"), "package main\n\nfunc Needle() {}\n\nfunc Twin() {}\n")
+	write(filepath.Join(repoA, "main.go"), "package main\n\nfunc Needle() {}\n\nfunc Twin() {}\n\nfunc Signal() {}\n")
 	write(filepath.Join(repoA, "sub", "sub.go"), "package sub\n\nfunc Twin() {}\n")
 	write(filepath.Join(repoB, ".gortex.yaml"), "workspace: beta\n")
 	write(filepath.Join(repoB, "main.go"), "package main\n\nfunc Needle() {}\n\nfunc Twin() {}\n")
@@ -100,6 +101,8 @@ func newShorthandScopeFixture(t *testing.T) shorthandScopeFixture {
 		}
 	}
 	g.AddNode(&graph.Node{ID: "ext::go:dep::Shared", Name: "Shared", Kind: graph.KindFunction, FilePath: "external::go:dep"})
+	g.AddNode(&graph.Node{ID: "ext::go:os::Signal", Name: "Signal", Kind: graph.KindFunction, FilePath: "external::go:os"})
+	g.AddNode(&graph.Node{ID: "repo-a::stdlib::syscall::Signal", Name: "Signal", Kind: graph.KindFunction, RepoPrefix: "repo-a", WorkspaceID: "alpha"})
 	return shorthandScopeFixture{g: g, mi: mi, cm: cm, parent: parent, repoA: repoA}
 }
 
