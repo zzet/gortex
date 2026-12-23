@@ -240,13 +240,13 @@ func (s *Store) ifaceImplementsRowsInReposFiltered(ctx context.Context, prefixes
 		var args []any
 		if prefixes == nil {
 			// Preserve legacy dangling implementing-type tuples in the global view.
-			q = `SELECT (SELECT text FROM symbol_ids WHERE key = e.from_key), n.id, n.meta FROM edges e
+			q = `SELECT ` + qualifiedFromText + `, n.id, n.meta FROM edges e
 LEFT JOIN nodes implementing ON implementing.id = (SELECT text FROM symbol_ids WHERE key = e.from_key) AND implementing.view_gen = e.view_gen
 JOIN nodes n ON n.id = (SELECT text FROM symbol_ids WHERE key = e.to_key) AND n.view_gen = e.view_gen
 WHERE e.kind = ? AND n.kind = ? AND n.meta IS NOT NULL AND e.view_gen = ?`
 			args = []any{string(graph.EdgeImplements), string(graph.KindInterface), s.viewGen}
 		} else {
-			q = `SELECT (SELECT text FROM symbol_ids WHERE key = e.from_key), n.id, n.meta
+			q = `SELECT ` + qualifiedFromText + `, n.id, n.meta
 FROM nodes AS implementing INDEXED BY nodes_by_repo
 CROSS JOIN edges e INDEXED BY edges_by_from ON e.from_key = (SELECT key FROM symbol_ids WHERE text = implementing.id) AND e.view_gen = implementing.view_gen AND e.kind = ?
 JOIN nodes n ON n.id = (SELECT text FROM symbol_ids WHERE key = e.to_key) AND n.view_gen = e.view_gen

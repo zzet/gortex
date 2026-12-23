@@ -160,6 +160,7 @@ func conversionKillPoints(stored int) []upgradeKillPoint {
 		points = append(points,
 			upgradeKillPoint{convertInChunkPoint(table), currentSchemaVersion, "convert_in_" + table + "_chunk"},
 			upgradeKillPoint{convertChunkPoint(table), currentSchemaVersion, "convert_" + table + "_chunk"},
+			upgradeKillPoint{convertCheckedPoint(table), currentSchemaVersion, "convert_" + table + "_checked"},
 			upgradeKillPoint{convertSwappedPoint(table), currentSchemaVersion, "convert_" + table + "_swapped"})
 	}
 	return append(points, upgradeKillPoint{convertIndexBuilt, currentSchemaVersion, "convert_indexing"})

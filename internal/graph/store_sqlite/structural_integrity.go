@@ -191,7 +191,7 @@ func (s *Store) AuditStructuralIntegrity(ctx context.Context, opts graph.Structu
 	if limit > structuralExactMaxSamples {
 		limit = structuralExactMaxSamples
 	}
-	sampleSQL := `SELECT ` + structuralAuditRepoExpr + `, e.kind, ` + structuralAuditReasonExpr + `, ` + structuralAuditOriginExpr + `, (SELECT text FROM symbol_ids WHERE key = e.from_key), (SELECT text FROM symbol_ids WHERE key = e.to_key), (SELECT text FROM edge_paths WHERE key = e.file_key), e.line` +
+	sampleSQL := `SELECT ` + structuralAuditRepoExpr + `, e.kind, ` + structuralAuditReasonExpr + `, ` + structuralAuditOriginExpr + `, ` + qualifiedFromText + `, ` + qualifiedToText + `, ` + qualifiedFileText + `, e.line` +
 		structuralAuditFromSQL + scopeSQL + ` ORDER BY 1, 2, 3, 4, (SELECT text FROM symbol_ids WHERE key = e.from_key), (SELECT text FROM symbol_ids WHERE key = e.to_key), (SELECT text FROM edge_paths WHERE key = e.file_key), e.line, e.id LIMIT ?`
 	args := structuralAuditArgs(s.viewGen, scopeArgs)
 	args = append(args, limit+1)

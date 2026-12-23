@@ -214,7 +214,7 @@ func TestContractFileEvictionClosureMatchesLegacyQuery(t *testing.T) {
 // the edge ids its arms produce, before the projection filters them.
 func candidateArmIDs(t *testing.T, db *sql.DB, query string, args []any) []int64 {
 	t.Helper()
-	cut := strings.Index(query, "\nSELECT (SELECT text FROM symbol_ids WHERE key = e.from_key)")
+	cut := strings.Index(query, "\nSELECT "+qualifiedFromText)
 	if cut < 0 || !strings.HasPrefix(query, "WITH ") {
 		t.Fatalf("unexpected candidate query shape:\n%s", query)
 	}

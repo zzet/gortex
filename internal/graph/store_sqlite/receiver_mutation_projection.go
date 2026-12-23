@@ -239,7 +239,7 @@ const receiverMutationCallRowsSQL = `
 WITH requested(id) AS (
     SELECT CAST(value AS INTEGER) FROM json_each(?)
 )
-SELECT e.id, (SELECT text FROM symbol_ids WHERE key = e.from_key), (SELECT text FROM symbol_ids WHERE key = e.to_key), (SELECT text FROM edge_paths WHERE key = e.file_key), e.line,
+SELECT e.id, ` + qualifiedFromText + `, ` + qualifiedToText + `, ` + qualifiedFileText + `, e.line,
        target.kind, target.name, target.meta
 FROM requested AS r
 CROSS JOIN edges AS e ON e.id = r.id AND e.view_gen = ?

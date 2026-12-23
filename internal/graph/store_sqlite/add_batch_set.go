@@ -223,7 +223,10 @@ func appendEdgeInsertArgs(args []any, viewGen int64, e *graph.Edge, keys edgeKey
 	if e.CrossRepo {
 		crossRepo = 1
 	}
-	k := keys.of(e)
+	k, err := keys.of(e)
+	if err != nil {
+		return nil, err
+	}
 	return append(args,
 		viewGen,
 		k.from, k.to, string(k.kind), k.file, k.line,
@@ -960,7 +963,9 @@ func (s *Store) addBatchAfterContext(ctx context.Context, nodes []*graph.Node, e
 			if edge == nil || graph.IsProxyID(edge.From) || graph.IsProxyID(edge.To) {
 				continue
 			}
-			if !inserted.take(edge) {
+			if added, err := inserted.take(edge); err != nil {
+				return stats, err
+			} else if !added {
 				continue
 			}
 			file := edge.FilePath

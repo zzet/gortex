@@ -25,7 +25,7 @@ func graphPreviewRankSQL(visible bool) string {
 		}
 		return q + ` GROUP BY e.` + col
 	}
-	return `SELECT (SELECT text FROM symbol_ids WHERE symbol_ids.key = ranked.key) AS id, SUM(c) AS deg FROM (` + leg(`from_key`) + ` UNION ALL ` + leg(`to_key`) + `) AS ranked GROUP BY ranked.key`
+	return `SELECT ifnull((SELECT text FROM symbol_ids WHERE symbol_ids.key = ranked.key), '') AS id, SUM(c) AS deg FROM (` + leg(`from_key`) + ` UNION ALL ` + leg(`to_key`) + `) AS ranked GROUP BY ranked.key`
 }
 
 // Each batch owns disjoint sources but repeats every destination. Unary +

@@ -612,18 +612,22 @@ func (s *Store) externalCallCandidatePage(kind graph.EdgeKind, byTarget bool, af
 		return nil, after, false, err
 	}
 	defer rows.Close()
-	scanner, bytesUsed := analysisEdgePageScanner{rows: rows}, 0
+	scanner, scanned, bytesUsed := analysisEdgePageScanner{rows: rows}, 0, 0
 	for rows.Next() {
 		id, edge, size, err := read.scanUnresolved(&scanner)
 		if err != nil {
 			return nil, after, false, err
 		}
-		page, at = append(page, edge), externalCallPosition{target: scanner.id, edge: id}
+		scanned++
+		at = externalCallPosition{target: scanner.id, edge: id}
+		if edge != nil {
+			page = append(page, edge)
+		}
 		if bytesUsed += size; bytesUsed >= externalCallPageBytes {
 			return page, at, true, nil
 		}
 	}
-	return page, at, len(page) == externalCallPageRows, rows.Err()
+	return page, at, scanned == externalCallPageRows, rows.Err()
 }
 
 func externalCallPageSQL(byTarget bool) string {

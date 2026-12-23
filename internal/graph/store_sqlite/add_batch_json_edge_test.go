@@ -39,29 +39,32 @@ func TestJSONBTypedEdgeRowsMatchGenericEncoder(t *testing.T) {
 		{From: "x", To: "z", Kind: graph.EdgeCalls, Confidence: math.Copysign(0, -1), Meta: map[string]any{"resolve_terminal": false, "resolve_terminal_reason": "", "semantic_source": "go", "other": "payload"}},
 		{From: "z", To: "x", Kind: graph.EdgeCalls, Confidence: 1e-6, Meta: map[string]any{"resolve_terminal": true, "resolve_terminal_reason": "reason"}},
 	}
-	keys := testEdgeKeys(edges)
+	// A second huge row is rejected without consuming a delimiter or BLOB.
+	huge := &graph.Edge{Origin: strings.Repeat("a", jsonbIngestMaxPayload), Meta: map[string]any{"other": "payload"}}
+	keys := testEdgeKeys(append(edges, huge))
+	appendTyped := func(b *jsonbIngestBuffers, viewGen int64, edge *graph.Edge, keys edgeKeys, rows int) (bool, error) {
+		k, err := keys.of(edge)
+		require.NoError(t, err)
+		return appendJSONBEdgeRow(b, viewGen, edge, k, rows)
+	}
 	var generic, typed jsonbIngestBuffers
 	generic.reset(edgeInsertParams + 1)
 	typed.reset(0)
 	for i, edge := range edges {
 		want, err := appendGenericJSONBEdgeRow(&generic, 123, edge, keys, i)
 		require.NoError(t, err)
-		got, err := appendJSONBEdgeRow(&typed, 123, edge, keys.of(edge), i)
+		got, err := appendTyped(&typed, 123, edge, keys, i)
 		require.NoError(t, err)
 		require.True(t, got)
 		require.Equal(t, want, got)
 	}
 
-	// A second huge row is rejected without consuming a delimiter or BLOB.
-	edge := &graph.Edge{Origin: strings.Repeat("a", jsonbIngestMaxPayload), Meta: map[string]any{"other": "payload"}}
 	for _, tc := range []struct {
 		buffers *jsonbIngestBuffers
 		append  func(*jsonbIngestBuffers, int64, *graph.Edge, edgeKeys, int) (bool, error)
-	}{{&generic, appendGenericJSONBEdgeRow}, {&typed, func(b *jsonbIngestBuffers, viewGen int64, edge *graph.Edge, keys edgeKeys, rows int) (bool, error) {
-		return appendJSONBEdgeRow(b, viewGen, edge, keys.of(edge), rows)
-	}}} {
+	}{{&generic, appendGenericJSONBEdgeRow}, {&typed, appendTyped}} {
 		payload, blob := tc.buffers.payload.Len(), tc.buffers.blobs.Len()
-		added, err := tc.append(tc.buffers, 123, edge, keys, len(edges))
+		added, err := tc.append(tc.buffers, 123, huge, keys, len(edges))
 		require.NoError(t, err)
 		require.False(t, added)
 		require.Equal(t, payload, tc.buffers.payload.Len())

@@ -256,19 +256,13 @@ func (t *edgeTextTable) raw(key int64) (path uint32, rest string, ok bool) {
 	return chunk.path[slot], chunk.text[chunk.start[slot]:chunk.start[slot+1]], true
 }
 
-func (t *edgeTextCache) text(table *edgeTextTable, key int64) (string, error) {
+func (t *edgeTextCache) text(table *edgeTextTable, key int64) (text string, ok bool) {
 	path, rest, ok := table.raw(key)
-	if !ok {
-		return "", fmt.Errorf("edge names key %d, which has no text", key)
-	}
-	if path == 0 {
-		return strings.Clone(rest), nil
+	if !ok || path == 0 {
+		return strings.Clone(rest), ok
 	}
 	_, prefix, ok := t.paths.raw(int64(path))
-	if !ok {
-		return "", fmt.Errorf("the text of key %d starts with path %d, which has no text", key, path)
-	}
-	return prefix + rest, nil
+	return prefix + rest, ok
 }
 
 var edgeTextLookup = regexp.MustCompile(`\(SELECT text FROM (symbol_ids|edge_paths) WHERE key = ([a-z_.]+)\)`)
@@ -303,6 +297,7 @@ type edgeReader struct {
 	store *Store
 
 	from, to, file      edgeTextColumn
+	lost                bool // a key of the row has no text
 	kind                string
 	line                int
 	confidence          float64
@@ -358,16 +353,14 @@ func useKnownTexts(cols string, known []string) string {
 // driver's buffer.
 func (r *edgeReader) scan(row rowScanner) (*graph.Edge, error) {
 	e, err := r.scanAny(row)
-	if err != nil {
-		return nil, err
-	}
-	return r.keep(e, graph.StructuralPathSQLiteFullRead), nil
+	return r.keep(e, graph.StructuralPathSQLiteFullRead), err
 }
 
-// scanAny is scan for a caller that takes every row.
+// scanAny is scan for a caller that takes every row. Only an edge that names a
+// lost text is nil.
 func (r *edgeReader) scanAny(row rowScanner) (*graph.Edge, error) {
 	e, err := r.scanColumns(row, r.columns[:])
-	if err != nil {
+	if e == nil {
 		return nil, err
 	}
 	if len(r.meta) > 0 {
@@ -386,10 +379,7 @@ func (r *edgeReader) scanAny(row rowScanner) (*graph.Edge, error) {
 // decoding dominates a large scan.
 func (r *edgeReader) scanLight(row rowScanner) (*graph.Edge, error) {
 	e, err := r.scanColumns(row, r.columns[:10])
-	if err != nil {
-		return nil, err
-	}
-	return r.keep(e, graph.StructuralPathSQLiteLightRead), nil
+	return r.keep(e, graph.StructuralPathSQLiteLightRead), err
 }
 
 func (r *edgeReader) scanColumns(row rowScanner, columns []any) (*graph.Edge, error) {
@@ -405,8 +395,15 @@ func (r *edgeReader) scanColumns(row rowScanner, columns []any) (*graph.Edge, er
 	if e.To, err = r.decode(&r.to, &r.symbols); err != nil {
 		return nil, err
 	}
-	e.FilePath, err = r.decode(&r.file, &r.paths)
-	return e, err
+	if e.FilePath, err = r.decode(&r.file, &r.paths); err != nil {
+		return nil, err
+	}
+	if r.lost {
+		r.lost = false
+		r.store.noteLostEdgeText(e)
+		return nil, nil
+	}
+	return e, nil
 }
 
 func (r *edgeReader) decode(column *edgeTextColumn, table *edgeTextTable) (string, error) {
@@ -417,24 +414,39 @@ func (r *edgeReader) decode(column *edgeTextColumn, table *edgeTextTable) (strin
 	case int64:
 		// The edges of one read mostly share an endpoint and their file.
 		if value != column.key {
-			text, err := r.text(table, value)
-			if err != nil {
-				return "", err
+			text, ok := r.text(table, value)
+			if !ok {
+				r.lost = true
+				return "", nil
 			}
 			column.key, column.text = value, text
 		}
 		return column.text, nil
+	case nil:
+		r.lost = true
+		return "", nil
 	default:
 		return "", fmt.Errorf("edge text column holds %T", value)
 	}
 }
 
 func (r *edgeReader) keep(e *graph.Edge, path graph.StructuralDropPath) *graph.Edge {
-	if graph.StructuralEdgeTargetInvalid(e.Kind, e.To) {
+	if e != nil && graph.StructuralEdgeTargetInvalid(e.Kind, e.To) {
 		r.store.noteStructuralReadDrop(path, e)
 		return nil
 	}
 	return e
+}
+
+// noteLostEdgeText logs the first edge that reads skip because a text it names is
+// not in the store. No write leaves one: the store is damaged. Failing every read
+// that reaches the row would stop the daemon again after each restart.
+func (s *Store) noteLostEdgeText(e *graph.Edge) {
+	if s.coreless() || s.edgeTextLoader.lost.Swap(true) {
+		return
+	}
+	log.Printf("store_sqlite: damaged edges are skipped, this is the first: a text it names is missing from=%q to=%q kind=%s file=%q line=%d",
+		e.From, e.To, e.Kind, e.FilePath, e.Line)
 }
 
 // bounds are the first two arguments of a boundEdgeSQL statement.
@@ -447,6 +459,7 @@ type edgeTextLoader struct {
 	loaded  atomic.Pointer[edgeTextCache]
 	lookups atomic.Int64
 	removed atomic.Bool // keys may have been deleted: read everything again
+	lost    atomic.Bool // an edge that names a lost text was logged
 
 	wake   chan struct{} // nil when this store looks up every text
 	cancel context.CancelFunc

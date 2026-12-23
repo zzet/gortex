@@ -49,8 +49,8 @@ func (s *Store) ScanUnresolvedEdgeIdentitiesBatched(
 // unresolvedIdentityPageSQL is one keyset page of the attribution pass's
 // enumeration.
 func unresolvedIdentityPageSQL(kinds int) string {
-	return `SELECT id, (SELECT text FROM symbol_ids WHERE key = from_key), target.text, kind,
-	       (SELECT text FROM edge_paths WHERE key = file_key), line
+	return `SELECT id, ` + edgeFromText + `, target.text, kind,
+	       ` + edgeFileText + `, line
 	FROM ` + unresolvedEdgeSource + `
 	  AND id > ? AND id <= ? AND kind IN (` + inPlaceholders(kinds) + `)
 	ORDER BY id
@@ -313,9 +313,13 @@ func updateSQLiteUnresolvedTargetsTxLimited(
 		for pos < len(mutations) && rowCount < rowLimit {
 			mutation := mutations[pos]
 			argStart := len(args)
+			target, err := targetKeys.of(mutation.newTo)
+			if err != nil {
+				return updatedRows, statements, repairDeletes, err
+			}
 			args = append(args,
 				mutation.oldKey.fromID, mutation.oldKey.toID, mutation.oldKey.kind,
-				mutation.oldKey.filePath, mutation.oldKey.line, targetKeys[mutation.newTo],
+				mutation.oldKey.filePath, mutation.oldKey.line, target,
 			)
 			rowBytes := sqliteBoundArgsBytes(args[argStart:])
 			if rowCount > 0 && argBytes+rowBytes > sqliteBatchMaxBoundBytes {

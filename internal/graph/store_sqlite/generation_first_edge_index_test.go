@@ -680,7 +680,8 @@ func privateAssertEdgeIndexLayout(t *testing.T, db *sql.DB) {
 }
 
 func privateNormalizeSQL(value string) string {
-	return strings.Join(strings.Fields(strings.ToLower(value)), " ")
+	// A renamed table keeps its quotes in the indexes it has.
+	return strings.Join(strings.Fields(strings.ToLower(strings.ReplaceAll(value, `"`, ""))), " ")
 }
 
 func privateAssertEdgeReaderPlans(t *testing.T, db *sql.DB) {

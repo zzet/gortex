@@ -182,7 +182,7 @@ const testCallProjectionSQL = `
 WITH requested(from_id) AS (
     SELECT CAST(value AS TEXT) FROM json_each(?)
 )
-SELECT r.from_id, (SELECT text FROM symbol_ids WHERE key = e.to_key), (SELECT text FROM edge_paths WHERE key = e.file_key), e.line
+SELECT r.from_id, ` + qualifiedToText + `, ` + qualifiedFileText + `, e.line
 FROM requested AS r
 CROSS JOIN edges AS e INDEXED BY edges_by_from
 WHERE e.from_key = (SELECT key FROM symbol_ids WHERE text = r.from_id)

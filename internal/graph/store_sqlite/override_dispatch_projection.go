@@ -56,7 +56,7 @@ func (s *Store) overrideDispatchCallPage(
 	after, highWater int64,
 	limit int,
 ) ([]graph.OverrideDispatchCall, int64, bool) {
-	query := `SELECT e.id, (SELECT text FROM symbol_ids WHERE key = e.from_key), (SELECT text FROM symbol_ids WHERE key = e.to_key), (SELECT text FROM edge_paths WHERE key = e.file_key), e.line, e.meta, caller.language
+	query := `SELECT e.id, ` + qualifiedFromText + `, ` + qualifiedToText + `, ` + qualifiedFileText + `, e.line, e.meta, caller.language
 FROM edges AS e` + edgesByKindHint + `
 CROSS JOIN nodes AS caller ON caller.id = (SELECT text FROM symbol_ids WHERE key = e.from_key) AND caller.view_gen = e.view_gen
 WHERE e.kind = ? AND e.id > ? AND e.id <= ? AND e.view_gen = ?

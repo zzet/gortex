@@ -144,7 +144,8 @@ func (s *Store) replaceDetachedEdgesTx(ctx context.Context, tx *sql.Tx, paths []
 }
 
 func (s *Store) replaceEdgesTx(ctx context.Context, tx *sql.Tx, paths []string, where string, whereArgs []any, from func(string) bool, next []*graph.Edge, kept *replacedRows) error {
-	rows, err := tx.QueryContext(ctx, `SELECT id, `+lookupEdgeCols+` FROM edges WHERE `+where, whereArgs...)
+	rows, err := tx.QueryContext(ctx, `SELECT id, `+edgeIdentityTexts+`, confidence, confidence_label, origin, tier, cross_repo,
+       meta, resolve_terminal, resolve_terminal_reason, semantic_source FROM edges WHERE `+where, whereArgs...)
 	if err != nil {
 		return err
 	}
@@ -420,7 +421,14 @@ FROM json_each(?) AS moved WHERE edges.id = json_extract(moved.value, '$[0]')`, 
 		// it names only those that changed.
 		var set []string
 		var args []any
-		was, now := edgeRowColumns(w.stale[i], keys), edgeRowColumns(u.row, keys)
+		was, err := edgeRowColumns(w.stale[i], keys)
+		if err != nil {
+			return err
+		}
+		now, err := edgeRowColumns(u.row, keys)
+		if err != nil {
+			return err
+		}
 		for c, column := range edgeReplaceColumns {
 			if !reflect.DeepEqual(was[c], now[c]) {
 				set = append(set, column+" = ?")
@@ -432,7 +440,15 @@ FROM json_each(?) AS moved WHERE edges.id = json_extract(moved.value, '$[0]')`, 
 		}
 	}
 	for _, a := range w.added {
-		args := append([]any{a.id, viewGen, keys.symbols[a.row.key.fromID], a.row.key.kind, keys.paths[a.row.key.filePath]}, edgeRowColumns(a.row, keys)...)
+		from, _, file, err := keys.ofTexts(a.row.key.fromID, a.row.key.toID, a.row.key.filePath)
+		if err != nil {
+			return err
+		}
+		columns, err := edgeRowColumns(a.row, keys)
+		if err != nil {
+			return err
+		}
+		args := append([]any{a.id, viewGen, from, a.row.key.kind, file}, columns...)
 		if _, err := countEdgeWrite(tx.ExecContext(ctx, `INSERT INTO edges (id, `+viewGenColumnName+`, from_key, kind, file_key, `+
 			strings.Join(edgeReplaceColumns, ", ")+`) VALUES (`+inPlaceholders(len(args))+`)`, args...)); err != nil {
 			return err
@@ -447,11 +463,12 @@ var edgeReplaceColumns = []string{
 	"meta", "resolve_terminal", "resolve_terminal_reason", "semantic_source",
 }
 
-func edgeRowColumns(r sqliteReindexRow, keys edgeKeys) []any {
+func edgeRowColumns(r sqliteReindexRow, keys edgeKeys) ([]any, error) {
+	to, err := keys.symbols.of(r.key.toID)
 	return []any{
-		keys.symbols[r.key.toID], unresolvedFlag(r.key.toID), r.key.line, r.confidence, r.confidenceLabel, r.origin, r.tier, r.crossRepo,
+		to, unresolvedFlag(r.key.toID), r.key.line, r.confidence, r.confidenceLabel, r.origin, r.tier, r.crossRepo,
 		r.meta, r.resolveTerminal, r.resolveTerminalReason, r.semanticSource,
-	}
+	}, err
 }
 
 // keepReplacedNodesTx picks the nodes the replacement re-adds under the same

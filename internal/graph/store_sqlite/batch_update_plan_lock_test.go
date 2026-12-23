@@ -255,7 +255,8 @@ func assertBatchUpdatePlansLocked(t *testing.T, ctx context.Context, conn *sql.C
 	apply("unresolved_targets", unresolvedTargetApplySQL)
 
 	for _, updateKind := range []bool{false, true} {
-		payload, rows, err := encodeResolvedConversionRows(resolvedConversionPlanLockMutations(edgesAt(reindexRowMaxChunkSize), updateKind), nil, updateKind)
+		mutations := resolvedConversionPlanLockMutations(edgesAt(reindexRowMaxChunkSize), updateKind)
+		payload, rows, err := encodeResolvedConversionRows(mutations, testTargetKeys(mutations), updateKind)
 		if err != nil {
 			t.Fatalf("encode resolved conversions: %v", err)
 		}

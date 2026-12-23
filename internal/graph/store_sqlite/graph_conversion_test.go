@@ -186,8 +186,8 @@ func graphSchemaText(t *testing.T, path string) string {
 	defer db.Close()
 	var out strings.Builder
 	digestRows(t, db, `SELECT type, name, tbl_name, sql FROM sqlite_schema WHERE name NOT LIKE 'generation_row_counts%' ORDER BY type, name`, &out)
-	// A renamed table keeps its quotes.
-	return strings.NewReplacer(`CREATE TABLE "nodes"`, `CREATE TABLE nodes`, `CREATE TABLE "edges"`, `CREATE TABLE edges`).Replace(out.String())
+	// A renamed table keeps its quotes, also in an index built before.
+	return strings.NewReplacer(`CREATE TABLE "nodes"`, `CREATE TABLE nodes`, `CREATE TABLE "edges"`, `CREATE TABLE edges`, ` ON "edges"(`, ` ON edges(`).Replace(out.String())
 }
 
 func TestGraphConversionKeepsEveryRowAndMatchesAFreshSchema(t *testing.T) {
@@ -377,6 +377,9 @@ func TestGraphConversionContinuesFromEveryTransaction(t *testing.T) {
 				built++
 				inside = built <= stops[point]
 			}
+			if point == convertCheckedPoint("nodes") || point == convertCheckedPoint("edges") { // checked again
+				inside = stops[point] > 0
+			}
 			if stopped == "" && strings.HasPrefix(string(point), "convert_") && !inside {
 				stopped = point
 				cancel()
@@ -398,6 +401,7 @@ func TestGraphConversionContinuesFromEveryTransaction(t *testing.T) {
 	require.Equal(t, want, conversionRowDigest(t, path))
 	require.Equal(t, 2, stops[convertChunkPoint("nodes")]) // 50 rows
 	require.Equal(t, 4, stops[convertChunkPoint("edges")]) // 100 rows
+	require.Equal(t, 1, stops[convertCheckedPoint("edges")])
 	require.Equal(t, 1, stops[convertSwappedPoint("nodes")])
 	require.Equal(t, 1, stops[convertSwappedPoint("edges")])
 	require.Greater(t, stops[convertOldIndexDropped], 10)
@@ -448,6 +452,37 @@ func TestGraphConversionInterruptedStore(t *testing.T) {
 	require.NoFileExists(t, UpgradeBackupPath(path, 50), "a half-converted store is not worth a backup")
 	require.Equal(t, want, conversionRowDigest(t, path))
 	require.Equal(t, graphSchemaText(t, reference), graphSchemaText(t, path))
+}
+
+// The old table made an edge unique by an index. When that was damaged, two rows
+// may be one edge, and the upgrade must not have dropped the old table by the time
+// it finds out.
+func TestGraphConversionKeepsTheOldTableWhenAnEdgeIsThereTwice(t *testing.T) {
+	path, _ := conversionStore(t, 40, []string{"ready"}, nil)
+	withRawDB(t, path, func(db *sql.DB) {
+		columns, err := nonGeneratedColumns(db, "edges")
+		require.NoError(t, err)
+		list := strings.Join(columns, ", ")
+		_, err = db.Exec(`CREATE TABLE twice` + strings.Replace(textEdgesTableBody, `UNIQUE(view_gen, from_id, to_id, kind, file_path, line)`, `CHECK (1)`, 1))
+		require.NoError(t, err)
+		require.NoError(t, ensureEdgeColumns(db, "twice"))
+		for _, statement := range []string{
+			`INSERT INTO twice(` + list + `) SELECT ` + list + ` FROM edges`,
+			`INSERT INTO twice(from_id, to_id, kind, file_path, line, view_gen) SELECT from_id, to_id, kind, file_path, line, view_gen FROM edges WHERE id = 3`,
+			`DROP TABLE edges`,
+			`ALTER TABLE twice RENAME TO edges`,
+		} {
+			_, err := db.Exec(statement)
+			require.NoError(t, err, statement)
+		}
+	})
+	want := conversionRowDigest(t, path)
+	for range 2 { // the first start, and one that continues
+		_, err := Open(path, withConversionChunkRows(30))
+		require.ErrorContains(t, err, "check the copy of edges: ")
+		require.ErrorContains(t, err, "UNIQUE constraint failed")
+		require.Equal(t, want, conversionRowDigest(t, path))
+	}
 }
 
 // losingLayout writes one row less than each range holds.
@@ -677,7 +712,7 @@ func TestGraphConversionLeavesConvertedNodesAlone(t *testing.T) {
 
 	interruptConversion(t, path, convertSwappedPoint("edges"))
 	require.Equal(t, want, indexes(path, "nodes"))
-	require.Empty(t, indexes(path, "edges"), "they are built after the copy")
+	require.Equal(t, []string{"edges_by_from_line_kind"}, indexes(path, "edges"), "the others are built after the swap")
 	withRawDB(t, path, func(db *sql.DB) {
 		var total, done int64
 		require.NoError(t, db.QueryRow(`SELECT rows_total, rows_done FROM `+graphConversionTable).Scan(&total, &done))

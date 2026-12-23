@@ -567,7 +567,7 @@ WHERE view_gen = ? AND kind = ? AND id IN (` + affected + `)`
 // alone, reading every edge of the generation once per chunk (1.9 s cold on a
 // large store, under 1 ms driven from the ids). The rows carry duplicates when
 // several owners name one target; the caller's discovered set drops them.
-const contractFileEvictionClosureSQL = `SELECT (SELECT text FROM symbol_ids WHERE key = e.to_key) FROM json_each(?) AS doomed
+const contractFileEvictionClosureSQL = `SELECT ` + qualifiedToText + ` FROM json_each(?) AS doomed
 CROSS JOIN edges AS e ON e.from_key = (SELECT key FROM symbol_ids WHERE text = CAST(doomed.value AS TEXT))
 WHERE e.view_gen = ? AND e.kind IN (?, ?, ?)`
 

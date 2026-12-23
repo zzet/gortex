@@ -30,7 +30,7 @@ func callAncestorsQuery(generation int64, candidates []string, filter graph.Outl
 		UNION
 		SELECT e.from_key FROM ancestors a` + edges + joins + `
 		WHERE e.from_key <> 0` + predicate + via + `)
-		SELECT ` + sourceID + `, ` + targetID + `, COALESCE(source.kind, ''), COALESCE(source.file_path, '')
+		SELECT ` + qualifiedFromText + `, ` + qualifiedToText + `, COALESCE(source.kind, ''), COALESCE(source.file_path, '')
 		FROM ancestors a` + edges + `
 		LEFT JOIN nodes source ON source.id = ` + sourceID + ` AND source.view_gen = e.view_gen`
 	if len(filter.ExcludeNodeKinds) > 0 {

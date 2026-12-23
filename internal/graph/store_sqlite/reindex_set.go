@@ -605,7 +605,7 @@ func jsonSafeResolvedConversion(mutation sqliteReindexMutation) bool {
 // progress. The estimate counts raw bytes and ignores JSON escaping
 // inflation (~2x on backslash-heavy ids) — it is a soft memory bound, far
 // below SQLite's bound-length limit, not an exact guard.
-func encodeResolvedConversionRows(candidates []sqliteReindexMutation, targetKeys map[string]int64, updateKind bool) (string, int, error) {
+func encodeResolvedConversionRows(candidates []sqliteReindexMutation, targetKeys textKeys, updateKind bool) (string, int, error) {
 	rows := make([]any, 0, minInt(len(candidates), reindexRowMaxChunkSize))
 	estimated := 0
 	for _, mutation := range candidates {
@@ -616,7 +616,11 @@ func encodeResolvedConversionRows(candidates []sqliteReindexMutation, targetKeys
 		if len(rows) > 0 && estimated+size > sqliteBatchMaxBoundBytes {
 			break
 		}
-		rows = append(rows, resolvedConversionJSONRow(mutation, targetKeys, updateKind))
+		target, err := targetKeys.of(mutation.newRow.key.toID)
+		if err != nil {
+			return "", 0, err
+		}
+		rows = append(rows, resolvedConversionJSONRow(mutation, target, updateKind))
 		estimated += size
 	}
 	encoded, err := json.Marshal(rows)
@@ -635,13 +639,13 @@ func resolvedConversionRowEstimate(mutation sqliteReindexMutation) int {
 		len(row.resolveTerminalReason.String) + len(row.semanticSource.String) + 64
 }
 
-func resolvedConversionJSONRow(mutation sqliteReindexMutation, targetKeys map[string]int64, updateKind bool) []any {
+func resolvedConversionJSONRow(mutation sqliteReindexMutation, target int64, updateKind bool) []any {
 	row := mutation.newRow
 	out := make([]any, 0, 17)
 	out = append(out,
 		mutation.oldKey.fromID, mutation.oldKey.toID, mutation.oldKey.kind,
 		mutation.oldKey.filePath, mutation.oldKey.line,
-		targetKeys[row.key.toID], unresolvedFlag(row.key.toID),
+		target, unresolvedFlag(row.key.toID),
 	)
 	if updateKind {
 		out = append(out, row.key.kind)
@@ -970,9 +974,13 @@ func insertSQLiteReindexRowsTxLimited(tx sqliteReindexTx, viewGen int64, rows []
 		for pos < len(rows) && rowCount < rowLimit {
 			row := rows[pos]
 			argStart := len(args)
+			from, to, file, err := keys.ofTexts(row.key.fromID, row.key.toID, row.key.filePath)
+			if err != nil {
+				return changed, statements, err
+			}
 			args = append(args,
 				viewGen,
-				keys.symbols[row.key.fromID], keys.symbols[row.key.toID], row.key.kind, keys.paths[row.key.filePath], row.key.line,
+				from, to, row.key.kind, file, row.key.line,
 				row.confidence, row.confidenceLabel, row.origin, row.tier,
 				row.crossRepo, row.meta, row.resolveTerminal, row.resolveTerminalReason, row.semanticSource,
 				unresolvedFlag(row.key.toID),

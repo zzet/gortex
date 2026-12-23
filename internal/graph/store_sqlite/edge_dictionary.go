@@ -75,11 +75,16 @@ INSERT INTO ` + table.name + `(key, text) SELECT 0, '' WHERE NOT EXISTS (SELECT 
 const edgeIdentityMatchSQL = `from_key = (SELECT key FROM symbol_ids WHERE text = ?) AND to_key = (SELECT key FROM symbol_ids WHERE text = ?) AND kind = ? AND file_key = (SELECT key FROM edge_paths WHERE text = ?) AND line = ? AND view_gen = ?`
 
 // The texts of an edge row, for the result list of a query whose only table with
-// these columns is edges.
+// these columns is edges, and of one that calls it e. A key without a text, which
+// only a damaged store has, reads as the empty text.
 const (
-	edgeFromText = `(SELECT text FROM symbol_ids WHERE key = from_key)`
-	edgeToText   = `(SELECT text FROM symbol_ids WHERE key = to_key)`
-	edgeFileText = `(SELECT text FROM edge_paths WHERE key = file_key)`
+	edgeFromText = `ifnull((SELECT text FROM symbol_ids WHERE key = from_key), '')`
+	edgeToText   = `ifnull((SELECT text FROM symbol_ids WHERE key = to_key), '')`
+	edgeFileText = `ifnull((SELECT text FROM edge_paths WHERE key = file_key), '')`
+
+	qualifiedFromText = `ifnull((SELECT text FROM symbol_ids WHERE key = e.from_key), '')`
+	qualifiedToText   = `ifnull((SELECT text FROM symbol_ids WHERE key = e.to_key), '')`
+	qualifiedFileText = `ifnull((SELECT text FROM edge_paths WHERE key = e.file_key), '')`
 
 	edgeIdentityTexts = edgeFromText + `, ` + edgeToText + `, kind, ` + edgeFileText + `, line`
 )
@@ -179,7 +184,23 @@ type edgeTextTx interface {
 
 // edgeKeys holds the keys of the texts one transaction writes.
 type edgeKeys struct {
-	symbols, paths map[string]int64
+	symbols, paths textKeys
+}
+
+// textKeys holds the key of every text a writer collected.
+type textKeys map[string]int64
+
+// unknownTextKey stands for the key of a text until it is read.
+const unknownTextKey = -1
+
+// of returns the key of text. Key 0 for a text that was not collected would store
+// an edge with an empty name.
+func (k textKeys) of(text string) (int64, error) {
+	key, collected := k[text]
+	if !collected || key == unknownTextKey {
+		return 0, fmt.Errorf("edge text %q has no key", text)
+	}
+	return key, nil
 }
 
 // edgeIdentityKeys is the stored form of a sqliteEdgeIdentity.
@@ -205,8 +226,21 @@ func internEdgeTexts(ctx context.Context, tx edgeTextTx, edges []*graph.Edge, js
 	return texts.intern(ctx, tx, jsonText)
 }
 
-func (k edgeKeys) of(e *graph.Edge) edgeIdentityKeys {
-	return edgeIdentityKeys{from: k.symbols[e.From], to: k.symbols[e.To], file: k.paths[e.FilePath], kind: e.Kind, line: e.Line}
+func (k edgeKeys) of(e *graph.Edge) (keys edgeIdentityKeys, err error) {
+	keys.kind, keys.line = e.Kind, e.Line
+	keys.from, keys.to, keys.file, err = k.ofTexts(e.From, e.To, e.FilePath)
+	return keys, err
+}
+
+func (k edgeKeys) ofTexts(from, to, path string) (fromKey, toKey, fileKey int64, err error) {
+	if fromKey, err = k.symbols.of(from); err != nil {
+		return 0, 0, 0, err
+	}
+	if toKey, err = k.symbols.of(to); err != nil {
+		return 0, 0, 0, err
+	}
+	fileKey, err = k.paths.of(path)
+	return fromKey, toKey, fileKey, err
 }
 
 // insertedEdges says which edges of a batch became rows. Several edges of a batch
@@ -226,11 +260,14 @@ func (i insertedEdges) add(rows *sql.Rows) error {
 }
 
 // take reports whether e became a row, once for each row.
-func (i insertedEdges) take(e *graph.Edge) bool {
-	key := i.keys.of(e)
+func (i insertedEdges) take(e *graph.Edge) (bool, error) {
+	key, err := i.keys.of(e)
+	if err != nil {
+		return false, err
+	}
 	_, inserted := i.rows[key]
 	delete(i.rows, key)
-	return inserted
+	return inserted, nil
 }
 
 // edgeTexts collects the texts of the edges a writer is about to store.
@@ -258,16 +295,16 @@ func (t edgeTexts) intern(ctx context.Context, tx edgeTextTx, jsonText bool) (ed
 // edgeTextSet collects distinct texts in order of first use.
 type edgeTextSet struct {
 	order []string
-	keys  map[string]int64
+	keys  textKeys
 }
 
 func newEdgeTextSet() *edgeTextSet {
-	return &edgeTextSet{keys: map[string]int64{"": emptyTextKey}}
+	return &edgeTextSet{keys: textKeys{"": emptyTextKey}}
 }
 
 func (s *edgeTextSet) add(text string) {
 	if _, seen := s.keys[text]; !seen {
-		s.keys[text] = emptyTextKey
+		s.keys[text] = unknownTextKey
 		s.order = append(s.order, text)
 	}
 }
@@ -278,7 +315,7 @@ const (
 )
 
 // intern resolves the collected texts and returns their keys.
-func (s *edgeTextSet) intern(ctx context.Context, tx edgeTextTx, table string, jsonText bool) (map[string]int64, error) {
+func (s *edgeTextSet) intern(ctx context.Context, tx edgeTextTx, table string, jsonText bool) (textKeys, error) {
 	batch, size := make([]string, 0, min(len(s.order), edgeTextBatchRows)), 0
 	flush := func() error {
 		err := s.internBatch(ctx, tx, table, batch)

@@ -194,6 +194,15 @@ func TestReindexEdgesJSONUnsafePayloadsRideRepairPath(t *testing.T) {
 	}
 }
 
+// testTargetKeys gives every new target of mutations the same key.
+func testTargetKeys(mutations []sqliteReindexMutation) textKeys {
+	keys := textKeys{}
+	for _, mutation := range mutations {
+		keys[mutation.newRow.key.toID] = 1
+	}
+	return keys
+}
+
 // TestEncodeResolvedConversionRowsBounds pins the transport's two chunking
 // bounds: the row cap and the estimated-byte budget, including the
 // first-row-always-taken guarantee that keeps oversized rows progressing.
@@ -218,7 +227,7 @@ func TestEncodeResolvedConversionRowsBounds(t *testing.T) {
 	// Oversized rows: each row's estimate alone exceeds the byte budget, so
 	// chunks degrade to one row each — never zero, so every call progresses.
 	big := mk(sqliteBatchMaxBoundBytes)
-	_, n, err := encodeResolvedConversionRows([]sqliteReindexMutation{big, big}, nil, false)
+	_, n, err := encodeResolvedConversionRows([]sqliteReindexMutation{big, big}, testTargetKeys([]sqliteReindexMutation{big}), false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -231,7 +240,7 @@ func TestEncodeResolvedConversionRowsBounds(t *testing.T) {
 	for i := range small {
 		small[i] = mk(0)
 	}
-	_, n, err = encodeResolvedConversionRows(small, nil, false)
+	_, n, err = encodeResolvedConversionRows(small, testTargetKeys(small), false)
 	if err != nil {
 		t.Fatal(err)
 	}

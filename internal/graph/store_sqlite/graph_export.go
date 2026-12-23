@@ -34,7 +34,7 @@ WITH requested(prefix) AS (
     CROSS JOIN symbol_ids AS known ON known.text = n.id
     WHERE n.view_gen = ?2
 )
-SELECT s.id, (SELECT text FROM symbol_ids WHERE key = e.to_key), e.kind, (SELECT text FROM edge_paths WHERE key = e.file_key), e.line,
+SELECT s.id, ` + qualifiedToText + `, e.kind, ` + qualifiedFileText + `, e.line,
        e.confidence, e.confidence_label, e.origin, e.tier, (e.cross_repo != 0)
 FROM scoped AS s
 CROSS JOIN edges AS e ON e.view_gen = ?2 AND e.from_key = s.key

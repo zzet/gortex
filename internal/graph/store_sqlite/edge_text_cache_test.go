@@ -1,8 +1,10 @@
 package store_sqlite
 
 import (
+	"bytes"
 	"context"
 	"fmt"
+	"log"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -80,6 +82,10 @@ func edgeTextReads(tb testing.TB, s *Store, ids []string) []edgeTextRead {
 	require.NoError(tb, impactErr)
 	paged := *s
 	paged.analysisPaged = true
+	scan, scanErr := s.BeginUnresolvedEdgeScan(tb.Context())
+	require.NoError(tb, scanErr)
+	page, pageErr := s.ReadUnresolvedEdgePage(tb.Context(), scan, 0, 1000, 1<<20)
+	require.NoError(tb, pageErr)
 	return []edgeTextRead{
 		{"out", out}, {"in", in},
 		{"small out", grouped(s.GetOutEdgesByNodeIDs(ids[:2]), nil)},
@@ -103,6 +109,8 @@ func edgeTextReads(tb testing.TB, s *Store, ids []string) []edgeTextRead {
 		{"paged light", paged.AllEdgesLight(graph.EdgeCalls)},
 		{"paged", slices.Collect(paged.EdgesByKind(graph.EdgeCalls))},
 		{"unresolved", slices.Collect(s.EdgesWithUnresolvedTarget())},
+		{"unresolved page", page.Edges},
+		{"external", slices.Collect(s.ExternalCallCandidateEdgesSeq())},
 	}
 }
 
@@ -252,17 +260,204 @@ func TestEdgeTextCacheSetting(t *testing.T) {
 	require.Nil(t, s.edgeTextLoader.loaded.Load())
 }
 
-// A key without a text is a damaged store, not an edge with an empty name.
-func TestEdgeTextCacheReportsMissingText(t *testing.T) {
+// A store that lost a text still answers: reads skip the edges that name it, and
+// say so once.
+func TestEdgesWithALostTextAreSkipped(t *testing.T) {
+	var output bytes.Buffer
+	prior := log.Writer()
+	log.SetOutput(&output)
+	t.Cleanup(func() { log.SetOutput(prior) })
+
 	s := openEdgeTextStore(t)
-	require.NoError(t, s.AddBatchChecked(nil, edgeTextEdges("first", 10)))
-	_, err := s.writerDB.Exec(`DELETE FROM symbol_ids WHERE text = 'stdlib::fmt::Println'`)
+	edges := edgeTextEdges("first", 60)
+	require.NoError(t, s.AddBatchChecked(nil, edges))
+	ids := []string{edges[0].From, "repo::unresolved::Name", "unresolved::first"}
+	for _, edge := range edges {
+		if !slices.Contains(ids, edge.From) {
+			ids = append(ids, edge.From)
+		}
+	}
+	const target, file = "repo::unresolved::Name", "repo/first/file4.go"
+	want := edgeTextReads(t, s, ids)
+	for i := range want {
+		all := len(want[i].edges)
+		want[i].edges = slices.DeleteFunc(want[i].edges, func(e *graph.Edge) bool { return e.To == target || e.FilePath == file })
+		require.True(t, len(want[i].edges) < all || slices.Contains([]string{"small out", "candidates", "external"}, want[i].name), want[i].name)
+	}
+	requireRest := func() {
+		t.Helper()
+		for i, got := range edgeTextReads(t, s, ids) {
+			require.ElementsMatch(t, want[i].edges, got.edges, got.name)
+		}
+	}
+	_, err := s.writerDB.Exec(`DELETE FROM symbol_ids WHERE text = '` + target + `'; DELETE FROM edge_paths WHERE text = '` + file + `'`)
 	require.NoError(t, err)
-	_, err = s.queryEdgesSQLChecked(`SELECT ` + lookupEdgeCols + ` FROM edges`)
-	require.ErrorContains(t, err, "text")
+
+	requireRest()
 	require.NoError(t, s.loadEdgeTexts(t.Context(), defaultEdgeTextBytes))
-	_, err = s.queryEdgesSQLChecked(`SELECT ` + lookupEdgeCols + ` FROM edges`)
-	require.ErrorContains(t, err, "has no text")
+	requireRest()
+	require.Equal(t, 1, strings.Count(output.String(), "damaged edges are skipped"))
+}
+
+// Queries that look the texts up themselves read a lost one as empty.
+func TestQueriesReadALostTextAsEmpty(t *testing.T) {
+	s := openEdgeTextStore(t)
+	node := func(id string, kind graph.NodeKind, repo string) *graph.Node {
+		return &graph.Node{ID: id, Kind: kind, Name: id, FilePath: repo + "/a.java", RepoPrefix: repo, Language: "java"}
+	}
+	const from, to, file = "repo/a.java::from", "repo/a.java::to", "repo/a.java"
+	nodes := []*graph.Node{node(from, graph.KindMethod, "repo"), node(to, graph.KindMethod, "repo"), node("other/a.java::x", graph.KindMethod, "other")}
+	kinds := []graph.EdgeKind{graph.EdgeCalls, graph.EdgeWrites, graph.EdgeImports, graph.EdgeImplements, graph.EdgeMemberOf, graph.EdgeTests, graph.EdgeAccessesField}
+	nodes = append(nodes, node("repo/a.java::I", graph.KindInterface, "repo"))
+	nodes[3].Meta = map[string]any{"methods": []string{"call"}}
+	edges := []*graph.Edge{{From: "lost::a", To: nodes[3].ID, Kind: graph.EdgeImplements, FilePath: file, Line: 1000}}
+	for i, kind := range kinds {
+		for j, e := range []graph.Edge{
+			{From: "lost::a", To: to, FilePath: file},
+			{From: from, To: "lost::b", FilePath: file},
+			{From: from, To: to, FilePath: "lost.java"},
+			{From: from, To: "other/a.java::x", FilePath: "lost.java"},
+			{From: from, To: "unresolved::*.call", FilePath: "lost.java"},
+			{From: "lost::a", To: "unresolved::*.call", FilePath: file},
+		} {
+			e.Kind, e.Line = kind, i*10+j
+			if kind == graph.EdgeCalls {
+				e.Meta = map[string]any{"recv_field": "f", "recv_self": true}
+			}
+			edges = append(edges, &e)
+		}
+	}
+	require.NoError(t, s.AddBatchChecked(nodes, edges))
+	_, err := s.writerDB.Exec(`DELETE FROM symbol_ids WHERE text LIKE 'lost::%'; DELETE FROM edge_paths WHERE text = 'lost.java'`)
+	require.NoError(t, err)
+
+	ctx, ids := t.Context(), []string{from, to}
+	for name, read := range map[string]func() (int, error){
+		"ancestors": func() (int, error) { rows, err := s.CallAncestorsContext(ctx, ids); return len(rows), err },
+		"crossings": func() (int, error) {
+			return len(s.CommunityCrossingsByKind(kinds, map[string]string{from: "1", to: "2"})), nil
+		},
+		"endpoints from": func() (int, error) { return len(s.EdgeEndpointsFrom(ids, nil)), nil },
+		"endpoints at":   func() (int, error) { return len(s.EdgeEndpointsRecordedAt([]string{file})), nil },
+		"paths":          func() (int, error) { return len(s.OutEdgePathsFrom(ids)[from]), nil },
+		"bounded sources": func() (int, error) {
+			p, err := s.FindIncomingSourcesBounded(ctx, ids, graph.EdgeCalls, 10)
+			return len(p.Sources), err
+		},
+		"source candidates": func() (int, error) {
+			rows, err := s.ReadIncomingSourceCandidates(ctx, ids, graph.EdgeCalls)
+			return len(rows), err
+		},
+		"incoming":           func() (int, error) { return len(s.GetInEdgeIdentitiesByNodeIDs(ids)), nil },
+		"incoming by kind":   func() (int, error) { return len(s.InEdgeCountsByKind(kinds)), nil },
+		"implements":         func() (int, error) { return len(s.IfaceImplementsRows()), nil },
+		"implements in repo": func() (int, error) { return len(s.IfaceImplementsRowsInRepos(nil)), nil },
+		"members":            func() (int, error) { return len(s.MemberMethodsByType()), nil },
+		"cross repo":         func() (int, error) { return len(s.CrossRepoCandidates(kinds)), nil },
+		"import adjacency": func() (int, error) {
+			rows, err := s.db.Query(importAdjacencyProjectionSQL, `["`+file+`"]`, graph.EdgeImports, 0, graph.EdgeImports, 0, graph.EdgeImports, 0)
+			if err != nil {
+				return 0, err
+			}
+			defer rows.Close()
+			read := 0
+			for ; rows.Next(); read++ {
+				var path, target string
+				var malformed bool
+				if err := rows.Scan(&path, &target, &malformed); err != nil {
+					return 0, err
+				}
+			}
+			return read, rows.Err()
+		},
+		"census": func() (read int, _ error) {
+			for range s.FrameworkCensusEdgesSeq(kinds...) {
+				read++
+			}
+			return read, nil
+		},
+		"export": func() (read int, _ error) {
+			err := s.ReadScopedGraphExport(ctx, []string{"repo"}, func(*graph.Node) bool { return true }, func(*graph.Edge) bool { read++; return true })
+			return read, err
+		},
+		"preview": func() (read int, _ error) {
+			err := s.ReadGraphPreviewTop(ctx, graph.PreviewScope{}, true, 10, 0, func(int, int) {}, func(graph.Node, int) { read++ }, func(string, string, int) {})
+			return read, err
+		},
+		"batches": func() (read int, _ error) {
+			s.ScanEdgesByKindsBatched(kinds, 10, func(page []*graph.Edge) bool { read += len(page); return true })
+			return read, nil
+		},
+		"mutation calls": func() (read int, _ error) {
+			s.ScanReceiverMutationCalls(10, func(page []graph.ReceiverMutationCall) bool { read += len(page); return true })
+			return read, nil
+		},
+		"mutation writes": func() (read int, _ error) {
+			s.ScanReceiverMutationWrites(10, func(page []graph.ReceiverMutationWrite) bool { read += len(page); return true })
+			return read, nil
+		},
+		"capabilities": func() (read int, _ error) {
+			s.ScanRepoCapabilityEdges(nil, 10, func(page []graph.RepoCapabilityEdge) bool { read += len(page); return true })
+			return read, nil
+		},
+		"test calls": func() (read int, _ error) {
+			s.ScanTestCallProjections(ids, 10, 10, func(page []graph.TestEdgeProjection) bool { read += len(page); return true })
+			return read, nil
+		},
+		"test edges": func() (read int, _ error) {
+			s.ScanTestEdgeProjections(kinds, 10, func(page []graph.TestEdgeProjection) bool { read += len(page); return true })
+			return read, nil
+		},
+		"unresolved": func() (read int, _ error) {
+			s.ScanUnresolvedEdgeIdentitiesBatched(kinds, 10, func(page []graph.EdgeIdentity) bool { read += len(page); return true })
+			return read, nil
+		},
+		"override dispatch": func() (read int, _ error) {
+			s.ScanOverrideDispatchCalls(nil, 10, func(page []graph.OverrideDispatchCall) bool { read += len(page); return true })
+			return read, nil
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			read, err := read()
+			require.NoError(t, err)
+			require.Positive(t, read)
+		})
+	}
+
+	// Indexing the file and the repository again removes the damaged rows whose
+	// source is known. The others stay as long as their generation.
+	_, err = s.ReplaceFiles(FileReplacement{Paths: []string{file, "lost.java"}, Nodes: nodes[:2], Edges: []*graph.Edge{{From: from, To: to, Kind: graph.EdgeCalls, FilePath: file, Line: 1}}})
+	require.NoError(t, err)
+	_, _, err = s.EvictRepoForShadowReplacement(ctx, "repo")
+	require.NoError(t, err)
+	var left, lostSource int
+	require.NoError(t, s.db.QueryRow(`SELECT COUNT(*), COUNT(*) FILTER (WHERE `+edgeFromText+` = '') FROM edges`).Scan(&left, &lostSource))
+	require.Equal(t, lostSource, left)
+}
+
+// A text the writer did not collect must not become the empty one.
+func TestEdgeKeysNeedEveryText(t *testing.T) {
+	collected := &graph.Edge{From: "a", To: "b", FilePath: "a.go"}
+	keys := testEdgeKeys([]*graph.Edge{collected, {}})
+	got, err := keys.of(collected)
+	require.NoError(t, err)
+	require.Equal(t, edgeIdentityKeys{from: 1, to: 2, file: 1}, got)
+	empty, err := keys.of(&graph.Edge{})
+	require.NoError(t, err)
+	require.Zero(t, empty)
+
+	var buffers jsonbIngestBuffers
+	for _, edge := range []*graph.Edge{{From: "x", To: "b", FilePath: "a.go"}, {From: "a", To: "x", FilePath: "a.go"}, {From: "a", To: "b", FilePath: "x.go"}} {
+		_, err := appendEdgeInsertArgs(nil, 0, edge, keys)
+		require.ErrorContains(t, err, "has no key")
+		_, _, _, _, err = nextJSONBEdgePayloadContext(t.Context(), &buffers, 0, []*graph.Edge{edge}, keys, 0)
+		require.ErrorContains(t, err, "has no key")
+	}
+
+	texts := newEdgeTexts()
+	texts.add("a", "b", "a.go") // and not read from the store
+	_, err = edgeKeys{symbols: texts.symbols.keys, paths: texts.paths.keys}.of(collected)
+	require.ErrorContains(t, err, "has no key")
 }
 
 // The rewritten column lists keep the shape the reader scans.

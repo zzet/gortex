@@ -191,7 +191,9 @@ func (s *Store) ReadUnresolvedEdgePage(ctx context.Context, scan graph.Unresolve
 		}
 		rowsRead++
 		page.NextID = id
-		page.Edges = append(page.Edges, edge)
+		if edge != nil {
+			page.Edges = append(page.Edges, edge)
+		}
 		bytesUsed += encodedBytes
 		if bytesUsed >= maxBytes {
 			byteStopped = true
@@ -205,11 +207,15 @@ func (s *Store) ReadUnresolvedEdgePage(ctx context.Context, scan graph.Unresolve
 	return page, nil
 }
 
-// scanUnresolved reads a row of an id and lookupEdgeCols, and measures it.
+// scanUnresolved reads a row of an id and lookupEdgeCols, and measures it. The edge
+// is nil when a text it names is lost.
 func (r *edgeReader) scanUnresolved(rows rowScanner) (id int64, edge *graph.Edge, encodedBytes int, err error) {
 	row := analysisEdgePageScanner{rows: rows}
 	if edge, err = r.scanAny(&row); err != nil {
 		return 0, nil, 0, fmt.Errorf("scan unresolved edge %d: %w", row.id, err)
+	}
+	if edge == nil {
+		return row.id, nil, 0, nil
 	}
 	encodedBytes = 192 + len(edge.From) + len(edge.To) + len(edge.Kind) +
 		len(edge.FilePath) + len(edge.ConfidenceLabel) + len(edge.Origin) +

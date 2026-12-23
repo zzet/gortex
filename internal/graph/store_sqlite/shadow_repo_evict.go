@@ -270,7 +270,7 @@ func (s *Store) evictShadowEdgesByEndpoint(ctx context.Context, repo string, ids
 			var edgeKeys []int64
 			var identityKeys []string
 			for _, endpoint := range []struct{ column, index string }{{"from_key", "edges_by_from"}, {"to_key", "edges_by_to"}} {
-				rows, err := tx.QueryContext(ctx, `SELECT e.id, (SELECT text FROM symbol_ids WHERE key = e.from_key), (SELECT text FROM symbol_ids WHERE key = e.to_key)
+				rows, err := tx.QueryContext(ctx, `SELECT e.id, `+qualifiedFromText+`, `+qualifiedToText+`
 FROM json_each(?) AS doomed CROSS JOIN symbol_ids AS known ON known.text = doomed.value
 CROSS JOIN edges AS e INDEXED BY `+endpoint.index+` ON e.view_gen = ? AND e.`+endpoint.column+` = known.key LIMIT ?`,
 					string(keys), s.viewGen, shadowEvictBatchRows-pageRows)

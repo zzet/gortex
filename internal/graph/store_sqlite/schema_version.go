@@ -1514,8 +1514,9 @@ const (
 	// The points of a chunked graph conversion. convertBegun follows the
 	// transaction that recorded it, convertOldIndexDropped each index that is
 	// gone, convertIndexBuilt each one built. The in-chunk points fall before
-	// a copying transaction commits, the chunk points after it, and the
-	// swapped points after a copy has taken the place of its table.
+	// a copying transaction commits, the chunk points after it, the checked
+	// points once a complete copy was found good, and the swapped points after
+	// it has taken the place of its table.
 	convertBegun           upgradePoint = "convert_begun"
 	convertOldIndexDropped upgradePoint = "convert_old_index_dropped"
 	convertIndexBuilt      upgradePoint = "convert_index_built"
@@ -1525,6 +1526,9 @@ func convertInChunkPoint(table string) upgradePoint {
 	return upgradePoint("convert_in_" + table + "_chunk")
 }
 func convertChunkPoint(table string) upgradePoint { return upgradePoint("convert_" + table + "_chunk") }
+func convertCheckedPoint(table string) upgradePoint {
+	return upgradePoint("convert_" + table + "_checked")
+}
 func convertSwappedPoint(table string) upgradePoint {
 	return upgradePoint("convert_" + table + "_swapped")
 }

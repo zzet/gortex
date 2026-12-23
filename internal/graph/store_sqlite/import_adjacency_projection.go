@@ -40,7 +40,7 @@ const importAdjacencyProjectionSQL = `
 WITH requested(file_path) AS (
     SELECT CAST(value AS TEXT) FROM json_each(?)
 )
-SELECT r.file_path, (SELECT text FROM symbol_ids WHERE key = e.to_key), 0 AS malformed
+SELECT r.file_path, ` + qualifiedToText + `, 0 AS malformed
 FROM requested AS r
 CROSS JOIN edges AS e INDEXED BY edges_by_file
   ON e.file_key = (SELECT key FROM edge_paths WHERE text = r.file_path) AND e.kind = ? AND e.view_gen = ?

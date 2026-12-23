@@ -313,7 +313,11 @@ func nextJSONBEdgePayloadContext(ctx context.Context, buffers *jsonbIngestBuffer
 			pos++
 			continue
 		}
-		added, appendErr := appendJSONBEdgeRow(buffers, viewGen, edge, keys.of(edge), rows)
+		edgeKeys, err := keys.of(edge)
+		if err != nil {
+			return nil, nil, start, 0, err
+		}
+		added, appendErr := appendJSONBEdgeRow(buffers, viewGen, edge, edgeKeys, rows)
 		if appendErr != nil {
 			return nil, nil, start, 0, appendErr
 		}

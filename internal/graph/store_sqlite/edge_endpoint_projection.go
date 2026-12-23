@@ -50,7 +50,7 @@ var structuralTargetInvalidSQL = `(e.kind IN ('` + strings.Join([]string{
 // the row. DISTINCT keeps a hub source's thousands of edges in one file to one
 // row on the wire.
 func outEdgePathsFromSQL(sources int) string {
-	return `SELECT (SELECT text FROM symbol_ids WHERE key = from_key), (SELECT text FROM edge_paths WHERE key = file_key) FROM (
+	return `SELECT ` + edgeFromText + `, ` + edgeFileText + ` FROM (
 SELECT DISTINCT e.from_key, e.file_key FROM edges AS e WHERE e.view_gen = ? AND NOT ` + structuralTargetInvalidSQL + `
 AND e.from_key IN ` + symbolKeysSQL(sources) + `)`
 }

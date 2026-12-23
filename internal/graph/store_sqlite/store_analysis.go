@@ -224,7 +224,7 @@ func (s *Store) nodesByIDsOrdered(ctx context.Context, ids []string) ([]*graph.N
 // round-trips as []string or []any). Interfaces with no Meta or no
 // "methods" key are elided server-side.
 func (s *Store) IfaceImplementsRows() []graph.IfaceImplementsRow {
-	rows, err := readIndexed(`SELECT (SELECT text FROM symbol_ids WHERE key = e.from_key), n.id, n.meta
+	rows, err := readIndexed(`SELECT `+qualifiedFromText+`, n.id, n.meta
 FROM edges e`+edgesByKindHint+`
 CROSS JOIN nodes n ON n.id = (SELECT text FROM symbol_ids WHERE key = e.to_key) AND n.view_gen = e.view_gen
 WHERE e.kind = ? AND n.kind = ? AND n.meta IS NOT NULL AND e.view_gen = ?`, func(query string) (*sql.Rows, error) {
@@ -277,7 +277,7 @@ func scanIfaceImplementsRows(rows *sql.Rows) ([]graph.IfaceImplementsRow, error)
 // in-memory reference. Per-type lists are deduplicated by MethodID; the
 // scan is ordered by the edge PK so the first-seen winner is stable. An
 // empty graph (no qualifying rows) returns nil.
-const memberMethodsByTypeSQL = `SELECT (SELECT text FROM symbol_ids WHERE key = e.to_key), n.id, n.name, n.file_path, n.start_line, n.repo_prefix
+const memberMethodsByTypeSQL = `SELECT ` + qualifiedToText + `, n.id, n.name, n.file_path, n.start_line, n.repo_prefix
 FROM edges e` + edgesByKindHint + `
 CROSS JOIN nodes n ON n.id = (SELECT text FROM symbol_ids WHERE key = e.from_key) AND n.view_gen = e.view_gen
 WHERE e.kind = ? AND n.kind = ? AND e.view_gen = ?
@@ -513,7 +513,7 @@ func (s *Store) CrossRepoCandidatesForMutation(baseKinds []graph.EdgeKind, edgeS
 // endpoints pin the (view_gen, id) primary key: with repaired statistics the
 // planner otherwise read an endpoint through nodes_by_generation on view_gen
 // alone.
-const crossRepoCandidatesProjection = `SELECT (SELECT text FROM symbol_ids WHERE key = e.from_key), (SELECT text FROM symbol_ids WHERE key = e.to_key), e.kind, (SELECT text FROM edge_paths WHERE key = e.file_key), e.line,
+const crossRepoCandidatesProjection = `SELECT ` + qualifiedFromText + `, ` + qualifiedToText + `, e.kind, ` + qualifiedFileText + `, e.line,
        e.confidence, e.confidence_label, e.origin, e.tier, e.cross_repo,
        nf.repo_prefix, nt.repo_prefix
 FROM %s

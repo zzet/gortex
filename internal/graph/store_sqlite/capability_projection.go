@@ -61,7 +61,7 @@ WITH requested_repos(repo_prefix) AS (
     SELECT CAST(value AS TEXT) FROM json_each(?)
 )
 SELECT e.id, n.repo_prefix,
-       (SELECT text FROM symbol_ids WHERE key = e.from_key), (SELECT text FROM symbol_ids WHERE key = e.to_key), e.kind, (SELECT text FROM edge_paths WHERE key = e.file_key), e.line
+       ` + qualifiedFromText + `, ` + qualifiedToText + `, e.kind, ` + qualifiedFileText + `, e.line
 FROM edges AS e NOT INDEXED
 CROSS JOIN nodes AS n ON n.id = (SELECT text FROM symbol_ids WHERE key = e.from_key) AND n.view_gen = e.view_gen
 JOIN requested_repos AS r ON r.repo_prefix = n.repo_prefix
@@ -73,7 +73,7 @@ ORDER BY e.id
 LIMIT ?`
 	const allQuery = `
 SELECT e.id, n.repo_prefix,
-       (SELECT text FROM symbol_ids WHERE key = e.from_key), (SELECT text FROM symbol_ids WHERE key = e.to_key), e.kind, (SELECT text FROM edge_paths WHERE key = e.file_key), e.line
+       ` + qualifiedFromText + `, ` + qualifiedToText + `, e.kind, ` + qualifiedFileText + `, e.line
 FROM edges AS e NOT INDEXED
 CROSS JOIN nodes AS n ON n.id = (SELECT text FROM symbol_ids WHERE key = e.from_key) AND n.view_gen = e.view_gen
 LEFT JOIN nodes AS target ON target.id = (SELECT text FROM symbol_ids WHERE key = e.to_key) AND target.view_gen = e.view_gen

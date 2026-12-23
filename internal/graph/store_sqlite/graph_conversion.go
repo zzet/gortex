@@ -29,8 +29,9 @@ import (
 //	        copy of the graph.
 //	nodes   rows are copied by (view_gen, id) into a table of the new layout;
 //	        the last transaction swaps it in under the old name.
-//	edges   the same for edges; row ids are kept.
-//	index   the indexes of the new layout, one transaction each.
+//	edges   the same for edges; row ids are kept. The unique index is built before
+//	        the swap.
+//	index   the other indexes of the new layout, one transaction each.
 //
 // A table that is in the new layout already is left as it is, with its indexes
 // unless their definition changed. It keeps the rows of its dead generations, and
@@ -135,6 +136,9 @@ type graphLayout interface {
 	// copyRows writes the rows of table in the range into rebuilt and returns
 	// how many it wrote.
 	copyRows(ctx context.Context, tx *sql.Tx, table, rebuilt string, rows graphRowRange) (int64, error)
+	// check fails when the complete copy in rebuilt cannot take table's place. An
+	// interrupted conversion may check a copy again.
+	check(db schemaColumnDB, table, rebuilt string) error
 }
 
 // graphRowRange is a run of one generation's rows in id order: after < id <=
@@ -230,6 +234,16 @@ ORDER BY first`,
 		return 0, err
 	}
 	return result.RowsAffected()
+}
+
+// check builds the unique index of the new edges: two rows of one edge, which only
+// a damaged old index lets through, have to fail while the old rows are still there.
+func (compactEdgeLayout) check(db schemaColumnDB, table, rebuilt string) error {
+	if table == "nodes" {
+		return nil // copied under their primary key
+	}
+	_, err := db.Exec(strings.Replace(edgesByFromLineKindIndexDDL, " ON edges(", " ON "+rebuilt+"(", 1))
+	return err
 }
 
 // unresolvedTargetSQL is graph.IsUnresolvedTarget. The text layout computed
@@ -758,6 +772,10 @@ func (c *graphConverter) copyTable(table, next string) error {
 		c.hook.at(convertChunkPoint(table), c.version)
 	}
 	c.reportCopied("checking", table)
+	if err := c.layout.check(c, table, rebuilt); err != nil {
+		return fmt.Errorf("check the copy of %s: %w", table, err)
+	}
+	c.hook.at(convertCheckedPoint(table), c.version)
 	if err := c.enter(next, func(tx *sql.Tx) error {
 		if err := c.verifyCopied(tx, table); err != nil {
 			return err
