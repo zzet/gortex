@@ -196,7 +196,7 @@ func (s *Store) reindexEdgesSetTransactionLocked(ctx context.Context, batch []gr
 	defer func() {
 		// Persist a connection-specific fallback discovered while preparing any
 		// of the three bounded reindex statement shapes.
-		s.batchVariableLimit = variableLimit
+		s.setBatchVariableLimitLocked(variableLimit)
 	}()
 
 	tx, err := s.beginWriteContext(ctx)

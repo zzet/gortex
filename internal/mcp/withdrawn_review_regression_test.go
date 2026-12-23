@@ -19,6 +19,7 @@ import (
 )
 
 func TestMCPOutlineCacheInvalidatesOnRepoWithdrawal(t *testing.T) {
+	t.Setenv("GORTEX_DAEMON_MEMRELEASE", "0")
 	store, err := store_sqlite.Open(filepath.Join(t.TempDir(), "mcp-outline-withdrawn.sqlite"))
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = store.Close() })
@@ -32,6 +33,7 @@ func TestMCPOutlineCacheInvalidatesOnRepoWithdrawal(t *testing.T) {
 
 	eng := query.NewEngine(store)
 	s := NewServer(eng, store, nil, nil, nil, nil)
+	t.Cleanup(s.DrainBackground)
 	s.RunAnalysis()
 	ctx := outlineBoundContext(s, "outline-withdrawn", "ws", map[string]bool{"app": true, "live": true})
 
@@ -80,6 +82,7 @@ func TestMCPAnalyzeErrorSurfaceAndUntestedExcludeWithdrawn(t *testing.T) {
 
 	eng := query.NewEngine(store)
 	s := NewServer(eng, store, nil, nil, nil, nil)
+	t.Cleanup(s.DrainBackground)
 
 	release := store.WithdrawRepoPrefix("app")
 	defer release()
@@ -128,6 +131,7 @@ func TestMCPPinnedReaderSeesWithdrawnRepoAcrossMultiStepToolWhileNewReaderExclud
 	eng := query.NewEngine(store)
 	eng.SetSearch(search.NewSymbolSearcherBackend(store))
 	s := NewServer(eng, store, nil, nil, nil, nil)
+	t.Cleanup(s.DrainBackground)
 
 	leases := graphview.NewLeaseManager()
 	regApp, err := leases.RegisterRepositoryOwnerHandle(graphview.RepositoryOwner{

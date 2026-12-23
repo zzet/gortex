@@ -133,8 +133,27 @@ func (s *Store) sqliteBatchVariableLimitLockedContext(ctx context.Context) (int,
 	if limit > sqliteBatchVariableHardCap {
 		limit = sqliteBatchVariableHardCap
 	}
-	s.batchVariableLimit = limit
+	s.setBatchVariableLimitLocked(limit)
 	return limit, nil
+}
+
+func (s *Store) setBatchVariableLimitLocked(limit int) {
+	s.batchVariableLimit = limit
+	if s.storeCore != nil {
+		s.cachedVariableLimit.Store(int64(limit))
+	}
+}
+
+// readVariableLimit returns the observed SQLite variable limit without taking
+// writeMu, falling back to sqliteFallbackVariableLimit before the first write
+// probe. Used on read paths that run while a purge may hold writeMu.
+func (s *Store) readVariableLimit() int {
+	if s != nil && s.storeCore != nil {
+		if limit := int(s.cachedVariableLimit.Load()); limit > 0 {
+			return limit
+		}
+	}
+	return sqliteFallbackVariableLimit
 }
 
 func batchRowsForVariableLimit(variableLimit, paramsPerRow, maxRows int) int {
@@ -759,7 +778,7 @@ func (s *Store) addBatchAfterContext(ctx context.Context, nodes []*graph.Node, e
 	defer func() {
 		// Persist any automatic fallback discovered by a connection-specific
 		// "too many SQL variables" error for subsequent AddBatch calls.
-		s.batchVariableLimit = variableLimit
+		s.setBatchVariableLimitLocked(variableLimit)
 	}()
 
 	if s.analysisGenerationPresent {

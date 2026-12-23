@@ -35,6 +35,23 @@ type repositoryCleanupCancelHooks interface {
 	CancelGraphCleanup(context.Context, string) error
 }
 
+type cancelingCleanupIDKey struct{}
+
+func withCancelingCleanupID(ctx context.Context, cleanupID string) context.Context {
+	if cleanupID == "" {
+		return ctx
+	}
+	return context.WithValue(ctx, cancelingCleanupIDKey{}, cleanupID)
+}
+
+func cancelingCleanupIDFromContext(ctx context.Context) string {
+	if ctx == nil {
+		return ""
+	}
+	id, _ := ctx.Value(cancelingCleanupIDKey{}).(string)
+	return id
+}
+
 func (r *Reconciler) cancelRepositoryCleanup(ctx context.Context, graphID string) error {
 	if graphID == "" {
 		return nil
@@ -135,8 +152,9 @@ func (r *Reconciler) RepositoryCleanupPending(ctx context.Context, graphID, chec
 	if err != nil {
 		return false, err
 	}
+	excludeID := cancelingCleanupIDFromContext(ctx)
 	for _, entry := range entries {
-		if entry.Phase == store_sqlite.CleanupPhaseDone {
+		if entry.Phase == store_sqlite.CleanupPhaseDone || (excludeID != "" && entry.CleanupID == excludeID) {
 			continue
 		}
 		target, err := decodeSagaTarget(entry)

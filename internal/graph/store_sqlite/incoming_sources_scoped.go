@@ -137,11 +137,12 @@ func (s *Store) FindIncomingSourcesScoped(ctx context.Context, targetIDs []strin
 			var targetAllowed bool
 			var targetRepo string
 			err := tx.QueryRowContext(ctx, `SELECT repo_prefix FROM nodes WHERE id = ? AND view_gen = ?`, target, s.viewGen).Scan(&targetRepo)
-			if err == nil {
+			switch err {
+			case nil:
 				targetAllowed = !w.has(targetRepo)
-			} else if err == sql.ErrNoRows {
+			case sql.ErrNoRows:
 				targetAllowed = !w.idExcludedFallback(target)
-			} else {
+			default:
 				return graph.BoundedIncomingSourceProjection{}, err
 			}
 			if !targetAllowed {
@@ -202,15 +203,16 @@ func (s *Store) FindIncomingSourcesScoped(ctx context.Context, targetIDs []strin
 				if w != nil {
 					var srcRepo string
 					err := tx.QueryRowContext(ctx, `SELECT repo_prefix FROM nodes WHERE id = ? AND view_gen = ?`, row.candidate.From, s.viewGen).Scan(&srcRepo)
-					if err == nil {
+					switch err {
+					case nil:
 						if w.has(srcRepo) {
 							continue
 						}
-					} else if err == sql.ErrNoRows {
+					case sql.ErrNoRows:
 						if w.idExcludedFallback(row.candidate.From) {
 							continue
 						}
-					} else {
+					default:
 						return graph.BoundedIncomingSourceProjection{}, err
 					}
 				}

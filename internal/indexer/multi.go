@@ -89,6 +89,7 @@ type repositoryUntrackState struct {
 	vectorPublished bool
 	configFinalized bool
 	completed       bool
+	abandoned       bool
 	nodesRemoved    int
 	edgesRemoved    int
 }

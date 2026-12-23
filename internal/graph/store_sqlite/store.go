@@ -507,7 +507,11 @@ type storeCore struct {
 	// on the active writer connection, capped by the bounded statement policy.
 	// It is guarded by writeMu. A variable-limit execution failure lowers the
 	// cached value so later batches do not repeat an oversized prepare.
-	batchVariableLimit int
+	// cachedVariableLimit mirrors batchVariableLimit atomically so read paths
+	// (such as impact edge queries while a withdrawal/purge holds writeMu) can
+	// read the bound without contending on writeMu.
+	batchVariableLimit  int
+	cachedVariableLimit atomic.Int64
 
 	// jsonbIngestBuffers reuses the bounded JSONB and metadata arenas across
 	// AddBatch calls. It is guarded by writeMu and trimmed after every batch so

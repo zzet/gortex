@@ -47,15 +47,16 @@ func (s *Store) ReadIncomingSourceCandidates(ctx context.Context, targetIDs []st
 		if w != nil {
 			var targetRepo string
 			err := tx.QueryRowContext(ctx, `SELECT repo_prefix FROM nodes WHERE id = ? AND view_gen = ?`, target, s.viewGen).Scan(&targetRepo)
-			if err == nil {
+			switch err {
+			case nil:
 				if w.has(targetRepo) {
 					continue
 				}
-			} else if err == sql.ErrNoRows {
+			case sql.ErrNoRows:
 				if w.idExcludedFallback(target) {
 					continue
 				}
-			} else {
+			default:
 				return nil, err
 			}
 		}

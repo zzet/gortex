@@ -739,12 +739,6 @@ func (s *Server) overlayOwnerAbsPath(ctx context.Context, abs string) string {
 	return filepath.Clean(filepath.Join(root, rel))
 }
 
-// indexerForRepoPrefix returns the registered indexer for a repo prefix, or the
-// sole single-repo indexer when the view names no prefix.
-func (s *Server) indexerForRepoPrefix(repoPrefix string) *indexer.Indexer {
-	return s.indexerForRepoPrefixForCtx(context.Background(), repoPrefix)
-}
-
 func (s *Server) indexerForRepoPrefixForCtx(ctx context.Context, repoPrefix string) *indexer.Indexer {
 	if s == nil {
 		return nil

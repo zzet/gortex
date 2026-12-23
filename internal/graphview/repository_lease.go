@@ -775,6 +775,46 @@ func (m *LeaseManager) FinalizeRepositoryCleanup(drain *RepositoryDrain) error {
 	return nil
 }
 
+// ReopenRepositoryCleanup reverses CloseRepositoryRegistration for a closing
+// dedicated repository owner whose unpurged automatic cleanup was refused or
+// abandoned. Existing reader leases stay valid and continue to decrement
+// state.readers on Release; the old drain handle is invalidated so stale
+// finalizers cannot remove the reopened registration.
+func (m *LeaseManager) ReopenRepositoryCleanup(drain *RepositoryDrain, prepare func() error) error {
+	if m == nil || drain == nil || drain.mgr != m || drain.state == nil {
+		return ErrRepositoryDrainInvalid
+	}
+	r := &m.repositories
+	r.registerMu.Lock()
+	defer r.registerMu.Unlock()
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.stopped {
+		return ErrRepositoryAdmissionsStopped
+	}
+	state := drain.state
+	if state.finalized || state.drain != drain || !state.closing || state.rawOwner != nil || drain.transfer {
+		return ErrRepositoryDrainInvalid
+	}
+	if r.byPrefix[state.prefix()] != state || r.byGraph[state.owner.GraphID] != state {
+		return ErrRepositoryDrainInvalid
+	}
+	if prepare != nil {
+		if err := prepare(); err != nil {
+			return err
+		}
+	}
+	state.closing = false
+	state.drained = false
+	state.drain = nil
+	state.notifications = nil
+	delete(r.closing, state)
+	if len(r.closing) == 0 {
+		r.closing = nil
+	}
+	return nil
+}
+
 // ShutdownRepositoryAdmissions permanently denies registrations and all new
 // acquisitions in this owner domain. It closes each owner and returns the same
 // channel on every call; that channel closes when all owner leases drain. It

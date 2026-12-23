@@ -86,6 +86,7 @@ func TestRound2PinnedRequestSeesWithdrawnRepoThroughDirectSGraphTools(t *testing
 		MultiIndexer:  mi,
 	})
 	t.Cleanup(func() {
+		s.DrainBackground()
 		if s.lifecycle != nil {
 			_ = s.lifecycle.Close()
 		}
@@ -324,6 +325,7 @@ func TestRound2WrapperReadersPropagateWithdrawnAllowance(t *testing.T) {
 
 	eng := query.NewEngine(store)
 	s := NewServer(eng, store, nil, nil, zap.NewNop(), nil)
+	t.Cleanup(s.DrainBackground)
 
 	leases := graphview.NewLeaseManager()
 	regAlpha, err := leases.RegisterRepositoryOwnerHandle(graphview.RepositoryOwner{
@@ -384,6 +386,7 @@ func TestRound2SymbolAnchorMigrationReadsRawUnfilteredGraph(t *testing.T) {
 
 	eng := query.NewEngine(store)
 	srv := NewServer(eng, store, nil, nil, zap.NewNop(), nil)
+	t.Cleanup(srv.DrainBackground)
 	srv.memories = newMemoryManagerFromSidecar(sidecar, "repo-key", "")
 	srv.notes = newNotesManagerFromSidecar(sidecar, "repo-key", "")
 
@@ -483,6 +486,7 @@ func TestRound2SymbolPageCursorInvalidatesOnWithdrawal(t *testing.T) {
 	eng.SetSearch(search.NewSymbolSearcherBackend(store))
 	eng.SetRerank(nil)
 	srv := NewServer(eng, store, nil, nil, zap.NewNop(), nil)
+	t.Cleanup(srv.DrainBackground)
 
 	call := func(ctx context.Context, cursor string) (*mcplib.CallToolResult, error) {
 		req := mcplib.CallToolRequest{}

@@ -41,7 +41,7 @@ func (s *Store) ReadImpactEdges(ctx context.Context, ids []string, q graph.Impac
 	chunkSize := lookupChunkSize
 	if w != nil {
 		edgePred, edgeArgs = w.edgeNotWithdrawnSQL("from_id", "to_id", "0")
-		if avail := s.edgeIdentityVariableLimit() - 3*len(edgeArgs) - 16; avail < chunkSize {
+		if avail := s.readVariableLimit() - 3*len(edgeArgs) - 16; avail < chunkSize {
 			chunkSize = max(1, avail)
 		}
 	}
@@ -143,7 +143,7 @@ func (s *Store) ImpactSitesInRepoContext(ctx context.Context, paths []string, re
 	chunkSize := lookupChunkSize
 	if w != nil {
 		notInSQL, notInArgs = w.notInSQL("repo_prefix")
-		if avail := s.edgeIdentityVariableLimit() - len(notInArgs) - 8; avail < chunkSize {
+		if avail := s.readVariableLimit() - len(notInArgs) - 8; avail < chunkSize {
 			chunkSize = max(1, avail)
 		}
 	}

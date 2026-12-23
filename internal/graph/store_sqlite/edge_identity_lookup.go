@@ -213,6 +213,6 @@ func (s *Store) rememberEdgeIdentityVariableLimit(limit int) {
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
 	if s.batchVariableLimit == 0 || limit < s.batchVariableLimit {
-		s.batchVariableLimit = limit
+		s.setBatchVariableLimitLocked(limit)
 	}
 }

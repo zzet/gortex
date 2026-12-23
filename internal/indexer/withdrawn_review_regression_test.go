@@ -334,8 +334,11 @@ func TestConfirmedRollbackReleasesWithdrawalWhenCleanupRefused(t *testing.T) {
 	require.NoError(t, err)
 
 	// Begin the automatic cleanup attempt and roll back the atomic purge.
+	// Defer finish() so the background cleanup runtime cannot race ahead of
+	// the retryable-hidden assertions below by running Resume early.
 	finish, err := cleanupHooks{l: f.lc}.BeginGraphCleanupAttempt(ctx, reg.GraphID, reconcile.CauseReconcileRemoval)
 	require.NoError(t, err)
+	defer finish()
 
 	f.lc.repositoryCleanupMu.Lock()
 	rt := f.lc.repositoryCleanup
@@ -353,29 +356,40 @@ func TestConfirmedRollbackReleasesWithdrawalWhenCleanupRefused(t *testing.T) {
 
 	err = f.lc.releaseRepositoryGraph(ctx, reg.GraphID)
 	require.ErrorContains(t, err, "rollback before refusal")
-	finish()
 
-	// While the cleanup entry is still pending (retryable), unscoped serving
-	// reads must keep hiding auto-refuse.
+	// While the cleanup entry is still pending (retryable) — asserted BEFORE
+	// finish() signals the runtime — unscoped serving reads and scoped admission
+	// must keep hiding auto-refuse.
 	serving := f.store.WithWithdrawnFilter()
 	require.True(t, f.store.IsRepoWithdrawn("auto-refuse"))
 	require.Empty(t, serving.GetRepoNodes("auto-refuse"), "retryable cleanup must keep repo hidden")
+	require.True(t, f.lc.RepositoryAdmissionClosed("auto-refuse"))
 
-	// Resume hits refuseAutomaticCleanup (checkout is intended/retained), deletes
-	// the cleanup journal entry, and confirms the rollback with no retry pending.
+	// Resume hits refuseAutomaticCleanup (checkout is intended/retained), runs
+	// CancelGraphCleanup before deleting the journal entry, and restores both
+	// visibility and tracking.
 	require.NoError(t, f.lc.rec.Resume(ctx))
 
 	_, exists, err := f.catalog.GetCleanupEntry(ctx, cleanupID)
 	require.NoError(t, err)
 	require.False(t, exists, "refuseAutomaticCleanup must clear the cleanup journal entry")
 
-	// Confirmed rollback with no retry pending: withdrawal must be released and
-	// unscoped serving reads must see the intact repository again.
+	// Confirmed rollback with no retry pending: withdrawal must be released,
+	// scoped & unscoped admission must agree, and live tracking must be restored.
 	assert.False(t, f.store.IsRepoWithdrawn("auto-refuse"),
 		"confirmed rollback with no retry pending must release withdrawal")
+	assert.False(t, f.lc.RepositoryAdmissionClosed("auto-refuse"),
+		"scoped admission must reopen after confirmed cleanup refusal")
+	lease, err := f.lc.AcquireRepositoryRead(reg.GraphID)
+	require.NoError(t, err, "scoped reads must succeed after confirmed cleanup refusal")
+	lease.Release()
 	assert.NotNil(t, serving.GetNode("auto-refuse/main.go::KeptSymbol"),
 		"unscoped serving reads must see repository again after cleanup refusal")
 	assert.NotEmpty(t, serving.GetRepoNodes("auto-refuse"))
+	assert.NotNil(t, f.mi.GetMetadata("auto-refuse"),
+		"confirmed refusal must restore live MultiIndexer metadata")
+	assert.NotNil(t, f.mi.GetIndexer("auto-refuse"),
+		"confirmed refusal must restore live per-repo Indexer")
 }
 
 // TestUntrackDuringBareOwnerTransferHiddenWhilePendingVisibleWhenRefused
@@ -420,22 +434,8 @@ func TestUntrackDuringBareOwnerTransferHiddenWhilePendingVisibleWhenRefused(t *t
 	require.True(t, f.store.IsRepoWithdrawn("src"), "pending untrack during transfer must hide repo while retryable")
 	require.Nil(t, serving.GetNode("src:legacy"))
 
-	// Subcase 1: AbandonPendingUntrack directly releases the unpurged hold when
-	// the removal is given up with no retry pending.
-	require.True(t, f.mi.AbandonPendingUntrack("src"))
-	assert.False(t, f.store.IsRepoWithdrawn("src"),
-		"AbandonPendingUntrack after bare-owner rejection must release withdrawal")
-	assert.NotNil(t, serving.GetNode("src:legacy"),
-		"unscoped serving reads must see src again after AbandonPendingUntrack")
-
-	// Subcase 2: Re-attempt purge during the same bare-owner transfer, then
-	// confirm reconciler refusal (refuseAutomaticCleanup -> CancelGraphCleanup)
-	// also releases the withdrawal hold when no retry remains.
-	_, _, purgeErr = f.mi.purgeRepoChecked(ctx, "src", nil)
-	require.ErrorIs(t, purgeErr, store_sqlite.ErrCatalogStaleGuard)
-	require.True(t, f.store.IsRepoWithdrawn("src"), "retried pending untrack during transfer must hide repo while retryable")
-	require.Nil(t, serving.GetNode("src:legacy"))
-
+	// Confirm the production reconciler refusal path (refuseAutomaticCleanup ->
+	// CancelGraphCleanup) releases the withdrawal hold when no retry remains.
 	payload, err := json.Marshal(map[string]any{
 		"kind":        "forget_checkout",
 		"checkout_id": co.CheckoutID,
@@ -511,16 +511,38 @@ func TestConfirmedRollbackAfterRestartRefusalReleasesWithdrawal(t *testing.T) {
 	require.True(t, f.store.IsRepoWithdrawn("auto-restart"))
 	require.Nil(t, serving.GetNode("auto-restart/main.go::RestartKept"))
 
-	// Resume hits refuseAutomaticCleanup -> CancelGraphCleanup -> releases the
-	// restored withdrawal even with no runtime.states entry.
+	// Resume hits refuseAutomaticCleanup -> CancelGraphCleanup -> durably reopens
+	// the graph and releases the restored withdrawal even with no runtime.states entry.
 	require.NoError(t, f.lc.rec.Resume(ctx))
 	_, exists, err := f.catalog.GetCleanupEntry(ctx, cleanupID)
 	require.NoError(t, err)
 	require.False(t, exists)
+	dg, found, err := f.catalog.GetDedicatedGraph(ctx, reg.GraphID)
+	require.NoError(t, err)
+	require.True(t, found)
+	assert.Equal(t, store_sqlite.DedicatedGraphReady, dg.State)
 	assert.False(t, f.store.IsRepoWithdrawn("auto-restart"),
 		"restart refusal must release withdrawal restored by restoreRepositoryAdmissions")
+	assert.False(t, f.lc.RepositoryAdmissionClosed("auto-restart"),
+		"restart refusal must reopen scoped/Track admission")
+	lease, err := f.lc.AcquireRepositoryRead(reg.GraphID)
+	require.NoError(t, err, "scoped reads must succeed after restart refusal")
+	lease.Release()
 	assert.NotNil(t, serving.GetNode("auto-restart/main.go::RestartKept"),
 		"unscoped serving reads must see auto-restart again after restart refusal")
+
+	// A second restart after refusal must NOT re-withdraw auto-restart, and
+	// Register/Track must restore live tracking cleanly.
+	f.lc.StopRepositoryCleanupForTest()
+	f.restart()
+	require.NoError(t, f.lc.restoreRepositoryAdmissions(ctx))
+	assert.False(t, f.store.IsRepoWithdrawn("auto-restart"),
+		"subsequent restart after refusal must not re-withdraw")
+	assert.False(t, f.lc.RepositoryAdmissionClosed("auto-restart"))
+	reg2, err := f.lc.Register(ctx, config.RepoEntry{Path: root, Name: "auto-restart"}, TrackSourceCLI)
+	require.NoError(t, err)
+	require.NoError(t, reg2.CatalogErr)
+	assert.NotNil(t, f.mi.GetMetadata("auto-restart"))
 }
 
 // TestConfirmedUntrackRollbackRestoresVisibility verifies that on the
@@ -564,4 +586,267 @@ func TestConfirmedUntrackRollbackRestoresVisibility(t *testing.T) {
 		"unscoped serving reads must see confirmed-notes immediately after confirmed rollback")
 	assert.NotNil(t, f.mi.GetMetadata("confirmed-notes"),
 		"rolled-back ApplyConfirmedUntrack must keep repository tracked")
+}
+
+// TestRound4ConfirmedRollbackRefusalAgreesAcrossScopedUnscopedAndRestart
+// verifies that after an automatic cleanup is refused:
+//  1. Durable dedicated_graphs state is reopened (DedicatedGraphReady),
+//  2. Scoped reads (AcquireRepositoryRead), Track/Register admission
+//     (RepositoryAdmissionClosed == false), live MultiIndexer tracking
+//     (GetMetadata / GetIndexer), and unscoped serving reads all agree, and
+//  3. A subsequent restart does NOT re-withdraw the repository.
+func TestRound4ConfirmedRollbackRefusalAgreesAcrossScopedUnscopedAndRestart(t *testing.T) {
+	f := newLifecycleFixture(t)
+	t.Cleanup(f.close)
+	ctx := context.Background()
+
+	root := f.gitRepo("refuse-restart")
+	require.NoError(t, os.WriteFile(filepath.Join(root, "main.go"), []byte("package refuserestart\nfunc KeptAcrossRestart() {}\n"), 0o644))
+	reg, err := f.lc.Register(ctx, config.RepoEntry{Path: root, Name: "refuse-restart"}, TrackSourceCLI)
+	require.NoError(t, err)
+	require.NoError(t, reg.CatalogErr)
+
+	checkout, found, err := f.catalog.GetCheckout(ctx, reg.CheckoutID)
+	require.NoError(t, err)
+	require.True(t, found)
+	payload, err := json.Marshal(map[string]any{
+		"kind":        "forget_checkout",
+		"checkout_id": checkout.CheckoutID,
+		"incarnation": checkout.Incarnation,
+		"family_id":   checkout.FamilyID,
+		"graph_id":    reg.GraphID,
+		"cause":       reconcile.CauseReconcileRemoval,
+	})
+	require.NoError(t, err)
+	cleanupID := "forget-checkout:" + checkout.CheckoutID + ":" + checkout.Incarnation
+	require.NoError(t, f.catalog.UpsertCleanupEntry(ctx, store_sqlite.CleanupEntry{
+		CleanupID:       cleanupID,
+		OpaqueTargetIDs: string(payload),
+		Reason:          "forget_checkout",
+		Phase:           store_sqlite.CleanupPhasePending,
+	}))
+
+	db, err := sql.Open("sqlite", f.store.Path())
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = db.Close() })
+	_, err = db.ExecContext(ctx, `CREATE TRIGGER test_refuse_restart_abort
+		BEFORE DELETE ON nodes WHEN OLD.repo_prefix = 'refuse-restart'
+		BEGIN SELECT RAISE(ABORT, 'rollback before restart refusal'); END`)
+	require.NoError(t, err)
+
+	finish, err := cleanupHooks{l: f.lc}.BeginGraphCleanupAttempt(ctx, reg.GraphID, reconcile.CauseReconcileRemoval)
+	require.NoError(t, err)
+	defer finish()
+
+	f.lc.repositoryCleanupMu.Lock()
+	rt := f.lc.repositoryCleanup
+	f.lc.repositoryCleanupMu.Unlock()
+	require.NotNil(t, rt)
+	rt.mu.Lock()
+	st := rt.states[reg.GraphID]
+	rt.mu.Unlock()
+	require.NotNil(t, st)
+	select {
+	case <-st.waitReady:
+	case <-time.After(10 * time.Second):
+		t.Fatal("cleanup producers never drained")
+	}
+
+	err = f.lc.releaseRepositoryGraph(ctx, reg.GraphID)
+	require.ErrorContains(t, err, "rollback before restart refusal")
+
+	// Before Resume (and before finish wakes the runtime), the retryable cleanup
+	// keeps both unscoped and scoped reads closed.
+	serving := f.store.WithWithdrawnFilter()
+	require.True(t, f.store.IsRepoWithdrawn("refuse-restart"))
+	require.Empty(t, serving.GetRepoNodes("refuse-restart"))
+	require.True(t, f.lc.RepositoryAdmissionClosed("refuse-restart"))
+	_, scopedErr := f.lc.AcquireRepositoryRead(reg.GraphID)
+	require.Error(t, scopedErr)
+
+	// Resume hits refuseAutomaticCleanup -> CancelGraphCleanup -> reopens catalog,
+	// admission, tracking, and releases withdrawal.
+	require.NoError(t, f.lc.rec.Resume(ctx))
+
+	dg, found, err := f.catalog.GetDedicatedGraph(ctx, reg.GraphID)
+	require.NoError(t, err)
+	require.True(t, found)
+	assert.Equal(t, store_sqlite.DedicatedGraphReady, dg.State,
+		"confirmed refusal must durably reopen dedicated_graphs state")
+	assert.False(t, f.store.IsRepoWithdrawn("refuse-restart"))
+	assert.False(t, f.lc.RepositoryAdmissionClosed("refuse-restart"),
+		"Track / admission must agree with unscoped visibility after refusal")
+	readLease, err := f.lc.AcquireRepositoryRead(reg.GraphID)
+	require.NoError(t, err, "scoped reads must succeed after confirmed refusal")
+	readLease.Release()
+	assert.NotNil(t, serving.GetNode("refuse-restart/main.go::KeptAcrossRestart"))
+	assert.NotNil(t, f.mi.GetMetadata("refuse-restart"),
+		"confirmed refusal must restore live MultiIndexer metadata")
+	assert.NotNil(t, f.mi.GetIndexer("refuse-restart"),
+		"confirmed refusal must restore live per-repo Indexer")
+
+	// Drop the injected delete-abort trigger before restart/Register re-index.
+	_, err = db.ExecContext(ctx, `DROP TRIGGER test_refuse_restart_abort`)
+	require.NoError(t, err)
+
+	// Restart AFTER refusal: restoreRepositoryAdmissions + Seed must NOT
+	// re-withdraw the repository, and both scoped and unscoped reads + Track
+	// must agree.
+	f.lc.StopRepositoryCleanupForTest()
+	f.restart()
+
+	require.NoError(t, f.lc.restoreRepositoryAdmissions(ctx))
+	servingAfter := f.store.WithWithdrawnFilter()
+	assert.False(t, f.store.IsRepoWithdrawn("refuse-restart"),
+		"restart after refused cleanup must NOT re-withdraw the repository")
+	assert.False(t, f.lc.RepositoryAdmissionClosed("refuse-restart"))
+	assert.NotNil(t, servingAfter.GetNode("refuse-restart/main.go::KeptAcrossRestart"),
+		"unscoped serving reads must still see repository after restart")
+
+	require.NoError(t, f.lc.Seed(ctx))
+	assert.False(t, f.store.IsRepoWithdrawn("refuse-restart"))
+	assert.False(t, f.lc.RepositoryAdmissionClosed("refuse-restart"))
+	postRestartLease, err := f.lc.AcquireRepositoryRead(reg.GraphID)
+	require.NoError(t, err, "scoped reads must succeed after restart following refusal")
+	postRestartLease.Release()
+	assert.NotNil(t, servingAfter.GetNode("refuse-restart/main.go::KeptAcrossRestart"))
+	regAgain, err := f.lc.Register(ctx, config.RepoEntry{Path: root, Name: "refuse-restart"}, TrackSourceCLI)
+	require.NoError(t, err, "Register/Track must succeed after restart following refusal")
+	require.NoError(t, regAgain.CatalogErr)
+	assert.NotNil(t, f.mi.GetMetadata("refuse-restart"))
+}
+
+// TestRound4RefusalWhileReaderLeaseActiveReopensCleanly verifies that refusing
+// an automatic cleanup while a pre-admitted reader still holds a
+// RepositoryReadLease reopens durable catalog state, LeaseManager admission,
+// and withdrawal cleanly without deadlocking waitRepositoryCleanup, and keeps
+// reader refcounts accurate for a subsequent real untrack.
+func TestRound4RefusalWhileReaderLeaseActiveReopensCleanly(t *testing.T) {
+	f := newLifecycleFixture(t)
+	t.Cleanup(f.close)
+	ctx := context.Background()
+
+	root := f.gitRepo("refuse-pinned")
+	require.NoError(t, os.WriteFile(filepath.Join(root, "main.go"), []byte("package refusepinned\nfunc PinnedKept() {}\n"), 0o644))
+	reg, err := f.lc.Register(ctx, config.RepoEntry{Path: root, Name: "refuse-pinned"}, TrackSourceCLI)
+	require.NoError(t, err)
+	require.NoError(t, reg.CatalogErr)
+
+	// Hold an active scoped reader lease across BeginGraphCleanupAttempt + refusal.
+	activeReader, err := f.lc.AcquireRepositoryRead(reg.GraphID)
+	require.NoError(t, err)
+	defer activeReader.Release()
+
+	checkout, found, err := f.catalog.GetCheckout(ctx, reg.CheckoutID)
+	require.NoError(t, err)
+	require.True(t, found)
+	payload, err := json.Marshal(map[string]any{
+		"kind":        "forget_checkout",
+		"checkout_id": checkout.CheckoutID,
+		"incarnation": checkout.Incarnation,
+		"family_id":   checkout.FamilyID,
+		"graph_id":    reg.GraphID,
+		"cause":       reconcile.CauseReconcileRemoval,
+	})
+	require.NoError(t, err)
+	cleanupID := "forget-checkout:" + checkout.CheckoutID + ":" + checkout.Incarnation
+	require.NoError(t, f.catalog.UpsertCleanupEntry(ctx, store_sqlite.CleanupEntry{
+		CleanupID:       cleanupID,
+		OpaqueTargetIDs: string(payload),
+		Reason:          "forget_checkout",
+		Phase:           store_sqlite.CleanupPhasePending,
+	}))
+
+	finish, err := cleanupHooks{l: f.lc}.BeginGraphCleanupAttempt(ctx, reg.GraphID, reconcile.CauseReconcileRemoval)
+	require.NoError(t, err)
+	defer finish()
+
+	require.True(t, f.store.IsRepoWithdrawn("refuse-pinned"))
+	require.True(t, f.lc.RepositoryAdmissionClosed("refuse-pinned"))
+
+	// Refuse while activeReader is STILL held.
+	require.NoError(t, f.lc.rec.Resume(ctx))
+
+	assert.False(t, f.store.IsRepoWithdrawn("refuse-pinned"))
+	assert.False(t, f.lc.RepositoryAdmissionClosed("refuse-pinned"))
+	newReader, err := f.lc.AcquireRepositoryRead(reg.GraphID)
+	require.NoError(t, err, "new scoped read must succeed even while pre-refusal reader is still open")
+	newReader.Release()
+
+	// Release the pre-refusal reader cleanly and verify a subsequent real Untrack
+	// drains and completes without negative/stuck refcounts.
+	activeReader.Release()
+	out, err := f.lc.Untrack(ctx, root)
+	if err != nil {
+		require.ErrorIs(t, err, ErrRepositoryCleanupPending)
+	}
+	if out.Pending {
+		finishRepositoryCleanup(t, f.lc, "refuse-pinned")
+	}
+	assert.False(t, f.store.IsRepoWithdrawn("refuse-pinned"))
+	assert.Nil(t, f.store.WithWithdrawnFilter().GetNode("refuse-pinned/main.go::PinnedKept"))
+}
+
+// TestRound4AbandonUnpurgedUntrackChecksLaneIncarnationAndSealsOldState
+// verifies that abandonUnpurgedRepositoryUntrack checks the coordinator lane
+// identity before releasing a pending untrack continuation, and marks the
+// abandoned state so a stale caller still holding it cannot re-withdraw.
+func TestRound4AbandonUnpurgedUntrackChecksLaneIncarnationAndSealsOldState(t *testing.T) {
+	f := newLifecycleFixture(t)
+	t.Cleanup(f.close)
+
+	oldCoord := newRepositoryMutationCoordinator(nil)
+	newCoord := newRepositoryMutationCoordinator(nil)
+	oldRes := new(byte)
+	newRes := new(byte)
+	oldCoord.cleanupReservation = oldRes
+	newCoord.cleanupReservation = newRes
+
+	successorState := &repositoryUntrackState{coordinator: newCoord}
+	successorState.setWithdrawalRelease(graph.WithdrawRepoPrefix(f.store, "inc-repo"))
+	require.True(t, f.store.IsRepoWithdrawn("inc-repo"))
+
+	f.mi.mu.Lock()
+	f.mi.repositoryMutationMu.Lock()
+	if f.mi.pendingRepositoryUntracks == nil {
+		f.mi.pendingRepositoryUntracks = make(map[string]*repositoryUntrackState)
+	}
+	if f.mi.repositoryMutations == nil {
+		f.mi.repositoryMutations = make(map[string]*repositoryMutationCoordinator)
+	}
+	f.mi.pendingRepositoryUntracks["inc-repo"] = successorState
+	f.mi.repositoryMutations["inc-repo"] = newCoord
+	f.mi.repositoryMutationMu.Unlock()
+	f.mi.mu.Unlock()
+
+	// Stale lane from an earlier incarnation MUST NOT release successorState.
+	staleLane := &repositoryCleanupLane{
+		owner:       f.mi,
+		prefix:      "inc-repo",
+		coordinator: oldCoord,
+		reservation: oldRes,
+	}
+	f.mi.abandonUnpurgedRepositoryUntrack("inc-repo", staleLane)
+	assert.True(t, f.store.IsRepoWithdrawn("inc-repo"),
+		"stale cleanup lane must never release successor continuation's withdrawal")
+	f.mi.mu.RLock()
+	stillPending := f.mi.pendingRepositoryUntracks["inc-repo"] == successorState
+	f.mi.mu.RUnlock()
+	assert.True(t, stillPending, "stale cleanup lane must never delete successor continuation")
+
+	// Matching lane releases successorState and seals it against re-withdrawal.
+	matchingLane := &repositoryCleanupLane{
+		owner:       f.mi,
+		prefix:      "inc-repo",
+		coordinator: newCoord,
+		reservation: newRes,
+	}
+	f.mi.abandonUnpurgedRepositoryUntrack("inc-repo", matchingLane)
+	assert.False(t, f.store.IsRepoWithdrawn("inc-repo"),
+		"matching cleanup lane must release continuation withdrawal")
+
+	// A stale caller still holding successorState must NOT be able to re-withdraw.
+	successorState.setWithdrawalRelease(graph.WithdrawRepoPrefix(f.store, "inc-repo"))
+	assert.False(t, f.store.IsRepoWithdrawn("inc-repo"),
+		"abandoned untrack state must seal withdrawals so stale callers cannot re-withdraw")
 }

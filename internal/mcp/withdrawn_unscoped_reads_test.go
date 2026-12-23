@@ -54,11 +54,13 @@ func TestMCPUnscopedReadsExcludeWithdrawnRepoWhileHeld(t *testing.T) {
 	eng := query.NewEngine(store)
 	eng.SetSearch(searchBackend)
 	singleton := indexer.New(store, reg, config.IndexConfig{}, zap.NewNop())
+	t.Cleanup(singleton.Close)
 	srv := NewServer(eng, store, singleton, nil, zap.NewNop(), nil, MultiRepoOptions{
 		ConfigManager: cm,
 		MultiIndexer:  mi,
 	})
 	t.Cleanup(func() {
+		srv.DrainBackground()
 		if srv.lifecycle != nil {
 			_ = srv.lifecycle.Close()
 		}

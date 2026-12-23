@@ -39,7 +39,7 @@ type nativeAnalyticsSQLiteStore struct {
 
 func (n *nativeAnalyticsSQLiteStore) WithWithdrawnRepoFilter() graph.Store {
 	return &nativeAnalyticsSQLiteStore{
-		Store:    n.Store.WithWithdrawnFilter(),
+		Store:    n.WithWithdrawnFilter(),
 		wccCalls: n.wccCalls,
 		sccCalls: n.sccCalls,
 		kcCalls:  n.kcCalls,
@@ -52,7 +52,7 @@ func (n *nativeAnalyticsSQLiteStore) WithWithdrawnRepoFilterReader() graph.Reade
 
 func (n *nativeAnalyticsSQLiteStore) AllowingWithdrawnStore(prefixes ...string) graph.Store {
 	return &nativeAnalyticsSQLiteStore{
-		Store:    n.Store.AllowingWithdrawn(prefixes...),
+		Store:    n.AllowingWithdrawn(prefixes...),
 		wccCalls: n.wccCalls,
 		sccCalls: n.sccCalls,
 		kcCalls:  n.kcCalls,
@@ -65,7 +65,7 @@ func (n *nativeAnalyticsSQLiteStore) AllowingWithdrawnRepos(prefixes ...string) 
 
 func (n *nativeAnalyticsSQLiteStore) UnfilteredStore() graph.Store {
 	return &nativeAnalyticsSQLiteStore{
-		Store:    n.Store.Unfiltered(),
+		Store:    n.Unfiltered(),
 		wccCalls: n.wccCalls,
 		sccCalls: n.sccCalls,
 		kcCalls:  n.kcCalls,
@@ -161,6 +161,7 @@ func TestRound3AdmittedAnalyzeComponentsAndKCoreSeeWithdrawnRepo(t *testing.T) {
 
 			eng := query.NewEngine(g)
 			s := NewServer(eng, g, nil, nil, zap.NewNop(), nil)
+			t.Cleanup(s.DrainBackground)
 
 			leases := graphview.NewLeaseManager()
 			regAlpha, err := leases.RegisterRepositoryOwnerHandle(graphview.RepositoryOwner{
@@ -279,6 +280,12 @@ func TestRound3AdmittedCompareWithOverlayNoSpuriousDeltaForWithdrawnRepo(t *test
 	s := NewServer(eng, sqlStore, nil, nil, zap.NewNop(), nil, MultiRepoOptions{
 		ConfigManager: cm,
 		MultiIndexer:  mi,
+	})
+	t.Cleanup(func() {
+		s.DrainBackground()
+		if s.lifecycle != nil {
+			_ = s.lifecycle.Close()
+		}
 	})
 	overlays := daemon.NewOverlayManager(time.Minute)
 	s.SetOverlayManager(overlays)
@@ -405,6 +412,12 @@ func TestRound3AdmittedQueryProjectSeesWithdrawnRepo(t *testing.T) {
 		ConfigManager: cm,
 		MultiIndexer:  mi,
 	})
+	t.Cleanup(func() {
+		s.DrainBackground()
+		if s.lifecycle != nil {
+			_ = s.lifecycle.Close()
+		}
+	})
 
 	leases := graphview.NewLeaseManager()
 	regAlpha, err := leases.RegisterRepositoryOwnerHandle(graphview.RepositoryOwner{
@@ -459,4 +472,125 @@ func TestRound3AdmittedQueryProjectSeesWithdrawnRepo(t *testing.T) {
 	assert.True(t, secA.CallPaths, "admitted smartContextSections must resolve repo config for withdrawn alpha")
 	secB := s.smartContextSections(ctxB, map[string]any{}, "alpha/main.go")
 	assert.False(t, secB.CallPaths, "post-withdrawal smartContextSections must not resolve repo config for withdrawn alpha")
+}
+
+// TestRound4CompareWithOverlayReportsAddedCaller verifies that
+// compare_with_overlay runs its base side against s.baseEngineFor(ctx) rather
+// than s.engineFor(ctx) (which would read the overlaid view from
+// prepareOverlayRequest), so a caller added in the overlay appears under
+// delta.added while still preserving pre-withdrawal allowances.
+func TestRound4CompareWithOverlayReportsAddedCaller(t *testing.T) {
+	dir := t.TempDir()
+	alphaDir := t.TempDir()
+	betaDir := t.TempDir()
+
+	cfgPath := filepath.Join(dir, "config.yaml")
+	gc := &config.GlobalConfig{}
+	gc.SetConfigPath(cfgPath)
+	require.NoError(t, gc.Save())
+	cm, err := config.NewConfigManager(cfgPath)
+	require.NoError(t, err)
+
+	sqlStore, err := store_sqlite.Open(filepath.Join(dir, "overlay-diff-added.sqlite"))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = sqlStore.Close() })
+
+	alphaTarget := filepath.Join(alphaDir, "target.go")
+	require.NoError(t, os.WriteFile(alphaTarget, []byte("package alpha\n\nfunc AlphaTarget() {}\nfunc AlphaCaller() { AlphaTarget() }\n"), 0o644))
+	require.NoError(t, os.WriteFile(filepath.Join(betaDir, "main.go"), []byte("package beta\n\nfunc BetaOnly() {}\n"), 0o644))
+
+	reg := testRegistry()
+	searchBackend := search.NewSwappable(search.NewSymbolSearcherBackend(sqlStore))
+	mi := indexer.NewMultiIndexer(sqlStore, reg, searchBackend, cm, zap.NewNop())
+	t.Cleanup(func() { _ = mi.Close(context.Background()) })
+	_, err = mi.TrackRepo(config.RepoEntry{Path: alphaDir, Name: "alpha"})
+	require.NoError(t, err)
+	_, err = mi.TrackRepo(config.RepoEntry{Path: betaDir, Name: "beta"})
+	require.NoError(t, err)
+
+	eng := query.NewEngine(sqlStore)
+	eng.SetSearch(searchBackend)
+	s := NewServer(eng, sqlStore, nil, nil, zap.NewNop(), nil, MultiRepoOptions{
+		ConfigManager: cm,
+		MultiIndexer:  mi,
+	})
+	t.Cleanup(func() {
+		s.DrainBackground()
+		if s.lifecycle != nil {
+			_ = s.lifecycle.Close()
+		}
+	})
+	overlays := daemon.NewOverlayManager(time.Minute)
+	s.SetOverlayManager(overlays)
+
+	const sessionID = "overlay-diff-added-caller-session"
+	require.NoError(t, overlays.RegisterWithID(sessionID, ""))
+	// Push an overlay that ADDS a new caller of AlphaTarget.
+	require.NoError(t, overlays.Push(sessionID, daemon.OverlayFile{
+		Path: alphaTarget,
+		Content: "package alpha\n\n" +
+			"func AlphaTarget() {}\n" +
+			"func AlphaCaller() { AlphaTarget() }\n" +
+			"func AlphaOverlayCaller() { AlphaTarget() }\n",
+	}, nil))
+
+	req := mcplib.CallToolRequest{}
+	req.Params.Name = "compare_with_overlay"
+	req.Params.Arguments = map[string]any{
+		"kind": "get_callers",
+		"id":   "alpha/target.go::AlphaTarget",
+	}
+
+	type diffPayload struct {
+		Base    []string `json:"base"`
+		Overlay []string `json:"overlay"`
+		Delta   struct {
+			Added   []string `json:"added"`
+			Removed []string `json:"removed"`
+			Common  []string `json:"common"`
+		} `json:"delta"`
+	}
+
+	// Normal (non-withdrawn) request: overlay adds AlphaOverlayCaller.
+	resLive, err := s.handleCompareWithOverlay(WithSessionID(context.Background(), sessionID), req)
+	require.NoError(t, err)
+	require.False(t, resLive.IsError, resultText(resLive))
+	var payloadLive diffPayload
+	require.NoError(t, json.Unmarshal([]byte(resultText(resLive)), &payloadLive))
+	assert.Contains(t, payloadLive.Base, "alpha/target.go::AlphaCaller")
+	assert.NotContains(t, payloadLive.Base, "alpha/target.go::AlphaOverlayCaller",
+		"base side must not read the overlay view")
+	assert.Contains(t, payloadLive.Overlay, "alpha/target.go::AlphaOverlayCaller")
+	assert.Contains(t, payloadLive.Delta.Added, "alpha/target.go::AlphaOverlayCaller",
+		"overlay-added caller must appear under delta.added")
+	assert.Contains(t, payloadLive.Delta.Common, "alpha/target.go::AlphaCaller")
+	assert.Empty(t, payloadLive.Delta.Removed)
+
+	// Pre-withdrawal admitted request: base keeps withdrawal allowance without
+	// reading the overlay, so AlphaOverlayCaller still appears under added and
+	// AlphaCaller stays under common.
+	leases := graphview.NewLeaseManager()
+	regAlpha, err := leases.RegisterRepositoryOwnerHandle(graphview.RepositoryOwner{
+		GraphID: "g-alpha", CheckoutID: "c-alpha", Incarnation: "i-alpha", RepoPrefix: "alpha",
+	}, nil)
+	require.NoError(t, err)
+	leaseA := leases.AcquireServingRepositoryRead()
+	defer leaseA.Release()
+	ctxA := WithSessionID(withRequestRepositoryScope(context.Background(), leaseA), sessionID)
+
+	release := sqlStore.WithdrawRepoPrefix("alpha")
+	defer release()
+	_, err = leases.CloseRepositoryRegistration(regAlpha)
+	require.NoError(t, err)
+
+	resAdmitted, err := s.handleCompareWithOverlay(ctxA, req)
+	require.NoError(t, err)
+	require.False(t, resAdmitted.IsError, resultText(resAdmitted))
+	var payloadAdmitted diffPayload
+	require.NoError(t, json.Unmarshal([]byte(resultText(resAdmitted)), &payloadAdmitted))
+	assert.Contains(t, payloadAdmitted.Base, "alpha/target.go::AlphaCaller")
+	assert.NotContains(t, payloadAdmitted.Base, "alpha/target.go::AlphaOverlayCaller")
+	assert.Contains(t, payloadAdmitted.Delta.Added, "alpha/target.go::AlphaOverlayCaller")
+	assert.Contains(t, payloadAdmitted.Delta.Common, "alpha/target.go::AlphaCaller")
+	assert.Empty(t, payloadAdmitted.Delta.Removed)
 }

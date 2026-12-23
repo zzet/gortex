@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -790,4 +791,71 @@ func TestReadImpactEdgesAndImpactSitesFilterWithdrawnRepos(t *testing.T) {
 	allowedSites, err := serving.AllowingWithdrawn("alpha").ImpactSitesInRepoContext(t.Context(), []string{"alpha/a.go"}, "alpha")
 	require.NoError(t, err)
 	assert.True(t, allowedSites["alpha/a.go"])
+}
+
+// TestRound4ImpactReadsDoNotBlockOnWriteMuWhileWithdrawn verifies that
+// ReadImpactEdges and ImpactSitesInRepoContext do not acquire s.writeMu when a
+// repository withdrawal is active, so reads never stall behind an active purge
+// holding the write lock.
+func TestRound4ImpactReadsDoNotBlockOnWriteMuWhileWithdrawn(t *testing.T) {
+	store := openWithdrawnTestStore(t)
+	require.NoError(t, store.AddBatchChecked([]*graph.Node{
+		{ID: "alpha/a.go::Caller", Name: "Caller", Kind: graph.KindFunction, FilePath: "alpha/a.go", RepoPrefix: "alpha"},
+		{ID: "beta/b.go::Caller", Name: "Caller", Kind: graph.KindFunction, FilePath: "beta/b.go", RepoPrefix: "beta"},
+		{ID: "beta/b.go::Target", Name: "Target", Kind: graph.KindFunction, FilePath: "beta/b.go", RepoPrefix: "beta"},
+	}, []*graph.Edge{
+		{From: "alpha/a.go::Caller", To: "beta/b.go::Target", Kind: graph.EdgeCalls, FilePath: "alpha/a.go", Line: 10, CrossRepo: true},
+		{From: "beta/b.go::Caller", To: "beta/b.go::Target", Kind: graph.EdgeCalls, FilePath: "beta/b.go", Line: 20},
+	}))
+
+	release := store.WithdrawRepoPrefix("alpha")
+	defer release()
+	serving := store.WithWithdrawnFilter()
+
+	// Hold writeMu for the duration of the impact reads (simulating an in-flight purge).
+	store.writeMu.Lock()
+	unlocked := false
+	unlock := func() {
+		if !unlocked {
+			unlocked = true
+			store.writeMu.Unlock()
+		}
+	}
+	defer unlock()
+
+	done := make(chan error, 1)
+	go func() {
+		batch, err := serving.ReadImpactEdges(t.Context(), []string{"beta/b.go::Target"}, graph.ImpactEdgeQuery{
+			Outgoing:  false,
+			Limit:     10,
+			ScanLimit: 10,
+		})
+		if err != nil {
+			done <- err
+			return
+		}
+		if len(batch.Rows["beta/b.go::Target"]) != 1 {
+			done <- fmt.Errorf("expected 1 visible impact edge, got %d", len(batch.Rows["beta/b.go::Target"]))
+			return
+		}
+		sites, err := serving.ImpactSitesInRepoContext(t.Context(), []string{"beta/b.go"}, "beta")
+		if err != nil {
+			done <- err
+			return
+		}
+		if !sites["beta/b.go"] {
+			done <- fmt.Errorf("expected beta/b.go site to be visible")
+			return
+		}
+		done <- nil
+	}()
+
+	select {
+	case err := <-done:
+		require.NoError(t, err)
+	case <-time.After(2 * time.Second):
+		unlock()
+		<-done
+		t.Fatal("ReadImpactEdges / ImpactSitesInRepoContext blocked on writeMu while a repository was withdrawn")
+	}
 }

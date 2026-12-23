@@ -357,11 +357,6 @@ func (r *Reconciler) runSaga(ctx context.Context, target sagaTarget) error {
 	}
 
 	if refused, err := r.refuseAutomaticCleanup(ctx, target); refused || err != nil {
-		if refused && err == nil {
-			if cancelErr := r.cancelRepositoryCleanup(ctx, target.GraphID); cancelErr != nil {
-				return cancelErr
-			}
-		}
 		return err
 	}
 

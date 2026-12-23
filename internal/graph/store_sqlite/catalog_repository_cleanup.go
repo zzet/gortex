@@ -243,3 +243,61 @@ func (c *Catalog) ReleaseRepositoryCleanupPublication(ctx context.Context, expec
 	}
 	return err
 }
+
+// ReopenRepositoryCleanup restores a closing dedicated graph back to
+// DedicatedGraphReady when an unpurged automatic cleanup is refused or
+// abandoned with no retry pending. Returns found=false when the graph row was
+// already deleted, and is idempotent when the graph is already
+// DedicatedGraphReady for the same owner identity.
+func (c *Catalog) ReopenRepositoryCleanup(ctx context.Context, expected RepositoryCleanupIdentity) (bool, error) {
+	if expected.GraphID == "" {
+		return false, fmt.Errorf("%w: cleanup graph is empty", ErrCatalogInvalidValue)
+	}
+	var found bool
+	err := c.withTx(ctx, func(tx *sql.Tx) error {
+		identity, present, err := repositoryCleanupIdentityTx(ctx, tx, expected.GraphID)
+		if err != nil {
+			return err
+		}
+		if !present {
+			found = false
+			return nil
+		}
+		if identity.GraphID != expected.GraphID ||
+			identity.CheckoutID != expected.CheckoutID ||
+			identity.Incarnation != expected.Incarnation ||
+			identity.RepoPrefix != expected.RepoPrefix ||
+			identity.FamilyID != expected.FamilyID {
+			return fmt.Errorf("%w: repository cleanup owner changed", ErrCatalogStaleGuard)
+		}
+		var state string
+		if err := tx.QueryRowContext(ctx, `SELECT state FROM dedicated_graphs WHERE graph_id = ?`, expected.GraphID).Scan(&state); err != nil {
+			return err
+		}
+		switch state {
+		case DedicatedGraphReady:
+			found = true
+			return nil
+		case DedicatedGraphClosing:
+			var transferring bool
+			if err := tx.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM bare_owner_transitions WHERE graph_id=? AND phase!='complete')`, expected.GraphID).Scan(&transferring); err != nil {
+				return err
+			}
+			if transferring {
+				return bareOwnerStale("cannot reopen a graph during transfer")
+			}
+			if _, err := tx.ExecContext(ctx, `UPDATE dedicated_graphs SET state = ? WHERE graph_id = ? AND state = ?`,
+				DedicatedGraphReady, expected.GraphID, DedicatedGraphClosing); err != nil {
+				return err
+			}
+			found = true
+			return nil
+		default:
+			return fmt.Errorf("%w: graph %s is in state %q, not closing", ErrCatalogStaleGuard, expected.GraphID, state)
+		}
+	})
+	if err != nil {
+		return false, err
+	}
+	return found, nil
+}
