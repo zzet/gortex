@@ -4,6 +4,7 @@ package indexer
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -39,6 +40,7 @@ type receiptUpgradeFixture struct {
 	roots     map[string]string
 	saves     int
 	jobsFirst int64
+	step      atomic.Pointer[func() error]
 }
 
 func newReceiptUpgradeFixture(t *testing.T, repos ...string) *receiptUpgradeFixture {
@@ -71,7 +73,7 @@ func newReceiptUpgradeFixture(t *testing.T, repos ...string) *receiptUpgradeFixt
 	var admission sync.Mutex
 	var jobs sync.WaitGroup
 	leases := graphview.NewLeaseManager()
-	f.options = ContractFollowupCaptureOptions{Context: ctx, Store: store, Materializer: &graphview.Materializer{Store: store, Catalog: store.Catalog(), Leases: leases}, MultiIndexer: f.mi, Registry: registry, Config: config.Default().Index, Logger: zap.New(core), Yield: func(ctx context.Context) error { return ctx.Err() }, BaselineAdmissionMu: &admission, BaselineJobs: &jobs}
+	f.options = ContractFollowupCaptureOptions{Context: ctx, Store: store, Materializer: &graphview.Materializer{Store: store, Catalog: store.Catalog(), Leases: leases}, MultiIndexer: f.mi, Registry: registry, Config: config.Default().Index, Logger: zap.New(core), Yield: f.yield, BaselineAdmissionMu: &admission, BaselineJobs: &jobs}
 	for _, repo := range repos {
 		require.NoError(t, reconcilePrimaryContractBaseline(ctx, f.options, repo))
 	}
@@ -91,6 +93,19 @@ func newReceiptUpgradeFixture(t *testing.T, repos ...string) *receiptUpgradeFixt
 	})
 	f.jobsFirst = receiptRebuildJobs()
 	return f
+}
+
+// duringRebuilds runs step before each file of the rebuilds from now on, which
+// fail with its error.
+func (f *receiptUpgradeFixture) duringRebuilds(step func() error) { f.step.Store(&step) }
+
+func (f *receiptUpgradeFixture) yield(ctx context.Context) error {
+	if step := f.step.Load(); step != nil {
+		if err := (*step)(); err != nil {
+			return err
+		}
+	}
+	return ctx.Err()
 }
 
 func receiptUpgradeRoutes(repo string, revision int) string {
@@ -210,6 +225,22 @@ func (f *receiptUpgradeFixture) outcome() ContractActorResult {
 			return status.Result
 		}
 	}
+}
+
+// request asks for the analysis of the current inputs and does not wait for it.
+func (f *receiptUpgradeFixture) request() {
+	f.t.Helper()
+	epoch := f.c.InputEpoch()
+	inputs := f.inputs()
+	_, err := f.c.Schedule(f.t.Context(), ContractScheduleRequest{Actor: NewContractActor("", f.repos), Key: graph.ContractAttachmentKey{RepoPrefix: f.repos[0], InputVersion: inputs.State.InputVersion, InputFingerprint: inputs.State.InputFingerprint}, Inputs: inputs, Epoch: epoch})
+	require.NoError(f.t, err)
+}
+
+func (f *receiptUpgradeFixture) inputs() *graphview.SelectedContractInputs {
+	f.t.Helper()
+	inputs, err := NewContractPrimaryInputCapture(f.options.Materializer)(f.t.Context(), f.repos, f.repos[0])
+	require.NoError(f.t, err)
+	return inputs
 }
 
 // An upgrade in place can leave files whose receipts the new release does not
@@ -415,4 +446,72 @@ func TestContractBaselinePausesAfterAJobThatChangedNothing(t *testing.T) {
 	admitted, err = reconcile(t.Context(), nil, "repo-a", "")
 	require.NoError(t, err)
 	require.False(t, admitted)
+}
+
+// A job that fails for no file, as on a full disk, has mostly moved the inputs,
+// and a consumer orders a job for moved inputs. One request stays interested
+// for a minute, so without the pause there would be one job after the other.
+// Only inputs that were pending before the job get a second one at once. The
+// repair goes on beside it, with pauses of its own, and renews the receipts as
+// soon as that works again.
+func TestContractBaselinePausesAfterAJobThatFailedForNoFile(t *testing.T) {
+	for name, tc := range map[string]struct {
+		pending bool
+		jobs    int64
+	}{
+		"accepted inputs": {jobs: 1},
+		"pending inputs":  {pending: true, jobs: 2},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newReceiptUpgradeFixture(t, "repo-a")
+			route := f.save("repo-a")
+			f.complete()
+			f.upgrade("repo-a", "helper.go")
+			f.duringRebuilds(func() error { return errors.New("no space left on device") })
+			if tc.pending {
+				state := f.inputs().Witnesses[0].State
+				next := state
+				next.Accepted, next.InputFingerprint = false, contractInputHash([]byte("reopened"))
+				require.NoError(t, f.store.BeginContractInputMutationContext(t.Context(), &state, next, nil))
+			} else {
+				route = f.save("repo-a")
+			}
+			f.request()
+			require.Never(t, func() bool { return f.rebuilds() > tc.jobs }, 2*time.Second, 10*time.Millisecond, "the pause lasts a minute")
+			for range 20 {
+				f.request()
+				time.Sleep(50 * time.Millisecond)
+			}
+			require.Equal(t, tc.jobs, f.rebuilds(), "new requests order no other job")
+
+			f.duringRebuilds(func() error { return nil })
+			require.Contains(t, f.complete(), route)
+			require.Equal(t, contractBoundaryReceiptVersion, f.receipt("repo-a", "helper.go").Version)
+			require.Equal(t, tc.jobs, f.rebuilds(), "the repair renewed the receipts itself")
+		})
+	}
+}
+
+// The pause holds for a request too that came while the job still ran and that
+// waited for the admission until it had failed.
+func TestContractBaselinePauseHoldsForAWaitingRequest(t *testing.T) {
+	f := newReceiptUpgradeFixture(t, "repo-a")
+	f.upgrade("repo-a", "helper.go")
+	fail := make(chan struct{})
+	f.duringRebuilds(func() error { <-fail; return errors.New("no space left on device") })
+	reconcile := NewContractBaselineReconciler(f.options)
+	admitted, err := reconcile(t.Context(), nil, "repo-a", "")
+	require.NoError(t, err)
+	require.True(t, admitted)
+	f.options.BaselineAdmissionMu.Lock()
+	second := make(chan bool, 1)
+	go func() {
+		admitted, err := reconcile(t.Context(), nil, "repo-a", "")
+		second <- admitted || err != nil
+	}()
+	time.Sleep(50 * time.Millisecond) // it has reached the admission
+	close(fail)
+	f.options.BaselineJobs.Wait()
+	f.options.BaselineAdmissionMu.Unlock()
+	require.False(t, <-second)
 }
