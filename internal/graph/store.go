@@ -215,8 +215,11 @@ type Store interface {
 	// move it again, or reuse an identity an earlier row already moved, whether
 	// that identity was stored or created earlier in the batch.
 	// Losing candidates create no resolver receipt work. Disk backends may commit
-	// bounded chunks independently; the two-phase guarantee is per chunk, not
-	// across chunk boundaries. A loop of per-edge calls is not equivalent.
+	// bounded chunks independently. A chunk ends where no entry before the cut
+	// shares an identity with one after it, so the two-phase guarantee holds
+	// across chunks; only a group of shared identities too long for the backend's
+	// maximum chunk is split and keeps it per chunk. A loop of per-edge calls is
+	// not equivalent.
 	// Callers MUST first mutate the *Edge fields they want persisted
 	// (To / Kind / Origin / …) before handing the entry over — these
 	// methods read the post-mutation Edge state and update the
