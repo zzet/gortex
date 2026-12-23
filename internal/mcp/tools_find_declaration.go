@@ -279,10 +279,12 @@ func buildDeclFileIndex(eng *query.Engine, finder graph.NodesInFilesByKindFinder
 // pick the resolve-kind edge whose Line equals the match line — its To
 // is the declaration. Fallback: extract the called identifier from the
 // match text and resolve it by name.
+// Both paths rank their candidates, so the answer does not depend on the
+// order the store returns them in.
 func resolveUseSiteDecl(eng *query.Engine, fileIdx map[string]*fileSymbolIndex, m trigram.Match) string {
 	if idx := fileIdx[m.Path]; idx != nil {
 		if enclosingID, _ := idx.find(m.Line); enclosingID != "" {
-			best := ""
+			var calls, others []*graph.Edge
 			for _, e := range eng.GetOutEdges(enclosingID) {
 				if e.Line != m.Line || !declResolveKinds[e.Kind] {
 					continue
@@ -290,15 +292,23 @@ func resolveUseSiteDecl(eng *query.Engine, fileIdx map[string]*fileSymbolIndex, 
 				if graph.IsUnresolvedTarget(e.To) || strings.HasPrefix(e.To, "external::") {
 					continue
 				}
-				// Prefer a call edge over a plain reference when the
-				// same line carries both (a call line also references
-				// the receiver type).
-				if best == "" || e.Kind == graph.EdgeCalls {
-					best = e.To
+				if e.Kind == graph.EdgeCalls {
+					calls = append(calls, e)
+				} else {
+					others = append(others, e)
 				}
 			}
-			if best != "" {
-				return best
+			// Prefer a call edge over a plain reference when the same line
+			// carries both (a call line also references the receiver type).
+			candidates := calls
+			if len(candidates) == 0 {
+				candidates = others
+			}
+			if len(candidates) > 0 {
+				// The store's row order can change with a save, so rank the
+				// candidates before taking one.
+				query.SortEdgesForPage(candidates)
+				return candidates[0].To
 			}
 		}
 	}
@@ -308,13 +318,17 @@ func resolveUseSiteDecl(eng *query.Engine, fileIdx map[string]*fileSymbolIndex, 
 	if ident == "" {
 		return ""
 	}
+	// The smallest ID wins, so stored order does not decide here either.
+	best := ""
 	for _, n := range eng.FindSymbols(ident) {
 		switch n.Kind {
 		case graph.KindFunction, graph.KindMethod, graph.KindType, graph.KindInterface, graph.KindVariable:
-			return n.ID
+			if best == "" || n.ID < best {
+				best = n.ID
+			}
 		}
 	}
-	return ""
+	return best
 }
 
 // identifierBeforeParen extracts a call-target identifier from a line —
