@@ -3,6 +3,8 @@ package indexer
 import (
 	"context"
 	"fmt"
+	"maps"
+	"slices"
 
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
@@ -92,6 +94,16 @@ func contractCaptureReceiptFacts(ctx context.Context, options ContractFollowupCa
 	return facts, ctx.Err()
 }
 
+// contractMissingReceipts is the refusal of a capture whose census holds files
+// without a usable boundary receipt. repos names their repositories, for the
+// scheduler to ask for the rebuild of their receipts.
+type contractMissingReceipts struct {
+	error
+	repos []string
+}
+
+func (e *contractMissingReceipts) Unwrap() error { return e.error }
+
 // contractMissingReceiptsError refuses a capture whose census holds files
 // without a usable boundary receipt. It counts them and explains one, so the
 // log names a repository and a file to look at; it never lists them.
@@ -109,9 +121,9 @@ func contractMissingReceiptsError(ctx context.Context, store *store_sqlite.Store
 		missing++
 		affected[file.RepoPrefix] = true
 	}
-	return fmt.Errorf("%w: %d of %d files in %d of %d repositories have no usable boundary receipt, for example %q in repository %q: %s",
+	return &contractMissingReceipts{repos: slices.Sorted(maps.Keys(affected)), error: fmt.Errorf("%w: %d of %d files in %d of %d repositories have no usable boundary receipt, for example %q in repository %q: %s",
 		graph.ErrContractProjectionIncomplete, missing, len(files), len(affected), len(repos), example.Path, example.RepoPrefix,
-		contractMissingReceiptReason(ctx, store, witnesses, example.RepoPrefix, example.Path))
+		contractMissingReceiptReason(ctx, store, witnesses, example.RepoPrefix, example.Path))}
 }
 
 // contractMissingReceiptReason says why the census did not use a receipt for
