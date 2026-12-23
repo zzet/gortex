@@ -904,7 +904,9 @@ func (s *Server) handleEnhancedChangeImpact(ctx context.Context, req mcp.CallToo
 	// pending-change blast radius.
 	ci := s.computeContractImpactContext(impactCtx, ids)
 	if ci == nil && impactCtx.Err() != nil {
-		shortenImpactAtLimit(ctx, impact)
+		if refusal := shortenImpactAtLimit(ctx, impact); refusal != nil {
+			return refusal, nil
+		}
 	}
 
 	result := map[string]any{
@@ -1012,20 +1014,32 @@ func (s *Server) handleEnhancedChangeImpact(ctx context.Context, req mcp.CallToo
 // contract section was done. While the request itself is still live it also
 // drops the read errors that limit left behind: the marked answer already says
 // it is partial, and the middleware would replace it with the bare error.
-func shortenImpactAtLimit(ctx context.Context, impact *analysis.ImpactResult) {
+// A request that requires contracts gets the refusal returned here instead.
+func shortenImpactAtLimit(ctx context.Context, impact *analysis.ImpactResult) *mcp.CallToolResult {
 	impact.Truncated, impact.LowerBound = true, true
 	if impact.Risk == analysis.RiskLow {
 		impact.Risk = analysis.RiskMedium
 	}
 	impact.RefreshSummary()
 	if ctx.Err() != nil {
-		return
+		return nil
 	}
 	dropContractCoreDeadline(ctx)
 	contractAnalysisFromContext(ctx).dropDeadline()
-	if status := contractConsumerStatusFromContext(ctx); status != nil && status.consulted && status.mode == contractConsumerOptional {
-		status.state, status.reason, status.fresh = graphview.StateIncomplete, "deadline_exceeded", false
+	status := contractConsumerStatusFromContext(ctx)
+	if status == nil || !status.consulted {
+		return nil
 	}
+	status.state, status.reason, status.fresh = graphview.StateIncomplete, "deadline_exceeded", false
+	if status.mode != contractConsumerRequired {
+		return nil
+	}
+	return NewStructuredErrorResult(StructuredError{
+		ErrorCode: ErrorCode(graphview.CodeRequiredCapabilityIncomplete),
+		Message:   "the time limit of the impact analysis ran out before its graph.contracts section was done; retry",
+		Retriable: true,
+		Data:      map[string]any{"capability": graphview.CapContracts, "state": status.state, "reason": status.reason},
+	})
 }
 
 // A single observed community proves locality only when every member is

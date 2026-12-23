@@ -582,6 +582,13 @@ whose analysis is waiting does not block: it answers from the worktree's last
 published contract analysis, with `contract_analysis.state` `building` and
 reason `contract_analysis_pending`, or reports that there is no attachment yet.
 
+`explain_change_impact` also has a time limit of its own. When it runs out
+before the contract section is done, the answer is marked `truncated`, and
+`contract_analysis`, if it was consulted, has `state` `incomplete` and reason
+`deadline_exceeded`. A call that requires the contracts capability is refused
+instead, with `required_capability_incomplete` and the same reason; it can be
+retried.
+
 ```yaml
 # the daemon's own config file
 contract_analysis:

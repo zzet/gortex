@@ -23,6 +23,8 @@ func withContractCoreReadErrors(ctx context.Context) context.Context {
 	return context.WithValue(ctx, contractCoreReadErrorKey{}, &contractCoreReadErrors{})
 }
 
+// recordContractCoreReadError keeps the first error only, so a failure that
+// follows a deadline is lost once dropContractCoreDeadline forgets it.
 func recordContractCoreReadError(ctx context.Context, err error) {
 	if ctx == nil || err == nil {
 		return

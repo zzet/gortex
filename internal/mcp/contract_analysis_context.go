@@ -86,6 +86,8 @@ func (binding *contractAnalysisContext) close() {
 	})
 }
 
+// recordReadError keeps the first error only, so a failure that follows a
+// deadline is lost once dropDeadline forgets that deadline.
 func (binding *contractAnalysisContext) recordReadError(err error) {
 	if err == nil {
 		return
@@ -98,7 +100,8 @@ func (binding *contractAnalysisContext) recordReadError(err error) {
 }
 
 // dropDeadline forgets an open or read cut short by a handler's own time
-// limit. Every other failure stays recorded.
+// limit. Every other failure stays recorded, and so does registryErr: the
+// registry it stopped is loaded once and only partly filled.
 func (binding *contractAnalysisContext) dropDeadline() {
 	if binding == nil {
 		return
