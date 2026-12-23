@@ -616,6 +616,10 @@ func (s *Server) handleFacade(ctx context.Context, facade string, req mcpgo.Call
 		s.recordFacadeTelemetry(facade, "unknown", facadeOutcomeInvalidArgument, time.Since(started))
 		return refused, nil
 	}
+	if refused := liftSearchTargetQuery(facade, input); refused != nil {
+		s.recordFacadeTelemetry(facade, facadeRequestOperation(facade, req), facadeOutcomeInvalidArgument, time.Since(started))
+		return refused, nil
+	}
 	operation := facadeRequestOperation(facade, req)
 	terminal := s.localizationFor(ctx)
 	freshLocalizeFlow := facade == "explore" && operation == "localize"
@@ -1150,6 +1154,28 @@ func refuseFacadeOpField(facade string, input map[string]any) *mcpgo.CallToolRes
 	})
 }
 
+// liftSearchTargetQuery rewrites search(target:{query}) as search(query). Other
+// facades take a query as target.query, and search has one subject, so the two
+// spellings ask the same question. The rewrite runs before anything reads the
+// request, because several readers look only at the top-level query.
+func liftSearchTargetQuery(facade string, input map[string]any) *mcpgo.CallToolResult {
+	target, _ := input["target"].(map[string]any)
+	nested, ok := target["query"].(string)
+	if facade != "search" || !ok || len(target) != 1 || strings.TrimSpace(nested) == "" {
+		return nil
+	}
+	if query, sent := input["query"]; sent && query != nil && query != "" && query != any(nested) {
+		return NewStructuredErrorResult(StructuredError{
+			ErrorCode: ErrCodeInvalidArgument,
+			Message:   "query and target.query name different searches; send query alone",
+			Data:      map[string]any{"field": "target.query", "suggested_field": "query"},
+		})
+	}
+	input["query"] = nested
+	delete(input, "target")
+	return nil
+}
+
 func (s *Server) unknownFacadeOperationMessage(ctx context.Context, facade, operation string) string {
 	message := fmt.Sprintf("unknown %s operation %q", facade, operation)
 	if facade == "workspace" && (operation == "list_files" || operation == "files") {
@@ -1282,12 +1308,12 @@ func (s *Server) invokeFacadeSpec(ctx context.Context, req mcpgo.CallToolRequest
 		field := "id"
 		if spec.Operation == "symbols" {
 			if target, _ := req.GetArguments()["target"].(map[string]any); facadeSelectorPresent(target["file"]) {
-				_, fileIDs, refusal := s.fileSymbolIDs(ctx, target["file"])
+				selected, refusal := s.fileSymbolIDs(ctx, target["file"])
 				if refusal != nil {
 					outcome = facadeOutcomeInvalidArgument
 					return refusal, nil
 				}
-				encoded, _ := json.Marshal(fileIDs)
+				encoded, _ := json.Marshal(selected.IDs)
 				normalized["ids"] = string(encoded)
 				delete(normalized, "path")
 			}
@@ -1384,15 +1410,23 @@ func (s *Server) invokeFacadeSpec(ctx context.Context, req mcpgo.CallToolRequest
 			return mcpgo.NewToolResultError(viewErr.Error()), nil
 		}
 	}
+	handler := legacy.handler
 	if spec.Facade == "change" && changeResolvesFileSymbols(spec.Operation) {
 		if raw, supplied := normalized["path"]; supplied {
-			file, refusal := s.changeFileSymbols(ctx, raw, normalized)
+			selected, refusal := s.changeFileSymbols(ctx, raw, normalized)
+			if refusal != nil && spec.Operation == "impact" && selected.State == fileStateAbsent {
+				// The file is about to be created. That has an answer, so the
+				// pre-edit check does not fail on it.
+				refusal = nil
+				delete(normalized, "path")
+				handler = s.newFileImpactHandler(selected.File)
+			}
 			if refusal != nil {
 				outcome = facadeOutcomeInvalidArgument
 				return refusal, nil
 			}
 			if spec.Operation == "impact" {
-				ctx = withImpactTargetFile(ctx, file)
+				ctx = withImpactTargetFile(ctx, selected.File)
 			}
 		}
 	}
@@ -1411,7 +1445,7 @@ func (s *Server) invokeFacadeSpec(ctx context.Context, req mcpgo.CallToolRequest
 	forwarded = s.withClientDefaultBudget(ctx, forwarded)
 	ctx, forwarded = s.reserveToolFreshnessBudget(ctx, spec.Legacy, forwarded)
 	walkCtx, refuseParked := withFreshImpactWalks(ctx, spec.Legacy, forwarded, freshness)
-	result, err = legacy.handler(walkCtx, forwarded)
+	result, err = handler(walkCtx, forwarded)
 	result = refuseParked(result, err)
 	if err == nil {
 		// Book the retrieval half of the savings ledger under the LEGACY tool

@@ -217,6 +217,10 @@ func explicitRequestViewSelector(ctx context.Context) graphview.Selector {
 	if sel.Kind == "" || sel.Kind == graphview.SelectorAuto {
 		return graphview.Selector{}
 	}
+	if sel.Kind == graphview.SelectorCommit && view.rider != nil && strings.HasPrefix(view.rider.ResolvedCommit, sel.Value) {
+		// A continuation names the commit that answered, not its abbreviation.
+		sel.Value = view.rider.ResolvedCommit
+	}
 	return sel
 }
 

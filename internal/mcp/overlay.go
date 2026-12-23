@@ -186,6 +186,10 @@ func (s *Server) wrapToolHandlerMode(h mcpserver.ToolHandlerFunc, injectOverlay 
 		args, _ := req.Params.Arguments.(map[string]any)
 		plainFacadeCatalog := req.Params.Name == "capabilities" &&
 			(req.Params.Arguments == nil || args != nil && len(args) == 0)
+		// Source search picks its lane from the query before the facade runs.
+		if refusal := liftSearchTargetQuery(req.Params.Name, args); refusal != nil {
+			return refusal, nil
+		}
 		freshness := takeRequestFreshness(&req)
 		if freshness.err != nil {
 			return mcp.NewToolResultError(freshness.err.Error()), nil
