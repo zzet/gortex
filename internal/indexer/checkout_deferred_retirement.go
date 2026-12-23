@@ -236,9 +236,9 @@ func (l *CheckoutLifecycle) SweepDeferredRetirements(ctx context.Context) (retir
 			l.standDownRetirementPass(reason)
 			return 0, true, nil
 		}
-		l.tryDedicatedRelease(ctx, *detach)
+		changed := l.tryDedicatedRelease(ctx, *detach)
 		if len(ordered) == 0 || ctx.Err() != nil {
-			return 0, true, ctx.Err()
+			return 0, changed || len(ordered) > 0 || l.hasDeferredRetirementWork(), ctx.Err()
 		}
 	}
 	// While a checkout is being edited: smallest first, large ones held for a

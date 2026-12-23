@@ -212,14 +212,15 @@ func TestDedicatedChainRetirementReleasedStatusHasNoRollbackWindow(t *testing.T)
 	ctx := t.Context()
 	a := f.publish(t, "A", "commit-A", 1000, 0).GenerationID
 	b := f.publish(t, "B", "commit-B", 1001, a).GenerationID
-	start := time.Unix(2000, 0)
-	for _, now := range []time.Time{start, start.Add(staleBaseReleaseAfter)} {
+	now := time.Unix(2000, 0)
+	for _, want := range []store_sqlite.DedicatedBaseReleaseOutcome{store_sqlite.DedicatedBaseIdleStarted, store_sqlite.DedicatedBaseReleased} {
 		candidate, found, err := f.catalog.NextUnusedDedicatedBase(ctx, "", now, staleBaseReleaseAfter)
 		require.NoError(t, err)
 		require.True(t, found)
-		released, err := f.catalog.ReleaseUnusedDedicatedBase(ctx, candidate)
+		outcome, err := f.catalog.ReleaseUnusedDedicatedBase(ctx, candidate)
 		require.NoError(t, err)
-		require.Equal(t, now.After(start), released)
+		require.Equal(t, want, outcome)
+		now = now.Add(staleBaseReleaseAfter)
 	}
 	require.Equal(t, map[int64]StoredCopyReason{a: StoredCopyRetired, b: StoredCopyRetired}, f.storedRollbackReasons())
 	f.lifecycle.sweepRetirements(ctx)

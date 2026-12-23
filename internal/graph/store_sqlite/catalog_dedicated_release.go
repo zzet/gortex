@@ -132,13 +132,23 @@ func (c *Catalog) NextUnusedDedicatedBase(ctx context.Context, after string, now
 		after, now.Unix(), now.Add(-grace).Unix())
 }
 
+// DedicatedBaseReleaseOutcome distinguishes progress through the idle census
+// from physical retirement. A stale snapshot neither starts a timer nor releases.
+type DedicatedBaseReleaseOutcome uint8
+
+const (
+	DedicatedBaseUnchanged DedicatedBaseReleaseOutcome = iota
+	DedicatedBaseIdleStarted
+	DedicatedBaseReleased
+)
+
 // ReleaseUnusedDedicatedBase records the first idle observation. Only a later
 // observation of the same uninterrupted interval can detach a head or unbind
 // an interrupted attempt. The caller must own exclusive publisher admission;
 // the catalog rechecks durable demand, not process-local flights or actors.
-func (c *Catalog) ReleaseUnusedDedicatedBase(ctx context.Context, expected DedicatedBaseRelease) (bool, error) {
+func (c *Catalog) ReleaseUnusedDedicatedBase(ctx context.Context, expected DedicatedBaseRelease) (DedicatedBaseReleaseOutcome, error) {
 	g := expected.Graph
-	released := false
+	var outcome DedicatedBaseReleaseOutcome
 	err := c.withTx(ctx, func(tx *sql.Tx) error {
 		current, found, err := unusedDedicatedBase(ctx, tx, unusedDedicatedBaseSQL+` AND p.graph_id=?`, g.GraphID, expected.observedAt, expected.idleBefore)
 		if err != nil || !found || current != expected {
@@ -147,6 +157,7 @@ func (c *Catalog) ReleaseUnusedDedicatedBase(ctx context.Context, expected Dedic
 		if current.idleSince == 0 {
 			_, err := tx.ExecContext(ctx, `INSERT INTO dedicated_base_idle(graph_id,family_id,since) VALUES (?,?,?)`,
 				g.GraphID, g.FamilyID, current.observedAt)
+			outcome = DedicatedBaseIdleStarted
 			return err
 		}
 		p := current.Publication
@@ -176,17 +187,19 @@ func (c *Catalog) ReleaseUnusedDedicatedBase(ctx context.Context, expected Dedic
 			p.ReleaseEpoch, p.ReleasedHeadTree, p.ReleasedHeadEpoch, g.GraphID, p.Desire.Epoch); err != nil {
 			return err
 		}
-		released = true
+		outcome = DedicatedBaseReleased
 		return nil
 	})
-	if err != nil || !released {
-		return false, err
+	if err != nil {
+		return DedicatedBaseUnchanged, err
 	}
-	noteGenerationReferenceReleased(g.ActiveGenerationID)
-	if id := expected.Publication.Claim.GenerationID; id != g.ActiveGenerationID {
-		noteGenerationReferenceReleased(id)
+	if outcome == DedicatedBaseReleased {
+		noteGenerationReferenceReleased(g.ActiveGenerationID)
+		if id := expected.Publication.Claim.GenerationID; id != g.ActiveGenerationID {
+			noteGenerationReferenceReleased(id)
+		}
 	}
-	return true, nil
+	return outcome, nil
 }
 
 func detachDedicatedHeadTx(ctx context.Context, tx *sql.Tx, p DedicatedBasePublication, active int64) (ViewGeneration, error) {

@@ -463,8 +463,8 @@ caches and its language servers stay, so the next use resumes it without a
 rebuild. One idle for `idle_checkout_days` is *released*: its layers go back to
 the retirement sweep and its next use rebuilds them. A quiet worktree whose
 layers stand on a replaced copy of the repository, one the retention window no
-longer keeps, is released after 15 minutes instead, because it is all that keeps
-that copy on disk. The primary checkout, a
+longer keeps, uses the shorter of 15 minutes and the configured release
+interval. The primary checkout, a
 dedicated checkout, a worktree that is activating or converging, and one with an
 uncommitted file modified within the interval are never parked or released.
 Last use is persisted (at most one write per worktree per minute), so a restart
@@ -491,8 +491,9 @@ enrichment of a routed checkout has its own bounds — see
 [`semantic.checkout_lsp`](lsp.md#checkout-workspaces).
 
 After a sweep first finds no automatic checkout or named ref view, the
-repository keeps its committed base for at least 15 more minutes, even
-with the rollback window disabled. A dormant worktree, a checkout moving
+repository keeps its committed base for the same interval (15 minutes or
+the shorter configured release interval), even with the rollback window
+disabled. A dormant worktree, a checkout moving
 back to automatic mode or a retained ref view still counts. A return resets
 the timer, even between sweeps. The timer survives restart. Setting
 `idle_checkout_days: 0` disables this release too.

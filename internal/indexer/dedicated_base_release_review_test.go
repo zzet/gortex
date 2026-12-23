@@ -15,6 +15,96 @@ import (
 	"github.com/zzet/gortex/internal/reconcile"
 )
 
+func TestDedicatedReleaseBusyWaitsForIdleRetry(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		gated, flight bool
+	}{
+		{"owner", false, false}, {"gated owner", true, false},
+		{"flight", false, true}, {"gated flight", true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			f := newLegacyBareFixture(t, false)
+			f.lc.markInitialInventory(reconcile.FamilyReport{FamilyID: FamilyIDFor(f.common), PrimaryGraphID: f.graphID})
+			if tc.gated {
+				gate := NewViewBuildGate()
+				gate.Open()
+				f.lc.SetBuildGate(gate)
+			} else {
+				f.lc.SetBuildGate(nil)
+			}
+			p, found, err := f.catalog.DedicatedBasePublication(ctx, f.graphID)
+			require.NoError(t, err)
+			require.True(t, found)
+			var finish func()
+			if tc.flight {
+				identity := p.Desire.Identity
+				identity.TreeOID = "advancing"
+				desire, err := f.catalog.RecordDedicatedBaseDesire(ctx, store_sqlite.RecordDedicatedBaseDesireRequest{
+					Authority: p.Desire.Authority, ExpectedDesiredEpoch: p.Desire.Epoch, Identity: identity,
+				})
+				require.NoError(t, err)
+				claim, err := f.catalog.ClaimDedicatedBaseBuild(ctx, store_sqlite.ClaimDedicatedBaseBuildRequest{
+					Desire: desire, AttemptToken: "advancing", ExpectedActiveGenerationID: f.oldGeneration, CreatedAt: f.clock.Now().Unix(),
+				})
+				require.NoError(t, err)
+				flight, leader, _, err := f.store.JoinPayloadBuildFlight(ctx, claim.GenerationID, false)
+				require.NoError(t, err)
+				require.True(t, leader)
+				finish = func() {
+					require.NoError(t, f.catalog.PublishViewGeneration(ctx, claim.GenerationID, f.clock.Now().Unix()))
+					flight.Complete(nil)
+				}
+			} else {
+				runtime := f.lc.DedicatedBasePublisherRuntime().(*DedicatedBaseRuntime)
+				finish, err = runtime.admitOwner(ctx, f.graphID, p.Desire.Authority.Owner)
+				require.NoError(t, err)
+			}
+
+			_, pending, err := f.lc.SweepDeferredRetirements(ctx)
+			finish()
+			require.NoError(t, err)
+			require.False(t, pending, "a busy graph alone must not request the one-second worker retry")
+			f.clock.advance(29 * time.Second)
+			_, pending, err = f.lc.SweepDeferredRetirements(ctx)
+			require.NoError(t, err)
+			require.False(t, pending, "a sweep for unrelated work must respect the release cooldown")
+			f.clock.advance(time.Second)
+			_, pending, err = f.lc.SweepDeferredRetirements(ctx)
+			require.NoError(t, err)
+			require.True(t, pending, "recording the timer permits scanning the next graph")
+			f.clock.advance(15 * time.Minute)
+			_, _, err = f.lc.SweepDeferredRetirements(ctx)
+			require.NoError(t, err)
+			g, found, err := f.catalog.GetDedicatedGraph(ctx, f.graphID)
+			require.NoError(t, err)
+			require.True(t, found)
+			require.Zero(t, g.ActiveGenerationID)
+		})
+	}
+}
+
+func TestDedicatedReleaseUsesShorterIdleInterval(t *testing.T) {
+	t.Setenv("GORTEX_IDLE_CHECKOUT_MINUTES", "5")
+	ctx := t.Context()
+	f := newLegacyBareFixture(t, false)
+	f.lc.markInitialInventory(reconcile.FamilyReport{FamilyID: FamilyIDFor(f.common), PrimaryGraphID: f.graphID})
+	check := func(want int64) {
+		t.Helper()
+		require.NoError(t, f.lc.sweepUnusedDedicatedBase(ctx))
+		g, found, err := f.catalog.GetDedicatedGraph(ctx, f.graphID)
+		require.NoError(t, err)
+		require.True(t, found)
+		require.Equal(t, want, g.ActiveGenerationID)
+	}
+	check(f.oldGeneration)
+	f.clock.advance(5*time.Minute - time.Second)
+	check(f.oldGeneration)
+	f.clock.advance(time.Second)
+	check(0)
+}
+
 func TestDedicatedReleaseFailureDoesNotStarveOrdinaryDebt(t *testing.T) {
 	for _, mode := range []string{"gated", "ungated"} {
 		t.Run(mode, func(t *testing.T) {

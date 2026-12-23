@@ -32,13 +32,13 @@ func TestBareOwnerSeedAndLoadedReloadRebuildBothViews(t *testing.T) {
 			f := newLegacyBareFixture(t, tc.nested)
 			ctx := t.Context()
 			if tc.released {
-				for _, due := range []bool{false, true} {
+				for _, want := range []store_sqlite.DedicatedBaseReleaseOutcome{store_sqlite.DedicatedBaseIdleStarted, store_sqlite.DedicatedBaseReleased} {
 					candidate, found, err := f.catalog.NextUnusedDedicatedBase(ctx, "", f.clock.Now(), staleBaseReleaseAfter)
 					require.NoError(t, err)
 					require.True(t, found)
-					released, err := f.catalog.ReleaseUnusedDedicatedBase(ctx, candidate)
+					outcome, err := f.catalog.ReleaseUnusedDedicatedBase(ctx, candidate)
 					require.NoError(t, err)
-					require.Equal(t, due, released)
+					require.Equal(t, want, outcome)
 					f.clock.advance(staleBaseReleaseAfter)
 				}
 				require.NoError(t, f.store.RetirePayloadGeneration(ctx, f.oldGeneration, nil))

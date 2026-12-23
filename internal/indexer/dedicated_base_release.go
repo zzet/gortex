@@ -13,6 +13,8 @@ import (
 	"github.com/zzet/gortex/internal/viewmetrics"
 )
 
+const dedicatedReleaseRetry = 30 * time.Second
+
 // A release is metadata work, not a payload ID. Scan on a removal hint and
 // periodically for lost notifications, not on every quantum of a long drain.
 type dedicatedBaseReleaseScan struct {
@@ -34,19 +36,23 @@ func (l *CheckoutLifecycle) nextDedicatedRelease(ctx context.Context, synchronou
 	if !scan.requested.Swap(false) && !synchronous && now.Before(scan.next) {
 		return nil, nil
 	}
-	if l.store == nil || l.DedicatedBasePublisherRuntime() == nil || l.idleSettings().releaseAfter <= 0 {
+	if l.store == nil || l.DedicatedBasePublisherRuntime() == nil {
+		return nil, nil
+	}
+	grace := l.idleSettings().baseReleaseAfter()
+	if grace <= 0 {
 		return nil, nil
 	}
 	catalog := l.store.WithReadContext(graph.WithBackgroundReadPool(ctx)).Catalog()
-	candidate, found, err := catalog.NextUnusedDedicatedBase(ctx, scan.after, now, staleBaseReleaseAfter)
+	candidate, found, err := catalog.NextUnusedDedicatedBase(ctx, scan.after, now, grace)
 	if err == nil && !found && scan.after != "" {
 		// A new removal can lie behind the cursor. Wrap once, not on every
 		// notification: a busy graph must not hide another eligible graph.
 		scan.after = ""
-		candidate, found, err = catalog.NextUnusedDedicatedBase(ctx, "", now, staleBaseReleaseAfter)
+		candidate, found, err = catalog.NextUnusedDedicatedBase(ctx, "", now, grace)
 	}
 	if err != nil || !found {
-		scan.next = now.Add(30 * time.Second)
+		scan.next = now.Add(dedicatedReleaseRetry)
 		return nil, err
 	}
 	// Never detach on the startup sweep that precedes family reconciliation.
@@ -67,7 +73,8 @@ func (l *CheckoutLifecycle) sweepUnusedDedicatedBase(ctx context.Context) error 
 	if err != nil || candidate == nil {
 		return err
 	}
-	return l.releaseDedicatedBase(ctx, *candidate)
+	_, err = l.releaseDedicatedBase(ctx, *candidate)
+	return err
 }
 
 // A malformed chain must not stop unrelated payload deletion or put the
@@ -76,49 +83,55 @@ func (l *CheckoutLifecycle) noteDedicatedReleaseError(ctx context.Context, err e
 	if err == nil || ctx.Err() != nil {
 		return
 	}
-	l.baseRelease.next = l.clock().Add(30 * time.Second)
+	l.baseRelease.next = l.clock().Add(dedicatedReleaseRetry)
 	l.logger.Warn("checkout lifecycle: dedicated base release deferred",
 		zap.String("after_graph", l.baseRelease.after), zap.Error(err))
 }
 
-func (l *CheckoutLifecycle) tryDedicatedRelease(ctx context.Context, candidate store_sqlite.DedicatedBaseRelease) {
-	if err := l.releaseDedicatedBase(ctx, candidate); err != nil {
-		l.noteDedicatedReleaseError(ctx, err)
-	}
+// Only a committed timer or detachment warrants another prompt discovery.
+// A busy publisher, a lost guard or a release error is not retirement debt.
+func (l *CheckoutLifecycle) tryDedicatedRelease(ctx context.Context, candidate store_sqlite.DedicatedBaseRelease) bool {
+	changed, err := l.releaseDedicatedBase(ctx, candidate)
+	l.noteDedicatedReleaseError(ctx, err)
+	return changed
 }
 
 // Called under retirementSweepMu and, for the daemon, the retirement permit.
 // A publisher drops the observation gate while building, but it stays admitted
 // on the owner for the entire attempt. Exclude both phases without closing the
 // owner (a returning consumer must be able to publish immediately).
-func (l *CheckoutLifecycle) releaseDedicatedBase(ctx context.Context, candidate store_sqlite.DedicatedBaseRelease) error {
+func (l *CheckoutLifecycle) releaseDedicatedBase(ctx context.Context, candidate store_sqlite.DedicatedBaseRelease) (bool, error) {
 	g := candidate.Graph
 	l.baseRelease.after = g.GraphID
-	l.baseRelease.next = time.Time{}
+	l.baseRelease.next = l.clock().Add(dedicatedReleaseRetry)
 	r, ok := l.DedicatedBasePublisherRuntime().(*DedicatedBaseRuntime)
 	if !ok || r == nil || r.dedicatedBaseRuntime == nil || r.store != l.store {
-		return nil
+		return false, nil
 	}
 	leave, state, err := r.admitOwnerState(ctx, g.GraphID, candidate.Publication.Desire.Authority.Owner, nil)
 	if errors.Is(err, errDedicatedBaseRuntimeClosed) {
-		return nil
+		return false, nil
 	}
 	if err != nil {
-		return err
+		return false, err
 	}
 	defer leave()
 	unlock, err := r.acquireObservation(ctx, g.GraphID, state)
 	if err != nil || unlock == nil {
-		return err
+		return false, err
 	}
 	defer unlock()
 	claim := candidate.Publication.Claim
 	if l.store.PayloadBuildFlightActive(g.ActiveGenerationID) || l.store.PayloadBuildFlightActive(claim.GenerationID) {
-		return nil
+		return false, nil
 	}
-	released, err := l.catalog.ReleaseUnusedDedicatedBase(ctx, candidate)
-	if err != nil || !released {
-		return err
+	outcome, err := l.catalog.ReleaseUnusedDedicatedBase(ctx, candidate)
+	if err != nil || outcome == store_sqlite.DedicatedBaseUnchanged {
+		return false, err
+	}
+	l.baseRelease.next = time.Time{}
+	if outcome == store_sqlite.DedicatedBaseIdleStarted {
+		return true, nil
 	}
 	if g.ActiveGenerationID > 0 {
 		if g.IsPrimaryBase {
@@ -130,5 +143,5 @@ func (l *CheckoutLifecycle) releaseDedicatedBase(ctx context.Context, candidate 
 	if candidate.Publication.AttemptState == "building" || candidate.Publication.AttemptState == "ready" {
 		l.oweRetirement(claim.GenerationID)
 	}
-	return nil
+	return true, nil
 }
