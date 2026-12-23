@@ -4021,20 +4021,14 @@ func (mi *MultiIndexer) incrementalReindexRepoRawMode(repoPrefix string, paths [
 		finishTopologyMutation(topology.changed || topology.unknown, topology.repoFrontier())
 	}()
 
-	goModChanged := false
-	for _, path := range paths {
-		if filepath.Base(path) == "go.mod" {
-			mi.goModuleMu.Lock()
-			mi.goModuleChecked = time.Time{}
-			mi.goModuleMu.Unlock()
-			goModChanged = true
-			break
-		}
+	if touchesGoModule(paths) {
+		mi.goModuleMu.Lock()
+		mi.goModuleChecked = time.Time{}
+		mi.goModuleMu.Unlock()
 	}
 	var own *catchupWork
 	result, err := idx.applyAndRunCatchup(meta.RootPath, paths, mode, topology, func(work *catchupWork) *catchupRun {
 		own = work
-		work.goModChanged = work.goModChanged || goModChanged
 		return mi.startRepoCatchup(repoPrefix, idx, work)
 	})
 	if err != nil {

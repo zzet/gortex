@@ -3,6 +3,7 @@ package indexer
 import (
 	"errors"
 	"fmt"
+	"path/filepath"
 	"slices"
 	"sync"
 	"time"
@@ -365,11 +366,17 @@ func (idx *Indexer) applyAndRunCatchup(
 			for _, path := range paths {
 				prior.result.DerivedInvalidation.Files = appendUniqueSorted(prior.result.DerivedInvalidation.Files, idx.prefixPath(idx.relKey(path)))
 			}
+			prior.goModChanged = prior.goModChanged || touchesGoModule(paths)
+			// What the failed apply evicted is unknown: derive it all again.
+			prior.result.DerivedInvalidation.structuralFiles = prior.result.DerivedInvalidation.Files
+			prior.result.DerivedInvalidation.HierarchyUnchanged = nil
+			prior.result.capabilityPrior = nil
 		}
 		return result, err
 	}
 	mode.carried, mode.overtaken = nil, nil
-	work := &catchupWork{result: result, receipt: receipt, batch: batch, mode: mode, since: time.Now(), start: start, fanout: fanout}
+	work := &catchupWork{result: result, receipt: receipt, batch: batch, mode: mode, since: time.Now(), start: start, fanout: fanout,
+		goModChanged: touchesGoModule(paths)}
 	if hold != nil && hold.landing != nil {
 		if since, open := hold.landing.watcher.oldestOpenTicket(hold.landing.path, hold.landing.generation); open {
 			work.since = since // the bound counts from the save
@@ -443,21 +450,34 @@ func (work *catchupWork) absorb(prior *catchupWork) {
 		}
 		work.bodies[path] = max(work.bodies[path], generation)
 	}
-	work.goModChanged = prior.goModChanged
+	work.goModChanged = work.goModChanged || prior.goModChanged
 	work.fanout = mergeDerivedFanout(prior.fanout, work.fanout)
 	work.receipt = mergeCatchupReceipts(prior.receipt, work.receipt)
 	work.batch.resolutionFenced = work.batch.resolutionFenced || prior.batch.resolutionFenced
 	if work.batch.resolution.inputs.inert() {
 		work.batch.resolution.inputs = prior.batch.resolution.inputs
 	}
-	// The per-family shortcuts compare one body with the one before it, so
+	// The per-family counters compare one body with the one before it, so
 	// none of them holds over two.
+	// The state before the first is what the derived pass compares with.
 	plan := cloneDerivedInvalidationPlan(prior.result.DerivedInvalidation)
 	plan.InertFiles, plan.BodyOnlyFiles, plan.MetadataOnlyFiles = 0, 0, 0
+	unchanged := hierarchyUnchangedByBoth(plan, work.result.DerivedInvalidation)
+	switch {
+	case len(work.result.DerivedInvalidation.structuralFiles) == 0:
+		work.result.capabilityPrior = prior.result.capabilityPrior
+	case len(plan.structuralFiles) > 0:
+		work.result.capabilityPrior = prior.result.capabilityPrior.followedBy(work.result.capabilityPrior)
+	}
 	work.result.DerivedInvalidation.Merge(plan)
-	work.result.DerivedInvalidation.HierarchyUnchanged = nil
-	work.result.capabilityPrior = nil
+	work.result.DerivedInvalidation.HierarchyUnchanged = unchanged
 	work.result.retriedResolution = true
+}
+
+// touchesGoModule reports whether paths name a go.mod, which can rebind edges
+// of files the mutation does not name.
+func touchesGoModule(paths []string) bool {
+	return slices.ContainsFunc(paths, func(path string) bool { return filepath.Base(path) == "go.mod" })
 }
 
 func mergeCatchupReceipts(prior, next *graph.MutationReceipt) *graph.MutationReceipt {
