@@ -595,7 +595,8 @@ type ViewsConfig struct {
 	MaxBytesPerGraph int64 `mapstructure:"max_bytes_per_graph" yaml:"max_bytes_per_graph,omitempty"`
 	// SupersededChainRetention is how many replaced dedicated base chains per
 	// graph survive the retirement sweep, so a revert re-adopts a chain
-	// instead of rebuilding it. Zero takes the shipped window (2); a negative
+	// instead of rebuilding it. Only chains the graph could re-adopt under its
+	// current identity count. Zero takes the shipped window (2); a negative
 	// value keeps none, which lets the store shrink as fast as the payload
 	// can be retired.
 	SupersededChainRetention int `mapstructure:"superseded_chain_retention" yaml:"superseded_chain_retention,omitempty"`

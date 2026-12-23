@@ -1206,9 +1206,7 @@ func (s *Server) handleReviewPack(ctx context.Context, req mcp.CallToolRequest) 
 	// Gate: guard + architecture rules.
 	var guards []analysis.GuardViolation
 	if len(ids) > 0 && (s.hasGuardRules(ids) || !s.architecture.IsEmpty()) {
-		guardReader := s.readerFor(ctx)
-		guards = s.evaluateGuards(guardReader, ids)
-		guards = append(guards, analysis.EvaluateArchitecture(guardReader, s.architecture, ids)...)
+		guards = s.evaluateGuardRules(s.readerFor(ctx), ids)
 	}
 
 	// Verdict = the review report's worst-of, upgraded to BLOCK on any contract

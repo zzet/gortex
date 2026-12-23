@@ -314,3 +314,11 @@ func TestFileReadReceiptKeepsStatErrorDistinctFromVersionRace(t *testing.T) {
 	require.False(t, idx.recordFileReadVersion("source.go/child.go", badPath, version))
 	require.ErrorIs(t, idx.fileIndexFailureError(badPath), syscall.ENOTDIR)
 }
+
+func TestUnrecordedFailureIsNotAVersionChange(t *testing.T) {
+	idx := newContentSourceIndexer(t, graph.New())
+	idx.SetRootPath(t.TempDir())
+	err := idx.fileIndexFailureError(filepath.Join(idx.rootPath, "never_tried.go"))
+	require.ErrorIs(t, err, errFileIndexFailureUnknown)
+	require.NotErrorIs(t, err, errFileVersionChanged)
+}

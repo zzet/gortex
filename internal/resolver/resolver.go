@@ -192,6 +192,10 @@ type ResolveStats struct {
 	// RefusedRebindFiles names sources whose incremental rebind batch the
 	// store could not confirm. Only stores with a checked apply report it.
 	RefusedRebindFiles map[string]struct{} `json:"-"`
+	// ReboundFiles names the sources of waiting references the incoming leg
+	// bound to a declaration other than the one they held before the edit.
+	// Their files are not in the edit's own frontier.
+	ReboundFiles map[string]struct{} `json:"-"`
 	// LSP* exposes the deferred whole-pass circuit-breaker outcome. These are
 	// diagnostic counters: skipped edges keep the heuristic result produced by
 	// the normal resolve cascade and remain eligible for a later full pass.
@@ -4016,6 +4020,7 @@ func (r *Resolver) ResolveFileAndIncoming(filePath string) *ResolveStats {
 			return stats
 		}
 		r.attributeFrontierGoBuiltins(frontier)
+		r.mergeCSharpPartialTypesForFiles(frontier.nodesByFile)
 		if stats.WriteRefused {
 			r.notePendingAttributionFilesLocked([]string{filePath})
 			return stats
@@ -4515,6 +4520,7 @@ func (r *Resolver) resolveFilesAndIncoming(filePaths []string, observe func(star
 		}
 		outcome = "no_pending"
 		r.attributeFrontierGoBuiltins(frontier)
+		r.mergeCSharpPartialTypesForFiles(frontier.nodesByFile)
 		if stats.WriteRefused {
 			r.notePendingAttributionFilesLocked(frontier.paths)
 			outcome = "write_refused"
@@ -5089,7 +5095,7 @@ func (r *Resolver) runFileAttributionPassesForFileLocked(filePath string) {
 	if r.writeRefused() {
 		return
 	}
-	r.mergeCSharpPartialTypesForFile(filePath)
+	r.mergeCSharpPartialTypesForFiles(map[string][]*graph.Node{filePath: r.incrementalFileNodes(filePath)})
 }
 
 // ResolveIncomingForFile is the reverse of ResolveFile: instead of
@@ -5346,6 +5352,16 @@ func (r *Resolver) resolveIncomingStubEdgesLocked(stubKeys []string, inByStub ma
 			restored := graph.RestoreRestubProvenance(edge)
 			switch {
 			case changed:
+				roundTrip := stashed && prevTo != "" && prevTo == edge.To
+				// A binding to the module's file, or to a name outside the
+				// graph, says nothing about the declaration it waits for.
+				declaration := !graph.IsUnresolvedTarget(edge.To) && !graph.IsStub(edge.To) && strings.Contains(edge.To, "::")
+				if !roundTrip && declaration && edge.FilePath != "" {
+					if stats.ReboundFiles == nil {
+						stats.ReboundFiles = make(map[string]struct{})
+					}
+					stats.ReboundFiles[edge.FilePath] = struct{}{}
+				}
 				reindexBatch = append(reindexBatch, graph.EdgeReindex{Edge: edge, OldTo: oldTo, OldKind: oldKind})
 				jobs = append(jobs, reindexJob{
 					edge:       edge,
@@ -5362,7 +5378,7 @@ func (r *Resolver) resolveIncomingStubEdgesLocked(stubKeys []string, inByStub ma
 					// on the restub's bare-name placeholder — a whole index
 					// never sees that placeholder (it resolves the
 					// extractor's own, often import-pinned, target).
-					restubRoundTrip: stashed && prevTo != "" && prevTo == edge.To,
+					restubRoundTrip: roundTrip,
 				})
 			case restored:
 				// Persist an in-place provenance restore even when To is unchanged.
@@ -5504,11 +5520,21 @@ func resolutionExempt(e *graph.Edge) bool {
 
 func (r *Resolver) resolveEdge(e *graph.Edge, stats *ResolveStats) (oldTo string, changed bool) {
 	oldTo = e.To
-	if resolutionExempt(e) {
+	// A link parked while another repository is replaced points out of this
+	// one; the cross-repository pass puts it back or names it again.
+	replaced, byName := graph.ReplacedTarget(e)
+	if replaced != "" && e.To != byName || resolutionExempt(e) {
 		if stats != nil && graph.IsUnresolvedTarget(e.To) {
 			stats.Unresolved++
 		}
 		return oldTo, false
+	}
+	if replaced != "" {
+		defer func() {
+			if changed && !graph.IsUnresolvedTarget(e.To) {
+				graph.ClearReplacedTarget(e)
+			}
+		}()
 	}
 	// Resolution processes the edge now, whichever path binds it or leaves
 	// it unresolved: it no longer waits as a parked reference.
@@ -8429,7 +8455,7 @@ func detachedPendingAt(g graph.Store, paths []string, outByNode map[string][]*gr
 	}
 	var out []*graph.Edge
 	for _, edge := range reader.RecordedEdgesAt(paths) {
-		if edge == nil || !graph.IsUnresolvedTarget(edge.To) || !detachedSource(edge.From) {
+		if edge == nil || !graph.IsUnresolvedTarget(edge.To) || !graph.DetachedEdgeSource(edge.From) {
 			continue
 		}
 		if _, byNode := outByNode[edge.From]; byNode {
@@ -8438,12 +8464,6 @@ func detachedPendingAt(g graph.Store, paths []string, outByNode map[string][]*gr
 		out = append(out, edge)
 	}
 	return out
-}
-
-// detachedSource reports whether a source id names no node: a placeholder or
-// a stub.
-func detachedSource(from string) bool {
-	return strings.Contains(from, graph.UnresolvedMarker) || graph.IsStub(from)
 }
 
 // stubRepoPrefix is the repository prefix a stub target minted for e carries:

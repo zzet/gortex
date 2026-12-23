@@ -211,7 +211,8 @@ func TestGoModuleUntrackRetainsOnlyParkedIdentities(t *testing.T) {
 				_, err := mi.TrackRepoCtx(t.Context(), entry)
 				require.NoError(t, err)
 			}
-			parked := restubGoModuleRepoIncoming(g, "b")
+			parked, err := parkRepoIncoming(g, "b")
+			require.NoError(t, err)
 			require.Len(t, parked, 1)
 			assert.IsType(t, []graph.EdgeIdentity{}, parked, "teardown must not retain full metadata-bearing edge objects")
 			g.EvictFile("b/lib.go")
@@ -285,7 +286,8 @@ func TestGoModuleParkedLookupRejectsMismatchedRows(t *testing.T) {
 				_, err := mi.TrackRepoCtx(t.Context(), entry)
 				require.NoError(t, err)
 			}
-			parked := restubGoModuleRepoIncoming(g, "b")
+			parked, err := parkRepoIncoming(g, "b")
+			require.NoError(t, err)
 			require.Len(t, parked, 1)
 			require.NotEmpty(t, g.(graph.EdgeIdentityBatchFinder).FindEdgesByIdentities(parked), "parked row must exist before purge")
 			g.EvictFile("b/lib.go")
@@ -333,7 +335,8 @@ func TestGoModuleParkedLookupWithoutFinder(t *testing.T) {
 				_, err := mi.TrackRepoCtx(t.Context(), entry)
 				require.NoError(t, err)
 			}
-			parked := restubGoModuleRepoIncoming(g, "b")
+			parked, err := parkRepoIncoming(g, "b")
+			require.NoError(t, err)
 			g.EvictFile("b/lib.go")
 			mi.graph = &goModuleNoFinderStore{Store: g}
 			require.NoError(t, mi.finalizeUntrackedGoModuleCalls(parked))

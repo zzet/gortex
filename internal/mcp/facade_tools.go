@@ -1315,7 +1315,7 @@ func (s *Server) invokeFacadeSpec(ctx context.Context, req mcpgo.CallToolRequest
 				return NewStructuredErrorResult(StructuredError{
 					ErrorCode: ErrCodeInvalidArgument,
 					Message:   fmt.Sprintf("symbol shorthand %q is ambiguous", id),
-					Data:      map[string]any{"symbol": id, "candidates": ambiguous},
+					Data:      s.withHiddenPlaceholders(ctx, map[string]any{"symbol": id, "candidates": ambiguous}, id, ambiguous),
 				}), nil
 			}
 			resolved = append(resolved, canonical)
@@ -1338,7 +1338,7 @@ func (s *Server) invokeFacadeSpec(ctx context.Context, req mcpgo.CallToolRequest
 					return NewStructuredErrorResult(StructuredError{
 						ErrorCode: ErrCodeInvalidArgument,
 						Message:   fmt.Sprintf("symbol shorthand %q is ambiguous", id),
-						Data:      map[string]any{"symbol": id, "candidates": ambiguous},
+						Data:      s.withHiddenPlaceholders(ctx, map[string]any{"symbol": id, "candidates": ambiguous}, id, ambiguous),
 					}), nil
 				}
 				var node *graph.Node
@@ -1396,15 +1396,19 @@ func (s *Server) invokeFacadeSpec(ctx context.Context, req mcpgo.CallToolRequest
 	forwarded.Params.Name = spec.Legacy
 	forwarded.Params.Arguments = normalized
 	forwarded.Params.RawArguments = nil
-	if refusal := s.awaitWatchedFreshness(ctx, spec.Legacy, forwarded, takeRequestFreshness(&forwarded)); refusal != nil {
+	freshness := takeRequestFreshness(&forwarded)
+	if refusal := s.awaitWatchedFreshness(ctx, spec.Legacy, forwarded, freshness); refusal != nil {
 		return refusal, nil
 	}
 	ctx = withFacadeCall(ctx, spec)
 	ctx = withProjectedReadToolFacts(ctx, spec.Legacy)
 	ctx = s.captureToolFreshness(ctx)
 	ctx = withExplicitBudget(ctx, forwarded)
+	forwarded = s.withClientDefaultBudget(ctx, forwarded)
 	ctx, forwarded = s.reserveToolFreshnessBudget(ctx, spec.Legacy, forwarded)
-	result, err = legacy.handler(ctx, forwarded)
+	walkCtx, refuseParked := withFreshImpactWalks(ctx, spec.Legacy, forwarded, freshness)
+	result, err = legacy.handler(walkCtx, forwarded)
+	result = refuseParked(result, err)
 	if err == nil {
 		// Book the retrieval half of the savings ledger under the LEGACY tool
 		// name, so a facade call and a direct legacy call land in the same
@@ -1475,21 +1479,29 @@ func (s *Server) resolveFacadeSymbolShorthand(ctx context.Context, id string) (s
 	if eng == nil {
 		return resolved, nil
 	}
+	// A placeholder (a dependency or stdlib symbol the graph only names,
+	// such as ext::go:os::Signal or <repo>::stdlib::syscall::Signal) answers
+	// a shorthand only when no indexed definition has the name, so it never
+	// makes one ambiguous.
+	var placeholders []string
 	seen := make(map[string]bool)
 	candidates := make([]string, 0, 2)
-	for _, node := range s.sessionNameCandidates(ctx, eng.Reader(), id, eng.Reader().FindNodesByName) {
+	for _, node := range s.shorthandNameCandidates(ctx, eng.Reader(), id) {
 		if node == nil || seen[node.ID] || !s.nodeInSessionScope(ctx, node) {
 			continue
 		}
-		storedName := node.Name
-		if parts := strings.SplitN(node.ID, "::", 2); len(parts) == 2 && parts[1] == id {
-			storedName = id
-		}
-		if storedName != id {
+		if !nodeNamedByShorthand(node, id) {
 			continue
 		}
 		seen[node.ID] = true
+		if isPlaceholderNode(node) {
+			placeholders = append(placeholders, node.ID)
+			continue
+		}
 		candidates = append(candidates, node.ID)
+	}
+	if len(candidates) == 0 {
+		candidates = placeholders
 	}
 	sort.Strings(candidates)
 	if len(candidates) == 1 {
@@ -1499,6 +1511,35 @@ func (s *Server) resolveFacadeSymbolShorthand(ctx context.Context, id string) (s
 		return id, candidates
 	}
 	return resolved, nil
+}
+
+// isPlaceholderNode reports whether node only names a dependency or stdlib
+// symbol (ext::go:os::Signal, <repo>::stdlib::syscall::Signal) rather than
+// an indexed definition.
+func isPlaceholderNode(node *graph.Node) bool {
+	return isExternalSymbolNode(node) || graph.IsStub(node.ID)
+}
+
+// nodeNamedByShorthand reports whether a symbol shorthand names node: its
+// stored name (Close), or its id after the first :: (Server.Close).
+func nodeNamedByShorthand(node *graph.Node, id string) bool {
+	if node.Name == id {
+		return true
+	}
+	parts := strings.SplitN(node.ID, "::", 2)
+	return len(parts) == 2 && parts[1] == id
+}
+
+// shorthandNameCandidates returns the nodes a symbol shorthand may name. A
+// member is stored under its bare name (Close), so a qualified shorthand
+// (Server.Close) is also read under its last segment; the caller keeps
+// only nodes whose id after the first :: is exactly Server.Close.
+func (s *Server) shorthandNameCandidates(ctx context.Context, reader graph.Reader, id string) []*graph.Node {
+	nodes := s.sessionNameCandidates(ctx, reader, id, reader.FindNodesByName)
+	if i := strings.LastIndex(id, "."); i > 0 && i < len(id)-1 {
+		nodes = append(nodes, s.sessionNameCandidates(ctx, reader, id[i+1:], reader.FindNodesByName)...)
+	}
+	return nodes
 }
 
 // sessionNameCandidates returns the nodes named name that a bare-name target

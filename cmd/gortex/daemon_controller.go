@@ -1270,6 +1270,9 @@ func (c *realController) status(ctx context.Context, waitForAggregate bool) (dae
 		ToolPresetMode:     agg.toolPresetMode,
 		LearnedTools:       agg.learnedTools,
 	}
+	if resp.Storage != nil && views != nil {
+		resp.Storage.StoredCopies, resp.Storage.LiveCorpus = views.StoredCopies, views.LiveCorpus
+	}
 	resp.WarmupIncompleteReason = loadString(&c.incompleteReason)
 	resp.EnrichmentPartial = loadString(&c.enrichmentPartial)
 	resp.WorkOutstanding = daemon.WorkOutstandingFor(g, trackedPrefixFilter(tracked))
@@ -2075,6 +2078,8 @@ func viewsStatusFromHealth(health indexer.ViewsHealth) *daemon.ViewsStatus {
 		StorageFailures:   viewsStorageFailures(health.StorageFailures),
 		PublicationStalls: viewsPublicationStalls(health.PublicationStalls),
 		RetirementBacklog: viewsRetirementBacklog(health.RetirementBacklog),
+		StoredCopies:      storedCopiesStatus(health.StoredCopies),
+		LiveCorpus:        storedRowsStatus(health.LiveCorpus),
 		Counters:          health.Counters,
 	}
 }

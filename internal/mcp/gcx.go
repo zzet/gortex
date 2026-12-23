@@ -1152,6 +1152,9 @@ func encodeAnalyze(kind string, payload any) ([]byte, error) {
 		if issues&diffImpactDispatch != 0 {
 			meta = append(meta, "unresolved_dispatch", "true")
 		}
+		if issues&diffImpactPending != 0 {
+			meta = append(meta, "pending", "true")
+		}
 		if issues.lowerBound() {
 			meta = append(meta, "lower_bound", "true")
 		} else if p.Target.Total == 0 {
