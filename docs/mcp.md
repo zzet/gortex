@@ -1064,7 +1064,7 @@ The in-graph coverage tools above (`analyze kind=coverage*`, `index_health` lang
 |------|-------------|
 | `scaffold` | Generate code, registration wiring, and test stubs from an example symbol |
 | `batch_edit` | Atomically apply `edit_symbol`, `edit_file`, `move_file`, and `delete_file` operations with durable rollback receipts |
-| `diff_context` | Git diff enriched with callers, callees, community, processes, per-file risk |
+| `diff_context` | Git diff enriched with callers, callees, community, processes, per-file risk. Implementation files come first. `generated_summary` counts generated files and symbols (including SQLx `.sqlx/query-*.json`) and reports `max_risk` across them. Unscored files rank above `LOW` but below `MEDIUM`. Follow `next_cursor` for generated details on separate pages. Totals include both groups. A generated-only diff shows details immediately. |
 | `prefetch_context` | Predict needed symbols from task description and recent activity. Accepts `max_bytes` / `max_tokens` budget caps |
 
 `review(operation:"diff_context")` shows unstaged changes by default. Supply `options.base_ref` to review `base_ref...HEAD` without working-tree changes. You can omit `source.scope` or set it to `compare`; combining a base ref with `unstaged`, `staged`, or `all` is an error. Explicit `compare` without a base ref uses `main`. Surrounding whitespace is trimmed; a blank ref is treated as omitted. Other scope values, including saved scope names, are rejected.
