@@ -2040,8 +2040,14 @@ func reportBatchConflictFiles(receipt *batchTransactionReceipt) {
 	receipt.Files = files
 	results := append([]batchEditResult(nil), receipt.Results...)
 	for i := range results {
-		if results[i].Status == "skipped" && written[results[i].FilePath] && (results[i].DestinationPath == "" || written[results[i].DestinationPath]) {
+		switch {
+		case written[results[i].FilePath] && (results[i].DestinationPath == "" || written[results[i].DestinationPath]):
+			// Also for the item the commit failed on: its Error still says what
+			// went wrong after the write.
 			results[i].Status = "applied"
+		case results[i].Status != "failed":
+			// A journal reloaded after a restart still says "validated".
+			results[i].Status = "skipped"
 		}
 	}
 	receipt.Results, receipt.Summary = results, batchSummary(results)

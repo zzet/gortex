@@ -271,19 +271,27 @@ func TestAtomicBatchCommitJournalWarningSurvivesPublication(t *testing.T) {
 
 func TestAtomicBatchRecoveryConflictRetainsBackup(t *testing.T) {
 	s := newAtomicBatchTestServer(t, mutationTestWatcher{})
-	path := writeAtomicBatchFixture(t, t.TempDir(), "target.txt", "old\n")
+	dir := t.TempDir()
+	path := writeAtomicBatchFixture(t, dir, "target.txt", "old\n")
+	written := writeAtomicBatchFixture(t, dir, "written.txt", "old\n")
 	transactionID := "recovery-conflict-backup"
-	prepareAtomicRecoveryFixture(t, s, transactionID, []string{path}, []string{"old\n"}, []string{"new\n"})
-	if err := durableAtomicWriteFile(path, []byte("external\n"), 0o644); err != nil {
-		t.Fatal(err)
+	prepareAtomicRecoveryFixture(t, s, transactionID, []string{path, written}, []string{"old\n", "old\n"}, []string{"new\n", "new\n"})
+	for target, content := range map[string]string{path: "external\n", written: "new\n"} {
+		if err := durableAtomicWriteFile(target, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
 	}
 
 	restarted := &Server{watcher: mutationTestWatcher{}, session: newSessionState()}
-	receipt, err := restarted.runBatchTransaction(context.Background(), []batchEditItem{atomicFileEdit(path, "old\n", "new\n")}, transactionID)
+	receipt, err := restarted.runBatchTransaction(context.Background(), []batchEditItem{
+		atomicFileEdit(path, "old\n", "new\n"), atomicFileEdit(written, "old\n", "new\n"),
+	}, transactionID)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if receipt.Status != "recovery_conflict" || receipt.DiskStatus != "conflict" || receipt.Files[0].OnDisk != "unknown" {
+	if receipt.Status != "recovery_conflict" || receipt.DiskStatus != "conflict" ||
+		receipt.Files[0].OnDisk != "unknown" || receipt.Results[0].Status != "skipped" ||
+		receipt.Files[1].OnDisk != "new" || receipt.Results[1].Status != "applied" {
 		t.Fatalf("receipt = %+v", receipt)
 	}
 	backupPath := filepath.Join(batchTransactionDir(transactionID), "before-0000.bin")

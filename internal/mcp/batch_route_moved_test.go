@@ -22,30 +22,12 @@ const movedRouteRefusal = "view_read_only: checkout mutation was not admitted; n
 // it installs. The client gets the refusal admission gives for that race, and
 // the identical request, transaction ID included, then commits.
 func TestBatchIsRefusedRetryablyWhenRouteMovesBeforeInstall(t *testing.T) {
-	t.Setenv("GORTEX_TOOLS", "facade-v1")
-	t.Setenv(batchTransactionDirEnv, filepath.Join(t.TempDir(), "transactions"))
-	f, publisher, prefix := newBasePublishingMutationFixture(t)
 	const id = "route-moved-before-install"
-	args := worktreeBatchArgs([]any{
-		map[string]any{"op": "edit_file", "path": "repo/edit.go", "old_string": "func New() {}", "new_string": "func BatchChanged() {}"},
-	}, id)
-
-	var admitted *batchTransactionState
-	f.srv.batchDurabilityOverride = &batchDurabilityOps{writeFile: func(path string, content []byte, mode os.FileMode) error {
-		if admitted == nil {
-			value, ok := f.srv.batchTransactions.Load(id)
-			require.True(t, ok, "the batch must be past admission")
-			admitted = value.(*batchTransactionState)
-			out := publisher.PublishRepo(t.Context(), prefix)
-			require.NoError(t, out.Err)
-			require.Positive(t, out.GenerationID)
-		}
-		return durableAtomicWriteFile(path, content, mode)
-	}}
+	f, args := baseMovesBeforeInstall(t, id)
+	args["require_complete"] = true // the routed path
 	index := checkoutMutationGit(t, f.worktree, "ls-files", "--stage")
 
 	refused := f.facade(t, f.worktree, "edit", args)
-	require.NotNil(t, admitted, "the route move was never injected")
 	require.True(t, refused.IsError, resultText(refused))
 	require.Contains(t, resultText(refused), movedRouteRefusal)
 	require.Contains(t, resultText(refused), "Wait for a fresh view and retry the Gortex edit")
@@ -67,6 +49,43 @@ func TestBatchIsRefusedRetryablyWhenRouteMovesBeforeInstall(t *testing.T) {
 	source, err = os.ReadFile(filepath.Join(f.worktree, "edit.go"))
 	require.NoError(t, err)
 	require.Equal(t, "package repo\n\nfunc BatchChanged() {}\n", string(source))
+}
+
+// A text-only batch reads no graph layer, so the same move cannot refuse it.
+func TestPhysicalBatchCommitsWhenBaseMovesBeforeInstall(t *testing.T) {
+	const id = "base-moved-before-install"
+	f, args := baseMovesBeforeInstall(t, id)
+	committed := f.facade(t, f.worktree, "edit", args)
+	require.False(t, committed.IsError, resultText(committed))
+	require.Equal(t, "committed", awaitWorktreeBatch(t, f, f.worktree, f.worktree, committed)["disk_status"])
+	source, err := os.ReadFile(filepath.Join(f.worktree, "edit.go"))
+	require.NoError(t, err)
+	require.Equal(t, "package repo\n\nfunc BatchChanged() {}\n", string(source))
+}
+
+// The primary's base publishes at the batch's first journal write, which is
+// after admission and before any file is installed.
+func baseMovesBeforeInstall(t *testing.T, id string) (*realCheckoutMutationFixture, map[string]any) {
+	t.Helper()
+	t.Setenv("GORTEX_TOOLS", "facade-v1")
+	t.Setenv(batchTransactionDirEnv, filepath.Join(t.TempDir(), "transactions"))
+	f, publisher, prefix := newBasePublishingMutationFixture(t)
+	moved := false
+	f.srv.batchDurabilityOverride = &batchDurabilityOps{writeFile: func(path string, content []byte, mode os.FileMode) error {
+		if !moved {
+			moved = true
+			_, admitted := f.srv.batchTransactions.Load(id)
+			require.True(t, admitted, "the batch must be past admission")
+			out := publisher.PublishRepo(t.Context(), prefix)
+			require.NoError(t, out.Err)
+			require.Positive(t, out.GenerationID)
+		}
+		return durableAtomicWriteFile(path, content, mode)
+	}}
+	t.Cleanup(func() { require.True(t, moved, "the base move was never injected") })
+	return f, worktreeBatchArgs([]any{
+		map[string]any{"op": "edit_file", "path": "repo/edit.go", "old_string": "func New() {}", "new_string": "func BatchChanged() {}"},
+	}, id)
 }
 
 func movedRouteBatch(t *testing.T, prepareErr error) (*Server, string, func(id string) (batchTransactionReceipt, error)) {

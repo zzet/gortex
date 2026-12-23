@@ -60,6 +60,27 @@ func firstBatchActivation(t *testing.T, f *realCheckoutMutationFixture) func() {
 	return gate.Open
 }
 
+// The batch is the first request after a restart, so nothing has activated the
+// worktree yet. It waits for the coordinator instead of answering "busy".
+func TestPhysicalBatchIsFirstRequestOnDormantWorktree(t *testing.T) {
+	for _, route := range []string{"cold", "active"} {
+		t.Run(route, func(t *testing.T) {
+			f := publicAdmissionFixture(t, "edit")
+			require.NoError(t, f.srv.lifecycle.Close())
+			open := startDormantPhysicalBatchRoute(t, f, route)
+			before, _, err := f.store.Catalog().GetCheckoutRoute(t.Context(), f.checkoutID)
+			require.NoError(t, err)
+			attempts := countPhysicalBatchAdmissions(f)
+			const id = "first-request"
+			written := f.facade(t, f.worktree, "edit", worktreeBatchArgs(worktreeBatchChanges("New"), id))
+			ticket := requirePendingBatchAdmission(t, f, written, id, before.DirtyGenerationID)
+			require.EqualValues(t, 1, attempts.Load())
+			open()
+			requirePublishedBatchAdmission(t, f, ticket)
+		})
+	}
+}
+
 func countPhysicalBatchAdmissions(f *realCheckoutMutationFixture) *atomic.Int32 {
 	var attempts atomic.Int32
 	f.srv.batchDurabilityOverride = &batchDurabilityOps{physicalStep: func(step, _ string) {
