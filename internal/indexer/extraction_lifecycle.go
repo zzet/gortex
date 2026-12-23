@@ -103,6 +103,7 @@ func (idx *Indexer) Close() {
 		return
 	}
 	idx.extractionLifecycle.closeAndWait()
+	idx.abandonParkedCatchup()
 	idx.releaseProjectedExtractions()
 	idx.closeParsePool()
 }

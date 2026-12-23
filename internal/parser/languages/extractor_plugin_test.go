@@ -113,6 +113,15 @@ func TestSubprocessExtractor_EmitsNodesAndEdges(t *testing.T) {
 	assert.Equal(t, graph.EdgeDefines, res.Edges[0].Kind)
 }
 
+func TestSubprocessExtractor_RecordsImportsUnderTheirFile(t *testing.T) {
+	ext := NewSubprocessExtractor(shFor(t, "ml", ".ml", "cat >/dev/null"), nil)
+	for kind, want := range map[string]string{"imports": "foo.ml", "calls": "other.ml"} {
+		edge := ext.toEdge("foo.ml", pluginEdge{From: "foo.ml::main", To: "bar.ml", Kind: kind, FilePath: "other.ml"})
+		require.NotNil(t, edge)
+		assert.Equal(t, want, edge.FilePath)
+	}
+}
+
 func TestSubprocessExtractor_SynthesizesMissingID(t *testing.T) {
 	const json = `{"nodes":[{"kind":"type","name":"Widget"}]}`
 	ext := NewSubprocessExtractor(shFor(t, "ml", ".ml", "cat >/dev/null; printf '%s' '"+json+"'"), nil)

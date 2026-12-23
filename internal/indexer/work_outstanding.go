@@ -290,10 +290,17 @@ func (mi *MultiIndexer) clearDeferredPassFor(owners []string, pass string) {
 		return
 	}
 	for _, prefix := range owners {
-		if err := ws.ClearRepoWorkPasses(prefix, graph.RepoWorkDeferredPasses, pass); err != nil {
-			mi.logger.Warn("indexer: clear deferred pass record failed",
-				zap.String("repo", prefix), zap.String("pass", pass), zap.Error(err))
+		clear := func() {
+			if err := ws.ClearRepoWorkPasses(prefix, graph.RepoWorkDeferredPasses, pass); err != nil {
+				mi.logger.Warn("indexer: clear deferred pass record failed",
+					zap.String("repo", prefix), zap.String("pass", pass), zap.Error(err))
+			}
 		}
+		if idx := mi.GetIndexer(prefix); idx != nil && pass == graph.DeferredPassResolve {
+			idx.keepCatchupRecord(clear)
+			continue
+		}
+		clear()
 	}
 }
 
