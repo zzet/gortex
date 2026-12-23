@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -153,4 +154,38 @@ func TestGoModuleChangeSurvivesAJoinedSave(t *testing.T) {
 	require.False(t, parked)
 	require.True(t, topology.changed)
 	require.Nil(t, topology.repoFrontier())
+}
+
+// A file can declare methods and no type. What it changes about them belongs
+// to a type declared in another file, whose hierarchy must follow.
+func TestMethodsOnlyFileUpdatesItsTypesHierarchy(t *testing.T) {
+	const add = "package sample\n\nfunc (b *Box) Area() int { return 2 }\n"
+	for name, tc := range map[string]struct{ before, after string }{
+		"adds a method":            {"package sample\n\nfunc (b *Box) Other() {}\n", add},
+		"changes a method's shape": {add, "package sample\n\nfunc (b *Box) Area(int) int { return 2 }\n"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			files := map[string]string{
+				"go.mod":   "module sample.test/sample\n",
+				"shape.go": "package sample\n\ntype Shape interface{ Area() int }\n\ntype Base struct{}\n\nfunc (Base) Area() int { return 0 }\n",
+				"box.go":   "package sample\n\ntype Box struct{ Base }\n\ntype Plain struct{}\n",
+				"area.go":  tc.before,
+			}
+			f := newCatchupCarryFixture(t, files)
+			files["area.go"] = tc.after
+			path := filepath.Join(f.root, "area.go")
+			require.NoError(t, os.WriteFile(path, []byte(tc.after), 0600))
+			_, err := f.mi.incrementalReindexRepoRawMode("repo", []string{path}, f.watcher.pointRelationsMode(path, 0, nil))
+			require.NoError(t, err)
+			hierarchy := func(g graph.Store) (out []string) {
+				for _, edge := range allEdges(g) {
+					if strings.Contains(edge, " -implements-> ") || strings.Contains(edge, " -overrides-> ") {
+						out = append(out, edge)
+					}
+				}
+				return out
+			}
+			require.Equal(t, hierarchy(newCatchupCarryFixture(t, files).store), hierarchy(f.store))
+		})
+	}
 }

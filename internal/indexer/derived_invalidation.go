@@ -103,6 +103,9 @@ func hierarchyUnchangedByBoth(first, second DerivedInvalidationPlan) []string {
 // changed: a save that changed nothing a family reads relies on prior to put
 // that family's rows back. Without a prior for all the files (a retry or a
 // later save joined the mutation), the families are derived in full.
+//
+// It also names the types whose hierarchy the files' methods belong to: a
+// type can be declared in a file the mutation never touched.
 func (p DerivedInvalidationPlan) rederiveUncovered(g graph.Store, prior *capabilityPrior) DerivedInvalidationPlan {
 	if len(p.structuralFiles) == 0 {
 		return p
@@ -111,12 +114,10 @@ func (p DerivedInvalidationPlan) rederiveUncovered(g graph.Store, prior *capabil
 	if !covered {
 		p.Flags |= DerivedInvalidatesRuntime
 	}
-	if covered && (p.hierarchyUnchanged() || p.Flags.Has(DerivedInvalidatesDeclarations) || len(prior.hierarchy) == 0) {
+	if covered && (p.hierarchyUnchanged() || !p.Flags.Has(DerivedInvalidatesDeclarations) && len(prior.hierarchy) == 0) {
 		return p
 	}
 	p.Flags |= DerivedInvalidatesDeclarations
-	// A method's overrides row is recorded at the method, whose type can be
-	// declared in another file.
 	var methods []string
 	for _, nodes := range g.GetFileNodesByPaths(p.structuralFiles) {
 		for _, node := range nodes {
