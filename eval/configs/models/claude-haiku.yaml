@@ -1,8 +1,8 @@
-# Claude Haiku 3.5 — fast, cheap, good baseline
+# Claude Haiku 4.5 — fast, cheap, good baseline
 # Via Anthropic directly (set ANTHROPIC_API_KEY in .env)
-# For OpenRouter, change to: openrouter/anthropic/claude-3.5-haiku
+# For OpenRouter, change to: openrouter/anthropic/claude-haiku-4.5
 model:
-  model_name: 'anthropic/claude-3-5-haiku-20241022'
+  model_name: 'anthropic/claude-haiku-4-5-20251001'
   cost_tracking: 'ignore_errors'
   model_kwargs:
     max_tokens: 8192
