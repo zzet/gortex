@@ -16,20 +16,28 @@ import (
 )
 
 // detachedDataflowTree has a file whose dataflow edges touch no node of its
-// own: a field and a function of types.go feed each other in use.go.
+// own: a field and a function of types.go feed each other in use.go. Bump's
+// argument starts at a placeholder, which is no node at all, and the save
+// itself binds the start of Pass's argument.
 func detachedDataflowTree() map[string]string {
 	return map[string]string{
 		"go.mod":     "module example.com/detached\n\ngo 1.22\n",
-		"a/types.go": "package a\n\ntype Node struct {\n\tID    string\n\tAlias string\n}\n\nvar Last string\n\nfunc Prefix(id string) string {\n\treturn id\n}\n",
+		"a/types.go": "package a\n\ntype Node struct {\n\tID    string\n\tAlias string\n}\n\nvar Last string\n\nfunc Prefix(id string) string {\n\treturn id\n}\n\ntype Box struct{ n int }\n\nfunc (b *Box) Set(v int) {\n\tb.n = v\n}\n",
 		"a/use.go":   detachedDataflowUse(0),
 		"a/other.go": "package a\n\nfunc Other(n *Node) string {\n\treturn Prefix(n.Alias)\n}\n",
 	}
 }
 
-// detachedDataflowUse is use.go with its statements lines further down.
+// detachedDataflowUse is use.go with its statements lines further down. Its
+// functions are too short for a clone signature, which a layer does not compute.
 func detachedDataflowUse(lines int) string {
-	return "package a\n\nfunc Use(n *Node) string {\n" + strings.Repeat("\t// moved\n", lines) +
-		"\tLast = Prefix(n.ID)\n\tn.Alias = Prefix(n.Alias)\n\tp := Prefix(n.ID)\n\t_ = len(p)\n\treturn n.ID\n}\n"
+	return "package a\n\nfunc Use(n *Node) {\n" + strings.Repeat("\t// moved\n", lines) +
+		"\tLast = Prefix(n.ID)\n}\n\n" +
+		"func Pair(n *Node) {\n\tn.ID, n.Alias = Prefix(n.ID), Prefix(n.Alias)\n}\n\n" +
+		"func Again(n *Node) {\n\tn.Alias = Prefix(n.Alias)\n}\n\n" +
+		"func Bump(b *Box) {\n\tb.Set(b.n + 1)\n}\n\n" +
+		"func Twice(v int) int {\n\treturn v * 2\n}\n\nfunc Apply(f func(int) int) {}\n\nfunc Pass() {\n\tApply(Twice)\n}\n\n" +
+		"func Local(n *Node) string {\n\tp := Prefix(n.ID)\n\t_ = len(p)\n\treturn n.ID\n}\n"
 }
 
 // detachedDataflowRows renders the dataflow edges of r, and the kinds of
@@ -61,11 +69,12 @@ func TestSavesReplaceDataflowEdgesBetweenOtherFiles(t *testing.T) {
 	both := []string{use, "a/other.go"}
 	steps := []struct {
 		name  string
-		paths []string
-		use   string // "" removes the file
+		paths []string // none takes the single-file fallback of a save
+		use   string   // "" removes the file
 	}{
 		{"moved", []string{use}, detachedDataflowUse(1)},
 		{"moved again", []string{use}, detachedDataflowUse(3)},
+		{"fallback", nil, detachedDataflowUse(4)},
 		{"batch", both, detachedDataflowUse(2)},
 		{"back", []string{use}, detachedDataflowUse(0)},
 		{"deleted", []string{use}, ""},
@@ -93,6 +102,11 @@ func TestSavesReplaceDataflowEdgesBetweenOtherFiles(t *testing.T) {
 					t.Errorf("the fixture has no %s edge between other files: %v", kind, detached)
 				}
 			}
+			if !slices.ContainsFunc(store.AllEdges(), func(e *graph.Edge) bool {
+				return e.Kind == graph.EdgeArgOf && store.GetNode(e.From) == nil && strings.HasSuffix(e.To, "Box.Set#param:v")
+			}) {
+				t.Error("the fixture has no argument that starts at a placeholder and reaches a method's parameter")
+			}
 			foreign := &graph.Edge{
 				From: builderGraphPath(builderRepoPrefix, "a/types.go"), To: builderGraphPath(builderRepoPrefix, "a/other.go"),
 				Kind: graph.EdgeCoChange, FilePath: builderGraphPath(builderRepoPrefix, use), Origin: graph.OriginASTInferred,
@@ -112,7 +126,12 @@ func TestSavesReplaceDataflowEdgesBetweenOtherFiles(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				if _, err := idx.IncrementalReindexPaths(dir, step.paths); err != nil {
+				if len(step.paths) == 0 {
+					err = idx.indexFile(full, true)
+				} else {
+					_, err = idx.IncrementalReindexPaths(dir, step.paths)
+				}
+				if err != nil {
 					t.Fatalf("%s: %v", step.name, err)
 				}
 				clean := builderOpenStore(t, "clean")

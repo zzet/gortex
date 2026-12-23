@@ -2562,8 +2562,9 @@ func evictFilesBatched(g graph.Store, paths []string) (int, int) {
 // It runs after the eviction, when the paths are covered, so a writer that
 // tracks ownership by recording file owns these rows.
 func evictDetachedRecordedEdges(g graph.Store, paths []string) int {
+	recorded, _ := graph.EdgesRecordedAt(g, paths)
 	var doomed []*graph.Edge
-	for _, edge := range recordedEdgesAt(g, paths) {
+	for _, edge := range recorded {
 		if edge != nil && (graph.IsDataflowKind(edge.Kind) || strings.Contains(edge.From, graph.UnresolvedMarker) || graph.IsStub(edge.From)) {
 			doomed = append(doomed, edge)
 		}
@@ -2572,26 +2573,6 @@ func evictDetachedRecordedEdges(g graph.Store, paths []string) int {
 		return 0
 	}
 	return graph.RemoveEdgesExact(g, doomed)
-}
-
-// recordedEdgesAt reads the edges recorded in paths. The in-memory graph has
-// no index by recording file, so there it scans the dataflow edges only. Any
-// other store without the reader yields nothing.
-func recordedEdgesAt(g graph.Store, paths []string) []*graph.Edge {
-	if reader, ok := graph.RecordedEdgesOf(g); ok {
-		return reader.RecordedEdgesAt(paths)
-	}
-	memory, ok := g.(*graph.Graph)
-	if !ok {
-		return nil
-	}
-	var out []*graph.Edge
-	for edge := range memory.EdgesByKinds([]graph.EdgeKind{graph.EdgeArgOf, graph.EdgeValueFlow, graph.EdgeReturnsTo}) {
-		if slices.Contains(paths, edge.FilePath) {
-			out = append(out, edge)
-		}
-	}
-	return out
 }
 
 // deleteStaleSymbolFTS leaves surviving documents for the upsert to compare
@@ -2909,35 +2890,8 @@ func (idx *Indexer) materializeDataflowParamsForFiles(graphPaths []string) {
 	for start := 0; start < len(graphPaths); start += deletedBatchFiles {
 		end := min(start+deletedBatchFiles, len(graphPaths))
 		paths := graphPaths[start:end]
-		nodesByFile := idx.graph.GetFileNodesByPaths(paths)
-		legs.lap("file_nodes")
-		fromSet := make(map[string]struct{})
-		fileSet := make(map[string]struct{}, len(paths))
-		for _, graphPath := range paths {
-			fileSet[graphPath] = struct{}{}
-			for _, node := range nodesByFile[graphPath] {
-				if node != nil && node.ID != "" {
-					fromSet[node.ID] = struct{}{}
-				}
-			}
-		}
-		froms := make([]string, 0, len(fromSet))
-		for id := range fromSet {
-			froms = append(froms, id)
-		}
-		var edges []*graph.Edge
-		outgoing := idx.graph.GetOutEdgesByNodeIDs(froms)
+		edges := callDataflowEdgesAt(idx.graph, paths)
 		legs.lap("out_edges")
-		for _, rows := range outgoing {
-			for _, edge := range rows {
-				if edge == nil || (edge.Kind != graph.EdgeArgOf && edge.Kind != graph.EdgeReturnsTo) {
-					continue
-				}
-				if _, changedFile := fileSet[edge.FilePath]; changedFile {
-					edges = append(edges, edge)
-				}
-			}
-		}
 		rewriteDataflowBatchLegs(idx.graph, edges, legs, idx.dataflowParams)
 	}
 }
