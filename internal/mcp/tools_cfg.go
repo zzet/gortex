@@ -98,7 +98,7 @@ func (s *Server) handleGetCFG(ctx context.Context, req mcp.CallToolRequest) (*mc
 			return s.metadataReadError(ctx, req, err), nil
 		}
 	}
-	id := s.resolveSymbolID(ctx, preID)
+	id := s.resolveSymbolID(ctx, rawID)
 
 	sc, buildErr := s.buildSymbolCFG(ctx, id)
 	if buildErr != nil {

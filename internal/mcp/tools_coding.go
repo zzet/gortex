@@ -934,7 +934,7 @@ func (s *Server) handleGetSymbolSource(ctx context.Context, req mcp.CallToolRequ
 				return s.metadataReadError(ctx, req, err), nil
 			}
 		}
-		id = s.resolveSymbolID(ctx, id)
+		id, _ = s.lookupSymbolID(ctx, rawID)
 		node = s.engineFor(ctx).GetSymbol(id)
 	}
 	if node == nil || !s.nodeInSessionScope(ctx, node) {
@@ -1320,9 +1320,8 @@ func (s *Server) handleBatchSymbols(ctx context.Context, req mcp.CallToolRequest
 
 	var files []string
 	seenFiles := make(map[string]bool, len(ids))
-	for i, id := range ids {
-		var diskFile string
-		ids[i], diskFile = s.projectionTarget(ctx, id)
+	for _, id := range ids {
+		_, diskFile := s.projectionTarget(ctx, id)
 		if diskFile != "" && !seenFiles[diskFile] {
 			seenFiles[diskFile] = true
 			files = append(files, diskFile)
@@ -1339,7 +1338,7 @@ func (s *Server) handleBatchSymbols(ctx context.Context, req mcp.CallToolRequest
 		}
 	}
 	for i, id := range ids {
-		ids[i] = s.resolveSymbolID(ctx, id)
+		ids[i], _ = s.lookupSymbolID(ctx, id)
 	}
 
 	includeSource := false
@@ -2952,9 +2951,9 @@ func hasIdentifierShape(w string) bool {
 }
 
 func (s *Server) handleRenameSymbol(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-	id, err := s.symbolIDArg(ctx, req)
+	id, err := s.editedSymbolIDArg(ctx, req)
 	if err != nil {
-		return mcp.NewToolResultError("id is required"), nil
+		return mcp.NewToolResultError(err.Error()), nil
 	}
 	newName, err := req.RequireString("new_name")
 	if err != nil {
@@ -3327,12 +3326,14 @@ func (s *Server) handleEditSymbol(ctx context.Context, req mcp.CallToolRequest) 
 		err   error
 	)
 	if physicalView != nil {
-		rawID, err = req.RequireString("id")
+		if rawID, err = req.RequireString("id"); err != nil {
+			err = errors.New("id is required")
+		}
 	} else {
-		id, err = s.symbolIDArg(ctx, req)
+		id, err = s.editedSymbolIDArg(ctx, req)
 	}
 	if err != nil {
-		return mcp.NewToolResultError("id is required"), nil
+		return mcp.NewToolResultError(err.Error()), nil
 	}
 	oldSource, err := req.RequireString("old_source")
 	if err != nil {
@@ -3365,7 +3366,7 @@ func (s *Server) handleEditSymbol(ctx context.Context, req mcp.CallToolRequest) 
 	)
 	if physicalView != nil {
 		var pathErr error
-		target, pathErr = s.resolvePhysicalSymbolPath(ctx, physicalView, rawID)
+		target, pathErr = s.selectPhysicalSymbolPath(ctx, physicalView, rawID)
 		if pathErr != nil {
 			if errors.Is(pathErr, errPhysicalSymbolNotFound) {
 				return mcp.NewToolResultError("symbol not found: " + rawID), nil
@@ -3467,7 +3468,10 @@ func (s *Server) handleEditSymbol(ctx context.Context, req mcp.CallToolRequest) 
 		}
 		if verifyErr != nil {
 			if errors.Is(verifyErr, errPhysicalSymbolNotFound) {
-				return mcp.NewToolResultError("symbol not found: " + id), nil
+				return mcp.NewToolResultError("symbol not found: " + id + s.physicalFolderHint(ctx, physicalView, rawID)), nil
+			}
+			if errors.Is(verifyErr, errSymbolRemoved) {
+				return mcp.NewToolResultError(verifyErr.Error() + s.physicalFolderHint(ctx, physicalView, rawID)), nil
 			}
 			return mcp.NewToolResultError(verifyErr.Error()), nil
 		}
