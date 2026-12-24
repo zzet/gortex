@@ -73,6 +73,24 @@ func TestReposFamiliesRendersTheListing(t *testing.T) {
 	require.Contains(t, out, "view   git_ref:refs/heads/main")
 }
 
+func TestReposFamiliesTellsAPrimaryElsewhereFromNone(t *testing.T) {
+	stubCheckoutsTool(t, func(string, string, map[string]any) (json.RawMessage, error) {
+		return json.RawMessage(`{"families":[
+			{"family_id":"family-1","state":"family_ready","primary_epoch":1,"primary_in_other_workspace":true},
+			{"family_id":"family-2","state":"family_ready","primary_epoch":0}]}`), nil
+	})
+
+	cmd, buf := newCheckoutsTestCmd(t)
+	require.NoError(t, runReposFamilies(cmd, nil))
+	require.Equal(t, `family family-1  family_ready  ()
+  primary: (in another workspace)  epoch 1
+  to see it, run `+"`gortex repos families --index <path of the primary checkout>`"+`
+
+family family-2  family_ready  ()
+  primary: (none)  epoch 0
+`, buf.String())
+}
+
 func TestReposFamiliesRendersTheHeadOfEachCheckout(t *testing.T) {
 	cases := []struct {
 		name     string
