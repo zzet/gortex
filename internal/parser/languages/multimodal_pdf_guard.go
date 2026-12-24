@@ -66,8 +66,13 @@ func pdfStreamEnds(v pdf.Value) (ends bool) {
 // Only the lexer and object syntax are followed; an operator that would panic
 // (`end` without `begin`, say) is not, which can only leave out a stream that
 // would have stopped early anyway.
-func pdfInterpretEnds(r io.Reader) (ends bool) {
-	s := &pdfStreamScan{r: bufio.NewReaderSize(r, 32<<10)}
+func pdfInterpretEnds(r io.Reader) bool {
+	return pdfInterpretEndsWithin(r, pdfStreamScanMaxBytes)
+}
+
+// pdfInterpretEndsWithin is pdfInterpretEnds with a bound of maxBytes.
+func pdfInterpretEndsWithin(r io.Reader, maxBytes int64) (ends bool) {
+	s := &pdfStreamScan{r: bufio.NewReaderSize(r, 32<<10), max: maxBytes}
 	defer func() {
 		if rec := recover(); rec != nil {
 			result, ok := rec.(pdfScanResult)
@@ -137,13 +142,14 @@ const (
 type pdfStreamScan struct {
 	r    *bufio.Reader
 	n    int64
+	max  int64 // bytes read before the stream counts as one that would not end
 	eof  bool
 	read bool   // the last readByte returned a byte of the data
 	word []byte // scratch for keyword
 }
 
 func (s *pdfStreamScan) readByte() byte {
-	if s.n >= pdfStreamScanMaxBytes {
+	if s.n >= s.max {
 		panic(pdfScanLoops)
 	}
 	c, err := s.r.ReadByte()

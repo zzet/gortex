@@ -18,13 +18,17 @@ import (
 // bugs pinned here are loops that never end.
 func withinTime[T any](t *testing.T, f func() T) T {
 	t.Helper()
+	limit := 10 * time.Second
+	if raceDetectorOn {
+		limit = time.Minute // the race detector slows the byte-by-byte scan about tenfold
+	}
 	done := make(chan T, 1)
 	go func() { done <- f() }()
 	select {
 	case v := <-done:
 		return v
-	case <-time.After(10 * time.Second):
-		t.Fatal("did not return within 10s")
+	case <-time.After(limit):
+		t.Fatalf("did not return within %v", limit)
 		panic("unreachable")
 	}
 }
@@ -86,15 +90,17 @@ func TestPDFInterpretEndsIsCheapOnALargeNormalPage(t *testing.T) {
 	if testing.Short() {
 		t.Skip("timing check skipped under -short")
 	}
+	size, limit := 5<<20, time.Second
+	if raceDetectorOn {
+		// The race detector slows every byte about tenfold, so a smaller
+		// page keeps the same check.
+		size, limit = 1<<20, 2*time.Second
+	}
 	var b strings.Builder
-	for b.Len() < 5<<20 {
+	for b.Len() < size {
 		b.WriteString("BT /F1 10 Tf 72 700 Td [(Hello) -250 (world)] TJ (and more) Tj ET 0.5 0 0 RG 10 10 m 20 20 l S\n")
 	}
 	content := b.String()
-	limit := time.Second
-	if raceDetectorOn {
-		limit = 10 * time.Second // the race detector slows every byte
-	}
 	start := time.Now()
 	require.True(t, pdfInterpretEnds(strings.NewReader(content)))
 	took := time.Since(start)
@@ -103,10 +109,13 @@ func TestPDFInterpretEndsIsCheapOnALargeNormalPage(t *testing.T) {
 }
 
 func TestPDFInterpretEndsBoundsTheBytesRead(t *testing.T) {
+	// The real bound is pdfStreamScanMaxBytes; a smaller one keeps the test
+	// short, the race detector's slowdown included.
+	const bound = 1 << 20
 	r := &countingReader{r: spaces{}}
-	got := withinTime(t, func() bool { return pdfInterpretEnds(r) })
+	got := withinTime(t, func() bool { return pdfInterpretEndsWithin(r, bound) })
 	require.False(t, got, "a stream over the bound is left out")
-	require.LessOrEqual(t, r.n, int64(pdfStreamScanMaxBytes+64<<10))
+	require.LessOrEqual(t, r.n, int64(bound+64<<10))
 }
 
 type countingReader struct {
