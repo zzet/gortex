@@ -14,9 +14,9 @@ import (
 const edgesByKindHint = ` INDEXED BY ` + edgesByKindIndexName
 
 // edgesByFromHint, edgesByToHint and edgesByFileHint name the index that finds
-// edges by source, target or file, in the statements of a save. After the
-// statistics were measured in a small store the planner otherwise reads every
-// edge, however large the store has grown: the generation in
+// edges by source, target or file, in the statements of a save and in the list of
+// unused symbols. After the statistics were measured in a small store the planner
+// otherwise reads every edge, however large the store has grown: the generation in
 // edges_by_from_line_kind, which holds the whole identity of an edge, or in
 // edges_by_generation, or the table itself.
 const (

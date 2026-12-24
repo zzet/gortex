@@ -131,9 +131,9 @@ func TestSaveFindsItsEdgesByIndexInAStoreMeasuredWhileSmall(t *testing.T) {
 }
 
 // With the statistics of a project of a few functions, more statements read the
-// whole generation, those of the receivers once for every edge they were given.
-// With those of about a hundred functions, the edges that leave a file are found
-// by reading the whole table.
+// whole generation, those of the receivers once for every edge they were given and
+// the list of unused symbols once for every symbol. With those of about a hundred
+// functions, the edges that leave a file are found by reading the whole table.
 func TestSaveFindsItsEdgesByIndexInAStoreMeasuredWithAFewFunctions(t *testing.T) {
 	nodes, edges := saveEdgeProject()
 	inBothIndexOrders(t, nodes, edges, func(t *testing.T, s *Store, bulk bool) {
@@ -159,6 +159,9 @@ func TestSaveFindsItsEdgesByIndexInAStoreMeasuredWithAFewFunctions(t *testing.T)
 				{"edges recorded in saved files", detached, "SEARCH edges USING INDEX edges_by_file (view_gen=? AND file_key=?", few},
 				{"edges of saved files between repositories", betweenRepositories, "SEARCH e USING COVERING INDEX edges_by_file (view_gen=? AND file_key=?", few},
 				{"importers of a file", fileImportersSQL, "SEARCH e USING INDEX edges_by_to (view_gen=? AND to_key=?", few},
+				{"unused symbols", deadCodeVerdictPageSQL(0), "SEARCH e USING INDEX edges_by_to (view_gen=? AND to_key=?", few},
+				{"symbols without an edge of one kind", deadCodeVerdictPageSQL(1), "SEARCH e USING INDEX edges_by_to (view_gen=? AND to_key=?", few},
+				{"unused symbols of a repository", deadCodeScopedVerdictPageSQL(0), "SEARCH e USING INDEX edges_by_to (view_gen=? AND to_key=?", few},
 				{"edges leaving saved files", replacedEdgesSQL(outgoingEdges(savedFilesNodesSQL)), "SEARCH edges USING INDEX edges_by_from_line_kind (view_gen=? AND from_key=?", hundred},
 				{"removal of the edges leaving a file", incidentEdgesDeleteSQL("from_key", savedFilesNodeKeysSQL, ` AND view_gen = ?`), "SEARCH edges USING COVERING INDEX edges_by_from_line_kind (view_gen=? AND from_key=?", hundred},
 			} {
@@ -172,12 +175,16 @@ func TestSaveFindsItsEdgesByIndexInAStoreMeasuredWithAFewFunctions(t *testing.T)
 	})
 }
 
-// A bulk window drops both indexes. A save in it does the same work without them.
+// A bulk window drops both indexes. A save in it does the same work without them,
+// and the list of unused symbols is the same.
 func TestSaveGivesTheSameResultWithoutTheEdgeIndexes(t *testing.T) {
 	run := func(drop, replace bool) []string {
 		s := saveEdgeStore(t)
 		require.NoError(t, s.AddBatchChecked(
-			[]*graph.Node{{ID: "q/d.go::F", Kind: graph.KindFunction, Name: "Fd", FilePath: "q/d.go", RepoPrefix: "q"}},
+			[]*graph.Node{
+				{ID: "q/d.go::F", Kind: graph.KindFunction, Name: "Fd", FilePath: "q/d.go", RepoPrefix: "q"},
+				{ID: "q/d.go::Unused", Kind: graph.KindFunction, Name: "Unused", FilePath: "q/d.go", RepoPrefix: "q"},
+			},
 			[]*graph.Edge{
 				{From: "r/a.go::F", To: "q/d.go::F", Kind: graph.EdgeCalls, FilePath: "r/a.go", Line: 40},
 				{From: "r/b.go::F", To: "q/d.go::F", Kind: graph.EdgeImports, FilePath: "r/b.go", Line: 41},
@@ -200,6 +207,13 @@ func TestSaveGivesTheSameResultWithoutTheEdgeIndexes(t *testing.T) {
 		pairs, err := s.RepoCouplingPairsForFiles(t.Context(), []string{"r/a.go"})
 		require.NoError(t, err)
 		out = append(out, fmt.Sprint("joined repositories ", pairs))
+		for _, repos := range [][]string{nil, {"q"}} {
+			unused, err := s.DeadCodeCandidatesInReposContext(t.Context(), []graph.NodeKind{graph.KindFunction}, nil, repos)
+			require.NoError(t, err)
+			for _, n := range unused {
+				out = append(out, fmt.Sprint("unused in ", repos, " ", n.ID))
+			}
+		}
 		slices.Sort(out)
 		if replace {
 			owners, err := s.ReplaceContractOwners(graph.ContractOwnerReplacement{RepoPrefix: "r", FilePaths: []string{"r/a.go", "r/b.go"}, TouchedNodeIDs: []string{"api"}})
@@ -218,7 +232,7 @@ func TestSaveGivesTheSameResultWithoutTheEdgeIndexes(t *testing.T) {
 		return out
 	}
 	with := run(false, true)
-	require.Subset(t, with, []string{"owner edges and nodes removed 3 1", "between repositories r/a.go::F q/d.go::F", "importer r/b.go", "joined repositories [[r q]]"})
+	require.Subset(t, with, []string{"owner edges and nodes removed 3 1", "between repositories r/a.go::F q/d.go::F", "importer r/b.go", "joined repositories [[r q]]", "unused in [] q/d.go::Unused", "unused in [q] q/d.go::Unused"})
 	require.NotContains(t, with, "r/b.go::F arg_of unresolved::gone", "recorded in the replaced file only")
 	require.Equal(t, with, run(true, true))
 	require.Equal(t, run(false, false), run(true, false), "a file that still owns the contract")

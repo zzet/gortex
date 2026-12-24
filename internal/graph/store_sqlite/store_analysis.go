@@ -127,9 +127,9 @@ func deadCodeVerdictPageSQL(allowedEdgeKinds int) string {
 }
 
 func deadCodeIncomingProbeSQL(allowedEdgeKinds int) string {
-	probe := `NOT EXISTS (SELECT 1 FROM edges e WHERE e.to_key = (SELECT key FROM symbol_ids WHERE text = n.id) AND e.view_gen = n.view_gen` + deadCodeNotOwnBindingSQL + `)`
+	probe := `NOT EXISTS (SELECT 1 FROM edges e` + edgesByToHint + ` WHERE e.to_key = (SELECT key FROM symbol_ids WHERE text = n.id) AND e.view_gen = n.view_gen` + deadCodeNotOwnBindingSQL + `)`
 	if allowedEdgeKinds > 0 {
-		probe = `NOT EXISTS (SELECT 1 FROM edges e WHERE e.to_key = (SELECT key FROM symbol_ids WHERE text = n.id) AND e.kind IN (` + inPlaceholders(allowedEdgeKinds) + `) AND e.view_gen = n.view_gen` + deadCodeNotOwnBindingSQL + `)`
+		probe = `NOT EXISTS (SELECT 1 FROM edges e` + edgesByToHint + ` WHERE e.to_key = (SELECT key FROM symbol_ids WHERE text = n.id) AND e.kind IN (` + inPlaceholders(allowedEdgeKinds) + `) AND e.view_gen = n.view_gen` + deadCodeNotOwnBindingSQL + `)`
 	}
 	return probe
 }
