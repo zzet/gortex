@@ -681,6 +681,19 @@ func (s *Server) guardResolvedPathWithinRepo(ctx context.Context, requestedPath,
 	return s.guardResolvedPathWithinRoots(ctx, roots, known, requestedPath, resolvedPath)
 }
 
+// guardRepoRootsForWalk resolves the tracked and routed root set once per
+// read-only authorization pass. A nil walk keeps the fresh per-check lookup.
+func (s *Server) guardRepoRootsForWalk(ctx context.Context, walk *gitMetadataWalk) ([]string, bool) {
+	if walk != nil && walk.guardReady {
+		return walk.guardRoots, walk.guardKnown
+	}
+	roots, known := s.guardRepoRootSet(ctx)
+	if walk != nil {
+		walk.guardRoots, walk.guardKnown, walk.guardReady = roots, known, true
+	}
+	return roots, known
+}
+
 // guardResolvedPathWithinRoots is guardResolvedPathWithinRepo against an
 // already-resolved guardRepoRootSet result.
 func (s *Server) guardResolvedPathWithinRoots(ctx context.Context, roots []string, known bool, requestedPath, resolvedPath string) error {

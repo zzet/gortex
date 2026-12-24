@@ -195,7 +195,11 @@ func TestRefViewRefusesWrites(t *testing.T) {
 	stack := newRefStack(t)
 	for _, tool := range []string{"edit_file", "write_file", "rename_symbol", "batch_edit"} {
 		t.Run(tool, func(t *testing.T) {
-			res, err := stack.call(t, tool, refSelector("git_ref", "refs/heads/feature"), nil,
+			var args map[string]any
+			if tool == "batch_edit" {
+				args = map[string]any{"edits": worktreeBatchChanges("New")}
+			}
+			res, err := stack.call(t, tool, refSelector("git_ref", "refs/heads/feature"), args,
 				func(context.Context, mcplib.CallToolRequest) (*mcplib.CallToolResult, error) {
 					return mcplib.NewToolResultText(`{"wrote":true}`), nil
 				})

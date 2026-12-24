@@ -32,19 +32,29 @@ func (s *Server) stagePhysicalFiles(ctx context.Context, r batchTransactionRecei
 			}
 		}
 	}()
+	var reserveDirs physicalBatchDirCache
 	for i, f := range files {
 		if err := ctx.Err(); err != nil {
+			reserveDirs.close()
 			return err
 		}
-		if err := s.guardPhysicalBatchPath(ctx, f.Path); err != nil {
+		if err := s.guardPhysicalBatchPath(ctx, f.Path, nil); err != nil {
+			reserveDirs.close()
 			return physicalConflict(err)
 		}
-		stage, handle, err := reservePhysicalBatchStage(f.Path, p.Entries[i].Original.Parent, p.Reservations[i].Name, f.Mode)
+		dir, err := reserveDirs.open(f.Path, p.Entries[i].Original.Parent)
 		if err != nil {
+			reserveDirs.close()
+			return err
+		}
+		stage, handle, err := reservePhysicalBatchStageIn(dir, f.Path, p.Entries[i].Original.Parent, p.Reservations[i].Name, f.Mode)
+		if err != nil {
+			reserveDirs.close()
 			return err
 		}
 		p.Reservations[i], handles[i] = stage, handle
 	}
+	reserveDirs.close()
 	if err := s.persistBatchJournal(r, p); err != nil {
 		return err
 	}
@@ -56,6 +66,8 @@ func (s *Server) stagePhysicalFiles(ctx context.Context, r batchTransactionRecei
 	if err := p.validateLease(ctx); err != nil {
 		return err
 	}
+	var fillDirs physicalBatchDirCache
+	defer fillDirs.close()
 	for i, f := range files {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -64,10 +76,19 @@ func (s *Server) stagePhysicalFiles(ctx context.Context, r batchTransactionRecei
 		if err != nil {
 			return err
 		}
-		if err := s.guardPhysicalBatchPath(ctx, f.Path); err != nil {
+		// The reservation proves ownership, not that Git still permits the
+		// write. Its config can name the target or the stage since creation.
+		if err := s.guardPhysicalBatchPath(ctx, f.Path, nil); err != nil {
 			return physicalConflict(err)
 		}
-		err = fillPhysicalBatchStage(f.Path, p.Entries[i].Original.Parent, p.Reservations[i], handles[i], data, f.Mode)
+		if err := guardGitMetadataMutation(ctx, filepath.Join(filepath.Dir(f.Path), p.Reservations[i].Name)); err != nil {
+			return physicalConflict(err)
+		}
+		dir, err := fillDirs.open(f.Path, p.Entries[i].Original.Parent)
+		if err != nil {
+			return err
+		}
+		err = fillPhysicalBatchStageIn(dir, p.Entries[i].Original.Parent, p.Reservations[i], handles[i], data, f.Mode)
 		closeErr := handles[i].Close()
 		handles[i] = nil
 		if err != nil || closeErr != nil {
@@ -75,6 +96,7 @@ func (s *Server) stagePhysicalFiles(ctx context.Context, r batchTransactionRecei
 		}
 		s.physicalStep(staged, f.Path)
 	}
+	fillDirs.close()
 	return s.syncBatchDirectories(batchFileDirectories(files)...)
 }
 

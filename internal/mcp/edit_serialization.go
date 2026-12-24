@@ -228,6 +228,7 @@ func acquireMutationPathKey(ctx context.Context, path string) (func(), error) {
 // order prevents deadlock between overlapping batches; cancellation while
 // waiting releases every previously acquired path in reverse order.
 func acquireMutationPaths(ctx context.Context, paths []string) (context.Context, func(), error) {
+	var walk gitMetadataWalk
 	unique := make(map[string]struct{}, len(paths))
 	ordered := make([]string, 0, len(paths))
 	for _, path := range paths {
@@ -236,7 +237,7 @@ func acquireMutationPaths(ctx context.Context, paths []string) (context.Context,
 		// Every source mutation is admitted here (commitFileMutation refuses
 		// an unadmitted path), which makes this the choke point for the Git
 		// metadata refusal as well.
-		if err := guardGitMetadataMutation(ctx, path); err != nil {
+		if err := guardGitMetadataMutationWalk(ctx, path, &walk); err != nil {
 			return ctx, nil, err
 		}
 		if err := guardCheckoutMutationPath(ctx, path); err != nil {

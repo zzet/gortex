@@ -122,6 +122,16 @@ func (a *buildAttempt) promotedLocked(cause string, at time.Time) {
 	a.request.PromotedAtUnixMS = at.UnixMilli()
 }
 
+// promotedBy names the demand that last promoted the attempt, or "".
+func (a *buildAttempt) promotedBy() string {
+	if a == nil {
+		return ""
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.request.PromotedBy
+}
+
 func (g *ViewBuildGate) grantedLocked(a *buildAttempt) {
 	g.activeAttempt = a
 	// A detached import can reacquire the lane within the same cycle.

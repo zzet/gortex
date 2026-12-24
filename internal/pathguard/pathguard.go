@@ -25,6 +25,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+
+	"github.com/zzet/gortex/internal/pathkey"
 )
 
 // WithinRoot reports whether path lies at or beneath root. The comparison
@@ -60,7 +62,7 @@ func ResolveRoot(root string) string {
 	if root == "" {
 		return ""
 	}
-	if resolved, err := filepath.EvalSymlinks(root); err == nil {
+	if resolved, err := pathkey.EvalSymlinks(root); err == nil {
 		return filepath.Clean(resolved)
 	}
 	return filepath.Clean(root)

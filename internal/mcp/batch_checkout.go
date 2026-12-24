@@ -7,9 +7,9 @@ import (
 	"os"
 	"strings"
 
-	"github.com/mark3labs/mcp-go/mcp"
 	"github.com/zzet/gortex/internal/gitcmd"
 	"github.com/zzet/gortex/internal/gitstate"
+	"github.com/zzet/gortex/internal/graphview"
 	"github.com/zzet/gortex/internal/indexer"
 	"github.com/zzet/gortex/internal/pathkey"
 	"github.com/zzet/gortex/internal/viewmetrics"
@@ -17,43 +17,18 @@ import (
 
 // A known transaction is a catalog operation: its own interrupted publication
 // may have withdrawn the route needed for ordinary source edits.
-func (s *Server) isBatchContinuation(legacy string, req *mcp.CallToolRequest) bool {
-	if legacy != "batch_edit" {
+func (s *Server) isBatchContinuation(batch *batchRequest) bool {
+	switch batch.mode {
+	case batchStatus:
+		return true
+	case batchPreview:
 		return false
 	}
-	args := s.batchRequestArguments(req)
-	// A preview still needs the selected graph and path authority, even when
-	// its caller happens to reuse an existing transaction identifier.
-	if dryRun, _ := args["dry_run"].(bool); dryRun {
-		return false
-	}
-	id := batchRequestID(args)
-	if id == "" {
-		return false
-	}
-	if batchStatusRequest(args) {
+	if _, ok := s.batchTransactions.Load(batch.id); ok {
 		return true
 	}
-	if _, ok := s.batchTransactions.Load(id); ok {
-		return true
-	}
-	_, found, err := readBatchManifest(id)
+	_, found, err := readBatchManifest(batch.id)
 	return found || err != nil
-}
-
-func (s *Server) batchRequestArguments(req *mcp.CallToolRequest) map[string]any {
-	args := req.GetArguments()
-	if isFacadeToolName(req.Params.Name) {
-		if spec, ok := s.viewFacadeOperation(req); ok {
-			return normalizeFacadeArguments(spec, args)
-		}
-	}
-	return args
-}
-
-func batchStatusRequest(args map[string]any) bool {
-	statusOnly, _ := args["status_only"].(bool)
-	return statusOnly || args["edits"] == nil
 }
 
 func batchRequestID(args map[string]any) string {
@@ -61,14 +36,54 @@ func batchRequestID(args map[string]any) string {
 	return strings.TrimSpace(id)
 }
 
-type generatedBatchIDKey struct{}
+type batchContinuationKey struct{}
+type batchForwardKey struct{}
 
-func batchExecutionID(ctx context.Context, args map[string]any) string {
-	if id := batchRequestID(args); id != "" {
-		return id
+// A transaction lookup before checkout admission is not a reservation. The
+// actual handler owns these resources until return or a lost registration race.
+type batchForward struct {
+	catalog         context.Context
+	view            *requestView
+	releaseByte     func()
+	releaseIntent   func()
+	releaseMutation func()
+}
+
+func (f *batchForward) close() {
+	if f.releaseMutation != nil {
+		f.releaseMutation()
 	}
-	id, _ := ctx.Value(generatedBatchIDKey{}).(string)
-	return id
+	if f.releaseIntent != nil {
+		f.releaseIntent()
+	}
+	f.view.close()
+	if f.releaseByte != nil {
+		f.releaseByte()
+	}
+	*f = batchForward{}
+}
+
+// Closing a lease does not remove its context binding. Drop both before
+// waiting for the owner, taking recoveryMu, or re-admitting publication.
+func (s *Server) resumeBatchContinuation(ctx context.Context) (context.Context, error) {
+	forward, _ := ctx.Value(batchForwardKey{}).(*batchForward)
+	if forward == nil {
+		return ctx, nil
+	}
+	catalog := forward.catalog
+	control := checkoutControlFromContext(ctx)
+	mutation := checkoutMutationFromContext(ctx)
+	forward.close()
+	if control == nil {
+		// A routed contender can lose to a physical owner, or vice versa.
+		selector := graphview.Selector{Kind: graphview.SelectorWorktree, CheckoutID: mutation.checkoutID}
+		var err error
+		control, err = s.lookupCheckoutControlScope(catalog, selector, "")
+		if err != nil {
+			return catalog, err
+		}
+	}
+	return withCheckoutControl(catalog, control), nil
 }
 
 func (s *Server) validateBatchCheckout(ctx context.Context, receipt batchTransactionReceipt, physical *physicalBatchJournal) error {

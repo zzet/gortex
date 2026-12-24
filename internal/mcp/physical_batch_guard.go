@@ -78,20 +78,30 @@ func physicalConflict(err error) error {
 	return fmt.Errorf("%w: %w", indexer.ErrPhysicalBatchConflict, err)
 }
 
+// Authorize the complete read set together, before opening any member. A
+// fresh walk belongs to each proof, including both sides of Prepare and the
+// durable authorization. The subsequent rooted snapshots still prove every
+// named parent, leaf, identity and hash. Writers always walk independently.
+func (s *Server) guardPhysicalBatchReadSet(ctx context.Context, files []batchTransactionFile) error {
+	var walk gitMetadataWalk
+	for _, f := range files {
+		if err := s.guardPhysicalBatchPath(ctx, f.Path, &walk); err != nil {
+			return physicalConflict(err)
+		}
+	}
+	return nil
+}
+
 // The IO helper verifies identities on opened handles. Also check the named
 // entry here, before any read or stage, and never redirect the checked name
 // through a newly introduced parent link.
-func (s *Server) guardPhysicalBatchPath(ctx context.Context, path string) error {
-	if !mutationPathAdmitted(ctx, pathkey.MutationKey(path)) {
+func (s *Server) guardPhysicalBatchPath(ctx context.Context, path string, walk *gitMetadataWalk) error {
+	dir := filepath.Dir(path)
+	key, resolved := pathkey.MutationKeyAndRoot(path, dir)
+	if !mutationPathAdmitted(ctx, key) {
 		return errors.New("physical batch path is not locked")
 	}
-	if err := guardCheckoutMutationPath(ctx, path); err != nil {
-		return err
-	}
-	if err := s.guardMutationWithinRepo(ctx, path, false); err != nil {
-		return err
-	}
-	if err := guardGitMetadataMutation(ctx, path); err != nil {
+	if err := s.guardPhysicalBatchLocation(ctx, path, dir, resolved, walk); err != nil {
 		return err
 	}
 	parent, err := pathguard.EvalLinks(filepath.Dir(path))
@@ -111,6 +121,45 @@ func (s *Server) guardPhysicalBatchPath(ctx context.Context, path string) error 
 	return nil
 }
 
+// The lock key just resolved the parent. For a plain existing leaf with that
+// exact spelling the entry, resolved and lenient paths coincide. This proof
+// lasts for one check only: re-read configuration every time and still
+// recheck the named parent and leaf after the policy checks. Junctions, aliases
+// and recovery retain the general confinement path.
+func (s *Server) guardPhysicalBatchLocation(ctx context.Context, path, dir, resolved string, walk *gitMetadataWalk) error {
+	state := checkoutMutationFromContext(ctx)
+	scope, _ := ctx.Value(physicalBatchScopeKey{}).(*physicalBatchScope)
+	if resolved == dir && filepath.IsAbs(path) && path == filepath.Clean(path) &&
+		state != nil && state.mutation != nil && filepath.IsAbs(state.root) && (scope == nil || !scope.recovery) {
+		if info, err := os.Lstat(path); err == nil && info.Mode().IsRegular() {
+			if err := guardCheckoutMutationResolvedPath(state.root, path, path); err != nil {
+				return err
+			}
+			// A bound view contributes its root unconditionally to guardRepoRootSet.
+			if requestViewPathRoot(ctx).root != resolved {
+				roots, known := s.guardRepoRootsForWalk(ctx, walk)
+				if err := refuseUnrootedNetworkPath(roots, known, path); err != nil {
+					return err
+				}
+				if err := s.guardResolvedPathWithinRoots(ctx, roots, known, path, path); err != nil {
+					return err
+				}
+			}
+			if IsOperatorRole(ctx) {
+				return nil
+			}
+			return guardResolvedWriteTarget(ctx, path, writeGuardPath{clean: path, resolved: path, lenient: path, entry: path, walk: walk})
+		}
+	}
+	if err := guardCheckoutMutationPath(ctx, path); err != nil {
+		return err
+	}
+	if err := s.guardMutationWithinRepo(ctx, path, false); err != nil {
+		return err
+	}
+	return guardGitMetadataMutationWalk(ctx, path, walk)
+}
+
 // A legal state is F* O* or, after durable rollback intent, F* R* O* with
 // F+R exactly Installed. Each identity is unique in the validated envelope,
 // so matching the whole sequence also excludes newly aliased targets. A power
@@ -120,16 +169,27 @@ func (s *Server) physicalPrefix(ctx context.Context, p *physicalBatchJournal, fi
 	if err := p.validateLease(ctx); err != nil {
 		return 0, err
 	}
+	if err := s.guardPhysicalBatchReadSet(ctx, files); err != nil {
+		return 0, err
+	}
+	var dirs physicalBatchDirCache
+	defer dirs.close()
 	prefix := 0
 	for i, f := range files {
-		if err := s.guardPhysicalBatchPath(ctx, f.Path); err != nil {
-			return 0, physicalConflict(err)
-		}
-		id, hash, mode, err := inspectPhysicalBatchFile(f.Path)
+		e := p.Entries[i]
+		dir, err := dirs.open(f.Path, e.Original.Parent)
 		if err != nil {
 			return 0, physicalConflict(err)
 		}
-		e := p.Entries[i]
+		snap, err := dir.snapshot(filepath.Base(f.Path), physicalBatchInspect)
+		if err != nil {
+			return 0, physicalConflict(err)
+		}
+		if err := dir.checkParent(e.Original.Parent); err != nil {
+			return 0, physicalConflict(err)
+		}
+		id := physicalBatchID{File: snap.id, Parent: dir.identity}
+		hash, mode := snap.hash, snap.info.Mode().Perm()
 		if id.Parent != e.Original.Parent || mode != f.Mode {
 			return 0, physicalConflict(fmt.Errorf("physical batch parent or mode changed: %s", f.RelativePath))
 		}
@@ -164,7 +224,7 @@ func (s *Server) guardPhysicalAttempt(ctx context.Context, b *physicalBatchScope
 		return err
 	}
 	path := b.files[i].Path
-	if err := s.guardPhysicalBatchPath(ctx, path); err != nil {
+	if err := s.guardPhysicalBatchPath(ctx, path, nil); err != nil {
 		return physicalConflict(err)
 	}
 	target, err := os.Lstat(path)

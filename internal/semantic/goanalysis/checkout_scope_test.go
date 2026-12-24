@@ -4,11 +4,14 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"sort"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -458,4 +461,96 @@ func TestHasLineDirectiveMatchesOnlyDirectives(t *testing.T) {
 	} {
 		require.Equal(t, want, hasLineDirective([]byte(src)), src)
 	}
+}
+
+func TestCheckoutScopeLineDirectiveReadPressure(t *testing.T) {
+	root := resolvedTempDir(t)
+	a, b := filepath.Join(root, "a", "a.go"), filepath.Join(root, "b", "b.go")
+	writeFile(t, root, "a/a.go", "package a\n//line ../api/api.go:15\nfunc A() {}\n")
+	writeFile(t, root, "b/b.go", "package b\n//line ../api/api.go:15\nfunc B() {}\n")
+	files := []string{a, b}
+	for _, limit := range []error{syscall.EMFILE, syscall.ENFILE} {
+		t.Run(limit.Error(), func(t *testing.T) {
+			// Only the worker handling b touches failed; the retry follows the join.
+			failed := false
+			found := readLineDirectiveFiles(root, files, func(name string) ([]byte, error) {
+				if name == b && !failed {
+					failed = true
+					return nil, &os.PathError{Op: "open", Path: name, Err: limit}
+				}
+				return os.ReadFile(name)
+			})
+			require.Contains(t, found["a"], "a/a.go")
+			require.Contains(t, found["b"], "b/b.go")
+		})
+	}
+	failing := func(failure error) map[string]map[string]struct{} {
+		return readLineDirectiveFiles(root, files, func(name string) ([]byte, error) {
+			if name == b {
+				return nil, failure
+			}
+			return os.ReadFile(name)
+		})
+	}
+	for _, failure := range []error{syscall.EMFILE, syscall.EIO} {
+		require.Nil(t, failing(failure), "a partial inventory would lose package b")
+	}
+	for _, failure := range []error{os.ErrPermission, os.ErrNotExist} {
+		found := failing(failure)
+		require.Contains(t, found["a"], "a/a.go", "the Go command can't read b either")
+		require.NotContains(t, found, "b")
+	}
+}
+
+// Neither a directory the Go command can't read nor a handle file that is
+// already gone may cost every pass a full walk and a whole-module load.
+func TestCheckoutScopeDirectiveInventorySurvivesUnreadablePaths(t *testing.T) {
+	root := resolvedTempDir(t)
+	writeFile(t, root, "gen/gen.go", "package gen\n//line ../api/api.go:15\nfunc Gen() {}\n")
+	writeFile(t, root, "gone/gone.go", "package gone\n//line ../api/api.go:15\nfunc Gone() {}\n")
+	closed := filepath.Join(root, "closed")
+	require.NoError(t, os.Mkdir(closed, 0o755))
+	if runtime.GOOS != "windows" {
+		require.NoError(t, os.Chmod(closed, 0))
+		t.Cleanup(func() { _ = os.Chmod(closed, 0o755) })
+	}
+	p := newTestProvider(t)
+	dirs, complete := p.lineDirectiveDirs(root, "digest", nil)
+	require.True(t, complete)
+	require.Equal(t, []string{"gen", "gone"}, dirs)
+
+	gone := filepath.Join(root, "gone", "gone.go")
+	require.NoError(t, os.Remove(gone))
+	dirs, complete = p.lineDirectiveDirs(root, "digest", map[string]struct{}{gone: {}})
+	require.True(t, complete)
+	require.Equal(t, []string{"gen"}, dirs)
+}
+
+func TestCheckoutScopeIncompleteDirectiveWalkIsNotCached(t *testing.T) {
+	root := filepath.Join(resolvedTempDir(t), "module")
+	p := newTestProvider(t)
+	p.prewarmLineDirectives(root, "digest")
+	writeFile(t, root, "gen/gen.go", "package gen\n//line ../api/api.go:15\nfunc Gen() {}\n")
+	dirs, complete := p.lineDirectiveDirs(root, "digest", nil)
+	require.True(t, complete)
+	require.Equal(t, []string{"gen"}, dirs)
+}
+
+func TestCheckoutScopeIncompleteDirectiveRefreshLoadsWholeModule(t *testing.T) {
+	root := scopeFixture(t)
+	p := newTestProvider(t)
+	p.prewarmLineDirectives(root, goManifestDigest(root))
+	// A handle file became a directory before the incremental refresh.
+	require.NoError(t, os.Mkdir(filepath.Join(root, "api", "old.go"), 0755))
+	g := scopeHandleGraph()
+	g.AddNode(&graph.Node{ID: "api/old.go", Kind: graph.KindFile, Name: "old.go", FilePath: "api/old.go", Language: "go"})
+	result, err := runCheckoutScope(t, p, g, root, semantic.CheckoutCompilerScope{HandleRoots: true})
+	require.NoError(t, err)
+	require.Equal(t, semantic.CompilerScopeFull, result.Compiler.Scope)
+	require.Equal(t, 4, result.Compiler.Packages)
+	// The failed refresh must also discard the old inventory for the next pass.
+	writeFile(t, root, "gen/gen.go", "package gen\n//line ../api/api.go:15\nfunc Gen() {}\n")
+	dirs, complete := p.lineDirectiveDirs(root, goManifestDigest(root), nil)
+	require.True(t, complete)
+	require.Equal(t, []string{"gen"}, dirs)
 }

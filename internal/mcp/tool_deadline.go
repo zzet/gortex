@@ -618,9 +618,9 @@ func (s *Server) runAcknowledgedEdit(ctx context.Context, req mcp.CallToolReques
 func (s *Server) runBoundToolHandler(ctx context.Context, req mcp.CallToolRequest, h mcpserver.ToolHandlerFunc) (*mcp.CallToolResult, error) {
 	name := req.Params.Name
 	ctx = s.withMutationPublicationStamps(ctx, name)
-	ctx, batchID, err := s.prepareBatchDeadline(ctx, &req)
-	if err != nil {
-		return mcp.NewToolResultError(err.Error()), nil
+	ctx, batchID, refusal := s.prepareBatchDeadline(ctx, &req)
+	if refusal != nil {
+		return refusal, nil
 	}
 	return boundHandler(s, "tool", name, (func(context.Context, mcp.CallToolRequest) (*mcp.CallToolResult, error))(h),
 		func(stuck int64, timeout time.Duration) (*mcp.CallToolResult, error) {
@@ -649,26 +649,21 @@ func (s *Server) runBoundToolHandler(ctx context.Context, req mcp.CallToolReques
 
 // Allocate a handle before starting the deadline clock. A request-scoped
 // value crosses facade lowering without changing caller-owned arguments.
-func (s *Server) prepareBatchDeadline(ctx context.Context, req *mcp.CallToolRequest) (context.Context, string, error) {
+func (s *Server) prepareBatchDeadline(ctx context.Context, req *mcp.CallToolRequest) (context.Context, string, *mcp.CallToolResult) {
 	if req.Params.Name != "batch_edit" && req.Params.Name != "edit" {
 		return ctx, "", nil
 	}
 	if legacy, _ := s.legacyToolName(req); legacy != "batch_edit" {
 		return ctx, "", nil
 	}
-	args := s.batchRequestArguments(req)
-	dryRun, _ := args["dry_run"].(bool)
-	if dryRun || batchStatusRequest(args) {
-		return ctx, "", nil
+	ctx, batch, refusal := s.withBatchRequest(ctx, req)
+	if refusal != nil {
+		return ctx, "", refusal
 	}
-	if id := batchExecutionID(ctx, args); id != "" {
-		return ctx, id, nil
+	if batch.mode == batchExecute {
+		return ctx, batch.id, nil
 	}
-	id, err := normalizeBatchTransactionID("")
-	if err != nil {
-		return ctx, "", err
-	}
-	return context.WithValue(ctx, generatedBatchIDKey{}, id), id, nil
+	return ctx, "", nil
 }
 
 func abandonedBatchMessage(name, id string, timeout time.Duration, retained *requestViewPin) string {

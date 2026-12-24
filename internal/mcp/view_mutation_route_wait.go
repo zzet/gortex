@@ -51,8 +51,17 @@ func (s *Server) awaitMutationRoute(
 		err == nil || graphview.CodeOf(err) != graphview.CodeViewBuilding {
 		return view, err
 	}
-	finishWait := indexer.BeginPublicationWait(ctx, selector.CheckoutID, "checkout_route")
+	checkoutID := selector.CheckoutID
+	if checkoutID == "" {
+		// Named by path. The build lane ranks checkouts, so the wait has to
+		// count for the one the refused selection resolved to.
+		if checkout, err := s.registeredWorktreeSelector(ctx, selector); err == nil {
+			checkoutID = checkout.CheckoutID
+		}
+	}
+	finishWait := indexer.BeginPublicationWait(ctx, checkoutID, "checkout_route")
 	defer finishWait()
+	defer s.lifecycle.BeginMutationRouteWait(checkoutID)()
 	started, outcome := time.Now(), viewmetrics.RouteWaitTimedOut
 	defer func() {
 		viewmetrics.Count(viewmetrics.MutationRouteWaitTotal, outcome)

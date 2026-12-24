@@ -724,13 +724,20 @@ func (p *Provider) enrichRepoContext(ctx context.Context, g graph.Store, repoPre
 		}
 	}
 	useHandleRoots := checkoutPass && checkoutScope.HandleRoots && !roots.full
+	var directiveDirs []string
+	if useHandleRoots {
+		manifestDigest = goManifestDigest(loadDir)
+		directiveDirs, useHandleRoots = p.lineDirectiveDirs(loadDir, manifestDigest, roots.handleAbs)
+		if !useHandleRoots {
+			compiler.ScopeReason = semantic.CompilerScopeReasonDirectiveScanIncomplete
+		}
+	}
 	if useHandleRoots {
 		compiler.Scope = semantic.CompilerScopeHandleRoots
-		manifestDigest = goManifestDigest(loadDir)
 		// A package outside the handle's packages whose source carries a
 		// hand-written line directive may attribute positions to a handle
 		// file; the whole-module load scans it, so it joins the roots.
-		for _, dir := range p.lineDirectiveDirs(loadDir, manifestDigest, roots.handleAbs) {
+		for _, dir := range directiveDirs {
 			before := len(roots.rootDirs)
 			roots.addDir(loadDir, dir)
 			if len(roots.rootDirs) != before {

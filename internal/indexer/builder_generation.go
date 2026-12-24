@@ -1461,6 +1461,21 @@ func (b *SparseGenerationBuilder) WarmCheckoutCompiler(root string) map[string]s
 	return b.warmCheckoutCompiler(root, b.checkoutCompilerScope(nil))
 }
 
+// PrepareCheckoutClosure asks the enrichment manager to list now the compiler
+// closure that a coming working-tree build's go/types pass over files
+// (absolute paths under root) would otherwise list itself. It blocks for the
+// listing; the pass revalidates whatever it finds (checkout_closure_prepare.go).
+func (b *SparseGenerationBuilder) PrepareCheckoutClosure(ctx context.Context, root string, files []string) map[string]string {
+	if b == nil || b.Semantic == nil || root == "" || len(files) == 0 {
+		return nil
+	}
+	scope := b.checkoutCompilerScope(nil)
+	if !scope.HandleRoots || !scope.TypecheckCache {
+		return nil
+	}
+	return b.Semantic.PrepareCheckoutClosure(ctx, root, files, scope)
+}
+
 func (b *SparseGenerationBuilder) warmCheckoutCompiler(root string, scope semantic.CheckoutCompilerScope) map[string]string {
 	if b == nil || b.Semantic == nil || root == "" || !scope.HandleRoots {
 		return nil

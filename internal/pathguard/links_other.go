@@ -4,7 +4,8 @@ package pathguard
 
 import (
 	"os"
-	"path/filepath"
+
+	"github.com/zzet/gortex/internal/pathkey"
 )
 
 func isJunction(string, os.FileInfo) bool {
@@ -24,5 +25,5 @@ func NetworkPathOutsideRoots(string, []string) bool {
 }
 
 func evalLinks(path string) (string, error) {
-	return filepath.EvalSymlinks(path)
+	return pathkey.EvalSymlinks(path)
 }

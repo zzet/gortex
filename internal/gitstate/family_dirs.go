@@ -52,7 +52,7 @@ func MarkerCommonDir(dir string) (root, commonDir string, ok bool) {
 		return root, "", false
 	}
 	// Git reports the common directory with its symlinks resolved.
-	commonDir, err := filepath.EvalSymlinks(commonDir)
+	commonDir, err := pathkey.EvalSymlinks(commonDir)
 	if err != nil {
 		return root, "", false
 	}
@@ -72,7 +72,7 @@ func LinkedCheckoutMain(dir string) string {
 	if !ok || target == "" {
 		return ""
 	}
-	admin, err := filepath.EvalSymlinks(resolveAgainst(root, target))
+	admin, err := pathkey.EvalSymlinks(resolveAgainst(root, target))
 	if err != nil {
 		return ""
 	}
@@ -80,7 +80,7 @@ func LinkedCheckoutMain(dir string) string {
 	if commonMarker == "" {
 		return ""
 	}
-	common, err := filepath.EvalSymlinks(resolveAgainst(admin, commonMarker))
+	common, err := pathkey.EvalSymlinks(resolveAgainst(admin, commonMarker))
 	// A bare repository named `.git` (`git clone --bare <url> repo/.git`) is
 	// still bare: `repo/` beside it is nobody's working copy.
 	if err != nil || filepath.Base(common) != ".git" || IsBareGitDir(common) ||
@@ -91,11 +91,11 @@ func LinkedCheckoutMain(dir string) string {
 	if backlink == "" {
 		return ""
 	}
-	back, err := filepath.EvalSymlinks(resolveAgainst(admin, backlink))
+	back, err := pathkey.EvalSymlinks(resolveAgainst(admin, backlink))
 	if err != nil || filepath.Base(back) != ".git" {
 		return ""
 	}
-	physicalRoot, err := filepath.EvalSymlinks(root)
+	physicalRoot, err := pathkey.EvalSymlinks(root)
 	if err != nil || !pathkey.SamePathIdentity(filepath.Dir(back), physicalRoot) {
 		return ""
 	}
@@ -257,7 +257,7 @@ func ReadLinkedCheckoutMarker(root string) (commonDir string, candidate bool) {
 	if !ok || target == "" {
 		return "", candidate
 	}
-	admin, err := filepath.EvalSymlinks(resolveAgainst(root, target))
+	admin, err := pathkey.EvalSymlinks(resolveAgainst(root, target))
 	if err != nil {
 		return "", candidate
 	}
@@ -265,7 +265,7 @@ func ReadLinkedCheckoutMarker(root string) (commonDir string, candidate bool) {
 	if commonMarker == "" {
 		return "", candidate
 	}
-	common, err := filepath.EvalSymlinks(resolveAgainst(admin, commonMarker))
+	common, err := pathkey.EvalSymlinks(resolveAgainst(admin, commonMarker))
 	if err != nil || !sameMarkerDirectory(filepath.Dir(admin), filepath.Join(common, "worktrees")) {
 		return "", candidate
 	}

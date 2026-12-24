@@ -164,7 +164,7 @@ func CanonicalExistingRoot(root string) string {
 		return filepath.Clean(root)
 	}
 	abs = NormalizeVolume(filepath.Clean(abs))
-	resolved, err := filepath.EvalSymlinks(abs)
+	resolved, err := EvalSymlinks(abs)
 	if err != nil {
 		return abs
 	}
@@ -191,7 +191,7 @@ func canonicalPath(path, reuseFor string) (canonical, shared string) {
 		return filepath.Clean(path), ""
 	}
 	abs = NormalizeVolume(filepath.Clean(abs))
-	if resolved, err := filepath.EvalSymlinks(abs); err == nil {
+	if resolved, err := EvalSymlinks(abs); err == nil {
 		resolved = filepath.Clean(resolved)
 		if abs == reuseFor {
 			shared = resolved
@@ -208,7 +208,7 @@ func canonicalPath(path, reuseFor string) (canonical, shared string) {
 		}
 		missing = append(missing, filepath.Base(current))
 		current = parent
-		resolved, err := filepath.EvalSymlinks(current)
+		resolved, err := EvalSymlinks(current)
 		if err != nil {
 			continue
 		}
