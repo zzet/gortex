@@ -4,10 +4,16 @@ package indexer
 
 import (
 	"context"
+	"database/sql"
 	"fmt"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
+
+	"go.uber.org/zap"
+	"go.uber.org/zap/zapcore"
+	"go.uber.org/zap/zaptest/observer"
 
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
@@ -151,6 +157,48 @@ func (b *nextCommitCheckout) requireSymbols(t *testing.T, when string, symbols .
 			t.Fatalf("%s: %d of %d symbols are missing: %v", when, len(missing), len(symbols), missing)
 		}
 	})
+}
+
+// requireOneTree fails when the routed layers describe different commits.
+func (b *nextCommitCheckout) requireOneTree(t *testing.T) {
+	t.Helper()
+	route := b.f.routeOf(t, b.c.checkoutID)
+	commit, dirty := mustGeneration(t, b.f, route.CommitGenerationID), mustGeneration(t, b.f, route.DirtyGenerationID)
+	if commit.TreeOID != dirty.TreeOID {
+		t.Fatalf("the commit layer describes tree %s and the working-tree layer %s", commit.TreeOID, dirty.TreeOID)
+	}
+}
+
+// duringRepair runs do once, inside the next commit layer build.
+func (b *nextCommitCheckout) duringRepair(do func(context.Context)) {
+	b.c.builder.commitStageReached = func(ctx context.Context, stage commitBuildStage) {
+		if stage == commitStagePassDone {
+			b.c.builder.commitStageReached = nil
+			do(ctx)
+		}
+	}
+}
+
+// pollUntilIdle runs cycles until one finds nothing to do.
+func (b *nextCommitCheckout) pollUntilIdle(t *testing.T) {
+	t.Helper()
+	for range 10 {
+		if out := b.poll(t); out.Err != nil {
+			t.Fatalf("a cycle failed: %+v", out)
+		} else if idle(out) {
+			return
+		}
+	}
+	t.Fatal("the checkout does not settle")
+}
+
+// numbered names the functions nextCommitCheckout.write creates.
+func numbered(prefix string, count int) []string {
+	symbols := make([]string, count)
+	for i := range symbols {
+		symbols[i] = fmt.Sprintf("%s%03d.go::%s%03d", prefix, i, prefix, i)
+	}
+	return symbols
 }
 
 func TestARefusedCommitLayerIsCompletedOnceASlotIsFree(t *testing.T) {
@@ -322,6 +370,104 @@ func TestATypecheckRepairGivesWayToAnEdit(t *testing.T) {
 	b.requireSymbols(t, "after the resumed repair", "edited.go::Edited")
 	if _, _, complete := b.commitLayer(t); !complete {
 		t.Fatal("the resumed repair is not complete")
+	}
+}
+
+// An edit made while the layer is being completed must not cost the edits that
+// were published before it.
+func TestATypecheckRepairKeepsThePublishedEdits(t *testing.T) {
+	f := newTypecheckRepairFixture(t)
+	b := f.checkout(t, "alpha")
+	release := f.holdSlots(t)
+	refused := b.buildRefused(t)
+	// One file more makes the change set an import, which is built file by file.
+	b.write(t, "Edit", 0, importInteractivePaths, "Helper()")
+	b.pollUntilIdle(t)
+	published := numbered("Edit", importInteractivePaths)
+	b.requireSymbols(t, "before the repair", published...)
+	release()
+
+	b.duringRepair(func(context.Context) { b.write(t, "Edit", importInteractivePaths, 1, "Helper()") })
+	b.poll(t)
+	b.requireSymbols(t, "after the repair", published...)
+	b.requireOneTree(t)
+	if id, _, complete := b.commitLayer(t); id == refused || !complete {
+		t.Fatalf("the edit cost the repair: the route is on %d, complete=%t", id, complete)
+	}
+	b.pollUntilIdle(t)
+	b.requireSymbols(t, "after the edit", numbered("Edit", importInteractivePaths+1)...)
+}
+
+// The checkout can commit at any moment. The route must never pair the layer of
+// one commit with a working tree of the next.
+func TestATypecheckRepairNeverPairsTwoCommits(t *testing.T) {
+	f := newTypecheckRepairFixture(t)
+	b := f.checkout(t, "alpha")
+	// The commit comes right after the repair's last look at HEAD: at the
+	// barrier behind the copied working tree, or, for a repair that builds the
+	// working tree instead, when it says so.
+	var commit func()
+	core, _ := observer.New(zap.DebugLevel)
+	b.c.logger = zap.New(core, zap.Hooks(func(entry zapcore.Entry) error {
+		if commit != nil && entry.Message == "checkout coordinator: working-tree chain rebuilt instead of carried over" {
+			commit()
+		}
+		return nil
+	}))
+	release := f.holdSlots(t)
+	b.buildRefused(t)
+	release()
+
+	b.duringRepair(func(context.Context) {
+		b.write(t, "Late", 0, 1, "Helper()")
+		commit = sync.OnceFunc(func() { b.commit(t, "a commit beside the repair") })
+	})
+	b.c.dirtyBarrier = func() {
+		if commit != nil {
+			commit()
+		}
+	}
+	b.poll(t)
+	if head := builderGit(t, b.root, "log", "-1", "--format=%s"); head != "a commit beside the repair" {
+		t.Fatalf("the checkout did not commit beside the repair: HEAD is %q", head)
+	}
+	b.requireOneTree(t)
+	b.pollUntilIdle(t)
+	b.requireOneTree(t)
+	b.requireSymbols(t, "after the commit", numbered("Late", 1)...)
+}
+
+// A working tree that cannot be carried over keeps the stack it is served by.
+func TestATypecheckRepairLeavesAChainItCannotCarryOver(t *testing.T) {
+	f := newTypecheckRepairFixture(t)
+	b := f.checkout(t, "alpha")
+	release := f.holdSlots(t)
+	refused := b.buildRefused(t)
+	b.write(t, "Edit", 0, 3, "Helper()")
+	b.pollUntilIdle(t)
+	release()
+
+	db, err := sql.Open("sqlite", f.storePath+"?_pragma=busy_timeout(5000)")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	b.c.cycleBarrier = func(context.Context) {
+		if _, err := db.Exec(`UPDATE view_generations SET resolver_version = 'another' WHERE generation_id = ?`,
+			f.routeOf(t, b.c.checkoutID).DirtyGenerationID); err != nil {
+			t.Error(err)
+		}
+	}
+	out := b.poll(t)
+	b.c.cycleBarrier = nil
+	if out.Err != nil || out.Recomposed || out.CommitGenerationID != refused {
+		t.Fatalf("the repair replaced a stack it could not carry over: %+v", out)
+	}
+	b.requireSymbols(t, "after the refused copy", numbered("Edit", 3)...)
+	for _, row := range commitGenerationsForCheckout(t, f.catalog, b.c.checkoutID) {
+		if row.GenerationID != refused && row.State == store_sqlite.ViewGenerationReady {
+			t.Fatalf("the repair left generation %d behind", row.GenerationID)
+		}
 	}
 }
 

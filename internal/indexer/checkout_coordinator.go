@@ -2534,8 +2534,12 @@ func (c *CheckoutCoordinator) recomposeOverAdvancedBase(
 	// Only the base moved. Nobody is using the checkout: leave the stack it
 	// is routed to and apply the advance on its next use
 	// (checkout_propagation.go).
+	//
+	// A repair rebuilds the layer for exactly the state it is routed for. A base
+	// that moved since the poll planned it leaves an ordinary advance.
 	repair := typecheckRepairFrom(ctx)
-	repairs := repair.replaces(commitRow.GenerationID)
+	repairs := repair.replaces(commitRow.GenerationID) &&
+		commitLayerMatches(commitRow, c.commitIdentity(base, head.HeadTree))
 	if !repairs && !c.rebaseWantedNow() {
 		c.deferRebase(base, out)
 		return true, nil
@@ -2603,8 +2607,16 @@ func (c *CheckoutCoordinator) recomposeOverAdvancedBase(
 		dirtyKey        string
 		reparented      bool
 	)
+	carried := sample.Fingerprint
+	if repairs && carried != dirtyRow.LowerViewFingerprint {
+		// The checkout was edited meanwhile. The chain still describes the tree
+		// it was published for, which is the tree both commit layers hold, so
+		// the repair installs what was served before plus the types. The next
+		// cycle publishes the edit on top.
+		carried, out.DirtyOutpaced = dirtyRow.LowerViewFingerprint, true
+	}
 	dirtyGeneration, dirtyKey, err = c.reparentDirtyChain(ctx, base.graphID, dirtyRow.GenerationID,
-		commitRow, commitGeneration, sample.Fingerprint)
+		commitRow, commitGeneration, carried)
 	switch {
 	case err == nil:
 		reparented = true
@@ -2613,6 +2625,15 @@ func (c *CheckoutCoordinator) recomposeOverAdvancedBase(
 		if c.dirtyBarrier != nil {
 			c.dirtyBarrier()
 		}
+	case repairs && errors.Is(err, errReparentRefused):
+		// A rebuilt working tree can hold less than the chain it replaces: one
+		// batch of it, or a commit made meanwhile. The served stack is better
+		// than that, types or not.
+		c.logger.Debug("checkout coordinator: type-check repair could not carry the working tree over",
+			zap.String("checkout", c.checkoutID), zap.Error(err))
+		c.abandonBuild(ctx, commitGeneration, !reused)
+		out.DirtyOutpaced = false
+		return false, nil
 	case errors.Is(err, errReparentRefused):
 		c.logger.Debug("checkout coordinator: working-tree chain rebuilt instead of carried over",
 			zap.String("checkout", c.checkoutID), zap.Error(err))
