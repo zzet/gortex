@@ -4,6 +4,8 @@ package indexer
 
 import (
 	"encoding/json"
+	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -83,6 +85,25 @@ func TestContractLinkedCaptureTakesTheLanguageOfAnAmbiguousFileFromItsReceipt(t 
 			require.NotEmpty(t, w.contracts(t, view))
 		})
 	}
+}
+
+// The receipt of a file with too many declarations names no language.
+func TestContractCaptureTakesTheLanguageOfALargeAmbiguousFileFromItsNode(t *testing.T) {
+	f, _ := newContentLanguageFixture(t)
+	var text strings.Builder
+	text.WriteString(contentHeaderText)
+	for i := range contractCoreReceiptKeyLimit / 4 {
+		fmt.Fprintf(&text, "inline int side%d() { return %d; }\n", i, i)
+	}
+	f.save("shape.h", text.String())
+	row, _, err := f.store.ContractBoundaryReceiptContext(t.Context(), "fixture", "", contentHeader)
+	require.NoError(t, err)
+	_, large := contractReceiptOverflowPolicy(row)
+	require.True(t, large)
+	report, err := f.job(nil, nil)
+	require.NoError(t, err)
+	require.True(t, report.Published)
+	require.NotEmpty(t, f.contracts())
 }
 
 // The receipt's language counts only with this release's policy for it.

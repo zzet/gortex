@@ -625,17 +625,26 @@ func captureAcceptedContractFiles(ctx context.Context, options ContractFollowupC
 							return ContractFollowupSnapshot{}, fmt.Errorf("%w: the boundary receipt of file %q in repository %q has no usable accepted content (accepted=%t, settled=%t, generation=%d, checkout=%q)",
 								graph.ErrContractProjectionIncomplete, path, repo, row.Accepted, state.Settled, repoHandles[i].ViewGeneration(), actor)
 						}
-						if policy != file.Policy && known && prior != nil && parser.ExtensionNeedsContentProbe(path) {
+						if policy != file.Policy && parser.ExtensionNeedsContentProbe(path) {
 							// The name does not decide this file's language: a save
 							// takes it from the content, a .h of C++ for example,
-							// and the receipt names it. The receipt is current when
-							// it has this release's policy for that language.
-							current, e := policyOf(repo, prior.Language)
+							// and the receipt names it. The receipt of a file with
+							// too many declarations keeps only the policy; the
+							// file's node then names the extractor that ran. The
+							// receipt is current when it has this release's policy
+							// for that language.
+							named := file.Language
+							if known && prior != nil {
+								named = prior.Language
+							} else if node := readers[repo].GetNode(path); node != nil && node.Language != "" {
+								named = node.Language
+							}
+							current, e := policyOf(repo, named)
 							if e != nil {
 								return ContractFollowupSnapshot{}, e
 							}
 							if policy == current {
-								file.Language, file.Policy = prior.Language, policy
+								file.Language, file.Policy = named, policy
 							}
 						}
 						if policy != file.Policy {
