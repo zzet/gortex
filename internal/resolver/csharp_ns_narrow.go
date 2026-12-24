@@ -513,25 +513,36 @@ func csharpNarrowEligible(c *graph.Node) bool {
 
 // csharpNestedTypeInScope returns the candidate that is a nested type of a
 // type around the reference. C# looks there before it looks in namespaces,
-// so an unqualified name means that type. Only a type of the same file is
-// found: the reference's line shows which types are around it.
+// and in the innermost type first, so an unqualified name means that type.
+// Only a type of the same file is found: the reference's line shows which
+// types are around it, and the innermost one has the fewest lines.
 func (r *Resolver) csharpNestedTypeInScope(e *graph.Edge, candidates []*graph.Node) *graph.Node {
 	if fqn, _ := e.Meta["target_fqn"].(string); fqn != "" {
 		return nil
 	}
+	var nested *graph.Node
+	var span int
 	for _, c := range candidates {
 		if c.FilePath != e.FilePath || c.ID == e.From || !csharpNarrowEligible(c) {
 			continue
 		}
 		name, _ := c.Meta[graph.MetaEnclosingType].(string)
-		if name == "" {
+		// An edge from the enclosing type itself is in its base list, which is
+		// not inside the type. In a merged partial type that edge can start at
+		// the part of another file, so compare names, not IDs.
+		if name == "" || strings.HasSuffix(e.From, "::"+name) {
 			continue
 		}
-		if outer := r.cachedGetNode(c.FilePath + "::" + name); outer != nil && outer.StartLine <= e.Line && e.Line <= outer.EndLine {
-			return c
+		outer := r.cachedGetNode(c.FilePath + "::" + name)
+		if outer == nil || e.Line < outer.StartLine || outer.EndLine < e.Line {
+			continue
+		}
+		s := outer.EndLine - outer.StartLine
+		if nested == nil || s < span || s == span && c.ID < nested.ID {
+			nested, span = c, s
 		}
 	}
-	return nil
+	return nested
 }
 
 // csharpNarrowByNamespace filters same-named C# type candidates to the

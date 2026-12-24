@@ -444,3 +444,61 @@ func TestCSharpNamespaceNarrow_NestedTypeOfEnclosingClass(t *testing.T) {
 		}
 	}
 }
+
+// Two types around a reference can each have a nested type of its name. C#
+// takes the one of the innermost type, and a type is not around its own base
+// list. The extractor keeps one node per type name and file, so the IDs of the
+// two X are made up here.
+func TestCSharpNamespaceNarrow_InnermostEnclosingClassWins(t *testing.T) {
+	// 1  class Outer {
+	// 2      class X { }
+	// 3      class Mid : X {
+	// 4          class X { }
+	// 5          void M() { X x; }
+	// 6      }
+	// 7      void N() { X x; }
+	// 8  }
+	const file = "app/One.cs"
+	for _, tc := range []struct {
+		name    string
+		from    string
+		line    int
+		oneLine bool
+		want    string
+	}{
+		{name: "in the inner class", from: file + "::Mid.M", line: 5, want: file + "::Mid.X"},
+		{name: "in the outer class", from: file + "::Outer.N", line: 7, want: file + "::Outer.X"},
+		{name: "in the base list of the inner class", from: file + "::Mid", line: 3, want: file + "::Outer.X"},
+		{name: "in the base list of a merged part", from: "app/Main.cs::Mid", line: 3, want: file + "::Outer.X"},
+		{name: "in the base list of the outer class", from: file + "::Outer", line: 1},
+		{name: "all on one line, smaller ID", from: file + "::Mid.M", line: 1, oneLine: true, want: file + "::Mid.X"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			g := graph.New()
+			add := func(id, name, outer string, start, end int) *graph.Node {
+				if tc.oneLine {
+					start, end = 1, 1
+				}
+				n := &graph.Node{
+					ID: file + "::" + id, Kind: graph.KindType, Name: name, FilePath: file,
+					StartLine: start, EndLine: end, Language: "csharp",
+					Meta: map[string]any{graph.MetaEnclosingType: outer},
+				}
+				g.AddNode(n)
+				return n
+			}
+			add("Outer", "Outer", "", 1, 8)
+			add("Mid", "Mid", "Outer", 3, 6)
+			outerX, midX := add("Outer.X", "X", "Outer", 2, 2), add("Mid.X", "X", "Mid", 4, 4)
+			ref := &graph.Edge{From: tc.from, FilePath: file, Line: tc.line}
+
+			for _, candidates := range [][]*graph.Node{{outerX, midX}, {midX, outerX}} {
+				var got string
+				if n := New(g).csharpNestedTypeInScope(ref, candidates); n != nil {
+					got = n.ID
+				}
+				assert.Equal(t, tc.want, got, "first candidate: %s", candidates[0].ID)
+			}
+		})
+	}
+}
