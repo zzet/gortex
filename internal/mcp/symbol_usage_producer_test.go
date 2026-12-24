@@ -326,6 +326,17 @@ function clean(text) { return text.trim() }
 function run(text) { return clean(text) }
 `,
 		}, "clean", "app/text.js::run"},
+		{"Rust, once per build in the caller's file", languages.NewRustExtractor(), map[string]string{
+			"src/search.rs": `#[cfg(unix)]
+fn find(text: &str) -> usize { 1 }
+
+#[cfg(not(unix))]
+fn find(text: &str) -> usize { 2 }
+
+fn run(text: &str) -> usize { find(text) }
+`,
+			"src/other.rs": "fn find(text: &str) -> usize { 3 }\n",
+		}, "find", "src/search.rs::run"},
 		{"JavaScript, in two other files", languages.NewJavaScriptExtractor(), map[string]string{
 			"app/text.js":   "function clean(text) { return text.trim() }\n",
 			"app/number.js": "function clean(number) { return number }\n",
