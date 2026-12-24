@@ -766,8 +766,17 @@ func (c *CheckoutCoordinator) buildCheckoutText(ctx context.Context, route store
 		return nil, errTextRouteChanged
 	}
 	if c.store.AtGeneration(0).PayloadInputRevision() != revision {
+		// Every write to the main checkout's graph counts as a change, and
+		// while it is indexed or enriched they follow each other closely. Only
+		// its list of files matters here: the text comes from the worktree.
 		state.commitSide = textCommitCorpus{}
-		return nil, errTextRouteChanged
+		now, err := c.textCorpus(ctx, route, true, c.textChain(ctx, route, true))
+		if err != nil {
+			return nil, err
+		}
+		if !slices.Equal(now.paths(), paths) {
+			return nil, errTextRouteChanged
+		}
 	}
 	return built, nil
 }
