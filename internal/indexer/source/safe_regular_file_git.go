@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"io/fs"
 	"path"
+
+	"github.com/zzet/gortex/internal/gitcmd"
 )
 
 var _ RegularFileReader = (*GitTreeSource)(nil)
@@ -26,6 +28,8 @@ func (s *GitTreeSource) ReadRegularFileWithProbe(ctx context.Context, name strin
 	if probeBytes < 0 || (accept != nil && probeBytes == 0) {
 		return nil, FileMeta{}, errors.New("invalid prefix length")
 	}
+	// Keep the priority the tree was opened with, as readBlobLocked does.
+	ctx = gitcmd.WithClass(ctx, s.gitClass)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if err := ctx.Err(); err != nil {

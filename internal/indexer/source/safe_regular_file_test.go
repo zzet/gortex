@@ -16,6 +16,9 @@ import (
 	"strings"
 	"sync"
 	"testing"
+
+	"github.com/zzet/gortex/internal/gitcmd"
+	"github.com/zzet/gortex/internal/viewmetrics"
 )
 
 // Embedded unsafe methods panic if the helper attempts a generic fallback.
@@ -379,6 +382,26 @@ func TestReadRegularFileGitPrefixRejectionRetiresStream(t *testing.T) {
 		} else if err != nil || string(data) != body || src.spawnCount() != 2 {
 			t.Fatalf("accepted prefix: bytes=%d, err=%v, spawns=%d", len(data), err, src.spawnCount())
 		}
+	}
+}
+
+func TestReadRegularFileGitKeepsTheTreePriority(t *testing.T) {
+	root := regularGitRepo(t)
+	oid := regularGit(t, root, "module small\n", "hash-object", "-w", "--stdin")
+	tree := regularGit(t, root, fmt.Sprintf("100644 blob %s\tgo.mod\n", oid), "mktree")
+	src, err := NewGitTreeSource(gitcmd.WithClass(t.Context(), gitcmd.Interactive), root, tree)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer src.Close()
+	const interactive, background = "gitcmd_spawn_total{class=interactive}", "gitcmd_spawn_total{class=background}"
+	before := viewmetrics.Read()
+	if _, _, err := src.ReadRegularFile(t.Context(), "go.mod", 100); err != nil {
+		t.Fatal(err)
+	}
+	after := viewmetrics.Read()
+	if fg, bg := after.Counters[interactive]-before.Counters[interactive], after.Counters[background]-before.Counters[background]; fg == 0 || bg != 0 {
+		t.Fatalf("spawns: interactive=%d background=%d, want only interactive", fg, bg)
 	}
 }
 
