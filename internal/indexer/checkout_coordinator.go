@@ -1683,13 +1683,16 @@ func (c *CheckoutCoordinator) cycle(ctx context.Context) (walPaused bool) {
 	if settled && through == 0 && preCtx.Err() == nil {
 		ctx, repairs = c.planTypecheckRepair(ctx, out)
 	}
-	if settled && !repairs {
+	reportSettled := func() {
 		out.cycleStarted = cycleStarted
 		out = byteMutationCycleOutcome(ctx, out)
 		recordCoordinatorCycle(out)
 		c.resumeEnrichmentAfterCycle(ctx, out)
 		c.noteCycleFailure(out)
 		c.reportCheckoutCycle(ctx, through, out)
+	}
+	if settled && !repairs {
+		reportSettled()
 		return
 	}
 	if steppedAside() {
@@ -1762,13 +1765,24 @@ func (c *CheckoutCoordinator) cycle(ctx context.Context) (walPaused bool) {
 	}
 	ctx = c.gate.withAttempt(ctx, kind, c.checkoutID, demand)
 	laneCtx, finishQueue := c.mutationYieldableQueue(ctx, priority)
-	release, err := c.gate.AcquireAdmittedForFamily(laneCtx, priority, nil, c.ticketDemand.Load, c.familyID)
+	var release func()
+	var err error
+	if repairs {
+		release, err = c.gate.acquireRepair(laneCtx, c.familyID)
+		typecheckRepairFrom(ctx).began = time.Now()
+	} else {
+		release, err = c.gate.AcquireAdmittedForFamily(laneCtx, priority, nil, c.ticketDemand.Load, c.familyID)
+	}
 	if finishQueue() && ctx.Err() == nil {
 		if release != nil {
 			release()
 		}
 		c.Signal("queued background cycle yielded to source mutation")
 		c.reportCheckoutCycle(ctx, through, CheckoutCycle{Rescheduled: true, YieldedTo: "source_mutation"})
+		return
+	}
+	if errors.Is(err, errRepairNotAllowed) {
+		reportSettled()
 		return
 	}
 	if err != nil {

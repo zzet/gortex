@@ -565,6 +565,70 @@ func TestATypecheckRepairDoesNotTakeOverALeftSelection(t *testing.T) {
 	}
 }
 
+// Two checkouts can find the lane free at the same moment. The second must
+// neither follow the first without the rest between them nor wait for the lane.
+func TestATypecheckRepairNeverQueues(t *testing.T) {
+	f := newTypecheckRepairFixture(t)
+	b := f.checkout(t, "alpha")
+	late := f.checkout(t, "late")
+	release := f.holdSlots(t)
+	b.buildRefused(t)
+	refused := late.buildRefused(t)
+	release()
+
+	refusedLate := func(when string) {
+		t.Helper()
+		out := late.poll(t)
+		if late.c.cycleSampleHook != nil {
+			t.Fatalf("the poll did not decide to repair %s", when)
+		}
+		if !idle(out) {
+			t.Fatalf("a repair started %s: %+v", when, out)
+		}
+		if id, _, _ := late.commitLayer(t); id != refused {
+			t.Fatalf("the route moved to %d %s", id, when)
+		}
+	}
+	late.betweenPlanAndLane(func() {
+		if out := b.poll(t); !out.Recomposed || !out.CommitBuilt {
+			t.Fatalf("the first repair did not run: %+v", out)
+		}
+		f.gate.restRepairs(time.Now().Add(time.Hour))
+	})
+	refusedLate("while the daemon rests")
+
+	f.gate.repairsRest = time.Time{}
+	late.betweenPlanAndLane(func() {
+		lane, err := f.gate.Acquire(t.Context(), ViewBuildBackground)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// A repair that queues gets its turn, and fails the test instead of
+		// hanging it.
+		time.AfterFunc(3*time.Second, lane)
+	})
+	refusedLate("behind another build")
+}
+
+// Only the time on the lane is charged, not a wait before it.
+func TestATypecheckRepairRestsForItsLaneTime(t *testing.T) {
+	f := newTypecheckRepairFixture(t)
+	b := f.checkout(t, "alpha")
+	release := f.holdSlots(t)
+	b.buildRefused(t)
+	release()
+	const wait = 500 * time.Millisecond
+	b.betweenPlanAndLane(func() { time.Sleep(wait) })
+	started := time.Now()
+	if out := b.poll(t); !out.Recomposed {
+		t.Fatalf("the repair did not run: %+v", out)
+	}
+	most := typecheckRepairRest * (time.Since(started) - wait)
+	if rest := time.Until(f.gate.repairsRest); rest > most {
+		t.Fatalf("the daemon rests for %s, more than %d times the lane time (%s)", rest, typecheckRepairRest, most)
+	}
+}
+
 // A layer that keeps being refused is given up, and every try is followed by a
 // rest in proportion to what it cost.
 func TestTypecheckRepairsAreBounded(t *testing.T) {

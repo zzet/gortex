@@ -71,6 +71,7 @@ type typecheckRepair struct {
 // typecheckRepairRun is one cycle that may rebuild a settled commit layer.
 type typecheckRepairRun struct {
 	layer int64
+	// began is when the repair got the lane.
 	began time.Time
 	// built is set once the cycle has built or adopted a layer for the repair.
 	built bool
@@ -129,7 +130,7 @@ func (c *CheckoutCoordinator) planTypecheckRepair(ctx context.Context, out Check
 		!c.gate.repairAllowed(now) || !c.builder.Semantic.CheckoutWorkspaces().CommittedRoom("go") {
 		return ctx, false
 	}
-	return context.WithValue(ctx, typecheckRepairKey{}, &typecheckRepairRun{layer: r.layer, began: now}), true
+	return context.WithValue(ctx, typecheckRepairKey{}, &typecheckRepairRun{layer: r.layer}), true
 }
 
 // holdTypecheckRepair restarts the quiet interval: the checkout has just built
