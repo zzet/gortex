@@ -109,9 +109,10 @@ running daemon. To recover from an unwanted warmup, stop first, then run
 again. See [Recovering from a runaway warmup](onboarding.md#recovering-from-a-runaway-warmup).
 
 When neither the config nor the daemon tracks the target any more, `untrack`
-prints that it is not tracked, changes nothing and exits with code 0. A folder
-inside a tracked repository stands for that repository, unless it has a `.git`
-of its own.
+prints that it is not tracked, changes nothing and exits with code 0. The same
+holds for a folder inside a tracked repository: `untrack` does not remove the
+repository around it. Unless the folder has a `.git` of its own, it also prints
+that repository's path and the command that removes it.
 
 ## Repository prefix collisions
 
@@ -375,10 +376,9 @@ close the preview with the command that carries the same request through, so the
   and any blockers — an intent another tracking source still holds blocks it.
   Confirmed, it reports the revoked intents and the removed node and edge counts.
   It is the deliberate removal: unlike `gortex untrack` it never demotes the
-  checkout into its family's automatic lane. `forget` requires the checkout root
-  or prefix directly (it does not climb from subdirectories), and neither
-  `forget` nor `untrack` climbs from missing subpaths, paths across a nested
-  `.git` boundary, or symlinks that escape the repository.
+  checkout into its family's automatic lane. Like `untrack`, `forget` requires
+  the checkout root or prefix directly: neither climbs from a subdirectory to
+  the repository around it.
 
 **`reconcile`** runs the pass the janitor runs on its own schedule: identities
 are confirmed or allocated, the availability and removal clocks move, and the
