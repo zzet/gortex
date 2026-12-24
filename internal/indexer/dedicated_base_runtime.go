@@ -233,8 +233,10 @@ type dedicatedBaseObservation struct {
 	CreatedAt                  int64
 	Builder                    SparseGenerationBuilder
 	PrePublish                 func(context.Context, int64) error
-	// CopyHeldBy is ClaimedDedicatedBaseRequest.CopyHeldBy.
-	CopyHeldBy func() []string
+	// HeldBy is ClaimedDedicatedBaseRequest.HeldBy.
+	HeldBy func() []string
+	// InputsRenewed is ClaimedDedicatedBaseRequest.InputsRenewed.
+	InputsRenewed func() bool
 }
 
 type dedicatedBaseResult struct {
