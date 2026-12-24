@@ -100,6 +100,7 @@ type MultiIndexer struct {
 	startReboundFiles        map[string]struct{}                // files whose waiting calls the startup bound; only its own task uses it
 	recoveryRelationsPending atomic.Int32                       // recovered failed repos awaiting ResolveRecoveredRepo publication
 	boundRecoveryRelations   map[string]*boundRecoveryRelations // guarded by mu; releases pending debt on untrack or replacement
+	batchTracks              atomic.Int32                       // repositories being added in batch mode, which leaves their references unbound
 	contractCoreRuntime      atomic.Pointer[ContractCoreRuntimeHooks]
 	// contractSources caches the accepted bytes each journal fingerprinted,
 	// by source fingerprint, for contract analysis reads.
@@ -4589,6 +4590,10 @@ func (mi *MultiIndexer) trackPreparedRepoSourceCtx(
 			return recoveryErr
 		}
 		topologyChanged = true
+		if batchMode.deferResolve {
+			mi.batchTracks.Add(1)
+			defer mi.batchTracks.Add(-1)
+		}
 
 		var indexErr error
 		result, indexErr = idx.indexCtxRaw(ctx, absPath)
