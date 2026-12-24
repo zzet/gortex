@@ -302,6 +302,13 @@ func TestSourceSearchTimeoutBoundaryInterruptions(t *testing.T) {
 	})
 
 	t.Run("symlink escaping checkout excludes hit", func(t *testing.T) {
+		probeDir := t.TempDir()
+		probeTarget := filepath.Join(probeDir, "target")
+		require.NoError(t, os.WriteFile(probeTarget, nil, 0o644))
+		if err := os.Symlink(probeTarget, filepath.Join(probeDir, "probe")); err != nil {
+			t.Skipf("symlinks unavailable: %v", err)
+		}
+
 		srv, root := setupTestServer(t)
 		require.NoError(t, os.Remove(filepath.Join(root, "main.go")))
 		writeFiles(t, root, map[string]string{"a.go": "package a\n// needle alpha\n"})
