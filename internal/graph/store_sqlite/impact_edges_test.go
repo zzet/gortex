@@ -1,8 +1,10 @@
 package store_sqlite
 
 import (
+	"cmp"
 	"context"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"testing"
 
@@ -17,7 +19,7 @@ func TestReadImpactEdgesSQLiteFilteredPrefixAcrossAnchors(t *testing.T) {
 	t.Cleanup(func() { _ = s.Close() })
 	var edges []*graph.Edge
 	for i := range 140 {
-		edges = append(edges, &graph.Edge{From: "hidden", To: "z", Kind: graph.EdgeCalls, Line: i + 1, Meta: map[string]any{"via": "spring.Bean"}})
+		edges = append(edges, &graph.Edge{From: "bean", To: "z", Kind: graph.EdgeCalls, Line: i + 1, Meta: map[string]any{"via": "spring.Bean"}})
 	}
 	edges = append(edges,
 		&graph.Edge{From: "first", To: "z", Kind: graph.EdgeCalls, Line: 141, Confidence: .75, ConfidenceLabel: "INFERRED", Origin: graph.OriginLSPResolved},
@@ -63,6 +65,47 @@ func TestReadImpactEdgesSQLiteFilteredPrefixAcrossAnchors(t *testing.T) {
 	require.True(t, cut.Truncated)
 	require.Equal(t, 140, cut.Scanned)
 	require.Empty(t, cut.Rows)
+}
+
+func TestReadImpactEdgesSQLiteResumesIncomingInCallerOrder(t *testing.T) {
+	s, err := Open(filepath.Join(t.TempDir(), "resume.sqlite"))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = s.Close() })
+	var edges []*graph.Edge
+	for _, to := range []string{"b", "c", "a"} {
+		for i := 299; i >= 0; i-- {
+			edges = append(edges, &graph.Edge{From: "f" + strconv.Itoa(i%3), To: to, Kind: graph.EdgeCalls, FilePath: strconv.Itoa(i%2) + ".go", Line: i + 1})
+		}
+		edges = append(edges, &graph.Edge{From: "f0", To: to, Kind: graph.EdgeReferences})
+	}
+	s.AddBatch(nil, edges)
+	q := graph.ImpactEdgeQuery{Limit: 1000, ScanLimit: 5000}
+	want, err := s.ReadImpactEdges(t.Context(), []string{"b", "c", "a"}, q)
+	require.NoError(t, err)
+	require.Equal(t, 903, want.Scanned)
+	for _, to := range []string{"a", "b", "c"} {
+		require.Len(t, want.Rows[to], 301)
+		require.True(t, slices.IsSortedFunc(want.Rows[to], func(x, y *graph.Edge) int {
+			return cmp.Or(cmp.Compare(x.Kind, y.Kind), cmp.Compare(x.From, y.From), cmp.Compare(x.FilePath, y.FilePath), cmp.Compare(x.Line, y.Line))
+		}))
+	}
+	q.Limit = 302
+	q = q.WithVisibility(func(ctx context.Context, rows []*graph.Edge) ([]*graph.Edge, error) {
+		visible := rows[:0]
+		for _, edge := range rows {
+			if edge.Kind == graph.EdgeReferences {
+				visible = append(visible, edge)
+			}
+		}
+		return visible, ctx.Err()
+	})
+	masked, err := s.ReadImpactEdges(t.Context(), []string{"b", "c", "a"}, q)
+	require.NoError(t, err)
+	require.False(t, masked.Truncated)
+	require.Equal(t, 903, masked.Scanned)
+	for _, to := range []string{"a", "b", "c"} {
+		require.Equal(t, want.Rows[to][300:], masked.Rows[to])
+	}
 }
 
 func TestReadImpactEdgesSQLiteDispatchPrefixAndCancellation(t *testing.T) {

@@ -9,8 +9,9 @@ import (
 )
 
 // ReadImpactEdges visits the caller's anchors in order, and each anchor's
-// adjacency in the generation index's (kind, rowid) order. A visibility mask
-// may need another SQLite query, so the cursor closes between candidate pages.
+// adjacency in a fixed order: (kind, caller, site) for incoming rows, the
+// generation index's (kind, rowid) for outgoing ones. A visibility mask may
+// need another SQLite query, so the cursor closes between candidate pages.
 func (s *Store) ReadImpactEdges(ctx context.Context, ids []string, q graph.ImpactEdgeQuery) (graph.ImpactEdgeBatch, error) {
 	if err := ctx.Err(); err != nil {
 		return graph.ImpactEdgeBatch{Truncated: true}, err
@@ -28,21 +29,58 @@ func (s *Store) ReadImpactEdges(ctx context.Context, ids []string, q graph.Impac
 	// A reach scan whose candidate budget covers every physical row cannot
 	// pause mid-chunk. Avoid projecting and decoding an unused cursor per row.
 	resumable := q.Limit < q.ScanLimit
-	if resumable {
+	if resumable && q.Outgoing {
 		cols = `id, ` + cols
 	}
 	var afterID int64
 	var afterKind graph.EdgeKind
+	var after *graph.Edge
+	var rest []*graph.Edge
 	return q.Collect(ctx, func(remaining int, yield func(*graph.Edge) bool) (bool, error) {
 		if len(ids) == 0 {
 			return false, nil
 		}
+		yieldRest := func() (bool, error) {
+			for len(rest) != 0 {
+				edge := rest[0]
+				rest = rest[1:]
+				if !yield(edge) {
+					return true, nil
+				}
+			}
+			ids = ids[1:]
+			after, rest = nil, nil
+			return len(ids) != 0, nil
+		}
+		if rest != nil {
+			return yieldRest()
+		}
 		chunk := ids[:min(len(ids), lookupChunkSize)]
+		if !q.Outgoing {
+			n := 1
+			for after == nil && n < len(chunk) && chunk[n-1] < chunk[n] {
+				n++
+			}
+			chunk = chunk[:n]
+		}
+		read := len(chunk)
 		var sql strings.Builder
 		args := make([]any, 0, len(chunk)+9)
-		// Resume the first bucket with two disjoint index seeks. OFFSET or
-		// re-reading a larger prefix would charge the same rows repeatedly.
-		if afterID != 0 {
+		if !q.Outgoing {
+			sql.WriteString(`SELECT ` + cols + ` FROM edges INDEXED BY ` + index + ` WHERE view_gen = ? AND ` + column + ` IN (` + inPlaceholders(len(chunk)) + `)`)
+			args = append(args, s.viewGen)
+			for _, id := range chunk {
+				args = append(args, id)
+			}
+			if after != nil {
+				sql.WriteString(` AND kind >= ? AND (kind, from_id, file_path, line) > (?, ?, ?, ?)`)
+				args = append(args, after.Kind, after.Kind, after.From, after.FilePath, after.Line)
+			}
+			sql.WriteString(` ORDER BY ` + column + `, kind, from_id, file_path, line`)
+			chunk = nil
+		} else if afterID != 0 {
+			// Resume the first bucket with two disjoint index seeks. OFFSET or
+			// re-reading a larger prefix would charge the same rows repeatedly.
 			prefix := `SELECT ` + cols + ` FROM edges INDEXED BY ` + index + ` WHERE view_gen = ? AND ` + column + ` = ? AND kind `
 			sql.WriteString(prefix + `= ? AND id > ? UNION ALL ` + prefix + `> ?`)
 			args = append(args, s.viewGen, chunk[0], afterKind, afterID, s.viewGen, chunk[0], afterKind)
@@ -68,9 +106,29 @@ func (s *Store) ReadImpactEdges(ctx context.Context, ids []string, q graph.Impac
 		}
 		var scanner rowScanner = rows
 		var cursor *analysisEdgePageScanner
-		if resumable {
+		if resumable && q.Outgoing {
 			cursor = &analysisEdgePageScanner{rows: rows}
 			scanner = cursor
+		}
+		if after != nil {
+			rest = []*graph.Edge{}
+			for rows.Next() {
+				edge, scanErr := scan(scanner)
+				if scanErr != nil {
+					yield(nil)
+					_ = rows.Close()
+					return false, scanErr
+				}
+				rest = append(rest, edge)
+			}
+			if err := rows.Err(); err != nil {
+				_ = rows.Close()
+				return false, err
+			}
+			if err := rows.Close(); err != nil {
+				return false, err
+			}
+			return yieldRest()
 		}
 		for rows.Next() {
 			edge, scanErr := scan(scanner)
@@ -80,13 +138,14 @@ func (s *Store) ReadImpactEdges(ctx context.Context, ids []string, q graph.Impac
 				return false, scanErr
 			}
 			if !yield(edge) {
-				if cursor != nil && edge != nil {
-					anchor := edge.To
+				if resumable && edge != nil {
 					if q.Outgoing {
-						anchor = edge.From
+						ids = ids[slices.Index(ids, edge.From):]
+						afterKind, afterID = edge.Kind, cursor.id
+					} else {
+						ids = ids[slices.Index(ids, edge.To):]
+						after = edge
 					}
-					ids = ids[slices.Index(ids, anchor):]
-					afterKind, afterID = edge.Kind, cursor.id
 				}
 				// At the physical cap, proving EOF would itself cost another
 				// physical row. The observed prefix is still useful.
@@ -97,7 +156,7 @@ func (s *Store) ReadImpactEdges(ctx context.Context, ids []string, q graph.Impac
 			_ = rows.Close()
 			return false, err
 		}
-		ids = ids[min(len(ids), lookupChunkSize):]
+		ids = ids[read:]
 		afterID = 0
 		return len(ids) != 0, rows.Close()
 	})

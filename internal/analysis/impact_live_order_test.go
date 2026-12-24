@@ -1,6 +1,7 @@
 package analysis
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"path/filepath"
@@ -215,4 +216,53 @@ func TestLiveImpactStorageOrderIndependence(t *testing.T) {
 		require.Equal(t, "c-49", res.ByDepth[1][maxImpactEntriesPerTier-1].ID)
 		require.Equal(t, original, tier, "must not mutate caller-owned tier slice")
 	})
+}
+
+func TestLiveImpactSQLiteAnswerIgnoresRowOrder(t *testing.T) {
+	measure := func(t *testing.T, nodes []*graph.Node, edges []*graph.Edge) *ImpactResult {
+		s, err := store_sqlite.Open(filepath.Join(t.TempDir(), "rows.db"))
+		require.NoError(t, err)
+		defer s.Close()
+		s.AddBatch(nodes, edges)
+		res := &ImpactResult{ByDepth: make(map[int][]ImpactEntry)}
+		fillImpactLive(context.Background(), s, res, []string{"seed"})
+		return res
+	}
+
+	for _, tc := range []struct {
+		name      string
+		callers   int
+		listed    int
+		truncated bool
+	}{
+		{name: "below the limit", callers: 5, listed: 5},
+		{name: "above the limit", callers: maxImpactEntriesPerTier + 30, listed: maxImpactEntriesPerTier - 1, truncated: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			nodes := []*graph.Node{{ID: "seed", Name: "seed", Kind: graph.KindFunction}}
+			var edges []*graph.Edge
+			for i := range tc.callers {
+				id := fmt.Sprintf("c-%02d", i)
+				nodes = append(nodes, &graph.Node{ID: id, Name: id, Kind: graph.KindFunction})
+				edges = append(edges,
+					&graph.Edge{From: id, To: "seed", Kind: graph.EdgeCalls, Line: 1, Confidence: 0.5},
+					&graph.Edge{From: id, To: "seed", Kind: graph.EdgeReferences, Line: 2, Confidence: 1},
+				)
+			}
+			edges = append(edges,
+				&graph.Edge{From: "c-00", To: "seed", Kind: graph.EdgeCalls, Line: 9, Confidence: 1},
+				&graph.Edge{From: "c-00", To: "seed", Kind: graph.EdgeCalls, FilePath: "a.go", Line: 3, Confidence: 0.9},
+			)
+			reversed := slices.Clone(edges)
+			slices.Reverse(reversed)
+
+			want, got := measure(t, nodes, edges), measure(t, nodes, reversed)
+			require.Equal(t, tc.truncated, got.Truncated)
+			require.Len(t, got.ByDepth[1], tc.listed)
+			require.Equal(t, want.ByDepth, got.ByDepth)
+			require.True(t, slices.IsSortedFunc(got.ByDepth[1], func(a, b ImpactEntry) int {
+				return cmp.Compare(a.ID, b.ID)
+			}))
+		})
+	}
 }
