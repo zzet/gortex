@@ -190,7 +190,7 @@ func (b *SparseGenerationBuilder) buildWorkingTreeLayer(ctx context.Context, req
 			return b.Build(ctx, req)
 		}
 	}
-	if lane, _ := ctx.Value(importBuildLaneKey{}).(*importBuildLane); lane != nil && lane.gate != nil {
+	if lane, _ := ctx.Value(importBuildLaneKey{}).(*importBuildLane); lane != nil && !lane.promoted && lane.gate != nil {
 		epochs, eligible, err := b.importPreparationEpochs(ctx, req)
 		if err != nil {
 			return 0, BuildReport{}, err
@@ -202,7 +202,11 @@ func (b *SparseGenerationBuilder) buildWorkingTreeLayer(ctx context.Context, req
 				return 0, BuildReport{}, err
 			}
 			defer release()
-			leave = lane.leave
+			leave = func() {
+				if !lane.promoted {
+					lane.leave()
+				}
+			}
 			reenter = func(ctx context.Context, yieldable bool) (context.Context, error) {
 				var err error
 				ctx, err = lane.reenter(ctx, yieldable)
