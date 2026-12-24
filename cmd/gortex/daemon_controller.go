@@ -1283,6 +1283,10 @@ func (c *realController) status(ctx context.Context, waitForAggregate bool) (dae
 	if mw := c.watcher(); mw != nil {
 		applyWatcherStatus(&resp, mw.RepoWatchStatuses())
 	}
+	removing := c.lifecycle.RepositoriesBeingRemoved()
+	for i := range resp.TrackedRepos {
+		resp.TrackedRepos[i].Removing = removing[resp.TrackedRepos[i].Prefix]
+	}
 	if c.multiIndexer != nil {
 		resp.RepositoryLanes = c.multiIndexer.RepositoryLanes()
 		topology := c.multiIndexer.ReachTopology()
