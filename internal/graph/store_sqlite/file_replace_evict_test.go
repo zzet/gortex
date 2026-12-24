@@ -58,7 +58,7 @@ func edgeOrder(t *testing.T, db *sql.DB) []string {
 func TestReplaceFilesEqualsRewrite(t *testing.T) {
 	fn := func(name string, line int, meta map[string]any) *graph.Node {
 		return &graph.Node{ID: "b.go::" + name, Kind: graph.KindFunction, Name: name, FilePath: "b.go",
-			StartLine: line, EndLine: line + 5, Language: "go", Meta: meta}
+			StartLine: line, EndLine: line + 5, StartColumn: line + 1, EndColumn: line + 2, Language: "go", Meta: meta}
 	}
 	call := func(from, to string, line int) *graph.Edge {
 		return &graph.Edge{From: "b.go::" + from, To: to, Kind: graph.EdgeCalls, FilePath: "b.go", Line: line, Confidence: 0.9, Origin: "ast"}
@@ -269,9 +269,9 @@ func TestReplaceFilesKeepsTheLinksOfTheGitHistory(t *testing.T) {
 	}
 }
 
-// A project of a few edges is indexed first and a large one after it: until the
+// A project of a few rows is indexed first and a large one after it: until the
 // statistics are measured again, SQLite takes the store for a tiny one.
-func TestMovedLinesFindTheirEdgesByRowID(t *testing.T) {
+func TestMovedLinesFindTheirRowsByKey(t *testing.T) {
 	s, err := Open(filepath.Join(t.TempDir(), "g.sqlite"))
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = s.Close() })
@@ -280,10 +280,14 @@ func TestMovedLinesFindTheirEdgesByRowID(t *testing.T) {
 		nil,
 		{{"edges", "edges_by_generation", "10 10 1"}, {"edges", "edges_by_kind", "10 3"}},
 		{{"edges", "edges_by_generation", "2670445 1001 1"}, {"edges", "edges_by_kind", "2670445 501"}},
+		{{"nodes", "nodes_by_generation", "5 5 1"}, {"nodes", "nodes_by_kind", "5 2 2"}},
+		{{"nodes", "nodes_by_generation", "50 50 1"}, {"nodes", "nodes_by_kind", "50 13 13"}},
+		{{"nodes", "nodes_by_generation", "600000 1001 1"}, {"nodes", "nodes_by_kind", "600000 1001 1001"}},
 	} {
 		withReceiverPlanLockWriter(t, s, func(ctx context.Context, conn *sql.Conn) {
 			writeBatchUpdatePlanLockStats(t, ctx, conn, rows)
 			require.Equal(t, []string{edgeRowidSeek}, explainOnConn(t, ctx, conn, moveEdgeLineSQL, 7, 1), "%v", rows)
+			require.Equal(t, []string{"SEARCH nodes " + nodeKeySeek}, explainOnConn(t, ctx, conn, moveNodeLinesSQL, 1, 2, 3, 4, "n", 1), "%v", rows)
 		})
 	}
 }

@@ -486,6 +486,9 @@ func edgeRowColumns(r sqliteReindexRow) []any {
 	}
 }
 
+// moveNodeLinesSQL runs once per moved node, for the reason moveEdgeLineSQL does.
+const moveNodeLinesSQL = `UPDATE nodes SET start_line = ?, end_line = ?, start_column = ?, end_column = ? WHERE id = ? AND view_gen = ?`
+
 // keepReplacedNodesTx picks the nodes the replacement re-adds under the same
 // identity; the batch's upsert then writes only those that changed. A node
 // whose lines alone moved is updated here, which touches no index: the
@@ -513,7 +516,7 @@ FROM nodes WHERE `+nodeScoped, nodeArgs...)
 	}
 	defer rows.Close() //nolint:errcheck // closed explicitly below on success
 	kept.nodes = make(map[string]*graph.Node)
-	var moved [][5]any
+	var moved []*graph.Node
 	var unsigned []string
 	for rows.Next() {
 		var (
@@ -531,7 +534,7 @@ FROM nodes WHERE `+nodeScoped, nodeArgs...)
 		}
 		kept.nodes[id] = n
 		if at != [4]int{n.StartLine, n.EndLine, n.StartColumn, n.EndColumn} {
-			moved = append(moved, [5]any{id, n.StartLine, n.EndLine, n.StartColumn, n.EndColumn})
+			moved = append(moved, n)
 		}
 		// The upsert keeps a stored signature the fresh node does not state.
 		if hadSig && !signed[id] {
@@ -545,10 +548,15 @@ FROM nodes WHERE `+nodeScoped, nodeArgs...)
 		return err
 	}
 	if len(moved) > 0 {
-		if _, err := countNodeWrite(execJSON(ctx, tx, `UPDATE nodes SET start_line = json_extract(moved.value, '$[1]'),
-  end_line = json_extract(moved.value, '$[2]'), start_column = json_extract(moved.value, '$[3]'), end_column = json_extract(moved.value, '$[4]')
-FROM json_each(?) AS moved WHERE nodes.id = json_extract(moved.value, '$[0]') AND nodes.view_gen = ?`, moved, s.viewGen)); err != nil {
+		stmt, err := tx.PrepareContext(ctx, moveNodeLinesSQL)
+		if err != nil {
 			return err
+		}
+		defer stmt.Close() //nolint:errcheck // the transaction reports what matters
+		for _, n := range moved {
+			if _, err := countNodeWrite(stmt.ExecContext(ctx, n.StartLine, n.EndLine, n.StartColumn, n.EndColumn, n.ID, s.viewGen)); err != nil {
+				return err
+			}
 		}
 	}
 	if len(unsigned) > 0 {
