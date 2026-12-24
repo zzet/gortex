@@ -35,6 +35,28 @@ func readFold(t *testing.T, f *coordinatorFixture, c *CheckoutCoordinator) foldR
 	return out
 }
 
+// foldAtAnyDepth lets the compactor fold any chain above one layer, by its
+// stepped copy or by the one-shot copy.
+func foldAtAnyDepth(t *testing.T, stepped bool) {
+	t.Helper()
+	wasStepped, wasPaths := steppedChainFoldEnabled, dirtyChainFoldPaths
+	steppedChainFoldEnabled, dirtyChainFoldPaths = stepped, 0
+	t.Cleanup(func() { steppedChainFoldEnabled, dirtyChainFoldPaths = wasStepped, wasPaths })
+}
+
+// foldRoutedChain has the compactor fold the whole routed chain into one layer.
+func foldRoutedChain(t *testing.T, f *coordinatorFixture, c *CheckoutCoordinator) {
+	t.Helper()
+	ctx, route := t.Context(), f.route()
+	depth := len(c.dirtyChainMembers(ctx, route.DirtyGenerationID))
+	require.Greater(t, depth, 1)
+	report := c.compactDirtyChain(ctx, CheckoutCycle{
+		DirtyGenerationID: route.DirtyGenerationID, CommitGenerationID: route.CommitGenerationID, DirtyChainDepth: depth,
+	})
+	require.Equal(t, dirtyChainCompactionFlipped, report.Outcome, "%+v", report)
+	require.Len(t, c.dirtyChainMembers(ctx, f.route().DirtyGenerationID), 1)
+}
+
 // Hand-made chains, folded by both copies: what the view reads of
 // graph.semantic is the same before and after, and so is the debt, except that
 // one row stands for all files of the fold: a debt for one of them is a debt
@@ -51,6 +73,9 @@ func TestChainFoldKeepsSemanticCompletenessAndDebt(t *testing.T) {
 	}
 	complete := func(paths ...string) layer {
 		return layer{replaces: paths, state: store_sqlite.ProducerStateComplete}
+	}
+	lasting := func(paths ...string) layer {
+		return layer{replaces: paths, state: store_sqlite.ProducerStateIncomplete, reason: "the build ran no type checker's stage"}
 	}
 	f, c, _ := semanticChainFixtureProduct(t, kindParityTree())
 	coordinatorReconcile(t, c)
@@ -93,7 +118,15 @@ func TestChainFoldKeepsSemanticCompletenessAndDebt(t *testing.T) {
 			owed: []string{b}, folded: []string{a, b}},
 		{name: "a new debt above a repaired row", layers: []layer{deferred(a), complete(a), deferred(b)}, state: graphview.StateIncomplete,
 			owed: []string{b}, folded: []string{a, b}},
-		{name: "a lasting reason", layers: []layer{{replaces: []string{a}, state: store_sqlite.ProducerStateIncomplete, reason: "the build ran no type checker's stage"}, complete(a)},
+		{name: "a lasting reason", layers: []layer{lasting(a), complete(a)}, state: graphview.StateIncomplete},
+		{name: "a lasting reason above an open debt", layers: []layer{deferred(a), lasting(b)}, state: graphview.StateIncomplete,
+			owed: []string{a}, folded: []string{a, b}},
+		{name: "a lasting reason above an open debt of the same file", layers: []layer{deferred(a), lasting(a)}, state: graphview.StateIncomplete,
+			owed: []string{a}, folded: []string{a}},
+		{name: "a lasting reason below an open debt", layers: []layer{lasting(b), deferred(a)}, state: graphview.StateIncomplete,
+			owed: []string{a}, folded: []string{a, b}},
+		{name: "a lasting reason above a paid debt", layers: []layer{deferred(a), complete(a), lasting(b)}, state: graphview.StateIncomplete},
+		{name: "a lasting reason above a deleted debt", layers: []layer{deferred(a), {deletes: []string{a}, state: store_sqlite.ProducerStateComplete}, lasting(b)},
 			state: graphview.StateIncomplete},
 	} {
 		for name, copy := range map[string]chainCopier{"one-shot": c.copyChainAtOnce, "stepped": c.copyChainInline()} {
@@ -121,9 +154,10 @@ func TestChainFoldKeepsSemanticCompletenessAndDebt(t *testing.T) {
 				require.Equal(t, tc.state, state, "before the fold")
 				require.Equal(t, tc.owed, owed, "before the fold")
 
-				to, _ := reserve(t, commit.GenerationID)
+				to, folded := reserve(t, commit.GenerationID)
 				_, finish, err := copy(ctx, chain, to)
 				require.NoError(t, err)
+				require.NoError(t, c.carryOpenDebt(ctx, chain, folded))
 				publish(t, to)
 				finish(ctx, true)
 				state, owed = read(t, to)
@@ -142,9 +176,7 @@ func TestChainFoldKeepsPaidEnrichmentPaid(t *testing.T) {
 	for _, stepped := range []bool{true, false} {
 		t.Run(fmt.Sprintf("stepped=%t", stepped), func(t *testing.T) {
 			t.Setenv("GORTEX_ENRICHMENT_FOLLOWUP", "on")
-			wasStepped, wasPaths := steppedChainFoldEnabled, dirtyChainFoldPaths
-			steppedChainFoldEnabled, dirtyChainFoldPaths = stepped, 0 // fold at any depth above one
-			t.Cleanup(func() { steppedChainFoldEnabled, dirtyChainFoldPaths = wasStepped, wasPaths })
+			foldAtAnyDepth(t, stepped)
 			f, c, _ := semanticChainFixtureProduct(t, kindParityTree())
 			c.followup.quiet, c.compaction.quiet = -1, -1
 			coordinatorReconcile(t, c)
@@ -160,14 +192,7 @@ func TestChainFoldKeepsPaidEnrichmentPaid(t *testing.T) {
 			}
 			fold := func() {
 				t.Helper()
-				route := f.route()
-				depth := len(c.dirtyChainMembers(ctx, route.DirtyGenerationID))
-				require.Greater(t, depth, 1)
-				report := c.compactDirtyChain(ctx, CheckoutCycle{
-					DirtyGenerationID: route.DirtyGenerationID, CommitGenerationID: route.CommitGenerationID, DirtyChainDepth: depth,
-				})
-				require.Equal(t, dirtyChainCompactionFlipped, report.Outcome, "%+v", report)
-				require.Len(t, c.dirtyChainMembers(ctx, f.route().DirtyGenerationID), 1)
+				foldRoutedChain(t, f, c)
 			}
 			edits := kindParityEdits()
 			for _, e := range edits[:2] {
@@ -195,5 +220,66 @@ func TestChainFoldKeepsPaidEnrichmentPaid(t *testing.T) {
 			fold()
 			require.Equal(t, paid, readFold(t, f, c), "folding a paid fold")
 		})
+	}
+}
+
+// Real edits that leave a layer with a lasting gap above a layer that is owed
+// to the follow-up. The fold keeps the debt, and the follow-up that pays it
+// leaves the view equal to a clean index of the working tree.
+func TestChainFoldKeepsDebtUnderALastingGap(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		tree        map[string]string
+		owing, then map[string]string // the edit that owes, and the one above it
+		restart     bool              // the daemon restarts between them, and defers nothing after it
+		producer    graphview.CapabilityID
+	}{
+		{name: "clones, then a comment", tree: cloneFollowupTree(cloneFollowupOtherBody), producer: graphview.CapSimilarity,
+			owing: map[string]string{"prod/clone_b.go": cloneFollowupBSource(kindParityCloneBody)},
+			then:  map[string]string{"prod/sib_b.go": "package prod\n\n// Other is reworded.\nfunc Other() int {\n\treturn Limit\n}\n"}},
+		{name: "types, then a file without any", tree: kindParityTree(), producer: graphview.CapSemantic, restart: true,
+			owing: kindParityEdits()[0].write,
+			then:  map[string]string{"README.md": "# Title\n\nWords.\n"}},
+	} {
+		for _, stepped := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%s/stepped=%t", tc.name, stepped), func(t *testing.T) {
+				t.Setenv("GORTEX_ENRICHMENT_FOLLOWUP", "off")
+				foldAtAnyDepth(t, stepped)
+				f, c, mgr := semanticChainFixtureProduct(t, tc.tree)
+				coordinatorReconcile(t, c)
+				if tc.restart {
+					c.noteBuildMotion() // the edit after it defers its type check
+				}
+				applyKindParityEdit(t, f.worktree, kindParityEdit{write: tc.owing})
+				coordinatorReconcile(t, c)
+				if tc.restart {
+					c = f.inertCoordinator(t, CheckoutCoordinatorConfig{Builder: c.builder})
+				}
+				c.followup.quiet, c.compaction.quiet = -1, -1
+				applyKindParityEdit(t, f.worktree, kindParityEdit{write: tc.then})
+				coordinatorReconcile(t, c)
+
+				open := readFold(t, f, c)
+				layers, err := c.derivedDebtLayers(t.Context(), f.route().DirtyGenerationID)
+				require.NoError(t, err)
+				require.Len(t, layers, 2)
+				top := layers[1].rows[string(tc.producer)]
+				require.Equal(t, store_sqlite.ProducerStateIncomplete, top.State)
+				require.NotEqual(t, graphview.ReasonDeferredToFollowup, top.Reason)
+				require.NotEmpty(t, open.owed[tc.producer])
+
+				foldRoutedChain(t, f, c)
+				folded := readFold(t, f, c)
+				require.Equal(t, open.view, folded.view)
+				require.Subset(t, folded.owed[tc.producer], open.owed[tc.producer])
+
+				require.Equal(t, followupLanded, c.runEnrichmentFollowup(t.Context()))
+				require.Empty(t, readFold(t, f, c).owed)
+				view := chainMaterialize(t, f)
+				defer view.Close()
+				kindParityCheckIndexed(t, "the follow-up over the fold", f.worktree, view.Reader, nil,
+					func() graph.Reader { return nil }, builderIndexSemantic(mgr))
+			})
+		}
 	}
 }
