@@ -653,7 +653,7 @@ func (h *HTTPExtractor) extract(
 
 	var out []Contract
 	fileConsts := &sameFileURLConsts{text: text}
-	syntax := newJSSyntax(filePath, lang, text)
+	syntax := newJSSyntax(filePath, lang, text, tree)
 
 	// C# ASP.NET attribute routing needs class context: a controller's
 	// class-level [Route("api/[controller]")] prefix and its verb-less
