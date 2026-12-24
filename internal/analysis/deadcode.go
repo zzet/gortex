@@ -505,7 +505,7 @@ func FindDeadCode(g graph.Reader, processes *ProcessResult, excludePatterns []st
 			if n.Language == "java" {
 				overridden := false
 				for _, e := range outEdges {
-					if e.Kind == graph.EdgeAnnotated && e.To == javaOverrideAnnoID {
+					if e.Kind == graph.EdgeAnnotated && isJavaOverrideAnno(e.To) {
 						overridden = true
 						break
 					}
@@ -1103,6 +1103,12 @@ var keywordVisibilityLangs = map[string]bool{
 // for @Override (mirrors languages.AnnotationNodeID("java", "Override"),
 // duplicated here to avoid an analysis→parser import).
 const javaOverrideAnnoID = "annotation::java::Override"
+
+// isJavaOverrideAnno matches that ID as the indexer stores it: bare, or
+// behind the repository prefix ("<repo>/annotation::java::Override").
+func isJavaOverrideAnno(id string) bool {
+	return id == javaOverrideAnnoID || strings.HasSuffix(id, "/"+javaOverrideAnnoID)
+}
 
 // isExportedNode reports whether n is part of the public API surface and
 // therefore not a dead-code candidate even with zero callers. For
