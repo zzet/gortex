@@ -3,9 +3,11 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -56,7 +58,7 @@ type untrackBoundaryFixture struct {
 	mayClose   bool
 }
 
-func setupUntrackBoundary(t *testing.T) *untrackBoundaryFixture {
+func setupUntrackBoundary(t *testing.T, extraSource string) *untrackBoundaryFixture {
 	t.Helper()
 	root := t.TempDir()
 	t.Setenv("HOME", filepath.Join(root, "home"))
@@ -69,7 +71,7 @@ func setupUntrackBoundary(t *testing.T) *untrackBoundaryFixture {
 
 	notes := filepath.Join(root, "notes")
 	require.NoError(t, os.Mkdir(notes, 0o700))
-	require.NoError(t, os.WriteFile(filepath.Join(notes, "main.go"), []byte("package notes\n\nfunc UntrackBoundaryNote() {}\n"), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(notes, "main.go"), []byte("package notes\n\nfunc UntrackBoundaryNote() {}\n"+extraSource), 0o600))
 	cfgPath := filepath.Join(root, "config.yaml")
 	gc := &config.GlobalConfig{}
 	gc.SetConfigPath(cfgPath)
@@ -198,21 +200,22 @@ func (f *untrackBoundaryFixture) startConfirmed(
 }
 
 func TestMCPUntrackPrecommitCancellationPreservesPublicOwner(t *testing.T) {
-	f := setupUntrackBoundary(t)
+	f := setupUntrackBoundary(t, "")
 	release, err := f.store.HoldWriteGate(t.Context())
 	require.NoError(t, err)
 	cancel, canceledReply := f.startConfirmed(t, release)
 	require.Eventually(t, func() bool {
-		return janitorOwnedStackContains("(*Server).handleUntrackRepository", "(*Store).purgeRepoWithRestubsContext", "(*sqliteWriteGate).lockContext")
+		return janitorOwnedStackContains("(*Server).handleUntrackRepository", "(*Store).shouldDrainBaseRepoRows", "(*sqliteWriteGate).lockContext")
 	}, 3*time.Second, 5*time.Millisecond, "confirmed teardown did not park at the real writer gate")
 	require.NotNil(t, f.store.GetNode(untrackBoundarySymbol), "gate wait must precede target deletion")
+	require.True(t, f.configured(t), "gate wait must precede durable withdrawal")
 
 	cancel()
 	canceledReply()
-	release()
 	require.Eventually(t, func() bool {
 		return !janitorOwnedStackContains("(*Server).handleUntrackRepository")
-	}, 5*time.Second, 5*time.Millisecond, "owned canceled teardown did not join after release")
+	}, 5*time.Second, 5*time.Millisecond, "owned canceled teardown did not join while the writer was held")
+	release()
 	assert.Contains(t, string(f.search(t)), untrackBoundarySymbol, "the same target must still serve exact public search after precommit cancellation")
 	assert.True(t, f.configured(t), "cancellation must preserve the tracked config entry")
 
@@ -234,7 +237,7 @@ func TestMCPUntrackPrecommitCancellationPreservesPublicOwner(t *testing.T) {
 }
 
 func TestMCPUntrackPostcommitCancellationCompletesOwnedCleanup(t *testing.T) {
-	f := setupUntrackBoundary(t)
+	f := setupUntrackBoundary(t, "")
 	f.store.armed.Store(true)
 	var released atomic.Bool
 	release := func() {
@@ -259,4 +262,48 @@ func TestMCPUntrackPostcommitCancellationCompletesOwnedCleanup(t *testing.T) {
 	}, 5*time.Second, 5*time.Millisecond, "owned postcommit teardown did not join after release")
 	assert.Nil(t, f.store.GetNode(untrackBoundarySymbol), "cancellation after commit leaves deletion in effect")
 	assert.False(t, f.configured(t), "owned postcommit cleanup must finish durable config removal")
+}
+
+func TestMCPUntrackCancellationAfterCommittedDrainKeepsProgress(t *testing.T) {
+	var source strings.Builder
+	for n := range 1100 {
+		fmt.Fprintf(&source, "func Node%04d() {}\n", n)
+	}
+	f := setupUntrackBoundary(t, source.String())
+	before := len(f.store.GetRepoNodes("notes"))
+	entered, resume := make(chan struct{}), make(chan struct{})
+	unblock := sync.OnceFunc(func() { close(resume) })
+	pause := sync.OnceFunc(func() {
+		close(entered)
+		<-resume
+	})
+	restore := store_sqlite.SetBaseDrainChunkHookForTest(func(prefix, phase string, _ int) {
+		if prefix == "notes" && phase == "unreferenced_nodes" {
+			pause()
+		}
+	})
+	t.Cleanup(restore)
+	cancel, canceledReply := f.startConfirmed(t, unblock)
+	select {
+	case <-entered:
+	case <-time.After(15 * time.Second):
+		t.Fatal("confirmed untrack did not commit a node chunk")
+	}
+
+	require.False(t, f.configured(t), "config withdrawal must precede committed deletion")
+	remaining := len(f.store.GetRepoNodes("notes"))
+	require.Positive(t, remaining, "the paused operation must still own cleanup")
+	require.Less(t, remaining, before, "the first node chunk must already be visible")
+
+	cancel()
+	canceledReply()
+	require.True(t, janitorOwnedStackContains("(*Server).handleUntrackRepository"),
+		"the request can return while the daemon still owns the paused operation")
+	unblock()
+	require.Eventually(t, func() bool {
+		return !janitorOwnedStackContains("(*Server).handleUntrackRepository")
+	}, 15*time.Second, 5*time.Millisecond, "owned cleanup did not finish after request cancellation")
+	require.Empty(t, f.store.GetRepoNodes("notes"), "cleanup must remove the remaining payload after cancellation")
+	require.False(t, f.configured(t))
+	require.NotContains(t, string(f.search(t)), untrackBoundarySymbol)
 }

@@ -71,10 +71,38 @@ func (mi *MultiIndexer) Close(ctx context.Context) error {
 		indexers = append(indexers, idx)
 	}
 	mi.indexers = make(map[string]*Indexer)
+	withdrawn := make([]*repositoryUntrackState, 0)
+	for _, state := range mi.pendingRepositoryUntracks {
+		if state.withdrawal != nil {
+			withdrawn = append(withdrawn, state)
+		}
+	}
 	mi.mu.Unlock()
+
+	// A canceled withdrawn continuation can own an indexer that was
+	// hidden before teardown. Its mutable ownership lives under state.mu.
+	var pendingIndexers []*Indexer
+	for _, state := range withdrawn {
+		state.mu.Lock()
+		idx := state.indexer
+		if idx != nil {
+			state.indexer = nil
+			state.indexerClosed = true
+			if _, exists := seen[idx]; !exists {
+				seen[idx] = struct{}{}
+				pendingIndexers = append(pendingIndexers, idx)
+			}
+		}
+		state.mu.Unlock()
+	}
 
 	for _, idx := range indexers {
 		idx.Close()
+	}
+	for _, idx := range pendingIndexers {
+		idx.Close()
+		idx.releaseTrigramSearcher()
+		idx.trigramBudget().forget(idx)
 	}
 	// An interrupted transfer restores its fence from the journal in the next stack.
 	for _, lane := range coordinators {

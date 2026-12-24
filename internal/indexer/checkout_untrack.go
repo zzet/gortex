@@ -66,6 +66,7 @@ var resolveDestructiveAfterLivePrefixHook func(prefix string)
 // cannot drift apart.
 type UntrackPreview struct {
 	uncatalogedOwner prefixOwnerWitness
+	withdrawn        *repositoryUntrackState
 
 	Prefix      string
 	CheckoutID  string
@@ -352,9 +353,90 @@ func (l *CheckoutLifecycle) PreviewUntrack(ctx context.Context, pathOrPrefix str
 	return l.previewUntrack(ctx, pathOrPrefix, false)
 }
 
+// RetryPendingUntrack resumes only an already-withdrawn exact owner. It does
+// not resolve a containing or newly registered repository.
+func (l *CheckoutLifecycle) RetryPendingUntrack(ctx context.Context, target string) (UntrackResult, error) {
+	if l == nil || l.mi == nil {
+		return UntrackResult{}, errors.New("indexer: checkout lifecycle is not wired")
+	}
+	if state := l.mi.withdrawnUntrackFor(target); state != nil {
+		return l.ApplyConfirmedUntrack(ctx, UntrackPreview{
+			Prefix: state.metadata.RepoPrefix, Plan: UntrackPlanEvict, withdrawn: state,
+		})
+	}
+	for _, rec := range l.mi.RepoUntracks() {
+		if target == rec.Prefix || filepath.IsAbs(target) && pathkey.SamePathIdentity(target, rec.Root) {
+			return UntrackResult{Prefix: rec.Prefix, Plan: UntrackPlanEvict, Pending: true}, nil
+		}
+	}
+	return UntrackResult{}, fmt.Errorf("%w: %s", ErrCheckoutNotTracked, target)
+}
+
+// validateWithdrawnUntrackPreview proves the process-local continuation still
+// names a durably withdrawn uncataloged owner. A catalog identity carries its
+// own checkout/incarnation guards and cannot be substituted for that owner.
+func (l *CheckoutLifecycle) validateWithdrawnUntrackPreview(ctx context.Context, target string, pending *repositoryUntrackState) error {
+	meta := pending.metadata
+	if meta == nil || pending.withdrawal == nil || meta.RepoPrefix == "" || !filepath.IsAbs(meta.RootPath) {
+		return errPrefixOwnerChanged
+	}
+	prefix, root := meta.RepoPrefix, meta.RootPath
+	if target != prefix {
+		if !filepath.IsAbs(target) {
+			return errPrefixOwnerChanged
+		}
+		if filepath.Clean(target) != filepath.Clean(root) {
+			targetInfo, targetErr := os.Stat(target)
+			rootInfo, rootErr := os.Stat(root)
+			if targetErr != nil || rootErr != nil || !targetInfo.IsDir() || !rootInfo.IsDir() ||
+				!os.SameFile(targetInfo, rootInfo) {
+				return errPrefixOwnerChanged
+			}
+		}
+	}
+	if l.cfgMgr == nil {
+		return errPrefixOwnerChanged
+	}
+	cfg := l.cfgMgr.Global()
+	if cfg == nil || cfg.FindRepoByPath(root) != nil || cfg.FindRepoByPrefix(prefix) != nil ||
+		l.registeredPrefixForRoot(root) != "" {
+		return errPrefixOwnerChanged
+	}
+	if l.catalog != nil {
+		_, found, err := l.catalog.GetDedicatedGraph(ctx, GraphIDFor(prefix))
+		if err != nil {
+			return err
+		}
+		if found {
+			return errPrefixOwnerChanged
+		}
+		checkout, found, err := l.checkoutForPath(ctx, root)
+		if err != nil {
+			return err
+		}
+		if found && matchesCheckoutRoot(root, checkout.RootPath) {
+			return errPrefixOwnerChanged
+		}
+	}
+	witness := prefixOwnerWitness{prefix: prefix, root: root, meta: meta, continuation: pending}
+	l.mi.mu.RLock()
+	defer l.mi.mu.RUnlock()
+	return l.mi.validatePrefixCleanupOwnerLocked(prefix, &witness)
+}
+
 func (l *CheckoutLifecycle) previewUntrack(ctx context.Context, pathOrPrefix string, forget bool) (UntrackPreview, error) {
 	if l == nil || l.mi == nil {
 		return UntrackPreview{}, errors.New("indexer: checkout lifecycle is not wired")
+	}
+	// A repeated public untrack may name an exact, durably withdrawn
+	// uncataloged owner. Forget still requires its ordinary catalog plan.
+	if !forget {
+		if pending := l.mi.withdrawnUntrackFor(pathOrPrefix); pending != nil {
+			if err := l.validateWithdrawnUntrackPreview(ctx, pathOrPrefix, pending); err != nil {
+				return UntrackPreview{}, err
+			}
+			return UntrackPreview{Prefix: pending.metadata.RepoPrefix, Plan: UntrackPlanEvict, withdrawn: pending}, nil
+		}
 	}
 	resolved, err := l.resolveDestructiveTarget(ctx, pathOrPrefix, !forget)
 	if err != nil {

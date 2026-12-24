@@ -306,6 +306,9 @@ type UntrackParams struct {
 	// predates the plan-shaped untrack — every older CLI binary — from
 	// escalating a request to drop one checkout into a family teardown.
 	Confirm bool `json:"confirm,omitempty"`
+	// PendingOnly resumes an exact withdrawn continuation. A stale probe
+	// cannot turn a retry into an untrack of a newly registered owner.
+	PendingOnly bool `json:"pending_only,omitempty"`
 }
 
 // ProbeResponse is the payload returned under Result on a successful
@@ -350,7 +353,9 @@ type ProbeResponse struct {
 	// LoadedRoots distinguishes loaded corpora from configured-but-skipped
 	// entries. Nil means the daemon cannot prove this distinction.
 	LoadedRoots *[]string `json:"loaded_roots,omitempty"`
-	Sessions    int       `json:"sessions"`
+	// UntrackingRepos contains exact withdrawal identities for cleanup retries.
+	UntrackingRepos []ProbeRepo `json:"untracking_repos,omitempty"`
+	Sessions        int         `json:"sessions"`
 }
 
 // ProbeRepo is one tracked repo as ControlProbe reports it.
@@ -1591,9 +1596,13 @@ type TrackedRepoStatus struct {
 	RebuildPercent    int    `json:"rebuild_percent,omitempty"`
 	RebuildFilesDone  int    `json:"rebuild_files_done,omitempty"`
 	RebuildFilesTotal int    `json:"rebuild_files_total,omitempty"`
-	ErrorCode         string `json:"error_code,omitempty"`
-	OwnerPath         string `json:"owner_path,omitempty"`
-	OwnerState        string `json:"owner_state,omitempty"`
+	// Untracking marks durable withdrawal while payload cleanup is still owned.
+	Untracking      bool   `json:"untracking,omitempty"`
+	UntrackPhase    string `json:"untrack_phase,omitempty"`
+	UntrackRowsLeft *int   `json:"untrack_rows_left,omitempty"`
+	ErrorCode       string `json:"error_code,omitempty"`
+	OwnerPath       string `json:"owner_path,omitempty"`
+	OwnerState      string `json:"owner_state,omitempty"`
 	// State is RepoStateFailed for an unloaded repository whose load ended
 	// without registering it, with StateReason saying why. Empty otherwise.
 	State       string `json:"state,omitempty"`

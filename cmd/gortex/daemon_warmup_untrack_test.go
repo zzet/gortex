@@ -2,6 +2,10 @@ package main
 
 import (
 	"context"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -11,6 +15,8 @@ import (
 	"go.uber.org/zap"
 
 	"github.com/zzet/gortex/internal/config"
+	"github.com/zzet/gortex/internal/daemon"
+	"github.com/zzet/gortex/internal/graph/store_sqlite"
 	"github.com/zzet/gortex/internal/indexer"
 )
 
@@ -76,4 +82,101 @@ func TestUntrackDuringWarmupDoesNotWaitForWarmup(t *testing.T) {
 	}
 	assert.NotNil(t, f.mi.GetMetadata("b"))
 	assert.NotEmpty(t, f.g.GetRepoNodes("b"))
+}
+
+func TestDaemonStatusReportsConfirmedUntrackDuringDrain(t *testing.T) {
+	f := newWarmupWALRetryFixture(t, "a")
+	var source strings.Builder
+	source.WriteString("package a\n")
+	for n := range 1100 {
+		fmt.Fprintf(&source, "func Node%04d() {}\n", n)
+	}
+	require.NoError(t, os.WriteFile(filepath.Join(f.repos["a"], "main.go"), []byte(source.String()), 0o644))
+	lifecycle, err := indexer.NewCheckoutLifecycle(indexer.CheckoutLifecycleConfig{
+		Graph: f.g, MultiIndexer: f.mi, ConfigManager: f.state.configManager, Logger: zap.NewNop(),
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, lifecycle.Close()) })
+	_, err = lifecycle.Register(t.Context(), config.RepoEntry{Path: f.repos["a"], Name: "a"}, indexer.TrackSourceMCP)
+	require.NoError(t, err)
+	ctl := &realController{
+		graph: f.g, multiIndexer: f.mi, lifecycle: lifecycle, configManager: f.state.configManager,
+	}
+	entered, resume := make(chan struct{}), make(chan struct{})
+	unblock := sync.OnceFunc(func() { close(resume) })
+	atChunk := sync.OnceFunc(func() {
+		close(entered)
+		<-resume
+	})
+	restore := store_sqlite.SetBaseDrainChunkHookForTest(func(prefix, phase string, _ int) {
+		if prefix == "a" && phase == "unreferenced_nodes" {
+			atChunk()
+		}
+	})
+	t.Cleanup(restore)
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	t.Cleanup(cancel)
+	joined := make(chan struct{})
+	var removeErr error
+	t.Cleanup(func() {
+		unblock()
+		select {
+		case <-joined:
+		case <-time.After(5 * time.Second):
+			t.Error("daemon untrack did not join")
+		}
+	})
+	go func() {
+		defer close(joined)
+		_, removeErr = ctl.Untrack(ctx, daemon.UntrackParams{PathOrPrefix: f.repos["a"], Confirm: true})
+	}()
+	select {
+	case <-entered:
+	case <-ctx.Done():
+		t.Fatal("daemon untrack never reached a committed drain chunk")
+	}
+
+	// Startup can publish a fresh config snapshot while the drained
+	// repository is already withdrawn and its cleanup still owns progress.
+	require.Empty(t, f.state.configManager.Global().ReposSnapshot())
+	announceConfiguredRepos(f.state)
+
+	status, err := ctl.Status(ctx)
+	require.NoError(t, err)
+	require.Len(t, status.TrackedRepos, 1)
+	row := status.TrackedRepos[0]
+	require.True(t, row.Untracking)
+	require.True(t, row.Unloaded)
+	require.Equal(t, "unreferenced_nodes", row.UntrackPhase)
+	require.NotNil(t, row.UntrackRowsLeft)
+	require.Positive(t, *row.UntrackRowsLeft)
+	probe, err := ctl.Probe(ctx)
+	require.NoError(t, err)
+	require.Empty(t, probe.TrackedRepos)
+	require.NotNil(t, probe.LoadedRoots)
+	require.Empty(t, *probe.LoadedRoots)
+	require.Len(t, probe.UntrackingRepos, 1)
+	require.True(t, pendingUntrackTarget(probe, f.repos["a"]))
+	require.True(t, pendingUntrackTarget(probe, "a"))
+	require.False(t, pendingUntrackTarget(probe, filepath.Join(f.repos["a"], "main.go")))
+	require.False(t, pendingUntrackTarget(probe, filepath.Join(filepath.Dir(f.repos["a"]), "foreign")))
+
+	unblock()
+	select {
+	case <-joined:
+		require.NoError(t, removeErr)
+	case <-ctx.Done():
+		t.Fatal("daemon untrack did not finish")
+	}
+	status, err = ctl.Status(ctx)
+	require.NoError(t, err)
+	require.Empty(t, status.TrackedRepos)
+	// The prior probe can be stale by the time the retry reaches the control
+	// socket. It must not turn into a newly tracked owner's regular untrack.
+	_, err = lifecycle.Register(ctx, config.RepoEntry{Path: f.repos["a"], Name: "a"}, indexer.TrackSourceMCP)
+	require.NoError(t, err)
+	_, err = ctl.Untrack(ctx, daemon.UntrackParams{PathOrPrefix: f.repos["a"], PendingOnly: true})
+	require.ErrorIs(t, err, indexer.ErrCheckoutNotTracked)
+	require.NotNil(t, f.mi.GetMetadata("a"))
+
 }

@@ -65,9 +65,9 @@ func (mi *MultiIndexer) purgeRepoOwnedChecked(ctx context.Context, expected pref
 	return mi.untrackRepoWithOwner(ctx, expected.prefix, true, nil, false, &expected, stopWatcher, nil)
 }
 
-// committedRepositoryUntrack holds the facts needed after an atomic payload
-// removal. Go-module impact and the contract frontier must be sampled before
-// deleting the provider.
+// committedRepositoryUntrack carries an irreversible untrack to finalization.
+// Go-module impact and the contract frontier are sampled before the payload
+// cut. pendingPurge is set when config withdrawal preceded a refused cut.
 type committedRepositoryUntrack struct {
 	admission        *repositoryUntrackAdmission
 	nodesRemoved     int
@@ -75,6 +75,8 @@ type committedRepositoryUntrack struct {
 	goModuleAffected bool
 	parkedGoCalls    []graph.EdgeIdentity
 	contract         DerivedInvalidationPlan
+	pendingPurge     repositoryPayloadSQLite
+	withdrawal       *repoUntrackProgress
 }
 
 func (mi *MultiIndexer) untrackRepoWithOwner(
@@ -160,20 +162,30 @@ func (mi *MultiIndexer) untrackRepoWithOwner(
 		idxSnapshot.withdrawDeferredEnrichment()
 	}
 
-	// The lane is already closed, so admission keeps the historical
-	// wait-until-admitted contract rather than leaving a closed lane with no
-	// continuation behind on cancellation.
-	finishTopologyMutation, err := mi.admitRepositoryTeardown(context.WithoutCancel(ctx))
-	if err != nil {
-		return 0, 0, err
+	// Legacy and postcommit cleanup own publication once they reach this
+	// point. A withdrawn payload still awaiting its final cut can instead
+	// leave the exact continuation behind if topology admission is canceled.
+	topologyCtx := context.WithoutCancel(ctx)
+	withdrawn := (committed != nil && committed.pendingPurge != nil) || (state != nil && state.withdrawal != nil)
+	if withdrawn {
+		topologyCtx = ctx
 	}
+	finishTopologyMutation, topologyErr := mi.admitRepositoryTeardown(topologyCtx)
 	topologyChanged := false
-	defer func() { finishTopologyMutation(topologyChanged) }()
+	if finishTopologyMutation != nil {
+		defer func() { finishTopologyMutation(topologyChanged) }()
+	}
+	if topologyErr == nil && withdrawn {
+		topologyErr = ctx.Err()
+	}
+	if topologyErr != nil && (committed == nil || committed.pendingPurge == nil) {
+		return 0, 0, topologyErr
+	}
 
 	var goModuleAffected bool
-	if committed != nil {
+	if committed != nil && committed.pendingPurge == nil {
 		goModuleAffected = committed.goModuleAffected
-	} else {
+	} else if topologyErr == nil && state == nil {
 		goModuleAffected = mi.goModuleAffectedByRepositoryUntrack(repoPrefix)
 	}
 	mi.mu.Lock()
@@ -196,9 +208,9 @@ func (mi *MultiIndexer) untrackRepoWithOwner(
 			return 0, 0, fmt.Errorf("indexer: repository teardown for %s lost its mutation lane", repoPrefix)
 		}
 		var contract DerivedInvalidationPlan
-		if committed != nil {
+		if committed != nil && committed.pendingPurge == nil {
 			contract = committed.contract
-		} else {
+		} else if topologyErr == nil {
 			contract = mi.contractInvalidationPlanForRepo(idx)
 		}
 		state = &repositoryUntrackState{
@@ -212,8 +224,12 @@ func (mi *MultiIndexer) untrackRepoWithOwner(
 		if committed != nil {
 			state.nodesRemoved = committed.nodesRemoved
 			state.edgesRemoved = committed.edgesRemoved
-			state.payloadPurged = true
+			state.payloadPurged = committed.pendingPurge == nil
 			state.parkedGoCalls = committed.parkedGoCalls
+			state.withdrawal = committed.withdrawal
+			state.pendingPurge = committed.pendingPurge
+			state.configFinalized = committed.withdrawal != nil
+			state.planPending = topologyErr != nil
 		}
 		if mi.pendingRepositoryUntracks == nil {
 			mi.pendingRepositoryUntracks = make(map[string]*repositoryUntrackState)
@@ -229,10 +245,13 @@ func (mi *MultiIndexer) untrackRepoWithOwner(
 	}
 	mi.mu.Unlock()
 	mi.slugRec.forget(repoPrefix)
-	if committed != nil {
+	if topologyErr != nil {
+		return 0, 0, topologyErr
+	}
+	if committed != nil && committed.pendingPurge == nil {
 		mi.clearPendingRetryForRepo(repoPrefix)
 	}
-	if state.metadata != nil {
+	if state.metadata != nil && state.withdrawal == nil {
 		mi.forgetRepoLoad(state.metadata.RootPath)
 	}
 	if expected != nil && stopOwnedWatcher != nil {
@@ -244,6 +263,11 @@ func (mi *MultiIndexer) untrackRepoWithOwner(
 
 	state.mu.Lock()
 	defer state.mu.Unlock()
+	if state.planPending {
+		state.goModuleAffected = mi.goModuleAffectedByRepositoryUntrack(repoPrefix)
+		state.contract = mi.contractInvalidationPlanForRepo(state.indexer)
+		state.planPending = false
+	}
 	if state.metadata != nil {
 		invalidateResolutionInputs(state.metadata.RootPath)
 	}
@@ -268,7 +292,10 @@ func (mi *MultiIndexer) untrackRepoWithOwner(
 		return state.nodesRemoved, state.edgesRemoved, nil
 	}
 
-	if !state.indexerClosed {
+	closeIndexer := func() {
+		if state.indexerClosed {
+			return
+		}
 		if state.indexer != nil {
 			state.indexer.Close()
 			state.indexer.releaseTrigramSearcher()
@@ -276,6 +303,9 @@ func (mi *MultiIndexer) untrackRepoWithOwner(
 			state.indexer = nil
 		}
 		state.indexerClosed = true
+	}
+	if state.pendingPurge == nil {
+		closeIndexer()
 	}
 
 	// Purge and aggregate-vector publication share the vector update lane with
@@ -286,8 +316,18 @@ func (mi *MultiIndexer) untrackRepoWithOwner(
 			// Legacy teardown has already withdrawn the repository. Keep its
 			// existing owned lifetime until the reversible admission composes
 			// the request context with this storage cut.
-			result, purgeErr := mi.purgeRepositoryPayloadStorage(context.Background(), repoPrefix, state.metadata)
+			var result repositoryPayloadRemoval
+			var purgeErr error
+			if state.pendingPurge != nil {
+				result.parkedGoCalls, result.committed, purgeErr = purgeSQLiteRepositoryPayload(ctx, state.pendingPurge, repoPrefix, true)
+				result.nodesRemoved, result.edgesRemoved = state.metadata.NodeCount, state.metadata.EdgeCount
+			} else {
+				result, purgeErr = mi.purgeRepositoryPayloadStorage(context.Background(), repoPrefix, state.metadata)
+			}
 			if result.committed {
+				if state.withdrawal != nil {
+					state.withdrawal.payloadPurged()
+				}
 				state.nodesRemoved = result.nodesRemoved
 				state.edgesRemoved = result.edgesRemoved
 				state.parkedGoCalls = result.parkedGoCalls
@@ -322,9 +362,16 @@ func (mi *MultiIndexer) untrackRepoWithOwner(
 		return nil
 	}
 	if sw, ok := mi.search.(*search.Swappable); ok {
-		err = sw.SerializeVectorUpdate(func() error { return refresh(sw) })
+		if state.pendingPurge == nil || state.payloadPurged {
+			err = sw.SerializeVectorUpdate(func() error { return refresh(sw) })
+		} else {
+			err = sw.SerializeVectorUpdateContext(ctx, func() error { return refresh(sw) })
+		}
 	} else {
 		err = refresh(nil)
+	}
+	if state.payloadPurged {
+		closeIndexer()
 	}
 	if err != nil {
 		return state.nodesRemoved, state.edgesRemoved,
@@ -365,6 +412,9 @@ func (mi *MultiIndexer) untrackRepoWithOwner(
 	if !detached {
 		return state.nodesRemoved, state.edgesRemoved,
 			fmt.Errorf("%w for %s", errRepositoryUntrackContinuationChanged, repoPrefix)
+	}
+	if state.withdrawal != nil {
+		mi.forgetRepoUntrackProgress(state.metadata.RootPath, state.withdrawal)
 	}
 	return state.nodesRemoved, state.edgesRemoved, nil
 }

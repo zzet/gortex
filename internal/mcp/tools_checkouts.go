@@ -870,8 +870,7 @@ func untrackResultPayload(status string, result indexer.UntrackResult) map[strin
 	if result.Demoted {
 		payload["demoted"] = true
 	}
-	// The cleanup saga can outlive the call: the repository stays in the
-	// config until it finishes, and the removal counts are not known yet.
+	// Cleanup can outlive the call; counts reflect phases already completed.
 	if result.Pending {
 		payload["status"] = pendingUntrackStatus(status)
 		payload["pending"] = true

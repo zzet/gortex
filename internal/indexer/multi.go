@@ -73,10 +73,13 @@ type repositoryUntrackState struct {
 	coordinator     *repositoryMutationCoordinator
 	contract        DerivedInvalidationPlan
 	finalize        func(*RepoMetadata) error
+	withdrawal      *repoUntrackProgress
+	pendingPurge    repositoryPayloadSQLite
 
 	goModuleAffected bool
 	parkedGoCalls    []graph.EdgeIdentity
 
+	planPending     bool // topology admission was canceled before cleanup planning
 	indexerClosed   bool
 	replacedSettled bool
 	payloadPurged   bool

@@ -21,11 +21,17 @@ type sqliteWriteGate struct {
 	// stage) watches it and yields as soon as a writer queues.
 	waiters        atomic.Int32
 	reclaimWaiters atomic.Int32 // maintenance queues are not foreground writer demand
+	// queuedForegroundGrants advances only when a parked foreground writer
+	// takes the token and still owns a live context.
+	queuedForegroundGrants atomic.Uint64
 	// holder is the current hold, recorded only while the hold watchdog runs.
 	holder atomic.Pointer[holdRecord]
 	// onRelease runs at every Unlock while the gate is still held (the
 	// writer connection's page-cache counters; writer_cache_counters.go).
 	onRelease atomic.Pointer[func()]
+	// afterRelease is installed before publishing the gate. It runs only
+	// after returning the token, so observers can detect an idle gap.
+	afterRelease func()
 	// writerTLS is the libc TLS of the store's writer connection, set only on
 	// a store's writer gate (writer_cache_counters.go); owned is the current
 	// hold when a writer attribution owns it (writer_attribution.go).
@@ -141,6 +147,9 @@ func (g *sqliteWriteGate) lockContext(ctx context.Context, foreground bool) erro
 		}
 		g.holder.Store(newHoldRecord())
 		g.attributeHold(owner)
+		if foreground {
+			g.queuedForegroundGrants.Add(1)
+		}
 		return nil
 	}
 }
@@ -217,6 +226,9 @@ func (g *sqliteWriteGate) Unlock() {
 	case g.token <- struct{}{}:
 	default:
 		panic("store_sqlite: unlock of unlocked write gate")
+	}
+	if g.afterRelease != nil {
+		g.afterRelease()
 	}
 }
 
