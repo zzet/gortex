@@ -1944,62 +1944,108 @@ func newWithdrawalPressureFixture(t *testing.T) (*commitResumeFixture, *sql.DB) 
 	return f, raw
 }
 
+// pinnedLog is a log that is over its mark from the first slice of a withdrawal
+// on. A reader keeps it there until unpin. wroteOn gets the time of the next
+// slice.
+type pinnedLog struct {
+	unpin   func()
+	wroteOn chan time.Time
+}
+
+// pinLogAfterFirstSlice pins the log in the next withdrawal of c and then calls
+// pinned, which must not block.
+func pinLogAfterFirstSlice(t *testing.T, c *CheckoutCoordinator, raw *sql.DB, pinned func(p *pinnedLog)) {
+	t.Helper()
+	p := &pinnedLog{wroteOn: make(chan time.Time, 1)}
+	var written atomic.Int32
+	c.builder.withdrawalCommitted = func(h *store_sqlite.Store) error {
+		if n := written.Add(1); n > 1 {
+			if n == 2 {
+				p.wroteOn <- time.Now()
+			}
+			return nil
+		}
+		reader, err := raw.BeginTx(context.Background(), nil)
+		if err != nil {
+			return err
+		}
+		p.unpin = func() { _ = reader.Rollback() }
+		t.Cleanup(p.unpin)
+		var rows int
+		if err := reader.QueryRow("SELECT count(*) FROM wal_pin_test").Scan(&rows); err != nil {
+			return err
+		}
+		if _, err := raw.Exec("INSERT INTO wal_pin_test VALUES (zeroblob(9 << 20))"); err != nil {
+			return err
+		}
+		if h.RefreshWALReady() {
+			return errors.New("pinned WAL did not exceed threshold")
+		}
+		pinned(p)
+		return nil
+	}
+}
+
+// askedInWait is a request that came a second into the wait for the log, and
+// its answer, for which it waits up to ten seconds.
+type askedInWait struct {
+	log *pinnedLog
+	at  time.Time
+	err error
+}
+
+func (p *pinnedLog) askInWait(ask func(ctx context.Context) error) <-chan askedInWait {
+	got := make(chan askedInWait, 1)
+	go func() {
+		time.Sleep(time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		a := askedInWait{log: p, at: time.Now()}
+		a.err = ask(ctx)
+		got <- a
+	}()
+	return got
+}
+
+// requireEndedWait checks, once the build has ended, that it waited for the log
+// until the request came, and wrote on a moment later.
+func (a askedInWait) requireEndedWait(t *testing.T) {
+	t.Helper()
+	select {
+	case at := <-a.log.wroteOn:
+		after := at.Sub(a.at)
+		t.Logf("the build wrote on %s after the request", after)
+		require.Positive(t, after, "the build did not wait for the log")
+		require.Less(t, after, 2*time.Second, "the request did not end the wait")
+	default:
+		t.Fatal("the build was given up")
+	}
+}
+
+// askForLane is what a save of another worktree needs: its interactive build
+// queues for the lane.
+func (f *commitResumeFixture) askForLane(ctx context.Context) error {
+	release, err := f.gate.Acquire(ctx, ViewBuildInteractive)
+	if err == nil {
+		release()
+	}
+	return err
+}
+
 // The withdrawal at the end of a background commit build writes in slices, and
 // each needs headroom in the log. Copying the log can take longer than the half
 // second their waits share, and the refusal threw the whole build away. It now
-// waits as long as a startup reconcile, unless a save needs the lane.
+// waits as long as a startup reconcile, unless a save needs the end of the build.
 func TestBackgroundCommitBuildWaitsForTheLog(t *testing.T) {
-	// start prepares a build that finds the log over its mark after its first
-	// slice. A reader keeps it there until unpin. pinned must not block.
-	start := func(t *testing.T, pinned func(f *commitResumeFixture, unpin func())) (*commitResumeFixture, *CheckoutCoordinator) {
+	start := func(t *testing.T) (*commitResumeFixture, *CheckoutCoordinator, *sql.DB) {
 		t.Helper()
 		f, raw := newWithdrawalPressureFixture(t)
-		c := f.newCoordinator(t, CheckoutCoordinatorConfig{Debounce: time.Hour, PollInterval: -1})
-		var later atomic.Bool
-		c.builder.withdrawalCommitted = func(h *store_sqlite.Store) error {
-			if later.Swap(true) {
-				return nil
-			}
-			reader, err := raw.BeginTx(context.Background(), nil)
-			if err != nil {
-				return err
-			}
-			unpin := func() { _ = reader.Rollback() }
-			t.Cleanup(unpin)
-			var rows int
-			if err := reader.QueryRow("SELECT count(*) FROM wal_pin_test").Scan(&rows); err != nil {
-				return err
-			}
-			if _, err := raw.Exec("INSERT INTO wal_pin_test VALUES (zeroblob(9 << 20))"); err != nil {
-				return err
-			}
-			if h.RefreshWALReady() {
-				return errors.New("pinned WAL did not exceed threshold")
-			}
-			pinned(f, unpin)
-			return nil
-		}
-		return f, c
-	}
-	// save asks for the lane a second into the wait, as an edit of another
-	// checkout does, and reports whether it had to wait for it.
-	save := func(f *commitResumeFixture) <-chan error {
-		got := make(chan error, 1)
-		go func() {
-			time.Sleep(time.Second)
-			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-			defer cancel()
-			release, err := f.gate.Acquire(ctx, ViewBuildInteractive)
-			if err == nil {
-				release()
-			}
-			got <- err
-		}()
-		return got
+		return f, f.newCoordinator(t, CheckoutCoordinatorConfig{Debounce: time.Hour, PollInterval: -1}), raw
 	}
 
 	t.Run("and publishes what it has built", func(t *testing.T) {
-		f, c := start(t, func(_ *commitResumeFixture, unpin func()) { time.AfterFunc(1500*time.Millisecond, unpin) })
+		f, c, raw := start(t)
+		pinLogAfterFirstSlice(t, c, raw, func(p *pinnedLog) { time.AfterFunc(1500*time.Millisecond, p.unpin) })
 		out := runOneBackgroundCycle(t, c)
 		require.NoError(t, out.Err)
 		require.True(t, out.CommitBuilt, "%+v", out)
@@ -2009,19 +2055,20 @@ func TestBackgroundCommitBuildWaitsForTheLog(t *testing.T) {
 	})
 
 	t.Run("and gives the lane to a save", func(t *testing.T) {
-		var got <-chan error
-		var release func()
-		f, c := start(t, func(f *commitResumeFixture, unpin func()) { got, release = save(f), unpin })
+		f, c, raw := start(t)
+		var got <-chan askedInWait
+		pinLogAfterFirstSlice(t, c, raw, func(p *pinnedLog) { got = p.askInWait(f.askForLane) })
 		out := runOneBackgroundCycle(t, c)
 		require.NoError(t, out.Err)
 		require.Equal(t, laneYieldedToInteractive, out.YieldedTo, "%+v", out)
-		require.NoError(t, <-got, "the save waited for the log")
+		save := <-got
+		require.NoError(t, save.err, "the save waited for the log")
 		c.mu.Lock()
 		require.NotNil(t, c.suspendedCommit)
 		suspended := c.suspendedCommit.generationID
 		c.mu.Unlock()
 
-		release()
+		save.log.unpin()
 		require.NoError(t, f.store.AwaitWarmupWAL(t.Context()))
 		out = runOneBackgroundCycle(t, c)
 		require.NoError(t, out.Err)
@@ -2030,8 +2077,9 @@ func TestBackgroundCommitBuildWaitsForTheLog(t *testing.T) {
 	})
 
 	t.Run("but not when a save cannot take the lane", func(t *testing.T) {
-		var got <-chan error
-		f, c := start(t, func(f *commitResumeFixture, _ func()) { got = save(f) })
+		f, c, raw := start(t)
+		var got <-chan askedInWait
+		pinLogAfterFirstSlice(t, c, raw, func(p *pinnedLog) { got = p.askInWait(f.askForLane) })
 		// A build that was starved keeps the lane for one unit of work.
 		c.importAdmissionBarrier = func(context.Context) {
 			f.gate.mu.Lock()
@@ -2040,11 +2088,59 @@ func TestBackgroundCommitBuildWaitsForTheLog(t *testing.T) {
 		}
 		out := runOneBackgroundCycle(t, c)
 		require.NoError(t, out.Err)
-		require.NoError(t, <-got, "the save waited for the log")
+		save := <-got
+		require.NoError(t, save.err, "the save waited for the log")
+		save.requireEndedWait(t)
 		built := commitGenerationsForCheckout(t, f.catalog, f.checkoutID)
 		require.Len(t, built, 1)
 		require.Equal(t, store_sqlite.ViewGenerationReady, built[0].State)
 	})
+
+	// A save of the same worktree does not queue for the lane: it waits for the
+	// build, or is refused once the build has been held for commitBuildWait.
+	refused := errors.New("the save was refused")
+	for name, save := range map[string]struct {
+		wait time.Duration
+		want error
+	}{
+		"but not when a save of the worktree waits for it":     {commitBuildWait, nil},
+		"but not when a save of the worktree has been refused": {100 * time.Millisecond, refused},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f, c, raw := start(t)
+			before := commitBuildWait
+			commitBuildWait = save.wait
+			t.Cleanup(func() { commitBuildWait = before })
+			var got <-chan askedInWait
+			pinLogAfterFirstSlice(t, c, raw, func(p *pinnedLog) {
+				got = p.askInWait(func(ctx context.Context) error {
+					idle, done := c.acquirePhysicalDemand()
+					if idle {
+						c.cycleMu.Unlock()
+						return errors.New("no build was running")
+					}
+					defer c.decrementByteDemand()
+					select {
+					case <-done:
+						return nil
+					case <-c.overdueCommitBuild():
+						return refused
+					case <-ctx.Done():
+						return ctx.Err()
+					}
+				})
+			})
+			// A save stopped the build before this one, so this one is held.
+			c.commitStopped = true
+			out := runOneBackgroundCycle(t, c)
+			require.NoError(t, out.Err)
+			answer := <-got
+			require.Equal(t, save.want, answer.err)
+			answer.requireEndedWait(t)
+			require.True(t, out.CommitBuilt, "%+v", out)
+			require.Len(t, commitGenerationsForCheckout(t, f.catalog, f.checkoutID), 1)
+		})
+	}
 }
 
 // The first slice yields on the background turn, and the second one runs on the

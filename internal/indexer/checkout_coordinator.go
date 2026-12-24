@@ -1935,7 +1935,7 @@ func (c *CheckoutCoordinator) cycle(ctx context.Context) (walPaused, notStarted 
 	if priority == ViewBuildInteractive {
 		ctx = store_sqlite.WithCheckoutWithdrawalLane(ctx)
 	} else {
-		ctx = store_sqlite.WithStartupWALWait(ctx, c.gate.interactiveWaiting)
+		ctx = c.withLogWait(ctx)
 	}
 	out = c.reconcile(ctx)
 	if out.CommitGenerationID > 0 {

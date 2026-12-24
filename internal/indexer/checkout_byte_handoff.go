@@ -177,6 +177,18 @@ func (c *CheckoutCoordinator) overdueCommitBuild() <-chan struct{} {
 	return a.overdue
 }
 
+// byteMutationWanted reports that a mutation has asked for the attempt that ctx
+// belongs to, also when it has been refused meanwhile: it will come back.
+func byteMutationWanted(ctx context.Context) bool {
+	a, _ := ctx.Value(byteMutationAttemptKey{}).(*byteMutationAttempt)
+	if a == nil {
+		return false
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.wanted
+}
+
 // openToByteMutation suspends a hold for a stage that does stop when it is
 // canceled; resume restores the hold after it. waiting reports a mutation that
 // waits already: the hold stays, and the caller skips the stage.
