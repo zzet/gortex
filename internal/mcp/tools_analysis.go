@@ -65,9 +65,9 @@ func (s *Server) registerAnalysisTools() {
 	s.addTool(
 		mcp.NewTool("detect_changes",
 			mcp.WithDescription("Map Git changes to symbols and analyze impact. Check changed_files and file_changes even when changed_symbols is empty. Ignored files are excluded; only unstaged and all include untracked files."),
-			mcp.WithString("scope", mcp.Description("unstaged (default), staged, all, or compare")),
+			mcp.WithString("scope", mcp.Description("unstaged, staged, all, or compare. Defaults to compare with base_ref, otherwise unstaged.")),
 			mcp.WithString("path", mcp.Description("One literal file in the selected working tree (either path of a rename).")),
-			mcp.WithString("base_ref", mcp.Description("Branch/commit for compare scope (default: main)")),
+			mcp.WithString("base_ref", mcp.Description("Branch/commit for compare scope (default: main). Omit scope or set it to compare.")),
 			mcp.WithString("repo", mcp.Description("Repository prefix or path (multi-repo mode); defaults to the lone tracked repo or the session's cwd-bound repo")),
 			mcp.WithBoolean("summary_only", mcp.Description("Return only by_depth_counts and drop the per-depth row lists — the cheapest blast-radius shape.")),
 			mcp.WithNumber("offset", mcp.Description("Skip this many affected rows (depth order) before returning by_depth — pairs with limit to page a large blast radius.")),
@@ -446,8 +446,7 @@ func checkoutGraphStatus(ctx context.Context, pending bool, freshnessErr error) 
 }
 
 func (s *Server) detectChanges(ctx context.Context, req mcp.CallToolRequest, target detectTarget) (*mcp.CallToolResult, error) {
-	scope := req.GetString("scope", "unstaged")
-	baseRef := req.GetString("base_ref", "main")
+	scope, baseRef := target.scope, target.baseRef
 	repoRoot, repoPrefix := target.root, target.prefix
 	budget := newDetectBudget(ctx)
 	control := checkoutControlFromContext(ctx)
