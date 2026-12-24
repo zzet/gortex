@@ -85,7 +85,9 @@ import (
 // The cross-repository pass no longer binds a call to the first of several
 // same-named methods or functions of the caller's own repository, nor to the
 // only one in the languages where the main resolver decides about it.
-const ResolutionSemanticsVersion = 26
+// A Go receiver assigned from a constructor has the type the constructor returns,
+// not the type its name suggests.
+const ResolutionSemanticsVersion = 27
 
 // resolverVersionDomain versions the ENCODING below, not the contract. Two
 // fingerprints that disagree about how the preimage is rendered must not be

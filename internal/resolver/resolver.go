@@ -7020,6 +7020,9 @@ func (r *Resolver) resolveMethodCall(e *graph.Edge, methodName string, stats *Re
 
 	callerDir := r.dirFor(e.FilePath)
 	receiverType := edgeReceiverType(e)
+	if constructed := r.goConstructedType(e); constructed != "" {
+		receiverType = constructed
+	}
 
 	// If we have a type hint, try exact type match first. These passes scan
 	// the UNFILTERED candidate set: a receiver typed as T binds to T's method
