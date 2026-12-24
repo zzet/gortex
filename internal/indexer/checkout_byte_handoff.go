@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"sync"
+	"time"
 )
 
 // byteMutationAttempt belongs to one coordinator cycle, including its preflight
@@ -16,10 +17,12 @@ type byteMutationAttempt struct {
 	cancel    context.CancelCauseFunc
 	committed bool
 	stopped   bool
-	// held: a pass runs that does not notice a cancellation (holdByteMutation).
-	// wanted: a mutation waits for this attempt.
+	// held: the build runs on although a mutation waits (holdByteMutation,
+	// holdCommitBuild). wanted: a mutation waits for this attempt.
 	held, wanted bool
-	done         chan struct{}
+	// overdue closes when a commit build has been held for commitBuildWait.
+	overdue chan struct{}
+	done    chan struct{}
 }
 
 type byteMutationAttemptKey struct{}
@@ -132,6 +135,46 @@ func holdByteMutation(ctx context.Context, hold bool) error {
 		a.mu.Unlock()
 	}
 	return ctx.Err()
+}
+
+// commitBuildWait is how long mutations wait for a commit build that they may
+// not stop. It leaves time for the working-tree build before a request ends.
+var commitBuildWait = 30 * time.Second
+
+// holdCommitBuild holds the build of a commit layer until release is called.
+// After a branch switch that build can take minutes: once it has been held for
+// commitBuildWait, mutations are refused instead of waiting for its end.
+func holdCommitBuild(ctx context.Context) (release func()) {
+	a, _ := ctx.Value(byteMutationAttemptKey{}).(*byteMutationAttempt)
+	if a == nil {
+		return func() {}
+	}
+	overdue := make(chan struct{})
+	timer := time.AfterFunc(commitBuildWait, func() { close(overdue) })
+	a.mu.Lock()
+	a.held, a.overdue = true, overdue
+	a.mu.Unlock()
+	return func() {
+		timer.Stop()
+		a.mu.Lock()
+		a.held, a.overdue = false, nil
+		a.yieldLocked()
+		a.mu.Unlock()
+	}
+}
+
+// overdueCommitBuild is closed when a mutation should no longer wait for the
+// running attempt; nil, which never is, without a held commit build.
+func (c *CheckoutCoordinator) overdueCommitBuild() <-chan struct{} {
+	c.byteMu.Lock()
+	defer c.byteMu.Unlock()
+	a := c.byteAttempt
+	if a == nil {
+		return nil
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.overdue
 }
 
 // openToByteMutation suspends a hold for a stage that does stop when it is

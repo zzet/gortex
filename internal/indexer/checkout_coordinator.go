@@ -839,6 +839,10 @@ type CheckoutCoordinator struct {
 	// without triggering errOrphanedCommitReservation. Guarded by cycleMu.
 	walRetryCommitGen int64
 	walRetryCommitKey string
+	// commitStopped reports that a mutation stopped the last commit-layer
+	// build. The next one is not stopped (resolveCommitLayerWithBudget).
+	// Guarded by cycleMu.
+	commitStopped bool
 
 	// laneYields counts consecutive yields for diagnostics. Ordinary polls
 	// arm with zero regardless of this count. Guarded by mu.
@@ -3594,6 +3598,25 @@ func (c *CheckoutCoordinator) resolveCommitLayer(ctx context.Context, base prima
 func (c *CheckoutCoordinator) resolveCommitLayerWithBudget(
 	ctx context.Context, base primaryBase, targetTree string, canonicalChanges int,
 ) (generationID int64, reused bool, err error) {
+	// A mutation may stop one commit-layer build and waits for the next one.
+	// Nothing of a stopped build is kept, so without that limit a stream of
+	// saves would leave the checkout on the commit it moved away from. The mark
+	// is the checkout's, not the commit's: a commit after every save would
+	// otherwise reset it.
+	defer func() {
+		switch {
+		case err == nil:
+			c.commitStopped = false
+		case byteMutationOwnCancellation(ctx, err):
+			c.commitStopped = true
+		}
+	}()
+	if c.commitStopped {
+		defer holdCommitBuild(ctx)()
+		if err := ctx.Err(); err != nil {
+			return 0, false, err
+		}
+	}
 	identity := c.commitIdentity(base, targetTree)
 	requireComplete := base.pinAnchor > 0
 	if cached, ok := c.cachedCommit(ctx, generationIdentityKey(identity)); ok {
