@@ -23,8 +23,7 @@ WHERE view_gen = ? AND id > ? ORDER BY id LIMIT 1 OFFSET ?`
 // edge of one page, a range of edge ids, joins. An empty prefix stands for
 // nodes no repository owns; such a target counts only when it has edges of its
 // own, since only then can a path run through it from one repository into
-// another. Edges whose endpoints share a plain leading "<prefix>/" segment
-// belong to one repository and are skipped before the node joins. The
+// another. Edges of one repository are skipped before the node joins. The
 // generation index names the page's rows in table order and skips those of
 // every other generation; CROSS JOIN keeps the page the driving loop.
 const repoCouplingPairsSQL = `
@@ -33,9 +32,7 @@ FROM edges e INDEXED BY edges_by_generation
 CROSS JOIN nodes nf ON nf.id = e.from_id AND nf.view_gen = e.view_gen
 CROSS JOIN nodes nt ON nt.id = e.to_id AND nt.view_gen = e.view_gen
 WHERE e.view_gen = ? AND e.id > ? AND e.id <= ?
-  AND NOT (instr(e.from_id, '/') > 1
-       AND instr(substr(e.from_id, 1, instr(e.from_id, '/')), ':') = 0
-       AND substr(e.to_id, 1, instr(e.from_id, '/')) = substr(e.from_id, 1, instr(e.from_id, '/')))
+  AND NOT ` + repoCouplingOwnLinkSQL + `
   AND nf.repo_prefix <> nt.repo_prefix
   AND (nt.repo_prefix <> '' OR EXISTS (
        SELECT 1 FROM edges o WHERE o.view_gen = e.view_gen AND o.from_id = e.to_id))`
