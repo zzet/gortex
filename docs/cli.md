@@ -108,6 +108,11 @@ running daemon. To recover from an unwanted warmup, stop first, then run
 `gortex untrack /absolute/path/to/unwanted-repository`, and start the daemon
 again. See [Recovering from a runaway warmup](onboarding.md#recovering-from-a-runaway-warmup).
 
+When neither the config nor the daemon tracks the target any more, `untrack`
+prints that it is not tracked, changes nothing and exits with code 0. A folder
+inside a tracked repository stands for that repository, unless it has a `.git`
+of its own.
+
 ## Repository prefix collisions
 
 A repository prefix identifies one indexed root. By default, it is the directory
