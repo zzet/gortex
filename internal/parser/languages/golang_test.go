@@ -166,30 +166,49 @@ func TestGoExtractor_ImportOfMajorVersion(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			src := fmt.Sprintf("package p\n\nimport (\n%s\n)\n\nfunc F(c %s.Config) { use(%s.Load(c)) }\n", tc.imports, tc.pkg, tc.pkg)
-			result, err := NewGoExtractor().Extract("p.go", []byte(src))
-			require.NoError(t, err)
-
 			load := "unresolved::*.Load"
 			if tc.want != "" {
 				load = "unresolved::extern::" + tc.want + "::Load"
 			}
-			seen := map[graph.EdgeKind]bool{}
-			for _, e := range result.Edges {
-				for _, end := range []string{e.From, e.To} {
-					if strings.HasSuffix(end, "Load") {
-						seen[e.Kind] = true
-						assert.Equal(t, load, end, e.Kind)
-					}
-				}
-			}
-			assert.True(t, seen[graph.EdgeCalls], "no call of Load")
-			assert.True(t, seen[graph.EdgeArgOf], "Load is no argument of use")
-
-			params := nodesOfKind(result.Nodes, graph.KindParam)
-			require.Len(t, params, 1)
-			assert.Equal(t, tc.want, params[0].Meta[graph.MetaParamTypeImport])
+			checkGoLoad(t, src, load, tc.want)
 		})
 	}
+}
+
+// In a body, a parameter or receiver hides an import that is only assumed to
+// have its name. In the parameter list that name still means the import.
+func TestGoExtractor_ImportOfMajorVersionHidden(t *testing.T) {
+	for _, head := range []string{"F(redis redis.Config)", "(redis *Cache) F(c redis.Config)"} {
+		t.Run(head, func(t *testing.T) {
+			src := "package p\n\nimport \"github.com/redis/go-redis/v9\"\n\nfunc " + head + " { use(redis.Load()) }\n"
+			checkGoLoad(t, src, "unresolved::*.Load", "github.com/redis/go-redis/v9")
+		})
+	}
+}
+
+// checkGoLoad extracts src, which passes the result of Load to use. The call
+// and the argument must refer to load, and the type of the last parameter to
+// the import paramType.
+func checkGoLoad(t *testing.T, src, load, paramType string) {
+	t.Helper()
+	result, err := NewGoExtractor().Extract("p.go", []byte(src))
+	require.NoError(t, err)
+
+	seen := map[graph.EdgeKind]bool{}
+	for _, e := range result.Edges {
+		for _, end := range []string{e.From, e.To} {
+			if strings.HasSuffix(end, "Load") {
+				seen[e.Kind] = true
+				assert.Equal(t, load, end, e.Kind)
+			}
+		}
+	}
+	assert.True(t, seen[graph.EdgeCalls], "no call of Load")
+	assert.True(t, seen[graph.EdgeArgOf], "Load is no argument of use")
+
+	params := nodesOfKind(result.Nodes, graph.KindParam)
+	require.NotEmpty(t, params)
+	assert.Equal(t, paramType, params[len(params)-1].Meta[graph.MetaParamTypeImport])
 }
 
 func TestGoExtractor_CallSites(t *testing.T) {

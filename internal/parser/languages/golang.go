@@ -1062,7 +1062,12 @@ func (e *GoExtractor) ExtractWithOptions(filePath string, src []byte, opts parse
 			emitGoSpawnEdge(c, callerID, target, filePath, result)
 			continue
 		}
-		if importPath, ok := imports[c.receiver]; ok {
+		importPath, isImport := imports[c.receiver]
+		if isImport && (paramNamesByFunc[callerID][c.receiver] || recvNameByID[callerID] == c.receiver) {
+			// A parameter or receiver hides a name that is only assumed for the import.
+			isImport = goNameBeforeMajorVersion(importPath) != c.receiver
+		}
+		if isImport {
 			target = "unresolved::extern::" + importPath + "::" + c.method
 			edge := &graph.Edge{
 				From: callerID, To: target,
