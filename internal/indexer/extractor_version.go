@@ -61,6 +61,7 @@ var extractorVersions = map[string]int{
 	"sql":        2,                                      // dollar-quoted bodies are blanked before parsing so a plpgsql body the grammar cannot read no longer drops its CREATE FUNCTION; CREATE PROCEDURE is indexed
 	"nelua":      1,                                      // initial Tree-sitter extractor
 	"julia":      3,                                      // callee and macro decoding from CST children (chained/parametric callees, Base.@time, Base.:(==)), macro/operator exports, member_of for module consts and nested modules, @doc and public metadata (was: bespoke tree-sitter extractor replaced the regex extractor)
+	"ocaml":      2,                                      // function applications emit calls edges: extractCalls matched an "application" node the bundled grammar never produces, so no OCaml function had any (was: unversioned, the implicit baseline 1)
 	"javascript": 8,                                      // Vue SFC default-import value/JSX reference capture, lexical Pinia store action binding and in-place EdgeCalls upgrade, ParseChecked verdict (was: HTTP consumers record host/external metadata and skip unresolved dynamic root calls; optional env-var consumer reads record has_default for ?? / || fallbacks; known constructor receivers encode into unresolved To so same-line Buffer.from/Array.from survive staging; module export lists, CommonJS exports, require-bound locals and lexical shadowing for exact call binding)
 	"typescript": 15,                                     // parameter annotations record optionality, wrapped types and shadowing (was: Vue SFC default-import value/JSX reference capture, lexical Pinia store action binding and in-place EdgeCalls upgrade; HTTP consumers record host/external metadata and skip unresolved dynamic root calls; an exported class with @Component is detected as an Angular component; optional env-var consumer reads record has_default for ?? / || fallbacks; gRPC import detection is limited to TS/JS files and picks the TSX grammar for any-case .tsx; a comment between a decorator and its class member no longer drops the decorator; decorated methods carry decorated_from_line so a route on a decorator line attributes to its handler; known constructor receivers encode into unresolved To; named-import/unshadowed-global evidence for .static builtins; same export and shadowing evidence as JavaScript, plus ambient function declarations)
 	"vue":        4,                                      // embedded TypeScript parameter evidence and optionality (was: embedded script parse-check verdict propagation, <script lang="tsx"> TSX grammar routing, and <script setup> Pinia/Vue-import reference extraction; embedded JS/TS export bindings (normal script) and shared script-tag parsing)
@@ -96,11 +97,11 @@ var extractorVersions = map[string]int{
 // provider such as go-types confirms or adds on top of the parsed rows —
 // those stored rows are the stale part: an index whose stored version for the
 // language is below the entry restates each of its files, dropping that
-// output, and queues them for semantic enrichment, which writes the current
-// output. Record the language's new version here in the same change that
-// raises it in extractorVersions.
+// output, and owes the whole-repository semantic pass, which writes the
+// current output. Record the language's new version here in the same change
+// that raises it in extractorVersions.
 var extractorRestateVersions = map[string]int{
-	"go":   12, // contract shapes of one-line Go types are no longer taken from the next struct; grouped type specs keep their own lines
+	"go":   15, // drop stored calls and argument links of older resolver rules; links an earlier upgrade left without their go-types mark are checked again
 	"rust": 14, // drop previously stored calls to unrelated same-named methods
 }
 
@@ -166,6 +167,8 @@ var extractorSaltExtLang = map[string]string{
 	".sh":     "bash",
 	".bash":   "bash",
 	".jl":     "julia",
+	".ml":     "ocaml",
+	".mli":    "ocaml",
 	".sql":    "sql",
 	".md":     "markdown",
 	".mdx":    "markdown",

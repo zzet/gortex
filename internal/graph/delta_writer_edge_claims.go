@@ -271,33 +271,35 @@ func (dw *DeltaWriter) edgeClaimRestated(id string, inFinal func(string) bool, i
 	}
 	// A source whose final rows are all rows it hid, unchanged, and whose
 	// missing rows are all of a kind no pass of the save re-decides
-	// (edgeKindsSurvivingEviction), lost them only to the eviction: they
-	// still hold. The claim is dropped and the lower layer keeps serving them,
+	// (EdgeKeptByOtherFile), lost them only to the eviction: they still hold.
+	// The claim is dropped and the lower layer keeps serving them,
 	// instead of the source being claimed whole and republished without them.
 	// A missing row of any other kind (a reference the restub made the
 	// incoming pass re-decide, say) is a removal, and is published.
 	// Every claimed lower row is weighed, a row into an identity the
 	// generation hides included: dropping the claim would serve it again.
 	return deltaEdgeSubsetMissingOnly(final, under, func(e *Edge) bool {
-		return edgeKindsSurvivingEviction[e.Kind] && identityVisible(e.From) && identityVisible(e.To)
+		return EdgeKeptByOtherFile(e.Kind) && identityVisible(e.From) && identityVisible(e.To)
 	})
 }
 
-// edgeKindsSurvivingEviction are the kinds of rows another file records into
+// EdgeKeptByOtherFile reports the kinds of rows another file records into
 // an identity that no pass of a save re-derives or re-decides when the
 // identity's file is re-derived and the identity survives: a method's
 // member_of its receiver type (derived from the method's own declaration), a
 // test's tests edge into the function it exercises, a goroutine launch's
 // spawns into the launched function, and a JSX parent's renders_child into
-// the child component (each derived from the source's own file, bound by
-// name, and kept by no restub). A clone partner's similar_to is not one: it
-// holds only while both bodies are unchanged, which the delta's clone carry
-// decides and re-states.
-var edgeKindsSurvivingEviction = map[EdgeKind]bool{
-	EdgeMemberOf:     true,
-	EdgeTests:        true,
-	EdgeSpawns:       true,
-	EdgeRendersChild: true,
+// the child component (each derived from the source's own file and bound by
+// name). So a save of the identity's file has to restate them, and a delta
+// that lost one only to the eviction still serves it. A clone partner's
+// similar_to is not one: it holds only while both bodies are unchanged, which
+// the delta's clone carry decides and re-states.
+func EdgeKeptByOtherFile(k EdgeKind) bool {
+	switch k {
+	case EdgeMemberOf, EdgeTests, EdgeSpawns, EdgeRendersChild:
+		return true
+	}
+	return false
 }
 
 // deltaEdgeSubsetMissingOnly reports whether every row of a has a row of b

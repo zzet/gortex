@@ -17,6 +17,7 @@ import (
 	"go.uber.org/zap/zaptest/observer"
 
 	"github.com/zzet/gortex/internal/config"
+	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
 	"github.com/zzet/gortex/internal/graphview"
 )
@@ -1052,4 +1053,61 @@ func TestTheStartupPublisherBuildsInsideOneGenerationBulkWindow(t *testing.T) {
 					"the payload never accumulated at all", walAtPrePublish, line)
 		})
 	}
+}
+
+// Given a repository that calls errors.New, and a linked worktree that reads a
+// base copied from the main checkout, when the worktree is asked who calls the
+// function and which module it belongs to, then it gives the same answer as the
+// main checkout. No repository owns that function, so the copy has to take it
+// along.
+func TestLinkedWorktreeKnowsWhoCallsAStandardLibraryFunction(t *testing.T) {
+	// The fixture is below the enrichment admission floor.
+	t.Setenv("GORTEX_ENRICH_MIN_NODES", "0")
+	core, logs := observer.New(zap.InfoLevel)
+	f := newLifecycleFixture(t, zap.New(core))
+	defer f.close()
+	installStartupPublisherRuntime(t, f)
+	f.mi.SetSemanticManager(goTypesManager(t))
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+
+	root := f.gitRepo("stdlib")
+	writeFile(t, filepath.Join(root, "go.mod"), "module example.com/stdlib\n\ngo 1.22\n")
+	writeFile(t, filepath.Join(root, "stdlib.go"), "package a\n\nimport \"errors\"\n\nfunc A() error { return errors.New(\"a\") }\n")
+	runGit(t, root, "add", ".")
+	runGit(t, root, "commit", "-q", "-m", "call the standard library")
+	f.worktreeOf(root, "stdlib-dependent")
+	registered, err := f.lc.Register(ctx, config.RepoEntry{Path: root, Name: "stdlib"}, TrackSourceCLI)
+	require.NoError(t, err)
+
+	answer := func(r graph.Reader) (callers, modules []string) {
+		const function = "ext::go:errors::New"
+		require.NotNil(t, r.GetNode(function))
+		for _, e := range r.GetInEdges(function) {
+			callers = append(callers, e.From)
+		}
+		for _, e := range r.GetOutEdges(function) {
+			modules = append(modules, string(e.Kind)+" "+e.To)
+		}
+		return callers, modules
+	}
+	callers, modules := answer(f.store)
+	require.Equal(t, []string{"stdlib/stdlib.go::A"}, callers)
+	require.Equal(t, []string{"depends_on_module module::go:stdlib"}, modules)
+
+	publisher := startupPublisher(t, f)
+	publisher.Schedule(registered.Prefix)
+	publisher.BeginDraining()
+	require.NoError(t, publisher.Wait(ctx))
+	route, reason := claimedRoute(t, logs)
+	require.Equal(t, "copy_generation_zero", route, reason)
+
+	worktree := (&familyFixture{lifecycleFixture: f, familyID: registered.FamilyID}).otherCheckout(registered.CheckoutID)
+	f.activateAndWait(worktree.CheckoutID)
+	f.runCoordinator(worktree.CheckoutID)
+	view := f.materialize(worktree.CheckoutID)
+	defer view.Close()
+	gotCallers, gotModules := answer(view.Reader)
+	require.Equal(t, callers, gotCallers)
+	require.Equal(t, modules, gotModules)
 }

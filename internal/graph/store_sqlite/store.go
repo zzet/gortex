@@ -57,6 +57,9 @@ type backgroundCheckpointAttempt struct {
 	// copy is the attempt's paced copy, set before the lane watcher starts
 	// (its passes pause only once the attempt marks it pausable).
 	copy *walCopyAttempt
+	// started and reclaim say what is running, for a waiter that names it.
+	started time.Time
+	reclaim bool
 }
 
 type backgroundCheckpointCoordination struct {
@@ -589,6 +592,8 @@ type storeCore struct {
 	// health probe. Written only under writeMu, by syncBulkWindowLocked.
 	bulkWindowOpen atomic.Bool
 
+	firstLoadCopy firstLoadCopyState
+
 	// bulkQueryIndexesUnavailable is published before cold-load index removal
 	// and survives abort until repair finishes or falls back. Admission must not
 	// take writeMu: index rebuilds hold it for seconds or minutes.
@@ -720,9 +725,7 @@ type Store struct {
 	analysisWriteCtx context.Context
 }
 
-// WithReadContext returns a handle over the same generation whose paged
-// whole-store reads stop within one page once ctx ends. It shares everything
-// else with s; it never owns the core.
+// WithReadContext binds paged reads to ctx. AllNodes, AllNodesLight and AllEdges stop early only with graph.WithCancellableScans.
 func (s *Store) WithReadContext(ctx context.Context) *Store {
 	if s == nil {
 		return nil
@@ -753,6 +756,14 @@ func (s *Store) readPool() *sql.DB {
 func (s *Store) readContext() context.Context {
 	if s != nil && s.readCtx != nil {
 		return s.readCtx
+	}
+	return context.Background()
+}
+
+// Most bound readers require complete results even after cancellation.
+func (s *Store) scanContext() context.Context {
+	if ctx := s.readContext(); graph.CancellableScansRequested(ctx) {
+		return ctx
 	}
 	return context.Background()
 }
@@ -1416,6 +1427,9 @@ func (s *Store) beginCheckpointAttempt(policy checkpointCyclePolicy, reclaim boo
 	if yields && s.buildLaneBusy() {
 		return nil, errWALCheckpointYieldedToCycle
 	}
+	if s.firstLoadCopies(time.Now()) {
+		return nil, errWALCheckpointDeferredBulk
+	}
 	// Let background PASSIVE finish so SQLite can record WAL backfill progress.
 	// Shutdown, generation bulk admission and (for a yielding attempt) a
 	// mutation cycle cancel the attempt explicitly.
@@ -1427,6 +1441,8 @@ func (s *Store) beginCheckpointAttempt(policy checkpointCyclePolicy, reclaim boo
 		timeoutCancel: timeoutCancel,
 		done:          make(chan struct{}),
 		copy:          &walCopyAttempt{},
+		started:       time.Now(),
+		reclaim:       reclaim,
 	}
 
 	if reclaim {
@@ -3347,7 +3363,7 @@ func (s *Store) AllNodes() []*graph.Node {
 	if s.viewGen > baseViewGeneration {
 		stmt = s.stmtGenerationAllNodes
 	}
-	return s.queryNodes(stmt, s.viewGen)
+	return s.queryNodesContext(s.scanContext(), stmt, s.viewGen)
 }
 
 func (s *Store) queryNodes(stmt *sql.Stmt, args ...any) []*graph.Node {
@@ -3403,8 +3419,12 @@ func (s *Store) GetRepoNonContentNodes(repoPrefix string) []*graph.Node {
 // projection only. Whole-graph analyses avoid both the opaque metadata blob and
 // promoted docs/signatures, so returned nodes always have nil Meta.
 func (s *Store) AllNodesLight() []*graph.Node {
-	rows, err := s.db.Query(`SELECT `+lookupNodeSummaryCols+` FROM nodes WHERE view_gen = ?`, s.viewGen)
+	ctx := s.scanContext()
+	rows, err := s.db.QueryContext(ctx, `SELECT `+lookupNodeSummaryCols+` FROM nodes WHERE view_gen = ?`, s.viewGen)
 	if err != nil {
+		if ctx.Err() != nil {
+			return nil
+		}
 		panicOnFatal(err)
 		return nil
 	}
@@ -3413,12 +3433,15 @@ func (s *Store) AllNodesLight() []*graph.Node {
 	for rows.Next() {
 		n, err := scanNodeSummary(rows)
 		if err != nil {
+			if ctx.Err() != nil {
+				return out
+			}
 			panicOnFatal(err)
 			return out
 		}
 		out = append(out, n)
 	}
-	if err := rows.Err(); err != nil {
+	if err := rows.Err(); err != nil && ctx.Err() == nil {
 		panicOnFatal(err)
 	}
 	return out
@@ -3561,7 +3584,7 @@ func (s *Store) AllEdges() []*graph.Edge {
 	if s.viewGen > baseViewGeneration {
 		stmt = s.stmtGenerationAllEdges
 	}
-	return s.queryEdges(stmt, s.viewGen)
+	return s.queryEdgesContext(s.scanContext(), stmt, s.viewGen)
 }
 
 // GetRepoEdges returns every edge whose source node has the given
@@ -3580,10 +3603,17 @@ func (s *Store) GetRepoEdges(repoPrefix string) []*graph.Edge {
 
 // queryEdges runs a boundEdgeSQL statement.
 func (s *Store) queryEdges(stmt *sql.Stmt, args ...any) []*graph.Edge {
+	return s.queryEdgesContext(context.Background(), stmt, args...)
+}
+
+func (s *Store) queryEdgesContext(ctx context.Context, stmt *sql.Stmt, args ...any) []*graph.Edge {
 	read := s.newEdgeReader()
 	symbols, paths := read.bounds()
-	rows, err := stmt.Query(append([]any{symbols, paths}, args...)...)
+	rows, err := stmt.QueryContext(ctx, append([]any{symbols, paths}, args...)...)
 	if err != nil {
+		if ctx.Err() != nil {
+			return nil
+		}
 		panicOnFatal(err)
 		return nil
 	}
@@ -3592,6 +3622,9 @@ func (s *Store) queryEdges(stmt *sql.Stmt, args ...any) []*graph.Edge {
 	for rows.Next() {
 		e, err := read.scan(rows)
 		if err != nil {
+			if ctx.Err() != nil {
+				return out
+			}
 			panicOnFatal(err)
 			return out
 		}
@@ -3603,7 +3636,7 @@ func (s *Store) queryEdges(stmt *sql.Stmt, args ...any) []*graph.Edge {
 	// A driver failure part-way through the cursor ends the loop exactly like
 	// a clean exhaust. Without this check the caller would receive a silently
 	// truncated slice and treat it as the complete result.
-	if err := rows.Err(); err != nil {
+	if err := rows.Err(); err != nil && ctx.Err() == nil {
 		panicOnFatal(err)
 	}
 	return out

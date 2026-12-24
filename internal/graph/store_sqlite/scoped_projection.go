@@ -115,10 +115,13 @@ var fileLocationCensusCap = 1 << 16
 // supply every selected column and the generation, so no wide nodes row (and
 // none of its overflow pages) is read. Without the index the statement fails
 // to prepare and the caller falls back.
-const fileLocationProjectionSQL = `SELECT n.id, n.file_path, n.language, n.repo_prefix, n.workspace_id` +
-	` FROM nodes AS n INDEXED BY nodes_repo_files` +
-	` WHERE n.kind = 'file' AND n.repo_prefix IN (SELECT CAST(value AS TEXT) FROM json_each(?))` +
-	` AND n.view_gen = ? LIMIT ?`
+const (
+	fileLocationSelect = `SELECT n.id, n.file_path, n.language, n.repo_prefix, n.workspace_id` +
+		` FROM nodes AS n INDEXED BY nodes_repo_files WHERE n.kind = 'file'`
+	fileLocationProjectionSQL = fileLocationSelect +
+		` AND n.repo_prefix IN (SELECT CAST(value AS TEXT) FROM json_each(?)) AND n.view_gen = ? LIMIT ?`
+	allFileLocationsSQL = fileLocationSelect + ` AND n.view_gen = ? LIMIT ?`
+)
 
 // FileLocationsInScopeSeq yields the rows NodesLightByKindsInScopeSeq would
 // for KindFile, in the same ascending ID order, with only the location
@@ -147,8 +150,12 @@ func (s *Store) readFileLocations(repoPrefixes []string) ([]*graph.Node, bool) {
 	if !ok {
 		return nil, true
 	}
+	return s.queryFileLocations(fileLocationProjectionSQL, reposJSON, s.viewGen)
+}
+
+func (s *Store) queryFileLocations(query string, args ...any) ([]*graph.Node, bool) {
 	limit := fileLocationCensusCap
-	rows, err := s.db.Query(fileLocationProjectionSQL, reposJSON, s.viewGen, limit+1)
+	rows, err := s.db.Query(query, append(args, limit+1)...)
 	if err != nil {
 		return nil, false
 	}

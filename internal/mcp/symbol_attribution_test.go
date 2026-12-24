@@ -1124,7 +1124,7 @@ func TestAgentLoopLocalAckEditAttributedInDiffContextPRReviewAndSearchText(t *te
 					require.NoError(t, err)
 					proj, err := s.indexer.ProjectSource(context.Background(), mainPath, v2Bytes)
 					require.NoError(t, err)
-					v2Entry := newProjectionEntry(mainPath, s.indexer.RepoPrefix(), proj, v2Bytes, 200, stamp)
+					v2Entry := newProjectionEntry(mainPath, s.indexer.RepoPrefix(), proj, v2Bytes, mutationDiskCommitSequence.Add(1), stamp)
 					require.NoError(t, pendingFileProjections.publish(v2Entry))
 				})
 			},

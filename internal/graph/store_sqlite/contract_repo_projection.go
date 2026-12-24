@@ -3,6 +3,7 @@ package store_sqlite
 import (
 	"context"
 	"database/sql"
+	"fmt"
 	"github.com/zzet/gortex/internal/graph"
 )
 
@@ -77,7 +78,7 @@ func (s *Store) layerContractRepoProjectionContext(ctx context.Context, repo str
 	selected := p.OwnerRows[:0]
 	for _, row := range p.OwnerRows {
 		if row.Edge == nil {
-			return graph.ContractFileProjection{}, graph.ErrContractProjectionIncomplete
+			return graph.ContractFileProjection{}, fmt.Errorf("%w: an ownership row of repository %q has no edge", graph.ErrContractProjectionIncomplete, repo)
 		}
 		if explicit, ok := row.Edge.Meta["contract_owner_repo_prefix"].(string); ok {
 			if explicit != repo {

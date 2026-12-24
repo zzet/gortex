@@ -109,3 +109,23 @@ func setup(r *Engine) {
 		t.Errorf("with no dispatcher present, synthesized %d edges, want 0", got)
 	}
 }
+
+func TestGinMiddlewareBindsGoHandlersOnly(t *testing.T) {
+	g := graph.New()
+	add := func(id, name, language string, meta map[string]any) {
+		g.AddNode(&graph.Node{ID: id, Name: name, Kind: graph.KindFunction, Language: language, FilePath: id, Meta: meta})
+	}
+	add("d.go::Next", "Next", "go", map[string]any{"gin_dispatcher": true})
+	add("d.go::setup", "setup", "go", map[string]any{"gin_handlers": []string{"Home"}})
+	add("a.go::Home", "Home", "go", nil)
+	add("a.templ::Home", "Home", "templ", nil)
+	add("a.py::Home", "Home", "python", nil)
+	if n := ResolveGinMiddlewareCalls(g); n != 2 {
+		t.Fatalf("synthesized %d edges, want 2", n)
+	}
+	for _, e := range g.AllEdges() {
+		if e.To == "a.py::Home" {
+			t.Fatal("a Python function was bound as a gin handler")
+		}
+	}
+}

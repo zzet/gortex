@@ -25,19 +25,22 @@ func aliasDigestAtResolve(t *testing.T, idx *Indexer, store *store_sqlite.Store)
 	t.Helper()
 	var mu sync.Mutex
 	var seen []string
+	var readErr error
 	idx.incrementalCatchupHook = func(kind string, _ []string) {
 		if kind != "resolve" {
 			return
 		}
 		digest, err := store.TSAliasDigest(idx.repoPrefix)
-		require.NoError(t, err)
-		mu.Lock()
-		seen = append(seen, digest)
-		mu.Unlock()
-	}
-	return func() []string {
 		mu.Lock()
 		defer mu.Unlock()
+		readErr = errors.Join(readErr, err)
+		seen = append(seen, digest)
+	}
+	return func() []string {
+		t.Helper()
+		mu.Lock()
+		defer mu.Unlock()
+		require.NoError(t, readErr)
 		out := seen
 		seen = nil
 		return out

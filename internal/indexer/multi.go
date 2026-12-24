@@ -473,6 +473,9 @@ func (mi *MultiIndexer) newPerRepoIndexerGuardedWithMode(
 	idx.repositoryMutationOwner = mi
 	idx.installGoResolverContext()
 	if idx.resolver != nil {
+		if mi.logger != nil && mi.logger.Core().Enabled(zap.DebugLevel) {
+			idx.SetResolverLogger(mi.logger)
+		}
 		idx.resolver.SetRetryStateBridge(
 			mi.takePendingMasterRetry,
 			mi.savePendingMasterRetry,
@@ -4091,7 +4094,7 @@ func (mi *MultiIndexer) publishIncrementalRepoMetadata(repoPrefix string, idx *I
 // Derived invalidations run once after both binding layers are current.
 func (mi *MultiIndexer) startRepoCatchup(repoPrefix string, idx *Indexer, work *catchupWork) *catchupRun {
 	result, mode := work.result, &work.mode
-	tail := mi.planIncrementalRepoResolution(repoPrefix, result, work.receipt, work.batch, mode.exactPointSemantic)
+	tail := mi.planIncrementalRepoResolution(repoPrefix, result, work.receipt, work.batch, mode.exactPointSemantic, len(work.bodies) > 0)
 	run := &catchupRun{work: work, steps: tail.steps}
 	run.steps = append(run.steps, func() {
 		// Module changes and full retracks may rebind edges outside the frontier.
@@ -4697,7 +4700,8 @@ func (mi *MultiIndexer) ReconcileRepoCtx(ctx context.Context, entry config.RepoE
 	idx.projectName = search.DetectProjectName(absPath)
 	idx.SetFileMtimes(priorMtimes)
 	if store, ok := mi.graph.(*store_sqlite.Store); ok {
-		idx.warmupWriteBoundary = func() error { return awaitWarmupWAL(store, ctx) }
+		waitCtx := store_sqlite.WithStartupWALWait(ctx, func() bool { return idx.repositoryMutations().editQueued() })
+		idx.warmupWriteBoundary = func() error { return awaitWarmupWAL(store, waitCtx) }
 		defer func() {
 			if idx.warmupWriteBoundary != nil {
 				idx.warmupWriteBoundary = nil
@@ -4806,6 +4810,9 @@ func (mi *MultiIndexer) ReconcileRepoCtx(ctx context.Context, entry config.RepoE
 			finishRecovery = beginMarkerRecovery(idx.repoWorkStoreFor(idx.graph), marker.row, idx.logger)
 		}
 		recoveryReason := ""
+		// Only the full-root pass reads a language again whose extractor
+		// version changed. It takes the files changed meanwhile along.
+		versionsStale := len(idx.extractorVersionStaleLangSet()) > 0
 		switch {
 		case marker.fullRetrack:
 			// Ahead of a failed census too: the preserving full-root
@@ -4823,7 +4830,7 @@ func (mi *MultiIndexer) ReconcileRepoCtx(ctx context.Context, entry config.RepoE
 		case forceFull:
 			route = "full_retrack"
 			result, err = fullRetrack()
-		case churn == 0 && !marker.resumeFirstIndex && !idx.merkleEnabled() && len(idx.extractorVersionStaleLangSet()) == 0 && idx.censusResolutionCurrent(absPath):
+		case churn == 0 && !marker.resumeFirstIndex && !idx.merkleEnabled() && !versionsStale && idx.censusResolutionCurrent(absPath):
 			route = "census_noop"
 			result, err = idx.cleanCensusResult(ctx, detected, start)
 		case churn == 0:
@@ -4834,7 +4841,7 @@ func (mi *MultiIndexer) ReconcileRepoCtx(ctx context.Context, entry config.RepoE
 			// or changed resolution inputs, neither of which touches source mtimes.
 			route = "incremental"
 			result, receipt, batch, err = idx.incrementalReindexPathsWithReceipt(absPath, nil, true)
-		case manifestOnly && idx.merkleEnabled():
+		case manifestOnly && (idx.merkleEnabled() || versionsStale):
 			// Keep the Merkle baseline repository-wide; a scoped tree would
 			// replace it with the manifest-only projection.
 			route = "incremental"
@@ -4848,6 +4855,9 @@ func (mi *MultiIndexer) ReconcileRepoCtx(ctx context.Context, entry config.RepoE
 		case priorCount > 0 && churn*100 > priorCount*40:
 			route = "full_retrack"
 			result, err = fullRetrack()
+		case versionsStale:
+			route = "incremental"
+			result, receipt, batch, err = idx.incrementalReindexPathsWithReceipt(absPath, nil, true)
 		default:
 			route = "scoped"
 			result, receipt, batch, err = idx.incrementalReindexPathsWithReceiptMode(absPath, append(changed, deleted...), incrementalPathMode{detectDeletions: true, forceExplicitFiles: true})

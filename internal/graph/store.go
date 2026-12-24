@@ -2108,6 +2108,11 @@ type NodesByKindsScanner interface {
 	NodesByKinds(kinds []NodeKind) []*Node
 }
 
+// LanguageKindNodesReader is an optional capability: the nodes of the given kinds in one language, in id order.
+type LanguageKindNodesReader interface {
+	NodesByKindsInLanguage(language string, kinds []NodeKind) []*Node
+}
+
 // EdgeAdjacencyForKinds is an optional capability backends MAY
 // implement to stream (from, to) id pairs for every edge whose Kind
 // is in the supplied edge-kind set AND whose endpoints both belong

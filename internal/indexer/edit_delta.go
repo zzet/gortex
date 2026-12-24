@@ -1141,6 +1141,7 @@ func (b *SparseGenerationBuilder) runEditDelta(
 	idx.incrementalCatchupHook = nil
 	report.Work.mark("pass")
 	report.ChangedBodyFiles = idx.cloneChangedBodyFiles()
+	report.MissingExtendedConfigs = idx.missingParentsOf(plan)
 
 	// A change-set file whose save is inert (its content fingerprints are
 	// the stored ones) keeps the rows the view below holds, as the primary

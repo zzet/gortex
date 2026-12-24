@@ -14,6 +14,7 @@ import (
 	"slices"
 	"strings"
 	"text/template"
+	"time"
 
 	"github.com/spf13/cobra"
 
@@ -345,15 +346,127 @@ func installLaunchd(w io.Writer, exe string) error {
 	if err := os.WriteFile(path, []byte(plist), 0o644); err != nil {
 		return fmt.Errorf("write plist: %w", err)
 	}
-	// -w persists the load across reboots; without it the service
-	// starts only for the current login session.
-	if err := runCmd(w, "launchctl", "load", "-w", path); err != nil {
-		return fmt.Errorf("launchctl load: %w", err)
+	ctx, cancel := context.WithTimeout(context.Background(), launchdReloadBudget)
+	defer cancel()
+	if err := newLaunchdReload(ctx, os.Getuid()).replace(path, exe); err != nil {
+		return err
 	}
 	fmt.Fprintf(w, "[gortex daemon] service installed at %s\n", path)
 	fmt.Fprintf(w, "  logs: %s (stderr: %s)\n", logFile, stderrLog)
 	fmt.Fprintf(w, "  check: gortex daemon service-status\n")
 	return nil
+}
+
+// launchd refuses to load a label it is still removing, and removing one waits
+// for the old daemon to exit, which launchd allows 20 seconds by default.
+const (
+	launchdReloadBudget = 40 * time.Second
+	launchdReloadPause  = 500 * time.Millisecond
+	// launchdUnreadableLimit is how many unanswered queries in a row end the
+	// wait: a session that cannot reach launchd will not reach it later.
+	launchdUnreadableLimit = 3
+)
+
+// launchdReload replaces a loaded LaunchAgent. Its parts are fields so the
+// retries are testable without a Mac.
+type launchdReload struct {
+	uid   int
+	run   func(args ...string) (string, error)
+	probe launchdProbe
+	pause func() bool // waits before the next attempt; false when time is up
+}
+
+// newLaunchdReload runs launchctl until ctx ends.
+func newLaunchdReload(ctx context.Context, uid int) launchdReload {
+	return launchdReload{
+		uid: uid,
+		run: func(args ...string) (string, error) {
+			return runServiceProbe(ctx, "launchctl", args...)
+		},
+		probe: func(servicePath string) (string, int, error) {
+			return launchctlPrintContext(ctx, servicePath)
+		},
+		pause: func() bool {
+			select {
+			case <-ctx.Done():
+				return false
+			case <-time.After(launchdReloadPause):
+				return true
+			}
+		},
+	}
+}
+
+// replace makes the plist at path the loaded definition and confirms it by the
+// program launchd reports. `launchctl load` leaves an already loaded definition
+// in place, prints an error and exits 0, so its exit code proves nothing.
+// The old definition must be seen gone first: it can name the same program with
+// other settings.
+func (r launchdReload) replace(path, exe string) error {
+	var detail string
+	note := func(command string, out string, err error) {
+		detail = launchctlFailureDetail(out)
+		if detail == "" && err != nil {
+			detail = err.Error()
+		}
+		if detail != "" {
+			detail = fmt.Sprintf(" (launchctl %s: %s)", command, detail)
+		}
+	}
+
+	state, lookup := r.until(launchdAbsent, func(loaded launchdServiceState) {
+		if loaded.ServicePath != "" {
+			out, err := r.run("bootout", loaded.ServicePath)
+			note("bootout", out, err)
+		}
+	})
+	if lookup == launchdFound {
+		return fmt.Errorf("launchd still has the old service loaded%s; run `launchctl bootout %s`, then `gortex daemon install-service` again",
+			detail, state.ServicePath)
+	}
+	if lookup == launchdAbsent {
+		detail = ""
+		state, lookup = r.until(launchdFound, func(launchdServiceState) {
+			// -w persists the load across reboots; without it the service
+			// starts only for the current login session.
+			out, err := r.run("load", "-w", path)
+			note("load", out, err)
+		})
+	}
+
+	switch {
+	case lookup == launchdUnreadable:
+		return fmt.Errorf("wrote %s, but launchd did not say which service is loaded%s; check with `gortex daemon service-status`", path, detail)
+	case lookup == launchdAbsent:
+		return fmt.Errorf("launchd did not load %s%s; run `launchctl load -w %s`", path, detail, path)
+	case state.Program != exe:
+		return fmt.Errorf("launchd loaded %s instead of %s%s; run `launchctl bootout %s`, then `gortex daemon install-service` again",
+			state.Program, exe, detail, state.ServicePath)
+	}
+	return nil
+}
+
+// until repeats step and a query until launchd gives the wanted answer, time
+// runs out, or launchd stops answering. step gets the previous answer.
+func (r launchdReload) until(want launchdLookup, step func(launchdServiceState)) (launchdServiceState, launchdLookup) {
+	var state launchdServiceState
+	var lookup launchdLookup
+	unanswered := 0
+	for {
+		step(state)
+		state, lookup = loadedLaunchdService(r.uid, r.probe)
+		if lookup == want {
+			return state, lookup
+		}
+		if lookup == launchdUnreadable {
+			unanswered++
+		} else {
+			unanswered = 0
+		}
+		if unanswered == launchdUnreadableLimit || !r.pause() {
+			return state, lookup
+		}
+	}
 }
 
 func uninstallLaunchd(w io.Writer) error {

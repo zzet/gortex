@@ -14,6 +14,8 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/require"
+
+	"github.com/zzet/gortex/internal/platform"
 )
 
 func TestBatchAcknowledgementOriginalExecutionDuplicateEvictionAndRestart(t *testing.T) {
@@ -52,7 +54,7 @@ func TestBatchAcknowledgementOriginalExecutionDuplicateEvictionAndRestart(t *tes
 		return state.snapshot().GraphStatus == "fresh"
 	}, time.Second, time.Millisecond)
 
-	manifest, err := os.ReadFile(batchManifestPath("original-ack-owner"))
+	manifest, err := platform.ReadFile(batchManifestPath("original-ack-owner"))
 	require.NoError(t, err)
 	require.NotContains(t, string(manifest), first.Reference)
 	require.NotContains(t, string(manifest), "acknowledgement", "no new journal field/version")

@@ -414,9 +414,10 @@ func (s *Store) QualifiedNodeIdentitiesSeq(kinds ...graph.NodeKind) iter.Seq[gra
 // FileNodeIdentitiesSeq keeps resolver directory indexes on a metadata-free
 // file projection. Nil prefixes mean global; non-nil empty means no rows. The
 // ID keyset preserves the prior deterministic candidate order, freezes an
-// upper boundary, and closes each bounded page before yielding.
+// upper boundary, and closes each bounded page before yielding. The base
+// generation is read from the covering file index, without the wide rows.
 func (s *Store) FileNodeIdentitiesSeq(repoPrefixes []string) iter.Seq[graph.FileNodeIdentity] {
-	return resolverNodeProjectionSeq(
+	paged := resolverNodeProjectionSeq(
 		s, []graph.NodeKind{graph.KindFile}, repoPrefixes,
 		`id, file_path, repo_prefix, workspace_id, language`,
 		func(rows *sql.Rows) (graph.FileNodeIdentity, string, error) {
@@ -425,6 +426,27 @@ func (s *Store) FileNodeIdentitiesSeq(repoPrefixes []string) iter.Seq[graph.File
 			return row, row.ID, err
 		},
 	)
+	if s.viewGen != baseViewGeneration {
+		return paged // a small layer is a direct seek by kind and generation
+	}
+	return func(yield func(graph.FileNodeIdentity) bool) {
+		var nodes []*graph.Node
+		var ok bool
+		if repoPrefixes == nil {
+			nodes, ok = s.queryFileLocations(allFileLocationsSQL, s.viewGen)
+		} else {
+			nodes, ok = s.readFileLocations(repoPrefixes)
+		}
+		if !ok {
+			paged(yield)
+			return
+		}
+		for _, n := range nodes {
+			if !yield(graph.FileNodeIdentity{ID: n.ID, FilePath: n.FilePath, RepoPrefix: n.RepoPrefix, WorkspaceID: n.WorkspaceID, Language: n.Language}) {
+				return
+			}
+		}
+	}
 }
 
 // GetInEdgeIdentitiesByNodeIDs resolves an explicit incoming-adjacency batch

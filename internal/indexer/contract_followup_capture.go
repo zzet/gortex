@@ -168,8 +168,9 @@ func NewContractFollowupSourceCapture(options ContractFollowupCaptureOptions) Co
 		}
 		for _, file := range snapshot.Files {
 			if file.SourceFingerprint == "" {
+				err = contractMissingReceiptsError(ctx, options.Store, inputs.Witnesses, snapshot.Files)
 				snapshot.Release()
-				return ContractFollowupSnapshot{}, nil, graph.ErrContractProjectionIncomplete
+				return ContractFollowupSnapshot{}, nil, err
 			}
 		}
 		releaseSnapshot := snapshot.Release
@@ -612,7 +613,8 @@ func captureAcceptedContractFiles(ctx context.Context, options ContractFollowupC
 							// once, keeps the earlier refusal.
 							return ContractFollowupSnapshot{}, graph.ErrContractProjectionStale
 						} else {
-							return ContractFollowupSnapshot{}, graph.ErrContractProjectionIncomplete
+							return ContractFollowupSnapshot{}, fmt.Errorf("%w: the boundary receipt of file %q in repository %q has no usable accepted content (accepted=%t, settled=%t, generation=%d, checkout=%q)",
+								graph.ErrContractProjectionIncomplete, path, repo, row.Accepted, state.Settled, repoHandles[i].ViewGeneration(), actor)
 						}
 						if policy != file.Policy {
 							projected, policyErr := idx.contractFollowupPolicyMode(language, policy)
@@ -671,7 +673,12 @@ func captureAcceptedContractFiles(ctx context.Context, options ContractFollowupC
 		// repair's accept of the primary row moves the primary witness its
 		// inputs select, which reruns it.
 		if linked {
-			return ContractFollowupSnapshot{}, graph.ErrContractProjectionIncomplete
+			missing := 0
+			for _, files := range absent {
+				missing += len(files)
+			}
+			return ContractFollowupSnapshot{}, fmt.Errorf("%w: the main checkout has no boundary receipt for %d file(s), for example %q in repository %q",
+				graph.ErrContractProjectionIncomplete, missing, absent[names[0]][0], names[0])
 		}
 		return ContractFollowupSnapshot{}, graph.ErrContractProjectionStale
 	}

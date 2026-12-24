@@ -4474,8 +4474,11 @@ func (w *Watcher) patchGraphWithReceiptStateRawSource(
 	// A startup replay that already checked a receipt still forces its original
 	// exact path, and a watcher retry re-runs a failed attempt in full.
 	// Otherwise the persisted hash/size/version gate identifies a duplicate;
-	// only its checked source proof may restore the prior witness.
-	if kind == ChangeModified && !receiptChecked && !preparation.isRetry() && !idx.hasPendingResolutionRetry() {
+	// only its checked source proof may restore the prior witness. A created
+	// event qualifies too: a folder copied or checked out just before the index
+	// read it still delivers one per file. A file that is new, or was deleted
+	// since, has no receipt and is indexed below.
+	if (kind == ChangeModified || kind == ChangeCreated) && !receiptChecked && !preparation.isRetry() && !idx.hasPendingResolutionRetry() {
 		duplicate, content := idx.pointDuplicateSourceContent(ctx, path)
 		if duplicate {
 			if observe != nil && content != nil {
