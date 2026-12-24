@@ -5,6 +5,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/parser"
 	"github.com/zzet/gortex/internal/parser/tsitter/typescript"
 )
@@ -166,5 +167,58 @@ func TestJSCommentPossibleAt(t *testing.T) {
 				t.Errorf("%q at %d: a comment is possible", src, offset)
 			}
 		}
+	}
+}
+
+// TestJSInlineHandlers: the last argument decides, and names used inside a
+// function are no handlers (#2872).
+func TestJSInlineHandlers(t *testing.T) {
+	const file = "src/a.ts"
+	const inline = file + "::express-handler@1"
+	nodes := makeNodes(file, []struct {
+		name       string
+		start, end int
+	}{{"save", 5, 5}, {"list", 6, 6}, {"wrap", 7, 7}, {"c", 8, 8}})
+	own := &graph.Node{ID: inline, Name: "route handler", Kind: graph.KindFunction, FilePath: file, StartLine: 1, EndLine: 1}
+
+	for args, want := range map[string]string{
+		"async (c) => save(c)":                         inline,
+		"c => save(c)":                                 inline,
+		"async c => { return save(c) }":                inline,
+		"async function (c) { return save(c) }":        inline,
+		"function* (c) { yield save(c) }":              inline,
+		"wrap, async (c) => save(c)":                   inline,
+		"wrap(async (c) => save(c))":                   inline,
+		"wrap(async (c) => save(c), { role: 'x' })":    inline,
+		"wrap(wrap((c) => save(c)))":                   inline,
+		"async (c) => save(c), { onError: list }":      inline,
+		"save as Handler":                              file + "::save",
+		"list":                                         file + "::list",
+		"auth(list)":                                   file + "::list",
+		"auth(save, list)":                             file + "::list",
+		"async (c, next) => next(), list":              file + "::list",
+		"auth(list, 'a => b', /function/, `() => {}`)": file + "::list",
+	} {
+		t.Run(args, func(t *testing.T) {
+			got := (&HTTPExtractor{}).Extract(file, []byte("app.get('/x', "+args+")\n"), append(slices.Clone(nodes), own), nil)
+			if len(got) != 1 || got[0].SymbolID != want {
+				t.Errorf("got %+v, want one route that belongs to %s", got, want)
+			}
+		})
+	}
+}
+
+// TestJSInlineHandlerWithoutItsNode: the parser makes no node for a path that is
+// no plain string. The route then belongs to no function rather than to one that
+// its handler mentions.
+func TestJSInlineHandlerWithoutItsNode(t *testing.T) {
+	const file = "src/a.ts"
+	nodes := makeNodes(file, []struct {
+		name       string
+		start, end int
+	}{{"save", 5, 5}})
+	got := (&HTTPExtractor{}).Extract(file, []byte("app.get(`/x`, async (c) => save(c))\n"), nodes, nil)
+	if len(got) != 1 || got[0].SymbolID != "" {
+		t.Errorf("got %+v, want one route without a function", got)
 	}
 }

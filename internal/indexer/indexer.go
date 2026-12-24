@@ -9615,7 +9615,7 @@ func (idx *Indexer) resolveProviderHandlers(reg *contracts.Registry) {
 	seenHandlerPaths := make(map[string]struct{})
 	for _, p := range todo {
 		handler := idx.resolveInnermostHandlerFromCandidates(
-			p.trail, p.fallback, p.repoHint, p.srcDir, p.handlerClass, handlerCandidates,
+			p.trail, p.fallback, p.repoHint, p.srcDir, p.handlerClass, p.registrationSymbol, handlerCandidates,
 		)
 		// A handler with no file, such as a stdlib or dependency stub, has no
 		// body to enrich from: the contract keeps its registration. So does a
@@ -9758,7 +9758,7 @@ func (idx *Indexer) resolveProviderHandlers(reg *contracts.Registry) {
 }
 
 func (idx *Indexer) resolveInnermostHandlerFromCandidates(
-	trail, fallback, repoHint, srcDir, handlerClass string,
+	trail, fallback, repoHint, srcDir, handlerClass, registrationSymbol string,
 	byName map[string][]*graph.Node,
 ) *graph.Node {
 	var owner *graph.Node
@@ -9822,6 +9822,16 @@ func (idx *Indexer) resolveInnermostHandlerFromCandidates(
 			}
 		}
 		n := pickHandlerCandidate(nodes, repoHint, srcDir)
+		if n == nil {
+			// Several functions have this name. The extractor has looked in
+			// the route's own file already; without its answer, a wrapper
+			// named before this candidate would win.
+			for _, candidate := range nodes {
+				if candidate != nil && candidate.ID == registrationSymbol {
+					n = candidate
+				}
+			}
+		}
 		if n != nil {
 			best = n
 		}
