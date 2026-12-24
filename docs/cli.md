@@ -325,8 +325,10 @@ so the CLI and an agent over MCP get the same answer from the same handler; see
 | `repos explain-view <path>` | `explain_view` | a filesystem path |
 
 All five accept `--index` / `--repo <path>` (default `.`) to name the repository
-the daemon must track, and `--format text|json` (default `text`). The `--json`
-flag on the bare `gortex repos` table is unrelated and does not apply here.
+the daemon must track, and `--format text|json` (default `text`). `set-primary`
+with an absolute path uses that path instead of the current directory, so it
+works from anywhere. The `--json` flag on the bare `gortex repos` table is
+unrelated and does not apply here.
 
 ```bash
 gortex repos families                              # every family the daemon tracks

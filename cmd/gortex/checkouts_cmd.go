@@ -4,10 +4,13 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"path/filepath"
 	"strings"
 	"time"
 
 	"github.com/spf13/cobra"
+
+	"github.com/zzet/gortex/internal/textsafe"
 )
 
 // checkoutsDaemonTool is the daemon-tool relay seam these verbs share. It is
@@ -145,7 +148,7 @@ func runReposSetPrimary(cmd *cobra.Command, args []string) error {
 	if checkoutsConfirm {
 		toolArgs["confirm"] = true
 	}
-	raw, err := checkoutsDaemonTool(checkoutsIndex, "set_primary_checkout", toolArgs)
+	raw, err := checkoutsDaemonTool(setPrimaryRelayPath(cmd, args[0]), "set_primary_checkout", toolArgs)
 	if err != nil {
 		return err
 	}
@@ -156,8 +159,24 @@ func runReposSetPrimary(cmd *cobra.Command, args []string) error {
 	if err := json.Unmarshal(raw, &payload); err != nil {
 		return emitDaemonJSON(cmd, raw)
 	}
-	renderSetPrimary(cmd.OutOrStdout(), payload)
+	// The command that closes a preview has to work from the same directory.
+	target := payload.GraphID
+	if filepath.IsAbs(args[0]) {
+		target = textsafe.ShellArg(args[0], target)
+	}
+	renderSetPrimary(cmd.OutOrStdout(), payload, target)
 	return nil
+}
+
+// setPrimaryRelayPath is the repository path a set-primary request relays
+// through. An absolute target names a tracked checkout itself, so the command
+// that primaryBranchWarning prints works from any directory. An explicit
+// --index or --repo wins.
+func setPrimaryRelayPath(cmd *cobra.Command, target string) string {
+	if filepath.IsAbs(target) && !cmd.Flags().Changed("index") && !cmd.Flags().Changed("repo") {
+		return target
+	}
+	return checkoutsIndex
 }
 
 func runReposForget(cmd *cobra.Command, args []string) error {
@@ -596,7 +615,7 @@ func renderDependentList(w io.Writer, label string, dependents []dependentPayloa
 	}
 }
 
-func renderSetPrimary(w io.Writer, payload setPrimaryPayload) {
+func renderSetPrimary(w io.Writer, payload setPrimaryPayload, target string) {
 	if payload.Status == "preview" {
 		fmt.Fprintf(w, "preview: %s would become the primary corpus of family %s\n",
 			payload.RepoPrefix, payload.FamilyID)
@@ -616,7 +635,7 @@ func renderSetPrimary(w io.Writer, payload setPrimaryPayload) {
 	}
 	if payload.Status == "preview" {
 		fmt.Fprintf(w, "  ready: %t\n", payload.Ready)
-		fmt.Fprintln(w, "  run: gortex repos set-primary "+payload.GraphID+" --confirm")
+		fmt.Fprintln(w, "  run: gortex repos set-primary "+target+" --confirm")
 		return
 	}
 	if len(payload.Rebuilt) > 0 {
