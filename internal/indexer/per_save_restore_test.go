@@ -69,13 +69,16 @@ func perSaveRestoreTree() map[string]string {
 		// A field read from another file.
 		"shape/use.go": "package shape\n\n// Frame holds a square.\ntype Frame struct{ sq *Square }\n\n// Side reads a field of the other file.\nfunc (f *Frame) Side() int { return f.sq.side }\n",
 		// Methods declared apart from their type.
-		"shape/base.go":    "package shape\n\n// Base has a name.\ntype Base struct{}\n\n// Name is the base name.\nfunc (Base) Name() string { return \"base\" }\n\n// Disc is a Base.\ntype Disc struct{ Base }\n",
+		"shape/base.go":    "package shape\n\n// Base has a name.\ntype Base struct{}\n\n// Name is the base name.\nfunc (Base) Name() string { return \"base\" }\n\n// Disc is a Base.\ntype Disc struct{ Base }\n\n// Zero makes a base.\nfunc Zero() any { return nil }\n",
 		"shape/methods.go": "package shape\n\n// Name overrides the base name.\nfunc (Disc) Name() string { return \"disc\" }\n\n// Blank makes a shape.\nfunc Blank() any { return nil }\n",
 		"note/note.go":     "package note\n\n// Note is a note.\nfunc Note() int { return 1 }\n",
 		"gone/gone.go":     "package gone\n\n// Gone goes.\nfunc Gone() int { return 1 }\n",
 		"web/cb.ts":        "export class Box {}\nexport function on(f: () => number) { return f }\nexport function tick() { return 1 }\nexport function setup() { on(tick) }\nexport function make(): any { return null }\n",
 		"web/api.ts":       "export function alpha() { return 1 }\n",
 		"web/page.ts":      "import { alpha } from './api'\nexport function page() { return alpha() }\n",
+		// A method overridden in another file.
+		"web/root.ts": "export class Root { label() { return 'root' } }\nexport function seed(): any { return null }\n",
+		"web/leaf.ts": "import { Root } from './root'\nexport class Leaf extends Root { label() { return 'leaf' } }\n",
 	}
 }
 
@@ -110,8 +113,11 @@ func perSaveRestoreCases(t *testing.T) []perSaveRestoreCase {
 	}
 	// No derived family reads the instantiation this adds.
 	body := perSaveRestoreReplace(t, perSaveRestoreShape, "any { return nil }", "any { return &Square{} }")
-	const added = perSaveRestoreShape + "\n// Added is new.\nfunc Added() {}\n"
+	const newFunction = "\n// Added is new.\nfunc Added() {}\n"
+	const added = perSaveRestoreShape + newFunction
 	methods := tree["shape/methods.go"]
+	parent := perSaveRestoreReplace(t, tree["shape/base.go"], "any { return nil }", "any { return &Base{} }")
+	root := perSaveRestoreReplace(t, tree["web/root.ts"], "return null", "return new Root()")
 
 	var cases []perSaveRestoreCase
 	// Each edit alone, and with a file the batch does not re-parse. Alone,
@@ -160,6 +166,15 @@ func perSaveRestoreCases(t *testing.T) []perSaveRestoreCase {
 		perSaveRestoreCase{name: "methods_body_and_own_retry", edits: map[string]string{
 			"shape/methods.go": perSaveRestoreReplace(t, methods, "any { return nil }", "any { return &Square{} }"),
 		}, unset: declarations | runtime, retry: "shape/methods.go"},
+		// The file of the overridden method is saved, and another one records
+		// the overrides row.
+		perSaveRestoreCase{name: "parent_body", edits: map[string]string{"shape/base.go": parent},
+			unset: declarations | runtime, doors: []string{"standalone", "multi"}},
+		perSaveRestoreCase{name: "typescript_parent_body", edits: map[string]string{"web/root.ts": root},
+			unset: declarations | DerivedInvalidatesImports | runtime, doors: []string{"standalone", "multi"}},
+		// The declarations changed in a file that names no type.
+		perSaveRestoreCase{name: "methods_and_new_function", edits: map[string]string{"shape/methods.go": methods + newFunction},
+			unset: runtime, doors: []string{"standalone", "multi", "reconcile"}},
 	)
 }
 
@@ -193,6 +208,7 @@ func perSaveRestoreCompare(t *testing.T, store, clean *store_sqlite.Store) {
 		},
 		"shape/use.go":     {graph.EdgeAccessesField},
 		"shape/methods.go": {graph.EdgeOverrides},
+		"web/leaf.ts":      {graph.EdgeOverrides},
 	} {
 		for _, kind := range kinds {
 			require.True(t, slices.ContainsFunc(edges, func(e *graph.Edge) bool {

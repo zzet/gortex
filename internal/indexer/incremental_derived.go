@@ -314,33 +314,23 @@ func (mi *MultiIndexer) runIncrementalDerivedPassesWithPriorTopologyHeld(
 	}
 	mi.mu.RUnlock()
 
-	republishHierarchy := merged.hierarchyUnchanged() && prior.covers(merged.Files)
-	// A save the plan does not flag for declarations still re-derived its
-	// files (the eviction took the rows recorded at them): their hierarchy,
-	// unchanged, is republished as well, or a delta that covers the path
-	// masks the lower copy and the rows are lost.
-	if !merged.Flags.Has(DerivedInvalidatesDeclarations) && republishHierarchy && len(prior.hierarchy) > 0 {
-		phase := time.Now()
-		hierarchy := prior.hierarchyNow(mi.graph)
-		mi.graph.AddBatch(nil, hierarchy)
-		report.HierarchyRepublished = len(prior.hierarchy)
-		// The prior rows of a store indexed by an earlier version can hold
-		// implements guesses for languages that implement by declaration;
-		// republishing must not keep them alive.
-		resolver.New(mi.graph).DropDeclaredLanguageGuesses(hierarchy)
-		report.HierarchyMs += time.Since(phase).Milliseconds()
-	} else if merged.Flags.Has(DerivedInvalidatesDeclarations) && len(merged.TypeIDs) > 0 && republishHierarchy {
+	if merged.hierarchyUnchanged() && prior.covers(merged.Files) {
 		// The files' hierarchy is as it was, so the inference would land
 		// exactly the rows it landed before the eviction took them: they are
 		// republished instead of re-inferred over the repository's
-		// interfaces.
+		// interfaces. The flags and types do not matter here: a save of
+		// methods whose types are declared elsewhere names no type, and
+		// without its rows a delta that covers the path masks the lower copy.
 		phase := time.Now()
 		if len(prior.hierarchy) > 0 {
 			hierarchy := prior.hierarchyNow(mi.graph)
 			mi.graph.AddBatch(nil, hierarchy)
+			// The prior rows of a store indexed by an earlier version can hold
+			// implements guesses for languages that implement by declaration;
+			// republishing must not keep them alive.
 			resolver.New(mi.graph).DropDeclaredLanguageGuesses(hierarchy)
+			report.HierarchyRepublished = len(hierarchy)
 		}
-		report.HierarchyRepublished = len(prior.hierarchy)
 		report.HierarchyMs += time.Since(phase).Milliseconds()
 	} else if merged.Flags.Has(DerivedInvalidatesDeclarations) && len(merged.TypeIDs) > 0 {
 		typeFrontier := make(map[string]bool, len(merged.TypeIDs))
