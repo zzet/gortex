@@ -59,6 +59,10 @@ type CheckoutTextQuery struct {
 	// Limit bounds the matches returned; a non-positive limit returns every
 	// match.
 	Limit int
+	// Since is when the caller's request began, or zero for now. While a build
+	// keeps exchanging the route's layers, the search tries again until the
+	// bound of its wait has passed, counted from here.
+	Since time.Time
 }
 
 // CheckoutTextAnswer is one text search over a routed checkout.
@@ -117,6 +121,10 @@ func (l *CheckoutLifecycle) SearchCheckoutText(ctx context.Context, q CheckoutTe
 	if l == nil || q.CheckoutID == "" || q.Query == "" {
 		return CheckoutTextAnswer{}, nil
 	}
+	since := q.Since
+	if since.IsZero() {
+		since = time.Now()
+	}
 	coordinator, unserved := l.coordinatorForText(ctx, q.CheckoutID)
 	if coordinator == nil {
 		return CheckoutTextAnswer{Unserved: unserved}, nil
@@ -135,8 +143,13 @@ func (l *CheckoutLifecycle) SearchCheckoutText(ctx context.Context, q CheckoutTe
 	// Stamped before the searcher is prepared, so the searcher limits never
 	// take a just-built index for an unused one.
 	coordinator.noteTextUse(l.clock())
+	bound, _ := l.searchActivationWait()
 	searcher, err := coordinator.textSearcher(ctx)
-	if err == errCheckoutTextUnavailable {
+	// No lock and no route lease is held between two attempts.
+	for err == errTextRouteChanged && pauseBefore(ctx, since.Add(bound)) {
+		searcher, err = coordinator.textSearcherAttempt(ctx, true, buildTextIndex)
+	}
+	if err == errCheckoutTextUnavailable || err == errTextRouteChanged {
 		if coordinator.lifetimeContext().Err() != nil {
 			return CheckoutTextAnswer{}, nil
 		}
@@ -166,8 +179,22 @@ func (l *CheckoutLifecycle) SearchCheckoutText(ctx context.Context, q CheckoutTe
 // it.
 const checkoutTextResumeWait = 5 * time.Second
 
-// checkoutTextResumePoll is how often that wait looks at the registry.
+// checkoutTextResumePoll is how often that wait looks at the registry, and the
+// pause before a search tries again on a route that keeps changing.
 const checkoutTextResumePoll = 10 * time.Millisecond
+
+// pauseBefore waits checkoutTextResumePoll. It returns false at once when that
+// would last beyond until.
+func pauseBefore(ctx context.Context, until time.Time) bool {
+	if !time.Now().Add(checkoutTextResumePoll).Before(until) {
+		return false
+	}
+	select {
+	case <-ctx.Done():
+	case <-time.After(checkoutTextResumePoll):
+	}
+	return true
+}
 
 // coordinatorForText returns the coordinator that serves checkoutID's text
 // search, or nil and, when there is one, the reason nothing will (a clause a
@@ -421,8 +448,13 @@ const (
 const textCommitPatchMinimumLimit = 50
 
 // textRouteAttempts bounds how often textSearcher re-reads a route that moved
-// while its generations were being pinned, the materializer's own retry.
+// while its generations were being pinned, the materializer's own retry. These
+// attempts follow each other at once; SearchCheckoutText adds later ones.
 const textRouteAttempts = 4
+
+// buildTextIndex is trigram.Build; tests replace it to change a route during a
+// build.
+var buildTextIndex = trigram.Build
 
 var (
 	errTextRouteChanged        = errors.New("checkout route or cached searcher changed during text preparation")
@@ -514,12 +546,12 @@ func (c *CheckoutCoordinator) textSearchStats() checkoutTextStats {
 // every candidate line is verified against the bytes on disk.
 func (c *CheckoutCoordinator) textSearcher(ctx context.Context) (*trigram.Searcher, error) {
 	for attempt := range textRouteAttempts {
-		searcher, err := c.textSearcherAttempt(ctx, attempt > 0, trigram.Build)
+		searcher, err := c.textSearcherAttempt(ctx, attempt > 0, buildTextIndex)
 		if err != errTextRouteChanged {
 			return searcher, err
 		}
 	}
-	return nil, fmt.Errorf("indexer: prepare text searcher for checkout %q: %w", c.checkoutID, errTextRouteChanged)
+	return nil, errTextRouteChanged
 }
 
 func (c *CheckoutCoordinator) textSearcherAttempt(ctx context.Context, retry bool, build func(string, []string) *trigram.Searcher) (*trigram.Searcher, error) {
@@ -896,7 +928,7 @@ func (c *CheckoutCoordinator) pinTextRoute(ctx context.Context) (store_sqlite.Ch
 		}
 		lease.Release()
 		if attempt+1 >= textRouteAttempts {
-			return store_sqlite.CheckoutRoute{}, false, nil, fmt.Errorf("indexer: the route of checkout %q kept changing while its text corpus was read", c.checkoutID)
+			return store_sqlite.CheckoutRoute{}, false, nil, errTextRouteChanged
 		}
 	}
 }

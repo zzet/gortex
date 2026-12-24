@@ -85,6 +85,7 @@ func (s *Server) searchTextInView(
 		Query:      query,
 		Regexp:     compiled,
 		Limit:      limit,
+		Since:      toolReceivedAt(ctx),
 	})
 	switch {
 	case err != nil:

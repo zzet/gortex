@@ -44,6 +44,7 @@ func (s *Server) searchSourceLiteralInView(
 		CheckoutID: viewCheckoutID(view),
 		Query:      term,
 		Limit:      maxHits + 1,
+		Since:      toolReceivedAt(ctx),
 	})
 	switch {
 	case err != nil:
