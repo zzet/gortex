@@ -383,7 +383,7 @@ WHERE file_path IN (SELECT file_path FROM nodes WHERE id IN
 	scopedNodes := `SELECT id FROM nodes WHERE ` + nodeScoped
 	var kept replacedRows
 	if replacing {
-		if err := s.replaceOutgoingEdgesTx(ctx, tx, files, scopedNodes, edgeArgs, next.Edges, &kept); err != nil {
+		if err := s.replaceOutgoingEdgesTx(ctx, tx, files, scopedNodes, edgeArgs, next, &kept); err != nil {
 			return done, err
 		}
 		done.edgesRemoved += kept.edgesRemoved
@@ -404,6 +404,10 @@ WHERE file_path IN (SELECT file_path FROM nodes WHERE id IN
 			// An edge between two of the files' own nodes was decided above.
 			query += ` AND from_id NOT IN (` + scopedNodes + `)`
 			args = append(append([]any(nil), args...), nodeArgs...)
+			if back, ok := projectionJSON(next.returningFiles()); ok {
+				query += ` AND NOT (kind = ? AND to_id IN (SELECT value FROM json_each(?)))`
+				args = append(args, string(graph.EdgeCoChange), back)
+			}
 		}
 		result, err := countEdgeWrite(tx.ExecContext(ctx, query, args...))
 		if err != nil {

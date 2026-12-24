@@ -273,6 +273,9 @@ type storeCore struct {
 	// contention into clean lock-wait and keeps the conformance
 	// concurrency test predictable.
 	writeMu sqliteWriteGate
+	// refusedRebinds counts the rebind batches dropped because writeMu stayed
+	// contended (RefusedRebinds).
+	refusedRebinds atomic.Int64
 
 	// mutationReceipts is guarded only by writeMu, making Begin/End atomic
 	// with every durable graph write without another lock-ordering edge.
@@ -729,9 +732,7 @@ type Store struct {
 	analysisWriteCtx context.Context
 }
 
-// WithReadContext returns a handle over the same generation whose paged
-// whole-store reads stop within one page once ctx ends. It shares everything
-// else with s; it never owns the core.
+// WithReadContext binds paged reads to ctx. AllNodes, AllNodesLight and AllEdges stop early only with graph.WithCancellableScans.
 func (s *Store) WithReadContext(ctx context.Context) *Store {
 	if s == nil {
 		return nil
@@ -762,6 +763,14 @@ func (s *Store) readPool() *sql.DB {
 func (s *Store) readContext() context.Context {
 	if s != nil && s.readCtx != nil {
 		return s.readCtx
+	}
+	return context.Background()
+}
+
+// Most bound readers require complete results even after cancellation.
+func (s *Store) scanContext() context.Context {
+	if ctx := s.readContext(); graph.CancellableScansRequested(ctx) {
+		return ctx
 	}
 	return context.Background()
 }
@@ -2097,6 +2106,16 @@ func (s *Store) Closed() bool {
 	return s.closed.Load()
 }
 
+// BeginClose tells the store that its owner is about to close it, and that the
+// owner first waits for the writers it still has. It closes nothing: it only
+// ends the longer wait a rebind has for one of the store's own index builds
+// (sqliteWriteGate.lockWithin).
+func (s *Store) BeginClose() {
+	if !s.coreless() {
+		s.writeMu.closing.Store(true)
+	}
+}
+
 // Close closes every prepared statement and the underlying *sql.DB. It
 // first stops the WAL-checkpoint loop and joins the actual store owners.
 // By default committed WAL frames remain for the next open; an explicit full
@@ -2270,6 +2289,15 @@ WHERE kind = ? AND view_gen = ?`
 	generationEdgesByKindSQL = `SELECT ` + lookupEdgeCols + `
 FROM edges INDEXED BY edges_by_generation
 WHERE view_gen > 0 AND view_gen = ? AND kind = ?`
+	// repoPrefixWalkSQL seeks from one non-empty repository prefix of the
+	// store to the next, in every generation, and ends with a NULL.
+	repoPrefixWalkSQL = `next_prefix(p) AS (
+    SELECT MIN(repo_prefix) FROM nodes INDEXED BY nodes_by_repo_kind WHERE repo_prefix > ''
+    UNION ALL
+    SELECT (SELECT MIN(repo_prefix) FROM nodes INDEXED BY nodes_by_repo_kind WHERE repo_prefix > next_prefix.p)
+    FROM next_prefix
+    WHERE next_prefix.p IS NOT NULL
+)`
 	// repoPrefixesSQL lists one generation's non-empty repository prefixes.
 	// nodes_by_repo_kind is always live and covers (repo_prefix, kind, id,
 	// view_gen), so no read loads a node payload. view_gen is the key's last
@@ -2279,13 +2307,7 @@ WHERE view_gen > 0 AND view_gen = ? AND kind = ?`
 	// prefix's entries only until it meets one of this generation. Only a
 	// prefix the generation lacks is read to its end, which the DISTINCT did
 	// for every prefix, so the read is never longer than before.
-	repoPrefixesSQL = `WITH RECURSIVE next_prefix(p) AS (
-    SELECT MIN(repo_prefix) FROM nodes INDEXED BY nodes_by_repo_kind WHERE repo_prefix > ''
-    UNION ALL
-    SELECT (SELECT MIN(repo_prefix) FROM nodes INDEXED BY nodes_by_repo_kind WHERE repo_prefix > next_prefix.p)
-    FROM next_prefix
-    WHERE next_prefix.p IS NOT NULL
-)
+	repoPrefixesSQL = `WITH RECURSIVE ` + repoPrefixWalkSQL + `
 SELECT p FROM next_prefix
 WHERE p IS NOT NULL
   AND EXISTS (
@@ -3132,6 +3154,8 @@ const reindexChunkSize = 5000
 
 // errReindexWriterGateContended marks a reindex abandoned because the writer
 // gate stayed contended past its bounded window (see reindexEdgesSetOriented).
+// Without a limit from the caller, a window in which one of the store's own
+// index builds held the gate does not count (sqliteWriteGate.lockWithin).
 // It is recoverable by design -- the batch is dropped and its edges are rebound
 // by a later resolve pass -- so ReindexEdges swallows it instead of escalating
 // through panicOnFatal. The bounded gate exists precisely so a mandatory
@@ -3175,6 +3199,7 @@ func (s *Store) reindexEdgesAppliedWithWindow(batch []graph.EdgeReindex, maxWait
 	if _, err := s.reindexEdgesSetOrientedWithWindow(batch, maxWait); err != nil {
 		if errors.Is(err, errReindexWriterGateContended) || (maxWait > 0 && errors.Is(err, errSQLiteBusyRetryExhausted)) {
 			if maxWait <= 0 {
+				s.refusedRebinds.Add(1)
 				log.Printf("store_sqlite: reindex writer gate contended, dropping %d rebind(s) — a later resolve pass rebinds them: %v", len(batch), err)
 			}
 			return false
@@ -3183,6 +3208,18 @@ func (s *Store) reindexEdgesAppliedWithWindow(batch []graph.EdgeReindex, maxWait
 		return false
 	}
 	return true
+}
+
+// RefusedRebinds counts the rebind batches the store dropped because its writer
+// stayed busy for longer than a rebind waits. ReindexEdges does not report such
+// a batch, so a step that writes through it compares two samples: equal ones
+// mean that nothing it rebound was dropped. A batch that gave up at its caller's
+// own limit does not count; that caller got the answer.
+func (s *Store) RefusedRebinds() int64 {
+	if s.coreless() {
+		return 0
+	}
+	return s.refusedRebinds.Load()
 }
 
 // SetEdgeProvenanceBatch applies origin promotions through bounded VALUES
@@ -3375,7 +3412,7 @@ func (s *Store) AllNodes() []*graph.Node {
 	if s.viewGen > baseViewGeneration {
 		stmt = s.stmtGenerationAllNodes
 	}
-	return s.queryNodes(stmt, s.viewGen)
+	return s.queryNodesContext(s.scanContext(), stmt, s.viewGen)
 }
 
 func (s *Store) queryNodes(stmt *sql.Stmt, args ...any) []*graph.Node {
@@ -3431,8 +3468,12 @@ func (s *Store) GetRepoNonContentNodes(repoPrefix string) []*graph.Node {
 // projection only. Whole-graph analyses avoid both the opaque metadata blob and
 // promoted docs/signatures, so returned nodes always have nil Meta.
 func (s *Store) AllNodesLight() []*graph.Node {
-	rows, err := s.db.Query(`SELECT `+lookupNodeSummaryCols+` FROM nodes WHERE view_gen = ?`, s.viewGen)
+	ctx := s.scanContext()
+	rows, err := s.db.QueryContext(ctx, `SELECT `+lookupNodeSummaryCols+` FROM nodes WHERE view_gen = ?`, s.viewGen)
 	if err != nil {
+		if ctx.Err() != nil {
+			return nil
+		}
 		panicOnFatal(err)
 		return nil
 	}
@@ -3441,12 +3482,15 @@ func (s *Store) AllNodesLight() []*graph.Node {
 	for rows.Next() {
 		n, err := scanNodeSummary(rows)
 		if err != nil {
+			if ctx.Err() != nil {
+				return out
+			}
 			panicOnFatal(err)
 			return out
 		}
 		out = append(out, n)
 	}
-	if err := rows.Err(); err != nil {
+	if err := rows.Err(); err != nil && ctx.Err() == nil {
 		panicOnFatal(err)
 	}
 	return out
@@ -3578,7 +3622,7 @@ func (s *Store) AllEdges() []*graph.Edge {
 	if s.viewGen > baseViewGeneration {
 		stmt = s.stmtGenerationAllEdges
 	}
-	return s.queryEdges(stmt, s.viewGen)
+	return s.queryEdgesContext(s.scanContext(), stmt, s.viewGen)
 }
 
 // GetRepoEdges returns every edge whose source node has the given
@@ -3596,8 +3640,15 @@ func (s *Store) GetRepoEdges(repoPrefix string) []*graph.Edge {
 }
 
 func (s *Store) queryEdges(stmt *sql.Stmt, args ...any) []*graph.Edge {
-	rows, err := stmt.Query(args...)
+	return s.queryEdgesContext(context.Background(), stmt, args...)
+}
+
+func (s *Store) queryEdgesContext(ctx context.Context, stmt *sql.Stmt, args ...any) []*graph.Edge {
+	rows, err := stmt.QueryContext(ctx, args...)
 	if err != nil {
+		if ctx.Err() != nil {
+			return nil
+		}
 		panicOnFatal(err)
 		return nil
 	}
@@ -3606,6 +3657,9 @@ func (s *Store) queryEdges(stmt *sql.Stmt, args ...any) []*graph.Edge {
 	for rows.Next() {
 		e, err := s.scanEdgeCursor(rows)
 		if err != nil {
+			if ctx.Err() != nil {
+				return out
+			}
 			panicOnFatal(err)
 			return out
 		}
@@ -3617,7 +3671,7 @@ func (s *Store) queryEdges(stmt *sql.Stmt, args ...any) []*graph.Edge {
 	// A driver failure part-way through the cursor ends the loop exactly like
 	// a clean exhaust. Without this check the caller would receive a silently
 	// truncated slice and treat it as the complete result.
-	if err := rows.Err(); err != nil {
+	if err := rows.Err(); err != nil && ctx.Err() == nil {
 		panicOnFatal(err)
 	}
 	return out

@@ -84,7 +84,9 @@ func (s *Store) DrainUnreferencedBaseRepoRowsContext(ctx context.Context, prefix
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		s.yieldToEditWriters(ctx)
+		if err := s.yieldToEditWriters(ctx); err != nil {
+			return err
+		}
 		if err := s.awaitWALUnderCeiling(ctx, baseViewGeneration, &walEpisode); err != nil {
 			return err
 		}
@@ -107,7 +109,9 @@ func (s *Store) DrainUnreferencedBaseRepoRowsContext(ctx context.Context, prefix
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		s.yieldToEditWriters(ctx)
+		if err := s.yieldToEditWriters(ctx); err != nil {
+			return err
+		}
 		if err := s.awaitWALUnderCeiling(ctx, baseViewGeneration, &walEpisode); err != nil {
 			return err
 		}

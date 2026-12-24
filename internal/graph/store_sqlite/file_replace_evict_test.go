@@ -1,6 +1,7 @@
 package store_sqlite
 
 import (
+	"context"
 	"database/sql"
 	"errors"
 	"fmt"
@@ -208,6 +209,81 @@ func TestReplaceFilesReceiptOfAnotherFilesEdge(t *testing.T) {
 			require.True(t, receipt.Complete, receipt.IncompleteReason)
 			require.Equal(t, tc.want, receipt.UnresolvedFiles)
 			require.Equal(t, []string{"a.go", "b.go"}, receipt.ChangedFiles)
+		})
+	}
+}
+
+// The links the git history gives a file are about its path. A replacement
+// leaves them where they are, in both directions and without naming the files
+// at their other ends as changed. They go with a file that does not come back.
+func TestReplaceFilesKeepsTheLinksOfTheGitHistory(t *testing.T) {
+	var nodes []*graph.Node
+	var edges []*graph.Edge
+	paths := []string{"a.go", "b.go", "c.go"}
+	for _, path := range paths {
+		nodes = append(nodes, &graph.Node{ID: path, Kind: graph.KindFile, Name: path, FilePath: path, Language: "go"},
+			&graph.Node{ID: path + "::F", Kind: graph.KindFunction, Name: "F", FilePath: path, Language: "go"})
+		edges = append(edges, &graph.Edge{From: path, To: path + "::F", Kind: graph.EdgeDefines, FilePath: path, Line: 1})
+		for _, other := range paths {
+			if other != path {
+				edges = append(edges, &graph.Edge{From: path, To: other, Kind: graph.EdgeCoChange, FilePath: path,
+					Confidence: 0.5, Meta: map[string]any{"count": 2, "score": 0.5}})
+			}
+		}
+	}
+	for name, tc := range map[string]struct {
+		replaced, back []string
+		links          int
+	}{
+		"one file":         {[]string{"b.go"}, []string{"b.go"}, 6},
+		"two linked files": {[]string{"a.go", "b.go"}, []string{"a.go", "b.go"}, 6},
+		"one of them gone": {[]string{"a.go", "b.go"}, []string{"a.go"}, 2},
+	} {
+		t.Run(name, func(t *testing.T) {
+			s, err := Open(filepath.Join(t.TempDir(), "g.sqlite"))
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = s.Close() })
+			s.AddBatch(nodes, edges)
+			const links = `edges WHERE kind = 'co_change'`
+			before := tableRows(t, s.db, "*", links)
+			next := FileReplacement{Paths: tc.replaced}
+			for _, n := range nodes {
+				if slices.Contains(tc.back, n.FilePath) {
+					next.Nodes = append(next.Nodes, n)
+				}
+			}
+			for _, e := range edges {
+				if e.Kind == graph.EdgeDefines && slices.Contains(tc.back, e.FilePath) {
+					next.Edges = append(next.Edges, e)
+				}
+			}
+			token := s.BeginMutationReceipt()
+			_, err = s.ReplaceFiles(next)
+			require.NoError(t, err)
+			receipt := s.EndMutationReceipt(token)
+			require.Subset(t, tc.replaced, receipt.ChangedFiles)
+			after := tableRows(t, s.db, "*", links)
+			require.Len(t, after, tc.links)
+			require.Subset(t, before, after)
+		})
+	}
+}
+
+// A project of a few edges is indexed first and a large one after it: until the
+// statistics are measured again, SQLite takes the store for a tiny one.
+func TestMovedLinesFindTheirEdgesByRowID(t *testing.T) {
+	s, err := Open(filepath.Join(t.TempDir(), "g.sqlite"))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = s.Close() })
+	seedBatchUpdatePlanLockStore(t, s)
+	for _, rows := range [][][3]string{
+		nil,
+		{{"edges", "edges_by_generation", "10 10 1"}, {"edges", "edges_by_kind", "10 3"}},
+		{{"edges", "edges_by_generation", "2670445 1001 1"}, {"edges", "edges_by_kind", "2670445 501"}},
+	} {
+		withReceiverPlanLockWriter(t, s, func(ctx context.Context, conn *sql.Conn) {
+			writeBatchUpdatePlanLockStats(t, ctx, conn, rows)
+			require.Equal(t, []string{edgeRowidSeek}, explainOnConn(t, ctx, conn, moveEdgeLineSQL, 7, 1), "%v", rows)
 		})
 	}
 }

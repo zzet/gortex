@@ -48,6 +48,9 @@ func TestFederator_UsageWeakPeerWithConfirmedPeerBothOrders(t *testing.T) {
 			if got, _ := m["text_matched_suppressed"].(float64); int(got) != 1 {
 				t.Errorf("text subset must match the hidden weak row, got %v", m["text_matched_suppressed"])
 			}
+			if got := m["suppression_caveat"]; got != `1 weaker match left out; min_tier:"text_matched" shows it` {
+				t.Errorf("the answer must say how to get the hidden row, got %v", got)
+			}
 			if got, _ := m["total_edges"].(float64); int(got) != 1 {
 				t.Errorf("weak-only peer's pre-selection total must not floor confirmed rows, got %v", m["total_edges"])
 			}
@@ -220,6 +223,9 @@ func TestFederator_GroupedGlobalRankingBeforeLimit(t *testing.T) {
 	}
 	if got, _ := m["text_matched_suppressed"].(float64); int(got) < 3 {
 		t.Errorf("text subset must be reported, got %v", m["text_matched_suppressed"])
+	}
+	if got := m["suppression_caveat"]; got != `3 weaker matches left out; min_tier:"text_matched" shows them` {
+		t.Errorf("the answer must say how to get the hidden rows, got %v", got)
 	}
 	origins, _ := m["origins"].(map[string]any)
 	if origins["z/z.go::Strong"] != "remote:r2" {

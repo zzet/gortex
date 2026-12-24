@@ -75,6 +75,8 @@ func changeFilePath(value any) (string, error) {
 // paths (including both sides of renames) are already repo-relative.
 type detectTarget struct {
 	root, prefix, file string
+	// What to compare, resolved by requestDiffScope.
+	scope, baseRef string
 }
 
 // resolveDetectRoot returns the working tree, and its prefix, that a repository
@@ -123,6 +125,10 @@ func (s *Server) resolveDetectTarget(ctx context.Context, req mcp.CallToolReques
 				repo = prefix
 			}
 		}
+	}
+	target.scope, target.baseRef, err = requestDiffScope(req)
+	if err != nil {
+		return target, err
 	}
 	target.root, target.prefix, err = s.resolveDetectRoot(ctx, repo)
 	if err != nil {

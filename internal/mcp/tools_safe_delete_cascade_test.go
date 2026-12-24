@@ -7,7 +7,10 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
+	"strings"
+	"sync"
 	"testing"
 
 	mcplib "github.com/mark3labs/mcp-go/mcp"
@@ -486,4 +489,177 @@ func TestCascade_NormaliseMode(t *testing.T) {
 		assert.Equal(t, tt.want, normaliseCascadeMode(tt.in),
 			"normaliseCascadeMode(%q)", tt.in)
 	}
+}
+
+// Given methods of a name that two types have, so that no call through a range
+// variable can be linked, when one is deleted, then a call in a package that
+// imports its own keeps it, and a call in any other package does not. The
+// packages are in internal/ because an index without a repository name does not
+// link the import of a top-level folder.
+func TestSafeDeleteKeepsMethodThatMayBeCalled(t *testing.T) {
+	s, dir := setupMoveInlineRepo(t, map[string]string{
+		"go.mod": "module example.com/app\n\ngo 1.22\n",
+		"internal/store/store.go": `package store
+
+type Log struct{ n int }
+
+func (l *Log) Flush() { l.n++ }
+
+func (l *Log) Sync() { l.n = 0 }
+
+func (l *Log) Trim() { l.n-- }
+
+func (l *Log) Size() int { return l.n }
+
+type Cache struct{ n int }
+
+func (c *Cache) Flush() { c.n++ }
+
+func (c *Cache) Sync() { c.n = 0 }
+
+func (c *Cache) Trim() { c.n-- }
+
+func All() map[string]*Log { return map[string]*Log{"a": {}} }
+
+func Reset(l *Log) { l.Sync() }
+`,
+		"internal/app/app.go": `package app
+
+import "example.com/app/internal/store"
+
+func Stop() {
+	for _, l := range store.All() {
+		l.Flush()
+		l.Sync()
+	}
+}
+`,
+		"internal/other/other.go": `package other
+
+func Run(all map[string]interface{ Trim() }) {
+	for _, one := range all {
+		one.Trim()
+	}
+}
+`,
+	})
+	stored := filepath.Join(dir, "internal", "store", "store.go")
+	remove := func(name string, args map[string]any) map[string]any {
+		args["id"] = "internal/store/store.go::" + name
+		return callSafeDelete(t, s, args)
+	}
+
+	before := readSource(t, stored)
+	for _, dryRun := range []bool{true, false} {
+		out := remove("Log.Flush", map[string]any{"dry_run": dryRun})
+		require.Equal(t, "rejected_has_references", out["status"], "%v", out)
+		require.Equal(t, []any{map[string]any{"from_id": "internal/app/app.go::Stop", "kind": "possible_use", "file_path": "internal/app/app.go", "line": float64(7)}}, out["references"])
+		require.Contains(t, out["hint"], "force=true")
+		out = remove("Log.Flush", map[string]any{"dry_run": dryRun, "propagate": true})
+		require.Equal(t, map[bool]string{true: "propagation_plan", false: "propagation_blocked_manual"}[dryRun], out["status"], "%v", out)
+		require.EqualValues(t, 1, out["manual"])
+	}
+	require.Equal(t, before, readSource(t, stored))
+
+	// Reset is Sync's only linked caller, but the package app may call it too.
+	out := remove("Reset", map[string]any{"cascade": "apply", "dry_run": false})
+	require.Equal(t, "deleted", out["status"], "%v", out)
+	require.Empty(t, out["cascade_closure"])
+	require.Contains(t, readSource(t, stored), "func (l *Log) Sync()")
+
+	require.NotEmpty(t, s.graph.GetInEdges("unresolved::*.Trim"), "precondition: the call in the package other is linked to nothing")
+	for name, args := range map[string]map[string]any{"Log.Trim": {"dry_run": false}, "Log.Size": {"dry_run": false}, "Log.Flush": {"dry_run": false, "force": true}} {
+		out := remove(name, args)
+		require.Equal(t, "deleted", out["status"], "%s: %v", name, out)
+		require.NotContains(t, readSource(t, stored), "func (l *"+name[:3]+") "+name[4:]+"()")
+	}
+}
+
+// reorderedEdges returns the edges into a node in the opposite order on every
+// second read, because no reader promises an order.
+type reorderedEdges struct {
+	graph.Store
+	mu    sync.Mutex
+	reads map[string]int
+}
+
+func (r *reorderedEdges) GetInEdges(id string) []*graph.Edge {
+	edges := slices.Clone(r.Store.GetInEdges(id))
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.reads[id]++; r.reads[id]%2 == 0 {
+		slices.Reverse(edges)
+	}
+	return edges
+}
+
+// Given more possible uses than are listed, when several methods are deleted
+// with force one after another, then each delete goes through although it reads
+// the calls twice and gets them in another order the second time.
+func TestSafeDeleteForcesPastManyPossibleUses(t *testing.T) {
+	methods := []string{"Flush", "Sync", "Trim", "Close"}
+	store, app := "package store\n\ntype Log struct{ n int }\n\ntype Cache struct{ n int }\n\nfunc All() map[string]*Log { return nil }\n", "package app\n\nimport \"example.com/app/internal/store\"\n"
+	for _, method := range methods {
+		store += "\nfunc (l *Log) " + method + "() { l.n++ }\n\nfunc (c *Cache) " + method + "() { c.n++ }\n"
+	}
+	for _, name := range []string{"A", "B", "C", "D"} {
+		app += "\nfunc Stop" + name + "() {\n\tfor _, l := range store.All() {\n\t\tl." + strings.Join(methods, "()\n\t\tl.") + "()\n\t}\n}\n"
+	}
+	s, dir := setupMoveInlineRepo(t, map[string]string{
+		"go.mod":                  "module example.com/app\n\ngo 1.22\n",
+		"internal/store/store.go": store,
+		"internal/app/a.go":       app,
+		"internal/app/b.go":       strings.ReplaceAll(app, "func Stop", "func Halt"),
+	})
+	s.graph = &reorderedEdges{Store: s.graph, reads: map[string]int{}}
+	for _, method := range methods {
+		id := "internal/store/store.go::Log." + method
+		listed := callSafeDelete(t, s, map[string]any{"id": id})["references"]
+		require.Len(t, listed, 5)
+		assert.Equal(t, listed, callSafeDelete(t, s, map[string]any{"id": id})["references"])
+		out := callSafeDelete(t, s, map[string]any{"id": id, "dry_run": false, "force": true})
+		require.Equal(t, "deleted", out["status"], "%s: %v", method, out)
+	}
+	require.NotContains(t, readSource(t, filepath.Join(dir, "internal", "store", "store.go")), "(l *Log)")
+}
+
+func TestPossibleUses(t *testing.T) {
+	g := graph.New()
+	target := &graph.Node{ID: "r/store/log.go::Log.Flush", Name: "Flush", Kind: graph.KindMethod, RepoPrefix: "r", FilePath: "r/store/log.go", StartLine: 3, EndLine: 9}
+	g.AddNode(target)
+	g.AddNode(&graph.Node{ID: "r/store/cache.go", Name: "cache.go", Kind: graph.KindFile, RepoPrefix: "r", FilePath: "r/store/cache.go"})
+	call := func(file, from string, line int) *graph.Edge {
+		id := file + "::" + from
+		g.AddNode(&graph.Node{ID: id, Name: from, Kind: graph.KindFunction, RepoPrefix: "r", FilePath: file, StartLine: line, EndLine: line})
+		return &graph.Edge{From: id, To: "r::unresolved::*.Flush", Kind: graph.EdgeCalls, FilePath: file, Line: line}
+	}
+	parked := call("r/store/near.go", "Parked", 30)
+	parked.To = target.ID
+	graph.StashRestubProvenance(parked)
+	parked.To = "r::unresolved::*.Flush"
+	for _, e := range []*graph.Edge{
+		call("r/store/near.go", "Near", 10),
+		call("r/app/importer.go", "Importer", 10),
+		{From: "r/app/importer.go", To: "r/store/cache.go", Kind: graph.EdgeImports, FilePath: "r/app/importer.go"},
+		call("r/app/other.go", "Other", 10), // importer.go is in its package, but other.go does not see the folder itself
+		{From: "r/app/other.go", To: "external::fmt", Kind: graph.EdgeImports, FilePath: "r/app/other.go"},
+		call("r/store/near.go", "Linked", 20),
+		{From: "r/store/near.go::Linked", To: "r/store/cache.go::Cache.Flush", Kind: graph.EdgeCalls, FilePath: "r/store/near.go", Line: 20},
+		call("r/store/log.go", "Inside", 5),
+		parked,
+	} {
+		g.AddEdge(e)
+	}
+	names := func() (out []string) {
+		for _, ref := range possibleUses(g, target) {
+			require.Equal(t, possibleUse, ref.Kind)
+			out = append(out, g.GetNode(ref.FromID).Name)
+		}
+		return out
+	}
+	require.ElementsMatch(t, []string{"Near", "Importer"}, names())
+	for line := range 9 {
+		g.AddEdge(call("r/store/many.go", "Many"+string(rune('A'+line)), line+1))
+	}
+	require.Len(t, names(), 5)
 }

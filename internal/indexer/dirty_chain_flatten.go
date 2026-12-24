@@ -289,7 +289,7 @@ func renderFoldEdge(e *graph.Edge) string {
 	if e == nil {
 		return "edge <nil>"
 	}
-	return fmt.Sprintf("edge %s->%s|%s|%s:%d|%v|%s", e.From, e.To, e.Kind, e.FilePath, e.Line, e.Confidence, e.Origin)
+	return fmt.Sprintf("edge %s->%s|%s|%s:%d|%v|%s|%s", e.From, e.To, e.Kind, e.FilePath, e.Line, e.Confidence, e.Origin, renderFoldMeta(e.Meta))
 }
 
 func foldSortedKeys(m map[string]struct{}) []string {

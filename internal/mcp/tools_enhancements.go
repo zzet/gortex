@@ -728,6 +728,10 @@ func (s *Server) handleAnalyze(ctx context.Context, req mcp.CallToolRequest) (*m
 		return mcp.NewToolResultError(admissionErr.Error()), nil
 	}
 	defer releaseAnalysis()
+	_, expensive := expensiveAnalyzeKinds[kind]
+	if expensive {
+		ctx = graph.WithCancellableScans(ctx)
+	}
 
 	// Uniform repo/project/workspace/scope narrowing, clamped to the
 	// session workspace. A few kinds own one of the uniform arg names as
@@ -920,6 +924,10 @@ func (s *Server) handleAnalyze(ctx context.Context, req mcp.CallToolRequest) (*m
 			return mcp.NewToolResultError("unknown analyze kind: " + kind + " (expected: " + analyzeKindsCSV() + ")"), nil
 		}
 	}()
+	if ctxErr := ctx.Err(); expensive && ctxErr != nil {
+		// Bound scans stop early on cancellation, so their result may be partial.
+		return mcp.NewToolResultError("analyze " + kind + ": " + ctxErr.Error()), nil
+	}
 
 	// Disclose when the caller asked to narrow (repo/project/scope) but
 	// the chosen kind does not repo-narrow its rows in v1 — it enumerates
@@ -3304,17 +3312,12 @@ func (s *Server) handleDiffContext(ctx context.Context, req mcp.CallToolRequest)
 	if hint := diffContextTrimHintFromContext(ctx); hint != nil {
 		*hint = diffContextTrimHint{}
 	}
-	scope := strings.TrimSpace(req.GetString("scope", ""))
-	baseRef := strings.TrimSpace(req.GetString("base_ref", ""))
-	switch {
-	case scope == "" && baseRef != "":
-		scope = "compare"
-	case scope == "":
-		scope = "unstaged"
-	case baseRef != "" && scope != "compare":
-		return mcp.NewToolResultError(fmt.Sprintf("diff_context: base_ref requires scope=compare, not %q; omit scope to compare", scope)), nil
-	case !gitDiffScopes[scope]:
+	if scope := strings.TrimSpace(req.GetString("scope", "")); scope != "" && !gitDiffScopes[scope] {
 		return mcp.NewToolResultError(fmt.Sprintf("diff_context: unknown scope %q; use unstaged, staged, all, or compare", scope)), nil
+	}
+	scope, baseRef, err := requestDiffScope(req)
+	if err != nil {
+		return mcp.NewToolResultError("diff_context: " + err.Error()), nil
 	}
 	rawCursor := strings.TrimSpace(req.GetString("cursor", ""))
 	offset, cursorSig := decodeTaggedCursor(rawCursor)

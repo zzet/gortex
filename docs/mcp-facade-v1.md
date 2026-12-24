@@ -18,7 +18,7 @@ The core workflow becomes:
 
 ```text
 explore -> search / read / relations -> change(impact; verify a proposed signature)
-        -> edit / refactor -> change(detect -> tests / guards / contract)
+        -> edit / refactor -> change(detect -> tests / contract)
 ```
 
 The facade MUST NOT collapse all behavior into one universal tool. Tool names are authorization boundaries in MCP hosts, so operations with different effects remain separate even when their input shapes are similar.
@@ -383,8 +383,10 @@ repository-relative selection, even when no change was observed for that
 file. Empty file lists do not imply a clean checkout.
 
 `unstaged` (default) and `all` include non-ignored untracked files. `staged`
-and `compare` only include tracked changes; use `options.base_ref` for the
-comparison base (default `main`) and `options.repo` to select a repository.
+and `compare` only include tracked changes. `options.base_ref` sets the
+comparison base (default `main`) and selects `compare` when you omit the
+scope; with `unstaged`, `staged` or `all` it is an error. Use `options.repo`
+to select a repository.
 
 Ask for the impact of one known symbol with the same selector shape used by
 `read` and `relations`:
@@ -412,7 +414,7 @@ with `file_state: "absent"` and `total_affected: 0`, but also with
 from a mistyped path. For only the changed definitions,
 pass the symbol IDs returned by `detect`.
 
-The `change` facade applies equally to mutations made through `edit`, `refactor`, `apply_patch`, an IDE, or another tool. After mutation, run `detect` and use its symbol IDs with `tests`, `guards`, and `contract`. Run `verify` before a signature mutation with the proposed signature. Use `capabilities` when an exact operation schema is needed.
+The `change` facade applies equally to mutations made through `edit`, `refactor`, `apply_patch`, an IDE, or another tool. After mutation, run `detect` and use its symbol IDs with `tests` and `contract`. Run `verify` before a signature mutation with the proposed signature. Use `capabilities` when an exact operation schema is needed.
 
 ## 9. Capability discovery
 
@@ -594,7 +596,7 @@ Success and regression dashboards SHOULD track:
 - Direct MCP source-read success rate.
 - Deferred-promotion attempts in compact sessions; the expected value is zero for ordinary coding.
 - Shell/raw-read fallback rate when a Gortex read facade is available.
-- Mutation followed by `detect`, `tests`, `guards`, and `contract` checks.
+- Mutation followed by `detect`, `tests`, and `contract` checks.
 - Adapter overhead and end-to-end latency buckets.
 
 ## 14. Rollout plan
