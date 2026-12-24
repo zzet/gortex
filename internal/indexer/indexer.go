@@ -9254,12 +9254,12 @@ func (idx *Indexer) commitContracts(reg *contracts.Registry) {
 		zap.Duration("commit_bulk_elapsed", bulkElapsed))
 }
 
-func (idx *Indexer) warnMissingContractOwners(count int) {
-	if count == 0 {
+func (idx *Indexer) warnMissingContractOwners(missing []contracts.Contract) {
+	if len(missing) == 0 {
 		return
 	}
 	idx.logger.Warn("contract records missing an admitted source owner",
-		zap.String("repo", idx.repoPrefix), zap.Int("count", count))
+		append([]zap.Field{zap.String("repo", idx.repoPrefix)}, contractMissingOwnerFields(missing)...)...)
 }
 
 // recordContractStateMarker persists this repo's contract-tier completion

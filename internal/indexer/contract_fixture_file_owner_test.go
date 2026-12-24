@@ -10,11 +10,13 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/require"
+	"github.com/zzet/gortex/internal/contracts"
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
 	"github.com/zzet/gortex/internal/graphview"
 	"github.com/zzet/gortex/internal/search"
 	"go.uber.org/zap"
+	"go.uber.org/zap/zaptest/observer"
 )
 
 // runColdContractFollowup indexes files as a new repository "fixture", runs
@@ -115,6 +117,24 @@ func TestContractFollowupOwnsContractsOutsideFunctions(t *testing.T) {
 			require.Equal(t, true, published[test.contract].Meta["contract_owner_record"])
 		})
 	}
+}
+
+func TestContractMissingOwnerFieldsNamesTheFirstTen(t *testing.T) {
+	missing := []contracts.Contract{
+		{ID: "http::GET::/a", FilePath: "repo/a.ts", Line: 3, SymbolID: "repo/a.ts::gone"},
+		{ID: "env::B", FilePath: "repo/b.go", Line: 4},
+	}
+	for range 20 {
+		missing = append(missing, contracts.Contract{ID: "env::C", FilePath: "repo/c.go"})
+	}
+	core, logs := observer.New(zap.WarnLevel)
+	zap.New(core).Warn("missing", contractMissingOwnerFields(missing)...)
+	fields := logs.All()[0].ContextMap()
+	require.EqualValues(t, 22, fields["count"])
+	first, _ := fields["first"].([]any)
+	require.Len(t, first, 10)
+	require.Equal(t, "http::GET::/a in repo/a.ts:3, no node repo/a.ts::gone", first[0])
+	require.Equal(t, "env::B in repo/b.go:4, no node file repo/b.go", first[1])
 }
 
 func TestContractFollowupFixtureOwnerRefusesNoncanonicalEvidence(t *testing.T) {
