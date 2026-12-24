@@ -1374,7 +1374,9 @@ func (s *Store) deletePayloadChunks(
 			}
 			// An edit's writes go first: the chunk waits (bounded) while an
 			// edit-path mutation is announced or a writer is parked on the gate.
-			s.yieldToEditWriters(ctx)
+			if err := s.yieldToEditWriters(ctx); err != nil {
+				return err
+			}
 		}
 		if err := ctx.Err(); err != nil {
 			return err
