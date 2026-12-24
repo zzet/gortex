@@ -1037,7 +1037,7 @@ Gortex captures every large tool response into a bounded per-session ring; these
 
 | Tool | Description |
 |------|-------------|
-| `verify_change` | Check proposed signature changes against callers and interface implementors. In every language, `clean` is false if there are violations or verification errors (for example, an unknown symbol ID). Rust counts explicit arguments, excluding `self`; `errors` identifies signatures whose arity is unknown, which in every language includes a missing one, and no violation is derived from them. |
+| `verify_change` | Check proposed signature changes against callers and interface implementors. In every language, `clean` is false if there are violations or verification errors (for example, an unknown symbol ID). Rust, Python and TypeScript count explicit arguments, excluding `self`, `cls` and `this`. In TypeScript, JavaScript, Python, Ruby, Elixir and OCaml a parameter without a type is only counted, so renaming it is not a violation. `errors` identifies signatures whose arity is unknown, which in every language includes a missing one, and no violation is derived from them. |
 | `check_guards` | Evaluate project guard rules (`.gortex.yaml`) against changed symbols |
 | `audit_agent_config` | Scan CLAUDE.md / AGENTS.md / `.cursor/rules` / `.github/copilot-instructions.md` / `.windsurf/rules` / `.antigravity/rules` for stale symbol references, dead file paths, and bloat — validated against the live graph. Only files inside the indexed repositories are read; cited paths outside them are listed under `unchecked_paths` instead of being checked for existence |
 

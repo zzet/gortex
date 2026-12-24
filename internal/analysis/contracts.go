@@ -11,6 +11,7 @@ import (
 	"strings"
 
 	"github.com/zzet/gortex/internal/graph"
+	"github.com/zzet/gortex/internal/parser/declparams"
 	"github.com/zzet/gortex/internal/parser/rustparams"
 	"github.com/zzet/gortex/internal/query"
 )
@@ -108,7 +109,7 @@ type parsedSignature struct {
 	Returns      []string
 	receiverBase string   // Go type name without type arguments
 	receiverKind string   // "value" or "pointer" when known
-	typeKeys     []string // Rust grammar tokens, independent of display spelling
+	typeKeys     []string // grammar tokens, independent of display spelling; empty for a parameter without a type
 	variadic     bool     // Rust C variadics accept additional arguments after Params
 
 	rust        *rustparams.Shape
@@ -134,7 +135,8 @@ func (s *parsedSignature) sameParam(i int, other *parsedSignature) bool {
 		return s.rust.SameType(i, other.rust, s.declaration.FilePath == other.declaration.FilePath)
 	}
 	if s.typeKeys != nil && other.typeKeys != nil {
-		return s.typeKeys[i] == other.typeKeys[i]
+		a, b := s.typeKeys[i], other.typeKeys[i]
+		return a == b || a == "" || b == ""
 	}
 	return s.Params[i] == other.Params[i]
 }
@@ -237,9 +239,10 @@ func VerifyChanges(g graph.Reader, engine *query.Engine, changes []SignatureChan
 			})
 		}
 
-		// Rust argument slots don't identify which bindings were removed. Report
-		// the arity change above, not a guess that the last slots disappeared.
-		if node.Language != "rust" && len(newSig.Params) < len(oldSig.Params) {
+		// Argument slots don't identify which bindings were removed. Where the
+		// grammar gave exact ones, report the arity change above, not a guess that
+		// the last slots disappeared.
+		if oldSig.typeKeys == nil && len(newSig.Params) < len(oldSig.Params) {
 			for i := len(newSig.Params); i < len(oldSig.Params); i++ {
 				// Find callers that pass the removed parameter
 				for _, callerNode := range callerSG.Nodes {
@@ -302,6 +305,17 @@ func (r *VerifyResult) contractSignature(node *graph.Node, sig, side string, imp
 		if parsed, ok := parseGoSignature(sig); ok {
 			return parsed, true
 		}
+	}
+	if declparams.Supports(node.Language) {
+		// An object literal's member is stored under its owner-qualified name.
+		if i := strings.LastIndexByte(node.Name, '.'); i >= 0 {
+			sig = strings.Replace(sig, node.Name, node.Name[i+1:], 1)
+		}
+		shape, ok := declparams.Parse(node.Language, sig)
+		if !ok {
+			r.addUnknown(fmt.Sprintf("%s: %s signature arity unknown", node.ID, side))
+		}
+		return parsedSignature{Params: shape.Params, typeKeys: shape.Keys}, ok
 	}
 	if node.Language != "rust" {
 		return parseSignature(sig), true

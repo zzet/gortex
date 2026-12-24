@@ -7,6 +7,7 @@ import (
 
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/parser"
+	"github.com/zzet/gortex/internal/parser/declparams"
 	sitter "github.com/zzet/gortex/internal/parser/tsitter"
 	"github.com/zzet/gortex/internal/parser/tsitter/elixir"
 )
@@ -171,13 +172,10 @@ func (e *ElixirExtractor) handleDef(callNode *sitter.Node, src []byte, filePath,
 		}
 		seen[id] = true
 
-		meta := map[string]any{
-			"receiver":  currentModule,
-			"signature": "def " + funcName + "(...)",
-		}
+		meta := headerMeta("elixir", e.header(callNode, src), callNode, src)
+		meta["receiver"] = currentModule
 		if isPrivate {
 			meta["visibility"] = "private"
-			meta["signature"] = "defp " + funcName + "(...)"
 		}
 
 		result.Nodes = append(result.Nodes, &graph.Node{
@@ -202,10 +200,9 @@ func (e *ElixirExtractor) handleDef(callNode *sitter.Node, src []byte, filePath,
 		}
 		seen[id] = true
 
-		meta := map[string]any{"signature": "def " + funcName + "(...)"}
+		meta := headerMeta("elixir", e.header(callNode, src), callNode, src)
 		if isPrivate {
 			meta["visibility"] = "private"
-			meta["signature"] = "defp " + funcName + "(...)"
 		}
 
 		result.Nodes = append(result.Nodes, &graph.Node{
@@ -420,6 +417,16 @@ func (e *ElixirExtractor) extractFuncName(callNode *sitter.Node, src []byte) str
 		}
 	}
 	return ""
+}
+
+// header returns `def name(args)` with its guard, without the body.
+func (e *ElixirExtractor) header(callNode *sitter.Node, src []byte) string {
+	args := e.findArguments(callNode)
+	if args == nil || args.NamedChildCount() == 0 {
+		return ""
+	}
+	decl := args.NamedChild(0)
+	return declparams.Header(src, callNode, callNode.StartByte(), decl.EndByte())
 }
 
 // extractFirstArgText gets the text of the first argument (for import/alias/use/require).

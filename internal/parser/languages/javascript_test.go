@@ -110,13 +110,13 @@ func TestJSExtractor_NamedFunctionExpression(t *testing.T) {
 			name:    "default export logical operand",
 			src:     "export default isHttpAdapterSupported && function httpAdapter(config) {\n  return config;\n};\n",
 			want:    "httpAdapter",
-			wantSig: "function httpAdapter()",
+			wantSig: "function httpAdapter(config)",
 		},
 		{
 			name:    "const initializer",
 			src:     "const wrapped = function inner(a) {\n  return a;\n};\n",
 			want:    "inner",
-			wantSig: "function inner()",
+			wantSig: "function inner(a)",
 		},
 		{
 			name:    "var initializer",
@@ -134,7 +134,7 @@ func TestJSExtractor_NamedFunctionExpression(t *testing.T) {
 			name:    "module.exports assignment",
 			src:     "module.exports = function createServer(opts) {\n  return opts;\n};\n",
 			want:    "createServer",
-			wantSig: "function createServer()",
+			wantSig: "function createServer(opts)",
 		},
 	}
 	for _, tc := range cases {

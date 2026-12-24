@@ -10722,7 +10722,8 @@ func (idx *Indexer) lookupVarTypeForContract(
 
 func parseFirstNonErrorReturnType(sig string) string {
 	sig = strings.TrimSpace(sig)
-	if !strings.HasPrefix(sig, "func") {
+	// JavaScript and TypeScript headers start with `function`.
+	if !strings.HasPrefix(sig, "func") || strings.HasPrefix(sig, "function") {
 		return ""
 	}
 	sig = strings.TrimSpace(strings.TrimPrefix(sig, "func"))

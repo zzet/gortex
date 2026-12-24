@@ -512,12 +512,10 @@ func (e *PythonExtractor) emitFunction(m parser.QueryResult, filePath, fileID st
 		node := &graph.Node{
 			ID: id, Kind: graph.KindMethod, Name: name,
 			FilePath: filePath, StartLine: startLine1, EndLine: def.EndLine + 1,
-			Language: "python", Meta: map[string]any{
-				"receiver":   className,
-				"signature":  "def " + name + "(...)",
-				"visibility": visibility,
-			},
+			Language: "python", Meta: headerMeta("python", pyFunctionHeader(def.Node, src), def.Node, src),
 		}
+		node.Meta["receiver"] = className
+		node.Meta["visibility"] = visibility
 		if doc != "" {
 			node.Meta["doc"] = doc
 		}
@@ -546,10 +544,8 @@ func (e *PythonExtractor) emitFunction(m parser.QueryResult, filePath, fileID st
 	if !ok {
 		return
 	}
-	meta := map[string]any{
-		"signature":  "def " + name + "(...)",
-		"visibility": visibility,
-	}
+	meta := headerMeta("python", pyFunctionHeader(def.Node, src), def.Node, src)
+	meta["visibility"] = visibility
 	if doc != "" {
 		meta["doc"] = doc
 	}
