@@ -1,6 +1,7 @@
 package mcp
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -460,7 +461,7 @@ func (s *Server) sourceSearchTextAttemptWithRoot(parent, scanCtx, finalizeCtx co
 		graphPath := sourceSearchGraphPath(view, entry.path)
 		var rows []enrichedTextMatch
 		fileLimitReached := false
-		if len(source) > 0 {
+		if len(source) > 0 && (expression != nil || bytes.Contains(source, []byte(query))) {
 			body, redaction := s.prepareSourceSearchText(abs, graphPath, source, expression)
 			var scanErr error
 			rows, fileLimitReached, scanErr = scanSourceLinesStreaming(scanCtx, graphPath, body, redaction, query, expression, limit-totalMatches)
@@ -710,7 +711,11 @@ func (s *Server) scanSourceSearchText(ctx context.Context, idx *indexer.Indexer,
 		usage.partial = true
 		return nil, nil
 	}
-	source := idx.DecodeSourceSearchText(abs, raw)
+	return s.scanDecodedSourceText(ctx, abs, path, idx.DecodeSourceSearchText(abs, raw), query, expression, limit, usage)
+}
+
+// The committed-tree scan shares the decoded-byte guards and redaction with the source lane.
+func (s *Server) scanDecodedSourceText(ctx context.Context, abs, path string, source []byte, query string, expression *regexp.Regexp, limit int, usage *sourceTextUsage) ([]enrichedTextMatch, error) {
 	if len(source) > 64<<20 {
 		usage.partial = true
 		return nil, nil
@@ -725,6 +730,10 @@ func (s *Server) scanSourceSearchText(ctx context.Context, idx *indexer.Indexer,
 }
 
 func (s *Server) scanDecodedSourceLines(ctx context.Context, abs, path string, source []byte, query string, expression *regexp.Regexp, limit int) ([]enrichedTextMatch, error) {
+	// A literal the file does not hold cannot match, so skip redaction and line splitting.
+	if expression == nil && !bytes.Contains(source, []byte(query)) {
+		return nil, nil
+	}
 	body, redaction := s.prepareSourceSearchText(abs, path, source, expression)
 	return scanSourceLines(ctx, path, body, redaction, query, expression, limit)
 }

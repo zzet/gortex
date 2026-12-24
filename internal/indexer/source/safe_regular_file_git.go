@@ -2,19 +2,34 @@ package source
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io/fs"
 	"path"
+
+	"github.com/zzet/gortex/internal/gitcmd"
 )
 
 var _ RegularFileReader = (*GitTreeSource)(nil)
 
+var ErrPrefixRejected = errors.New("committed blob rejected by prefix")
+
 // ReadRegularFile validates immutable metadata before requesting a bounded blob.
 func (s *GitTreeSource) ReadRegularFile(ctx context.Context, name string, maxBytes int64) ([]byte, FileMeta, error) {
+	return s.ReadRegularFileWithProbe(ctx, name, maxBytes, 0, nil)
+}
+
+// ReadRegularFileWithProbe returns ErrPrefixRejected after probeBytes if a longer blob fails the optional probe.
+func (s *GitTreeSource) ReadRegularFileWithProbe(ctx context.Context, name string, maxBytes, probeBytes int64, accept func([]byte) bool) ([]byte, FileMeta, error) {
 	rel, err := regularReadArguments(ctx, name, maxBytes)
 	if err != nil {
 		return nil, FileMeta{}, err
 	}
+	if probeBytes < 0 || (accept != nil && probeBytes == 0) {
+		return nil, FileMeta{}, errors.New("invalid prefix length")
+	}
+	// Keep the priority the tree was opened with, as readBlobLocked does.
+	ctx = gitcmd.WithClass(ctx, s.gitClass)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if err := ctx.Err(); err != nil {
@@ -45,9 +60,16 @@ func (s *GitTreeSource) ReadRegularFile(ctx context.Context, name string, maxByt
 	}
 	meta := entry.meta
 	if err := regularMetadataError(meta, maxBytes); err != nil {
+		// A pruned blob has no listed size. Confirm absence locally without reading its payload.
+		if errors.Is(err, ErrRegularFileSizeUnknown) {
+			s.spawns++
+			if _, probe := runGit(ctx, s.repoDir, "cat-file", "-e", entry.oid); gitExitCode(probe) == 1 {
+				err = fmt.Errorf("%w: %w", err, ErrObjectMissing)
+			}
+		}
 		return nil, meta, err
 	}
-	data, err := s.readRegularBlobLocked(ctx, entry.oid, maxBytes)
+	data, err := s.readRegularBlobLocked(ctx, entry.oid, maxBytes, probeBytes, accept)
 	if err != nil {
 		return nil, meta, fmt.Errorf("%s: %w", rel, err)
 	}
@@ -59,7 +81,7 @@ func (s *GitTreeSource) ReadRegularFile(ctx context.Context, name string, maxByt
 	}
 	return data, meta, nil
 }
-func (s *GitTreeSource) readRegularBlobLocked(ctx context.Context, oid string, maxBytes int64) ([]byte, error) {
+func (s *GitTreeSource) readRegularBlobLocked(ctx context.Context, oid string, maxBytes, probeBytes int64, accept func([]byte) bool) ([]byte, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -75,7 +97,13 @@ func (s *GitTreeSource) readRegularBlobLocked(ctx context.Context, oid string, m
 		s.batch = batch
 		s.spawns++
 	}
-	data, err := s.batch.readBounded(oid, maxBytes)
+	var data []byte
+	var err error
+	if accept == nil {
+		data, err = s.batch.readBounded(oid, maxBytes)
+	} else {
+		data, err = s.batch.readWithLimit(oid, maxBytes, probeBytes, accept)
+	}
 	if s.batch.broken != nil {
 		s.batch.close()
 		s.batch = nil
