@@ -439,6 +439,27 @@ func captureAcceptedContractFiles(ctx context.Context, options ContractFollowupC
 	}
 	policies := make(map[[2]string]string)
 	var policiesMu sync.Mutex
+	// policyOf is language's extraction policy under repo's configuration.
+	policyOf := func(repo, language string) (string, error) {
+		key := [2]string{repo, language}
+		policiesMu.Lock()
+		policy, cached := policies[key]
+		policiesMu.Unlock()
+		if cached {
+			return policy, nil
+		}
+		idx := &Indexer{config: configs[repo], repoPrefix: repo, registry: options.Registry, logger: options.Logger}
+		opts := extractionOptions[repo]
+		idx.extractionOptions.Store(&opts)
+		policy, e := contractFollowupPolicy(idx, language)
+		if e != nil {
+			return "", e
+		}
+		policiesMu.Lock()
+		policies[key] = policy
+		policiesMu.Unlock()
+		return policy, nil
+	}
 	// classify names one census path's language, extraction policy and
 	// accepted scope, or reports that the path carries no contract language.
 	classify := func(path, repo string) (ContractFollowupFile, bool, error) {
@@ -449,21 +470,9 @@ func captureAcceptedContractFiles(ctx context.Context, options ContractFollowupC
 			}
 			language = "go"
 		}
-		policiesMu.Lock()
-		policy, cached := policies[[2]string{repo, language}]
-		policiesMu.Unlock()
-		if !cached {
-			idx := &Indexer{config: configs[repo], repoPrefix: repo, registry: options.Registry, logger: options.Logger}
-			opts := extractionOptions[repo]
-			idx.extractionOptions.Store(&opts)
-			computed, e := contractFollowupPolicy(idx, language)
-			if e != nil {
-				return ContractFollowupFile{}, false, e
-			}
-			policy = computed
-			policiesMu.Lock()
-			policies[[2]string{repo, language}] = policy
-			policiesMu.Unlock()
+		policy, e := policyOf(repo, language)
+		if e != nil {
+			return ContractFollowupFile{}, false, e
 		}
 		scope := scopes[repo]
 		return ContractFollowupFile{RepoPrefix: repo, WorkspaceID: scope[0], ProjectID: scope[1], Path: path, Language: language, Policy: policy}, true, nil
@@ -615,6 +624,19 @@ func captureAcceptedContractFiles(ctx context.Context, options ContractFollowupC
 						} else {
 							return ContractFollowupSnapshot{}, fmt.Errorf("%w: the boundary receipt of file %q in repository %q has no usable accepted content (accepted=%t, settled=%t, generation=%d, checkout=%q)",
 								graph.ErrContractProjectionIncomplete, path, repo, row.Accepted, state.Settled, repoHandles[i].ViewGeneration(), actor)
+						}
+						if policy != file.Policy && known && prior != nil && parser.ExtensionNeedsContentProbe(path) {
+							// The name does not decide this file's language: a save
+							// takes it from the content, a .h of C++ for example,
+							// and the receipt names it. The receipt is current when
+							// it has this release's policy for that language.
+							current, e := policyOf(repo, prior.Language)
+							if e != nil {
+								return ContractFollowupSnapshot{}, e
+							}
+							if policy == current {
+								file.Language, file.Policy = prior.Language, policy
+							}
 						}
 						if policy != file.Policy {
 							projected, policyErr := idx.contractFollowupPolicyMode(language, policy)
