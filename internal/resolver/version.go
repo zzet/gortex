@@ -100,6 +100,8 @@ import (
 // C# types merge only as parts of one type: declared `partial`, with the same
 // namespace, enclosing types and number of type parameters. An unqualified C#
 // type name means the nested type of a type around it before any other type.
+// A C function-pointer call whose slot has no registered function goes back to
+// its unresolved field, also when the graph has no registrations at all.
 const ResolutionSemanticsVersion = 28
 
 // resolverVersionDomain versions the ENCODING below, not the contract. Two

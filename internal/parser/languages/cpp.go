@@ -276,7 +276,7 @@ func (e *CppExtractor) Extract(filePath string, src []byte) (*parser.ExtractionR
 		result.Edges = append(result.Edges, edge)
 	}
 
-	captureCFnPointerDispatch(result, root, filePath, src)
+	captureCFnPointerDispatch(result, root, filePath, src, false)
 	root.WithScratch(func() { captureFnValueCandidates(result, root, filePath, src) })
 
 	return result, nil
