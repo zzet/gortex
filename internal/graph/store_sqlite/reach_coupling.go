@@ -94,36 +94,38 @@ CROSS JOIN symbol_ids si ON si.key = i.from_key
 CROSS JOIN nodes ni INDEXED BY ` + nodesPrimaryKeyIndexName + ` ON ni.id = si.text AND ni.view_gen = i.view_gen
 WHERE ni.repo_prefix <> ''`
 
-// repoCouplingFirstTwoSQL pairs the first two repositories of the store, in any
-// generation, with the empty prefix. In a store with one repository only its
-// edges with unowned nodes can make a pair, so this one covers them all, and no
-// edge has to be read. It is reported whether or not such an edge exists: a
-// second repository that is linked with an unowned node later then counts as
-// coupled with the first, whose edges nobody has read.
-const repoCouplingFirstTwoSQL = `
-WITH RECURSIVE ` + repoPrefixWalkSQL + `
-SELECT p, '' FROM next_prefix WHERE p IS NOT NULL LIMIT 2`
+// repoCouplingReposSQL pairs every repository of one generation with itself.
+const repoCouplingReposSQL = `SELECT p, p FROM (` + repoPrefixesSQL + `)`
 
 // RepoCouplingPairs reports which repositories the graph's edges join, so the
 // reach index can tell which repositories a mutation of one may affect. An empty
 // prefix stands for nodes no repository owns; such a target counts only when it
 // has edges of its own, since only then can a path run through it from one
-// repository into another.
+// repository into another. Each repository is also paired with itself, which
+// makes one that nothing joins known.
 //
 // It reads the repository of every symbol and then the symbols every edge of the
 // handle's generation joins, in pages that each take their own snapshot, so a
 // long read holds back neither the WAL nor a connection of the interactive pool.
 // It can miss what is written meanwhile: the mutation that wrote it reports it
-// through RepoCouplingPairsForFiles, as it would beside a single snapshot. A
-// store with one repository is answered without reading its edges.
+// through RepoCouplingPairsForFiles, as it would beside a single snapshot.
+//
+// The edges of a store with one repository are not read. They can join it only
+// with the nodes no repository owns, and that is reported whether or not they
+// do: a second repository linked with such a node later then counts as coupled
+// with the first.
 func (s *Store) RepoCouplingPairs(ctx context.Context) ([][2]string, error) {
 	return s.repoCouplingPairsPaged(ctx, repoCouplingPageRows)
 }
 
 func (s *Store) repoCouplingPairsPaged(ctx context.Context, pageRows int) ([][2]string, error) {
 	db := s.WithReadContext(graph.WithBackgroundReadPool(ctx)).readPool()
-	if first, err := repoCouplingPairs(ctx, db, repoCouplingFirstTwoSQL); err != nil || len(first) < 2 {
-		return first, err
+	pairs, err := repoCouplingPairs(ctx, db, repoCouplingReposSQL, s.viewGen)
+	if err != nil {
+		return nil, err
+	}
+	if len(pairs) == 1 {
+		return append(pairs, [2]string{pairs[0][0], ""}), nil
 	}
 	var last int64
 	if err := db.QueryRowContext(ctx, `SELECT coalesce(max(key), 0) FROM symbol_ids`).Scan(&last); err != nil {
@@ -190,7 +192,6 @@ func (s *Store) repoCouplingPairsPaged(ctx context.Context, pageRows int) ([][2]
 			}
 		}
 	}
-	pairs := make([][2]string, 0, len(joined))
 	for pair := range joined {
 		pairs = append(pairs, [2]string{names[pair[0]], names[pair[1]]})
 	}
@@ -217,14 +218,12 @@ func scanPage(ctx context.Context, db *sql.DB, query string, args, targets []any
 }
 
 // RepoCouplingPairsForFiles is RepoCouplingPairs for the edges a mutation of
-// the given files can have added or rebound.
+// the given files can have added or rebound, without the pairs of a repository
+// with itself.
 func (s *Store) RepoCouplingPairsForFiles(ctx context.Context, files []string) ([][2]string, error) {
 	scope, ok := projectionJSON(files)
 	if !ok {
 		return nil, nil
-	}
-	if first, err := repoCouplingPairs(ctx, s.db, repoCouplingFirstTwoSQL); err != nil || len(first) < 2 {
-		return first, err
 	}
 	return repoCouplingPairs(ctx, s.db, repoCouplingPairsForFilesSQL, scope, s.viewGen, scope, scope, s.viewGen, s.viewGen, s.viewGen)
 }

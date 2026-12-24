@@ -1283,8 +1283,11 @@ func (gw *GitWatcher) reindexChangedPaths(paths []string) (*IndexResult, error) 
 // when the store cannot certify its eviction shape, the indexer's conservative
 // successful-file frontier. A whole-graph fallback is reserved for the
 // exceptional case where neither source yields any safe scope.
-// It returns the files where passes may have rebound edges, or nil when a
-// name-based or whole-graph pass may have changed edges outside that frontier.
+// It returns the files where passes may have rebound edges, or nil when they may
+// have changed edges anywhere: a pass went over the whole graph, or could not
+// name its files. Outside the save's own files and those that refer to them,
+// these are the files of the references that waited for one of its names, and
+// that the pass over its files or the one over vanished names bound.
 func (mi *MultiIndexer) resolveIncrementalRepoMutation(
 	repoPrefix string,
 	result *IndexResult,
@@ -1391,6 +1394,14 @@ func (mi *MultiIndexer) planIncrementalRepoResolution(
 	// cross-repo pass to the whole graph. Vanished receipt names widen the
 	// master resolve but keep the cross-repo pass scoped, as on main.
 	wide, retryWide := false, false
+	// boundFiles are the files of the waiting references that passes bound to
+	// something outside the files they resolved. They join the return value.
+	var boundFiles []string
+	noteBound := func(stats *resolver.ResolveStats) {
+		files, complete := stats.BoundFiles()
+		boundFiles = appendUniqueSorted(boundFiles, files...)
+		wide = wide || !complete
+	}
 	namesWriteRefused, wholeGraphRun := false, false
 	ownCrossRepoFiles := appendUniqueSorted(nil, files...)
 	var sameRepoRenamed, foreignRepoRenamed []string
@@ -1598,6 +1609,7 @@ func (mi *MultiIndexer) planIncrementalRepoResolution(
 				return &resolver.ResolveStats{DroppedFiles: idx.incrementalResolveFilesHook(frontier)}
 			}
 			stats := mi.runMasterResolveFilesForRepoObserved(repoPrefix, frontier, false, idx.resolver, batch.publicationStamps().mutationResolveMutexObserver())
+			noteBound(stats)
 			idx.observePointRebind(batch, stats)
 			if stats != nil && (stats.WriteRefused || len(stats.DroppedFiles) > 0) && result != nil && result.resolutionErr == nil {
 				result.resolutionErr = resolver.ErrReindexWriteRefused
@@ -1616,7 +1628,9 @@ func (mi *MultiIndexer) planIncrementalRepoResolution(
 		}
 	} else if needed && !fallbackWholeRepo && len(files) > 0 {
 		resolve := batch.publicationStamps().beginPatchLap(patchResolve)
-		recordStats(mi.runMasterResolveFilesForRepoObserved(repoPrefix, files, false, nil, batch.publicationStamps().mutationResolveMutexObserver()))
+		stats := mi.runMasterResolveFilesForRepoObserved(repoPrefix, files, false, nil, batch.publicationStamps().mutationResolveMutexObserver())
+		noteBound(stats)
+		recordStats(stats)
 		resolve.end()
 		syncBatchErr()
 	} else if fallbackWholeRepo {
@@ -1661,12 +1675,12 @@ func (mi *MultiIndexer) planIncrementalRepoResolution(
 	step(func() {
 		afterCatchup()
 		if len(vanished) > 0 {
-			wide = true
 			if result != nil && result.resolutionErr != nil {
-				namesWriteRefused = true
+				wide, namesWriteRefused = true, true
 			} else {
 				names := batch.publicationStamps().beginPatchLap(patchResolve)
 				nameStats := mi.runMasterResolveNamesForRepo(repoPrefix, vanished)
+				noteBound(nameStats)
 				recordStats(nameStats)
 				if idx != nil {
 					idx.catchUpReboundFiles(nameStats)
@@ -1800,8 +1814,10 @@ func (mi *MultiIndexer) planIncrementalRepoResolution(
 				if dropped := idx.incrementalResolveFilesHook(selectedOther); len(dropped) > 0 {
 					otherRefused = true
 				}
-			} else if stats := mi.runMasterResolveFilesForRepoObservedWithTimeout(repoPrefix, selectedOther, false, nil, nil, opportunisticRetryResolveTimeout); stats != nil && (stats.WriteRefused || len(stats.DroppedFiles) > 0) {
-				otherRefused = true
+			} else {
+				stats := mi.runMasterResolveFilesForRepoObservedWithTimeout(repoPrefix, selectedOther, false, nil, nil, opportunisticRetryResolveTimeout)
+				noteBound(stats)
+				otherRefused = stats != nil && (stats.WriteRefused || len(stats.DroppedFiles) > 0)
 			}
 			var otherSemanticFiles []string
 			if !otherRefused {
@@ -1848,7 +1864,7 @@ func (mi *MultiIndexer) planIncrementalRepoResolution(
 			idx.retireUnreferencedStdlibStubs()
 		}
 		if !wide {
-			tail.crossRepoFrontier = ownCrossRepoFiles
+			tail.crossRepoFrontier = appendUniqueSorted(ownCrossRepoFiles, boundFiles...)
 		}
 	})
 	return tail

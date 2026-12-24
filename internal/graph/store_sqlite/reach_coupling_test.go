@@ -83,14 +83,6 @@ func TestRepoCouplingReadsReportEveryPair(t *testing.T) {
 			file:  "a/f.go",
 		},
 		{
-			// Its links are not read, so the pair is only assumed.
-			name:  "a store with one repository",
-			nodes: []*graph.Node{couplingNode("a", "F"), couplingNode("a", "G")},
-			edges: []*graph.Edge{couplingLink("a/f.go::F", "a/f.go::G")},
-			file:  "a/f.go",
-			want:  []string{"[a ]"},
-		},
-		{
 			name:  "IDs that share a namespace",
 			nodes: []*graph.Node{owned("dep::host/x", "a"), owned("dep::host/y", "b")},
 			edges: []*graph.Edge{couplingLink("dep::host/x", "dep::host/y")},
@@ -117,10 +109,24 @@ func TestRepoCouplingReadsReportEveryPair(t *testing.T) {
 			if got := joinedRepos(t, func() ([][2]string, error) { return store.RepoCouplingPairsForFiles(t.Context(), []string{tc.file}) }); !slices.Equal(got, tc.want) {
 				t.Fatalf("pairs at %s = %v, want %v", tc.file, got, tc.want)
 			}
-			if got := joinedRepos(t, func() ([][2]string, error) { return store.RepoCouplingPairs(t.Context()) }); !slices.Equal(got, tc.want) {
+			joins := func() ([][2]string, error) {
+				pairs, err := store.RepoCouplingPairs(t.Context())
+				return slices.DeleteFunc(pairs, func(pair [2]string) bool { return pair[0] == pair[1] }), err
+			}
+			if got := joinedRepos(t, joins); !slices.Equal(got, tc.want) {
 				t.Fatalf("pairs of the whole store = %v, want %v", got, tc.want)
 			}
 		})
+	}
+}
+
+// The links of the only repository of a store are not read. It is reported as
+// joined with the nodes that no repository owns, although nothing joins them here.
+func TestRepoCouplingOfTheOnlyRepositoryIsAssumed(t *testing.T) {
+	store := couplingStore(t, []*graph.Node{couplingNode("a", "F"), couplingNode("a", "G")}, couplingLink("a/f.go::F", "a/f.go::G"))
+	got := joinedRepos(t, func() ([][2]string, error) { return store.RepoCouplingPairs(t.Context()) })
+	if want := []string{"[a ]", "[a a]"}; !slices.Equal(got, want) {
+		t.Fatalf("pairs of a store with one repository = %v, want %v", got, want)
 	}
 }
 
@@ -210,7 +216,8 @@ func TestRepoCouplingPlansHoldForAnyStatistics(t *testing.T) {
 
 // The coupling read visits the store in pages. Whatever their size, and with
 // edges of other generations or gaps between the ids, it reports each pair the
-// base generation's edges join once, and nothing else.
+// base generation's edges join once, each repository with itself, and nothing
+// else.
 func TestRepoCouplingPairsAreTheSameForEveryPageSize(t *testing.T) {
 	node, call := couplingNode, couplingLink
 	var nodes []*graph.Node
@@ -226,7 +233,7 @@ func TestRepoCouplingPairsAreTheSameForEveryPageSize(t *testing.T) {
 	})
 
 	// d only reaches a node without edges of its own, so it joins nothing.
-	want := []string{"[ b]", "[a b]", "[c ]"}
+	want := []string{"[ b]", "[a a]", "[a b]", "[b b]", "[c ]", "[c c]", "[d d]"}
 	for _, size := range []int{1, 2, 3, 7, 8, repoCouplingPageRows} {
 		got := joinedRepos(t, func() ([][2]string, error) { return store.repoCouplingPairsPaged(context.Background(), size) })
 		if !slices.Equal(got, want) {
@@ -236,7 +243,7 @@ func TestRepoCouplingPairsAreTheSameForEveryPageSize(t *testing.T) {
 }
 
 // The read against the definition of a pair, on random graphs with nodes nobody
-// owns and targets that are no nodes.
+// owns and targets that are no nodes. Each repository is paired with itself, too.
 func TestRepoCouplingPairsMatchTheirDefinition(t *testing.T) {
 	for seed := range uint64(20) {
 		random := rand.New(rand.NewPCG(seed, 1))
@@ -264,6 +271,11 @@ func TestRepoCouplingPairsMatchTheirDefinition(t *testing.T) {
 		}
 		store.AddBatch(nodes, edges)
 		want := map[[2]string]bool{}
+		for _, repo := range repoOf {
+			if repo != "" {
+				want[[2]string{repo, repo}] = true
+			}
+		}
 		for _, e := range edges {
 			target, isNode := repoOf[e.To]
 			if source := repoOf[e.From]; isNode && source != target && (target != "" || hasEdges[e.To]) {
