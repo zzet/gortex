@@ -16,7 +16,10 @@ type byteMutationAttempt struct {
 	cancel    context.CancelCauseFunc
 	committed bool
 	stopped   bool
-	done      chan struct{}
+	// held: a pass runs that does not notice a cancellation (holdByteMutation).
+	// wanted: a mutation waits for this attempt.
+	held, wanted bool
+	done         chan struct{}
 }
 
 type byteMutationAttemptKey struct{}
@@ -26,7 +29,11 @@ var errByteMutationHandoff = errors.New("indexer: unpublished checkout attempt h
 func (a *byteMutationAttempt) interrupt() {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	if !a.committed && !a.stopped {
+	a.wanted = true
+	a.yieldLocked()
+}
+func (a *byteMutationAttempt) yieldLocked() {
+	if a.wanted && !a.held && !a.committed && !a.stopped {
 		a.cancel(errByteMutationHandoff)
 	}
 }
@@ -75,8 +82,9 @@ func (c *CheckoutCoordinator) beginByteMutationAttempt(ctx context.Context) (con
 
 // acquirePhysicalDemand claims cycleMu immediately when the coordinator is idle
 // with no active byte attempt or demand. Otherwise it increments byteDemand,
-// interrupts any uncommitted attempt, and returns its completion channel so the
-// caller can wait before taking cycleMu.
+// interrupts any uncommitted attempt (one held by holdByteMutation finishes
+// first), and returns its completion channel so the caller can wait before
+// taking cycleMu.
 func (c *CheckoutCoordinator) acquirePhysicalDemand() (idle bool, attemptDone <-chan struct{}) {
 	c.byteMu.Lock()
 	defer c.byteMu.Unlock()
@@ -109,6 +117,41 @@ func (c *CheckoutCoordinator) wakeAfterPhysicalDemand(refreshQueued bool) {
 		return
 	}
 	c.Signal("physical mutation released; resume deferred checkout work")
+}
+
+// holdByteMutation keeps a mutation from canceling the build while hold is
+// true. A working-tree delta does not look at its context inside the pass, so
+// the mutation waits for the pass either way: canceled, the finished build
+// would be thrown away, and a stream of saves would leave none to publish. The
+// end of the hold lets a mutation that waits go first.
+func holdByteMutation(ctx context.Context, hold bool) error {
+	if a, _ := ctx.Value(byteMutationAttemptKey{}).(*byteMutationAttempt); a != nil {
+		a.mu.Lock()
+		a.held = hold
+		a.yieldLocked()
+		a.mu.Unlock()
+	}
+	return ctx.Err()
+}
+
+// openToByteMutation suspends a hold for a stage that does stop when it is
+// canceled; resume restores the hold after it. waiting reports a mutation that
+// waits already: the hold stays, and the caller skips the stage.
+func openToByteMutation(ctx context.Context) (waiting bool, resume func()) {
+	a, _ := ctx.Value(byteMutationAttemptKey{}).(*byteMutationAttempt)
+	if a == nil {
+		return false, func() {}
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	switch {
+	case !a.held:
+		return false, func() {}
+	case a.wanted:
+		return true, func() {}
+	}
+	a.held = false
+	return false, func() { _ = holdByteMutation(ctx, true) }
 }
 
 func byteMutationOwnCancellation(ctx context.Context, err error) bool {
