@@ -208,6 +208,7 @@ func TestWarmupCompletionAfterResolveFailure(t *testing.T) {
 			require.Len(t, entries, 1)
 			assert.Contains(t, entries[0].ContextMap()["error"], f.g.resolveErr.Error())
 			assert.True(t, f.mi.RelationsPending(), "a failed resolve must not certify startup relations")
+			assert.Equal(t, tc.master, f.mi.StartupLinksPending(), "only a failed master resolve leaves references unresolved")
 			assert.Equal(t, tc.master, f.warmup.masterFailed)
 			probe, err := f.controller.Probe(t.Context())
 			require.NoError(t, err)

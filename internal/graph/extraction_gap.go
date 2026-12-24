@@ -39,7 +39,8 @@ const (
 	// usage edges whose only provenance is a name-only match. The usage
 	// query is incomplete, not empty — reference-level resolution
 	// failed somewhere upstream — so an agent must NOT read the result
-	// as safe-to-remove.
+	// as safe-to-remove. The tools also report it for every empty result
+	// while the startup still resolves references.
 	ZeroEdgeCoverageIncomplete ZeroEdgeClass = "coverage_incomplete"
 )
 

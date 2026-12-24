@@ -96,6 +96,7 @@ type MultiIndexer struct {
 	repositoryReindex        repositoryReindexGate
 	graph                    graph.Store
 	relationsPending         atomic.Bool                        // restart batch has not published its shared resolver tail
+	startupLinksPending      atomic.Bool                        // restart batch has parsed files whose references no resolve has bound
 	recoveryRelationsPending atomic.Int32                       // recovered failed repos awaiting ResolveRecoveredRepo publication
 	boundRecoveryRelations   map[string]*boundRecoveryRelations // guarded by mu; releases pending debt on untrack or replacement
 	contractCoreRuntime      atomic.Pointer[ContractCoreRuntimeHooks]
@@ -629,6 +630,7 @@ func (mi *MultiIndexer) BeginBatch() {
 // EndBatch to run the deferred per-repo passes serially.
 func (mi *MultiIndexer) BeginParallelBatch() {
 	mi.relationsPending.Store(true)
+	mi.startupLinksPending.Store(true)
 	mi.batchMutationGate.Lock()
 	defer mi.batchMutationGate.Unlock()
 
@@ -2383,6 +2385,7 @@ func (mi *MultiIndexer) runPreEnrichResolve(ctx context.Context, scope map[strin
 	// in scope (all of them for a whole-graph scope). The exact-frontier
 	// form below resolves only changed files and clears nothing.
 	mi.clearDeferredPassFor(owing, graph.DeferredPassResolve)
+	mi.CompleteStartupLinks()
 	return nil
 }
 
