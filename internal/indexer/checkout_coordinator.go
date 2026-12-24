@@ -1719,8 +1719,9 @@ func (c *CheckoutCoordinator) cycle(ctx context.Context) (walPaused bool) {
 	// Lock, then lane: the order every builder uses (RehomeTo, a lease's
 	// Refresh), so a lease that holds this lock while it queues for the lane is
 	// never waited on by a lane owner. A source mutation cancels a queued
-	// background wait so it can validate under the released cycle lock; it
-	// cannot interrupt an admitted build. A settled poll never gets here,
+	// background wait so it can validate under the released cycle lock; of the
+	// admitted builds it can interrupt only a type-check repair
+	// (yieldRepairToOwnWork). A settled poll never gets here,
 	// and an edit on a checkout that needs a
 	// build is refused before it waits on this lock: view_building on a
 	// withdrawn route, stale on a moved HEAD or changed tree
