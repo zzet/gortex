@@ -1920,12 +1920,14 @@ func (idx *Indexer) finishContractCoreCensus() bool {
 	if reg == nil || !idx.usesContractCore() {
 		return false
 	}
+	// Module graph artifacts and source-version receipts are core work, even
+	// when the contract attachment is built asynchronously. Every root manifest
+	// has module links, package.json and pyproject.toml included; only a go.mod
+	// or a go.work is captured with a receipt to finish.
+	idx.extractExternalModulesForCensus(reg)
 	if b := idx.coldManifestsForRegistry(reg); b != nil {
-		// Module graph artifacts and source-version receipts are core work,
-		// even when the contract attachment is built asynchronously. The
-		// dependency seed already ran before resolve; no legacy contract
+		// The dependency seed already ran before resolve; no legacy contract
 		// commit is needed to finish this captured manifest's census.
-		idx.extractExternalModulesForCensus(reg)
 		b.contractsReady = true
 		idx.finishColdManifests(b)
 	}
