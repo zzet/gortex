@@ -138,7 +138,10 @@ func (r *editingContextSQLReader) GetNodesByIDs(ids []string) map[string]*graph.
 func (r *editingContextSQLReader) GetNode(id string) *graph.Node {
 	return r.GetNodesByIDs([]string{id})[id]
 }
-func (r *editingContextSQLReader) edges(column string, ids []string) map[string][]*graph.Edge {
+
+// edges reads the edges of ids at one end in a fixed order: a caller that shows
+// only the first ones must show the same ones whatever index SQLite picks.
+func (r *editingContextSQLReader) edges(column, order string, ids []string) map[string][]*graph.Edge {
 	if r.scope.err != nil {
 		return nil
 	}
@@ -147,7 +150,7 @@ func (r *editingContextSQLReader) edges(column string, ids []string) map[string]
 	for start := 0; start < len(ids); start += lookupChunkSize {
 		chunk := ids[start:min(start+lookupChunkSize, len(ids))]
 		args := append(toAnyArgs(chunk), r.store.viewGen, r.scope.budget+1)
-		query := `SELECT COALESCE(n.repo_prefix,''), ` + contractProjectionEdgeColumns() + ` FROM edges AS e LEFT JOIN nodes AS n ON n.id=(SELECT text FROM symbol_ids WHERE key=e.from_key) AND n.view_gen=e.view_gen WHERE e.` + column + ` IN ` + symbolKeysSQL(len(chunk)) + ` AND e.view_gen=? LIMIT ?`
+		query := `SELECT COALESCE(n.repo_prefix,''), ` + contractProjectionEdgeColumns() + ` FROM edges AS e LEFT JOIN nodes AS n ON n.id=(SELECT text FROM symbol_ids WHERE key=e.from_key) AND n.view_gen=e.view_gen WHERE e.` + column + ` IN ` + symbolKeysSQL(len(chunk)) + ` AND e.view_gen=? ORDER BY ` + order + ` LIMIT ?`
 		rows, err := r.scope.read.contractProjectionEdges(r.ctx, r.scope.tx, query, args, &r.scope.budget)
 		if err != nil {
 			r.scope.err = err
@@ -167,8 +170,8 @@ func (r *editingContextSQLReader) GetOutEdges(id string) []*graph.Edge {
 	return r.GetOutEdgesByNodeIDs([]string{id})[id]
 }
 func (r *editingContextSQLReader) GetOutEdgesByNodeIDs(ids []string) map[string][]*graph.Edge {
-	return r.edges("from_key", ids)
+	return r.edges("from_key", "e.line, e.kind, e.id", ids)
 }
 func (r *editingContextSQLReader) GetInEdgesByNodeIDs(ids []string) map[string][]*graph.Edge {
-	return r.edges("to_key", ids)
+	return r.edges("to_key", "e.kind, e.id", ids)
 }
