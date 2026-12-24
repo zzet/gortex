@@ -337,7 +337,7 @@ func TestStaleLangsDetection(t *testing.T) {
 			"model.py":     policySalt + "|python@9",
 			"model.pyi":    policySalt + "|python@9",
 			"Model.java":   policySalt + "|java@3",
-			"Client.kt":    policySalt + "|kotlin@3",
+			"Client.kt":    policySalt + "|kotlin@4",
 			"app.dart":     policySalt + "|dart@3",
 			"Client.swift": policySalt + "|swift@4",
 			"Client.scala": policySalt + "|scala@4",
