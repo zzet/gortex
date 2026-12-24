@@ -136,6 +136,9 @@ func (s *kotlinScope) nest() *kotlinScope {
 
 // lookup returns the declaration name refers to for a call that starts at the
 // byte offset at.
+//
+// It doesn't see inherited properties, or members of the receiver inside apply
+// or with. When one of them hides an outer property, it returns the outer one.
 func (s *kotlinScope) lookup(name string, at uint32) (kotlinVar, bool) {
 	for ; s != nil; s = s.parent {
 		if v, ok := s.vars[name]; ok && v.from <= at {
