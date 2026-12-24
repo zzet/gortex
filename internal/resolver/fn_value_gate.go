@@ -236,17 +236,52 @@ func resolveFnValueCandidates(g graph.Store, candidates []*graph.Edge, prior *Fn
 		}
 	}
 
-	// One bounded AddBatch per chunk instead of an AddEdge per edge: on a
-	// disk-backed store the per-edge form is one ACID round-trip each.
+	// Bound the lookups and writes even on a whole-repository pass.
 	const fnValueAddBatchChunk = 4096
 	for start := 0; start < len(landed); start += fnValueAddBatchChunk {
 		end := start + fnValueAddBatchChunk
 		if end > len(landed) {
 			end = len(landed)
 		}
-		g.AddBatch(nil, landed[start:end])
+		landFnValueRegistrations(g, landed[start:end])
 	}
 	return len(landed)
+}
+
+// A promoted read may already occupy the registration's exact site. AddBatch
+// keeps the first payload on SQLite and the last in memory. Upgrade a name-only
+// match explicitly, leaving compiler-confirmed references alone in both stores.
+func landFnValueRegistrations(g graph.Store, batch []*graph.Edge) {
+	keys := make([]graph.EdgeIdentity, len(batch))
+	for i, edge := range batch {
+		keys[i] = graph.EdgeIdentityFor(edge)
+	}
+	existing := findFrameworkEdgesByIdentities(g, keys)
+	var updates []graph.EdgeReindex
+	fresh := batch[:0]
+	for i, edge := range batch {
+		old := existing[keys[i]]
+		if old == nil {
+			fresh = append(fresh, edge)
+			continue
+		}
+		if old.EffectiveOrigin() != graph.OriginTextMatched || old.Confidence >= edge.Confidence {
+			continue
+		}
+		for k, v := range old.Meta {
+			if _, set := edge.Meta[k]; !set {
+				edge.Meta[k] = v
+			}
+		}
+		edge.CrossRepo = old.CrossRepo
+		updates = append(updates, graph.EdgeReindex{Edge: edge, OldTo: old.To})
+	}
+	if len(updates) > 0 {
+		g.ReindexEdges(updates)
+	}
+	if len(fresh) > 0 {
+		g.AddBatch(nil, fresh)
+	}
 }
 
 type fnValueFileName struct {
