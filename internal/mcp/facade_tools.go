@@ -2204,6 +2204,10 @@ func facadeUnknownFieldResult(
 		data["container"] = containerName
 	}
 	message := fmt.Sprintf("unknown field %q", path)
+	if spec.Legacy == "list_checkouts" {
+		// This operation publishes its repository selector as family, not repo.
+		canonicalPath = "arguments.family"
+	}
 	switch {
 	case canonicalPath != "":
 		data["suggested_field"] = canonicalPath
