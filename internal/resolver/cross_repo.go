@@ -118,6 +118,7 @@ type CrossRepoResolver struct {
 	nodesByName       map[string][]*graph.Node
 	nodesByNameRepo   map[string]map[string][]*graph.Node
 	nodesByQualName   map[string][]*graph.Node
+	declaredTypes     sync.Map // repository + "\x00" + name -> bool, see declaresType
 	dirIndex          map[string][]graph.FileNodeIdentity
 	lastDirIndex      map[string][]graph.FileNodeIdentity
 	// reachableReposByFile maps a caller file's ID to the set of repo
@@ -1925,6 +1926,7 @@ func (cr *CrossRepoResolver) clearLookupCache() {
 	cr.nodesByName = nil
 	cr.nodesByNameRepo = nil
 	cr.nodesByQualName = nil
+	cr.declaredTypes.Clear()
 	cr.clearRequireCache()
 }
 
@@ -2340,7 +2342,7 @@ func (cr *CrossRepoResolver) csharpVerdictCaller(e *graph.Edge) bool {
 
 // onlyOwnDeclaration returns the ID of the one declaration of this name in the
 // caller's own repository, or "" if there are several or the main resolver has
-// decided about the call.
+// decided about the call. Overloads are one declaration (see onlyDeclaration).
 //
 // The package guard takes back a link into a folder that the caller's file
 // imports nothing from. That is a decision where an import, the package or the
@@ -2350,27 +2352,69 @@ func (cr *CrossRepoResolver) csharpVerdictCaller(e *graph.Edge) bool {
 // import, C imports a header, and all that a member call in Python has is its
 // name. There the guard's own rule holds here: a name that is declared once
 // keeps its link, and of several declarations none is taken.
+//
+// The guard never sees a method with overloads, because the main resolver
+// already leaves a call open if several methods have its name. So in the
+// languages of loneMemberLang, except Go and Rust, its rule is applied to them
+// here: the call gets its link, unless its receiver has a type from outside the
+// repository.
+//
+// Overloads get no link if a function, a method or a type has their name too.
+// Kotlin writes a call of the function named(x) like one of an extension with
+// that name, and os.read(path) in Scala can be a call of the object read.
 func (cr *CrossRepoResolver) onlyOwnDeclaration(e *graph.Edge, candidates []*graph.Node, memberCall bool, kinds ...graph.NodeKind) string {
 	caller := cr.cachedGetNode(e.From)
 	if caller == nil || !isCallLikeEdge(e.Kind) {
 		return ""
 	}
 	switch caller.Language {
-	case "go", "java", "rust", "typescript", "tsx":
+	case "go", "rust", "typescript", "tsx":
+		return ""
+	case "java":
+		if !memberCall {
+			return "" // the name of a type: all calls are written as member calls
+		}
+	}
+	only, overloaded := onlyDeclaration(candidates, func(c *graph.Node) bool {
+		return c.RepoPrefix != caller.RepoPrefix || !slices.Contains(kinds, c.Kind) ||
+			c.Kind == graph.KindMethod && !memberCall && bareCallSkipsMethods(caller.Language)
+	})
+	if only == nil {
 		return ""
 	}
-	return uniqueDefinition(candidates, func(c *graph.Node) bool {
-		if c.RepoPrefix != caller.RepoPrefix || !slices.Contains(kinds, c.Kind) {
-			return true
-		}
-		if c.Kind != graph.KindMethod {
+	if overloaded && slices.ContainsFunc(candidates, func(c *graph.Node) bool {
+		if c.RepoPrefix != caller.RepoPrefix || c.Kind == only.Kind {
 			return false
 		}
-		if memberCall {
-			return loneMemberLang(caller.Language)
+		switch c.Kind {
+		case graph.KindFunction, graph.KindMethod, graph.KindType, graph.KindInterface:
+			return true
 		}
-		return bareCallSkipsMethods(caller.Language)
+		return false
+	}) {
+		return ""
+	}
+	if only.Kind == graph.KindMethod && memberCall && loneMemberLang(caller.Language) {
+		receiver := edgeReceiverType(e)
+		if !overloaded || receiver != "" && !cr.declaresType(caller.RepoPrefix, receiver) {
+			return ""
+		}
+	}
+	return only.ID
+}
+
+// declaresType reports whether the repository declares a type of this name.
+// It remembers the answers until the lookup cache is cleared.
+func (cr *CrossRepoResolver) declaresType(repo, name string) bool {
+	key := repo + "\x00" + name
+	if known, ok := cr.declaredTypes.Load(key); ok {
+		return known.(bool)
+	}
+	declared := slices.ContainsFunc(cr.cachedFindNodesByName(name), func(n *graph.Node) bool {
+		return n != nil && n.RepoPrefix == repo && (n.Kind == graph.KindType || n.Kind == graph.KindInterface)
 	})
+	cr.declaredTypes.Store(key, declared)
+	return declared
 }
 
 func (cr *CrossRepoResolver) resolveFunctionCall(e *graph.Edge, funcName string, stats *CrossRepoStats) {
