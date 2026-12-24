@@ -100,3 +100,84 @@ func TestGuardLeavesARowThatAnotherCallHolds(t *testing.T) {
 		}
 	}
 }
+
+// Only the links of one row trade places. The rest of a write keeps its order.
+func TestNamedCallsFirstMovesOnlyTheLinksOfOneRow(t *testing.T) {
+	const (
+		guess  = "unresolved::Target"
+		member = "unresolved::*.Target"
+		named  = "unresolved::extern::example.org/pkg/b::Target"
+	)
+	move := func(oldTo string, line int) graph.EdgeReindex {
+		return graph.EdgeReindex{OldTo: oldTo, Edge: &graph.Edge{
+			From: "pkg/a/a.go::Caller", To: "pkg/b/b.go::Target", Kind: graph.EdgeCalls, FilePath: "pkg/a/a.go", Line: line,
+		}}
+	}
+	argument := move(guess, 5)
+	argument.Edge.Kind = graph.EdgeArgOf
+	many := make([]graph.EdgeReindex, 40)
+	swapped := make([]int, len(many))
+	for i := range many {
+		many[i], swapped[i] = move(guess, i+1), i
+	}
+	many[30] = move(named, many[11].Edge.Line)
+	swapped[11], swapped[30] = 30, 11
+	for name, c := range map[string]struct {
+		batch []graph.EdgeReindex
+		want  []int // the earlier places, in the new order
+	}{
+		"guess, named":                {[]graph.EdgeReindex{move(guess, 5), move(named, 5)}, []int{1, 0}},
+		"named, guess":                {[]graph.EdgeReindex{move(named, 5), move(guess, 5)}, []int{0, 1}},
+		"two guesses, named":          {[]graph.EdgeReindex{move(guess, 5), move(member, 5), move(named, 5)}, []int{2, 1, 0}},
+		"guess, named, named":         {[]graph.EdgeReindex{move(guess, 5), move(named, 5), move(named, 5)}, []int{1, 2, 0}},
+		"named, guess, named":         {[]graph.EdgeReindex{move(named, 5), move(guess, 5), move(named, 5)}, []int{0, 2, 1}},
+		"another line, kind, nothing": {[]graph.EdgeReindex{argument, move(guess, 6), {}, move(named, 5)}, []int{0, 1, 2, 3}},
+		"many guesses, one row":       {many, swapped},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var want []graph.EdgeReindex
+			for _, place := range c.want {
+				want = append(want, c.batch[place])
+			}
+			namedCallsFirst(c.batch)
+			require.Len(t, c.batch, len(want))
+			for i := range want {
+				assert.Same(t, want[i].Edge, c.batch[i].Edge, "place %d", i)
+			}
+		})
+	}
+}
+
+// A write of the guard that is refused is repeated by the next pass. It takes
+// back the same guesses then, and no others.
+func TestRepeatedGuardWriteLeavesARowThatAnotherCallHolds(t *testing.T) {
+	const (
+		caller = "pkg/a/a.go::Caller"
+		target = "pkg/b/b.go::Target"
+	)
+	for scope, resolve := range map[string]func(r *Resolver){
+		"whole":        func(r *Resolver) { r.ResolveAll() },
+		"caller saved": func(r *Resolver) { r.ResolveFilesAndIncoming([]string{"pkg/a/a.go"}) },
+	} {
+		t.Run(scope, func(t *testing.T) {
+			store := openRefusingReindexStore(t)
+			store.refuseFunc = refuseOnceMatching(batchHasGuardRevert(caller))
+			guardFixture(t, store, &graph.Edge{From: caller, To: "unresolved::Target", Kind: graph.EdgeCalls, FilePath: "pkg/a/a.go", Line: 5})
+			store.AddBatch(nil, []*graph.Edge{
+				{From: caller, To: "unresolved::extern::example.org/pkg/b::Target", Kind: graph.EdgeCalls, FilePath: "pkg/a/a.go", Line: 5},
+				{From: caller, To: "unresolved::Target", Kind: graph.EdgeCalls, FilePath: "pkg/a/a.go", Line: 7},
+			})
+			r := scopedResolver(t, store)
+			resolve(r)
+			require.Equal(t, 1, store.refused)
+			resolve(r)
+			var lines []int
+			for _, edge := range store.GetOutEdges(caller) {
+				if edge.Kind == graph.EdgeCalls && edge.To == target {
+					lines = append(lines, edge.Line)
+				}
+			}
+			assert.Equal(t, []int{5}, lines, "the guess on line 7 is taken back, the call on line 5 stays")
+		})
+	}
+}

@@ -155,8 +155,8 @@ func guardCandidateJob(job *reindexJob) bool {
 //	return zap.Bool(attr.Key, attr.Value.Bool())
 //
 // Taking that guess back would take the link of the outer call with it. So the
-// guard judges a guess only if no other link holds its row, and guesses are
-// written last: the store keeps the first link of a row, with its origin.
+// guard judges a guess only if no other link holds its row. And the outer call is
+// written first: the store keeps the first link of a row, with its origin.
 
 // claimedRows are the rows of the calls in groups that the guard does not judge.
 func claimedRows(groups ...[]reindexJob) map[graph.EdgeIdentity]bool {
@@ -190,20 +190,28 @@ func withoutSharedRows(store graph.Store, jobs []reindexJob) []reindexJob {
 	})
 }
 
-// guessesLast moves the calls that are bound by a name only behind the rest.
-func guessesLast(batch []graph.EdgeReindex) {
-	var guesses []graph.EdgeReindex
-	rest := batch[:0]
-	for _, move := range batch {
-		if move.Edge != nil && guardCandidateJob(&reindexJob{
+// namedCallsFirst lets a call that is bound by more than its name trade places with
+// a guess for the same row that would be written before it. All other moves keep
+// their places: the store ends a transaction only where no row is needed on both
+// sides, and moves in the order of their callers touch fewer pages of its indexes.
+func namedCallsFirst(batch []graph.EdgeReindex) {
+	guesses := make(map[graph.EdgeIdentity]int) // the place of a guess for the row
+	for i, move := range batch {
+		if move.Edge == nil || !isCallLikeEdge(move.Edge.Kind) {
+			continue
+		}
+		row := graph.EdgeIdentityFor(move.Edge)
+		at, held := guesses[row]
+		guess := guardCandidateJob(&reindexJob{
 			kind: move.Edge.Kind, oldTo: move.OldTo, confidence: move.Edge.Confidence, origin: move.Edge.Origin,
-		}) {
-			guesses = append(guesses, move)
-		} else {
-			rest = append(rest, move)
+		})
+		if guess && !held {
+			guesses[row] = i
+		} else if !guess && held {
+			batch[at], batch[i] = batch[i], batch[at]
+			guesses[row] = i
 		}
 	}
-	copy(batch[len(rest):], guesses)
 }
 
 func (s *resolveGuardSpool) beginRead() error {
