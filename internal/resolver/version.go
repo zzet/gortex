@@ -87,6 +87,8 @@ import (
 // only one in the languages where the main resolver decides about it.
 // Overloads in one file count as one declaration there, if nothing else has
 // their name.
+// Go argument links into another tracked repository's module resolve after their
+// source was replaced.
 const ResolutionSemanticsVersion = 27
 
 // resolverVersionDomain versions the ENCODING below, not the contract. Two

@@ -1887,6 +1887,7 @@ func (r *Resolver) ResolveAllContext(ctx context.Context) (retStats *ResolveStat
 	})
 	defer bridge.finish()
 	r.refreshGoModules()
+	defer r.refreshDeferredGoSources()
 	if err := ctx.Err(); err != nil {
 		return &ResolveStats{}, err
 	}
