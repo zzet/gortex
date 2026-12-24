@@ -197,6 +197,9 @@ type ResolveStats struct {
 	// bound to a declaration other than the one they held before the edit.
 	// Their files are not in the edit's own frontier.
 	ReboundFiles map[string]struct{} `json:"-"`
+	// ReboundParentTypes names child types whose incoming parent link was
+	// successfully rebound, excluding a restub round trip.
+	ReboundParentTypes []string `json:"-"`
 	// LSP* exposes the deferred whole-pass circuit-breaker outcome. These are
 	// diagnostic counters: skipped edges keep the heuristic result produced by
 	// the normal resolve cascade and remain eligible for a later full pass.
@@ -4955,6 +4958,11 @@ func (r *Resolver) applyIncrementalReindexesLocked(
 			r.notePassWriteRefused()
 			return
 		}
+		for _, job := range jobs {
+			if job.parentRebind {
+				stats.ReboundParentTypes = append(stats.ReboundParentTypes, job.edge.From)
+			}
+		}
 		r.noteImportEdgeReindexes(reindexBatch)
 		// nil index: incremental batches are file-sized, direct probes
 		// stay under the single-save latency budget.
@@ -5418,6 +5426,7 @@ func (r *Resolver) resolveIncomingStubEdgesLocked(stubKeys []string, inByStub ma
 					// never sees that placeholder (it resolves the
 					// extractor's own, often import-pinned, target).
 					restubRoundTrip: roundTrip,
+					parentRebind:    !roundTrip && declaration && isOverrideParentKind(edge.Kind),
 				})
 			case restored:
 				// Persist an in-place provenance restore even when To is unchanged.
@@ -5476,6 +5485,7 @@ type reindexJob struct {
 	// bound back to the target it held before the re-parse; the
 	// cross-package guard leaves it alone (guardCrossPackageCallEdges).
 	restubRoundTrip bool
+	parentRebind    bool
 }
 
 // restubPrevToKey is the edge Meta key graph.StashRestubProvenance records

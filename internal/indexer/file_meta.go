@@ -242,12 +242,31 @@ func (b *reparsePendingEnrichmentBatch) recordResolveStats(stats *resolver.Resol
 	if stats == nil || b == nil {
 		return
 	}
+	b.recordParentRebinds(stats)
 	if len(stats.DroppedFiles) != 0 || stats.WriteRefused {
 		b.resolution.retryResolveFiles = append(b.resolution.retryResolveFiles, stats.DroppedFiles...)
 		if b.resolution.catchupErr == nil {
 			b.resolution.catchupErr = fmt.Errorf("%w: binding write did not apply; %d caller edges need retry", resolver.ErrReindexWriteRefused, len(stats.DroppedFiles))
 		}
 	}
+}
+
+// Parent bindings can change in unchanged files, after extraction built its
+// hierarchy frontier. Carry the successfully applied resolver observations to
+// the same mutation's derived pass rather than widening every save.
+func (b *reparsePendingEnrichmentBatch) recordParentRebinds(stats *resolver.ResolveStats) {
+	if b != nil && stats != nil {
+		b.reboundParentTypes = appendUniqueSorted(b.reboundParentTypes, stats.ReboundParentTypes...)
+	}
+}
+
+func (b *reparsePendingEnrichmentBatch) includeParentRebinds(plan *DerivedInvalidationPlan) {
+	if b == nil || plan == nil || len(b.reboundParentTypes) == 0 {
+		return
+	}
+	plan.TypeIDs = appendUniqueSorted(plan.TypeIDs, b.reboundParentTypes...)
+	plan.Flags |= DerivedInvalidatesDeclarations
+	plan.HierarchyUnchanged = nil
 }
 
 func (b *reparsePendingEnrichmentBatch) resolutionWriteRefused() bool {
@@ -285,8 +304,9 @@ type reparsePendingEnrichmentBatch struct {
 	bindingCallers   []string
 	// methodOwners are the types of other files this mutation gave a method to
 	// or took one from: what they implement is to be inferred again.
-	methodOwners []string
-	resolution   resolutionCompletion
+	methodOwners       []string
+	reboundParentTypes []string
+	resolution         resolutionCompletion
 	// resolutionFenced records that this mutation already cleared the stored
 	// alias digest (resolution_inputs.go ensureResolutionFenced), so later
 	// binding writers of the same mutation need not fence again.

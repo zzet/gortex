@@ -4167,6 +4167,7 @@ func (mi *MultiIndexer) startRepoCatchup(repoPrefix string, idx *Indexer, work *
 		mi.publishIncrementalRepoMetadata(repoPrefix, idx, result)
 		mtimes.end()
 
+		work.batch.includeParentRebinds(&result.DerivedInvalidation)
 		work.publishRelations()
 		idx.observeIncrementalCatchup("derived", result.DerivedInvalidation.Files)
 		result.derivedWAL = mode.runDerivedPatchLap(mi.graph, func() {

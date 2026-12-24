@@ -113,6 +113,34 @@ func TestParkedCatchupWritesReboundFacts(t *testing.T) {
 	}
 }
 
+// A parent rebind may finish before a catch-up yields the repository lane.
+// Its derived frontier must survive when another mutation finishes that work.
+func TestParkedParentRebindSurvivesLaterSave(t *testing.T) {
+	const base = "export class Base { run() { return 1; } }\n"
+	const old = "export function helper() { return 0; }\n"
+	const newFile = "export const other = 'x';\n"
+	const child = "import { Base } from './old';\nexport class Sub extends Base { run() { return 3; } }\n"
+	f := newCatchupCarryFixtureFor(t, builderRegistry(), map[string]string{
+		"old.ts": base + old, "new.ts": newFile, "sub.ts": child,
+	})
+	f.park(t, "new.ts", newFile+base)
+	_, err := f.idx.resumeCatchup(nil)
+	require.NoError(t, err)
+	hold := f.park(t, "old.ts", old)
+	parked, err := f.idx.resumeCatchup(hold)
+	require.NoError(t, err)
+	require.True(t, parked)
+	path := filepath.Join(f.root, "sub.ts")
+	writeFile(t, path, strings.Replace(child, "'./old'", "'./new'", 1))
+	_, err = f.watcher.batchReindex([]string{path})
+	require.NoError(t, err)
+	var overrides []string
+	for edge := range f.store.EdgesByKind(graph.EdgeOverrides) {
+		overrides = append(overrides, edge.From+" -> "+edge.To)
+	}
+	require.Contains(t, overrides, "repo/sub.ts::Sub.run -> repo/new.ts::Base.run")
+}
+
 // A re-parse evicts the rows derived from a file. A save that changes nothing
 // they are derived from flags none of their passes, so they come back from the
 // state read before the eviction, or by deriving them again when a later save
