@@ -73,18 +73,19 @@ func TestSaveFindsItsEdgesByIndexInAStoreMeasuredWhileSmall(t *testing.T) {
 	for _, c := range []struct{ name, query, seek string }{
 		{"references to the names of a file", references, "edges_by_to (view_gen=? AND to_key=?"},
 		{"removal of a file's incoming edges", incidentEdgesDeleteSQL("to_key", fileKeys, ` AND view_gen = ?`) + ` AND from_key NOT IN (` + fileKeys + `)`, "edges_by_to (view_gen=? AND to_key=?"},
+		{"removal of a file's contract edges", contractOwnerFileEdgesDeleteSQL, "edges_by_file (view_gen=? AND file_key=?"},
 	} {
 		require.Contains(t, planOfUnbound(t, s, c.query), c.seek, c.name)
 		require.Contains(t, planOfUnbound(t, s, edgeIndexHint.ReplaceAllString(c.query, "")), "edges_by_from_line_kind (view_gen=?)", "%s: these statistics must make the planner read the generation", c.name)
 	}
 }
 
-// A bulk window drops the index. A save in it does the same work without it.
+// A bulk window drops both indexes. A save in it does the same work without them.
 func TestSaveGivesTheSameResultWithoutTheEdgeIndexes(t *testing.T) {
 	run := func(drop bool) []string {
 		s := saveEdgeStore(t)
 		if drop {
-			_, err := s.writerDB.Exec(`DROP INDEX edges_by_to`)
+			_, err := s.writerDB.Exec(`DROP INDEX edges_by_to; DROP INDEX edges_by_file`)
 			require.NoError(t, err)
 		}
 		var out []string

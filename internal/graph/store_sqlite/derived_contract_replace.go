@@ -181,8 +181,10 @@ func deleteEdgesIncidentToSetTx(tx *sql.Tx, cte, setName string, cteArgs []any, 
 	var total int64
 	for _, column := range []string{"from_key", "to_key"} {
 		args := append(append([]any(nil), cteArgs...), viewGen)
-		removed, err := countEdgeWrite(tx.Exec(cte+`
-DELETE FROM edges WHERE `+column+` IN (SELECT key FROM symbol_ids WHERE text IN (SELECT id FROM `+setName+`)) AND view_gen = ?`, args...))
+		query := cte + "\n" + incidentEdgesDeleteSQL(column, `SELECT key FROM symbol_ids WHERE text IN (SELECT id FROM `+setName+`)`, ` AND view_gen = ?`)
+		removed, err := countEdgeWrite(readIndexed(query, func(query string) (sql.Result, error) {
+			return tx.Exec(query, args...)
+		}))
 		if err != nil {
 			return total, err
 		}
