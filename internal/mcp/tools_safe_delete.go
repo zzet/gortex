@@ -9,8 +9,11 @@ import (
 	"strings"
 
 	"github.com/mark3labs/mcp-go/mcp"
+	"github.com/zzet/gortex/internal/astquery"
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/indexer"
+	"github.com/zzet/gortex/internal/parser"
+	sitter "github.com/zzet/gortex/internal/parser/tsitter"
 	"github.com/zzet/gortex/internal/pathkey"
 )
 
@@ -36,7 +39,7 @@ import (
 func (s *Server) registerSafeDeleteSymbolTool() {
 	s.addTool(
 		mcp.NewTool("safe_delete_symbol",
-			mcp.WithDescription("Atomically delete a symbol from the file system, with a graph-aware safety gate. Computes referencing edges first (calls / implements / extends / references); if any exist, the delete is REJECTED unless force=true. Default dry_run=true returns the preview without writing — flip dry_run=false to commit. The deleted range covers the symbol body plus any leading doc-comment block. The graph is re-indexed on commit so subsequent queries see the new state. Pass cascade=\"preview\" to also compute the transitive orphan closure (symbols that would become dead code once the target is gone) without deleting them, or cascade=\"apply\" to delete the closure in the same operation. Cross-workspace references and test-only references (unless cascade_into_tests is true) disqualify a candidate from the closure."),
+			mcp.WithDescription("Atomically delete a symbol from the file system, with a graph-aware safety gate. Computes referencing edges first (calls / implements / extends / references); if any exist, the delete is REJECTED unless force=true. Default dry_run=true returns the preview without writing — flip dry_run=false to commit. The deleted range covers the symbol body plus any leading doc-comment block. If it empties a Python block, a `pass` line takes its place (`inserted`). The graph is re-indexed on commit so subsequent queries see the new state. Pass cascade=\"preview\" to also compute the transitive orphan closure (symbols that would become dead code once the target is gone) without deleting them, or cascade=\"apply\" to delete the closure in the same operation. Cross-workspace references and test-only references (unless cascade_into_tests is true) disqualify a candidate from the closure."),
 			mcp.WithString("id", mcp.Description("Symbol ID (e.g. pkg/foo.go::Bar).")),
 			mcp.WithBoolean("dry_run", mcp.Description("When true (default), returns the planned delete without writing. Set false to commit.")),
 			mcp.WithBoolean("force", mcp.Description("Bypass the referencing-edge check. Use when you've already removed every caller in the same change set. Default false.")),
@@ -325,13 +328,8 @@ func (s *Server) handleSafeDeleteSymbol(ctx context.Context, req mcp.CallToolReq
 		result["cascade_truncated"] = cascadeTruncated
 	}
 
-	if dryRun {
-		result["status"] = "preview"
-		return respond(result)
-	}
-
-	// Commit phase. cascadeModeApply expands the work to every entry
-	// in the closure; off / preview only ever touch the target.
+	// cascadeModeApply expands the work to every entry in the closure;
+	// off / preview only ever touch the target.
 	pending := []*pendingDelete{{
 		node:  node,
 		abs:   absPath,
@@ -358,6 +356,19 @@ func (s *Server) handleSafeDeleteSymbol(ctx context.Context, req mcp.CallToolReq
 				end:   0,
 			})
 		}
+	}
+
+	if dryRun {
+		result["status"] = "preview"
+		if _, err := s.planPendingDeletes(ctx, pending, func(n *graph.Node, _ string, content []byte) (int, int, error) {
+			return s.nodeLinesIn(ctx, n, content)
+		}); err != nil {
+			// The preview stands, but the same delete would not commit.
+			result["commit_error"] = err.Error()
+		} else {
+			applyDeleteSpan(result, pending)
+		}
+		return respond(result)
 	}
 
 	// One final union lock covers every source effect. A wait behind another
@@ -490,9 +501,7 @@ func (s *Server) handleSafeDeleteSymbol(ctx context.Context, req mcp.CallToolReq
 		return respond(result)
 	}
 
-	result["start_line"], result["end_line"] = pending[0].start, pending[0].end
-	result["lines_deleted"] = pending[0].end - pending[0].start + 1
-	result["preview"] = pending[0].preview
+	applyDeleteSpan(result, pending)
 
 	// Persist session state and re-index every touched file.
 	sess := s.sessionFor(ctx)
@@ -540,15 +549,47 @@ type pendingDelete struct {
 	start   int
 	end     int
 	preview string
+	// placeholder is the `pass` line written in place of the span when the
+	// deletes take every statement of a Python block. Empty otherwise.
+	placeholder string
 }
 
-// applyPendingDeletes groups pending deletes by absolute file path
+// applyDeleteSpan reports the target's planned span and every placeholder
+// line. An inserted line is numbered like start_line, in the file before the
+// delete.
+func applyDeleteSpan(result map[string]any, pending []*pendingDelete) {
+	target := pending[0]
+	result["start_line"], result["end_line"] = target.start, target.end
+	result["lines_deleted"] = target.end - target.start + 1
+	result["preview"] = target.preview
+	var inserted []map[string]any
+	for _, p := range pending {
+		if p.placeholder != "" {
+			inserted = append(inserted, map[string]any{
+				"file": p.node.FilePath,
+				"line": p.start,
+				"text": strings.TrimSuffix(p.placeholder, "\r"),
+			})
+		}
+	}
+	if inserted != nil {
+		result["inserted"] = inserted
+	}
+}
+
+// plannedFileDelete is one file's part of a delete, before it is written.
+type plannedFileDelete struct {
+	abs     string
+	content []byte
+	members []*pendingDelete
+}
+
+// planPendingDeletes groups pending deletes by absolute file path
 // and applies them in descending line order so earlier deletes do
-// not shift the line numbers of later ones. Each file is read once,
-// rewritten once. Returns the IDs of symbols whose bytes were
-// removed; on first error, the partial list rides alongside the
-// error.
-func (s *Server) applyPendingDeletesHeld(ctx context.Context, pending []*pendingDelete) ([]string, []committedSourceMutation, error) {
+// not shift the line numbers of later ones. Each file is read once.
+// It fills in every member's span, preview and placeholder and writes
+// nothing, so one file that cannot be edited refuses the whole delete.
+func (s *Server) planPendingDeletes(ctx context.Context, pending []*pendingDelete, resolve func(*graph.Node, string, []byte) (int, int, error)) ([]plannedFileDelete, error) {
 	byFile := map[string][]*pendingDelete{}
 	order := []string{}
 	for _, p := range pending {
@@ -558,30 +599,28 @@ func (s *Server) applyPendingDeletesHeld(ctx context.Context, pending []*pending
 		byFile[p.abs] = append(byFile[p.abs], p)
 	}
 
-	deleted := make([]string, 0, len(pending))
-	var writes []committedSourceMutation
+	plans := make([]plannedFileDelete, 0, len(order))
 	for _, abs := range order {
 		bucket := byFile[abs]
 		content, err := s.readFileWithinRepo(ctx, abs)
 		if err != nil {
-			return deleted, writes, fmt.Errorf("could not read %s: %v", abs, err)
+			return nil, fmt.Errorf("could not read %s: %v", abs, err)
 		}
 		// Refuse UTF-16 sources before splicing raw bytes (#846) — this is
 		// the shared delete writer, so cascade targets are covered too.
 		if indexer.LooksUTF16Source(content) {
-			return deleted, writes, refuseUTF16Edit("safe_delete_symbol", abs)
+			return nil, refuseUTF16Edit("safe_delete_symbol", abs)
 		}
 		lines := strings.Split(string(content), "\n")
 		for _, p := range bucket {
-			start, end, err := s.symbolLinesUnderLock(ctx, p.node, abs, content)
+			start, end, err := resolve(p.node, abs, content)
 			if err != nil {
-				return deleted, writes, err
+				return nil, err
 			}
 			resolved := *p.node
 			resolved.StartLine, resolved.EndLine = start, end
 			p.node = &resolved
 			p.start, p.end = expandDeleteRange(p.node, lines)
-			p.preview = strings.Join(lines[p.start-1:p.end], "\n")
 		}
 		// Sort descending so deletions earlier in the file don't
 		// shift the line indexes of later ones.
@@ -595,14 +634,149 @@ func (s *Server) applyPendingDeletesHeld(ctx context.Context, pending []*pending
 		// failure surface clean.
 		for i := 0; i < len(bucket)-1; i++ {
 			if bucket[i].start <= bucket[i+1].end {
-				return deleted, writes, fmt.Errorf("overlapping delete ranges in %s for %s and %s",
+				return nil, fmt.Errorf("overlapping delete ranges in %s for %s and %s",
 					abs, bucket[i].node.ID, bucket[i+1].node.ID)
 			}
 		}
-		for _, p := range bucket {
-			lines = append(lines[:p.start-1], lines[p.end:]...)
+		if parseGateLanguage(abs) == "python" {
+			if err := adjustPythonDeletes(content, lines, bucket); err != nil {
+				return nil, fmt.Errorf("%s: %w", s.repoRelativeForRequest(ctx, abs), err)
+			}
 		}
-		newContent := strings.Join(lines, "\n")
+		for _, p := range bucket {
+			p.preview = strings.Join(lines[p.start-1:p.end], "\n")
+			tail := lines[p.end:]
+			if p.placeholder != "" {
+				tail = append([]string{p.placeholder}, tail...)
+			}
+			lines = append(lines[:p.start-1], tail...)
+		}
+		newContent := []byte(strings.Join(lines, "\n"))
+		if parseGateEnabled() {
+			if gate := s.checkAcknowledgedParseGate(ctx, abs, content, newContent); gate.Blocked {
+				return nil, fmt.Errorf(
+					"parse gate: this delete would introduce %d new %s parse error(s) in %s (was %d, would be %d) and was refused. Make the change with edit_file instead",
+					gate.NewErrors-gate.OldErrors, gate.Language, s.repoRelativeForRequest(ctx, abs), gate.OldErrors, gate.NewErrors)
+			}
+		}
+		plans = append(plans, plannedFileDelete{abs: abs, content: newContent, members: bucket})
+	}
+	return plans, nil
+}
+
+// adjustPythonDeletes covers two breakages of a Python delete that the parse
+// gate cannot see, because the grammar accepts the result.
+//
+// A block that loses every statement while it stays itself, such as the class
+// of an only method, gets a `pass`. Several deletes in one block get a single
+// one, at the first of them.
+//
+// A decorator is outside the lines of its definition. It would stay behind and
+// apply to whatever follows, so that delete is refused.
+func adjustPythonDeletes(content []byte, lines []string, bucket []*pendingDelete) error {
+	lang := astquery.DefaultLanguageResolver("python")
+	if lang == nil {
+		return nil
+	}
+	tree, err := parser.ParseFile(content, lang)
+	if err != nil || tree == nil {
+		return nil // no syntax to go by; the parse gate has the last word
+	}
+	pt := parser.NewParseTree(tree, content, "python")
+	defer pt.Release()
+
+	rows := func(n *sitter.Node) (int, int) {
+		return int(n.StartPoint().Row) + 1, int(n.EndPoint().Row) + 1
+	}
+	coveredBy := func(n *sitter.Node) *pendingDelete {
+		start, end := rows(n)
+		for _, p := range bucket {
+			if p.start <= start && end <= p.end {
+				return p
+			}
+		}
+		return nil
+	}
+	touched := func(n *sitter.Node) bool {
+		start, end := rows(n)
+		for _, p := range bucket {
+			if p.start <= end && start <= p.end {
+				return true
+			}
+		}
+		return false
+	}
+	var walk func(n *sitter.Node) error
+	walk = func(n *sitter.Node) error {
+		if n.Type() == "decorated_definition" {
+			if def := n.ChildByFieldName("definition"); def != nil {
+				if p := coveredBy(def); p != nil {
+					return fmt.Errorf(
+						"%s has a decorator on line %d, which this delete would leave behind for the next definition. Remove both with edit_file instead",
+						p.node.ID, int(n.StartPoint().Row)+1)
+				}
+			}
+		}
+		var first *pendingDelete
+		emptied := n.Type() == "block"
+		for i := 0; i < int(n.NamedChildCount()); i++ {
+			child := n.NamedChild(i)
+			if child.Type() == "comment" {
+				continue
+			}
+			// A block goes with its statement. One that lies in a deleted
+			// span while its statement does not is a block to look at.
+			var p *pendingDelete
+			if child.Type() != "block" {
+				p = coveredBy(child)
+			}
+			if p == nil {
+				emptied = false
+				if touched(child) {
+					if err := walk(child); err != nil {
+						return err
+					}
+				}
+			} else if first == nil {
+				first = p
+			}
+		}
+		if !emptied || first == nil {
+			return nil
+		}
+		def := lines[first.node.StartLine-1]
+		first.placeholder = def[:len(def)-len(strings.TrimLeft(def, " \t"))] + "pass"
+		if strings.HasSuffix(def, "\r") {
+			first.placeholder += "\r"
+		}
+		// Keep the blank line after the method: it now follows the `pass`.
+		if first.end > first.node.EndLine {
+			first.end = first.node.EndLine
+		}
+		return nil
+	}
+	root := pt.Tree().RootNode()
+	if root == nil {
+		return nil
+	}
+	return walk(root)
+}
+
+// applyPendingDeletesHeld plans every file under the held path set and
+// then rewrites each once. Returns the IDs of symbols whose bytes were
+// removed; on first error, the partial list rides alongside the
+// error.
+func (s *Server) applyPendingDeletesHeld(ctx context.Context, pending []*pendingDelete) ([]string, []committedSourceMutation, error) {
+	deleted := make([]string, 0, len(pending))
+	var writes []committedSourceMutation
+	plans, err := s.planPendingDeletes(ctx, pending, func(n *graph.Node, abs string, content []byte) (int, int, error) {
+		return s.symbolLinesUnderLock(ctx, n, abs, content)
+	})
+	if err != nil {
+		return deleted, writes, err
+	}
+	for _, plan := range plans {
+		abs := plan.abs
 		// The UTF-16 refusal above is the early, per-file UX; the commit
 		// funnels through commitFileMutation so safe_delete shares the
 		// cancellation gate, the atomic rename, and the mutation receipt
@@ -616,12 +790,12 @@ func (s *Server) applyPendingDeletesHeld(ctx context.Context, pending []*pending
 		if info, err := os.Stat(abs); err == nil {
 			perm = info.Mode().Perm()
 		}
-		commit, werr := s.commitFileMutation(ctx, "safe_delete_symbol", "", "", rel, abs, []byte(newContent), perm)
+		commit, werr := s.commitFileMutation(ctx, "safe_delete_symbol", "", "", rel, abs, plan.content, perm)
 		if werr != nil {
 			return deleted, writes, fmt.Errorf("could not write %s: %v", abs, werr)
 		}
 		writes = append(writes, captureCommittedSourceMutation(ctx, abs, commit))
-		for _, p := range bucket {
+		for _, p := range plan.members {
 			deleted = append(deleted, p.node.ID)
 		}
 	}
