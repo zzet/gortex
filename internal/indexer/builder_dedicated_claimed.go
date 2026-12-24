@@ -912,8 +912,10 @@ func (b *SparseGenerationBuilder) claimedBaseCopyPlan(
 		return false, none, "generation zero indexed a dirty working tree"
 	case state.ExtractorVersions == "" || extractorVersions == "":
 		return false, none, "generation zero recorded no extractor versions"
-	case state.ExtractorVersions != extractorVersions && !b.claimedContractCopyPolicy(ctx, state, extractorVersions):
-		return false, none, "generation zero was indexed by different extractor versions"
+	case state.ExtractorVersions != extractorVersions:
+		if refusal := b.claimedContractCopyRefusal(ctx, state, extractorVersions); refusal != "" {
+			return false, none, refusal
+		}
 	}
 	// A cut-short replacement, or a resolve or contract pass that never
 	// ran, leaves a freshness row that does not describe generation zero's
