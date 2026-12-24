@@ -584,7 +584,7 @@ func TestIndexCancelledInsideAPostResolvePassIsRepairedByARestart(t *testing.T) 
 	}
 	_, counted, err := run(t, 0)
 	require.NoError(t, err)
-	const dataflow = "materializeDataflowParamsLoggedContext"
+	const dataflow = "liftDataflowParams"
 	lifted := func(store graph.Store) int {
 		n := 0
 		for e := range store.EdgesByKind(graph.EdgeArgOf) {

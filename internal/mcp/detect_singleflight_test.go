@@ -186,7 +186,7 @@ func TestDetectSingleFlightScopeIsolation(t *testing.T) {
 		flights := &f.server.detectFlights
 		started := flights.started.Load()
 		compare := startDetect(f.server, context.Background(), map[string]any{"scope": "compare"})
-		all := startDetect(f.server, context.Background(), map[string]any{"scope": "all"})
+		all := startDetect(f.server, context.Background(), map[string]any{"scope": "all", "base_ref": ""})
 		waitUntil(t, "both walks", func() bool { return held.walks.Load() == 2 })
 		close(held.release)
 		for scope, ch := range map[string]<-chan detectCall{"compare": compare, "all": all} {
