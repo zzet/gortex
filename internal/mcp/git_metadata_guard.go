@@ -38,18 +38,30 @@ var errAgentConfigMutation = errors.New("agent or editor configuration is not wr
 // An agent session without a cwd (an HTTP client that sent no cwd header) is
 // still guarded: the target's own enclosing .git entries anchor the check.
 func guardGitMetadataMutation(ctx context.Context, path string) error {
+	return guardGitMetadataMutationWalk(ctx, path, nil)
+}
+
+// guardGitMetadataMutationWalk shares Git pointer and referenced-config
+// discovery across one read-only authorization pass. The walk is discarded
+// before any payload I/O; each write, retry and new proof starts a fresh one.
+func guardGitMetadataMutationWalk(ctx context.Context, path string, walk *gitMetadataWalk) error {
 	if path == "" || IsOperatorRole(ctx) {
 		return nil
 	}
+	target := resolveWriteGuardPath(path)
+	target.walk = walk
+	return guardResolvedWriteTarget(ctx, path, target)
+}
+
+func guardResolvedWriteTarget(ctx context.Context, path string, target writeGuardPath) error {
 	// The session's own checkout is an anchor too: a linked worktree's gitdir
 	// and common dir live outside the worktree, so walking up from the target
 	// alone cannot find the .git file that names them.
-	target := resolveWriteGuardPath(path)
 	cwd := SessionCWDFromContext(ctx)
 	var anchorBuf [2]string
 	anchors := anchorBuf[:0]
 	for _, anchor := range [...]string{cwd, requestViewPathRoot(ctx).root} {
-		if anchor != "" {
+		if anchor != "" && !slices.Contains(anchors, anchor) {
 			anchors = append(anchors, anchor)
 		}
 	}
@@ -115,12 +127,96 @@ func (s *Server) withGuardRepoRoots(ctx context.Context) context.Context {
 // writeGuardPath is shared only inside one authorization check. The final
 // write guard samples the filesystem again after admission and locking.
 type writeGuardPath struct {
-	clean, resolved, lenient string
+	clean, resolved, lenient, entry string
+	walk                            *gitMetadataWalk
+}
+
+// A read-only authorization pass may cover sibling files. Walk the Git
+// pointers and referenced configs once for identical resolved start directories,
+// and reuse the per-pass directory and guard-root observations. Discard the
+// walk before hashing any payload or doing any writes; a new proof starts a
+// fresh walk.
+type gitMetadataWalk struct {
+	dirs, pointed []string
+	gitDirs       map[string]bool
+	trackedRoots  []string
+	trackedReady  bool
+	guardRoots    []string
+	guardKnown    bool
+	guardReady    bool
+	configDir     string
+	configRoots   []string
+	configReady   bool
+	configInfo    os.FileInfo
+	configDirs    map[string]bool
+}
+
+func (w *gitMetadataWalk) targets(dirs []string) []string {
+	if w == nil {
+		return gitDirPointerTargets(dirs)
+	}
+	if !slices.Equal(w.dirs, dirs) {
+		w.dirs = append(w.dirs[:0], dirs...)
+		w.pointed = gitDirPointerTargets(dirs)
+	}
+	return w.pointed
+}
+
+func (w *gitMetadataWalk) underGitDirectory(p string) bool {
+	for dir := p; ; dir = filepath.Dir(dir) {
+		if w.isGitDirectory(dir) {
+			return true
+		}
+		if parent := filepath.Dir(dir); parent == dir {
+			return false
+		}
+	}
+}
+
+func (w *gitMetadataWalk) isGitDirectory(dir string) bool {
+	if w == nil {
+		return isGitDirectory(dir)
+	}
+	if v, ok := w.gitDirs[dir]; ok {
+		return v
+	}
+	v := isGitDirectory(dir)
+	if w.gitDirs == nil {
+		w.gitDirs = make(map[string]bool)
+	}
+	w.gitDirs[dir] = v
+	return v
+}
+
+func (w *gitMetadataWalk) userConfigRoots() (string, []string) {
+	if w != nil && w.configReady {
+		return w.configDir, w.configRoots
+	}
+	dir := platform.ConfigDir()
+	var roots []string
+	if strings.TrimSpace(dir) != "" {
+		clean := filepath.Clean(dir)
+		roots = []string{clean, resolveLinksLenient(clean)}
+	}
+	if w != nil {
+		w.configDir, w.configRoots, w.configReady = dir, roots, true
+	}
+	return dir, roots
 }
 
 func resolveWriteGuardPath(path string) writeGuardPath {
 	clean := filepath.Clean(path)
-	return writeGuardPath{clean, resolveNearestExistingAncestor(clean), resolveLinksLenient(clean)}
+	if filepath.IsAbs(clean) {
+		if resolved, ok := pathkey.EvalSymlinksPlain(clean); ok && resolved == clean && clean == path {
+			return writeGuardPath{clean: clean, resolved: clean, lenient: clean, entry: clean}
+		}
+	}
+	return writeGuardPath{
+		clean:    clean,
+		resolved: resolveNearestExistingAncestor(clean),
+		lenient:  resolveLinksLenient(clean),
+		entry:    filepath.Join(resolveNearestExistingAncestor(filepath.Dir(clean)), filepath.Base(clean)),
+	}
 }
 
 func (p writeGuardPath) appendSpellings(dst []string) []string {
@@ -135,12 +231,21 @@ func (p writeGuardPath) appendSpellings(dst []string) []string {
 // guardRepoRootsFor returns the tracked roots that contain path, as spelled
 // or symlink-resolved.
 func guardRepoRootsFor(ctx context.Context, path writeGuardPath) []string {
-	roots, _ := ctx.Value(guardRootsCtxKey{}).(func() []string)
-	if roots == nil {
+	lookup, _ := ctx.Value(guardRootsCtxKey{}).(func() []string)
+	if lookup == nil {
 		return nil
 	}
+	var roots []string
+	if path.walk != nil && path.walk.trackedReady {
+		roots = path.walk.trackedRoots
+	} else {
+		roots = lookup()
+		if path.walk != nil {
+			path.walk.trackedRoots, path.walk.trackedReady = roots, true
+		}
+	}
 	var out []string
-	for _, root := range roots() {
+	for _, root := range roots {
 		if pathContainedIn(path.clean, root) || pathContainedIn(path.resolved, root) {
 			out = append(out, root)
 		}
@@ -164,9 +269,8 @@ func gitMetadataTarget(path writeGuardPath, anchors ...string) (string, bool) {
 	clean := path.clean
 	candidateBuf := [4]string{clean}
 	candidates := candidateBuf[:1]
-	entry := filepath.Join(resolveNearestExistingAncestor(filepath.Dir(clean)), filepath.Base(clean))
-	if entry != clean {
-		candidates = append(candidates, entry)
+	if path.entry != clean {
+		candidates = append(candidates, path.entry)
 	}
 	candidates = path.appendSpellings(candidates)
 	var dirBuf [6]string
@@ -175,13 +279,15 @@ func gitMetadataTarget(path writeGuardPath, anchors ...string) (string, bool) {
 		dirs = append(dirs, filepath.Dir(c))
 	}
 	for _, anchor := range anchors {
-		if anchor != "" && filepath.IsAbs(anchor) {
+		// The entry spelling already resolved this exact parent. Other
+		// anchors, including aliases into a different checkout, still walk.
+		if anchor != "" && filepath.IsAbs(anchor) && (path.entry != clean || anchor != filepath.Dir(clean)) {
 			dirs = append(dirs, resolveNearestExistingAncestor(anchor))
 		}
 	}
-	pointed := gitDirPointerTargets(dirs)
+	pointed := path.walk.targets(dirs)
 	for _, c := range candidates {
-		if hasGitComponent(c) || underGitDirectory(c) || completesGitDirectory(c) {
+		if hasGitComponent(c) || path.walk.underGitDirectory(c) || completesGitDirectory(c) {
 			return c, true
 		}
 		for _, dir := range pointed {
@@ -264,18 +370,6 @@ func gitDirPointerTargets(dirs []string) []string {
 	return out
 }
 
-// underGitDirectory reports whether p or any ancestor is a Git directory.
-func underGitDirectory(p string) bool {
-	for dir := p; ; dir = filepath.Dir(dir) {
-		if isGitDirectory(dir) {
-			return true
-		}
-		if parent := filepath.Dir(dir); parent == dir {
-			return false
-		}
-	}
-}
-
 // isGitDirectory reports a directory git would treat as a Git directory, or
 // one partway to becoming one: a HEAD file next to objects/, refs/, a
 // commondir file or a config file. git itself needs HEAD plus objects/ and
@@ -346,6 +440,10 @@ func isDir(p string) bool {
 // against the link's directory; resolution gives up after 40 links.
 func resolveLinksLenient(p string) string {
 	p = filepath.Clean(p)
+	// An existing link-free path stops the walk below at its first step.
+	if pathkey.NoSymlinks(p) {
+		return p
+	}
 	for hops := 0; hops < 40; hops++ {
 		next, followed := followFirstLink(p)
 		if !followed {
@@ -441,6 +539,8 @@ func readFirstLine(path string) (string, bool) {
 	}
 	defer f.Close()
 	sc := bufio.NewScanner(f)
+	// .git and commondir are typically single short pointer lines.
+	sc.Buffer(make([]byte, 256), bufio.MaxScanTokenSize)
 	if !sc.Scan() {
 		return "", false
 	}
@@ -465,11 +565,10 @@ func mutationLockError(op string, err error) string {
 // the filesystem usually is (macOS, Windows) — and by identity: any existing
 // ancestor that is the config directory itself, however it is reached.
 func userConfigTarget(path writeGuardPath) (string, bool) {
-	dir := platform.ConfigDir()
+	dir, roots := path.walk.userConfigRoots()
 	if strings.TrimSpace(dir) == "" {
 		return "", false
 	}
-	roots := []string{filepath.Clean(dir), resolveLinksLenient(filepath.Clean(dir))}
 	var candidateBuf [3]string
 	cands := path.appendSpellings(candidateBuf[:0])
 	for _, c := range cands {
@@ -479,13 +578,35 @@ func userConfigTarget(path writeGuardPath) (string, bool) {
 			}
 		}
 	}
+	if matched, decided := userConfigCanonicalTarget(cands, dir); decided {
+		if matched != "" {
+			return matched, true
+		}
+		return "", false
+	}
 	dirInfo, err := os.Stat(dir)
 	if err != nil {
 		return "", false
 	}
+	walk := path.walk
+	if walk != nil && (walk.configInfo == nil || !os.SameFile(walk.configInfo, dirInfo)) {
+		walk.configInfo, walk.configDirs = dirInfo, make(map[string]bool)
+	}
 	for _, c := range cands {
 		for d := c; ; {
-			if fi, err := os.Stat(d); err == nil && os.SameFile(fi, dirInfo) {
+			matched, cached := false, false
+			if walk != nil {
+				matched, cached = walk.configDirs[d]
+			}
+			if !cached {
+				if fi, err := os.Stat(d); err == nil && os.SameFile(fi, dirInfo) {
+					matched = true
+				}
+				if walk != nil {
+					walk.configDirs[d] = matched
+				}
+			}
+			if matched {
 				return c, true
 			}
 			parent := filepath.Dir(d)

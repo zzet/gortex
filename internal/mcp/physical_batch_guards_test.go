@@ -16,12 +16,23 @@ import (
 	"github.com/zzet/gortex/internal/agents"
 )
 
+func TestPhysicalBatchPublishesChainedSymbolicHead(t *testing.T) {
+	f := newWorktreeBatchFixture(t)
+	branch := checkoutMutationGit(t, f.worktree, "symbolic-ref", "HEAD")
+	checkoutMutationGit(t, f.worktree, "symbolic-ref", "refs/heads/alias", branch)
+	checkoutMutationGit(t, f.worktree, "symbolic-ref", "HEAD", "refs/heads/alias")
+	result := f.facade(t, f.worktree, "edit", worktreeBatchArgs(worktreeBatchChanges("New"), physicalTestID))
+	payload := awaitWorktreeBatch(t, f, f.worktree, f.worktree, result)
+	require.Equal(t, "committed", payload["disk_status"])
+	requireWorktreeBatchFile(t, f.worktree, "edit.go", "package repo\n\nfunc BatchChanged() {}\n", 0o600)
+}
+
 func TestPhysicalBatchChecksEntireSetBeforeWriting(t *testing.T) {
 	for _, at := range []string{"prepared", "after_prepare", "authorized"} {
 		t.Run(at, func(t *testing.T) {
 			f := newWorktreeBatchFixture(t)
 			defer freezePhysicalBatchRoute(t, f, "active")()
-			ctx, _ := physicalBatchSelection(t, f)
+			f.srv.ToolCallTimeout = -1 // execute the injection on this test goroutine
 			// The transaction installs caller.go before edit.go. Altering the
 			// last file must stop the first rename, not trigger a late rollback.
 			var effects []string
@@ -33,9 +44,16 @@ func TestPhysicalBatchChecksEntireSetBeforeWriting(t *testing.T) {
 					effects = append(effects, path)
 				}
 			}}
-			result := runPhysicalChanges(t, f, ctx, worktreeBatchChanges("New"))
-			require.NotEqual(t, "committed", result.Status)
-			require.Equal(t, "not_started", result.GraphStatus)
+			result := f.facade(t, f.worktree, "edit", worktreeBatchArgs(worktreeBatchChanges("New"), physicalTestID))
+			payload := lifecycleResultPayload(t, result)
+			if at == "authorized" {
+				require.Equal(t, "recovery_conflict", payload["status"])
+				require.Equal(t, "conflict", payload["disk_status"])
+			} else {
+				require.Equal(t, "aborted", payload["status"])
+				require.Equal(t, "unchanged", payload["disk_status"])
+			}
+			require.Equal(t, "not_started", payload["graph_status"])
 			require.Empty(t, effects)
 			requireNoPhysicalStages(t, f.worktree)
 			requireWorktreeBatchFile(t, f.worktree, "edit.go", "user save", 0o600)
@@ -45,6 +63,90 @@ func TestPhysicalBatchChecksEntireSetBeforeWriting(t *testing.T) {
 				require.NoError(t, err)
 				require.True(t, found)
 				require.Positive(t, route.DirtyGenerationID)
+			}
+		})
+	}
+}
+
+func TestPhysicalBatchRechecksSiblingGitProtection(t *testing.T) {
+	for _, at := range []string{"staged", "authorized"} {
+		t.Run(at, func(t *testing.T) {
+			f := newWorktreeBatchFixture(t)
+			defer freezePhysicalBatchRoute(t, f, "active")()
+			f.srv.ToolCallTimeout = -1
+			var filled, replaced []string
+			f.srv.batchDurabilityOverride = &batchDurabilityOps{physicalStep: func(step, path string) {
+				switch step {
+				case "staged":
+					filled = append(filled, filepath.Base(path))
+				case "replaced":
+					replaced = append(replaced, path)
+				}
+				if step == at && (step != "staged" || len(filled) == 1) {
+					// Both files have the same parent and config. Only the
+					// second leaf becomes protected, never caller.go.
+					checkoutMutationGit(t, f.worktree, "config", "core.hooksPath", "edit.go")
+				}
+			}}
+			result := f.facade(t, f.worktree, "edit", worktreeBatchArgs(worktreeBatchChanges("New"), physicalTestID))
+			payload := lifecycleResultPayload(t, result)
+			require.Empty(t, replaced, "refuse the entire set before the first rename")
+			if at == "staged" {
+				require.Equal(t, []string{"caller.go"}, filled, "the second reservation must not receive payload bytes")
+				require.Equal(t, "aborted", payload["status"])
+				require.Equal(t, "unchanged", payload["disk_status"])
+			} else {
+				require.Equal(t, "recovery_conflict", payload["status"])
+			}
+			requireWorktreeBatchOriginals(t, f)
+		})
+	}
+}
+
+func TestPhysicalBatchRechecksGitProtectionBeforeFillAndAuthorization(t *testing.T) {
+	for _, at := range []string{"reserved", "prepared", "after_prepare", "authorized"} {
+		t.Run(at, func(t *testing.T) {
+			f := newWorktreeBatchFixture(t)
+			defer freezePhysicalBatchRoute(t, f, "active")()
+			f.srv.ToolCallTimeout = -1
+			// Only the last target becomes protected. A check at its rename
+			// would be too late to leave caller.go untouched.
+			dir := filepath.Join(f.worktree, "z")
+			require.NoError(t, os.Mkdir(dir, 0o755))
+			const original = "package repo\n\nfunc New() {}\n"
+			require.NoError(t, os.WriteFile(filepath.Join(dir, "edit.go"), []byte(original), 0o600))
+			changes := worktreeBatchChanges("New")
+			changes[0].(map[string]any)["path"] = "repo/z/edit.go"
+			var protected, replaced bool
+			f.srv.batchDurabilityOverride = &batchDurabilityOps{physicalStep: func(step, path string) {
+				if step == at {
+					checkoutMutationGit(t, f.worktree, "config", "core.hooksPath", "z")
+					protected = true
+				}
+				if step == "replaced" {
+					replaced = true
+				}
+			}}
+			result := f.facade(t, f.worktree, "edit", worktreeBatchArgs(changes, physicalTestID))
+			payload := lifecycleResultPayload(t, result)
+			require.True(t, protected)
+			require.False(t, replaced, "replaced a target before refusing the batch")
+			if at == "authorized" {
+				require.Equal(t, "recovery_conflict", payload["status"])
+			} else {
+				require.Equal(t, "aborted", payload["status"])
+				require.Equal(t, "unchanged", payload["disk_status"])
+			}
+			requireWorktreeBatchOriginals(t, f)
+			requireWorktreeBatchFile(t, dir, "edit.go", original, 0o600)
+			if at == "reserved" {
+				// Cleanup cannot remove a stage inside the protected directory.
+				// No batch bytes may have been written into the reservation.
+				for _, name := range physicalStageNames(t, dir) {
+					data, err := os.ReadFile(filepath.Join(dir, name))
+					require.NoError(t, err)
+					require.Empty(t, data)
+				}
 			}
 		})
 	}

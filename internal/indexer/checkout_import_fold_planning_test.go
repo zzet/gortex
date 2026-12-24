@@ -74,6 +74,7 @@ func TestImportFoldPlanningRestoresFallbackAndDeclineOwnership(t *testing.T) {
 					return ctx, err
 				},
 			}
+			lane.resumeFlip = func(ctx context.Context) (context.Context, error) { return lane.resume(ctx, false) }
 			ctx = context.WithValue(ctx, importBuildLaneKey{}, lane)
 			entered := false
 			c.importFoldPlanningBarrier = func(context.Context) {
@@ -96,24 +97,25 @@ func TestImportFoldPlanningRestoresFallbackAndDeclineOwnership(t *testing.T) {
 			if !entered {
 				t.Fatal("fold preparation barrier was not reached")
 			}
-			wantResumed := 1
-			if mode == "mutable_ancestry" {
-				// The fallback reacquires for payload mutation, again after
-				// off-lane prewarm, then restores caller ownership after the
-				// retained publication tail is released.
-				wantResumed = 3
+			wantResumed, wantActive := 1, true
+			switch mode {
+			case "mutable_ancestry":
+				// The fallback reacquires for payload mutation and again for
+				// the route flip after the off-lane prewarm. The routed fold
+				// leaves nothing to write, so the lane stays released.
+				wantResumed, wantActive = 2, false
+			case "cancelled", "reentry_failure":
+				wantResumed, wantActive = 0, false
 			}
-			if mode == "cancelled" || mode == "reentry_failure" {
-				wantResumed = 0
-			}
-			if resumed != wantResumed || c.gate.Stats().Active != (wantResumed != 0) {
-				t.Fatalf("resumed=%d active=%v, want %d", resumed, c.gate.Stats().Active, wantResumed)
+			if resumed != wantResumed || c.gate.Stats().Active != wantActive {
+				t.Fatalf("resumed=%d active=%v, want %d/%v", resumed, c.gate.Stats().Active, wantResumed, wantActive)
 			}
 			if mode == "reentry_failure" {
-				// The optional fold reports no further payload write. Its slot
-				// caller's final resume must still propagate refused admission.
+				// The optional fold reports no further payload write. The lane
+				// stays detached, so a later write must still ask for it and
+				// see the refusal.
 				if _, err := resumeImportBuildLane(ctx, false); !errors.Is(err, admissionErr) {
-					t.Fatalf("final slot admission returned %v, want %v", err, admissionErr)
+					t.Fatalf("later admission returned %v, want %v", err, admissionErr)
 				}
 			}
 			if c.leases.Held() != heldBefore {

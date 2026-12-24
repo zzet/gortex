@@ -243,6 +243,19 @@ func classifyViewPath(prefixes []string, view viewPathRoot, cwd, primaryRoot, ra
 		}
 		return classifiedViewPath{kind: viewPathEscaped}
 	}
+	var shadowed func(string) bool
+	if statGuard {
+		shadowed = func(first string) bool {
+			_, err := os.Lstat(filepath.Join(view.root, first))
+			return !errors.Is(err, os.ErrNotExist)
+		}
+	}
+	return classifyRelativeViewPath(prefixes, view, cwd, primaryRoot, raw, allowExact, shadowed)
+}
+
+// A real top-level entry, including a dangling link, takes precedence over
+// a worktree alias. Physical batches must probe it through their pinned root.
+func classifyRelativeViewPath(prefixes []string, view viewPathRoot, cwd, primaryRoot, raw string, allowExact bool, shadowed func(string) bool) classifiedViewPath {
 	norm := strings.ReplaceAll(strings.TrimSpace(raw), "\\", "/")
 	for strings.Contains(norm, "//") {
 		norm = strings.ReplaceAll(norm, "//", "/")
@@ -263,11 +276,9 @@ func classifyViewPath(prefixes []string, view viewPathRoot, cwd, primaryRoot, ra
 			if !matched {
 				continue
 			}
-			if statGuard {
-				// A real top-level entry wins even for new files below a
-				// nested alias. Do not follow a dangling link and mistake it for absence.
+			if shadowed != nil {
 				first, _, _ := strings.Cut(cand, "/")
-				if _, err := os.Lstat(filepath.Join(view.root, first)); !errors.Is(err, os.ErrNotExist) {
+				if shadowed(first) {
 					continue
 				}
 			}

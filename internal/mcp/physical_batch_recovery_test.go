@@ -14,6 +14,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.uber.org/zap"
 
+	"github.com/zzet/gortex/internal/config"
 	"github.com/zzet/gortex/internal/query"
 )
 
@@ -47,19 +48,23 @@ func runPhysicalChanges(t *testing.T, f *realCheckoutMutationFixture, ctx contex
 
 func interruptPhysicalBatch(t *testing.T, f *realCheckoutMutationFixture, changes []any, step string, occurrence int) batchTransactionReceipt {
 	t.Helper()
-	ctx, _ := physicalBatchSelection(t, f)
 	f.srv.batchDurabilityOverride = &batchDurabilityOps{physicalStep: func(at, _ string) {
 		if at == step {
 			occurrence--
 			if occurrence == 0 {
-				panic(step)
+				panic("interrupt at " + step)
 			}
 		}
 	}}
-	require.PanicsWithValue(t, step, func() { runPhysicalChanges(t, f, ctx, changes) })
-	journal, found, err := readBatchManifest(physicalTestID)
+	// The registered handler catches the injected panic. Check the exact cut,
+	// not just a tool error: a route refusal must not satisfy a crash test.
+	result := f.facade(t, f.worktree, "edit", worktreeBatchArgs(changes, physicalTestID))
+	require.True(t, result.IsError)
+	require.Contains(t, viewResultText(t, result), "interrupt at "+step)
+	journal, physical, found, err := readBatchJournal(physicalTestID)
 	require.NoError(t, err)
 	require.True(t, found)
+	require.NotNil(t, physical)
 	return journal
 }
 
@@ -169,6 +174,137 @@ func TestPhysicalBatchRestartMatrix(t *testing.T) {
 	}
 }
 
+// A real batch ticket can disappear with its server. The first status call
+// must not recreate it or borrow a live file projection from the old server.
+func TestPhysicalBatchPublicTicketRecovery(t *testing.T) {
+	f := newWorktreeBatchFixture(t)
+	open := freezePhysicalBatchRoute(t, f, "cold")
+	defer open()
+	t.Setenv("GORTEX_TOOLS", "full")
+	legacy := restartPhysicalBatch(t, f)
+	legacy.srv.editAckMode = config.EditAckFull
+	changes := worktreeBatchChanges("New")
+	result := legacy.facade(t, f.worktree, "batch_edit", map[string]any{
+		"edits": changes, "transaction_id": physicalTestID, "commit_evidence": "v2",
+	})
+	ack := lifecycleResultPayload(t, result)
+	require.Equal(t, "committed", ack["disk_status"])
+	require.Equal(t, "pending", ack["graph_status"])
+	require.NotNil(t, result.Meta)
+	require.Contains(t, result.Meta.AdditionalFields, batchHandoffMeta)
+	checkViews := func(payload map[string]any, exact bool) {
+		t.Helper()
+		views := payload["file_views"].([]any)
+		require.Len(t, views, 2)
+		for _, raw := range views {
+			file := raw.(map[string]any)
+			data, err := os.ReadFile(file["path"].(string))
+			require.NoError(t, err)
+			require.Equal(t, digestBatchBytes(data), file["content_sha256"])
+			require.Equal(t, exact, file["readback_exact"], "%+v", file)
+		}
+	}
+	checkViews(ack, true)
+	legacy.srv.DrainBackground()
+
+	t.Setenv("GORTEX_TOOLS", "facade-v1")
+	fresh := restartPhysicalBatch(t, f)
+	fresh.srv.batchDurabilityOverride = &batchDurabilityOps{physicalStep: func(step, _ string) {
+		if step == "before_replace" || step == "before_restore" {
+			t.Errorf("publication replay attempted a source write: %s", step)
+		}
+	}}
+	lookup := map[string]any{"operation": "receipt", "options": map[string]any{"transaction_id": physicalTestID}}
+	status := lifecycleResultPayload(t, fresh.facade(t, f.worktree, "change", lookup))
+	require.Equal(t, "committed", status["disk_status"])
+	require.Equal(t, "untracked", status["graph_status"])
+	checkViews(status, false)
+	_, registered := fresh.srv.batchTransactions.Load(physicalTestID)
+	require.False(t, registered, "status acquired transaction ownership")
+
+	fresh.srv.lifecycle = nil
+	unavailable := replayPhysicalChanges(t, fresh, changes, "v2")
+	require.Equal(t, "committed", unavailable["disk_status"])
+	require.Contains(t, unavailable["error"], "coordinator")
+	fresh.srv.lifecycle = f.srv.lifecycle
+	resumed := replayPhysicalChanges(t, fresh, changes, "v2")
+	require.Equal(t, "pending", resumed["graph_status"])
+	checkViews(resumed, false)
+	files := resumed["files"].([]any)
+	require.Len(t, files, 2)
+	ticket := files[0].(map[string]any)["reindex_receipt"]
+	require.NotEmpty(t, ticket)
+	require.Equal(t, ticket, files[1].(map[string]any)["reindex_receipt"])
+	require.NotEqual(t, ack["files"].([]any)[0].(map[string]any)["reindex_receipt"], ticket)
+	open()
+	require.Eventually(t, func() bool {
+		return worktreeBatchStatus(t, fresh, f.worktree, f.worktree, physicalTestID)["graph_status"] == "fresh"
+	}, 15*time.Second, 20*time.Millisecond)
+	requireWorktreeBatchGraph(t, fresh, f.worktree, f.worktree, "repo/edit.go::BatchChanged", "repo/caller.go::BatchCaller")
+}
+
+func TestPhysicalBatchPublicPublicationFence(t *testing.T) {
+	for _, change := range []string{"unrelated", "member", "head"} {
+		t.Run(change, func(t *testing.T) {
+			f := newWorktreeBatchFixture(t)
+			open := freezePhysicalBatchRoute(t, f, "active")
+			defer open()
+			changes := worktreeBatchChanges("New")
+			// These files have no Go declarations, but they are members of
+			// the same disk transaction and the same publication proof.
+			for i := range 8 {
+				name := fmt.Sprintf("notes%d.txt", i)
+				require.NoError(t, os.WriteFile(filepath.Join(f.worktree, name), []byte("before"), 0o600))
+				changes = append(changes, map[string]any{"path": "repo/" + name, "old_string": "before", "new_string": "after"})
+			}
+			args := map[string]any{"operation": "batch", "changes": changes}
+			ack := lifecycleResultPayload(t, f.facade(t, f.worktree, "edit", args))
+			id := ack["transaction_id"].(string)
+			require.NotEmpty(t, id)
+			require.Equal(t, "committed", ack["disk_status"])
+			require.Equal(t, "pending", ack["graph_status"])
+			files := ack["files"].([]any)
+			require.Len(t, files, len(changes))
+			ticket := files[0].(map[string]any)["reindex_receipt"]
+			require.NotEmpty(t, ticket)
+			for _, file := range files {
+				require.Equal(t, ticket, file.(map[string]any)["reindex_receipt"])
+			}
+			want := "failed"
+			switch change {
+			case "unrelated":
+				want = "fresh"
+				require.NoError(t, os.WriteFile(filepath.Join(f.worktree, "other.go"), []byte("package repo\n"), 0o600))
+			case "member":
+				require.NoError(t, os.WriteFile(filepath.Join(f.worktree, "notes7.txt"), []byte("editor"), 0o600))
+			case "head":
+				checkoutMutationGit(t, f.worktree, "commit", "--allow-empty", "-m", "advance HEAD")
+			}
+			open()
+			var status map[string]any
+			require.Eventually(t, func() bool {
+				status = worktreeBatchStatus(t, f, f.worktree, f.worktree, id)
+				return status["graph_status"] != "pending"
+			}, 15*time.Second, 20*time.Millisecond)
+			require.Equal(t, want, status["graph_status"], "%+v", status)
+			require.Equal(t, "committed", status["disk_status"])
+			if change == "unrelated" {
+				requireWorktreeBatchFile(t, f.worktree, "other.go", "package repo\n", 0o600)
+			}
+			for i := range 8 {
+				content := "after"
+				if change == "member" && i == 7 {
+					content = "editor"
+				}
+				requireWorktreeBatchFile(t, f.worktree, fmt.Sprintf("notes%d.txt", i), content, 0o600)
+			}
+			requireWorktreeBatchFile(t, f.worktree, "edit.go", "package repo\n\nfunc BatchChanged() {}\n", 0o600)
+			requireWorktreeBatchFile(t, f.primary, "edit.go", "package repo\n\nfunc Old() {}\n", 0o600)
+			requireNoPhysicalStages(t, f.worktree)
+		})
+	}
+}
+
 func TestPhysicalBatchInterruptedRollbackSyncsAllDirectories(t *testing.T) {
 	for _, stop := range []struct {
 		step  string
@@ -199,12 +335,9 @@ func TestPhysicalBatchInterruptedRollbackSyncsAllDirectories(t *testing.T) {
 					panic(stop.step)
 				}
 			}}
-			edits, err := parseBatchEdits(changes)
-			require.NoError(t, err)
-			ctx, _ := physicalBatchSelection(t, first)
-			require.PanicsWithValue(t, stop.step, func() {
-				_, _ = first.srv.runBatchTransaction(ctx, edits, physicalTestID)
-			})
+			interrupted := first.facade(t, first.worktree, "edit", worktreeBatchArgs(changes, physicalTestID))
+			require.True(t, interrupted.IsError)
+			require.Contains(t, viewResultText(t, interrupted), stop.step)
 			for _, file := range journal.Files {
 				_, err := readBatchBackup(journal, file)
 				require.NoError(t, err)
