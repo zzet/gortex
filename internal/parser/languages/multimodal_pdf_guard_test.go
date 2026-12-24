@@ -84,8 +84,6 @@ func (spaces) Read(p []byte) (int, error) {
 	return len(p), nil
 }
 
-// The scan runs over every content stream of every indexed PDF, so its own
-// cost on a normal page has to stay small.
 // pdfNormalPage repeats ordinary page content up to size bytes.
 func pdfNormalPage(size int) string {
 	var b strings.Builder
@@ -96,13 +94,16 @@ func pdfNormalPage(size int) string {
 }
 
 // pdfScanMaxAllocs bounds the allocations of one scan. The scan allocates its
-// reader, the reader's buffer, its own state and a few slice growths, about
-// ten in all, whatever the size of the stream; work per token would show as
-// some hundred thousand on the 1 MiB page below.
-const pdfScanMaxAllocs = 40
+// reader, the reader's buffer, its own state and a few slice growths, a handful
+// whatever the size of the stream; work per token would show as more than a
+// hundred thousand on the 1 MiB page below. testing.AllocsPerRun counts the
+// whole process, so the bound leaves room for goroutines of earlier tests.
+const pdfScanMaxAllocs = 1000
 
 // TestPDFInterpretEndsDoesNoWorkPerToken checks the cost of the scan through
-// its allocations, which do not depend on the speed of the machine.
+// its allocations, which do not depend on the speed of the machine. The scan
+// runs over every content stream of every indexed PDF, so its own cost on a
+// normal page has to stay small.
 func TestPDFInterpretEndsDoesNoWorkPerToken(t *testing.T) {
 	content := pdfNormalPage(1 << 20)
 	allocs := testing.AllocsPerRun(3, func() {
