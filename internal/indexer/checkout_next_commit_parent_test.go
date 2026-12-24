@@ -352,6 +352,29 @@ func TestAnInterruptedNextCommitKeepsItsParent(t *testing.T) {
 	b.commit(t, "the eighth path")
 
 	b.reopen(t)
+	interrupted := b.interrupt(t)
+	if interrupted.BaseGenerationID != first.GenerationID {
+		t.Fatalf("the interrupted build is over %d, want %d", interrupted.BaseGenerationID, first.GenerationID)
+	}
+
+	// The sibling's layer is one path away and stands on the base, so it wins
+	// every comparison.
+	sibling := newNextCommitCheckout(t, f, "sibling")
+	sibling.moveTo(t, nearly)
+	sibling.c.RequestBaseRelease(first.BaseGenerationID, "build directly over the base")
+	if row := sibling.build(t); row.BaseGenerationID != first.BaseGenerationID {
+		t.Fatalf("the sibling built over %d, want the base %d", row.BaseGenerationID, first.BaseGenerationID)
+	}
+	if row := b.build(t); row.GenerationID != interrupted.GenerationID {
+		t.Fatalf("the interrupted build %d was given up for %d over %d", interrupted.GenerationID, row.GenerationID, row.BaseGenerationID)
+	}
+	assertViewIsItsOwnTree(t, f, b.c.checkoutID, b.root)
+}
+
+// interrupt starts the build of the checkout's commit, parks it once its files
+// are extracted, and returns it.
+func (b *nextCommitCheckout) interrupt(t *testing.T) store_sqlite.ViewGeneration {
+	t.Helper()
 	ctx, cancel := context.WithCancelCause(t.Context())
 	defer cancel(nil)
 	b.c.builder.commitStageReached = func(_ context.Context, stage commitBuildStage) {
@@ -364,26 +387,56 @@ func TestAnInterruptedNextCommitKeepsItsParent(t *testing.T) {
 	if !errors.Is(out.Err, context.Canceled) {
 		t.Fatalf("the build was not interrupted: %+v", out)
 	}
-	rows := commitGenerationsForCheckout(t, f.catalog, b.c.checkoutID)
+	rows := commitGenerationsForCheckout(t, b.f.catalog, b.c.checkoutID)
 	at := slices.IndexFunc(rows, func(row store_sqlite.ViewGeneration) bool {
 		return row.State == store_sqlite.ViewGenerationBuilding
 	})
-	if at < 0 || rows[at].BaseGenerationID != first.GenerationID {
-		t.Fatalf("no interrupted build over %d: %+v", first.GenerationID, rows)
+	if at < 0 {
+		t.Fatalf("no interrupted build: %+v", rows)
 	}
+	return rows[at]
+}
 
-	// The sibling's layer is one path away and stands on the base, so it wins
-	// every comparison.
-	sibling := newNextCommitCheckout(t, f, "sibling")
-	sibling.moveTo(t, nearly)
-	sibling.c.RequestBaseRelease(first.BaseGenerationID, "build directly over the base")
-	if row := sibling.build(t); row.BaseGenerationID != first.BaseGenerationID {
-		t.Fatalf("the sibling built over %d, want the base %d", row.BaseGenerationID, first.BaseGenerationID)
+// The parent of an interrupted build can stand on a base the family has since
+// left. The build is still good, unless that base has been asked back.
+func TestAnInterruptedBuildOutlivesABaseAdvance(t *testing.T) {
+	for _, released := range []bool{false, true} {
+		t.Run(fmt.Sprintf("released=%t", released), func(t *testing.T) {
+			f := newCommittedBaseFixture(t)
+			sibling := newNextCommitCheckout(t, f, "sibling")
+			sibling.write(t, "Shared", 0, 20, "Helper()")
+			shared := sibling.commit(t, "a shared branch")
+			parent := sibling.build(t)
+
+			b := newNextCommitCheckout(t, f, "alpha")
+			b.reopen(t)
+			b.moveTo(t, shared)
+			b.write(t, "Own", 0, 1, "Shared000()")
+			b.commit(t, "one commit on the shared branch")
+			interrupted := b.interrupt(t)
+			if interrupted.BaseGenerationID != parent.GenerationID {
+				t.Fatalf("the interrupted build is over %d, want %d", interrupted.BaseGenerationID, parent.GenerationID)
+			}
+			advanced, _ := f.advanceCommittedBase(t, "advanced.go", "Advanced")
+			if released {
+				b.c.RequestBaseRelease(parent.BaseGenerationID, "the base is due for retirement")
+			}
+
+			row := b.build(t)
+			if released {
+				if row.BaseGenerationID != advanced || b.c.PinnedBaseGeneration() != 0 {
+					t.Fatalf("built over %d (pin %d), want the current base %d", row.BaseGenerationID, b.c.PinnedBaseGeneration(), advanced)
+				}
+			} else if row.GenerationID != interrupted.GenerationID || b.c.PinnedBaseGeneration() != parent.BaseGenerationID {
+				t.Fatalf("the interrupted build %d was given up for %d over %d (pin %d)",
+					interrupted.GenerationID, row.GenerationID, row.BaseGenerationID, b.c.PinnedBaseGeneration())
+			}
+			assertViewIsItsOwnTree(t, f, b.c.checkoutID, b.root)
+			if out, _ := b.settle(t); out.CommitBuilt || out.DirtyBuilt {
+				t.Fatalf("the checkout did not settle: %+v", out)
+			}
+		})
 	}
-	if row := b.build(t); row.GenerationID != rows[at].GenerationID {
-		t.Fatalf("the interrupted build %d was given up for %d over %d", rows[at].GenerationID, row.GenerationID, row.BaseGenerationID)
-	}
-	assertViewIsItsOwnTree(t, f, b.c.checkoutID, b.root)
 }
 
 // A layer that cannot carry a child is not used, the build over the base

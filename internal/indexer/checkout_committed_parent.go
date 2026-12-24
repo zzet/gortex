@@ -189,6 +189,9 @@ func (c *CheckoutCoordinator) searchCommitBase(ctx context.Context, search commi
 	if c.pendingPrimaryCommit(anchor, targetTree) {
 		return direct
 	}
+	if choice, ok := c.pendingOverParent(ctx, search); ok {
+		return choice
+	}
 	rows, err := c.catalog.ListViewGenerations(ctx, store_sqlite.ViewGenerationFilter{
 		GraphID: anchor.graphID, OwnerKind: checkoutLayerOwnerKind,
 		States: []store_sqlite.ViewGenerationState{store_sqlite.ViewGenerationReady, store_sqlite.ViewGenerationSuperseded},
@@ -221,10 +224,6 @@ func (c *CheckoutCoordinator) searchCommitBase(ctx context.Context, search commi
 			c.noteParentRefused(ctx, row.GenerationID, parentRefusedInputs)
 		}
 	}
-	if choice, ok := c.pendingOverParent(ctx, search, candidates); ok {
-		return choice
-	}
-
 	if len(candidates) == 0 && held.pinAnchor <= 0 {
 		return direct
 	}
@@ -464,38 +463,39 @@ func (c *CheckoutCoordinator) addCompleteness(below viewCompleteness, generation
 
 // pendingOverParent keeps the parent of a build of this target that was
 // interrupted. Choosing again would give up its progress whenever another
-// checkout published a closer layer in the meantime.
-func (c *CheckoutCoordinator) pendingOverParent(
-	ctx context.Context, search committedParentSearch, candidates []store_sqlite.ViewGeneration,
-) (commitBaseChoice, bool) {
-	if c.suspendedDeadline.Load() == 0 && c.walRetryCommitGen == 0 {
-		return commitBaseChoice{}, false
-	}
-	if search.held.pinAnchor > 0 && c.pendingCommit(search.held, search.targetTree) {
-		return commitBaseChoice{base: search.held, fallback: search.anchor, anchorChanges: -1}, true
-	}
-	for _, row := range candidates {
-		if c.pendingCommit(rowAsBase(row), search.targetTree) {
-			return c.overParent(ctx, search, row)
+// checkout published a closer layer in the meantime. The build itself names the
+// parent: the family may have moved to another base since, and then no search
+// among the layers over the current one finds it.
+func (c *CheckoutCoordinator) pendingOverParent(ctx context.Context, search committedParentSearch) (commitBaseChoice, bool) {
+	for _, id := range c.interruptedCommits() {
+		build, found, err := c.catalog.GetViewGeneration(ctx, id)
+		if err != nil || !found {
+			continue
+		}
+		row, found, err := c.catalog.GetViewGeneration(ctx, build.BaseGenerationID)
+		if err != nil || !found || !c.pendingCommit(rowAsBase(row), search.targetTree) {
+			continue
+		}
+		if parent, view, refused := c.admitCommittedParent(ctx, search.anchor.graphID, row); refused == "" {
+			return commitBaseChoice{base: parent, fallback: search.anchor, anchorChanges: -1, release: view.Close}, true
 		}
 	}
 	return commitBaseChoice{}, false
 }
 
-// overParent opens one layer as the parent, provided it stands on a dedicated
-// base this search may use.
-func (c *CheckoutCoordinator) overParent(
-	ctx context.Context, search committedParentSearch, row store_sqlite.ViewGeneration,
-) (commitBaseChoice, bool) {
-	parent, view, refused := c.admitCommittedParent(ctx, search.anchor.graphID, row)
-	if refused != "" {
-		return commitBaseChoice{}, false
+// interruptedCommits lists the unpublished builds this coordinator may still
+// resume or adopt.
+func (c *CheckoutCoordinator) interruptedCommits() []int64 {
+	var builds []int64
+	if c.walRetryCommitGen != 0 {
+		builds = append(builds, c.walRetryCommitGen)
 	}
-	if parent.pinAnchor != search.anchor.generationID && parent != search.held {
-		view.Close()
-		return commitBaseChoice{}, false
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.suspendedCommit != nil {
+		builds = append(builds, c.suspendedCommit.generationID)
 	}
-	return commitBaseChoice{base: parent, fallback: search.anchor, anchorChanges: -1, release: view.Close}, true
+	return builds
 }
 
 // rowAsBase names a stored generation the way commitIdentity reads a base.
