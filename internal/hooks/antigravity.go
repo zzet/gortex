@@ -313,7 +313,7 @@ func captureAntigravityModelHint(event, cwd, model string) {
 
 const (
 	sharedSessionStartMutationSentence  = "Mutate with `edit` or `refactor`."
-	antigravitySessionStartEditGuidance = "Use `refactor` for semantic refactors and prefer single flat `edit(operation:\"file\")` calls over `operation:\"batch\"`; if the host reports an argument error or a mid-stream 400, fall back to native `edit_file`/`write_file` while keeping Gortex for exploration, reads, `change` impact/detect/tests/guards/contract, and `refactor`."
+	antigravitySessionStartEditGuidance = "Use `refactor` for semantic refactors and prefer single flat `edit(operation:\"file\")` calls over `operation:\"batch\"`; if the host reports an argument error or a mid-stream 400, fall back to native `edit_file`/`write_file` while keeping Gortex for exploration, reads, `change` impact/detect/tests/contract, and `refactor`."
 )
 
 func applyAntigravitySessionStartEditGuidance(briefing string) string {
