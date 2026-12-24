@@ -45,9 +45,9 @@ func joinedRepos(t *testing.T, read func() ([][2]string, error)) []string {
 	return got
 }
 
-// The read of the links at some files reports the repositories they join,
-// whatever the IDs of their ends look like.
-func TestRepoCouplingPairsForFilesReportsEveryPair(t *testing.T) {
+// The read of the links at some files and that of the whole store report the
+// repositories the links join, whatever the IDs of their ends look like.
+func TestRepoCouplingReadsReportEveryPair(t *testing.T) {
 	owned := func(id, repo string) *graph.Node {
 		return &graph.Node{ID: id, Kind: graph.KindFunction, Name: id, FilePath: repo + "/go.mod", RepoPrefix: repo}
 	}
@@ -105,6 +105,9 @@ func TestRepoCouplingPairsForFilesReportsEveryPair(t *testing.T) {
 			store := couplingStore(t, tc.nodes, tc.edges...)
 			if got := joinedRepos(t, func() ([][2]string, error) { return store.RepoCouplingPairsForFiles(t.Context(), []string{tc.file}) }); !slices.Equal(got, tc.want) {
 				t.Fatalf("pairs at %s = %v, want %v", tc.file, got, tc.want)
+			}
+			if got := joinedRepos(t, func() ([][2]string, error) { return store.RepoCouplingPairs(t.Context()) }); !slices.Equal(got, tc.want) {
+				t.Fatalf("pairs of the whole store = %v, want %v", got, tc.want)
 			}
 		})
 	}
