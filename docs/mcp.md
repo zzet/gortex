@@ -1281,6 +1281,8 @@ For live source searches (`search.text` and lexical `search.symbols`), read `sou
 
 When a live source search exceeds its file or byte resource budget and falls back to indexed search, the fallback freshness wait uses the remaining original deadline, including the default deadline when none was explicitly supplied. It does not receive a new wait budget. A late fallback may therefore have little or no time left to wait for publication.
 
+Lexical `search.symbols` has no partial answer. Its default deadline covers reading the files; parsing the ones that may hold the name can take longer in a large repository. A `require_fresh` call ends both at its deadline, with an error.
+
 `search.files` searches indexed names and authorized file grants, not the filesystem. On a miss, `coverage:no_indexed_files` means no file names were available in scope. `query_path_excluded_by_policy:true` qualifies the literal repository-relative spelling of a name query, not all possible substring matches. Neither field proves a file exists or is missing on disk.
 
 Defaults that were not required are still evaluated and reported under `degraded_capabilities`. A request the base corpus serves is exempt: the base is a plain whole index with no producer rows to read.
