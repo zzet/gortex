@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 
 	"github.com/zzet/gortex/internal/gitcmd"
@@ -34,7 +35,47 @@ type FamilyMarker struct {
 // doing so. When any is set the marker files alone cannot predict Git.
 var discoveryEnv = [...]string{
 	"GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_CEILING_DIRECTORIES",
-	"GIT_DISCOVERY_ACROSS_FILESYSTEM", "GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT",
+	"GIT_DISCOVERY_ACROSS_FILESYSTEM", "GIT_CONFIG_PARAMETERS",
+}
+
+// markerEnvSafe is checked at discovery and again before reusing a pinned
+// HEAD. Numbered Git overrides can redirect discovery or alter the tree a
+// commit names. Allow only known maintenance settings with plain values;
+// leave all other keys, missing entries and ambiguous syntax to Git.
+func markerEnvSafe() bool {
+	for _, key := range discoveryEnv {
+		if _, set := os.LookupEnv(key); set {
+			return false
+		}
+	}
+	raw, set := os.LookupEnv("GIT_CONFIG_COUNT")
+	if !set {
+		return true
+	}
+	// Bound the scan at each lease fence. Git handles larger lists.
+	count, err := strconv.ParseUint(raw, 10, 8)
+	if err != nil {
+		return false
+	}
+	for i := range count {
+		suffix := strconv.FormatUint(i, 10)
+		value := os.Getenv("GIT_CONFIG_VALUE_" + suffix)
+		switch os.Getenv("GIT_CONFIG_KEY_" + suffix) {
+		case "maintenance.auto":
+			switch value {
+			case "true", "false", "on", "off", "yes", "no", "1", "0":
+			default:
+				return false
+			}
+		case "gc.auto":
+			if _, err := strconv.ParseInt(value, 10, 32); err != nil {
+				return false
+			}
+		default:
+			return false
+		}
+	}
+	return true
 }
 
 // maxMarkerConfigBytes bounds a config file the marker resolver will scan.
@@ -51,19 +92,14 @@ const maxMarkerConfigBytes = 1 << 20
 // owned by another user, an oversized marker, and always on Windows, whose
 // path spellings (drive letters, short names) only Git can settle.
 func ResolveFamilyDirsFromMarker(dir string) (FamilyMarker, bool) {
-	if !markerResolutionSupported {
+	if !markerResolutionSupported || !markerEnvSafe() {
 		return FamilyMarker{}, false
-	}
-	for _, key := range discoveryEnv {
-		if _, set := os.LookupEnv(key); set {
-			return FamilyMarker{}, false
-		}
 	}
 	root, ok := checkoutMarkerRoot(dir)
 	if !ok {
 		return FamilyMarker{}, false
 	}
-	root, err := filepath.EvalSymlinks(root)
+	root, err := pathkey.EvalSymlinks(root)
 	if err != nil {
 		return FamilyMarker{}, false
 	}
@@ -106,7 +142,7 @@ func ResolveFamilyDirsFromMarker(dir string) (FamilyMarker, bool) {
 // mainCheckoutMarker reads a .git directory: the family's common directory,
 // which never carries a commondir file of its own.
 func mainCheckoutMarker(root, dotGit string) (FamilyMarker, bool) {
-	gitDir, err := filepath.EvalSymlinks(dotGit)
+	gitDir, err := pathkey.EvalSymlinks(dotGit)
 	if err != nil {
 		return FamilyMarker{}, false
 	}
@@ -127,7 +163,7 @@ func linkedCheckoutMarker(root, dotGit string) (FamilyMarker, bool) {
 	if !ok {
 		return FamilyMarker{}, false
 	}
-	gitDir, err := filepath.EvalSymlinks(resolveAgainst(root, target))
+	gitDir, err := pathkey.EvalSymlinks(resolveAgainst(root, target))
 	if err != nil || filepath.Base(filepath.Dir(gitDir)) != "worktrees" {
 		return FamilyMarker{}, false // a submodule's modules/<name>, or no admin entry
 	}
@@ -135,7 +171,7 @@ func linkedCheckoutMarker(root, dotGit string) (FamilyMarker, bool) {
 	if !ok {
 		return FamilyMarker{}, false
 	}
-	commonDir, err := filepath.EvalSymlinks(resolveAgainst(gitDir, common))
+	commonDir, err := pathkey.EvalSymlinks(resolveAgainst(gitDir, common))
 	if err != nil || !pathkey.SamePathIdentity(filepath.Dir(gitDir), filepath.Join(commonDir, "worktrees")) {
 		return FamilyMarker{}, false
 	}
@@ -143,7 +179,7 @@ func linkedCheckoutMarker(root, dotGit string) (FamilyMarker, bool) {
 	if !ok {
 		return FamilyMarker{}, false
 	}
-	back, err := filepath.EvalSymlinks(resolveAgainst(gitDir, backlink))
+	back, err := pathkey.EvalSymlinks(resolveAgainst(gitDir, backlink))
 	if err != nil || filepath.Base(back) != ".git" || !pathkey.SamePathIdentity(filepath.Dir(back), root) {
 		return FamilyMarker{}, false
 	}
@@ -241,6 +277,50 @@ func ResolveFamilyMarker(ctx context.Context, dir string) (FamilyMarker, error) 
 		return FamilyMarker{}, fmt.Errorf("gitstate: resolve git directories for %s: %w: %w", abs, ErrInventoryUnavailable, err)
 	}
 	return m, nil
+}
+
+// ResolveFamilyMarkerAndHead resolves the marker via Git and samples HEAD in
+// the same invocation when the marker files cannot be trusted. ok is false
+// when the marker was trustworthy or the combined command failed or was
+// ambiguous; callers then take ResolveFamilyMarker and SampleHEAD separately.
+func ResolveFamilyMarkerAndHead(ctx context.Context, dir string) (FamilyMarker, HEADState, bool) {
+	if _, ok := ResolveFamilyDirsFromMarker(dir); ok {
+		return FamilyMarker{}, HEADState{}, false
+	}
+	abs, err := absDir(dir)
+	if err != nil || ctx.Err() != nil {
+		return FamilyMarker{}, HEADState{}, false
+	}
+	out, err := gitcmd.Output(ctx, abs, "rev-parse", "--path-format=absolute", "--absolute-git-dir", "--git-common-dir", "--show-toplevel", "HEAD^{commit}", "HEAD^{tree}", "--symbolic-full-name", "HEAD")
+	if err != nil {
+		return FamilyMarker{}, HEADState{}, false
+	}
+	lines, ok := pathLines(out, 6)
+	if !ok {
+		return FamilyMarker{}, HEADState{}, false
+	}
+	gitDir, commonDir, root := filepath.Clean(lines[0]), filepath.Clean(lines[1]), filepath.Clean(lines[2])
+	commit, tree, ref := lines[3], lines[4], lines[5]
+	if !isOID(commit) || isZeroOID(commit) || !isOID(tree) || isZeroOID(tree) {
+		return FamilyMarker{}, HEADState{}, false
+	}
+	m := FamilyMarker{Root: root, GitDir: gitDir, CommonDir: commonDir}
+	switch {
+	case pathkey.EqualPaths(gitDir, commonDir):
+		m.AdminName = MainAdminName
+	case pathkey.EqualPaths(filepath.Dir(gitDir), filepath.Join(commonDir, "worktrees")):
+		m.AdminName = filepath.Base(gitDir)
+	}
+	var state HEADState
+	switch {
+	case ref == "HEAD":
+		state = HEADState{Detached: true, CommitOID: commit, TreeOID: tree}
+	case validPackedRefName([]byte(ref)):
+		state = HEADState{Ref: ref, CommitOID: commit, TreeOID: tree}
+	default:
+		return FamilyMarker{}, HEADState{}, false
+	}
+	return m, state, true
 }
 
 func resolveFamilyMarkerWithGit(ctx context.Context, dir string) (FamilyMarker, error) {

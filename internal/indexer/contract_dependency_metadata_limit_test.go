@@ -82,3 +82,44 @@ func TestContractJournalFullProducerFrontierKeepsKnownDependencyMembership(t *te
 		}
 	}
 }
+
+func TestContractJournalBatchedProducersRetainExactDependencyScope(t *testing.T) {
+	ctx := t.Context()
+	store := newFTSStore(t)
+	consumer := graph.ContractBoundaryReceipt{
+		RepoPrefix: "other", FilePath: "other/use.go", Version: "fixture",
+		Fingerprint: "first", SourceFingerprint: "source", LookupKeys: []string{"used"},
+	}
+	require.NoError(t, store.SetContractBoundaryReceiptsContext(ctx, []graph.ContractBoundaryReceipt{consumer}))
+	// A pending replacement still owns the earlier indexed membership, even
+	// though the current receipt no longer lists it in LookupKeys.
+	consumer.Fingerprint, consumer.LookupKeys = "second", []string{"new"}
+	require.NoError(t, store.SetContractBoundaryReceiptsContext(ctx, []graph.ContractBoundaryReceipt{consumer}))
+	for _, opaque := range []bool{false, true} {
+		if opaque {
+			consumer.FilePath, consumer.LookupKeys = "other/opaque.go", []string{graph.ContractBoundaryUnknownMembershipKey}
+			require.NoError(t, store.SetContractBoundaryReceiptsContext(ctx, []graph.ContractBoundaryReceipt{consumer}))
+		}
+		backend := &metadataLimitDependencyBackend{contractCoreBackendProbe: &contractCoreBackendProbe{}, store: store}
+		journal, err := newContractCoreInputJournal(ctx, backend)
+		require.NoError(t, err)
+		for _, key := range []string{"unused", "used"} {
+			journal.stage(contractCoreInputChange{FilePath: key, Delta: contractBoundaryDelta{ChangedProducedKeys: []string{key}}})
+		}
+		require.NoError(t, journal.begin([]string{"used", "unused"}))
+		byPath := make(map[string][]string)
+		for _, change := range backend.begun[0] {
+			require.False(t, change.Delta.Scope.Unknown)
+			for _, dep := range change.Dependents {
+				byPath[change.FilePath] = append(byPath[change.FilePath], dep.FilePath)
+			}
+		}
+		if opaque {
+			require.ElementsMatch(t, []string{"other/use.go", "other/opaque.go"}, byPath["used"])
+			require.Equal(t, []string{"other/opaque.go"}, byPath["unused"])
+		} else {
+			require.Equal(t, []string{"other/use.go"}, byPath["used"])
+			require.Empty(t, byPath["unused"])
+		}
+	}
+}

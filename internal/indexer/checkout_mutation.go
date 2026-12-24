@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"path/filepath"
 	"sync"
 	"time"
 
@@ -390,7 +389,11 @@ func (m *CheckoutMutation) prepareLocked(ctx context.Context) error {
 		if err := m.coordinator.clearDirtySlot(ctx, &m.route); err != nil {
 			m.coordinator.releaseCheckoutRefreshReservation()
 			m.refreshReserved = false
-			return fmt.Errorf("%w: withdraw dirty route: %w", ErrCheckoutMutationStale, err)
+			stale := ErrCheckoutMutationStale
+			if errors.Is(err, errRouteMoved) {
+				stale = ErrCheckoutMutationRouteMoved
+			}
+			return fmt.Errorf("%w: withdraw dirty route: %w", stale, err)
 		}
 		// The withdrawn layer is the last working tree the route published.
 		// Record it with the route the withdrawal left, so a reader of this
@@ -618,10 +621,15 @@ func sameMutationRoot(a, b string) bool {
 	if a == "" || b == "" {
 		return false
 	}
-	if resolved, err := filepath.EvalSymlinks(a); err == nil {
+	// Only identical spellings are equal unresolved: EqualPaths folds case, and
+	// on a case-sensitive volume one of two such names can be a link.
+	if a == b {
+		return true
+	}
+	if resolved, err := pathkey.EvalSymlinks(a); err == nil {
 		a = resolved
 	}
-	if resolved, err := filepath.EvalSymlinks(b); err == nil {
+	if resolved, err := pathkey.EvalSymlinks(b); err == nil {
 		b = resolved
 	}
 	return pathkey.EqualPaths(a, b)

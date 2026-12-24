@@ -24,6 +24,8 @@ func TestProtocolDiscoveryTransientInstructions(t *testing.T) {
 	gitInit(t, main, "worktree", "add", "-q", "-b", "feature", linked)
 	routed, _ := newWorktreeMCPServer(t, config.RepoEntry{Path: main, Name: "main"})
 	routed.PublishReadiness("ready", true, nil)
+	cold := newViewStack(t)
+	require.NoError(t, cold.store.Catalog().DeleteCheckoutRoute(t.Context(), viewTestWorktree))
 
 	for _, state := range []struct {
 		name string
@@ -32,6 +34,7 @@ func TestProtocolDiscoveryTransientInstructions(t *testing.T) {
 		want []string
 	}{
 		{"ready", routed, main, []string{"When Gortex can serve the step:", "Index status: ready"}},
+		{"registered-cold", cold.srv, cold.worktreeRoot, []string{"edit_file-only batches can proceed", "Graph-dependent edits may return view_building"}},
 		{"loading", loading, repo, []string{"LOADING repo-l", "parallel_parse, 15%", "no reconnect is needed"}},
 		{"pending", routed, linked, []string{"checkout discovery is pending", "view_building", "no reconnect is needed", "Do not run `gortex track`", "Retry after other work", "after a few attempts"}},
 	} {

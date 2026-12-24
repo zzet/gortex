@@ -15,7 +15,7 @@ import (
 // These seams exercise the real coordinator admission path without opening a
 // store or parsing a repository. Once admitted, a cycle waits at its barrier;
 // cancellation releases it before reconcile can touch the nil catalog.
-func startCheckoutSelectionCycle(t *testing.T, gate *ViewBuildGate, entered chan<- string, name string, selected bool) (*CheckoutCoordinator, context.CancelFunc) {
+func startCheckoutSelectionCycle(t *testing.T, gate *ViewBuildGate, entered chan<- string, name string, selected bool, configure ...func(*CheckoutCoordinator)) (*CheckoutCoordinator, context.CancelFunc) {
 	t.Helper()
 	ctx, cancel := context.WithCancel(t.Context())
 	c := &CheckoutCoordinator{
@@ -30,6 +30,9 @@ func startCheckoutSelectionCycle(t *testing.T, gate *ViewBuildGate, entered chan
 			entered <- name
 			<-ctx.Done()
 		},
+	}
+	for _, apply := range configure {
+		apply(c)
 	}
 	if selected {
 		c.PrioritizeSelection()

@@ -1390,13 +1390,9 @@ func (s *Server) invokeFacadeSpec(ctx context.Context, req mcpgo.CallToolRequest
 		return blockedAnalyzeKindResult(kind), nil
 	}
 	if spec.Facade == "edit" {
-		if field := missingFacadeEditField(spec.Operation, normalized, legacy.tool.InputSchema.Required); field != "" {
+		if invalid := validateFacadeEditArguments(spec.Operation, normalized, legacy.tool.InputSchema.Required); invalid != nil {
 			outcome = facadeOutcomeInvalidArgument
-			return NewStructuredErrorResult(StructuredError{
-				ErrorCode: ErrCodeInvalidArgument,
-				Message:   fmt.Sprintf("%s is required for edit.%s", field, spec.Operation),
-				Data:      map[string]any{"field": field},
-			}), nil
+			return invalid, nil
 		}
 	}
 	if !facadeLegacyManagesOwnOverlay(spec.Legacy) {
@@ -2222,6 +2218,18 @@ func facadeTranslatesEditAliases(facade string) bool {
 	return facade == "edit"
 }
 
+func validateFacadeEditArguments(operation string, args map[string]any, required []string) *mcpgo.CallToolResult {
+	field := missingFacadeEditField(operation, args, required)
+	if field == "" {
+		return nil
+	}
+	return NewStructuredErrorResult(StructuredError{
+		ErrorCode: ErrCodeInvalidArgument,
+		Message:   fmt.Sprintf("%s is required for edit.%s", field, operation),
+		Data:      map[string]any{"field": field},
+	})
+}
+
 // Check the lowered arguments so older spellings and valid empty strings
 // reach the same handlers. Report the field that capabilities publishes.
 func missingFacadeEditField(operation string, args map[string]any, required []string) string {
@@ -2251,7 +2259,7 @@ func missingFacadeEditField(operation string, args map[string]any, required []st
 		if status, _ := args["status_only"].(bool); status {
 			return "options.transaction_id"
 		}
-		if args["edits"] == nil {
+		if _, supplied := args["edits"]; !supplied {
 			return "changes"
 		}
 	}

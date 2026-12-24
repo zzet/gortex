@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"os/exec"
+	"strings"
 
 	"github.com/zzet/gortex/internal/gitcmd"
 )
@@ -42,7 +43,28 @@ func SampleHEAD(ctx context.Context, dir string) (HEADState, error) {
 	if err != nil {
 		return HEADState{}, fmt.Errorf("gitstate: resolve %q: %w: %w", dir, ErrHEADUnavailable, err)
 	}
+	// Ask Git for the fully resolved ref as well as both object IDs. Reading
+	// HEAD directly would stop at the first link of a symbolic-ref chain.
+	out, err := gitcmd.Output(ctx, abs, "rev-parse", "HEAD^{commit}", "HEAD^{tree}", "--symbolic-full-name", "HEAD")
+	if err == nil {
+		commit, rest, _ := strings.Cut(out, "\n")
+		tree, ref, _ := strings.Cut(rest, "\n")
+		commit = strings.TrimSuffix(commit, "\r")
+		tree = strings.TrimSuffix(tree, "\r")
+		if isOID(commit) && !isZeroOID(commit) && isOID(tree) && !isZeroOID(tree) {
+			switch {
+			case ref == "HEAD":
+				return HEADState{Detached: true, CommitOID: commit, TreeOID: tree}, nil
+			case validPackedRefName([]byte(ref)):
+				return HEADState{Ref: ref, CommitOID: commit, TreeOID: tree}, nil
+			}
+		}
+	} else if ctx.Err() != nil {
+		return HEADState{}, fmt.Errorf("gitstate: read HEAD in %s: %w: %w", abs, ErrHEADUnavailable, ctx.Err())
+	}
 
+	// Resolve separately on ambiguous output or a failed lookup. An unborn
+	// branch has a ref but no commit; a detached commit can lack its tree.
 	var state HEADState
 	ref, err := gitcmd.Output(ctx, abs, "symbolic-ref", "-q", "HEAD")
 	switch {

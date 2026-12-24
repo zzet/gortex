@@ -114,11 +114,7 @@ func (s *Server) prepareRoutedViewMutation(
 		release = reselected.close
 	}
 	if err != nil {
-		nativeAllowed := s.lifecycle.RecordCheckoutMutationRefusal(ctx, err)
-		s.activateSelectedCheckout(view.rider.CheckoutID, "source mutation needs a fresh checkout view")
-		message := fmt.Sprintf("%s: checkout mutation was not admitted; no files were changed: %v", graphview.CodeViewReadOnly, err)
-		message = checkoutMutationRecoveryMessage(message, err, nativeAllowed)
-		return ctx, noop, mcp.NewToolResultError(message)
+		return ctx, noop, mcp.NewToolResultError(s.refuseCheckoutMutation(ctx, view.rider.CheckoutID, err))
 	}
 	ctx = withCheckoutMutation(ctx, mutation, view.viewRoot)
 	checkoutMutationFromContext(ctx).singleFile = singleFileCheckoutMutationTool(legacy)
@@ -210,6 +206,16 @@ func (s *Server) reselectMutationView(
 		return nil, fmt.Errorf("the reselected view is not the same exact checkout")
 	}
 	return view, nil
+}
+
+// refuseCheckoutMutation records a refused checkout edit, asks for a fresh view
+// and returns the text clients retry on. Only for an operation that has written
+// nothing.
+func (s *Server) refuseCheckoutMutation(ctx context.Context, checkoutID string, err error) string {
+	nativeAllowed := s.lifecycle.RecordCheckoutMutationRefusal(ctx, err)
+	s.activateSelectedCheckout(checkoutID, "source mutation needs a fresh checkout view")
+	message := fmt.Sprintf("%s: checkout mutation was not admitted; no files were changed: %v", graphview.CodeViewReadOnly, err)
+	return checkoutMutationRecoveryMessage(message, err, nativeAllowed)
 }
 
 // Busy/Pending retain their retry semantics; only stale refusal opens the

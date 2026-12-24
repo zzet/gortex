@@ -74,6 +74,9 @@ type viewBuildWaiter struct {
 	// when their family's readiness is revoked while they queue.
 	admittedOnly bool
 	revoked      bool
+	// flip waiters only route a generation they already published; they are
+	// granted ahead of every queued build (AcquireFlipForFamily).
+	flip bool
 	// demand and promotionRequested are guarded by the gate mutex.
 	demand             <-chan struct{}
 	promotionRequested string
@@ -175,6 +178,11 @@ type ViewBuildGate struct {
 	background  []*viewBuildWaiter
 	// Avoid scanning ordinary Acquire queues which contain no demand signals.
 	promotableQueued int
+	// flipsQueued counts flip waiters across both queues.
+	flipsQueued int
+	// activeFlip is set while the lane is held on a flip's grant that has not
+	// been counted as a turn (noteFlipBuild).
+	activeFlip bool
 	// Only mixed background queues need to look past the FIFO head.
 	retirementQueued         int
 	lastBackgroundRetirement bool
@@ -336,7 +344,7 @@ func (g *ViewBuildGate) AcquirePromotable(ctx context.Context, priority ViewBuil
 // order is arrival. rank must not block or take a lock that is held while
 // calling into the gate.
 func (g *ViewBuildGate) AcquireRanked(ctx context.Context, priority ViewBuildPriority, demand <-chan struct{}, rank func() int64) (func(), error) {
-	return g.acquireRanked(ctx, priority, demand, rank, nil, "", false)
+	return g.acquireRanked(ctx, priority, demand, rank, nil, "", false, false)
 }
 
 // AcquireForFamily is Acquire for a build that belongs to a repository family.
@@ -350,7 +358,7 @@ func (g *ViewBuildGate) AcquireForFamily(ctx context.Context, priority ViewBuild
 
 // AcquireRankedForFamily is AcquireRanked with a family eligibility bypass.
 func (g *ViewBuildGate) AcquireRankedForFamily(ctx context.Context, priority ViewBuildPriority, demand <-chan struct{}, rank func() int64, family string) (func(), error) {
-	return g.acquireRanked(ctx, priority, demand, rank, nil, family, false)
+	return g.acquireRanked(ctx, priority, demand, rank, nil, family, false, false)
 }
 
 // AcquireAdmittedForFamily is AcquireRankedForFamily for a caller that must
@@ -358,16 +366,32 @@ func (g *ViewBuildGate) AcquireRankedForFamily(ctx context.Context, priority Vie
 // family is not eligible now, or when its readiness is revoked while it queues
 // behind another build.
 func (g *ViewBuildGate) AcquireAdmittedForFamily(ctx context.Context, priority ViewBuildPriority, demand <-chan struct{}, rank func() int64, family string) (func(), error) {
-	return g.acquireRanked(ctx, priority, demand, rank, nil, family, true)
+	return g.acquireRanked(ctx, priority, demand, rank, nil, family, true, false)
+}
+
+// AcquireFlipForFamily is AcquireAdmittedForFamily for a background cycle that
+// published a generation, gave the lane up while it warmed the route, and
+// needs it back to flip the route. The flip is one short catalog write that
+// completes work the cycle was already admitted for, and the cycle holds its
+// checkout's cycle lock until it lands, so it is granted before any queued
+// build. It cannot starve them: each flip follows a payload that was published
+// under an ordinary turn, and once the flip has landed the rest of the grant is
+// ordinary work (endFlip): it yields to an interactive build unless an edit
+// waits for this checkout, and a build started on it counts as a turn
+// (noteFlipBuild). The flip itself counts as none. Without demand it does not
+// ask the build holding the lane to yield, since discarding that build costs
+// more than the wait; demand promotes it to an interactive waiter, which does.
+func (g *ViewBuildGate) AcquireFlipForFamily(ctx context.Context, demand <-chan struct{}, rank func() int64, family string) (func(), error) {
+	return g.acquireRanked(ctx, ViewBuildBackground, demand, rank, nil, family, true, true)
 }
 
 // acquireRetirement carries offered-debt age across bounded service turns.
 // It competes within the background queue, never as interactive demand.
 func (g *ViewBuildGate) acquireRetirement(ctx context.Context, debtAge time.Duration) (func(), error) {
-	return g.acquireRanked(ctx, ViewBuildBackground, nil, nil, &debtAge, "", false)
+	return g.acquireRanked(ctx, ViewBuildBackground, nil, nil, &debtAge, "", false, false)
 }
 
-func (g *ViewBuildGate) acquireRanked(ctx context.Context, priority ViewBuildPriority, demand <-chan struct{}, rank func() int64, retirementAge *time.Duration, family string, admittedOnly bool) (func(), error) {
+func (g *ViewBuildGate) acquireRanked(ctx context.Context, priority ViewBuildPriority, demand <-chan struct{}, rank func() int64, retirementAge *time.Duration, family string, admittedOnly, flip bool) (func(), error) {
 	if g == nil {
 		return func() {}, nil
 	}
@@ -420,7 +444,10 @@ func (g *ViewBuildGate) acquireRanked(ctx context.Context, priority ViewBuildPri
 		g.grantedLocked(attempt)
 		g.activePriority, g.yield, g.yieldClosed = priority, nil, false
 		g.activeStarved, g.starvedArmSkipped = false, false
-		g.recordPriorityLocked(priority, retirementAge != nil)
+		g.activeFlip = flip
+		if !flip {
+			g.recordPriorityLocked(priority, retirementAge != nil)
+		}
 		g.recordAdmittedLocked(priority)
 		g.mu.Unlock()
 		return g.releaseFunc(), nil
@@ -458,6 +485,10 @@ func (g *ViewBuildGate) acquireRanked(ctx context.Context, priority ViewBuildPri
 		promotionRequested: promotionRequested,
 		rank:               rank,
 		admittedOnly:       admittedOnly,
+		flip:               flip,
+	}
+	if flip {
+		g.flipsQueued++
 	}
 	if retirementAge != nil {
 		waiter.retirement = true
@@ -581,10 +612,11 @@ func (g *ViewBuildGate) NoteHolder(holder ViewBuildLaneHolder) func() {
 //
 // The first call in a tenure granted through the starvation path also arms
 // nothing: the holder completes at least that unit, and the call after its
-// commit point arms as usual. Holders that always pass yields=0 (checkout
-// cycles) are never capped by maxViewBuildYields, so this is what makes a
-// background build progress at least once per starvation period however fast
-// interactive demand arrives.
+// commit point arms as usual. A route flip's grant is a tenure of its own, so a
+// starved cycle that routes a commit layer yields before the working-tree layer.
+// Holders that always pass yields=0 (checkout cycles) are never capped by
+// maxViewBuildYields, so this is what makes a background build progress at
+// least once per starvation period however fast interactive demand arrives.
 func (g *ViewBuildGate) NoteYieldable(yields int) (yield <-chan struct{}, withdraw func()) {
 	if g == nil {
 		return nil, func() {}
@@ -651,13 +683,13 @@ func (g *ViewBuildGate) grantNextLocked() {
 	}
 	now := time.Now()
 	for {
-		var waiter *viewBuildWaiter
+		waiter := g.takeFlipLocked()
 		interactive := g.eligibleCountLocked(g.interactive)
 		background := g.eligibleCountLocked(g.background)
 		// A background grant past eligible interactive waiters is the
 		// starvation path.
 		starved := false
-		if background > 0 && (interactive == 0 || g.interactiveBurst >= maxInteractiveBuildBurst) {
+		if waiter == nil && background > 0 && (interactive == 0 || g.interactiveBurst >= maxInteractiveBuildBurst) {
 			if i := g.nextBackgroundLocked(now, interactive > 0); i >= 0 {
 				waiter = g.takeBackgroundEligibleLocked(i)
 				starved = interactive > 0
@@ -675,17 +707,37 @@ func (g *ViewBuildGate) grantNextLocked() {
 			g.recordCanceledLocked(waiter.priority)
 			continue
 		}
-		g.recordPriorityLocked(waiter.priority, waiter.retirement)
+		if !waiter.flip {
+			g.recordPriorityLocked(waiter.priority, waiter.retirement)
+		}
 		g.active = true
 		g.activeSince, g.holder = time.Now(), nil
 		g.activePriority, g.yield, g.yieldClosed = waiter.priority, nil, false
 		g.activeStarved, g.starvedArmSkipped = starved && waiter.priority == ViewBuildBackground, false
+		g.activeFlip = waiter.flip
 		waiter.granted = true
 		g.grantedLocked(waiter.attempt)
 		g.recordAdmittedLocked(waiter.priority)
 		close(waiter.ready)
 		return
 	}
+}
+
+// takeFlipLocked removes and returns the next eligible flip waiter, or nil.
+// Demand may have promoted one to the interactive queue. Caller holds g.mu.
+func (g *ViewBuildGate) takeFlipLocked() *viewBuildWaiter {
+	if g.flipsQueued == 0 {
+		return nil
+	}
+	for _, queue := range []*[]*viewBuildWaiter{&g.interactive, &g.background} {
+		for _, waiter := range *queue {
+			if waiter.flip && g.eligibleLocked(waiter) {
+				*queue = removeViewBuildWaiter(*queue, waiter)
+				return waiter
+			}
+		}
+	}
+	return nil
 }
 
 // takeInteractiveLocked removes and returns the interactive waiter to grant
@@ -851,6 +903,55 @@ func (g *ViewBuildGate) recordPriorityLocked(priority ViewBuildPriority, retirem
 	g.lastBackgroundRetirement = retirement
 }
 
+// endFlip settles the priority of what a cycle does on its flip's grant once
+// the flip has landed. The grant skipped the queue, so a demand promotion that
+// only hurried the flip does not carry over: the rest is background work that
+// can yield (NoteYieldable). It is interactive only while an edit waits for
+// this checkout, which no queued build outranks (laneRank). It does nothing
+// under any other grant.
+func (g *ViewBuildGate) endFlip(editWaiting bool) {
+	if g == nil {
+		return
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.active && g.activeFlip {
+		g.activePriority = ViewBuildBackground
+		if editWaiting {
+			g.activePriority = ViewBuildInteractive
+		}
+	}
+}
+
+// heldInteractive reports whether the lane is held at interactive priority. A
+// background caller that has just been granted the lane learns from it that
+// demand promoted it.
+func (g *ViewBuildGate) heldInteractive() bool {
+	if g == nil {
+		return false
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.active && g.activePriority == ViewBuildInteractive
+}
+
+// noteFlipBuild counts the turn of a cycle that goes on to build under the
+// grant it took to flip a route: routing the commit layer is followed by the
+// working-tree build. Requeueing for that build instead would hold the
+// checkout's cycle lock through another wait. It does nothing under any other
+// grant, or once the turn is counted.
+func (g *ViewBuildGate) noteFlipBuild() {
+	if g == nil {
+		return
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.active && g.activeFlip {
+		g.activeFlip = false
+		g.recordPriorityLocked(g.activePriority, false)
+	}
+}
+
 func (w *viewBuildWaiter) promotable() bool {
 	return w.demand != nil || w.attempt != nil && w.attempt.demand != nil || w.promotionRequested != ""
 }
@@ -874,6 +975,9 @@ func takeBuildDemand(signal <-chan struct{}, a *buildAttempt) string {
 func (g *ViewBuildGate) recordDequeuedLocked(waiter *viewBuildWaiter) {
 	if waiter.retirement {
 		g.retirementQueued--
+	}
+	if waiter.flip {
+		g.flipsQueued--
 	}
 	if waiter.priority == ViewBuildBackground && waiter.promotable() {
 		g.promotableQueued--
