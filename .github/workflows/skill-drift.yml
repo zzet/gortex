@@ -34,15 +34,39 @@ on:
 permissions:
   contents: read
 
+env:
+  # Same C flags as ci.yml. The build cache depends on them.
+  CGO_CFLAGS: -O2 -g -fno-strict-aliasing
+  CGO_CXXFLAGS: -O2 -g -fno-strict-aliasing
+
 jobs:
   skill-drift:
-    runs-on: ubuntu-latest
+    # The image of ci.yml's Linux jobs, so that its build cache fits.
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
+          # setup-go would save its own copy of the Go cache for every PR.
+          cache: false
+
+      - name: Locate the Go build and module caches
+        id: gocache
+        run: |
+          echo "build=$(go env GOCACHE)" >> "$GITHUB_OUTPUT"
+          echo "mod=$(go env GOMODCACHE)" >> "$GITHUB_OUTPUT"
+          echo "go=$(go env GOVERSION)" >> "$GITHUB_OUTPUT"
+
+      # Read-only: ci.yml saves this cache on main.
+      - name: Restore the product build cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ${{ steps.gocache.outputs.build }}
+            ${{ steps.gocache.outputs.mod }}
+          key: go-build-${{ runner.os }}-${{ runner.arch }}-${{ steps.gocache.outputs.go }}-${{ hashFiles('go.mod', 'go.sum') }}
 
       - name: Build CLI
         run: go build -o gortex ./cmd/gortex/

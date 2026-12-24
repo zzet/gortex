@@ -170,7 +170,7 @@ func LoadRegistryFromGraphChecked(ctx context.Context, r graph.Reader, opts Regi
 	}
 	identities := make(map[persistedContractRecordKey]bool)
 	ownedIDs := make(map[string]bool)
-	for _, row := range p.OwnerRows {
+	for i, row := range p.OwnerRows {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
@@ -184,10 +184,12 @@ func LoadRegistryFromGraphChecked(ctx context.Context, r graph.Reader, opts Regi
 		}
 		target := p.Targets[e.To]
 		if target == nil {
-			return nil, graph.ErrContractProjectionIncomplete
+			return nil, graph.ContractOwnerRowsError(graph.ErrContractProjectionIncomplete, "no contract node", p.OwnerRows, i,
+				func(other *graph.Edge) bool { return p.Targets[other.To] == nil })
 		}
 		if p.SourceNodes[e.From] == nil {
-			return nil, graph.ErrContractProjectionIncomplete
+			return nil, graph.ContractOwnerRowsError(graph.ErrContractProjectionIncomplete, "no source node", p.OwnerRows, i,
+				func(other *graph.Edge) bool { return p.SourceNodes[other.From] == nil })
 		}
 		var c Contract
 		if opts.UseScope {
@@ -196,7 +198,8 @@ func LoadRegistryFromGraphChecked(ctx context.Context, r graph.Reader, opts Regi
 			c = contractFromOwnerNode(target, e, row.RepoPrefix)
 		}
 		if c.ID == "" {
-			return nil, graph.ErrContractProjectionIncomplete
+			return nil, graph.ContractOwnerRowsError(graph.ErrContractProjectionIncomplete, "an unusable contract node", p.OwnerRows, i,
+				func(other *graph.Edge) bool { return other.To == e.To })
 		}
 		identities[persistedContractKey(c)] = true
 		if err := add(c); err != nil {

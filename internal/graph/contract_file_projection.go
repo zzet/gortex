@@ -23,6 +23,26 @@ var (
 	ErrContractOwnerSourceMissing = fmt.Errorf("%w", ErrContractProjectionIncomplete)
 )
 
+// ContractOwnerRowsError refuses a projection at the ownership edge rows[at]
+// and wraps cause. The message counts the rows that are broken in the same way
+// and names that one edge with its file and repository; it never lists them.
+func ContractOwnerRowsError(cause error, problem string, rows []RepoEdgeRow, at int, broken func(*Edge) bool) error {
+	count := 0
+	for _, row := range rows {
+		if row.Edge != nil && broken(row.Edge) {
+			count++
+		}
+	}
+	edge, repo := rows[at].Edge, rows[at].RepoPrefix
+	// A row without a source node has no attributed repository. The edge
+	// itself names the one that recorded it.
+	if recorded, ok := edge.Meta["contract_owner_repo_prefix"].(string); ok {
+		repo = recorded
+	}
+	return fmt.Errorf("%w: %d of %d ownership edges have %s, for example the %s edge from %q to %q in file %q of repository %q",
+		cause, count, len(rows), problem, edge.Kind, edge.From, edge.To, edge.FilePath, repo)
+}
+
 // ContractFileProjection contains complete selected rows, not a full registry.
 // OwnerRows includes same-ID siblings across repositories and handles_route
 // evidence needed to determine legacy scalar liveness. OffFileOwnerRows are
@@ -326,10 +346,11 @@ func CompleteContractIDProjection(ctx context.Context, r Reader, ids []string) (
 	}
 	p.SourceNodes = sources.SourceNodes
 	visible := p.OwnerRows[:0]
-	for _, row := range p.OwnerRows {
+	for i, row := range p.OwnerRows {
 		source := p.SourceNodes[row.Edge.From]
 		if source == nil {
-			return ContractFileProjection{}, ErrContractOwnerSourceMissing
+			return ContractFileProjection{}, ContractOwnerRowsError(ErrContractOwnerSourceMissing, "no source node", p.OwnerRows, i,
+				func(e *Edge) bool { return p.SourceNodes[e.From] == nil })
 		}
 		row.RepoPrefix = source.RepoPrefix
 		visible = append(visible, row)

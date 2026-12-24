@@ -1600,16 +1600,21 @@ func (s *localizationTerminalState) deferNewUserBoundary(task string) {
 	s.commitLocalizationLocked(newLocalizationOpenCompletion(), fingerprint)
 }
 
+// The holder keeps its reservation until its handler returns, so only a fixed retry hint is possible.
+const localizationInProgressRetryAfterSeconds = 5
+
 func localizationInProgressResult() *mcpgo.CallToolResult {
 	return NewStructuredErrorResult(StructuredError{
 		ErrorCode: ErrCodeLocalizationComplete,
-		Message:   "a localization request is already in progress for this session",
+		Message:   fmt.Sprintf("a localization request is already in progress for this session; retry after %ds", localizationInProgressRetryAfterSeconds),
+		Retriable: true,
 		Data: map[string]any{
 			"completion": map[string]any{
 				"state": "localization_in_progress", "scope": "localization",
 				"required_action": "wait", "allowed_tool_calls": 0,
-				"contract_version": localizationTerminalContractV2,
-				"enforceable":      false,
+				"contract_version":    localizationTerminalContractV2,
+				"enforceable":         false,
+				"retry_after_seconds": localizationInProgressRetryAfterSeconds,
 			},
 			"facade": "explore", "operation": "localize",
 		},

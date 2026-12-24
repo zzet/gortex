@@ -50,7 +50,12 @@ var (
 	trackNotifyDaemonTrackFn = notifyDaemonTrack
 	trackInventoryFn         = gitstate.Inventory
 	trackRollbackSaveFn      = (*config.GlobalConfig).Save
+	trackFamilyOverviewFn    = trackedFamilyOverview
 )
+
+// trackFamilyOverviewTimeout bounds the family listing a finished track reads
+// for its primary-branch warning.
+const trackFamilyOverviewTimeout = 2 * time.Second
 
 // trackPollInterval is how often --wait re-queries the daemon. A package var so
 // tests can drop it to a sub-millisecond tick instead of waiting whole seconds.
@@ -320,7 +325,9 @@ func runTrack(cmd *cobra.Command, args []string) error {
 	if decision != daemonUnavailable {
 		notifyFn := trackNotifyDaemonTrackFn
 		notifyErr, notifyTimedOut := beforeTrackDeadline(waitDeadline, func() error {
-			return notifyFn(absPath, daemonName, waitDeadline)
+			return notifyTrackWaitingForLoad(func() error {
+				return notifyFn(absPath, daemonName, waitDeadline)
+			}, absPath, effectiveLoadingWait(), waitDeadline, w)
 		})
 		if notifyTimedOut || trackDeadlineExpired(waitDeadline) {
 			return trackWaitTimeoutError(absPath, trackWaitTimeout, "waiting for the daemon to accept the repository")
@@ -339,6 +346,7 @@ func runTrack(cmd *cobra.Command, args []string) error {
 				prefix:         prefix,
 				alreadyTracked: already,
 			})
+			emitPrimaryBranchWarning(w, absPath)
 			return nil
 		}
 		var configErr *trackConfigPersistenceError
@@ -572,6 +580,29 @@ func removeAddedRepoEntry(path string) error {
 // path will be tracked and whether a daemon will pick it up immediately. Only
 // emitted when stderr is a TTY — non-TTY runs (CI scripts) stay quiet so
 // existing piped output still parses.
+func notifyTrackWaitingForLoad(notify func() error, absPath string, wait time.Duration, deadline time.Time, diagnostics io.Writer) error {
+	err := notify()
+	var loading *repoLoadingError
+	if !errors.As(err, &loading) || wait <= 0 {
+		return err
+	}
+	fmt.Fprintf(diagnostics, "[gortex] the daemon is still loading (%s); waiting up to %s to track %s\n",
+		loading.progress(), wait.Round(time.Second), absPath)
+	start := time.Now()
+	until := start.Add(wait)
+	if !deadline.IsZero() && deadline.Before(until) {
+		until = deadline
+	}
+	for time.Now().Before(until) {
+		time.Sleep(min(loadingWaitPoll, time.Until(until)))
+		if err = notify(); !errors.As(err, &loading) {
+			return err
+		}
+	}
+	loading.waited = time.Since(start)
+	return loading
+}
+
 // notifyDaemonTrack hands the repo to a running daemon via the control
 // socket. It returns an error when the daemon can't be reached or rejects
 // the request. A prefix collision is fatal and rolls back a new config
@@ -615,6 +646,44 @@ func notifyDaemonTrack(absPath, name string, deadline time.Time) error {
 		return fmt.Errorf("track rejected: %s %s", resp.ErrorCode, resp.ErrorMsg)
 	}
 	return nil
+}
+
+// trackedFamilyOverview reads the tracked checkout's family from the daemon,
+// the same listing `gortex repos families --family <path>` renders. It serves
+// only a warning, so it neither waits for a loading repository nor outlasts
+// trackFamilyOverviewTimeout.
+func trackedFamilyOverview(absPath string) (json.RawMessage, error) {
+	exec, err := resolveExecutorWithToolSurface(checkoutsRelayPath(absPath), cliLegacyToolSurface, cliLegacyToolMode, io.Discard)
+	if err != nil {
+		return nil, err
+	}
+	defer exec.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), trackFamilyOverviewTimeout)
+	defer cancel()
+	return exec.CallTool(ctx, "list_checkouts", map[string]any{"family": absPath})
+}
+
+// emitPrimaryBranchWarning tells the user, after a track, that the family's
+// primary is not on its default branch. A track never moves an existing
+// primary, so tracking the default-branch checkout after a feature branch
+// leaves the feature branch as the base every automatic worktree composes
+// over; the warning names the set-primary command that moves it. A family the
+// daemon cannot describe right now is skipped: the warning is advice, and
+// the track itself has already succeeded.
+func emitPrimaryBranchWarning(w io.Writer, absPath string) {
+	raw, err := trackFamilyOverviewFn(absPath)
+	if err != nil {
+		return
+	}
+	var payload familiesPayload
+	if json.Unmarshal(raw, &payload) != nil {
+		return
+	}
+	for _, family := range payload.Families {
+		if warning := primaryBranchWarning(family); warning != "" {
+			fmt.Fprintf(w, "[gortex] warning: %s\n", warning)
+		}
+	}
 }
 
 func emitTrackBanner(w io.Writer, absPath string, daemonUp bool) {

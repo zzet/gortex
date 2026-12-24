@@ -310,6 +310,16 @@ func (idx *Indexer) reindexIncrementalFilesBatched(
 		return invalidation, reparsed, failed, versionChanged
 	}
 
+	if markerBatch != nil && markerBatch.overtaken != nil && len(staleFiles) == 1 && len(failed) == 1 &&
+		slices.Equal(failed, versionChanged) && markerBatch.overtaken() {
+		// The queued newer edit applies this file from its own read. Applying
+		// it here too would only hold the lane for the same work twice.
+		markerBatch.bodyOvertaken = true
+		idx.reparsedThisRun.Store(true)
+		invalidation.Files = appendUniqueSorted(invalidation.Files, idx.graphFilePaths(failed)...)
+		return invalidation, reparsed, failed, versionChanged
+	}
+
 	var retryPaths, permissionFailed []string
 	for _, path := range failed {
 		if errors.Is(idx.fileIndexFailureError(path), os.ErrPermission) {
@@ -660,6 +670,9 @@ func (idx *Indexer) reindexIncrementalChunk(
 			readFailed = append(readFailed, filePath)
 		}
 	}
+	if markerBatch != nil && markerBatch.overtaken != nil && len(receipts) == 1 {
+		markerBatch.bodyRead = receipts[0].readVersion
+	}
 	freshPaths, stalePaths := idx.recordFileReadVersionsBatched(receipts)
 	mtimes.end()
 	receiptTiming.complete(nil, zap.Int("fresh_files", len(freshPaths)), zap.Int("stale_files", len(stalePaths)))
@@ -926,6 +939,10 @@ func (idx *Indexer) commitIncrementalStages(
 	}()
 
 	nuxtCheck := idx.nuxtBindingChecker()
+	addedNames := make(map[string]struct{})
+	for _, stage := range stages {
+		collectAddedNames(addedNames, stage.priorNodes, extractionNodes(stage.result))
+	}
 	for _, stage := range stages {
 		stage.reuse, stage.priorPending = captureIncrementalStateFromView(
 			stage.priorNodes, view.outByNode, view.nodesByID,
@@ -962,6 +979,7 @@ func (idx *Indexer) commitIncrementalStages(
 			stripReuseSemanticMeta(stage.reuse)
 		}
 		pruneJSReuseForStage(stage.graphPath, stage.reuse, stage.priorNodes, extractionNodes(stage.result), extractionEdges(stage.result), nuxtCheck)
+		dropReuseOfAddedNames(stage.reuse, addedNames)
 	}
 
 	// A metadata-only edge refresh cannot safely race a sibling structural
@@ -1054,6 +1072,7 @@ func (idx *Indexer) commitIncrementalStages(
 	}
 	for _, stage := range structural {
 		applyResolvedOutEdgesFromView(stage.result.Edges, stage.reuse, existing)
+		keepMethodOwners(stage.result.Edges, stage.reuse, func([]string) map[string]struct{} { return existing })
 		if !idx.deferGlobalPasses.Load() {
 			stage.abSnap = snapshotAffectedByFromView(stage.priorNodes, view)
 		}
@@ -1066,6 +1085,7 @@ func (idx *Indexer) commitIncrementalStages(
 			stage.metadataOnly = false
 			structural = append(structural, stage)
 			applyResolvedOutEdgesFromView(stage.result.Edges, stage.reuse, existing)
+			keepMethodOwners(stage.result.Edges, stage.reuse, func([]string) map[string]struct{} { return existing })
 			if !idx.deferGlobalPasses.Load() {
 				stage.abSnap = snapshotAffectedByFromView(stage.priorNodes, view)
 			}
@@ -1431,11 +1451,13 @@ func (idx *Indexer) commitStructuralIncrementalBatch(
 	replaced = append(replaced, outgoingEndpointFiles(view.outByNode, view.nodesByID)...)
 	endReplace := idx.structuralReplace.begin(replaced...)
 	defer endReplace()
-	carried, npmConsumers, renamedCallers, err := restubIncomingRefsFromViewWithFence(idx.graph, stages, view, markerBatch, fenceBeforeWrite)
+	carried, moves, npmConsumers, renamedCallers, err := planIncomingRestub(idx.graph, stages, view, fenceBeforeWrite)
 	if err != nil {
 		idx.bindingWriteErr = err
 		return
 	}
+	markerBatch.recordRemovedMethodOwners(stages, view)
+	markerBatch.recordMethodOwners(moves)
 	if markerBatch != nil {
 		if len(npmConsumers) > 0 {
 			markerBatch.npmConsumerFiles = appendUniqueSorted(markerBatch.npmConsumerFiles, npmConsumers...)
@@ -1469,24 +1491,10 @@ func (idx *Indexer) commitStructuralIncrementalBatch(
 	idx.deleteStaleSymbolFTS(oldFTSNodeIDs, nodes)
 	idx.applyLap("fts_delete")
 	evictBatch := markerBatch
-	var keep []*graph.Edge
 	if fenceBeforeWrite == nil {
 		evictBatch = nil
-	} else {
-		keep = keptCarriedEdges(carried, view, nodes)
 	}
 	idx.noteStdlibStubCandidates(&view, append(append([]string(nil), paths...), legacyPaths...)...)
-	if err := idx.evictFileIdentitiesWithFence(paths, legacyIDs, legacyPaths, evictBatch, keep); err != nil {
-		idx.bindingWriteErr = err
-		return
-	}
-	inStructuralReplaceWindow("structuralBatch", paths)
-	idx.applyLap("evict")
-	// The carried in-edges ride the same AddBatch as the fresh payload: the
-	// eviction above deletes every edge incident to a doomed node, including
-	// the ones whose SOURCE survives, so an edge the restub frontier left
-	// alone has to be re-stated here or it is lost. See
-	// restubIncomingRefsFromView.
 	// A function re-derived unchanged keeps its clone rows (clone_carry.go).
 	carried = append(carried, idx.carryCloneRowsOfUnchangedBodies(stages, view, nodes)...)
 	// enrichAndMarkIncrementalStages clears the marker for files it
@@ -1496,7 +1504,18 @@ func (idx *Indexer) commitStructuralIncrementalBatch(
 			stampReparseLedger(stage.result.Nodes)
 		}
 	}
-	idx.addIncrementalNodes(nodes, append(edges, carried...), markerBatch)
+	// The carried in-edges ride the same write as the fresh payload: the
+	// eviction deletes every edge incident to a doomed node, including
+	// the ones whose SOURCE survives, so an edge the restub frontier left
+	// alone has to be re-stated here or it is lost. See
+	// restubIncomingRefsFromView.
+	if err := idx.replaceFileIdentities(store_sqlite.FileReplacement{
+		Paths: paths, NodeIDs: legacyIDs, LegacyPaths: legacyPaths,
+		Nodes: nodes, Edges: append(edges, carried...), Moves: moves, Keep: keptCarriedEdges(carried, view, nodes),
+	}, evictBatch, markerBatch); err != nil {
+		idx.bindingWriteErr = err
+		return
+	}
 	endReplace()
 	inStructuralReplaceWindow("structuralBatchAdded", paths)
 	idx.restateUnchangedContracts(stages)
@@ -1731,12 +1750,10 @@ func restubFrontierForStage(
 	if len(priorShapes) == 0 {
 		return restubFrontier{conservative: true, survivingIDs: survivingIDs}
 	}
-	fresh := semanticShapeSet(
-		stage.result.Nodes,
-		symbolShapeAdjacencyFromExtraction(stage.result.Nodes, stage.result.Edges),
-	)
+	nodes, edges := storedExtractionIdentities(stage.result.Nodes, stage.result.Edges)
+	fresh := semanticShapeSet(nodes, symbolShapeAdjacencyFromExtraction(nodes, edges))
 	priorVisibility := visibilityByStableKey(stage.priorNodes)
-	freshVisibility := visibilityByStableKey(stage.result.Nodes)
+	freshVisibility := visibilityByStableKey(nodes)
 
 	changedNames := make(map[string]struct{})
 	for _, key := range semanticShapeDelta(priorShapes, fresh) {
@@ -1776,11 +1793,19 @@ func parkMarkdownPathLinks(edges []*graph.Edge, fileID string, evicted map[strin
 	return moves
 }
 
-func restubStubForEdge(edge *graph.Edge, nodeName, defaultStub string) (string, bool) {
+// restubStubForEdge returns the stub an edge into node is parked on, and
+// whether the stub carries another name than node.
+//
+// A Go call to a method keeps the member form a parse gives it: parked as a
+// plain call, a guess at an unrelated method would be reported as certain.
+func restubStubForEdge(edge *graph.Edge, node *graph.Node, defaultStub string) (string, bool) {
 	if edge != nil && edge.Meta != nil {
 		if local, _ := edge.Meta[graph.JSLexicalRequireLocalMeta].(string); local != "" {
-			return graph.UnresolvedMarker + local, local != nodeName
+			return graph.UnresolvedMarker + local, local != node.Name
 		}
+	}
+	if edge != nil && edge.Kind == graph.EdgeCalls && node.Kind == graph.KindMethod && strings.HasSuffix(edge.FilePath, ".go") {
+		return graph.UnresolvedMarker + "*." + node.Name, false
 	}
 	return defaultStub, false
 }
@@ -2114,12 +2139,23 @@ func keptCarriedEdges(carried []*graph.Edge, view incrementalPriorView, nodes []
 			readded[n.ID] = struct{}{}
 		}
 	}
+	prior := make(map[*graph.Edge]struct{})
+	seen := make(map[string]struct{})
 	var keep []*graph.Edge
 	for _, e := range carried {
 		if e == nil {
 			continue
 		}
-		if _, ok := readded[e.To]; ok && slices.Contains(view.inByNode[e.To], e) {
+		if _, ok := readded[e.To]; !ok {
+			continue
+		}
+		if _, loaded := seen[e.To]; !loaded {
+			seen[e.To] = struct{}{}
+			for _, in := range view.inByNode[e.To] {
+				prior[in] = struct{}{}
+			}
+		}
+		if _, asRead := prior[e]; asRead {
 			keep = append(keep, e)
 		}
 	}
@@ -2132,20 +2168,27 @@ func restubIncomingRefsFromViewWithCallers(
 	view incrementalPriorView,
 	markerBatch *reparsePendingEnrichmentBatch,
 ) ([]*graph.Edge, []string, []string, error) {
-	return restubIncomingRefsFromViewWithFence(g, stages, view, markerBatch, nil)
+	carried, moves, npmConsumers, renamedCallers, err := planIncomingRestub(g, stages, view, nil)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	markerBatch.recordRemovedMethodOwners(stages, view)
+	applyRestubMoves(g, moves, markerBatch)
+	return carried, npmConsumers, renamedCallers, nil
 }
 
-// restubIncomingRefsFromViewWithFence is restubIncomingRefsFromViewWithCallers
-// that calls fenceBeforeWrite, when set, before its first graph write: the
-// npm import parking and the edge reindex. A save that writes neither leaves
-// the fence to the eviction that follows.
-func restubIncomingRefsFromViewWithFence(
+// planIncomingRestub is restubIncomingRefsFromViewWithCallers that returns the
+// moves to the stubs instead of applying them, so the caller can commit them
+// with the eviction they protect against: parked ahead of it, a reference
+// loses the dataflow rows that follow it when the eviction then fails. It
+// still writes the npm import parking, and calls fenceBeforeWrite, when set,
+// ahead of that.
+func planIncomingRestub(
 	g graph.Store,
 	stages []*incrementalBatchStage,
 	view incrementalPriorView,
-	markerBatch *reparsePendingEnrichmentBatch,
 	fenceBeforeWrite func() error,
-) ([]*graph.Edge, []string, []string, error) {
+) ([]*graph.Edge, []graph.EdgeReindex, []string, []string, error) {
 	evicted := structuralPriorIDs(stages)
 	reparsed := reparsedPaths(stages)
 	// An incoming dataflow source can be a placeholder with no node to
@@ -2157,19 +2200,27 @@ func restubIncomingRefsFromViewWithFence(
 	}
 	if fenceBeforeWrite != nil && hasTrackedNpmIncoming(evicted, view.inByNode) {
 		if err := fenceBeforeWrite(); err != nil {
-			return nil, nil, nil, err
+			return nil, nil, nil, nil, err
 		}
 	}
 	npmConsumers, err := restubTrackedNpmImportsFromView(g, evicted, view.inByNode)
 	if err != nil {
-		return nil, nil, nil, err
+		return nil, nil, nil, nil, err
 	}
 	var reindexes []graph.EdgeReindex
 	var carried []*graph.Edge
 	var renamedCallerSet map[string]struct{}
 	carriedSeen := make(map[*graph.Edge]struct{})
+	var freshNodes []*graph.Node
 	for _, stage := range stages {
+		freshNodes = append(freshNodes, extractionNodes(stage.result)...)
+	}
+	typeOwners := newGoTypeOwners(g, evicted, freshNodes)
+	reindexes = append(reindexes, typeOwners.linksToAddedTypes()...)
+	frontiers := make([]restubFrontier, len(stages))
+	for i, stage := range stages {
 		frontier := restubFrontierForStage(stage, view)
+		frontiers[i] = frontier
 		// A skipped parse says nothing about the exports: restub as for
 		// any other language and keep the callers' facts.
 		jsModule := closureJSTSPath(stage.graphPath) && !parseSkipped(extractionNodes(stage.result))
@@ -2277,7 +2328,7 @@ func restubIncomingRefsFromViewWithFence(
 					refSites = make(map[dataflowSourceSite]refSiteStub)
 				}
 				site := dataflowSourceSite{filePath: edge.FilePath, line: edge.Line}
-				edgeStub, _ := restubStubForEdge(edge, node.Name, defaultStub)
+				edgeStub, _ := restubStubForEdge(edge, node, defaultStub)
 				cand := refSiteStub{
 					prefix: graph.RepoPrefixOfID(edge.From),
 					stub:   edgeStub,
@@ -2373,10 +2424,32 @@ func restubIncomingRefsFromViewWithFence(
 					}
 					continue
 				}
-				if edge == nil || !graph.IsResolvableRefEdge(edge.Kind) || graph.IsUnresolvedTarget(edge.To) {
+				if edge == nil || graph.IsUnresolvedTarget(edge.To) {
 					continue
 				}
 				if _, sourceEvicted := evicted[edge.From]; sourceEvicted {
+					continue
+				}
+				if graph.EdgeKeptByOtherFile(edge.Kind) {
+					// Derived from the other file and the identity alone, so
+					// it holds while the identity does, whatever its contract.
+					// A tests edge follows its call instead: when that is
+					// decided again, so is the edge.
+					if _, survives := frontier.survivingIDs[node.ID]; survives {
+						if _, duplicate := carriedSeen[edge]; !duplicate && (edge.Kind != graph.EdgeTests || !restub) {
+							carriedSeen[edge] = struct{}{}
+							carried = append(carried, edge)
+						}
+						continue
+					}
+					move, park := linkOffLostTarget(edge, node, typeOwners)
+					if move != nil {
+						reindexes = append(reindexes, *move)
+					}
+					if !park {
+						continue
+					}
+				} else if !graph.IsResolvableRefEdge(edge.Kind) {
 					continue
 				}
 				oldTo := edge.To
@@ -2393,7 +2466,7 @@ func restubIncomingRefsFromViewWithFence(
 					carried = append(carried, edge)
 					continue
 				}
-				edgeStub, isRenamed := restubStubForEdge(edge, node.Name, defaultStub)
+				edgeStub, isRenamed := restubStubForEdge(edge, node, defaultStub)
 				if isRenamed {
 					edge.To = edgeStub
 					edge.CrossRepo = false
@@ -2418,18 +2491,19 @@ func restubIncomingRefsFromViewWithFence(
 			}
 		}
 	}
-	if fenceBeforeWrite != nil && len(reindexes) > 0 {
-		if err := fenceBeforeWrite(); err != nil {
-			return nil, nil, nil, err
-		}
-	}
-	markerBatch.recordDropped(graph.ApplyEdgeReindexes(g, reindexes))
-	recordParkedReferences(g, reindexes)
 	var renamedCallers []string
 	if len(renamedCallerSet) > 0 {
 		renamedCallers = sortedStringKeys(renamedCallerSet)
 	}
-	return mergeCarriedReExports(canonicalizeLegacyCarried(stages, evicted, carried)), npmConsumers, renamedCallers, nil
+	carried = dataflowOffLostTargets(carried, stages, frontiers, evicted)
+	return mergeCarriedReExports(canonicalizeLegacyCarried(stages, evicted, carried)), reindexes, npmConsumers, renamedCallers, nil
+}
+
+// applyRestubMoves parks the references a restub planned.
+func applyRestubMoves(g graph.Store, moves []graph.EdgeReindex, markerBatch *reparsePendingEnrichmentBatch) {
+	markerBatch.recordMethodOwners(moves)
+	markerBatch.recordDropped(graph.ApplyEdgeReindexes(g, moves))
+	recordParkedReferences(g, moves)
 }
 
 // dataflowSourceSite is a reference's site: the file that records it and its
@@ -2555,23 +2629,28 @@ func evictFilesBatched(g graph.Store, paths []string) (int, int) {
 }
 
 // evictDetachedRecordedEdges removes the edges recorded in paths that the
-// file eviction leaves behind: the ones whose source is no node (a dataflow
-// edge keyed from a call's placeholder, or from the stdlib / dependency stub
-// the placeholder was moved to). The eviction takes every edge touching one
-// of the files' nodes; these touch none, so a re-parse used to keep them next
-// to the fresh extraction's rows — the old site's row survived an edit that
-// moved the call to another line, which a whole index never shows. It runs
-// after the eviction, when the paths are covered, so a writer that tracks
-// ownership by recording file owns these rows. A store that cannot serve rows
-// by recording file keeps the old behaviour.
+// file eviction leaves behind. The eviction takes every edge touching one of
+// the files' nodes; these touch none, so a re-parse used to keep them next to
+// the fresh extraction's rows: the old site's row survived an edit that moved
+// it to another line, which a whole index never shows. Two groups go:
+//
+//   - dataflow edges (arg_of, value_flow, returns_to). Only the parser writes
+//     them, for the file they are recorded in, and later passes only move
+//     their ends, so a field of one file passed to a function of another
+//     leaves both ends outside the recording file;
+//   - edges whose source is no node: a call's placeholder, or the stdlib /
+//     dependency stub it was moved to.
+//
+// Every other kind stays. Another pass can own such a row (a co_change pair
+// of two other files, say), and the re-parse would not write it again.
+//
+// It runs after the eviction, when the paths are covered, so a writer that
+// tracks ownership by recording file owns these rows.
 func evictDetachedRecordedEdges(g graph.Store, paths []string) int {
-	reader, ok := graph.RecordedEdgesOf(g)
-	if !ok {
-		return 0
-	}
+	recorded, _ := graph.EdgesRecordedAt(g, paths)
 	var doomed []*graph.Edge
-	for _, edge := range reader.RecordedEdgesAt(paths) {
-		if edge != nil && (strings.Contains(edge.From, graph.UnresolvedMarker) || graph.IsStub(edge.From)) {
+	for _, edge := range recorded {
+		if edge != nil && (graph.IsDataflowKind(edge.Kind) || graph.DetachedEdgeSource(edge.From)) {
 			doomed = append(doomed, edge)
 		}
 	}
@@ -2896,35 +2975,8 @@ func (idx *Indexer) materializeDataflowParamsForFiles(graphPaths []string) {
 	for start := 0; start < len(graphPaths); start += deletedBatchFiles {
 		end := min(start+deletedBatchFiles, len(graphPaths))
 		paths := graphPaths[start:end]
-		nodesByFile := idx.graph.GetFileNodesByPaths(paths)
-		legs.lap("file_nodes")
-		fromSet := make(map[string]struct{})
-		fileSet := make(map[string]struct{}, len(paths))
-		for _, graphPath := range paths {
-			fileSet[graphPath] = struct{}{}
-			for _, node := range nodesByFile[graphPath] {
-				if node != nil && node.ID != "" {
-					fromSet[node.ID] = struct{}{}
-				}
-			}
-		}
-		froms := make([]string, 0, len(fromSet))
-		for id := range fromSet {
-			froms = append(froms, id)
-		}
-		var edges []*graph.Edge
-		outgoing := idx.graph.GetOutEdgesByNodeIDs(froms)
+		edges := callDataflowEdgesAt(idx.graph, paths)
 		legs.lap("out_edges")
-		for _, rows := range outgoing {
-			for _, edge := range rows {
-				if edge == nil || (edge.Kind != graph.EdgeArgOf && edge.Kind != graph.EdgeReturnsTo) {
-					continue
-				}
-				if _, changedFile := fileSet[edge.FilePath]; changedFile {
-					edges = append(edges, edge)
-				}
-			}
-		}
 		rewriteDataflowBatchLegs(idx.graph, edges, legs, idx.dataflowParams)
 	}
 }
@@ -3085,43 +3137,8 @@ func affectedByDeltaFromExtraction(
 	if snap == nil {
 		return nil
 	}
-	adj := symbolShapeAdjacency{
-		inEdges:  make(map[string][]*graph.Edge),
-		outEdges: make(map[string][]*graph.Edge),
-		nodes:    make(map[string]*graph.Node, len(nodes)),
-	}
-	for _, node := range nodes {
-		if node != nil {
-			adj.nodes[node.ID] = node
-		}
-	}
-	for _, edge := range edges {
-		if edge == nil {
-			continue
-		}
-		adj.outEdges[edge.From] = append(adj.outEdges[edge.From], edge)
-		adj.inEdges[edge.To] = append(adj.inEdges[edge.To], edge)
-	}
-	current := make(map[string]symbolShape)
-	for _, node := range nodes {
-		if node == nil || node.Name == "" || !graph.IsReferenceableSymbol(node.Kind) {
-			continue
-		}
-		key := stableSymbolKey(node)
-		shape := current[key]
-		shape.kind = node.Kind
-		shape.shape += symbolShapeFromAdjacency(node, adj) + "\n"
-		current[key] = shape
-	}
-	var delta []string
-	for key, old := range snap.symbols {
-		fresh, exists := current[key]
-		if !exists || fresh.kind != old.kind || fresh.shape != old.shape {
-			delta = append(delta, key)
-		}
-	}
-	sort.Strings(delta)
-	return delta
+	nodes, edges = storedExtractionIdentities(nodes, edges)
+	return semanticShapeDelta(snap.symbols, semanticShapeSet(nodes, symbolShapeAdjacencyFromExtraction(nodes, edges)))
 }
 
 // affectedByBatchPlan is the file set one affected-by pass will re-resolve,
@@ -3372,16 +3389,30 @@ func (idx *Indexer) executeAffectedByPlan(plan affectedByBatchPlan) *resolver.Re
 	if len(plan.files) == 0 {
 		return nil
 	}
-	idx.observeIncrementalCatchup("affected_by", plan.files)
+	stats := idx.rebindAffectedFiles(plan.files)
+	idx.synthesizeAffectedExternalCalls(plan.files)
+	return stats
+}
+
+func (idx *Indexer) rebindAffectedFiles(files []string) *resolver.ResolveStats {
+	idx.observeIncrementalCatchup("affected_by", files)
 	// The affected files are referrers of the changed declarations: their own
 	// references re-bind, while the references parked on the names they
 	// declare did not move (ResolveFilesOutgoing).
-	stats := idx.resolver.ResolveFilesOutgoing(plan.files)
+	stats := idx.resolver.ResolveFilesOutgoing(files)
 	// A changed contract moved the referrers' arguments back to the callee
 	// (argOfIntoSurvivingOwner); map them onto its current parameters.
-	idx.materializeDataflowParamsForFiles(plan.files)
-	resolver.SynthesizeExternalCallsForFiles(idx.graph, idx.externalCallSynthesisEnabled(), plan.files)
+	idx.materializeDataflowParamsForFiles(files)
 	return stats
+}
+
+func (idx *Indexer) synthesizeAffectedExternalCalls(files []string) {
+	started := time.Now()
+	landed := resolver.SynthesizeExternalCallsForFiles(idx.graph, idx.externalCallSynthesisEnabled(), files)
+	if ce := idx.logger.Check(zap.DebugLevel, "indexer: external calls of dependent files"); ce != nil {
+		ce.Write(zap.String("repo", idx.repoPrefix), zap.Int("files", len(files)),
+			zap.Int("landed", landed), zap.Duration("elapsed", time.Since(started)))
+	}
 }
 
 func (idx *Indexer) reresolveAffectedByStages(stages []*incrementalBatchStage) *resolver.ResolveStats {
@@ -3601,6 +3632,9 @@ func (idx *Indexer) evictDeletedFilesBatchedWithCallers(
 			if markerBatch != nil {
 				markerBatch.renamedRequireCallers = appendUniqueSorted(markerBatch.renamedRequireCallers, batchRenamed...)
 			}
+		}
+		if markerBatch != nil {
+			plan.TypeIDs = appendUniqueSorted(plan.TypeIDs, markerBatch.methodOwners...)
 		}
 		idx.deleteEnrichmentByNodeIDs(nodeIDs)
 		// Canonical FTS lifetime is decided with its owners in the backend.

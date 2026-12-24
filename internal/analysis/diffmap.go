@@ -1249,6 +1249,16 @@ func joinHunksToSymbolsContext(ctx context.Context, g graph.Reader, repoPrefix s
 // otherwise silently zero out — every hunk drops, every diff-driven tool
 // reports an empty changeset.
 func GitDiffArgs(scope, baseRef string, unified int) []string {
+	// --relative scopes output and paths to the directory git runs in (the
+	// indexed root, via -C), so a root that is a subfolder of a larger
+	// repository sees only its own changes, with root-relative paths. At the
+	// repository top level it changes nothing.
+	return append(gitDiffScopeArgs(scope, baseRef), fmt.Sprintf("--unified=%d", unified), "--relative")
+}
+
+// gitDiffScopeArgs is the part of the argv that chooses what is compared,
+// without an output format.
+func gitDiffScopeArgs(scope, baseRef string) []string {
 	args := []string{
 		"-c", "diff.mnemonicPrefix=false",
 		"-c", "diff.noprefix=false",
@@ -1273,11 +1283,7 @@ func GitDiffArgs(scope, baseRef string, unified int) []string {
 		args = append(args, baseRef+"...HEAD")
 	default: // unstaged — bare `git diff`
 	}
-	// --relative scopes output and paths to the directory git runs in (the
-	// indexed root, via -C), so a root that is a subfolder of a larger
-	// repository sees only its own changes, with root-relative paths. At the
-	// repository top level it changes nothing.
-	return append(args, fmt.Sprintf("--unified=%d", unified), "--relative")
+	return args
 }
 
 func buildDiffArgs(scope, baseRef string) []string {

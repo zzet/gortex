@@ -292,6 +292,23 @@ func TestStaleLangsDetection(t *testing.T) {
 			snapshotJSON(t, map[string]int{"julia": 2})); !reflect.DeepEqual(got, []string{"julia"}) {
 			t.Errorf("snapshot stored at the previous julia version = %v, want [julia]", got)
 		}
+		// The OCaml calls-edge fix (#2764) shipped `.ml`/`.mli` into the
+		// salt map in the same change, so a previous release's snapshot
+		// has no ocaml key at all — a store whose OCaml functions never
+		// got calls edges must restage without a content change.
+		if got := ExtractorVersionStaleLangs(
+			snapshotJSON(t, nil, "ocaml")); !reflect.DeepEqual(got, []string{"ocaml"}) {
+			t.Errorf("previous-release snapshot without ocaml = %v, want [ocaml]", got)
+		}
+		if got := ExtractorVersionStaleLangs(
+			snapshotJSON(t, map[string]int{"ocaml": 1})); !reflect.DeepEqual(got, []string{"ocaml"}) {
+			t.Errorf("snapshot stored at the unversioned ocaml baseline = %v, want [ocaml]", got)
+		}
+		// Version 2 was one of two changes, and either store misses the other.
+		if got := ExtractorVersionStaleLangs(
+			snapshotJSON(t, map[string]int{"ocaml": 2})); !reflect.DeepEqual(got, []string{"ocaml"}) {
+			t.Errorf("snapshot stored at the previous ocaml version = %v, want [ocaml]", got)
+		}
 		if got := extractorVersionsSnapshot()[postExtractionPolicySnapshotKey]; got != postExtractionPolicyVersion {
 			t.Errorf("persisted policy epoch = %d, want %d", got, postExtractionPolicyVersion)
 		}
@@ -330,8 +347,8 @@ func TestStaleLangsDetection(t *testing.T) {
 			"Client.swift": policySalt + "|swift@4",
 			"Client.scala": policySalt + "|scala@4",
 			"index.htm":    policySalt + "|html@3",
-			"model.ml":     policySalt + "|ocaml@2",
-			"model.mli":    policySalt + "|ocaml@2",
+			"model.ml":     policySalt + "|ocaml@3",
+			"model.mli":    policySalt + "|ocaml@3",
 		} {
 			if got := merkleSaltFor(path); got != want {
 				t.Errorf("extractor salt for %s = %q, want %q", path, got, want)
@@ -385,6 +402,14 @@ func TestStaleLangsDetection(t *testing.T) {
 		if got, want := merkleSaltFor("src/model.jl"), policySalt+"|julia@3"; got != want {
 			t.Errorf("Julia extractor salt = %q, want %q", got, want)
 		}
+		// The Merkle half of the OCaml bump: without `.ml`/`.mli` → ocaml
+		// the leaf salt stays empty and Merkle mode misses the calls-edge
+		// fix the same way the mtime path would.
+		for _, path := range []string{"src/lib.ml", "src/lib.mli"} {
+			if got, want := merkleSaltFor(path), policySalt+"|ocaml@3"; got != want {
+				t.Errorf("OCaml extractor salt for %s = %q, want %q", path, got, want)
+			}
+		}
 	})
 
 	t.Run("lang_for_file", func(t *testing.T) {
@@ -395,6 +420,11 @@ func TestStaleLangsDetection(t *testing.T) {
 			t.Errorf("ExtractorLangForFile(.hxx) = %q, want cpp", got)
 		}
 		for path, want := range map[string]string{"src/widget.C": "cpp", "include/widget.H": "cpp", "src/widget.c": "c", "include/widget.h": "c"} {
+			if got := ExtractorLangForFile(path); got != want {
+				t.Errorf("ExtractorLangForFile(%s) = %q, want %q", path, got, want)
+			}
+		}
+		for path, want := range map[string]string{"src/lib.ml": "ocaml", "src/lib.mli": "ocaml"} {
 			if got := ExtractorLangForFile(path); got != want {
 				t.Errorf("ExtractorLangForFile(%s) = %q, want %q", path, got, want)
 			}

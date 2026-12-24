@@ -7,7 +7,9 @@ import (
 	"path/filepath"
 	"slices"
 	"sort"
+	"strconv"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -22,6 +24,7 @@ import (
 	"github.com/zzet/gortex/internal/parser"
 	"github.com/zzet/gortex/internal/parser/languages"
 	"github.com/zzet/gortex/internal/progress"
+	"github.com/zzet/gortex/internal/resolver"
 )
 
 type cancelAtStageReporter struct {
@@ -220,7 +223,7 @@ func TestCancelledDirectBuildKeepsItsRecordAndRestartRepairsIt(t *testing.T) {
 	}
 }
 
-func TestDirectBuildRecordsReplaceBeforeItsLastMtimesAndResolve(t *testing.T) {
+func TestDirectBuildRecordsReplaceOnceItsParseReturns(t *testing.T) {
 	for _, streaming := range []bool{false, true} {
 		for _, tracked := range []bool{false, true} {
 			name := "direct"
@@ -250,12 +253,15 @@ func TestDirectBuildRecordsReplaceBeforeItsLastMtimesAndResolve(t *testing.T) {
 						mtimesAtReplace = len(store.LoadFileMtimes("repo"))
 					}
 				})
-				var duringResolve []string
-				core := zapcore.NewCore(zapcore.NewJSONEncoder(zapcore.EncoderConfig{}), zapcore.AddSync(discardWriter{}), zap.InfoLevel)
+				phases := map[string]string{}
+				core, logs := observer.New(zap.InfoLevel)
 				logger := zap.New(core, zap.Hooks(func(e zapcore.Entry) error {
-					if e.Message == "resolver: pass start" {
-						row, _ := graph.FindRepoWork(store.RepoWork("repo"), graph.RepoWorkRetrack)
-						duringResolve = append(duringResolve, row.Phase)
+					switch e.Message {
+					case "indexer: parse subphases", "resolver: pass start":
+						if _, seen := phases[e.Message]; !seen {
+							row, _ := graph.FindRepoWork(store.RepoWork("repo"), graph.RepoWorkRetrack)
+							phases[e.Message] = row.Phase
+						}
 					}
 					return nil
 				}))
@@ -264,8 +270,13 @@ func TestDirectBuildRecordsReplaceBeforeItsLastMtimesAndResolve(t *testing.T) {
 				_, err := idx.IndexCtx(context.Background(), dir)
 				require.NoError(t, err)
 
-				require.NotEmpty(t, duringResolve, "control: the resolve pass was not observed")
-				assert.Equal(t, graph.RetrackPhaseReplace, duringResolve[0], "a kill during resolve would resume and skip the passes still owed")
+				decision := logs.FilterMessage("indexer: shadow-swap decision").All()
+				require.NotEmpty(t, decision)
+				require.Equal(t, false, decision[len(decision)-1].ContextMap()["shadow_taken"])
+				require.Equal(t, streaming, logs.FilterMessage("indexer: streaming-flush parse").Len() == 1)
+				require.Len(t, phases, 2, "control: the post-parse steps and the resolve pass were not both observed")
+				assert.Equal(t, graph.RetrackPhaseReplace, phases["indexer: parse subphases"], "a kill after the parse would resume and skip the passes still owed")
+				assert.Equal(t, graph.RetrackPhaseReplace, phases["resolver: pass start"], "a kill during resolve would resume and skip the passes still owed")
 				if !tracked {
 					assert.Zero(t, mtimesAtReplace, "every mtime was recorded while the record still said first_index")
 				}
@@ -323,3 +334,138 @@ func TestCancelledShadowReindexServesTheEarlierIndex(t *testing.T) {
 type discardWriter struct{}
 
 func (discardWriter) Write(p []byte) (int, error) { return len(p), nil }
+
+type cancelAtCheckCtx struct {
+	context.Context
+	cancel context.CancelFunc
+	at     int64
+	armed  atomic.Bool
+	checks atomic.Int64
+}
+
+func newCancelAtCheckCtx(at int64) *cancelAtCheckCtx {
+	ctx, cancel := context.WithCancel(context.Background())
+	return &cancelAtCheckCtx{Context: ctx, cancel: cancel, at: at}
+}
+
+func (c *cancelAtCheckCtx) Err() error {
+	if c.armed.Load() && c.checks.Add(1) == c.at {
+		c.cancel()
+	}
+	return c.Context.Err()
+}
+
+type armAtStageReporter struct {
+	stage string
+	ctx   *cancelAtCheckCtx
+}
+
+func (r armAtStageReporter) Report(stage string, _, _ int) {
+	if stage == r.stage {
+		r.ctx.armed.Store(true)
+	}
+}
+
+func TestPostResolvePassesStopBetweenBatches(t *testing.T) {
+	const edges = 3 * dataflowRewriteBatchSize
+	build := func() *graph.Graph {
+		g := graph.New()
+		g.AddNode(&graph.Node{ID: "a.go::callee", Kind: graph.KindFunction, Name: "callee", FilePath: "a.go"})
+		g.AddNode(&graph.Node{ID: "a.go::callee#param:x", Kind: graph.KindParam, Name: "x", FilePath: "a.go", Meta: map[string]any{"position": 0}})
+		g.AddEdge(&graph.Edge{From: "a.go::callee#param:x", To: "a.go::callee", Kind: graph.EdgeParamOf, FilePath: "a.go"})
+		for i := range edges {
+			from := "a.go::f" + strconv.Itoa(i)
+			g.AddNode(&graph.Node{ID: from, Kind: graph.KindFunction, Name: "f", FilePath: "a.go"})
+			g.AddEdge(&graph.Edge{From: from, To: "a.go::callee", Kind: graph.EdgeArgOf, FilePath: "a.go", Line: i, Meta: map[string]any{"arg_position": 0}})
+			g.AddEdge(&graph.Edge{From: from, To: "cfg::env::HOME", Kind: graph.EdgeReadsConfig, FilePath: "a.go", Line: i})
+		}
+		return g
+	}
+	lifted := func(g *graph.Graph) int {
+		n := 0
+		for e := range g.EdgesByKind(graph.EdgeArgOf) {
+			if e.To == "a.go::callee#param:x" {
+				n++
+			}
+		}
+		return n
+	}
+	armed := func(at int64) *cancelAtCheckCtx {
+		ctx := newCancelAtCheckCtx(at)
+		ctx.armed.Store(true)
+		t.Cleanup(ctx.cancel)
+		return ctx
+	}
+
+	t.Run("dataflow", func(t *testing.T) {
+		g := build()
+		require.ErrorIs(t, materializeDataflowParamsLoggedContext(armed(2), g, zap.NewNop()), context.Canceled)
+		assert.Equal(t, dataflowRewriteBatchSize, lifted(g), "the pass went on after the batch that saw the cancel")
+		require.NoError(t, materializeDataflowParamsLoggedContext(context.Background(), g, zap.NewNop()))
+		assert.Equal(t, edges, lifted(g))
+	})
+	t.Run("capability edges", func(t *testing.T) {
+		g := build()
+		_, _, _, err := synthesizeCapabilityEdgesContext(armed(1), g)
+		require.ErrorIs(t, err, context.Canceled)
+		for range g.EdgesByKind(graph.EdgeReadsEnv) {
+			t.Fatal("a stopped pass wrote edges")
+		}
+		reads, _, _, err := synthesizeCapabilityEdgesContext(context.Background(), g)
+		require.NoError(t, err)
+		assert.Equal(t, edges, reads)
+	})
+	t.Run("framework synthesis", func(t *testing.T) {
+		full, err := resolver.RunFrameworkSynthesizersWithSelectionContext(context.Background(), build(), resolver.AllFrameworkSynthesizers())
+		require.NoError(t, err)
+		stopped, err := resolver.RunFrameworkSynthesizersWithSelectionContext(armed(4), build(), resolver.AllFrameworkSynthesizers())
+		require.ErrorIs(t, err, context.Canceled)
+		assert.Len(t, stopped.Per, 3)
+		assert.Greater(t, len(full.Per), 3)
+	})
+}
+
+func TestIndexCancelledInsideAPostResolvePassIsRepairedByARestart(t *testing.T) {
+	dir := cancelAfterResolveFixture(t)
+	entry := config.RepoEntry{Path: dir, Name: "repo"}
+	cm := newTestConfigManager(t)
+	cm.Global().ReplaceRepos([]config.RepoEntry{entry})
+	clean := openCancelAfterResolveStore(t)
+	workTestSeed(t, clean, cm)
+	t.Setenv("GORTEX_SHADOW_MAX_FILES", "1")
+
+	run := func(t *testing.T, at int64) (*store_sqlite.Store, *cancelAtCheckCtx, error) {
+		store := openCancelAfterResolveStore(t)
+		idx := New(store, newTestRegistry(), config.Default().Index, zap.NewNop())
+		idx.SetRepoPrefix("repo")
+		t.Cleanup(idx.Close)
+		ctx := newCancelAtCheckCtx(at)
+		t.Cleanup(ctx.cancel)
+		_, err := idx.IndexCtx(progress.WithReporter(ctx, armAtStageReporter{stage: "test edge pass", ctx: ctx}), dir)
+		return store, ctx, err
+	}
+	_, counted, err := run(t, 0)
+	require.NoError(t, err)
+	total := counted.checks.Load()
+	require.Greater(t, total, int64(len(resolver.FrameworkSynthesizerNames())/2), "control: the framework passes were not checked one by one")
+
+	for at := int64(1); at <= total; at += max(total/12, 1) {
+		t.Run(strconv.FormatInt(at, 10), func(t *testing.T) {
+			store, _, err := run(t, at)
+			if err == nil {
+				require.Greater(t, at, int64(len(resolver.FrameworkSynthesizerNames())), "a cancel before the last pass was ignored")
+				assert.Equal(t, edgeSet(clean), edgeSet(store))
+				assert.Empty(t, store.RepoWork("repo"))
+				return
+			}
+			require.ErrorIs(t, err, context.Canceled)
+			row, held := graph.FindRepoWork(store.RepoWork("repo"), graph.RepoWorkRetrack)
+			require.True(t, held)
+			require.Equal(t, graph.RetrackPhaseReplace, row.Phase)
+			restartReconcile(t, store, cm, entry, store.LoadFileMtimes("repo"))
+			assert.Equal(t, nodeSet(clean), nodeSet(store))
+			assert.Equal(t, edgeSet(clean), edgeSet(store))
+			assert.Empty(t, store.RepoWork("repo"))
+		})
+	}
+}

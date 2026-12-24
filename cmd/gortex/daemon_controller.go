@@ -1270,6 +1270,9 @@ func (c *realController) status(ctx context.Context, waitForAggregate bool) (dae
 		ToolPresetMode:     agg.toolPresetMode,
 		LearnedTools:       agg.learnedTools,
 	}
+	if resp.Storage != nil && views != nil {
+		resp.Storage.StoredCopies, resp.Storage.LiveCorpus = views.StoredCopies, views.LiveCorpus
+	}
 	resp.WarmupIncompleteReason = loadString(&c.incompleteReason)
 	resp.EnrichmentPartial = loadString(&c.enrichmentPartial)
 	resp.WorkOutstanding = daemon.WorkOutstandingFor(g, trackedPrefixFilter(tracked))
@@ -2075,6 +2078,8 @@ func viewsStatusFromHealth(health indexer.ViewsHealth) *daemon.ViewsStatus {
 		StorageFailures:   viewsStorageFailures(health.StorageFailures),
 		PublicationStalls: viewsPublicationStalls(health.PublicationStalls),
 		RetirementBacklog: viewsRetirementBacklog(health.RetirementBacklog),
+		StoredCopies:      storedCopiesStatus(health.StoredCopies),
+		LiveCorpus:        storedRowsStatus(health.LiveCorpus),
 		Counters:          health.Counters,
 	}
 }
@@ -2438,6 +2443,12 @@ func probeSymbolCandidate(n *graph.Node, repo string) bool {
 		return false
 	}
 	if n.Kind == graph.KindFile || n.Kind == graph.KindImport {
+		return false
+	}
+	// A synthetic node (a decorator's shared annotation node, an external
+	// call terminal) defines nothing: `@dataclass` must not make a grep for
+	// "dataclass" look like a search for indexed source.
+	if synthetic, _ := n.Meta["synthetic"].(bool); synthetic {
 		return false
 	}
 	if repo != "" && n.RepoPrefix != repo {

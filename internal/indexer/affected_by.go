@@ -477,6 +477,7 @@ func symbolShapeFromAdjacency(n *graph.Node, adj symbolShapeAdjacency) string {
 		return ""
 	}
 	var b strings.Builder
+	sig, _ := n.Meta["signature"].(string)
 	count, counted := n.Meta[graph.MetaParamCount]
 	headerSignature := counted && declparams.Supports(n.Language)
 	if headerSignature {
@@ -486,7 +487,7 @@ func symbolShapeFromAdjacency(n *graph.Node, adj symbolShapeAdjacency) string {
 			b.WriteString("|rt:")
 			b.WriteString(withoutSpace(returnType))
 		}
-	} else if sig, _ := n.Meta["signature"].(string); sig != "" {
+	} else {
 		b.WriteString(sig)
 	}
 	// C++ stamps its parameter shape under dedicated Meta keys rather
@@ -568,8 +569,13 @@ func symbolShapeFromAdjacency(n *graph.Node, adj symbolShapeAdjacency) string {
 		target string
 	}
 	var rets []retShape
+	// Go and Rust spell the results in the signature. Their edges add nothing
+	// and would mislead: two results of one type share an edge identity, and
+	// whether the stored row has the first or the last position depends on how
+	// it was written, so an unchanged function would look changed.
+	spelled := sig != "" && (n.Language == "go" || n.Language == "rust")
 	for _, e := range adj.outEdges[n.ID] {
-		if e == nil || e.Kind != graph.EdgeReturns {
+		if spelled || e == nil || e.Kind != graph.EdgeReturns {
 			continue
 		}
 		// Reduce the return target to its bare type name so the shape is

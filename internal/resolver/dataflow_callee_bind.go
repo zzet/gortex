@@ -106,7 +106,7 @@ func (r *Resolver) bindDataflowCalleeRefsForFile(filePath string) {
 			indexName(idx.byFile, n.FilePath, n.Name, n.ID)
 		}
 	}
-	fileEdges := r.fileOutEdges(filePath)
+	fileEdges := append(r.fileOutEdges(filePath), r.incrementalDetached[filePath]...)
 	// Same-package functions: the package's files are the ones r.dirIndex[dir]
 	// lists. Only a bare-name dataflow edge the file itself cannot bind
 	// consults them, and only under the names such edges carry, so the lookup

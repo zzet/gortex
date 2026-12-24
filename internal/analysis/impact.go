@@ -57,6 +57,13 @@ type ImpactResult struct {
 	// ByDepth and TotalAffected are then a lower bound, never proof that the
 	// omitted portion is empty.
 	Truncated bool `json:"truncated,omitempty"`
+	// Pending means relations of a recent edit that the walk may cross are
+	// still being caught up, so dependents may be missing. It makes the count
+	// a lower bound; asking again a little later gives the full answer.
+	Pending bool `json:"pending,omitempty"`
+	// SaveRunning means a save was replacing rows while they were read, so
+	// callers may be missing. Truncated is set too.
+	SaveRunning bool `json:"-"`
 	// Boundaries names the unresolved/dispatch sites that make the count a
 	// floor, so an agent can act on them (e.g. find_implementations on the
 	// interface). Omitted when empty.
@@ -111,6 +118,7 @@ func AnalyzeImpactContext(ctx context.Context, g graph.Reader, symbolIDs []strin
 	if !fillImpactFromReach(ctx, g, result, symbolIDs) {
 		fillImpactLive(ctx, g, result, symbolIDs)
 	}
+	result.Truncated = result.Truncated || result.SaveRunning
 
 	// Trim noise from the transitive tiers: a resolution edge with
 	// confidence == 0 AND ConfidenceLabel == "INFERRED" means the
@@ -226,7 +234,7 @@ func AnalyzeImpactContext(ctx context.Context, g graph.Reader, symbolIDs []strin
 	boundaries, boundaryTruncated := graph.ImpactCallerBoundariesContext(ctx, g, symbolIDs, seedNodes)
 	result.Boundaries = boundaries
 	result.Truncated = result.Truncated || boundaryTruncated
-	result.LowerBound = result.Truncated || graph.LowerBoundCaveat(result.Boundaries)
+	result.LowerBound = result.Truncated || result.Pending || graph.LowerBoundCaveat(result.Boundaries)
 	// A partial traversal is never a LOW-risk verdict. MEDIUM is the minimum
 	// conservative posture; observed direct/transitive fan-out can still raise
 	// it to HIGH or CRITICAL through assessRisk above.
@@ -279,8 +287,15 @@ func (result *ImpactResult) RefreshSummary() {
 		formatCount(len(result.ByDepth[1]), "direct dependent", "direct dependents"),
 		formatCount(len(result.ByDepth[2])+len(result.ByDepth[3]), "indirect dependent", "indirect dependents"),
 		result.TotalAffected, formatCount(len(result.TestFiles), "test file", "test files"), result.Risk)
-	if result.Truncated {
+	if result.SaveRunning && result.TotalAffected == 0 {
+		summary += " — lower bound: a save is running and callers may be missing; no callers found is not a result yet, ask again when it has finished"
+	} else if result.SaveRunning {
+		summary += " — lower bound: a save is running and callers may be missing"
+	} else if result.Truncated {
 		summary += " — lower bound: reach traversal or output budget was reached; more callers may exist"
+	}
+	if result.Pending {
+		summary += " — lower bound: relations of recent edits are still being resolved; ask again shortly"
 	}
 	if result.InferredCount > 0 {
 		summary += fmt.Sprintf(" — %d inferred from parameter types; callers not followed", result.InferredCount)
@@ -469,9 +484,11 @@ func fillImpactFromReach(ctx context.Context, r graph.Reader, result *ImpactResu
 	if len(symbolIDs) == 1 {
 		seedID := symbolIDs[0]
 		d1, d2, d3, hit, status := lookup(ctx, seedID)
+		result.SaveRunning = status.MutationRunning
 		if !hit {
 			// Do not retry an interrupted read through the live path.
 			result.Truncated = status.Truncated
+			result.Pending = status.Pending
 			return status.Truncated
 		}
 		hydrateImpactTiers(ctx, r, result, [3][]reach.Entry{d1, d2, d3}, status)
@@ -484,6 +501,8 @@ func fillImpactFromReach(ctx context.Context, r graph.Reader, result *ImpactResu
 	for i, id := range symbolIDs {
 		d1, d2, d3, hit, status := lookup(ctx, id)
 		result.Truncated = result.Truncated || status.Truncated
+		result.Pending = result.Pending || status.Pending
+		result.SaveRunning = result.SaveRunning || status.MutationRunning
 		if !hit {
 			if status.Truncated {
 				continue
@@ -545,6 +564,7 @@ func fillImpactFromReach(ctx context.Context, r graph.Reader, result *ImpactResu
 // supplies the node and test metadata for live and precomputed entries.
 func hydrateImpactTiers(ctx context.Context, r graph.Reader, result *ImpactResult, tiers [3][]reach.Entry, status reach.Status) {
 	result.Truncated = result.Truncated || status.Truncated
+	result.Pending = result.Pending || status.Pending
 	result.UnverifiedParameterType = status.AmbiguousOwner || status.InferredCount() > 0
 	total := 0
 	for i, tier := range tiers {

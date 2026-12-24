@@ -67,7 +67,8 @@ type shorthandScopeFixture struct {
 // twice) and repo-b (workspace beta) side by side under one untracked
 // parent, and adds forty repositories no session here can see, each holding
 // every name the test resolves, plus one synthetic global external. repo-a
-// also defines Signal, which an external and a stdlib stub share.
+// also defines Signal, which an external and a stdlib stub share, and an
+// external shares the name Twin.
 func newShorthandScopeFixture(t *testing.T) shorthandScopeFixture {
 	t.Helper()
 	write := func(path, body string) {
@@ -102,6 +103,7 @@ func newShorthandScopeFixture(t *testing.T) shorthandScopeFixture {
 	}
 	g.AddNode(&graph.Node{ID: "ext::go:dep::Shared", Name: "Shared", Kind: graph.KindFunction, FilePath: "external::go:dep"})
 	g.AddNode(&graph.Node{ID: "ext::go:os::Signal", Name: "Signal", Kind: graph.KindFunction, FilePath: "external::go:os"})
+	g.AddNode(&graph.Node{ID: "ext::go:dep::Twin", Name: "Twin", Kind: graph.KindFunction, FilePath: "external::go:dep"})
 	g.AddNode(&graph.Node{ID: "repo-a::stdlib::syscall::Signal", Name: "Signal", Kind: graph.KindFunction, RepoPrefix: "repo-a", WorkspaceID: "alpha"})
 	return shorthandScopeFixture{g: g, mi: mi, cm: cm, parent: parent, repoA: repoA}
 }

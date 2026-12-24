@@ -69,10 +69,10 @@ var (
 	// chainFoldWALMark: no step starts with more log than this since its
 	// last reset, edited or not. Provisional: it stays at 1 GiB unless a
 	// measurement of what a log of that size costs a read and an edit says
-	// otherwise. It is the fold's own and not the pressure mark, although
-	// both are 1 GiB today. (It was 256 MiB while a checkout was edited: in
-	// a burst the edits' own writes kept the log over that, and a fold was
-	// refused for minutes while the resets it waited for were impossible.)
+	// otherwise. It is the fold's own and not the pressure mark. (It was
+	// 256 MiB while a checkout was edited: in a burst the edits' own writes
+	// kept the log over that, and a fold was refused for minutes while the
+	// resets it waited for were impossible.)
 	chainFoldWALMark int64 = 1 << 30
 	// chainFoldInjectFailure, when a test sets it, can fail a step before
 	// its n-th phase (a failed commit, a lost connection). nil in production.

@@ -67,7 +67,7 @@ var extractorVersions = map[string]int{
 	"svelte":     4,                                      // embedded JS/TS signatures carry the real parameter list (was: embedded TypeScript parameter evidence and optionality)
 	"astro":      4,                                      // embedded JS/TS signatures carry the real parameter list (was: embedded TypeScript parameter evidence and optionality)
 	"html":       3,                                      // embedded JavaScript signatures carry the real parameter list
-	"ocaml":      2,                                      // signatures are the declared header with its real parameter list
+	"ocaml":      3,                                      // signatures are the declared header with its real parameter list (was: function applications emit calls edges: extractCalls matched an "application" node the bundled grammar never produces, so no OCaml function had any)
 	"markdown":   4,                                      // link syntax inside a code span is literal and emits no edge; a link around an image keeps its own target, so badge links reach the page they point to (was: relative path links are marked so the resolver binds them to the linked file)
 	"orgmode":    2,                                      // an explicit relative file: link is marked so the resolver binds it to the linked file (was: unversioned, the implicit baseline 1)
 	// Config files: node metadata (signatures, search signatures) now has
@@ -97,11 +97,11 @@ var extractorVersions = map[string]int{
 // provider such as go-types confirms or adds on top of the parsed rows —
 // those stored rows are the stale part: an index whose stored version for the
 // language is below the entry restates each of its files, dropping that
-// output, and queues them for semantic enrichment, which writes the current
-// output. Record the language's new version here in the same change that
-// raises it in extractorVersions.
+// output, and owes the whole-repository semantic pass, which writes the
+// current output. Record the language's new version here in the same change
+// that raises it in extractorVersions.
 var extractorRestateVersions = map[string]int{
-	"go":   12, // contract shapes of one-line Go types are no longer taken from the next struct; grouped type specs keep their own lines
+	"go":   15, // drop stored calls and argument links of older resolver rules; links an earlier upgrade left without their go-types mark are checked again
 	"rust": 14, // drop previously stored calls to unrelated same-named methods
 }
 
