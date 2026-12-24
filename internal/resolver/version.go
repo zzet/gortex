@@ -95,6 +95,7 @@ import (
 // A Go link to one of several functions with the same name in the caller's
 // folder carries no origin, so answers show it instead of hiding it. The same
 // goes for C and C++ if one other file of the folder declares them all.
+// Taking a guessed call back keeps another call's link in the same row.
 const ResolutionSemanticsVersion = 27
 
 // resolverVersionDomain versions the ENCODING below, not the contract. Two
