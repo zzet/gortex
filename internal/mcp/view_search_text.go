@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"regexp"
+	"slices"
 
 	"github.com/mark3labs/mcp-go/mcp"
 
@@ -35,6 +36,7 @@ func (s *Server) searchTextInView(
 	view *requestView,
 	query string,
 	useRegexp bool,
+	paths viewTextPaths,
 	limit int,
 ) ([]trigram.Match, *mcp.CallToolResult) {
 	if err := view.completeness().Evaluate([]graphview.CapabilityID{graphview.CapSearchText}, nil); err != nil {
@@ -46,7 +48,7 @@ func (s *Server) searchTextInView(
 			"search_text: %s: %s", err.Error(), textSearchRefusalReason(view)))
 	}
 	if view.baseNarrowed {
-		return s.searchTextInNarrowedBase(view, query, useRegexp, limit)
+		return s.searchTextInNarrowedBase(view, query, useRegexp, paths, limit)
 	}
 	// The same predicate the byte lane classifies a view by (view_paths.go),
 	// so the two lanes cannot disagree about whether this view's content is on
@@ -76,16 +78,23 @@ func (s *Server) searchTextInView(
 		}
 		compiled = re
 	}
+	repoPrefix := viewRepoPrefix(view)
+	shared, perRepo := paths.forRepo(repoPrefix)
+	prefixes, inScope := indexer.EffectivePathPrefixes(repoPrefix, shared, perRepo)
+	if !inScope {
+		return nil, nil
+	}
 
 	// A checkout with no live coordinator (parked, or routed but dormant) is
 	// started by the search and waited for, bounded; when that wait does not
 	// end in a searcher, the answer says why.
 	answer, err := s.lifecycle.SearchCheckoutText(ctx, indexer.CheckoutTextQuery{
-		CheckoutID: viewCheckoutID(view),
-		Query:      query,
-		Regexp:     compiled,
-		Limit:      limit,
-		Since:      toolReceivedAt(ctx),
+		CheckoutID:   viewCheckoutID(view),
+		Query:        query,
+		Regexp:       compiled,
+		PathPrefixes: prefixes,
+		Limit:        limit,
+		Since:        toolReceivedAt(ctx),
 	})
 	switch {
 	case err != nil:
@@ -100,7 +109,22 @@ func (s *Server) searchTextInView(
 	// the caller is told the answer is thin rather than left to assume it is
 	// the snapshot the rider names.
 	noteWorktreeRouteDrift(ctx, view, graphview.CapSearchText)
-	return stampRepoPrefix(matches, viewRepoPrefix(view)), nil
+	return stampRepoPrefix(matches, repoPrefix), nil
+}
+
+// viewTextPaths is a request's `path` filter and the repository names its
+// entries may start with. A view searches one repository, and the filter has to
+// reach that search: applied to the answer alone, it runs after the limit, and
+// matches in other folders can use the limit up.
+type viewTextPaths struct {
+	filter       []string
+	repoPrefixes []string
+}
+
+// forRepo splits the filter as splitPathFilterForRepos does. The repository of
+// the view is always among the names, so "<repo>/dir" and "dir" mean the same.
+func (p viewTextPaths) forRepo(repoPrefix string) (shared []string, perRepo map[string][]string) {
+	return splitPathFilterForRepos(p.filter, append(slices.Clone(p.repoPrefixes), repoPrefix))
 }
 
 // noteTextLook remembers that a text search answered from files a view of
@@ -165,12 +189,13 @@ func (s *Server) searchAgainAfterFirstLook(
 // the cross-repository answer the narrowing exists to stop. This is neither.
 //
 // The match paths come back already stamped with the repository prefix
-// (MultiIndexer.GrepTextForRepos does it), which is the spelling every other
+// (MultiIndexer.GrepTextForReposPaths does it), which is the spelling every other
 // search_text lane and every graph node uses, so nothing restamps them.
 func (s *Server) searchTextInNarrowedBase(
 	view *requestView,
 	query string,
 	useRegexp bool,
+	paths viewTextPaths,
 	limit int,
 ) ([]trigram.Match, *mcp.CallToolResult) {
 	prefix := baseNarrowedRepoPrefix(view)
@@ -181,14 +206,15 @@ func (s *Server) searchTextInNarrowedBase(
 			"no per-repository searcher is narrowed to the graph it names")
 	}
 	allow := map[string]bool{prefix: true}
+	shared, perRepo := paths.forRepo(prefix)
 	if useRegexp {
-		matches, err := s.multiIndexer.GrepRegexpForRepos(query, "", allow, limit)
+		matches, err := s.multiIndexer.GrepRegexpForReposPaths(query, allow, shared, perRepo, limit)
 		if err != nil {
 			return nil, mcp.NewToolResultError("search_text: invalid regexp: " + err.Error())
 		}
 		return matches, nil
 	}
-	return s.multiIndexer.GrepTextForRepos(query, allow, limit), nil
+	return s.multiIndexer.GrepTextForReposPaths(query, allow, shared, perRepo, limit), nil
 }
 
 // scopedRepoPrefix names the repository a base-narrowed reader filters the

@@ -62,7 +62,7 @@ func excludeGrepPaths(paths []string, excluded map[string]struct{}) []string {
 func (mi *MultiIndexer) GrepTextForReposPathsExcept(query string, repoAllow map[string]bool, shared []string, perRepo map[string][]string, excluded map[string]map[string]struct{}, limit int) []trigram.Match {
 	var matches []trigram.Match
 	for _, job := range mi.grepRepoJobs(repoAllow) {
-		prefixes, allowed := effectivePathPrefixes(job.prefix, shared, perRepo)
+		prefixes, allowed := EffectivePathPrefixes(job.prefix, shared, perRepo)
 		if !allowed {
 			continue
 		}
@@ -75,7 +75,7 @@ func (mi *MultiIndexer) GrepTextForReposPathsExcept(query string, repoAllow map[
 func (mi *MultiIndexer) GrepRegexpForReposPathsExcept(pattern string, repoAllow map[string]bool, shared []string, perRepo map[string][]string, excluded map[string]map[string]struct{}, limit int) ([]trigram.Match, error) {
 	var matches []trigram.Match
 	for _, job := range mi.grepRepoJobs(repoAllow) {
-		prefixes, allowed := effectivePathPrefixes(job.prefix, shared, perRepo)
+		prefixes, allowed := EffectivePathPrefixes(job.prefix, shared, perRepo)
 		if !allowed {
 			continue
 		}
