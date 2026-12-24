@@ -1,6 +1,7 @@
 package languages
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 
@@ -145,6 +146,50 @@ import (
 	assert.Contains(t, targets, "unresolved::import::fmt")
 	assert.Contains(t, targets, "unresolved::import::os")
 	assert.Contains(t, targets, "unresolved::import::github.com/me/lib")
+}
+
+// An import without an alias whose path ends in a major version is called by
+// the element before it, also in a parameter type and in an argument. The path
+// does not tell a package that is really called `v2`, so that name counts too,
+// and an import that is really called like the first one keeps it.
+func TestGoExtractor_ImportOfMajorVersion(t *testing.T) {
+	for _, tc := range []struct{ name, imports, pkg, want string }{
+		{"module root", `"github.com/caddyserver/caddy/v2"`, "caddy", "github.com/caddyserver/caddy/v2"},
+		{"go- before the name", `"github.com/redis/go-redis/v9"`, "redis", "github.com/redis/go-redis/v9"},
+		{"-go after the name", `"oras.land/oras-go/v2"`, "oras", "oras.land/oras-go/v2"},
+		{"package called v2", `"k8s.io/api/autoscaling/v2"`, "v2", "k8s.io/api/autoscaling/v2"},
+		{"after the import of that name", "\"a.io/autoscaling\"\n\"a.io/autoscaling/v2\"", "autoscaling", "a.io/autoscaling"},
+		{"before the import of that name", "\"a.io/autoscaling/v2\"\n\"a.io/autoscaling\"", "autoscaling", "a.io/autoscaling"},
+		{"before an alias of that name", "\"a.io/autoscaling/v2\"\nautoscaling \"a.io/scale\"", "autoscaling", "a.io/scale"},
+		{"own alias", `c "github.com/caddyserver/caddy/v2"`, "caddy", ""},
+		{"no major version", `"k8s.io/api/core/v1"`, "core", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			src := fmt.Sprintf("package p\n\nimport (\n%s\n)\n\nfunc F(c %s.Config) { use(%s.Load(c)) }\n", tc.imports, tc.pkg, tc.pkg)
+			result, err := NewGoExtractor().Extract("p.go", []byte(src))
+			require.NoError(t, err)
+
+			load := "unresolved::*.Load"
+			if tc.want != "" {
+				load = "unresolved::extern::" + tc.want + "::Load"
+			}
+			seen := map[graph.EdgeKind]bool{}
+			for _, e := range result.Edges {
+				for _, end := range []string{e.From, e.To} {
+					if strings.HasSuffix(end, "Load") {
+						seen[e.Kind] = true
+						assert.Equal(t, load, end, e.Kind)
+					}
+				}
+			}
+			assert.True(t, seen[graph.EdgeCalls], "no call of Load")
+			assert.True(t, seen[graph.EdgeArgOf], "Load is no argument of use")
+
+			params := nodesOfKind(result.Nodes, graph.KindParam)
+			require.Len(t, params, 1)
+			assert.Equal(t, tc.want, params[0].Meta[graph.MetaParamTypeImport])
+		})
+	}
 }
 
 func TestGoExtractor_CallSites(t *testing.T) {

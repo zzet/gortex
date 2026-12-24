@@ -3,7 +3,9 @@ package languages
 import (
 	"bytes"
 	"fmt"
+	"strconv"
 	"strings"
+	"unicode"
 
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/parser"
@@ -2093,6 +2095,31 @@ func (e *GoExtractor) emitImport(m parser.QueryResult, filePath, fileID string, 
 		return
 	}
 	imports[mapAlias] = importPath
+	// Without an alias, `…/caddy/v2` is package caddy, but
+	// `k8s.io/api/autoscaling/v2` is package v2, and the path does not tell
+	// which. Both names stand for it, unless another import has the first one.
+	if name := goNameBeforeMajorVersion(importPath); rawAlias == "" && name != "" && imports[name] == "" {
+		imports[name] = importPath
+	}
+}
+
+// goNameBeforeMajorVersion returns the package name that goimports assumes for
+// an import path ending in a major version: `caddy` for
+// `github.com/caddyserver/caddy/v2` and `redis` for
+// `github.com/redis/go-redis/v9`. It returns "" for any other path.
+func goNameBeforeMajorVersion(importPath string) string {
+	parts := strings.Split(importPath, "/")
+	digits, ok := strings.CutPrefix(parts[len(parts)-1], "v")
+	if version, err := strconv.Atoi(digits); !ok || err != nil || version < 2 || len(parts) < 2 {
+		return ""
+	}
+	name := strings.TrimPrefix(parts[len(parts)-2], "go-")
+	if end := strings.IndexFunc(name, func(r rune) bool {
+		return r != '_' && !unicode.IsLetter(r) && !unicode.IsDigit(r)
+	}); end >= 0 {
+		name = name[:end]
+	}
+	return name
 }
 
 // isExternalGoImport returns true when the import path doesn't look
