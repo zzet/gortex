@@ -62,12 +62,12 @@ const queuedMoveGraphBasis = "original_move_files_terminal_physical_commits"
 // A queued move can prove graph completion without timing a publication.
 // Only trust the physical commits embedded in both original observations.
 // Any shared-owner fields go through accountingForMoveStatuses instead.
-func (r *editProbeRuntime) queuedMoveGraph(statuses map[string]map[string]any, accounting editProbeMoveAccounting) (terminal, pending bool) {
+func (r *editProbeRuntime) queuedMoveGraph(statuses map[string]map[string]any, accounting editProbeMoveAccounting, checkoutID string) (terminal, pending bool) {
 	if accounting.State != "qualified_queued_ack_write_only" || len(accounting.Files) != 2 || r.p == nil || len(r.p.Repos) == 0 {
 		return false, false
 	}
 	paths := r.movePaths()
-	var receipt string
+	var receipt, incarnation string
 	var sequence uint64
 	for _, file := range accounting.Files {
 		row := statuses[file.Role]
@@ -79,6 +79,7 @@ func (r *editProbeRuntime) queuedMoveGraph(statuses map[string]map[string]any, a
 			editProbeHasSharedOwnerFields(row) || !movePhysicalChildBound(row, child, file.Blob) {
 			return false, false
 		}
+		// Receipt IDs are allocated before the write, disk sequences on commit.
 		if child["found"] != true || child["tool"] != "move_symbol" || child["disk_status"] != "committed" ||
 			!movePositiveSuffix(id, "commit-") || id == receipt || err != nil || seq == 0 || seq == sequence ||
 			!movePathMatches(path, paths[file.Role]) || child["receipt_kind"] != nil {
@@ -87,10 +88,22 @@ func (r *editProbeRuntime) queuedMoveGraph(statuses map[string]map[string]any, a
 		if retry, ok := child["retry_safe"]; ok && retry != false {
 			return false, false
 		}
-		for _, name := range []string{"checkout_id", "checkout_incarnation", "mutation_id"} {
-			if value := child[name]; value != nil && value != "" {
+		if mutation := child["mutation_id"]; mutation != nil && mutation != "" {
+			return false, false
+		}
+		// The daemon binds each child to its original observation. The record
+		// pins the checkout ID, and both writes must share one incarnation.
+		scope, generation := child["checkout_id"], child["checkout_incarnation"]
+		if checkoutID == "" {
+			if scope != nil && scope != "" || generation != nil && generation != "" {
 				return false, false
 			}
+		} else {
+			current, _ := generation.(string)
+			if scope != checkoutID || strings.TrimSpace(current) == "" || incarnation != "" && current != incarnation {
+				return false, false
+			}
+			incarnation = current
 		}
 		receipt, sequence = id, seq
 		// The daemon seeds an in-flight child as stale before recording an outcome.
@@ -127,8 +140,8 @@ func (r *editProbeRuntime) collectMoveEvidence(ctx context.Context, s *editProbe
 			}
 		}
 		accounting := r.accountingForMoveStatuses(ctx, statuses, refs, wireID)
-		queuedTerminal, queuedPending := r.queuedMoveGraph(statuses, accounting)
 		s.mu.Lock()
+		queuedTerminal, queuedPending := r.queuedMoveGraph(statuses, accounting, s.record.CheckoutID)
 		s.record.MoveAccounting = &accounting
 		all := movePublicFactsComplete(s.record)
 		// Only the current pair of receipts can excuse unavailable timing.

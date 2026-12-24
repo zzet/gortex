@@ -201,6 +201,8 @@ func TestMoveOwnACKReadbacksPrecedeBothOriginalOwnerQueries(t *testing.T) {
 	t.Run("queued", func(t *testing.T) { checkMoveOwnACKContinuation(t, false, "queued") })
 	t.Run("queued_pending_child", func(t *testing.T) { checkMoveOwnACKContinuation(t, false, "pending") })
 	t.Run("queued_in_flight_child", func(t *testing.T) { checkMoveOwnACKContinuation(t, false, "stale") })
+	t.Run("queued_without_required_accounting", func(t *testing.T) { checkMoveOwnACKContinuation(t, false, "baseline") })
+	t.Run("queued_checkout", func(t *testing.T) { checkMoveOwnACKContinuation(t, false, "checkout") })
 	t.Run("queued_bad_readback", func(t *testing.T) { checkMoveOwnACKContinuation(t, true, "queued") })
 }
 
@@ -242,6 +244,7 @@ func TestMoveQueuedGraphRequiresBothPhysicalCommits(t *testing.T) {
 		{"duplicate sequence", "commit_seq", json.Number("7"), false},
 		{"foreign blob", "new_sha", "other", false},
 		{"foreign path", "path", "other/target.go", false},
+		{"unexpected incarnation", "checkout_incarnation", "foreign", false},
 		{"foreign checkout", "checkout_id", "other", false},
 		{"foreign mutation", "mutation_id", "other", false},
 		{"safe to retry", "retry_safe", true, false},
@@ -249,6 +252,7 @@ func TestMoveQueuedGraphRequiresBothPhysicalCommits(t *testing.T) {
 		{"uncommitted", "disk_status", "failed", false},
 		{"nonterminal", "graph_status_terminal", false, false},
 		{"terminal stale", "graph_status", "stale", false},
+		{"superseded graph", "graph_status", "superseded", false},
 		{"failed graph", "graph_status", "failed", false},
 		{"malformed proof", "shared_owner_accounting_v1", nil, false},
 		{"pending proof", "shared_owner_accounting_v1_availability", map[string]any{"state": "pending"}, false},
@@ -262,10 +266,91 @@ func TestMoveQueuedGraphRequiresBothPhysicalCommits(t *testing.T) {
 			row[tc.key] = tc.value
 			run := &editProbeRuntime{p: &privateRun{Repos: []privateRepo{{Prefix: "fixture", Corpus: Corpus{EditDestination: "target.go"}}}}, plan: editProbePlan{File: "source.go"}}
 			accounting := run.accountingForMoveStatuses(t.Context(), rows, refs, 17)
-			if terminal, waiting := run.queuedMoveGraph(rows, accounting); terminal || waiting || editProbeMoveAccountingComplete(accounting) {
+			if terminal, waiting := run.queuedMoveGraph(rows, accounting, ""); terminal || waiting || editProbeMoveAccountingComplete(accounting) {
 				t.Fatalf("invalid evidence credited: %+v", accounting)
 			}
 		})
+	}
+}
+
+func TestMoveQueuedGraphRequiresMatchingCheckout(t *testing.T) {
+	for _, tc := range []struct {
+		name, expected  string
+		id, incarnation any
+	}{
+		{"other pair", "expected", "linked", "first"},
+		{"missing source scope", "linked", nil, nil},
+		{"other checkout", "linked", "other", "first"},
+		{"missing incarnation", "linked", "linked", nil},
+		{"malformed incarnation", "linked", "linked", true},
+		{"different incarnation", "linked", "linked", "second"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			refs, rows := moveQueuedGraphFixture(t)
+			source := rows["source"]["physical_commit"].(map[string]any)
+			target := rows["target"]["physical_commit"].(map[string]any)
+			source["checkout_id"], source["checkout_incarnation"] = tc.id, tc.incarnation
+			target["checkout_id"], target["checkout_incarnation"] = "linked", "first"
+			run := &editProbeRuntime{p: &privateRun{Repos: []privateRepo{{Prefix: "fixture", Corpus: Corpus{EditDestination: "target.go"}}}}, plan: editProbePlan{File: "source.go"}}
+			a := run.accountingForMoveStatuses(t.Context(), rows, refs, 17)
+			if a.State != "qualified_queued_ack_write_only" {
+				t.Fatalf("fixture failed before checking the checkout: %+v", a)
+			}
+			if terminal, pending := run.queuedMoveGraph(rows, a, tc.expected); terminal || pending {
+				t.Fatal("accepted source from another checkout or incarnation")
+			}
+		})
+	}
+}
+
+func TestMoveQueuedGraphRevokesCreditOnRepoll(t *testing.T) {
+	refs, rows := moveQueuedGraphFixture(t)
+	state := &editProbeState{record: completeMovePublicRecord()}
+	// Keep the collector polling after it credits the first pair.
+	delete(state.record.FirstCorrect, "source")
+	seenSource := false
+	socket := startStub(t, func(frame stubFrame) (any, *rpcError) {
+		args, _ := frame.Params["arguments"].(map[string]any)
+		options, _ := args["options"].(map[string]any)
+		for _, file := range refs.Files {
+			if options["receipt"] != file.Receipt {
+				continue
+			}
+			if file.Role == "source" {
+				state.mu.Lock()
+				defer state.mu.Unlock()
+				if seenSource {
+					if !state.record.GraphTerminal || state.record.GraphTerminalBasis != queuedMoveGraphBasis {
+						t.Error("first pair did not establish graph completion")
+					}
+					state.record.FirstCorrect["source"] = measured(1, "ms")
+					rows["source"]["physical_commit"].(map[string]any)["graph_status"] = "superseded"
+				}
+				seenSource = true
+			}
+			return stubContent(rows[file.Role]), nil
+		}
+		return stubContent(map[string]any{"found": false}), nil
+	})
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	client, err := openMCP(ctx, socket, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	sink, err := os.CreateTemp(t.TempDir(), "repoll-*.jsonl")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sink.Close()
+	state.client, state.sink = client, sink
+	state.startRaw()
+	defer state.finishRaw()
+	run := &editProbeRuntime{options: runOptions{Deadline: time.Second}, p: &privateRun{Repos: []privateRepo{{Prefix: "fixture", Corpus: Corpus{EditDestination: "target.go"}}}}, plan: editProbePlan{File: "source.go"}, phase: &Phase{Metrics: map[string]Metric{}}, origin: time.Now(), requireAccounting: true}
+	run.collectMoveEvidence(ctx, state, refs, 17)
+	if ctx.Err() != nil || !moveProbesComplete(state.record) || state.record.GraphTerminal || state.record.GraphTerminalBasis != "" || moveAccountingSufficient(&state.record) {
+		t.Fatalf("superseded source kept earlier graph credit: %+v %v", state.record, ctx.Err())
 	}
 }
 
@@ -275,6 +360,12 @@ func checkMoveOwnACKContinuation(t *testing.T, badReadback bool, route string) {
 	var pending map[string]any
 	if route != "direct" {
 		refs, statuses = moveQueuedGraphFixture(t)
+	}
+	if route == "checkout" {
+		for _, row := range statuses {
+			child := row["physical_commit"].(map[string]any)
+			child["checkout_id"], child["checkout_incarnation"] = "linked", "first"
+		}
 	}
 	if route == "pending" || route == "stale" {
 		pending = cloneSharedOwnerModel(t, statuses["target"])
@@ -337,12 +428,15 @@ func checkMoveOwnACKContinuation(t *testing.T, badReadback bool, route string) {
 	defer sink.Close()
 	record := completeMovePublicRecord()
 	record.Readbacks = nil
+	if route == "checkout" {
+		record.CheckoutID = "linked"
+	}
 	started := time.Now().Add(-time.Millisecond)
 	step := editProbeStep{Relocated: true, BeforeSymbol: "source.go::Relocated", TargetSymbol: "target.go::Relocated", DestinationFile: "target.go"}
 	state := &editProbeState{step: step, client: client, sink: sink, record: record, firstProbeWrite: started.Add(-time.Millisecond), editWrite: started, absenceBefore: map[string]bool{step.BeforeSymbol: true}}
 	state.startRaw()
 	defer state.finishRaw()
-	run := &editProbeRuntime{options: runOptions{Deadline: time.Second}, p: &privateRun{Repos: []privateRepo{{Path: "/owned", Prefix: "fixture", Corpus: Corpus{File: "source.go", EditDestination: "target.go"}}}}, editors: []*socketClient{client}, plan: editProbePlan{Tool: "refactor.move", File: "source.go", Callee: "Callee"}, phase: &Phase{Metrics: map[string]Metric{}}, origin: started, requireAccounting: true}
+	run := &editProbeRuntime{options: runOptions{Deadline: time.Second}, p: &privateRun{Repos: []privateRepo{{Path: "/owned", Prefix: "fixture", Corpus: Corpus{File: "source.go", EditDestination: "target.go"}}}}, editors: []*socketClient{client}, plan: editProbePlan{Tool: "refactor.move", File: "source.go", Callee: "Callee"}, phase: &Phase{Metrics: map[string]Metric{}}, origin: started, requireAccounting: route != "baseline"}
 	ack, err := json.Marshal(stubContent(ackBody))
 	if err != nil {
 		t.Fatal(err)
