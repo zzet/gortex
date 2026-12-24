@@ -576,10 +576,8 @@ func removeAddedRepoEntry(path string) error {
 	return nil
 }
 
-// emitTrackBanner prints the gortex mesh banner + subtitle indicating which
-// path will be tracked and whether a daemon will pick it up immediately. Only
-// emitted when stderr is a TTY — non-TTY runs (CI scripts) stay quiet so
-// existing piped output still parses.
+// notifyTrackWaitingForLoad repeats notify while the daemon is still loading,
+// for at most wait and never past the deadline.
 func notifyTrackWaitingForLoad(notify func() error, absPath string, wait time.Duration, deadline time.Time, diagnostics io.Writer) error {
 	err := notify()
 	var loading *repoLoadingError
@@ -686,6 +684,10 @@ func emitPrimaryBranchWarning(w io.Writer, absPath string) {
 	}
 }
 
+// emitTrackBanner prints the gortex mesh banner + subtitle indicating which
+// path will be tracked and whether a daemon will pick it up immediately. Only
+// emitted when stderr is a TTY — non-TTY runs (CI scripts) stay quiet so
+// existing piped output still parses.
 func emitTrackBanner(w io.Writer, absPath string, daemonUp bool) {
 	if !progress.IsTTY(w) {
 		return
