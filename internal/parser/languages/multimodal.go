@@ -342,11 +342,12 @@ func (pdfRawEncoding) Decode(raw string) string { return raw }
 // interpretation stops as soon as limit bytes of text or pdfPageOpBudget
 // operators are reached.
 //
-// The content is interpreted one stream at a time, and a stream that
-// pdf.Interpret would never finish (see pdfStreamEnds) is left out; the font
-// and text state carry over between streams. A reader panic inside a stream
-// keeps the text gathered so far and goes on with the next stream; any other
-// reader panic yields "" for the page.
+// Every content stream is checked first (see pdfStreamEnds). When all of them
+// end, the content is interpreted in one call, as pdf.Interpret is meant to
+// be used. When one would never finish, the page is interpreted one stream at
+// a time and that stream is left out. A reader panic inside the content keeps
+// the text gathered so far (in the second case it goes on with the next
+// stream); any other reader panic yields "" for the page.
 func pdfPageText(p pdf.Page, limit int, docEncoders map[string]pdf.TextEncoding) (text string) {
 	var w pdfTextWriter
 	w.limit = limit
@@ -414,25 +415,45 @@ func pdfPageText(p pdf.Page, limit int, docEncoders map[string]pdf.TextEncoding)
 	if contents.Kind() == pdf.Array {
 		streams = contents.Len()
 	}
-	for k := range streams {
-		strm := contents
+	stream := func(k int) pdf.Value {
 		if contents.Kind() == pdf.Array {
-			strm = contents.Index(k)
+			return contents.Index(k)
 		}
-		// Each stream counts against the operator budget, so a page of
-		// countless empty streams is bounded too.
+		return contents
+	}
+	// Check every stream once, before any is interpreted. Each counts
+	// against the operator budget, so a page of countless empty streams is
+	// bounded too.
+	ends := make([]bool, 0, min(streams, pdfPageOpBudget))
+	allEnd := true
+	for k := range streams {
 		if ops++; ops > pdfPageOpBudget {
-			break
+			return w.b.String()
 		}
-		if pdfStreamEnds(strm) {
-			pdfInterpretStream(strm, do)
+		ok := pdfStreamEnds(stream(k))
+		ends = append(ends, ok)
+		allEnd = allEnd && ok
+	}
+	if allEnd {
+		// One call, as the reader keeps its operand stack from one stream
+		// to the next: the format allows a split between any two tokens.
+		pdfInterpretStream(contents, do)
+		return w.b.String()
+	}
+	// Only a page with a stream that would not end is interpreted one
+	// stream at a time, leaving that stream out. Each stream then starts
+	// with an empty operand stack, so operands split from their operator
+	// across streams are lost; the font and text state carry over.
+	for k, ok := range ends {
+		if ok {
+			pdfInterpretStream(stream(k), do)
 		}
 	}
 	return w.b.String()
 }
 
-// pdfInterpretStream interprets one content stream. A reader panic ends only
-// this stream; pdfStop still ends the page.
+// pdfInterpretStream interprets a content stream, or an array of them. A
+// reader panic ends only this call; pdfStop still ends the page.
 func pdfInterpretStream(strm pdf.Value, do func(*pdf.Stack, string)) {
 	defer func() {
 		if rec := recover(); rec != nil {

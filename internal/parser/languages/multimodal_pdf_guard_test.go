@@ -120,6 +120,22 @@ func (c *countingReader) Read(p []byte) (int, error) {
 	return n, err
 }
 
+// pdfShiftCMap maps a and b to X and Y, so text shown without the font
+// differs from text shown with it.
+const pdfShiftCMap = `/CIDInit /ProcSet findresource begin
+12 dict begin
+begincmap
+1 begincodespacerange
+<00> <FF>
+endcodespacerange
+1 beginbfrange
+<61> <62> <0058>
+endbfrange
+endcmap
+CMapName currentdict /CMap defineresource pop
+end
+end`
+
 // buildContentsPDF renders a one-page PDF whose /Contents is an array of the
 // given streams and whose font F1 carries cmap as its ToUnicode CMap.
 func buildContentsPDF(t *testing.T, cmap string, contents ...string) []byte {
@@ -224,6 +240,31 @@ func TestPDFExtractor_UnfinishedStreamsAreLeftOut(t *testing.T) {
 			name:     "array split over two streams",
 			contents: []string{"BT /F1 10 Tf (ab) Tj ET", "BT [ (cd)", "(ef) ] TJ ET", "BT (gh) Tj ET"},
 			want:     []string{"ab gh"},
+		},
+		{
+			// A token split between two streams that both end: the reader
+			// keeps its operands across them, so the text and the font
+			// survive. The CMap maps a and b to X and Y, so a lost font
+			// would show as "ab".
+			name:     "operand split over streams",
+			cmap:     pdfShiftCMap,
+			contents: []string{"BT /F1 10 Tf (ab)", "Tj ET"},
+			want:     []string{"XY"},
+		},
+		{
+			name:     "font operands split over streams",
+			cmap:     pdfShiftCMap,
+			contents: []string{"BT /F1 10", "Tf (ab) Tj ET"},
+			want:     []string{"XY"},
+		},
+		{
+			// With a stream that would not end, each stream starts with an
+			// empty operand stack: the string split from its Tj is lost,
+			// while the font set before the split carries over.
+			name:     "operand split on a page with an unfinished stream",
+			cmap:     pdfShiftCMap,
+			contents: []string{"BT /F1 10 Tf (ab)", "Tj (ab) Tj ET", "BT [ (ab)"},
+			want:     []string{"XY"},
 		},
 		{
 			name:     "broken ToUnicode decodes raw",
