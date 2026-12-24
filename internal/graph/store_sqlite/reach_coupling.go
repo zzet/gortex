@@ -91,21 +91,36 @@ CROSS JOIN edges i ON i.to_id = j.from_id AND i.view_gen = ?
 CROSS JOIN nodes ni INDEXED BY ` + nodesPrimaryKeyIndexName + ` ON ni.id = i.from_id AND ni.view_gen = i.view_gen
 WHERE j.from_repo = '' AND ni.repo_prefix <> ''`
 
+// repoCouplingReposSQL pairs every repository of one generation with itself.
+const repoCouplingReposSQL = `SELECT p, p FROM (` + repoPrefixesSQL + `)`
+
 // RepoCouplingPairs reports which repositories the graph's edges join, so the
-// reach index can tell which repositories a mutation of one may affect. It
-// reads every edge of the handle's generation, in pages that each take their
-// own snapshot, so a long read holds back neither the WAL nor a connection of
-// the interactive pool. Edge ids only grow: an edge written during the read is
+// reach index can tell which repositories a mutation of one may affect. Each
+// repository is also paired with itself, which makes one that nothing joins
+// known. It reads every edge of the handle's generation, in pages that each take
+// their own snapshot, so a long read holds back neither the WAL nor a connection
+// of the interactive pool. Edge ids only grow: an edge written during the read is
 // on a later page, or the mutation that wrote it reports it through
 // RepoCouplingPairsForFiles, as it would beside a single snapshot.
+//
+// The edges of a store with one repository are not read. They can join it only
+// with the nodes no repository owns, and that is reported whether or not they
+// do: a second repository linked with such a node later then counts as coupled
+// with the first.
 func (s *Store) RepoCouplingPairs(ctx context.Context) ([][2]string, error) {
 	return s.repoCouplingPairsPaged(ctx, repoCouplingPageEdges)
 }
 
 func (s *Store) repoCouplingPairsPaged(ctx context.Context, pageEdges int) ([][2]string, error) {
 	db := s.WithReadContext(graph.WithBackgroundReadPool(ctx)).readPool()
+	pairs, err := repoCouplingPairs(ctx, db, repoCouplingReposSQL, s.viewGen)
+	if err != nil {
+		return nil, err
+	}
+	if len(pairs) == 1 {
+		return append(pairs, [2]string{pairs[0][0], ""}), nil
+	}
 	seen := make(map[[2]string]struct{})
-	var pairs [][2]string
 	for after, last := int64(0), false; !last; {
 		var end int64
 		err := db.QueryRowContext(ctx, repoCouplingPageEndSQL, s.viewGen, after, pageEdges-1).Scan(&end)
@@ -130,7 +145,8 @@ func (s *Store) repoCouplingPairsPaged(ctx context.Context, pageEdges int) ([][2
 }
 
 // RepoCouplingPairsForFiles is RepoCouplingPairs for the edges a mutation of
-// the given files can have added or rebound.
+// the given files can have added or rebound, without the pairs of a repository
+// with itself.
 func (s *Store) RepoCouplingPairsForFiles(ctx context.Context, files []string) ([][2]string, error) {
 	scope, ok := projectionJSON(files)
 	if !ok {

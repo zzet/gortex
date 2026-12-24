@@ -248,6 +248,58 @@ func TestUnreadFrontierCouplesEveryRepository(t *testing.T) {
 	}
 }
 
+// While every repository of the store is coupled with every other, no edge can
+// join more, so the frontier of a mutation is not read. It is read as long as
+// nothing joins one repository, also when that one got its first node later, in a
+// mutation of its own.
+func TestFrontierIsReadOnlyWhileTheCouplingCanGrow(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		later bool
+		want  [][]string
+	}{
+		{name: "a repository that nothing joins", want: [][]string{{"b/b.go"}}},
+		{name: "a repository that came later", later: true, want: [][]string{{"c/c.go"}, {"b/b.go"}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store := newFrontierStore(t, "")
+			mutate := func(repo, file string, nodes []*graph.Node, edges ...*graph.Edge) {
+				finish := BeginRepoTopologyMutation(store, repo)
+				store.AddBatch(nodes, edges)
+				finish(true, []string{file})
+				awaitCouplingLearned(t, store)
+			}
+			store.AddBatch(nil, []*graph.Edge{
+				{From: seedB, To: "dep::x::X", Kind: graph.EdgeCalls, Confidence: 1},
+				{From: "dep::x::X", To: seedA, Kind: graph.EdgeValueFlow, Confidence: 1},
+			})
+			c := []*graph.Node{{ID: seedC, Kind: graph.KindFunction, Name: "C", FilePath: "c/c.go", RepoPrefix: "c"}}
+			if !tc.later {
+				store.AddBatch(c, nil)
+			}
+			awaitRepoCoupling(t, store)
+			if tc.later {
+				mutate("b", "b/b.go", nil)
+				mutate("c", "c/c.go", c)
+			}
+			BuildIndex(store)
+			mutate("b", "b/b.go", nil, &graph.Edge{From: seedB, To: seedC, Kind: graph.EdgeCalls, Confidence: 1})
+			for _, seed := range []string{seedA, seedC} {
+				if _, _, _, hit, _ := LookupCached(store, seed); hit {
+					t.Fatalf("a mutation of b that bound an edge into c kept the record of %s", seed)
+				}
+			}
+			mutate("a", "a/a.go", nil)
+
+			store.mu.Lock()
+			defer store.mu.Unlock()
+			if !slices.EqualFunc(store.batches, tc.want, slices.Equal) {
+				t.Fatalf("frontier reads = %v, want %v", store.batches, tc.want)
+			}
+		})
+	}
+}
+
 // A walk that overlapped no pending frontier read of its store is checked
 // against its own repository's generation alone. A patch of an unrelated
 // repository that finished, and whose frontier was read, during the walk does

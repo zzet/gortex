@@ -758,7 +758,9 @@ func filesIn(repos, files []string) bool {
 // Frontiers are read in the background too, after their mutations return, by
 // one worker that reads the frontiers queued meanwhile in batches of at most
 // frontierReadBatchFiles files. When such a read fails, the rest of the coupling
-// stays, and its files are read again once the delay has passed.
+// stays, and its files are read again once the delay has passed. While every
+// repository of the store is coupled with every other, no frontier is read: a
+// new edge could not join any more.
 type repoCoupling struct {
 	store graph.Store
 	epoch uint64
@@ -779,7 +781,9 @@ type repoCoupling struct {
 	retryAt  time.Time
 	// pending holds what mutations learned while the read was in flight.
 	pending [][2]string
-	parent  map[string]string
+	// parent leads each repository of the store to the root of its group, which
+	// leads to itself.
+	parent map[string]string
 	// learnFiles are the frontier files queued for reading, oldest first, and
 	// learnRepos the repositories whose mutations queued them, for Topology;
 	// a reset drops both. learnInflight counts the files the read in flight
@@ -825,7 +829,8 @@ var couplingRetryDelay = 5 * time.Second
 const couplingRetryDelayMax = 5 * time.Minute
 
 // repoCouplingSource reports the distinct repository pairs the store's edges
-// join: all of them, or those at the nodes of some files.
+// join: all of them, with each repository of the store paired with itself as
+// well, or those at the nodes of some files.
 type repoCouplingSource interface {
 	RepoCouplingPairs(ctx context.Context) ([][2]string, error)
 	RepoCouplingPairsForFiles(ctx context.Context, files []string) ([][2]string, error)
@@ -841,18 +846,42 @@ func (c *repoCoupling) find(prefix string) string {
 	}
 }
 
-func (c *repoCoupling) union(a, b string) {
-	ra, rb := c.find(a), c.find(b)
-	if ra == rb {
+// add makes prefix a known repository of the store, coupled with none so far.
+func (c *repoCoupling) add(prefix string) {
+	if _, known := c.parent[prefix]; known {
 		return
 	}
 	if c.parent == nil {
 		c.parent = make(map[string]string)
 	}
+	c.parent[prefix] = prefix
+}
+
+func (c *repoCoupling) union(a, b string) {
+	c.add(a)
+	c.add(b)
+	ra, rb := c.find(a), c.find(b)
+	if ra == rb {
+		return
+	}
 	c.parent[ra] = rb
-	c.parent[rb] = rb
 	// Queued writers must recompute their gate set when components grow.
 	c.epoch++
+}
+
+// complete reports whether the coupling was read and joins every repository of
+// the store with every other and with the nodes that no repository owns.
+func (c *repoCoupling) complete() bool {
+	if !c.ready {
+		return false
+	}
+	root := c.find("")
+	for member := range c.parent {
+		if c.find(member) != root {
+			return false
+		}
+	}
+	return true
 }
 
 // component lists prefix and every repository coupled with it, sorted.
@@ -1018,10 +1047,18 @@ const frontierReadBatchFiles = 64
 
 // learnRepoCoupling queues frontier, the files a finished mutation of prefix
 // bound edges at, for a background read of the couplings those edges make to
-// g's coupling, while it is known or being read. t.mu is held.
+// g's coupling, while it is known or being read, and can still grow. t.mu is
+// held.
 func (t *topologyState) learnRepoCoupling(g graph.Store, prefix string, frontier []string) {
 	c := &t.coupling
-	if _, ok := g.(repoCouplingSource); !ok || len(frontier) == 0 || c.store != g || (!c.ready && !c.seeding) {
+	if _, ok := g.(repoCouplingSource); !ok || c.store != g || (!c.ready && !c.seeding) {
+		return
+	}
+	// A repository that had no node when the coupling was read gets its first
+	// ones in a mutation of its own. An edge that another mutation bound to them
+	// meanwhile is at this one's files too, so it is read with them.
+	c.add(prefix)
+	if len(frontier) == 0 || c.complete() {
 		return
 	}
 	if c.frontierPending(g) {
