@@ -92,9 +92,8 @@ import (
 // A bare name in a Go file no longer binds to a method: `append(ids, id)` is
 // the builtin, and a variable passed by name is the variable. Nor does it bind
 // to a function of another package but through a dot import.
-// A Go link to one of several functions with the same name in the caller's
-// folder carries no origin, so answers show it instead of hiding it. The same
-// goes for C and C++ if one other file of the folder declares them all.
+// A link to one of several functions with the same name in the caller's file or
+// folder carries no origin, so answers show it instead of hiding it.
 // Taking a guessed call back keeps another call's link in the same row.
 // Go imports in a module with replace directives or a go.work bind only to the
 // package they name, not to a folder sharing the last path segment.

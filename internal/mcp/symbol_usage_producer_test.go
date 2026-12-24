@@ -12,6 +12,7 @@ import (
 
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
+	"github.com/zzet/gortex/internal/parser"
 	"github.com/zzet/gortex/internal/parser/languages"
 	"github.com/zzet/gortex/internal/query"
 	"github.com/zzet/gortex/internal/resolver"
@@ -19,7 +20,11 @@ import (
 
 func goProducerGraph(t *testing.T, files map[string]string) graph.Store {
 	t.Helper()
-	ext := languages.NewGoExtractor()
+	return producerGraph(t, languages.NewGoExtractor(), files)
+}
+
+func producerGraph(t *testing.T, ext parser.Extractor, files map[string]string) graph.Store {
+	t.Helper()
 	paths := make([]string, 0, len(files))
 	for path := range files {
 		paths = append(paths, path)
@@ -28,7 +33,7 @@ func goProducerGraph(t *testing.T, files map[string]string) graph.Store {
 	g := graph.New()
 	for _, path := range paths {
 		res, err := ext.Extract(path, []byte(files[path]))
-		require.NoError(t, err, "go extract %s", path)
+		require.NoError(t, err, "extract %s", path)
 		g.AddBatch(res.Nodes, res.Edges)
 		if res.Tree != nil {
 			res.Tree.Release()
@@ -245,112 +250,138 @@ func registerClean() {
 	}
 }
 
-// A folder can hold a function name twice: once in the package and once in its
-// external tests. A caller in another file must stay in the default answer
-// beside the confirmed caller from the function's own file, whichever of the
-// two functions the call was linked to.
-func TestFindUsages_GoNameSharedWithExternalTestsStaysVisible(t *testing.T) {
-	g := goProducerGraph(t, map[string]string{
-		"p/common_test.go": `package p
+// A file or folder often has several functions with one name: a C declaration
+// and its definition, overloads, versions for different builds, a package and
+// its external tests, or a function and a method. A caller whose link leaves
+// open which one is meant must stay in the default answers beside a confirmed
+// one, whichever of the functions it was linked to.
+func TestFindUsages_RepeatedNameStaysVisible(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		ext            parser.Extractor
+		files          map[string]string
+		callee, caller string
+	}{
+		{"C, declared in the header and defined beside it", languages.NewCExtractor(), map[string]string{
+			"src/text.h": `void release(char *s);
+`,
+			"src/text.c": `#include "text.h"
+
+void release(char *s) { free(s); }
+`,
+			"src/use.c": `#include "text.h"
+
+void run(char *s) { release(s); }
+`,
+		}, "release", "src/use.c::run"},
+		{"C++, twice in one header", languages.NewCppExtractor(), map[string]string{
+			"lib/base.h": `#ifdef USE_FAST
+inline bool fast() { return true; }
+#else
+inline bool fast() { return false; }
+#endif
+`,
+			"lib/format.cc": `#include "base.h"
+
+int width() { return fast() ? 1 : 2; }
+`,
+		}, "fast", "lib/format.cc::width"},
+		{"Go, in a package and its external tests", languages.NewGoExtractor(), map[string]string{
+			"p/common_test.go": `package p
 
 func withLogger(f func()) { f() }
-
-func withSugar() {
-	withLogger(func() {})
-}
 `,
-		"p/clock_test.go": `package p
+			"p/stacktrace_ext_test.go": `package p_test
+
+func withLogger(f func()) { f() }
+`,
+			"p/clock_test.go": `package p
 
 func TestClock() {
 	withLogger(func() {})
 }
 `,
-		"p/stacktrace_ext_test.go": `package p_test
+		}, "withLogger", "p/clock_test.go::TestClock"},
+		{"Python, a function and a method in the caller's file", languages.NewPythonExtractor(), map[string]string{
+			"app/text.py": `class Text:
+    def clean(self):
+        return self
 
-func withLogger(f func()) { f() }
 
-func TestStacktrace() {
-	withLogger(func() {})
+def clean(text):
+    return text.strip()
+
+
+def run(text):
+    return clean(text)
+`,
+		}, "clean", "app/text.py::run"},
+		{"JavaScript, a function and a method in the caller's file", languages.NewJavaScriptExtractor(), map[string]string{
+			"app/text.js": `class Text {
+  clean() { return this }
+}
+
+function clean(text) { return text.trim() }
+
+function run(text) { return clean(text) }
+`,
+		}, "clean", "app/text.js::run"},
+		{"Kotlin, overloads in one class", languages.NewKotlinExtractor(), map[string]string{
+			"app/Printer.kt": `package app
+
+class Printer {
+    fun show(n: Int) {}
+    fun show(s: String) {}
+    fun run() { show(1) }
 }
 `,
-	})
-	const caller = "p/clock_test.go::TestClock"
-	inSameFile := map[string]string{
-		"p/common_test.go::withLogger":         "p/common_test.go::withSugar",
-		"p/stacktrace_ext_test.go::withLogger": "p/stacktrace_ext_test.go::TestStacktrace",
-	}
-	target := ""
-	for _, e := range g.GetOutEdges(caller) {
-		if _, ok := inSameFile[e.To]; ok && e.Kind == graph.EdgeCalls {
-			target = e.To
-		}
-	}
-	require.NotEmpty(t, target, "the call must be linked to one of the two functions")
-	assertOpenCallerVisible(t, g, target, inSameFile[target], caller)
-}
-
-// assertOpenCallerVisible checks that the default answers list the confirmed
-// caller of target first and then the one whose link leaves the version open.
-func assertOpenCallerVisible(t *testing.T, g graph.Store, target, confirmed, open string) {
-	t.Helper()
-	srv := adaptiveServer(t, g)
-	for _, tool := range []string{"find_usages", "get_callers"} {
-		resp := decodeJSONResult(t, callTool(t, srv, tool, map[string]any{
-			"id": target, "limit": 0, "max_bytes": 0,
-		}))
-		rows := edgeRowsOf(t, resp)
-		assert.Equal(t, []string{confirmed, open}, edgeFromOrder(rows), tool)
-		if len(rows) == 2 {
-			assert.Equal(t, graph.OriginASTResolved, rows[0]["origin"], "%s: the first caller is confirmed", tool)
-			assert.EqualValues(t, true, rows[1]["origin_unstamped"], "%s: the other caller is marked as open", tool)
-		}
-		for _, key := range []string{"heuristic_suppressed", "text_matched_suppressed"} {
-			assert.Zero(t, resp[key], "%s: %s", tool, key)
-		}
-	}
-}
-
-// A header can hold a C++ function twice, here for two builds. A caller in
-// another file of its folder must stay in the default answer beside a
-// confirmed one, whichever of the two functions the call was linked to.
-func TestFindUsages_CppNameRepeatedInOneHeaderStaysVisible(t *testing.T) {
-	g := graph.New()
-	ext := languages.NewCppExtractor()
-	for _, file := range [][2]string{
-		{"lib/base.h", `#ifdef USE_FAST
-inline bool fast() { return true; }
-#else
-inline bool fast() { return false; }
-#endif
-`},
-		{"lib/format.cc", `#include "base.h"
-
-int width() { return fast() ? 1 : 2; }
-`},
+		}, "show", "app/Printer.kt::Printer.run"},
+		{"Kotlin, in two other files", languages.NewKotlinExtractor(), map[string]string{
+			"app/Text.kt":   "package app\n\nfun clean(text: String): String = text.trim()\n",
+			"app/Number.kt": "package app\n\nfun clean(number: Int): Int = number\n",
+			"app/Use.kt":    "package app\n\nfun run(text: String): String = clean(text)\n",
+		}, "clean", "app/Use.kt::run"},
+		{"JavaScript, in two other files", languages.NewJavaScriptExtractor(), map[string]string{
+			"app/text.js":   "function clean(text) { return text.trim() }\n",
+			"app/number.js": "function clean(number) { return number }\n",
+			"app/use.js":    "function run(text) { return clean(text) }\n",
+		}, "clean", "app/use.js::run"},
+		{"Python, in two other files", languages.NewPythonExtractor(), map[string]string{
+			"app/text.py":   "def clean(text):\n    return text.strip()\n",
+			"app/number.py": "def clean(number):\n    return number\n",
+			"app/use.py":    "def run(text):\n    return clean(text)\n",
+		}, "clean", "app/use.py::run"},
 	} {
-		res, err := ext.Extract(file[0], []byte(file[1]))
-		require.NoError(t, err, "cpp extract %s", file[0])
-		g.AddBatch(res.Nodes, res.Edges)
-		if res.Tree != nil {
-			res.Tree.Release()
-		}
+		t.Run(tc.name, func(t *testing.T) {
+			g := producerGraph(t, tc.ext, tc.files)
+			target := ""
+			for _, e := range g.GetOutEdges(tc.caller) {
+				if n := g.GetNode(e.To); n != nil && n.Name == tc.callee && e.Kind == graph.EdgeCalls {
+					target = e.To
+				}
+			}
+			require.NotEmpty(t, target, "the call must be linked to one of the functions")
+			confirmed := addCallerNode(g, "other/main::main", "other/main", 3)
+			g.AddBatch(nil, []*graph.Edge{{
+				From: confirmed.ID, To: target, Kind: graph.EdgeCalls, FilePath: confirmed.FilePath, Line: 4,
+				Origin: graph.OriginASTResolved, Confidence: 0.9,
+			}})
+			srv := adaptiveServer(t, g)
+			for _, tool := range []string{"find_usages", "get_callers"} {
+				resp := decodeJSONResult(t, callTool(t, srv, tool, map[string]any{
+					"id": target, "limit": 0, "max_bytes": 0,
+				}))
+				rows := edgeRowsOf(t, resp)
+				assert.Equal(t, []string{confirmed.ID, tc.caller}, edgeFromOrder(rows), tool)
+				if len(rows) == 2 {
+					assert.EqualValues(t, true, rows[1]["origin_unstamped"], "%s: the other caller is marked as open", tool)
+				}
+				for _, key := range []string{"heuristic_suppressed", "text_matched_suppressed"} {
+					assert.Zero(t, resp[key], "%s: %s", tool, key)
+				}
+			}
+		})
 	}
-	resolver.New(g).ResolveAll()
-
-	const caller = "lib/format.cc::width"
-	target := ""
-	for _, e := range g.GetOutEdges(caller) {
-		if n := g.GetNode(e.To); n != nil && n.Name == "fast" && e.Kind == graph.EdgeCalls {
-			target = e.To
-		}
-	}
-	require.NotEmpty(t, target, "the call must be linked to one of the two functions")
-	confirmed := addCallerNode(g, "app/main.cc::main", "app/main.cc", 3)
-	g.AddBatch(nil, []*graph.Edge{{
-		From: confirmed.ID, To: target, Kind: graph.EdgeCalls, FilePath: confirmed.FilePath, Line: 4,
-		Origin: graph.OriginASTResolved, Confidence: 0.9,
-	}})
-	assertOpenCallerVisible(t, g, target, confirmed.ID, caller)
 }
 
 func rustProducerGraph(t *testing.T, files map[string]string) graph.Store {

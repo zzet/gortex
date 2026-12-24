@@ -6361,31 +6361,22 @@ func (r *Resolver) resolveImport(e *graph.Edge, importPath string, stats *Resolv
 }
 
 // stampLocalFunctionPick assigns provenance for a bare-name local pick. A
-// unique direct call is structurally grounded; an ambiguous pick is a known
-// name match; a unique non-call (for example a function value read) stays
-// unstamped so indeterminate evidence is not promoted by name uniqueness.
+// unique direct call is structurally grounded; a unique non-call (for example
+// a function value read) stays unstamped so indeterminate evidence is not
+// promoted by name uniqueness.
 //
-// An ambiguous pick in Go stays unstamped too. A folder repeats a function
-// name there only between a package and its external tests or between files for
-// different builds, so the link is open about which one is meant, but it is no
-// chance match that an answer may hide.
+// A pick among several functions stays unstamped too. A C declaration and its
+// definition, overloads, files for different builds, and a package and its
+// external tests all repeat a name, so the link is open about which one is
+// meant, but it is no chance match that an answer may hide.
 func stampLocalFunctionPick(e *graph.Edge, count int) {
 	if e == nil || e.Origin != "" {
 		return
 	}
-	switch {
-	case count > 1 && !strings.HasSuffix(e.FilePath, ".go"):
-		e.Origin = graph.OriginTextMatched
-	case count == 1 && e.Kind == graph.EdgeCalls:
+	if count == 1 && e.Kind == graph.EdgeCalls {
 		e.Origin = graph.OriginASTResolved
 		e.Confidence = 0.9
 	}
-}
-
-// linksWithinC reports whether both ends of a link are C or C++.
-func (r *Resolver) linksWithinC(e *graph.Edge, target *graph.Node) bool {
-	caller := r.cachedGetNode(e.From)
-	return caller != nil && languageFamily(caller.Language) == "c" && languageFamily(target.Language) == "c"
 }
 
 func (r *Resolver) resolveFunctionCall(e *graph.Edge, funcName string, stats *ResolveStats) {
@@ -6568,10 +6559,10 @@ func (r *Resolver) resolveFunctionCall(e *graph.Edge, funcName string, stats *Re
 		// A unique direct call to the sole same-file definition is
 		// grammar-grounded and structurally unambiguous, so stamp
 		// ast_resolved to keep a fresh local call visible. Ambiguous picks
-		// become known suppressible name matches. A unique bare function
-		// value stays unstamped: the extractor saw a value read, not a
-		// direct call, so uniqueness alone must not promote it to confirmed
-		// or inferred provenance.
+		// stay unstamped, which keeps them visible as open. A unique bare
+		// function value stays unstamped: the extractor saw a value read,
+		// not a direct call, so uniqueness alone must not promote it to
+		// confirmed or inferred provenance.
 		stampLocalFunctionPick(e, sameFileCount)
 		stats.Resolved++
 		return
@@ -6596,17 +6587,14 @@ func (r *Resolver) resolveFunctionCall(e *graph.Edge, funcName string, stats *Re
 
 	// Prefer same-package (same directory) match. A unique direct call to the
 	// sole same-package definition is structurally unambiguous and gets
-	// ast_resolved (same rationale as the same-file pick above). Multiple
-	// same-name same-package candidates become known suppressible
-	// text_matched picks, except in Go, where they stay unstamped, and in C
-	// and C++ if one other file declares them all. A unique bare function
-	// value stays unstamped, like the same-file value read.
-	// Method-name fan-out (x.Get()) never reaches
-	// here — it resolves in resolveMethodCall and stays text_matched,
-	// preserving that precision guard.
+	// ast_resolved (same rationale as the same-file pick above). A pick
+	// among several same-package candidates and a unique bare function value
+	// stay unstamped, as in the same file. Method-name fan-out (x.Get())
+	// never reaches here — it resolves in resolveMethodCall and stays
+	// text_matched, preserving that precision guard.
 	callerDir := r.dirFor(e.FilePath)
 	var samePkg *graph.Node
-	samePkgCount, samePkgOneFile := 0, true
+	samePkgCount := 0
 	for _, c := range candidates {
 		if csharpMember && isCSharpExtension(c) {
 			continue
@@ -6616,19 +6604,12 @@ func (r *Resolver) resolveFunctionCall(e *graph.Edge, funcName string, stats *Re
 			if samePkg == nil {
 				samePkg = c
 			}
-			samePkgOneFile = samePkgOneFile && c.FilePath == samePkg.FilePath
 			samePkgCount++
 		}
 	}
 	if samePkg != nil {
 		e.To = samePkg.ID
-		// Several C or C++ functions with one name in one other file, usually a
-		// header, are mostly overloads or versions for different builds. The
-		// link is open about which one is meant, but it is no chance match that
-		// an answer may hide.
-		if samePkgCount < 2 || !samePkgOneFile || !r.linksWithinC(e, samePkg) {
-			stampLocalFunctionPick(e, samePkgCount)
-		}
+		stampLocalFunctionPick(e, samePkgCount)
 		stats.Resolved++
 		return
 	}
@@ -6639,9 +6620,8 @@ func (r *Resolver) resolveFunctionCall(e *graph.Edge, funcName string, stats *Re
 	// language server later confirms the real target, and the cross-package
 	// guard can revert it when unreachable. Same-file / same-directory picks
 	// above use stampLocalFunctionPick: unique calls are ast_resolved,
-	// ambiguous picks are text_matched (unstamped in Go and for a C or C++
-	// name that one other file repeats), and unique bare function values
-	// remain unstamped indeterminate evidence.
+	// ambiguous picks and unique bare function values remain unstamped
+	// indeterminate evidence.
 	for _, c := range candidates {
 		if csharpMember && isCSharpExtension(c) {
 			continue

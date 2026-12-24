@@ -172,10 +172,8 @@ func TestResolveAll_InternalCall(t *testing.T) {
 // bare-name call to the sole same-file or same-package definition is
 // grammar-grounded and structurally unambiguous, so it must be stamped
 // ast_resolved (above the name-only tier find_usages suppresses by default).
-// Ambiguous picks and non-call edges are stamped text_matched explicitly so
-// adaptive selection can drop them as known name matches instead of treating
-// them as indeterminate legacy bindings. Ambiguous Go picks stay unstamped:
-// which function is meant is open, but it is no chance name match.
+// Ambiguous picks and non-call edges stay unstamped: which function is meant
+// is open, but adaptive selection must not drop them as chance name matches.
 func TestResolveFunctionCall_UniqueBareCallTier(t *testing.T) {
 	t.Run("same-file unique call is ast_resolved", func(t *testing.T) {
 		g := graph.New()
@@ -191,7 +189,7 @@ func TestResolveFunctionCall_UniqueBareCallTier(t *testing.T) {
 		assert.Equal(t, graph.OriginASTResolved, e.Origin, "unique same-file call must be ast_resolved")
 	})
 
-	t.Run("ambiguous same-package pick in Go stays unstamped", func(t *testing.T) {
+	t.Run("ambiguous same-package pick stays unstamped", func(t *testing.T) {
 		g := graph.New()
 		g.AddNode(&graph.Node{ID: "pkg/a_linux.go", Kind: graph.KindFile, Name: "a_linux.go", FilePath: "pkg/a_linux.go", Language: "go"})
 		g.AddNode(&graph.Node{ID: "pkg/a_darwin.go", Kind: graph.KindFile, Name: "a_darwin.go", FilePath: "pkg/a_darwin.go", Language: "go"})
@@ -207,10 +205,10 @@ func TestResolveFunctionCall_UniqueBareCallTier(t *testing.T) {
 		New(g).ResolveAll()
 
 		assert.Contains(t, []string{"pkg/a_linux.go::Foo", "pkg/a_darwin.go::Foo"}, e.To)
-		assert.Empty(t, e.Origin, "an ambiguous same-package pick in Go must stay visible")
+		assert.Empty(t, e.Origin, "an ambiguous same-package pick must stay visible")
 		assert.Zero(t, e.Confidence)
 	})
-	t.Run("ambiguous same-file pick is stamped text_matched", func(t *testing.T) {
+	t.Run("ambiguous same-file pick stays unstamped", func(t *testing.T) {
 		g := graph.New()
 		g.AddNode(&graph.Node{ID: "pkg/a.kt", Kind: graph.KindFile, Name: "a.kt", FilePath: "pkg/a.kt", Language: "kotlin"})
 		g.AddNode(&graph.Node{ID: "pkg/a.kt::Foo", Kind: graph.KindFunction, Name: "Foo", FilePath: "pkg/a.kt", Language: "kotlin"})
@@ -221,8 +219,9 @@ func TestResolveFunctionCall_UniqueBareCallTier(t *testing.T) {
 
 		New(g).ResolveAll()
 
-		assert.Equal(t, graph.OriginTextMatched, e.Origin,
-			"an ambiguous same-file pick must be a known suppressible name match")
+		assert.Contains(t, []string{"pkg/a.kt::Foo", "pkg/a.kt::T.Foo"}, e.To)
+		assert.Empty(t, e.Origin, "an ambiguous same-file pick must stay visible")
+		assert.Zero(t, e.Confidence)
 	})
 	t.Run("unique same-file value read stays unstamped", func(t *testing.T) {
 		g := graph.New()
@@ -253,7 +252,7 @@ func TestResolveFunctionCall_UniqueBareCallTier(t *testing.T) {
 		assert.Empty(t, e.Origin, "a unique same-package value read must stay indeterminate")
 		assert.Zero(t, e.Confidence)
 	})
-	t.Run("ambiguous same-file value read is stamped text_matched", func(t *testing.T) {
+	t.Run("ambiguous same-file value read stays unstamped", func(t *testing.T) {
 		g := graph.New()
 		g.AddNode(&graph.Node{ID: "pkg/a.kt::Foo", Kind: graph.KindFunction, Name: "Foo", FilePath: "pkg/a.kt", Language: "kotlin"})
 		g.AddNode(&graph.Node{ID: "pkg/a.kt::T.Foo", Kind: graph.KindMethod, Name: "Foo", FilePath: "pkg/a.kt", Language: "kotlin"})
@@ -264,9 +263,9 @@ func TestResolveFunctionCall_UniqueBareCallTier(t *testing.T) {
 		New(g).ResolveAll()
 
 		assert.Equal(t, graph.EdgeReferences, e.Kind)
-		assert.Equal(t, graph.OriginTextMatched, e.Origin)
+		assert.Empty(t, e.Origin)
 	})
-	t.Run("ambiguous same-package value read in Go stays unstamped", func(t *testing.T) {
+	t.Run("ambiguous same-package value read stays unstamped", func(t *testing.T) {
 		g := graph.New()
 		g.AddNode(&graph.Node{ID: "pkg/a_linux.go::Foo", Kind: graph.KindFunction, Name: "Foo", FilePath: "pkg/a_linux.go", Language: "go"})
 		g.AddNode(&graph.Node{ID: "pkg/a_darwin.go::Foo", Kind: graph.KindFunction, Name: "Foo", FilePath: "pkg/a_darwin.go", Language: "go"})
@@ -311,44 +310,6 @@ func TestResolveFunctionCall_UniqueBareCallTier(t *testing.T) {
 		assert.Equal(t, graph.OriginASTInferred, value.Origin)
 		assert.Equal(t, 0.7, value.Confidence)
 	})
-}
-
-// A header often repeats a C or C++ function name for overloads or different
-// builds. A call from another file of its folder stays unstamped then, because
-// only the version is open. It stays a known name match if several files or the
-// caller's own file repeat the name, and in other languages.
-func TestResolveFunctionCall_NameRepeatedInOneOtherFile(t *testing.T) {
-	for _, tc := range []struct {
-		name, language, caller string
-		files                  []string
-		want                   string
-	}{
-		{"C++, one header", "cpp", "lib/use.cc", []string{"lib/base.h", "lib/base.h"}, ""},
-		{"C, one header", "c", "lib/use.c", []string{"lib/base.h", "lib/base.h"}, ""},
-		{"C++, two headers", "cpp", "lib/use.cc", []string{"lib/a.h", "lib/b.h"}, graph.OriginTextMatched},
-		{"C++, the caller's own file", "cpp", "lib/use.cc", []string{"lib/use.cc", "lib/use.cc"}, graph.OriginTextMatched},
-		{"Kotlin, one other file", "kotlin", "lib/Use.kt", []string{"lib/Base.kt", "lib/Base.kt"}, graph.OriginTextMatched},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			g := graph.New()
-			var targets []string
-			for i, file := range tc.files {
-				id := fmt.Sprintf("%s::fast_L%d", file, i+1)
-				g.AddNode(&graph.Node{ID: id, Kind: graph.KindFunction, Name: "fast", FilePath: file, StartLine: i + 1, Language: tc.language})
-				targets = append(targets, id)
-			}
-			caller := tc.caller + "::width"
-			g.AddNode(&graph.Node{ID: caller, Kind: graph.KindFunction, Name: "width", FilePath: tc.caller, StartLine: 10, Language: tc.language})
-			e := &graph.Edge{From: caller, To: "unresolved::fast", Kind: graph.EdgeCalls, FilePath: tc.caller, Line: 11}
-			g.AddEdge(e)
-
-			New(g).ResolveAll()
-
-			assert.Contains(t, targets, e.To)
-			assert.Equal(t, tc.want, e.Origin)
-			assert.Zero(t, e.Confidence)
-		})
-	}
 }
 
 func TestResolveAll_ExternalImport(t *testing.T) {
