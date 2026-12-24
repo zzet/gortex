@@ -51,6 +51,7 @@ func (idx *Indexer) materializeDataflowParams() {
 	materializeDataflowParamsLogged(idx.graph, idx.logger)
 }
 
+// materializeDataflowParamsContext is materializeDataflowParams that stops between batches when ctx is cancelled.
 func (idx *Indexer) materializeDataflowParamsContext(ctx context.Context) error {
 	return materializeDataflowParamsLoggedContext(ctx, idx.graph, idx.logger)
 }
@@ -92,6 +93,7 @@ func materializeDataflowParamsLogged(g graph.Store, logger *zap.Logger) {
 	_ = materializeDataflowParamsLoggedContext(context.Background(), g, logger)
 }
 
+// materializeDataflowParamsLoggedContext is materializeDataflowParamsLogged that stops between batches when ctx is cancelled.
 func materializeDataflowParamsLoggedContext(ctx context.Context, g graph.Store, logger *zap.Logger) error {
 	if g == nil {
 		return ctx.Err()
