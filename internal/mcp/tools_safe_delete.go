@@ -1,10 +1,13 @@
 package mcp
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"os"
+	"path"
 	"reflect"
+	"slices"
 	"sort"
 	"strings"
 
@@ -39,7 +42,7 @@ import (
 func (s *Server) registerSafeDeleteSymbolTool() {
 	s.addTool(
 		mcp.NewTool("safe_delete_symbol",
-			mcp.WithDescription("Atomically delete a symbol from the file system, with a graph-aware safety gate. Computes referencing edges first (calls / implements / extends / references); if any exist, the delete is REJECTED unless force=true. Default dry_run=true returns the preview without writing — flip dry_run=false to commit. The deleted range covers the symbol body plus any leading doc-comment block. If it empties a Python block, a `pass` line takes its place (`inserted`). The graph is re-indexed on commit so subsequent queries see the new state. Pass cascade=\"preview\" to also compute the transitive orphan closure (symbols that would become dead code once the target is gone) without deleting them, or cascade=\"apply\" to delete the closure in the same operation. Cross-workspace references and test-only references (unless cascade_into_tests is true) disqualify a candidate from the closure."),
+			mcp.WithDescription("Atomically delete a symbol from the file system, with a graph-aware safety gate. Computes referencing edges first (calls / implements / extends / references); if any exist, the delete is REJECTED unless force=true. For a method, a call of its name that is linked to nothing counts too (kind possible_use) if its file has the same language and is in the method's folder or imports from there; this is tuned for Go, and where the index does not link imports it covers only the folder. Default dry_run=true returns the preview without writing — flip dry_run=false to commit. The deleted range covers the symbol body plus any leading doc-comment block. If it empties a Python block, a `pass` line takes its place (`inserted`). The graph is re-indexed on commit so subsequent queries see the new state. Pass cascade=\"preview\" to also compute the transitive orphan closure (symbols that would become dead code once the target is gone) without deleting them, or cascade=\"apply\" to delete the closure in the same operation. Cross-workspace references and test-only references (unless cascade_into_tests is true) disqualify a candidate from the closure."),
 			mcp.WithString("id", mcp.Description("Symbol ID (e.g. pkg/foo.go::Bar).")),
 			mcp.WithBoolean("dry_run", mcp.Description("When true (default), returns the planned delete without writing. Set false to commit.")),
 			mcp.WithBoolean("force", mcp.Description("Bypass the referencing-edge check. Use when you've already removed every caller in the same change set. Default false.")),
@@ -179,6 +182,11 @@ func (s *Server) handleSafeDeleteSymbol(ctx context.Context, req mcp.CallToolReq
 				File: site.File, Line: site.Line, CurrentText: site.Text, Action: "manual", Reason: reason,
 			})
 		}
+		for _, ref := range refs {
+			if ref.Kind == possibleUse {
+				plan = append(plan, callerPatch{File: ref.FilePath, Line: ref.Line, Action: "manual", Reason: "possible use: a call of this name that is linked to nothing — check by hand"})
+			}
+		}
 		manual := countManual(plan)
 		if dryRun {
 			needsRevalidation := false
@@ -225,7 +233,7 @@ func (s *Server) handleSafeDeleteSymbol(ctx context.Context, req mcp.CallToolReq
 			"force":              force,
 			"cascade_mode":       cascadeMode,
 			"cascade_into_tests": cascadeIntoTests,
-			"hint":               "remove every referencing edge first, or pass force=true to override",
+			"hint":               "remove every referencing edge first, or pass force=true to delete anyway. A possible_use is a call of this name that is linked to nothing, so it can mean another symbol: look at it first (at most five are listed)",
 		})
 	}
 
@@ -927,6 +935,9 @@ func collectCascadeCandidates(g graph.Reader, inClosure map[string]bool) []strin
 // closure. Returns a human-readable reason string when the node
 // qualifies (used for the response payload).
 func candidateQualifies(g graph.Reader, cn *graph.Node, inClosure map[string]bool, cascadeIntoTests bool) (string, bool) {
+	if len(possibleUses(g, cn)) > 0 {
+		return "", false // it may still be called
+	}
 	targetWS := ""
 	// Build an "in-closure caller" list so the reason string can
 	// name the symbol(s) that are the only ones still calling this
@@ -1023,6 +1034,55 @@ func insideDeleteSpan(target, from *graph.Node) bool {
 		from.EndLine >= from.StartLine && from.EndLine <= target.EndLine
 }
 
+// possibleUse is the reference kind of a call that may mean the symbol.
+const possibleUse = "possible_use"
+
+// possibleUses returns up to five calls that may mean the method target: calls
+// of its name in its language that are linked to nothing, in a file of its
+// folder or in one that imports something from there. Left out are calls on a
+// line where a call of that name is linked, and those a re-index parked
+// (parkedReferences has them).
+func possibleUses(g graph.Reader, target *graph.Node) []safeDeleteReference {
+	if target.Kind != graph.KindMethod {
+		return nil
+	}
+	var calls []*graph.Edge
+	for _, name := range graph.UnresolvedNameCandidateIDs(target) {
+		calls = append(calls, g.GetInEdges(name)...)
+	}
+	// Readers promise no order, and a delete compares two of these lists.
+	slices.SortFunc(calls, func(a, b *graph.Edge) int {
+		return cmp.Or(strings.Compare(a.FilePath, b.FilePath), a.Line-b.Line, strings.Compare(a.From, b.From))
+	})
+	var out []safeDeleteReference
+	folder, sees := path.Dir(target.FilePath), map[string]bool{}
+	for _, e := range calls {
+		if e.Kind != graph.EdgeCalls && e.Kind != graph.EdgeReferences || graph.RestubPrevTo(e) != "" {
+			continue
+		}
+		if _, known := sees[e.FilePath]; !known {
+			sees[e.FilePath] = path.Dir(e.FilePath) == folder || slices.ContainsFunc(g.GetOutEdges(e.FilePath), func(o *graph.Edge) bool {
+				file, _, _ := strings.Cut(o.To, "::") // an import is linked to a file or to a symbol in it
+				return o.Kind == graph.EdgeImports && path.Dir(file) == folder && g.GetNode(file) != nil
+			})
+		}
+		if !sees[e.FilePath] || slices.ContainsFunc(g.GetOutEdges(e.From), func(o *graph.Edge) bool {
+			return o.Kind == graph.EdgeCalls && o.Line == e.Line && !graph.IsUnresolvedTarget(o.To) &&
+				o.To[strings.LastIndexAny(o.To, ".:")+1:] == target.Name
+		}) {
+			continue
+		}
+		from, ref := g.GetNode(e.From), safeDeleteReference{FromID: e.From, Kind: possibleUse, FilePath: e.FilePath, Line: e.Line}
+		if from != nil && (from.Language != target.Language || insideDeleteSpan(target, from)) || slices.Contains(out, ref) {
+			continue
+		}
+		if out = append(out, ref); len(out) == 5 {
+			break
+		}
+	}
+	return out
+}
+
 // collectReferencingEdges returns the distinct use sites that block deletion.
 func collectReferencingEdges(g graph.Reader, target *graph.Node) []safeDeleteReference {
 	out := make([]safeDeleteReference, 0)
@@ -1048,7 +1108,7 @@ func collectReferencingEdges(g graph.Reader, target *graph.Node) []safeDeleteRef
 		}
 		out = append(out, row)
 	}
-	return out
+	return append(out, possibleUses(g, target)...)
 }
 
 // isCommentLine recognises every block- and line-comment leader the
