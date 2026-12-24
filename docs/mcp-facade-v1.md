@@ -383,8 +383,10 @@ repository-relative selection, even when no change was observed for that
 file. Empty file lists do not imply a clean checkout.
 
 `unstaged` (default) and `all` include non-ignored untracked files. `staged`
-and `compare` only include tracked changes; use `options.base_ref` for the
-comparison base (default `main`) and `options.repo` to select a repository.
+and `compare` only include tracked changes. `options.base_ref` sets the
+comparison base (default `main`) and selects `compare` when you omit the
+scope; with `unstaged`, `staged` or `all` it is an error. Use `options.repo`
+to select a repository.
 
 Ask for the impact of one known symbol with the same selector shape used by
 `read` and `relations`:

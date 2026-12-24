@@ -663,6 +663,27 @@ func subGraphToTOON(sg *query.SubGraph, g graph.NodeGetter) string {
 // saved-scope filter and are reserved (never saved-scope names).
 var gitDiffScopes = map[string]bool{"unstaged": true, "staged": true, "all": true, "compare": true}
 
+// requestDiffScope resolves what a request compares from its `scope` and
+// `base_ref`. Only compare reads a base ref, so a base ref alone selects it,
+// and one next to a working-tree scope is an error: git would ignore the ref
+// and answer for the wrong changes. A saved scope name selects no diff.
+func requestDiffScope(req mcp.CallToolRequest) (scope, baseRef string, err error) {
+	scope = strings.TrimSpace(req.GetString("scope", ""))
+	baseRef = strings.TrimSpace(req.GetString("base_ref", ""))
+	switch {
+	case baseRef == "":
+		baseRef = "main"
+		if scope == "" {
+			scope = "unstaged"
+		}
+	case gitDiffScopes[scope] && scope != "compare":
+		err = fmt.Errorf("base_ref requires scope=compare, not %q; omit scope to compare", scope)
+	default:
+		scope = "compare"
+	}
+	return scope, baseRef, err
+}
+
 // For an unbound session (embedded stdio / `gortex server
 // --workspace` / legacy) it falls back to resolveRepoFilterArgs with
 // the active-project default applied. A nil result there still means

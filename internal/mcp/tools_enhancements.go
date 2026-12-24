@@ -3304,17 +3304,12 @@ func (s *Server) handleDiffContext(ctx context.Context, req mcp.CallToolRequest)
 	if hint := diffContextTrimHintFromContext(ctx); hint != nil {
 		*hint = diffContextTrimHint{}
 	}
-	scope := strings.TrimSpace(req.GetString("scope", ""))
-	baseRef := strings.TrimSpace(req.GetString("base_ref", ""))
-	switch {
-	case scope == "" && baseRef != "":
-		scope = "compare"
-	case scope == "":
-		scope = "unstaged"
-	case baseRef != "" && scope != "compare":
-		return mcp.NewToolResultError(fmt.Sprintf("diff_context: base_ref requires scope=compare, not %q; omit scope to compare", scope)), nil
-	case !gitDiffScopes[scope]:
+	if scope := strings.TrimSpace(req.GetString("scope", "")); scope != "" && !gitDiffScopes[scope] {
 		return mcp.NewToolResultError(fmt.Sprintf("diff_context: unknown scope %q; use unstaged, staged, all, or compare", scope)), nil
+	}
+	scope, baseRef, err := requestDiffScope(req)
+	if err != nil {
+		return mcp.NewToolResultError("diff_context: " + err.Error()), nil
 	}
 	rawCursor := strings.TrimSpace(req.GetString("cursor", ""))
 	offset, cursorSig := decodeTaggedCursor(rawCursor)
