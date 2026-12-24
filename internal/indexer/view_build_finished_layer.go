@@ -6,7 +6,8 @@ import "context"
 // its last layer is in use (letLaneGo). Builds that serve an edit may take the lane
 // meanwhile and may stop what is left of the cycle. Other builds wait: each is a
 // whole one, the finished layer would stay unused for as long as that takes, and a
-// checkout without its working-tree layer refuses edits and text search.
+// checkout without its working-tree layer refuses text search and the edits that
+// need its published state.
 //
 // What is left is two route writes and a working-tree build, and it belongs to the
 // turn the cycle already had (recordPriorityLocked). Every waiting build has its
