@@ -247,7 +247,16 @@ func (c *CheckoutCoordinator) searchCommitBase(ctx context.Context, search commi
 	}
 	if held.pinAnchor > 0 {
 		heldChanges, err := diffTreeChanges(ctx, c.root, held.treeOID, targetTree)
-		if err != nil || closeCommittedParent(len(heldChanges), len(directChanges)) {
+		switch {
+		case ctx.Err() != nil:
+			return undecided
+		case err != nil:
+			// Git no longer has the parent's tree, for example after an amend and
+			// a prune. A build over it would fail on the same difference in every
+			// cycle, and the one from the base has just worked.
+			c.noteParentRefused(ctx, held.generationID, parentRefusedUnreadable,
+				zap.Int("base_changed_paths", len(directChanges)), zap.Error(err))
+		case closeCommittedParent(len(heldChanges), len(directChanges)):
 			if marked, err := outlived(held.generationID); err != nil || !marked {
 				return keep(len(directChanges))
 			}

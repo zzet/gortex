@@ -816,6 +816,84 @@ func TestAStoredLayerOverAnOutlivedMarkIsNotReused(t *testing.T) {
 	}
 }
 
+// amendedPastItsParent leaves a checkout on the amended version of the commit its
+// parent layer describes, so that nothing in Git names that commit any more.
+func amendedPastItsParent(t *testing.T) (b *nextCommitCheckout, parent store_sqlite.ViewGeneration) {
+	t.Helper()
+	b = newNextCommitCheckout(t, newCommittedBaseFixture(t), "alpha")
+	b.write(t, "Branch", 0, 20, "Helper()")
+	b.commit(t, "a branch")
+	parent = b.build(t)
+	b.write(t, "Branch", 0, 1, "Branch001()")
+	builderGit(t, b.root, "commit", "-a", "--amend", "-m", "the same branch, amended")
+	if row := b.build(t); row.BaseGenerationID != parent.GenerationID {
+		t.Fatalf("built over %d, want %d", row.BaseGenerationID, parent.GenerationID)
+	}
+	return b, parent
+}
+
+// Git may collect the tree a parent was built from once nothing names its
+// commit. The layer is still served, but nothing can be built over it any more.
+func TestAParentWhoseTreeGitPrunedIsGivenUp(t *testing.T) {
+	b, parent := amendedPastItsParent(t)
+	builderGit(t, b.root, "reflog", "expire", "--expire=now", "--expire-unreachable=now", "--all")
+	builderGit(t, b.root, "prune", "--expire=now")
+	if _, err := diffTreeChanges(t.Context(), b.root, parent.TreeOID, parent.TreeOID); err == nil {
+		t.Fatal("Git still has the parent's tree")
+	}
+	if out, _ := b.settle(t); out.CommitBuilt || out.DirtyBuilt {
+		t.Fatalf("the prune rebuilt a checkout that had not moved: %+v", out)
+	}
+
+	core, logs := observer.New(zapcore.InfoLevel)
+	b.c.logger = zap.New(core)
+	b.write(t, "Next", 0, 1, "Branch000()")
+	b.commit(t, "the next commit")
+	if row := b.build(t); row.BaseGenerationID != parent.BaseGenerationID {
+		t.Fatalf("built over %d, want the base %d", row.BaseGenerationID, parent.BaseGenerationID)
+	}
+	requireParentRefusal(t, logs, parent.GenerationID, "unreadable")
+	assertViewIsItsOwnTree(t, b.f, b.c.checkoutID, b.root)
+}
+
+// A cycle that is cancelled while it compares the trees has learned nothing
+// about the parent.
+func TestACancelledSearchKeepsTheParent(t *testing.T) {
+	b, parent := amendedPastItsParent(t)
+	b.write(t, "Next", 0, 1, "Branch000()")
+	b.commit(t, "the next commit")
+	before := b.f.routeOf(t, b.c.checkoutID)
+	core, logs := observer.New(zapcore.InfoLevel)
+	b.c.logger = zap.New(core)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	// The base is judged when the parent is admitted, and once more between the
+	// two comparisons.
+	seen := 0
+	b.c.committedLayerProducers = func(id int64) ([]store_sqlite.ProducerCompleteness, error) {
+		if id == parent.BaseGenerationID {
+			if seen++; seen == 2 {
+				cancel()
+			}
+		}
+		return b.f.store.AtGeneration(id).ProducerStates()
+	}
+	out := b.c.reconcile(ctx)
+	b.c.committedLayerProducers = nil
+	if seen != 2 || !errors.Is(out.Err, context.Canceled) {
+		t.Fatalf("the cycle was not cancelled between the comparisons (%d): %+v", seen, out)
+	}
+	if after := b.f.routeOf(t, b.c.checkoutID); after != before {
+		t.Fatalf("the cancelled cycle moved the route: %+v, was %+v", after, before)
+	}
+	if refused := logs.FilterMessage("checkout coordinator: committed layer not used as a build base"); refused.Len() != 0 {
+		t.Fatalf("the cancelled cycle refused a parent: %+v", refused.All())
+	}
+	if row := b.build(t); row.BaseGenerationID != parent.GenerationID {
+		t.Fatalf("built over %d, want %d", row.BaseGenerationID, parent.GenerationID)
+	}
+}
+
 // What a base can answer is what a view over it can: a newer generation cannot
 // make up for an older one beneath it, and silence proves nothing.
 func TestCompletenessCoversTheWholeAncestry(t *testing.T) {
