@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
 	"github.com/zzet/gortex/internal/graphview"
 	"github.com/zzet/gortex/internal/semantic"
@@ -113,8 +114,8 @@ func idle(out CheckoutCycle) bool {
 	return out.Err == nil && !out.CommitBuilt && !out.DirtyBuilt && !out.Recomposed && !out.Rescheduled
 }
 
-// callsRunTargets is what the checkout's view says CallsRun calls.
-func (b *nextCommitCheckout) callsRunTargets(t *testing.T) map[string]string {
+// view runs read over what the checkout answers with now.
+func (b *nextCommitCheckout) view(t *testing.T, read func(graph.Reader)) {
 	t.Helper()
 	view, err := (&graphview.Materializer{Store: b.f.store, Catalog: b.f.catalog, Leases: b.f.leases}).
 		MaterializeCheckout(t.Context(), b.c.checkoutID)
@@ -122,7 +123,34 @@ func (b *nextCommitCheckout) callsRunTargets(t *testing.T) map[string]string {
 		t.Fatal(err)
 	}
 	defer view.Close()
-	return builderCallTargets(view.Reader, builderRepoPrefix+"/calls.go::CallsRun")
+	read(view.Reader)
+}
+
+// runBinding is the origin of CallsRun's call to Runner.Run. The resolver
+// guesses the target from the name; only the type checker proves it.
+func (b *nextCommitCheckout) runBinding(t *testing.T) (origin string) {
+	t.Helper()
+	b.view(t, func(reader graph.Reader) {
+		origin = builderCallTargets(reader, builderRepoPrefix+"/calls.go::CallsRun")[builderRepoPrefix+"/types.go::Runner.Run"]
+	})
+	return origin
+}
+
+// requireSymbols fails for every symbol (file::name) the checkout does not
+// answer with.
+func (b *nextCommitCheckout) requireSymbols(t *testing.T, when string, symbols ...string) {
+	t.Helper()
+	b.view(t, func(reader graph.Reader) {
+		var missing []string
+		for _, symbol := range symbols {
+			if reader.GetNode(builderRepoPrefix+"/"+symbol) == nil {
+				missing = append(missing, symbol)
+			}
+		}
+		if len(missing) > 0 {
+			t.Fatalf("%s: %d of %d symbols are missing: %v", when, len(missing), len(symbols), missing)
+		}
+	})
 }
 
 func TestARefusedCommitLayerIsCompletedOnceASlotIsFree(t *testing.T) {
@@ -133,6 +161,10 @@ func TestARefusedCommitLayerIsCompletedOnceASlotIsFree(t *testing.T) {
 	builderWriteFile(t, b.root, "edited.go", "package fixture\n\nfunc Edited() { CallsRun() }\n")
 	if out := b.poll(t); out.Err != nil || !out.DirtyBuilt {
 		t.Fatalf("the edit was not built: %+v", out)
+	}
+
+	if origin := b.runBinding(t); origin == graph.OriginLSPResolved {
+		t.Fatal("the refused layer already has the type checker's binding")
 	}
 
 	// While every slot is held a poll costs no build.
@@ -154,10 +186,10 @@ func TestARefusedCommitLayerIsCompletedOnceASlotIsFree(t *testing.T) {
 	if before, _ := f.generation(refused); before.BaseGenerationID != mustGeneration(t, f.committedBaseFixture, repaired).BaseGenerationID {
 		t.Fatal("the completed layer stands on another base")
 	}
-	targets := b.callsRunTargets(t)
-	if _, bound := targets[builderRepoPrefix+"/types.go::Runner.Run"]; !bound {
-		t.Fatalf("CallsRun calls %v, want the method bound by the type checker", targets)
+	if origin := b.runBinding(t); origin != graph.OriginLSPResolved {
+		t.Fatalf("CallsRun calls Runner.Run by origin %q, want %q", origin, graph.OriginLSPResolved)
 	}
+	b.requireSymbols(t, "after the repair", "edited.go::Edited")
 	for range 3 {
 		if out := b.poll(t); !idle(out) {
 			t.Fatalf("a completed layer was built again: %+v", out)
@@ -204,6 +236,19 @@ func TestASharedRefusedLayerIsCompletedOnce(t *testing.T) {
 	if id, _, _ := sibling.commitLayer(t); id != refused {
 		t.Fatalf("the sibling is routed to %d, want the refused layer %d", id, refused)
 	}
+
+	// Nothing but the daemon's rest keeps the sibling from its turn. The rest
+	// after so short a build could end at any moment here, so it is made longer.
+	if !f.gate.repairsRest.After(time.Now()) {
+		t.Fatal("the daemon does not rest after a repair")
+	}
+	f.gate.restRepairs(time.Now().Add(time.Hour))
+	if out := sibling.poll(t); !idle(out) {
+		t.Fatalf("a repair started while the daemon rests: %+v", out)
+	}
+	if id, _, _ := sibling.commitLayer(t); id != refused {
+		t.Fatalf("the sibling moved to %d while the daemon rests", id)
+	}
 	f.gate.repairsRest = time.Time{}
 	if out := sibling.poll(t); !out.Recomposed || out.CommitBuilt || !out.CommitReused {
 		t.Fatalf("the sibling did not adopt the completed layer: %+v", out)
@@ -214,8 +259,8 @@ func TestASharedRefusedLayerIsCompletedOnce(t *testing.T) {
 	}
 }
 
-// A repair gives the lane to an edit, loses nothing the edit published, and
-// goes on from where it stopped.
+// A repair gives the lane to another checkout's build, survives an edit
+// published meanwhile, and goes on from where it stopped.
 func TestATypecheckRepairGivesWayToAnEdit(t *testing.T) {
 	f := newTypecheckRepairFixture(t)
 	b := f.checkout(t, "alpha")
@@ -260,9 +305,21 @@ func TestATypecheckRepairGivesWayToAnEdit(t *testing.T) {
 		t.Fatalf("a poll beside the edit: %+v, parked build kept: %t", out, b.c.suspendedCommit == parked)
 	}
 	edit()
+
+	// An edit of this checkout is published first, over the layer it has.
+	builderWriteFile(t, b.root, "edited.go", "package fixture\n\nfunc Edited() { CallsRun() }\n")
+	if out := b.poll(t); out.Err != nil || !out.DirtyBuilt || out.CommitBuilt || out.CommitGenerationID != refused {
+		t.Fatalf("the edit was not published over the refused layer: %+v", out)
+	}
+	if b.c.suspendedCommit != parked {
+		t.Fatal("publishing the edit gave the parked repair up")
+	}
+	b.requireSymbols(t, "beside the parked repair", "edited.go::Edited")
+
 	if out := b.poll(t); !out.Recomposed || out.CommitGenerationID != parked.generationID {
 		t.Fatalf("the repair did not go on with generation %d: %+v", parked.generationID, out)
 	}
+	b.requireSymbols(t, "after the resumed repair", "edited.go::Edited")
 	if _, _, complete := b.commitLayer(t); !complete {
 		t.Fatal("the resumed repair is not complete")
 	}
