@@ -576,10 +576,8 @@ func removeAddedRepoEntry(path string) error {
 	return nil
 }
 
-// emitTrackBanner prints the gortex mesh banner + subtitle indicating which
-// path will be tracked and whether a daemon will pick it up immediately. Only
-// emitted when stderr is a TTY — non-TTY runs (CI scripts) stay quiet so
-// existing piped output still parses.
+// notifyTrackWaitingForLoad calls notify until the daemon stops answering that
+// it is still loading, or until wait or deadline runs out.
 func notifyTrackWaitingForLoad(notify func() error, absPath string, wait time.Duration, deadline time.Time, diagnostics io.Writer) error {
 	err := notify()
 	var loading *repoLoadingError
@@ -603,6 +601,10 @@ func notifyTrackWaitingForLoad(notify func() error, absPath string, wait time.Du
 	return loading
 }
 
+// emitTrackBanner prints the gortex mesh banner + subtitle indicating which
+// path will be tracked and whether a daemon will pick it up immediately. Only
+// emitted when stderr is a TTY — non-TTY runs (CI scripts) stay quiet so
+// existing piped output still parses.
 // notifyDaemonTrack hands the repo to a running daemon via the control
 // socket. It returns an error when the daemon can't be reached or rejects
 // the request. A prefix collision is fatal and rolls back a new config
