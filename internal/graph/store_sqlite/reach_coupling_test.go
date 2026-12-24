@@ -162,10 +162,10 @@ func TestRepoCouplingPairsForFilesReadsEachLinkOnce(t *testing.T) {
 }
 
 // The read of a save's files must not depend on what the planner believes about
-// the size of the store. Where it was free to choose an index, it read every edge
-// of the store for each node that no repository owns, with the statistics that a
-// nearly empty store got when it was measured. They stay as they are while the
-// store grows.
+// the size of the store, nor on the order in which the indexes were made. Where it
+// was free to choose an index, it read every edge of the store for each node that no
+// repository owns, with the statistics that a nearly empty store got when it was
+// measured. They stay as they are while the store grows.
 func TestRepoCouplingPlansHoldForAnyStatistics(t *testing.T) {
 	check := func(t *testing.T, store *Store) {
 		files := `["a/f0.go"]`
@@ -184,25 +184,27 @@ func TestRepoCouplingPlansHoldForAnyStatistics(t *testing.T) {
 					edges = append(edges, &graph.Edge{From: id(i), To: id(i + line), Kind: graph.EdgeCalls, FilePath: file, Line: line, Confidence: 1})
 				}
 			}
-			store := couplingStore(t, nodes, edges...)
-			if size > 0 {
-				store.writeMu.Lock()
-				err := store.refreshPlannerStatsLocked(t.Context())
-				store.writeMu.Unlock()
-				require.NoError(t, err)
-			}
-			// Open connections keep the statistics they started with.
-			recycleStatsReadPool(store.db, store.writerDB)
-			check(t, store)
+			inBothIndexOrders(t, nodes, edges, func(t *testing.T, store *Store, bulk bool) {
+				if size > 0 && !bulk { // a bulk load measures at its end
+					store.writeMu.Lock()
+					err := store.refreshPlannerStatsLocked(t.Context())
+					store.writeMu.Unlock()
+					require.NoError(t, err)
+				}
+				// Open connections keep the statistics they started with.
+				recycleStatsReadPool(store.db, store.writerDB)
+				check(t, store)
+			})
 		})
 	}
 	t.Run("measured with a large project", func(t *testing.T) {
-		store := couplingStore(t, []*graph.Node{couplingNode("a", "F")})
-		setPlannerStats(t, store, map[string]string{
-			"edges_by_from_line_kind": "2700000 1001 20 4 4 1 1", "edges_by_generation": "2700000 1001", "edges_by_kind": "2700000 1001 501",
-			"nodes_by_file": "367807 41 41", "nodes_by_generation": "367807 1001 1",
+		inBothIndexOrders(t, []*graph.Node{couplingNode("a", "F")}, nil, func(t *testing.T, store *Store, _ bool) {
+			setPlannerStats(t, store, map[string]string{
+				"edges_by_from_line_kind": "2700000 1001 20 4 4 1 1", "edges_by_generation": "2700000 1001", "edges_by_kind": "2700000 1001 501",
+				"nodes_by_file": "367807 41 41", "nodes_by_generation": "367807 1001 1",
+			})
+			check(t, store)
 		})
-		check(t, store)
 	})
 }
 

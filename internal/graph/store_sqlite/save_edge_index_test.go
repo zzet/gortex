@@ -11,11 +11,9 @@ import (
 	"github.com/zzet/gortex/internal/graph"
 )
 
-// saveEdgeStore holds three files that call each other and a contract that two
-// of them own and the third refers to.
-func saveEdgeStore(t *testing.T) *Store {
-	s := openPayloadStore(t)
-	stopStoreBackgroundReaders(s)
+// saveEdgeProject is three files that call each other and a contract that two of
+// them own and the third refers to.
+func saveEdgeProject() ([]*graph.Node, []*graph.Edge) {
 	nodes := []*graph.Node{{ID: "api", Kind: graph.KindContract, Name: "api", FilePath: "r/a.go", RepoPrefix: "r"}}
 	var edges []*graph.Edge
 	files := []string{"a", "b", "c"}
@@ -31,8 +29,41 @@ func saveEdgeStore(t *testing.T) *Store {
 		}
 		edges = append(edges, owner)
 	}
+	return nodes, edges
+}
+
+func saveEdgeStore(t *testing.T) *Store {
+	s := openPayloadStore(t)
+	stopStoreBackgroundReaders(s)
+	nodes, edges := saveEdgeProject()
 	require.NoError(t, s.AddBatchChecked(nodes, edges))
 	return s
+}
+
+// inBothIndexOrders checks a store that got the project like any other change, and
+// one that got it through a bulk load, as the first project of a store does. A bulk
+// load makes some indexes again at its end, so they come after all others. Between
+// plans of equal cost SQLite decides by that order: the first store alone doesn't
+// show every plan that goes wrong in the second.
+func inBothIndexOrders(t *testing.T, nodes []*graph.Node, edges []*graph.Edge, check func(t *testing.T, s *Store, bulk bool)) {
+	for _, bulk := range []bool{false, true} {
+		name := "fresh from Open"
+		if bulk {
+			name = "after a bulk load"
+		}
+		t.Run(name, func(t *testing.T) {
+			s := openPayloadStore(t)
+			stopStoreBackgroundReaders(s)
+			if bulk {
+				require.True(t, s.BeginCoordinatedBulkLoad())
+			}
+			require.NoError(t, s.AddBatchChecked(nodes, edges))
+			if bulk {
+				require.NoError(t, s.EndCoordinatedBulkLoad())
+			}
+			check(t, s, bulk)
+		})
+	}
 }
 
 const (
@@ -67,32 +98,36 @@ func setPlannerStats(t *testing.T, s *Store, rows map[string]string) {
 // finds it cheaper to read a whole generation than to look edges up, whatever the
 // generation has grown to.
 func TestSaveFindsItsEdgesByIndexInAStoreMeasuredWhileSmall(t *testing.T) {
-	s := saveEdgeStore(t)
-	setPlannerStats(t, s, map[string]string{
-		"edges_by_from_line_kind": "3000 1001 5 1 1 1 1", "edges_by_generation": "3000 1001", "edges_by_kind": "3000 1001 1001",
-		"nodes_by_file": "600 20 20",
-	})
-	var references string
-	readStatementObserver = func(q string) {
-		if strings.Contains(q, "FROM edges") {
-			references = q
+	nodes, edges := saveEdgeProject()
+	inBothIndexOrders(t, nodes, edges, func(t *testing.T, s *Store, bulk bool) {
+		setPlannerStats(t, s, map[string]string{
+			"edges_by_from_line_kind": "3000 1001 5 1 1 1 1", "edges_by_generation": "3000 1001", "edges_by_kind": "3000 1001 1001",
+			"nodes_by_file": "600 20 20",
+		})
+		var references string
+		readStatementObserver = func(q string) {
+			if strings.Contains(q, "FROM edges") {
+				references = q
+			}
 		}
-	}
-	t.Cleanup(func() { readStatementObserver = nil })
-	require.Len(t, s.GetInEdgeIdentitiesByNodeIDs([]string{"r/a.go::F"})["r/a.go::F"], 3)
-	readStatementObserver = nil
+		t.Cleanup(func() { readStatementObserver = nil })
+		require.Len(t, s.GetInEdgeIdentitiesByNodeIDs([]string{"r/a.go::F"})["r/a.go::F"], 3)
+		readStatementObserver = nil
 
-	detached, betweenRepositories := recordedInFilesSQL(t, s)
-	for _, c := range []struct{ name, query, seek string }{
-		{"references to the names of a file", references, "edges_by_to (view_gen=? AND to_key=?"},
-		{"removal of a file's incoming edges", incidentEdgesDeleteSQL("to_key", savedFilesNodeKeysSQL, ` AND view_gen = ?`) + ` AND from_key NOT IN (` + savedFilesNodeKeysSQL + `)`, "edges_by_to (view_gen=? AND to_key=?"},
-		{"removal of a file's contract edges", contractOwnerFileEdgesDeleteSQL, "edges_by_file (view_gen=? AND file_key=?"},
-		{"edges recorded in a file", detached, "edges_by_file (view_gen=? AND file_key=?"},
-		{"edges of a file between repositories", betweenRepositories, "edges_by_file (view_gen=? AND file_key=?"},
-	} {
-		require.Contains(t, planOfUnbound(t, s, c.query), c.seek, c.name)
-		require.Regexp(t, `edges_by_(from_line_kind|generation) \(view_gen=\?\)`, planOfUnbound(t, s, edgeIndexHint.ReplaceAllString(c.query, "")), "%s: these statistics must make the planner read the generation", c.name)
-	}
+		detached, betweenRepositories := recordedInFilesSQL(t, s)
+		for _, c := range []struct{ name, query, seek string }{
+			{"references to the names of a file", references, "edges_by_to (view_gen=? AND to_key=?"},
+			{"removal of a file's incoming edges", incidentEdgesDeleteSQL("to_key", savedFilesNodeKeysSQL, ` AND view_gen = ?`) + ` AND from_key NOT IN (` + savedFilesNodeKeysSQL + `)`, "edges_by_to (view_gen=? AND to_key=?"},
+			{"removal of a file's contract edges", contractOwnerFileEdgesDeleteSQL, "edges_by_file (view_gen=? AND file_key=?"},
+			{"edges recorded in a file", detached, "edges_by_file (view_gen=? AND file_key=?"},
+			{"edges of a file between repositories", betweenRepositories, "edges_by_file (view_gen=? AND file_key=?"},
+		} {
+			require.Contains(t, planOfUnbound(t, s, c.query), c.seek, c.name)
+			if bulk {
+				require.Regexp(t, `edges_by_(from_line_kind|generation) \(view_gen=\?\)`, planOfUnbound(t, s, edgeIndexHint.ReplaceAllString(c.query, "")), "%s: these statistics must make the planner read the generation", c.name)
+			}
+		}
+	})
 }
 
 // With the statistics of a project of a few functions, more statements read the
@@ -100,39 +135,41 @@ func TestSaveFindsItsEdgesByIndexInAStoreMeasuredWhileSmall(t *testing.T) {
 // With those of about a hundred functions, the edges that leave a file are found
 // by reading the whole table.
 func TestSaveFindsItsEdgesByIndexInAStoreMeasuredWithAFewFunctions(t *testing.T) {
-	s := saveEdgeStore(t)
-	detached, betweenRepositories := recordedInFilesSQL(t, s)
-	const few, hundred = 0, 2
-	for i, stats := range []map[string]string{
-		{"edges_by_from_line_kind": "2 2 2 2 1 1 1", "edges_by_generation": "2 2", "edges_by_kind": "2 2 1"},
-		{"edges_by_from_line_kind": "13 13 6 5 4 1 1", "edges_by_generation": "13 13", "edges_by_kind": "13 13 6"},
-		{"edges_by_from_line_kind": "800 800 50 5 4 1 1", "edges_by_generation": "800 800", "edges_by_kind": "800 800 400"},
-		{"edges_by_from_line_kind": "2700000 1001 20 4 4 1 1", "edges_by_generation": "2700000 1001", "edges_by_kind": "2700000 1001 501"},
-	} {
-		setPlannerStats(t, s, stats)
-		_, err := s.writerDB.Exec(goMethodReceiverCandidateTableSQL)
-		require.NoError(t, err)
-		for _, c := range []struct {
-			name, query, seek string
-			misled            int // the statistics that lead to another plan without the name
-		}{
-			{"owner edges of evicted files", evictedOwnerEdgesDeleteSQL, "SEARCH edges USING INDEX edges_by_to (view_gen=? AND to_key=?", few},
-			{"receivers bound to a known edge", goMethodReceiverBatchConflictDeleteSQL, "SEARCH old USING INTEGER PRIMARY KEY (rowid=?)", few},
-			{"receivers bound twice", goMethodReceiverBatchDuplicateDeleteSQL, "SEARCH old USING INTEGER PRIMARY KEY (rowid=?)", few},
-			{"calls through a receiver", receiverMutationCallRowsSQL, "SEARCH e USING INTEGER PRIMARY KEY (rowid=?)", few},
-			{"edges recorded in saved files", detached, "SEARCH edges USING INDEX edges_by_file (view_gen=? AND file_key=?", few},
-			{"edges of saved files between repositories", betweenRepositories, "SEARCH e USING COVERING INDEX edges_by_file (view_gen=? AND file_key=?", few},
-			{"importers of a file", fileImportersSQL, "SEARCH e USING INDEX edges_by_to (view_gen=? AND to_key=?", few},
-			{"edges leaving saved files", replacedEdgesSQL(outgoingEdges(savedFilesNodesSQL)), "SEARCH edges USING INDEX edges_by_from_line_kind (view_gen=? AND from_key=?", hundred},
-			{"removal of the edges leaving a file", incidentEdgesDeleteSQL("from_key", savedFilesNodeKeysSQL, ` AND view_gen = ?`), "SEARCH edges USING COVERING INDEX edges_by_from_line_kind (view_gen=? AND from_key=?", hundred},
+	nodes, edges := saveEdgeProject()
+	inBothIndexOrders(t, nodes, edges, func(t *testing.T, s *Store, bulk bool) {
+		detached, betweenRepositories := recordedInFilesSQL(t, s)
+		const few, hundred = 0, 2
+		for i, stats := range []map[string]string{
+			{"edges_by_from_line_kind": "2 2 2 2 1 1 1", "edges_by_generation": "2 2", "edges_by_kind": "2 2 1"},
+			{"edges_by_from_line_kind": "13 13 6 5 4 1 1", "edges_by_generation": "13 13", "edges_by_kind": "13 13 6"},
+			{"edges_by_from_line_kind": "800 800 50 5 4 1 1", "edges_by_generation": "800 800", "edges_by_kind": "800 800 400"},
+			{"edges_by_from_line_kind": "2700000 1001 20 4 4 1 1", "edges_by_generation": "2700000 1001", "edges_by_kind": "2700000 1001 501"},
 		} {
-			require.Contains(t, planOfUnbound(t, s, c.query), c.seek, "%s, %v", c.name, stats)
-			if i == c.misled {
-				free := edgeIndexHint.ReplaceAllString(strings.ReplaceAll(c.query, " NOT INDEXED", ""), "")
-				require.NotContains(t, planOfUnbound(t, s, free), c.seek, "%s: these statistics must mislead the planner", c.name)
+			setPlannerStats(t, s, stats)
+			_, err := s.writerDB.Exec(goMethodReceiverCandidateTableSQL)
+			require.NoError(t, err)
+			for _, c := range []struct {
+				name, query, seek string
+				misled            int // the statistics that lead to another plan without the name
+			}{
+				{"owner edges of evicted files", evictedOwnerEdgesDeleteSQL, "SEARCH edges USING INDEX edges_by_to (view_gen=? AND to_key=?", few},
+				{"receivers bound to a known edge", goMethodReceiverBatchConflictDeleteSQL, "SEARCH old USING INTEGER PRIMARY KEY (rowid=?)", few},
+				{"receivers bound twice", goMethodReceiverBatchDuplicateDeleteSQL, "SEARCH old USING INTEGER PRIMARY KEY (rowid=?)", few},
+				{"calls through a receiver", receiverMutationCallRowsSQL, "SEARCH e USING INTEGER PRIMARY KEY (rowid=?)", few},
+				{"edges recorded in saved files", detached, "SEARCH edges USING INDEX edges_by_file (view_gen=? AND file_key=?", few},
+				{"edges of saved files between repositories", betweenRepositories, "SEARCH e USING COVERING INDEX edges_by_file (view_gen=? AND file_key=?", few},
+				{"importers of a file", fileImportersSQL, "SEARCH e USING INDEX edges_by_to (view_gen=? AND to_key=?", few},
+				{"edges leaving saved files", replacedEdgesSQL(outgoingEdges(savedFilesNodesSQL)), "SEARCH edges USING INDEX edges_by_from_line_kind (view_gen=? AND from_key=?", hundred},
+				{"removal of the edges leaving a file", incidentEdgesDeleteSQL("from_key", savedFilesNodeKeysSQL, ` AND view_gen = ?`), "SEARCH edges USING COVERING INDEX edges_by_from_line_kind (view_gen=? AND from_key=?", hundred},
+			} {
+				require.Contains(t, planOfUnbound(t, s, c.query), c.seek, "%s, %v", c.name, stats)
+				if bulk && i == c.misled {
+					free := edgeIndexHint.ReplaceAllString(strings.ReplaceAll(c.query, " NOT INDEXED", ""), "")
+					require.NotContains(t, planOfUnbound(t, s, free), c.seek, "%s: these statistics must mislead the planner", c.name)
+				}
 			}
 		}
-	}
+	})
 }
 
 // A bulk window drops both indexes. A save in it does the same work without them.
