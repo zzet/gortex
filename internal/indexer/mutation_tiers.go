@@ -443,9 +443,11 @@ func (mi *MultiIndexer) CompleteStartupRelations() {
 // StartupLinksPending reports whether the startup still owes its resolve: files
 // are parsed, but their references are not bound to symbols yet, so a used
 // symbol can have no incoming reference. It ends before RelationsPending, which
-// also covers semantic enrichment, and stays set when the resolve failed.
+// also covers semantic enrichment, and stays set when the resolve failed. A
+// repository that is added after that resolve sets it again until its own
+// references are bound.
 func (mi *MultiIndexer) StartupLinksPending() bool {
-	return mi != nil && mi.startupLinksPending.Load()
+	return mi != nil && (mi.startupLinksPending.Load() || mi.relationsPending.Load() && mi.lateLinksPending())
 }
 
 // CompleteStartupLinks is called once the references in and between the

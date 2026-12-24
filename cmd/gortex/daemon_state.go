@@ -1522,6 +1522,12 @@ func warmupDaemonStateContext(ctx context.Context, state *daemonState, logger *z
 	if ctx.Err() != nil {
 		return nil, timings
 	}
+	if !finishLateStartupRepos(ctx, state.multiIndexer, logger, timings) {
+		resolveOK = false
+	}
+	if ctx.Err() != nil {
+		return nil, timings
+	}
 	finishPostBackfill := startWarmupStep(logger, "workspace_backfill_after_derived")
 	postBatchNodes, postBatchContracts, postBatchResolutionAffected := state.multiIndexer.BackfillWorkspaceSlugsWithImpact()
 	finishPostBackfill(zap.Int("nodes", postBatchNodes), zap.Int("contracts", postBatchContracts), zap.Int("resolution_affected", postBatchResolutionAffected))
