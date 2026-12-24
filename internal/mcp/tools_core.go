@@ -2713,7 +2713,7 @@ func (s *Server) handleSearchSymbols(ctx context.Context, req mcp.CallToolReques
 	// contract check.
 	if (total == 0 || decomposed) && kindArg == "" && flavorArg == "" {
 		if term, identifier := searchSymbolsContentFallbackTerm(q); identifier {
-			if section := s.searchSymbolsContentFallback(ctx, term, resolved, scope); section != nil {
+			if section := s.searchSymbolsContentFallback(ctx, term, resolved, scope, normalizePathPrefixes(pathFilter), activeRepos); section != nil {
 				resp["content_matches"] = section
 			}
 		}

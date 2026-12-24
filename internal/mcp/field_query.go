@@ -12,6 +12,8 @@ import (
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
 	"github.com/zzet/gortex/internal/graphview"
+	"github.com/zzet/gortex/internal/indexer"
+	"github.com/zzet/gortex/internal/pathkey"
 	"github.com/zzet/gortex/internal/query"
 )
 
@@ -327,7 +329,7 @@ type pathFilterResult struct {
 	pinnedRepo string
 	hasForeign bool
 	fq         fieldQuery
-	// err refuses the request: an absolute path names a worktree it does not search.
+	// err refuses the request: an absolute path names a checkout it does not search.
 	err error
 }
 
@@ -351,9 +353,10 @@ func applyPinnedRepo(resolved *ResolvedScope, pinnedRepo string) bool {
 
 // mapAbsolutePathFilters rewrites, in place, each absolute filter inside a
 // tracked root to the repo-prefixed spelling the graph uses, and returns the
-// repositories it mapped to. A path in a linked worktree is refused, because the
-// repository's own files would answer for it. A path under no known root keeps
-// its spelling: "/pkg/sub" is also a repository-relative filter.
+// repositories it mapped to. A path in another checkout of a searched repository
+// is refused, because the files of the searched checkout would answer for it. A
+// path under no known root keeps its spelling: "/pkg/sub" is also a
+// repository-relative filter.
 func (s *Server) mapAbsolutePathFilters(ctx context.Context, view viewPathRoot, paths []string) ([]string, error) {
 	var repos []string
 	for i, p := range paths {
@@ -369,13 +372,18 @@ func (s *Server) mapAbsolutePathFilters(ctx context.Context, view viewPathRoot, 
 				"path %q is in a linked worktree this request does not search; select it with view:{kind:\"worktree\",path:%q}", p, checkout.RootPath))
 		}
 		repo := s.multiIndexer.RepoForFile(p)
-		// A worktree view answers for its own repository, so a path in that
-		// repository's primary checkout must not read the view's copy instead.
-		if repo == "" || repo == view.repoPrefix {
+		if repo == "" {
 			continue
 		}
 		root, _ := s.multiIndexer.RepoRoot(repo)
-		rel, _ := relativeWithinRoot(root, p)
+		if repo == view.repoPrefix {
+			return nil, graphview.NewViewError(graphview.CodeSelectorConflict, fmt.Sprintf(
+				"path %q is in the checkout at %q, which this request does not search; select it with view:{kind:\"base\",graph_id:%q}", p, root, indexer.GraphIDFor(repo)))
+		}
+		rel, ok := pathkey.RelativeTo(p, root)
+		if !ok {
+			rel, _ = pathkey.RelativeTo(pathkey.CanonicalPath(p), pathkey.CanonicalPath(root))
+		}
 		paths[i] = joinRepoPrefix(repo, filepath.ToSlash(rel))
 		repos = append(repos, repo)
 	}

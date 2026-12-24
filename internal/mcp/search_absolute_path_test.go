@@ -7,12 +7,15 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	mcplib "github.com/mark3labs/mcp-go/mcp"
 	"github.com/stretchr/testify/require"
 
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
+	"github.com/zzet/gortex/internal/graphview"
+	"github.com/zzet/gortex/internal/pathkey"
 )
 
 type absolutePathTool struct {
@@ -66,6 +69,30 @@ func TestAbsolutePathFilterMapsToTheTrackedRepository(t *testing.T) {
 		require.NotContains(t, viewResultText(t, res), "filters_relaxed")
 	})
 
+	t.Run("root in either letter case keeps the file filter", func(t *testing.T) {
+		prior := pathkey.CaseInsensitivePaths
+		pathkey.CaseInsensitivePaths = true
+		t.Cleanup(func() { pathkey.CaseInsensitivePaths = prior })
+		variant := filepath.Join(outside, "REPO")
+		for _, tool := range absolutePathTools(stack.srv) {
+			for path, found := range map[string]bool{
+				filepath.Join(stack.repoRoot, "edit.go"): false,
+				filepath.Join(variant, "edit.go"):        false,
+				filepath.Join(variant, "keep.go"):        true,
+				variant:                                  true,
+			} {
+				t.Run(tool.name+strings.TrimPrefix(path, outside), func(t *testing.T) {
+					res, err := stack.callHandler(t, stack.repoRoot, tool.name,
+						cloneArgsWith(tool.args, map[string]any{"path": path, "format": "json"}), tool.handler)
+					require.NoError(t, err)
+					text := viewResultText(t, res)
+					require.False(t, res.IsError, text)
+					require.Equal(t, found, strings.Contains(text, "repo/keep.go"), text)
+				})
+			}
+		}
+	})
+
 	// A leading slash that names no tracked root stays repository-relative.
 	t.Run("rooted repository-relative path", func(t *testing.T) {
 		res, err := stack.callHandler(t, outside, "search_text", map[string]any{
@@ -113,6 +140,46 @@ func TestAbsolutePathFilterInAnotherWorktreeNamesItsView(t *testing.T) {
 			require.NoError(t, err)
 			require.True(t, res.IsError, viewResultText(t, res))
 			require.Contains(t, viewResultText(t, res), worktreeViewHint(second))
+		})
+	}
+}
+
+func TestAbsolutePathFilterInThePrimaryNamesItsGraphFromAWorktree(t *testing.T) {
+	stack := newViewStackWithSibling(t)
+	call := func(t *testing.T, tool absolutePathTool, path string, extra map[string]any) (bool, string) {
+		t.Helper()
+		args := cloneArgsWith(tool.args, map[string]any{"path": path, "format": "json"})
+		res, err := stack.callHandler(t, stack.worktreeRoot, tool.name, cloneArgsWith(args, extra), tool.handler)
+		require.NoError(t, err)
+		return res.IsError, viewResultText(t, res)
+	}
+	for _, tool := range absolutePathTools(stack.srv) {
+		for name, path := range map[string]string{
+			"file": filepath.Join(stack.repoRoot, "keep.go"),
+			"root": stack.repoRoot,
+		} {
+			t.Run(tool.name+"/"+name, func(t *testing.T) {
+				refused, text := call(t, tool, path, nil)
+				require.True(t, refused, text)
+				require.Contains(t, text, string(graphview.CodeSelectorConflict))
+				require.Contains(t, text, fmt.Sprintf(`view:{kind:"base",graph_id:%q}`, stack.graphID))
+
+				refused, text = call(t, tool, path, map[string]any{
+					viewArgName: map[string]any{"kind": "base", "graph_id": stack.graphID},
+				})
+				require.False(t, refused, text)
+				require.Contains(t, text, "repo/keep.go")
+			})
+		}
+	}
+
+	// A pending worktree graph is answered from the primary, so nothing is refused.
+	routeViewCheckout(t, stack.store, stack.graphID, stack.commit, stack.dirty, store_sqlite.RoutePending)
+	for _, tool := range absolutePathTools(stack.srv) {
+		t.Run(tool.name+"/pending worktree graph", func(t *testing.T) {
+			refused, text := call(t, tool, filepath.Join(stack.repoRoot, "keep.go"), nil)
+			require.False(t, refused, text)
+			require.Contains(t, text, "repo/keep.go")
 		})
 	}
 }

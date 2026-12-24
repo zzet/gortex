@@ -146,6 +146,10 @@ func (s *Server) resolveSourceRequestView(ctx context.Context, selector graphvie
 	viewCtx := withRequestView(ctx, view)
 	pf := s.resolvePathFilter(viewCtx, *req, fq)
 	if pf.err != nil && scope != "file" {
+		// The primary answers for an unrouted cwd checkout, so its handler decides.
+		if selector.Kind == graphview.SelectorAuto && (control.Route == nil || !graphview.RouteReady(*control.Route)) {
+			return nil, nil
+		}
 		return nil, pf.err
 	}
 	if scope != "file" && !graphPending && len(pf.paths) == 0 {
