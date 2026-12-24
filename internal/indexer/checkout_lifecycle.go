@@ -743,9 +743,9 @@ func (l *CheckoutLifecycle) PropagateBaseAdvance(
 // checkout, so a base advance left pending for the next use is applied now;
 // that costs nothing when nothing is pending. A checkout with no coordinator
 // gets one: a parked checkout resumes (checkout_park.go), and a routed one left
-// dormant at startup is started in the background, because its route cannot
-// tell that a file was saved while nothing watched the checkout. The request
-// waits for neither.
+// dormant at startup is started in the background once the daemon's start is
+// over, because its route cannot tell that a file was saved while nothing
+// watched the checkout. The request waits for neither.
 func (l *CheckoutLifecycle) NoteCheckoutUse(checkoutID, reason string) {
 	if l == nil || checkoutID == "" {
 		return
@@ -775,10 +775,15 @@ func (l *CheckoutLifecycle) NoteCheckoutUse(checkoutID, reason string) {
 const coordinatorStartRetry = defaultCheckoutPollInterval
 
 // startDueLocked reports whether a use starts checkoutID's missing coordinator
-// now, and records that it does. A coordinator that cannot start costs its
-// checkout's readers one try per coordinatorStartRetry. Caller holds coordMu.
+// now, and records that it does. Nothing starts before the build gate opens at
+// the end of the daemon's start: until then the committed bases may still be
+// copied, and the coordinator would build a layer over the old base and make
+// the copy of the new one step aside. Such a use is not recorded, so the first
+// one afterwards starts the coordinator. A coordinator that cannot start costs
+// its checkout's readers one try per coordinatorStartRetry. Caller holds
+// coordMu.
 func (l *CheckoutLifecycle) startDueLocked(checkoutID string, now time.Time) bool {
-	if _, on := l.searchActivationWait(); !on || l.catalog == nil || l.mi == nil {
+	if _, on := l.searchActivationWait(); !on || l.catalog == nil || l.mi == nil || !l.buildGate().IsOpen() {
 		return false
 	}
 	if last, tried := l.useStarts[checkoutID]; tried && now.Sub(last) < coordinatorStartRetry {

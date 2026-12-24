@@ -210,8 +210,9 @@ func pauseBefore(ctx context.Context, until time.Time) bool {
 //
 // A routed checkout left dormant at startup, or stopped with its route kept,
 // normally has a start on the way: the request's own use began it in the
-// background (NoteCheckoutUse). When that use came too soon after a start that
-// failed, the search starts the checkout itself if it qualifies: ready, served
+// background (NoteCheckoutUse). When that use started nothing, because the
+// daemon's own start is not over or a start of this checkout failed a moment
+// ago, the search starts the checkout itself if it qualifies: ready, served
 // automatically, and with a route that serves both slots
 // (searchCatalogVerdict). Any other checkout with no coordinator is refused at
 // once with no reason. The live-coordinator cap never refuses this activation:

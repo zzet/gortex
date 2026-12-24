@@ -106,6 +106,66 @@ func TestAUseRetriesAFailedStartAfterAPause(t *testing.T) {
 	require.True(t, f.lc.coordinatorRegistered(id))
 }
 
+// TestAUseStartsNothingWhileTheDaemonStarts: until the build gate opens, a use
+// leaves a dormant worktree alone. It does not count as a try either, so the
+// first use afterwards starts the coordinator at once.
+func TestAUseStartsNothingWhileTheDaemonStarts(t *testing.T) {
+	started := countCoordinatorStarts(t)
+	f := newLifecycleFixture(t)
+	defer f.close()
+	id := dormantRoutedFamily(t, f, CoordinatorLimits{}, "starting-wt")[0]
+	before := started(id)
+	gate := NewViewBuildGate()
+	f.lc.SetBuildGate(gate)
+	use := func() int {
+		f.lc.NoteCheckoutUse(id, "test")
+		f.lc.coordinatorStartWG.Wait()
+		return started(id) - before
+	}
+	require.Zero(t, use(), "a use started a coordinator before the daemon's start was over")
+	require.Zero(t, use())
+	gate.Open()
+	require.Equal(t, 1, use(), "the first use after the daemon's start did not start the coordinator")
+	require.True(t, f.lc.coordinatorRegistered(id))
+}
+
+// TestADormantCheckoutWakesInAStartThatFailed: after a failed start the build
+// gate stays closed, so a use starts nothing. A text search, an edit and a
+// refresh start the coordinator themselves.
+func TestADormantCheckoutWakesInAStartThatFailed(t *testing.T) {
+	f := newLifecycleFixture(t)
+	defer f.close()
+	names := []string{"searched-wt", "edited-wt", "refreshed-wt"}
+	wake := []func(id, root string){
+		func(id, _ string) {
+			_, _, err := f.lc.GrepCheckout(t.Context(), CheckoutTextQuery{CheckoutID: id, Query: dormantMarker(names[0])})
+			require.NoError(t, err)
+		},
+		func(id, root string) {
+			route, _ := f.routeOf(id)
+			m, err := f.lc.BeginCheckoutMutation(t.Context(), id, root, route.RouteEpoch)
+			require.NoError(t, err)
+			m.Close()
+		},
+		func(id, root string) {
+			_, err := f.lc.RequestCheckoutRefresh(t.Context(), id, root)
+			require.ErrorIs(t, err, ErrCheckoutMutationBusy)
+		},
+	}
+	ids := dormantRoutedFamily(t, f, CoordinatorLimits{}, names...)
+	f.lc.SetBuildGate(NewViewBuildGate())
+	// The search cannot be answered without a build, so do not wait long.
+	f.lc.SetSearchActivationWait(100 * time.Millisecond)
+	for i, id := range ids {
+		f.lc.NoteCheckoutUse(id, "test")
+		f.lc.coordinatorStartWG.Wait()
+		require.False(t, f.lc.coordinatorRegistered(id), "%s: a use started a coordinator", names[i])
+		wake[i](id, filepath.Join(f.dir, names[i]))
+		f.lc.coordinatorStartWG.Wait()
+		require.True(t, f.lc.coordinatorRegistered(id), "%s was not woken", names[i])
+	}
+}
+
 // TestAUseDoesNotStartAStoppedCheckout: a route can outlive the reason to
 // watch its worktree.
 func TestAUseDoesNotStartAStoppedCheckout(t *testing.T) {
