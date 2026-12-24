@@ -3,14 +3,19 @@ package mcp
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"sort"
 	"strings"
 
 	"github.com/mark3labs/mcp-go/mcp"
+	"github.com/mark3labs/mcp-go/server"
 
 	"github.com/zzet/gortex/internal/analysis"
+	"github.com/zzet/gortex/internal/gitcmd"
+	"github.com/zzet/gortex/internal/gitstate"
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/reach"
 )
@@ -72,11 +77,34 @@ type detectTarget struct {
 	root, prefix, file string
 }
 
+// resolveDetectRoot returns the working tree, and its prefix, that a repository
+// selector names for a diff. An empty selector takes the request's own.
+func (s *Server) resolveDetectRoot(ctx context.Context, repo string) (root, prefix string, err error) {
+	if s.embeddedIndexRoot != "" {
+		// The selector is a path here, so trailing spaces are part of the name.
+		if repo != "" && !sameEmbeddedDiffRoot(s.embeddedIndexRoot, repo) {
+			err = fmt.Errorf("repo %q does not match the embedded index", repo)
+		}
+		return s.embeddedIndexRoot, "", err
+	}
+	repo = strings.TrimSpace(repo)
+	if control := checkoutControlFromContext(ctx); control != nil && control.CheckoutScoped {
+		root, prefix = control.Checkout.RootPath, control.RepoPrefix
+		err = s.validateCheckoutRepoSelector(ctx, control, repo)
+	} else {
+		root, prefix, err = s.resolveDiffRoot(ctx, repo)
+	}
+	if err != nil {
+		return root, prefix, err
+	}
+	return root, prefix, s.repoPrefixInSessionScope(ctx, prefix, prefix)
+}
+
 func (s *Server) resolveDetectTarget(ctx context.Context, req mcp.CallToolRequest) (detectTarget, error) {
 	var target detectTarget
 	var prefix string
 	var err error
-	repo := strings.TrimSpace(req.GetString("repo", ""))
+	repo := req.GetString("repo", "")
 	control := checkoutControlFromContext(ctx)
 	checkout := control != nil && control.CheckoutScoped
 	if raw, supplied := req.GetArguments()["path"]; supplied {
@@ -91,31 +119,14 @@ func (s *Server) resolveDetectTarget(ctx context.Context, req mcp.CallToolReques
 		}
 		if !checkout && s.multiIndexer != nil && !filepath.IsAbs(target.file) {
 			prefix = matchedRepoPrefix(s.multiIndexer, target.file)
-			if repo == "" {
+			if strings.TrimSpace(repo) == "" && s.embeddedIndexRoot == "" {
 				repo = prefix
 			}
 		}
 	}
-	embeddedRoot := s.embeddedIndexRoot
-	if embeddedRoot != "" {
-		// The selector is a path here, so trailing spaces are part of the name.
-		if raw := req.GetString("repo", ""); raw != "" && !sameEmbeddedDiffRoot(embeddedRoot, raw) {
-			err = fmt.Errorf("repo %q does not match the embedded index", raw)
-		}
-		target.root = embeddedRoot
-	} else if checkout {
-		err = s.validateCheckoutRepoSelector(ctx, control, repo)
-		target.root, target.prefix = control.Checkout.RootPath, control.RepoPrefix
-	} else {
-		target.root, target.prefix, err = s.resolveDiffRoot(ctx, repo)
-	}
+	target.root, target.prefix, err = s.resolveDetectRoot(ctx, repo)
 	if err != nil {
 		return target, err
-	}
-	if embeddedRoot == "" {
-		if err := s.repoPrefixInSessionScope(ctx, target.prefix, target.prefix); err != nil {
-			return target, err
-		}
 	}
 	if target.file == "" {
 		return target, nil
@@ -154,30 +165,40 @@ func (s *Server) resolveDetectTarget(ctx context.Context, req mcp.CallToolReques
 
 // File targets for impact, guards and tests mean all localizable definitions
 // in the selected file, not just changed lines or the file node itself.
-func (s *Server) changeFileSymbols(ctx context.Context, raw any, args map[string]any) (string, *mcp.CallToolResult) {
-	file, ids, refusal := s.fileSymbolIDs(ctx, raw)
+func (s *Server) changeFileSymbols(ctx context.Context, raw any, args map[string]any) (fileSymbols, *mcp.CallToolResult) {
+	selected, refusal := s.fileSymbolIDs(ctx, raw)
 	if refusal != nil {
-		return "", refusal
+		return selected, refusal
 	}
 	needsJSON := false
-	for _, id := range ids {
+	for _, id := range selected.IDs {
 		needsJSON = needsJSON || strings.Contains(id, ",")
 	}
 	// Commas can be part of a path or a signature, not just separators.
 	if needsJSON {
-		encoded, _ := json.Marshal(ids)
+		encoded, _ := json.Marshal(selected.IDs)
 		args["ids"] = string(encoded)
 	} else {
-		args["ids"] = strings.Join(ids, ",")
+		args["ids"] = strings.Join(selected.IDs, ",")
 	}
 	delete(args, "path")
-	return file, nil
+	return selected, nil
+}
+
+// fileSymbols is what a file selector resolved to. State is set only when IDs
+// is empty; it is one of the fileState values, or "" when the server could not
+// tell or may not say.
+type fileSymbols struct {
+	File  string
+	IDs   []string
+	State string
 }
 
 // fileSymbolIDs resolves a file selector to the localizable definitions indexed
 // in that file, within the session scope. change.impact/guards/tests and
-// read.symbols share this resolution so both list the same symbol inventory.
-func (s *Server) fileSymbolIDs(ctx context.Context, raw any) (string, []string, *mcp.CallToolResult) {
+// read.symbols share this resolution so both list the same symbol inventory. A
+// file_not_indexed refusal still returns the path and why it has no symbols.
+func (s *Server) fileSymbolIDs(ctx context.Context, raw any) (fileSymbols, *mcp.CallToolResult) {
 	file, err := changeFilePath(raw)
 	if err == nil {
 		view := requestViewPathRoot(ctx)
@@ -198,7 +219,7 @@ func (s *Server) fileSymbolIDs(ctx context.Context, raw any) (string, []string, 
 		}
 	}
 	if err != nil {
-		return "", nil, NewStructuredErrorResult(StructuredError{
+		return fileSymbols{}, NewStructuredErrorResult(StructuredError{
 			ErrorCode: ErrCodeInvalidArgument, Message: err.Error(), Data: map[string]any{"field": "target.file"},
 		})
 	}
@@ -212,12 +233,114 @@ func (s *Server) fileSymbolIDs(ctx context.Context, raw any) (string, []string, 
 		}
 	}
 	if len(ids) == 0 {
-		return "", nil, NewStructuredErrorResult(StructuredError{
-			ErrorCode: ErrCodeFileNotIndexed,
-			Message:   fmt.Sprintf("no indexed symbols found for file %q", file),
-			Data:      map[string]any{"file": file},
+		message := fmt.Sprintf("no indexed symbols found for file %q", file)
+		data := map[string]any{"file": file}
+		state := s.unindexedFileState(ctx, file)
+		if state != "" {
+			data["file_state"] = state
+			message += unindexedFileReason[state]
+		}
+		return fileSymbols{File: file, State: state}, NewStructuredErrorResult(StructuredError{
+			ErrorCode: ErrCodeFileNotIndexed, Message: message, Data: data,
 		})
 	}
 	sort.Strings(ids)
-	return file, ids, nil
+	return fileSymbols{File: file, IDs: ids}, nil
+}
+
+// Why a file selector found no definitions.
+const (
+	fileStateAbsent    = "absent"
+	fileStateDeleted   = "deleted"
+	fileStateUnindexed = "not_indexed"
+	fileStateNoSymbols = "no_symbols"
+)
+
+var unindexedFileReason = map[string]string{
+	fileStateAbsent:    "; it does not exist, so create it first or check the path",
+	fileStateDeleted:   "; it is in the HEAD commit but not on disk, and its symbols have left the graph. Select a commit that has it with view to see what depended on it",
+	fileStateUnindexed: "; it exists but is not indexed: it may be new, ignored, in a language without an extractor, or indexed under a spelling with different letter case",
+	fileStateNoSymbols: "; it is indexed but defines no symbols",
+}
+
+// unindexedFileState says why a graph path has no definitions. absent is a
+// claim about the working copy this request reads, so a committed tree, an
+// unresolvable path, and a repository outside the session get no state. A
+// missing file that HEAD still holds was deleted, not planned.
+func (s *Server) unindexedFileState(ctx context.Context, file string) string {
+	if requestReadsCommittedTree(ctx) {
+		return ""
+	}
+	if s.multiIndexer != nil {
+		if prefix := matchedRepoPrefix(s.multiIndexer, file); prefix == "" || s.repoPrefixInSessionScope(ctx, prefix, prefix) != nil {
+			return ""
+		}
+	}
+	if reader := s.readerFor(ctx); reader != nil {
+		nodes := reader.GetFileNodes(file)
+		for _, node := range nodes {
+			if node != nil && !s.nodeInSessionScope(ctx, node) {
+				return ""
+			}
+		}
+		if len(nodes) > 0 {
+			return fileStateNoSymbols
+		}
+	}
+	abs, _, err := s.resolveFilePath(ctx, file)
+	if err != nil {
+		return ""
+	}
+	switch _, err := os.Lstat(abs); {
+	case err == nil:
+		return fileStateUnindexed
+	case errors.Is(err, os.ErrNotExist):
+		held, err := gitstate.PathInHEAD(gitcmd.WithClass(ctx, gitcmd.Interactive), abs)
+		if err != nil {
+			return ""
+		}
+		if held {
+			return fileStateDeleted
+		}
+		return fileStateAbsent
+	default:
+		return ""
+	}
+}
+
+// newFileImpactHandler answers change.impact for a file that does not exist
+// yet, in the shape explain_change_impact answers in. A mistyped path arrives
+// here too, and the server cannot tell the two apart, so the answer is never
+// complete and its risk is unknown, not low.
+func (s *Server) newFileImpactHandler(file string) server.ToolHandlerFunc {
+	return func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		byDepth := map[int][]analysis.ImpactEntry{}
+		result := map[string]any{
+			"target_file":             file,
+			"file_state":              fileStateAbsent,
+			"risk":                    analysis.RiskLevel(riskUnknown),
+			"summary":                 fmt.Sprintf("No file at %s. If you are creating it, nothing depends on it yet. If you meant an existing file, the path is wrong and its impact was not checked.", file),
+			"total_affected":          0,
+			"inferred_count":          0,
+			"affected_processes":      []string{},
+			"affected_communities":    []string{},
+			"test_files":              []string{},
+			"cross_repo_impact":       false,
+			"cross_community_warning": nil,
+			"complete":                false,
+			"truncated":               false,
+			"barrier_wait_ms":         int64(0),
+			"zero_impact_warning":     fmt.Sprintf("no file at %s; if you meant an existing file, the path is wrong. For a new file, its declarations can still collide with existing names: run change.detect after creating it", file),
+		}
+		applyImpactDepthPaging(result, byDepth,
+			req.GetBool("summary_only", false), req.GetInt("offset", 0), req.GetInt("limit", 100))
+		switch {
+		case s.isGCX(ctx, req):
+			return s.gcxResponseWithBudget(req)(encodeChangeImpact(result))
+		case s.isTOON(ctx, req):
+			return returnTOON(result)
+		default:
+			return s.respondJSONOrTOON(ctx, req, result)
+		}
+	}
 }

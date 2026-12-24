@@ -25,6 +25,7 @@ import (
 	"github.com/zzet/gortex/internal/config"
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
+	"github.com/zzet/gortex/internal/parser"
 	"github.com/zzet/gortex/internal/platform"
 	"github.com/zzet/gortex/internal/reach"
 	"github.com/zzet/gortex/internal/search"
@@ -44,6 +45,11 @@ type catchupCarryFixture struct {
 
 func newCatchupCarryFixture(t *testing.T, files map[string]string) *catchupCarryFixture {
 	t.Helper()
+	return newCatchupCarryFixtureFor(t, newTestRegistry(), files)
+}
+
+func newCatchupCarryFixtureFor(t *testing.T, registry *parser.Registry, files map[string]string) *catchupCarryFixture {
+	t.Helper()
 	f := &catchupCarryFixture{root: t.TempDir(), dbPath: filepath.Join(t.TempDir(), "store.sqlite"), cm: newTestConfigManager(t)}
 	store, err := store_sqlite.Open(f.dbPath)
 	require.NoError(t, err)
@@ -56,7 +62,7 @@ func newCatchupCarryFixture(t *testing.T, files map[string]string) *catchupCarry
 	f.cm.Global().ReplaceRepos([]config.RepoEntry{f.entry})
 	core, logs := observer.New(zap.DebugLevel)
 	f.logs = logs
-	f.mi = NewMultiIndexer(graph.Store(f.store), newTestRegistry(), search.NewNull(), f.cm, zap.New(core))
+	f.mi = NewMultiIndexer(graph.Store(f.store), registry, search.NewNull(), f.cm, zap.New(core))
 	_, err = f.mi.IndexAll()
 	require.NoError(t, err)
 	f.mi.ResetBatch() // the fixture leaves its batch mode on, which never parks

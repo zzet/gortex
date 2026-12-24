@@ -618,21 +618,6 @@ func (g *Graph) RecordMutationFanoutTruncation(fact ReceiptFanoutTruncation) {
 	}
 }
 
-// recordChangedFilesForReceipts names files whose edges changed in a way that
-// leaves the resolver nothing to do.
-func (g *Graph) recordChangedFilesForReceipts(files []string) {
-	if len(files) == 0 || g.mutationReceipts.activeCount.Load() == 0 {
-		return
-	}
-	g.mutationReceipts.mu.Lock()
-	defer g.mutationReceipts.mu.Unlock()
-	for _, acc := range g.mutationReceipts.active {
-		for _, file := range files {
-			acc.changedFiles[file] = struct{}{}
-		}
-	}
-}
-
 func (g *Graph) markMutationReceiptsIncomplete() {
 	if g.mutationReceipts.activeCount.Load() == 0 {
 		return
@@ -642,6 +627,21 @@ func (g *Graph) markMutationReceiptsIncomplete() {
 	defer g.mutationReceipts.mu.Unlock()
 	for _, acc := range g.mutationReceipts.active {
 		acc.noteIncomplete(reason)
+	}
+}
+
+// recordChangedFilesForReceipts names files whose change is exactly known and
+// leaves nothing to resolve.
+func (g *Graph) recordChangedFilesForReceipts(files []string) {
+	if g.mutationReceipts.activeCount.Load() == 0 {
+		return
+	}
+	g.mutationReceipts.mu.Lock()
+	defer g.mutationReceipts.mu.Unlock()
+	for _, acc := range g.mutationReceipts.active {
+		for _, file := range files {
+			acc.changedFiles[file] = struct{}{}
+		}
 	}
 }
 

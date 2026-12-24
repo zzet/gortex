@@ -1,5 +1,7 @@
 package graph
 
+import "slices"
+
 // ExactEdgeBatchRemover is an optional backend capability for deleting a
 // bounded set of complete logical edge identities in one operation. Unlike
 // RemoveEdge, it distinguishes sibling call sites that share from/to/kind but
@@ -27,23 +29,23 @@ func RemoveEdgesExact(store Store, edges []*Edge) int {
 	return removed
 }
 
-// ReceiptFilesForRemovedEdges returns the files a mutation receipt names for
-// removed edges, and whether naming them describes the removal exactly.
-//
-// It does for the edges resolution binds no reference to or through: module
-// links, and rows whose source is no node (DetachedEdgeSource). A file that
-// loses one has nothing to bind again. A removal of any other edge can leave
-// work these files do not lead to, and both backends fail the receipt closed
-// for it.
-func ReceiptFilesForRemovedEdges(edges []*Edge) (files []string, exact bool) {
+// SelfContainedRemovalFiles returns the recording files of edges when each is a
+// dataflow edge, links an import to its module, or has a source that is no
+// node. Removing one leaves nothing to resolve: no name is bound to it or
+// through it, and its recording file is the whole change. A mutation receipt
+// can therefore describe the removal exactly instead of being voided.
+func SelfContainedRemovalFiles(edges []*Edge) (files []string, only bool) {
 	for _, edge := range edges {
 		if edge == nil {
 			continue
 		}
-		if edge.FilePath == "" || (edge.Kind != EdgeDependsOnModule && !DetachedEdgeSource(edge.From)) {
+		if edge.FilePath == "" || (edge.Kind != EdgeDependsOnModule &&
+			!IsDataflowKind(edge.Kind) && !DetachedEdgeSource(edge.From)) {
 			return nil, false
 		}
-		files = append(files, edge.FilePath)
+		if !slices.Contains(files, edge.FilePath) {
+			files = append(files, edge.FilePath)
+		}
 	}
 	return files, true
 }
@@ -59,7 +61,7 @@ func (g *Graph) RemoveEdgesExact(edges []*Edge) int {
 	if receiptActive {
 		defer g.endReceiptMutation()
 	}
-	if files, exact := ReceiptFilesForRemovedEdges(edges); exact {
+	if files, only := SelfContainedRemovalFiles(edges); only {
 		g.recordChangedFilesForReceipts(files)
 	} else {
 		g.markMutationReceiptsIncomplete()

@@ -474,7 +474,11 @@ after a start (or the shortest configured interval, if that is shorter).
 `idle_checkout_days`, in that order; `0` disables the release either way.
 
 Persisting last use adds a table to the store. A store opened by this version
-cannot be opened by an older one; to downgrade, delete the store and re-index.
+cannot be opened by an older one. Before the daemon upgrades a store, it writes a
+copy to `<store>.v<old version>.backup` if the disk has room for it, and keeps
+that copy for 14 days. To go back, stop the daemon, delete the store with its
+`-wal` and `-shm` files, and give the copy the name of the store. Without a copy,
+delete the store and index again.
 
 Each is "unset" at zero (or at an unparseable duration, which is logged) and
 takes the shipped bound; a cap of zero would evict a generation the moment it

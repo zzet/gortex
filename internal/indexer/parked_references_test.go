@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -121,24 +122,28 @@ func TestPersistedParkedReferencesFindJSExactCallsAfterARestart(t *testing.T) {
 			target := tc.module + "::f"
 			require.Equal(t, target, callTargetForName(t, store, tc.caller, "g"))
 
-			var held bool
-			var parked []ParkedReference
+			type observed struct{ ledger, persisted []ParkedReference }
+			var once sync.Once
+			seen := make(chan observed, 1)
 			t.Cleanup(SetStructuralReplaceHookForTest(func(writer string, paths []string) {
-				if writer != "resolverCatchup" || held || !slices.ContainsFunc(paths, func(p string) bool { return strings.HasSuffix(p, tc.module) }) {
+				if writer != "resolverCatchup" || !slices.ContainsFunc(paths, func(p string) bool { return strings.HasSuffix(p, tc.module) }) {
 					return
 				}
-				held = true
-				require.Len(t, ParkedReferences(store, target), 1, "the ledger recorded the parked call")
-				ForgetParkedReferencesForTest(store)
-				parked = PersistedParkedReferences(store, store.GetNode(target), "")
+				once.Do(func() {
+					ledger := ParkedReferences(store, target)
+					ForgetParkedReferencesForTest(store)
+					seen <- observed{ledger: ledger, persisted: PersistedParkedReferences(store, store.GetNode(target), "")}
+				})
 			}))
 			bumpMtime(t, filepath.Join(root, tc.module), tc.edit)
 			_, err = idx.IncrementalReindexPaths(root, []string{filepath.Join(root, tc.module)})
 			require.NoError(t, err)
-			require.True(t, held, "the edit reached the resolver catch-up")
-			require.Len(t, parked, 1, "the parked call survives the lost ledger")
-			assert.Equal(t, tc.caller, parked[0].FilePath)
-			assert.Equal(t, tc.placehold, parked[0].Placeholder)
+			require.Len(t, seen, 1, "the edit reached the resolver catch-up")
+			got := <-seen
+			require.Len(t, got.ledger, 1, "the ledger recorded the parked call")
+			require.Len(t, got.persisted, 1, "the parked call survives the lost ledger")
+			assert.Equal(t, tc.caller, got.persisted[0].FilePath)
+			assert.Equal(t, tc.placehold, got.persisted[0].Placeholder)
 
 			assert.Equal(t, target, callTargetForName(t, store, tc.caller, "g"), "resolution bound the call again")
 			assert.Empty(t, PersistedParkedReferences(store, store.GetNode(target), ""))

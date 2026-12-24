@@ -43,7 +43,8 @@ func (s *nameRowCountingStore) FindNodesByNamesExcludingKinds(names []string, ex
 }
 
 // crossRepoNameKindsFixture holds pending edges that the cross-repo pass binds
-// to each kind its consumers accept: a function and a method by name, a Go
+// to each kind its consumers accept: a function and a method of an imported
+// repository by name, a Go
 // type in the caller's own module and a Go interface in a tracked module, and
 // a JS variable and constant through a required barrel closure. Parameters,
 // locals, fields and imports share those names, and some names belong only to
@@ -56,8 +57,9 @@ func crossRepoNameKindsFixture(t *testing.T, g graph.Store) {
 		{ID: "app/a.go::Run#param:err", Kind: graph.KindParam, Name: "err", FilePath: "app/a.go", RepoPrefix: "app", Language: "go"},
 		{ID: "app/a.go::Run#local:ok", Kind: graph.KindLocal, Name: "ok", FilePath: "app/a.go", RepoPrefix: "app", Language: "go"},
 		{ID: "app/b.go", Kind: graph.KindFile, Name: "b.go", FilePath: "app/b.go", RepoPrefix: "app", Language: "go"},
-		{ID: "app/b.go::T.Close", Kind: graph.KindMethod, Name: "Close", FilePath: "app/b.go", RepoPrefix: "app", Language: "go"},
-		{ID: "app/b.go::helper", Kind: graph.KindFunction, Name: "helper", FilePath: "app/b.go", RepoPrefix: "app", Language: "go"},
+		{ID: "lib/names/n.go", Kind: graph.KindFile, Name: "n.go", FilePath: "lib/names/n.go", RepoPrefix: "lib", Language: "go"},
+		{ID: "lib/names/n.go::T.Close", Kind: graph.KindMethod, Name: "Close", FilePath: "lib/names/n.go", RepoPrefix: "lib", Language: "go"},
+		{ID: "lib/names/n.go::helper", Kind: graph.KindFunction, Name: "helper", FilePath: "lib/names/n.go", RepoPrefix: "lib", Language: "go"},
 		{ID: "app/b.go::Wrap#param:Close", Kind: graph.KindParam, Name: "Close", FilePath: "app/b.go", RepoPrefix: "app", Language: "go"},
 		{ID: "app/b.go::Wrap#local:helper", Kind: graph.KindLocal, Name: "helper", FilePath: "app/b.go", RepoPrefix: "app", Language: "go"},
 		{ID: "app/b.go::Wrap#local:Info", Kind: graph.KindLocal, Name: "Info", FilePath: "app/b.go", RepoPrefix: "app", Language: "go"},
@@ -72,6 +74,7 @@ func crossRepoNameKindsFixture(t *testing.T, g graph.Store) {
 		{ID: "lib/api/i.go::Reader", Kind: graph.KindInterface, Name: "Reader", FilePath: "lib/api/i.go", RepoPrefix: "lib", Language: "go"},
 		{ID: "app/b.go::T.Reader", Kind: graph.KindField, Name: "Reader", FilePath: "app/b.go", RepoPrefix: "app", Language: "go"},
 	}, []*graph.Edge{
+		{From: "app/a.go", To: "lib/names/n.go", Kind: graph.EdgeImports, FilePath: "app/a.go", Line: 1},
 		{From: "app/a.go::Run", To: "unresolved::helper", Kind: graph.EdgeCalls, FilePath: "app/a.go", Line: 3},
 		{From: "app/a.go::Run", To: "unresolved::*.Close", Kind: graph.EdgeCalls, FilePath: "app/a.go", Line: 4},
 		{From: "app/a.go::Run", To: "unresolved::err", Kind: graph.EdgeCalls, FilePath: "app/a.go", Line: 5},
@@ -161,8 +164,8 @@ func TestCrossRepoNameLookupSkipsNonCandidateKindsWithSameEdges(t *testing.T) {
 	require.Equal(t, wantStats.CrossRepoEdges, gotStats.CrossRepoEdges)
 	// Each kind a consumer accepts is bound through the pass.
 	for _, row := range []string{
-		"app/a.go::Run -calls-> app/b.go::helper @3 ",                      // function
-		"app/a.go::Run -calls-> app/b.go::T.Close @4 ",                     // method
+		"app/a.go::Run -calls-> lib/names/n.go::helper @3 cross=true ",     // function
+		"app/a.go::Run -calls-> lib/names/n.go::T.Close @4 cross=true ",    // method
 		"app/a.go::Run -references-> app/sub/t.go::Widget @10 ",            // type
 		"app/a.go::Run -references-> lib/api/i.go::Reader @11 cross=true ", // interface
 		"app/web/main.js::run -calls-> app/web/leaf.js::work ",             // variable
@@ -198,8 +201,8 @@ func TestFindNodesByNamesExcludingKindsMatchesFilteredRead(t *testing.T) {
 		return out
 	}
 	want := map[string][]string{
-		"helper": {"app/b.go::helper"},
-		"Close":  {"app/b.go::T.Close"},
+		"helper": {"lib/names/n.go::helper"},
+		"Close":  {"lib/names/n.go::T.Close"},
 		"Info":   {"ext::go:example.org/log::Logger.Info"},
 	}
 	require.Equal(t, want, ids(base.FindNodesByNamesExcludingKinds(names, exclude)))

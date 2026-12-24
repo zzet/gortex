@@ -1683,11 +1683,13 @@ func (idx *Indexer) runDeferredEnrichErr(ctx context.Context, startup bool) (err
 	// reparsedThisRun covers a scoped incremental re-parse that dropped only the
 	// changed files' edges. Either forces the pass; the provider re-hovers only
 	// the freshly-unstamped nodes, so a scoped force stays bounded to those files.
+	// An owed pass is forced too: the re-parse it follows may have happened in
+	// an earlier run, after the one the persisted marker records.
 	opts := semantic.EnrichOptions{
 		RepoState: map[string]semantic.RepoEnrichState{
 			idx.repoPrefix: {
 				SHA: sha, Dirty: dirty,
-				Force: idx.fullReindexed.Load() || idx.reparsedThisRun.Load(),
+				Force: idx.fullReindexed.Load() || idx.reparsedThisRun.Load() || idx.owesFullEnrich(),
 				// A scoped re-parse either stamps its file on the per-file
 				// ledger, which no earlier point covers, or re-enriches it
 				// in place and clears the marker, which raises the latch
@@ -1801,7 +1803,12 @@ func (idx *Indexer) MaybeSeedPendingEnrich() bool {
 		return false
 	}
 	if idx.pendingEnrich.Load() {
-		// This run's re-indexing work already armed the gate.
+		// This run's re-indexing work already armed the gate. An owed
+		// whole-repository pass covers the files it queued as well; their
+		// file form would leave it owed.
+		if idx.owesFullEnrich() {
+			idx.markPendingEnrichFull()
+		}
 		return true
 	}
 	if os.Getenv("GORTEX_WARMUP_FORCE_ENRICH") == "1" {
@@ -5034,18 +5041,7 @@ func (idx *Indexer) indexCtxRaw(ctx context.Context, root string) (result *Index
 			// Flush the chunk to disk through the same explicit caps as the
 			// admitted whole-repository shadow. Node and edge buffers never
 			// overlap, and compact sidecars drain independently afterwards.
-			bl.BeginBulkLoad()
-			const (
-				streamPersistRows  = 8192
-				streamPersistBytes = 16 << 20
-			)
-			for nodes := range chunkShadow.DrainNodeBatches(streamPersistRows, streamPersistBytes) {
-				streamingDisk.AddBatch(nodes, nil)
-			}
-			for edges := range chunkShadow.DrainEdgeBatches(streamPersistRows, streamPersistBytes) {
-				streamingDisk.AddBatch(nil, edges)
-			}
-			if err := bl.FlushBulk(); err != nil {
+			if err := idx.flushStreamingChunk(bl, chunkShadow, streamingDisk); err != nil {
 				return nil, fmt.Errorf("indexer: streaming-flush chunk %d..%d: %w", chunkStart, chunkEnd, err)
 			}
 			if err := persistShadowCompactSidecarChunk(
@@ -5960,6 +5956,7 @@ func (idx *Indexer) indexFile(
 		idx.noteStdlibStubCandidates(nil, graphPath, legacyPath)
 		if len(legacyIDs) == 0 {
 			idx.graph.EvictFile(graphPath)
+			evictDetachedRecordedEdges(idx.graph, []string{graphPath})
 		} else {
 			idx.evictFileIdentities([]string{graphPath}, legacyIDs, []string{legacyPath})
 		}
@@ -6277,6 +6274,15 @@ func (idx *Indexer) indexFile(
 		idx.logger.Debug("indexer: reused prior resolutions",
 			zap.Int("edges", reused), zap.String("file", graphPath))
 	}
+	keepMethodOwners(result.Edges, reuseIdx, func(ids []string) map[string]struct{} {
+		existing := graph.LookupExistingNodeIDs(idx.graph, ids)
+		for _, id := range ids {
+			if _, readded := newNodeIDs[id]; readded {
+				existing[id] = struct{}{}
+			}
+		}
+		return existing
+	})
 
 	// Content (incremental): clear this file's prior content rows, then
 	// re-stream + lean — mirrors the full-index per-file path so an edited
@@ -6903,6 +6909,8 @@ func (idx *Indexer) restubIncomingRefsForReplacement(graphPath string, result *p
 		// The fresh parse is not yet repository-prefixed; node IDs are.
 		fresh = newJSFreshImportIndex(extractionNodes(result), idx.prefixPath)
 	}
+	typeOwners := newGoTypeOwners(idx.graph, evicted, idx.prefixedGoTypes(extractionNodes(result)))
+	batch = append(batch, typeOwners.linksToAddedTypes()...)
 	for _, n := range nodes {
 		if jsModule && n != nil && (!fileSurvives || n.Kind != graph.KindFile) {
 			var files []string
@@ -6946,7 +6954,7 @@ func (idx *Indexer) restubIncomingRefsForReplacement(graphPath string, result *p
 				}
 				continue
 			}
-			if e == nil || !graph.IsResolvableRefEdge(e.Kind) {
+			if e == nil {
 				continue
 			}
 			if _, fromEvicted := evicted[e.From]; fromEvicted {
@@ -6954,6 +6962,24 @@ func (idx *Indexer) restubIncomingRefsForReplacement(graphPath string, result *p
 			}
 			if graph.IsUnresolvedTarget(e.To) {
 				continue // already a pending stub
+			}
+			if graph.EdgeKeptByOtherFile(e.Kind) {
+				if _, survives := survivingIDs[n.ID]; survives {
+					if _, dup := carriedSeen[e]; !dup {
+						carriedSeen[e] = struct{}{}
+						carried = append(carried, e)
+					}
+					continue
+				}
+				move, park := linkOffLostTarget(e, n, typeOwners)
+				if move != nil {
+					batch = append(batch, *move)
+				}
+				if !park {
+					continue
+				}
+			} else if !graph.IsResolvableRefEdge(e.Kind) {
+				continue
 			}
 			oldTo := e.To
 			if jsBindings && parkExactCall(e) {
@@ -6992,6 +7018,7 @@ func (idx *Indexer) restubIncomingRefsForReplacement(graphPath string, result *p
 			batch = append(batch, graph.EdgeReindex{Edge: e, OldTo: oldTo})
 		}
 	}
+	markerBatch.recordMethodOwners(batch)
 	markerBatch.recordDropped(idx.applyParkingReindexes(batch))
 	var renamedCallers []string
 	if len(renamedCallerSet) > 0 {
@@ -8570,6 +8597,19 @@ func (idx *Indexer) incrementalReindexPathsMode(
 		idx.forcedReparse = forced
 		defer func() { idx.forcedReparse = prior }()
 	}
+	// Re-deriving a file drops the links a semantic provider confirmed or added
+	// to it, and only the whole-repository pass writes all of those again (the
+	// Go file form writes variable types only). Owe that pass before the first
+	// file is replaced: after a stop the next start finds the replaced files
+	// current and would order nothing.
+	enrichedLangs := idx.enrichedLangs(extractorStaleLangs)
+	enriched := func(path string) bool { return idx.extractorLangStale(enrichedLangs, path) }
+	newlyOwed := false
+	if slices.ContainsFunc(sourceStaleFiles, enriched) {
+		if newlyOwed, err = idx.oweFullEnrich(); err != nil {
+			return nil, err
+		}
+	}
 	invalidation, reparsedFiles, failedFiles, versionChangedFiles := idx.reindexIncrementalFilesBatched(
 		sourceStaleFiles, deletedFiles, markerBatch, mode.surfaceFirstVersionChange,
 	)
@@ -8582,6 +8622,12 @@ func (idx *Indexer) incrementalReindexPathsMode(
 		}
 		return nil, err
 	}
+	if len(extractorRestateLangs) > 0 {
+		// The rows inferred from the restated files are inferred again too:
+		// unchanged fingerprints do not show that the stored ones are right.
+		invalidation.HierarchyUnchanged = nil
+		invalidation.Flags |= DerivedInvalidatesDeclarations | DerivedInvalidatesRuntime | DerivedInvalidatesTests
+	}
 	finalizeTiming := idx.startReconcilePhase(idx.logger, idx.repoPrefix, "contracts_and_metadata",
 		zap.Int("manifest_files", len(manifestFiles)), zap.Int("reparsed_files", len(reparsedFiles)))
 	defer finalizeTiming.abort()
@@ -8591,6 +8637,7 @@ func (idx *Indexer) incrementalReindexPathsMode(
 	failedFiles = appendUniqueSorted(failedFiles, manifestFailed...)
 	failedFiles = appendUniqueSorted(failedFiles, discoveryFailed...)
 	failedFiles = appendUniqueSorted(failedFiles, missingRetry...)
+	invalidation.TypeIDs = appendUniqueSorted(invalidation.TypeIDs, markerBatch.methodOwners...)
 	invalidation.Files = appendUniqueSorted(invalidation.Files, markerBatch.bindingCallers...)
 	invalidation.Files = appendUniqueSorted(invalidation.Files, idx.graphFilePaths(reparsedFiles)...)
 	invalidation.structuralFiles = appendUniqueSorted(invalidation.structuralFiles, idx.graphFilePaths(reparsedFiles)...)
@@ -8730,8 +8777,16 @@ func (idx *Indexer) incrementalReindexPathsMode(
 	// frontier. runDeferredEnrich partitions surviving files by language in one
 	// read; deleted files need no provider call after their graph state is evicted.
 	// A partial pass never publishes or requires a whole-repository marker.
-	if len(staleFiles) > 0 || len(deletedFiles) > 0 {
+	// Files re-derived for a new extractor version need the whole-repository
+	// pass instead. When none was, every file kept its links.
+	switch {
+	case slices.ContainsFunc(reparsedFiles, enriched):
+		idx.markPendingEnrichFull()
+	case len(staleFiles) > 0 || len(deletedFiles) > 0:
 		idx.markPendingEnrichFiles(invalidation.Files)
+		if newlyOwed {
+			idx.clearDeferredPass(graph.DeferredPassEnrich)
+		}
 	}
 	if len(failedFiles) == 0 && !idx.hasStaleGeneratedParserProjections() {
 		idx.persistExtractorVersion("c")
@@ -11373,6 +11428,15 @@ func (idx *Indexer) extractGoModContracts(reg *contracts.Registry) {
 	found := goModExtractor.Extract(goModFilePath, goModSrc, nil, nil)
 	reg.AddAllScoped(found, idx.repoPrefix, idx.workspaceID, idx.projectID)
 
+	idx.seedDependencyEntries(found)
+	if manifest != nil {
+		manifest.dependencyDone = true
+	}
+}
+
+// seedDependencyEntries writes the minimal node of every dependency in found
+// that the graph does not hold yet.
+func (idx *Indexer) seedDependencyEntries(found []contracts.Contract) {
 	dependencyIDs := make([]string, 0, len(found))
 	for i := range found {
 		if found[i].Type == contracts.ContractDependency {
@@ -11391,20 +11455,19 @@ func (idx *Indexer) extractGoModContracts(reg *contracts.Registry) {
 			continue
 		}
 		nodes = append(nodes, &graph.Node{
-			ID:         c.ID,
-			Kind:       graph.KindContract,
-			Name:       c.ID,
-			FilePath:   c.FilePath,
-			Language:   "contract",
-			RepoPrefix: idx.repoPrefix,
-			Meta:       map[string]any{"type": string(c.Type), "role": string(c.Role)},
+			ID:          c.ID,
+			Kind:        graph.KindContract,
+			Name:        c.ID,
+			FilePath:    c.FilePath,
+			Language:    "contract",
+			RepoPrefix:  idx.repoPrefix,
+			WorkspaceID: idx.workspaceID,
+			ProjectID:   idx.projectID,
+			Meta:        map[string]any{"type": string(c.Type), "role": string(c.Role)},
 		})
 	}
 	if len(nodes) > 0 {
 		idx.graph.AddBatch(nodes, nil)
-	}
-	if manifest != nil {
-		manifest.dependencyDone = true
 	}
 }
 

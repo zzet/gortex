@@ -2445,6 +2445,12 @@ func probeSymbolCandidate(n *graph.Node, repo string) bool {
 	if n.Kind == graph.KindFile || n.Kind == graph.KindImport {
 		return false
 	}
+	// A synthetic node (a decorator's shared annotation node, an external
+	// call terminal) defines nothing: `@dataclass` must not make a grep for
+	// "dataclass" look like a search for indexed source.
+	if synthetic, _ := n.Meta["synthetic"].(bool); synthetic {
+		return false
+	}
 	if repo != "" && n.RepoPrefix != repo {
 		return false
 	}

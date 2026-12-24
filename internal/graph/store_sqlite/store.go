@@ -55,6 +55,9 @@ type backgroundCheckpointAttempt struct {
 	// copy is the attempt's paced copy, set before the lane watcher starts
 	// (its passes pause only once the attempt marks it pausable).
 	copy *walCopyAttempt
+	// started and reclaim say what is running, for a waiter that names it.
+	started time.Time
+	reclaim bool
 }
 
 type backgroundCheckpointCoordination struct {
@@ -592,6 +595,8 @@ type storeCore struct {
 	// one reader that must not take writeMu to ask: the planner-statistics
 	// health probe. Written only under writeMu, by syncBulkWindowLocked.
 	bulkWindowOpen atomic.Bool
+
+	firstLoadCopy firstLoadCopyState
 
 	// bulkQueryIndexesUnavailable is published before cold-load index removal
 	// and survives abort until repair finishes or falls back. Admission must not
@@ -1345,6 +1350,9 @@ func (s *Store) beginCheckpointAttempt(policy checkpointCyclePolicy, reclaim boo
 	if yields && s.buildLaneBusy() {
 		return nil, errWALCheckpointYieldedToCycle
 	}
+	if s.firstLoadCopies(time.Now()) {
+		return nil, errWALCheckpointDeferredBulk
+	}
 	// Let background PASSIVE finish so SQLite can record WAL backfill progress.
 	// Shutdown, generation bulk admission and (for a yielding attempt) a
 	// mutation cycle cancel the attempt explicitly.
@@ -1356,6 +1364,8 @@ func (s *Store) beginCheckpointAttempt(policy checkpointCyclePolicy, reclaim boo
 		timeoutCancel: timeoutCancel,
 		done:          make(chan struct{}),
 		copy:          &walCopyAttempt{},
+		started:       time.Now(),
+		reclaim:       reclaim,
 	}
 
 	if reclaim {
