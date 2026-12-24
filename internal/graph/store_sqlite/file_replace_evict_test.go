@@ -290,6 +290,49 @@ func TestMovedLinesFindTheirEdgesByRowID(t *testing.T) {
 
 // Every order of up to five stored rows against every list of up to six edges
 // that keeps some of them and adds others.
+// Like the test above, for the nodes. A refresh of their statistics that was cut
+// short leaves some indexes measured and the others as the small project had them.
+func TestReplacedNodesAreUpdatedByKey(t *testing.T) {
+	s, err := Open(filepath.Join(t.TempDir(), "g.sqlite"))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = s.Close() })
+	seedBatchUpdatePlanLockStore(t, s)
+	small := [][3]string{
+		{"nodes", "nodes_by_kind", "8 2 2"},
+		{"nodes", "nodes_by_file", "8 4 4"},
+		{"nodes", "nodes_by_generation", "8 8 1"},
+		{"nodes", "nodes_by_name", "8 8 1 1 1 1 1 1 1"},
+		{"nodes", "nodes_by_repo", "8 8 8"},
+		{"nodes", "nodes_by_repo_kind", "8 8 2 2"},
+		{"nodes", "nodes_by_repo_language_name", "8 8 8 8 1"},
+		{"nodes", "nodes_stats_histogram", "8 8 2 2 2"},
+	}
+	large := [][3]string{
+		{"nodes", "nodes_by_kind", "83111 1001 1001"},
+		{"nodes", "nodes_by_file", "83111 41 41"},
+		{"nodes", "nodes_by_generation", "83111 1001 1"},
+		{"nodes", "nodes_by_name", "83111 1001 3 1 1 1 1 1 1"},
+		{"nodes", "nodes_by_repo", "83111 1001 1001"},
+		{"nodes", "nodes_by_repo_kind", "83111 1001 1001 1001"},
+		{"nodes", "nodes_by_repo_language_name", "83111 1001 1001 1001 3"},
+		{"nodes", "nodes_stats_histogram", "83111 1001 1001 1001 1001"},
+	}
+	for measured := range len(large) + 1 {
+		rows := slices.Concat([][3]string{{"nodes", "nodes", "2000000 1000000 1"}}, large[:measured], small[measured:])
+		withReceiverPlanLockWriter(t, s, func(ctx context.Context, conn *sql.Conn) {
+			writeBatchUpdatePlanLockStats(t, ctx, conn, rows)
+			for query, args := range map[string][]any{
+				moveNodeLinesSQL: {1, 2, 3, 4, 0, "a"},
+				dropCloneSigSQL:  {0, "a"},
+			} {
+				plan := explainOnConn(t, ctx, conn, query, args...)
+				require.Len(t, plan, 1, "%d indexes measured: %s", measured, query)
+				require.Regexp(t, `^SEARCH nodes USING .*\(view_gen=\? AND id=\?\)$`, plan[0], "%d indexes measured: %s", measured, query)
+			}
+		})
+	}
+}
+
 func TestAssignKeepsStatedOrder(t *testing.T) {
 	row := func(target, line int) sqliteReindexRow {
 		return sqliteReindexRow{key: sqliteReindexKey{fromID: "f", toID: fmt.Sprint(target), kind: "calls", filePath: "b.go", line: line}}

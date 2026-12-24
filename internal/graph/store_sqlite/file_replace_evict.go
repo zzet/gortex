@@ -534,6 +534,14 @@ func edgeRowColumns(r sqliteReindexRow, keys edgeKeys) ([]any, error) {
 	}, err
 }
 
+// Like moveEdgeLineSQL, these run once per row: statistics of the nodes that
+// still describe a small project made SQLite read the whole list of moved nodes
+// once for every node of the store.
+const (
+	moveNodeLinesSQL = `UPDATE nodes SET start_line = ?, end_line = ?, start_column = ?, end_column = ? WHERE view_gen = ? AND id = ?`
+	dropCloneSigSQL  = `UPDATE nodes SET clone_sig = NULL WHERE view_gen = ? AND id = ?`
+)
+
 // keepReplacedNodesTx picks the nodes the replacement re-adds under the same
 // identity; the batch's upsert then writes only those that changed. A node
 // whose lines alone moved is updated here, which touches no index: the
@@ -561,8 +569,7 @@ FROM nodes WHERE `+nodeScoped, nodeArgs...)
 	}
 	defer rows.Close() //nolint:errcheck // closed explicitly below on success
 	kept.nodes = make(map[string]*graph.Node)
-	var moved [][5]any
-	var unsigned []string
+	var moved, unsigned [][]any // arguments of moveNodeLinesSQL and dropCloneSigSQL
 	for rows.Next() {
 		var (
 			id     string
@@ -579,11 +586,11 @@ FROM nodes WHERE `+nodeScoped, nodeArgs...)
 		}
 		kept.nodes[id] = n
 		if at != [4]int{n.StartLine, n.EndLine, n.StartColumn, n.EndColumn} {
-			moved = append(moved, [5]any{id, n.StartLine, n.EndLine, n.StartColumn, n.EndColumn})
+			moved = append(moved, []any{n.StartLine, n.EndLine, n.StartColumn, n.EndColumn, s.viewGen, id})
 		}
 		// The upsert keeps a stored signature the fresh node does not state.
 		if hadSig && !signed[id] {
-			unsigned = append(unsigned, id)
+			unsigned = append(unsigned, []any{s.viewGen, id})
 		}
 	}
 	if err := rows.Err(); err != nil {
@@ -592,16 +599,24 @@ FROM nodes WHERE `+nodeScoped, nodeArgs...)
 	if err := rows.Close(); err != nil {
 		return err
 	}
-	if len(moved) > 0 {
-		if _, err := countNodeWrite(execJSON(ctx, tx, `UPDATE nodes SET start_line = json_extract(moved.value, '$[1]'),
-  end_line = json_extract(moved.value, '$[2]'), start_column = json_extract(moved.value, '$[3]'), end_column = json_extract(moved.value, '$[4]')
-FROM json_each(?) AS moved WHERE nodes.id = json_extract(moved.value, '$[0]') AND nodes.view_gen = ?`, moved, s.viewGen)); err != nil {
-			return err
-		}
+	if err := updateNodesTx(ctx, tx, moveNodeLinesSQL, moved); err != nil {
+		return err
 	}
-	if len(unsigned) > 0 {
-		if _, err := countNodeWrite(execJSON(ctx, tx, `UPDATE nodes SET clone_sig = NULL
-WHERE id IN (SELECT value FROM json_each(?)) AND view_gen = ?`, unsigned, s.viewGen)); err != nil {
+	return updateNodesTx(ctx, tx, dropCloneSigSQL, unsigned)
+}
+
+// updateNodesTx runs query once per node, each with its own arguments.
+func updateNodesTx(ctx context.Context, tx *sql.Tx, query string, nodes [][]any) error {
+	if len(nodes) == 0 {
+		return nil
+	}
+	stmt, err := tx.PrepareContext(ctx, query)
+	if err != nil {
+		return err
+	}
+	defer stmt.Close() //nolint:errcheck // the transaction reports what matters
+	for _, args := range nodes {
+		if _, err := countNodeWrite(stmt.ExecContext(ctx, args...)); err != nil {
 			return err
 		}
 	}
@@ -627,10 +642,10 @@ func (k replacedRows) recordReceipt(delta *sqliteMutationReceiptAccumulator) {
 	}
 }
 
-func execJSON(ctx context.Context, tx *sql.Tx, query string, payload any, args ...any) (sql.Result, error) {
+func execJSON(ctx context.Context, tx *sql.Tx, query string, payload any) (sql.Result, error) {
 	raw, err := json.Marshal(payload)
 	if err != nil {
 		return nil, err
 	}
-	return tx.ExecContext(ctx, query, append([]any{string(raw)}, args...)...)
+	return tx.ExecContext(ctx, query, string(raw))
 }
