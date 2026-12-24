@@ -9,8 +9,12 @@ import (
 	"strings"
 	"testing"
 
+	"go.uber.org/zap"
+
 	"github.com/zzet/gortex/internal/graph"
+	"github.com/zzet/gortex/internal/graph/store_sqlite"
 	"github.com/zzet/gortex/internal/semantic"
+	"github.com/zzet/gortex/internal/semantic/tstypes"
 )
 
 // builderSemanticTreeA: caller.go calls Compute and Extra (core.go) and Helper
@@ -629,5 +633,238 @@ func TestProviderBelowAppliesOnlyToLanguagesNoProviderRechecked(t *testing.T) {
 	}
 	if _, ok := got["go"]; !ok {
 		t.Errorf("a type checker cut short may still have written bindings, but go is missing: %v", got)
+	}
+}
+
+// builderStoredFiles lists the files a generation holds its own rows for.
+func builderStoredFiles(store *store_sqlite.Store, generationID int64) []string {
+	var files []string
+	for _, node := range store.AtGeneration(generationID).AllNodes() {
+		if node.Kind == graph.KindFile {
+			files = append(files, strings.TrimPrefix(node.FilePath, builderRepoPrefix+"/"))
+		}
+	}
+	slices.Sort(files)
+	return files
+}
+
+// builderServedCalls lists every call a reader serves, the open ones included,
+// and every link from a test to what it calls.
+func builderServedCalls(reader graph.Reader) []string {
+	var calls []string
+	for _, edge := range reader.AllEdges() {
+		if edge.Kind == graph.EdgeCalls || edge.Kind == graph.EdgeTests {
+			calls = append(calls, fmt.Sprintf("%s %s %s, line %d", edge.From, edge.Kind, edge.To, edge.Line))
+		}
+	}
+	slices.Sort(calls)
+	return calls
+}
+
+// TestLayerStoresOnlyTheChangeWhateverItsBaseWasMadeFrom: the base of a
+// worktree is the main index or a copy of its rows, and the type passes went
+// over those, or it is indexed again from the committed tree without them. Only
+// a type pass can bind the calls to Worker.start, because other.ts declares a
+// start as well. No change here touches worker.ts or its test, but both import
+// size.ts, so every layer reads them again. Whichever base it has, the layer
+// must not store them: not for a first commit, not for a second one and not for
+// a save. The worktree then lists the same calls and test links as a whole index
+// of its files, open calls included.
+//
+// The type pass puts its edge in the place of the open call. A layer still
+// derives the open one, which matched nothing below, so over the typed rows it
+// stored both files, with that call in them twice.
+//
+// A change to what size returns is different: both files use size, so what the
+// type pass bound there may be out of date, and the layer stores them.
+func TestLayerStoresOnlyTheChangeWhateverItsBaseWasMadeFrom(t *testing.T) {
+	tree := func(size string) map[string]string {
+		return map[string]string{
+			"size.ts":  size,
+			"other.ts": "export class Other {\n  start(): number {\n    return 2;\n  }\n}\n",
+			"worker.ts": `import { size } from './size';
+
+export class Worker {
+  start(): number {
+    return 1;
+  }
+}
+
+export function total(): number {
+  return size();
+}
+
+export function boot(): number {
+  return new Worker().start();
+}
+`,
+			"worker.test.ts": `import { size } from './size';
+import { Worker } from './worker';
+
+export function checkWorker(): number {
+  return size() + new Worker().start();
+}
+`,
+		}
+	}
+	const first = "export function size(): number {\n  return 1;\n}\n"
+	const second = first + "\nexport function width(): number {\n  return 2;\n}\n"
+	const third = second + "\nexport function height(): number {\n  return 3;\n}\n"
+	const saved = third + "\nexport function depth(): number {\n  return 4;\n}\n"
+	const reshaped = "export function size(): string {\n  return 'one';\n}\n"
+
+	for _, typed := range []bool{true, false} {
+		t.Run(map[bool]string{true: "the rows of the main index", false: "indexed again"}[typed], func(t *testing.T) {
+			builderIsolateGit(t)
+			index := builderIndex
+			if typed {
+				t.Setenv("GORTEX_ENRICH_MIN_NODES", "1")
+				types := semantic.NewManager(semantic.Config{Enabled: true}, zap.NewNop())
+				types.RegisterProvider(tstypes.NewProvider(tstypes.TypeScriptSpec(), zap.NewNop()))
+				t.Cleanup(func() { _ = types.Close() })
+				index = semanticIndexOver(types, builderRegistry)
+			}
+			repo := builderTempDir(t, "typed")
+			builderGit(t, repo, "init", "--initial-branch=main")
+			commit := func(files map[string]string) string {
+				builderWriteTree(t, repo, files)
+				builderGit(t, repo, "add", "-A")
+				builderGit(t, repo, "commit", "-m", "tree")
+				return builderGit(t, repo, "rev-parse", "HEAD^{tree}")
+			}
+			baseTree := commit(tree(first))
+			store := builderOpenStore(t, "base")
+			index(t, store, repo)
+			start := builderRepoPrefix + "/worker.ts::Worker.start"
+			if _, bound := builderCallTargets(store, builderRepoPrefix+"/worker.ts::boot")[start]; bound != typed {
+				t.Fatalf("a call to start is bound in the base = %t, want %t; the fixture proves nothing", bound, typed)
+			}
+			tested := slices.ContainsFunc(store.GetInEdges(start), func(edge *graph.Edge) bool { return edge.Kind == graph.EdgeTests })
+			if tested != typed {
+				t.Fatalf("a test links to start in the base = %t, want %t; the fixture proves nothing", tested, typed)
+			}
+
+			commitLayer := func(targetTree string) (int64, BuildReport) {
+				t.Helper()
+				id, report, err := builderNewBuilder(store).BuildCommitLayer(t.Context(), CommitLayerRequest{
+					Identity: GenerationIdentity{OwnerKind: "dedicated_graph", GraphID: "graph-fixture", LayerID: "layer-" + targetTree, CheckoutID: "checkout-fixture"},
+					Base:     store, RepoDir: repo, RootPath: repo, BaseTreeOID: baseTree, TargetTreeOID: targetTree,
+					RepoPrefix: builderRepoPrefix, WorkspaceID: builderRepoPrefix, ProjectID: builderRepoPrefix,
+				})
+				if err != nil {
+					t.Fatalf("BuildCommitLayer: %v", err)
+				}
+				return id, report
+			}
+			checkStored := func(step string, id int64, report BuildReport, stored ...string) {
+				t.Helper()
+				for _, file := range []string{"worker.ts", "worker.test.ts"} {
+					if !slices.Contains(report.ClosureDependentPaths, file) {
+						t.Fatalf("%s: %s was not read again (dependents %v); the fixture proves nothing", step, file, report.ClosureDependentPaths)
+					}
+				}
+				if got := builderStoredFiles(store, id); !slices.Equal(got, stored) {
+					t.Errorf("%s: the layer stores %v, want %v", step, got, stored)
+				}
+			}
+			check := func(step string, id int64, report BuildReport, view graph.Reader, stored ...string) {
+				t.Helper()
+				checkStored(step, id, report, stored...)
+				whole := builderOpenStore(t, "whole")
+				index(t, whole, repo)
+				if got, want := builderServedCalls(view), builderServedCalls(whole); !slices.Equal(got, want) {
+					t.Errorf("%s: the worktree lists the calls\n%s\na whole index lists\n%s", step, strings.Join(got, "\n"), strings.Join(want, "\n"))
+				}
+			}
+
+			id, report := commitLayer(commit(tree(second)))
+			check("first commit", id, report, builderComposed(t, store, id), "size.ts")
+
+			files := tree(third)
+			files["other.ts"] += "\nexport function another(): number {\n  return 5;\n}\n"
+			id, report = commitLayer(commit(files))
+			view := builderComposed(t, store, id)
+			check("second commit", id, report, view, "other.ts", "size.ts")
+
+			builderWriteFile(t, repo, "size.ts", saved)
+			dirty, report, err := builderNewBuilder(store).BuildDirtyLayer(t.Context(), DirtyLayerRequest{
+				Identity: builderDirtyIdentity(), Base: commitLayerBase{Reader: view}, CheckoutRoot: repo,
+				RepoPrefix: builderRepoPrefix, WorkspaceID: builderRepoPrefix, ProjectID: builderRepoPrefix,
+			})
+			if err != nil {
+				t.Fatalf("BuildDirtyLayer: %v", err)
+			}
+			check("save", dirty, report, propComposeStack(t, store, id, dirty), "size.ts")
+
+			id, report = commitLayer(commit(tree(reshaped)))
+			if typed {
+				checkStored("reshaped", id, report, "size.ts", "worker.test.ts", "worker.ts")
+			} else {
+				checkStored("reshaped", id, report, "size.ts")
+			}
+		})
+	}
+}
+
+// TestOpenCallBoundBelowServesItsFileFromBelow pins when a provider's edge in
+// the layer below stands for a call the pass left open, so that the file is
+// served from below: for the same call, one edge for one call, and only while
+// nothing the file uses was reshaped or removed.
+func TestOpenCallBoundBelowServesItsFileFromBelow(t *testing.T) {
+	path := builderRepoPrefix + "/caller.ts"
+	use := &graph.Node{ID: path + "::use", Kind: graph.KindFunction, Name: "use", FilePath: path, Language: "typescript"}
+	run, stop, open := builderRepoPrefix+"/a.ts::Runner.run", builderRepoPrefix+"/b.ts::stop", "unresolved::*.run"
+	call := func(to string, line int) *graph.Edge {
+		return &graph.Edge{From: use.ID, To: to, Kind: graph.EdgeCalls, FilePath: path, Line: line}
+	}
+	bound := func(to string) *graph.Edge {
+		return semantic.NewSemanticEdge(use.ID, to, graph.EdgeCalls, path, 4, "typescript-types")
+	}
+	tests := func(to string, line int) *graph.Edge {
+		return &graph.Edge{From: use.ID, To: to, Kind: graph.EdgeTests, FilePath: path, Line: line, Origin: graph.OriginASTInferred}
+	}
+	inferred := call(run, 4)
+	inferred.Meta = map[string]any{"semantic_source": "typescript-types", "resolution_strategy": "inferred"}
+	set := func(ids ...string) map[string]struct{} {
+		out := make(map[string]struct{}, len(ids))
+		for _, id := range ids {
+			out[id] = struct{}{}
+		}
+		return out
+	}
+	for _, tc := range []struct {
+		name                                    string
+		carried, below                          []*graph.Edge
+		changed, survivors, reshaped, rederived map[string]struct{}
+		fromBelow                               bool
+	}{
+		{name: "the same call", carried: []*graph.Edge{call(open, 4)}, below: []*graph.Edge{bound(run)}, fromBelow: true},
+		{name: "a name with its repository", carried: []*graph.Edge{call(builderRepoPrefix+"::unresolved::stop", 4)}, below: []*graph.Edge{bound(stop)}, fromBelow: true},
+		{name: "the target is in a changed file", carried: []*graph.Edge{call(open, 4)}, below: []*graph.Edge{bound(run)},
+			changed: set(builderRepoPrefix + "/a.ts"), survivors: set(run), fromBelow: true},
+		{name: "the target is gone", carried: []*graph.Edge{call(open, 4)}, below: []*graph.Edge{bound(run)},
+			changed: set(builderRepoPrefix + "/a.ts")},
+		{name: "the file uses a reshaped declaration", carried: []*graph.Edge{call(open, 4), call(stop, 3)}, below: []*graph.Edge{bound(run), call(stop, 3)},
+			changed: set(builderRepoPrefix + "/b.ts"), survivors: set(stop), reshaped: set(stop)},
+		{name: "a declaration of another file was reshaped", carried: []*graph.Edge{call(open, 4)}, below: []*graph.Edge{bound(run)}, reshaped: set(stop), fromBelow: true},
+		{name: "another line", carried: []*graph.Edge{call(open, 5)}, below: []*graph.Edge{bound(run)}},
+		{name: "another name", carried: []*graph.Edge{call(open, 4)}, below: []*graph.Edge{bound(stop)}},
+		{name: "two open calls, one bound", carried: []*graph.Edge{call(open, 4), call("unresolved::run", 4)}, below: []*graph.Edge{bound(run)}},
+		{name: "bound without a provider", carried: []*graph.Edge{call(open, 4)}, below: []*graph.Edge{call(run, 4)}},
+		{name: "a test link made from the call", carried: []*graph.Edge{call(open, 4)}, below: []*graph.Edge{bound(run), tests(run, 4)}, fromBelow: true},
+		{name: "a test link moved up to the call", carried: []*graph.Edge{call(open, 4), call(run, 9), tests(run, 9)}, below: []*graph.Edge{bound(run), call(run, 9), tests(run, 4)}, fromBelow: true},
+		{name: "a test link made from another call", carried: []*graph.Edge{call(open, 4)}, below: []*graph.Edge{bound(run), tests(run, 9)}},
+		{name: "a test link the pass no longer makes", carried: []*graph.Edge{call(run, 4)}, below: []*graph.Edge{bound(run), tests(run, 4)}},
+		{name: "bound by both, inferred by the provider", carried: []*graph.Edge{call(run, 4)}, below: []*graph.Edge{inferred}, fromBelow: true},
+		{name: "the language was checked again", carried: []*graph.Edge{call(open, 4)}, below: []*graph.Edge{bound(run)}, rederived: set("typescript")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			payload := newBuilderPathPayload([]*graph.Node{use}, tc.carried, set(path))
+			payload.survivors, payload.reshaped, payload.rederived = tc.survivors, tc.reshaped, tc.rederived
+			got := payload.matchesBase(path, []*graph.Node{use}, map[string][]*graph.Edge{use.ID: tc.below}, nil, tc.changed)
+			if got != tc.fromBelow {
+				t.Errorf("served from below = %t, want %t", got, tc.fromBelow)
+			}
+		})
 	}
 }

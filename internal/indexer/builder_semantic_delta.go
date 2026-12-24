@@ -182,6 +182,10 @@ func symbolShapeAdjacencyFromExtraction(
 type builderSemanticSeeds struct {
 	all     []string
 	reverse []string
+	// reshaped are the declarations the change removed or whose shape it
+	// altered, or may have altered where the file cannot be compared; nil
+	// when there are none.
+	reshaped map[string]struct{}
 	// goMod is the edit of the root go.mod, nil when the change set has none
 	// or it cannot be compared.
 	goMod *goModDelta
@@ -245,6 +249,7 @@ func builderSemanticSeedNodeIDs(
 
 	all := make([]string, 0, len(allNodes))
 	reverse := make([]string, 0, len(allNodes))
+	var reshaped map[string]struct{}
 	for _, graphPath := range seeds {
 		if err := ctx.Err(); err != nil {
 			return builderSemanticSeeds{}, err
@@ -288,18 +293,22 @@ func builderSemanticSeedNodeIDs(
 			if goMod.unmoved(req.RepoPrefix, node) {
 				continue
 			}
-			if conservative || node.Name == "" || !graph.IsReferenceableSymbol(node.Kind) {
+			if node.Name == "" || !graph.IsReferenceableSymbol(node.Kind) {
 				reverse = append(reverse, node.ID)
 				continue
 			}
-			if _, shapeChanged := changed[stableSymbolKey(node)]; shapeChanged {
+			if _, shapeChanged := changed[stableSymbolKey(node)]; conservative || shapeChanged {
 				reverse = append(reverse, node.ID)
+				if reshaped == nil {
+					reshaped = make(map[string]struct{})
+				}
+				reshaped[node.ID] = struct{}{}
 			}
 		}
 	}
 	sort.Strings(all)
 	sort.Strings(reverse)
-	return builderSemanticSeeds{all: all, reverse: reverse, goMod: goMod}, nil
+	return builderSemanticSeeds{all: all, reverse: reverse, reshaped: reshaped, goMod: goMod}, nil
 }
 
 func builderLoadSymbolShapeAdjacency(

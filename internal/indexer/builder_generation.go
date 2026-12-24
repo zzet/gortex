@@ -7,6 +7,7 @@ import (
 	"io"
 	"path"
 	"reflect"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -440,6 +441,8 @@ type BuildReport struct {
 	// can move, re-derived and compared with the layer below.
 	ClosureDeclaredPaths  []string
 	ClosureDependentPaths []string
+	// reshaped carries builderSemanticSeeds.reshaped to the build's plan.
+	reshaped map[string]struct{}
 
 	// ClosureTruncated reports that the closure hit one of its budgets and was
 	// cut. The generation is then knowingly incomplete: a dependent that fell
@@ -1064,6 +1067,9 @@ type buildPlan struct {
 	// against a corpus that deliberately omits what IT resolves into, so it is
 	// never compared with the layer below: it is withheld whole.
 	declared map[string]struct{}
+	// reshaped is builderSemanticSeeds.reshaped of the change set, nil when it
+	// reshaped nothing. Every planner that fills context fills it.
+	reshaped map[string]struct{}
 }
 
 // Declared Go context is withdrawn without comparison, so reading it alone
@@ -1148,7 +1154,7 @@ func (b *SparseGenerationBuilder) planFileSetContext(
 		indexedSet[p] = struct{}{}
 	}
 
-	var plan buildPlan
+	plan := buildPlan{reshaped: report.reshaped}
 	for p := range indexedSet {
 		if err := ctx.Err(); err != nil {
 			return buildPlan{}, report, err
@@ -1716,6 +1722,7 @@ func (b *SparseGenerationBuilder) planContextSeparation(
 	carried := newBuilderPathPayload(carriedNodes, corpus.AllEdges(), candidates)
 	carried.survivors = builderChangeSurvivors(carriedNodes, changedPaths)
 	carried.rederived = rederived
+	carried.reshaped = plan.reshaped
 	// Withhold a canonical only when declared context has a lower-layer
 	// copy that survives the new masks. Otherwise keep its entire file.
 	contractPaths := make(map[string]struct{})
@@ -2178,6 +2185,8 @@ type builderPathPayload struct {
 	// ran over before the separation (providerRederivedLanguages). See
 	// providerBelowApplies.
 	rederived map[string]struct{}
+	// reshaped is buildPlan.reshaped. See withoutCallsBoundBelow.
+	reshaped map[string]struct{}
 }
 
 // providerRederivedLanguages lists the languages a semantic provider of this
@@ -2611,9 +2620,9 @@ func (p *builderPathPayload) matchesBase(
 				remaining = append(remaining, edge)
 			}
 		}
-		leftover = remaining
+		leftover = p.withoutCallsBoundBelow(remaining, baseAtPath, matched, changed)
 	}
-	// Third pass over what is left: one import statement, two spellings of
+	// Last pass over what is left: one import statement, two spellings of
 	// the same fact. The representative may have a different To, so this
 	// pass cannot use the exact/provider index.
 	for _, edge := range leftover {
@@ -2641,6 +2650,73 @@ func (p *builderPathPayload) matchesBase(
 		}
 	}
 	return true
+}
+
+// withoutCallsBoundBelow returns leftover without the calls the pass left open
+// and a semantic provider bound in the layer below, and marks the provider's
+// edges matched.
+//
+// A provider also binds calls the AST cannot, and its edge then takes the place
+// of the open one. The pass still has the open one, which matches nothing below,
+// so one such call kept an unchanged file claimed. A base copied from the main
+// index holds the provider's work for every file, so a layer over it stored most
+// of the files its build read. Both edges record the same call
+// (builderCallSiteOf), and the provider's says more about it while its target
+// exists. A test's link to what it calls follows its call.
+//
+// A file that uses a declaration the change reshaped keeps its open calls, and
+// so its claim: the receiver may have another type now, and the open call is
+// then the only hint that the provider's edge is out of date.
+func (p *builderPathPayload) withoutCallsBoundBelow(
+	leftover, base []*graph.Edge, matched []bool, changed map[string]struct{},
+) []*graph.Edge {
+	if len(p.reshaped) > 0 {
+		for _, edge := range base {
+			if _, reshaped := p.reshaped[edge.To]; reshaped {
+				return leftover
+			}
+		}
+	}
+	bound := make(map[builderCallSite][]int)
+	for i, edge := range base {
+		if !matched[i] && builderSemanticEdgeBelow(edge, changed, p.survivors) {
+			site := builderCallSiteOf(edge)
+			bound[site] = append(bound[site], i)
+		}
+	}
+	if len(bound) == 0 {
+		return leftover
+	}
+	// One link per test and target, at the first call: a provider's call may
+	// add the link or move it up to its own line.
+	tested := make(map[graph.EdgeEndpoint]struct{})
+	for i, edge := range base {
+		if matched[i] || edge.Kind != graph.EdgeTests {
+			continue
+		}
+		call := builderCallSiteOf(edge)
+		call.kind = graph.EdgeCalls
+		if slices.ContainsFunc(bound[call], func(at int) bool { return base[at].To == edge.To }) {
+			matched[i] = true
+			tested[graph.EdgeEndpoint{From: edge.From, To: edge.To}] = struct{}{}
+		}
+	}
+	remaining := leftover[:0]
+	for _, edge := range leftover {
+		if _, follows := tested[graph.EdgeEndpoint{From: edge.From, To: edge.To}]; follows && edge.Kind == graph.EdgeTests {
+			continue
+		}
+		if graph.IsUnresolvedTarget(edge.To) {
+			site := builderCallSiteOf(edge)
+			site.name = builderSymbolName(graph.UnresolvedName(edge.To))
+			if at := bound[site]; len(at) > 0 {
+				matched[at[0]], bound[site] = true, at[1:]
+				continue
+			}
+		}
+		remaining = append(remaining, edge)
+	}
+	return remaining
 }
 
 // builderSameImportRelation reports whether two import edges from the same
@@ -3070,7 +3146,8 @@ func builderSemanticEdgeBelow(base *graph.Edge, changed, survivors map[string]st
 // spelling of an edge a semantic provider confirmed in the layer below: the
 // same relation at the same place, differing only in what confirmation
 // rewrites — origin, confidence, its label, the tier, and the provenance keys
-// confirmation adds to the metadata (semantic_source, confirmed_from_origin).
+// confirmation adds to the metadata (semantic_source, confirmed_from_origin,
+// resolution_strategy).
 func builderEdgeEquivalentBelow(carried, base *graph.Edge, changed, survivors map[string]struct{}) bool {
 	if carried == nil || !builderSemanticEdgeBelow(base, changed, survivors) {
 		return false
@@ -3088,7 +3165,7 @@ func builderEdgeEquivalentBelow(carried, base *graph.Edge, changed, survivors ma
 // remaining entries without copying either map or treating a missing key as nil.
 func builderSameNonSemanticMeta(left, right map[string]any) bool {
 	provenance := func(key string) bool {
-		return key == "semantic_source" || key == "confirmed_from_origin"
+		return key == "semantic_source" || key == "confirmed_from_origin" || key == "resolution_strategy"
 	}
 	for key, value := range left {
 		if provenance(key) {

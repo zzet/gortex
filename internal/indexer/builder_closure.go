@@ -456,6 +456,7 @@ func (b *SparseGenerationBuilder) affectedClosureContext(
 	if err != nil {
 		return nil, err
 	}
+	report.reshaped = seedNodeIDs.reshaped
 	clock.lap("closure_seed_ids")
 	if err := b.collectDependents(ctx, req, seedNodeIDs.reverse, dependents); err != nil {
 		return nil, err
