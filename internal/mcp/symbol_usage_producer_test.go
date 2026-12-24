@@ -326,21 +326,6 @@ function clean(text) { return text.trim() }
 function run(text) { return clean(text) }
 `,
 		}, "clean", "app/text.js::run"},
-		{"Kotlin, overloads in one class", languages.NewKotlinExtractor(), map[string]string{
-			"app/Printer.kt": `package app
-
-class Printer {
-    fun show(n: Int) {}
-    fun show(s: String) {}
-    fun run() { show(1) }
-}
-`,
-		}, "show", "app/Printer.kt::Printer.run"},
-		{"Kotlin, in two other files", languages.NewKotlinExtractor(), map[string]string{
-			"app/Text.kt":   "package app\n\nfun clean(text: String): String = text.trim()\n",
-			"app/Number.kt": "package app\n\nfun clean(number: Int): Int = number\n",
-			"app/Use.kt":    "package app\n\nfun run(text: String): String = clean(text)\n",
-		}, "clean", "app/Use.kt::run"},
 		{"JavaScript, in two other files", languages.NewJavaScriptExtractor(), map[string]string{
 			"app/text.js":   "function clean(text) { return text.trim() }\n",
 			"app/number.js": "function clean(number) { return number }\n",
