@@ -5,6 +5,7 @@ package indexer
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"sync"
@@ -32,6 +33,16 @@ func firstLookFound(t *testing.T, l *CheckoutLifecycle, checkoutID, query string
 	require.NoError(t, err)
 	require.True(t, answer.Served, "the search was refused: %q", answer.Unserved)
 	return grepPaths(answer.Matches)
+}
+
+// firstLookMovesMain commits a change in the main checkout and indexes it.
+func firstLookMovesMain(t *testing.T, f *coordinatorFixture) {
+	t.Helper()
+	builderWriteFile(t, f.primary, "core.go", propagationCoreC2)
+	builderGit(t, f.primary, "add", "-A")
+	builderGit(t, f.primary, "commit", "-m", "body edit")
+	builderIndex(t, f.store, f.primary)
+	f.movePrimaryHead(t, builderGit(t, f.primary, "rev-parse", "HEAD^{tree}"))
 }
 
 // TestTextSearchAfterARestartSeesWhatChangedMeanwhile changes a worktree that
@@ -167,11 +178,7 @@ func TestAPostponedBaseChangeCountsAsTheFirstLook(t *testing.T) {
 	first := f.coordinator(t, CheckoutCoordinatorConfig{})
 	coordinatorReconcile(t, first)
 	require.NoError(t, first.Close())
-	builderWriteFile(t, f.primary, "core.go", propagationCoreC2)
-	builderGit(t, f.primary, "add", "-A")
-	builderGit(t, f.primary, "commit", "-m", "body edit")
-	builderIndex(t, f.store, f.primary)
-	f.movePrimaryHead(t, builderGit(t, f.primary, "rev-parse", "HEAD^{tree}"))
+	firstLookMovesMain(t, f)
 
 	next := f.coordinator(t, CheckoutCoordinatorConfig{})
 	out := coordinatorReconcile(t, next)
@@ -180,6 +187,49 @@ func TestAPostponedBaseChangeCountsAsTheFirstLook(t *testing.T) {
 	lifecycle := &CheckoutLifecycle{coordinators: map[string]*CheckoutCoordinator{f.checkoutID: next}}
 	lifecycle.SetSearchActivationWait(200 * time.Millisecond)
 	require.Equal(t, []string{"island.go"}, firstLookFound(t, lifecycle, f.checkoutID, firstLookMarker))
+}
+
+// TestAnOldLayerThatListsTheFilesCountsAsTheFirstLook: after an upgrade every
+// layer has to be built again. Until then the old one still lists the files of
+// a worktree that did not change, so a text search does not wait for the build.
+// It does wait when a file was saved, or when other files may be left out now.
+func TestAnOldLayerThatListsTheFilesCountsAsTheFirstLook(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		change func(*testing.T, *coordinatorFixture, *CheckoutCoordinator)
+		atOnce bool
+		want   []string
+	}{
+		{"nothing else changed", func(*testing.T, *coordinatorFixture, *CheckoutCoordinator) {},
+			true, []string{"island.go"}},
+		{"the main checkout moved on", func(t *testing.T, f *coordinatorFixture, _ *CheckoutCoordinator) {
+			firstLookMovesMain(t, f)
+		}, true, []string{"island.go"}},
+		{"a file was saved meanwhile", func(t *testing.T, f *coordinatorFixture, _ *CheckoutCoordinator) {
+			worktreeWrite(t, f.worktree, "later.go", "package fixture\n\n// "+firstLookMarker+"\nfunc Later() {}\n")
+		}, false, []string{"island.go", "later.go"}},
+		{"the configuration changed", func(_ *testing.T, _ *coordinatorFixture, c *CheckoutCoordinator) {
+			c.configHash += "-reloaded"
+		}, false, []string{"island.go"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newCoordinatorFixture(t)
+			worktreeWrite(t, f.worktree, "island.go", "package fixture\n\n// "+firstLookMarker+"\nfunc Island() {}\n")
+			first := f.coordinator(t, CheckoutCoordinatorConfig{})
+			coordinatorReconcile(t, first)
+			require.NoError(t, first.Close())
+
+			next := f.coordinator(t, CheckoutCoordinatorConfig{})
+			next.resolverVersion += "-upgraded"
+			tc.change(t, f, next)
+			_, settled := next.settledWithoutBuild(t.Context())
+			require.False(t, settled, "the old layer still has to be built again")
+			require.Equal(t, tc.atOnce, !next.textUnchecked.Load())
+			lifecycle := &CheckoutLifecycle{coordinators: map[string]*CheckoutCoordinator{f.checkoutID: next}}
+			lifecycle.SetSearchActivationWait(30 * time.Second)
+			require.Equal(t, tc.want, firstLookFound(t, lifecycle, f.checkoutID, firstLookMarker))
+		})
+	}
 }
 
 // TestADemotionCountsAsTheFirstLook: a worktree that goes back to the main
@@ -198,6 +248,28 @@ func TestADemotionCountsAsTheFirstLook(t *testing.T) {
 
 	f.lc.SetSearchActivationWait(50 * time.Millisecond)
 	require.Equal(t, []string{"later.go"}, firstLookFound(t, f.lc, tracked.CheckoutID, firstLookMarker))
+}
+
+// TestADemotionReadsTheRestOfALargeTree: more changed files than one build
+// reads at once. The build of the demotion holds one batch, which is not the
+// first look yet, and the coordinator goes on with the next one by itself.
+func TestADemotionReadsTheRestOfALargeTree(t *testing.T) {
+	oldPaths := importInteractivePaths
+	importInteractivePaths = 2
+	t.Cleanup(func() { importInteractivePaths = oldPaths })
+	f := newCoordinatorFixture(t)
+	want := []string{"later1.go", "later2.go", "later3.go", "later4.go"}
+	for i, name := range want {
+		worktreeWrite(t, f.worktree, name, fmt.Sprintf("package fixture\n\n// %s\nfunc Later%d() {}\n", firstLookMarker, i+1))
+	}
+	c := f.coordinator(t, CheckoutCoordinatorConfig{})
+	out, err := c.RehomeTo(t.Context(), f.graphID)
+	require.NoError(t, err)
+	require.Positive(t, out.DirtyBatchRemaining, "the files that are still missing were not reported")
+	require.Eventually(t, func() bool { return !c.textUnchecked.Load() }, 30*time.Second, 5*time.Millisecond,
+		"nothing went on with the next batch")
+	lifecycle := &CheckoutLifecycle{coordinators: map[string]*CheckoutCoordinator{f.checkoutID: c}}
+	require.Equal(t, want, firstLookFound(t, lifecycle, f.checkoutID, firstLookMarker))
 }
 
 // TestWhichCyclesCountAsTheFirstLook: only a cycle that left the route
@@ -236,16 +308,57 @@ func TestTextSearchMovesTheFirstLookForwardOnce(t *testing.T) {
 
 // TestTextSearchNamesTheMissingWorkingTreeLayer: while the commit layer is
 // replaced, the route names no working-tree layer. The refusal says that the
-// worktree is being indexed again, not only that nothing indexes it.
+// worktree is being indexed again, not only that nothing indexes it. That
+// holds for a layer that goes while the search prepares, too, but not for a
+// coordinator that is being stopped.
 func TestTextSearchNamesTheMissingWorkingTreeLayer(t *testing.T) {
-	f := newCoordinatorFixture(t)
-	c := f.coordinator(t, CheckoutCoordinatorConfig{})
-	coordinatorReconcile(t, c)
-	route := f.route()
-	require.NoError(t, c.clearDirtySlot(t.Context(), &route))
-	lifecycle := &CheckoutLifecycle{coordinators: map[string]*CheckoutCoordinator{f.checkoutID: c}}
-	answer, err := lifecycle.SearchCheckoutText(t.Context(), CheckoutTextQuery{CheckoutID: f.checkoutID, Query: "func Helper"})
-	require.NoError(t, err)
-	require.False(t, answer.Served)
-	require.Equal(t, searchUnservedIndexing, answer.Unserved)
+	withdraw := func(t *testing.T, f *coordinatorFixture, c *CheckoutCoordinator) {
+		route := f.route()
+		require.NoError(t, c.clearDirtySlot(t.Context(), &route))
+	}
+	stop := func(_ *testing.T, _ *coordinatorFixture, c *CheckoutCoordinator) { c.Cancel() }
+	for _, tc := range []struct {
+		name      string
+		change    func(*testing.T, *coordinatorFixture, *CheckoutCoordinator)
+		meanwhile bool
+		want      string
+	}{
+		{"no layer from the start", withdraw, false, searchUnservedIndexing},
+		{"the layer goes meanwhile", withdraw, true, searchUnservedIndexing},
+		{"the coordinator stops meanwhile", stop, true, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newCoordinatorFixture(t)
+			c := f.coordinator(t, CheckoutCoordinatorConfig{})
+			coordinatorReconcile(t, c)
+			lifecycle := &CheckoutLifecycle{coordinators: map[string]*CheckoutCoordinator{f.checkoutID: c}}
+			var answer CheckoutTextAnswer
+			var err error
+			search := func() {
+				answer, err = lifecycle.SearchCheckoutText(t.Context(), CheckoutTextQuery{CheckoutID: f.checkoutID, Query: "func Helper"})
+			}
+			if tc.meanwhile {
+				// A search takes this lock after it has seen the layer and
+				// before it reads any file.
+				c.textMu.Lock()
+				unlock := sync.OnceFunc(c.textMu.Unlock)
+				defer unlock()
+				done := make(chan struct{})
+				go func() {
+					defer close(done)
+					search()
+				}()
+				require.Eventually(t, func() bool { return c.textUsedAt.Load() != 0 }, 30*time.Second, time.Millisecond)
+				tc.change(t, f, c)
+				unlock()
+				<-done
+			} else {
+				tc.change(t, f, c)
+				search()
+			}
+			require.NoError(t, err)
+			require.False(t, answer.Served, "answered %v", grepPaths(answer.Matches))
+			require.Equal(t, tc.want, answer.Unserved)
+		})
+	}
 }
