@@ -5385,7 +5385,10 @@ func (idx *Indexer) indexCtxRaw(ctx context.Context, root string) (result *Index
 			if err := ctx.Err(); err != nil {
 				return nil, err
 			}
-			marked, emitted := markTestSymbolsAndEmitEdges(idx.graph)
+			marked, emitted, err := markTestSymbolsAndEmitEdgesContext(ctx, idx.graph)
+			if err != nil {
+				return nil, err
+			}
 			if marked > 0 || emitted > 0 {
 				idx.logger.Info("test edges emitted",
 					zap.Int("test_symbols", marked),
