@@ -2289,6 +2289,15 @@ WHERE kind = ? AND view_gen = ?`
 	generationEdgesByKindSQL = `SELECT ` + lookupEdgeCols + `
 FROM edges INDEXED BY edges_by_generation
 WHERE view_gen > 0 AND view_gen = ? AND kind = ?`
+	// repoPrefixWalkSQL seeks from one non-empty repository prefix of the
+	// store to the next, in every generation, and ends with a NULL.
+	repoPrefixWalkSQL = `next_prefix(p) AS (
+    SELECT MIN(repo_prefix) FROM nodes INDEXED BY nodes_by_repo_kind WHERE repo_prefix > ''
+    UNION ALL
+    SELECT (SELECT MIN(repo_prefix) FROM nodes INDEXED BY nodes_by_repo_kind WHERE repo_prefix > next_prefix.p)
+    FROM next_prefix
+    WHERE next_prefix.p IS NOT NULL
+)`
 	// repoPrefixesSQL lists one generation's non-empty repository prefixes.
 	// nodes_by_repo_kind is always live and covers (repo_prefix, kind, id,
 	// view_gen), so no read loads a node payload. view_gen is the key's last
@@ -2298,13 +2307,7 @@ WHERE view_gen > 0 AND view_gen = ? AND kind = ?`
 	// prefix's entries only until it meets one of this generation. Only a
 	// prefix the generation lacks is read to its end, which the DISTINCT did
 	// for every prefix, so the read is never longer than before.
-	repoPrefixesSQL = `WITH RECURSIVE next_prefix(p) AS (
-    SELECT MIN(repo_prefix) FROM nodes INDEXED BY nodes_by_repo_kind WHERE repo_prefix > ''
-    UNION ALL
-    SELECT (SELECT MIN(repo_prefix) FROM nodes INDEXED BY nodes_by_repo_kind WHERE repo_prefix > next_prefix.p)
-    FROM next_prefix
-    WHERE next_prefix.p IS NOT NULL
-)
+	repoPrefixesSQL = `WITH RECURSIVE ` + repoPrefixWalkSQL + `
 SELECT p FROM next_prefix
 WHERE p IS NOT NULL
   AND EXISTS (
