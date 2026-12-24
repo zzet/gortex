@@ -5,6 +5,7 @@ package indexer
 import (
 	"context"
 	"slices"
+	"sync"
 	"testing"
 	"time"
 
@@ -12,6 +13,7 @@ import (
 	"go.uber.org/zap/zaptest/observer"
 
 	"github.com/zzet/gortex/internal/gitstate"
+	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
 	"github.com/zzet/gortex/internal/viewmetrics"
 )
@@ -96,6 +98,85 @@ func TestLastUsedAtWriteCoalescing(t *testing.T) {
 	}
 	if writes := viewmetrics.Read().Flat()[viewmetrics.CheckoutUseWritesTotal] - before; writes != 2 {
 		t.Fatalf("%d last-use writes after a selection past the minute, want 2", writes)
+	}
+}
+
+// Given a checkout in use whose recorded use is old, and a store that another
+// write holds, when the idle passes run, then they neither queue behind that
+// write nor release the checkout, and after ten minutes the use is written.
+func TestLastUseGivesWayToABusyStore(t *testing.T) {
+	t.Setenv("GORTEX_IDLE_CHECKOUT_MINUTES", "5")
+	f := newCoordinatorFixture(t)
+	c := chainCoordinatorOn(t, f, CheckoutCoordinatorConfig{})
+	coordinatorReconcile(t, c)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	old := time.Now().Add(-8 * 24 * time.Hour)
+	backdateCheckoutGenerations(t, f, old)
+	if _, err := f.catalog.RecordCheckoutUse(ctx, map[string]int64{f.checkoutID: old.Unix()}); err != nil {
+		t.Fatal(err)
+	}
+	recorded := func() int64 {
+		uses, err := f.catalog.ListCheckoutUse(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return uses[f.checkoutID].LastUsedAt
+	}
+
+	holding, released, writer := make(chan struct{}), make(chan struct{}), make(chan error, 1)
+	release := sync.OnceFunc(func() { close(released) })
+	defer release()
+	restore := f.store.SetBatchWriteHookForTest(func(int, int) error {
+		close(holding)
+		<-released
+		return nil
+	})
+	defer restore()
+	go func() {
+		writer <- f.store.AddBatchChecked([]*graph.Node{{ID: "other/a.go::A", Name: "A", Kind: graph.KindFunction, FilePath: "other/a.go", RepoPrefix: "other"}}, nil)
+	}()
+	<-holding
+
+	l := idleLifecycle(t, f, c, 0)
+	start := time.Now().Add(3 * time.Hour)
+	at := start
+	l.now = func() time.Time { return at }
+	for minute := range 10 {
+		at = start.Add(time.Duration(minute) * time.Minute)
+		l.NoteCheckoutUse(f.checkoutID, "test")
+		if given, err := l.ReleaseIdleCheckouts(ctx); err != nil || len(given) != 0 {
+			t.Fatalf("minute %d: released %v (%v), want nothing: the checkout is in use", minute, given, err)
+		}
+		if got := recorded(); got != old.Unix() {
+			t.Fatalf("minute %d: recorded use %d, want it to give way to the running write", minute, got)
+		}
+	}
+
+	at = start.Add(10 * time.Minute)
+	l.NoteCheckoutUse(f.checkoutID, "test")
+	passed := make(chan error, 1)
+	go func() {
+		_, err := l.ReleaseIdleCheckouts(ctx)
+		passed <- err
+	}()
+	select {
+	case err := <-passed:
+		t.Fatalf("after ten minutes the pass did not queue for its turn (%v)", err)
+	case <-time.After(100 * time.Millisecond):
+	}
+	release()
+	if err := <-writer; err != nil {
+		t.Fatal(err)
+	}
+	if err := <-passed; err != nil {
+		t.Fatal(err)
+	}
+	if got := recorded(); got != at.Unix() {
+		t.Fatalf("recorded use %d after ten minutes, want %d", got, at.Unix())
+	}
+	if route := f.route(); route.State != store_sqlite.RouteActive {
+		t.Fatalf("route %+v, want it untouched", route)
 	}
 }
 
