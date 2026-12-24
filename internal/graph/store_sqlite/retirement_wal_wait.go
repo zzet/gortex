@@ -92,7 +92,8 @@ type retirementWALYieldKey struct{}
 // over the mark then stops the pass at the chunk boundary with
 // ErrPayloadSweepBudgetExhausted, its fence in place, for the deferred sweep
 // to resume. A log a reader pins would otherwise hold that caller for up to
-// retirementWALWaitEditingMax per chunk.
+// retirementWALWaitEditingMax per chunk. An announced write stops the pass the
+// same way, at once (yieldToEditWriters).
 func WithRetirementWALYield(ctx context.Context) context.Context {
 	return context.WithValue(ctx, retirementWALYieldKey{}, true)
 }
@@ -364,15 +365,25 @@ var (
 	retirementEditYieldPoll = time.Millisecond
 )
 
-// yieldToEditWriters runs before a retirement chunk, holding nothing.
-func (s *Store) yieldToEditWriters(ctx context.Context) {
+// yieldToEditWriters runs before a retirement chunk, holding no store lock.
+//
+// A WithRetirementWALYield caller stops instead of waiting: the announced write
+// may be a checkout refresh that waits for the lane this caller holds, or for
+// the very cycle it runs in. Such a write stays announced until the caller is
+// done, so every chunk would wait retirementEditYieldMax in vain, and the pass
+// its whole budget, with every other build behind the lane.
+func (s *Store) yieldToEditWriters(ctx context.Context) error {
 	if s.coreless() || !s.writeWanted() {
-		return
+		return nil
 	}
 	s.walReclaim.cycle.retirementEditYields.Add(1)
+	if yield, _ := ctx.Value(retirementWALYieldKey{}).(bool); yield {
+		return fmt.Errorf("%w: a write is waiting", ErrPayloadSweepBudgetExhausted)
+	}
 	if !yieldToEditWritersWhile(ctx, s.writeWanted, retirementEditYieldMax) {
 		s.walReclaim.cycle.retirementEditYieldTimeouts.Add(1)
 	}
+	return nil
 }
 
 // A checkout's own refresh ticket must not stand down the build it awaits.
