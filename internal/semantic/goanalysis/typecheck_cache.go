@@ -1639,8 +1639,9 @@ func (p *Provider) loadCheckoutProgramCached(ctx context.Context, loadDir, diges
 		if err := ctx.Err(); err != nil {
 			return out, err
 		}
-		// Only a finished preparation is eligible. A still-running one yields
-		// to listClosure; it never holds this lock across the Go command.
+		// Only a finished preparation is eligible. One still running over
+		// settled sources is joined below; any other yields to listClosure.
+		// Neither holds this lock across the Go command.
 		st.unprepared = nil
 		if ready := st.prepared; ready != nil {
 			st.prepared = nil
@@ -1659,12 +1660,16 @@ func (p *Provider) loadCheckoutProgramCached(ctx context.Context, loadDir, diges
 				// listing, bounded, instead of listing it a second time.
 				targetedWaited = true
 				st.mu.Unlock()
+				joined := p.warm.joinDemand(ctx, filepath.Clean(loadDir))
 				waited, outcome := p.waitTargetedListing(ctx, filepath.Clean(loadDir), plan.rootDirs, targetedWaitBound())
 				if err := lockResolveContext(ctx, &st.mu); err != nil {
 					out.release = nil // The listing wait released this lock.
 					return out, err
 				}
-				stats.TargetedWaitMs, stats.TargetedWait = waited.Milliseconds(), outcome
+				if joined > 0 && outcome == "" {
+					outcome = "adopted"
+				}
+				stats.TargetedWaitMs, stats.TargetedWait = (joined + waited).Milliseconds(), outcome
 				// Even an empty warm-up queue released the lock. A demand
 				// listing may have completed before we reacquired it.
 				continue

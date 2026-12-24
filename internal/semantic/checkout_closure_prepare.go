@@ -15,6 +15,21 @@ type CheckoutClosurePreparer interface {
 	PrepareCheckoutClosure(ctx context.Context, root string, files []string, scope CheckoutCompilerScope) string
 }
 
+type settledCheckoutSourcesKey struct{}
+
+// WithSettledCheckoutSources marks a preparation whose files are already on
+// disk, for a pass that only waits for its turn to build. A provider may queue
+// it behind other preparations instead of dropping it.
+func WithSettledCheckoutSources(ctx context.Context) context.Context {
+	return context.WithValue(ctx, settledCheckoutSourcesKey{}, true)
+}
+
+// SettledCheckoutSources reports whether ctx carries that mark.
+func SettledCheckoutSources(ctx context.Context) bool {
+	settled, _ := ctx.Value(settledCheckoutSourcesKey{}).(bool)
+	return settled
+}
+
 // PrepareCheckoutClosure asks the coming Go checkout pass's eligible providers
 // to prepare its closure. It returns each asked provider's outcome by name,
 // or nil when no provider prepares.

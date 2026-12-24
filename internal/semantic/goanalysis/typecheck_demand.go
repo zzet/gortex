@@ -8,6 +8,7 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"time"
 
@@ -43,24 +44,116 @@ type preparedClosure struct {
 	roots   map[string]struct{}
 }
 
-// Speculative listings share one slot across the provider. They never wait
-// for a compiler or consume a foreground admission. The warm-up registry owns
-// the reservation so an in-flight targeted listing cannot be displaced.
-func (r *warmupRegistry) startDemand(ctx context.Context, dir string) (context.Context, func()) {
+// demandListing is one opportunistic listing: queued until it gets a slot,
+// then running. The warm-up registry's mutex guards seq and running.
+type demandListing struct {
+	seq     uint64
+	settled bool
+	running bool
+	cancel  context.CancelFunc
+	done    chan struct{}
+}
+
+// maxDemandListings bounds the listings that run beside the build holding the
+// lane. Each is one go command that mostly reads the build cache.
+const maxDemandListings = 4
+
+func demandListingSlots() int {
+	return max(1, min(maxDemandListings, runtime.GOMAXPROCS(0)/4))
+}
+
+// startDemand reserves dir's opportunistic listing. While writes still land
+// (settled is false) one listing runs across the provider and a second caller
+// is told it is busy. For settled sources several run at once, and a caller
+// waits its turn in arrival order. A listing never waits for a compiler or
+// consumes a foreground admission. The warm-up registry owns the reservation,
+// so an in-flight targeted listing cannot be displaced.
+func (r *warmupRegistry) startDemand(ctx context.Context, dir string, settled bool) (context.Context, func()) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if r.demandCancel != nil || r.loads[dir] != 0 || r.relistCancel[dir] != nil ||
-		(r.active != nil && r.active.loadDir == dir) || (r.ctx != nil && r.ctx.Err() != nil) {
+	blocked := func() bool {
+		return r.loads[dir] != 0 || r.relistCancel[dir] != nil ||
+			(r.active != nil && r.active.loadDir == dir) || (r.ctx != nil && r.ctx.Err() != nil)
+	}
+	if r.demand[dir] != nil || blocked() || (!settled && len(r.demand) != 0) {
 		return nil, nil
 	}
-	ctx, cancel := context.WithTimeout(ctx, defaultTargetedWait)
-	r.demandDir, r.demandCancel = dir, cancel
-	return ctx, func() {
-		cancel()
-		r.mu.Lock()
-		r.demandDir, r.demandCancel = "", nil
-		r.mu.Unlock()
+	ctx, cancel := context.WithCancel(ctx)
+	r.demandSeq++
+	d := &demandListing{seq: r.demandSeq, settled: settled, cancel: cancel, done: make(chan struct{})}
+	if r.demand == nil {
+		r.demand = map[string]*demandListing{}
 	}
+	r.demand[dir] = d
+	release := func() {
+		cancel()
+		delete(r.demand, dir)
+		close(d.done)
+		if r.demandTurn != nil {
+			close(r.demandTurn)
+			r.demandTurn = nil
+		}
+	}
+	for !r.demandTurnLocked(d) {
+		if r.demandTurn == nil {
+			r.demandTurn = make(chan struct{})
+		}
+		turn := r.demandTurn
+		r.mu.Unlock()
+		select {
+		case <-turn:
+		case <-ctx.Done():
+		}
+		r.mu.Lock()
+		if ctx.Err() != nil || blocked() {
+			release()
+			return nil, nil
+		}
+	}
+	d.running = true
+	ctx, stop := context.WithTimeout(ctx, defaultTargetedWait)
+	return ctx, func() {
+		stop()
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		release()
+	}
+}
+
+// demandTurnLocked reports whether d may run now: a slot is free and no
+// listing that arrived earlier still waits for one.
+func (r *warmupRegistry) demandTurnLocked(d *demandListing) bool {
+	running := 0
+	for _, other := range r.demand {
+		if other.running {
+			running++
+		} else if other.seq < d.seq {
+			return false
+		}
+	}
+	return running < demandListingSlots()
+}
+
+// joinDemand waits for dir's running listing of settled sources, so that a
+// pass that needs the same closure does not list it a second time, and reports
+// how long that took. It doesn't wait for a listing that has no slot yet, or
+// that began while writes were still landing: the pass's own load cancels
+// those. The caller must not hold the checkout's state, which the listing needs
+// to hand its result over.
+func (r *warmupRegistry) joinDemand(ctx context.Context, dir string) time.Duration {
+	r.mu.Lock()
+	d := r.demand[dir]
+	join := d != nil && d.running && d.settled
+	r.mu.Unlock()
+	if !join {
+		return 0
+	}
+	start := time.Now()
+	select {
+	case <-d.done:
+	case <-ctx.Done():
+	}
+	return time.Since(start)
 }
 
 // PrepareCheckoutClosure lists only the packages of committed files. The
@@ -144,8 +237,9 @@ func (p *Provider) PrepareCheckoutClosure(ctx context.Context, root string, file
 		st.mu.Unlock()
 		return demandClosureGaveUp
 	}
-	ctx, release := p.warm.startDemand(ctx, loadDir)
 	st.mu.Unlock()
+	settled := semantic.SettledCheckoutSources(ctx)
+	ctx, release := p.warm.startDemand(ctx, loadDir, settled)
 	if release == nil {
 		return demandClosureBusy
 	}

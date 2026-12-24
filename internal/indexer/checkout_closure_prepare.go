@@ -8,9 +8,12 @@ import (
 	"time"
 
 	"go.uber.org/zap"
+
+	"github.com/zzet/gortex/internal/semantic"
 )
 
-// Compiler preparation during a physical write burst.
+// Compiler preparation while a build can't start yet: during a physical write
+// burst, and while the build waits for the lane.
 //
 // While queued physical writers hold byte demand, every coordinator cycle is
 // deferred (deferByteDemandCycle), so the build that serves the burst's
@@ -26,19 +29,35 @@ import (
 // validate, so preparing early moves work without loosening freshness. It
 // writes nothing to the graph, takes no cycle lock or build lane, and is
 // cancelled with the coordinator.
+//
+// The same holds for a ticket's cycle that finds the lane taken. One build runs
+// at a time, so when many new worktrees are edited at once, each cold listing
+// would otherwise delay every build queued behind it. Here the files are
+// already on disk, so several checkouts list at once, in arrival order, and a
+// pass that starts before its listing ends waits for it instead of listing
+// again (semantic.WithSettledCheckoutSources).
 
 // checkoutClosurePrep runs at most one preparation per coordinator; a request
 // while one runs is remembered and served when it ends, with the tickets then
 // waiting. The coordinator's admission mutex guards both fields.
 type checkoutClosurePrep struct {
-	done  chan struct{} // nil while idle; one completion across all repeats
-	again bool
+	done    chan struct{} // nil while idle; one completion across all repeats
+	again   bool
+	settled bool // the latest request's writes are all on disk
 }
 
-// prepareClosureForDeferredBatches starts, or asks the running one to repeat,
-// the closure preparation for the batch files of the waiting tickets. A
+// prepareClosureForQueuedBuild prepares for a ticket's cycle about to queue for
+// the lane. With the lane free the build starts at once and lists for itself.
+func (c *CheckoutCoordinator) prepareClosureForQueuedBuild(lane ViewBuildGateStats) {
+	if lane.Active || lane.InteractiveQueued > 0 {
+		c.prepareClosureForWaitingBatches(true)
+	}
+}
+
+// prepareClosureForWaitingBatches starts, or asks the running one to repeat,
+// the closure preparation for the files of the waiting tickets. A
 // closed coordinator starts nothing.
-func (c *CheckoutCoordinator) prepareClosureForDeferredBatches() {
+func (c *CheckoutCoordinator) prepareClosureForWaitingBatches(settled bool) {
 	if c == nil || c.builder == nil || c.builder.Semantic == nil {
 		return
 	}
@@ -49,6 +68,7 @@ func (c *CheckoutCoordinator) prepareClosureForDeferredBatches() {
 		c.mu.Unlock()
 		return
 	}
+	f.settled = settled
 	if f.done != nil {
 		f.again = true
 		c.mu.Unlock()
@@ -58,8 +78,9 @@ func (c *CheckoutCoordinator) prepareClosureForDeferredBatches() {
 	c.mu.Unlock()
 	go func() {
 		for {
-			c.runClosurePreparation(lifetime)
+			c.runClosurePreparation(lifetime, settled)
 			c.mu.Lock()
+			settled = f.settled
 			again := f.again && !c.sourceMutationsClosing && lifetime.Err() == nil
 			f.again = false
 			if !again {
@@ -73,33 +94,42 @@ func (c *CheckoutCoordinator) prepareClosureForDeferredBatches() {
 	}()
 }
 
-func (c *CheckoutCoordinator) runClosurePreparation(ctx context.Context) {
-	files := c.waitingBatchGoFiles()
+func (c *CheckoutCoordinator) runClosurePreparation(ctx context.Context, settled bool) {
+	files := c.waitingGoFiles(settled)
 	if len(files) == 0 || ctx.Err() != nil {
 		return
+	}
+	if settled {
+		ctx = semantic.WithSettledCheckoutSources(ctx)
 	}
 	start := time.Now()
 	outcomes := c.builder.PrepareCheckoutClosure(ctx, c.root, files)
 	if c.logger != nil && len(outcomes) > 0 {
-		c.logger.Debug("checkout coordinator: compiler closure prepared during byte demand",
+		c.logger.Debug("checkout coordinator: compiler closure prepared ahead of its build",
 			zap.String("checkout", c.checkoutID),
 			zap.Int("files", len(files)),
+			zap.Bool("settled", settled),
 			zap.Any("outcomes", outcomes),
 			zap.Duration("elapsed", time.Since(start)))
 	}
 }
 
-// waitingBatchGoFiles returns the absolute Go files of the batches whose
-// tickets wait for a build, or nil when one of them changes a Go module
-// manifest (that build loads the whole module instead of its roots).
-func (c *CheckoutCoordinator) waitingBatchGoFiles() []string {
+// waitingGoFiles returns the absolute Go files of the batches whose tickets
+// wait for a build, and with singles those of single-file edits too, or nil
+// when one of them changes a Go module manifest (that build loads the whole
+// module instead of its roots).
+func (c *CheckoutCoordinator) waitingGoFiles(singles bool) []string {
 	// Enqueue owns an immutable copy of each batch. Snapshot the slices so
 	// path handling and sorting don't delay ticket admission or completion.
 	c.refreshMu.Lock()
 	batches := make([][]CheckoutBatchFile, 0, len(c.refreshWaiters))
 	for _, request := range c.refreshWaiters {
-		if request != nil && len(request.batchFiles) != 0 {
+		switch {
+		case request == nil:
+		case len(request.batchFiles) != 0:
 			batches = append(batches, request.batchFiles)
+		case singles && request.contentHash != "":
+			batches = append(batches, []CheckoutBatchFile{{Path: request.ticket.Ticket.Path}})
 		}
 	}
 	c.refreshMu.Unlock()

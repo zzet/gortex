@@ -892,8 +892,8 @@ type CheckoutCoordinator struct {
 	// (enrichment_followup.go).
 	followup enrichmentFollowup
 
-	// closurePrep lists a write burst's compiler closure while byte demand
-	// defers its build (checkout_closure_prepare.go).
+	// closurePrep lists waiting batches' compiler closure while byte demand
+	// or another build holds theirs back (checkout_closure_prepare.go).
 	closurePrep checkoutClosurePrep
 
 	// motion is what the checkout's file watcher reported, and the admission
@@ -1582,7 +1582,7 @@ func (c *CheckoutCoordinator) deferByteDemandCycle() {
 	c.mu.Unlock()
 	viewmetrics.Count(viewmetrics.CoordinatorCycleTotal, viewmetrics.OutcomeDeferred)
 	viewmetrics.Count(viewmetrics.CheckoutByteHandoffTotal, viewmetrics.ByteHandoffDemandDeferred)
-	c.prepareClosureForDeferredBatches()
+	c.prepareClosureForWaitingBatches(false)
 	if c.logger != nil {
 		c.logger.Debug("checkout coordinator: build deferred by active physical byte mutation demand",
 			zap.String("checkout", c.checkoutID), zap.String("reason", reason))
@@ -1758,6 +1758,9 @@ func (c *CheckoutCoordinator) cycle(ctx context.Context) (walPaused bool) {
 	earlyImport := priority == ViewBuildBackground && c.importPreparationHint(ctx)
 	laneQueued := time.Now()
 	laneBefore := c.gate.Stats()
+	if through != 0 {
+		c.prepareClosureForQueuedBuild(laneBefore)
+	}
 	kind := "poll"
 	if through != 0 {
 		kind = "refresh_ticket"

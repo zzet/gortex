@@ -305,3 +305,126 @@ func TestDemandClosureYieldsToForeground(t *testing.T) {
 	require.NotNil(t, result.Compiler)
 	require.Contains(t, scopeOutput(t, g, p), "binding helper/helper.go:10:w=Wrapped")
 }
+
+// blockedListings makes every pass-style listing report its directory and wait
+// for a token, so a test decides when each one ends.
+func blockedListings(p *Provider) (started chan string, finish chan struct{}) {
+	started, finish = make(chan string, 16), make(chan struct{}, 16)
+	p.packagesLoad = func(cfg *packages.Config, patterns ...string) ([]*packages.Package, error) {
+		if cfg.Mode&packages.NeedExportFile != 0 && !warmupListingFlags(cfg) {
+			started <- filepath.Clean(cfg.Dir)
+			select {
+			case <-finish:
+			case <-cfg.Context.Done():
+				return nil, cfg.Context.Err()
+			}
+		}
+		return packages.Load(cfg, patterns...)
+	}
+	return started, finish
+}
+
+func receive[T any](t *testing.T, ch <-chan T, what string) T {
+	t.Helper()
+	select {
+	case v := <-ch:
+		return v
+	case <-time.After(20 * time.Second):
+		t.Fatalf("timed out waiting for %s", what)
+		panic("unreachable")
+	}
+}
+
+// A pass that starts while its own settled listing runs uses that listing.
+func TestSettledClosureListingIsJoinedByItsPass(t *testing.T) {
+	root := typecheckCacheFixture(t)
+	p := newTestProvider(t)
+	t.Cleanup(func() { _ = p.Close() })
+	started, finish := blockedListings(p)
+	ctx := semantic.WithSettledCheckoutSources(t.Context())
+	outcome := make(chan string, 1)
+	go func() {
+		outcome <- p.PrepareCheckoutClosure(ctx, root, []string{filepath.Join(root, "helper", "helper.go")}, cachedScope)
+	}()
+	receive(t, started, "the preparation's listing")
+
+	type passed struct {
+		result *semantic.EnrichResult
+		err    error
+	}
+	pass := make(chan passed, 1)
+	go func() {
+		result, err := p.EnrichRepoContext(semantic.WithCheckoutCompilerScope(t.Context(), cachedScope), helperHandle(), "", root, nil)
+		pass <- passed{result, err}
+	}()
+	select {
+	case <-started:
+		t.Fatal("the pass listed the closure a second time")
+	case <-pass:
+		t.Fatal("the pass ended before its listing did")
+	case <-time.After(200 * time.Millisecond):
+	}
+	finish <- struct{}{}
+	require.Equal(t, demandClosureListed, receive(t, outcome, "the preparation"))
+	done := receive(t, pass, "the pass")
+	require.NoError(t, done.err)
+	require.NotNil(t, done.result.Compiler)
+	cache := done.result.Compiler.Cache
+	require.NotNil(t, cache)
+	require.Zero(t, cache.ClosureMisses, "miss %q", cache.MissReason)
+	require.Equal(t, "adopted", cache.TargetedWait)
+	require.Empty(t, started)
+}
+
+// Settled preparations of several checkouts run at once up to the slot limit;
+// the rest run in arrival order. A pass doesn't wait for one without a slot.
+func TestSettledClosureListingsQueueForSlots(t *testing.T) {
+	slots := demandListingSlots()
+	p := newTestProvider(t)
+	t.Cleanup(func() { _ = p.Close() })
+	started, finish := blockedListings(p)
+	ctx := semantic.WithSettledCheckoutSources(t.Context())
+	outcomes := make(chan string, slots+2)
+	reserved := func() int {
+		p.warm.mu.Lock()
+		defer p.warm.mu.Unlock()
+		return len(p.warm.demand)
+	}
+	prepare := func(n int) string {
+		root := typecheckCacheFixture(t)
+		go func() {
+			outcomes <- p.PrepareCheckoutClosure(ctx, root, []string{filepath.Join(root, "helper", "helper.go")}, cachedScope)
+		}()
+		require.Eventually(t, func() bool { return reserved() == n }, 20*time.Second, time.Millisecond)
+		return root
+	}
+	for n := range slots {
+		prepare(n + 1)
+	}
+	for range slots {
+		receive(t, started, "a listing with a slot")
+	}
+	next, last := prepare(slots+1), prepare(slots+2)
+	require.Zero(t, p.warm.joinDemand(t.Context(), last), "no slot yet, so nothing to wait for")
+	require.Empty(t, started, "more listings than slots")
+
+	finish <- struct{}{}
+	loadDir, reason := p.warmupEligible(next)
+	require.Empty(t, reason)
+	require.Equal(t, filepath.Clean(loadDir), receive(t, started, "the first queued listing"))
+	require.Empty(t, started, "one slot was freed")
+
+	// A pass over the checkout still queued takes the preparation back.
+	loadDir, _ = p.warmupEligible(last)
+	p.beginCompilerLoad(loadDir)()
+	require.Eventually(t, func() bool { return reserved() == slots }, 20*time.Second, time.Millisecond)
+	for range slots {
+		finish <- struct{}{}
+	}
+	got := map[string]int{}
+	for range slots + 2 {
+		got[receive(t, outcomes, "a preparation")]++
+	}
+	require.Equal(t, map[string]int{demandClosureListed: slots + 1, demandClosureBusy: 1}, got)
+	require.Zero(t, reserved())
+}

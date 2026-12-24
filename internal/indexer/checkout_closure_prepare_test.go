@@ -4,6 +4,9 @@ package indexer
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"fmt"
 	"path/filepath"
 	"sync"
 	"testing"
@@ -23,6 +26,7 @@ type closurePrepSpy struct {
 	calls     [][]string
 	prepRoots []string
 	scopes    []semantic.CheckoutCompilerScope
+	settled   []bool
 	started   chan struct{}
 	draining  chan struct{} // when set, hold cancellation cleanup until release
 	release   chan struct{}
@@ -33,6 +37,7 @@ func (s *closurePrepSpy) PrepareCheckoutClosure(ctx context.Context, root string
 	s.calls = append(s.calls, append([]string(nil), files...))
 	s.prepRoots = append(s.prepRoots, root)
 	s.scopes = append(s.scopes, scope)
+	s.settled = append(s.settled, semantic.SettledCheckoutSources(ctx))
 	s.mu.Unlock()
 	select {
 	case s.started <- struct{}{}:
@@ -122,6 +127,7 @@ func TestByteDemandDeferralPreparesWaitingBatchClosure(t *testing.T) {
 		require.True(t, scope.HandleRoots)
 		require.True(t, scope.TypecheckCache)
 	}
+	require.Equal(t, []bool{false, false}, spy.settled, "writes are still landing")
 }
 
 // A waiting batch that changes a module manifest leads to a whole-module
@@ -188,4 +194,54 @@ func TestCheckoutCoordinatorCloseDeadlineDuringClosurePreparation(t *testing.T) 
 	}
 	release()
 	require.NoError(t, c.CloseContext(t.Context()))
+}
+
+// An edit whose build has to wait for the lane gets its closure prepared
+// meanwhile, over sources that are already on disk. With the lane free the
+// build starts at once and nothing is prepared.
+func TestQueuedBuildPreparesItsClosure(t *testing.T) {
+	mgr, spy := newClosurePrepManager(t)
+	close(spy.release)
+	f, c, l := newCheckoutMutationFixtureWith(t, func(b *SparseGenerationBuilder) { b.Semantic = mgr })
+	batch := func(t *testing.T, text string) *CheckoutRefreshTicket {
+		m, err := l.BeginCheckoutMutation(t.Context(), f.checkoutID, f.worktree, f.route().RouteEpoch)
+		require.NoError(t, err)
+		defer m.Close()
+		require.NoError(t, m.Prepare(t.Context()))
+		builderWriteFile(t, f.worktree, "helper.go", text)
+		sum := sha256.Sum256([]byte(text))
+		ticket, err := m.EnqueueBatchRefresh(t.Context(), []CheckoutBatchFile{{Path: filepath.Join(f.worktree, "helper.go"), SHA256: hex.EncodeToString(sum[:])}})
+		require.NoError(t, err)
+		return ticket
+	}
+	single := func(t *testing.T, text string) *CheckoutRefreshTicket {
+		return queueCheckoutSourceEdit(t, f, l, text)
+	}
+
+	ticket := batch(t, "package fixture\nfunc FreeLaneHelper(){}\n")
+	c.cycle(t.Context())
+	require.NoError(t, awaitCheckoutRefresh(t, ticket).Err)
+	require.NoError(t, c.waitClosurePreparation(t.Context()))
+	calls, _, _ := spy.recorded()
+	require.Empty(t, calls, "the lane was free")
+
+	for n, edit := range []func(*testing.T, string) *CheckoutRefreshTicket{batch, single} {
+		ticket := edit(t, fmt.Sprintf("package fixture\nfunc QueuedHelper%d(){}\n", n))
+		release, err := c.gate.Acquire(t.Context(), ViewBuildInteractive)
+		require.NoError(t, err)
+		defer release()
+		done := make(chan struct{})
+		go func() { defer close(done); c.cycle(t.Context()) }()
+		waitClosurePrep(t, spy.started)
+		assertCheckoutRefreshPending(t, ticket)
+		release()
+		waitClosurePrep(t, done)
+		require.NoError(t, awaitCheckoutRefresh(t, ticket).Err)
+		require.NoError(t, c.waitClosurePreparation(t.Context()))
+		calls, _, _ := spy.recorded()
+		require.Len(t, calls, n+1)
+		require.Len(t, calls[n], 1)
+		require.Equal(t, "helper.go", filepath.Base(calls[n][0]))
+		require.True(t, spy.settled[n])
+	}
 }
