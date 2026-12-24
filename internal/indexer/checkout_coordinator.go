@@ -783,6 +783,9 @@ type CheckoutCoordinator struct {
 	// textWaitSpent is set once a search has waited its full bound for that
 	// first look. Later searches are refused at once until the look is done.
 	textWaitSpent atomic.Bool
+	// textLookEpoch is the route's epoch after that first look, -1 until a
+	// search has asked for it (lookEpoch).
+	textLookEpoch atomic.Int64
 
 	// textMu guards the checkout's trigram searcher and its full-build
 	// reservation. The full build itself runs outside the mutex.
@@ -1101,6 +1104,7 @@ func NewCheckoutCoordinator(cfg CheckoutCoordinatorConfig) (*CheckoutCoordinator
 		dirtyBarrier:   cfg.dirtyBarrier,
 	}
 	c.textUnchecked.Store(true)
+	c.textLookEpoch.Store(-1)
 	c.contractAnalysis.Store(cfg.ContractAnalysis)
 	if parked := cfg.parked; parked != nil {
 		c.retained, c.retainedDirty, c.retainedMeta = parked.retained, parked.retainedDirty, parked.retainedMeta

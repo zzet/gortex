@@ -309,16 +309,29 @@ func (s *Server) fallbackSourceSearch(ctx context.Context, req mcp.CallToolReque
 	if err != nil {
 		return mcp.NewToolResultError(err.Error()), nil
 	}
+	return s.answerThroughView(ctx, req, source, view, handler)
+}
+
+// answerThroughView runs handler through view, which takes the place of first,
+// the view the request was given. The middleware finds it behind
+// sourceFallback, labels the answer with it and closes it with first.
+func (s *Server) answerThroughView(
+	ctx context.Context,
+	req mcp.CallToolRequest,
+	first, view *requestView,
+	handler func(context.Context, mcp.CallToolRequest) (*mcp.CallToolResult, error),
+) (*mcp.CallToolResult, error) {
 	if view != nil {
-		view.selectedAutomatically = source.selectedAutomatically
+		view.selectedAutomatically = first.selectedAutomatically
+		view.sourceCapabilities = first.sourceCapabilities
 	}
-	source.sourceFallback = view
+	first.sourceFallback = view
 	ctx = withRequestView(ctx, view)
 	noteRetainedRequest(ctx, view, requestRepositoryScopeFromContext(ctx))
-	if refused := s.evaluateRequestCapabilities(ctx, &req, source.sourceCapabilities); refused != nil {
+	if refused := s.evaluateRequestCapabilities(ctx, &req, first.sourceCapabilities); refused != nil {
 		return refused, nil
 	}
-	ctx, _, err = s.prepareOverlayRequest(ctx)
+	ctx, _, err := s.prepareOverlayRequest(ctx)
 	if err != nil {
 		return mcp.NewToolResultError(err.Error()), nil
 	}

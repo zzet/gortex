@@ -73,6 +73,11 @@ type CheckoutTextAnswer struct {
 	// search". It is empty when there is nothing to add: the checkout is not
 	// one a search starts a coordinator for.
 	Unserved string
+	// LookEpoch is the route's epoch after the coordinator's first look at the
+	// files. A view selected under a smaller one is from before that look and
+	// can lack files that Matches names. It does not grow with the route, so
+	// it says nothing about a view selected later.
+	LookEpoch int64
 }
 
 // GrepCheckout runs a text search over one routed checkout's working tree and
@@ -123,6 +128,10 @@ func (l *CheckoutLifecycle) SearchCheckoutText(ctx context.Context, q CheckoutTe
 	if !describes {
 		return CheckoutTextAnswer{Unserved: searchUnservedIndexing}, nil
 	}
+	lookEpoch, err := coordinator.lookEpoch(ctx)
+	if err != nil {
+		return CheckoutTextAnswer{Served: true}, err
+	}
 	// Stamped before the searcher is prepared, so the searcher limits never
 	// take a just-built index for an unused one.
 	coordinator.noteTextUse(l.clock())
@@ -138,11 +147,16 @@ func (l *CheckoutLifecycle) SearchCheckoutText(ctx context.Context, q CheckoutTe
 	}
 	if q.Regexp != nil {
 		return CheckoutTextAnswer{
-			Matches: searcher.GrepRegexp(q.Regexp, extractRegexLiterals(q.Query), "", q.Limit),
-			Served:  true,
+			Matches:   searcher.GrepRegexp(q.Regexp, extractRegexLiterals(q.Query), "", q.Limit),
+			Served:    true,
+			LookEpoch: lookEpoch,
 		}, nil
 	}
-	return CheckoutTextAnswer{Matches: searcher.Grep(q.Query, q.Limit), Served: true}, nil
+	return CheckoutTextAnswer{
+		Matches:   searcher.Grep(q.Query, q.Limit),
+		Served:    true,
+		LookEpoch: lookEpoch,
+	}, nil
 }
 
 // checkoutTextResumeWait bounds how long a text search waits for a checkout's
@@ -314,6 +328,21 @@ func (c *CheckoutCoordinator) noteTextLook(out CheckoutCycle) {
 	if out.Err == nil && (out.RebaseDeferred || out.DirtyGenerationID > 0 && out.DirtyBatchRemaining == 0) {
 		c.textUnchecked.Store(false)
 	}
+}
+
+// lookEpoch returns the epoch of the route that the first search after the
+// first look reads. Views selected before the look have a smaller one if the
+// look moved the route, and views selected later never do.
+func (c *CheckoutCoordinator) lookEpoch(ctx context.Context) (int64, error) {
+	if epoch := c.textLookEpoch.Load(); epoch >= 0 {
+		return epoch, nil
+	}
+	route, _, err := c.catalog.GetCheckoutRoute(ctx, c.checkoutID)
+	if err != nil {
+		return 0, fmt.Errorf("indexer: read the route of checkout %q: %w", c.checkoutID, err)
+	}
+	c.textLookEpoch.CompareAndSwap(-1, route.RouteEpoch)
+	return c.textLookEpoch.Load(), nil
 }
 
 // textCoordinatorState reads checkoutID's registered coordinator; when there

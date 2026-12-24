@@ -168,6 +168,34 @@ func TestTextSearchWaitsUntilTheRouteDescribesTheFirstLook(t *testing.T) {
 	require.Equal(t, []string{"later.go"}, firstLookFound(t, lifecycle, f.checkoutID, firstLookMarker))
 }
 
+// TestOnlyTheFirstLookOutdatesAView: a view selected before the first look can
+// lack files an answer names, and a smaller route epoch tells it apart. Later
+// changes to the route don't: every view selected since then has them.
+func TestOnlyTheFirstLookOutdatesAView(t *testing.T) {
+	f := newCoordinatorFixture(t)
+	first := f.coordinator(t, CheckoutCoordinatorConfig{})
+	coordinatorReconcile(t, first)
+	require.NoError(t, first.Close())
+	before := f.route().RouteEpoch
+
+	next := f.coordinator(t, CheckoutCoordinatorConfig{})
+	lifecycle := &CheckoutLifecycle{coordinators: map[string]*CheckoutCoordinator{f.checkoutID: next}}
+	lookEpoch := func(file string) int64 {
+		t.Helper()
+		worktreeWrite(t, f.worktree, file, "package fixture\n\n// "+firstLookMarker+"\n")
+		coordinatorReconcile(t, next)
+		answer, err := lifecycle.SearchCheckoutText(t.Context(), CheckoutTextQuery{CheckoutID: f.checkoutID, Query: firstLookMarker})
+		require.NoError(t, err)
+		require.Contains(t, grepPaths(answer.Matches), file)
+		return answer.LookEpoch
+	}
+	look := lookEpoch("later.go")
+	require.Greater(t, look, before)
+	require.Equal(t, f.route().RouteEpoch, look)
+	require.Equal(t, look, lookEpoch("latest.go"))
+	require.Greater(t, f.route().RouteEpoch, look, "fixture: the second file did not move the route")
+}
+
 // TestAPostponedBaseChangeCountsAsTheFirstLook: the main checkout moved on
 // while no coordinator followed the worktree. The first cycle leaves the
 // worktree's layers as they are until it is used, and they still describe its

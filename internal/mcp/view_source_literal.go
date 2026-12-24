@@ -40,7 +40,7 @@ func (s *Server) searchSourceLiteralInView(
 		result.incomplete = true
 		return result
 	}
-	matches, served, err := s.lifecycle.GrepCheckout(ctx, indexer.CheckoutTextQuery{
+	answer, err := s.lifecycle.SearchCheckoutText(ctx, indexer.CheckoutTextQuery{
 		CheckoutID: viewCheckoutID(view),
 		Query:      term,
 		Limit:      maxHits + 1,
@@ -50,12 +50,14 @@ func (s *Server) searchSourceLiteralInView(
 		result.err = err
 		result.incomplete = true
 		return result
-	case !served:
+	case !answer.Served:
 		result.backend = "view-unavailable"
 		result.incomplete = true
 		return result
 	}
+	view.noteTextLook(answer.LookEpoch)
 	noteWorktreeRouteDrift(ctx, view, graphview.CapSearchText)
+	matches := answer.Matches
 	if len(matches) > maxHits {
 		matches = matches[:maxHits]
 		result.incomplete = true

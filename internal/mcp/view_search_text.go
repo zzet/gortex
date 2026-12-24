@@ -7,6 +7,7 @@ import (
 
 	"github.com/mark3labs/mcp-go/mcp"
 
+	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/graphview"
 	"github.com/zzet/gortex/internal/indexer"
 	"github.com/zzet/gortex/internal/search/trigram"
@@ -92,12 +93,61 @@ func (s *Server) searchTextInView(
 		return nil, viewTextUnavailable(view, checkoutTextUnservedReason(answer.Unserved))
 	}
 	matches := answer.Matches
+	view.noteTextLook(answer.LookEpoch)
 	// The answer came off a live root, which nothing freezes for the length of
 	// a request. If the route this view pinned advanced while the search ran,
 	// the caller is told the answer is thin rather than left to assume it is
 	// the snapshot the rider names.
 	noteWorktreeRouteDrift(ctx, view, graphview.CapSearchText)
 	return stampRepoPrefix(matches, viewRepoPrefix(view)), nil
+}
+
+// noteTextLook remembers that a text search answered from files a view of
+// route epoch look knows, when this view is older than that.
+func (v *requestView) noteTextLook(look int64) {
+	if v != nil && v.materialized != nil && v.materialized.CheckoutRouteEpoch < look {
+		v.olderThanTextLook.Store(true)
+	}
+}
+
+// searchAgainAfterFirstLook runs handler once more, through a view selected
+// anew, when a text search of this request found files its view does not know.
+//
+// The first text search after a restart or a park waits until the checkout's
+// coordinator has looked at the files. The request's view was selected before
+// that look: a file committed or saved in the meantime is in the answer and
+// not in the view, and whatever attributes a line through the view would drop
+// it without a word. The second run does not wait, because the look is done.
+//
+// Callers ask before they record anything about the request. The answer is
+// labelled with the view it was read through at last (answerThroughView).
+func (s *Server) searchAgainAfterFirstLook(
+	ctx context.Context,
+	req mcp.CallToolRequest,
+	handler func(context.Context, mcp.CallToolRequest) (*mcp.CallToolResult, error),
+) (result *mcp.CallToolResult, again bool, err error) {
+	before := requestViewFromContext(ctx)
+	if before == nil || before.selectedAgain || !before.olderThanTextLook.Load() {
+		return nil, false, nil
+	}
+	view, err := s.resolveRequestView(ctx, before.requestedSelector, requestViewPolicy{})
+	if err == nil && (!view.readsOwnCheckout() || viewCheckoutID(view) != viewCheckoutID(before)) {
+		view.close()
+		err = graphview.NewViewError(graphview.CodeViewBuilding, fmt.Sprintf(
+			"checkout %q changed again while the search waited for its files; retry", viewCheckoutID(before)))
+	}
+	if err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, true, ctxErr
+		}
+		return mcp.NewToolResultError(err.Error()), true, nil
+	}
+	view.selectedAgain = true
+	view.freshness = before.freshnessOutcome()
+	// Editor buffers were laid over the older view.
+	ctx = context.WithValue(ctx, overlayViewCtxKey{}, (*graph.OverlaidView)(nil))
+	result, err = s.answerThroughView(ctx, req, before, view, handler)
+	return result, true, err
 }
 
 // searchTextInNarrowedBase answers a labelled base selector's text search out
