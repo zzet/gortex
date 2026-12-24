@@ -1113,9 +1113,22 @@ var keywordVisibilityLangs = map[string]bool{
 // duplicated here to avoid an analysis→parser import).
 const javaOverrideAnnoID = "annotation::java::Override"
 
-// pythonPropertyAnnoPrefix is the prefix of the synthetic decorator nodes the
-// Python extractor emits (mirrors languages.AnnotationNodeID("python", …)).
-const pythonPropertyAnnoPrefix = "annotation::python::"
+// pythonAnnoPrefix starts the synthetic decorator node IDs the Python
+// extractor emits (mirrors languages.AnnotationNodeID("python", …)).
+const pythonAnnoPrefix = "annotation::python::"
+
+// pythonDecoratorName returns the decorator name of a synthetic Python
+// annotation node ID as the indexer stores it: bare, or behind the
+// repository prefix ("<repo>/annotation::python::property").
+func pythonDecoratorName(id string) (string, bool) {
+	if name, ok := strings.CutPrefix(id, pythonAnnoPrefix); ok {
+		return name, true
+	}
+	if i := strings.Index(id, "/"+pythonAnnoPrefix); i >= 0 {
+		return id[i+1+len(pythonAnnoPrefix):], true
+	}
+	return "", false
+}
 
 // isPythonPropertyAccessor reports whether a Python method is decorated as a
 // property accessor: `@property`, `@functools.cached_property`,
@@ -1126,7 +1139,7 @@ func isPythonPropertyAccessor(n *graph.Node, out []*graph.Edge) bool {
 		if e.Kind != graph.EdgeAnnotated {
 			continue
 		}
-		deco, ok := strings.CutPrefix(e.To, pythonPropertyAnnoPrefix)
+		deco, ok := pythonDecoratorName(e.To)
 		if !ok {
 			continue
 		}
