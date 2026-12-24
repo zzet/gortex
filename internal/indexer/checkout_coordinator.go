@@ -187,6 +187,10 @@ func initialCheckoutPollDelay(checkoutID string, interval time.Duration) time.Du
 // flips again, because that would be forcing its answer over the winner's.
 var errRouteMoved = errors.New("indexer: the checkout route moved under this coordinator")
 
+// errCommitLayerNotStarted is a commit layer build refused for want of WAL
+// headroom before it reserved or wrote anything.
+var errCommitLayerNotStarted = fmt.Errorf("%w: commit layer build deferred for WAL headroom", store_sqlite.ErrWarmupWALPressure)
+
 var errCommitTargetMoved = errors.New("indexer: the checkout no longer needs the commit build")
 
 // errCheckoutUnsettled reports that two working-tree builds in a row were torn
@@ -792,6 +796,10 @@ type CheckoutCoordinator struct {
 	// checkout needs, as far as the last cycle that looked could tell; false
 	// until the first one did.
 	commitLayerCurrent atomic.Bool
+	// commitLayerDone withdraws the note of a commit layer this checkout has
+	// to build, nil without one (noteCommitLayer).
+	commitLayerMu   sync.Mutex
+	commitLayerDone func()
 
 	cycleDone func(CheckoutCycle)
 	// prewarm loads the view reader's masks for a stack a flip will route
@@ -1307,6 +1315,7 @@ func (c *CheckoutCoordinator) run() {
 	defer c.closeSuspendedCommit()
 	defer c.closeCheckoutRefreshTickets()
 	defer c.releaseTextSearcher()
+	defer c.noteCommitLayer(false)
 	lifetime := c.lifetimeContext()
 
 	quiet := time.NewTimer(c.quiet)
@@ -1314,6 +1323,11 @@ func (c *CheckoutCoordinator) run() {
 	defer stopTimer(quiet)
 
 	pollDelay := c.poll
+	// notStarted is a commit layer build refused before it began. Another try
+	// costs little, so the poll does not back off: it looks for WAL headroom
+	// every few seconds and runs a cycle, with its Git work and its turn in
+	// the lane, once there is some.
+	notStarted := false
 	var pollC <-chan time.Time
 	var pollTimer *time.Timer
 	if c.poll > 0 {
@@ -1375,10 +1389,14 @@ func (c *CheckoutCoordinator) run() {
 			}
 			c.setRefreshWALPaused(false)
 		}
-		if c.cycle(lifetime) && pollTimer != nil {
+		var paused bool
+		if paused, notStarted = c.cycle(lifetime); paused && pollTimer != nil {
 			// The previous poll may already be due after the WAL wait. Start
 			// the backed-off interval at the pause, not at the last poll.
 			pollDelay = c.failedCyclePollDelay()
+			if notStarted {
+				pollDelay = min(pollDelay, maxRefreshWALBackoff)
+			}
 			stopTimer(pollTimer)
 			pollTimer.Reset(pollDelay)
 		}
@@ -1466,12 +1484,16 @@ func (c *CheckoutCoordinator) run() {
 			// for explicit demand and leave clocks, routes and leases to the
 			// lifecycle, but do not fork git against a missing directory.
 			if _, err := os.Stat(c.root); errors.Is(err, os.ErrNotExist) {
+				// No cycle runs that would end a note kept through a pause.
+				c.noteCommitLayer(false)
 				limit := max(c.poll, maxCheckoutPollBackoff)
 				if pollDelay > limit/2 {
 					pollDelay = limit
 				} else {
 					pollDelay *= 2
 				}
+			} else if notStarted && !c.refreshWALReady() {
+				c.store.RequestWALReclaim()
 			} else {
 				pollDelay = c.failedCyclePollDelay()
 				c.Signal("poll")
@@ -1555,6 +1577,8 @@ func (c *CheckoutCoordinator) familyBasePublished() bool {
 // nothing is written: the route keeps serving what the last run published, and
 // the claim this window spent is carried to the gate's own wake.
 func (c *CheckoutCoordinator) deferCycle() {
+	// What this checkout waits for now may be the base itself.
+	c.noteCommitLayer(false)
 	c.mu.Lock()
 	reason := c.reason
 	c.mu.Unlock()
@@ -1596,11 +1620,23 @@ func stopTimer(t *time.Timer) {
 }
 
 // cycle runs one reconcile pass and reports it. It reports a WAL pause to
-// the loop so the next background poll waits out its backoff.
-func (c *CheckoutCoordinator) cycle(ctx context.Context) (walPaused bool) {
+// the loop so the next background poll waits out its backoff, and whether the
+// pause came before the commit layer build began (errCommitLayerNotStarted).
+func (c *CheckoutCoordinator) cycle(ctx context.Context) (walPaused, notStarted bool) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	// While this checkout's commit layer has to be built, the family's first
+	// committed base does not start its copy (NoteCommitLayer). The note ends
+	// with the cycle, unless the build waits for WAL headroom: a copy that
+	// starts in that pause fills the log again and takes the memory the next
+	// try needs.
+	waitsForWAL := false
+	defer func() {
+		if !waitsForWAL || c.commitLayerCurrent.Load() {
+			c.noteCommitLayer(false)
+		}
+	}()
 	ctx, finishByteAttempt, admittedByteAttempt := c.beginByteMutationAttempt(ctx)
 	if !admittedByteAttempt {
 		c.deferByteDemandCycle()
@@ -1682,19 +1718,16 @@ func (c *CheckoutCoordinator) cycle(ctx context.Context) (walPaused bool) {
 		}
 	}
 
-	// While this checkout's commit layer has to be built, the family's first
-	// committed base does not start its copy (NoteCommitLayer). A checkout known
-	// to need one says so before the preflight, which is what asks for the
-	// base; the preflight then settles whether this cycle builds one.
-	commitLayer := commitLayerMark{c: c}
-	defer commitLayer.set(false)
-	commitLayer.set(!c.commitLayerCurrent.Load())
+	// A checkout known to need a commit layer notes it before the preflight,
+	// which is what asks for the base; the preflight then settles whether this
+	// cycle builds one.
+	c.noteCommitLayer(!c.commitLayerCurrent.Load())
 	preflight := c.settledWithoutBuild
 	if c.cyclePreflight != nil {
 		preflight = c.cyclePreflight
 	}
 	out, settled := preflight(preCtx)
-	commitLayer.set(!c.commitLayerCurrent.Load())
+	c.noteCommitLayer(!c.commitLayerCurrent.Load())
 	if settled {
 		out.cycleStarted = cycleStarted
 		out = byteMutationCycleOutcome(ctx, out)
@@ -1953,9 +1986,9 @@ func (c *CheckoutCoordinator) cycle(ctx context.Context) (walPaused bool) {
 		c.resetBackgroundLaneYields()
 		c.logger.Info("checkout coordinator: background build paused for WAL headroom",
 			zap.String("checkout", c.checkoutID), zap.Error(out.Err))
+		walPaused, notStarted = true, errors.Is(out.Err, errCommitLayerNotStarted)
 		out.Err, out.Rescheduled, out.rescheduledBy = nil, true, stallReasonWALPressure
 		viewmetrics.Count(viewmetrics.CoordinatorCycleTotal, viewmetrics.OutcomeRescheduled)
-		walPaused = true
 	case priority == ViewBuildBackground:
 		c.resetBackgroundLaneYields()
 		// A failed cycle keeps the motion backoff, or a checkout whose builds
@@ -1968,6 +2001,7 @@ func (c *CheckoutCoordinator) cycle(ctx context.Context) (walPaused bool) {
 			c.settleTreeMoveAborts()
 		}
 	}
+	waitsForWAL = walPaused || errors.Is(out.Err, store_sqlite.ErrWarmupWALPressure)
 	foreground = foreground || out.DirtyBuilt
 	c.notePublicationOutcome(out, time.Now())
 	out = byteMutationCycleOutcome(ctx, out)
@@ -1977,7 +2011,9 @@ func (c *CheckoutCoordinator) cycle(ctx context.Context) (walPaused bool) {
 		c.scheduleDirtyChainCompaction(out)
 	}
 	c.resumeEnrichmentAfterCycle(ctx, out)
-	c.noteCycleFailure(out)
+	if !notStarted {
+		c.noteCycleFailure(out)
+	}
 	switch {
 	case out.Err != nil && !errors.Is(out.Err, context.Canceled):
 		c.logger.Warn("checkout coordinator: reconcile failed",
@@ -2002,7 +2038,7 @@ func (c *CheckoutCoordinator) cycle(ctx context.Context) (walPaused bool) {
 			zap.Bool("recomposed", out.Recomposed))
 	}
 	c.reportCheckoutCycle(ctx, through, out)
-	return walPaused
+	return walPaused, notStarted
 }
 
 // noteCycleFailure extends the poll backoff for failures and WAL pauses, or
@@ -3663,7 +3699,7 @@ func (c *CheckoutCoordinator) resolveCommitLayerWithBudget(
 	// ticket to request reclaim on its behalf.
 	if c.store != nil && !c.refreshWALReady() {
 		c.store.RequestWALReclaim()
-		return 0, false, fmt.Errorf("%w: commit layer build deferred for WAL headroom", store_sqlite.ErrWarmupWALPressure)
+		return 0, false, errCommitLayerNotStarted
 	}
 	var budgetChanges int
 	if requireComplete {

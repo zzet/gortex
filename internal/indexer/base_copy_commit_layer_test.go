@@ -5,8 +5,10 @@ package indexer
 import (
 	"context"
 	"fmt"
+	"os"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/require"
@@ -181,6 +183,85 @@ func TestOnlyCommitLayerBuildsHoldTheBaseCopy(t *testing.T) {
 	require.Equal(t, noted, inCycle)
 	require.Empty(t, gate.CommitLayers(f.familyID))
 	require.Empty(t, gate.CommitLayers("another family"))
+}
+
+// Given a worktree whose new commit layer is refused because the store's log is
+// full, when it waits for room, then the base copy stays held and no cycle runs.
+// The layer is built seconds after there is room, and the copy is held no longer
+// than somebody needs the layer.
+func TestCommitLayerWaitingForWALHeadroomHoldsTheBaseCopy(t *testing.T) {
+	type waiting struct {
+		*coordinatorFixture
+		c    *CheckoutCoordinator
+		full atomic.Bool
+	}
+	for _, tc := range []struct {
+		name  string
+		end   func(t *testing.T, w *waiting)
+		built bool
+	}{
+		{name: "the log has room", built: true, end: func(_ *testing.T, w *waiting) { w.full.Store(false) }},
+		{name: "HEAD goes back to a commit that has its layer", end: func(t *testing.T, w *waiting) {
+			builderGit(t, w.worktree, "reset", "--hard", "HEAD~1")
+			w.c.Signal("HEAD moved")
+		}},
+		{name: "the folder is gone", end: func(t *testing.T, w *waiting) { require.NoError(t, os.RemoveAll(w.worktree)) }},
+		{name: "the worktree is removed", end: func(t *testing.T, w *waiting) { require.NoError(t, w.c.Close()) }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newCoordinatorFixture(t)
+			f.bubble(t, func(t *testing.T) {
+				gate := NewViewBuildGate()
+				gate.Open()
+				outcomes := make(chan CheckoutCycle, 64)
+				w := &waiting{coordinatorFixture: f}
+				w.c = f.coordinator(t, CheckoutCoordinatorConfig{Gate: gate, PollInterval: defaultCheckoutPollInterval,
+					cycleDone: func(out CheckoutCycle) { outcomes <- out }})
+				w.c.refreshWALReadyCheck = func() bool { return !w.full.Load() }
+				settle := func(wait time.Duration) (cycles []CheckoutCycle) {
+					time.Sleep(wait)
+					synctest.Wait()
+					for len(outcomes) > 0 {
+						cycles = append(cycles, <-outcomes)
+						require.NoError(t, cycles[len(cycles)-1].Err)
+					}
+					return cycles
+				}
+				w.c.Signal("new worktree")
+				require.NotEmpty(t, settle(time.Second))
+				require.Empty(t, gate.CommitLayers(f.familyID))
+
+				w.full.Store(true)
+				f.commitTreeB()
+				w.c.Signal("new commit")
+				refused := settle(time.Second)
+				require.NotEmpty(t, refused)
+				require.Equal(t, stallReasonWALPressure, refused[len(refused)-1].rescheduledBy)
+				require.Empty(t, settle(2*time.Minute), "a cycle ran although the log was full")
+				require.Equal(t, []string{f.checkoutID}, gate.CommitLayers(f.familyID), "the base copy could start in the pause")
+				require.Equal(t, defaultCheckoutPollInterval, w.c.failedCyclePollDelay(), "a build that never began counts as a failed one")
+
+				tc.end(t, w)
+				var built bool
+				for _, out := range settle(maxRefreshWALBackoff + time.Second) {
+					built = built || out.CommitBuilt
+				}
+				require.Equal(t, tc.built, built)
+				require.Empty(t, gate.CommitLayers(f.familyID), "the note outlived the wait")
+			})
+		})
+	}
+}
+
+// Given a worktree with a commit layer to build, when its family is no longer
+// admitted, then its note does not hold the base it now waits for.
+func TestDeferredCycleEndsTheNoteOfACommitLayer(t *testing.T) {
+	gate := NewViewBuildGate()
+	c := &CheckoutCoordinator{familyID: "family", checkoutID: "worktree", gate: gate, logger: zap.NewNop()}
+	c.noteCommitLayer(true)
+	require.Equal(t, []string{"worktree"}, gate.CommitLayers("family"))
+	c.deferCycle()
+	require.Empty(t, gate.CommitLayers("family"))
 }
 
 // Given a base whose copy waits for a commit layer, when somebody waits for

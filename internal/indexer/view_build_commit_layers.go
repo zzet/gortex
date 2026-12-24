@@ -2,13 +2,14 @@ package indexer
 
 import "slices"
 
-// commitLayerNote is one checkout whose commit layer is being built or waits
-// for the lane.
+// commitLayerNote is one checkout whose commit layer is being built, or waits
+// for the lane or for WAL headroom.
 type commitLayerNote struct{ familyID, checkoutID string }
 
-// NoteCommitLayer declares that a checkout's commit layer is being built or
-// waits for the lane, until done is called (once or more). Unlike NoteHolder it
-// needs no lane, and a build that only follows a save is never noted.
+// NoteCommitLayer declares that a checkout's commit layer is being built, or
+// waits for the lane or for WAL headroom, until done is called (once or more).
+// Unlike NoteHolder it needs no lane, and a build that only follows a save is
+// never noted.
 //
 // The copy of a family's first committed base does not start while the family
 // has such a build (ClaimedDedicatedBaseRequest.CopyHeldBy): both write for a
@@ -32,8 +33,7 @@ func (g *ViewBuildGate) NoteCommitLayer(familyID, checkoutID string) (done func(
 	}
 }
 
-// CommitLayers names the checkouts of a family whose commit layer is being
-// built or waits for the lane.
+// CommitLayers names the checkouts of a family that NoteCommitLayer noted.
 func (g *ViewBuildGate) CommitLayers(familyID string) []string {
 	if g == nil {
 		return nil
@@ -50,19 +50,16 @@ func (g *ViewBuildGate) CommitLayers(familyID string) []string {
 	return checkouts
 }
 
-// commitLayerMark is one cycle's note of its checkout's commit layer.
-type commitLayerMark struct {
-	c    *CheckoutCoordinator
-	done func()
-}
-
-// set notes that the cycle has a commit layer to build, or withdraws the note.
-func (m *commitLayerMark) set(owed bool) {
+// noteCommitLayer notes that this checkout has a commit layer to build, or
+// withdraws the note.
+func (c *CheckoutCoordinator) noteCommitLayer(owed bool) {
+	c.commitLayerMu.Lock()
+	defer c.commitLayerMu.Unlock()
 	switch {
-	case owed && m.done == nil:
-		m.done = m.c.gate.NoteCommitLayer(m.c.familyID, m.c.checkoutID)
-	case !owed && m.done != nil:
-		m.done()
-		m.done = nil
+	case owed && c.commitLayerDone == nil:
+		c.commitLayerDone = c.gate.NoteCommitLayer(c.familyID, c.checkoutID)
+	case !owed && c.commitLayerDone != nil:
+		c.commitLayerDone()
+		c.commitLayerDone = nil
 	}
 }
