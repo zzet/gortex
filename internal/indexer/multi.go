@@ -2071,6 +2071,7 @@ func (mi *MultiIndexer) newMasterResolver(useLSP bool) *resolver.Resolver {
 		return nil
 	}
 	master := resolver.New(mi.graph)
+	master.SetSinglePass(true)
 	master.SetLogger(mi.logger)
 	// The master resolve is the only pass with whole-graph evidence, so it is
 	// the one allowed to durably flag terminally-unresolved edges (permanently
