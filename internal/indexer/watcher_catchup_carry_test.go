@@ -740,6 +740,34 @@ func TestRenamingSaveKeepsTheRepositoryCoupling(t *testing.T) {
 	}
 }
 
+// A save that renames a declaration also tries the references that wait for the
+// name in other repositories. One that finds its target beside it joins no
+// repositories, but the target has a new caller. The impact answer stored for it
+// must not be given any more, although nothing links it with the saved repository.
+func TestRenamingSaveShowsTheCallerItBoundInAnotherRepository(t *testing.T) {
+	r := newInterleaveRig(t, false, map[string]string{"go.mod": "module a.test/a\n", "base.go": "package sample\nfunc Base() {}\n"},
+		map[string]string{"go.mod": "module b.test/b\n", "z.go": "package zed\nfunc Base() {}\nfunc Z() {}\n"})
+	settled := func() bool {
+		topology := reach.Topology(r.store)
+		return topology.Coupling == "ready" && topology.FrontierReads == nil
+	}
+	r.edit("base.go", "package sample\n// moved\nfunc Base() {}\n") // reads the coupling
+	require.Eventually(t, settled, 10*time.Second, time.Millisecond)
+	const callee = "other/z.go::Base"
+	dependents := func() int {
+		return analysis.AnalyzeImpactContext(t.Context(), r.store, []string{callee}, nil, nil).TotalAffected
+	}
+	// A call that an earlier pass left waiting.
+	r.store.AddBatch(nil, []*graph.Edge{{From: "other/z.go::Z", To: graph.UnresolvedMarker + "Base", Kind: graph.EdgeCalls, FilePath: "other/z.go", Line: 3}})
+	reach.BuildIndex(r.store)
+	require.Zero(t, dependents())
+
+	r.edit("base.go", "package sample\n// moved\nfunc Renamed() {}\n")
+	require.Eventually(t, settled, 10*time.Second, time.Millisecond)
+	require.Equal(t, callee, callTargetForName(t, r.store, "other/z.go", "Z"))
+	require.Equal(t, 1, dependents(), "the impact answer misses the caller that the save bound")
+}
+
 // Contract jobs read a header's rows as final, so none is accepted while the
 // repository's relations are parked. The hold that finishes them accepts it.
 func TestContractHeaderWaitsForParkedCatchup(t *testing.T) {
