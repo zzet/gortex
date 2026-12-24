@@ -148,6 +148,10 @@ func TestLastUseGivesWayToABusyStore(t *testing.T) {
 		if given, err := l.ReleaseIdleCheckouts(ctx); err != nil || len(given) != 0 {
 			t.Fatalf("minute %d: released %v (%v), want nothing: the checkout is in use", minute, given, err)
 		}
+		// A release stops the build loop first and then waits for the writer.
+		if !l.coordinatorRegistered(f.checkoutID) {
+			t.Fatalf("minute %d: the build loop was stopped, want it kept: the checkout is in use", minute)
+		}
 		if got := recorded(); got != old.Unix() {
 			t.Fatalf("minute %d: recorded use %d, want it to give way to the running write", minute, got)
 		}
