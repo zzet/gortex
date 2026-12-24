@@ -85,20 +85,11 @@ func TestResolveAll_RefreshesStalePlannerStatsBeforeAttribution(t *testing.T) {
 		"the resolve left the planner believing %d nodes over a store holding %d",
 		after.Nodes.Believed, after.Nodes.Actual)
 
-	// The resolve clears the verdict it READ, and the rules stop at the first
-	// hit, so a fixture that outgrew both relations is left owing the edges
-	// family one more boundary: each growth anchor moves only on its own
-	// family's completed pass (store_sqlite.plannerStatsBaseline). That residue
-	// is the mechanism working — what must not happen is a store that never
-	// settles, which is what this bounded loop asserts.
-	for pass := 1; after.Stale; pass++ {
-		require.Less(t, pass, 4,
-			"the store never settled: still %q after %d further boundaries", after.Reason, pass)
-		next, err := store.EnsurePlannerStatsFresh(context.Background())
-		require.NoError(t, err)
-		require.True(t, next.Refreshed,
-			"boundary %d left the store stale without refreshing it: %s", pass, next.Reason)
-		after, err = store.PlannerStatsHealth(context.Background())
-		require.NoError(t, err)
-	}
+	// The fixture outgrew both relations, and a refresh covers the nodes or the
+	// edges, so the resolve looks again after the first one. No other boundary
+	// need come before the next save.
+	require.False(t, after.Stale, "the resolve left the statistics stale: %s", after.Reason)
+	require.True(t, after.Edges.Believed*2 >= after.Edges.Actual,
+		"the resolve left the planner believing %d edges over a store holding %d",
+		after.Edges.Believed, after.Edges.Actual)
 }

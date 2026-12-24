@@ -5561,7 +5561,8 @@ func (idx *Indexer) indexCtxRaw(ctx context.Context, root string) (result *Index
 	// refresh must never queue on the store's write gate — and it does not, it
 	// try-locks per index and defers. What this boundary pays under those
 	// wider gates is bounded the same way: the pass budget, plus the one index
-	// already in flight, plus one bounded sqlite_schema reload, with the rest
+	// already in flight, plus one bounded sqlite_schema reload, for each family
+	// of indexes that is due, with the rest
 	// carried to the next boundary on the resume cursor. The two health
 	// probes, the present-index list and the stat-row set sit outside that
 	// bound — read-pool queries taking no store lock.
