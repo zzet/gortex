@@ -31,17 +31,19 @@ import (
 // without a build.
 //
 // What bounds it: only a checkout with a running coordinator asks; one build
-// lane runs one repair at a time; a layer that is refused again is given up after
-// typecheckRepairAttempts builds; and after a repair, finished or not, the daemon
-// starts no other one for typecheckRepairRest times as long as it held the lane.
+// lane runs one repair at a time; a checkout gives a layer that is refused again
+// up after typecheckRepairAttempts builds of its own; and after a repair, finished
+// or not, the daemon starts no other one for typecheckRepairRest times as long as
+// it held the lane.
 
 const (
 	// typecheckRepairQuiet is how long a checkout must have built nothing
 	// before its layer is repaired. An agent that commits and goes on editing
 	// is not made to share the lane with its own repair.
 	typecheckRepairQuiet = 30 * time.Second
-	// typecheckRepairAttempts bounds the builds of one layer that end without
-	// the type checker's rows.
+	// typecheckRepairAttempts bounds one checkout's builds of a layer that end
+	// without the type checker's rows. Checkouts that share the layer count for
+	// themselves; typecheckRepairRest bounds what they cost together.
 	typecheckRepairAttempts = 3
 	// typecheckRepairPause is the pause after the first such build. It doubles.
 	typecheckRepairPause = 5 * time.Minute
@@ -91,9 +93,11 @@ func (run *typecheckRepairRun) replaces(layer int64) bool {
 }
 
 // typecheckOwed reports whether a generation lacks the type checker's rows for a
-// reason that passes: the workspace cap refused the stage, or an edit ended it.
-// A generation with no Go provider, a tree that cannot be loaded or a stage that
-// failed would end the same way again.
+// reason that the daemon sees pass: the workspace cap refused the stage, or an
+// edit ended it. Every other reason waits for the next commit. Most would end the
+// same way again: no Go provider, a tree that cannot be loaded. One can pass, a
+// module manifest that only the working copy holds, but nothing tells the
+// checkout when, and each try would cost a build.
 func typecheckOwed(states []store_sqlite.ProducerCompleteness) bool {
 	for _, state := range states {
 		if state.Producer == string(graphview.CapSemantic) {

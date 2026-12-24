@@ -255,7 +255,9 @@ func (w *CheckoutWorkspaces) AcquireCommitted(language, root string, preempt fun
 
 // CommittedRoom reports whether AcquireCommitted would admit a pass in language
 // now. It reserves nothing: a caller about to start a build whose only purpose is
-// that pass uses it to wait for a slot instead of building to find out.
+// that pass uses it to wait for a slot instead of building to find out. It counts
+// a new entry: a committed one lives only while its pass runs, and a caller that
+// has not started its build has none.
 func (w *CheckoutWorkspaces) CommittedRoom(language string) bool {
 	if w == nil || language == "" {
 		return false
