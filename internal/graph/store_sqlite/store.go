@@ -3822,6 +3822,9 @@ func (s *Store) RepoStatsContext(ctx context.Context) (map[string]graph.GraphSta
 			_ = rows.Close()
 			return nil, err
 		}
+		if repo == "" {
+			continue // the source is missing, or belongs to no repository
+		}
 		st, ok := out[repo]
 		if !ok {
 			st = graph.GraphStats{ByKind: map[string]int{}, ByLanguage: map[string]int{}}
@@ -4008,11 +4011,21 @@ const baseRepoStatsEdgesSQL = `SELECT n.repo_prefix, COUNT(*)
 	WHERE n.repo_prefix > '' AND n.view_gen = ?
 	GROUP BY n.repo_prefix`
 
-// A small overlay should not scan all generations of the repo/kind index.
-const generationRepoStatsEdgesSQL = `SELECT n.repo_prefix, COUNT(*)
-	FROM edges e JOIN nodes n ON n.id = (SELECT text FROM symbol_ids WHERE key = e.from_key) AND n.view_gen = e.view_gen
-	WHERE n.repo_prefix <> '' AND e.view_gen = ?
-	GROUP BY n.repo_prefix`
+// A small overlay should not scan all generations of the repo/kind index. The edges
+// are counted per source first, in the order of their index, and each source is
+// looked up once by its key. That lookup is a subquery, not a join: for a joined
+// table SQLite may first fill a Bloom filter from all its rows, here every node of
+// every generation, if the statistics expect more lookups than there are nodes.
+// Edges whose source is missing, or belongs to no repository, are counted under the
+// empty name, which the readers skip.
+const generationRepoStatsEdgesSQL = `SELECT COALESCE((SELECT n.repo_prefix
+		FROM nodes n INDEXED BY ` + nodesPrimaryKeyIndexName + `
+		WHERE n.view_gen = ?1 AND n.id = (SELECT text FROM symbol_ids WHERE key = e.from_key)), ''), SUM(e.links)
+	FROM (SELECT from_key, COUNT(*) AS links
+		FROM edges INDEXED BY edges_by_from_to
+		WHERE view_gen = ?1
+		GROUP BY from_key) e
+	GROUP BY 1`
 
 func (s *Store) repoEdgeCountsStmt(ctx context.Context) *sql.Stmt {
 	// The repo-leading scan visits nodes in every generation. Use it only
@@ -4087,7 +4100,9 @@ func (s *Store) scanRepoCounts(ctx context.Context, stmt *sql.Stmt) (map[string]
 			}
 			return nil, err
 		}
-		out[repo] = n
+		if repo != "" { // what belongs to no repository is in no count
+			out[repo] = n
+		}
 	}
 	err = rows.Err()
 	_ = rows.Close()
