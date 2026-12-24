@@ -642,7 +642,7 @@ func (idx *Indexer) restubCSharpExtensionBinds(files []string) []string {
 			}
 			oldTo := e.To
 			graph.StashRestubProvenance(e)
-			e.To = graph.UnresolvedMarker + tgt.Name
+			e.To, _ = restubStubForEdge(e, tgt, graph.UnresolvedMarker+tgt.Name)
 			batch = append(batch, graph.EdgeReindex{Edge: e, OldTo: oldTo})
 		}
 	}
