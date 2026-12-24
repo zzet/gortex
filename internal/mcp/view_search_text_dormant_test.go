@@ -17,21 +17,26 @@ import (
 // restartDormant stops the stack's lifecycle and serves the same store,
 // indexer and config through a fresh lifecycle and server, the way a daemon
 // restart does. The worktree keeps its route and nothing selects it, so the
-// restarted daemon holds no coordinator for it.
-func (w *worktreeSearchStack) restartDormant(t *testing.T) *worktreeSearchStack {
+// restarted daemon holds no coordinator for it. configure adjusts the fresh
+// lifecycle's config.
+func (w *worktreeSearchStack) restartDormant(t *testing.T, configure ...func(*indexer.CheckoutLifecycleConfig)) *worktreeSearchStack {
 	t.Helper()
 	ctx := context.Background()
 	if err := w.lifecycle.Close(); err != nil {
 		t.Fatalf("stop the first lifecycle: %v", err)
 	}
 	leases := graphview.NewLeaseManager()
-	lifecycle, err := indexer.NewCheckoutLifecycle(indexer.CheckoutLifecycleConfig{
+	cfg := indexer.CheckoutLifecycleConfig{
 		MultiIndexer:  w.srv.multiIndexer,
 		ConfigManager: w.srv.configManager,
 		Graph:         w.store,
 		Logger:        zap.NewNop(),
 		ViewLeases:    leases,
-	})
+	}
+	for _, change := range configure {
+		change(&cfg)
+	}
+	lifecycle, err := indexer.NewCheckoutLifecycle(cfg)
 	if err != nil {
 		t.Fatalf("build the restarted lifecycle: %v", err)
 	}

@@ -71,8 +71,7 @@ type CheckoutTextAnswer struct {
 	// Unserved, when the search was not served, says why in a clause a
 	// refusal can append to "nothing indexes its working copy for text
 	// search". It is empty when there is nothing to add: the checkout is not
-	// one a search starts a coordinator for, or its route names no
-	// working-tree layer.
+	// one a search starts a coordinator for.
 	Unserved string
 }
 
@@ -93,6 +92,9 @@ func (l *CheckoutLifecycle) GrepCheckout(ctx context.Context, q CheckoutTextQuer
 //
 //   - No coordinator holds the checkout, and none can be brought up within
 //     the wait below, so no searcher exists for it.
+//   - Its coordinator has not looked at the files within that wait. The route
+//     may be from before a restart or a park, and files committed or saved
+//     since then would be missing from the answer without a word.
 //   - The checkout is routed, and its route names no working-tree layer. The
 //     view a caller reads in that window is the committed tree alone, and this
 //     root is free to hold edits that tree does not contain; answering would
@@ -119,14 +121,17 @@ func (l *CheckoutLifecycle) SearchCheckoutText(ctx context.Context, q CheckoutTe
 		return CheckoutTextAnswer{Served: true}, err
 	}
 	if !describes {
-		return CheckoutTextAnswer{}, nil
+		return CheckoutTextAnswer{Unserved: searchUnservedIndexing}, nil
 	}
 	// Stamped before the searcher is prepared, so the searcher limits never
 	// take a just-built index for an unused one.
 	coordinator.noteTextUse(l.clock())
 	searcher, err := coordinator.textSearcher(ctx)
 	if err == errCheckoutTextUnavailable {
-		return CheckoutTextAnswer{}, nil
+		if coordinator.lifetimeContext().Err() != nil {
+			return CheckoutTextAnswer{}, nil
+		}
+		return CheckoutTextAnswer{Unserved: searchUnservedIndexing}, nil
 	}
 	if err != nil {
 		return CheckoutTextAnswer{Served: true}, err
@@ -140,10 +145,11 @@ func (l *CheckoutLifecycle) SearchCheckoutText(ctx context.Context, q CheckoutTe
 	return CheckoutTextAnswer{Matches: searcher.Grep(q.Query, q.Limit), Served: true}, nil
 }
 
-// checkoutTextResumeWait bounds how long a text search waits for a parked
-// checkout's coordinator to come back before it reports that nothing serves
-// the checkout. Resuming an unchanged tree builds nothing (checkout_park.go),
-// so the wait normally ends well inside it.
+// checkoutTextResumeWait bounds how long a text search waits for a checkout's
+// coordinator to come up and look at the files before it reports that nothing
+// serves the checkout. For an unchanged tree that look is one git status and
+// builds nothing (settledWithoutBuild), so the wait normally ends well inside
+// it.
 const checkoutTextResumeWait = 5 * time.Second
 
 // checkoutTextResumePoll is how often that wait looks at the registry.
@@ -183,15 +189,18 @@ const checkoutTextResumePoll = 10 * time.Millisecond
 // and no park or parked record will bring one), the wait ends at once with
 // the recorded start failure instead of running out the bound.
 //
-// A coordinator that came back holding its predecessor's searcher can adopt it
-// only once its first cycle has sampled the working tree
-// (adoptCheckoutText compares that fingerprint); searched before then, the
-// snapshot would be dropped and the whole index rebuilt. So the same bound
-// also covers that first sample. Running out of it there still answers, from
-// a fresh build.
+// A coordinator serves only once the route describes files it has looked at
+// itself (textUnchecked). The route it starts with is from before a restart or
+// a park: a file committed or saved since then is not in its file list, so an
+// answer from it would miss the file without a word. The same bound covers
+// that first look, and running out of it is a refusal, never an answer from
+// the old list. The first cycle may be queued behind another worktree's
+// background build, so the search moves it forward, once. When the look takes
+// longer than the bound, only the first search waits for all of it; the ones
+// after it are refused at once until the look is done (textWaitSpent).
 func (l *CheckoutLifecycle) coordinatorForText(ctx context.Context, checkoutID string) (*CheckoutCoordinator, string) {
 	coordinator, resume, coming := l.textCoordinatorState(checkoutID)
-	if coordinator != nil && !coordinator.awaitingTextAdoption() {
+	if coordinator != nil && !coordinator.textUnchecked.Load() {
 		return coordinator, ""
 	}
 	bound, on := l.searchActivationWait()
@@ -223,8 +232,19 @@ func (l *CheckoutLifecycle) coordinatorForText(ctx context.Context, checkoutID s
 		}
 		return searchUnservedClosing
 	}
+	advanced := false
+	advance := func() {
+		if coordinator != nil && !advanced {
+			advanced = true
+			activateForTextSearch(l, checkoutID, "text search before the first look at the files")
+		}
+	}
 	switch {
 	case coordinator != nil:
+		advance()
+		if coordinator.textWaitSpent.Load() {
+			return nil, searchUnservedIndexing
+		}
 	case resume:
 		if why := kick("text search on a parked checkout"); why != "" {
 			return nil, why
@@ -238,30 +258,34 @@ func (l *CheckoutLifecycle) coordinatorForText(ctx context.Context, checkoutID s
 	defer deadline.Stop()
 	poll := time.NewTicker(checkoutTextResumePoll)
 	defer poll.Stop()
+	expired := func() string {
+		if coordinator != nil {
+			return searchUnservedIndexing
+		}
+		return searchWaitExpired(ctx, bound)
+	}
 	for {
 		select {
 		case <-ctx.Done():
-			if coordinator != nil {
-				return coordinator, ""
-			}
-			return nil, searchWaitExpired(ctx, bound)
+			return nil, expired()
 		case <-deadline.C:
 			if coordinator != nil {
-				return coordinator, ""
+				coordinator.textWaitSpent.Store(true)
 			}
-			return nil, searchWaitExpired(ctx, bound)
+			return nil, expired()
 		case <-poll.C:
 		}
 		if stop := l.searchStopInMemory(checkoutID); stop != "" {
 			return nil, stop
 		}
 		coordinator, resume, coming = l.textCoordinatorState(checkoutID)
-		if coordinator != nil && !coordinator.awaitingTextAdoption() {
+		if coordinator != nil && !coordinator.textUnchecked.Load() {
 			if stop := l.searchStopNow(ctx, checkoutID); stop != "" {
 				return nil, stop
 			}
 			return coordinator, ""
 		}
+		advance()
 		if coordinator == nil && !coming {
 			// Nothing will bring a coordinator back: a stop landed, or the
 			// activation ended without installing one. Waiting out the bound
@@ -282,10 +306,14 @@ func (l *CheckoutLifecycle) coordinatorForText(ctx context.Context, checkoutID s
 	}
 }
 
-// awaitingTextAdoption reports that this coordinator holds a predecessor's
-// searcher it cannot adopt yet, because no cycle has sampled its working tree.
-func (c *CheckoutCoordinator) awaitingTextAdoption() bool {
-	return c.textIncoming.Load() != nil && c.dirtyKey() == ""
+// noteTextLook ends the wait of coordinatorForText once out left the route
+// describing files this coordinator looked at itself. A working tree that is
+// still being built in batches does not count: the route lacks the files of
+// the batches to come.
+func (c *CheckoutCoordinator) noteTextLook(out CheckoutCycle) {
+	if out.Err == nil && (out.RebaseDeferred || out.DirtyGenerationID > 0 && out.DirtyBatchRemaining == 0) {
+		c.textUnchecked.Store(false)
+	}
 }
 
 // textCoordinatorState reads checkoutID's registered coordinator; when there

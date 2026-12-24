@@ -774,6 +774,14 @@ type CheckoutCoordinator struct {
 	// dirtyFingerprint is the working tree the last cycle sampled. It is what
 	// the checkout's text searcher is keyed by — see checkout_text_search.go.
 	dirtyFingerprint string
+	// textUnchecked is true from the start until the route describes files
+	// this coordinator has looked at itself (noteTextLook). Until then the
+	// route is what an earlier coordinator left behind, and a text search
+	// waits instead of taking its file list from it (coordinatorForText).
+	textUnchecked atomic.Bool
+	// textWaitSpent is set once a search has waited its full bound for that
+	// first look. Later searches are refused at once until the look is done.
+	textWaitSpent atomic.Bool
 
 	// textMu guards the checkout's trigram searcher and its full-build
 	// reservation. The full build itself runs outside the mutex.
@@ -1091,6 +1099,7 @@ func NewCheckoutCoordinator(cfg CheckoutCoordinatorConfig) (*CheckoutCoordinator
 		prewarm:        cfg.PrewarmRoute,
 		dirtyBarrier:   cfg.dirtyBarrier,
 	}
+	c.textUnchecked.Store(true)
 	c.contractAnalysis.Store(cfg.ContractAnalysis)
 	if parked := cfg.parked; parked != nil {
 		c.retained, c.retainedDirty, c.retainedMeta = parked.retained, parked.retainedDirty, parked.retainedMeta
@@ -2219,6 +2228,7 @@ func (c *CheckoutCoordinator) settledWithoutBuild(ctx context.Context) (Checkout
 	c.abandonSuspendedCommit(ctx, "checkout settled")
 	out.CommitGenerationID = commit.GenerationID
 	out.DirtyGenerationID = dirty.GenerationID
+	c.noteTextLook(out)
 	return out, true
 }
 
@@ -2276,6 +2286,7 @@ func recordCoordinatorCycle(out CheckoutCycle) {
 // right now.
 func (c *CheckoutCoordinator) reconcile(ctx context.Context) CheckoutCycle {
 	var out CheckoutCycle
+	defer func() { c.noteTextLook(out) }()
 	// A working-tree build confirms its inputs by its read set unless a
 	// refresh ticket waits that only a sample taken after it arrived can
 	// complete: then its prepublish fence is that sample.
@@ -2608,6 +2619,9 @@ func (c *CheckoutCoordinator) recomposeOverAdvancedBase(
 	// is routed to and apply the advance on its next use
 	// (checkout_propagation.go).
 	if !c.rebaseWantedNow() {
+		// The stack that stays describes this cycle's sample, so a search may
+		// use it, and a kept searcher is adopted by this fingerprint.
+		c.noteDirtyFingerprint(head.Fingerprint)
 		c.deferRebase(base, out)
 		return true, nil
 	}
@@ -2980,6 +2994,7 @@ func (c *CheckoutCoordinator) RehomeTo(ctx context.Context, graphID string) (out
 	attemptFrom(ctx).routed(commitGeneration, dirtyGeneration)
 	c.rememberRoutedCommit(commitGeneration)
 	c.rememberRoutedDirty(dirtyGeneration)
+	c.noteTextLook(out)
 	// Everything the cache held was built over the graph the checkout has just
 	// left, so none of it can ever be routed here again — except the layer
 	// this transition routed, which the cache may have supplied.
