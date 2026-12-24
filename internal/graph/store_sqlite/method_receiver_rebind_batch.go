@@ -172,7 +172,8 @@ func (s *Store) RebindGoMethodReceiversForFiles(filePaths []string) (changed int
 // table: each candidate row probes its edge by rowid. With edges as the outer
 // loop, SQLite scanned every edge of the store (the covering autoindex) and
 // probed the candidate table per edge — twice per save on a large store.
-// CROSS JOIN pins that loop order.
+// CROSS JOIN pins that loop order. NOT INDEXED leaves only the rowid: with the
+// statistics of a few edges, SQLite read all edges of an index per candidate.
 
 // goMethodReceiverBatchConflictDeleteSQL removes candidates whose rebound key
 // already exists as another edge.
@@ -181,7 +182,7 @@ DELETE FROM edges
 WHERE id IN (
     SELECT old.id
     FROM temp.go_receiver_rebind_candidates AS r
-    CROSS JOIN edges AS old ON old.id = r.edge_id
+    CROSS JOIN edges AS old NOT INDEXED ON old.id = r.edge_id
     WHERE EXISTS (
         SELECT 1
         FROM edges AS existing
@@ -207,7 +208,7 @@ WHERE id IN (
                    ORDER BY old.id
                ) AS duplicate_rank
         FROM temp.go_receiver_rebind_candidates AS r
-        CROSS JOIN edges AS old ON old.id = r.edge_id
+        CROSS JOIN edges AS old NOT INDEXED ON old.id = r.edge_id
     )
     WHERE duplicate_rank > 1
 )`

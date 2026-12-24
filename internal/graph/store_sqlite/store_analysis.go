@@ -577,12 +577,14 @@ func (s *Store) crossRepoCandidatesQuery(baseKinds []graph.EdgeKind, repoPrefixe
 			if !ok {
 				return "", nil, false
 			}
-			// The UNION wants ids in order. +e.id hides that edges_by_generation
-			// has them so, or the planner reads the whole generation to save
-			// sorting one file's edges. +e.kind keeps it off edges_by_kind, which
-			// is most of the table for these kinds.
+			// The index is named because the planner reads the whole generation
+			// with the statistics of a small store. For the run without the name:
+			// the UNION wants ids in order, and +e.id hides that edges_by_generation
+			// has them so, or the planner reads the generation to save sorting one
+			// file's edges. +e.kind keeps it off edges_by_kind, which is most of the
+			// table for these kinds.
 			candidateQueries = append(candidateQueries, `SELECT +e.id
-  FROM edges e
+  FROM edges e`+edgesByFileHint+`
   WHERE e.file_key IN (SELECT key FROM edge_paths WHERE text IN (SELECT CAST(value AS TEXT) FROM json_each(?)))
     AND e.view_gen = ?
     AND +e.kind IN (`+inPlaceholders(len(uniq))+`)`)
@@ -652,7 +654,7 @@ func (s *Store) crossRepoCandidates(baseKinds []graph.EdgeKind, repoPrefixes, ed
 			return nil
 		}
 	}
-	rows, err := s.db.Query(q, args...)
+	rows, err := readIndexed(q, func(query string) (*sql.Rows, error) { return s.db.Query(query, args...) })
 	if err != nil {
 		panicOnFatal(err)
 		return nil

@@ -13,12 +13,14 @@ import (
 // of it to find one kind. Entries of one kind are in edge id order.
 const edgesByKindHint = ` INDEXED BY ` + edgesByKindIndexName
 
-// edgesByToHint and edgesByFileHint name the index that finds edges by target or
-// by file, in the statements of a save that need no column outside
-// edges_by_from_line_kind. That index holds the whole identity of an edge, so
-// after the statistics were measured in a small store the planner reads every
-// edge of the generation there, however large the store has grown.
+// edgesByFromHint, edgesByToHint and edgesByFileHint name the index that finds
+// edges by source, target or file, in the statements of a save. After the
+// statistics were measured in a small store the planner otherwise reads every
+// edge, however large the store has grown: the generation in
+// edges_by_from_line_kind, which holds the whole identity of an edge, or in
+// edges_by_generation, or the table itself.
 const (
+	edgesByFromHint = ` INDEXED BY edges_by_from_line_kind`
 	edgesByToHint   = ` INDEXED BY edges_by_to`
 	edgesByFileHint = ` INDEXED BY ` + edgesByFileIndexName
 )

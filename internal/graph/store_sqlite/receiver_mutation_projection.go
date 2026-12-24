@@ -234,7 +234,9 @@ LIMIT ?`, s.db.Prepare)
 // list once per edge of the generation — O(edges x candidates) per page, which
 // on a multi-repository store kept one scan running for most of an hour. The
 // order is fixed by the keyword, not by sqlite_stat1, so it holds under any
-// statistics (TestReceiverMutationCallScanPlanLock).
+// statistics (TestReceiverMutationCallScanPlanLock). NOT INDEXED leaves only the
+// rowid: with the statistics of two edges the planner read the generation once
+// per id.
 const receiverMutationCallRowsSQL = `
 WITH requested(id) AS (
     SELECT CAST(value AS INTEGER) FROM json_each(?)
@@ -242,7 +244,7 @@ WITH requested(id) AS (
 SELECT e.id, ` + qualifiedFromText + `, ` + qualifiedToText + `, ` + qualifiedFileText + `, e.line,
        target.kind, target.name, target.meta
 FROM requested AS r
-CROSS JOIN edges AS e ON e.id = r.id AND e.view_gen = ?
+CROSS JOIN edges AS e NOT INDEXED ON e.id = r.id AND e.view_gen = ?
 LEFT JOIN nodes AS target ON target.id = (SELECT text FROM symbol_ids WHERE key = e.to_key) AND target.view_gen = e.view_gen
 ORDER BY e.id`
 
