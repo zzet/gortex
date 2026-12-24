@@ -147,3 +147,37 @@ func TestNamedCallsFirstMovesOnlyTheLinksOfOneRow(t *testing.T) {
 		})
 	}
 }
+
+// A write of the guard that is refused is repeated by the next pass. It takes
+// back the same guesses then, and no others.
+func TestRepeatedGuardWriteLeavesARowThatAnotherCallHolds(t *testing.T) {
+	const (
+		caller = "pkg/a/a.go::Caller"
+		target = "pkg/b/b.go::Target"
+	)
+	for scope, resolve := range map[string]func(r *Resolver){
+		"whole":        func(r *Resolver) { r.ResolveAll() },
+		"caller saved": func(r *Resolver) { r.ResolveFilesAndIncoming([]string{"pkg/a/a.go"}) },
+	} {
+		t.Run(scope, func(t *testing.T) {
+			store := openRefusingReindexStore(t)
+			store.refuseFunc = refuseOnceMatching(batchHasGuardRevert(caller))
+			guardFixture(t, store, &graph.Edge{From: caller, To: "unresolved::Target", Kind: graph.EdgeCalls, FilePath: "pkg/a/a.go", Line: 5})
+			store.AddBatch(nil, []*graph.Edge{
+				{From: caller, To: "unresolved::extern::example.org/pkg/b::Target", Kind: graph.EdgeCalls, FilePath: "pkg/a/a.go", Line: 5},
+				{From: caller, To: "unresolved::Target", Kind: graph.EdgeCalls, FilePath: "pkg/a/a.go", Line: 7},
+			})
+			r := scopedResolver(t, store)
+			resolve(r)
+			require.Equal(t, 1, store.refused)
+			resolve(r)
+			var lines []int
+			for _, edge := range store.GetOutEdges(caller) {
+				if edge.Kind == graph.EdgeCalls && edge.To == target {
+					lines = append(lines, edge.Line)
+				}
+			}
+			assert.Equal(t, []int{5}, lines, "the guess on line 7 is taken back, the call on line 5 stays")
+		})
+	}
+}
