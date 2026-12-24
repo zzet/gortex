@@ -223,8 +223,14 @@ func (s *pdfStreamScan) token() (int, string) {
 	case '(':
 		s.literalString()
 		return pdfTokValue, ""
-	case '[', ']', '{', '}':
-		return pdfTokKeyword, string(c)
+	case '[':
+		return pdfTokKeyword, "["
+	case ']':
+		return pdfTokKeyword, "]"
+	case '{':
+		return pdfTokKeyword, "{"
+	case '}':
+		return pdfTokKeyword, "}"
 	case '/':
 		s.name()
 		return pdfTokName, ""
