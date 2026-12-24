@@ -27,7 +27,9 @@ import (
 var pageCacheGlobals sqlite3.TPCacheGlobal
 
 // A cache keeps the group it was created with, so this has to run before the
-// program opens its first connection.
+// program opens its first connection. It initializes SQLite, after which
+// sqlite3_config, and with it the driver's RegisterPageCache, returns
+// SQLITE_MISUSE: a caller that needs either must run before this init.
 func init() {
 	if err := separatePageCaches(); err != nil {
 		log.Printf("sqliteconn: WARN SQLite connections share one page cache: %v", err)
@@ -41,7 +43,8 @@ func separatePageCaches() error {
 		return errors.New("sqlite3_initialize failed")
 	}
 	// SQLite just set this flag. A zero means the driver renamed its variable
-	// and the linkname above no longer reaches it.
+	// and the linkname above no longer reaches it, which also fails
+	// TestConnectionsKeepTheirOwnPages.
 	if pageCacheGlobals.FisInit != 1 {
 		return errors.New("the driver's page cache state moved")
 	}
@@ -59,7 +62,7 @@ func separatePageCaches() error {
 // a mutex on every SQLite allocation for the life of the process. The page
 // cache keeps its own counter regardless: with no SQLITE_CONFIG_PAGECACHE
 // buffer every page is an "overflow" allocation, counted under the page-cache
-// mutex. Only each cache's small initial bulk block (20 pages) escapes it.
+// mutex.
 func PageCacheBytes() (current, peak int64) {
 	tls := libc.NewTLS()
 	defer tls.Close()

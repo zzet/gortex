@@ -64,7 +64,7 @@ func (s *Store) previewRankDB() (*sql.DB, bool, error) {
 	if p.db == nil {
 		// Reuse the reader DSN (mode=ro, busy_timeout, cache_size, mmap_size)
 		// with temp_store swapped from MEMORY to FILE so corpus-sized sorts
-		// spill to disk while keeping the shared reader cache and mmap window.
+		// spill to disk while keeping the readers' cache size and mmap window.
 		connector, err := newSQLiteStoreConnector(sqlitePreviewRankDSN(s.dbPath))
 		if err != nil {
 			return nil, false, err
