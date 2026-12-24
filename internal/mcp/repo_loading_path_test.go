@@ -75,7 +75,14 @@ func TestReadFile_AbsolutePathDuringWarmup(t *testing.T) {
 	requireRefused(inOutside)
 	requireRefused(filepath.Dir(primary))
 
+	// Worktree builds wait for the end of warmup, not for a queryable graph.
 	srv.PublishReadiness("ready", true, nil)
-	requireRefused(inLinked)
+	requireLoading(inLinked)
 	requireRefused(inOutside)
+
+	for _, terminal := range []string{"enrichment_complete", "warmup_incomplete"} {
+		srv.PublishReadiness(terminal, true, nil)
+		requireRefused(inLinked)
+		requireRefused(inOutside)
+	}
 }

@@ -663,7 +663,7 @@ func (s *Server) pathRepoStillLoading(path string) bool {
 	if pathkey.HasPathPrefix(rec.Root, path) && !pathkey.EqualPaths(rec.Root, path) {
 		return false
 	}
-	return rec.State.Loading() || rec.State.Ready() && s.warmupSnapshot().warming()
+	return rec.State.Loading() || rec.State.Ready() && s.warmupSnapshot().enrichmentIncomplete()
 }
 
 func repoLoadingPathError(requestedPath string) error {
