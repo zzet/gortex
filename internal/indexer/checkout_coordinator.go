@@ -3690,7 +3690,15 @@ func (c *CheckoutCoordinator) resolveCommitLayerWithBudget(
 		}
 	}()
 	if c.commitStopped {
-		defer holdCommitBuild(ctx)()
+		release := holdCommitBuild(ctx)
+		defer func() {
+			// A build declined over a parent goes on over the base in the same
+			// cycle (reconcile). A mutation that waits must not stop it between
+			// the two, or a stream of saves would never let one finish.
+			if !errors.Is(err, errClosureTruncated) {
+				release()
+			}
+		}()
 		if err := ctx.Err(); err != nil {
 			return 0, false, err
 		}

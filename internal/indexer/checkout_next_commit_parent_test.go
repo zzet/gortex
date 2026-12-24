@@ -511,10 +511,13 @@ func requireParentRefusal(t *testing.T, logs *observer.ObservedLogs, layer int64
 	t.Fatalf("no record says layer %d was refused for %q: %+v", layer, reason, logs.All())
 }
 
-// The closure over a parent can be wider than the one over the base: here the
-// commit undoes one hub and changes another, so both hubs' callers count. The
-// build falls back to the base, where the closure fits, and stays complete.
-func TestNextCommitWithATruncatedClosureFallsBackToTheBase(t *testing.T) {
+// newTruncatedParentCheckout routes the first commit of a checkout and leaves
+// HEAD at a second one that is not built yet. The closure over a parent can be
+// wider than the one over the base: the second commit undoes one hub and changes
+// another, so over the first commit both hubs' callers count and the closure is
+// cut short, while over the base it fits.
+func newTruncatedParentCheckout(t *testing.T) (f *parityFixture, c *CheckoutCoordinator, first store_sqlite.ViewGeneration) {
+	t.Helper()
 	tree := map[string]string{
 		"go.mod":  "module example.invalid/nextclosure\n\ngo 1.24\n",
 		"hub1.go": "package sym\n\nfunc Hub1(x int) int { return x }\n",
@@ -526,29 +529,39 @@ func TestNextCommitWithATruncatedClosureFallsBackToTheBase(t *testing.T) {
 	}
 	cfg := config.Default().Index
 	cfg.AffectedByReresolveMax = 10
-	f := newParityFixture(t, tree, cfg)
+	f = newParityFixture(t, tree, cfg)
 	c, root := f.addCheckout(t, "alpha")
-	commit := func(message string) store_sqlite.ViewGeneration {
+	commit := func(message string) {
 		t.Helper()
 		builderGit(t, root, "add", "-A")
 		builderGit(t, root, "commit", "-m", message)
-		if out := c.reconcile(t.Context()); out.Err != nil || !out.CommitBuilt {
-			t.Fatalf("%s: %+v", message, out)
-		}
-		row, _ := f.generation(f.routeOf(t, c.checkoutID).CommitGenerationID)
-		return row
 	}
 	for i := range 20 {
 		parityWriteFile(t, root, fmt.Sprintf("b%02d.go", i), fmt.Sprintf("package sym\n\nfunc B%02d() int { return %d }\n", i, i))
 	}
 	parityWriteFile(t, root, "hub1.go", "package sym\n\nfunc Hub1(x, y int) int { return x + y }\n")
-	first := commit("the first hub")
+	commit("the first hub")
+	if out := c.reconcile(t.Context()); out.Err != nil || !out.CommitBuilt {
+		t.Fatalf("the first hub: %+v", out)
+	}
+	first, _ = f.generation(f.routeOf(t, c.checkoutID).CommitGenerationID)
+	parityWriteFile(t, root, "hub1.go", tree["hub1.go"])
+	parityWriteFile(t, root, "hub2.go", "package sym\n\nfunc Hub2(x, y int) int { return x + y }\n")
+	commit("the second hub instead")
+	return f, c, first
+}
+
+// A build whose closure over the parent is cut short falls back to the base,
+// where the closure fits, and stays complete.
+func TestNextCommitWithATruncatedClosureFallsBackToTheBase(t *testing.T) {
+	f, c, first := newTruncatedParentCheckout(t)
 	core, logs := observer.New(zapcore.InfoLevel)
 	c.logger = zap.New(core)
 	held := f.leases.Held()
-	parityWriteFile(t, root, "hub1.go", tree["hub1.go"])
-	parityWriteFile(t, root, "hub2.go", "package sym\n\nfunc Hub2(x, y int) int { return x + y }\n")
-	second := commit("the second hub instead")
+	if out := c.reconcile(t.Context()); out.Err != nil || !out.CommitBuilt {
+		t.Fatalf("the second hub instead: %+v", out)
+	}
+	second, _ := f.generation(f.routeOf(t, c.checkoutID).CommitGenerationID)
 	if second.BaseGenerationID != f.anchor || c.PinnedBaseGeneration() != 0 {
 		t.Fatalf("built over %d with pin %d, want the base %d", second.BaseGenerationID, c.PinnedBaseGeneration(), f.anchor)
 	}
@@ -564,6 +577,54 @@ func TestNextCommitWithATruncatedClosureFallsBackToTheBase(t *testing.T) {
 	}
 	if out := c.reconcile(t.Context()); out.Err != nil || out.CommitBuilt || out.DirtyBuilt {
 		t.Fatalf("the fallback did not settle: %+v", out)
+	}
+}
+
+// A save may stop one commit build and then waits for the next one. The attempt
+// over a parent and its fallback to the base are one build in that sense: a save
+// that arrives while the closure over the parent is planned must not stop the
+// fallback, or a stream of saves would leave the commit unbuilt.
+func TestASaveWaitsForTheFallbackOfADeclinedParent(t *testing.T) {
+	f, c, first := newTruncatedParentCheckout(t)
+	saves := 0
+	save := func() {
+		saves++
+		_, _ = c.acquirePhysicalDemand()
+		c.decrementByteDemand()
+	}
+	cycle := func() CheckoutCycle {
+		t.Helper()
+		ctx, finish, admitted := c.beginByteMutationAttempt(t.Context())
+		if !admitted {
+			t.Fatal("the cycle was not admitted")
+		}
+		defer finish()
+		return c.reconcile(ctx)
+	}
+	c.builder.commitStageReached = func(_ context.Context, stage commitBuildStage) {
+		if stage == commitStagePassDone {
+			save()
+		}
+	}
+	if out := cycle(); saves != 1 || !errors.Is(out.Err, context.Canceled) {
+		t.Fatalf("%d saves did not stop the first build: %+v", saves, out)
+	}
+
+	c.builder.commitStageReached = nil
+	core, _ := observer.New(zapcore.DebugLevel)
+	c.builder.Logger = zap.New(core, zap.Hooks(func(entry zapcore.Entry) error {
+		if entry.Message == "indexer: sparse generation closure truncated (declined before write)" {
+			save()
+		}
+		return nil
+	}))
+	out := cycle()
+	if saves != 2 {
+		t.Fatalf("%d saves, want the second one while the closure over the parent is planned", saves)
+	}
+	row, _ := f.generation(f.routeOf(t, c.checkoutID).CommitGenerationID)
+	if row.GenerationID == first.GenerationID || row.BaseGenerationID != f.anchor {
+		t.Fatalf("the save stopped a second build in a row: %+v", out)
 	}
 }
 
