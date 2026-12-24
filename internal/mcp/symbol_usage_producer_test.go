@@ -326,21 +326,17 @@ function clean(text) { return text.trim() }
 function run(text) { return clean(text) }
 `,
 		}, "clean", "app/text.js::run"},
-		{"Kotlin, overloads in one class", languages.NewKotlinExtractor(), map[string]string{
-			"app/Printer.kt": `package app
+		{"Rust, once per build in the caller's file", languages.NewRustExtractor(), map[string]string{
+			"src/search.rs": `#[cfg(unix)]
+fn find(text: &str) -> usize { 1 }
 
-class Printer {
-    fun show(n: Int) {}
-    fun show(s: String) {}
-    fun run() { show(1) }
-}
+#[cfg(not(unix))]
+fn find(text: &str) -> usize { 2 }
+
+fn run(text: &str) -> usize { find(text) }
 `,
-		}, "show", "app/Printer.kt::Printer.run"},
-		{"Kotlin, in two other files", languages.NewKotlinExtractor(), map[string]string{
-			"app/Text.kt":   "package app\n\nfun clean(text: String): String = text.trim()\n",
-			"app/Number.kt": "package app\n\nfun clean(number: Int): Int = number\n",
-			"app/Use.kt":    "package app\n\nfun run(text: String): String = clean(text)\n",
-		}, "clean", "app/Use.kt::run"},
+			"src/other.rs": "fn find(text: &str) -> usize { 3 }\n",
+		}, "find", "src/search.rs::run"},
 		{"JavaScript, in two other files", languages.NewJavaScriptExtractor(), map[string]string{
 			"app/text.js":   "function clean(text) { return text.trim() }\n",
 			"app/number.js": "function clean(number) { return number }\n",

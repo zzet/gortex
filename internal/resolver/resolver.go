@@ -6549,8 +6549,10 @@ func (r *Resolver) resolveFunctionCall(e *graph.Edge, funcName string, stats *Re
 		}
 	}
 	// Sibling Rust files are distinct modules. A named import also
-	// outranks a single unrelated function in a neighbouring file.
-	if rustBare && sameFileCount != 1 && (len(candidates) > 1 || r.rustImportedName(e.FilePath, funcName)) {
+	// outranks a single unrelated function in a neighbouring file. Several
+	// functions in the caller's own file, for example one per #[cfg], are an
+	// open pick like in any other language.
+	if rustBare && sameFileCount == 0 && (len(candidates) > 1 || r.rustImportedName(e.FilePath, funcName)) {
 		stats.Unresolved++
 		return
 	}
