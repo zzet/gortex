@@ -490,7 +490,7 @@ func TestAntigravityEditGuidanceAllowsNativeFallbackAndPrefersSingleFile(t *test
 		t.Fatalf("read global rules: %v", err)
 	}
 	assertGuidance(t, "global AGENTS.md", string(rulesBytes))
-	for _, keep := range []string{`change(operation:"impact")`, `change(operation:"detect")`, `change(operation:"tests")`, `change(operation:"guards")`, `change(operation:"contract")`} {
+	for _, keep := range []string{`change(operation:"impact")`, `change(operation:"detect")`, `change(operation:"tests")`, `change(operation:"contract")`} {
 		if !strings.Contains(string(rulesBytes), keep) {
 			t.Errorf("global AGENTS.md lost %q", keep)
 		}

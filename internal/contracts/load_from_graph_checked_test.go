@@ -152,3 +152,21 @@ func TestCheckedContractRegistryEdgeOnlyPhysicalGeneration(t *testing.T) {
 	require.ErrorIs(t, err, graph.ErrContractProjectionIncomplete)
 	require.Nil(t, reg)
 }
+
+// An ownership edge whose contract node is gone refuses the whole load. The
+// refusal names that edge with its file and repository.
+func TestCheckedContractRegistryNamesTheEdgeWithoutAContract(t *testing.T) {
+	store := openContractLoaderSQLite(t)
+	kept := ownerLoaderRecord("repo", "workspace", "provider", "repo/a.go", "repo/a.go::serve")
+	gone := ownerLoaderRecord("repo", "workspace", "consumer", "repo/client.go", "repo/client.go::call")
+	gone.ID = "http::GET::/gone"
+	keptSource, keptEdge := ownerLoaderSourceAndEdge(kept, true)
+	goneSource, goneEdge := ownerLoaderSourceAndEdge(gone, true)
+	store.AddBatch([]*graph.Node{keptSource, goneSource, ownerLoaderNode(kept, "contract_owner_record")}, []*graph.Edge{keptEdge, goneEdge})
+	reg, err := contracts.LoadRegistryFromGraphChecked(t.Context(), store, contracts.RegistryLoadOptions{RepoPrefix: "repo"})
+	require.ErrorIs(t, err, graph.ErrContractProjectionIncomplete)
+	require.NotErrorIs(t, err, graph.ErrContractOwnerSourceMissing, "a missing contract is not a moved owner")
+	require.EqualError(t, err, graph.ErrContractProjectionIncomplete.Error()+
+		`: 1 of 2 ownership edges have no contract node, for example the consumes edge from "repo/client.go::call" to "http::GET::/gone" in file "repo/client.go" of repository "repo"`)
+	require.Nil(t, reg)
+}

@@ -118,8 +118,12 @@ func TestCheckoutPhysicalBatchWaitForACoordinatorIsBounded(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), 300*time.Millisecond)
 	defer cancel()
+	started := time.Now()
 	_, err = l.BeginCheckoutPhysicalBatch(ctx, f.checkoutID, f.worktree, checkout.Incarnation)
 	if !errors.Is(err, ErrCheckoutMutationBusy) || !strings.Contains(err.Error(), "retry after activation") {
 		t.Fatalf("a batch with no coordinator returned %v, want a retryable refusal", err)
+	}
+	if waited := time.Since(started); waited > testTimingSlack(5*time.Second) {
+		t.Fatalf("the refusal took %s; the caller's deadline was 300ms", waited)
 	}
 }

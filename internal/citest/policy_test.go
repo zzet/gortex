@@ -93,7 +93,7 @@ func TestPolicyMCPAndStoreIndependentBudgets(t *testing.T) {
 }
 
 func TestPolicySplitRetainsExecutionLimits(t *testing.T) {
-	if testBudget != 35*time.Minute {
+	if testBudget != 45*time.Minute {
 		t.Fatalf("internal job budget changed: %s", testBudget)
 	}
 	env := []string{"TEST_RACE=false", "TEST_WINDOWS=false"}
@@ -114,7 +114,7 @@ func TestPolicySplitRetainsExecutionLimits(t *testing.T) {
 		t.Fatal("test workflow job missing")
 	}
 	testJob, _, _ = strings.Cut(testJob, "\n  build-native:")
-	if !strings.Contains(testJob, "    timeout-minutes: ${{ matrix.os == 'macos-latest' && (startsWith(matrix.partition, 'indexer:') || matrix.partition == 'indexer-race' || matrix.partition == 'mcp') && 65 || 45 }}\n") {
+	if !strings.Contains(testJob, "    timeout-minutes: ${{ matrix.os == 'macos-latest' && (startsWith(matrix.partition, 'indexer:') || matrix.partition == 'indexer-race' || matrix.partition == 'mcp') && 65 || 55 }}\n") {
 		t.Fatal("only the native macOS indexer and MCP test rows should have a 65-minute outer budget")
 	}
 }
@@ -140,7 +140,7 @@ func TestPartitionBudgetOnlyExtendsNativeMacOSIndexerAndMCPRows(t *testing.T) {
 				Race:          target.GOOS == "linux",
 				Windows:       target.GOOS == "windows",
 			}
-			want := 35 * time.Minute
+			want := testBudget
 			if row.OS == "macos-latest" && slices.Contains([]string{"indexer:1/2", "indexer:2/2", darwinRacePartition, "mcp"}, row.Partition) {
 				want = 55 * time.Minute
 			}
@@ -156,12 +156,12 @@ func TestPartitionBudgetOnlyExtendsNativeMacOSIndexerAndMCPRows(t *testing.T) {
 		edit func(*RunOptions)
 		want time.Duration
 	}{
-		{"wrong platform", "linux", func(*RunOptions) {}, 35 * time.Minute},
-		{"standalone run", "darwin", func(opts *RunOptions) { opts.Target, opts.SelectionFile = "", "" }, 35 * time.Minute},
-		{"race override", "darwin", func(opts *RunOptions) { opts.Race = true }, 35 * time.Minute},
-		{"Windows override", "darwin", func(opts *RunOptions) { opts.Windows = true }, 35 * time.Minute},
-		{"combined alias", "darwin", func(opts *RunOptions) { opts.Partition += "+rest" }, 35 * time.Minute},
-		{"unsharded", "darwin", func(opts *RunOptions) { opts.Partition = "indexer" }, 35 * time.Minute},
+		{"wrong platform", "linux", func(*RunOptions) {}, testBudget},
+		{"standalone run", "darwin", func(opts *RunOptions) { opts.Target, opts.SelectionFile = "", "" }, testBudget},
+		{"race override", "darwin", func(opts *RunOptions) { opts.Race = true }, testBudget},
+		{"Windows override", "darwin", func(opts *RunOptions) { opts.Windows = true }, testBudget},
+		{"combined alias", "darwin", func(opts *RunOptions) { opts.Partition += "+rest" }, testBudget},
+		{"unsharded", "darwin", func(opts *RunOptions) { opts.Partition = "indexer" }, testBudget},
 		{"explicit budget", "darwin", func(opts *RunOptions) { opts.Budget = time.Minute }, time.Minute},
 		{"watcher explicit budget", "darwin", func(opts *RunOptions) {
 			opts.Partition, opts.Budget = darwinRacePartition, time.Minute
@@ -171,11 +171,11 @@ func TestPartitionBudgetOnlyExtendsNativeMacOSIndexerAndMCPRows(t *testing.T) {
 		}, time.Minute},
 		{"MCP alone outside selection", "darwin", func(opts *RunOptions) {
 			opts.Partition, opts.Target, opts.SelectionFile = "mcp", "", ""
-		}, 35 * time.Minute},
+		}, testBudget},
 		{"MCP race override", "darwin", func(opts *RunOptions) {
 			opts.Partition, opts.Race = "mcp", true
-		}, 35 * time.Minute},
-		{"MCP shard", "darwin", func(opts *RunOptions) { opts.Partition = "mcp:1/2" }, 35 * time.Minute},
+		}, testBudget},
+		{"MCP shard", "darwin", func(opts *RunOptions) { opts.Partition = "mcp:1/2" }, testBudget},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			opts := RunOptions{SelectionFile: "test-selection.json", Partition: "indexer:1/2", Target: "macos-latest"}

@@ -867,6 +867,9 @@ func TestTruncateReclaimedFileDefersWhenCheckpointLeavesFileUnshrunk(t *testing.
 			t.Fatal(err)
 		}
 		t.Cleanup(func() { _ = s.Close() })
+		// A background worker still reading the store it just opened makes
+		// truncateReclaimedFile defer before it reaches the checkpoint.
+		stopStoreBackgroundReaders(s)
 		if got := fileSize(t, path); got != oversized {
 			t.Fatalf("fixture physical size = %d, want %d", got, oversized)
 		}
@@ -885,7 +888,7 @@ func TestTruncateReclaimedFileDefersWhenCheckpointLeavesFileUnshrunk(t *testing.
 			return s.truncateReclaimedFile(ctx, runCtx)
 		})
 		if checkpointCalls != 1 {
-			t.Fatalf("checkpoint calls = %d, want 1", checkpointCalls)
+			t.Fatalf("checkpoint calls = %d, want 1 (err=%v)", checkpointCalls, err)
 		}
 		if !errors.Is(err, ErrMaintenanceBusy) {
 			t.Fatalf("truncateReclaimedFile with unchanged file size = %v, want ErrMaintenanceBusy", err)

@@ -12,6 +12,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -53,6 +54,7 @@ var errPathAmbiguousCheckout = errors.New("path exists in more than one active c
 //   - absolute paths (still confined: refused if outside every repo root)
 //   - repo-prefixed paths (e.g. "gortex/internal/foo.go" in multi-repo mode)
 //   - repo-prefixed paths into a sibling linked worktree, read from the session directory
+//   - unambiguous paths starting with a tracked folder in the session directory
 //   - paths relative to the single indexer's root (single-repo mode only)
 //
 // Returns the absolute path, the repo-relative form for session
@@ -150,6 +152,9 @@ func (s *Server) resolveFilePath(ctx context.Context, rawPath string) (absPath, 
 				}
 				inferredRepos = filePathRepoScope{s.multiIndexer, prefixes}
 			}
+			if abs, rel, ok, err := s.workspaceFolderPath(ctx, inferredRepos, rawPath); ok {
+				return abs, rel, err
+			}
 			if soleRepo, root, ok := soleTrackedRepo(inferredRepos); ok {
 				abs := filepath.Clean(filepath.Join(root, rawPath))
 				if !pathContainedIn(abs, root) {
@@ -219,6 +224,78 @@ func (s *Server) resolveFilePath(ctx context.Context, rawPath string) (absPath, 
 	}
 
 	return "", "", fmt.Errorf("%w: no indexer is attached and path %q is not absolute", errPathUnresolved, rawPath)
+}
+
+// workspaceFolderPath reads an unprefixed path from the session directory, where a folder can differ from its graph name (.config, app-config).
+func (s *Server) workspaceFolderPath(ctx context.Context, repos multiRepoLookup, rawPath string) (abs, rel string, ok bool, err error) {
+	cwd := SessionCWDFromContext(ctx)
+	if requestReadsCommittedTree(ctx) || !filepath.IsAbs(cwd) || !filepath.IsLocal(rawPath) {
+		return "", "", false, nil
+	}
+	first, suffix, separated := strings.Cut(filepath.ToSlash(filepath.Clean(rawPath)), "/")
+	if !separated {
+		return "", "", false, nil
+	}
+	folder := ""
+	for _, prefix := range repos.RepoPrefixes() {
+		r, found := repos.RepoRoot(prefix)
+		if !found || !pathkey.EqualPaths(filepath.Base(r), first) {
+			continue
+		}
+		dir := filepath.Dir(r)
+		if dir != cwd && !pathkey.EqualPaths(pathkey.CanonicalExistingRoot(dir), pathkey.CanonicalExistingRoot(cwd)) {
+			continue
+		}
+		if folder != "" {
+			return "", "", true, fmt.Errorf("%w: folder %q matches multiple repositories; use a repo prefix or an absolute path", errPathUnresolved, first)
+		}
+		folder = r
+	}
+	if folder == "" {
+		return "", "", false, nil
+	}
+	literal := filepath.Join(folder, suffix)
+	repo := s.multiIndexer.RepoForFile(literal)
+	if repo == "" || !slices.Contains(repos.RepoPrefixes(), repo) {
+		return "", "", false, nil
+	}
+	root, found := repos.RepoRoot(repo)
+	if !found || !pathContainedIn(root, folder) || !pathContainedIn(literal, root) {
+		return "", "", false, nil
+	}
+	exists := func(p string) bool {
+		_, err := os.Lstat(p)
+		return err == nil
+	}
+	literalExists := exists(literal)
+	ambiguous := ""
+	for _, prefix := range repos.RepoPrefixes() {
+		otherRoot, found := repos.RepoRoot(prefix)
+		other := filepath.Join(otherRoot, rawPath)
+		if !found || other == literal {
+			continue
+		}
+		otherExists := exists(other)
+		if otherExists && !literalExists {
+			return "", "", false, nil
+		}
+		// An existing alias file must never turn a package write into an overwrite.
+		if otherExists || isDir(filepath.Join(otherRoot, first)) {
+			ambiguous = other
+		}
+	}
+	if ambiguous != "" {
+		return "", "", true, fmt.Errorf("%w: path %q can mean %q or %q; use a repo prefix or an absolute path",
+			errPathUnresolved, rawPath, literal, ambiguous)
+	}
+	abs, err = s.checkoutRootedPath(ctx, literal, root, repo, true)
+	if err != nil {
+		return "", "", true, err
+	}
+	if abs != literal {
+		return "", "", true, fmt.Errorf("%w: %q would switch from %q to %q", errPathAmbiguousCheckout, rawPath, literal, abs)
+	}
+	return abs, s.repoRelative(literal), true, nil
 }
 
 // siblingCheckoutPath picks the sibling linked worktree a session-relative prefixed path enters, by folder, not by file existence.

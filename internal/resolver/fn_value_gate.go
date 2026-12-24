@@ -392,8 +392,13 @@ func findNodesByNameMemo(g graph.Store, name string, memo map[string][]*graph.No
 // definition's translation unit isn't indexed), and then under the same
 // unique-or-drop rule.
 func uniqueFnValueMatchMemo(g graph.Store, name string, exclude func(*graph.Node) bool, memo map[string][]*graph.Node) string {
+	return uniqueDefinition(findNodesByNameMemo(g, name, memo), exclude)
+}
+
+// uniqueDefinition is the scan of uniqueFnValueMatchMemo over given nodes.
+func uniqueDefinition(nodes []*graph.Node, exclude func(*graph.Node) bool) string {
 	def, proto := "", ""
-	for _, n := range findNodesByNameMemo(g, name, memo) {
+	for _, n := range nodes {
 		if n == nil {
 			continue
 		}
