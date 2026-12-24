@@ -86,26 +86,47 @@ func (spaces) Read(p []byte) (int, error) {
 
 // The scan runs over every content stream of every indexed PDF, so its own
 // cost on a normal page has to stay small.
-func TestPDFInterpretEndsIsCheapOnALargeNormalPage(t *testing.T) {
-	if testing.Short() {
-		t.Skip("timing check skipped under -short")
-	}
-	size, limit := 5<<20, time.Second
-	if raceDetectorOn {
-		// The race detector slows every byte about tenfold, so a smaller
-		// page keeps the same check.
-		size, limit = 1<<20, 2*time.Second
-	}
+// pdfNormalPage repeats ordinary page content up to size bytes.
+func pdfNormalPage(size int) string {
 	var b strings.Builder
 	for b.Len() < size {
 		b.WriteString("BT /F1 10 Tf 72 700 Td [(Hello) -250 (world)] TJ (and more) Tj ET 0.5 0 0 RG 10 10 m 20 20 l S\n")
 	}
-	content := b.String()
+	return b.String()
+}
+
+// pdfScanMaxAllocs bounds the allocations of one scan. The scan allocates its
+// reader, the reader's buffer, its own state and a few slice growths, about
+// ten in all, whatever the size of the stream; work per token would show as
+// some hundred thousand on the 1 MiB page below.
+const pdfScanMaxAllocs = 40
+
+// TestPDFInterpretEndsDoesNoWorkPerToken checks the cost of the scan through
+// its allocations, which do not depend on the speed of the machine.
+func TestPDFInterpretEndsDoesNoWorkPerToken(t *testing.T) {
+	content := pdfNormalPage(1 << 20)
+	allocs := testing.AllocsPerRun(3, func() {
+		if !pdfInterpretEnds(strings.NewReader(content)) {
+			t.Fatal("a normal page ends")
+		}
+	})
+	t.Logf("%v allocations to scan %d bytes", allocs, len(content))
+	require.LessOrEqual(t, allocs, float64(pdfScanMaxAllocs))
+}
+
+// TestPDFInterpretEndsIsCheapOnALargeNormalPage guards against a scan that
+// grows faster than its input, and nothing finer: the limit leaves room for a
+// slow machine. The race detector slows every byte too much for a time limit.
+func TestPDFInterpretEndsIsCheapOnALargeNormalPage(t *testing.T) {
+	if testing.Short() || raceDetectorOn {
+		t.Skip("timing check skipped under -short and the race detector")
+	}
+	content := pdfNormalPage(5 << 20)
 	start := time.Now()
 	require.True(t, pdfInterpretEnds(strings.NewReader(content)))
 	took := time.Since(start)
 	t.Logf("scanned %d bytes in %v", len(content), took)
-	require.Less(t, took, limit)
+	require.Less(t, took, 5*time.Second)
 }
 
 func TestPDFInterpretEndsBoundsTheBytesRead(t *testing.T) {
