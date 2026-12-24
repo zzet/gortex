@@ -261,3 +261,43 @@ func TestResolveMemberByType(t *testing.T) {
 	assert.Equal(t, "a::Bar.m", resolveMemberByType(g, "Bar", "m"))
 	assert.Equal(t, "", resolveMemberByType(g, "Baz", "m"), "unknown type does not bind")
 }
+
+func TestCallbackGateKeepsCompilerReference(t *testing.T) {
+	for name, store := range map[string]graph.Store{
+		"memory": graph.New(),
+		"sqlite": openFnValueProjectionSQLite(t, "compiler"),
+	} {
+		t.Run(name, func(t *testing.T) {
+			const file = "config.go"
+			const from, to = "config.go::register", "config.go::handler"
+			confirmed := &graph.Edge{
+				From: from, To: to, Kind: graph.EdgeReferences, FilePath: file, Line: 7,
+				Origin: graph.OriginLSPResolved, Confidence: 1,
+				Meta: map[string]any{"semantic_source": "go-types"},
+			}
+			// Same endpoints, but only the second site is a name-only match.
+			read := &graph.Edge{
+				From: from, To: to, Kind: graph.EdgeReferences, FilePath: file, Line: 8,
+				Origin: graph.OriginTextMatched, Meta: map[string]any{"ref_context": "value"},
+			}
+			store.AddBatch([]*graph.Node{
+				{ID: from, Name: "register", Kind: graph.KindFunction, FilePath: file},
+				{ID: to, Name: "handler", Kind: graph.KindFunction, FilePath: file},
+			}, []*graph.Edge{
+				confirmed, fnValueCandidateEdge(from, "handler", file, 7),
+				read, fnValueCandidateEdge(from, "handler", file, 8),
+			})
+			ResolveFnValueCallbacks(store)
+			in := store.GetInEdges(to)
+			require.Len(t, in, 2)
+			byLine := map[int]*graph.Edge{in[0].Line: in[0], in[1].Line: in[1]}
+			require.NotNil(t, byLine[7])
+			require.Equal(t, graph.OriginLSPResolved, byLine[7].Origin)
+			require.Equal(t, 1.0, byLine[7].Confidence)
+			require.Equal(t, "go-types", byLine[7].Meta["semantic_source"])
+			require.NotNil(t, byLine[8])
+			require.True(t, isFnValueRegistration(byLine[8]))
+			require.Equal(t, "value", byLine[8].Meta["ref_context"])
+		})
+	}
+}
