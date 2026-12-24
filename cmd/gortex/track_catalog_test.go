@@ -25,6 +25,7 @@ import (
 	"github.com/zzet/gortex/internal/pathkey"
 	"github.com/zzet/gortex/internal/query"
 	"github.com/zzet/gortex/internal/testenv"
+	"github.com/zzet/gortex/internal/textsafe"
 )
 
 func startCatalogTrackDaemon(t *testing.T, entries, loaded []config.RepoEntry) (*config.ConfigManager, *indexer.MultiIndexer) {
@@ -87,7 +88,7 @@ func startCatalogTrackDaemonWithLogger(t *testing.T, entries, loaded []config.Re
 	return cm, mi
 }
 
-func TestRunTrackConfiguredNameChangeRequiresConfigEdit(t *testing.T) {
+func TestRunTrackConfiguredNameChangeIsRefused(t *testing.T) {
 	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
 	t.Setenv("GORTEX_DAEMON_SOCKET", filepath.Join(t.TempDir(), "absent.sock"))
 	root := pathkey.CanonicalExistingRoot(t.TempDir())
@@ -110,8 +111,10 @@ func TestRunTrackConfiguredNameChangeRequiresConfigEdit(t *testing.T) {
 	cmd.SetErr(&bytes.Buffer{})
 	err = runTrack(cmd, []string{root})
 	require.Error(t, err)
-	assert.Contains(t, err.Error(), "global config")
-	assert.Contains(t, err.Error(), "name:")
+	arg := textsafe.ShellArg(root, "<path>")
+	assert.Contains(t, err.Error(), "and keeps that name")
+	assert.Contains(t, err.Error(), "`gortex untrack "+arg+" --confirm`, then `gortex track --name other-src "+arg+"`")
+	assert.NotContains(t, err.Error(), "global config", "a new name in the entry breaks requests after a restart")
 	reloaded, err := config.LoadGlobal()
 	require.NoError(t, err)
 	assert.Empty(t, reloaded.Repos[0].Name, "refusal must not pretend to persist a new name")
@@ -282,7 +285,7 @@ func TestRunTrackConfiguredUnloadedKeepsName(t *testing.T) {
 	assert.Equal(t, "mylib", gc.FindRepoByPath(root).Name)
 }
 
-func TestControllerTrackConfiguredNameChangeRequiresConfigEdit(t *testing.T) {
+func TestControllerTrackConfiguredNameChangeIsRefused(t *testing.T) {
 	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
 	root := pathkey.CanonicalExistingRoot(t.TempDir())
 	entries := []config.RepoEntry{{Path: root, Name: "src"}}
@@ -292,7 +295,7 @@ func TestControllerTrackConfiguredNameChangeRequiresConfigEdit(t *testing.T) {
 	t.Cleanup(func() { require.NoError(t, lc.Close()) })
 	c := &realController{multiIndexer: mi, configManager: cm, lifecycle: lc, logger: zap.NewNop()}
 	_, err = c.Track(t.Context(), daemon.TrackParams{Path: root, Name: "other-src"})
-	require.ErrorContains(t, err, "already configured; set name: other-src")
+	require.ErrorContains(t, err, "gortex track --name other-src")
 	assert.Empty(t, mi.AllMetadata(), "refusal must precede indexing")
 	assert.Equal(t, "src", cm.Global().FindRepoByPath(root).Name)
 }
