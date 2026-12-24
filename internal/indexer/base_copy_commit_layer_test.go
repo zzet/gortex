@@ -6,6 +6,8 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"path/filepath"
+	"slices"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
@@ -22,8 +24,8 @@ import (
 )
 
 const (
-	copyWaitsLine  = "initial committed base copy waits for a commit layer build"
-	copyWaitedLine = "initial committed base copy waited for a commit layer build"
+	layerWaitLine   = "initial committed base waits for a commit layer build"
+	layerWaitedLine = "initial committed base waited for a commit layer build"
 )
 
 // awaitLogLine waits until a line was logged, or until giveUp is closed.
@@ -63,7 +65,7 @@ func TestClaimedBaseCopyStartsAfterACommitLayer(t *testing.T) {
 		defer layerDone()
 		waiting := make(chan struct{})
 		go func() {
-			if awaitLogLine(logs, copyWaitsLine, built) {
+			if awaitLogLine(logs, layerWaitLine, built) {
 				time.Sleep(200 * time.Millisecond)
 				close(waiting)
 			}
@@ -88,13 +90,13 @@ func TestClaimedBaseCopyStartsAfterACommitLayer(t *testing.T) {
 	}()
 
 	id, _ := buildClaimedBaseWithReport(t, b, ClaimedDedicatedBaseRequest{Claim: claim, RootPath: req.RootPath, WorkspaceID: req.WorkspaceID, ProjectID: req.ProjectID,
-		CopyHeldBy: func() []string { return gate.CommitLayers("family") }})
+		HeldBy: func() []string { return gate.CommitLayers("family") }})
 	close(built)
 	require.NoError(t, <-layer)
 	require.Equal(t, claim.GenerationID, id)
 	require.False(t, early.Load(), "the copy started while the commit layer was being built")
 	requireClaimedRoutes(t, logs, "copy_generation_zero")
-	waits, ends := logs.FilterMessage(copyWaitsLine).All(), logs.FilterMessage(copyWaitedLine).All()
+	waits, ends := logs.FilterMessage(layerWaitLine).All(), logs.FilterMessage(layerWaitedLine).All()
 	require.Len(t, waits, 1)
 	require.Len(t, ends, 1)
 	require.Equal(t, []any{"worktree"}, waits[0].ContextMap()["checkouts"])
@@ -109,43 +111,119 @@ func TestClaimedBaseCopyWaitForCommitLayersIsBounded(t *testing.T) {
 	indexGenerationZero(t, b, req)
 	assertGenerationZeroMatchesTheReservedExtractors(t, b, req)
 	id, _ := buildClaimedBaseWithReport(t, b, ClaimedDedicatedBaseRequest{Claim: claim, RootPath: req.RootPath, WorkspaceID: req.WorkspaceID, ProjectID: req.ProjectID,
-		CopyHeldBy: func() []string { return []string{"worktree"} }})
+		HeldBy: func() []string { return []string{"worktree"} }})
 	require.Equal(t, claim.GenerationID, id)
 	requireClaimedRoutes(t, logs, "copy_generation_zero")
-	ends := logs.FilterMessage(copyWaitedLine).All()
+	ends := logs.FilterMessage(layerWaitedLine).All()
 	require.Len(t, ends, 1)
 	require.Equal(t, false, ends[0].ContextMap()["built"])
 }
 
-// Given a base build that waits for a commit layer, when the build is
-// cancelled, then it ends at once, copies nothing and keeps its reservation.
-func TestClaimedBaseWaitForACommitLayerEndsWithTheBuild(t *testing.T) {
-	b, req, claim, logs := claimedCopyFixture(t)
-	indexGenerationZero(t, b, req)
-	assertGenerationZeroMatchesTheReservedExtractors(t, b, req)
-	ctx, cancel := context.WithCancel(t.Context())
-	defer cancel()
-	var settled atomic.Bool
-	ctx = withFirstCopySettled(ctx, func() { settled.Store(true) })
-	ended := make(chan struct{})
-	defer close(ended)
-	var cancelled atomic.Int64
-	go func() {
-		if awaitLogLine(logs, copyWaitsLine, ended) {
-			cancelled.Store(time.Now().UnixNano())
-		}
-		cancel()
-	}()
-	_, _, err := b.BuildClaimedDedicatedBase(ctx, ClaimedDedicatedBaseRequest{Claim: claim, RootPath: req.RootPath, WorkspaceID: req.WorkspaceID, ProjectID: req.ProjectID,
-		CopyHeldBy: func() []string { return []string{"worktree"} }})
-	require.ErrorIs(t, err, context.Canceled)
-	require.Less(t, time.Since(time.Unix(0, cancelled.Load())), 10*time.Second)
-	require.True(t, settled.Load(), "watcher start would wait for a copy that has not begun")
-	requireClaimedRoutes(t, logs)
-	row, ok, stateErr := b.Store.Catalog().GetViewGeneration(t.Context(), claim.GenerationID)
-	require.NoError(t, stateErr)
-	require.True(t, ok)
-	require.Equal(t, store_sqlite.ViewGenerationBuilding, row.State)
+// Given a worktree whose commit layer is being built, when the family's first
+// base cannot be copied, then the commit is read again only after the layer is
+// finished or the wait has reached its limit, and it is copied after all if that
+// is possible by then.
+func TestClaimedBaseReparseStartsAfterACommitLayer(t *testing.T) {
+	const copied, read = "copy_generation_zero", "reparse_git_tree"
+	for _, tc := range []struct {
+		name   string
+		limit  time.Duration // the layer is never finished
+		undone bool          // the main checkout's change is gone when the layer is finished
+		yields bool          // every copy gives way, and the layer begins during the last one
+		routes []string
+	}{
+		{name: "the main checkout has a change", routes: []string{read}},
+		{name: "its change is gone after the wait", undone: true, routes: []string{copied}},
+		{name: "the layer is not finished in time", limit: 50 * time.Millisecond, routes: []string{read}},
+		{name: "every copy gave way", yields: true, routes: append(slices.Repeat([]string{copied}, len(shortCopyRetryBackoff)+1), read)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b, req, claim, logs := claimedCopyFixture(t)
+			b.copyRetryBackoff, b.copyRetryQuiet, b.copyLayerWaitLimit = shortCopyRetryBackoff, 10*time.Millisecond, tc.limit
+			indexGenerationZero(t, b, req)
+			assertGenerationZeroMatchesTheReservedExtractors(t, b, req)
+			var layer atomic.Bool
+			request := ClaimedDedicatedBaseRequest{Claim: claim, RootPath: req.RootPath, WorkspaceID: req.WorkspaceID, ProjectID: req.ProjectID,
+				HeldBy: func() []string {
+					if layer.Load() {
+						return []string{"worktree"}
+					}
+					return nil
+				}}
+			path := filepath.Join(req.RootPath, "base.go")
+			committed, err := os.ReadFile(path)
+			require.NoError(t, err)
+			if tc.yields {
+				probe := &initialYieldCopyProbe{err: &store_sqlite.GenerationCopyYield{QueuedWriters: 1}}
+				probe.before = func() { layer.Store(probe.calls > len(shortCopyRetryBackoff)) }
+				request.CopySource = probe
+			} else {
+				layer.Store(true)
+				writeFile(t, path, "package dedicated\n\nfunc Changed() {}\n")
+			}
+			plans := func() int { return logs.FilterMessage("claimed dedicated base source plan").Len() }
+			built, early := make(chan struct{}), make(chan bool, 1)
+			go func() {
+				defer close(early)
+				if tc.limit > 0 || !awaitLogLine(logs, layerWaitLine, built) {
+					return
+				}
+				before := plans()
+				time.Sleep(100 * time.Millisecond)
+				early <- plans() > before
+				if tc.undone {
+					_ = os.WriteFile(path, committed, 0o644)
+				}
+				layer.Store(false)
+			}()
+
+			id, _ := buildClaimedBaseWithReport(t, b, request)
+			close(built)
+			require.False(t, <-early, "the base started while the commit layer was being built")
+			require.Equal(t, claim.GenerationID, id)
+			requireClaimedRoutes(t, logs, tc.routes...)
+			ends := logs.FilterMessage(layerWaitedLine).All()
+			require.Len(t, ends, 1)
+			require.Equal(t, tc.limit == 0, ends[0].ContextMap()["built"])
+		})
+	}
+}
+
+// Given a base build that waits for a commit layer or for the contract inputs,
+// when the build is cancelled, then it ends at once, copies nothing and keeps
+// its reservation.
+func TestClaimedBaseWaitsEndWithTheBuild(t *testing.T) {
+	for _, waits := range []string{layerWaitLine, inputsWaitLine} {
+		t.Run(waits, func(t *testing.T) {
+			b, req, claim := asyncClaimedCopyFixture(t)
+			core, logs := observer.New(zap.InfoLevel)
+			b.Logger = zap.New(core)
+			indexAsyncCopyPrimary(t, b, req, waits != inputsWaitLine)
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			var settled atomic.Bool
+			ctx = withFirstCopySettled(ctx, func() { settled.Store(true) })
+			ended := make(chan struct{})
+			defer close(ended)
+			var cancelled atomic.Int64
+			go func() {
+				if awaitLogLine(logs, waits, ended) {
+					cancelled.Store(time.Now().UnixNano())
+				}
+				cancel()
+			}()
+			_, _, err := b.BuildClaimedDedicatedBase(ctx, ClaimedDedicatedBaseRequest{Claim: claim, RootPath: req.RootPath, WorkspaceID: req.WorkspaceID, ProjectID: req.ProjectID,
+				HeldBy: func() []string { return []string{"worktree"} }, InputsRenewed: func() bool { return true }})
+			require.ErrorIs(t, err, context.Canceled)
+			require.Less(t, time.Since(time.Unix(0, cancelled.Load())), 10*time.Second)
+			require.True(t, settled.Load(), "watcher start would wait for a copy that has not begun")
+			requireClaimedRoutes(t, logs)
+			row, ok, stateErr := b.Store.Catalog().GetViewGeneration(t.Context(), claim.GenerationID)
+			require.NoError(t, stateErr)
+			require.True(t, ok)
+			require.Equal(t, store_sqlite.ViewGenerationBuilding, row.State)
+		})
+	}
 }
 
 // Given a linked worktree, when its cycles run, then the commit layer of a new
@@ -331,7 +409,7 @@ func TestWaitForACommitLayerNeverHoldsSomebodyWhoWaits(t *testing.T) {
 		publisher.BeginDraining()
 		giveUp, stop := context.WithTimeout(t.Context(), time.Minute)
 		defer stop()
-		require.True(t, awaitLogLine(logs, copyWaitsLine, giveUp.Done()), "the copy did not wait for the commit layer")
+		require.True(t, awaitLogLine(logs, layerWaitLine, giveUp.Done()), "the base did not wait for the commit layer")
 		require.Empty(t, publisher.Outcomes())
 		return f, publisher, registered.Prefix, logs
 	}
@@ -361,13 +439,17 @@ func TestWaitForACommitLayerNeverHoldsSomebodyWhoWaits(t *testing.T) {
 	})
 }
 
-// Given a base whose copy waits for a commit layer, when its repository is
-// removed, whose cleanup waits for the build, then the copy is not held.
+// Given a base whose copy waits for a commit layer or for the contract inputs,
+// when its repository is removed, whose cleanup waits for the build, then the
+// copy is not held.
 func TestClosingARepositoryReleasesItsBaseCopy(t *testing.T) {
 	slot := &dedicatedBaseOwnerAdmission{}
 	p := &dedicatedBasePublisher{runtime: &dedicatedBaseRuntime{}, admission: slot}
-	heldBy := p.copyHeldBy(func() []string { return []string{"worktree"} })
+	heldBy := untilClosing(p, func() []string { return []string{"worktree"} })
+	renewed := untilClosing(p, func() bool { return true })
 	require.Equal(t, []string{"worktree"}, heldBy())
+	require.True(t, renewed())
 	slot.closing = true
 	require.Empty(t, heldBy())
+	require.False(t, renewed())
 }

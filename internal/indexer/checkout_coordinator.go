@@ -775,13 +775,17 @@ type CheckoutCoordinator struct {
 	// the checkout's text searcher is keyed by — see checkout_text_search.go.
 	dirtyFingerprint string
 	// textUnchecked is true from the start until the route describes files
-	// this coordinator has looked at itself (noteTextLook). Until then the
+	// this coordinator has looked at itself (noteTextLook, and
+	// settledWithoutBuild for an unchanged worktree). Until then the
 	// route is what an earlier coordinator left behind, and a text search
 	// waits instead of taking its file list from it (coordinatorForText).
 	textUnchecked atomic.Bool
 	// textWaitSpent is set once a search has waited its full bound for that
 	// first look. Later searches are refused at once until the look is done.
 	textWaitSpent atomic.Bool
+	// textLookEpoch is the route's epoch after that first look, -1 until a
+	// search has asked for it (lookEpoch).
+	textLookEpoch atomic.Int64
 
 	// textMu guards the checkout's trigram searcher and its full-build
 	// reservation. The full build itself runs outside the mutex.
@@ -928,9 +932,11 @@ func (c *CheckoutCoordinator) selectionRequests() chan string {
 	return c.selectionDemand
 }
 
-// PrioritizeSelection promotes queued work without cancelling an active build
-// or resetting the quiet window. A repeated request contributes at most one
-// buffered demand token; it does not schedule another reconcile cycle.
+// PrioritizeSelection promotes queued work without cancelling this checkout's
+// active build or resetting the quiet window. A background build of another
+// checkout that holds the lane is asked to yield. A repeated request
+// contributes at most one buffered demand token; it does not schedule another
+// reconcile cycle.
 func (c *CheckoutCoordinator) PrioritizeSelection() {
 	c.prioritizeSelection("selection")
 }
@@ -947,6 +953,7 @@ func (c *CheckoutCoordinator) prioritizeSelection(source string) {
 	case c.selectionRequests() <- source:
 	default:
 	}
+	c.gate.promoteDemanded()
 }
 
 // retainedCommitLayer is one commit generation kept for re-routing, keyed by
@@ -1100,6 +1107,7 @@ func NewCheckoutCoordinator(cfg CheckoutCoordinatorConfig) (*CheckoutCoordinator
 		dirtyBarrier:   cfg.dirtyBarrier,
 	}
 	c.textUnchecked.Store(true)
+	c.textLookEpoch.Store(-1)
 	c.contractAnalysis.Store(cfg.ContractAnalysis)
 	if parked := cfg.parked; parked != nil {
 		c.retained, c.retainedDirty, c.retainedMeta = parked.retained, parked.retainedDirty, parked.retainedMeta
@@ -2207,7 +2215,13 @@ func (c *CheckoutCoordinator) settledWithoutBuild(ctx context.Context) (Checkout
 	}
 	current := found && servableGeneration(commit.State) && c.routedCommitLayerFor(commit, base, sample.HeadTree)
 	c.commitLayerCurrent.Store(current)
-	if !current {
+	// A layer that has to be built again for another reason (another version
+	// wrote it, the main checkout or another repository moved on) still lists
+	// the files of this tree. A text search needs nothing else, so it does not
+	// wait for the build.
+	lists := found && servableGeneration(commit.State) &&
+		commit.TreeOID == sample.HeadTree && commit.ConfigHash == c.configHash
+	if !current && (!lists || !c.textUnchecked.Load()) {
 		return out, false
 	}
 	dirty, found, err := c.catalog.GetViewGeneration(ctx, route.DirtyGenerationID)
@@ -2222,13 +2236,16 @@ func (c *CheckoutCoordinator) settledWithoutBuild(ctx context.Context) (Checkout
 	}
 
 	c.noteDirtyFingerprint(sample.Fingerprint)
+	c.textUnchecked.Store(false)
+	if !current {
+		return out, false
+	}
 	c.rememberRoutedCommit(commit.GenerationID)
 	c.rememberRoutedDirty(dirty.GenerationID)
 	c.retainCommit(ctx, generationIdentityKey(c.commitIdentity(base, sample.HeadTree)), commit.GenerationID)
 	c.abandonSuspendedCommit(ctx, "checkout settled")
 	out.CommitGenerationID = commit.GenerationID
 	out.DirtyGenerationID = dirty.GenerationID
-	c.noteTextLook(out)
 	return out, true
 }
 
@@ -4468,7 +4485,7 @@ func (c *CheckoutCoordinator) reconcileDirtySlot(
 			zap.Int64("generation", generationID),
 			zap.Int("chain_depth", out.DirtyChainDepth),
 			zap.Int("remaining_paths", out.DirtyBatchRemaining))
-		c.Signal("the next batch of the working tree")
+		c.Signal(nextDirtyBatchReason)
 		return nil
 	}
 	out.CompactionScheduled = c.dirtyChainCompactionDue(*out) || (out.DirtyBuilt && c.foldDue(ctx, *out))
@@ -4482,8 +4499,12 @@ func (c *CheckoutCoordinator) reconcileDirtySlot(
 // are the next cycle's change set over it. A refresh ticket admitted after
 // this generation's sample cannot complete on it (completeCheckoutRefreshTickets
 // samples after the ticket), so a waiting ticket's cycle runs at once instead
-// of after the window.
+// of after the window. When the generation holds only one batch of a large
+// change set, it also wakes the cycle for the next one.
 func (c *CheckoutCoordinator) signalDirtyOutpaced(out CheckoutCycle) {
+	if out.DirtyBatchRemaining > 0 {
+		c.Signal(nextDirtyBatchReason)
+	}
 	if !out.DirtyOutpaced {
 		return
 	}
@@ -4492,6 +4513,10 @@ func (c *CheckoutCoordinator) signalDirtyOutpaced(out CheckoutCycle) {
 		c.SignalDemand(dirtyOutpacedReason)
 	}
 }
+
+// nextDirtyBatchReason is the wake a cycle that routed one batch of a large
+// working tree raises for the next one.
+const nextDirtyBatchReason = "the next batch of the working tree"
 
 // dirtyOutpacedReason is the wake a cycle that published a sample the working
 // copy had already left raises for the newer state.
@@ -4546,7 +4571,9 @@ func (c *CheckoutCoordinator) buildDirtyLayerOver(
 		// What a cycle's own build reports (buildDirtyLayerPreferChain):
 		// an outpaced publication wakes the next cycle once it is routed, and
 		// tickets complete against the sample the generation describes.
+		// So does one batch of a large change set, which is not all of it yet.
 		out.DirtyOutpaced, out.dirtySample = built.Outpaced, built.Sample
+		out.DirtyBatchRemaining = built.Remaining
 	}
 	return built.GenerationID, built.Key, err
 }

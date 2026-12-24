@@ -36,7 +36,9 @@ func TestFirstTextSearchFindsACommitMadeWhileParked(t *testing.T) {
 
 	// A search shortly before the park leaves its index behind for the next
 	// coordinator, so the first search waits for that one.
-	for _, uncommitted := range []int{0, 200} {
+	// (More than 32 uncommitted files would be read one by one, which takes
+	// longer than a search waits.)
+	for _, uncommitted := range []int{0, 30} {
 		t.Run(fmt.Sprintf("parked after a search with %d uncommitted files", uncommitted), func(t *testing.T) {
 			var ahead atomic.Int64
 			parkMinutes, releaseDays := 1, 0

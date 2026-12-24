@@ -8,6 +8,10 @@ import (
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
 )
 
+// copyRefusedByPendingInputs is the one refusal of a base copy that passes by
+// itself (ClaimedDedicatedBaseRequest.InputsRenewed).
+const copyRefusedByPendingInputs = "generation zero has no accepted contract inputs"
+
 // Ordinary repo provenance records extractor versions, not the builder's
 // installed-producer marker. A current complete primary census can certify
 // that separate policy: the copy carries its actual receipts and actor.
@@ -22,7 +26,7 @@ func (b *SparseGenerationBuilder) claimedContractCopyRefusal(ctx context.Context
 	case err == nil:
 		return ""
 	case errors.Is(err, errCopiedContractInputPending):
-		return "generation zero has no accepted contract inputs"
+		return copyRefusedByPendingInputs
 	case errors.Is(err, errCopiedContractCensusMissing):
 		return "generation zero has no certified contract receipts"
 	default:

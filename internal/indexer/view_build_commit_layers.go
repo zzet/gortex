@@ -11,10 +11,11 @@ type commitLayerNote struct{ familyID, checkoutID string }
 // Unlike NoteHolder it needs no lane, and a build that only follows a save is
 // never noted.
 //
-// The copy of a family's first committed base does not start while the family
-// has such a build (ClaimedDedicatedBaseRequest.CopyHeldBy): both write for a
-// long time, the copy starts over whenever another writer queues, and a base
-// published first would make the layer obsolete before it is routed.
+// A family's first committed base is neither copied nor read again while the
+// family has such a build (ClaimedDedicatedBaseRequest.HeldBy): both write for a
+// long time, a copy starts over whenever another writer queues, a re-parse
+// leaves the layer no log space to finish in, and a base published first would
+// make the layer obsolete before it is routed.
 func (g *ViewBuildGate) NoteCommitLayer(familyID, checkoutID string) (done func()) {
 	if g == nil {
 		return func() {}

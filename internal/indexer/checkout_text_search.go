@@ -59,6 +59,10 @@ type CheckoutTextQuery struct {
 	// Limit bounds the matches returned; a non-positive limit returns every
 	// match.
 	Limit int
+	// Since is when the caller's request began, or zero for now. While a build
+	// keeps exchanging the route's layers, the search tries again until the
+	// bound of its wait has passed, counted from here.
+	Since time.Time
 }
 
 // CheckoutTextAnswer is one text search over a routed checkout.
@@ -73,6 +77,11 @@ type CheckoutTextAnswer struct {
 	// search". It is empty when there is nothing to add: the checkout is not
 	// one a search starts a coordinator for.
 	Unserved string
+	// LookEpoch is the route's epoch after the coordinator's first look at the
+	// files. A view selected under a smaller one is from before that look and
+	// can lack files that Matches names. It does not grow with the route, so
+	// it says nothing about a view selected later.
+	LookEpoch int64
 }
 
 // GrepCheckout runs a text search over one routed checkout's working tree and
@@ -112,6 +121,10 @@ func (l *CheckoutLifecycle) SearchCheckoutText(ctx context.Context, q CheckoutTe
 	if l == nil || q.CheckoutID == "" || q.Query == "" {
 		return CheckoutTextAnswer{}, nil
 	}
+	since := q.Since
+	if since.IsZero() {
+		since = time.Now()
+	}
 	coordinator, unserved := l.coordinatorForText(ctx, q.CheckoutID)
 	if coordinator == nil {
 		return CheckoutTextAnswer{Unserved: unserved}, nil
@@ -123,11 +136,20 @@ func (l *CheckoutLifecycle) SearchCheckoutText(ctx context.Context, q CheckoutTe
 	if !describes {
 		return CheckoutTextAnswer{Unserved: searchUnservedIndexing}, nil
 	}
+	lookEpoch, err := coordinator.lookEpoch(ctx)
+	if err != nil {
+		return CheckoutTextAnswer{Served: true}, err
+	}
 	// Stamped before the searcher is prepared, so the searcher limits never
 	// take a just-built index for an unused one.
 	coordinator.noteTextUse(l.clock())
+	bound, _ := l.searchActivationWait()
 	searcher, err := coordinator.textSearcher(ctx)
-	if err == errCheckoutTextUnavailable {
+	// No lock and no route lease is held between two attempts.
+	for err == errTextRouteChanged && pauseBefore(ctx, since.Add(bound)) {
+		searcher, err = coordinator.textSearcherAttempt(ctx, true, buildTextIndex)
+	}
+	if err == errCheckoutTextUnavailable || err == errTextRouteChanged {
 		if coordinator.lifetimeContext().Err() != nil {
 			return CheckoutTextAnswer{}, nil
 		}
@@ -138,11 +160,16 @@ func (l *CheckoutLifecycle) SearchCheckoutText(ctx context.Context, q CheckoutTe
 	}
 	if q.Regexp != nil {
 		return CheckoutTextAnswer{
-			Matches: searcher.GrepRegexp(q.Regexp, extractRegexLiterals(q.Query), "", q.Limit),
-			Served:  true,
+			Matches:   searcher.GrepRegexp(q.Regexp, extractRegexLiterals(q.Query), "", q.Limit),
+			Served:    true,
+			LookEpoch: lookEpoch,
 		}, nil
 	}
-	return CheckoutTextAnswer{Matches: searcher.Grep(q.Query, q.Limit), Served: true}, nil
+	return CheckoutTextAnswer{
+		Matches:   searcher.Grep(q.Query, q.Limit),
+		Served:    true,
+		LookEpoch: lookEpoch,
+	}, nil
 }
 
 // checkoutTextResumeWait bounds how long a text search waits for a checkout's
@@ -152,8 +179,22 @@ func (l *CheckoutLifecycle) SearchCheckoutText(ctx context.Context, q CheckoutTe
 // it.
 const checkoutTextResumeWait = 5 * time.Second
 
-// checkoutTextResumePoll is how often that wait looks at the registry.
+// checkoutTextResumePoll is how often that wait looks at the registry, and the
+// pause before a search tries again on a route that keeps changing.
 const checkoutTextResumePoll = 10 * time.Millisecond
+
+// pauseBefore waits checkoutTextResumePoll. It returns false at once when that
+// would last beyond until.
+func pauseBefore(ctx context.Context, until time.Time) bool {
+	if !time.Now().Add(checkoutTextResumePoll).Before(until) {
+		return false
+	}
+	select {
+	case <-ctx.Done():
+	case <-time.After(checkoutTextResumePoll):
+	}
+	return true
+}
 
 // coordinatorForText returns the coordinator that serves checkoutID's text
 // search, or nil and, when there is one, the reason nothing will (a clause a
@@ -167,15 +208,15 @@ const checkoutTextResumePoll = 10 * time.Millisecond
 // running. So a checkout that is parked, being parked, or being activated is
 // waited for, up to checkoutTextResumeWait or the caller's deadline.
 //
-// A routed checkout with no coordinator and nothing on the way is started
-// here when it qualifies: ready, served automatically, and with a route that
-// serves both slots, but left dormant at startup or stopped with its route
-// kept (searchCatalogVerdict). Graph reads of it already work off the route;
-// only its text search needs a live coordinator, so this is where it gets
-// one. Any other checkout with no coordinator is refused at once with no
-// reason. The live-coordinator cap never refuses this activation: the park
-// loop makes room by parking an idle checkout, or the daemon runs over the
-// cap.
+// A routed checkout left dormant at startup, or stopped with its route kept,
+// normally has a start on the way: the request's own use began it in the
+// background (NoteCheckoutUse). When that use came too soon after a start that
+// failed, the search starts the checkout itself if it qualifies: ready, served
+// automatically, and with a route that serves both slots
+// (searchCatalogVerdict). Any other checkout with no coordinator is refused at
+// once with no reason. The live-coordinator cap never refuses this activation:
+// the park loop makes room by parking an idle checkout, or the daemon runs over
+// the cap.
 //
 // A search never fights a deliberate stop. A checkout that is retiring, being
 // demoted or moved to another primary, being untracked or already untracked,
@@ -293,10 +334,7 @@ func (l *CheckoutLifecycle) coordinatorForText(ctx context.Context, checkoutID s
 			if stop := l.searchStopNow(ctx, checkoutID); stop != "" {
 				return nil, stop
 			}
-			if kicked {
-				return nil, l.searchStartFailure(checkoutID)
-			}
-			return nil, searchUnservedStopped
+			return nil, l.searchStartFailure(checkoutID)
 		}
 		if resume && !kicked {
 			if why := kick("text search on a parked checkout"); why != "" {
@@ -314,6 +352,21 @@ func (c *CheckoutCoordinator) noteTextLook(out CheckoutCycle) {
 	if out.Err == nil && (out.RebaseDeferred || out.DirtyGenerationID > 0 && out.DirtyBatchRemaining == 0) {
 		c.textUnchecked.Store(false)
 	}
+}
+
+// lookEpoch returns the epoch of the route that the first search after the
+// first look reads. Views selected before the look have a smaller one if the
+// look moved the route, and views selected later never do.
+func (c *CheckoutCoordinator) lookEpoch(ctx context.Context) (int64, error) {
+	if epoch := c.textLookEpoch.Load(); epoch >= 0 {
+		return epoch, nil
+	}
+	route, _, err := c.catalog.GetCheckoutRoute(ctx, c.checkoutID)
+	if err != nil {
+		return 0, fmt.Errorf("indexer: read the route of checkout %q: %w", c.checkoutID, err)
+	}
+	c.textLookEpoch.CompareAndSwap(-1, route.RouteEpoch)
+	return c.textLookEpoch.Load(), nil
 }
 
 // textCoordinatorState reads checkoutID's registered coordinator; when there
@@ -392,8 +445,13 @@ const (
 const textCommitPatchMinimumLimit = 50
 
 // textRouteAttempts bounds how often textSearcher re-reads a route that moved
-// while its generations were being pinned, the materializer's own retry.
+// while its generations were being pinned, the materializer's own retry. These
+// attempts follow each other at once; SearchCheckoutText adds later ones.
 const textRouteAttempts = 4
+
+// buildTextIndex is trigram.Build; tests replace it to change a route during a
+// build.
+var buildTextIndex = trigram.Build
 
 var (
 	errTextRouteChanged        = errors.New("checkout route or cached searcher changed during text preparation")
@@ -485,12 +543,12 @@ func (c *CheckoutCoordinator) textSearchStats() checkoutTextStats {
 // every candidate line is verified against the bytes on disk.
 func (c *CheckoutCoordinator) textSearcher(ctx context.Context) (*trigram.Searcher, error) {
 	for attempt := range textRouteAttempts {
-		searcher, err := c.textSearcherAttempt(ctx, attempt > 0, trigram.Build)
+		searcher, err := c.textSearcherAttempt(ctx, attempt > 0, buildTextIndex)
 		if err != errTextRouteChanged {
 			return searcher, err
 		}
 	}
-	return nil, fmt.Errorf("indexer: prepare text searcher for checkout %q: %w", c.checkoutID, errTextRouteChanged)
+	return nil, errTextRouteChanged
 }
 
 func (c *CheckoutCoordinator) textSearcherAttempt(ctx context.Context, retry bool, build func(string, []string) *trigram.Searcher) (*trigram.Searcher, error) {
@@ -705,8 +763,17 @@ func (c *CheckoutCoordinator) buildCheckoutText(ctx context.Context, route store
 		return nil, errTextRouteChanged
 	}
 	if c.store.AtGeneration(0).PayloadInputRevision() != revision {
+		// Every write to the main checkout's graph counts as a change, and
+		// while it is indexed or enriched they follow each other closely. Only
+		// its list of files matters here: the text comes from the worktree.
 		state.commitSide = textCommitCorpus{}
-		return nil, errTextRouteChanged
+		now, err := c.textCorpus(ctx, route, true, c.textChain(ctx, route, true))
+		if err != nil {
+			return nil, err
+		}
+		if !slices.Equal(now.paths(), paths) {
+			return nil, errTextRouteChanged
+		}
 	}
 	return built, nil
 }
@@ -867,7 +934,7 @@ func (c *CheckoutCoordinator) pinTextRoute(ctx context.Context) (store_sqlite.Ch
 		}
 		lease.Release()
 		if attempt+1 >= textRouteAttempts {
-			return store_sqlite.CheckoutRoute{}, false, nil, fmt.Errorf("indexer: the route of checkout %q kept changing while its text corpus was read", c.checkoutID)
+			return store_sqlite.CheckoutRoute{}, false, nil, errTextRouteChanged
 		}
 	}
 }

@@ -108,6 +108,7 @@ type MultiIndexer struct {
 	contractSourcesOnce  sync.Once
 	contractBaselineMu   sync.Mutex
 	contractBaselines    map[string]int
+	contractRepair       atomic.Pointer[ContractStuckRepair]
 	registry             *parser.Registry
 	search               search.Backend
 	embedder             embedding.Provider

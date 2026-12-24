@@ -35,6 +35,7 @@ type receiptUpgradeFixture struct {
 	mi        *MultiIndexer
 	options   ContractFollowupCaptureOptions
 	c         *ContractAnalysisCoordinator
+	repair    *ContractStuckRepair
 	logs      *observer.ObservedLogs
 	repos     []string
 	roots     map[string]string
@@ -86,6 +87,7 @@ func newReceiptUpgradeFixture(t *testing.T, repos ...string) *receiptUpgradeFixt
 	r, err := NewContractStuckRepair(ContractStuckRepairOptions{Store: store, MultiIndexer: f.mi, Baseline: capture, Coordinator: f.c, Logger: f.options.Logger, Period: contractRepairTestPeriod})
 	require.NoError(t, err)
 	repair.Store(r)
+	f.repair = r
 	t.Cleanup(func() {
 		r.Close()
 		require.NoError(t, f.c.Close())
@@ -523,6 +525,9 @@ func TestContractBaselinePausesAfterAJobThatFailedForNoFile(t *testing.T) {
 // waited for the admission until it had failed.
 func TestContractBaselinePauseHoldsForAWaitingRequest(t *testing.T) {
 	f := newReceiptUpgradeFixture(t, "repo-a")
+	// Its first pass may come after the upgrade and leave the inputs pending,
+	// and those get a second job without a pause.
+	f.repair.Close()
 	f.upgrade("repo-a", "helper.go")
 	fail := make(chan struct{})
 	f.duringRebuilds(func() error { <-fail; return errors.New("no space left on device") })

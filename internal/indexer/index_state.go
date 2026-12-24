@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"strings"
 	"time"
 
 	"go.uber.org/zap"
@@ -255,14 +256,36 @@ func repoHeadAndDirty(rootAbs string) (sha string, dirty bool) {
 	if err != nil {
 		return "", false
 	}
-	// Status may otherwise refresh Git's cached stat data by taking the
-	// worktree index lock. Indexing is a read-only observer and can run beside
-	// user commands such as git add, so it must not compete for index.lock.
-	status, err := gitcmd.Output(ctx, rootAbs, "--no-optional-locks", "status", "--porcelain")
+	changed, err := workingTreeChanged(ctx, rootAbs)
 	if err != nil {
 		return sha, false
 	}
-	return sha, status != ""
+	return sha, changed
+}
+
+// workingTreeChanged reports whether git lists an uncommitted change in the
+// checkout at root.
+//
+// The file watcher's own probe file does not count. When a watch starts,
+// confirmBackendWatchActive writes an empty file into the root and removes it
+// again, and a status read in that moment lists it as untracked. Everything
+// else counts, also a file with such a name that is staged, tracked or in a
+// subdirectory.
+func workingTreeChanged(ctx context.Context, root string) (bool, error) {
+	// Status may otherwise refresh Git's cached stat data by taking the
+	// worktree index lock. Indexing is a read-only observer and can run beside
+	// user commands such as git add, so it must not compete for index.lock.
+	status, err := gitcmd.Output(ctx, root, "--no-optional-locks", "status", "--porcelain")
+	if err != nil {
+		return false, err
+	}
+	for line := range strings.SplitSeq(status, "\n") {
+		probe, untracked := strings.CutPrefix(line, "?? "+probeMarker)
+		if line != "" && (!untracked || strings.Contains(probe, "/")) {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 // repoHeadProvenance is a HEAD commit and dirty bit a caller already holds.
