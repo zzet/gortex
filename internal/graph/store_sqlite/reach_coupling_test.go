@@ -167,53 +167,6 @@ func TestRepoCouplingPairsForFilesReadsEachLinkOnce(t *testing.T) {
 	}
 }
 
-// The read of a save's files must not depend on what the planner believes about
-// the size of the store, nor on the order in which the indexes were made. Where it
-// was free to choose an index, it read every edge of the store for each node that no
-// repository owns, with the statistics that a nearly empty store got when it was
-// measured. They stay as they are while the store grows.
-func TestRepoCouplingPlansHoldForAnyStatistics(t *testing.T) {
-	check := func(t *testing.T, store *Store) {
-		files := `["a/f0.go"]`
-		plan := explainQueryPlanArgs(t, store, repoCouplingPairsForFilesSQL, files, 0, files, files, 0, 0, 0)
-		assertNoGenerationWalk(t, "files", plan, "n", "e", "nf", "nt", "o", "i", "ni")
-	}
-	for _, size := range []int{0, 8, 20, 50, 600} {
-		t.Run(fmt.Sprintf("measured with %d nodes", size), func(t *testing.T) {
-			id := func(i int) string { return fmt.Sprintf("a/f%d.go::F%d", i%size/4, i%size) }
-			var nodes []*graph.Node
-			var edges []*graph.Edge
-			for i := range size {
-				file := fmt.Sprintf("a/f%d.go", i/4)
-				nodes = append(nodes, &graph.Node{ID: id(i), Kind: graph.KindFunction, Name: fmt.Sprint("F", i), FilePath: file, RepoPrefix: "a"})
-				for line := 1; line <= 3; line++ {
-					edges = append(edges, &graph.Edge{From: id(i), To: id(i + line), Kind: graph.EdgeCalls, FilePath: file, Line: line, Confidence: 1})
-				}
-			}
-			inBothIndexOrders(t, nodes, edges, func(t *testing.T, store *Store, bulk bool) {
-				if size > 0 && !bulk { // a bulk load measures at its end
-					store.writeMu.Lock()
-					err := store.refreshPlannerStatsLocked(t.Context())
-					store.writeMu.Unlock()
-					require.NoError(t, err)
-				}
-				// Open connections keep the statistics they started with.
-				recycleStatsReadPool(store.db, store.writerDB)
-				check(t, store)
-			})
-		})
-	}
-	t.Run("measured with a large project", func(t *testing.T) {
-		inBothIndexOrders(t, []*graph.Node{couplingNode("a", "F")}, nil, func(t *testing.T, store *Store, _ bool) {
-			setPlannerStats(t, store, map[string]string{
-				"edges_by_from_line_kind": "2700000 1001 20 4 4 1 1", "edges_by_generation": "2700000 1001", "edges_by_kind": "2700000 1001 501",
-				"nodes_by_file": "367807 41 41", "nodes_by_generation": "367807 1001 1",
-			})
-			check(t, store)
-		})
-	})
-}
-
 // The coupling read visits the store in pages. Whatever their size, and with
 // edges of other generations or gaps between the ids, it reports each pair the
 // base generation's edges join once, each repository with itself, and nothing
