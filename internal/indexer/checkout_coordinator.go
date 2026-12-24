@@ -3179,19 +3179,21 @@ func (c *CheckoutCoordinator) pinnedBaseFor(
 	return c.validatedPinnedCommitBaseFor(ctx, base, route.CommitGenerationID)
 }
 
-// reconcilePinnedBaseFor also recognizes the exact route shape Prepare leaves
-// while a source mutation is pending: COMMIT is retained, DIRTY is withdrawn,
-// and no incomplete route is active or servable. The shared validation below
-// still proves that the retained COMMIT was built against a live pinned base.
+// reconcilePinnedBaseFor also recognizes a route that names a COMMIT and no
+// DIRTY. Prepare leaves one, pending, while a source mutation runs. A cycle that
+// is interrupted between its two layers leaves one, active if there was no DIRTY
+// to replace: its finished COMMIT must not be built again over another base.
+// Neither is servable, and the shared validation below still proves that the
+// COMMIT was built against a live pinned base.
 func (c *CheckoutCoordinator) reconcilePinnedBaseFor(
 	ctx context.Context, base primaryBase, route store_sqlite.CheckoutRoute,
 ) (primaryBase, bool, error) {
-	if route.State == store_sqlite.RouteActive {
+	if route.DirtyGenerationID != 0 {
 		return c.pinnedBaseFor(ctx, base, route)
 	}
 	var out primaryBase
-	if route.State != store_sqlite.RoutePending || route.GraphID != base.graphID ||
-		route.CommitGenerationID <= 0 || route.DirtyGenerationID != 0 {
+	if route.State != store_sqlite.RoutePending && route.State != store_sqlite.RouteActive ||
+		route.GraphID != base.graphID || route.CommitGenerationID <= 0 {
 		return out, false, nil
 	}
 	return c.validatedPinnedCommitBaseFor(ctx, base, route.CommitGenerationID)

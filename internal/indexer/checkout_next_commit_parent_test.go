@@ -947,6 +947,62 @@ func TestACancelledSearchKeepsTheParent(t *testing.T) {
 	}
 }
 
+// A cycle can be interrupted after it routed a finished commit layer and before
+// it built the working-tree layer. If the working-tree slot was already empty, for
+// example because a source edit had withdrawn it, the route is active and names the
+// commit layer alone. The next cycle finishes the pair and builds no commit.
+func TestAFinishedCommitWithoutItsWorkingTreeLayerIsKept(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		files      int  // in the branch's first commit
+		overParent bool // whether the second commit is built over the first
+	}{
+		{"over a committed parent", 20, true},
+		{"over a replaced base", 3, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newCommittedBaseFixture(t)
+			b := newNextCommitCheckout(t, f, "alpha")
+			b.write(t, "Branch", 0, tc.files, "Helper()")
+			b.commit(t, "a branch")
+			first := b.build(t)
+			want := first.GenerationID
+			if !tc.overParent {
+				want = first.BaseGenerationID
+				f.advanceCommittedBase(t, "advanced.go", "Advanced")
+			}
+			route := f.routeOf(t, b.c.checkoutID)
+			if err := b.c.clearDirtySlot(t.Context(), &route); err != nil {
+				t.Fatal(err)
+			}
+			b.write(t, "Next", 0, 1, "Branch000()")
+			b.commit(t, "the next commit")
+
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			b.c.dirtyBarrier = cancel
+			out := b.c.reconcile(ctx)
+			b.c.dirtyBarrier = nil
+			route = f.routeOf(t, b.c.checkoutID)
+			finished, _ := f.generation(route.CommitGenerationID)
+			if !errors.Is(out.Err, context.Canceled) || !out.CommitBuilt || route.State != store_sqlite.RouteActive ||
+				route.DirtyGenerationID != 0 || finished.BaseGenerationID != want {
+				t.Fatalf("the cycle did not stop between its layers: %+v, route %+v, commit layer %+v", out, route, finished)
+			}
+
+			out, row := b.settle(t)
+			if out.CommitBuilt || !out.DirtyBuilt || row.GenerationID != finished.GenerationID {
+				t.Fatalf("the finished commit layer %d was given up for %d over %d: %+v",
+					finished.GenerationID, row.GenerationID, row.BaseGenerationID, out)
+			}
+			if _, settled := b.c.settledWithoutBuild(t.Context()); !settled {
+				t.Fatal("the next poll is not idle")
+			}
+			assertViewIsItsOwnTree(t, f, b.c.checkoutID, b.root)
+		})
+	}
+}
+
 // What a base can answer is what a view over it can: a newer generation cannot
 // make up for an older one beneath it, and silence proves nothing.
 func TestCompletenessCoversTheWholeAncestry(t *testing.T) {
