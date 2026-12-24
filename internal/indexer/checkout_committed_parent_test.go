@@ -589,7 +589,7 @@ func TestCommittedParentReuseReleasesDisplacedCandidate(t *testing.T) {
 }
 
 func TestCommittedParentReuseKeepsOldOwnExactAfterInterruptedPublication(t *testing.T) {
-	f, parentRoot, parentRow := committedParentReuseFixture(t)
+	f, parentRoot, _ := committedParentReuseFixture(t)
 	c, root := committedParentChild(t, f, parentRoot, "child")
 	ctx := context.Background()
 	base, err := c.primaryBase(ctx)
@@ -629,7 +629,10 @@ func TestCommittedParentReuseKeepsOldOwnExactAfterInterruptedPublication(t *test
 	// the exact own row is now outside it. Neither row changes its identity.
 	recent, recentRoot := f.pinDependent(t, "recent")
 	builderGit(t, recentRoot, "reset", "--hard", builderGit(t, parentRoot, "rev-parse", "HEAD"))
-	near, _, err := recent.resolveCommitLayer(ctx, base, parentRow.TreeOID)
+	builderWriteFile(t, recentRoot, "recent.go", "package fixture\nfunc Recent() { Branch0() }\n")
+	builderGit(t, recentRoot, "add", "-A")
+	builderGit(t, recentRoot, "commit", "-m", "recent")
+	near, _, err := recent.resolveCommitLayer(ctx, base, builderGit(t, recentRoot, "rev-parse", "HEAD^{tree}"))
 	if err != nil || near <= exact {
 		t.Fatalf("establish recent near parent: %d err %v", near, err)
 	}

@@ -410,11 +410,14 @@ earlier commit of that branch, this checkout's or another's, when that layer
 leaves less than half of the changed files to index and the branch is at least
 16 files from the primary. Such a layer always stands directly on the primary's
 corpus, so a view never gets more than one commit layer deeper. A layer that is
-incomplete, or built under another configuration, is not used; the daemon log
-and `recent_attempts` in the JSON status say why. A checkout stays on the base its
-layer was built over when the primary moves on; its next commit after merging the
-new main is built over the new base, once that is at least as close. Every route flip is a compare-and-set on the route's
-epoch, so a coordinator that loses the race supersedes what it built and
+incomplete, or built under another configuration, is not used. When that rules
+out a layer that was close enough, the daemon log and `recent_attempts` in the
+JSON status say so, except for another checkout's layer from a different
+configuration, which is passed over without a record. A checkout stays on the
+base its layer was built over when the primary moves on; its next commit after
+merging the new main is built over the new base, once that is at least as close
+and as complete as the old one. Every route flip is a compare-and-set on the
+route's epoch, so a coordinator that loses the race supersedes what it built and
 reschedules. `gortex repos set-primary` moves the primary; every automatic
 checkout then rebuilds its layers over the new base, and one that cannot finish
 in time keeps its old route — a stale view of a real state rather than a
