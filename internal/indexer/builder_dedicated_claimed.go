@@ -1144,15 +1144,11 @@ func claimedBaseWorkingTreeState(ctx context.Context, rootPath string) (head str
 	if err != nil || head == "" {
 		return "", false, false
 	}
-	// --no-optional-locks for the same reason the indexer uses it: status would
-	// otherwise refresh Git's cached stat data under the worktree index lock,
-	// and indexing is a read-only observer that must not compete with a user's
-	// own git add.
-	status, err := gitcmd.Output(probe, rootPath, "--no-optional-locks", "status", "--porcelain")
+	changed, err := workingTreeChanged(probe, rootPath)
 	if err != nil {
 		return head, false, false
 	}
-	return head, status == "", true
+	return head, !changed, true
 }
 
 // claimedBaseGitProbeTimeout bounds the predicate's own shell-outs. It matches
