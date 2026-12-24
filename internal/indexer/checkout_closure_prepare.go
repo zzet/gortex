@@ -35,11 +35,12 @@ import (
 // would otherwise delay every build queued behind it. Here the files are
 // already on disk, so several checkouts list at once, in arrival order, and a
 // pass that starts before its listing ends waits for it instead of listing
-// again (semantic.WithSettledCheckoutSources).
+// again (semantic.WithSettledCheckoutSources). This preparation is cancelled
+// with its cycle.
 
 // checkoutClosurePrep runs at most one preparation per coordinator; a request
 // while one runs is remembered and served when it ends, with the tickets then
-// waiting. The coordinator's admission mutex guards both fields.
+// waiting. The coordinator's admission mutex guards the fields.
 type checkoutClosurePrep struct {
 	done  chan struct{} // nil while idle; one completion across all repeats
 	again bool

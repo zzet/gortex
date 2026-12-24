@@ -228,9 +228,8 @@ type warmupRegistry struct {
 	lastLoad map[string]time.Time
 	// demand holds the opportunistic listings by module directory, at most
 	// demandListingSlots of them running; demandTurn is closed when one ends or
-	// a kept result is gone.
-	// A slot is released by its owner after the Go command drains, not when
-	// preemption is requested.
+	// a kept result is gone. A slot is released by its owner after the Go
+	// command drains, not when preemption is requested.
 	demand     map[string]*demandListing
 	demandTurn chan struct{}
 	demandSeq  uint64
