@@ -632,6 +632,7 @@ func cloneDerivedInvalidationPlan(p DerivedInvalidationPlan) DerivedInvalidation
 	if len(p.structuralFiles) > 0 {
 		out.structuralFiles = append([]string(nil), p.structuralFiles...)
 	}
+	out.callerFiles = append([]string(nil), p.callerFiles...)
 	return out
 }
 
@@ -662,6 +663,7 @@ func pruneDerivedFiles(p DerivedInvalidationPlan, resolved []string) DerivedInva
 		}
 		out.structuralFiles = kept
 	}
+	out.callerFiles = filesExcept(out.callerFiles, resolved)
 	return out
 }
 
@@ -671,7 +673,7 @@ func mergeDerivedNonFiles(dst *DerivedInvalidationPlan, src DerivedInvalidationP
 	}
 	nonFiles := src
 	nonFiles.Files = nil
-	nonFiles.structuralFiles = nil
+	nonFiles.structuralFiles, nonFiles.callerFiles = nil, nil
 	nonFiles.InertFiles = 0
 	nonFiles.BodyOnlyFiles = 0
 	nonFiles.MetadataOnlyFiles = 0
@@ -848,10 +850,7 @@ func (idx *Indexer) startStandaloneCatchup(work *catchupWork) *catchupRun {
 			if result != nil {
 				result.retriedResolution = true
 				result.DerivedInvalidation.Merge(retryDerivedCopy)
-				result.DerivedInvalidation.HierarchyUnchanged = nil
-				result.capabilityPrior = nil
-				result.DerivedInvalidation.Files = appendUniqueSorted(result.DerivedInvalidation.Files, retryFiles...)
-				result.DerivedInvalidation.Flags |= DerivedInvalidatesImports | DerivedInvalidatesTests | DerivedInvalidatesContracts
+				result.joinRetryFiles(retryFiles)
 			}
 			needed = true
 			exact = false
@@ -861,10 +860,7 @@ func (idx *Indexer) startStandaloneCatchup(work *catchupWork) *catchupRun {
 			if result != nil {
 				result.retriedResolution = true
 				result.DerivedInvalidation.Merge(retryDerivedCopy)
-				result.DerivedInvalidation.HierarchyUnchanged = nil
-				result.capabilityPrior = nil
-				result.DerivedInvalidation.Files = appendUniqueSorted(result.DerivedInvalidation.Files, retryFiles...)
-				result.DerivedInvalidation.Flags |= DerivedInvalidatesImports | DerivedInvalidatesTests | DerivedInvalidatesContracts
+				result.joinRetryFiles(retryFiles)
 			}
 			files = appendUniqueSorted(files, retryFiles...)
 			needed = true
@@ -878,10 +874,7 @@ func (idx *Indexer) startStandaloneCatchup(work *catchupWork) *catchupRun {
 					} else {
 						mergeDerivedNonFiles(&result.DerivedInvalidation, retryDerivedCopy)
 					}
-					result.DerivedInvalidation.HierarchyUnchanged = nil
-					result.capabilityPrior = nil
-					result.DerivedInvalidation.Files = appendUniqueSorted(result.DerivedInvalidation.Files, ownRetryFiles...)
-					result.DerivedInvalidation.Flags |= DerivedInvalidatesImports | DerivedInvalidatesTests | DerivedInvalidatesContracts
+					result.joinRetryFiles(ownRetryFiles)
 				}
 				files = appendUniqueSorted(files, ownRetryFiles...)
 				needed = true
@@ -1068,10 +1061,7 @@ func (idx *Indexer) startStandaloneCatchup(work *catchupWork) *catchupRun {
 					} else {
 						result.DerivedInvalidation.Merge(pruneDerivedFiles(retryDerivedCopy, overflow))
 					}
-					result.DerivedInvalidation.HierarchyUnchanged = nil
-					result.capabilityPrior = nil
-					result.DerivedInvalidation.Files = appendUniqueSorted(result.DerivedInvalidation.Files, selectedOther...)
-					result.DerivedInvalidation.Flags |= DerivedInvalidatesImports | DerivedInvalidatesTests | DerivedInvalidatesContracts
+					result.joinRetryFiles(selectedOther)
 				}
 				if len(overflow) > 0 {
 					pruned := pruneDerivedFiles(retryDerivedCopy, appendUniqueSorted(ownRetryFiles, selectedOther...))
@@ -1448,10 +1438,7 @@ func (mi *MultiIndexer) planIncrementalRepoResolution(
 				if result != nil {
 					result.retriedResolution = true
 					result.DerivedInvalidation.Merge(retryDerivedCopy)
-					result.DerivedInvalidation.HierarchyUnchanged = nil
-					result.capabilityPrior = nil
-					result.DerivedInvalidation.Files = appendUniqueSorted(result.DerivedInvalidation.Files, retryFiles...)
-					result.DerivedInvalidation.Flags |= DerivedInvalidatesImports | DerivedInvalidatesTests | DerivedInvalidatesContracts
+					result.joinRetryFiles(retryFiles)
 				}
 				needed = true
 				exact = false
@@ -1464,10 +1451,7 @@ func (mi *MultiIndexer) planIncrementalRepoResolution(
 				if result != nil {
 					result.retriedResolution = true
 					result.DerivedInvalidation.Merge(retryDerivedCopy)
-					result.DerivedInvalidation.HierarchyUnchanged = nil
-					result.capabilityPrior = nil
-					result.DerivedInvalidation.Files = appendUniqueSorted(result.DerivedInvalidation.Files, retryFiles...)
-					result.DerivedInvalidation.Flags |= DerivedInvalidatesImports | DerivedInvalidatesTests | DerivedInvalidatesContracts
+					result.joinRetryFiles(retryFiles)
 				}
 				files = appendUniqueSorted(files, retryFiles...)
 				ownCrossRepoFiles = appendUniqueSorted(ownCrossRepoFiles, retryFiles...)
@@ -1485,10 +1469,7 @@ func (mi *MultiIndexer) planIncrementalRepoResolution(
 						} else {
 							mergeDerivedNonFiles(&result.DerivedInvalidation, retryDerivedCopy)
 						}
-						result.DerivedInvalidation.HierarchyUnchanged = nil
-						result.capabilityPrior = nil
-						result.DerivedInvalidation.Files = appendUniqueSorted(result.DerivedInvalidation.Files, ownRetryFiles...)
-						result.DerivedInvalidation.Flags |= DerivedInvalidatesImports | DerivedInvalidatesTests | DerivedInvalidatesContracts
+						result.joinRetryFiles(ownRetryFiles)
 					}
 					files = appendUniqueSorted(files, ownRetryFiles...)
 					ownCrossRepoFiles = appendUniqueSorted(ownCrossRepoFiles, ownRetryFiles...)
@@ -1831,10 +1812,7 @@ func (mi *MultiIndexer) planIncrementalRepoResolution(
 					} else {
 						result.DerivedInvalidation.Merge(pruneDerivedFiles(retryDerivedCopy, overflow))
 					}
-					result.DerivedInvalidation.HierarchyUnchanged = nil
-					result.capabilityPrior = nil
-					result.DerivedInvalidation.Files = appendUniqueSorted(result.DerivedInvalidation.Files, selectedOther...)
-					result.DerivedInvalidation.Flags |= DerivedInvalidatesImports | DerivedInvalidatesTests | DerivedInvalidatesContracts
+					result.joinRetryFiles(selectedOther)
 				}
 				if len(overflow) > 0 {
 					pruned := pruneDerivedFiles(retryDerivedCopy, appendUniqueSorted(ownRetryFiles, selectedOther...))

@@ -13,6 +13,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 	"go.uber.org/zap"
+	"go.uber.org/zap/zaptest/observer"
 
 	"github.com/zzet/gortex/internal/config"
 	"github.com/zzet/gortex/internal/graph"
@@ -82,6 +83,29 @@ func perSaveRestoreTree() map[string]string {
 	}
 }
 
+// perSaveRestoreSheet is a module that declares the name area several times, in
+// two shapes and not in the order the store returns them. With any edit the
+// name counts as changed, and the call in web/draw.ts is bound again.
+func perSaveRestoreSheet() map[string]string {
+	return map[string]string{
+		"web/sheet.ts": `export interface Sized { area(size: number): number }
+export class Square {
+  side = 1
+  area(size: number): number { return size * this.side }
+}
+export class Dot extends Square {
+  area(): number { return 0 }
+}
+export function area(): number { return 1 }
+export function watch(f: () => number) { return f }
+export function ping(): number { return 1 }
+export function start() { watch(ping) }
+export function fresh(): any { return null }
+`,
+		"web/draw.ts": "import { area } from './sheet'\nexport function draw(): number { return area() }\n",
+	}
+}
+
 func perSaveRestoreReplace(t *testing.T, text, from, to string) string {
 	t.Helper()
 	require.Contains(t, text, from, "fixture: the edit must apply")
@@ -90,6 +114,8 @@ func perSaveRestoreReplace(t *testing.T, text, from, to string) string {
 
 type perSaveRestoreCase struct {
 	name string
+	// files are added to the tree.
+	files map[string]string
 	// edits are the batch's new file contents; an empty one deletes the file.
 	edits map[string]string
 	// unset are flags the save's own plan must not carry: with them the rows
@@ -99,6 +125,12 @@ type perSaveRestoreCase struct {
 	extra string
 	// retry is a file whose resolution an earlier save left pending.
 	retry string
+	// drops is a file that records an implements row before the batch and must
+	// record none after it.
+	drops string
+	// quiet says that the captured rows suffice: the derived pass sets none of
+	// the unset flags itself.
+	quiet bool
 	// doors are the entry points the batch runs through; empty means multi.
 	// A reconcile runs in a new process, which carries no pending retry.
 	doors []string
@@ -118,6 +150,11 @@ func perSaveRestoreCases(t *testing.T) []perSaveRestoreCase {
 	methods := tree["shape/methods.go"]
 	parent := perSaveRestoreReplace(t, tree["shape/base.go"], "any { return nil }", "any { return &Base{} }")
 	root := perSaveRestoreReplace(t, tree["web/root.ts"], "return null", "return new Root()")
+	sheet := perSaveRestoreSheet()
+	sheetBody := perSaveRestoreReplace(t, sheet["web/sheet.ts"], "return null", "return new Dot()")
+	split := maps.Clone(sheet)
+	split["shape/tri.go"] = "package shape\n\n// Tri is a Shape.\ntype Tri struct{}\n\n// Tris makes one.\nfunc Tris() any { return nil }\n"
+	split["shape/tri_area.go"] = "package shape\n\n// Area is the area.\nfunc (Tri) Area() int { return 3 }\n"
 
 	var cases []perSaveRestoreCase
 	// Each edit alone, and with a file the batch does not re-parse. Alone,
@@ -175,26 +212,44 @@ func perSaveRestoreCases(t *testing.T) []perSaveRestoreCase {
 		// The declarations changed in a file that names no type.
 		perSaveRestoreCase{name: "methods_and_new_function", edits: map[string]string{"shape/methods.go": methods + newFunction},
 			unset: runtime, doors: []string{"standalone", "multi", "reconcile"}},
+		perSaveRestoreCase{name: "bodies_and_rebound_caller", files: sheet, edits: map[string]string{
+			"shape/shape.go": body, "web/sheet.ts": sheetBody,
+		}, unset: declarations | DerivedInvalidatesImports | runtime, extra: "web/draw.ts", quiet: true, doors: []string{"standalone", "multi"}},
+		perSaveRestoreCase{name: "parent_bodies_and_rebound_caller", edits: map[string]string{
+			"shape/base.go": parent, "web/root.ts": root, "web/api.ts": "export function alpha(n: number) { return 1 }\n",
+		}, unset: runtime, extra: "web/page.ts"},
+		perSaveRestoreCase{name: "body_and_rebound_caller_and_retry", files: sheet, edits: map[string]string{"web/sheet.ts": sheetBody},
+			unset: declarations | runtime, extra: "web/draw.ts", retry: "note/note.go"},
+		perSaveRestoreCase{name: "bodies_and_rebound_caller_and_deleted_method", files: split, edits: map[string]string{
+			"shape/tri.go":      perSaveRestoreReplace(t, split["shape/tri.go"], "any { return nil }", "any { return Tri{} }"),
+			"shape/tri_area.go": "", "web/sheet.ts": sheetBody,
+		}, extra: "web/draw.ts", drops: "shape/tri.go"},
 	)
 }
 
-func perSaveRestoreMulti(t *testing.T, store graph.Store) *MultiIndexer {
+func perSaveRestoreMulti(t *testing.T, store graph.Store, log *zap.Logger) *MultiIndexer {
 	t.Helper()
-	mi := NewMultiIndexer(store, goTSRegistry(), search.NewNull(), newTestConfigManager(t), zap.NewNop())
+	mi := NewMultiIndexer(store, goTSRegistry(), search.NewNull(), newTestConfigManager(t), log)
 	t.Cleanup(func() { require.NoError(t, mi.Close(context.Background())) })
 	return mi
 }
 
-func perSaveRestoreIndexer(t *testing.T, store graph.Store) *Indexer {
+func perSaveRestoreIndexer(t *testing.T, store graph.Store, log *zap.Logger) *Indexer {
 	t.Helper()
 	cfg, on := config.Default().Index, true
 	cfg.Coverage.Configs.Enabled = &on
-	idx := New(store, goTSRegistry(), cfg, zap.NewNop())
+	idx := New(store, goTSRegistry(), cfg, log)
 	t.Cleanup(func() { idx.Close() })
 	idx.SetRepoPrefix(builderRepoPrefix)
 	idx.SetWorkspaceID(builderRepoPrefix)
 	idx.SetProjectID(builderRepoPrefix)
 	return idx
+}
+
+func perSaveRestoreHolds(edges []*graph.Edge, file string, kind graph.EdgeKind) bool {
+	return slices.ContainsFunc(edges, func(e *graph.Edge) bool {
+		return e.Kind == kind && e.FilePath == builderRepoPrefix+"/"+file
+	})
 }
 
 // perSaveRestoreCompare fails when store and clean hold different rows, after
@@ -211,9 +266,7 @@ func perSaveRestoreCompare(t *testing.T, store, clean *store_sqlite.Store) {
 		"web/leaf.ts":      {graph.EdgeOverrides},
 	} {
 		for _, kind := range kinds {
-			require.True(t, slices.ContainsFunc(edges, func(e *graph.Edge) bool {
-				return e.Kind == kind && e.FilePath == builderRepoPrefix+"/"+file
-			}), "fixture: a clean index records no %s row at %s", kind, file)
+			require.True(t, perSaveRestoreHolds(edges, file, kind), "fixture: a clean index records no %s row at %s", kind, file)
 		}
 	}
 	extraNodes, lostNodes := diffRows(builderRenderNodes(store.AllNodes()), builderRenderNodes(clean.AllNodes()))
@@ -234,24 +287,31 @@ func TestPerSaveBatchRestoresReparsedFilesDerivedRows(t *testing.T) {
 		for _, door := range doors {
 			t.Run(c.name+"/"+door, func(t *testing.T) {
 				dir := builderTempDir(t, "repo")
-				builderWriteTree(t, dir, perSaveRestoreTree())
+				tree := perSaveRestoreTree()
+				maps.Copy(tree, c.files)
+				builderWriteTree(t, dir, tree)
 				entry := config.RepoEntry{Path: dir, Name: builderRepoPrefix}
 				store, clean := builderOpenStore(t, "updated"), builderOpenStore(t, "clean")
+				core, logs := observer.New(zap.InfoLevel)
+				log := zap.New(core)
 
 				var idx *Indexer
 				var mi *MultiIndexer
 				if door == "standalone" {
-					idx = perSaveRestoreIndexer(t, store)
+					idx = perSaveRestoreIndexer(t, store, log)
 					_, err := idx.Index(dir)
 					require.NoError(t, err)
 				} else {
-					mi = perSaveRestoreMulti(t, store)
+					mi = perSaveRestoreMulti(t, store, log)
 					_, err := mi.TrackRepo(entry)
 					require.NoError(t, err)
 					idx = mi.GetIndexer(builderRepoPrefix)
 				}
 				if c.retry != "" {
 					idx.recordPendingResolutionRetry([]string{builderRepoPrefix + "/" + c.retry}, false, DerivedInvalidationPlan{})
+				}
+				if c.drops != "" {
+					require.True(t, perSaveRestoreHolds(store.AllEdges(), c.drops, graph.EdgeImplements), "fixture: there is no row to drop")
 				}
 
 				var paths []string
@@ -265,6 +325,7 @@ func TestPerSaveBatchRestoresReparsedFilesDerivedRows(t *testing.T) {
 					bumpMtime(t, path, c.edits[name])
 				}
 
+				logs.TakeAll()
 				var result *IndexResult
 				var err error
 				switch door {
@@ -275,7 +336,7 @@ func TestPerSaveBatchRestoresReparsedFilesDerivedRows(t *testing.T) {
 				case "reconcile":
 					prior := mi.FileMtimes(builderRepoPrefix)
 					require.NoError(t, mi.Close(context.Background()))
-					result, err = perSaveRestoreMulti(t, store).ReconcileRepoCtx(t.Context(), entry, prior)
+					result, err = perSaveRestoreMulti(t, store, log).ReconcileRepoCtx(t.Context(), entry, prior)
 				}
 				require.NoError(t, err)
 				require.False(t, result.FullRetrack, "fixture: the batch must stay incremental")
@@ -283,8 +344,11 @@ func TestPerSaveBatchRestoresReparsedFilesDerivedRows(t *testing.T) {
 				plan := result.DerivedInvalidation
 				require.Zero(t, plan.Flags&c.unset, "fixture: with these flags the rows are derived again anyway")
 				for name, text := range c.edits {
-					if name != c.extra {
-						require.NotEmpty(t, text)
+					switch {
+					case name == c.extra:
+					case text == "":
+						require.Contains(t, plan.Files, builderRepoPrefix+"/"+name)
+					default:
 						require.Contains(t, plan.structuralFiles, builderRepoPrefix+"/"+name)
 					}
 				}
@@ -294,12 +358,24 @@ func TestPerSaveBatchRestoresReparsedFilesDerivedRows(t *testing.T) {
 				}
 
 				if door == "standalone" {
-					_, err = perSaveRestoreIndexer(t, clean).Index(dir)
+					_, err = perSaveRestoreIndexer(t, clean, zap.NewNop()).Index(dir)
 				} else {
-					_, err = perSaveRestoreMulti(t, clean).TrackRepo(entry)
+					_, err = perSaveRestoreMulti(t, clean, zap.NewNop()).TrackRepo(entry)
 				}
 				require.NoError(t, err)
+				if c.drops != "" {
+					require.False(t, perSaveRestoreHolds(clean.AllEdges(), c.drops, graph.EdgeImplements), "fixture: the row must go")
+				}
 				perSaveRestoreCompare(t, store, clean)
+				if c.quiet {
+					passes := logs.FilterMessage("incremental derived passes complete").All()
+					require.NotEmpty(t, passes)
+					for _, pass := range passes {
+						flags, logged := pass.ContextMap()["flags"].(uint32)
+						require.True(t, logged)
+						require.Zero(t, DerivedInvalidationFlags(flags)&c.unset, "families were derived again")
+					}
+				}
 			})
 		}
 	}
@@ -312,7 +388,7 @@ func TestPerSaveFallbackRestoresDerivedRows(t *testing.T) {
 	dir := builderTempDir(t, "repo")
 	builderWriteTree(t, dir, perSaveRestoreTree())
 	store, clean := builderOpenStore(t, "updated"), builderOpenStore(t, "clean")
-	idx := perSaveRestoreIndexer(t, store)
+	idx := perSaveRestoreIndexer(t, store, zap.NewNop())
 	_, err := idx.Index(dir)
 	require.NoError(t, err)
 
@@ -334,7 +410,7 @@ func TestPerSaveFallbackRestoresDerivedRows(t *testing.T) {
 	require.False(t, result.capabilityPrior.covers(plan.structuralFiles), "fixture: the fallback must have indexed the file")
 	require.Zero(t, plan.Flags&(DerivedInvalidatesDeclarations|DerivedInvalidatesRuntime))
 
-	_, err = perSaveRestoreIndexer(t, clean).Index(dir)
+	_, err = perSaveRestoreIndexer(t, clean, zap.NewNop()).Index(dir)
 	require.NoError(t, err)
 	// The fallback leaves other rows of the file unresolved; those are not
 	// the derived passes' to restore.

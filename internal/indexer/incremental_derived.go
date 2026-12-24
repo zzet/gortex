@@ -314,7 +314,9 @@ func (mi *MultiIndexer) runIncrementalDerivedPassesWithPriorTopologyHeld(
 	}
 	mi.mu.RUnlock()
 
-	if merged.hierarchyUnchanged() && prior.covers(merged.Files) {
+	// The files that only have references bound again kept their rows.
+	changed := merged.changedFiles()
+	if merged.hierarchyUnchanged() && prior.covers(changed) {
 		// The files' hierarchy is as it was, so the inference would land
 		// exactly the rows it landed before the eviction took them: they are
 		// republished instead of re-inferred over the repository's
@@ -396,14 +398,14 @@ func (mi *MultiIndexer) runIncrementalDerivedPassesWithPriorTopologyHeld(
 		report.Capability = readsEnv + execProc + fields
 		report.CapabilityMs = time.Since(phase).Milliseconds()
 		notePassFaults("capability")
-	} else if prior.covers(merged.Files) {
+	} else if prior.covers(changed) {
 		// The runtime fingerprint is unchanged, but every file here was
 		// structurally re-parsed: the eviction deleted the capability rows its
 		// nodes source (and the ones pointing at its re-keyed definitions), and
 		// nothing else re-derives them. The prior bounds that to the files and
 		// the sources whose rows the eviction deleted.
 		phase = time.Now()
-		readsEnv, execProc, fields := synthesizeCapabilityEdgesForFilesWithPrior(mi.graph, prior, merged.Files)
+		readsEnv, execProc, fields := synthesizeCapabilityEdgesForFilesWithPrior(mi.graph, prior, changed)
 		report.Capability = readsEnv + execProc + fields
 		report.CapabilityMs = time.Since(phase).Milliseconds()
 		notePassFaults("capability")
@@ -411,11 +413,11 @@ func (mi *MultiIndexer) runIncrementalDerivedPassesWithPriorTopologyHeld(
 	frameworkRuns := merged.Flags.Has(DerivedInvalidatesDeclarations) ||
 		merged.Flags.Has(DerivedInvalidatesImports) ||
 		merged.Flags.Has(DerivedInvalidatesRuntime)
-	if !frameworkRuns && prior.covers(merged.Files) && prior.fnValue != nil {
+	if !frameworkRuns && prior.covers(changed) && prior.fnValue != nil {
 		// The files were re-parsed, so their fn-value registrations went with
 		// the eviction; no framework pass runs to land them again.
 		phase = time.Now()
-		report.Framework = resolver.ResolveFnValueCallbacksForFiles(mi.graph, merged.Files, prior.fnValue)
+		report.Framework = resolver.ResolveFnValueCallbacksForFiles(mi.graph, changed, prior.fnValue)
 		report.FrameworkMs = time.Since(phase).Milliseconds()
 		notePassFaults("framework")
 	}
