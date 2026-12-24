@@ -370,12 +370,16 @@ func relativeToSelectedRoot(p, root string) string {
 func (s *Server) mapAbsolutePathFilters(ctx context.Context, view viewPathRoot, paths []string) ([]string, error) {
 	var repos []string
 	for i, p := range paths {
-		if s.multiIndexer == nil || !filepath.IsAbs(p) || view.contains(p) {
+		if s.multiIndexer == nil || !filepath.IsAbs(p) {
 			continue
 		}
 		checkout, found, err := s.registeredCheckoutForPath(ctx, p)
 		if err != nil {
 			return nil, err
+		}
+		// Only a checkout nested in the view owns a path that the view contains.
+		if view.contains(p) && (!found || pathkey.EqualPaths(checkout.RootPath, view.root) || !view.contains(checkout.RootPath)) {
+			continue
 		}
 		if found && pathkey.EqualPaths(checkout.RootPath, view.root) {
 			paths[i] = filepath.Join(view.root, relativeToSelectedRoot(p, view.root))

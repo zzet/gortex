@@ -104,32 +104,102 @@ func TestAbsolutePathFilterMapsToTheTrackedRepository(t *testing.T) {
 	})
 }
 
+func TestAbsolutePathFilterNarrowsToAFolder(t *testing.T) {
+	stack := newViewStackWithSibling(t)
+	var files []string
+	for _, dir := range []string{"sub", "submarine"} {
+		file := filepath.Join(stack.repoRoot, dir, "keep.go")
+		require.NoError(t, os.MkdirAll(filepath.Dir(file), 0o755))
+		require.NoError(t, os.WriteFile(file, []byte("package "+dir+"\n\nfunc Keeper() {}\n"), 0o644))
+		files = append(files, file)
+	}
+	_, err := stack.srv.multiIndexer.IncrementalReindexRepoObserved("repo", files, nil)
+	require.NoError(t, err)
+	for _, tool := range absolutePathTools(stack.srv) {
+		t.Run(tool.name, func(t *testing.T) {
+			res, err := stack.callHandler(t, stack.repoRoot, tool.name,
+				cloneArgsWith(tool.args, map[string]any{"path": filepath.Join(stack.repoRoot, "sub"), "format": "json"}), tool.handler)
+			require.NoError(t, err)
+			text := viewResultText(t, res)
+			require.False(t, res.IsError, text)
+			require.Contains(t, text, "repo/sub/keep.go")
+			require.NotContains(t, text, "repo/submarine/keep.go")
+			require.NotContains(t, text, "repo/keep.go")
+		})
+	}
+}
+
+func TestAbsolutePathFilterInAnotherWorkspaceShowsNothing(t *testing.T) {
+	stack := newViewStackWithSibling(t)
+	for _, tool := range absolutePathTools(stack.srv) {
+		args := cloneArgsWith(tool.args, map[string]any{"path": filepath.Join(stack.otherRoot, "other.go"), "format": "json"})
+		for key, value := range map[string]string{"query": "Other", "task": "change Other"} {
+			if _, ok := args[key]; ok {
+				args[key] = value
+			}
+		}
+		for name, tc := range map[string]struct {
+			cwd   string
+			found bool
+		}{
+			"from its own workspace": {stack.otherRoot, true},
+			"from another workspace": {stack.repoRoot, false},
+		} {
+			t.Run(tool.name+"/"+name, func(t *testing.T) {
+				res, err := stack.callHandler(t, tc.cwd, tool.name, args, tool.handler)
+				require.NoError(t, err)
+				text := viewResultText(t, res)
+				require.Equal(t, tc.found, strings.Contains(text, "other/other.go"), text)
+			})
+		}
+	}
+}
+
 func TestAbsolutePathFilterInAnotherWorktreeNamesItsView(t *testing.T) {
 	stack := newViewStackWithSibling(t)
 	second := filepath.Join(stack.repoRoot, ".worktrees", "second")
-	require.NoError(t, os.MkdirAll(second, 0o755))
-	require.NoError(t, stack.store.Catalog().UpsertCheckout(context.Background(), store_sqlite.Checkout{
-		CheckoutID: "wt-second", Incarnation: "inc-second", FamilyID: viewTestFamily, RootPath: second,
-		GitDir: filepath.Join(stack.repoRoot, ".git", "worktrees", "second"), AdminName: "second",
-		State:       store_sqlite.CheckoutStateReady,
-		DesiredMode: store_sqlite.CheckoutModeAutomatic, EffectiveMode: store_sqlite.CheckoutModeAutomatic, LastSeen: 101,
-	}))
+	inner := filepath.Join(stack.worktreeRoot, ".worktrees", "inner")
+	for name, root := range map[string]string{"second": second, "inner": inner} {
+		gitDir := filepath.Join(stack.repoRoot, ".git", "worktrees", name)
+		require.NoError(t, os.MkdirAll(root, 0o755))
+		require.NoError(t, os.WriteFile(filepath.Join(root, ".git"), []byte("gitdir: "+gitDir+"\n"), 0o644))
+		require.NoError(t, os.WriteFile(filepath.Join(root, "keep.go"), []byte("package repo\n\nfunc Keeper() {}\n"), 0o644))
+		require.NoError(t, stack.store.Catalog().UpsertCheckout(context.Background(), store_sqlite.Checkout{
+			CheckoutID: "wt-" + name, Incarnation: "inc-" + name, FamilyID: viewTestFamily, RootPath: root,
+			GitDir: gitDir, AdminName: name,
+			State:       store_sqlite.CheckoutStateReady,
+			DesiredMode: store_sqlite.CheckoutModeAutomatic, EffectiveMode: store_sqlite.CheckoutModeAutomatic, LastSeen: 101,
+		}))
+	}
+	link := filepath.Join(stack.repoRoot, "linked")
+	require.NoError(t, os.Symlink(stack.worktreeRoot, link))
 
 	for _, tool := range absolutePathTools(stack.srv) {
 		for name, tc := range map[string]struct{ cwd, root string }{
 			"from the primary":           {stack.repoRoot, stack.worktreeRoot},
 			"nested in the primary root": {stack.repoRoot, second},
 			"from a different worktree":  {stack.worktreeRoot, second},
+			"nested in its own worktree": {stack.worktreeRoot, inner},
 		} {
-			t.Run(tool.name+"/"+name, func(t *testing.T) {
-				res, err := stack.callHandler(t, tc.cwd, tool.name,
-					cloneArgsWith(tool.args, map[string]any{"path": filepath.Join(tc.root, "keep.go"), "format": "json"}), tool.handler)
-				require.NoError(t, err)
-				text := viewResultText(t, res)
-				require.True(t, res.IsError, text)
-				require.Contains(t, text, worktreeViewHint(tc.root))
-			})
+			for kind, path := range map[string]string{"file": filepath.Join(tc.root, "keep.go"), "root": tc.root} {
+				t.Run(tool.name+"/"+name+"/"+kind, func(t *testing.T) {
+					res, err := stack.callHandler(t, tc.cwd, tool.name,
+						cloneArgsWith(tool.args, map[string]any{"path": path, "format": "json"}), tool.handler)
+					require.NoError(t, err)
+					text := viewResultText(t, res)
+					require.True(t, res.IsError, text)
+					require.Contains(t, text, worktreeViewHint(tc.root))
+				})
+			}
 		}
+
+		// A link in the primary that leads into the session's worktree is no other checkout.
+		t.Run(tool.name+"/link into its own worktree", func(t *testing.T) {
+			res, err := stack.callHandler(t, stack.worktreeRoot, tool.name,
+				cloneArgsWith(tool.args, map[string]any{"path": filepath.Join(link, "keep.go"), "format": "json"}), tool.handler)
+			require.NoError(t, err)
+			require.NotContains(t, viewResultText(t, res), string(graphview.CodeSelectorConflict))
+		})
 	}
 
 	// A session whose own graph is behind selects the source lane first.
