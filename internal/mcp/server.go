@@ -462,6 +462,10 @@ type Server struct {
 	mutationCommits    mutationCommitLedger
 	pendingSourceFiles pendingSourceRegistry
 
+	// slowSourceReads holds the checkouts whose files a name search could not
+	// all read in time (source_name_search.go).
+	slowSourceReads slowSourceReads
+
 	// mutationPreCommitHook is a fault-injection seam, nil in production. It
 	// fires between registering a commit and the cancellation gate that guards
 	// the write — the window a real deadline hits when it lands after the

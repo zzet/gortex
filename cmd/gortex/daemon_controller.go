@@ -2000,7 +2000,7 @@ func buildLaneStatusFor(gate *indexer.ViewBuildGate, now time.Time) *daemon.Buil
 	if st.WaitSamples > 0 {
 		out.WaitAvgMS = durationMS(st.TotalWait / time.Duration(st.WaitSamples))
 	}
-	if st.Active {
+	if st.Active || st.Holder != nil {
 		holder := &daemon.BuildLaneHolderStatus{Kind: "undeclared"}
 		since := st.ActiveSince
 		if h := st.Holder; h != nil {

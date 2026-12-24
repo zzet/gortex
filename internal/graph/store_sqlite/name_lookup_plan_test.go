@@ -21,9 +21,9 @@ func withLiveStoreNodeStats(t *testing.T, s *Store) {
 		{"nodes_by_file", "1466778 69 69"},
 		{"nodes_by_generation", "1466778 1001 1"},
 		{"nodes_by_kind", "1466778 1001 201"},
-		{"nodes_by_name", "1466778 3 2"},
+		{"nodes_by_name", "1466778 1001 3 2 1 1 1 1 1"},
 		{"nodes_by_repo", "1466778 1001 1001"},
-		{"nodes_by_repo_language_name", "1466776 1001 167 3 2"},
+		{"nodes_by_repo_language_name", "1466776 1001 167 167 3"},
 	}
 	_, err := s.writerDB.Exec(`ANALYZE sqlite_schema`)
 	require.NoError(t, err)
@@ -85,7 +85,7 @@ func TestRepoNameReadsSeekUnderTheLiveStoreStatistics(t *testing.T) {
 		inArgs = append(inArgs, n)
 	}
 	inArgs = append(inArgs, s.viewGen)
-	require.Contains(t, planOf(t, s, inList, inArgs...), "(repo_prefix=? AND language=?)", "precondition: the statistics reproduce the flip")
+	require.Contains(t, planOf(t, s, inList, inArgs...), "(repo_prefix=? AND language=? AND view_gen=?)", "precondition: the statistics reproduce the flip")
 
 	// The reads run the seek statements.
 	var used []string
@@ -97,10 +97,10 @@ func TestRepoNameReadsSeekUnderTheLiveStoreStatistics(t *testing.T) {
 
 	plan := planOf(t, s, repoLanguageNamesSeekSQL, string(langsJSON), string(namesJSON), "repo", s.viewGen)
 	t.Logf("repo+languages plan: %s", plan)
-	require.Contains(t, plan, "nodes_by_repo_language_name (repo_prefix=? AND language=? AND name=?)")
+	require.Contains(t, plan, "nodes_by_repo_language_name (repo_prefix=? AND language=? AND view_gen=? AND name=?)")
 	plan = planOf(t, s, repoNamesSeekSQL, string(namesJSON), s.viewGen, "repo")
 	t.Logf("repo plan: %s", plan)
-	require.Contains(t, plan, "(name=? AND view_gen=?)")
+	require.Contains(t, plan, "(view_gen=? AND name=?)")
 	require.NotContains(t, plan, "nodes_by_repo (")
 
 	// Parity with the IN-list reads.

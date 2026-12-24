@@ -19,7 +19,7 @@ func TestRetainedBudgetGraceExpiresAfterDisplacement(t *testing.T) {
 			f, l, c := newCheckoutCostFixture(t)
 			f.ensureRowCounters()
 			t.Cleanup(func() { viewmetrics.SetGauge(viewmetrics.RetainedLayerGraceBytes, 0) })
-			old, key := f.publishLayerWithRows(c.checkoutID, CommitLayerGenerationKind, commitLayerID(c.checkoutID), 0, "old", 1024, 2)
+			old, key := f.publishLayerWithRows(c.checkoutID, CommitLayerGenerationKind, commitLayerID(c.checkoutID), 0, "old", 1024, 4)
 			c.retainCommit(t.Context(), key, old)
 			c.rememberRoutedCommit(old)
 			f.now = f.now.Add(time.Hour) // age of the route is not age of displacement
@@ -29,7 +29,7 @@ func TestRetainedBudgetGraceExpiresAfterDisplacement(t *testing.T) {
 				c.rememberRoutedCommit(active)
 			}
 			price := f.indexedBytes(old)
-			limit := price * 4 / 5 // price fits exactly at the ceiling
+			limit := price * 4 / 5 // four rows cost a multiple of 5, so price fits exactly at the ceiling
 			isolateRetainedBudgetEnv(t, "0", "0", fmt.Sprint(limit))
 			coords := l.registeredCoordinators()
 			sweep := func() {
@@ -70,9 +70,9 @@ func TestRetainedBudgetRouteFlappingRespectsAggregateGrace(t *testing.T) {
 			var parents [2]int64
 			var tips [2][2]retainedCommitLayer
 			for branch, name := range []string{"A", "B"} {
-				parents[branch], _ = f.publishLayerWithRows(first.checkoutID, CommitLayerGenerationKind, commitLayerID(first.checkoutID), 0, "base-"+name, 1024, 2)
+				parents[branch], _ = f.publishLayerWithRows(first.checkoutID, CommitLayerGenerationKind, commitLayerID(first.checkoutID), 0, "base-"+name, 1024, 4)
 				for i, c := range coords {
-					id, key := f.publishLayerWithRows(c.checkoutID, CommitLayerGenerationKind, commitLayerID(c.checkoutID), parents[branch], c.checkoutID+name, 1024, 2)
+					id, key := f.publishLayerWithRows(c.checkoutID, CommitLayerGenerationKind, commitLayerID(c.checkoutID), parents[branch], c.checkoutID+name, 1024, 4)
 					c.retainCommit(t.Context(), key, id)
 					tips[branch][i] = retainedCommitLayer{generationID: id, key: key}
 				}

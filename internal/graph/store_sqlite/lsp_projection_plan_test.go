@@ -46,8 +46,8 @@ func TestLSPInEdgesByNodeIDsAndKindsPlanSeeksEdgesByTo(t *testing.T) {
 	assertPlan := func(t *testing.T, ctx context.Context, conn *sql.Conn, regime string) {
 		t.Helper()
 		plan := strings.Join(explainOnConn(t, ctx, conn, lspInEdgesByNodeIDsAndKindsSQL, idsJSON, kindsJSON, store.viewGen), "\n")
-		if !strings.Contains(plan, "edges_by_to (view_gen=? AND to_id=? AND kind=?)") {
-			t.Fatalf("%s: inbound projection does not seek edges_by_to on (view_gen, to_id, kind):\n%s", regime, plan)
+		if !strings.Contains(plan, "edges_by_to (view_gen=? AND to_key=? AND kind=?)") {
+			t.Fatalf("%s: inbound projection does not seek edges_by_to on (view_gen, to_key, kind):\n%s", regime, plan)
 		}
 		if strings.Contains(plan, "edges_by_from") || strings.Contains(plan, "edges_by_generation") || strings.Contains(plan, "SCAN e") {
 			t.Fatalf("%s: inbound projection walks the edge table:\n%s", regime, plan)

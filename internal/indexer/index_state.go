@@ -227,7 +227,8 @@ func (idx *Indexer) reconcileRepoIndexState(ctx context.Context, rootAbs string,
 	// It bounds what this boundary pays, it does not make it free: the pass
 	// stops starting new indexes once its budget is spent, so the gates above
 	// are held for that budget, plus the one index already in flight, plus one
-	// bounded sqlite_schema reload at the end of a completed pass. The rest of
+	// bounded sqlite_schema reload at the end of a completed pass, for each
+	// family of indexes that is due. The rest of
 	// the work list rides a resume cursor to the next commit or HEAD move,
 	// which is where the family finishes. Four reads sit outside that bound
 	// and are paid under these same gates — two health probes, the
