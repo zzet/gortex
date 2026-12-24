@@ -285,6 +285,10 @@ type contractActorWant struct {
 	// priorityRepo is a scheduling hint, separate from repo's source/recapture
 	// anchor. A coalesced request must not rehome the retained source.
 	priorityRepo string
+	// needsSource says that these inputs came with a request's view. Only
+	// such a view can capture them, also for an actor without a checkout: a
+	// view of a commit shares the actor of the main checkout.
+	needsSource bool
 }
 
 type contractActorKeySeq struct {
@@ -670,7 +674,7 @@ func (c *ContractAnalysisCoordinator) Schedule(ctx context.Context, req Contract
 			// Renew work whose interest expired, or whose promise resolved
 			// stale, using the inputs and source this request captured.
 			dropped, a.want.source, kept = a.want.source, req.Source, true
-			a.want.inputs = req.Inputs
+			a.want.inputs, a.want.needsSource = req.Inputs, req.Source != nil
 			a.want.repo, a.want.checkout = req.Key.RepoPrefix, req.Key.CheckoutID
 			a.interestExpired = false
 			a.seq++
@@ -698,7 +702,7 @@ func (c *ContractAnalysisCoordinator) Schedule(ctx context.Context, req Contract
 	// source.
 	dropped = a.want.source
 	a.seq++
-	a.want = contractActorWant{key: key, seq: a.seq, epoch: req.Epoch, inputs: req.Inputs, source: req.Source, repo: req.Key.RepoPrefix, checkout: req.Key.CheckoutID}
+	a.want = contractActorWant{key: key, seq: a.seq, epoch: req.Epoch, inputs: req.Inputs, source: req.Source, repo: req.Key.RepoPrefix, checkout: req.Key.CheckoutID, needsSource: req.Source != nil}
 	if req.PriorityTarget {
 		a.want.priorityRepo = req.Key.RepoPrefix
 	}
@@ -1268,7 +1272,8 @@ func (c *ContractAnalysisCoordinator) recapture(a *contractActor, epoch uint64, 
 			// The inputs are as wanted, captured again at this epoch: a
 			// refusal of them waits for the next Published.
 			a.retryOnInputs = false
-			a.want.epoch = max(a.want.epoch, epoch)
+			// These are the main checkout's own inputs: no view is needed.
+			a.want.epoch, a.want.needsSource = max(a.want.epoch, epoch), false
 			c.enqueueLocked(a, contractJobTriggerPublished, now)
 		}
 		return
@@ -1309,8 +1314,9 @@ func (c *ContractAnalysisCoordinator) startActor(a *contractActor, want contract
 	reacquire := !a.primary() && want.source == nil && c.options.LinkedInputs != nil
 	if !reacquire {
 		switch {
-		case !a.primary() && want.source == nil:
-			// A requeued handoff actor has no source left to capture.
+		case want.source == nil && (!a.primary() || want.needsSource):
+			// A requeued handoff actor has no source left to capture. The
+			// next request brings one.
 			c.endCapture(a, want, ContractActorInputsStale)
 			return
 		case want.inputs == nil:
@@ -1534,7 +1540,7 @@ func (c *ContractAnalysisCoordinator) endCapture(a *contractActor, want contract
 	switch result {
 	case ContractActorInputsStale:
 		a.retryOnInputs = true
-		if !a.primary() || c.options.Inputs == nil {
+		if !a.primary() || want.needsSource || c.options.Inputs == nil {
 			a.resolveLocked(want.seq, ContractActorInputsStale)
 		}
 	case ContractActorFailed:
