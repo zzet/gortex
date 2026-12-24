@@ -653,6 +653,7 @@ func (h *HTTPExtractor) extract(
 
 	var out []Contract
 	fileConsts := &sameFileURLConsts{text: text}
+	syntax := newJSSyntax(filePath, lang, text)
 
 	// C# ASP.NET attribute routing needs class context: a controller's
 	// class-level [Route("api/[controller]")] prefix and its verb-less
@@ -668,7 +669,7 @@ func (h *HTTPExtractor) extract(
 	// FrameworkRoutePass registry (framework_registry.go) below. React Router
 	// routes are JSX/object-config derived.
 	if (lang == "typescript" || lang == "javascript") && hasReactRouterMarkers(src) {
-		out = append(out, h.extractReactRouterRoutes(filePath, text, lines, fileNodes, lang, tree)...)
+		out = append(out, h.extractReactRouterRoutes(filePath, text, lines, fileNodes, lang, tree, syntax)...)
 	}
 
 	// Go AST-based route detection (Phase 2 of spec-contract-extraction.md).
@@ -700,6 +701,9 @@ func (h *HTTPExtractor) extract(
 			continue
 		}
 		for _, m := range pat.re.FindAllStringSubmatchIndex(text, -1) {
+			if syntax.inComment(m[0]) {
+				continue
+			}
 			lineNum := lineAtOffset(lines, m[0])
 			method := pat.method
 			path := ""
@@ -802,7 +806,7 @@ func (h *HTTPExtractor) extract(
 			// bind. The JS/TS extractor gives it a handler node on the line of
 			// the route call, which findEnclosingSymbol above has found when
 			// there is one. Do not build its ID here: these patterns match
-			// text, so they also match a route in a comment, which has no such
+			// text, so they also match a route in a string, which has no such
 			// node, and one record whose owner does not exist fails the
 			// contract analysis of the whole workspace. Without a handler node
 			// the route belongs to its file.
@@ -894,7 +898,7 @@ func (h *HTTPExtractor) extract(
 	// with no edits here.
 	out = append(out, runFrameworkRoutePasses(&RouteExtractCtx{
 		FilePath: filePath, Src: src, Text: text, Lines: lines,
-		FileNodes: fileNodes, Lang: lang, Tree: tree, H: h,
+		FileNodes: fileNodes, Lang: lang, Tree: tree, H: h, syntax: syntax,
 	})...)
 
 	// Configurable HTTP-client wrapper aliases. Calls to a
@@ -904,7 +908,7 @@ func (h *HTTPExtractor) extract(
 	// fetch/axios consumer heuristics, which are TS/JS only. Stays
 	// hard-wired: its gate reads h.ClientAliases (instance state), not src.
 	if len(h.ClientAliases) > 0 && (lang == "typescript" || lang == "javascript") {
-		out = append(out, h.detectClientAliasConsumers(filePath, text, lines, fileNodes, lang, tree, fileConsts)...)
+		out = append(out, h.detectClientAliasConsumers(filePath, text, lines, fileNodes, lang, tree, fileConsts, syntax)...)
 	}
 
 	// Import-gated HTTP client-library consumers for the languages whose client
