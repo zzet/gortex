@@ -4,6 +4,7 @@ package indexer
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"path/filepath"
@@ -1904,13 +1905,15 @@ func TestCommitBuildRemovalExpiryAndOrphanRecovery(t *testing.T) {
 	})
 }
 
-func TestCommitBuildWALPressureStaysSeparateFromPrioritySuspension(t *testing.T) {
+// newWithdrawalPressureFixture is a worktree whose commit layer has > 512
+// context edges, so its on-disk withdrawal spans at least two bounded 512-unit
+// slices, over a store whose log starts well below its mark of 8 MiB. The
+// second connection is for the reader that pins the log and the writes that
+// fill it, into wal_pin_test.
+func newWithdrawalPressureFixture(t *testing.T) (*commitResumeFixture, *sql.DB) {
+	t.Helper()
 	t.Setenv("GORTEX_SQLITE_WAL_RECLAIM_MB", "8")
 	t.Setenv("GORTEX_SHADOW_MAX_FILES", "0")
-
-	// Build a tree with > 512 context edges so on-disk withdrawal spans at least
-	// two bounded 512-unit slices: slice 1 yields on the background turn, and
-	// slice 2 runs on the interactive resumed turn where WAL pressure triggers.
 	baseTree := map[string]string{
 		"go.mod":  "module example.com/walresume\n\ngo 1.22\n",
 		"core.go": "package fixture\nfunc Pivot() int { return 1 }\n",
@@ -1931,15 +1934,123 @@ func TestCommitBuildWALPressureStaysSeparateFromPrioritySuspension(t *testing.T)
 	builderGit(t, f.worktree, "add", "-A")
 	builderGit(t, f.worktree, "commit", "-m", "scale target")
 
-	raw := parityOpenRaw(t, f.store)
-	_, err := raw.Exec("PRAGMA busy_timeout = 5000")
+	raw, err := sql.Open("sqlite", f.store.Path()+"?_pragma=busy_timeout(5000)")
 	require.NoError(t, err)
+	t.Cleanup(func() { _ = raw.Close() })
 	_, err = raw.Exec("CREATE TABLE wal_pin_test(payload BLOB)")
 	require.NoError(t, err)
-	// Truncate fixture-setup WAL so Step 1 starts well below the 8 MB mark.
 	_, err = raw.Exec("PRAGMA wal_checkpoint(TRUNCATE)")
 	require.NoError(t, err)
+	return f, raw
+}
 
+// The withdrawal at the end of a background commit build writes in slices, and
+// each needs headroom in the log. Copying the log can take longer than the half
+// second their waits share, and the refusal threw the whole build away. It now
+// waits as long as a startup reconcile, unless a save needs the lane.
+func TestBackgroundCommitBuildWaitsForTheLog(t *testing.T) {
+	// start prepares a build that finds the log over its mark after its first
+	// slice. A reader keeps it there until unpin. pinned must not block.
+	start := func(t *testing.T, pinned func(f *commitResumeFixture, unpin func())) (*commitResumeFixture, *CheckoutCoordinator) {
+		t.Helper()
+		f, raw := newWithdrawalPressureFixture(t)
+		c := f.newCoordinator(t, CheckoutCoordinatorConfig{Debounce: time.Hour, PollInterval: -1})
+		var later atomic.Bool
+		c.builder.withdrawalCommitted = func(h *store_sqlite.Store) error {
+			if later.Swap(true) {
+				return nil
+			}
+			reader, err := raw.BeginTx(context.Background(), nil)
+			if err != nil {
+				return err
+			}
+			unpin := func() { _ = reader.Rollback() }
+			t.Cleanup(unpin)
+			var rows int
+			if err := reader.QueryRow("SELECT count(*) FROM wal_pin_test").Scan(&rows); err != nil {
+				return err
+			}
+			if _, err := raw.Exec("INSERT INTO wal_pin_test VALUES (zeroblob(9 << 20))"); err != nil {
+				return err
+			}
+			if h.RefreshWALReady() {
+				return errors.New("pinned WAL did not exceed threshold")
+			}
+			pinned(f, unpin)
+			return nil
+		}
+		return f, c
+	}
+	// save asks for the lane a second into the wait, as an edit of another
+	// checkout does, and reports whether it had to wait for it.
+	save := func(f *commitResumeFixture) <-chan error {
+		got := make(chan error, 1)
+		go func() {
+			time.Sleep(time.Second)
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			release, err := f.gate.Acquire(ctx, ViewBuildInteractive)
+			if err == nil {
+				release()
+			}
+			got <- err
+		}()
+		return got
+	}
+
+	t.Run("and publishes what it has built", func(t *testing.T) {
+		f, c := start(t, func(_ *commitResumeFixture, unpin func()) { time.AfterFunc(1500*time.Millisecond, unpin) })
+		out := runOneBackgroundCycle(t, c)
+		require.NoError(t, out.Err)
+		require.True(t, out.CommitBuilt, "%+v", out)
+		built := commitGenerationsForCheckout(t, f.catalog, f.checkoutID)
+		require.Len(t, built, 1)
+		require.Equal(t, built[0].GenerationID, f.route().CommitGenerationID)
+	})
+
+	t.Run("and gives the lane to a save", func(t *testing.T) {
+		var got <-chan error
+		var release func()
+		f, c := start(t, func(f *commitResumeFixture, unpin func()) { got, release = save(f), unpin })
+		out := runOneBackgroundCycle(t, c)
+		require.NoError(t, out.Err)
+		require.Equal(t, laneYieldedToInteractive, out.YieldedTo, "%+v", out)
+		require.NoError(t, <-got, "the save waited for the log")
+		c.mu.Lock()
+		require.NotNil(t, c.suspendedCommit)
+		suspended := c.suspendedCommit.generationID
+		c.mu.Unlock()
+
+		release()
+		require.NoError(t, f.store.AwaitWarmupWAL(t.Context()))
+		out = runOneBackgroundCycle(t, c)
+		require.NoError(t, out.Err)
+		require.True(t, out.CommitBuilt, "%+v", out)
+		require.Equal(t, suspended, f.route().CommitGenerationID)
+	})
+
+	t.Run("but not when a save cannot take the lane", func(t *testing.T) {
+		var got <-chan error
+		f, c := start(t, func(f *commitResumeFixture, _ func()) { got = save(f) })
+		// A build that was starved keeps the lane for one unit of work.
+		c.importAdmissionBarrier = func(context.Context) {
+			f.gate.mu.Lock()
+			f.gate.activeStarved = true
+			f.gate.mu.Unlock()
+		}
+		out := runOneBackgroundCycle(t, c)
+		require.NoError(t, out.Err)
+		require.NoError(t, <-got, "the save waited for the log")
+		built := commitGenerationsForCheckout(t, f.catalog, f.checkoutID)
+		require.Len(t, built, 1)
+		require.Equal(t, store_sqlite.ViewGenerationReady, built[0].State)
+	})
+}
+
+// The first slice yields on the background turn, and the second one runs on the
+// interactive resumed turn where WAL pressure triggers.
+func TestCommitBuildWALPressureStaysSeparateFromPrioritySuspension(t *testing.T) {
+	f, raw := newWithdrawalPressureFixture(t)
 	outcomes := make(chan CheckoutCycle, 8)
 	c := f.newCoordinator(t, CheckoutCoordinatorConfig{
 		Debounce:     time.Hour,

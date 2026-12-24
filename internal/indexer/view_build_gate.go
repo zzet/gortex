@@ -968,6 +968,18 @@ func (g *ViewBuildGate) retirementDemand() (interactive, background bool) {
 	return len(g.interactive) > 0, len(g.background) > 0
 }
 
+// interactiveWaiting reports an interactive build that waits for the lane and
+// could take it. NoteYieldable does not ask every background holder to yield to
+// one, so a holder that waits for something else has to look for itself.
+func (g *ViewBuildGate) interactiveWaiting() bool {
+	if g == nil {
+		return false
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.eligibleCountLocked(g.interactive) > 0
+}
+
 func (g *ViewBuildGate) Stats() ViewBuildGateStats {
 	if g == nil {
 		return ViewBuildGateStats{Open: true}
