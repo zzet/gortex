@@ -17,7 +17,11 @@ import (
 	"go.uber.org/zap"
 )
 
-func TestContractFollowupPublishesCanonicalColdFixtureFiles(t *testing.T) {
+// runColdContractFollowup indexes files as a new repository "fixture", runs
+// its contract analysis and returns the store, the files the analysis covered
+// and the contracts it published, by ID.
+func runColdContractFollowup(t *testing.T, files map[string]string) (*store_sqlite.Store, []ContractFollowupFile, map[string]*graph.Node) {
+	t.Helper()
 	// A hang guard over the whole cold index, reconcile and follow-up, not a
 	// latency claim: a slow Windows runner took more than 5 s for the whole.
 	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
@@ -26,9 +30,11 @@ func TestContractFollowupPublishesCanonicalColdFixtureFiles(t *testing.T) {
 	t.Cleanup(idx.Close)
 	idx.SetRepoPrefix("fixture")
 	root := t.TempDir()
-	require.NoError(t, os.MkdirAll(filepath.Join(root, "testdata"), 0o755))
-	writeFile(t, filepath.Join(root, "testdata", "data.json"), `{"fixture_key":"accepted-json"}`)
-	writeFile(t, filepath.Join(root, "testdata", "endpoint.go"), "package fixture\nfunc register(router *Router) { router.GET(\"/fixture-owner\", serve) }\nfunc serve() {}\n")
+	for name, source := range files {
+		path := filepath.Join(root, filepath.FromSlash(name))
+		require.NoError(t, os.MkdirAll(filepath.Dir(path), 0o755))
+		writeFile(t, path, source)
+	}
 	backend, err := newPrimaryContractCoreStorageBackend(ctx, store, "fixture")
 	require.NoError(t, err)
 	idx.contractCoreInputs, err = newContractCoreInputJournal(ctx, backend)
@@ -36,14 +42,6 @@ func TestContractFollowupPublishesCanonicalColdFixtureFiles(t *testing.T) {
 	result, err := idx.IndexCtx(ctx, root)
 	require.NoError(t, err)
 	require.Empty(t, result.FailedFiles)
-	for _, path := range []string{"fixture/testdata/data.json", "fixture/testdata/endpoint.go"} {
-		node := store.GetNode(path)
-		require.NotNil(t, node)
-		require.Equal(t, graph.KindFixture, node.Kind, "real cold classification replaces the file kind without creating another owner")
-		require.Equal(t, path, node.ID)
-		require.Equal(t, path, node.FilePath)
-		require.Equal(t, true, node.Meta["fixture"])
-	}
 	mi := NewMultiIndexer(store, idx.registry, search.NewNull(), nil, zap.NewNop())
 	mi.repos["fixture"] = &RepoMetadata{RepoPrefix: "fixture", RootPath: root}
 	mi.indexers["fixture"] = idx
@@ -62,27 +60,60 @@ func TestContractFollowupPublishesCanonicalColdFixtureFiles(t *testing.T) {
 	snapshot, targets, err := NewContractFollowupCapture(options)(ctx, nil, inputs, "fixture", "")
 	require.NoError(t, err)
 	defer snapshot.Release()
-	require.Len(t, snapshot.Files, 2, "both JSON and Go fixtures stay in the exact accepted census")
 	require.Len(t, targets, 1)
 	snapshot.Work = targets[0].Work
 	_, payload, err := store.BeginPayloadGeneration(ctx, store_sqlite.PayloadGenerationRequest{OwnerKind: "dedicated_graph", GraphID: "fixture-contract", LayerID: "fixture-owner", GenerationKind: "contract_analysis", ConfigHash: "fixture-config", ExtractorVersions: `{"go":"1","json":"1"}`, ResolverVersion: "contract-only", CreatedAt: 1})
 	require.NoError(t, err)
 	request := ContractFollowupRequest{RebuildReason: ContractFollowupColdBaseline, Snapshot: snapshot, Payload: payload, Catalog: targets[0].Catalog, Registry: idx.registry, Config: idx.config, RepoConfigs: snapshot.RepoConfigs, Leases: leases, Logger: zap.NewNop(), Yield: options.Yield}
 	report, err := RunContractFollowup(ctx, request)
-	require.NoError(t, err, "a real canonical fixture-file owner must serve complete contract evidence")
+	require.NoError(t, err, "every contract needs an owner that the graph has")
 	require.True(t, report.Published)
 	analysis, err := materializer.OpenContractAnalysisForInputs(ctx, nil, inputs)
 	require.NoError(t, err)
 	defer analysis.Close()
-	contracts, err := analysis.NodesByKindsContext(ctx, []graph.NodeKind{graph.KindContract})
+	nodes, err := analysis.NodesByKindsContext(ctx, []graph.NodeKind{graph.KindContract})
 	require.NoError(t, err)
-	var ids []string
-	for _, node := range contracts {
-		ids = append(ids, node.ID)
-	}
-	require.Contains(t, ids, "http::GET::/fixture-owner", "fixture source contracts must remain nonempty, not silently discarded")
 	require.NoError(t, analysis.Validate(ctx))
-	require.Equal(t, graph.KindFixture, store.GetNode("fixture/testdata/data.json").Kind, "analysis must not synthesize or rewrite an ordinary file twin")
+	published := make(map[string]*graph.Node, len(nodes))
+	for _, node := range nodes {
+		published[node.ID] = node
+	}
+	return store, snapshot.Files, published
+}
+
+func TestContractFollowupPublishesCanonicalColdFixtureFiles(t *testing.T) {
+	store, census, published := runColdContractFollowup(t, map[string]string{
+		"testdata/data.json":   `{"fixture_key":"accepted-json"}`,
+		"testdata/endpoint.go": "package fixture\nfunc register(router *Router) { router.GET(\"/fixture-owner\", serve) }\nfunc serve() {}\n",
+	})
+	for _, path := range []string{"fixture/testdata/data.json", "fixture/testdata/endpoint.go"} {
+		node := store.GetNode(path)
+		require.NotNil(t, node)
+		require.Equal(t, graph.KindFixture, node.Kind, "real cold classification replaces the file kind without creating another owner; analysis must not rewrite it")
+		require.Equal(t, path, node.ID)
+		require.Equal(t, path, node.FilePath)
+		require.Equal(t, true, node.Meta["fixture"])
+	}
+	require.Len(t, census, 2, "both JSON and Go fixtures stay in the exact accepted census")
+	require.Contains(t, published, "http::GET::/fixture-owner", "fixture source contracts must remain nonempty, not silently discarded")
+}
+
+// A contract that no function holds belongs to its file, whatever kind of node
+// the file has. One contract without an owner fails the whole workspace.
+func TestContractFollowupOwnsContractsOutsideFunctions(t *testing.T) {
+	for _, test := range []struct{ name, path, source, contract, symbol string }{
+		{"route in a comment", "src/app.ts", "/**\n * app.get('/example', (c) => c.text('x'))\n */\nexport const version = 1\n", "http::GET::/example", ""},
+		{"route with an inline handler", "src/app.ts", "app.get('/real', (c) => c.text('x'))\n", "http::GET::/real", "fixture/src/app.ts::express-handler@1"},
+		{"route of a receiver that is not taken for a router", "src/app.ts", "ctx.app.get('/nested', (c) => c.text('x'))\n", "http::GET::/nested", ""},
+		{"variable of a file", "config.go", "package fixture\nimport \"os\"\nvar home = os.Getenv(\"FIXTURE_HOME\")\n", "env::FIXTURE_HOME", ""},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			_, _, published := runColdContractFollowup(t, map[string]string{test.path: test.source})
+			require.Contains(t, published, test.contract)
+			require.Equal(t, test.symbol, published[test.contract].Meta["symbol_id"])
+			require.Equal(t, true, published[test.contract].Meta["contract_owner_record"])
+		})
+	}
 }
 
 func TestContractFollowupFixtureOwnerRefusesNoncanonicalEvidence(t *testing.T) {
