@@ -1,7 +1,9 @@
 package indexer
 
 import (
+	"cmp"
 	"fmt"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -708,19 +710,13 @@ func (idx *Indexer) snapshotAffectedBy(graphPath string) *affectedBySnapshot {
 		refSources: make(map[string]map[string]struct{}),
 		idsByKey:   make(map[string][]string),
 	}
-	refNodes := make([]*graph.Node, 0, len(nodes))
+	refNodes := semanticShapeNodes(nodes)
 	keyByID := make(map[string]string, len(nodes))
 	ownIDs := make(map[string]struct{}, len(nodes))
 	for _, n := range nodes {
 		if n != nil {
 			ownIDs[n.ID] = struct{}{}
 		}
-	}
-	for _, n := range nodes {
-		if n == nil || n.Name == "" || !graph.IsReferenceableSymbol(n.Kind) {
-			continue
-		}
-		refNodes = append(refNodes, n)
 	}
 	if len(refNodes) == 0 {
 		return nil
@@ -765,12 +761,12 @@ func (idx *Indexer) snapshotAffectedBy(graphPath string) *affectedBySnapshot {
 	return snap
 }
 
-// affectedByDelta returns the stable keys of snapshot symbols whose
-// contract changed against the freshly indexed node set: shape changed,
-// kind changed, or the symbol is gone. A rename is a remove of the old
-// key plus an add of the new one, so it lands here through the removed
-// side. Newly added symbols are never part of the delta — nothing can
-// hold a stale reference to a symbol that did not exist.
+// semanticShapeNodes returns the symbols that other files can refer to, those of
+// one type together and then by line. Symbols of one kind and name share a key,
+// such as the Close methods of two types, and what is compared is joined in this
+// order. The store lists a file's symbols by ID and a parse as it finds them, so
+// in the order given an unchanged file would look changed. By line alone, two
+// types that exchange their names would look unchanged.
 func semanticShapeNodes(nodes []*graph.Node) []*graph.Node {
 	out := make([]*graph.Node, 0, len(nodes))
 	for _, node := range nodes {
@@ -779,7 +775,16 @@ func semanticShapeNodes(nodes []*graph.Node) []*graph.Node {
 		}
 		out = append(out, node)
 	}
+	slices.SortStableFunc(out, func(a, b *graph.Node) int {
+		return cmp.Or(cmp.Compare(ownerInID(a), ownerInID(b)), cmp.Compare(a.StartLine, b.StartLine), cmp.Compare(a.ID, b.ID))
+	})
 	return out
+}
+
+// ownerInID cuts a symbol's ID off before its name. The file and the type around
+// the symbol remain, without the line that some languages put behind the name.
+func ownerInID(node *graph.Node) string {
+	return node.ID[:max(0, strings.LastIndex(node.ID, node.Name))]
 }
 
 func semanticShapeSet(nodes []*graph.Node, adj symbolShapeAdjacency) map[string]symbolShape {
@@ -806,6 +811,12 @@ func semanticShapeDelta(before, after map[string]symbolShape) []string {
 	return delta
 }
 
+// affectedByDelta returns the stable keys of snapshot symbols whose
+// contract changed against the freshly indexed node set: shape changed,
+// kind changed, or the symbol is gone. A rename is a remove of the old
+// key plus an add of the new one, so it lands here through the removed
+// side. Newly added symbols are never part of the delta — nothing can
+// hold a stale reference to a symbol that did not exist.
 func affectedByDelta(g graph.Store, snap *affectedBySnapshot, newNodes []*graph.Node) []string {
 	refNodes := semanticShapeNodes(newNodes)
 	current := semanticShapeSet(refNodes, loadSymbolShapeAdjacency(g, refNodes, newNodes))

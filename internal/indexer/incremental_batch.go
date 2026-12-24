@@ -1705,7 +1705,8 @@ func (f restubFrontier) requiresRestub(node *graph.Node) bool {
 }
 
 // visibilityByStableKey composes the extractor-stamped visibility of every
-// referenceable definition, per stable key, in node order.
+// referenceable definition, per stable key, in the order of
+// semanticShapeNodes.
 //
 // The affected-by shape deliberately covers only what a CALL SITE sees
 // (signature, parameters, returns). Whether a referrer in another file may
@@ -3104,15 +3105,11 @@ func priorSymbolShapesFromView(
 }
 
 func snapshotAffectedByFromView(nodes []*graph.Node, view incrementalPriorView) *affectedBySnapshot {
-	refNodes := make([]*graph.Node, 0, len(nodes))
+	refNodes := semanticShapeNodes(nodes)
 	ownIDs := make(map[string]struct{}, len(nodes))
 	for _, node := range nodes {
-		if node == nil {
-			continue
-		}
-		ownIDs[node.ID] = struct{}{}
-		if node.Name != "" && graph.IsReferenceableSymbol(node.Kind) {
-			refNodes = append(refNodes, node)
+		if node != nil {
+			ownIDs[node.ID] = struct{}{}
 		}
 	}
 	if len(refNodes) == 0 {

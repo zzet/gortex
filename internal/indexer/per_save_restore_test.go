@@ -84,8 +84,8 @@ func perSaveRestoreTree() map[string]string {
 }
 
 // perSaveRestoreSheet is a module that declares the name area several times, in
-// two shapes and not in the order the store returns them. With any edit the
-// name counts as changed, and the call in web/draw.ts is bound again.
+// two shapes and not in the order the store returns them, and a file that calls
+// the function of that name.
 func perSaveRestoreSheet() map[string]string {
 	return map[string]string{
 		"web/sheet.ts": `export interface Sized { area(size: number): number }
@@ -152,6 +152,8 @@ func perSaveRestoreCases(t *testing.T) []perSaveRestoreCase {
 	root := perSaveRestoreReplace(t, tree["web/root.ts"], "return null", "return new Root()")
 	sheet := perSaveRestoreSheet()
 	sheetBody := perSaveRestoreReplace(t, sheet["web/sheet.ts"], "return null", "return new Dot()")
+	// The other parameters have the call in web/draw.ts bound again.
+	sheetArea := perSaveRestoreReplace(t, sheetBody, "function area()", "function area(n?: number)")
 	split := maps.Clone(sheet)
 	split["shape/tri.go"] = "package shape\n\n// Tri is a Shape.\ntype Tri struct{}\n\n// Tris makes one.\nfunc Tris() any { return nil }\n"
 	split["shape/tri_area.go"] = "package shape\n\n// Area is the area.\nfunc (Tri) Area() int { return 3 }\n"
@@ -213,8 +215,8 @@ func perSaveRestoreCases(t *testing.T) []perSaveRestoreCase {
 		perSaveRestoreCase{name: "methods_and_new_function", edits: map[string]string{"shape/methods.go": methods + newFunction},
 			unset: runtime, doors: []string{"standalone", "multi", "reconcile"}},
 		perSaveRestoreCase{name: "bodies_and_rebound_caller", files: sheet, edits: map[string]string{
-			"shape/shape.go": body, "web/sheet.ts": sheetBody,
-		}, unset: declarations | DerivedInvalidatesImports | runtime, extra: "web/draw.ts", quiet: true, doors: []string{"standalone", "multi"}},
+			"shape/shape.go": body, "web/sheet.ts": sheetArea,
+		}, unset: runtime, extra: "web/draw.ts", quiet: true, doors: []string{"standalone", "multi"}},
 		perSaveRestoreCase{name: "body_behind_module_import", files: map[string]string{
 			"web/sheet.ts": sheet["web/sheet.ts"],
 			"web/space.ts": "import * as sheet from './sheet'\nexport function space(): number { return sheet.area() }\n",
@@ -223,11 +225,11 @@ func perSaveRestoreCases(t *testing.T) []perSaveRestoreCase {
 		perSaveRestoreCase{name: "parent_bodies_and_rebound_caller", edits: map[string]string{
 			"shape/base.go": parent, "web/root.ts": root, "web/api.ts": "export function alpha(n: number) { return 1 }\n",
 		}, unset: runtime, extra: "web/page.ts"},
-		perSaveRestoreCase{name: "body_and_rebound_caller_and_retry", files: sheet, edits: map[string]string{"web/sheet.ts": sheetBody},
-			unset: declarations | runtime, extra: "web/draw.ts", retry: "note/note.go"},
+		perSaveRestoreCase{name: "body_and_rebound_caller_and_retry", files: sheet, edits: map[string]string{"web/sheet.ts": sheetArea},
+			unset: runtime, extra: "web/draw.ts", retry: "note/note.go"},
 		perSaveRestoreCase{name: "bodies_and_rebound_caller_and_deleted_method", files: split, edits: map[string]string{
 			"shape/tri.go":      perSaveRestoreReplace(t, split["shape/tri.go"], "any { return nil }", "any { return Tri{} }"),
-			"shape/tri_area.go": "", "web/sheet.ts": sheetBody,
+			"shape/tri_area.go": "", "web/sheet.ts": sheetArea,
 		}, extra: "web/draw.ts", drops: "shape/tri.go"},
 	)
 }
@@ -427,4 +429,35 @@ func TestPerSaveFallbackRestoresDerivedRows(t *testing.T) {
 	want := rows(clean)
 	require.Len(t, want, 4, "fixture: one implements, reads_env, executes_process and accesses_field row")
 	require.ElementsMatch(t, want, rows(store))
+}
+
+// A save can read importers again that did not change. Their rows are written
+// anew, but they declare what they did, so the files that call them stay out.
+func TestUnchangedRereadJoinsNoCaller(t *testing.T) {
+	const module = "web/sheet.ts"
+	tree := perSaveRestoreTree()
+	maps.Copy(tree, perSaveRestoreSheet())
+	dir := builderTempDir(t, "repo")
+	builderWriteTree(t, dir, tree)
+	store := builderOpenStore(t, "reread")
+	idx := perSaveRestoreIndexer(t, store, zap.NewNop())
+	_, err := idx.Index(dir)
+	require.NoError(t, err)
+	rows := func() []string {
+		return append(builderRenderNodes(store.AllNodes()), builderRenderEdges(store.AllEdges())...)
+	}
+	before := rows()
+
+	path := filepath.Join(dir, filepath.FromSlash(module))
+	bumpMtime(t, path, tree[module])
+	idx.forcedReparse = map[string]struct{}{path: {}}
+	result, err := idx.IncrementalReindexPaths(dir, []string{path})
+	idx.forcedReparse = nil
+	require.NoError(t, err)
+	plan := result.DerivedInvalidation
+	require.Equal(t, []string{builderRepoPrefix + "/" + module}, plan.structuralFiles, "fixture: the file must be read again")
+	require.Equal(t, plan.structuralFiles, plan.Files)
+	lost, extra := diffRows(before, rows())
+	require.Empty(t, lost)
+	require.Empty(t, extra)
 }

@@ -69,12 +69,11 @@ func TestEditDeltaDependentsPlanParsesNothingWithoutAnIntroducedName(t *testing.
 }
 
 // A new export has the files that import it read again, in a round of its own.
-// The round also names the callers whose calls it binds again. Nothing is
-// derived anew for them, and the layer still equals a clean index.
-func TestEditDeltaDependentsRoundDerivesNothingForReboundCallers(t *testing.T) {
+// They declare what they did, so no file that calls them joins the round, nothing
+// is derived anew, and the layer equals a clean index.
+func TestEditDeltaDependentsRoundJoinsNoCaller(t *testing.T) {
 	// The name area stands for several shapes in web/sheet.ts, which are not in
-	// the order the store returns them, so reading the file again binds the call
-	// in web/draw.ts again.
+	// the order the store returns them.
 	tree := map[string]string{
 		"web/size.ts": "export function width(): number { return 1 }\n",
 		"web/sheet.ts": `import { width } from './size'
@@ -100,7 +99,7 @@ export function start() { watch(ping) }
 	rounds := w.logs.FilterMessage("incremental derived passes complete").All()
 	require.Len(t, rounds, 2, "the saved file, then the file importing it")
 	round := rounds[1].ContextMap()
-	require.EqualValues(t, 2, round["files"], "fixture: the round must bind the call in web/draw.ts again")
+	require.EqualValues(t, 1, round["files"], "web/sheet.ts did not change, so web/draw.ts must stay out")
 	flags, logged := round["flags"].(uint32)
 	require.True(t, logged)
 	require.Zero(t, DerivedInvalidationFlags(flags)&(DerivedInvalidatesDeclarations|DerivedInvalidatesImports|DerivedInvalidatesRuntime), "families were derived again")

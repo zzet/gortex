@@ -68,6 +68,17 @@ func (t *T) Method(a, b *T) (*T, *T)                       { return a, b }
 			"\ndef added():\n    pass\n"},
 		"lib.ts": {"export class T {}\nexport function pair(a: T): T;\nexport function pair(a: T, b: T): Map<T, T>;\nexport function pair(a: any, b?: any): any { return a }\n",
 			"\nexport function added(): void {}\n"},
+		// Methods of one name whose types don't stand in alphabetical order.
+		"types.go": {"package sample\n\ntype Writer struct{}\ntype Reader struct{}\n\nfunc (*Writer) Close(force bool) error { return nil }\nfunc (*Reader) Close() error { return nil }\n",
+			"\nfunc Added() {}\n"},
+		"types.rs": {"pub struct Writer;\npub struct Reader;\n\nimpl Writer {\n    pub fn close(&self, force: bool) {}\n}\n\nimpl Reader {\n    fn close(&self) {}\n}\n",
+			"\npub fn added() {}\n"},
+		"types.py": {"class Writer:\n    def close(self, force):\n        pass\n\nclass Reader:\n    def close(self):\n        pass\n",
+			"\ndef added():\n    pass\n"},
+		"types.ts": {"export class Writer {\n  constructor(path: string) {}\n  close(force: boolean): void {}\n}\nexport class Reader {\n  constructor() {}\n  close(): void {}\n}\n",
+			"\nexport function added(): void {}\n"},
+		"Types.java": {"class Writer {\n    Writer(String path) {}\n    public void close(boolean force) {}\n}\n\nclass Reader {\n    Reader() {}\n    void close() {}\n}\n",
+			"\nclass Added {}\n"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			registry := parser.NewRegistry()
@@ -98,6 +109,41 @@ func TestChangedResultsReachTheCallers(t *testing.T) {
 			require.Equal(t, catchupEdges(newCatchupCarryFixture(t, files).store), catchupEdges(f.store))
 		})
 	}
+}
+
+// Two methods of one name that exchange their parameters have changed, although
+// the file holds the same declarations as before. Classes that only trade places
+// have not.
+func TestMethodsOfOneNameAreComparedByTheirClass(t *testing.T) {
+	registry := parser.NewRegistry()
+	languages.RegisterAll(registry)
+	class := func(name, parameters string) string {
+		return "export class " + name + " {\n  close(" + parameters + "): void {}\n}\n"
+	}
+	const force = "force: boolean"
+	for _, classes := range [][2]string{{"Writer", "Reader"}, {"Reader", "Writer"}} {
+		first, second := classes[0], classes[1]
+		for name, c := range map[string]struct {
+			content string
+			changed []string
+		}{
+			"parameters exchanged": {class(first, "") + class(second, force), []string{"close"}},
+			"names exchanged":      {class(second, force) + class(first, ""), []string{"close"}},
+			"places exchanged":     {class(second, "") + class(first, force), []string{}},
+		} {
+			t.Run(first+" first/"+name, func(t *testing.T) {
+				f := newCatchupCarryFixtureFor(t, registry, map[string]string{"types.ts": class(first, force) + class(second, "")})
+				require.Equal(t, c.changed, reportedChanges(t, f, "types.ts", c.content+"export function added(): void {}\n"))
+			})
+		}
+	}
+}
+
+// Who may use a method is compared the same way as its parameters.
+func TestVisibilityOfOneNameDoesNotDependOnTheOrderGiven(t *testing.T) {
+	writer := &graph.Node{ID: "Types.java::Writer.close", Kind: graph.KindMethod, Name: "close", StartLine: 2, Meta: map[string]any{"visibility": "public"}}
+	reader := &graph.Node{ID: "Types.java::Reader.close", Kind: graph.KindMethod, Name: "close", StartLine: 6, Meta: map[string]any{"visibility": "private"}}
+	require.Equal(t, visibilityByStableKey([]*graph.Node{writer, reader}), visibilityByStableKey([]*graph.Node{reader, writer}))
 }
 
 // Which of two results of one type the stored row stands for depends on how
