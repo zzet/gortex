@@ -2,6 +2,7 @@ package indexer
 
 import (
 	"context"
+	"slices"
 	"sort"
 	"strings"
 	"unicode"
@@ -182,6 +183,9 @@ func symbolShapeAdjacencyFromExtraction(
 type builderSemanticSeeds struct {
 	all     []string
 	reverse []string
+	// retyped are the declarations of reverse that the change keeps but gives
+	// another result type. See builderPathPayload.retyped.
+	retyped []string
 	// goMod is the edit of the root go.mod, nil when the change set has none
 	// or it cannot be compared.
 	goMod *goModDelta
@@ -245,6 +249,7 @@ func builderSemanticSeedNodeIDs(
 
 	all := make([]string, 0, len(allNodes))
 	reverse := make([]string, 0, len(allNodes))
+	var retyped []string
 	for _, graphPath := range seeds {
 		if err := ctx.Err(); err != nil {
 			return builderSemanticSeeds{}, err
@@ -255,11 +260,15 @@ func builderSemanticSeedNodeIDs(
 		conservative := !owned || removed || !hasEvidence || !fileEvidence.complete
 
 		changed := make(map[string]struct{})
+		retypedKeys := make(map[string]struct{})
 		importersUnmoved := false
 		if !conservative {
 			before := semanticShapeSet(byPath[graphPath], adj)
 			for _, key := range semanticShapeDelta(before, fileEvidence.shapes) {
 				changed[key] = struct{}{}
+				if after, kept := fileEvidence.shapes[key]; kept && builderResultsMoved(before[key].shape, after.shape) {
+					retypedKeys[key] = struct{}{}
+				}
 			}
 			importersUnmoved = introducesNothingImportable(rel, before, fileEvidence.shapes)
 			if importersUnmoved {
@@ -292,14 +301,35 @@ func builderSemanticSeedNodeIDs(
 				reverse = append(reverse, node.ID)
 				continue
 			}
-			if _, shapeChanged := changed[stableSymbolKey(node)]; shapeChanged {
+			key := stableSymbolKey(node)
+			if _, shapeChanged := changed[key]; shapeChanged {
 				reverse = append(reverse, node.ID)
+			}
+			if _, moved := retypedKeys[key]; moved {
+				retyped = append(retyped, node.ID)
 			}
 		}
 	}
 	sort.Strings(all)
 	sort.Strings(reverse)
-	return builderSemanticSeeds{all: all, reverse: reverse, goMod: goMod}, nil
+	return builderSemanticSeeds{all: all, reverse: reverse, retyped: retyped, goMod: goMod}, nil
+}
+
+// builderResultsMoved reports whether two shapes of one stable key declare
+// different result types. Go and Rust spell theirs in the signature and are not
+// told apart here: a commit layer checks Go's types itself.
+func builderResultsMoved(before, after string) bool {
+	return !slices.Equal(builderDeclaredResults(before), builderDeclaredResults(after))
+}
+
+func builderDeclaredResults(shape string) []string {
+	var out []string
+	for line := range strings.Lines(shape) {
+		if _, results, declared := strings.Cut(line, symbolShapeResults); declared {
+			out = append(out, results)
+		}
+	}
+	return out
 }
 
 func builderLoadSymbolShapeAdjacency(

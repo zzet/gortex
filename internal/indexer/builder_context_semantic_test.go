@@ -9,8 +9,11 @@ import (
 	"strings"
 	"testing"
 
+	"go.uber.org/zap"
+
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/semantic"
+	"github.com/zzet/gortex/internal/semantic/tstypes"
 )
 
 // builderSemanticTreeA: caller.go calls Compute and Extra (core.go) and Helper
@@ -629,5 +632,98 @@ func TestProviderBelowAppliesOnlyToLanguagesNoProviderRechecked(t *testing.T) {
 	}
 	if _, ok := got["go"]; !ok {
 		t.Errorf("a type checker cut short may still have written bindings, but go is missing: %v", got)
+	}
+}
+
+// TestProviderBindingEndsWithTheResultTypeItRestsOn: Run.kt does not change, and
+// Kotlin's type analysis does not run for a commit layer. A call that it bound
+// through the result of Service.next must not keep the old type's method once
+// next returns another type. Every other change of Service leaves the bindings of
+// Run.kt exactly as the base has them.
+func TestProviderBindingEndsWithTheResultTypeItRestsOn(t *testing.T) {
+	const service = `package app
+
+class Service {
+    fun next(): Worker { return Worker() }
+    fun spare(): Worker { return Worker() }
+}
+`
+	tree := map[string]string{
+		"Worker.kt":  "package app\n\nclass Worker {\n    fun start() {}\n}\n",
+		"Other.kt":   "package app\n\nclass Other {\n    fun start() {}\n}\n",
+		"Service.kt": service,
+		"Run.kt": `package app
+
+fun chained(s: Service) {
+    s.next().start()
+}
+
+fun direct(w: Worker) {
+    w.start()
+}
+`,
+	}
+	const chained, direct = builderRepoPrefix + "/Run.kt::chained", builderRepoPrefix + "/Run.kt::direct"
+	const oldStart = builderRepoPrefix + "/Worker.kt::Worker.start"
+	for _, tc := range []struct {
+		name, from, to string
+		moved          bool
+	}{
+		{name: "result type of the called function", from: "next(): Worker { return Worker() }", to: "next(): Other { return Other() }", moved: true},
+		{name: "parameter of the called function", from: "next():", to: "next(n: Int = 0):"},
+		{name: "result type of a function nobody calls", from: "spare(): Worker { return Worker() }", to: "spare(): Other { return Other() }"},
+		{name: "body only", from: "spare(): Worker { return Worker() }", to: "spare(): Worker { return next() }"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			builderIsolateGit(t)
+			repo := builderTempDir(t, "kotlin")
+			builderGit(t, repo, "init", "--initial-branch=main")
+			builderWriteTree(t, repo, tree)
+			builderGit(t, repo, "add", "-A")
+			builderGit(t, repo, "commit", "-m", "base")
+			baseTree := builderGit(t, repo, "rev-parse", "HEAD^{tree}")
+			store := builderOpenStore(t, "kotlin")
+			builderIndex(t, store, repo)
+			if _, err := tstypes.NewProvider(tstypes.KotlinSpec(), zap.NewNop()).EnrichRepo(store, builderRepoPrefix, repo); err != nil {
+				t.Fatalf("EnrichRepo: %v", err)
+			}
+			bound := func(reader graph.Reader) []string {
+				var out []string
+				for _, from := range []string{chained, direct} {
+					for _, e := range reader.GetOutEdges(from) {
+						if e.Kind == graph.EdgeCalls && !graph.IsUnresolvedTarget(e.To) {
+							out = append(out, fmt.Sprintf("%s -> %s [%s]", from, e.To, e.Origin))
+						}
+					}
+				}
+				slices.Sort(out)
+				return out
+			}
+			below := bound(store)
+			for _, from := range []string{chained, direct} {
+				if !slices.ContainsFunc(below, func(s string) bool { return strings.HasPrefix(s, from+" -> "+oldStart+" ") }) {
+					t.Fatalf("the base has no call from %s to %s: %v; the fixture proves nothing", from, oldStart, below)
+				}
+			}
+
+			builderWriteTree(t, repo, map[string]string{"Service.kt": strings.Replace(service, tc.from, tc.to, 1)})
+			builderGit(t, repo, "add", "-A")
+			builderGit(t, repo, "commit", "-m", "target")
+			id, _, err := builderNewBuilder(store).BuildCommitLayer(t.Context(), CommitLayerRequest{
+				Identity: GenerationIdentity{OwnerKind: "dedicated_graph", GraphID: "graph-fixture", LayerID: "kotlin", CheckoutID: "kotlin-checkout"},
+				Base:     store, RepoDir: repo, RootPath: repo, BaseTreeOID: baseTree, TargetTreeOID: builderGit(t, repo, "rev-parse", "HEAD^{tree}"),
+				RepoPrefix: builderRepoPrefix, WorkspaceID: builderRepoPrefix, ProjectID: builderRepoPrefix,
+			})
+			if err != nil {
+				t.Fatalf("BuildCommitLayer: %v", err)
+			}
+			want := below
+			if tc.moved {
+				want = slices.DeleteFunc(slices.Clone(below), func(s string) bool { return strings.HasPrefix(s, chained+" -> "+oldStart+" ") })
+			}
+			if got := bound(builderComposed(t, store, id)); !slices.Equal(got, want) {
+				t.Errorf("the calls of Run.kt in the layer\n got %v\nwant %v", got, want)
+			}
+		})
 	}
 }

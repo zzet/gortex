@@ -369,6 +369,10 @@ type symbolShape struct {
 	shape string
 }
 
+// symbolShapeResults starts the declared result types in a shape. They run to
+// the end of the declaration's line.
+const symbolShapeResults = "|r:"
+
 // stableSymbolKey is the line-insensitive identity the delta is keyed
 // on: kind plus name. The name already carries any container qualifier
 // the extractor minted (e.g. `Owner.member` for a JS object member),
@@ -572,7 +576,7 @@ func symbolShapeFromAdjacency(n *graph.Node, adj symbolShapeAdjacency) string {
 			}
 			return rets[i].target < rets[j].target
 		})
-		b.WriteString("|r:")
+		b.WriteString(symbolShapeResults)
 		for _, r := range rets {
 			b.WriteString(strconv.Itoa(r.pos))
 			b.WriteByte(':')
