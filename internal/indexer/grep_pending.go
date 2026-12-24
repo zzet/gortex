@@ -10,11 +10,11 @@ import (
 // GrepTextPathsExcept leaves pending files to the caller's verified source
 // scan. Exclusion precedes the limit and preserves native-cache search for
 // unaffected files; it neither widens the page nor enumerates the filesystem.
-func (idx *Indexer) GrepTextPathsExcept(query string, prefixes []string, excluded map[string]struct{}, limit int) []trigram.Match {
+func (idx *Indexer) GrepTextPathsExcept(ctx context.Context, query string, prefixes []string, excluded map[string]struct{}, limit int) []trigram.Match {
 	if len(excluded) == 0 {
-		return idx.GrepTextPaths(query, prefixes, limit)
+		return idx.GrepTextPaths(ctx, query, prefixes, limit)
 	}
-	if query == "" {
+	if query == "" || ctx.Err() != nil {
 		return nil
 	}
 	if len(prefixes) == 0 {
@@ -23,16 +23,16 @@ func (idx *Indexer) GrepTextPathsExcept(query string, prefixes []string, exclude
 		}
 	}
 	paths := excludeGrepPaths(filterKnownPathsByPrefix(idx.knownFilePaths(), prefixes), excluded)
-	matches, _ := trigram.GrepPathsBounded(context.Background(), idx.rootPath, paths, query, limit, 0)
+	matches, _ := trigram.GrepPathsBounded(ctx, idx.rootPath, paths, query, limit, 0)
 	return matches
 }
 
 // GrepRegexpPathsExcept excludes pending files before the regexp page limit.
-func (idx *Indexer) GrepRegexpPathsExcept(pattern string, prefixes []string, excluded map[string]struct{}, limit int) ([]trigram.Match, error) {
+func (idx *Indexer) GrepRegexpPathsExcept(ctx context.Context, pattern string, prefixes []string, excluded map[string]struct{}, limit int) ([]trigram.Match, error) {
 	if len(excluded) == 0 {
-		return idx.GrepRegexpPaths(pattern, prefixes, limit)
+		return idx.GrepRegexpPaths(ctx, pattern, prefixes, limit)
 	}
-	if pattern == "" {
+	if pattern == "" || ctx.Err() != nil {
 		return nil, nil
 	}
 	expression, err := regexp.Compile(pattern)
@@ -43,7 +43,7 @@ func (idx *Indexer) GrepRegexpPathsExcept(pattern string, prefixes []string, exc
 		return searcher.GrepRegexpPathsExcept(expression, extractRegexLiterals(pattern), prefixes, excluded, limit), nil
 	}
 	paths := excludeGrepPaths(filterKnownPathsByPrefix(idx.knownFilePaths(), prefixes), excluded)
-	matches, _ := trigram.GrepRegexpPathsBounded(context.Background(), idx.rootPath, paths, expression, "", limit, 0)
+	matches, _ := trigram.GrepRegexpPathsBounded(ctx, idx.rootPath, paths, expression, "", limit, 0)
 	return matches, nil
 }
 
@@ -59,27 +59,27 @@ func excludeGrepPaths(paths []string, excluded map[string]struct{}) []string {
 
 // GrepTextForReposPathsExcept retains the existing per-repository cap while
 // leaving pending files to the tool's exact scan before its final request cap.
-func (mi *MultiIndexer) GrepTextForReposPathsExcept(query string, repoAllow map[string]bool, shared []string, perRepo map[string][]string, excluded map[string]map[string]struct{}, limit int) []trigram.Match {
+func (mi *MultiIndexer) GrepTextForReposPathsExcept(ctx context.Context, query string, repoAllow map[string]bool, shared []string, perRepo map[string][]string, excluded map[string]map[string]struct{}, limit int) []trigram.Match {
 	var matches []trigram.Match
 	for _, job := range mi.grepRepoJobs(repoAllow) {
 		prefixes, allowed := EffectivePathPrefixes(job.prefix, shared, perRepo)
 		if !allowed {
 			continue
 		}
-		matches = append(matches, stampGrepMatchPaths(job.prefix, job.idx.GrepTextPathsExcept(query, prefixes, excluded[job.prefix], limit))...)
+		matches = append(matches, stampGrepMatchPaths(job.prefix, job.idx.GrepTextPathsExcept(ctx, query, prefixes, excluded[job.prefix], limit))...)
 	}
 	return matches
 }
 
 // GrepRegexpForReposPathsExcept is the regexp counterpart of that scoped union.
-func (mi *MultiIndexer) GrepRegexpForReposPathsExcept(pattern string, repoAllow map[string]bool, shared []string, perRepo map[string][]string, excluded map[string]map[string]struct{}, limit int) ([]trigram.Match, error) {
+func (mi *MultiIndexer) GrepRegexpForReposPathsExcept(ctx context.Context, pattern string, repoAllow map[string]bool, shared []string, perRepo map[string][]string, excluded map[string]map[string]struct{}, limit int) ([]trigram.Match, error) {
 	var matches []trigram.Match
 	for _, job := range mi.grepRepoJobs(repoAllow) {
 		prefixes, allowed := EffectivePathPrefixes(job.prefix, shared, perRepo)
 		if !allowed {
 			continue
 		}
-		current, err := job.idx.GrepRegexpPathsExcept(pattern, prefixes, excluded[job.prefix], limit)
+		current, err := job.idx.GrepRegexpPathsExcept(ctx, pattern, prefixes, excluded[job.prefix], limit)
 		if err != nil {
 			return nil, err
 		}

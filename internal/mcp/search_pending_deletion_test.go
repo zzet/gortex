@@ -35,7 +35,7 @@ func TestPendingTextAndSymbolSearchHideDeletedDeclarationBeforePublication(t *te
 	backend := search.NewSymbolSearcherBackend(store)
 	require.NotEmpty(t, backend.Search("DeletedPendingDeclaration", 10), "native symbol corpus must actually answer the old name")
 	for range 4 {
-		require.Len(t, idx.GrepText("RemovedPendingLiteral", 10), 1)
+		require.Len(t, idx.GrepText(t.Context(), "RemovedPendingLiteral", 10), 1)
 	}
 	engine := query.NewEngine(store)
 	engine.SetSearch(backend)

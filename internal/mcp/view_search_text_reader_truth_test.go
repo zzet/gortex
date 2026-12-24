@@ -305,12 +305,12 @@ func TestBaseSelectorTextSearchPinsTheAllowSetToItsOwnRepository(t *testing.T) {
 	// The control is the same searcher this arm calls, asked unnarrowed: it
 	// must span both repositories, or the narrowed answer below would be a
 	// narrowing of nothing.
-	unnarrowed := narrowedMatchPaths(stack.srv.multiIndexer.GrepTextForRepos(query, nil, 100))
+	unnarrowed := narrowedMatchPaths(stack.srv.multiIndexer.GrepTextForRepos(t.Context(), query, nil, 100))
 	if !containsPathIn(unnarrowed, "repo/") || !containsPathIn(unnarrowed, baseSelectorForeignRepo+"/") {
 		t.Fatalf("the unnarrowed searchers answered %v, which does not span both repositories", unnarrowed)
 	}
 
-	matches, refusal := stack.srv.searchTextInNarrowedBase(view, query, false, viewTextPaths{}, 100)
+	matches, refusal := stack.srv.searchTextInNarrowedBase(t.Context(), view, query, false, viewTextPaths{}, 100)
 	if refusal != nil {
 		t.Fatalf("the base narrowing refused a search it can answer exactly: %s", viewResultText(t, refusal))
 	}
@@ -333,7 +333,7 @@ func TestBaseSelectorRegexpTextSearchPinsTheAllowSetToo(t *testing.T) {
 	const pattern = "func [A-Z][a-z]+"
 	view := baseNarrowedView(t, stack, "repo")
 
-	wide, err := stack.srv.multiIndexer.GrepRegexpForRepos(pattern, "", nil, 100)
+	wide, err := stack.srv.multiIndexer.GrepRegexpForRepos(t.Context(), pattern, "", nil, 100)
 	if err != nil {
 		t.Fatalf("unnarrowed regexp search: %v", err)
 	}
@@ -342,7 +342,7 @@ func TestBaseSelectorRegexpTextSearchPinsTheAllowSetToo(t *testing.T) {
 		t.Fatalf("the unnarrowed searchers answered %v, which does not span both repositories", unnarrowed)
 	}
 
-	matches, refusal := stack.srv.searchTextInNarrowedBase(view, pattern, true, viewTextPaths{}, 100)
+	matches, refusal := stack.srv.searchTextInNarrowedBase(t.Context(), view, pattern, true, viewTextPaths{}, 100)
 	if refusal != nil {
 		t.Fatalf("the base narrowing refused a regexp search it can answer: %s", viewResultText(t, refusal))
 	}
@@ -391,7 +391,7 @@ func TestBaseNarrowedTextSearchRefusesWhenItCannotNarrow(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			matches, refusal := tc.srv.searchTextInNarrowedBase(tc.view, "func ", false, viewTextPaths{}, 100)
+			matches, refusal := tc.srv.searchTextInNarrowedBase(t.Context(), tc.view, "func ", false, viewTextPaths{}, 100)
 			if refusal == nil {
 				t.Fatalf("an unnarrowable base view answered %v", narrowedMatchPaths(matches))
 			}
@@ -408,7 +408,7 @@ func TestBaseNarrowedTextSearchRefusesWhenItCannotNarrow(t *testing.T) {
 			// compiles: an uncompilable pattern coming back as "invalid
 			// regexp" would mean the guard was passed and the searcher call
 			// was what stopped the request.
-			_, reRefusal := tc.srv.searchTextInNarrowedBase(tc.view, "func [", true, viewTextPaths{}, 100)
+			_, reRefusal := tc.srv.searchTextInNarrowedBase(t.Context(), tc.view, "func [", true, viewTextPaths{}, 100)
 			if reRefusal == nil {
 				t.Fatal("an unnarrowable base view answered a regexp search")
 			}

@@ -39,7 +39,7 @@ func mutationSearchFixture(t *testing.T) (*Server, *store_sqlite.Store, context.
 	backend := search.NewSymbolSearcherBackend(store)
 	require.NotEmpty(t, backend.Search("MutationOriginal", 10))
 	for range 4 {
-		require.Len(t, idx.GrepText("MutationOriginal", 10), 1)
+		require.Len(t, idx.GrepText(t.Context(), "MutationOriginal", 10), 1)
 	}
 	engine := query.NewEngine(store)
 	engine.SetSearch(backend)
