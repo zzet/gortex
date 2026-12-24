@@ -329,8 +329,9 @@ const (
 	// claimedBaseCopyRetryPoll is how often a wait looks at the writers.
 	claimedBaseCopyRetryPoll = 25 * time.Millisecond
 	// claimedBaseCopyLayerWaitLimit bounds all waits of one build for commit
-	// layer builds together.
-	claimedBaseCopyLayerWaitLimit = 20 * time.Minute
+	// layer builds together. The first layer of a very large project takes more
+	// than half an hour, and a copy that starts before it is done yields to it.
+	claimedBaseCopyLayerWaitLimit = time.Hour
 )
 
 // claimedBaseCopyRetryLogCeiling: no copy is retried when the committed
