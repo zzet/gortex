@@ -106,6 +106,7 @@ func TestContractFollowupOwnsContractsOutsideFunctions(t *testing.T) {
 		{"route with an inline handler", "src/app.ts", "app.get('/real', (c) => c.text('x'))\n", "http::GET::/real", "fixture/src/app.ts::express-handler@1"},
 		{"route of a receiver that is not taken for a router", "src/app.ts", "ctx.app.get('/nested', (c) => c.text('x'))\n", "http::GET::/nested", ""},
 		{"variable of a file", "config.go", "package fixture\nimport \"os\"\nvar home = os.Getenv(\"FIXTURE_HOME\")\n", "env::FIXTURE_HOME", ""},
+		{"variable of a file of test data", "testdata/config.go", "package fixture\nimport \"os\"\nvar home = os.Getenv(\"FIXTURE_HOME\")\n", "env::FIXTURE_HOME", ""},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			_, _, published := runColdContractFollowup(t, map[string]string{test.path: test.source})

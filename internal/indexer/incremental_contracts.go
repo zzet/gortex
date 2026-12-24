@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/zzet/gortex/internal/contracts"
+	"github.com/zzet/gortex/internal/fixtures"
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/modules"
 )
@@ -346,8 +347,15 @@ func contractSymbolOwners(store graph.Store, all []contracts.Contract) map[contr
 	return owners
 }
 
-// contractFileOwners queries only files of symbol-less records. An admitted
-// genuine KindFile node is required: do not fabricate source nodes or use a
+// contractFileNode reports whether node stands for a whole file: its KindFile
+// node, or the KindFixture node that a file of test data has in its place.
+// No other kind replaces a file's node.
+func contractFileNode(node *graph.Node) bool {
+	return node.Kind == graph.KindFile || (node.Kind == graph.KindFixture && node.ID == node.FilePath && fixtures.IsFixturePath(node.FilePath) && node.Meta["fixture"] == true)
+}
+
+// contractFileOwners queries only files of symbol-less records. The file's
+// admitted genuine node is required: do not fabricate source nodes or use a
 // contract canonical node as an ownership endpoint.
 func contractFileOwners(store graph.Store, all []contracts.Contract) map[contractFileOwnerKey]string {
 	files := make([]string, 0)
@@ -367,8 +375,8 @@ func contractFileOwners(store graph.Store, all []contracts.Contract) map[contrac
 	if len(files) == 0 {
 		return owners
 	}
-	for node := range graph.NodesInScopeSeq(store, nil, files, graph.KindFile) {
-		if node == nil || node.Kind != graph.KindFile || node.ID == "" {
+	for node := range graph.NodesInScopeSeq(store, nil, files, graph.KindFile, graph.KindFixture) {
+		if node == nil || node.ID == "" || !contractFileNode(node) {
 			continue
 		}
 		key := contractFileOwnerKey{node.RepoPrefix, node.FilePath}

@@ -16,7 +16,6 @@ import (
 
 	"github.com/zzet/gortex/internal/config"
 	"github.com/zzet/gortex/internal/contracts"
-	"github.com/zzet/gortex/internal/fixtures"
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
 	"github.com/zzet/gortex/internal/graphview"
@@ -1611,7 +1610,7 @@ func (e *contractFollowupEvidence) detachFileNodes(path string, file ContractFol
 			return nil, e.err
 		}
 		nodes = append(nodes, copyNode)
-		if node.Kind == graph.KindFile || (node.Kind == graph.KindFixture && node.ID == path && fixtures.IsFixturePath(path) && node.Meta["fixture"] == true) {
+		if contractFileNode(node) {
 			fileFound = true
 		}
 	}
