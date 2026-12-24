@@ -2221,7 +2221,7 @@ func (c *CheckoutCoordinator) settledWithoutBuild(ctx context.Context) (Checkout
 	// wait for the build.
 	lists := found && servableGeneration(commit.State) &&
 		commit.TreeOID == sample.HeadTree && commit.ConfigHash == c.configHash
-	if !current && !(lists && c.textUnchecked.Load()) {
+	if !current && (!lists || !c.textUnchecked.Load()) {
 		return out, false
 	}
 	dirty, found, err := c.catalog.GetViewGeneration(ctx, route.DirtyGenerationID)
