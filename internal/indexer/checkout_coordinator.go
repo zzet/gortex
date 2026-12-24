@@ -785,6 +785,11 @@ type CheckoutCoordinator struct {
 	textUsedAt atomic.Int64
 	textLive   atomic.Bool
 
+	// commitLayerCurrent is whether the route names the commit layer this
+	// checkout needs, as far as the last cycle that looked could tell; false
+	// until the first one did.
+	commitLayerCurrent atomic.Bool
+
 	cycleDone func(CheckoutCycle)
 	// prewarm loads the view reader's masks for a stack a flip will route
 	// (CheckoutCoordinatorConfig.PrewarmRoute); nil when none is installed.
@@ -1670,11 +1675,20 @@ func (c *CheckoutCoordinator) cycle(ctx context.Context) (walPaused bool) {
 		}
 	}
 
+	// While this checkout's commit layer has to be built, the family's first
+	// committed base does not start its copy (NoteCommitLayer). A checkout known
+	// to need one says so before the preflight, which is what asks for the
+	// base; the preflight then settles whether this cycle builds one.
+	commitLayer := commitLayerMark{c: c}
+	defer commitLayer.set(false)
+	commitLayer.set(!c.commitLayerCurrent.Load())
 	preflight := c.settledWithoutBuild
 	if c.cyclePreflight != nil {
 		preflight = c.cyclePreflight
 	}
-	if out, settled := preflight(preCtx); settled {
+	out, settled := preflight(preCtx)
+	commitLayer.set(!c.commitLayerCurrent.Load())
+	if settled {
 		out.cycleStarted = cycleStarted
 		out = byteMutationCycleOutcome(ctx, out)
 		recordCoordinatorCycle(out)
@@ -1889,7 +1903,10 @@ func (c *CheckoutCoordinator) cycle(ctx context.Context) (walPaused bool) {
 	if priority == ViewBuildInteractive {
 		ctx = store_sqlite.WithCheckoutWithdrawalLane(ctx)
 	}
-	out := c.reconcile(ctx)
+	out = c.reconcile(ctx)
+	if out.CommitGenerationID > 0 {
+		c.commitLayerCurrent.Store(true)
+	}
 	if errors.Is(out.Err, ErrFamilyNotAdmitted) {
 		// A detached import's re-queue found readiness revoked: a deferral the
 		// loop carries (admissionDeferred), not a failure to back off from.
@@ -2109,8 +2126,15 @@ func (c *CheckoutCoordinator) settledWithoutBuild(ctx context.Context) (Checkout
 		return out, false
 	}
 	route, found, err := c.catalog.GetCheckoutRoute(ctx, c.checkoutID)
-	if err != nil || !found || route.State != store_sqlite.RouteActive ||
-		route.GraphID != base.graphID || route.CommitGenerationID <= 0 || route.DirtyGenerationID <= 0 {
+	if err != nil {
+		return out, false
+	}
+	if !found || route.State != store_sqlite.RouteActive ||
+		route.GraphID != base.graphID || route.CommitGenerationID <= 0 {
+		c.commitLayerCurrent.Store(false)
+		return out, false
+	}
+	if route.DirtyGenerationID <= 0 {
 		return out, false
 	}
 	// The routed commit layer re-keys against the base it is composed over,
@@ -2133,8 +2157,12 @@ func (c *CheckoutCoordinator) settledWithoutBuild(ctx context.Context) (Checkout
 	base, pinned := c.pinRoutedBase(ctx, base, route)
 	out.BasePinned = pinned
 	commit, found, err := c.catalog.GetViewGeneration(ctx, route.CommitGenerationID)
-	if err != nil || !found || !servableGeneration(commit.State) ||
-		!c.routedCommitLayerFor(commit, base, sample.HeadTree) {
+	if err != nil {
+		return out, false
+	}
+	current := found && servableGeneration(commit.State) && c.routedCommitLayerFor(commit, base, sample.HeadTree)
+	c.commitLayerCurrent.Store(current)
+	if !current {
 		return out, false
 	}
 	dirty, found, err := c.catalog.GetViewGeneration(ctx, route.DirtyGenerationID)

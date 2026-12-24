@@ -169,6 +169,23 @@ func dedicatedBaseAncestryDepth(ctx context.Context, catalog *store_sqlite.Catal
 	}
 }
 
+// copyHeldBy is held until the owner's admission closes: its cleanup waits for
+// this build to end.
+func (p *dedicatedBasePublisher) copyHeldBy(held func() []string) func() []string {
+	if held == nil || p.admission == nil {
+		return held
+	}
+	return func() []string {
+		p.runtime.mu.Lock()
+		closing := p.admission.closing
+		p.runtime.mu.Unlock()
+		if closing {
+			return nil
+		}
+		return held()
+	}
+}
+
 // buildObservedClaim dispatches by the reservation actually returned by the
 // catalog. A cached or coalesced claim can name a different valid parent than
 // the caller proposed. Never splice the observed active reader under that claim.
@@ -177,6 +194,7 @@ func (p *dedicatedBasePublisher) buildObservedClaim(ctx context.Context, observa
 		return observation.Builder.BuildClaimedDedicatedBase(ctx, ClaimedDedicatedBaseRequest{
 			Claim: claim, RootPath: observation.RootPath, WorkspaceID: observation.WorkspaceID,
 			ProjectID: observation.ProjectID, PrePublish: observation.PrePublish,
+			CopyHeldBy: p.copyHeldBy(observation.CopyHeldBy),
 		})
 	}
 	if leases == nil {

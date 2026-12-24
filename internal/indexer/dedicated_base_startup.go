@@ -243,7 +243,9 @@ type InitialBasePublisher struct {
 	// no later than attempted does. JoinFirstCopyAttempts reads it.
 	firstSettled int
 	outcomes     []InitialBasePublication
-	closed       bool
+	// waiters counts the callers that wait for a publication (waiting).
+	waiters int
+	closed  bool
 	// changed is closed and replaced on every queued/attempted movement, so
 	// Wait parks on a channel instead of polling.
 	changed chan struct{}
@@ -415,6 +417,7 @@ func (p *InitialBasePublisher) publishBareOwner(ctx context.Context, req basePub
 	p.mu.Unlock()
 	p.worker.Do(func() { go p.run() })
 	p.nudge()
+	defer p.waiting()()
 	select {
 	case out := <-outcome:
 		return out
@@ -691,6 +694,35 @@ func (p *InitialBasePublisher) Outcomes() []InitialBasePublication {
 	return out
 }
 
+// waiting counts a caller that waits for a publication, until done is called.
+// No copy is held back while there is one (copyHeldBy): what the caller does
+// next may be the very thing the copy would be waiting for.
+func (p *InitialBasePublisher) waiting() (done func()) {
+	p.mu.Lock()
+	p.waiters++
+	p.mu.Unlock()
+	return func() {
+		p.mu.Lock()
+		p.waiters--
+		p.mu.Unlock()
+	}
+}
+
+// copyHeldBy names the checkouts of a family whose commit layer the copy for
+// req waits for (ClaimedDedicatedBaseRequest.CopyHeldBy). It names none while a
+// caller waits for a publication, and none once the repository's HEAD has moved
+// on: then nothing is left to copy for this request, and a newer one is queued
+// behind it.
+func (p *InitialBasePublisher) copyHeldBy(familyID string, req basePublishRequest) []string {
+	p.mu.Lock()
+	free := p.waiters > 0 || p.observed[req.prefix] != req.observed
+	p.mu.Unlock()
+	if free {
+		return nil
+	}
+	return p.lifecycle.buildGate().CommitLayers(familyID)
+}
+
 // JoinScheduled waits for the queue boundary captured on entry, returning only
 // those outcomes. Unlike Wait, later live demand cannot extend this startup
 // join. BeginDraining must have released the startup queue: thereafter the
@@ -703,6 +735,7 @@ func (p *InitialBasePublisher) JoinScheduled(ctx context.Context) ([]InitialBase
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	defer p.waiting()()
 	p.mu.Lock()
 	target := p.queued
 	if !p.drainReleased && target > p.attempted {
@@ -789,6 +822,7 @@ func (p *InitialBasePublisher) Wait(ctx context.Context) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	defer p.waiting()()
 	for {
 		p.mu.Lock()
 		settled := p.attempted >= p.queued
@@ -848,6 +882,7 @@ func (p *InitialBasePublisher) PublishRepo(ctx context.Context, repoPrefix strin
 	if ctx == nil {
 		ctx = p.ctx
 	}
+	defer p.waiting()()
 	return p.publish(ctx, basePublishRequest{prefix: repoPrefix})
 }
 
@@ -1004,7 +1039,9 @@ func (p *InitialBasePublisher) publish(ctx context.Context, req basePublishReque
 	}
 
 	observe := func(ctx context.Context) (dedicatedBaseObservation, error) {
-		return p.observe(ctx, graphID, repoPrefix, target)
+		observation, err := p.observe(ctx, graphID, repoPrefix, target)
+		observation.CopyHeldBy = func() []string { return p.copyHeldBy(graph.FamilyID, req) }
+		return observation, err
 	}
 	var result dedicatedBaseResult
 	if graph.ActiveGenerationID == 0 {
