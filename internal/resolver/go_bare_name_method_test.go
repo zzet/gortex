@@ -12,8 +12,8 @@ import (
 
 // A bare Go name never means a method, whether the method is in the same file,
 // the same package or another one, nor a function of another package: `append`
-// and `len` are the builtins, for the call and for the values passed to it, and
-// `count` and `flush` are the caller's own variables.
+// and `len` are the builtins, for the call and for the values passed to it,
+// `count` and `flush` are the caller's own variables, and `any` is a type.
 func TestGoBareNameMeansAFunctionOfItsPackage(t *testing.T) {
 	const (
 		use = "package use\n\n" +
@@ -23,6 +23,8 @@ func TestGoBareNameMeansAFunctionOfItsPackage(t *testing.T) {
 			"\tflush := func(n int) { show(n) }\n" +
 			"\tflush(count)\n" +
 			"\tshow(count)\n" +
+			"\tvar last any\n" +
+			"\t_ = last\n" +
 			"\treturn ids\n" +
 			"}\n\n" +
 			"func show(n int) {}\n"
@@ -30,7 +32,8 @@ func TestGoBareNameMeansAFunctionOfItsPackage(t *testing.T) {
 			"func (spool) append(ids []int, id int) {}\n\n" +
 			"func (spool) len(ids []int) {}\n\n" +
 			"func (spool) count() {}\n\n" +
-			"func (spool) flush(n int) {}\n"
+			"func (spool) flush(n int) {}\n\n" +
+			"func (spool) any() {}\n"
 	)
 	for name, files := range map[string]map[string]string{
 		"same file":     {"use/use.go": use + methods},
@@ -48,9 +51,9 @@ func TestGoBareNameMeansAFunctionOfItsPackage(t *testing.T) {
 			}
 			New(g).ResolveAll()
 
-			calls, passed := map[int]string{}, 0
+			calls, passed, types := map[int]string{}, 0, 0
 			for _, e := range g.AllEdges() {
-				if e.FilePath != "use/use.go" || e.Line < 4 || e.Line > 9 {
+				if e.FilePath != "use/use.go" || e.Line < 4 || e.Line > 11 {
 					continue
 				}
 				target, _, _ := strings.Cut(e.To, "#param:")
@@ -63,9 +66,12 @@ func TestGoBareNameMeansAFunctionOfItsPackage(t *testing.T) {
 				case e.Kind == graph.EdgeArgOf && e.Line == 4:
 					passed++
 					require.Equal(t, "builtin::go::append", e.To, "value passed by %s", e.From)
+				case e.Kind == graph.EdgeReferences && e.Line == 9:
+					types++
 				}
 			}
 			require.NotZero(t, passed)
+			require.NotZero(t, types)
 			require.Equal(t, "builtin::go::append", calls[4])
 			require.Equal(t, "builtin::go::len", calls[5])
 			require.Equal(t, "unresolved::flush", calls[7])

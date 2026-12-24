@@ -184,7 +184,6 @@ func TestGoBareNameLookupSkipsIgnoredKindsWithSameEdges(t *testing.T) {
 	// Each kind a Go bare-name tier accepts is bound through the read.
 	for _, row := range []string{
 		"app/d/a.go::Run -arg_of-> app/d/c.go::helper ",     // function
-		"app/d/a.go::Run -references-> app/d/c.go::T.Do ",   // method (a parked method value)
 		"app/d/a.go::Run -typed_as-> app/e/b.go::Widget ",   // type
 		"app/d/a.go::Run -implements-> app/e/b.go::Reader ", // interface
 	} {
@@ -203,6 +202,10 @@ func TestGoBareNameLookupSkipsIgnoredKindsWithSameEdges(t *testing.T) {
 	// read with them returned each.
 	for _, kind := range countedIgnoredKinds {
 		require.Positive(t, unfiltered.ignoredRows[kind], "the unfiltered read returned no %s rows", kind)
+	}
+	// A bare name means none of the methods it reads.
+	for _, kind := range []graph.EdgeKind{graph.EdgeCalls, graph.EdgeArgOf, graph.EdgeReferences, graph.EdgeInstantiates} {
+		require.True(t, has("app/d/a.go::Run -"+string(kind)+"-> unresolved::Do "), "a bare name took a method as %s", kind)
 	}
 	require.Zero(t, unfiltered.bareScopes)
 	require.Positive(t, filtered.bareScopes)

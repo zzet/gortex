@@ -307,3 +307,18 @@ func TestSaveMovesTheLaunchOfAMethod(t *testing.T) {
 	r.requireEdge("repo/use.go::Use -spawns-> repo/moved.go::Box.Fill")
 	r.requireFresh()
 }
+
+// A method passed as a value follows the method into another file, though a
+// second type has a method of that name.
+func TestSaveMovesTheValueOfAMethod(t *testing.T) {
+	const fill = "package shapes\n\nfunc (b *Box) Fill() {}\n"
+	r := newLinkRepo(t, map[string]string{
+		"go.mod": "module example.test/shapes\n\ngo 1.24\n", "box.go": linkType, "fill.go": fill,
+		"a.go":   "package shapes\n\ntype Pot struct{}\n\nfunc (p *Pot) Fill() {}\n",
+		"use.go": "package shapes\n\ntype task struct{ run func() }\n\nfunc Use(b *Box) {\n\t_ = task{run: b.Fill}\n}\n",
+	})
+	r.requireEdge("repo/use.go::Use -references-> repo/fill.go::Box.Fill")
+	r.save(map[string]string{"fill.go": linkOther, "moved.go": fill})
+	r.requireEdge("repo/use.go::Use -references-> repo/moved.go::Box.Fill")
+	r.requireFresh()
+}
