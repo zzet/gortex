@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -10,6 +11,8 @@ import (
 
 	"github.com/spf13/cobra"
 
+	"github.com/zzet/gortex/internal/gitstate"
+	"github.com/zzet/gortex/internal/indexer"
 	"github.com/zzet/gortex/internal/textsafe"
 )
 
@@ -495,29 +498,45 @@ func primaryBranchWarning(family familyPayload) string {
 	warning := fmt.Sprintf("primary %s is on %s, not the default branch %s, so automatic worktrees compose over it",
 		family.PrimaryRepoPrefix, on, family.DefaultBranch)
 	defaultRef := "refs/heads/" + family.DefaultBranch
-	dedicated, observed := "", ""
+	dedicated, linked, mainFolder := "", "", ""
 	for _, checkout := range family.Checkouts {
 		if checkout.HeadRef != defaultRef {
 			continue
 		}
-		if dedicated == "" && checkout.GraphID != "" {
-			dedicated = checkout.RootPath
+		isMain := checkout.AdminName == gitstate.MainAdminName
+		// A bare repository's own directory has a HEAD but no files, so it
+		// cannot be the checkout to serve from.
+		if isMain && indexer.IsBareRepoRoot(checkout.RootPath) {
+			continue
 		}
-		if observed == "" {
-			observed = checkout.RootPath
+		switch {
+		case checkout.GraphID != "":
+			dedicated = cmp.Or(dedicated, checkout.RootPath)
+		case isMain:
+			mainFolder = cmp.Or(mainFolder, checkout.RootPath)
+		default:
+			linked = cmp.Or(linked, checkout.RootPath)
 		}
 	}
+	path := textsafe.ShellArg(cmp.Or(dedicated, mainFolder, linked), "<path>")
+	// A plain track of a linked worktree is a no-op: it is served over the
+	// primary already. Only --as-worktree gives it the graph set-primary needs.
+	first := ""
 	switch {
 	case dedicated != "":
-		return warning + fmt.Sprintf("; to serve them from %s, preview `gortex repos set-primary %s` and rerun it with --confirm",
-			family.DefaultBranch, dedicated)
-	case observed != "":
-		return warning + fmt.Sprintf("; to serve them from %s, track %s and then run `gortex repos set-primary %s`",
-			family.DefaultBranch, observed, observed)
+	case mainFolder != "":
+		first = fmt.Sprintf("run `gortex track --wait %s`, ", path)
+	case linked != "":
+		first = fmt.Sprintf("run `gortex track --as-worktree --wait %s`, ", path)
 	default:
-		return warning + fmt.Sprintf("; to serve them from %s, track a checkout of it and then run `gortex repos set-primary <path>`",
-			family.DefaultBranch)
+		// A listing cut by the response budget cannot prove the absence.
+		if family.OriginalCountCheckouts <= len(family.Checkouts) {
+			warning += "; no checkout is on " + family.DefaultBranch
+		}
+		first = fmt.Sprintf("add a worktree for %s, run `gortex track --as-worktree --wait %s`, ", family.DefaultBranch, path)
 	}
+	return warning + fmt.Sprintf("; to serve them from %s, %spreview `gortex repos set-primary %s` and rerun it with --confirm",
+		family.DefaultBranch, first, path)
 }
 
 func renderFamilyBudgetNotices(w io.Writer, family familyPayload) {
