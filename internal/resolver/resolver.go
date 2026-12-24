@@ -4587,7 +4587,7 @@ func (r *Resolver) resolveFilesAndIncoming(filePaths []string, observe func(star
 	}
 	beforeIncoming := *stats
 	finish = r.startIncrementalPhase(logger, "resolve_incoming")
-	r.resolveIncomingStubKeysLocked(frontier.incomingKeys(), stats)
+	r.resolveIncomingStubKeysLocked(frontier.incomingKeys(), stats, frontier.detached...)
 	incomingDuration = finish(
 		zap.Int("resolved", stats.Resolved-beforeIncoming.Resolved),
 		zap.Int("unresolved", stats.Unresolved-beforeIncoming.Unresolved),
@@ -5305,8 +5305,9 @@ func (r *Resolver) resolveIncomingLocked(filePath string, stats *ResolveStats) {
 }
 
 // resolveIncomingStubKeysLocked binds a deduped unresolved-target frontier in
-// one incoming-edge read and one batched mutation. Caller holds r.mu.
-func (r *Resolver) resolveIncomingStubKeysLocked(stubKeys []string, stats *ResolveStats) {
+// one incoming-edge read and one batched mutation. detached are the copies of
+// dataflow edges the pass still reads after this leg. Caller holds r.mu.
+func (r *Resolver) resolveIncomingStubKeysLocked(stubKeys []string, stats *ResolveStats, detached ...*graph.Edge) {
 	if len(stubKeys) == 0 {
 		return
 	}
@@ -5322,13 +5323,13 @@ func (r *Resolver) resolveIncomingStubKeysLocked(stubKeys []string, stats *Resol
 		logIncomingAdmissionRefusal(r.logger, "resolve", len(stubKeys), fact, err)
 		return
 	}
-	r.resolveIncomingStubEdgesLocked(stubKeys, inByStub, stats)
+	r.resolveIncomingStubEdgesLocked(stubKeys, inByStub, stats, detached...)
 }
 
 // resolveIncomingStubEdgesLocked is resolveIncomingStubKeysLocked over a
 // caller-supplied incoming-edge batch, for callers that already materialized
 // the frontier (the names-pass probe). Caller holds r.mu.
-func (r *Resolver) resolveIncomingStubEdgesLocked(stubKeys []string, inByStub map[string][]*graph.Edge, stats *ResolveStats) {
+func (r *Resolver) resolveIncomingStubEdgesLocked(stubKeys []string, inByStub map[string][]*graph.Edge, stats *ResolveStats, detached ...*graph.Edge) {
 	if len(stubKeys) == 0 {
 		return
 	}
@@ -5415,6 +5416,11 @@ func (r *Resolver) resolveIncomingStubEdgesLocked(stubKeys []string, inByStub ma
 	}
 	legs.lap("resolve_edges")
 	r.applyIncrementalReindexesLocked(reindexBatch, jobs, stats)
+	// The outgoing leg leaves a reference that was unresolved before the save
+	// to this one. Move the copies that start at its placeholder here too.
+	if !stats.WriteRefused {
+		RepointPlaceholderSourcesInBatch(detached, reindexBatch)
+	}
 }
 
 // reindexJob captures the resolved state for an edge whose target

@@ -21,6 +21,7 @@ import (
 	"github.com/zzet/gortex/internal/graphview"
 	"github.com/zzet/gortex/internal/indexer"
 	"github.com/zzet/gortex/internal/pathkey"
+	"github.com/zzet/gortex/internal/platform"
 )
 
 func publicAdmissionFixture(t *testing.T, shape string) *realCheckoutMutationFixture {
@@ -108,6 +109,7 @@ func TestPhysicalBatchParseGate(t *testing.T) {
 			options["allow_parse_errors"] = true
 			written := lifecycleResultPayload(t, f.facade(t, f.worktree, shape, args))
 			require.Equal(t, "committed", written["disk_status"], "%+v", written)
+			require.Len(t, written["parse_gate"], 1, "the receipt names the file the override let through")
 			data, err := os.ReadFile(filepath.Join(f.worktree, "edit.go"))
 			require.NoError(t, err)
 			require.Contains(t, string(data), broken)
@@ -220,7 +222,7 @@ func requirePendingBatchAdmission(t *testing.T, f *realCheckoutMutationFixture, 
 	require.Equal(t, "pending", payload["graph_status"])
 	require.Equal(t, f.checkoutID, payload["checkout_id"])
 	require.Equal(t, id, payload["transaction_id"])
-	data, err := os.ReadFile(batchManifestPath(id))
+	data, err := platform.ReadFile(batchManifestPath(id))
 	require.NoError(t, err)
 	var disk physicalBatchEnvelope
 	require.NoError(t, json.Unmarshal(data, &disk))

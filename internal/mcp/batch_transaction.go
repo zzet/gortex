@@ -81,6 +81,18 @@ type batchTransactionFile struct {
 	OnDisk string `json:"on_disk,omitempty"`
 }
 
+// batchParseGateFile is one file's overridden parse-gate verdict, in the
+// shape parseGateInfo gives edit_file.
+type batchParseGateFile struct {
+	Path         string `json:"path"`
+	Language     string `json:"language"`
+	OldErrors    int    `json:"old_errors"`
+	NewErrors    int    `json:"new_errors"`
+	Blocked      bool   `json:"blocked"`
+	BecameBinary bool   `json:"became_binary,omitempty"`
+	Overridden   bool   `json:"overridden"`
+}
+
 type batchTransactionReceipt struct {
 	AckMode            string                 `json:"ack_mode,omitempty"`
 	Version            int                    `json:"version"`
@@ -104,6 +116,9 @@ type batchTransactionReceipt struct {
 	StartedAt          time.Time              `json:"started_at"`
 	CompletedAt        *time.Time             `json:"completed_at,omitempty"`
 	Recovered          bool                   `json:"recovered,omitempty"`
+	// ParseGate lists the files allow_parse_errors let through with new
+	// parse errors, as edit_file reports its override.
+	ParseGate []batchParseGateFile `json:"parse_gate,omitempty"`
 }
 
 type batchTransactionState struct {
@@ -141,6 +156,7 @@ func cloneBatchReceipt(receipt batchTransactionReceipt) batchTransactionReceipt 
 	clone := receipt
 	clone.Results = append([]batchEditResult(nil), receipt.Results...)
 	clone.Files = append([]batchTransactionFile(nil), receipt.Files...)
+	clone.ParseGate = append([]batchParseGateFile(nil), receipt.ParseGate...)
 	if receipt.Summary != nil {
 		clone.Summary = make(map[string]int, len(receipt.Summary))
 		for key, value := range receipt.Summary {
@@ -1272,9 +1288,12 @@ func (s *Server) runBatchTransaction(ctx context.Context, edits []batchEditItem,
 		return s.finishBatchTransaction(state, receipt, "aborted", "unchanged", "not_started", applyErr.Error()), nil
 	}
 	batch := batchRequestFromContext(ctx)
-	gateBatch := parseGateEnabled() && (batch == nil || !batch.allowParseErrors)
+	allowParseErrors := batch != nil && batch.allowParseErrors
+	gateBatch := parseGateEnabled()
 	preparedProjections, verdicts := s.prepareBatchProjections(ctx, buffers, orderedPaths, gateBatch)
-	if gateBatch {
+	if gateBatch && allowParseErrors {
+		receipt.ParseGate = batchParseGateOverrides(buffers, orderedPaths, verdicts)
+	} else if gateBatch {
 		if refusedPath, refused := batchParseGateRefusal(buffers, orderedPaths, verdicts); refused != "" {
 			receipt.Results = markBatchCommitFailure(receipt.Results, refusedPath, refused)
 			receipt.Summary = batchSummary(receipt.Results)
@@ -2234,6 +2253,34 @@ func batchGateBefore(buffer *batchFileBuffer) []byte {
 	return nil
 }
 
+// batchParseGateVerdict is the gate verdict for one file the batch leaves in
+// place: the projection worker's, or a fresh check when there is none.
+func batchParseGateVerdict(path string, buffer *batchFileBuffer, verdicts map[string]parseGateResult) parseGateResult {
+	if gate, checked := verdicts[path]; checked {
+		return gate
+	}
+	return checkParseGate(buffer.relPath, batchGateBefore(buffer), buffer.content)
+}
+
+// batchParseGateOverrides lists the files the gate would have refused, for a
+// batch that set allow_parse_errors.
+func batchParseGateOverrides(buffers map[string]*batchFileBuffer, paths []string, verdicts map[string]parseGateResult) []batchParseGateFile {
+	var overridden []batchParseGateFile
+	for _, path := range paths {
+		buffer := buffers[path]
+		if buffer == nil || !buffer.existsAfter {
+			continue
+		}
+		if gate := batchParseGateVerdict(path, buffer, verdicts); gate.Blocked {
+			overridden = append(overridden, batchParseGateFile{
+				Path: buffer.relPath, Language: gate.Language, OldErrors: gate.OldErrors, NewErrors: gate.NewErrors,
+				BecameBinary: gate.BecameBinary, Overridden: true,
+			})
+		}
+	}
+	return overridden
+}
+
 // batchParseGateRefusal applies the pre-write parse gate edit_file uses to
 // every file the batch leaves in place, before anything is journaled or
 // written, and returns the first refused file (relative path) with the
@@ -2245,11 +2292,7 @@ func batchParseGateRefusal(buffers map[string]*batchFileBuffer, paths []string, 
 		if buffer == nil || !buffer.existsAfter {
 			continue
 		}
-		gate, checked := verdicts[path]
-		if !checked {
-			gate = checkParseGate(buffer.relPath, batchGateBefore(buffer), buffer.content)
-		}
-		if gate.Blocked {
+		if gate := batchParseGateVerdict(path, buffer, verdicts); gate.Blocked {
 			return buffer.relPath, parseGateError(buffer.relPath, gate) + " A retry under the same transaction_id replays this refusal: send it again with a new transaction_id."
 		}
 	}

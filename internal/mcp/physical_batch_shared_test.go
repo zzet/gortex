@@ -3,7 +3,6 @@ package mcp
 import (
 	"context"
 	"encoding/json"
-	"os"
 	"sync"
 	"testing"
 	"time"
@@ -13,6 +12,7 @@ import (
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
 	"github.com/zzet/gortex/internal/graphview"
 	"github.com/zzet/gortex/internal/indexer"
+	"github.com/zzet/gortex/internal/platform"
 )
 
 // Activation can start a loop before mutation admission can find it. Wait
@@ -29,7 +29,7 @@ func awaitPhysicalBatchCoordinator(t testing.TB, f *realCheckoutMutationFixture)
 // receipt is the same version even for a v2 physical transaction.
 func requireRoutedBatchJournal(t testing.TB, id string) batchTransactionReceipt {
 	t.Helper()
-	data, err := os.ReadFile(batchManifestPath(id))
+	data, err := platform.ReadFile(batchManifestPath(id))
 	require.NoError(t, err)
 	var receipt batchTransactionReceipt
 	require.NoError(t, json.Unmarshal(data, &receipt))

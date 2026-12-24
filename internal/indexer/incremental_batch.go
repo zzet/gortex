@@ -1456,6 +1456,7 @@ func (idx *Indexer) commitStructuralIncrementalBatch(
 		idx.bindingWriteErr = err
 		return
 	}
+	markerBatch.recordRemovedMethodOwners(stages, view)
 	markerBatch.recordMethodOwners(moves)
 	if markerBatch != nil {
 		if len(npmConsumers) > 0 {
@@ -2171,6 +2172,7 @@ func restubIncomingRefsFromViewWithCallers(
 	if err != nil {
 		return nil, nil, nil, err
 	}
+	markerBatch.recordRemovedMethodOwners(stages, view)
 	applyRestubMoves(g, moves, markerBatch)
 	return carried, npmConsumers, renamedCallers, nil
 }

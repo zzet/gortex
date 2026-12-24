@@ -3543,10 +3543,11 @@ func (s *Server) handleEditSymbol(ctx context.Context, req mcp.CallToolRequest) 
 	// The same pre-write parse gate as edit_file: a symbol edit is a write
 	// too. A dry run writes nothing and stays parse-free.
 	var prepared *preparedFileProjection
+	var gate parseGateResult
+	allowParseErrors := req.GetBool("allow_parse_errors", false)
 	if parseGateEnabled() {
-		var gate parseGateResult
 		prepared, gate = s.prepareAcknowledgedProjection(ctx, node.FilePath, absPath, content, newContentBytes)
-		if gate.Blocked && !req.GetBool("allow_parse_errors", false) {
+		if gate.Blocked && !allowParseErrors {
 			return mcp.NewToolResultError(parseGateError(node.FilePath, gate)), nil
 		}
 		indexer.StampPublicationPhase(ctx, indexer.PublicationParseGated)
@@ -3600,6 +3601,9 @@ func (s *Server) handleEditSymbol(ctx context.Context, req mcp.CallToolRequest) 
 	}
 	if edit.normalized {
 		resp["eol_normalized"] = true
+	}
+	if info := parseGateInfo(gate, allowParseErrors); info != nil {
+		resp["parse_gate"] = info
 	}
 	if reindexOutcome.Err != nil {
 		resp["reindex_error"] = reindexOutcome.Err.Error()

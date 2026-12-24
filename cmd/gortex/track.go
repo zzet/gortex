@@ -325,7 +325,9 @@ func runTrack(cmd *cobra.Command, args []string) error {
 	if decision != daemonUnavailable {
 		notifyFn := trackNotifyDaemonTrackFn
 		notifyErr, notifyTimedOut := beforeTrackDeadline(waitDeadline, func() error {
-			return notifyFn(absPath, daemonName, waitDeadline)
+			return notifyTrackWaitingForLoad(func() error {
+				return notifyFn(absPath, daemonName, waitDeadline)
+			}, absPath, effectiveLoadingWait(), waitDeadline, w)
 		})
 		if notifyTimedOut || trackDeadlineExpired(waitDeadline) {
 			return trackWaitTimeoutError(absPath, trackWaitTimeout, "waiting for the daemon to accept the repository")
@@ -578,6 +580,29 @@ func removeAddedRepoEntry(path string) error {
 // path will be tracked and whether a daemon will pick it up immediately. Only
 // emitted when stderr is a TTY — non-TTY runs (CI scripts) stay quiet so
 // existing piped output still parses.
+func notifyTrackWaitingForLoad(notify func() error, absPath string, wait time.Duration, deadline time.Time, diagnostics io.Writer) error {
+	err := notify()
+	var loading *repoLoadingError
+	if !errors.As(err, &loading) || wait <= 0 {
+		return err
+	}
+	fmt.Fprintf(diagnostics, "[gortex] the daemon is still loading (%s); waiting up to %s to track %s\n",
+		loading.progress(), wait.Round(time.Second), absPath)
+	start := time.Now()
+	until := start.Add(wait)
+	if !deadline.IsZero() && deadline.Before(until) {
+		until = deadline
+	}
+	for time.Now().Before(until) {
+		time.Sleep(min(loadingWaitPoll, time.Until(until)))
+		if err = notify(); !errors.As(err, &loading) {
+			return err
+		}
+	}
+	loading.waited = time.Since(start)
+	return loading
+}
+
 // notifyDaemonTrack hands the repo to a running daemon via the control
 // socket. It returns an error when the daemon can't be reached or rejects
 // the request. A prefix collision is fatal and rolls back a new config
