@@ -116,11 +116,21 @@ func (c *CheckoutCoordinator) chooseCommitBase(
 	switch {
 	case routed.pinAnchor > 0:
 		search.held = routed
+		// The held parent may itself stand on a replaced base. A checkout that
+		// gives the parent up then goes on to primary, or stays on that base.
+		replaced, ok, err := c.validatedPinnedCommitBaseFor(ctx, primary, routed.generationID)
+		if err != nil {
+			return stay
+		}
+		if ok && !c.answersNoLess(ctx, primary, replaced, targetTree) {
+			search.anchor = replaced
+		}
 	case routed.pinned:
 		// A replaced dedicated base keeps its retention policy: the choice is
 		// made among the layers standing on it, unless the branch has caught up
 		// with the base that replaced it.
 		search.anchor = routed
+		search.mayLeave = c.answersNoLess(ctx, primary, routed, targetTree)
 	}
 	return c.searchCommitBase(ctx, search)
 }
@@ -133,6 +143,8 @@ type committedParentSearch struct {
 	// answer when no parent is worth it: primary, or the replaced base the
 	// checkout is pinned to.
 	anchor primaryBase
+	// mayLeave says that anchor is a replaced base and primary answers no less.
+	mayLeave bool
 	// held is the committed parent the routed layer stands on, if any.
 	held primaryBase
 	// leaving is the commit layer the checkout's tree has just moved off: the
@@ -311,10 +323,9 @@ func (c *CheckoutCoordinator) searchCommitBase(ctx context.Context, search commi
 // keeps the checkout's own pin on the old base.
 //
 // The checkout's own last layer still wins while it is much closer, and a current
-// base without the type checker's rows never replaces one that has them.
+// base that answers less never replaces the old one (mayLeave).
 func (c *CheckoutCoordinator) currentBaseIsCloser(ctx context.Context, search committedParentSearch, anchorChanges int) bool {
-	if search.primary.generationID == search.anchor.generationID || !validGitOID(search.primary.treeOID) ||
-		c.typeCheckedLayer(search.anchor.generationID) && !c.typeCheckedLayer(search.primary.generationID) {
+	if !search.mayLeave || !validGitOID(search.primary.treeOID) {
 		return false
 	}
 	current, err := diffTreeChanges(ctx, c.root, search.primary.treeOID, search.targetTree)
@@ -336,9 +347,23 @@ func (c *CheckoutCoordinator) currentBaseIsCloser(ctx context.Context, search co
 	return true
 }
 
-func (c *CheckoutCoordinator) typeCheckedLayer(generationID int64) bool {
-	states, err := c.store.AtGeneration(generationID).ProducerStates()
-	return err == nil && typeChecked(states)
+// answersNoLess reports whether a layer for targetTree over current could answer
+// everything that one over replaced can. A gap in any generation beneath a base
+// reaches every layer over it, so both are judged by their whole ancestry. When
+// that is unknown for either, the checkout keeps the base it has.
+func (c *CheckoutCoordinator) answersNoLess(ctx context.Context, current, replaced primaryBase, targetTree string) bool {
+	overReplaced, err := c.completenessOver(ctx, replaced.generationID)
+	if err != nil {
+		return false
+	}
+	overCurrent, err := c.completenessOver(ctx, current.generationID)
+	if err != nil || overCurrent.worseThan(overReplaced) {
+		return false
+	}
+	marked, err := overCurrent.keepsOutlivedMark(overReplaced, func() (bool, error) {
+		return treeLacksExtendedConfig(ctx, c.root, targetTree)
+	})
+	return err == nil && !marked
 }
 
 // typeChecked reports whether a generation carries the type checker's rows for
