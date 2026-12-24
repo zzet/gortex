@@ -79,16 +79,45 @@ func (w *startWorkspace) open() {
 // that file only. ready runs when the first answers are possible.
 func (w *startWorkspace) restart(name, content string, ready func()) {
 	w.t.Helper()
+	changed, rel, _ := strings.Cut(name, "/")
+	at := slices.IndexFunc(w.repos, func(repo config.RepoEntry) bool { return repo.Name == changed })
+	plans := w.startAgain(func() {
+		bumpMtime(w.t, filepath.Join(w.repos[at].Path, filepath.FromSlash(rel)), content)
+	}, ready)
+	require.Equal(w.t, []string{changed}, slices.Collect(maps.Keys(plans)))
+	require.Equal(w.t, []string{name}, plans[changed].Files)
+}
+
+// upgrade stops and starts again as if an older version had parsed the Go files,
+// so the start parses all of them.
+func (w *startWorkspace) upgrade() {
+	w.t.Helper()
+	plans := w.startAgain(func() {
+		store := w.store.(*store_sqlite.Store)
+		for _, repo := range w.repos {
+			state, found, err := store.GetRepoIndexState(repo.Name)
+			require.NoError(w.t, err)
+			require.True(w.t, found)
+			state.ExtractorVersions = snapshotJSON(w.t, map[string]int{"go": 1})
+			require.NoError(w.t, store.SetRepoIndexState(state))
+		}
+	}, nil)
+	require.Len(w.t, plans, len(w.repos))
+}
+
+// startAgain stops, calls between and starts again. It returns what the start
+// parsed in each repository.
+func (w *startWorkspace) startAgain(between, ready func()) map[string]DerivedInvalidationPlan {
+	w.t.Helper()
 	mtimes := make(map[string]map[string]int64)
 	for _, repo := range w.repos {
 		mtimes[repo.Name] = w.mi.FileMtimes(repo.Name)
 	}
 	require.NoError(w.t, w.mi.Close(context.Background()))
-	changed, rel, _ := strings.Cut(name, "/")
-	at := slices.IndexFunc(w.repos, func(repo config.RepoEntry) bool { return repo.Name == changed })
-	bumpMtime(w.t, filepath.Join(w.repos[at].Path, filepath.FromSlash(rel)), content)
+	between()
 	w.open()
 	w.mi.BeginParallelBatch()
+	var files []string
 	plans := make(map[string]DerivedInvalidationPlan)
 	require.NoError(w.t, w.mi.RunRepositoryTopologyBatch(w.t.Context(), func(ctx context.Context) error {
 		for _, repo := range w.repos {
@@ -99,21 +128,21 @@ func (w *startWorkspace) restart(name, content string, ready func()) {
 			if result != nil && result.StaleFileCount > 0 {
 				require.False(w.t, result.FullRetrack)
 				plans[repo.Name] = result.DerivedInvalidation
+				files = append(files, result.DerivedInvalidation.Files...)
 			}
 		}
 		return nil
 	}))
-	require.Equal(w.t, []string{changed}, slices.Collect(maps.Keys(plans)))
-	require.Equal(w.t, []string{name}, plans[changed].Files)
-	err := w.mi.RunPreEnrichResolveFiles(w.t.Context(), plans[changed].Files, ready)
+	err := w.mi.RunPreEnrichResolveFiles(w.t.Context(), files, ready)
 	if errors.Is(err, resolver.ErrReindexWriteRefused) {
 		w.repeats++
-		err = w.mi.RunPreEnrichResolveFiles(w.t.Context(), plans[changed].Files, ready)
+		err = w.mi.RunPreEnrichResolveFiles(w.t.Context(), files, ready)
 	}
 	require.NoError(w.t, err)
 	require.True(w.t, w.mi.RunDeferredPassesAllResult(w.t.Context()).CrossRepoComplete)
 	w.mi.ResetBatch()
 	w.mi.RunIncrementalDerivedPasses(w.t.Context(), plans)
+	return plans
 }
 
 // links are the calls with the ways their arguments and results take.
