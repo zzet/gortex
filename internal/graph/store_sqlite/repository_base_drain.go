@@ -48,10 +48,10 @@ func notifyBaseDrainChunk(prefix, phase string, count int) {
 // repository's base (view_gen=0) corpus in bounded, yielding transactions
 // before the final atomic PurgeRepoWithRestubsContext cut.
 //
-// It only runs when the repository has more than basePurgeNodeChunkSize base
-// nodes and both edges_by_from and edges_by_to exist; otherwise it returns nil
-// immediately and lets PurgeRepoWithRestubsContext handle everything in one
-// transaction.
+// The contract rows go first, whatever their number. The rest only runs when
+// the repository has more than basePurgeNodeChunkSize base nodes and both
+// edges_by_from and edges_by_to exist; otherwise PurgeRepoWithRestubsContext
+// handles it in one transaction.
 //
 // Preservation invariants (checked inside each transaction under writeMu):
 //   - Phase 1 deletes only outgoing base edges (from_id in prefix). Cross-repo
@@ -73,12 +73,15 @@ func (s *Store) DrainUnreferencedBaseRepoRowsContext(ctx context.Context, prefix
 	if prefix == "" || s.viewGen != baseViewGeneration || s.bulkWindowOpen.Load() {
 		return nil
 	}
+	var walEpisode retirementWALEpisode
+	if err := s.drainBaseRepoContractRows(ctx, prefix, &walEpisode); err != nil {
+		return err
+	}
 	shouldDrain, err := s.shouldDrainBaseRepoRows(ctx, prefix)
 	if err != nil || !shouldDrain {
 		return err
 	}
 
-	var walEpisode retirementWALEpisode
 	// Phase 1: drain outgoing base edges (from_id owned by prefix).
 	for afterID := ""; ; {
 		if err := ctx.Err(); err != nil {

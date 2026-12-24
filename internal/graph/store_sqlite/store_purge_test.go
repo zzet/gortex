@@ -61,6 +61,11 @@ func seedRepoRows(t *testing.T, db *sql.DB, prefix string) {
 	var contentRowid int64
 	require.NoError(t, db.QueryRow(`SELECT rowid FROM content_fts WHERE node_id = ?`, nodeID).Scan(&contentRowid))
 	exec(`INSERT INTO content_fts_rowid (fts_rowid, repo_prefix, file_path) VALUES (?, ?, 'a.go')`, contentRowid, prefix)
+	exec(`INSERT INTO generation_contract_boundary_receipt (view_gen, repo_prefix, checkout_id, file_path, version, fingerprint, source_fingerprint, accepted, receipt) VALUES (0, ?, '', 'a.go', 'v', 'f', 's', 1, X'00')`, prefix)
+	exec(`INSERT INTO generation_contract_boundary_keys (view_gen, key_kind, lookup_key, repo_prefix, checkout_id, file_path) VALUES (0, 'lookup', 'k', ?, '', 'a.go')`, prefix)
+	exec(`INSERT INTO generation_contract_boundary_baseline (view_gen, repo_prefix, checkout_id, version, fingerprint) VALUES (0, ?, '', 'v', 'f')`, prefix)
+	exec(`INSERT INTO generation_contract_input_state (view_gen, repo_prefix, checkout_id, input_version, input_fingerprint, previous_input_version, previous_input_fingerprint, accepted) VALUES (0, ?, '', 'v', 'f', '', '', 1)`, prefix)
+	exec(`INSERT INTO generation_contract_work (view_gen, token, origin_generation, checkout_id, repo_prefix, file_path, input_version, input_fingerprint, state, scope) VALUES (0, ?, 0, '', ?, 'a.go', 'v', 'f', 'pending', '{}')`, prefix+"-work", prefix)
 }
 
 // countByPrefix reports how many rows a repo_prefix-keyed table holds for
@@ -79,6 +84,9 @@ var prefixKeyedTables = []string{
 	"constant_values", "files", "ref_facts", "churn_enrichment",
 	"coverage_enrichment", "release_enrichment", "blame_enrichment",
 	"symbol_fts", "symbol_fts_rowid", "content_fts", "content_fts_rowid",
+	"generation_contract_boundary_receipt", "generation_contract_boundary_keys",
+	"generation_contract_boundary_baseline", "generation_contract_input_state",
+	"generation_contract_work",
 }
 
 func TestPurgeRepo_ClearsEveryTable_LeavesOthersAndGlobals(t *testing.T) {
