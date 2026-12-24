@@ -207,7 +207,7 @@ func (idx *Indexer) reindexIncrementalFilesBatched(
 	// The surviving importers of a deleted file are re-derived from source in
 	// this batch (deletion_importers.go), read before the eviction removes
 	// the in-edges that name them.
-	if importers := idx.deletionImporterFiles(deletedFiles, staleFiles); len(importers) > 0 {
+	if importers := idx.deletionImporterFiles(deletedFiles); len(importers) > 0 {
 		staleFiles = appendUniqueSorted(append([]string(nil), staleFiles...), importers...)
 		// A caller may already force files of its own (the per-file delta
 		// forces its change set); the importers join them for this batch.
