@@ -228,13 +228,24 @@ func TestEdgeTextCacheLoadsOnUse(t *testing.T) {
 	}
 	require.Eventually(t, loaded(0), 10*time.Second, time.Millisecond)
 	first := loader.loaded.Load()
-	lookups := loader.lookups.Load()
-	s.AllEdges()
-	require.Equal(t, lookups, loader.lookups.Load(), "every text is in memory")
+	// The read that asked for this load can ask for another one before it ends,
+	// and the end of a load sets lookups back to 0.
+	require.Eventually(t, func() bool {
+		lookups := loader.lookups.Load()
+		s.AllEdges()
+		return loader.lookups.Load() == lookups
+	}, 10*time.Second, time.Millisecond, "every text is in memory")
 
 	require.NoError(t, s.AddBatchChecked(nil, edgeTextEdges("second", 3000)))
 	require.Eventually(t, loaded(first.symbols.last), 10*time.Second, time.Millisecond)
 
+	// Without the worker no load that is still running replaces full. A read that
+	// wants one leaves a request in wake.
+	s.stopEdgeTextWorker()
+	for len(loader.wake) > 0 {
+		<-loader.wake
+	}
+	loader.lookups.Store(0)
 	full := *loader.loaded.Load()
 	full.full = true
 	loader.loaded.Store(&full)
@@ -243,7 +254,7 @@ func TestEdgeTextCacheLoadsOnUse(t *testing.T) {
 		s.AllEdges()
 	}
 	require.Greater(t, loader.lookups.Load(), int64(edgeTextLoadAfter))
-	require.Same(t, &full, loader.loaded.Load())
+	require.Empty(t, loader.wake, "no load for texts over the limit")
 }
 
 func TestEdgeTextCacheSetting(t *testing.T) {
