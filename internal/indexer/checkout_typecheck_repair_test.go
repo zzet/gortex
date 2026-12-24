@@ -690,6 +690,71 @@ func TestAGivenUpLayerIsAdoptedOnceItIsCompleted(t *testing.T) {
 	}
 }
 
+// The checkout's own work ends its repair like any other checkout's does. The
+// cycle holds the checkout's lock, so an edit would run into its deadline behind
+// a build nobody asked for.
+func TestATypecheckRepairGivesWayToItsOwnCheckout(t *testing.T) {
+	for name, arrive := range map[string]func(*testing.T, *typecheckRepairFixture, *nextCommitCheckout) error{
+		"routed edit": func(t *testing.T, f *typecheckRepairFixture, b *nextCommitCheckout) error {
+			lifecycle := &CheckoutLifecycle{catalog: f.catalog, store: f.store,
+				coordinators: map[string]*CheckoutCoordinator{b.c.checkoutID: b.c}}
+			lease, err := lifecycle.BeginCheckoutMutation(t.Context(), b.c.checkoutID, b.root, f.routeOf(t, b.c.checkoutID).RouteEpoch)
+			if err != nil {
+				return err
+			}
+			defer lease.Close()
+			if err := lease.Prepare(t.Context()); err != nil {
+				return err
+			}
+			b.write(t, "Own", 0, 1, "Helper()")
+			_, err = lease.Refresh(t.Context())
+			return err
+		},
+		"refresh": func(t *testing.T, f *typecheckRepairFixture, b *nextCommitCheckout) error {
+			b.write(t, "Own", 0, 1, "Helper()")
+			checkout, found, err := f.catalog.GetCheckout(t.Context(), b.c.checkoutID)
+			if err != nil || !found {
+				return fmt.Errorf("read the checkout: found=%t: %w", found, err)
+			}
+			info, err := checkoutRootFileInfo(checkout.RootPath)
+			if err != nil {
+				return err
+			}
+			request, err := b.c.captureCheckoutRefresh(t.Context(), checkout, info, "")
+			if err != nil {
+				return err
+			}
+			_, err = b.c.enqueueCheckoutRefresh(request, false)
+			return err
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newTypecheckRepairFixture(t)
+			b := f.checkout(t, "alpha")
+			release := f.holdSlots(t)
+			b.buildRefused(t)
+			release()
+
+			arrived := make(chan error, 1)
+			b.interruptRepair(t, func() { go func() { arrived <- arrive(t, f, b) }() })
+			if out := b.poll(t); out.Err != nil || !out.Rescheduled {
+				t.Fatalf("the repair did not give way: %+v", out)
+			}
+			if b.c.suspendedCommit == nil {
+				t.Fatal("the interrupted repair was not parked")
+			}
+			if err := <-arrived; err != nil {
+				t.Fatalf("the checkout's own work failed beside its repair: %v", err)
+			}
+			b.pollUntilIdle(t)
+			b.requireSymbols(t, "after the interruption", numbered("Own", 1)...)
+			if _, _, complete := b.commitLayer(t); !complete {
+				t.Fatal("the repair never finished")
+			}
+		})
+	}
+}
+
 // A layer that keeps being refused is given up, and every try is followed by a
 // rest in proportion to what it cost.
 func TestTypecheckRepairsAreBounded(t *testing.T) {

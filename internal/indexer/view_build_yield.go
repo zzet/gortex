@@ -82,6 +82,10 @@ func armBackgroundLaneYield(ctx context.Context, gate *ViewBuildGate, yields int
 func (y *backgroundLaneYield) fire() {
 	y.mu.Lock()
 	defer y.mu.Unlock()
+	if y.next != nil {
+		y.next.fire()
+		return
+	}
 	if y.committed || y.yielded {
 		return
 	}

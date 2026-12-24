@@ -2574,6 +2574,9 @@ func (c *CheckoutCoordinator) recomposeOverAdvancedBase(
 		out.Propagation = scope
 	}
 
+	if repairs {
+		defer c.yieldRepairToOwnWork(ctx)()
+	}
 	previousCommit, previousDirty := commitRow.GenerationID, dirtyRow.GenerationID
 	commitGeneration, reused, err := c.resolveCommitLayer(ctx, base, head.HeadTree)
 	if err != nil {

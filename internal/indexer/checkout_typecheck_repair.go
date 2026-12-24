@@ -5,6 +5,7 @@ import (
 	"errors"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"go.uber.org/zap"
@@ -68,6 +69,9 @@ type typecheckRepair struct {
 	held time.Duration
 	// quiet is a test seam: the quiet interval (<0: none, 0: the default).
 	quiet time.Duration
+
+	// lane is how the repair now on the build lane is told to give it up.
+	lane atomic.Pointer[backgroundLaneYield]
 }
 
 // typecheckRepairRun is one cycle that may rebuild a settled commit layer.
@@ -164,6 +168,30 @@ func (c *CheckoutCoordinator) typecheckedElsewhere(repair context.Context, layer
 		DependencyRevision: row.DependencyRevision,
 	}, true)
 	return found
+}
+
+// yieldRepairToOwnWork lets the checkout's own work end its repair until the
+// returned function runs. The cycle holds the checkout's lock, so an edit or a
+// refresh of the same checkout would otherwise wait for the whole build.
+func (c *CheckoutCoordinator) yieldRepairToOwnWork(ctx context.Context) func() {
+	lane, _ := ctx.Value(buildCommitPointKey{}).(*backgroundLaneYield)
+	c.typecheck.lane.Store(lane)
+	// What arrived before could not end it.
+	c.mu.Lock()
+	editing := c.sourceMutations > 0
+	c.mu.Unlock()
+	if editing || c.checkoutRefreshHighWater() != 0 {
+		c.interruptTypecheckRepair()
+	}
+	return func() { c.typecheck.lane.Store(nil) }
+}
+
+// interruptTypecheckRepair ends a repair of this checkout that has not published
+// yet, the way another checkout's edit does: what it has built is parked.
+func (c *CheckoutCoordinator) interruptTypecheckRepair() {
+	if lane := c.typecheck.lane.Load(); lane != nil {
+		lane.fire()
+	}
 }
 
 // holdTypecheckRepair restarts the quiet interval: the checkout has just built
