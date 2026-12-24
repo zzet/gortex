@@ -13,6 +13,7 @@ import (
 	"github.com/zzet/gortex/internal/contracts"
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/graphview"
+	"github.com/zzet/gortex/internal/reach"
 	"go.uber.org/zap"
 )
 
@@ -894,6 +895,7 @@ func (s *Server) handleEnhancedChangeImpact(ctx context.Context, req mcp.CallToo
 	// Wait briefly for the edits these symbols' relations depend on, then
 	// answer; whatever is still lagging is labelled, not refused.
 	freshness := takeRequestFreshness(&req)
+	started := time.Now()
 	label := s.awaitImpactRelationFreshness(ctx, ids, freshness)
 	if freshness.requireFresh && label.state != "" {
 		return label.requireFreshError(), nil
@@ -908,11 +910,32 @@ func (s *Server) handleEnhancedChangeImpact(ctx context.Context, req mcp.CallToo
 	communities, processes := s.tryImpactAnalysisSnapshots()
 	walkCtx := impactWalkContext(impactCtx, freshness)
 	impactReader := s.readerFor(walkCtx)
+	known, unknown := splitUnresolvedImpactIDs(impactReader, ids)
+	// A save can take a symbol away and bring it back, so an id that is missing
+	// is looked up again once no save is running.
+	if len(unknown) > 0 && reach.AwaitMutations(walkCtx) {
+		if ids, ambiguous = s.resolveImpactTargets(ctx, ids); ambiguous != nil {
+			return s.symbolDisambiguationResult(ctx, req, "explain_change_impact", ambiguous.name, ambiguous.candidates)
+		}
+		impactReader = s.readerFor(walkCtx)
+		known, unknown = splitUnresolvedImpactIDs(impactReader, ids)
+	}
 	// An id still waiting on a pending edit is labelled by the barrier, not
-	// reported as unknown.
+	// reported as unknown. Neither is one that a running save or the limit kept
+	// from being read.
 	var unresolved []string
-	if label.state == "" {
-		ids, unresolved = splitUnresolvedImpactIDs(impactReader, ids)
+	if label.state == "" && !waits.cutShort() && impactCtx.Err() == nil {
+		ids, unresolved = known, unknown
+	}
+	if !freshness.requireFresh && !freshness.hasDeadline {
+		// A save holds the gate for seconds. Beyond the usual wait, read what is
+		// there and say that a save was running. The last part of the deadline
+		// is spent only on a walk that found no callers.
+		deadline := started.Add(relationFreshnessWait)
+		if retry := time.Now().Add(reach.HeldRetryWait); retry.After(deadline) {
+			deadline = retry
+		}
+		walkCtx = reach.WithCoordinationDeadline(walkCtx, deadline)
 	}
 	if impactTargetFileFromContext(ctx) == "" {
 		if refusal := refuseBindingImpactTargets(walkCtx, impactReader, ids); refusal != nil {
@@ -931,6 +954,19 @@ func (s *Server) handleEnhancedChangeImpact(ctx context.Context, req mcp.CallToo
 	}
 	if freshness.requireFresh && (label.publishing || label.catchingUp) {
 		return label.requireFreshError(), nil
+	}
+
+	// Contract impact — if any of the changed symbols is referenced
+	// as a request/response body by a declared contract, surface the
+	// full list so the reviewer sees "this struct backs N routes"
+	// before the edit lands. Live validate pass runs on the affected
+	// contracts so existing breaking drift is reported alongside the
+	// pending-change blast radius.
+	ci := s.computeContractImpactContext(impactCtx, ids)
+	if ci == nil && impactCtx.Err() != nil {
+		if refusal := shortenImpactAtLimit(ctx, impact); refusal != nil {
+			return refusal, nil
+		}
 	}
 
 	result := map[string]any{
@@ -983,24 +1019,15 @@ func (s *Server) handleEnhancedChangeImpact(ctx context.Context, req mcp.CallToo
 		}
 	}
 
-	// Contract impact — if any of the changed symbols is referenced
-	// as a request/response body by a declared contract, surface the
-	// full list so the reviewer sees "this struct backs N routes"
-	// before the edit lands. Live validate pass runs on the affected
-	// contracts so existing breaking drift is reported alongside the
-	// pending-change blast radius.
-	if impactCtx.Err() == nil {
-		ci := s.computeContractImpactContext(impactCtx, ids)
-		if status := contractConsumerStatusFromContext(impactCtx); status != nil && status.consulted {
-			result["contract_analysis"] = optionalContractFacts(status)
-		}
-		if ci != nil {
-			result["contract_impact"] = ci
-			if ci.Breaking > 0 && (impact.Risk == analysis.RiskLow || impact.Risk == analysis.RiskMedium) {
-				impact.Risk = analysis.RiskHigh
-				impact.RefreshSummary()
-				result["contract_risk_upgrade"] = "risk raised to HIGH — type is a contract boundary with breaking drift"
-			}
+	if status := contractConsumerStatusFromContext(ctx); status != nil && status.consulted {
+		result["contract_analysis"] = optionalContractFacts(status)
+	}
+	if ci != nil {
+		result["contract_impact"] = ci
+		if ci.Breaking > 0 && (impact.Risk == analysis.RiskLow || impact.Risk == analysis.RiskMedium) {
+			impact.Risk = analysis.RiskHigh
+			impact.RefreshSummary()
+			result["contract_risk_upgrade"] = "risk raised to HIGH — type is a contract boundary with breaking drift"
 		}
 	}
 	if len(unresolved) > 0 && impact.Risk == analysis.RiskLow {
@@ -1027,6 +1054,8 @@ func (s *Server) handleEnhancedChangeImpact(ctx context.Context, req mcp.CallToo
 		}
 	}
 
+	s.fitImpactResult(ctx, req, result, label, max(0, req.GetInt("offset", 0)))
+
 	var res *mcp.CallToolResult
 	switch {
 	case s.isGCX(ctx, req):
@@ -1041,6 +1070,38 @@ func (s *Server) handleEnhancedChangeImpact(ctx context.Context, req mcp.CallToo
 		res, err = s.respondJSONOrTOON(ctx, req, result)
 	}
 	return label.decorate(res), err
+}
+
+// shortenImpactAtLimit marks an impact whose own limit ran out before its
+// contract section was done. While the request itself is still live it also
+// drops the read errors that limit left behind: the marked answer already says
+// it is partial, and the middleware would replace it with the bare error.
+// A request that requires contracts gets the refusal returned here instead.
+func shortenImpactAtLimit(ctx context.Context, impact *analysis.ImpactResult) *mcp.CallToolResult {
+	impact.Truncated, impact.LowerBound = true, true
+	if impact.Risk == analysis.RiskLow {
+		impact.Risk = analysis.RiskMedium
+	}
+	impact.RefreshSummary()
+	if ctx.Err() != nil {
+		return nil
+	}
+	dropContractCoreDeadline(ctx)
+	contractAnalysisFromContext(ctx).dropDeadline()
+	status := contractConsumerStatusFromContext(ctx)
+	if status == nil || !status.consulted {
+		return nil
+	}
+	status.state, status.reason, status.fresh = graphview.StateIncomplete, "deadline_exceeded", false
+	if status.mode != contractConsumerRequired {
+		return nil
+	}
+	return NewStructuredErrorResult(StructuredError{
+		ErrorCode: ErrorCode(graphview.CodeRequiredCapabilityIncomplete),
+		Message:   "the time limit of the impact analysis ran out before its graph.contracts section was done; retry",
+		Retriable: true,
+		Data:      map[string]any{"capability": graphview.CapContracts, "state": status.state, "reason": status.reason},
+	})
 }
 
 // A single observed community proves locality only when every member is

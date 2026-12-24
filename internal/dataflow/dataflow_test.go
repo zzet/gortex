@@ -1,6 +1,8 @@
 package dataflow
 
 import (
+	"reflect"
+	"slices"
 	"testing"
 
 	"github.com/zzet/gortex/internal/graph"
@@ -222,5 +224,32 @@ func TestParsePattern_Path(t *testing.T) {
 	}
 	if matchNode("main", "internal/server/main.go") {
 		t.Error("internal path should not match cmd/ prefix")
+	}
+}
+
+// Which paths fill maxPaths must not depend on the order the store holds the
+// edges in: rewriting a file can change it.
+func TestEngine_FlowBetween_MaxPathsIgnoresStoredEdgeOrder(t *testing.T) {
+	mids := []string{"M1", "M2", "M3", "M4"}
+	flow := func(mids []string) [][]string {
+		g := newGraphWithNodes("A", "Z", "M1", "M2", "M3", "M4")
+		for _, m := range mids {
+			addEdge(g, graph.EdgeValueFlow, "A", m)
+			addEdge(g, graph.EdgeValueFlow, m, "Z")
+		}
+		var ids [][]string
+		for _, p := range New(g).FlowBetween("A", "Z", 0, 2) {
+			ids = append(ids, p.IDs)
+		}
+		return ids
+	}
+
+	want := [][]string{{"A", "M1", "Z"}, {"A", "M2", "Z"}}
+	if got := flow(mids); !reflect.DeepEqual(got, want) {
+		t.Errorf("paths = %v, want %v", got, want)
+	}
+	slices.Reverse(mids)
+	if got := flow(mids); !reflect.DeepEqual(got, want) {
+		t.Errorf("paths with the edges stored in reverse = %v, want %v", got, want)
 	}
 }

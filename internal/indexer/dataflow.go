@@ -1,6 +1,7 @@
 package indexer
 
 import (
+	"context"
 	"sort"
 	"strings"
 	"sync/atomic"
@@ -50,6 +51,10 @@ func (idx *Indexer) materializeDataflowParams() {
 	materializeDataflowParamsLogged(idx.graph, idx.logger)
 }
 
+func (idx *Indexer) materializeDataflowParamsContext(ctx context.Context) error {
+	return materializeDataflowParamsLoggedContext(ctx, idx.graph, idx.logger)
+}
+
 // dataflowLogger receives the whole-graph pass line when the caller has no
 // logger of its own (the multi-repository master resolve). A no-op until
 // SetDataflowLogger installs the daemon's.
@@ -84,8 +89,12 @@ func materializeDataflowParamsInGraph(g graph.Store) {
 // FTS statement rows, txns the begun write transactions. Concurrent writers
 // contribute to the interval.
 func materializeDataflowParamsLogged(g graph.Store, logger *zap.Logger) {
+	_ = materializeDataflowParamsLoggedContext(context.Background(), g, logger)
+}
+
+func materializeDataflowParamsLoggedContext(ctx context.Context, g graph.Store, logger *zap.Logger) error {
 	if g == nil {
-		return
+		return ctx.Err()
 	}
 	if logger == nil {
 		logger = dataflowLogger.Load()
@@ -97,10 +106,16 @@ func materializeDataflowParamsLogged(g graph.Store, logger *zap.Logger) {
 	started, writes := time.Now(), sample()
 	scanned, rewritten := 0, 0
 	forEachDataflowEdgeBatch(g, dataflowRewriteBatchSize, func(edges []*graph.Edge) bool {
+		if ctx.Err() != nil {
+			return false
+		}
 		scanned += len(edges)
 		rewritten += rewriteDataflowBatch(g, edges)
 		return true
 	})
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	d := sample().Since(writes)
 	logger.Info("dataflow: whole-graph pass complete",
 		zap.Duration("elapsed", time.Since(started)),
@@ -110,6 +125,7 @@ func materializeDataflowParamsLogged(g graph.Store, logger *zap.Logger) {
 		zap.Int64("wal_bytes", d.WALBytes()),
 		zap.Int64("rows", d.Rows.Total()),
 		zap.Int64("txns", d.Transactions))
+	return nil
 }
 
 // materializeDataflowParamsForFilesInGraph materializes arg_of / returns_to
@@ -129,37 +145,47 @@ func materializeDataflowParamsForFilesInGraph(g graph.Store, graphPaths []string
 	for start := 0; start < len(graphPaths); start += deletedBatchFiles {
 		end := min(start+deletedBatchFiles, len(graphPaths))
 		paths := graphPaths[start:end]
-		nodesByFile := g.GetFileNodesByPaths(paths)
-		fromSet := make(map[string]struct{})
-		fileSet := make(map[string]struct{}, len(paths))
-		for _, graphPath := range paths {
-			fileSet[graphPath] = struct{}{}
-			for _, node := range nodesByFile[graphPath] {
-				if node != nil && node.ID != "" {
-					fromSet[node.ID] = struct{}{}
-				}
-			}
-		}
-		if len(fromSet) == 0 {
-			continue
-		}
-		froms := make([]string, 0, len(fromSet))
-		for id := range fromSet {
-			froms = append(froms, id)
-		}
-		var edges []*graph.Edge
-		for _, rows := range g.GetOutEdgesByNodeIDs(froms) {
-			for _, edge := range rows {
-				if edge == nil || (edge.Kind != graph.EdgeArgOf && edge.Kind != graph.EdgeReturnsTo) {
-					continue
-				}
-				if _, changedFile := fileSet[edge.FilePath]; changedFile {
-					edges = append(edges, edge)
-				}
-			}
-		}
-		rewriteDataflowBatchLegs(g, edges, nil, nil)
+		rewriteDataflowBatchLegs(g, callDataflowEdgesAt(g, paths), nil, nil)
 	}
+}
+
+// callDataflowEdgesAt returns the arg_of / returns_to edges recorded in paths.
+// They can start at a symbol of another file, which only a read by recording
+// file finds; a store without one serves the edges leaving the files' nodes.
+func callDataflowEdgesAt(g graph.Store, paths []string) []*graph.Edge {
+	var edges []*graph.Edge
+	recorded, ok := graph.EdgesRecordedAt(g, paths)
+	if ok {
+		for _, edge := range recorded {
+			if edge != nil && (edge.Kind == graph.EdgeArgOf || edge.Kind == graph.EdgeReturnsTo) {
+				edges = append(edges, edge)
+			}
+		}
+		return edges
+	}
+	fileSet := make(map[string]struct{}, len(paths))
+	for _, path := range paths {
+		fileSet[path] = struct{}{}
+	}
+	var froms []string
+	for _, nodes := range g.GetFileNodesByPaths(paths) {
+		for _, node := range nodes {
+			if node != nil && node.ID != "" {
+				froms = append(froms, node.ID)
+			}
+		}
+	}
+	for _, rows := range g.GetOutEdgesByNodeIDs(froms) {
+		for _, edge := range rows {
+			if edge == nil || (edge.Kind != graph.EdgeArgOf && edge.Kind != graph.EdgeReturnsTo) {
+				continue
+			}
+			if _, changedFile := fileSet[edge.FilePath]; changedFile {
+				edges = append(edges, edge)
+			}
+		}
+	}
+	return edges
 }
 
 func forEachDataflowEdgeBatch(g graph.Store, batchSize int, yield func([]*graph.Edge) bool) {

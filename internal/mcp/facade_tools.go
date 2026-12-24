@@ -616,6 +616,10 @@ func (s *Server) handleFacade(ctx context.Context, facade string, req mcpgo.Call
 		s.recordFacadeTelemetry(facade, "unknown", facadeOutcomeInvalidArgument, time.Since(started))
 		return refused, nil
 	}
+	if refused := liftSearchTargetQuery(facade, input); refused != nil {
+		s.recordFacadeTelemetry(facade, facadeRequestOperation(facade, req), facadeOutcomeInvalidArgument, time.Since(started))
+		return refused, nil
+	}
 	operation := facadeRequestOperation(facade, req)
 	terminal := s.localizationFor(ctx)
 	freshLocalizeFlow := facade == "explore" && operation == "localize"
@@ -1150,6 +1154,28 @@ func refuseFacadeOpField(facade string, input map[string]any) *mcpgo.CallToolRes
 	})
 }
 
+// liftSearchTargetQuery rewrites search(target:{query}) as search(query). Other
+// facades take a query as target.query, and search has one subject, so the two
+// spellings ask the same question. The rewrite runs before anything reads the
+// request, because several readers look only at the top-level query.
+func liftSearchTargetQuery(facade string, input map[string]any) *mcpgo.CallToolResult {
+	target, _ := input["target"].(map[string]any)
+	nested, ok := target["query"].(string)
+	if facade != "search" || !ok || len(target) != 1 || strings.TrimSpace(nested) == "" {
+		return nil
+	}
+	if query, sent := input["query"]; sent && query != nil && query != "" && query != any(nested) {
+		return NewStructuredErrorResult(StructuredError{
+			ErrorCode: ErrCodeInvalidArgument,
+			Message:   "query and target.query name different searches; send query alone",
+			Data:      map[string]any{"field": "target.query", "suggested_field": "query"},
+		})
+	}
+	input["query"] = nested
+	delete(input, "target")
+	return nil
+}
+
 func (s *Server) unknownFacadeOperationMessage(ctx context.Context, facade, operation string) string {
 	message := fmt.Sprintf("unknown %s operation %q", facade, operation)
 	if facade == "workspace" && (operation == "list_files" || operation == "files") {
@@ -1282,12 +1308,12 @@ func (s *Server) invokeFacadeSpec(ctx context.Context, req mcpgo.CallToolRequest
 		field := "id"
 		if spec.Operation == "symbols" {
 			if target, _ := req.GetArguments()["target"].(map[string]any); facadeSelectorPresent(target["file"]) {
-				_, fileIDs, refusal := s.fileSymbolIDs(ctx, target["file"])
+				selected, refusal := s.fileSymbolIDs(ctx, target["file"])
 				if refusal != nil {
 					outcome = facadeOutcomeInvalidArgument
 					return refusal, nil
 				}
-				encoded, _ := json.Marshal(fileIDs)
+				encoded, _ := json.Marshal(selected.IDs)
 				normalized["ids"] = string(encoded)
 				delete(normalized, "path")
 			}
@@ -1384,15 +1410,23 @@ func (s *Server) invokeFacadeSpec(ctx context.Context, req mcpgo.CallToolRequest
 			return mcpgo.NewToolResultError(viewErr.Error()), nil
 		}
 	}
+	handler := legacy.handler
 	if spec.Facade == "change" && changeResolvesFileSymbols(spec.Operation) {
 		if raw, supplied := normalized["path"]; supplied {
-			file, refusal := s.changeFileSymbols(ctx, raw, normalized)
+			selected, refusal := s.changeFileSymbols(ctx, raw, normalized)
+			if refusal != nil && spec.Operation == "impact" && selected.State == fileStateAbsent {
+				// The file is about to be created. That has an answer, so the
+				// pre-edit check does not fail on it.
+				refusal = nil
+				delete(normalized, "path")
+				handler = s.newFileImpactHandler(selected.File)
+			}
 			if refusal != nil {
 				outcome = facadeOutcomeInvalidArgument
 				return refusal, nil
 			}
 			if spec.Operation == "impact" {
-				ctx = withImpactTargetFile(ctx, file)
+				ctx = withImpactTargetFile(ctx, selected.File)
 			}
 		}
 	}
@@ -1411,7 +1445,7 @@ func (s *Server) invokeFacadeSpec(ctx context.Context, req mcpgo.CallToolRequest
 	forwarded = s.withClientDefaultBudget(ctx, forwarded)
 	ctx, forwarded = s.reserveToolFreshnessBudget(ctx, spec.Legacy, forwarded)
 	walkCtx, refuseParked := withFreshImpactWalks(ctx, spec.Legacy, forwarded, freshness)
-	result, err = legacy.handler(walkCtx, forwarded)
+	result, err = handler(walkCtx, forwarded)
 	result = refuseParked(result, err)
 	if err == nil {
 		// Book the retrieval half of the savings ledger under the LEGACY tool
@@ -1697,6 +1731,9 @@ func (s *Server) facadeSelectorReaches(spec facadeOperationSpec, selector string
 	if field == "" {
 		return false
 	}
+	if spec.Facade+"."+spec.Operation == "relations.declaration" && field == "query" {
+		field = "use_site" // lowered through the same alias as a top-level query
+	}
 	legacy, available := s.facades.legacy(spec.Legacy)
 	if !available {
 		return true // availability is reported separately; do not guess here
@@ -1743,6 +1780,20 @@ func (s *Server) facadeOperationsAcceptingSelector(ctx context.Context, facade, 
 	return operations
 }
 
+// facadeOperationExample returns the request example capabilities shows for
+// an operation, or nil for analyze kinds (one dispatcher schema behind every
+// kind) and for an operation whose handler is unavailable.
+func (s *Server) facadeOperationExample(spec facadeOperationSpec) map[string]any {
+	if spec.Facade == "analyze" || spec.Legacy == "analyze" {
+		return nil
+	}
+	legacy, ok := s.facades.legacy(spec.Legacy)
+	if !ok {
+		return nil
+	}
+	return facadeRequestShape(spec, legacy.tool.InputSchema.Properties, legacy.tool.InputSchema.Required)
+}
+
 // rejectInertFacadeSelector fails closed when a caller aims an operation at a
 // selector that operation cannot consume. Silently dropping it is the failure
 // the whole lowering path exists to prevent: a repo-wide ranking returned for
@@ -1763,6 +1814,13 @@ func (s *Server) rejectInertFacadeSelector(ctx context.Context, spec facadeOpera
 		if len(accepted) > 0 {
 			data["accepted_by"] = accepted
 		}
+		// The caller already chose the operation; show the request it takes,
+		// the same example capabilities publishes, so the retry needs no
+		// capabilities lookup first.
+		example := s.facadeOperationExample(spec)
+		if example != nil {
+			data["example"] = example
+		}
 		// Two different mistakes reach here and they deserve different words.
 		// Usually the handler has no field for the selector, so it would be
 		// dropped. Sometimes the field exists but names another kind of
@@ -1774,6 +1832,14 @@ func (s *Server) rejectInertFacadeSelector(ctx context.Context, spec facadeOpera
 		field := facadeTargetField(spec.Legacy, selector)
 		message := fmt.Sprintf("%s does not accept %s.%s. The supplied selector would be ignored.",
 			subject, container, selector)
+		if example != nil {
+			var encoded strings.Builder
+			enc := json.NewEncoder(&encoded)
+			enc.SetEscapeHTML(false) // keep the <placeholders> readable
+			if enc.Encode(example) == nil {
+				message += " Send it as " + strings.TrimSpace(encoded.String()) + "."
+			}
+		}
 		if spec.Facade == "analyze" && spec.Legacy != "analyze" && s.legacyDeclaresField(spec.Legacy, field) {
 			data["entity_mismatch"] = field
 			message = fmt.Sprintf("%s selects by %s, which does not name a symbol — %s.%s would be resolved against the wrong entity, so the call is refused",
@@ -2312,12 +2378,38 @@ func validateFacadeSelector(field string, raw any) *mcpgo.CallToolResult {
 	}
 	if len(selectors) != 1 {
 		sort.Strings(selectors)
+		message := field + " must contain exactly one selector"
+		data := map[string]any{"field": field, "selectors": selectors}
+		// Agents often name a symbol and the file it lives in as two
+		// selectors. A symbol ID already carries its file, so point at it.
+		if suggested := fileScopedSymbol(target, selectors); suggested != "" {
+			message += fmt.Sprintf("; to name a symbol in a file, pass %s.symbol %q alone", field, suggested)
+			data["suggested_"+field] = map[string]any{"symbol": suggested}
+		}
 		return NewStructuredErrorResult(StructuredError{
-			ErrorCode: ErrCodeInvalidArgument, Message: field + " must contain exactly one selector",
-			Data: map[string]any{"field": field, "selectors": selectors},
+			ErrorCode: ErrCodeInvalidArgument, Message: message, Data: data,
 		})
 	}
 	return nil
+}
+
+// fileScopedSymbol joins a {file, symbol} selector pair into the
+// "<file>::<name>" symbol form, keeps a symbol that already names its file,
+// and returns "" when the present selectors (sorted) are anything else.
+func fileScopedSymbol(target map[string]any, selectors []string) string {
+	if len(selectors) != 2 || selectors[0] != "file" || selectors[1] != "symbol" {
+		return ""
+	}
+	file, _ := target["file"].(string)
+	name, _ := target["symbol"].(string)
+	file, name = strings.TrimSpace(file), strings.TrimSpace(name)
+	switch {
+	case file == "" || name == "":
+		return ""
+	case strings.Contains(name, "::"):
+		return name
+	}
+	return file + "::" + name
 }
 
 func facadeSelectorPresent(value any) bool {
@@ -3282,6 +3374,9 @@ func (s *Server) facadeCapability(spec facadeOperationSpec, includeSchema bool) 
 			}
 			out["input_schema"] = inputSchema
 			out["request_shape"] = requestShape
+			if spec.Legacy == changeToolName {
+				out["examples"] = changeExamples()
+			}
 			out["request_shape_note"] = fmt.Sprintf("Pass each request_shape field directly in the %s tool call; do not nest the object under arguments or params.", spec.Facade)
 			if raw, err := json.Marshal(inputSchema); err == nil {
 				sum := sha256.Sum256(raw)
@@ -3474,7 +3569,7 @@ func facadeRequestShape(spec facadeOperationSpec, properties map[string]any, req
 	switch spec.Facade {
 	case "explore":
 		switch spec.Operation {
-		case "task", "context":
+		case "task", "context", "localize":
 			args["task"] = "<task>"
 		case "closure":
 			args["options"] = map[string]any{"files": "<file>"}
@@ -3630,6 +3725,9 @@ func facadeRequestShape(spec facadeOperationSpec, properties map[string]any, req
 		args["arguments"] = map[string]any{}
 		if spec.Operation == "subscribe" || spec.Operation == "unsubscribe" {
 			args["channel"] = "<channel>"
+		}
+		if spec.Operation == "change" {
+			args["arguments"] = map[string]any{"action": "validate", "scope": "all"}
 		}
 	case "capabilities":
 		delete(args, "operation")

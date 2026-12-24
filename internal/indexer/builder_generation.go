@@ -21,6 +21,7 @@ import (
 	"github.com/zzet/gortex/internal/graphview"
 	"github.com/zzet/gortex/internal/indexer/source"
 	"github.com/zzet/gortex/internal/parser"
+	"github.com/zzet/gortex/internal/parser/tsalias"
 	"github.com/zzet/gortex/internal/runtimeactivity"
 	"github.com/zzet/gortex/internal/semantic"
 )
@@ -461,6 +462,12 @@ type BuildReport struct {
 	// ClosureDeclaredCapSource, not this field.
 	ClosureCapSource string
 
+	// MissingExtendedConfigs are the configs the build's tree lacks although
+	// the tsconfig or jsconfig its JS/TS files use extends them. Aliases they
+	// declare did not resolve, so local resolution and incoming edges are
+	// declared incomplete (graphview.ReasonExtendedConfigMissing).
+	MissingExtendedConfigs []tsalias.MissingParent
+
 	// IndexedPaths is the repo-relative file set the pass actually walked, and
 	// SourceBytes their total size in the target snapshot.
 	IndexedPaths []string
@@ -639,6 +646,11 @@ type SparseGenerationBuilder struct {
 	// claimed base copy that yielded, in place of claimedBaseCopyRetryBackoff.
 	// Production never sets it.
 	copyRetryBackoff []time.Duration
+	// copyRetryQuiet and copyRetryWaitLimit are test seams for
+	// claimedBaseCopyRetryQuiet and claimedBaseCopyRetryWaitLimit. Production
+	// leaves them zero.
+	copyRetryQuiet     time.Duration
+	copyRetryWaitLimit time.Duration
 	// Tests may observe a committed withdrawal with the writer released.
 	withdrawalCommitted func(*store_sqlite.Store) error
 	// Tests may observe commit-layer post-pass stage boundaries.
@@ -1285,6 +1297,15 @@ func (b *SparseGenerationBuilder) runPass(
 	result, err := idx.IndexCtx(ctx, req.RootPath)
 	if err != nil {
 		return contextSeparation{}, fmt.Errorf("indexer: index generation payload: %w", err)
+	}
+	report.MissingExtendedConfigs = idx.missingParentsOf(plan)
+	if missing := report.MissingExtendedConfigs; len(missing) > 0 && b.Logger != nil {
+		b.Logger.Info("indexer: an extended config is not in the tree being built; path aliases it declares do not resolve",
+			zap.String("repo", req.RepoPrefix),
+			zap.Int64("generation", handle.ViewGeneration()),
+			zap.String("config", missing[0].Config),
+			zap.String("missing", missing[0].Parent),
+			zap.Int("missing_configs", len(missing)))
 	}
 	if compiled != nil {
 		if err := ctx.Err(); err != nil {
@@ -3464,8 +3485,10 @@ func builderMaskKey(id string) string {
 // an include BINDS, so a reader off the wrong tree lands a present, wrong edge
 // — a resolution defect, not a configuration absence — and naming that risk
 // here, under a capability whose payload is admission, would have pointed a
-// consumer at the wrong claim. There is no residual reader, so there is
-// nothing to declare on resolution either.
+// consumer at the wrong claim. A config the tree does not hold is such a
+// resolution defect: a tsconfig may extend a generated file that git ignores,
+// which a committed tree never has. declareProducers names it on resolution
+// (graphview.ReasonExtendedConfigMissing).
 const sourceConfigNarrowingReason = "per-directory ignore files and the untracked-asset gate " +
 	"are not applied under a content source"
 
@@ -3610,6 +3633,9 @@ func (b *SparseGenerationBuilder) declareProducers(
 		lsp.Producer = string(capability)
 		rows = append(rows, lsp)
 	}
+	if len(report.MissingExtendedConfigs) > 0 {
+		narrowResolution(rows, graphview.ReasonExtendedConfigMissing)
+	}
 	if report.ClosureTruncated {
 		// The syntax and resolution the generation carries are whole only when
 		// the build saw its complete affected closure. A dependent past its cap
@@ -3617,21 +3643,37 @@ func (b *SparseGenerationBuilder) declareProducers(
 		// updated incoming edges; a read-only declared file past its cap was
 		// never read, so references into it may not resolve. Both producers are
 		// narrowed; the generation is published either way, and what a
-		// knowingly incomplete capability is worth is the reader's call.
-		truncated := closureTruncationReason(*report)
-		for i := range rows {
-			switch rows[i].Producer {
-			case string(graphview.CapResolutionLocal), string(graphview.CapIncomingEdges):
-				rows[i].State = store_sqlite.ProducerStateIncomplete
-				rows[i].Reason = truncated
-			}
-		}
+		// knowingly incomplete capability is worth is the reader's call. This
+		// reason replaces a missing config's: a new build may complete the
+		// closure, so the generation must not count as reusable.
+		narrowResolution(rows, closureTruncationReason(*report))
 	}
 	if err := handle.SetProducerStates(rows); err != nil {
 		return fmt.Errorf("indexer: declare producers: %w", err)
 	}
 	report.Producers = rows
 	return nil
+}
+
+// narrowResolution declares the resolution and incoming-edge producers in rows
+// incomplete for reason.
+func narrowResolution(rows []store_sqlite.ProducerCompleteness, reason string) {
+	for i := range rows {
+		switch rows[i].Producer {
+		case string(graphview.CapResolutionLocal), string(graphview.CapIncomingEdges):
+			rows[i].State = store_sqlite.ProducerStateIncomplete
+			rows[i].Reason = reason
+		}
+	}
+}
+
+// wholeForItsTree reports whether a resolution or incoming-edge row says the
+// build derived all its tree allows: complete, or incomplete only because the
+// tree lacks a config that one of its configs extends. Building the same tree
+// again would give the same result.
+func wholeForItsTree(row store_sqlite.ProducerCompleteness) bool {
+	return row.State == store_sqlite.ProducerStateComplete ||
+		row.State == store_sqlite.ProducerStateIncomplete && row.Reason == graphview.ReasonExtendedConfigMissing
 }
 
 // generationFailureReason chooses the diagnostic stored in view_generations.error
