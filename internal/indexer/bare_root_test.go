@@ -14,6 +14,7 @@ import (
 	"go.uber.org/zap"
 	"go.uber.org/zap/zaptest/observer"
 
+	"github.com/stretchr/testify/require"
 	"github.com/zzet/gortex/internal/config"
 	"github.com/zzet/gortex/internal/graph"
 )
@@ -506,4 +507,54 @@ func TestWarmRestartWithConfiguredBareRootLeavesConfigAlone(t *testing.T) {
 	boot("first boot", false)
 	f.restart()
 	boot("warm restart", true)
+}
+
+// TestSetPrimarySkipsTheBareRoot moves the primary between two worktrees of a
+// bare repository. The bare folder is a checkout of the family too, but it has
+// no files a layer could be built from, so it is not a dependent.
+func TestSetPrimarySkipsTheBareRoot(t *testing.T) {
+	f := newLifecycleFixture(t)
+	defer f.close()
+	ctx := context.Background()
+
+	seed := f.gitRepo("seed")
+	bare := filepath.Join(f.dir, "repo.git")
+	runGit(t, seed, "clone", "-q", "--bare", "--", seed, bare)
+	first, second := f.worktreeOf(bare, "first"), f.worktreeOf(bare, "second")
+	dormant := f.worktreeOf(bare, "dormant")
+
+	_, err := f.lc.Register(ctx, config.RepoEntry{Path: first}, TrackSourceCLI)
+	require.NoError(t, err)
+	tracked, err := f.lc.Register(ctx, config.RepoEntry{Path: second}, TrackSourceCLI)
+	require.NoError(t, err)
+	require.NoError(t, tracked.CatalogErr)
+	_, err = f.lc.Sweep(ctx)
+	require.NoError(t, err)
+
+	checkouts, err := f.catalog.ListCheckouts(ctx, tracked.FamilyID)
+	require.NoError(t, err)
+	var bareListed bool
+	var worktreeID string
+	for _, checkout := range checkouts {
+		if IsBareRepoRoot(checkout.RootPath) {
+			bareListed = true
+		}
+		if filepath.Base(checkout.RootPath) == filepath.Base(dormant) {
+			worktreeID = checkout.CheckoutID
+		}
+	}
+	require.True(t, bareListed, "the family lists its bare folder")
+	require.NotEmpty(t, worktreeID)
+
+	preview, err := f.lc.PreviewSetPrimary(ctx, tracked.GraphID)
+	require.NoError(t, err)
+	require.True(t, preview.Ready, "blockers: %v", preview.Blockers)
+	require.Len(t, preview.Dependents, 1)
+	require.Equal(t, worktreeID, preview.Dependents[0].ID)
+
+	result, err := f.lc.SetPrimary(ctx, tracked.GraphID)
+	require.NoError(t, err)
+	require.Equal(t, []string{worktreeID}, result.Rebuilt)
+	require.Empty(t, result.Stale)
+	require.Empty(t, result.Errors)
 }

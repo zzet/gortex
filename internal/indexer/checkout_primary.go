@@ -129,6 +129,11 @@ func (l *CheckoutLifecycle) PreviewSetPrimary(ctx context.Context, graphID strin
 		if checkout.EffectiveMode != store_sqlite.CheckoutModeAutomatic {
 			continue
 		}
+		// A bare folder is listed as a checkout but has no working tree, so
+		// there is nothing to rebuild for it.
+		if IsBareRepoRoot(checkout.RootPath) {
+			continue
+		}
 		detail := "checkout " + checkout.AdminName + " rebuilds its layers over " + dedicated.RepoPrefix
 		route, routed, err := l.catalog.GetCheckoutRoute(ctx, checkout.CheckoutID)
 		if err != nil {
