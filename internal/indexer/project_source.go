@@ -25,8 +25,10 @@ var projectionLanguages = map[string]bool{
 }
 
 // projectionBuildDeadline bounds one build, including the wait for a parse
-// slot. A projection that cannot be built in time is not worth an edit's ack.
-const projectionBuildDeadline = 200 * time.Millisecond
+// slot. An edit is answered after its build, so it waits this long at most.
+// Without the projection its new text is read back only once the layer of its
+// worktree is built, which takes seconds in a large repository.
+const projectionBuildDeadline = 600 * time.Millisecond
 
 // projectionParseAdmission is reserved for projection builds, apart from the
 // shared budget bulk indexing fills, so an edit's projection never queues

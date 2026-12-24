@@ -291,8 +291,18 @@ func TestProjectSourceRefusals(t *testing.T) {
 		_, err := idx.ProjectSource(t.Context(), filepath.Join(dir, "f.go"), goSource)
 		require.ErrorIs(t, err, ErrProjectionTransform)
 	})
+	t.Run("a slow build in time", func(t *testing.T) {
+		registry := parser.NewRegistry()
+		registry.Register(slowGoExtractor{delay: 250 * time.Millisecond})
+		idx := New(graph.New(), registry, config.Default().Index, zap.NewNop())
+		t.Cleanup(idx.Close)
+		idx.SetRootPath(dir)
+		projection, err := idx.ProjectSource(t.Context(), filepath.Join(dir, "f.go"), goSource)
+		require.NoError(t, err)
+		require.NotEmpty(t, projection.Nodes)
+	})
 	t.Run("build past the deadline", func(t *testing.T) {
-		const parse = 1500 * time.Millisecond
+		const parse = 3 * time.Second
 		registry := parser.NewRegistry()
 		registry.Register(slowGoExtractor{delay: parse})
 		idx := New(graph.New(), registry, config.Default().Index, zap.NewNop())
