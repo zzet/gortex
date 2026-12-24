@@ -295,3 +295,29 @@ func TestReadImpactEdgesSQLiteCutAnchorReadsPastItsFirstPage(t *testing.T) {
 		})
 	}
 }
+
+func TestReadImpactEdgesSQLiteScanCutKeepsRowsAfterDroppedOnes(t *testing.T) {
+	s, err := Open(filepath.Join(t.TempDir(), "dropped.sqlite"))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = s.Close() })
+	edges := []*graph.Edge{{From: "c0", To: "a", Kind: graph.EdgeCalls}, {From: "c1", To: "a", Kind: graph.EdgeCalls}}
+	for i := range 10 {
+		n := strconv.Itoa(i)
+		if i < 5 {
+			edges = append(edges, &graph.Edge{From: "s" + n, To: "z#param:x", Kind: graph.EdgeImports})
+		}
+		edges = append(edges, &graph.Edge{From: "r" + n, To: "z#param:x", Kind: graph.EdgeReferences})
+	}
+	s.AddBatch(nil, edges)
+	_, err = s.writerDB.Exec(`UPDATE edges SET kind = ? WHERE kind = ?`, graph.EdgeImplements, graph.EdgeImports)
+	require.NoError(t, err)
+	batch, err := s.ReadImpactEdges(t.Context(), []string{"a", "z#param:x"}, graph.ImpactEdgeQuery{Limit: 100, ScanLimit: 10})
+	require.NoError(t, err)
+	require.True(t, batch.Truncated)
+	require.Len(t, batch.Rows["a"], 2)
+	var from []string
+	for _, e := range batch.Rows["z#param:x"] {
+		from = append(from, e.From)
+	}
+	require.Equal(t, []string{"r0", "r1", "r2"}, from)
+}

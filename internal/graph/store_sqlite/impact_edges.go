@@ -41,7 +41,7 @@ func (s *Store) ReadImpactEdges(ctx context.Context, ids []string, q graph.Impac
 	var afterID int64
 	var afterKind graph.EdgeKind
 	var tail string
-	var yielded, tailStart int
+	var yielded, tailStart, lastValid int
 	batch, err := q.Collect(ctx, func(remaining int, yield func(*graph.Edge) bool) (bool, error) {
 		if len(ids) == 0 {
 			return false, nil
@@ -89,9 +89,12 @@ func (s *Store) ReadImpactEdges(ctx context.Context, ids []string, q graph.Impac
 				return false, scanErr
 			}
 			if !q.Outgoing && edge != nil && edge.To != tail {
-				tail, tailStart = edge.To, yielded
+				tail, tailStart = edge.To, lastValid
 			}
 			yielded++
+			if edge != nil {
+				lastValid = yielded
+			}
 			if !yield(edge) {
 				if cursor != nil && edge != nil {
 					anchor := edge.To
