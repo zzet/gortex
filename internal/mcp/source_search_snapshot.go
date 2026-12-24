@@ -206,6 +206,33 @@ func (s *Server) sourceSearchSnapshot(ctx context.Context, view *requestView, pa
 	if err != nil {
 		return nil, err
 	}
+	return s.sampleSourceSearchDomain(ctx, view, domain)
+}
+
+// sourceSearchSnapshotOf is sourceSearchSnapshot for the named files alone. A
+// file that is gone, excluded or outside the scope is left out.
+func (s *Server) sourceSearchSnapshotOf(ctx context.Context, view *requestView, files map[string]bool, pathFilters []string, resolved ResolvedScope) (*sourceSearchCorpus, error) {
+	if len(files) == 0 {
+		return &sourceSearchCorpus{}, nil
+	}
+	domain, err := s.sourceSearchDomainFor(view, pathFilters, resolved)
+	if err != nil {
+		return nil, err
+	}
+	dirs := make(map[string]bool)
+	for file := range files {
+		for at := strings.LastIndexByte(file, '/'); at > 0 && !dirs[file[:at]]; at = strings.LastIndexByte(file[:at], '/') {
+			dirs[file[:at]] = true
+		}
+	}
+	inScope := domain.allow
+	domain.allow = func(rel string) bool { return files[rel] && inScope(rel) }
+	domain.allowDir = func(rel string) bool { return dirs[rel] }
+	domain.target = "" // no single spelling stands for this scope
+	return s.sampleSourceSearchDomain(ctx, view, domain)
+}
+
+func (s *Server) sampleSourceSearchDomain(ctx context.Context, view *requestView, domain *sourceSearchDomain) (*sourceSearchCorpus, error) {
 	deadline, _ := s.sourceSearchDeadline(time.Now(), ctx, view)
 	scanCtx, cancel := context.WithDeadline(ctx, deadline)
 	defer cancel()
