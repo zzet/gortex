@@ -2264,6 +2264,9 @@ func (idx *Indexer) withOutputGenerationSource(
 	if err != nil {
 		return err
 	}
+	// Begin was the last wait; what follows is the work.
+	ctx, endWork := laneWorkContext(ctx)
+	defer endWork()
 	current := idx
 	if idx.contractCoreRuntime.Load() != nil && entry != OutputEntryRepositoryTopology {
 		// Point/watch doors use the live executor after acquiring their lane.
