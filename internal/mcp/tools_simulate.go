@@ -1048,7 +1048,7 @@ func (s *Server) analyzeSimulationStep(ctx context.Context, step *simulationStep
 // Check method removals together. Only expose endpoints the selected
 // reader can hydrate; a failed check isn't proof of zero implementors.
 func (step *simulationStep) checkImplementors(ctx context.Context, base graph.Reader, methods []string, before map[string]*graph.Node) {
-	batch, err := graph.ReadImpactEdges(ctx, base, methods, graph.ImpactEdgeQuery{
+	batch, err := graph.ReadImpactEdges(ctx, base, slices.Sorted(slices.Values(methods)), graph.ImpactEdgeQuery{
 		Accept: func(k graph.EdgeKind) bool { return k == graph.EdgeImplements },
 		Limit:  analysis.ImpactNeighborLimit, ScanLimit: analysis.ImpactNeighborLimit,
 	})

@@ -2,6 +2,7 @@ package analysis
 
 import (
 	"context"
+	"slices"
 
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/reach"
@@ -58,7 +59,7 @@ func impactDirectInputs(ctx context.Context, r graph.Reader, ids []string, chang
 	if len(ids) == 0 {
 		return out, ctx.Err()
 	}
-	batch, err := graph.ReadImpactEdges(ctx, r, ids, graph.ImpactEdgeQuery{
+	batch, err := graph.ReadImpactEdges(ctx, r, slices.Sorted(slices.Values(ids)), graph.ImpactEdgeQuery{
 		Limit: ImpactNeighborLimit, ScanLimit: ImpactNeighborLimit,
 		Accept: func(k graph.EdgeKind) bool {
 			return k == graph.EdgeCalls || k == graph.EdgeReferences ||

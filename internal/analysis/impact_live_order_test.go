@@ -235,12 +235,15 @@ func TestLiveImpactSQLiteAnswerIgnoresRowOrder(t *testing.T) {
 		listed    int
 		truncated bool
 	}{
-		{name: "below the limit", callers: 5, listed: 5},
+		{name: "below the limit", callers: 5, listed: 6},
 		{name: "above the limit", callers: maxImpactEntriesPerTier + 30, listed: maxImpactEntriesPerTier - 1, truncated: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			nodes := []*graph.Node{{ID: "seed", Name: "seed", Kind: graph.KindFunction}}
-			var edges []*graph.Edge
+			nodes := []*graph.Node{
+				{ID: "seed", Name: "seed", Kind: graph.KindFunction},
+				{ID: "a-reference", Name: "a-reference", Kind: graph.KindFunction},
+			}
+			edges := []*graph.Edge{{From: "a-reference", To: "seed", Kind: graph.EdgeReferences, Line: 1, Confidence: 1}}
 			for i := range tc.callers {
 				id := fmt.Sprintf("c-%02d", i)
 				nodes = append(nodes, &graph.Node{ID: id, Name: id, Kind: graph.KindFunction})
