@@ -304,6 +304,9 @@ type CheckoutLifecycle struct {
 	coordinatorClosing    bool
 	cancelOnce            sync.Once
 	coordinatorStartWG    sync.WaitGroup
+	// useStarts is when a use last tried to start a checkout's missing
+	// coordinator (startDueLocked), under coordMu.
+	useStarts map[string]time.Time
 	// awaitingPrimary names, per primary graph, the admitted checkouts whose
 	// coordinator could not start because that primary was not registered
 	// yet. PrimaryRegistered drains it. Guarded by awaitingPrimaryMu alone.
@@ -737,27 +740,55 @@ func (l *CheckoutLifecycle) PropagateBaseAdvance(
 }
 
 // NoteCheckoutUse tells a live coordinator that a request is reading its
-// checkout, so a base advance left pending for the next use is applied now.
-// It starts a coordinator only for a parked checkout, which a use resumes
-// (checkout_park.go); otherwise ActivateCheckout does, and this costs nothing
-// when nothing is pending.
+// checkout, so a base advance left pending for the next use is applied now;
+// that costs nothing when nothing is pending. A checkout with no coordinator
+// gets one: a parked checkout resumes (checkout_park.go), and a routed one left
+// dormant at startup is started in the background, because its route cannot
+// tell that a file was saved while nothing watched the checkout. The request
+// waits for neither.
 func (l *CheckoutLifecycle) NoteCheckoutUse(checkoutID, reason string) {
 	if l == nil || checkoutID == "" {
 		return
 	}
-	l.idle.noteUse(checkoutID, l.clock())
+	now := l.clock()
+	l.idle.noteUse(checkoutID, now)
 	l.coordMu.Lock()
 	coordinator := l.coordinators[checkoutID]
 	_, parked := l.parked[checkoutID]
 	if parking := l.parking[checkoutID]; parking != nil {
 		parking.used = true
 	}
+	start := coordinator == nil && !parked && l.startDueLocked(checkoutID, now)
 	l.coordMu.Unlock()
-	if parked {
+	switch {
+	case parked:
 		l.ActivateCheckout(checkoutID, "parked checkout used")
-		return
+	case start:
+		l.startCheckoutInBackground(checkoutID)
+	default:
+		coordinator.wantRebase(reason, true)
 	}
-	coordinator.wantRebase(reason, true)
+}
+
+// coordinatorStartRetry is how long after one use tried to start a checkout's
+// coordinator the next use may try again.
+const coordinatorStartRetry = defaultCheckoutPollInterval
+
+// startDueLocked reports whether a use starts checkoutID's missing coordinator
+// now, and records that it does. A coordinator that cannot start costs its
+// checkout's readers one try per coordinatorStartRetry. Caller holds coordMu.
+func (l *CheckoutLifecycle) startDueLocked(checkoutID string, now time.Time) bool {
+	if _, on := l.searchActivationWait(); !on || l.catalog == nil || l.mi == nil {
+		return false
+	}
+	if last, tried := l.useStarts[checkoutID]; tried && now.Sub(last) < coordinatorStartRetry {
+		return false
+	}
+	if l.useStarts == nil {
+		l.useStarts = map[string]time.Time{}
+	}
+	l.useStarts[checkoutID] = now
+	return true
 }
 
 // CheckoutPropagationStats reports one live coordinator's propagation state;
@@ -2675,6 +2706,19 @@ func (l *CheckoutLifecycle) activateCheckout(ctx context.Context, checkoutID str
 	}
 }
 
+// startCheckoutInBackground starts checkoutID's coordinator on the lifecycle's
+// own context, so Close joins it. Unlike ActivateCheckout it asks for no turn
+// ahead of other background builds: no request waits for this one.
+func (l *CheckoutLifecycle) startCheckoutInBackground(checkoutID string) {
+	if started, _ := l.beginCheckoutActivation(checkoutID); !started {
+		return
+	}
+	go func() {
+		defer l.finishCheckoutActivation(checkoutID)
+		l.startCheckoutCoordinator(l.transitionCtx, checkoutID)
+	}()
+}
+
 // startCheckoutCoordinator re-reads one checkout and brings up its coordinator
 // when it is still a ready automatic checkout with a primary. It reports
 // whether it got as far as ensureCoordinator and was not refused by a fence.
@@ -2740,8 +2784,7 @@ func (l *CheckoutLifecycle) stopAwaitingPrimary(primaryGraphID, checkoutID strin
 // skipped; until now the only retry was the janitor, an hour away by default.
 // This runs when the primary enters the registry. Whether the family's
 // reconcile finished before or after that registration does not matter: a
-// skip in either order is recorded here first. Each retry runs as an
-// activation on the lifecycle's own context, so Close joins it.
+// skip in either order is recorded here first.
 func (l *CheckoutLifecycle) PrimaryRegistered(prefix string) {
 	if l == nil || l.catalog == nil || prefix == "" {
 		return
@@ -2762,14 +2805,7 @@ func (l *CheckoutLifecycle) PrimaryRegistered(prefix string) {
 		delete(l.awaitingPrimary, graphID)
 		l.awaitingPrimaryMu.Unlock()
 		for checkoutID := range waiting {
-			started, _ := l.beginCheckoutActivation(checkoutID)
-			if !started {
-				continue
-			}
-			go func(checkoutID string) {
-				defer l.finishCheckoutActivation(checkoutID)
-				l.startCheckoutCoordinator(l.transitionCtx, checkoutID)
-			}(checkoutID)
+			l.startCheckoutInBackground(checkoutID)
 		}
 	}
 }

@@ -423,7 +423,6 @@ func (c *CheckoutCoordinator) capBusy() string {
 // refusal appends to "nothing indexes its working copy for text search".
 const (
 	searchUnservedClosing  = "the daemon is shutting down"
-	searchUnservedStopped  = "its coordinator stopped before it sampled the working copy"
 	searchUnservedDeadline = "the request's deadline ended the wait for its coordinator"
 	searchUnservedNotUp    = "its coordinator did not start"
 	// The checkout has a coordinator, but its route does not describe the
@@ -493,9 +492,10 @@ func (l *CheckoutLifecycle) fenceActivation(checkoutIDs []string, why string) fu
 
 // SetSearchActivationWait replaces how long a text search waits for the
 // coordinator it starts. A negative wait turns the start-and-wait off: a
-// checkout with no coordinator answers at once that nothing indexes it. It is
-// for fixtures that route a checkout over a directory no coordinator can
-// sample; zero restores the default.
+// checkout with no coordinator answers at once that nothing indexes it, and no
+// other use starts one (NoteCheckoutUse). It is for fixtures that route a
+// checkout over a directory no coordinator can sample; zero restores the
+// default.
 func (l *CheckoutLifecycle) SetSearchActivationWait(wait time.Duration) {
 	if l == nil {
 		return
@@ -633,7 +633,7 @@ func checkoutSearchStop(checkout store_sqlite.Checkout) string {
 	return ""
 }
 
-// searchStartFailure says why an activation a search asked for left no
+// searchStartFailure says why the start a search waited for left no
 // coordinator, with the recorded start failure when there is one.
 func (l *CheckoutLifecycle) searchStartFailure(checkoutID string) string {
 	l.coordinatorStartMu.Lock()

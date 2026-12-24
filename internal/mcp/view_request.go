@@ -2445,7 +2445,8 @@ func (s *Server) materializeRequestView(
 	}
 	// A query of a routed worktree is a use: a primary base advance left
 	// pending for this checkout's next use is applied now (a no-op when
-	// nothing is pending).
+	// nothing is pending), and a worktree that nothing has watched since the
+	// daemon started is looked at again. This answer waits for neither.
 	if s.lifecycle != nil {
 		s.lifecycle.NoteCheckoutUse(checkout.CheckoutID, "view requested")
 	}
