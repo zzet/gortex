@@ -325,6 +325,11 @@ func (e *PythonExtractor) Extract(filePath string, src []byte) (*parser.Extracti
 	// access, and decorator references to Capitalized type names.
 	emitPythonReferenceForms(root, src, filePath, fileID, funcRanges, result)
 
+	// A call that names a class of this file (`Pos.from_dict(x)`) states
+	// its receiver type exactly, so it can bind like a `self` call instead
+	// of competing with every same-named method in the repo.
+	classMethods := pyClassNamedCallTargets(root, src, filePath, result.Nodes)
+
 	for _, c := range calls {
 		ownerFunc := findEnclosingFunc(funcRanges, c.line)
 		callerID := ownerFunc
@@ -390,6 +395,16 @@ func (e *PythonExtractor) Extract(filePath string, src []byte) (*parser.Extracti
 			default:
 				if recvType, ok := scoped.lookup(ownerFunc, c.receiver); ok {
 					edge.Meta = map[string]any{"receiver_type": recvType}
+				} else if target := filePath + "::" + c.receiver + "." + c.name; classMethods[target] {
+					// `Pos.from_dict(x)` on a class of this file that declares
+					// from_dict itself: the target is that method (its first
+					// definition, when overloads or a redefinition add more).
+					// Bound here rather than through receiver_type, which the
+					// resolver matches by class name within a directory and
+					// so cannot tell this file's Pos from a sibling module's.
+					// An inherited method is left untyped, as before.
+					edge.To = target
+					edge.Origin = graph.OriginASTResolved
 				} else if strings.Contains(c.receiver, ".") || strings.Contains(c.receiver, "(") {
 					stampFactoryChainReceiver(edge, c.receiver,
 						resolveChainType(c.receiver, scoped.flatten(ownerFunc), result))
