@@ -1111,3 +1111,36 @@ func TestDeadCode_TypeReferencedAsParamIsAlive(t *testing.T) {
 			"type referenced as a param type must not be reported as dead")
 	}
 }
+
+// TestDeadCode_PythonPropertyAccessorsAreFieldLike: property accessors run on
+// attribute access, which the graph does not record, so like fields they are
+// reported only with IncludeFields. A decorated method that is not an accessor
+// of its own name is still reported.
+func TestDeadCode_PythonPropertyAccessorsAreFieldLike(t *testing.T) {
+	g := graph.New()
+	method := func(id, name, deco string) {
+		g.AddNode(&graph.Node{
+			ID: id, Kind: graph.KindMethod, Name: name,
+			FilePath: "pkg/box.py", StartLine: 1, EndLine: 3, Language: "python",
+		})
+		if deco != "" {
+			g.AddEdge(&graph.Edge{From: id, To: "annotation::python::" + deco, Kind: graph.EdgeAnnotated})
+		}
+	}
+	method("pkg/box.py::_Box._size", "_size", "property")
+	method("pkg/box.py::_Box._size_L10", "_size", "_size.setter")
+	method("pkg/box.py::_Box._size_L14", "_size", "_size.deleter")
+	method("pkg/box.py::_Box._cached", "_cached", "functools.cached_property")
+	method("pkg/box.py::_Box._other", "_other", "_size.setter")
+	method("pkg/box.py::_Box._helper", "_helper", "")
+
+	names := func(opt FindDeadCodeOptions) []string {
+		var out []string
+		for _, d := range FindDeadCode(g, nil, nil, opt) {
+			out = append(out, d.ID)
+		}
+		return out
+	}
+	assert.ElementsMatch(t, []string{"pkg/box.py::_Box._other", "pkg/box.py::_Box._helper"}, names(FindDeadCodeOptions{}))
+	assert.Len(t, names(FindDeadCodeOptions{IncludeFields: true}), 6)
+}
