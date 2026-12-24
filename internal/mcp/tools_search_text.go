@@ -759,14 +759,14 @@ func (s *Server) handleSearchText(ctx context.Context, req mcp.CallToolRequest) 
 		if len(pendingFiles) > 0 {
 			if s.multiIndexer != nil {
 				if useRegexp {
-					matches, err = s.multiIndexer.GrepRegexpForReposPathsExcept(query, resolved.RepoAllow, sharedPathPrefixes, perRepoPathPrefixes, excluded, n)
+					matches, err = s.multiIndexer.GrepRegexpForReposPathsExcept(ctx, query, resolved.RepoAllow, sharedPathPrefixes, perRepoPathPrefixes, excluded, n)
 				} else {
-					matches = s.multiIndexer.GrepTextForReposPathsExcept(query, resolved.RepoAllow, sharedPathPrefixes, perRepoPathPrefixes, excluded, n)
+					matches = s.multiIndexer.GrepTextForReposPathsExcept(ctx, query, resolved.RepoAllow, sharedPathPrefixes, perRepoPathPrefixes, excluded, n)
 				}
 			} else if useRegexp {
-				matches, err = s.indexer.GrepRegexpPathsExcept(query, normalizePathPrefixes(pathFilter), excluded[s.indexer.RepoPrefix()], n)
+				matches, err = s.indexer.GrepRegexpPathsExcept(ctx, query, normalizePathPrefixes(pathFilter), excluded[s.indexer.RepoPrefix()], n)
 			} else {
-				matches = s.indexer.GrepTextPathsExcept(query, normalizePathPrefixes(pathFilter), excluded[s.indexer.RepoPrefix()], n)
+				matches = s.indexer.GrepTextPathsExcept(ctx, query, normalizePathPrefixes(pathFilter), excluded[s.indexer.RepoPrefix()], n)
 			}
 			if err != nil {
 				return nil, mcp.NewToolResultError("search_text: " + err.Error())
@@ -780,31 +780,31 @@ func (s *Server) handleSearchText(ctx context.Context, req mcp.CallToolRequest) 
 				return viewMatches, nil
 			}
 			if useRegexp {
-				matches, err = s.multiIndexer.GrepRegexpForReposPaths(query, siblings, sharedPathPrefixes, perRepoPathPrefixes, n)
+				matches, err = s.multiIndexer.GrepRegexpForReposPaths(ctx, query, siblings, sharedPathPrefixes, perRepoPathPrefixes, n)
 				if err != nil {
 					return nil, mcp.NewToolResultError("search_text: " + err.Error())
 				}
 			} else {
-				matches = s.multiIndexer.GrepTextForReposPaths(query, siblings, sharedPathPrefixes, perRepoPathPrefixes, n)
+				matches = s.multiIndexer.GrepTextForReposPaths(ctx, query, siblings, sharedPathPrefixes, perRepoPathPrefixes, n)
 			}
 			matches = append(viewMatches, matches...)
 		} else if useRegexp {
 			if scopedMultiGrep {
-				matches, err = s.multiIndexer.GrepRegexpForReposPaths(query, resolved.RepoAllow, sharedPathPrefixes, perRepoPathPrefixes, n)
+				matches, err = s.multiIndexer.GrepRegexpForReposPaths(ctx, query, resolved.RepoAllow, sharedPathPrefixes, perRepoPathPrefixes, n)
 			} else if s.multiIndexer != nil {
-				matches, err = s.multiIndexer.GrepRegexpPaths(query, normalizePathPrefixes(pathFilter), n)
+				matches, err = s.multiIndexer.GrepRegexpPaths(ctx, query, normalizePathPrefixes(pathFilter), n)
 			} else {
-				matches, err = s.indexer.GrepRegexpPaths(query, normalizePathPrefixes(pathFilter), n)
+				matches, err = s.indexer.GrepRegexpPaths(ctx, query, normalizePathPrefixes(pathFilter), n)
 			}
 			if err != nil {
 				return nil, mcp.NewToolResultError("search_text: invalid regexp: " + err.Error())
 			}
 		} else if scopedMultiGrep {
-			matches = s.multiIndexer.GrepTextForReposPaths(query, resolved.RepoAllow, sharedPathPrefixes, perRepoPathPrefixes, n)
+			matches = s.multiIndexer.GrepTextForReposPaths(ctx, query, resolved.RepoAllow, sharedPathPrefixes, perRepoPathPrefixes, n)
 		} else if s.multiIndexer != nil {
-			matches = s.multiIndexer.GrepText(query, n)
+			matches = s.multiIndexer.GrepText(ctx, query, n)
 		} else {
-			matches = s.indexer.GrepTextPaths(query, normalizePathPrefixes(pathFilter), n)
+			matches = s.indexer.GrepTextPaths(ctx, query, normalizePathPrefixes(pathFilter), n)
 		}
 		return matches, nil
 	}
@@ -828,6 +828,9 @@ func (s *Server) handleSearchText(ctx context.Context, req mcp.CallToolRequest) 
 		return kept, dropped
 	}
 	matches, searchedRaw, refusal := searchRedactedTextMatches(limit, search, filter)
+	if err := ctx.Err(); err != nil {
+		return nil, err // the scan stopped early, so its matches are not the whole answer
+	}
 	if refusal != nil {
 		return refusal, nil
 	}

@@ -35,7 +35,7 @@ func TestTextSearchSeesToolWriteBeforeReindex(t *testing.T) {
 			literal string
 			search  func(literal string) []trigram.Match
 		}{
-			{"EditSeenByGrepText", func(literal string) []trigram.Match { return idx.GrepText(literal, 10) }},
+			{"EditSeenByGrepText", func(literal string) []trigram.Match { return idx.GrepText(t.Context(), literal, 10) }},
 			{"EditSeenByBoundedText", func(literal string) []trigram.Match {
 				m, _ := idx.GrepTextBounded(ctx, literal, 10, 0)
 				return m
@@ -45,7 +45,7 @@ func TestTextSearchSeesToolWriteBeforeReindex(t *testing.T) {
 				return m
 			}},
 			{"EditSeenByRegexp", func(literal string) []trigram.Match {
-				m, err := idx.GrepRegexp(literal+`\(\)`, "", 10)
+				m, err := idx.GrepRegexp(t.Context(), literal+`\(\)`, "", 10)
 				require.NoError(t, err)
 				return m
 			}},
@@ -69,9 +69,9 @@ func TestTextSearchSeesToolWriteBeforeReindex(t *testing.T) {
 		writeTestFile(t, filepath.Join(dir, "added.go"), "package main\n\nfunc AddedByTool() {}\n")
 		idx.noteToolWrite("added.go")
 
-		requireOneMatch(t, idx.GrepText("AddedByTool", 10), "added.go", 3)
+		requireOneMatch(t, idx.GrepText(t.Context(), "AddedByTool", 10), "added.go", 3)
 		// A path-scoped search always streams the known files.
-		requireOneMatch(t, idx.GrepTextPaths("AddedByTool", []string{"added.go"}, 10), "added.go", 3)
+		requireOneMatch(t, idx.GrepTextPaths(t.Context(), "AddedByTool", []string{"added.go"}, 10), "added.go", 3)
 		require.Contains(t, idx.toolWrites.snapshot(), "added.go", "an untracked file keeps its note")
 
 		// The pass tracks the file: the next search retires its note.
@@ -80,7 +80,7 @@ func TestTextSearchSeesToolWriteBeforeReindex(t *testing.T) {
 		idx.mtimeMu.Unlock()
 		idx.noteTrigramDirty("added.go")
 		idx.indexGen.Add(1)
-		requireOneMatch(t, idx.GrepText("AddedByTool", 10), "added.go", 3)
+		requireOneMatch(t, idx.GrepText(t.Context(), "AddedByTool", 10), "added.go", 3)
 		require.Empty(t, idx.toolWrites.snapshot())
 	})
 
@@ -92,10 +92,10 @@ func TestTextSearchSeesToolWriteBeforeReindex(t *testing.T) {
 		// The pass has marked the file dirty, but the dirty set applies only
 		// once the generation moves, so this search has the note alone.
 		idx.noteTrigramDirty("main.go")
-		requireOneMatch(t, idx.GrepText("EditedByTool", 10), "main.go", 3)
-		require.Empty(t, idx.GrepText("Original", 10))
+		requireOneMatch(t, idx.GrepText(t.Context(), "EditedByTool", 10), "main.go", 3)
+		require.Empty(t, idx.GrepText(t.Context(), "Original", 10))
 		idx.indexGen.Add(1)
-		requireOneMatch(t, idx.GrepText("EditedByTool", 10), "main.go", 3)
+		requireOneMatch(t, idx.GrepText(t.Context(), "EditedByTool", 10), "main.go", 3)
 		require.Empty(t, idx.toolWrites.snapshot())
 	})
 
@@ -103,7 +103,7 @@ func TestTextSearchSeesToolWriteBeforeReindex(t *testing.T) {
 		dir, idx := toolWriteTestIndexer(t, 0)
 		writeTestFile(t, filepath.Join(dir, "added.go"), "package main\n\nfunc AddedByTool() {}\n")
 		idx.noteToolWrite("added.go")
-		requireOneMatch(t, idx.GrepText("AddedByTool", 10), "added.go", 3)
+		requireOneMatch(t, idx.GrepText(t.Context(), "AddedByTool", 10), "added.go", 3)
 		require.Nil(t, idx.trigramSearcher, "the budget forbids a build")
 
 		// With no searcher to apply it, the note retires once the pass tracks
@@ -114,15 +114,15 @@ func TestTextSearchSeesToolWriteBeforeReindex(t *testing.T) {
 		idx.noteTrigramDirty("added.go")
 		idx.indexGen.Add(1)
 		require.Empty(t, idx.toolWrites.snapshot())
-		requireOneMatch(t, idx.GrepText("AddedByTool", 10), "added.go", 3)
+		requireOneMatch(t, idx.GrepText(t.Context(), "AddedByTool", 10), "added.go", 3)
 	})
 
 	t.Run("a deleted file drops out", func(t *testing.T) {
 		dir, idx := toolWriteTestIndexer(t, 3)
-		requireOneMatch(t, idx.GrepText("func Other", 10), "other.go", 3)
+		requireOneMatch(t, idx.GrepText(t.Context(), "func Other", 10), "other.go", 3)
 		require.NoError(t, os.Remove(filepath.Join(dir, "other.go")))
 		idx.noteToolWrite("other.go")
-		require.Empty(t, idx.GrepText("func Other", 10))
+		require.Empty(t, idx.GrepText(t.Context(), "func Other", 10))
 		require.Empty(t, idx.toolWrites.snapshot(), "a missing file's note retires")
 	})
 

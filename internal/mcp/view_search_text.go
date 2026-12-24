@@ -45,7 +45,7 @@ func (s *Server) searchTextInView(
 			"search_text: %s: %s", err.Error(), textSearchRefusalReason(view)))
 	}
 	if view.baseNarrowed {
-		return s.searchTextInNarrowedBase(view, query, useRegexp, limit)
+		return s.searchTextInNarrowedBase(ctx, view, query, useRegexp, limit)
 	}
 	// The same predicate the byte lane classifies a view by (view_paths.go),
 	// so the two lanes cannot disagree about whether this view's content is on
@@ -113,6 +113,7 @@ func (s *Server) searchTextInView(
 // (MultiIndexer.GrepTextForRepos does it), which is the spelling every other
 // search_text lane and every graph node uses, so nothing restamps them.
 func (s *Server) searchTextInNarrowedBase(
+	ctx context.Context,
 	view *requestView,
 	query string,
 	useRegexp bool,
@@ -127,13 +128,13 @@ func (s *Server) searchTextInNarrowedBase(
 	}
 	allow := map[string]bool{prefix: true}
 	if useRegexp {
-		matches, err := s.multiIndexer.GrepRegexpForRepos(query, "", allow, limit)
+		matches, err := s.multiIndexer.GrepRegexpForRepos(ctx, query, "", allow, limit)
 		if err != nil {
 			return nil, mcp.NewToolResultError("search_text: invalid regexp: " + err.Error())
 		}
 		return matches, nil
 	}
-	return s.multiIndexer.GrepTextForRepos(query, allow, limit), nil
+	return s.multiIndexer.GrepTextForRepos(ctx, query, allow, limit), nil
 }
 
 // scopedRepoPrefix names the repository a base-narrowed reader filters the
