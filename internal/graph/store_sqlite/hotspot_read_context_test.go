@@ -3,6 +3,8 @@ package store_sqlite
 import (
 	"context"
 	"errors"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -82,5 +84,39 @@ func TestHotspotPreparationReadsCancelWhileWaitingForActualSQLConnection(t *test
 			}
 			require.NoError(t, conn.Close())
 		})
+	}
+}
+
+// The hotspot reads visit every edge of their kinds. A text looked up per edge
+// made them take about twice as long, so no statement over edges may do it.
+func TestHotspotReadsLookUpNoTextPerEdge(t *testing.T) {
+	s, _ := openTempStore(t)
+	stopStoreBackgroundReaders(s)
+	require.NoError(t, s.AddBatchChecked([]*graph.Node{
+		{ID: "r/A", Name: "A", RepoPrefix: "r", Kind: graph.KindFunction},
+		{ID: "r/B", Name: "B", RepoPrefix: "r", Kind: graph.KindFunction},
+	}, []*graph.Edge{{From: "r/A", To: "r/B", Kind: graph.EdgeCalls}}))
+	var mu sync.Mutex
+	var overEdges []string
+	readStatementObserver = func(q string) {
+		if strings.Contains(q, "FROM edges") {
+			mu.Lock()
+			overEdges = append(overEdges, q)
+			mu.Unlock()
+		}
+	}
+	t.Cleanup(func() { readStatementObserver = nil })
+	calls := []graph.EdgeKind{graph.EdgeCalls}
+	var pairs [][2]string
+	for pair := range s.EdgeAdjacencyForKinds(calls, []graph.NodeKind{graph.KindFunction}) {
+		pairs = append(pairs, pair)
+	}
+	require.Equal(t, [][2]string{{"r/A", "r/B"}}, pairs)
+	require.Equal(t, map[string]int{"r/A": 1}, s.CommunityCrossingsByKind(calls, map[string]string{"r/A": "a", "r/B": "b"}))
+	mu.Lock()
+	defer mu.Unlock()
+	require.Len(t, overEdges, 2)
+	for _, q := range overEdges {
+		require.NotContains(t, planOfUnbound(t, s, q), "CORRELATED SCALAR SUBQUERY", q)
 	}
 }

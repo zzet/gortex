@@ -4,6 +4,8 @@ import (
 	"context"
 	"database/sql"
 	"iter"
+	"maps"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -772,7 +774,9 @@ func nodesByKindsPageSQL(kinds int) string {
 
 // EdgeAdjacencyForKinds streams (from, to) id pairs for edges whose
 // kind is in edgeKinds and whose endpoints both have a kind in
-// nodeKinds; honours early-stop. Empty kinds yields nothing.
+// nodeKinds; honours early-stop. Empty kinds yields nothing. Each node's
+// key is looked up once and the edges are read as keys: two texts per
+// edge cost more than the edges.
 func (s *Store) EdgeAdjacencyForKinds(edgeKinds []graph.EdgeKind, nodeKinds []graph.NodeKind) iter.Seq[[2]string] {
 	ctx := s.readContext()
 	_, eArgs := aggDedupeEdgeKinds(edgeKinds)
@@ -781,34 +785,67 @@ func (s *Store) EdgeAdjacencyForKinds(edgeKinds []graph.EdgeKind, nodeKinds []gr
 		if len(eArgs) == 0 || len(nArgs) == 0 {
 			return
 		}
-		args := append([]any(nil), eArgs...)
-		args = append(args, nArgs...)
-		args = append(args, nArgs...)
-		args = append(args, s.viewGen)
-		q := `SELECT nf.id, nt.id
-			FROM edges e
-			CROSS JOIN nodes nf ON nf.id = (SELECT text FROM symbol_ids WHERE key = e.from_key) AND nf.view_gen = e.view_gen
-			CROSS JOIN nodes nt ON nt.id = (SELECT text FROM symbol_ids WHERE key = e.to_key) AND nt.view_gen = e.view_gen
-			WHERE e.kind IN (` + inPlaceholders(len(eArgs)) + `)
-			AND nf.kind IN (` + inPlaceholders(len(nArgs)) + `)
-			AND nt.kind IN (` + inPlaceholders(len(nArgs)) + `)
-			AND e.view_gen = ?`
-		rows, err := s.db.QueryContext(ctx, q, args...)
+		// One snapshot: a node must not go away between the two reads.
+		tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 		analysisProjectionReadError(ctx, err)
-		if rows == nil {
+		if tx == nil {
 			// swallowed teardown-race error: read returns empty (see panicOnFatal)
 			return
 		}
-		defer rows.Close()
-		for rows.Next() {
-			var from, to string
-			analysisProjectionReadError(ctx, rows.Scan(&from, &to))
-			if !yield([2]string{from, to}) {
-				return
+		defer func() { _ = tx.Rollback() }()
+		ids := make(map[int64]string)
+		aggScanKeyedIDs(ctx, tx, `SELECT known.key, n.id
+			FROM nodes n CROSS JOIN symbol_ids AS known ON known.text = n.id
+			WHERE n.kind IN (`+inPlaceholders(len(nArgs))+`) AND n.view_gen = ?`,
+			slices.Concat(nArgs, []any{s.viewGen}), ids)
+		s.aggScanEdgeKeys(ctx, tx, eArgs, func(fromKey, toKey int64) bool {
+			from, ok := ids[fromKey]
+			if !ok {
+				return true
 			}
-		}
-		analysisProjectionReadError(ctx, rows.Err())
+			to, ok := ids[toKey]
+			return !ok || yield([2]string{from, to})
+		})
 	}
+}
+
+// aggScanKeyedIDs adds the (key, id) rows of a query to ids.
+func aggScanKeyedIDs(ctx context.Context, tx *sql.Tx, query string, args []any, ids map[int64]string) {
+	rows, err := tx.QueryContext(ctx, query, args...)
+	analysisProjectionReadError(ctx, err)
+	if rows == nil {
+		// swallowed teardown-race error: read returns empty (see panicOnFatal)
+		return
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var key int64
+		var id string
+		analysisProjectionReadError(ctx, rows.Scan(&key, &id))
+		ids[key] = id
+	}
+	analysisProjectionReadError(ctx, rows.Err())
+}
+
+// aggScanEdgeKeys calls yield with the endpoint keys of every edge of the
+// kinds until it returns false.
+func (s *Store) aggScanEdgeKeys(ctx context.Context, tx *sql.Tx, kinds []any, yield func(fromKey, toKey int64) bool) {
+	rows, err := tx.QueryContext(ctx, `SELECT from_key, to_key FROM edges WHERE kind IN (`+inPlaceholders(len(kinds))+`) AND view_gen = ?`,
+		slices.Concat(kinds, []any{s.viewGen})...)
+	analysisProjectionReadError(ctx, err)
+	if rows == nil {
+		// swallowed teardown-race error: read returns empty (see panicOnFatal)
+		return
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var fromKey, toKey int64
+		analysisProjectionReadError(ctx, rows.Scan(&fromKey, &toKey))
+		if !yield(fromKey, toKey) {
+			return
+		}
+	}
+	analysisProjectionReadError(ctx, rows.Err())
 }
 
 // NodeDegreeCounts returns per-node in/out/usage-in edge counts for the
@@ -928,31 +965,29 @@ func (s *Store) CommunityCrossingsByKind(kinds []graph.EdgeKind, nodeToComm map[
 	if len(args) == 0 || len(nodeToComm) == 0 {
 		return nil
 	}
-	q := `SELECT ` + edgeFromText + `, ` + edgeToText + ` FROM edges WHERE kind IN (` + inPlaceholders(len(args)) + `) AND view_gen = ?`
-	rows, err := s.db.QueryContext(ctx, q, append(args, s.viewGen)...)
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	analysisProjectionReadError(ctx, err)
-	if rows == nil {
+	if tx == nil {
 		// swallowed teardown-race error: read returns empty (see panicOnFatal)
 		return nil
 	}
-	defer rows.Close()
+	defer func() { _ = tx.Rollback() }()
+	// As in EdgeAdjacencyForKinds: one lookup per node, none per edge.
+	ids := make(map[int64]string, len(nodeToComm))
+	for chunk := range slices.Chunk(slices.Collect(maps.Keys(nodeToComm)), lookupChunkSize) {
+		aggScanKeyedIDs(ctx, tx, `SELECT key, text FROM symbol_ids WHERE text IN (`+inPlaceholders(len(chunk))+`)`, toAnyArgs(chunk), ids)
+	}
 	out := make(map[string]int)
-	for rows.Next() {
-		var from, to string
-		analysisProjectionReadError(ctx, rows.Scan(&from, &to))
-		fromComm, ok := nodeToComm[from]
+	s.aggScanEdgeKeys(ctx, tx, args, func(fromKey, toKey int64) bool {
+		from, ok := ids[fromKey]
 		if !ok {
-			continue
+			return true
 		}
-		toComm, ok := nodeToComm[to]
-		if !ok {
-			continue
-		}
-		if fromComm != toComm {
+		if to, ok := ids[toKey]; ok && nodeToComm[from] != nodeToComm[to] {
 			out[from]++
 		}
-	}
-	analysisProjectionReadError(ctx, rows.Err())
+		return true
+	})
 	if len(out) == 0 {
 		return nil
 	}
