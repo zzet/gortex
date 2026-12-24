@@ -202,6 +202,10 @@ type ViewBuildGate struct {
 	totalWait   time.Duration
 	maxWait     time.Duration
 
+	// repairsRest is when the next type-check repair may start, whichever
+	// checkout asks for it (checkout_typecheck_repair.go).
+	repairsRest time.Time
+
 	// activeSince and holder describe the active build (Stats).
 	activeSince time.Time
 	holder      *ViewBuildLaneHolder
@@ -1223,3 +1227,20 @@ var admittedChannel = func() chan struct{} {
 	close(ch)
 	return ch
 }()
+
+// repairAllowed reports whether a type-check repair may start: the lane is free
+// and the rest after the last one is over.
+func (g *ViewBuildGate) repairAllowed(now time.Time) bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return !g.active && len(g.interactive) == 0 && len(g.background) == 0 && !now.Before(g.repairsRest)
+}
+
+// restRepairs lets no type-check repair start before until.
+func (g *ViewBuildGate) restRepairs(until time.Time) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if until.After(g.repairsRest) {
+		g.repairsRest = until
+	}
+}

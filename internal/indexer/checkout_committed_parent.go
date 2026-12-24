@@ -523,6 +523,9 @@ func (c *CheckoutCoordinator) completeCommittedLayer(ctx context.Context, genera
 			zap.Error(err))
 		return false
 	}
+	if typecheckRepairFrom(ctx) != nil && !typeChecked(states) {
+		return false
+	}
 	return completeCommittedParentProducers(states)
 }
 

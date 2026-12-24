@@ -885,6 +885,10 @@ type CheckoutCoordinator struct {
 	// (enrichment_followup.go).
 	followup enrichmentFollowup
 
+	// typecheck is the routed commit layer's missing type information
+	// (checkout_typecheck_repair.go).
+	typecheck typecheckRepair
+
 	// motion is what the checkout's file watcher reported, and the admission
 	// state of background cycles over a moving working tree
 	// (checkout_motion.go).
@@ -1674,7 +1678,12 @@ func (c *CheckoutCoordinator) cycle(ctx context.Context) (walPaused bool) {
 	if c.cyclePreflight != nil {
 		preflight = c.cyclePreflight
 	}
-	if out, settled := preflight(preCtx); settled {
+	out, settled := preflight(preCtx)
+	repairs := false
+	if settled && through == 0 && preCtx.Err() == nil {
+		ctx, repairs = c.planTypecheckRepair(ctx, out)
+	}
+	if settled && !repairs {
 		out.cycleStarted = cycleStarted
 		out = byteMutationCycleOutcome(ctx, out)
 		recordCoordinatorCycle(out)
@@ -1889,7 +1898,7 @@ func (c *CheckoutCoordinator) cycle(ctx context.Context) (walPaused bool) {
 	if priority == ViewBuildInteractive {
 		ctx = store_sqlite.WithCheckoutWithdrawalLane(ctx)
 	}
-	out := c.reconcile(ctx)
+	out = c.reconcile(ctx)
 	if errors.Is(out.Err, ErrFamilyNotAdmitted) {
 		// A detached import's re-queue found readiness revoked: a deferral the
 		// loop carries (admissionDeferred), not a failure to back off from.
@@ -1945,6 +1954,7 @@ func (c *CheckoutCoordinator) cycle(ctx context.Context) (walPaused bool) {
 		}
 	}
 	foreground = foreground || out.DirtyBuilt
+	c.finishTypecheckRepair(ctx, out)
 	c.notePublicationOutcome(out, time.Now())
 	out = byteMutationCycleOutcome(ctx, out)
 	recordCoordinatorCycle(out)
@@ -2152,7 +2162,9 @@ func (c *CheckoutCoordinator) settledWithoutBuild(ctx context.Context) (Checkout
 	c.rememberRoutedCommit(commit.GenerationID)
 	c.rememberRoutedDirty(dirty.GenerationID)
 	c.retainCommit(ctx, generationIdentityKey(c.commitIdentity(base, sample.HeadTree)), commit.GenerationID)
-	c.abandonSuspendedCommit(ctx, "checkout settled")
+	if !c.parksTypecheckRepair(commit.GenerationID) {
+		c.abandonSuspendedCommit(ctx, "checkout settled")
+	}
 	out.CommitGenerationID = commit.GenerationID
 	out.DirtyGenerationID = dirty.GenerationID
 	return out, true
@@ -2522,7 +2534,9 @@ func (c *CheckoutCoordinator) recomposeOverAdvancedBase(
 	// Only the base moved. Nobody is using the checkout: leave the stack it
 	// is routed to and apply the advance on its next use
 	// (checkout_propagation.go).
-	if !c.rebaseWantedNow() {
+	repair := typecheckRepairFrom(ctx)
+	repairs := repair.replaces(commitRow.GenerationID)
+	if !repairs && !c.rebaseWantedNow() {
 		c.deferRebase(base, out)
 		return true, nil
 	}
@@ -2549,6 +2563,15 @@ func (c *CheckoutCoordinator) recomposeOverAdvancedBase(
 			return true, nil
 		}
 		return true, err
+	}
+	if repairs {
+		repair.built = true
+		states, err := c.store.AtGeneration(commitGeneration).ProducerStates()
+		if err != nil || !typeChecked(states) {
+			// Refused again. The routed layer is as good as this one.
+			c.abandonBuild(ctx, commitGeneration, !reused)
+			return false, err
+		}
 	}
 	// The checkout is free to commit while the delta over the new base is
 	// being built. A working-tree layer built afterwards describes the tree of
@@ -2656,7 +2679,9 @@ func (c *CheckoutCoordinator) recomposeOverAdvancedBase(
 	out.CommitGenerationID, out.DirtyGenerationID = commitGeneration, dirtyGeneration
 	out.CommitBuilt, out.CommitReused, out.DirtyBuilt = !reused, reused, !reparented
 	out.DirtyReparented = reparented
-	c.rebaseApplied()
+	if !repairs {
+		c.rebaseApplied()
+	}
 	c.retainCommit(ctx, generationIdentityKey(c.commitIdentity(base, head.HeadTree)), commitGeneration)
 	// The recomposed pair is filed in both reuse caches, and the pair it
 	// replaced is RELEASED into them rather than retired. The old
@@ -2718,7 +2743,7 @@ func (c *CheckoutCoordinator) recomposableStack(
 		return commitRow, dirtyRow, false, nil
 	}
 	current := c.commitIdentity(base, head.HeadTree)
-	if commitLayerMatches(commitRow, current) {
+	if commitLayerMatches(commitRow, current) && !typecheckRepairFrom(ctx).replaces(commitRow.GenerationID) {
 		// Nothing moved at all. The ordinary path recognises this in one read
 		// and keeps the route exactly as it is.
 		return commitRow, dirtyRow, false, nil
@@ -3450,7 +3475,9 @@ func (c *CheckoutCoordinator) reconcileCommitSlotWithBudget(ctx context.Context,
 			c.rememberRoutedCommit(row.GenerationID)
 			c.retainCommit(ctx, rowKey, row.GenerationID)
 			if rowKey == key {
-				c.abandonSuspendedCommit(ctx, "commit slot already settled")
+				if !c.parksTypecheckRepair(row.GenerationID) {
+					c.abandonSuspendedCommit(ctx, "commit slot already settled")
+				}
 				return row.GenerationID, nil
 			}
 		}
@@ -3583,13 +3610,15 @@ func (c *CheckoutCoordinator) resolveCommitLayerWithBudget(
 ) (generationID int64, reused bool, err error) {
 	identity := c.commitIdentity(base, targetTree)
 	requireComplete := base.pinAnchor > 0
+	// A repair looks for a layer that has what the routed one lacks.
+	checkReuse := requireComplete || typecheckRepairFrom(ctx) != nil
 	if cached, ok := c.cachedCommit(ctx, generationIdentityKey(identity)); ok {
-		if !requireComplete || c.completeCommittedLayer(ctx, cached) {
+		if !checkReuse || c.completeCommittedLayer(ctx, cached) {
 			c.abandonSuspendedCommit(ctx, "commit layer already reusable")
 			return cached, true, nil
 		}
 	}
-	if stored, ok := c.storedCommitWithPolicy(ctx, identity, requireComplete); ok {
+	if stored, ok := c.storedCommitWithPolicy(ctx, identity, checkReuse); ok {
 		c.abandonSuspendedCommit(ctx, "commit layer already reusable")
 		return stored, true, nil
 	}

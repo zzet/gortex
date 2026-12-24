@@ -1,0 +1,341 @@
+//go:build !gortex_indexer_sharded || gortex_indexer_shard1
+
+package indexer
+
+import (
+	"context"
+	"fmt"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"github.com/zzet/gortex/internal/graph/store_sqlite"
+	"github.com/zzet/gortex/internal/graphview"
+	"github.com/zzet/gortex/internal/semantic"
+)
+
+// typecheckRepairFixture is a family whose base has type information and whose
+// checkouts poll through whole cycles.
+type typecheckRepairFixture struct {
+	*committedBaseFixture
+	manager *semantic.Manager
+	gate    *ViewBuildGate
+}
+
+func newTypecheckRepairFixture(t *testing.T) *typecheckRepairFixture {
+	t.Helper()
+	t.Setenv("GORTEX_ENRICH_MIN_NODES", "1")
+	f := &typecheckRepairFixture{
+		committedBaseFixture: newUnpublishedCommittedBaseFixture(t),
+		manager:              goTypesManager(t),
+		gate:                 NewViewBuildGate(),
+	}
+	f.gate.Open()
+	f.newBuilder = func(store *store_sqlite.Store) *SparseGenerationBuilder {
+		b := builderNewBuilder(store)
+		b.Semantic = f.manager
+		return b
+	}
+	builderWriteFile(t, f.primary, "go.mod", "module example.invalid/repair\n\ngo 1.24\n")
+	builderWriteFile(t, f.primary, "types.go", "package fixture\n\ntype Runner struct{}\n\nfunc (Runner) Run() {}\n\nfunc MakeRunner() Runner { return Runner{} }\n")
+	builderGit(t, f.primary, "add", "-A")
+	builderGit(t, f.primary, "commit", "-m", "module base")
+	f.publishBase(t)
+	return f
+}
+
+// checkout adds a checkout whose first commit calls a method through a
+// variable, which only the type checker binds.
+func (f *typecheckRepairFixture) checkout(t *testing.T, name string) *nextCommitCheckout {
+	t.Helper()
+	b := newNextCommitCheckout(t, f.committedBaseFixture, name)
+	b.gate = f.gate
+	b.reopen(t)
+	b.c.typecheck.quiet = -1
+	builderWriteFile(t, b.root, "calls.go", "package fixture\n\nfunc CallsRun() {\n\tr := MakeRunner()\n\tr.Run()\n}\n")
+	b.commit(t, "a call only the type checker binds")
+	return b
+}
+
+// holdSlots takes every compiler slot the way edits of other checkouts do. A
+// committed pass's slot would not do: an edit takes it away.
+func (f *typecheckRepairFixture) holdSlots(t *testing.T) func() {
+	t.Helper()
+	workspaces := f.manager.CheckoutWorkspaces()
+	var releases []func()
+	for i := range workspaces.Cap() {
+		release, ok := workspaces.Acquire("go", filepath.Join(t.TempDir(), fmt.Sprintf("other-%d", i)))
+		if !ok {
+			t.Fatalf("slot %d was not free", i)
+		}
+		releases = append(releases, release)
+	}
+	return func() {
+		for _, release := range releases {
+			release()
+		}
+	}
+}
+
+// poll runs one whole background cycle.
+func (b *nextCommitCheckout) poll(t *testing.T) CheckoutCycle {
+	t.Helper()
+	var out CheckoutCycle
+	b.c.cycleDone = func(done CheckoutCycle) { out = done }
+	b.c.cycle(t.Context())
+	b.c.cycleDone = nil
+	return out
+}
+
+func (b *nextCommitCheckout) commitLayer(t *testing.T) (id int64, owed, complete bool) {
+	t.Helper()
+	id = b.f.routeOf(t, b.c.checkoutID).CommitGenerationID
+	states, err := b.f.store.AtGeneration(id).ProducerStates()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return id, typecheckOwed(states), typeChecked(states)
+}
+
+func (b *nextCommitCheckout) buildRefused(t *testing.T) int64 {
+	t.Helper()
+	if out := b.poll(t); out.Err != nil || !out.CommitBuilt {
+		t.Fatalf("the commit was not built: %+v", out)
+	}
+	id, owed, complete := b.commitLayer(t)
+	if !owed || complete {
+		t.Fatalf("the refused layer %d says owed=%t complete=%t", id, owed, complete)
+	}
+	return id
+}
+
+func idle(out CheckoutCycle) bool {
+	return out.Err == nil && !out.CommitBuilt && !out.DirtyBuilt && !out.Recomposed && !out.Rescheduled
+}
+
+// callsRunTargets is what the checkout's view says CallsRun calls.
+func (b *nextCommitCheckout) callsRunTargets(t *testing.T) map[string]string {
+	t.Helper()
+	view, err := (&graphview.Materializer{Store: b.f.store, Catalog: b.f.catalog, Leases: b.f.leases}).
+		MaterializeCheckout(t.Context(), b.c.checkoutID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer view.Close()
+	return builderCallTargets(view.Reader, builderRepoPrefix+"/calls.go::CallsRun")
+}
+
+func TestARefusedCommitLayerIsCompletedOnceASlotIsFree(t *testing.T) {
+	f := newTypecheckRepairFixture(t)
+	b := f.checkout(t, "alpha")
+	release := f.holdSlots(t)
+	refused := b.buildRefused(t)
+	builderWriteFile(t, b.root, "edited.go", "package fixture\n\nfunc Edited() { CallsRun() }\n")
+	if out := b.poll(t); out.Err != nil || !out.DirtyBuilt {
+		t.Fatalf("the edit was not built: %+v", out)
+	}
+
+	// While every slot is held a poll costs no build.
+	for range 3 {
+		if out := b.poll(t); !idle(out) {
+			t.Fatalf("a poll built without a free slot: %+v", out)
+		}
+	}
+	release()
+
+	out := b.poll(t)
+	if out.Err != nil || !out.Recomposed || !out.CommitBuilt || out.DirtyBuilt || !out.DirtyReparented {
+		t.Fatalf("the layer was not completed with its working tree carried over: %+v", out)
+	}
+	repaired, owed, complete := b.commitLayer(t)
+	if repaired == refused || owed || !complete {
+		t.Fatalf("the routed layer %d says owed=%t complete=%t", repaired, owed, complete)
+	}
+	if before, _ := f.generation(refused); before.BaseGenerationID != mustGeneration(t, f.committedBaseFixture, repaired).BaseGenerationID {
+		t.Fatal("the completed layer stands on another base")
+	}
+	targets := b.callsRunTargets(t)
+	if _, bound := targets[builderRepoPrefix+"/types.go::Runner.Run"]; !bound {
+		t.Fatalf("CallsRun calls %v, want the method bound by the type checker", targets)
+	}
+	for range 3 {
+		if out := b.poll(t); !idle(out) {
+			t.Fatalf("a completed layer was built again: %+v", out)
+		}
+	}
+
+	// Returning to the commit later must not find the refused layer first.
+	head := builderGit(t, b.root, "rev-parse", "HEAD")
+	b.moveTo(t, builderGit(t, f.primary, "rev-parse", "HEAD"))
+	b.poll(t)
+	b.moveTo(t, head)
+	if out := b.poll(t); out.Err != nil || out.CommitBuilt {
+		t.Fatalf("the return built the commit again: %+v", out)
+	}
+	if _, _, complete := b.commitLayer(t); !complete {
+		t.Fatal("the return routed the refused layer")
+	}
+}
+
+func mustGeneration(t *testing.T, f *committedBaseFixture, id int64) store_sqlite.ViewGeneration {
+	t.Helper()
+	row, found := f.generation(id)
+	if !found {
+		t.Fatalf("generation %d is not in the catalog", id)
+	}
+	return row
+}
+
+// Two checkouts that share the refused layer cost one build between them.
+func TestASharedRefusedLayerIsCompletedOnce(t *testing.T) {
+	f := newTypecheckRepairFixture(t)
+	b := f.checkout(t, "alpha")
+	sibling := f.checkout(t, "sibling")
+	sibling.moveTo(t, builderGit(t, b.root, "rev-parse", "HEAD"))
+	release := f.holdSlots(t)
+	refused := b.buildRefused(t)
+	if out := sibling.poll(t); out.Err != nil || out.CommitBuilt {
+		t.Fatalf("the sibling did not adopt the layer: %+v", out)
+	}
+	release()
+	if out := b.poll(t); !out.Recomposed || !out.CommitBuilt {
+		t.Fatalf("the layer was not completed: %+v", out)
+	}
+	if id, _, _ := sibling.commitLayer(t); id != refused {
+		t.Fatalf("the sibling is routed to %d, want the refused layer %d", id, refused)
+	}
+	f.gate.repairsRest = time.Time{}
+	if out := sibling.poll(t); !out.Recomposed || out.CommitBuilt || !out.CommitReused {
+		t.Fatalf("the sibling did not adopt the completed layer: %+v", out)
+	}
+	mine, _, _ := b.commitLayer(t)
+	if id, _, complete := sibling.commitLayer(t); id != mine || !complete {
+		t.Fatalf("the sibling is routed to %d, want the completed layer %d", id, mine)
+	}
+}
+
+// A repair gives the lane to an edit, loses nothing the edit published, and
+// goes on from where it stopped.
+func TestATypecheckRepairGivesWayToAnEdit(t *testing.T) {
+	f := newTypecheckRepairFixture(t)
+	b := f.checkout(t, "alpha")
+	release := f.holdSlots(t)
+	refused := b.buildRefused(t)
+	release()
+
+	var edit func()
+	b.c.builder.commitStageReached = func(ctx context.Context, stage commitBuildStage) {
+		if stage != commitStagePassDone || edit != nil {
+			return
+		}
+		admitted := make(chan func(), 1)
+		go func() {
+			lane, err := f.gate.Acquire(context.Background(), ViewBuildInteractive)
+			if err != nil {
+				t.Error(err)
+			}
+			admitted <- lane
+		}()
+		edit = func() { (<-admitted)() }
+		<-ctx.Done()
+	}
+	out := b.poll(t)
+	if edit == nil {
+		t.Fatal("the repair never reached the stage where the edit arrives")
+	}
+	if out.Err != nil || !out.Rescheduled || out.YieldedTo != laneYieldedToInteractive {
+		t.Fatalf("the repair did not give the lane up: %+v", out)
+	}
+	if id, _, _ := b.commitLayer(t); id != refused {
+		t.Fatalf("the interrupted repair moved the route to %d", id)
+	}
+	parked := b.c.suspendedCommit
+	if parked == nil {
+		t.Fatal("the interrupted repair was not parked")
+	}
+
+	// The edit holds the lane: a poll must neither queue behind it nor give the
+	// parked build up.
+	if out := b.poll(t); !idle(out) || b.c.suspendedCommit != parked {
+		t.Fatalf("a poll beside the edit: %+v, parked build kept: %t", out, b.c.suspendedCommit == parked)
+	}
+	edit()
+	if out := b.poll(t); !out.Recomposed || out.CommitGenerationID != parked.generationID {
+		t.Fatalf("the repair did not go on with generation %d: %+v", parked.generationID, out)
+	}
+	if _, _, complete := b.commitLayer(t); !complete {
+		t.Fatal("the resumed repair is not complete")
+	}
+}
+
+// A layer that keeps being refused is given up, and every try is followed by a
+// rest in proportion to what it cost.
+func TestTypecheckRepairsAreBounded(t *testing.T) {
+	f := newTypecheckRepairFixture(t)
+	b := f.checkout(t, "alpha")
+	release := f.holdSlots(t)
+	refused := b.buildRefused(t)
+	release()
+
+	// The slot is free when the build starts and gone when its stage asks.
+	workspaces := f.manager.CheckoutWorkspaces()
+	builds := 0
+	for range 10 {
+		var retake func()
+		b.c.cycleBarrier = func(context.Context) { retake = f.holdSlots(t) }
+		out := b.poll(t)
+		b.c.cycleBarrier = nil
+		if retake != nil {
+			retake()
+			builds++
+			if out.Err != nil || out.Recomposed || out.CommitGenerationID != refused {
+				t.Fatalf("a refused repair changed the checkout: %+v", out)
+			}
+			f.gate.mu.Lock()
+			rests := f.gate.repairsRest.After(time.Now())
+			f.gate.repairsRest = time.Time{}
+			f.gate.mu.Unlock()
+			if !rests {
+				t.Fatal("the daemon does not rest after a repair")
+			}
+			b.c.typecheck.notBefore = time.Time{}
+		}
+	}
+	if !workspaces.CommittedRoom("go") {
+		t.Fatal("the test left a slot taken")
+	}
+	if builds != typecheckRepairAttempts {
+		t.Fatalf("the layer was built %d times, want %d", builds, typecheckRepairAttempts)
+	}
+	if id, _, _ := b.commitLayer(t); id != refused {
+		t.Fatalf("the route moved to %d", id)
+	}
+	for _, row := range commitGenerationsForCheckout(t, f.catalog, b.c.checkoutID) {
+		if row.GenerationID != refused && row.State == store_sqlite.ViewGenerationReady {
+			t.Fatalf("a refused repair left generation %d behind", row.GenerationID)
+		}
+	}
+}
+
+// A layer without a type checker at all is not owed anything.
+func TestALayerThatCannotBeTypeCheckedIsNotRepaired(t *testing.T) {
+	incomplete := func(reason string) []store_sqlite.ProducerCompleteness {
+		return []store_sqlite.ProducerCompleteness{{
+			Producer: string(graphview.CapSemantic), State: store_sqlite.ProducerStateIncomplete, Reason: reason,
+		}}
+	}
+	for reason, want := range map[string]bool{
+		"the type checker did not run over this committed tree: " + semantic.ReasonOverWorkspaceCap: true,
+		semantic.ErrCommittedPassPreempted.Error():                                                  true,
+		"no semantic enrichment manager is installed":                                               false,
+		"the type checker was cut short before it finished this committed tree":                     false,
+		graphview.ReasonDeferredToFollowup:                                                          false,
+	} {
+		if got := typecheckOwed(incomplete(reason)); got != want {
+			t.Errorf("owed(%q) = %t, want %t", reason, got, want)
+		}
+	}
+	if typecheckOwed(nil) {
+		t.Error("a layer without a semantic row is owed a repair")
+	}
+}
