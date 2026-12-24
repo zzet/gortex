@@ -40,7 +40,7 @@ func TestJavaExtractor_ThisFieldReceiverType(t *testing.T) {
 		"owners.findById() must stamp the identical receiver_type as the this.-qualified spelling")
 }
 
-// Interface and enum method nodes keep the flat `<file>::<name>` ID but must
+// Interface, enum and record method nodes keep the flat `<file>::<name>` ID but must
 // carry their declaring type as Meta["receiver"] so typed call resolution can
 // bind to them.
 func TestJavaExtractor_InterfaceEnumMethodReceiverMeta(t *testing.T) {
@@ -78,4 +78,16 @@ func TestJavaExtractor_InterfaceEnumMethodReceiverMeta(t *testing.T) {
 	}
 	require.NotNil(t, em, "enum method node must exist")
 	assert.Equal(t, "Kind", em.Meta["receiver"], "enum method node must carry receiver meta")
+
+	res3, err := e.Extract("Order.java", []byte("public record Order(String id) {\n    public String label() { return id; }\n}\n"))
+	require.NoError(t, err)
+	var rm *graph.Node
+	for _, n := range res3.Nodes {
+		if n.Kind == graph.KindMethod && n.Name == "label" {
+			rm = n
+		}
+	}
+	require.NotNil(t, rm, "record method node must exist")
+	assert.Equal(t, "Order.java::label", rm.ID, "flat node ID must be preserved")
+	assert.Equal(t, "Order", rm.Meta["receiver"], "record method node must carry receiver meta")
 }
