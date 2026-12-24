@@ -7,14 +7,11 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
-
-	"github.com/zzet/gortex/internal/parser/languages"
 )
 
 // Six languages store the declared header as the signature. An edit of the
 // header resolves the files that call the function again only when it changes
-// something they bind to. OCaml is covered by TestSymbolShape_OCamlHeader: its
-// extractor records no calls, so no file depends on another.
+// something they bind to.
 func TestAffectedBy_HeaderEdit(t *testing.T) {
 	for _, tc := range []struct {
 		name, def, caller string // file names
@@ -145,6 +142,16 @@ func TestAffectedBy_HeaderEdit(t *testing.T) {
 			},
 			loud: map[string]string{"count": "defmodule A do\n  def load(a) do\n    a\n  end\nend\n"},
 		},
+		{
+			name: "ocaml", def: "a.ml", caller: "b.ml",
+			before: "let load a b = a + b\n",
+			call:   "let run x = A.load x 2\n",
+			quiet: map[string]string{
+				"rename":  "let load c b = c + b\n",
+				"spacing": "let load a\n  b = a + b\n",
+			},
+			loud: map[string]string{"count": "let load a = a\n"},
+		},
 	} {
 		edit := func(name, content string, want []string) {
 			t.Run(tc.name+"/"+name, func(t *testing.T) {
@@ -197,21 +204,4 @@ func TestAffectedBy_FunctionToArrowKeepsCallerBound(t *testing.T) {
 	require.Contains(t, after.Meta["signature"], "=>")
 	require.Equal(t, before.Kind, after.Kind)
 	require.Equal(t, "a.js::load", callTargetFrom(t, store, fnNodeID(t, store, "b.js", "run")))
-}
-
-func TestSymbolShape_OCamlHeader(t *testing.T) {
-	shape := func(src string) string {
-		extracted, err := languages.NewOCamlExtractor().Extract("a.ml", []byte(src))
-		require.NoError(t, err)
-		for _, n := range extracted.Nodes {
-			if n.Name == "load" {
-				return symbolShapeFromAdjacency(n, symbolShapeAdjacency{})
-			}
-		}
-		require.Fail(t, "load is not extracted")
-		return ""
-	}
-	before := shape("let load a b = a + b\n")
-	require.Equal(t, before, shape("let load c\n  b = c + b\n"))
-	require.NotEqual(t, before, shape("let load a = a\n"))
 }
