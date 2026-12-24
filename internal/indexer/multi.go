@@ -97,6 +97,7 @@ type MultiIndexer struct {
 	graph                    graph.Store
 	relationsPending         atomic.Bool                        // restart batch has not published its shared resolver tail
 	startupLinksPending      atomic.Bool                        // restart batch has parsed files whose references no resolve has bound
+	startReboundFiles        map[string]struct{}                // files whose waiting calls the startup bound; only its own task uses it
 	recoveryRelationsPending atomic.Int32                       // recovered failed repos awaiting ResolveRecoveredRepo publication
 	boundRecoveryRelations   map[string]*boundRecoveryRelations // guarded by mu; releases pending debt on untrack or replacement
 	contractCoreRuntime      atomic.Pointer[ContractCoreRuntimeHooks]
@@ -2428,11 +2429,18 @@ func (mi *MultiIndexer) RunPreEnrichResolveFiles(ctx context.Context, files []st
 		}
 		incomingRefused = admission.Refused
 		if !incomingRefused {
-			stats := mi.runMasterResolveFiles(files, true)
-			if stats != nil && (len(stats.DroppedFiles) != 0 || stats.WriteRefused) {
-				return fmt.Errorf("%w: warm binding write did not apply; %d caller edges need retry", resolver.ErrReindexWriteRefused, len(stats.DroppedFiles))
+			if stats := mi.runMasterResolveFiles(files, true); stats != nil {
+				incomingRefused = stats.IncomingAdmissionRefused
+				// Kept if a later step fails: the pass that repeats this one
+				// finds these calls bound already.
+				if mi.startReboundFiles == nil {
+					mi.startReboundFiles = make(map[string]struct{}, len(stats.ReboundFiles))
+				}
+				maps.Copy(mi.startReboundFiles, stats.ReboundFiles)
+				if len(stats.DroppedFiles) != 0 || stats.WriteRefused {
+					return fmt.Errorf("%w: warm binding write did not apply; %d caller edges need retry", resolver.ErrReindexWriteRefused, len(stats.DroppedFiles))
+				}
 			}
-			incomingRefused = stats != nil && stats.IncomingAdmissionRefused
 		}
 		if incomingRefused {
 			mi.logger.Info("startup resolve: incoming references of the changed files exceed the exact-pass bound; running the whole-graph pass",
@@ -2478,7 +2486,54 @@ func (mi *MultiIndexer) RunPreEnrichResolveFiles(ctx context.Context, files []st
 	if err := context.Cause(ctx); err != nil {
 		return err
 	}
+	// Answers about calls and references do not wait for the rest.
+	mi.CompleteStartupLinks()
+	if !incomingRefused {
+		// The whole-graph pass does this itself (runMasterResolveHookedContext).
+		if err := mi.materializeStartDataflow(ctx, files); err != nil {
+			return err
+		}
+	}
+	mi.startReboundFiles = nil
 	return finishWarmResolutions(pending)
+}
+
+// materializeStartDataflow links arguments to parameters and results to the
+// called functions after a start resolved only files. Parsing a file again
+// leaves both at the function, in the file itself and in the callers of a
+// function whose parameters changed. So do the files whose waiting calls the
+// resolve bound. After a refused write the step runs once more by itself, as the
+// whole-graph pass does.
+func (mi *MultiIndexer) materializeStartDataflow(ctx context.Context, files []string) error {
+	started := time.Now()
+	recorded := appendUniqueSorted(files, slices.Collect(maps.Keys(mi.startReboundFiles))...)
+	if len(recorded) == 0 {
+		return nil
+	}
+	link := func() (complete bool, err error) {
+		refusedBefore := refusedRebinds(mi.graph)
+		if err := materializeDataflowParamsForFilesInGraph(ctx, mi.graph, recorded); err != nil {
+			return false, err
+		}
+		if err := materializeArgumentsIntoFilesInGraph(ctx, mi.graph, files); err != nil {
+			return false, err
+		}
+		return refusedRebinds(mi.graph) == refusedBefore, nil
+	}
+	complete, err := link()
+	if err == nil && !complete {
+		mi.logger.Warn("startup resolve: the store refused a write; linking the arguments again")
+		complete, err = link()
+	}
+	if err != nil {
+		return err
+	}
+	if !complete {
+		return fmt.Errorf("link arguments to parameters: %w", resolver.ErrReindexWriteRefused)
+	}
+	mi.logger.Info("startup resolve: arguments linked to parameters",
+		zap.Int("files", len(recorded)), zap.Duration("elapsed", time.Since(started)))
+	return nil
 }
 
 // afterDeferredGoModSnapshot and beforeDeferredGoModWrite are test
