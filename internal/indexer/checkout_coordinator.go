@@ -2590,7 +2590,6 @@ func (c *CheckoutCoordinator) recomposeOverAdvancedBase(
 		return true, err
 	}
 	if repairs {
-		repair.built = true
 		states, err := c.store.AtGeneration(commitGeneration).ProducerStates()
 		if err != nil || !typeChecked(states) {
 			// Refused again. The routed layer is as good as this one.
@@ -3752,6 +3751,9 @@ func (c *CheckoutCoordinator) resolveCommitLayerWithBudget(
 			flight = nil
 		}
 	}()
+	if repair := typecheckRepairFrom(ctx); repair != nil {
+		repair.built = true
+	}
 	var allowAdoptGen int64
 	if flight == nil {
 		allowAdoptGen = c.walRetryCommitGen

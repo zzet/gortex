@@ -5,6 +5,7 @@ package indexer
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"path/filepath"
 	"sync"
@@ -626,6 +627,29 @@ func TestATypecheckRepairRestsForItsLaneTime(t *testing.T) {
 	most := typecheckRepairRest * (time.Since(started) - wait)
 	if rest := time.Until(f.gate.repairsRest); rest > most {
 		t.Fatalf("the daemon rests for %s, more than %d times the lane time (%s)", rest, typecheckRepairRest, most)
+	}
+}
+
+// A cycle that ends before it builds says nothing about the layer.
+func TestATypecheckRepairThatNeverBuiltIsNotAnAttempt(t *testing.T) {
+	f := newTypecheckRepairFixture(t)
+	b := f.checkout(t, "alpha")
+	release := f.holdSlots(t)
+	b.buildRefused(t)
+	release()
+	for range typecheckRepairAttempts {
+		b.c.cycleBarrier = func(context.Context) {
+			b.c.cycleSampleHook = func(context.Context) error { return errors.New("the working copy cannot be read") }
+		}
+		out := b.poll(t)
+		b.c.cycleBarrier, b.c.cycleSampleHook = nil, nil
+		if out.Err == nil || out.CommitBuilt {
+			t.Fatalf("the cycle did not fail before its build: %+v", out)
+		}
+		f.skipRest(b)
+	}
+	if out := b.poll(t); !out.Recomposed || !out.CommitBuilt {
+		t.Fatalf("the layer was given up without a build: %+v", out)
 	}
 }
 

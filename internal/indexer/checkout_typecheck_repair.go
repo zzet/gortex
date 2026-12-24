@@ -73,7 +73,7 @@ type typecheckRepairRun struct {
 	layer int64
 	// began is when the repair got the lane.
 	began time.Time
-	// built is set once the cycle has built or adopted a layer for the repair.
+	// built is set once the cycle has started to build a commit layer.
 	built bool
 }
 
@@ -203,6 +203,12 @@ func (c *CheckoutCoordinator) finishTypecheckRepair(ctx context.Context, out Che
 			c.restTypecheckRepairLocked(now)
 		}
 		c.logger.Debug("checkout coordinator: type-check repair gave way", fields...)
+	case !run.built:
+		// The cycle ended before the build: the base could not be read, or a
+		// dependency is not described yet. That says nothing about the layer.
+		c.restTypecheckRepairLocked(now)
+		r.notBefore = now.Add(r.quietInterval())
+		c.logger.Debug("checkout coordinator: type-check repair ended before its build", append(fields, zap.Error(out.Err))...)
 	default:
 		r.attempts++
 		r.owed = r.attempts < typecheckRepairAttempts
@@ -212,7 +218,6 @@ func (c *CheckoutCoordinator) finishTypecheckRepair(ctx context.Context, out Che
 			fields = append(fields, zap.Error(out.Err))
 		}
 		c.logger.Info("checkout coordinator: commit layer still lacks the type checker's rows", append(fields,
-			zap.Bool("built", run.built),
 			zap.Int("attempt", r.attempts),
 			zap.Bool("given_up", !r.owed))...)
 	}
