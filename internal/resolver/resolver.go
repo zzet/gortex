@@ -6361,12 +6361,17 @@ func (r *Resolver) resolveImport(e *graph.Edge, importPath string, stats *Resolv
 // unique direct call is structurally grounded; an ambiguous pick is a known
 // name match; a unique non-call (for example a function value read) stays
 // unstamped so indeterminate evidence is not promoted by name uniqueness.
+//
+// An ambiguous pick in Go stays unstamped too. A folder repeats a function
+// name there only between a package and its external tests or between files for
+// different builds, so the link is open about which one is meant, but it is no
+// chance match that an answer may hide.
 func stampLocalFunctionPick(e *graph.Edge, count int) {
 	if e == nil || e.Origin != "" {
 		return
 	}
 	switch {
-	case count > 1:
+	case count > 1 && !strings.HasSuffix(e.FilePath, ".go"):
 		e.Origin = graph.OriginTextMatched
 	case count == 1 && e.Kind == graph.EdgeCalls:
 		e.Origin = graph.OriginASTResolved
@@ -6584,8 +6589,9 @@ func (r *Resolver) resolveFunctionCall(e *graph.Edge, funcName string, stats *Re
 	// sole same-package definition is structurally unambiguous and gets
 	// ast_resolved (same rationale as the same-file pick above). Multiple
 	// same-name same-package candidates become known suppressible
-	// text_matched picks. A unique bare function value stays unstamped, like
-	// the same-file value read. Method-name fan-out (x.Get()) never reaches
+	// text_matched picks, except in Go, where they stay unstamped. A unique
+	// bare function value stays unstamped, like the same-file value read.
+	// Method-name fan-out (x.Get()) never reaches
 	// here — it resolves in resolveMethodCall and stays text_matched,
 	// preserving that precision guard.
 	callerDir := r.dirFor(e.FilePath)
@@ -6616,8 +6622,8 @@ func (r *Resolver) resolveFunctionCall(e *graph.Edge, funcName string, stats *Re
 	// language server later confirms the real target, and the cross-package
 	// guard can revert it when unreachable. Same-file / same-directory picks
 	// above use stampLocalFunctionPick: unique calls are ast_resolved,
-	// ambiguous picks are text_matched, and unique bare function values
-	// remain unstamped indeterminate evidence.
+	// ambiguous picks are text_matched (unstamped in Go), and unique bare
+	// function values remain unstamped indeterminate evidence.
 	for _, c := range candidates {
 		if csharpMember && isCSharpExtension(c) {
 			continue
