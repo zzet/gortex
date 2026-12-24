@@ -501,6 +501,7 @@ type plannerStatsHeldBase struct {
 // bulkConn / coordinatedBulkLoad fields under writeMu, after the gate is taken,
 // and turns a window it finds there into a deferral.
 func (s *storeCore) syncBulkWindowLocked() {
+	s.firstLoadCopy.sync(s.bulkConn != nil && s.generationBulkLoad == 0 && !s.coordinatedBulkLoad)
 	s.bulkWindowOpen.Store(s.bulkConn != nil || s.coordinatedBulkLoad)
 }
 

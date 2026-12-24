@@ -115,10 +115,13 @@ var fileLocationCensusCap = 1 << 16
 // supply every selected column and the generation, so no wide nodes row (and
 // none of its overflow pages) is read. Without the index the statement fails
 // to prepare and the caller falls back.
-const fileLocationProjectionSQL = `SELECT n.id, n.file_path, n.language, n.repo_prefix, n.workspace_id` +
-	` FROM nodes AS n INDEXED BY nodes_repo_files` +
-	` WHERE n.kind = 'file' AND n.repo_prefix IN (SELECT CAST(value AS TEXT) FROM json_each(?))` +
-	` AND n.view_gen = ? LIMIT ?`
+const (
+	fileLocationSelect = `SELECT n.id, n.file_path, n.language, n.repo_prefix, n.workspace_id` +
+		` FROM nodes AS n INDEXED BY nodes_repo_files WHERE n.kind = 'file'`
+	fileLocationProjectionSQL = fileLocationSelect +
+		` AND n.repo_prefix IN (SELECT CAST(value AS TEXT) FROM json_each(?)) AND n.view_gen = ? LIMIT ?`
+	allFileLocationsSQL = fileLocationSelect + ` AND n.view_gen = ? LIMIT ?`
+)
 
 // FileLocationsInScopeSeq yields the rows NodesLightByKindsInScopeSeq would
 // for KindFile, in the same ascending ID order, with only the location
@@ -147,8 +150,12 @@ func (s *Store) readFileLocations(repoPrefixes []string) ([]*graph.Node, bool) {
 	if !ok {
 		return nil, true
 	}
+	return s.queryFileLocations(fileLocationProjectionSQL, reposJSON, s.viewGen)
+}
+
+func (s *Store) queryFileLocations(query string, args ...any) ([]*graph.Node, bool) {
 	limit := fileLocationCensusCap
-	rows, err := s.db.Query(fileLocationProjectionSQL, reposJSON, s.viewGen, limit+1)
+	rows, err := s.db.Query(query, append(args, limit+1)...)
 	if err != nil {
 		return nil, false
 	}
@@ -223,6 +230,7 @@ func (s *Store) streamScopedNodes(query string, args []any, summary bool, yield 
 // Source nodes are hydrated
 // once per page, after the edge cursor is closed; callers therefore get an
 // edge+source pair without an N+1 GetNode loop or a second open SQLite cursor.
+// A file's edges are those of its nodes, whatever file an edge row names.
 // maxID freezes the scan boundary once for all kinds so edges synthesized
 // during this pass cannot be re-consumed by a later page of the same iterator.
 func (s *Store) EdgesInScopeSeq(repoPrefixes, filePaths []string, kinds ...graph.EdgeKind) iter.Seq[graph.ScopedEdgeRow] {
@@ -239,14 +247,6 @@ func (s *Store) EdgesInScopeSeq(repoPrefixes, filePaths []string, kinds ...graph
 			panicOnFatal(err)
 			return
 		}
-		// edge.file_path is the cheapest exact-frontier key, but imported or
-		// legacy rows can carry blank/mismatched provenance. Validate only the
-		// frozen edge generation before selecting the covering file index; a
-		// malformed frontier keeps the source-node semantics through the
-		// nodes_by_file -> edges_by_from fallback below.
-		fileIndexed := len(filePaths) > 0 && s.scopedEdgeFileProvenanceCanonical(
-			repoPrefixes, filePaths, kindValues, maxID,
-		)
 		if len(filePaths) == 0 {
 			for _, kind := range kindValues {
 				query, args, ok := scopedEdgeSourceProjectionQuery(repoPrefixes, nil, kind, s.viewGen)
@@ -257,18 +257,8 @@ func (s *Store) EdgesInScopeSeq(repoPrefixes, filePaths []string, kinds ...graph
 			return
 		}
 		for _, kind := range kindValues {
-			var query string
-			var args []any
-			var ok bool
-			if fileIndexed {
-				query, args, ok = scopedEdgeProjectionQuery(repoPrefixes, filePaths, kind, s.viewGen)
-			} else {
-				query, args, ok = scopedEdgeSourceProjectionQuery(repoPrefixes, filePaths, kind, s.viewGen)
-			}
-			if !ok {
-				return
-			}
-			if !s.streamScopedFileEdges(query, args, maxID, yield) {
+			query, args, ok := scopedEdgeSourceProjectionQuery(repoPrefixes, filePaths, kind, s.viewGen)
+			if !ok || !s.streamScopedFileEdges(query, args, maxID, yield) {
 				return
 			}
 		}
@@ -524,48 +514,10 @@ func scopedBaseFileRepoUnionQuery(reposJSON, columns, kind string, viewGen int64
 		` ORDER BY id LIMIT ` + limitParam, args, true
 }
 
-// scopedEdgeProjectionQuery is the canonical exact-file path. The requested
-// file CTE is deliberately the outer loop and edges_by_file is mandatory: an
-// id-ordered edges_by_kind walk examines a whole corpus kind range merely to
-// discover the handful of rows owned by the requested files.
-func scopedEdgeProjectionQuery(
-	repoPrefixes, filePaths []string,
-	kind string,
-	viewGen int64,
-) (string, []any, bool) {
-	if kind == "" {
-		return "", nil, false
-	}
-	filesJSON, haveFiles := projectionJSON(filePaths)
-	if !haveFiles {
-		return scopedEdgeSourceProjectionQuery(repoPrefixes, filePaths, kind, viewGen)
-	}
-	reposJSON, haveRepos := projectionJSON(repoPrefixes)
-	ctes := []string{`requested_files(file_path) AS (SELECT CAST(value AS TEXT) FROM json_each(?))`}
-	args := []any{filesJSON}
-	repoPredicate := ""
-	if haveRepos {
-		ctes = append(ctes, `requested_repos(repo_prefix) AS (SELECT CAST(value AS TEXT) FROM json_each(?))`)
-		args = append(args, reposJSON)
-		repoPredicate = ` AND n.repo_prefix IN (SELECT repo_prefix FROM requested_repos)`
-	}
-	args = append(args, kind, viewGen)
-	query := `WITH ` + strings.Join(ctes, ", ") +
-		` SELECT e.id, ` + lookupQualifiedEdgeCols +
-		` FROM requested_files AS f` +
-		` CROSS JOIN edges AS e INDEXED BY edges_by_file` +
-		` CROSS JOIN nodes AS n` +
-		` WHERE e.file_key = (SELECT key FROM edge_paths WHERE text = f.file_path) AND e.kind = ?` +
-		` AND n.id = (SELECT text FROM symbol_ids WHERE key = e.from_key) AND n.file_path = f.file_path` + repoPredicate +
-		` AND e.view_gen = ? AND n.view_gen = e.view_gen` +
-		` AND e.id > ? AND e.id <= ? ORDER BY e.id LIMIT ?`
-	return query, args, true
-}
-
-// scopedEdgeSourceProjectionQuery preserves source-node ownership when edge
-// provenance is not canonical. With a file frontier, explicit loop order
-// prevents SQLite from satisfying ORDER BY through edges_by_kind and
-// filtering the whole kind range after the fact.
+// scopedEdgeSourceProjectionQuery selects the edges of one kind by their source
+// nodes. With a file frontier, explicit loop order prevents SQLite from
+// satisfying ORDER BY through edges_by_kind and filtering the whole kind range
+// after the fact.
 func scopedEdgeSourceProjectionQuery(
 	repoPrefixes, filePaths []string,
 	kind string,
@@ -611,45 +563,6 @@ func scopedEdgeSourceProjectionQuery(
 		` AND n.view_gen = ? AND e.view_gen = n.view_gen` +
 		` AND e.id > ? AND e.id <= ? ORDER BY e.id LIMIT ?`
 	return query, args, true
-}
-
-func (s *Store) scopedEdgeFileProvenanceCanonical(
-	repoPrefixes, filePaths, kinds []string,
-	maxID int64,
-) bool {
-	filesJSON, haveFiles := projectionJSON(filePaths)
-	kindsJSON, haveKinds := projectionJSON(kinds)
-	if !haveFiles || !haveKinds {
-		return false
-	}
-	reposJSON, haveRepos := projectionJSON(repoPrefixes)
-	ctes := []string{
-		`requested_files(file_path) AS (SELECT CAST(value AS TEXT) FROM json_each(?))`,
-		`requested_kinds(kind) AS (SELECT CAST(value AS TEXT) FROM json_each(?))`,
-	}
-	args := []any{filesJSON, kindsJSON}
-	repoPredicate := ""
-	if haveRepos {
-		ctes = append(ctes, `requested_repos(repo_prefix) AS (SELECT CAST(value AS TEXT) FROM json_each(?))`)
-		args = append(args, reposJSON)
-		repoPredicate = ` AND n.repo_prefix IN (SELECT repo_prefix FROM requested_repos)`
-	}
-	args = append(args, s.viewGen, maxID)
-	query := `WITH ` + strings.Join(ctes, ", ") +
-		` SELECT NOT EXISTS (` +
-		`SELECT 1 FROM requested_files AS f` +
-		` CROSS JOIN nodes AS n INDEXED BY nodes_by_file` +
-		` CROSS JOIN edges AS e INDEXED BY edges_by_from` +
-		` WHERE n.file_path = f.file_path AND e.from_key = (SELECT key FROM symbol_ids WHERE text = n.id)` +
-		` AND e.kind IN (SELECT kind FROM requested_kinds)` + repoPredicate +
-		` AND n.view_gen = ? AND e.view_gen = n.view_gen` +
-		` AND e.id <= ? AND e.file_key IS NOT (SELECT key FROM edge_paths WHERE text = n.file_path) LIMIT 1)`
-	var canonical bool
-	if err := s.db.QueryRow(query, args...).Scan(&canonical); err != nil {
-		panicOnFatal(err)
-		return false
-	}
-	return canonical
 }
 
 var _ graph.ScopedProjectionSequencer = (*Store)(nil)

@@ -1295,7 +1295,11 @@ func (l *CheckoutLifecycle) releaseUnconfiguredBinding(ctx context.Context, bind
 
 // bindDedicatedGraph binds a checkout to the repo prefix its nodes live
 // under. Only the first graph ever admitted to an empty family becomes its
-// primary automatically. A family that still owns independent dedicated
+// primary automatically; batch admissions put default-branch checkouts first
+// (orderDefaultBranchFirst) so that graph is the default branch's when they
+// can. A later graph never takes the role over, whatever its branch: the
+// families listing flags a primary off the default branch and points to
+// set-primary instead. A family that still owns independent dedicated
 // graphs after primary retirement deliberately stays without a primary until
 // an explicit primary selection moves that role.
 func (l *CheckoutLifecycle) bindDedicatedGraph(
@@ -1880,7 +1884,9 @@ func (l *CheckoutLifecycle) ApplyReload(ctx context.Context) (ReloadResult, erro
 		pending[prefix] = true
 		out.Pending++
 	}
-	configured := l.cfgMgr.Global().ReposSnapshot()
+	// A new family's first registration takes its primary, so the checkouts
+	// on the default branch register first.
+	configured := orderDefaultBranchFirst(l.cfgMgr.Global().ReposSnapshot())
 	for i, entry := range configured {
 		if pending[config.ResolvePrefix(entry)] {
 			continue
@@ -2551,7 +2557,8 @@ func worktreeLazyActivationEnv() (value, ok bool) {
 // transition context, not the caller's, so a disconnected request cannot
 // abandon it, and the caller returns its labelled base fallback while the build
 // runs. It reports true when a coordinator is already live or an activation was
-// started, false when the lifecycle is closing or the id is empty.
+// started, false when the lifecycle is closing, a deliberate stop has fenced
+// the checkout (fenceActivation), or the id is empty.
 func (l *CheckoutLifecycle) ActivateCheckout(checkoutID, reason string) bool {
 	if l == nil || checkoutID == "" {
 		return false
@@ -2568,7 +2575,7 @@ func (l *CheckoutLifecycle) ActivateCheckout(checkoutID, reason string) bool {
 	// cold activation spawns a build, and ensureCoordinator's cold path signals
 	// that build once on install. Return semantics are unchanged: true means the
 	// coordinator is live or being brought up, false means the lifecycle is
-	// closing or the id is empty (nudgeCheckout's fallback relies on false).
+	// closing, the checkout is fenced, or the id is empty.
 	started, already := l.beginCheckoutActivation(checkoutID)
 	if already {
 		l.prioritizeCheckout(checkoutID)
@@ -2609,13 +2616,16 @@ func (l *CheckoutLifecycle) prioritizeCheckout(checkoutID string) {
 // beginCheckoutActivation admits one activation. It returns (true, false) when
 // this caller owns the build and has counted it on the start WaitGroup,
 // (false, true) when a coordinator is already up or another activation owns the
-// build, and (false, false) when the lifecycle is closing. The WaitGroup add
+// build, and (false, false) when the lifecycle is closing or a deliberate stop
+// has fenced the checkout (fenceActivation). The fence is read in this critical
+// section, so a stop that sets it under the same lock is never raced by the
+// start it refuses. The WaitGroup add
 // happens under coordMu so Close, which sets coordinatorClosing under the same
 // lock before it waits, can never miss an activation it has to join.
 func (l *CheckoutLifecycle) beginCheckoutActivation(checkoutID string) (started, already bool) {
 	l.coordMu.Lock()
 	defer l.coordMu.Unlock()
-	if l.coordinatorClosing {
+	if l.activationStopLocked(checkoutID) != "" {
 		return false, false
 	}
 	// A park in progress activates the checkout once it has finished.
@@ -2667,7 +2677,7 @@ func (l *CheckoutLifecycle) activateCheckout(ctx context.Context, checkoutID str
 
 // startCheckoutCoordinator re-reads one checkout and brings up its coordinator
 // when it is still a ready automatic checkout with a primary. It reports
-// whether it got as far as ensureCoordinator.
+// whether it got as far as ensureCoordinator and was not refused by a fence.
 func (l *CheckoutLifecycle) startCheckoutCoordinator(ctx context.Context, checkoutID string) bool {
 	if l.catalog == nil {
 		return false
@@ -2688,8 +2698,7 @@ func (l *CheckoutLifecycle) startCheckoutCoordinator(ctx context.Context, checko
 	// which arms the first build. Signalling again here would only re-reset the
 	// coordinator's quiet window and delay that build — the same starvation
 	// ActivateCheckout avoids on a live coordinator.
-	l.ensureCoordinator(ctx, primary.GraphID, checkout)
-	return true
+	return l.ensureCoordinator(ctx, primary.GraphID, checkout) == ""
 }
 
 // awaitPrimary records a checkout whose coordinator could not start because
@@ -2765,6 +2774,12 @@ func (l *CheckoutLifecycle) PrimaryRegistered(prefix string) {
 	}
 }
 
+// coordinatorBuiltBeforeInstall, when set, runs in ensureCoordinator after the
+// coordinator is built and before it is installed. It is a test seam: it holds
+// a start inside the unlocked window a deliberate stop can begin in, which no
+// external caller can hit deterministically.
+var coordinatorBuiltBeforeInstall func(checkoutID string, coordinator *CheckoutCoordinator)
+
 // ensureCoordinator brings up the coordinator for one automatic checkout, or
 // leaves the running one alone.
 //
@@ -2772,9 +2787,16 @@ func (l *CheckoutLifecycle) PrimaryRegistered(prefix string) {
 // prefix, the workspace and project slugs, and the index configuration. The
 // layers compose over the primary's corpus, so a generation stamped with
 // anything else would land beside that corpus instead of over it.
+//
+// A deliberate stop that fences the checkout (fenceActivation), or shutdown,
+// refuses the start: before the build, and again under coordMu at the
+// install, since the build runs unlocked and a primary move can fence the
+// checkout meanwhile. A refused coordinator is closed, not installed, and
+// the stop's reason is returned. A search waiting on the activation reads the
+// same fence, so it answers with that reason.
 func (l *CheckoutLifecycle) ensureCoordinator(
 	ctx context.Context, primaryGraphID string, checkout store_sqlite.Checkout,
-) {
+) (refused string) {
 	nextHead := checkoutHeadIdentity{ref: checkout.HeadRef, commit: checkout.HeadCommit}
 	l.coordMu.Lock()
 	current := l.coordinators[checkout.CheckoutID]
@@ -2792,13 +2814,17 @@ func (l *CheckoutLifecycle) ensureCoordinator(
 			current.Signal("checkout HEAD changed")
 		}
 		l.coordMu.Unlock()
-		return
+		return ""
+	}
+	if stop := l.activationStopLocked(checkout.CheckoutID); stop != "" {
+		l.coordMu.Unlock()
+		return stop
 	}
 	l.coordMu.Unlock()
 	if current != nil {
 		retainText := current.textOwner.incarnation == checkout.Incarnation
 		if !l.stopCheckoutCoordinator(checkout.CheckoutID, "", retainText, current) {
-			return
+			return ""
 		}
 	}
 	coordinator, err := l.buildCoordinator(ctx, primaryGraphID, checkout)
@@ -2813,17 +2839,26 @@ func (l *CheckoutLifecycle) ensureCoordinator(
 		if errors.Is(err, graphview.ErrRepositoryOwnerUnknown) {
 			l.awaitPrimary(primaryGraphID, checkout.CheckoutID)
 		}
-		return
+		return ""
 	}
 	if coordinator == nil {
 		// Not a failure: the primary is bound but has not finished indexing.
 		// Its registration retries this checkout (PrimaryRegistered), so a
 		// restart does not leave it waiting for the janitor's next sweep.
 		l.awaitPrimary(primaryGraphID, checkout.CheckoutID)
-		return
+		return ""
 	}
-	if !l.installCoordinatorAtHead(checkout, coordinator) {
-		return
+	if hook := coordinatorBuiltBeforeInstall; hook != nil {
+		hook(checkout.CheckoutID, coordinator)
+	}
+	installed, stop := l.installFencedCoordinatorAtHead(checkout, coordinator)
+	if stop != "" {
+		l.logger.Debug("checkout lifecycle: a stop refused a coordinator built before it began",
+			zap.String("checkout", checkout.CheckoutID), zap.String("stop", stop))
+		return stop
+	}
+	if !installed {
+		return ""
 	}
 	l.stopAwaitingPrimary(primaryGraphID, checkout.CheckoutID)
 	l.clearCoordinatorStartFailure(checkout.CheckoutID)
@@ -2831,6 +2866,7 @@ func (l *CheckoutLifecycle) ensureCoordinator(
 		coordinator.selectionGitDemand.Store(true)
 	}
 	coordinator.Signal("checkout registered")
+	return ""
 }
 
 // CoordinatorStartFailure is why one checkout has no build loop.
@@ -3480,17 +3516,57 @@ func (l *CheckoutLifecycle) installCoordinatorAtHead(
 	)
 }
 
+// installFencedCoordinatorAtHead is installCoordinatorAtHead for a start that
+// a deliberate stop may have overtaken: under the same lock as the install it
+// refuses a checkout that is fenced or a lifecycle that is closing, closes the
+// coordinator, and returns the stop's reason. A stop's own installs (a primary
+// move's rehome) use installCoordinator, which does not read the fence the
+// stop holds.
+func (l *CheckoutLifecycle) installFencedCoordinatorAtHead(
+	checkout store_sqlite.Checkout, coordinator *CheckoutCoordinator,
+) (installed bool, refused string) {
+	return l.installCoordinatorUnless(
+		checkout.CheckoutID,
+		coordinator,
+		checkoutHeadIdentity{ref: checkout.HeadRef, commit: checkout.HeadCommit},
+		true,
+		l.activationStopLocked,
+	)
+}
+
 func (l *CheckoutLifecycle) installCoordinatorWithHead(
 	checkoutID string,
 	coordinator *CheckoutCoordinator,
 	head checkoutHeadIdentity,
 	rememberHead bool,
 ) bool {
+	installed, _ := l.installCoordinatorUnless(checkoutID, coordinator, head, rememberHead, nil)
+	return installed
+}
+
+// installCoordinatorUnless installs coordinator unless the slot is taken or
+// refuseLocked, read under coordMu, names a reason. Either way the coordinator
+// is closed; refused carries the reason, empty for a lost race.
+func (l *CheckoutLifecycle) installCoordinatorUnless(
+	checkoutID string,
+	coordinator *CheckoutCoordinator,
+	head checkoutHeadIdentity,
+	rememberHead bool,
+	refuseLocked func(checkoutID string) string,
+) (installed bool, refused string) {
 	l.coordMu.Lock()
+	if refuseLocked != nil {
+		if stop := refuseLocked(checkoutID); stop != "" {
+			l.coordMu.Unlock()
+			_ = coordinator.Close()
+			l.oweRetirement(coordinator.DrainRetirements()...)
+			return false, stop
+		}
+	}
 	if _, raced := l.coordinators[checkoutID]; raced {
 		l.coordMu.Unlock()
 		_ = coordinator.Close()
-		return false
+		return false, ""
 	}
 	l.installCheckoutTextRestartLocked(checkoutID, coordinator)
 	l.coordinators[checkoutID] = coordinator
@@ -3511,7 +3587,7 @@ func (l *CheckoutLifecycle) installCoordinatorWithHead(
 	// An install that did not come through an activation (an eager runtime
 	// worktree, a transition) can push the count over the cap too.
 	l.wakeParker()
-	return true
+	return true, ""
 }
 
 // dropCoordinator stops a coordinator while its checkout and route may
@@ -4756,7 +4832,9 @@ func (l *CheckoutLifecycle) Seed(ctx context.Context) error {
 	var recordErrs []error
 	seeded := map[string]string{}
 	if l.cfgMgr != nil {
-		for _, entry := range l.mi.ResolveConfiguredRepos(ctx, l.cfgMgr.Global().ReposSnapshot()) {
+		// Prefixes are settled in configuration order first; only the order
+		// the checkouts are recorded in prefers the default branch.
+		for _, entry := range orderDefaultBranchFirst(l.mi.ResolveConfiguredRepos(ctx, l.cfgMgr.Global().ReposSnapshot())) {
 			abs, err := filepath.Abs(entry.Path)
 			if err != nil {
 				abs = entry.Path

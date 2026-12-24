@@ -45,7 +45,7 @@ var extractorVersions = map[string]int{
 	"rust":       14,                                     // re-resolve Rust calls without the workspace name-only fallback
 	"vbnet":      2,                                      // re-resolve so implements edges guessed from method names are dropped; only declared ones are kept
 	"scala":      4,                                      // tree-sitter-scala v0.26.15 parses `val a, List(b) = …` as one val_definition instead of an ERROR (was: HTTP client consumers record host/external metadata and skip unresolved dynamic root calls; explicitly instantiated generic calls emit call edges)
-	"python":     7,                                      // parameter annotations record shadowing and imported qualifiers (was: HTTP client consumers record host/external metadata from URL literals and same-file constants, keep interpolated path parameters, and skip unresolved dynamic root calls; os.environ.get / os.getenv reads that handle an unset var on the spot (or, ==, in, is) count as defaulted; optional env-var consumer reads record has_default and cover os.environ.get / single quotes; each name in `from X import a, b` gets its own imports edge, so import lines reach find_usages and rename; decorated functions carry decorated_from_line so a route on a decorator line attributes to its handler)
+	"python":     8,                                      // leading underscores don't hide class names, so `_Entry(...)` and `_Entry` annotations emit type edges (was: parameter annotations record shadowing and imported qualifiers; HTTP client consumers record host/external metadata from URL literals and same-file constants, keep interpolated path parameters, and skip unresolved dynamic root calls; os.environ.get / os.getenv reads that handle an unset var on the spot (or, ==, in, is) count as defaulted; optional env-var consumer reads record has_default and cover os.environ.get / single quotes; each name in `from X import a, b` gets its own imports edge, so import lines reach find_usages and rename; decorated functions carry decorated_from_line so a route on a decorator line attributes to its handler)
 	"go":         15,                                     // parameter types retain package, imported qualifier and receiver generic evidence (was: method signatures preserve the receiver as written, without an extra pair of parentheses; a method whose receiver type is parenthesized (`func (t *(T)) M()`) gets the same ID and receiver as the plain form; one-line Go types (`type Status string`) no longer carry the next struct's fields as their contract shape, and a type in a grouped `type ( ... )` block spans only its own spec; HTTP consumers record host/external metadata and skip unresolved dynamic root calls; re-derive go-types output: constants of an iota block map to their enum-member nodes, so their uses are linked; a method's named receiver and named results get their own nodes; a function-local var x is no package variable; grouped package-level var ( ... ) blocks emit a variable node per name; re-derive go-types output: one call/reference edge per use line, nested modules of the main build loaded; implements confirmed only for verified pairs, owner-qualified external field nodes, no external nodes for in-repo replace targets)
 	"cpp":        5,                                      // Unreal reflection/export macros and delegates, multi-base export heads, a definition replaces its forward declaration (was: explicit C++ dispatch for .C and .H)
 	"thrift":     2,                                      // fallback namespace selection orders scopes instead of depending on map iteration
@@ -61,6 +61,7 @@ var extractorVersions = map[string]int{
 	"sql":        2,                                      // dollar-quoted bodies are blanked before parsing so a plpgsql body the grammar cannot read no longer drops its CREATE FUNCTION; CREATE PROCEDURE is indexed
 	"nelua":      1,                                      // initial Tree-sitter extractor
 	"julia":      3,                                      // callee and macro decoding from CST children (chained/parametric callees, Base.@time, Base.:(==)), macro/operator exports, member_of for module consts and nested modules, @doc and public metadata (was: bespoke tree-sitter extractor replaced the regex extractor)
+	"ocaml":      2,                                      // function applications emit calls edges: extractCalls matched an "application" node the bundled grammar never produces, so no OCaml function had any (was: unversioned, the implicit baseline 1)
 	"javascript": 8,                                      // Vue SFC default-import value/JSX reference capture, lexical Pinia store action binding and in-place EdgeCalls upgrade, ParseChecked verdict (was: HTTP consumers record host/external metadata and skip unresolved dynamic root calls; optional env-var consumer reads record has_default for ?? / || fallbacks; known constructor receivers encode into unresolved To so same-line Buffer.from/Array.from survive staging; module export lists, CommonJS exports, require-bound locals and lexical shadowing for exact call binding)
 	"typescript": 15,                                     // parameter annotations record optionality, wrapped types and shadowing (was: Vue SFC default-import value/JSX reference capture, lexical Pinia store action binding and in-place EdgeCalls upgrade; HTTP consumers record host/external metadata and skip unresolved dynamic root calls; an exported class with @Component is detected as an Angular component; optional env-var consumer reads record has_default for ?? / || fallbacks; gRPC import detection is limited to TS/JS files and picks the TSX grammar for any-case .tsx; a comment between a decorator and its class member no longer drops the decorator; decorated methods carry decorated_from_line so a route on a decorator line attributes to its handler; known constructor receivers encode into unresolved To; named-import/unshadowed-global evidence for .static builtins; same export and shadowing evidence as JavaScript, plus ambient function declarations)
 	"vue":        4,                                      // embedded TypeScript parameter evidence and optionality (was: embedded script parse-check verdict propagation, <script lang="tsx"> TSX grammar routing, and <script setup> Pinia/Vue-import reference extraction; embedded JS/TS export bindings (normal script) and shared script-tag parsing)
@@ -96,11 +97,11 @@ var extractorVersions = map[string]int{
 // provider such as go-types confirms or adds on top of the parsed rows —
 // those stored rows are the stale part: an index whose stored version for the
 // language is below the entry restates each of its files, dropping that
-// output, and queues them for semantic enrichment, which writes the current
-// output. Record the language's new version here in the same change that
-// raises it in extractorVersions.
+// output, and owes the whole-repository semantic pass, which writes the
+// current output. Record the language's new version here in the same change
+// that raises it in extractorVersions.
 var extractorRestateVersions = map[string]int{
-	"go":   12, // contract shapes of one-line Go types are no longer taken from the next struct; grouped type specs keep their own lines
+	"go":   15, // drop stored calls and argument links of older resolver rules; links an earlier upgrade left without their go-types mark are checked again
 	"rust": 14, // drop previously stored calls to unrelated same-named methods
 }
 
@@ -166,6 +167,8 @@ var extractorSaltExtLang = map[string]string{
 	".sh":     "bash",
 	".bash":   "bash",
 	".jl":     "julia",
+	".ml":     "ocaml",
+	".mli":    "ocaml",
 	".sql":    "sql",
 	".md":     "markdown",
 	".mdx":    "markdown",

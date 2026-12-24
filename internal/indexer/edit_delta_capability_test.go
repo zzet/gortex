@@ -56,6 +56,7 @@ var editDeltaAbsentCapabilities = map[string]string{
 	"anonymous{ReindexEdgesApplied}":                 "batch-drop receipt for persistent stores; DeltaWriter applies its reindexes locally and unconditionally through ReindexEdges",
 	"anonymous{ReindexEdgesTryApplied}":              "bounded-wait batch-drop receipt for persistent stores; DeltaWriter applies its reindexes locally and unconditionally through ReindexEdges",
 	"anonymous{ReindexUnresolvedEdgeTargetsApplied}": "batch-drop receipt for persistent stores implementing graph.UnresolvedEdgeTargetBatchReindexer; DeltaWriter omits that optional capability so callers fall back to ReindexEdges locally and unconditionally",
+	"anonymous{RefusedRebinds}":                      "count of rebind batches a persistent store dropped because its writer was contended; DeltaWriter applies its reindexes locally and unconditionally, so it drops none",
 	"anonymous{AddBatchChecked}":                     "checked durable publication: DeltaWriter stages non-failing writes in its local work graph through AddBatch; its owner checks final layer publication, and forwarding this capability would bypass the delta",
 	"anonymous{WriteMark}":                           "process/store write telemetry, not a graph capability: the per-save indexer and resolver receive the underlying store handle's sampler explicitly; a MultiIndexer without this optional sampler falls back to process-wide counters",
 
@@ -161,6 +162,7 @@ var editDeltaAbsentCapabilities = map[string]string{
 	"graph.LightEdgeSequencer":                             "read accelerator: without it the caller takes the Store/Reader form, which DeltaWriter answers through the composed view (a cost, not a different answer)",
 	"graph.MemberMethodsByType":                            "read accelerator: without it the caller takes the Store/Reader form, which DeltaWriter answers through the composed view (a cost, not a different answer)",
 	"graph.NamedLanguageNodeSequencer":                     "read accelerator: without it the caller takes the Store/Reader form, which DeltaWriter answers through the composed view (a cost, not a different answer)",
+	"graph.LanguageKindNodesReader":                        "read accelerator: without it nodesByKindsInLanguage filters the kind scan by language, which DeltaWriter answers through the composed view (a cost, not a different answer)",
 	"graph.NamesExcludingKindsFinder":                      "read accelerator: without it the caller takes the Store/Reader form, which DeltaWriter answers through the composed view (a cost, not a different answer)",
 	"graph.NodeIDNamesByKindsSequencer":                    "read accelerator: without it the caller takes the Store/Reader form, which DeltaWriter answers through the composed view (a cost, not a different answer)",
 	"graph.NodeIDsByKinds":                                 "read accelerator: without it the caller takes the Store/Reader form, which DeltaWriter answers through the composed view (a cost, not a different answer)",

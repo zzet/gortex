@@ -4,7 +4,6 @@ import (
 	"fmt"
 	"regexp"
 	"sort"
-	"strconv"
 	"strings"
 
 	"github.com/zzet/gortex/internal/parser"
@@ -799,17 +798,14 @@ func (h *HTTPExtractor) extract(
 				}
 			}
 
-			// Inline arrow/function route handlers (Express/Fastify/Koa) have
-			// no named symbol to bind. The JS/TS extractor materialises a
-			// synthetic handler node anchored to the route call line and
-			// attributes the handler body's application calls to it; anchor the
-			// route Contract's SymbolID to that node so the route connects
-			// through the anonymous handler to the services it invokes.
-			if symbolID == "" && pat.role == RoleProvider &&
-				(lang == "typescript" || lang == "javascript") &&
-				strings.Contains(lines[lineNum-1], "=>") {
-				symbolID = filePath + "::express-handler@" + strconv.Itoa(lineNum)
-			}
+			// An inline route handler (Express/Fastify/Koa) has no name to
+			// bind. The JS/TS extractor gives it a handler node on the line of
+			// the route call, which findEnclosingSymbol above has found when
+			// there is one. Do not build its ID here: these patterns match
+			// text, so they also match a route in a comment, which has no such
+			// node, and one record whose owner does not exist fails the
+			// contract analysis of the whole workspace. Without a handler node
+			// the route belongs to its file.
 
 			// Backend frameworks (Laravel / Rails / Spring / JAX-RS / ASP.NET)
 			// bind the controller action the route dispatches to: same-file for

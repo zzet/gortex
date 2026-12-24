@@ -216,11 +216,14 @@ func gitConfigFiles(gitRoot string) []string {
 	dotGit := filepath.Join(gitRoot, ".git")
 	if info, err := os.Lstat(dotGit); err == nil && info.Mode().IsRegular() {
 		if target, ok := readGitDirPointerFile(dotGit); ok {
-			out = append(out, filepath.Join(target, "config"))
-			// config.worktree exists only for a linked worktree, which is
-			// exactly what a commondir file marks.
-			if _, ok := readCommonDirFile(target); ok {
+			// A linked worktree shares the repository config in the common
+			// dir, with its own config.worktree layered on top. A submodule's
+			// .git file has no commondir and keeps its config in target.
+			if common, ok := readCommonDirFile(target); ok {
+				out = append(out, filepath.Join(common, "config"))
 				out = append(out, filepath.Join(target, "config.worktree"))
+			} else {
+				out = append(out, filepath.Join(target, "config"))
 			}
 			return out
 		}

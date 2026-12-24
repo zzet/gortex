@@ -142,6 +142,7 @@ func (s *Store) ReindexUnresolvedEdgeTargets(batch []graph.UnresolvedEdgeTargetR
 func (s *Store) ReindexUnresolvedEdgeTargetsApplied(batch []graph.UnresolvedEdgeTargetReindex) bool {
 	if _, err := s.reindexUnresolvedEdgeTargetsOriented(batch); err != nil {
 		if errors.Is(err, errReindexWriterGateContended) {
+			s.refusedRebinds.Add(1)
 			log.Printf("store_sqlite: unresolved target writer gate contended, dropping %d rebind(s) — a later resolve pass rebinds them: %v", len(batch), err)
 			return false
 		}
@@ -160,10 +161,7 @@ func (s *Store) reindexUnresolvedEdgeTargetsOriented(
 		return stats, err
 	}
 
-	gateCtx, cancelGate := context.WithTimeout(context.Background(), s.sqliteBusyRetryWindow())
-	gateErr := s.writeMu.LockContext(gateCtx)
-	cancelGate()
-	if gateErr != nil {
+	if gateErr := s.writeMu.lockWithin(s.sqliteBusyRetryWindow(), true); gateErr != nil {
 		return stats, fmt.Errorf("%w: %w", errReindexWriterGateContended, gateErr)
 	}
 	defer s.writeMu.Unlock()

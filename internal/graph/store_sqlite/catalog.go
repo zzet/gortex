@@ -125,6 +125,11 @@ func (c *Catalog) withTx(ctx context.Context, fn func(tx *sql.Tx) error) error {
 		return err
 	}
 	defer c.store.writeMu.Unlock()
+	return c.txLocked(ctx, fn)
+}
+
+// txLocked is withTx for a caller that already holds the mutation gate.
+func (c *Catalog) txLocked(ctx context.Context, fn func(tx *sql.Tx) error) error {
 	tx, err := c.store.beginWriteContext(ctx)
 	if err != nil {
 		return err

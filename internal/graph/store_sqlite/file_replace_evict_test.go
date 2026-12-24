@@ -107,6 +107,8 @@ func TestReplaceFilesEqualsRewrite(t *testing.T) {
 			[]*graph.Edge{incoming}, storedDetached, 9, 0},
 		{"detached and unchanged", storedNodes, append(append([]*graph.Edge{}, storedEdges...), incoming, detached("unresolved::X", "a.go", 4)),
 			[]*graph.Edge{incoming}, []*graph.Edge{detached("unresolved::X", "a.go", 4)}, 8, 2},
+		{"dataflow between other files", storedNodes, append(append([]*graph.Edge{}, storedEdges...), incoming, detached("a.go::A", "a.go", 5), detached("a.go::A", "b.go::B", 6)),
+			[]*graph.Edge{incoming}, []*graph.Edge{detached("a.go::A", "a.go", 3), detached("a.go::A", "a.go::A", 4), detached("a.go::A", "b.go::B", 6)}, 9, 0},
 		{"call added before kept ones", storedNodes, append([]*graph.Edge{storedEdges[0], call("B", "b.go::C", 1), storedEdges[1], storedEdges[2], call("B", "unresolved::X", 3)}, append(append([]*graph.Edge{}, storedEdges[3:]...), incoming)...),
 			[]*graph.Edge{incoming}, nil, 7, 0},
 		{"call removed at the end and added at the start", storedNodes, append([]*graph.Edge{storedEdges[0], call("B", "unresolved::X", 1), storedEdges[1], storedEdges[2]}, append(append([]*graph.Edge{}, storedEdges[4:]...), incoming)...),
@@ -206,6 +208,62 @@ func TestReplaceFilesReceiptOfAnotherFilesEdge(t *testing.T) {
 			require.True(t, receipt.Complete, receipt.IncompleteReason)
 			require.Equal(t, tc.want, receipt.UnresolvedFiles)
 			require.Equal(t, []string{"a.go", "b.go"}, receipt.ChangedFiles)
+		})
+	}
+}
+
+// The links the git history gives a file are about its path. A replacement
+// leaves them where they are, in both directions and without naming the files
+// at their other ends as changed. They go with a file that does not come back.
+func TestReplaceFilesKeepsTheLinksOfTheGitHistory(t *testing.T) {
+	var nodes []*graph.Node
+	var edges []*graph.Edge
+	paths := []string{"a.go", "b.go", "c.go"}
+	for _, path := range paths {
+		nodes = append(nodes, &graph.Node{ID: path, Kind: graph.KindFile, Name: path, FilePath: path, Language: "go"},
+			&graph.Node{ID: path + "::F", Kind: graph.KindFunction, Name: "F", FilePath: path, Language: "go"})
+		edges = append(edges, &graph.Edge{From: path, To: path + "::F", Kind: graph.EdgeDefines, FilePath: path, Line: 1})
+		for _, other := range paths {
+			if other != path {
+				edges = append(edges, &graph.Edge{From: path, To: other, Kind: graph.EdgeCoChange, FilePath: path,
+					Confidence: 0.5, Meta: map[string]any{"count": 2, "score": 0.5}})
+			}
+		}
+	}
+	for name, tc := range map[string]struct {
+		replaced, back []string
+		links          int
+	}{
+		"one file":         {[]string{"b.go"}, []string{"b.go"}, 6},
+		"two linked files": {[]string{"a.go", "b.go"}, []string{"a.go", "b.go"}, 6},
+		"one of them gone": {[]string{"a.go", "b.go"}, []string{"a.go"}, 2},
+	} {
+		t.Run(name, func(t *testing.T) {
+			s, err := Open(filepath.Join(t.TempDir(), "g.sqlite"))
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = s.Close() })
+			s.AddBatch(nodes, edges)
+			const links = `edges WHERE kind = 'co_change'`
+			before := tableRows(t, s.db, "*", links)
+			next := FileReplacement{Paths: tc.replaced}
+			for _, n := range nodes {
+				if slices.Contains(tc.back, n.FilePath) {
+					next.Nodes = append(next.Nodes, n)
+				}
+			}
+			for _, e := range edges {
+				if e.Kind == graph.EdgeDefines && slices.Contains(tc.back, e.FilePath) {
+					next.Edges = append(next.Edges, e)
+				}
+			}
+			token := s.BeginMutationReceipt()
+			_, err = s.ReplaceFiles(next)
+			require.NoError(t, err)
+			receipt := s.EndMutationReceipt(token)
+			require.Subset(t, tc.replaced, receipt.ChangedFiles)
+			after := tableRows(t, s.db, "*", links)
+			require.Len(t, after, tc.links)
+			require.Subset(t, before, after)
 		})
 	}
 }

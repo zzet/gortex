@@ -13,6 +13,8 @@ import (
 
 	mcplib "github.com/mark3labs/mcp-go/mcp"
 	"github.com/stretchr/testify/require"
+
+	"github.com/zzet/gortex/internal/platform"
 )
 
 func TestBatchEvidenceVersionNegotiation(t *testing.T) {
@@ -105,7 +107,7 @@ func testOriginalWorktreeCommit(t *testing.T, version string) {
 		require.NoError(t, err)
 		require.Equal(t, digestBatchBytes(after), file.Post)
 	}
-	manifest, err := os.ReadFile(batchManifestPath("written"))
+	manifest, err := platform.ReadFile(batchManifestPath("written"))
 	require.NoError(t, err)
 	require.NotContains(t, string(manifest), "package repo")
 	require.NotContains(t, viewResultText(t, result), "package repo")

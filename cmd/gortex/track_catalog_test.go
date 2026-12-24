@@ -25,6 +25,7 @@ import (
 	"github.com/zzet/gortex/internal/pathkey"
 	"github.com/zzet/gortex/internal/query"
 	"github.com/zzet/gortex/internal/testenv"
+	"github.com/zzet/gortex/internal/textsafe"
 )
 
 func startCatalogTrackDaemon(t *testing.T, entries, loaded []config.RepoEntry) (*config.ConfigManager, *indexer.MultiIndexer) {
@@ -63,7 +64,7 @@ func startCatalogTrackDaemonWithLogger(t *testing.T, entries, loaded []config.Re
 		require.NoError(t, err)
 		require.NoError(t, result.CatalogErr)
 	}
-	srv := gortexmcp.NewServer(query.NewEngine(store), store, idx, nil, logger, nil, gortexmcp.MultiRepoOptions{MultiIndexer: mi, ConfigManager: cm})
+	srv := gortexmcp.NewServer(query.NewEngine(store), store, idx, nil, logger, nil, gortexmcp.MultiRepoOptions{MultiIndexer: mi, ConfigManager: cm, CheckoutLifecycle: lc})
 	d := daemon.New(socket, "test", logger)
 	d.Controller = &realController{graph: store, multiIndexer: mi, configManager: cm, lifecycle: lc, logger: logger}
 	d.MCPDispatcher = newMCPDispatcher(srv, mi, logger)
@@ -87,7 +88,7 @@ func startCatalogTrackDaemonWithLogger(t *testing.T, entries, loaded []config.Re
 	return cm, mi
 }
 
-func TestRunTrackConfiguredNameChangeRequiresConfigEdit(t *testing.T) {
+func TestRunTrackConfiguredNameChangeIsRefused(t *testing.T) {
 	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
 	t.Setenv("GORTEX_DAEMON_SOCKET", filepath.Join(t.TempDir(), "absent.sock"))
 	root := pathkey.CanonicalExistingRoot(t.TempDir())
@@ -110,8 +111,10 @@ func TestRunTrackConfiguredNameChangeRequiresConfigEdit(t *testing.T) {
 	cmd.SetErr(&bytes.Buffer{})
 	err = runTrack(cmd, []string{root})
 	require.Error(t, err)
-	assert.Contains(t, err.Error(), "global config")
-	assert.Contains(t, err.Error(), "name:")
+	arg := textsafe.ShellArg(root, "<path>")
+	assert.Contains(t, err.Error(), "and keeps that name")
+	assert.Contains(t, err.Error(), "`gortex untrack "+arg+" --confirm`, then `gortex track --name other-src "+arg+"`")
+	assert.NotContains(t, err.Error(), "global config", "a new name in the entry breaks requests after a restart")
 	reloaded, err := config.LoadGlobal()
 	require.NoError(t, err)
 	assert.Empty(t, reloaded.Repos[0].Name, "refusal must not pretend to persist a new name")
@@ -210,6 +213,78 @@ func TestRunTrackCatalogUsesDaemonWorktreeName(t *testing.T) {
 	}
 }
 
+// A finished untrack leaves neither a config entry nor a loaded root. Repeating
+// it must say so and succeed, by path and by prefix, wherever it runs from. A
+// tracked repository around the target makes no difference.
+func TestRunUntrackRepeatIsNotTracked(t *testing.T) {
+	for _, nested := range []bool{false, true} {
+		t.Run(map[bool]string{false: "separate", true: "nested"}[nested], func(t *testing.T) {
+			t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+			kept := pathkey.CanonicalExistingRoot(t.TempDir())
+			gone := pathkey.CanonicalExistingRoot(t.TempDir())
+			outside := t.TempDir()
+			if nested {
+				gone = filepath.Join(kept, "gone")
+			}
+			gitInitRepo(t, kept)
+			gitInitRepo(t, gone)
+			entries := []config.RepoEntry{{Path: gone, Name: "old"}, {Path: kept, Name: "kept"}}
+			cm, mi := startCatalogTrackDaemon(t, entries, entries)
+			untrackConfirm = true
+			t.Cleanup(func() { untrackConfirm = false })
+			var output bytes.Buffer
+			cmd := &cobra.Command{}
+			cmd.SetOut(&output)
+			cmd.SetErr(&output)
+
+			require.NoError(t, runUntrack(cmd, []string{gone}))
+			require.Contains(t, output.String(), "via daemon")
+			require.Eventually(t, func() bool {
+				return cm.Global().FindRepoByPath(gone) == nil && mi.GetMetadata("old") == nil
+			}, 10*time.Second, 10*time.Millisecond, "the cleanup must finish and remove the config entry")
+			before, err := os.ReadFile(config.DefaultGlobalConfigPath())
+			require.NoError(t, err)
+			for _, dir := range []string{outside, kept} {
+				t.Chdir(dir)
+				for _, target := range []string{gone, "old"} {
+					output.Reset()
+					require.NoError(t, runUntrack(cmd, []string{target}), "%s from %s", target, dir)
+					assert.Equal(t, "[gortex] "+target+" is not tracked; nothing was removed\n", output.String())
+				}
+			}
+			after, err := os.ReadFile(config.DefaultGlobalConfigPath())
+			require.NoError(t, err)
+			assert.Equal(t, before, after)
+			assert.NotNil(t, mi.GetMetadata("kept"))
+		})
+	}
+}
+
+// A tracked prefix must not be reported as untracked because the command runs
+// outside every tracked repository, or because its repository is not loaded.
+func TestRunUntrackPrefixOfTrackedRepository(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	loaded, skipped := pathkey.CanonicalExistingRoot(t.TempDir()), pathkey.CanonicalExistingRoot(t.TempDir())
+	outside := t.TempDir()
+	entries := []config.RepoEntry{{Path: loaded, Name: "loaded"}, {Path: skipped, Name: "skipped"}}
+	cm, mi := startCatalogTrackDaemon(t, entries, entries[:1])
+	untrackConfirm = true
+	t.Cleanup(func() { untrackConfirm = false })
+	var output bytes.Buffer
+	cmd := &cobra.Command{}
+	cmd.SetOut(&output)
+	cmd.SetErr(&output)
+
+	for _, dir := range []string{loaded, outside} {
+		t.Chdir(dir)
+		require.ErrorContains(t, runUntrack(cmd, []string{"skipped"}), "untrack it by its path: "+skipped, "from %s", dir)
+	}
+	require.NotNil(t, cm.Global().FindRepoByPath(skipped))
+	require.NoError(t, runUntrack(cmd, []string{"loaded"}))
+	assert.Contains(t, output.String(), "[gortex] untracked loaded (via daemon)")
+	assert.Nil(t, mi.GetMetadata("loaded"))
+}
+
 func TestTrackPrefixCollisionSilencesUsage(t *testing.T) {
 	assert.True(t, trackCmd.SilenceUsage)
 }
@@ -255,8 +330,9 @@ func TestUntrackConfiguredRootNeedsLoadedProof(t *testing.T) {
 	require.NoError(t, client.Close())
 	cmd := &cobra.Command{}
 	cmd.SetErr(&bytes.Buffer{})
-	err = runUntrack(cmd, []string{root})
-	require.ErrorContains(t, err, "cannot verify loaded roots")
+	for _, target := range []string{root, t.TempDir()} {
+		require.ErrorContains(t, runUntrack(cmd, []string{target}), "cannot verify loaded roots")
+	}
 	after, err := os.ReadFile(gc.ConfigPath())
 	require.NoError(t, err)
 	assert.Equal(t, before, after, "unknown loaded state must not bypass untrack preview")
@@ -282,7 +358,7 @@ func TestRunTrackConfiguredUnloadedKeepsName(t *testing.T) {
 	assert.Equal(t, "mylib", gc.FindRepoByPath(root).Name)
 }
 
-func TestControllerTrackConfiguredNameChangeRequiresConfigEdit(t *testing.T) {
+func TestControllerTrackConfiguredNameChangeIsRefused(t *testing.T) {
 	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
 	root := pathkey.CanonicalExistingRoot(t.TempDir())
 	entries := []config.RepoEntry{{Path: root, Name: "src"}}
@@ -292,7 +368,7 @@ func TestControllerTrackConfiguredNameChangeRequiresConfigEdit(t *testing.T) {
 	t.Cleanup(func() { require.NoError(t, lc.Close()) })
 	c := &realController{multiIndexer: mi, configManager: cm, lifecycle: lc, logger: zap.NewNop()}
 	_, err = c.Track(t.Context(), daemon.TrackParams{Path: root, Name: "other-src"})
-	require.ErrorContains(t, err, "already configured; set name: other-src")
+	require.ErrorContains(t, err, "gortex track --name other-src")
 	assert.Empty(t, mi.AllMetadata(), "refusal must precede indexing")
 	assert.Equal(t, "src", cm.Global().FindRepoByPath(root).Name)
 }

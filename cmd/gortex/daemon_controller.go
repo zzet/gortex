@@ -1283,6 +1283,10 @@ func (c *realController) status(ctx context.Context, waitForAggregate bool) (dae
 	if mw := c.watcher(); mw != nil {
 		applyWatcherStatus(&resp, mw.RepoWatchStatuses())
 	}
+	removing := c.lifecycle.RepositoriesBeingRemoved()
+	for i := range resp.TrackedRepos {
+		resp.TrackedRepos[i].Removing = removing[resp.TrackedRepos[i].Prefix]
+	}
 	if c.multiIndexer != nil {
 		resp.RepositoryLanes = c.multiIndexer.RepositoryLanes()
 		topology := c.multiIndexer.ReachTopology()
@@ -2443,6 +2447,12 @@ func probeSymbolCandidate(n *graph.Node, repo string) bool {
 		return false
 	}
 	if n.Kind == graph.KindFile || n.Kind == graph.KindImport {
+		return false
+	}
+	// A synthetic node (a decorator's shared annotation node, an external
+	// call terminal) defines nothing: `@dataclass` must not make a grep for
+	// "dataclass" look like a search for indexed source.
+	if synthetic, _ := n.Meta["synthetic"].(bool); synthetic {
 		return false
 	}
 	if repo != "" && n.RepoPrefix != repo {

@@ -4,6 +4,7 @@ package indexer
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"path/filepath"
@@ -1904,13 +1905,15 @@ func TestCommitBuildRemovalExpiryAndOrphanRecovery(t *testing.T) {
 	})
 }
 
-func TestCommitBuildWALPressureStaysSeparateFromPrioritySuspension(t *testing.T) {
+// newWithdrawalPressureFixture is a worktree whose commit layer has > 512
+// context edges, so its on-disk withdrawal spans at least two bounded 512-unit
+// slices, over a store whose log starts well below its mark of 8 MiB. The
+// second connection is for the reader that pins the log and the writes that
+// fill it, into wal_pin_test.
+func newWithdrawalPressureFixture(t *testing.T) (*commitResumeFixture, *sql.DB) {
+	t.Helper()
 	t.Setenv("GORTEX_SQLITE_WAL_RECLAIM_MB", "8")
 	t.Setenv("GORTEX_SHADOW_MAX_FILES", "0")
-
-	// Build a tree with > 512 context edges so on-disk withdrawal spans at least
-	// two bounded 512-unit slices: slice 1 yields on the background turn, and
-	// slice 2 runs on the interactive resumed turn where WAL pressure triggers.
 	baseTree := map[string]string{
 		"go.mod":  "module example.com/walresume\n\ngo 1.22\n",
 		"core.go": "package fixture\nfunc Pivot() int { return 1 }\n",
@@ -1931,15 +1934,332 @@ func TestCommitBuildWALPressureStaysSeparateFromPrioritySuspension(t *testing.T)
 	builderGit(t, f.worktree, "add", "-A")
 	builderGit(t, f.worktree, "commit", "-m", "scale target")
 
-	raw := parityOpenRaw(t, f.store)
-	_, err := raw.Exec("PRAGMA busy_timeout = 5000")
+	raw, err := sql.Open("sqlite", f.store.Path()+"?_pragma=busy_timeout(5000)")
 	require.NoError(t, err)
+	t.Cleanup(func() { _ = raw.Close() })
 	_, err = raw.Exec("CREATE TABLE wal_pin_test(payload BLOB)")
 	require.NoError(t, err)
-	// Truncate fixture-setup WAL so Step 1 starts well below the 8 MB mark.
 	_, err = raw.Exec("PRAGMA wal_checkpoint(TRUNCATE)")
 	require.NoError(t, err)
+	return f, raw
+}
 
+// pinnedLog is a log that is over its mark from the first slice of a withdrawal
+// on. A reader keeps it there until unpin. wroteOn gets the time of the next
+// slice. generation is the one that is built.
+type pinnedLog struct {
+	unpin      func()
+	wroteOn    chan time.Time
+	generation int64
+}
+
+// pinLogAfterFirstSlice pins the log in the next withdrawal of c and then calls
+// pinned, which must not block.
+func pinLogAfterFirstSlice(t *testing.T, c *CheckoutCoordinator, raw *sql.DB, pinned func(p *pinnedLog)) {
+	t.Helper()
+	p := &pinnedLog{wroteOn: make(chan time.Time, 1)}
+	var written atomic.Int32
+	c.builder.withdrawalCommitted = func(h *store_sqlite.Store) error {
+		if n := written.Add(1); n > 1 {
+			if n == 2 {
+				p.wroteOn <- time.Now()
+			}
+			return nil
+		}
+		reader, err := raw.BeginTx(context.Background(), nil)
+		if err != nil {
+			return err
+		}
+		p.unpin, p.generation = func() { _ = reader.Rollback() }, h.ViewGeneration()
+		t.Cleanup(p.unpin)
+		var rows int
+		if err := reader.QueryRow("SELECT count(*) FROM wal_pin_test").Scan(&rows); err != nil {
+			return err
+		}
+		if _, err := raw.Exec("INSERT INTO wal_pin_test VALUES (zeroblob(9 << 20))"); err != nil {
+			return err
+		}
+		if h.RefreshWALReady() {
+			return errors.New("pinned WAL did not exceed threshold")
+		}
+		pinned(p)
+		return nil
+	}
+}
+
+// askedInWait is a request that came a second into the wait for the log, and
+// its answer, for which it waits up to ten seconds.
+type askedInWait struct {
+	log *pinnedLog
+	at  time.Time
+	err error
+}
+
+func (p *pinnedLog) askInWait(ask func(ctx context.Context) error) <-chan askedInWait {
+	got := make(chan askedInWait, 1)
+	go func() {
+		time.Sleep(time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		a := askedInWait{log: p, at: time.Now()}
+		a.err = ask(ctx)
+		got <- a
+	}()
+	return got
+}
+
+// requireEndedWait checks, once the build has ended, that it waited for the log
+// until the request came, and wrote on a moment later.
+func (a askedInWait) requireEndedWait(t *testing.T) {
+	t.Helper()
+	select {
+	case at := <-a.log.wroteOn:
+		after := at.Sub(a.at)
+		t.Logf("the build wrote on %s after the request", after)
+		require.Positive(t, after, "the build did not wait for the log")
+		require.Less(t, after, 2*time.Second, "the request did not end the wait")
+	default:
+		t.Fatal("the build was given up")
+	}
+}
+
+// askForLane is what a save of another worktree needs: its interactive build
+// queues for the lane.
+func (f *commitResumeFixture) askForLane(ctx context.Context) error {
+	release, err := f.gate.Acquire(ctx, ViewBuildInteractive)
+	if err == nil {
+		release()
+	}
+	return err
+}
+
+// askForQueuedLane is what a ticket or a text search needs of a worktree whose
+// background build already queues for the lane.
+func (f *commitResumeFixture) askForQueuedLane(ctx context.Context) error {
+	other := &CheckoutCoordinator{gate: f.gate}
+	got := make(chan error, 1)
+	go func() {
+		release, err := f.gate.Acquire(f.gate.withAttempt(ctx, "poll", "other", other.selectionRequests()), ViewBuildBackground)
+		if err == nil {
+			release()
+		}
+		got <- err
+	}()
+	for f.gate.Stats().BackgroundQueued == 0 && ctx.Err() == nil {
+		time.Sleep(time.Millisecond)
+	}
+	other.prioritizeSelection("refresh_ticket")
+	return <-got
+}
+
+// The withdrawal at the end of a background commit build writes in slices, and
+// each needs headroom in the log. Copying the log can take longer than the half
+// second their waits share, and the refusal threw the whole build away. It now
+// waits as long as a startup reconcile, unless a save needs the end of the build.
+func TestBackgroundCommitBuildWaitsForTheLog(t *testing.T) {
+	start := func(t *testing.T) (*commitResumeFixture, *CheckoutCoordinator, *sql.DB) {
+		t.Helper()
+		f, raw := newWithdrawalPressureFixture(t)
+		return f, f.newCoordinator(t, CheckoutCoordinatorConfig{Debounce: time.Hour, PollInterval: -1}), raw
+	}
+
+	t.Run("and publishes what it has built", func(t *testing.T) {
+		f, c, raw := start(t)
+		pinLogAfterFirstSlice(t, c, raw, func(p *pinnedLog) { time.AfterFunc(1500*time.Millisecond, p.unpin) })
+		out := runOneBackgroundCycle(t, c)
+		require.NoError(t, out.Err)
+		require.True(t, out.CommitBuilt, "%+v", out)
+		built := commitGenerationsForCheckout(t, f.catalog, f.checkoutID)
+		require.Len(t, built, 1)
+		require.Equal(t, built[0].GenerationID, f.route().CommitGenerationID)
+	})
+
+	t.Run("and gives the lane to a save", func(t *testing.T) {
+		f, c, raw := start(t)
+		var got <-chan askedInWait
+		pinLogAfterFirstSlice(t, c, raw, func(p *pinnedLog) { got = p.askInWait(f.askForLane) })
+		out := runOneBackgroundCycle(t, c)
+		require.NoError(t, out.Err)
+		require.Equal(t, laneYieldedToInteractive, out.YieldedTo, "%+v", out)
+		save := <-got
+		require.NoError(t, save.err, "the save waited for the log")
+		c.mu.Lock()
+		require.NotNil(t, c.suspendedCommit)
+		suspended := c.suspendedCommit.generationID
+		c.mu.Unlock()
+
+		save.log.unpin()
+		require.NoError(t, f.store.AwaitWarmupWAL(t.Context()))
+		out = runOneBackgroundCycle(t, c)
+		require.NoError(t, out.Err)
+		require.True(t, out.CommitBuilt, "%+v", out)
+		require.Equal(t, suspended, f.route().CommitGenerationID)
+	})
+
+	t.Run("and gives the lane to a queued build that is asked for", func(t *testing.T) {
+		f, c, raw := start(t)
+		var got <-chan askedInWait
+		pinLogAfterFirstSlice(t, c, raw, func(p *pinnedLog) { got = p.askInWait(f.askForQueuedLane) })
+		out := runOneBackgroundCycle(t, c)
+		require.NoError(t, out.Err)
+		require.Equal(t, laneYieldedToInteractive, out.YieldedTo, "%+v", out)
+		require.NoError(t, (<-got).err, "the queued build waited for the log")
+	})
+
+	t.Run("but not when a save cannot take the lane", func(t *testing.T) {
+		f, c, raw := start(t)
+		var got <-chan askedInWait
+		pinLogAfterFirstSlice(t, c, raw, func(p *pinnedLog) { got = p.askInWait(f.askForLane) })
+		// A build that was starved keeps the lane for one unit of work.
+		c.importAdmissionBarrier = func(context.Context) {
+			f.gate.mu.Lock()
+			f.gate.activeStarved = true
+			f.gate.mu.Unlock()
+		}
+		out := runOneBackgroundCycle(t, c)
+		require.NoError(t, out.Err)
+		save := <-got
+		require.NoError(t, save.err, "the save waited for the log")
+		save.requireEndedWait(t)
+		built := commitGenerationsForCheckout(t, f.catalog, f.checkoutID)
+		require.Len(t, built, 1)
+		require.Equal(t, store_sqlite.ViewGenerationReady, built[0].State)
+	})
+
+	// A save of the same worktree does not queue for the lane: it waits for the
+	// build, or is refused once the build has been held for commitBuildWait.
+	refused := errors.New("the save was refused")
+	for name, save := range map[string]struct {
+		wait time.Duration
+		want error
+	}{
+		"but not when a save of the worktree waits for it":     {commitBuildWait, nil},
+		"but not when a save of the worktree has been refused": {100 * time.Millisecond, refused},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f, c, raw := start(t)
+			before := commitBuildWait
+			commitBuildWait = save.wait
+			t.Cleanup(func() { commitBuildWait = before })
+			var got <-chan askedInWait
+			pinLogAfterFirstSlice(t, c, raw, func(p *pinnedLog) {
+				got = p.askInWait(func(ctx context.Context) error {
+					idle, done := c.acquirePhysicalDemand()
+					if idle {
+						c.cycleMu.Unlock()
+						return errors.New("no build was running")
+					}
+					defer c.decrementByteDemand()
+					select {
+					case <-done:
+						return nil
+					case <-c.overdueCommitBuild():
+						return refused
+					case <-ctx.Done():
+						return ctx.Err()
+					}
+				})
+			})
+			// A save stopped the build before this one, so this one is held.
+			c.commitStopped = true
+			out := runOneBackgroundCycle(t, c)
+			require.NoError(t, out.Err)
+			answer := <-got
+			require.Equal(t, save.want, answer.err)
+			answer.requireEndedWait(t)
+			require.True(t, out.CommitBuilt, "%+v", out)
+			require.Len(t, commitGenerationsForCheckout(t, f.catalog, f.checkoutID), 1)
+		})
+	}
+}
+
+// A commit layer that a ticket waits for is built in an interactive turn. Its
+// withdrawal waits for the log in the same way. The layer for uncommitted
+// changes gives up after half a second, as before: it is quick to build again.
+func TestTicketCommitBuildWaitsForTheLog(t *testing.T) {
+	type fixture struct {
+		*commitResumeFixture
+		c        *CheckoutCoordinator
+		raw      *sql.DB
+		outcomes chan CheckoutCycle
+		refresh  func() *CheckoutRefreshTicket
+	}
+	start := func(t *testing.T) fixture {
+		t.Helper()
+		f, raw := newWithdrawalPressureFixture(t)
+		outcomes := make(chan CheckoutCycle, 8)
+		c := f.newCoordinator(t, CheckoutCoordinatorConfig{Debounce: time.Hour, PollInterval: -1, cycleDone: func(out CheckoutCycle) {
+			select {
+			case outcomes <- out:
+			default:
+			}
+		}})
+		l := &CheckoutLifecycle{catalog: f.catalog, store: f.store, coordinators: map[string]*CheckoutCoordinator{f.checkoutID: c}}
+		return fixture{f, c, raw, outcomes, func() *CheckoutRefreshTicket {
+			t.Helper()
+			ticket, err := l.RequestCheckoutRefresh(t.Context(), f.checkoutID, f.worktree)
+			require.NoError(t, err)
+			return ticket
+		}}
+	}
+
+	t.Run("and publishes what it has built", func(t *testing.T) {
+		f := start(t)
+		var log *pinnedLog
+		pinLogAfterFirstSlice(t, f.c, f.raw, func(p *pinnedLog) {
+			log = p
+			time.AfterFunc(1500*time.Millisecond, p.unpin)
+		})
+		require.NoError(t, awaitCheckoutRefresh(t, f.refresh()).Err)
+		require.Equal(t, log.generation, f.route().CommitGenerationID)
+	})
+
+	t.Run("but not when a save of another worktree needs the lane", func(t *testing.T) {
+		f := start(t)
+		var log *pinnedLog
+		var got <-chan askedInWait
+		pinLogAfterFirstSlice(t, f.c, f.raw, func(p *pinnedLog) { log, got = p, p.askInWait(f.askForLane) })
+		require.NoError(t, awaitCheckoutRefresh(t, f.refresh()).Err)
+		save := <-got
+		require.NoError(t, save.err, "the save waited for the log")
+		save.requireEndedWait(t)
+		require.Equal(t, log.generation, f.route().CommitGenerationID)
+	})
+
+	t.Run("but the layer for uncommitted changes gives up", func(t *testing.T) {
+		f := start(t)
+		require.NoError(t, awaitCheckoutRefresh(t, f.refresh()).Err)
+		// The changed ignore file rules out a delta, which withdraws nothing.
+		builderWriteFile(t, f.worktree, ".gitignore", "# nothing\n")
+		builderWriteFile(t, f.worktree, "core.go", "package fixture\nfunc Pivot(args ...string) int { return 3 }\n")
+		var log *pinnedLog
+		var pinned time.Time
+		pinLogAfterFirstSlice(t, f.c, f.raw, func(p *pinnedLog) { log, pinned = p, time.Now() })
+		f.refresh()
+		deadline := time.After(20 * time.Second)
+		for {
+			select {
+			case out := <-f.outcomes:
+				if out.Err == nil { // of the refresh before
+					continue
+				}
+				require.ErrorIs(t, out.Err, store_sqlite.ErrWarmupWALPressure)
+				t.Logf("the build gave up %s after the log was full", time.Since(pinned))
+				require.Less(t, time.Since(pinned), 5*time.Second)
+				require.Empty(t, log.wroteOn)
+				require.Zero(t, f.route().DirtyGenerationID)
+				return
+			case <-deadline:
+				t.Fatal("the build did not give up")
+			}
+		}
+	})
+}
+
+// The first slice yields on the background turn, and the second one runs on the
+// interactive resumed turn where WAL pressure triggers.
+func TestCommitBuildWALPressureStaysSeparateFromPrioritySuspension(t *testing.T) {
+	f, raw := newWithdrawalPressureFixture(t)
 	outcomes := make(chan CheckoutCycle, 8)
 	c := f.newCoordinator(t, CheckoutCoordinatorConfig{
 		Debounce:     time.Hour,
@@ -2126,7 +2446,7 @@ func TestCommitBuildDefersBeforePassWithoutWALHeadroom(t *testing.T) {
 	require.Zero(t, c.suspendedDeadline.Load())
 
 	// No ticket, manual checkpoint, write or second signal: reclaim and the
-	// backed-off poll must bring the checkout to publication on their own.
+	// poll must bring the checkout to publication on their own.
 	require.NoError(t, pin.Rollback())
 	deadline := time.After(15 * time.Second)
 	for {

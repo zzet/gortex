@@ -301,6 +301,10 @@ func TestWALBulkPressureLaneGoesIdleDuringCopy(t *testing.T) {
 	assertBulkPressureCooldown(t, s, ckpt, cfg)
 }
 
+// Edits land during the copy and then every 10 ms. An edit cuts off the first
+// two resets; that must not spend the cooldown, so the next attempt may follow
+// at once. The third reset gets one gap between edits, for as long as this disk
+// needs: how fast it syncs must not decide the test.
 func TestWALBulkPressureResetsDuringWriteStorm(t *testing.T) {
 	s, ckpt, cfg := busyBulkPressureFixture(t)
 	path := s.dbPath + "-wal"
@@ -318,51 +322,75 @@ func TestWALBulkPressureResetsDuringWriteStorm(t *testing.T) {
 		write()
 	}
 
-	// Hold the writer-free sync until more commits land. Then keep writing
-	// with short gaps, so a reset must fit between real bulk transactions.
+	var storm sync.Mutex // held by a commit, and by the reset that has its gap
+	resets, gap := 0, false
+	previous := walPressureResetHook
+	walPressureResetHook = func(ctx context.Context) {
+		if resets++; resets <= 2 {
+			defer s.AnnounceWrite()()
+			<-ctx.Done()
+			return
+		}
+		gap = gap || storm.TryLock()
+	}
+	defer func() { walPressureResetHook = previous }()
+
+	// Hold the writer-free sync until more commits land.
 	entered, release := stallReclaimCheckpointSync(t, ckpt)
 	unpark := sync.OnceFunc(func() { close(release) })
 	defer unpark()
-	var done chan struct{}
-	var attempt func() walReclaimResult
-	reclaim := func() {
-		finished := make(chan struct{})
-		done = finished
-		attempt = f2Async(t, func() walReclaimResult {
-			defer close(finished)
+	reclaim := func() (chan struct{}, func() walReclaimResult) {
+		done := make(chan struct{})
+		return done, f2Async(t, func() walReclaimResult {
+			defer close(done)
 			return s.reclaimWALOnce(cfg, ckpt, path)
 		})
 	}
-	reclaim()
+	done, attempt := reclaim()
 	f2Wait(t, entered, "pressure copy during the storm")
 	write()
 	write()
 	unpark()
-	gap := time.NewTicker(10 * time.Millisecond)
-	defer gap.Stop()
+	edits := time.NewTicker(10 * time.Millisecond)
+	defer edits.Stop()
 	deadline := time.NewTimer(3 * time.Second)
 	defer deadline.Stop()
 	for {
 		select {
 		case <-done:
 			res := attempt()
+			if gap {
+				gap = false
+				storm.Unlock()
+			}
 			if res.outcome != walReclaimReset {
-				// A write that queued during the short hold takes it over, as it
-				// should. The storm goes on, and a later attempt has to fit.
-				reclaim()
+				if !s.leaseOverrideDue(time.Now()) {
+					// On a busy machine an edit can take so long to end the attempt
+					// that it spends the cooldown. One that ended early must not.
+					cause := walReclaimInterruption(res.attempt.reclaimInterruption.Load())
+					require.Contains(t, []walReclaimInterruption{walReclaimWriterParked, walReclaimWriteIntent}, cause, "no edit ended the attempt: %s", res.reason)
+					require.GreaterOrEqual(t, res.writerSpent, s.walPressureHold()/2, "the attempt spent the cooldown: %s", res.reason)
+					t.Logf("an edit ended the attempt after %s of writer time", res.writerSpent)
+					s.walReclaim.cycle.lastLeaseOverride.Store(0)
+				}
+				write()
+				done, attempt = reclaim()
 				continue
 			}
+			require.Greater(t, resets, 2, "an edit cuts off the first two resets")
 			require.True(t, res.laneAtStart && res.laneAtEnd)
 			require.EqualValues(t, 1, s.WALCopyStats().PressureLaneResets)
 			require.Zero(t, s.WALReclaimStats().CycleCeilingRuns)
 			require.False(t, res.adaptiveUsed || res.pauseClosed)
 			write()
 			return
-		case <-gap.C:
-			write()
+		case <-edits.C:
+			if storm.TryLock() {
+				write()
+				storm.Unlock()
+			}
 		case <-deadline.C:
-			res := attempt()
-			t.Fatalf("no pressure reset during the storm; last attempt: %s", res.reason)
+			t.Fatal("no pressure reset during the storm")
 		}
 	}
 }

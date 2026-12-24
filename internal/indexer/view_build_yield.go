@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"sync"
+
+	"github.com/zzet/gortex/internal/graph/store_sqlite"
 )
 
 // errBackgroundLaneYield is the cancel cause stamped by backgroundLaneYield
@@ -77,6 +79,16 @@ func armBackgroundLaneYield(ctx context.Context, gate *ViewBuildGate, yields int
 		}
 	}()
 	return context.WithValue(ctx, buildCommitPointKey{}, y), y
+}
+
+// withLogWait lets a build under ctx wait for headroom in the write-ahead log
+// as long as a startup reconcile does. The wait ends for whoever needs the end
+// of the build but may not stop it: an interactive build queued for the lane
+// (NoteYieldable), and a mutation of this checkout (holdCommitBuild).
+func (c *CheckoutCoordinator) withLogWait(ctx context.Context) context.Context {
+	return store_sqlite.WithStartupWALWait(ctx, func() bool {
+		return c.gate.interactiveWaiting() || byteMutationWanted(ctx)
+	})
 }
 
 // fire cancels the holder's work unless its yield is paused or committed.

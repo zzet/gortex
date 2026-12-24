@@ -127,6 +127,29 @@ func TestContractFileProjectionRefusesOrphanOwnershipInsteadOfRevivingScalar(t *
 	require.Equal(t, ContractFileProjection{}, p)
 }
 
+// The refusal names one ownership edge with its file and the repository that
+// recorded it, and counts the edges like it instead of listing them.
+func TestContractIDProjectionNamesTheEdgeWithoutASource(t *testing.T) {
+	g := New()
+	source := &Node{ID: "repo/a.go::serve", Kind: KindFunction, FilePath: "repo/a.go", RepoPrefix: "repo"}
+	nodes, edges := []*Node{source}, []*Edge(nil)
+	for _, name := range []string{"served", "gone1", "gone2"} {
+		id := "http::GET::/" + name
+		from := "repo/a.go::" + name
+		if name == "served" {
+			from = source.ID
+		}
+		nodes = append(nodes, &Node{ID: id, Kind: KindContract, FilePath: "repo/a.go", RepoPrefix: "repo"})
+		edges = append(edges, &Edge{From: from, To: id, Kind: EdgeProvides, FilePath: "repo/a.go", Meta: map[string]any{"contract_owner_repo_prefix": "repo"}})
+	}
+	g.AddBatch(nodes, edges)
+	p, err := g.LoadContractIDProjectionContext(t.Context(), []string{"http::GET::/served", "http::GET::/gone1", "http::GET::/gone2"})
+	require.ErrorIs(t, err, ErrContractOwnerSourceMissing, "the refusal keeps its own identity")
+	require.ErrorIs(t, err, ErrContractProjectionIncomplete)
+	require.Regexp(t, `^contract projection owner source missing: 2 of 3 ownership edges have no source node, for example the provides edge from "repo/a\.go::gone[12]" to "http::GET::/gone[12]" in file "repo/a\.go" of repository "repo"$`, err.Error())
+	require.Equal(t, ContractFileProjection{}, p)
+}
+
 func TestContractSourceNodesContextKeepsCurrentDeclarationsAndMasks(t *testing.T) {
 	base := New()
 	old := &Node{ID: "a.go::handler", Kind: KindFunction, FilePath: "a.go", Name: "handler"}

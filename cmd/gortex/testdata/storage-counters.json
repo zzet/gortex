@@ -197,6 +197,7 @@
     "bound_parks": 2,
     "bound_resets": 1,
     "bound_misses": 1,
+    "bound_paced": 3,
     "bound_park_wait": {
       "count": 2,
       "total_ms": 1500,

@@ -452,6 +452,9 @@ type warmupTimings struct {
 	globalResolve     time.Duration
 	endBatch          time.Duration
 	analysis          time.Duration
+	// globalWork is the record of the workspace passes this startup owes. A
+	// failed resolve leaves it in place; retryWarmupCatchup ends it.
+	globalWork *warmupGlobalWork
 	// reposChanged is the number of tracked repos whose reindex actually did
 	// work this warmup (cold track, or a reconcile with stale/deleted files).
 	reposChanged int
@@ -1181,6 +1184,7 @@ func warmupDaemonStateContext(ctx context.Context, state *daemonState, logger *z
 	// owes before any of it runs; the record goes after the end-of-batch
 	// passes.
 	globalWork := newWarmupGlobalWork(state.graph, logger)
+	timings.globalWork = globalWork
 	defer globalWork.settle(ctx)
 	// Owed passes are kept for every configured repository, loaded or not:
 	// one that failed to load this startup still owes them, and begin below
@@ -1317,13 +1321,13 @@ func warmupDaemonStateContext(ctx context.Context, state *daemonState, logger *z
 		}
 		resolveTimer := newWarmupResolveTimer(logger)
 		timedReady := resolveTimer.ready(markReady)
-		var resolveErr error
 		killpoint.Reached("warmup_resolve")
-		if exactWarmDelta {
-			resolveErr = state.multiIndexer.RunPreEnrichResolveFiles(ctx, deltaFiles, timedReady)
-		} else {
-			resolveErr = state.multiIndexer.RunPreEnrichResolve(ctx, resolveScope, timedReady)
-		}
+		resolveErr := repeatRefusedWrite(ctx, logger, func(ctx context.Context) error {
+			if exactWarmDelta {
+				return state.multiIndexer.RunPreEnrichResolveFiles(ctx, deltaFiles, timedReady)
+			}
+			return state.multiIndexer.RunPreEnrichResolve(ctx, resolveScope, timedReady)
+		})
 		timings.resolveCompute, timings.resolveTail = resolveTimer.finish(resolveErr)
 		if state.lspRouter != nil {
 			// Router counters are global: concurrent queries or opt-in enrichment
@@ -1365,8 +1369,11 @@ func warmupDaemonStateContext(ctx context.Context, state *daemonState, logger *z
 	// path): the graph is queryable. Flip ready before the multi-minute
 	// enrichment so clients can start issuing queries immediately. Everything
 	// below runs in the background after ready and finishes at MarkEnriched.
-	if markReady != nil && resolveOK {
-		markReady()
+	if resolveOK {
+		state.multiIndexer.CompleteStartupLinks()
+		if markReady != nil {
+			markReady()
+		}
 	}
 	killpoint.Reached("deferred_passes")
 
@@ -1502,7 +1509,7 @@ func warmupDaemonStateContext(ctx context.Context, state *daemonState, logger *z
 			logger.Info("daemon: contract-edge catch-up complete; skipped full cross-repo sweep",
 				zap.Int("contract_edges", reconciled))
 		case warmGlobalResolveFull:
-			if err := state.multiIndexer.RunGlobalResolveContext(ctx); err != nil && ctx.Err() == nil {
+			if err := repeatRefusedWrite(ctx, logger, state.multiIndexer.RunGlobalResolveContext); err != nil && ctx.Err() == nil {
 				timings.resolveErr = err
 				resolveOK = false
 				logger.Warn("daemon: warmup global resolve incomplete", zap.Error(err))
@@ -1571,6 +1578,12 @@ func warmupDaemonStateContext(ctx context.Context, state *daemonState, logger *z
 	if ctx.Err() != nil {
 		return nil, timings
 	}
+	if !finishLateStartupRepos(ctx, state.multiIndexer, logger, timings) {
+		resolveOK = false
+	}
+	if ctx.Err() != nil {
+		return nil, timings
+	}
 	finishPostBackfill := startWarmupStep(logger, "workspace_backfill_after_derived")
 	postBatchNodes, postBatchContracts, postBatchResolutionAffected := state.multiIndexer.BackfillWorkspaceSlugsWithImpact()
 	finishPostBackfill(zap.Int("nodes", postBatchNodes), zap.Int("contracts", postBatchContracts), zap.Int("resolution_affected", postBatchResolutionAffected))
@@ -1588,7 +1601,7 @@ func warmupDaemonStateContext(ctx context.Context, state *daemonState, logger *z
 		logger.Info("daemon: reconciled post-batch contract edges",
 			zap.Int("contract_edges", reconciled))
 	case warmGlobalResolveFull:
-		if err := state.multiIndexer.RunGlobalResolveContext(ctx); err != nil {
+		if err := repeatRefusedWrite(ctx, logger, state.multiIndexer.RunGlobalResolveContext); err != nil {
 			timings.resolveErr = err
 			resolveOK = false
 			if ctx.Err() == nil {
@@ -1608,7 +1621,8 @@ func warmupDaemonStateContext(ctx context.Context, state *daemonState, logger *z
 	})
 	if anyChanged && resolveOK {
 		// The workspace passes this startup owed have run. A failed resolve
-		// keeps the record, so the next start runs them again.
+		// keeps the record until retryWarmupCatchup or the next start has run
+		// them again.
 		globalWork.end()
 	}
 

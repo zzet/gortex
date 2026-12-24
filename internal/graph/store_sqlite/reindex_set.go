@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"hash/maphash"
 	"math"
 	"time"
 	"unicode/utf8"
@@ -102,8 +103,8 @@ func (s *Store) reindexEdgesSetOriented(batch []graph.EdgeReindex) (sqliteReinde
 
 func (s *Store) reindexEdgesSetOrientedWithWindow(batch []graph.EdgeReindex, maxWait time.Duration) (sqliteReindexSetStats, error) {
 	var stats sqliteReindexSetStats
-	for txStart := 0; txStart < len(batch); txStart += reindexChunkSize {
-		txEnd := minInt(txStart+reindexChunkSize, len(batch))
+	txStart := 0
+	for _, txEnd := range reindexChunkEnds(batch, reindexChunkSize, reindexChunkMaxSize) {
 		txStats, err := s.reindexEdgesSetChunkWithWindow(batch[txStart:txEnd], maxWait)
 		stats.add(txStats)
 		if err != nil {
@@ -114,8 +115,63 @@ func (s *Store) reindexEdgesSetOrientedWithWindow(batch []graph.EdgeReindex, max
 			}
 			return stats, err
 		}
+		txStart = txEnd
 	}
 	return stats, nil
+}
+
+// reindexChunkMaxSize bounds how far a reindex transaction may grow past
+// reindexChunkSize to reach a safe cut, and with it one writer-gate hold.
+const reindexChunkMaxSize = 2 * reindexChunkSize
+
+// reindexChunkEnds splits batch into contiguous transactions, in input order,
+// and returns each one's exclusive end index.
+//
+// Moving identities are freed only inside one transaction, so a chain or swap
+// split across two can lose an edge: the first transaction sees the second's
+// source as a stationary destination. A chunk therefore ends at the first index
+// at least chunkSize entries in where no earlier entry shares an identity (old
+// or new key) with a later one, or at maxSize entries when there is none.
+//
+// Identities are compared by hash: a collision can only lengthen a chunk.
+func reindexChunkEnds(batch []graph.EdgeReindex, chunkSize, maxSize int) []int {
+	if len(batch) == 0 {
+		return nil // takes no writer gate
+	}
+	if len(batch) <= chunkSize {
+		return []int{len(batch)}
+	}
+	seed := maphash.MakeSeed()
+	hashes := func(reindex graph.EdgeReindex) [2]uint64 {
+		return [2]uint64{
+			maphash.Comparable(seed, sqliteReindexOldKey(reindex)),
+			maphash.Comparable(seed, sqliteReindexNewKey(reindex.Edge)),
+		}
+	}
+	last := make(map[uint64]int, 2*len(batch)) // the last index using an identity
+	for i, reindex := range batch {
+		if reindex.Edge == nil {
+			continue
+		}
+		for _, h := range hashes(reindex) {
+			last[h] = i
+		}
+	}
+	var ends []int
+	start, reach := 0, 0 // reach: the last index sharing an identity with the open chunk
+	for i, reindex := range batch {
+		if size := i - start; size >= maxSize || (size >= chunkSize && reach < i) {
+			ends = append(ends, i)
+			start, reach = i, 0
+		}
+		if reindex.Edge == nil {
+			continue
+		}
+		for _, h := range hashes(reindex) {
+			reach = max(reach, last[h])
+		}
+	}
+	return append(ends, len(batch))
 }
 
 // reindexEdgesSetChunkWithWindow applies one bounded transaction of a reindex
@@ -125,6 +181,9 @@ func (s *Store) reindexEdgesSetOrientedWithWindow(batch []graph.EdgeReindex, max
 // longer than one chunk: chunks were already committed independently, so no
 // caller could observe the batch as atomic, and each chunk re-reads the rows
 // it rewrites inside its own transaction.
+//
+// Without a caller's limit (maxWait <= 0) the chunk also waits out an index
+// build of the store itself (sqliteWriteGate.lockWithin).
 func (s *Store) reindexEdgesSetChunkWithWindow(chunk []graph.EdgeReindex, maxWait time.Duration) (sqliteReindexSetStats, error) {
 	var stats sqliteReindexSetStats
 	window := s.sqliteBusyRetryWindow()
@@ -135,10 +194,7 @@ func (s *Store) reindexEdgesSetChunkWithWindow(chunk []graph.EdgeReindex, maxWai
 			window = maxWait
 		}
 	}
-	gateCtx, cancelGate := context.WithTimeout(context.Background(), window)
-	gateErr := s.writeMu.LockContext(gateCtx)
-	cancelGate()
-	if gateErr != nil {
+	if gateErr := s.writeMu.lockWithin(window, maxWait <= 0); gateErr != nil {
 		// Wrap the recoverable sentinel so ReindexEdges can tell a contended
 		// gate (drop the batch, rebind later) apart from a fatal store error
 		// (panic). gateErr stays wrapped too, so callers still see the
@@ -353,18 +409,6 @@ func sqliteReindexMutations(batch []graph.EdgeReindex) ([]sqliteReindexMutation,
 		if edge == nil {
 			continue
 		}
-		oldFrom := edge.From
-		oldKind := reindex.OldKind
-		if oldKind == "" {
-			oldKind = edge.Kind
-		}
-		oldFilePath, oldLine := edge.FilePath, edge.Line
-		if reindex.RefreshIdentity {
-			if reindex.OldFrom != "" {
-				oldFrom = reindex.OldFrom
-			}
-			oldFilePath, oldLine = reindex.OldFilePath, reindex.OldLine
-		}
 		// An entry whose identity did not move is NOT skipped: it still
 		// carries payload. The resolver's terminal-clearing pass hands edges
 		// back with an unchanged target and a cleared terminal stamp, and
@@ -379,10 +423,7 @@ func sqliteReindexMutations(batch []graph.EdgeReindex) ([]sqliteReindexMutation,
 		if err != nil {
 			return nil, err
 		}
-		oldKey := sqliteReindexKey{
-			fromID: oldFrom, toID: reindex.OldTo, kind: string(oldKind),
-			filePath: oldFilePath, line: oldLine,
-		}
+		oldKey := sqliteReindexOldKey(reindex)
 		mutations = append(mutations, sqliteReindexMutation{
 			oldKey: oldKey,
 			newRow: newRow,
@@ -391,6 +432,38 @@ func sqliteReindexMutations(batch []graph.EdgeReindex) ([]sqliteReindexMutation,
 		})
 	}
 	return mutations, nil
+}
+
+// sqliteReindexOldKey is the stored identity a non-nil entry moves away from.
+// A resolver rebind changes only To (and Kind through OldKind); an identity
+// refresh may also move From, FilePath and Line.
+func sqliteReindexOldKey(reindex graph.EdgeReindex) sqliteReindexKey {
+	edge := reindex.Edge
+	oldFrom := edge.From
+	oldKind := reindex.OldKind
+	if oldKind == "" {
+		oldKind = edge.Kind
+	}
+	oldFilePath, oldLine := edge.FilePath, edge.Line
+	if reindex.RefreshIdentity {
+		if reindex.OldFrom != "" {
+			oldFrom = reindex.OldFrom
+		}
+		oldFilePath, oldLine = reindex.OldFilePath, reindex.OldLine
+	}
+	return sqliteReindexKey{
+		fromID: oldFrom, toID: reindex.OldTo, kind: string(oldKind),
+		filePath: oldFilePath, line: oldLine,
+	}
+}
+
+// sqliteReindexNewKey is the identity an entry writes, the same key
+// sqliteReindexRowForEdge builds, without encoding the payload.
+func sqliteReindexNewKey(edge *graph.Edge) sqliteReindexKey {
+	return sqliteReindexKey{
+		fromID: edge.From, toID: edge.To, kind: string(edge.Kind),
+		filePath: edge.FilePath, line: edge.Line,
+	}
 }
 
 // sqliteReindexKeys materializes the generic simulator's affected identity set.

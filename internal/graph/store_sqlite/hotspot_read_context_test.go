@@ -31,7 +31,10 @@ func TestHotspotPreparationReadsCancelWhileWaitingForActualSQLConnection(t *test
 			}
 			return count, nil
 		},
-		"survivor_nodes": func(s *Store, _ int64) (int, error) { return len(s.GetNodesByIDs([]string{"r/A", "r/B"})), nil },
+		"all_nodes":       func(s *Store, _ int64) (int, error) { return len(s.AllNodes()), nil },
+		"all_nodes_light": func(s *Store, _ int64) (int, error) { return len(s.AllNodesLight()), nil },
+		"all_edges":       func(s *Store, _ int64) (int, error) { return len(s.AllEdges()), nil },
+		"survivor_nodes":  func(s *Store, _ int64) (int, error) { return len(s.GetNodesByIDs([]string{"r/A", "r/B"})), nil },
 		"community_summaries": func(s *Store, generation int64) (int, error) {
 			rows, _, err := s.ListAnalysisCommunitySummaries(generation, 8, "")
 			return len(rows), err
@@ -70,7 +73,10 @@ func TestHotspotPreparationReadsCancelWhileWaitingForActualSQLConnection(t *test
 			before := s.db.Stats().WaitCount
 			var actual int
 			var readErr error
-			go func() { defer close(done); actual, readErr = read(s.WithReadContext(ctx), generation) }()
+			go func() {
+				defer close(done)
+				actual, readErr = read(s.WithReadContext(graph.WithCancellableScans(ctx)), generation)
+			}()
 			require.Eventually(t, func() bool { return s.db.Stats().WaitCount > before }, 3*time.Second, time.Millisecond)
 			cancel()
 			select {
@@ -85,6 +91,26 @@ func TestHotspotPreparationReadsCancelWhileWaitingForActualSQLConnection(t *test
 			require.NoError(t, conn.Close())
 		})
 	}
+}
+
+func TestWholeStoreScansIgnoreACancelledReadContextUnlessRequested(t *testing.T) {
+	s, _ := openTempStore(t)
+	require.NoError(t, s.AddBatchChecked([]*graph.Node{
+		{ID: "r/A", Name: "A", RepoPrefix: "r", Kind: graph.KindFunction},
+		{ID: "r/B", Name: "B", RepoPrefix: "r", Kind: graph.KindFunction},
+	}, []*graph.Edge{{From: "r/A", To: "r/B", Kind: graph.EdgeCalls}}))
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+
+	plain := s.WithReadContext(ctx)
+	require.Len(t, plain.AllNodes(), 2)
+	require.Len(t, plain.AllNodesLight(), 2)
+	require.Len(t, plain.AllEdges(), 1)
+
+	cancellable := s.WithReadContext(graph.WithCancellableScans(ctx))
+	require.Empty(t, cancellable.AllNodes())
+	require.Empty(t, cancellable.AllNodesLight())
+	require.Empty(t, cancellable.AllEdges())
 }
 
 // The hotspot reads visit every edge of their kinds. A text looked up per edge

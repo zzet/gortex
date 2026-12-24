@@ -48,17 +48,9 @@ func (s *Store) RemoveEdgesExact(edges []*graph.Edge) int {
 	}
 	keys := make([]key, 0, len(edges))
 	seen := make(map[key]struct{}, len(edges))
-	receipt := newSQLiteMutationReceiptAccumulator()
 	for _, edge := range edges {
 		if edge == nil {
 			continue
-		}
-		// Resolution binds nothing to or through a row whose source is no
-		// node, so the file that records it describes its removal in full.
-		if edge.FilePath == "" || !graph.DetachedEdgeSource(edge.From) {
-			receipt = nil
-		} else if receipt != nil {
-			receipt.changedFiles[edge.FilePath] = struct{}{}
 		}
 		k := key{edge.From, edge.To, string(edge.Kind), edge.FilePath, edge.Line}
 		if _, duplicate := seen[k]; duplicate {
@@ -121,10 +113,16 @@ func (s *Store) RemoveEdgesExact(edges []*graph.Edge) int {
 	committed = true
 	changed := removed > 0
 	s.finishAnalysisMutationLocked(changed)
-	if changed && receipt != nil {
-		s.mergeMutationReceiptLocked(receipt)
-	} else if changed {
-		s.markMutationReceiptsIncompleteLocked()
+	if changed {
+		if files, only := graph.SelfContainedRemovalFiles(edges); only {
+			delta := newSQLiteMutationReceiptAccumulator()
+			for _, file := range files {
+				delta.changedFiles[file] = struct{}{}
+			}
+			s.mergeMutationReceiptLocked(delta)
+		} else {
+			s.markMutationReceiptsIncompleteLocked()
+		}
 	}
 	return removed
 }

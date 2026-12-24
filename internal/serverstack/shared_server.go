@@ -210,10 +210,15 @@ func (s *SharedServer) BeginSemanticClose() {
 }
 
 // BeginBackgroundClose cancels the MCP notifier before lifecycle's analysis
-// lane is joined. Its actual completion remains the mcp_background step.
+// lane is joined. Its actual completion remains the mcp_background step. It
+// also announces the close to the store, so that a writer the shutdown joins
+// does not sit out one of the store's own index builds first.
 func (s *SharedServer) BeginBackgroundClose() {
 	if s == nil {
 		return
+	}
+	if store, ok := s.Graph.(interface{ BeginClose() }); ok {
+		store.BeginClose()
 	}
 	if s.MCP != nil {
 		s.MCP.BeginBackgroundClose()

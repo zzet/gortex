@@ -2,6 +2,7 @@ package indexer
 
 import (
 	"context"
+	"slices"
 	"sort"
 	"strings"
 	"sync/atomic"
@@ -51,6 +52,7 @@ func (idx *Indexer) materializeDataflowParams() {
 	materializeDataflowParamsLogged(idx.graph, idx.logger)
 }
 
+// materializeDataflowParamsContext is materializeDataflowParams that stops between batches when ctx is cancelled.
 func (idx *Indexer) materializeDataflowParamsContext(ctx context.Context) error {
 	return materializeDataflowParamsLoggedContext(ctx, idx.graph, idx.logger)
 }
@@ -75,9 +77,11 @@ func SetDataflowLogger(l *zap.Logger) {
 // store: the whole index (IndexCtx, right after its ResolveAll) and the
 // multi-repository master resolve run it, so a whole index writes the same
 // arg_of / returns_to rows the per-save and delta paths write
-// (materializeDataflowParamsForStages / ForFiles). The rewrite is idempotent.
-func materializeDataflowParamsInGraph(g graph.Store) {
-	materializeDataflowParamsLogged(g, nil)
+// (materializeDataflowParamsForStages / ForFiles). The rewrite is idempotent. It
+// reports whether the store took every write.
+func materializeDataflowParamsInGraph(g graph.Store) bool {
+	complete, _ := liftDataflowParams(context.Background(), g, nil)
+	return complete
 }
 
 // materializeDataflowParamsLogged runs the whole-graph pass and logs one
@@ -89,12 +93,23 @@ func materializeDataflowParamsInGraph(g graph.Store) {
 // FTS statement rows, txns the begun write transactions. Concurrent writers
 // contribute to the interval.
 func materializeDataflowParamsLogged(g graph.Store, logger *zap.Logger) {
-	_ = materializeDataflowParamsLoggedContext(context.Background(), g, logger)
+	_, _ = liftDataflowParams(context.Background(), g, logger)
 }
 
+// materializeDataflowParamsLoggedContext is materializeDataflowParamsLogged that stops between batches when ctx is cancelled.
 func materializeDataflowParamsLoggedContext(ctx context.Context, g graph.Store, logger *zap.Logger) error {
+	_, err := liftDataflowParams(ctx, g, logger)
+	return err
+}
+
+// liftDataflowParams is the whole-graph pass. The store drops a batch that waited
+// too long for its writer. The pass then lifts the links of that batch's files
+// once more, from the store, which has everything it needs for that: neither the
+// resolve before it nor the other batches have to run again. complete is false if
+// the store refused a write of this second try as well, or ctx ended the pass.
+func liftDataflowParams(ctx context.Context, g graph.Store, logger *zap.Logger) (complete bool, err error) {
 	if g == nil {
-		return ctx.Err()
+		return true, ctx.Err()
 	}
 	if logger == nil {
 		logger = dataflowLogger.Load()
@@ -105,16 +120,37 @@ func materializeDataflowParamsLoggedContext(ctx context.Context, g graph.Store, 
 	}
 	started, writes := time.Now(), sample()
 	scanned, rewritten := 0, 0
+	var refusedFiles []string
 	forEachDataflowEdgeBatch(g, dataflowRewriteBatchSize, func(edges []*graph.Edge) bool {
 		if ctx.Err() != nil {
 			return false
 		}
 		scanned += len(edges)
+		refusedBefore := refusedRebinds(g)
 		rewritten += rewriteDataflowBatch(g, edges)
+		if refusedRebinds(g) != refusedBefore {
+			for _, edge := range edges {
+				refusedFiles = append(refusedFiles, edge.FilePath)
+			}
+		}
 		return true
 	})
 	if err := ctx.Err(); err != nil {
-		return err
+		return false, err
+	}
+	complete = true
+	if len(refusedFiles) > 0 {
+		refusedFiles = appendUniqueSorted(nil, refusedFiles...)
+		again := time.Now()
+		refusedBefore := refusedRebinds(g)
+		if err := materializeDataflowParamsForFilesInGraph(ctx, g, refusedFiles); err != nil {
+			return false, err
+		}
+		complete = refusedRebinds(g) == refusedBefore
+		logger.Warn("dataflow: the store refused a write; lifted the links of its files again",
+			zap.Int("files", len(refusedFiles)),
+			zap.Bool("complete", complete),
+			zap.Duration("elapsed", time.Since(again)))
 	}
 	d := sample().Since(writes)
 	logger.Info("dataflow: whole-graph pass complete",
@@ -125,57 +161,103 @@ func materializeDataflowParamsLoggedContext(ctx context.Context, g graph.Store, 
 		zap.Int64("wal_bytes", d.WALBytes()),
 		zap.Int64("rows", d.Rows.Total()),
 		zap.Int64("txns", d.Transactions))
-	return nil
+	return complete, nil
 }
+
+// dataflowFilesPerHold bounds the files materialized under one hold of the
+// store's resolve mutex, which a save waits for. A whole repository can come
+// here after an upgrade and take a minute or more in all.
+const dataflowFilesPerHold = 32
 
 // materializeDataflowParamsForFilesInGraph materializes arg_of / returns_to
 // edges recorded in graphPaths against g without requiring a repository
 // Indexer. It acquires g.ResolveMutex() to serialize writes on shared stores
-// and releases it before returning.
-func materializeDataflowParamsForFilesInGraph(g graph.Store, graphPaths []string) {
+// and releases it after every dataflowFilesPerHold files, where it also stops
+// when ctx is cancelled.
+func materializeDataflowParamsForFilesInGraph(ctx context.Context, g graph.Store, graphPaths []string) error {
+	return materializeDataflowInHolds(ctx, g, graphPaths, callDataflowEdgesAt)
+}
+
+// materializeArgumentsIntoFilesInGraph materializes the arg_of edges that end
+// at a function declared in graphPaths, whichever file records them. When a
+// file is parsed again and a parameter changed, the arguments other files pass
+// to it go back to the function (argOfIntoSurvivingOwner).
+func materializeArgumentsIntoFilesInGraph(ctx context.Context, g graph.Store, graphPaths []string) error {
+	return materializeDataflowInHolds(ctx, g, graphPaths, argumentsAtFunctionsOf)
+}
+
+func materializeDataflowInHolds(ctx context.Context, g graph.Store, graphPaths []string, read func(graph.Store, []string) []*graph.Edge) error {
 	if g == nil {
-		return
+		return nil
 	}
-	graphPaths = appendUniqueSorted(nil, graphPaths...)
-	if len(graphPaths) == 0 {
-		return
+	for paths := range slices.Chunk(appendUniqueSorted(nil, graphPaths...), dataflowFilesPerHold) {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		func() {
+			g.ResolveMutex().Lock()
+			defer g.ResolveMutex().Unlock()
+			rewriteDataflowBatch(g, read(g, paths))
+		}()
 	}
-	g.ResolveMutex().Lock()
-	defer g.ResolveMutex().Unlock()
-	for start := 0; start < len(graphPaths); start += deletedBatchFiles {
-		end := min(start+deletedBatchFiles, len(graphPaths))
-		paths := graphPaths[start:end]
-		nodesByFile := g.GetFileNodesByPaths(paths)
-		fromSet := make(map[string]struct{})
-		fileSet := make(map[string]struct{}, len(paths))
-		for _, graphPath := range paths {
-			fileSet[graphPath] = struct{}{}
-			for _, node := range nodesByFile[graphPath] {
-				if node != nil && node.ID != "" {
-					fromSet[node.ID] = struct{}{}
-				}
+	return nil
+}
+
+// argumentsAtFunctionsOf returns the arg_of edges that end at a function
+// declared in paths, and not at one of its parameters.
+func argumentsAtFunctionsOf(g graph.Store, paths []string) []*graph.Edge {
+	var ids []string
+	for _, nodes := range g.GetFileNodesByPaths(paths) {
+		for _, node := range nodes {
+			if node != nil && (node.Kind == graph.KindFunction || node.Kind == graph.KindMethod) {
+				ids = append(ids, node.ID)
 			}
 		}
-		if len(fromSet) == 0 {
-			continue
-		}
-		froms := make([]string, 0, len(fromSet))
-		for id := range fromSet {
-			froms = append(froms, id)
-		}
-		var edges []*graph.Edge
-		for _, rows := range g.GetOutEdgesByNodeIDs(froms) {
-			for _, edge := range rows {
-				if edge == nil || (edge.Kind != graph.EdgeArgOf && edge.Kind != graph.EdgeReturnsTo) {
-					continue
-				}
-				if _, changedFile := fileSet[edge.FilePath]; changedFile {
-					edges = append(edges, edge)
-				}
+	}
+	var edges []*graph.Edge
+	for _, incoming := range graph.InEdgesByNodeIDsOfKinds(g, ids, []graph.EdgeKind{graph.EdgeArgOf}) {
+		edges = append(edges, incoming...)
+	}
+	return edges
+}
+
+// callDataflowEdgesAt returns the arg_of / returns_to edges recorded in paths.
+// They can start at a symbol of another file, which only a read by recording
+// file finds; a store without one serves the edges leaving the files' nodes.
+func callDataflowEdgesAt(g graph.Store, paths []string) []*graph.Edge {
+	var edges []*graph.Edge
+	recorded, ok := graph.EdgesRecordedAt(g, paths)
+	if ok {
+		for _, edge := range recorded {
+			if edge != nil && (edge.Kind == graph.EdgeArgOf || edge.Kind == graph.EdgeReturnsTo) {
+				edges = append(edges, edge)
 			}
 		}
-		rewriteDataflowBatchLegs(g, edges, nil, nil)
+		return edges
 	}
+	fileSet := make(map[string]struct{}, len(paths))
+	for _, path := range paths {
+		fileSet[path] = struct{}{}
+	}
+	var froms []string
+	for _, nodes := range g.GetFileNodesByPaths(paths) {
+		for _, node := range nodes {
+			if node != nil && node.ID != "" {
+				froms = append(froms, node.ID)
+			}
+		}
+	}
+	for _, rows := range g.GetOutEdgesByNodeIDs(froms) {
+		for _, edge := range rows {
+			if edge == nil || (edge.Kind != graph.EdgeArgOf && edge.Kind != graph.EdgeReturnsTo) {
+				continue
+			}
+			if _, changedFile := fileSet[edge.FilePath]; changedFile {
+				edges = append(edges, edge)
+			}
+		}
+	}
+	return edges
 }
 
 func forEachDataflowEdgeBatch(g graph.Store, batchSize int, yield func([]*graph.Edge) bool) {

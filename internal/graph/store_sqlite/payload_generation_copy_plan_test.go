@@ -28,6 +28,27 @@ func TestGenerationCopyEdgesStartsFromSelectedRepository(t *testing.T) {
 		t.Fatalf("copy must seek repository nodes then their generation-scoped adjacency, got %v", plan)
 	}
 }
+
+// The copy holds the writer, so it must reach the links of an outside symbol
+// through the index on their source. A step that knows only the generation
+// reads every link of the source generation, once per symbol.
+func TestGenerationCopySeeksTheLinksOfOutsideSymbols(t *testing.T) {
+	s := openCatalogStore(t)
+	for _, statement := range []struct {
+		sql   string
+		seeks int
+	}{
+		{"SELECT e.kind" + generationCopyUnresolvedEdgesSQL, 1},
+		{"SELECT n.kind" + generationCopySharedNodesSQL, 2},
+		{"SELECT e.kind" + generationCopySharedEdgesSQL, 1},
+	} {
+		plan := sqliteExplainPlan(t, s.db, statement.sql, 1, 0, copyFixtureRepo)
+		if got := strings.Count(plan, "edges_by_from (view_gen=? AND from_key"); got != statement.seeks {
+			t.Errorf("%d of %d steps find the links by their source:\n%s\n%s", got, statement.seeks, statement.sql, plan)
+		}
+	}
+}
+
 func TestGenerationCopyEdgesKeepsOwnerAndGenerationAcrossPositiveSource(t *testing.T) {
 	s := openCatalogStore(t)
 	seedGenerationZero(t, s, copyFixtureRepo, 32, 64)

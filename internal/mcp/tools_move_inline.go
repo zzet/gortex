@@ -68,9 +68,9 @@ type moveTouchedFile struct {
 }
 
 func (s *Server) handleMoveSymbol(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-	id, err := s.symbolIDArg(ctx, req)
+	id, err := s.editedSymbolIDArg(ctx, req)
 	if err != nil {
-		return mcp.NewToolResultError("id is required"), nil
+		return mcp.NewToolResultError(err.Error()), nil
 	}
 	targetFileArg, err := req.RequireString("target_file")
 	if err != nil {
@@ -1139,9 +1139,9 @@ type inlineRefusal struct {
 }
 
 func (s *Server) handleInlineSymbol(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-	id, err := s.symbolIDArg(ctx, req)
+	id, err := s.editedSymbolIDArg(ctx, req)
 	if err != nil {
-		return mcp.NewToolResultError("id is required"), nil
+		return mcp.NewToolResultError(err.Error()), nil
 	}
 	deleteAfter := req.GetBool("delete_after", true)
 	dryRun := req.GetBool("dry_run", false)

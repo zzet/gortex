@@ -174,37 +174,54 @@ func (s *Store) ReadUnresolvedEdgePage(ctx context.Context, scan graph.Unresolve
 		args = append(args, []byte(scan.MetaContains))
 	}
 	args = append(args, maxRows)
-	read := s.newEdgeReader()
-	rows, err := s.db.QueryContext(ctx, read.sql(unresolvedEdgePageSQL(extra)), args...)
-	if err != nil {
-		return page, err
-	}
-	defer rows.Close()
-
-	bytesUsed := 0
-	rowsRead := 0
+	query := unresolvedEdgePageSQL(extra)
+	indexed := s.edgeGenerationIndexPresent()
+	rowsRead, bytesUsed := 0, 0
 	byteStopped := false
-	for rows.Next() {
-		id, edge, encodedBytes, scanErr := read.scanUnresolved(rows)
-		if scanErr != nil {
-			return page, scanErr
+	// The scope and terminal filters can drop almost every row, so the row limit
+	// does not bound what one statement reads. Each statement stops at the
+	// row-id window, which ends its read snapshot, and the page continues.
+	for lowerBound < scan.HighWaterID && rowsRead < maxRows && !byteStopped {
+		end := min(scan.HighWaterID, lowerBound+edgeRowIDScanWindow)
+		args[1], args[2], args[len(args)-1] = lowerBound, end, maxRows-rowsRead
+		var err error
+		if byteStopped, err = s.readUnresolvedEdgeWindow(ctx, query, args, &page, &rowsRead, &bytesUsed, maxBytes); err != nil {
+			return page, err
 		}
-		rowsRead++
-		page.NextID = id
-		if edge != nil {
-			page.Edges = append(page.Edges, edge)
+		if lowerBound, err = s.edgesLightGapEnd(ctx, s.db, indexed, end, scan.HighWaterID); err != nil {
+			return page, err
 		}
-		bytesUsed += encodedBytes
-		if bytesUsed >= maxBytes {
-			byteStopped = true
-			break
-		}
-	}
-	if err := rows.Err(); err != nil {
-		return page, err
 	}
 	page.Exhausted = page.NextID >= scan.HighWaterID || (!byteStopped && rowsRead < maxRows)
 	return page, nil
+}
+
+// readUnresolvedEdgeWindow appends the rows of one statement to page. It
+// reports whether the page reached its byte bound. A row that names a lost text
+// counts, and gives no edge.
+func (s *Store) readUnresolvedEdgeWindow(ctx context.Context, query string, args []any, page *graph.UnresolvedEdgePage, rowsRead, bytesUsed *int, maxBytes int) (bool, error) {
+	read := s.newEdgeReader()
+	rows, err := s.db.QueryContext(ctx, read.sql(query), args...)
+	if err != nil {
+		return false, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		id, edge, encodedBytes, scanErr := read.scanUnresolved(rows)
+		if scanErr != nil {
+			return false, scanErr
+		}
+		page.NextID = id
+		*rowsRead++
+		if edge != nil {
+			page.Edges = append(page.Edges, edge)
+		}
+		*bytesUsed += encodedBytes
+		if *bytesUsed >= maxBytes {
+			return true, nil
+		}
+	}
+	return false, rows.Err()
 }
 
 // scanUnresolved reads a row of an id and lookupEdgeCols, and measures it. The edge

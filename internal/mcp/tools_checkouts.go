@@ -274,6 +274,7 @@ func checkoutOverviewInScope(overview indexer.FamiliesOverview, repos map[string
 			}
 		}
 		if !visible[family.PrimaryGraphID] {
+			filtered.PrimaryInOtherWorkspace = family.PrimaryGraphID != ""
 			filtered.PrimaryGraphID = ""
 			filtered.PrimaryRepoPrefix = ""
 			filtered.CommonDir = ""

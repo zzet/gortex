@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"slices"
 	"sort"
 
 	"github.com/zzet/gortex/internal/graph"
@@ -69,10 +70,11 @@ func (s *resolveGuardSpool) close() {
 }
 
 func (s *resolveGuardSpool) appendJobs(groups [][]reindexJob) error {
+	claimed := claimedRows(groups...)
 	for i := range groups {
 		for j := range groups[i] {
 			job := &groups[i][j]
-			if job.edge == nil || !guardCandidateJob(job) {
+			if job.edge == nil || !guardCandidateJob(job) || claimed[graph.EdgeIdentityFor(job.edge)] {
 				continue
 			}
 			payload := spoolSnapshotPersistedEdge(job.edge)
@@ -145,6 +147,71 @@ func guardCandidateJob(job *reindexJob) bool {
 		origin = graph.DefaultOriginFor(job.kind, job.confidence, "")
 	}
 	return origin == graph.OriginTextMatched || origin == graph.OriginASTInferred
+}
+
+// Two calls of one name on one line share a row when the guess for the inner one
+// is the function that the outer one names:
+//
+//	return zap.Bool(attr.Key, attr.Value.Bool())
+//
+// Taking that guess back would take the link of the outer call with it. So the
+// guard judges a guess only if no other link holds its row. And the outer call is
+// written first: the store keeps the first link of a row, with its origin.
+
+// claimedRows are the rows of the calls in groups that the guard does not judge.
+func claimedRows(groups ...[]reindexJob) map[graph.EdgeIdentity]bool {
+	rows := make(map[graph.EdgeIdentity]bool)
+	for _, jobs := range groups {
+		for i := range jobs {
+			job := &jobs[i]
+			if job.edge != nil && isCallLikeEdge(job.kind) && (job.restubRoundTrip || !guardCandidateJob(job)) {
+				rows[graph.EdgeIdentityFor(job.edge)] = true
+			}
+		}
+	}
+	return rows
+}
+
+// withoutSharedRows drops the guesses from jobs whose row is another link's: one
+// of jobs, or one that is stored already. It runs before jobs are written.
+func withoutSharedRows(store graph.Store, jobs []reindexJob) []reindexJob {
+	var guesses []*graph.Edge
+	for i := range jobs {
+		if guardCandidateJob(&jobs[i]) {
+			guesses = append(guesses, jobs[i].edge)
+		}
+	}
+	if len(guesses) == 0 {
+		return jobs
+	}
+	claimed, stored := claimedRows(jobs), loadEdgeLiveness(store, guesses)
+	return slices.DeleteFunc(jobs, func(job reindexJob) bool {
+		return guardCandidateJob(&job) && (claimed[graph.EdgeIdentityFor(job.edge)] || stored.holdsRow(job.edge))
+	})
+}
+
+// namedCallsFirst lets a call that is bound by more than its name trade places with
+// a guess for the same row that would be written before it. All other moves keep
+// their places: the store ends a transaction only where no row is needed on both
+// sides, and moves in the order of their callers touch fewer pages of its indexes.
+func namedCallsFirst(batch []graph.EdgeReindex) {
+	guesses := make(map[graph.EdgeIdentity]int) // the place of a guess for the row
+	for i, move := range batch {
+		if move.Edge == nil || !isCallLikeEdge(move.Edge.Kind) {
+			continue
+		}
+		row := graph.EdgeIdentityFor(move.Edge)
+		at, held := guesses[row]
+		guess := guardCandidateJob(&reindexJob{
+			kind: move.Edge.Kind, oldTo: move.OldTo, confidence: move.Edge.Confidence, origin: move.Edge.Origin,
+		})
+		if guess && !held {
+			guesses[row] = i
+		} else if !guess && held {
+			batch[at], batch[i] = batch[i], batch[at]
+			guesses[row] = i
+		}
+	}
 }
 
 func (s *resolveGuardSpool) beginRead() error {

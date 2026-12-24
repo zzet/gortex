@@ -76,7 +76,10 @@ func (s *Server) searchTextInView(
 		compiled = re
 	}
 
-	matches, served, err := s.lifecycle.GrepCheckout(ctx, indexer.CheckoutTextQuery{
+	// A checkout with no live coordinator (parked, or routed but dormant) is
+	// started by the search and waited for, bounded; when that wait does not
+	// end in a searcher, the answer says why.
+	answer, err := s.lifecycle.SearchCheckoutText(ctx, indexer.CheckoutTextQuery{
 		CheckoutID: viewCheckoutID(view),
 		Query:      query,
 		Regexp:     compiled,
@@ -85,9 +88,10 @@ func (s *Server) searchTextInView(
 	switch {
 	case err != nil:
 		return nil, mcp.NewToolResultError("search_text: " + err.Error())
-	case !served:
-		return nil, viewTextUnavailable(view, "nothing indexes its working copy for text search")
+	case !answer.Served:
+		return nil, viewTextUnavailable(view, checkoutTextUnservedReason(answer.Unserved))
 	}
+	matches := answer.Matches
 	// The answer came off a live root, which nothing freezes for the length of
 	// a request. If the route this view pinned advanced while the search ran,
 	// the caller is told the answer is thin rather than left to assume it is
@@ -177,6 +181,20 @@ func textSearchRefusalReason(view *requestView) string {
 		return "the top layer of its stack is a committed tree, so the working copy " +
 			"at its root is not the snapshot it reads"
 	}
+}
+
+// checkoutTextNotIndexed is the reason an unserved checkout search is refused
+// with. Clients match on it, so a more specific reason is appended to it
+// rather than replacing it.
+const checkoutTextNotIndexed = "nothing indexes its working copy for text search"
+
+// checkoutTextUnservedReason is checkoutTextNotIndexed with the lifecycle's
+// reason, when it gave one, after it.
+func checkoutTextUnservedReason(unserved string) string {
+	if unserved == "" {
+		return checkoutTextNotIndexed
+	}
+	return checkoutTextNotIndexed + ": " + unserved
 }
 
 // viewTextUnavailable is the typed refusal a view that cannot be text-searched

@@ -541,6 +541,13 @@ func (b *SparseGenerationBuilder) buildEditDelta(ctx context.Context, req BuildR
 			}
 		}()
 		var cloneProjection *cloneFollowupProjection
+		// A build prepared outside the lane still has to queue for it: a
+		// mutation goes on canceling that one.
+		if lane, _ := ctx.Value(importBuildLaneKey{}).(*importBuildLane); lane == nil || !lane.detached {
+			if err := holdByteMutation(ctx, true); err != nil {
+				return err
+			}
+		}
 		delta, err := b.runEditDelta(ctx, req, plan, handle, &report, &cloneProjection)
 		if err != nil {
 			return err
@@ -658,6 +665,8 @@ func (b *SparseGenerationBuilder) buildEditDelta(ctx context.Context, req BuildR
 		published = true
 		return nil
 	}()
+	// Refused or torn, the build must not start over while a mutation waits.
+	_ = holdByteMutation(ctx, false)
 	report.Work.finish(b.Store, generationID, &report)
 	report.Duration = time.Since(started)
 	return generationID, report, buildErr
@@ -1141,6 +1150,7 @@ func (b *SparseGenerationBuilder) runEditDelta(
 	idx.incrementalCatchupHook = nil
 	report.Work.mark("pass")
 	report.ChangedBodyFiles = idx.cloneChangedBodyFiles()
+	report.MissingExtendedConfigs = idx.missingParentsOf(plan)
 
 	// A change-set file whose save is inert (its content fingerprints are
 	// the stored ones) keeps the rows the view below holds, as the primary

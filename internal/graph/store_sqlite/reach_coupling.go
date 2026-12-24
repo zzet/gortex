@@ -28,11 +28,38 @@ SELECT DISTINCT from_key, to_key FROM edges INDEXED BY edges_by_from_to
 WHERE view_gen = ? AND (from_key, to_key) > (?, ?) ORDER BY from_key, to_key LIMIT ?`
 )
 
+// repoCouplingEndsSQL joins the IDs and the nodes of the two ends of an edge e.
+// CROSS JOIN and the primary keys keep each of them one seek per edge under any
+// statistics; the planner may otherwise read every node of the generation, as it
+// did in the cross-repository candidate query.
+const repoCouplingEndsSQL = `
+CROSS JOIN symbol_ids sf ON sf.key = e.from_key
+CROSS JOIN symbol_ids st ON st.key = e.to_key
+CROSS JOIN nodes nf INDEXED BY ` + nodesPrimaryKeyIndexName + ` ON nf.id = sf.text AND nf.view_gen = e.view_gen
+CROSS JOIN nodes nt INDEXED BY ` + nodesPrimaryKeyIndexName + ` ON nt.id = st.text AND nt.view_gen = e.view_gen`
+
+// repoCouplingOwnLinkSQL holds for an edge whose two ends one repository owns,
+// judged by their IDs: they share a plain leading "<prefix>/" segment. Nodes no
+// repository owns have none, since their IDs start with a namespace such as
+// "dep::". A repository's name may contain a slash itself, and then the segment
+// does not tell "team/api" from "team/web", so it says nothing while the store
+// has such a name. Every query looks for one again, by seeking from each name to
+// the next.
+const repoCouplingOwnLinkSQL = `(instr(sf.text, '/') > 1
+       AND instr(substr(sf.text, 1, instr(sf.text, '/')), ':') = 0
+       AND substr(st.text, 1, instr(sf.text, '/')) = substr(sf.text, 1, instr(sf.text, '/'))
+       AND NOT EXISTS (WITH RECURSIVE ` + repoPrefixWalkSQL + `
+            SELECT 1 FROM next_prefix WHERE instr(p, '/') > 0))`
+
 // repoCouplingPairsForFilesSQL lists the repository pairs of the edges sited in
-// a list of files or incident to their nodes. CROSS JOIN keeps that frontier
-// the driving loop, as in the cross-repository candidate query. An unowned
-// node with an edge into the frontier may have just gained its first one, so
-// the repositories with edges into it are listed as coupled with it too.
+// a list of files or incident to their nodes. Those of one repository are
+// skipped before the node joins; what joins two is kept in joined, which both
+// parts of the result read. An unowned node with an edge into the frontier may
+// have just gained its first one, so the repositories with edges into it are
+// listed as coupled with it too. CROSS JOIN fixes the order of every join, from
+// the files to their edges to the nodes: left to the planner, the last part
+// started at every node of the generation, 10 s for one file of a store with
+// 377,000 nodes.
 // +e.id keeps the UNION from taking its id order off edges_by_generation, which
 // would read the whole generation.
 const repoCouplingPairsForFilesSQL = `
@@ -46,12 +73,11 @@ WITH frontier(id) AS (
   SELECT e.id FROM nodes n CROSS JOIN edges e ON e.to_key = (SELECT key FROM symbol_ids WHERE text = n.id) AND e.view_gen = n.view_gen
   WHERE n.file_path IN (SELECT CAST(value AS TEXT) FROM json_each(?))
 ),
-joined(from_key, to_key, from_repo, to_repo) AS (
+joined(from_key, to_key, from_repo, to_repo) AS MATERIALIZED (
   SELECT e.from_key, e.to_key, nf.repo_prefix, nt.repo_prefix
-  FROM frontier f CROSS JOIN edges e ON e.id = f.id
-  CROSS JOIN nodes nf ON nf.id = (SELECT text FROM symbol_ids WHERE key = e.from_key) AND nf.view_gen = e.view_gen
-  CROSS JOIN nodes nt ON nt.id = (SELECT text FROM symbol_ids WHERE key = e.to_key) AND nt.view_gen = e.view_gen
-  WHERE e.view_gen = ? AND nf.repo_prefix <> nt.repo_prefix
+  FROM frontier f CROSS JOIN edges e ON e.id = f.id` + repoCouplingEndsSQL + `
+  WHERE e.view_gen = ? AND NOT ` + repoCouplingOwnLinkSQL + `
+    AND nf.repo_prefix <> nt.repo_prefix
 )
 SELECT from_repo, to_repo FROM joined j
 WHERE j.to_repo <> '' OR EXISTS (SELECT 1 FROM edges o WHERE o.view_gen = ? AND o.from_key = j.to_key)
@@ -59,7 +85,8 @@ UNION
 SELECT ni.repo_prefix, ''
 FROM joined j
 CROSS JOIN edges i ON i.to_key = j.from_key AND i.view_gen = ?
-CROSS JOIN nodes ni ON ni.id = (SELECT text FROM symbol_ids WHERE key = i.from_key) AND ni.view_gen = i.view_gen
+CROSS JOIN symbol_ids si ON si.key = i.from_key
+CROSS JOIN nodes ni INDEXED BY ` + nodesPrimaryKeyIndexName + ` ON ni.id = si.text AND ni.view_gen = i.view_gen
 WHERE j.from_repo = '' AND ni.repo_prefix <> ''`
 
 // RepoCouplingPairs reports which repositories the graph's edges join, so the
