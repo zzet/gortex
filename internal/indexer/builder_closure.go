@@ -457,6 +457,7 @@ func (b *SparseGenerationBuilder) affectedClosureContext(
 		return nil, err
 	}
 	clock.lap("closure_seed_ids")
+	report.closureRetyped = seedNodeIDs.retyped
 	if err := b.collectDependents(ctx, req, seedNodeIDs.reverse, dependents); err != nil {
 		return nil, err
 	}

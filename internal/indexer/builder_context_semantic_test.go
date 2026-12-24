@@ -9,8 +9,11 @@ import (
 	"strings"
 	"testing"
 
+	"go.uber.org/zap"
+
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/semantic"
+	"github.com/zzet/gortex/internal/semantic/tstypes"
 )
 
 // builderSemanticTreeA: caller.go calls Compute and Extra (core.go) and Helper
@@ -629,5 +632,187 @@ func TestProviderBelowAppliesOnlyToLanguagesNoProviderRechecked(t *testing.T) {
 	}
 	if _, ok := got["go"]; !ok {
 		t.Errorf("a type checker cut short may still have written bindings, but go is missing: %v", got)
+	}
+}
+
+// builderTypedRun is one commit layer over a base whose links the language's own
+// type analysis has completed. It returns the resolved calls of from, in the
+// base and as the layer composes over it.
+func builderTypedRun(t *testing.T, spec *tstypes.LangSpec, tree, change map[string]string, from ...string) (below, above []string, report BuildReport) {
+	t.Helper()
+	builderIsolateGit(t)
+	repo := builderTempDir(t, "typed")
+	builderGit(t, repo, "init", "--initial-branch=main")
+	builderWriteTree(t, repo, tree)
+	builderGit(t, repo, "add", "-A")
+	builderGit(t, repo, "commit", "-m", "base")
+	baseTree := builderGit(t, repo, "rev-parse", "HEAD^{tree}")
+	store := builderOpenStore(t, "typed")
+	builderIndex(t, store, repo)
+	if _, err := tstypes.NewProvider(spec, zap.NewNop()).EnrichRepo(store, builderRepoPrefix, repo); err != nil {
+		t.Fatalf("EnrichRepo: %v", err)
+	}
+	calls := func(reader graph.Reader) []string {
+		var out []string
+		for _, id := range from {
+			for _, e := range reader.GetOutEdges(id) {
+				if e.Kind == graph.EdgeCalls && !graph.IsUnresolvedTarget(e.To) {
+					out = append(out, fmt.Sprintf("%s -> %s [%s]", id, e.To, e.Origin))
+				}
+			}
+		}
+		slices.Sort(out)
+		return out
+	}
+	below = calls(store)
+
+	builderWriteTree(t, repo, change)
+	builderGit(t, repo, "add", "-A")
+	builderGit(t, repo, "commit", "-m", "target")
+	id, report, err := builderNewBuilder(store).BuildCommitLayer(t.Context(), CommitLayerRequest{
+		Identity: GenerationIdentity{OwnerKind: "dedicated_graph", GraphID: "graph-fixture", LayerID: "typed", CheckoutID: "typed-checkout"},
+		Base:     store, RepoDir: repo, RootPath: repo, BaseTreeOID: baseTree, TargetTreeOID: builderGit(t, repo, "rev-parse", "HEAD^{tree}"),
+		RepoPrefix: builderRepoPrefix, WorkspaceID: builderRepoPrefix, ProjectID: builderRepoPrefix,
+	})
+	if err != nil {
+		t.Fatalf("BuildCommitLayer: %v", err)
+	}
+	return below, calls(builderComposed(t, store, id)), report
+}
+
+// TestProviderBindingEndsWithTheResultTypeItRestsOn: Run.kt does not change, and
+// Kotlin's type analysis does not run for a commit layer. A call that it bound
+// through the result of Service.next must not keep the old type's method once
+// that next returns another type. Every other change of the file leaves the
+// bindings of Run.kt exactly as the base has them, whatever the other
+// declarations called next return.
+func TestProviderBindingEndsWithTheResultTypeItRestsOn(t *testing.T) {
+	const service = `package app
+
+class Service {
+    fun next(): Worker { return Worker() }
+}
+
+class Archive {
+    fun next(): Other { return Other() }
+}
+`
+	tree := map[string]string{
+		"Worker.kt":  "package app\n\nclass Worker {\n    fun start() {}\n}\n",
+		"Other.kt":   "package app\n\nclass Other {\n    fun start() {}\n}\n",
+		"Service.kt": service,
+		"Run.kt": `package app
+
+fun chained(s: Service) {
+    s.next().start()
+}
+
+fun direct(w: Worker) {
+    w.start()
+}
+`,
+	}
+	const chained, direct = builderRepoPrefix + "/Run.kt::chained", builderRepoPrefix + "/Run.kt::direct"
+	const oldStart = builderRepoPrefix + "/Worker.kt::Worker.start"
+	const next, archived = builderRepoPrefix + "/Service.kt::Service.next", builderRepoPrefix + "/Service.kt::Archive.next"
+	for _, tc := range []struct {
+		name, from, to string
+		retyped        []string
+		otherNext      bool // s.next() itself may be bound to the other overload
+	}{
+		{name: "result type of the called function", from: "next(): Worker { return Worker() }", to: "next(): Other { return Other() }", retyped: []string{next}},
+		{name: "result type of another next", from: "next(): Other { return Other() }", to: "next(): Worker { return Worker() }", retyped: []string{archived}},
+		{name: "parameter of the called function", from: "next(): Worker", to: "next(n: Int = 0): Worker"},
+		{name: "body only", from: "{ return Other() }", to: "{ val o = Other(); return o }"},
+		{name: "an overload above the called function", from: "    fun next(): Worker", to: "    fun next(n: Int): Other { return Other() }\n    fun next(): Worker", otherNext: true},
+		{name: "one more next", from: "class Archive {", to: "class Spare {\n    fun next(): Other { return Other() }\n}\n\nclass Archive {"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			change := map[string]string{"Service.kt": strings.Replace(service, tc.from, tc.to, 1)}
+			below, above, report := builderTypedRun(t, tstypes.KotlinSpec(), tree, change, chained, direct)
+			for _, from := range []string{chained, direct} {
+				if !slices.ContainsFunc(below, func(s string) bool { return strings.HasPrefix(s, from+" -> "+oldStart+" ") }) {
+					t.Fatalf("the base has no call from %s to %s: %v; the fixture proves nothing", from, oldStart, below)
+				}
+			}
+			if !slices.Equal(report.closureRetyped, tc.retyped) {
+				t.Errorf("declarations with another result type: got %v, want %v", report.closureRetyped, tc.retyped)
+			}
+			want := below
+			if slices.Contains(tc.retyped, next) {
+				want = slices.DeleteFunc(slices.Clone(below), func(s string) bool { return strings.HasPrefix(s, chained+" -> "+oldStart+" ") })
+			}
+			if tc.otherNext {
+				toNext := func(s string) bool { return strings.Contains(s, "Service.next") }
+				want, above = slices.DeleteFunc(slices.Clone(want), toNext), slices.DeleteFunc(above, toNext)
+			}
+			if !slices.Equal(above, want) {
+				t.Errorf("the calls of Run.kt in the layer\n got %v\nwant %v", above, want)
+			}
+		})
+	}
+}
+
+// TestResultTypesAreComparedPerDeclaration: the declarations whose result type a
+// commit changes, whatever a stored and a fresh extraction spell differently.
+func TestResultTypesAreComparedPerDeclaration(t *testing.T) {
+	const php = "<?php\n\nnamespace App;\n\nuse Lib\\Worker as W;\n\nclass Service\n{\n    public function next(): W\n    {\n        return new W();\n    }\n}\n"
+	const overloads = "package app;\n\npublic class Service {\n    public Worker next() { return null; }\n\n    public Worker next(int n) { return null; }\n}\n"
+	const optional = "package app;\n\nimport java.util.Optional;\n\npublic class Service {\n    public Optional<Worker> next() { return null; }\n}\n"
+	const generic = "package app\n\nfunc Map[T any](x T) (T, error) { return x, nil }\n"
+	java := map[string]string{
+		"app/Worker.java": "package app;\n\npublic class Worker {\n    public void start() {}\n}\n",
+		"app/Other.java":  "package app;\n\npublic class Other {\n    public void start() {}\n}\n",
+	}
+	const service = builderRepoPrefix + "/app/Service.java::Service.next"
+	for _, tc := range []struct {
+		name, path, before string
+		edits              []string // old, new, ...
+		spec               *tstypes.LangSpec
+		more               map[string]string
+		want               []string
+	}{
+		{
+			name: "PHP, another parameter beside an imported alias", spec: tstypes.PHPSpec(), path: "app/Service.php", before: php,
+			edits: []string{"next()", "next(int $n = 0)"},
+			more:  map[string]string{"lib/Worker.php": "<?php\n\nnamespace Lib;\n\nclass Worker\n{\n    public function start(): void {}\n}\n"},
+		},
+		{
+			name: "Java, overloads that move down", spec: tstypes.JavaSpec(), path: "app/Service.java", before: overloads, more: java,
+			edits: []string{"public class", "// moved\npublic class", "int n", "long n"},
+		},
+		{
+			name: "Java, the lower one of two overloads", spec: tstypes.JavaSpec(), path: "app/Service.java", before: overloads, more: java,
+			edits: []string{"public class", "// moved\npublic class", "Worker next(int n)", "Other next(int n)"},
+			want:  []string{service + "_L6"},
+		},
+		{
+			name: "Java, a type argument", spec: tstypes.JavaSpec(), path: "app/Service.java", before: optional, more: java,
+			edits: []string{"Optional<Worker>", "Optional<Other>"},
+			want:  []string{service},
+		},
+		{
+			name: "Python, a result type that was not declared before", spec: tstypes.PythonSpec(), path: "app/service.py",
+			before: "from app.worker import Worker\n\n\nclass Service:\n    def next(self):\n        return Worker()\n",
+			edits:  []string{"def next(self):", "def next(self) -> Worker:"},
+			more:   map[string]string{"app/worker.py": "class Worker:\n    def start(self) -> None:\n        pass\n"},
+		},
+		{
+			name: "Go, another parameter beside a type parameter", spec: tstypes.GoSpec(), path: "app/map.go", before: generic,
+			edits: []string{"(x T)", "(x T, n int)"},
+			more:  map[string]string{"go.mod": "module app\n\ngo 1.24\n"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tree := map[string]string{tc.path: tc.before}
+			for path, body := range tc.more {
+				tree[path] = body
+			}
+			after := strings.NewReplacer(tc.edits...).Replace(tc.before)
+			_, _, report := builderTypedRun(t, tc.spec, tree, map[string]string{tc.path: after})
+			if !slices.Equal(report.closureRetyped, tc.want) {
+				t.Errorf("declarations with another result type: got %v, want %v", report.closureRetyped, tc.want)
+			}
+		})
 	}
 }

@@ -442,6 +442,9 @@ type BuildReport struct {
 	// can move, re-derived and compared with the layer below.
 	ClosureDeclaredPaths  []string
 	ClosureDependentPaths []string
+	// closureRetyped are the declarations the change keeps but gives another
+	// result type (builderSemanticSeeds.retyped).
+	closureRetyped []string
 
 	// ClosureTruncated reports that the closure hit one of its budgets and was
 	// cut. The generation is then knowingly incomplete: a dependent that fell
@@ -1069,6 +1072,8 @@ type buildPlan struct {
 	// against a corpus that deliberately omits what IT resolves into, so it is
 	// never compared with the layer below: it is withheld whole.
 	declared map[string]struct{}
+	// retyped is BuildReport.closureRetyped.
+	retyped []string
 }
 
 // Declared Go context is withdrawn without comparison, so reading it alone
@@ -1153,7 +1158,7 @@ func (b *SparseGenerationBuilder) planFileSetContext(
 		indexedSet[p] = struct{}{}
 	}
 
-	var plan buildPlan
+	plan := buildPlan{retyped: report.closureRetyped}
 	for p := range indexedSet {
 		if err := ctx.Err(); err != nil {
 			return buildPlan{}, report, err
@@ -1721,6 +1726,12 @@ func (b *SparseGenerationBuilder) planContextSeparation(
 	carried := newBuilderPathPayload(carriedNodes, corpus.AllEdges(), candidates)
 	carried.survivors = builderChangeSurvivors(carriedNodes, changedPaths)
 	carried.rederived = rederived
+	if len(plan.retyped) > 0 {
+		carried.retyped = make(map[string]struct{}, len(plan.retyped))
+		for _, id := range plan.retyped {
+			carried.retyped[id] = struct{}{}
+		}
+	}
 	// Withhold a canonical only when declared context has a lower-layer
 	// copy that survives the new masks. Otherwise keep its entire file.
 	contractPaths := make(map[string]struct{})
@@ -2183,6 +2194,43 @@ type builderPathPayload struct {
 	// ran over before the separation (providerRederivedLanguages). See
 	// providerBelowApplies.
 	rederived map[string]struct{}
+	// retyped are the declarations the change keeps but gives another result
+	// type. See retypedCallers.
+	retyped map[string]struct{}
+}
+
+// retypedCallers are the sources at a path that use a declaration whose result
+// type the change moved.
+//
+// A provider that typed `s.next().start()` bound start through the old result of
+// next. Both ends of that edge survive the change, so nothing else tells that it
+// describes the layer below. A provider edge of such a source is therefore
+// taken over only where the pass derives the same target; otherwise the call
+// stays unresolved until the change is indexed as a base.
+func (p *builderPathPayload) retypedCallers(baseAtPath []*graph.Edge) map[string]struct{} {
+	if len(p.retyped) == 0 {
+		return nil
+	}
+	callers := make(map[string]struct{})
+	for _, edge := range baseAtPath {
+		if _, moved := p.retyped[edge.To]; moved && builderBindsUse(edge.Kind) {
+			callers[edge.From] = struct{}{}
+		}
+	}
+	return callers
+}
+
+// builderBindsUse reports whether an edge kind binds a use in a body, which a
+// provider resolves through the types of the values around it.
+func builderBindsUse(kind graph.EdgeKind) bool {
+	return kind == graph.EdgeCalls || kind == graph.EdgeReferences
+}
+
+// builderBoundByRetyped reports whether a provider edge below may rest on a
+// result type the change moved.
+func builderBoundByRetyped(below *graph.Edge, callers map[string]struct{}) bool {
+	_, uses := callers[below.From]
+	return uses && builderBindsUse(below.Kind)
 }
 
 // providerRederivedLanguages lists the languages a semantic provider of this
@@ -2391,6 +2439,7 @@ func (p *builderPathPayload) semanticCarryOver(
 	taken := make([]bool, len(carriedEdges))
 	candidates := builderEdgeCandidates{edges: carriedEdges, taken: taken}
 	baseAtPath := p.baseEdgesAt(graphPath, baseNodes, baseOutEdges, baseInEdges)
+	retypedCallers := p.retypedCallers(baseAtPath)
 	var rebound *builderReboundSites // built on the first provider edge the pass did not derive
 	for _, below := range baseAtPath {
 		if !builderSemanticEdgeBelow(below, changed, p.survivors) {
@@ -2409,7 +2458,7 @@ func (p *builderPathPayload) semanticCarryOver(
 				break
 			}
 		}
-		if found {
+		if found || builderBoundByRetyped(below, retypedCallers) {
 			continue
 		}
 		if rebound == nil {
@@ -2639,9 +2688,11 @@ func (p *builderPathPayload) matchesBase(
 	}
 	// Every carried edge is matched. What is left of the layer below may only
 	// be edges a semantic provider added there, which a re-derivation cannot
-	// produce, and none of them may reach into the change.
+	// produce, and none of them may reach into the change or rest on a result
+	// type it moved.
+	retypedCallers := p.retypedCallers(baseAtPath)
 	for i, candidate := range baseAtPath {
-		if !matched[i] && (!providerBelow || !builderSemanticEdgeBelow(candidate, changed, p.survivors)) {
+		if !matched[i] && (!providerBelow || !builderSemanticEdgeBelow(candidate, changed, p.survivors) || builderBoundByRetyped(candidate, retypedCallers)) {
 			return false
 		}
 	}
@@ -3058,9 +3109,10 @@ func builderEdgeEquivalent(carried, base *graph.Edge) bool {
 // identity the change removed or renamed is not excused, because what the
 // provider said about it describes the layer below, not this generation's
 // tree. A changed signature that makes the compiler bind the call elsewhere —
-// a new overload, a new return type — is detected only where a provider of
-// this build re-checked the file (providerBelowApplies); in any other language
-// that edge stays the base's until the change is indexed as a base.
+// a new overload — is detected only where a provider of this build re-checked
+// the file (providerBelowApplies); in any other language that edge stays the
+// base's until the change is indexed as a base. A new result type is noticed in
+// every language that records it (retypedCallers).
 func builderSemanticEdgeBelow(base *graph.Edge, changed, survivors map[string]struct{}) bool {
 	if base == nil || base.Meta == nil {
 		return false
