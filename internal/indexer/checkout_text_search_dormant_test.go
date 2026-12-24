@@ -17,9 +17,10 @@ import (
 // A routed checkout with no live coordinator is the state a daemon restart
 // leaves every routed worktree in (TestRestartLeavesRoutedWorktreesDormantAndRebuildsNothing):
 // its route is durable, so graph reads are served off it at once, and nothing
-// starts a coordinator until a request uses the checkout. A text search is the
-// one read that needs a live coordinator, so the search starts it and waits for
-// it, bounded, instead of answering that nothing indexes the working copy.
+// starts a coordinator until something selects the checkout. A text search is
+// the one read that needs a live coordinator, so the search starts it and
+// waits for it, bounded, instead of answering that nothing indexes the
+// working copy.
 
 // dormantRoutedFamily tracks a primary, adds linked worktrees after the
 // family's startup inventory so each gets a coordinator, routes each over an

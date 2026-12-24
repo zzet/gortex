@@ -395,11 +395,9 @@ through the build gate, for every one at startup — most of them never read. So
 automatic checkout the startup inventory sees keeps only its catalog row until a
 session or query selects it; the first selection wakes its coordinator, and the
 retry that follows finds the composed view built. A worktree already being served
-is answered from its persisted route after a restart. The first question in it
-starts its coordinator in the background, which picks up what was saved while
-nothing watched the worktree, so an answer can miss such a save until that build
-is done; a `search_text` needs the coordinator and waits up to five seconds for
-it. A `git worktree add` performed
+is answered from its persisted route after a restart, with no coordinator until it
+is selected again or a `search_text` needs one; the search starts it and waits up
+to five seconds for it. A `git worktree add` performed
 while the daemon is running is built eagerly on discovery by default — set
 `views.lazy_worktree_activation: true` (or `GORTEX_WORKTREE_LAZY_ACTIVATION=1`,
 which overrides the file either way) to defer those too, for worktree-heavy trees
