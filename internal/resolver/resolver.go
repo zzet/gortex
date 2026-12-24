@@ -6379,6 +6379,12 @@ func stampLocalFunctionPick(e *graph.Edge, count int) {
 	}
 }
 
+// linksWithinC reports whether both ends of a link are C or C++.
+func (r *Resolver) linksWithinC(e *graph.Edge, target *graph.Node) bool {
+	caller := r.cachedGetNode(e.From)
+	return caller != nil && languageFamily(caller.Language) == "c" && languageFamily(target.Language) == "c"
+}
+
 func (r *Resolver) resolveFunctionCall(e *graph.Edge, funcName string, stats *ResolveStats) {
 	// A restubbed C# using-static bind keeps its tag through the restub;
 	// the tier re-stamps it on a rebind, and nothing else may inherit it.
@@ -6589,14 +6595,15 @@ func (r *Resolver) resolveFunctionCall(e *graph.Edge, funcName string, stats *Re
 	// sole same-package definition is structurally unambiguous and gets
 	// ast_resolved (same rationale as the same-file pick above). Multiple
 	// same-name same-package candidates become known suppressible
-	// text_matched picks, except in Go, where they stay unstamped. A unique
-	// bare function value stays unstamped, like the same-file value read.
+	// text_matched picks, except in Go, where they stay unstamped, and in C
+	// and C++ if one other file declares them all. A unique bare function
+	// value stays unstamped, like the same-file value read.
 	// Method-name fan-out (x.Get()) never reaches
 	// here — it resolves in resolveMethodCall and stays text_matched,
 	// preserving that precision guard.
 	callerDir := r.dirFor(e.FilePath)
 	var samePkg *graph.Node
-	samePkgCount := 0
+	samePkgCount, samePkgOneFile := 0, true
 	for _, c := range candidates {
 		if csharpMember && isCSharpExtension(c) {
 			continue
@@ -6606,12 +6613,19 @@ func (r *Resolver) resolveFunctionCall(e *graph.Edge, funcName string, stats *Re
 			if samePkg == nil {
 				samePkg = c
 			}
+			samePkgOneFile = samePkgOneFile && c.FilePath == samePkg.FilePath
 			samePkgCount++
 		}
 	}
 	if samePkg != nil {
 		e.To = samePkg.ID
-		stampLocalFunctionPick(e, samePkgCount)
+		// Several C or C++ functions with one name in one other file, usually a
+		// header, are mostly overloads or versions for different builds. The
+		// link is open about which one is meant, but it is no chance match that
+		// an answer may hide.
+		if samePkgCount < 2 || !samePkgOneFile || !r.linksWithinC(e, samePkg) {
+			stampLocalFunctionPick(e, samePkgCount)
+		}
 		stats.Resolved++
 		return
 	}
@@ -6622,8 +6636,9 @@ func (r *Resolver) resolveFunctionCall(e *graph.Edge, funcName string, stats *Re
 	// language server later confirms the real target, and the cross-package
 	// guard can revert it when unreachable. Same-file / same-directory picks
 	// above use stampLocalFunctionPick: unique calls are ast_resolved,
-	// ambiguous picks are text_matched (unstamped in Go), and unique bare
-	// function values remain unstamped indeterminate evidence.
+	// ambiguous picks are text_matched (unstamped in Go and for a C or C++
+	// name that one other file repeats), and unique bare function values
+	// remain unstamped indeterminate evidence.
 	for _, c := range candidates {
 		if csharpMember && isCSharpExtension(c) {
 			continue

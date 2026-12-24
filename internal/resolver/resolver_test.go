@@ -313,6 +313,44 @@ func TestResolveFunctionCall_UniqueBareCallTier(t *testing.T) {
 	})
 }
 
+// A header often repeats a C or C++ function name for overloads or different
+// builds. A call from another file of its folder stays unstamped then, because
+// only the version is open. It stays a known name match if several files or the
+// caller's own file repeat the name, and in other languages.
+func TestResolveFunctionCall_NameRepeatedInOneOtherFile(t *testing.T) {
+	for _, tc := range []struct {
+		name, language, caller string
+		files                  []string
+		want                   string
+	}{
+		{"C++, one header", "cpp", "lib/use.cc", []string{"lib/base.h", "lib/base.h"}, ""},
+		{"C, one header", "c", "lib/use.c", []string{"lib/base.h", "lib/base.h"}, ""},
+		{"C++, two headers", "cpp", "lib/use.cc", []string{"lib/a.h", "lib/b.h"}, graph.OriginTextMatched},
+		{"C++, the caller's own file", "cpp", "lib/use.cc", []string{"lib/use.cc", "lib/use.cc"}, graph.OriginTextMatched},
+		{"Kotlin, one other file", "kotlin", "lib/Use.kt", []string{"lib/Base.kt", "lib/Base.kt"}, graph.OriginTextMatched},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			g := graph.New()
+			var targets []string
+			for i, file := range tc.files {
+				id := fmt.Sprintf("%s::fast_L%d", file, i+1)
+				g.AddNode(&graph.Node{ID: id, Kind: graph.KindFunction, Name: "fast", FilePath: file, StartLine: i + 1, Language: tc.language})
+				targets = append(targets, id)
+			}
+			caller := tc.caller + "::width"
+			g.AddNode(&graph.Node{ID: caller, Kind: graph.KindFunction, Name: "width", FilePath: tc.caller, StartLine: 10, Language: tc.language})
+			e := &graph.Edge{From: caller, To: "unresolved::fast", Kind: graph.EdgeCalls, FilePath: tc.caller, Line: 11}
+			g.AddEdge(e)
+
+			New(g).ResolveAll()
+
+			assert.Contains(t, targets, e.To)
+			assert.Equal(t, tc.want, e.Origin)
+			assert.Zero(t, e.Confidence)
+		})
+	}
+}
+
 func TestResolveAll_ExternalImport(t *testing.T) {
 	g := graph.New()
 	g.AddNode(&graph.Node{ID: "main.go", Kind: graph.KindFile, Name: "main.go", FilePath: "main.go", Language: "go"})
