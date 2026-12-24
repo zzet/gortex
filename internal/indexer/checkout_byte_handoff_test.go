@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -15,6 +16,7 @@ import (
 	"github.com/zzet/gortex/internal/gitstate"
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
+	"github.com/zzet/gortex/internal/parser"
 	"github.com/zzet/gortex/internal/semantic"
 	"github.com/zzet/gortex/internal/viewmetrics"
 	"go.uber.org/zap"
@@ -523,6 +525,22 @@ func TestByteMutationAttemptCommitWinsAndErrorsStayIndependent(t *testing.T) {
 	}
 }
 
+func TestByteMutationHoldResumesAfterTheEnrichmentAndEndsWithTheBuild(t *testing.T) {
+	c := &CheckoutCoordinator{}
+	ctx, finish, ok := c.beginByteMutationAttempt(t.Context())
+	require.True(t, ok)
+	defer finish()
+	require.NoError(t, holdByteMutation(ctx, true))
+	waiting, resume := openToByteMutation(ctx)
+	require.False(t, waiting, "nothing waits: the enrichment runs")
+	resume()
+	idle, _ := c.acquirePhysicalDemand()
+	require.False(t, idle)
+	require.NoError(t, ctx.Err(), "the last steps of the build are held again")
+	require.ErrorIs(t, holdByteMutation(ctx, false), context.Canceled)
+	require.ErrorIs(t, context.Cause(ctx), errByteMutationHandoff)
+}
+
 func TestByteMutationPreemptsOwnGateQueueWithoutTakingOtherCheckoutLane(t *testing.T) {
 	f, c, l := newCheckoutMutationFixture(t)
 	old := queueCheckoutSourceEdit(t, f, l, "package fixture\nfunc QueuedHelper(){}\n")
@@ -548,6 +566,7 @@ func TestByteMutationNoPrepareCloseResumesDrainedOldWork(t *testing.T) {
 	t.Setenv("GORTEX_ENRICH_MIN_NODES", "0")
 	f, c, l := newCheckoutMutationFixture(t)
 	p := newMotionContextProvider(t, c)
+	c.followup.manual.Store(true)
 	old := queueCheckoutSourceEdit(t, f, l, "package fixture\nfunc PreservedHelper(){}\n")
 	done := semanticMotionCycle(t, c, t.Context(), p)
 	semanticMotionReceive(t, p.started)
@@ -581,6 +600,119 @@ func TestByteMutationNoPrepareCloseResumesDrainedOldWork(t *testing.T) {
 	require.NoError(t, result.Err)
 	require.True(t, result.Reindexed)
 	require.Equal(t, old.Ticket.Generation, result.RequestedGeneration)
+	require.EqualValues(t, 1, p.calls.Load(), "the build after a stopped enrichment publishes without one")
+}
+
+// passGate holds a build inside its pass: the first Go file parsed once it is
+// armed waits for release.
+type passGate struct {
+	parser.Extractor
+	armed            atomic.Bool
+	entered, release chan struct{}
+}
+
+func (g *passGate) Extract(path string, src []byte) (*parser.ExtractionResult, error) {
+	if g.armed.CompareAndSwap(true, false) {
+		close(g.entered)
+		<-g.release
+	}
+	return g.Extractor.Extract(path, src)
+}
+
+// A save that arrives inside a pass waits for it, and the build it waited for
+// is published. The save waits neither for the enrichment, which the follow-up
+// owes, nor for a torn build to start over.
+func TestByteMutationInsideAPassWaitsForItsPublication(t *testing.T) {
+	t.Setenv("GORTEX_ENRICH_MIN_NODES", "0")
+	for _, torn := range []bool{false, true} {
+		t.Run(map[bool]string{false: "published", true: "torn"}[torn], func(t *testing.T) {
+			if torn {
+				t.Setenv(prepublishFullResampleEnv, "1")
+			}
+			gate := &passGate{entered: make(chan struct{}), release: make(chan struct{})}
+			f, c, l := newCheckoutMutationFixtureWith(t, func(b *SparseGenerationBuilder) {
+				b.Registry = builderRegistry()
+				extractor, ok := b.Registry.GetByLanguage("go")
+				require.True(t, ok)
+				gate.Extractor = extractor
+				b.Registry.Register(gate)
+			})
+			p := newMotionContextProvider(t, c)
+			c.followup.manual.Store(true)
+			old := queueCheckoutSourceEdit(t, f, l, "package fixture\nfunc FirstHelper() {}\n")
+			incarnation := byteFixtureIncarnation(t, f)
+			gate.armed.Store(true)
+			done := semanticMotionCycle(t, c, t.Context(), p)
+			release := sync.OnceFunc(func() { close(gate.release) })
+			t.Cleanup(release)
+			semanticMotionReceive(t, gate.entered)
+
+			type admission struct {
+				m   *CheckoutMutation
+				err error
+			}
+			got := make(chan admission, 1)
+			go func() {
+				m, err := l.BeginCheckoutPhysicalMutation(t.Context(), f.checkoutID, f.worktree, incarnation)
+				got <- admission{m, err}
+			}()
+			require.Eventually(t, func() bool {
+				c.byteMu.Lock()
+				defer c.byteMu.Unlock()
+				return c.byteDemand == 1
+			}, 10*time.Second, time.Millisecond)
+			if torn {
+				builderWriteFile(t, f.worktree, "helper.go", "package fixture\nfunc MovedHelper() {}\n")
+			}
+			release()
+			semanticMotionReceive(t, done)
+			result := semanticMotionReceive(t, got)
+			require.NoError(t, result.err)
+			defer result.m.Close()
+			require.Zero(t, p.calls.Load(), "the save must not wait for the enrichment too")
+			if torn {
+				require.Zero(t, f.route().DirtyGenerationID, "a torn build must not start over while a save waits")
+				return
+			}
+			require.NoError(t, awaitCheckoutRefresh(t, old).Err, "the build the save waited for must be published")
+			owed, err := c.SemanticPending(t.Context())
+			require.NoError(t, err)
+			require.NotEmpty(t, owed.Paths, "the skipped enrichment is owed to the follow-up")
+		})
+	}
+}
+
+// A build that ends stopped leaves the next one what it had taken: its parent,
+// or the order to build direct.
+func TestStoppedBuildReturnsItsDirtyParent(t *testing.T) {
+	for _, direct := range []bool{false, true} {
+		t.Run(map[bool]string{false: "parent", true: "ordered direct"}[direct], func(t *testing.T) {
+			f, c, l := newCheckoutMutationFixture(t)
+			first := queueCheckoutSourceEdit(t, f, l, "package fixture\nfunc FirstHelper() {}\n")
+			c.cycle(t.Context())
+			require.NoError(t, awaitCheckoutRefresh(t, first).Err)
+			want := f.route().DirtyGenerationID
+			require.Positive(t, want)
+
+			second := queueCheckoutSourceEdit(t, f, l, "package fixture\nfunc SecondHelper() {}\n")
+			if direct {
+				want = f.route().CommitGenerationID
+				c.compaction.forceDirect.Store(true)
+			}
+			ctx, stop := context.WithCancel(t.Context())
+			defer stop()
+			c.dirtyBarrier = stop
+			c.reconcile(ctx)
+			require.Zero(t, f.route().DirtyGenerationID, "the stopped build published nothing")
+
+			c.dirtyBarrier = nil
+			c.cycle(t.Context())
+			require.NoError(t, awaitCheckoutRefresh(t, second).Err)
+			row, found := f.generation(f.route().DirtyGenerationID)
+			require.True(t, found)
+			require.Equal(t, want, row.BaseGenerationID)
+		})
+	}
 }
 
 // Immutable commit enrichment runs in its own checkout. Hold only the later

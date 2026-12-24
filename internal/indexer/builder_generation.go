@@ -391,6 +391,10 @@ type EnrichmentOutcome struct {
 	// it may have read the changed files from disk after the parse
 	// (buildContentProof.noteUnscopedReader).
 	readWorkingCopy bool
+	// leftToFollowup reports that a mutation waited for this build when the
+	// stage was due: it was skipped, and is owed to the follow-up as if the
+	// build had deferred it (BuildRequest.deferEnrichment).
+	leftToFollowup bool
 }
 
 // BuildReport is what one build did — and, as importantly, what it could not
@@ -1357,6 +1361,14 @@ func (b *SparseGenerationBuilder) runEnrichment(
 		return
 	}
 	out := &report.Enrichment
+	if b.Semantic != nil {
+		waiting, resume := openToByteMutation(ctx)
+		if waiting {
+			out.leftToFollowup = true
+			return
+		}
+		defer resume()
+	}
 	out.Requested = true
 	if b.Semantic == nil {
 		out.Disabled = true
@@ -4047,7 +4059,7 @@ func (b *SparseGenerationBuilder) semanticProducerRow(req BuildRequest, report *
 			return complete, true
 		}
 		return incomplete(req.committedTypes.reason)
-	case req.deferEnrichment:
+	case req.deferEnrichment || report.Enrichment.leftToFollowup:
 		return incomplete(graphview.ReasonDeferredToFollowup)
 	case req.followup || len(report.Enrichment.Ran) > 0:
 		return complete, true

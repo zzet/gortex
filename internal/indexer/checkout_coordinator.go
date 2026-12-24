@@ -463,6 +463,9 @@ type CheckoutCycle struct {
 	// stand on (selectDirtyParent) and, when none, the fallback reason code.
 	DirtyParentCandidate int64
 	DirtyChainReason     string
+	// dirtyParentTaken is the preferred parent the cycle's build took. A build
+	// that is stopped or torn gives it back (returnDirtyParent).
+	dirtyParentTaken int64
 	// DirtyBatchRemaining is how many changed paths the cycle's working-tree
 	// build left for the next batch: the routed layer is a step towards the
 	// working tree, not the working tree, so the cycle completes no refresh
@@ -4315,6 +4318,9 @@ func (c *CheckoutCoordinator) reconcileDirtySlot(
 	endDelta := editDeltaBegin() // a background stack pre-warm yields to the build
 	generationID, builtKey, err := c.buildDirtyLayerForSlot(ctx, route.GraphID, commitGeneration, selection, sample, out)
 	endDelta()
+	if generationID == 0 && (err == nil || ctx.Err() != nil || errors.Is(err, context.Canceled) || workingTreeMovedWhileSampling(err)) {
+		c.returnDirtyParent(selection, out.dirtyParentTaken)
+	}
 	if err != nil {
 		return err
 	}
@@ -4575,7 +4581,7 @@ func (c *CheckoutCoordinator) buildDirtyLayerAttempts(
 		}
 		if err == nil {
 			stamped.BaseGenerationID = commitGeneration
-			if report.outpacedSample {
+			if report.outpacedSample || report.Enrichment.leftToFollowup {
 				c.noteBuildMotion()
 			}
 			return dirtyLayerBuild{
@@ -4606,6 +4612,11 @@ func (c *CheckoutCoordinator) buildDirtyLayerAttempts(
 			// owed a retirement like a torn attempt, so a canceled compaction
 			// or a failed edit leaks no payload.
 			c.deferFailedGeneration(ctx, generationID)
+			if report.Enrichment.Requested && byteMutationOwnCancellation(ctx, err) {
+				// A mutation stopped the enrichment: the next build publishes
+				// without it, so the next mutation cannot stop that one too.
+				c.noteBuildMotion()
+			}
 			return dirtyLayerBuild{Work: work}, err
 		}
 		// The refused attempt is a whole payload for a state the checkout has
