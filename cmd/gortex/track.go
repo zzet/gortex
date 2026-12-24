@@ -242,7 +242,7 @@ func runTrack(cmd *cobra.Command, args []string) error {
 	daemonName := trackName
 	if already {
 		if entry := gc.FindRepoByPath(absPath); entry != nil && trackName != "" && trackName != config.ResolvePrefix(*entry) {
-			return fmt.Errorf("%s is already configured; set name: %s in the global config and run `gortex daemon reload`", absPath, trackName)
+			return indexer.ConfiguredNameError(absPath, config.ResolvePrefix(*entry), trackName)
 		}
 		if entry := gc.FindRepoByPath(absPath); entry != nil && daemonName == "" {
 			daemonName = entry.Name

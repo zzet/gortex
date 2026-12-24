@@ -1,13 +1,19 @@
 package main
 
 import (
+	"cmp"
 	"encoding/json"
 	"fmt"
 	"io"
+	"path/filepath"
 	"strings"
 	"time"
 
 	"github.com/spf13/cobra"
+
+	"github.com/zzet/gortex/internal/gitstate"
+	"github.com/zzet/gortex/internal/indexer"
+	"github.com/zzet/gortex/internal/textsafe"
 )
 
 // checkoutsDaemonTool is the daemon-tool relay seam these verbs share. It is
@@ -145,7 +151,7 @@ func runReposSetPrimary(cmd *cobra.Command, args []string) error {
 	if checkoutsConfirm {
 		toolArgs["confirm"] = true
 	}
-	raw, err := checkoutsDaemonTool(checkoutsIndex, "set_primary_checkout", toolArgs)
+	raw, err := checkoutsDaemonTool(setPrimaryRelayPath(cmd, args[0]), "set_primary_checkout", toolArgs)
 	if err != nil {
 		return err
 	}
@@ -156,8 +162,24 @@ func runReposSetPrimary(cmd *cobra.Command, args []string) error {
 	if err := json.Unmarshal(raw, &payload); err != nil {
 		return emitDaemonJSON(cmd, raw)
 	}
-	renderSetPrimary(cmd.OutOrStdout(), payload)
+	// The command that closes a preview has to work from the same directory.
+	target := payload.GraphID
+	if filepath.IsAbs(args[0]) {
+		target = textsafe.ShellArg(args[0], target)
+	}
+	renderSetPrimary(cmd.OutOrStdout(), payload, target)
 	return nil
+}
+
+// setPrimaryRelayPath is the repository path a set-primary request relays
+// through. An absolute target names a tracked checkout itself, so the command
+// that primaryBranchWarning prints works from any directory. An explicit
+// --index or --repo wins.
+func setPrimaryRelayPath(cmd *cobra.Command, target string) string {
+	if filepath.IsAbs(target) && !cmd.Flags().Changed("index") && !cmd.Flags().Changed("repo") {
+		return target
+	}
+	return checkoutsIndex
 }
 
 func runReposForget(cmd *cobra.Command, args []string) error {
@@ -476,29 +498,45 @@ func primaryBranchWarning(family familyPayload) string {
 	warning := fmt.Sprintf("primary %s is on %s, not the default branch %s, so automatic worktrees compose over it",
 		family.PrimaryRepoPrefix, on, family.DefaultBranch)
 	defaultRef := "refs/heads/" + family.DefaultBranch
-	dedicated, observed := "", ""
+	dedicated, linked, mainFolder := "", "", ""
 	for _, checkout := range family.Checkouts {
 		if checkout.HeadRef != defaultRef {
 			continue
 		}
-		if dedicated == "" && checkout.GraphID != "" {
-			dedicated = checkout.RootPath
+		isMain := checkout.AdminName == gitstate.MainAdminName
+		// A bare repository's own directory has a HEAD but no files, so it
+		// cannot be the checkout to serve from.
+		if isMain && indexer.IsBareRepoRoot(checkout.RootPath) {
+			continue
 		}
-		if observed == "" {
-			observed = checkout.RootPath
+		switch {
+		case checkout.GraphID != "":
+			dedicated = cmp.Or(dedicated, checkout.RootPath)
+		case isMain:
+			mainFolder = cmp.Or(mainFolder, checkout.RootPath)
+		default:
+			linked = cmp.Or(linked, checkout.RootPath)
 		}
 	}
+	path := textsafe.ShellArg(cmp.Or(dedicated, mainFolder, linked), "<path>")
+	// A plain track of a linked worktree is a no-op: it is served over the
+	// primary already. Only --as-worktree gives it the graph set-primary needs.
+	first := ""
 	switch {
 	case dedicated != "":
-		return warning + fmt.Sprintf("; to serve them from %s, preview `gortex repos set-primary %s` and rerun it with --confirm",
-			family.DefaultBranch, dedicated)
-	case observed != "":
-		return warning + fmt.Sprintf("; to serve them from %s, track %s and then run `gortex repos set-primary %s`",
-			family.DefaultBranch, observed, observed)
+	case mainFolder != "":
+		first = fmt.Sprintf("run `gortex track --wait %s`, ", path)
+	case linked != "":
+		first = fmt.Sprintf("run `gortex track --as-worktree --wait %s`, ", path)
 	default:
-		return warning + fmt.Sprintf("; to serve them from %s, track a checkout of it and then run `gortex repos set-primary <path>`",
-			family.DefaultBranch)
+		// A listing cut by the response budget cannot prove the absence.
+		if family.OriginalCountCheckouts <= len(family.Checkouts) {
+			warning += "; no checkout is on " + family.DefaultBranch
+		}
+		first = fmt.Sprintf("add a worktree for %s, run `gortex track --as-worktree --wait %s`, ", family.DefaultBranch, path)
 	}
+	return warning + fmt.Sprintf("; to serve them from %s, %spreview `gortex repos set-primary %s` and rerun it with --confirm",
+		family.DefaultBranch, first, path)
 }
 
 func renderFamilyBudgetNotices(w io.Writer, family familyPayload) {
@@ -596,7 +634,7 @@ func renderDependentList(w io.Writer, label string, dependents []dependentPayloa
 	}
 }
 
-func renderSetPrimary(w io.Writer, payload setPrimaryPayload) {
+func renderSetPrimary(w io.Writer, payload setPrimaryPayload, target string) {
 	if payload.Status == "preview" {
 		fmt.Fprintf(w, "preview: %s would become the primary corpus of family %s\n",
 			payload.RepoPrefix, payload.FamilyID)
@@ -616,7 +654,7 @@ func renderSetPrimary(w io.Writer, payload setPrimaryPayload) {
 	}
 	if payload.Status == "preview" {
 		fmt.Fprintf(w, "  ready: %t\n", payload.Ready)
-		fmt.Fprintln(w, "  run: gortex repos set-primary "+payload.GraphID+" --confirm")
+		fmt.Fprintln(w, "  run: gortex repos set-primary "+target+" --confirm")
 		return
 	}
 	if len(payload.Rebuilt) > 0 {
