@@ -356,7 +356,7 @@ func (s *Store) beginMaintenanceWriteLockedWithin(ctx context.Context, wait time
 	if err != nil {
 		return nil, func() {}, fmt.Errorf("maintenance write: writer connection: %w", err)
 	}
-	tx, err := s.beginWriteOnContext(ctx, conn)
+	tx, err := s.beginWriteOnConnContext(ctx, conn)
 	if err != nil {
 		release()
 		return nil, func() {}, err

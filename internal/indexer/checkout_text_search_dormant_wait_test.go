@@ -63,7 +63,10 @@ func TestSearchWaitEndsAtOnceWhenTheStartLeavesNoCoordinator(t *testing.T) {
 	// Accepted, but the build found nothing to start: no coordinator, and no
 	// activation left in flight.
 	tl, asked := dormantWaitLifecycle(t, []string{"gone", "broken"}, func(*CheckoutLifecycle, string) bool { return true })
-	tl.coordinatorStartFailures = map[string]CoordinatorStartFailure{"broken": {CheckoutID: "broken", Reason: "boom"}}
+	tl.coordinatorStartFailures = map[string]CoordinatorStartFailure{
+		"broken": {CheckoutID: "broken", Reason: "boom"},
+		"begun":  {CheckoutID: "begun", Reason: "bang"},
+	}
 
 	started := time.Now()
 	coordinator, why := tl.coordinatorForText(context.Background(), "gone")
@@ -71,7 +74,18 @@ func TestSearchWaitEndsAtOnceWhenTheStartLeavesNoCoordinator(t *testing.T) {
 	assert.Equal(t, searchUnservedNotUp, why)
 	_, why = tl.coordinatorForText(context.Background(), "broken")
 	assert.Equal(t, searchUnservedNotUp+": boom", why, "a recorded start failure is the reason")
-	assert.Less(t, time.Since(started), checkoutTextResumeWait, "nothing could arrive, so neither search waited out the bound")
+	// The request's own use began this start, and it fails while the search waits.
+	tl.coordMu.Lock()
+	tl.coordinatorActivating["begun"] = struct{}{}
+	tl.coordMu.Unlock()
+	time.AfterFunc(5*checkoutTextResumePoll, func() {
+		tl.coordMu.Lock()
+		defer tl.coordMu.Unlock()
+		delete(tl.coordinatorActivating, "begun")
+	})
+	_, why = tl.coordinatorForText(context.Background(), "begun")
+	assert.Equal(t, searchUnservedNotUp+": bang", why, "the reason does not depend on who asked for the start")
+	assert.Less(t, time.Since(started), checkoutTextResumeWait, "nothing could arrive, so no search waited out the bound")
 	assert.Len(t, *asked, 2)
 }
 
