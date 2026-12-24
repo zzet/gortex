@@ -3,6 +3,7 @@ package store_sqlite
 import (
 	"cmp"
 	"context"
+	"fmt"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -24,7 +25,7 @@ func TestReadImpactEdgesSQLiteFilteredPrefixAcrossAnchors(t *testing.T) {
 	edges = append(edges,
 		&graph.Edge{From: "first", To: "z", Kind: graph.EdgeCalls, Line: 141, Confidence: .75, ConfidenceLabel: "INFERRED", Origin: graph.OriginLSPResolved},
 		&graph.Edge{From: "second", To: "z", Kind: graph.EdgeReferences},
-		&graph.Edge{From: "third", To: "a", Kind: graph.EdgeCalls},
+		&graph.Edge{From: "third", To: "zz", Kind: graph.EdgeCalls},
 	)
 	s.AddBatch(nil, edges)
 	q := graph.ImpactEdgeQuery{Limit: 2, ScanLimit: 5000, WithMeta: true}
@@ -38,7 +39,7 @@ func TestReadImpactEdgesSQLiteFilteredPrefixAcrossAnchors(t *testing.T) {
 		return visible, ctx.Err()
 	})
 	read := func() graph.ImpactEdgeBatch {
-		batch, err := graph.ReadImpactEdges(t.Context(), s, []string{"z", "a", "z"}, q)
+		batch, err := graph.ReadImpactEdges(t.Context(), s, []string{"zz", "z", "zz"}, q)
 		require.NoError(t, err)
 		return batch
 	}
@@ -46,7 +47,7 @@ func TestReadImpactEdgesSQLiteFilteredPrefixAcrossAnchors(t *testing.T) {
 	require.True(t, prefix.Truncated)
 	require.Equal(t, 143, prefix.Scanned)
 	require.Len(t, prefix.Rows["z"], 2)
-	require.Empty(t, prefix.Rows["a"])
+	require.Empty(t, prefix.Rows["zz"])
 	first := prefix.Rows["z"][0]
 	require.Equal(t, "first", first.From)
 	require.Equal(t, .75, first.Confidence)
@@ -58,8 +59,8 @@ func TestReadImpactEdgesSQLiteFilteredPrefixAcrossAnchors(t *testing.T) {
 	require.False(t, exact.Truncated)
 	require.Equal(t, 143, exact.Scanned)
 	require.Equal(t, prefix.Rows["z"], exact.Rows["z"])
-	require.Len(t, exact.Rows["a"], 1)
-	require.Equal(t, "third", exact.Rows["a"][0].From)
+	require.Len(t, exact.Rows["zz"], 1)
+	require.Equal(t, "third", exact.Rows["zz"][0].From)
 	q.ScanLimit = 140
 	cut := read()
 	require.True(t, cut.Truncated)
@@ -67,7 +68,7 @@ func TestReadImpactEdgesSQLiteFilteredPrefixAcrossAnchors(t *testing.T) {
 	require.Empty(t, cut.Rows)
 }
 
-func TestReadImpactEdgesSQLiteResumesIncomingInCallerOrder(t *testing.T) {
+func TestReadImpactEdgesSQLiteResumesIncomingRows(t *testing.T) {
 	s, err := Open(filepath.Join(t.TempDir(), "resume.sqlite"))
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = s.Close() })
@@ -166,4 +167,131 @@ func TestReadImpactEdgesSQLiteLightPreservesTypeOrigin(t *testing.T) {
 	require.Equal(t, graph.OriginLSPResolved, edge.Origin)
 	require.Equal(t, .8, edge.Confidence)
 	require.Equal(t, "INFERRED", edge.ConfidenceLabel)
+}
+
+func TestReadImpactEdgesSQLiteSpendsIncomingBudgetInIDOrder(t *testing.T) {
+	s, err := Open(filepath.Join(t.TempDir(), "unsorted.sqlite"))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = s.Close() })
+	for _, to := range []string{"c", "a", "b"} {
+		s.AddBatch(nil, []*graph.Edge{{From: "f", To: to, Kind: graph.EdgeCalls, Line: 1}, {From: "g", To: to, Kind: graph.EdgeCalls, Line: 1}})
+	}
+	ids := []string{"c", "a", "b", "a"}
+	batch, err := s.ReadImpactEdges(t.Context(), ids, graph.ImpactEdgeQuery{Limit: 3, ScanLimit: 100})
+	require.NoError(t, err)
+	require.True(t, batch.Truncated)
+	require.Len(t, batch.Rows["a"], 2)
+	require.Len(t, batch.Rows["b"], 1)
+	require.Empty(t, batch.Rows["c"])
+	require.Equal(t, []string{"c", "a", "b", "a"}, ids)
+}
+
+func TestReadImpactEdgesSQLiteCutAnchorResumesUnderMask(t *testing.T) {
+	s, err := Open(filepath.Join(t.TempDir(), "masked.sqlite"))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = s.Close() })
+	var edges []*graph.Edge
+	for i := 299; i >= 0; i-- {
+		edges = append(edges, &graph.Edge{From: fmt.Sprintf("c%03d", i), To: "z", Kind: graph.EdgeCalls, Line: 1})
+	}
+	s.AddBatch(nil, append(edges, &graph.Edge{From: "zzz", To: "z", Kind: graph.EdgeCalls, Line: 1}))
+	_, err = s.writerDB.Exec(`UPDATE edges SET line = 'corrupt' WHERE from_id = 'zzz'`)
+	require.NoError(t, err)
+	q := graph.ImpactEdgeQuery{Limit: 5, ScanLimit: 250}.WithVisibility(func(ctx context.Context, rows []*graph.Edge) ([]*graph.Edge, error) {
+		return slices.DeleteFunc(rows, func(e *graph.Edge) bool { return e.From > "c000" && e.From < "c200" }), ctx.Err()
+	})
+	batch, err := s.ReadImpactEdges(t.Context(), []string{"z"}, q)
+	require.NoError(t, err)
+	require.True(t, batch.Truncated)
+	var from []string
+	for _, e := range batch.Rows["z"] {
+		from = append(from, e.From)
+	}
+	require.Equal(t, []string{"c000", "c200", "c201", "c202", "c203"}, from)
+}
+
+func TestReadImpactEdgesSQLiteCutIgnoresRowOrder(t *testing.T) {
+	var edges []*graph.Edge
+	for _, to := range []string{"a", "b"} {
+		for i := range 6 {
+			edges = append(edges, &graph.Edge{From: "c" + strconv.Itoa(i), To: to, Kind: graph.EdgeCalls, Line: 1})
+		}
+	}
+	reversed := slices.Clone(edges)
+	slices.Reverse(reversed)
+	for _, tc := range []struct {
+		name        string
+		limit, scan int
+		hidden      string
+		want        []string
+	}{
+		{name: "below both limits", limit: 100, scan: 100, want: []string{"ac0", "ac1", "ac2", "ac3", "ac4", "ac5", "bc0", "bc1", "bc2", "bc3", "bc4", "bc5"}},
+		{name: "above the visible limit", limit: 8, scan: 100, want: []string{"ac0", "ac1", "ac2", "ac3", "ac4", "ac5", "bc0", "bc1"}},
+		{name: "above the scan limit", limit: 100, scan: 8, want: []string{"ac0", "ac1", "ac2", "ac3", "ac4", "ac5", "bc0", "bc1"}},
+		{name: "mask reads past the cut anchor", limit: 2, scan: 100, hidden: "c1", want: []string{"ac0", "ac2"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, rows := range [][]*graph.Edge{edges, reversed} {
+				s, err := Open(filepath.Join(t.TempDir(), "order.sqlite"))
+				require.NoError(t, err)
+				s.AddBatch(nil, rows)
+				q := graph.ImpactEdgeQuery{Limit: tc.limit, ScanLimit: tc.scan}
+				if tc.hidden != "" {
+					q = q.WithVisibility(func(ctx context.Context, rows []*graph.Edge) ([]*graph.Edge, error) {
+						return slices.DeleteFunc(rows, func(e *graph.Edge) bool { return e.From == tc.hidden }), ctx.Err()
+					})
+				}
+				batch, err := s.ReadImpactEdges(t.Context(), []string{"b", "a"}, q)
+				require.NoError(t, err)
+				require.NoError(t, s.Close())
+				var got []string
+				for _, to := range []string{"a", "b"} {
+					for _, e := range batch.Rows[to] {
+						got = append(got, e.To+e.From)
+					}
+				}
+				require.Equal(t, tc.want, got)
+				require.Equal(t, len(tc.want) < len(edges), batch.Truncated)
+			}
+		})
+	}
+}
+
+func TestReadImpactEdgesSQLiteCutAnchorReadsPastItsFirstPage(t *testing.T) {
+	for _, tc := range []struct {
+		name, anchor string
+		skipped      graph.EdgeKind
+		want         []string
+	}{
+		{name: "rejected kinds", anchor: "z", skipped: graph.EdgeImports, want: []string{"c0", "c1", "r0", "r1", "r2"}},
+		{name: "rows the scanner drops", anchor: "f#param:x", skipped: graph.EdgeImplements, want: []string{"c0", "c1", "r0", "r1", "r2"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, err := Open(filepath.Join(t.TempDir(), "page.sqlite"))
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = s.Close() })
+			var edges []*graph.Edge
+			for i := range 10 {
+				n := strconv.Itoa(i)
+				edges = append(edges,
+					&graph.Edge{From: "s" + n, To: tc.anchor, Kind: graph.EdgeImports},
+					&graph.Edge{From: "r" + n, To: tc.anchor, Kind: graph.EdgeReferences},
+				)
+			}
+			edges = append(edges, &graph.Edge{From: "c0", To: tc.anchor, Kind: graph.EdgeCalls}, &graph.Edge{From: "c1", To: tc.anchor, Kind: graph.EdgeCalls})
+			s.AddBatch(nil, edges)
+			_, err = s.writerDB.Exec(`UPDATE edges SET kind = ? WHERE kind = ?`, tc.skipped, graph.EdgeImports)
+			require.NoError(t, err)
+			batch, err := s.ReadImpactEdges(t.Context(), []string{tc.anchor}, graph.ImpactEdgeQuery{Limit: 5, ScanLimit: 100, Accept: func(k graph.EdgeKind) bool {
+				return k != graph.EdgeImports
+			}})
+			require.NoError(t, err)
+			require.True(t, batch.Truncated)
+			var from []string
+			for _, e := range batch.Rows[tc.anchor] {
+				from = append(from, e.From)
+			}
+			require.Equal(t, tc.want, from)
+		})
+	}
 }
