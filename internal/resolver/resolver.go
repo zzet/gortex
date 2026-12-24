@@ -3082,7 +3082,8 @@ func (r *Resolver) ResolveAllContext(ctx context.Context) (retStats *ResolveStat
 		// That bounds what this pass pays while holding ResolveMutex; it does
 		// not make it zero. A stale store costs this boundary the refresh's
 		// pass budget, plus the one index already in flight, plus one bounded
-		// sqlite_schema reload at the end of a completed pass, and the
+		// sqlite_schema reload at the end of a completed pass, for each family
+		// of indexes that is due, and the
 		// remaining indexes ride a resume cursor to the next boundary rather
 		// than being re-started from the head there. Outside that bound, and
 		// still under ResolveMutex: two health probes, the present-index list
