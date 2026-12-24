@@ -113,6 +113,13 @@ func (s *Server) handleSafeDeleteSymbol(ctx context.Context, req mcp.CallToolReq
 		return mcp.NewToolResultError(externalRefusal(node, id, "symbol has no line range: "+id)), nil
 	}
 
+	// Read before the references: it only ever goes from pending to resolved.
+	// force covers the symbol's own references, not those of cascade members.
+	linksPending := s.multiIndexer.StartupLinksPending()
+	if linksPending && !dryRun && (!force || cascadeMode == cascadeModeApply) {
+		return s.unresolvedReferencesRefusal(), nil
+	}
+
 	// Structural edges like defines and member_of do not block deletion.
 	refs := collectReferencingEdges(g, node)
 	// A call that an edit added and the graph has not read yet blocks the
@@ -140,6 +147,10 @@ func (s *Server) handleSafeDeleteSymbol(ctx context.Context, req mcp.CallToolReq
 		}
 		label := s.labelRelations(ctx, gaps, []string{id}, nil)
 		label.apply(result)
+		if linksPending {
+			result["complete"] = false
+			result["reference_count_note"] = "not final: the references in the index are not resolved yet" + s.warmupSnapshot().progress() + ", so more of them can appear"
+		}
 		res, err := s.respondJSONOrTOON(ctx, req, result)
 		return label.decorate(res), err
 	}

@@ -435,7 +435,22 @@ func (t *MutationTicket) TierState() MutationTierState {
 
 // CompleteStartupRelations is called only after successful warmup resolution.
 // ResetBatch also serves cancelled warmup and cannot certify this boundary.
-func (mi *MultiIndexer) CompleteStartupRelations() { mi.relationsPending.Store(false) }
+func (mi *MultiIndexer) CompleteStartupRelations() {
+	mi.CompleteStartupLinks()
+	mi.relationsPending.Store(false)
+}
+
+// StartupLinksPending reports whether the startup still owes its resolve: files
+// are parsed, but their references are not bound to symbols yet, so a used
+// symbol can have no incoming reference. It ends before RelationsPending, which
+// also covers semantic enrichment, and stays set when the resolve failed.
+func (mi *MultiIndexer) StartupLinksPending() bool {
+	return mi != nil && mi.startupLinksPending.Load()
+}
+
+// CompleteStartupLinks is called once the references in and between the
+// repositories are resolved, or when the startup found nothing to resolve.
+func (mi *MultiIndexer) CompleteStartupLinks() { mi.startupLinksPending.Store(false) }
 
 func (w *Watcher) markDeferredMutationTiers(frontier map[string]uint64) {
 	w.mu.Lock()

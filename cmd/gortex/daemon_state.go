@@ -1313,8 +1313,11 @@ func warmupDaemonStateContext(ctx context.Context, state *daemonState, logger *z
 	// path): the graph is queryable. Flip ready before the multi-minute
 	// enrichment so clients can start issuing queries immediately. Everything
 	// below runs in the background after ready and finishes at MarkEnriched.
-	if markReady != nil && resolveOK {
-		markReady()
+	if resolveOK {
+		state.multiIndexer.CompleteStartupLinks()
+		if markReady != nil {
+			markReady()
+		}
 	}
 	killpoint.Reached("deferred_passes")
 

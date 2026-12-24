@@ -3348,11 +3348,7 @@ func (s *Server) handleGetCallers(ctx context.Context, req mcp.CallToolRequest) 
 		// Classification reads the same request-scoped view the query
 		// ran on: the base graph misreports overlay-only symbols and
 		// still counts callers an overlay tombstone removed.
-		if node != nil {
-			sg.Caveat = graph.CaveatForZeroEdgeResolved(s.readerFor(ctx), id)
-		} else {
-			sg.Caveat = graph.CaveatForZeroEdge(s.readerFor(ctx), id)
-		}
+		sg.Caveat = s.zeroEdgeCaveat(ctx, node, id)
 	} else if len(direct) > 0 && graph.WeakUsageEvidenceOnly(direct) {
 		// Populated, but every direct caller is a bare-name match — the
 		// shape a common method name (`Get`, `Run`, `Close`) produces.
@@ -3706,11 +3702,7 @@ func (s *Server) handleFindUsages(ctx context.Context, req mcp.CallToolRequest) 
 		// A node the request's view resolved (an overlay-served symbol
 		// among them) is never a mistyped id. Classification reads the
 		// same request-scoped view the query ran on, never the base graph.
-		if node != nil {
-			sg.Caveat = graph.CaveatForZeroEdgeResolved(s.readerFor(ctx), id)
-		} else {
-			sg.Caveat = graph.CaveatForZeroEdge(s.readerFor(ctx), id)
-		}
+		sg.Caveat = s.zeroEdgeCaveat(ctx, node, id)
 	} else if len(sg.Edges) > 0 && graph.WeakUsageEvidenceOnly(sg.Edges) {
 		// Populated, but every usage is a name-only match — the shape a
 		// common symbol name produces. Left uncaveated this reads as proof
