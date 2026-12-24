@@ -67,6 +67,7 @@ func (idx *Indexer) parkReturnedImports(graphPath string, prior, fresh []*graph.
 	if len(names) == 0 {
 		return nil
 	}
+	batch.recordExportsChanged()
 	rows := make(map[string][]*graph.Edge)
 	for _, e := range idx.graph.GetInEdges(module.file.ID) {
 		if e != nil && (e.Kind == graph.EdgeImports || e.Kind == graph.EdgeReExports) && closureJSTSPath(e.FilePath) &&

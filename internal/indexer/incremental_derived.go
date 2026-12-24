@@ -314,33 +314,25 @@ func (mi *MultiIndexer) runIncrementalDerivedPassesWithPriorTopologyHeld(
 	}
 	mi.mu.RUnlock()
 
-	republishHierarchy := merged.hierarchyUnchanged() && prior.covers(merged.Files)
-	// A save the plan does not flag for declarations still re-derived its
-	// files (the eviction took the rows recorded at them): their hierarchy,
-	// unchanged, is republished as well, or a delta that covers the path
-	// masks the lower copy and the rows are lost.
-	if !merged.Flags.Has(DerivedInvalidatesDeclarations) && republishHierarchy && len(prior.hierarchy) > 0 {
-		phase := time.Now()
-		hierarchy := prior.hierarchyNow(mi.graph)
-		mi.graph.AddBatch(nil, hierarchy)
-		report.HierarchyRepublished = len(prior.hierarchy)
-		// The prior rows of a store indexed by an earlier version can hold
-		// implements guesses for languages that implement by declaration;
-		// republishing must not keep them alive.
-		resolver.New(mi.graph).DropDeclaredLanguageGuesses(hierarchy)
-		report.HierarchyMs += time.Since(phase).Milliseconds()
-	} else if merged.Flags.Has(DerivedInvalidatesDeclarations) && len(merged.TypeIDs) > 0 && republishHierarchy {
+	// The files that only have references bound again kept their rows.
+	changed := merged.changedFiles()
+	if merged.hierarchyUnchanged() && prior.covers(changed) {
 		// The files' hierarchy is as it was, so the inference would land
 		// exactly the rows it landed before the eviction took them: they are
 		// republished instead of re-inferred over the repository's
-		// interfaces.
+		// interfaces. The flags and types do not matter here: a save of
+		// methods whose types are declared elsewhere names no type, and
+		// without its rows a delta that covers the path masks the lower copy.
 		phase := time.Now()
 		if len(prior.hierarchy) > 0 {
 			hierarchy := prior.hierarchyNow(mi.graph)
 			mi.graph.AddBatch(nil, hierarchy)
+			// The prior rows of a store indexed by an earlier version can hold
+			// implements guesses for languages that implement by declaration;
+			// republishing must not keep them alive.
 			resolver.New(mi.graph).DropDeclaredLanguageGuesses(hierarchy)
+			report.HierarchyRepublished = len(hierarchy)
 		}
-		report.HierarchyRepublished = len(prior.hierarchy)
 		report.HierarchyMs += time.Since(phase).Milliseconds()
 	} else if merged.Flags.Has(DerivedInvalidatesDeclarations) && len(merged.TypeIDs) > 0 {
 		typeFrontier := make(map[string]bool, len(merged.TypeIDs))
@@ -406,14 +398,14 @@ func (mi *MultiIndexer) runIncrementalDerivedPassesWithPriorTopologyHeld(
 		report.Capability = readsEnv + execProc + fields
 		report.CapabilityMs = time.Since(phase).Milliseconds()
 		notePassFaults("capability")
-	} else if prior.covers(merged.Files) {
+	} else if prior.covers(changed) {
 		// The runtime fingerprint is unchanged, but every file here was
 		// structurally re-parsed: the eviction deleted the capability rows its
 		// nodes source (and the ones pointing at its re-keyed definitions), and
 		// nothing else re-derives them. The prior bounds that to the files and
 		// the sources whose rows the eviction deleted.
 		phase = time.Now()
-		readsEnv, execProc, fields := synthesizeCapabilityEdgesForFilesWithPrior(mi.graph, prior, merged.Files)
+		readsEnv, execProc, fields := synthesizeCapabilityEdgesForFilesWithPrior(mi.graph, prior, changed)
 		report.Capability = readsEnv + execProc + fields
 		report.CapabilityMs = time.Since(phase).Milliseconds()
 		notePassFaults("capability")
@@ -421,11 +413,11 @@ func (mi *MultiIndexer) runIncrementalDerivedPassesWithPriorTopologyHeld(
 	frameworkRuns := merged.Flags.Has(DerivedInvalidatesDeclarations) ||
 		merged.Flags.Has(DerivedInvalidatesImports) ||
 		merged.Flags.Has(DerivedInvalidatesRuntime)
-	if !frameworkRuns && prior.covers(merged.Files) && prior.fnValue != nil {
+	if !frameworkRuns && prior.covers(changed) && prior.fnValue != nil {
 		// The files were re-parsed, so their fn-value registrations went with
 		// the eviction; no framework pass runs to land them again.
 		phase = time.Now()
-		report.Framework = resolver.ResolveFnValueCallbacksForFiles(mi.graph, merged.Files, prior.fnValue)
+		report.Framework = resolver.ResolveFnValueCallbacksForFiles(mi.graph, changed, prior.fnValue)
 		report.FrameworkMs = time.Since(phase).Milliseconds()
 		notePassFaults("framework")
 	}
