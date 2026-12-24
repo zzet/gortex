@@ -5,8 +5,10 @@ package indexer
 import (
 	"context"
 	"fmt"
+	"os"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/require"
@@ -14,6 +16,7 @@ import (
 	"go.uber.org/zap/zaptest/observer"
 
 	"github.com/zzet/gortex/internal/config"
+	"github.com/zzet/gortex/internal/gitstate"
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
 )
@@ -181,6 +184,130 @@ func TestOnlyCommitLayerBuildsHoldTheBaseCopy(t *testing.T) {
 	require.Equal(t, noted, inCycle)
 	require.Empty(t, gate.CommitLayers(f.familyID))
 	require.Empty(t, gate.CommitLayers("another family"))
+}
+
+// Given a worktree whose new commit layer is refused because the store's log is
+// full, when it waits for room, then the base copy stays held and no cycle runs.
+// An edit or a moving tree that stops a cycle early changes nothing about that.
+// The layer is built seconds after there is room, and the copy is held no longer
+// than somebody needs the layer.
+func TestCommitLayerWaitingForWALHeadroomHoldsTheBaseCopy(t *testing.T) {
+	type waiting struct {
+		*coordinatorFixture
+		c    *CheckoutCoordinator
+		full atomic.Bool
+	}
+	for _, tc := range []struct {
+		name  string
+		end   func(t *testing.T, w *waiting)
+		built bool
+	}{
+		{name: "the log has room", built: true, end: func(_ *testing.T, w *waiting) { w.full.Store(false) }},
+		{name: "HEAD goes back to a commit that has its layer", end: func(t *testing.T, w *waiting) {
+			builderGit(t, w.worktree, "reset", "--hard", "HEAD~1")
+			w.c.Signal("HEAD moved")
+		}},
+		{name: "the folder is gone", end: func(t *testing.T, w *waiting) { require.NoError(t, os.RemoveAll(w.worktree)) }},
+		{name: "the worktree is removed", end: func(t *testing.T, w *waiting) { require.NoError(t, w.c.Close()) }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newCoordinatorFixture(t)
+			f.bubble(t, func(t *testing.T) {
+				gate := NewViewBuildGate()
+				gate.Open()
+				outcomes := make(chan CheckoutCycle, 64)
+				w := &waiting{coordinatorFixture: f}
+				w.c = f.coordinator(t, CheckoutCoordinatorConfig{Gate: gate, PollInterval: defaultCheckoutPollInterval,
+					cycleDone: func(out CheckoutCycle) { outcomes <- out }})
+				w.c.refreshWALReadyCheck = func() bool { return !w.full.Load() }
+				var moving atomic.Bool
+				w.c.holdSample = func(ctx context.Context) error {
+					if moving.Load() {
+						return fmt.Errorf("%w: %w", gitstate.ErrDirtyUnavailable, gitstate.ErrDirtyMoved)
+					}
+					_, err := w.c.cycleSample(ctx)
+					return err
+				}
+				settle := func(wait time.Duration) (cycles []CheckoutCycle) {
+					time.Sleep(wait)
+					synctest.Wait()
+					for len(outcomes) > 0 {
+						cycles = append(cycles, <-outcomes)
+						require.NoError(t, cycles[len(cycles)-1].Err)
+					}
+					return cycles
+				}
+				last := func(cycles []CheckoutCycle) CheckoutCycle {
+					require.NotEmpty(t, cycles)
+					return cycles[len(cycles)-1]
+				}
+				noted := []string{f.checkoutID}
+				moving.Store(true)
+				w.c.Signal("new worktree")
+				require.True(t, last(settle(time.Second)).Held)
+				require.Equal(t, noted, gate.CommitLayers(f.familyID), "the base copy could start before the first look")
+				moving.Store(false)
+				require.False(t, last(settle(time.Second)).Held)
+				require.Empty(t, gate.CommitLayers(f.familyID))
+
+				w.full.Store(true)
+				f.commitTreeB()
+				w.c.Signal("new commit")
+				require.Equal(t, stallReasonWALPressure, last(settle(time.Second)).rescheduledBy)
+				require.Empty(t, settle(2*time.Minute), "a cycle ran although the log was full")
+				require.Equal(t, noted, gate.CommitLayers(f.familyID), "the base copy could start in the pause")
+				require.Equal(t, defaultCheckoutPollInterval, w.c.failedCyclePollDelay(), "a build that never began counts as a failed one")
+
+				w.c.byteMu.Lock()
+				w.c.byteDemand++
+				w.c.byteMu.Unlock()
+				w.c.Signal("an edit")
+				require.Equal(t, "byte_demand", last(settle(time.Second)).YieldedTo)
+				require.Equal(t, noted, gate.CommitLayers(f.familyID), "the base copy could start during an edit")
+				moving.Store(true)
+				w.c.decrementByteDemand()
+				w.c.wakeAfterPhysicalDemand(false)
+				require.True(t, last(settle(time.Second)).Held)
+				require.Equal(t, noted, gate.CommitLayers(f.familyID), "the base copy could start while the tree moves")
+				moving.Store(false)
+				require.Equal(t, stallReasonWALPressure, last(settle(time.Second)).rescheduledBy)
+
+				tc.end(t, w)
+				var built bool
+				for _, out := range settle(maxRefreshWALBackoff + time.Second) {
+					built = built || out.CommitBuilt
+				}
+				require.Equal(t, tc.built, built)
+				require.Empty(t, gate.CommitLayers(f.familyID), "the note outlived the wait")
+			})
+		})
+	}
+}
+
+// Given a worktree with a commit layer to build, when a cycle ends without it,
+// then the note stays only if another cycle follows by itself. A worktree that
+// was deferred may wait for the base, which its note would hold.
+func TestNoteOfACommitLayerAfterACycleWithoutIt(t *testing.T) {
+	report := func(out CheckoutCycle) func(*CheckoutCoordinator) {
+		return func(c *CheckoutCoordinator) { c.reportCheckoutCycle(t.Context(), 0, out) }
+	}
+	for _, tc := range []struct {
+		name  string
+		end   func(*CheckoutCoordinator)
+		stays bool
+	}{
+		{"a save interrupted it", report(CheckoutCycle{Rescheduled: true, YieldedTo: "byte_mutation"}), true},
+		{"a save waits for WAL headroom", report(CheckoutCycle{Err: fmt.Errorf("commit layer: %w", store_sqlite.ErrWarmupWALPressure)}), true},
+		{"it failed", report(CheckoutCycle{Err: os.ErrNotExist}), false},
+		{"it was deferred", report(CheckoutCycle{Deferred: true}), false},
+		{"the family is not admitted", (*CheckoutCoordinator).deferCycle, false},
+	} {
+		gate := NewViewBuildGate()
+		c := &CheckoutCoordinator{familyID: "family", checkoutID: "worktree", gate: gate, logger: zap.NewNop()}
+		c.noteCommitLayer(true)
+		tc.end(c)
+		require.Equal(t, tc.stays, len(gate.CommitLayers("family")) == 1, tc.name)
+	}
 }
 
 // Given a base whose copy waits for a commit layer, when somebody waits for

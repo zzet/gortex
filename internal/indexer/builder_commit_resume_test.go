@@ -2126,7 +2126,7 @@ func TestCommitBuildDefersBeforePassWithoutWALHeadroom(t *testing.T) {
 	require.Zero(t, c.suspendedDeadline.Load())
 
 	// No ticket, manual checkpoint, write or second signal: reclaim and the
-	// backed-off poll must bring the checkout to publication on their own.
+	// poll must bring the checkout to publication on their own.
 	require.NoError(t, pin.Rollback())
 	deadline := time.After(15 * time.Second)
 	for {
