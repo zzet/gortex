@@ -56,38 +56,53 @@ const repoCouplingOwnLinkSQL = `(instr(sf.text, '/') > 1
 // skipped before the node joins; what joins two is kept in joined, which both
 // parts of the result read. An unowned node with an edge into the frontier may
 // have just gained its first one, so the repositories with edges into it are
-// listed as coupled with it too. CROSS JOIN fixes the order of every join, from
-// the files to their edges to the nodes: left to the planner, the last part
-// started at every node of the generation, 10 s for one file of a store with
-// 377,000 nodes.
-// +e.id keeps the UNION from taking its id order off edges_by_generation, which
-// would read the whole generation.
+// listed as coupled with it too.
+//
+// CROSS JOIN fixes the order of every join, from the files to their edges to
+// the nodes, and every table is read by the index it names, or by row id. Left
+// to the planner, the last part started at every node of the generation, 10 s
+// for one file of a store with 377,000 nodes; and with the statistics of a store
+// that was nearly empty when it was measured, it read every edge of the store
+// for each unowned node, and once more for the files.
 const repoCouplingPairsForFilesSQL = `
 WITH frontier(id) AS (
-  SELECT +e.id FROM edges e
+  SELECT e.id FROM edges e` + edgesByFileHint + `
   WHERE e.file_key IN (SELECT key FROM edge_paths WHERE text IN (SELECT CAST(value AS TEXT) FROM json_each(?))) AND e.view_gen = ?
   UNION
-  SELECT e.id FROM nodes n CROSS JOIN edges e ON e.from_key = (SELECT key FROM symbol_ids WHERE text = n.id) AND e.view_gen = n.view_gen
+  SELECT e.id FROM nodes n INDEXED BY nodes_by_file
+  CROSS JOIN edges e` + edgesByFromHint + ` ON e.from_key = (SELECT key FROM symbol_ids WHERE text = n.id) AND e.view_gen = n.view_gen
   WHERE n.file_path IN (SELECT CAST(value AS TEXT) FROM json_each(?))
   UNION
-  SELECT e.id FROM nodes n CROSS JOIN edges e ON e.to_key = (SELECT key FROM symbol_ids WHERE text = n.id) AND e.view_gen = n.view_gen
+  SELECT e.id FROM nodes n INDEXED BY nodes_by_file
+  CROSS JOIN edges e` + edgesByToHint + ` ON e.to_key = (SELECT key FROM symbol_ids WHERE text = n.id) AND e.view_gen = n.view_gen
   WHERE n.file_path IN (SELECT CAST(value AS TEXT) FROM json_each(?))
 ),
 joined(from_key, to_key, from_repo, to_repo) AS MATERIALIZED (
   SELECT e.from_key, e.to_key, nf.repo_prefix, nt.repo_prefix
-  FROM frontier f CROSS JOIN edges e ON e.id = f.id` + repoCouplingEndsSQL + `
+  FROM frontier f CROSS JOIN edges e NOT INDEXED ON e.id = f.id` + repoCouplingEndsSQL + `
   WHERE e.view_gen = ? AND NOT ` + repoCouplingOwnLinkSQL + `
     AND nf.repo_prefix <> nt.repo_prefix
 )
 SELECT from_repo, to_repo FROM joined j
-WHERE j.to_repo <> '' OR EXISTS (SELECT 1 FROM edges o WHERE o.view_gen = ? AND o.from_key = j.to_key)
+WHERE j.to_repo <> '' OR EXISTS (
+      SELECT 1 FROM edges o` + edgesByFromHint + ` WHERE o.view_gen = ? AND o.from_key = j.to_key)
 UNION
 SELECT ni.repo_prefix, ''
-FROM joined j
-CROSS JOIN edges i ON i.to_key = j.from_key AND i.view_gen = ?
+FROM (SELECT DISTINCT from_key FROM joined WHERE from_repo = '') j
+CROSS JOIN edges i` + edgesByToHint + ` ON i.to_key = j.from_key AND i.view_gen = ?
 CROSS JOIN symbol_ids si ON si.key = i.from_key
 CROSS JOIN nodes ni INDEXED BY ` + nodesPrimaryKeyIndexName + ` ON ni.id = si.text AND ni.view_gen = i.view_gen
-WHERE j.from_repo = '' AND ni.repo_prefix <> ''`
+WHERE ni.repo_prefix <> ''`
+
+// repoCouplingFirstTwoSQL pairs the first two repositories of the store, in any
+// generation, with the empty prefix. In a store with one repository only its
+// edges with unowned nodes can make a pair, so this one covers them all, and no
+// edge has to be read. It is reported whether or not such an edge exists: a
+// second repository that is linked with an unowned node later then counts as
+// coupled with the first, whose edges nobody has read.
+const repoCouplingFirstTwoSQL = `
+WITH RECURSIVE ` + repoPrefixWalkSQL + `
+SELECT p, '' FROM next_prefix WHERE p IS NOT NULL LIMIT 2`
 
 // RepoCouplingPairs reports which repositories the graph's edges join, so the
 // reach index can tell which repositories a mutation of one may affect. An empty
@@ -99,13 +114,17 @@ WHERE j.from_repo = '' AND ni.repo_prefix <> ''`
 // handle's generation joins, in pages that each take their own snapshot, so a
 // long read holds back neither the WAL nor a connection of the interactive pool.
 // It can miss what is written meanwhile: the mutation that wrote it reports it
-// through RepoCouplingPairsForFiles, as it would beside a single snapshot.
+// through RepoCouplingPairsForFiles, as it would beside a single snapshot. A
+// store with one repository is answered without reading its edges.
 func (s *Store) RepoCouplingPairs(ctx context.Context) ([][2]string, error) {
 	return s.repoCouplingPairsPaged(ctx, repoCouplingPageRows)
 }
 
 func (s *Store) repoCouplingPairsPaged(ctx context.Context, pageRows int) ([][2]string, error) {
 	db := s.WithReadContext(graph.WithBackgroundReadPool(ctx)).readPool()
+	if first, err := repoCouplingPairs(ctx, db, repoCouplingFirstTwoSQL); err != nil || len(first) < 2 {
+		return first, err
+	}
 	var last int64
 	if err := db.QueryRowContext(ctx, `SELECT coalesce(max(key), 0) FROM symbol_ids`).Scan(&last); err != nil {
 		return nil, err
@@ -204,11 +223,14 @@ func (s *Store) RepoCouplingPairsForFiles(ctx context.Context, files []string) (
 	if !ok {
 		return nil, nil
 	}
+	if first, err := repoCouplingPairs(ctx, s.db, repoCouplingFirstTwoSQL); err != nil || len(first) < 2 {
+		return first, err
+	}
 	return repoCouplingPairs(ctx, s.db, repoCouplingPairsForFilesSQL, scope, s.viewGen, scope, scope, s.viewGen, s.viewGen, s.viewGen)
 }
 
 func repoCouplingPairs(ctx context.Context, db *sql.DB, query string, args ...any) ([][2]string, error) {
-	rows, err := db.QueryContext(ctx, query, args...)
+	rows, err := readIndexed(query, func(query string) (*sql.Rows, error) { return db.QueryContext(ctx, query, args...) })
 	if err != nil {
 		return nil, err
 	}

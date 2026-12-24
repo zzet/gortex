@@ -414,19 +414,24 @@ func (s *Store) CrossRepoEdgeCounts() []graph.CrossRepoEdgeRow {
 	return out
 }
 
+// fileImportersSQL finds the edges by their target. With the statistics of a few
+// edges the planner read the generation once per node of the file.
+const fileImportersSQL = `SELECT nf.file_path, nf.id, nf.name, nf.kind
+		FROM nodes nt
+		CROSS JOIN edges e` + edgesByToHint + ` ON e.to_key = (SELECT key FROM symbol_ids WHERE text = nt.id) AND e.view_gen = nt.view_gen
+		CROSS JOIN nodes nf ON nf.id = (SELECT text FROM symbol_ids WHERE key = e.from_key) AND nf.view_gen = e.view_gen
+		WHERE e.kind = ? AND (nt.file_path = ? OR nt.id = ?) AND nt.view_gen = ?
+		ORDER BY nf.file_path`
+
 // FileImporters returns the importing-node rows for every EdgeImports
 // edge whose target's FilePath OR ID equals filePath.
 func (s *Store) FileImporters(filePath string) []graph.FileImporterRow {
 	if filePath == "" {
 		return nil
 	}
-	q := `SELECT nf.file_path, nf.id, nf.name, nf.kind
-		FROM nodes nt
-		CROSS JOIN edges e ON e.to_key = (SELECT key FROM symbol_ids WHERE text = nt.id) AND e.view_gen = nt.view_gen
-		CROSS JOIN nodes nf ON nf.id = (SELECT text FROM symbol_ids WHERE key = e.from_key) AND nf.view_gen = e.view_gen
-		WHERE e.kind = ? AND (nt.file_path = ? OR nt.id = ?) AND nt.view_gen = ?
-		ORDER BY nf.file_path`
-	rows, err := s.db.Query(q, string(graph.EdgeImports), filePath, filePath, s.viewGen)
+	rows, err := readIndexed(fileImportersSQL, func(query string) (*sql.Rows, error) {
+		return s.db.Query(query, string(graph.EdgeImports), filePath, filePath, s.viewGen)
+	})
 	panicOnFatal(err)
 	if rows == nil {
 		// swallowed teardown-race error: read returns empty (see panicOnFatal)

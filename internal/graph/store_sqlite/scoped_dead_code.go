@@ -60,8 +60,8 @@ func deadCodeNodeScopeVerdictPageSQL(allowed int, scoped, workspaceSeek bool, sc
 }
 
 func deadCodeNodeScopeVerdictPageSQLInWorkspace(allowed int, scoped, workspaceSeek, workspaceProven bool, scope *graph.NodeScope, filter graph.OutlineEdgeFilter, exclusions ...graph.DeadCodeCandidateExclusions) (string, []any) {
-	probe := `NOT EXISTS (SELECT 1 FROM edges e `
-	probe += `WHERE e.to_key = (SELECT key FROM symbol_ids WHERE text = n.id) AND e.view_gen = n.view_gen`
+	probe := `NOT EXISTS (SELECT 1 FROM edges e` + edgesByToHint
+	probe += ` WHERE e.to_key = (SELECT key FROM symbol_ids WHERE text = n.id) AND e.view_gen = n.view_gen`
 	if allowed > 0 {
 		probe += ` AND e.kind IN (` + inPlaceholders(allowed) + `)`
 	}
