@@ -239,6 +239,39 @@ func TestABranchKeepsItsTypedBaseWhileTheNewOneHasAGap(t *testing.T) {
 	}
 }
 
+// Main's mark for a missing extended config keeps a branch on the old base only
+// if the branch has removed the cause: otherwise it is marked over any base.
+func TestAConfigMarkOnTheNewBaseCountsOnceItsCauseIsGone(t *testing.T) {
+	for _, gone := range []bool{false, true} {
+		t.Run(fmt.Sprintf("the branch deletes the scripts=%t", gone), func(t *testing.T) {
+			f := newCommittedBaseFixture(t)
+			b := newNextCommitCheckout(t, f, "alpha")
+			b.write(t, "Branch", 0, 3, "Helper()")
+			b.commit(t, "a branch")
+			want := b.build(t).BaseGenerationID
+
+			builderWriteFile(t, f.primary, ".gitignore", "generated.json\n")
+			builderWriteFile(t, f.primary, "tsconfig.json", `{"extends":"./generated.json"}`+"\n")
+			builderWriteFile(t, f.primary, "app.ts", "import { greet } from '$lib/util';\nexport function run() { greet(); }\n")
+			current := moveMainOn(t, f)
+			b.mergeMain(t)
+			if gone {
+				builderGit(t, b.root, "rm", "-q", "tsconfig.json", "app.ts")
+				b.commit(t, "without scripts")
+			} else {
+				want = current
+			}
+			if row := b.build(t); row.BaseGenerationID != want {
+				t.Fatalf("built over %d, want %d (the current base is %d)", row.BaseGenerationID, want, current)
+			}
+			if got := viewIsMarkedForItsConfig(t, b); got == gone {
+				t.Fatalf("the view is marked: %t, want %t", got, !gone)
+			}
+			assertViewIsItsOwnTree(t, f, b.c.checkoutID, b.root)
+		})
+	}
+}
+
 // A checkout does not leave its base over a question the store cannot answer,
 // neither from a layer on that base nor from one over a committed parent.
 func TestUnknownCompletenessKeepsTheReplacedBase(t *testing.T) {
