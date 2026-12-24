@@ -245,6 +245,64 @@ func registerClean() {
 	}
 }
 
+// A folder can hold a function name twice: once in the package and once in its
+// external tests. A caller in another file must stay in the default answer
+// beside the confirmed caller from the function's own file, whichever of the
+// two functions the call was linked to.
+func TestFindUsages_GoNameSharedWithExternalTestsStaysVisible(t *testing.T) {
+	g := goProducerGraph(t, map[string]string{
+		"p/common_test.go": `package p
+
+func withLogger(f func()) { f() }
+
+func withSugar() {
+	withLogger(func() {})
+}
+`,
+		"p/clock_test.go": `package p
+
+func TestClock() {
+	withLogger(func() {})
+}
+`,
+		"p/stacktrace_ext_test.go": `package p_test
+
+func withLogger(f func()) { f() }
+
+func TestStacktrace() {
+	withLogger(func() {})
+}
+`,
+	})
+	const caller = "p/clock_test.go::TestClock"
+	inSameFile := map[string]string{
+		"p/common_test.go::withLogger":         "p/common_test.go::withSugar",
+		"p/stacktrace_ext_test.go::withLogger": "p/stacktrace_ext_test.go::TestStacktrace",
+	}
+	target := ""
+	for _, e := range g.GetOutEdges(caller) {
+		if _, ok := inSameFile[e.To]; ok && e.Kind == graph.EdgeCalls {
+			target = e.To
+		}
+	}
+	require.NotEmpty(t, target, "the call must be linked to one of the two functions")
+	srv := adaptiveServer(t, g)
+	for _, tool := range []string{"find_usages", "get_callers"} {
+		resp := decodeJSONResult(t, callTool(t, srv, tool, map[string]any{
+			"id": target, "limit": 0, "max_bytes": 0,
+		}))
+		rows := edgeRowsOf(t, resp)
+		assert.Equal(t, []string{inSameFile[target], caller}, edgeFromOrder(rows), tool)
+		if len(rows) == 2 {
+			assert.Equal(t, graph.OriginASTResolved, rows[0]["origin"], "%s: the caller in the same file is confirmed", tool)
+			assert.EqualValues(t, true, rows[1]["origin_unstamped"], "%s: the other caller is marked as open", tool)
+		}
+		for _, key := range []string{"heuristic_suppressed", "text_matched_suppressed"} {
+			assert.Zero(t, resp[key], "%s: %s", tool, key)
+		}
+	}
+}
+
 func rustProducerGraph(t *testing.T, files map[string]string) graph.Store {
 	t.Helper()
 	g := graph.New()
