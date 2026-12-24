@@ -288,7 +288,7 @@ func (c *CheckoutCoordinator) searchCommitBase(ctx context.Context, search commi
 // next commit over the base that replaced it. A branch that has merged or been
 // rebased onto the new main differs from the old base by everything main gained,
 // so staying makes every later commit pay for changes that are not its own, and
-// keeps the old base stored.
+// keeps the checkout's own pin on the old base.
 //
 // The checkout's own last layer still wins while it is much closer, and a current
 // base without the type checker's rows never replaces one that has them.

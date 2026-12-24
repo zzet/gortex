@@ -303,7 +303,9 @@ func TestNextCommitUnderAPinKeepsTheReplacedBase(t *testing.T) {
 }
 
 // A branch that merges the new main is close to the new base and far from the
-// old one. Its next layer moves over with it, and the old base is free.
+// old one. Its next layer moves over with it, and the checkout releases its pin
+// on the old base. That base can still be needed: the new one is often a delta
+// over it.
 func TestABranchThatMergedMainLeavesTheReplacedBase(t *testing.T) {
 	f := newCommittedBaseFixture(t)
 	b := newNextCommitCheckout(t, f, "alpha")
