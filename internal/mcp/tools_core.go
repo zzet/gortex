@@ -1885,6 +1885,9 @@ func (s *Server) handleGetSymbol(ctx context.Context, req mcp.CallToolRequest) (
 
 func (s *Server) resolveSymbolSearchScope(ctx context.Context, req mcp.CallToolRequest, rawFQ fieldQuery) (ResolvedScope, pathFilterResult, *mcp.CallToolResult, error) {
 	pf := s.resolvePathFilter(ctx, req, rawFQ)
+	if pf.err != nil {
+		return ResolvedScope{}, pf, mcp.NewToolResultError(pf.err.Error()), nil
+	}
 	resolved, refusal := s.resolveScope(ctx, requestWithInlineScopeClauses(req, pf.fq), IntentLocate, pf.hasForeign)
 	if refusal != nil || !applyPinnedRepo(&resolved, pf.pinnedRepo) {
 		return resolved, pf, refusal, nil
@@ -1899,7 +1902,7 @@ func (s *Server) resolveSymbolSearchScope(ctx context.Context, req mcp.CallToolR
 	}
 	resp := map[string]any{"results": []map[string]any{}, "total": 0, "truncated": false, "query_class": rerank.ClassifyQuery(pf.fq.Text).String()}
 	if len(resolved.RepoAllow) > 0 {
-		resp["scope_note"] = scopeZeroNote(resolved, -1)
+		resp["scope_note"] = s.scopeZeroNoteWithRoot(ctx, resolved)
 	}
 	res, err := s.respondScopedJSONOrTOON(ctx, req, resp, resolved)
 	return resolved, pf, res, err
@@ -2722,7 +2725,7 @@ func (s *Server) handleSearchSymbols(ctx context.Context, req mcp.CallToolReques
 	// Offer widening guidance without running another search or making
 	// claims about matches outside the active scope.
 	if total == 0 && len(resolved.RepoAllow) > 0 {
-		resp["scope_note"] = scopeZeroNote(resolved, -1)
+		resp["scope_note"] = s.scopeZeroNoteWithRoot(ctx, resolved)
 	}
 	if fetchEscalated {
 		resp["fetch_escalated"] = true

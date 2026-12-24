@@ -637,6 +637,9 @@ func (s *Server) handleSearchText(ctx context.Context, req mcp.CallToolRequest) 
 		return mcp.NewToolResultError("search_text: no indexer available"), nil
 	}
 	pf := s.resolvePathFilter(ctx, req, fieldQuery{})
+	if pf.err != nil {
+		return mcp.NewToolResultError(pf.err.Error()), nil
+	}
 	resolved, errResult := s.resolveScope(ctx, req, IntentLocate, pf.hasForeign)
 	if errResult != nil {
 		return errResult, nil
@@ -672,7 +675,7 @@ func (s *Server) handleSearchText(ctx context.Context, req mcp.CallToolRequest) 
 	if applyPinnedRepo(&resolved, pf.pinnedRepo) {
 		resp := map[string]any{"query": query, "matches": []enrichedTextMatch{}, "count": 0}
 		if len(resolved.RepoAllow) > 0 {
-			resp["scope_note"] = scopeZeroNote(resolved, -1)
+			resp["scope_note"] = s.scopeZeroNoteWithRoot(ctx, resolved)
 		}
 		return s.respondScopedJSONOrTOON(ctx, req, resp, resolved)
 	}
@@ -892,7 +895,7 @@ func (s *Server) handleSearchText(ctx context.Context, req mcp.CallToolRequest) 
 	// fields are invisible in CLI output and most clients). No recheck
 	// here — the note still names the scope and the widen escape hatch.
 	if len(enriched) == 0 && len(resolved.RepoAllow) > 0 {
-		resp["scope_note"] = scopeZeroNote(resolved, -1)
+		resp["scope_note"] = s.scopeZeroNoteWithRoot(ctx, resolved)
 	}
 	stampIndexFileFailureWarning(resp, s.indexFileFailureWarning(ctx, resolved, pathFilter))
 	return s.respondSearchText(ctx, req, resp, enriched, resolved)

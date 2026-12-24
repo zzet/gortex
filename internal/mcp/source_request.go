@@ -145,6 +145,9 @@ func (s *Server) resolveSourceRequestView(ctx context.Context, selector graphvie
 	}
 	viewCtx := withRequestView(ctx, view)
 	pf := s.resolvePathFilter(viewCtx, *req, fq)
+	if pf.err != nil && scope != "file" {
+		return nil, pf.err
+	}
 	if scope != "file" && !graphPending && len(pf.paths) == 0 {
 		return nil, nil
 	}
