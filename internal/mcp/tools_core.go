@@ -1847,7 +1847,7 @@ func (s *Server) handleGetSymbol(ctx context.Context, req mcp.CallToolRequest) (
 	if err != nil {
 		return mcp.NewToolResultError("id is required"), nil
 	}
-	id, diskFile := s.projectionTarget(ctx, rawID)
+	_, diskFile := s.projectionTarget(ctx, rawID)
 	if diskFile != "" {
 		ctx, err = s.ensureProjected(ctx, []string{diskFile})
 		if err != nil {
@@ -1857,7 +1857,7 @@ func (s *Server) handleGetSymbol(ctx context.Context, req mcp.CallToolRequest) (
 			return s.metadataReadError(ctx, req, err), nil
 		}
 	}
-	id = s.resolveSymbolID(ctx, id)
+	id, _ := s.lookupSymbolID(ctx, rawID)
 
 	node := s.engineFor(ctx).GetSymbol(id)
 	if node == nil {

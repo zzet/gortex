@@ -87,9 +87,9 @@ const (
 const cascadeIterationCap = 50
 
 func (s *Server) handleSafeDeleteSymbol(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-	id, err := s.symbolIDArg(ctx, req)
+	id, err := s.editedSymbolIDArg(ctx, req)
 	if err != nil {
-		return mcp.NewToolResultError("id is required"), nil
+		return mcp.NewToolResultError(err.Error()), nil
 	}
 	dryRun := requestBoolDefault(req, "dry_run", true)
 	force := req.GetBool("force", false)
