@@ -253,11 +253,11 @@ type startupWALWaitKey struct{}
 
 type startupWALWait struct{ editWaiting func() bool }
 
-// WithStartupWALWait marks ctx for the AwaitWarmupWAL of a startup reconcile or
-// of a checkout's background build. A refusal there throws away the whole
-// reconcile or build, so while a checkpoint runs the wait goes on: a slow disk
-// needed 57 s for one copy. Only time in which none runs counts towards the
-// usual limit, and startupWALWaitCap bounds the whole.
+// WithStartupWALWait marks ctx for the AwaitWarmupWAL of a startup reconcile, of
+// a checkout's background build or of its commit layer. A refusal there throws
+// away the whole reconcile or build, so while a checkpoint runs the wait goes
+// on: a slow disk needed 57 s for one copy. Only time in which none runs counts
+// towards the usual limit, and startupWALWaitCap bounds the whole.
 //
 // The reconcile holds its repository's lane meanwhile, and the build holds the
 // build lane. An announced edit, or one editWaiting reports queued for that

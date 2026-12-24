@@ -3779,7 +3779,10 @@ func (c *CheckoutCoordinator) resolveCommitLayerWithBudget(
 		allowAdoptGen = c.walRetryCommitGen
 		c.walRetryCommitGen, c.walRetryCommitKey = 0, ""
 	}
-	generationID, report, err := c.builder.BuildCommitLayer(WithIndexOrigin(ctx, "checkout_coordinator"), CommitLayerRequest{
+	// A refusal for want of log space throws the whole layer away, so one that a
+	// ticket waits for waits for the log as well. The layer for uncommitted
+	// changes keeps the short wait there: it is quick to build again.
+	generationID, report, err := c.builder.BuildCommitLayer(WithIndexOrigin(c.withLogWait(ctx), "checkout_coordinator"), CommitLayerRequest{
 		checkNeeded:            c.commitTargetCheck(targetTree),
 		checkResumedReady:      checkResumedReady,
 		resumeSlot:             &flight,

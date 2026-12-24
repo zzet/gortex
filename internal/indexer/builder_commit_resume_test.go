@@ -1946,10 +1946,11 @@ func newWithdrawalPressureFixture(t *testing.T) (*commitResumeFixture, *sql.DB) 
 
 // pinnedLog is a log that is over its mark from the first slice of a withdrawal
 // on. A reader keeps it there until unpin. wroteOn gets the time of the next
-// slice.
+// slice. generation is the one that is built.
 type pinnedLog struct {
-	unpin   func()
-	wroteOn chan time.Time
+	unpin      func()
+	wroteOn    chan time.Time
+	generation int64
 }
 
 // pinLogAfterFirstSlice pins the log in the next withdrawal of c and then calls
@@ -1969,7 +1970,7 @@ func pinLogAfterFirstSlice(t *testing.T, c *CheckoutCoordinator, raw *sql.DB, pi
 		if err != nil {
 			return err
 		}
-		p.unpin = func() { _ = reader.Rollback() }
+		p.unpin, p.generation = func() { _ = reader.Rollback() }, h.ViewGeneration()
 		t.Cleanup(p.unpin)
 		var rows int
 		if err := reader.QueryRow("SELECT count(*) FROM wal_pin_test").Scan(&rows); err != nil {
@@ -2141,6 +2142,89 @@ func TestBackgroundCommitBuildWaitsForTheLog(t *testing.T) {
 			require.Len(t, commitGenerationsForCheckout(t, f.catalog, f.checkoutID), 1)
 		})
 	}
+}
+
+// A commit layer that a ticket waits for is built in an interactive turn. Its
+// withdrawal waits for the log in the same way. The layer for uncommitted
+// changes gives up after half a second, as before: it is quick to build again.
+func TestTicketCommitBuildWaitsForTheLog(t *testing.T) {
+	type fixture struct {
+		*commitResumeFixture
+		c        *CheckoutCoordinator
+		raw      *sql.DB
+		outcomes chan CheckoutCycle
+		refresh  func() *CheckoutRefreshTicket
+	}
+	start := func(t *testing.T) fixture {
+		t.Helper()
+		f, raw := newWithdrawalPressureFixture(t)
+		outcomes := make(chan CheckoutCycle, 8)
+		c := f.newCoordinator(t, CheckoutCoordinatorConfig{Debounce: time.Hour, PollInterval: -1, cycleDone: func(out CheckoutCycle) {
+			select {
+			case outcomes <- out:
+			default:
+			}
+		}})
+		l := &CheckoutLifecycle{catalog: f.catalog, store: f.store, coordinators: map[string]*CheckoutCoordinator{f.checkoutID: c}}
+		return fixture{f, c, raw, outcomes, func() *CheckoutRefreshTicket {
+			t.Helper()
+			ticket, err := l.RequestCheckoutRefresh(t.Context(), f.checkoutID, f.worktree)
+			require.NoError(t, err)
+			return ticket
+		}}
+	}
+
+	t.Run("and publishes what it has built", func(t *testing.T) {
+		f := start(t)
+		var log *pinnedLog
+		pinLogAfterFirstSlice(t, f.c, f.raw, func(p *pinnedLog) {
+			log = p
+			time.AfterFunc(1500*time.Millisecond, p.unpin)
+		})
+		require.NoError(t, awaitCheckoutRefresh(t, f.refresh()).Err)
+		require.Equal(t, log.generation, f.route().CommitGenerationID)
+	})
+
+	t.Run("but not when a save of another worktree needs the lane", func(t *testing.T) {
+		f := start(t)
+		var log *pinnedLog
+		var got <-chan askedInWait
+		pinLogAfterFirstSlice(t, f.c, f.raw, func(p *pinnedLog) { log, got = p, p.askInWait(f.askForLane) })
+		require.NoError(t, awaitCheckoutRefresh(t, f.refresh()).Err)
+		save := <-got
+		require.NoError(t, save.err, "the save waited for the log")
+		save.requireEndedWait(t)
+		require.Equal(t, log.generation, f.route().CommitGenerationID)
+	})
+
+	t.Run("but the layer for uncommitted changes gives up", func(t *testing.T) {
+		f := start(t)
+		require.NoError(t, awaitCheckoutRefresh(t, f.refresh()).Err)
+		// The changed ignore file rules out a delta, which withdraws nothing.
+		builderWriteFile(t, f.worktree, ".gitignore", "# nothing\n")
+		builderWriteFile(t, f.worktree, "core.go", "package fixture\nfunc Pivot(args ...string) int { return 3 }\n")
+		var log *pinnedLog
+		var pinned time.Time
+		pinLogAfterFirstSlice(t, f.c, f.raw, func(p *pinnedLog) { log, pinned = p, time.Now() })
+		f.refresh()
+		deadline := time.After(20 * time.Second)
+		for {
+			select {
+			case out := <-f.outcomes:
+				if out.Err == nil { // of the refresh before
+					continue
+				}
+				require.ErrorIs(t, out.Err, store_sqlite.ErrWarmupWALPressure)
+				t.Logf("the build gave up %s after the log was full", time.Since(pinned))
+				require.Less(t, time.Since(pinned), 5*time.Second)
+				require.Empty(t, log.wroteOn)
+				require.Zero(t, f.route().DirtyGenerationID)
+				return
+			case <-deadline:
+				t.Fatal("the build did not give up")
+			}
+		}
+	})
 }
 
 // The first slice yields on the background turn, and the second one runs on the

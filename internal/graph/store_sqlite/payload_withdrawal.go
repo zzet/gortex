@@ -84,10 +84,10 @@ func (d *WithdrawalSession) ResetWaitBudget() {
 // Both waits happen without a transaction or write gate. Spend a single
 // allowance across all slices, not a new timeout for each path or phase.
 //
-// A background build (WithStartupWALWait) waits for the log as long as a
-// startup reconcile does, and none of that comes out of the allowance: half a
-// second is too short to copy most logs that are over the mark, and a refusal
-// throws away everything the build has done, minutes of work.
+// A background build and a commit layer (WithStartupWALWait) wait for the log as
+// long as a startup reconcile does, and none of that comes out of the allowance:
+// half a second is too short to copy most logs that are over the mark, and a
+// refusal throws away everything the build has done, minutes of work.
 func (d *WithdrawalSession) admit(ctx context.Context) error {
 	if d.CompetingWriteWanted() {
 		started := time.Now()
