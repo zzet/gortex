@@ -253,6 +253,10 @@ func TestAnOldLayerThatListsTheFilesCountsAsTheFirstLook(t *testing.T) {
 			_, settled := next.settledWithoutBuild(t.Context())
 			require.False(t, settled, "the old layer still has to be built again")
 			require.Equal(t, tc.atOnce, !next.textUnchecked.Load())
+			if !tc.atOnce {
+				// The lifecycle does this when it installs a coordinator.
+				next.Signal("first cycle")
+			}
 			lifecycle := &CheckoutLifecycle{coordinators: map[string]*CheckoutCoordinator{f.checkoutID: next}}
 			lifecycle.SetSearchActivationWait(30 * time.Second)
 			require.Equal(t, tc.want, firstLookFound(t, lifecycle, f.checkoutID, firstLookMarker))
