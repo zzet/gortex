@@ -579,7 +579,8 @@ func markTestSymbolsProjectedLocked(ctx context.Context, g graph.Store, scanner 
 // node whose test metadata changed. The caller persists changedNodes through
 // the same AddBatch as the derived test edges. The caller must hold
 // g.ResolveMutex(). Always whole-graph — see the scoped entry point for why the
-// set must be complete.
+// set must be complete. A cancelled run saves nothing to the store, but nodes of
+// an in-memory graph that were already stamped keep their marks.
 func markTestSymbolsLocked(ctx context.Context, g graph.Store) (testNodes map[string]bool, markedTests int, changedNodes []*graph.Node, err error) {
 	if scanner, ok := g.(graph.TestProjectionScanner); ok {
 		return markTestSymbolsProjectedLocked(ctx, g, scanner)
