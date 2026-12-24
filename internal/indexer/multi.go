@@ -5328,16 +5328,16 @@ func capGrepMatches(matches []trigram.Match, limit int) []trigram.Match {
 // Returns nil when no per-repo indexer can serve the query — the
 // single-Indexer path (Indexer.GrepText) is used by callers without a
 // MultiIndexer.
-func (mi *MultiIndexer) GrepText(query string, limit int) []trigram.Match {
-	return capGrepMatches(mi.GrepTextForReposPaths(query, nil, nil, nil, limit), limit)
+func (mi *MultiIndexer) GrepText(ctx context.Context, query string, limit int) []trigram.Match {
+	return capGrepMatches(mi.GrepTextForReposPaths(ctx, query, nil, nil, nil, limit), limit)
 }
 
 // GrepTextForRepos is the scoped variant of GrepText. When repoAllow is
 // non-nil, only those repo prefixes are searched. perRepoLimit caps each
 // searched repo independently; the returned union is intentionally not
 // globally capped so callers can apply path / graph-scope filters first.
-func (mi *MultiIndexer) GrepTextForRepos(query string, repoAllow map[string]bool, perRepoLimit int) []trigram.Match {
-	return mi.GrepTextForReposPaths(query, repoAllow, nil, nil, perRepoLimit)
+func (mi *MultiIndexer) GrepTextForRepos(ctx context.Context, query string, repoAllow map[string]bool, perRepoLimit int) []trigram.Match {
+	return mi.GrepTextForReposPaths(ctx, query, repoAllow, nil, nil, perRepoLimit)
 }
 
 // GrepTextForReposPaths is GrepTextForRepos with an in-search path
@@ -5352,7 +5352,7 @@ func (mi *MultiIndexer) GrepTextForRepos(query string, repoAllow map[string]bool
 // no longer fans out to every repo and zeroes the result there (#845).
 // A repo's effective set is the union of both; an empty string inside a
 // repo's set means the whole repo (unscoped). nil sets mean unscoped.
-func (mi *MultiIndexer) GrepTextForReposPaths(query string, repoAllow map[string]bool, sharedPathPrefixes []string, perRepoPathPrefixes map[string][]string, perRepoLimit int) []trigram.Match {
+func (mi *MultiIndexer) GrepTextForReposPaths(ctx context.Context, query string, repoAllow map[string]bool, sharedPathPrefixes []string, perRepoPathPrefixes map[string][]string, perRepoLimit int) []trigram.Match {
 	if mi == nil || query == "" {
 		return nil
 	}
@@ -5365,7 +5365,7 @@ func (mi *MultiIndexer) GrepTextForReposPaths(query string, repoAllow map[string
 		if !inScope {
 			return nil
 		}
-		return stampGrepMatchPaths(prefix, idx.GrepTextPaths(query, prefixes, perRepoLimit))
+		return stampGrepMatchPaths(prefix, idx.GrepTextPaths(ctx, query, prefixes, perRepoLimit))
 	}
 
 	// Per-repo cap mirrors the caller's page size when set. The caller
@@ -5379,7 +5379,7 @@ func (mi *MultiIndexer) GrepTextForReposPaths(query string, repoAllow map[string
 		if !inScope {
 			continue
 		}
-		hits := j.idx.GrepTextPaths(query, prefixes, perRepoLimit)
+		hits := j.idx.GrepTextPaths(ctx, query, prefixes, perRepoLimit)
 		if len(hits) == 0 {
 			continue
 		}
@@ -5433,8 +5433,8 @@ func EffectivePathPrefixes(repo string, shared []string, perRepo map[string][]st
 // files under that prefix on each indexer. A pattern that does not
 // compile in any indexer is reported once; per-indexer errors after
 // the first compile are otherwise treated as no-match.
-func (mi *MultiIndexer) GrepRegexp(pattern, pathPrefix string, limit int) ([]trigram.Match, error) {
-	hits, err := mi.GrepRegexpForRepos(pattern, pathPrefix, nil, limit)
+func (mi *MultiIndexer) GrepRegexp(ctx context.Context, pattern, pathPrefix string, limit int) ([]trigram.Match, error) {
+	hits, err := mi.GrepRegexpForRepos(ctx, pattern, pathPrefix, nil, limit)
 	if err != nil {
 		return nil, err
 	}
@@ -5445,13 +5445,13 @@ func (mi *MultiIndexer) GrepRegexp(pattern, pathPrefix string, limit int) ([]tri
 // forward-slash path prefixes, matched on segment boundaries and
 // applied inside each per-repo search BEFORE the limit cut (#845).
 // Empty prefixes mean unscoped.
-func (mi *MultiIndexer) GrepRegexpPaths(pattern string, pathPrefixes []string, limit int) ([]trigram.Match, error) {
-	return mi.GrepRegexpForReposPaths(pattern, nil, pathPrefixes, nil, limit)
+func (mi *MultiIndexer) GrepRegexpPaths(ctx context.Context, pattern string, pathPrefixes []string, limit int) ([]trigram.Match, error) {
+	return mi.GrepRegexpForReposPaths(ctx, pattern, nil, pathPrefixes, nil, limit)
 }
 
 // GrepRegexpForRepos is the scoped variant of GrepRegexp. repoAllow and
 // perRepoLimit have the same semantics as GrepTextForRepos.
-func (mi *MultiIndexer) GrepRegexpForRepos(pattern, pathPrefix string, repoAllow map[string]bool, perRepoLimit int) ([]trigram.Match, error) {
+func (mi *MultiIndexer) GrepRegexpForRepos(ctx context.Context, pattern, pathPrefix string, repoAllow map[string]bool, perRepoLimit int) ([]trigram.Match, error) {
 	if mi == nil || pattern == "" {
 		return nil, nil
 	}
@@ -5460,7 +5460,7 @@ func (mi *MultiIndexer) GrepRegexpForRepos(pattern, pathPrefix string, repoAllow
 		if idx == nil {
 			return nil, nil
 		}
-		hits, err := idx.GrepRegexp(pattern, pathPrefix, perRepoLimit)
+		hits, err := idx.GrepRegexp(ctx, pattern, pathPrefix, perRepoLimit)
 		if err != nil {
 			return nil, err
 		}
@@ -5470,7 +5470,7 @@ func (mi *MultiIndexer) GrepRegexpForRepos(pattern, pathPrefix string, repoAllow
 	jobs := mi.grepRepoJobs(repoAllow)
 	out := make([]trigram.Match, 0, len(jobs)*8)
 	for _, j := range jobs {
-		hits, err := j.idx.GrepRegexp(pattern, pathPrefix, perRepoLimit)
+		hits, err := j.idx.GrepRegexp(ctx, pattern, pathPrefix, perRepoLimit)
 		if err != nil {
 			// First compile error short-circuits — the pattern is the
 			// caller's fault and won't compile in any other indexer
@@ -5493,7 +5493,7 @@ func (mi *MultiIndexer) GrepRegexpForRepos(pattern, pathPrefix string, repoAllow
 // too, not just literals (#845). When every filter is repo-qualified,
 // a repo none of them names is skipped outright, not searched
 // unscoped (see EffectivePathPrefixes).
-func (mi *MultiIndexer) GrepRegexpForReposPaths(pattern string, repoAllow map[string]bool, sharedPathPrefixes []string, perRepoPathPrefixes map[string][]string, perRepoLimit int) ([]trigram.Match, error) {
+func (mi *MultiIndexer) GrepRegexpForReposPaths(ctx context.Context, pattern string, repoAllow map[string]bool, sharedPathPrefixes []string, perRepoPathPrefixes map[string][]string, perRepoLimit int) ([]trigram.Match, error) {
 	if mi == nil || pattern == "" {
 		return nil, nil
 	}
@@ -5506,7 +5506,7 @@ func (mi *MultiIndexer) GrepRegexpForReposPaths(pattern string, repoAllow map[st
 		if !inScope {
 			return nil, nil
 		}
-		hits, err := idx.GrepRegexpPaths(pattern, prefixes, perRepoLimit)
+		hits, err := idx.GrepRegexpPaths(ctx, pattern, prefixes, perRepoLimit)
 		if err != nil {
 			return nil, err
 		}
@@ -5520,7 +5520,7 @@ func (mi *MultiIndexer) GrepRegexpForReposPaths(pattern string, repoAllow map[st
 		if !inScope {
 			continue
 		}
-		hits, err := j.idx.GrepRegexpPaths(pattern, prefixes, perRepoLimit)
+		hits, err := j.idx.GrepRegexpPaths(ctx, pattern, prefixes, perRepoLimit)
 		if err != nil {
 			// First compile error short-circuits — the pattern is the
 			// caller's fault and won't compile in any other indexer
