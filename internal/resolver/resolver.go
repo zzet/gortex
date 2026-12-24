@@ -7126,6 +7126,19 @@ func (r *Resolver) resolveMethodCall(e *graph.Edge, methodName string, stats *Re
 		}
 	}
 
+	// The receiver type is known but doesn't declare the method, so look for the
+	// nearest parent that does. Like the exact-type passes, this needs no import
+	// evidence: the caller's file rarely imports the parent.
+	if receiverType != "" && !typeHasMethod {
+		if inherited := r.inheritedMethod(e, receiverType, rawCandidates); inherited != nil {
+			e.To = inherited.ID
+			e.Confidence = 0.85
+			e.Origin = graph.OriginASTResolved
+			stats.Resolved++
+			return
+		}
+	}
+
 	// Fallback: infer receiver type from the caller node.
 	// If the caller is a method on type X and there's a candidate method on
 	// type X with the same name, prefer it.  This handles e.extractFunctions()

@@ -87,6 +87,8 @@ import (
 // only one in the languages where the main resolver decides about it.
 // A receiver type that declares no method of the called name, and is no
 // interface, no longer lets a call bind to one of several same-named methods.
+// A method that the receiver type inherits binds to the nearest parent that
+// declares it.
 const ResolutionSemanticsVersion = 27
 
 // resolverVersionDomain versions the ENCODING below, not the contract. Two

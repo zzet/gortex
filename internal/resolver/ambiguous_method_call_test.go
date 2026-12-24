@@ -100,7 +100,7 @@ func TestResolveMethodCall_AmbiguousNameNeedsReceiverEvidence(t *testing.T) {
 		owners               []string
 	}{
 		{"library type", "Properties", placeholderID, []string{"DateStore", "PriceStore"}},
-		{"class that inherits the method", "Child", placeholderID, []string{"Archive", "Parent"}},
+		{"class without a known parent", "Child", placeholderID, []string{"Archive", "Parent"}},
 		{"interface", "Store", "shop/Archive.java::Archive.load", []string{"Archive", "Parent"}},
 		{"single method", "Properties", "shop/Archive.java::Archive.load", []string{"Archive"}},
 	}
@@ -130,6 +130,64 @@ func TestResolveMethodCall_AmbiguousNameNeedsReceiverEvidence(t *testing.T) {
 			New(g).ResolveAll()
 
 			assert.Equal(t, tt.want, call.To)
+		})
+	}
+}
+
+func TestResolveMethodCall_BindsInheritedMethodToNearestParent(t *testing.T) {
+	const placeholderID = "unresolved::*.load"
+	extends := func(from, to string) *graph.Edge { return &graph.Edge{From: from, To: to, Kind: graph.EdgeExtends} }
+	embeds := func(from, to string) *graph.Edge { return &graph.Edge{From: from, To: to, Kind: graph.EdgeComposes} }
+	tests := []struct {
+		name, lang, want string
+		owners           []string
+		parents          []*graph.Edge
+		superclass       string
+	}{
+		{"direct parent", "python", "Zebra", []string{"Archive", "Zebra"}, []*graph.Edge{extends("Child", "Zebra")}, ""},
+		{"grandparent", "typescript", "Zebra", []string{"Archive", "Zebra"}, []*graph.Edge{extends("Child", "Base"), extends("Base", "Zebra")}, ""},
+		{"nearest of two ancestors", "typescript", "Base", []string{"Archive", "Base", "Zebra"}, []*graph.Edge{extends("Child", "Base"), extends("Base", "Zebra")}, ""},
+		{"two parents declare it", "python", "", []string{"Archive", "Zebra"}, []*graph.Edge{extends("Child", "Archive"), extends("Child", "Zebra")}, ""},
+		{"cyclic parents", "python", "", []string{"Archive", "Zebra"}, []*graph.Edge{extends("Child", "Base"), extends("Base", "Child")}, ""},
+		{"embedded Go struct", "go", "Zebra", []string{"Archive", "Zebra"}, []*graph.Edge{embeds("Child", "Zebra")}, ""},
+		{"defined Go type", "go", "", []string{"Archive", "Zebra"}, []*graph.Edge{extends("Child", "Zebra")}, ""},
+		{"Java superclass", "java", "Zebra", []string{"Archive", "Zebra"}, nil, "Zebra<String>"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			g := graph.New()
+			ext := map[string]string{"python": ".py", "typescript": ".ts", "go": ".go", "java": ".java"}[tt.lang]
+			file := func(typeName string) string { return "shop/" + typeName + ext }
+			for _, name := range []string{"Settings", "Child", "Base", "Archive", "Zebra"} {
+				g.AddNode(&graph.Node{ID: file(name), Kind: graph.KindFile, Name: name + ext, FilePath: file(name), Language: tt.lang})
+				typ := &graph.Node{ID: file(name) + "::" + name, Kind: graph.KindType, Name: name, FilePath: file(name), Language: tt.lang}
+				if name == "Child" && tt.superclass != "" {
+					typ.Meta = map[string]any{MetaScopeParentClass: tt.superclass}
+				}
+				g.AddNode(typ)
+			}
+			for _, owner := range tt.owners {
+				g.AddNode(&graph.Node{ID: file(owner) + "::" + owner + ".load", Kind: graph.KindMethod, Name: "load", FilePath: file(owner), Language: tt.lang, Meta: map[string]any{"receiver": owner}})
+			}
+			for _, p := range tt.parents {
+				g.AddEdge(&graph.Edge{From: file(p.From) + "::" + p.From, To: "unresolved::" + p.To, Kind: p.Kind, FilePath: file(p.From), Line: 1})
+			}
+			caller := file("Settings") + "::Settings.read"
+			g.AddNode(&graph.Node{ID: caller, Kind: graph.KindMethod, Name: "read", FilePath: file("Settings"), Language: tt.lang, Meta: map[string]any{"receiver": "Settings"}})
+			call := &graph.Edge{
+				From: caller, To: placeholderID, Kind: graph.EdgeCalls, FilePath: file("Settings"), Line: 5,
+				Meta: map[string]any{"receiver_type": "Child"},
+			}
+			g.AddEdge(call)
+
+			New(g).ResolveAll()
+
+			if tt.want == "" {
+				assert.Equal(t, placeholderID, call.To)
+				return
+			}
+			assert.Equal(t, file(tt.want)+"::"+tt.want+".load", call.To)
+			assert.Equal(t, graph.OriginASTResolved, call.Origin)
 		})
 	}
 }
