@@ -241,12 +241,21 @@ func TestSymbolIDInFolderNamedLikeItsRepository(t *testing.T) {
 			require.NotContains(t, content("repo/stop.go"), "return 1 +")
 
 			// Once the root file has a function of that name, the id means it,
-			// whether or not the graph has it yet.
+			// whether or not the graph has it yet. When the graph catches up
+			// during the edit, that edit is refused and has to be repeated.
 			text, ok = call("edit_file", f.srv.handleEditFile, map[string]any{
 				"path": "repo/stop.go", "old_string": "func OnlyRoot() int { return 1 }",
 				"new_string": "func OnlyRoot() int { return 1 }\n\nfunc OnlyFolder() int { return 5 }"})
 			require.True(t, ok, text)
 			text, ok = call("edit_symbol", f.srv.handleEditSymbol, edit)
+			overtaken := func() bool {
+				return !ok && (strings.Contains(text, errSymbolAmbiguous.Error()) || strings.Contains(text, string(ErrCodeSymbolEditPending)))
+			}
+			for end := time.Now().Add(20 * time.Second); overtaken() && time.Now().Before(end); {
+				t.Logf("repeating the refused edit: %s", text)
+				time.Sleep(50 * time.Millisecond)
+				text, ok = call("edit_symbol", f.srv.handleEditSymbol, edit)
+			}
 			require.True(t, ok, text)
 			require.Contains(t, content("stop.go"), "return 1 + 5")
 

@@ -212,15 +212,16 @@ func pauseBefore(ctx context.Context, until time.Time) bool {
 // running. So a checkout that is parked, being parked, or being activated is
 // waited for, up to checkoutTextResumeWait or the caller's deadline.
 //
-// A routed checkout with no coordinator and nothing on the way is started
-// here when it qualifies: ready, served automatically, and with a route that
-// serves both slots, but left dormant at startup or stopped with its route
-// kept (searchCatalogVerdict). Graph reads of it already work off the route;
-// only its text search needs a live coordinator, so this is where it gets
-// one. Any other checkout with no coordinator is refused at once with no
-// reason. The live-coordinator cap never refuses this activation: the park
-// loop makes room by parking an idle checkout, or the daemon runs over the
-// cap.
+// A routed checkout left dormant at startup, or stopped with its route kept,
+// normally has a start on the way: the request's own use began it in the
+// background (NoteCheckoutUse). When that use started nothing, because the
+// daemon's own start is not over or a start of this checkout failed a moment
+// ago, the search starts the checkout itself if it qualifies: ready, served
+// automatically, and with a route that serves both slots
+// (searchCatalogVerdict). Any other checkout with no coordinator is refused at
+// once with no reason. The live-coordinator cap never refuses this activation:
+// the park loop makes room by parking an idle checkout, or the daemon runs over
+// the cap.
 //
 // A search never fights a deliberate stop. A checkout that is retiring, being
 // demoted or moved to another primary, being untracked or already untracked,
@@ -338,10 +339,7 @@ func (l *CheckoutLifecycle) coordinatorForText(ctx context.Context, checkoutID s
 			if stop := l.searchStopNow(ctx, checkoutID); stop != "" {
 				return nil, stop
 			}
-			if kicked {
-				return nil, l.searchStartFailure(checkoutID)
-			}
-			return nil, searchUnservedStopped
+			return nil, l.searchStartFailure(checkoutID)
 		}
 		if resume && !kicked {
 			if why := kick("text search on a parked checkout"); why != "" {

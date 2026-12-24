@@ -323,6 +323,10 @@ func runDaemonStart(cmd *cobra.Command, _ []string) error {
 	metadata := newMigrationMetadataDispatcher(metadataConfig, gc.ReposSnapshot(), logger, startupReporter)
 	srv.MCPDispatcher = metadata
 	srv.Ready = func() (bool, string) { return false, metadata.phase() }
+	srv.StartupProgress = func() string {
+		text, _, _ := startupReporter.progress()
+		return text
+	}
 	srv.CancelShutdownOwners, srv.JoinRuntimeWriter = startupReporter.Cancel, startupReporter.Stop
 	srv.EnableStartupMetadata()
 	httpAddr := resolveDaemonHTTPAddr(daemonHTTPAddr, os.Getenv("GORTEX_DAEMON_HTTP_ADDR"), gc)
@@ -355,7 +359,13 @@ func runDaemonStart(cmd *cobra.Command, _ []string) error {
 	go func() { serveErr = srv.Serve(); close(serveDone) }()
 	defer func() { _ = srv.Shutdown(); <-serveDone }()
 
+	daemonUpgradeContext = startupReporter.context
 	state, err := buildDaemonStateForStart(logger, startupReporter.ObserveMigration)
+	daemonUpgradeContext = nil
+	if err != nil && srv.StartupClosed() && errors.Is(err, context.Canceled) {
+		logger.Info("daemon: stopped during a schema upgrade; the next start continues it")
+		return nil
+	}
 	if err != nil {
 		logger.Error("daemon: startup failed", zap.Error(err))
 		startupReporter.Fail(err)
@@ -426,7 +436,6 @@ func runDaemonStart(cmd *cobra.Command, _ []string) error {
 	}
 	warmupTask := newDaemonWarmup(cmd.Context())
 	defer warmupTask.cancel()
-	installLazyIndexBuildHold(state.graph, warmupTask)
 	compactionTask := newDaemonWarmup(cmd.Context())
 	defer compactionTask.cancel()
 	// catchupTask retries a failed startup resolve. It is separate from the
@@ -1334,8 +1343,8 @@ func daemonStartupProgress(st daemon.RuntimeState, ok bool, childPID int, now ti
 	if !ok || st.PID != childPID || !st.StartupProgressFresh(now, freshness) {
 		return "", false
 	}
-	if st.StartupPhase == daemon.StartupMigrating {
-		return fmt.Sprintf("migrating schema v%d (%s)", st.MigrationVersion, st.MigrationName), true
+	if text, _, upgrading := upgradeProgress(st); upgrading {
+		return text, true
 	}
 	return "opening store", true
 }

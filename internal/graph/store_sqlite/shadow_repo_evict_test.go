@@ -590,7 +590,7 @@ func TestShadowEndpointRevisionIgnoresPositiveWritesAndRollback(t *testing.T) {
 	secondSeed.Line = 2
 	checkout.AddEdge(&secondSeed)
 	secondBatch := []graph.EdgeReindex{{OldTo: old, Edge: &graph.Edge{From: seed.From, To: "other::SecondTarget", Kind: seed.Kind, FilePath: seed.FilePath, Line: 2}}}
-	_, err = s.writerDB.Exec(`CREATE TRIGGER reject_test_retarget BEFORE UPDATE OF to_id ON edges BEGIN SELECT RAISE(ABORT,'controlled rollback'); END`)
+	_, err = s.writerDB.Exec(`CREATE TRIGGER reject_test_retarget BEFORE UPDATE OF to_key ON edges BEGIN SELECT RAISE(ABORT,'controlled rollback'); END`)
 	require.NoError(t, err)
 	_, err = s.reindexEdgesSetOriented(batch)
 	require.Error(t, err)
@@ -672,7 +672,8 @@ func TestShadowReplacementDoesNotReadUnrelatedEdges(t *testing.T) {
 	s, nodes := shadowEvictionFixture(t, 3)
 	s.AddEdge(&graph.Edge{From: "other::a", To: nodes[0].ID, Kind: graph.EdgeCalls, Line: 1})
 	// A text generation makes any page that reads this row fail to scan.
-	_, err := s.writerDB.Exec(`INSERT INTO edges(from_id,to_id,kind,view_gen) VALUES('other::a','other::b','calls','unread')`)
+	writeTextEdges(t, s.writerDB)
+	_, err := s.writerDB.Exec(`INSERT INTO edges_text(from_id,to_id,kind,view_gen) VALUES('other::a','other::b','calls','unread')`)
 	require.NoError(t, err)
 	n, e, err := s.EvictRepoForShadowReplacement(t.Context(), "shadow")
 	require.NoError(t, err)

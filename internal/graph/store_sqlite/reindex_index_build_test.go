@@ -42,12 +42,6 @@ func TestRebindOutlastsTheStoresOwnIndexBuild(t *testing.T) {
 		// begin returns once the build holds the gate and cannot go on.
 		begin func(*testing.T, *Store) (finish func())
 	}{
-		{name: "lazy index", begin: func(t *testing.T, s *Store) func() {
-			_, err := s.writerDB.Exec(`DROP INDEX IF EXISTS ` + edgesByFileGenerationIndexName)
-			require.NoError(t, err)
-			s.forgetFileGenerationIndex()
-			return onWriterConnection(func(s *Store) error { return s.buildLazyIndexOnce(context.Background()) })(t, s)
-		}},
 		{name: "dense index repair", begin: func(t *testing.T, s *Store) func() {
 			_, err := s.writerDB.Exec(`DROP INDEX IF EXISTS ` + dense.name)
 			require.NoError(t, err)
@@ -92,7 +86,6 @@ func TestRebindOutlastsTheStoresOwnIndexBuild(t *testing.T) {
 	for _, build := range builds {
 		for _, rebind := range rebinds {
 			t.Run(build.name+"/"+rebind.name, func(t *testing.T) {
-				t.Setenv("GORTEX_SQLITE_LAZY_INDEXES", "off")
 				s, _ := openTempStore(t)
 				s.stopCheckpointLoop()
 				s.stopMaintenanceLane()

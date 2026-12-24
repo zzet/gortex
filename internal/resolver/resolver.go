@@ -197,6 +197,15 @@ type ResolveStats struct {
 	// bound to a declaration other than the one they held before the edit.
 	// Their files are not in the edit's own frontier.
 	ReboundFiles map[string]struct{} `json:"-"`
+	// boundFiles names the files of every waiting reference that a pass over
+	// files or over names bound, except to something in the files the pass
+	// resolves (ownFiles). Beside ReboundFiles these are the references that came
+	// back to the target they held before the edit, and those bound to a file or
+	// to a name outside the graph: their edges were written too. boundKnown says
+	// that no file is missing. BoundFiles reports both.
+	boundFiles map[string]struct{}
+	ownFiles   map[string]struct{}
+	boundKnown bool
 	// LSP* exposes the deferred whole-pass circuit-breaker outcome. These are
 	// diagnostic counters: skipped edges keep the heuristic result produced by
 	// the normal resolve cascade and remain eligible for a later full pass.
@@ -1931,7 +1940,7 @@ func (r *Resolver) ResolveAllContext(ctx context.Context) (retStats *ResolveStat
 	// Push the scoped pass's row filters into the store: ScopeFilter drops
 	// rows edgeInResolveScope provably never reconsiders, and SkipTerminal
 	// additionally drops durably-stamped edges the pass would skip. Both are
-	// tested on the generated from_repo / to_repo_unresolved columns (SQL
+	// tested on the generated repo / unresolved_repo columns (SQL
 	// mirrors of the Go prefix helpers, parity-asserted), with NULL shapes
 	// failing open. The Go-side filters below still run and stay the
 	// semantic authority — they cover legacy pagers, the shapes only Go can
@@ -3082,7 +3091,8 @@ func (r *Resolver) ResolveAllContext(ctx context.Context) (retStats *ResolveStat
 		// That bounds what this pass pays while holding ResolveMutex; it does
 		// not make it zero. A stale store costs this boundary the refresh's
 		// pass budget, plus the one index already in flight, plus one bounded
-		// sqlite_schema reload at the end of a completed pass, and the
+		// sqlite_schema reload at the end of a completed pass, for each family
+		// of indexes that is due, and the
 		// remaining indexes ride a resume cursor to the next boundary rather
 		// than being re-started from the head there. Outside that bound, and
 		// still under ResolveMutex: two health probes, the present-index list
@@ -4464,6 +4474,7 @@ func (r *Resolver) resolveFilesAndIncoming(filePaths []string, observe func(star
 	bridge := r.beginRetryBridgeLocked(retryOpts, func() bool { return stats.WriteRefused || drainRefused })
 	defer bridge.finish()
 	defer r.trackPassWriteRefused(&stats.WriteRefused)()
+	stats.boundKnown = r.nothingLeftBehindLocked()
 	if observe != nil {
 		observe(mutexStarted, mutexAcquired)
 	}
@@ -4486,6 +4497,10 @@ func (r *Resolver) resolveFilesAndIncoming(filePaths []string, observe func(star
 
 	finish = r.startIncrementalPhase(logger, "pending_collect")
 	frontier = r.collectIncrementalFileFrontier(filePaths)
+	stats.ownFiles = make(map[string]struct{}, len(frontier.paths))
+	for _, path := range frontier.paths {
+		stats.ownFiles[path] = struct{}{}
+	}
 	r.incomingCarried = frontier.carry
 	defer func() { r.incomingCarried = nil }()
 	pendingDuration = finish(
@@ -5200,6 +5215,7 @@ func (r *Resolver) ResolveIncomingForNames(names, repoPrefixes []string) *Resolv
 	bridge := r.beginRetryBridgeLocked(retryOpts, func() bool { return stats.WriteRefused || drainRefused })
 	defer bridge.finish()
 	defer r.trackPassWriteRefused(&stats.WriteRefused)()
+	stats.boundKnown = r.nothingLeftBehindLocked()
 	r.refreshGoModules()
 	var matchStub func(string) bool
 	if r.placeholderSrcIdx.hasDeferred() || r.hasPendingGuardReverts() {
@@ -5288,6 +5304,43 @@ func (r *Resolver) ResolveIncomingForNames(names, repoPrefixes []string) *Resolv
 		r.drainNonFrontierRetryWritesLocked(allowedRepo, allowedRepoint, &drainRefused)
 	}
 	return stats
+}
+
+// nothingLeftBehindLocked reports that no earlier pass left a write behind. A
+// pass finishes those of its repository, whatever file they belong to.
+func (r *Resolver) nothingLeftBehindLocked() bool {
+	return !r.placeholderSrcIdx.hasDeferred() && !r.hasPendingGuardReverts()
+}
+
+// noteBound records the file of a waiting reference that the pass bound. One
+// bound to something in the pass's own files is found from there.
+func (stats *ResolveStats) noteBound(edge *graph.Edge) {
+	target, _, _ := strings.Cut(edge.To, "::")
+	if _, own := stats.ownFiles[target]; own || graph.IsUnresolvedTarget(edge.To) {
+		return
+	}
+	if edge.FilePath == "" {
+		stats.boundKnown = false
+		return
+	}
+	if stats.boundFiles == nil {
+		stats.boundFiles = make(map[string]struct{})
+	}
+	stats.boundFiles[edge.FilePath] = struct{}{}
+}
+
+// BoundFiles lists, sorted, the files of the waiting references that
+// ResolveFilesAndIncoming or ResolveIncomingForNames bound, except to something
+// in the files that the pass resolved. Every edge the pass gave another end, the
+// reference itself and the dataflow edges that hung at its placeholder, is then
+// sited in a listed file or in a resolved one, or ends at a node of a resolved
+// one. complete is false when that may not hold: a write was refused, the pass
+// finished the writes of an earlier one, or a reference has no file.
+func (stats *ResolveStats) BoundFiles() (files []string, complete bool) {
+	if stats == nil || !stats.boundKnown || stats.WriteRefused || len(stats.DroppedFiles) > 0 {
+		return nil, false
+	}
+	return slices.Sorted(maps.Keys(stats.boundFiles)), true
 }
 
 // resolveIncomingLocked is the core of the reverse pass. Caller holds
@@ -5391,6 +5444,7 @@ func (r *Resolver) resolveIncomingStubEdgesLocked(stubKeys []string, inByStub ma
 			restored := graph.RestoreRestubProvenance(edge)
 			switch {
 			case changed:
+				stats.noteBound(edge)
 				roundTrip := stashed && prevTo != "" && prevTo == edge.To
 				// A binding to the module's file, or to a name outside the
 				// graph, says nothing about the declaration it waits for.

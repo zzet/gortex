@@ -13,21 +13,13 @@ import (
 )
 
 // awaitStoreStartupWork waits for the store's one-time startup work on the
-// writer (row counters seeded, the lazy edges_by_file_generation index built;
-// 30 s after the open with the defaults), so a measurement of the writer's
-// page cache sees the steady state the daemon is in after its first minute.
+// writer (the row counters seeded, 30 s after the open with the defaults), so a
+// measurement of the writer's page cache sees the steady state the daemon is in
+// after its first minute.
 func awaitStoreStartupWork(t *testing.T, s *Store) {
 	t.Helper()
-	deadline := time.Now().Add(3 * time.Minute)
-	for {
-		counters := !rowCountersEnabled() || s.rowCountersReady.Load()
-		index := !lazyGraphIndexesEnabled() || s.fileGenerationIndexPresent()
-		if counters && index {
-			return
-		}
-		require.True(t, time.Now().Before(deadline), "startup work not done: row counters=%v lazy index=%v", counters, index)
-		time.Sleep(200 * time.Millisecond)
-	}
+	require.Eventually(t, func() bool { return !rowCounterInstallEnabled() || s.rowCountersReady.Load() },
+		3*time.Minute, 200*time.Millisecond, "row counters not seeded")
 }
 
 // Builds alternating with resets, with the daemon's defaults (the store's

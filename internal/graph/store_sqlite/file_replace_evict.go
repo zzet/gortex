@@ -143,9 +143,14 @@ func (s *Store) replaceOutgoingEdgesTx(ctx context.Context, tx *sql.Tx, paths []
 		_, is := gone[id]
 		return !is
 	}
-	return s.replaceEdgesTx(ctx, tx, paths, `from_id IN (`+scopedNodes+`) AND view_gen = ?`, edgeArgs, func(key sqliteReindexKey) bool {
+	return s.replaceEdgesTx(ctx, tx, paths, outgoingEdges(scopedNodes), edgeArgs, func(key sqliteReindexKey) bool {
 		return key.kind != string(graph.EdgeCoChange) || !stays(key.fromID) || !stays(key.toID)
 	}, next.Edges, kept)
+}
+
+// outgoingEdges selects the edges whose source is one of scopedNodes.
+func outgoingEdges(scopedNodes string) string {
+	return edgesByFromHint + ` WHERE from_key IN (SELECT key FROM symbol_ids WHERE text IN (` + scopedNodes + `)) AND view_gen = ?`
 }
 
 // returningFiles names the files whose own nodes the replacement re-adds.
@@ -170,14 +175,29 @@ func (s *Store) replaceDetachedEdgesTx(ctx context.Context, tx *sql.Tx, paths []
 	if !ok {
 		return errors.New("store_sqlite: invalid replacement paths")
 	}
-	return s.replaceEdgesTx(ctx, tx, paths, `file_path IN (SELECT value FROM json_each(?)) AND +view_gen = ? AND from_id NOT IN (`+ownNodes+`)`,
+	return s.replaceEdgesTx(ctx, tx, paths, detachedEdges(ownNodes),
 		append([]any{pathsJSON, s.viewGen}, ownArgs...), func(key sqliteReindexKey) bool {
 			return graph.IsDataflowKind(graph.EdgeKind(key.kind)) || graph.DetachedEdgeSource(key.fromID)
 		}, next, kept)
 }
 
-func (s *Store) replaceEdgesTx(ctx context.Context, tx *sql.Tx, paths []string, where string, whereArgs []any, wanted func(sqliteReindexKey) bool, next []*graph.Edge, kept *replacedRows) error {
-	rows, err := tx.QueryContext(ctx, `SELECT id, `+lookupEdgeCols+` FROM edges WHERE `+where, whereArgs...)
+// detachedEdges selects the edges recorded in files whose source is none of ownNodes.
+func detachedEdges(ownNodes string) string {
+	return edgesByFileHint + `
+ WHERE file_key IN (SELECT key FROM edge_paths WHERE text IN (SELECT value FROM json_each(?))) AND view_gen = ?
+   AND from_key NOT IN (SELECT key FROM symbol_ids WHERE text IN (` + ownNodes + `))`
+}
+
+// replacedEdgesSQL reads the stored edges that which, the rest of the statement, selects.
+func replacedEdgesSQL(which string) string {
+	return `SELECT id, ` + edgeIdentityTexts + `, confidence, confidence_label, origin, tier, cross_repo,
+       meta, resolve_terminal, resolve_terminal_reason, semantic_source FROM edges` + which
+}
+
+func (s *Store) replaceEdgesTx(ctx context.Context, tx *sql.Tx, paths []string, which string, whichArgs []any, wanted func(sqliteReindexKey) bool, next []*graph.Edge, kept *replacedRows) error {
+	rows, err := readIndexed(replacedEdgesSQL(which), func(query string) (*sql.Rows, error) {
+		return tx.QueryContext(ctx, query, whichArgs...)
+	})
 	if err != nil {
 		return err
 	}
@@ -447,12 +467,31 @@ func (w *edgeRowWrites) apply(ctx context.Context, tx *sql.Tx, viewGen int64) er
 			}
 		}
 	}
+	texts := newEdgeTexts()
+	for i, u := range w.updated {
+		texts.symbols.add(w.stale[i].key.toID)
+		texts.symbols.add(u.row.key.toID)
+	}
+	for _, a := range w.added {
+		texts.add(a.row.key.fromID, a.row.key.toID, a.row.key.filePath)
+	}
+	keys, err := texts.intern(ctx, tx, false)
+	if err != nil {
+		return err
+	}
 	for i, u := range w.updated {
 		// SQLite rewrites the indexes over every column a statement names, so
 		// it names only those that changed.
 		var set []string
 		var args []any
-		was, now := edgeRowColumns(w.stale[i]), edgeRowColumns(u.row)
+		was, err := edgeRowColumns(w.stale[i], keys)
+		if err != nil {
+			return err
+		}
+		now, err := edgeRowColumns(u.row, keys)
+		if err != nil {
+			return err
+		}
 		for c, column := range edgeReplaceColumns {
 			if !reflect.DeepEqual(was[c], now[c]) {
 				set = append(set, column+" = ?")
@@ -464,8 +503,16 @@ func (w *edgeRowWrites) apply(ctx context.Context, tx *sql.Tx, viewGen int64) er
 		}
 	}
 	for _, a := range w.added {
-		args := append([]any{a.id, viewGen, a.row.key.fromID, a.row.key.kind, a.row.key.filePath}, edgeRowColumns(a.row)...)
-		if _, err := countEdgeWrite(tx.ExecContext(ctx, `INSERT INTO edges (id, `+viewGenColumnName+`, from_id, kind, file_path, `+
+		from, _, file, err := keys.ofTexts(a.row.key.fromID, a.row.key.toID, a.row.key.filePath)
+		if err != nil {
+			return err
+		}
+		columns, err := edgeRowColumns(a.row, keys)
+		if err != nil {
+			return err
+		}
+		args := append([]any{a.id, viewGen, from, a.row.key.kind, file}, columns...)
+		if _, err := countEdgeWrite(tx.ExecContext(ctx, `INSERT INTO edges (id, `+viewGenColumnName+`, from_key, kind, file_key, `+
 			strings.Join(edgeReplaceColumns, ", ")+`) VALUES (`+inPlaceholders(len(args))+`)`, args...)); err != nil {
 			return err
 		}
@@ -475,16 +522,20 @@ func (w *edgeRowWrites) apply(ctx context.Context, tx *sql.Tx, viewGen int64) er
 
 // edgeReplaceColumns are the columns that can differ within an edgeGroup.
 var edgeReplaceColumns = []string{
-	"to_id", "line", "confidence", "confidence_label", "origin", "tier", "cross_repo",
+	"to_key", "is_unresolved", "line", "confidence", "confidence_label", "origin", "tier", "cross_repo",
 	"meta", "resolve_terminal", "resolve_terminal_reason", "semantic_source",
 }
 
-func edgeRowColumns(r sqliteReindexRow) []any {
+func edgeRowColumns(r sqliteReindexRow, keys edgeKeys) ([]any, error) {
+	to, err := keys.symbols.of(r.key.toID)
 	return []any{
-		r.key.toID, r.key.line, r.confidence, r.confidenceLabel, r.origin, r.tier, r.crossRepo,
+		to, unresolvedFlag(r.key.toID), r.key.line, r.confidence, r.confidenceLabel, r.origin, r.tier, r.crossRepo,
 		r.meta, r.resolveTerminal, r.resolveTerminalReason, r.semanticSource,
-	}
+	}, err
 }
+
+// moveNodeLinesSQL runs once per moved node, for the reason moveEdgeLineSQL does.
+const moveNodeLinesSQL = `UPDATE nodes SET start_line = ?, end_line = ?, start_column = ?, end_column = ? WHERE id = ? AND view_gen = ?`
 
 // keepReplacedNodesTx picks the nodes the replacement re-adds under the same
 // identity; the batch's upsert then writes only those that changed. A node
@@ -513,7 +564,7 @@ FROM nodes WHERE `+nodeScoped, nodeArgs...)
 	}
 	defer rows.Close() //nolint:errcheck // closed explicitly below on success
 	kept.nodes = make(map[string]*graph.Node)
-	var moved [][5]any
+	var moved []*graph.Node
 	var unsigned []string
 	for rows.Next() {
 		var (
@@ -531,7 +582,7 @@ FROM nodes WHERE `+nodeScoped, nodeArgs...)
 		}
 		kept.nodes[id] = n
 		if at != [4]int{n.StartLine, n.EndLine, n.StartColumn, n.EndColumn} {
-			moved = append(moved, [5]any{id, n.StartLine, n.EndLine, n.StartColumn, n.EndColumn})
+			moved = append(moved, n)
 		}
 		// The upsert keeps a stored signature the fresh node does not state.
 		if hadSig && !signed[id] {
@@ -545,10 +596,15 @@ FROM nodes WHERE `+nodeScoped, nodeArgs...)
 		return err
 	}
 	if len(moved) > 0 {
-		if _, err := countNodeWrite(execJSON(ctx, tx, `UPDATE nodes SET start_line = json_extract(moved.value, '$[1]'),
-  end_line = json_extract(moved.value, '$[2]'), start_column = json_extract(moved.value, '$[3]'), end_column = json_extract(moved.value, '$[4]')
-FROM json_each(?) AS moved WHERE nodes.id = json_extract(moved.value, '$[0]') AND nodes.view_gen = ?`, moved, s.viewGen)); err != nil {
+		stmt, err := tx.PrepareContext(ctx, moveNodeLinesSQL)
+		if err != nil {
 			return err
+		}
+		defer stmt.Close() //nolint:errcheck // the transaction reports what matters
+		for _, n := range moved {
+			if _, err := countNodeWrite(stmt.ExecContext(ctx, n.StartLine, n.EndLine, n.StartColumn, n.EndColumn, n.ID, s.viewGen)); err != nil {
+				return err
+			}
 		}
 	}
 	if len(unsigned) > 0 {

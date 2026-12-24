@@ -3,10 +3,13 @@ package store_sqlite
 import (
 	"context"
 	"fmt"
+	"math/rand/v2"
 	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/stretchr/testify/require"
 
 	"github.com/zzet/gortex/internal/graph"
 )
@@ -75,7 +78,7 @@ func TestRepoCouplingReadsReportEveryPair(t *testing.T) {
 		},
 		{
 			name:  "a node no repository owns that has no links of its own",
-			nodes: []*graph.Node{couplingNode("a", "F"), shared("dep::x/y::Leaf")},
+			nodes: []*graph.Node{couplingNode("a", "F"), couplingNode("b", "F"), shared("dep::x/y::Leaf")},
 			edges: []*graph.Edge{couplingLink("a/f.go::F", "dep::x/y::Leaf")},
 			file:  "a/f.go",
 		},
@@ -106,10 +109,24 @@ func TestRepoCouplingReadsReportEveryPair(t *testing.T) {
 			if got := joinedRepos(t, func() ([][2]string, error) { return store.RepoCouplingPairsForFiles(t.Context(), []string{tc.file}) }); !slices.Equal(got, tc.want) {
 				t.Fatalf("pairs at %s = %v, want %v", tc.file, got, tc.want)
 			}
-			if got := joinedRepos(t, func() ([][2]string, error) { return store.RepoCouplingPairs(t.Context()) }); !slices.Equal(got, tc.want) {
+			joins := func() ([][2]string, error) {
+				pairs, err := store.RepoCouplingPairs(t.Context())
+				return slices.DeleteFunc(pairs, func(pair [2]string) bool { return pair[0] == pair[1] }), err
+			}
+			if got := joinedRepos(t, joins); !slices.Equal(got, tc.want) {
 				t.Fatalf("pairs of the whole store = %v, want %v", got, tc.want)
 			}
 		})
+	}
+}
+
+// The links of the only repository of a store are not read. It is reported as
+// joined with the nodes that no repository owns, although nothing joins them here.
+func TestRepoCouplingOfTheOnlyRepositoryIsAssumed(t *testing.T) {
+	store := couplingStore(t, []*graph.Node{couplingNode("a", "F"), couplingNode("a", "G")}, couplingLink("a/f.go::F", "a/f.go::G"))
+	got := joinedRepos(t, func() ([][2]string, error) { return store.RepoCouplingPairs(t.Context()) })
+	if want := []string{"[a ]", "[a a]"}; !slices.Equal(got, want) {
+		t.Fatalf("pairs of a store with one repository = %v, want %v", got, want)
 	}
 }
 
@@ -138,7 +155,7 @@ func TestRepoCouplingPairsForFilesSkipsARepositorysOwnLinks(t *testing.T) {
 // edges table once.
 func TestRepoCouplingPairsForFilesReadsEachLinkOnce(t *testing.T) {
 	store := couplingStore(t, []*graph.Node{couplingNode("a", "F")})
-	plan := explainQueryPlanArgs(t, store, repoCouplingPairsForFilesSQL, "[]", "[]", "[]", 0, 0, 0)
+	plan := explainQueryPlanArgs(t, store, repoCouplingPairsForFilesSQL, "[]", 0, "[]", "[]", 0, 0, 0)
 	reads := 0
 	for _, step := range plan {
 		if strings.HasPrefix(step, "SEARCH e USING INTEGER PRIMARY KEY") {
@@ -152,7 +169,8 @@ func TestRepoCouplingPairsForFilesReadsEachLinkOnce(t *testing.T) {
 
 // The coupling read visits the store in pages. Whatever their size, and with
 // edges of other generations or gaps between the ids, it reports each pair the
-// base generation's edges join once, and nothing else.
+// base generation's edges join once, each repository with itself, and nothing
+// else.
 func TestRepoCouplingPairsAreTheSameForEveryPageSize(t *testing.T) {
 	node, call := couplingNode, couplingLink
 	var nodes []*graph.Node
@@ -168,11 +186,85 @@ func TestRepoCouplingPairsAreTheSameForEveryPageSize(t *testing.T) {
 	})
 
 	// d only reaches a node without edges of its own, so it joins nothing.
-	want := []string{"[ b]", "[a b]", "[c ]"}
-	for _, size := range []int{1, 2, 3, 7, 8, repoCouplingPageEdges} {
+	want := []string{"[ b]", "[a a]", "[a b]", "[b b]", "[c ]", "[c c]", "[d d]"}
+	for _, size := range []int{1, 2, 3, 7, 8, repoCouplingPageRows} {
 		got := joinedRepos(t, func() ([][2]string, error) { return store.repoCouplingPairsPaged(context.Background(), size) })
 		if !slices.Equal(got, want) {
-			t.Fatalf("pairs read in pages of %d edges = %v, want %v", size, got, want)
+			t.Fatalf("pairs read in pages of %d rows = %v, want %v", size, got, want)
 		}
+	}
+}
+
+// The read against the definition of a pair, on random graphs with nodes nobody
+// owns and targets that are no nodes. Each repository is paired with itself, too.
+func TestRepoCouplingPairsMatchTheirDefinition(t *testing.T) {
+	for seed := range uint64(20) {
+		random := rand.New(rand.NewPCG(seed, 1))
+		store, err := Open(filepath.Join(t.TempDir(), "store.sqlite"))
+		require.NoError(t, err)
+		repoOf := map[string]string{}
+		var nodes []*graph.Node
+		var ids []string
+		for i := range 24 {
+			repo := []string{"a", "b", "c", "d", ""}[random.IntN(5)]
+			id := fmt.Sprintf("%s/f.go::N%d", repo, i)
+			if repo == "" {
+				id = fmt.Sprintf("dep::x::N%d", i)
+			}
+			ids, repoOf[id] = append(ids, id), repo
+			nodes = append(nodes, &graph.Node{ID: id, Kind: graph.KindFunction, Name: fmt.Sprintf("N%d", i), RepoPrefix: repo})
+		}
+		ids = append(ids, "unresolved::X", "a::unresolved::Y")
+		var edges []*graph.Edge
+		hasEdges := map[string]bool{}
+		for range 12 {
+			from, to := ids[random.IntN(24)], ids[random.IntN(len(ids))]
+			hasEdges[from] = true
+			edges = append(edges, &graph.Edge{From: from, To: to, Kind: graph.EdgeCalls, Confidence: 1})
+		}
+		store.AddBatch(nodes, edges)
+		want := map[[2]string]bool{}
+		for _, repo := range repoOf {
+			if repo != "" {
+				want[[2]string{repo, repo}] = true
+			}
+		}
+		for _, e := range edges {
+			target, isNode := repoOf[e.To]
+			if source := repoOf[e.From]; isNode && source != target && (target != "" || hasEdges[e.To]) {
+				want[[2]string{source, target}] = true
+			}
+		}
+		for _, size := range []int{1, 5, repoCouplingPageRows} {
+			pairs, err := store.repoCouplingPairsPaged(t.Context(), size)
+			require.NoError(t, err)
+			got := map[[2]string]bool{}
+			for _, pair := range pairs {
+				got[pair] = true
+			}
+			require.Equal(t, want, got, "seed %d, pages of %d rows", seed, size)
+			require.Len(t, pairs, len(got), "a pair twice")
+		}
+		require.NoError(t, store.Close())
+	}
+}
+
+// Each page starts where the last one ended, and the symbols of the edges come
+// from the index alone.
+func TestRepoCouplingPairsPlanLock(t *testing.T) {
+	s := newPlanLockFixture(t)
+	for query, want := range map[string][]string{
+		symbolReposSQL:   {"SEARCH n USING INDEX nodes_by_generation (view_gen=? AND id>?)", "SEARCH s USING COVERING INDEX"},
+		joinedSymbolsSQL: {"SEARCH edges USING COVERING INDEX edges_by_from_to (view_gen=? AND (from_key,to_key)>(?,?))"},
+	} {
+		args := []any{0, "", 10}
+		if query == joinedSymbolsSQL {
+			args = []any{0, 0, 0, 10}
+		}
+		plan := strings.Join(explainQueryPlanArgs(t, s, query, args...), "\n")
+		for _, step := range want {
+			require.Contains(t, plan, step, plan)
+		}
+		require.NotContains(t, plan, "TEMP B-TREE", plan)
 	}
 }

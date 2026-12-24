@@ -932,9 +932,11 @@ func (c *CheckoutCoordinator) selectionRequests() chan string {
 	return c.selectionDemand
 }
 
-// PrioritizeSelection promotes queued work without cancelling an active build
-// or resetting the quiet window. A repeated request contributes at most one
-// buffered demand token; it does not schedule another reconcile cycle.
+// PrioritizeSelection promotes queued work without cancelling this checkout's
+// active build or resetting the quiet window. A background build of another
+// checkout that holds the lane is asked to yield. A repeated request
+// contributes at most one buffered demand token; it does not schedule another
+// reconcile cycle.
 func (c *CheckoutCoordinator) PrioritizeSelection() {
 	c.prioritizeSelection("selection")
 }
@@ -951,6 +953,7 @@ func (c *CheckoutCoordinator) prioritizeSelection(source string) {
 	case c.selectionRequests() <- source:
 	default:
 	}
+	c.gate.promoteDemanded()
 }
 
 // retainedCommitLayer is one commit generation kept for re-routing, keyed by
@@ -1845,7 +1848,7 @@ func (c *CheckoutCoordinator) cycle(ctx context.Context) (walPaused, notStarted 
 		CycleLock: laneQueued.Sub(preflightDone),
 		Lane:      time.Since(laneQueued),
 	}
-	if laneBefore.Active {
+	if laneBefore.Active || laneBefore.Holder != nil {
 		admission.LaneHeldBy = laneBefore.Holder
 		if admission.LaneHeldBy == nil {
 			admission.LaneHeldBy = &ViewBuildLaneHolder{Kind: "undeclared", Since: laneBefore.ActiveSince}
@@ -1862,8 +1865,8 @@ func (c *CheckoutCoordinator) cycle(ctx context.Context) (walPaused, notStarted 
 	// at background priority (yieldedCycle).
 	var laneYield *backgroundLaneYield
 	// treeMove abandons the background build when the checkout's watcher
-	// reports a change to a path it reads (checkout_motion.go), up to the
-	// same commit point.
+	// reports a change to a path it reads (checkout_motion.go). A captured
+	// delta can defer the watcher abort while its publication fence runs.
 	var treeMove *backgroundLaneYield
 	if priority == ViewBuildBackground && c.importAdmissionBarrier != nil {
 		c.importAdmissionBarrier(ctx)
@@ -1883,6 +1886,7 @@ func (c *CheckoutCoordinator) cycle(ctx context.Context) (walPaused, notStarted 
 			ctx, laneYield = armBackgroundLaneYield(ctx, c.gate, 0)
 		}
 		defer laneYield.close()
+		defer c.gate.letLaneGo(attemptFrom(ctx))
 		ctx = context.WithValue(ctx, importBuildLaneKey{}, &importBuildLane{
 			detach: func() bool {
 				if !laneYield.commit() {
@@ -4207,6 +4211,8 @@ func (c *CheckoutCoordinator) moveCommitSlot(
 	if route.DirtyGenerationID <= 0 {
 		return c.flip(ctx, route, store_sqlite.RouteSlotCommit, generationID)
 	}
+	// From here on the checkout has no working-tree layer until the next step.
+	c.keepLane(ctx)
 	err := c.catalog.FlipCheckoutRoute(ctx, store_sqlite.FlipCheckoutRouteRequest{
 		CheckoutID:         c.checkoutID,
 		ExpectedRouteEpoch: route.RouteEpoch,
@@ -4304,7 +4310,7 @@ func (c *CheckoutCoordinator) reconcileDirtySlot(
 	targetTree string,
 	route *store_sqlite.CheckoutRoute,
 	out *CheckoutCycle,
-) (slotErr error) {
+) error {
 	// The plan's own reads between the cycle's admission and the build are
 	// lapped (the sample, the routed row's chain check, the reuse lookup,
 	// the parent selection) and logged once the slot builds.
@@ -4340,15 +4346,10 @@ func (c *CheckoutCoordinator) reconcileDirtySlot(
 	if err != nil {
 		return err
 	}
-	defer func() {
-		if ctx.Err() == nil {
-			_, err := resumeImportBuildLane(ctx, false)
-			if slotErr == nil {
-				slotErr = err
-			}
-		}
-		finishPlanning()
-	}()
+	// The slot is the cycle's last step. Once it has given the lane back it does
+	// not queue for it again: the cycle would wait for another checkout's whole
+	// build, and this checkout's edits for the cycle.
+	defer finishPlanning()
 	key := c.dirtySampleKey(route.GraphID, commitGeneration, sample)
 	if route.DirtyGenerationID > 0 {
 		row, found, err := c.catalog.GetViewGeneration(ctx, route.DirtyGenerationID)
@@ -4891,11 +4892,13 @@ func (c *CheckoutCoordinator) flip(
 	// Warming an already sealed generation is read-only and may outlast an
 	// interactive request. An import retains its checkout/preparation ownership
 	// but gives back the physical lane until the guarded route mutation below.
+	// Only a build that serves an edit gets it meanwhile (keepLaneFor).
 	if lane, _ := ctx.Value(importBuildLaneKey{}).(*importBuildLane); lane != nil {
 		if c.leases != nil {
 			pin := c.leases.Acquire(generationID)
 			defer pin.Release()
 		}
+		c.keepLane(ctx)
 		lane.leave()
 	}
 	c.prewarmRoute(ctx, route, slot, generationID)

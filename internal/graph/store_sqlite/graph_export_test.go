@@ -75,8 +75,9 @@ func TestReadScopedGraphExportDropsStructurallyInvalidEdges(t *testing.T) {
 	const target = "a::f#param:p"
 	s.AddNode(&graph.Node{ID: "a::T", Kind: graph.KindType, RepoPrefix: "a"})
 	s.AddNode(&graph.Node{ID: target, Kind: graph.KindVariable, RepoPrefix: "a"})
+	writeTextEdges(t, s.writerDB)
 	for i, kind := range []graph.EdgeKind{graph.EdgeImplements, graph.EdgeCalls} {
-		_, err := s.writerDB.Exec(`INSERT INTO edges(view_gen, from_id, to_id, kind, file_path, line) VALUES (?, ?, ?, ?, ?, ?)`,
+		_, err := s.writerDB.Exec(`INSERT INTO edges_text(view_gen, from_id, to_id, kind, file_path, line) VALUES (?, ?, ?, ?, ?, ?)`,
 			s.viewGen, "a::T", target, string(kind), "a/t.go", i+1)
 		require.NoError(t, err)
 	}
@@ -122,6 +123,6 @@ func TestReadScopedGraphExportPlan(t *testing.T) {
 			}
 		}
 	}
-	require.Contains(t, edgePlan, "from_id=?", "edges must be probed by from_id:\n%s", edgePlan)
-	require.NotContains(t, edgePlan, "to_id=?", "to_id must stay a filter:\n%s", edgePlan)
+	require.Contains(t, edgePlan, "from_key=?", "edges must be probed by from_key:\n%s", edgePlan)
+	require.NotContains(t, edgePlan, "to_key=?", "to_key must stay a filter:\n%s", edgePlan)
 }

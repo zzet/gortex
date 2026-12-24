@@ -36,6 +36,7 @@ type payloadTableShape struct {
 	node    bool // a node_id column: the row belongs to a node
 	from    bool // a from_id column: the row belongs to a source's adjacency
 	to      bool // a to_id column: the row names a target identity
+	keyed   bool // the edges table: file, from and to are dictionary keys
 }
 
 // payloadRowTables lists the generation-keyed row tables a flatten composes,
@@ -82,6 +83,7 @@ func payloadRowTables(ctx context.Context, tx *sql.Tx) ([]payloadTableShape, err
 				shape.to = true
 			}
 		}
+		shape.keyed = table == "edges"
 		if table == "nodes" {
 			shape.node = false // nodes are addressed by id, handled directly
 		}
@@ -402,7 +404,8 @@ func flattenHiddenEndpointsTx(ctx context.Context, tx *sql.Tx, member int64, spe
 		return nil, nil
 	}
 	rows, err := tx.QueryContext(ctx,
-		`SELECT from_id FROM edges WHERE view_gen = ?1 UNION SELECT to_id FROM edges WHERE view_gen = ?1`, member)
+		`SELECT text FROM symbol_ids WHERE key IN (
+		 SELECT from_key FROM edges WHERE view_gen = ?1 UNION SELECT to_key FROM edges WHERE view_gen = ?1)`, member)
 	if err != nil {
 		return nil, err
 	}
@@ -542,10 +545,16 @@ func flattenScratch(ctx context.Context, tx *sql.Tx, exclude *flattenExclusion) 
 		`CREATE TEMP TABLE IF NOT EXISTS ` + x + `_hidden_ids (id TEXT PRIMARY KEY) WITHOUT ROWID`,
 		`CREATE TEMP TABLE IF NOT EXISTS ` + x + `_hidden_sources (id TEXT PRIMARY KEY) WITHOUT ROWID`,
 		`CREATE TEMP TABLE IF NOT EXISTS ` + x + `_hidden_endpoints (id TEXT PRIMARY KEY) WITHOUT ROWID`,
+		`CREATE TEMP TABLE IF NOT EXISTS ` + x + `_hidden_path_keys (key INTEGER PRIMARY KEY)`,
+		`CREATE TEMP TABLE IF NOT EXISTS ` + x + `_hidden_source_keys (key INTEGER PRIMARY KEY)`,
+		`CREATE TEMP TABLE IF NOT EXISTS ` + x + `_hidden_endpoint_keys (key INTEGER PRIMARY KEY)`,
 		`DELETE FROM ` + x + `_hidden_paths`,
 		`DELETE FROM ` + x + `_hidden_ids`,
 		`DELETE FROM ` + x + `_hidden_sources`,
 		`DELETE FROM ` + x + `_hidden_endpoints`,
+		`DELETE FROM ` + x + `_hidden_path_keys`,
+		`DELETE FROM ` + x + `_hidden_source_keys`,
+		`DELETE FROM ` + x + `_hidden_endpoint_keys`,
 	} {
 		if _, err := tx.ExecContext(ctx, ddl); err != nil {
 			return err
@@ -579,7 +588,22 @@ func flattenScratch(ctx context.Context, tx *sql.Tx, exclude *flattenExclusion) 
 	if err := fill(x+"_hidden_sources", "id", exclude.sources); err != nil {
 		return err
 	}
-	return fill(x+"_hidden_endpoints", "id", exclude.endpoints)
+	if err := fill(x+"_hidden_endpoints", "id", exclude.endpoints); err != nil {
+		return err
+	}
+	// The same sets as edges name them. A text no edge names has no key. The
+	// outgoing edges of a hidden endpoint are hidden as a hidden source's are.
+	for _, query := range []string{
+		`INSERT INTO ` + x + `_hidden_path_keys (key) SELECT d.key FROM ` + x + `_hidden_paths AS h CROSS JOIN edge_paths AS d ON d.text = h.p`,
+		`INSERT INTO ` + x + `_hidden_endpoint_keys (key) SELECT d.key FROM ` + x + `_hidden_endpoints AS h CROSS JOIN symbol_ids AS d ON d.text = h.id`,
+		`INSERT INTO ` + x + `_hidden_source_keys (key) SELECT d.key FROM ` + x + `_hidden_sources AS h CROSS JOIN symbol_ids AS d ON d.text = h.id`,
+		`INSERT OR IGNORE INTO ` + x + `_hidden_source_keys (key) SELECT key FROM ` + x + `_hidden_endpoint_keys`,
+	} {
+		if _, err := tx.ExecContext(ctx, query); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // insertGenerationRowsTx copies one table's rows of generation from into to.
@@ -628,6 +652,11 @@ func insertGenerationRowsBoundedTx(
 			where = append(where, `t.node_id NOT IN (SELECT id FROM `+x+`_hidden_ids)`,
 				`NOT EXISTS (SELECT 1 FROM nodes n WHERE n.view_gen = t.view_gen AND n.id = t.node_id
 				   AND n.file_path IN (SELECT p FROM `+x+`_hidden_paths))`)
+		}
+		if shape.keyed {
+			where = append(where, "t.file_key NOT IN (SELECT key FROM "+x+"_hidden_path_keys)",
+				"t.from_key NOT IN (SELECT key FROM "+x+"_hidden_source_keys)",
+				"t.to_key NOT IN (SELECT key FROM "+x+"_hidden_endpoint_keys)")
 		}
 		if shape.from {
 			where = append(where, "t.from_id NOT IN (SELECT id FROM "+x+"_hidden_sources)",

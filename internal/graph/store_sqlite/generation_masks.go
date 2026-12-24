@@ -515,19 +515,12 @@ func (s *Store) validateContextMaskClaims() error {
 // COVERING index here because a WITHOUT ROWID index entry carries the primary
 // key — view_gen included — so the generation filter costs no table lookup;
 // content docids on content_fts_rowid_by_file, whose leading columns are
-// exactly (view_gen, file_path). The edge probe is different, because no
-// index leads with (view_gen, file_path): it is one uncorrelated list of the
-// paths this generation's own edges are recorded at, built once — and only
-// when a delete or context mask survives the cheaper probes — and then looked
-// up per mask. Its cost is the generation's own edge count. The per-mask
-// alternative, a seek on edges_by_file(file_path) filtered to the generation,
-// reads every edge recorded at the path in EVERY generation, base included,
-// with a table lookup each; for a sparse layer's read-only context (every
-// declared file is a context mask, and a context file of a large package
-// carries thousands of base edges) that made the probe the whole cost of
-// publishing (~300–490 ms on this repository for a 1,619- or 105-edge
-// generation, against well under a millisecond for the generation's own
-// list). The whole check is one set-oriented query returning only the
+// exactly (view_gen, file_path). The edge probe is different, because a
+// bulk load drops edges_by_file, the one index that leads with (view_gen,
+// file_key): it is one uncorrelated list of the paths this generation's own
+// edges are recorded at, built once — and only when a delete or context mask
+// survives the cheaper probes — and then looked up per mask. Its cost is the
+// generation's own edge count, whichever index serves it. The whole check is one set-oriented query returning only the
 // violating rows, capped at generationMaskViolationLimit.
 //
 // The CTE is deliberately left un-materialized: SQLite flattens it, so mask
@@ -608,8 +601,8 @@ WITH masked(repo_prefix, file_path, ownership_mode, covered) AS (
 SELECT repo_prefix, file_path, ownership_mode FROM masked
  WHERE (ownership_mode = ? AND covered = 0)
     OR (ownership_mode IN (?, ?) AND (covered = 1
-        OR masked.file_path IN (SELECT e.file_path FROM edges AS e
-                                 WHERE e.view_gen = ?)
+        OR masked.file_path IN (SELECT text FROM edge_paths WHERE key IN (
+                                SELECT e.file_key FROM edges AS e WHERE e.view_gen = ?))
         OR EXISTS (SELECT 1 FROM content_fts_rowid AS c
                     WHERE c.view_gen = ? AND c.file_path = masked.file_path)))
     OR ownership_mode NOT IN (?, ?, ?)

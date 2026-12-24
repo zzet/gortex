@@ -43,6 +43,7 @@ type backgroundLaneYield struct {
 	withdraw    func()
 	committed   bool
 	yielded     bool
+	paused      bool // Set only by the watcher abort while a captured payload is checked.
 	// next is a rearmed yield sharing this cycle's cancellation context. Old
 	// contexts still reach the current commit point through this delegation.
 	next *backgroundLaneYield
@@ -90,11 +91,11 @@ func (c *CheckoutCoordinator) withLogWait(ctx context.Context) context.Context {
 	})
 }
 
-// fire cancels the holder's work, unless it has passed its commit point.
+// fire cancels the holder's work unless its yield is paused or committed.
 func (y *backgroundLaneYield) fire() {
 	y.mu.Lock()
 	defer y.mu.Unlock()
-	if y.committed || y.yielded {
+	if y.committed || y.yielded || y.paused {
 		return
 	}
 	y.yielded = true
@@ -208,7 +209,6 @@ func reachBuildCommitPoint(ctx context.Context) {
 	if a, _ := ctx.Value(byteMutationAttemptKey{}).(*byteMutationAttempt); a != nil {
 		a.commit()
 	}
-	// The movement abort of a background build (checkout_motion.go) shares
-	// the commit point.
+	// Close any remaining watcher abort before publishing.
 	commitTreeMoveAbort(ctx)
 }

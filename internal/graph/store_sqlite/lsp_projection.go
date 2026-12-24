@@ -123,7 +123,8 @@ func (s *Store) LSPRepoConfirmableEdgesByFiles(repoPrefix string, languages, fil
 	if ambiguousOnly {
 		confidencePredicate = " AND e.confidence < 1.0"
 	}
-	rows, err := s.db.Query(`
+	read := s.newEdgeReader()
+	rows, err := s.db.Query(read.sql(`
 WITH requested_languages(language) AS (
     SELECT CAST(value AS TEXT) FROM json_each(?)
 ), requested_files(file_path) AS (
@@ -135,11 +136,11 @@ CROSS JOIN nodes AS n
 JOIN requested_languages AS l ON l.language = n.language
 CROSS JOIN edges AS e
 WHERE n.file_path = f.file_path
-  AND e.from_id = n.id
+  AND e.from_key = (SELECT key FROM symbol_ids WHERE text = n.id)
   AND +n.repo_prefix = ?
   AND e.kind NOT IN (?, ?, ?, ?, ?, ?)`+confidencePredicate+`
   AND n.view_gen = ? AND e.view_gen = n.view_gen
-ORDER BY e.from_id, e.to_id, e.kind, e.file_path, e.line`, languagesJSON, filesJSON, repoPrefix,
+ORDER BY (SELECT text FROM symbol_ids WHERE key = e.from_key), (SELECT text FROM symbol_ids WHERE key = e.to_key), e.kind, (SELECT text FROM edge_paths WHERE key = e.file_key), e.line`, "e.from_key", "n.id"), languagesJSON, filesJSON, repoPrefix,
 		string(graph.EdgeMemberOf), string(graph.EdgeDefines), string(graph.EdgeContains),
 		string(graph.EdgeParamOf), string(graph.EdgeImports), string(graph.EdgeCaptures), s.viewGen)
 	if err != nil {
@@ -149,7 +150,7 @@ ORDER BY e.from_id, e.to_id, e.kind, e.file_path, e.line`, languagesJSON, filesJ
 	defer rows.Close()
 	var out []*graph.Edge
 	for rows.Next() {
-		edge, err := s.scanEdgeCursor(rows)
+		edge, err := read.scan(rows)
 		if err != nil {
 			panicOnFatal(err)
 			return out
@@ -185,7 +186,8 @@ func (s *Store) LSPRepoEdgesByFilesAndKinds(repoPrefix string, languages, filePa
 	if !ok {
 		return nil
 	}
-	rows, err := s.db.Query(`
+	read := s.newEdgeReader()
+	rows, err := s.db.Query(read.sql(`
 WITH requested_languages(language) AS (
     SELECT CAST(value AS TEXT) FROM json_each(?)
 ), requested_files(file_path) AS (
@@ -200,10 +202,10 @@ JOIN requested_languages AS l ON l.language = n.language
 CROSS JOIN edges AS e
 JOIN requested_kinds AS k ON k.kind = e.kind
 WHERE n.file_path = f.file_path
-  AND e.from_id = n.id
+  AND e.from_key = (SELECT key FROM symbol_ids WHERE text = n.id)
   AND +n.repo_prefix = ?
   AND n.view_gen = ? AND e.view_gen = n.view_gen
-ORDER BY e.from_id, e.to_id, e.kind, e.file_path, e.line`, languagesJSON, filesJSON, kindsJSON, repoPrefix, s.viewGen)
+ORDER BY (SELECT text FROM symbol_ids WHERE key = e.from_key), (SELECT text FROM symbol_ids WHERE key = e.to_key), e.kind, (SELECT text FROM edge_paths WHERE key = e.file_key), e.line`, "e.from_key", "n.id"), languagesJSON, filesJSON, kindsJSON, repoPrefix, s.viewGen)
 	if err != nil {
 		panicOnFatal(err)
 		return nil
@@ -211,7 +213,7 @@ ORDER BY e.from_id, e.to_id, e.kind, e.file_path, e.line`, languagesJSON, filesJ
 	defer rows.Close()
 	var out []*graph.Edge
 	for rows.Next() {
-		edge, err := s.scanEdgeCursor(rows)
+		edge, err := read.scan(rows)
 		if err != nil {
 			panicOnFatal(err)
 			return out
@@ -240,9 +242,9 @@ func (s *Store) LSPNodeFanInCounts(nodeIDs []string) map[string]int {
 WITH requested_nodes(id) AS (
     SELECT CAST(value AS TEXT) FROM json_each(?)
 )
-SELECT r.id, COUNT(e.to_id)
+SELECT r.id, COUNT(e.to_key)
 FROM requested_nodes AS r
-LEFT JOIN edges AS e ON e.to_id = r.id AND e.view_gen = ?
+LEFT JOIN edges AS e ON e.to_key = (SELECT key FROM symbol_ids WHERE text = r.id) AND e.view_gen = ?
 GROUP BY r.id
 ORDER BY r.id`, idsJSON, s.viewGen)
 	if err != nil {
@@ -266,11 +268,10 @@ ORDER BY r.id`, idsJSON, s.viewGen)
 }
 
 // lspInEdgesByNodeIDsAndKindsSQL drives from the requested ids, then the
-// requested kinds, into edges_by_to (view_gen, to_id, kind), so each
+// requested kinds, into edges_by_to (view_gen, to_key, kind), so each
 // (id, kind) pair is one index seek. The CROSS JOINs pin that order. Left to
 // the planner, the statement walked every edge of the generation through
-// edges_by_from (view_gen=?), which also yields rows in the ORDER BY's
-// from_id order, and rescanned both json_each lists for every edge. The cost
+// edges_by_from (view_gen=?) and rescanned both json_each lists for every edge. The cost
 // was edges x ids: 51.7 s for 2,000 ids on a 337k-edge store, run by the
 // eager LSP pass before its first request. The pinned form takes
 // milliseconds; only the matched edges are sorted.
@@ -284,8 +285,8 @@ SELECT ` + lookupQualifiedEdgeCols + `
 FROM requested_nodes AS r
 CROSS JOIN requested_kinds AS k
 CROSS JOIN edges AS e
-WHERE e.view_gen = ? AND e.to_id = r.id AND e.kind = k.kind
-ORDER BY e.from_id, e.to_id, e.kind, e.file_path, e.line`
+WHERE e.view_gen = ? AND e.to_key = (SELECT key FROM symbol_ids WHERE text = r.id) AND e.kind = k.kind
+ORDER BY (SELECT text FROM symbol_ids WHERE key = e.from_key), (SELECT text FROM symbol_ids WHERE key = e.to_key), e.kind, (SELECT text FROM edge_paths WHERE key = e.file_key), e.line`
 
 // LSPInEdgesByNodeIDsAndKinds projects only dispatch-relevant inbound edges
 // for a node frontier. Cross-repository overrides/implements/extends remain
@@ -303,7 +304,8 @@ func (s *Store) LSPInEdgesByNodeIDsAndKinds(nodeIDs []string, kinds []graph.Edge
 	if !ok {
 		return nil
 	}
-	rows, err := s.db.Query(lspInEdgesByNodeIDsAndKindsSQL, idsJSON, kindsJSON, s.viewGen)
+	read := s.newEdgeReader()
+	rows, err := s.db.Query(read.sql(lspInEdgesByNodeIDsAndKindsSQL, "e.to_key", "r.id"), idsJSON, kindsJSON, s.viewGen)
 	if err != nil {
 		panicOnFatal(err)
 		return nil
@@ -311,7 +313,7 @@ func (s *Store) LSPInEdgesByNodeIDsAndKinds(nodeIDs []string, kinds []graph.Edge
 	defer rows.Close()
 	var out []*graph.Edge
 	for rows.Next() {
-		edge, err := s.scanEdgeCursor(rows)
+		edge, err := read.scan(rows)
 		if err != nil {
 			panicOnFatal(err)
 			return out

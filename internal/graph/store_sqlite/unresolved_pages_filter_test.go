@@ -132,7 +132,7 @@ func TestUnresolvedEdgePagesFilterByMetaContains(t *testing.T) {
 	checkMetaLeadByte := func(toID string, want byte) {
 		t.Helper()
 		var lead []byte
-		if err := store.db.QueryRow(`SELECT substr(meta, 1, 1) FROM edges WHERE to_id = ?`, toID).Scan(&lead); err != nil {
+		if err := store.db.QueryRow(`SELECT substr(meta, 1, 1) FROM edges_text WHERE to_id = ?`, toID).Scan(&lead); err != nil {
 			t.Fatalf("query lead byte for %s: %v", toID, err)
 		}
 		if len(lead) != 1 || lead[0] != want {
@@ -212,12 +212,10 @@ func TestUnresolvedEdgePagesMetaContainsPlanLock(t *testing.T) {
 		sql  string
 		args []any
 	}
-	source, generation := s.unresolvedScanSource(unresolvedHighWaterBaseSource)
 	queries := []planQuery{
 		{
 			name: "meta_contains_and_kind",
 			sql: unresolvedEdgePageSQL(
-				source, generation,
 				` AND kind IN (?) AND meta IS NOT NULL AND instr(CAST(meta AS BLOB), CAST(? AS BLOB)) > 0`,
 			),
 			args: []any{int64(0), int64(0), int64(1000), string(graph.EdgeCalls), []byte(graph.JSLexicalRequireSpecMeta), 2048},
@@ -225,14 +223,13 @@ func TestUnresolvedEdgePagesMetaContainsPlanLock(t *testing.T) {
 		{
 			name: "meta_contains_source_only_and_kind",
 			sql: unresolvedEdgePageSQL(
-				source, generation,
-				` AND (from_repo IS NULL OR from_repo IN (?)) AND kind IN (?) AND meta IS NOT NULL AND instr(CAST(meta AS BLOB), CAST(? AS BLOB)) > 0`,
+				` AND ` + edgeSourceRepoSQL + ` IN (?) AND kind IN (?) AND meta IS NOT NULL AND instr(CAST(meta AS BLOB), CAST(? AS BLOB)) > 0`,
 			),
 			args: []any{int64(0), int64(0), int64(1000), "a", string(graph.EdgeCalls), []byte(graph.JSLexicalRequireSpecMeta), 2048},
 		},
 		{
 			name: "kind_only",
-			sql:  unresolvedEdgePageSQL(source, generation, ` AND kind IN (?)`),
+			sql:  unresolvedEdgePageSQL(` AND kind IN (?)`),
 			args: []any{int64(0), int64(0), int64(1000), string(graph.EdgeCalls), 2048},
 		},
 	}
@@ -280,9 +277,8 @@ func TestUnresolvedEdgePagesMetaContainsPlanLock(t *testing.T) {
 				t.Fatalf("clear sqlite_stat1: %v", err)
 			}
 			largeRows := [][3]string{
-				{"edges", "edges_by_unresolved", "50000 50000 1"},
-				{"edges", "edges_by_kind", "2000000 400000"},
-				{"edges", "edges_by_from_repo", "2000000 200000"},
+				{"edges", "edges_by_unresolved", "50000 50000"},
+				{"edges", "edges_by_kind", "2000000 400000 400000"},
 			}
 			for _, row := range largeRows {
 				if _, err := conn.ExecContext(ctx, `INSERT INTO sqlite_stat1(tbl, idx, stat) VALUES (?, ?, ?)`, row[0], row[1], row[2]); err != nil {
