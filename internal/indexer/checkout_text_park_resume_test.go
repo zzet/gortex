@@ -49,7 +49,13 @@ func TestTextSearchFirstOnParkedCheckoutWaitsForResume(t *testing.T) {
 		}
 		require.Equal(t, expect, matches)
 		coordinator := lifecycleCoordinator(t, f.lc, id)
-		require.True(t, f.lc.parkCoordinator(t.Context(), id, coordinator, viewmetrics.ParkReasonIdle))
+		// A refresh is reported done inside the cycle that answered it, shortly
+		// before that cycle releases its lock, and a busy coordinator is not
+		// parked. So a refused park is tried again, as the park loop does.
+		for deadline := time.Now().Add(15 * time.Second); !f.lc.parkCoordinator(t.Context(), id, coordinator, viewmetrics.ParkReasonIdle); {
+			require.True(t, time.Now().Before(deadline), "the coordinator was never idle enough to park: %q", coordinator.capBusy())
+			time.Sleep(time.Millisecond)
+		}
 		require.True(t, f.lc.checkoutParked(id))
 		require.False(t, f.lc.coordinatorRegistered(id))
 		f.lc.coordMu.Lock()
@@ -87,7 +93,7 @@ func TestTextSearchFirstOnParkedCheckoutWaitsForResume(t *testing.T) {
 				defer f.close()
 				// Generous, so a slow race run measures the resume, not the bound.
 				f.lc.textResumeWait = 30 * time.Second
-				built := viewmetrics.Read().Counters[viewmetrics.CheckoutSearcherBuiltTotal]
+				parkedRoute, _ := f.routeOf(id)
 				switch order {
 				case useNotedFirst:
 					f.lc.NoteCheckoutUse(id, "view requested")
@@ -97,17 +103,17 @@ func TestTextSearchFirstOnParkedCheckoutWaitsForResume(t *testing.T) {
 					require.Eventually(t, func() bool { return resumed.dirtyKey() != "" }, 15*time.Second, 5*time.Millisecond,
 						"the resumed coordinator never sampled its tree")
 				}
-				matches, served, err := f.lc.GrepCheckout(t.Context(), query)
+				answer, err := f.lc.SearchCheckoutText(t.Context(), query)
 				require.NoError(t, err)
 				route, found := f.routeOf(id)
 				require.True(t, found)
 				require.Positive(t, route.DirtyGenerationID, "the resume withdrew the route's working-tree layer: %+v", route)
-				require.True(t, served, "a text search after a park was refused")
-				require.Equal(t, expect, matches)
+				require.True(t, answer.Served, "a text search after a park was refused: %q", answer.Unserved)
+				require.Equal(t, expect, answer.Matches)
 				require.True(t, f.lc.coordinatorRegistered(id))
 				require.False(t, f.lc.checkoutParked(id))
-				assert.Equal(t, built, viewmetrics.Read().Counters[viewmetrics.CheckoutSearcherBuiltTotal],
-					"resuming an unchanged tree rebuilt the checkout's searcher")
+				assert.Empty(t, lifecycleCoordinator(t, f.lc, id).textSearchStats().Rebuilds,
+					"resuming an unchanged tree rebuilt the checkout's searcher; route while parked %+v, now %+v", parkedRoute, route)
 			})
 		}
 	}
