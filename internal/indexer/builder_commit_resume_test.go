@@ -2033,6 +2033,25 @@ func (f *commitResumeFixture) askForLane(ctx context.Context) error {
 	return err
 }
 
+// askForQueuedLane is what a ticket or a text search needs of a worktree whose
+// background build already queues for the lane.
+func (f *commitResumeFixture) askForQueuedLane(ctx context.Context) error {
+	other := &CheckoutCoordinator{gate: f.gate}
+	got := make(chan error, 1)
+	go func() {
+		release, err := f.gate.Acquire(f.gate.withAttempt(ctx, "poll", "other", other.selectionRequests()), ViewBuildBackground)
+		if err == nil {
+			release()
+		}
+		got <- err
+	}()
+	for f.gate.Stats().BackgroundQueued == 0 && ctx.Err() == nil {
+		time.Sleep(time.Millisecond)
+	}
+	other.prioritizeSelection("refresh_ticket")
+	return <-got
+}
+
 // The withdrawal at the end of a background commit build writes in slices, and
 // each needs headroom in the log. Copying the log can take longer than the half
 // second their waits share, and the refusal threw the whole build away. It now
@@ -2075,6 +2094,16 @@ func TestBackgroundCommitBuildWaitsForTheLog(t *testing.T) {
 		require.NoError(t, out.Err)
 		require.True(t, out.CommitBuilt, "%+v", out)
 		require.Equal(t, suspended, f.route().CommitGenerationID)
+	})
+
+	t.Run("and gives the lane to a queued build that is asked for", func(t *testing.T) {
+		f, c, raw := start(t)
+		var got <-chan askedInWait
+		pinLogAfterFirstSlice(t, c, raw, func(p *pinnedLog) { got = p.askInWait(f.askForQueuedLane) })
+		out := runOneBackgroundCycle(t, c)
+		require.NoError(t, out.Err)
+		require.Equal(t, laneYieldedToInteractive, out.YieldedTo, "%+v", out)
+		require.NoError(t, (<-got).err, "the queued build waited for the log")
 	})
 
 	t.Run("but not when a save cannot take the lane", func(t *testing.T) {

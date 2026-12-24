@@ -970,13 +970,16 @@ func (g *ViewBuildGate) retirementDemand() (interactive, background bool) {
 
 // interactiveWaiting reports an interactive build that waits for the lane and
 // could take it. NoteYieldable does not ask every background holder to yield to
-// one, so a holder that waits for something else has to look for itself.
+// one, so a holder that waits for something else has to look for itself. A
+// queued background build becomes one when it is asked for, and the gate learns
+// of that only when it samples the demand.
 func (g *ViewBuildGate) interactiveWaiting() bool {
 	if g == nil {
 		return false
 	}
 	g.mu.Lock()
 	defer g.mu.Unlock()
+	g.promoteDemandedLocked()
 	return g.eligibleCountLocked(g.interactive) > 0
 }
 
