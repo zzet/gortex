@@ -11,7 +11,7 @@ import (
 	"github.com/zzet/gortex/internal/graph"
 )
 
-// Plan locks for two per-save frontier reads that the planner turned into a
+// Plan locks for three per-save frontier reads that the planner turned into a
 // scan of the whole generation on a real store (946k edges, 185k nodes, with
 // the open-time repair's statistics rows):
 //
@@ -23,7 +23,10 @@ import (
 //     frontier nodes were pinned as that arm's outer loop;
 //   - the contract-eviction frontier's de-duplicating UNION was planned as a
 //     sorted MERGE whose arms read every node and every edge of the generation
-//     in id order (4.8 s per save) until it became UNION ALL.
+//     in id order (4.8 s per save) until it became UNION ALL;
+//   - the repository coupling read drove its last part, the sources of the
+//     edges into an unowned node, from every node of the generation (10 s for
+//     one file of a 377k-node store) until each of its joins was pinned.
 func TestPerSaveFrontierPlansLockedAcrossStatisticsRegimes(t *testing.T) {
 	regimes := []struct {
 		name  string
@@ -183,6 +186,14 @@ func TestPerSaveFrontierPlansLockedAcrossStatisticsRegimes(t *testing.T) {
 				if sourceSeeks == 0 {
 					t.Errorf("contract_eviction_closure: no edge seek by source:\n%s", strings.Join(closure, "\n"))
 				}
+				coupling := explainOnConn(t, ctx, conn, repoCouplingPairsForFilesSQL, filesJSON, filesJSON, filesJSON, s.viewGen, s.viewGen, s.viewGen)
+				assertNoGenerationWalk(t, "repo_coupling_files", coupling, "n", "e", "o", "i", "ni")
+				assertCrossRepoEndpointPrimaryKeys(t, "repo_coupling_files", coupling)
+				// The read of the whole store takes one range of edge ids at a
+				// time, and seeks the nodes of each edge too.
+				page := explainOnConn(t, ctx, conn, repoCouplingPairsSQL, s.viewGen, 0, 1)
+				assertNoGenerationWalk(t, "repo_coupling_page", page, "e", "o")
+				assertCrossRepoEndpointPrimaryKeys(t, "repo_coupling_page", page)
 			})
 		})
 	}
