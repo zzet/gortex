@@ -81,9 +81,7 @@ func (r *Resolver) pendingGoModuleExtern(e *graph.Edge) bool {
 	if caller == "" && r.cachedGetNode(e.From) == nil {
 		// An argument's source is a placeholder until it resolves, so it has no
 		// node to name the repository. Without one, the caller's own module
-		// would look like another repository's. A link put aside by mistake
-		// stays unresolved: its source moves on before the later pass, which
-		// looks for the old one.
+		// would look like another repository's.
 		if prefix := graph.RepoPrefixOfID(e.FilePath); r.goModules[prefix] != "" {
 			caller = prefix
 		}
@@ -415,6 +413,41 @@ func (r *Resolver) noteDeferredGoModuleEdge(e *graph.Edge) {
 	copy := *e
 	copy.Meta = maps.Clone(e.Meta)
 	r.deferredGoEdges[graph.EdgeIdentityFor(e)] = &copy
+}
+
+// refreshDeferredGoSources re-reads the argument edges that were deferred with
+// a placeholder source. The pass replaces such a source once it resolves, and
+// the later pass drops an edge whose source is no longer in the store.
+func (r *Resolver) refreshDeferredGoSources() {
+	type site struct {
+		to, filePath string
+		line         int
+		kind         graph.EdgeKind
+	}
+	sites := make(map[site]struct{})
+	var targets []string
+	r.deferredGoMu.Lock()
+	if r.deferGoModuleMisses {
+		for identity := range r.deferredGoEdges {
+			if !graph.PlaceholderSourceKind(identity.Kind) || !strings.Contains(identity.From, graph.UnresolvedMarker) {
+				continue
+			}
+			delete(r.deferredGoEdges, identity)
+			sites[site{identity.To, identity.FilePath, identity.Line, identity.Kind}] = struct{}{}
+			targets = append(targets, identity.To)
+		}
+	}
+	r.deferredGoMu.Unlock()
+	if len(targets) == 0 {
+		return
+	}
+	for _, edges := range r.graph.GetInEdgesByNodeIDs(targets) {
+		for _, e := range edges {
+			if _, deferred := sites[site{e.To, e.FilePath, e.Line, e.Kind}]; deferred {
+				r.noteDeferredGoModuleEdge(e)
+			}
+		}
+	}
 }
 
 // SetGoModuleReplacementLookup supplies immutable caller-local replacement restrictions.

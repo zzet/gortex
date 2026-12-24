@@ -64,6 +64,8 @@ func useParam(p int) {
 // resolves. Into the caller's own module such a link must end like one whose
 // argument is a parameter: at the called function's parameter, or at the
 // external name when that function is not indexed or is a variable.
+// Into another tracked repository's module it must do so whichever of the two
+// was tracked first.
 func TestGoArgumentsIntoTheOwnModuleResolveOnTracking(t *testing.T) {
 	repos := map[string]map[string]string{
 		"app": {
@@ -126,13 +128,7 @@ func TestGoArgumentsIntoTheOwnModuleResolveOnTracking(t *testing.T) {
 				if targets[callee] == "" || !call {
 					continue
 				}
-				want := targets[callee]
-				if callee == "lib.Do" && order[0] == "lib" && argument != "p" {
-					// Another tracked repository's module is still put aside for
-					// the pass over the whole store, which misses these.
-					want = "unresolved::extern::example.com/lib::Do"
-				}
-				assert.Equal(t, []string{sources[argument] + " -> " + want}, links[i+1], "line %d: %s", i+1, strings.TrimSpace(line))
+				assert.Equal(t, []string{sources[argument] + " -> " + targets[callee]}, links[i+1], "line %d: %s", i+1, strings.TrimSpace(line))
 			}
 		})
 	}

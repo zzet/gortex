@@ -1,6 +1,7 @@
 package resolver
 
 import (
+	"cmp"
 	"context"
 	"maps"
 	"slices"
@@ -389,8 +390,18 @@ func (cr *CrossRepoResolver) ResolveDeferredGoModuleEdgesChanged(edges []*graph.
 func (cr *CrossRepoResolver) ResolveDeferredGoModuleEdgesForScope(edges []*graph.Edge, scopeRepo string) (GoModulePassResult, error) {
 	stats := &CrossRepoStats{ByRepo: make(map[string]int)}
 	tracker := cr.newGoModuleScopeTracker(scopeRepo)
-	for start := 0; start < len(edges); start += externalCallMutationChunk {
-		end := min(start+externalCallMutationChunk, len(edges))
+	// Binding lib.Get() in lib.Do(lib.Get()) replaces the source of the argument
+	// edge into lib.Do. A later batch would not find that edge any more, so a
+	// batch never splits the edges of one line.
+	byLine := func(a, b *graph.Edge) int {
+		return cmp.Or(strings.Compare(a.FilePath, b.FilePath), cmp.Compare(a.Line, b.Line))
+	}
+	slices.SortFunc(edges, byLine)
+	for start, end := 0, 0; start < len(edges); start = end {
+		end = min(start+externalCallMutationChunk, len(edges))
+		for end < len(edges) && byLine(edges[end-1], edges[end]) == 0 {
+			end++
+		}
 		cr.mu.Lock()
 		prev := cr.goModuleScope
 		cr.goModuleScope = tracker
