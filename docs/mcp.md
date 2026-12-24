@@ -516,7 +516,8 @@ call as *unknown* and re-read before assuming it did or did not land.
 | Layer | Bound | Knob |
 |---|---|---|
 | Tool call / resource read / prompt fetch (all transports) | 60 s | `GORTEX_MCP_TOOL_TIMEOUT` (Go duration; `off` disables) |
-| Daemon socket, per JSON-RPC request | 60 s, terminal `-32001` | — |
+| Long-budget tool call (see [Long tool calls](#long-tool-calls)), all transports and the daemon socket | 15 min, never shorter than the default bound | `GORTEX_MCP_LONG_TOOL_TIMEOUT` (Go duration; `off` disables) |
+| Daemon socket, per JSON-RPC request | 60 s, terminal `-32001` (long-budget tool calls get the long bound; `deadline_ms` reports the request's own bound) | — |
 | Daemon socket and HTTP `/mcp`, shared concurrent dispatches | Twice the visible CPU count, at least 8 and at most 16 | `GORTEX_MCP_MAX_CONCURRENT_DISPATCHES` (max 64) |
 | Daemon socket and HTTP `/mcp`, tool dispatch queue wait | Up to 5 s, clamped to the request deadline minus 100 ms; terminal `-32002` includes `queue_wait_ms` and `retry_after_ms` | `GORTEX_MCP_DISPATCH_QUEUE_WAIT` (Go duration, max 30 s; `0`/`off` restores the instant refusal) |
 | Control RPC (`daemon status` / `search_symbols` / `proxy`) | 30 s, terminal `timeout` | — |
@@ -530,7 +531,10 @@ also use free shared slots. A dry-run rename (`rename_symbol` or `refactor`
 `rename` with `dry_run: true`) writes nothing and is admitted as a fast read;
 a rename that writes stays mutating. Slow calls (`outline`, `dead_code`,
 analysis, and the `ask` research agent, which makes up to 16 model calls)
-hold at most two slots; other calls use the fast lane. Free slots
+hold at most two slots; other calls use the fast lane. A long-budget
+mutating call (see [Long tool calls](#long-tool-calls)) is admitted only
+from capacity that non-mutating calls could also use, so long-running writes
+never occupy the two slots reserved for edits. Free slots
 serve queued mutating calls first, then fast, then slow, with one bound: while
 a queued slow call has room in the slow lane, at most four grants in a row go
 to the other lanes before the slow lane takes the next one. That turn never
@@ -579,9 +583,67 @@ than a slow stop — so the *command* carries the bound instead.
 **daemon's** environment (or, when embedded fallback is enabled, the `gortex mcp` process),
 not in the MCP client's config. It can always tighten the bound. It can only
 *raise* it past 60 s on the embedded stdio server and Streamable HTTP — on the
-daemon socket the per-request lifetime is a hard 60 s that clamps it. Raise it
-when a tool legitimately runs longer than a minute: a first `index_repository`
-over a very large tree, or `ask` against a slow local model.
+daemon socket the per-request lifetime is a hard 60 s that clamps it. Tools
+that legitimately run longer than a minute have their own budget instead; see
+below.
+
+### Long tool calls
+
+Some tools are long by construction: they index, scan the whole graph, or run
+a model. They get a longer budget, the **long** class, on every transport and on
+the daemon socket, so a host that moves long calls to the background gets the
+chance to do so instead of seeing a timeout after a minute. Every other tool
+keeps the default bound.
+
+| Group | Tools |
+|---|---|
+| Index and enrichment | `index_repository`, `reindex_repository`, `enrich_churn`, `enrich_releases` |
+| Checkout administration | `reconcile_checkouts`, `set_primary_checkout`, `untrack_repository` |
+| Whole-graph generation and scans | `generate_wiki`, `generate_docs`, `export_graph`, `find_clones`, `run_inspections`, `audit_health` |
+| Whole-graph `analyze` kinds | the kinds the expensive-analysis gate runs one at a time (`dead_code`, `cycles`, `hotspots`, `clusters`, `bottlenecks`, `pagerank`, …) plus `sast`, `hygiene`, `review`, `domain`, `health_score` |
+| Model loops | `ask`, `critique_review`; `search_symbols` with `assist: "deep"`; `review`, `review_pack` and `triage_prs` with `use_llm: true` |
+
+Facade operations use the budget of the legacy tool they run. Examples
+include `workspace_admin` with `operation: "reindex"` and `analyze` with
+`kind: "inspections"`. Native `analyze` operations use their own kind.
+
+`track_repository` keeps the default bound: its first index goes on after the
+call, which answers `accepted` shortly before the bound. A call that the daemon
+passes on to another server also ends after 60 s, whatever its class.
+
+`GORTEX_MCP_LONG_TOOL_TIMEOUT` sets the long bound (default `15m`). Like
+`GORTEX_MCP_TOOL_TIMEOUT`, it is read by the daemon itself, so it belongs in
+the daemon's environment: the shell that runs `gortex daemon start`, or the
+environment of the `gortex mcp` process that auto-starts the daemon (an
+already-running daemon ignores a later client's value). `gortex daemon
+install-service` writes it into the service unit when it is set, since a
+supervised daemon otherwise starts without it. `off` removes the bound for long
+calls: an operator choice for slow machines, at the cost of a wedged long call
+never being abandoned. The long bound is never shorter than the default bound.
+`GORTEX_MCP_TOOL_TIMEOUT=off` disables the handler deadline. The daemon
+socket still enforces its separate request budget.
+
+Hosts with a fixed transport timeout below the long bound (some cap a call at
+5 minutes) cut a long call off themselves; set the long bound under that limit
+for such hosts.
+
+**Progress.** When the request carries `_meta.progressToken`, a long call
+sends `notifications/progress` at least every 7.5 s: the indexing, clone and
+resolver stages report as they go, `ask` reports each agent step, `generate_wiki`
+and `run_inspections` report their stages, and a heartbeat repeats the last
+stage with the elapsed time when a handler has nothing new to say. Progress
+keeps the host's idle timer alive and gives the user a status line. Nothing is
+sent after the call has returned.
+
+**Latency per tool.** Every tool call writes one row to the query log
+(`query-log.jsonl` under the cache directory; `GORTEX_QUERY_LOG`,
+`GORTEX_QUERY_LOG_DISABLE`) with `duration_ms`, `outcome` (`ok`, `error`,
+`timeout`, `abandoned` when the client or the transport gave up first,
+`refused` when admission turned the call away) and `budget` (`default` or
+`long`) with `budget_ms`. Calls the daemon ends before any handler runs are
+recorded too. `analyze` with `kind: "retrieval_log"` adds a `tools` table:
+per-tool count, p50, p95 and max latency, and outcome counts, keyed by the
+canonical tool (and by kind for `analyze`).
 
 ## Coding workflow
 
@@ -1030,6 +1092,8 @@ Gortex captures every large tool response into a bounded per-session ring; these
 `detect_changes` and `explain_change_impact` wait up to 250 ms for edits in the answer's relation scope: the symbols' files, their callers, files naming the symbols, and the diff's changed files. Edits outside that scope do not delay the answer. Pending or failed edits return the usual analysis with `complete:false`, `graph_freshness:pending|failed`, `freshness_scope:relations`, `pending_files` (at most 16), and `pending_file_count`; failures include a recovery hint. Every answer reports `barrier_wait_ms`. An earlier `wait_deadline` shortens the wait; `require_fresh:true` instead waits until its request deadline and returns an error if the scope is still lagging. `wait_deadline` also bounds the impact walk's wait for a graph publication in flight. Without one, `explain_change_impact` stops waiting after the same 250 ms, or up to 100 ms later when it has found no callers; `detect_changes` waits up to 3 s and then answers without callers. After a wait that a deadline or the 250 ms ended, the walk reads beside the publication, which may be replacing rows, so callers can be missing: the answer carries `complete:false`, `graph_freshness:pending` and `reason:publication_in_flight`, and its `summary` says that a save is running. An empty list in such an answer is not evidence that there are no callers. For a symbol missing from the graph, `explain_change_impact` waits up to 3 s for the publication before it lists the id in `unresolved_ids`. `require_fresh:true` returns an error instead. Text answers begin with `relations: pending|failed (N files)`; GCX preserves `GCX1` on line 1 and puts the relations comment on line 2. Stop and post-edit briefings bound detection to 300 ms and report pending relations instead of silently omitting the briefing. An opt-in absolute RFC3339 `answer_deadline` makes `detect_changes` answer by that time even when the full answer is not ready, with `files_pending:true`, `complete:false` and the `repo_root` it diffs instead of a file list, cancelling the full run; the briefings set it after their `wait_deadline`.
 
 `detect_changes` carries a completeness envelope on normal answers: `complete` (on the full answer the same rule as `explain_change_impact`, `!lower_bound`, narrowed by every phase that ran out of time; `true` on an empty symbol set only when every changed file was joined; `false` on the file-only answer), `timings_ms` (`freshness`, `git_diff`, `lower`, `impact`, `memberships`, `serialize`), and `counts` (`repos`, `hunks`, `files`, `seed_symbols`, `affected`). When impact ran it adds `truncated`, `lower_bound`, `boundaries` (at most 16), `reach_mode` (`index` or `live_walk`) and `enrichment` (`complete`, `partial` or `unavailable` community and process labels). When reachability analysis is skipped, including on zero-symbol and file-only answers, the response omits `reach_mode`. Each phase gets the smaller of its fixed cap and a share of what is left of the request deadline minus a 2 s reserve (git 40 % up to 30 s, symbol lowering 25 % up to 30 s, impact 25 % up to 3 s, memberships the rest). An earlier `answer_deadline` also bounds phases after the Git diff, with a shorter serialization reserve when needed. If the answer timer fires first, the outer fallback still reports `files_pending:true` without `timings_ms` or `counts`. A phase that runs out answers with what it has: lowering returns the symbols joined so far with `lowering_truncated:true` and `unjoined_files` (at most 32), and an empty prefix reports `risk:UNKNOWN`, never `NONE`; impact returns a truncated lower bound; memberships return `enrichment:unavailable`. Each of these sets `complete:false`. A git diff that runs out stays a tool error, and so does a caller's cancel. `diff_context` and `pr_review_context` share one impact budget across their per-file risk tiers: files it does not reach score `UNKNOWN`, and incomplete impact is reported with `complete:false`. In PR context, an incomplete impact result cannot pass its gate.
+
+Identical concurrent `detect_changes` calls on a repository's primary checkout share one computation of the symbol join and impact walk while the graph stays the same, so a client that retries after a timeout does not start a second one. A call that starts after a change was indexed computes its own answer. Each call still runs its own git diff and freshness wait and shapes its own response. A call that joined another's computation carries `coalesced:true` and `coalesced_age_ms`; if its deadline comes first it answers with the changed files, no symbols, `lowering_truncated:true` and `complete:false`. The computation stops when the last waiting call leaves, and nothing is cached once it ends.
 
 ## Proactive safety
 
