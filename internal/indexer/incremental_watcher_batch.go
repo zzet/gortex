@@ -1742,7 +1742,7 @@ func (mi *MultiIndexer) planIncrementalRepoResolution(
 					}
 				}
 				if len(foreignPostCrossRepo) > 0 {
-					materializeDataflowParamsForFilesInGraph(mi.graph, foreignPostCrossRepo)
+					_ = materializeDataflowParamsForFilesInGraph(context.Background(), mi.graph, foreignPostCrossRepo)
 					byOwner := make(map[string][]string)
 					var owners []string
 					for _, f := range foreignPostCrossRepo {
