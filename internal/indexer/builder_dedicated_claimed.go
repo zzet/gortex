@@ -45,6 +45,12 @@ type ClaimedDedicatedBaseRequest struct {
 	// time and would keep interrupting each other, and publishing the base
 	// first would make that layer obsolete. nil never holds the copy.
 	CopyHeldBy func() []string
+
+	// InputsRenewed reports whether generation zero's contract inputs, should
+	// they be pending, are about to be accepted, and false once somebody waits
+	// for this base. A copy that nothing but pending inputs refuses waits while
+	// it does. nil never waits.
+	InputsRenewed func() bool
 }
 
 // generationZero names the mutable working-copy view every store carries.
@@ -141,6 +147,11 @@ type GenerationCopyCounts = store_sqlite.GenerationCopyCounts
 // (request.CopyHeldBy). That wait is not an attempt. It holds nothing but the
 // reservation, and all such waits together take at most
 // claimedBaseCopyLayerWaitLimit; then the copy competes as described above.
+//
+// Pending contract inputs refuse the copy only when nobody is about to accept
+// them (request.InputsRenewed): every first index leaves them pending for some
+// seconds. That wait is no attempt and holds nothing either, and it takes at
+// most claimedBaseCopyInputsWaitLimit.
 func (b *SparseGenerationBuilder) BuildClaimedDedicatedBase(ctx context.Context, request ClaimedDedicatedBaseRequest) (int64, BuildReport, error) {
 	generationID := request.Claim.GenerationID
 	retryBackoff := claimedBaseCopyRetryBackoff
@@ -155,12 +166,22 @@ func (b *SparseGenerationBuilder) BuildClaimedDedicatedBase(ctx context.Context,
 	if b != nil && b.copyLayerWaitLimit > 0 {
 		layerWaitLeft = b.copyLayerWaitLimit
 	}
+	inputsWaitLeft := claimedBaseCopyInputsWaitLimit
+	if b != nil && b.copyInputsWaitLimit > 0 {
+		inputsWaitLeft = b.copyInputsWaitLimit
+	}
 	attempts := 0
 	var refused string
 	for {
 		generation, report, err := b.buildClaimedDedicatedBase(ctx, request, "")
 		if errors.Is(err, errCopyHeldByCommitLayer) {
 			if err := b.awaitCommitLayers(ctx, &request, &layerWaitLeft); err != nil {
+				return generation, report, err
+			}
+			continue
+		}
+		if errors.Is(err, errCopyHeldByContractInputs) {
+			if err := b.awaitContractInputs(ctx, &request, &inputsWaitLeft); err != nil {
 				return generation, report, err
 			}
 			continue
@@ -277,6 +298,47 @@ func (b *SparseGenerationBuilder) awaitCommitLayers(ctx context.Context, request
 	}
 }
 
+// errCopyHeldByContractInputs reports that nothing but pending contract inputs
+// refuses the copy, and that InputsRenewed says they are about to be accepted.
+// The attempt has written nothing.
+var errCopyHeldByContractInputs = errors.New("indexer: the base copy waits for the contract inputs")
+
+// awaitContractInputs waits until generation zero's contract inputs are not
+// pending any more, until request.InputsRenewed says that nobody renews them,
+// or until left is used up; the copy does not wait for them again after that.
+// The caller holds no gate and no bulk window.
+func (b *SparseGenerationBuilder) awaitContractInputs(ctx context.Context, request *ClaimedDedicatedBaseRequest, left *time.Duration) error {
+	// Watcher start must not wait for a copy that has not begun.
+	firstCopySettled(ctx)()
+	generation := zap.Int64("generation", request.Claim.GenerationID)
+	b.Logger.Info("initial committed base copy waits for the contract inputs",
+		generation, zap.Duration("at_most", *left))
+	zero := b.Store.AtGeneration(generationZero)
+	started := time.Now()
+	for {
+		// Asked in this order, inputs that are accepted in between are seen.
+		renewed := request.InputsRenewed()
+		pending := errors.Is(claimedContractCopyBaseline(ctx, zero, request.Claim.Desire.Authority.RepoPrefix), errCopiedContractInputPending)
+		waited := time.Since(started)
+		if !pending || !renewed || waited >= *left {
+			*left = max(0, *left-waited)
+			if pending {
+				request.InputsRenewed = nil
+			}
+			b.Logger.Info("initial committed base copy waited for the contract inputs",
+				generation, zap.Duration("waited", waited), zap.Bool("accepted", !pending))
+			return nil
+		}
+		timer := time.NewTimer(claimedBaseCopyInputsPoll)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return ctx.Err()
+		case <-timer.C:
+		}
+	}
+}
+
 // awaitQuietWriters waits at least atLeast, then until no writer has queued
 // for, or finished with, the write gate for claimedBaseCopyRetryQuiet, and
 // never longer than limit in all. It reports whether the writers paused. The
@@ -332,6 +394,13 @@ const (
 	// layer builds together. The first layer of a very large project takes more
 	// than half an hour, and a copy that starts before it is done yields to it.
 	claimedBaseCopyLayerWaitLimit = time.Hour
+	// claimedBaseCopyInputsWaitLimit bounds all waits of one build for the
+	// contract inputs together. After the first index of a project with 3,650
+	// files they are accepted within 40 seconds; most of that time grows with
+	// the number of files.
+	claimedBaseCopyInputsWaitLimit = 5 * time.Minute
+	// claimedBaseCopyInputsPoll is how often that wait looks at the inputs.
+	claimedBaseCopyInputsPoll = 250 * time.Millisecond
 )
 
 // claimedBaseCopyRetryLogCeiling: no copy is retried when the committed
@@ -454,8 +523,14 @@ func (b *SparseGenerationBuilder) buildClaimedDedicatedBase(ctx context.Context,
 		// The payload is complete: no pass may re-derive (or purge) it.
 		adopted = false
 	} else {
+		// Asked before the plan reads the inputs: whoever accepts them in
+		// between is still seen as renewing them, and the plan is made again.
+		renewed := request.InputsRenewed != nil && request.InputsRenewed()
 		takeCopy, zeroState, why = b.claimedBaseCopyPlan(ctx, handle, request.RootPath, req.RepoPrefix,
 			identity.TreeOID, identity.ExtractorVersions, hasCopier, copyRefused)
+		if renewed && why == copyRefusedByPendingInputs {
+			return 0, BuildReport{}, errCopyHeldByContractInputs
+		}
 	}
 	if takeCopy && request.CopyHeldBy != nil && len(request.CopyHeldBy()) > 0 {
 		return 0, BuildReport{}, errCopyHeldByCommitLayer
@@ -889,7 +964,9 @@ func (w *generationBulkWindow) close() error {
 //
 // Every clause is a refusal, and the order is cheapest-first: the whole
 // predicate costs nothing at all on a store with no copy primitive, and at most
-// two git shell-outs plus one inventory read otherwise. A false negative costs
+// two git shell-outs plus one inventory read otherwise. Pending contract inputs
+// are the exception: they pass by themselves, so that refusal is given last, and
+// only a copy that nothing else refuses waits for them. A false negative costs
 // the re-parse this route exists to avoid; a false positive would publish a
 // committed base that does not describe the committed tree, so each clause is
 // written to refuse whenever it cannot prove its half.
@@ -988,6 +1065,7 @@ func (b *SparseGenerationBuilder) claimedBaseCopyPlan(
 	if len(inputs) != 0 {
 		return false, none, "the reserved generation carries interrupted contract input"
 	}
+	inputsPending := false
 	state, found, err := b.Store.AtGeneration(generationZero).GetRepoIndexState(repoPrefix)
 	switch {
 	case err != nil:
@@ -999,7 +1077,9 @@ func (b *SparseGenerationBuilder) claimedBaseCopyPlan(
 	case state.ExtractorVersions == "" || extractorVersions == "":
 		return false, none, "generation zero recorded no extractor versions"
 	case state.ExtractorVersions != extractorVersions:
-		if refusal := b.claimedContractCopyRefusal(ctx, state, extractorVersions); refusal != "" {
+		refusal := b.claimedContractCopyRefusal(ctx, state, extractorVersions)
+		inputsPending = refusal == copyRefusedByPendingInputs
+		if refusal != "" && !inputsPending {
 			return false, none, refusal
 		}
 	}
@@ -1034,6 +1114,8 @@ func (b *SparseGenerationBuilder) claimedBaseCopyPlan(
 		return false, none, "generation zero inventory is unreadable"
 	case outside > 0:
 		return false, none, "generation zero carries payload outside the committed tree"
+	case inputsPending:
+		return false, none, copyRefusedByPendingInputs
 	}
 	return true, state, "the working tree is clean at the reserved tree"
 }

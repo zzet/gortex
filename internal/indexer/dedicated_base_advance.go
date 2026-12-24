@@ -169,20 +169,21 @@ func dedicatedBaseAncestryDepth(ctx context.Context, catalog *store_sqlite.Catal
 	}
 }
 
-// copyHeldBy is held until the owner's admission closes: its cleanup waits for
-// this build to end.
-func (p *dedicatedBasePublisher) copyHeldBy(held func() []string) func() []string {
-	if held == nil || p.admission == nil {
-		return held
+// untilClosing is ask until the owner's admission closes, and a zero answer
+// from then on: its cleanup waits for this build to end, so nothing may put the
+// build off any more.
+func untilClosing[T any](p *dedicatedBasePublisher, ask func() T) func() T {
+	if ask == nil || p.admission == nil {
+		return ask
 	}
-	return func() []string {
+	return func() (none T) {
 		p.runtime.mu.Lock()
 		closing := p.admission.closing
 		p.runtime.mu.Unlock()
 		if closing {
-			return nil
+			return none
 		}
-		return held()
+		return ask()
 	}
 }
 
@@ -194,7 +195,7 @@ func (p *dedicatedBasePublisher) buildObservedClaim(ctx context.Context, observa
 		return observation.Builder.BuildClaimedDedicatedBase(ctx, ClaimedDedicatedBaseRequest{
 			Claim: claim, RootPath: observation.RootPath, WorkspaceID: observation.WorkspaceID,
 			ProjectID: observation.ProjectID, PrePublish: observation.PrePublish,
-			CopyHeldBy: p.copyHeldBy(observation.CopyHeldBy),
+			CopyHeldBy: untilClosing(p, observation.CopyHeldBy), InputsRenewed: untilClosing(p, observation.InputsRenewed),
 		})
 	}
 	if leases == nil {

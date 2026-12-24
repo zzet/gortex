@@ -658,6 +658,9 @@ type SparseGenerationBuilder struct {
 	// copyLayerWaitLimit is a test seam for claimedBaseCopyLayerWaitLimit.
 	// Production leaves it zero.
 	copyLayerWaitLimit time.Duration
+	// copyInputsWaitLimit is a test seam for claimedBaseCopyInputsWaitLimit.
+	// Production leaves it zero.
+	copyInputsWaitLimit time.Duration
 	// Tests may observe a committed withdrawal with the writer released.
 	withdrawalCommitted func(*store_sqlite.Store) error
 	// Tests may observe commit-layer post-pass stage boundaries.
