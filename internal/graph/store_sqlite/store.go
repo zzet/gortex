@@ -3822,6 +3822,9 @@ func (s *Store) RepoStatsContext(ctx context.Context) (map[string]graph.GraphSta
 			_ = rows.Close()
 			return nil, err
 		}
+		if repo == "" {
+			continue // sources that no repository owns
+		}
 		st, ok := out[repo]
 		if !ok {
 			st = graph.GraphStats{ByKind: map[string]int{}, ByLanguage: map[string]int{}}
@@ -4008,10 +4011,15 @@ const baseRepoStatsEdgesSQL = `SELECT n.repo_prefix, COUNT(*)
 	WHERE n.repo_prefix > '' AND n.view_gen = ?
 	GROUP BY n.repo_prefix`
 
-// A small overlay should not scan all generations of the repo/kind index.
+// A small overlay should not scan all generations of the repo/kind index. The edges
+// come first, and each source is found by its key. Edges of sources that no repository
+// owns are counted too, and the readers skip them: with a condition on the nodes here,
+// and statistics that expect more edges than there are nodes, SQLite first fills a
+// Bloom filter from every node of every generation.
 const generationRepoStatsEdgesSQL = `SELECT n.repo_prefix, COUNT(*)
-	FROM edges e JOIN nodes n ON n.id = (SELECT text FROM symbol_ids WHERE key = e.from_key) AND n.view_gen = e.view_gen
-	WHERE n.repo_prefix <> '' AND e.view_gen = ?
+	FROM edges e INDEXED BY edges_by_from_to
+	CROSS JOIN nodes n INDEXED BY ` + nodesPrimaryKeyIndexName + ` ON n.id = (SELECT text FROM symbol_ids WHERE key = e.from_key) AND n.view_gen = e.view_gen
+	WHERE e.view_gen = ?
 	GROUP BY n.repo_prefix`
 
 func (s *Store) repoEdgeCountsStmt(ctx context.Context) *sql.Stmt {
@@ -4087,7 +4095,9 @@ func (s *Store) scanRepoCounts(ctx context.Context, stmt *sql.Stmt) (map[string]
 			}
 			return nil, err
 		}
-		out[repo] = n
+		if repo != "" { // what no repository owns belongs to no count
+			out[repo] = n
+		}
 	}
 	err = rows.Err()
 	_ = rows.Close()
