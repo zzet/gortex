@@ -653,6 +653,43 @@ func TestATypecheckRepairThatNeverBuiltIsNotAnAttempt(t *testing.T) {
 	}
 }
 
+// A checkout that has given its layer up still takes over what another checkout
+// completed.
+func TestAGivenUpLayerIsAdoptedOnceItIsCompleted(t *testing.T) {
+	f := newTypecheckRepairFixture(t)
+	b := f.checkout(t, "alpha")
+	sibling := f.checkout(t, "sibling")
+	sibling.moveTo(t, builderGit(t, b.root, "rev-parse", "HEAD"))
+	release := f.holdSlots(t)
+	b.buildRefused(t)
+	if out := sibling.poll(t); out.Err != nil || out.CommitBuilt {
+		t.Fatalf("the sibling did not adopt the layer: %+v", out)
+	}
+	release()
+	for range typecheckRepairAttempts {
+		if out, started := f.refuseRepair(t, b); !started || out.Recomposed {
+			t.Fatalf("the repair was not refused: started=%t %+v", started, out)
+		}
+	}
+	if out := b.poll(t); !idle(out) {
+		t.Fatalf("a layer that was given up was built again: %+v", out)
+	}
+	f.skipRest(b)
+	if out := sibling.poll(t); !out.Recomposed || !out.CommitBuilt {
+		t.Fatalf("the sibling did not complete the layer: %+v", out)
+	}
+	f.skipRest(b)
+	// Taking the layer over needs no compiler slot either.
+	defer f.holdSlots(t)()
+	if out := b.poll(t); !out.Recomposed || out.CommitBuilt || !out.CommitReused {
+		t.Fatalf("the completed layer was not adopted: %+v", out)
+	}
+	mine, _, complete := b.commitLayer(t)
+	if theirs, _, _ := sibling.commitLayer(t); mine != theirs || !complete {
+		t.Fatalf("the checkout is routed to %d, want the completed layer %d", mine, theirs)
+	}
+}
+
 // A layer that keeps being refused is given up, and every try is followed by a
 // rest in proportion to what it cost.
 func TestTypecheckRepairsAreBounded(t *testing.T) {

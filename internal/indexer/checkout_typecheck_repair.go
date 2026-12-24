@@ -108,7 +108,8 @@ func typecheckOwed(states []store_sqlite.ProducerCompleteness) bool {
 // planTypecheckRepair decides whether a poll that found the checkout settled goes
 // on to rebuild its commit layer, and returns the context that lets it. Every
 // check before the slot probe is in memory, except one read of the layer's
-// producer rows when the routed layer changes.
+// producer rows when the routed layer changes. A checkout that has given its layer
+// up reads the catalog instead, once per typecheckRepairPause.
 func (c *CheckoutCoordinator) planTypecheckRepair(ctx context.Context, out CheckoutCycle) (context.Context, bool) {
 	if c.builder == nil || c.builder.Semantic == nil || c.gate == nil || out.CommitGenerationID <= 0 {
 		return ctx, false
@@ -126,11 +127,39 @@ func (c *CheckoutCoordinator) planTypecheckRepair(ctx context.Context, out Check
 		r.layer, r.owed, r.attempts = out.CommitGenerationID, typecheckOwed(states), 0
 		r.notBefore = now.Add(r.quietInterval())
 	}
-	if !r.owed || now.Before(r.notBefore) || c.checkoutForegroundActivity() != "" ||
-		!c.gate.repairAllowed(now) || !c.builder.Semantic.CheckoutWorkspaces().CommittedRoom("go") {
+	if !r.owed || now.Before(r.notBefore) || c.checkoutForegroundActivity() != "" || !c.gate.repairAllowed(now) {
 		return ctx, false
 	}
-	return context.WithValue(ctx, typecheckRepairKey{}, &typecheckRepairRun{layer: r.layer}), true
+	repair := context.WithValue(ctx, typecheckRepairKey{}, &typecheckRepairRun{layer: r.layer})
+	switch {
+	case r.attempts < typecheckRepairAttempts:
+		if !c.builder.Semantic.CheckoutWorkspaces().CommittedRoom("go") {
+			return ctx, false
+		}
+	case !c.typecheckedElsewhere(repair, r.layer):
+		r.notBefore = now.Add(typecheckRepairPause)
+		return ctx, false
+	}
+	return repair, true
+}
+
+// typecheckedElsewhere reports whether another checkout has a layer with the type
+// checker's rows for the state the given one describes. Adopting it costs no
+// build, so a checkout that has given its own layer up still looks for one.
+func (c *CheckoutCoordinator) typecheckedElsewhere(repair context.Context, layer int64) bool {
+	row, found, err := c.catalog.GetViewGeneration(repair, layer)
+	if err != nil || !found {
+		return false
+	}
+	_, found = c.sharedCommitWithPolicy(repair, GenerationIdentity{
+		OwnerKind: row.OwnerKind, GraphID: row.GraphID, GenerationKind: row.GenerationKind,
+		CheckoutID: c.checkoutID, BaseGenerationID: row.BaseGenerationID,
+		LowerViewFingerprint: row.LowerViewFingerprint, TreeOID: row.TreeOID,
+		ProvenanceCommitOID: row.ProvenanceCommitOID, ConfigHash: row.ConfigHash,
+		ExtractorVersions: row.ExtractorVersions, ResolverVersion: row.ResolverVersion,
+		DependencyRevision: row.DependencyRevision,
+	}, true)
+	return found
 }
 
 // holdTypecheckRepair restarts the quiet interval: the checkout has just built
@@ -211,7 +240,6 @@ func (c *CheckoutCoordinator) finishTypecheckRepair(ctx context.Context, out Che
 		c.logger.Debug("checkout coordinator: type-check repair ended before its build", append(fields, zap.Error(out.Err))...)
 	default:
 		r.attempts++
-		r.owed = r.attempts < typecheckRepairAttempts
 		r.notBefore = now.Add(typecheckRepairPause << (r.attempts - 1))
 		c.restTypecheckRepairLocked(now)
 		if out.Err != nil && !errors.Is(out.Err, context.Canceled) {
@@ -219,6 +247,6 @@ func (c *CheckoutCoordinator) finishTypecheckRepair(ctx context.Context, out Che
 		}
 		c.logger.Info("checkout coordinator: commit layer still lacks the type checker's rows", append(fields,
 			zap.Int("attempt", r.attempts),
-			zap.Bool("given_up", !r.owed))...)
+			zap.Bool("given_up", r.attempts >= typecheckRepairAttempts))...)
 	}
 }
