@@ -3776,20 +3776,16 @@ type usageResponse struct {
 	Nodes []usageNode `json:"nodes"`
 }
 
-// attachSuppressionCaveat adds a human-readable rider to sg when the adaptive
-// default hid bound rows AND the target's file is in the
-// re-parsed-but-not-re-enriched window (see suppressionMayBeStale) — so a
-// hidden-but-real usage is diagnosable instead of silently dropped. No-op when
-// nothing was hidden or the file is not stale; the heuristic_suppressed count
-// carries the total hidden count in every response either way.
+// attachSuppressionCaveat adds one sentence to sg when the adaptive default
+// hid bound rows: how many, and how to get them. When the target's file is in
+// the re-parsed-but-not-re-enriched window (see suppressionMayBeStale) it warns
+// that they still wait for verification, so a hidden-but-real usage is
+// diagnosable instead of silently dropped. No-op when nothing was hidden.
 func (s *Server) attachSuppressionCaveat(ctx context.Context, sg *query.SubGraph, id string) {
 	if sg == nil || sg.HeuristicSuppressed == 0 {
 		return
 	}
-	if !s.suppressionMayBeStale(ctx, id) {
-		return
-	}
-	sg.SuppressionCaveat = query.SuppressionCaveatMessage(sg.HeuristicSuppressed)
+	sg.SuppressionCaveat = query.SuppressionCaveatMessage(sg.HeuristicSuppressed, s.suppressionMayBeStale(ctx, id))
 }
 
 // suppressionMayBeStale reports whether id's file was re-parsed on the live
