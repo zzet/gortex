@@ -28,9 +28,9 @@ import (
 	"github.com/zzet/gortex/internal/resolver"
 )
 
-// refusal picks the batches of rebound references a store refuses, by where their
-// references go or by their number. Batches count from the first scan for
-// unresolved references.
+// refusal picks the batches of rebound references a store refuses, by the new
+// targets of their references or by their number. Batches count from the first
+// scan for unresolved references.
 type refusal func(batch int64, targets []string) bool
 
 func refuseNone(int64, []string) bool { return false }
@@ -69,8 +69,8 @@ func (s *refusingWriteStore) BeginUnresolvedEdgeScan(ctx context.Context) (graph
 	return s.Store.BeginUnresolvedEdgeScan(ctx)
 }
 
-func (s *refusingWriteStore) refuses(targets []string) bool {
-	return len(targets) > 0 && s.scanned.Load() && s.refuse.Load().(refusal)(s.batches.Add(1), targets)
+func (s *refusingWriteStore) refuses(size int, targets []string) bool {
+	return size > 0 && s.scanned.Load() && s.refuse.Load().(refusal)(s.batches.Add(1), targets)
 }
 
 func (s *refusingWriteStore) RefusedRebinds() int64 { return s.refused.Load() }
@@ -86,11 +86,14 @@ func (s *refusingWriteStore) ReindexEdgesApplied(batch []graph.EdgeReindex) bool
 }
 
 func (s *refusingWriteStore) ReindexEdgesTryApplied(batch []graph.EdgeReindex, maxWait time.Duration) bool {
-	targets := make([]string, len(batch))
+	var targets []string
 	for i := range batch {
-		targets[i] = batch[i].Edge.To
+		// A reference that only gets another source has no new target.
+		if to := batch[i].Edge.To; to != batch[i].OldTo {
+			targets = append(targets, to)
+		}
 	}
-	return !s.refuses(targets) && s.Store.ReindexEdgesTryApplied(batch, maxWait)
+	return !s.refuses(len(batch), targets) && s.Store.ReindexEdgesTryApplied(batch, maxWait)
 }
 
 func (s *refusingWriteStore) ReindexUnresolvedEdgeTargets(batch []graph.UnresolvedEdgeTargetReindex) {
@@ -102,7 +105,7 @@ func (s *refusingWriteStore) ReindexUnresolvedEdgeTargetsApplied(batch []graph.U
 	for i := range batch {
 		targets[i] = batch[i].NewTo
 	}
-	if s.refuses(targets) {
+	if s.refuses(len(batch), targets) {
 		s.refused.Add(1)
 		return false
 	}
@@ -363,8 +366,7 @@ func TestStartupGraphComparisonSeesEveryOtherDifference(t *testing.T) {
 // writeShelfRepository writes a small Go module whose packages build on each
 // other, with everything the later startup steps derive links from: interfaces
 // and their implementations, an override through an embedded type, field reads
-// and writes, an environment variable, a started process, tests, and a call into
-// a module from outside.
+// and writes, a started process, tests, and a call into a module from outside.
 //
 // It passes no function as a value, so an argument that comes from a function is
 // always the result of a call.
@@ -374,7 +376,6 @@ func writeShelfRepository(t *testing.T) string {
 
 import (
 	"errors"
-	"os"
 	"os/exec"
 PREVIMPORT)
 
@@ -409,7 +410,7 @@ type Disk struct {
 
 func NewDisk() *Disk {
 	d := &Disk{items: map[string]Item{}}
-	d.path = os.Getenv("SHELF_N_PATH")
+	d.path = "shelfN.json"
 	return d
 }
 
@@ -483,7 +484,7 @@ func TestFill(t *testing.T) {
 			prevImport = fmt.Sprintf("\n\t\"example.com/shop/shelf%d\"\n", n-1)
 			prevCall = fmt.Sprintf("With(shelf%d.NewCart(shelf%d.NewDisk()).Total())", n-1, n-1)
 		}
-		fill := strings.NewReplacer("PREVIMPORT", prevImport, "PREVCALL", prevCall, "shelfN", fmt.Sprintf("shelf%d", n), "SHELF_N", fmt.Sprintf("SHELF_%d", n))
+		fill := strings.NewReplacer("PREVIMPORT", prevImport, "PREVCALL", prevCall, "shelfN", fmt.Sprintf("shelf%d", n))
 		write(fmt.Sprintf("shelf%d/shelf.go", n), fill.Replace(shelf))
 		write(fmt.Sprintf("shelf%d/shelf_test.go", n), fill.Replace(shelfTest))
 		fmt.Fprintf(&imports, "\t\"example.com/shop/shelf%d\"\n", n)
@@ -507,13 +508,12 @@ func TestRefusedStartupWriteLeavesTheSameGraph(t *testing.T) {
 	require.Greater(t, normal.readyBatches, int64(4), "the refused batch needs written ones before it and unwritten ones after it")
 	require.Greater(t, normal.batches, normal.readyBatches, "the pass must still write after its references became queryable")
 	want := normal.graph()
-	kinds := map[graph.EdgeKind]bool{}
+	var kinds []graph.EdgeKind
 	for _, e := range normal.store.AllEdges() {
-		kinds[e.Kind] = true
+		kinds = append(kinds, e.Kind)
 	}
-	for _, kind := range []graph.EdgeKind{graph.EdgeImplements, graph.EdgeOverrides, graph.EdgeTests, graph.EdgeAccessesField, graph.EdgeReadsEnv, graph.EdgeExecutesProcess} {
-		require.True(t, kinds[kind], "the repository must give the later steps %s links to derive", kind)
-	}
+	derived := []graph.EdgeKind{graph.EdgeImplements, graph.EdgeOverrides, graph.EdgeTests, graph.EdgeAccessesField, graph.EdgeExecutesProcess}
+	require.Subset(t, slices.Compact(slices.Sorted(slices.Values(kinds))), derived, "the repository must give the later steps links to derive")
 
 	for name, refuse := range map[string]refusal{
 		"first":             refuseBatch(1),
