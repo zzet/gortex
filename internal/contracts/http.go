@@ -794,7 +794,12 @@ func (h *HTTPExtractor) extract(
 					// words as names both imports unrelated nodes and can bind a
 					// same-named function when the actual handler is unresolved.
 					handlerTrail = callTrailSliceFrom(text, m[0], gStart)
-					if hID := resolveHandlerIdent(fileNodes, handlerName); hID != "" {
+					if syntax.hasInlineHandler(m[0], handlerTrail) {
+						// The names in its body are what the handler uses,
+						// not the handler, here and in the module-wide pass.
+						// findEnclosingSymbol has found its own node.
+						handlerIdent, handlerTrail = "", ""
+					} else if hID := resolveHandlerIdent(fileNodes, handlerName); hID != "" {
 						symbolID = hID
 					} else if hID := findInnermostResolvableHandler(fileNodes, handlerTrail); hID != "" {
 						symbolID = hID

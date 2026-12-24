@@ -13,23 +13,26 @@ import (
 )
 
 // jsSyntax answers what the text of a JavaScript or TypeScript file alone
-// cannot: whether a position is in a comment. The route patterns run over the
-// text of the whole file, so an example in a doc comment or a route that was
+// cannot: whether a position is in a comment, and whether the last argument of
+// a call is a function written in place. The route patterns run over the text
+// of the whole file, so an example in a doc comment or a route that was
 // commented out matches them too.
 //
-// `//` and `/*` also occur in strings, templates, regular expressions and JSX
-// text. So the file is parsed, but only when the text allows a comment there at
-// all, and once.
+// `//`, `/*` and `=>` also occur in strings, templates, regular expressions and
+// JSX text. So the file is parsed, but only when the text allows a comment or a
+// function there at all, and once.
 type jsSyntax struct {
 	filePath string
 	text     string
 	parsed   bool
-	comments []byteSpan // in source order, never overlapping
+	comments []byteSpan   // in source order, never overlapping
+	inline   map[int]bool // offsets of the "(" of calls with an inline handler
 }
 
 type byteSpan struct{ start, end int }
 
-// newJSSyntax returns nil for other languages; a nil *jsSyntax has no comments.
+// newJSSyntax returns nil for other languages; a nil *jsSyntax has no comments
+// and no inline handlers.
 func newJSSyntax(filePath, lang, text string) *jsSyntax {
 	if lang != "typescript" && lang != "javascript" {
 		return nil
@@ -58,6 +61,22 @@ func commentPossibleAt(text string, offset int) bool {
 	return opened >= 0 && !strings.Contains(before[opened+2:], "*/")
 }
 
+// hasInlineHandler reports whether the call that starts at offset gets its
+// handler written in place, either as the last argument or in a wrapper:
+// `app.get('/x', auth, async (c) => {…})`, `app.get('/x', wrap((c) => {…}))`.
+// trail is the text of the arguments.
+func (s *jsSyntax) hasInlineHandler(offset int, trail string) bool {
+	if s == nil || !strings.Contains(trail, "=>") && !strings.Contains(trail, "function") {
+		return false
+	}
+	open := strings.IndexByte(s.text[offset:], '(')
+	if open < 0 {
+		return false
+	}
+	s.parse()
+	return s.inline[offset+open]
+}
+
 func (s *jsSyntax) parse() {
 	if s.parsed {
 		return
@@ -76,15 +95,57 @@ func (s *jsSyntax) parse() {
 	}
 	defer tree.Close()
 
+	s.inline = map[int]bool{}
 	var walk func(*sitter.Node)
 	walk = func(n *sitter.Node) {
-		if n.Type() == "comment" {
+		switch n.Type() {
+		case "comment":
 			s.comments = append(s.comments, byteSpan{int(n.StartByte()), int(n.EndByte())})
 			return
+		case "arguments":
+			if jsHandlerIsInline(n) {
+				s.inline[int(n.StartByte())] = true
+			}
 		}
 		for child := range n.NamedChildren() {
 			walk(child)
 		}
 	}
 	walk(tree.RootNode())
+}
+
+// jsHandlerIsInline looks at the last argument that can be a handler and
+// reports whether it is a function written in place, or a call that wraps one.
+func jsHandlerIsInline(args *sitter.Node) bool {
+	inline := false
+	for arg := range args.NamedChildren() {
+		switch arg.Type() {
+		case "identifier", "member_expression", "subscript_expression":
+			inline = false
+		case "arrow_function", "function_expression", "function", "generator_function", "call_expression",
+			"parenthesized_expression", "as_expression", "satisfies_expression", "non_null_expression":
+			inline = jsHoldsFunction(arg)
+		}
+	}
+	return inline
+}
+
+func jsHoldsFunction(n *sitter.Node) bool {
+	switch n.Type() {
+	case "arrow_function", "function_expression", "function", "generator_function":
+		return true
+	case "call_expression":
+		if n = n.ChildByFieldName("arguments"); n == nil {
+			return false
+		}
+	case "parenthesized_expression", "as_expression", "satisfies_expression", "non_null_expression":
+	default:
+		return false
+	}
+	for child := range n.NamedChildren() {
+		if jsHoldsFunction(child) {
+			return true
+		}
+	}
+	return false
 }
