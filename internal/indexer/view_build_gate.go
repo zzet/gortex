@@ -809,6 +809,18 @@ func (g *ViewBuildGate) takeBackgroundEligibleLocked(i int) *viewBuildWaiter {
 	return waiter
 }
 
+// promoteDemanded looks for demand on the queued builds now. Whoever leaves a
+// demand signal calls it afterwards: a holder that only computes gives the gate
+// no other occasion, and the build asked for would wait until it is done.
+func (g *ViewBuildGate) promoteDemanded() {
+	if g == nil {
+		return
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.promoteDemandedLocked()
+}
+
 // promoteDemandedLocked also samples signals in the granting goroutine, so
 // a release cannot overlook buffered demand merely because the waiting
 // goroutine has not been scheduled yet. Compaction preserves background FIFO;
@@ -970,16 +982,13 @@ func (g *ViewBuildGate) retirementDemand() (interactive, background bool) {
 
 // interactiveWaiting reports an interactive build that waits for the lane and
 // could take it. NoteYieldable does not ask every background holder to yield to
-// one, so a holder that waits for something else has to look for itself. A
-// queued background build becomes one when it is asked for, and the gate learns
-// of that only when it samples the demand.
+// one, so a holder that waits for something else has to look for itself.
 func (g *ViewBuildGate) interactiveWaiting() bool {
 	if g == nil {
 		return false
 	}
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	g.promoteDemandedLocked()
 	return g.eligibleCountLocked(g.interactive) > 0
 }
 
