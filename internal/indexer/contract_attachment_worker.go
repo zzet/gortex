@@ -98,8 +98,9 @@ type ContractFollowupSnapshot struct {
 	// CensusFile classifies a path that joined the census during the job.
 	CensusFile func(context.Context, string) (ContractFollowupFile, bool, error)
 	// ReadPinned returns the transformed bytes whose fingerprint is the given
-	// receipt source fingerprint, from the accepted-bytes cache or the disk,
-	// and errContractSourceMoved when neither holds them.
+	// receipt source fingerprint, from the accepted-bytes cache, the disk or,
+	// for a view of a commit, its Git tree, and errContractSourceMoved when
+	// none holds them.
 	ReadPinned func(context.Context, ContractFollowupFile, string) ([]byte, error)
 	// Seeds re-derives one repository's enrichment seeds (DI owner edges,
 	// Spring readers, Java methods) from the selected core. supported=false
