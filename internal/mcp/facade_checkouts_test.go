@@ -154,6 +154,7 @@ func TestCheckoutOverviewWorkspaceScope(t *testing.T) {
 		require.Len(t, visible.Families, 1)
 		family := visible.Families[0]
 		require.Len(t, family.Graphs, 1)
+		require.False(t, family.PrimaryInOtherWorkspace)
 		require.Len(t, family.Checkouts, 3)
 		require.Equal(t, "dormant-overlay", family.Checkouts[1].CheckoutID)
 		require.Equal(t, "active-overlay", family.Checkouts[2].CheckoutID)
@@ -169,11 +170,24 @@ func TestCheckoutOverviewWorkspaceScope(t *testing.T) {
 		require.Empty(t, family.CommonDir)
 		require.Empty(t, family.PrimaryGraphID)
 		require.Empty(t, family.PrimaryRepoPrefix)
+		require.True(t, family.PrimaryInOtherWorkspace)
+		raw, err := json.Marshal(visible)
+		require.NoError(t, err)
+		require.NotContains(t, string(raw), "repo-primary")
+		require.NotContains(t, string(raw), "/primary")
 		require.Len(t, family.Graphs, 1)
 		require.Len(t, family.Checkouts, 1)
 		require.Equal(t, "other-owner", family.Checkouts[0].CheckoutID)
 		require.Len(t, family.RefViews, 1)
 		require.Equal(t, "other-ref-secret", family.RefViews[0].RefViewID)
+	})
+	t.Run("family without a primary is not reported as elsewhere", func(t *testing.T) {
+		none := indexer.FamiliesOverview{Families: []indexer.FamilyOverview{{
+			FamilyID: "shared", Graphs: []indexer.GraphOverview{{GraphID: "separate", RepoPrefix: "repo-separate"}},
+		}}}
+		visible := checkoutOverviewInScope(none, map[string]bool{"repo-separate": true}, true)
+		require.Len(t, visible.Families, 1)
+		require.False(t, visible.Families[0].PrimaryInOtherWorkspace)
 	})
 	t.Run("bound empty scope fails closed", func(t *testing.T) {
 		visible := checkoutOverviewInScope(overview, nil, true)

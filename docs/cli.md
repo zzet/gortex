@@ -335,7 +335,7 @@ works from anywhere. The `--json` flag on the bare `gortex repos` table is
 unrelated and does not apply here.
 
 ```bash
-gortex repos families                              # every family the daemon tracks
+gortex repos families                              # the families in this folder's workspace
 gortex repos families --family backend --format json
 gortex repos explain-view ../feature-worktree/internal/auth/login.go
 gortex repos reconcile                             # reconcile every family now
@@ -343,7 +343,12 @@ gortex repos forget ../old-worktree                # preview
 gortex repos forget ../old-worktree --confirm      # run it
 ```
 
-**`families`** reads the catalog and stats nothing on disk. Per family it prints
+**`families`** reads the catalog and stats nothing on disk. It lists the families
+that have a graph in the workspace of the folder it runs in, or of the repository
+`--index` names, and only that workspace's graphs, checkouts and views. A primary
+corpus in another workspace prints as `primary: (in another workspace)`
+(`primary_in_other_workspace` in the JSON), without its name or path; `(none)`
+means the family has no primary. Per family it prints
 the primary corpus and its epoch, every dedicated graph (`primary`, `served`,
 active generation), every registered working copy (`<effective mode>/<state>`,
 its HEAD — `detached@<short sha>` when there is no ref — graph, whether a build

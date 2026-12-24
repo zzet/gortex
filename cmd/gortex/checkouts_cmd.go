@@ -43,12 +43,14 @@ var (
 var reposFamiliesCmd = &cobra.Command{
 	Use:   "families",
 	Short: "List the checkout families the daemon tracks, with their corpora, working copies and views",
-	Long: `Lists every checkout family the daemon holds in its catalog.
+	Long: `Lists the checkout families in the workspace of the folder it runs in, or of
+the repository --index names.
 
 For each family: the primary corpus and its epoch, the dedicated graphs bound
 to the family, every registered working copy with its mode, lifecycle state,
 both reconciler clocks and their deadlines, the route serving it and whether a
 build coordinator is live for it, and the named views rooted in its graphs.
+A primary corpus that belongs to another workspace is reported, but not named.
 
 The answer is the catalog's, not the filesystem's — nothing is stat'ed. Run
 'gortex repos reconcile' for a fresh look.`,
@@ -262,6 +264,7 @@ type familyPayload struct {
 	PrimaryEpoch      int64             `json:"primary_epoch"`
 	PrimaryGraphID    string            `json:"primary_graph_id"`
 	PrimaryRepoPrefix string            `json:"primary_repo_prefix"`
+	PrimaryElsewhere  bool              `json:"primary_in_other_workspace"`
 	DefaultBranch     string            `json:"default_branch"`
 	PrimaryBranch     string            `json:"primary_branch"`
 	PrimaryOffDefault bool              `json:"primary_off_default_branch"`
@@ -450,10 +453,14 @@ func renderFamilies(w io.Writer, payload familiesPayload) {
 			fmt.Fprintln(w)
 		}
 		fmt.Fprintf(w, "family %s  %s  (%s)\n", family.FamilyID, family.State, family.CommonDir)
-		if family.PrimaryGraphID != "" {
+		switch {
+		case family.PrimaryGraphID != "":
 			fmt.Fprintf(w, "  primary: %s  %s  epoch %d\n",
 				family.PrimaryRepoPrefix, family.PrimaryGraphID, family.PrimaryEpoch)
-		} else {
+		case family.PrimaryElsewhere:
+			fmt.Fprintf(w, "  primary: (in another workspace)  epoch %d\n", family.PrimaryEpoch)
+			fmt.Fprintln(w, "  to see it, run `gortex repos families --index <path of the primary checkout>`")
+		default:
 			fmt.Fprintf(w, "  primary: (none)  epoch %d\n", family.PrimaryEpoch)
 		}
 		if warning := primaryBranchWarning(family); warning != "" {
