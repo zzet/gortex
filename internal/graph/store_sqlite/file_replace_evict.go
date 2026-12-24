@@ -39,7 +39,9 @@ type FileReplacement struct {
 // ReplaceFiles evicts files and writes their new rows in one transaction, so
 // no reader, failed write or crash finds a file without its rows, or with part
 // of them. Rows the new content only restates are left in place: an edit costs
-// the rows it changed and not the whole file.
+// the rows it changed and not the whole file. The links the git history gives a
+// file (co_change) are about its path: they stay, in both directions, while the
+// file itself comes back.
 //
 // A refused eviction that carries the alias fence returns its error; any other
 // storage failure panics, as AddBatch does. Either way nothing was written.
@@ -126,8 +128,35 @@ type replacedRows struct {
 // already present, so a stale row has to change here). An edge whose call site
 // only moved to another line has its line updated: that touches the indexes
 // over line instead of every index of the table.
-func (s *Store) replaceOutgoingEdgesTx(ctx context.Context, tx *sql.Tx, paths []string, scopedNodes string, edgeArgs []any, next []*graph.Edge, kept *replacedRows) error {
-	return s.replaceEdgesTx(ctx, tx, paths, `from_id IN (`+scopedNodes+`) AND view_gen = ?`, edgeArgs, nil, next, kept)
+func (s *Store) replaceOutgoingEdgesTx(ctx context.Context, tx *sql.Tx, paths []string, scopedNodes string, edgeArgs []any, next FileReplacement, kept *replacedRows) error {
+	var gone map[string]struct{} // built for the first co_change edge
+	stays := func(id string) bool {
+		if gone == nil {
+			gone = make(map[string]struct{}, len(paths)+len(next.NodeIDs))
+			for _, id := range slices.Concat(paths, next.NodeIDs) {
+				gone[id] = struct{}{}
+			}
+			for _, id := range next.returningFiles() {
+				delete(gone, id)
+			}
+		}
+		_, is := gone[id]
+		return !is
+	}
+	return s.replaceEdgesTx(ctx, tx, paths, `from_id IN (`+scopedNodes+`) AND view_gen = ?`, edgeArgs, func(key sqliteReindexKey) bool {
+		return key.kind != string(graph.EdgeCoChange) || !stays(key.fromID) || !stays(key.toID)
+	}, next.Edges, kept)
+}
+
+// returningFiles names the files whose own nodes the replacement re-adds.
+func (r FileReplacement) returningFiles() []string {
+	var ids []string
+	for _, n := range r.Nodes {
+		if n != nil && n.Kind == graph.KindFile && n.ID != "" {
+			ids = append(ids, n.ID)
+		}
+	}
+	return ids
 }
 
 // replaceDetachedEdgesTx does the same for the edges recorded in the files

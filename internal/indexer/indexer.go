@@ -5878,7 +5878,7 @@ func (idx *Indexer) indexFile(
 		}
 	}
 	priorEndpointFiles := outgoingEndpointFilesOfIDs(idx.graph, viewmetrics.ReplaceWindowSiteIndexFile, priorIDs)
-	var legacyCarried []*graph.Edge
+	var legacyCarried, coChange []*graph.Edge
 	var bindingCallers []string
 	var oldFuncIDs []string
 	var renamedRequireCallers []string
@@ -5957,6 +5957,7 @@ func (idx *Indexer) indexFile(
 		// stale ordinary documents; contract lifetime follows its owners.
 		idx.deleteStaleSymbolFTS(oldFTSNodeIDs, freshNodes)
 		idx.noteStdlibStubCandidates(nil, graphPath, legacyPath)
+		coChange = idx.coChangeLinks(graphPath)
 		if len(legacyIDs) == 0 {
 			idx.graph.EvictFile(graphPath)
 			evictDetachedRecordedEdges(idx.graph, []string{graphPath})
@@ -6052,7 +6053,7 @@ func (idx *Indexer) indexFile(
 				return err
 			}
 			evictExisting(nil)
-			idx.graph.AddBatch([]*graph.Node{n}, nil)
+			idx.graph.AddBatch([]*graph.Node{n}, coChange)
 			endReplace()
 			endFileReplace()
 			flushRenamedRequireCallers()
@@ -6086,7 +6087,7 @@ func (idx *Indexer) indexFile(
 				return err
 			}
 			evictExisting(nil)
-			idx.graph.AddBatch([]*graph.Node{n}, nil)
+			idx.graph.AddBatch([]*graph.Node{n}, coChange)
 			endReplace()
 			endFileReplace()
 			flushRenamedRequireCallers()
@@ -6299,7 +6300,7 @@ func (idx *Indexer) indexFile(
 	if ledgerStamped {
 		stampReparseLedger(result.Nodes)
 	}
-	idx.graph.AddBatch(result.Nodes, append(result.Edges, legacyCarried...))
+	idx.graph.AddBatch(result.Nodes, append(append(result.Edges, legacyCarried...), coChange...))
 	endReplace()
 	idx.persistFileMeta(relPath, src, result)
 	endFileReplace()
