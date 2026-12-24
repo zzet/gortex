@@ -175,7 +175,7 @@ func TestSaveFindsItsEdgesByIndexInAStoreMeasuredWithAFewFunctions(t *testing.T)
 	})
 }
 
-// A bulk window drops both indexes. A save in it does the same work without them,
+// A bulk window drops these indexes. A save in it does the same work without them,
 // and the list of unused symbols is the same.
 func TestSaveGivesTheSameResultWithoutTheEdgeIndexes(t *testing.T) {
 	run := func(drop, replace bool) []string {
@@ -191,7 +191,7 @@ func TestSaveGivesTheSameResultWithoutTheEdgeIndexes(t *testing.T) {
 				{From: "r/b.go::F", To: "unresolved::gone", Kind: graph.EdgeArgOf, FilePath: "r/c.go", Line: 42},
 			}))
 		if drop {
-			_, err := s.writerDB.Exec(`DROP INDEX edges_by_to; DROP INDEX edges_by_file`)
+			_, err := s.writerDB.Exec(`DROP INDEX edges_by_to; DROP INDEX edges_by_file; DROP INDEX nodes_by_file`)
 			require.NoError(t, err)
 		}
 		var out []string
