@@ -149,6 +149,22 @@ func (s *Store) retirementQuantum() time.Duration {
 	return payloadRetirementQuantumDuration
 }
 
+// wideQuantumBudget is how long a wide quantum keeps deleting:
+// payloadWideQuantumBudget unless a test has raised it.
+func (s *Store) wideQuantumBudget() time.Duration {
+	if s.wideQuantumOverride > 0 {
+		return s.wideQuantumOverride
+	}
+	return payloadWideQuantumBudget
+}
+
+// SetRetirementQuantumForTest replaces both time budgets of this store's
+// quanta, so that a test in another package can count transactions without
+// depending on the speed of its machine. Call it before anything is retired.
+func (s *Store) SetRetirementQuantumForTest(d time.Duration) {
+	s.retirementQuantumOverride, s.wideQuantumOverride = d, d
+}
+
 func (s *Store) retirementQuantumAdmission(ctx context.Context) error {
 	if logBytes, ok := ctx.Value(payloadQuantumLogBytesKey{}).(func() int64); ok {
 		return s.retirementQuantumAdmissionAt(ctx, logBytes())

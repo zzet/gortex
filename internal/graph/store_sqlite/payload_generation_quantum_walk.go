@@ -211,7 +211,7 @@ func (w *payloadQuantumWalk) finished(hints payloadQuantumHints) bool {
 
 // spent reports that a wide quantum has deleted rows for its whole budget.
 func (w *payloadQuantumWalk) spent(ctx context.Context) bool {
-	return w.wide && w.removed > 0 && payloadQuantumNow(ctx).Sub(w.started) >= payloadWideQuantumBudget
+	return w.wide && w.removed > 0 && payloadQuantumNow(ctx).Sub(w.started) >= w.store.wideQuantumBudget()
 }
 
 func payloadQuantumSteps() int {

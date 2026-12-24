@@ -95,8 +95,10 @@ type storeCore struct {
 
 	// Test-only overrides of fixed real-time budgets. Zero means the
 	// production constant; tests set them before the store does any work.
-	// See retirementQuantum, walPressureHold and walLaneHoldCap.
+	// See retirementQuantum, wideQuantumBudget, walPressureHold and
+	// walLaneHoldCap.
 	retirementQuantumOverride time.Duration
+	wideQuantumOverride       time.Duration
 	walPressureHoldOverride   time.Duration
 	walLaneHoldOverride       time.Duration
 

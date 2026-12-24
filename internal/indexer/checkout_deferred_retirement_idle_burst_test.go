@@ -201,9 +201,12 @@ func TestRetirementBurstFencesEachGenerationOnce(t *testing.T) {
 }
 
 // An idle burst over a backlog of single-save generations retires several per
-// transaction and settles the debt of every one it removed.
+// transaction and settles the debt of every one it removed. The time budgets
+// are raised, because on a busy machine one generation can use up all 25 ms.
 func TestIdleRetirementBurstBatchesSmallGenerations(t *testing.T) {
 	l, _, ids := idleRetirementLifecycle(t, 12, 8)
+	l.retirementIdleBurst = time.Minute
+	l.store.SetRetirementQuantumForTest(time.Minute)
 	l.deferredRetirementEligibleSince.Store(time.Now().Add(-3 * time.Minute).UnixNano())
 	core, logs := observer.New(zap.InfoLevel)
 	l.logger = zap.New(core)
