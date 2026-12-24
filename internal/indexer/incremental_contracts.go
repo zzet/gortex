@@ -2,6 +2,7 @@ package indexer
 
 import (
 	"encoding/json"
+	"fmt"
 	"path/filepath"
 	"slices"
 	"sort"
@@ -9,9 +10,11 @@ import (
 	"time"
 
 	"github.com/zzet/gortex/internal/contracts"
+	"github.com/zzet/gortex/internal/fixtures"
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
 	"github.com/zzet/gortex/internal/modules"
+	"go.uber.org/zap"
 )
 
 // refreshContractsForFiles re-extracts only the exact changed-file frontier.
@@ -364,8 +367,15 @@ func contractSymbolOwners(store graph.Store, all []contracts.Contract) map[contr
 	return owners
 }
 
-// contractFileOwners queries only files of symbol-less records. An admitted
-// genuine KindFile node is required: do not fabricate source nodes or use a
+// contractFileNode reports whether node stands for a whole file: its KindFile
+// node, or the KindFixture node that a file of test data has in its place.
+// No other kind replaces a file's node.
+func contractFileNode(node *graph.Node) bool {
+	return node.Kind == graph.KindFile || (node.Kind == graph.KindFixture && node.ID == node.FilePath && fixtures.IsFixturePath(node.FilePath) && node.Meta["fixture"] == true)
+}
+
+// contractFileOwners queries only files of symbol-less records. The file's
+// admitted genuine node is required: do not fabricate source nodes or use a
 // contract canonical node as an ownership endpoint.
 func contractFileOwners(store graph.Store, all []contracts.Contract) map[contractFileOwnerKey]string {
 	files := make([]string, 0)
@@ -385,8 +395,8 @@ func contractFileOwners(store graph.Store, all []contracts.Contract) map[contrac
 	if len(files) == 0 {
 		return owners
 	}
-	for node := range graph.NodesInScopeSeq(store, nil, files, graph.KindFile) {
-		if node == nil || node.Kind != graph.KindFile || node.ID == "" {
+	for node := range graph.NodesInScopeSeq(store, nil, files, graph.KindFile, graph.KindFixture) {
+		if node == nil || node.ID == "" || !contractFileNode(node) {
 			continue
 		}
 		key := contractFileOwnerKey{node.RepoPrefix, node.FilePath}
@@ -407,10 +417,30 @@ func contractOwnerEndpoint(c contracts.Contract, files map[contractFileOwnerKey]
 	return files[contractFileOwnerKey{c.RepoPrefix, c.FilePath}]
 }
 
+// contractMissingOwnerNames is how many records without a source owner one
+// pass names in the log.
+const contractMissingOwnerNames = 10
+
+// contractMissingOwnerFields are the log fields for records whose source owner
+// the graph does not have: how many, and for the first ones the contract, its
+// place, and the node that is missing.
+func contractMissingOwnerFields(missing []contracts.Contract) []zap.Field {
+	names := make([]string, 0, contractMissingOwnerNames)
+	for _, c := range missing[:min(len(missing), contractMissingOwnerNames)] {
+		owner := c.SymbolID
+		if owner == "" {
+			owner = "file " + c.FilePath
+		}
+		names = append(names, fmt.Sprintf("%s in %s:%d, no node %s", c.ID, c.FilePath, c.Line, owner))
+	}
+	return []zap.Field{zap.Int("count", len(missing)), zap.Strings("first", names)}
+}
+
 // contractGraphRows is the common persistence emitter. Dependency identities
 // are seeded before resolution; completed cold and incremental passes both
 // persist their records and ownership here. No extraction work moves here.
-func contractGraphRows(store graph.Store, all []contracts.Contract, includeDependencies bool) (nodes []*graph.Node, edges []*graph.Edge, missingSourceOwners int) {
+// missing holds the records whose source owner store does not have.
+func contractGraphRows(store graph.Store, all []contracts.Contract, includeDependencies bool) (nodes []*graph.Node, edges []*graph.Edge, missing []contracts.Contract) {
 	if !includeDependencies {
 		eligible := make([]contracts.Contract, 0, len(all))
 		for _, c := range all {
@@ -437,7 +467,7 @@ func contractGraphRows(store graph.Store, all []contracts.Contract, includeDepen
 	for i, c := range all {
 		ownerID := contractOwnerEndpoint(c, fileOwners, symbolOwners)
 		if ownerID == "" {
-			missingSourceOwners++
+			missing = append(missing, c)
 		}
 		// Only the ID's first record writes its node.
 		if i == 0 || all[i-1].ID != c.ID {
@@ -471,7 +501,7 @@ func contractGraphRows(store graph.Store, all []contracts.Contract, includeDepen
 			})
 		}
 	}
-	return nodes, edges, missingSourceOwners
+	return nodes, edges, missing
 }
 
 // Cross-file constructs promote the existing contract-file dependency set.
