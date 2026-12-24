@@ -14,10 +14,10 @@ import (
 const edgesByKindHint = ` INDEXED BY ` + edgesByKindIndexName
 
 // edgesByToHint and edgesByFileHint name the index that finds edges by target or
-// by file, in the statements of a save that need no column outside
-// edges_by_from_line_kind. That index holds the whole identity of an edge, so
-// after the statistics were measured in a small store the planner reads every
-// edge of the generation there, however large the store has grown.
+// by file, in the statements of a save. After the statistics were measured in a
+// small store the planner otherwise reads every edge of the generation, however
+// large the store has grown: in edges_by_from_line_kind, which holds the whole
+// identity of an edge, or in edges_by_generation.
 const (
 	edgesByToHint   = ` INDEXED BY edges_by_to`
 	edgesByFileHint = ` INDEXED BY ` + edgesByFileIndexName

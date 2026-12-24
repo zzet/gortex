@@ -35,6 +35,14 @@ func saveEdgeStore(t *testing.T) *Store {
 	return s
 }
 
+// recordedInFilesSQL are the statements of a save that find edges by the file they
+// are recorded in.
+func recordedInFilesSQL(t *testing.T, s *Store) (detached, betweenRepositories string) {
+	betweenRepositories, _, ok := s.crossRepoCandidatesQuery([]graph.EdgeKind{graph.EdgeCalls}, nil, []string{"r/a.go"}, nil)
+	require.True(t, ok)
+	return replacedEdgesSQL(detachedEdges(`SELECT id FROM nodes WHERE file_path IN (SELECT CAST(value AS TEXT) FROM json_each(?)) AND view_gen = ?`)), betweenRepositories
+}
+
 func setPlannerStats(t *testing.T, s *Store, rows map[string]string) {
 	for index, stat := range rows {
 		_, err := s.writerDB.Exec(`DELETE FROM sqlite_stat1 WHERE idx = ?`, index)
@@ -69,21 +77,62 @@ func TestSaveFindsItsEdgesByIndexInAStoreMeasuredWhileSmall(t *testing.T) {
 	require.Len(t, s.GetInEdgeIdentitiesByNodeIDs([]string{"r/a.go::F"})["r/a.go::F"], 3)
 	readStatementObserver = nil
 
+	detached, betweenRepositories := recordedInFilesSQL(t, s)
 	const fileKeys = `SELECT key FROM symbol_ids WHERE text IN (SELECT id FROM nodes WHERE file_path IN (SELECT CAST(value AS TEXT) FROM json_each(?)) AND view_gen = ?)`
 	for _, c := range []struct{ name, query, seek string }{
 		{"references to the names of a file", references, "edges_by_to (view_gen=? AND to_key=?"},
 		{"removal of a file's incoming edges", incidentEdgesDeleteSQL("to_key", fileKeys, ` AND view_gen = ?`) + ` AND from_key NOT IN (` + fileKeys + `)`, "edges_by_to (view_gen=? AND to_key=?"},
 		{"removal of a file's contract edges", contractOwnerFileEdgesDeleteSQL, "edges_by_file (view_gen=? AND file_key=?"},
+		{"edges recorded in a file", detached, "edges_by_file (view_gen=? AND file_key=?"},
+		{"edges of a file between repositories", betweenRepositories, "edges_by_file (view_gen=? AND file_key=?"},
 	} {
 		require.Contains(t, planOfUnbound(t, s, c.query), c.seek, c.name)
-		require.Contains(t, planOfUnbound(t, s, edgeIndexHint.ReplaceAllString(c.query, "")), "edges_by_from_line_kind (view_gen=?)", "%s: these statistics must make the planner read the generation", c.name)
+		require.Regexp(t, `edges_by_(from_line_kind|generation) \(view_gen=\?\)`, planOfUnbound(t, s, edgeIndexHint.ReplaceAllString(c.query, "")), "%s: these statistics must make the planner read the generation", c.name)
+	}
+}
+
+// With the statistics of a project of a few functions, more statements read the
+// whole generation, those of the receivers once for every edge they were given.
+func TestSaveFindsItsEdgesByIndexInAStoreMeasuredWithAFewFunctions(t *testing.T) {
+	s := saveEdgeStore(t)
+	detached, betweenRepositories := recordedInFilesSQL(t, s)
+	for i, stats := range []map[string]string{
+		{"edges_by_from_line_kind": "2 2 2 2 1 1 1", "edges_by_generation": "2 2", "edges_by_kind": "2 2 1"},
+		{"edges_by_from_line_kind": "13 13 6 5 4 1 1", "edges_by_generation": "13 13", "edges_by_kind": "13 13 6"},
+		{"edges_by_from_line_kind": "2700000 1001 20 4 4 1 1", "edges_by_generation": "2700000 1001", "edges_by_kind": "2700000 1001 501"},
+	} {
+		setPlannerStats(t, s, stats)
+		_, err := s.writerDB.Exec(goMethodReceiverCandidateTableSQL)
+		require.NoError(t, err)
+		for _, c := range []struct{ name, query, seek string }{
+			{"owner edges of evicted files", evictedOwnerEdgesDeleteSQL, "SEARCH edges USING INDEX edges_by_to (view_gen=? AND to_key=?"},
+			{"receivers bound to a known edge", goMethodReceiverBatchConflictDeleteSQL, "SEARCH old USING INTEGER PRIMARY KEY (rowid=?)"},
+			{"receivers bound twice", goMethodReceiverBatchDuplicateDeleteSQL, "SEARCH old USING INTEGER PRIMARY KEY (rowid=?)"},
+			{"calls through a receiver", receiverMutationCallRowsSQL, "SEARCH e USING INTEGER PRIMARY KEY (rowid=?)"},
+			{"edges recorded in saved files", detached, "SEARCH edges USING INDEX edges_by_file (view_gen=? AND file_key=?"},
+			{"edges of saved files between repositories", betweenRepositories, "SEARCH e USING COVERING INDEX edges_by_file (view_gen=? AND file_key=?"},
+			{"importers of a file", fileImportersSQL, "SEARCH e USING INDEX edges_by_to (view_gen=? AND to_key=?"},
+		} {
+			require.Contains(t, planOfUnbound(t, s, c.query), c.seek, "%s, %v", c.name, stats)
+			if i == 0 {
+				free := edgeIndexHint.ReplaceAllString(strings.ReplaceAll(c.query, " NOT INDEXED", ""), "")
+				require.NotContains(t, planOfUnbound(t, s, free), c.seek, "%s: these statistics must make the planner read the generation", c.name)
+			}
+		}
 	}
 }
 
 // A bulk window drops both indexes. A save in it does the same work without them.
 func TestSaveGivesTheSameResultWithoutTheEdgeIndexes(t *testing.T) {
-	run := func(drop bool) []string {
+	run := func(drop, replace bool) []string {
 		s := saveEdgeStore(t)
+		require.NoError(t, s.AddBatchChecked(
+			[]*graph.Node{{ID: "q/d.go::F", Kind: graph.KindFunction, Name: "Fd", FilePath: "q/d.go", RepoPrefix: "q"}},
+			[]*graph.Edge{
+				{From: "r/a.go::F", To: "q/d.go::F", Kind: graph.EdgeCalls, FilePath: "r/a.go", Line: 40},
+				{From: "r/b.go::F", To: "q/d.go::F", Kind: graph.EdgeImports, FilePath: "r/b.go", Line: 41},
+				{From: "r/b.go::F", To: "unresolved::gone", Kind: graph.EdgeArgOf, FilePath: "r/c.go", Line: 42},
+			}))
 		if drop {
 			_, err := s.writerDB.Exec(`DROP INDEX edges_by_to; DROP INDEX edges_by_file`)
 			require.NoError(t, err)
@@ -92,20 +141,34 @@ func TestSaveGivesTheSameResultWithoutTheEdgeIndexes(t *testing.T) {
 		for _, e := range s.GetInEdgeIdentitiesByNodeIDs([]string{"r/a.go::F"})["r/a.go::F"] {
 			out = append(out, fmt.Sprint("reference ", e.From, " ", e.Line))
 		}
+		for _, c := range s.CrossRepoCandidatesForMutation([]graph.EdgeKind{graph.EdgeCalls}, []string{"r/a.go"}, nil) {
+			out = append(out, fmt.Sprint("between repositories ", c.Edge.From, " ", c.Edge.To))
+		}
+		for _, f := range s.FileImporters("q/d.go") {
+			out = append(out, fmt.Sprint("importer ", f.FromFile))
+		}
 		slices.Sort(out)
-		owners, err := s.ReplaceContractOwners(graph.ContractOwnerReplacement{RepoPrefix: "r", FilePaths: []string{"r/a.go", "r/b.go"}, TouchedNodeIDs: []string{"api"}})
+		if replace {
+			owners, err := s.ReplaceContractOwners(graph.ContractOwnerReplacement{RepoPrefix: "r", FilePaths: []string{"r/a.go", "r/b.go"}, TouchedNodeIDs: []string{"api"}})
+			require.NoError(t, err)
+			out = append(out, fmt.Sprint("owner edges and nodes removed ", owners.EdgesRemoved, " ", owners.NodesRemoved))
+		}
+		c := &graph.Node{ID: "r/c.go::F", Kind: graph.KindFunction, Name: "Fc", FilePath: "r/c.go", RepoPrefix: "r"}
+		_, err := s.ReplaceFiles(FileReplacement{Paths: []string{"r/c.go"}, Nodes: []*graph.Node{c}})
 		require.NoError(t, err)
 		nodesRemoved, edgesRemoved := s.EvictFile("r/a.go")
-		out = append(out, fmt.Sprint("owner edges and nodes removed ", owners.EdgesRemoved, " ", owners.NodesRemoved), fmt.Sprint("evicted ", nodesRemoved, " ", edgesRemoved))
+		out = append(out, fmt.Sprint("evicted ", nodesRemoved, " ", edgesRemoved))
 		for _, e := range s.AllEdges() {
 			out = append(out, fmt.Sprint(e.From, " ", e.Kind, " ", e.To))
 		}
 		slices.Sort(out)
 		return out
 	}
-	with := run(false)
-	require.Contains(t, with, "owner edges and nodes removed 3 1")
-	require.Equal(t, with, run(true))
+	with := run(false, true)
+	require.Subset(t, with, []string{"owner edges and nodes removed 3 1", "between repositories r/a.go::F q/d.go::F", "importer r/b.go"})
+	require.NotContains(t, with, "r/b.go::F arg_of unresolved::gone", "recorded in the replaced file only")
+	require.Equal(t, with, run(true, true))
+	require.Equal(t, run(false, false), run(true, false), "a file that still owns the contract")
 }
 
 // ANALYZE cuts a generation off at about 1,000 rows. That is corrected for edges.

@@ -143,7 +143,7 @@ func (s *Store) replaceOutgoingEdgesTx(ctx context.Context, tx *sql.Tx, paths []
 		_, is := gone[id]
 		return !is
 	}
-	return s.replaceEdgesTx(ctx, tx, paths, `from_key IN (SELECT key FROM symbol_ids WHERE text IN (`+scopedNodes+`)) AND view_gen = ?`, edgeArgs, func(key sqliteReindexKey) bool {
+	return s.replaceEdgesTx(ctx, tx, paths, ` WHERE from_key IN (SELECT key FROM symbol_ids WHERE text IN (`+scopedNodes+`)) AND view_gen = ?`, edgeArgs, func(key sqliteReindexKey) bool {
 		return key.kind != string(graph.EdgeCoChange) || !stays(key.fromID) || !stays(key.toID)
 	}, next.Edges, kept)
 }
@@ -170,16 +170,29 @@ func (s *Store) replaceDetachedEdgesTx(ctx context.Context, tx *sql.Tx, paths []
 	if !ok {
 		return errors.New("store_sqlite: invalid replacement paths")
 	}
-	return s.replaceEdgesTx(ctx, tx, paths, `file_key IN (SELECT key FROM edge_paths WHERE text IN (SELECT value FROM json_each(?))) AND view_gen = ?
-   AND from_key NOT IN (SELECT key FROM symbol_ids WHERE text IN (`+ownNodes+`))`,
+	return s.replaceEdgesTx(ctx, tx, paths, detachedEdges(ownNodes),
 		append([]any{pathsJSON, s.viewGen}, ownArgs...), func(key sqliteReindexKey) bool {
 			return graph.IsDataflowKind(graph.EdgeKind(key.kind)) || graph.DetachedEdgeSource(key.fromID)
 		}, next, kept)
 }
 
-func (s *Store) replaceEdgesTx(ctx context.Context, tx *sql.Tx, paths []string, where string, whereArgs []any, wanted func(sqliteReindexKey) bool, next []*graph.Edge, kept *replacedRows) error {
-	rows, err := tx.QueryContext(ctx, `SELECT id, `+edgeIdentityTexts+`, confidence, confidence_label, origin, tier, cross_repo,
-       meta, resolve_terminal, resolve_terminal_reason, semantic_source FROM edges WHERE `+where, whereArgs...)
+// detachedEdges selects the edges recorded in files whose source is none of ownNodes.
+func detachedEdges(ownNodes string) string {
+	return edgesByFileHint + `
+ WHERE file_key IN (SELECT key FROM edge_paths WHERE text IN (SELECT value FROM json_each(?))) AND view_gen = ?
+   AND from_key NOT IN (SELECT key FROM symbol_ids WHERE text IN (` + ownNodes + `))`
+}
+
+// replacedEdgesSQL reads the stored edges that which, the rest of the statement, selects.
+func replacedEdgesSQL(which string) string {
+	return `SELECT id, ` + edgeIdentityTexts + `, confidence, confidence_label, origin, tier, cross_repo,
+       meta, resolve_terminal, resolve_terminal_reason, semantic_source FROM edges` + which
+}
+
+func (s *Store) replaceEdgesTx(ctx context.Context, tx *sql.Tx, paths []string, which string, whichArgs []any, wanted func(sqliteReindexKey) bool, next []*graph.Edge, kept *replacedRows) error {
+	rows, err := readIndexed(replacedEdgesSQL(which), func(query string) (*sql.Rows, error) {
+		return tx.QueryContext(ctx, query, whichArgs...)
+	})
 	if err != nil {
 		return err
 	}

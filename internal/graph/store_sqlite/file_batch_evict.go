@@ -826,6 +826,14 @@ WHERE view_gen = ? AND kind = ?
 	return plan, nil
 }
 
+// evictedOwnerEdgesDeleteSQL deletes the owner edges of a list of contracts that
+// evicted files record.
+const evictedOwnerEdgesDeleteSQL = `
+DELETE FROM edges` + edgesByToHint + `
+WHERE to_key IN (SELECT key FROM symbol_ids WHERE text IN (SELECT CAST(value AS TEXT) FROM json_each(?)))
+  AND file_key IN (SELECT key FROM edge_paths WHERE text IN (SELECT CAST(value AS TEXT) FROM json_each(?)))
+  AND view_gen = ? AND kind IN (?, ?, ?)`
+
 func (s *Store) applyContractFileEvictionTx(tx *sql.Tx, plan contractFileEvictionPlan) (nodesChanged, edgesRemoved int, err error) {
 	if plan.affectedJSON == "" {
 		return 0, 0, nil
@@ -842,12 +850,10 @@ func (s *Store) applyContractFileEvictionTx(tx *sql.Tx, plan contractFileEvictio
 	// A retained canonical used to be deleted wholesale. Retire its removed
 	// file's incident owner rows even when their symbolic source survives.
 	// Do not discover unrelated FilePath-only edges outside affectedJSON.
-	result, err := countEdgeWrite(tx.Exec(`DELETE FROM edges
-WHERE to_key IN (SELECT key FROM symbol_ids WHERE text IN (SELECT CAST(value AS TEXT) FROM json_each(?)))
-  AND file_key IN (SELECT key FROM edge_paths WHERE text IN (SELECT CAST(value AS TEXT) FROM json_each(?)))
-  AND view_gen = ? AND kind IN (?, ?, ?)`,
-		plan.affectedJSON, plan.filesJSON, s.viewGen,
-		string(graph.EdgeProvides), string(graph.EdgeConsumes), string(graph.EdgeHandlesRoute)))
+	result, err := countEdgeWrite(readIndexed(evictedOwnerEdgesDeleteSQL, func(query string) (sql.Result, error) {
+		return tx.Exec(query, plan.affectedJSON, plan.filesJSON, s.viewGen,
+			string(graph.EdgeProvides), string(graph.EdgeConsumes), string(graph.EdgeHandlesRoute))
+	}))
 	if err != nil {
 		return 0, 0, err
 	}
