@@ -65,3 +65,13 @@ func TestFoldComparisonSeesAChangedShape(t *testing.T) {
 	require.Equal(t, renderFoldNode(node("Pattern")), renderFoldNode(node("Pattern")))
 	require.NotEqual(t, renderFoldNode(node("Pattern")), renderFoldNode(node("Query")))
 }
+
+func TestFoldComparisonSeesChangedEdgeMetadata(t *testing.T) {
+	edge := func(field string) *graph.Edge {
+		return &graph.Edge{From: "repo/api.go::register", To: "repo/api.go::itemRequest", Meta: map[string]any{
+			"shape": &contracts.Shape{Kind: "struct", Fields: []contracts.ShapeField{{Name: field, Type: "string"}}},
+		}}
+	}
+	require.Equal(t, renderFoldEdge(edge("Pattern")), renderFoldEdge(edge("Pattern")))
+	require.NotEqual(t, renderFoldEdge(edge("Pattern")), renderFoldEdge(edge("Query")))
+}
