@@ -13,11 +13,18 @@ import (
 // of it to find one kind. Entries of one kind are in edge id order.
 const edgesByKindHint = ` INDEXED BY ` + edgesByKindIndexName
 
+// edgesByToHint names the index that finds edges by target, in the statements of
+// a save that need no column outside edges_by_from_line_kind. That index holds the
+// whole identity of an edge, so after the statistics were measured in a small store
+// the planner reads every edge of the generation there, however large the store has
+// grown.
+const edgesByToHint = ` INDEXED BY edges_by_to`
+
 var edgeIndexHint = regexp.MustCompile(` INDEXED BY edges_by_\w+`)
 
-// readIndexed runs a read whose query names indexes of edges. A cold bulk window
-// drops most of them, and naming a missing one fails the statement: the read then
-// runs with no index of edges named.
+// readIndexed runs a statement that names indexes of edges. A cold bulk window
+// drops most of them, and naming a missing one fails the statement before it
+// starts: it then runs with no index of edges named.
 func readIndexed[T any](query string, read func(query string) (T, error)) (T, error) {
 	out, err := read(query)
 	if isNoSuchIndexErr(err) {

@@ -393,7 +393,7 @@ WHERE file_path IN (SELECT file_path FROM nodes WHERE id IN
 		if replacing && column == "from_key" {
 			continue
 		}
-		query, args := `DELETE FROM edges WHERE `+column+` IN (`+scopedKeys+`)`+edgeScope, edgeArgs
+		query, args := incidentEdgesDeleteSQL(column, scopedKeys, edgeScope), edgeArgs
 		if column == "to_key" && keepJSON != "" {
 			// A kept edge's source survives, so only the incoming delete
 			// could reach it.
@@ -409,7 +409,9 @@ WHERE file_path IN (SELECT file_path FROM nodes WHERE id IN
 			query += ` AND from_key NOT IN (` + scopedKeys + `)`
 			args = append(append([]any(nil), args...), nodeArgs...)
 		}
-		result, err := countEdgeWrite(tx.ExecContext(ctx, query, args...))
+		result, err := countEdgeWrite(readIndexed(query, func(query string) (sql.Result, error) {
+			return tx.ExecContext(ctx, query, args...)
+		}))
 		if err != nil {
 			return done, err
 		}
@@ -847,6 +849,17 @@ WHERE to_key IN (SELECT key FROM symbol_ids WHERE text IN (SELECT CAST(value AS 
 	}
 	count, err := result.RowsAffected()
 	return nodesChanged, int(count), err
+}
+
+// incidentEdgesDeleteSQL deletes the edges whose column is one of the keys a
+// subquery selects. scope is the condition on the generation. Without one a whole
+// repository goes, from every generation: the planner then chooses the index.
+func incidentEdgesDeleteSQL(column, keys, scope string) string {
+	hint := ""
+	if column == "to_key" && scope != "" {
+		hint = edgesByToHint
+	}
+	return `DELETE FROM edges` + hint + ` WHERE ` + column + ` IN (` + keys + `)` + scope
 }
 
 // Keep the two indexed legs separate: a path frontier and a primary-key ID

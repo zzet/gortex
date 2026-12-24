@@ -635,7 +635,7 @@ type contextQuerier interface {
 }
 
 // pinGenerationKeyStats writes the generationKeyStats rows that are missing,
-// corrects the measured ones (measuredKeyStat), and reloads the connection's
+// corrects the measured ones of edges (measuredKeyStat), and reloads the connection's
 // statistics if it wrote any. A later ANALYZE of the same index replaces its
 // row. Dropping an index, or analysing it while its table is empty, deletes the
 // row, so this runs at Open (before any read pool opens), after a bulk load or
@@ -647,6 +647,9 @@ func pinGenerationKeyStats(ctx context.Context, db contextQuerier) error {
 		write, stat, measured := `INSERT INTO sqlite_stat1(stat, tbl, idx) VALUES(?, ?, ?)`, key.stat, ""
 		err := db.QueryRowContext(ctx, `SELECT stat FROM sqlite_stat1 WHERE tbl = ? AND idx = ?`, key.table, key.index).Scan(&measured)
 		if err == nil {
+			if key.table != "edges" {
+				continue // raising nodes_by_name would cost whole-generation reads the index that covers them
+			}
 			write, stat = `UPDATE sqlite_stat1 SET stat = ? WHERE tbl = ? AND idx = ?`, measuredKeyStat(measured, key.stat)
 		} else if !errors.Is(err, sql.ErrNoRows) {
 			return err
