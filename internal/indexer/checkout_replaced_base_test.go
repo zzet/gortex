@@ -26,6 +26,17 @@ func commitMain(t *testing.T, f *committedBaseFixture, message string) int64 {
 	return f.publishBase(t)
 }
 
+// moveMainOn gives main 40 more files, so that a small branch that has merged
+// them is much closer to the base this publishes than to the one before.
+func moveMainOn(t *testing.T, f *committedBaseFixture) int64 {
+	t.Helper()
+	for i := range 40 {
+		builderWriteFile(t, f.primary, fmt.Sprintf("Main%03d.go", i),
+			fmt.Sprintf("package fixture\n\nfunc Main%03d() {\n\tHelper()\n}\n", i))
+	}
+	return commitMain(t, f, "main moves")
+}
+
 func (b *nextCommitCheckout) mergeMain(t *testing.T) string {
 	t.Helper()
 	builderGit(t, b.root, "merge", "-q", "--no-edit", builderGit(t, b.f.primary, "rev-parse", "HEAD"))
@@ -243,11 +254,7 @@ func TestUnknownCompletenessKeepsTheReplacedBase(t *testing.T) {
 				b.commit(t, "the next commit")
 				b.build(t)
 			}
-			for i := range 40 {
-				builderWriteFile(t, f.primary, fmt.Sprintf("Main%03d.go", i),
-					fmt.Sprintf("package fixture\n\nfunc Main%03d() {\n\tHelper()\n}\n", i))
-			}
-			current := commitMain(t, f, "main moves")
+			current := moveMainOn(t, f)
 			b.mergeMain(t)
 
 			primary, err := b.c.primaryBase(t.Context())
@@ -317,5 +324,158 @@ func renameProducer(t *testing.T, f *committedBaseFixture, id int64, from, to st
 	}
 	if n, err := result.RowsAffected(); err != nil || n != 1 {
 		t.Fatalf("renamed %d rows of generation %d, want 1 (err %v)", n, id, err)
+	}
+}
+
+// A commit from before a merge keeps its layer over the base the branch has
+// left. Going back to it, and forward again, builds nothing.
+func TestReturningToACommitFromBeforeTheMergeBuildsNothing(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		// restart loses the coordinator's memory of its layers before each move.
+		restart bool
+		// crowded pushes the layers out of the bounded scan of the family.
+		crowded bool
+	}{
+		{name: "same process"},
+		{name: "after a restart", restart: true},
+		{name: "in a busy family", restart: true, crowded: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b, commits, layers := mergedMainCheckout(t)
+			f, replaced := b.f, layers[0].BaseGenerationID
+			if tc.crowded {
+				crowdCommitLayers(t, f)
+			}
+			// The first two commits are from before the merge, one over the old
+			// base and one over the first commit's layer.
+			for _, target := range []int{1, 2, 0, 3, 1} {
+				b.moveTo(t, commits[target])
+				if tc.restart {
+					b.reopen(t)
+				}
+				out, row := b.settle(t)
+				if out.CommitBuilt || row.GenerationID != layers[target].GenerationID {
+					t.Errorf("commit %d is served by %d over %d (built %t), want its layer %d", target+1,
+						row.GenerationID, row.BaseGenerationID, out.CommitBuilt, layers[target].GenerationID)
+				}
+				// A layer directly on the current base needs no pin.
+				want := []int64{replaced, replaced, 0, layers[2].BaseGenerationID}[target]
+				if got := b.c.PinnedBaseGeneration(); got != want {
+					t.Errorf("commit %d reports pin %d, want %d", target+1, got, want)
+				}
+			}
+			if t.Failed() {
+				return
+			}
+			assertViewIsItsOwnTree(t, f, b.c.checkoutID, b.root)
+			if out, _ := b.settle(t); out.CommitBuilt || out.DirtyBuilt || out.Recomposed {
+				t.Fatalf("the checkout did not settle: %+v", out)
+			}
+		})
+	}
+}
+
+// A base that a sweep wants back is not taken up again for an old layer on it.
+func TestReturningToAnOldCommitLeavesAReleasedBaseAlone(t *testing.T) {
+	b, commits, layers := mergedMainCheckout(t)
+	b.c.RequestBaseRelease(layers[0].BaseGenerationID, "the sweep wants the base back")
+	b.moveTo(t, commits[0])
+	if row := b.build(t); row.BaseGenerationID != layers[2].BaseGenerationID || b.c.PinnedBaseGeneration() != 0 {
+		t.Fatalf("built over %d with pin %d, want the current base %d",
+			row.BaseGenerationID, b.c.PinnedBaseGeneration(), layers[2].BaseGenerationID)
+	}
+	assertViewIsItsOwnTree(t, b.f, b.c.checkoutID, b.root)
+}
+
+// A layer that another checkout still has over a replaced base is no reason to
+// take that base up: only the checkout's own layers show that it was there.
+func TestACheckoutLeavesABaseItWasNeverOnAlone(t *testing.T) {
+	f := newCommittedBaseFixture(t)
+	b := newNextCommitCheckout(t, f, "alpha")
+	b.write(t, "Branch", 0, 3, "Helper()")
+	branch := b.commit(t, "a branch")
+	b.build(t)
+	current := moveMainOn(t, f)
+
+	late := newNextCommitCheckout(t, f, "late")
+	late.moveTo(t, branch)
+	if row := late.build(t); row.BaseGenerationID != current || late.c.PinnedBaseGeneration() != 0 {
+		t.Fatalf("built over %d with pin %d, want the current base %d",
+			row.BaseGenerationID, late.c.PinnedBaseGeneration(), current)
+	}
+	assertViewIsItsOwnTree(t, f, late.c.checkoutID, late.root)
+}
+
+// Another checkout's whole layer of the commit serves a checkout on a replaced
+// base too, even if that base is closer to the commit than the current one.
+func TestAWholeLayerOverTheNewBaseServesACheckoutOnTheOldOne(t *testing.T) {
+	f := newCommittedBaseFixture(t)
+	b := newNextCommitCheckout(t, f, "alpha")
+	b.write(t, "Branch", 0, 3, "Helper()")
+	b.commit(t, "a branch")
+	replaced := b.build(t).BaseGenerationID
+	current := moveMainOn(t, f)
+
+	b.write(t, "Next", 0, 1, "Branch000()")
+	next := b.commit(t, "the next commit")
+	sibling := newNextCommitCheckout(t, f, "sibling")
+	sibling.moveTo(t, next)
+	built := sibling.build(t)
+	if built.BaseGenerationID != current || current == replaced {
+		t.Fatalf("the sibling built over %d, want the current base %d", built.BaseGenerationID, current)
+	}
+	out, row := b.settle(t)
+	if out.CommitBuilt || row.GenerationID != built.GenerationID || b.c.PinnedBaseGeneration() != 0 {
+		t.Fatalf("the commit is served by %d (built %t) with pin %d, want the sibling's layer %d",
+			row.GenerationID, out.CommitBuilt, b.c.PinnedBaseGeneration(), built.GenerationID)
+	}
+	assertViewIsItsOwnTree(t, f, b.c.checkoutID, b.root)
+}
+
+// mergedMainCheckout builds four commits of one branch: two over the family's
+// first base, the merge of a main that has moved on, and one after it. The
+// merge moves the checkout to the new base.
+func mergedMainCheckout(t *testing.T) (b *nextCommitCheckout, commits []string, layers []store_sqlite.ViewGeneration) {
+	t.Helper()
+	f := newCommittedBaseFixture(t)
+	b = newNextCommitCheckout(t, f, "alpha")
+	add := func(commit string) {
+		commits, layers = append(commits, commit), append(layers, b.build(t))
+	}
+	b.write(t, "Branch", 0, 20, "Helper()")
+	add(b.commit(t, "a branch"))
+	b.write(t, "Next", 0, 1, "Branch000()")
+	add(b.commit(t, "the next commit"))
+	current := moveMainOn(t, f)
+	add(b.mergeMain(t))
+	b.write(t, "After", 0, 1, "Next000()")
+	add(b.commit(t, "after the merge"))
+	for i, want := range []int64{layers[0].BaseGenerationID, layers[0].GenerationID, current, layers[2].GenerationID} {
+		if layers[i].BaseGenerationID != want || want == current && layers[0].BaseGenerationID == current {
+			t.Fatalf("commit %d was built over %d, want %d", i+1, layers[i].BaseGenerationID, want)
+		}
+	}
+	return b, commits, layers
+}
+
+// crowdCommitLayers gives another checkout so many newer layers that none of
+// the family's real ones is left in the bounded scan.
+func crowdCommitLayers(t *testing.T, f *committedBaseFixture) {
+	t.Helper()
+	busy, _ := f.pinDependent(t, "busy")
+	for i := range maxSharedCommitLayerCandidates + 1 {
+		id, err := f.catalog.CreateViewGeneration(t.Context(), store_sqlite.ViewGeneration{
+			OwnerKind: checkoutLayerOwnerKind, GraphID: f.graphID,
+			LayerID: fmt.Sprintf("noise-%d", i), CheckoutID: busy.checkoutID,
+			GenerationKind: CommitLayerGenerationKind, TreeOID: fmt.Sprintf("%040x", i+1),
+			ConfigHash: "unrelated", State: store_sqlite.ViewGenerationBuilding, CreatedAt: int64(i + 1),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := f.catalog.PublishViewGeneration(t.Context(), id, int64(i+1)); err != nil {
+			t.Fatal(err)
+		}
 	}
 }

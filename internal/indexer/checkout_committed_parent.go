@@ -193,7 +193,15 @@ func (c *CheckoutCoordinator) searchCommitBase(ctx context.Context, search commi
 		return direct
 	}
 	lacksConfig := sync.OnceValues(func() (bool, error) { return treeLacksExtendedConfig(ctx, c.root, targetTree) })
-	base, ok, err := c.exactCommitLayer(ctx, search.primary, targetTree, lacksConfig, anchor.generationID, held.pinAnchor)
+	dedicated := []int64{anchor.generationID, held.pinAnchor}
+	if search.mayLeave {
+		dedicated = append(dedicated, search.primary.generationID)
+	}
+	left, err := c.leftBases(ctx, search.primary, targetTree)
+	if err != nil {
+		return undecided
+	}
+	base, ok, err := c.exactCommitLayer(ctx, search.primary, targetTree, lacksConfig, append(dedicated, left...)...)
 	if err != nil {
 		return undecided
 	}
@@ -427,6 +435,26 @@ func (c *CheckoutCoordinator) exactCommitLayer(
 		found, best = base, rank
 	}
 	return found, best < 2*len(dedicated), nil
+}
+
+// leftBases lists the replaced dedicated bases beneath this checkout's own stored
+// layers of targetTree, so that a commit from before a merge of main is not
+// indexed again once the merge has moved the checkout to the current base. They
+// come from the catalog: a coordinator only remembers the base it is on now. A
+// base that a sweep has asked for back is not among them.
+func (c *CheckoutCoordinator) leftBases(ctx context.Context, primary primaryBase, targetTree string) ([]int64, error) {
+	rows, err := c.commitLayersOfTree(ctx, primary.graphID, targetTree)
+	var left []int64
+	for _, row := range rows {
+		if row.CheckoutID != c.checkoutID {
+			continue
+		}
+		base, ok, err := c.validatedPinnedCommitBaseFor(ctx, primary, row.GenerationID)
+		if err == nil && ok && base.retirementAnchor() != primary.generationID {
+			left = append(left, base.retirementAnchor())
+		}
+	}
+	return left, err
 }
 
 // commitLayersOfTree lists the stored commit layers of one tree, newest first,
