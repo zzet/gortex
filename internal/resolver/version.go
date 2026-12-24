@@ -96,6 +96,8 @@ import (
 // folder carries no origin, so answers show it instead of hiding it. The same
 // goes for C and C++ if one other file of the folder declares them all.
 // Taking a guessed call back keeps another call's link in the same row.
+// Go imports in a module with replace directives or a go.work bind only to the
+// package they name, not to a folder sharing the last path segment.
 const ResolutionSemanticsVersion = 27
 
 // resolverVersionDomain versions the ENCODING below, not the contract. Two
