@@ -286,21 +286,71 @@ func TestStacktrace() {
 		}
 	}
 	require.NotEmpty(t, target, "the call must be linked to one of the two functions")
+	assertOpenCallerVisible(t, g, target, inSameFile[target], caller)
+}
+
+// assertOpenCallerVisible checks that the default answers list the confirmed
+// caller of target first and then the one whose link leaves the version open.
+func assertOpenCallerVisible(t *testing.T, g graph.Store, target, confirmed, open string) {
+	t.Helper()
 	srv := adaptiveServer(t, g)
 	for _, tool := range []string{"find_usages", "get_callers"} {
 		resp := decodeJSONResult(t, callTool(t, srv, tool, map[string]any{
 			"id": target, "limit": 0, "max_bytes": 0,
 		}))
 		rows := edgeRowsOf(t, resp)
-		assert.Equal(t, []string{inSameFile[target], caller}, edgeFromOrder(rows), tool)
+		assert.Equal(t, []string{confirmed, open}, edgeFromOrder(rows), tool)
 		if len(rows) == 2 {
-			assert.Equal(t, graph.OriginASTResolved, rows[0]["origin"], "%s: the caller in the same file is confirmed", tool)
+			assert.Equal(t, graph.OriginASTResolved, rows[0]["origin"], "%s: the first caller is confirmed", tool)
 			assert.EqualValues(t, true, rows[1]["origin_unstamped"], "%s: the other caller is marked as open", tool)
 		}
 		for _, key := range []string{"heuristic_suppressed", "text_matched_suppressed"} {
 			assert.Zero(t, resp[key], "%s: %s", tool, key)
 		}
 	}
+}
+
+// A header can hold a C++ function twice, here for two builds. A caller in
+// another file of its folder must stay in the default answer beside a
+// confirmed one, whichever of the two functions the call was linked to.
+func TestFindUsages_CppNameRepeatedInOneHeaderStaysVisible(t *testing.T) {
+	g := graph.New()
+	ext := languages.NewCppExtractor()
+	for _, file := range [][2]string{
+		{"lib/base.h", `#ifdef USE_FAST
+inline bool fast() { return true; }
+#else
+inline bool fast() { return false; }
+#endif
+`},
+		{"lib/format.cc", `#include "base.h"
+
+int width() { return fast() ? 1 : 2; }
+`},
+	} {
+		res, err := ext.Extract(file[0], []byte(file[1]))
+		require.NoError(t, err, "cpp extract %s", file[0])
+		g.AddBatch(res.Nodes, res.Edges)
+		if res.Tree != nil {
+			res.Tree.Release()
+		}
+	}
+	resolver.New(g).ResolveAll()
+
+	const caller = "lib/format.cc::width"
+	target := ""
+	for _, e := range g.GetOutEdges(caller) {
+		if n := g.GetNode(e.To); n != nil && n.Name == "fast" && e.Kind == graph.EdgeCalls {
+			target = e.To
+		}
+	}
+	require.NotEmpty(t, target, "the call must be linked to one of the two functions")
+	confirmed := addCallerNode(g, "app/main.cc::main", "app/main.cc", 3)
+	g.AddBatch(nil, []*graph.Edge{{
+		From: confirmed.ID, To: target, Kind: graph.EdgeCalls, FilePath: confirmed.FilePath, Line: 4,
+		Origin: graph.OriginASTResolved, Confidence: 0.9,
+	}})
+	assertOpenCallerVisible(t, g, target, confirmed.ID, caller)
 }
 
 func rustProducerGraph(t *testing.T, files map[string]string) graph.Store {
