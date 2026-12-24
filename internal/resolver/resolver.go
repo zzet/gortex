@@ -7020,6 +7020,7 @@ func (r *Resolver) resolveMethodCall(e *graph.Edge, methodName string, stats *Re
 
 	callerDir := r.dirFor(e.FilePath)
 	receiverType := edgeReceiverType(e)
+	typeHasMethod := false
 
 	// If we have a type hint, try exact type match first. These passes scan
 	// the UNFILTERED candidate set: a receiver typed as T binds to T's method
@@ -7054,6 +7055,7 @@ func (r *Resolver) resolveMethodCall(e *graph.Edge, methodName string, stats *Re
 		var exact *graph.Node
 		for _, c := range rawCandidates {
 			if c.Kind == graph.KindMethod && nodeReceiverType(c) == receiverType {
+				typeHasMethod = true
 				if exact != nil && exact.ID != c.ID {
 					exact = nil
 					break
@@ -7232,10 +7234,14 @@ func (r *Resolver) resolveMethodCall(e *graph.Edge, methodName string, stats *Re
 		}
 	}
 
+	receiverIsInterface := methodCount > 1 && r.receiverIsInterface(e, receiverType)
+
 	// Without receiver evidence, more than one reachable method is ambiguous.
 	// Preserve the unresolved placeholder instead of inventing a caller for an
-	// arbitrary same-named method.
-	if receiverType == "" && methodCount > 1 {
+	// arbitrary same-named method. A receiver type is only evidence when it
+	// declares a method of this name or is an interface the candidates may
+	// implement. A library type is neither.
+	if methodCount > 1 && !typeHasMethod && !receiverIsInterface {
 		stats.Unresolved++
 		return
 	}
@@ -7246,7 +7252,7 @@ func (r *Resolver) resolveMethodCall(e *graph.Edge, methodName string, stats *Re
 	// so downstream consumers don't treat the picked target as
 	// definitive. Done before the locality picks so it applies whether
 	// the chosen target lands in the same-dir or any-dir bucket.
-	if methodCount > 1 && r.receiverIsInterface(e, receiverType) {
+	if receiverIsInterface {
 		if e.Meta == nil {
 			e.Meta = map[string]any{}
 		}
