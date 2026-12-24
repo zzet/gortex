@@ -7,6 +7,7 @@ import (
 	"io"
 	"path"
 	"reflect"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -409,6 +410,9 @@ type BuildReport struct {
 	// cloneFollowupComplete is set only after the composed-corpus clone
 	// projection was written successfully by a working-tree follow-up.
 	cloneFollowupComplete bool
+	// goTypecheckMissing is set on a follow-up that carries Go code and ran no
+	// type checker for it.
+	goTypecheckMissing bool
 
 	// PrepublishIO is the pre-publish check's CPU, major faults and store
 	// reads and writes (storeWaitMillis), for the build's log line.
@@ -3622,6 +3626,7 @@ func (b *SparseGenerationBuilder) declareProducers(
 	if declaresText {
 		rows = append(rows, text)
 	}
+	report.goTypecheckMissing = req.followup && !slices.Contains(report.Enrichment.Ran, "go") && carriesGo(handle, req.RepoPrefix)
 	if semanticRow, ok := b.semanticProducerRow(req, report); ok {
 		rows = append(rows, semanticRow)
 	}
@@ -3811,6 +3816,14 @@ func enrichmentReason(out EnrichmentOutcome) string {
 		return out.Reason
 	}
 	return "no provider covered its languages"
+}
+
+// carriesGo reports whether the generation holds Go code, also where the
+// enrichment census leaves it out (too few symbols, generated or fixture files).
+func carriesGo(handle *store_sqlite.Store, repoPrefix string) bool {
+	return slices.ContainsFunc(graph.ReadRepoLanguageFileCounts(handle, []string{repoPrefix}), func(row graph.RepoLanguageFileCount) bool {
+		return row.Language == "go" && row.Count > 0
+	})
 }
 
 // enrichesWorkingCopy reports whether a generation describes a working copy a
@@ -4013,9 +4026,10 @@ func (s *fileSetSource) Walk(ctx context.Context, fn func(source.FileMeta) error
 //
 // A working-tree build that deferred its enrichment owes it to the follow-up
 // (incomplete, with the token); the follow-up, and a build whose enrichment
-// ran inline, declare it complete for the paths they cover. A committed
-// tree's build declares what its own stage did, or, on a dedicated base's
-// copy route, what the corpus it copied carried.
+// ran inline, declare it complete for the paths they cover, unless the
+// follow-up carries Go code and ran no type checker for it. A committed tree's
+// build declares what its own stage did, or, on a dedicated base's copy route,
+// what the corpus it copied carried.
 func (b *SparseGenerationBuilder) semanticProducerRow(req BuildRequest, report *BuildReport) (store_sqlite.ProducerCompleteness, bool) {
 	incomplete := func(reason string) (store_sqlite.ProducerCompleteness, bool) {
 		return store_sqlite.ProducerCompleteness{
@@ -4049,6 +4063,8 @@ func (b *SparseGenerationBuilder) semanticProducerRow(req BuildRequest, report *
 		return incomplete(req.committedTypes.reason)
 	case req.deferEnrichment:
 		return incomplete(graphview.ReasonDeferredToFollowup)
+	case report.goTypecheckMissing:
+		return incomplete(graphview.ReasonGoTypecheckNotRun)
 	case req.followup || len(report.Enrichment.Ran) > 0:
 		return complete, true
 	case !report.Enrichment.Requested:

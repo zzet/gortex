@@ -4,7 +4,9 @@ package indexer
 
 import (
 	"fmt"
+	"os"
 	"path"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -77,6 +79,9 @@ func TestChainFoldKeepsSemanticCompletenessAndDebt(t *testing.T) {
 	lasting := func(paths ...string) layer {
 		return layer{replaces: paths, state: store_sqlite.ProducerStateIncomplete, reason: "the build ran no type checker's stage"}
 	}
+	unchecked := func(paths ...string) layer {
+		return layer{replaces: paths, state: store_sqlite.ProducerStateIncomplete, reason: graphview.ReasonGoTypecheckNotRun}
+	}
 	f, c, _ := semanticChainFixtureProduct(t, kindParityTree())
 	coordinatorReconcile(t, c)
 	commit, found := f.generation(f.route().CommitGenerationID)
@@ -128,6 +133,11 @@ func TestChainFoldKeepsSemanticCompletenessAndDebt(t *testing.T) {
 		{name: "a lasting reason above a paid debt", layers: []layer{deferred(a), complete(a), lasting(b)}, state: graphview.StateIncomplete},
 		{name: "a lasting reason above a deleted debt", layers: []layer{deferred(a), {deletes: []string{a}, state: store_sqlite.ProducerStateComplete}, lasting(b)},
 			state: graphview.StateIncomplete},
+		{name: "a follow-up without a type checker", layers: []layer{deferred(a), unchecked(a)}, state: graphview.StateIncomplete},
+		{name: "a follow-up without a type checker, then a checked edit", layers: []layer{deferred(a), unchecked(a), complete(a)},
+			state: graphview.StateComplete},
+		{name: "a new debt above a follow-up without a type checker", layers: []layer{deferred(a), unchecked(a), deferred(b)},
+			state: graphview.StateIncomplete, owed: []string{b}, folded: []string{a, b}},
 	} {
 		for name, copy := range map[string]chainCopier{"one-shot": c.copyChainAtOnce, "stepped": c.copyChainInline()} {
 			t.Run(tc.name+"/"+name, func(t *testing.T) {
@@ -282,4 +292,66 @@ func TestChainFoldKeepsDebtUnderALastingGap(t *testing.T) {
 			})
 		}
 	}
+}
+
+// A follow-up that ran no type checker doesn't vouch for the Go files it
+// carries, among them the lasting gap a fold put in its debt: the view stays
+// incomplete. It isn't tried again either, and a later edit of the files that
+// is type-checked completes them.
+func TestFollowupWithoutTypeCheckerStaysIncomplete(t *testing.T) {
+	t.Setenv("GORTEX_ENRICHMENT_FOLLOWUP", "off")
+	foldAtAnyDepth(t, true)
+	f, c, mgr := semanticChainFixtureProduct(t, kindParityTree())
+	coordinatorReconcile(t, c)
+	c.noteBuildMotion() // the edit after it defers its type check
+	applyKindParityEdit(t, f.worktree, kindParityEdits()[0])
+	coordinatorReconcile(t, c)
+
+	c = f.inertCoordinator(t, CheckoutCoordinatorConfig{Builder: c.builder})
+	c.followup.quiet, c.compaction.quiet = -1, -1
+	c.followup.manual.Store(true)
+	const gap = "prod/sib_a.go"
+	source, err := os.ReadFile(filepath.Join(f.worktree, filepath.FromSlash(gap)))
+	require.NoError(t, err)
+	t.Setenv("GORTEX_ENRICH_MIN_NODES", "1000000") // no file is worth a type check
+	applyKindParityEdit(t, f.worktree, kindParityEdit{write: map[string]string{gap: string(source) + "\n// Reworded.\n"}})
+	coordinatorReconcile(t, c)
+	foldRoutedChain(t, f, c)
+	require.Contains(t, readFold(t, f, c).owed[graphview.CapSemantic], builderRepoPrefix+"/"+gap)
+
+	require.Equal(t, followupLanded, c.runEnrichmentFollowup(t.Context()))
+	left := readFold(t, f, c)
+	require.Equal(t, graphview.StateIncomplete, left.view.State(graphview.CapSemantic))
+	require.Empty(t, left.owed)
+	require.Equal(t, followupNotNeeded, c.runEnrichmentFollowup(t.Context()))
+
+	t.Setenv("GORTEX_ENRICH_MIN_NODES", "")
+	again := map[string]string{gap: string(source) + "\n// Reworded again.\n"}
+	for p, body := range kindParityEdits()[0].write {
+		again[p] = body + "\n// Reworded.\n"
+	}
+	applyKindParityEdit(t, f.worktree, kindParityEdit{write: again})
+	coordinatorReconcile(t, c)
+	require.Equal(t, graphview.StateComplete, readFold(t, f, c).view.State(graphview.CapSemantic))
+	view := chainMaterialize(t, f)
+	defer view.Close()
+	kindParityCheckIndexed(t, "the edit after it", f.worktree, view.Reader, nil,
+		func() graph.Reader { return nil }, builderIndexSemantic(mgr))
+}
+
+// A follow-up over files without Go code has nothing to type-check: it
+// completes their debt.
+func TestFollowupWithoutGoCodeIsComplete(t *testing.T) {
+	t.Setenv("GORTEX_ENRICHMENT_FOLLOWUP", "on")
+	f, c, _ := semanticChainFixtureProduct(t, kindParityTree())
+	c.followup.quiet = -1
+	c.followup.manual.Store(true)
+	coordinatorReconcile(t, c)
+	applyKindParityEdit(t, f.worktree, kindParityEdit{write: map[string]string{"README.md": "# Title\n\nWords.\n"}})
+	coordinatorReconcile(t, c)
+	require.NotEmpty(t, readFold(t, f, c).owed[graphview.CapSemantic])
+	require.Equal(t, followupLanded, c.runEnrichmentFollowup(t.Context()))
+	done := readFold(t, f, c)
+	require.Empty(t, done.owed)
+	require.Equal(t, graphview.StateComplete, done.view.State(graphview.CapSemantic))
 }

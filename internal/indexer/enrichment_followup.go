@@ -150,7 +150,8 @@ type derivedDebtLayer struct {
 // derivedDebt is the debt of a routed chain, per producer, bottom-up:
 //
 //	debt[p] = debt[p] − deleted(g)   always (a removed file owes nothing)
-//	debt[p] = debt[p] − covered(g)   when g records p complete
+//	debt[p] = debt[p] − covered(g)   when g records p complete, or is a
+//	                                 follow-up that found no type checker
 //	debt[p] = debt[p] ∪ covered(g)   when g records p incomplete with the token
 //	debt[p] unchanged                otherwise (no row, or incomplete for good)
 //
@@ -171,7 +172,8 @@ func derivedDebt(layers []derivedDebtLayer) map[graphview.CapabilityID]DerivedDe
 				continue
 			}
 			switch {
-			case row.State == store_sqlite.ProducerStateComplete:
+			case row.State == store_sqlite.ProducerStateComplete,
+				row.State == store_sqlite.ProducerStateIncomplete && row.Reason == graphview.ReasonGoTypecheckNotRun:
 				for _, p := range g.covered {
 					delete(owed, p)
 				}

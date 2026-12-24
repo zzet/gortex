@@ -1398,25 +1398,27 @@ func (l *producerLayer) coveredPaths(handle *store_sqlite.Store) (map[string]str
 
 // RepairableByLayersAbove reports whether complete layers above row's
 // generation can make up for what it left out: the generation recorded the
-// producer incomplete with ReasonDeferredToFollowup. Contract rows never
-// qualify: only the acknowledgment of their exact work clears them. A view
-// applies this to its stack (followupSatisfied), and a chain fold to its
-// members (store_sqlite's repairedProducers), so that folding a chain does not
-// change what its view reads.
+// producer incomplete with ReasonDeferredToFollowup, or, as a follow-up without
+// a type checker, with ReasonGoTypecheckNotRun. Contract rows never qualify:
+// only the acknowledgment of their exact work clears them. A view applies this
+// to its stack (followupSatisfied), and a chain fold to its members
+// (store_sqlite's repairedProducers), so that folding a chain does not change
+// what its view reads.
 func RepairableByLayersAbove(row store_sqlite.ProducerCompleteness) bool {
 	return CapabilityID(row.Producer) != CapContracts &&
 		row.State == store_sqlite.ProducerStateIncomplete &&
-		row.Reason == ReasonDeferredToFollowup
+		(row.Reason == ReasonDeferredToFollowup || row.Reason == ReasonGoTypecheckNotRun)
 }
 
 // followupSatisfied is the landing rule for data left behind to the
 // post-publication follow-up. A generation that recorded a producer
-// incomplete with ReasonDeferredToFollowup is satisfied, for this view, when
-// generations above it in the same stack that record the producer complete
-// cover every path it replaces (its deletions owe nothing; a path removed
-// above owes nothing either). Nothing sealed is rewritten: a view whose stack
-// lacks the follow-up's layer still reads incomplete, and an older binary,
-// which does not apply this rule, reads incomplete too (the cautious side).
+// incomplete for a reason RepairableByLayersAbove accepts is satisfied, for
+// this view, when generations above it in the same stack that record the
+// producer complete cover every path it replaces (its deletions owe nothing; a
+// path removed above owes nothing either). Nothing sealed is rewritten: a view
+// whose stack lacks the follow-up's layer still reads incomplete, and an older
+// binary, which does not apply this rule, reads incomplete too (the cautious
+// side).
 func followupSatisfied(generations []*store_sqlite.Store, stack []producerLayer, index int, id CapabilityID) (bool, error) {
 	owed, err := stack[index].coveredPaths(generations[index])
 	if err != nil {
