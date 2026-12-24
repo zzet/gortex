@@ -1944,6 +1944,17 @@ func newWithdrawalPressureFixture(t *testing.T) (*commitResumeFixture, *sql.DB) 
 	return f, raw
 }
 
+// emptyLog copies the log into the database, so that the next build does not
+// lift it over its mark by itself.
+func emptyLog(t *testing.T, raw *sql.DB) {
+	t.Helper()
+	require.Eventually(t, func() bool {
+		var busy, frames, copied int
+		err := raw.QueryRow("PRAGMA wal_checkpoint(TRUNCATE)").Scan(&busy, &frames, &copied)
+		return err == nil && busy == 0
+	}, 10*time.Second, 50*time.Millisecond)
+}
+
 // pinnedLog is a log that is over its mark from the first slice of a withdrawal
 // on. A reader keeps it there until unpin. wroteOn gets the time of the next
 // slice. generation is the one that is built.
@@ -2229,6 +2240,8 @@ func TestTicketCommitBuildWaitsForTheLog(t *testing.T) {
 	t.Run("but the layer for uncommitted changes gives up", func(t *testing.T) {
 		f := start(t)
 		require.NoError(t, awaitCheckoutRefresh(t, f.refresh()).Err)
+		before := f.route()
+		emptyLog(t, f.raw)
 		// The changed ignore file rules out a delta, which withdraws nothing.
 		builderWriteFile(t, f.worktree, ".gitignore", "# nothing\n")
 		builderWriteFile(t, f.worktree, "core.go", "package fixture\nfunc Pivot(args ...string) int { return 3 }\n")
@@ -2244,10 +2257,11 @@ func TestTicketCommitBuildWaitsForTheLog(t *testing.T) {
 					continue
 				}
 				require.ErrorIs(t, out.Err, store_sqlite.ErrWarmupWALPressure)
+				require.NotNil(t, log, "the build filled the log by itself")
 				t.Logf("the build gave up %s after the log was full", time.Since(pinned))
 				require.Less(t, time.Since(pinned), 5*time.Second)
 				require.Empty(t, log.wroteOn)
-				require.Zero(t, f.route().DirtyGenerationID)
+				require.Equal(t, before.DirtyGenerationID, f.route().DirtyGenerationID)
 				return
 			case <-deadline:
 				t.Fatal("the build did not give up")
