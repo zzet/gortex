@@ -1627,16 +1627,11 @@ func (c *CheckoutCoordinator) cycle(ctx context.Context) (walPaused, notStarted 
 		ctx = context.Background()
 	}
 	// While this checkout's commit layer has to be built, the family's first
-	// committed base does not start its copy (NoteCommitLayer). The note ends
-	// with the cycle, unless the build waits for WAL headroom: a copy that
-	// starts in that pause fills the log again and takes the memory the next
-	// try needs.
-	waitsForWAL := false
-	defer func() {
-		if !waitsForWAL || c.commitLayerCurrent.Load() {
-			c.noteCommitLayer(false)
-		}
-	}()
+	// committed base does not start its copy (NoteCommitLayer). A checkout
+	// known to need a layer notes it first, above all before the preflight
+	// asks for the base. reportCheckoutCycle ends the note, or keeps it for
+	// the cycle that follows.
+	c.noteCommitLayer(!c.commitLayerCurrent.Load())
 	ctx, finishByteAttempt, admittedByteAttempt := c.beginByteMutationAttempt(ctx)
 	if !admittedByteAttempt {
 		c.deferByteDemandCycle()
@@ -1718,15 +1713,12 @@ func (c *CheckoutCoordinator) cycle(ctx context.Context) (walPaused, notStarted 
 		}
 	}
 
-	// A checkout known to need a commit layer notes it before the preflight,
-	// which is what asks for the base; the preflight then settles whether this
-	// cycle builds one.
-	c.noteCommitLayer(!c.commitLayerCurrent.Load())
 	preflight := c.settledWithoutBuild
 	if c.cyclePreflight != nil {
 		preflight = c.cyclePreflight
 	}
 	out, settled := preflight(preCtx)
+	// It may have found HEAD at a commit without a layer, or the layer built.
 	c.noteCommitLayer(!c.commitLayerCurrent.Load())
 	if settled {
 		out.cycleStarted = cycleStarted
@@ -2001,7 +1993,6 @@ func (c *CheckoutCoordinator) cycle(ctx context.Context) (walPaused, notStarted 
 			c.settleTreeMoveAborts()
 		}
 	}
-	waitsForWAL = walPaused || errors.Is(out.Err, store_sqlite.ErrWarmupWALPressure)
 	foreground = foreground || out.DirtyBuilt
 	c.notePublicationOutcome(out, time.Now())
 	out = byteMutationCycleOutcome(ctx, out)
