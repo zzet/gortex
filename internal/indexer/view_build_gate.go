@@ -205,6 +205,9 @@ type ViewBuildGate struct {
 	// activeSince and holder describe the active build (Stats).
 	activeSince time.Time
 	holder      *ViewBuildLaneHolder
+	// commitLayers are the commit layer builds running or waiting for the lane
+	// (NoteCommitLayer).
+	commitLayers map[*commitLayerNote]struct{}
 
 	// activePriority is the priority the active build was granted at.
 	// yield is the cooperative-preemption channel a background holder armed

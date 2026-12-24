@@ -38,6 +38,13 @@ type ClaimedDedicatedBaseRequest struct {
 	// request nor the store offers one, every build re-parses the committed
 	// tree exactly as it did before this route existed.
 	CopySource GenerationPayloadCopier
+
+	// CopyHeldBy names the checkouts whose commit layer is being built or
+	// waits for the build lane, and nothing once somebody waits for this base.
+	// The copy does not start while it names one: the two write for a long
+	// time and would keep interrupting each other, and publishing the base
+	// first would make that layer obsolete. nil never holds the copy.
+	CopyHeldBy func() []string
 }
 
 // generationZero names the mutable working-copy view every store carries.
@@ -129,6 +136,11 @@ type GenerationCopyCounts = store_sqlite.GenerationCopyCounts
 // claimedBaseCopyRetryLogCeiling. The fixed number of retries and the wait
 // limit are what keep a busy store from starving the build; the re-parse
 // writes in bounded batches and cannot be starved.
+//
+// Before all that, no copy starts while the family builds a commit layer
+// (request.CopyHeldBy). That wait is not an attempt. It holds nothing but the
+// reservation, and all such waits together take at most
+// claimedBaseCopyLayerWaitLimit; then the copy competes as described above.
 func (b *SparseGenerationBuilder) BuildClaimedDedicatedBase(ctx context.Context, request ClaimedDedicatedBaseRequest) (int64, BuildReport, error) {
 	generationID := request.Claim.GenerationID
 	retryBackoff := claimedBaseCopyRetryBackoff
@@ -139,11 +151,21 @@ func (b *SparseGenerationBuilder) BuildClaimedDedicatedBase(ctx context.Context,
 	if b != nil && b.copyRetryWaitLimit > 0 {
 		waitLeft = b.copyRetryWaitLimit
 	}
+	layerWaitLeft := claimedBaseCopyLayerWaitLimit
+	if b != nil && b.copyLayerWaitLimit > 0 {
+		layerWaitLeft = b.copyLayerWaitLimit
+	}
 	attempts := 0
 	var refused string
 	for {
-		attempts++
 		generation, report, err := b.buildClaimedDedicatedBase(ctx, request, "")
+		if errors.Is(err, errCopyHeldByCommitLayer) {
+			if err := b.awaitCommitLayers(ctx, &request, &layerWaitLeft); err != nil {
+				return generation, report, err
+			}
+			continue
+		}
+		attempts++
 		if !errors.Is(err, store_sqlite.ErrGenerationCopyYielded) {
 			return generation, report, err
 		}
@@ -159,6 +181,9 @@ func (b *SparseGenerationBuilder) BuildClaimedDedicatedBase(ctx context.Context,
 			refused = fmt.Sprintf("the copy yielded to queued writers on all %d attempts", attempts)
 			b.Logger.Info("initial committed base copy yielded on its last attempt; reparse in cooperative batches", fields...)
 			break
+		}
+		if err := b.awaitCommitLayers(ctx, &request, &layerWaitLeft); err != nil {
+			return generation, report, err
 		}
 		if refused = b.claimedBaseLogRefusal(attempts, fields); refused != "" {
 			break
@@ -196,6 +221,60 @@ func (b *SparseGenerationBuilder) claimedBaseLogRefusal(attempts int, fields []z
 		append(fields, zap.Int64("wal_bytes", logBytes))...)
 	return fmt.Sprintf("the copy yielded to queued writers after %d attempts, and the write-ahead log holds %d bytes, over the %d-byte retry ceiling",
 		attempts, logBytes, claimedBaseCopyRetryLogCeiling)
+}
+
+// errCopyHeldByCommitLayer reports that an attempt would copy, and that
+// CopyHeldBy names a checkout. The attempt has written nothing.
+var errCopyHeldByCommitLayer = errors.New("indexer: the base copy waits for a commit layer")
+
+// awaitCommitLayers waits until request.CopyHeldBy has named no checkout for
+// claimedBaseCopyRetryQuiet, which spans the pause between two cycles of one
+// build, or until left is used up; the copy is not held again after that. The
+// caller holds no gate and no bulk window. Without a checkout to wait for it
+// returns at once.
+func (b *SparseGenerationBuilder) awaitCommitLayers(ctx context.Context, request *ClaimedDedicatedBaseRequest, left *time.Duration) error {
+	if request.CopyHeldBy == nil {
+		return nil
+	}
+	holders := request.CopyHeldBy()
+	if len(holders) == 0 {
+		return nil
+	}
+	// Watcher start must not wait for a copy that has not begun.
+	firstCopySettled(ctx)()
+	generation := zap.Int64("generation", request.Claim.GenerationID)
+	b.Logger.Info("initial committed base copy waits for a commit layer build",
+		generation, zap.Strings("checkouts", holders), zap.Duration("at_most", *left))
+	quiet := claimedBaseCopyRetryQuiet
+	if b.copyRetryQuiet > 0 {
+		quiet = b.copyRetryQuiet
+	}
+	started := time.Now()
+	held := started
+	for {
+		now := time.Now()
+		if len(request.CopyHeldBy()) > 0 {
+			held = now
+		}
+		waited := now.Sub(started)
+		built := now.Sub(held) >= quiet
+		if built || waited >= *left {
+			*left = max(0, *left-waited)
+			if !built {
+				request.CopyHeldBy = nil
+			}
+			b.Logger.Info("initial committed base copy waited for a commit layer build",
+				generation, zap.Duration("waited", waited), zap.Bool("built", built))
+			return nil
+		}
+		timer := time.NewTimer(min(quiet, claimedBaseCopyRetryPoll))
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return ctx.Err()
+		case <-timer.C:
+		}
+	}
 }
 
 // awaitQuietWriters waits at least atLeast, then until no writer has queued
@@ -249,6 +328,9 @@ const (
 	claimedBaseCopyRetryWaitLimit = 3 * time.Minute
 	// claimedBaseCopyRetryPoll is how often a wait looks at the writers.
 	claimedBaseCopyRetryPoll = 25 * time.Millisecond
+	// claimedBaseCopyLayerWaitLimit bounds all waits of one build for commit
+	// layer builds together.
+	claimedBaseCopyLayerWaitLimit = 20 * time.Minute
 )
 
 // claimedBaseCopyRetryLogCeiling: no copy is retried when the committed
@@ -373,6 +455,9 @@ func (b *SparseGenerationBuilder) buildClaimedDedicatedBase(ctx context.Context,
 	} else {
 		takeCopy, zeroState, why = b.claimedBaseCopyPlan(ctx, handle, request.RootPath, req.RepoPrefix,
 			identity.TreeOID, identity.ExtractorVersions, hasCopier, copyRefused)
+	}
+	if takeCopy && request.CopyHeldBy != nil && len(request.CopyHeldBy()) > 0 {
+		return 0, BuildReport{}, errCopyHeldByCommitLayer
 	}
 	if takeCopy {
 		route = b.prepareCopiedDedicatedBase(copier, req.RepoPrefix, claim.GenerationID, handle, zeroState)
