@@ -772,7 +772,7 @@ func (s *Server) handleSearchText(ctx context.Context, req mcp.CallToolRequest) 
 				return nil, mcp.NewToolResultError("search_text: " + err.Error())
 			}
 		} else if searchView {
-			viewMatches, refusal := s.searchTextInView(ctx, view, query, useRegexp, n)
+			viewMatches, refusal := s.searchTextInView(ctx, view, query, useRegexp, viewTextPaths{filter: pathFilter, repoPrefixes: repoPrefixes}, n)
 			if refusal != nil {
 				return nil, refusal
 			}
