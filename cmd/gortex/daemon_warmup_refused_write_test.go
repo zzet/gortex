@@ -159,8 +159,10 @@ func runColdStart(t *testing.T, repo string, refuse refusal) *coldStart {
 func (s *coldStart) reports() []string {
 	var reports []string
 	for _, entry := range s.logs.All() {
-		if err := fmt.Sprint(entry.ContextMap()["error"]); entry.Level >= zap.WarnLevel && strings.Contains(err, resolver.ErrReindexWriteRefused.Error()) {
-			reports = append(reports, entry.Message+": "+err)
+		report := fmt.Sprintf("%s: %v", entry.Message, entry.ContextMap()["error"])
+		refused := strings.Contains(report, "the store refused a write") || strings.Contains(report, resolver.ErrReindexWriteRefused.Error())
+		if refused && entry.Level >= zap.WarnLevel {
+			reports = append(reports, report)
 		}
 	}
 	return reports
@@ -492,8 +494,8 @@ func TestFill(t *testing.T) {
 }
 
 // A refused write must not show in the graph a startup ends with: the warmup
-// repeats the refused pass before any later step reads its links. That includes
-// the dataflow step, which does not report a refused write itself.
+// repeats the refused pass before any later step reads its links. If only the
+// dataflow step after the pass lost a write, that step makes up for it alone.
 func TestRefusedStartupWriteLeavesTheSameGraph(t *testing.T) {
 	t.Setenv("GORTEX_PARSER_ISOLATION", "0")
 	t.Setenv("GORTEX_RESOLVE_CHUNK_SIZE", "16")
@@ -522,9 +524,14 @@ func TestRefusedStartupWriteLeavesTheSameGraph(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			start := runColdStart(t, repo, refuse)
-			require.Len(t, start.logs.FilterMessage("daemon: the store refused a write of a startup resolve pass; repeating the pass").All(), 1)
+			repeats := 1
+			if name == "dataflow" {
+				repeats = 0
+			}
+			require.Len(t, start.reports(), 1)
+			require.Len(t, start.logs.FilterMessage("daemon: the store refused a write of a startup resolve pass; repeating the pass").All(), repeats)
 			assert.NoError(t, start.warmup.resolveErr)
-			assert.Equal(t, normal.resolvePasses()+1, start.resolvePasses())
+			assert.Equal(t, normal.resolvePasses()+repeats, start.resolvePasses())
 			assert.Equal(t, 1, start.derivedPasses())
 			missing, extra := want.differences(start.graph())
 			assert.Empty(t, missing, "missing after the refused write")
@@ -533,9 +540,10 @@ func TestRefusedStartupWriteLeavesTheSameGraph(t *testing.T) {
 	}
 }
 
-// The dataflow step can lose many links with one refused write. The startup says
-// so once for each pass, not for each link, repeats the pass only once, and ends
-// incomplete.
+// The dataflow step can lose many links with one refused write. If the store
+// refuses its second try as well, the startup repeats the whole pass once and then
+// ends incomplete. Every pass reports that twice, not once for each link: the step
+// itself, and the startup that repeats the pass or ends incomplete.
 func TestLostArgumentLinksAreReportedOncePerPass(t *testing.T) {
 	t.Setenv("GORTEX_PARSER_ISOLATION", "0")
 	repo := writeShelfRepository(t)
@@ -551,10 +559,7 @@ func TestLostArgumentLinksAreReportedOncePerPass(t *testing.T) {
 	require.ErrorIs(t, start.warmup.resolveErr, resolver.ErrReindexWriteRefused)
 	require.Equal(t, normal.resolvePasses()+1, start.resolvePasses(), "the repeat must end after a second refusal")
 	reports := start.reports()
-	require.Len(t, reports, start.resolvePasses())
-	for _, report := range reports {
-		require.Contains(t, report, "lift dataflow placeholders")
-	}
+	require.Len(t, reports, 2*start.resolvePasses())
 	require.Greater(t, lost.Load(), int64(10*len(reports)))
 }
 

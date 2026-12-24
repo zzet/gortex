@@ -2141,9 +2141,8 @@ func (mi *MultiIndexer) runMasterResolveHookedContext(ctx context.Context, scope
 	if (err == nil || errors.Is(err, resolver.ErrReindexWriteRefused)) && ctx.Err() == nil {
 		// The dataflow placeholders are lifted after every whole resolve,
 		// as a single-repository whole index and the per-save path do.
-		liftErr := mi.FailOnRefusedWrite("lift dataflow placeholders", func() { materializeDataflowParamsInGraph(mi.graph) })
-		if err == nil {
-			err = liftErr
+		if complete := materializeDataflowParamsInGraph(mi.graph); !complete && err == nil {
+			err = fmt.Errorf("lift dataflow placeholders: %w", resolver.ErrReindexWriteRefused)
 		}
 	}
 	mi.logger.Info("DEFERRED-TIMING master.ResolveAll",
