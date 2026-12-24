@@ -23,9 +23,7 @@ func TestSameMutationRootResolvesNamesThatDifferInCase(t *testing.T) {
 	if err := os.Symlink(other, upper); err != nil {
 		t.Skipf("needs a case-sensitive volume with symlinks: %v", err)
 	}
-	folds := pathkey.CaseInsensitivePaths
-	pathkey.CaseInsensitivePaths = true
-	t.Cleanup(func() { pathkey.CaseInsensitivePaths = folds })
+	forceCaseInsensitive(t, true)
 	if sameMutationRoot(upper, lower) {
 		t.Fatalf("%s links to %s and was taken for %s", upper, other, lower)
 	}
