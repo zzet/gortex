@@ -351,6 +351,16 @@ func applyPinnedRepo(resolved *ResolvedScope, pinnedRepo string) bool {
 	return disjoint
 }
 
+// relativeToSelectedRoot returns the part of p beneath root, "" for root itself.
+// It compares as the lookup that selected root for p did.
+func relativeToSelectedRoot(p, root string) string {
+	rel, ok := pathkey.RelativeTo(p, root)
+	if !ok {
+		rel, _ = pathkey.RelativeTo(pathkey.CanonicalPath(p), pathkey.CanonicalPath(root))
+	}
+	return rel
+}
+
 // mapAbsolutePathFilters rewrites, in place, each absolute filter inside a
 // tracked root to the repo-prefixed spelling the graph uses, and returns the
 // repositories it mapped to. A path in another checkout of a searched repository
@@ -367,6 +377,10 @@ func (s *Server) mapAbsolutePathFilters(ctx context.Context, view viewPathRoot, 
 		if err != nil {
 			return nil, err
 		}
+		if found && pathkey.EqualPaths(checkout.RootPath, view.root) {
+			paths[i] = filepath.Join(view.root, relativeToSelectedRoot(p, view.root))
+			continue
+		}
 		if found && checkout.EffectiveMode == store_sqlite.CheckoutModeAutomatic && s.checkoutInSessionScope(ctx, checkout) == nil {
 			return nil, graphview.NewViewError(graphview.CodeSelectorConflict, fmt.Sprintf(
 				"path %q is in a linked worktree this request does not search; select it with view:{kind:\"worktree\",path:%q}", p, checkout.RootPath))
@@ -380,11 +394,7 @@ func (s *Server) mapAbsolutePathFilters(ctx context.Context, view viewPathRoot, 
 			return nil, graphview.NewViewError(graphview.CodeSelectorConflict, fmt.Sprintf(
 				"path %q is in the checkout at %q, which this request does not search; select it with view:{kind:\"base\",graph_id:%q}", p, root, indexer.GraphIDFor(repo)))
 		}
-		rel, ok := pathkey.RelativeTo(p, root)
-		if !ok {
-			rel, _ = pathkey.RelativeTo(pathkey.CanonicalPath(p), pathkey.CanonicalPath(root))
-		}
-		paths[i] = joinRepoPrefix(repo, filepath.ToSlash(rel))
+		paths[i] = joinRepoPrefix(repo, filepath.ToSlash(relativeToSelectedRoot(p, root)))
 		repos = append(repos, repo)
 	}
 	return repos, nil

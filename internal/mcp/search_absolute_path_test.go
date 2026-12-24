@@ -13,6 +13,7 @@ import (
 	mcplib "github.com/mark3labs/mcp-go/mcp"
 	"github.com/stretchr/testify/require"
 
+	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
 	"github.com/zzet/gortex/internal/graphview"
 	"github.com/zzet/gortex/internal/pathkey"
@@ -181,6 +182,55 @@ func TestAbsolutePathFilterInThePrimaryNamesItsGraphFromAWorktree(t *testing.T) 
 			require.False(t, refused, text)
 			require.Contains(t, text, "repo/keep.go")
 		})
+	}
+}
+
+func TestAbsolutePathFilterInItsOwnWorktreeIgnoresLetterCase(t *testing.T) {
+	prior := pathkey.CaseInsensitivePaths
+	pathkey.CaseInsensitivePaths = true
+	t.Cleanup(func() { pathkey.CaseInsensitivePaths = prior })
+	stack := newViewStackWithSibling(t)
+	seedWorktreeGraphFiles(t, stack, map[string]string{
+		"keep.go": "package repo\n\nfunc Keeper() {}\n",
+		"edit.go": "package repo\n\nfunc New() {}\n",
+	})
+	nodes := []*graph.Node{
+		viewFileNode("repo/keep.go", 3),
+		viewRepoNode("repo/keep.go::Keeper", "Keeper", graph.KindFunction, "repo/keep.go", 3),
+	}
+	for _, node := range nodes {
+		node.WorkspaceID = "main-ws"
+	}
+	publishWorktreeDirtyLayer(t, stack, "dirty-letter-case", nodes, []*graph.Edge{
+		{From: "repo/keep.go", To: "repo/keep.go::Keeper", Kind: graph.EdgeContains, FilePath: "repo/keep.go", Line: 3},
+	}, []string{"repo/keep.go"})
+	variant := filepath.Join(filepath.Dir(stack.worktreeRoot), "WT")
+	for _, tool := range absolutePathTools(stack.srv) {
+		for selection, extra := range map[string]map[string]any{
+			"without a view": nil,
+			"named view":     {viewArgName: map[string]any{"kind": "worktree", "path": stack.worktreeRoot}},
+		} {
+			call := func(t *testing.T, path string) *mcplib.CallToolResult {
+				t.Helper()
+				args := cloneArgsWith(tool.args, map[string]any{"path": path, "format": "json"})
+				res, err := stack.callHandler(t, stack.worktreeRoot, tool.name, cloneArgsWith(args, extra), tool.handler)
+				require.NoError(t, err)
+				return res
+			}
+			for file, found := range map[string]bool{"keep.go": true, "edit.go": false} {
+				t.Run(tool.name+"/"+selection+"/"+file, func(t *testing.T) {
+					res := call(t, filepath.Join(variant, file))
+					text := viewResultText(t, res)
+					require.False(t, res.IsError, text)
+					fields := unmarshalResult(t, res)
+					delete(fields, "freshness") // lists every file of the view's layers
+					require.Equal(t, found, strings.Contains(fmt.Sprint(fields), "keep.go"), text)
+				})
+			}
+			t.Run(tool.name+"/"+selection+"/root", func(t *testing.T) {
+				require.Equal(t, viewResultText(t, call(t, stack.worktreeRoot)), viewResultText(t, call(t, variant)))
+			})
+		}
 	}
 }
 
