@@ -75,9 +75,17 @@ func TestRepoCouplingReadsReportEveryPair(t *testing.T) {
 		},
 		{
 			name:  "a node no repository owns that has no links of its own",
-			nodes: []*graph.Node{couplingNode("a", "F"), shared("dep::x/y::Leaf")},
+			nodes: []*graph.Node{couplingNode("a", "F"), couplingNode("b", "F"), shared("dep::x/y::Leaf")},
 			edges: []*graph.Edge{couplingLink("a/f.go::F", "dep::x/y::Leaf")},
 			file:  "a/f.go",
+		},
+		{
+			// Its links are not read, so the pair is only assumed.
+			name:  "a store with one repository",
+			nodes: []*graph.Node{couplingNode("a", "F"), couplingNode("a", "G")},
+			edges: []*graph.Edge{couplingLink("a/f.go::F", "a/f.go::G")},
+			file:  "a/f.go",
+			want:  []string{"[a ]"},
 		},
 		{
 			name:  "IDs that share a namespace",
@@ -147,6 +155,44 @@ func TestRepoCouplingPairsForFilesReadsEachLinkOnce(t *testing.T) {
 	}
 	if reads != 1 {
 		t.Fatalf("the links at the files are read %d times, want once:\n%s", reads, strings.Join(plan, "\n"))
+	}
+}
+
+// The reads must not depend on what the planner believes about the size of the
+// store. Where the read of a save's files was free to choose an index, it read
+// every edge of the store for each node that no repository owns: with no
+// statistics, and with those that a nearly empty store got when it was measured,
+// which stay as they are while it grows.
+func TestRepoCouplingPlansHoldForAnyStatistics(t *testing.T) {
+	for _, size := range []int{0, 8, 20, 50, 600} {
+		t.Run(fmt.Sprintf("measured with %d nodes", size), func(t *testing.T) {
+			id := func(i int) string { return fmt.Sprintf("a/f%d.go::F%d", i%size/4, i%size) }
+			var nodes []*graph.Node
+			var edges []*graph.Edge
+			for i := range size {
+				file := fmt.Sprintf("a/f%d.go", i/4)
+				nodes = append(nodes, &graph.Node{ID: id(i), Kind: graph.KindFunction, Name: fmt.Sprint("F", i), FilePath: file, RepoPrefix: "a"})
+				for line := 1; line <= 3; line++ {
+					edges = append(edges, &graph.Edge{From: id(i), To: id(i + line), Kind: graph.EdgeCalls, FilePath: file, Line: line, Confidence: 1})
+				}
+			}
+			store := couplingStore(t, nodes, edges...)
+			if size > 0 {
+				store.writeMu.Lock()
+				err := store.refreshPlannerStatsLocked(t.Context())
+				store.writeMu.Unlock()
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			// Open connections keep the statistics they started with.
+			recycleStatsReadPool(store.db, store.writerDB)
+			files := `["a/f0.go"]`
+			plan := explainQueryPlanArgs(t, store, repoCouplingPairsForFilesSQL, files, files, files, 0, 0, 0)
+			assertNoGenerationWalk(t, "files", plan, "n", "e", "nf", "nt", "o", "i", "ni")
+			plan = explainQueryPlanArgs(t, store, repoCouplingPairsSQL, 0, 0, 1)
+			assertNoGenerationWalk(t, "whole store", plan, "e", "nf", "nt", "o")
+		})
 	}
 }
 
