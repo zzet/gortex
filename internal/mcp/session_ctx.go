@@ -452,6 +452,14 @@ func (m *sessionMap) get(id string) *sessionLocal {
 	return sl
 }
 
+// peek returns id's entry, or nil. It creates none, so a call that ends after
+// its client left cannot bring the session back.
+func (m *sessionMap) peek(id string) *sessionLocal {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.sessions[id]
+}
+
 // release drops the session entry for id. Called when the daemon's
 // accept loop sees a proxy disconnect.
 func (m *sessionMap) release(id string) {

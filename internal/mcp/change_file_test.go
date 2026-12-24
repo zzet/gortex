@@ -30,7 +30,11 @@ func TestChangeFileDetectScopesBeforeFreshnessAndImpact(t *testing.T) {
 	pendingFreshnessReceipt(s, "receipt-other", "", other, 1)
 	detect := func(file, scope string) map[string]any {
 		t.Helper()
-		res := changeFileCall(t, s, "detect", file, map[string]any{"scope": scope, "base_ref": "HEAD^"})
+		source := map[string]any{"scope": scope}
+		if scope == "compare" {
+			source["base_ref"] = "HEAD^"
+		}
+		res := changeFileCall(t, s, "detect", file, source)
 		require.False(t, res.IsError, toolResultText(res))
 		return unmarshalResult(t, res)
 	}

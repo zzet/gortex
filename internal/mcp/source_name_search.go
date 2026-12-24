@@ -3,6 +3,7 @@ package mcp
 import (
 	"context"
 	"errors"
+	"fmt"
 	"sort"
 	"strings"
 	"time"
@@ -17,13 +18,17 @@ import (
 // search. Its results contain parser facts rather than relationship metadata.
 func (s *Server) handleSourceSearchSymbols(ctx context.Context, req mcp.CallToolRequest, view *requestView, query string, pf pathFilterResult, resolved ResolvedScope) (*mcp.CallToolResult, error) {
 	parentCtx := ctx
-	deadline := s.sourceSearchDeadline(time.Now(), ctx, view)
-	ctx = withSourceSearchDeadline(ctx, deadline)
-	var cancel context.CancelFunc
-	ctx, cancel = context.WithDeadline(ctx, deadline)
-	defer cancel()
+	deadline, requested := s.sourceSearchDeadline(time.Now(), ctx, view)
+	if requested {
+		// The default bounds reading the files, not parsing them. In a large
+		// repository the ones that may hold the name take longer than that, and
+		// this search has no partial answer to give instead.
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithDeadline(ctx, deadline)
+		defer cancel()
+	}
 	fq, paths := pf.fq, pf.paths
-	corpus, err := s.sourceSearchSnapshot(ctx, view, paths, resolved)
+	corpus, err := s.sourceSearchSnapshot(withSourceSearchDeadline(ctx, deadline), view, paths, resolved)
 	if err != nil {
 		if errors.Is(err, indexer.ErrSourceSearchBudget) {
 			return s.fallbackSourceSearch(withSourceSearchFallbackDeadline(parentCtx, deadline), req, view, s.handleSearchSymbols)
@@ -38,9 +43,16 @@ func (s *Server) handleSourceSearchSymbols(ctx context.Context, req mcp.CallTool
 	}
 	nodes := make([]*graph.Node, 0)
 	scanned, parsed := 0, 0
+	expired := func() (*mcp.CallToolResult, error) {
+		if err := parentCtx.Err(); err != nil {
+			return nil, err // the request itself ended
+		}
+		return mcp.NewToolResultError(fmt.Sprintf(
+			"search_symbols: %v, files parsed: %d; set a later wait_deadline or a narrower path", ctx.Err(), parsed)), nil
+	}
 	for _, file := range corpus.files {
-		if err := ctx.Err(); err != nil {
-			return nil, err
+		if ctx.Err() != nil {
+			return expired()
 		}
 		// Qualified names may be synthesized from package/receiver facts.
 		// Some languages allow escape spelling in identifiers. Go identifiers
@@ -130,8 +142,8 @@ func (s *Server) handleSourceSearchSymbols(ctx context.Context, req mcp.CallTool
 		return a.ID < b.ID
 	})
 	nodes, _ = diversifyByFile(nodes, nil, req.GetInt("max_per_file", defaultMaxPerFile))
-	if err := ctx.Err(); err != nil {
-		return nil, err
+	if ctx.Err() != nil {
+		return expired()
 	}
 	limit := req.GetInt("limit", 20)
 	if limit <= 0 {
@@ -157,8 +169,8 @@ func (s *Server) handleSourceSearchSymbols(ctx context.Context, req mcp.CallTool
 	if err := s.validateSourceCheckoutIdentity(ctx, view); err != nil {
 		return mcp.NewToolResultError("search_symbols: " + err.Error()), nil
 	}
-	if err := ctx.Err(); err != nil {
-		return nil, err
+	if ctx.Err() != nil {
+		return expired()
 	}
 	if view.freshness != nil {
 		view.freshness.fresh = true

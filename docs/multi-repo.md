@@ -129,9 +129,15 @@ remain protected against that rebind.
 The skipped entry does not replace the owner's workspace, excludes, gitignore
 root, or catalog graph. For an already configured path, CLI `--name`, MCP `name`
 and control `Track` refuse a different name rather than accepting a rename that
-would disappear on restart. Set `name:` in the global config and run
-`gortex daemon reload`. Tracking a configured but unloaded root without a name
-keeps its configured name.
+would disappear on restart. A skipped entry is not loaded yet: set a unique
+`name:` for it in the global config and run `gortex daemon reload`. Do not change
+the `name:` of a checkout that is loaded, because its graph, notes and memories
+are stored under the old name, and after a restart requests about it can fail. If
+that has happened, set the old name again and restart. To give such a checkout
+another name, run `gortex untrack <path> --confirm`, then
+`gortex track --name <name> <path>`. This indexes it again; notes and memories
+are not deleted, but are only found under the old name. Tracking a configured
+but unloaded root without a name keeps its configured name.
 
 Collisions use the `prefix_collision` code across control, MCP and probe
 responses, with the prefix, owner path and captured owner state. A missing
@@ -389,7 +395,8 @@ automatic checkout the startup inventory sees keeps only its catalog row until a
 session or query selects it; the first selection wakes its coordinator, and the
 retry that follows finds the composed view built. A worktree already being served
 is answered from its persisted route after a restart, with no coordinator until it
-is selected again. A `git worktree add` performed
+is selected again or a `search_text` needs one; the search starts it and waits up
+to five seconds for it. A `git worktree add` performed
 while the daemon is running is built eagerly on discovery by default — set
 `views.lazy_worktree_activation: true` (or `GORTEX_WORKTREE_LAZY_ACTIVATION=1`,
 which overrides the file either way) to defer those too, for worktree-heavy trees

@@ -372,6 +372,14 @@ func FindDeadCode(g graph.Reader, processes *ProcessResult, excludePatterns []st
 		if graph.IsExternalOrStub(n) {
 			continue
 		}
+		// Synthetic nodes stand for a use, not a definition: an extractor
+		// mints one `annotation::<lang>::<name>` node per decorator or
+		// attribute name it sees, linked only by inbound annotated edges.
+		// A decorator whose name the exported-symbol rule doesn't cover
+		// (`@_retry`) therefore always looked dead.
+		if synthetic, _ := n.Meta["synthetic"].(bool); synthetic {
+			continue
+		}
 		// Code-generated symbols (RTK Query hooks, protobuf accessors, …) have
 		// no hand-written call site by design, so they always look dead — never
 		// report them.

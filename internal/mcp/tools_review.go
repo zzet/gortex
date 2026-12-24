@@ -38,7 +38,7 @@ func (s *Server) registerReviewTools() {
 		mcp.NewTool("sibling_diff_context",
 			mcp.WithDescription("Return the raw unified diff of the OTHER changed files in a changeset — the sibling changes a per-symbol or per-file review view filters out — prebuilt in one call. Enumerates the whole changeset (via the git diff against `base`/`scope`), drops the focus files, and returns each remaining file's raw diff ranked by relatedness to the focus (shared community/process → co-change → directory proximity). Pass `focus_files` (comma-separated changed file paths to exclude) and/or `focus_symbol_id` (a changed symbol whose file is the focus). Use to pull in the cross-file context a narrow review needs without issuing a diff call per file."),
 			mcp.WithString("base", mcp.Description("Base git ref (e.g. main). Selects the changeset as `git diff base...HEAD`. Alias for scope=compare + base_ref=base.")),
-			mcp.WithString("base_ref", mcp.Description("Base ref for scope=compare (default: main). `base` takes precedence when both are set.")),
+			mcp.WithString("base_ref", mcp.Description("Base ref to compare with (default: main); omit scope or use compare. `base` takes precedence when both are set.")),
 			mcp.WithString("scope", mcp.Description("Changeset scope: unstaged (default), staged, all, or compare. Ignored when `base` is set (forces compare).")),
 			mcp.WithString("repo", mcp.Description("Repository prefix to resolve the working tree (multi-repo mode).")),
 			mcp.WithString("focus_files", mcp.Description("Comma-separated changed file paths that are the focus — excluded from the returned siblings.")),
@@ -55,7 +55,7 @@ func (s *Server) registerReviewTools() {
 		mcp.NewTool("review",
 			mcp.WithDescription("Review a changeset and return line-anchored inline review comments plus a BLOCK/REVIEW/APPROVE verdict. Enumerates the changeset (git diff against `base`/`scope`, or a pasted unified `diff`), runs the deterministic correctness review rulepack over the changed files (graph-grounded to drop false positives), and — when `use_llm` is set and an LLM provider is configured — folds in LLM-found findings relocated to exact lines. Each finding is anchored to a `{file,line,severity,message,rule,category}` so it can be posted as an inline comment. Returns the verdict envelope (verdict + summary + per-file risk + the line-anchored comments)."),
 			mcp.WithString("base", mcp.Description("Base git ref (e.g. main). Selects the changeset as `git diff base...HEAD`. Alias for scope=compare + base_ref=base.")),
-			mcp.WithString("base_ref", mcp.Description("Base ref for scope=compare (default: main). `base` takes precedence when both are set.")),
+			mcp.WithString("base_ref", mcp.Description("Base ref to compare with (default: main); omit scope or use compare. `base` takes precedence when both are set.")),
 			mcp.WithString("scope", mcp.Description("Changeset scope: unstaged (default), staged, all, or compare. Ignored when `base` or `diff` is set.")),
 			mcp.WithString("diff", mcp.Description("Raw unified-diff text to review (no git runs; `scope`/`base` ignored). Rulepack and impact run when matched.")),
 			mcp.WithString("repo", mcp.Description("Repository prefix to resolve the working tree (multi-repo mode).")),
@@ -71,7 +71,7 @@ func (s *Server) registerReviewTools() {
 		mcp.NewTool("review_pack",
 			mcp.WithDescription("Run the whole PR-review gate set over a changeset and fold the result into ONE packaged envelope. Composes the deterministic graph-grounded review (verdict + line-anchored findings), per-symbol semantic classification (feature/fix/refactor/test/config), per-file risk ranking, contract-impact + guard/architecture checks, and the impacted test targets — then derives a concrete `verification_command` to run and a privacy-safe risk receipt. The verdict is the worst-of the review report, upgraded to BLOCK when a contract breaks or a guard/architecture rule is violated. Pass `base`/`scope` to select the changeset (or a pasted `diff`); `include_pack` adds the tiered diff-hunk pack; `scrub` strips any path/symbol/email from the receipt. Use as the single entrypoint for an AST-grounded PR review."),
 			mcp.WithString("base", mcp.Description("Base git ref (e.g. main). Selects the changeset as `git diff base...HEAD`. Alias for scope=compare + base_ref=base.")),
-			mcp.WithString("base_ref", mcp.Description("Base ref for scope=compare (default: main). `base` takes precedence when both are set.")),
+			mcp.WithString("base_ref", mcp.Description("Base ref to compare with (default: main); omit scope or use compare. `base` takes precedence when both are set.")),
 			mcp.WithString("scope", mcp.Description("Changeset scope: unstaged (default), staged, all, or compare. Ignored when `base` or `diff` is set.")),
 			mcp.WithString("diff", mcp.Description("Raw unified-diff text to review (no git runs; `scope`/`base` ignored). Rulepack and graph gates run when matched.")),
 			mcp.WithString("repo", mcp.Description("Repository prefix to resolve the working tree (multi-repo mode).")),
@@ -113,7 +113,7 @@ func (s *Server) registerReviewTools() {
 			mcp.WithString("findings", mcp.Description("JSON array of review findings to post (from a prior review / review_pack call). When omitted, the review rulepack runs over the changeset to produce findings.")),
 			mcp.WithString("diff", mcp.Description("Raw unified-diff text to review when deriving findings (no git runs). Ignored when `findings` is supplied.")),
 			mcp.WithString("base", mcp.Description("Base git ref (e.g. main) selecting the changeset when deriving findings. Alias for scope=compare + base_ref=base.")),
-			mcp.WithString("base_ref", mcp.Description("Base ref for scope=compare (default: main) when deriving findings.")),
+			mcp.WithString("base_ref", mcp.Description("Base ref to compare with when deriving findings (default: main); omit scope or use compare.")),
 			mcp.WithString("scope", mcp.Description("Changeset scope when deriving findings: unstaged (default), staged, all, or compare.")),
 			mcp.WithString("summary", mcp.Description("Top-level review summary body posted alongside the inline comments.")),
 			mcp.WithString("owner", mcp.Description("Repository owner (for the posted review URL).")),
@@ -250,7 +250,10 @@ func (s *Server) handleSiblingDiffContext(ctx context.Context, req mcp.CallToolR
 		return mcp.NewToolResultError("no graph available — index a repo first"), nil
 	}
 
-	scope, baseRef := siblingDiffScope(req)
+	scope, baseRef, err := siblingDiffScope(req)
+	if err != nil {
+		return mcp.NewToolResultError(err.Error()), nil
+	}
 
 	repo := strings.TrimSpace(req.GetString("repo", ""))
 	repoRoot, repoPrefix := s.diffRepoScope(ctx, repo)
@@ -315,16 +318,14 @@ func (s *Server) handleSiblingDiffContext(ctx context.Context, req mcp.CallToolR
 	return s.respondJSONOrTOON(ctx, req, payload)
 }
 
-// siblingDiffScope resolves the (scope, baseRef) pair from the request. `base`
-// is a convenience alias that forces compare scope against that ref.
-func siblingDiffScope(req mcp.CallToolRequest) (scope, baseRef string) {
-	base := strings.TrimSpace(req.GetString("base", ""))
-	if base != "" {
-		return "compare", base
+// siblingDiffScope is requestDiffScope for the tools that also take `base`, a
+// convenience alias that forces compare scope against that ref. The error is
+// for callers that read the changeset from git; a pasted diff needs no scope.
+func siblingDiffScope(req mcp.CallToolRequest) (scope, baseRef string, err error) {
+	if base := strings.TrimSpace(req.GetString("base", "")); base != "" {
+		return "compare", base, nil
 	}
-	scope = req.GetString("scope", "unstaged")
-	baseRef = req.GetString("base_ref", "main")
-	return scope, baseRef
+	return requestDiffScope(req)
 }
 
 // cleanRepoRelPath is the one cleaner every repo-relative path in this file
@@ -570,7 +571,10 @@ func (s *Server) handleReview(ctx context.Context, req mcp.CallToolRequest) (*mc
 	if err != nil {
 		return mcp.NewToolResultError(err.Error()), nil
 	}
-	scope, baseRef := siblingDiffScope(req)
+	scope, baseRef, err := siblingDiffScope(req)
+	if err != nil && !diffProvided {
+		return mcp.NewToolResultError(err.Error()), nil
+	}
 
 	repo := strings.TrimSpace(req.GetString("repo", ""))
 	repoRoot, repoPrefix := s.diffRepoScope(ctx, repo)
@@ -1122,7 +1126,10 @@ func (s *Server) handleReviewPack(ctx context.Context, req mcp.CallToolRequest) 
 	if err != nil {
 		return mcp.NewToolResultError(err.Error()), nil
 	}
-	scope, baseRef := siblingDiffScope(req)
+	scope, baseRef, err := siblingDiffScope(req)
+	if err != nil && !diffProvided {
+		return mcp.NewToolResultError(err.Error()), nil
+	}
 
 	repo := strings.TrimSpace(req.GetString("repo", ""))
 	repoRoot, repoPrefix := s.diffRepoScope(ctx, repo)

@@ -392,12 +392,19 @@ func findNodesByNameMemo(g graph.Store, name string, memo map[string][]*graph.No
 // definition's translation unit isn't indexed), and then under the same
 // unique-or-drop rule.
 func uniqueFnValueMatchMemo(g graph.Store, name string, exclude func(*graph.Node) bool, memo map[string][]*graph.Node) string {
-	return uniqueDefinition(findNodesByNameMemo(g, name, memo), exclude)
+	only, overloaded := onlyDeclaration(findNodesByNameMemo(g, name, memo), exclude)
+	if only == nil || overloaded {
+		return ""
+	}
+	return only.ID
 }
 
-// uniqueDefinition is the scan of uniqueFnValueMatchMemo over given nodes.
-func uniqueDefinition(nodes []*graph.Node, exclude func(*graph.Node) bool) string {
-	def, proto := "", ""
+// onlyDeclaration returns the function or method that nodes declare, or nil if
+// they declare several. A definition wins over a prototype. Overloads are one
+// declaration: then the result is the first of them in the file, and overloaded
+// is true.
+func onlyDeclaration(nodes []*graph.Node, exclude func(*graph.Node) bool) (only *graph.Node, overloaded bool) {
+	severalPrototypes := false
 	for _, n := range nodes {
 		if n == nil {
 			continue
@@ -408,32 +415,38 @@ func uniqueDefinition(nodes []*graph.Node, exclude func(*graph.Node) bool) strin
 		if exclude != nil && exclude(n) {
 			continue
 		}
-		if isPrototypeDecl(n) {
-			if proto != "" && proto != n.ID {
-				proto = ambiguousFnValue
-			} else {
-				proto = n.ID
+		prototype := isPrototypeDecl(n)
+		switch {
+		case only == nil || !prototype && isPrototypeDecl(only):
+			only, overloaded, severalPrototypes = n, false, false
+		case n.ID == only.ID || prototype && !isPrototypeDecl(only):
+			// Nothing new.
+		case overloadsOfOne(only, n):
+			overloaded = true
+			if n.StartLine < only.StartLine || n.StartLine == only.StartLine && n.ID < only.ID {
+				only = n
 			}
-			continue
+		case prototype:
+			severalPrototypes = true
+		default:
+			return nil, false // two real definitions — genuinely ambiguous
 		}
-		if def != "" && def != n.ID {
-			return "" // two real definitions — genuinely ambiguous
-		}
-		def = n.ID
 	}
-	if def != "" {
-		return def
+	if severalPrototypes {
+		return nil, false
 	}
-	if proto == ambiguousFnValue {
-		return ""
-	}
-	return proto
+	return only, overloaded
 }
 
-// ambiguousFnValue is a sentinel marking a name matched by more than one
-// prototype declaration; it can never collide with a real node ID because the
-// ID convention is "<file>::<name>".
-const ambiguousFnValue = "\x00ambiguous"
+// overloadsOfOne reports whether two declarations of one name are overloads:
+// two functions of one file, or two methods of one type in one file.
+func overloadsOfOne(a, b *graph.Node) bool {
+	if a.Kind != b.Kind || a.FilePath != b.FilePath {
+		return false
+	}
+	owner := nodeReceiverType(a)
+	return owner == nodeReceiverType(b) && (owner != "" || a.Kind == graph.KindFunction)
+}
 
 // isPrototypeDecl reports whether a node is a C-family forward declaration
 // (stamped Meta["prototype"] by the extractor) rather than a definition.

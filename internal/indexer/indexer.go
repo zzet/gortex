@@ -1920,12 +1920,14 @@ func (idx *Indexer) finishContractCoreCensus() bool {
 	if reg == nil || !idx.usesContractCore() {
 		return false
 	}
+	// Module graph artifacts and source-version receipts are core work, even
+	// when the contract attachment is built asynchronously. Every root manifest
+	// has module links, package.json and pyproject.toml included; only a go.mod
+	// or a go.work is captured with a receipt to finish.
+	idx.extractExternalModulesForCensus(reg)
 	if b := idx.coldManifestsForRegistry(reg); b != nil {
-		// Module graph artifacts and source-version receipts are core work,
-		// even when the contract attachment is built asynchronously. The
-		// dependency seed already ran before resolve; no legacy contract
+		// The dependency seed already ran before resolve; no legacy contract
 		// commit is needed to finish this captured manifest's census.
-		idx.extractExternalModulesForCensus(reg)
 		b.contractsReady = true
 		idx.finishColdManifests(b)
 	}
@@ -5385,7 +5387,10 @@ func (idx *Indexer) indexCtxRaw(ctx context.Context, root string) (result *Index
 			if err := ctx.Err(); err != nil {
 				return nil, err
 			}
-			marked, emitted := markTestSymbolsAndEmitEdges(idx.graph)
+			marked, emitted, err := markTestSymbolsAndEmitEdgesContext(ctx, idx.graph)
+			if err != nil {
+				return nil, err
+			}
 			if marked > 0 || emitted > 0 {
 				idx.logger.Info("test edges emitted",
 					zap.Int("test_symbols", marked),
@@ -5875,7 +5880,7 @@ func (idx *Indexer) indexFile(
 		}
 	}
 	priorEndpointFiles := outgoingEndpointFilesOfIDs(idx.graph, viewmetrics.ReplaceWindowSiteIndexFile, priorIDs)
-	var legacyCarried []*graph.Edge
+	var legacyCarried, coChange []*graph.Edge
 	var bindingCallers []string
 	var oldFuncIDs []string
 	var renamedRequireCallers []string
@@ -5954,6 +5959,7 @@ func (idx *Indexer) indexFile(
 		// stale ordinary documents; contract lifetime follows its owners.
 		idx.deleteStaleSymbolFTS(oldFTSNodeIDs, freshNodes)
 		idx.noteStdlibStubCandidates(nil, graphPath, legacyPath)
+		coChange = idx.coChangeLinks(graphPath)
 		if len(legacyIDs) == 0 {
 			idx.graph.EvictFile(graphPath)
 			evictDetachedRecordedEdges(idx.graph, []string{graphPath})
@@ -6049,7 +6055,7 @@ func (idx *Indexer) indexFile(
 				return err
 			}
 			evictExisting(nil)
-			idx.graph.AddBatch([]*graph.Node{n}, nil)
+			idx.graph.AddBatch([]*graph.Node{n}, coChange)
 			endReplace()
 			endFileReplace()
 			flushRenamedRequireCallers()
@@ -6083,7 +6089,7 @@ func (idx *Indexer) indexFile(
 				return err
 			}
 			evictExisting(nil)
-			idx.graph.AddBatch([]*graph.Node{n}, nil)
+			idx.graph.AddBatch([]*graph.Node{n}, coChange)
 			endReplace()
 			endFileReplace()
 			flushRenamedRequireCallers()
@@ -6296,7 +6302,7 @@ func (idx *Indexer) indexFile(
 	if ledgerStamped {
 		stampReparseLedger(result.Nodes)
 	}
-	idx.graph.AddBatch(result.Nodes, append(result.Edges, legacyCarried...))
+	idx.graph.AddBatch(result.Nodes, append(append(result.Edges, legacyCarried...), coChange...))
 	endReplace()
 	idx.persistFileMeta(relPath, src, result)
 	endFileReplace()
@@ -6481,6 +6487,9 @@ func (idx *Indexer) indexFile(
 			result:    result,
 			abSnap:    abSnap,
 		}}))
+		// Nothing has tried the references of this body yet. A body that joins
+		// this catch-up must not take them for ones that had stayed unresolved.
+		markerBatch.recordDeferredResolverEvidence(idx.resolver.EvidenceScoping(), []string{graphPath}, nil, nil)
 		// Stamped in the fact write above when the file has a type tier.
 		if !ledgerStamped && markerBatch.add(graphPath, false) {
 			idx.flushReparsePendingEnrichment(markerBatch)
@@ -9248,12 +9257,12 @@ func (idx *Indexer) commitContracts(reg *contracts.Registry) {
 		zap.Duration("commit_bulk_elapsed", bulkElapsed))
 }
 
-func (idx *Indexer) warnMissingContractOwners(count int) {
-	if count == 0 {
+func (idx *Indexer) warnMissingContractOwners(missing []contracts.Contract) {
+	if len(missing) == 0 {
 		return
 	}
 	idx.logger.Warn("contract records missing an admitted source owner",
-		zap.String("repo", idx.repoPrefix), zap.Int("count", count))
+		append([]zap.Field{zap.String("repo", idx.repoPrefix)}, contractMissingOwnerFields(missing)...)...)
 }
 
 // recordContractStateMarker persists this repo's contract-tier completion

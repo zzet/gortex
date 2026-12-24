@@ -2,7 +2,6 @@ package languages
 
 import (
 	"strings"
-	"unicode"
 
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/parser"
@@ -272,7 +271,7 @@ func (e *PythonExtractor) Extract(filePath string, src []byte) (*parser.Extracti
 			// rule, are both applied in buildPyScopedTypeEnv once the
 			// binding's scope is known.
 			callee := m.Captures["uvar.callee"].Text
-			if callee != "" && unicode.IsUpper(rune(callee[0])) {
+			if isPyCapitalized(callee) {
 				assigns = append(assigns, pyAssign{
 					name: m.Captures["uvar.name"].Text, typeName: callee,
 					line: m.Captures["uvar.def"].StartLine + 1,

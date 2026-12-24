@@ -12,6 +12,7 @@ import (
 
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
+	"github.com/zzet/gortex/internal/parser"
 	"github.com/zzet/gortex/internal/parser/languages"
 	"github.com/zzet/gortex/internal/query"
 	"github.com/zzet/gortex/internal/resolver"
@@ -19,7 +20,11 @@ import (
 
 func goProducerGraph(t *testing.T, files map[string]string) graph.Store {
 	t.Helper()
-	ext := languages.NewGoExtractor()
+	return producerGraph(t, languages.NewGoExtractor(), files)
+}
+
+func producerGraph(t *testing.T, ext parser.Extractor, files map[string]string) graph.Store {
+	t.Helper()
 	paths := make([]string, 0, len(files))
 	for path := range files {
 		paths = append(paths, path)
@@ -28,7 +33,7 @@ func goProducerGraph(t *testing.T, files map[string]string) graph.Store {
 	g := graph.New()
 	for _, path := range paths {
 		res, err := ext.Extract(path, []byte(files[path]))
-		require.NoError(t, err, "go extract %s", path)
+		require.NoError(t, err, "extract %s", path)
 		g.AddBatch(res.Nodes, res.Edges)
 		if res.Tree != nil {
 			res.Tree.Release()
@@ -240,6 +245,136 @@ func registerClean() {
 			}))
 			for _, resp := range []map[string]any{freshResp, incResp} {
 				assertGoValueUsageRows(t, "incremental parity", resp, testCaller.ID)
+			}
+		})
+	}
+}
+
+// A file or folder often has several functions with one name: a C declaration
+// and its definition, overloads, versions for different builds, a package and
+// its external tests, or a function and a method. A caller whose link leaves
+// open which one is meant must stay in the default answers beside a confirmed
+// one, whichever of the functions it was linked to.
+func TestFindUsages_RepeatedNameStaysVisible(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		ext            parser.Extractor
+		files          map[string]string
+		callee, caller string
+	}{
+		{"C, declared in the header and defined beside it", languages.NewCExtractor(), map[string]string{
+			"src/text.h": `void release(char *s);
+`,
+			"src/text.c": `#include "text.h"
+
+void release(char *s) { free(s); }
+`,
+			"src/use.c": `#include "text.h"
+
+void run(char *s) { release(s); }
+`,
+		}, "release", "src/use.c::run"},
+		{"C++, twice in one header", languages.NewCppExtractor(), map[string]string{
+			"lib/base.h": `#ifdef USE_FAST
+inline bool fast() { return true; }
+#else
+inline bool fast() { return false; }
+#endif
+`,
+			"lib/format.cc": `#include "base.h"
+
+int width() { return fast() ? 1 : 2; }
+`,
+		}, "fast", "lib/format.cc::width"},
+		{"Go, in a package and its external tests", languages.NewGoExtractor(), map[string]string{
+			"p/common_test.go": `package p
+
+func withLogger(f func()) { f() }
+`,
+			"p/stacktrace_ext_test.go": `package p_test
+
+func withLogger(f func()) { f() }
+`,
+			"p/clock_test.go": `package p
+
+func TestClock() {
+	withLogger(func() {})
+}
+`,
+		}, "withLogger", "p/clock_test.go::TestClock"},
+		{"Python, a function and a method in the caller's file", languages.NewPythonExtractor(), map[string]string{
+			"app/text.py": `class Text:
+    def clean(self):
+        return self
+
+
+def clean(text):
+    return text.strip()
+
+
+def run(text):
+    return clean(text)
+`,
+		}, "clean", "app/text.py::run"},
+		{"JavaScript, a function and a method in the caller's file", languages.NewJavaScriptExtractor(), map[string]string{
+			"app/text.js": `class Text {
+  clean() { return this }
+}
+
+function clean(text) { return text.trim() }
+
+function run(text) { return clean(text) }
+`,
+		}, "clean", "app/text.js::run"},
+		{"Rust, once per build in the caller's file", languages.NewRustExtractor(), map[string]string{
+			"src/search.rs": `#[cfg(unix)]
+fn find(text: &str) -> usize { 1 }
+
+#[cfg(not(unix))]
+fn find(text: &str) -> usize { 2 }
+
+fn run(text: &str) -> usize { find(text) }
+`,
+			"src/other.rs": "fn find(text: &str) -> usize { 3 }\n",
+		}, "find", "src/search.rs::run"},
+		{"JavaScript, in two other files", languages.NewJavaScriptExtractor(), map[string]string{
+			"app/text.js":   "function clean(text) { return text.trim() }\n",
+			"app/number.js": "function clean(number) { return number }\n",
+			"app/use.js":    "function run(text) { return clean(text) }\n",
+		}, "clean", "app/use.js::run"},
+		{"Python, in two other files", languages.NewPythonExtractor(), map[string]string{
+			"app/text.py":   "def clean(text):\n    return text.strip()\n",
+			"app/number.py": "def clean(number):\n    return number\n",
+			"app/use.py":    "def run(text):\n    return clean(text)\n",
+		}, "clean", "app/use.py::run"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			g := producerGraph(t, tc.ext, tc.files)
+			target := ""
+			for _, e := range g.GetOutEdges(tc.caller) {
+				if n := g.GetNode(e.To); n != nil && n.Name == tc.callee && e.Kind == graph.EdgeCalls {
+					target = e.To
+				}
+			}
+			require.NotEmpty(t, target, "the call must be linked to one of the functions")
+			confirmed := addCallerNode(g, "other/main::main", "other/main", 3)
+			g.AddBatch(nil, []*graph.Edge{{
+				From: confirmed.ID, To: target, Kind: graph.EdgeCalls, FilePath: confirmed.FilePath, Line: 4,
+				Origin: graph.OriginASTResolved, Confidence: 0.9,
+			}})
+			srv := adaptiveServer(t, g)
+			for _, tool := range []string{"find_usages", "get_callers"} {
+				resp := decodeJSONResult(t, callTool(t, srv, tool, map[string]any{
+					"id": target, "limit": 0, "max_bytes": 0,
+				}))
+				rows := edgeRowsOf(t, resp)
+				assert.Equal(t, []string{confirmed.ID, tc.caller}, edgeFromOrder(rows), tool)
+				if len(rows) == 2 {
+					assert.EqualValues(t, true, rows[1]["origin_unstamped"], "%s: the other caller is marked as open", tool)
+				}
+				for _, key := range []string{"heuristic_suppressed", "text_matched_suppressed"} {
+					assert.Zero(t, resp[key], "%s: %s", tool, key)
+				}
 			}
 		})
 	}

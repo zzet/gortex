@@ -215,34 +215,49 @@ func (s *Store) ReadUnresolvedEdgePage(ctx context.Context, scan graph.Unresolve
 		args = append(args, []byte(scan.MetaContains))
 	}
 	args = append(args, maxRows)
-	rows, err := s.db.QueryContext(ctx, unresolvedEdgePageSQL(source, generation, extra), args...)
+	query := unresolvedEdgePageSQL(source, generation, extra)
+	indexed := s.edgeGenerationIndexPresent()
+	bytesUsed := 0
+	byteStopped := false
+	// The scope and terminal filters can drop almost every row, so the row limit
+	// does not bound what one statement reads. Each statement stops at the
+	// row-id window, which ends its read snapshot, and the page continues.
+	for lowerBound < scan.HighWaterID && len(page.Edges) < maxRows && !byteStopped {
+		end := min(scan.HighWaterID, lowerBound+edgeRowIDScanWindow)
+		args[1], args[2], args[len(args)-1] = lowerBound, end, maxRows-len(page.Edges)
+		var err error
+		if byteStopped, err = s.readUnresolvedEdgeWindow(ctx, query, args, &page, &bytesUsed, maxBytes); err != nil {
+			return page, err
+		}
+		if lowerBound, err = s.edgesLightGapEnd(ctx, s.db, indexed, end, scan.HighWaterID); err != nil {
+			return page, err
+		}
+	}
+	page.Exhausted = page.NextID >= scan.HighWaterID || (!byteStopped && len(page.Edges) < maxRows)
+	return page, nil
+}
+
+// readUnresolvedEdgeWindow appends the rows of one statement to page. It
+// reports whether the page reached its byte bound.
+func (s *Store) readUnresolvedEdgeWindow(ctx context.Context, query string, args []any, page *graph.UnresolvedEdgePage, bytesUsed *int, maxBytes int) (bool, error) {
+	rows, err := s.db.QueryContext(ctx, query, args...)
 	if err != nil {
-		return page, err
+		return false, err
 	}
 	defer rows.Close()
-
-	bytesUsed := 0
-	rowsRead := 0
-	byteStopped := false
 	for rows.Next() {
 		id, edge, encodedBytes, scanErr := scanUnresolvedEdge(rows)
 		if scanErr != nil {
-			return page, scanErr
+			return false, scanErr
 		}
-		rowsRead++
 		page.NextID = id
 		page.Edges = append(page.Edges, edge)
-		bytesUsed += encodedBytes
-		if bytesUsed >= maxBytes {
-			byteStopped = true
-			break
+		*bytesUsed += encodedBytes
+		if *bytesUsed >= maxBytes {
+			return true, nil
 		}
 	}
-	if err := rows.Err(); err != nil {
-		return page, err
-	}
-	page.Exhausted = page.NextID >= scan.HighWaterID || (!byteStopped && rowsRead < maxRows)
-	return page, nil
+	return false, rows.Err()
 }
 
 func scanUnresolvedEdge(scanner interface{ Scan(...any) error }) (int64, *graph.Edge, int, error) {

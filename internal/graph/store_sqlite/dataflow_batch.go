@@ -79,6 +79,9 @@ func (s *Store) walkEdgeRowIDWindows(highWater int64, page func(after, end int64
 	}
 }
 
+const edgeRowIDGapSQL = `SELECT MIN(id) FROM edges INDEXED BY ` + edgesByGenerationIndexName +
+	` WHERE view_gen = ? AND id > ? AND id <= ?`
+
 // edgeRowIDGapEnd returns the id just below the generation's first edge after
 // after, or highWater when it has none. edges_by_generation (view_gen, id)
 // answers with one seek; without it the walk keeps its plain windows.
@@ -86,8 +89,7 @@ func (s *Store) edgeRowIDGapEnd(indexed bool, after, highWater int64) int64 {
 	if !indexed || after >= highWater {
 		return after
 	}
-	rows, release, err := s.queryReadOrActiveBulk(context.Background(), `SELECT MIN(id) FROM edges INDEXED BY `+
-		edgesByGenerationIndexName+` WHERE view_gen = ? AND id > ? AND id <= ?`, s.viewGen, after, highWater)
+	rows, release, err := s.queryReadOrActiveBulk(context.Background(), edgeRowIDGapSQL, s.viewGen, after, highWater)
 	if err != nil {
 		if !isNoSuchIndexErr(err) {
 			panicOnFatal(err)

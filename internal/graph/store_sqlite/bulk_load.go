@@ -1318,6 +1318,7 @@ func (s *Store) sealBulkIndexesLocked(reason string) error {
 	if conn == nil || !s.bulkIndexesDeferred {
 		return nil
 	}
+	defer s.writeMu.beginIndexBuild()()
 	s.markMutationReceiptsIncompleteLocked()
 	ctx := context.Background()
 	started := time.Now()

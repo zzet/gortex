@@ -205,6 +205,9 @@ type ViewBuildGate struct {
 	// activeSince and holder describe the active build (Stats).
 	activeSince time.Time
 	holder      *ViewBuildLaneHolder
+	// commitLayers are the commit layer builds running or waiting for the lane
+	// (NoteCommitLayer).
+	commitLayers map[*commitLayerNote]struct{}
 
 	// activePriority is the priority the active build was granted at.
 	// yield is the cooperative-preemption channel a background holder armed
@@ -963,6 +966,21 @@ func (g *ViewBuildGate) retirementDemand() (interactive, background bool) {
 	defer g.mu.Unlock()
 	g.promoteDemandedLocked()
 	return len(g.interactive) > 0, len(g.background) > 0
+}
+
+// interactiveWaiting reports an interactive build that waits for the lane and
+// could take it. NoteYieldable does not ask every background holder to yield to
+// one, so a holder that waits for something else has to look for itself. A
+// queued background build becomes one when it is asked for, and the gate learns
+// of that only when it samples the demand.
+func (g *ViewBuildGate) interactiveWaiting() bool {
+	if g == nil {
+		return false
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.promoteDemandedLocked()
+	return g.eligibleCountLocked(g.interactive) > 0
 }
 
 func (g *ViewBuildGate) Stats() ViewBuildGateStats {

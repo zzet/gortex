@@ -2,12 +2,14 @@ package mcp
 
 import (
 	"sync"
+	"time"
 
 	"github.com/zzet/gortex/internal/parser"
 )
 
 type sourceNameCountingExtractor struct {
 	parser.Extractor
+	wait  time.Duration // how long each file takes
 	mu    sync.Mutex
 	paths []string
 }
@@ -16,6 +18,7 @@ func (e *sourceNameCountingExtractor) Extract(path string, content []byte) (*par
 	e.mu.Lock()
 	e.paths = append(e.paths, path)
 	e.mu.Unlock()
+	time.Sleep(e.wait)
 	return e.Extractor.Extract(path, content)
 }
 

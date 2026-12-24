@@ -13,6 +13,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/mark3labs/mcp-go/mcp"
@@ -87,6 +88,12 @@ type requestView struct {
 	// core reader falls back to the base corpus.
 	checkoutRouteBuilding bool
 	checkoutRouteBehind   bool
+	// olderThanTextLook is set when a text search was answered from files that
+	// the checkout's first look after a restart or a park found, and this view
+	// was selected before it. selectedAgain marks the view that took its place
+	// (searchAgainAfterFirstLook).
+	olderThanTextLook atomic.Bool
+	selectedAgain     bool
 	// Whole-checkout pending reads must bind the projections that justified
 	// selection before their withdrawn stack can claim exactness.
 	pendingGraphProjectionKeys []string
