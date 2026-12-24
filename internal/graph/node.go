@@ -38,6 +38,14 @@ const (
 	// MetaFileScopeType distinguishes a unique top-level Java declaration
 	// from nested types whose graph IDs also use the unqualified name.
 	MetaFileScopeType = "file_scope_type"
+	// MetaPartialIdentity marks a C# `partial` type that can have parts in
+	// other files. Its value is the namespace, the enclosing types and the
+	// number of type parameters: parts of one type have the same name and
+	// the same identity.
+	MetaPartialIdentity = "partial_identity"
+	// MetaEnclosingType is the name of the type a nested C# type is
+	// declared in; a nested type's ID has only its own name.
+	MetaEnclosingType = "enclosing_type"
 )
 
 type NodeKind string

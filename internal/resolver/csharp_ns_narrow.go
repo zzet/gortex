@@ -511,13 +511,40 @@ func csharpNarrowEligible(c *graph.Node) bool {
 		sameLanguageFamily("csharp", c.Language)
 }
 
+// csharpNestedTypeInScope returns the candidate that is a nested type of a
+// type around the reference. C# looks there before it looks in namespaces,
+// so an unqualified name means that type. Only a type of the same file is
+// found: the reference's line shows which types are around it.
+func (r *Resolver) csharpNestedTypeInScope(e *graph.Edge, candidates []*graph.Node) *graph.Node {
+	if fqn, _ := e.Meta["target_fqn"].(string); fqn != "" {
+		return nil
+	}
+	for _, c := range candidates {
+		if c.FilePath != e.FilePath || c.ID == e.From || !csharpNarrowEligible(c) {
+			continue
+		}
+		name, _ := c.Meta[graph.MetaEnclosingType].(string)
+		if name == "" {
+			continue
+		}
+		if outer := r.cachedGetNode(c.FilePath + "::" + name); outer != nil && outer.StartLine <= e.Line && e.Line <= outer.EndLine {
+			return c
+		}
+	}
+	return nil
+}
+
 // csharpNarrowByNamespace filters same-named C# type candidates to the
+// ones the reference can see: a nested type of a type around it, then the
 // namespaces the referencing file can see: written qualifier, then
 // enclosing namespaces (deepest wins), then using directives. Same
 // contract as phpNarrowByTargetFQN — narrowing only, never a loss.
 func (r *Resolver) csharpNarrowByNamespace(e *graph.Edge, candidates []*graph.Node) []*graph.Node {
 	if len(candidates) < 2 || !strings.HasSuffix(e.FilePath, ".cs") {
 		return nil
+	}
+	if nested := r.csharpNestedTypeInScope(e, candidates); nested != nil {
+		return []*graph.Node{nested}
 	}
 
 	// A written qualifier (Meta["target_fqn"]) is the strongest evidence.

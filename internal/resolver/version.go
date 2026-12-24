@@ -97,7 +97,10 @@ import (
 // Taking a guessed call back keeps another call's link in the same row.
 // Go imports in a module with replace directives or a go.work bind only to the
 // package they name, not to a folder sharing the last path segment.
-const ResolutionSemanticsVersion = 27
+// C# types merge only as parts of one type: declared `partial`, with the same
+// namespace, enclosing types and number of type parameters. An unqualified C#
+// type name means the nested type of a type around it before any other type.
+const ResolutionSemanticsVersion = 28
 
 // resolverVersionDomain versions the ENCODING below, not the contract. Two
 // fingerprints that disagree about how the preimage is rendered must not be

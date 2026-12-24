@@ -41,7 +41,7 @@ var extractorVersions = map[string]int{
 	//   "go": 2,
 	"c":          generatedParserProjectionPolicyVersion, // generated parser projection covers all strictly detected table sizes
 	"php":        5,                                      // HTTP client consumers record host/external metadata and skip unresolved dynamic root calls (was: framework edges and attribute args are emitted in a stable order; re-resolve so implements edges guessed from method names are dropped; only declared ones are kept; class/interface inheritance now emits typed structural edges)
-	"csharp":     28,                                     // member-access receivers that name the enclosing type's own field, property or primary-constructor parameter carry its type (was: HTTP consumers record host/external metadata and skip unresolved dynamic root calls; body-less interface members carry "bodyless", so the dead-code report tells them from default implementations; re-resolve so implements edges guessed from method names are dropped; only declared ones are kept)
+	"csharp":     29,                                     // `partial` types carry their namespace, enclosing types and arity, so only parts of one type merge; nested types carry the name of the type around them (was: member-access receivers that name the enclosing type's own field, property or primary-constructor parameter carry its type; HTTP consumers record host/external metadata and skip unresolved dynamic root calls; body-less interface members carry "bodyless", so the dead-code report tells them from default implementations; re-resolve so implements edges guessed from method names are dropped; only declared ones are kept)
 	"rust":       14,                                     // re-resolve Rust calls without the workspace name-only fallback
 	"vbnet":      2,                                      // re-resolve so implements edges guessed from method names are dropped; only declared ones are kept
 	"scala":      4,                                      // tree-sitter-scala v0.26.15 parses `val a, List(b) = …` as one val_definition instead of an ERROR (was: HTTP client consumers record host/external metadata and skip unresolved dynamic root calls; explicitly instantiated generic calls emit call edges)
@@ -101,8 +101,9 @@ var extractorVersions = map[string]int{
 // current output. Record the language's new version here in the same change
 // that raises it in extractorVersions.
 var extractorRestateVersions = map[string]int{
-	"go":   15, // drop stored calls and argument links of older resolver rules; links an earlier upgrade left without their go-types mark are checked again
-	"rust": 14, // drop previously stored calls to unrelated same-named methods
+	"csharp": 29, // drop stored merges of types that are not parts of one `partial` type
+	"go":     15, // drop stored calls and argument links of older resolver rules; links an earlier upgrade left without their go-types mark are checked again
+	"rust":   14, // drop previously stored calls to unrelated same-named methods
 }
 
 // extractorSaltExtLang maps a freshness extension key to the language

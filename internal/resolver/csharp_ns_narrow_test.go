@@ -392,3 +392,55 @@ func TestCSharpFileNamespaceSet_AnySliceMetaShapes(t *testing.T) {
 		t.Fatalf("[]any using_static not read: %v", ns.statics)
 	}
 }
+
+// Nested types of different classes can share a name. An unqualified name means
+// the nested type of a class around it; any other nested type is not in scope.
+func TestCSharpNamespaceNarrow_NestedTypeOfEnclosingClass(t *testing.T) {
+	const one, two = "app/One.cs", "app/Two.cs"
+	for _, tc := range []struct {
+		name string
+		line int
+		fqn  string
+		want string
+	}{
+		{name: "in the class of the nested type", line: 8, want: two + "::Person"},
+		{name: "in another class of the file", line: 15, want: one + "::Person"},
+		{name: "qualified name", line: 8, fqn: "App.Person", want: one + "::Person"},
+	} {
+		for _, kind := range []graph.EdgeKind{graph.EdgeExtends, graph.EdgeInstantiates} {
+			t.Run(tc.name+"/"+string(kind), func(t *testing.T) {
+				g := graph.New()
+				add := func(file, name, outer string, start, end int) {
+					meta := map[string]any{"scope_ns": "App"}
+					if outer != "" {
+						meta[graph.MetaEnclosingType] = outer
+					}
+					g.AddNode(&graph.Node{
+						ID: file + "::" + name, Kind: graph.KindType, Name: name, FilePath: file,
+						StartLine: start, EndLine: end, Language: "csharp", RepoPrefix: "app", Meta: meta,
+					})
+				}
+				for _, file := range []string{one, two} {
+					g.AddNode(&graph.Node{ID: file, Kind: graph.KindFile, Name: file, FilePath: file, Language: "csharp", RepoPrefix: "app"})
+				}
+				add(one, "Person", "", 3, 5)
+				add(two, "Two", "", 3, 12)
+				add(two, "Person", "Two", 5, 7)
+				add(two, "Employee", "Two", 8, 11)
+				add(two, "Other", "", 14, 17)
+				ref := &graph.Edge{From: two + "::Employee", To: "unresolved::Person", Kind: kind, FilePath: two, Line: tc.line}
+				if tc.line > 12 {
+					ref.From = two + "::Other"
+				}
+				if tc.fqn != "" {
+					ref.Meta = map[string]any{"target_fqn": tc.fqn}
+				}
+				g.AddEdge(ref)
+
+				New(g).ResolveAll()
+
+				assert.Equal(t, tc.want, ref.To)
+			})
+		}
+	}
+}
