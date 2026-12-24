@@ -17,6 +17,7 @@ import (
 	"slices"
 	"sort"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -666,17 +667,21 @@ func beginTopologyWriteContext(ctx context.Context, g graph.Store, prefix string
 			if changed {
 				c := &t.coupling
 				// What the mutation held and what its repository is coupled
-				// with; the whole graph when it held the whole graph or the
-				// coupling is not known. The couplings its frontier made are
-				// read after it returns, and what they join is retired when
-				// that read lands.
+				// with; the whole graph when it held the whole graph, the
+				// coupling is not known, or an edge moved outside of these
+				// repositories: one that was bound inside another repository
+				// joins none, so the read of the frontier would not tell. The
+				// couplings the frontier made are read after the mutation
+				// returns, and what they join is retired when that read lands.
 				var retired []string
 				if prefix == "" || frontier == nil {
 					// Edges anywhere may have moved.
 					c.forget(g)
 				} else {
 					if scope != nil && c.known(g) {
-						retired = mergeScopes(c.component(prefix), scope)
+						if own := mergeScopes(c.component(prefix), scope); filesIn(own, frontier) {
+							retired = own
+						}
 					}
 					t.learnRepoCoupling(g, prefix, frontier)
 				}
@@ -724,6 +729,20 @@ func mergeScopes(a, b []string) []string {
 		}
 	}
 	return out
+}
+
+// filesIn reports whether every file lies in one of the repositories. A file's
+// repository cannot be cut out of its path, since a name may contain a slash.
+func filesIn(repos, files []string) bool {
+	for _, file := range files {
+		if !slices.ContainsFunc(repos, func(repo string) bool {
+			rest, ok := strings.CutPrefix(file, repo)
+			return ok && strings.HasPrefix(rest, "/")
+		}) {
+			return false
+		}
+	}
+	return true
 }
 
 // repoCoupling groups the repositories of one store whose reach records can
