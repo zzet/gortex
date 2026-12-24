@@ -32,8 +32,8 @@ import (
 // Nothing about the debt is stored beyond those producer rows and the
 // generations' file masks: derivedDebt reads it off the routed chain
 // bottom-up, so a restart, an undo, a fold and a HEAD move follow from the
-// one rule. A view counts a deferred layer satisfied when a complete layer
-// above it covers its paths (graphview.followupSatisfied).
+// one rule. A view counts a deferred or failed layer satisfied when complete
+// layers above it cover its paths (graphview.followupSatisfied).
 //
 // An edit that enriches in its own build owes the same debt when its Go pass
 // was cut short (unfinishedGoPassReason). It then schedules a follow-up even
@@ -91,6 +91,12 @@ var errCloneProjectionIntegrity = errors.New("clone projection integrity check f
 
 const cloneProjectionRetryDelay = time.Minute
 
+// errFollowupRefused ends a follow-up that has nothing to publish: the
+// workspace cap refused its Go pass, no other language's pass ran and no clone
+// rows were owed. Its generation would only lengthen the chain; the debt stands
+// for the follow-up of the next edit.
+var errFollowupRefused = errors.New("the workspace cap refused the follow-up's Go pass")
+
 // enrichmentFollowup is a coordinator's follow-up schedule, not its debt.
 type enrichmentFollowup struct {
 	mu      sync.Mutex
@@ -126,7 +132,7 @@ type enrichmentFollowup struct {
 
 // EnrichmentFollowupStats counts what the follow-ups of one checkout did.
 type EnrichmentFollowupStats struct {
-	Started, Landed, Canceled, HeadMoved, NotNeeded, Failed int
+	Started, Landed, Canceled, HeadMoved, NotNeeded, Refused, Failed int
 	// LastPaths is how many paths the last landed follow-up enriched.
 	LastPaths int
 }
@@ -514,6 +520,7 @@ const (
 	followupNotNeeded  EnrichmentFollowupOutcome = "not_needed"
 	followupCanceled   EnrichmentFollowupOutcome = "canceled"
 	followupHeadMoved  EnrichmentFollowupOutcome = "head_moved"
+	followupRefused    EnrichmentFollowupOutcome = "refused"
 	followupFailed     EnrichmentFollowupOutcome = "failed"
 	followupBackingOff EnrichmentFollowupOutcome = "backing_off"
 )
@@ -657,6 +664,9 @@ func (c *CheckoutCoordinator) runEnrichmentFollowupBuild(ctx context.Context, st
 		if ctx.Err() != nil {
 			return c.noteFollowup(followupCanceled, top, len(paths), started, nil)
 		}
+		if errors.Is(err, errFollowupRefused) {
+			return c.noteFollowup(followupRefused, top, len(paths), started, nil)
+		}
 		return c.noteFollowup(followupFailed, top, len(paths), started, err)
 	}
 	if !c.installEnrichmentFollowup(ctx, top, built) {
@@ -696,6 +706,8 @@ func (c *CheckoutCoordinator) noteFollowup(outcome EnrichmentFollowupOutcome, to
 		s.HeadMoved++
 	case followupNotNeeded:
 		s.NotNeeded++
+	case followupRefused:
+		s.Refused++
 	case followupFailed:
 		s.Failed++
 		if errors.Is(err, errCloneProjectionIntegrity) {

@@ -1314,7 +1314,8 @@ func (m *Materializer) completeness(generations []*store_sqlite.Store) (Complete
 				}
 				continue
 			}
-			if id != CapContracts && row.State == store_sqlite.ProducerStateIncomplete && row.Reason == ReasonDeferredToFollowup {
+			if id != CapContracts && row.State == store_sqlite.ProducerStateIncomplete &&
+				(row.Reason == ReasonDeferredToFollowup || row.Reason == ReasonGoTypecheckFailed) {
 				satisfied, err := followupSatisfied(generations, stack, index, id)
 				if err != nil {
 					return nil, WrapViewError(CodeCheckoutInaccessible,
@@ -1404,6 +1405,14 @@ func (l *producerLayer) coveredPaths(handle *store_sqlite.Store) (map[string]str
 // above owes nothing either). Nothing sealed is rewritten: a view whose stack
 // lacks the follow-up's layer still reads incomplete, and an older binary,
 // which does not apply this rule, reads incomplete too (the cautious side).
+//
+// A generation whose Go pass failed (ReasonGoTypecheckFailed) owes no
+// follow-up, but a later edit of the same files type-checks them again, so the
+// same layers above satisfy it.
+//
+// The rule reads separate layers. A chain fold keeps the incomplete row of any
+// member, repaired above or not, so a view over the folded chain reads
+// incomplete again until layers above it cover all its paths.
 func followupSatisfied(generations []*store_sqlite.Store, stack []producerLayer, index int, id CapabilityID) (bool, error) {
 	owed, err := stack[index].coveredPaths(generations[index])
 	if err != nil {

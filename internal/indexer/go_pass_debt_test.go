@@ -180,6 +180,9 @@ func TestAFailedGoPassIsNotOwed(t *testing.T) {
 	out = coordinatorReconcile(t, c)
 	require.Len(t, provider.enriched(), 2)
 	require.Equal(t, store_sqlite.ProducerStateComplete, semanticRow(t, f.store, out.DirtyGenerationID).State)
+	view := chainMaterialize(t, f)
+	defer view.Close()
+	require.Equal(t, graphview.StateComplete, view.Completeness.State(graphview.CapSemantic), "the next edit type-checked the failed layer's file")
 }
 
 // A follow-up whose own Go pass cannot finish ends the debt, or every later
@@ -224,25 +227,66 @@ func TestAFollowupsUnfinishedGoPass(t *testing.T) {
 }
 
 // A follow-up the workspace cap refused ran no Go pass, so the debt stands
-// until one is admitted.
+// until one is admitted. It adds a generation to the chain only when it paid
+// something else: the clone rows of a changed function body.
 func TestARefusedFollowupPaysNothing(t *testing.T) {
-	provider := &scriptedGoProvider{checkoutEnrichSpy: &checkoutEnrichSpy{}, script: []error{context.DeadlineExceeded}}
-	f, c, mgr := goPassCoordinator(t, semantic.Config{CheckoutLSPMaxWorkspaces: 1}, provider)
-	enrichableWorktree(t, f.worktree, "timed-out")
-	coordinatorReconcile(t, c)
-	owed := semanticOwed(t, c)
-	require.NotEmpty(t, owed)
+	const changedBody = `package fixture
 
-	release, ok := mgr.CheckoutWorkspaces().Acquire("go", filepath.Join(f.primary, "..", "elsewhere"))
-	require.True(t, ok)
-	require.Equal(t, followupLanded, c.runEnrichmentFollowup(t.Context()))
-	require.Len(t, provider.enriched(), 1)
-	require.Equal(t, owed, semanticOwed(t, c))
+func Island() {
+	total, seen := 0, map[int]bool{}
+	for i := 0; i < 40; i++ {
+		if i%3 == 0 && !seen[i] {
+			seen[i] = true
+			total += i * 7
+		} else if total > 100 {
+			total -= i + 5
+		}
+	}
+	for k := range seen {
+		total ^= k
+	}
+	println(total, len(seen))
+}
+`
+	for _, tc := range []struct {
+		name, source string
+		clones       bool
+		refused      EnrichmentFollowupOutcome
+	}{
+		{name: "only the Go pass is owed", source: "package fixture\n\ntype Harbor struct{}\n\nfunc Island() {\n}\n", refused: followupRefused},
+		{name: "clone rows are owed too", source: changedBody, clones: true, refused: followupLanded},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			provider := &scriptedGoProvider{checkoutEnrichSpy: &checkoutEnrichSpy{}, script: []error{context.DeadlineExceeded}}
+			f, c, mgr := goPassCoordinator(t, semantic.Config{CheckoutLSPMaxWorkspaces: 1}, provider)
+			worktreeWrite(t, f.worktree, "island.go", tc.source)
+			out := coordinatorReconcile(t, c)
+			owed := semanticOwed(t, c)
+			require.NotEmpty(t, owed)
+			debt, _, err := c.PendingDerived(t.Context())
+			require.NoError(t, err)
+			require.Equal(t, tc.clones, len(debt[graphview.CapSimilarity].Paths) > 0)
 
-	release()
-	require.Equal(t, followupLanded, c.runEnrichmentFollowup(t.Context()))
-	require.Len(t, provider.enriched(), 2)
-	require.Empty(t, semanticOwed(t, c))
+			release, ok := mgr.CheckoutWorkspaces().Acquire("go", filepath.Join(f.primary, "..", "elsewhere"))
+			require.True(t, ok)
+			require.Equal(t, tc.refused, c.runEnrichmentFollowup(t.Context()))
+			require.Len(t, provider.enriched(), 1)
+			require.Equal(t, owed, semanticOwed(t, c))
+			require.True(t, c.defersEnrichment())
+			require.Equal(t, tc.clones, f.route().DirtyGenerationID != out.DirtyGenerationID)
+
+			// Nothing but the Go pass is owed now.
+			top := f.route().DirtyGenerationID
+			require.Equal(t, followupRefused, c.runEnrichmentFollowup(t.Context()))
+			require.Equal(t, top, f.route().DirtyGenerationID)
+
+			release()
+			require.Equal(t, followupLanded, c.runEnrichmentFollowup(t.Context()))
+			require.Len(t, provider.enriched(), 2)
+			require.Empty(t, semanticOwed(t, c))
+			require.False(t, c.defersEnrichment())
+		})
+	}
 }
 
 // The graph.semantic row of a working-tree build, for every end of its Go

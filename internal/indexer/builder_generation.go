@@ -3536,6 +3536,11 @@ func (b *SparseGenerationBuilder) declareProducers(
 	handle *store_sqlite.Store,
 	report *BuildReport,
 ) error {
+	// Nothing to declare that the layers below do not say already.
+	if req.followup && report.Enrichment.GoPass == semantic.GoPassRefused &&
+		len(report.Enrichment.Ran) == 0 && !b.needsCloneFollowup(req, report) {
+		return errFollowupRefused
+	}
 	vector := store_sqlite.ProducerCompleteness{
 		Producer: string(graphview.CapSearchVector),
 		State:    store_sqlite.ProducerStateDisabledByConfig,
@@ -4044,8 +4049,9 @@ func unfinishedGoPassReason(pass semantic.GoPassState, followup bool) string {
 		}
 		return graphview.ReasonDeferredToFollowup
 	case semantic.GoPassRefused:
-		// A follow-up that was not admitted has paid nothing. An edit's own
-		// build asks for a slot again with the next edit.
+		// A follow-up published for another language or for its clone rows
+		// still owes the Go pass. An edit's own build asks for a slot again
+		// with the next edit.
 		if followup {
 			return graphview.ReasonDeferredToFollowup
 		}
