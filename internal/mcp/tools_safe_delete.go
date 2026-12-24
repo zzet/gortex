@@ -628,7 +628,9 @@ func (s *Server) planPendingDeletes(ctx context.Context, pending []*pendingDelet
 			}
 		}
 		if parseGateLanguage(abs) == "python" {
-			fillEmptiedPythonBlocks(content, lines, bucket)
+			if err := adjustPythonDeletes(content, lines, bucket); err != nil {
+				return nil, fmt.Errorf("%s: %w", s.repoRelativeForRequest(ctx, abs), err)
+			}
 		}
 		for _, p := range bucket {
 			p.preview = strings.Join(lines[p.start-1:p.end], "\n")
@@ -640,7 +642,7 @@ func (s *Server) planPendingDeletes(ctx context.Context, pending []*pendingDelet
 		}
 		newContent := []byte(strings.Join(lines, "\n"))
 		if parseGateEnabled() {
-			if gate := checkParseGate(abs, content, newContent); gate.Blocked {
+			if gate := s.checkAcknowledgedParseGate(ctx, abs, content, newContent); gate.Blocked {
 				return nil, fmt.Errorf(
 					"parse gate: this delete would introduce %d new %s parse error(s) in %s (was %d, would be %d) and was refused. Make the change with edit_file instead",
 					gate.NewErrors-gate.OldErrors, gate.Language, s.repoRelativeForRequest(ctx, abs), gate.OldErrors, gate.NewErrors)
@@ -651,25 +653,32 @@ func (s *Server) planPendingDeletes(ctx context.Context, pending []*pendingDelet
 	return plans, nil
 }
 
-// fillEmptiedPythonBlocks marks where a `pass` has to stand in because the
-// deletes take every statement of a block that itself stays, such as the only
-// method of a class. The grammar accepts a class without a body, so the parse
-// gate cannot see this. Several deletes in one block get a single `pass`, at
-// the first of them.
-func fillEmptiedPythonBlocks(content []byte, lines []string, bucket []*pendingDelete) {
+// adjustPythonDeletes covers two breakages of a Python delete that the parse
+// gate cannot see, because the grammar accepts the result.
+//
+// A block that loses every statement while it stays itself, such as the class
+// of an only method, gets a `pass`. Several deletes in one block get a single
+// one, at the first of them.
+//
+// A decorator is outside the lines of its definition. It would stay behind and
+// apply to whatever follows, so that delete is refused.
+func adjustPythonDeletes(content []byte, lines []string, bucket []*pendingDelete) error {
 	lang := astquery.DefaultLanguageResolver("python")
 	if lang == nil {
-		return
+		return nil
 	}
 	tree, err := parser.ParseFile(content, lang)
 	if err != nil || tree == nil {
-		return
+		return nil // no syntax to go by; the parse gate has the last word
 	}
 	pt := parser.NewParseTree(tree, content, "python")
 	defer pt.Release()
 
+	rows := func(n *sitter.Node) (int, int) {
+		return int(n.StartPoint().Row) + 1, int(n.EndPoint().Row) + 1
+	}
 	coveredBy := func(n *sitter.Node) *pendingDelete {
-		start, end := int(n.StartPoint().Row)+1, int(n.EndPoint().Row)+1
+		start, end := rows(n)
 		for _, p := range bucket {
 			if p.start <= start && end <= p.end {
 				return p
@@ -677,8 +686,26 @@ func fillEmptiedPythonBlocks(content []byte, lines []string, bucket []*pendingDe
 		}
 		return nil
 	}
-	var walk func(n *sitter.Node)
-	walk = func(n *sitter.Node) {
+	touched := func(n *sitter.Node) bool {
+		start, end := rows(n)
+		for _, p := range bucket {
+			if p.start <= end && start <= p.end {
+				return true
+			}
+		}
+		return false
+	}
+	var walk func(n *sitter.Node) error
+	walk = func(n *sitter.Node) error {
+		if n.Type() == "decorated_definition" {
+			if def := n.ChildByFieldName("definition"); def != nil {
+				if p := coveredBy(def); p != nil {
+					return fmt.Errorf(
+						"%s has a decorator on line %d, which this delete would leave behind for the next definition. Remove both with edit_file instead",
+						p.node.ID, int(n.StartPoint().Row)+1)
+				}
+			}
+		}
 		var first *pendingDelete
 		emptied := n.Type() == "block"
 		for i := 0; i < int(n.NamedChildCount()); i++ {
@@ -694,13 +721,17 @@ func fillEmptiedPythonBlocks(content []byte, lines []string, bucket []*pendingDe
 			}
 			if p == nil {
 				emptied = false
-				walk(child)
+				if touched(child) {
+					if err := walk(child); err != nil {
+						return err
+					}
+				}
 			} else if first == nil {
 				first = p
 			}
 		}
 		if !emptied || first == nil {
-			return
+			return nil
 		}
 		def := lines[first.node.StartLine-1]
 		first.placeholder = def[:len(def)-len(strings.TrimLeft(def, " \t"))] + "pass"
@@ -711,10 +742,13 @@ func fillEmptiedPythonBlocks(content []byte, lines []string, bucket []*pendingDe
 		if first.end > first.node.EndLine {
 			first.end = first.node.EndLine
 		}
+		return nil
 	}
-	if root := pt.Tree().RootNode(); root != nil {
-		walk(root)
+	root := pt.Tree().RootNode()
+	if root == nil {
+		return nil
 	}
+	return walk(root)
 }
 
 // applyPendingDeletesHeld plans every file under the held path set and
