@@ -216,6 +216,20 @@ func TestDeltaWriterEdgeClaimThatChangesPublishesTheWholeSource(t *testing.T) {
 	}
 }
 
+// TestDeltaWriterLeavesTheGitHistoryBelow: a save does not state the co_change
+// link another file has to the saved one again. The layer below goes on serving
+// it, and the other file's rows are not published for it.
+func TestDeltaWriterLeavesTheGitHistoryBelow(t *testing.T) {
+	f := newEdgeClaimFixture()
+	f.edges = append(f.edges, &Edge{From: "u1.go", To: "cfg.go", Kind: EdgeCoChange, FilePath: "u1.go"})
+	dw := NewDeltaWriter(f.store(), nil)
+	dw.EvictFiles([]string{"cfg.go"})
+	dw.AddBatch(cloneDeltaNodes(f.cfgNodes), append(cloneDeltaEdges(f.cfgEdges), cloneDeltaEdges(f.incoming)...))
+	if payload := dw.Payload(map[string]struct{}{"cfg.go": {}}); len(payload.EdgeSources) != 0 {
+		t.Fatalf("a save published the edges of %v for their git history", payload.EdgeSources)
+	}
+}
+
 // TestDeltaWriterEdgeClaimThenWholeClaimKeepsTheAnswer: a write that needs an
 // edge-claimed source's whole set claims it whole, and the rows under its edge
 // claims (the removed and the re-stated) keep their answer.

@@ -3,12 +3,14 @@ package indexer
 import (
 	"encoding/json"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"time"
 
 	"github.com/zzet/gortex/internal/contracts"
 	"github.com/zzet/gortex/internal/graph"
+	"github.com/zzet/gortex/internal/graph/store_sqlite"
 	"github.com/zzet/gortex/internal/modules"
 )
 
@@ -190,6 +192,20 @@ func (idx *Indexer) isIncrementalContractManifest(absPath string) bool {
 	return relPath == "go.mod" || relPath == "go.work"
 }
 
+// coChangeLinks reads the links the git history gives a file, in both
+// directions. They are about its path and not about its content, so whoever
+// evicts the file to add it again has to put them back. Store.ReplaceFiles
+// leaves them in place, and a worktree's layer has them from the one below.
+func (idx *Indexer) coChangeLinks(graphPath string) []*graph.Edge {
+	store, ok := idx.graph.(*store_sqlite.Store)
+	if !ok {
+		return nil
+	}
+	return slices.DeleteFunc(append(store.GetOutEdges(graphPath), store.GetInEdges(graphPath)...), func(e *graph.Edge) bool {
+		return e == nil || e.Kind != graph.EdgeCoChange
+	})
+}
+
 func splitIncrementalContractManifests(idx *Indexer, files []string) (sources, manifests []string) {
 	for _, filePath := range files {
 		if idx.isIncrementalContractManifest(filePath) {
@@ -237,8 +253,10 @@ func (idx *Indexer) refreshIncrementalContractManifests(files []string) (Derived
 		case "go.mod":
 			if idx.config.Coverage.IsEnabled("modules") {
 				dependencies := idx.storedGoModDependencies(graphPath)
+				coChange := idx.coChangeLinks(graphPath)
 				idx.graph.EvictFile(graphPath)
 				idx.extractOneModuleManifestSource("go.mod", src, modules.ParseGoMod, readGoModModulePath)
+				idx.graph.AddBatch(nil, coChange)
 				plan.Files = append(plan.Files, idx.restoreGoModDependencies(graphPath, src, dependencies)...)
 			}
 		case "go.work":
