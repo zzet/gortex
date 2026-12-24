@@ -39,12 +39,13 @@ type ClaimedDedicatedBaseRequest struct {
 	// tree exactly as it did before this route existed.
 	CopySource GenerationPayloadCopier
 
-	// CopyHeldBy names the checkouts whose commit layer is being built or
-	// waits for the build lane, and nothing once somebody waits for this base.
-	// The copy does not start while it names one: the two write for a long
-	// time and would keep interrupting each other, and publishing the base
-	// first would make that layer obsolete. nil never holds the copy.
-	CopyHeldBy func() []string
+	// HeldBy names the checkouts whose commit layer is being built or waits for
+	// the build lane, and nothing once somebody waits for this base. Neither a
+	// copy nor a re-parse starts while it names one: base and layer both write
+	// for a long time, so a copy would keep yielding to the layer, a re-parse
+	// would take the log space the layer needs to finish, and publishing the
+	// base first would make that layer obsolete. nil never holds the base.
+	HeldBy func() []string
 
 	// InputsRenewed reports whether generation zero's contract inputs, should
 	// they be pending, are about to be accepted, and false once somebody waits
@@ -143,10 +144,11 @@ type GenerationCopyCounts = store_sqlite.GenerationCopyCounts
 // limit are what keep a busy store from starving the build; the re-parse
 // writes in bounded batches and cannot be starved.
 //
-// Before all that, no copy starts while the family builds a commit layer
-// (request.CopyHeldBy). That wait is not an attempt. It holds nothing but the
-// reservation, and all such waits together take at most
-// claimedBaseCopyLayerWaitLimit; then the copy competes as described above.
+// Neither a copy nor the re-parse starts while the family builds a commit layer
+// (request.HeldBy). That wait is not an attempt. It holds nothing but the
+// reservation, and what the build does is decided again after it. All such
+// waits together take at most claimedBaseCopyLayerWaitLimit; then the base
+// competes with the layer.
 //
 // Pending contract inputs refuse the copy only when nobody is about to accept
 // them (request.InputsRenewed): every first index leaves them pending for some
@@ -171,10 +173,10 @@ func (b *SparseGenerationBuilder) BuildClaimedDedicatedBase(ctx context.Context,
 		inputsWaitLeft = b.copyInputsWaitLimit
 	}
 	attempts := 0
-	var refused string
+	var refused string // why no copy is tried any more
 	for {
-		generation, report, err := b.buildClaimedDedicatedBase(ctx, request, "")
-		if errors.Is(err, errCopyHeldByCommitLayer) {
+		generation, report, err := b.buildClaimedDedicatedBase(ctx, request, refused)
+		if errors.Is(err, errBaseHeldByCommitLayer) {
 			if err := b.awaitCommitLayers(ctx, &request, &layerWaitLeft); err != nil {
 				return generation, report, err
 			}
@@ -201,13 +203,13 @@ func (b *SparseGenerationBuilder) BuildClaimedDedicatedBase(ctx context.Context,
 		if attempts > len(retryBackoff) {
 			refused = fmt.Sprintf("the copy yielded to queued writers on all %d attempts", attempts)
 			b.Logger.Info("initial committed base copy yielded on its last attempt; reparse in cooperative batches", fields...)
-			break
+			continue
 		}
 		if err := b.awaitCommitLayers(ctx, &request, &layerWaitLeft); err != nil {
 			return generation, report, err
 		}
 		if refused = b.claimedBaseLogRefusal(attempts, fields); refused != "" {
-			break
+			continue
 		}
 		backoff := retryBackoff[attempts-1]
 		b.Logger.Info("initial committed base copy yielded; retrying the copy", append(fields, zap.Duration("backoff", backoff))...)
@@ -224,11 +226,8 @@ func (b *SparseGenerationBuilder) BuildClaimedDedicatedBase(ctx context.Context,
 			zap.Int64("generation", generationID), zap.Int("attempt", attempts),
 			zap.Duration("waited", waited), zap.Bool("quiet", quiet))
 		// The writers went on committing during the wait.
-		if refused = b.claimedBaseLogRefusal(attempts, fields); refused != "" {
-			break
-		}
+		refused = b.claimedBaseLogRefusal(attempts, fields)
 	}
-	return b.buildClaimedDedicatedBase(ctx, request, refused)
 }
 
 // claimedBaseLogRefusal says why a yielded copy is not retried when the
@@ -244,27 +243,27 @@ func (b *SparseGenerationBuilder) claimedBaseLogRefusal(attempts int, fields []z
 		attempts, logBytes, claimedBaseCopyRetryLogCeiling)
 }
 
-// errCopyHeldByCommitLayer reports that an attempt would copy, and that
-// CopyHeldBy names a checkout. The attempt has written nothing.
-var errCopyHeldByCommitLayer = errors.New("indexer: the base copy waits for a commit layer")
+// errBaseHeldByCommitLayer reports that an attempt would copy or re-parse, and
+// that HeldBy names a checkout. The attempt has written nothing.
+var errBaseHeldByCommitLayer = errors.New("indexer: the committed base waits for a commit layer")
 
-// awaitCommitLayers waits until request.CopyHeldBy has named no checkout for
+// awaitCommitLayers waits until request.HeldBy has named no checkout for
 // claimedBaseCopyRetryQuiet, which spans the pause between two cycles of one
-// build, or until left is used up; the copy is not held again after that. The
+// build, or until left is used up; the base is not held again after that. The
 // caller holds no gate and no bulk window. Without a checkout to wait for it
 // returns at once.
 func (b *SparseGenerationBuilder) awaitCommitLayers(ctx context.Context, request *ClaimedDedicatedBaseRequest, left *time.Duration) error {
-	if request.CopyHeldBy == nil {
+	if request.HeldBy == nil {
 		return nil
 	}
-	holders := request.CopyHeldBy()
+	holders := request.HeldBy()
 	if len(holders) == 0 {
 		return nil
 	}
 	// Watcher start must not wait for a copy that has not begun.
 	firstCopySettled(ctx)()
 	generation := zap.Int64("generation", request.Claim.GenerationID)
-	b.Logger.Info("initial committed base copy waits for a commit layer build",
+	b.Logger.Info("initial committed base waits for a commit layer build",
 		generation, zap.Strings("checkouts", holders), zap.Duration("at_most", *left))
 	quiet := claimedBaseCopyRetryQuiet
 	if b.copyRetryQuiet > 0 {
@@ -274,7 +273,7 @@ func (b *SparseGenerationBuilder) awaitCommitLayers(ctx context.Context, request
 	held := started
 	for {
 		now := time.Now()
-		if len(request.CopyHeldBy()) > 0 {
+		if len(request.HeldBy()) > 0 {
 			held = now
 		}
 		waited := now.Sub(started)
@@ -282,9 +281,9 @@ func (b *SparseGenerationBuilder) awaitCommitLayers(ctx context.Context, request
 		if built || waited >= *left {
 			*left = max(0, *left-waited)
 			if !built {
-				request.CopyHeldBy = nil
+				request.HeldBy = nil
 			}
-			b.Logger.Info("initial committed base copy waited for a commit layer build",
+			b.Logger.Info("initial committed base waited for a commit layer build",
 				generation, zap.Duration("waited", waited), zap.Bool("built", built))
 			return nil
 		}
@@ -532,8 +531,9 @@ func (b *SparseGenerationBuilder) buildClaimedDedicatedBase(ctx context.Context,
 			return 0, BuildReport{}, errCopyHeldByContractInputs
 		}
 	}
-	if takeCopy && request.CopyHeldBy != nil && len(request.CopyHeldBy()) > 0 {
-		return 0, BuildReport{}, errCopyHeldByCommitLayer
+	// A resumed build has written its payload already.
+	if !resume && request.HeldBy != nil && len(request.HeldBy()) > 0 {
+		return 0, BuildReport{}, errBaseHeldByCommitLayer
 	}
 	if takeCopy {
 		route = b.prepareCopiedDedicatedBase(copier, req.RepoPrefix, claim.GenerationID, handle, zeroState)

@@ -195,7 +195,7 @@ func (p *dedicatedBasePublisher) buildObservedClaim(ctx context.Context, observa
 		return observation.Builder.BuildClaimedDedicatedBase(ctx, ClaimedDedicatedBaseRequest{
 			Claim: claim, RootPath: observation.RootPath, WorkspaceID: observation.WorkspaceID,
 			ProjectID: observation.ProjectID, PrePublish: observation.PrePublish,
-			CopyHeldBy: untilClosing(p, observation.CopyHeldBy), InputsRenewed: untilClosing(p, observation.InputsRenewed),
+			HeldBy: untilClosing(p, observation.HeldBy), InputsRenewed: untilClosing(p, observation.InputsRenewed),
 		})
 	}
 	if leases == nil {

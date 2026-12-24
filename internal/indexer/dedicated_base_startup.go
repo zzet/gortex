@@ -695,8 +695,8 @@ func (p *InitialBasePublisher) Outcomes() []InitialBasePublication {
 }
 
 // waiting counts a caller that waits for a publication, until done is called.
-// No copy is held back while there is one (mayWait): what the caller does next
-// may be the very thing the copy would be waiting for.
+// No base is held back while there is one (mayWait): what the caller does next
+// may be the very thing the base would be waiting for.
 func (p *InitialBasePublisher) waiting() (done func()) {
 	p.mu.Lock()
 	p.waiters++
@@ -708,7 +708,7 @@ func (p *InitialBasePublisher) waiting() (done func()) {
 	}
 }
 
-// mayWait reports whether the copy for req may be put off. It may not while a
+// mayWait reports whether the base for req may be put off. It may not while a
 // caller waits for a publication, nor once the repository's HEAD has moved on:
 // then nothing is left to copy for this request, and a newer one is queued
 // behind it.
@@ -718,9 +718,9 @@ func (p *InitialBasePublisher) mayWait(req basePublishRequest) bool {
 	return p.waiters == 0 && p.observed[req.prefix] == req.observed
 }
 
-// copyHeldBy names the checkouts of a family whose commit layer the copy for
-// req waits for (ClaimedDedicatedBaseRequest.CopyHeldBy).
-func (p *InitialBasePublisher) copyHeldBy(familyID string, req basePublishRequest) []string {
+// heldBy names the checkouts of a family whose commit layer the base for req
+// waits for (ClaimedDedicatedBaseRequest.HeldBy).
+func (p *InitialBasePublisher) heldBy(familyID string, req basePublishRequest) []string {
 	if !p.mayWait(req) {
 		return nil
 	}
@@ -1049,7 +1049,7 @@ func (p *InitialBasePublisher) publish(ctx context.Context, req basePublishReque
 
 	observe := func(ctx context.Context) (dedicatedBaseObservation, error) {
 		observation, err := p.observe(ctx, graphID, repoPrefix, target)
-		observation.CopyHeldBy = func() []string { return p.copyHeldBy(graph.FamilyID, req) }
+		observation.HeldBy = func() []string { return p.heldBy(graph.FamilyID, req) }
 		observation.InputsRenewed = func() bool { return p.inputsRenewed(req) }
 		return observation, err
 	}
