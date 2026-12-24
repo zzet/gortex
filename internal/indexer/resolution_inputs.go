@@ -17,6 +17,7 @@ import (
 	"github.com/zzet/gortex/internal/gitstate"
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
+	"github.com/zzet/gortex/internal/indexer/source"
 	"github.com/zzet/gortex/internal/parser/nuxtimports"
 	"github.com/zzet/gortex/internal/parser/tsalias"
 	"github.com/zzet/gortex/internal/resolver"
@@ -928,6 +929,26 @@ func (idx *Indexer) missingParentsOf(plan buildPlan) []tsalias.MissingParent {
 		}
 	}
 	return out
+}
+
+// treeLacksExtendedConfig reports whether an index of the whole committed tree
+// would be marked with graphview.ReasonExtendedConfigMissing: whether one of its
+// JS/TS files looks its aliases up in a config whose parent the tree lacks.
+func treeLacksExtendedConfig(ctx context.Context, repoDir, treeOID string) (bool, error) {
+	src, err := source.NewGitTreeSource(ctx, repoDir, treeOID)
+	if err != nil {
+		return false, err
+	}
+	defer src.Close() //nolint:errcheck // the source is read-only; a close failure cannot lose work
+	tree := sourceManifestTree{rootPath: repoDir, src: src}
+	aliases, missing := tsalias.LoadTreeMissing(tree)
+	lacks := false
+	tree.Files(func(rel string) {
+		lacks = lacks || closureJSTSPath(rel) && slices.ContainsFunc(missing, func(parent tsalias.MissingParent) bool {
+			return aliases.Misses(parent, rel)
+		})
+	})
+	return lacks, ctx.Err()
 }
 
 func resolutionInputsForTree(tree manifestTree) *resolutionInputs {

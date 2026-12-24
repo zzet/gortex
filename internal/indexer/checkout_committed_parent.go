@@ -2,7 +2,9 @@ package indexer
 
 import (
 	"context"
+	"fmt"
 	"slices"
+	"sync"
 
 	"go.uber.org/zap"
 
@@ -67,6 +69,7 @@ const (
 	parentRefusedIncomplete = "incomplete"
 	parentRefusedSemantic   = "semantic_incomplete"
 	parentRefusedClosure    = "closure_truncated"
+	parentRefusedConfig     = graphview.ReasonExtendedConfigMissing
 )
 
 // commitBaseChoice is what one cycle builds its commit layer over.
@@ -100,7 +103,7 @@ func (c *CheckoutCoordinator) chooseCommitBase(
 	ctx context.Context, primary, routed primaryBase, route store_sqlite.CheckoutRoute, targetTree string,
 ) commitBaseChoice {
 	stay := commitBaseChoice{base: routed, fallback: primary, anchorChanges: -1}
-	search := committedParentSearch{anchor: primary, targetTree: targetTree}
+	search := committedParentSearch{primary: primary, anchor: primary, targetTree: targetTree}
 	if route.CommitGenerationID > 0 {
 		row, found, err := c.catalog.GetViewGeneration(ctx, route.CommitGenerationID)
 		if err != nil || found && row.TreeOID == targetTree {
@@ -112,11 +115,6 @@ func (c *CheckoutCoordinator) chooseCommitBase(
 	}
 	switch {
 	case routed.pinAnchor > 0:
-		// Borrowing a branch is not a reason to keep undoing it after this
-		// checkout switches back to main.
-		if primary.treeOID == targetTree || c.pendingPrimaryCommit(primary, targetTree) {
-			return commitBaseChoice{base: primary, fallback: primary, anchorChanges: -1}
-		}
 		search.held = routed
 	case routed.pinned:
 		// A replaced dedicated base keeps its retention policy: the choice is
@@ -128,8 +126,11 @@ func (c *CheckoutCoordinator) chooseCommitBase(
 
 // committedParentSearch is one search for a layer to build targetTree over.
 type committedParentSearch struct {
+	// primary is the family's current base.
+	primary primaryBase
 	// anchor is the dedicated base a new parent has to stand on, and the
-	// answer when no parent is worth it.
+	// answer when no parent is worth it: primary, or the replaced base the
+	// checkout is pinned to.
 	anchor primaryBase
 	// held is the committed parent the routed layer stands on, if any.
 	held primaryBase
@@ -146,14 +147,16 @@ type committedParentSearch struct {
 func (c *CheckoutCoordinator) chooseCommittedParent(
 	ctx context.Context, base primaryBase, targetTree string,
 ) (primaryBase, func(), bool) {
-	choice := c.searchCommitBase(ctx, committedParentSearch{anchor: base, targetTree: targetTree})
+	choice := c.searchCommitBase(ctx, committedParentSearch{primary: base, anchor: base, targetTree: targetTree})
 	return choice.base, choice.release, choice.release != nil
 }
 
-// searchCommitBase decides in this order: a layer that already describes the
-// target, whatever it was built over; the parent a parked build of the target
-// stands on; the parent the checkout already holds, while it is close enough;
-// the closest other layer; the dedicated base.
+// searchCommitBase decides in this order: a whole layer that already describes
+// the target, whatever it was built over; the parent a parked build of the
+// target stands on; the parent the checkout already holds, while it is close
+// enough; the closest other layer; the dedicated base. Over that base an
+// incomplete layer of the target is adopted too, so nothing builds it twice,
+// but only after everything that could give a whole one.
 func (c *CheckoutCoordinator) searchCommitBase(ctx context.Context, search committedParentSearch) commitBaseChoice {
 	anchor, held, targetTree := search.anchor, search.held, search.targetTree
 	direct := commitBaseChoice{base: anchor, fallback: anchor, anchorChanges: -1}
@@ -169,20 +172,21 @@ func (c *CheckoutCoordinator) searchCommitBase(ctx context.Context, search commi
 	if held.pinAnchor > 0 {
 		undecided = keep(-1)
 	}
+	// Borrowing a branch is not a reason to keep undoing it after this checkout
+	// switches back to main: that is the anchor's own tree.
 	if anchor.pinAnchor > 0 || anchor.generationID <= 0 || !validGitOID(anchor.treeOID) || !validGitOID(targetTree) ||
-		anchor.treeOID == targetTree || c.releaseRequestedBasePin() == anchor.generationID ||
-		c.pendingPrimaryCommit(anchor, targetTree) {
+		anchor.treeOID == targetTree || c.releaseRequestedBasePin() == anchor.generationID {
 		return direct
 	}
-	identity := c.commitIdentity(anchor, targetTree)
-	// Preserve exact own-checkout adoption even when its row is older than
-	// the bounded shared scan. This is metadata only: storedCommit can evict
-	// cache entries, which requires build admission the caller has not taken.
-	own, err := c.catalog.FindReusableViewGenerations(ctx, commitGenerationLookup(identity), maxStoredCommitLayerCandidates)
+	lacksConfig := sync.OnceValues(func() (bool, error) { return treeLacksExtendedConfig(ctx, c.root, targetTree) })
+	base, ok, err := c.exactCommitLayer(ctx, search.primary, targetTree, lacksConfig, anchor.generationID, held.pinAnchor)
 	if err != nil {
 		return undecided
 	}
-	if _, ok := selectReusableCommitGeneration(own, generationIdentityKey(identity)); ok {
+	if ok {
+		return commitBaseChoice{base: base, fallback: anchor, anchorChanges: -1}
+	}
+	if c.pendingPrimaryCommit(anchor, targetTree) {
 		return direct
 	}
 	rows, err := c.catalog.ListViewGenerations(ctx, store_sqlite.ViewGenerationFilter{
@@ -201,33 +205,21 @@ func (c *CheckoutCoordinator) searchCommitBase(ctx context.Context, search commi
 		})
 		rows = slices.Insert(rows, 0, search.leaving)
 	}
-	var candidates, built []store_sqlite.ViewGeneration
+	var candidates []store_sqlite.ViewGeneration
 	for _, row := range rows {
 		if row.GenerationKind != CommitLayerGenerationKind || !servableGeneration(row.State) {
 			continue
 		}
-		if sameCommitLayerInputs(row, identity) {
-			// Exact sharing is cheaper than any new build, including one over
-			// a closer parent. Keep its established adoption path unchanged.
-			return direct
-		}
-		if row.TreeOID == targetTree && row.BaseGenerationID != anchor.generationID {
-			built = append(built, row)
-			continue
-		}
 		switch {
-		case row.CheckoutID == "" || !validGitOID(row.TreeOID):
+		case row.CheckoutID == "" || !validGitOID(row.TreeOID) || row.TreeOID == targetTree:
 		case sameCommitLayerInputs(row, c.commitIdentity(anchor, row.TreeOID)):
 			candidates = append(candidates, row)
 		case row.GenerationID != search.leaving.GenerationID || row.BaseGenerationID == held.generationID:
 		case row.BaseGenerationID != anchor.generationID:
-			c.noteParentRefused(ctx, row, parentRefusedAnchor)
+			c.noteParentRefused(ctx, row.GenerationID, parentRefusedAnchor)
 		default:
-			c.noteParentRefused(ctx, row, parentRefusedInputs)
+			c.noteParentRefused(ctx, row.GenerationID, parentRefusedInputs)
 		}
-	}
-	if choice, ok := c.builtOverParent(ctx, search, built); ok {
-		return choice
 	}
 	if choice, ok := c.pendingOverParent(ctx, search, candidates); ok {
 		return choice
@@ -240,10 +232,27 @@ func (c *CheckoutCoordinator) searchCommitBase(ctx context.Context, search commi
 	if err != nil {
 		return undecided
 	}
+	overAnchor, err := c.completenessOver(ctx, anchor.generationID)
+	if err != nil {
+		return undecided
+	}
+	// outlived reports whether a layer over a parent would keep a mark for a
+	// missing config that the target no longer deserves.
+	outlived := func(parent int64) (bool, error) {
+		overParent, err := c.completenessOver(ctx, parent)
+		if err != nil {
+			return false, err
+		}
+		return overParent.keepsOutlivedMark(overAnchor, lacksConfig)
+	}
 	if held.pinAnchor > 0 {
 		heldChanges, err := diffTreeChanges(ctx, c.root, held.treeOID, targetTree)
 		if err != nil || closeCommittedParent(len(heldChanges), len(directChanges)) {
-			return keep(len(directChanges))
+			if marked, err := outlived(held.generationID); err != nil || !marked {
+				return keep(len(directChanges))
+			}
+			c.noteParentRefused(ctx, held.generationID, parentRefusedConfig,
+				zap.Int("changed_paths", len(heldChanges)), zap.Int("base_changed_paths", len(directChanges)))
 		}
 	}
 	if len(directChanges) < minCommittedParentChanges {
@@ -252,13 +261,26 @@ func (c *CheckoutCoordinator) searchCommitBase(ctx context.Context, search commi
 	best := direct
 	bestChanges := len(directChanges)
 	for _, row := range candidates[:min(len(candidates), maxCommittedParentDiffs)] {
+		if row.GenerationID == held.generationID {
+			continue // given up above
+		}
 		changes, err := diffTreeChanges(ctx, c.root, row.TreeOID, targetTree)
 		if err != nil || len(changes) >= bestChanges || !closeCommittedParent(len(changes), len(directChanges)) {
 			continue
 		}
 		parent, view, refused := c.admitCommittedParent(ctx, anchor.graphID, row)
+		if refused == "" {
+			if marked, err := outlived(row.GenerationID); err != nil {
+				refused = parentRefusedUnreadable
+			} else if marked {
+				refused = parentRefusedConfig
+			}
+			if refused != "" {
+				view.Close()
+			}
+		}
 		if refused != "" {
-			c.noteParentRefused(ctx, row, refused,
+			c.noteParentRefused(ctx, row.GenerationID, refused,
 				zap.Int("changed_paths", len(changes)), zap.Int("base_changed_paths", len(directChanges)))
 			continue
 		}
@@ -277,32 +299,158 @@ func (c *CheckoutCoordinator) searchCommitBase(ctx context.Context, search commi
 	return best
 }
 
-// builtOverParent finds a complete layer that already describes the target over
-// a committed parent. Without it, returning to an earlier commit of a branch
-// would index it again: its layer is filed under the parent it was built over,
-// not under the dedicated base.
-func (c *CheckoutCoordinator) builtOverParent(
-	ctx context.Context, search committedParentSearch, built []store_sqlite.ViewGeneration,
-) (commitBaseChoice, bool) {
-	for _, row := range built[:min(len(built), maxCommittedParentDiffs)] {
-		if search.held.pinAnchor > 0 && row.BaseGenerationID == search.held.pinAnchor {
-			// The layer stands directly on the replaced base beneath the held
-			// parent, or is that parent. The checkout stays on that base.
-			if base, ok, err := c.validatedPinnedCommitBaseFor(ctx, search.anchor, row.GenerationID); err == nil && ok {
-				return commitBaseChoice{base: base, fallback: search.anchor, anchorChanges: -1}, true
+// exactCommitLayer finds a whole layer that already describes targetTree and
+// returns the base it was built over, which is what the layer is filed under.
+// Without it, returning to an earlier commit of a branch would index it again.
+//
+// The layer stands directly on one of the dedicated bases, or on a committed
+// parent that does, and an earlier base in the list wins. The first is the one a
+// new layer would be built over, so a match must be as whole as that layer could
+// be. An incomplete layer is no match: it hides neither a whole one nor a build
+// that could be whole.
+func (c *CheckoutCoordinator) exactCommitLayer(
+	ctx context.Context, primary primaryBase, targetTree string, lacksConfig func() (bool, error), dedicated ...int64,
+) (primaryBase, bool, error) {
+	var found primaryBase
+	rows, err := c.commitLayersOfTree(ctx, primary.graphID, targetTree)
+	if err != nil {
+		return found, false, err
+	}
+	best := 2 * len(dedicated)
+	for _, row := range rows {
+		base := primary
+		if row.BaseGenerationID != primary.generationID {
+			pinned, ok, err := c.validatedPinnedCommitBaseFor(ctx, primary, row.GenerationID)
+			if err != nil || !ok {
+				continue
 			}
+			base = pinned
+		} else if !servableGeneration(row.State) || !sameCommitLayerInputs(row, c.commitIdentity(primary, targetTree)) {
 			continue
 		}
-		parentRow, found, err := c.catalog.GetViewGeneration(ctx, row.BaseGenerationID)
-		if err != nil || !found || !sameCommitLayerInputs(row, c.commitIdentity(rowAsBase(parentRow), row.TreeOID)) ||
-			!c.completeCommittedLayer(ctx, row.GenerationID) {
+		// Over the same dedicated base, a layer directly on it reads faster.
+		rank := 2 * slices.Index(dedicated, base.retirementAnchor())
+		if base.pinAnchor > 0 {
+			rank++
+		}
+		if rank < 0 || rank >= best {
 			continue
 		}
-		if choice, ok := c.overParent(ctx, search, parentRow); ok {
-			return choice, true
+		layer, err := c.completenessOver(ctx, row.GenerationID)
+		if err != nil || !layer.resolvesItsTree() {
+			continue
+		}
+		if layer.configMissing {
+			fresh, err := c.completenessOver(ctx, dedicated[0])
+			if err != nil {
+				continue
+			}
+			if outlived, err := layer.keepsOutlivedMark(fresh, lacksConfig); err != nil || outlived {
+				continue
+			}
+		}
+		found, best = base, rank
+	}
+	return found, best < 2*len(dedicated), nil
+}
+
+// commitLayersOfTree lists the stored commit layers of one tree, newest first,
+// whoever built them and over whatever base. Asking for the tree keeps an older
+// layer in reach however many others the family has published since.
+func (c *CheckoutCoordinator) commitLayersOfTree(ctx context.Context, graphID, treeOID string) ([]store_sqlite.ViewGeneration, error) {
+	return c.catalog.ListViewGenerations(ctx, store_sqlite.ViewGenerationFilter{
+		GraphID: graphID, OwnerKind: checkoutLayerOwnerKind,
+		GenerationKind: CommitLayerGenerationKind, TreeOID: treeOID,
+		States: []store_sqlite.ViewGenerationState{store_sqlite.ViewGenerationReady, store_sqlite.ViewGenerationSuperseded},
+		Limit:  maxSharedCommitLayerCandidates,
+	})
+}
+
+// viewCompleteness is what a view over one stored generation and its whole
+// ancestry can answer, for the capabilities a checkout must not lose when it
+// moves to another layer or base. A state is the hardest denial any of the
+// generations declares, as graphview combines them for a view.
+type viewCompleteness struct {
+	local, incoming, semantic graphview.CapabilityState
+	// configMissing says that a generation is marked because its own tree lacks
+	// a config it extends (graphview.ReasonExtendedConfigMissing). The states
+	// leave the mark out: a layer for another tree may not deserve it.
+	configMissing bool
+}
+
+// resolvesItsTree reports whether every generation derived all its own tree allows.
+func (v viewCompleteness) resolvesItsTree() bool {
+	return v.local == graphview.StateComplete && v.incoming == graphview.StateComplete
+}
+
+// worseThan reports whether v answers less than current in any of the three
+// capabilities. The config mark is a separate question (keepsOutlivedMark).
+func (v viewCompleteness) worseThan(current viewCompleteness) bool {
+	return v.local.WorseThan(current.local) || v.incoming.WorseThan(current.incoming) ||
+		v.semantic.WorseThan(current.semantic)
+}
+
+// keepsOutlivedMark reports whether a layer over v would inherit the mark for a
+// missing extended config although its own tree no longer deserves it and a layer
+// over instead would be free of it. While its tree lacks a config itself, a layer
+// is marked over any base, so the mark is no reason to choose another one.
+// lacksConfig answers for that tree and is asked only when the answer matters.
+func (v viewCompleteness) keepsOutlivedMark(instead viewCompleteness, lacksConfig func() (bool, error)) (bool, error) {
+	if !v.configMissing || instead.configMissing {
+		return false, nil
+	}
+	lacks, err := lacksConfig()
+	return err == nil && !lacks, err
+}
+
+// completenessOver combines the producer states of one generation and its whole
+// ancestry. An error means the answer is unknown: a read that failed, or a
+// generation that says nothing about one of the capabilities.
+func (c *CheckoutCoordinator) completenessOver(ctx context.Context, generationID int64) (viewCompleteness, error) {
+	ancestry, err := c.baseViewMaterializer().RouteAncestry(ctx, generationID)
+	if err != nil {
+		return viewCompleteness{}, err
+	}
+	return c.addCompleteness(completeView, ancestry...)
+}
+
+// completeView is where a stack starts: nothing in it denies anything yet.
+var completeView = viewCompleteness{
+	local: graphview.StateComplete, incoming: graphview.StateComplete, semantic: graphview.StateComplete,
+}
+
+// addCompleteness stacks generations on a view that answers as below says.
+func (c *CheckoutCoordinator) addCompleteness(below viewCompleteness, generations ...int64) (viewCompleteness, error) {
+	for _, id := range generations {
+		rows, err := c.producerStates(id)
+		if err != nil {
+			return viewCompleteness{}, err
+		}
+		declared := 0
+		for _, row := range rows {
+			var state *graphview.CapabilityState
+			switch row.Producer {
+			case string(graphview.CapResolutionLocal):
+				state = &below.local
+			case string(graphview.CapIncomingEdges):
+				state = &below.incoming
+			case string(graphview.CapSemantic):
+				state = &below.semantic
+			default:
+				continue
+			}
+			declared++
+			if row.Reason == graphview.ReasonExtendedConfigMissing && wholeForItsTree(row) {
+				below.configMissing = true
+			} else if next := graphview.CapabilityState(row.State); next.WorseThan(*state) {
+				*state = next
+			}
+		}
+		if declared < 3 {
+			return viewCompleteness{}, fmt.Errorf("indexer: generation %d does not declare how complete it is", id)
 		}
 	}
-	return commitBaseChoice{}, false
+	return below, nil
 }
 
 // pendingOverParent keeps the parent of a build of this target that was
@@ -361,12 +509,12 @@ func (c *CheckoutCoordinator) pendingCommit(base primaryBase, targetTree string)
 // noteParentRefused reports a layer the commit could have been built over, were
 // it not for reason.
 func (c *CheckoutCoordinator) noteParentRefused(
-	ctx context.Context, row store_sqlite.ViewGeneration, reason string, fields ...zap.Field,
+	ctx context.Context, generationID int64, reason string, fields ...zap.Field,
 ) {
-	attemptFrom(ctx).parentRefused(row.GenerationID, reason)
+	attemptFrom(ctx).parentRefused(generationID, reason)
 	c.logger.Info("checkout coordinator: committed layer not used as a build base", append([]zap.Field{
 		zap.String("checkout", c.checkoutID),
-		zap.Int64("parent_generation", row.GenerationID),
+		zap.Int64("parent_generation", generationID),
 		zap.String("reason", reason),
 	}, fields...)...)
 }
@@ -416,34 +564,28 @@ func (c *CheckoutCoordinator) admitCommittedParent(
 		view.Close()
 		return empty, nil, parentRefusedDepth
 	}
-	var parentSemantic, anchorSemantic store_sqlite.ProducerState
-	for _, source := range view.GenerationSources() {
-		states, err := source.Handle.ProducerStates()
-		if err != nil {
-			view.Close()
-			return empty, nil, parentRefusedUnreadable
-		}
-		if !completeCommittedParentProducers(states) {
-			view.Close()
-			return empty, nil, parentRefusedIncomplete
-		}
-		for _, state := range states {
-			if state.Producer != string(graphview.CapSemantic) {
-				continue
-			}
-			if source.Handle.ViewGeneration() == row.GenerationID {
-				parentSemantic = state.State
-			} else if source.Handle.ViewGeneration() == anchor.GenerationID {
-				anchorSemantic = state.State
-			}
-		}
+	generations := view.Generations()
+	overAnchor, err := c.addCompleteness(completeView, generations[:len(generations)-1]...)
+	overParent := overAnchor
+	if err == nil {
+		overParent, err = c.addCompleteness(overAnchor, row.GenerationID)
 	}
-	// Do not replace a usable compiler baseline with an interrupted pass.
-	// Equal non-complete states remain eligible: without a semantic manager
-	// both generations honestly declare the same structural-only capability.
-	if parentSemantic != store_sqlite.ProducerStateComplete && parentSemantic != anchorSemantic {
+	refused := ""
+	switch {
+	case err != nil:
+		refused = parentRefusedUnreadable
+	case !overParent.resolvesItsTree():
+		refused = parentRefusedIncomplete
+	case overParent.worseThan(overAnchor):
+		// Do not replace a usable compiler baseline with an interrupted pass.
+		// A parent that is no worse than its base remains eligible: without a
+		// semantic manager both honestly declare the same structural-only
+		// capability.
+		refused = parentRefusedSemantic
+	}
+	if refused != "" {
 		view.Close()
-		return empty, nil, parentRefusedSemantic
+		return empty, nil, refused
 	}
 	return primaryBase{
 		graphID: graphID, generationID: row.GenerationID, treeOID: row.TreeOID,
@@ -455,13 +597,7 @@ func (c *CheckoutCoordinator) completeCommittedLayer(ctx context.Context, genera
 	if ctx.Err() != nil {
 		return false
 	}
-	readStates := c.committedLayerProducers
-	if readStates == nil {
-		readStates = func(id int64) ([]store_sqlite.ProducerCompleteness, error) {
-			return c.store.AtGeneration(id).ProducerStates()
-		}
-	}
-	states, err := readStates(generationID)
+	states, err := c.producerStates(generationID)
 	if err != nil {
 		// A transient producer-state read failure is a reuse miss, not a failed
 		// cycle: the build below produces the same payload without backoff.
@@ -472,6 +608,13 @@ func (c *CheckoutCoordinator) completeCommittedLayer(ctx context.Context, genera
 		return false
 	}
 	return completeCommittedParentProducers(states)
+}
+
+func (c *CheckoutCoordinator) producerStates(generationID int64) ([]store_sqlite.ProducerCompleteness, error) {
+	if c.committedLayerProducers != nil {
+		return c.committedLayerProducers(generationID)
+	}
+	return c.store.AtGeneration(generationID).ProducerStates()
 }
 
 // completeCommittedParentProducers reports whether a layer with these producer

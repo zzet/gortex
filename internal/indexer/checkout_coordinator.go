@@ -99,7 +99,8 @@ const (
 	// unbounded read.
 	maxStoredCommitLayerCandidates = 16
 	// maxSharedCommitLayerCandidates bounds the scan of a graph's layer
-	// generations for another checkout's commit layer (sharedCommit).
+	// generations for a parent (searchCommitBase) and the one of a tree's commit
+	// layers (commitLayersOfTree).
 	maxSharedCommitLayerCandidates = 256
 
 	// checkoutLayerOwnerKind names who owns the generations a coordinator
@@ -873,8 +874,8 @@ type CheckoutCoordinator struct {
 	// retireCalled is a test seam: it observes every generation offerRetire
 	// retires inline. nil in production.
 	retireCalled func(int64)
-	// committedLayerProducers is a test seam for completeCommittedLayer's
-	// producer-state lookup; nil reads from c.store.
+	// committedLayerProducers is a test seam for producerStates; nil reads
+	// from c.store.
 	committedLayerProducers func(int64) ([]store_sqlite.ProducerCompleteness, error)
 
 	// compaction is the background working-tree chain compaction's state
@@ -3582,15 +3583,22 @@ func (c *CheckoutCoordinator) resolveCommitLayerWithBudget(
 ) (generationID int64, reused bool, err error) {
 	identity := c.commitIdentity(base, targetTree)
 	requireComplete := base.pinAnchor > 0
-	if cached, ok := c.cachedCommit(ctx, generationIdentityKey(identity)); ok {
-		if !requireComplete || c.completeCommittedLayer(ctx, cached) {
-			c.abandonSuspendedCommit(ctx, "commit layer already reusable")
-			return cached, true, nil
+	// A dedicated base takes an incomplete layer too, but only when there is no
+	// whole one: this checkout's own must not hide a better one beside it.
+	for _, whole := range []bool{true, false} {
+		if requireComplete && !whole {
+			break
 		}
-	}
-	if stored, ok := c.storedCommitWithPolicy(ctx, identity, requireComplete); ok {
-		c.abandonSuspendedCommit(ctx, "commit layer already reusable")
-		return stored, true, nil
+		if cached, ok := c.cachedCommit(ctx, generationIdentityKey(identity)); ok {
+			if !whole || c.completeCommittedLayer(ctx, cached) {
+				c.abandonSuspendedCommit(ctx, "commit layer already reusable")
+				return cached, true, nil
+			}
+		}
+		if stored, ok := c.storedCommitWithPolicy(ctx, identity, whole); ok {
+			c.abandonSuspendedCommit(ctx, "commit layer already reusable")
+			return stored, true, nil
+		}
 	}
 	// A pass started without withdrawal headroom can be abandoned after
 	// indexing and repeated on every poll. Defer before taking a parked
@@ -4996,12 +5004,7 @@ func (c *CheckoutCoordinator) storedCommitWithPolicy(ctx context.Context, identi
 // retired (the catalog's reference guard), whichever checkout offers it.
 func (c *CheckoutCoordinator) sharedCommitWithPolicy(ctx context.Context, identity GenerationIdentity, requireComplete bool) (int64, bool) {
 	sharedCommitLookups.Add(1)
-	rows, err := c.catalog.ListViewGenerations(ctx, store_sqlite.ViewGenerationFilter{
-		GraphID:   identity.GraphID,
-		OwnerKind: identity.OwnerKind,
-		States:    []store_sqlite.ViewGenerationState{store_sqlite.ViewGenerationReady, store_sqlite.ViewGenerationSuperseded},
-		Limit:     maxSharedCommitLayerCandidates,
-	})
+	rows, err := c.commitLayersOfTree(ctx, identity.GraphID, identity.TreeOID)
 	if err != nil {
 		c.logger.Debug("checkout coordinator: shared commit layer lookup failed",
 			zap.String("checkout", c.checkoutID), zap.Error(err))
@@ -5012,7 +5015,7 @@ func (c *CheckoutCoordinator) sharedCommitWithPolicy(ctx context.Context, identi
 		if ctx.Err() != nil {
 			return 0, false
 		}
-		if row.GenerationKind != identity.GenerationKind || row.CheckoutID == identity.CheckoutID {
+		if row.CheckoutID == identity.CheckoutID {
 			continue
 		}
 		if !servableGeneration(row.State) || !sameCommitLayerInputs(row, identity) {
