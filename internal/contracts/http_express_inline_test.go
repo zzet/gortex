@@ -31,9 +31,9 @@ func TestHTTPExtractor_Express_InlineArrowAnchor(t *testing.T) {
 }
 
 // TestHTTPExtractor_Express_NoHandlerNode verifies that a route without a
-// handler node, as in a comment, names no symbol: it belongs to its file.
+// handler node, as in a string, names no symbol: it belongs to its file.
 func TestHTTPExtractor_Express_NoHandlerNode(t *testing.T) {
-	src := []byte("/**\n * app.get('/u', (c) => c.text('u'))\n */\nexport const app = create()\n")
+	src := []byte("export const example = `\n  app.get('/u', (c) => c.text('u'))\n`\n")
 	cs := (&HTTPExtractor{}).Extract("routes.js", src, nil, nil)
 	if len(cs) != 1 || cs[0].ID != "http::GET::/u" {
 		t.Fatalf("want one contract, GET /u; got %+v", cs)
