@@ -1833,12 +1833,13 @@ func (mi *MultiIndexer) planIncrementalRepoResolution(
 					otherRefused = true
 				}
 			}
+			// Also after a refusal: the pass over these files may have written before it.
+			ownCrossRepoFiles = appendUniqueSorted(ownCrossRepoFiles, selectedOther...)
+			ownCrossRepoFiles = appendUniqueSorted(ownCrossRepoFiles, otherSemanticFiles...)
 			if otherRefused {
 				pruned := pruneDerivedFiles(retryDerivedCopy, ownRetryFiles)
 				idx.recordPendingResolutionRetry(otherRetryFiles, false, pruned)
 			} else {
-				ownCrossRepoFiles = appendUniqueSorted(ownCrossRepoFiles, selectedOther...)
-				ownCrossRepoFiles = appendUniqueSorted(ownCrossRepoFiles, otherSemanticFiles...)
 				tail.repairedFiles = appendUniqueSorted(tail.repairedFiles, selectedOther...)
 				if result != nil {
 					result.retriedResolution = true

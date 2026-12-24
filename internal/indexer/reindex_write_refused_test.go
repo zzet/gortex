@@ -889,6 +889,7 @@ func TestMultiIndexer_VanishedNamesKeepCrossRepoPassScoped(t *testing.T) {
 		knownPrior bool
 		refuse     bool
 		retryFull  bool
+		retryOther bool
 		want       []string
 	}{
 		{name: "vanished names only", want: []string{"repoA/b.ts", "repoA/d.ts"}},
@@ -896,6 +897,7 @@ func TestMultiIndexer_VanishedNamesKeepCrossRepoPassScoped(t *testing.T) {
 		{name: "refused write", refuse: true},
 		{name: "refused write of the pass over the file", knownPrior: true, refuse: true},
 		{name: "carried full retry", retryFull: true},
+		{name: "refused write across repositories in the retry of another file", retryOther: true, want: []string{"repoA/b.ts", "repoA/c.ts", "repoA/d.ts"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			mi, store := newTestMultiIndexerWithRefusingStore(t, nil)
@@ -927,6 +929,10 @@ func TestMultiIndexer_VanishedNamesKeepCrossRepoPassScoped(t *testing.T) {
 			if tc.retryFull {
 				idxA.recordPendingResolutionRetry([]string{"repoA/b.ts"}, true, DerivedInvalidationPlan{Files: []string{"repoA/b.ts"}})
 			}
+			if tc.retryOther {
+				store.setRefuseFunc(refuseOnceMatching(batchHasCallTo("repoB/target.ts::helper")))
+				idxA.recordPendingResolutionRetry([]string{"repoA/c.ts"}, false, DerivedInvalidationPlan{Files: []string{"repoA/c.ts"}})
+			}
 
 			var crossRepo [][]string
 			graphPasses := 0
@@ -953,7 +959,7 @@ func TestMultiIndexer_VanishedNamesKeepCrossRepoPassScoped(t *testing.T) {
 			}
 			returned, _, _ := mi.resolveIncrementalRepoMutationMode("repoA", res, receipt, batch, false)
 			assert.Equal(t, tc.want, returned, "the files of the save and of what its passes bound, or nil when they could not name them all")
-			if tc.refuse {
+			if tc.refuse || tc.retryOther {
 				assert.Equal(t, 1, store.refusedCount())
 				return
 			}
