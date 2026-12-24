@@ -1283,8 +1283,9 @@ func (gw *GitWatcher) reindexChangedPaths(paths []string) (*IndexResult, error) 
 // when the store cannot certify its eviction shape, the indexer's conservative
 // successful-file frontier. A whole-graph fallback is reserved for the
 // exceptional case where neither source yields any safe scope.
-// It returns the files where passes may have rebound edges, or nil when a
-// name-based or whole-graph pass may have changed edges outside that frontier.
+// It returns the files where passes may have rebound edges, those of the pass
+// over vanished names included, or nil when they may have changed edges
+// anywhere: a pass went over the whole graph, or could not name its files.
 func (mi *MultiIndexer) resolveIncrementalRepoMutation(
 	repoPrefix string,
 	result *IndexResult,
@@ -1389,8 +1390,10 @@ func (mi *MultiIndexer) planIncrementalRepoResolution(
 	// wide reports that the pass reached beyond its file frontier (the return
 	// value). retryWide is narrower: only a carried full retry escalates the
 	// cross-repo pass to the whole graph. Vanished receipt names widen the
-	// master resolve but keep the cross-repo pass scoped, as on main.
+	// master resolve but keep the cross-repo pass scoped, as on main;
+	// namesFiles, the files that resolve bound references in, join the result.
 	wide, retryWide := false, false
+	var namesFiles []string
 	namesWriteRefused, wholeGraphRun := false, false
 	ownCrossRepoFiles := appendUniqueSorted(nil, files...)
 	var sameRepoRenamed, foreignRepoRenamed []string
@@ -1661,7 +1664,7 @@ func (mi *MultiIndexer) planIncrementalRepoResolution(
 	step(func() {
 		afterCatchup()
 		if len(vanished) > 0 {
-			wide = true
+			named := false
 			if result != nil && result.resolutionErr != nil {
 				namesWriteRefused = true
 			} else {
@@ -1674,8 +1677,12 @@ func (mi *MultiIndexer) planIncrementalRepoResolution(
 				if nameStats != nil && (nameStats.WriteRefused || len(nameStats.DroppedFiles) > 0) {
 					namesWriteRefused = true
 				}
+				namesFiles, named = nameStats.BoundByName()
 				names.end()
 				syncBatchErr()
+			}
+			if !named {
+				wide = true
 			}
 		}
 
@@ -1848,7 +1855,7 @@ func (mi *MultiIndexer) planIncrementalRepoResolution(
 			idx.retireUnreferencedStdlibStubs()
 		}
 		if !wide {
-			tail.crossRepoFrontier = ownCrossRepoFiles
+			tail.crossRepoFrontier = appendUniqueSorted(ownCrossRepoFiles, namesFiles...)
 		}
 	})
 	return tail

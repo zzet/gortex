@@ -3,9 +3,11 @@ package resolver
 import (
 	"fmt"
 	"iter"
+	"slices"
 	"testing"
 
 	"github.com/zzet/gortex/internal/graph"
+	"github.com/zzet/gortex/internal/graph/store_sqlite"
 )
 
 // ResolveIncomingForNames is the receipt-exact eviction companion: it must
@@ -327,5 +329,85 @@ func TestResolveIncomingForNamesBuildsIndexesForItsReferences(t *testing.T) {
 				t.Fatalf("the names pass read another repository's directory index: %v", store.scopes)
 			}
 		}
+	}
+}
+
+// A save hands on the files its passes wrote at. The names pass lists the file
+// of every reference it bound, also of one that is back at the target it held
+// before the save, which ReboundFiles leaves out although its edge was written.
+func TestBoundByNameListsTheFileOfEveryBoundReference(t *testing.T) {
+	caller := func(file string) *graph.Node {
+		return &graph.Node{ID: file + "::Caller", Kind: graph.KindFunction, Name: "Caller", FilePath: file, RepoPrefix: "repo", Language: "go"}
+	}
+	g := graph.New()
+	g.AddBatch([]*graph.Node{
+		caller("repo/back.go"), caller("repo/new.go"), caller("repo/open.go"),
+		{ID: "repo/b.go::Target", Kind: graph.KindFunction, Name: "Target", FilePath: "repo/b.go", RepoPrefix: "repo", Language: "go"},
+	}, []*graph.Edge{
+		restubbedCall("repo/back.go::Caller", "repo/back.go", 3, "Target", "repo/b.go::Target", "", 0),
+		{From: "repo/new.go::Caller", To: graph.UnresolvedMarker + "Target", Kind: graph.EdgeCalls, FilePath: "repo/new.go", Line: 4},
+		{From: "repo/open.go::Caller", To: graph.UnresolvedMarker + "Gone", Kind: graph.EdgeCalls, FilePath: "repo/open.go", Line: 5},
+	})
+	stats := New(g).ResolveIncomingForNames([]string{"Target", "Gone"}, []string{"repo"})
+	if _, rebound := stats.ReboundFiles["repo/back.go"]; rebound {
+		t.Fatal("ReboundFiles lists a reference that is back at its old target: this test no longer shows the difference")
+	}
+	files, ok := stats.BoundByName()
+	if want := []string{"repo/back.go", "repo/new.go"}; !ok || !slices.Equal(files, want) {
+		t.Fatalf("files of the bound references = %v (complete: %v), want %v", files, ok, want)
+	}
+}
+
+// The list is not complete, and says so, when the pass wrote or left to write
+// something at a file it cannot name. A save must then reckon with every file.
+func TestBoundByNameSaysWhenItMissesAFile(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		file     string
+		refuse   bool
+		before   func(*Resolver)
+		complete bool
+	}{
+		{name: "nothing is missed", file: "repo/c.go", complete: true},
+		{name: "a bound reference has no file"},
+		{name: "the write was refused", file: "repo/c.go", refuse: true},
+		{name: "an earlier pass left a target to write", file: "repo/c.go", before: func(r *Resolver) {
+			r.InheritPendingGuardReverts([]PendingGuardRevert{{Reindexes: []graph.EdgeReindex{{
+				Edge:  &graph.Edge{From: "repo/old.go::Caller", To: graph.UnresolvedMarker + "Decoy", Kind: graph.EdgeCalls, FilePath: "repo/old.go", Line: 8},
+				OldTo: "repo/decoy.go::Decoy",
+			}}}})
+		}},
+		{name: "an earlier pass left a source to write", file: "repo/c.go", before: func(r *Resolver) {
+			r.InheritPendingPlaceholderRepoints([]graph.PlaceholderRepoint{
+				{OldFrom: graph.UnresolvedMarker + "Other", FilePath: "repo/old.go", Line: 5, NewFrom: "repo/b.go::Other"},
+			})
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store := &refusingReindexStore{Store: openIdentitySQLite(t).(*store_sqlite.Store)}
+			if tc.refuse {
+				store.refuseFunc = func(int, []graph.EdgeReindex) bool { return true }
+			}
+			store.AddBatch([]*graph.Node{
+				{ID: "repo/c.go::Caller", Kind: graph.KindFunction, Name: "Caller", FilePath: "repo/c.go", RepoPrefix: "repo", Language: "go"},
+				{ID: "repo/b.go::Target", Kind: graph.KindFunction, Name: "Target", FilePath: "repo/b.go", RepoPrefix: "repo", Language: "go"},
+			}, []*graph.Edge{
+				{From: "repo/c.go::Caller", To: graph.UnresolvedMarker + "Target", Kind: graph.EdgeCalls, FilePath: tc.file, Line: 3},
+			})
+			r := New(store)
+			if tc.before != nil {
+				tc.before(r)
+			}
+			stats := r.ResolveIncomingForNames([]string{"Target"}, []string{"repo"})
+			if files, ok := stats.BoundByName(); ok != tc.complete {
+				t.Fatalf("list %v called complete: %v, want %v", files, ok, tc.complete)
+			}
+		})
+	}
+	if _, ok := (&ResolveStats{DroppedFiles: []string{"repo/c.go"}}).BoundByName(); ok {
+		t.Fatal("the list of a pass that dropped a file is called complete")
+	}
+	if _, ok := (*ResolveStats)(nil).BoundByName(); ok {
+		t.Fatal("the list of a pass that did not run is called complete")
 	}
 }

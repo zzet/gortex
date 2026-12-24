@@ -712,6 +712,34 @@ func TestImpactBetweenHoldsReportsPending(t *testing.T) {
 	require.Equal(t, before.ByDepth, after.ByDepth)
 }
 
+// A save that renames a declaration names the files it wrote at, like any other
+// save, so what is known of the store's repositories stays known. Forgetting it
+// made the next save read every link of the store again.
+func TestRenamingSaveKeepsTheRepositoryCoupling(t *testing.T) {
+	for _, split := range []bool{false, true} {
+		t.Run(fmt.Sprintf("split=%t", split), func(t *testing.T) {
+			r := newInterleaveRig(t, split, map[string]string{"go.mod": "module a.test/a\n",
+				"base.go": "package sample\nfunc Base() {}\n", "use.go": "package sample\nfunc Use() { Base() }\n",
+			}, map[string]string{"go.mod": "module b.test/b\n", "z.go": "package zed\nfunc Z() {}\n"})
+			save := func(content string) {
+				r.edit("base.go", content)
+				for r.idx.catchup.parked() {
+					r.resume()
+				}
+			}
+			save("package sample\n// moved\nfunc Base() {}\n") // reads the coupling
+			require.Eventually(t, func() bool { return reach.Topology(r.store).Coupling == "ready" }, 10*time.Second, time.Millisecond)
+			before := reach.Topology(r.store).LastRead
+
+			save("package sample\n// moved\nfunc Renamed() {}\n")
+			require.True(t, graph.IsUnresolvedTarget(callTargetForName(t, r.store, "repo/use.go", "Use")))
+			after := reach.Topology(r.store)
+			require.Equal(t, "ready", after.Coupling, "the save forgot which repositories are joined")
+			require.Equal(t, before, after.LastRead, "the save read the whole store again")
+		})
+	}
+}
+
 // Contract jobs read a header's rows as final, so none is accepted while the
 // repository's relations are parked. The hold that finishes them accepts it.
 func TestContractHeaderWaitsForParkedCatchup(t *testing.T) {

@@ -197,6 +197,14 @@ type ResolveStats struct {
 	// bound to a declaration other than the one they held before the edit.
 	// Their files are not in the edit's own frontier.
 	ReboundFiles map[string]struct{} `json:"-"`
+	// boundByName names the files of every reference a pass over names bound.
+	// Beside ReboundFiles these are the references that came back to the target
+	// they held before the edit, and those bound to a file or to a name outside
+	// the graph: their edges were written too. boundElsewhere says that these
+	// files do not cover all the pass may have written: a bound reference has no
+	// file, or an earlier pass left writes behind. BoundByName reports both.
+	boundByName    map[string]struct{}
+	boundElsewhere bool
 	// LSP* exposes the deferred whole-pass circuit-breaker outcome. These are
 	// diagnostic counters: skipped edges keep the heuristic result produced by
 	// the normal resolve cascade and remain eligible for a later full pass.
@@ -5200,6 +5208,9 @@ func (r *Resolver) ResolveIncomingForNames(names, repoPrefixes []string) *Resolv
 	bridge := r.beginRetryBridgeLocked(retryOpts, func() bool { return stats.WriteRefused || drainRefused })
 	defer bridge.finish()
 	defer r.trackPassWriteRefused(&stats.WriteRefused)()
+	// Writes an earlier pass left behind are finished here, whatever file they
+	// belong to.
+	stats.boundElsewhere = r.placeholderSrcIdx.hasDeferred() || r.hasPendingGuardReverts()
 	r.refreshGoModules()
 	var matchStub func(string) bool
 	if r.placeholderSrcIdx.hasDeferred() || r.hasPendingGuardReverts() {
@@ -5284,10 +5295,42 @@ func (r *Resolver) ResolveIncomingForNames(names, repoPrefixes []string) *Resolv
 	clear := r.buildPassIndexesForPending(pending)
 	defer clear()
 	r.resolveIncomingStubEdgesLocked(stubKeys, inByStub, stats)
+	stats.noteBoundByName(pending)
 	if !stats.WriteRefused {
 		r.drainNonFrontierRetryWritesLocked(allowedRepo, allowedRepoint, &drainRefused)
 	}
 	return stats
+}
+
+// noteBoundByName records the files of those waiting references that are bound
+// now, beside those of ReboundFiles, which can hold a binding the guard took
+// back. Resolving a reference rewrites its target in place.
+func (stats *ResolveStats) noteBoundByName(waiting []*graph.Edge) {
+	stats.boundByName = maps.Clone(stats.ReboundFiles)
+	for _, edge := range waiting {
+		switch {
+		case graph.IsUnresolvedTarget(edge.To):
+		case edge.FilePath == "":
+			stats.boundElsewhere = true
+		default:
+			if stats.boundByName == nil {
+				stats.boundByName = make(map[string]struct{})
+			}
+			stats.boundByName[edge.FilePath] = struct{}{}
+		}
+	}
+}
+
+// BoundByName lists the files of the references that ResolveIncomingForNames
+// bound, sorted. Every edge it gave another end is sited in one of them: the
+// reference itself, and the dataflow edges that hung at its placeholder. ok is
+// false when that does not hold, because a write was refused, the pass finished
+// the writes of an earlier one, or a reference has no file.
+func (stats *ResolveStats) BoundByName() (files []string, ok bool) {
+	if stats == nil || stats.WriteRefused || len(stats.DroppedFiles) > 0 || stats.boundElsewhere {
+		return nil, false
+	}
+	return slices.Sorted(maps.Keys(stats.boundByName)), true
 }
 
 // resolveIncomingLocked is the core of the reverse pass. Caller holds
