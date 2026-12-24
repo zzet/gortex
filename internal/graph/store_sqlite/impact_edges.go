@@ -12,7 +12,8 @@ import (
 // ReadImpactEdges spends both budgets on incoming anchors in ascending ID
 // order, and on outgoing anchors in the caller's order. Incoming rows of one
 // anchor come back in (kind, caller, file, line) order, and an anchor that a
-// limit cuts keeps the first of them. Outgoing rows keep the generation index's
+// limit cuts keeps the first of them. That anchor is read twice, and Scanned
+// counts its second read in place of the first. Outgoing rows keep the generation index's
 // (kind, rowid) order. A visibility mask may need another SQLite query, so the
 // cursor closes between candidate pages.
 func (s *Store) ReadImpactEdges(ctx context.Context, ids []string, q graph.ImpactEdgeQuery) (graph.ImpactEdgeBatch, error) {
@@ -40,8 +41,8 @@ func (s *Store) ReadImpactEdges(ctx context.Context, ids []string, q graph.Impac
 	}
 	var afterID int64
 	var afterKind graph.EdgeKind
-	var tail string
-	var yielded, tailStart, lastValid int
+	var spans []impactAnchorSpan
+	var yielded, lastValid int
 	batch, err := q.Collect(ctx, func(remaining int, yield func(*graph.Edge) bool) (bool, error) {
 		if len(ids) == 0 {
 			return false, nil
@@ -88,11 +89,14 @@ func (s *Store) ReadImpactEdges(ctx context.Context, ids []string, q graph.Impac
 				_ = rows.Close()
 				return false, scanErr
 			}
-			if !q.Outgoing && edge != nil && edge.To != tail {
-				tail, tailStart = edge.To, lastValid
-			}
 			yielded++
-			if edge != nil {
+			if !q.Outgoing && edge != nil {
+				if len(spans) == 0 || spans[len(spans)-1].id != edge.To {
+					spans = append(spans, impactAnchorSpan{id: edge.To, start: lastValid})
+				}
+				if q.Accept == nil || q.Accept(edge.Kind) {
+					spans[len(spans)-1].accepted++
+				}
 				lastValid = yielded
 			}
 			if !yield(edge) {
@@ -133,18 +137,25 @@ func (s *Store) ReadImpactEdges(ctx context.Context, ids []string, q graph.Impac
 		})
 		admitted, cut = admitted+len(edges), max(cut, id)
 	}
-	if !batch.Truncated {
+	if !batch.Truncated || len(spans) == 0 {
 		return batch, nil
 	}
-	if admitted < q.Limit {
-		cut = tail
+	at := len(spans) - 1
+	if admitted == q.Limit {
+		at, _ = slices.BinarySearchFunc(spans, cut, func(span impactAnchorSpan, id string) int {
+			return strings.Compare(span.id, id)
+		})
+	}
+	span := spans[at]
+	cut = span.id
+	if at < len(spans)-1 && span.accepted == len(batch.Rows[cut]) {
+		// A later anchor was cut before its first row; this one is complete.
+		return batch, nil
 	}
 	again := q
 	again.Limit -= admitted - len(batch.Rows[cut])
-	if cut == tail {
-		again.ScanLimit -= tailStart
-	}
-	if cut == "" || again.Limit < 1 {
+	again.ScanLimit -= span.start
+	if again.Limit < 1 {
 		return batch, nil
 	}
 	ordered, err := s.readOrderedImpactAnchor(ctx, cut, again, plainCols, scan)
@@ -156,7 +167,13 @@ func (s *Store) ReadImpactEdges(ctx context.Context, ids []string, q graph.Impac
 		}
 		batch.Rows[cut] = ordered.Rows[cut]
 	}
+	batch.Scanned = span.start + ordered.Scanned
 	return batch, err
+}
+
+type impactAnchorSpan struct {
+	id              string
+	start, accepted int
 }
 
 func (s *Store) readOrderedImpactAnchor(ctx context.Context, id string, q graph.ImpactEdgeQuery, cols string, scan func(interface{ Scan(...any) error }) (*graph.Edge, error)) (graph.ImpactEdgeBatch, error) {

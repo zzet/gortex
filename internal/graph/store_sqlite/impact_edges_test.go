@@ -45,7 +45,7 @@ func TestReadImpactEdgesSQLiteFilteredPrefixAcrossAnchors(t *testing.T) {
 	}
 	prefix := read()
 	require.True(t, prefix.Truncated)
-	require.Equal(t, 143, prefix.Scanned)
+	require.Equal(t, 142, prefix.Scanned)
 	require.Len(t, prefix.Rows["z"], 2)
 	require.Empty(t, prefix.Rows["zz"])
 	first := prefix.Rows["z"][0]
@@ -320,4 +320,45 @@ func TestReadImpactEdgesSQLiteScanCutKeepsRowsAfterDroppedOnes(t *testing.T) {
 		from = append(from, e.From)
 	}
 	require.Equal(t, []string{"r0", "r1", "r2"}, from)
+}
+
+func TestReadImpactEdgesSQLiteCountsTheCutAnchorOnce(t *testing.T) {
+	var edges []*graph.Edge
+	for i := range 60 {
+		edges = append(edges, &graph.Edge{From: fmt.Sprintf("c%02d", i), To: "a", Kind: graph.EdgeCalls}, &graph.Edge{From: fmt.Sprintf("c%02d", i), To: "b", Kind: graph.EdgeCalls})
+	}
+	reversed := slices.Clone(edges)
+	slices.Reverse(reversed)
+	for _, tc := range []struct {
+		name                 string
+		limit, scan, scanned int
+		hideUntil            string
+		want                 int
+	}{
+		{name: "limit under a mask", limit: 65, scan: 100, hideUntil: "c51", want: 60, scanned: 100},
+		{name: "limit without a mask", limit: 65, scan: 100, want: 65, scanned: 66},
+		{name: "scan limit", limit: 100, scan: 70, want: 70, scanned: 70},
+		{name: "limit at the end of an anchor", limit: 60, scan: 100, want: 60, scanned: 61},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, rows := range [][]*graph.Edge{edges, reversed} {
+				s, err := Open(filepath.Join(t.TempDir(), "count.sqlite"))
+				require.NoError(t, err)
+				s.AddBatch(nil, rows)
+				q := graph.ImpactEdgeQuery{Limit: tc.limit, ScanLimit: tc.scan}
+				if tc.hideUntil != "" {
+					q = q.WithVisibility(func(ctx context.Context, rows []*graph.Edge) ([]*graph.Edge, error) {
+						return slices.DeleteFunc(rows, func(e *graph.Edge) bool { return e.To == "b" && e.From < tc.hideUntil }), ctx.Err()
+					})
+				}
+				batch, err := s.ReadImpactEdges(t.Context(), []string{"b", "a"}, q)
+				require.NoError(t, err)
+				require.NoError(t, s.Close())
+				require.True(t, batch.Truncated)
+				require.LessOrEqual(t, batch.Scanned, tc.scan)
+				require.Equal(t, tc.scanned, batch.Scanned)
+				require.Equal(t, tc.want, len(batch.Rows["a"])+len(batch.Rows["b"]))
+			}
+		})
+	}
 }
