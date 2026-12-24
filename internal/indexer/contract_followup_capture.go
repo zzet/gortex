@@ -3,6 +3,7 @@ package indexer
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"path/filepath"
@@ -20,6 +21,9 @@ import (
 	"github.com/zzet/gortex/internal/parser"
 	"go.uber.org/zap"
 )
+
+// errContractSourcePath refuses a census path outside its repository.
+var errContractSourcePath = errors.New("contract capture: invalid source path")
 
 type ContractFollowupCaptureOptions struct {
 	Context             context.Context
@@ -397,11 +401,11 @@ func captureAcceptedContractFiles(ctx context.Context, options ContractFollowupC
 		}
 	}
 	options.MultiIndexer.mu.RUnlock()
-	readDisk := func(ctx context.Context, file ContractFollowupFile) ([]byte, error) {
+	// readFrom returns a file's transformed bytes as content has them.
+	readFrom := func(ctx context.Context, content source.ContentSource, file ContractFollowupFile) ([]byte, error) {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		content := sources[file.RepoPrefix]
 		if content == nil {
 			return nil, graph.ErrContractProjectionIncomplete
 		}
@@ -410,7 +414,7 @@ func captureAcceptedContractFiles(ctx context.Context, options ContractFollowupC
 			rel = file.Path
 		}
 		if filepath.IsAbs(rel) || rel == ".." || strings.HasPrefix(rel, "../") {
-			return nil, fmt.Errorf("contract capture: invalid source path")
+			return nil, errContractSourcePath
 		}
 		rc, _, e := content.Open(rel)
 		if e != nil {
@@ -427,7 +431,7 @@ func captureAcceptedContractFiles(ctx context.Context, options ContractFollowupC
 		return newTransformPipeline(configs[file.RepoPrefix].Transforms, options.Registry, options.Logger).withCppIgnoreMacros(configs[file.RepoPrefix].CppIgnoreMacros).run(rel, raw), ctx.Err()
 	}
 	read := func(ctx context.Context, file ContractFollowupFile) (ContractAcceptedSource, error) {
-		accepted, err := readDisk(ctx, file)
+		accepted, err := readFrom(ctx, sources[file.RepoPrefix], file)
 		if err != nil {
 			return ContractAcceptedSource{}, err
 		}
@@ -825,15 +829,43 @@ func captureAcceptedContractFiles(ctx context.Context, options ContractFollowupC
 			return ContractFollowupFile{}, false, ctx.Err()
 		}
 		accepted := options.MultiIndexer.contractAcceptedSources()
+		var commit *contractCommitSource
+		if prepared != nil {
+			commit = newContractCommitSource(options.Materializer.Catalog, prepared, primaryRoots[prepared.repo], options.Logger)
+		}
+		if commit != nil {
+			release = append(release, commit.close)
+		}
+		readPinned := func(ctx context.Context, content source.ContentSource, file ContractFollowupFile, sourceFingerprint string) ([]byte, error) {
+			data, err := readFrom(ctx, content, file)
+			if err != nil {
+				return nil, err
+			}
+			return contractPinnedSourceAtFingerprint(data, sourceFingerprint)
+		}
 		snapshot.ReadPinned = func(ctx context.Context, file ContractFollowupFile, sourceFingerprint string) ([]byte, error) {
 			if cached, ok := accepted.get(sourceFingerprint); ok && contractInputHash(cached) == sourceFingerprint {
 				return cached, nil
 			}
-			bytes, err := readDisk(ctx, file)
-			if err != nil {
+			data, err := readPinned(ctx, sources[file.RepoPrefix], file, sourceFingerprint)
+			if err == nil || commit == nil || file.RepoPrefix != prepared.repo || errors.Is(err, errContractSourcePath) {
+				return data, err
+			}
+			// The view shows a commit, and the disk has another version of
+			// this file or none. No save will bring the commit's text back
+			// to the disk, so it is read from Git.
+			if err := ctx.Err(); err != nil {
 				return nil, err
 			}
-			return contractPinnedSourceAtFingerprint(bytes, sourceFingerprint)
+			if tree, treeErr := commit.open(ctx); treeErr == nil {
+				if data, err := readPinned(ctx, tree, file, sourceFingerprint); err == nil {
+					return data, nil
+				}
+			}
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			return nil, errContractSourceMoved
 		}
 		snapshot.Seeds = func(ctx context.Context, repo string) ([]*graph.Node, []*graph.Edge, bool, error) {
 			return readContractFollowupSeeds(ctx, readers[repo], handlesByRepo[repo], repo)
