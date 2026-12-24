@@ -18,6 +18,7 @@ import (
 
 	"github.com/zzet/gortex/internal/config"
 	"github.com/zzet/gortex/internal/daemon"
+	"github.com/zzet/gortex/internal/graph/store_sqlite"
 	"github.com/zzet/gortex/internal/indexer"
 	gortexmcp "github.com/zzet/gortex/internal/mcp"
 )
@@ -180,6 +181,50 @@ func TestDispatcher_LoadingRepo_AnswersByMethod(t *testing.T) {
 		_, ok := parsed["result"].(map[string]any)
 		assert.True(t, ok, "tools/list must answer while loading: %v", parsed)
 	})
+}
+
+// One repository that is still loading must not decide calls about another.
+// The reported case asked, from the folder of a small repository that had not
+// loaded yet, for the view of a worktree of a different repository.
+func TestDispatcher_LoadingRepo_LeavesOtherReposAlone(t *testing.T) {
+	f := newFamilyGuidanceFixture(t, true, store_sqlite.CheckoutStateReady)
+	loading := filepath.Join(t.TempDir(), "loading")
+	require.NoError(t, os.MkdirAll(loading, 0o755))
+	f.mi.ExpectRepos([]config.RepoEntry{{Path: f.primary, Name: "primary"}, {Path: loading}})
+	linked, err := json.Marshal(f.linked)
+	require.NoError(t, err)
+
+	agent := func(cwd string) *daemon.Session {
+		return &daemon.Session{ID: "agent_" + filepath.Base(cwd), CWD: cwd}
+	}
+	// The command line connects as the operator and sees every tool. An agent
+	// session does not see explain_view by default.
+	cli := func(cwd string) *daemon.Session {
+		return &daemon.Session{ID: "cli_" + filepath.Base(cwd), CWD: cwd, Role: daemon.RoleOperator, ToolSpec: "full"}
+	}
+	answer := func(t *testing.T, sess *daemon.Session, call string) map[string]any {
+		t.Helper()
+		reply := dispatchJSON(t, f.dispatcher, sess, `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":`+call+`}`)
+		var out map[string]any
+		require.NoError(t, json.Unmarshal([]byte(toolResultText(t, reply)), &out), "%v", reply)
+		return out
+	}
+	explain := `{"name":"explain_view","arguments":{"path":` + string(linked) + `}}`
+	const repos = `{"name":"workspace","arguments":{"operation":"repos"}}`
+
+	assert.Equal(t, "linked", answer(t, cli(loading), explain)["checkout_id"])
+	assert.Equal(t, "linked", answer(t, cli(f.primary), explain)["checkout_id"])
+	assert.Equal(t, []any{"primary"}, answer(t, agent(f.primary), repos)["repos"])
+
+	// The loading session's workspace is not known yet, so the list holds its
+	// own repository only.
+	own := answer(t, agent(loading), repos)
+	assert.Equal(t, []any{"loading"}, own["repos"])
+	entries, _ := own["loading"].([]any)
+	require.Len(t, entries, 1, "%v", own)
+	entry, _ := entries[0].(map[string]any)
+	assert.Equal(t, loading, entry["path"])
+	assert.Equal(t, string(indexer.RepoLoadQueued), entry["state"])
 }
 
 func TestDispatcher_LoadingRepo_WorktreeOfLoadingPrimary(t *testing.T) {
