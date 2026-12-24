@@ -7,6 +7,7 @@ import (
 	"io/fs"
 	"path/filepath"
 	"slices"
+	"time"
 
 	"github.com/mark3labs/mcp-go/mcp"
 
@@ -34,6 +35,13 @@ func (s *Server) searchRefLiteral(ctx context.Context, req mcp.CallToolRequest, 
 	tree, err := files.open(ctx)
 	if err != nil {
 		return mcp.NewToolResultError("search_text: " + err.Error()), nil
+	}
+	// End the scan before the tool deadline: a reply after that deadline is discarded, with the matches found so far.
+	if deadline, ok := ctx.Deadline(); ok {
+		scanDeadline, _ := sourceSearchPhaseDeadlines(deadline, time.Now())
+		scanCtx, cancel := context.WithDeadline(ctx, scanDeadline)
+		defer cancel()
+		ctx = scanCtx
 	}
 	// Every file of the tree carries the repository's scope, so one check answers for all of them.
 	owner := &graph.Node{RepoPrefix: files.repoPrefix, WorkspaceID: idx.WorkspaceID(), ProjectID: idx.ProjectID()}

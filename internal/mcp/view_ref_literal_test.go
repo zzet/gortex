@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	mcplib "github.com/mark3labs/mcp-go/mcp"
 	"github.com/stretchr/testify/require"
@@ -482,6 +483,31 @@ func TestRefLiteralSearchReturnsPartialMatchesOnCancellation(t *testing.T) {
 	evidence := answer["source_evidence"].(map[string]any)
 	require.Equal(t, "partial", evidence["coverage"])
 	require.Equal(t, "cancelled", evidence["partial_reason"])
+}
+
+func TestRefLiteralSearchReturnsPartialMatchesBeforeTheToolDeadline(t *testing.T) {
+	stack := newRefStack(t)
+	const ref = "refs/heads/main"
+	stack.awaitRefViewReady(t, graphview.SelectorGitRef, ref)
+	stack.srv.ToolCallTimeout = 5 * time.Second // a slow start must leave more than twice the finalize reserve
+	bound := stack.srv.boundToolHandler(func(ctx context.Context, req mcplib.CallToolRequest) (*mcplib.CallToolResult, error) {
+		deadline, ok := ctx.Deadline()
+		require.True(t, ok)
+		scanDeadline, _ := sourceSearchPhaseDeadlines(deadline, time.Now())
+		ctx = withSourceSearchHook(ctx, func(_ sourceSearchStage, target string) error {
+			if target == "keep.go" { // a slow file uses the rest of the scan time
+				time.Sleep(time.Until(scanDeadline) + 10*time.Millisecond)
+			}
+			return nil
+		})
+		return stack.srv.handleSearchText(ctx, req)
+	})
+	res, err := stack.call(t, "search_text", refSelector("git_ref", ref), map[string]any{"query": "func "}, bound)
+	require.NoError(t, err)
+	require.False(t, res.IsError, viewResultText(t, res))
+	require.Equal(t, []string{"repo/edit.go"}, searchTextMatchPaths(t, res))
+	evidence := refResultObject(t, res)["source_evidence"].(map[string]any)
+	require.Equal(t, "deadline_exceeded", evidence["partial_reason"])
 }
 
 func TestWorkingCopyLaneScanWithholdsRedactedValues(t *testing.T) {
