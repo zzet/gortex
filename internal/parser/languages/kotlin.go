@@ -295,6 +295,8 @@ func (e *KotlinExtractor) Extract(filePath string, src []byte) (*parser.Extracti
 	// Lambda-parameter scopes: receivers that name a lambda param are
 	// locally bound and must not pick up an outer receiver_type.
 	lambdaScopes := collectKotlinLambdaScopes(root, src)
+	callScopes := collectKotlinCallScopes(root, src)
+	funcOwners := kotlinFuncOwners(result)
 
 	// Resolve calls against funcRanges + tenv.
 	funcRanges := buildFuncRanges(result)
@@ -331,13 +333,14 @@ func (e *KotlinExtractor) Extract(filePath string, src []byte) (*parser.Extracti
 			From: callerID, To: "unresolved::*." + c.name,
 			Kind: graph.EdgeCalls, FilePath: filePath, Line: c.line,
 		}
+		scope, at := callScopes[c.callNode.Id()], c.callNode.StartByte()
 		if c.isMember && !kotlinReceiverIsLambdaParam(lambdaScopes, c.receiver, c.line) {
 			env := tenv
 			head := kotlinReceiverHead(c.receiver)
 			// `x().go()` calls a function x, whatever variables are in scope.
 			if !baseIsCall(c.receiver, head) {
-				if typ, bound := kotlinScopedReceiverType(c.callNode, head, src); bound {
-					env = typeEnv{head: typ}
+				if v, ok := scope.lookup(head, at); ok && !v.inEnv {
+					env = typeEnv{head: v.typ}
 				}
 			}
 			switch {
@@ -350,7 +353,7 @@ func (e *KotlinExtractor) Extract(filePath string, src []byte) (*parser.Extracti
 				stampFactoryChainReceiver(edge, c.receiver, resolveChainType(c.receiver, env, result))
 			}
 		} else if !c.isMember {
-			if recv := kotlinImplicitReceiverType(c.callNode, c.name, src, result); recv != "" {
+			if recv := scope.implicitReceiver(c.name, at, funcOwners); recv != "" {
 				edge.Meta = map[string]any{"receiver_type": recv}
 			}
 		}
@@ -989,7 +992,8 @@ func kotlinExtensionReceiver(fn *sitter.Node, src []byte) string {
 	if rt == nil {
 		return ""
 	}
-	return kotlinBareTypeName(rt, src)
+	_, name := kotlinBareTypeName(rt, src)
+	return name
 }
 
 // kotlinBareTypeName returns the bare name of the type decl holds: the last
@@ -997,8 +1001,8 @@ func kotlinExtensionReceiver(fn *sitter.Node, src []byte) string {
 // nullable marker (`Foo?` -> "Foo"), generic arguments (`List<T>` -> "List",
 // whose `T` hangs off a nested type_arguments node, not a direct child), and a
 // package qualifier (`com.x.Foo` -> "Foo", whose earlier segments are the
-// leading type_identifier children).
-func kotlinBareTypeName(decl *sitter.Node, src []byte) string {
+// leading type_identifier children). outer is the segment before name.
+func kotlinBareTypeName(decl *sitter.Node, src []byte) (outer, name string) {
 	ut := firstChildOfType(decl, "user_type")
 	if ut == nil {
 		if nt := firstChildOfType(decl, "nullable_type"); nt != nil {
@@ -1006,15 +1010,14 @@ func kotlinBareTypeName(decl *sitter.Node, src []byte) string {
 		}
 	}
 	if ut == nil {
-		return ""
+		return "", ""
 	}
-	name := ""
-	for i, _nc := 0, int(ut.ChildCount()); i < _nc; i++ {
-		if c := ut.Child(i); c != nil && c.Type() == "type_identifier" {
-			name = c.Content(src)
+	for c := range ut.NamedChildren() {
+		if c.Type() == "type_identifier" {
+			outer, name = name, strings.TrimSpace(c.Content(src))
 		}
 	}
-	return strings.TrimSpace(name)
+	return outer, name
 }
 
 func (e *KotlinExtractor) emitImport(m parser.QueryResult, filePath, fileID string, result *parser.ExtractionResult) {

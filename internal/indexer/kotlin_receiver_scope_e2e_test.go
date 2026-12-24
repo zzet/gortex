@@ -26,6 +26,11 @@ func TestKotlinScopedReceiversResolveToDeclaredType(t *testing.T) {
 		"kotlin/shop/Parameter.kt": "package shop\n\nfun printPrice(formatter: PriceFormatter, cents: Int): String = formatter.format(cents)\n" +
 			"\nfun printDate(formatter: DateFormatter, day: Int): String = formatter.format(day)\n",
 		"kotlin/shop/Extension.kt": "package shop\n\nfun PriceFormatter.printExtension(cents: Int): String = format(cents)\n",
+		// Methods carry only the simple name of their class, so these calls
+		// must not be bound to either Builder.
+		"kotlin/shop/A.kt":      "package shop\n\nclass A {\n    class Builder {\n        fun build(): Int = 1\n    }\n}\n",
+		"kotlin/shop/B.kt":      "package shop\n\nclass B {\n    class Builder {\n        fun build(): Int = 2\n    }\n}\n",
+		"kotlin/shop/Nested.kt": "package shop\n\nfun buildA(b: A.Builder): Int = b.build()\n\nfun buildB(b: B.Builder): Int = b.build()\n",
 	}
 	for rel, content := range files {
 		path := filepath.Join(dir, filepath.FromSlash(rel))
@@ -44,6 +49,10 @@ func TestKotlinScopedReceiversResolveToDeclaredType(t *testing.T) {
 	got := map[string]string{}
 	for _, e := range g.AllEdges() {
 		if e.Kind == graph.EdgeCalls && filepath.Ext(e.FilePath) == ".kt" {
+			if filepath.Base(e.FilePath) == "Nested.kt" {
+				require.NotEqual(t, graph.OriginASTResolved, e.Origin, "%s -> %s", e.From, e.To)
+				continue
+			}
 			require.Equal(t, graph.OriginASTResolved, e.Origin, "%s -> %s", e.From, e.To)
 			got[e.From] = e.To
 		}
