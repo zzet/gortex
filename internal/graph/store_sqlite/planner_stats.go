@@ -3,6 +3,7 @@ package store_sqlite
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"log"
 	"sort"
@@ -583,11 +584,12 @@ func healPlannerStats(db *sql.DB) (repaired bool, reason string) {
 
 // generationKeyStats is, for each key that leads with view_gen, the statistics
 // row it is planned with until ANALYZE measures it: one generation is a large
-// share of the table. Without a row the planner assumes an equality on the
-// first column selects about ten rows, and answers a lookup by file,
-// repository or endpoint by walking the whole generation on the primary key or
-// the covering dedup key. The adjacency rows price a node's edges of one kind
-// far below all its edges, so a read naming kinds seeks them.
+// share of the table. measuredKeyStat keeps it one after that. Without a row the
+// planner assumes an equality on the first column selects about ten rows, and
+// answers a lookup by file, repository or endpoint by walking the whole
+// generation on the primary key or the covering dedup key. The adjacency rows
+// price a node's edges of one kind far below all its edges, so a read naming
+// kinds seeks them.
 var generationKeyStats = []struct{ table, index, stat string }{
 	{"nodes", "nodes", "2000000 1000000 1"},
 	{"nodes", "nodes_by_name", "2000000 1000000 2 1 1 1 1 1 1"},
@@ -600,27 +602,62 @@ var generationKeyStats = []struct{ table, index, stat string }{
 	{"edges", edgesByGenerationIndexName, "2000000 1000000"},
 }
 
-type contextExecer interface {
-	ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)
+// measuredKeyStat is the row of a key that leads with view_gen once ANALYZE has
+// measured it. ANALYZE stops counting after plannerStatsAnalysisLimit equal
+// entries, so in a larger table a generation of any size counts as about 1,000
+// rows, and walking a whole one looks cheaper than looking up endpoints in a key
+// that still has its fixed row. So no number after the first stays below the
+// fixed one, up to half of the table. The first, the number of rows, stays: the
+// growth check compares it with the table.
+func measuredKeyStat(measured, fixed string) string {
+	numbers, atLeast := strings.Fields(measured), strings.Fields(fixed)
+	if len(numbers) == 0 {
+		return measured
+	}
+	total, err := strconv.ParseInt(numbers[0], 10, 64)
+	if err != nil {
+		return measured
+	}
+	for i := 1; i < min(len(numbers), len(atLeast)); i++ {
+		n, nErr := strconv.ParseInt(numbers[i], 10, 64)
+		least, leastErr := strconv.ParseInt(atLeast[i], 10, 64)
+		if nErr != nil || leastErr != nil {
+			break
+		}
+		numbers[i] = strconv.FormatInt(max(n, min(least, total/2)), 10)
+	}
+	return strings.Join(numbers, " ")
 }
 
-// pinGenerationKeyStats writes the generationKeyStats rows that are missing and
-// reloads the connection's statistics if it wrote any. A later ANALYZE of the
-// same index replaces its row. Dropping an index, or analysing it while its
-// table is empty, deletes the row, so this runs at Open (before any read pool
-// opens), after a bulk load or a repair rebuilds the dense indexes, and after
-// each ANALYZE. sqlite_stat1 must exist.
-func pinGenerationKeyStats(ctx context.Context, db contextExecer) error {
+type contextQuerier interface {
+	ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)
+	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
+}
+
+// pinGenerationKeyStats writes the generationKeyStats rows that are missing,
+// corrects the measured ones (measuredKeyStat), and reloads the connection's
+// statistics if it wrote any. A later ANALYZE of the same index replaces its
+// row. Dropping an index, or analysing it while its table is empty, deletes the
+// row, so this runs at Open (before any read pool opens), after a bulk load or
+// a repair rebuilds the dense indexes, and after each ANALYZE. sqlite_stat1
+// must exist.
+func pinGenerationKeyStats(ctx context.Context, db contextQuerier) error {
 	pinned := false
 	for _, key := range generationKeyStats {
-		res, err := db.ExecContext(ctx, `INSERT INTO sqlite_stat1(tbl, idx, stat) SELECT ?1, ?2, ?3
-WHERE NOT EXISTS (SELECT 1 FROM sqlite_stat1 WHERE tbl = ?1 AND idx = ?2)`, key.table, key.index, key.stat)
-		if err != nil {
+		write, stat, measured := `INSERT INTO sqlite_stat1(stat, tbl, idx) VALUES(?, ?, ?)`, key.stat, ""
+		err := db.QueryRowContext(ctx, `SELECT stat FROM sqlite_stat1 WHERE tbl = ? AND idx = ?`, key.table, key.index).Scan(&measured)
+		if err == nil {
+			write, stat = `UPDATE sqlite_stat1 SET stat = ? WHERE tbl = ? AND idx = ?`, measuredKeyStat(measured, key.stat)
+		} else if !errors.Is(err, sql.ErrNoRows) {
 			return err
 		}
-		if n, err := res.RowsAffected(); err == nil && n > 0 {
-			pinned = true
+		if stat == measured {
+			continue
 		}
+		if _, err := db.ExecContext(ctx, write, stat, key.table, key.index); err != nil {
+			return err
+		}
+		pinned = true
 	}
 	if !pinned {
 		return nil

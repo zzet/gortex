@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -145,8 +146,8 @@ func smallStoreStats(t *testing.T, s *Store) func(t *testing.T, s *Store) {
 	}
 }
 
-// The reads that take a list of keys and a generation, under the three
-// statistics states: every statement they run seeks by its keys. The name
+// The reads that take a list of keys and a generation, under every statistics
+// state: every statement they run seeks by its keys. The name
 // lookups' plans do not depend on the statistics either. One graph serves
 // both: building it is the case's cost, and each state replaces the
 // statistics whole.
@@ -200,8 +201,25 @@ func TestKeyListReadsAndNameLookupsSeekUnderEveryStatisticsState(t *testing.T) {
 		"nodes_by_generation (view_gen=?)", "edges_by_generation (view_gen=?)",
 		"nodes_by_kind (kind=? AND view_gen=?)", "nodes_by_repo_kind (repo_prefix=?",
 	}
-	for si, state := range keyListStatsStates(small) {
+	// Walking a generation's edges is right in a store with few of them, which
+	// is what the rows of the small store say.
+	walks := append(slices.Clone(ranges), "edges_by_from_line_kind (view_gen=?)", "edges_by_kind (view_gen=?)")
+	// ANALYZE measures some keys of edges and leaves the fixed rows of others.
+	states := append(keyListStatsStates(small), statsState{"after the store's own refresh", func(t *testing.T, s *Store) {
+		_, err := s.writerDB.Exec(`DELETE FROM sqlite_stat1`)
+		require.NoError(t, err)
+		s.writeMu.Lock()
+		err = s.refreshPlannerStatsLocked(t.Context())
+		s.writeMu.Unlock()
+		require.NoError(t, err)
+		recycleStatsReadPool(s.db, s.writerDB)
+	}})
+	for si, state := range states {
 		state.apply(t, s)
+		forbidden := ranges
+		if plannerStatsBelievedRows(t.Context(), s.writerDB, "edges_by_from_line_kind") > 1000 {
+			forbidden = walks
+		}
 		requireNameLookupPlansSeek(t, s, state.name, names)
 		for _, r := range readsFor(keyListKeys(2000, si+1)) {
 			mu.Lock()
@@ -218,7 +236,7 @@ func TestKeyListReadsAndNameLookupsSeekUnderEveryStatisticsState(t *testing.T) {
 				}
 				plan := planOfUnbound(t, s, q)
 				t.Logf("%-38s %-30s %s", state.name, r.name, plan)
-				for _, bad := range ranges {
+				for _, bad := range forbidden {
 					require.NotContains(t, plan, bad, "%s under %s: %s", r.name, state.name, q)
 				}
 			}
@@ -293,4 +311,16 @@ func applyStarvedStats(t *testing.T, s *Store) {
 		require.NoError(t, err)
 	}
 	require.NoError(t, pinGenerationKeyStats(t.Context(), s.writerDB))
+}
+
+func TestMeasuredKeyStat(t *testing.T) {
+	for _, c := range []struct{ name, measured, fixed, want string }{
+		{"cut off by the limit", "1437462 1001 334", "2000000 1000000 50000", "1437462 718731 50000"},
+		{"already corrected", "1437462 718731 50000", "2000000 1000000 50000", "1437462 718731 50000"},
+		{"above the fixed numbers", "9000000 4000000 60000", "2000000 1000000 50000", "9000000 4000000 60000"},
+		{"a small table", "10 10 4", "2000000 1000000 50000", "10 10 5"},
+		{"words after the numbers", "1437462 1001 unordered", "2000000 1000000 50000", "1437462 718731 unordered"},
+	} {
+		require.Equal(t, c.want, measuredKeyStat(c.measured, c.fixed), c.name)
+	}
 }
