@@ -106,7 +106,7 @@ func TestObserveCheckoutPathTrackedNonGitUnknownAncestorSkipsInventory(t *testin
 	require.NotNil(t, job.proof)
 	require.Equal(t, familyID, job.proof.familyID)
 	require.Equal(t, "primary", job.proof.primary.RepoPrefix)
-	job.authorizeOnce.Do(func() { close(job.authorized) })
+	require.NoError(t, lc.approveCheckoutObservation(job))
 	select {
 	case <-job.done:
 	case <-ctx.Done():

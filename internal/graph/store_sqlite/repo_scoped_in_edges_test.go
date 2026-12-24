@@ -106,3 +106,63 @@ func TestRepoScopedInEdgesMatchFilteredInEdges(t *testing.T) {
 	require.NoError(t, err)
 	check()
 }
+
+type wrappedReader struct{ graph.Reader }
+
+func (w wrappedReader) Unwrap() graph.Reader { return w.Reader }
+
+// A composed view narrows the store below it and nothing else changes: the
+// layers hide the same store rows and add the same rows of their own as they
+// do for the ordinary incoming read.
+func TestInEdgesFromReposComposesLikeTheOrdinaryRead(t *testing.T) {
+	const target = "ext::go:example.org/b::T.Size"
+	s, err := Open(filepath.Join(t.TempDir(), "in-edges.sqlite"))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = s.Close() })
+	memory := graph.New()
+	caller := func(repo, file string) (*graph.Node, *graph.Edge) {
+		path := repo + "/" + file
+		return &graph.Node{ID: path + "::Run", Name: "Run", Kind: graph.KindFunction, RepoPrefix: repo, FilePath: path},
+			&graph.Edge{From: path + "::Run", To: target, Kind: graph.EdgeCalls, FilePath: path, Line: 6}
+	}
+	for _, repo := range []string{"a", "b"} {
+		for _, file := range []string{"kept.go", "covered.go"} {
+			node, edge := caller(repo, file)
+			require.NoError(t, s.AddBatchChecked([]*graph.Node{node}, []*graph.Edge{edge}))
+			memory.AddBatch([]*graph.Node{node}, []*graph.Edge{edge})
+		}
+	}
+	layer := func(file string, calls bool) *graph.OverlayLayer {
+		l := graph.NewOverlayLayer()
+		node, edge := caller("a", file)
+		l.AddNode(node.FilePath, node)
+		if calls {
+			l.AddEdge(edge)
+		}
+		return l
+	}
+	layers := []graph.OverlayLayerReader{layer("covered.go", false), layer("added.go", true)}
+	sources := func(rows map[string][]*graph.Edge, repo string) []string {
+		var out []string
+		for _, edge := range rows[target] {
+			if strings.HasPrefix(edge.From, repo) {
+				out = append(out, edge.From)
+			}
+		}
+		slices.Sort(out)
+		return out
+	}
+	for name, base := range map[string]graph.Reader{"store": s, "a base that cannot narrow": memory} {
+		t.Run(name, func(t *testing.T) {
+			view := graph.NewOverlaidViewWithLayers(base, layers)
+			for _, r := range []graph.Reader{view, wrappedReader{view}} {
+				rows := graph.InEdgesFromRepos(r, []string{target}, []string{"a"})
+				require.Equal(t, []string{"a/added.go::Run", "a/kept.go::Run"}, sources(rows, "a/"))
+				require.Equal(t, sources(r.GetInEdgesByNodeIDs([]string{target}), "a/"), sources(rows, "a/"))
+				if base == graph.Reader(s) {
+					require.Empty(t, sources(rows, "b/"), "the store read is narrowed")
+				}
+			}
+		})
+	}
+}

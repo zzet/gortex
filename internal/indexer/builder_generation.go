@@ -21,11 +21,14 @@ import (
 	"github.com/zzet/gortex/internal/graphview"
 	"github.com/zzet/gortex/internal/indexer/source"
 	"github.com/zzet/gortex/internal/parser"
+	"github.com/zzet/gortex/internal/parser/tsalias"
 	"github.com/zzet/gortex/internal/runtimeactivity"
 	"github.com/zzet/gortex/internal/semantic"
 )
 
 const sparseGenerationBuildActivity = "sparse_generation_build"
+
+var errClosureTruncated = errors.New("indexer: sparse generation closure truncated")
 
 // The sparse generation builder.
 //
@@ -180,6 +183,22 @@ type BuildRequest struct {
 	// an optimization, not a replacement for the publication/route fences.
 	// Immutable ref builds leave it nil.
 	checkNeeded func(context.Context) error
+	// closureBudgetChanges carries the canonical change count against the
+	// dedicated anchor when building over a borrowed committed parent.
+	closureBudgetChanges int
+	// rejectTruncatedClosure aborts before generation allocation and durable
+	// writes with errClosureTruncated when the planned closure truncates.
+	rejectTruncatedClosure bool
+	// checkResumedReady revalidates a resumed commit flight immediately before
+	// reaching the publication commit point.
+	checkResumedReady func(context.Context) error
+	// resumeSlot carries an in-process suspended commitBuildFlight across
+	// cooperative background lane yields. Non-coordinator builds leave it nil.
+	resumeSlot **commitBuildFlight
+	// allowAdoptGen names a pre-pass WAL-refused reservation retained by the
+	// same coordinator in this process (#2135), distinguishing it from a
+	// crashed post-pass orphan reservation.
+	allowAdoptGen int64
 
 	// contractFullCensus is set only by the claimed complete-snapshot producer.
 	contractFullCensus bool
@@ -233,6 +252,11 @@ type BuildRequest struct {
 
 	// Changes is the per-path difference between the base state and the target.
 	Changes []LayerPathChange
+
+	// readBaseFile reads a file as the base state of Changes holds it. nil
+	// when that state is not a committed tree; a build then does without what
+	// it could learn from the old content.
+	readBaseFile func(ctx context.Context, rel string) ([]byte, error)
 
 	// RootPath is the repository root every source path is relative to. It is
 	// the currency the parse pipeline works in; under a content source no read
@@ -438,6 +462,12 @@ type BuildReport struct {
 	// ClosureDeclaredCapSource, not this field.
 	ClosureCapSource string
 
+	// MissingExtendedConfigs are the configs the build's tree lacks although
+	// the tsconfig or jsconfig its JS/TS files use extends them. Aliases they
+	// declare did not resolve, so local resolution and incoming edges are
+	// declared incomplete (graphview.ReasonExtendedConfigMissing).
+	MissingExtendedConfigs []tsalias.MissingParent
+
 	// IndexedPaths is the repo-relative file set the pass actually walked, and
 	// SourceBytes their total size in the target snapshot.
 	IndexedPaths []string
@@ -616,8 +646,15 @@ type SparseGenerationBuilder struct {
 	// claimed base copy that yielded, in place of claimedBaseCopyRetryBackoff.
 	// Production never sets it.
 	copyRetryBackoff []time.Duration
+	// copyRetryQuiet and copyRetryWaitLimit are test seams for
+	// claimedBaseCopyRetryQuiet and claimedBaseCopyRetryWaitLimit. Production
+	// leaves them zero.
+	copyRetryQuiet     time.Duration
+	copyRetryWaitLimit time.Duration
 	// Tests may observe a committed withdrawal with the writer released.
 	withdrawalCommitted func(*store_sqlite.Store) error
+	// Tests may observe commit-layer post-pass stage boundaries.
+	commitStageReached func(context.Context, commitBuildStage)
 
 	// EditCycleActive, when set, reports that an edit cycle holds the build
 	// lane: the stack pre-warm stands down while it does
@@ -658,6 +695,9 @@ func (b *SparseGenerationBuilder) Build(ctx context.Context, req BuildRequest) (
 	}
 	report.Work = work
 	work.recordPlan(plan, report, report.PlanningDuration)
+	if req.rejectTruncatedClosure && report.ClosureTruncated {
+		return 0, report, errClosureTruncated
+	}
 	markPublicationPhase(ctx, PublicationPlanned)
 
 	return b.buildPlannedGeneration(ctx, req, plan, report, started)
@@ -685,7 +725,7 @@ func (b *SparseGenerationBuilder) buildPlannedGeneration(ctx context.Context, re
 		id, result, err := b.buildReservedGeneration(ctx, req, plan, report, started, generationID, handle, adopted)
 		// The old reservation is failed and cannot be selected again. Retry
 		// once, through normal identity and leader admission, not in place.
-		if attempt != 0 || !errors.Is(err, store_sqlite.ErrInterruptedWithdrawal) {
+		if attempt != 0 || (!errors.Is(err, store_sqlite.ErrInterruptedWithdrawal) && !errors.Is(err, errOrphanedCommitReservation)) {
 			return id, result, err
 		}
 	}
@@ -714,6 +754,7 @@ func (b *SparseGenerationBuilder) buildReservedGenerationWithPreparation(ctx con
 
 func (b *SparseGenerationBuilder) buildReservedGenerationWithCallbacks(ctx context.Context, req BuildRequest, plan buildPlan, report BuildReport, started time.Time, generationID int64, handle *store_sqlite.Store, adopted bool, prepare generationPayloadPreparation, failed generationPayloadFailure) (int64, BuildReport, error) {
 	report.GenerationID = generationID
+	attemptFrom(ctx).payload(req.Identity, generationID, adopted)
 	flight, leader, ready, err := b.Store.JoinPayloadBuildFlight(ctx, generationID, adopted)
 	if err != nil {
 		if failed != nil && errors.Is(err, store_sqlite.ErrInterruptedWithdrawal) {
@@ -749,24 +790,29 @@ func (b *SparseGenerationBuilder) buildReservedGenerationWithCallbacks(ctx conte
 	report.Coalesced = false
 	report.Work.startPhases()
 	var buildErr error
+	var suspended bool
 	defer func() {
 		if recovered := recover(); recovered != nil {
 			flight.Complete(fmt.Errorf("indexer: payload generation %d build panicked: %v", generationID, recovered))
 			panic(recovered)
 		}
-		flight.Complete(buildErr)
+		if !suspended {
+			flight.Complete(buildErr)
+		}
 	}()
 	buildErr = func() (physicalErr error) {
 		// A physical build that dies part way must not leave a generation in the
 		// only mutable state forever. Cleanup completes before followers wake, so
 		// a retry cannot re-adopt payload the failed writer left behind.
 		published := false
+		postPassReached := false
 		defer func() {
-			// A WAL-refused drain leaves a Building reservation for the same
-			// input to adopt and re-derive. Claimed shutdown keeps its reservation
-			// for the next start (builder_dedicated_claimed_resume.go).
-			retryReservation := req.Identity.LayerID != "" && errors.Is(physicalErr, store_sqlite.ErrWarmupWALPressure)
-			if !published && !keepsReservationOnCancel(ctx) && !retryReservation {
+			// A WAL-refused pre-pass drain leaves a Building reservation for
+			// the same input to adopt and re-derive (#2135). Claimed shutdown
+			// keeps its reservation for the next start
+			// (builder_dedicated_claimed_resume.go).
+			retryReservation := req.Identity.LayerID != "" && !postPassReached && errors.Is(physicalErr, store_sqlite.ErrWarmupWALPressure)
+			if !published && !suspended && !keepsReservationOnCancel(ctx) && !retryReservation {
 				cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), generationAbandonTimeout)
 				defer cancel()
 				cause := physicalErr
@@ -775,6 +821,7 @@ func (b *SparseGenerationBuilder) buildReservedGenerationWithCallbacks(ctx conte
 					// still completes the flight and re-panics the original value.
 					cause = fmt.Errorf("indexer: payload generation %d exited before publication", generationID)
 				}
+				attemptFrom(ctx).failed(generationID, generationFailureCause(ctx, cause))
 				b.abandon(cleanupCtx, generationID, generationFailureReason(ctx, cause, "build abandoned before publication"))
 				if failed != nil {
 					if err := failed(cleanupCtx, cause); err != nil && physicalErr != nil {
@@ -785,6 +832,14 @@ func (b *SparseGenerationBuilder) buildReservedGenerationWithCallbacks(ctx conte
 				}
 			}
 		}()
+		// Crash-recovery guard for coordinator commit builds: an adopted
+		// building generation whose former process-local flight vanished may
+		// hold partial pre-withdrawal payload or sidecar rows. Abandon it and
+		// let buildPlannedGeneration retry once on a clean generation, except
+		// when adopting this coordinator's own pre-pass WAL retry reservation.
+		if adopted && req.resumeSlot != nil && generationID != req.allowAdoptGen {
+			return errOrphanedCommitReservation
+		}
 		window := &generationBulkWindow{
 			loader: handle, generationID: generationID, logger: b.Logger,
 		}
@@ -873,108 +928,47 @@ func (b *SparseGenerationBuilder) buildReservedGenerationWithCallbacks(ctx conte
 				return err
 			}
 		}
+		// Direct clone finalization can return err == nil after cancellation;
+		// fail closed before checkpointing commitStagePassDone.
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		postPassReached = true
 		report.Work.mark("pass")
-		markPublicationPhase(ctx, PublicationExtracted)
-		// Enrichment runs before the masks so anything it adds to the payload is
-		// covered by the claims derived from it, and before the producer states
-		// so what it did is what they describe. A cancelled build (a yielding
-		// compaction) stops here, and the enrichment observes the same context,
-		// so a cancel during the go/types load ends the build too.
-		if err := ctx.Err(); err != nil {
+		markPayloadPhase(ctx, generationID, PublicationExtracted)
+		state := commitBuildState{
+			stage:          commitStagePassDone,
+			plan:           plan,
+			report:         report,
+			separation:     separation,
+			enrichmentOwed: !report.CommittedTypecheck.Requested || report.CommittedTypecheck.Preempted,
+			goRederived:    report.CommittedTypecheck.Preempted,
+		}
+		isPublished, err := b.runPostPassStages(ctx, req, generationID, handle, window, emptyInputs, &emptyWritten, nil, &state)
+		report = state.report
+		if err != nil {
+			if req.resumeSlot != nil && (adopted || len(plan.indexed) > 0) {
+				if ancestry, ok := b.canSuspendCommitFlight(ctx, err, req, state.stage, nil); ok {
+					if closeErr := window.close(); closeErr == nil {
+						*req.resumeSlot = &commitBuildFlight{
+							generationID: generationID,
+							handle:       handle,
+							flight:       flight,
+							ancestry:     ancestry,
+							state:        state,
+						}
+						suspended = true
+					}
+				}
+			}
 			return err
 		}
-		if req.checkNeeded != nil && len(plan.indexed) > 0 {
-			if err := req.checkNeeded(ctx); err != nil {
-				return err
-			}
-		}
-		// Only preemption leaves the full shadow for a second attempt. An
-		// initial refusal is final: the drain already omitted read-only files.
-		retryPreempted := report.CommittedTypecheck.Preempted
-		if !report.CommittedTypecheck.Requested || retryPreempted {
-			b.runEnrichment(ctx, req, handle, &report)
-		}
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		report.Work.mark("enrich")
-		markPublicationPhase(ctx, PublicationSemanticDone)
-		// The context separation has to have decided before the masks are
-		// derived from what remains. In the read-only-context mode it already
-		// ran, inside the pass, against the in-memory corpus — the store never
-		// saw the withheld half. Otherwise it runs here, against the
-		// generation the pass wrote, and withdraws the same set.
-		if !separation.applied {
-			rederived := providerRederivedLanguages(&report)
-			if retryPreempted {
-				// The report describes the last attempt. Even if that attempt was
-				// refused, the first may already have rebound calls or local types.
-				rederived["go"] = struct{}{}
-			}
-			var err error
-			if separation, err = b.separateContextPayload(ctx, req, plan, handle, rederived); err != nil {
-				return err
-			}
-		}
-		separation.record(&plan, &report)
-		if err := b.writeMasks(req, plan, handle, &report); err != nil {
-			return err
-		}
-		if b.needsCloneFollowup(req, &report) {
-			if err := b.projectSparseClones(ctx, req, handle, plan.withdrawn, &report); err != nil {
-				return fmt.Errorf("indexer: project sparse clone follow-up: %w", err)
-			}
-		}
-		if emptyInputs != nil {
-			emptyInputs.written()
-			emptyWritten = true
-		}
-		if err := b.declareProducers(req, handle, &report); err != nil {
-			return err
-		}
-		if req.inputManifest != nil {
-			if err := handle.WriteInputManifest(ctx, req.inputManifest.meta, req.inputManifest.entries); err != nil {
-				return fmt.Errorf("indexer: write input manifest for generation %d: %w", generationID, err)
-			}
-			report.ManifestEntriesWritten = len(req.inputManifest.entries)
-		}
-		report.Work.mark("separate_masks_producers")
-		if req.PrePublish != nil {
-			if err := b.measurePrepublish(&report, func() error {
-				return req.PrePublish(withBuildReadSet(ctx, plan.indexed, plan.context, plan.deleted), generationID)
-			}); err != nil {
-				return err
-			}
-		}
-		report.Work.mark("prepublish")
-		// Commit point: a background build that gives the lane up to an
-		// interactive one does it before here, never during publication.
-		reachBuildCommitPoint(ctx)
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		if emptyInputs != nil {
-			if err := emptyInputs.accept(nil); err != nil {
-				return err
-			}
-		}
-		if err := window.close(); err != nil {
-			return err
-		}
-		report.Work.mark("bulk_window_close")
-		if err := stampBuiltGeneration(ctx, handle); err != nil {
-			return err
-		}
-		markPublicationPhase(ctx, PublicationPayloadFlushed)
-		if err := b.Store.PublishPayloadGeneration(ctx, generationID, time.Now().Unix()); err != nil {
-			return fmt.Errorf("indexer: publish generation %d: %w", generationID, err)
-		}
-		report.Work.mark("publish")
-		markPublicationPhase(ctx, PublicationPublished)
-		published = true
+		published = isPublished
 		return nil
 	}()
-	report.Work.finish(b.Store, generationID, &report)
+	if !suspended {
+		report.Work.finish(b.Store, generationID, &report)
+	}
 	// No planner-statistics check here on purpose. runPass builds a full
 	// Indexer on the generation handle, and that pass ends with the same check
 	// every other index pass does — at a point where the payload is already on
@@ -1303,6 +1297,15 @@ func (b *SparseGenerationBuilder) runPass(
 	result, err := idx.IndexCtx(ctx, req.RootPath)
 	if err != nil {
 		return contextSeparation{}, fmt.Errorf("indexer: index generation payload: %w", err)
+	}
+	report.MissingExtendedConfigs = idx.missingParentsOf(plan)
+	if missing := report.MissingExtendedConfigs; len(missing) > 0 && b.Logger != nil {
+		b.Logger.Info("indexer: an extended config is not in the tree being built; path aliases it declares do not resolve",
+			zap.String("repo", req.RepoPrefix),
+			zap.Int64("generation", handle.ViewGeneration()),
+			zap.String("config", missing[0].Config),
+			zap.String("missing", missing[0].Parent),
+			zap.Int("missing_configs", len(missing)))
 	}
 	if compiled != nil {
 		if err := ctx.Err(); err != nil {
@@ -1637,22 +1640,36 @@ type contextCorpus interface {
 // handle (the fallback, when the pass could not take the in-memory route) the
 // rows already written are withdrawn here. Clone links between proven
 // read-only files can be omitted earlier, at materialization.
-func (b *SparseGenerationBuilder) withholdContextPayload(
+type contextSeparationPlan struct {
+	empty             bool
+	carriedNodes      []*graph.Node
+	carried           *builderPathPayload
+	contractPaths     map[string]struct{}
+	withheld          map[string]struct{}
+	withheldPaths     []string
+	retainedPaths     []string
+	withheldContracts []string
+	declaredWithheld  bool
+	carryReplaced     []*graph.Edge
+	carryAddNodes     []*graph.Node
+	carryAddEdges     []*graph.Edge
+}
+
+func (b *SparseGenerationBuilder) planContextSeparation(
 	ctx context.Context,
 	req BuildRequest,
 	plan buildPlan,
 	corpus contextCorpus,
 	rederived map[string]struct{},
-) (contextSeparation, error) {
-	out := contextSeparation{applied: true}
+) (contextSeparationPlan, error) {
 	if err := requireContextCorpus(corpus); err != nil {
-		return contextSeparation{}, err
+		return contextSeparationPlan{}, err
 	}
 	if len(plan.context) == 0 {
-		return out, nil
+		return contextSeparationPlan{empty: true}, nil
 	}
 	if err := ctx.Err(); err != nil {
-		return contextSeparation{}, err
+		return contextSeparationPlan{}, err
 	}
 	contextPaths := make([]string, 0, len(plan.context))
 	candidates := make(map[string]struct{}, len(plan.context))
@@ -1695,10 +1712,10 @@ func (b *SparseGenerationBuilder) withholdContextPayload(
 		}
 	}
 	if len(carried.nodesByPath) == 0 && len(carried.edgesByPath) == 0 {
-		return out, nil
+		return contextSeparationPlan{empty: true}, nil
 	}
 	if err := ctx.Err(); err != nil {
-		return contextSeparation{}, err
+		return contextSeparationPlan{}, err
 	}
 	// Declared context is never compared, so neither its base nodes nor its
 	// adjacency are read.
@@ -1716,12 +1733,12 @@ func (b *SparseGenerationBuilder) withholdContextPayload(
 		baseNodes = req.Base.GetFileNodesByPaths(comparedPaths)
 	}
 	if err := ctx.Err(); err != nil {
-		return contextSeparation{}, err
+		return contextSeparationPlan{}, err
 	}
 	adjacencyIDs := carried.sourceIDs(comparedPaths, baseNodes)
 	baseEdges := req.Base.GetOutEdgesByNodeIDs(adjacencyIDs)
 	if err := ctx.Err(); err != nil {
-		return contextSeparation{}, err
+		return contextSeparationPlan{}, err
 	}
 	// The inbound half of the same question. A path's recorded adjacency is
 	// not only what its symbols point at: an extractor that records incoming
@@ -1731,7 +1748,7 @@ func (b *SparseGenerationBuilder) withholdContextPayload(
 	// so nothing was ever withdrawn on a corpus with cross-file value flow.
 	baseInEdges := req.Base.GetInEdgesByNodeIDs(adjacencyIDs)
 	if err := ctx.Err(); err != nil {
-		return contextSeparation{}, err
+		return contextSeparationPlan{}, err
 	}
 
 	// The layer below's copy of every contract identity the pass placed at a
@@ -1748,21 +1765,22 @@ func (b *SparseGenerationBuilder) withholdContextPayload(
 			sort.Strings(ids)
 			baseContracts = req.Base.GetNodesByIDs(ids)
 			if err := ctx.Err(); err != nil {
-				return contextSeparation{}, err
+				return contextSeparationPlan{}, err
 			}
 		}
 	}
 	withheld := make(map[string]struct{}, len(contextPaths))
 	var withheldPaths []string
+	var retainedPaths []string
 	var withheldContracts []string
 	declaredWithheld := false
 	bindingMatches, err := b.matchingContextBindings(req, plan, corpus)
 	if err != nil {
-		return contextSeparation{}, err
+		return contextSeparationPlan{}, err
 	}
 	for _, graphPath := range contextPaths {
 		if err := ctx.Err(); err != nil {
-			return contextSeparation{}, err
+			return contextSeparationPlan{}, err
 		}
 		if !carried.holdsPath(graphPath) {
 			// The pass produced nothing for the path at all — an admission the
@@ -1792,11 +1810,11 @@ func (b *SparseGenerationBuilder) withholdContextPayload(
 			continue
 		}
 		if equal, compared := bindingMatches[graphPath]; compared && !equal {
-			out.retainedPaths = append(out.retainedPaths, graphPath)
+			retainedPaths = append(retainedPaths, graphPath)
 			continue
 		}
 		if _, hasContract := contractPaths[graphPath]; hasContract {
-			out.retainedPaths = append(out.retainedPaths, graphPath)
+			retainedPaths = append(retainedPaths, graphPath)
 			continue
 		}
 		if carried.matchesBase(graphPath, baseNodes[graphPath], baseEdges, baseInEdges, changedPaths) {
@@ -1804,16 +1822,49 @@ func (b *SparseGenerationBuilder) withholdContextPayload(
 			withheldPaths = append(withheldPaths, graphPath)
 			continue
 		}
-		out.retainedPaths = append(out.retainedPaths, graphPath)
+		retainedPaths = append(retainedPaths, graphPath)
 	}
 	sort.Strings(withheldPaths)
-	sort.Strings(out.retainedPaths)
+	sort.Strings(retainedPaths)
+	carryReplaced, carryAddNodes, carryAddEdges := computeSemanticCarryOver(
+		carried, retainedPaths, baseNodes, baseEdges, baseInEdges, changedPaths,
+	)
+	return contextSeparationPlan{
+		carriedNodes:      carriedNodes,
+		carried:           carried,
+		contractPaths:     contractPaths,
+		withheld:          withheld,
+		withheldPaths:     withheldPaths,
+		retainedPaths:     retainedPaths,
+		withheldContracts: withheldContracts,
+		declaredWithheld:  declaredWithheld,
+		carryReplaced:     carryReplaced,
+		carryAddNodes:     carryAddNodes,
+		carryAddEdges:     carryAddEdges,
+	}, nil
+}
+
+func (b *SparseGenerationBuilder) withholdContextPayload(
+	ctx context.Context,
+	req BuildRequest,
+	plan buildPlan,
+	corpus contextCorpus,
+	rederived map[string]struct{},
+) (contextSeparation, error) {
+	sp, err := b.planContextSeparation(ctx, req, plan, corpus, rederived)
+	if err != nil {
+		return contextSeparation{}, err
+	}
+	out := contextSeparation{applied: true, retainedPaths: sp.retainedPaths}
+	if sp.empty {
+		return out, nil
+	}
 	// Apply provider changes after the pass's own incoming edges have survived
 	// separation (in place on disk, restored in the in-memory graph).
 	carry := func() error {
-		return carrySemanticIntoRetained(ctx, corpus, carried, out.retainedPaths, baseNodes, baseEdges, baseInEdges, changedPaths)
+		return applySemanticCarryOver(ctx, corpus, sp.carryReplaced, sp.carryAddNodes, sp.carryAddEdges)
 	}
-	if len(withheldPaths) == 0 {
+	if len(sp.withheldPaths) == 0 {
 		if err := carry(); err != nil {
 			return contextSeparation{}, err
 		}
@@ -1823,11 +1874,11 @@ func (b *SparseGenerationBuilder) withholdContextPayload(
 	var nodes, edges, kept int
 	handle, onDisk := corpus.(*store_sqlite.WithdrawalSession)
 	if onDisk {
-		ids, remove, surviving, err := carried.withdrawalKeys(ctx, carriedNodes, withheld, len(contractPaths) > 0)
+		ids, remove, surviving, err := sp.carried.withdrawalKeys(ctx, sp.carriedNodes, sp.withheld, len(sp.contractPaths) > 0)
 		if err != nil {
 			return contextSeparation{}, err
 		}
-		w := store_sqlite.PayloadWithdrawal{RepoPrefix: req.RepoPrefix, Files: withheldPaths, NodeIDs: ids, Edges: remove}
+		w := store_sqlite.PayloadWithdrawal{RepoPrefix: req.RepoPrefix, Files: sp.withheldPaths, NodeIDs: ids, Edges: remove}
 		if err := handle.WithdrawPayload(ctx, &w); err != nil {
 			return contextSeparation{}, err
 		}
@@ -1839,12 +1890,12 @@ func (b *SparseGenerationBuilder) withholdContextPayload(
 		// captured first and restored after. Edges LEAVING a withheld node are not:
 		// they are the context file's own adjacency, which the layer below serves
 		// again the moment the path is unclaimed.
-		restore := carried.edgesIntoWithdrawn(withheld)
-		nodes, edges = corpus.EvictFiles(withheldPaths)
-		if len(withheldContracts) > 0 {
+		restore := sp.carried.edgesIntoWithdrawn(sp.withheld)
+		nodes, edges = corpus.EvictFiles(sp.withheldPaths)
+		if len(sp.withheldContracts) > 0 {
 			evicter := corpus.(graph.ContractNodeBatchEvicter) // required: requireContextCorpus
-			sort.Strings(withheldContracts)
-			contractNodes, contractEdges := evicter.EvictContractNodesByIDs(withheldContracts)
+			sort.Strings(sp.withheldContracts)
+			contractNodes, contractEdges := evicter.EvictContractNodesByIDs(sp.withheldContracts)
 			nodes += contractNodes
 			edges += contractEdges
 		}
@@ -1854,7 +1905,7 @@ func (b *SparseGenerationBuilder) withholdContextPayload(
 		// holds its own copy at the unclaimed path, so the generation's is
 		// dropped too. Compared paths never reach here with such an edge — the
 		// comparison refuses them — so only declared context is affected.
-		if stray := carried.edgesRecordedAt(withheld); len(stray) > 0 {
+		if stray := sp.carried.edgesRecordedAt(sp.withheld); len(stray) > 0 {
 			remover := corpus.(interface{ RemoveEdgesExact([]*graph.Edge) int }) // required
 			edges += remover.RemoveEdgesExact(stray)
 		}
@@ -1865,8 +1916,8 @@ func (b *SparseGenerationBuilder) withholdContextPayload(
 		}
 	}
 	var phantomIDs []string
-	if declaredWithheld {
-		prunedNodes, prunedEdges, ids, err := pruneUnanchoredPathless(ctx, req.RepoPrefix, corpus, withheld)
+	if sp.declaredWithheld {
+		prunedNodes, prunedEdges, ids, err := pruneUnanchoredPathless(ctx, req.RepoPrefix, corpus, sp.withheld)
 		if err != nil {
 			return contextSeparation{}, err
 		}
@@ -1875,7 +1926,7 @@ func (b *SparseGenerationBuilder) withholdContextPayload(
 		phantomIDs = ids
 	}
 	if !onDisk {
-		if err := corpus.DeleteFileMetasByFiles(req.RepoPrefix, withheldPaths); err != nil {
+		if err := corpus.DeleteFileMetasByFiles(req.RepoPrefix, sp.withheldPaths); err != nil {
 			return contextSeparation{}, fmt.Errorf("indexer: withhold generation file inventory: %w", err)
 		}
 		// Constant values are keyed by file and survive a node eviction, so they
@@ -1883,45 +1934,43 @@ func (b *SparseGenerationBuilder) withholdContextPayload(
 		constants := corpus.(interface {
 			DeleteConstantValuesByFiles(repoPrefix string, files []string) error
 		}) // required: requireContextCorpus
-		if err := constants.DeleteConstantValuesByFiles(req.RepoPrefix, withheldPaths); err != nil {
+		if err := constants.DeleteConstantValuesByFiles(req.RepoPrefix, sp.withheldPaths); err != nil {
 			return contextSeparation{}, fmt.Errorf("indexer: withhold generation constant values: %w", err)
 		}
 		if bindings, ok := corpus.(graph.SemanticBindingTypeWriter); ok {
-			if err := bindings.DeleteSemanticBindingTypesByFiles(req.RepoPrefix, withheldPaths); err != nil {
+			if err := bindings.DeleteSemanticBindingTypesByFiles(req.RepoPrefix, sp.withheldPaths); err != nil {
 				return contextSeparation{}, fmt.Errorf("indexer: withhold generation semantic bindings: %w", err)
 			}
 		}
-		if err := purgeIdentitySidecars(corpus, append(carried.nodeIDsAt(withheld), phantomIDs...)); err != nil {
+		if err := purgeIdentitySidecars(corpus, append(sp.carried.nodeIDsAt(sp.withheld), phantomIDs...)); err != nil {
 			return contextSeparation{}, err
 		}
 	}
 	if err := carry(); err != nil {
 		return contextSeparation{}, err
 	}
-	out.withheld = withheld
-	out.withheldPaths = withheldPaths
+	out.withheld = sp.withheld
+	out.withheldPaths = sp.withheldPaths
 	out.nodes = nodes
 	out.edges = edges
 	b.Logger.Debug("indexer: withheld read-only context payload",
 		zap.String("repo", req.RepoPrefix),
 		zap.Int("context_files", len(plan.context)),
-		zap.Int("withheld_files", len(withheldPaths)),
+		zap.Int("withheld_files", len(sp.withheldPaths)),
 		zap.Int("retained_files", len(out.retainedPaths)),
 		zap.Int("withheld_nodes", nodes),
 		zap.Int("preserved_edges", kept))
 	return out, nil
 }
 
-// carrySemanticIntoRetained applies semanticCarryOver to every retained
-// context path the comparison read the layer below for, writing the result
-// into the corpus the generation is built from.
-func carrySemanticIntoRetained(
-	ctx context.Context,
-	corpus contextCorpus, carried *builderPathPayload, retained []string,
+// computeSemanticCarryOver computes provider carry-over replacements,
+// annotated nodes, and restored edges for every retained context path.
+func computeSemanticCarryOver(
+	carried *builderPathPayload, retained []string,
 	baseNodes map[string][]*graph.Node, baseOutEdges, baseInEdges map[string][]*graph.Edge,
 	changed map[string]struct{},
-) error {
-	var replaced, added []*graph.Edge
+) (replaced []*graph.Edge, nodes []*graph.Node, edges []*graph.Edge) {
+	var added []*graph.Edge
 	var annotated []*graph.Node
 	for _, graphPath := range retained {
 		below, compared := baseNodes[graphPath]
@@ -1934,12 +1983,12 @@ func carrySemanticIntoRetained(
 		annotated = append(annotated, n...)
 	}
 	if len(replaced) == 0 && len(added) == 0 && len(annotated) == 0 {
-		return nil
+		return nil, nil, nil
 	}
 
 	// A provider annotates a node in place; the generation's own row keeps its
 	// reader-dependent fields (its root) and takes the layer below's metadata.
-	nodes := make([]*graph.Node, 0, len(annotated))
+	nodes = make([]*graph.Node, 0, len(annotated))
 	byID := make(map[string]*graph.Node, len(annotated))
 	for _, below := range annotated {
 		byID[below.ID] = below
@@ -1964,10 +2013,23 @@ func carrySemanticIntoRetained(
 			nodes = append(nodes, &row)
 		}
 	}
-	edges := make([]*graph.Edge, 0, len(added))
+	edges = make([]*graph.Edge, 0, len(added))
 	for _, below := range added {
 		row := *below
 		edges = append(edges, &row)
+	}
+	return replaced, nodes, edges
+}
+
+func applySemanticCarryOver(
+	ctx context.Context,
+	corpus contextCorpus,
+	replaced []*graph.Edge,
+	nodes []*graph.Node,
+	edges []*graph.Edge,
+) error {
+	if len(replaced) == 0 && len(nodes) == 0 && len(edges) == 0 {
+		return nil
 	}
 	if handle, ok := corpus.(*store_sqlite.WithdrawalSession); ok {
 		return handle.WithdrawPayload(ctx, &store_sqlite.PayloadWithdrawal{Edges: replaced, AddNodes: nodes, AddEdges: edges})
@@ -1981,6 +2043,19 @@ func carrySemanticIntoRetained(
 	}
 	corpus.AddBatch(nodes, edges)
 	return nil
+}
+
+// carrySemanticIntoRetained applies semanticCarryOver to every retained
+// context path the comparison read the layer below for, writing the result
+// into the corpus the generation is built from.
+func carrySemanticIntoRetained(
+	ctx context.Context,
+	corpus contextCorpus, carried *builderPathPayload, retained []string,
+	baseNodes map[string][]*graph.Node, baseOutEdges, baseInEdges map[string][]*graph.Edge,
+	changed map[string]struct{},
+) error {
+	replaced, nodes, edges := computeSemanticCarryOver(carried, retained, baseNodes, baseOutEdges, baseInEdges, changed)
+	return applySemanticCarryOver(ctx, corpus, replaced, nodes, edges)
 }
 
 // record folds one separation into the build report and the plan the mask
@@ -2690,12 +2765,12 @@ func (p *builderPathPayload) withdrawalKeys(ctx context.Context, nodes []*graph.
 // every pathless identity those reach along outgoing edges across pathless
 // identities only. The rest was minted for withheld context alone and leaves
 // with it.
-func pruneUnanchoredPathless(
-	ctx context.Context,
+func planUnanchoredPathless(
 	repoPrefix string,
 	corpus contextCorpus,
 	withheld map[string]struct{},
-) (nodesRemoved, edgesRemoved int, pruned []string, err error) {
+	includeEdges bool,
+) (pruned []string, remove []*graph.Edge) {
 	kept := func(graphPath string) bool {
 		if graphPath == "" {
 			return false
@@ -2728,7 +2803,7 @@ func pruneUnanchoredPathless(
 		pathless[node.ID] = struct{}{}
 	}
 	if len(pathless) == 0 {
-		return 0, 0, nil, nil
+		return nil, nil
 	}
 	adjacent := make(map[string][]string)
 	reached := make(map[string]struct{})
@@ -2780,23 +2855,43 @@ func pruneUnanchoredPathless(
 		}
 	}
 	if len(pruned) == 0 {
-		return 0, 0, nil, nil
+		return nil, nil
 	}
 	sort.Strings(pruned)
-	if handle, ok := corpus.(*store_sqlite.WithdrawalSession); ok {
-		for id := range reached {
-			delete(pathless, id)
+	if !includeEdges {
+		return pruned, nil
+	}
+	for id := range reached {
+		delete(pathless, id)
+	}
+	for _, e := range corpusEdges {
+		if e == nil {
+			continue
 		}
-		var remove []*graph.Edge
-		for _, e := range corpusEdges {
-			_, from := pathless[e.From]
-			_, to := pathless[e.To]
-			if from || to {
-				remove = append(remove, e)
-			}
+		_, from := pathless[e.From]
+		_, to := pathless[e.To]
+		if from || to {
+			remove = append(remove, e)
 		}
+	}
+	return pruned, remove
+}
+
+func pruneUnanchoredPathless(
+	ctx context.Context,
+	repoPrefix string,
+	corpus contextCorpus,
+	withheld map[string]struct{},
+) (nodesRemoved, edgesRemoved int, pruned []string, err error) {
+	handle, onDisk := corpus.(*store_sqlite.WithdrawalSession)
+	pruned, remove := planUnanchoredPathless(repoPrefix, corpus, withheld, onDisk)
+	if len(pruned) == 0 {
+		return 0, 0, nil, nil
+	}
+	if onDisk {
+		removeCount := len(remove)
 		err := handle.WithdrawPayload(ctx, &store_sqlite.PayloadWithdrawal{NodeIDs: pruned, Edges: remove})
-		return len(pruned), len(remove), pruned, err
+		return len(pruned), removeCount, pruned, err
 	}
 	evicter, ok := corpus.(graph.PathlessNodeBatchEvicter)
 	if !ok {
@@ -3390,8 +3485,10 @@ func builderMaskKey(id string) string {
 // an include BINDS, so a reader off the wrong tree lands a present, wrong edge
 // — a resolution defect, not a configuration absence — and naming that risk
 // here, under a capability whose payload is admission, would have pointed a
-// consumer at the wrong claim. There is no residual reader, so there is
-// nothing to declare on resolution either.
+// consumer at the wrong claim. A config the tree does not hold is such a
+// resolution defect: a tsconfig may extend a generated file that git ignores,
+// which a committed tree never has. declareProducers names it on resolution
+// (graphview.ReasonExtendedConfigMissing).
 const sourceConfigNarrowingReason = "per-directory ignore files and the untracked-asset gate " +
 	"are not applied under a content source"
 
@@ -3536,6 +3633,9 @@ func (b *SparseGenerationBuilder) declareProducers(
 		lsp.Producer = string(capability)
 		rows = append(rows, lsp)
 	}
+	if len(report.MissingExtendedConfigs) > 0 {
+		narrowResolution(rows, graphview.ReasonExtendedConfigMissing)
+	}
 	if report.ClosureTruncated {
 		// The syntax and resolution the generation carries are whole only when
 		// the build saw its complete affected closure. A dependent past its cap
@@ -3543,15 +3643,10 @@ func (b *SparseGenerationBuilder) declareProducers(
 		// updated incoming edges; a read-only declared file past its cap was
 		// never read, so references into it may not resolve. Both producers are
 		// narrowed; the generation is published either way, and what a
-		// knowingly incomplete capability is worth is the reader's call.
-		truncated := closureTruncationReason(*report)
-		for i := range rows {
-			switch rows[i].Producer {
-			case string(graphview.CapResolutionLocal), string(graphview.CapIncomingEdges):
-				rows[i].State = store_sqlite.ProducerStateIncomplete
-				rows[i].Reason = truncated
-			}
-		}
+		// knowingly incomplete capability is worth is the reader's call. This
+		// reason replaces a missing config's: a new build may complete the
+		// closure, so the generation must not count as reusable.
+		narrowResolution(rows, closureTruncationReason(*report))
 	}
 	if err := handle.SetProducerStates(rows); err != nil {
 		return fmt.Errorf("indexer: declare producers: %w", err)
@@ -3560,25 +3655,49 @@ func (b *SparseGenerationBuilder) declareProducers(
 	return nil
 }
 
+// narrowResolution declares the resolution and incoming-edge producers in rows
+// incomplete for reason.
+func narrowResolution(rows []store_sqlite.ProducerCompleteness, reason string) {
+	for i := range rows {
+		switch rows[i].Producer {
+		case string(graphview.CapResolutionLocal), string(graphview.CapIncomingEdges):
+			rows[i].State = store_sqlite.ProducerStateIncomplete
+			rows[i].Reason = reason
+		}
+	}
+}
+
+// wholeForItsTree reports whether a resolution or incoming-edge row says the
+// build derived all its tree allows: complete, or incomplete only because the
+// tree lacks a config that one of its configs extends. Building the same tree
+// again would give the same result.
+func wholeForItsTree(row store_sqlite.ProducerCompleteness) bool {
+	return row.State == store_sqlite.ProducerStateComplete ||
+		row.State == store_sqlite.ProducerStateIncomplete && row.Reason == graphview.ReasonExtendedConfigMissing
+}
+
 // generationFailureReason chooses the diagnostic stored in view_generations.error
 // when an unpublished generation leaves building for failed. When a build
 // stopped on context.Canceled whose context carries a richer cancel cause (such
 // as verified working-tree motion or live contract demand), prefer that cause
 // so operators can tell preemption apart from a real build error.
 func generationFailureReason(ctx context.Context, cause error, fallback string) string {
-	if cause != nil && errors.Is(cause, context.Canceled) && ctx != nil {
-		if ctxCause := context.Cause(ctx); ctxCause != nil && ctxCause != context.Canceled {
-			if msg := strings.TrimSpace(ctxCause.Error()); msg != "" {
-				return msg
-			}
-		}
-	}
+	cause = generationFailureCause(ctx, cause)
 	if cause != nil {
 		if msg := strings.TrimSpace(cause.Error()); msg != "" {
 			return msg
 		}
 	}
 	return fallback
+}
+
+func generationFailureCause(ctx context.Context, cause error) error {
+	if cause != nil && errors.Is(cause, context.Canceled) && ctx != nil {
+		if richer := context.Cause(ctx); richer != nil && richer != context.Canceled && strings.TrimSpace(richer.Error()) != "" {
+			return richer
+		}
+	}
+	return cause
 }
 
 // abandon moves a generation whose build did not reach publish out of the

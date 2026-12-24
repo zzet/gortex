@@ -94,7 +94,7 @@ func looksLikeJSTestFile(p string) bool {
 	base := filepath.Base(slash)
 	ext := strings.ToLower(filepath.Ext(base))
 	switch ext {
-	case ".ts", ".tsx", ".js", ".jsx", ".mts", ".cts", ".mjs", ".cjs":
+	case ".ts", ".tsx", ".js", ".jsx", ".mts", ".cts", ".mjs", ".cjs", ".imba", ".imba2":
 		stem := strings.TrimSuffix(base, ext)
 		return strings.HasSuffix(stem, ".test") || strings.HasSuffix(stem, ".spec")
 	}

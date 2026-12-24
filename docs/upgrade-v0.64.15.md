@@ -24,3 +24,23 @@ left a route can share up to 25% extra for 60 seconds. The count caps remain
 8 across checkouts and 32 ref-view generations per graph. If row counts are
 unavailable, only count and age limits apply; there is no source-size fallback.
 See [retention settings](configuration.md#views) for details.
+
+## The `uberllm` gateway preset is removed
+
+UberLLM is now MartLLM. Existing keys work with the new address.
+
+- To switch, set `llm.provider: martllm` and export `MARTLLM_API_KEY`, with
+  the same key value.
+- To keep the old name and env var, register it once as a custom provider
+  based on the new preset:
+
+  ```bash
+  gortex provider add uberllm --preset martllm --api-key-env UBERLLM_API_KEY
+  ```
+
+  After that, `llm.provider: uberllm` keeps working. `--api-key-env`
+  overrides the preset's `MARTLLM_API_KEY`, like every other flag given with
+  `--preset`.
+
+A config that still says `llm.provider: uberllm` without that custom
+provider gets an error that names `martllm` and this guide.

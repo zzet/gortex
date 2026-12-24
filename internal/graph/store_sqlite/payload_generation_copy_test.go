@@ -12,6 +12,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/assert"
+
 	"github.com/zzet/gortex/internal/graph"
 )
 
@@ -395,6 +397,106 @@ func TestCopyPayloadGenerationScopesToOneRepository(t *testing.T) {
 	if checked < 3 {
 		t.Fatalf("only %d repository-scoped sidecars were probed, so this is not a scope oracle", checked)
 	}
+}
+
+// Given two repositories that call the same function of the standard library
+// and the same function of a dependency, which no repository owns, when one of
+// them is copied, then the copy holds both functions, their links to their
+// module and the links this repository's files gave them, also for a function
+// that is only passed as an argument. The other repository's links stay behind,
+// and so do the functions only it uses.
+func TestCopyPayloadGenerationTakesTheSharedSymbolsItsLinksNeed(t *testing.T) {
+	const otherRepo = "other-repo"
+	store := openCatalogStore(t)
+	base := store.AtGeneration(baseViewGeneration)
+	shared := func(id, file string, kind graph.NodeKind) *graph.Node {
+		return &graph.Node{ID: id, Kind: kind, Name: id[strings.LastIndex(id, ":")+1:], FilePath: file, Language: "go"}
+	}
+	if err := base.AddBatchChecked([]*graph.Node{
+		shared("ext::go:errors::New", "external::go:errors", graph.KindFunction),
+		shared("ext::go:os::Exit", "external::go:os", graph.KindFunction),
+		shared("dep::example.com/lib::Norm", "", graph.KindFunction),
+		shared("dep::example.com/lib::Strict", "", graph.KindFunction),
+		shared("dep::example.com/lib::Loose", "", graph.KindFunction),
+		shared("module::go:stdlib", "", graph.KindModule),
+		shared("module::go:example.com/lib", "", graph.KindModule),
+	}, []*graph.Edge{
+		{From: "ext::go:errors::New", To: "module::go:stdlib", Kind: graph.EdgeDependsOnModule, FilePath: "external::go:errors"},
+		{From: "ext::go:os::Exit", To: "module::go:stdlib", Kind: graph.EdgeDependsOnModule, FilePath: "external::go:os"},
+		{From: "dep::example.com/lib::Norm", To: "module::go:example.com/lib", Kind: graph.EdgeMemberOf},
+		{From: "dep::example.com/lib::Strict", To: "module::go:example.com/lib", Kind: graph.EdgeMemberOf},
+		{From: "dep::example.com/lib::Loose", To: "module::go:example.com/lib", Kind: graph.EdgeMemberOf},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	for _, repo := range []string{copyFixtureRepo, otherRepo} {
+		seedGenerationZero(t, store, repo, 64, 128)
+		file := repo + "/pkg/f0.go"
+		caller := file + "::Sym0"
+		edges := []*graph.Edge{
+			{From: caller, To: "ext::go:errors::New", Kind: graph.EdgeCalls, FilePath: file, Line: 1000},
+			{From: caller, To: "dep::example.com/lib::Norm", Kind: graph.EdgeCalls, FilePath: file, Line: 1001},
+			{From: "dep::example.com/lib::Norm", To: caller, Kind: graph.EdgeArgOf, FilePath: file, Line: 1001},
+			{From: repo + "/unresolved::*.Close", To: caller, Kind: graph.EdgeArgOf, FilePath: file, Line: 1002},
+		}
+		argument := "dep::example.com/lib::Strict"
+		if repo == otherRepo {
+			argument = "dep::example.com/lib::Loose"
+			edges = append(edges, &graph.Edge{From: caller, To: "ext::go:os::Exit", Kind: graph.EdgeCalls, FilePath: file, Line: 1003})
+		}
+		edges = append(edges, &graph.Edge{From: argument, To: caller, Kind: graph.EdgeArgOf, FilePath: file, Line: 1004})
+		if err := base.AddBatchChecked([]*graph.Node{{
+			ID: file, Kind: graph.KindFile, Name: "f0.go", FilePath: file, RepoPrefix: repo, Language: "go",
+		}}, edges); err != nil {
+			t.Fatal(err)
+		}
+	}
+	destination := reservedGeneration(t, store, "shared")
+
+	counts, err := store.CopyPayloadGeneration(context.Background(), baseViewGeneration, destination, copyFixtureRepo)
+	if err != nil {
+		t.Fatalf("CopyPayloadGeneration: %v", err)
+	}
+
+	rows := func(query string) []string {
+		t.Helper()
+		found, err := store.db.Query(query, destination)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer found.Close()
+		var out []string
+		for found.Next() {
+			var row string
+			if err := found.Scan(&row); err != nil {
+				t.Fatal(err)
+			}
+			out = append(out, row)
+		}
+		if err := found.Err(); err != nil {
+			t.Fatal(err)
+		}
+		return out
+	}
+	assert.Equal(t, []string{
+		"dep::example.com/lib::Norm", "dep::example.com/lib::Strict", "ext::go:errors::New",
+		"module::go:example.com/lib", "module::go:stdlib",
+	}, rows(`SELECT id FROM nodes WHERE view_gen = ? AND repo_prefix = '' ORDER BY id`))
+	assert.Equal(t, []string{
+		"dep::example.com/lib::Norm arg_of gortex/pkg/f0.go::Sym0",
+		"dep::example.com/lib::Norm member_of module::go:example.com/lib",
+		"dep::example.com/lib::Strict arg_of gortex/pkg/f0.go::Sym0",
+		"dep::example.com/lib::Strict member_of module::go:example.com/lib",
+		"ext::go:errors::New depends_on_module module::go:stdlib",
+		"gortex/unresolved::*.Close arg_of gortex/pkg/f0.go::Sym0",
+	}, rows(`SELECT from_id || ' ' || kind || ' ' || to_id FROM edges WHERE view_gen = ? AND from_id NOT LIKE 'gortex/pkg/%' ORDER BY 1`))
+	callers := store.AtGeneration(destination).GetInEdges("ext::go:errors::New")
+	if assert.Len(t, callers, 1) {
+		assert.Equal(t, "gortex/pkg/f0.go::Sym0", callers[0].From)
+	}
+	owned := store.AtGeneration(baseViewGeneration)
+	assert.EqualValues(t, len(owned.GetRepoNodes(copyFixtureRepo)), counts.Nodes, "the index state counts the repository's own nodes")
+	assert.EqualValues(t, len(owned.GetRepoEdges(copyFixtureRepo)), counts.Edges, "the index state counts the repository's own edges")
 }
 
 // rawGenerationRowCount counts one table's rows at one generation with NO

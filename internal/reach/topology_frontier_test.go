@@ -151,20 +151,19 @@ func TestDroppedFrontierReadRetiresEveryRecord(t *testing.T) {
 	}
 }
 
-// A frontier read that fails gives up what is known: every record is retired.
-// One that runs out of budget, as a burst of large frontiers can, forgets the
-// coupling so it is read again; any other failure keeps whole-graph mutations
-// for the rest of the process.
+// A frontier read that fails, for whatever reason, gives up what is known:
+// every record is retired, and mutations hold the whole graph until the
+// coupling is read again.
 func TestFailedFrontierReadRetiresEveryRecord(t *testing.T) {
 	for _, tc := range []struct {
-		name     string
-		err      error
-		coupling string
+		name string
+		err  error
 	}{
-		{name: "past its budget", err: context.DeadlineExceeded, coupling: "ready"},
-		{name: "failed", err: errors.New("read failed"), coupling: "missed"},
+		{name: "past its budget", err: context.DeadlineExceeded},
+		{name: "failed", err: errors.New("read failed")},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			setCouplingRetryDelay(t, 0)
 			store := newFrontierStore(t, "")
 			awaitRepoCoupling(t, store)
 			BuildIndex(store)
@@ -176,15 +175,13 @@ func TestFailedFrontierReadRetiresEveryRecord(t *testing.T) {
 			if _, _, _, hit, _ := LookupCached(store, seedA); hit {
 				t.Fatal("a failed frontier read left the records of a current")
 			}
+			if got := Topology(store).Coupling; got != "missed" {
+				t.Fatalf("coupling after a frontier read %s = %q, want missed", tc.name, got)
+			}
 			store.err = nil
-			if tc.coupling == "ready" {
-				// The next repository mutation reads the coupling again.
-				BeginRepoTopologyMutation(store, "a")(false, nil)
-				awaitCoupling(t, store, func(c *repoCoupling) bool { return c.ready || c.missed })
-			}
-			if got := Topology(store).Coupling; got != tc.coupling {
-				t.Fatalf("coupling after a frontier read %s = %q, want %q", tc.name, got, tc.coupling)
-			}
+			// The next repository mutation reads the coupling again.
+			BeginRepoTopologyMutation(store, "a")(false, nil)
+			awaitCoupling(t, store, func(c *repoCoupling) bool { return c.ready })
 		})
 	}
 }

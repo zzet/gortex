@@ -126,16 +126,19 @@ func resolveFnValueCandidates(g graph.Store, candidates []*graph.Edge, prior *Fn
 	var landed []*graph.Edge
 	if prior != nil {
 		changed := prior.changedNames(g)
+		reusable := prior.reusableRegistrations(g, candidates, changed)
 		resolve := candidates[:0:0]
-		for _, edge := range candidates {
-			name, _ := edge.Meta[metaFnValueName].(string)
-			regs, ok := prior.reusable(edge, name, changed)
+		for i, edge := range candidates {
+			regs, ok := reusable[i]
 			if !ok {
 				resolve = append(resolve, edge)
 				continue
 			}
 			seenTarget := make(map[string]struct{}, len(regs))
 			for _, reg := range regs {
+				if !isFnValueRegistration(reg) {
+					continue
+				}
 				if _, dup := seenTarget[reg.To]; dup || reg.To == edge.From {
 					continue
 				}
@@ -389,8 +392,13 @@ func findNodesByNameMemo(g graph.Store, name string, memo map[string][]*graph.No
 // definition's translation unit isn't indexed), and then under the same
 // unique-or-drop rule.
 func uniqueFnValueMatchMemo(g graph.Store, name string, exclude func(*graph.Node) bool, memo map[string][]*graph.Node) string {
+	return uniqueDefinition(findNodesByNameMemo(g, name, memo), exclude)
+}
+
+// uniqueDefinition is the scan of uniqueFnValueMatchMemo over given nodes.
+func uniqueDefinition(nodes []*graph.Node, exclude func(*graph.Node) bool) string {
 	def, proto := "", ""
-	for _, n := range findNodesByNameMemo(g, name, memo) {
+	for _, n := range nodes {
 		if n == nil {
 			continue
 		}

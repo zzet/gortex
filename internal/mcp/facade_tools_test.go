@@ -37,7 +37,7 @@ func TestFacadeRegistryCoversRegisteredLegacyCatalog(t *testing.T) {
 		}
 	}
 	require.Empty(t, missing, "every registered legacy tool must map into facade-v1")
-	require.Len(t, srv.facades.byLegacy, 180, "facade-v1 migration table must cover the full legacy catalog")
+	require.Len(t, srv.facades.byLegacy, 181, "facade-v1 migration table must cover the full legacy catalog")
 	require.Len(t, facadeToolNames(), 21)
 	for _, name := range facadeToolNames() {
 		if name == "capabilities" {
@@ -1783,6 +1783,34 @@ func TestFacadeReadResolvesOnlyUniqueSymbolShorthand(t *testing.T) {
 	resolved, ambiguous = srv.resolveFacadeSymbolShorthand(context.Background(), "UniqueReadTarget")
 	require.Equal(t, "UniqueReadTarget", resolved)
 	require.ElementsMatch(t, []string{first.ID, second.ID}, ambiguous)
+}
+
+// A member is stored under its bare name, so Type.Member shorthand must
+// still find it, and stay ambiguous when two files define Type.Member.
+func TestFacadeReadResolvesQualifiedMemberShorthand(t *testing.T) {
+	g := graph.New()
+	method := &graph.Node{ID: "pkg/a.go::Server.Close", Name: "Close", Kind: graph.KindMethod, FilePath: "pkg/a.go"}
+	g.AddNode(method)
+	g.AddNode(&graph.Node{ID: "pkg/b.go::Client.Close", Name: "Close", Kind: graph.KindMethod, FilePath: "pkg/b.go"})
+	eng := query.NewEngine(g)
+	eng.SetSearch(search.NewNull())
+	srv := NewServer(eng, g, nil, nil, zap.NewNop(), nil)
+
+	resolved, ambiguous := srv.resolveFacadeSymbolShorthand(context.Background(), "Server.Close")
+	require.Equal(t, method.ID, resolved)
+	require.Empty(t, ambiguous)
+
+	nested := &graph.Node{ID: "pkg/n.go::Outer.Inner.Close", Name: "Close", Kind: graph.KindMethod, FilePath: "pkg/n.go"}
+	g.AddNode(nested)
+	resolved, ambiguous = srv.resolveFacadeSymbolShorthand(context.Background(), "Outer.Inner.Close")
+	require.Equal(t, nested.ID, resolved)
+	require.Empty(t, ambiguous)
+
+	twin := &graph.Node{ID: "pkg/c.go::Server.Close", Name: "Close", Kind: graph.KindMethod, FilePath: "pkg/c.go"}
+	g.AddNode(twin)
+	resolved, ambiguous = srv.resolveFacadeSymbolShorthand(context.Background(), "Server.Close")
+	require.Equal(t, "Server.Close", resolved)
+	require.ElementsMatch(t, []string{method.ID, twin.ID}, ambiguous)
 }
 
 // TestFacadeEditBatchDescriptionNamesEveryOp holds the facade to what tools/list

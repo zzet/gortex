@@ -867,6 +867,9 @@ func TestTruncateReclaimedFileDefersWhenCheckpointLeavesFileUnshrunk(t *testing.
 			t.Fatal(err)
 		}
 		t.Cleanup(func() { _ = s.Close() })
+		// A background worker still reading the store it just opened makes
+		// truncateReclaimedFile defer before it reaches the checkpoint.
+		stopStoreBackgroundReaders(s)
 		if got := fileSize(t, path); got != oversized {
 			t.Fatalf("fixture physical size = %d, want %d", got, oversized)
 		}
@@ -885,7 +888,7 @@ func TestTruncateReclaimedFileDefersWhenCheckpointLeavesFileUnshrunk(t *testing.
 			return s.truncateReclaimedFile(ctx, runCtx)
 		})
 		if checkpointCalls != 1 {
-			t.Fatalf("checkpoint calls = %d, want 1", checkpointCalls)
+			t.Fatalf("checkpoint calls = %d, want 1 (err=%v)", checkpointCalls, err)
 		}
 		if !errors.Is(err, ErrMaintenanceBusy) {
 			t.Fatalf("truncateReclaimedFile with unchanged file size = %v, want ErrMaintenanceBusy", err)
@@ -987,6 +990,351 @@ func TestTruncateReclaimedFileDefersWhenCheckpointLeavesFileUnshrunk(t *testing.
 		}
 		if got := fileSize(t, path); got > logicalBytes {
 			t.Fatalf("physical size after retry = %d, want <= %d", got, logicalBytes)
+		}
+	})
+}
+
+func TestIncrementalVacuumSliceDetailAndPageStatsContext(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("exact page stats and slice accounting match SQLite PRAGMAs", func(t *testing.T) {
+		s := openReclaimableStore(t)
+		ps, totalBefore, freeBefore, err := s.CompactPageStatsContext(ctx)
+		if err != nil {
+			t.Fatalf("CompactPageStatsContext: %v", err)
+		}
+		if ps <= 0 || totalBefore <= 0 || freeBefore <= 0 {
+			t.Fatalf("unexpected page stats: ps=%d total=%d free=%d", ps, totalBefore, freeBefore)
+		}
+		if sample := s.CachedFreelist(); sample == nil || sample.Bytes != freeBefore*ps || sample.SampledAtUnixMS <= 0 {
+			t.Fatalf("cached freelist = %+v, want %d sampled bytes", sample, freeBefore*ps)
+		}
+		freeBytes, totalBytes, err := s.CompactStatsContext(ctx)
+		if err != nil {
+			t.Fatalf("CompactStatsContext: %v", err)
+		}
+		if freeBytes != freeBefore*ps || totalBytes != totalBefore*ps {
+			t.Fatalf("CompactStatsContext=(%d,%d) != CompactPageStatsContext*(ps)=(%d,%d)",
+				freeBytes, totalBytes, freeBefore*ps, totalBefore*ps)
+		}
+
+		res, err := s.IncrementalVacuumSliceDetailContext(ctx, 64, 0, true)
+		if err != nil {
+			t.Fatalf("IncrementalVacuumSliceDetailContext: %v", err)
+		}
+		if res.PageSize != ps || res.BeforeTotalPages != totalBefore || res.BeforeFreePages != freeBefore {
+			t.Fatalf("before accounting mismatch: %+v vs ps=%d total=%d free=%d", res, ps, totalBefore, freeBefore)
+		}
+		if res.AfterTotalPages >= res.BeforeTotalPages || res.ReclaimedBytes != (res.BeforeTotalPages-res.AfterTotalPages)*ps {
+			t.Fatalf("reclaimed accounting mismatch: %+v", res)
+		}
+		if res.RemainingFreeBytes != res.AfterFreePages*ps {
+			t.Fatalf("remaining free mismatch: %+v", res)
+		}
+		if sample := s.CachedFreelist(); sample == nil || sample.Bytes != res.RemainingFreeBytes || sample.SampledAtUnixMS <= 0 {
+			t.Fatalf("cached freelist = %+v, want %d sampled bytes", sample, res.RemainingFreeBytes)
+		}
+		_, totalAfter, freeAfter, err := s.CompactPageStatsContext(ctx)
+		if err != nil {
+			t.Fatalf("CompactPageStatsContext after slice: %v", err)
+		}
+		if totalAfter != res.AfterTotalPages || freeAfter != res.AfterFreePages {
+			t.Fatalf("post-slice stats (%d,%d) != slice detail (%d,%d)",
+				totalAfter, freeAfter, res.AfterTotalPages, res.AfterFreePages)
+		}
+		if s.GetNode("p/f000.go::N0") == nil {
+			t.Fatal("surviving node unreadable after slice detail")
+		}
+	})
+
+	t.Run("writer-locked minFreeBytes skips vacuum after concurrent reuse", func(t *testing.T) {
+		s := openReclaimableStore(t)
+		ps, _, freeBefore, err := s.CompactPageStatsContext(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		minFreeBytes := (freeBefore * ps) / 2
+		t.Cleanup(func() { incrementalVacuumBeforeSliceLock = nil })
+		incrementalVacuumBeforeSliceLock = func() {
+			// Simulate concurrent writes consuming freelist pages right before writeMu.
+			seedPaddedFiles(t, s, "reuse", 18, 50)
+		}
+		res, err := s.IncrementalVacuumSliceDetailContext(ctx, 128, minFreeBytes, true)
+		incrementalVacuumBeforeSliceLock = nil
+		if err != nil {
+			t.Fatalf("IncrementalVacuumSliceDetailContext: %v", err)
+		}
+		if res.ReclaimedBytes != 0 || res.BeforeTotalPages != res.AfterTotalPages {
+			t.Fatalf("slice must skip vacuum when freelist dropped <= minFreeBytes: %+v (min=%d)", res, minFreeBytes)
+		}
+		if res.RemainingFreeBytes > minFreeBytes {
+			t.Fatalf("remainingFreeBytes=%d, want <= %d", res.RemainingFreeBytes, minFreeBytes)
+		}
+		if sample := s.CachedFreelist(); sample == nil || sample.Bytes != res.RemainingFreeBytes || sample.SampledAtUnixMS <= 0 {
+			t.Fatalf("cached freelist = %+v, want %d sampled bytes", sample, res.RemainingFreeBytes)
+		}
+		if _, totalAfter, _, err := s.CompactPageStatsContext(ctx); err != nil || totalAfter != res.AfterTotalPages {
+			t.Fatalf("totalAfter=%d err=%v, want %d", totalAfter, err, res.AfterTotalPages)
+		}
+		if s.GetNode("reuse/f000.go::N0") == nil || s.GetNode("p/f000.go::N0") == nil {
+			t.Fatal("graph data unreadable after skipped slice")
+		}
+	})
+
+	t.Run("physical truncation deferral stays separate from logical page counts and write activity is lock-free", func(t *testing.T) {
+		t.Setenv("GORTEX_SQLITE_MMAP_MB", "0")
+		path := filepath.Join(t.TempDir(), "detail-trunc.sqlite")
+		s, err := Open(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		seedPaddedFiles(t, s, "p", 20, 50)
+		for f := 1; f < 20; f++ {
+			s.EvictFile(fmt.Sprintf("p/f%03d.go", f))
+		}
+		if err := s.CheckpointWAL(); err != nil {
+			_ = s.Close()
+			t.Fatal(err)
+		}
+		res, err := s.IncrementalVacuumSliceDetailContext(ctx, 128, 0, true)
+		if err != nil || res.ReclaimedBytes <= 0 {
+			_ = s.Close()
+			t.Fatalf("slice: %+v err=%v", res, err)
+		}
+		if err := s.CheckpointWAL(); err != nil {
+			_ = s.Close()
+			t.Fatal(err)
+		}
+		logicalBytes := res.AfterTotalPages * res.PageSize
+		if err := s.Close(); err != nil {
+			t.Fatal(err)
+		}
+		oversized := logicalBytes + 1<<20
+		if err := os.Truncate(path, oversized); err != nil {
+			t.Fatal(err)
+		}
+		s, err = Open(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = s.Close() })
+
+		prev := incrementalVacuumTruncateCheckpoint
+		t.Cleanup(func() { incrementalVacuumTruncateCheckpoint = prev })
+		incrementalVacuumTruncateCheckpoint = func(ctx context.Context, q walCheckpointQueryer, mode string) (walCheckpointResult, error) {
+			return walCheckpointResult{Busy: 0, WALFrames: 1, CheckpointedFrames: 1}, nil
+		}
+		err = s.runMaintenance(ctx, maintenanceIncrementalVacuum, true, func(runCtx context.Context) error {
+			return s.truncateReclaimedFile(ctx, runCtx)
+		})
+		if !errors.Is(err, ErrMaintenanceBusy) {
+			t.Fatalf("expected ErrMaintenanceBusy on unshrunk file, got %v", err)
+		}
+		ps, totalAfter, _, err := s.CompactPageStatsContext(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if totalAfter*ps > logicalBytes || fileSize(t, path) != oversized {
+			t.Fatalf("logical=%d physical=%d want logical<=%d and physical==%d",
+				totalAfter*ps, fileSize(t, path), logicalBytes, oversized)
+		}
+
+		if active, last := s.ForegroundWriteActivity(); active || !last.IsZero() {
+			t.Fatalf("before AnnounceWrite: active=%v last=%v, want false/zero", active, last)
+		}
+		release := s.AnnounceWrite()
+		if active, last := s.ForegroundWriteActivity(); !active || last.IsZero() {
+			release()
+			t.Fatalf("during AnnounceWrite: active=%v last=%v, want true/non-zero", active, last)
+		}
+		release()
+		if active, last := s.ForegroundWriteActivity(); active || last.IsZero() {
+			t.Fatalf("after release: active=%v last=%v, want false/non-zero", active, last)
+		}
+	})
+}
+
+func TestIncrementalVacuumSliceDetailNoWALResetOverBudget(t *testing.T) {
+	t.Setenv("GORTEX_SQLITE_WAL_RECLAIM_MB", "0")
+	t.Setenv("GORTEX_SQLITE_WAL_AUTOCHECKPOINT_PAGES", "0")
+	previousBudget := incrementalVacuumWALBudgetBytes
+	incrementalVacuumWALBudgetBytes = 512 << 10
+	t.Cleanup(func() {
+		incrementalVacuumWALBudgetBytes = previousBudget
+		incrementalVacuumBeforeSliceLock = nil
+	})
+	ctx := context.Background()
+
+	s := openReclaimableStore(t)
+	wake := make(chan struct{}, 1)
+	s.walReclaimWake.Store(&wake)
+	t.Cleanup(func() { s.walReclaimWake.Store(nil); s.walShrinkPending.Store(false) })
+
+	if s.IncrementalVacuumWALOverBudget() {
+		t.Fatal("freshly checkpointed store must not report WAL over budget")
+	}
+
+	// Grow WAL past budget with NO pinned reader: allowWALReset=true would reset it,
+	// while allowWALReset=false (pending mode) must refuse without resetting or waking reclaim.
+	growWALPast(t, s, 2*incrementalVacuumWALBudgetBytes, "nobudget")
+	if !s.IncrementalVacuumWALOverBudget() {
+		t.Fatal("WAL above budget must report IncrementalVacuumWALOverBudget() == true")
+	}
+	walBefore := walFileSize(s.dbPath + "-wal")
+	resetsBefore := s.WALReclaimStats().ShrinkInPlaceResets
+	if _, err := s.IncrementalVacuumSliceDetailContext(ctx, 64, 0, false); !errors.Is(err, ErrMaintenanceBusy) {
+		t.Fatalf("allowWALReset=false over budget: %v, want ErrMaintenanceBusy", err)
+	}
+	if walAfter := walFileSize(s.dbPath + "-wal"); walAfter < walBefore {
+		t.Fatalf("allowWALReset=false unexpectedly reset WAL: %d -> %d", walBefore, walAfter)
+	}
+	if got := s.WALReclaimStats().ShrinkInPlaceResets; got != resetsBefore {
+		t.Fatalf("allowWALReset=false triggered shrink-in-place reset: %d -> %d", resetsBefore, got)
+	}
+	select {
+	case <-wake:
+		t.Fatal("allowWALReset=false must not wake WAL reclaimer")
+	default:
+	}
+
+	// TOCTOU window: WAL becomes reclaim-owned after initial check, before writeMu.
+	if err := s.CheckpointWAL(); err != nil {
+		t.Fatal(err)
+	}
+	incrementalVacuumBeforeSliceLock = func() {
+		s.walShrinkPending.Store(true)
+	}
+	_, err := s.IncrementalVacuumSliceDetailContext(ctx, 64, 0, false)
+	incrementalVacuumBeforeSliceLock = nil
+	s.walShrinkPending.Store(false)
+	if !errors.Is(err, ErrMaintenanceBusy) {
+		t.Fatalf("allowWALReset=false TOCTOU shrinkPending: %v, want ErrMaintenanceBusy", err)
+	}
+	select {
+	case <-wake:
+		t.Fatal("allowWALReset=false TOCTOU must not wake WAL reclaimer")
+	default:
+	}
+
+	// allowWALReset=true (boot/drain) still resets an unpinned over-budget WAL and slices.
+	growWALPast(t, s, 2*incrementalVacuumWALBudgetBytes, "allowreset")
+	res, err := s.IncrementalVacuumSliceDetailContext(ctx, 64, 0, true)
+	if err != nil || res.ReclaimedBytes <= 0 {
+		t.Fatalf("allowWALReset=true over budget: res=%+v err=%v, want reclaimed > 0", res, err)
+	}
+}
+
+func TestIncrementalVacuumMidSliceInteractiveDemandPreemption(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("cancelOnInteractiveDemand interrupts on AnnounceWrite and writeMu waiter without build lane", func(t *testing.T) {
+		s := openReclaimableStore(t)
+		s.SetBuildLaneBusy(nil) // primary checkout: no linked-checkout build lane predicate
+
+		stepCtx, cancel := context.WithCancel(ctx)
+		stopWatch, yielded := s.cancelOnInteractiveDemand(cancel)
+		defer func() {
+			stopWatch()
+			cancel()
+		}()
+		select {
+		case <-stepCtx.Done():
+			t.Fatal("cancelOnInteractiveDemand fired before any interactive demand")
+		case <-time.After(2 * walCheckpointCycleYieldPoll):
+		}
+
+		release := s.AnnounceWrite()
+		select {
+		case <-stepCtx.Done():
+		case <-time.After(time.Second):
+			release()
+			t.Fatal("AnnounceWrite did not cancel in-flight watch promptly")
+		}
+		release()
+		if !yielded.Load() {
+			t.Fatal("yielded must be true after AnnounceWrite cancellation")
+		}
+
+		// Foreground waiter parked on writeMu also cancels without AnnounceWrite.
+		s.writeMu.Lock()
+		stepCtx2, cancel2 := context.WithCancel(ctx)
+		stopWatch2, yielded2 := s.cancelOnInteractiveDemand(cancel2)
+		waitCtx, cancelWait := context.WithCancel(ctx)
+		waitDone := make(chan struct{})
+		go func() {
+			defer close(waitDone)
+			if err := s.writeMu.LockContext(waitCtx); err == nil {
+				s.writeMu.Unlock()
+			}
+		}()
+		select {
+		case <-stepCtx2.Done():
+		case <-time.After(time.Second):
+			cancelWait()
+			s.writeMu.Unlock()
+			<-waitDone
+			stopWatch2()
+			cancel2()
+			t.Fatal("foreground writeMu waiter did not cancel in-flight watch promptly")
+		}
+		cancelWait()
+		s.writeMu.Unlock()
+		<-waitDone
+		stopWatch2()
+		cancel2()
+		if !yielded2.Load() {
+			t.Fatal("yielded must be true after foreground writeMu waiter cancellation")
+		}
+	})
+
+	t.Run("concurrent primary AnnounceWrite completes promptly against active slice", func(t *testing.T) {
+		s, err := Open(filepath.Join(t.TempDir(), "preempt-live.sqlite"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = s.Close() })
+		seedPaddedFiles(t, s, "big", 80, 50)
+		for f := 1; f < 80; f++ {
+			s.EvictFile(fmt.Sprintf("big/f%03d.go", f))
+		}
+		if err := s.CheckpointWAL(); err != nil {
+			t.Fatal(err)
+		}
+
+		entered := make(chan struct{})
+		t.Cleanup(func() { incrementalVacuumBeforeSliceLock = nil })
+		incrementalVacuumBeforeSliceLock = func() { close(entered) }
+
+		sliceDone := make(chan error, 1)
+		go func() {
+			_, err := s.IncrementalVacuumSliceDetailContext(ctx, 2048, 0, false)
+			sliceDone <- err
+		}()
+		<-entered
+		incrementalVacuumBeforeSliceLock = nil
+
+		// Announce and execute a real primary-checkout write right as the slice takes writeMu.
+		start := time.Now()
+		release := s.AnnounceWrite()
+		writeErr := s.AddBatchChecked([]*graph.Node{{
+			ID:       "primary/edit.go::Saved",
+			Kind:     graph.KindFunction,
+			Name:     "Saved",
+			FilePath: "primary/edit.go",
+		}}, nil)
+		release()
+		writeWait := time.Since(start)
+		if writeErr != nil {
+			t.Fatalf("primary edit write failed: %v", writeErr)
+		}
+		if writeWait > 2*time.Second {
+			t.Fatalf("primary edit waited %s behind slice, want bounded wait", writeWait)
+		}
+		if err := <-sliceDone; err != nil && !errors.Is(err, ErrMaintenanceBusy) {
+			t.Fatalf("slice returned unexpected error: %v", err)
+		}
+		if s.GetNode("primary/edit.go::Saved") == nil || s.GetNode("big/f000.go::N0") == nil {
+			t.Fatal("nodes unreadable after concurrent slice/edit")
 		}
 	})
 }

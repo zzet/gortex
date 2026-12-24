@@ -907,6 +907,7 @@ func (m *RefViewManager) runDetached(
 		}
 		stop := m.heartbeat(buildCtx, build)
 		defer stop()
+		buildCtx := m.gate.withAttempt(buildCtx, "ref_view", view.RefViewID, nil)
 		release, err := m.gate.Acquire(buildCtx, ViewBuildInteractive)
 		if err != nil {
 			waitErr := fmt.Errorf("indexer: wait for ref-view build admission: %w", err)
@@ -929,6 +930,7 @@ func (m *RefViewManager) runDetached(
 			Priority: viewBuildPriorityLabel(ViewBuildInteractive),
 		})()
 		finished.result, finished.err = m.runBuild(buildCtx, req, view, build, base, resolved, identity, flight)
+		attemptFrom(buildCtx).finishRef(finished.result, finished.err)
 	}()
 
 	if !m.gate.Admitted() {
@@ -1005,6 +1007,34 @@ func (m *RefViewManager) heartbeat(ctx context.Context, build store_sqlite.RefVi
 	}
 }
 
+// baseViews opens the base of one build. It is not kept across builds: they are
+// minutes apart, and a kept materializer would hold every base layer's masks in
+// between.
+func (m *RefViewManager) baseViews() *graphview.Materializer {
+	leases := m.leases
+	if leases == nil {
+		// Only a manager outside the daemon has none; nothing retires there.
+		leases = &graphview.LeaseManager{}
+	}
+	return &graphview.Materializer{Store: m.store, Catalog: m.catalog, Leases: leases, Logger: m.logger}
+}
+
+// baseMoved reports whether the graph has left the base a selection chose. The
+// view's identity names that base, so the build cannot switch to the new one:
+// the next selection derives both again.
+func (m *RefViewManager) baseMoved(ctx context.Context, base primaryBase) (bool, error) {
+	dedicated, found, err := m.catalog.GetDedicatedGraph(ctx, base.graphID)
+	if err != nil || !found {
+		return false, err
+	}
+	if base.generationID > 0 || dedicated.ActiveGenerationID > 0 {
+		return dedicated.ActiveGenerationID != base.generationID, nil
+	}
+	// With nothing published, the corpus follows the owner's committed tree.
+	current, err := graphBase(ctx, m.catalog, dedicated)
+	return err == nil && current.treeOID != base.treeOID, err
+}
+
 // runBuild produces the generation and decides whether it may be adopted.
 func (m *RefViewManager) runBuild(
 	ctx context.Context,
@@ -1016,17 +1046,40 @@ func (m *RefViewManager) runBuild(
 	identity GenerationIdentity,
 	flight *store_sqlite.RefPayloadFlight,
 ) (RefViewResult, error) {
-	generationID, report, buildErr := m.builder.BuildCommitLayer(WithIndexOrigin(ctx, "ref_view"), CommitLayerRequest{
-		Identity:      identity,
-		Base:          m.store.AtGeneration(base.generationID),
-		RepoDir:       req.RepoDir,
-		BaseTreeOID:   base.treeOID,
-		TargetTreeOID: resolved.TreeOID,
-		RootPath:      req.RepoDir,
-		RepoPrefix:    req.RepoPrefix,
-		WorkspaceID:   req.WorkspaceID,
-		ProjectID:     req.ProjectID,
-	})
+	var generationID int64
+	var report BuildReport
+	baseReader, closeBase, buildErr := openPrimaryLayerBase(ctx, m.baseViews(), base)
+	if buildErr == nil {
+		defer closeBase()
+	}
+	// The build may have waited minutes for the lane. This has to follow the
+	// open: retirement checks for leases only once nothing references the base,
+	// so one that is still current here stays until the build lets go of it.
+	moved, err := m.baseMoved(ctx, base)
+	if moved {
+		m.logger.Debug("ref view manager: base replaced while its build waited",
+			zap.String("ref_view", view.RefViewID), zap.Int64("base_generation", base.generationID))
+		// Nothing was built, so no flight closes this claim. Its followers
+		// see no payload and select again too.
+		m.completeBuild(ctx, build, store_sqlite.ViewGenerationSuperseded, 0, "")
+		return m.superseded(view, resolved, false), nil
+	}
+	if buildErr == nil {
+		buildErr = err
+	}
+	if buildErr == nil {
+		generationID, report, buildErr = m.builder.BuildCommitLayer(WithIndexOrigin(ctx, "ref_view"), CommitLayerRequest{
+			Identity:      identity,
+			Base:          baseReader,
+			RepoDir:       req.RepoDir,
+			BaseTreeOID:   base.treeOID,
+			TargetTreeOID: resolved.TreeOID,
+			RootPath:      req.RepoDir,
+			RepoPrefix:    req.RepoPrefix,
+			WorkspaceID:   req.WorkspaceID,
+			ProjectID:     req.ProjectID,
+		})
+	}
 	if m.buildBarrier != nil {
 		m.buildBarrier()
 	}
@@ -1282,7 +1335,7 @@ func (m *RefViewManager) identity(
 	// A degraded cohort also cannot certify equivalence across selectors.
 	if base.generationID <= 0 || !strings.HasPrefix(keys.dependencyRevision, DependencyRevisionEncodingVersion+":") ||
 		strings.HasPrefix(keys.configHash, "unhashable-") || strings.HasPrefix(m.builderPolicy, "unhashable-") {
-		identity.LayerID = "refview-layer-" + viewID
+		identity.LayerID = refViewLayerID(viewID)
 		return identity
 	}
 	// ConfigHash covers the graph's repo/workspace/project namespace. Include
@@ -1571,6 +1624,16 @@ func (m *RefViewManager) cohortTopology(req RefViewRequest) string {
 		WorkspaceMembers: builderWorkspaceMembers(m.builder, req.WorkspaceID),
 	}.topologyToken()
 }
+
+// refViewLayerID names the layer of a ref view that shares no payload (see
+// identity). It is derived rather than generated so the catalog's in-flight
+// generation coalescing can recognise two builds of the same layer as the same
+// build.
+//
+// v2 retires payloads built against the base's own rows alone. Over a base that
+// is itself a delta those are missing edges, and nothing else in the identity
+// tells them apart.
+func refViewLayerID(viewID string) string { return "refview-layer-v2-" + viewID }
 
 // refViewID derives a view's catalog id from what makes it that view.
 //

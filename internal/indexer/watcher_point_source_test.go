@@ -114,6 +114,44 @@ func TestPointDuplicateSourceRejectsInterleavedIdentityOrRevision(t *testing.T) 
 	}
 }
 
+// TestWatcherCreatedEventSkipsAnUnchangedFile: a created event for a file the
+// index already read takes the same shortcut as a modified one and writes
+// nothing. A file whose rows a delete removed has no receipt, so its return
+// with the same bytes and mtime is indexed again.
+func TestWatcherCreatedEventSkipsAnUnchangedFile(t *testing.T) {
+	path, idx, store := pointSourceProofFixture(t)
+	watcher, err := NewWatcher(idx, config.WatchConfig{Enabled: true, DebounceMs: 10}, zap.NewNop())
+	require.NoError(t, err)
+	watcher.degradedNoFsnotify = true
+	t.Cleanup(func() { require.NoError(t, watcher.Stop()) })
+	const stable = "main.go::Stable"
+	require.NotNil(t, store.GetNode(stable))
+
+	turns := store.WriterTurns()
+	for _, kind := range []ChangeKind{ChangeModified, ChangeCreated} {
+		require.NoError(t, watcher.patchGraph(path, kind))
+		require.Equal(t, turns, store.WriterTurns(), "a %s event for an unchanged file took the writer", kind)
+	}
+
+	body, err := os.ReadFile(path)
+	require.NoError(t, err)
+	info, err := os.Stat(path)
+	require.NoError(t, err)
+	require.NoError(t, os.Remove(path))
+	require.NoError(t, watcher.patchGraph(path, ChangeDeleted))
+	require.Nil(t, store.GetNode(stable))
+	require.NoError(t, os.WriteFile(path, body, 0600))
+	require.NoError(t, os.Chtimes(path, info.ModTime(), info.ModTime()))
+	require.NoError(t, watcher.patchGraph(path, ChangeCreated))
+	require.NotNil(t, store.GetNode(stable), "a file that came back was taken for an unchanged one")
+
+	// A created event for a file with new bytes is a change.
+	require.NoError(t, os.WriteFile(path, []byte("package p\nfunc Rewritten() {}\n"), 0600))
+	require.NoError(t, watcher.patchGraph(path, ChangeCreated))
+	require.NotNil(t, store.GetNode("main.go::Rewritten"))
+	require.Nil(t, store.GetNode(stable))
+}
+
 func TestWatcherPointSourceDoesNotInferUnchangedFromResult(t *testing.T) {
 	for _, name := range []string{"nil_result", "zero_counts", "failed_files", "executor_error"} {
 		t.Run(name, func(t *testing.T) {
@@ -139,7 +177,7 @@ func TestWatcherPointSourceDoesNotInferUnchangedFromResult(t *testing.T) {
 			observed := false
 			publication := &pointPublicationAttempt{}
 			err := watcher.patchGraphWithReceiptStateRawSource(t.Context(), idx, filepath.Join(root, "main.go"), ChangeModified, 0, true, nil, nil,
-				func(*OutputSourceContent) { observed = true }, nil, publication)
+				func(*OutputSourceContent) { observed = true }, nil, publication, nil)
 			require.True(t, entered)
 			require.False(t, observed, "absence of reported work is not a positive unchanged-source proof")
 			require.False(t, publication.publishedChange)

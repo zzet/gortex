@@ -76,7 +76,8 @@ type viewBuildWaiter struct {
 	revoked      bool
 	// demand and promotionRequested are guarded by the gate mutex.
 	demand             <-chan struct{}
-	promotionRequested bool
+	promotionRequested string
+	attempt            *buildAttempt
 	// rank reports when the waiter's newest demand arrived (Unix
 	// nanoseconds; 0 for none); nil for a waiter that ranks by arrival only.
 	rank func() int64
@@ -220,6 +221,11 @@ type ViewBuildGate struct {
 	// holder completes at least one unit before it can be asked to yield.
 	activeStarved     bool
 	starvedArmSkipped bool
+
+	nextAttempt   uint64
+	activeAttempt *buildAttempt
+	recent        [recentBuildLimit]*buildAttempt
+	recentNext    int
 }
 
 // maxViewBuildYields bounds how many times one piece of background work may
@@ -372,7 +378,11 @@ func (g *ViewBuildGate) acquireRanked(ctx context.Context, priority ViewBuildPri
 		return nil, err
 	}
 	priority = normalizeViewBuildPriority(priority)
-	promotionRequested := false
+	var attempt *buildAttempt
+	if retirementAge == nil {
+		attempt = attemptFrom(ctx)
+	}
+	promotionRequested := ""
 
 	g.mu.Lock()
 	// Restore the invariant before evaluating the immediate path. Normally all
@@ -397,19 +407,17 @@ func (g *ViewBuildGate) acquireRanked(ctx context.Context, priority ViewBuildPri
 	// Leave demand buffered when admission must reject; a caller can retry
 	// without losing the selection which gave the request priority.
 	if idle || canWait {
-		select {
-		case <-demand:
-			promotionRequested = true
-			demand = nil
-		default:
-		}
+		g.identifyLocked(attempt, priority)
+		promotionRequested = takeBuildDemand(demand, attempt)
 	}
 	if idle {
-		if promotionRequested {
-			priority = ViewBuildInteractive
-		}
 		g.active = true
 		g.activeSince, g.holder = time.Now(), nil
+		if promotionRequested != "" && priority == ViewBuildBackground {
+			attempt.promotedLocked(promotionRequested, g.activeSince)
+			priority = ViewBuildInteractive
+		}
+		g.grantedLocked(attempt)
 		g.activePriority, g.yield, g.yieldClosed = priority, nil, false
 		g.activeStarved, g.starvedArmSkipped = false, false
 		g.recordPriorityLocked(priority, retirementAge != nil)
@@ -422,12 +430,13 @@ func (g *ViewBuildGate) acquireRanked(ctx context.Context, priority ViewBuildPri
 		return nil, err
 	}
 
-	if promotionRequested && priority == ViewBuildBackground && len(g.interactive) < g.interactiveLimit {
+	if promotionRequested != "" && priority == ViewBuildBackground && len(g.interactive) < g.interactiveLimit {
+		attempt.promotedLocked(promotionRequested, time.Now())
 		priority = ViewBuildInteractive
 	}
 	if priority == ViewBuildInteractive {
 		demand = nil
-		promotionRequested = false
+		promotionRequested = ""
 	}
 
 	limit, queued := g.backgroundLimit, len(g.background)
@@ -455,6 +464,7 @@ func (g *ViewBuildGate) acquireRanked(ctx context.Context, priority ViewBuildPri
 		waiter.backgroundAgeCredit = max(0, min(*retirementAge, g.backgroundStarvation))
 		g.retirementQueued++
 	}
+	waiter.attempt = attempt
 	if priority == ViewBuildInteractive {
 		g.interactive = append(g.interactive, waiter)
 		if len(g.interactive) > g.interactiveHighWater {
@@ -463,7 +473,7 @@ func (g *ViewBuildGate) acquireRanked(ctx context.Context, priority ViewBuildPri
 		g.requestYieldLocked()
 	} else {
 		g.background = append(g.background, waiter)
-		if waiter.demand != nil || waiter.promotionRequested {
+		if waiter.promotable() {
 			g.promotableQueued++
 		}
 		if len(g.background) > g.backgroundHighWater {
@@ -522,6 +532,7 @@ func (g *ViewBuildGate) release() {
 		return
 	}
 	g.active = false
+	g.activeAttempt = nil
 	g.activeSince, g.holder = time.Time{}, nil
 	g.yield, g.yieldClosed = nil, false
 	g.activeStarved, g.starvedArmSkipped = false, false
@@ -540,6 +551,8 @@ func (g *ViewBuildGate) NoteHolder(holder ViewBuildLaneHolder) func() {
 	if !g.active {
 		return func() {}
 	}
+	// Maintenance uses the declared priority to recognize edit cycles.
+	// Promotion changes admission order, not the work the caller declared.
 	holder.Since = g.activeSince
 	noted := &holder
 	g.holder = noted
@@ -617,6 +630,9 @@ func (g *ViewBuildGate) requestYieldLocked() {
 	if g.eligibleCountLocked(g.interactive) == 0 {
 		return
 	}
+	// Snapshot the demand that triggered the request, not the next grant:
+	// this waiter can cancel or another one can outrank it.
+	g.activeAttempt.requestYieldLocked(g.interactive[g.firstEligibleLocked(g.interactive)])
 	close(g.yield)
 	g.yieldClosed = true
 	g.yieldRequests++
@@ -665,6 +681,7 @@ func (g *ViewBuildGate) grantNextLocked() {
 		g.activePriority, g.yield, g.yieldClosed = waiter.priority, nil, false
 		g.activeStarved, g.starvedArmSkipped = starved && waiter.priority == ViewBuildBackground, false
 		waiter.granted = true
+		g.grantedLocked(waiter.attempt)
 		g.recordAdmittedLocked(waiter.priority)
 		close(waiter.ready)
 		return
@@ -799,17 +816,14 @@ func (g *ViewBuildGate) promoteDemandedLocked() {
 	}
 	kept := g.background[:0]
 	for _, waiter := range g.background {
-		if waiter.demand != nil {
-			select {
-			case <-waiter.demand:
-				waiter.demand = nil
-				waiter.promotionRequested = true
-			default:
-			}
+		if waiter.promotionRequested == "" {
+			waiter.promotionRequested = takeBuildDemand(waiter.demand, waiter.attempt)
 		}
-		if waiter.promotionRequested && len(g.interactive) < g.interactiveLimit {
+		if waiter.promotionRequested != "" && len(g.interactive) < g.interactiveLimit {
 			g.promotableQueued--
-			waiter.promotionRequested = false
+			waiter.attempt.promotedLocked(waiter.promotionRequested, time.Now())
+			waiter.demand = nil
+			waiter.promotionRequested = ""
 			waiter.priority = ViewBuildInteractive
 			g.interactive = append(g.interactive, waiter)
 			if len(g.interactive) > g.interactiveHighWater {
@@ -837,11 +851,31 @@ func (g *ViewBuildGate) recordPriorityLocked(priority ViewBuildPriority, retirem
 	g.lastBackgroundRetirement = retirement
 }
 
+func (w *viewBuildWaiter) promotable() bool {
+	return w.demand != nil || w.attempt != nil && w.attempt.demand != nil || w.promotionRequested != ""
+}
+
+func takeBuildDemand(signal <-chan struct{}, a *buildAttempt) string {
+	if a != nil && a.demand != nil {
+		select {
+		case cause := <-a.demand:
+			return cause
+		default:
+		}
+	}
+	select {
+	case <-signal:
+		return "demand"
+	default:
+		return ""
+	}
+}
+
 func (g *ViewBuildGate) recordDequeuedLocked(waiter *viewBuildWaiter) {
 	if waiter.retirement {
 		g.retirementQueued--
 	}
-	if waiter.priority == ViewBuildBackground && (waiter.demand != nil || waiter.promotionRequested) {
+	if waiter.priority == ViewBuildBackground && waiter.promotable() {
 		g.promotableQueued--
 	}
 	priority := viewBuildPriorityLabel(waiter.priority)
@@ -855,17 +889,19 @@ func (g *ViewBuildGate) recordDequeuedLocked(waiter *viewBuildWaiter) {
 	viewmetrics.Observe(viewmetrics.ViewBuildWaitSeconds, waited, priority)
 }
 
+var (
+	countInteractiveGrant = viewmetrics.BindCounter(viewmetrics.ViewBuildAdmissionTotal, viewmetrics.BuildPriorityInteractive, viewmetrics.BuildAdmissionAdmitted)
+	countBackgroundGrant  = viewmetrics.BindCounter(viewmetrics.ViewBuildAdmissionTotal, viewmetrics.BuildPriorityBackground, viewmetrics.BuildAdmissionAdmitted)
+)
+
 func (g *ViewBuildGate) recordAdmittedLocked(priority ViewBuildPriority) {
 	if priority == ViewBuildInteractive {
 		g.admittedInteractive++
+		countInteractiveGrant()
 	} else {
 		g.admittedBackground++
+		countBackgroundGrant()
 	}
-	viewmetrics.Count(
-		viewmetrics.ViewBuildAdmissionTotal,
-		viewBuildPriorityLabel(priority),
-		viewmetrics.BuildAdmissionAdmitted,
-	)
 }
 
 func (g *ViewBuildGate) recordRejectedLocked(priority ViewBuildPriority) {

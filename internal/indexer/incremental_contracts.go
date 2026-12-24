@@ -224,18 +224,22 @@ func (idx *Indexer) refreshIncrementalContractManifests(files []string) (Derived
 		if journal := idx.contractCoreInputs; journal != nil {
 			if err := journal.prepare(journal.ctx, idx, graphPath, "manifest", src, nil, false); err != nil {
 				idx.contractRestatementErr = err
+				idx.noteFileIndexFailure(absPath, err)
 				return plan, append(failed, absPath)
 			}
 			if err := journal.begin([]string{graphPath}); err != nil {
 				idx.contractRestatementErr = err
+				idx.noteFileIndexFailure(absPath, err)
 				return plan, append(failed, absPath)
 			}
 		}
 		switch filepath.ToSlash(relPath) {
 		case "go.mod":
 			if idx.config.Coverage.IsEnabled("modules") {
+				dependencies := idx.storedGoModDependencies(graphPath)
 				idx.graph.EvictFile(graphPath)
 				idx.extractOneModuleManifestSource("go.mod", src, modules.ParseGoMod, readGoModModulePath)
+				plan.Files = append(plan.Files, idx.restoreGoModDependencies(graphPath, src, dependencies)...)
 			}
 		case "go.work":
 			// The Go semantic loader consumes go.work from disk when an affected

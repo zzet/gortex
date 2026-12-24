@@ -252,6 +252,38 @@ func (idx *Indexer) clearDeferredPass(pass string) {
 	}
 }
 
+// oweFullEnrich records that this repository owes the whole-repository
+// semantic pass, beside whatever the record already names, and reports whether
+// it added that. The pass clears the record when it completes, so a start that
+// is stopped before then leaves it for the next one.
+func (idx *Indexer) oweFullEnrich() (added bool, err error) {
+	ws := idx.repoWorkStoreFor(idx.graph)
+	if ws == nil {
+		return false, nil
+	}
+	idx.catchup.recordMu.Lock()
+	defer idx.catchup.recordMu.Unlock()
+	row, _ := graph.FindRepoWork(ws.RepoWork(idx.repoPrefix), graph.RepoWorkDeferredPasses)
+	if row.HasPass(graph.DeferredPassEnrich) {
+		return false, nil
+	}
+	if err := ws.BeginRepoWork(graph.RepoWork{
+		RepoPrefix: idx.repoPrefix,
+		Kind:       graph.RepoWorkDeferredPasses,
+		Passes:     append(append([]string(nil), row.Passes...), graph.DeferredPassEnrich),
+	}); err != nil {
+		return false, fmt.Errorf("indexer: record owed enrichment for %s: %w", idx.repoPrefix, err)
+	}
+	return true, nil
+}
+
+// owesFullEnrich reports whether this repository's durable record owes the
+// whole-repository semantic pass.
+func (idx *Indexer) owesFullEnrich() bool {
+	row, ok := idx.outstandingDeferredPasses()
+	return ok && row.HasPass(graph.DeferredPassEnrich)
+}
+
 // deferredPassOwners lists the repositories in scope (every repository when
 // scope is empty, a whole-graph pass) whose deferred-passes record owes pass.
 // A pass snapshots it before it starts, so a record published while it runs
@@ -290,10 +322,17 @@ func (mi *MultiIndexer) clearDeferredPassFor(owners []string, pass string) {
 		return
 	}
 	for _, prefix := range owners {
-		if err := ws.ClearRepoWorkPasses(prefix, graph.RepoWorkDeferredPasses, pass); err != nil {
-			mi.logger.Warn("indexer: clear deferred pass record failed",
-				zap.String("repo", prefix), zap.String("pass", pass), zap.Error(err))
+		clear := func() {
+			if err := ws.ClearRepoWorkPasses(prefix, graph.RepoWorkDeferredPasses, pass); err != nil {
+				mi.logger.Warn("indexer: clear deferred pass record failed",
+					zap.String("repo", prefix), zap.String("pass", pass), zap.Error(err))
+			}
 		}
+		if idx := mi.GetIndexer(prefix); idx != nil && pass == graph.DeferredPassResolve {
+			idx.keepCatchupRecord(clear)
+			continue
+		}
+		clear()
 	}
 }
 

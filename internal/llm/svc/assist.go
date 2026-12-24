@@ -3,6 +3,8 @@ package svc
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"strings"
 
 	"github.com/zzet/gortex/internal/llm"
@@ -175,7 +177,11 @@ func (s *Service) VerifyRelevance(ctx context.Context, query string, cands []llm
 			if cerr != nil {
 				return nil, cerr
 			}
-			return filterKeepToInput(parseStringList(resp.Text, "keep"), sub), nil
+			kept, perr := parseKeep(resp.Text)
+			if perr != nil {
+				return nil, perr
+			}
+			return filterKeepToInput(kept, sub), nil
 		},
 		concatDedupe,
 	)
@@ -291,6 +297,22 @@ func parseStringList(raw, key string) []string {
 		return nil
 	}
 	return out
+}
+
+// parseKeep extracts the verifier's keep list. A truncated or otherwise
+// unreadable reply is an error, not an empty list: empty means the model
+// judged that nothing matches.
+func parseKeep(raw string) ([]string, error) {
+	var reply struct {
+		Keep *[]string `json:"keep"`
+	}
+	if err := json.Unmarshal([]byte(raw), &reply); err != nil {
+		return nil, fmt.Errorf("verify: unreadable reply: %w", err)
+	}
+	if reply.Keep == nil {
+		return nil, errors.New("verify: reply has no keep list")
+	}
+	return *reply.Keep, nil
 }
 
 // expansionStoplist is the conservative list of generic English nouns
