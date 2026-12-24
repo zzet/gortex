@@ -296,17 +296,28 @@ func (s *Store) beginWriteContext(ctx context.Context) (*sql.Tx, error) {
 	return s.beginWriteOnContext(ctx, s.writerDB)
 }
 
+// beginWriteOnConnContext starts a write on a connection the caller holds, whose
+// statements end with ctx. Once the context of a transaction ends, database/sql
+// also rolls it back, in a goroutine of its own, and the caller's Rollback
+// returns without waiting for that. The pool hands a connection on only after
+// such a rollback. A pinned connection goes to the next writer together with
+// writeMu: its BEGIN would still find the old transaction, or the late ROLLBACK
+// would undo its work or leave a part of it behind. So here only the caller ends
+// the transaction, with a Commit or Rollback before it releases writeMu.
 func (s *Store) beginWriteOnConnContext(ctx context.Context, conn *sql.Conn) (*sql.Tx, error) {
-	return s.beginWriteOnContext(ctx, conn)
+	return s.beginWriteOnWithLifetimeContext(ctx, context.WithoutCancel(ctx), conn)
 }
 
-func (s *Store) beginWriteOnContext(ctx context.Context, beginner sqliteTxBeginner) (*sql.Tx, error) {
-	return s.beginWriteOnWithLifetimeContext(ctx, ctx, beginner)
+// beginWriteOnContext is for a pool only, see beginWriteOnConnContext.
+func (s *Store) beginWriteOnContext(ctx context.Context, db *sql.DB) (*sql.Tx, error) {
+	return s.beginWriteOnWithLifetimeContext(ctx, ctx, db)
 }
 
 // beginWriteOnWithLifetimeContext separates cancellation of admission and SQL
 // work from transaction ownership. A caller using a detached lifetime must
-// check ctx before commit and synchronously roll back before releasing writeMu.
+// synchronously roll back before releasing writeMu. Commit then succeeds even
+// after ctx ended: the write is complete, as if ctx had ended just after it. A
+// caller for which that is wrong must check ctx before Commit.
 func (s *Store) beginWriteOnWithLifetimeContext(ctx, lifetime context.Context, beginner sqliteTxBeginner) (*sql.Tx, error) {
 	var tx *sql.Tx
 	err := s.withSQLiteBusyRetry(ctx, "begin_write", func(context.Context) error {
