@@ -233,7 +233,7 @@ func (e *CExtractor) Extract(filePath string, src []byte) (*parser.ExtractionRes
 
 	root.WithScratch(func() { captureValueRefCandidates(result, root, filePath, src) })
 	root.WithScratch(func() { captureFnValueCandidates(result, root, filePath, src) })
-	captureCFnPointerDispatch(result, root, filePath, src)
+	captureCFnPointerDispatch(result, root, filePath, src, true)
 	captureCFnAddressRefs(result, root, filePath, fileID, src)
 	return result, nil
 }
