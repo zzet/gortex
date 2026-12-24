@@ -39,7 +39,9 @@ type FileReplacement struct {
 // ReplaceFiles evicts files and writes their new rows in one transaction, so
 // no reader, failed write or crash finds a file without its rows, or with part
 // of them. Rows the new content only restates are left in place: an edit costs
-// the rows it changed and not the whole file.
+// the rows it changed and not the whole file. The links the git history gives a
+// file (co_change) are about its path: they stay, in both directions, while the
+// file itself comes back.
 //
 // A refused eviction that carries the alias fence returns its error; any other
 // storage failure panics, as AddBatch does. Either way nothing was written.
@@ -126,24 +128,55 @@ type replacedRows struct {
 // already present, so a stale row has to change here). An edge whose call site
 // only moved to another line has its line updated: that touches the indexes
 // over line instead of every index of the table.
-func (s *Store) replaceOutgoingEdgesTx(ctx context.Context, tx *sql.Tx, paths []string, scopedNodes string, edgeArgs []any, next []*graph.Edge, kept *replacedRows) error {
-	return s.replaceEdgesTx(ctx, tx, paths, `from_id IN (`+scopedNodes+`) AND view_gen = ?`, edgeArgs, nil, next, kept)
+func (s *Store) replaceOutgoingEdgesTx(ctx context.Context, tx *sql.Tx, paths []string, scopedNodes string, edgeArgs []any, next FileReplacement, kept *replacedRows) error {
+	var gone map[string]struct{} // built for the first co_change edge
+	stays := func(id string) bool {
+		if gone == nil {
+			gone = make(map[string]struct{}, len(paths)+len(next.NodeIDs))
+			for _, id := range slices.Concat(paths, next.NodeIDs) {
+				gone[id] = struct{}{}
+			}
+			for _, id := range next.returningFiles() {
+				delete(gone, id)
+			}
+		}
+		_, is := gone[id]
+		return !is
+	}
+	return s.replaceEdgesTx(ctx, tx, paths, `from_id IN (`+scopedNodes+`) AND view_gen = ?`, edgeArgs, func(key sqliteReindexKey) bool {
+		return key.kind != string(graph.EdgeCoChange) || !stays(key.fromID) || !stays(key.toID)
+	}, next.Edges, kept)
+}
+
+// returningFiles names the files whose own nodes the replacement re-adds.
+func (r FileReplacement) returningFiles() []string {
+	var ids []string
+	for _, n := range r.Nodes {
+		if n != nil && n.Kind == graph.KindFile && n.ID != "" {
+			ids = append(ids, n.ID)
+		}
+	}
+	return ids
 }
 
 // replaceDetachedEdgesTx does the same for the edges recorded in the files
-// whose source is no node of theirs: a dataflow edge keyed from a call's
-// placeholder, or from the stub the placeholder was moved to. The eviction
-// goes by node and so misses them.
-func (s *Store) replaceDetachedEdgesTx(ctx context.Context, tx *sql.Tx, paths []string, next []*graph.Edge, kept *replacedRows) error {
+// whose source is no node of theirs: a dataflow edge that starts at a symbol of
+// another file, or at a call's placeholder or the stub it was moved to. The
+// eviction goes by node and so misses them. ownNodes selects the files' nodes;
+// what leaves those is replaceOutgoingEdgesTx's. Any other edge recorded here
+// can belong to a pass that would not write it again.
+func (s *Store) replaceDetachedEdgesTx(ctx context.Context, tx *sql.Tx, paths []string, ownNodes string, ownArgs []any, next []*graph.Edge, kept *replacedRows) error {
 	pathsJSON, ok := projectionJSON(paths)
 	if !ok {
 		return errors.New("store_sqlite: invalid replacement paths")
 	}
-	return s.replaceEdgesTx(ctx, tx, paths, `file_path IN (SELECT value FROM json_each(?)) AND +view_gen = ?`, []any{pathsJSON, s.viewGen},
-		func(from string) bool { return strings.Contains(from, graph.UnresolvedMarker) || graph.IsStub(from) }, next, kept)
+	return s.replaceEdgesTx(ctx, tx, paths, `file_path IN (SELECT value FROM json_each(?)) AND +view_gen = ? AND from_id NOT IN (`+ownNodes+`)`,
+		append([]any{pathsJSON, s.viewGen}, ownArgs...), func(key sqliteReindexKey) bool {
+			return graph.IsDataflowKind(graph.EdgeKind(key.kind)) || graph.DetachedEdgeSource(key.fromID)
+		}, next, kept)
 }
 
-func (s *Store) replaceEdgesTx(ctx context.Context, tx *sql.Tx, paths []string, where string, whereArgs []any, from func(string) bool, next []*graph.Edge, kept *replacedRows) error {
+func (s *Store) replaceEdgesTx(ctx context.Context, tx *sql.Tx, paths []string, where string, whereArgs []any, wanted func(sqliteReindexKey) bool, next []*graph.Edge, kept *replacedRows) error {
 	rows, err := tx.QueryContext(ctx, `SELECT id, `+lookupEdgeCols+` FROM edges WHERE `+where, whereArgs...)
 	if err != nil {
 		return err
@@ -160,7 +193,7 @@ func (s *Store) replaceEdgesTx(ctx context.Context, tx *sql.Tx, paths []string, 
 			&r.meta, &r.resolveTerminal, &r.resolveTerminalReason, &r.semanticSource); err != nil {
 			return err
 		}
-		if from != nil && !from(r.key.fromID) {
+		if wanted != nil && !wanted(r.key) {
 			continue
 		}
 		key := r.key.group()
@@ -389,6 +422,11 @@ func (w *edgeRowWrites) put(old storedEdgeRow, next sqliteReindexRow, stated map
 	w.stale = append(w.stale, old.row)
 }
 
+// moveEdgeLineSQL runs once per moved row. Joined with a list of the moved rows,
+// the update left the order to SQLite, and statistics measured while the store
+// held only a few edges made it read the whole list once for every edge there is.
+const moveEdgeLineSQL = `UPDATE edges SET line = ? WHERE id = ?`
+
 func (w *edgeRowWrites) apply(ctx context.Context, tx *sql.Tx, viewGen int64) error {
 	if len(w.doomed) > 0 {
 		slices.Sort(w.doomed)
@@ -398,9 +436,15 @@ func (w *edgeRowWrites) apply(ctx context.Context, tx *sql.Tx, viewGen int64) er
 	}
 	if len(w.moved) > 0 {
 		slices.SortFunc(w.moved, func(a, b [2]int64) int { return cmp.Compare(a[0], b[0]) })
-		if _, err := countEdgeWrite(execJSON(ctx, tx, `UPDATE edges SET line = json_extract(moved.value, '$[1]')
-FROM json_each(?) AS moved WHERE edges.id = json_extract(moved.value, '$[0]')`, w.moved)); err != nil {
+		stmt, err := tx.PrepareContext(ctx, moveEdgeLineSQL)
+		if err != nil {
 			return err
+		}
+		defer stmt.Close() //nolint:errcheck // the transaction reports what matters
+		for _, m := range w.moved {
+			if _, err := countEdgeWrite(stmt.ExecContext(ctx, m[1], m[0])); err != nil {
+				return err
+			}
 		}
 	}
 	for i, u := range w.updated {

@@ -78,7 +78,26 @@ import (
 // and @/ aliases in the vue language scope), and store-factory EdgeCalls are
 // exempted from generic name resolution so SynthStoreFactory owns their binding.
 // Rust qualified and bare calls no longer fall through to workspace name matching.
-const ResolutionSemanticsVersion = 23
+// Go argument links into the caller's own module resolve in the first pass when
+// their source is still a placeholder.
+// The Swift closure-collection, Gin middleware, SQL call-site and KMP
+// expect/actual steps read only the functions and methods of their language.
+// The cross-repository pass no longer binds a call to the first of several
+// same-named methods or functions of the caller's own repository, nor to the
+// only one in the languages where the main resolver decides about it.
+// Overloads in one file count as one declaration there, if nothing else has
+// their name.
+// Go argument links into another tracked repository's module resolve after their
+// source was replaced.
+// A bare name in a Go file no longer binds to a method: `append(ids, id)` is
+// the builtin, and a variable passed by name is the variable. Nor does it bind
+// to a function of another package but through a dot import.
+// A link to one of several functions with the same name in the caller's file or
+// folder carries no origin, so answers show it instead of hiding it.
+// Taking a guessed call back keeps another call's link in the same row.
+// Go imports in a module with replace directives or a go.work bind only to the
+// package they name, not to a folder sharing the last path segment.
+const ResolutionSemanticsVersion = 27
 
 // resolverVersionDomain versions the ENCODING below, not the contract. Two
 // fingerprints that disagree about how the preimage is rendered must not be

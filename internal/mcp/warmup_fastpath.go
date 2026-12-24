@@ -1,11 +1,14 @@
 package mcp
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"maps"
 
 	"github.com/mark3labs/mcp-go/mcp"
+
+	"github.com/zzet/gortex/internal/graph"
 )
 
 // Warmup-aware fast path for tool calls.
@@ -313,6 +316,36 @@ func (s *Server) checkWarmupFastPath(toolName string) (warmupEnvelope, bool) {
 		return warmupEnvelope{}, false
 	}
 	return newWarmupEnvelope(w, true), true
+}
+
+// progress is the warmup's phase and percentage as a parenthesis for a
+// sentence, or "" when it is not warming.
+func (w warmupState) progress() string {
+	if !w.warming() {
+		return ""
+	}
+	return fmt.Sprintf(" (phase %q, %d%% complete)", w.phase, w.percent)
+}
+
+// zeroEdgeCaveat classifies an empty usage or caller answer for id, whose node
+// the request resolved to node (nil when it did not). While the startup still
+// owes relations no class of the graph's own is offered: the answer is labelled
+// graph_freshness pending from the same state, and "likely unused" beside it
+// would contradict it.
+func (s *Server) zeroEdgeCaveat(ctx context.Context, node *graph.Node, id string) *graph.ZeroEdgeCaveat {
+	if node == nil {
+		return graph.CaveatForZeroEdge(s.readerFor(ctx), id)
+	}
+	caveat := graph.CaveatForZeroEdgeResolved(s.readerFor(ctx), id)
+	snapshot, _ := ctx.Value(toolFreshnessSnapshotKey{}).(toolFreshnessSnapshot)
+	if caveat == nil || !snapshot.startup && !s.multiIndexer.RelationsPending() {
+		return caveat
+	}
+	return &graph.ZeroEdgeCaveat{
+		Class: graph.ZeroEdgeCoverageIncomplete,
+		Message: "the index is not finished: references are still being resolved" + s.warmupSnapshot().progress() +
+			", so an empty result does not show that this symbol is unused; ask again once that is done",
+	}
 }
 
 // decorateResultWithWarming merges the warming envelope into a tool

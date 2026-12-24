@@ -2398,6 +2398,8 @@ func renderDaemonRepos(w io.Writer, st daemon.StatusResponse) {
 // precisely because nothing in any view said it out loud.
 func repoStateLabel(r daemon.TrackedRepoStatus) string {
 	switch {
+	case r.Removing:
+		return "removing"
 	case r.Missing:
 		return "MISSING"
 	case r.Rebuilding:

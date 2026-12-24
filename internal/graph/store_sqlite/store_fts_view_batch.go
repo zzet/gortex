@@ -75,7 +75,9 @@ func (s *Store) SearchSymbolsViewGenerationsRepoScopedContext(
 	viewGens []int64,
 	limit int,
 ) (map[int64][]graph.SymbolHit, error) {
-	hits, err := s.searchSymbolsViewGenerations(ctx, query, repoAllow, viewGens, limit)
+	hits, err := retrySymbolSchemaRead(ctx, func() (map[int64][]graph.SymbolHit, error) {
+		return s.searchSymbolsViewGenerations(ctx, query, repoAllow, viewGens, limit)
+	})
 	if err != nil {
 		return nil, s.symbolSearchReadError(ctx, err)
 	}

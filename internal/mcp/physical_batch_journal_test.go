@@ -9,6 +9,8 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
+
+	"github.com/zzet/gortex/internal/platform"
 )
 
 func TestPhysicalBatchJournalCodec(t *testing.T) {
@@ -52,7 +54,7 @@ func TestPhysicalBatchJournalCodec(t *testing.T) {
 	require.True(t, found)
 	require.Equal(t, receipt, got)
 	require.Equal(t, &journal, authority)
-	payload, err := os.ReadFile(batchManifestPath(transaction))
+	payload, err := platform.ReadFile(batchManifestPath(transaction))
 	require.NoError(t, err)
 	var legacy batchTransactionReceipt
 	require.NoError(t, json.Unmarshal(payload, &legacy))

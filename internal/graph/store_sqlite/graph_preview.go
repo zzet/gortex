@@ -30,12 +30,13 @@ func graphPreviewRankSQL(visible bool) string {
 
 // Each batch owns disjoint sources but repeats every destination. Unary +
 // keeps SQLite from probing the same high-degree destinations in each batch.
-// Preserve destination-index order at the edge cap and bound the sorter.
+// Order by the edge's own columns at the edge cap, never by row id: a rewritten
+// file gets new row ids. Edges that still tie read back as identical rows.
 func graphPreviewEdgesSQL(flagExpr, crossFilter string, sources, targets int) string {
 	return `SELECT e.from_id, e.to_id, ` + flagExpr + ` FROM edges e
 		WHERE e.view_gen = ?1 AND e.from_id IN (?` + strings.Repeat(",?", sources-1) + `)
 		AND +e.to_id IN (?` + strings.Repeat(",?", targets-1) + `)` + crossFilter + `
-		ORDER BY +e.to_id, e.kind, e.id LIMIT ?`
+		ORDER BY +e.to_id, e.kind, e.from_id LIMIT ?`
 }
 
 // A small exclusion leaves almost the entire corpus visible. Rank globally

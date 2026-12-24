@@ -10,6 +10,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/zzet/gortex/internal/graph"
@@ -117,6 +118,10 @@ type contractRepoRepair struct {
 	// its capped retry delay is independent of that key and the lane backoff.
 	headerBackoff time.Duration
 	headerRetryAt time.Time
+	// settled says that nobody should wait for this repair to accept the
+	// namespace header: it is accepted, or its last reconstruction failed.
+	// Others read it (renews).
+	settled atomic.Bool
 	// A refused accepted receipt requires baseline reconstruction even when
 	// the namespace header was already accepted before the policy changed.
 	rebuildBaseline bool
@@ -161,6 +166,7 @@ func newContractStuckRepair(options ContractStuckRepairOptions, adjust func(*Con
 	if options.Coordinator != nil {
 		options.Coordinator.attachRepair(r)
 	}
+	options.MultiIndexer.contractRepair.Store(r)
 	r.workers.Add(1)
 	go r.watch()
 	return r, nil
@@ -246,6 +252,23 @@ func (r *ContractStuckRepair) Pending(repos []string) bool {
 		}
 	}
 	return false
+}
+
+// renews reports whether the repair is about to accept repo's namespace header,
+// should that be pending: it has not looked at the repository yet, or it found
+// the header pending and its last reconstruction did not fail. A failed one is
+// repeated, but the next may well end alike.
+func (r *ContractStuckRepair) renews(repo string) bool {
+	if r == nil {
+		return false
+	}
+	if _, _, err := r.repoIndexer(repo); err != nil {
+		return false // it never looks at a repository that is not tracked
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	state := r.repos[repo]
+	return !r.closed && (state == nil || !state.settled.Load())
 }
 
 func signalContractRepair(wake chan struct{}) {
@@ -825,6 +848,7 @@ func (r *ContractStuckRepair) selectHeaderRepair(ctx context.Context, state *con
 		state.pendingKey = ""
 		state.rebuildBaseline = false
 		state.headerBackoff, state.headerRetryAt = 0, time.Time{}
+		state.settled.Store(true)
 		return nil
 	}
 	work, err := store.PendingContractWorkForScopeContext(ctx, repo, "")
@@ -835,6 +859,7 @@ func (r *ContractStuckRepair) selectHeaderRepair(ctx context.Context, state *con
 	now := time.Now()
 	if state.pendingKey != key {
 		state.pendingKey, state.pendingSince = key, now
+		state.settled.Store(state.headerBackoff > 0)
 	}
 	for _, row := range work {
 		if slices.Contains(row.Scope.Causes, contractBaselineReconcileCause) && mi.contractBaselineActive(repo) {
@@ -934,7 +959,11 @@ func (r *ContractStuckRepair) repairHeader(ctx context.Context, state *contractR
 		}
 	})
 	r.logRepair(repo, viewmetrics.ContractRepairPendingHeader, nil, err)
-	if err != nil {
+	state.settled.Store(true)
+	// With a file it could not renew the rebuild accepted the header all the
+	// same, and the next one would end alike: there is nothing left to retry.
+	var kept *contractBaselineKeptReceiptError
+	if err != nil && !errors.As(err, &kept) {
 		state.headerBackoff = min(max(r.period, 2*state.headerBackoff), contractRepairBusyBackoffMax*r.period)
 		state.headerRetryAt = time.Now().Add(state.headerBackoff)
 		return

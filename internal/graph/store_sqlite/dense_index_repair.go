@@ -238,6 +238,7 @@ func (s *Store) repairDenseIndex(ctx context.Context, idx bulkDroppableIndex) er
 		return fmt.Errorf("%w: %s: write gate: %w", ErrMaintenanceBusy, maintenanceDenseIndexRepair, err)
 	}
 	defer s.writeMu.Unlock()
+	defer s.writeMu.beginIndexBuild()()
 	if s.bulkConn != nil {
 		return fmt.Errorf("%w: %s: bulk writer pinned", ErrMaintenanceBusy, maintenanceDenseIndexRepair)
 	}

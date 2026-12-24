@@ -734,7 +734,9 @@ func (s *Store) SearchSymbolsRepoScopedContext(ctx context.Context, query string
 }
 
 func (s *Store) searchSymbolsPathScopedContext(ctx context.Context, query string, repoAllow, pathPrefixes []string, limit int) ([]graph.SymbolHit, error) {
-	hits, err := s.searchSymbolsPathScoped(ctx, query, repoAllow, pathPrefixes, limit)
+	hits, err := retrySymbolSchemaRead(ctx, func() ([]graph.SymbolHit, error) {
+		return s.searchSymbolsPathScoped(ctx, query, repoAllow, pathPrefixes, limit)
+	})
 	if err != nil {
 		return nil, s.symbolSearchReadError(ctx, err)
 	}

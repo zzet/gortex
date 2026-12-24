@@ -831,6 +831,9 @@ func (s *Server) handleSearchText(ctx context.Context, req mcp.CallToolRequest) 
 	if refusal != nil {
 		return refusal, nil
 	}
+	if result, again, err := s.searchAgainAfterFirstLook(ctx, req, s.handleSearchText); again {
+		return result, err
+	}
 
 	// Counted BEFORE the path and scope filters, and that ordering is the
 	// whole point. The searcher stops at `limit`; the filters then run over

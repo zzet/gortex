@@ -182,16 +182,17 @@ func (s *Store) SymbolFTSPrefixHits(ctx context.Context, generation int64, prefi
 			out[prefix] = v.(int64)
 			continue
 		}
-		var n int64
-		var err error
 		noteSymbolFTSPrefixWalk()
-		if generation < 0 {
-			err = s.db.QueryRowContext(ctx, `SELECT count(*) FROM symbol_fts WHERE symbol_fts MATCH ?`, term).Scan(&n)
-		} else {
-			err = s.db.QueryRowContext(ctx, `SELECT count(*) FROM symbol_fts
+		n, err := retrySymbolSchemaRead(ctx, func() (n int64, err error) {
+			if generation < 0 {
+				err = s.db.QueryRowContext(ctx, `SELECT count(*) FROM symbol_fts WHERE symbol_fts MATCH ?`, term).Scan(&n)
+			} else {
+				err = s.db.QueryRowContext(ctx, `SELECT count(*) FROM symbol_fts
   CROSS JOIN symbol_fts_rowid m ON m.fts_rowid = symbol_fts.rowid AND m.view_gen = ?
  WHERE symbol_fts MATCH ?`, generation, term).Scan(&n)
-		}
+			}
+			return n, err
+		})
 		if err != nil {
 			return nil, fmt.Errorf("symbol fts prefix hits %q: %w", prefix, err)
 		}
@@ -286,7 +287,9 @@ func (s *Store) SymbolFTSGenerationRows(ctx context.Context, generation int64, m
 		q += ` ORDER BY symbol_fts.rowid LIMIT ?`
 		args = append(args, limit+1)
 	}
-	cur, err := s.db.QueryContext(ctx, q, args...)
+	cur, err := retrySymbolSchemaRead(ctx, func() (*sql.Rows, error) {
+		return s.db.QueryContext(ctx, q, args...)
+	})
 	if err != nil {
 		return nil, 0, err
 	}
@@ -764,7 +767,9 @@ func (s *Store) SymbolFTSViewGenerationRows(ctx context.Context, generations []i
 		args = append(args, wArgs...)
 	}
 	q += ` ORDER BY symbol_fts.rowid`
-	cur, err := s.db.QueryContext(ctx, q, args...)
+	cur, err := retrySymbolSchemaRead(ctx, func() (*sql.Rows, error) {
+		return s.db.QueryContext(ctx, q, args...)
+	})
 	if err != nil {
 		return nil, nil, err
 	}

@@ -791,6 +791,7 @@ type WALReclaimStatus struct {
 	BoundParks    int64                      `json:"bound_parks"`
 	BoundResets   int64                      `json:"bound_resets"`
 	BoundMisses   int64                      `json:"bound_misses"`
+	BoundPaced    int64                      `json:"bound_paced"`
 	BoundParkWait WALDurationHistogramStatus `json:"bound_park_wait"`
 	BoundBytes    int64                      `json:"bound_bytes"`
 
@@ -1564,6 +1565,9 @@ type TrackedRepoStatus struct {
 	// stayed in `~/.gortex/config.yaml`. Such a repo can never be
 	// re-indexed, so it is reported rather than silently carried.
 	Missing bool `json:"missing,omitempty"`
+	// Removing is true from the accepted untrack until the last row of the
+	// index is gone.
+	Removing bool `json:"removing,omitempty"`
 	// Unloaded is true for a repo that is registered in the tracked-repo
 	// config but that the daemon holds no index for — typically because
 	// startup could not index it (its path had already been deleted).

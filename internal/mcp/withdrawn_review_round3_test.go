@@ -594,3 +594,43 @@ func TestRound4CompareWithOverlayReportsAddedCaller(t *testing.T) {
 	assert.Contains(t, payloadAdmitted.Delta.Common, "alpha/target.go::AlphaCaller")
 	assert.Empty(t, payloadAdmitted.Delta.Removed)
 }
+
+// TestDetectFlightKeyIsolatesWithdrawnEpochAndPreWithdrawalAllowance verifies
+// that detect_changes single-flight never shares a flight across a withdrawal
+// epoch transition or for a request carrying pre-withdrawal allowances.
+func TestDetectFlightKeyIsolatesWithdrawnEpochAndPreWithdrawalAllowance(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "detect_flight_withdrawn.db")
+	sqlStore, err := store_sqlite.Open(dbPath)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = sqlStore.Close() })
+
+	s := NewServer(query.NewEngine(sqlStore), sqlStore, nil, nil, zap.NewNop(), nil)
+	t.Cleanup(s.DrainBackground)
+
+	diff := &analysis.DiffResult{ChangedFiles: []string{"beta/b.go"}}
+	keyBefore, shareBefore := s.detectFlightKeyFor(context.Background(), false, "/repo/beta", "beta", "unstaged", "", false, diff)
+	require.True(t, shareBefore)
+
+	leases := graphview.NewLeaseManager()
+	regAlpha, err := leases.RegisterRepositoryOwnerHandle(graphview.RepositoryOwner{
+		GraphID: "g-alpha", CheckoutID: "c-alpha", Incarnation: "i-alpha", RepoPrefix: "alpha",
+	}, nil)
+	require.NoError(t, err)
+	leaseA := leases.AcquireServingRepositoryRead()
+	defer leaseA.Release()
+	ctxAdmitted := withRequestRepositoryScope(context.Background(), leaseA)
+
+	release := sqlStore.WithdrawRepoPrefix("alpha")
+	defer release()
+	_, err = leases.CloseRepositoryRegistration(regAlpha)
+	require.NoError(t, err)
+
+	keyAfter, shareAfter := s.detectFlightKeyFor(context.Background(), false, "/repo/beta", "beta", "unstaged", "", false, diff)
+	require.True(t, shareAfter)
+	assert.NotEqual(t, keyBefore.generation, keyAfter.generation,
+		"withdrawing a repository must change the detect single-flight generation key")
+
+	_, shareAdmitted := s.detectFlightKeyFor(ctxAdmitted, false, "/repo/beta", "beta", "unstaged", "", false, diff)
+	assert.False(t, shareAdmitted,
+		"a request carrying pre-withdrawal allowances must not share a canonical detect flight")
+}

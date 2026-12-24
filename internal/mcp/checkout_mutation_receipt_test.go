@@ -223,7 +223,7 @@ func TestCheckoutMutationReceiptSupersededDoesNotPoisonCurrentView(t *testing.T)
 		t.Fatalf("historical branch poisoned current-view diagnostics: pending=%t err=%v", pending, err)
 	}
 	payload := s.mutationStatusPayload(record)
-	if payload["graph_status"] != mutationGraphFailed || payload["graph_status_terminal"] != true || payload["new_sha"] != "original-bytes-sha" {
+	if payload["graph_status"] != mutationGraphSuperseded || payload["graph_status_terminal"] != true || payload["new_sha"] != "original-bytes-sha" {
 		t.Fatalf("historical receipt was falsely certified by current-view exemption: %#v", payload)
 	}
 }
@@ -254,7 +254,7 @@ func TestCheckoutMutationReceiptBindsBytesActuallyCommitted(t *testing.T) {
 				if !errors.Is(outcome.Err, indexer.ErrCheckoutRefreshSuperseded) || outcome.Pending || outcome.Reindexed || outcome.Receipt != "" {
 					t.Fatalf("another writer's bytes were accepted for original edit: %+v", outcome)
 				}
-				if got := record.snapshot(); got.DiskStatus != mutationDiskCommitted || got.NewSHA != gitBlobSHA(data) || got.GraphStatus != mutationGraphFailed {
+				if got := record.snapshot(); got.DiskStatus != mutationDiskCommitted || got.NewSHA != gitBlobSHA(data) || got.GraphStatus != mutationGraphSuperseded {
 					t.Fatalf("original committed evidence lost: %+v", got)
 				}
 				return

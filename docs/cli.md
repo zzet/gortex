@@ -30,6 +30,7 @@ gortex review [path]         Review a changeset and print line-anchored inline c
 gortex wiki [path]           Generate a multi-page markdown wiki (per-community + processes + analysis)
 gortex docs [path]           Generate a "living docs" bundle (recent changes + ownership + stale + blame)
 gortex export [path]         Export the graph to Cypher, GraphML, or Mermaid (--format mermaid --scope all)
+gortex enrich <sub> [path]   churn / blame / coverage / releases / cochange / all — add Git history and test coverage data to the graph (needs a running daemon)
 gortex githook <sub>         install / uninstall / status — manage post-commit, post-merge, and post-checkout hooks
 gortex clean                 Remove Gortex files from a project
 gortex telemetry <sub>       on / off / status — control anonymous, opt-in usage telemetry (off by default; honours DO_NOT_TRACK). ONNX Runtime is separate: GORTEX_ONNX_TELEMETRY=1 in the daemon environment permits it; DO_NOT_TRACK still forces it off
@@ -98,10 +99,19 @@ an error.
 Untracking a linked checkout that is already automatic reports that no index
 rows were removed. It does not restart cleanup of a former dedicated graph.
 
+The index of a git repository is removed in the background after `untrack` has
+answered. `gortex daemon status` shows the repository as `removing` until the
+last row is gone.
+
 Offline `untrack` requires a repository path; a bare prefix is resolved by the
 running daemon. To recover from an unwanted warmup, stop first, then run
 `gortex untrack /absolute/path/to/unwanted-repository`, and start the daemon
 again. See [Recovering from a runaway warmup](onboarding.md#recovering-from-a-runaway-warmup).
+
+When neither the config nor the daemon tracks the target any more, `untrack`
+prints that it is not tracked, changes nothing and exits with code 0. A folder
+inside a tracked repository stands for that repository, unless it has a `.git`
+of its own.
 
 ## Repository prefix collisions
 
@@ -324,11 +334,13 @@ so the CLI and an agent over MCP get the same answer from the same handler; see
 | `repos explain-view <path>` | `explain_view` | a filesystem path |
 
 All five accept `--index` / `--repo <path>` (default `.`) to name the repository
-the daemon must track, and `--format text|json` (default `text`). The `--json`
-flag on the bare `gortex repos` table is unrelated and does not apply here.
+the daemon must track, and `--format text|json` (default `text`). `set-primary`
+with an absolute path uses that path instead of the current directory, so it
+works from anywhere. The `--json` flag on the bare `gortex repos` table is
+unrelated and does not apply here.
 
 ```bash
-gortex repos families                              # every family the daemon tracks
+gortex repos families                              # the families in this folder's workspace
 gortex repos families --family backend --format json
 gortex repos explain-view ../feature-worktree/internal/auth/login.go
 gortex repos reconcile                             # reconcile every family now
@@ -336,7 +348,12 @@ gortex repos forget ../old-worktree                # preview
 gortex repos forget ../old-worktree --confirm      # run it
 ```
 
-**`families`** reads the catalog and stats nothing on disk. Per family it prints
+**`families`** reads the catalog and stats nothing on disk. It lists the families
+that have a graph in the workspace of the folder it runs in, or of the repository
+`--index` names, and only that workspace's graphs, checkouts and views. A primary
+corpus in another workspace prints as `primary: (in another workspace)`
+(`primary_in_other_workspace` in the JSON), without its name or path; `(none)`
+means the family has no primary. Per family it prints
 the primary corpus and its epoch, every dedicated graph (`primary`, `served`,
 active generation), every registered working copy (`<effective mode>/<state>`,
 its HEAD — `detached@<short sha>` when there is no ref — graph, whether a build
@@ -664,6 +681,27 @@ gortex taint --source 'path:handlers/' --sink 'exact:Exec' --limit 30
 gortex clones --dead-only --path-prefix internal/
 gortex feedback record --task "fix the auth bug" --useful pkg/a.go::Foo,pkg/b.go::Bar
 ```
+
+### `gortex enrich …` — Git history and test coverage
+
+These commands add data to the graph that indexing does not collect, or refresh it. They need a running daemon. `[path]` is the root folder of a tracked repository, by default the current folder. A folder inside the repository is not accepted.
+
+| Verb | What it adds | Options |
+|---|---|---|
+| `churn [path]` | how often and how recently each file, function and method changed, read from one branch | `--branch` (default: the repository's default branch) |
+| `blame [path]` | who last changed each symbol, and when | – |
+| `coverage <profile> [path]` | the test coverage of each symbol, from a Go cover profile | – |
+| `releases [path]` | the first release tag that contains each file | `--branch` (default: the repository's default branch) |
+| `cochange [path]` | links between files that change together | – |
+| `all [path]` | everything above; coverage only with a profile | `--coverage <profile>`; `--churn=false`, `--blame=false`, `--releases=false` and `--cochange=false` leave one out |
+
+```bash
+gortex enrich all                                        # in the root folder of the repository
+go test -coverprofile=cover.out ./... && gortex enrich coverage cover.out
+gortex enrich churn --branch origin/main /path/to/repo
+```
+
+The `ownership`, `stale_code`, `coverage_gaps` and `releases` kinds of `gortex analyze` and the `get_churn_rate` tool read these results.
 
 ### Choosing a consumption path
 

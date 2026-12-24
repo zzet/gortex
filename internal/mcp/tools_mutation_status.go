@@ -257,6 +257,14 @@ func (s *Server) mutationStatusPayload(record *mutationCommitRecord) map[string]
 	} else if note := mutationGraphStatusNote(snap.GraphStatus, snap.GraphRecorded, snap.CheckoutID); note != "" {
 		payload["graph_note"] = note
 	}
+	if snap.GraphStatus == mutationGraphSuperseded {
+		record.mu.RLock()
+		absPath := record.absPath
+		record.mu.RUnlock()
+		if newer := s.mutationCommits.supersedingCommit(absPath, snap); newer != "" {
+			payload["superseded_by"] = newer
+		}
+	}
 	payload["guidance"] = mutationStatusGuidance(snap.DiskStatus)
 	retained, committedAt := retainedMutationPublication(record)
 	attachMutationPhaseTimings(payload, snap.ReindexReceipt, committedAt, indexer.PublicationSourceMCPEdit, retained)
@@ -390,7 +398,7 @@ func attachMutationRefreshSnapshot(payload map[string]any, snap mutationCommitSn
 // the graph half: is it still worth waiting? Once an outcome is recorded only
 // "pending" can resolve on its own. A lost pending receipt settles as failed;
 // an explicitly recorded terminal stale outcome remains historical evidence.
-// Rendering the four values without this flag makes a terminal one look like a
+// Rendering the values without this flag makes a terminal one look like a
 // stage in a progression, and a caller that waits on it waits forever.
 //
 // recorded is not a refinement, it is the other half of the answer.
@@ -421,6 +429,8 @@ func graphStatusNote(graph string, recorded bool) string {
 		return "the reindex reported back without confirming an index write. This will NOT become \"fresh\" on its own. It also does not gate change.detect — that barrier reads the freshness receipts, not this ledger. The bytes are on disk: verify them and proceed"
 	case mutationGraphFailed:
 		return "the graph ingest failed terminally. Waiting will not change it. A later successful mutation of this path, or a scoped reindex of it, resolves the freshness receipt that does gate change.detect"
+	case mutationGraphSuperseded:
+		return "the checkout changed before this edit's graph refresh ran, usually because a newer edit replaced these bytes. This is not a failure: do not retry or repair this edit. The current content is published separately; poll superseded_by when it is present"
 	default:
 		return ""
 	}

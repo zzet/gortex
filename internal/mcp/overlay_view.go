@@ -216,6 +216,14 @@ func (s *Server) requestBaseStore(ctx context.Context) graph.Store {
 }
 
 func (s *Server) readerFor(ctx context.Context) graph.Reader {
+	reader := s.unboundReaderFor(ctx)
+	if graph.CancellableScansRequested(ctx) {
+		return graph.BindReadContext(reader, ctx)
+	}
+	return reader
+}
+
+func (s *Server) unboundReaderFor(ctx context.Context) graph.Reader {
 	if status := contractConsumerStatusFromContext(ctx); status != nil && status.navigate {
 		if reader, err := contractAnalysisFromContext(ctx).composedReader(ctx, s.requestBaseReader(ctx)); err == nil {
 			if allowed := s.requestAllowedWithdrawnPrefixes(ctx); len(allowed) > 0 {

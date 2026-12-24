@@ -827,6 +827,21 @@ func scanNodePage(ctx context.Context, db *sql.DB, q string, args ...any) ([]*gr
 	return out, scanned, lastID, nil
 }
 
+// nodesByKindsInLanguageSQL sorts by +id so the planner cannot walk the whole generation to avoid the sort.
+func nodesByKindsInLanguageSQL(kinds int) string {
+	return `SELECT ` + lookupNodeCols + ` FROM nodes WHERE view_gen = ? AND language = ? AND kind IN (` +
+		inPlaceholders(kinds) + `) ORDER BY +id`
+}
+
+// NodesByKindsInLanguage implements graph.LanguageKindNodesReader.
+func (s *Store) NodesByKindsInLanguage(language string, kinds []graph.NodeKind) []*graph.Node {
+	_, args := aggDedupeNodeKinds(kinds)
+	if len(args) == 0 {
+		return nil
+	}
+	return s.queryNodesSQL(nodesByKindsInLanguageSQL(len(args)), append([]any{s.viewGen, language}, args...)...)
+}
+
 // nodesByKindsPageSize bounds one NodesByKinds page (one read transaction).
 var nodesByKindsPageSize = 4096
 

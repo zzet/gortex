@@ -39,9 +39,19 @@ func (s *Server) refreshIndexHealthInBackground() {
 	s.indexHealth.refreshing = true
 	s.indexHealth.mu.Unlock()
 
+	// The refresh is background work like any other detached pass: closing
+	// the server cancels it and DrainBackground waits for it.
+	lifetime, done, admitted := s.admitBackground()
+	if !admitted {
+		s.indexHealth.mu.Lock()
+		s.indexHealth.refreshing = false
+		s.indexHealth.mu.Unlock()
+		return
+	}
 	go func() {
+		defer done()
 		epoch := graph.WithdrawnRepoEpoch(s.graph)
-		payload, err := s.buildIndexHealthBasePayloadCtx(context.Background())
+		payload, err := s.buildIndexHealthBasePayloadCtx(lifetime)
 		s.indexHealth.mu.Lock()
 		defer s.indexHealth.mu.Unlock()
 		s.indexHealth.refreshing = false

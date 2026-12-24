@@ -468,7 +468,25 @@ func (s *Server) bindPendingSearchSnapshot(ctx context.Context, snapshot *projec
 	canRebind := func(entry *projectionEntry) bool {
 		return pass.canRebind(ctx, entry) && searchCanonicalHandoffsCurrent(ctx, refreshDeadline, pass.metadata, handedOff)
 	}
-	for _, key := range keys {
+	// A linked worktree's entry outlives the publication of its save. Once the
+	// file changes without a new entry (a later save whose own projection was
+	// refused, a write outside Gortex), no search can bind that entry again.
+	// The selected view then answers for the file, as it does for every file
+	// without an entry. A withdrawn working tree can lack the newer bytes, so
+	// an answer from it is labelled.
+	leaveToView := func(entry *projectionEntry) bool {
+		if !view.routed() || ctx.Err() != nil || !entry.outdated() {
+			return false
+		}
+		if view.kind == requestViewKindWorktreePending {
+			ctx = withRequestProjectionFacts(ctx)
+			markRequestProjectionDeferred(ctx, entry.graphPath, "external_write")
+		}
+		return true
+	}
+	putBack := len(keys) // keys from here on have been put back
+	for i := 0; i < len(keys); i++ {
+		key := keys[i]
 		if err := ctx.Err(); err != nil {
 			return ctx, err, false
 		}
@@ -498,6 +516,12 @@ func (s *Server) bindPendingSearchSnapshot(ctx context.Context, snapshot *projec
 			}
 		}
 		if entry.suspect.Load() {
+			if i < putBack && view.routed() && entry.outdated() {
+				// Parsing the changed file can spend the whole allowance.
+				// Entries that only need their bytes checked go first.
+				keys = append(keys, key)
+				continue
+			}
 			// Legacy lookup consumes an old pointer's invalidation on equal
 			// bytes. Reuse the existing bounded COW path instead: old readers
 			// stay invalid, and this request borrows only its checked successor.
@@ -514,6 +538,9 @@ func (s *Server) bindPendingSearchSnapshot(ctx context.Context, snapshot *projec
 				}
 			}
 			if err != nil {
+				if leaveToView(entry) {
+					continue
+				}
 				return ctx, annotateSearchRefreshRefusal(ctx, refreshCtx, current, err), errors.Is(err, projectionSuperseded) && canRebind(entry)
 			}
 			if current == nil {
@@ -534,6 +561,9 @@ func (s *Server) bindPendingSearchSnapshot(ctx context.Context, snapshot *projec
 			}
 		}
 		if err != nil {
+			if leaveToView(entry) {
+				continue
+			}
 			return ctx, annotateSearchRefusal(ctx, searchRefusalBindRetain, err), errors.Is(err, projectionSuperseded) && canRebind(entry)
 		}
 		ctx = borrowed

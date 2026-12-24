@@ -319,6 +319,7 @@ func contractCoreUnprobedCapabilities() []contractCoreCapName {
 		{"ImportAdjacencyProjector", capOf[graph.ImportAdjacencyProjector]},
 		{"IncomingSourceNodeChecker", capOf[graph.IncomingSourceNodeChecker]},
 		{"InEdgeIdentityBatchReader", capOf[graph.InEdgeIdentityBatchReader]},
+		{"LanguageKindNodesReader", capOf[graph.LanguageKindNodesReader]},
 		{"LightEdgeScanner", capOf[graph.LightEdgeScanner]},
 		{"LightNodeReader", capOf[graph.LightNodeReader]},
 		{"MemberMethodsByType", capOf[graph.MemberMethodsByType]},

@@ -449,7 +449,7 @@ func TestHandleAntigravitySessionStartEditGuidance(t *testing.T) {
 	for _, want := range []string{
 		`change(operation:"impact")`,
 		`change(operation:"detect")`,
-		"`tests`", "`guards`", "`contract`",
+		"`tests`", "`contract`",
 		"`refactor`",
 		`edit(operation:"file")`,
 		`operation:"batch"`,

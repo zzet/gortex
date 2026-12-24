@@ -242,10 +242,17 @@ func (s *Store) edgesLightSeqPages(kinds ...graph.EdgeKind) iter.Seq[*graph.Edge
 			return
 		}
 		w := s.effectiveWithdrawn()
-		var after int64
 		query := edgesLightPageSQLWithdrawn(indexed, len(kindsArgs), w)
+		after, err := s.edgesLightGapEnd(ctx, db, indexed, 0, high)
+		if err != nil {
+			analysisProjectionReadError(ctx, err)
+			return
+		}
 		for after < high && ctx.Err() == nil {
-			args := []any{s.viewGen, after, high}
+			// A LIMIT bounds the matches and not the rows read: a page of a rare
+			// kind read every edge of the generation. The window bounds both.
+			end := min(high, after+edgeRowIDScanWindow)
+			args := []any{s.viewGen, after, end}
 			args = append(args, kindsArgs...)
 			if w != nil {
 				_, wArgs := w.edgeNotWithdrawnSQL("from_id", "to_id", "view_gen")
@@ -267,12 +274,34 @@ func (s *Store) edgesLightSeqPages(kinds ...graph.EdgeKind) iter.Seq[*graph.Edge
 					return
 				}
 			}
-			if scanned < analysisProjectionPageSize {
+			if scanned == analysisProjectionPageSize {
+				after = last
+				continue
+			}
+			if after, err = s.edgesLightGapEnd(ctx, db, indexed, end, high); err != nil {
+				analysisProjectionReadError(ctx, err)
 				return
 			}
-			after = last
 		}
 	}
+}
+
+// edgesLightGapEnd is edgeRowIDGapEnd on the pool and context of the handle.
+func (s *Store) edgesLightGapEnd(ctx context.Context, db *sql.DB, indexed bool, after, high int64) (int64, error) {
+	if !indexed || after >= high {
+		return after, nil
+	}
+	var first sql.NullInt64
+	err := db.QueryRowContext(ctx, edgeRowIDGapSQL, s.viewGen, after, high).Scan(&first)
+	switch {
+	case isNoSuchIndexErr(err):
+		return after, nil
+	case err != nil:
+		return after, err
+	case !first.Valid:
+		return high, nil
+	}
+	return first.Int64 - 1, nil
 }
 
 func edgesLightPageSQL(indexed bool, kinds int) string {

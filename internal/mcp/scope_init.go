@@ -112,6 +112,7 @@ var defaultToolScopes = map[string]ToolScope{
 	"explain_change_impact": ScopeRepo,
 	"verify_change":         ScopeRepo,
 	"detect_changes":        ScopeRepo,
+	"change_session":        ScopeRepo,
 	"diff_context":          ScopeRepo,
 	"sibling_diff_context":  ScopeRepo,
 	"get_edit_plan":         ScopeRepo,

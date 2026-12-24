@@ -19,6 +19,12 @@ on:
       - "scripts/install.sh"
       - "scripts/install.ps1"
 
+# A new push to a pull request cancels the run for its older commit. On main a
+# run that has started always finishes.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 permissions:
   contents: read
 

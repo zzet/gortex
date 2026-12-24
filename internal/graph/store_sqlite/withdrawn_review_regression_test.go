@@ -859,3 +859,69 @@ func TestRound4ImpactReadsDoNotBlockOnWriteMuWhileWithdrawn(t *testing.T) {
 		t.Fatal("ReadImpactEdges / ImpactSitesInRepoContext blocked on writeMu while a repository was withdrawn")
 	}
 }
+
+// TestWithdrawnCancellableScansAndAnalysisPagesGap verifies the merged
+// origin/main paths:
+//  1. AllNodesLight and AllEdges honor WithCancellableScans while withdrawn
+//     repo filtering is active (returning early on a cancelled context without
+//     panicking) and still exclude withdrawn rows on a live context.
+//  2. BindAnalysisPages().EdgesLightSeq preserves withdrawn edge exclusion when
+//     edgesLightGapEnd skips row-ID gaps across scan windows.
+func TestWithdrawnCancellableScansAndAnalysisPagesGap(t *testing.T) {
+	store := openWithdrawnTestStore(t)
+	require.NoError(t, store.AddBatchChecked([]*graph.Node{
+		{ID: "alpha/a.go::A1", Name: "A1", Kind: graph.KindFunction, FilePath: "alpha/a.go", RepoPrefix: "alpha"},
+		{ID: "alpha/a.go::A2", Name: "A2", Kind: graph.KindFunction, FilePath: "alpha/a.go", RepoPrefix: "alpha"},
+		{ID: "beta/b.go::B1", Name: "B1", Kind: graph.KindFunction, FilePath: "beta/b.go", RepoPrefix: "beta"},
+		{ID: "beta/b.go::B2", Name: "B2", Kind: graph.KindFunction, FilePath: "beta/b.go", RepoPrefix: "beta"},
+		{ID: "beta/b.go::B3", Name: "B3", Kind: graph.KindFunction, FilePath: "beta/b.go", RepoPrefix: "beta"},
+	}, []*graph.Edge{
+		{From: "alpha/a.go::A1", To: "alpha/a.go::A2", Kind: graph.EdgeCalls, FilePath: "alpha/a.go", Line: 1},
+		{From: "beta/b.go::B1", To: "beta/b.go::B2", Kind: graph.EdgeCalls, FilePath: "beta/b.go", Line: 2},
+		{From: "beta/b.go::B1", To: "alpha/a.go::A2", Kind: graph.EdgeCalls, FilePath: "beta/b.go", Line: 3, CrossRepo: true},
+	}))
+
+	// Create a row-ID gap larger than edgeRowIDScanWindow so edgesLightSeqPages
+	// exercises edgesLightGapEnd across windows.
+	_, err := store.writerDB.Exec(
+		`INSERT INTO edges(id, from_id, to_id, kind, file_path, line, view_gen) VALUES(?, ?, ?, ?, ?, ?, ?)`,
+		int64(edgeRowIDScanWindow*3+7), "beta/b.go::B2", "beta/b.go::B3", string(graph.EdgeCalls), "beta/b.go", 4, baseViewGeneration,
+	)
+	require.NoError(t, err)
+
+	release := store.WithdrawRepoPrefix("alpha")
+	defer release()
+	serving := store.WithWithdrawnFilter()
+
+	// Live filtered AllNodesLight / AllEdges exclude withdrawn alpha.
+	liveNodes := serving.AllNodesLight()
+	require.Len(t, liveNodes, 3)
+	for _, n := range liveNodes {
+		assert.Equal(t, "beta", n.RepoPrefix)
+	}
+	liveEdges := serving.AllEdges()
+	require.Len(t, liveEdges, 2)
+	for _, e := range liveEdges {
+		assert.NotContains(t, e.From, "alpha/")
+		assert.NotContains(t, e.To, "alpha/")
+	}
+
+	// Cancelled cancellable-scan context stops AllNodesLight and AllEdges early.
+	cancelled, cancel := context.WithCancel(context.Background())
+	cancel()
+	bound := serving.WithReadContext(graph.WithCancellableScans(cancelled))
+	assert.Empty(t, bound.AllNodesLight())
+	assert.Empty(t, bound.AllEdges())
+
+	// Analysis-paged EdgesLightSeq skips the row-ID gap and still filters alpha.
+	paged, ok := serving.BindAnalysisPages().(graph.LightEdgeSequencer)
+	require.True(t, ok)
+	var seen []string
+	for e := range paged.EdgesLightSeq(graph.EdgeCalls) {
+		seen = append(seen, e.From+"->"+e.To)
+	}
+	assert.ElementsMatch(t, []string{
+		"beta/b.go::B1->beta/b.go::B2",
+		"beta/b.go::B2->beta/b.go::B3",
+	}, seen)
+}

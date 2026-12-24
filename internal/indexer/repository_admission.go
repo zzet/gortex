@@ -343,6 +343,22 @@ func (l *CheckoutLifecycle) RepositoryAdmissionClosed(prefix string) bool {
 	return false
 }
 
+// RepositoriesBeingRemoved lists the prefixes whose removal has started and
+// still has rows to delete. It is for display and never waits: closing an
+// admission holds this lock while it writes to the catalog, so a busy lock
+// yields no answer instead of a late one.
+func (l *CheckoutLifecycle) RepositoriesBeingRemoved() map[string]bool {
+	if l == nil || !l.repositoryAdmissionMu.TryLock() {
+		return nil
+	}
+	defer l.repositoryAdmissionMu.Unlock()
+	removing := make(map[string]bool, len(l.repositoryClosing))
+	for graphID := range l.repositoryClosing {
+		removing[l.repositoryOwners[graphID].RepoPrefix] = true
+	}
+	return removing
+}
+
 // restoreRepositoryAdmissions runs before Seed resumes any saga or startup
 // work. A failed read is fatal to admission restoration, never an empty result.
 func (l *CheckoutLifecycle) restoreRepositoryAdmissions(ctx context.Context) error {

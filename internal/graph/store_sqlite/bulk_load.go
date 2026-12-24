@@ -1239,7 +1239,12 @@ func (s *Store) noteBulkRowsLocked(nodeRows, edgeRows int) error {
 		}
 	}
 	if sealReason != "" {
-		return s.sealBulkIndexesLocked(sealReason)
+		err := s.sealBulkIndexesLocked(sealReason)
+		s.copyFirstLoadLogLocked()
+		return err
+	}
+	if s.copyFirstLoadLogLocked() {
+		return nil
 	}
 	if s.bulkRowCheckpointBackoff {
 		return nil
@@ -1313,6 +1318,7 @@ func (s *Store) sealBulkIndexesLocked(reason string) error {
 	if conn == nil || !s.bulkIndexesDeferred {
 		return nil
 	}
+	defer s.writeMu.beginIndexBuild()()
 	s.markMutationReceiptsIncompleteLocked()
 	ctx := context.Background()
 	started := time.Now()
@@ -1593,13 +1599,17 @@ func (s *Store) checkpointBulkWALPassiveLockedWithin(boundary string, window tim
 // leaves behind, and a checkpoint that reports numbers is the only place that
 // count can be read without opening a second connection.
 func (s *Store) checkpointBulkWALPassiveResultLockedWithin(boundary string, window time.Duration) (walCheckpointResult, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), window)
+	defer cancel()
+	return s.checkpointBulkWALPassiveResultLocked(ctx, boundary)
+}
+
+func (s *Store) checkpointBulkWALPassiveResultLocked(ctx context.Context, boundary string) (walCheckpointResult, error) {
 	if s.bulkConn == nil {
 		return walCheckpointResult{}, nil
 	}
 	nodeRows, edgeRows := s.bulkCheckpointNodeRows, s.bulkCheckpointEdgeRows
 
-	ctx, cancel := context.WithTimeout(context.Background(), window)
-	defer cancel()
 	started := time.Now()
 	result, err := checkpointWALOnceOn(ctx, s.bulkConn, "PASSIVE")
 	// Every bounded attempt consumes one cadence unit, so its counters reset even

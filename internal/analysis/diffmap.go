@@ -173,6 +173,22 @@ type DiffResult struct {
 	matchSpans       []MatchSpan
 }
 
+// WriteIdentity writes everything the symbol join reads from the diff. Two
+// diffs that write the same bytes join to the same symbols of the same graph.
+// The report hunks alone do not tell a deleted line from a changed one.
+func (d *DiffResult) WriteIdentity(w io.Writer) {
+	for _, hunk := range d.Hunks {
+		fmt.Fprintf(w, "%#v\n", hunk)
+	}
+	for _, span := range d.matchSpans {
+		fmt.Fprintf(w, "%#v\n", span)
+	}
+	for _, change := range d.FileChanges {
+		fmt.Fprintf(w, "%#v\n", change)
+	}
+	fmt.Fprintf(w, "%t %d\n", d.UntrackedTruncated, d.UntrackedAtLeast)
+}
+
 // MapGitDiff parses git diff output and maps changed lines to symbols in the graph.
 // scope: "unstaged", "staged", "all", "compare"
 // baseRef: used when scope is "compare" (e.g., "main")

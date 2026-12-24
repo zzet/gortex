@@ -2,7 +2,6 @@ package languages
 
 import (
 	"strings"
-	"unicode"
 
 	"github.com/zzet/gortex/internal/parser"
 	sitter "github.com/zzet/gortex/internal/parser/tsitter"
@@ -286,7 +285,7 @@ func pyBareReceiverType(t string) string {
 	// A class name starts upper-case by universal Python convention; the
 	// existing constructor-call inference applies the same test. A
 	// lower-case annotation is a builtin or a type alias we cannot bind.
-	if !unicode.IsUpper(rune(t[0])) {
+	if !isPyCapitalized(t) {
 		return ""
 	}
 	return t
