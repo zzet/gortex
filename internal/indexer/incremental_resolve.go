@@ -760,6 +760,11 @@ func edgeReceiverType(e *graph.Edge) string {
 	if v, _ := e.Meta["py_object_receiver"].(bool); v {
 		return "py:object"
 	}
+	// A bare C++ call in a method looks in the caller's class first, so its key
+	// must not share the binding of `::size()` or `other.size()`.
+	if e.Meta["scope_kind"] == "unqualified" {
+		return "cpp:bare"
+	}
 	return ""
 }
 

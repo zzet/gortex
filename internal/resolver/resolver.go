@@ -6467,13 +6467,24 @@ func (r *Resolver) resolveFunctionCall(e *graph.Edge, funcName string, stats *Re
 		return
 	}
 
+	own := r.cppOwnClassMethods(e, candidates)
+	if len(own) > 0 {
+		candidates = own
+	}
+
 	// Per-language scope-based static resolver. Consulted before the
 	// generic locality cascade so C file-static / C++ namespace +
 	// ADL / Java enclosing-class / PHP namespace + parent::/self::
 	// rules can land a precise binding when their evidence is strong.
 	// Returns nil when no language-specific rule applies; the cascade
 	// below then runs unchanged.
-	if pick := r.preferScopeCandidate(e, funcName, candidates); pick != nil {
+	pick := r.preferScopeCandidate(e, funcName, candidates)
+	if pick == nil && len(own) == 1 {
+		// The arguments need not match: a definition outside the class doesn't
+		// repeat the default ones.
+		pick = own[0]
+	}
+	if pick != nil {
 		e.To = pick.ID
 		e.Origin = graph.OriginASTResolved
 		e.Confidence = 0.92
