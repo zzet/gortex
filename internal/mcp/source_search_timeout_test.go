@@ -301,6 +301,37 @@ func TestSourceSearchTimeoutBoundaryInterruptions(t *testing.T) {
 		require.Contains(t, got["partial_note"], "does not establish absence")
 	})
 
+	t.Run("symlink escaping checkout excludes hit", func(t *testing.T) {
+		srv, root := setupTestServer(t)
+		require.NoError(t, os.Remove(filepath.Join(root, "main.go")))
+		writeFiles(t, root, map[string]string{"a.go": "package a\n// needle alpha\n"})
+		outside := t.TempDir()
+		outsideFile := filepath.Join(outside, "outside.go")
+		require.NoError(t, os.WriteFile(outsideFile, []byte("package outside\n// needle outside\n"), 0o644))
+		replaced := false
+		hook := func(stage sourceSearchStage, target string) error {
+			switch stage {
+			case sourceSearchStageBeforeFileAdmission:
+				if target == "a.go" && !replaced {
+					replaced = true
+					require.NoError(t, os.Remove(filepath.Join(root, "a.go")))
+					require.NoError(t, os.Symlink(outsideFile, filepath.Join(root, "a.go")))
+				}
+			case sourceSearchStageBeforeSecondInventory:
+				return errSourceSearchCutoff
+			}
+			return nil
+		}
+		ctx := withSourceSearchHook(sourceSearchTextContext(root), hook)
+		res, err := callSourceSearchText(t, srv, ctx, map[string]any{"query": "needle", "format": "json"})
+		require.NoError(t, err)
+		require.False(t, res.IsError, viewResultText(t, res))
+		got := resultJSON(t, res)
+		require.True(t, replaced)
+		require.Empty(t, got["matches"])
+		require.Contains(t, got["partial_note"], "does not establish absence")
+	})
+
 	t.Run("hit verification prefix", func(t *testing.T) {
 		srv, root := setupTestServer(t)
 		writeFiles(t, root, map[string]string{
