@@ -120,6 +120,32 @@ func TestWorkspaceCheckoutsFacadeCapabilitiesExposeFilters(t *testing.T) {
 	require.Equal(t, "Git family filter", property["description"])
 }
 
+func TestWorkspaceCheckoutsRepoRefusalNamesFamily(t *testing.T) {
+	srv, _ := setupTestServer(t)
+	srv.facades.capture(mcpgo.NewTool("list_checkouts",
+		mcpgo.WithString("family"),
+	), func(context.Context, mcpgo.CallToolRequest) (*mcpgo.CallToolResult, error) {
+		return mcpgo.NewToolResultText("checkout-inventory-sentinel"), nil
+	})
+	spec, ok := srv.facades.operation("workspace", "checkouts")
+	require.True(t, ok)
+
+	refused := srv.validateFacadeInput(spec, map[string]any{
+		"operation": "checkouts", "arguments": map[string]any{"repo": "frontend"},
+	})
+	require.NotNil(t, refused)
+	var structured StructuredError
+	require.NoError(t, json.Unmarshal([]byte(toolResultText(refused)), &structured))
+	require.Equal(t, ErrCodeInvalidArgument, structured.ErrorCode)
+	require.Equal(t, "arguments.family", structured.Data["suggested_field"])
+	require.Contains(t, structured.Message, "use arguments.family to select a repository")
+	require.NotContains(t, structured.Message, "set_active_project")
+
+	require.Nil(t, srv.validateFacadeInput(spec, map[string]any{
+		"operation": "checkouts", "arguments": map[string]any{"family": "frontend"},
+	}), "the suggested field must be accepted")
+}
+
 func TestCheckoutOverviewWorkspaceScope(t *testing.T) {
 	overview := indexer.FamiliesOverview{Families: []indexer.FamilyOverview{
 		{
