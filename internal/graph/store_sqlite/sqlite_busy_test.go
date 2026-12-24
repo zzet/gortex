@@ -37,7 +37,7 @@ func TestSQLiteConnectionPoolsApplyPragmasPerPhysicalConnection(t *testing.T) {
 		readers = append(readers, conn)
 	}
 	for _, conn := range readers {
-		assertSQLiteConnectionPragmas(t, conn, 0, -65536)
+		assertSQLiteConnectionPragmas(t, conn, 0)
 	}
 	// Candidate-selection reads use per-connection TEMP relations. They must
 	// remain available on the bounded query pool even though persistent graph
@@ -60,7 +60,7 @@ func TestSQLiteConnectionPoolsApplyPragmasPerPhysicalConnection(t *testing.T) {
 
 	writer, err := store.writerDB.Conn(ctx)
 	require.NoError(t, err)
-	assertSQLiteConnectionPragmas(t, writer, 0, -32768)
+	assertSQLiteConnectionPragmas(t, writer, 0)
 	require.NoError(t, writer.Close())
 
 	// Prepared mutations must be compiled against the writer handle, while the
@@ -707,7 +707,7 @@ func TestEvictRepoLargeScopeUsesIndexedSetCandidates(t *testing.T) {
 	require.Len(t, reopened.GetOutEdges(keepID), 1)
 }
 
-func assertSQLiteConnectionPragmas(t *testing.T, conn *sql.Conn, wantQueryOnly, wantCacheSize int) {
+func assertSQLiteConnectionPragmas(t *testing.T, conn *sql.Conn, wantQueryOnly int) {
 	t.Helper()
 	ctx := context.Background()
 	var (
@@ -730,7 +730,7 @@ func assertSQLiteConnectionPragmas(t *testing.T, conn *sql.Conn, wantQueryOnly, 
 	assert.Equal(t, "wal", journalMode)
 	assert.Equal(t, 1, synchronous) // SQLITE_SYNC_NORMAL
 	assert.Equal(t, 1, foreignKeys)
-	assert.Equal(t, wantCacheSize, cacheSize)
+	assert.Equal(t, -32768, cacheSize)
 	assert.Equal(t, 2, tempStore) // SQLITE_TEMP_STORE_MEMORY
 	assert.Equal(t, wantQueryOnly, queryOnly)
 }

@@ -952,8 +952,8 @@ func openStore(path string, current int, migrations []schemaMigration, o openOpt
 	}
 
 	// Pragmas: WAL + synchronous=NORMAL is the standard write-heavy
-	// embedded tradeoff. cache_size gives the writer a 32 MiB page cache
-	// and each reader 64 MiB; temp_store(MEMORY) keeps GROUP BY / ORDER BY scratch
+	// embedded tradeoff. cache_size(-32768) gives each pooled connection a
+	// 32 MiB page cache; temp_store(MEMORY) keeps GROUP BY / ORDER BY scratch
 	// off disk; mmap_size(256 MiB) lets reads fault pages straight from the
 	// OS page cache instead of copying through SQLite's. These materially
 	// speed the resolver/query phases on a large graph.

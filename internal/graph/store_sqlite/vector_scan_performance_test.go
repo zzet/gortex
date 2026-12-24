@@ -26,7 +26,7 @@ func vectorScanFixture(tb testing.TB) (*Store, [][]float32) {
 	if path == "" {
 		tb.Skip("set GORTEX_VECTOR_FIXTURE to a disposable local-embedding database")
 	}
-	u := url.URL{Scheme: "file", Path: path, RawQuery: "mode=ro&" + sqliteBusyPragma + "&" + sqlitePerConnectionPragmas() + sqliteReaderCachePragma + "&_pragma=query_only(1)"}
+	u := url.URL{Scheme: "file", Path: path, RawQuery: "mode=ro&" + sqliteBusyPragma + "&" + sqlitePerConnectionPragmas() + "&_pragma=query_only(1)"}
 	db, err := sql.Open("sqlite", u.String())
 	if err != nil {
 		tb.Fatal(err)
@@ -40,7 +40,7 @@ func vectorScanFixture(tb testing.TB) (*Store, [][]float32) {
 	if err := db.QueryRow("PRAGMA mmap_size").Scan(&mmapSize); err != nil {
 		tb.Fatal(err)
 	}
-	if cacheSize != -65536 || mmapSize != sqliteMmapBytes() {
+	if cacheSize != -32768 || mmapSize != sqliteMmapBytes() {
 		tb.Fatalf("unexpected connection settings: cache_size=%d mmap_size=%d", cacheSize, mmapSize)
 	}
 	tb.Logf("production connection settings: cache_size=%d mmap_size=%d", cacheSize, mmapSize)
