@@ -8,6 +8,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/stretchr/testify/require"
+
 	"github.com/zzet/gortex/internal/graph"
 )
 
@@ -234,5 +236,46 @@ func TestUnresolvedIteratorHonorsEarlyStop(t *testing.T) {
 	})
 	if visited != 1 {
 		t.Fatalf("early-stop iterator visited %d rows, want 1", visited)
+	}
+}
+
+// The scope filter drops almost every row of a large frontier. A page still
+// returns the rows it was asked for, and it reads them in several short read
+// snapshots, each at most edgeRowIDScanWindow row ids wide.
+func TestUnresolvedEdgePageReadsOneRowIDWindowPerSnapshot(t *testing.T) {
+	for _, generation := range []int64{0, 7} {
+		t.Run(fmt.Sprintf("generation_%d", generation), func(t *testing.T) {
+			s := openEdgeScanStore(t)
+			h := s.AtGeneration(generation)
+			for i := range 3 {
+				jumpEdgeIDs(t, s, int64(i)*2*edgeRowIDScanWindow)
+				require.NoError(t, h.AddBatchChecked(nil, []*graph.Edge{
+					{From: "in/a.go::f", To: fmt.Sprintf("in::unresolved::T%d", i), Kind: graph.EdgeCalls, FilePath: "in/a.go", Line: i + 1},
+					{From: "out/a.go::f", To: fmt.Sprintf("out::unresolved::T%d", i), Kind: graph.EdgeCalls, FilePath: "out/a.go", Line: i + 1},
+				}))
+			}
+			scan, err := h.BeginUnresolvedEdgeScan(t.Context())
+			require.NoError(t, err)
+			scan.ScopeFilter, scan.ScopeAnchors = true, []string{"in"}
+
+			before := s.readGate.readTxns.Load()
+			page, err := h.ReadUnresolvedEdgePage(t.Context(), scan, 0, 100, 1<<20)
+			require.NoError(t, err)
+			require.True(t, page.Exhausted)
+			require.Len(t, page.Edges, 3)
+			for i, edge := range page.Edges {
+				require.Equal(t, fmt.Sprintf("in::unresolved::T%d", i), edge.To)
+			}
+			require.GreaterOrEqual(t, s.readGate.readTxns.Load()-before, int64(3))
+
+			first, err := h.ReadUnresolvedEdgePage(t.Context(), scan, 0, 2, 1<<20)
+			require.NoError(t, err)
+			require.Len(t, first.Edges, 2)
+			require.False(t, first.Exhausted)
+			rest, err := h.ReadUnresolvedEdgePage(t.Context(), scan, first.NextID, 2, 1<<20)
+			require.NoError(t, err)
+			require.Len(t, rest.Edges, 1)
+			require.True(t, rest.Exhausted)
+		})
 	}
 }
