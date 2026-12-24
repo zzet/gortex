@@ -97,7 +97,11 @@ import (
 // Taking a guessed call back keeps another call's link in the same row.
 // Go imports in a module with replace directives or a go.work bind only to the
 // package they name, not to a folder sharing the last path segment.
-const ResolutionSemanticsVersion = 27
+// A Python self/cls method call (receiver_self) binds to the method in the
+// caller's file; in Python and JS/TS, other class-typed calls with matches in
+// two or more files of the caller's directory stay unresolved instead of
+// taking the first.
+const ResolutionSemanticsVersion = 28
 
 // resolverVersionDomain versions the ENCODING below, not the contract. Two
 // fingerprints that disagree about how the preimage is rendered must not be

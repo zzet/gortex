@@ -7078,16 +7078,48 @@ func (r *Resolver) resolveMethodCall(e *graph.Edge, methodName string, stats *Re
 		// corroboration, which Rust re-exports and unsplit `use a::{b, c}`
 		// import groups routinely leave unresolved.
 		// Pass 1: same-directory + exact type match (highest confidence).
+		// When the extractor marked the receiver as the caller's own class
+		// (receiver_self: Python `self.helper()` / `cls.helper()`), the
+		// method in the caller's own file wins. Otherwise, where every file is its own
+		// module (Python, JS/TS), same-named classes in sibling files are
+		// different classes: when two or more files of the directory declare
+		// the method on that type name, the match is ambiguous and the call
+		// stays unresolved rather than binding to whichever came first. The
+		// caller's own file counts as one of them here, because the type
+		// name may have been written qualified (`beta.State`) and stamped
+		// bare. Other languages keep the first match: Go and C-family types
+		// legitimately spread one type's methods across the files of a
+		// directory (build-tag variants, header and source), and Rust impl
+		// blocks may sit in sibling files.
+		ownClass, _ := e.Meta["receiver_self"].(bool)
+		var dirMatch *graph.Node
+		dirFiles := map[string]bool{}
 		for _, c := range rawCandidates {
-			if c.Kind == graph.KindMethod &&
-				r.dirFor(c.FilePath) == callerDir &&
-				nodeReceiverType(c) == receiverType {
-				e.To = c.ID
-				e.Confidence = 0.95
-				e.Origin = graph.OriginASTResolved
-				stats.Resolved++
+			if c.Kind != graph.KindMethod ||
+				r.dirFor(c.FilePath) != callerDir ||
+				nodeReceiverType(c) != receiverType {
+				continue
+			}
+			if ownClass && c.FilePath == e.FilePath {
+				dirMatch = c
+				dirFiles = map[string]bool{c.FilePath: true}
+				break
+			}
+			if dirMatch == nil {
+				dirMatch = c
+			}
+			dirFiles[c.FilePath] = true
+		}
+		if dirMatch != nil {
+			if len(dirFiles) > 1 && (isPythonSourcePath(e.FilePath) || isJSTSPath(e.FilePath)) {
+				stats.Unresolved++
 				return
 			}
+			e.To = dirMatch.ID
+			e.Confidence = 0.95
+			e.Origin = graph.OriginASTResolved
+			stats.Resolved++
+			return
 		}
 		// Pass 2: exact type match, any directory, over the UNFILTERED
 		// candidate set with a uniqueness guard (so a same-named type in

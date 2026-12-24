@@ -262,3 +262,40 @@ def spread(*args: Widget, **kwargs: Widget):
 	assert.Empty(t, recv["unresolved::*.count"])
 	assert.Empty(t, recv["unresolved::*.get"])
 }
+
+func TestPyReceiver_SelfReceiverIsMarked(t *testing.T) {
+	// receiver_self separates the caller's own class from a type name read
+	// from an annotation, which may have been written qualified.
+	src := []byte(`from . import beta
+
+
+class State(beta.State):
+    def helper(self):
+        return 2
+
+    def own(self):
+        return self.helper()
+
+    @classmethod
+    def build(cls):
+        return cls.make()
+
+    def merge(self, other: beta.State):
+        return other.combine()
+`)
+	result, err := NewPythonExtractor().Extract("svc/zeta.py", src)
+	require.NoError(t, err)
+
+	marked := map[string]bool{}
+	for _, ed := range result.Edges {
+		if ed.Kind != graph.EdgeCalls || ed.Meta == nil {
+			continue
+		}
+		if self, _ := ed.Meta["receiver_self"].(bool); self {
+			marked[ed.To] = true
+		}
+	}
+	assert.True(t, marked["unresolved::*.helper"], "self.helper() is marked")
+	assert.True(t, marked["unresolved::*.make"], "cls.make() is marked")
+	assert.False(t, marked["unresolved::*.combine"], "a call on an annotated parameter is not marked")
+}
