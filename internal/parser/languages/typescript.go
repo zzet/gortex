@@ -73,6 +73,9 @@ const tsQAll = `
   (call_expression
     function: (identifier) @call.name) @call.expr
 
+  (decorator
+    (identifier) @deco.name) @deco.expr
+
   (call_expression
     function: (member_expression
       object: (_) @callm.receiver
@@ -330,6 +333,17 @@ func (e *TypeScriptExtractor) extractWithGrammar(filePath string, src []byte, la
 				line:        expr.StartLine + 1,
 				expr:        expr.Node,
 				returnUsage: classifyReturnUsage(expr.Node, src, jsTSReturnUsageSpec),
+			})
+
+		case m.Captures["deco.expr"] != nil:
+			// `@name` with no call: the decorator function is called with
+			// the decorated target, the same call `@name(...)` makes
+			// through the call.expr pattern.
+			expr := m.Captures["deco.expr"]
+			calls = append(calls, deferredCall{
+				name: m.Captures["deco.name"].Text,
+				line: expr.StartLine + 1,
+				expr: expr.Node,
 			})
 
 		case m.Captures["callm.expr"] != nil:

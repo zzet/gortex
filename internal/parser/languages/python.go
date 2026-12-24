@@ -40,6 +40,9 @@ const qPyAll = `
   (call
     function: (identifier) @call.name) @call.expr
 
+  (decorator
+    (identifier) @deco.name) @deco.expr
+
   (call
     function: (attribute
       object: (_) @callattr.receiver
@@ -180,6 +183,7 @@ func (e *PythonExtractor) Extract(filePath string, src []byte) (*parser.Extracti
 	var assigns []pyAssign
 
 	var calls []pyDeferredCall
+	var bareDecorators []pyDeferredCall
 	var typeUses []deferredTypeUse
 	var topLevelVars []pyDeferredVar
 
@@ -220,6 +224,18 @@ func (e *PythonExtractor) Extract(filePath string, src []byte) (*parser.Extracti
 				line:        expr.StartLine + 1,
 				expr:        expr.Node,
 				returnUsage: classifyReturnUsage(expr.Node, src, pyReturnUsageSpec),
+			})
+
+		case m.Captures["deco.expr"] != nil:
+			// `@name` with no call: Python runs it as `name(func)` when the
+			// definition executes, the same call `@name(...)` already makes
+			// through the call.expr pattern. Held until the file's
+			// definitions and imports are known.
+			expr := m.Captures["deco.expr"]
+			bareDecorators = append(bareDecorators, pyDeferredCall{
+				name: m.Captures["deco.name"].Text,
+				line: expr.StartLine + 1,
+				expr: expr.Node,
 			})
 
 		case m.Captures["subcall.expr"] != nil:
@@ -325,6 +341,16 @@ func (e *PythonExtractor) Extract(filePath string, src []byte) (*parser.Extracti
 	// instantiation, inheritance, isinstance/issubclass, static/class
 	// access, and decorator references to Capitalized type names.
 	emitPythonReferenceForms(root, src, filePath, fileID, funcRanges, result)
+
+	// A bare decorator counts as a call only when this file defines the
+	// name at module level or imports it. Builtins such as `@property`,
+	// `@staticmethod` and `@classmethod` are neither, so they add no edge.
+	for _, d := range bareDecorators {
+		if _, imported := lookupPyImport(d.name, imports); imported || relBound[d.name] ||
+			pyDefinesModuleCallable(result.Nodes, filePath, d.name) {
+			calls = append(calls, d)
+		}
+	}
 
 	for _, c := range calls {
 		ownerFunc := findEnclosingFunc(funcRanges, c.line)
@@ -1417,4 +1443,16 @@ func lookupPyImport(receiver string, imports map[string]string) (string, bool) {
 		}
 	}
 	return "", false
+}
+
+// pyDefinesModuleCallable reports whether the file defines name as a
+// module-level function or class.
+func pyDefinesModuleCallable(nodes []*graph.Node, filePath, name string) bool {
+	id := filePath + "::" + name
+	for _, n := range nodes {
+		if n.ID == id && (n.Kind == graph.KindFunction || n.Kind == graph.KindType) {
+			return true
+		}
+	}
+	return false
 }
