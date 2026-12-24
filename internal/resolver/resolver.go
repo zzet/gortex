@@ -749,6 +749,8 @@ type Resolver struct {
 	// mu; retries run synchronously in the next compatible ResolveAll.
 	lspDeferredRetry     map[deferredLSPWorkKey]deferredLSPEdge
 	lspDeferredSpool     *deferredLSPSpool
+	lspSpoolOpen         atomic.Bool // whether there is a spool, for Close without mu
+	singlePass           bool        // see SetSinglePass
 	lspDeferredCursor    deferredLSPWorkKey
 	lspDeferredCursorSet bool
 
@@ -900,10 +902,7 @@ func (r *Resolver) SetGraph(g graph.Store) {
 	// Deferred entries hold edge pointers from the previous store. Carrying
 	// them across a graph swap could reindex an unrelated/stale row.
 	r.lspDeferredRetry = nil
-	if r.lspDeferredSpool != nil {
-		r.lspDeferredSpool.close()
-		r.lspDeferredSpool = nil
-	}
+	r.closeLSPSpoolLocked()
 	r.lspDeferredCursor = deferredLSPWorkKey{}
 	r.lspDeferredCursorSet = false
 	r.placeholderSrcIdx = placeholderSourceIndex{}
@@ -1875,6 +1874,7 @@ func (r *Resolver) ResolveAllContext(ctx context.Context) (retStats *ResolveStat
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	defer r.finishLSPSpoolLocked()
 	retryOpts := RetryTakeOpts{
 		Repos:       r.scope,
 		AllRepos:    len(r.scope) == 0,
@@ -2118,6 +2118,7 @@ func (r *Resolver) ResolveAllContext(ctx context.Context) (retStats *ResolveStat
 			r.logger.Error("resolver: create deferred LSP spool", zap.Error(err))
 			return &ResolveStats{PendingBefore: pendingBefore, PendingAfter: pendingAfter}, err
 		}
+		r.lspSpoolOpen.Store(true)
 		if len(r.lspDeferredRetry) > 0 {
 			carried := make([]deferredLSPEdge, 0, len(r.lspDeferredRetry))
 			for _, deferred := range r.lspDeferredRetry {
@@ -2901,8 +2902,7 @@ func (r *Resolver) ResolveAllContext(ctx context.Context) (retStats *ResolveStat
 			}
 		}
 		if r.lspDeferredSpool.count() == 0 {
-			r.lspDeferredSpool.close()
-			r.lspDeferredSpool = nil
+			r.closeLSPSpoolLocked()
 		}
 	}
 	lspElapsed := time.Since(lspStart)
