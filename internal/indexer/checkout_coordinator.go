@@ -1744,7 +1744,7 @@ func (c *CheckoutCoordinator) cycle(ctx context.Context) (walPaused bool) {
 	defer c.cycleMu.Unlock()
 	// A hint changes only read-only preparation admission; live reentry still
 	// confirms route, source and immutable ancestry before any payload mutation.
-	earlyImport := priority == ViewBuildBackground && c.importPreparationHint(ctx)
+	earlyImport := priority == ViewBuildBackground && !repairs && c.importPreparationHint(ctx)
 	laneQueued := time.Now()
 	laneBefore := c.gate.Stats()
 	kind := "poll"
@@ -1753,7 +1753,14 @@ func (c *CheckoutCoordinator) cycle(ctx context.Context) (walPaused bool) {
 	} else if selection {
 		kind = "selection"
 	}
-	ctx = c.gate.withAttempt(ctx, kind, c.checkoutID, c.selectionRequests())
+	demand := c.selectionRequests()
+	if repairs {
+		// Nobody waits for a repair. A selection left over from work that found
+		// nothing to build would admit it as interactive, and then it gives way
+		// to nobody.
+		demand = nil
+	}
+	ctx = c.gate.withAttempt(ctx, kind, c.checkoutID, demand)
 	laneCtx, finishQueue := c.mutationYieldableQueue(ctx, priority)
 	release, err := c.gate.AcquireAdmittedForFamily(laneCtx, priority, nil, c.ticketDemand.Load, c.familyID)
 	if finishQueue() && ctx.Err() == nil {

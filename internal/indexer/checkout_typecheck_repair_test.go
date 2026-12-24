@@ -179,6 +179,66 @@ func (b *nextCommitCheckout) duringRepair(do func(context.Context)) {
 	}
 }
 
+// interruptRepair calls arrive inside the next commit layer build, which must
+// then end before it publishes.
+func (b *nextCommitCheckout) interruptRepair(t *testing.T, arrive func()) {
+	t.Helper()
+	b.duringRepair(func(ctx context.Context) {
+		arrive()
+		select {
+		case <-ctx.Done():
+		case <-time.After(10 * time.Second):
+			t.Error("the repair did not give way")
+		}
+	})
+}
+
+// betweenPlanAndLane runs do once, when the next poll has decided what to build
+// and before it asks for the lane.
+func (b *nextCommitCheckout) betweenPlanAndLane(do func()) {
+	b.c.cyclePreflight = func(ctx context.Context) (CheckoutCycle, bool) {
+		b.c.cyclePreflight = nil
+		out, settled := b.c.settledWithoutBuild(ctx)
+		// The first sample after the decision.
+		b.c.cycleSampleHook = func(context.Context) error {
+			b.c.cycleSampleHook = nil
+			do()
+			return nil
+		}
+		return out, settled
+	}
+}
+
+// skipRest lets the next repair of b start at once.
+func (f *typecheckRepairFixture) skipRest(b *nextCommitCheckout) {
+	f.gate.mu.Lock()
+	f.gate.repairsRest = time.Time{}
+	f.gate.mu.Unlock()
+	b.c.typecheck.notBefore = time.Time{}
+}
+
+// refuseRepair runs one poll whose repair finds the slots free when it starts
+// and gone when it asks for one.
+func (f *typecheckRepairFixture) refuseRepair(t *testing.T, b *nextCommitCheckout) (out CheckoutCycle, started bool) {
+	t.Helper()
+	var retake func()
+	b.c.cycleBarrier = func(context.Context) { retake = f.holdSlots(t) }
+	out = b.poll(t)
+	b.c.cycleBarrier = nil
+	if retake == nil {
+		return out, false
+	}
+	retake()
+	f.gate.mu.Lock()
+	rests := f.gate.repairsRest.After(time.Now())
+	f.gate.mu.Unlock()
+	if !rests {
+		t.Fatal("the daemon does not rest after a repair")
+	}
+	f.skipRest(b)
+	return out, true
+}
+
 // pollUntilIdle runs cycles until one finds nothing to do.
 func (b *nextCommitCheckout) pollUntilIdle(t *testing.T) {
 	t.Helper()
@@ -471,6 +531,40 @@ func TestATypecheckRepairLeavesAChainItCannotCarryOver(t *testing.T) {
 	}
 }
 
+// A selection or a refresh that found nothing to build leaves its claim to the
+// lane behind. The next repair must not take it, or it gives way to nobody.
+func TestATypecheckRepairDoesNotTakeOverALeftSelection(t *testing.T) {
+	f := newTypecheckRepairFixture(t)
+	b := f.checkout(t, "alpha")
+	release := f.holdSlots(t)
+	refused := b.buildRefused(t)
+	b.c.PrioritizeSelection()
+	if out := b.poll(t); !idle(out) {
+		t.Fatalf("a selection of a settled checkout built: %+v", out)
+	}
+	release()
+
+	admitted := make(chan struct{})
+	b.interruptRepair(t, func() {
+		go func() {
+			defer close(admitted)
+			lane, err := f.gate.Acquire(context.Background(), ViewBuildInteractive)
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			lane()
+		}()
+	})
+	if out := b.poll(t); !out.Rescheduled || out.YieldedTo != laneYieldedToInteractive {
+		t.Fatalf("the repair did not give the lane up: %+v", out)
+	}
+	<-admitted
+	if id, _, _ := b.commitLayer(t); id != refused {
+		t.Fatalf("the interrupted repair moved the route to %d", id)
+	}
+}
+
 // A layer that keeps being refused is given up, and every try is followed by a
 // rest in proportion to what it cost.
 func TestTypecheckRepairsAreBounded(t *testing.T) {
@@ -480,31 +574,18 @@ func TestTypecheckRepairsAreBounded(t *testing.T) {
 	refused := b.buildRefused(t)
 	release()
 
-	// The slot is free when the build starts and gone when its stage asks.
-	workspaces := f.manager.CheckoutWorkspaces()
 	builds := 0
 	for range 10 {
-		var retake func()
-		b.c.cycleBarrier = func(context.Context) { retake = f.holdSlots(t) }
-		out := b.poll(t)
-		b.c.cycleBarrier = nil
-		if retake != nil {
-			retake()
-			builds++
-			if out.Err != nil || out.Recomposed || out.CommitGenerationID != refused {
-				t.Fatalf("a refused repair changed the checkout: %+v", out)
-			}
-			f.gate.mu.Lock()
-			rests := f.gate.repairsRest.After(time.Now())
-			f.gate.repairsRest = time.Time{}
-			f.gate.mu.Unlock()
-			if !rests {
-				t.Fatal("the daemon does not rest after a repair")
-			}
-			b.c.typecheck.notBefore = time.Time{}
+		out, started := f.refuseRepair(t, b)
+		if !started {
+			continue
+		}
+		builds++
+		if out.Err != nil || out.Recomposed || out.CommitGenerationID != refused {
+			t.Fatalf("a refused repair changed the checkout: %+v", out)
 		}
 	}
-	if !workspaces.CommittedRoom("go") {
+	if !f.manager.CheckoutWorkspaces().CommittedRoom("go") {
 		t.Fatal("the test left a slot taken")
 	}
 	if builds != typecheckRepairAttempts {
