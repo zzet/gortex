@@ -402,6 +402,7 @@ func TestUntrackReportsAPendingCleanup(t *testing.T) {
 	cmd, buf := newCheckoutsTestCmd(t)
 	require.NoError(t, untrackViaDaemon(cmd, buf, ".", "/repo"))
 	require.Contains(t, buf.String(), "untrack of /repo accepted (via daemon); cleanup still running")
+	require.Contains(t, buf.String(), "`gortex daemon status` shows it as removing")
 	require.NotContains(t, buf.String(), "[gortex] untracked /repo")
 }
 

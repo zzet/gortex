@@ -99,6 +99,10 @@ an error.
 Untracking a linked checkout that is already automatic reports that no index
 rows were removed. It does not restart cleanup of a former dedicated graph.
 
+The index of a git repository is removed in the background after `untrack` has
+answered. `gortex daemon status` shows the repository as `removing` until the
+last row is gone.
+
 Offline `untrack` requires a repository path; a bare prefix is resolved by the
 running daemon. To recover from an unwanted warmup, stop first, then run
 `gortex untrack /absolute/path/to/unwanted-repository`, and start the daemon

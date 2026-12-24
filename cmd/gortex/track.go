@@ -959,7 +959,7 @@ func emitUntrackSummary(w io.Writer, target string, r untrackResult) {
 	if !progress.IsTTY(w) {
 		switch {
 		case r.pending:
-			fmt.Fprintf(w, "[gortex] untrack of %s accepted (via daemon); cleanup still running — it leaves the config when it finishes\n", target)
+			fmt.Fprintf(w, "[gortex] untrack of %s accepted (via daemon); cleanup still running — `gortex daemon status` shows it as removing until it is gone\n", target)
 		case r.demoted:
 			fmt.Fprintf(w, "[gortex] demoted %s to its family's automatic lane (via daemon)\n", target)
 		case r.viaDaemon:
@@ -975,6 +975,7 @@ func emitUntrackSummary(w io.Writer, target string, r untrackResult) {
 	case r.pending:
 		stats = append(stats, progress.Stat("via daemon", "", progress.StatGood))
 		stats = append(stats, progress.Stat("cleanup", "still running", progress.StatWarn))
+		stats = append(stats, progress.Stat("gortex daemon status", "shows it as removing until it is gone", progress.StatNeutral))
 	case r.demoted:
 		stats = append(stats, progress.Stat("via daemon", "", progress.StatGood))
 		stats = append(stats, progress.Stat("served from", "the family primary", progress.StatGood))
