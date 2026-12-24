@@ -104,7 +104,7 @@ func (s *Server) handleSourceSearchSymbols(ctx context.Context, req mcp.CallTool
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithDeadline(parentCtx, until)
 		defer cancel()
-		known, err := s.indexedNameFiles(ctx, req, view, scan, query, paths, repos, resolved)
+		known, err := s.indexedNameFiles(ctx, view, scan, query, paths, repos, resolved)
 		if err == nil && corpus == nil {
 			corpus, err = s.sourceSearchSnapshotOf(withSourceSearchDeadline(ctx, until), view, known, paths, resolved)
 			if err == nil {
@@ -304,8 +304,10 @@ func (n *sourceNameScan) search(ctx context.Context, files []sourceSearchFile, k
 // the files with edits it has not taken in yet. It asks the index that any
 // other read of this session gets: the checkout's own once that is ready, the
 // primary's until then. The index only says where to look.
-func (s *Server) indexedNameFiles(ctx context.Context, req mcp.CallToolRequest, view *requestView, scan *sourceNameScan, query string, paths, repos []string, resolved ResolvedScope) (map[string]bool, error) {
-	selectCtx := s.withLinkedPendingRead(ctx, &req, "search_symbols", requestFreshness{}, capabilityRequest{})
+func (s *Server) indexedNameFiles(ctx context.Context, view *requestView, scan *sourceNameScan, query string, paths, repos []string, resolved ResolvedScope) (map[string]bool, error) {
+	// Only a search that takes a partial answer gets here, and it was already
+	// found not to ask for contracts: it may read a withdrawn working tree.
+	selectCtx := context.WithValue(ctx, linkedPendingReadKey{}, "search_symbols")
 	if indexed, err := s.selectRequestView(selectCtx, view.requestedSelector, requestViewPolicy{}); err == nil && indexed != nil {
 		defer indexed.close()
 		ctx = withRequestView(ctx, indexed)
