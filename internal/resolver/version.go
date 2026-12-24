@@ -106,6 +106,8 @@ import (
 // interface, no longer lets a call bind to one of several same-named methods.
 // A method that the receiver type inherits binds to the nearest parent that
 // declares it.
+// A Go receiver assigned from a constructor has the type the constructor returns,
+// not the type its name suggests.
 const ResolutionSemanticsVersion = 28
 
 // resolverVersionDomain versions the ENCODING below, not the contract. Two
