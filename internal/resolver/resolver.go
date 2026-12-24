@@ -7080,20 +7080,22 @@ func (r *Resolver) resolveMethodCall(e *graph.Edge, methodName string, stats *Re
 		// Pass 1: same-directory + exact type match (highest confidence).
 		// When the extractor marked the receiver as the caller's own class
 		// (receiver_self: Python `self.helper()` / `cls.helper()`), the
-		// method in the caller's own file wins. Otherwise, where every file is its own
-		// module (Python, JS/TS), same-named classes in sibling files are
-		// different classes: when two or more files of the directory declare
-		// the method on that type name, the match is ambiguous and the call
-		// stays unresolved rather than binding to whichever came first. The
-		// caller's own file counts as one of them here, because the type
-		// name may have been written qualified (`beta.State`) and stamped
-		// bare. Other languages keep the first match: Go and C-family types
-		// legitimately spread one type's methods across the files of a
-		// directory (build-tag variants, header and source), and Rust impl
-		// blocks may sit in sibling files.
+		// method in the caller's own file wins. Otherwise, for a Python
+		// caller, same-named classes in sibling modules are different
+		// classes: when two or more modules of the directory declare the
+		// method on that type name, the match is ambiguous and the call
+		// stays unresolved rather than binding to whichever came first. A
+		// stub and its implementation (state.pyi, state.py) are one module.
+		// The caller's own module
+		// counts as one of them here, because the type name may have been
+		// written qualified (`beta.State`) and stamped bare. Other languages
+		// keep the first match: Go and C-family types legitimately spread
+		// one type's methods across the files of a directory (build-tag
+		// variants, header and source), and Rust impl blocks may sit in
+		// sibling files.
 		ownClass, _ := e.Meta["receiver_self"].(bool)
 		var dirMatch *graph.Node
-		dirFiles := map[string]bool{}
+		dirModules := map[string]bool{}
 		for _, c := range rawCandidates {
 			if c.Kind != graph.KindMethod ||
 				r.dirFor(c.FilePath) != callerDir ||
@@ -7102,16 +7104,16 @@ func (r *Resolver) resolveMethodCall(e *graph.Edge, methodName string, stats *Re
 			}
 			if ownClass && c.FilePath == e.FilePath {
 				dirMatch = c
-				dirFiles = map[string]bool{c.FilePath: true}
+				dirModules = map[string]bool{c.FilePath: true}
 				break
 			}
 			if dirMatch == nil {
 				dirMatch = c
 			}
-			dirFiles[c.FilePath] = true
+			dirModules[pythonModuleKey(c.FilePath)] = true
 		}
 		if dirMatch != nil {
-			if len(dirFiles) > 1 && (isPythonSourcePath(e.FilePath) || isJSTSPath(e.FilePath)) {
+			if len(dirModules) > 1 && isPythonSourcePath(e.FilePath) {
 				stats.Unresolved++
 				return
 			}

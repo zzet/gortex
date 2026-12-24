@@ -72,6 +72,29 @@ func TestResolveMethodCall_SameDirectoryTypedReceiver(t *testing.T) {
 			want:       "",
 		},
 		{
+			// A stub and its implementation are one module, so the
+			// call still binds rather than counting two declarations.
+			name:       "python stub and implementation count as one module",
+			lang:       "python",
+			files:      []string{"svc/state.py", "svc/state.pyi"},
+			callerFile: "svc/use.py",
+			want:       "svc/state.py::State.helper",
+		},
+		{
+			name:       "python stub pair plus a sibling module is ambiguous",
+			lang:       "python",
+			files:      []string{"svc/state.pyi", "svc/state.py", "svc/other.py"},
+			callerFile: "svc/use.py",
+			want:       "",
+		},
+		{
+			name:       "typescript keeps the first match",
+			lang:       "typescript",
+			files:      []string{"src/a.ts", "src/b.ts"},
+			callerFile: "src/main.ts",
+			want:       "src/a.ts::State.helper",
+		},
+		{
 			name:       "go build-tag variants keep the first match",
 			lang:       "go",
 			files:      []string{"pkg/state_linux.go", "pkg/state_windows.go"},
