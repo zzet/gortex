@@ -25,6 +25,7 @@ import (
 	"github.com/zzet/gortex/internal/parser"
 	"github.com/zzet/gortex/internal/parser/languages"
 	"github.com/zzet/gortex/internal/query"
+	"github.com/zzet/gortex/internal/resolver"
 	"github.com/zzet/gortex/internal/semantic"
 )
 
@@ -83,6 +84,8 @@ type warmupFailurePlan struct {
 	// catchupStep forces a full cross-repo catch-up after this step, without
 	// failing it.
 	catchupStep string
+	// refusedWrite makes the injected failure a refused store write.
+	refusedWrite bool
 }
 
 func runWarmupWithFailure(t *testing.T, plan warmupFailurePlan) *warmupFailureFixture {
@@ -95,6 +98,9 @@ func runWarmupWithFailure(t *testing.T, plan warmupFailurePlan) *warmupFailureFi
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, backend.Close()) })
 	g := &warmupResolveFailureStore{Store: backend, resolveErr: errors.New("injected resolve failure")}
+	if plan.refusedWrite {
+		g.resolveErr = resolver.ErrReindexWriteRefused
+	}
 	g.failScan.Store(plan.failBeforeReady)
 	cm, err := config.NewConfigManager(filepath.Join(dir, "config.yaml"))
 	require.NoError(t, err)
@@ -156,7 +162,8 @@ func (f *warmupFailureFixture) assertEnrichmentComplete(t *testing.T) {
 // failed master resolve is cleared only by a retry that reruns the master
 // resolve: the cross-repo pass that follows it in the warmup does not count.
 // A failure that outlasts every retry stays warmup_incomplete, with relations
-// still pending.
+// still pending. A refused store write is the exception: the warmup repeats that
+// pass once by itself, and only a second refusal leaves it incomplete.
 func TestWarmupCompletionAfterResolveFailure(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
@@ -165,6 +172,8 @@ func TestWarmupCompletionAfterResolveFailure(t *testing.T) {
 		// caughtUp: a later full catch-up in the warmup itself cleared it.
 		caughtUp bool
 		master   bool
+		// repeated: the warmup ran the failed pass a second time.
+		repeated bool
 	}{
 		{name: "success"},
 		{name: "before_ready", plan: warmupFailurePlan{failBeforeReady: true}, wantLog: "daemon: warmup resolve failed", master: true},
@@ -173,12 +182,21 @@ func TestWarmupCompletionAfterResolveFailure(t *testing.T) {
 		{name: "global_then_post_batch_catchup", plan: warmupFailurePlan{lateStep: "workspace_backfill_before_derived", catchupStep: "workspace_backfill_after_derived"}, wantLog: "daemon: warmup global resolve incomplete", caughtUp: true},
 		{name: "post_batch_resolve", plan: warmupFailurePlan{lateStep: "workspace_backfill_after_derived"}, wantLog: "daemon: warmup post-batch resolve incomplete"},
 		{name: "persistent", plan: warmupFailurePlan{lateStep: "workspace_backfill_after_derived", persistent: true}, wantLog: "daemon: warmup post-batch resolve incomplete"},
+		{name: "refused_write", plan: warmupFailurePlan{refusedWrite: true, failBeforeReady: true}, repeated: true},
+		{name: "refused_write_global_resolve", plan: warmupFailurePlan{refusedWrite: true, lateStep: "workspace_backfill_before_derived"}, repeated: true},
+		{name: "refused_write_persistent", plan: warmupFailurePlan{refusedWrite: true, lateStep: "workspace_backfill_after_derived", persistent: true}, wantLog: "daemon: warmup post-batch resolve incomplete", repeated: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := runWarmupWithFailure(t, tc.plan)
 			logs := f.logs
 			if tc.wantLog != "" {
 				require.Len(t, logs.FilterMessage(tc.wantLog).All(), 1, "the injected failure must reach the selected resolve pass")
+			}
+			repeats := logs.FilterMessage("daemon: the store refused a write of a startup resolve pass; repeating the pass").All()
+			if tc.repeated {
+				require.Len(t, repeats, 1, "a refused write is repeated once")
+			} else {
+				require.Empty(t, repeats, "only a refused write is repeated")
 			}
 			caughtUpLogs := logs.FilterMessage("daemon: full catch-up succeeded after an earlier startup resolve failure").All()
 			if tc.caughtUp {
