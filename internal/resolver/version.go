@@ -89,6 +89,9 @@ import (
 // their name.
 // Go argument links into another tracked repository's module resolve after their
 // source was replaced.
+// A bare name in a Go file no longer binds to a method: `append(ids, id)` is
+// the builtin, and a variable passed by name is the variable. Nor does it bind
+// to a function of another package but through a dot import.
 const ResolutionSemanticsVersion = 27
 
 // resolverVersionDomain versions the ENCODING below, not the contract. Two

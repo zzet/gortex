@@ -5,6 +5,7 @@ package indexer
 import (
 	"context"
 	"fmt"
+	"maps"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -244,4 +245,80 @@ func TestSaveKeepsCallsAcrossFolders(t *testing.T) {
 			})
 		})
 	}
+}
+
+// A bare Go name never means a method, nor a function of another package that is
+// not imported with a dot, whatever carries it: not in a whole index, nor after
+// saves of the caller, of the methods, or of a file that adds or takes away
+// some. `append` stays the builtin, for the call and for the values passed to it.
+func TestSavesKeepBareNamesInTheirPackage(t *testing.T) {
+	const use = "package use\n\nfunc Use(ids []int, id int) []int {\n\tids = append(ids, id)\n\tcount := len(ids)\n\tflush, Show := func(n int) {}, func(n int) {}\n\tflush(count)\n\tShow(count)\n\tshow(count)\n\treturn ids\n}\n\nfunc show(n int) {}\n"
+	methods := func(pkg, typ string) string {
+		text := "package " + pkg + "\n\ntype " + typ + " struct{}\n"
+		for _, method := range []string{"append(ids []int, id int)", "len(ids []int)", "count()", "flush(n int)"} {
+			text += "\nfunc (" + typ + ") " + method + " {}\n"
+		}
+		return text
+	}
+	const own = "\ntype own struct{}\n\nfunc (own) append(ids []int, id int) {}\n\nfunc (own) len(ids []int) {}\n"
+	const functions = "\nfunc append(ids []int, id int) {}\n\nfunc count() {}\n\nfunc flush(n int) {}\n\nfunc Show(n int) {}\n"
+	r := newLinkRepo(t, map[string]string{
+		"go.mod": "module example.test/app\n\ngo 1.24\n", "use/use.go": use,
+		"use/near.go": methods("use", "near"), "store/store.go": methods("store", "Far") + functions,
+		"dot/dot.go": "package dot\n\nimport . \"example.test/app/store\"\n\nfunc Use(count int) {\n\tShow(count)\n}\n",
+	})
+	for _, saved := range []map[string]string{
+		nil,
+		{"use/use.go": use + own},
+		{"use/near.go": methods("use", "near") + "\nfunc (near) more() {}\n"},
+		{"store/store.go": methods("store", "Far") + functions + "\nfunc (Far) more() {}\n"},
+		{"use/more.go": methods("use", "other")},
+		{"use/use.go": use, "use/near.go": ""},
+	} {
+		if saved != nil {
+			r.save(saved)
+		}
+		for _, e := range r.store.AllEdges() {
+			target, _, _ := strings.Cut(e.To, "#param:")
+			if n := r.store.GetNode(target); e.FilePath == "repo/use/use.go" && e.Line <= strings.Count(use, "\n") && n != nil &&
+				(n.Kind == graph.KindMethod || n.FilePath == "repo/store/store.go") {
+				t.Errorf("after saving %v, line %d: %s -%s-> %s", slices.Sorted(maps.Keys(saved)), e.Line, e.From, e.Kind, e.To)
+			}
+		}
+		r.requireEdge("repo/use/use.go::Use -calls-> repo::builtin::go::append")
+		r.requireEdge("repo/use/use.go::Use#param:id -arg_of-> repo::builtin::go::append")
+		r.requireEdge("repo/use/use.go::Use -calls-> repo/use/use.go::show")
+		r.requireEdge("repo/dot/dot.go::Use -calls-> repo/store/store.go::Show")
+		r.requireEdge("repo/dot/dot.go::Use#param:count -arg_of-> repo/store/store.go::Show#param:n")
+		r.requireFresh()
+	}
+}
+
+// The launch of a method, and the write of a member that has its name, follow
+// the method into another file as in a whole index.
+func TestSaveMovesTheLaunchOfAMethod(t *testing.T) {
+	const fill = "package shapes\n\nfunc (b *Box) Fill() {}\n"
+	r := newLinkRepo(t, map[string]string{
+		"go.mod": "module example.test/shapes\n\ngo 1.24\n", "box.go": linkType, "fill.go": fill,
+		"use.go": "package shapes\n\nfunc Use(b *Box, v *Other) {\n\tgo b.Fill()\n\tv.Fill = nil\n}\n",
+	})
+	r.requireEdge("repo/use.go::Use -spawns-> repo/fill.go::Box.Fill")
+	r.save(map[string]string{"fill.go": linkOther, "moved.go": fill})
+	r.requireEdge("repo/use.go::Use -spawns-> repo/moved.go::Box.Fill")
+	r.requireFresh()
+}
+
+// A method passed as a value follows the method into another file, though a
+// second type has a method of that name.
+func TestSaveMovesTheValueOfAMethod(t *testing.T) {
+	const fill = "package shapes\n\nfunc (b *Box) Fill() {}\n"
+	r := newLinkRepo(t, map[string]string{
+		"go.mod": "module example.test/shapes\n\ngo 1.24\n", "box.go": linkType, "fill.go": fill,
+		"a.go":   "package shapes\n\ntype Pot struct{}\n\nfunc (p *Pot) Fill() {}\n",
+		"use.go": "package shapes\n\ntype task struct{ run func() }\n\nfunc Use(b *Box) {\n\t_ = task{run: b.Fill}\n}\n",
+	})
+	r.requireEdge("repo/use.go::Use -references-> repo/fill.go::Box.Fill")
+	r.save(map[string]string{"fill.go": linkOther, "moved.go": fill})
+	r.requireEdge("repo/use.go::Use -references-> repo/moved.go::Box.Fill")
+	r.requireFresh()
 }

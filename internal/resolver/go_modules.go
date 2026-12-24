@@ -82,9 +82,7 @@ func (r *Resolver) pendingGoModuleExtern(e *graph.Edge) bool {
 		// An argument's source is a placeholder until it resolves, so it has no
 		// node to name the repository. Without one, the caller's own module
 		// would look like another repository's.
-		if prefix := graph.RepoPrefixOfID(e.FilePath); r.goModules[prefix] != "" {
-			caller = prefix
-		}
+		caller = r.recordingRepo(e)
 	}
 	ownModule := r.goModules[caller]
 	longest := r.goModulePaths.longest(importPath)
@@ -95,6 +93,16 @@ func (r *Resolver) pendingGoModuleExtern(e *graph.Edge) bool {
 		return false // the cold shadow already contains the caller's whole module
 	}
 	return longest != ""
+}
+
+// recordingRepo is the repository of the Go module whose file e was read from.
+// It is all there is when e's source names none, as an argument does that is
+// the result of a call into another module.
+func (r *Resolver) recordingRepo(e *graph.Edge) string {
+	if prefix := graph.RepoPrefixOfID(e.FilePath); r.goModules[prefix] != "" {
+		return prefix
+	}
+	return ""
 }
 
 func (r *Resolver) externWorkspaceEligible(e *graph.Edge, candidate *graph.Node, importPath string) bool {
