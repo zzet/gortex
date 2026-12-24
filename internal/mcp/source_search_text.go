@@ -100,14 +100,6 @@ func (o *sourceTextOutcome) evidence() map[string]any {
 	return evidence
 }
 
-func (o *sourceTextOutcome) dropCheckoutRows(reason string) *sourceTextOutcome {
-	o.matches = nil
-	o.verified = false
-	o.coverage = "partial"
-	o.partialReason = reason
-	return o
-}
-
 func (s *Server) handleSourceSearchText(ctx context.Context, req mcp.CallToolRequest, view *requestView, query string, useRegexp bool, limit, requestedLimit int, resolved ResolvedScope, pathFilter []string) (*mcp.CallToolResult, error) {
 	var expression *regexp.Regexp
 	if useRegexp {
