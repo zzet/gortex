@@ -41,23 +41,31 @@ import (
 // while one runs is remembered and served when it ends, with the tickets then
 // waiting. The coordinator's admission mutex guards both fields.
 type checkoutClosurePrep struct {
-	done    chan struct{} // nil while idle; one completion across all repeats
-	again   bool
-	settled bool // the latest request's writes are all on disk
+	done  chan struct{} // nil while idle; one completion across all repeats
+	again bool
+	// The latest request's bounds: its context, and whether all writes are on
+	// disk.
+	ctx     context.Context
+	settled bool
 }
 
 // prepareClosureForQueuedBuild prepares for a ticket's cycle about to queue for
 // the lane. With the lane free the build starts at once and lists for itself.
-func (c *CheckoutCoordinator) prepareClosureForQueuedBuild(lane ViewBuildGateStats) {
-	if lane.Active || lane.InteractiveQueued > 0 {
-		c.prepareClosureForWaitingBatches(true)
+// The cycle calls the returned function when it ends.
+func (c *CheckoutCoordinator) prepareClosureForQueuedBuild(lane ViewBuildGateStats) context.CancelFunc {
+	if !lane.Active && lane.InteractiveQueued == 0 {
+		return func() {}
 	}
+	build, end := context.WithCancel(c.lifetimeContext())
+	c.prepareClosureForWaitingBatches(build, true)
+	return end
 }
 
 // prepareClosureForWaitingBatches starts, or asks the running one to repeat,
-// the closure preparation for the files of the waiting tickets. A
-// closed coordinator starts nothing.
-func (c *CheckoutCoordinator) prepareClosureForWaitingBatches(settled bool) {
+// the closure preparation for the files of the waiting tickets. It ends with
+// ctx: the coordinator's lifetime while writes still land, and with settled the
+// cycle that queues for the lane. A closed coordinator starts nothing.
+func (c *CheckoutCoordinator) prepareClosureForWaitingBatches(ctx context.Context, settled bool) {
 	if c == nil || c.builder == nil || c.builder.Semantic == nil {
 		return
 	}
@@ -68,7 +76,7 @@ func (c *CheckoutCoordinator) prepareClosureForWaitingBatches(settled bool) {
 		c.mu.Unlock()
 		return
 	}
-	f.settled = settled
+	f.ctx, f.settled = ctx, settled
 	if f.done != nil {
 		f.again = true
 		c.mu.Unlock()
@@ -78,14 +86,14 @@ func (c *CheckoutCoordinator) prepareClosureForWaitingBatches(settled bool) {
 	c.mu.Unlock()
 	go func() {
 		for {
-			c.runClosurePreparation(lifetime, settled)
+			c.runClosurePreparation(ctx, settled)
 			c.mu.Lock()
-			settled = f.settled
+			ctx, settled = f.ctx, f.settled
 			again := f.again && !c.sourceMutationsClosing && lifetime.Err() == nil
 			f.again = false
 			if !again {
 				close(f.done)
-				f.done = nil
+				f.done, f.ctx = nil, nil
 				c.mu.Unlock()
 				return
 			}

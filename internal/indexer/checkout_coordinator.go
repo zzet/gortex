@@ -1582,7 +1582,7 @@ func (c *CheckoutCoordinator) deferByteDemandCycle() {
 	c.mu.Unlock()
 	viewmetrics.Count(viewmetrics.CoordinatorCycleTotal, viewmetrics.OutcomeDeferred)
 	viewmetrics.Count(viewmetrics.CheckoutByteHandoffTotal, viewmetrics.ByteHandoffDemandDeferred)
-	c.prepareClosureForWaitingBatches(false)
+	c.prepareClosureForWaitingBatches(c.lifetimeContext(), false)
 	if c.logger != nil {
 		c.logger.Debug("checkout coordinator: build deferred by active physical byte mutation demand",
 			zap.String("checkout", c.checkoutID), zap.String("reason", reason))
@@ -1759,7 +1759,7 @@ func (c *CheckoutCoordinator) cycle(ctx context.Context) (walPaused bool) {
 	laneQueued := time.Now()
 	laneBefore := c.gate.Stats()
 	if through != 0 {
-		c.prepareClosureForQueuedBuild(laneBefore)
+		defer c.prepareClosureForQueuedBuild(laneBefore)()
 	}
 	kind := "poll"
 	if through != 0 {

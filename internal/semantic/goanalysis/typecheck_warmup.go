@@ -227,12 +227,17 @@ type warmupRegistry struct {
 	loads    map[string]int
 	lastLoad map[string]time.Time
 	// demand holds the opportunistic listings by module directory, at most
-	// demandListingSlots of them running; demandTurn is closed when one ends.
+	// demandListingSlots of them running; demandTurn is closed when one ends or
+	// a kept result is gone.
 	// A slot is released by its owner after the Go command drains, not when
 	// preemption is requested.
 	demand     map[string]*demandListing
 	demandTurn chan struct{}
 	demandSeq  uint64
+	// kept holds the settled listings whose build has not started yet. They
+	// stay out of tcStates: its eviction drops checkouts no pass has touched
+	// first, which are the ones about to build.
+	kept map[string]*keptClosure
 	// relistCancel preempts the running export relist of a module
 	// directory (see typecheck_relist.go); relists tracks the running ones.
 	relistCancel map[string]context.CancelFunc

@@ -428,3 +428,66 @@ func TestSettledClosureListingsQueueForSlots(t *testing.T) {
 	require.Equal(t, map[string]int{demandClosureListed: slots + 1, demandClosureBusy: 1}, got)
 	require.Zero(t, reserved())
 }
+
+// Listings of checkouts whose builds still queue are kept, up to a bound, until
+// their pass takes them or their build ends. They create no checkout state, so
+// more queued checkouts than the cache holds don't push each other out.
+func TestSettledClosureListingsStayUntilTheirBuild(t *testing.T) {
+	p := newTestProvider(t)
+	t.Cleanup(func() { _ = p.Close() })
+	started, finish := blockedListings(p)
+	outcomes := make(chan string, maxDemandAhead+2)
+	kept := func() int {
+		p.warm.mu.Lock()
+		defer p.warm.mu.Unlock()
+		return len(p.warm.kept)
+	}
+	prepare := func() (string, context.CancelFunc) {
+		root := typecheckCacheFixture(t)
+		build, end := context.WithCancel(t.Context())
+		t.Cleanup(end)
+		go func() {
+			outcomes <- p.PrepareCheckoutClosure(semantic.WithSettledCheckoutSources(build), root, []string{filepath.Join(root, "helper", "helper.go")}, cachedScope)
+		}()
+		return root, end
+	}
+	var roots []string
+	var ends []context.CancelFunc
+	for range maxDemandAhead {
+		root, end := prepare()
+		roots, ends = append(roots, root), append(ends, end)
+		receive(t, started, "a listing")
+		finish <- struct{}{}
+		require.Equal(t, demandClosureListed, receive(t, outcomes, "the preparation"))
+	}
+	require.Equal(t, maxDemandAhead, kept())
+	require.Empty(t, p.tcStates)
+	require.Equal(t, demandClosureWarm, p.PrepareCheckoutClosure(semantic.WithSettledCheckoutSources(t.Context()), roots[0],
+		[]string{filepath.Join(roots[0], "helper", "helper.go")}, cachedScope))
+
+	pass := func(root string) *semantic.CompilerCacheStats {
+		result, err := p.EnrichRepoContext(semantic.WithCheckoutCompilerScope(t.Context(), cachedScope), helperHandle(), "", root, nil)
+		require.NoError(t, err)
+		require.NotNil(t, result.Compiler)
+		require.NotNil(t, result.Compiler.Cache)
+		return result.Compiler.Cache
+	}
+	next, _ := prepare()
+	select {
+	case <-started:
+		t.Fatal("listed further ahead than the bound")
+	case <-time.After(200 * time.Millisecond):
+	}
+	require.Zero(t, pass(roots[0]).ClosureMisses, "the pass takes its listing")
+	loadDir, _ := p.warmupEligible(next)
+	require.Equal(t, filepath.Clean(loadDir), receive(t, started, "the listing that waited for room"))
+	finish <- struct{}{}
+	require.Equal(t, demandClosureListed, receive(t, outcomes, "the preparation"))
+
+	ends[1]()
+	require.Eventually(t, func() bool { return kept() == maxDemandAhead-1 }, 20*time.Second, time.Millisecond)
+	finish <- struct{}{}
+	require.Equal(t, 1, pass(roots[1]).ClosureMisses, "its build ended before")
+	require.Zero(t, pass(roots[2]).ClosureMisses)
+	require.Zero(t, pass(next).ClosureMisses)
+}

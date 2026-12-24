@@ -1647,6 +1647,9 @@ func (p *Provider) loadCheckoutProgramCached(ctx context.Context, loadDir, diges
 			st.prepared = nil
 			st.mergeListing(ready.listing)
 		}
+		if ready := p.warm.takeKept(filepath.Clean(loadDir), digest); ready != nil {
+			st.mergeListing(ready.listing)
+		}
 		validateStart := time.Now()
 		check := st.checkRoots(plan.rootDirs, stats)
 		if check.bypass != "" {

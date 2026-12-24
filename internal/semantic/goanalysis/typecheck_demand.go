@@ -44,6 +44,22 @@ type preparedClosure struct {
 	roots   map[string]struct{}
 }
 
+func (c *preparedClosure) covers(dirs map[string]struct{}) bool {
+	for dir := range dirs {
+		if _, ok := c.roots[dir]; !ok {
+			return false
+		}
+	}
+	return true
+}
+
+// keptClosure is a settled listing that waits for its build's pass.
+type keptClosure struct {
+	preparedClosure
+	digest string
+	forget func() bool // stops the watch on the build's end
+}
+
 // demandListing is one opportunistic listing: queued until it gets a slot,
 // then running. The warm-up registry's mutex guards seq and running.
 type demandListing struct {
@@ -57,6 +73,11 @@ type demandListing struct {
 // maxDemandListings bounds the listings that run beside the build holding the
 // lane. Each is one go command that mostly reads the build cache.
 const maxDemandListings = 4
+
+// maxDemandAhead bounds the settled listings that run or wait for their build.
+// Builds take them in about the order they were listed, so a few are enough,
+// and the rest hold no memory while they queue.
+const maxDemandAhead = 8
 
 func demandListingSlots() int {
 	return max(1, min(maxDemandListings, runtime.GOMAXPROCS(0)/4))
@@ -89,10 +110,7 @@ func (r *warmupRegistry) startDemand(ctx context.Context, dir string, settled bo
 		cancel()
 		delete(r.demand, dir)
 		close(d.done)
-		if r.demandTurn != nil {
-			close(r.demandTurn)
-			r.demandTurn = nil
-		}
+		r.nextDemandLocked()
 	}
 	for !r.demandTurnLocked(d) {
 		if r.demandTurn == nil {
@@ -120,8 +138,17 @@ func (r *warmupRegistry) startDemand(ctx context.Context, dir string, settled bo
 	}
 }
 
-// demandTurnLocked reports whether d may run now: a slot is free and no
-// listing that arrived earlier still waits for one.
+// nextDemandLocked lets the queued listings check for their turn again.
+func (r *warmupRegistry) nextDemandLocked() {
+	if r.demandTurn != nil {
+		close(r.demandTurn)
+		r.demandTurn = nil
+	}
+}
+
+// demandTurnLocked reports whether d may run now: a slot is free, not too many
+// results wait for their build, and no listing that arrived earlier still
+// waits for a slot.
 func (r *warmupRegistry) demandTurnLocked(d *demandListing) bool {
 	running := 0
 	for _, other := range r.demand {
@@ -131,7 +158,56 @@ func (r *warmupRegistry) demandTurnLocked(d *demandListing) bool {
 			return false
 		}
 	}
-	return running < demandListingSlots()
+	return running < demandListingSlots() && running+len(r.kept) < maxDemandAhead
+}
+
+// keep holds a finished settled listing of dir until the pass takes it or its
+// build ends.
+func (r *warmupRegistry) keep(build context.Context, dir, digest string, closure preparedClosure) {
+	k := &keptClosure{preparedClosure: closure, digest: digest}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if old := r.kept[dir]; old != nil {
+		old.forget()
+	}
+	if r.kept == nil {
+		r.kept = map[string]*keptClosure{}
+	}
+	r.kept[dir] = k
+	k.forget = context.AfterFunc(build, func() {
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		if r.kept[dir] == k {
+			delete(r.kept, dir)
+			r.nextDemandLocked()
+		}
+	})
+}
+
+// takeKept removes and returns dir's kept listing, or nil when there is none
+// for these module manifests.
+func (r *warmupRegistry) takeKept(dir, digest string) *preparedClosure {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	k := r.kept[dir]
+	if k == nil {
+		return nil
+	}
+	k.forget()
+	delete(r.kept, dir)
+	r.nextDemandLocked()
+	if k.digest != digest {
+		return nil
+	}
+	return &k.preparedClosure
+}
+
+// keeps reports whether dir's kept listing covers the package directories.
+func (r *warmupRegistry) keeps(dir, digest string, dirs map[string]struct{}) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	k := r.kept[dir]
+	return k != nil && k.digest == digest && k.covers(dirs)
 }
 
 // joinDemand waits for dir's running listing of settled sources, so that a
@@ -200,52 +276,41 @@ func (p *Provider) PrepareCheckoutClosure(ctx context.Context, root string, file
 	if len(overlay[filepath.Join(loadDir, "go.mod")]) == 0 || !standaloneDemandModule(loadDir) {
 		return "ineligible_module"
 	}
-	st := p.preparationState(loadDir, digest)
-	if st == nil {
-		return demandClosureManifest
-	}
-	if !st.mu.TryLock() {
-		return demandClosureBusy
-	}
-	// Only inspect metadata here. Validating the files, or loading anything,
-	// under this lock would put preparation on the foreground critical path.
-	reason = "root_unlisted"
-	if len(st.meta) == 0 {
-		reason = "cold"
-	}
-	missing, untried := false, false
-	for dir := range plan.rootDirs {
-		if st.byDir[dir] != nil {
-			continue
+	build := semantic.SettledCheckoutSources(ctx)
+	var st *checkoutTypecheckState
+	if build == nil {
+		if st = p.preparationState(loadDir, digest); st == nil {
+			return demandClosureManifest
 		}
-		if st.prepared != nil {
-			if _, ok := st.prepared.roots[dir]; ok {
-				continue
-			}
+	} else {
+		// Many checkouts can queue at once. A state for each would push the
+		// others out of the bounded cache before their builds start.
+		p.tcMu.Lock()
+		st = p.tcStates[loadDir]
+		p.tcMu.Unlock()
+		if st != nil && st.digest != digest {
+			return demandClosureManifest
 		}
-		missing = true
-		if _, failed := st.unprepared[dir]; !failed {
-			untried = true
-			break
+		if p.warm.keeps(loadDir, digest, plan.rootDirs) {
+			return demandClosureWarm
 		}
 	}
-	if !missing {
-		st.mu.Unlock()
-		return demandClosureWarm
+	reason = "cold"
+	if st != nil {
+		var known string
+		if reason, known = st.unlistedRoots(plan.rootDirs); known != "" {
+			return known
+		}
 	}
-	if !untried {
-		st.mu.Unlock()
-		return demandClosureGaveUp
-	}
-	st.mu.Unlock()
-	settled := semantic.SettledCheckoutSources(ctx)
-	ctx, release := p.warm.startDemand(ctx, loadDir, settled)
+	ctx, release := p.warm.startDemand(ctx, loadDir, build != nil)
 	if release == nil {
 		return demandClosureBusy
 	}
 	defer release()
 	if !pinDemandRoots(ctx, plan.rootDirs, overlay) {
-		st.noteUnprepared(ctx, plan.rootDirs)
+		if st != nil {
+			st.noteUnprepared(ctx, plan.rootDirs)
+		}
 		return "ineligible_sources"
 	}
 	cfg := listingConfig(ctx, loadDir, nil)
@@ -255,15 +320,19 @@ func (p *Provider) PrepareCheckoutClosure(ctx context.Context, root string, file
 	listing, err := p.loadListing(cfg, plan.patterns)
 	outcome := demandClosureFailed
 	if err == nil && ctx.Err() == nil && listing.matchesSnapshot(plan.rootDirs, overlay) && goManifestDigest(loadDir) == digest {
+		closure := preparedClosure{listing: listing, roots: plan.rootDirs}
 		outcome = demandClosureBusy
-		if st.mu.TryLock() {
+		if build != nil {
+			p.warm.keep(build, loadDir, digest, closure)
+			outcome = demandClosureListed
+		} else if st.mu.TryLock() {
 			if ctx.Err() == nil {
-				st.prepared = &preparedClosure{listing: listing, roots: plan.rootDirs}
+				st.prepared = &closure
 				outcome = demandClosureListed
 			}
 			st.mu.Unlock()
 		}
-	} else {
+	} else if st != nil {
 		st.noteUnprepared(ctx, plan.rootDirs)
 	}
 	if p.logger != nil {
@@ -282,6 +351,40 @@ func (p *Provider) PrepareCheckoutClosure(ctx context.Context, root string, file
 		p.logger.Info("go-types: demand closure listing", fields...)
 	}
 	return outcome
+}
+
+// unlistedRoots returns the miss reason a pass over the package directories
+// would have, or why there is nothing to prepare for them (known).
+func (st *checkoutTypecheckState) unlistedRoots(dirs map[string]struct{}) (reason, known string) {
+	if !st.mu.TryLock() {
+		return "", demandClosureBusy
+	}
+	defer st.mu.Unlock()
+	// Only inspect metadata here. Validating the files, or loading anything,
+	// under this lock would put preparation on the foreground critical path.
+	reason = "root_unlisted"
+	if len(st.meta) == 0 {
+		reason = "cold"
+	}
+	missing := false
+	for dir := range dirs {
+		if st.byDir[dir] != nil {
+			continue
+		}
+		if st.prepared != nil {
+			if _, ok := st.prepared.roots[dir]; ok {
+				continue
+			}
+		}
+		missing = true
+		if _, failed := st.unprepared[dir]; !failed {
+			return reason, ""
+		}
+	}
+	if missing {
+		return reason, demandClosureGaveUp
+	}
+	return reason, demandClosureWarm
 }
 
 // noteUnprepared remembers a failed attempt until the next pass or another

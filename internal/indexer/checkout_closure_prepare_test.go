@@ -37,7 +37,7 @@ func (s *closurePrepSpy) PrepareCheckoutClosure(ctx context.Context, root string
 	s.calls = append(s.calls, append([]string(nil), files...))
 	s.prepRoots = append(s.prepRoots, root)
 	s.scopes = append(s.scopes, scope)
-	s.settled = append(s.settled, semantic.SettledCheckoutSources(ctx))
+	s.settled = append(s.settled, semantic.SettledCheckoutSources(ctx) != nil)
 	s.mu.Unlock()
 	select {
 	case s.started <- struct{}{}:
