@@ -13,7 +13,7 @@ func TestChainFoldRequestedShortStepsCommitAndPreservePayload(t *testing.T) {
 	ctx := t.Context()
 	chain := foldChain(t, store, 0)
 	reference := reservedGeneration(t, store, "reference")
-	_, err := store.FlattenGenerationChain(ctx, chain, reference)
+	_, err := store.FlattenGenerationChain(ctx, chain, reference, nil)
 	require.NoError(t, err)
 	target := reservedGeneration(t, store, "short-steps")
 	original := chainFoldStepTarget

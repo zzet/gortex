@@ -33,7 +33,9 @@ import (
 // generations' file masks: derivedDebt reads it off the routed chain
 // bottom-up, so a restart, an undo, a fold and a HEAD move follow from the
 // one rule. A view counts a deferred layer satisfied when a complete layer
-// above it covers its paths (graphview.followupSatisfied).
+// above it covers its paths (graphview.followupSatisfied). A fold drops the
+// rows of the layers that are satisfied within it; it has one row for all its
+// paths, so a debt still open on one of them becomes a debt on all of them.
 //
 // No edit waits for a follow-up: the follow-up takes the build lane at
 // background priority and yields to the checkout's foreground work
