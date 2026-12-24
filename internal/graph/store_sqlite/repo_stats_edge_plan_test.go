@@ -66,7 +66,7 @@ func TestRepoStatsExactEdgeCounts(t *testing.T) {
 	require.NoError(t, err)
 	require.Same(t, s.stmtAllRepoCountsEdges, s.repoEdgeCountsStmt(t.Context()))
 	fallbackPlan := sqliteExplainPlan(t, s.db, generationRepoStatsEdgesSQL, 0)
-	require.Contains(t, fallbackPlan, "SEARCH e USING INDEX edges_by_generation (view_gen=?)")
+	require.Contains(t, fallbackPlan, "SEARCH e USING COVERING INDEX edges_by_from_to (view_gen=?)")
 	require.Contains(t, fallbackPlan, "SEARCH n USING PRIMARY KEY (view_gen=? AND id=?)")
 	checkCounts()
 
