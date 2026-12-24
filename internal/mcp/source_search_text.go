@@ -66,6 +66,26 @@ type sourceTextOutcome struct {
 	rootResolved   string
 }
 
+func sourceSearchVerificationFailure(parent, phase context.Context, err error) (bool, error) {
+	if parentErr := parent.Err(); parentErr != nil {
+		return false, parentErr
+	}
+	if sourceSearchPhaseCutoff(parent, phase, err) ||
+		(phase != nil && phase.Err() != nil && (errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded))) {
+		return true, nil
+	}
+	if errors.Is(err, indexer.ErrSourceSearchBudget) {
+		return false, err
+	}
+	if sourceSearchMovedError(err) {
+		return false, errSourceSnapshotMoved
+	}
+	if errors.Is(err, graphview.ErrCheckoutInaccessible) {
+		return false, err
+	}
+	return false, fmt.Errorf("source search verification: %w", err)
+}
+
 func (o *sourceTextOutcome) evidence() map[string]any {
 	evidence := map[string]any{
 		"verified":        o.verified,
@@ -475,6 +495,7 @@ func (s *Server) sourceSearchTextAttemptWithRoot(parent, scanCtx, finalizeCtx co
 	scratch := make([]byte, sourceSearchVerifyScratch)
 	preverifiedMatches := make([]enrichedTextMatch, 0, totalMatches)
 	preverifiedAny := false
+	admission := domain.idx.NewSourceSearchAdmission(root.canonical, domain.allow, domain.allowDir, s.sourceSearchPatterns(view))
 	for i := range scannedFiles {
 		file := &scannedFiles[i]
 		if len(file.rows) == 0 {
@@ -492,7 +513,7 @@ func (s *Server) sourceSearchTextAttemptWithRoot(parent, scanCtx, finalizeCtx co
 		admitted := true
 		if !file.overlay {
 			var err error
-			admitted, err = domain.idx.AdmitCurrentSourceSearchFile(finalizeCtx, root.canonical, file.path, domain.allow, domain.allowDir, s.sourceSearchPatterns(view))
+			admitted, err = admission.Admit(finalizeCtx, file.path)
 			if err != nil {
 				if perr := parent.Err(); perr != nil {
 					return nil, perr
@@ -507,16 +528,13 @@ func (s *Server) sourceSearchTextAttemptWithRoot(parent, scanCtx, finalizeCtx co
 			continue
 		}
 		if err := s.verifyScannedTextFile(parent, finalizeCtx, root, file, scratch); err != nil {
-			if perr := parent.Err(); perr != nil {
-				return nil, perr
+			interrupted, failure := sourceSearchVerificationFailure(parent, finalizeCtx, err)
+			if failure != nil {
+				return nil, failure
 			}
-			if sourceSearchPhaseCutoff(parent, finalizeCtx, err) {
+			if interrupted {
 				break
 			}
-			if sourceSearchMovedError(err) {
-				return nil, errSourceSnapshotMoved
-			}
-			return nil, fmt.Errorf("source search verification: %w", err)
 		}
 		file.verified = true
 		preverifiedAny = true
@@ -579,25 +597,23 @@ func (s *Server) sourceSearchTextAttemptWithRoot(parent, scanCtx, finalizeCtx co
 		if len(file.rows) == 0 {
 			continue
 		}
+		if file.verified {
+			// The second inventory confirms path and size; the pre-walk read
+			// confirms content, so already verified hits need no second read.
+			verifiedAny = true
+			verifiedMatches = append(verifiedMatches, file.rows...)
+			continue
+		}
 		verifyErr := s.verifyScannedTextFile(parent, finalizeCtx, root, file, scratch)
 		if verifyErr != nil {
-			if perr := parent.Err(); perr != nil {
-				return nil, perr
+			interrupted, failure := sourceSearchVerificationFailure(parent, finalizeCtx, verifyErr)
+			if failure != nil {
+				return nil, failure
 			}
-			if sourceSearchPhaseCutoff(parent, finalizeCtx, verifyErr) || (finalizeCtx.Err() != nil && (errors.Is(verifyErr, context.Canceled) || errors.Is(verifyErr, context.DeadlineExceeded))) {
+			if interrupted {
 				hitVerifyInterrupted = true
 				break
 			}
-			if errors.Is(verifyErr, indexer.ErrSourceSearchBudget) {
-				return nil, verifyErr
-			}
-			if sourceSearchMovedError(verifyErr) {
-				return nil, errSourceSnapshotMoved
-			}
-			if errors.Is(verifyErr, graphview.ErrCheckoutInaccessible) {
-				return nil, verifyErr
-			}
-			return nil, fmt.Errorf("source search verification: %w", verifyErr)
 		}
 		file.verified = true
 		verifiedAny = true
@@ -632,23 +648,14 @@ func (s *Server) sourceSearchTextAttemptWithRoot(parent, scanCtx, finalizeCtx co
 		}
 		verifyErr := s.verifyScannedTextFile(parent, finalizeCtx, root, file, scratch)
 		if verifyErr != nil {
-			if perr := parent.Err(); perr != nil {
-				return nil, perr
+			interrupted, failure := sourceSearchVerificationFailure(parent, finalizeCtx, verifyErr)
+			if failure != nil {
+				return nil, failure
 			}
-			if sourceSearchPhaseCutoff(parent, finalizeCtx, verifyErr) || (finalizeCtx.Err() != nil && (errors.Is(verifyErr, context.Canceled) || errors.Is(verifyErr, context.DeadlineExceeded))) {
+			if interrupted {
 				nonHitInterrupted = true
 				break
 			}
-			if errors.Is(verifyErr, indexer.ErrSourceSearchBudget) {
-				return nil, verifyErr
-			}
-			if sourceSearchMovedError(verifyErr) {
-				return nil, errSourceSnapshotMoved
-			}
-			if errors.Is(verifyErr, graphview.ErrCheckoutInaccessible) {
-				return nil, verifyErr
-			}
-			return nil, fmt.Errorf("source search verification: %w", verifyErr)
 		}
 		file.verified = true
 		verifiedAny = true

@@ -122,27 +122,54 @@ func (idx *Indexer) CurrentSourceSearchFileEntries(ctx context.Context, root str
 	return files, err
 }
 
-// AdmitCurrentSourceSearchFile applies the disk corpus policy to one
-// already-scoped file. It is the per-file equivalent of
-// CurrentSourceSearchFileEntries: it includes hierarchical ignore files,
-// symlink confinement, size/content admission and untracked asset rules.
-func (idx *Indexer) AdmitCurrentSourceSearchFile(ctx context.Context, root, rel string, allow, allowDir func(string) bool, patterns []string) (bool, error) {
+// SourceSearchAdmission applies the disk corpus policy to individual source
+// search candidates while reusing the walk's matchers and admission gates.
+type SourceSearchAdmission struct {
+	idx            *Indexer
+	root           string
+	allow          func(string) bool
+	allowDir       func(string) bool
+	matcher        *excludes.Matcher
+	ignores        *excludes.Hierarchical
+	content        *contentAdmissionGate
+	untracked      *untrackedAssetGate
+	untrackedReady bool
+}
+
+// NewSourceSearchAdmission creates a reusable per-file admission check with
+// the same rules as CurrentSourceSearchFileEntries.
+func (idx *Indexer) NewSourceSearchAdmission(root string, allow, allowDir func(string) bool, patterns []string) *SourceSearchAdmission {
+	return &SourceSearchAdmission{
+		idx:      idx,
+		root:     root,
+		allow:    allow,
+		allowDir: allowDir,
+		matcher:  idx.sourceSearchMatcher(patterns),
+		ignores: excludes.NewHierarchicalWithDiagnostics(root, dirIgnoreFiles, func(dir string, m *excludes.Matcher) {
+			idx.warnExcludedNegationsAt(m, dir)
+		}),
+		content: idx.newContentAdmissionGate(),
+	}
+}
+
+// Admit applies the indexer's source-search corpus policy to one relative file.
+func (a *SourceSearchAdmission) Admit(ctx context.Context, rel string) (bool, error) {
 	if err := ctx.Err(); err != nil {
 		return false, err
 	}
 	relPath := filepath.FromSlash(rel)
-	if !filepath.IsLocal(relPath) {
+	if relPath == "" || relPath == "." || !filepath.IsLocal(relPath) {
 		return false, nil
 	}
 	rel = filepath.ToSlash(filepath.Clean(relPath))
-	if allow != nil && !allow(rel) {
+	if a.allow != nil && !a.allow(rel) {
 		return false, nil
 	}
-	abs := filepath.Join(root, filepath.FromSlash(rel))
+	abs := filepath.Join(a.root, filepath.FromSlash(rel))
 
 	dirRel := filepath.Dir(filepath.FromSlash(rel))
 	for dirRel != "." {
-		if allowDir != nil && !allowDir(filepath.ToSlash(dirRel)) {
+		if a.allowDir != nil && !a.allowDir(filepath.ToSlash(dirRel)) {
 			return false, nil
 		}
 		parent := filepath.Dir(dirRel)
@@ -152,14 +179,10 @@ func (idx *Indexer) AdmitCurrentSourceSearchFile(ctx context.Context, root, rel 
 		dirRel = parent
 	}
 
-	matcher := idx.sourceSearchMatcher(patterns)
-	ignores := excludes.NewHierarchicalWithDiagnostics(root, dirIgnoreFiles, func(dir string, m *excludes.Matcher) {
-		idx.warnExcludedNegationsAt(m, dir)
-	})
-	if sourceSearchExcluded(matcher, ignores, root, abs, false) {
+	if sourceSearchExcluded(a.matcher, a.ignores, a.root, abs, false) {
 		return false, nil
 	}
-	if pathguard.SymlinkEscapes(abs, root) {
+	if pathguard.SymlinkEscapes(abs, a.root) {
 		return false, nil
 	}
 	info, err := os.Stat(abs)
@@ -173,17 +196,19 @@ func (idx *Indexer) AdmitCurrentSourceSearchFile(ctx context.Context, root, rel 
 		return false, nil
 	}
 
-	adm := idx.admitUnexcludedWalkFile(abs, info.Size())
+	adm := a.idx.admitUnexcludedWalkFile(abs, info.Size())
 	if !adm.admit {
 		return false, nil
 	}
-	if content := idx.newContentAdmissionGate(); content != nil {
-		if _, skip := content.skip(adm.lang, info.Size()); skip {
-			return false, nil
-		}
+	if _, skip := a.content.skip(adm.lang, info.Size()); skip {
+		return false, nil
 	}
-	if untracked := idx.newUntrackedAssetGate(ctx, root); untracked != nil {
-		if _, skip := untracked.skip(adm.lang, abs); skip {
+	if a.content != nil && a.content.classes[adm.lang] != "" && !a.untrackedReady {
+		a.untracked = a.idx.newUntrackedAssetGate(ctx, a.root)
+		a.untrackedReady = true
+	}
+	if a.untracked != nil {
+		if _, skip := a.untracked.skip(adm.lang, abs); skip {
 			return false, nil
 		}
 	}

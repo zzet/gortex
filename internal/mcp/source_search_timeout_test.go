@@ -274,6 +274,33 @@ func TestSourceSearchTimeoutBoundaryInterruptions(t *testing.T) {
 		require.Contains(t, got["partial_note"], "does not establish absence")
 	})
 
+	t.Run("root ignore excludes hit", func(t *testing.T) {
+		srv, root := setupTestServer(t)
+		require.NoError(t, os.Remove(filepath.Join(root, "main.go")))
+		writeFiles(t, root, map[string]string{"a.go": "package a\n// needle alpha\n"})
+		ignored := false
+		hook := func(stage sourceSearchStage, target string) error {
+			switch stage {
+			case sourceSearchStageBeforeFileAdmission:
+				if target == "a.go" && !ignored {
+					ignored = true
+					require.NoError(t, os.WriteFile(filepath.Join(root, ".ignore"), []byte("a.go\n"), 0o644))
+				}
+			case sourceSearchStageBeforeSecondInventory:
+				return errSourceSearchCutoff
+			}
+			return nil
+		}
+		ctx := withSourceSearchHook(sourceSearchTextContext(root), hook)
+		res, err := callSourceSearchText(t, srv, ctx, map[string]any{"query": "needle", "format": "json"})
+		require.NoError(t, err)
+		require.False(t, res.IsError, viewResultText(t, res))
+		got := resultJSON(t, res)
+		require.True(t, ignored)
+		require.Empty(t, got["matches"])
+		require.Contains(t, got["partial_note"], "does not establish absence")
+	})
+
 	t.Run("hit verification prefix", func(t *testing.T) {
 		srv, root := setupTestServer(t)
 		writeFiles(t, root, map[string]string{
