@@ -215,6 +215,11 @@ func perSaveRestoreCases(t *testing.T) []perSaveRestoreCase {
 		perSaveRestoreCase{name: "bodies_and_rebound_caller", files: sheet, edits: map[string]string{
 			"shape/shape.go": body, "web/sheet.ts": sheetBody,
 		}, unset: declarations | DerivedInvalidatesImports | runtime, extra: "web/draw.ts", quiet: true, doors: []string{"standalone", "multi"}},
+		perSaveRestoreCase{name: "body_behind_module_import", files: map[string]string{
+			"web/sheet.ts": sheet["web/sheet.ts"],
+			"web/space.ts": "import * as sheet from './sheet'\nexport function space(): number { return sheet.area() }\n",
+		}, edits: map[string]string{"web/sheet.ts": sheetBody},
+			unset: declarations | DerivedInvalidatesImports | runtime, quiet: true, doors: []string{"standalone", "multi"}},
 		perSaveRestoreCase{name: "parent_bodies_and_rebound_caller", edits: map[string]string{
 			"shape/base.go": parent, "web/root.ts": root, "web/api.ts": "export function alpha(n: number) { return 1 }\n",
 		}, unset: runtime, extra: "web/page.ts"},
