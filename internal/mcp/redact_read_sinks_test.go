@@ -13,6 +13,7 @@ import (
 
 	mcplib "github.com/mark3labs/mcp-go/mcp"
 	"github.com/stretchr/testify/require"
+	"github.com/zeebo/blake3"
 	"go.uber.org/zap"
 
 	"github.com/zzet/gortex/internal/astquery"
@@ -204,11 +205,27 @@ func TestReadSinksWithholdConfigSecrets(t *testing.T) {
 		right, wrong := pair[0], pair[1]
 		require.Equal(t, stripQuery(call("find_declaration", wrong)), stripQuery(call("find_declaration", right)), "find_declaration %s", label)
 	}
-	// search_ast predicates run over raw source: a match on a redacted line
-	// is withheld before the limit and the total.
-	filter := srv.astRedactionFilter(ctx, []astquery.Target{{AbsPath: filepath.Join(dir, ".env"), GraphPath: ".env"}})
-	require.False(t, filter(&astquery.Match{File: ".env", Line: 1, EndLine: 1}), "a match on the redacted line is withheld")
-	require.True(t, filter(&astquery.Match{File: ".env", Line: 2, EndLine: 2}), "a match on a clean line is kept")
+	// Only the already-redacted fixture line is suppressed. A safe anchor
+	// also needs every captured span to be safe.
+	targets := []astquery.Target{{AbsPath: filepath.Join(dir, ".env"), GraphPath: ".env"}}
+	hash := blake3.Sum256([]byte(files[".env"]))
+	filter := srv.astRedactionFilter(ctx, targets)
+	clean := astquery.Match{File: ".env", Line: 2, EndLine: 2, SourceHash: hash}
+	require.True(t, filter(&clean), "a match on a clean line is kept")
+	sensitive := astquery.Match{File: ".env", Line: 1, EndLine: 1, SourceHash: hash, Text: "inert matched snippet"}
+	require.False(t, filter(&sensitive), "a match on the redacted line is withheld")
+	withCapture := clean
+	withCapture.CaptureSpans = []astquery.LineSpan{{Start: 1, End: 1}, {Start: 2, End: 2}}
+	require.False(t, filter(&withCapture), "all non-anchor capture spans must be safe")
+	stale := clean
+	stale.SourceHash = blake3.Sum256([]byte("unrelated synthetic bytes"))
+	require.False(t, filter(&stale), "a different source version cannot authorize disclosure")
+
+	findingText := srv.astFindingText(ctx, targets)
+	require.Equal(t, "«redacted»", findingText(sensitive), "a finding keeps its row without sensitive source")
+	clean.Text = "inert matched snippet"
+	require.Equal(t, clean.Text, findingText(clean))
+	require.Equal(t, "«redacted»", findingText(stale), "unbound source is withheld")
 	// .env now holds env-var contract nodes, so the file can appear in fuzzy
 	// results; a right and a wrong guess at the value must return the same rows.
 	symbolRows := func(q string) string {

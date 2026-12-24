@@ -220,6 +220,15 @@ func (g *sqliteWriteGate) Unlock() {
 	}
 }
 
+// WriterTurns counts the completed holds of the store's write gate. Two equal
+// samples mean that no writer finished in between.
+func (s *Store) WriterTurns() int64 {
+	if s.coreless() {
+		return 0
+	}
+	return s.writeMu.holds.Load()
+}
+
 // HoldWriteGate takes the store's mutation gate and returns the release.
 //
 // It is the exclusive-writer window in its own right, the way ResolveMutex is

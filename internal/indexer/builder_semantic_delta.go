@@ -104,9 +104,9 @@ func builderWildcardReExportsMoved(fileNode *graph.Node, baseOut []*graph.Edge, 
 
 // storedExtractionIdentities is an extraction as a graph store holds it: one
 // node per id and one edge per logical edge identity (from, to, kind, file,
-// line), the later write replacing the earlier one, which is what both the
-// SQLite store and the in-memory graph do on a re-add. The target-side shapes
-// must be computed from that, because the layer-below shapes they are compared
+// line). The later one is kept, as the in-memory graph does; the SQLite store
+// keeps the first edge, so nothing compared may depend on what tells two such
+// edges apart. The target-side shapes must be computed from that, because the layer-below shapes they are compared
 // with were: an extraction that emits two edges with one identity — the two
 // `returns string` edges of `(ref, commit string, err error)`, both on the
 // signature's line — or two nodes with one id would otherwise differ from the
@@ -182,6 +182,9 @@ func symbolShapeAdjacencyFromExtraction(
 type builderSemanticSeeds struct {
 	all     []string
 	reverse []string
+	// goMod is the edit of the root go.mod, nil when the change set has none
+	// or it cannot be compared.
+	goMod *goModDelta
 }
 
 // builderSemanticSeedNodeIDs returns every seed identity for forward closure
@@ -189,7 +192,8 @@ type builderSemanticSeeds struct {
 // re-derived. A complete target extraction may suppress reverse fanout only for
 // old referenceable symbols whose stable key, kind, and public shape are
 // unchanged. Deleted paths and every incomplete or unshapeable case retain the
-// old full-fanout behavior.
+// old full-fanout behavior, except the root go.mod, whose nodes are judged by
+// the requirements its edit changes (goModDelta).
 func builderSemanticSeedNodeIDs(
 	ctx context.Context,
 	req BuildRequest,
@@ -230,6 +234,11 @@ func builderSemanticSeedNodeIDs(
 	}
 
 	adj, err := builderLoadSymbolShapeAdjacency(ctx, req.Base, shapeNodes, allNodes)
+	if err != nil {
+		return builderSemanticSeeds{}, err
+	}
+
+	goMod, err := readGoModDelta(ctx, req)
 	if err != nil {
 		return builderSemanticSeeds{}, err
 	}
@@ -276,6 +285,9 @@ func builderSemanticSeedNodeIDs(
 				// declaration reaches its referrers through its own node).
 				continue
 			}
+			if goMod.unmoved(req.RepoPrefix, node) {
+				continue
+			}
 			if conservative || node.Name == "" || !graph.IsReferenceableSymbol(node.Kind) {
 				reverse = append(reverse, node.ID)
 				continue
@@ -287,7 +299,7 @@ func builderSemanticSeedNodeIDs(
 	}
 	sort.Strings(all)
 	sort.Strings(reverse)
-	return builderSemanticSeeds{all: all, reverse: reverse}, nil
+	return builderSemanticSeeds{all: all, reverse: reverse, goMod: goMod}, nil
 }
 
 func builderLoadSymbolShapeAdjacency(

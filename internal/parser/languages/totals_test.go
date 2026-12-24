@@ -17,7 +17,7 @@ func TestRegisterAll_Count(t *testing.T) {
 	RegisterAll(reg)
 
 	langs := reg.SupportedLanguages()
-	assert.GreaterOrEqual(t, len(langs), 200,
-		"language count regressed: got %d, want >= 200", len(langs))
+	assert.GreaterOrEqual(t, len(langs), 276,
+		"language count regressed: got %d, want >= 276", len(langs))
 	t.Logf("RegisterAll registered %d languages", len(langs))
 }

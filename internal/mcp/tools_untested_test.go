@@ -239,3 +239,55 @@ func TestGetUntestedSymbols_ClassifiesTestCodeLikeTheIndexer(t *testing.T) {
 		})
 	}
 }
+
+// The issue's reproduction: stdlib symbols the external-call pass mints for
+// the calls in lib.go are not first-party code, so they are neither listed
+// nor counted, and coverage_ratio covers only the repository's functions.
+func TestGetUntestedSymbols_SkipsExternalSymbols(t *testing.T) {
+	dir := t.TempDir()
+	write := func(name, body string) {
+		require.NoError(t, os.WriteFile(filepath.Join(dir, name), []byte(body), 0o644))
+	}
+	write("go.mod", "module example.com/lib\n\ngo 1.22\n")
+	write("lib.go", `package lib
+
+import (
+	"fmt"
+	"strings"
+)
+
+func Covered() int { return 42 }
+
+func Uncovered() { fmt.Println(strings.ToUpper("x")) }
+`)
+	write("lib_test.go", `package lib
+
+import "testing"
+
+func TestCovered(t *testing.T) { _ = Covered() }
+`)
+	g := graph.New()
+	idx := indexer.New(g, testRegistry(), config.Default().Index, zap.NewNop())
+	_, err := idx.Index(dir)
+	require.NoError(t, err)
+	srv := NewServer(query.NewEngine(g), g, idx, nil, zap.NewNop(), nil)
+	srv.RunAnalysis()
+
+	externals := 0
+	for _, n := range g.AllNodes() {
+		if n.Kind == graph.KindFunction && graph.IsExternalOrStub(n) {
+			externals++
+		}
+	}
+	require.Positive(t, externals, "the fixture must produce external symbols for this test to mean anything")
+
+	resp := decodeUntested(t, callTool(t, srv, "get_untested_symbols", nil))
+	var names []string
+	for _, e := range resp.Untested {
+		names = append(names, e.Name)
+	}
+	assert.Equal(t, []string{"Uncovered"}, names)
+	assert.Equal(t, 2, resp.TotalCandidates)
+	assert.Equal(t, 1, resp.TotalUncovered)
+	assert.InDelta(t, 0.5, resp.CoverageRatio, 1e-9)
+}

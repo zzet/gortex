@@ -571,11 +571,13 @@ func truncatedClosureProducers(handle *store_sqlite.Store) bool {
 }
 
 // truncatedClosureRow reports whether row is a resolution or incoming-edge
-// producer declared incomplete, the row a truncated closure leaves.
+// producer declared incomplete, the row a truncated closure leaves. A row
+// marked because the tree lacks an extended config is not one: its closure is
+// whole, and a rebuild would leave the same row.
 func truncatedClosureRow(row store_sqlite.ProducerCompleteness) bool {
 	switch row.Producer {
 	case string(graphview.CapResolutionLocal), string(graphview.CapIncomingEdges):
-		return row.State == store_sqlite.ProducerStateIncomplete
+		return row.State == store_sqlite.ProducerStateIncomplete && !wholeForItsTree(row)
 	}
 	return false
 }

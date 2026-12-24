@@ -1,6 +1,7 @@
 package resolver
 
 import (
+	"fmt"
 	"iter"
 	"testing"
 
@@ -30,7 +31,10 @@ func wireImport(g graph.Store, callerFile, targetRepo, targetFile string) {
 	})
 }
 
-func TestCrossRepoResolveAll_SameRepoPreferred(t *testing.T) {
+// The main resolver owns every match inside a repository. A call it left
+// unresolved although its own repository has the name stays unresolved: the
+// first same-named candidate is a guess, in the own repository and in another.
+func TestCrossRepoResolveAll_SameRepoNameStaysUnresolved(t *testing.T) {
 	g := graph.New()
 
 	// Repo A: caller and a target function.
@@ -39,6 +43,7 @@ func TestCrossRepoResolveAll_SameRepoPreferred(t *testing.T) {
 
 	// Repo B: same-named function.
 	g.AddNode(&graph.Node{ID: "repoB/lib/c.go::Helper", Kind: graph.KindFunction, Name: "Helper", FilePath: "repoB/lib/c.go", Language: "go", RepoPrefix: "repoB"})
+	wireImport(g, "repoA/pkg/a.go", "repoB", "repoB/lib/c.go")
 
 	edge := &graph.Edge{From: "repoA/pkg/a.go::Caller", To: "unresolved::Helper", Kind: graph.EdgeCalls, FilePath: "repoA/pkg/a.go", Line: 5}
 	g.AddEdge(edge)
@@ -46,9 +51,9 @@ func TestCrossRepoResolveAll_SameRepoPreferred(t *testing.T) {
 	cr := NewCrossRepo(g)
 	stats := cr.ResolveAll()
 
-	assert.Equal(t, 1, stats.Resolved)
+	assert.Equal(t, 0, stats.Resolved)
 	assert.Equal(t, 0, stats.CrossRepoEdges)
-	assert.Equal(t, "repoA/pkg/b.go::Helper", edge.To)
+	assert.Equal(t, "unresolved::Helper", edge.To)
 	assert.False(t, edge.CrossRepo)
 }
 
@@ -224,6 +229,112 @@ func TestCrossRepoResolveAll_ImportQualNameLeavesEquivalentForeignCandidatesUnre
 	}
 }
 
+// The method form: one same-named method in the caller's repository is as much
+// a verdict of the main resolver as several, and so is a same-named function.
+func TestCrossRepoResolveAll_SameRepoMethodNameStaysUnresolved(t *testing.T) {
+	for name, own := range map[string][]*graph.Node{
+		"one method": {
+			{ID: "repoA/x/x.go::X.Start", Kind: graph.KindMethod, Name: "Start", FilePath: "repoA/x/x.go", Language: "go", RepoPrefix: "repoA"},
+		},
+		"several methods": {
+			{ID: "repoA/x/x.go::X.Start", Kind: graph.KindMethod, Name: "Start", FilePath: "repoA/x/x.go", Language: "go", RepoPrefix: "repoA"},
+			{ID: "repoA/pkg/y.go::Y.Start", Kind: graph.KindMethod, Name: "Start", FilePath: "repoA/pkg/y.go", Language: "go", RepoPrefix: "repoA"},
+		},
+		"function": {
+			{ID: "repoA/x/x.go::Start", Kind: graph.KindFunction, Name: "Start", FilePath: "repoA/x/x.go", Language: "go", RepoPrefix: "repoA"},
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			g := graph.New()
+			g.AddNode(&graph.Node{ID: "repoA/pkg/a.go::Caller", Kind: graph.KindFunction, Name: "Caller", FilePath: "repoA/pkg/a.go", Language: "go", RepoPrefix: "repoA"})
+			for _, n := range own {
+				g.AddNode(n)
+			}
+			g.AddNode(&graph.Node{ID: "repoB/lib/b.go::Start", Kind: graph.KindFunction, Name: "Start", FilePath: "repoB/lib/b.go", Language: "go", RepoPrefix: "repoB"})
+			wireImport(g, "repoA/pkg/a.go", "repoB", "repoB/lib/b.go")
+			edge := &graph.Edge{From: "repoA/pkg/a.go::Caller", To: "unresolved::*.Start", Kind: graph.EdgeCalls, FilePath: "repoA/pkg/a.go", Line: 10}
+			g.AddEdge(edge)
+
+			stats := NewCrossRepo(g).ResolveAll()
+			assert.Equal(t, 0, stats.Resolved)
+			assert.Equal(t, "unresolved::*.Start", edge.To)
+			assert.Empty(t, edge.Origin)
+		})
+	}
+}
+
+// A call by name into a folder the caller's file imports nothing from. The main
+// resolver leaves it open. Where an import, the package or the receiver's type
+// names the declaration, it stays open here too. In the other languages the
+// only declaration of the name gets the link, and of two neither does.
+func TestCrossRepoResolveAll_OnlyDeclarationGetsItsLink(t *testing.T) {
+	for _, tc := range []struct {
+		name, lang, ext, call string
+		kind                  graph.NodeKind
+		receiver              string
+		linked                bool
+	}{
+		{"razor member call", "razor", ".razor", "*.Refresh", graph.KindMethod, "", true},
+		{"razor inherited method", "razor", ".razor", "Refresh", graph.KindMethod, "", true},
+		{"swift member call", "swift", ".swift", "*.Refresh", graph.KindMethod, "", true},
+		{"c function", "c", ".c", "Refresh", graph.KindFunction, "", true},
+		{"python member call", "python", ".py", "*.Refresh", graph.KindMethod, "", true},
+		// Kotlin and PHP write a call without a receiver like a member call.
+		{"kotlin function", "kotlin", ".kt", "*.Refresh", graph.KindFunction, "", true},
+		{"php function", "php", ".php", "*.Refresh", graph.KindFunction, "", true},
+		{"kotlin member call on an outside type", "kotlin", ".kt", "*.Refresh", graph.KindMethod, "Logger", false},
+		{"python function named like a method", "python", ".py", "Refresh", graph.KindMethod, "", false},
+		{"typescript member call", "typescript", ".ts", "*.Refresh", graph.KindMethod, "", false},
+		{"go function", "go", ".go", "Refresh", graph.KindFunction, "", false},
+	} {
+		for _, folders := range [][]string{{"store"}, {"store", "more"}} {
+			t.Run(fmt.Sprintf("%s/%d", tc.name, len(folders)), func(t *testing.T) {
+				g := graph.New()
+				add := func(folder, name string, kind graph.NodeKind, meta map[string]any) string {
+					file := "repo/" + folder + "/" + folder + tc.ext
+					g.AddNode(&graph.Node{ID: file, Kind: graph.KindFile, Name: folder + tc.ext, FilePath: file, Language: tc.lang, RepoPrefix: "repo"})
+					id := file + "::" + name
+					g.AddNode(&graph.Node{ID: id, Kind: kind, Name: name, FilePath: file, Language: tc.lang, RepoPrefix: "repo", Meta: meta})
+					return id
+				}
+				caller := add("ui", "Use", graph.KindFunction, nil)
+				if tc.lang == "c" {
+					// Another name for the definition, not a second one.
+					add("include", "Refresh", tc.kind, map[string]any{"prototype": true})
+				}
+				for _, folder := range folders {
+					add(folder, "Refresh", tc.kind, nil)
+				}
+				open := "unresolved::" + tc.call
+				call := &graph.Edge{From: caller, To: open, Kind: graph.EdgeCalls, FilePath: "repo/ui/ui" + tc.ext, Line: 3}
+				if tc.receiver != "" {
+					call.Meta = map[string]any{"receiver_type": tc.receiver}
+				}
+				g.AddEdge(call)
+				target := func() string {
+					var targets []string
+					for _, e := range g.GetOutEdges(caller) {
+						if e.Kind == graph.EdgeCalls {
+							targets = append(targets, e.To)
+						}
+					}
+					require.Len(t, targets, 1)
+					return targets[0]
+				}
+
+				New(g).ResolveAll()
+				require.Equal(t, open, target(), "the main resolver leaves the call open")
+				NewCrossRepo(g).ResolveAll()
+				want := open
+				if tc.linked && len(folders) == 1 {
+					want = "repo/store/store" + tc.ext + "::Refresh"
+				}
+				assert.Equal(t, want, target())
+			})
+		}
+	}
+}
+
 func TestCrossRepoResolveAll_MethodCrossRepo(t *testing.T) {
 	g := graph.New()
 
@@ -298,8 +409,8 @@ func TestCrossRepoResolveForRepo(t *testing.T) {
 
 // --- Property test for Task 7.2 ---
 
-// Feature: multi-repo-support, Property 10: Cross-repo resolution with same-repo preference
-func TestPropertyCrossRepoResolutionSameRepoPreference(t *testing.T) {
+// Feature: multi-repo-support, Property 10: Cross-repo resolution never overrides a same-repo name
+func TestPropertyCrossRepoResolutionSameRepoVerdict(t *testing.T) {
 	rapid.Check(t, func(rt *rapid.T) {
 		g := graph.New()
 
@@ -355,19 +466,19 @@ func TestPropertyCrossRepoResolutionSameRepoPreference(t *testing.T) {
 		cr := NewCrossRepo(g)
 		stats := cr.ResolveAll()
 
-		require.Equal(rt, 1, stats.Resolved, "edge should be resolved")
-		require.Equal(rt, 0, stats.Unresolved, "no edges should remain unresolved")
-
 		if hasSameRepoMatch {
-			// Same-repo match preferred.
-			require.Equal(rt, sameRepoTargetID, edge.To,
-				"same-repo match should be preferred")
+			// The main resolver left the call unresolved although it saw the
+			// same-repo match.
+			require.Equal(rt, "unresolved::"+funcName, edge.To,
+				"a call with a same-repo match is not bound by name")
 			require.False(rt, edge.CrossRepo,
 				"same-repo edge should not be marked cross-repo")
 			require.Equal(rt, 0, stats.CrossRepoEdges,
 				"no cross-repo edges when same-repo match exists")
 		} else {
 			// Cross-repo fallback — eligible because the caller imports repoB.
+			require.Equal(rt, 1, stats.Resolved, "edge should be resolved")
+			require.Equal(rt, 0, stats.Unresolved, "no edges should remain unresolved")
 			require.Equal(rt, crossRepoTargetID, edge.To,
 				"cross-repo target should be used when no same-repo match")
 			require.True(rt, edge.CrossRepo,
@@ -574,9 +685,11 @@ func TestCrossRepoResolveAll_PythonObjectMethodCallSkipsFunctions(t *testing.T) 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			g := graph.New()
-			caller, target := "repoA/pkg/b"+tc.ext, "repoA/pkg/a"+tc.ext+"::get"
+			caller, targetFile := "repoA/pkg/b"+tc.ext, "repoB/pkg/a"+tc.ext
+			target := targetFile + "::get"
 			g.AddNode(&graph.Node{ID: caller + "::use", Kind: graph.KindFunction, Name: "use", FilePath: caller, Language: tc.lang, RepoPrefix: "repoA"})
-			g.AddNode(&graph.Node{ID: target, Kind: graph.KindFunction, Name: "get", FilePath: "repoA/pkg/a" + tc.ext, Language: tc.lang, RepoPrefix: "repoA"})
+			g.AddNode(&graph.Node{ID: target, Kind: graph.KindFunction, Name: "get", FilePath: targetFile, Language: tc.lang, RepoPrefix: "repoB"})
+			wireImport(g, caller, "repoB", targetFile)
 			edge := &graph.Edge{From: caller + "::use", To: "unresolved::*.get", Kind: graph.EdgeCalls, FilePath: caller, Line: 2, Meta: tc.meta}
 			g.AddEdge(edge)
 

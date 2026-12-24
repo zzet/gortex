@@ -161,6 +161,7 @@ const (
 	diffImpactBudgetHit
 	diffImpactSkipped
 	diffImpactBindingsOnly
+	diffImpactPending
 )
 
 // A walk can have informational evidence alongside blocking issues. An unstarted
@@ -176,6 +177,9 @@ func impactResultIssues(imp *analysis.ImpactResult) diffImpactIssues {
 	if imp.Truncated {
 		issues |= diffImpactTruncated
 	}
+	if imp.Pending {
+		issues |= diffImpactPending
+	}
 	return issues
 }
 
@@ -184,7 +188,7 @@ func (issues diffImpactIssues) incomplete() bool {
 }
 
 func (issues diffImpactIssues) lowerBound() bool {
-	return issues&(diffImpactDispatch|diffImpactTruncated|diffImpactBudgetHit) != 0
+	return issues&(diffImpactDispatch|diffImpactTruncated|diffImpactBudgetHit|diffImpactPending) != 0
 }
 
 // Truncation belongs to the enclosing response: in diff_context it describes
@@ -195,6 +199,9 @@ func (issues diffImpactIssues) applyLowerBound(payload map[string]any) {
 	}
 	if issues&diffImpactUnverifiedParameterType != 0 {
 		payload["unverified_parameter_type"] = true
+	}
+	if issues&diffImpactPending != 0 {
+		payload["pending"] = true
 	}
 	if issues&diffImpactDispatch != 0 {
 		payload["unresolved_dispatch"] = true
@@ -225,6 +232,9 @@ func (issues diffImpactIssues) reasons() string {
 	}
 	if issues&diffImpactTruncated != 0 {
 		reasons = append(reasons, "impact walk truncated")
+	}
+	if issues&diffImpactPending != 0 {
+		reasons = append(reasons, "relations of recent edits are still being resolved")
 	}
 	if issues&(diffImpactBudgetHit|diffImpactSkipped) != 0 {
 		reasons = append(reasons, "impact budget exhausted")
@@ -281,19 +291,19 @@ type diffEnrichment struct {
 	cut   bool
 }
 
-// analyzeDiffImpactBudget walks the impact of symbolIDs and enriches it with
+// analyzeDiffImpactBudget walks the impact of p's seeds and enriches it with
 // community and process memberships, each phase bounded by budget (nil: a
 // budget derived from ctx). A phase that runs out returns what it has: impact
 // as a truncated lower bound, memberships as no enrichment. Only a caller's
 // cancel turns into an error; a result that finished is returned even when
 // the deadline passed after it did.
-func (s *Server) analyzeDiffImpactBudget(ctx context.Context, budget *detectBudget, symbolIDs []string) (*analysis.ImpactResult, diffEnrichment, error) {
+func (s *Server) analyzeDiffImpactBudget(ctx context.Context, budget *detectBudget, p *prediction) (*analysis.ImpactResult, diffEnrichment, error) {
 	if budget == nil {
 		budget = newDetectBudget(ctx)
 	}
 	impactCtx, cancelImpact := budget.phaseContext(ctx, detectImpactCap, detectImpactShare)
 	started := time.Now()
-	result := detectImpactFn(impactCtx, s.readerFor(ctx), symbolIDs, nil, nil)
+	result := p.impactWalk(impactCtx, s.readerFor(ctx))
 	if softExpired(impactCtx, ctx) {
 		budget.hit(detectPhaseImpact)
 	}
@@ -303,7 +313,7 @@ func (s *Server) analyzeDiffImpactBudget(ctx context.Context, budget *detectBudg
 		return nil, diffEnrichment{}, ctx.Err()
 	}
 
-	ids := impactMembershipIDs(symbolIDs, result)
+	ids := impactMembershipIDs(p.impactIDs, result)
 	membershipCtx, cancelMemberships := budget.phaseContext(ctx, 0, detectMembershipShare)
 	started = time.Now()
 	communities, processes, err := s.analysisMembershipsForNodes(membershipCtx, ids)
@@ -357,6 +367,6 @@ func (s *Server) analyzeDiffImpactBudget(ctx context.Context, budget *detectBudg
 }
 
 func (s *Server) analyzeDiffImpact(ctx context.Context, symbolIDs []string) (*analysis.ImpactResult, error) {
-	result, _, err := s.analyzeDiffImpactBudget(ctx, nil, symbolIDs)
+	result, _, err := s.analyzeDiffImpactBudget(ctx, nil, &prediction{impactIDs: symbolIDs})
 	return result, err
 }

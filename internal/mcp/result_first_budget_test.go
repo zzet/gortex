@@ -414,17 +414,17 @@ func TestDiffContextSmallDiffAndOrderChangeRejection(t *testing.T) {
 			require.True(t, seen[id], "missing symbol %s after jittered walk", id)
 		}
 
-		// Call 2 finishing completely (complete: false -> true) still honors the "p:"
+		// Call 2 finishing completely (complete: false -> true) still honors the "p2:"
 		// path-mode cursor without invalidation.
 		ctxFast := withRequestView(t.Context(), &requestView{kind: requestViewKindWorktree, viewRoot: jDir, reader: jg})
 		p2FastRes, err := jSrv.handleDiffContext(ctxFast, p2Req)
 		require.NoError(t, err)
-		require.False(t, p2FastRes.IsError, "p:-mode cursor must remain valid when call 2 finishes within budget: %s", resultText(p2FastRes))
+		require.False(t, p2FastRes.IsError, "p2:-mode cursor must remain valid when call 2 finishes within budget: %s", resultText(p2FastRes))
 		require.Equal(t, false, resultJSON(t, p2FastRes)["truncated"])
 	})
 
 	// 2b. Complete impact walk on a large (>50 symbol) diff keeps risk-first ordering
-	// ("r:" cursor) so HIGH/MEDIUM files appear on page 1 even if alphabetically last,
+	// ("r2:" cursor) so HIGH/MEDIUM files appear on page 1 even if alphabetically last,
 	// and explicitly refuses if page 2's walk becomes incomplete.
 	t.Run("complete_large_diff_preserves_risk_first_order", func(t *testing.T) {
 		rDir, rRun, rWrite := initDiffBudgetRepo(t)
@@ -499,7 +499,7 @@ func TestDiffContextSmallDiffAndOrderChangeRejection(t *testing.T) {
 		}
 		require.Len(t, seen, 55)
 
-		// If page 2 exhausts the impact budget (complete: true -> false), the "r:"
+		// If page 2 exhausts the impact budget (complete: true -> false), the "r2:"
 		// cursor must refuse cleanly instead of silently mixing orders.
 		rSrv.diffImpactBudget = 120 * time.Millisecond
 		stalledReader := &slowImpactReader{Reader: rg, stallAt: 1}
@@ -885,7 +885,7 @@ func TestDiffContextBudgetAndFreshnessOmittedFilesAgree(t *testing.T) {
 
 func TestDiffContextVerificationDropsRecomputeFingerprintAndCursor(t *testing.T) {
 	// 1. Upfront verification drop excludes unverified file from fingerprint, total_files,
-	// and pagination window, uses p:-mode consistently with complete=false, and reports
+	// and pagination window, uses p2:-mode consistently with complete=false, and reports
 	// omitted_files=0 on the final page.
 	t.Run("upfront_verification_drop_paginates_cleanly", func(t *testing.T) {
 		srv, dir, allIDs := buildLargeDiffFixture(t, 900)
@@ -930,7 +930,7 @@ func TestDiffContextVerificationDropsRecomputeFingerprintAndCursor(t *testing.T)
 				break
 			}
 			_, sig := decodeTaggedCursor(next)
-			require.True(t, strings.HasPrefix(sig, diffCursorModePath), "upfront incomplete diff must use p:-mode consistently with fitDiffContextFreshnessJSON")
+			require.True(t, strings.HasPrefix(sig, diffCursorModePath), "upfront incomplete diff must use p2:-mode consistently with fitDiffContextFreshnessJSON")
 			cursor = next
 		}
 		require.True(t, sawFinalZero)
@@ -1048,8 +1048,8 @@ func TestDiffContextVerificationDropsRecomputeFingerprintAndCursor(t *testing.T)
 		require.Equal(t, 50, stripOff, "source-stripped late freshness trim must preserve upfront offset 50")
 		require.Equal(t, nextSig, stripSig)
 
-		// Tighter cap that fits ~20 stripped symbols (spanning file1 + part of file3,
-		// across the dropped file2 gap): must keep a non-empty prefix and emit an
+		// A tighter cap keeps a round-robin prefix across gaps left by file2.
+		// Require a non-empty prefix and an
 		// advancing cursor whose continuation finishes all surviving rows cleanly.
 		partialReq := mcplib.CallToolRequest{}
 		partialReq.Params.Name = "diff_context"
@@ -1869,8 +1869,8 @@ func TestRoutedWorktreeRiderHonorsByteBudgetWithoutRegression(t *testing.T) {
 		require.Equal(t, len(keptSyms), nextOff)
 		require.Equal(t, lateSig, nextSig)
 
-		// Single-page late split computes the shared fingerprint in "r:" mode when complete==true
-		// (preserving risk order) and in "p:" mode when complete==false (switching to path order).
+		// Single-page late split computes the shared fingerprint in "r2:" mode when complete==true
+		// (preserving risk order) and in "p2:" mode when complete==false (switching to path order).
 		for _, tc := range []struct {
 			name       string
 			complete   bool
@@ -1936,6 +1936,28 @@ func TestRoutedWorktreeRiderHonorsByteBudgetWithoutRegression(t *testing.T) {
 			require.Equal(t, tc.wantFirst, sObj["files"].([]any)[0].(map[string]any)["file_path"], tc.name)
 			_, gotSig := decodeTaggedCursor(sObj["next_cursor"].(string))
 			require.Equal(t, diffGroupsFingerprint(tc.wantMode, tc.wantGroups), gotSig, tc.name)
+			if !tc.complete {
+				ctx := withDiffContextTrimHint(t.Context())
+				hint := diffContextTrimHintFromContext(ctx)
+				hint.populated = true
+				hint.orderSig = gotSig
+				hint.totalSymbols = 3
+				hint.resortsToPathOnSplit = true
+				hint.orderedSyms = []diffWindowSymLoc{{0, 0}, {1, 1}, {1, 2}}
+				hint.pathOrderedSyms = []diffWindowSymLoc{{0, 0}, {1, 1}, {0, 2}}
+				hint.nextOffset = func(keep int) int { return keep }
+				hint.pathNextOffset = hint.nextOffset
+				hint.omittedFiles = func(keep int) int { return max(0, 2-keep) }
+				singlePayload["omitted_files"] = 0
+				raw, err := json.Marshal(singlePayload)
+				require.NoError(t, err)
+				trim := func() *mcplib.CallToolResult {
+					return fitToolFreshnessBudget(ctx, sReq, mcplib.NewToolResultText(string(raw)))
+				}
+				require.True(t, trim().IsError, "a path split must never reuse the risk-order omitted count")
+				hint.pathOmittedFiles = hint.omittedFiles
+				require.False(t, trim().IsError)
+			}
 		}
 	})
 

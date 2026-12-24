@@ -189,23 +189,27 @@ A gateway preset is a built-in, ready-made custom provider for a well-known Open
 | `cheapaimodel` | `https://api.cheapaimodel.ai/v1` | `deepseek-v4-1-flash` | `CHEAPAIMODEL_API_KEY` | `frontier` |
 | `cheaperinference` | `https://api.cheaperinference.com/v1` | `gpt-5.4-mini` | `CHEAPER_INFERENCE_API_KEY` | `frontier` |
 | `cloudgpu` | `https://cloudgpu.app/v1` | `deepseek-v4.1-flash` | `CLOUDGPU_API_KEY` | `frontier` |
+| `fluence` | `https://api.fluence.cloud/v1` | `openai/gpt-4.1-mini` | `FLUENCE_API_KEY` | `frontier` |
 | `hopscotch` | `https://api.hopscotchlabs.ai/v1` | `anthropic/claude-haiku-5-5` | `HOPSCOTCH_API_KEY` | `frontier` |
 | `impact-relay` | `https://api.impact-relay.com/v1` | `deepseek-v4.1-flash-free` | `IMPACT_RELAY_API_KEY` | `frontier` |
 | `infer` | `https://infer.flow7.org/v1` | `infer/gpt-6.1-terra:low-cost` | `INFER_API_KEY` | `frontier` |
 | `kunavo` | `https://api.kunavo.com/v1` | `claude-haiku-4-5` | `KUNAVO_API_KEY` | `frontier` |
 | `llm-buzz` | `https://api.llm.buzz/api/v1` | `openai/gpt-5.4-mini` | `LLM_BUZZ_API_KEY` | `frontier` |
 | `llmtr` | `https://llmtr.com/v1` | `qwen/qwen3.8-flash` | `LLMTR_API_KEY` | `frontier` |
+| `martllm` | `https://api.martllm.com/v1` | `deepseek/deepseek-v4-flash` | `MARTLLM_API_KEY` | `frontier` |
 | `morse` | `https://inference.trymorse.ai/v1` | `deepseek-ai/deepseek-v4.1-flash-uncensored` | `MORSE_API_KEY` | `frontier` |
 | `notholy` | `https://api.notholy.com/v1` | `notholy-vector-1214` | `NOTHOLY_API_KEY` | `frontier` |
+| `opendesign-router` | `https://amr-link.open-design.ai/v1` | `deepseek-v4.1-flash` | `OPENDESIGN_ROUTER_API_KEY` | `frontier` |
 | `opper` | `https://api.opper.ai/v3/compat` | `gpt-6.1-terra` | `OPPER_API_KEY` | `frontier` |
 | `requesty` | `https://router.requesty.ai/v1` (EU: `https://router.eu.requesty.ai/v1`) | `openai/gpt-4o-mini` | `REQUESTY_API_KEY` | `frontier` |
 | `runcrate` | `https://api.runcrate.ai/v1` | `deepseek-ai/DeepSeek-V4.1-Flash` | `RUNCRATE_API_KEY` | `frontier` |
 | `scrokroad` | `https://api.scrokroad.com/v1` | `deepseek-v4.1-flash-uncensored` | `SCROKROAD_API_KEY` | `frontier` |
 | `standardcompute` | `https://api.stdcmpt.com/v1` (US: `https://us.stdcmpt.com/v1`) | `deepseek/deepseek-v4-flash` | `STANDARDCOMPUTE_API_KEY` | `frontier` |
 | `teamorouter` | `https://api.teamorouter.com/v1` | `deepseek-v4-flash` | `TEAMOROUTER_API_KEY` | `frontier` |
-| `uberllm` | `https://api.uberllm.dev/v1` | `deepseek/deepseek-v4-flash` | `UBERLLM_API_KEY` | `frontier` |
 | `worldrouter` | `https://inference-api.worldrouter.ai/v1` | `claude-sonnet-4-6:value-lite` | `WORLDROUTER_API_KEY` | `frontier` |
 | `xindu` | `https://xindu.xyz/v1` | `gpt-6.1-sol` | `XINDU_API_KEY` | `frontier` |
+
+For `opendesign-router`, get an API key from [OpenDesign Router](https://go.open-design.ai/?utm_source=affiliate&utm_medium=creator&utm_campaign=affiliate_evergreen&utm_content=aff_101&ref=30edc95c763d4ac292a57cca8fbe882d) *(partner referral link)* and export `OPENDESIGN_ROUTER_API_KEY`. Bare model IDs from `GET /v1/models` (such as `deepseek-v4.1-flash`, `claude-sonnet-5.5`, or `gemini-3.8-flash`) can be selected via `GORTEX_LLM_MODEL` or `gortex provider add opendesign-router --preset opendesign-router`.
 
 For Xindu, use a [Chat Completions group](https://xindu.xyz/docs) and export
 `XINDU_API_KEY`. The default is the example in the Chat documentation.

@@ -42,6 +42,14 @@ func TestIsGenerated(t *testing.T) {
 		{"dist/bundle.min.mjs", true},
 		// Rust / Python.
 		{"src/schema.generated.rs", true},
+		{".sqlx/query-abc123.json", true},
+		{"repo/crate/.sqlx/query-abc123.json", true},
+		{`repo\.sqlx\query-abc123.json`, true},
+		{"queries/query-abc123.json", false},
+		{"my.sqlx/query-abc123.json", false},
+		{".sqlx/query-.json", false},
+		{".sqlx/config.json", false},
+		{".sqlx/query-abc123.sql", false},
 		{"proto/user_pb2.pyi", true},
 		// Dart.
 		{"m.pb.dart", true},

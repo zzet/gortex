@@ -9,42 +9,9 @@ import (
 	"time"
 
 	"go.uber.org/zap"
+	"go.uber.org/zap/zapcore"
+	"go.uber.org/zap/zaptest/observer"
 )
-
-// startLaneYieldCycle runs one background coordinator cycle through the real
-// admission path. The cycle's work is the barrier: it stands in for a long
-// background build (a commit-layer build, a working-tree build of another
-// checkout's filesystem edit) and ends when its context does.
-func startLaneYieldCycle(t *testing.T, gate *ViewBuildGate, laneYields int, work func(ctx context.Context)) (*CheckoutCoordinator, <-chan CheckoutCycle, context.CancelFunc) {
-	t.Helper()
-	lifetime, cancel := context.WithCancel(t.Context())
-	outcomes := make(chan CheckoutCycle, 1)
-	c := &CheckoutCoordinator{
-		checkoutID:     "background",
-		gate:           gate,
-		logger:         zap.NewNop(),
-		signal:         make(chan struct{}, 1),
-		done:           make(chan struct{}),
-		lifetime:       lifetime,
-		cyclePreflight: func(context.Context) (CheckoutCycle, bool) { return CheckoutCycle{}, false },
-		cycleBarrier:   work,
-		cycleDone:      func(out CheckoutCycle) { outcomes <- out },
-		laneYields:     laneYields,
-	}
-	go func() {
-		defer close(c.done)
-		c.cycle(lifetime)
-	}()
-	t.Cleanup(func() {
-		cancel()
-		select {
-		case <-c.done:
-		case <-time.After(3 * time.Second):
-			t.Error("background cycle did not stop")
-		}
-	})
-	return c, outcomes, cancel
-}
 
 // An interactive build that starts waiting while a background cycle builds
 // gets the lane as soon as the background work observes its canceled
@@ -256,4 +223,33 @@ func TestBackgroundLaneYieldCommitAndFireExclude(t *testing.T) {
 	}
 	y.close()
 	reachBuildCommitPoint(ctx)
+}
+
+func TestBackgroundYieldLogReportsActualPolicy(t *testing.T) {
+	core, logs := observer.New(zapcore.InfoLevel)
+	c := &CheckoutCoordinator{
+		checkoutID: "yield-log",
+		logger:     zap.New(core),
+		signal:     make(chan struct{}, 1),
+		lifetime:   t.Context(),
+		laneYields: maxViewBuildYields + 2,
+	}
+	out := c.yieldedCycle(t.Context(), CheckoutCycle{Err: context.Canceled}, cycleAdmission{})
+	if out.Err != nil || !out.Rescheduled || out.YieldedTo != laneYieldedToInteractive {
+		t.Fatalf("yieldedCycle = %+v, want rescheduled yield without error", out)
+	}
+	entries := logs.FilterMessage("checkout coordinator: background build yielded to interactive demand").All()
+	if len(entries) != 1 {
+		t.Fatalf("yield log entries = %d, want 1", len(entries))
+	}
+	fields := entries[0].ContextMap()
+	if got := fields["yield_policy"]; got != "always_preemptible" {
+		t.Fatalf("yield_policy = %v, want always_preemptible", got)
+	}
+	if _, leaked := fields["max_yields"]; leaked {
+		t.Fatalf("yield log unexpectedly emitted stale max_yields field: %+v", fields)
+	}
+	if got := fields["consecutive_yields"]; got != int64(maxViewBuildYields+3) {
+		t.Fatalf("consecutive_yields = %v, want %d", got, maxViewBuildYields+3)
+	}
 }

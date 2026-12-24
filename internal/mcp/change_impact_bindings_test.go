@@ -4,11 +4,13 @@ package mcp
 
 import (
 	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
 	"go.uber.org/zap"
 
+	"github.com/zzet/gortex/internal/config"
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/query"
 )
@@ -37,16 +39,47 @@ func TestChangeImpactRejectsExplicitBindingsButKeepsTheFileCaller(t *testing.T) 
 			require.Contains(t, toolResultText(res), local)
 		}
 	}
-	contract, err := s.handleChangeContract(t.Context(), makeReq("change_contract", map[string]any{
-		"source": "symbols", "symbols": owner + "," + local,
-	}))
-	require.NoError(t, err)
-	require.True(t, contract.IsError)
-	require.Contains(t, toolResultText(contract), local)
 	res := changeFileCall(t, s, "impact", "target.go", nil)
 	require.False(t, res.IsError, toolResultText(res))
 	require.Equal(t, float64(1), unmarshalResult(t, res)["total_affected"])
 	require.Contains(t, toolResultText(res), "caller.go::Caller")
+}
+
+// change.detect reports a function's parameters and locals next to it, and
+// the agent instructions pass those IDs to the contract. The contract keeps
+// them in the inventory its rules evaluate, as the diff and edit sources do,
+// and seeds impact only from the declaration.
+func TestChangeContractKeepsDetectBindingsInTheInventory(t *testing.T) {
+	s, _, _, _ := setupOverlayServer(t)
+	const owner = "target.go::Target"
+	const param = owner + "#param:p"
+	const local = owner + "#local:x@+1"
+	for id, kind := range map[string]graph.NodeKind{param: graph.KindParam, local: graph.KindLocal} {
+		s.graph.AddNode(&graph.Node{ID: id, Kind: kind, Name: "binding", FilePath: "target.go"})
+		s.graph.AddEdge(&graph.Edge{From: id, To: owner, Kind: graph.EdgeValueFlow})
+	}
+	// A reader of the local is not a dependent of the change: seeding impact
+	// from the binding would count it.
+	s.graph.AddNode(&graph.Node{ID: "reader.go::Peek", Kind: graph.KindFunction, Name: "Peek", FilePath: "reader.go"})
+	s.graph.AddEdge(&graph.Edge{From: "reader.go::Peek", To: local, Kind: graph.EdgeReads, Confidence: 1})
+	s.guardRules = []config.GuardRule{{Kind: "co-change", Source: "target.go", Target: "target_test.go", Severity: "error", Message: "update the tests"}}
+	guarded := func(env changeEnvelope) bool {
+		for _, r := range env.Reasons {
+			if strings.Contains(r.Message, "update the tests") {
+				return true
+			}
+		}
+		return false
+	}
+
+	env := contractEnvelope(t, s, map[string]any{"source": "symbols", "symbols": owner + "," + param + "," + local})
+	require.Len(t, env.ChangedSymbols, 3)
+	require.True(t, guarded(env), "guard rule not evaluated: %+v", env.Reasons)
+	require.Equal(t, float64(1), env.Blast["total_affected"], "impact must be seeded from the declaration")
+
+	env = contractEnvelope(t, s, map[string]any{"source": "symbols", "symbols": local})
+	require.True(t, guarded(env), "guard rule not evaluated for a binding-only change: %+v", env.Reasons)
+	require.Nil(t, env.Blast, "a binding seeds no impact walk")
 }
 
 func TestChangeContractImpactGateCountsCallersNotBindingReferences(t *testing.T) {

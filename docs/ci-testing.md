@@ -30,7 +30,7 @@ Pushes to `main`, the nightly run and manual `workflow_dispatch`
 runs use the full cross-platform suite; see [Deep runs](#deep-runs) for the two
 pieces a plain push leaves to the nightly run. Manual runs also retain the
 extended parser stress gate.
-Pull requests run the macOS test partitions only when they need them; see
+Pull requests run no macOS jobs unless they ask for them; see
 [macOS test partitions on pull requests](#macos-test-partitions-on-pull-requests).
 
 ## Deep runs
@@ -66,7 +66,7 @@ in `rest`.
 
 - Add the **`ci:full`** label to a PR. Adding or removing it starts a new CI run;
   the usual opened, synchronize and reopened events remain enabled. It also
-  runs the macOS test partitions.
+  runs the macOS test partitions and the macOS build.
 - Set the repository Actions variable **`CI_FULL_TESTS`** to **`true`** to roll
   all PRs back to full testing. The default when absent is selective PR testing.
   Remove it or set it to `false` to resume the trial.
@@ -85,45 +85,77 @@ No repository protection or security rules are changed by this trial.
 
 ## macOS test partitions on pull requests
 
-macOS runners are the scarcest in the pool, so a pull request leaves the macOS
-test partitions out of its matrix unless one of these holds:
+macOS runners are the scarcest in the pool, so a pull request runs no macOS
+job, neither the test partitions nor the macOS `build-native` build, unless
+it asks for them or changes something no other system can check:
 
 - The PR has the **`ci:macos`** label. Adding or removing it starts a new CI run.
-- The PR changes a macOS-sensitive path:
-  - a Go file with a darwin file suffix (`_darwin.go`, `_darwin_arm64.go`,
-    `_darwin_test.go`);
-  - a Go file whose build constraint names `darwin`, or builds on macOS but not
-    on Linux (`unix && !linux`), read from the file's header so new files are
-    covered without a list. A change that removes a file from the darwin build
-    also counts: a rename such as `foo.go` to `foo_linux.go`, or a constraint
-    narrowed from `darwin || linux` to `linux`, judged on both the old and new
-    side the way `go/build` reads them (block-comment headers included);
-  - a Go file with a `"darwin"` runtime check or with `import "C"`;
-  - C, C++ and Objective-C sources outside `testdata/`;
-  - `internal/platform/`, `internal/pathkey/`, `internal/pathguard/` and
-    `internal/mcp/view_paths.go` (path identity, case folding and the macOS
-    `/tmp` and `/var` canonicalisation),
-    the file watcher (watcher, storm, realtime and poller sources in
-    `internal/indexer` and the vendored backends under
-    `internal/thirdparty/fswatcher` and `internal/thirdparty/fsnotify`), and the
-    daemon start, launch, lifecycle, socket and process-identity sources in
-    `internal/daemon` and `cmd/gortex` (including `ensure_daemon*`, `cli_daemon*`,
-    `daemon_stop_target*` and `runtime_state*`);
-  - `go.mod`, `go.sum`, `go.work` and `go.work.sum` at any depth;
-  - `.github/workflows/`, `scripts/ci-*/` and `internal/citest/`.
-- The PR asks for the full suite (`ci:full` or `CI_FULL_TESTS=true`), is a
-  Dependabot PR, or its changed paths cannot be determined.
+- The PR asks for the full suite: the **`ci:full`** label or
+  `CI_FULL_TESTS=true`.
+- **Only macOS can check the build of a changed file**, on the old or the new
+  side. The planner evaluates the file name and build constraint for the three
+  runners. It selects macOS when the file builds only there (`foo_darwin.go`,
+  `//go:build darwin`), everywhere except there (`!darwin`), or when the change
+  adds an existing file to the macOS build or removes it. A file that can't be
+  read counts too.
+- A selected package builds only on macOS, even if the same PR also changes
+  portable packages. This works on affected plans, not on full ones.
+- The changed paths can't be determined, except on Dependabot updates.
+
+Nothing else selects macOS on a pull request. A PR that falls back to the full
+suite (a workflow, module or CI planner change, or a Dependabot update) runs the full Linux and Windows suite
+without macOS. Such a PR never waits for a macOS runner, and the **CI result**
+gate passes without macOS rows.
 
 Pushes to `main`, the nightly run and manual runs always run the macOS test
-partitions; a plain push leaves out only the deep-only `indexer-race` job (see
-[Deep runs](#deep-runs)). Standard PRs keep the macOS `build-native` compile
-job even when they omit macOS tests.
+partitions and the macOS build; a plain push leaves out only the deep-only
+`indexer-race` job (see [Deep runs](#deep-runs)). A macOS regression merged
+without the label shows up on `main`.
+
+The plan still checks a pull request's changed paths for macOS-sensitive ones
+and lists them in the job summary with a hint to add `ci:macos`. Apart from
+the cases above, they do not select macOS on their own. A path is macOS-sensitive when it is:
+
+- a Go file with a darwin file suffix (`_darwin.go`, `_darwin_arm64.go`,
+  `_darwin_test.go`);
+- a Go file whose build constraint names `darwin`, or builds on macOS but not
+  on Linux (`unix && !linux`), read from the file's header so new files are
+  covered without a list. A change that removes a file from the darwin build
+  also counts: a rename such as `foo.go` to `foo_linux.go`, or a constraint
+  narrowed from `darwin || linux` to `linux`, judged on both the old and new
+  side the way `go/build` reads them (block-comment headers included);
+- a Go file with a `"darwin"` runtime check or with `import "C"`;
+- C, C++ and Objective-C sources outside `testdata/`;
+- `internal/platform/`, `internal/pathkey/`, `internal/pathguard/` and
+  `internal/mcp/view_paths.go` (path identity, case folding and the macOS
+  `/tmp` and `/var` canonicalisation),
+  the file watcher (watcher, storm, realtime and poller sources in
+  `internal/indexer` and the vendored backends under
+  `internal/thirdparty/fswatcher` and `internal/thirdparty/fsnotify`), and the
+  daemon start, launch, lifecycle, socket and process-identity sources in
+  `internal/daemon` and `cmd/gortex` (including `ensure_daemon*`, `cli_daemon*`,
+  `daemon_stop_target*` and `runtime_state*`);
+- `go.mod`, `go.sum`, `go.work` and `go.work.sum` at any depth;
+- `.github/workflows/`, `scripts/ci-*/` and `internal/citest/`.
+
+The file rules can't see every macOS build break: portable code can call a
+function that only the Linux and Windows files define. The Linux `lint` job
+therefore runs `go run ./scripts/ci-darwin-types`, which type-checks every
+package and test as the macOS runner builds them, on every run that has a lint
+job, Dependabot updates included. It leaves C names unchecked and doesn't cover
+C sources, assembly or linking.
+
+Code can still behave differently on macOS, such as a `runtime.GOOS` check or a
+`darwin || linux` file. That stays advice: use the `ci:macos` label, or `main`
+finds it after the merge.
 
 `test-selection.json` records the decision as
 `macos: {selected, reason, label, matched_paths}`, and the job summary lists the
 matched paths. The **CI result** gate gets the decision as a plan output: an
 unselected macOS partition is not required, a selected one that fails fails the
-gate, and a run on any other event must have selected macOS.
+gate, and a run on any other event must have selected macOS. The
+`build-native` job waits for the plan and builds macOS only when it selected
+macOS.
 
 Labels other than `ci:macos` and `ci:full` still start a workflow run, because
 GitHub cannot filter label events by name. That run uses its own concurrency
@@ -314,7 +346,8 @@ their policy check. A full test selection does not change cache behavior.
 ## Test partitions
 
 Every target runs `indexer:1/2`, `indexer:2/2`, `mcp`, `store` and `rest`.
-The default is a 35-minute internal test budget inside a 45-minute job limit.
+The default is a 45-minute internal test budget inside a 55-minute job limit. On
+GitHub's slower Linux machines an indexer shard alone takes up to 35 minutes.
 The two native macOS indexer shards, `indexer-race`, and `mcp` get 55 minutes
 internally and 65 minutes overall. Cold compilation can exhaust the default
 budget before watcher test discovery or leave too little time for MCP retries.
@@ -324,7 +357,7 @@ about seven minutes and the rest of `rest` about 26, so sharing one budget left
 almost no room for a rerun.
 macOS `indexer-race` has its own budget for watcher race tests. The deep
 layout is 19 test jobs; a plain push to `main` runs 18 (no `indexer-race`),
-and a pull request that leaves macOS out runs at most 12.
+and a pull request without `ci:macos` or `ci:full` runs at most 12.
 `go run ./scripts/ci-test --check-workflow .github/workflows/ci.yml` checks that
 each target covers every group exactly once.
 
@@ -448,8 +481,9 @@ The dynamic matrix omits test partitions with no selected packages. Selected
 packages retain all their tests, examples and fuzz seeds, the existing census,
 batching, race/panic/crash handling, rerun rules and failure logs. Linux retains
 race detection and coverage. macOS/Windows retain native execution; whenever the
-indexer is selected on a pull request, or in any deep run, the independent macOS
-`indexer-race` job runs the watcher tests under race detection.
+indexer is selected on a pull request that runs macOS, or in any deep run, the
+independent macOS `indexer-race` job runs the watcher tests under race
+detection.
 
 For standard affected PRs, a small Linux race smoke uses the existing production wiring tests
 `TestDaemon_EndToEnd_ToolHandlerCanReturnItsDispatchSlot` and
@@ -464,6 +498,10 @@ whole-repository coverage. The stable **CI result** job checks the planner,
 scope and expected job outcomes. It rejects missing or contradictory decisions,
 failed, cancelled, or unexpectedly skipped work. It does not replace separate security
 checks or change administrative rulesets.
+
+The job doesn't run in a cancelled run. The next run of a pull request starts only
+when the cancelled one has ended, so a last job that waits for a machine would hold
+it back.
 
 One exception: when a `test` or `build-native` macOS row never ran because
 GitHub could not give it a runner, the gate does not count it as a failure.

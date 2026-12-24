@@ -369,10 +369,7 @@ func FindDeadCode(g graph.Reader, processes *ProcessResult, excludePatterns []st
 		// call/reference usage edge — so they ALWAYS look dead. Reporting
 		// them buried the real first-party signal under thousands of
 		// stdlib/dep entries. Drop them unconditionally.
-		if graph.IsStub(n.ID) {
-			continue
-		}
-		if ext, _ := n.Meta["external"].(bool); ext {
+		if graph.IsExternalOrStub(n) {
 			continue
 		}
 		// Code-generated symbols (RTK Query hooks, protobuf accessors, …) have

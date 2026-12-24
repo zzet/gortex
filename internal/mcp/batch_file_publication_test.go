@@ -15,6 +15,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 	"github.com/zzet/gortex/internal/config"
+	"github.com/zzet/gortex/internal/platform"
 )
 
 func TestBatchFilePublicationBindsOnlyOriginalCommittedObservation(t *testing.T) {
@@ -122,7 +123,7 @@ func TestBatchFileObservationRealHandlerCommitAndFailedWriter(t *testing.T) {
 			require.Equal(t, hex.EncodeToString(sum[:]), status["after_sha256"])
 			require.Equal(t, "after\n", readAtomicBatchFixture(t, file))
 			require.Equal(t, true, status["writer_return_observed"])
-			manifest, err := os.ReadFile(batchManifestPath(transactionID))
+			manifest, err := platform.ReadFile(batchManifestPath(transactionID))
 			require.NoError(t, err)
 			require.NotContains(t, string(manifest), refs[0].Receipt, "timing is not durable transaction authority")
 		})
@@ -165,6 +166,7 @@ func TestBatchFileObservationRealReadmissionCannotReplaceOriginalTicket(t *testi
 	defer close(done)
 	s := newAtomicBatchTestServer(t, mutationTestWatcher{generation: 71, done: done})
 	s.editAckMode = config.EditAckLocal
+	s.mutationReindexWait = time.Minute // the final journal write must fit the wait
 	file := writeAtomicBatchFixture(t, t.TempDir(), "target.txt", "before\n")
 	req := editOperationRequest("batch_edit", "")
 	req.Params.Arguments = map[string]any{"transaction_id": "file-observation-readmission", "edits": []any{

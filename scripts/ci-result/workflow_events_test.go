@@ -249,7 +249,9 @@ func TestUnrelatedLabelsDoNoCIWorkAndCannotCancelOrMaskTheRun(t *testing.T) {
 	if want := "${{ " + ciUnrelatedLabel + " && 'CI label event (no work)' || 'CI result' }}"; gate.Name != want {
 		t.Errorf("an unrelated label run must not post a CI result check: name=%q", gate.Name)
 	}
-	if gate.If != "always()" || len(gate.Steps) < 2 || gate.Steps[0].If != "${{ !("+ciLabelGate+") }}" {
+	// always() would keep a cancelled run waiting for a machine, and with it the
+	// next run of the pull request.
+	if gate.If != "${{ !cancelled() }}" || len(gate.Steps) < 2 || gate.Steps[0].If != "${{ !("+ciLabelGate+") }}" {
 		t.Fatalf("gate job must run and announce skipped label runs: %+v", gate)
 	}
 	for i, step := range gate.Steps[1:] {
@@ -278,5 +280,52 @@ func TestCINightlyDeepRunIsScheduled(t *testing.T) {
 	}
 	if _, ok := workflow.On["workflow_dispatch"]; !ok {
 		t.Fatal("manual deep runs are not available")
+	}
+}
+
+// A default pull request plans no macOS rows, so the macOS build must not
+// run either: build-native takes its macOS row from the plan's decision.
+func TestCIMacOSBuildFollowsThePlanDecision(t *testing.T) {
+	data, err := os.ReadFile(filepath.Join("..", "..", ".github", "workflows", "ci.yml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var workflow struct {
+		Jobs map[string]struct {
+			If       string    `yaml:"if"`
+			Needs    yaml.Node `yaml:"needs"`
+			RunsOn   yaml.Node `yaml:"runs-on"`
+			Strategy struct {
+				// The test job's matrix is an expression, not a map.
+				Matrix yaml.Node `yaml:"matrix"`
+			} `yaml:"strategy"`
+		} `yaml:"jobs"`
+	}
+	if err := yaml.Unmarshal(data, &workflow); err != nil {
+		t.Fatal(err)
+	}
+	build := workflow.Jobs["build-native"]
+	if build.Needs.Value != "plan" {
+		t.Fatalf("build-native must wait for the plan's macOS decision: needs=%q", build.Needs.Value)
+	}
+	// A fixed runner here would ignore the matrix and allocate macOS anyway.
+	if build.RunsOn.Value != "${{ matrix.os }}" {
+		t.Fatalf("build-native runs on %q, not on its matrix OS", build.RunsOn.Value)
+	}
+	var matrix struct {
+		OS yaml.Node `yaml:"os"`
+	}
+	if err := build.Strategy.Matrix.Decode(&matrix); err != nil {
+		t.Fatal(err)
+	}
+	want := `${{ fromJSON(needs.plan.outputs.macos == 'true' && '["macos-latest", "windows-latest"]' || '["windows-latest"]') }}`
+	if matrix.OS.Kind != yaml.ScalarNode || matrix.OS.Value != want {
+		t.Fatalf("build-native OS matrix = %q, want %q", matrix.OS.Value, want)
+	}
+	// Skipping with the plan replaces the label gate: an unrelated label
+	// skips the plan, and with it this job. Its own condition only leaves out
+	// changes that no product build covers.
+	if build.If != "needs.plan.outputs.scope != 'docs-only' && needs.plan.outputs.scope != 'bench-only'" {
+		t.Fatalf("build-native has its own condition: %q", build.If)
 	}
 }

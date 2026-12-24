@@ -231,12 +231,12 @@ func TestMergeCSharpPartialTypesForFile_ScopesToFileKeys(t *testing.T) {
 	g.AddEdge(barMember)
 
 	r := New(g)
-	r.mergeCSharpPartialTypesForFile("B.cs")
+	r.mergeCSharpPartialTypesForFiles(map[string][]*graph.Node{"B.cs": g.GetFileNodes("B.cs")})
 
 	assert.Equal(t, "A.cs::Foo", fooMember.To, "the edited file's partial group must merge")
 	assert.Equal(t, "D.cs::Bar", barMember.To, "an unrelated partial group must be left for the whole-graph sweep")
 
 	// A file with no C# types is a cheap no-op.
-	r.mergeCSharpPartialTypesForFile("unrelated.go")
+	r.mergeCSharpPartialTypesForFiles(map[string][]*graph.Node{"unrelated.go": g.GetFileNodes("unrelated.go")})
 	assert.Equal(t, "D.cs::Bar", barMember.To)
 }

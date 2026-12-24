@@ -55,6 +55,9 @@ type backgroundCheckpointAttempt struct {
 	// copy is the attempt's paced copy, set before the lane watcher starts
 	// (its passes pause only once the attempt marks it pausable).
 	copy *walCopyAttempt
+	// started and reclaim say what is running, for a waiter that names it.
+	started time.Time
+	reclaim bool
 }
 
 type backgroundCheckpointCoordination struct {
@@ -132,6 +135,8 @@ type storeCore struct {
 	// fence transaction, seal, writer drain) this store ran; a fenced
 	// continuation skips them (RetirePayloadGenerationQuantumFenced).
 	retirementPreambles atomic.Int64
+	// generationRetired observes finished retirements (OnGenerationRetired).
+	generationRetired atomic.Pointer[func(RetiredGeneration)]
 	// backgroundCheckpoint coordinates the periodic PASSIVE worker and reclaim
 	// with the generation-scoped bulk owner and the final bulk durability
 	// checkpoint before any of them touches the physical writer. It lives on
@@ -149,6 +154,9 @@ type storeCore struct {
 	catalogRootCache  catalogReadCache[catalogRootKey, []Checkout]
 	catalogGraphCache catalogReadCache[string, []DedicatedGraph]
 	catalogRouteCache catalogReadCache[string, catalogRouteResult]
+	// cohortQueue applies persisted contract cohort rows off the publish and
+	// read paths (contract_published_cohort_queue.go).
+	cohortQueue contractCohortQueue
 	// previewRank is the long-lived graph-preview ranking connection
 	// (graph_preview_conn.go), opened on first use and closed with the store.
 	previewRank previewRankPool
@@ -161,6 +169,8 @@ type storeCore struct {
 	// walReclaim holds the reclaim's counters (WALReclaimStats).
 	walReclaim walReclaimState
 	walPassive walPassiveState
+	// Last successful maintenance observation. Status must not issue PRAGMAs.
+	freelistSample atomic.Pointer[FreelistSample]
 	// walCopy is the reclaim copy's budget and counters (wal_copy_pause.go).
 	walCopy walCopyState
 	// walBound holds background writers at the write gate while the reclaim
@@ -586,6 +596,8 @@ type storeCore struct {
 	// health probe. Written only under writeMu, by syncBulkWindowLocked.
 	bulkWindowOpen atomic.Bool
 
+	firstLoadCopy firstLoadCopyState
+
 	// bulkQueryIndexesUnavailable is published before cold-load index removal
 	// and survives abort until repair finishes or falls back. Admission must not
 	// take writeMu: index rebuilds hold it for seconds or minutes.
@@ -717,9 +729,7 @@ type Store struct {
 	analysisWriteCtx context.Context
 }
 
-// WithReadContext returns a handle over the same generation whose paged
-// whole-store reads stop within one page once ctx ends. It shares everything
-// else with s; it never owns the core.
+// WithReadContext binds paged reads to ctx. AllNodes, AllNodesLight and AllEdges stop early only with graph.WithCancellableScans.
 func (s *Store) WithReadContext(ctx context.Context) *Store {
 	if s == nil {
 		return nil
@@ -750,6 +760,14 @@ func (s *Store) readPool() *sql.DB {
 func (s *Store) readContext() context.Context {
 	if s != nil && s.readCtx != nil {
 		return s.readCtx
+	}
+	return context.Background()
+}
+
+// Most bound readers require complete results even after cancellation.
+func (s *Store) scanContext() context.Context {
+	if ctx := s.readContext(); graph.CancellableScansRequested(ctx) {
+		return ctx
 	}
 	return context.Background()
 }
@@ -1122,6 +1140,22 @@ func openStore(path string, current int, migrations []schemaMigration, o openOpt
 		_ = db.Close()
 		return nil, fmt.Errorf("sqlite sidecar index: %w", err)
 	}
+	if current >= contractBoundaryUnacceptedIndexSchemaVersion && !planHasInPlaceVersion(plan.inPlace, contractBoundaryUnacceptedIndexSchemaVersion) {
+		tx, err := db.Begin()
+		if err != nil {
+			_ = db.Close()
+			return nil, fmt.Errorf("sqlite contract boundary index tx: %w", err)
+		}
+		if err := createContractBoundaryUnacceptedIndex(tx); err != nil {
+			_ = tx.Rollback()
+			_ = db.Close()
+			return nil, fmt.Errorf("sqlite contract boundary unaccepted index: %w", err)
+		}
+		if err := tx.Commit(); err != nil {
+			_ = db.Close()
+			return nil, fmt.Errorf("sqlite contract boundary index commit: %w", err)
+		}
+	}
 	// Only a fully known transition whose every step explicitly preserves
 	// analysis can retain the active generation (e.g. the additive v41 index).
 	// Older/mixed/unknown graph shapes keep conservative invalidation.
@@ -1322,6 +1356,9 @@ func (s *Store) beginCheckpointAttempt(policy checkpointCyclePolicy, reclaim boo
 	if yields && s.buildLaneBusy() {
 		return nil, errWALCheckpointYieldedToCycle
 	}
+	if s.firstLoadCopies(time.Now()) {
+		return nil, errWALCheckpointDeferredBulk
+	}
 	// Let background PASSIVE finish so SQLite can record WAL backfill progress.
 	// Shutdown, generation bulk admission and (for a yielding attempt) a
 	// mutation cycle cancel the attempt explicitly.
@@ -1333,6 +1370,8 @@ func (s *Store) beginCheckpointAttempt(policy checkpointCyclePolicy, reclaim boo
 		timeoutCancel: timeoutCancel,
 		done:          make(chan struct{}),
 		copy:          &walCopyAttempt{},
+		started:       time.Now(),
+		reclaim:       reclaim,
 	}
 
 	if reclaim {
@@ -2077,6 +2116,8 @@ func (s *Store) Close() (closeErr error) {
 	if !s.ownsCore {
 		return nil
 	}
+	// Queued cohort rows are written while the store still accepts writes.
+	s.cohortQueue.close(s)
 	// Before GenerationInvalidationStoreClosed below: caches keyed by this
 	// core stop publishing for it (Closed).
 	if !s.coreless() {
@@ -3340,7 +3381,7 @@ func (s *Store) AllNodes() []*graph.Node {
 	if s.viewGen > baseViewGeneration {
 		stmt = s.stmtGenerationAllNodes
 	}
-	return s.queryNodes(stmt, s.viewGen)
+	return s.queryNodesContext(s.scanContext(), stmt, s.viewGen)
 }
 
 func (s *Store) queryNodes(stmt *sql.Stmt, args ...any) []*graph.Node {
@@ -3396,8 +3437,12 @@ func (s *Store) GetRepoNonContentNodes(repoPrefix string) []*graph.Node {
 // projection only. Whole-graph analyses avoid both the opaque metadata blob and
 // promoted docs/signatures, so returned nodes always have nil Meta.
 func (s *Store) AllNodesLight() []*graph.Node {
-	rows, err := s.db.Query(`SELECT `+lookupNodeSummaryCols+` FROM nodes WHERE view_gen = ?`, s.viewGen)
+	ctx := s.scanContext()
+	rows, err := s.db.QueryContext(ctx, `SELECT `+lookupNodeSummaryCols+` FROM nodes WHERE view_gen = ?`, s.viewGen)
 	if err != nil {
+		if ctx.Err() != nil {
+			return nil
+		}
 		panicOnFatal(err)
 		return nil
 	}
@@ -3406,12 +3451,15 @@ func (s *Store) AllNodesLight() []*graph.Node {
 	for rows.Next() {
 		n, err := scanNodeSummary(rows)
 		if err != nil {
+			if ctx.Err() != nil {
+				return out
+			}
 			panicOnFatal(err)
 			return out
 		}
 		out = append(out, n)
 	}
-	if err := rows.Err(); err != nil {
+	if err := rows.Err(); err != nil && ctx.Err() == nil {
 		panicOnFatal(err)
 	}
 	return out
@@ -3543,7 +3591,7 @@ func (s *Store) AllEdges() []*graph.Edge {
 	if s.viewGen > baseViewGeneration {
 		stmt = s.stmtGenerationAllEdges
 	}
-	return s.queryEdges(stmt, s.viewGen)
+	return s.queryEdgesContext(s.scanContext(), stmt, s.viewGen)
 }
 
 // GetRepoEdges returns every edge whose source node has the given
@@ -3561,8 +3609,15 @@ func (s *Store) GetRepoEdges(repoPrefix string) []*graph.Edge {
 }
 
 func (s *Store) queryEdges(stmt *sql.Stmt, args ...any) []*graph.Edge {
-	rows, err := stmt.Query(args...)
+	return s.queryEdgesContext(context.Background(), stmt, args...)
+}
+
+func (s *Store) queryEdgesContext(ctx context.Context, stmt *sql.Stmt, args ...any) []*graph.Edge {
+	rows, err := stmt.QueryContext(ctx, args...)
 	if err != nil {
+		if ctx.Err() != nil {
+			return nil
+		}
 		panicOnFatal(err)
 		return nil
 	}
@@ -3571,6 +3626,9 @@ func (s *Store) queryEdges(stmt *sql.Stmt, args ...any) []*graph.Edge {
 	for rows.Next() {
 		e, err := s.scanEdgeCursor(rows)
 		if err != nil {
+			if ctx.Err() != nil {
+				return out
+			}
 			panicOnFatal(err)
 			return out
 		}
@@ -3582,7 +3640,7 @@ func (s *Store) queryEdges(stmt *sql.Stmt, args ...any) []*graph.Edge {
 	// A driver failure part-way through the cursor ends the loop exactly like
 	// a clean exhaust. Without this check the caller would receive a silently
 	// truncated slice and treat it as the complete result.
-	if err := rows.Err(); err != nil {
+	if err := rows.Err(); err != nil && ctx.Err() == nil {
 		panicOnFatal(err)
 	}
 	return out

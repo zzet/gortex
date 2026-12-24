@@ -107,6 +107,7 @@ func runProxy(ctx context.Context, surface *gortexmcp.ToolSurface) (ran bool, er
 	if err != nil {
 		return false, err
 	}
+	clientCWD := followHostCWD(h.CWD, parentProcessCWD)
 	client, recoverable, err := dialDaemonWithRetry(ctx, h)
 	if errors.Is(err, daemon.ErrProtocolVersionMismatch) {
 		return false, daemonMismatchError(daemonIdentityFromMismatch(err))
@@ -129,7 +130,7 @@ func runProxy(ctx context.Context, surface *gortexmcp.ToolSurface) (ran bool, er
 	orphanCh, cancelWatch := watchProxyParent(ctx, stderr)
 	defer cancelWatch()
 
-	cfg := proxyRelayConfigFor(h, client, stdin, stdout, stderr, surface, orphanCh, parentProcessCWD)
+	cfg := proxyRelayConfigFor(h, client, stdin, stdout, stderr, surface, orphanCh, clientCWD)
 	cfg.timings = proxySessionTimings()
 	cfg.ensureRetry = mcpAutostartRetry
 	cfg.events = newProxyEventLog(defaultProxyEventLogPath())
@@ -161,7 +162,7 @@ func runColdProxy(ctx context.Context, surface *gortexmcp.ToolSurface, ensure fu
 		stderr:      stderr,
 		surface:     surface,
 		orphan:      orphanCh,
-		clientCWD:   parentProcessCWD,
+		clientCWD:   followHostCWD(h.CWD, parentProcessCWD),
 		dial:        dialDaemon,
 		timings:     proxySessionTimings(),
 		coldStart:   proxyColdStartCatalog(h),
@@ -187,8 +188,7 @@ func logProxyToolSurface(stderr io.Writer, surface *gortexmcp.ToolSurface) {
 // (no injected identity — comparing against a dev build would noise
 // every dev run, and a dev-built daemon cannot be "upgraded" by a
 // restart, so the remedy advice would be wrong for it too).
-// The remedy is direction-aware: an older daemon should be restarted
-// (a restart respawns it from this newer binary), while a newer daemon
+// An older daemon may need a service update. A newer daemon
 // means this binary is the stale side and upgrading it is the fix —
 // restarting would downgrade the daemon to this older build. The
 // upgrade remedy is 'gortex upgrade' rather than a package-manager
@@ -212,8 +212,8 @@ func daemonSkewWarning(daemonVer, localVer string) string {
 		return base + " — run 'gortex daemon restart' or 'gortex upgrade'"
 	}
 	switch semver.Compare(d, l) {
-	case -1: // daemon older — restarting respawns it from this newer binary
-		return base + " — run 'gortex daemon restart' to upgrade the daemon"
+	case -1:
+		return base + " — " + pinnedServiceRemedy + ". Otherwise run 'gortex daemon restart' to upgrade the daemon"
 	case 1: // daemon newer — this binary is the stale side
 		return base + " — this binary is older than the running daemon — run 'gortex upgrade'"
 	default: // same precedence, different build metadata

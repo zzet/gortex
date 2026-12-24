@@ -130,6 +130,7 @@ func (s *Server) registerCodingTools() {
 			mcp.WithString("new_source", mcp.Required(), mcp.Description("Replacement source fragment")),
 			mcp.WithString("base_sha", mcp.Description("Optional git blob SHA-1 the caller observed at read time. When set, the call refuses to write if the on-disk file's current SHA differs (drift guard against silent clobbers).")),
 			mcp.WithBoolean("dry_run", mcp.Description("Validate the edit and return a unified-diff preview without writing (status: would_apply). Use to review the change before committing it.")),
+			mcp.WithBoolean("allow_parse_errors", mcp.Description("Bypass the pre-write parse gate. By default an edit that would introduce new tree-sitter parse errors (leaving the file more syntactically broken than before) is refused before the atomic write; set true to write anyway.")),
 			mcp.WithBoolean("physical_evidence", mcp.Description(mutationEvidenceParamDescription)),
 			mcp.WithString("digest", mcp.Description(evidenceDigestParamDescription)),
 			mcp.WithString("mutation_id", mcp.Description(mutationIDParamDescription)),
@@ -192,7 +193,7 @@ func (s *Server) registerCodingTools() {
 
 	s.addTool(
 		mcp.NewTool("mutation_status",
-			mcp.WithDescription("Reports what a file mutation actually did, after the fact. Use it when an edit_file / write_file / edit_symbol call was abandoned at its deadline (\"the work may still complete in the background\"): instead of retrying blindly, ask here. Returns disk_status (committed / not_applied / failed / in_flight) separately from graph_status (fresh / pending / stale / failed; a batch by transaction_id may report untracked: replay it under the same ID), because the bytes reaching disk and the graph catching up are different questions. Only graph_status=pending resolves on its own: graph_status_terminal and graph_note say whether the value can still change, so do not wait on a terminal one. disk_status=committed means the edit is already applied — re-applying it by any route would duplicate it. Select a record by receipt, by mutation_id, or by path; with no argument it lists the most recent mutations. Receipts are retained for 30 minutes."),
+			mcp.WithDescription("Reports what a file mutation actually did, after the fact. Use it when an edit_file / write_file / edit_symbol call was abandoned at its deadline (\"the work may still complete in the background\"): instead of retrying blindly, ask here. Returns disk_status (committed / not_applied / failed / in_flight) separately from graph_status (fresh / pending / stale / failed / superseded; a batch by transaction_id may report untracked: replay it under the same ID), because the bytes reaching disk and the graph catching up are different questions. Only graph_status=pending resolves on its own: graph_status_terminal and graph_note say whether the value can still change, so do not wait on a terminal one. disk_status=committed means the edit is already applied — re-applying it by any route would duplicate it. Select a record by receipt, by mutation_id, or by path; with no argument it lists the most recent mutations. Receipts are retained for 30 minutes."),
 			mcp.WithString("transaction_id", mcp.Description("edit.batch transaction_id (yours or the one returned). Read-only: never replays writes or admits publication.")),
 			mcp.WithString("receipt", mcp.Description("Mutation commit id (`commit-N`) from an edit response (`mutation_receipt`) or the `mutation_commit=` block on an abandoned-call error. Also accepts graph freshness receipt ids (`mutation-N`) printed by freshness refusals.")),
 			mcp.WithString("mutation_id", mcp.Description("Caller-chosen idempotency key passed to the original edit. Also accepts graph freshness receipt ids (`mutation-N`) when no caller key matches; prefer the receipt field for those ids.")),
@@ -1644,25 +1645,24 @@ func (s *Server) collectSymbolTests(ctx context.Context, node *graph.Node, depth
 	return linked
 }
 
-func (s *Server) handleGetTestTargets(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-	idsStr, err := req.RequireString("ids")
-	if err != nil {
-		return mcp.NewToolResultError("ids is required"), nil
-	}
+// testTarget is one test file and the tests in it that reach the change.
+type testTarget struct {
+	File      string   `json:"file"`
+	Functions []string `json:"functions"`
+}
 
-	ids := splitSymbolIDField(idsStr)
-	for i := range ids {
-		ids[i] = s.resolveSymbolID(ctx, ids[i])
-	}
+// testTargetReport is what the graph says about the tests of a change set.
+type testTargetReport struct {
+	targets          []testTarget
+	runCommands      []string
+	uncovered        []string // symbols with no static test link, in request order
+	covered          int      // distinct symbols with one
+	candidates       []inferredTestCandidate
+	inferredCommands []string
+}
 
-	depth := req.GetInt("depth", 3)
-
-	// For each symbol, trace callers and collect test nodes.
-	type testTarget struct {
-		File      string   `json:"file"`
-		Functions []string `json:"functions"`
-	}
-
+// testTargetsFor selects the tests that reach ids within depth caller hops.
+func (s *Server) testTargetsFor(ctx context.Context, ids []string, depth int) testTargetReport {
 	// Map: test file -> set of test function names.
 	testFiles := make(map[string]map[string]bool)
 	// Track which changed symbols are covered.
@@ -1735,6 +1735,27 @@ func (s *Server) handleGetTestTargets(ctx context.Context, req mcp.CallToolReque
 			uncovered = append(uncovered, id)
 		}
 	}
+	return testTargetReport{
+		targets:          targets,
+		runCommands:      runCommands,
+		uncovered:        uncovered,
+		covered:          len(coveredSymbols),
+		candidates:       candidates,
+		inferredCommands: inferredCommands,
+	}
+}
+
+func (s *Server) handleGetTestTargets(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+	idsStr, err := req.RequireString("ids")
+	if err != nil {
+		return mcp.NewToolResultError("ids is required"), nil
+	}
+
+	ids := splitSymbolIDField(idsStr)
+	for i := range ids {
+		ids[i] = s.resolveSymbolID(ctx, ids[i])
+	}
+	report := s.testTargetsFor(ctx, ids, req.GetInt("depth", 3))
 
 	// Compact text for callers that paste this into a prompt or a hook
 	// briefing — notably the Stop hook, which has always passed compact:true
@@ -1742,47 +1763,47 @@ func (s *Server) handleGetTestTargets(ctx context.Context, req mcp.CallToolReque
 	if isCompact(req) {
 		var b strings.Builder
 		// An empty static set does not suppress inferred candidates below.
-		if len(targets) == 0 {
+		if len(report.targets) == 0 {
 			b.WriteString(noStaticTests + "\n")
 		}
-		for _, t := range targets {
+		for _, t := range report.targets {
 			if len(t.Functions) > 0 {
 				fmt.Fprintf(&b, "static: %s %s\n", compactField(t.File), compactField(strings.Join(t.Functions, " ")))
 			} else {
 				fmt.Fprintf(&b, "static: %s\n", compactField(t.File))
 			}
 		}
-		for _, candidate := range candidates {
+		for _, candidate := range report.candidates {
 			fmt.Fprintf(&b, "inferred: %s — %s (%s)\n", compactField(candidate.File), compactField(candidate.Reason), compactField(candidate.SuggestingSymbol))
 		}
-		for _, c := range runCommands {
+		for _, c := range report.runCommands {
 			fmt.Fprintf(&b, "run: %s\n", c)
 		}
-		for _, c := range inferredCommands {
+		for _, c := range report.inferredCommands {
 			fmt.Fprintf(&b, "inferred run: %s\n", c)
 		}
-		if len(uncovered) > 0 {
-			fmt.Fprintf(&b, "without static links: %s\n", compactField(strings.Join(uncovered, " ")))
+		if len(report.uncovered) > 0 {
+			fmt.Fprintf(&b, "without static links: %s\n", compactField(strings.Join(report.uncovered, " ")))
 		}
 		return mcp.NewToolResultText(b.String()), nil
 	}
 
-	note := fmt.Sprintf("%d/%d changed symbols have statically linked tests", len(coveredSymbols), len(ids))
-	if len(targets) == 0 {
+	note := fmt.Sprintf("%d/%d changed symbols have statically linked tests", report.covered, len(ids))
+	if len(report.targets) == 0 {
 		note += "; " + noStaticTests
 	}
 	result := map[string]any{
-		"test_targets":  targets,
-		"run_commands":  runCommands,
-		"total_files":   len(targets),
-		"uncovered":     uncovered,
+		"test_targets":  report.targets,
+		"run_commands":  report.runCommands,
+		"total_files":   len(report.targets),
+		"uncovered":     report.uncovered,
 		"coverage_note": note,
 	}
-	if len(candidates) != 0 {
-		result["inferred_candidates"] = candidates
+	if len(report.candidates) != 0 {
+		result["inferred_candidates"] = report.candidates
 	}
-	if len(inferredCommands) != 0 {
-		result["inferred_run_commands"] = inferredCommands
+	if len(report.inferredCommands) != 0 {
+		result["inferred_run_commands"] = report.inferredCommands
 	}
 	return s.respondJSONOrTOON(ctx, req, result)
 }
@@ -3519,13 +3540,27 @@ func (s *Server) handleEditSymbol(ctx context.Context, req mcp.CallToolRequest) 
 		return s.respondJSONOrTOON(ctx, req, preview)
 	}
 
+	// The same pre-write parse gate as edit_file: a symbol edit is a write
+	// too. A dry run writes nothing and stays parse-free.
+	var prepared *preparedFileProjection
+	var gate parseGateResult
+	allowParseErrors := req.GetBool("allow_parse_errors", false)
+	if parseGateEnabled() {
+		prepared, gate = s.prepareAcknowledgedProjection(ctx, node.FilePath, absPath, content, newContentBytes)
+		if gate.Blocked && !allowParseErrors {
+			return mcp.NewToolResultError(parseGateError(node.FilePath, gate)), nil
+		}
+		indexer.StampPublicationPhase(ctx, indexer.PublicationParseGated)
+	}
+
 	// Write the file atomically while holding the path mutation lock.
 	perm := os.FileMode(0o644)
 	if info, statErr := os.Stat(absPath); statErr == nil {
 		perm = info.Mode().Perm()
 	}
 	commit, writeErr := s.commitFileMutation(ctx, "edit_symbol", mutationID, fingerprint, node.FilePath, absPath, newContentBytes, perm, sourceMutationOperation{
-		kind: sourceWrite,
+		kind:       sourceWrite,
+		projection: prepared,
 		beforeImage: targetBeforeImage{
 			mode:        beforeImageBytes,
 			raw:         content,
@@ -3566,6 +3601,9 @@ func (s *Server) handleEditSymbol(ctx context.Context, req mcp.CallToolRequest) 
 	}
 	if edit.normalized {
 		resp["eol_normalized"] = true
+	}
+	if info := parseGateInfo(gate, allowParseErrors); info != nil {
+		resp["parse_gate"] = info
 	}
 	if reindexOutcome.Err != nil {
 		resp["reindex_error"] = reindexOutcome.Err.Error()

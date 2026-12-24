@@ -127,7 +127,7 @@ func TestEnsureDaemonSupervisorRevalidatesPeerAfterExternalQuery(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := installStaleDaemonFixture(t, "v0.64.10", "v0.64.12")
-			changed := daemonIdentity{version: tc.version, protocol: tc.protocol, protocolKnown: true}
+			changed := daemonIdentity{version: tc.version, peerPID: 27574, protocol: tc.protocol, protocolKnown: true}
 			if tc.mismatch {
 				changed.err = &daemon.ProtocolMismatchError{DaemonVersion: tc.version, DaemonProtocol: tc.protocol, DaemonProtocolKnown: true, ClientProtocol: daemon.ProtocolVersion}
 			}

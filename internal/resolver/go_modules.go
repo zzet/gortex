@@ -78,6 +78,16 @@ func (r *Resolver) pendingGoModuleExtern(e *graph.Edge) bool {
 	}
 	importPath := spec[:sep]
 	caller := r.callerRepoPrefix(e)
+	if caller == "" && r.cachedGetNode(e.From) == nil {
+		// An argument's source is a placeholder until it resolves, so it has no
+		// node to name the repository. Without one, the caller's own module
+		// would look like another repository's. A link put aside by mistake
+		// stays unresolved: its source moves on before the later pass, which
+		// looks for the old one.
+		if prefix := graph.RepoPrefixOfID(e.FilePath); r.goModules[prefix] != "" {
+			caller = prefix
+		}
+	}
 	ownModule := r.goModules[caller]
 	longest := r.goModulePaths.longest(importPath)
 	if len(longest) > len(ownModule) {

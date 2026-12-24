@@ -45,6 +45,7 @@ func readOSFileWithVersion(path string) ([]byte, fileReadVersion, error) {
 	if beforeErr != nil {
 		return nil, fileReadVersion{}, beforeErr
 	}
+	os.SameFile(before, before) // resolves the identity before the read, as statFileVersion does
 	src, err := os.ReadFile(path)
 	if err != nil {
 		return nil, fileReadVersion{}, err
@@ -59,6 +60,18 @@ func readOSFileWithVersion(path string) ([]byte, fileReadVersion, error) {
 	return src, fileReadVersion{
 		info: before, mtime: before.ModTime().UnixNano(), size: before.Size(), valid: true,
 	}, nil
+}
+
+// statFileVersion returns path's version now, or nil without one. On Windows
+// os.Stat leaves the file's identity to be looked up by path at the first
+// comparison, which after a rename into place finds the newer file's. A version
+// kept for a later comparison therefore resolves its identity here.
+func statFileVersion(path string) os.FileInfo {
+	info, err := os.Stat(path)
+	if err != nil || !os.SameFile(info, info) {
+		return nil
+	}
+	return info
 }
 
 func sameFileVersion(a, b os.FileInfo) bool {
@@ -248,6 +261,14 @@ func (b *reparsePendingEnrichmentBatch) recordCatchupErr(err error) {
 }
 
 type reparsePendingEnrichmentBatch struct {
+	// overtaken and bodyOvertaken serve a point attempt whose file changed
+	// again before its version check (incrementalPathMode.overtaken).
+	overtaken     func() bool
+	bodyOvertaken bool
+	bodyRead      fileReadVersion // of the last single-file apply
+	// endBookkeeping ends the open bookkeeping lap (openBookkeepingLap).
+	endBookkeeping func()
+
 	pointPublicationTarget    string
 	pointPublicationCommitted bool
 
@@ -262,7 +283,10 @@ type reparsePendingEnrichmentBatch struct {
 	// npmConsumerFiles are unchanged importers parked by this mutation.
 	npmConsumerFiles []string
 	bindingCallers   []string
-	resolution       resolutionCompletion
+	// methodOwners are the types of other files this mutation gave a method to
+	// or took one from: what they implement is to be inferred again.
+	methodOwners []string
+	resolution   resolutionCompletion
 	// resolutionFenced records that this mutation already cleared the stored
 	// alias digest (resolution_inputs.go ensureResolutionFenced), so later
 	// binding writers of the same mutation need not fence again.

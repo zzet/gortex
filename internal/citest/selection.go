@@ -743,11 +743,16 @@ func (p *Planner) Plan(ctx context.Context, event Event) (Manifest, error) {
 	m.MacOS = p.planMacOS(ctx, event, comparisonBase, changes, changesKnown)
 	planned := m.Matrix
 	m.Matrix = policy.planMatrix(planned, m.MacOS.Selected)
-	if len(m.Matrix.Include) == 0 && len(planned.Include) > 0 {
-		// Every selected package builds only on macOS: running nothing would
-		// pass a change that no job tested.
+	only := policy.darwinOnly(m.Packages)
+	if !m.MacOS.Selected && (len(only) > 0 || len(m.Matrix.Include) == 0 && len(planned.Include) > 0) {
+		// No Linux or Windows job covers these packages, so leaving macOS out
+		// would pass a change that no job tested.
+		reason := "selected packages have test jobs only on macOS"
+		if len(only) > 0 {
+			reason += " (" + strings.Join(only, ", ") + ")"
+		}
 		m.MacOS.Selected = true
-		m.MacOS.Reason = "selected packages have test jobs only on macOS; " + m.MacOS.Reason
+		m.MacOS.Reason = reason + "; " + m.MacOS.Reason
 		m.Matrix = planned
 	}
 	if verifiedDocs && !m.MacOS.Selected && len(m.Matrix.Include) == 0 {
@@ -843,6 +848,9 @@ func (p *Planner) Validate(ctx context.Context, m Manifest, target string, packa
 	if m.Schema != manifestSchema || (m.Mode != "full" && m.Mode != "affected") || (m.Mode == "affected" && m.Deep) || m.Reason == "" || m.MacOS.Reason == "" {
 		return nil, fmt.Errorf("invalid test selection manifest")
 	}
+	if !m.MacOS.Selected && len(requiredMacOSPaths(m.MacOS.Matched)) > 0 {
+		return nil, fmt.Errorf("test selection omits macOS for a change only macOS can check")
+	}
 	if !m.ValidJobScope() {
 		return nil, fmt.Errorf("invalid test selection scope")
 	}
@@ -927,7 +935,7 @@ func (p *Planner) Validate(ctx context.Context, m Manifest, target string, packa
 	if !reflect.DeepEqual(m.Matrix, policy.planMatrix(policy.SelectedMatrix(m.Module, m.Packages), m.MacOS.Selected)) {
 		return nil, fmt.Errorf("selected matrix does not cover selected packages")
 	}
-	if len(m.Matrix.Include) == 0 && hasSelected {
+	if hasSelected && (len(m.Matrix.Include) == 0 || !m.MacOS.Selected && len(policy.darwinOnly(m.Packages)) > 0) {
 		return nil, fmt.Errorf("selected packages have no test jobs")
 	}
 	return append([]string{}, m.Packages[target]...), nil
@@ -985,11 +993,17 @@ func (m Manifest) Summary() string {
 	fmt.Fprintf(&b, "## Test selection\n\nMode: **%s**\n\nScope: **%s**\n\n%s\n\nTest jobs: **%d**\n\n", m.Mode, m.Scope, m.Reason, len(m.Matrix.Include))
 	fmt.Fprintf(&b, "PR microbenchmarks: **%s** — %s\n\n", m.Benchmark.Action, m.Benchmark.Reason)
 	if m.Mode == "full" {
-		deep := "included"
-		if !m.Deep {
-			deep = "omitted (run nightly, manually or with ci:full)"
+		// The final matrix decides the race job: a full pull request is deep
+		// but has no macOS rows unless it asks for them.
+		const omitted = "omitted (run nightly, manually or with ci:full)"
+		race, harness := omitted, omitted
+		if slices.ContainsFunc(m.Matrix.Include, func(r MatrixRow) bool { return r.Partition == darwinRacePartition }) {
+			race = "included"
 		}
-		fmt.Fprintf(&b, "Deep-only work (macOS watcher race job, bench harness tests): **%s**\n\n", deep)
+		if m.Deep {
+			harness = "included"
+		}
+		fmt.Fprintf(&b, "macOS watcher race job: **%s**\n\nBench harness tests: **%s**\n\n", race, harness)
 	}
 	keys := make([]string, 0, len(m.Packages))
 	for key := range m.Packages {
@@ -1028,7 +1042,7 @@ func (m Manifest) Summary() string {
 	case ScopeDocsOnly:
 		b.WriteString("Product builds, lint and runtime smoke are skipped. Planning, CI result and separate security checks remain enabled.\n")
 	default:
-		b.WriteString("Full lint, builds, the macOS build and security checks remain enabled.\nAffected-run coverage is partial and is not uploaded as whole-repository coverage.\n")
+		b.WriteString("Full lint, the Linux and Windows builds and security checks remain enabled; the macOS build runs with the macOS test partitions.\nAffected-run coverage is partial and is not uploaded as whole-repository coverage.\n")
 	}
 	return b.String()
 }
