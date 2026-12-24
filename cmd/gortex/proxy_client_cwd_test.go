@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"os"
 	"path/filepath"
 	"testing"
 
@@ -99,6 +100,48 @@ func TestLiveClientCWD(t *testing.T) {
 	assert.Empty(t, liveClientCWD(func() string { return "" }))
 	assert.Empty(t, liveClientCWD(func() string { return "relative/dir" }))
 	assert.Empty(t, liveClientCWD(func() string { return "/" }), "a root says nothing about the project")
+}
+
+// TestFollowHostCWD: a session started in its host's directory follows the
+// host. So does one whose own directory is no project, and nothing is reported
+// while the host's directory is unknown.
+func TestFollowHostCWD(t *testing.T) {
+	host, worktree := gitProjectDir(t), gitProjectDir(t)
+	plain := t.TempDir()
+	if gitToplevel(plain) != "" {
+		t.Skip("temp dir is inside a git checkout; the no-project case cannot be exercised")
+	}
+	link := filepath.Join(plain, "link")
+	if os.Symlink(host, link) != nil {
+		link = host
+	}
+	for _, tc := range []struct {
+		name, launch string
+		host, want   []string // the first host directory is the one at launch
+	}{
+		{"host's own directory", link, []string{host, host, worktree, host}, []string{host, worktree, host}},
+		{"no project", plain, []string{host, host, worktree}, []string{host, worktree}},
+		{"host unknown", worktree, []string{"", "", ""}, []string{"", ""}},
+		{"host unknown at launch", worktree, []string{"", host}, []string{host}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			now := tc.host[0]
+			follow := followHostCWD(tc.launch, func() string { return now })
+			for i, dir := range tc.host[1:] {
+				now = dir
+				assert.Equal(t, tc.want[i], follow(), "step %d", i+1)
+			}
+		})
+	}
+}
+
+// gitProjectDir is a temporary directory that looks like a Git checkout.
+func gitProjectDir(t *testing.T) string {
+	t.Helper()
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	require.NoError(t, err)
+	require.NoError(t, os.Mkdir(filepath.Join(dir, ".git"), 0o755))
+	return dir
 }
 
 // TestDispatcher_LiveClientCWDOverridesHandshake pins the daemon half: a

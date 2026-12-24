@@ -21,6 +21,7 @@ import (
 	"github.com/zzet/gortex/internal/parser"
 	"github.com/zzet/gortex/internal/parser/languages"
 	"github.com/zzet/gortex/internal/search"
+	"github.com/zzet/gortex/internal/semantic"
 )
 
 type linkRepo struct {
@@ -204,6 +205,123 @@ func TestEditsKeepTheLinksBetweenATypeAndItsMethods(t *testing.T) {
 				r.save(changed)
 			}
 			r.requireFresh()
+		})
+	}
+}
+
+// A type stops satisfying an interface when a save takes away one of its
+// methods or adds one to the interface, though its own file is not read again.
+func TestSaveDropsWhatATypeNoLongerImplements(t *testing.T) {
+	const (
+		pkg    = "package shapes\n"
+		area   = "\nfunc (b *Box) Area() int { return 1 }\n"
+		double = "\nfunc (b *Box) Double() int { return 2 }\n"
+		base   = "\ntype Base struct{}\n\nfunc (Base) Double() int { return 0 }\n"
+		shape  = "\ntype Shape interface {\n\tArea() int\n\tDouble() int\n}\n"
+	)
+	for name, saves := range map[string][]map[string]string{
+		"one method removed":           {{"methods.go": pkg + double}},
+		"both methods removed":         {{"methods.go": pkg}},
+		"method renamed":               {{"methods.go": pkg + strings.Replace(area, "Area", "Size", 1) + double}},
+		"methods' file removed":        {{"methods.go": ""}},
+		"method moved to another file": {{"methods.go": pkg + double, "more.go": pkg + area}},
+		"method removed and back":      {{"methods.go": pkg + double}, {"methods.go": pkg + area + double}},
+		"overridden method removed":    {{"base.go": pkg + "\ntype Base struct{}\n"}},
+		"method added to interface":    {{"shape.go": pkg + strings.Replace(shape, "Area() int", "Area() int\n\tTriple() int", 1)}},
+		"method added and taken back":  {{"shape.go": pkg + strings.Replace(shape, "Area() int", "Area() int\n\tTriple() int", 1)}, {"shape.go": pkg + shape}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			r := newLinkRepo(t, map[string]string{
+				"go.mod":     "module example.test/shapes\n\ngo 1.24\n",
+				"box.go":     pkg + "\ntype Box struct{ Base }\n",
+				"base.go":    pkg + base,
+				"methods.go": pkg + area + double,
+				"shape.go":   pkg + shape,
+			})
+			r.requireEdge("repo/box.go::Box -implements-> repo/shape.go::Shape")
+			r.requireEdge("repo/methods.go::Box.Double -overrides-> repo/base.go::Base.Double")
+			for _, changed := range saves {
+				r.save(changed)
+			}
+			r.requireFresh()
+		})
+	}
+}
+
+// The same in a linked worktree, whose type and link are rows of the shared
+// index: the link goes from the worktree's view and stays in the shared one.
+func TestWorktreeSaveDropsWhatATypeNoLongerImplements(t *testing.T) {
+	const (
+		dir  = "pkg/shapes/"
+		box  = builderRepoPrefix + "/" + dir + "box.go::Box"
+		want = builderRepoPrefix + "/" + dir + "shape.go::Shape"
+	)
+	links := func(r graph.Reader) int {
+		n := 0
+		for _, e := range r.GetOutEdges(box) {
+			if e.Kind == graph.EdgeImplements && e.To == want {
+				n++
+			}
+		}
+		return n
+	}
+	for name, edit := range map[string][3]string{
+		"method removed":            {"methods.go", "Double() int { return 2 * b.Area() }", "Size() int { return 2 }"},
+		"method added to interface": {"shape.go", "Area() int", "Area() int\n\tTriple() int"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			files := linkFiles(dir)
+			f, _, l := mcpChainFixture(t, files, false)
+			shared := collectKindParityRows(f.store)
+			require.Equal(t, 1, links(f.store))
+			view := chainMaterialize(t, f)
+			require.Equal(t, 1, links(view.Reader))
+			view.Close()
+
+			path, original := dir+edit[0], files[dir+edit[0]]
+			for _, content := range []string{strings.Replace(original, edit[1], edit[2], 1), original} {
+				out := mcpEdit(t, l, f, func() { builderWriteFile(t, f.worktree, path, content) })
+				view = chainMaterialize(t, f)
+				if content == original {
+					require.Equal(t, 1, links(view.Reader), "after taking the edit back")
+				} else {
+					require.Zero(t, links(view.Reader))
+				}
+				kindParityCheck(t, name, f.worktree, view.Reader, generationCovered(t, f.store, out.DirtyGenerationID), []string{path})
+				view.Close()
+				require.Equal(t, shared, collectKindParityRows(f.store), "the shared index changed")
+			}
+		})
+	}
+}
+
+// The compiler pass confirms the links of an index and takes none back. A
+// type that embeds nothing cannot have the removed method; one that embeds
+// something may, so its confirmed link stays.
+func TestSaveDropsAConfirmedLinkOnlyWhenItIsDisproved(t *testing.T) {
+	for typ, kept := range map[string]bool{"struct{}": false, "struct{ Base }": true} {
+		t.Run(typ, func(t *testing.T) {
+			r := newLinkRepo(t, map[string]string{
+				"box.go":     "package shapes\n\ntype Box " + typ + "\n",
+				"base.go":    "package shapes\n\ntype Base struct{}\n\nfunc (Base) Area() int { return 0 }\n",
+				"methods.go": "package shapes\n\nfunc (b *Box) Area() int { return 1 }\n",
+				"shape.go":   "package shapes\n\ntype Shape interface{ Area() int }\n",
+			})
+			link := func() *graph.Edge {
+				for _, e := range r.store.GetOutEdges("repo/box.go::Box") {
+					if e.Kind == graph.EdgeImplements && e.To == "repo/shape.go::Shape" {
+						return e
+					}
+				}
+				return nil
+			}
+			confirmed := link()
+			require.NotNil(t, confirmed)
+			semantic.ConfirmEdge(confirmed, "go-types")
+			r.store.PersistEdgeAttributesBatch([]*graph.Edge{confirmed})
+			require.Equal(t, graph.OriginLSPDispatch, link().Origin)
+			r.save(map[string]string{"methods.go": linkOther})
+			require.Equal(t, kept, link() != nil)
 		})
 	}
 }

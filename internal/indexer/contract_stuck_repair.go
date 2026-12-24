@@ -934,7 +934,10 @@ func (r *ContractStuckRepair) repairHeader(ctx context.Context, state *contractR
 		}
 	})
 	r.logRepair(repo, viewmetrics.ContractRepairPendingHeader, nil, err)
-	if err != nil {
+	// With a file it could not renew the rebuild accepted the header all the
+	// same, and the next one would end alike: there is nothing left to retry.
+	var kept *contractBaselineKeptReceiptError
+	if err != nil && !errors.As(err, &kept) {
 		state.headerBackoff = min(max(r.period, 2*state.headerBackoff), contractRepairBusyBackoffMax*r.period)
 		state.headerRetryAt = time.Now().Add(state.headerBackoff)
 		return

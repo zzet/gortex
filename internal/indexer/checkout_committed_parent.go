@@ -240,14 +240,18 @@ func (c *CheckoutCoordinator) completeCommittedLayer(ctx context.Context, genera
 	return completeCommittedParentProducers(states)
 }
 
+// completeCommittedParentProducers reports whether a layer with these producer
+// rows may be reused or built over. A layer marked only because its tree lacks
+// an extended config qualifies: refusing it would rebuild the same layer, with
+// the same mark, on every cycle.
 func completeCommittedParentProducers(states []store_sqlite.ProducerCompleteness) bool {
 	local, incoming := false, false
 	for _, state := range states {
 		switch state.Producer {
 		case string(graphview.CapResolutionLocal):
-			local = state.State == store_sqlite.ProducerStateComplete
+			local = wholeForItsTree(state)
 		case string(graphview.CapIncomingEdges):
-			incoming = state.State == store_sqlite.ProducerStateComplete
+			incoming = wholeForItsTree(state)
 		}
 	}
 	return local && incoming

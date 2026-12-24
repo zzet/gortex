@@ -3,26 +3,25 @@ package mcp
 import (
 	"context"
 	"errors"
+	"fmt"
+	"sync"
+	"time"
 )
 
-const maxConcurrentExpensiveAnalyses = 1
+const (
+	analysisBusyRetryWithoutDeadline = 5 * time.Second
+)
 
 var (
-	errAnalysisBusy        = errors.New("expensive analysis already running; retry after it completes")
-	errAnalysisWarmup      = errors.New("expensive analysis unavailable until daemon enrichment completes; retry after workspace readiness reaches a terminal phase (enrichment_complete or warmup_incomplete)")
-	expensiveAnalysisSlots = make(chan struct{}, maxConcurrentExpensiveAnalyses)
+	errAnalysisBusy   = errors.New("expensive analysis already running")
+	errAnalysisWarmup = errors.New("expensive analysis unavailable until daemon enrichment completes; retry after workspace readiness reaches a terminal phase (enrichment_complete or warmup_incomplete)")
+	analyses          struct {
+		sync.Mutex
+		current, abandoned *analysisHolder
+	}
 )
 
-// expensiveAnalyzeKinds identifies operations that scan or materialize a
-// substantial fraction of the graph. They have dedicated admission so editor
-// background audits cannot consume every general MCP dispatcher slot, and so
-// two of them cannot run concurrently and double the peak footprint.
-//
-// Membership is decided by one question: does the kind materialize the whole
-// node or edge corpus? The second group below all do — via scopedNodes (which
-// is AllNodes with a Go-side filter) or a direct AllEdges — and were missing,
-// so a pair of them could overlap the graph-sized allocation the first group
-// is gated against.
+// expensiveAnalyzeKinds gates whole-corpus scans separately from the general dispatcher.
 var expensiveAnalyzeKinds = map[string]struct{}{
 	"bottlenecks": {},
 	"clusters":    {},
@@ -48,6 +47,7 @@ var expensiveAnalyzeKinds = map[string]struct{}{
 	"uikit_classes":               {}, // AllNodes
 }
 
+// Allow one replacement while a cancelled handler finishes a scan that ignores ctx.
 func (s *Server) acquireAnalyzeAdmission(ctx context.Context, kind string) (func(), error) {
 	if _, expensive := expensiveAnalyzeKinds[kind]; !expensive {
 		return func() {}, nil
@@ -58,10 +58,40 @@ func (s *Server) acquireAnalyzeAdmission(ctx context.Context, kind string) (func
 	if s != nil && s.warmupSnapshot().enrichmentIncomplete() {
 		return nil, errAnalysisWarmup
 	}
-	select {
-	case expensiveAnalysisSlots <- struct{}{}:
-		return func() { <-expensiveAnalysisSlots }, nil
-	default:
-		return nil, errAnalysisBusy
+	analyses.Lock()
+	defer analyses.Unlock()
+	if current := analyses.current; current != nil {
+		if current.ctx.Err() == nil || analyses.abandoned != nil {
+			return nil, current.busyError()
+		}
+		analyses.abandoned = current
 	}
+	holder := &analysisHolder{ctx: ctx, kind: kind, started: time.Now()}
+	analyses.current = holder
+	return func() {
+		analyses.Lock()
+		defer analyses.Unlock()
+		switch holder {
+		case analyses.current:
+			analyses.current = nil
+		case analyses.abandoned:
+			analyses.abandoned = nil
+		}
+	}, nil
+}
+
+type analysisHolder struct {
+	ctx     context.Context
+	kind    string
+	started time.Time
+}
+
+func (h *analysisHolder) busyError() error {
+	deadline, _ := h.ctx.Deadline()
+	retry := analysisBusyRetryWithoutDeadline
+	if !deadline.IsZero() && h.ctx.Err() == nil {
+		retry = max(time.Until(deadline), time.Second)
+	}
+	return fmt.Errorf("%w (%q, started %s ago); retry after %ds",
+		errAnalysisBusy, h.kind, time.Since(h.started).Round(time.Second), int((retry+time.Second-1)/time.Second))
 }

@@ -236,8 +236,10 @@ func (idx *Indexer) refreshIncrementalContractManifests(files []string) (Derived
 		switch filepath.ToSlash(relPath) {
 		case "go.mod":
 			if idx.config.Coverage.IsEnabled("modules") {
+				dependencies := idx.storedGoModDependencies(graphPath)
 				idx.graph.EvictFile(graphPath)
 				idx.extractOneModuleManifestSource("go.mod", src, modules.ParseGoMod, readGoModModulePath)
+				plan.Files = append(plan.Files, idx.restoreGoModDependencies(graphPath, src, dependencies)...)
 			}
 		case "go.work":
 			// The Go semantic loader consumes go.work from disk when an affected

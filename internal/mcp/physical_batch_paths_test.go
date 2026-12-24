@@ -13,6 +13,7 @@ import (
 
 	"github.com/zzet/gortex/internal/config"
 	"github.com/zzet/gortex/internal/indexer"
+	"github.com/zzet/gortex/internal/platform"
 )
 
 func physicalPathEdit(path, old, replacement string) map[string]any {
@@ -339,12 +340,12 @@ func TestPhysicalBatchSameTarget(t *testing.T) {
 	fresh := restartPhysicalBatch(t, f)
 	fresh.srv.batchDurabilityOverride = events
 	changed := []any{changes[0], physicalPathEdit("repo/edit.go", "Middle", "Final")}
-	before, err := os.ReadFile(batchManifestPath(id))
+	before, err := platform.ReadFile(batchManifestPath(id))
 	require.NoError(t, err)
 	previewPhysicalPaths(t, fresh, id, changed, 0)
 	_, registered := fresh.srv.batchTransactions.Load(id)
 	require.False(t, registered)
-	after, err := os.ReadFile(batchManifestPath(id))
+	after, err := platform.ReadFile(batchManifestPath(id))
 	require.NoError(t, err)
 	require.Equal(t, before, after)
 	conflict := fresh.facade(t, fresh.worktree, "edit", worktreeBatchArgs(changed, id))
