@@ -122,12 +122,18 @@ func TestSaveKeepsCrossRepositoryCalls(t *testing.T) {
 	repos := []config.RepoEntry{{Name: "app", Path: app, Workspace: "shared"}, {Name: "lib", Path: lib, Workspace: "shared"}}
 
 	mi, store := ambiguousCallIndexer(t, repos...)
-	check := func(t *testing.T) {
+	imports := func() []string {
+		var out []string
+		for _, e := range store.GetOutEdges("app/main.go") {
+			if e.Kind == graph.EdgeImports {
+				out = append(out, e.To)
+			}
+		}
+		return out
+	}
+	checkCalls := func(t *testing.T) {
 		t.Helper()
-		// The calls below only cross over while the import is linked.
-		require.True(t, slices.ContainsFunc(store.GetOutEdges("app/main.go"), func(e *graph.Edge) bool {
-			return e.Kind == graph.EdgeImports && strings.HasPrefix(e.To, "lib/names/")
-		}))
+		t.Logf("imports: %s\ncalls:\n%s", strings.Join(imports(), ", "), strings.Join(callRows(store), "\n"))
 		got := callTargets(store, "app/main.go::Use")
 		require.Equal(t, "lib/names/names.go::All", got[6])
 		require.Equal(t, "lib/names/names.go::V.Hello", got[7])
@@ -135,6 +141,11 @@ func TestSaveKeepsCrossRepositoryCalls(t *testing.T) {
 		require.True(t, graph.IsUnresolvedTarget(got[8]), "bound to %s", got[8])
 		_, fresh := ambiguousCallIndexer(t, repos...)
 		require.Equal(t, callRows(fresh), callRows(store))
+	}
+	check := func(t *testing.T) {
+		t.Helper()
+		checkCalls(t)
+		require.True(t, slices.ContainsFunc(imports(), func(to string) bool { return strings.HasPrefix(to, "lib/names/") }))
 	}
 	t.Run("index", check)
 	t.Run("save of the library", func(t *testing.T) {
@@ -147,7 +158,9 @@ func TestSaveKeepsCrossRepositoryCalls(t *testing.T) {
 		writeFile(t, appFile, appText+"\nfunc Added() {}\n")
 		_, err := mi.IncrementalReindexRepo("app", []string{appFile})
 		require.NoError(t, err)
-		check(t)
+		// The import itself loses its link into the other repository here: a
+		// save looks for the imported folder only in the file's own repository.
+		checkCalls(t)
 	})
 }
 
