@@ -28,31 +28,37 @@ import (
 	"github.com/zzet/gortex/internal/resolver"
 )
 
-// refusal picks the batches of rebound references a store refuses, by the new
-// targets of their references or by their number. Batches count from the first
-// scan for unresolved references.
-type refusal func(batch int64, targets []string) bool
+// refusal picks the batches of rebound references a store refuses, by the
+// references that get another target or by their number. Batches count from the
+// first scan for unresolved references.
+type refusal func(batch int64, moves []move) bool
 
-func refuseNone(int64, []string) bool { return false }
+// move is the old and the new target of a reference.
+type move struct{ from, to string }
 
-func refuseAll(int64, []string) bool { return true }
+func refuseNone(int64, []move) bool { return false }
 
-func refuseBatch(n int64) refusal { return func(batch int64, _ []string) bool { return batch == n } }
+func refuseAll(int64, []move) bool { return true }
 
-// refuseFirst refuses the first batch with a matching target.
-func refuseFirst(match func(target string) bool) refusal {
+func refuseBatch(n int64) refusal { return func(batch int64, _ []move) bool { return batch == n } }
+
+// refuseFirst refuses the first batch with a matching reference.
+func refuseFirst(match func(move) bool) refusal {
 	var refused atomic.Bool
-	return func(_ int64, targets []string) bool {
-		return slices.ContainsFunc(targets, match) && refused.CompareAndSwap(false, true)
+	return func(_ int64, moves []move) bool {
+		return slices.ContainsFunc(moves, match) && refused.CompareAndSwap(false, true)
 	}
 }
 
 // toParameter matches what the dataflow step writes: it leads an argument on from
-// the called function to the parameter.
-func toParameter(target string) bool { return strings.Contains(target, "#param:") }
+// the called function to the parameter. The resolver leads references to
+// parameters as well, but from a name.
+func toParameter(m move) bool {
+	return strings.Contains(m.to, "#param:") && !graph.IsUnresolvedTarget(m.from)
+}
 
 // toOutsideCall matches the derived links for calls into other modules.
-func toOutsideCall(target string) bool { return strings.HasPrefix(target, "external-call::") }
+func toOutsideCall(m move) bool { return strings.HasPrefix(m.to, "external-call::") }
 
 // refusingWriteStore refuses batches of rebound references, as the store does
 // when its writer stays busy for longer than a rebind waits.
@@ -69,8 +75,8 @@ func (s *refusingWriteStore) BeginUnresolvedEdgeScan(ctx context.Context) (graph
 	return s.Store.BeginUnresolvedEdgeScan(ctx)
 }
 
-func (s *refusingWriteStore) refuses(size int, targets []string) bool {
-	return size > 0 && s.scanned.Load() && s.refuse.Load().(refusal)(s.batches.Add(1), targets)
+func (s *refusingWriteStore) refuses(size int, moves []move) bool {
+	return size > 0 && s.scanned.Load() && s.refuse.Load().(refusal)(s.batches.Add(1), moves)
 }
 
 func (s *refusingWriteStore) RefusedRebinds() int64 { return s.refused.Load() }
@@ -86,14 +92,14 @@ func (s *refusingWriteStore) ReindexEdgesApplied(batch []graph.EdgeReindex) bool
 }
 
 func (s *refusingWriteStore) ReindexEdgesTryApplied(batch []graph.EdgeReindex, maxWait time.Duration) bool {
-	var targets []string
+	var moves []move
 	for i := range batch {
-		// A reference that only gets another source has no new target.
-		if to := batch[i].Edge.To; to != batch[i].OldTo {
-			targets = append(targets, to)
+		// A reference that only gets another source keeps its target.
+		if m := (move{batch[i].OldTo, batch[i].Edge.To}); m.from != m.to {
+			moves = append(moves, m)
 		}
 	}
-	return !s.refuses(len(batch), targets) && s.Store.ReindexEdgesTryApplied(batch, maxWait)
+	return !s.refuses(len(batch), moves) && s.Store.ReindexEdgesTryApplied(batch, maxWait)
 }
 
 func (s *refusingWriteStore) ReindexUnresolvedEdgeTargets(batch []graph.UnresolvedEdgeTargetReindex) {
@@ -101,11 +107,11 @@ func (s *refusingWriteStore) ReindexUnresolvedEdgeTargets(batch []graph.Unresolv
 }
 
 func (s *refusingWriteStore) ReindexUnresolvedEdgeTargetsApplied(batch []graph.UnresolvedEdgeTargetReindex) bool {
-	targets := make([]string, len(batch))
+	moves := make([]move, len(batch))
 	for i := range batch {
-		targets[i] = batch[i].NewTo
+		moves[i] = move{batch[i].Old.To, batch[i].NewTo}
 	}
-	if s.refuses(len(batch), targets) {
+	if s.refuses(len(batch), moves) {
 		s.refused.Add(1)
 		return false
 	}
@@ -549,11 +555,11 @@ func TestLostArgumentLinksAreReportedOncePerPass(t *testing.T) {
 	repo := writeShelfRepository(t)
 	normal := runColdStart(t, repo, refuseNone)
 	var lost atomic.Int64
-	start := runColdStart(t, repo, func(_ int64, targets []string) bool {
-		if !slices.ContainsFunc(targets, toParameter) {
+	start := runColdStart(t, repo, func(_ int64, moves []move) bool {
+		if !slices.ContainsFunc(moves, toParameter) {
 			return false
 		}
-		lost.Add(int64(len(targets)))
+		lost.Add(int64(len(moves)))
 		return true
 	})
 	require.ErrorIs(t, start.warmup.resolveErr, resolver.ErrReindexWriteRefused)
@@ -591,7 +597,7 @@ func TestIncompleteStartupWaitsForTheDerivedLinks(t *testing.T) {
 		start.store.refuse.Store(refuse)
 		retryWarmupCatchup(t.Context(), start.state, controller, start.logger, start.warmup, time.Now(), []time.Duration{0})
 	}
-	retry(func(_ int64, targets []string) bool { return slices.ContainsFunc(targets, toOutsideCall) })
+	retry(func(_ int64, moves []move) bool { return slices.ContainsFunc(moves, toOutsideCall) })
 	requireComplete(false, "after a retry that lost a derived link")
 	retry(refuseNone)
 	requireComplete(true, "after a retry without a refusal")
