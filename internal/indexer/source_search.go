@@ -122,6 +122,74 @@ func (idx *Indexer) CurrentSourceSearchFileEntries(ctx context.Context, root str
 	return files, err
 }
 
+// AdmitCurrentSourceSearchFile applies the disk corpus policy to one
+// already-scoped file. It is the per-file equivalent of
+// CurrentSourceSearchFileEntries: it includes hierarchical ignore files,
+// symlink confinement, size/content admission and untracked asset rules.
+func (idx *Indexer) AdmitCurrentSourceSearchFile(ctx context.Context, root, rel string, allow, allowDir func(string) bool, patterns []string) (bool, error) {
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	relPath := filepath.FromSlash(rel)
+	if !filepath.IsLocal(relPath) {
+		return false, nil
+	}
+	rel = filepath.ToSlash(filepath.Clean(relPath))
+	if allow != nil && !allow(rel) {
+		return false, nil
+	}
+	abs := filepath.Join(root, filepath.FromSlash(rel))
+
+	dirRel := filepath.Dir(filepath.FromSlash(rel))
+	for dirRel != "." {
+		if allowDir != nil && !allowDir(filepath.ToSlash(dirRel)) {
+			return false, nil
+		}
+		parent := filepath.Dir(dirRel)
+		if parent == dirRel {
+			break
+		}
+		dirRel = parent
+	}
+
+	matcher := idx.sourceSearchMatcher(patterns)
+	ignores := excludes.NewHierarchicalWithDiagnostics(root, dirIgnoreFiles, func(dir string, m *excludes.Matcher) {
+		idx.warnExcludedNegationsAt(m, dir)
+	})
+	if sourceSearchExcluded(matcher, ignores, root, abs, false) {
+		return false, nil
+	}
+	if pathguard.SymlinkEscapes(abs, root) {
+		return false, nil
+	}
+	info, err := os.Stat(abs)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return false, nil
+		}
+		return false, err
+	}
+	if !info.Mode().IsRegular() {
+		return false, nil
+	}
+
+	adm := idx.admitUnexcludedWalkFile(abs, info.Size())
+	if !adm.admit {
+		return false, nil
+	}
+	if content := idx.newContentAdmissionGate(); content != nil {
+		if _, skip := content.skip(adm.lang, info.Size()); skip {
+			return false, nil
+		}
+	}
+	if untracked := idx.newUntrackedAssetGate(ctx, root); untracked != nil {
+		if _, skip := untracked.skip(adm.lang, abs); skip {
+			return false, nil
+		}
+	}
+	return true, nil
+}
+
 // sourceSearchExcluded applies the index walk's exclusion rules
 // (shouldExcludeRules) to a source-search candidate, so search_text admits
 // exactly what the index would: no .git content, only the MCP config files in

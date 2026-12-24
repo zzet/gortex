@@ -472,6 +472,64 @@ func (s *Server) sourceSearchTextAttemptWithRoot(parent, scanCtx, finalizeCtx co
 	}
 	outcome.scanned = scannedText
 
+	scratch := make([]byte, sourceSearchVerifyScratch)
+	preverifiedMatches := make([]enrichedTextMatch, 0, totalMatches)
+	preverifiedAny := false
+	for i := range scannedFiles {
+		file := &scannedFiles[i]
+		if len(file.rows) == 0 {
+			continue
+		}
+		if err := runSourceSearchHook(finalizeCtx, sourceSearchStageBeforeFileAdmission, file.path); err != nil {
+			if perr := parent.Err(); perr != nil {
+				return nil, perr
+			}
+			if sourceSearchPhaseCutoff(parent, finalizeCtx, err) {
+				break
+			}
+			return nil, err
+		}
+		admitted := true
+		if !file.overlay {
+			var err error
+			admitted, err = domain.idx.AdmitCurrentSourceSearchFile(finalizeCtx, root.canonical, file.path, domain.allow, domain.allowDir, s.sourceSearchPatterns(view))
+			if err != nil {
+				if perr := parent.Err(); perr != nil {
+					return nil, perr
+				}
+				if sourceSearchPhaseCutoff(parent, finalizeCtx, err) {
+					break
+				}
+				return nil, fmt.Errorf("source search file admission: %w", err)
+			}
+		}
+		if !admitted {
+			continue
+		}
+		if err := s.verifyScannedTextFile(parent, finalizeCtx, root, file, scratch); err != nil {
+			if perr := parent.Err(); perr != nil {
+				return nil, perr
+			}
+			if sourceSearchPhaseCutoff(parent, finalizeCtx, err) {
+				break
+			}
+			if sourceSearchMovedError(err) {
+				return nil, errSourceSnapshotMoved
+			}
+			return nil, fmt.Errorf("source search verification: %w", err)
+		}
+		file.verified = true
+		preverifiedAny = true
+		preverifiedMatches = append(preverifiedMatches, file.rows...)
+	}
+	partialHitOutcome := func(reason string) *sourceTextOutcome {
+		outcome.matches = preverifiedMatches
+		outcome.verified = preverifiedAny
+		outcome.coverage = "partial"
+		outcome.partialReason = reason
+		return outcome
+	}
+
 	// Second admission walk: mandatory before any checkout row or conclusive
 	// coverage classification is published.
 	if err := runSourceSearchHook(finalizeCtx, sourceSearchStageBeforeSecondInventory, ""); err != nil {
@@ -479,7 +537,7 @@ func (s *Server) sourceSearchTextAttemptWithRoot(parent, scanCtx, finalizeCtx co
 			return nil, perr
 		}
 		if sourceSearchPhaseCutoff(parent, finalizeCtx, err) {
-			return outcome.dropCheckoutRows("deadline_exceeded"), nil
+			return partialHitOutcome("deadline_exceeded"), nil
 		}
 		return nil, err
 	}
@@ -487,7 +545,7 @@ func (s *Server) sourceSearchTextAttemptWithRoot(parent, scanCtx, finalizeCtx co
 		if perr := parent.Err(); perr != nil {
 			return nil, perr
 		}
-		return outcome.dropCheckoutRows("deadline_exceeded"), nil
+		return partialHitOutcome("deadline_exceeded"), nil
 	}
 	patterns := s.sourceSearchPatterns(view)
 	second, err := s.sourceSearchInventory(finalizeCtx, view, root.canonical, domain.idx, domain.allow, domain.allowDir, patterns)
@@ -496,7 +554,7 @@ func (s *Server) sourceSearchTextAttemptWithRoot(parent, scanCtx, finalizeCtx co
 			return nil, perr
 		}
 		if sourceSearchPhaseCutoff(parent, finalizeCtx, err) || (finalizeCtx.Err() != nil && (errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded))) {
-			return outcome.dropCheckoutRows("deadline_exceeded"), nil
+			return partialHitOutcome("deadline_exceeded"), nil
 		}
 		if errors.Is(err, indexer.ErrSourceSearchBudget) {
 			return nil, err
@@ -513,7 +571,6 @@ func (s *Server) sourceSearchTextAttemptWithRoot(parent, scanCtx, finalizeCtx co
 		return nil, errSourceSnapshotMoved
 	}
 
-	scratch := make([]byte, sourceSearchVerifyScratch)
 	verifiedMatches := make([]enrichedTextMatch, 0, totalMatches)
 	verifiedAny := false
 	hitVerifyInterrupted := false

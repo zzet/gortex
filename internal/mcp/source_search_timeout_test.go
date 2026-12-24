@@ -182,14 +182,96 @@ func TestSourceSearchTimeoutBoundaryInterruptions(t *testing.T) {
 		require.NoError(t, err)
 		require.False(t, res.IsError, viewResultText(t, res))
 		got := resultJSON(t, res)
-		require.Empty(t, got["matches"], "no completed second walk means no checkout rows")
+		require.Equal(t, float64(1), got["count"])
+		require.Equal(t, "a.go", got["matches"].([]any)[0].(map[string]any)["path"])
 		require.Equal(t, false, got["count_is_exact"])
-		require.Contains(t, got["partial_note"], "does not establish absence")
+		require.Contains(t, got["partial_note"], "verified prefix")
 		evidence := got["source_evidence"].(map[string]any)
-		require.Equal(t, false, evidence["verified"])
+		require.Equal(t, true, evidence["verified"])
 		require.Equal(t, float64(1), evidence["files_scanned"])
 		require.Equal(t, "partial", evidence["coverage"])
 		require.Equal(t, "deadline_exceeded", evidence["partial_reason"])
+	})
+
+	t.Run("changed hit is not returned", func(t *testing.T) {
+		srv, root := setupTestServer(t)
+		require.NoError(t, os.Remove(filepath.Join(root, "main.go")))
+		writeFiles(t, root, map[string]string{"a.go": "package a\n// needle alpha\n"})
+		mutated := false
+		hook := func(stage sourceSearchStage, target string) error {
+			switch stage {
+			case sourceSearchStageBeforeFileAdmission:
+				if target == "a.go" && !mutated {
+					mutated = true
+					require.NoError(t, os.WriteFile(filepath.Join(root, "a.go"), []byte("package a\n// ordinary\n"), 0o644))
+				}
+			case sourceSearchStageBeforeSecondInventory:
+				return errSourceSearchCutoff
+			}
+			return nil
+		}
+		ctx := withSourceSearchHook(sourceSearchTextContext(root), hook)
+		res, err := callSourceSearchText(t, srv, ctx, map[string]any{"query": "needle", "format": "json"})
+		require.NoError(t, err)
+		require.False(t, res.IsError, viewResultText(t, res))
+		got := resultJSON(t, res)
+		require.True(t, mutated)
+		require.Empty(t, got["matches"])
+		require.Contains(t, got["partial_note"], "does not establish absence")
+	})
+
+	t.Run("removed hit is not returned", func(t *testing.T) {
+		srv, root := setupTestServer(t)
+		require.NoError(t, os.Remove(filepath.Join(root, "main.go")))
+		writeFiles(t, root, map[string]string{"a.go": "package a\n// needle alpha\n"})
+		removed := false
+		hook := func(stage sourceSearchStage, target string) error {
+			switch stage {
+			case sourceSearchStageBeforeFileAdmission:
+				if target == "a.go" && !removed {
+					removed = true
+					require.NoError(t, os.Remove(filepath.Join(root, "a.go")))
+				}
+			case sourceSearchStageBeforeSecondInventory:
+				return errSourceSearchCutoff
+			}
+			return nil
+		}
+		ctx := withSourceSearchHook(sourceSearchTextContext(root), hook)
+		res, err := callSourceSearchText(t, srv, ctx, map[string]any{"query": "needle", "format": "json"})
+		require.NoError(t, err)
+		require.False(t, res.IsError, viewResultText(t, res))
+		got := resultJSON(t, res)
+		require.True(t, removed)
+		require.Empty(t, got["matches"])
+		require.Contains(t, got["partial_note"], "does not establish absence")
+	})
+
+	t.Run("nested ignore excludes hit", func(t *testing.T) {
+		srv, root := setupTestServer(t)
+		require.NoError(t, os.Remove(filepath.Join(root, "main.go")))
+		writeFiles(t, root, map[string]string{"nested/a.go": "package a\n// needle alpha\n"})
+		ignored := false
+		hook := func(stage sourceSearchStage, target string) error {
+			switch stage {
+			case sourceSearchStageBeforeFileAdmission:
+				if target == "nested/a.go" && !ignored {
+					ignored = true
+					require.NoError(t, os.WriteFile(filepath.Join(root, "nested", ".ignore"), []byte("a.go\n"), 0o644))
+				}
+			case sourceSearchStageBeforeSecondInventory:
+				return errSourceSearchCutoff
+			}
+			return nil
+		}
+		ctx := withSourceSearchHook(sourceSearchTextContext(root), hook)
+		res, err := callSourceSearchText(t, srv, ctx, map[string]any{"query": "needle", "format": "json"})
+		require.NoError(t, err)
+		require.False(t, res.IsError, viewResultText(t, res))
+		got := resultJSON(t, res)
+		require.True(t, ignored)
+		require.Empty(t, got["matches"])
+		require.Contains(t, got["partial_note"], "does not establish absence")
 	})
 
 	t.Run("hit verification prefix", func(t *testing.T) {
