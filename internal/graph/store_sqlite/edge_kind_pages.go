@@ -25,11 +25,11 @@ const (
 	edgesByFileHint = ` INDEXED BY ` + edgesByFileIndexName
 )
 
-var edgeIndexHint = regexp.MustCompile(` INDEXED BY edges_by_\w+`)
+var edgeIndexHint = regexp.MustCompile(` INDEXED BY (edges_by_\w+|nodes_by_file)`)
 
-// readIndexed runs a statement that names indexes of edges. A cold bulk window
-// drops most of them, and naming a missing one fails the statement before it
-// starts: it then runs with no index of edges named.
+// readIndexed runs a statement that names indexes of edges, or the one that finds
+// the nodes of a file. A cold bulk window drops most of them, and naming a missing
+// one fails the statement before it starts: it then runs with none of them named.
 func readIndexed[T any](query string, read func(query string) (T, error)) (T, error) {
 	out, err := read(query)
 	if isNoSuchIndexErr(err) {
