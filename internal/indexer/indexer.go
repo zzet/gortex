@@ -8283,12 +8283,14 @@ func (idx *Indexer) incrementalReindexPathsMode(
 	}
 
 	// Added discovery roots find implementations without acquiring deletion
-	// authority outside the caller's request. A partial pass instead revisits
-	// only its failed files under the same inputs.
+	// authority outside the caller's request. A partial pass revisits only its
+	// failed files under the same inputs. Under changed ones it needs them too,
+	// because the walk of the root takes JS/TS files only.
 	var extra []string
 	if idx.resolutionInputsChanged && !fullRoot {
 		extra = []string{absRoot}
-	} else if idx.resolutionRetry != nil && !fullRoot {
+	}
+	if idx.resolutionRetry != nil && !fullRoot {
 		for rel := range idx.resolutionRetry.files {
 			extra = append(extra, rel)
 		}
@@ -8629,6 +8631,19 @@ func (idx *Indexer) incrementalReindexPathsMode(
 			// later pass takes them again, and their catch-up never runs.
 			finished := appendUniqueSorted(idx.graphFilePaths(reparsedFiles), markerBatch.bindingCallers...)
 			idx.recordPendingResolutionRetry(finished, true, invalidation)
+			if len(discoveryFailed) == 0 {
+				// A retry that names no files reads every JS/TS file of the
+				// repository again. Name those of the rest that no later pass
+				// finds by itself: the files only this pass added, because they
+				// used a deleted one, the ones a changed config or an earlier
+				// stop concerns, and in Merkle mode all of them, because their
+				// new hashes are stored already.
+				completion.retryScoped = true
+				completion.failed = slices.DeleteFunc(appendUniqueSorted(failedFiles, missingRetry...), func(path string) bool {
+					_, stale := slices.BinarySearch(staleFiles, path)
+					return stale && !merkleMode && !idx.inputsStaleForFile(idx.relKey(path))
+				})
+			}
 		}
 		return nil, err
 	}
