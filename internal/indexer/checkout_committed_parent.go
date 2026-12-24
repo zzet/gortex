@@ -120,8 +120,9 @@ func (c *CheckoutCoordinator) chooseCommitBase(
 		search.held = routed
 	case routed.pinned:
 		// A replaced dedicated base keeps its retention policy: the choice is
-		// made among the layers standing on it.
-		search.anchor = routed
+		// made among the layers standing on it, unless the branch has caught up
+		// with the base that replaced it.
+		search.anchor, search.current = routed, primary
 	}
 	return c.searchCommitBase(ctx, search)
 }
@@ -135,7 +136,9 @@ type committedParentSearch struct {
 	held primaryBase
 	// leaving is the commit layer the checkout's tree has just moved off: the
 	// usual parent of its next commit.
-	leaving    store_sqlite.ViewGeneration
+	leaving store_sqlite.ViewGeneration
+	// current is the family's current base when anchor is one it has replaced.
+	current    primaryBase
 	targetTree string
 }
 
@@ -152,8 +155,9 @@ func (c *CheckoutCoordinator) chooseCommittedParent(
 
 // searchCommitBase decides in this order: a layer that already describes the
 // target, whatever it was built over; the parent a parked build of the target
-// stands on; the parent the checkout already holds, while it is close enough;
-// the closest other layer; the dedicated base.
+// stands on; the family's current base, once a checkout on a replaced one has
+// caught up with it; the parent the checkout already holds, while it is close
+// enough; the closest other layer; the dedicated base.
 func (c *CheckoutCoordinator) searchCommitBase(ctx context.Context, search committedParentSearch) commitBaseChoice {
 	anchor, held, targetTree := search.anchor, search.held, search.targetTree
 	direct := commitBaseChoice{base: anchor, fallback: anchor, anchorChanges: -1}
@@ -233,12 +237,15 @@ func (c *CheckoutCoordinator) searchCommitBase(ctx context.Context, search commi
 		return choice
 	}
 
-	if len(candidates) == 0 && held.pinAnchor <= 0 {
+	if len(candidates) == 0 && held.pinAnchor <= 0 && search.current.generationID <= 0 {
 		return direct
 	}
 	directChanges, err := diffTreeChanges(ctx, c.root, anchor.treeOID, targetTree)
 	if err != nil {
 		return undecided
+	}
+	if c.currentBaseIsCloser(ctx, search, len(directChanges)) {
+		return c.searchCommitBase(ctx, committedParentSearch{anchor: search.current, targetTree: targetTree})
 	}
 	if held.pinAnchor > 0 {
 		heldChanges, err := diffTreeChanges(ctx, c.root, held.treeOID, targetTree)
@@ -275,6 +282,51 @@ func (c *CheckoutCoordinator) searchCommitBase(ctx context.Context, search commi
 			zap.Int("base_changed_paths", len(directChanges)))
 	}
 	return best
+}
+
+// currentBaseIsCloser reports whether a checkout on a replaced base builds its
+// next commit over the base that replaced it. A branch that has merged or been
+// rebased onto the new main differs from the old base by everything main gained,
+// so staying makes every later commit pay for changes that are not its own, and
+// keeps the old base stored.
+//
+// The checkout's own last layer still wins while it is much closer, and a current
+// base without the type checker's rows never replaces one that has them.
+func (c *CheckoutCoordinator) currentBaseIsCloser(ctx context.Context, search committedParentSearch, anchorChanges int) bool {
+	if search.current.generationID <= 0 || !validGitOID(search.current.treeOID) ||
+		c.typeCheckedLayer(search.anchor.generationID) && !c.typeCheckedLayer(search.current.generationID) {
+		return false
+	}
+	current, err := diffTreeChanges(ctx, c.root, search.current.treeOID, search.targetTree)
+	if err != nil || len(current) > anchorChanges {
+		return false
+	}
+	if search.leaving.BaseGenerationID == search.anchor.generationID && validGitOID(search.leaving.TreeOID) {
+		own, err := diffTreeChanges(ctx, c.root, search.leaving.TreeOID, search.targetTree)
+		if err != nil || closeCommittedParent(len(own), len(current)) {
+			return false
+		}
+	}
+	c.logger.Info("checkout coordinator: commit layer leaves a replaced base",
+		zap.String("checkout", c.checkoutID),
+		zap.Int64("replaced_base", search.anchor.generationID),
+		zap.Int64("current_base", search.current.generationID),
+		zap.Int("replaced_changed_paths", anchorChanges),
+		zap.Int("current_changed_paths", len(current)))
+	return true
+}
+
+func (c *CheckoutCoordinator) typeCheckedLayer(generationID int64) bool {
+	states, err := c.store.AtGeneration(generationID).ProducerStates()
+	return err == nil && typeChecked(states)
+}
+
+// typeChecked reports whether a generation carries the type checker's rows for
+// every Go file in it.
+func typeChecked(states []store_sqlite.ProducerCompleteness) bool {
+	return slices.ContainsFunc(states, func(state store_sqlite.ProducerCompleteness) bool {
+		return state.Producer == string(graphview.CapSemantic) && state.State == store_sqlite.ProducerStateComplete
+	})
 }
 
 // builtOverParent finds a complete layer that already describes the target over
