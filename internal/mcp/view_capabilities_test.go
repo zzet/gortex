@@ -3,6 +3,8 @@
 package mcp
 
 import (
+	"context"
+	"slices"
 	"strings"
 	"testing"
 
@@ -224,6 +226,65 @@ func TestBaseScopedEngineAnnotatesOnlyUnderAView(t *testing.T) {
 	}
 	if strings.Contains(viewResultText(t, plain), "base_scoped") {
 		t.Errorf("a base answer was annotated as base-scoped:\n%s", viewResultText(t, plain))
+	}
+}
+
+// A committed tree whose tsconfig extends a generated config that git ignores
+// cannot resolve the aliases that file declares, so callers and usages may be
+// missing. The replies say so, and are still served; a tree that commits the
+// config carries no such mark.
+func TestIgnoredExtendedConfigIsMarkedOnCallersAndUsages(t *testing.T) {
+	stack := newRefStack(t)
+	commit := func(branch string, files map[string]string) {
+		refGit(t, stack.repo, "switch", "--force-create", branch, "main")
+		refWriteFiles(t, stack.repo, files)
+		refGit(t, stack.repo, "add", "-A")
+		refGit(t, stack.repo, "commit", "-m", branch)
+		refGit(t, stack.repo, "switch", "--force", "main")
+	}
+	files := map[string]string{
+		"tsconfig.json":  `{"extends":"./generated.json"}` + "\n",
+		"generated.json": `{"compilerOptions":{"paths":{"$lib/*":["./*"]}}}` + "\n",
+		"util.ts":        "export function greet() {}\n",
+		"app.ts":         "import { greet } from '$lib/util';\nexport function run() { greet(); }\n",
+	}
+	commit("committed-config", files)
+	files[".gitignore"] = "generated.json\n"
+	commit("ignored-config", files)
+
+	tools := map[string]func(context.Context, mcplib.CallToolRequest) (*mcplib.CallToolResult, error){
+		"get_callers": stack.srv.handleGetCallers,
+		"find_usages": stack.srv.handleFindUsages,
+	}
+	for branch, want := range map[string][]string{
+		"committed-config": nil,
+		"ignored-config":   {string(graphview.CapIncomingEdges), string(graphview.CapResolutionLocal)},
+	} {
+		ref := "refs/heads/" + branch
+		stack.awaitRefViewReady(t, graphview.SelectorGitRef, ref)
+		for tool, handler := range tools {
+			res, err := stack.call(t, tool, refSelector("git_ref", ref),
+				map[string]any{"id": "repo/util.ts::greet", "format": "json"}, handler)
+			if err != nil {
+				t.Fatalf("%s on %s: %v", tool, branch, err)
+			}
+			if res.IsError {
+				t.Fatalf("%s on %s was refused: %s", tool, branch, viewResultText(t, res))
+			}
+			degraded, _ := resultFreshness(t, res)["degraded_capabilities"].([]any)
+			var got []string
+			for _, entry := range degraded {
+				row, _ := entry.(map[string]any)
+				if row["state"] == string(graphview.StateIncomplete) {
+					name, _ := row["capability"].(string)
+					got = append(got, name)
+				}
+			}
+			slices.Sort(got)
+			if !slices.Equal(got, want) {
+				t.Errorf("%s on %s reports %v incomplete, want %v", tool, branch, got, want)
+			}
+		}
 	}
 }
 

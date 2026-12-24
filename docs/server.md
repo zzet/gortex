@@ -52,6 +52,7 @@ gortex mcp --index /path/to/repo --server --port 8765
 | `disk_low` | Free space on the store's volume is below the larger of 1 GiB and 5% of the volume. It clears only once free space is back above that threshold plus the larger of 512 MiB and 1% | 503 once held for 30 s |
 | `repo_prefix_collision` | A configured repository was skipped because another root owns its prefix | stays 200 |
 | `recovery_stopped` | Automatic recovery of an interrupted index stopped; queries over that repository may be incomplete until it is indexed again | stays 200 |
+| `watcher_poller_fallback` | A repository's native file watcher could not start in time, or the system ran out of file watches. The daemon looks for changes by polling and keeps trying to start the watcher; the reason goes away once that works. Polling on a slow mount is permanent and not reported here | stays 200 |
 
 `/v1/health` answers 200 even when degraded: federation peers treat any other status as an unreachable remote. `/healthz` answers 200 with its usual body until a terminal reason has held for 30 s, then 503 with `{"status":"unavailable","reasons":[{"code":"disk_low"}],…}`. Because `/healthz` needs no token, its 503 body carries reason codes only. Use `/v1/health` or `daemon status` for the repository and the message.
 

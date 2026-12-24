@@ -7,6 +7,7 @@ import (
 	"maps"
 	"os"
 	"runtime"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -1715,9 +1716,9 @@ func (cr *CrossRepoResolver) clearRequireCache() {
 	cr.requireCacheMu.Unlock()
 }
 
-// A package-guard refusal is stronger than the cross-repo pass's same-repo
-// preference. It may choose a different, actually imported Go package, but
-// cannot resurrect an unrelated same-named package the first pass rejected.
+// A package-guard refusal is stronger than a same-repo match. The cross-repo
+// pass may choose a different, actually imported Go package, but cannot
+// resurrect an unrelated same-named package the first pass rejected.
 func (cr *CrossRepoResolver) guardedGoPackageChecker(e *graph.Edge) func(*graph.Node) bool {
 	if refused, _ := e.Meta["guard_reverted"].(bool); !refused {
 		return nil
@@ -2337,6 +2338,41 @@ func (cr *CrossRepoResolver) csharpVerdictCaller(e *graph.Edge) bool {
 	return strings.HasSuffix(e.FilePath, ".cs")
 }
 
+// onlyOwnDeclaration returns the ID of the one declaration of this name in the
+// caller's own repository, or "" if there are several or the main resolver has
+// decided about the call.
+//
+// The package guard takes back a link into a folder that the caller's file
+// imports nothing from. That is a decision where an import, the package or the
+// receiver's type names the declaration, and for member calls in the languages
+// of loneMemberLang, whose methods the guard itself keeps if they are declared
+// once. Elsewhere it says nothing about the call: Razor, Swift and Ruby need no
+// import, C imports a header, and all that a member call in Python has is its
+// name. There the guard's own rule holds here: a name that is declared once
+// keeps its link, and of several declarations none is taken.
+func (cr *CrossRepoResolver) onlyOwnDeclaration(e *graph.Edge, candidates []*graph.Node, memberCall bool, kinds ...graph.NodeKind) string {
+	caller := cr.cachedGetNode(e.From)
+	if caller == nil || !isCallLikeEdge(e.Kind) {
+		return ""
+	}
+	switch caller.Language {
+	case "go", "java", "rust", "typescript", "tsx":
+		return ""
+	}
+	return uniqueDefinition(candidates, func(c *graph.Node) bool {
+		if c.RepoPrefix != caller.RepoPrefix || !slices.Contains(kinds, c.Kind) {
+			return true
+		}
+		if c.Kind != graph.KindMethod {
+			return false
+		}
+		if memberCall {
+			return loneMemberLang(caller.Language)
+		}
+		return bareCallSkipsMethods(caller.Language)
+	})
+}
+
 func (cr *CrossRepoResolver) resolveFunctionCall(e *graph.Edge, funcName string, stats *CrossRepoStats) {
 	// Lexical shadows (parameters and non-require locals) have no cross-repo
 	// callee; local require() bindings resolve strictly against their own
@@ -2390,8 +2426,8 @@ func (cr *CrossRepoResolver) resolveFunctionCall(e *graph.Edge, funcName string,
 	}
 	// A C# simple name the caller's own declaration space binds (local
 	// function, delegate parameter, local) has no in-graph callee; the
-	// per-repo pass left it unresolved on purpose and the same-repo tier
-	// below must not overturn that with a name-only pick.
+	// per-repo pass left it unresolved on purpose and the name-only tier
+	// below must not overturn that.
 	if csharpLocalShadowed(e) {
 		stats.Unresolved++
 		return
@@ -2402,10 +2438,25 @@ func (cr *CrossRepoResolver) resolveFunctionCall(e *graph.Edge, funcName string,
 	reachable := cr.reachabilityChecker(e)
 	packageReachable := cr.guardedGoPackageChecker(e)
 
-	// 1. Prefer same-repo match.
+	// 1. A same-repo match ends it: the main resolver saw that candidate and
+	// left the call unresolved (see resolveMethodCall). Bound here are only the
+	// one declaration of the name, where the main resolver gave no verdict, and
+	// a Go call the package guard took back, to a package its file imports or
+	// is in.
+	if only := cr.onlyOwnDeclaration(e, candidates, false, graph.KindFunction, graph.KindMethod); only != "" {
+		e.To = only
+		stats.Resolved++
+		return
+	}
 	for _, c := range candidates {
-		if (c.Kind == graph.KindFunction || c.Kind == graph.KindMethod) &&
-			c.RepoPrefix == callerRepo && (packageReachable == nil || packageReachable(c)) {
+		if c.Kind != graph.KindFunction && c.Kind != graph.KindMethod || c.RepoPrefix != callerRepo {
+			continue
+		}
+		if packageReachable == nil {
+			stats.Unresolved++
+			return
+		}
+		if packageReachable(c) {
 			e.To = c.ID
 			stats.Resolved++
 			return
@@ -2721,7 +2772,17 @@ func (cr *CrossRepoResolver) resolveMethodCall(e *graph.Edge, methodName string,
 		}
 	}
 
-	// Fallback: name-only matching (methods first, then functions for pkg.Func() calls).
+	// Fallback: name-only matching in another repository (methods first, then
+	// functions for pkg.Func() calls).
+	//
+	// Each step ends at a declaration of its kind in the caller's own
+	// repository. The main resolver owns every match inside a repository and
+	// left this call unresolved as a verdict: several methods share the name,
+	// or the only one is out of the caller's reach. Binding one of them here
+	// would be a guess the main resolver refused, and going on to another
+	// repository would be a worse one. Only where the main resolver has no
+	// verdict to give is the one declaration of a name bound here (see
+	// onlyOwnDeclaration).
 	//
 	// C# member calls never take it: the main resolver owns C# member
 	// semantics (instance-member precedence, receiver shape, using
@@ -2735,10 +2796,14 @@ func (cr *CrossRepoResolver) resolveMethodCall(e *graph.Edge, methodName string,
 		stats.Unresolved++
 		return
 	}
+	if only := cr.onlyOwnDeclaration(e, candidates, true, graph.KindMethod); only != "" {
+		e.To = only
+		stats.Resolved++
+		return
+	}
 	for _, c := range candidates {
 		if c.Kind == graph.KindMethod && c.RepoPrefix == callerRepo {
-			e.To = c.ID
-			stats.Resolved++
+			stats.Unresolved++
 			return
 		}
 	}
@@ -2767,10 +2832,14 @@ func (cr *CrossRepoResolver) resolveMethodCall(e *graph.Edge, methodName string,
 		stats.Unresolved++
 		return
 	}
+	if only := cr.onlyOwnDeclaration(e, candidates, true, graph.KindFunction); only != "" {
+		e.To = only
+		stats.Resolved++
+		return
+	}
 	for _, c := range candidates {
 		if c.Kind == graph.KindFunction && c.RepoPrefix == callerRepo {
-			e.To = c.ID
-			stats.Resolved++
+			stats.Unresolved++
 			return
 		}
 	}

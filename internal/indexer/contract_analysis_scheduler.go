@@ -329,8 +329,8 @@ type contractActor struct {
 	panicked    bool
 	nextAttempt time.Time
 	// retryOnInputs queues the actor at the next cohort Published even when
-	// its key did not move: a capture refused stale, or a job ended
-	// unsettled once its requeue was spent.
+	// its key did not move: a capture refused stale, a wait for a baseline,
+	// or a job ended unsettled once its requeue was spent.
 	retryOnInputs bool
 	// repairWait is set while an idle actor waits on a repair pass instead
 	// of a timer, and records once a pass of its cohort started since.
@@ -1254,7 +1254,7 @@ func (c *ContractAnalysisCoordinator) recapture(a *contractActor, epoch uint64, 
 	now := c.now()
 	key := contractInputsKey(inputs)
 	if key == a.want.key || epoch < a.want.epoch {
-		if key == a.want.key && a.retryOnInputs && (a.state == contractActorIdle || a.state == contractActorBackoff) {
+		if key == a.want.key && a.retryOnInputs && (a.state == contractActorIdle || a.state == contractActorBackoff || a.state == contractActorDeferred) {
 			// The inputs are as wanted, captured again at this epoch: a
 			// refusal of them waits for the next Published.
 			a.retryOnInputs = false
@@ -1376,6 +1376,29 @@ func (c *ContractAnalysisCoordinator) admitPendingBaselines(want contractActorWa
 	return c.admitBaselines(want, namespaces)
 }
 
+// rebuildReceipts asks for the baselines of the repositories whose files a
+// capture, refused with err, found without a usable receipt. An upgrade can
+// leave such files: their receipts have the version of the earlier release
+// while their repository's inputs stay accepted, so nothing else asks. It
+// reports whether a baseline was admitted, and otherwise what to end the
+// capture with: a baseline that is current, or could not renew such a file
+// before, is refused.
+func (c *ContractAnalysisCoordinator) rebuildReceipts(ctx context.Context, a *contractActor, want contractActorWant, err error) (bool, error) {
+	var missing *contractMissingReceipts
+	if !errors.As(err, &missing) || ctx.Err() != nil {
+		return false, err
+	}
+	if c.admitBaselines(want, missing.repos) {
+		c.options.Logger.Info("contract analysis waits for new boundary receipts", zap.String("actor", a.id.String()), zap.Strings("repos", missing.repos), zap.Error(err))
+		return true, err
+	}
+	if moved := want.inputs.Validate(ctx); moved != nil {
+		// A baseline or a save that ended meanwhile may have renewed them.
+		return false, moved
+	}
+	return false, err
+}
+
 // attached reports whether every cohort attachment of the wanted inputs
 // exists already.
 func (c *ContractAnalysisCoordinator) attached(want contractActorWant) bool {
@@ -1413,8 +1436,9 @@ func (c *ContractAnalysisCoordinator) captureRefusal(err error) ContractActorRes
 	return ContractActorFailed
 }
 
-// park defers an actor whose inputs are not accepted: it waits on the
-// baseline admitted for them, or on their acceptance.
+// park defers an actor whose inputs are not accepted, or have files without a
+// usable receipt: it waits on the baseline admitted for them, or on their
+// acceptance.
 func (c *ContractAnalysisCoordinator) park(a *contractActor, want contractActorWant, baseline bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -1431,6 +1455,11 @@ func (c *ContractAnalysisCoordinator) park(a *contractActor, want contractActorW
 	}
 	c.setStateLocked(a, contractActorDeferred)
 	a.deferred, a.deferredAt = reason, c.now()
+	// A baseline that fails, or that a save overtakes, can end at the inputs
+	// this actor waits with. The actor asks again then, and gets the next one
+	// or a refusal. Nobody else would go on: the repair looks only at inputs
+	// for which no baseline is awaited.
+	a.retryOnInputs = baseline
 	c.catchUpLocked(a, want)
 }
 
@@ -1699,8 +1728,9 @@ func (c *ContractAnalysisCoordinator) runActor(a *contractActor, want contractAc
 	if err == nil && len(targets) > 0 {
 		id, err = contractAnalysisCohortID(snapshot, c.options.Config)
 	}
+	rebuilding, err := c.rebuildReceipts(ctx, a, want, err)
 	switch {
-	case errors.Is(err, graph.ErrContractProjectionStale):
+	case rebuilding, errors.Is(err, graph.ErrContractProjectionStale):
 		countContractCapture(viewmetrics.ContractCaptureStale)
 	case err != nil:
 		countContractCapture(viewmetrics.ContractCaptureError)
@@ -1716,6 +1746,10 @@ func (c *ContractAnalysisCoordinator) runActor(a *contractActor, want contractAc
 		source.Release()
 		if ctx.Err() != nil {
 			c.endCapture(a, want, ContractActorPending)
+			return
+		}
+		if rebuilding {
+			c.park(a, want, true)
 			return
 		}
 		if !a.primary() && c.options.LinkedInputs != nil && errors.Is(err, graph.ErrContractProjectionStale) {

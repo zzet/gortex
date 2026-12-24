@@ -82,9 +82,12 @@ import (
 // their source is still a placeholder.
 // The Swift closure-collection, Gin middleware, SQL call-site and KMP
 // expect/actual steps read only the functions and methods of their language.
+// The cross-repository pass no longer binds a call to the first of several
+// same-named methods or functions of the caller's own repository, nor to the
+// only one in the languages where the main resolver decides about it.
 // Go imports in a module with replace directives or a go.work bind only to the
 // package they name, not to a folder sharing the last path segment.
-const ResolutionSemanticsVersion = 26
+const ResolutionSemanticsVersion = 27
 
 // resolverVersionDomain versions the ENCODING below, not the contract. Two
 // fingerprints that disagree about how the preimage is rendered must not be
