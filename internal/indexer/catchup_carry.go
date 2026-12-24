@@ -370,6 +370,7 @@ func (idx *Indexer) applyAndRunCatchup(
 			// What the failed apply evicted is unknown: derive it all again.
 			prior.result.DerivedInvalidation.structuralFiles = prior.result.DerivedInvalidation.Files
 			prior.result.DerivedInvalidation.HierarchyUnchanged = nil
+			prior.result.DerivedInvalidation.callerFiles = nil
 			prior.result.capabilityPrior = nil
 		}
 		return result, err
@@ -535,6 +536,7 @@ func (b *reparsePendingEnrichmentBatch) takeCarriedEvidence(from *reparsePending
 	b.deferredAffectedFiles = from.deferredAffectedFiles
 	b.npmConsumerFiles = from.npmConsumerFiles
 	b.bindingCallers = from.bindingCallers
+	b.exportsChanged = from.exportsChanged
 	b.renamedRequireCallers = from.renamedRequireCallers
 	b.priorJSForwarders = from.priorJSForwarders
 }

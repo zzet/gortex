@@ -8646,10 +8646,15 @@ func (idx *Indexer) incrementalReindexPathsMode(
 	failedFiles = appendUniqueSorted(failedFiles, discoveryFailed...)
 	failedFiles = appendUniqueSorted(failedFiles, missingRetry...)
 	invalidation.TypeIDs = appendUniqueSorted(invalidation.TypeIDs, markerBatch.methodOwners...)
-	invalidation.Files = appendUniqueSorted(invalidation.Files, markerBatch.bindingCallers...)
 	invalidation.Files = appendUniqueSorted(invalidation.Files, idx.graphFilePaths(reparsedFiles)...)
 	invalidation.structuralFiles = appendUniqueSorted(invalidation.structuralFiles, idx.graphFilePaths(reparsedFiles)...)
 	invalidation.Files = appendUniqueSorted(invalidation.Files, deletedDependencyFiles...)
+	if markerBatch.exportsChanged {
+		// Through a changed export a name can bind to another declaration.
+		invalidation.Files = appendUniqueSorted(invalidation.Files, markerBatch.bindingCallers...)
+	} else {
+		invalidation.joinCallers(markerBatch.bindingCallers)
+	}
 	mtimes := mode.publication.beginPatchLap(patchMtimes)
 	idx.pruneDeletedFileMtimes(deletedFiles)
 	mtimes.end()
@@ -8824,10 +8829,7 @@ func (idx *Indexer) incrementalReindexPathsMode(
 			retryFull = full
 			result.retriedResolution = true
 			result.DerivedInvalidation.Merge(retryDerived)
-			result.DerivedInvalidation.HierarchyUnchanged = nil
-			result.capabilityPrior = nil
-			result.DerivedInvalidation.Files = appendUniqueSorted(result.DerivedInvalidation.Files, retryFiles...)
-			result.DerivedInvalidation.Flags |= DerivedInvalidatesImports | DerivedInvalidatesTests | DerivedInvalidatesContracts
+			result.joinRetryFiles(retryFiles)
 			if full {
 				if err := idx.resolveAll(); err != nil {
 					idx.logger.Error("indexer: full resolution retry failed", zap.Error(err))
