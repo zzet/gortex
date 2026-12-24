@@ -428,7 +428,7 @@ const (
 	searchUnservedNotUp    = "its coordinator did not start"
 	// The checkout has a coordinator, but its route does not describe the
 	// files on disk yet, or names no working-tree layer.
-	searchUnservedIndexing = "the worktree is being indexed again and is not up to date yet; retry shortly"
+	searchUnservedIndexing = "the worktree is being indexed again and is not up to date yet; retry shortly or search the files directly"
 
 	// Deliberate stops: the search answers at once and starts nothing.
 	searchStopUntracked     = "the checkout is no longer tracked"
