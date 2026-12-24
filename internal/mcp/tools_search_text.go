@@ -679,6 +679,10 @@ func (s *Server) handleSearchText(ctx context.Context, req mcp.CallToolRequest) 
 	if view := sourceRequestView(ctx); view != nil {
 		return s.handleSourceSearchText(ctx, req, view, query, useRegexp, limit, requestedLimit, resolved, pathFilter)
 	}
+	if view := requestViewFromContext(ctx); !useRegexp && view != nil && view.files != nil &&
+		view.rider != nil && view.rider.Exact && view.rider.ResolvedRef != "" {
+		return s.searchRefLiteral(ctx, req, view, query, limit, requestedLimit, resolved, pathFilter, sourceTextUsage{})
+	}
 	pendingFiles, pendingErr := s.pendingTextFiles(ctx, resolved, pathFilter)
 	if pendingErr != nil {
 		if typed := s.typedProjectionReadRefusal(ctx, req, pendingErr); typed != nil {
@@ -725,7 +729,7 @@ func (s *Server) handleSearchText(ctx context.Context, req mcp.CallToolRequest) 
 		} else {
 			repoPrefixes = scopedRepoPrefixes(repoPrefixes, resolved.RepoAllow)
 		}
-		sharedPathPrefixes, perRepoPathPrefixes = splitPathFilterForRepos(pathFilter, repoPrefixes)
+		sharedPathPrefixes, perRepoPathPrefixes = splitPathFilterForRepos(normalizePathPrefixes(pathFilter), repoPrefixes)
 	}
 	// The checkout searcher owns its repository. Only explicitly named
 	// siblings may also be searched through the canonical searchers.
@@ -940,7 +944,7 @@ func searchTextBoundByLimit(rawMatches, limit int) bool {
 	return boundByLimit(rawMatches, limit)
 }
 
-// splitPathFilterForRepos normalises the raw `path` filters and routes
+// splitPathFilterForRepos takes normalised `path` filters and routes
 // them for the multi-repo in-search restriction (#845). A filter
 // qualified with a tracked repo prefix — "alpha/pkg/sub", the spelling
 // every graph tool returns and an agent copies back — routes to that
@@ -951,8 +955,7 @@ func searchTextBoundByLimit(rawMatches, limit int) bool {
 // searched repo — the additive semantics of the expanded post-filter.
 // Returns the shared set plus the per-repo remainders; both nil when
 // nothing survives normalisation.
-func splitPathFilterForRepos(paths []string, repoPrefixes []string) (shared []string, perRepo map[string][]string) {
-	norm := normalizePathPrefixes(paths)
+func splitPathFilterForRepos(norm []string, repoPrefixes []string) (shared []string, perRepo map[string][]string) {
 	if len(norm) == 0 {
 		return nil, nil
 	}

@@ -8,6 +8,12 @@ const worktreeV1Policy = "- The session/CWD selects the view. An implicit or ses
 	"- An inactive ref/commit view is an immutable committed structural/source snapshot: it has no working-copy LSP, `search.text`, or edits.\n" +
 	"- Explicitly untracking a non-primary dedicated worktree demotes it to automatic only when another ready primary survives. Before primary closure, family forget, or `set-primary`, preview the effects and obtain user confirmation.\n"
 
+const worktreeV2Policy = "- CWD/session selects the view. Discovered checkouts (including linked worktrees) use an automatic overlay; don't `track` them. An explicit user request to track creates a dedicated graph.\n" +
+	"- **Overall**: selected overlay plus exactly one designated primary in its Git family; never incompatible branches. Unique overlay/base matches keep normal relevance order; duplicate identity: overlay wins; deletion/tombstone masks hide the base copy.\n" +
+	"- Every fallback is read-only (`exact:false`); `require_exact:true` refuses it. `readback_exact:true`: continue, no polling. Check `graph_freshness`; pending files are not dead. Rename/delete/signature edits: `require_fresh:true`, `freshness_scope:\"relations\"`, RFC3339 `wait_deadline`. Waits cover watched primaries and routed automatic checkouts; ref/commit: `fresh:false`.\n" +
+	"- Target another CWD: `view:{kind:\"worktree\",checkout_id:\"…\"}` or `view:{kind:\"git_ref\",value:\"refs/heads/release\",graph_id:\"…\"}`. Inactive ref/commit views are immutable source/structure: no working-copy LSP, `search.text`, or edits. Approved coordinator-backed exact worktree edits are supported; fallback/ref edits are not.\n" +
+	"- Untracking a non-primary dedicated worktree demotes it to automatic only if a ready primary survives. Before primary closure, family forget, or `set-primary`, preview the effects and obtain user confirmation.\n"
+
 // PreWorktreeAgentSkillHashes are the last Agent Skills bodies shipped
 // before worktree/branch routing guidance was added. Codex and OpenCode
 // share this rendering.
@@ -85,24 +91,22 @@ func PreWorktreeHermesSkillHashes() map[string][]string {
 	return cloneHashes(preWorktreeHermesSkillHashes)
 }
 
-// AddWorktreeV1Hashes retains ownership of the immediately previous policy
-// rendering while keeping the historical digest catalog immutable to callers.
+// AddWorktreeV1Hashes retains exact shipped routing policies from v1 onward.
 func AddWorktreeV1Hashes(rendered map[string]string, currentPolicy string, known map[string][]string) map[string][]string {
 	out := cloneHashes(known)
 	for id, body := range rendered {
-		old := strings.Replace(body, currentPolicy, worktreeV1Policy, 1)
-		if old != body {
-			out[id] = append(out[id], bodyHash([]byte(old)))
-		}
+		out[id] = append(out[id], WorktreeBodyHashes(body, currentPolicy)...)
 	}
 	return out
 }
 
-// WorktreeV1BodyHash returns the immediately previous policy rendering hash.
-func WorktreeV1BodyHash(body, currentPolicy string) string {
-	old := strings.Replace(body, currentPolicy, worktreeV1Policy, 1)
-	if old == body {
-		return ""
+// WorktreeBodyHashes returns hashes for shipped policies without accepting user edits.
+func WorktreeBodyHashes(body, currentPolicy string) []string {
+	var hashes []string
+	for _, policy := range []string{worktreeV1Policy, worktreeV2Policy} {
+		if old := strings.Replace(body, currentPolicy, policy, 1); old != body {
+			hashes = append(hashes, bodyHash([]byte(old)))
+		}
 	}
-	return bodyHash([]byte(old))
+	return hashes
 }
