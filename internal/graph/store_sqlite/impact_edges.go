@@ -1,6 +1,7 @@
 package store_sqlite
 
 import (
+	"cmp"
 	"context"
 	"slices"
 	"strings"
@@ -8,9 +9,13 @@ import (
 	"github.com/zzet/gortex/internal/graph"
 )
 
-// ReadImpactEdges visits the caller's anchors in order, and each anchor's
-// adjacency in the generation index's (kind, rowid) order. A visibility mask
-// may need another SQLite query, so the cursor closes between candidate pages.
+// ReadImpactEdges spends both budgets on incoming anchors in ascending ID
+// order, and on outgoing anchors in the caller's order. Incoming rows of one
+// anchor come back in (kind, caller, file, line) order, and an anchor that a
+// limit cuts keeps the first of them. That anchor is read twice, and Scanned
+// counts its second read in place of the first. Outgoing rows keep the generation index's
+// (kind, rowid) order. A visibility mask may need another SQLite query, so the
+// cursor closes between candidate pages.
 func (s *Store) ReadImpactEdges(ctx context.Context, ids []string, q graph.ImpactEdgeQuery) (graph.ImpactEdgeBatch, error) {
 	if err := ctx.Err(); err != nil {
 		return graph.ImpactEdgeBatch{Truncated: true}, err
@@ -19,12 +24,15 @@ func (s *Store) ReadImpactEdges(ctx context.Context, ids []string, q graph.Impac
 	column, index := "to_id", "edges_by_to"
 	if q.Outgoing {
 		column, index = "from_id", "edges_by_from"
+	} else {
+		slices.Sort(ids)
 	}
 	cols, scan := edgeColsLight, s.scanEdgeLight
 	if q.WithMeta {
 		cols = lookupEdgeCols
 		scan = func(rows interface{ Scan(...any) error }) (*graph.Edge, error) { return s.scanEdgeCursor(rows) }
 	}
+	plainCols := cols
 	// A reach scan whose candidate budget covers every physical row cannot
 	// pause mid-chunk. Avoid projecting and decoding an unused cursor per row.
 	resumable := q.Limit < q.ScanLimit
@@ -33,7 +41,9 @@ func (s *Store) ReadImpactEdges(ctx context.Context, ids []string, q graph.Impac
 	}
 	var afterID int64
 	var afterKind graph.EdgeKind
-	return q.Collect(ctx, func(remaining int, yield func(*graph.Edge) bool) (bool, error) {
+	var spans []impactAnchorSpan
+	var yielded, lastValid int
+	batch, err := q.Collect(ctx, func(remaining int, yield func(*graph.Edge) bool) (bool, error) {
 		if len(ids) == 0 {
 			return false, nil
 		}
@@ -79,6 +89,16 @@ func (s *Store) ReadImpactEdges(ctx context.Context, ids []string, q graph.Impac
 				_ = rows.Close()
 				return false, scanErr
 			}
+			yielded++
+			if !q.Outgoing && edge != nil {
+				if len(spans) == 0 || spans[len(spans)-1].id != edge.To {
+					spans = append(spans, impactAnchorSpan{id: edge.To, start: lastValid})
+				}
+				if q.Accept == nil || q.Accept(edge.Kind) {
+					spans[len(spans)-1].accepted++
+				}
+				lastValid = yielded
+			}
 			if !yield(edge) {
 				if cursor != nil && edge != nil {
 					anchor := edge.To
@@ -100,6 +120,119 @@ func (s *Store) ReadImpactEdges(ctx context.Context, ids []string, q graph.Impac
 		ids = ids[min(len(ids), lookupChunkSize):]
 		afterID = 0
 		return len(ids) != 0, rows.Close()
+	})
+	if err != nil || q.Outgoing {
+		return batch, err
+	}
+	admitted, cut := 0, ""
+	for id, edges := range batch.Rows {
+		slices.SortFunc(edges, func(a, b *graph.Edge) int {
+			if c := cmp.Compare(a.Kind, b.Kind); c != 0 {
+				return c
+			}
+			if c := strings.Compare(a.From, b.From); c != 0 {
+				return c
+			}
+			return cmp.Or(cmp.Compare(a.FilePath, b.FilePath), cmp.Compare(a.Line, b.Line))
+		})
+		admitted, cut = admitted+len(edges), max(cut, id)
+	}
+	if !batch.Truncated || len(spans) == 0 {
+		return batch, nil
+	}
+	at := len(spans) - 1
+	if admitted == q.Limit {
+		at, _ = slices.BinarySearchFunc(spans, cut, func(span impactAnchorSpan, id string) int {
+			return strings.Compare(span.id, id)
+		})
+	}
+	span := spans[at]
+	cut = span.id
+	if at < len(spans)-1 && span.accepted == len(batch.Rows[cut]) {
+		// A later anchor was cut before its first row; this one is complete.
+		return batch, nil
+	}
+	again := q
+	again.Limit -= admitted - len(batch.Rows[cut])
+	again.ScanLimit -= span.start
+	if again.Limit < 1 {
+		return batch, nil
+	}
+	ordered, err := s.readOrderedImpactAnchor(ctx, cut, again, plainCols, scan)
+	if len(ordered.Rows[cut]) == 0 {
+		delete(batch.Rows, cut)
+	} else {
+		if batch.Rows == nil {
+			batch.Rows = make(map[string][]*graph.Edge)
+		}
+		batch.Rows[cut] = ordered.Rows[cut]
+	}
+	batch.Scanned = span.start + ordered.Scanned
+	return batch, err
+}
+
+type impactAnchorSpan struct {
+	id              string
+	start, accepted int
+}
+
+func (s *Store) readOrderedImpactAnchor(ctx context.Context, id string, q graph.ImpactEdgeQuery, cols string, scan func(interface{ Scan(...any) error }) (*graph.Edge, error)) (graph.ImpactEdgeBatch, error) {
+	var after *graph.Edge
+	var rest []*graph.Edge
+	firstPage := q.Limit + 1
+	if graph.StructuralEdgeTargetInvalid(graph.EdgeImplements, id) {
+		firstPage = q.ScanLimit
+	}
+	return q.Collect(ctx, func(remaining int, yield func(*graph.Edge) bool) (bool, error) {
+		if rest == nil {
+			query := `SELECT ` + cols + ` FROM edges INDEXED BY edges_by_to WHERE view_gen = ? AND to_id = ?`
+			args := []any{s.viewGen, id}
+			page, read := remaining, 0
+			if after == nil {
+				page = min(remaining, firstPage)
+			} else {
+				query += ` AND kind >= ? AND (kind, from_id, file_path, line) > (?, ?, ?, ?)`
+				args = append(args, after.Kind, after.Kind, after.From, after.FilePath, after.Line)
+			}
+			rows, err := s.readPool().QueryContext(ctx, query+` ORDER BY kind, from_id, file_path, line LIMIT ?`, append(args, page)...)
+			if err != nil {
+				return false, err
+			}
+			defer func() { _ = rows.Close() }()
+			if after != nil {
+				rest = []*graph.Edge{}
+			}
+			for rows.Next() {
+				edge, err := scan(rows)
+				if err != nil {
+					yield(nil)
+					return false, err
+				}
+				if rest != nil {
+					rest = append(rest, edge)
+					continue
+				}
+				if !yield(edge) {
+					after = edge
+					return true, rows.Close()
+				}
+				if read++; read == page && page < remaining {
+					after = edge
+					return true, rows.Close()
+				}
+			}
+			if err := rows.Err(); err != nil || rest == nil {
+				return false, err
+			}
+		}
+		for len(rest) != 0 {
+			edge := rest[0]
+			rest = rest[1:]
+			if !yield(edge) {
+				return true, nil
+			}
+		}
+		return false, nil
 	})
 }
 
