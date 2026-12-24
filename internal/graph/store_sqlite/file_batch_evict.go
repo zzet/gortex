@@ -111,6 +111,16 @@ func keptEdgeKeysJSON(keep []*graph.Edge) (string, error) {
 	return string(raw), err
 }
 
+// notKeptEdgeSQL leaves out the edges of keptEdgeKeysJSON. NOT IN would do the
+// same, but it has to tell "not in the list" from "the list has a NULL", which
+// json_extract could return: SQLite then reads the whole list for every edge
+// that isn't in it, over a second for a large file. keptEdgeKeysJSON writes no NULL.
+const notKeptEdgeSQL = ` AND ((from_key, to_key, kind, file_key, line) IN (SELECT source.key, target.key, json_extract(kept.value, '$[2]'), path.key, json_extract(kept.value, '$[4]')
+  FROM json_each(?) AS kept
+  CROSS JOIN symbol_ids AS source ON source.text = json_extract(kept.value, '$[0]')
+  CROSS JOIN symbol_ids AS target ON target.text = json_extract(kept.value, '$[1]')
+  CROSS JOIN edge_paths AS path ON path.text = json_extract(kept.value, '$[3]'))) IS NOT TRUE`
+
 // evictByPredicate is the common SQLite-native scope eviction path. The
 // predicate is always one of the package constants above, never caller SQL.
 // The scope also selects the exact-receipt path: a this-generation eviction
@@ -397,11 +407,7 @@ WHERE file_path IN (SELECT file_path FROM nodes WHERE id IN
 		if column == "to_key" && keepJSON != "" {
 			// A kept edge's source survives, so only the incoming delete
 			// could reach it.
-			query += ` AND (from_key, to_key, kind, file_key, line) NOT IN (SELECT source.key, target.key, json_extract(kept.value, '$[2]'), path.key, json_extract(kept.value, '$[4]')
-  FROM json_each(?) AS kept
-  CROSS JOIN symbol_ids AS source ON source.text = json_extract(kept.value, '$[0]')
-  CROSS JOIN symbol_ids AS target ON target.text = json_extract(kept.value, '$[1]')
-  CROSS JOIN edge_paths AS path ON path.text = json_extract(kept.value, '$[3]'))`
+			query += notKeptEdgeSQL
 			args = append(append([]any(nil), edgeArgs...), keepJSON)
 		}
 		if replacing {
