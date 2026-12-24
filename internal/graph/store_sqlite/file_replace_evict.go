@@ -424,6 +424,11 @@ func (w *edgeRowWrites) put(old storedEdgeRow, next sqliteReindexRow, stated map
 	w.stale = append(w.stale, old.row)
 }
 
+// moveEdgeLineSQL runs once per moved row. Joined with a list of the moved rows,
+// the update left the order to SQLite, and statistics measured while the store
+// held only a few edges made it read the whole list once for every edge there is.
+const moveEdgeLineSQL = `UPDATE edges SET line = ? WHERE id = ?`
+
 func (w *edgeRowWrites) apply(ctx context.Context, tx *sql.Tx, viewGen int64) error {
 	if len(w.doomed) > 0 {
 		slices.Sort(w.doomed)
@@ -433,9 +438,15 @@ func (w *edgeRowWrites) apply(ctx context.Context, tx *sql.Tx, viewGen int64) er
 	}
 	if len(w.moved) > 0 {
 		slices.SortFunc(w.moved, func(a, b [2]int64) int { return cmp.Compare(a[0], b[0]) })
-		if _, err := countEdgeWrite(execJSON(ctx, tx, `UPDATE edges SET line = json_extract(moved.value, '$[1]')
-FROM json_each(?) AS moved WHERE edges.id = json_extract(moved.value, '$[0]')`, w.moved)); err != nil {
+		stmt, err := tx.PrepareContext(ctx, moveEdgeLineSQL)
+		if err != nil {
 			return err
+		}
+		defer stmt.Close() //nolint:errcheck // the transaction reports what matters
+		for _, m := range w.moved {
+			if _, err := countEdgeWrite(stmt.ExecContext(ctx, m[1], m[0])); err != nil {
+				return err
+			}
 		}
 	}
 	texts := newEdgeTexts()

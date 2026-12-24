@@ -1,6 +1,7 @@
 package store_sqlite
 
 import (
+	"context"
 	"database/sql"
 	"errors"
 	"fmt"
@@ -264,6 +265,25 @@ func TestReplaceFilesKeepsTheLinksOfTheGitHistory(t *testing.T) {
 			after := tableRows(t, s.db, "*", links)
 			require.Len(t, after, tc.links)
 			require.Subset(t, before, after)
+		})
+	}
+}
+
+// A project of a few edges is indexed first and a large one after it: until the
+// statistics are measured again, SQLite takes the store for a tiny one.
+func TestMovedLinesFindTheirEdgesByRowID(t *testing.T) {
+	s, err := Open(filepath.Join(t.TempDir(), "g.sqlite"))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = s.Close() })
+	seedBatchUpdatePlanLockStore(t, s)
+	for _, rows := range [][][3]string{
+		nil,
+		{{"edges", "edges_by_generation", "10 10 1"}, {"edges", "edges_by_kind", "10 3"}},
+		{{"edges", "edges_by_generation", "2670445 1001 1"}, {"edges", "edges_by_kind", "2670445 501"}},
+	} {
+		withReceiverPlanLockWriter(t, s, func(ctx context.Context, conn *sql.Conn) {
+			writeBatchUpdatePlanLockStats(t, ctx, conn, rows)
+			require.Equal(t, []string{edgeRowidSeek}, explainOnConn(t, ctx, conn, moveEdgeLineSQL, 7, 1), "%v", rows)
 		})
 	}
 }
