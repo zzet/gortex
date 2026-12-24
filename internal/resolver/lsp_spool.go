@@ -105,15 +105,24 @@ func (r *Resolver) SetSinglePass(on bool) {
 }
 
 // Close deletes the temporary database that keeps the unanswered questions of
-// one pass for the next. If there is one, it waits for a running pass. The
+// one pass for the next. It doesn't wait for a running pass, which can take as
+// long as the budget for these questions: the database then goes when that pass
+// ends or, if the process ends first, with the cleanup of a later start. The
 // resolver stays usable: a later pass makes a new database.
 func (r *Resolver) Close() {
 	if !r.lspSpoolOpen.Load() {
 		return
 	}
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	r.closeLSPSpoolLocked()
+	if r.mu.TryLock() {
+		defer r.mu.Unlock()
+		r.closeLSPSpoolLocked()
+		return
+	}
+	go func() {
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		r.closeLSPSpoolLocked()
+	}()
 }
 
 // closeLSPSpoolLocked keeps the resume cursor: links that are still unresolved
@@ -154,8 +163,9 @@ func RemoveStaleLSPSpools(dir string, logger *zap.Logger) {
 
 // staleLSPSpool reports whether no process uses the database at path. An open
 // connection in WAL mode holds a shared lock on the file until it is closed,
-// in every version of Gortex, and the system drops the lock when the process
-// ends. So the file is unused if an exclusive lock is possible.
+// also between transactions (https://www.sqlite.org/walformat.html, 2.3.1), and
+// the system drops the lock when the process ends. So the file is unused if an
+// exclusive lock is possible. Every version of Gortex uses WAL mode here.
 func staleLSPSpool(path string, now time.Time) bool {
 	info, err := os.Lstat(path)
 	if err != nil || !info.Mode().IsRegular() || now.Sub(info.ModTime()) < lspSpoolMinAge {

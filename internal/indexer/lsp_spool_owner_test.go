@@ -4,7 +4,9 @@ package indexer
 
 import (
 	"path/filepath"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -63,6 +65,51 @@ func TestMasterResolveLeavesNoLSPSpoolFiles(t *testing.T) {
 	require.ErrorIs(t, mi.runMasterResolve(nil, true), resolver.ErrReindexWriteRefused)
 
 	assert.Empty(t, files())
+}
+
+// waitingHelper answers a question only when the test lets it.
+type waitingHelper struct{ asked, answer chan struct{} }
+
+func (waitingHelper) SupportsPath(string) bool { return true }
+
+func (h waitingHelper) Definition(string, int, string) (string, int, bool) {
+	h.asked <- struct{}{}
+	<-h.answer
+	return "", 0, false
+}
+
+// `gortex mcp` indexes in the background, so its client can quit while the
+// language servers are being asked.
+func TestIndexerCloseDoesNotWaitForLSPQuestions(t *testing.T) {
+	files := lspSpoolFiles(t)
+	idx, store := newSQLiteIndexer(t)
+	addCallsForLSP(store)
+	helper := waitingHelper{asked: make(chan struct{}, 2), answer: make(chan struct{})}
+	idx.SetResolverLSPHelper(helper)
+	resolved := make(chan struct{})
+	go func() {
+		defer close(resolved)
+		idx.resolver.ResolveAll()
+	}()
+	answer := sync.OnceFunc(func() { close(helper.answer) })
+	t.Cleanup(func() { answer(); <-resolved })
+	<-helper.asked
+
+	closed := make(chan struct{})
+	go func() {
+		defer close(closed)
+		idx.Close()
+	}()
+	select {
+	case <-closed:
+	case <-time.After(10 * time.Second):
+		t.Fatal("Close waits for the language servers")
+	}
+	assert.NotEmpty(t, files(), "the running pass still uses its database")
+
+	answer()
+	<-resolved
+	assert.Eventually(t, func() bool { return len(files()) == 0 }, 10*time.Second, 10*time.Millisecond)
 }
 
 func TestIndexerCloseDeletesLSPSpoolFiles(t *testing.T) {
