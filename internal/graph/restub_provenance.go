@@ -187,17 +187,12 @@ func RestoreRestubProvenance(e *Edge) bool {
 		prevOrigin, _ := e.Meta[metaRestubPrevOrigin].(string)
 		prevTier, _ := e.Meta[metaRestubPrevTier].(string)
 		prevConf, _ := e.Meta[metaRestubPrevConf].(float64)
-		// Restore only when the stashed provenance is at least as strong as
-		// the fresh tier the resolver assigned. An idempotent rebind keeps a
-		// stashed compiler-grade tier over a fresh heuristic one, while a
-		// fresh proof is never discarded in favor of weaker stashed text
-		// evidence. A different target never reaches this branch.
-		stashRank := OriginRank(EffectiveOriginFor(e.Kind, prevOrigin, prevConf, e.Meta))
-		curRank := OriginRank(e.EffectiveOrigin())
-		restore := stashRank > curRank ||
-			(stashRank == curRank && prevConf > e.Confidence) ||
-			(stashRank == curRank && prevConf == e.Confidence && (prevOrigin != "" || e.Origin == ""))
-		if restore {
+		// The link is as it was unless this pass has a stronger proof for it. A guess that
+		// is found again is no new evidence: it keeps its origin, also an empty one, and
+		// its confidence. Readers tell an empty origin from OriginTextMatched, although
+		// both have the same rank here.
+		stashed := EffectiveOriginFor(e.Kind, prevOrigin, prevConf, e.Meta)
+		if OriginRank(stashed) >= OriginRank(e.EffectiveOrigin()) {
 			e.Origin = prevOrigin
 			e.Tier = prevTier
 			e.Confidence = prevConf
