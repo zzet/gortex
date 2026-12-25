@@ -1,6 +1,8 @@
 package resolver
 
 import (
+	"slices"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -156,6 +158,74 @@ func TestCallbackGateCrossModuleUngated(t *testing.T) {
 	e := boundCallbackEdge(g, "main.rs::run", "lib.rs::process")
 	require.NotNil(t, e, "cross-module ungated candidate binds")
 	assert.Equal(t, 0.45, e.Confidence, "cross-module binding rides the lower tier")
+}
+
+// TestCallbackGateGoValueStaysInReachablePackages pins that a Go selector binds
+// only to a declaration of the file's own package or of one the file imports,
+// and that another repository doesn't change what is unique.
+func TestCallbackGateGoValueStaysInReachablePackages(t *testing.T) {
+	for _, tc := range []struct {
+		name            string
+		target          string
+		imports, second bool
+		want            bool
+	}{
+		{name: "not imported", target: "r/shapes/shape.go"},
+		{name: "imported", target: "r/shapes/shape.go", imports: true, want: true},
+		{name: "own package", target: "r/report/other.go", want: true},
+		{name: "imported, other repository has the name", target: "r/shapes/shape.go", imports: true, second: true, want: true},
+		{name: "another repository, not imported", target: "s/shapes/shape.go"},
+		{name: "another repository, imported", target: "s/shapes/shape.go", imports: true, want: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			g := graph.New()
+			prefix := tc.target[:1]
+			g.AddNode(&graph.Node{ID: "r/report/report.go", Kind: graph.KindFile, FilePath: "r/report/report.go", RepoPrefix: "r", Language: "go"})
+			g.AddNode(&graph.Node{ID: "r/report/report.go::title", Kind: graph.KindFunction, Name: "title", FilePath: "r/report/report.go", RepoPrefix: "r", Language: "go"})
+			g.AddNode(&graph.Node{ID: tc.target + "::Shape.Caption", Kind: graph.KindMethod, Name: "Caption", FilePath: tc.target, RepoPrefix: prefix, Language: "go"})
+			if tc.second {
+				g.AddNode(&graph.Node{ID: "s/x.go::X.Caption", Kind: graph.KindMethod, Name: "Caption", FilePath: "s/x.go", RepoPrefix: "s", Language: "go"})
+			}
+			if tc.imports {
+				g.AddEdge(&graph.Edge{From: "r/report/report.go", To: prefix + "/shapes/doc.go", Kind: graph.EdgeImports, FilePath: "r/report/report.go", Line: 3})
+			}
+			g.AddEdge(ungatedFnValueCandidateEdge("r/report/report.go::title", "Caption", "r/report/report.go", 5))
+			ResolveFnValueCallbacks(g)
+			assert.Equal(t, tc.want, boundCallbackEdge(g, "r/report/report.go::title", tc.target+"::Shape.Caption") != nil)
+		})
+	}
+}
+
+// TestCallbackGateGoValueFromExternalPackage pins that a function of the
+// standard library or of a dependency, which has no file, binds as a value in a
+// file that imports its package, and only there.
+func TestCallbackGateGoValueFromExternalPackage(t *testing.T) {
+	const file = "r/report/report.go"
+	for _, tc := range []struct {
+		name, target, imports string
+		want                  bool
+	}{
+		{name: "standard library", target: "r::stdlib::time::Now", imports: "external::time", want: true},
+		{name: "standard library, not imported", target: "r::stdlib::time::Now", imports: "external::os"},
+		{name: "standard library of another repository", target: "s::stdlib::time::Now", imports: "external::time"},
+		{name: "dependency", target: "dep::github.com/o/dep/sub::Now", imports: "dep::github.com/o/dep", want: true},
+		{name: "dependency, not imported", target: "dep::github.com/o/dep/sub::Now", imports: "dep::github.com/o/de"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			g := graph.New()
+			prefix, _, _ := strings.Cut(tc.target, "::")
+			if prefix == "dep" {
+				prefix = ""
+			}
+			g.AddNode(&graph.Node{ID: file, Kind: graph.KindFile, FilePath: file, RepoPrefix: "r", Language: "go"})
+			g.AddNode(&graph.Node{ID: file + "::title", Kind: graph.KindFunction, Name: "title", FilePath: file, RepoPrefix: "r", Language: "go"})
+			g.AddNode(&graph.Node{ID: tc.target, Kind: graph.KindFunction, Name: "Now", RepoPrefix: prefix})
+			g.AddEdge(&graph.Edge{From: file, To: tc.imports, Kind: graph.EdgeImports, FilePath: file, Line: 3})
+			g.AddEdge(ungatedFnValueCandidateEdge(file+"::title", "Now", file, 5))
+			ResolveFnValueCallbacks(g)
+			assert.Equal(t, tc.want, boundCallbackEdge(g, file+"::title", tc.target) != nil)
+		})
+	}
 }
 
 // TestCallbackGateCrossModuleAmbiguousDropped pins that an ungated candidate
@@ -320,6 +390,47 @@ func TestCallbackGateKeepsCompilerReference(t *testing.T) {
 			require.NotNil(t, byLine[8])
 			require.True(t, isFnValueRegistration(byLine[8]))
 			require.Equal(t, "value", byLine[8].Meta["ref_context"])
+		})
+	}
+}
+
+// outRowReadCounter counts the reads of one node's outgoing rows.
+type outRowReadCounter struct {
+	graph.Store
+	id    string
+	reads int
+}
+
+func (s *outRowReadCounter) GetOutEdgesByNodeIDs(ids []string) map[string][]*graph.Edge {
+	if slices.Contains(ids, s.id) {
+		s.reads++
+	}
+	return s.Store.GetOutEdgesByNodeIDs(ids)
+}
+
+// TestFnValueSaveReadsImportsOnce pins that the per-save pass takes a file's
+// imports from the rows it has read for the candidates, whether it republishes
+// a candidate or resolves it.
+func TestFnValueSaveReadsImportsOnce(t *testing.T) {
+	const file = "r/report/report.go"
+	g := graph.New()
+	nodes := []*graph.Node{
+		{ID: file, Kind: graph.KindFile, FilePath: file, RepoPrefix: "r", Language: "go"},
+		{ID: file + "::title", Kind: graph.KindFunction, Name: "title", FilePath: file, RepoPrefix: "r", Language: "go"},
+	}
+	g.AddBatch(nodes, nil)
+	g.AddNode(&graph.Node{ID: "r/shapes/shape.go::Shape.Caption", Kind: graph.KindMethod, Name: "Caption", FilePath: "r/shapes/shape.go", RepoPrefix: "r", Language: "go"})
+	g.AddEdge(&graph.Edge{From: file, To: "r/shapes/shape.go", Kind: graph.EdgeImports, FilePath: file, Line: 3})
+	g.AddEdge(ungatedFnValueCandidateEdge(file+"::title", "Caption", file, 5))
+	ResolveFnValueCallbacks(g)
+	prior := NewFnValuePrior()
+	prior.AddFile(file, nodes, g.GetOutEdgesByNodeIDs([]string{file, file + "::title"}))
+
+	for name, p := range map[string]*FnValuePrior{"republished": prior, "resolved": nil} {
+		t.Run(name, func(t *testing.T) {
+			store := &outRowReadCounter{Store: g, id: file}
+			require.Equal(t, 1, ResolveFnValueCallbacksForFiles(store, []string{file}, p))
+			assert.Equal(t, 1, store.reads)
 		})
 	}
 }
