@@ -27,9 +27,8 @@ make claude-plugin-eval
 **Cost.** The whole suite is 4 cases × 3 runs × 2 arms = 24 agent runs on your
 own plan or API key. No grader calls a judge model. `PLUGIN_EVAL_MAX_COST`
 (default 10, in US dollars at list price) stops new runs from starting; a run
-already under way finishes, so the total can pass it by one run. One full run
-with Sonnet 5.6 came to about $1, but Claude could not reach the graph in it, so
-take that as a rough guide only.
+already under way finishes, so the total can pass it by one run. A full run with
+Sonnet 5.6 came to $1.19.
 
 The model is pinned with `PLUGIN_EVAL_MODEL`, so that a new default model is not
 mistaken for a plugin change. `PLUGIN_EVAL_ARGS` goes to `claude plugin eval`
@@ -80,6 +79,22 @@ To read the traces, the command runs with `--keep-temp` and deletes the run
 directories afterwards. Add `--keep-temp` to `PLUGIN_EVAL_ARGS` to keep them. An
 interrupted run can leave some behind as `/tmp/e-*`.
 
+## First result
+
+25 December 2026, Claude Code 2.1.358, Sonnet 5.6, plugin 0.64.14, macOS. All 24
+runs were scored.
+
+| Case | WITH | W/OUT | Result |
+|------|------|-------|--------|
+| `explains-a-flow` | 1.00 | 0.50 | pass |
+| `impact-before-rename` | 0.50 | 0.50 | **FAIL** |
+| `small-edit` | 1.00 | 0.50 | pass |
+| `unrelated-request` | 1.00 | 1.00 | pass |
+
+`impact-before-rename` failed on one grader: the session listed the `impact`
+skill, but Claude called `explore` and `search` (once also `relations`) instead
+in all three runs. It still named all three callers.
+
 ## What it does not prove
 
 - **Most of DELTA is routing, not better answers.** "Skill fired", "`explore`
@@ -91,9 +106,9 @@ interrupted run can leave some behind as `/tmp/e-*`.
   `names-the-path`, `names-every-caller`, `file-changed`, `few-greps` and every
   `unrelated-request` grader in all three runs. On a fixture this small they can
   show that the plugin makes things worse, not that it makes them better.
-- **`few-reads` can differ between the arms**, but no run has shown that yet: it
-  failed in all three runs without the plugin and in all three where the plugin
-  had no graph. It counts calls, so a `Read` the hook refuses may count too.
+- **`few-reads` is the exception.** Without the plugin, Claude read 4 files to
+  explain the flow; with it, none. It counts calls, so a `Read` the hook refuses
+  may count too.
 - Three runs are few. Repeat a surprising result before acting on it.
 - One small Python fixture says nothing about large repositories, other
   languages, a busy daemon or other agents.
