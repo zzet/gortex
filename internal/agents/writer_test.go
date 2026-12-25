@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 	"time"
 
@@ -114,6 +115,34 @@ func TestMergeJSON_DryRunNeverWritesBackup(t *testing.T) {
 	}
 	if _, err := os.Stat(mal2 + ".bak"); err != nil {
 		t.Errorf("a real merge over a malformed file should keep a .bak: %v", err)
+	}
+}
+
+// TestMergeJSON_FailedBackupKeepsMalformedFile: the only copy of a malformed
+// config must survive when its backup cannot be written (#3105).
+func TestMergeJSON_FailedBackupKeepsMalformedFile(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "mcp.json")
+	original := []byte(`{"mcpServers": {"mine": {"command": "my-server"}},}`)
+	if err := os.WriteFile(path, original, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// A directory in the backup's place makes the backup write fail.
+	if err := os.Mkdir(path+".bak", 0o755); err != nil {
+		t.Fatal(err)
+	}
+	add := func(root map[string]any, _ bool) (bool, error) {
+		return UpsertMCPServer(root, "gortex", DefaultGortexMCPEntry(), ApplyOpts{}), nil
+	}
+
+	var logs bytes.Buffer
+	if _, err := MergeJSON(&logs, path, add, ApplyOpts{}); err == nil {
+		t.Error("a failed backup must be returned as an error")
+	}
+	if got, err := os.ReadFile(path); err != nil || !bytes.Equal(got, original) {
+		t.Errorf("the malformed file must be left alone, got %q (err=%v)", got, err)
+	}
+	if strings.Contains(logs.String(), "backup saved") {
+		t.Errorf("the log claims a backup that does not exist: %s", logs.String())
 	}
 }
 
