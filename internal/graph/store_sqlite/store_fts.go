@@ -740,7 +740,25 @@ func (s *Store) searchSymbolsPathScopedContext(ctx context.Context, query string
 	return hits, nil
 }
 
+// SearchSymbolsFullTextContext runs the full-text tier of SearchSymbols alone,
+// skipping the exact-name short circuit. A caller composing several corpora
+// uses it to ask what a corpus would have answered for a query whose exact
+// symbol another corpus hides.
+func (s *Store) SearchSymbolsFullTextContext(ctx context.Context, query string, limit int) ([]graph.SymbolHit, error) {
+	hits, err := retrySymbolSchemaRead(ctx, func() ([]graph.SymbolHit, error) {
+		return s.searchSymbolsPathScopedTier(ctx, query, nil, nil, limit, false)
+	})
+	if err != nil {
+		return nil, s.symbolSearchReadError(ctx, err)
+	}
+	return hits, nil
+}
+
 func (s *Store) searchSymbolsPathScoped(ctx context.Context, query string, repoAllow, pathPrefixes []string, limit int) ([]graph.SymbolHit, error) {
+	return s.searchSymbolsPathScopedTier(ctx, query, repoAllow, pathPrefixes, limit, true)
+}
+
+func (s *Store) searchSymbolsPathScopedTier(ctx context.Context, query string, repoAllow, pathPrefixes []string, limit int, exactName bool) ([]graph.SymbolHit, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -769,7 +787,7 @@ func (s *Store) searchSymbolsPathScoped(ctx context.Context, query string, repoA
 	// below, and neither may container/binding kinds: a .NET project
 	// module named "Extensions" would otherwise eclipse every
 	// `*Extensions` class the FTS ranks first.
-	if isIdentifierQuery(query) {
+	if exactName && isIdentifierQuery(query) {
 		ns, err := s.symbolExactNodesContext(ctx, query)
 		if err != nil {
 			return nil, err

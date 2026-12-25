@@ -16,6 +16,13 @@ type ContextSearchErrorBackend interface {
 	SearchContextErr(context.Context, string, int) ([]SearchResult, error)
 }
 
+// ContextFullTextSymbolSearchBackend searches the symbol full-text tier alone,
+// without the exact-name short circuit. handled=false means the backend cannot
+// serve that tier; an unhandled answer must not be read as a miss.
+type ContextFullTextSymbolSearchBackend interface {
+	SearchFullTextContextErr(ctx context.Context, query string, limit int) ([]SearchResult, bool, error)
+}
+
 // ContextCountErrorBackend reports failures before the first positive corpus count.
 type ContextCountErrorBackend interface {
 	CountContextErr(context.Context) (int, error)
@@ -90,6 +97,10 @@ type ContextViewBatchSearcherBackend interface {
 
 type contextSymbolSearcher interface {
 	SearchSymbolsContext(ctx context.Context, query string, limit int) ([]graph.SymbolHit, error)
+}
+
+type contextFullTextSymbolSearcher interface {
+	SearchSymbolsFullTextContext(ctx context.Context, query string, limit int) ([]graph.SymbolHit, error)
 }
 
 type contextSymbolBundleSearcher interface {
@@ -279,6 +290,31 @@ func (b *SymbolSearcherBackend) SearchContextErr(ctx context.Context, query stri
 		return nil, err
 	}
 	return symbolHitsToSearchResults(hits), nil
+}
+
+// SearchFullTextContextErr forwards to a store that can run the symbol
+// full-text tier on its own. handled=false means the underlying searcher does
+// not expose that tier.
+func (b *SymbolSearcherBackend) SearchFullTextContextErr(ctx context.Context, query string, limit int) ([]SearchResult, bool, error) {
+	ctx = liveSearchContext(ctx)
+	if err := ctx.Err(); err != nil {
+		return nil, true, err
+	}
+	if b == nil || b.s == nil || strings.TrimSpace(query) == "" {
+		return nil, true, nil
+	}
+	searcher, ok := b.s.(contextFullTextSymbolSearcher)
+	if !ok {
+		return nil, false, nil
+	}
+	hits, err := searcher.SearchSymbolsFullTextContext(ctx, query, limit)
+	if ctx.Err() != nil {
+		return nil, true, ctx.Err()
+	}
+	if err != nil {
+		return nil, true, err
+	}
+	return symbolHitsToSearchResults(hits), true, nil
 }
 
 // SearchSymbolBundlesContext forwards a live request context through the
@@ -500,6 +536,22 @@ func (h *HybridBackend) SearchSymbolBundlesScopedContextErr(ctx context.Context,
 	return h.SearchSymbolBundlesScoped(query, repoAllow, limit), ctx.Err()
 }
 
+// SearchFullTextContextErr forwards the full-text-only symbol tier to the
+// text backend, which is the only side that can answer it.
+func (h *HybridBackend) SearchFullTextContextErr(ctx context.Context, query string, limit int) ([]SearchResult, bool, error) {
+	ctx = liveSearchContext(ctx)
+	if err := ctx.Err(); err != nil {
+		return nil, true, err
+	}
+	if h == nil || h.text == nil {
+		return nil, false, nil
+	}
+	if searcher, ok := h.text.(ContextFullTextSymbolSearchBackend); ok {
+		return searcher.SearchFullTextContextErr(ctx, query, limit)
+	}
+	return nil, false, nil
+}
+
 // SearchContext pins the active backend for the complete request-aware call.
 func (s *Swappable) SearchContext(ctx context.Context, query string, limit int) []SearchResult {
 	results, _ := s.SearchContextErr(ctx, query, limit)
@@ -523,6 +575,21 @@ func (s *Swappable) SearchContextErr(ctx context.Context, query string, limit in
 		return nil, err
 	}
 	return s.inner.Search(query, limit), ctx.Err()
+}
+
+// SearchFullTextContextErr forwards the full-text-only symbol tier through the
+// active backend under the same read lock the other context-aware calls hold.
+func (s *Swappable) SearchFullTextContextErr(ctx context.Context, query string, limit int) ([]SearchResult, bool, error) {
+	ctx = liveSearchContext(ctx)
+	if err := ctx.Err(); err != nil {
+		return nil, true, err
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if searcher, ok := s.inner.(ContextFullTextSymbolSearchBackend); ok {
+		return searcher.SearchFullTextContextErr(ctx, query, limit)
+	}
+	return nil, false, nil
 }
 
 // SearchChannelsContext pins and forwards the context-aware channel path.

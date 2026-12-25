@@ -296,6 +296,30 @@ func TestLayeredViewSearchKeepsScopedHitsBesideAnotherRepositorysExactName(t *te
 	}
 }
 
+// A commit that deletes a symbol whose name is the query leaves no exact
+// answer in the composed tree. The base store still short circuits on the
+// deleted exact symbol, and the generation's mask hides that hit; the view
+// must fall through to the full-text tier and answer as a fresh index does.
+func TestLayeredViewSearchFallsThroughToFullTextWhenADeletedExactNameIsMasked(t *testing.T) {
+	base := append(slices.Clone(layeredBase), layeredSymbol{"repo/k2.go", "config_loader", "config loader", 3})
+	base = append(base, layeredFiller()...)
+	commits := []layeredCommit{{deleted: []string{"repo/k.go", "repo/k2.go"}}}
+	view := newLayeredViewEngine(t, base, commits)
+	fresh := newFreshEngine(t, layeredFinalTree(base, commits))
+
+	want := searchNodeIDs(fresh, "config_loader", 20)
+	if len(want) == 0 {
+		t.Fatalf("the fresh index answered nothing for the masked exact query")
+	}
+	if got := searchNodeIDs(view, "config_loader", 20); !slices.Equal(got, want) {
+		t.Fatalf("view symbol hits = %v, want the fresh index's %v", got, want)
+	}
+	wantCands := candidateLanes(fresh, "config_loader", 20, QueryOptions{})
+	if got := candidateLanes(view, "config_loader", 20, QueryOptions{}); !slices.Equal(got, wantCands) {
+		t.Fatalf("view candidates = %v, want the fresh index's %v", got, wantCands)
+	}
+}
+
 // A mask the stack does not carry, such as an editor buffer over the view,
 // hides a hit only when candidates are materialised. The exact-name rule must
 // not treat an exact hit that mask hides as the view's answer and throw the
