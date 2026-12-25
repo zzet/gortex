@@ -74,7 +74,12 @@ func requireSameRustDecisions(t *testing.T, g graph.Store) {
 		slices.Sort(rows)
 		return rows
 	}
-	resolver.New(g).ResolveIncomingForNames(openRustPathCalls(g), []string{"app"})
+	r, before := resolver.New(g), make(map[string]resolver.DeclarationSurface)
+	for n := range g.NodesByKind(graph.KindFile) {
+		before[n.FilePath] = nil // the save adds everything
+	}
+	r.SetPriorDeclarations(before)
+	r.ResolveIncomingForNames(openRustPathCalls(g), []string{"app"})
 	saved := decided()
 	openRustPathCalls(g)
 	resolver.ResolveRustScopeCalls(g)
@@ -128,7 +133,6 @@ func rustOpenCallCases() []rustOpenCallCase {
 		{"file renamed at once", base, []files{{"app/src/builder.rs": "", "app/src/builder/mod.rs": builder}}, links("app/src/builder/mod.rs"), "", false},
 		{"types move, first out of the old file", base, []files{{"app/src/builder.rs": "pub use crate::other::{helper, Builder, Pool};\n"}, {"app/src/other.rs": builder}}, links("app/src/other.rs"), "", false},
 		{"types move, first into the new file", base, []files{{"app/src/other.rs": builder}, {"app/src/builder.rs": "pub use crate::other::{helper, Builder, Pool};\n"}}, links("app/src/other.rs"), "", true},
-		{"a second type goes", with(files{"app/src/other.rs": builder}), []files{{"app/src/other.rs": ""}}, links("app/src/builder.rs"), "", true},
 		{"calls through Self and self", files{
 			"app/src/lib.rs":     lib,
 			"app/src/builder.rs": "pub struct Builder;\n",
@@ -248,6 +252,7 @@ func TestSaveLeavesRustPathCallsAlone(t *testing.T) {
 	type files = map[string]string
 	const (
 		pool   = "pub struct Pool;\nimpl Pool {\n    pub fn start() -> Pool { Pool }\n}\n"
+		queue  = "pub struct Queue;\nimpl Queue {\n    pub fn start() -> Queue { Queue }\n}\n"
 		signed = "pub struct Pool;\nimpl Pool {\n    pub fn start() -> u16 { 1 }\n}\n"
 		start  = "use crate::one::Pool;\npub fn run() {\n    Pool::start();\n}\n"
 		parse  = "pub fn run() {\n    crate::text::parse();\n}\n"
@@ -261,6 +266,10 @@ func TestSaveLeavesRustPathCallsAlone(t *testing.T) {
 		confirmed bool // by a language server
 	}{
 		{"a second type gets the name", files{"app/src/one.rs": pool, "app/src/call.rs": start}, []files{{"app/src/two.rs": pool}}, true, false},
+		{"one of two types goes", files{"app/src/one.rs": pool, "app/src/two.rs": pool, "app/src/call.rs": start}, []files{{"app/src/one.rs": "// nothing\n"}}, false, false},
+		{"one of two types has another name for a while", files{"app/src/one.rs": pool, "app/src/two.rs": pool, "app/src/call.rs": start}, []files{{"app/src/one.rs": queue}, {"app/src/one.rs": pool}}, false, false},
+		{"one of two types moves, first into the new file", files{"app/src/one.rs": pool, "app/src/two.rs": pool, "app/src/call.rs": start},
+			[]files{{"app/src/three.rs": pool}, {"app/src/one.rs": "pub use crate::three::Pool;\n"}}, false, false},
 		{"the type implements a trait with the function", files{"app/src/one.rs": pool + "pub trait Start {\n    fn start() -> u8;\n}\n", "app/src/call.rs": start},
 			[]files{{"app/src/two.rs": "use crate::one::{Pool, Start};\nimpl Start for Pool {\n    fn start() -> u8 { 2 }\n}\n"}}, true, false},
 		{"tests get a function of the name", files{"app/src/text.rs": "pub fn parse() {}\n", "app/src/call.rs": parse}, []files{{"app/src/two.rs": inner}}, true, false},

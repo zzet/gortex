@@ -14,7 +14,9 @@ import (
 // A Rust call with a path is bound by the Rust pass, which reads only the calls
 // of the files a save changed. An incoming pass therefore decides the open ones
 // that other files make of the names its files declare, or no longer declare. It
-// never moves a call that is bound.
+// never moves a call that is bound. One that had no link binds only to a declaration
+// that the save adds. If another one of the name has gone, that says nothing about
+// which of the two the call means: it was open before because of that.
 //
 // It decides them by the rules of the Rust pass itself (rustScopeIndex.resolve),
 // over the rows they read for these calls instead of the whole graph. The rules
@@ -176,7 +178,9 @@ func (r *Resolver) linkOpenRustPathCalls(waiting []*graph.Edge, batch []graph.Ed
 		for _, e := range calls[repo] {
 			caller := r.cachedGetNode(e.From)
 			to := idx.resolve(e, caller)
-			if path, name := openRustPathCall(e); to == "" || !rows.leadsTo(r.cachedGetNode(to), idx, caller, path, name) {
+			target := r.cachedGetNode(to)
+			if path, name := openRustPathCall(e); target == nil || !rows.leadsTo(target, idx, caller, path, name) ||
+				graph.LastLink(e).ID == "" && !r.addedBySave(target) {
 				continue
 			}
 			move := graph.EdgeReindex{Edge: e, OldTo: e.To}
@@ -197,6 +201,16 @@ func (r *Resolver) linkOpenRustPathCalls(waiting []*graph.Edge, batch []graph.Ed
 		}
 	}
 	return batch
+}
+
+// addedBySave reports whether the file of n did not declare it before the save that
+// the running pass follows. A start does not know, and takes all of a changed file.
+func (r *Resolver) addedBySave(n *graph.Node) bool {
+	before, known := r.priorDeclarations[n.FilePath]
+	if !known {
+		return len(r.priorDeclarations) == 0 && slices.Contains(r.incomingFiles, n.FilePath)
+	}
+	return !slices.ContainsFunc(graph.UnresolvedNameCandidateIDs(n), func(key string) bool { return before.declares(key, n.ID) })
 }
 
 // reposOf returns the repositories of the frontier's files.
