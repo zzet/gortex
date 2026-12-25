@@ -300,7 +300,7 @@ func (s *Server) runDetectFlight(key detectFlightKey, f *detectFlight, in detect
 // reports that the call reads request-scoped state and must run alone.
 func (s *Server) detectFlightKeyFor(ctx context.Context, checkoutScoped bool, repoRoot, repoPrefix, scope, baseRef string, requireFresh bool, diff *analysis.DiffResult) (detectFlightKey, bool) {
 	if checkoutScoped || requestViewFromContext(ctx).routed() || OverlayViewFromContext(ctx) != nil ||
-		len(requestProjectionLayers(ctx)) > 0 {
+		len(requestProjectionLayers(ctx)) > 0 || len(s.requestAllowedWithdrawnPrefixes(ctx)) > 0 {
 		return detectFlightKey{}, false
 	}
 	if status := contractConsumerStatusFromContext(ctx); status != nil && status.navigate {
@@ -317,7 +317,7 @@ func (s *Server) detectFlightKeyFor(ctx context.Context, checkoutScoped bool, re
 		scope:        scope,
 		baseRef:      baseRef,
 		diff:         detectDiffFingerprint(repoRoot, diff),
-		generation:   fmt.Sprintf("%p/%d/%d", s.graph, s.analysisViewGeneration(), revision),
+		generation:   fmt.Sprintf("%p/%d/%d/%d", s.graph, s.analysisViewGeneration(), revision, graph.WithdrawnRepoEpoch(s.graph)),
 		requireFresh: requireFresh,
 	}, true
 }

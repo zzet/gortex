@@ -200,3 +200,223 @@ func TestExplicitUntrackDoesNotAdoptAutomaticCleanupCause(t *testing.T) {
 		t.Fatalf("explicit retry did not finish: found=%v err=%v", found, err)
 	}
 }
+
+type failingCancelHooks struct {
+	*recordingHooks
+	failCount int
+	calls     int
+	sawEntry  []bool
+	catalog   *store_sqlite.Catalog
+	cleanupID string
+}
+
+func (h *failingCancelHooks) CancelGraphCleanup(ctx context.Context, graphID string) error {
+	h.calls++
+	if h.catalog != nil && h.cleanupID != "" {
+		_, present, _ := h.catalog.GetCleanupEntry(ctx, h.cleanupID)
+		h.sawEntry = append(h.sawEntry, present)
+	}
+	if h.calls <= h.failCount {
+		return errors.New("injected cancel cleanup failure")
+	}
+	return nil
+}
+
+func TestRefuseAutomaticCleanupPreservesJournalWhenCancelFails(t *testing.T) {
+	f := newFixture(t, Default())
+	f.seedCheckout("owner", "inc", "work", store_sqlite.CheckoutModeDedicated)
+	f.seedOwnedGraph("owned", "owner")
+	if err := f.catalog.UpsertTrackingIntent(context.Background(), store_sqlite.TrackingIntent{
+		IntentID: "wanted", CheckoutID: "owner", SourceKind: store_sqlite.IntentSourceCLITrack, SourceLocator: "cli", Active: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	target := sagaTarget{
+		Kind:        sagaForgetCheckout,
+		CheckoutID:  "owner",
+		Incarnation: "inc",
+		FamilyID:    f.familyID,
+		GraphID:     "owned",
+		Cause:       CauseReconcileRemoval,
+	}
+	payload, err := json.Marshal(target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	entry := store_sqlite.CleanupEntry{
+		CleanupID:       target.cleanupID(),
+		OpaqueTargetIDs: string(payload),
+		Reason:          string(target.Kind),
+		Phase:           store_sqlite.CleanupPhasePending,
+	}
+	if err := f.catalog.UpsertCleanupEntry(context.Background(), entry); err != nil {
+		t.Fatal(err)
+	}
+
+	cancelHooks := &failingCancelHooks{
+		recordingHooks: f.hooks,
+		failCount:      1,
+		catalog:        f.catalog,
+		cleanupID:      target.cleanupID(),
+	}
+	rec, err := New(f.catalog, cancelHooks, Default(),
+		WithInventory(f.git.inventory),
+		WithPathSampler(f.git.sample),
+		WithHEADSampler(f.git.head),
+	)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	// First Resume: CancelGraphCleanup fails -> error returned AND journal entry
+	// MUST remain intact so a subsequent Resume retries CancelGraphCleanup.
+	if err := rec.Resume(context.Background()); err == nil {
+		t.Fatal("first Resume unexpectedly succeeded despite failing CancelGraphCleanup")
+	}
+	if cancelHooks.calls != 1 {
+		t.Fatalf("CancelGraphCleanup calls = %d, want 1", cancelHooks.calls)
+	}
+	if len(cancelHooks.sawEntry) != 1 || !cancelHooks.sawEntry[0] {
+		t.Fatalf("CancelGraphCleanup must run BEFORE journal entry deletion; sawEntry=%v", cancelHooks.sawEntry)
+	}
+	if _, present, err := f.catalog.GetCleanupEntry(context.Background(), target.cleanupID()); err != nil || !present {
+		t.Fatalf("journal entry must stay intact after CancelGraphCleanup failure: present=%v err=%v", present, err)
+	}
+
+	// Second Resume: CancelGraphCleanup succeeds -> journal entry is now deleted.
+	if err := rec.Resume(context.Background()); err != nil {
+		t.Fatalf("second Resume failed: %v", err)
+	}
+	if cancelHooks.calls != 2 {
+		t.Fatalf("CancelGraphCleanup calls after retry = %d, want 2", cancelHooks.calls)
+	}
+	if _, present, err := f.catalog.GetCleanupEntry(context.Background(), target.cleanupID()); err != nil || present {
+		t.Fatalf("journal entry must be deleted after CancelGraphCleanup succeeds: present=%v err=%v", present, err)
+	}
+}
+
+type replacementCancelHooks struct {
+	*recordingHooks
+	rec                 *Reconciler
+	catalog             *store_sqlite.Catalog
+	cleanupID           string
+	replacement         store_sqlite.CleanupEntry
+	pendingBeforeSwap   bool
+	pendingAfterSwap    bool
+	pendingBeforeCalled bool
+	pendingAfterCalled  bool
+}
+
+func (h *replacementCancelHooks) CancelGraphCleanup(ctx context.Context, graphID string) error {
+	pending, err := h.rec.RepositoryCleanupPending(ctx, graphID, "owner", "inc", "")
+	if err != nil {
+		return err
+	}
+	h.pendingBeforeSwap = pending
+	h.pendingBeforeCalled = true
+
+	// Replace the cleanup row under the SAME cleanup ID with a newer attempt ID
+	// while the stale refusal is still inside CancelGraphCleanup.
+	if err := h.catalog.UpsertCleanupEntry(ctx, h.replacement); err != nil {
+		return err
+	}
+
+	pending, err = h.rec.RepositoryCleanupPending(ctx, graphID, "owner", "inc", "")
+	if err != nil {
+		return err
+	}
+	h.pendingAfterSwap = pending
+	h.pendingAfterCalled = true
+	return nil
+}
+
+func TestRefuseAutomaticCleanupDoesNotSkipReplacementAttempt(t *testing.T) {
+	f := newFixture(t, Default())
+	f.seedCheckout("owner", "inc", "work", store_sqlite.CheckoutModeDedicated)
+	f.seedOwnedGraph("owned", "owner")
+	if err := f.catalog.UpsertTrackingIntent(context.Background(), store_sqlite.TrackingIntent{
+		IntentID: "wanted", CheckoutID: "owner", SourceKind: store_sqlite.IntentSourceCLITrack, SourceLocator: "cli", Active: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	origTarget := sagaTarget{
+		Kind:        sagaForgetCheckout,
+		CheckoutID:  "owner",
+		Incarnation: "inc",
+		FamilyID:    f.familyID,
+		GraphID:     "owned",
+		Cause:       CauseReconcileRemoval,
+		AttemptID:   "attempt-old",
+	}
+	origPayload, err := json.Marshal(origTarget)
+	if err != nil {
+		t.Fatal(err)
+	}
+	origEntry := store_sqlite.CleanupEntry{
+		CleanupID:       origTarget.cleanupID(),
+		OpaqueTargetIDs: string(origPayload),
+		Reason:          string(origTarget.Kind),
+		Phase:           store_sqlite.CleanupPhasePending,
+	}
+	if err := f.catalog.UpsertCleanupEntry(context.Background(), origEntry); err != nil {
+		t.Fatal(err)
+	}
+
+	replacementTarget := origTarget
+	replacementTarget.Cause = CauseUntrack
+	replacementTarget.AttemptID = "attempt-new"
+	replacementPayload, err := json.Marshal(replacementTarget)
+	if err != nil {
+		t.Fatal(err)
+	}
+	replacementEntry := store_sqlite.CleanupEntry{
+		CleanupID:       replacementTarget.cleanupID(),
+		OpaqueTargetIDs: string(replacementPayload),
+		Reason:          string(replacementTarget.Kind),
+		Phase:           store_sqlite.CleanupPhasePending,
+	}
+
+	hooks := &replacementCancelHooks{
+		recordingHooks: f.hooks,
+		catalog:        f.catalog,
+		cleanupID:      origTarget.cleanupID(),
+		replacement:    replacementEntry,
+	}
+	rec, err := New(f.catalog, hooks, Default(),
+		WithInventory(f.git.inventory),
+		WithPathSampler(f.git.sample),
+		WithHEADSampler(f.git.head),
+	)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	hooks.rec = rec
+
+	// Resume invokes refuseAutomaticCleanup for attempt-old; during
+	// CancelGraphCleanup the row is replaced by attempt-new under the same
+	// cleanup ID, so DeleteCleanupAttempt must fail as stale AND
+	// RepositoryCleanupPending must report pending=true once attempt-new replaces
+	// attempt-old (while still reporting pending=false for attempt-old itself).
+	err = rec.Resume(context.Background())
+	if !errors.Is(err, store_sqlite.ErrCatalogStaleGuard) {
+		t.Fatalf("Resume error = %v, want ErrCatalogStaleGuard", err)
+	}
+	if !hooks.pendingBeforeCalled || hooks.pendingBeforeSwap {
+		t.Fatalf("exact (cleanupID, attempt-old) should be skipped: called=%v pending=%v", hooks.pendingBeforeCalled, hooks.pendingBeforeSwap)
+	}
+	if !hooks.pendingAfterCalled || !hooks.pendingAfterSwap {
+		t.Fatalf("replacement (cleanupID, attempt-new) MUST NOT be skipped by attempt-old's cancel context: called=%v pending=%v", hooks.pendingAfterCalled, hooks.pendingAfterSwap)
+	}
+	current, present, err := f.catalog.GetCleanupEntry(context.Background(), origTarget.cleanupID())
+	if err != nil || !present {
+		t.Fatalf("replacement cleanup entry must remain intact: present=%v err=%v", present, err)
+	}
+	decoded, err := decodeSagaTarget(current)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if decoded.AttemptID != "attempt-new" {
+		t.Fatalf("remaining attempt = %q, want attempt-new", decoded.AttemptID)
+	}
+}

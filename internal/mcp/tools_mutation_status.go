@@ -149,7 +149,7 @@ func (s *Server) graphRefreshReceiptPayload(ctx context.Context, id string) (map
 	// This endpoint has no source-file syntax-health target, including for a
 	// canonical watcher receipt. Only render the publication evidence.
 	outcome.checkoutScoped = true
-	s.attachMutationFreshness(payload, "", "", outcome)
+	s.attachMutationFreshness(ctx, payload, "", "", outcome)
 	if receipt.checkoutID != "" {
 		payload["checkout_id"] = receipt.checkoutID
 		payload["checkout_incarnation"] = receipt.checkoutIncarnation

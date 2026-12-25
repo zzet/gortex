@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"path/filepath"
 	"runtime/debug"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -164,7 +165,7 @@ func (h *Handler) attachOverlayCohort(ctx context.Context, w http.ResponseWriter
 func NewHandler(mcpServer *mcpserver.MCPServer, g graph.Store, version string, logger *zap.Logger) *Handler {
 	h := &Handler{
 		mcpServer: mcpServer,
-		graph:     g,
+		graph:     graph.WithWithdrawnRepoFilter(g),
 		version:   version,
 		logger:    logger,
 		mux:       http.NewServeMux(),
@@ -539,6 +540,40 @@ func (h *Handler) beginBaseRead(r *http.Request, prefix string, caps ...graphvie
 	return br
 }
 
+// storeFor returns the graph.Store handle this HTTP request should read from.
+// Requests admitted before a repository withdrawal began (via direct read
+// admission or their base pin) keep seeing that repository via
+// AllowingWithdrawnStore; pinnedWithdrawn is true so callers bypass shared
+// response caches and neither read nor pollute post-withdrawal cache entries.
+func (h *Handler) storeFor(r *http.Request, read *baseRead) (store graph.Store, pinnedWithdrawn bool) {
+	if h == nil || h.graph == nil {
+		return nil, false
+	}
+	withdrawn := graph.WithdrawnRepoPrefixes(h.graph)
+	if len(withdrawn) == 0 {
+		return h.graph, false
+	}
+	var allowed []string
+	appendIfWithdrawn := func(prefix string) {
+		if prefix == "" || !slices.Contains(withdrawn, prefix) || slices.Contains(allowed, prefix) {
+			return
+		}
+		allowed = append(allowed, prefix)
+	}
+	if r != nil {
+		for _, prefix := range admittedReadPrefixesFromContext(r.Context()) {
+			appendIfWithdrawn(prefix)
+		}
+	}
+	if read != nil && read.pin != nil {
+		appendIfWithdrawn(read.pin.PinnedRepoPrefix())
+	}
+	if len(allowed) == 0 {
+		return h.graph, false
+	}
+	return graph.AllowingWithdrawnStore(h.graph, allowed...), true
+}
+
 // close releases the pin and returns the truthful rider for the response, or
 // nil when the request named no view and nothing moved — in which case the
 // payload is exactly the one this endpoint has always produced.
@@ -651,10 +686,11 @@ func (h *Handler) handleHealth(w http.ResponseWriter, r *http.Request) {
 	// length of the response.
 	read := h.beginBaseRead(r, "", graphview.CapSyntaxGraph)
 	defer read.release()
+	store, _ := h.storeFor(r, read)
 	// Health reports only the totals. Stats() also builds per-kind and
 	// per-language histograms with a scan of the corpus, which turns every
 	// health poll into a full read on a large store; the counters are O(1).
-	nodes, edges := h.graph.NodeCount(), h.graph.EdgeCount()
+	nodes, edges := store.NodeCount(), store.EdgeCount()
 	resp := HealthResponse{
 		Status:         "ok",
 		Indexed:        nodes > 0,
@@ -989,7 +1025,8 @@ type StatsResponse struct {
 func (h *Handler) handleStats(w http.ResponseWriter, r *http.Request) {
 	read := h.beginBaseRead(r, "", graphview.CapSyntaxGraph)
 	defer read.release()
-	stats := h.graph.Stats()
+	store, _ := h.storeFor(r, read)
+	stats := store.Stats()
 	resp := StatsResponse{
 		ServerID:   h.serverID,
 		StartedAt:  h.startTime,
@@ -1201,6 +1238,7 @@ func (h *Handler) handleGetGraph(w http.ResponseWriter, r *http.Request) {
 	read := h.beginBaseRead(r, singleRepoPrefix(allowedPrefixes),
 		graphview.CapSyntaxGraph, graphview.CapResolutionLocal)
 	defer read.release()
+	store, _ := h.storeFor(r, read)
 
 	// This endpoint materializes every selected node and edge and buffers one
 	// JSON document, which on a large store is a multi-GB allocation that
@@ -1211,12 +1249,12 @@ func (h *Handler) handleGetGraph(w http.ResponseWriter, r *http.Request) {
 	// counts fall back to a count over the generation. A refused dump loads
 	// no nodes or edges.
 	if allowedPrefixes == nil {
-		if nodes, edges := h.graph.NodeCount(), h.graph.EdgeCount(); nodes > graphDumpNodeLimit || edges > graphDumpEdgeLimit {
+		if nodes, edges := store.NodeCount(), store.EdgeCount(); nodes > graphDumpNodeLimit || edges > graphDumpEdgeLimit {
 			graphDumpTooLarge(w, nodes, edges)
 			return
 		}
 	} else {
-		estimates := h.graph.AllRepoMemoryEstimates()
+		estimates := store.AllRepoMemoryEstimates()
 		var nodes, edges int
 		for prefix := range allowedPrefixes {
 			nodes += estimates[prefix].NodeCount
@@ -1228,13 +1266,13 @@ func (h *Handler) handleGetGraph(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	if exporter, ok := h.graph.(graphExportReader); ok && allowedPrefixes != nil {
+	if exporter, ok := store.(graphExportReader); ok && allowedPrefixes != nil {
 		h.writeScopedGraphExport(w, r, exporter, allowedPrefixes, read)
 		return
 	}
 
-	nodes := h.graph.AllNodes()
-	edges := h.graph.AllEdges()
+	nodes := store.AllNodes()
+	edges := store.AllEdges()
 
 	briefNodes := make([]*graph.Node, 0, len(nodes))
 	keptIDs := make(map[string]struct{}, len(nodes))
@@ -1268,7 +1306,7 @@ func (h *Handler) handleGetGraph(w http.ResponseWriter, r *http.Request) {
 	// stats — the UI can derive counts from the nodes/edges arrays.
 	var stats graph.GraphStats
 	if allowedPrefixes == nil {
-		stats = h.graph.Stats()
+		stats = store.Stats()
 	}
 
 	WriteJSON(w, http.StatusOK, GraphResponse{

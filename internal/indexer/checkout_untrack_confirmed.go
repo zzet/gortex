@@ -66,6 +66,7 @@ func (l *CheckoutLifecycle) ApplyConfirmedUntrack(ctx context.Context, preview U
 	// does not commit leaves the repository tracked, so it enriches again.
 	a.indexer.withdrawDeferredEnrichment()
 	payload, committed, err := l.mi.commitConfirmedUntrackPayload(precommit, store, a)
+	defer payload.releaseRepoWithdrawal()
 	if !committed {
 		a.indexer.reopenDeferredEnrichment()
 		return out, err
@@ -127,10 +128,16 @@ func (mi *MultiIndexer) commitConfirmedUntrackPayload(
 			goModuleAffected: goModuleAffected,
 			contract:         contract,
 		}
+		releaseWithdrawal := graph.WithdrawRepoPrefix(mi.graph, prefix)
 		var purgeErr error
 		payload.parkedGoCalls, committed, purgeErr = purgeSQLiteRepositoryPayload(ctx, store, prefix, true)
 		if committed {
+			payload.releaseWithdrawal = releaseWithdrawal
 			purgeErr = errors.Join(purgeErr, a.commit())
+		} else {
+			// Rollback is confirmed with no retry pending: release immediately
+			// so unscoped serving reads see the intact tracked repository again.
+			releaseWithdrawal()
 		}
 		return purgeErr
 	}

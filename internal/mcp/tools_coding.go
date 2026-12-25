@@ -2247,8 +2247,8 @@ func (s *Server) handleSmartContext(ctx context.Context, req mcp.CallToolRequest
 	maxSymbols := req.GetInt("max_symbols", 5)
 	if _, present := req.GetArguments()["max_symbols"]; !present {
 		nodes := 0
-		if s.graph != nil {
-			nodes = s.graph.NodeCount()
+		if base := s.requestBaseStore(ctx); base != nil {
+			nodes = base.NodeCount()
 		}
 		maxSymbols = smartContextSeedCount(nodes)
 	}
@@ -2260,8 +2260,8 @@ func (s *Server) handleSmartContext(ctx context.Context, req mcp.CallToolRequest
 	tokenBudget := req.GetInt("token_budget", defaultManifestBudget)
 	if _, present := req.GetArguments()["token_budget"]; !present {
 		nodes := 0
-		if s.graph != nil {
-			nodes = s.graph.NodeCount()
+		if base := s.requestBaseStore(ctx); base != nil {
+			nodes = base.NodeCount()
 		}
 		tokenBudget = manifestBudgetForNodeCount(nodes)
 	}
@@ -2673,7 +2673,7 @@ func (s *Server) handleSmartContext(ctx context.Context, req mcp.CallToolRequest
 	}
 
 	// Opt-in in-pack enrichment sections (off by default).
-	inPackSections := s.smartContextSections(req.GetArguments(), entryPoint)
+	inPackSections := s.smartContextSections(ctx, req.GetArguments(), entryPoint)
 	s.attachInPackSections(ctx, result, inPackSections, relevantSymbols)
 	if inPackSections.Confidence {
 		if v := s.inPackConfidence(ctx, task); v != nil {
@@ -3668,7 +3668,7 @@ func (s *Server) handleEditSymbol(ctx context.Context, req mcp.CallToolRequest) 
 	if reindexOutcome.Err != nil {
 		resp["reindex_error"] = reindexOutcome.Err.Error()
 	}
-	s.attachMutationFreshness(resp, node.FilePath, absPath, reindexOutcome)
+	s.attachMutationFreshness(ctx, resp, node.FilePath, absPath, reindexOutcome)
 	defer s.beginEditAcknowledgement(ctx, absPath)()
 	if evidenceRequested {
 		s.attachMutationPhysicalEvidence(ctx, resp, absPath, content, true)

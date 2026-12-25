@@ -132,7 +132,7 @@ func TestAnalyzeFixesHistory_EndToEnd(t *testing.T) {
 func TestSymbolNamesInFile(t *testing.T) {
 	srv, _ := setupTestServer(t)
 	// setupTestServer indexes a main.go containing main + helper.
-	require.NotEmpty(t, srv.symbolNamesInFile("main.go"))
+	require.NotEmpty(t, srv.symbolNamesInFile(t.Context(), "main.go"))
 }
 
 // --- edge_audit ------------------------------------------------------------

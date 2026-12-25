@@ -243,7 +243,9 @@ func TestContractCoreSearchAssistKeepsExactNameRescue(t *testing.T) {
 			require.Equal(t, installed, wrapped, "the runtime wraps the engine's reader")
 			names, ok := graphReaderFromEngine(eng)
 			require.True(t, ok, "the primary session keeps the batched name lookup")
-			require.Same(t, store, names)
+			gotStore, isSQLite := names.(*store_sqlite.Store)
+			require.True(t, isSQLite)
+			require.True(t, store.SharesCore(gotStore))
 			merged, _ := fetchAndMergeBM25TimedContext(t.Context(), eng, "billing invoice", []string{"BillingInvoice"}, 10, query.QueryOptions{}, nil)
 			var ids []string
 			for _, n := range merged {

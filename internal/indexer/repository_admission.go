@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 
+	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
 	"github.com/zzet/gortex/internal/graphview"
 )
@@ -211,6 +212,7 @@ func (l *CheckoutLifecycle) restoreRepositoryAdmissionLocked(identity store_sqli
 		// owner tuple again would let a delayed callback close a replacement
 		// registration that reused the prefix/graph ID after finalization.
 		if drain := l.repositoryClosing[owner.GraphID]; drain != nil {
+			l.ensureRepositoryWithdrawnLocked(owner)
 			return l.leases.CloseRepositoryRegistration(drain.Registration())
 		}
 	}
@@ -224,8 +226,15 @@ func (l *CheckoutLifecycle) restoreRepositoryAdmissionLocked(identity store_sqli
 		l.repositoryOwners = make(map[string]graphview.RepositoryOwner)
 	}
 	l.repositoryOwners[owner.GraphID] = owner
+	// Withdraw from unscoped store reads before closing serving admission so
+	// no window exists where scoped reads are refused while unscoped reads
+	// still observe the departing repository.
+	createdWithdrawal := l.ensureRepositoryWithdrawnLocked(owner)
 	drain, err := l.leases.CloseRepositoryRegistration(registration)
 	if err != nil {
+		if createdWithdrawal {
+			l.releaseRepositoryWithdrawnLocked(owner)
+		}
 		return nil, err
 	}
 	if l.repositoryClosing == nil {
@@ -233,6 +242,85 @@ func (l *CheckoutLifecycle) restoreRepositoryAdmissionLocked(identity store_sqli
 	}
 	l.repositoryClosing[owner.GraphID] = drain
 	return drain, nil
+}
+
+func (l *CheckoutLifecycle) withdrawalTarget() any {
+	if l == nil {
+		return nil
+	}
+	if l.mi != nil && l.mi.graph != nil {
+		return l.mi.graph
+	}
+	return l.store
+}
+
+// ensureRepositoryWithdrawnLocked binds a withdrawal hold to the exact owner
+// incarnation tuple (GraphID, CheckoutID, Incarnation, RepoPrefix) so a late
+// cleanup for an earlier instance of the same prefix can never release a
+// successor incarnation's withdrawal.
+//
+// Withdrawing an empty prefix (an unprefixed single-repo repository) is an
+// intentional no-op: single-repo stores have no peer repositories to isolate
+// during teardown, and empty repo_prefix is shared with unowned global rows.
+func (l *CheckoutLifecycle) ensureRepositoryWithdrawnLocked(owner graphview.RepositoryOwner) bool {
+	if owner.GraphID == "" || owner.RepoPrefix == "" || l.repositoryAdmissionsClosed {
+		return false
+	}
+	if l.repositoryWithdrawn != nil && l.repositoryWithdrawn[owner] != nil {
+		return false
+	}
+	target := l.withdrawalTarget()
+	if target == nil {
+		return false
+	}
+	if l.repositoryWithdrawn == nil {
+		l.repositoryWithdrawn = make(map[graphview.RepositoryOwner]func())
+	}
+	l.repositoryWithdrawn[owner] = graph.WithdrawRepoPrefix(target, owner.RepoPrefix)
+	return true
+}
+
+func (l *CheckoutLifecycle) ensureRepositoryWithdrawn(owner graphview.RepositoryOwner) {
+	if l == nil {
+		return
+	}
+	l.repositoryAdmissionMu.Lock()
+	l.ensureRepositoryWithdrawnLocked(owner)
+	l.repositoryAdmissionMu.Unlock()
+}
+
+func (l *CheckoutLifecycle) releaseRepositoryWithdrawnLocked(owner graphview.RepositoryOwner) {
+	if l.repositoryWithdrawn == nil {
+		return
+	}
+	if release := l.repositoryWithdrawn[owner]; release != nil {
+		release()
+		delete(l.repositoryWithdrawn, owner)
+	}
+	if len(l.repositoryWithdrawn) == 0 {
+		l.repositoryWithdrawn = nil
+	}
+}
+
+func (l *CheckoutLifecycle) releaseRepositoryWithdrawn(owner graphview.RepositoryOwner) {
+	if l == nil {
+		return
+	}
+	l.repositoryAdmissionMu.Lock()
+	l.releaseRepositoryWithdrawnLocked(owner)
+	l.repositoryAdmissionMu.Unlock()
+}
+
+func (l *CheckoutLifecycle) releaseAllWithdrawnRepositories() {
+	l.repositoryAdmissionMu.Lock()
+	defer l.repositoryAdmissionMu.Unlock()
+	for owner, release := range l.repositoryWithdrawn {
+		if release != nil {
+			release()
+		}
+		delete(l.repositoryWithdrawn, owner)
+	}
+	l.repositoryWithdrawn = nil
 }
 
 // RepositoryAdmissionClosed is a registry-only early refusal for Track and

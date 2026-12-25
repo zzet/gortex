@@ -35,7 +35,17 @@ func (s *Store) NodesLightSeq() iter.Seq[*graph.Node] {
 		return s.nodesLightSeqPages()
 	}
 	return func(yield func(*graph.Node) bool) {
-		rows, err := s.db.Query(nodesLightOrderedSQL, s.viewGen)
+		var (
+			rows *sql.Rows
+			err  error
+		)
+		if w := s.effectiveWithdrawn(); w == nil {
+			rows, err = s.db.Query(nodesLightOrderedSQL, s.viewGen)
+		} else {
+			notIn, wArgs := w.notInSQL("repo_prefix")
+			q := `SELECT ` + lookupNodeSummaryCols + ` FROM nodes INDEXED BY nodes_by_generation WHERE view_gen = ? AND ` + notIn + ` ORDER BY id`
+			rows, err = s.db.Query(q, append([]any{s.viewGen}, wArgs...)...)
+		}
 		if err != nil {
 			panicOnFatal(err)
 			return
@@ -66,15 +76,36 @@ func (s *Store) nodesLightSeqPages() iter.Seq[*graph.Node] {
 			analysisProjectionReadError(ctx, err)
 			return
 		}
+		w := s.effectiveWithdrawn()
 		var high string
-		err = db.QueryRowContext(ctx, nodesLightHighWaterSQL(indexed), s.viewGen).Scan(&high)
+		if w == nil {
+			err = db.QueryRowContext(ctx, nodesLightHighWaterSQL(indexed), s.viewGen).Scan(&high)
+		} else {
+			notIn, wArgs := w.notInSQL("repo_prefix")
+			q := `SELECT id FROM nodes` + analysisProjectionIndexHint(indexed, nodesByGenerationIndexName) + ` WHERE view_gen = ? AND ` + notIn + ` ORDER BY id DESC LIMIT 1`
+			err = db.QueryRowContext(ctx, q, append([]any{s.viewGen}, wArgs...)...).Scan(&high)
+		}
 		if err != nil {
 			analysisProjectionReadError(ctx, err)
 			return
 		}
 		after, first := "", true
 		for ctx.Err() == nil {
-			page, err := nodesLightPage(ctx, db, nodesLightPageSQL(indexed, first), s.viewGen, after, high, analysisProjectionPageSize)
+			var page []*graph.Node
+			if w == nil {
+				page, err = nodesLightPage(ctx, db, nodesLightPageSQL(indexed, first), s.viewGen, after, high, analysisProjectionPageSize)
+			} else {
+				notIn, wArgs := w.notInSQL("repo_prefix")
+				op := ">"
+				if first {
+					op = ">="
+				}
+				q := `SELECT ` + lookupNodeSummaryCols + ` FROM nodes` + analysisProjectionIndexHint(indexed, nodesByGenerationIndexName) +
+					` WHERE view_gen = ? AND id ` + op + ` ? AND id <= ? AND ` + notIn + ` ORDER BY id LIMIT ?`
+				args := append([]any{s.viewGen, after, high}, wArgs...)
+				args = append(args, analysisProjectionPageSize)
+				page, err = nodesLightPage(ctx, db, q, args...)
+			}
 			if err != nil {
 				analysisProjectionReadError(ctx, err)
 				return
@@ -137,8 +168,15 @@ func (s *Store) EdgesLightSeq(kinds ...graph.EdgeKind) iter.Seq[*graph.Edge] {
 			return
 		}
 		read := s.newEdgeReader()
-		rows, err := readIndexed(read.sql(edgesLightSnapshotSQL(len(args))), func(query string) (*sql.Rows, error) {
-			return s.db.Query(query, append(args, s.viewGen)...)
+		query := edgesLightSnapshotSQL(len(args))
+		params := append(args, s.viewGen)
+		if w := s.effectiveWithdrawn(); w != nil {
+			edgeCond, wArgs := w.edgeKeyNotWithdrawnSQL("from_key", "to_key")
+			query += ` AND ` + edgeCond
+			params = append(params, wArgs...)
+		}
+		rows, err := readIndexed(read.sql(query), func(q string) (*sql.Rows, error) {
+			return s.db.Query(q, params...)
 		})
 		if err != nil {
 			panicOnFatal(err)
@@ -185,7 +223,8 @@ func (s *Store) edgesLightSeqPages(kinds ...graph.EdgeKind) iter.Seq[*graph.Edge
 			analysisProjectionReadError(ctx, err)
 			return
 		}
-		query := edgesLightPageSQL(indexed, len(kindsArgs))
+		w := s.effectiveWithdrawn()
+		query := edgesLightPageSQLWithdrawn(indexed, len(kindsArgs), w)
 		after, err := s.edgesLightGapEnd(ctx, db, indexed, 0, high)
 		if err != nil {
 			analysisProjectionReadError(ctx, err)
@@ -197,11 +236,15 @@ func (s *Store) edgesLightSeqPages(kinds ...graph.EdgeKind) iter.Seq[*graph.Edge
 			end := min(high, after+edgeRowIDScanWindow)
 			args := []any{s.viewGen, after, end}
 			args = append(args, kindsArgs...)
+			if w != nil {
+				_, wArgs := w.edgeKeyNotWithdrawnSQL("from_key", "to_key")
+				args = append(args, wArgs...)
+			}
 			args = append(args, analysisProjectionPageSize)
 			page, scanned, last, err := s.edgesLightPage(ctx, db, query, args...)
 			if isNoSuchIndexErr(err) && indexed {
 				indexed = false
-				query = edgesLightPageSQL(false, len(kindsArgs))
+				query = edgesLightPageSQLWithdrawn(false, len(kindsArgs), w)
 				page, scanned, last, err = s.edgesLightPage(ctx, db, query, args...)
 			}
 			if err != nil {
@@ -244,8 +287,17 @@ func (s *Store) edgesLightGapEnd(ctx context.Context, db *sql.DB, indexed bool, 
 }
 
 func edgesLightPageSQL(indexed bool, kinds int) string {
+	return edgesLightPageSQLWithdrawn(indexed, kinds, nil)
+}
+
+func edgesLightPageSQLWithdrawn(indexed bool, kinds int, w *withdrawnRepoSet) string {
+	cond := ""
+	if w != nil {
+		edgeCond, _ := w.edgeKeyNotWithdrawnSQL("from_key", "to_key")
+		cond = ` AND ` + edgeCond
+	}
 	return `SELECT id, ` + edgeColsLight + ` FROM edges` + analysisProjectionIndexHint(indexed, edgesByGenerationIndexName) +
-		` WHERE view_gen = ? AND id > ? AND id <= ? AND kind IN (` + inPlaceholders(kinds) + `) ORDER BY id LIMIT ?`
+		` WHERE view_gen = ? AND id > ? AND id <= ? AND kind IN (` + inPlaceholders(kinds) + `)` + cond + ` ORDER BY id LIMIT ?`
 }
 
 // The physical id is a keyset cursor, not part of graph.Edge's projection.
@@ -316,7 +368,13 @@ func (s *Store) NodesByKindsSeq(kinds ...graph.NodeKind) iter.Seq[*graph.Node] {
 		}
 		query := `SELECT ` + lookupNodeCols + ` FROM nodes WHERE kind IN (` +
 			inPlaceholders(len(args)) + `) AND view_gen = ?`
-		rows, err := s.db.Query(query, append(args, s.viewGen)...)
+		qArgs := append(args, s.viewGen)
+		if w := s.effectiveWithdrawn(); w != nil {
+			notIn, wArgs := w.notInSQL("repo_prefix")
+			query += ` AND ` + notIn
+			qArgs = append(qArgs, wArgs...)
+		}
+		rows, err := s.db.Query(query, qArgs...)
 		if err != nil {
 			panicOnFatal(err)
 			return
@@ -347,14 +405,24 @@ func (s *Store) NodeIDNamesByKindsSeq(repoPrefix string, kinds ...graph.NodeKind
 		if len(kindArgs) == 0 {
 			return
 		}
+		w := s.effectiveWithdrawn()
+		if w != nil && repoPrefix != "" && w.has(repoPrefix) {
+			return
+		}
 		query := `SELECT id, name FROM nodes WHERE kind IN (` + inPlaceholders(len(kindArgs)) + `)`
 		args := append([]any(nil), kindArgs...)
 		if repoPrefix != "" {
 			query += ` AND repo_prefix = ?`
 			args = append(args, repoPrefix)
 		}
-		query += ` AND view_gen = ? ORDER BY name, id`
+		query += ` AND view_gen = ?`
 		args = append(args, s.viewGen)
+		if w != nil && repoPrefix == "" {
+			notIn, wArgs := w.notInSQL("repo_prefix")
+			query += ` AND ` + notIn
+			args = append(args, wArgs...)
+		}
+		query += ` ORDER BY name, id`
 		rows, err := s.db.Query(query, args...)
 		if err != nil {
 			panicOnFatal(err)
@@ -414,8 +482,9 @@ func (s *Store) EdgesLightSeqErr(ctx context.Context, kinds ...graph.EdgeKind) (
 				scanErr = err
 				return
 			}
+			w := s.effectiveWithdrawn()
 			var after int64
-			query := edgesLightPageSQL(indexed, len(kindsArgs))
+			query := edgesLightPageSQLWithdrawn(indexed, len(kindsArgs), w)
 			for after < high {
 				if err := ctx.Err(); err != nil {
 					scanErr = err
@@ -424,6 +493,10 @@ func (s *Store) EdgesLightSeqErr(ctx context.Context, kinds ...graph.EdgeKind) (
 				args := make([]any, 0, 3+len(kindsArgs)+1)
 				args = append(args, s.viewGen, after, high)
 				args = append(args, kindsArgs...)
+				if w != nil {
+					_, wArgs := w.edgeKeyNotWithdrawnSQL("from_key", "to_key")
+					args = append(args, wArgs...)
+				}
 				args = append(args, analysisProjectionPageSize)
 				page, scanned, last, err := s.edgesLightPage(ctx, s.db, query, args...)
 				if err != nil {
@@ -459,8 +532,17 @@ func (s *Store) EdgesLightSeqErr(ctx context.Context, kinds ...graph.EdgeKind) (
 			return
 		}
 		read := s.newEdgeReader()
-		rows, err := readIndexed(read.sql(edgesLightSnapshotSQL(len(kindsArgs))), func(query string) (*sql.Rows, error) {
-			return s.db.QueryContext(ctx, query, append(kindsArgs[:len(kindsArgs):len(kindsArgs)], s.viewGen)...)
+		query := edgesLightSnapshotSQL(len(kindsArgs))
+		params := make([]any, 0, len(kindsArgs)+1)
+		params = append(params, kindsArgs...)
+		params = append(params, s.viewGen)
+		if w := s.effectiveWithdrawn(); w != nil {
+			edgeCond, wArgs := w.edgeKeyNotWithdrawnSQL("from_key", "to_key")
+			query += ` AND ` + edgeCond
+			params = append(params, wArgs...)
+		}
+		rows, err := readIndexed(read.sql(query), func(q string) (*sql.Rows, error) {
+			return s.db.QueryContext(ctx, q, params...)
 		})
 		if err != nil {
 			scanErr = err

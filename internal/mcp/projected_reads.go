@@ -127,7 +127,7 @@ func (s *Server) ensureProjected(ctx context.Context, paths []string) (context.C
 			// same-file layer beneath already selected older candidates.
 			continue
 		}
-		idx, rel := s.indexerForRel(graphPath)
+		idx, rel := s.indexerForRelCtx(ctx, graphPath)
 		if idx == nil {
 			continue
 		}
@@ -267,7 +267,7 @@ func (s *Server) projectCurrentTrackedFile(buildCtx, requestCtx context.Context,
 // sameVersion confines a late proof to the already selected immutable bytes.
 // Ordinary selection retains the existing changed-source projection path.
 func (s *Server) projectCurrentTrackedFileVersion(buildCtx, requestCtx context.Context, abs, graphPath, rel string, sameVersion *projectionEntry) (*projectionEntry, error) {
-	idx, _ := s.indexerForRel(graphPath)
+	idx, _ := s.indexerForRelCtx(requestCtx, graphPath)
 	tracked := idx.IsTracked(rel)
 	root, readPath, key, err := selectedProjectionReadPath(requestCtx, idx.RootPath(), idx.RepoPrefix(), abs)
 	if err != nil {
@@ -715,10 +715,14 @@ func (s *Server) hasRequestProjectionFact(ctx context.Context, path string) bool
 // projection or credit for background relations. This base excludes both the
 // request's disk projections and editor buffers.
 func (s *Server) requestSelectedBaseReader(ctx context.Context) graph.Reader {
+	var base graph.Reader = s.graph
 	if view := requestViewFromContext(ctx); view.routed() {
-		return view.reader
+		base = view.reader
 	}
-	return s.graph
+	if allowed := s.requestAllowedWithdrawnPrefixes(ctx); len(allowed) > 0 {
+		base = graph.AllowingWithdrawnReader(base, allowed...)
+	}
+	return base
 }
 
 // The existing matching algorithm reads only this bounded, checked snapshot of

@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"go.uber.org/zap"
 
@@ -203,7 +204,24 @@ func repoEntries(stats map[string]graph.GraphStats) []repoEntry {
 func (h *Handler) handleRepos(w http.ResponseWriter, r *http.Request) {
 	read := h.beginBaseRead(r, "", graphview.CapSyntaxGraph)
 	defer read.release()
-	repos, age, err := h.repoSnapshot.get(r.Context(), h.graph, read.pin)
+	store, pinnedWithdrawn := h.storeFor(r, read)
+	var (
+		repos []repoEntry
+		age   time.Duration
+		err   error
+	)
+	if pinnedWithdrawn {
+		if reader, ok := store.(repoStatsContextReader); ok {
+			var stats map[string]graph.GraphStats
+			stats, err = reader.RepoStatsContext(r.Context())
+			repos = repoEntries(stats)
+		} else {
+			repos = repoEntries(store.RepoStats())
+			err = r.Context().Err()
+		}
+	} else {
+		repos, age, err = h.repoSnapshot.get(r.Context(), store, read.pin)
+	}
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusServiceUnavailable)
 		return
@@ -416,9 +434,10 @@ func (h *Handler) handleWorkspaceRoster(w http.ResponseWriter, r *http.Request) 
 	// generation rather than a scan that straddled a publication.
 	read := h.beginBaseRead(r, "", graphview.CapSyntaxGraph)
 	defer read.release()
+	store, _ := h.storeFor(r, read)
 
 	seen := make(map[string]struct{})
-	for _, n := range h.graph.AllNodes() {
+	for _, n := range store.AllNodes() {
 		// Effective workspace match — match on either the explicit
 		// WorkspaceID or the RepoPrefix fallback. Either way the
 		// result list reports RepoPrefix so callers can address the
@@ -1654,15 +1673,44 @@ func (h *Handler) handleDashboard(w http.ResponseWriter, r *http.Request) {
 	// age of the older one.
 	read := h.beginBaseRead(r, "", graphview.CapSyntaxGraph)
 	defer read.release()
+	store, pinnedWithdrawn := h.storeFor(r, read)
 	// Both halves are whole-corpus aggregates, so they come from the shared
 	// snapshot caches: polled and concurrent dashboards join one collection
-	// instead of each rescanning the store.
-	stats, statsAge, err := h.statsSnapshot.get(r.Context(), h.graph, read.pin)
+	// instead of each rescanning the store. Pinned readers admitted before a
+	// repository withdrawal bypass the shared cache to read their own view.
+	var (
+		stats    graph.GraphStats
+		statsAge time.Duration
+		repos    []repoEntry
+		reposAge time.Duration
+		err      error
+	)
+	if pinnedWithdrawn {
+		if reader, ok := store.(statsContextReader); ok {
+			stats, err = reader.StatsContext(r.Context())
+		} else {
+			stats = store.Stats()
+			err = r.Context().Err()
+		}
+	} else {
+		stats, statsAge, err = h.statsSnapshot.get(r.Context(), store, read.pin)
+	}
 	if err != nil {
 		WriteJSONError(w, http.StatusServiceUnavailable, "Dashboard stats are not available: "+err.Error())
 		return
 	}
-	repos, reposAge, err := h.repoSnapshot.get(r.Context(), h.graph, read.pin)
+	if pinnedWithdrawn {
+		if reader, ok := store.(repoStatsContextReader); ok {
+			var repoStats map[string]graph.GraphStats
+			repoStats, err = reader.RepoStatsContext(r.Context())
+			repos = repoEntries(repoStats)
+		} else {
+			repos = repoEntries(store.RepoStats())
+			err = r.Context().Err()
+		}
+	} else {
+		repos, reposAge, err = h.repoSnapshot.get(r.Context(), store, read.pin)
+	}
 	if err != nil {
 		WriteJSONError(w, http.StatusServiceUnavailable, "Dashboard repositories are not available: "+err.Error())
 		return

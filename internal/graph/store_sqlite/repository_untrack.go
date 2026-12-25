@@ -67,7 +67,7 @@ func (s *Store) purgeRepoWithRestubsContext(ctx context.Context, prefix string, 
 		if err != nil {
 			return false, err
 		}
-		defer func() { s.batchVariableLimit = variableLimit }()
+		defer func() { s.setBatchVariableLimitLocked(variableLimit) }()
 	}
 	owner, err := s.beginOwnedWrite(ctx)
 	if err != nil {

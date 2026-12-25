@@ -19,12 +19,18 @@ func (s *Store) RecordedEdgesAt(paths []string) []*graph.Edge {
 	if len(uniq) == 0 {
 		return nil
 	}
+	w := s.effectiveWithdrawn()
 	var out []*graph.Edge
 	for i := 0; i < len(uniq); i += lookupChunkSize {
 		end := minInt(i+lookupChunkSize, len(uniq))
 		chunk := uniq[i:end]
 		args := append(toAnyArgs(chunk), s.viewGen)
 		q := recordedEdgesAtPrefix + inPlaceholders(len(chunk)) + recordedAtSuffix
+		if w != nil {
+			edgePred, wArgs := w.edgeKeyNotWithdrawnSQL("from_key", "to_key")
+			q += ` AND ` + edgePred
+			args = append(args, wArgs...)
+		}
 		out = append(out, s.queryEdgesSQL(q, args...)...)
 	}
 	return out

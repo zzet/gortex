@@ -59,7 +59,9 @@ func (s *Server) restoreOutlineHotspots(ctx context.Context, store *store_sqlite
 		s.analysisMu.Lock()
 		defer s.analysisMu.Unlock()
 		if ctx.Err() != nil || !s.analysisGenerationReady || s.analysisGeneration != header ||
-			s.communitiesToken.edgeIdentity != s.graph.EdgeIdentityRevisions() || s.hotspotsReady {
+			s.communitiesToken.edgeIdentity != s.graph.EdgeIdentityRevisions() ||
+			s.communitiesToken.withdrawnEpoch != graph.WithdrawnRepoEpoch(s.graph) ||
+			len(graph.WithdrawnRepoPrefixes(s.graph)) > 0 || s.hotspotsReady {
 			return
 		}
 		s.hotspots = entries

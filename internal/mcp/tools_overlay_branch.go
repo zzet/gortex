@@ -535,7 +535,7 @@ func (s *Server) handleCompareBranches(ctx context.Context, req mcp.CallToolRequ
 // stable-sorted result IDs and the overlay path coverage. Empty
 // branches fall through to the base engine.
 func (s *Server) runBranchQuery(ctx context.Context, files []daemon.OverlayFile, kind, symID string, opts query.QueryOptions) ([]string, []string, error) {
-	eng := s.engine
+	eng := s.engineFor(ctx)
 	paths := []string{}
 	if len(files) > 0 {
 		layer, p, err := s.constructOverlayLayer(ctx, files)
@@ -546,9 +546,9 @@ func (s *Server) runBranchQuery(ctx context.Context, files []daemon.OverlayFile,
 			paths = p
 		}
 		if layer != nil {
-			view := graph.NewOverlaidView(s.graph, layer)
+			view := graph.NewOverlaidView(s.requestBaseStore(ctx), layer)
 			if view != nil {
-				eng = s.engine.WithReader(view)
+				eng = eng.WithReader(view)
 			}
 		}
 	}

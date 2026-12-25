@@ -47,7 +47,7 @@ func (s *Server) unindexedRenameRecovery(ctx context.Context, id, newName string
 	}
 
 	file := graphPathKey(relPath)
-	owner, relPath := s.indexerForRel(file)
+	owner, relPath := s.indexerForRelCtx(ctx, file)
 	if owner == nil || relPath == "" {
 		return nil
 	}
@@ -476,7 +476,7 @@ func (s *Server) commitRenameWrites(ctx context.Context, writes []*renameFileWri
 		if outcome.Err != nil {
 			entry["reindex_error"] = outcome.Err.Error()
 		}
-		s.attachMutationFreshness(entry, entry["file"].(string), target.path, outcome)
+		s.attachMutationFreshness(ctx, entry, entry["file"].(string), target.path, outcome)
 		attachMutationCommit(entry, commit)
 	}
 	return results

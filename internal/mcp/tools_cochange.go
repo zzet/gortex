@@ -463,7 +463,7 @@ func (s *Server) coChangeFromEdgesContext(ctx context.Context, scores map[string
 	if ctx.Err() != nil {
 		return nil
 	}
-	reader := graph.BindReadContext(s.graph, ctx)
+	reader := graph.BindReadContext(s.requestBaseStore(ctx), ctx)
 	// First pass: collect CoChange edges + the set of node IDs they
 	// reference. Both can stream from EdgesByKind in one
 	// round-trip on disk backends.

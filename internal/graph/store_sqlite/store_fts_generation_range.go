@@ -368,5 +368,9 @@ func (s *Store) symbolFTSCorpusStamp() string {
 	if rows.Err() != nil || found == 0 {
 		return "unstamped:" + strconv.FormatInt(time.Now().UnixNano(), 10)
 	}
-	return strconv.FormatUint(h.Sum64(), 16)
+	stamp := strconv.FormatUint(h.Sum64(), 16)
+	if w := s.effectiveWithdrawn(); w != nil {
+		return stamp + ":w" + strconv.FormatUint(s.withdrawnEpoch.Load(), 16) + ":" + w.cacheKey()
+	}
+	return stamp
 }

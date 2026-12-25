@@ -186,7 +186,7 @@ func (s *Server) refViewGraphID(ctx context.Context, selector graphview.Selector
 	}
 	repos, bound := s.sessionWorkspaceRepoSet(ctx)
 	var reachable []string
-	for _, prefix := range s.graph.RepoPrefixes() {
+	for _, prefix := range s.requestBaseStore(ctx).RepoPrefixes() {
 		if prefix == "" || (bound && !repos[prefix]) {
 			continue
 		}

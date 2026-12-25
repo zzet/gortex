@@ -69,12 +69,22 @@ func (mi *MultiIndexer) purgeRepoOwnedChecked(ctx context.Context, expected pref
 // removal. Go-module impact and the contract frontier must be sampled before
 // deleting the provider.
 type committedRepositoryUntrack struct {
-	admission        *repositoryUntrackAdmission
-	nodesRemoved     int
-	edgesRemoved     int
-	goModuleAffected bool
-	parkedGoCalls    []graph.EdgeIdentity
-	contract         DerivedInvalidationPlan
+	admission         *repositoryUntrackAdmission
+	nodesRemoved      int
+	edgesRemoved      int
+	goModuleAffected  bool
+	parkedGoCalls     []graph.EdgeIdentity
+	contract          DerivedInvalidationPlan
+	releaseWithdrawal func()
+}
+
+func (c *committedRepositoryUntrack) releaseRepoWithdrawal() {
+	if c == nil || c.releaseWithdrawal == nil {
+		return
+	}
+	fn := c.releaseWithdrawal
+	c.releaseWithdrawal = nil
+	fn()
 }
 
 func (mi *MultiIndexer) untrackRepoWithOwner(
@@ -177,6 +187,10 @@ func (mi *MultiIndexer) untrackRepoWithOwner(
 		goModuleAffected = mi.goModuleAffectedByRepositoryUntrack(repoPrefix)
 	}
 	mi.mu.Lock()
+	if committed == nil && mi.isClosed() {
+		mi.mu.Unlock()
+		return 0, 0, errMultiIndexerClosed
+	}
 	if err := mi.validatePrefixCleanupOwnerLocked(repoPrefix, expected); err != nil {
 		mi.mu.Unlock()
 		return 0, 0, err
@@ -214,6 +228,11 @@ func (mi *MultiIndexer) untrackRepoWithOwner(
 			state.edgesRemoved = committed.edgesRemoved
 			state.payloadPurged = true
 			state.parkedGoCalls = committed.parkedGoCalls
+		} else {
+			// Withdraw from unscoped serving reads before hiding the repository
+			// from MultiIndexer so no window exists between hiding and purge
+			// commit where serving reads still observe its rows.
+			state.setWithdrawalRelease(graph.WithdrawRepoPrefix(mi.graph, repoPrefix))
 		}
 		if mi.pendingRepositoryUntracks == nil {
 			mi.pendingRepositoryUntracks = make(map[string]*repositoryUntrackState)
@@ -244,6 +263,9 @@ func (mi *MultiIndexer) untrackRepoWithOwner(
 
 	state.mu.Lock()
 	defer state.mu.Unlock()
+	if state.abandoned {
+		return 0, 0, errRepositoryUntrackAbandoned
+	}
 	if state.metadata != nil {
 		invalidateResolutionInputs(state.metadata.RootPath)
 	}
@@ -283,15 +305,27 @@ func (mi *MultiIndexer) untrackRepoWithOwner(
 	// retry does not repeat a completed destructive scan.
 	refresh := func(sw *search.Swappable) error {
 		if !state.payloadPurged {
-			// Legacy teardown has already withdrawn the repository. Keep its
-			// existing owned lifetime until the reversible admission composes
-			// the request context with this storage cut.
+			if state.abandoned {
+				return errRepositoryUntrackAbandoned
+			}
+			// Guard against a purge retry racing or running after Close so we
+			// never re-withdraw or mutate storage after MultiIndexer shutdown.
+			if mi.isClosed() {
+				return errMultiIndexerClosed
+			}
+			// Legacy teardown withdraws the repository on creation and keeps the
+			// hold continuously across rollback retries until either the purge
+			// commits, the pending untrack is explicitly abandoned, or Close runs.
+			if !state.hasWithdrawal() {
+				state.setWithdrawalRelease(graph.WithdrawRepoPrefix(mi.graph, repoPrefix))
+			}
 			result, purgeErr := mi.purgeRepositoryPayloadStorage(context.Background(), repoPrefix, state.metadata)
 			if result.committed {
 				state.nodesRemoved = result.nodesRemoved
 				state.edgesRemoved = result.edgesRemoved
 				state.parkedGoCalls = result.parkedGoCalls
 				state.payloadPurged = true
+				state.releaseRepoWithdrawal()
 				mi.clearPendingRetryForRepo(repoPrefix)
 				topologyChanged = true
 			}
@@ -371,7 +405,7 @@ func (mi *MultiIndexer) untrackRepoWithOwner(
 
 func (mi *MultiIndexer) goModuleAffectedByRepositoryUntrack(repoPrefix string) bool {
 	return mi.hasRepositoryUntrackModuleMetadata(repoPrefix) ||
-		len(graph.ReadRepoFilePaths(mi.graph, repoPrefix, "", []string{"go"}, nil)) > 0
+		len(graph.ReadRepoFilePaths(graph.UnfilteredStore(mi.graph), repoPrefix, "", []string{"go"}, nil)) > 0
 }
 
 func (mi *MultiIndexer) hasRepositoryUntrackModuleMetadata(repoPrefix string) bool {
@@ -383,7 +417,10 @@ func (mi *MultiIndexer) hasRepositoryUntrackModuleMetadata(repoPrefix string) bo
 	return hadModule || hadRules
 }
 
-var errRepositoryUntrackContinuationChanged = fmt.Errorf("indexer: repository teardown continuation changed")
+var (
+	errRepositoryUntrackContinuationChanged = fmt.Errorf("indexer: repository teardown continuation changed")
+	errRepositoryUntrackAbandoned           = fmt.Errorf("indexer: repository teardown was abandoned")
+)
 
 // finalizeCompletedRepositoryUntrackConfig runs a callback supplied after the
 // payload phases completed only while the same continuation and mutation lane
@@ -429,17 +466,18 @@ func (mi *MultiIndexer) purgeRepositoryPayloadStorage(ctx context.Context, repoP
 	if store, ok := mi.graph.(*store_sqlite.Store); ok && store.ViewGeneration() == 0 {
 		result.parkedGoCalls, result.committed, err = purgeSQLiteRepositoryPayload(ctx, store, repoPrefix, false)
 	} else {
+		rawGraph := graph.UnfilteredStore(mi.graph)
 		// A refused npm binding write leaves the provider in place.
-		if err := restubTrackedNpmRepoIncoming(mi.graph, repoPrefix); err != nil {
+		if err := restubTrackedNpmRepoIncoming(rawGraph, repoPrefix); err != nil {
 			return result, err
 		}
-		if result.parkedGoCalls, err = parkRepoIncoming(mi.graph, repoPrefix); err != nil {
+		if result.parkedGoCalls, err = parkRepoIncoming(rawGraph, repoPrefix); err != nil {
 			return result, err
 		}
-		if purger, ok := mi.graph.(interface{ PurgeRepo(string) error }); ok {
+		if purger, ok := rawGraph.(interface{ PurgeRepo(string) error }); ok {
 			err = purger.PurgeRepo(repoPrefix)
 		} else {
-			result.nodesRemoved, result.edgesRemoved, err = evictRepoAllGenerations(mi.graph, repoPrefix)
+			result.nodesRemoved, result.edgesRemoved, err = evictRepoAllGenerations(rawGraph, repoPrefix)
 			result.committed = err == nil
 			return result, err
 		}
@@ -474,4 +512,118 @@ func (mi *MultiIndexer) finalizeUntrackedGoModuleCalls(parked []graph.EdgeIdenti
 	mi.finishGoModuleCalls(cr)
 	mi.reconcileRetargetedTestCalls(cr.TakeRetargetedTestCallFiles())
 	return nil
+}
+
+// abandonUnpurgedRepositoryUntrack cancels a rolled-back, unpurged repository
+// untrack continuation owned by lane (or an unreserved continuation when lane
+// is nil), seals the abandoned state so no stale caller can re-withdraw in
+// refresh, and returns any metadata that had been evicted from MultiIndexer so
+// the lifecycle can restore tracking.
+func (mi *MultiIndexer) abandonUnpurgedRepositoryUntrack(repoPrefix string, lane *repositoryCleanupLane) (*RepoMetadata, bool) {
+	if mi == nil || repoPrefix == "" {
+		return nil, false
+	}
+	mi.mu.RLock()
+	state := mi.pendingRepositoryUntracks[repoPrefix]
+	mi.mu.RUnlock()
+	if state != nil {
+		state.mu.Lock()
+		if state.payloadPurged || state.completed || state.abandoned {
+			state.mu.Unlock()
+			return nil, false
+		}
+		if lane != nil {
+			if state.coordinator != lane.coordinator {
+				state.mu.Unlock()
+				return nil, false
+			}
+		} else if state.coordinator != nil {
+			state.coordinator.mu.Lock()
+			reserved := state.coordinator.cleanupReservation != nil
+			state.coordinator.mu.Unlock()
+			if reserved {
+				state.mu.Unlock()
+				return nil, false
+			}
+		}
+		state.abandoned = true
+		state.closeRepoWithdrawal()
+		meta := state.metadata
+		mi.mu.Lock()
+		mi.repositoryMutationMu.Lock()
+		coord := state.coordinator
+		if coord != nil {
+			coord.mu.Lock()
+		}
+		if mi.pendingRepositoryUntracks[repoPrefix] == state {
+			delete(mi.pendingRepositoryUntracks, repoPrefix)
+			if coord != nil {
+				if lane != nil && coord.cleanupReservation == lane.reservation {
+					coord.cleanupReservation = nil
+				}
+				if mi.repositoryMutations[repoPrefix] == coord &&
+					coord.bareOwner == nil &&
+					coord.untrackAdmission == nil &&
+					coord.cleanupReservation == nil {
+					delete(mi.repositoryMutations, repoPrefix)
+				}
+			}
+		}
+		if coord != nil {
+			coord.mu.Unlock()
+		}
+		mi.repositoryMutationMu.Unlock()
+		mi.mu.Unlock()
+		state.mu.Unlock()
+		// Set lane.finalized after releasing state.mu so lock ordering never
+		// inverts finalizeRepositoryCleanupLane (which locks lane.mu before state.mu).
+		if lane != nil {
+			lane.mu.Lock()
+			lane.finalized = true
+			lane.mu.Unlock()
+		}
+		return meta, true
+	}
+	if lane != nil && lane.coordinator != nil {
+		lane.mu.Lock()
+		defer lane.mu.Unlock()
+		if lane.finalized {
+			return nil, false
+		}
+		coord := lane.coordinator
+		mi.mu.Lock()
+		mi.repositoryMutationMu.Lock()
+		coord.mu.Lock()
+		released := false
+		if coord.cleanupReservation == lane.reservation {
+			coord.cleanupReservation = nil
+			released = true
+		}
+		if released && !mi.lifecycleClosed && mi.repos[repoPrefix] != nil &&
+			mi.repositoryMutations[repoPrefix] == coord &&
+			coord.workCount == 0 && !coord.running &&
+			coord.bareOwner == nil && coord.untrackAdmission == nil {
+			// The repository was never evicted from MultiIndexer; reopen its
+			// drained mutation lane so watchers and checkout recovery continue
+			// to serve live mutations without a restart.
+			coord.closed = false
+			coord.closeDrain = nil
+		}
+		if mi.pendingRepositoryUntracks[repoPrefix] == nil &&
+			mi.repos[repoPrefix] == nil &&
+			mi.repositoryMutations[repoPrefix] == coord &&
+			coord.bareOwner == nil &&
+			coord.untrackAdmission == nil &&
+			coord.cleanupReservation == nil {
+			delete(mi.repositoryMutations, repoPrefix)
+		}
+		coord.mu.Unlock()
+		mi.repositoryMutationMu.Unlock()
+		mi.mu.Unlock()
+		if released {
+			lane.finalized = true
+		}
+		return nil, released
+	}
+	return nil, false
 }

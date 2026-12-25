@@ -168,7 +168,7 @@ func (s *Store) reindexUnresolvedEdgeTargetsOriented(
 
 	variableLimit := s.sqliteBatchVariableLimitLocked()
 	defer func() {
-		s.batchVariableLimit = variableLimit
+		s.setBatchVariableLimitLocked(variableLimit)
 	}()
 	for txStart := 0; txStart < len(mutations); txStart += reindexChunkSize {
 		txEnd := minInt(txStart+reindexChunkSize, len(mutations))

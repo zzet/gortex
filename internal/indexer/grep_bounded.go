@@ -97,7 +97,7 @@ func (mi *MultiIndexer) GrepTextForRepoBounded(
 	limit int,
 	maxFiles int,
 ) ([]trigram.Match, bool) {
-	if mi == nil || repoPrefix == "" {
+	if mi == nil || repoPrefix == "" || mi.isRepoWithdrawn(repoPrefix) {
 		return nil, false
 	}
 	idx := mi.GetIndexer(repoPrefix)
@@ -153,13 +153,22 @@ func (mi *MultiIndexer) boundedRepoIndexer(repoPrefix string) (*Indexer, bool) {
 	defer mi.mu.RUnlock()
 	configured := len(mi.indexers) > 0
 	if repoPrefix != "" {
+		if mi.isRepoWithdrawn(repoPrefix) {
+			return nil, configured
+		}
 		return mi.indexers[repoPrefix], configured
 	}
-	if len(mi.indexers) != 1 {
+	var sole *Indexer
+	liveCount := 0
+	for prefix, idx := range mi.indexers {
+		if idx == nil || mi.isRepoWithdrawn(prefix) {
+			continue
+		}
+		sole = idx
+		liveCount++
+	}
+	if liveCount != 1 {
 		return nil, configured
 	}
-	for _, idx := range mi.indexers {
-		return idx, true
-	}
-	return nil, configured
+	return sole, true
 }

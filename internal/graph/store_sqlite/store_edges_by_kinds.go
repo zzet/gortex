@@ -69,13 +69,20 @@ func (s *Store) edgesByNodeIDsKinds(ids []string, kinds []graph.EdgeKind, outgoi
 		seenKinds[kind] = struct{}{}
 		kindArgs = append(kindArgs, string(kind))
 	}
+	w := s.effectiveWithdrawn()
 	out := make(map[string][]*graph.Edge, len(uniq))
 	args := append([]any{s.viewGen}, kindArgs...)
 	for i := 0; i < len(uniq); i += lookupChunkSize {
 		chunk := uniq[i:minInt(i+lookupChunkSize, len(uniq))]
 		read := s.newEdgeReader()
 		end, ofKinds := edgesOfKinds(outgoing, len(kindArgs))
-		rows, err := queryEdgesOf(context.Background(), s.db, read, lookupEdgeCols, end, chunk, ofKinds, args...)
+		chunkArgs := args
+		if w != nil {
+			edgePred, wArgs := w.edgeKeyNotWithdrawnSQL("from_key", "to_key")
+			ofKinds = spliceWithdrawnSQL(ofKinds, " ORDER BY ", " AND "+edgePred+" ORDER BY ")
+			chunkArgs = append(append([]any(nil), args...), wArgs...)
+		}
+		rows, err := queryEdgesOf(context.Background(), s.db, read, lookupEdgeCols, end, chunk, ofKinds, chunkArgs...)
 		if err != nil {
 			panicOnFatal(err)
 			return out

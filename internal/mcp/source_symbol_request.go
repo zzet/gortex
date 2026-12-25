@@ -62,7 +62,7 @@ func (s *Server) resolvePendingLinkedSymbolSource(ctx context.Context, selector 
 		return nil
 	}
 	graphPath := joinRepoPrefix(control.RepoPrefix, c.rel)
-	owner, rel := s.indexerForRel(graphPath)
+	owner, rel := s.indexerForRelCtx(ctx, graphPath)
 	if owner == nil || owner.RepoPrefix() != control.RepoPrefix {
 		return nil
 	}

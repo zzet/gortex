@@ -28,12 +28,15 @@ const (
 	contractCoreExclusionReaders = 8
 )
 
-// contractCoreExclusionKey names the physical rows a SQLite handle reads.
-// Every handle over one store core and view generation, request-bound or not,
-// answers the kind predicate alike, so they share one entry.
+// contractCoreExclusionKey names the physical rows and effective withdrawal
+// filter a SQLite handle reads. Handles sharing core, generation, and
+// effective withdrawn-prefix exclusion set answer the kind predicate alike,
+// while filtered, raw, and AllowingWithdrawn handles with distinct exclusion
+// sets stay partitioned so they never poison each other's cache entries.
 type contractCoreExclusionKey struct {
-	core       any
-	generation int64
+	core            any
+	generation      int64
+	withdrawnFilter string
 }
 
 type contractCoreExclusionEntry struct {
@@ -77,7 +80,7 @@ func contractCoreExclusionSource(reader graph.Reader) (*store_sqlite.Store, cont
 	if !ok || store == nil {
 		return nil, contractCoreExclusionKey{}, 0, false
 	}
-	core := store.SymbolSearchCoreKey()
+	core := store.StoreCoreKey()
 	if core == nil {
 		return nil, contractCoreExclusionKey{}, 0, false
 	}
@@ -85,7 +88,11 @@ func contractCoreExclusionSource(reader graph.Reader) (*store_sqlite.Store, cont
 	if !ok {
 		return nil, contractCoreExclusionKey{}, 0, false
 	}
-	return store, contractCoreExclusionKey{core: core, generation: store.ViewGeneration()}, revision, true
+	return store, contractCoreExclusionKey{
+		core:            core,
+		generation:      store.ViewGeneration(),
+		withdrawnFilter: store.EffectiveWithdrawnKey(),
+	}, revision, true
 }
 
 // owned returns reader's contract-owned identity set when one is current at
@@ -105,9 +112,14 @@ func (c *contractCoreExclusionCache) owned(ctx context.Context, reader graph.Rea
 	if !ok {
 		return nil, false, nil
 	}
+	beforeEpoch := store.WithdrawnRepoEpoch()
 	ids, read := c.claim(key, revision)
 	if !read {
 		return ids, false, nil
+	}
+	if store.EffectiveWithdrawnKey() != key.withdrawnFilter {
+		c.settle(key, revision, nil, false)
+		return nil, false, nil
 	}
 	readSet := (*store_sqlite.Store).NodeIDsByKindsBoundedContext
 	if c.read != nil {
@@ -124,7 +136,9 @@ func (c *contractCoreExclusionCache) owned(ctx context.Context, reader graph.Rea
 			set[id] = struct{}{}
 		}
 	}
-	if after, ok := readerSearchMutationRevision(store); ok && after == revision {
+	if after, ok := readerSearchMutationRevision(store); ok && after == revision &&
+		store.WithdrawnRepoEpoch() == beforeEpoch &&
+		store.EffectiveWithdrawnKey() == key.withdrawnFilter {
 		c.settle(key, revision, set, false)
 	} else {
 		c.settle(key, revision, nil, false)

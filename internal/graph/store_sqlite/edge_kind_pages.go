@@ -85,8 +85,16 @@ func edgeKindPageSQL(cols string) string {
 // the last id read and how many rows were read.
 func (p *edgeKindPages) page(kind graph.EdgeKind, cols string, after int64, scan func(*edgeReader, *analysisEdgePageScanner) error) (int64, int, error) {
 	read := p.s.newEdgeReader()
-	rows, err := readIndexed(read.sql(edgeKindPageSQL(cols)), func(query string) (*sql.Rows, error) {
-		return p.s.db.Query(query, p.s.viewGen, string(kind), after, p.high, analysisProjectionPageSize)
+	q := edgeKindPageSQL(cols)
+	args := []any{p.s.viewGen, string(kind), after, p.high}
+	if w := p.s.effectiveWithdrawn(); w != nil {
+		edgePred, wArgs := w.edgeKeyNotWithdrawnSQL("from_key", "to_key")
+		q = spliceWithdrawnSQL(q, " ORDER BY id LIMIT ?", " AND "+edgePred+" ORDER BY id LIMIT ?")
+		args = append(args, wArgs...)
+	}
+	args = append(args, analysisProjectionPageSize)
+	rows, err := readIndexed(read.sql(q), func(query string) (*sql.Rows, error) {
+		return p.s.db.Query(query, args...)
 	})
 	if err != nil {
 		return after, 0, err

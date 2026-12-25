@@ -1031,14 +1031,14 @@ func attachMutationFreshnessFields(resp map[string]any, outcome mutationReindexO
 	}
 }
 
-func (s *Server) attachMutationFreshness(resp map[string]any, relPath, absPath string, outcome mutationReindexOutcome) {
+func (s *Server) attachMutationFreshness(ctx context.Context, resp map[string]any, relPath, absPath string, outcome mutationReindexOutcome) {
 	attachMutationFreshnessFields(resp, outcome)
 	if outcome.Pending {
 		resp["reindex_pending"] = true
 		return
 	}
 	if outcome.Reindexed && !outcome.checkoutScoped {
-		if health := s.fileSyntaxHealth(relPath, absPath); health != nil {
+		if health := s.fileSyntaxHealth(ctx, relPath, absPath); health != nil {
 			resp["syntax_health"] = health
 		}
 	}

@@ -109,6 +109,14 @@ func (s *Store) symbolFTSCount(ctx context.Context) (int, error) {
 		return n, nil
 	}
 	var count int
+	if w := s.effectiveWithdrawn(); w != nil {
+		notIn, wArgs := w.notInSQL("repo_prefix")
+		args := append([]any{s.viewGen}, wArgs...)
+		if err := s.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM symbol_fts_rowid WHERE view_gen = ? AND "+notIn, args...).Scan(&count); err != nil {
+			return 0, err
+		}
+		return count, nil
+	}
 	if err := s.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM symbol_fts_rowid WHERE view_gen = ?", s.viewGen).Scan(&count); err != nil {
 		return 0, err
 	}
@@ -753,6 +761,14 @@ func (s *Store) searchSymbolsPathScoped(ctx context.Context, query string, repoA
 	if limit <= 0 {
 		limit = 20
 	}
+	w := s.effectiveWithdrawn()
+	if w != nil && len(repoAllow) > 0 {
+		var allExcluded bool
+		repoAllow, allExcluded = w.filterRepos(repoAllow)
+		if allExcluded {
+			return nil, nil
+		}
+	}
 	var allowed map[string]struct{}
 	if len(repoAllow) > 0 {
 		allowed = make(map[string]struct{}, len(repoAllow))
@@ -806,36 +822,38 @@ func (s *Store) searchSymbolsPathScoped(ctx context.Context, query string, repoA
 		return nil, nil
 	}
 
-	if len(pathPrefixes) > 0 {
-		if hits, handled, err := s.searchSymbolPathPointPlan(ctx, match, repoAllow, pathPrefixes, limit); handled {
-			return hits, err
+	if w == nil {
+		if len(pathPrefixes) > 0 {
+			if hits, handled, err := s.searchSymbolPathPointPlan(ctx, match, repoAllow, pathPrefixes, limit); handled {
+				return hits, err
+			}
 		}
-	}
 
-	// A derived generation with a dense rowid run is ranked inside it; see
-	// symbolFTSSpanFraction. The page is the one the unbounded query returns.
-	if len(pathPrefixes) == 0 {
-		if span, measured, err := s.symbolFTSGenerationSpan(ctx, s.viewGen); err != nil {
-			return nil, err
-		} else if measured && span.empty() {
-			return nil, nil
-		} else if measured && span.dense() {
-			return s.searchSymbolFTSSpan(ctx, match, span, repoAllow, limit, true)
+		// A derived generation with a dense rowid run is ranked inside it; see
+		// symbolFTSSpanFraction. The page is the one the unbounded query returns.
+		if len(pathPrefixes) == 0 {
+			if span, measured, err := s.symbolFTSGenerationSpan(ctx, s.viewGen); err != nil {
+				return nil, err
+			} else if measured && span.empty() {
+				return nil, nil
+			} else if measured && span.dense() {
+				return s.searchSymbolFTSSpan(ctx, match, span, repoAllow, limit, true)
+			}
 		}
-	}
 
-	if s.viewGen == baseViewGeneration && len(pathPrefixes) == 0 && len(repoAllow) == 1 {
-		if hits, handled, err := s.searchSymbolRepoSpanPlan(ctx, match, repoAllow[0], limit); handled {
-			return hits, err
+		if s.viewGen == baseViewGeneration && len(pathPrefixes) == 0 && len(repoAllow) == 1 {
+			if hits, handled, err := s.searchSymbolRepoSpanPlan(ctx, match, repoAllow[0], limit); handled {
+				return hits, err
+			}
 		}
-	}
 
-	// A generation that is not one narrow run, the base corpus above all, is
-	// ranked in its span with the other generations' runs cut out when that
-	// skips enough of the table; see symbolFTSHoleShare.
-	if len(pathPrefixes) == 0 {
-		if hits, handled, err := s.searchSymbolFTSRangePlan(ctx, match, s.viewGen, repoAllow, limit); handled {
-			return hits, err
+		// A generation that is not one narrow run, the base corpus above all, is
+		// ranked in its span with the other generations' runs cut out when that
+		// skips enough of the table; see symbolFTSHoleShare.
+		if len(pathPrefixes) == 0 {
+			if hits, handled, err := s.searchSymbolFTSRangePlan(ctx, match, s.viewGen, repoAllow, limit); handled {
+				return hits, err
+			}
 		}
 	}
 
@@ -869,6 +887,16 @@ WHERE symbol_fts MATCH ?`
 		q += ` AND symbol_fts.repo_prefix IN ('', ?` + strings.Repeat(`,?`, len(repoAllow)-1) + `)`
 		for _, r := range repoAllow {
 			args = append(args, r)
+		}
+	}
+	if w != nil {
+		notIn, wArgs := w.notInSQL("symbol_fts_rowid.repo_prefix")
+		q += " AND " + notIn
+		args = append(args, wArgs...)
+		if len(pathPrefixes) > 0 {
+			pNotIn, pWArgs := w.notInSQL("path_node.repo_prefix")
+			q += " AND " + pNotIn
+			args = append(args, pWArgs...)
 		}
 	}
 	// FTS5's rank ordering can stop after the requested in-scope hits without
@@ -905,11 +933,19 @@ type symbolExactNode struct {
 // Keeping this query local ensures a canceled request never falls back to the
 // legacy background-context node lookup.
 func (s *Store) symbolExactNodesContext(ctx context.Context, name string) ([]symbolExactNode, error) {
-	rows, err := s.db.QueryContext(ctx, `
+	w := s.effectiveWithdrawn()
+	q := `
 SELECT id, kind, repo_prefix, file_path
 FROM nodes
-WHERE name = ? AND view_gen = ?
-ORDER BY id`, name, s.viewGen)
+WHERE name = ? AND view_gen = ?`
+	args := []any{name, s.viewGen}
+	if w != nil {
+		notIn, wArgs := w.notInSQL("repo_prefix")
+		q += " AND " + notIn
+		args = append(args, wArgs...)
+	}
+	q += "\nORDER BY id"
+	rows, err := s.db.QueryContext(ctx, q, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -1090,9 +1126,12 @@ func (s *Store) bundlesForHits(ctx context.Context, hits []graph.SymbolHit, stat
 	// package fingerprint is unchanged and fetch only the misses. The
 	// cache is nil until the daemon wires fingerprints, in which case
 	// every ID is a miss and the path is exactly the legacy fetch.
+	// Bypass the cache while base-corpus repositories are withdrawn so
+	// live nodes never serve cached edges referencing withdrawn repos.
+	useBundleCache := s.bundles != nil && s.effectiveWithdrawn() == nil
 	cached := make(map[string]graph.SymbolBundle, len(ids))
 	missIDs := ids
-	if s.bundles != nil {
+	if useBundleCache {
 		missIDs = missIDs[:0:0]
 		for _, id := range ids {
 			if b, ok := s.bundles.lookup(s.viewGen, id); ok {
@@ -1171,7 +1210,7 @@ func (s *Store) bundlesForHits(ctx context.Context, hits []graph.SymbolHit, stat
 			OutEdges: out[id],
 			InEdges:  in[id],
 		}
-		if s.bundles != nil {
+		if useBundleCache {
 			s.bundles.store(s.viewGen, b)
 		}
 		bundles = append(bundles, b)

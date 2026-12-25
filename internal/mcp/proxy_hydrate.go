@@ -55,7 +55,7 @@ func (s *Server) hydrateProxyTargets(ctx context.Context, id string) {
 	}
 	// Base read on purpose: hydration writes the fetched ring into the base
 	// graph, so the edges it looks for must be read from there too.
-	for _, e := range s.graph.GetOutEdges(id) {
+	for _, e := range s.requestBaseStore(ctx).GetOutEdges(id) {
 		if graph.IsProxyID(e.To) {
 			_, _ = s.proxyHydrate(ctx, e.To)
 		}

@@ -40,6 +40,7 @@ func (s *Store) GetCallReferenceOutEdgesContext(ctx context.Context, ids []strin
 	// The same-index plan was qualified for base0. Positive layers retain
 	// their original planner/order and filter the complete decoded rows.
 	indexed = indexed && s.viewGen == 0
+	w := s.effectiveWithdrawn()
 	out := make(map[string][]*graph.Edge, len(uniq))
 	for start := 0; start < len(uniq); start += lookupChunkSize {
 		if err := ctx.Err(); err != nil {
@@ -51,6 +52,11 @@ func (s *Store) GetCallReferenceOutEdgesContext(ctx context.Context, ids []strin
 		if indexed {
 			q = read.sql(callReferenceOutgoingSQL(len(chunk), true), "from_key", "wanted.text")
 			args = append(args, string(graph.EdgeCalls), string(graph.EdgeReferences))
+		}
+		if w != nil {
+			edgePred, wArgs := w.edgeKeyNotWithdrawnSQL("from_key", "to_key")
+			q += ` AND ` + edgePred
+			args = append(args, wArgs...)
 		}
 		rows, err := tx.QueryContext(ctx, q, args...)
 		if err != nil {

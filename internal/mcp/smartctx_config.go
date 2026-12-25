@@ -19,12 +19,14 @@ import (
 // smartContextSections resolves which in-pack enrichment sections a
 // smart_context call should attach. Per-call include_* params override the
 // project's smart_context config; every section is off by default.
-func (s *Server) smartContextSections(args map[string]any, relPath string) config.SmartContextSections {
+func (s *Server) smartContextSections(ctx context.Context, args map[string]any, relPath string) config.SmartContextSections {
 	cfg := config.SmartContextConfig{}
 	if s.configManager != nil {
 		// Base read: the repo prefix keys a config lookup, and config is a
 		// property of the indexed repo, not of a session's edits.
-		cfg = s.configManager.GetRepoConfig(repoPrefixForPath(s.graph, relPath)).MCP.SmartContext
+		if prefix := repoPrefixForPath(s.requestBaseStore(ctx), relPath); prefix != "" && !s.isRepoWithdrawnForCtx(ctx, prefix) {
+			cfg = s.configManager.GetRepoConfig(prefix).MCP.SmartContext
+		}
 	}
 	return cfg.Resolve(
 		boolPtrArg(args, "include_call_paths"),
@@ -52,7 +54,7 @@ func (s *Server) attachInPackSections(ctx context.Context, result map[string]any
 		// The annotation follows the engine, not its output: "no call path
 		// between these symbols" is a claim about the base corpus the
 		// traversal ran over just as much as a path is.
-		cp := s.inPackCallPaths(symbols)
+		cp := s.inPackCallPaths(ctx, symbols)
 		annotateBaseScoped(ctx, graphview.CapSyntaxGraph, graphview.CapResolutionLocal)
 		if len(cp) > 0 {
 			block["call_paths"] = cp
@@ -464,8 +466,9 @@ func (s *Server) flowSpine(ctx context.Context, focus string, maxDepth int) (spi
 // first pack symbol) is the anchor and the rest are roots, so each row shows how
 // another pack symbol reaches the focus over the call graph. Returns nil when
 // fewer than two symbols are in the pack or none reach the focus.
-func (s *Server) inPackCallPaths(symbols []*graph.Node) []map[string]any {
-	if s.graph == nil || len(symbols) < 2 {
+func (s *Server) inPackCallPaths(ctx context.Context, symbols []*graph.Node) []map[string]any {
+	base := s.requestBaseStore(ctx)
+	if base == nil || len(symbols) < 2 {
 		return nil
 	}
 	anchor := symbols[0].ID
@@ -479,7 +482,7 @@ func (s *Server) inPackCallPaths(symbols []*graph.Node) []map[string]any {
 	// paths are computed over the base corpus even when the request carries
 	// an overlay or a routed view; the caller attaching the section annotates
 	// the response for a view.
-	anchored := callpath.New(s.graph).PathsToAnchor(roots, anchor, callpath.Options{MaxDepth: 8})
+	anchored := callpath.New(base).PathsToAnchor(roots, anchor, callpath.Options{MaxDepth: 8})
 	if len(anchored) == 0 {
 		return nil
 	}

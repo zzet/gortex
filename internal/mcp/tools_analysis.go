@@ -877,7 +877,7 @@ func (s *Server) projectUntrackedDetectFiles(
 			break
 		}
 		gk := analysis.GraphKey(repoPrefix, fc.Path, analysis.RepoRelativePath)
-		idx, rel := s.indexerForRel(gk)
+		idx, rel := s.indexerForRelCtx(ctx, gk)
 		if idx == nil || !idx.CanProjectPath(rel) {
 			continue
 		}

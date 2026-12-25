@@ -18,14 +18,16 @@ const (
 )
 
 type outlineResponseKey struct {
-	reader            *store_sqlite.Store
-	revision          uint64
-	analysisReader    *store_sqlite.Store
-	analysisRevision  uint64
-	epoch, scopeEpoch uint64
-	generation        int64
-	ready             bool
-	scope, mask       string
+	reader                 *store_sqlite.Store
+	revision               uint64
+	withdrawnEpoch         uint64
+	analysisReader         *store_sqlite.Store
+	analysisRevision       uint64
+	analysisWithdrawnEpoch uint64
+	epoch, scopeEpoch      uint64
+	generation             int64
+	ready                  bool
+	scope, mask            string
 }
 
 const outlineSummaryEntries = 16
@@ -67,7 +69,7 @@ func (s *Server) outlineCacheKey(reader graph.Reader, scope graph.NodeScope, bou
 		}
 	}
 	store, ok := reader.(*store_sqlite.Store)
-	if !ok {
+	if !ok || store.HasAllowedWithdrawn() {
 		return outlineResponseKey{}, false
 	}
 	analysisStore, ok := s.graph.(*store_sqlite.Store)
@@ -76,8 +78,10 @@ func (s *Server) outlineCacheKey(reader graph.Reader, scope graph.NodeScope, bou
 	}
 	// Both clocks are complete mutation clocks, not counts. The exact handle
 	// fixes payload generation; rebinding another view changes the key too.
-	key.reader, key.revision = store, store.MutationRevision()
-	key.analysisReader, key.analysisRevision = analysisStore, analysisStore.MutationRevision()
+	// Withdrawal epochs invalidate cached outlines as soon as a repository
+	// starts or completes withdrawal, before physical rows are drained.
+	key.reader, key.revision, key.withdrawnEpoch = store, store.MutationRevision(), graph.WithdrawnRepoEpoch(store)
+	key.analysisReader, key.analysisRevision, key.analysisWithdrawnEpoch = analysisStore, analysisStore.MutationRevision(), graph.WithdrawnRepoEpoch(analysisStore)
 	writer, _ := s.analysisGenerationBackends()
 	if writer == nil || !s.analysisMu.TryRLock() {
 		return outlineResponseKey{}, false
@@ -172,10 +176,15 @@ func (c *outlineResponseCache) prepareProofLocked(key outlineResponseKey) bool {
 	}
 	if c.proofSet {
 		old := c.proof
-		if old.reader == key.reader && old.analysisReader == key.analysisReader && (key.revision < old.revision || key.analysisRevision < old.analysisRevision || key.epoch < old.epoch) {
+		if old.reader == key.reader && old.analysisReader == key.analysisReader &&
+			(key.revision < old.revision || key.analysisRevision < old.analysisRevision ||
+				key.withdrawnEpoch < old.withdrawnEpoch || key.analysisWithdrawnEpoch < old.analysisWithdrawnEpoch ||
+				key.epoch < old.epoch) {
 			return false
 		}
-		if old.reader != key.reader || old.revision != key.revision || old.analysisReader != key.analysisReader || old.analysisRevision != key.analysisRevision || old.epoch != key.epoch || old.generation != key.generation || old.ready != key.ready {
+		if old.reader != key.reader || old.revision != key.revision || old.withdrawnEpoch != key.withdrawnEpoch ||
+			old.analysisReader != key.analysisReader || old.analysisRevision != key.analysisRevision || old.analysisWithdrawnEpoch != key.analysisWithdrawnEpoch ||
+			old.epoch != key.epoch || old.generation != key.generation || old.ready != key.ready {
 			c.keys = nil
 			c.values = nil
 			c.summaryKeys = nil

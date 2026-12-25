@@ -162,7 +162,43 @@ func (e *Engine) Reader() graph.Reader { return e.g }
 // default 11-signal rerank.Pipeline is wired in; callers wanting a
 // custom signal set / weights override via SetRerank.
 func NewEngine(g graph.Store) *Engine {
-	return &Engine{g: g, rerank: rerank.NewDefault(), corpusSeen: &atomic.Bool{}}
+	return &Engine{g: graph.WithWithdrawnRepoFilterReader(g), rerank: rerank.NewDefault(), corpusSeen: &atomic.Bool{}}
+}
+
+// WithAllowedWithdrawnRepos returns a shallow clone of e whose reader and
+// search backend still read the named withdrawn repository prefixes (used for
+// serving requests admitted before withdrawal began).
+func (e *Engine) WithAllowedWithdrawnRepos(prefixes ...string) *Engine {
+	if e == nil || len(prefixes) == 0 {
+		return e
+	}
+	clone := *e
+	clone.g = graph.AllowingWithdrawnReader(e.g, prefixes...)
+	if prev := e.searchProvider; prev != nil {
+		allowed := slices.Clone(prefixes)
+		clone.searchProvider = func() search.Backend {
+			return search.AllowingWithdrawnBackend(prev(), allowed...)
+		}
+	}
+	if len(e.viewLayers) > 0 {
+		var layersCopy []ViewLayerSource
+		for i, layer := range e.viewLayers {
+			if layer.Search == nil {
+				continue
+			}
+			next := search.AllowingWithdrawnBackend(layer.Search, prefixes...)
+			if next != layer.Search {
+				if layersCopy == nil {
+					layersCopy = slices.Clone(e.viewLayers)
+				}
+				layersCopy[i].Search = next
+			}
+		}
+		if layersCopy != nil {
+			clone.viewLayers = layersCopy
+		}
+	}
+	return &clone
 }
 
 // SetRerank installs a custom rerank pipeline. Pass nil to disable

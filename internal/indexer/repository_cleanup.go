@@ -7,6 +7,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/zzet/gortex/internal/config"
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
 	"github.com/zzet/gortex/internal/graphview"
 	"github.com/zzet/gortex/internal/reconcile"
@@ -160,20 +161,29 @@ type repositoryCleanupState struct {
 	producersDone chan struct{}
 	attemptDone   chan struct{}
 	attemptOnce   sync.Once
+	cancelled     chan struct{}
+	cancelOnce    sync.Once
 	waitReady     chan struct{}
+	baseDrained   bool
 	payloadPurged bool
 	finalized     bool
 }
 
+type abandonedRepoRestore struct {
+	identity store_sqlite.RepositoryCleanupIdentity
+	meta     *RepoMetadata
+}
+
 type repositoryCleanupRuntime struct {
-	mu      sync.Mutex
-	ctx     context.Context
-	cancel  context.CancelFunc
-	wake    chan struct{}
-	done    chan struct{}
-	waiters sync.WaitGroup
-	states  map[string]*repositoryCleanupState
-	closed  bool
+	mu              sync.Mutex
+	ctx             context.Context
+	cancel          context.CancelFunc
+	wake            chan struct{}
+	done            chan struct{}
+	waiters         sync.WaitGroup
+	states          map[string]*repositoryCleanupState
+	pendingRestores map[string]abandonedRepoRestore
+	closed          bool
 }
 
 func (r *repositoryCleanupRuntime) signal() {
@@ -220,7 +230,13 @@ func (l *CheckoutLifecycle) pendingRepositoryCleanup(ctx context.Context, graphI
 	}
 	state := runtime.states[graphID]
 	if state == nil {
-		state = &repositoryCleanupState{graphID: graphID, attemptDone: make(chan struct{}), waitReady: make(chan struct{}), producersDone: make(chan struct{})}
+		state = &repositoryCleanupState{
+			graphID:       graphID,
+			attemptDone:   make(chan struct{}),
+			cancelled:     make(chan struct{}),
+			waitReady:     make(chan struct{}),
+			producersDone: make(chan struct{}),
+		}
 		runtime.states[graphID] = state
 	}
 	runtime.mu.Unlock()
@@ -258,6 +274,12 @@ func (l *CheckoutLifecycle) pendingRepositoryCleanup(ctx context.Context, graphI
 		runtime.mu.Unlock()
 		return nil, nil, false, graphview.ErrRepositoryAdmissionsStopped
 	}
+	if identity.RepoPrefix != "" && runtime.pendingRestores != nil {
+		delete(runtime.pendingRestores, identity.RepoPrefix)
+		if len(runtime.pendingRestores) == 0 {
+			runtime.pendingRestores = nil
+		}
+	}
 	state.initialized = true
 	runtime.waiters.Add(1)
 	runtime.mu.Unlock()
@@ -278,6 +300,8 @@ func (l *CheckoutLifecycle) waitRepositoryCleanup(runtime *repositoryCleanupRunt
 	for _, done := range []<-chan struct{}{state.publisher, state.lane.done, state.refs.done, state.owner.Done()} {
 		select {
 		case <-done:
+		case <-state.cancelled:
+			return
 		case <-runtime.ctx.Done():
 			return
 		}
@@ -336,6 +360,10 @@ func (h cleanupHooks) BeginGraphCleanup(ctx context.Context, graphID string) err
 	return err
 }
 
+func (h cleanupHooks) CancelGraphCleanup(ctx context.Context, graphID string) error {
+	return h.l.cancelRepositoryGraphCleanup(ctx, graphID)
+}
+
 func (l *CheckoutLifecycle) releaseRepositoryGraph(ctx context.Context, graphID string) error {
 	_, state, found, err := l.pendingRepositoryCleanup(ctx, graphID)
 	if err != nil || !found {
@@ -343,7 +371,7 @@ func (l *CheckoutLifecycle) releaseRepositoryGraph(ctx context.Context, graphID 
 	}
 	state.mu.Lock()
 	defer state.mu.Unlock()
-	if state.payloadPurged {
+	if state.finalized || state.payloadPurged {
 		return nil
 	}
 	if !channelClosed(state.producersDone) {
@@ -398,6 +426,8 @@ func (l *CheckoutLifecycle) releaseRepositoryGraph(ctx context.Context, graphID 
 			return err
 		}
 	}
+	// Ensure this owner incarnation is withdrawn before touching base payload.
+	l.ensureRepositoryWithdrawn(repositoryCleanupOwner(state.identity))
 	// Pre-drain unreferenced base rows only for causes whose only continuation
 	// is completing the purge (ConfigRemovalAllowed). Automatic cleanups that
 	// keep configuration (reconcile_removal, reconcile_availability) can be
@@ -406,8 +436,12 @@ func (l *CheckoutLifecycle) releaseRepositoryGraph(ctx context.Context, graphID 
 	if reconcile.ConfigRemovalAllowed(state.cause) {
 		if drainer, ok := l.mi.graph.(repositoryCleanupBaseDrainer); ok {
 			if err := drainer.DrainUnreferencedBaseRepoRowsContext(ctx, state.identity.RepoPrefix); err != nil {
+				if !errors.Is(err, store_sqlite.ErrCatalogStaleGuard) {
+					state.baseDrained = true
+				}
 				return err
 			}
+			state.baseDrained = true
 		}
 	}
 	_ = l.detachWatcherContext(ctx, state.identity.RepoPrefix)
@@ -417,6 +451,9 @@ func (l *CheckoutLifecycle) releaseRepositoryGraph(ctx context.Context, graphID 
 		l.notifyTrackedSetChanged()
 	}
 	if err != nil {
+		// Keep the repository continuously withdrawn across rollback retries
+		// rather than flapping visibility back open and bumping WithdrawnRepoEpoch
+		// twice per retry. Finalization (or lifecycle Close) releases the hold.
 		return err
 	}
 	if state.identity.RootPath != "" {
@@ -464,16 +501,28 @@ func (l *CheckoutLifecycle) repositoryConfigFinalizer(rootPath, cause string) fu
 	}
 }
 
-// actionable reports whether any state is ready for another pass. A held state
-// is not: nothing it waits on changes before the release signals the runtime,
-// so counting it would only re-arm the retry timer for the whole hold.
+func (l *CheckoutLifecycle) cleanupRetryInterval() time.Duration {
+	if l != nil && l.repositoryCleanupRetryInterval > 0 {
+		return l.repositoryCleanupRetryInterval
+	}
+	return time.Second
+}
+
+// actionable reports whether any state or failed abandoned-repo restore is
+// ready for another pass. A held state is not: nothing it waits on changes
+// before the release signals the runtime, so counting it would only re-arm the
+// retry timer for the whole hold.
 func (r *repositoryCleanupRuntime) actionable(held func(graphID string) bool) bool {
 	r.mu.Lock()
+	hasRestores := len(r.pendingRestores) > 0
 	states := make([]*repositoryCleanupState, 0, len(r.states))
 	for _, state := range r.states {
 		states = append(states, state)
 	}
 	r.mu.Unlock()
+	if hasRestores {
+		return true
+	}
 	for _, state := range states {
 		if held(state.graphID) {
 			continue
@@ -514,17 +563,19 @@ func (l *CheckoutLifecycle) runRepositoryCleanup(runtime *repositoryCleanupRunti
 		resumeErr := l.rec.Resume(runtime.ctx)
 		_, transitionErr := l.resumeModeTransitions(runtime.ctx)
 		pending, finishErr := l.finalizeRepositoryCleanups(runtime.ctx, "")
+		restorePending, restoreErr := l.retryAbandonedRepoRestores(runtime.ctx, runtime)
 		if runtime.ctx.Err() != nil {
 			return
 		}
-		if err := errors.Join(resumeErr, transitionErr, finishErr); err != nil && !onlyRepositoryCleanupPending(err) {
+		if err := errors.Join(resumeErr, transitionErr, finishErr, restoreErr); err != nil && !onlyRepositoryCleanupPending(err) {
 			l.logger.Warn("repository cleanup remains pending", zap.Error(err))
 		}
-		if pending || resumeErr != nil || transitionErr != nil || finishErr != nil {
+		if pending || restorePending || resumeErr != nil || transitionErr != nil || finishErr != nil || restoreErr != nil {
 			// One bounded repair timer for I/O failures or a completing transition.
 			// Reader/producer drain normally wakes promptly without polling SQL.
+			interval := l.cleanupRetryInterval()
 			if timer == nil {
-				timer = time.NewTimer(time.Second)
+				timer = time.NewTimer(interval)
 			} else {
 				if !timer.Stop() {
 					select {
@@ -532,7 +583,7 @@ func (l *CheckoutLifecycle) runRepositoryCleanup(runtime *repositoryCleanupRunti
 					default:
 					}
 				}
-				timer.Reset(time.Second)
+				timer.Reset(interval)
 			}
 			retry = timer.C
 		} else {
@@ -589,58 +640,527 @@ func (l *CheckoutLifecycle) finalizeRepositoryCleanups(ctx context.Context, pref
 }
 
 func (l *CheckoutLifecycle) finalizeRepositoryCleanupState(ctx context.Context, state *repositoryCleanupState) (bool, error) {
-	state.mu.Lock()
-	defer state.mu.Unlock()
-	if state.finalized {
-		return true, nil
-	}
-	if !state.payloadPurged || !channelClosed(state.attemptDone) {
-		return false, nil
-	}
-	identity := state.identity
-	if _, found, err := l.catalog.GetDedicatedGraph(ctx, identity.GraphID); err != nil || found {
-		return false, err
-	}
-	pending, err := l.rec.RepositoryCleanupPending(ctx, identity.GraphID, identity.CheckoutID, identity.Incarnation, identity.FamilyID)
-	if err != nil || pending {
-		return false, err
-	}
-	if err := l.finalizeRepositoryRefViews(state.refs); err != nil {
-		return false, err
-	}
-	if err := l.mi.finalizeRepositoryCleanupLane(state.lane); err != nil {
-		return false, err
-	}
-	l.repositoryAdmissionMu.Lock()
-	defer l.repositoryAdmissionMu.Unlock()
-	if l.repositoryOwners[identity.GraphID] != repositoryCleanupOwner(identity) {
-		return false, graphview.ErrRepositoryOwnerConflict
-	}
-	if state.owner == nil || l.repositoryClosing[identity.GraphID] != state.owner {
-		return false, graphview.ErrRepositoryDrainInvalid
-	}
-	// This bounded callback uses the same lock as publisher registration and
-	// closure. Its exact channel capability also fences direct runtime owner
-	// replacement; a matching owner tuple is not sufficient authority.
-	if l.dedicatedBaseCleanupRuntime != nil {
-		owner := store_sqlite.DedicatedBaseOwner{CheckoutID: identity.CheckoutID, Incarnation: identity.Incarnation}
-		if err := l.dedicatedBaseCleanupRuntime.FinalizeDedicatedBaseOwner(identity.GraphID, owner, state.publisher); err != nil {
+	var (
+		restoreIdentity store_sqlite.RepositoryCleanupIdentity
+		restoreMeta     *RepoMetadata
+		shouldRestore   bool
+	)
+	finished, err := func() (bool, error) {
+		state.mu.Lock()
+		defer state.mu.Unlock()
+		if state.finalized {
+			return true, nil
+		}
+		if !state.payloadPurged || !channelClosed(state.attemptDone) {
+			if !state.payloadPurged && !state.baseDrained && channelClosed(state.attemptDone) {
+				identity, meta, hasBareTransfer, abandoned, abandonErr := l.abandonUnpurgedCleanupStateLocked(ctx, state)
+				if abandonErr != nil {
+					return false, abandonErr
+				}
+				if abandoned {
+					restoreIdentity = identity
+					restoreMeta = meta
+					shouldRestore = !hasBareTransfer && meta != nil
+					return true, nil
+				}
+			}
+			return false, nil
+		}
+		identity := state.identity
+		if _, found, err := l.catalog.GetDedicatedGraph(ctx, identity.GraphID); err != nil || found {
 			return false, err
 		}
+		pending, err := l.rec.RepositoryCleanupPending(ctx, identity.GraphID, identity.CheckoutID, identity.Incarnation, identity.FamilyID)
+		if err != nil || pending {
+			return false, err
+		}
+		if err := l.finalizeRepositoryRefViews(state.refs); err != nil {
+			return false, err
+		}
+		if err := l.mi.finalizeRepositoryCleanupLane(state.lane); err != nil {
+			return false, err
+		}
+		l.repositoryAdmissionMu.Lock()
+		defer l.repositoryAdmissionMu.Unlock()
+		if l.repositoryOwners[identity.GraphID] != repositoryCleanupOwner(identity) {
+			return false, graphview.ErrRepositoryOwnerConflict
+		}
+		if state.owner == nil || l.repositoryClosing[identity.GraphID] != state.owner {
+			return false, graphview.ErrRepositoryDrainInvalid
+		}
+		// This bounded callback uses the same lock as publisher registration and
+		// closure. Its exact channel capability also fences direct runtime owner
+		// replacement; a matching owner tuple is not sufficient authority.
+		if l.dedicatedBaseCleanupRuntime != nil {
+			owner := store_sqlite.DedicatedBaseOwner{CheckoutID: identity.CheckoutID, Incarnation: identity.Incarnation}
+			if err := l.dedicatedBaseCleanupRuntime.FinalizeDedicatedBaseOwner(identity.GraphID, owner, state.publisher); err != nil {
+				return false, err
+			}
+		}
+		if err := l.leases.FinalizeRepositoryCleanup(state.owner); err != nil {
+			return false, err
+		}
+		delete(l.repositoryOwners, identity.GraphID)
+		delete(l.repositoryClosing, identity.GraphID)
+		l.releaseRepositoryWithdrawnLocked(repositoryCleanupOwner(identity))
+		if len(l.repositoryOwners) == 0 {
+			l.repositoryOwners = nil
+		}
+		if len(l.repositoryClosing) == 0 {
+			l.repositoryClosing = nil
+		}
+		state.finalized = true
+		return true, nil
+	}()
+	if err == nil && shouldRestore {
+		l.restoreAbandonedRepoTracking(ctx, restoreIdentity, restoreMeta)
 	}
-	if err := l.leases.FinalizeRepositoryCleanup(state.owner); err != nil {
-		return false, err
+	return finished, err
+}
+
+func waitBoundedCleanupChannels(ctx context.Context, channels ...<-chan struct{}) error {
+	for _, ch := range channels {
+		if ch == nil {
+			continue
+		}
+		select {
+		case <-ch:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
 	}
-	delete(l.repositoryOwners, identity.GraphID)
-	delete(l.repositoryClosing, identity.GraphID)
-	if len(l.repositoryOwners) == 0 {
-		l.repositoryOwners = nil
+	return nil
+}
+
+// reopenRepositoryAdmission durably reopens a closing dedicated graph back to
+// DedicatedGraphReady, reopens process-local LeaseManager/publisher admission,
+// and releases the lifecycle withdrawal hold so scoped reads, unscoped reads,
+// Track, and subsequent restarts all agree.
+func (l *CheckoutLifecycle) reopenRepositoryAdmission(
+	ctx context.Context,
+	identity store_sqlite.RepositoryCleanupIdentity,
+	publisherDrain <-chan struct{},
+) (hasBareTransfer bool, found bool, err error) {
+	if publisherDrain != nil {
+		if err := waitBoundedCleanupChannels(ctx, publisherDrain); err != nil {
+			return false, false, err
+		}
 	}
-	if len(l.repositoryClosing) == 0 {
-		l.repositoryClosing = nil
+	found, err = l.catalog.ReopenRepositoryCleanup(ctx, identity)
+	if err != nil || !found {
+		return false, found, err
+	}
+	owner := repositoryCleanupOwner(identity)
+	l.repositoryAdmissionMu.Lock()
+	defer l.repositoryAdmissionMu.Unlock()
+	if l.repositoryAdmissionsClosed {
+		return false, true, graphview.ErrRepositoryAdmissionsStopped
+	}
+	hasBareTransfer = l.bareOwnerAdmissions[identity.GraphID] != nil
+	if drain := l.repositoryClosing[identity.GraphID]; drain != nil && l.repositoryOwners[identity.GraphID] == owner {
+		prepare := func() error {
+			if l.dedicatedBaseCleanupRuntime == nil {
+				return nil
+			}
+			baseOwner := store_sqlite.DedicatedBaseOwner{CheckoutID: owner.CheckoutID, Incarnation: owner.Incarnation}
+			if publisherDrain != nil {
+				if err := l.dedicatedBaseCleanupRuntime.FinalizeDedicatedBaseOwner(owner.GraphID, baseOwner, publisherDrain); err != nil {
+					return err
+				}
+			}
+			return l.dedicatedBaseCleanupRuntime.RegisterDedicatedBaseOwner(owner.GraphID, baseOwner)
+		}
+		if err := l.leases.ReopenRepositoryCleanup(drain, prepare); err != nil {
+			return hasBareTransfer, true, err
+		}
+		delete(l.repositoryClosing, identity.GraphID)
+		if len(l.repositoryClosing) == 0 {
+			l.repositoryClosing = nil
+		}
+		l.releaseRepositoryWithdrawnLocked(owner)
+	} else if l.repositoryOwners[identity.GraphID] == owner {
+		l.releaseRepositoryWithdrawnLocked(owner)
+	}
+	return hasBareTransfer, true, nil
+}
+
+// abandonUnpurgedCleanupStateLocked reopens an initialized or uninitialized
+// cleanup state whose payload was never purged or base-drained once no cleanup
+// journal entry remains pending. Caller holds state.mu.
+func (l *CheckoutLifecycle) abandonUnpurgedCleanupStateLocked(
+	ctx context.Context,
+	state *repositoryCleanupState,
+) (identity store_sqlite.RepositoryCleanupIdentity, abandonedMeta *RepoMetadata, hasBareTransfer bool, abandoned bool, err error) {
+	if state.finalized || state.payloadPurged || state.baseDrained {
+		return identity, nil, false, false, nil
+	}
+	if state.initialized {
+		identity = state.identity
+		if _, found, gErr := l.catalog.GetDedicatedGraph(ctx, identity.GraphID); gErr != nil || !found {
+			return identity, nil, false, false, gErr
+		}
+		pending, pErr := l.rec.RepositoryCleanupPending(ctx, identity.GraphID, identity.CheckoutID, identity.Incarnation, identity.FamilyID)
+		if pErr != nil || pending {
+			return identity, nil, false, false, pErr
+		}
+		var laneDone, refsDone <-chan struct{}
+		if state.lane != nil {
+			laneDone = state.lane.done
+		}
+		if state.refs != nil {
+			refsDone = state.refs.done
+		}
+		// Waiting while holding state.mu cannot deadlock any drained producer:
+		// state.publisher drains via dedicatedBaseRuntime.mu, state.lane drains
+		// via MultiIndexer's repositoryMutationCoordinator.mu (which holds no
+		// reference to CheckoutLifecycle), and state.refs drains via
+		// refViewLifetime.mu. None of those actors can acquire state.mu.
+		if err := waitBoundedCleanupChannels(ctx, state.publisher, laneDone, refsDone); err != nil {
+			return identity, nil, false, false, err
+		}
+		var found bool
+		hasBareTransfer, found, err = l.reopenRepositoryAdmission(ctx, identity, state.publisher)
+		if err != nil || !found {
+			return identity, nil, hasBareTransfer, false, err
+		}
+		state.cancelOnce.Do(func() { close(state.cancelled) })
+		if state.refs != nil {
+			if refErr := l.finalizeRepositoryRefViews(state.refs); refErr != nil {
+				return identity, nil, hasBareTransfer, false, refErr
+			}
+		}
+		l.unholdRepositoryCleanup(identity.GraphID)
+		abandonedMeta, _ = l.mi.abandonUnpurgedRepositoryUntrack(identity.RepoPrefix, state.lane)
+		state.finalized = true
+		return identity, abandonedMeta, hasBareTransfer, true, nil
+	}
+	dg, found, gErr := l.catalog.GetDedicatedGraph(ctx, state.graphID)
+	if gErr != nil || !found {
+		return identity, nil, false, false, gErr
+	}
+	identity = store_sqlite.RepositoryCleanupIdentity{
+		GraphID:    state.graphID,
+		CheckoutID: dg.OwnerCheckoutID,
+		RepoPrefix: dg.RepoPrefix,
+		FamilyID:   dg.FamilyID,
+	}
+	if dg.OwnerCheckoutID != "" {
+		if co, coFound, coErr := l.catalog.GetCheckout(ctx, dg.OwnerCheckoutID); coErr != nil {
+			return identity, nil, false, false, coErr
+		} else if coFound {
+			identity.Incarnation = co.Incarnation
+			identity.RootPath = co.RootPath
+		}
+	}
+	pending, pErr := l.rec.RepositoryCleanupPending(ctx, state.graphID, identity.CheckoutID, identity.Incarnation, identity.FamilyID)
+	if pErr != nil || pending {
+		return identity, nil, false, false, pErr
+	}
+	if identity.CheckoutID != "" && identity.Incarnation != "" && identity.RepoPrefix != "" {
+		var reopened bool
+		hasBareTransfer, reopened, err = l.reopenRepositoryAdmission(ctx, identity, nil)
+		if err != nil || !reopened {
+			return identity, nil, hasBareTransfer, false, err
+		}
+	}
+	l.unholdRepositoryCleanup(state.graphID)
+	if dg.RepoPrefix != "" {
+		abandonedMeta, _ = l.mi.abandonUnpurgedRepositoryUntrack(dg.RepoPrefix, nil)
 	}
 	state.finalized = true
-	return true, nil
+	return identity, abandonedMeta, hasBareTransfer, true, nil
+}
+
+// restoreAbandonedRepoTracking re-registers a repository in MultiIndexer and
+// reattaches its watcher after an in-process rolled-back untrack was abandoned,
+// so the visible repository continues to serve live metadata and incremental
+// updates rather than a frozen unindexed snapshot. If ReconcileRepoCtx fails
+// after the withdrawal hold has already been released, the restore is queued
+// onto the cleanup runtime's retry loop until it succeeds or is superseded.
+func (l *CheckoutLifecycle) restoreAbandonedRepoTracking(
+	ctx context.Context,
+	identity store_sqlite.RepositoryCleanupIdentity,
+	abandonedMeta *RepoMetadata,
+) {
+	retryable, err := l.tryRestoreAbandonedRepoTracking(ctx, identity, abandonedMeta)
+	if err == nil || !retryable {
+		return
+	}
+	l.scheduleAbandonedRepoRestore(identity, abandonedMeta)
+}
+
+func (l *CheckoutLifecycle) tryRestoreAbandonedRepoTracking(
+	ctx context.Context,
+	identity store_sqlite.RepositoryCleanupIdentity,
+	abandonedMeta *RepoMetadata,
+) (retryable bool, err error) {
+	if l == nil || l.mi == nil || abandonedMeta == nil || identity.RepoPrefix == "" {
+		return false, nil
+	}
+	if l.mi.GetMetadata(identity.RepoPrefix) != nil {
+		return false, nil
+	}
+	l.repositoryAdmissionMu.Lock()
+	stopped := l.repositoryAdmissionsClosed
+	closing := identity.GraphID != "" && (l.repositoryClosing[identity.GraphID] != nil || l.bareOwnerAdmissions[identity.GraphID] != nil)
+	owner, hasOwner := l.repositoryOwners[identity.GraphID]
+	l.repositoryAdmissionMu.Unlock()
+	if stopped || closing {
+		return false, nil
+	}
+	if hasOwner && identity.CheckoutID != "" && owner != repositoryCleanupOwner(identity) {
+		return false, nil
+	}
+	if l.catalog != nil && identity.GraphID != "" {
+		dg, found, gErr := l.catalog.GetDedicatedGraph(ctx, identity.GraphID)
+		if gErr != nil {
+			return true, gErr
+		}
+		if !found || dg.State != store_sqlite.DedicatedGraphReady || dg.RepoPrefix != identity.RepoPrefix ||
+			(identity.CheckoutID != "" && dg.OwnerCheckoutID != identity.CheckoutID) {
+			return false, nil
+		}
+	}
+	if l.rec != nil && identity.GraphID != "" {
+		pending, pErr := l.rec.RepositoryCleanupPending(ctx, identity.GraphID, identity.CheckoutID, identity.Incarnation, identity.FamilyID)
+		if pErr != nil {
+			return true, pErr
+		}
+		if pending {
+			return false, nil
+		}
+	}
+	rootPath := abandonedMeta.RootPath
+	if rootPath == "" {
+		rootPath = identity.RootPath
+	}
+	if rootPath == "" {
+		return false, nil
+	}
+	entry := config.RepoEntry{Path: rootPath, Name: identity.RepoPrefix}
+	if l.cfgMgr != nil {
+		if existing := l.cfgMgr.Global().FindRepoByPath(rootPath); existing != nil {
+			entry = *existing
+			if entry.Name == "" {
+				entry.Name = identity.RepoPrefix
+			}
+		}
+	}
+	runReconcile := func() error {
+		_, err := l.mi.ReconcileRepoCtx(ctx, entry, abandonedMeta.FileMtimes)
+		return err
+	}
+	if hook := l.restoreAbandonedRepoHook; hook != nil {
+		err = hook(ctx, entry, abandonedMeta.FileMtimes, runReconcile)
+	} else {
+		err = runReconcile()
+	}
+	if err != nil {
+		l.logger.Warn("checkout lifecycle: restore repository tracking after cleanup refusal failed",
+			zap.String("prefix", identity.RepoPrefix), zap.String("root", rootPath), zap.Error(err))
+		return true, err
+	}
+	l.attachWatcherContext(ctx, identity.RepoPrefix)
+	l.notifyTrackedSetChanged()
+	return false, nil
+}
+
+func (l *CheckoutLifecycle) scheduleAbandonedRepoRestore(
+	identity store_sqlite.RepositoryCleanupIdentity,
+	abandonedMeta *RepoMetadata,
+) {
+	if l == nil || abandonedMeta == nil || identity.RepoPrefix == "" {
+		return
+	}
+	runtime, err := l.repositoryCleanupRuntime()
+	if err != nil {
+		return
+	}
+	runtime.mu.Lock()
+	if runtime.closed {
+		runtime.mu.Unlock()
+		return
+	}
+	if runtime.pendingRestores == nil {
+		runtime.pendingRestores = make(map[string]abandonedRepoRestore)
+	}
+	runtime.pendingRestores[identity.RepoPrefix] = abandonedRepoRestore{
+		identity: identity,
+		meta:     abandonedMeta,
+	}
+	runtime.mu.Unlock()
+	runtime.signal()
+}
+
+func (l *CheckoutLifecycle) retryAbandonedRepoRestores(
+	ctx context.Context,
+	runtime *repositoryCleanupRuntime,
+) (bool, error) {
+	if runtime == nil {
+		return false, nil
+	}
+	runtime.mu.Lock()
+	if len(runtime.pendingRestores) == 0 {
+		runtime.mu.Unlock()
+		return false, nil
+	}
+	items := make([]abandonedRepoRestore, 0, len(runtime.pendingRestores))
+	for _, item := range runtime.pendingRestores {
+		items = append(items, item)
+	}
+	runtime.mu.Unlock()
+
+	var pending bool
+	var errs []error
+	for _, item := range items {
+		if ctx.Err() != nil {
+			return true, ctx.Err()
+		}
+		retryable, err := l.tryRestoreAbandonedRepoTracking(ctx, item.identity, item.meta)
+		if retryable && err != nil {
+			pending = true
+			errs = append(errs, err)
+			continue
+		}
+		runtime.mu.Lock()
+		if cur, ok := runtime.pendingRestores[item.identity.RepoPrefix]; ok &&
+			cur.identity == item.identity && cur.meta == item.meta {
+			delete(runtime.pendingRestores, item.identity.RepoPrefix)
+		}
+		if len(runtime.pendingRestores) == 0 {
+			runtime.pendingRestores = nil
+		}
+		runtime.mu.Unlock()
+	}
+	return pending, errors.Join(errs...)
+}
+
+// cancelRepositoryGraphCleanup durably reopens graph admission and releases
+// withdrawal holds when an automatic cleanup is refused or abandoned with no
+// other retry pending and the repository's base payload remains intact on disk
+// (neither purged nor partially base-drained).
+func (l *CheckoutLifecycle) cancelRepositoryGraphCleanup(ctx context.Context, graphID string) error {
+	if l == nil || graphID == "" || l.catalog == nil || l.rec == nil {
+		return nil
+	}
+	l.repositoryCleanupMu.Lock()
+	runtime := l.repositoryCleanup
+	l.repositoryCleanupMu.Unlock()
+
+	var state *repositoryCleanupState
+	if runtime != nil {
+		runtime.mu.Lock()
+		state = runtime.states[graphID]
+		runtime.mu.Unlock()
+	}
+	if state != nil {
+		state.mu.Lock()
+		if state.finalized || state.payloadPurged || state.baseDrained {
+			state.mu.Unlock()
+			return nil
+		}
+		if state.initialized {
+			identity, abandonedMeta, hasBareTransfer, abandoned, err := l.abandonUnpurgedCleanupStateLocked(ctx, state)
+			state.mu.Unlock()
+			if err != nil || !abandoned {
+				return err
+			}
+			runtime.mu.Lock()
+			if runtime.states[graphID] == state {
+				delete(runtime.states, graphID)
+			}
+			if len(runtime.states) == 0 {
+				runtime.states = make(map[string]*repositoryCleanupState)
+			}
+			runtime.mu.Unlock()
+			if !hasBareTransfer {
+				l.restoreAbandonedRepoTracking(ctx, identity, abandonedMeta)
+			}
+			return nil
+		}
+		// Uninitialized state (e.g., BeginRepositoryCleanup failed during a
+		// bare-owner transfer): retire the stale runtime entry once no cleanup
+		// is pending, then fall through to release any owner/prefix withdrawal.
+		state.mu.Unlock()
+	}
+
+	// No active runtime state (for example, after restart restored a closing
+	// owner via restoreRepositoryAdmissions, or after a direct MultiIndexer
+	// purge failed before BeginRepositoryCleanup ran).
+	l.repositoryAdmissionMu.Lock()
+	owner, hasOwner := l.repositoryOwners[graphID]
+	l.repositoryAdmissionMu.Unlock()
+
+	dg, found, err := l.catalog.GetDedicatedGraph(ctx, graphID)
+	if err != nil || !found {
+		return err
+	}
+	identity := store_sqlite.RepositoryCleanupIdentity{
+		GraphID:    graphID,
+		CheckoutID: dg.OwnerCheckoutID,
+		RepoPrefix: dg.RepoPrefix,
+		FamilyID:   dg.FamilyID,
+	}
+	if hasOwner {
+		identity.CheckoutID = owner.CheckoutID
+		identity.Incarnation = owner.Incarnation
+		identity.RepoPrefix = owner.RepoPrefix
+	}
+	if identity.CheckoutID != "" {
+		if co, coFound, coErr := l.catalog.GetCheckout(ctx, identity.CheckoutID); coErr != nil {
+			return coErr
+		} else if coFound {
+			if identity.Incarnation == "" {
+				identity.Incarnation = co.Incarnation
+			}
+			identity.RootPath = co.RootPath
+		}
+	}
+	pending, err := l.rec.RepositoryCleanupPending(ctx, graphID, identity.CheckoutID, identity.Incarnation, identity.FamilyID)
+	if err != nil || pending {
+		return err
+	}
+	var hasBareTransfer bool
+	if identity.CheckoutID != "" && identity.Incarnation != "" && identity.RepoPrefix != "" {
+		var reopened bool
+		hasBareTransfer, reopened, err = l.reopenRepositoryAdmission(ctx, identity, nil)
+		if err != nil || !reopened {
+			return err
+		}
+	} else if hasOwner {
+		l.repositoryAdmissionMu.Lock()
+		hasBareTransfer = l.bareOwnerAdmissions[graphID] != nil
+		if l.repositoryOwners[graphID] == owner {
+			l.releaseRepositoryWithdrawnLocked(owner)
+		}
+		l.repositoryAdmissionMu.Unlock()
+	}
+	l.unholdRepositoryCleanup(graphID)
+	if state != nil {
+		state.mu.Lock()
+		if !state.initialized && !state.finalized && !state.payloadPurged && !state.baseDrained {
+			state.finalized = true
+			state.mu.Unlock()
+			runtime.mu.Lock()
+			if runtime.states[graphID] == state {
+				delete(runtime.states, graphID)
+			}
+			if len(runtime.states) == 0 {
+				runtime.states = make(map[string]*repositoryCleanupState)
+			}
+			runtime.mu.Unlock()
+		} else {
+			state.mu.Unlock()
+		}
+	}
+	var abandonedMeta *RepoMetadata
+	if identity.RepoPrefix != "" {
+		abandonedMeta, _ = l.mi.abandonUnpurgedRepositoryUntrack(identity.RepoPrefix, nil)
+	}
+	if !hasBareTransfer {
+		l.restoreAbandonedRepoTracking(ctx, identity, abandonedMeta)
+	}
+	return nil
 }
 
 func (l *CheckoutLifecycle) cancelRepositoryCleanup() *repositoryCleanupRuntime {

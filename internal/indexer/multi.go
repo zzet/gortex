@@ -73,6 +73,12 @@ type repositoryUntrackState struct {
 	coordinator     *repositoryMutationCoordinator
 	contract        DerivedInvalidationPlan
 	finalize        func(*RepoMetadata) error
+	// withdrawalMu guards releaseWithdrawal independently of state.mu so
+	// MultiIndexer.Close can release and seal any held withdrawal without
+	// blocking on an in-flight purgeRepositoryPayloadStorage holding state.mu.
+	withdrawalMu      sync.Mutex
+	withdrawalClosed  bool
+	releaseWithdrawal func()
 
 	goModuleAffected bool
 	parkedGoCalls    []graph.EdgeIdentity
@@ -83,8 +89,60 @@ type repositoryUntrackState struct {
 	vectorPublished bool
 	configFinalized bool
 	completed       bool
+	abandoned       bool
 	nodesRemoved    int
 	edgesRemoved    int
+}
+
+func (s *repositoryUntrackState) setWithdrawalRelease(release func()) {
+	if s == nil || release == nil {
+		return
+	}
+	s.withdrawalMu.Lock()
+	if s.withdrawalClosed || s.releaseWithdrawal != nil {
+		s.withdrawalMu.Unlock()
+		release()
+		return
+	}
+	s.releaseWithdrawal = release
+	s.withdrawalMu.Unlock()
+}
+
+func (s *repositoryUntrackState) hasWithdrawal() bool {
+	if s == nil {
+		return false
+	}
+	s.withdrawalMu.Lock()
+	has := s.releaseWithdrawal != nil
+	s.withdrawalMu.Unlock()
+	return has
+}
+
+func (s *repositoryUntrackState) releaseRepoWithdrawal() {
+	if s == nil {
+		return
+	}
+	s.withdrawalMu.Lock()
+	fn := s.releaseWithdrawal
+	s.releaseWithdrawal = nil
+	s.withdrawalMu.Unlock()
+	if fn != nil {
+		fn()
+	}
+}
+
+func (s *repositoryUntrackState) closeRepoWithdrawal() {
+	if s == nil {
+		return
+	}
+	s.withdrawalMu.Lock()
+	s.withdrawalClosed = true
+	fn := s.releaseWithdrawal
+	s.releaseWithdrawal = nil
+	s.withdrawalMu.Unlock()
+	if fn != nil {
+		fn()
+	}
 }
 
 // MultiIndexer orchestrates indexing across multiple repositories.
@@ -5279,6 +5337,13 @@ type grepRepoJob struct {
 	idx    *Indexer
 }
 
+func (mi *MultiIndexer) isRepoWithdrawn(prefix string) bool {
+	if mi == nil || prefix == "" {
+		return false
+	}
+	return graph.IsRepoWithdrawn(mi.graph, prefix)
+}
+
 func (mi *MultiIndexer) grepRepoJobs(repoAllow map[string]bool) []grepRepoJob {
 	if mi == nil {
 		return nil
@@ -5292,6 +5357,9 @@ func (mi *MultiIndexer) grepRepoJobs(repoAllow map[string]bool) []grepRepoJob {
 	jobs := make([]grepRepoJob, 0, capHint)
 	for prefix, idx := range mi.indexers {
 		if idx == nil {
+			continue
+		}
+		if mi.isRepoWithdrawn(prefix) {
 			continue
 		}
 		if repoAllow != nil && !repoAllow[prefix] {
@@ -5374,6 +5442,9 @@ func (mi *MultiIndexer) GrepTextForReposPaths(ctx context.Context, query string,
 		return nil
 	}
 	if prefix, ok := singleAllowedRepo(repoAllow); ok {
+		if mi.isRepoWithdrawn(prefix) {
+			return nil
+		}
 		idx := mi.GetIndexer(prefix)
 		if idx == nil {
 			return nil
@@ -5473,6 +5544,9 @@ func (mi *MultiIndexer) GrepRegexpForRepos(ctx context.Context, pattern, pathPre
 		return nil, nil
 	}
 	if prefix, ok := singleAllowedRepo(repoAllow); ok {
+		if mi.isRepoWithdrawn(prefix) {
+			return nil, nil
+		}
 		idx := mi.GetIndexer(prefix)
 		if idx == nil {
 			return nil, nil
@@ -5515,6 +5589,9 @@ func (mi *MultiIndexer) GrepRegexpForReposPaths(ctx context.Context, pattern str
 		return nil, nil
 	}
 	if prefix, ok := singleAllowedRepo(repoAllow); ok {
+		if mi.isRepoWithdrawn(prefix) {
+			return nil, nil
+		}
 		idx := mi.GetIndexer(prefix)
 		if idx == nil {
 			return nil, nil

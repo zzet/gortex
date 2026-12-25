@@ -64,7 +64,7 @@ func (s *Server) buildFileProjection(ctx context.Context, absPath string, raw []
 		return prepared, nil
 	}
 	ownerPath := s.overlayOwnerAbsPath(ctx, absPath)
-	idx := s.pickIndexerForPath(ownerPath)
+	idx := s.pickIndexerForPathForCtx(ctx, ownerPath)
 	if idx == nil {
 		prepared.refusal = "parser_unavailable"
 		return prepared, nil
@@ -106,7 +106,7 @@ func (s *Server) buildRemovalProjection(ctx context.Context, relPath, absPath st
 		prepared.refusal = "cancelled"
 		return prepared
 	}
-	idx := s.pickIndexerForPath(s.overlayOwnerAbsPath(ctx, absPath))
+	idx := s.pickIndexerForPathForCtx(ctx, s.overlayOwnerAbsPath(ctx, absPath))
 	if idx == nil {
 		prepared.refusal = "parser_unavailable"
 		return prepared

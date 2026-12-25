@@ -65,8 +65,8 @@ func (s *Server) handleCompareWithOverlay(ctx context.Context, req mcp.CallToolR
 	limit := int(req.GetFloat("limit", 50))
 	opts := query.QueryOptions{Depth: depth, Limit: limit, Detail: "brief"}
 
-	baseEng := s.engine
-	overlayEng := s.engine.WithReader(view)
+	baseEng := s.baseEngineFor(ctx)
+	overlayEng := s.engineFor(WithOverlayView(ctx, view))
 
 	baseIDs := runQueryKind(baseEng, kind, id, opts)
 	overlayIDs := runQueryKind(overlayEng, kind, id, opts)

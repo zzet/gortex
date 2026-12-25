@@ -91,6 +91,19 @@ func (s *Store) findNodesByNameContainingFilteredContext(ctx context.Context, su
 	if s.coreless() || substr == "" {
 		return nil, nil
 	}
+	w := s.effectiveWithdrawn()
+	if w != nil && len(filter.RepoAllow) > 0 {
+		filtered := make(map[string]bool, len(filter.RepoAllow))
+		for repo, allowed := range filter.RepoAllow {
+			if allowed && !w.has(repo) {
+				filtered[repo] = true
+			}
+		}
+		if len(filtered) == 0 {
+			return nil, nil
+		}
+		filter.RepoAllow = filtered
+	}
 	index, indexed, err := s.sealedNameIndexForRead(ctx)
 	if err != nil {
 		return nil, err
@@ -104,18 +117,23 @@ func (s *Store) findNodesByNameContainingFilteredContext(ctx context.Context, su
 		return s.findFilteredNameCandidatesIndexed(ctx, tx, index, substr, limit, filter)
 	}
 	q, args := nameCandidateSQL(s.viewGen, substr, filter)
+	if w != nil {
+		notIn, wArgs := w.notInSQL("repo_prefix")
+		q = spliceWithdrawnSQL(q, " ORDER BY id", " AND "+notIn+" ORDER BY id")
+		args = append(args, wArgs...)
+	}
 	if filter.Accept == nil && limit > 0 {
 		q += ` LIMIT ?`
 		args = append(args, limit)
 	}
-	ids, err := collectNameCandidateIDs(ctx, tx, q, args, limit, filter)
+	ids, err := collectNameCandidateIDs(ctx, tx, q, args, limit, filter, w)
 	if err != nil {
 		return nil, err
 	}
 	return hydrateNameCandidateIDs(ctx, tx, s.viewGen, ids)
 }
 
-func collectNameCandidateIDs(ctx context.Context, tx *sql.Tx, q string, args []any, limit int, filter graph.NameSearchFilter) ([]string, error) {
+func collectNameCandidateIDs(ctx context.Context, tx *sql.Tx, q string, args []any, limit int, filter graph.NameSearchFilter, w *withdrawnRepoSet) ([]string, error) {
 	rows, err := tx.QueryContext(ctx, q, args...)
 	if err != nil {
 		return nil, err
@@ -130,6 +148,9 @@ func collectNameCandidateIDs(ctx context.Context, tx *sql.Tx, q string, args []a
 		if err := ctx.Err(); err != nil {
 			_ = rows.Close()
 			return nil, err
+		}
+		if w != nil && w.has(key.RepoPrefix) {
+			continue
 		}
 		if filter.Allows(&key) {
 			ids = append(ids, key.ID)
@@ -171,7 +192,7 @@ func (s *Store) findFilteredNameCandidatesIndexed(ctx context.Context, tx *sql.T
 		if limit > 0 {
 			remaining = limit - len(kept)
 		}
-		admitted, err := collectNameCandidateIDs(ctx, tx, q, args, remaining, filter)
+		admitted, err := collectNameCandidateIDs(ctx, tx, q, args, remaining, filter, s.effectiveWithdrawn())
 		if err != nil {
 			return nil, err
 		}

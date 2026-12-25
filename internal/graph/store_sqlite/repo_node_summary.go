@@ -11,6 +11,9 @@ func (s *Store) GetRepoNodeSummariesByLanguage(repoPrefix, language string) []*g
 	if language == "" {
 		return nil
 	}
+	if w := s.effectiveWithdrawn(); w != nil && w.has(repoPrefix) {
+		return nil
+	}
 	rows, err := s.db.Query(s.repoNodeSummariesByLanguageQuery(), repoPrefix, language, s.viewGen)
 	if err != nil {
 		panicOnFatal(err)

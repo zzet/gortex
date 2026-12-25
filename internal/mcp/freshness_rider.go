@@ -31,6 +31,10 @@ import (
 // The check is O(1): one map lookup + one stat on the single file the
 // tool targets, only for the handful of read/source tools.
 func (s *Server) freshnessRiderFor(toolName string, req mcp.CallToolRequest) map[string]any {
+	return s.freshnessRiderForCtx(context.Background(), toolName, req)
+}
+
+func (s *Server) freshnessRiderForCtx(ctx context.Context, toolName string, req mcp.CallToolRequest) map[string]any {
 	if s.indexer == nil && s.multiIndexer == nil {
 		return nil
 	}
@@ -45,7 +49,7 @@ func (s *Server) freshnessRiderFor(toolName string, req mcp.CallToolRequest) map
 	// per-repo sub-indexer that tracks the file's own mtimes / SHA — so the
 	// staleness signal is reclaimed in the flagship deployment instead of
 	// being suppressed wholesale. In single-repo mode it is the lone indexer.
-	owner, repoRel := s.indexerForRel(raw)
+	owner, repoRel := s.indexerForRelCtx(ctx, raw)
 	if owner == nil || repoRel == "" {
 		return nil
 	}
@@ -68,7 +72,7 @@ func (s *Server) freshnessRiderFor(toolName string, req mcp.CallToolRequest) map
 	// implicitly carries, so a bumped language is "behind" in every
 	// repository indexed by an older binary, Go-only ones included.
 	var staleLangs []string
-	if r, ok := graph.Store(s.graph).(graph.RepoIndexStateReader); ok {
+	if r, ok := graph.Store(s.requestBaseStore(ctx)).(graph.RepoIndexStateReader); ok {
 		if st, found, _ := r.GetRepoIndexState(owner.RepoPrefix()); found {
 			indexState, haveState = st, true
 			staleLangs = owner.StaleExtractorLangsForFile(repoRel, st.ExtractorVersions)
@@ -141,6 +145,10 @@ func (s *Server) watchDegradedReason() string {
 // use. In single-repo mode it returns the lone indexer with the configured
 // prefix stripped. Returns (nil, "") when the path maps to no tracked repo.
 func (s *Server) indexerForRel(graphPath string) (*indexer.Indexer, string) {
+	return s.indexerForRelCtx(context.Background(), graphPath)
+}
+
+func (s *Server) indexerForRelCtx(ctx context.Context, graphPath string) (*indexer.Indexer, string) {
 	graphPath = filepath.ToSlash(graphPath)
 	if s.multiIndexer == nil {
 		if s.indexer == nil {
@@ -148,6 +156,9 @@ func (s *Server) indexerForRel(graphPath string) (*indexer.Indexer, string) {
 		}
 		rel := graphPath
 		if p := s.indexer.RepoPrefix(); p != "" {
+			if s.isRepoWithdrawnForCtx(ctx, p) {
+				return nil, ""
+			}
 			rel = strings.TrimPrefix(rel, p+"/")
 		}
 		return s.indexer, rel
@@ -157,7 +168,7 @@ func (s *Server) indexerForRel(graphPath string) (*indexer.Indexer, string) {
 		return nil, ""
 	}
 	owner, prefix := s.multiIndexer.IndexerForFile(abs)
-	if owner == nil {
+	if owner == nil || (prefix != "" && s.isRepoWithdrawnForCtx(ctx, prefix)) {
 		return nil, ""
 	}
 	return owner, strings.TrimPrefix(graphPath, prefix+"/")
@@ -171,7 +182,11 @@ func (s *Server) indexerForRel(graphPath string) (*indexer.Indexer, string) {
 // the shape the PreToolUse hook sends. So a nil owner falls through to a vote,
 // taken only on unanimity — a split answer leaves enforcement on.
 func (s *Server) pathIndexability(graphPath string) fileNotIndexedState {
-	if idx, rel := s.indexerForRel(graphPath); idx != nil {
+	return s.pathIndexabilityCtx(context.Background(), graphPath)
+}
+
+func (s *Server) pathIndexabilityCtx(ctx context.Context, graphPath string) fileNotIndexedState {
+	if idx, rel := s.indexerForRelCtx(ctx, graphPath); idx != nil {
 		skip, answered := idx.PathIndexability(rel)
 		if !answered {
 			return fileNotIndexedState{}
@@ -183,6 +198,9 @@ func (s *Server) pathIndexability(graphPath string) fileNotIndexedState {
 	}
 	rel := filepath.ToSlash(graphPath)
 	if prefix, stripped, ok := s.splitRepoPrefix(rel); ok {
+		if prefix != "" && s.isRepoWithdrawnForCtx(ctx, prefix) {
+			return fileNotIndexedState{}
+		}
 		// The path names its own corpus, so one repo owns it. A vote would ask
 		// the others about a path spelled for this one, which they answer for
 		// a file of their own whenever the spelling collides.
@@ -198,6 +216,9 @@ func (s *Server) pathIndexability(graphPath string) fileNotIndexedState {
 	}
 	votes := make([]pathSkipVote, 0, 4)
 	for _, prefix := range s.multiIndexer.RepoPrefixes() {
+		if prefix != "" && s.isRepoWithdrawnForCtx(ctx, prefix) {
+			continue
+		}
 		idx := s.multiIndexer.GetIndexer(prefix)
 		if idx == nil {
 			continue
@@ -379,6 +400,10 @@ const maxFreshnessSweep = 256
 // array wire formats the caller opted into pass through unchanged, and a clean
 // sweep adds nothing.
 func (s *Server) decorateListResultWithFreshness(res *mcp.CallToolResult) *mcp.CallToolResult {
+	return s.decorateListResultWithFreshnessCtx(context.Background(), res)
+}
+
+func (s *Server) decorateListResultWithFreshnessCtx(ctx context.Context, res *mcp.CallToolResult) *mcp.CallToolResult {
 	if res == nil || (s.indexer == nil && s.multiIndexer == nil) {
 		return res
 	}
@@ -399,15 +424,15 @@ func (s *Server) decorateListResultWithFreshness(res *mcp.CallToolResult) *mcp.C
 
 	var staleFiles, missingFiles []map[string]any
 	for _, p := range collectGraphFilePaths(asObj) {
-		owner, repoRel := s.indexerForRel(p)
+		owner, repoRel := s.indexerForRelCtx(ctx, p)
 		if owner == nil || repoRel == "" {
 			continue
 		}
 		switch owner.TrackedFileState(repoRel) {
 		case indexer.FileStale:
-			staleFiles = append(staleFiles, s.freshFileProvenance(owner, repoRel, true))
+			staleFiles = append(staleFiles, s.freshFileProvenance(ctx, owner, repoRel, true))
 		case indexer.FileMissing:
-			missingFiles = append(missingFiles, s.freshFileProvenance(owner, repoRel, false))
+			missingFiles = append(missingFiles, s.freshFileProvenance(ctx, owner, repoRel, false))
 		}
 	}
 	if len(staleFiles) == 0 && len(missingFiles) == 0 {
@@ -434,13 +459,13 @@ func (s *Server) decorateListResultWithFreshness(res *mcp.CallToolResult) *mcp.C
 // its owning repo prefix, and — when withSHA — the repo's indexed SHA and
 // working-tree-dirty flag. This per-repo provenance is the multi-repo upgrade
 // over a single flat staleness banner.
-func (s *Server) freshFileProvenance(owner *indexer.Indexer, repoRel string, withSHA bool) map[string]any {
+func (s *Server) freshFileProvenance(ctx context.Context, owner *indexer.Indexer, repoRel string, withSHA bool) map[string]any {
 	entry := map[string]any{"file": repoRel}
 	if p := owner.RepoPrefix(); p != "" {
 		entry["repo"] = p
 	}
 	if withSHA {
-		if r, ok := graph.Store(s.graph).(graph.RepoIndexStateReader); ok {
+		if r, ok := graph.Store(s.requestBaseStore(ctx)).(graph.RepoIndexStateReader); ok {
 			if st, found, _ := r.GetRepoIndexState(owner.RepoPrefix()); found {
 				if st.IndexedSHA != "" {
 					entry["indexed_sha"] = shortFreshSHA(st.IndexedSHA)
@@ -957,12 +982,12 @@ func (s *Server) decorateToolFreshnessChecked(ctx context.Context, name string, 
 	}
 	beforeFileRiders := res
 	if !projected {
-		if rider := s.freshnessRiderFor(name, req); rider != nil {
+		if rider := s.freshnessRiderForCtx(ctx, name, req); rider != nil {
 			res = decorateResultWithFreshness(res, rider)
 		}
 	}
 	if isFreshnessListTool(name) {
-		res = s.decorateListResultWithFreshness(res)
+		res = s.decorateListResultWithFreshnessCtx(ctx, res)
 	}
 	// A disk-drift or missing-file rider must not be joined to a fresh claim.
 	// Keep the producer's internal zero state unchanged; only an opted-in

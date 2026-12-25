@@ -1202,14 +1202,15 @@ func (s *Server) reindexFileResult(absPath string, observer *indexer.ReadRepairO
 // clean edit stays quiet. This lets an agent notice immediately that an edit
 // left the file syntactically broken, before it trusts graph queries against
 // it. Returns nil when the file parsed cleanly or its health is unknown.
-func (s *Server) fileSyntaxHealth(relPath, absPath string) map[string]any {
-	if s.graph == nil {
+func (s *Server) fileSyntaxHealth(ctx context.Context, relPath, absPath string) map[string]any {
+	base := s.requestBaseStore(ctx)
+	if base == nil {
 		return nil
 	}
 	graphPath := s.resolveOverlayGraphPath(relPath, absPath)
 	// Base read on purpose: the parse-error stamp this reads back is written
 	// by the indexer after the file lands on disk.
-	for _, n := range s.graph.GetFileNodes(graphPath) {
+	for _, n := range base.GetFileNodes(graphPath) {
 		if n == nil || n.Kind != graph.KindFile || n.Meta == nil {
 			continue
 		}
@@ -1422,7 +1423,7 @@ func (s *Server) handleEditFile(ctx context.Context, req mcp.CallToolRequest) (*
 	if reindexOutcome.Err != nil {
 		resp["reindex_error"] = reindexOutcome.Err.Error()
 	}
-	s.attachMutationFreshness(resp, relPath, absPath, reindexOutcome)
+	s.attachMutationFreshness(ctx, resp, relPath, absPath, reindexOutcome)
 	defer s.beginEditAcknowledgement(ctx, absPath)()
 	if evidenceRequested {
 		s.attachMutationPhysicalEvidence(ctx, resp, absPath, content, true)
@@ -1612,7 +1613,7 @@ func (s *Server) handleWriteFile(ctx context.Context, req mcp.CallToolRequest) (
 	if reindexOutcome.Err != nil {
 		resp["reindex_error"] = reindexOutcome.Err.Error()
 	}
-	s.attachMutationFreshness(resp, relPath, absPath, reindexOutcome)
+	s.attachMutationFreshness(ctx, resp, relPath, absPath, reindexOutcome)
 	defer s.beginEditAcknowledgement(ctx, absPath)()
 	if evidenceRequested {
 		s.attachMutationPhysicalEvidence(ctx, resp, absPath, priorContent, fileExists)

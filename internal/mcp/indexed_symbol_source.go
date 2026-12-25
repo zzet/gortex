@@ -24,7 +24,7 @@ func (s *Server) readIndexedSymbolSource(ctx context.Context, absPath, graphPath
 	if !requestViewFromContext(ctx).routed() || !requestViewPathRoot(ctx).contains(absPath) || id == "" || graph.IDFile(id) != graphPath {
 		return nil, false
 	}
-	idx, _ := s.indexerForRel(graphPath)
+	idx, _ := s.indexerForRelCtx(ctx, graphPath)
 	if idx == nil {
 		return nil, false
 	}

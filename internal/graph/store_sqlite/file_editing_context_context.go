@@ -89,12 +89,20 @@ func (r *editingContextSQLReader) nodes(column string, keys []string) []*graph.N
 	if r.scope.err != nil {
 		return nil
 	}
+	w := r.store.effectiveWithdrawn()
 	var result []*graph.Node
 	keys = dedupeNonEmpty(keys)
 	for start := 0; start < len(keys); start += lookupChunkSize {
 		chunk := keys[start:min(start+lookupChunkSize, len(keys))]
-		args := append(toAnyArgs(chunk), r.store.viewGen, r.scope.budget+1)
-		query := `SELECT ` + lookupNodeCols + ` FROM nodes WHERE ` + column + ` IN (` + inPlaceholders(len(chunk)) + `) AND view_gen=? LIMIT ?`
+		args := append(toAnyArgs(chunk), r.store.viewGen)
+		query := `SELECT ` + lookupNodeCols + ` FROM nodes WHERE ` + column + ` IN (` + inPlaceholders(len(chunk)) + `) AND view_gen=?`
+		if w != nil {
+			notIn, wArgs := w.notInSQL("repo_prefix")
+			query += ` AND ` + notIn
+			args = append(args, wArgs...)
+		}
+		query += ` LIMIT ?`
+		args = append(args, r.scope.budget+1)
 		rows, err := r.store.contractProjectionNodes(r.ctx, r.scope.tx, query, args, &r.scope.budget)
 		if err != nil {
 			r.scope.err = err
@@ -176,7 +184,15 @@ type editingContextEdge struct {
 }
 
 func (r *editingContextSQLReader) edgesOf(end edgeEnd, ids []string) (map[string][]editingContextEdge, error) {
-	rows, err := queryEdgesOf(r.ctx, r.scope.tx, r.scope.read, `id, `+lookupEdgeCols, end, ids, ` LIMIT ?`, r.store.viewGen, r.scope.budget+1)
+	more := ` LIMIT ?`
+	args := []any{r.store.viewGen}
+	if w := r.store.effectiveWithdrawn(); w != nil {
+		edgeCond, wArgs := w.edgeKeyNotWithdrawnSQL("from_key", "to_key")
+		more = ` AND ` + edgeCond + more
+		args = append(args, wArgs...)
+	}
+	args = append(args, r.scope.budget+1)
+	rows, err := queryEdgesOf(r.ctx, r.scope.tx, r.scope.read, `id, `+lookupEdgeCols, end, ids, more, args...)
 	if err != nil {
 		return nil, err
 	}

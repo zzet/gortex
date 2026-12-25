@@ -37,6 +37,21 @@ func NewSwappable(b Backend) *Swappable {
 	return &Swappable{inner: b}
 }
 
+// AllowingWithdrawnRepos returns a Backend snapshot over the current inner
+// backend that allows the named withdrawn repository prefixes.
+func (s *Swappable) AllowingWithdrawnRepos(prefixes ...string) Backend {
+	if s == nil || len(prefixes) == 0 {
+		return s
+	}
+	s.mu.RLock()
+	inner := s.inner
+	s.mu.RUnlock()
+	if inner == nil {
+		return s
+	}
+	return AllowingWithdrawnBackend(inner, prefixes...)
+}
+
 // ReplaceHybridVector atomically publishes a new vector channel while
 // retaining the active text backend. Acquiring the write lock first drains all
 // readers of the old backend. Existing hybrid layers are then peeled under the
