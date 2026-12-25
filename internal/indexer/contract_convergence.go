@@ -3654,7 +3654,7 @@ func (c *contractConvergence) enrichFrom(r0 ContractFollowupScan, clock uint64) 
 	// could not complete, retried while anything moved, never certified.
 	if _, _, missing := contractGraphRows(evidence, allRecords, true); len(missing) != 0 {
 		c.logger.Warn("contract analysis: contracts without a source owner", contractMissingOwnerFields(missing)...)
-		return false, fmt.Errorf("contract followup: %d missing selected source owners", len(missing))
+		return false, missingOwnerError(missing)
 	}
 	if err := c.importOutputEndpoints(evidence); err != nil {
 		return false, err

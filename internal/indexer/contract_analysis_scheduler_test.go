@@ -16,6 +16,24 @@ import (
 	"github.com/zzet/gortex/internal/viewmetrics"
 )
 
+func TestContractSchedulerFailureReasonBelongsToFailedInputs(t *testing.T) {
+	p := newSchedulerProbe(t, nil)
+	p.c.run = func(job *contractAnalysisJob) string {
+		if job.snapshot.Key.InputFingerprint == "r/@bad" {
+			job.failureReason = "missing source owner"
+			return viewmetrics.ContractJobFailed
+		}
+		return viewmetrics.ContractJobPublished
+	}
+	first := p.schedule("", []string{"r"}, "r", "bad")
+	require.Equal(t, "missing source owner", p.wait(first).FailureReason)
+	require.Equal(t, "missing source owner", p.c.Status(first.Actor).FailureReason)
+	next := p.schedule("", []string{"r"}, "r", "fixed")
+	require.Equal(t, ContractActorPublished, p.wait(next).Result)
+	require.Empty(t, p.wait(first).FailureReason)
+	require.Empty(t, p.c.Status(first.Actor).FailureReason)
+}
+
 // TestContractScheduleDoesNoStoreOrCaptureWork: a request records interest
 // and returns while another actor's capture is blocked; no capture runs on
 // the request's goroutine.
