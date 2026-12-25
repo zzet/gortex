@@ -315,15 +315,20 @@ func (s *Store) SetProducerStates(rows []ProducerCompleteness) error {
 		})
 }
 
+const producerStatesSQL = `SELECT producer, state, reason FROM generation_producer_completeness WHERE view_gen = ? ORDER BY producer`
+
 // ProducerStates returns every producer's contribution state for this
 // generation.
 func (s *Store) ProducerStates() ([]ProducerCompleteness, error) {
-	rows, err := s.db.Query(
-		`SELECT producer, state, reason FROM generation_producer_completeness WHERE view_gen = ? ORDER BY producer`,
-		s.viewGen)
+	rows, err := s.db.Query(producerStatesSQL, s.viewGen)
 	if err != nil {
 		return nil, err
 	}
+	return scanProducerStates(rows)
+}
+
+// scanProducerStates reads and closes the rows of producerStatesSQL.
+func scanProducerStates(rows *sql.Rows) ([]ProducerCompleteness, error) {
 	defer rows.Close()
 	out := []ProducerCompleteness{}
 	for rows.Next() {

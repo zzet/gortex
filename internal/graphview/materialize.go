@@ -1314,7 +1314,7 @@ func (m *Materializer) completeness(generations []*store_sqlite.Store) (Complete
 				}
 				continue
 			}
-			if id != CapContracts && row.State == store_sqlite.ProducerStateIncomplete && row.Reason == ReasonDeferredToFollowup {
+			if RepairableByLayersAbove(row) {
 				satisfied, err := followupSatisfied(generations, stack, index, id)
 				if err != nil {
 					return nil, WrapViewError(CodeCheckoutInaccessible,
@@ -1394,6 +1394,19 @@ func (l *producerLayer) coveredPaths(handle *store_sqlite.Store) (map[string]str
 	}
 	l.read = true
 	return l.covered, nil
+}
+
+// RepairableByLayersAbove reports whether complete layers above row's
+// generation can make up for what it left out: the generation recorded the
+// producer incomplete with ReasonDeferredToFollowup. Contract rows never
+// qualify: only the acknowledgment of their exact work clears them. A view
+// applies this to its stack (followupSatisfied), and a chain fold to its
+// members (store_sqlite's repairedProducers), so that folding a chain does not
+// change what its view reads.
+func RepairableByLayersAbove(row store_sqlite.ProducerCompleteness) bool {
+	return CapabilityID(row.Producer) != CapContracts &&
+		row.State == store_sqlite.ProducerStateIncomplete &&
+		row.Reason == ReasonDeferredToFollowup
 }
 
 // followupSatisfied is the landing rule for data left behind to the
