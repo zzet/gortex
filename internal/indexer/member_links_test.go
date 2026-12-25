@@ -209,6 +209,207 @@ func TestEditsKeepTheLinksBetweenATypeAndItsMethods(t *testing.T) {
 	}
 }
 
+// movedFieldForms are packages that use a field of Box in other files than the
+// one that declares it, by what else has the field's name.
+func movedFieldForms() map[string]map[string]string {
+	form := func(extra map[string]string) map[string]string {
+		files := map[string]string{
+			"go.mod":                "module example.test/shapes\n\ngo 1.24\n",
+			"pkg/shapes/box.go":     movedFieldType,
+			"pkg/shapes/methods.go": movedFieldMethods,
+			"pkg/shapes/use.go":     "package shapes\n\nfunc Use(b *Box) int { return b.Size }\n",
+			"app/app.go":            "package app\n\nimport \"example.test/shapes/pkg/shapes\"\n\nfunc Run(b *shapes.Box) int { return b.Size }\n",
+		}
+		maps.Copy(files, extra)
+		return files
+	}
+	return map[string]map[string]string{
+		"a field and a method of the package": form(map[string]string{
+			"pkg/shapes/crate.go": "package shapes\n\ntype Crate struct{ Size int }\n\nfunc (c Crate) Holds(b *Box) int { return b.Size }\n\nfunc (c Crate) Room() int { return c.Size }\n",
+			"pkg/shapes/ring.go":  "package shapes\n\ntype Ring struct{}\n\nfunc (r Ring) Size() int { return 0 }\n",
+			"pkg/shapes/print.go": "package shapes\n\nimport \"fmt\"\n\nfunc Print(b *Box) { fmt.Println(b.Size) }\n",
+		}),
+		"a field of an equally named type": form(map[string]string{
+			"lib/boxes/box.go": "package boxes\n\ntype Box struct{ Size int }\n\nfunc Width(b *Box) int { return b.Size }\n",
+			"web/web.go":       "package web\n\nimport \"example.test/shapes/lib/boxes\"\n\nfunc Show(b *boxes.Box) int { return b.Size }\n",
+		}),
+		"a field of an equally named type and package": form(map[string]string{
+			"lib/shapes/box.go": "package shapes\n\ntype Box struct{ Size int }\n\nfunc Width(b *Box) int { return b.Size }\n",
+		}),
+		"a method of another package": form(map[string]string{
+			"lib/rings/ring.go": "package rings\n\ntype Ring struct{}\n\nfunc (r Ring) Size() int { return 0 }\n",
+			"pkg/shapes/use.go": "package shapes\n\nimport \"example.test/shapes/lib/rings\"\n\nfunc Use(b *Box, r rings.Ring) int { return b.Size }\n",
+		}),
+	}
+}
+
+const (
+	movedFieldType    = "package shapes\n\ntype Box struct{ Size int }\n\nfunc NewBox() *Box { return &Box{Size: 1} }\n"
+	movedFieldMethods = "package shapes\n\nfunc (b *Box) Area() int { return b.Size }\n\nfunc (b *Box) Grow() { b.Size = 2 }\n"
+	movedFieldFrom    = "pkg/shapes/box.go"
+	movedFieldTo      = "pkg/shapes/moved.go"
+)
+
+// movedFieldSaves are the ways to take the type out of its file in one save and
+// to declare it in a later one, with a save of its users, a save of another
+// field of that name or a restart (nil) in between.
+func movedFieldSaves() map[string][]map[string]string {
+	gone, there := map[string]string{movedFieldFrom: linkOther}, map[string]string{movedFieldTo: movedFieldType}
+	users := map[string]string{
+		"pkg/shapes/methods.go": movedFieldMethods + linkNote,
+		"app/app.go":            "package app\n\nimport \"example.test/shapes/pkg/shapes\"\n\nfunc Run(b *shapes.Box) int { return b.Size }\n" + linkNote,
+	}
+	return map[string][]map[string]string{
+		"old file first":          {gone, there},
+		"renamed, old name first": {{movedFieldFrom: ""}, there},
+		"back to its file":        {gone, {movedFieldFrom: movedFieldType}},
+		"users saved in between":  {gone, users, there},
+		"another field between":   {gone, {"pkg/shapes/disc.go": "package shapes\n\ntype Disc struct{ Size int }\n"}, there},
+		"restart in between":      {gone, nil, there},
+	}
+}
+
+// The uses of a field in other files find it again when their type is declared
+// in a later save than the one that took it away. Links of other uses of that
+// name stay.
+func TestFieldUsesFindATypeDeclaredInALaterSave(t *testing.T) {
+	uses := func(r *linkRepo) []string {
+		return slices.DeleteFunc(r.edges(), func(e string) bool {
+			return !strings.Contains(e, ".Size @") || !slices.ContainsFunc([]string{"reads", "writes", "references", "accesses_field"}, func(kind string) bool {
+				return strings.Contains(e, " -"+kind+"-> ")
+			})
+		})
+	}
+	for form, files := range movedFieldForms() {
+		for name, saves := range movedFieldSaves() {
+			for _, way := range []string{"batch", "watched"} {
+				t.Run(form+"/"+name+"/"+way, func(t *testing.T) {
+					r := newLinkRepo(t, files)
+					for _, changed := range saves {
+						switch {
+						case changed == nil:
+							prior := r.mi.GetIndexer("repo").FileMtimes()
+							r.open()
+							_, err := r.mi.ReconcileRepoCtx(t.Context(), r.entry(), prior)
+							require.NoError(t, err)
+						case way == "batch":
+							r.save(changed)
+						default:
+							for path, content := range changed {
+								if r.files[path] = content; content == "" {
+									delete(r.files, path)
+								}
+								r.write(path)
+							}
+							for _, path := range slices.Sorted(maps.Keys(changed)) {
+								_, err := r.mi.GetIndexer("repo").incrementalPointWatcherPath(r.root, filepath.Join(r.root, path))
+								require.NoError(t, err)
+							}
+						}
+					}
+					require.Equal(t, uses(newLinkRepo(t, r.files)), uses(r))
+					to := " repo/" + slices.Sorted(maps.Keys(saves[len(saves)-1]))[0] + "::Box.Size"
+					for _, use := range []string{"methods.go::Box.Area -reads->", "methods.go::Box.Grow -writes->", "use.go::Use -reads->"} {
+						r.requireEdge("repo/pkg/shapes/" + use + to)
+					}
+				})
+			}
+		}
+	}
+}
+
+// A use that the type check confirmed stays with its target when a save adds a
+// field that it may mean as well.
+func TestAddedFieldLeavesConfirmedUses(t *testing.T) {
+	r := newLinkRepo(t, movedFieldForms()["a field and a method of the package"])
+	r.save(map[string]string{movedFieldFrom: linkOther})
+	const crate = "repo/pkg/shapes/crate.go::Crate.Size"
+	confirmed := false
+	for _, e := range r.store.GetInEdges(crate) {
+		if e.From == "repo/pkg/shapes/use.go::Use" && e.Kind == graph.EdgeReads {
+			confirmed = r.store.SetEdgeProvenance(e, graph.OriginLSPResolved)
+		}
+	}
+	require.True(t, confirmed)
+	r.save(map[string]string{movedFieldTo: movedFieldType})
+	r.requireEdge("repo/pkg/shapes/use.go::Use -reads-> " + crate)
+	r.requireEdge("repo/pkg/shapes/crate.go::Crate.Holds -reads-> repo/" + movedFieldTo + "::Box.Size")
+}
+
+// A package gets a type with the name and the field of another package's. Its
+// files that use the other one keep their links, however they come by the type.
+func TestAddedFieldLeavesUsesOfAnotherPackagesType(t *testing.T) {
+	const (
+		lib   = "import \"example.test/shapes/lib\"\n\n"
+		field = "::Config.Name"
+	)
+	for name, c := range map[string]struct{ target, use, more string }{
+		"a parameter":                     {"lib/config.go", lib + "func Use(c *lib.Config) string { return c.Name }\n", ""},
+		"a call argument":                 {"lib/config.go", "import (\n\t\"fmt\"\n\n\t\"example.test/shapes/lib\"\n)\n\nfunc Use(c *lib.Config) { fmt.Println(c.Name) }\n", ""},
+		"a function of the other package": {"lib/config.go", lib + "func Use() string {\n\tc := lib.NewConfig()\n\treturn c.Name\n}\n", ""},
+		"a function of its own package":   {"lib/config.go", "func Use() string {\n\tc := NewConfig()\n\treturn c.Name\n}\n", lib + "func NewConfig() *lib.Config { return lib.NewConfig() }\n"},
+		"a method":                        {"lib/config.go", "func Use(m maker) string {\n\tc := m.NewConfig()\n\treturn c.Name\n}\n", lib + "type maker struct{}\n\nfunc (maker) NewConfig() *lib.Config { return lib.NewConfig() }\n"},
+		"the root package":                {"config.go", "import \"example.test/shapes\"\n\nfunc Use(c *shapes.Config) string { return c.Name }\n", ""},
+	} {
+		t.Run(name, func(t *testing.T) {
+			pkg := "lib"
+			if c.target == "config.go" {
+				pkg = "shapes"
+			}
+			r := newLinkRepo(t, map[string]string{
+				"go.mod":         "module example.test/shapes\n\ngo 1.24\n",
+				c.target:         "package " + pkg + "\n\ntype Config struct{ Name string }\n\nfunc NewConfig() *Config { return &Config{} }\n",
+				"server/use.go":  "package server\n\n" + c.use,
+				"server/more.go": "package server\n\n" + c.more,
+			})
+			link := "repo/server/use.go::Use -reads-> repo/" + c.target + field
+			r.requireEdge(link)
+			r.save(map[string]string{"server/config.go": "package server\n\ntype Config struct{ Name string }\n"})
+			r.requireEdge(link)
+		})
+	}
+}
+
+// TestFieldUsesFindATypeDeclaredInALaterSave in a linked worktree, whose saves
+// write layers over the shared index. The wrong links lie in a lower layer.
+func TestWorktreeFieldUsesFindATypeDeclaredInALaterSave(t *testing.T) {
+	uses := func(r graph.Reader) (out []string) {
+		rows := collectKindParityRows(r).edges
+		for _, kind := range []graph.EdgeKind{graph.EdgeReads, graph.EdgeWrites, graph.EdgeReferences, graph.EdgeAccessesField} {
+			for _, id := range rows[string(kind)] {
+				if strings.Contains(id, ".Size|") {
+					out = append(out, string(kind)+" "+id)
+				}
+			}
+		}
+		return out
+	}
+	for form, files := range movedFieldForms() {
+		for _, name := range []string{"old file first", "users saved in between"} {
+			t.Run(form+"/"+name, func(t *testing.T) {
+				f, _, l := mcpChainFixture(t, files, false)
+				shared := collectKindParityRows(f.store)
+				for _, changed := range movedFieldSaves()[name] {
+					mcpEdit(t, l, f, func() {
+						for path, content := range changed {
+							builderWriteFile(t, f.worktree, path, content)
+						}
+					})
+				}
+				view := chainMaterialize(t, f)
+				got := uses(view.Reader)
+				view.Close()
+				require.Equal(t, uses(kindParityClean(t, "moved-field", f.worktree, builderIndex)), got)
+				for _, use := range []string{"reads %s/pkg/shapes/use.go::Use", "writes %s/pkg/shapes/methods.go::Box.Grow"} {
+					want := fmt.Sprintf(use+">%[1]s/"+movedFieldTo+"::Box.Size|", builderRepoPrefix)
+					require.True(t, slices.ContainsFunc(got, func(row string) bool { return strings.HasPrefix(row, want) }), "no link %s in %v", want, got)
+				}
+				require.Equal(t, shared, collectKindParityRows(f.store), "the shared index changed")
+			})
+		}
+	}
+}
+
 // A type stops satisfying an interface when a save takes away one of its
 // methods or adds one to the interface, though its own file is not read again.
 func TestSaveDropsWhatATypeNoLongerImplements(t *testing.T) {
