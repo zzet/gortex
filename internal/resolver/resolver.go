@@ -6928,10 +6928,10 @@ func (r *Resolver) resolveTypeRef(e *graph.Edge, name string, stats *ResolveStat
 // resolveFieldRef lands an EdgeWrites/EdgeReads edge on a KindField
 // node when the receiver type is known. Returns true when a field
 // candidate was picked, or when the edge is left unresolved on purpose
-// because the same-directory fallback is ambiguous — caller falls back
-// to method resolution otherwise (handles cases where the extractor
-// labelled the edge as a write but the runtime target is actually a
-// method/property).
+// because the same-directory fallback is ambiguous or the receiver type
+// isn't in reach — caller falls back to method resolution otherwise
+// (handles cases where the extractor labelled the edge as a write but
+// the runtime target is actually a method/property).
 func (r *Resolver) resolveFieldRef(e *graph.Edge, fieldName string, stats *ResolveStats) bool {
 	receiverType := edgeReceiverType(e)
 	candidates := r.cachedFindNodesByNameInRepoForEdge(fieldName, r.callerRepoPrefix(e), e)
@@ -6939,6 +6939,7 @@ func (r *Resolver) resolveFieldRef(e *graph.Edge, fieldName string, stats *Resol
 		return false
 	}
 	callerDir := r.dirFor(e.FilePath)
+	goFile := strings.HasSuffix(e.FilePath, ".go")
 
 	// Pass 1: same-directory + exact-receiver-type field.
 	if receiverType != "" {
@@ -6952,15 +6953,42 @@ func (r *Resolver) resolveFieldRef(e *graph.Edge, fieldName string, stats *Resol
 				return true
 			}
 		}
-		// Pass 2: exact-receiver-type field, any directory.
+		// Pass 2: exact-receiver-type field, any directory. The types that a Go
+		// file names are in its own package or in one it imports; a value of
+		// another package's type comes from a function.
+		var field, elsewhere *graph.Node
 		for _, c := range candidates {
-			if c.Kind == graph.KindField && nodeReceiverType(c) == receiverType {
-				e.To = c.ID
-				e.Confidence = 0.85
-				stats.Resolved++
-				return true
+			if c.Kind != graph.KindField || nodeReceiverType(c) != receiverType {
+				continue
+			}
+			if !goFile || r.goReaches(e, c) {
+				field = c
+				break
+			}
+			if elsewhere == nil {
+				elsewhere = c
 			}
 		}
+		if field == nil && elsewhere != nil {
+			if foreign, _ := r.goConstructorResults(e, receiverType); foreign {
+				field = elsewhere
+			}
+		}
+		if field != nil {
+			e.To = field.ID
+			e.Confidence = 0.85
+			stats.Resolved++
+			return true
+		}
+	}
+
+	// The passes below don't look at the receiver type. When a Go file names one
+	// that isn't there, they could only give the edge to another type's field or
+	// method, where it would stay when the type appears: a type that moves to
+	// another file is missing between the two saves.
+	if goFile && receiverType != "" && !r.goReceiverInReach(e, receiverType, candidates) {
+		stats.Unresolved++
+		return true
 	}
 
 	// Pass 3: caller is a method on type T, prefer a same-T field.
@@ -7025,6 +7053,77 @@ func (r *Resolver) resolveFieldRef(e *graph.Edge, fieldName string, stats *Resol
 		return true
 	}
 	return false
+}
+
+// goReceiverInReach reports whether the receiver type of a Go field reference can
+// be one that the repository declares: the file's package or one it imports has a
+// type of that name, or the name is only a guess. members are the declarations
+// with the referenced name; a method also shows that its type is there.
+func (r *Resolver) goReceiverInReach(e *graph.Edge, receiverType string, members []*graph.Node) bool {
+	for _, m := range members {
+		if m.Kind == graph.KindMethod && nodeReceiverType(m) == receiverType && r.goReaches(e, m) {
+			return true
+		}
+	}
+	for _, n := range r.cachedFindNodesByNameInRepoForEdge(receiverType, r.callerRepoPrefix(e), e) {
+		if (n.Kind == graph.KindType || n.Kind == graph.KindInterface) && r.goReaches(e, n) {
+			return true
+		}
+	}
+	foreign, other := r.goConstructorResults(e, receiverType)
+	return foreign || other
+}
+
+// goReaches reports whether a declaration is in the directory of a reference's
+// Go file or in one that the file imports. It is true if the imports aren't known.
+func (r *Resolver) goReaches(e *graph.Edge, n *graph.Node) bool {
+	reachable := r.reachableDirsByFile[e.FilePath]
+	_, ok := reachable[r.dirFor(n.FilePath)]
+	return ok || len(reachable) == 0
+}
+
+// goConstructorResults looks at what the functions behind a guessed receiver type
+// return: the extractor takes the result of NewServer() for a Server. foreign
+// means a Server of another package, which the file needn't import; other means
+// something else, so the name says nothing about the receiver.
+func (r *Resolver) goConstructorResults(e *graph.Edge, receiverType string) (foreign, other bool) {
+	for _, n := range r.cachedFindNodesByNameInRepoForEdge("New"+receiverType, r.callerRepoPrefix(e), e) {
+		if n.Kind != graph.KindMethod && (n.Kind != graph.KindFunction || !r.goReaches(e, n)) {
+			continue
+		}
+		pkg, name := goFirstResult(n)
+		if name != receiverType {
+			other = true
+		} else if pkg != "" {
+			foreign = true
+		}
+	}
+	return foreign, other
+}
+
+// goFirstResult returns the first type in the result of a Go function or method,
+// and the package it is written with.
+func goFirstResult(function *graph.Node) (pkg, name string) {
+	signature, _ := function.Meta["signature"].(string)
+	_, signature, _ = strings.Cut(signature, " "+function.Name+"(")
+	depth := 1
+	for i, c := range signature {
+		switch c {
+		case '(':
+			depth++
+		case ')':
+			depth--
+		}
+		if depth > 0 {
+			continue
+		}
+		result, _, _ := strings.Cut(strings.Trim(signature[i+1:], " ()"), ",")
+		result = result[strings.LastIndex(result, " ")+1:] // (box *Box, err error)
+		result, _, _ = strings.Cut(strings.Trim(result, "*[]"), "[")
+		dot := strings.LastIndex(result, ".")
+		return result[:max(dot, 0)], result[dot+1:]
+	}
+	return "", ""
 }
 
 func (r *Resolver) resolveMethodCall(e *graph.Edge, methodName string, stats *ResolveStats) {
