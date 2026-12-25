@@ -159,7 +159,7 @@ func TestReadme(t *testing.T) {
 	}) {
 		t.Fatalf("lost the README failure: %v, evidence: %+v", err, report.Failures)
 	}
-	if _, ok := report.Durations["rest example.org/fixture/bench/load TestBenchFixture"]; !ok {
+	if _, ok := report.Durations["load:1/1 TestBenchFixture"]; !ok {
 		t.Fatal("the owner's other tests did not run")
 	}
 }
