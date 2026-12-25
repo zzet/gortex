@@ -151,11 +151,11 @@ choices, and the risk is yours once made.
 | Approve an MCP server entry in a project's MCP host config | That entry runs with whatever command, arguments and environment it specifies | Gortex cannot constrain a process the host launches on the config's say; review such entries as you would a script in the repository |
 | Set `mcp.allow_embedded: true` | Each MCP client may create a private one-shot server and index a tree when the shared daemon is unavailable | Off by default to avoid duplicate processes and indexes. Read only from a user config outside every repository. An explicit `gortex mcp --index <path>` may also create the repo-local notebook there; an inferred root never does |
 | `--http-addr` (even `127.0.0.1`) | Every local process, other accounts included, can reach the port; **whoever holds the token has the full tool surface** with your privileges | The unix socket's permissions do not cover a TCP port. Prefer the socket. See [The HTTP token](#the-http-token) |
-| Omit `--http-auth-token` and `GORTEX_DAEMON_HTTP_TOKEN` on a loopback bind | The daemon creates a token in `~/.gortex/http-token`: any program that can read that file has the tool surface | Protected routes require a token on every bind, and a non-loopback bind refuses to start without a configured one. If the file cannot be used, `/mcp` and `/v1` answer 401 to everyone |
+| Omit `--http-auth-token` and `GORTEX_DAEMON_HTTP_TOKEN` on a loopback bind | The daemon creates a token in `~/.gortex/http-token`: any program that can read that file has the tool surface | Protected routes require a token on every bind, and a non-loopback bind refuses to start without a configured one. If the file is refused, `/mcp` and `/v1` answer 401 to everyone and `gortex daemon status` says why |
 | `--http-allowed-host <name>` (daemon, `mcp --server`, `eval-server`; daemon alias `--conversation-host`) | A listener without a token also answers to that Host name. On `eval-server` this reaches every route. The daemon and `mcp --server` never serve a protected route without a token, so there it matters only for the liveness probe | Empty by default |
 | `--http-allowed-origin <origin>` | That website can drive the full daemon tool surface **with your privileges** | Off by default: browser Origins on both `/mcp` and `/v1` are refused, including preflights, as are cross-site and same-site browser requests without an Origin (`Sec-Fetch-Site`) other than a top-level navigation. `*` and `null` entries are ignored with a startup warning |
 | Daemon `--cors-origin <origin>` | CORS response headers for an origin already permitted by `--http-allowed-origin` | Disabled by default; `'*'` never bypasses the Origin guard |
-| Embedded `mcp --server --cors-origin <origin>` | That specific website can drive the REST tool surface **with your privileges** | Off by default; `'*'` does not grant browser access. Set `--auth-token` even on loopback |
+| Embedded `mcp --server --cors-origin <origin>` | That specific website can drive the REST tool surface **with your privileges** | Off by default; `'*'` does not grant browser access. The listener requires `--auth-token` or `GORTEX_SERVER_TOKEN`, loopback included |
 | `gortex eval-server` | An HTTP tool surface for benchmarking | Loopback-only unless you pass a token; browser Origins are refused, and without a token only local `Host` names are answered (`--http-allowed-host` adds more) |
 | `GORTEX_DAEMON_PPROF_ADDR` | Unauthenticated heap and goroutine dumps (**containing indexed source**) to local processes | Loopback-only; opt-in. Served from its own mux that answers only to loopback Host names and refuses every cross-site browser request, links included; `/debug/pprof/cmdline` is not served, and the `view_match` switch on `/debug/gortex/answer-path` requires POST |
 | Configure a hosted or subprocess **LLM provider** | Prompts derived from your source leave the machine | No provider is configured by default |
@@ -427,8 +427,8 @@ from](#what-gortex-does-not-protect-you-from) for what this boundary is not.
 
 `/mcp` and `/v1/*` require `Authorization: Bearer <token>` on every bind,
 loopback included. `GET` and `HEAD /healthz` are public and carry health reason
-codes, no repository names. CORS preflights from an allowed origin are answered
-without a token.
+codes, no repository names. When `--cors-origin` is set, CORS preflights from an
+allowed origin are answered without a token.
 
 Where the daemon's token comes from, first match wins:
 
@@ -439,10 +439,13 @@ Where the daemon's token comes from, first match wins:
    use with 256 random bits and mode `0600`, and keeps it across restarts.
 
 `gortex daemon status` and the daemon log name the file, never the token. To
-replace the token, delete the file and restart the daemon. On macOS and Linux a
-file that other users can access is refused, and so is an empty one: `/mcp` and
-`/v1` then answer 401 to every request, the log says why, and the unix socket
-keeps working.
+replace the token, delete the file and restart the daemon.
+
+The daemon refuses the file when it is empty or a link, when its mode lets other
+users access it (macOS and Linux), when its location does not keep file modes,
+and when there is no home directory to put it in. `/mcp` and `/v1` then answer
+401 to every request, `gortex daemon status` and the log say why, and the unix
+socket keeps working. Where the file cannot work, set `GORTEX_DAEMON_HTTP_TOKEN`.
 
 What the token does not do:
 
@@ -460,15 +463,21 @@ What the token does not do:
   repository contains the directory, agent sessions can read the file (writes to
   it are refused), and [redaction](#secrets-in-served-content) does not
   recognise it.
+- **It does not prove to a client that it talks to your daemon.** Another
+  account that listens on the port while the daemon does not, or on `[::1]` when
+  a client connects to `localhost`, receives the token the client sends. On a
+  shared machine use `127.0.0.1` and prefer the unix socket.
 - **It does not encrypt anything.** The listener speaks plain HTTP. Outside your
   own machine, put it behind TLS or an SSH tunnel.
-- **On Windows the file mode is not checked.** The permissions of your user
-  profile protect the file.
+- **Access lists are not checked.** On macOS and Linux only the mode counts. On
+  Windows nothing is checked: your user profile's permissions protect the file,
+  as long as the config directory lies inside the profile.
 - **A web UI exposes it.** A token built into a page, such as the dashboard's
   `NEXT_PUBLIC_GORTEX_TOKEN`, is readable by everyone who can open that page.
 
 The other HTTP listeners have no token file. `gortex mcp --server` exits
-with an error without `--auth-token` or `GORTEX_SERVER_TOKEN`, and
+with an error when it would open its listener without `--auth-token` or
+`GORTEX_SERVER_TOKEN`, and
 `gortex eval-server` still serves a loopback bind without a token.
 
 ### Process execution

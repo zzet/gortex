@@ -47,7 +47,7 @@ gortex mcp --index /path/to/repo --server --port 8765
 | `/v1/repos` | GET | Per-repository node, edge and kind counts. Served from a shared snapshot reused for 5 s; `snapshot_age_ms` reports its age (0 when collected for this request). Returns 503 when the collection cannot complete for this request |
 | `/v1/dashboard` | GET | Dashboard bundle: totals, kinds, languages, repositories, recent activity, caveats and processes. The whole-corpus stats (reused for 30 s) and the repository table (5 s) come from shared snapshots, so concurrent and polled requests trigger one collection; `stats.snapshot_age_ms` is the age of the older of the two. Returns 503 when either snapshot cannot be collected for this request |
 
-**Auth & binding.** Protected `/mcp` and `/v1/*` requests require `Authorization: Bearer <token>` on every bind, including loopback. Set `GORTEX_DAEMON_HTTP_TOKEN` or pass `--http-auth-token <token>`; the flag wins. With neither, a loopback daemon uses the token in `~/.gortex/http-token` (`$XDG_CONFIG_HOME/gortex/http-token` when that is set), which it creates on first use, readable only by you. This also covers a daemon run by `gortex daemon install-service`. `gortex daemon status` shows the path; delete the file and restart the daemon for a new token. If the file cannot be used, protected routes answer 401 and the daemon log says why. `GET` and `HEAD /healthz` need no token. A non-loopback bind without a configured token is rejected at startup. See [The HTTP token](../SECURITY.md#the-http-token) for its limits. Configured CORS preflight responses remain available to allowed origins.
+**Auth & binding.** Protected `/mcp` and `/v1/*` requests require `Authorization: Bearer <token>` on every bind, including loopback. Set `GORTEX_DAEMON_HTTP_TOKEN` or pass `--http-auth-token <token>`; the flag wins. With neither, a loopback daemon uses the token in `~/.gortex/http-token` (`$XDG_CONFIG_HOME/gortex/http-token` when that is set), which it creates on first use, readable only by you. This also covers a daemon run by `gortex daemon install-service`. `gortex daemon status` shows the path; delete the file and restart the daemon for a new token. If the file is refused, protected routes answer 401, and `gortex daemon status` and the daemon log say why. `GET` and `HEAD /healthz` need no token. A non-loopback bind without a configured token is rejected at startup. See [The HTTP token](../SECURITY.md#the-http-token) for its limits. Configured CORS preflight responses remain available to allowed origins.
 
 **Health.** `/v1/health` and `/healthz` report the same health, and `gortex daemon status` shows it on a `health:` line.
 
@@ -121,7 +121,7 @@ gortex daemon start --http-addr 127.0.0.1:7411 \
 
 # 2) Clone and run the UI in another terminal
 git clone https://github.com/gortexhq/web.git gortex-web && cd gortex-web
-echo 'NEXT_PUBLIC_GORTEX_URL=http://localhost:7411' > .env.local
+echo 'NEXT_PUBLIC_GORTEX_URL=http://127.0.0.1:7411' > .env.local
 echo 'NEXT_PUBLIC_GORTEX_TOKEN=<the daemon token>' >> .env.local
 npm install && npm run dev
 # Open http://localhost:3000. The token is readable in the page's code, so
