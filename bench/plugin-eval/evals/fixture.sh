@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Creates the workspace every case runs in: a small Python order service.
 # `claude plugin eval --scaffold` runs it in the empty workspace, with HOME set
-# to the run's temporary home. plugin_eval_test.go holds the facts the graders
+# to the run's temporary home. main_test.go holds the facts the graders
 # rely on; change both together.
 set -euo pipefail
 
@@ -95,6 +95,11 @@ git init -q .
 git add shop
 git -c user.name=eval -c user.email=eval@example.com -c commit.gpgsign=false \
   commit -q -m "Order service"
+
+# Claude Code sets these for the session but not for this script. Without them
+# track would start a daemon under ~/.gortex, and the session's hook and server
+# would look below these directories, start a second one and find no repository.
+export XDG_CONFIG_HOME="$HOME/.config" XDG_DATA_HOME="$HOME/.local/share" XDG_CACHE_HOME="$HOME/.cache"
 
 # The temporary home starts with no tracked repository. In an untracked
 # directory Gortex refuses graph calls and its hooks stand down, so without

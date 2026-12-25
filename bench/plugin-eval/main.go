@@ -22,11 +22,16 @@ import (
 	"strings"
 	"syscall"
 	"time"
+
+	"github.com/mark3labs/mcp-go/client"
+	"github.com/mark3labs/mcp-go/client/transport"
+	"github.com/mark3labs/mcp-go/mcp"
 )
 
 const (
 	evalsDir    = "bench/plugin-eval/evals"
 	fixtureFile = "fixture.sh"
+	keepTemp    = "--keep-temp"
 	toolPrefix  = "mcp__plugin_gortex_gortex__"
 
 	// defaultThreshold fails a case that loses any one grader in every run and
@@ -99,9 +104,10 @@ func command(ctx context.Context, args []string) error {
 		return err
 	}
 	bin, tmp := filepath.Join(work, "bin"), filepath.Join(work, "t")
+	var kept []string
 	defer func() {
 		// A leftover must not turn a paid result into a failure.
-		if err := errors.Join(stopDaemons(bin), os.RemoveAll(work)); err != nil {
+		if err := errors.Join(stopDaemons(bin), removeRuns(kept, filepath.Dir(work)), os.RemoveAll(work)); err != nil {
 			fmt.Fprintln(os.Stderr, "plugin-eval: cleanup:", err)
 		}
 	}()
@@ -123,10 +129,10 @@ func command(ctx context.Context, args []string) error {
 	if err := runCommand(ctx, nil, "claude", "plugin", "validate", "--strict", plugin); err != nil {
 		return err
 	}
-	if err := checkFixture(ctx, bin, tmp); err != nil {
-		return fmt.Errorf("fixture check, before any model call: %w", err)
+	if err := checkSession(ctx, plugin, bin, tmp); err != nil {
+		return fmt.Errorf("setup check, before any model call: %w", err)
 	}
-	fmt.Println("✓ plugin, cases and fixture are ready; no model was called")
+	fmt.Println("✓ the hook, the MCP server and the tracked fixture work together; no model was called")
 	if opts.check {
 		return nil
 	}
@@ -140,7 +146,14 @@ func command(ctx context.Context, args []string) error {
 	if err != nil {
 		return errors.Join(runErr, err)
 	}
-	return errors.Join(runErr, summarize(os.Stdout, data, opts.threshold))
+	var res result
+	if err := json.Unmarshal(data, &res); err != nil {
+		return errors.Join(runErr, fmt.Errorf("aggregate-result.json: %w", err))
+	}
+	if !slices.Contains(opts.extra, keepTemp) {
+		kept = res.traces()
+	}
+	return errors.Join(runErr, summarize(os.Stdout, res, opts.threshold))
 }
 
 func runCommand(ctx context.Context, env []string, name string, args ...string) error {
@@ -178,35 +191,131 @@ func addCases(src, dst string) error {
 	return os.Remove(filepath.Join(dst, fixtureFile))
 }
 
-// checkFixture builds the fixture the way a run does and asks the real server
-// who calls quote_total. A broken setup then stops here and not as a paid run
-// that looks like a routing failure.
-func checkFixture(ctx context.Context, bin, tmp string) error {
-	home, workspace := filepath.Join(tmp, "check", "home"), filepath.Join(tmp, "check", "work")
-	for _, dir := range []string{home, workspace} {
-		if err := os.MkdirAll(dir, 0o700); err != nil {
-			return err
-		}
+// checkSession builds the fixture the way a run does, then starts what Claude
+// Code starts in a session: the plugin's SessionStart hook and its MCP server.
+// The hook must report the graph ready and the server must name the callers of
+// quote_total. A broken setup then stops here and not as a paid run that looks
+// like a routing failure.
+func checkSession(ctx context.Context, plugin, bin, tmp string) error {
+	home := filepath.Join(tmp, "check", "home")
+	workspace := filepath.Join(home, "cwd")
+	if err := os.MkdirAll(workspace, 0o700); err != nil {
+		return err
 	}
+	scaffoldEnv := []string{"PATH=" + bin + ":" + os.Getenv("PATH"), "HOME=" + home, "TMPDIR=" + tmp, "TERM=dumb"}
+	// Claude Code points these into the run's home for the session, but not for
+	// the scaffold script. Seen with 2.1.358 on macOS; not documented.
+	sessionEnv := append(slices.Clone(scaffoldEnv), "CLAUDE_PLUGIN_ROOT="+plugin, "CLAUDE_PROJECT_DIR="+workspace,
+		"XDG_CONFIG_HOME="+filepath.Join(home, ".config"),
+		"XDG_DATA_HOME="+filepath.Join(home, ".local", "share"),
+		"XDG_CACHE_HOME="+filepath.Join(home, ".cache"))
+
 	script, err := filepath.Abs(filepath.Join(evalsDir, fixtureFile))
 	if err != nil {
 		return err
 	}
-	run := func(name string, args ...string) ([]byte, error) {
-		cmd := exec.CommandContext(ctx, name, args...)
-		cmd.Dir, cmd.Stderr = workspace, os.Stderr
-		cmd.Env = []string{"PATH=" + bin + ":" + os.Getenv("PATH"), "HOME=" + home, "TMPDIR=" + tmp, "TERM=dumb"}
-		return cmd.Output()
+	scaffold := exec.CommandContext(ctx, "bash", script)
+	scaffold.Dir, scaffold.Env, scaffold.Stderr = workspace, scaffoldEnv, os.Stderr
+	if err := scaffold.Run(); err != nil {
+		return fmt.Errorf("%s: %w", fixtureFile, err)
 	}
-	if _, err := run("bash", script); err != nil {
+	if err := checkHook(ctx, plugin, workspace, sessionEnv); err != nil {
 		return err
 	}
-	out, err := run(filepath.Join(bin, "gortex"), "call", "relations", "--json",
-		`{"operation":"callers","target":{"symbol":"`+quoteTotalID+`"}}`)
+	return checkServer(ctx, plugin, bin, workspace, sessionEnv)
+}
+
+// checkHook runs the plugin's SessionStart hook. Its answer goes through the
+// check that later reads the traces, so a reworded hook fails here for free.
+func checkHook(ctx context.Context, plugin, workspace string, env []string) error {
+	var config struct {
+		Hooks map[string][]struct {
+			Hooks []struct {
+				Command string `json:"command"`
+			} `json:"hooks"`
+		} `json:"hooks"`
+	}
+	if err := readJSON(filepath.Join(plugin, "hooks", "hooks.json"), &config); err != nil {
+		return err
+	}
+	groups := config.Hooks["SessionStart"]
+	if len(groups) != 1 || len(groups[0].Hooks) != 1 {
+		return errors.New("hooks.json: want one SessionStart hook")
+	}
+	input, err := json.Marshal(map[string]string{
+		"hook_event_name": "SessionStart", "source": "startup", "session_id": "check", "cwd": workspace,
+	})
 	if err != nil {
 		return err
 	}
-	return checkCallers(out)
+	hook := exec.CommandContext(ctx, "bash", "-c", groups[0].Hooks[0].Command)
+	hook.Dir, hook.Env, hook.Stdin, hook.Stderr = workspace, env, bytes.NewReader(input), os.Stderr
+	out, err := hook.Output()
+	if err != nil {
+		return fmt.Errorf("SessionStart hook: %w", err)
+	}
+	if problem := hookProblem(string(out)); problem != "" {
+		return errors.New(problem)
+	}
+	return nil
+}
+
+// checkServer asks the plugin's MCP server who calls quote_total.
+func checkServer(ctx context.Context, plugin, bin, workspace string, env []string) error {
+	var servers map[string]struct {
+		Command string   `json:"command"`
+		Args    []string `json:"args"`
+	}
+	if err := readJSON(filepath.Join(plugin, ".mcp.json"), &servers); err != nil {
+		return err
+	}
+	server, ok := servers["gortex"]
+	if !ok || server.Command != "gortex" {
+		return fmt.Errorf(".mcp.json: no server that starts gortex: %v", servers)
+	}
+	ctx, cancel := context.WithTimeout(ctx, time.Minute)
+	defer cancel()
+	session, err := client.NewStdioMCPClientWithOptions(filepath.Join(bin, "gortex"), env, server.Args,
+		transport.WithCommandFunc(func(ctx context.Context, name string, env, args []string) (*exec.Cmd, error) {
+			cmd := exec.CommandContext(ctx, name, args...)
+			cmd.Dir, cmd.Env = workspace, env
+			return cmd, nil
+		}))
+	if err != nil {
+		return fmt.Errorf("MCP server: %w", err)
+	}
+	defer session.Close()
+	hello := mcp.InitializeRequest{}
+	hello.Params.ProtocolVersion = mcp.LATEST_PROTOCOL_VERSION
+	hello.Params.ClientInfo = mcp.Implementation{Name: "plugin-eval-check", Version: "1"}
+	if _, err := session.Initialize(ctx, hello); err != nil {
+		return fmt.Errorf("MCP server: %w", err)
+	}
+	call := mcp.CallToolRequest{}
+	call.Params.Name = "relations"
+	call.Params.Arguments = map[string]any{
+		"operation": "callers", "target": map[string]any{"symbol": quoteTotalID}, "format": "json",
+	}
+	answer, err := session.CallTool(ctx, call)
+	if err != nil {
+		return fmt.Errorf("MCP server: relations: %w", err)
+	}
+	if len(answer.Content) == 0 {
+		return errors.New("MCP server: relations: empty answer")
+	}
+	text, _ := answer.Content[0].(mcp.TextContent)
+	return checkCallers([]byte(text.Text))
+}
+
+func readJSON(path string, into any) error {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return err
+	}
+	if err := json.Unmarshal(data, into); err != nil {
+		return fmt.Errorf("%s: %w", filepath.Base(path), err)
+	}
+	return nil
 }
 
 // checkCallers compares the direct callers in the server's answer with the
@@ -263,11 +372,16 @@ func evalArgs(opts options, plugin, out string) []string {
 	for _, tool := range allowedTools {
 		args = append(args, toolPrefix+tool)
 	}
+	// Without it the traces are gone before setupProblem can read them.
+	if !slices.Contains(opts.extra, keepTemp) {
+		args = append(args, keepTemp)
+	}
 	return append(args, opts.extra...)
 }
 
-// result holds the documented fields of aggregate-result.json that the summary
-// needs: https://code.claude.com/docs/en/plugin-evals#json-result
+// result holds the fields of aggregate-result.json that the summary needs. All
+// but tracePath are documented:
+// https://code.claude.com/docs/en/plugin-evals#json-result
 type result struct {
 	Partial       bool    `json:"partial"`
 	PartialReason string  `json:"partialReason"`
@@ -291,6 +405,113 @@ type evalRun struct {
 	Aborted *struct {
 		Reason string `json:"reason"`
 	} `json:"aborted"`
+	TracePath string `json:"tracePath"`
+}
+
+// traces lists the trace files of every run.
+func (r result) traces() []string {
+	var paths []string
+	for _, c := range r.Cases {
+		for _, run := range slices.Concat(c.Arms.With, c.Arms.Without) {
+			if run.TracePath != "" {
+				paths = append(paths, run.TracePath)
+			}
+		}
+	}
+	return paths
+}
+
+// setupProblems returns why runs with the plugin did not show a working graph.
+func setupProblems(runs []evalRun) []string {
+	var problems []string
+	for _, run := range runs {
+		trace, err := os.ReadFile(run.TracePath)
+		if err != nil {
+			problems = append(problems, fmt.Sprintf("no trace to check: %v", err))
+		} else if problem := setupProblem(trace); problem != "" {
+			problems = append(problems, problem)
+		}
+	}
+	return problems
+}
+
+// setupProblem reads the trace of a run with the plugin and says why Gortex was
+// not usable in it, or returns "". Such a run says nothing about routing: the
+// hooks stand down and Claude rightly works without the graph. The hook must
+// have reported a working graph; a trace that does not show one is a problem.
+func setupProblem(trace []byte) string {
+	hook := "the trace has no SessionStart hook"
+	calls := map[string]bool{}
+	for line := range bytes.Lines(trace) {
+		var event struct {
+			Type      string `json:"type"`
+			Subtype   string `json:"subtype"`
+			HookEvent string `json:"hook_event"`
+			Output    string `json:"output"`
+			Message   struct {
+				Content json.RawMessage `json:"content"`
+			} `json:"message"`
+		}
+		if err := json.Unmarshal(line, &event); err != nil {
+			return fmt.Sprintf("unreadable trace: %v", err)
+		}
+		if event.Subtype == "hook_response" && event.HookEvent == "SessionStart" {
+			if hook = hookProblem(event.Output); hook != "" {
+				return hook
+			}
+		}
+		var blocks []struct {
+			Type      string          `json:"type"`
+			ID        string          `json:"id"`
+			Name      string          `json:"name"`
+			ToolUseID string          `json:"tool_use_id"`
+			IsError   bool            `json:"is_error"`
+			Content   json.RawMessage `json:"content"`
+		}
+		if json.Unmarshal(event.Message.Content, &blocks) != nil {
+			continue // no message, or one that is plain text
+		}
+		for _, block := range blocks {
+			if block.Type == "tool_use" && strings.HasPrefix(block.Name, toolPrefix) {
+				calls[block.ID] = true
+			}
+			if !block.IsError || !calls[block.ToolUseID] {
+				continue
+			}
+			for _, lost := range []string{"repository not tracked", "Gortex daemon is unavailable"} {
+				if bytes.Contains(block.Content, []byte(lost)) {
+					return "a graph call failed: " + lost
+				}
+			}
+		}
+	}
+	return hook
+}
+
+// hookProblem says why the SessionStart hook's answer does not report a ready
+// graph that tracks the fixture, or returns "".
+func hookProblem(output string) string {
+	var answer struct {
+		HookSpecificOutput struct {
+			AdditionalContext string `json:"additionalContext"`
+		} `json:"hookSpecificOutput"`
+	}
+	if err := json.Unmarshal([]byte(output), &answer); err != nil {
+		return fmt.Sprintf("the SessionStart hook gave no JSON: %v", err)
+	}
+	context := answer.HookSpecificOutput.AdditionalContext
+	for _, want := range []string{"Gortex daemon ready", "is tracked** as repo `orders`", "Enforcement is active"} {
+		if !strings.Contains(context, want) {
+			// The line after the heading states what the hook found.
+			_, found, _ := strings.Cut(context, "\n\n")
+			found, _, _ = strings.Cut(found, "\n")
+			if runes := []rune(found); len(runes) > 120 {
+				found = string(runes[:120]) + "…"
+			}
+			return fmt.Sprintf("the SessionStart hook does not report %q; it says %q", want, found)
+		}
+	}
+	return ""
 }
 
 // runErrors returns why runs ended abnormally.
@@ -308,19 +529,20 @@ func runErrors(runs []evalRun) []string {
 }
 
 // summarize prints one line per case. `claude plugin eval` scores a run that
-// ended on an error as 0, which reads like a plugin that did not work, so a
-// case with such a run is "not scored" here, never a failure. It returns an
-// error unless every case passed.
-func summarize(w io.Writer, data []byte, threshold float64) error {
-	var res result
-	if err := json.Unmarshal(data, &res); err != nil {
-		return fmt.Errorf("aggregate-result.json: %w", err)
-	}
+// ended on an error as 0, and grades one without a working graph like any
+// other. Both read like a plugin that did not work, so a case with such a run
+// is "not scored" here, never a pass or a failure. It returns an error unless
+// every case passed.
+func summarize(w io.Writer, res result, threshold float64) error {
 	var passed, failed, notScored int
 	fmt.Fprintf(w, "\n%-24s %6s %6s %6s  %s\n", "CASE", "WITH", "W/OUT", "DELTA", "RESULT")
 	for _, c := range res.Cases {
 		with, without, delta, verdict := "-", "-", "-", ""
 		reasons := runErrors(c.Arms.With)
+		var setup []string
+		if len(reasons) == 0 {
+			setup = setupProblems(c.Arms.With)
+		}
 		switch {
 		case len(reasons) > 0:
 			notScored++
@@ -328,6 +550,9 @@ func summarize(w io.Writer, data []byte, threshold float64) error {
 		case c.Aggregates.Score == nil || len(c.Arms.With) == 0:
 			notScored++
 			verdict = "not scored: no completed run"
+		case len(setup) > 0:
+			notScored++
+			verdict = fmt.Sprintf("not scored: setup: %d of %d runs did not show a working graph, first: %s", len(setup), len(c.Arms.With), setup[0])
 		default:
 			score := *c.Aggregates.Score
 			with = fmt.Sprintf("%.2f", score)
@@ -355,18 +580,42 @@ func summarize(w io.Writer, data []byte, threshold float64) error {
 	return nil
 }
 
-// stopDaemons stops daemons that are still up. Each run has its own home and
-// so its own daemon. A daemon exits when that home is deleted, but an
-// interrupted run can leave one behind. They all run the binary in bin, a path
-// nothing else uses.
+// removeRuns deletes the run directories that --keep-temp left in parent. Claude
+// Code names them e-XXXXXX and seals the part the plugin wrote (mode 000).
+// Anything that does not look like one stays.
+func removeRuns(traces []string, parent string) error {
+	var errs []error
+	for _, trace := range traces {
+		dir, ok := strings.CutSuffix(trace, filepath.Join(string(filepath.Separator), "out", "trace.jsonl"))
+		info, err := os.Lstat(dir)
+		if !ok || err != nil || !info.IsDir() || filepath.Dir(dir) != parent || !strings.HasPrefix(filepath.Base(dir), "e-") {
+			errs = append(errs, fmt.Errorf("left in place, not a run directory: %s", trace))
+			continue
+		}
+		// RemoveAll reports what these could not open up.
+		_ = os.Chmod(dir, 0o700)
+		_ = os.Chmod(filepath.Join(dir, "sealed"), 0o700)
+		errs = append(errs, os.RemoveAll(dir))
+	}
+	return errors.Join(errs...)
+}
+
+// stopDaemons stops daemons that are still up and waits for them to exit, so
+// that none writes into a directory being deleted. Each run has its own home
+// and so its own daemon. They all run the binary in bin, a path nothing else
+// uses.
 func stopDaemons(bin string) error {
-	out, err := exec.Command("pkill", "-f", filepath.Join(bin, "gortex")).CombinedOutput()
-	var exit *exec.ExitError
-	if errors.As(err, &exit) && exit.ExitCode() == 1 {
-		return nil // nothing matched
+	pattern := filepath.Join(bin, "gortex")
+	for range 50 {
+		out, err := exec.Command("pkill", "-f", pattern).CombinedOutput()
+		var exit *exec.ExitError
+		if errors.As(err, &exit) && exit.ExitCode() == 1 {
+			return nil // nothing matched
+		}
+		if err != nil {
+			return fmt.Errorf("stop daemons: %w: %s", err, bytes.TrimSpace(out))
+		}
+		time.Sleep(100 * time.Millisecond)
 	}
-	if err != nil {
-		return fmt.Errorf("stop daemons: %w: %s", err, bytes.TrimSpace(out))
-	}
-	return nil
+	return errors.New("stop daemons: still running after 5 s")
 }
