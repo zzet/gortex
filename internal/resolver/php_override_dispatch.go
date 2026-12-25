@@ -181,7 +181,7 @@ func (r *Resolver) resolvePHPOverrideDispatchCandidates(candidates overrideDispa
 			if j.edge.Confidence < phpDispatchConfidence {
 				j.edge.Confidence = phpDispatchConfidence
 			}
-			delete(phpEnsureMeta(j.edge), "guard_reverted")
+			clearOpenMarks(j.edge)
 			if edgeReceiverType(j.edge) != "" {
 				phpEnsureMeta(j.edge)["dispatch"] = "receiver"
 			} else {
@@ -197,7 +197,7 @@ func (r *Resolver) resolvePHPOverrideDispatchCandidates(candidates overrideDispa
 		j.edge.To = j.base.ID
 		j.edge.Origin = graph.OriginASTInferred
 		j.edge.Confidence = phpDispatchConfidence
-		delete(phpEnsureMeta(j.edge), "guard_reverted")
+		clearOpenMarks(j.edge)
 		phpEnsureMeta(j.edge)["dispatch"] = "override"
 		if !r.applyReindexEdges([]graph.EdgeReindex{{Edge: j.edge, OldTo: oldTo}}) {
 			break

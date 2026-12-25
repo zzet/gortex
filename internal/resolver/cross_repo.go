@@ -2153,9 +2153,9 @@ func (cr *CrossRepoResolver) resolveEdge(e *graph.Edge, stats *CrossRepoStats, b
 			graph.ClearReplacedTarget(e)
 		}
 		if !graph.IsUnresolvedTarget(e.To) && e.Meta != nil {
-			if _, has := e.Meta["guard_reverted"]; has {
+			if _, has := e.Meta["guard_reverted"]; has || graph.LostTargetOf(e).ID != "" {
 				e.Meta = maps.Clone(e.Meta)
-				delete(e.Meta, "guard_reverted")
+				clearOpenMarks(e)
 			}
 		}
 		*batch = append(*batch, graph.EdgeReindex{Edge: e, OldTo: oldTo})
