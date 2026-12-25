@@ -58,10 +58,13 @@ func (s *Server) attachRelatedToolsCue(ctx context.Context, sg *query.SubGraph, 
 	if n < minImplementors {
 		return
 	}
+	const cue = "find_implementations"
 	sess := s.sessionFor(ctx)
-	if sess == nil || !sess.markCueOnce("find_implementations") {
+	if sess == nil || sess.cueEmitted(cue) {
 		return
 	}
+	// A discarded attempt must not spend the session's one cue.
+	afterFreshSymbolAcceptance(ctx, func() { sess.markCueOnce(cue) })
 	sg.RelatedTools = fmt.Sprintf(
 		"target has %d implementations/overrides; find_implementations lists the concrete ones dispatch reaches",
 		n)

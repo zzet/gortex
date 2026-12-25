@@ -9,6 +9,20 @@ import (
 	"github.com/zzet/gortex/internal/pathkey"
 )
 
+// A usage read binds every pending file of its checkout, so any of them can be
+// saved again while the query runs. The finished answer is then refused and
+// nothing was served: the remaining attempt starts from the original request
+// and selects every owner afresh, whatever replaced the old one. It needs an
+// open projection window. After that its binding would leave the pending files
+// out, and a second answer could be older than the refused one.
+func (s *Server) retryAfterLateUsageProjectionChange(ctx context.Context, req mcplib.CallToolRequest) bool {
+	if !s.ordinaryRelationRead(ctx, req) {
+		return false
+	}
+	deadline, ok := ctx.Value(projectedSourceDeadlineKey{}).(time.Time)
+	return ok && time.Now().Before(deadline)
+}
+
 // A late native event is not proof that the selected bytes changed or stayed
 // equal. A file read (summary or uncompressed editing context) may earn the
 // existing second attempt by checking the exact same current version itself,
@@ -23,6 +37,9 @@ func (s *Server) retryAfterLateFileReadProjectionChange(ctx context.Context, req
 		return false
 	}
 	legacy, known := s.legacyToolName(&req)
+	if known && legacy == "find_usages" {
+		return s.retryAfterLateUsageProjectionChange(ctx, req)
+	}
 	if !known || !s.metadataReadRetryScope(req) {
 		return false
 	}
