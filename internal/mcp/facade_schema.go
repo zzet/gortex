@@ -22,7 +22,7 @@ func publishRequestFreshnessControls(spec facadeOperationSpec) bool {
 	if spec.Legacy == changeToolName {
 		return false
 	}
-	return !(spec.Facade == "session" && (spec.Operation == "subscribe" || spec.Operation == "unsubscribe"))
+	return spec.Facade != "session" || (spec.Operation != "subscribe" && spec.Operation != "unsubscribe")
 }
 
 // publishCapabilityRequestFreshnessSchema adds the request-level freshness
