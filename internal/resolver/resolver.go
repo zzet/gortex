@@ -7268,11 +7268,14 @@ func (r *Resolver) resolveFieldRef(e *graph.Edge, fieldName string, stats *Resol
 	// A sparse layer carries only its change set and context, so a second
 	// same-folder field may live only in the layer below. Count it before
 	// accepting the one candidate this pass read; the same declaration seen
-	// in both layers counts once. When the batched lookup did not cover this
-	// pass (name cap, read failure, or no prefetch), treat the count as
-	// ambiguous so an unknown-receiver read stays unresolved instead of
-	// binding the one candidate the pass happened to carry.
-	if local != nil && goFields <= 1 && r.lowerLayerFields != nil {
+	// in both layers counts once. Only Go fields use this fallback: when the
+	// pass has no Go field candidate (goFields == 0), the folder's only field
+	// belongs to another language and binds as before. When the batched lookup
+	// did not cover this pass (name cap, read failure, or no prefetch), treat
+	// the Go candidate as ambiguous so an unknown-receiver read stays
+	// unresolved instead of binding the one candidate the pass happened to
+	// carry.
+	if local != nil && goFields == 1 && r.lowerLayerFields != nil {
 		below, available := r.lowerLayerGoFields(r.callerRepoPrefix(e), fieldName)
 		if !available {
 			goFields = 2

@@ -472,6 +472,12 @@ type BuildReport struct {
 	// ClosureDeclaredCapSource, not this field.
 	ClosureCapSource string
 
+	// LayerFieldLookupCapHit reports that the sparse pass needed more distinct
+	// Go field read/write names than its layer-below lookup cap allowed. The
+	// lookup was skipped, so single-candidate same-directory field fallbacks
+	// stayed unresolved where a clean index would bind them.
+	LayerFieldLookupCapHit bool
+
 	// MissingExtendedConfigs are the configs the build's tree lacks although
 	// the tsconfig or jsconfig its JS/TS files use extends them. Aliases they
 	// declare did not resolve, so local resolution and incoming edges are
@@ -1316,6 +1322,9 @@ func (b *SparseGenerationBuilder) runPass(
 	result, err := idx.IndexCtx(ctx, req.RootPath)
 	if err != nil {
 		return contextSeparation{}, fmt.Errorf("indexer: index generation payload: %w", err)
+	}
+	if idx.resolver != nil {
+		report.LayerFieldLookupCapHit = idx.resolver.LayerFieldLookupCapHit()
 	}
 	report.MissingExtendedConfigs = idx.missingParentsOf(plan)
 	if missing := report.MissingExtendedConfigs; len(missing) > 0 && b.Logger != nil {

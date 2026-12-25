@@ -55,6 +55,7 @@ func TestLowerLayerFieldNodesBatchesRepoScopedDeclarations(t *testing.T) {
 		{ID: "repo/p/other.go::Other.ID", Name: "ID", Kind: graph.KindField, FilePath: "repo/p/other.go", RepoPrefix: "repo"},
 		{ID: "repo/p/notfield.go::ID", Name: "ID", Kind: graph.KindFunction, FilePath: "repo/p/notfield.go", RepoPrefix: "repo"},
 		{ID: "external::go:flag::Flag.ID", Name: "ID", Kind: graph.KindField, FilePath: "external::go:flag", RepoPrefix: "repo"},
+		{ID: "external::go:flag.go::Flag.ID", Name: "ID", Kind: graph.KindField, FilePath: "external::go:flag.go", RepoPrefix: "repo"},
 		{ID: "repo/p/other.ts::Other.ID", Name: "ID", Kind: graph.KindField, FilePath: "repo/p/other.ts", RepoPrefix: "repo"},
 	}}
 	out, err := lowerLayerFieldNodes(ctx, commitLayerBase{Reader: reader}, "repo", []string{"ID", "Name"})

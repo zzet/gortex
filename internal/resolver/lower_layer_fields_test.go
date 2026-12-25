@@ -119,6 +119,8 @@ func TestResolveFieldRefLowerLayerPrefetchBatchesDistinctNames(t *testing.T) {
 		{From: caller.ID, To: "unresolved::*.Name", Kind: graph.EdgeWrites, FilePath: caller.FilePath},
 		{From: caller.ID, To: "unresolved::*.Ignored", Kind: graph.EdgeCalls, FilePath: caller.FilePath},
 		{From: caller.ID, To: "unresolved::import::IgnoredImport", Kind: graph.EdgeReads, FilePath: caller.FilePath},
+		{From: caller.ID, To: "unresolved::*.IgnoredCSharp", Kind: graph.EdgeReads, FilePath: "src/use.cs"},
+		{From: caller.ID, To: "unresolved::*.IgnoredPHP", Kind: graph.EdgeWrites, FilePath: "src/use.php"},
 	} {
 		g.AddEdge(edge)
 	}
@@ -158,10 +160,57 @@ func TestResolveFieldRefLowerLayerLookupFailureStaysUnresolved(t *testing.T) {
 		return nil, errors.New("layer below unavailable")
 	}, nil)
 	r.prefetchLowerLayerFields(context.Background())
+	if r.LayerFieldLookupCapHit() {
+		t.Fatal("failed lookup reported a cap hit")
+	}
 	edge := &graph.Edge{From: caller.ID, To: "unresolved::*.ID", Kind: graph.EdgeReads, FilePath: caller.FilePath}
 	stats := &ResolveStats{}
 	if !r.resolveFieldRef(edge, "ID", stats) || edge.To != "unresolved::*.ID" || stats.Unresolved != 1 || stats.Resolved != 0 {
 		t.Fatalf("failed lookup = target %q stats %+v, want unresolved and counted", edge.To, stats)
+	}
+}
+
+func TestResolveFieldRefLowerLayerNonGoFieldBindsOnFailedLookup(t *testing.T) {
+	local := &graph.Node{
+		ID: "src/one.cs::One.ID", Name: "ID", Kind: graph.KindField,
+		FilePath: "src/one.cs", Language: "csharp", Meta: map[string]any{"receiver": "One"},
+	}
+	caller := &graph.Node{ID: "src/use.cs::caller", Name: "caller", Kind: graph.KindFunction, FilePath: "src/use.cs", Language: "csharp"}
+	goCaller := &graph.Node{ID: "src/use.go::caller", Name: "caller", Kind: graph.KindFunction, FilePath: "src/use.go", Language: "go"}
+	g := graph.New()
+	g.AddBatch([]*graph.Node{local, caller, goCaller}, nil)
+	g.AddEdge(&graph.Edge{From: goCaller.ID, To: "unresolved::*.GoName", Kind: graph.EdgeReads, FilePath: goCaller.FilePath})
+	r := New(g)
+	lookupCalls := 0
+	r.SetLowerLayerFieldLookup("", func(context.Context, []string) (map[string][]*graph.Node, error) {
+		lookupCalls++
+		return nil, errors.New("layer below unavailable")
+	}, nil)
+	r.prefetchLowerLayerFields(context.Background())
+	if lookupCalls != 1 {
+		t.Fatalf("failed prefetch lookup calls = %d, want 1", lookupCalls)
+	}
+	edge := &graph.Edge{From: caller.ID, To: "unresolved::*.ID", Kind: graph.EdgeReads, FilePath: caller.FilePath}
+	stats := &ResolveStats{}
+	if !r.resolveFieldRef(edge, "ID", stats) || edge.To != local.ID || edge.Confidence != 0.6 || stats.Resolved != 1 || stats.Unresolved != 0 {
+		t.Fatalf("non-Go fallback = target %q confidence %v stats %+v, want %s at 0.6", edge.To, edge.Confidence, stats, local.ID)
+	}
+}
+
+func TestCollectLowerLayerFieldNamesSkipsNonGoEdges(t *testing.T) {
+	caller := &graph.Node{ID: "src/use.cs::caller", Name: "caller", Kind: graph.KindFunction, FilePath: "src/use.cs", Language: "csharp"}
+	g := graph.New()
+	g.AddBatch([]*graph.Node{caller}, nil)
+	for _, edge := range []*graph.Edge{
+		{From: caller.ID, To: "unresolved::*.IgnoredCS", Kind: graph.EdgeReads, FilePath: "src/use.cs"},
+		{From: caller.ID, To: "unresolved::*.IgnoredPHP", Kind: graph.EdgeWrites, FilePath: "src/use.php"},
+		{From: caller.ID, To: "unresolved::*.ID", Kind: graph.EdgeReads, FilePath: "src/use.go"},
+	} {
+		g.AddEdge(edge)
+	}
+	names, ok := collectLowerLayerFieldNames(g, 1)
+	if !ok || !reflect.DeepEqual(names, []string{"ID"}) {
+		t.Fatalf("collected names = %v ok=%v, want [ID] true", names, ok)
 	}
 }
 
@@ -186,10 +235,22 @@ func TestResolveFieldRefLowerLayerPrefetchCapStaysUnresolved(t *testing.T) {
 	if calls != 0 {
 		t.Fatalf("capped prefetch lookup calls = %d, want 0", calls)
 	}
+	if !r.LayerFieldLookupCapHit() {
+		t.Fatal("capped prefetch did not report a cap hit")
+	}
 	edge := &graph.Edge{From: caller.ID, To: "unresolved::*.A", Kind: graph.EdgeReads, FilePath: caller.FilePath}
 	stats := &ResolveStats{}
 	if !r.resolveFieldRef(edge, "A", stats) || edge.To != "unresolved::*.A" || stats.Unresolved != 1 || stats.Resolved != 0 {
 		t.Fatalf("capped prefetch = target %q stats %+v, want unresolved and counted", edge.To, stats)
+	}
+	r.prefetchLowerLayerFieldsWithLimit(context.Background(), 2)
+	if calls != 1 || r.LayerFieldLookupCapHit() {
+		t.Fatalf("uncapped prefetch calls=%d cap_hit=%v, want 1 and false", calls, r.LayerFieldLookupCapHit())
+	}
+	edge = &graph.Edge{From: caller.ID, To: "unresolved::*.A", Kind: graph.EdgeReads, FilePath: caller.FilePath}
+	stats = &ResolveStats{}
+	if !r.resolveFieldRef(edge, "A", stats) || edge.To != local.ID || edge.Confidence != 0.6 || stats.Resolved != 1 {
+		t.Fatalf("uncapped prefetch = target %q confidence %v stats %+v, want %s at 0.6", edge.To, edge.Confidence, stats, local.ID)
 	}
 }
 
@@ -202,6 +263,9 @@ func TestResolveFieldRefLowerLayerSkipsNonRepoAndAttributedRows(t *testing.T) {
 	caller := &graph.Node{ID: "use.go::caller", Name: "caller", Kind: graph.KindFunction, FilePath: "use.go", Language: "go"}
 	nonRepoRows := []*graph.Node{
 		lightField("external::go:flag::Flag.ID", "external::go:flag"),
+		// This path passes the .go suffix check; only the repository-source
+		// check drops it.
+		lightField("external::go:flag.go::Flag.ID", "external::go:flag.go"),
 		lightField("stdlib::fmt::ID", "fmt.go"),
 		lightField("dep::example.com/x::ID", "dep.go"),
 		lightField("external-call::npm:x", "call.go"),

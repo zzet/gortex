@@ -10,10 +10,12 @@ import (
 	"github.com/zzet/gortex/internal/graph"
 )
 
-// lowerLayerFieldPrefetchCap bounds the distinct field names one pass reads
-// from the layer below. Past the cap the lookup is unavailable: a read that
-// would otherwise bind its one visible field stays unresolved instead.
-const lowerLayerFieldPrefetchCap = 4096
+// lowerLayerFieldPrefetchCap bounds the distinct Go field names one pass reads
+// from the layer below. Past the cap the lookup is unavailable: a Go read that
+// would otherwise bind its one visible field stays unresolved instead. The
+// store reads names in 5000-name chunks, so this ceiling allows about 27
+// chunked seeks while still bounding a pathological pass.
+const lowerLayerFieldPrefetchCap = 1 << 17
 
 // lowerLayerFieldState answers the same-directory Go field ambiguity check
 // against the layer beneath a sparse layer build.
@@ -40,6 +42,7 @@ type lowerLayerFieldState struct {
 
 	ready  bool
 	byName map[string][]*graph.Node
+	capHit bool
 }
 
 // SetLowerLayerFieldLookup installs the layer beneath a layer build's field
@@ -74,8 +77,10 @@ func (r *Resolver) prefetchLowerLayerFieldsWithLimit(ctx context.Context, limit 
 	}
 	state.ready = false
 	state.byName = nil
+	state.capHit = false
 	names, ok := collectLowerLayerFieldNames(r.graph, limit)
 	if !ok {
+		state.capHit = true
 		r.logger.Warn("resolver: lower-layer field lookup skipped at name cap; field fallback stays unresolved",
 			zap.Int("cap", limit))
 		return
@@ -99,10 +104,19 @@ func (r *Resolver) prefetchLowerLayerFieldsWithLimit(ctx context.Context, limit 
 	state.ready = true
 }
 
+// LayerFieldLookupCapHit reports whether the last lower-layer field prefetch
+// was skipped because the pass exceeded lowerLayerFieldPrefetchCap. The build
+// report records this so a layer built without its single-candidate field
+// fallbacks can be told apart from one that consulted the layer below.
+func (r *Resolver) LayerFieldLookupCapHit() bool {
+	return r.lowerLayerFields != nil && r.lowerLayerFields.capHit
+}
+
 // collectLowerLayerFieldNames reads the member names of the pass's unresolved
-// field reads and writes. It walks the graph's unresolved identity projection
-// where available so it never decodes the full pending edge corpus. On cap
-// overflow it returns ok=false and the caller leaves the lookup unavailable.
+// Go field reads and writes, skipping edges from files that are not Go. It
+// walks the graph's unresolved identity projection where available so it never
+// decodes the full pending edge corpus. On cap overflow it returns ok=false and
+// the caller leaves the lookup unavailable.
 func collectLowerLayerFieldNames(store graph.Store, limit int) ([]string, bool) {
 	if store == nil {
 		return nil, true
@@ -110,8 +124,8 @@ func collectLowerLayerFieldNames(store graph.Store, limit int) ([]string, bool) 
 	seen := make(map[string]struct{})
 	names := make([]string, 0, 64)
 	overCap := false
-	add := func(kind graph.EdgeKind, to string) bool {
-		if kind != graph.EdgeReads && kind != graph.EdgeWrites {
+	add := func(kind graph.EdgeKind, to, filePath string) bool {
+		if kind != graph.EdgeReads && kind != graph.EdgeWrites || !strings.HasSuffix(filePath, ".go") {
 			return true
 		}
 		target := graph.UnresolvedName(to)
@@ -138,7 +152,7 @@ func collectLowerLayerFieldNames(store graph.Store, limit int) ([]string, bool) 
 			[]graph.EdgeKind{graph.EdgeReads, graph.EdgeWrites}, 1024,
 			func(batch []graph.EdgeIdentity) bool {
 				for _, e := range batch {
-					if !add(e.Kind, e.To) {
+					if !add(e.Kind, e.To, e.FilePath) {
 						return false
 					}
 				}
@@ -150,7 +164,7 @@ func collectLowerLayerFieldNames(store graph.Store, limit int) ([]string, bool) 
 			if e == nil {
 				continue
 			}
-			if !add(e.Kind, e.To) {
+			if !add(e.Kind, e.To, e.FilePath) {
 				break
 			}
 		}
