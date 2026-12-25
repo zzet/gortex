@@ -989,6 +989,29 @@ type User struct{}
 	}
 }
 
+func TestGoExtractor_SpecialImportAliases(t *testing.T) {
+	result, err := NewGoExtractor().Extract("x.go", []byte(`package x
+import (
+ . "example.com/dotpkg"
+ _ "example.com/blankpkg"
+)
+func f() { dotpkg.F(); blankpkg.G() }
+`))
+	require.NoError(t, err)
+	imports := nodesOfKind(result.Nodes, graph.KindImport)
+	require.Len(t, imports, 2)
+	aliases := map[string]any{}
+	for _, n := range imports {
+		aliases[n.Name] = n.Meta["alias"]
+	}
+	assert.Equal(t, map[string]any{"dotpkg": ".", "blankpkg": "_"}, aliases)
+	calls := edgesOfKind(result.Edges, graph.EdgeCalls)
+	require.Len(t, calls, 2)
+	for _, edge := range calls {
+		assert.NotContains(t, edge.To, "extern::")
+	}
+}
+
 func TestGoExtractor_ImportNodes(t *testing.T) {
 	src := []byte(`package x
 

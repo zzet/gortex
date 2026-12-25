@@ -77,7 +77,7 @@ func goConfigMethod(receiver, method string) (source, op string, ok bool) {
 // viper method but the receiver is an unrelated domain type (e.g.
 // `req.GetString("query")` against an mcp.CallToolRequest in a file
 // that has nothing to do with viper).
-func goConfigSourceImported(source string, imports map[string]string) bool {
+func goConfigSourceImported(source string, imports []string) bool {
 	switch source {
 	case "viper":
 		for _, path := range imports {

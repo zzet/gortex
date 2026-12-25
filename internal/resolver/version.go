@@ -117,7 +117,17 @@ import (
 // nearest class it derives from, before any other candidate.
 // A call on an object waits for rebinding under the form the parser recorded,
 // so after a save it binds again the way a fresh index binds it.
-const ResolutionSemanticsVersion = 30
+// A Python call on a value of a built-in type never binds to a method of the
+// project.
+// A Go selector used as a value binds only to a declaration of its own package or
+// of one the file imports, and other repositories don't decide what is unique.
+// Bare Go calls distinguish same-folder package clauses (such as foo and
+// foo_test), confirming unique own-package calls as ast_resolved.
+// A relative Python import binds to its file also on a save and in a repository
+// with a prefix.
+// A Python call to a module function declared with `@overload` stubs binds to
+// the one implementation in that file.
+const ResolutionSemanticsVersion = 31
 
 // resolverVersionDomain versions the ENCODING below, not the contract. Two
 // fingerprints that disagree about how the preimage is rendered must not be

@@ -2,6 +2,7 @@ package indexer
 
 import (
 	"context"
+	"path"
 	"sort"
 	"strings"
 
@@ -55,13 +56,25 @@ var knownExecSchemes = map[string]bool{
 // against the exec tables. The resolver may leave a call unresolved
 // (unresolved::exec.Command), resolve it onto a fully-qualified external
 // node ID (stdlib::os/exec::Command, optionally <repo>::-prefixed), or
-// keep a Rust-style path spelling (Command::new). Returning both the
-// as-written form and the collapsed pkg.Symbol form lets one matcher
-// cover all of them — so Go os/exec calls (the common case) produce an
-// executes_process edge whether or not the import resolved.
+// keep a Rust-style path spelling (Command::new). The Go type checker
+// moves the calls it confirms onto a node ID of its own
+// (ext::go:os/exec::Command). Returning both the as-written form and the
+// collapsed pkg.Symbol form lets one matcher cover all of them — so Go
+// os/exec calls (the common case) produce an executes_process edge
+// whether or not the import resolved.
 func execCalleeCandidates(to string) []string {
 	to = strings.TrimPrefix(to, "unresolved::")
 	cands := []string{to}
+	if target, ok := strings.CutPrefix(to, goExternalSymbolPrefix); ok {
+		// The type checker names the exact package, so the exec package of
+		// another module is not taken for os/exec.
+		pkg, sym, _ := strings.Cut(target, "::")
+		switch pkg {
+		case "os/exec", "os", "syscall":
+			cands = append(cands, path.Base(pkg)+"."+sym)
+		}
+		return cands
+	}
 	segs := strings.Split(to, "::")
 	for i, s := range segs {
 		if !knownExecSchemes[s] {

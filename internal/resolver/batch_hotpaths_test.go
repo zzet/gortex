@@ -127,6 +127,37 @@ func (s *resolverBatchCountingStore) nodeIDBatchesContaining(ids ...string) int 
 	return batches
 }
 
+func TestGoImportsReadOncePerPass(t *testing.T) {
+	const file = "repo/pkg/x_test.go"
+	const id = file + "::import::example.com/repo/pkg"
+	g := graph.New()
+	g.AddBatch([]*graph.Node{
+		{ID: file, Kind: graph.KindFile, FilePath: file, RepoPrefix: "repo"},
+		{ID: id, Kind: graph.KindImport, FilePath: file, Meta: map[string]any{"path": "example.com/repo/pkg", "alias": "."}},
+	}, []*graph.Edge{
+		{From: file, To: id, Kind: graph.EdgeContains, FilePath: file, Line: 2},
+		{From: file, To: file + "::notAnImport", Kind: graph.EdgeContains, FilePath: file, Line: 9},
+	})
+	store := &resolverBatchCountingStore{Store: g}
+	r := New(store)
+	r.SetGoModules(map[string]string{"repo": "example.com/repo"})
+	for pass := 1; pass <= 2; pass++ {
+		indexes := newResolveAllPassIndexes(r)
+		for range 4 {
+			if !r.goFileDotImportsDir(file, "repo/pkg") || !r.goFileExplicitlyImportsDir(file, "repo/pkg") || r.goFileDotImportsDir(file, "repo/other") {
+				t.Fatal("wrong import match")
+			}
+		}
+		indexes.close()
+		if len(store.getNodesByIDRequests) != pass || len(store.getNodesByIDRequests[pass-1]) != 2 {
+			t.Fatalf("batch should contain just the file and import: %v", store.getNodesByIDRequests)
+		}
+		if store.getOutEdgesCalls != pass || store.getNodesByIDsCalls != pass || store.getNodeCalls != 0 {
+			t.Fatalf("pass %d: out=%d batches=%d point=%d", pass, store.getOutEdgesCalls, store.getNodesByIDsCalls, store.getNodeCalls)
+		}
+	}
+}
+
 func TestPrepareReusesPageSourceHydration(t *testing.T) {
 	g := graph.New()
 	nodes := []*graph.Node{

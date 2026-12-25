@@ -179,8 +179,13 @@ func recordReuseEdge(reuse map[reuseKey]*reuseVal, e *graph.Edge, target *graph.
 	var semMeta map[string]any
 	if includeSemanticMeta {
 		semMeta = reuseSemanticMeta(e)
+	} else if strings.HasSuffix(e.FilePath, ".go") && (e.Meta["go_selector"] != nil || e.Meta["go_import"] != nil) {
+		semMeta = reuseSemanticMeta(e)
+		for _, key := range reuseSemanticMetaKeys {
+			delete(semMeta, key)
+		}
 	}
-	k := reuseKey{from: e.From, kind: e.Kind, recv: edgeReceiverType(e), qualifier: edgeBindingQualifier(e).reuseKey(), name: target.Name}
+	k := reuseKey{from: e.From, kind: e.Kind, recv: edgeReceiverType(e), qualifier: edgeBindingQualifier(e).reuseKey(), name: reuseTargetName(e, target)}
 	if !reusableResolvedEdge(e) {
 		poisonReuse(reuse, k) // a bound call shares the key -> never reuse
 	} else if cur, seen := reuse[k]; seen {
@@ -250,6 +255,20 @@ func recordReuseEdge(reuse map[reuseKey]*reuseVal, e *graph.Edge, target *graph.
 		to: e.To, confidence: e.Confidence, confLabel: e.ConfidenceLabel,
 		origin: e.Origin, tier: e.Tier, semanticMeta: semMeta,
 	}
+}
+
+// reuseTargetName is the name a fresh edge must carry to take e's binding
+// (reuseIdentifier): the target's, or, for a Python import that leads to a file,
+// the stem a relative import of that file has.
+func reuseTargetName(e *graph.Edge, target *graph.Node) string {
+	if e.Kind != graph.EdgeImports || target.Kind != graph.KindFile {
+		return target.Name
+	}
+	stem, ok := strings.CutSuffix(target.ID, ".py")
+	if !ok {
+		return target.Name
+	}
+	return "pyrel::" + strings.TrimSuffix(stem, "/__init__")
 }
 
 // reuseBindDiffers reports an edge whose bind a key's captured value cannot
@@ -338,10 +357,22 @@ func lookupReuseVal(reuse map[reuseKey]*reuseVal, e *graph.Edge) *reuseVal {
 		return nil
 	}
 	v := reuse[reuseKey{from: e.From, kind: e.Kind, recv: recv, qualifier: edgeBindingQualifier(e).reuseKey(), name: name}]
-	if v != nil && otherGoForm(e, v.target) {
+	if v != nil && (otherGoForm(e, v.target) || goReuseFormMismatch(e, v)) {
 		return nil
 	}
 	return v
+}
+
+// goReuseFormMismatch keeps a bare Go call from stealing a same-caller
+// package-qualified binding (which carries go_selector or go_import).
+func goReuseFormMismatch(e *graph.Edge, v *reuseVal) bool {
+	if !strings.HasSuffix(e.FilePath, ".go") || len(v.semanticMeta) == 0 {
+		return false
+	}
+	if strings.ContainsAny(graph.UnresolvedName(e.To), ".:") {
+		return false
+	}
+	return v.semanticMeta["go_selector"] != nil || v.semanticMeta["go_import"] != nil
 }
 
 // otherGoForm reports a pending Go reference that is written in a form which
@@ -356,7 +387,15 @@ func otherGoForm(e *graph.Edge, target *graph.Node) bool {
 	name := graph.UnresolvedName(e.To)
 	switch target.Kind {
 	case graph.KindFunction:
-		return strings.HasPrefix(name, "*.") && path.Dir(target.FilePath) == path.Dir(e.FilePath)
+		if strings.HasPrefix(name, "*.") && path.Dir(target.FilePath) == path.Dir(e.FilePath) {
+			return true
+		}
+		if strings.HasPrefix(name, "extern::") {
+			if pkg, _ := target.Meta[graph.MetaGoPackage].(string); strings.HasSuffix(target.FilePath, "_test.go") && strings.HasSuffix(pkg, "_test") {
+				return true
+			}
+		}
+		return false
 	case graph.KindLocal, graph.KindParam, graph.KindBuiltin:
 		return strings.HasPrefix(name, "*.")
 	case graph.KindMethod, graph.KindField:
@@ -455,8 +494,9 @@ func captureIncrementalState(g graph.Store, graphPath string) (reuse map[reuseKe
 			if tgt == nil || tgt.Name == "" {
 				continue
 			}
-			// Neither indexFile nor the metadata refresh strips confirmation
-			// provenance, so it is not captured here.
+			// Keep importer-owned markers even though this path does not
+			// carry semantic confirmation. A bare Go call must not inherit
+			// the previous selector's target.
 			recordReuseEdge(reuse, e, tgt, false)
 		}
 	}
@@ -815,7 +855,7 @@ func (q bindingQualifier) reuseKey() string {
 
 // reuseIdentifier mirrors resolver.identifierFromTarget for the reuse key:
 // it extracts the bare referenced name and returns "" for targets a dedicated
-// global pass owns (import/pyrel/grpc), so those are never reused here.
+// global pass owns (import/grpc), so those are never reused here.
 func reuseIdentifier(target string) string {
 	switch {
 	case strings.HasPrefix(target, "*."):
@@ -826,8 +866,9 @@ func reuseIdentifier(target string) string {
 			return spec[sep+2:]
 		}
 		return ""
+	case strings.HasPrefix(target, "pyrel::"):
+		return target // the whole path: reuseTargetName
 	case strings.HasPrefix(target, "import::"),
-		strings.HasPrefix(target, "pyrel::"),
 		strings.HasPrefix(target, "grpc::"),
 		strings.HasPrefix(target, "rust_self_field/"):
 		return ""

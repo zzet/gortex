@@ -117,12 +117,12 @@ func resolveFnValueCallbacksWithPrior(g graph.Store, scope map[string]bool, prio
 			}
 		}
 	}
-	return resolveFnValueCandidates(g, candidates, prior)
+	return resolveFnValueCandidates(g, candidates, prior, newFnValueGoPackages(g, candidates))
 }
 
 // resolveFnValueCandidates gates the collected candidates and lands their
 // registrations, republishing from prior what the save cannot have moved.
-func resolveFnValueCandidates(g graph.Store, candidates []*graph.Edge, prior *FnValuePrior) int {
+func resolveFnValueCandidates(g graph.Store, candidates []*graph.Edge, prior *FnValuePrior, goPackages *fnValueGoPackages) int {
 	if len(candidates) == 0 {
 		return 0
 	}
@@ -130,7 +130,7 @@ func resolveFnValueCandidates(g graph.Store, candidates []*graph.Edge, prior *Fn
 	var landed []*graph.Edge
 	if prior != nil {
 		changed := prior.changedNames(g)
-		reusable := prior.reusableRegistrations(g, candidates, changed)
+		reusable := prior.reusableRegistrations(g, candidates, changed, goPackages)
 		resolve := candidates[:0:0]
 		for i, edge := range candidates {
 			regs, ok := reusable[i]
@@ -200,7 +200,11 @@ func resolveFnValueCandidates(g graph.Store, candidates []*graph.Edge, prior *Fn
 		default:
 			targets = appendTarget(nil, sameFileTarget(edge.FilePath, name, form == fnRefFormBare))
 			if len(targets) == 0 && ungated {
-				targets = appendTarget(nil, resolveFnValueCrossModuleMemo(g, name, nameMemo))
+				if isGoFnValue(edge) {
+					targets = appendTarget(nil, goPackages.resolve(edge, name, nameMemo))
+				} else {
+					targets = appendTarget(nil, resolveFnValueCrossModuleMemo(g, name, nameMemo))
+				}
 				conf = 0.45
 			}
 		}
