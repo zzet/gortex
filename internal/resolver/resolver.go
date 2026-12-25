@@ -3525,6 +3525,7 @@ func (r *Resolver) warmLookupCacheWithSources(ctx context.Context, pending []*gr
 				qualNameSet[qn] = struct{}{}
 			}
 		}
+		addPythonStemFiles(idSet, e)
 	}
 	ids := make([]string, 0, len(idSet))
 	for id := range idSet {
@@ -5760,12 +5761,9 @@ func (r *Resolver) resolveEdge(e *graph.Edge, stats *ResolveStats) (oldTo string
 		return oldTo, false
 	case strings.HasPrefix(target, "pyrel::"):
 		// Python relative-import placeholder
-		// (`unresolved::pyrel::<projectRootedStem>`). The graph-wide
-		// resolveRelativeImports pass lands these on the matching
-		// KindFile node once the whole index is built; the per-edge
-		// resolver can't see project-layout context. Leave untouched
-		// so the post-pass owns rewriting.
-		return oldTo, false
+		// (`unresolved::pyrel::<stem>`). It is settled here, hit or miss, so
+		// a save and a whole index agree.
+		r.resolvePythonRelativeImport(e, strings.TrimPrefix(target, "pyrel::"), stats)
 	case strings.HasPrefix(target, "import::"):
 		r.resolveImport(e, strings.TrimPrefix(target, "import::"), stats)
 	case strings.HasPrefix(target, "extern::"):

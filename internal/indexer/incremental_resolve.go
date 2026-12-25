@@ -185,7 +185,7 @@ func recordReuseEdge(reuse map[reuseKey]*reuseVal, e *graph.Edge, target *graph.
 			delete(semMeta, key)
 		}
 	}
-	k := reuseKey{from: e.From, kind: e.Kind, recv: edgeReceiverType(e), qualifier: edgeBindingQualifier(e).reuseKey(), name: target.Name}
+	k := reuseKey{from: e.From, kind: e.Kind, recv: edgeReceiverType(e), qualifier: edgeBindingQualifier(e).reuseKey(), name: reuseTargetName(e, target)}
 	if !reusableResolvedEdge(e) {
 		poisonReuse(reuse, k) // a bound call shares the key -> never reuse
 	} else if cur, seen := reuse[k]; seen {
@@ -255,6 +255,20 @@ func recordReuseEdge(reuse map[reuseKey]*reuseVal, e *graph.Edge, target *graph.
 		to: e.To, confidence: e.Confidence, confLabel: e.ConfidenceLabel,
 		origin: e.Origin, tier: e.Tier, semanticMeta: semMeta,
 	}
+}
+
+// reuseTargetName is the name a fresh edge must carry to take e's binding
+// (reuseIdentifier): the target's, or, for a Python import that leads to a file,
+// the stem a relative import of that file has.
+func reuseTargetName(e *graph.Edge, target *graph.Node) string {
+	if e.Kind != graph.EdgeImports || target.Kind != graph.KindFile {
+		return target.Name
+	}
+	stem, ok := strings.CutSuffix(target.ID, ".py")
+	if !ok {
+		return target.Name
+	}
+	return "pyrel::" + strings.TrimSuffix(stem, "/__init__")
 }
 
 // reuseBindDiffers reports an edge whose bind a key's captured value cannot
@@ -841,7 +855,7 @@ func (q bindingQualifier) reuseKey() string {
 
 // reuseIdentifier mirrors resolver.identifierFromTarget for the reuse key:
 // it extracts the bare referenced name and returns "" for targets a dedicated
-// global pass owns (import/pyrel/grpc), so those are never reused here.
+// global pass owns (import/grpc), so those are never reused here.
 func reuseIdentifier(target string) string {
 	switch {
 	case strings.HasPrefix(target, "*."):
@@ -852,8 +866,9 @@ func reuseIdentifier(target string) string {
 			return spec[sep+2:]
 		}
 		return ""
+	case strings.HasPrefix(target, "pyrel::"):
+		return target // the whole path: reuseTargetName
 	case strings.HasPrefix(target, "import::"),
-		strings.HasPrefix(target, "pyrel::"),
 		strings.HasPrefix(target, "grpc::"),
 		strings.HasPrefix(target, "rust_self_field/"):
 		return ""
