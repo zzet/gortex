@@ -74,7 +74,7 @@ func RequireAuthFunc(h http.Handler, tokenFn func() string) http.Handler {
 
 func writeAuthError(w http.ResponseWriter) {
 	w.Header().Set("WWW-Authenticate", `Bearer realm="gortex"`)
-	WriteJSONError(w, http.StatusUnauthorized, "missing or invalid bearer token")
+	WriteJSONError(w, http.StatusUnauthorized, "missing or invalid bearer token; `gortex daemon status` shows where the daemon's token is stored")
 }
 
 // authMatches does a constant-time comparison to defeat timing attacks

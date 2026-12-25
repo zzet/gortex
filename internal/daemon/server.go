@@ -76,6 +76,9 @@ type Server struct {
 	// single-user dev box.
 	HTTPHandler http.Handler
 	HTTPAddr    string
+	// HTTPTokenFile is the file the HTTP token comes from when the operator
+	// configured none. Status reports the path, never the token.
+	HTTPTokenFile string
 
 	// Configure before Listen. CancelShutdownOwners must be nonjoining;
 	// JoinRuntimeWriter retains actual startup-state publication completion.
@@ -909,6 +912,7 @@ func (s *Server) handleControl(ctx context.Context, _ *Session, req ControlReque
 		st.PID = os.Getpid()
 		st.UptimeSeconds = int64(time.Since(s.started).Seconds())
 		st.SocketPath = s.SocketPath
+		st.HTTPAddr, st.HTTPTokenFile = s.HTTPAddr, s.HTTPTokenFile
 		st.Sessions = s.sessions.Count()
 		// Per-session detail (cwd, client name, connect time) for the
 		// status command's "sessions" block. The controller can't see

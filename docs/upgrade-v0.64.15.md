@@ -25,6 +25,29 @@ left a route can share up to 25% extra for 60 seconds. The count caps remain
 unavailable, only count and age limits apply; there is no source-size fallback.
 See [retention settings](configuration.md#views) for details.
 
+## HTTP requests need a token
+
+This affects you only if you use the daemon's HTTP address (`--http-addr`,
+`GORTEX_DAEMON_HTTP_ADDR` or `daemon.http_addr`). Editors that start
+`gortex mcp` need no change.
+
+`/mcp` and `/v1/*` now require `Authorization: Bearer <token>` on
+`127.0.0.1` too. Requests without it get a 401.
+
+- If you set no token, the daemon creates one in `~/.gortex/http-token`,
+  also when it runs as an installed service. Send its content from your
+  client. `gortex daemon status` shows the path.
+- If you already set `GORTEX_DAEMON_HTTP_TOKEN` or `--http-auth-token` and
+  send it, nothing changes.
+- The web UI needs the token as `NEXT_PUBLIC_GORTEX_TOKEN`. Its live updates
+  do not work with a token yet; reload the page instead.
+- A remote registered without a token needs `--auth-token-env`, also when you
+  reach it through a tunnel.
+- `gortex mcp --server` needs `--auth-token` or `GORTEX_SERVER_TOKEN`.
+- `GET /healthz` stays open; `/v1/health` needs the token.
+
+See [The HTTP token](../SECURITY.md#the-http-token) for its limits.
+
 ## The `uberllm` gateway preset is removed
 
 UberLLM is now MartLLM. Existing keys work with the new address.

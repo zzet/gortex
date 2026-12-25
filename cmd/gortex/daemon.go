@@ -163,7 +163,7 @@ func init() {
 	daemonStartCmd.Flags().StringVar(&daemonHTTPAddr, "http-addr", "",
 		"also expose /mcp and /v1 on this TCP address (e.g. 127.0.0.1:7411); non-empty overrides $GORTEX_DAEMON_HTTP_ADDR and daemon.http_addr config; unset in all three disables HTTP")
 	daemonStartCmd.Flags().StringVar(&daemonHTTPAuthToken, "http-auth-token", "",
-		"bearer token required for protected /mcp and /v1 requests, including on loopback; GET and HEAD /healthz are public. Prefer $GORTEX_DAEMON_HTTP_TOKEN to keep the token out of the process list")
+		"bearer token required for protected /mcp and /v1 requests, including on loopback; GET and HEAD /healthz are public. Prefer $GORTEX_DAEMON_HTTP_TOKEN to keep the token out of the process list. With neither set, a loopback bind uses the http-token file in the config directory, created on first use")
 	daemonStartCmd.Flags().StringSliceVar(&daemonHTTPAllowedOrigins, "http-allowed-origin", nil,
 		"web origin permitted to call /mcp and /v1 cross-origin (e.g. https://ui.example); repeatable. Empty refuses every browser origin — a loopback bind is reachable from any page the user visits")
 	daemonStartCmd.Flags().StringVar(&daemonHTTPCORSOrigin, "cors-origin", "",
@@ -332,13 +332,13 @@ func runDaemonStart(cmd *cobra.Command, _ []string) error {
 	httpAddr := resolveDaemonHTTPAddr(daemonHTTPAddr, os.Getenv("GORTEX_DAEMON_HTTP_ADDR"), gc)
 	var httpHandoff *migrationHTTPHandler
 	if httpAddr != "" {
-		token := daemonHTTPAuthToken
-		if token == "" {
-			token = os.Getenv("GORTEX_DAEMON_HTTP_TOKEN")
-		}
+		token := configuredDaemonHTTPToken()
 		if err := httpTokenRequirementError(httpAddr, token); err != nil {
 			startupReporter.Fail(err)
 			return err
+		}
+		if token == "" {
+			srv.HTTPTokenFile = daemonHTTPTokenFile()
 		}
 		warnIgnoredBrowserOrigins("--http-allowed-origin", daemonHTTPAllowedOrigins, func(msg string) {
 			logger.Warn("daemon: " + msg)
@@ -652,25 +652,12 @@ func runDaemonStart(cmd *cobra.Command, _ []string) error {
 	// per-request session state is replayed out of an in-memory
 	// store so multiple workers / reverse-proxies could later share
 	// it. Protected routes always require a token. A loopback listener
-	// without a token can still serve the liveness probe.
+	// without a usable token can still serve the liveness probe.
 	if httpAddr != "" {
-		token := daemonHTTPAuthToken
-		if token == "" {
-			token = os.Getenv("GORTEX_DAEMON_HTTP_TOKEN")
-		}
-		if err := httpTokenRequirementError(httpAddr, token); err != nil {
+		if err := httpTokenRequirementError(httpAddr, configuredDaemonHTTPToken()); err != nil {
 			return err
 		}
-		// Resolve the expected token per request so $GORTEX_DAEMON_HTTP_TOKEN
-		// can be rotated without restarting the daemon. The flag, when set,
-		// is fixed for the process lifetime and wins; otherwise the env var
-		// is re-read on every request.
-		tokenFn := func() string {
-			if daemonHTTPAuthToken != "" {
-				return daemonHTTPAuthToken
-			}
-			return os.Getenv("GORTEX_DAEMON_HTTP_TOKEN")
-		}
+		tokenFn := daemonHTTPTokenSource(logger)
 		// Router was already wired into the dispatcher above; reuse
 		// it here so the streamable transport sees the same proxy
 		// fan-out for cross-workspace tool calls.
@@ -729,7 +716,7 @@ func runDaemonStart(cmd *cobra.Command, _ []string) error {
 		httpHandoff.publish(composeDaemonHTTPHandler(streamH, v1, tokenFn, daemonHTTPCORSOrigin))
 		logger.Info("daemon: HTTP surface configured (/mcp + /v1)",
 			zap.String("addr", httpAddr),
-			zap.Bool("authenticated", token != ""),
+			zap.Bool("authenticated", tokenFn() != ""),
 			zap.String("cors_origin", daemonHTTPCORSOrigin))
 	}
 
@@ -2066,6 +2053,13 @@ func renderDaemonHeader(w io.Writer, st daemon.StatusResponse) {
 			st.KillAtArmed, killpoint.EnvVar)})
 	}
 	t.AppendRow(table.Row{"socket", st.SocketPath})
+	if st.HTTPAddr != "" {
+		listen := st.HTTPAddr
+		if st.HTTPTokenFile != "" {
+			listen += " (token in " + st.HTTPTokenFile + ")"
+		}
+		t.AppendRow(table.Row{"http", listen})
+	}
 	t.AppendRow(table.Row{"uptime", formatDuration(time.Duration(st.UptimeSeconds) * time.Second)})
 	switch {
 	case st.Ready && st.IndexHealthError != "":

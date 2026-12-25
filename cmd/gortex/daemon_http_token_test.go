@@ -1,0 +1,120 @@
+package main
+
+import (
+	"bytes"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"runtime"
+	"testing"
+
+	"github.com/stretchr/testify/require"
+	"go.uber.org/zap"
+
+	"github.com/zzet/gortex/internal/daemon"
+	"github.com/zzet/gortex/internal/testenv"
+)
+
+func TestLoadOrCreateHTTPToken(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config", "http-token")
+	first, err := loadOrCreateHTTPToken(path)
+	require.NoError(t, err)
+	require.Len(t, first, 64)
+	if runtime.GOOS != "windows" {
+		info, err := os.Stat(path)
+		require.NoError(t, err)
+		require.Equal(t, os.FileMode(0o600), info.Mode().Perm())
+	}
+	again, err := loadOrCreateHTTPToken(path)
+	require.NoError(t, err)
+	require.Equal(t, first, again, "a restart keeps the token")
+
+	require.NoError(t, os.Remove(path))
+	rotated, err := loadOrCreateHTTPToken(path)
+	require.NoError(t, err)
+	require.NotEqual(t, first, rotated, "deleting the file rotates the token")
+
+	require.NoError(t, os.WriteFile(path, []byte("chosen by hand\n"), 0o600))
+	chosen, err := loadOrCreateHTTPToken(path)
+	require.NoError(t, err)
+	require.Equal(t, "chosen by hand", chosen)
+
+	if runtime.GOOS != "windows" {
+		require.NoError(t, os.Chmod(path, 0o640))
+		token, err := loadOrCreateHTTPToken(path)
+		require.ErrorContains(t, err, "accessible to other users")
+		require.Empty(t, token)
+		require.NoError(t, os.Chmod(path, 0o600))
+	}
+	require.NoError(t, os.WriteFile(path, []byte(" \n"), 0o600))
+	token, err := loadOrCreateHTTPToken(path)
+	require.ErrorContains(t, err, "is empty")
+	require.Empty(t, token)
+
+	token, err = loadOrCreateHTTPToken(filepath.Dir(path))
+	require.ErrorContains(t, err, "not a regular file")
+	require.Empty(t, token)
+}
+
+func TestDaemonHTTPTokenSource(t *testing.T) {
+	testenv.Sandbox(t)
+	previous := daemonHTTPAuthToken
+	t.Cleanup(func() { daemonHTTPAuthToken = previous })
+	daemonHTTPAuthToken = ""
+
+	status := func(source func() string, token string) int {
+		inner := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusNoContent) })
+		req := newLoopbackRequest(http.MethodGet, "/v1/health", nil)
+		if token != "" {
+			req.Header.Set("Authorization", "Bearer "+token)
+		}
+		rec := httptest.NewRecorder()
+		composeDaemonHTTPHandler(inner, inner, source, "").ServeHTTP(rec, req)
+		return rec.Code
+	}
+
+	// A configured token is used alone and creates no file.
+	t.Setenv("GORTEX_DAEMON_HTTP_TOKEN", "from-env")
+	require.Equal(t, http.StatusNoContent, status(daemonHTTPTokenSource(zap.NewNop()), "from-env"))
+	require.NoFileExists(t, daemonHTTPTokenFile())
+
+	t.Setenv("GORTEX_DAEMON_HTTP_TOKEN", "")
+	source := daemonHTTPTokenSource(zap.NewNop())
+	stored, err := loadOrCreateHTTPToken(daemonHTTPTokenFile())
+	require.NoError(t, err)
+	require.Equal(t, http.StatusNoContent, status(source, stored))
+	require.Equal(t, http.StatusUnauthorized, status(source, ""))
+
+	// Flag before environment before file.
+	t.Setenv("GORTEX_DAEMON_HTTP_TOKEN", "from-env")
+	require.Equal(t, "from-env", source())
+	daemonHTTPAuthToken = "from-flag"
+	require.Equal(t, "from-flag", source())
+
+	// An unusable file closes the protected routes.
+	daemonHTTPAuthToken = ""
+	t.Setenv("GORTEX_DAEMON_HTTP_TOKEN", "")
+	require.NoError(t, os.WriteFile(daemonHTTPTokenFile(), nil, 0o600))
+	closed := daemonHTTPTokenSource(zap.NewNop())
+	require.Equal(t, http.StatusUnauthorized, status(closed, ""))
+	require.Equal(t, http.StatusUnauthorized, status(closed, stored))
+}
+
+func TestDaemonStatusShowsHTTPTokenFile(t *testing.T) {
+	for _, tc := range []struct {
+		name, addr, file, want string
+	}{
+		{"token file", "127.0.0.1:7411", "/config/http-token", "127.0.0.1:7411 (token in /config/http-token)"},
+		{"configured token", "127.0.0.1:7411", "", "127.0.0.1:7411"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var buf bytes.Buffer
+			require.NoError(t, renderDaemonStatusTo(&buf, daemon.StatusResponse{HTTPAddr: tc.addr, HTTPTokenFile: tc.file}, "text"))
+			require.Contains(t, buf.String(), tc.want)
+			if tc.file == "" {
+				require.NotContains(t, buf.String(), "token in")
+			}
+		})
+	}
+}

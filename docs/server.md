@@ -13,10 +13,13 @@ The daemon exposes all MCP tools as an HTTP/JSON API under versioned `/v1/*` rou
 ```bash
 # Track the repo (or run from inside it — the cwd's repo auto-tracks), then start the HTTP backend
 gortex track /path/to/repo
-export GORTEX_DAEMON_HTTP_TOKEN="$(openssl rand -hex 32)"
 gortex daemon start --http-addr 127.0.0.1:7411
 
-# The same configured token also allows a non-loopback bind
+# On a loopback address the daemon creates its token in ~/.gortex/http-token
+curl -H "Authorization: Bearer $(cat ~/.gortex/http-token)" http://127.0.0.1:7411/v1/health
+
+# A non-loopback bind needs a token you configure
+export GORTEX_DAEMON_HTTP_TOKEN="$(openssl rand -hex 32)"
 gortex daemon start --http-addr 0.0.0.0:7411
 
 # Or keep the address in config, e.g. for the install-service daemon:
@@ -44,7 +47,7 @@ gortex mcp --index /path/to/repo --server --port 8765
 | `/v1/repos` | GET | Per-repository node, edge and kind counts. Served from a shared snapshot reused for 5 s; `snapshot_age_ms` reports its age (0 when collected for this request). Returns 503 when the collection cannot complete for this request |
 | `/v1/dashboard` | GET | Dashboard bundle: totals, kinds, languages, repositories, recent activity, caveats and processes. The whole-corpus stats (reused for 30 s) and the repository table (5 s) come from shared snapshots, so concurrent and polled requests trigger one collection; `stats.snapshot_age_ms` is the age of the older of the two. Returns 503 when either snapshot cannot be collected for this request |
 
-**Auth & binding.** Protected `/mcp` and `/v1/*` requests require `Authorization: Bearer <token>` on every bind, including loopback. Set `GORTEX_DAEMON_HTTP_TOKEN` or pass `--http-auth-token <token>`. Without a token, a loopback listener can still serve public `GET` and `HEAD /healthz` liveness probes. A non-loopback bind without a token is rejected at startup. Configured CORS preflight responses remain available to allowed origins.
+**Auth & binding.** Protected `/mcp` and `/v1/*` requests require `Authorization: Bearer <token>` on every bind, including loopback. Set `GORTEX_DAEMON_HTTP_TOKEN` or pass `--http-auth-token <token>`; the flag wins. With neither, a loopback daemon uses the token in `~/.gortex/http-token` (`$XDG_CONFIG_HOME/gortex/http-token` when that is set), which it creates on first use, readable only by you. This also covers a daemon run by `gortex daemon install-service`. `gortex daemon status` shows the path; delete the file and restart the daemon for a new token. If the file cannot be used, protected routes answer 401 and the daemon log says why. `GET` and `HEAD /healthz` need no token. A non-loopback bind without a configured token is rejected at startup. See [The HTTP token](../SECURITY.md#the-http-token) for its limits. Configured CORS preflight responses remain available to allowed origins.
 
 **Health.** `/v1/health` and `/healthz` report the same health, and `gortex daemon status` shows it on a `health:` line.
 
@@ -103,7 +106,7 @@ Both endpoints share a bounded cache keyed by preview type, scope and graph revi
 
 **Session lifecycle and request handling.** POST requests may carry `Mcp-Session-Id`; the transport replays matching state out of a `streamable.SessionStore` (the default in-memory `MemoryStore` is TTL-evicted; swap for a Redis-backed adapter to share state across replicas behind a load balancer). A standalone, non-batched `initialize` begins without an id, mints a fresh one, and returns it on the response header. An unknown or expired id on POST requests, including `initialize`, is rejected before dispatch with HTTP 404 and no `Mcp-Session-Id` response header. JSON-RPC requests receive a correlated `-32001 session not found` body; responses and notifications do not receive JSON-RPC replies. Clients may then reinitialize without an id and retry the rejected request once. Idle sessions are evicted after a TTL (default 30 m, `GORTEX_MCP_SESSION_IDLE_TTL` to tune, a negative value disables expiry); any request on the session resets the clock, so a client issuing calls at least that frequently never expires. The horizon is advertised in whole seconds on every POST response as `Mcp-Session-Idle-Ttl` and inside the initialize result's `_meta` under `gortex/session_idle_ttl_seconds`, so clients can schedule keep-alives (for example a `tools/list` at half the TTL) instead of discovering expiry through the 404. The `Mcp-Protocol-Version` header is echoed when provided; absent, the transport advertises its default. `tools/call` frames flow through the same multi-server router that serves `/v1/tools/<name>`, so workspace scoping carries over unchanged.
 
-**Daemon enablement.** With `GORTEX_DAEMON_HTTP_TOKEN` set, `gortex daemon start --http-addr 127.0.0.1:7411` brings up authenticated HTTP alongside the Unix-socket dispatcher. Once `--http-addr` is set, the daemon mounts `/mcp` alongside the `/v1/*` surface on the same address — no extra flag needed.
+**Daemon enablement.** `gortex daemon start --http-addr 127.0.0.1:7411` brings up authenticated HTTP alongside the Unix-socket dispatcher. Once `--http-addr` is set, the daemon mounts `/mcp` alongside the `/v1/*` surface on the same address — no extra flag needed.
 
 ## Web UI
 
@@ -119,9 +122,10 @@ gortex daemon start --http-addr 127.0.0.1:7411 \
 # 2) Clone and run the UI in another terminal
 git clone https://github.com/gortexhq/web.git gortex-web && cd gortex-web
 echo 'NEXT_PUBLIC_GORTEX_URL=http://localhost:7411' > .env.local
+echo 'NEXT_PUBLIC_GORTEX_TOKEN=<the daemon token>' >> .env.local
 npm install && npm run dev
-# Open http://localhost:3000. The UI must send the configured bearer token
-# when requesting protected routes.
+# Open http://localhost:3000. The token is readable in the page's code, so
+# serve the UI only to people who may use the daemon.
 ```
 
 | Page | Features |
