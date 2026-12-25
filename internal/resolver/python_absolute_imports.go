@@ -153,6 +153,180 @@ func (r *Resolver) pythonModuleInRepo(e *graph.Edge, module string) bool {
 	}
 }
 
+// pythonFirstPartyImportMeta marks the external stub of a Python statement-level
+// import whose module is in the caller's repository but no single file
+// defines (resolvePythonDottedImport), so module attribution leaves it off
+// pypi.
+const pythonFirstPartyImportMeta = "py_first_party_import"
+
+// resolvePythonDottedImport binds the statement-level import edge of a dotted
+// Python module (`import a.b`, `from a.b import f`) to the module's file in
+// the caller's repository: `a/b/__init__.py` or `a/b.py`, preferred in that
+// order, each over its `.pyi` stub. Only the repository root and a `src/`
+// folder that is not itself a package count as import roots, the root ahead
+// of `src/`. A folder named like a third-party or stdlib package elsewhere
+// (`examples/flask/`, `tests/fixtures/requests/`, `app/http/` in package
+// `app`) is never taken for it.
+//
+// When no file matches but a folder on the module's path sits under an import
+// root, firstParty reports it: a namespace package or a missing submodule of
+// a local package. The caller then
+// marks the edge's external stub (pythonFirstPartyImportMeta), so module
+// attribution doesn't record a local package as a pypi dependency. A
+// standard-library top-level name, a relative or slash-shaped path, and a call
+// without the directory index return neither.
+func (r *Resolver) resolvePythonDottedImport(module, callerRepo string) (to string, firstParty bool) {
+	if strings.HasPrefix(module, ".") || !isDottedPythonModule(module) || !r.ensurePendingDirIndex() {
+		return "", false
+	}
+	top, _, _ := strings.Cut(module, ".")
+	if top == "" || isPythonStdlibTop(top) {
+		return "", false
+	}
+	stem := strings.ReplaceAll(module, ".", "/")
+	parent, last := path.Dir(stem), path.Base(stem)
+	srcIsRoot := !r.pythonDirIsPackage("src", callerRepo)
+	importRoot := func(root string) bool {
+		return root == "" || (root == "src" && srcIsRoot)
+	}
+	var matches []pythonModuleFile
+	seen := map[string]struct{}{}
+	for _, files := range [][]graph.FileNodeIdentity{
+		r.dirIndex[stem], r.dirIndex[parent], r.dirIndex[top],
+		r.lastDirIndex[last], r.lastDirIndex[path.Base(parent)], r.lastDirIndex[top],
+	} {
+		for _, f := range files {
+			if _, dup := seen[f.ID]; dup {
+				continue
+			}
+			seen[f.ID] = struct{}{}
+			if (callerRepo != "" && f.RepoPrefix != callerRepo) || !isPythonSourcePath(f.FilePath) {
+				continue
+			}
+			dir := repoRelativeDir(f.FilePath, callerRepo)
+			base := path.Base(f.FilePath)
+			if rank := pythonModuleFileRank(base, last); rank >= 0 {
+				// a/b/__init__.py names a.b from its folder, a/b.py from its parent.
+				tail := parent
+				if rank == 0 || rank == 2 {
+					tail = stem
+				}
+				if root, ok := trimPathTail(dir, tail); ok && importRoot(root) {
+					matches = append(matches, pythonModuleFile{file: f, root: root, rank: rank})
+					continue
+				}
+			}
+			// Evidence that the package is local: a folder on the module's path
+			// (a/b, a) holding Python files, under an import root.
+			for tail := stem; tail != "." && !firstParty; tail = path.Dir(tail) {
+				if root, ok := trimPathTail(dir, tail); ok && importRoot(root) {
+					firstParty = true
+				}
+			}
+		}
+	}
+	if f, ok := pickPythonModuleFile(matches); ok {
+		return f.ID, true
+	}
+	return "", firstParty
+}
+
+// pythonModuleFile is one file a dotted module may name: the folder holding
+// its top-level package (root, repo-relative) and its pythonModuleFileRank.
+type pythonModuleFile struct {
+	file graph.FileNodeIdentity
+	root string
+	rank int
+}
+
+// pythonModuleFileRank orders the files a module `.../b` may be, as Python
+// picks them: 0 `b/__init__.py`, 1 `b.py`, 2 `b/__init__.pyi`, 3 `b.pyi`; -1
+// for any other base name.
+func pythonModuleFileRank(base, last string) int {
+	switch base {
+	case "__init__.py":
+		return 0
+	case last + ".py":
+		return 1
+	case "__init__.pyi":
+		return 2
+	case last + ".pyi":
+		return 3
+	}
+	return -1
+}
+
+// pickPythonModuleFile picks the module file among matches: the lowest
+// pythonModuleFileRank at the repository root, else under src/.
+func pickPythonModuleFile(matches []pythonModuleFile) (graph.FileNodeIdentity, bool) {
+	for _, inTier := range []func(string) bool{
+		func(root string) bool { return root == "" },
+		func(root string) bool { return root == "src" },
+	} {
+		var best *pythonModuleFile
+		for i := range matches {
+			m := &matches[i]
+			if !inTier(m.root) {
+				continue
+			}
+			if best == nil || m.rank < best.rank {
+				best = m
+			}
+		}
+		if best != nil {
+			return best.file, true
+		}
+	}
+	return graph.FileNodeIdentity{}, false
+}
+
+// pythonDirIsPackage reports whether the repo-relative folder dir holds an
+// `__init__.py` or `__init__.pyi`.
+func (r *Resolver) pythonDirIsPackage(dir, callerRepo string) bool {
+	key := dir
+	if callerRepo != "" {
+		key = callerRepo + "/" + dir
+	}
+	for _, f := range r.dirIndex[key] {
+		if callerRepo != "" && f.RepoPrefix != callerRepo {
+			continue
+		}
+		if base := path.Base(f.FilePath); base == "__init__.py" || base == "__init__.pyi" {
+			return true
+		}
+	}
+	return false
+}
+
+// repoRelativeDir returns the folder of filePath relative to the repository
+// root, "" for the root itself.
+func repoRelativeDir(filePath, callerRepo string) string {
+	dir := filePathDir(filePath)
+	if callerRepo != "" {
+		if dir == callerRepo {
+			return ""
+		}
+		dir = strings.TrimPrefix(dir, callerRepo+"/")
+	}
+	if dir == "." {
+		return ""
+	}
+	return dir
+}
+
+// trimPathTail returns dir without its trailing path tail (whole segments)
+// and whether dir ends with it: ("app/http", "http") is ("app", true),
+// ("pkg", "pkg") is ("", true), ("xpkg", "pkg") is ("", false).
+func trimPathTail(dir, tail string) (string, bool) {
+	if dir == tail {
+		return "", true
+	}
+	if root, ok := strings.CutSuffix(dir, "/"+tail); ok {
+		return root, true
+	}
+	return "", false
+}
+
 // matchPythonModuleNode picks the unique module-level function or class from
 // candidates whose FilePath satisfies matchFile, preferring the caller's own
 // repository over another checkout. When multiple candidates live in the same

@@ -6291,6 +6291,28 @@ func (r *Resolver) resolveImport(e *graph.Edge, importPath string, stats *Resolv
 	if source != nil {
 		callerLanguage = source.Language
 	}
+	// A dotted Python module (`from pkg.consts import X`) names a file or a
+	// package folder, never a folder named after the whole dotted path, so the
+	// cascade below cannot place it and attribution would record its top-level
+	// package as a pypi module.
+	if callerLanguage == "python" && strings.Contains(importPath, ".") {
+		if to, firstParty := r.resolvePythonDottedImport(importPath, callerRepo); to != "" {
+			e.To = to
+			stats.Resolved++
+			return
+		} else if firstParty {
+			// External, not unresolved: a save skips every statement-level
+			// import of a file once one of them was unresolved before it
+			// (edgeShape gives them all one shape).
+			e.To = "external::" + importPath
+			if e.Meta == nil {
+				e.Meta = make(map[string]any)
+			}
+			e.Meta[pythonFirstPartyImportMeta] = true
+			stats.External++
+			return
+		}
+	}
 	const (
 		fallback = iota
 		folderMatch
