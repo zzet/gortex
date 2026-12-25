@@ -452,7 +452,10 @@ func setupProblem(trace []byte) string {
 				Content json.RawMessage `json:"content"`
 			} `json:"message"`
 		}
-		if err := json.Unmarshal(line, &event); err != nil {
+		// Another kind of message may use these names for other types; Unmarshal
+		// then skips the field.
+		var otherType *json.UnmarshalTypeError
+		if err := json.Unmarshal(line, &event); err != nil && !errors.As(err, &otherType) {
 			return fmt.Sprintf("unreadable trace: %v", err)
 		}
 		if event.Subtype == "hook_response" && event.HookEvent == "SessionStart" {

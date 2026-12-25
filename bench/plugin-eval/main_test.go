@@ -402,6 +402,7 @@ func TestSetupProblem(t *testing.T) {
 	require.Empty(t, problem(ready, call, reply("false", "ok")))
 	require.Empty(t, problem(append([]string{ready}, unreachable[1:]...)...))
 	require.Empty(t, problem(ready, `{"type":"user","message":{"content":"plain text"}}`))
+	require.Empty(t, problem(ready, `{"type":"system","message":"plain text","output":{}}`))
 
 	// A ready hook does not excuse a graph that was gone later.
 	require.Contains(t, problem(append([]string{ready}, untracked[1:]...)...), "repository not tracked")
