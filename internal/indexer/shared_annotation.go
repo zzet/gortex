@@ -8,6 +8,9 @@ import (
 	"github.com/zzet/gortex/internal/graph"
 )
 
+// isSharedAnnotationNode reports whether n is the one node that all uses of an
+// annotation share. It carries the path of the file whose copy was kept, but
+// belongs to every file that uses it.
 func isSharedAnnotationNode(n *graph.Node) bool {
 	if n == nil || n.Kind != graph.KindType || !strings.Contains(n.ID, "annotation::") {
 		return false
@@ -16,6 +19,13 @@ func isSharedAnnotationNode(n *graph.Node) bool {
 	return synthetic
 }
 
+// carrySharedAnnotation returns the links into node that survive the eviction of
+// its file, and the copy of node to write back with them. The copy is owned by
+// the smallest surviving use (path, then line), as in a whole index. statedAt is
+// the smallest path of a re-parsed file that states the annotation itself, or
+// empty: when it is smaller than every surviving use, that file's own copy wins
+// and the links are returned without a node. With no surviving use both results
+// are nil and the node goes away.
 func carrySharedAnnotation(
 	node *graph.Node,
 	links []*graph.Edge,
@@ -47,6 +57,9 @@ func carrySharedAnnotation(
 	return carried, &moved
 }
 
+// statedSharedAnnotations maps each shared annotation node that the re-parsed
+// files of stages state to the smallest path among those files. It is the
+// source of carrySharedAnnotation's statedAt.
 func statedSharedAnnotations(stages []*incrementalBatchStage) map[string]string {
 	stated := make(map[string]string)
 	for _, stage := range stages {
