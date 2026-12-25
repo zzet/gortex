@@ -52,6 +52,13 @@ const (
 // exact no-op/change semantics across both paths. The conflict target names the
 // whole nodes primary key: a write for one generation must update that
 // generation's row, never another's.
+//
+// A shared annotation node is written by every file that uses it, and a whole
+// index keeps the copy from the smallest file path, so a larger path never
+// replaces a smaller one here. The indexer also asks for the synthetic flag
+// (isSharedAnnotationNode), which is inside the encoded meta blob and cannot be
+// read cheaply in SQL. The ID shape is enough: the ID of a declared type starts
+// with its own file path, so two rows with that ID never differ in file_path.
 const nodeUpsertClause = ` ON CONFLICT(id, view_gen) DO UPDATE SET
 kind=excluded.kind, name=excluded.name, qual_name=excluded.qual_name,
 file_path=excluded.file_path, start_line=excluded.start_line, end_line=excluded.end_line,
