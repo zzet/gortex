@@ -70,7 +70,7 @@ func requestViewTextBatch(
 	query string,
 	limit int,
 ) ([][]search.SearchResult, bool) {
-	results, handled, _ := requestViewTextBatchErr(ctx, layers, query, limit)
+	results, handled, _ := requestViewTextBatchErr(ctx, layers, query, nil, limit)
 	return results, handled
 }
 
@@ -78,6 +78,7 @@ func requestViewTextBatchErr(
 	ctx context.Context,
 	layers []ViewLayerSource,
 	query string,
+	repoAllow []string,
 	limit int,
 ) ([][]search.SearchResult, bool, error) {
 	aligned := make([][]search.SearchResult, len(layers))
@@ -107,7 +108,7 @@ func requestViewTextBatchErr(
 	var handled bool
 	if batcher, ok := peers[0].(search.ContextViewBatchSearchErrorBackend); ok {
 		var err error
-		batched, handled, err = batcher.SearchViewBatchContextErr(ctx, query, peers, limit)
+		batched, handled, err = batcher.SearchViewBatchContextErr(ctx, query, repoAllow, peers, limit)
 		if err != nil {
 			return nil, true, err
 		}
@@ -182,9 +183,9 @@ func (e *Engine) viewTextCandidatesContext(
 // viewTextScope is what the caller knows about a composed-view text query
 // that the corpora's answers do not show.
 type viewTextScope struct {
-	// repoScoped: the indexed corpus was searched narrowed to the request's
-	// repositories, while the generations are searched unscoped.
-	repoScoped bool
+	// repoAllow holds the request's repositories, empty for all of them. The
+	// indexed corpus was searched narrowed to it, and so are the generations.
+	repoAllow []string
 	// baseUnscored: the indexed corpus's hits came from a lane whose scores
 	// are not the table's own, such as a fused text and vector answer.
 	baseUnscored bool
@@ -216,17 +217,17 @@ func (e *Engine) viewTextCandidatesContextErr(
 			exhausted[i+1] = true
 		}
 	}
-	batched, handled, err := requestViewTextBatchErr(ctx, e.viewLayers, query, fetch)
+	batched, handled, err := requestViewTextBatchErr(ctx, e.viewLayers, query, scope.repoAllow, fetch)
 	if err != nil {
 		return nil, err
 	}
 	scored := handled && (!scope.baseUnscored || len(base) == 0) && e.viewScoresComparable()
 	// The exact-name rule needs every corpus searched under the same scope and
-	// every mask that later hides a hit: the store refuses to let an
-	// out-of-scope exact hit mask in-scope full-text hits, and a mask the
-	// stack does not carry (an editor buffer over the view) hides a hit only
-	// at materialisation, after the rule has acted on it.
-	exactTier := scored && !scope.repoScoped && !e.layersBeyondView()
+	// every mask that later hides a hit. The batch searches the generations
+	// under the scope of the indexed corpus, so no exact hit is out of scope. A
+	// mask the stack does not carry (an editor buffer over the view) hides a
+	// hit only at materialisation, after the rule has acted on it.
+	exactTier := scored && !e.layersBeyondView()
 	if handled {
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
@@ -328,7 +329,7 @@ func (e *Engine) viewTextCandidatesContextErr(
 			active = true
 		}
 		if pending {
-			batched, handled, err := requestViewTextBatchErr(ctx, pendingLayers, query, nextFetch)
+			batched, handled, err := requestViewTextBatchErr(ctx, pendingLayers, query, scope.repoAllow, nextFetch)
 			if err != nil {
 				return nil, err
 			}

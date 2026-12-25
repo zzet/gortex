@@ -33,9 +33,10 @@ type ContextTimedChannelSearchErrorBackend interface {
 	SearchChannelsTimedContextErr(context.Context, string, int) ([]SearchResult, []string, ChannelTimings, error)
 }
 
-// ContextViewBatchSearchErrorBackend reports failures in a handled generation batch.
+// ContextViewBatchSearchErrorBackend reports failures in a handled generation
+// batch. A non-empty repoAllow narrows every generation to those repositories.
 type ContextViewBatchSearchErrorBackend interface {
-	SearchViewBatchContextErr(context.Context, string, []Backend, int) ([][]SearchResult, bool, error)
+	SearchViewBatchContextErr(ctx context.Context, query string, repoAllow []string, peers []Backend, limit int) ([][]SearchResult, bool, error)
 }
 
 // ContextBackend is the request-aware form of Backend search. Callers should
@@ -141,14 +142,14 @@ func emptyViewBatch(peers []Backend) [][]SearchResult {
 // Duplicate generations receive independent slices so later composition or
 // refill cannot mutate another position through shared storage.
 func (b *SymbolSearcherBackend) SearchViewBatchContext(ctx context.Context, query string, peers []Backend, limit int) ([][]SearchResult, bool) {
-	results, handled, err := b.SearchViewBatchContextErr(ctx, query, peers, limit)
+	results, handled, err := b.SearchViewBatchContextErr(ctx, query, nil, peers, limit)
 	if err != nil {
 		return emptyViewBatch(peers), handled
 	}
 	return results, handled
 }
 
-func (b *SymbolSearcherBackend) SearchViewBatchContextErr(ctx context.Context, query string, peers []Backend, limit int) ([][]SearchResult, bool, error) {
+func (b *SymbolSearcherBackend) SearchViewBatchContextErr(ctx context.Context, query string, repoAllow []string, peers []Backend, limit int) ([][]SearchResult, bool, error) {
 	ctx = liveSearchContext(ctx)
 	if err := ctx.Err(); err != nil {
 		return nil, true, err
@@ -180,7 +181,7 @@ func (b *SymbolSearcherBackend) SearchViewBatchContextErr(ctx context.Context, q
 	if strings.TrimSpace(query) == "" || limit <= 0 {
 		return empty, true, nil
 	}
-	hitsByGeneration, err := searchViewGenerations(ctx, batcher, query, viewGens, limit)
+	hitsByGeneration, err := searchViewGenerations(ctx, batcher, query, repoAllow, viewGens, limit)
 	if ctx.Err() != nil {
 		return nil, true, ctx.Err()
 	}
@@ -777,23 +778,23 @@ func ftsRankerFor(src ViewFTSRankSource) *FTSRanker {
 // the generations the ranker declines. The per-generation hits are the
 // store's, score bits and order included (TestFTSRankerRanksLikeFTS5), so the
 // composition downstream is unchanged.
-func searchViewGenerations(ctx context.Context, batcher contextViewGenerationSymbolSearcher, query string, viewGens []int64, limit int) (map[int64][]graph.SymbolHit, error) {
+func searchViewGenerations(ctx context.Context, batcher contextViewGenerationSymbolSearcher, query string, repoAllow []string, viewGens []int64, limit int) (map[int64][]graph.SymbolHit, error) {
 	src, ok := ftsRankSourceOf(batcher)
 	if !ok {
-		return batcher.SearchSymbolsViewGenerationsRepoScopedContext(ctx, query, nil, viewGens, limit)
+		return batcher.SearchSymbolsViewGenerationsRepoScopedContext(ctx, query, repoAllow, viewGens, limit)
 	}
 	ranker := ftsRankerFor(src)
 	if ranker == nil {
-		return batcher.SearchSymbolsViewGenerationsRepoScopedContext(ctx, query, nil, viewGens, limit)
+		return batcher.SearchSymbolsViewGenerationsRepoScopedContext(ctx, query, repoAllow, viewGens, limit)
 	}
-	hits, rest, err := src.SymbolExactHitsViewGenerations(ctx, query, nil, viewGens, limit)
+	hits, rest, err := src.SymbolExactHitsViewGenerations(ctx, query, repoAllow, viewGens, limit)
 	if err != nil {
 		return nil, classifyOptimizedSymbolRead(ctx, batcher, err)
 	}
 	if hits == nil {
 		hits = make(map[int64][]graph.SymbolHit, len(viewGens))
 	}
-	ranked, declined, err := ranker.RankGenerations(ctx, rest, query, nil, limit)
+	ranked, declined, err := ranker.RankGenerations(ctx, rest, query, repoAllow, limit)
 	if err != nil {
 		return nil, classifyOptimizedSymbolRead(ctx, batcher, err)
 	}
@@ -802,7 +803,7 @@ func searchViewGenerations(ctx context.Context, batcher contextViewGenerationSym
 		hits[generation] = generationHits
 	}
 	if len(declined) > 0 {
-		fallback, err := batcher.SearchSymbolsViewGenerationsRepoScopedContext(ctx, query, nil, declined, limit)
+		fallback, err := batcher.SearchSymbolsViewGenerationsRepoScopedContext(ctx, query, repoAllow, declined, limit)
 		if err != nil {
 			return nil, err
 		}
