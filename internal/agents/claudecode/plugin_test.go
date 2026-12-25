@@ -193,8 +193,8 @@ func TestEmitPluginBundle_HooksShape(t *testing.T) {
 			t.Errorf("hooks.json: %s command = %v, want gortex", event, got)
 		}
 		args, ok := first["args"].([]any)
-		if !ok || len(args) != 1 || args[0] != "hook" {
-			t.Errorf("hooks.json: %s args = %v, want [hook]", event, first["args"])
+		if !ok || len(args) != 2 || args[0] != "hook" || args[1] != PluginHookMarker {
+			t.Errorf("hooks.json: %s args = %v, want [hook %s]", event, first["args"], PluginHookMarker)
 		}
 	}
 

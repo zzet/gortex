@@ -2,8 +2,11 @@ package main
 
 import (
 	"os"
+	"slices"
 	"strings"
 	"testing"
+
+	"github.com/zzet/gortex/internal/agents/claudecode"
 )
 
 func TestResolveHookMode(t *testing.T) {
@@ -55,24 +58,47 @@ func TestResolveHookMode(t *testing.T) {
 	}
 }
 
-// TestInstalledDenyHookIgnoresHookModeEnv runs the hook command the way
-// `gortex install --hook-mode deny` writes it (bare `gortex hook`) with
-// GORTEX_HOOK_MODE set, and checks the posture stays the deny default.
-func TestInstalledDenyHookIgnoresHookModeEnv(t *testing.T) {
-	t.Setenv(hookModeEnv, "enrich")
-	t.Setenv(hookPluginEnv, "")
-	if err := hookCmd.ParseFlags(nil); err != nil {
+// TestHookModeEnvIsReadForPluginHooksOnly checks who gets to use
+// GORTEX_HOOK_MODE. `gortex install --hook-mode deny` writes a bare
+// `gortex hook`, which must stay in the deny default even when it inherits
+// CLAUDE_PLUGIN_ROOT from a process that a plugin started.
+func TestHookModeEnvIsReadForPluginHooksOnly(t *testing.T) {
+	cases := []struct {
+		name       string
+		args       []string
+		wrapper    string
+		pluginRoot string
+		want       string
+	}{
+		{name: "installed hook"},
+		{name: "installed hook below a plugin process", pluginRoot: "/plugins/gortex"},
+		{name: "plugin hook", args: []string{claudecode.PluginHookMarker}, want: "enrich"},
+		{name: "plugin hook of an older plugin", wrapper: "1", want: "enrich"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv(hookModeEnv, "enrich")
+			t.Setenv("GORTEX_HOOK_PLUGIN", tc.wrapper)
+			t.Setenv("CLAUDE_PLUGIN_ROOT", tc.pluginRoot)
+			mode, warning := resolveHookMode("", false, hookFromPlugin(tc.args), os.Getenv(hookModeEnv), "")
+			if mode != tc.want || warning != "" {
+				t.Errorf("mode = %q, warning = %q; want mode %q", mode, warning, tc.want)
+			}
+		})
+	}
+}
+
+// TestHookAcceptsPluginMarker pins what the marker relies on: `gortex hook`
+// takes an extra argument. With a validator every plugin hook would fail.
+func TestHookAcceptsPluginMarker(t *testing.T) {
+	cmd, args, err := rootCmd.Find([]string{"hook", claudecode.PluginHookMarker})
+	if err != nil {
 		t.Fatal(err)
 	}
-	mode, warning := resolveHookMode(hookMode, hookCmd.Flags().Changed("mode"), os.Getenv(hookPluginEnv) != "", os.Getenv(hookModeEnv), hookAgent)
-	if mode != "" || warning != "" {
-		t.Fatalf("installed deny hook: mode = %q, warning = %q; want default posture", mode, warning)
+	if cmd != hookCmd || !slices.Equal(args, []string{claudecode.PluginHookMarker}) {
+		t.Fatalf("found %q with args %v", cmd.CommandPath(), args)
 	}
-
-	// Claude Code exports this to hooks that come from a plugin.
-	t.Setenv("CLAUDE_PLUGIN_ROOT", "/plugins/gortex")
-	mode, _ = resolveHookMode(hookMode, hookCmd.Flags().Changed("mode"), os.Getenv(hookPluginEnv) != "", os.Getenv(hookModeEnv), hookAgent)
-	if mode != "enrich" {
-		t.Fatalf("plugin hook: mode = %q, want enrich", mode)
+	if err := cmd.ValidateArgs(args); err != nil {
+		t.Fatal(err)
 	}
 }

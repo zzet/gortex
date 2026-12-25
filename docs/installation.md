@@ -110,7 +110,7 @@ The plugin covers Claude Code's MCP server, workflow skills, sub-agents and hook
 
 The plugin's hooks run in the default `deny` posture. To pick another, set `GORTEX_HOOK_MODE` to `deny`, `enrich`, `consult-unlock` or `nudge` (the same postures as `gortex install --hook-mode`), for example in the `env` block of Claude Code's `settings.json`: `{ "env": { "GORTEX_HOOK_MODE": "enrich" } }`. An unrecognised value is ignored with a warning and the default applies. Only the plugin reads the variable: hooks written by `gortex install` keep the posture they were installed with. `deny` blocks a call only under [these conditions](agents.md#when-claude-codes-deny-posture-blocks-a-call).
 
-The hooks start `gortex` directly rather than through a shell, so on Windows they don't need Git Bash. This needs Claude Code 2.1.139 or newer. If `gortex` is not on `PATH`, Claude Code shows a hook error and carries on.
+The hooks start `gortex` directly rather than through a shell, so on Windows they don't need Git Bash. This needs Claude Code 2.1.139 or newer: older versions run plain `gortex` instead of `gortex hook`, so the hooks do nothing and the help text ends up in the session. If `gortex` is not on `PATH`, Claude Code shows a hook error and carries on. Update the plugin and the binary together: an older binary ignores `GORTEX_HOOK_MODE` when a newer plugin starts it.
 
 The workflows appear as `/gortex:<name>`, for example `/gortex:explore`. The marketplace at [gortexhq/claude-plugin](https://github.com/gortexhq/claude-plugin) is generated from this repository by `gortex plugin emit` on each release.
 
