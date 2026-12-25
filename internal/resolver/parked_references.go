@@ -61,8 +61,9 @@ func parkedReferences(g graph.Store, rows map[string][]*graph.Edge) (parked map[
 }
 
 // admitWaitingLocked reads the references that wait under keys. If they are more
-// than a pass may look at, it says so and returns only the parked ones.
-func (r *Resolver) admitWaitingLocked(leg string, keys []string, stats *ResolveStats) (rows map[string][]*graph.Edge, refused bool) {
+// than a pass may look at, it says so and returns only the parked ones and those that
+// name one of types, which the save has newly declared.
+func (r *Resolver) admitWaitingLocked(leg string, keys []string, types []newType, stats *ResolveStats) (rows map[string][]*graph.Edge, refused bool) {
 	var all map[string][]*graph.Edge
 	rows, fact, err := graph.AdmitIncomingRowsBounded(context.Background(), func(keys []string) map[string][]*graph.Edge {
 		all = r.graph.GetInEdgesByNodeIDs(keys)
@@ -78,13 +79,19 @@ func (r *Resolver) admitWaitingLocked(leg string, keys []string, stats *ResolveS
 		r.logger.Warn("resolver: parked references are over the limit too",
 			zap.String("leg", leg), zap.Int("stay_parked", over))
 	}
+	if names := addUsesOfNewTypes(r.graph, rows, all, types); len(names) > 0 {
+		r.logger.Warn("resolver: uses of new types are over the limit too",
+			zap.String("leg", leg), zap.Int("types", len(names)), zap.Strings("rarest", names[:min(len(names), 10)]))
+	}
 	return rows, true
 }
 
 // admitParked gives a frontier that was refused the references that a save has
-// parked. It reads only names whose declarations the save has changed: it parks
-// nothing under another one, and a save that changes no declaration reads nothing.
-func (f *incrementalFileFrontier) admitParked(g graph.Store) {
+// parked, and those that name a type which it has newly declared; before is what the
+// files declared until then. It reads only names whose declarations the save has
+// changed: it parks nothing under another one, and a save that changes no declaration
+// reads nothing.
+func (f *incrementalFileFrontier) admitParked(g graph.Store, before map[string]DeclarationSurface) {
 	if f.incomingRefusal == nil {
 		return
 	}
@@ -92,7 +99,10 @@ func (f *incrementalFileFrontier) admitParked(g graph.Store) {
 	if len(keys) == 0 {
 		return
 	}
-	parked, _ := parkedReferences(g, g.GetInEdgesByNodeIDs(keys))
+	rows := g.GetInEdgesByNodeIDs(keys)
+	parked, _ := parkedReferences(g, rows)
+	f.newTypes = newTypesOf(f.paths, f.nodesByFile, before)
+	addUsesOfNewTypes(g, parked, rows, f.newTypes)
 	for _, key := range keys {
 		f.pending = append(f.pending, parked[key]...)
 	}
