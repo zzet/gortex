@@ -85,6 +85,23 @@ func (s *Server) resolveScopeForRequest(ctx context.Context, req mcp.CallToolReq
 	return s.excludeBareOwnerRepos(ctx, resolved), nil
 }
 
+// resolveRepoScope resolves the scope of one repository prefix, for a caller
+// that reads no scope arguments. It applies the session's boundary as
+// resolveScopeForRequest does; an empty prefix takes the intent's default.
+func (s *Server) resolveRepoScope(ctx context.Context, prefix string, intent ToolIntent) (ResolvedScope, error) {
+	var resolved ResolvedScope
+	var err error
+	if sessWS, sessProj, bound := s.sessionScope(ctx); bound {
+		resolved, err = s.resolveBoundSessionScope(ctx, sessWS, sessProj, "", "", prefix, "", "", nil, intent, prefix != "", false)
+	} else {
+		resolved, err = s.resolveUnboundScope(ctx, "", "", prefix, "", "", nil, intent, prefix != "", false)
+	}
+	if err != nil {
+		return ResolvedScope{}, err
+	}
+	return s.excludeBareOwnerRepos(ctx, resolved), nil
+}
+
 func normalizeToolIntent(intent ToolIntent, toolName string) ToolIntent {
 	switch intent {
 	case IntentLocate, IntentReach, IntentAnalyze:

@@ -295,6 +295,9 @@ func (mw *MultiWatcher) createWatcher(prefix string, cfg config.WatchConfig) err
 	w.batchReindex = func(paths []string) (*IndexResult, error) {
 		return mw.multi.IncrementalReindexRepo(prefix, paths)
 	}
+	w.treeReindex = func(stop context.Context) (*IndexResult, error) {
+		return mw.multi.reconcileRepo(prefix, nil, nil, stop)
+	}
 	w.discoverReindex = func(paths []string) (*IndexResult, error) {
 		return mw.multi.incrementalDiscoverRepo(prefix, paths)
 	}

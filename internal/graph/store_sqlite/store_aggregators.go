@@ -4,7 +4,10 @@ import (
 	"context"
 	"database/sql"
 	"iter"
+	"maps"
+	"slices"
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/zzet/gortex/internal/graph"
@@ -89,7 +92,7 @@ func (s *Store) InEdgeCountsByKind(kinds []graph.EdgeKind) map[string]int {
 	if len(args) == 0 {
 		return nil
 	}
-	q := `SELECT to_id, COUNT(*) FROM edges WHERE kind IN (` + inPlaceholders(len(args)) + `) AND view_gen = ? GROUP BY to_id`
+	q := `SELECT ` + edgeToText + `, COUNT(*) FROM edges WHERE kind IN (` + inPlaceholders(len(args)) + `) AND view_gen = ? GROUP BY to_key`
 	rows, err := s.db.Query(q, append(args, s.viewGen)...)
 	panicOnFatal(err)
 	if rows == nil {
@@ -169,8 +172,8 @@ func (s *Store) NodeDegreeByKinds(kinds []graph.NodeKind, pathPrefix string) []g
 	args = append(args, kindArgs...)
 	args = append(args, s.viewGen)
 	q := `SELECT n.id,
-		(SELECT COUNT(*) FROM edges e WHERE e.to_id = n.id AND e.view_gen = ?) AS in_count,
-		(SELECT COUNT(*) FROM edges e WHERE e.from_id = n.id AND e.view_gen = ?) AS out_count
+		(SELECT COUNT(*) FROM edges e WHERE e.to_key = (SELECT key FROM symbol_ids WHERE text = n.id) AND e.view_gen = ?) AS in_count,
+		(SELECT COUNT(*) FROM edges e WHERE e.from_key = (SELECT key FROM symbol_ids WHERE text = n.id) AND e.view_gen = ?) AS out_count
 	FROM nodes n
 	WHERE n.kind IN (` + inPlaceholders(len(kindArgs)) + `) AND n.view_gen = ?`
 	if pathPrefix != "" {
@@ -284,7 +287,7 @@ func (s *Store) FileImportCounts(scope []string) []graph.FileImportCountRow {
 		return nil
 	}
 	base := `SELECT COALESCE(NULLIF(n.file_path, ''), n.id) AS path, COUNT(*) AS cnt
-		FROM edges e JOIN nodes n ON e.to_id = n.id AND n.view_gen = e.view_gen
+		FROM edges e CROSS JOIN nodes n ON n.id = (SELECT text FROM symbol_ids WHERE key = e.to_key) AND n.view_gen = e.view_gen
 		WHERE e.kind = ? AND e.view_gen = ?`
 	args := []any{string(graph.EdgeImports), s.viewGen}
 	fileToCount := make(map[string]int)
@@ -299,7 +302,7 @@ func (s *Store) FileImportCounts(scope []string) []graph.FileImportCountRow {
 		for i := 0; i < len(uniq); i += lookupChunkSize {
 			end := minInt(i+lookupChunkSize, len(uniq))
 			chunk := uniq[i:end]
-			q := base + ` AND e.to_id IN (` + inPlaceholders(len(chunk)) + `) GROUP BY path`
+			q := base + ` AND e.to_key IN ` + symbolKeysSQL(len(chunk)) + ` GROUP BY path`
 			aggScanImportCounts(s, q, append(append([]any(nil), args...), toAnyArgs(chunk)...), fileToCount)
 		}
 	}
@@ -343,8 +346,8 @@ func (s *Store) InDegreeForNodes(ids []string) map[string]int {
 	for i := 0; i < len(uniq); i += lookupChunkSize {
 		end := minInt(i+lookupChunkSize, len(uniq))
 		chunk := uniq[i:end]
-		q := `SELECT to_id, COUNT(*) FROM edges WHERE to_id IN (` +
-			inPlaceholders(len(chunk)) + `) AND view_gen = ? GROUP BY to_id`
+		q := `SELECT ` + edgeToText + `, COUNT(*) FROM edges WHERE to_key IN ` +
+			symbolKeysSQL(len(chunk)) + ` AND view_gen = ? GROUP BY to_key`
 		rows, err := s.db.Query(q, append(toAnyArgs(chunk), s.viewGen)...)
 		panicOnFatal(err)
 		if rows == nil {
@@ -370,8 +373,8 @@ func (s *Store) InDegreeForNodes(ids []string) map[string]int {
 func (s *Store) CrossRepoEdgeCounts() []graph.CrossRepoEdgeRow {
 	q := `SELECT e.kind, nf.repo_prefix, nt.repo_prefix, COUNT(*)
 		FROM edges e
-		JOIN nodes nf ON e.from_id = nf.id AND nf.view_gen = e.view_gen
-		JOIN nodes nt ON e.to_id = nt.id AND nt.view_gen = e.view_gen
+		CROSS JOIN nodes nf ON nf.id = (SELECT text FROM symbol_ids WHERE key = e.from_key) AND nf.view_gen = e.view_gen
+		CROSS JOIN nodes nt ON nt.id = (SELECT text FROM symbol_ids WHERE key = e.to_key) AND nt.view_gen = e.view_gen
 		WHERE nf.repo_prefix <> nt.repo_prefix AND e.view_gen = ?
 		GROUP BY e.kind, nf.repo_prefix, nt.repo_prefix`
 	rows, err := s.db.Query(q, s.viewGen)
@@ -411,19 +414,24 @@ func (s *Store) CrossRepoEdgeCounts() []graph.CrossRepoEdgeRow {
 	return out
 }
 
+// fileImportersSQL finds the edges by their target. With the statistics of a few
+// edges the planner read the generation once per node of the file.
+const fileImportersSQL = `SELECT nf.file_path, nf.id, nf.name, nf.kind
+		FROM nodes nt
+		CROSS JOIN edges e` + edgesByToHint + ` ON e.to_key = (SELECT key FROM symbol_ids WHERE text = nt.id) AND e.view_gen = nt.view_gen
+		CROSS JOIN nodes nf ON nf.id = (SELECT text FROM symbol_ids WHERE key = e.from_key) AND nf.view_gen = e.view_gen
+		WHERE e.kind = ? AND (nt.file_path = ? OR nt.id = ?) AND nt.view_gen = ?
+		ORDER BY nf.file_path`
+
 // FileImporters returns the importing-node rows for every EdgeImports
 // edge whose target's FilePath OR ID equals filePath.
 func (s *Store) FileImporters(filePath string) []graph.FileImporterRow {
 	if filePath == "" {
 		return nil
 	}
-	q := `SELECT nf.file_path, nf.id, nf.name, nf.kind
-		FROM edges e
-		JOIN nodes nt ON e.to_id = nt.id AND nt.view_gen = e.view_gen
-		JOIN nodes nf ON e.from_id = nf.id AND nf.view_gen = e.view_gen
-		WHERE e.kind = ? AND (nt.file_path = ? OR nt.id = ?) AND e.view_gen = ?
-		ORDER BY nf.file_path`
-	rows, err := s.db.Query(q, string(graph.EdgeImports), filePath, filePath, s.viewGen)
+	rows, err := readIndexed(fileImportersSQL, func(query string) (*sql.Rows, error) {
+		return s.db.Query(query, string(graph.EdgeImports), filePath, filePath, s.viewGen)
+	})
 	panicOnFatal(err)
 	if rows == nil {
 		// swallowed teardown-race error: read returns empty (see panicOnFatal)
@@ -516,87 +524,127 @@ func (s *Store) EdgesByKinds(kinds []graph.EdgeKind) iter.Seq[*graph.Edge] {
 	}
 }
 
-// externalCallTargetPredicate selects edges whose target is an
-// external-package terminal (dep:: / stdlib:: / external::, including the
-// per-repo-prefixed stdlib form) or an already-materialised
-// external-call:: node. Shared verbatim by ExternalCallCandidateEdges and
-// the edges_external partial index (schema.go) so SQLite matches the
-// partial index for the query — keep the two identical.
-const externalCallTargetPredicate = `(to_id GLOB 'dep::*' OR to_id GLOB 'external::*' OR to_id GLOB 'stdlib::*' OR to_id GLOB '*::stdlib::*' OR to_id GLOB 'external-call::*')`
+// externalEdgesSQL selects from the edges, aliased e, of the given number of kinds
+// whose target is an external-package terminal (dep:: / stdlib:: / external::,
+// including the per-repo-prefixed stdlib form) or an already-materialised
+// external-call:: node. It binds the generation, then the kinds.
+//
+// symbol_ids_external holds those targets of every generation, so reading from it
+// costs a seek per external target of the whole store. A generation with few edges
+// of the kinds is read from its edges instead.
+func (s *Store) externalEdgesSQL(selected string, args []any) string {
+	source := externalEdgesByKind
+	if s.manyEdgesOfKinds(args) {
+		source = externalEdgesByTarget
+	}
+	return `SELECT ` + selected + ` FROM ` + source + ` WHERE e.view_gen = ? AND e.kind IN (` + inPlaceholders(len(args)-1) + `) AND ` + symbolExternalPredicate
+}
+
+const (
+	externalEdgesByTarget = `symbol_ids AS target INDEXED BY ` + symbolExternalIndexName + ` CROSS JOIN edges AS e INDEXED BY edges_by_to ON e.to_key = target.key`
+	externalEdgesByKind   = `edges AS e` + edgesByKindHint + ` CROSS JOIN symbol_ids AS target ON target.key = e.to_key`
+)
+
+// manyEdgesOfKinds reports whether a generation has so many edges of some kinds
+// that finding the external ones by their targets pays. args are the generation
+// and the kinds.
+func (s *Store) manyEdgesOfKinds(args []any) bool {
+	const many = 4096
+	edges, err := readIndexed(`SELECT COUNT(*) FROM (SELECT 1 FROM edges AS e`+edgesByKindHint+` WHERE e.view_gen = ? AND e.kind IN (`+inPlaceholders(len(args)-1)+`) LIMIT `+strconv.Itoa(many)+`)`,
+		func(query string) (edges int, err error) {
+			err = s.db.QueryRow(query, args...).Scan(&edges)
+			return edges, err
+		})
+	panicOnFatal(err)
+	return edges == many
+}
 
 // ExternalCallCandidateEdges implements graph.ExternalCallCandidates: it
 // returns only the call / reference edges the external-call synthesizer
 // might act on, selected server-side so the whole call-edge table never
-// crosses into Go just to be prefix-filtered. The GLOB predicate is
-// served by the edges_external partial index.
+// crosses into Go just to be prefix-filtered.
 func (s *Store) ExternalCallCandidateEdges() []*graph.Edge {
-	q := `SELECT ` + lookupEdgeCols + ` FROM edges
-		WHERE kind IN ('calls','references') AND ` + externalCallTargetPredicate + `
-		  AND view_gen = ?
-		ORDER BY id`
-	return s.queryEdgesSQL(q, s.viewGen)
+	args := []any{s.viewGen, string(graph.EdgeCalls), string(graph.EdgeReferences)}
+	return s.queryEdgesSQL(s.externalEdgesSQL(lookupQualifiedEdgeCols, args)+` ORDER BY e.id`, args...)
 }
 
-// ExternalCallCandidateEdgesSeq uses the same partial-index predicate as the
-// slice projection, with a stable rowid window and bounded decoded pages.
+// externalCallPageRows and externalCallPageBytes bound one decoded page.
+const (
+	externalCallPageRows  = 512
+	externalCallPageBytes = 4 << 20
+)
+
+// ExternalCallCandidateEdgesSeq is the slice projection in bounded pages, calls
+// before references and each by target. A callback may write between pages. Edges
+// and targets that were added since the walk began are not visited, but an edge
+// that a callback moves to a later one of the old targets is visited there too.
 func (s *Store) ExternalCallCandidateEdgesSeq() iter.Seq[*graph.Edge] {
 	return func(yield func(*graph.Edge) bool) {
-		var highWater int64
-		if err := s.db.QueryRow(`SELECT COALESCE(MAX(id), 0) FROM edges`).Scan(&highWater); err != nil {
+		var last externalCallPosition
+		if err := s.db.QueryRow(`SELECT (SELECT max(key) FROM symbol_ids), (SELECT coalesce(max(id), 0) FROM edges)`).Scan(&last.target, &last.edge); err != nil {
 			panicOnFatal(err)
 			return
 		}
-		// A single kind lets the partial index stream rowids without sorting
-		// the remaining range on every page. Keep one window across both kinds
-		// so callback mutations cannot enter the second stream.
 		for _, kind := range []graph.EdgeKind{graph.EdgeCalls, graph.EdgeReferences} {
-			var after int64
-			for after < highWater {
-				page, err := s.externalCallCandidatePage(kind, after, highWater)
-				if err != nil {
+			byTarget := s.manyEdgesOfKinds([]any{s.viewGen, string(kind)})
+			for after, more := (externalCallPosition{}), true; more; {
+				var page []*graph.Edge
+				var err error
+				if page, after, more, err = s.externalCallCandidatePage(kind, byTarget, after, last); err != nil {
 					panicOnFatal(err)
 					return
 				}
-				if len(page.Edges) == 0 {
-					break
-				}
-				for _, edge := range page.Edges {
+				for _, edge := range page {
 					if !yield(edge) {
 						return
 					}
 				}
-				after = page.NextID
 			}
 		}
 	}
 }
 
-func (s *Store) externalCallCandidatePage(kind graph.EdgeKind, after, highWater int64) (graph.UnresolvedEdgePage, error) {
-	page := graph.UnresolvedEdgePage{NextID: after}
-	// With LIMIT, SQLite can prefer the full rowid range even after ANALYZE.
-	// Pin the existing partial index so sparse external terminals stay cheap.
-	rows, err := s.db.Query(`SELECT id, `+lookupEdgeCols+` FROM edges INDEXED BY edges_external
-		WHERE view_gen = ? AND id > ? AND id <= ?
-		AND kind = ? AND `+externalCallTargetPredicate+`
-		ORDER BY id LIMIT 512`, s.viewGen, after, highWater, kind)
+// externalCallPosition is where a walk over the external calls of one kind is:
+// at an edge of a target. A walk by kind has no target.
+type externalCallPosition struct{ target, edge int64 }
+
+// externalCallCandidatePage reads the edges after a position, up to last. It
+// returns the position of the last one and whether there may be more.
+func (s *Store) externalCallCandidatePage(kind graph.EdgeKind, byTarget bool, after, last externalCallPosition) (page []*graph.Edge, at externalCallPosition, more bool, err error) {
+	read := s.newEdgeReader()
+	rows, err := readIndexed(read.sql(externalCallPageSQL(byTarget)), func(query string) (*sql.Rows, error) {
+		return s.db.Query(query, s.viewGen, string(kind), after.target, after.edge, last.target, last.edge)
+	})
 	if err != nil {
-		return page, err
+		return nil, after, false, err
 	}
 	defer rows.Close()
-	bytesUsed := 0
+	scanner, scanned, bytesUsed := analysisEdgePageScanner{rows: rows}, 0, 0
 	for rows.Next() {
-		id, edge, size, err := scanUnresolvedEdge(rows)
+		id, edge, size, err := read.scanUnresolved(&scanner)
 		if err != nil {
-			return page, err
+			return nil, after, false, err
 		}
-		page.NextID = id
-		page.Edges = append(page.Edges, edge)
-		bytesUsed += size
-		if bytesUsed >= 4<<20 {
-			break
+		scanned++
+		at = externalCallPosition{target: scanner.id, edge: id}
+		if edge != nil {
+			page = append(page, edge)
+		}
+		if bytesUsed += size; bytesUsed >= externalCallPageBytes {
+			return page, at, true, nil
 		}
 	}
-	return page, rows.Err()
+	return page, at, scanned == externalCallPageRows, rows.Err()
+}
+
+func externalCallPageSQL(byTarget bool) string {
+	const cols, of, limit = `, e.id, ` + lookupQualifiedEdgeCols + ` FROM `,
+		` WHERE e.view_gen = ?1 AND e.kind = ?2 AND e.id <= ?6 AND ` + symbolExternalPredicate + ` AND `, ` LIMIT `
+	if byTarget {
+		return `SELECT target.key` + cols + externalEdgesByTarget + of + `target.key BETWEEN ?3 AND ?5
+ AND e.id > CASE target.key WHEN ?3 THEN ?4 ELSE 0 END ORDER BY target.key, e.id` + limit + strconv.Itoa(externalCallPageRows)
+	}
+	return `SELECT 0` + cols + externalEdgesByKind + of + `e.id > ?4 ORDER BY e.id` + limit + strconv.Itoa(externalCallPageRows)
 }
 
 // DistinctExternalTargets performs the Go external-attribution discovery as
@@ -607,15 +655,13 @@ func (s *Store) DistinctExternalTargets(kinds []graph.EdgeKind, fileSuffix strin
 	if len(args) == 0 {
 		return nil
 	}
-	q := `SELECT DISTINCT to_id FROM edges
-		WHERE kind IN (` + inPlaceholders(len(args)) + `) AND ` + externalCallTargetPredicate + `
-		  AND view_gen = ?`
-	args = append(args, s.viewGen)
+	args = append([]any{s.viewGen}, args...)
+	q := s.externalEdgesSQL(`DISTINCT target.text`, args)
 	if fileSuffix != "" {
-		q += ` AND substr(file_path, -length(?)) = ?`
+		q += ` AND (SELECT substr(text, -length(?)) = ? FROM edge_paths WHERE key = e.file_key)`
 		args = append(args, fileSuffix, fileSuffix)
 	}
-	rows, err := s.db.Query(q+` ORDER BY to_id`, args...)
+	rows, err := readIndexed(q+` ORDER BY target.text`, func(query string) (*sql.Rows, error) { return s.db.Query(query, args...) })
 	panicOnFatal(err)
 	if rows == nil {
 		return nil
@@ -721,6 +767,21 @@ func scanNodePage(ctx context.Context, db *sql.DB, q string, args ...any) ([]*gr
 	return out, scanned, lastID, nil
 }
 
+// nodesByKindsInLanguageSQL sorts by +id so the planner cannot walk the whole generation to avoid the sort.
+func nodesByKindsInLanguageSQL(kinds int) string {
+	return `SELECT ` + lookupNodeCols + ` FROM nodes WHERE view_gen = ? AND language = ? AND kind IN (` +
+		inPlaceholders(kinds) + `) ORDER BY +id`
+}
+
+// NodesByKindsInLanguage implements graph.LanguageKindNodesReader.
+func (s *Store) NodesByKindsInLanguage(language string, kinds []graph.NodeKind) []*graph.Node {
+	_, args := aggDedupeNodeKinds(kinds)
+	if len(args) == 0 {
+		return nil
+	}
+	return s.queryNodesSQL(nodesByKindsInLanguageSQL(len(args)), append([]any{s.viewGen, language}, args...)...)
+}
+
 // nodesByKindsPageSize bounds one NodesByKinds page (one read transaction).
 var nodesByKindsPageSize = 4096
 
@@ -733,7 +794,9 @@ func nodesByKindsPageSQL(kinds int) string {
 
 // EdgeAdjacencyForKinds streams (from, to) id pairs for edges whose
 // kind is in edgeKinds and whose endpoints both have a kind in
-// nodeKinds; honours early-stop. Empty kinds yields nothing.
+// nodeKinds; honours early-stop. Empty kinds yields nothing. Each node's
+// key is looked up once and the edges are read as keys: two texts per
+// edge cost more than the edges.
 func (s *Store) EdgeAdjacencyForKinds(edgeKinds []graph.EdgeKind, nodeKinds []graph.NodeKind) iter.Seq[[2]string] {
 	ctx := s.readContext()
 	_, eArgs := aggDedupeEdgeKinds(edgeKinds)
@@ -742,34 +805,67 @@ func (s *Store) EdgeAdjacencyForKinds(edgeKinds []graph.EdgeKind, nodeKinds []gr
 		if len(eArgs) == 0 || len(nArgs) == 0 {
 			return
 		}
-		args := append([]any(nil), eArgs...)
-		args = append(args, nArgs...)
-		args = append(args, nArgs...)
-		args = append(args, s.viewGen)
-		q := `SELECT e.from_id, e.to_id
-			FROM edges e
-			JOIN nodes nf ON e.from_id = nf.id AND nf.view_gen = e.view_gen
-			JOIN nodes nt ON e.to_id = nt.id AND nt.view_gen = e.view_gen
-			WHERE e.kind IN (` + inPlaceholders(len(eArgs)) + `)
-			AND nf.kind IN (` + inPlaceholders(len(nArgs)) + `)
-			AND nt.kind IN (` + inPlaceholders(len(nArgs)) + `)
-			AND e.view_gen = ?`
-		rows, err := s.db.QueryContext(ctx, q, args...)
+		// One snapshot: a node must not go away between the two reads.
+		tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 		analysisProjectionReadError(ctx, err)
-		if rows == nil {
+		if tx == nil {
 			// swallowed teardown-race error: read returns empty (see panicOnFatal)
 			return
 		}
-		defer rows.Close()
-		for rows.Next() {
-			var from, to string
-			analysisProjectionReadError(ctx, rows.Scan(&from, &to))
-			if !yield([2]string{from, to}) {
-				return
+		defer func() { _ = tx.Rollback() }()
+		ids := make(map[int64]string)
+		aggScanKeyedIDs(ctx, tx, `SELECT known.key, n.id
+			FROM nodes n CROSS JOIN symbol_ids AS known ON known.text = n.id
+			WHERE n.kind IN (`+inPlaceholders(len(nArgs))+`) AND n.view_gen = ?`,
+			slices.Concat(nArgs, []any{s.viewGen}), ids)
+		s.aggScanEdgeKeys(ctx, tx, eArgs, func(fromKey, toKey int64) bool {
+			from, ok := ids[fromKey]
+			if !ok {
+				return true
 			}
-		}
-		analysisProjectionReadError(ctx, rows.Err())
+			to, ok := ids[toKey]
+			return !ok || yield([2]string{from, to})
+		})
 	}
+}
+
+// aggScanKeyedIDs adds the (key, id) rows of a query to ids.
+func aggScanKeyedIDs(ctx context.Context, tx *sql.Tx, query string, args []any, ids map[int64]string) {
+	rows, err := tx.QueryContext(ctx, query, args...)
+	analysisProjectionReadError(ctx, err)
+	if rows == nil {
+		// swallowed teardown-race error: read returns empty (see panicOnFatal)
+		return
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var key int64
+		var id string
+		analysisProjectionReadError(ctx, rows.Scan(&key, &id))
+		ids[key] = id
+	}
+	analysisProjectionReadError(ctx, rows.Err())
+}
+
+// aggScanEdgeKeys calls yield with the endpoint keys of every edge of the
+// kinds until it returns false.
+func (s *Store) aggScanEdgeKeys(ctx context.Context, tx *sql.Tx, kinds []any, yield func(fromKey, toKey int64) bool) {
+	rows, err := tx.QueryContext(ctx, `SELECT from_key, to_key FROM edges WHERE kind IN (`+inPlaceholders(len(kinds))+`) AND view_gen = ?`,
+		slices.Concat(kinds, []any{s.viewGen})...)
+	analysisProjectionReadError(ctx, err)
+	if rows == nil {
+		// swallowed teardown-race error: read returns empty (see panicOnFatal)
+		return
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var fromKey, toKey int64
+		analysisProjectionReadError(ctx, rows.Scan(&fromKey, &toKey))
+		if !yield(fromKey, toKey) {
+			return
+		}
+	}
+	analysisProjectionReadError(ctx, rows.Err())
 }
 
 // NodeDegreeCounts returns per-node in/out/usage-in edge counts for the
@@ -788,13 +884,13 @@ func (s *Store) NodeDegreeCounts(ids []string, usageKinds []graph.EdgeKind) []gr
 		usageExpr := `0`
 		var usageInline []any
 		if len(usageArgs) > 0 {
-			usageExpr = `(SELECT COUNT(*) FROM edges e WHERE e.to_id = n.id AND e.kind IN (` +
+			usageExpr = `(SELECT COUNT(*) FROM edges e WHERE e.to_key = (SELECT key FROM symbol_ids WHERE text = n.id) AND e.kind IN (` +
 				inPlaceholders(len(usageArgs)) + `) AND e.view_gen = ?)`
 			usageInline = append(append([]any(nil), usageArgs...), s.viewGen)
 		}
 		q := `SELECT n.id,
-			(SELECT COUNT(*) FROM edges e WHERE e.to_id = n.id AND e.view_gen = ?) AS in_count,
-			(SELECT COUNT(*) FROM edges e WHERE e.from_id = n.id AND e.view_gen = ?) AS out_count,
+			(SELECT COUNT(*) FROM edges e WHERE e.to_key = (SELECT key FROM symbol_ids WHERE text = n.id) AND e.view_gen = ?) AS in_count,
+			(SELECT COUNT(*) FROM edges e WHERE e.from_key = (SELECT key FROM symbol_ids WHERE text = n.id) AND e.view_gen = ?) AS out_count,
 			` + usageExpr + ` AS usage_in
 		FROM nodes n
 		WHERE n.id IN (` + inPlaceholders(len(chunk)) + `) AND n.view_gen = ?`
@@ -840,14 +936,14 @@ func (s *Store) NodeFanCounts(ids []string, fanInKinds, fanOutKinds []graph.Edge
 		fanInExpr := `0`
 		var inInline []any
 		if len(inArgs) > 0 {
-			fanInExpr = `(SELECT COUNT(*) FROM edges e WHERE e.to_id = n.id AND e.kind IN (` +
+			fanInExpr = `(SELECT COUNT(*) FROM edges e WHERE e.to_key = (SELECT key FROM symbol_ids WHERE text = n.id) AND e.kind IN (` +
 				inPlaceholders(len(inArgs)) + `) AND e.view_gen = ?)`
 			inInline = append(append([]any(nil), inArgs...), s.viewGen)
 		}
 		fanOutExpr := `0`
 		var outInline []any
 		if len(outArgs) > 0 {
-			fanOutExpr = `(SELECT COUNT(*) FROM edges e WHERE e.from_id = n.id AND e.kind IN (` +
+			fanOutExpr = `(SELECT COUNT(*) FROM edges e WHERE e.from_key = (SELECT key FROM symbol_ids WHERE text = n.id) AND e.kind IN (` +
 				inPlaceholders(len(outArgs)) + `) AND e.view_gen = ?)`
 			outInline = append(append([]any(nil), outArgs...), s.viewGen)
 		}
@@ -889,31 +985,29 @@ func (s *Store) CommunityCrossingsByKind(kinds []graph.EdgeKind, nodeToComm map[
 	if len(args) == 0 || len(nodeToComm) == 0 {
 		return nil
 	}
-	q := `SELECT from_id, to_id FROM edges WHERE kind IN (` + inPlaceholders(len(args)) + `) AND view_gen = ?`
-	rows, err := s.db.QueryContext(ctx, q, append(args, s.viewGen)...)
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	analysisProjectionReadError(ctx, err)
-	if rows == nil {
+	if tx == nil {
 		// swallowed teardown-race error: read returns empty (see panicOnFatal)
 		return nil
 	}
-	defer rows.Close()
+	defer func() { _ = tx.Rollback() }()
+	// As in EdgeAdjacencyForKinds: one lookup per node, none per edge.
+	ids := make(map[int64]string, len(nodeToComm))
+	for chunk := range slices.Chunk(slices.Collect(maps.Keys(nodeToComm)), lookupChunkSize) {
+		aggScanKeyedIDs(ctx, tx, `SELECT key, text FROM symbol_ids WHERE text IN (`+inPlaceholders(len(chunk))+`)`, toAnyArgs(chunk), ids)
+	}
 	out := make(map[string]int)
-	for rows.Next() {
-		var from, to string
-		analysisProjectionReadError(ctx, rows.Scan(&from, &to))
-		fromComm, ok := nodeToComm[from]
+	s.aggScanEdgeKeys(ctx, tx, args, func(fromKey, toKey int64) bool {
+		from, ok := ids[fromKey]
 		if !ok {
-			continue
+			return true
 		}
-		toComm, ok := nodeToComm[to]
-		if !ok {
-			continue
-		}
-		if fromComm != toComm {
+		if to, ok := ids[toKey]; ok && nodeToComm[from] != nodeToComm[to] {
 			out[from]++
 		}
-	}
-	analysisProjectionReadError(ctx, rows.Err())
+		return true
+	})
 	if len(out) == 0 {
 		return nil
 	}

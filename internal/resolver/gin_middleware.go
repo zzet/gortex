@@ -32,7 +32,7 @@ func ResolveGinMiddlewareCalls(g graph.Store) int {
 	var dispatchers []*graph.Node
 	var registrars []*graph.Node
 	nameIndex := map[string][]*graph.Node{}
-	for _, n := range nodesByKindsOrAll(g, graph.KindMethod, graph.KindFunction) {
+	for _, n := range nodesByKindsInLanguage(g, "go", graph.KindMethod, graph.KindFunction) {
 		if n == nil {
 			continue
 		}
@@ -51,6 +51,10 @@ func ResolveGinMiddlewareCalls(g graph.Store) int {
 	// no Gin-style indirection to bridge.
 	if len(dispatchers) == 0 || len(registrars) == 0 {
 		return 0
+	}
+	// A .templ file can declare Go handlers.
+	for _, n := range nodesByKindsInLanguage(g, "templ", graph.KindMethod, graph.KindFunction) {
+		nameIndex[n.Name] = append(nameIndex[n.Name], n)
 	}
 
 	// Collect the distinct handler names registered anywhere, deterministically.

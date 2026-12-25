@@ -1,6 +1,7 @@
 package resolver
 
 import (
+	"context"
 	"fmt"
 	"iter"
 	"path/filepath"
@@ -1348,7 +1349,17 @@ func RunFrameworkSynthesizersWithSelection(
 	g graph.Store,
 	selection FrameworkSynthesizerSelection,
 ) FrameworkSynthReport {
-	return runFrameworkSynthesizersScoped(g, nil, nil, false, true, selection)
+	rep, _ := RunFrameworkSynthesizersWithSelectionContext(context.Background(), g, selection)
+	return rep
+}
+
+// RunFrameworkSynthesizersWithSelectionContext is RunFrameworkSynthesizersWithSelection that stops between passes when ctx is cancelled.
+func RunFrameworkSynthesizersWithSelectionContext(
+	ctx context.Context,
+	g graph.Store,
+	selection FrameworkSynthesizerSelection,
+) (FrameworkSynthReport, error) {
+	return runFrameworkSynthesizersScoped(ctx, g, nil, nil, false, true, selection)
 }
 
 // RunFrameworkSynthesizersScoped is RunFrameworkSynthesizers with an armed
@@ -1360,9 +1371,10 @@ func RunFrameworkSynthesizersWithSelection(
 // passes use the changed repositories plus their exact reverse dependency
 // frontier; nil scope retains full/cold whole-graph reconciliation.
 func RunFrameworkSynthesizersScoped(g graph.Store, scope map[string]bool) FrameworkSynthReport {
-	return runFrameworkSynthesizersScoped(
-		g, scope, nil, false, true, AllFrameworkSynthesizers(),
+	rep, _ := runFrameworkSynthesizersScoped(
+		context.Background(), g, scope, nil, false, true, AllFrameworkSynthesizers(),
 	)
+	return rep
 }
 
 // RunFrameworkSynthesizersScopedWithCensus is the full-coverage batch form:
@@ -1376,9 +1388,10 @@ func RunFrameworkSynthesizersScopedWithCensus(
 	scope map[string]bool,
 	censusEligible bool,
 ) FrameworkSynthReport {
-	return runFrameworkSynthesizersScoped(
-		g, scope, nil, censusEligible, true, AllFrameworkSynthesizers(),
+	rep, _ := runFrameworkSynthesizersScoped(
+		context.Background(), g, scope, nil, censusEligible, true, AllFrameworkSynthesizers(),
 	)
+	return rep
 }
 
 // RunFrameworkSynthesizersScopedWithCensusAndSelection is the configurable
@@ -1389,9 +1402,10 @@ func RunFrameworkSynthesizersScopedWithCensusAndSelection(
 	censusEligible bool,
 	selection FrameworkSynthesizerSelection,
 ) FrameworkSynthReport {
-	return runFrameworkSynthesizersScoped(
-		g, scope, nil, censusEligible, true, selection,
+	rep, _ := runFrameworkSynthesizersScoped(
+		context.Background(), g, scope, nil, censusEligible, true, selection,
 	)
+	return rep
 }
 
 // RunFrameworkSynthesizersScopedForFiles is the exact incremental form. The
@@ -1404,9 +1418,10 @@ func RunFrameworkSynthesizersScopedForFiles(
 	filePaths []string,
 	csharpHierarchyChanged bool,
 ) FrameworkSynthReport {
-	return runFrameworkSynthesizersScoped(
-		g, scope, filePaths, false, csharpHierarchyChanged, AllFrameworkSynthesizers(),
+	rep, _ := runFrameworkSynthesizersScoped(
+		context.Background(), g, scope, filePaths, false, csharpHierarchyChanged, AllFrameworkSynthesizers(),
 	)
+	return rep
 }
 
 // RunFrameworkSynthesizersScopedForFilesWithSelection is the configurable
@@ -1418,9 +1433,10 @@ func RunFrameworkSynthesizersScopedForFilesWithSelection(
 	csharpHierarchyChanged bool,
 	selection FrameworkSynthesizerSelection,
 ) FrameworkSynthReport {
-	return runFrameworkSynthesizersScoped(
-		g, scope, filePaths, false, csharpHierarchyChanged, selection,
+	rep, _ := runFrameworkSynthesizersScoped(
+		context.Background(), g, scope, filePaths, false, csharpHierarchyChanged, selection,
 	)
+	return rep
 }
 
 func frameworkScopeForFiles(
@@ -1443,19 +1459,20 @@ func frameworkScopeForFiles(
 }
 
 func runFrameworkSynthesizersScoped(
+	ctx context.Context,
 	g graph.Store,
 	scope map[string]bool,
 	filePaths []string,
 	censusEligible bool,
 	csharpHierarchyChanged bool,
 	selection FrameworkSynthesizerSelection,
-) FrameworkSynthReport {
+) (FrameworkSynthReport, error) {
 	rep := FrameworkSynthReport{}
 	if g == nil {
-		return rep
+		return rep, ctx.Err()
 	}
 	if selection.none() {
-		return rep
+		return rep, ctx.Err()
 	}
 	// A changed-file frontier is always partial, even when a legacy caller lost
 	// its repository prefix (notably the empty-prefix single-repository shape).
@@ -1491,6 +1508,9 @@ func runFrameworkSynthesizersScoped(
 		fullReadCache = newFrameworkFullReadCache()
 	}
 	for _, s := range defaultFrameworkSynthesizers() {
+		if err := ctx.Err(); err != nil {
+			return rep, err
+		}
 		if !selection.allows(s.Name()) {
 			candidates.streams.releasePass(s.Name(), nil)
 			continue
@@ -1585,6 +1605,9 @@ func runFrameworkSynthesizersScoped(
 	// The registry consumed or discarded every armed buffer. Release the
 	// shared node snapshot before the independent tail gates and claimers run.
 	candidates.streams = nil
+	if err := ctx.Err(); err != nil {
+		return rep, err
+	}
 	// Drop coincidental cross-language-family reference/import results before
 	// the claiming resolvers run, so a gated edge cannot be mistaken for a
 	// resolved placeholder downstream. Bridge synthesizers are exempt.
@@ -1593,6 +1616,9 @@ func runFrameworkSynthesizersScoped(
 		rep.Gated = applyFrameworkFamilyGateScopedForFiles(g, executionScope, filePaths)
 	}
 	rep.GateMillis = time.Since(gateStart).Milliseconds()
+	if err := ctx.Err(); err != nil {
+		return rep, err
+	}
 	// Claiming resolvers run last — after every framework synthesizer has
 	// had its chance to consume a pre-stamped placeholder, but before
 	// external-call synthesis classifies the residual unresolved refs as
@@ -1611,6 +1637,9 @@ func runFrameworkSynthesizersScoped(
 		rep.Per = append(rep.Per, SynthCount{Name: r.Name(), Edges: n})
 		rep.Total += n
 	}
+	if err := ctx.Err(); err != nil {
+		return rep, err
+	}
 	// Receiver-type gate runs last: it corrects (demotes) already-bound C#
 	// member calls, so it must see the settled call graph.
 	demoteStart := time.Now()
@@ -1628,7 +1657,7 @@ func runFrameworkSynthesizersScoped(
 		rep.GDScriptReceiverGated = DemoteGDScriptReceiverMismatches(g)
 	}
 	rep.DemoteMillis = time.Since(demoteStart).Milliseconds()
-	return rep
+	return rep, nil
 }
 
 // frameworkStrictFamilies enumerates every non-empty languageFamily value.

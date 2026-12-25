@@ -93,10 +93,11 @@ def test_cart():
 
 // TestIndex_PythonLocalPackageImportsStayOffPyPI indexes a local package and
 // importers of the names resolvePythonModuleExtern cannot bind: a submodule,
-// a module-level constant, a class re-exported by __init__.py, and a sibling
-// script's constant. Their per-name import edges stay unresolved through
-// resolution and module attribution, so none records the local package as a
-// pypi dependency; a third-party name still lands on its pypi module.
+// a module-level constant and a sibling script's constant. Their per-name
+// import edges stay unresolved through resolution and module attribution, so
+// none records the local package as a pypi dependency; a class re-exported by
+// __init__.py binds to its definition, and a third-party name still lands on
+// its pypi module.
 func TestIndex_PythonLocalPackageImportsStayOffPyPI(t *testing.T) {
 	dir := t.TempDir()
 	files := map[string]string{
@@ -134,7 +135,7 @@ func TestIndex_PythonLocalPackageImportsStayOffPyPI(t *testing.T) {
 	for _, c := range []struct{ file, target string }{
 		{"app/sub_only.py", "unresolved::extern::pkg.submodule::submodule"},
 		{"app/main.py", "unresolved::extern::pkg.consts.MAX_SIZE::MAX_SIZE"},
-		{"app/main.py", "unresolved::extern::pkg.Widget::Widget"},
+		{"app/main.py", "pkg/widgets.py::Widget"},
 		{"scripts/tool.py", "unresolved::extern::common.LIMIT::LIMIT"},
 	} {
 		require.Contains(t, edgesTo(c.file, graph.EdgeImports), c.target, "per-name import edge of %s", c.file)

@@ -7,6 +7,7 @@ import (
 	"reflect"
 	"sort"
 	"testing"
+	"time"
 
 	"github.com/zzet/gortex/internal/graph"
 )
@@ -138,6 +139,76 @@ func TestOverrideDispatchCallProjectionClosesPagesAndFreezesHighWater(t *testing
 	s.AddEdge(&graph.Edge{From: caller.ID, To: "unresolved::*.after", Kind: graph.EdgeCalls, FilePath: "a.java", Line: 4})
 	if len(s.GetOutEdges(caller.ID)) != 4 {
 		t.Fatal("early-stop cursor was not closed before the following write")
+	}
+}
+
+func TestOverrideDispatchCallProjectionDoesNotWaitForTheWriter(t *testing.T) {
+	s, err := Open(filepath.Join(t.TempDir(), "graph.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	seedOverrideDispatchProjection(s)
+
+	s.writeMu.Lock()
+	done := make(chan []graph.OverrideDispatchCall, 1)
+	go func() { done <- collectOverrideDispatchRows(s, nil, 1) }()
+	select {
+	case rows := <-done:
+		s.writeMu.Unlock()
+		if len(rows) != 2 {
+			t.Fatalf("scan beside a held writer returned %d rows, want 2: %#v", len(rows), rows)
+		}
+	case <-time.After(10 * time.Second):
+		s.writeMu.Unlock()
+		<-done
+		t.Fatal("scan waited for the store writer")
+	}
+}
+
+func TestOverrideDispatchCallProjectionStaysInItsGeneration(t *testing.T) {
+	base, err := Open(filepath.Join(t.TempDir(), "graph.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer base.Close()
+	handles := map[string]*Store{"base": base, "derived": base.AtGeneration(1)}
+	for name, s := range handles {
+		caller := &graph.Node{ID: "repo::Caller.run", Kind: graph.KindMethod, Language: "java", RepoPrefix: "repo"}
+		s.AddBatch([]*graph.Node{caller}, []*graph.Edge{
+			{From: caller.ID, To: "unresolved::*." + name, Kind: graph.EdgeCalls, FilePath: "a.java", Line: 1},
+		})
+	}
+	for name, s := range handles {
+		rows := collectOverrideDispatchRows(s, nil, 1)
+		if len(rows) != 1 || rows[0].To != "unresolved::*."+name {
+			t.Fatalf("%s generation returned %#v", name, rows)
+		}
+	}
+}
+
+// A cold bulk load drops edges_by_kind until it ends.
+func TestOverrideDispatchCallProjectionReadsInsideABulkLoad(t *testing.T) {
+	s, err := Open(filepath.Join(t.TempDir(), "graph.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	s.BeginBulkLoad()
+	seedOverrideDispatchProjection(s)
+	var indexed bool
+	if err := s.bulkConn.QueryRowContext(t.Context(), `SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name = ?)`, edgesByKindIndexName).Scan(&indexed); err != nil {
+		t.Fatal(err)
+	}
+	if indexed {
+		t.Fatal("edges_by_kind is still there")
+	}
+	inside := collectOverrideDispatchRows(s, nil, 1)
+	if err := s.FlushBulk(); err != nil {
+		t.Fatal(err)
+	}
+	if after := collectOverrideDispatchRows(s, nil, 1); len(inside) != 2 || !reflect.DeepEqual(inside, after) {
+		t.Fatalf("inside the load %#v, after it %#v", inside, after)
 	}
 }
 

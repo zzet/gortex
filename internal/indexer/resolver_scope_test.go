@@ -249,7 +249,7 @@ func realRepoDurableDigest(t *testing.T, store *store_sqlite.Store) map[string]s
 	queries := map[string]string{
 		"edges": `SELECT from_id, to_id, kind, file_path, line, confidence, confidence_label, origin, tier,
 			cross_repo, view_gen, hex(meta), resolve_terminal, resolve_terminal_reason, semantic_source
-			FROM edges ORDER BY from_id, to_id, kind, file_path, line, view_gen`,
+			FROM edges_text ORDER BY from_id, to_id, kind, file_path, line, view_gen`,
 		"nodes": `SELECT id, view_gen, kind, name, qual_name, file_path, start_line, end_line, start_column, end_column,
 			language, repo_prefix, workspace_id, project_id, signature, visibility, doc, external, return_type,
 			is_async, is_static, is_abstract, is_exported, data_class, clone_sig, hex(meta), semantic_type,

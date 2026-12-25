@@ -356,6 +356,18 @@ func TestChangeSessionUnknownSignatureIsUnverified(t *testing.T) {
 	}
 }
 
+func TestChangeSessionFieldIsUnsupported(t *testing.T) {
+	f := newChangeFixture(t)
+	g := graph.New()
+	g.AddNode(&graph.Node{ID: "a.go::T.Size", Kind: graph.KindField, Name: "Size", Language: "go"})
+	work := changeWork{}
+	check := f.s.changeCheckFor(f.ctx, g, "a.go::T.Size", "Size int64", analysis.SignatureUnknown, changeWitness{Known: true}, true, nil, &work)
+	require.Equal(t, changeUnverified, check.State)
+	require.Contains(t, check.Detail, "does not support field symbols")
+	require.False(t, check.Complete)
+	require.Zero(t, work.Verified)
+}
+
 // A file over the read limit is told apart by size and time, and does not keep
 // a record from starting.
 func TestChangeSessionLargeFile(t *testing.T) {
@@ -972,7 +984,7 @@ func TestChangeSessionLinkedWorktree(t *testing.T) {
 	call := func(cwd string, operation func(context.Context) (*changeReport, error)) (report *changeReport, err error) {
 		t.Helper()
 		req := mcplib.CallToolRequest{}
-		req.Params.Name, req.Params.Arguments = "detect_changes", map[string]any{}
+		req.Params.Name, req.Params.Arguments = changeToolName, map[string]any{"action": "begin", "intent": "x"}
 		handler := f.srv.wrapToolHandler(func(ctx context.Context, _ mcplib.CallToolRequest) (*mcplib.CallToolResult, error) {
 			report, err = operation(ctx)
 			return mcplib.NewToolResultText("{}"), nil

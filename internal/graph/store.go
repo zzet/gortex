@@ -89,7 +89,7 @@ type UnresolvedEdgeScan struct {
 	// ScopeAnchors carries the scoped pass's repo prefixes. Consumed by
 	// SkipTerminal (a stamped edge anchored to a scope repo in either
 	// endpoint is still returned) and by ScopeFilter below. Membership is
-	// tested against the from_repo / to_repo_unresolved generated columns —
+	// tested against the repo / unresolved_repo generated columns —
 	// SQLite-side mirrors of graph.RepoPrefixOfID / UnresolvedRepoPrefix —
 	// with NULL always passing through (fail-open), so the consumer's exact
 	// in-memory filters remain the semantic authority.
@@ -215,8 +215,11 @@ type Store interface {
 	// move it again, or reuse an identity an earlier row already moved, whether
 	// that identity was stored or created earlier in the batch.
 	// Losing candidates create no resolver receipt work. Disk backends may commit
-	// bounded chunks independently; the two-phase guarantee is per chunk, not
-	// across chunk boundaries. A loop of per-edge calls is not equivalent.
+	// bounded chunks independently. A chunk ends where no entry before the cut
+	// shares an identity with one after it, so the two-phase guarantee holds
+	// across chunks; only a group of shared identities too long for the backend's
+	// maximum chunk is split and keeps it per chunk. A loop of per-edge calls is
+	// not equivalent.
 	// Callers MUST first mutate the *Edge fields they want persisted
 	// (To / Kind / Origin / …) before handing the entry over — these
 	// methods read the post-mutation Edge state and update the
@@ -599,6 +602,12 @@ type SymbolHit struct {
 	NodeID string
 	Score  float64
 }
+
+// SymbolExactNameScore is the fixed score of an exact-name hit. A symbol
+// search over a corpus that holds an admissible symbol of the queried name
+// answers with those hits alone, each scored this, and skips full-text
+// ranking.
+const SymbolExactNameScore = 100.0
 
 // SymbolFTSItem is the payload BulkUpsertSymbolFTS takes per node:
 // the node's ID and its pre-tokenised text. Reused so the indexer
@@ -2106,6 +2115,11 @@ type EdgesByKindsScanner interface {
 // without touching the backend.
 type NodesByKindsScanner interface {
 	NodesByKinds(kinds []NodeKind) []*Node
+}
+
+// LanguageKindNodesReader is an optional capability: the nodes of the given kinds in one language, in id order.
+type LanguageKindNodesReader interface {
+	NodesByKindsInLanguage(language string, kinds []NodeKind) []*Node
 }
 
 // EdgeAdjacencyForKinds is an optional capability backends MAY

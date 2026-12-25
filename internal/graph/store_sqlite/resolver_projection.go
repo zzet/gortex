@@ -5,7 +5,6 @@ import (
 	"context"
 	"database/sql"
 	"iter"
-	"strings"
 
 	"github.com/zzet/gortex/internal/graph"
 )
@@ -206,17 +205,6 @@ func resolverScopedNodeProjectionSeq[T any](
 
 const resolverScopedProjectionHighWaterQuery = `SELECT id FROM nodes WHERE repo_prefix = ? AND kind = ? AND view_gen = ? ORDER BY id DESC LIMIT 1`
 
-// Base file/contract projections must seek the requested repository's sparse kind,
-// rather than visit all of its nodes before filtering. Positive generations
-// retain the generation predicate's planner eligibility: a dirty layer can
-// contain just one file beside a large base corpus.
-func resolverScopedProjectionQueryForGeneration(query string, generation int64, kind graph.NodeKind) string {
-	if generation == baseViewGeneration && (kind == graph.KindFile || kind == graph.KindContract) {
-		return strings.Replace(query, "view_gen = ?", "+view_gen = ?", 1)
-	}
-	return query
-}
-
 func resolverScopedProjectionPageQuery(columns string, started bool) string {
 	if started {
 		return `SELECT ` + columns + `
@@ -244,7 +232,7 @@ func streamResolverScopedKindProjection[T any](
 	for _, prefix := range prefixes {
 		var highWater string
 		err := s.db.QueryRow(
-			resolverScopedProjectionQueryForGeneration(resolverScopedProjectionHighWaterQuery, s.viewGen, kind), prefix, kind, s.viewGen,
+			resolverScopedProjectionHighWaterQuery, prefix, kind, s.viewGen,
 		).Scan(&highWater)
 		if err == sql.ErrNoRows {
 			continue
@@ -314,7 +302,7 @@ func fillResolverProjectionPage[T any](
 	pageSize int,
 	state *resolverProjectionPrefixState[T],
 ) bool {
-	query := resolverScopedProjectionQueryForGeneration(resolverScopedProjectionPageQuery(columns, state.started), s.viewGen, kind)
+	query := resolverScopedProjectionPageQuery(columns, state.started)
 	args := []any{state.prefix, kind, state.highWater, s.viewGen, pageSize}
 	if state.started {
 		args = []any{state.prefix, kind, state.after, state.highWater, s.viewGen, pageSize}
@@ -426,9 +414,10 @@ func (s *Store) QualifiedNodeIdentitiesSeq(kinds ...graph.NodeKind) iter.Seq[gra
 // FileNodeIdentitiesSeq keeps resolver directory indexes on a metadata-free
 // file projection. Nil prefixes mean global; non-nil empty means no rows. The
 // ID keyset preserves the prior deterministic candidate order, freezes an
-// upper boundary, and closes each bounded page before yielding.
+// upper boundary, and closes each bounded page before yielding. The base
+// generation is read from the covering file index, without the wide rows.
 func (s *Store) FileNodeIdentitiesSeq(repoPrefixes []string) iter.Seq[graph.FileNodeIdentity] {
-	return resolverNodeProjectionSeq(
+	paged := resolverNodeProjectionSeq(
 		s, []graph.NodeKind{graph.KindFile}, repoPrefixes,
 		`id, file_path, repo_prefix, workspace_id, language`,
 		func(rows *sql.Rows) (graph.FileNodeIdentity, string, error) {
@@ -437,6 +426,27 @@ func (s *Store) FileNodeIdentitiesSeq(repoPrefixes []string) iter.Seq[graph.File
 			return row, row.ID, err
 		},
 	)
+	if s.viewGen != baseViewGeneration {
+		return paged // a small layer is a direct seek by kind and generation
+	}
+	return func(yield func(graph.FileNodeIdentity) bool) {
+		var nodes []*graph.Node
+		var ok bool
+		if repoPrefixes == nil {
+			nodes, ok = s.queryFileLocations(allFileLocationsSQL, s.viewGen)
+		} else {
+			nodes, ok = s.readFileLocations(repoPrefixes)
+		}
+		if !ok {
+			paged(yield)
+			return
+		}
+		for _, n := range nodes {
+			if !yield(graph.FileNodeIdentity{ID: n.ID, FilePath: n.FilePath, RepoPrefix: n.RepoPrefix, WorkspaceID: n.WorkspaceID, Language: n.Language}) {
+				return
+			}
+		}
+	}
 }
 
 // GetInEdgeIdentitiesByNodeIDs resolves an explicit incoming-adjacency batch
@@ -456,9 +466,11 @@ func (s *Store) GetInEdgeIdentitiesByNodeIDsContext(ctx context.Context, ids []s
 	for start := 0; start < len(uniq); start += lookupChunkSize {
 		end := minInt(start+lookupChunkSize, len(uniq))
 		chunk := uniq[start:end]
-		query := `SELECT from_id, to_id, kind, file_path, line FROM edges WHERE to_id IN (` +
-			inPlaceholders(len(chunk)) + `) AND view_gen = ?`
-		rows, err := s.db.QueryContext(ctx, query, append(toAnyArgs(chunk), s.viewGen)...)
+		query := `SELECT ` + edgeIdentityTexts + ` FROM edges` + edgesByToHint + ` WHERE to_key IN ` +
+			symbolKeysSQL(len(chunk)) + ` AND view_gen = ?`
+		rows, err := readIndexed(query, func(query string) (*sql.Rows, error) {
+			return s.db.QueryContext(ctx, query, append(toAnyArgs(chunk), s.viewGen)...)
+		})
 		if err != nil {
 			return out, err
 		}

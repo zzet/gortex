@@ -239,6 +239,9 @@ type Watcher struct {
 	mu                     sync.Mutex
 	stopping               bool
 	asyncWork              sync.WaitGroup
+	stopCtx                context.Context
+	cancelStop             context.CancelFunc
+	treeReindex            func(context.Context) (*IndexResult, error)
 	readAhead              pointReadAhead
 	catchupDrain           // finishes parked catch-ups (watcher_catchup.go)
 	// patchMu serialises per-path patchGraph invocations so the
@@ -726,7 +729,10 @@ func NewWatcher(idx *Indexer, cfg config.WatchConfig, logger *zap.Logger) (*Watc
 		patterns = excludes.Builtin
 	}
 
+	stopCtx, cancelStop := context.WithCancel(context.Background())
 	return &Watcher{
+		stopCtx:           stopCtx,
+		cancelStop:        cancelStop,
 		indexer:           idx,
 		config:            cfg,
 		excludes:          excludes.NewWithIncludes(patterns, cfg.Include),
@@ -1116,7 +1122,13 @@ func (w *Watcher) startNativeAttempt(
 func (w *Watcher) Start(paths []string) (retErr error) {
 	loopLaunched := false
 	defer func() {
-		if retErr == nil || loopLaunched {
+		if retErr == nil {
+			if idx := w.currentMutationIndexer(); idx != nil && idx.unreadAfterStop.Load() {
+				w.triggerFullTreeReconcile("unread-after-stop", true)
+			}
+			return
+		}
+		if loopLaunched {
 			return
 		}
 		if w.startFailureBeforeSignal != nil {
@@ -2164,6 +2176,9 @@ func (w *Watcher) Stop() error {
 	w.stormRetryAttempt = 0
 	w.stormMu.Unlock()
 
+	if w.cancelStop != nil {
+		w.cancelStop()
+	}
 	close(w.done)
 
 	// Wait for any background live-watcher promotion goroutine to exit before
@@ -2603,7 +2618,7 @@ func (w *Watcher) triggerFullTreeReconcile(reason string, expected bool) {
 
 	if w.logger != nil {
 		if expected {
-			w.logger.Info("watcher: live watcher promoted — scheduling catch-up reconcile",
+			w.logger.Info("watcher: scheduling catch-up reconcile",
 				zap.String("reason", reason),
 				zap.String("root", w.indexer.rootPath))
 		} else {
@@ -2633,12 +2648,18 @@ func (w *Watcher) triggerFullTreeReconcile(reason string, expected bool) {
 			w.reconcileMu.Unlock()
 
 			var err error
-			if fn != nil {
+			switch {
+			case fn != nil:
 				fn()
-			} else if w.batchReindex != nil {
+			case w.treeReindex != nil:
+				_, err = w.treeReindex(w.stopCtx)
+			case w.batchReindex != nil:
 				_, err = w.batchReindex(nil)
-			} else {
-				_, err = w.indexer.IncrementalReindexPaths(w.indexer.rootPath, nil)
+			default:
+				_, err = w.indexer.reconcileTreeUntil(w.stopCtx)
+			}
+			if errors.Is(err, errReindexStopped) {
+				return
 			}
 			if err != nil && w.logger != nil {
 				w.logger.Warn("watcher: overflow reconcile failed",
@@ -4474,8 +4495,11 @@ func (w *Watcher) patchGraphWithReceiptStateRawSource(
 	// A startup replay that already checked a receipt still forces its original
 	// exact path, and a watcher retry re-runs a failed attempt in full.
 	// Otherwise the persisted hash/size/version gate identifies a duplicate;
-	// only its checked source proof may restore the prior witness.
-	if kind == ChangeModified && !receiptChecked && !preparation.isRetry() && !idx.hasPendingResolutionRetry() {
+	// only its checked source proof may restore the prior witness. A created
+	// event qualifies too: a folder copied or checked out just before the index
+	// read it still delivers one per file. A file that is new, or was deleted
+	// since, has no receipt and is indexed below.
+	if (kind == ChangeModified || kind == ChangeCreated) && !receiptChecked && !preparation.isRetry() && !idx.hasPendingResolutionRetry() {
 		duplicate, content := idx.pointDuplicateSourceContent(ctx, path)
 		if duplicate {
 			if observe != nil && content != nil {

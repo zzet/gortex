@@ -10,13 +10,19 @@ import (
 // MutationTierState is the publication evidence for one admitted path. An
 // absent timestamp is unobserved, rather than evidence of a fresh tier.
 type MutationTierState struct {
-	Generation        uint64    `json:"generation"`
-	AckAt             time.Time `json:"ack_at"`
-	FileGraphAt       time.Time `json:"file_graph_at,omitempty"`
-	RelationsAt       time.Time `json:"relations_at,omitempty"`
-	DerivedAt         time.Time `json:"derived_at,omitempty"`
-	Failed            bool      `json:"failed,omitempty"`
-	Partial           bool      `json:"partial,omitempty"`
+	Generation  uint64    `json:"generation"`
+	AckAt       time.Time `json:"ack_at"`
+	FileGraphAt time.Time `json:"file_graph_at,omitempty"`
+	RelationsAt time.Time `json:"relations_at,omitempty"`
+	DerivedAt   time.Time `json:"derived_at,omitempty"`
+	Failed      bool      `json:"failed,omitempty"`
+	// Superseded means the ticket ended unpublished because the checkout moved
+	// on. It is never set with Failed. Only a checkout ticket ends this way, so
+	// TierPaths, which lists watcher tickets, never returns it: a checkout read
+	// is fresh when its route describes the working copy, whatever its edits'
+	// receipts say.
+	Superseded        bool `json:"superseded,omitempty"`
+	Partial           bool `json:"partial,omitempty"`
 	failedAt          time.Time
 	rebindRefused     bool
 	nonRefusalPartial bool
@@ -429,7 +435,24 @@ func (t *MutationTicket) TierState() MutationTierState {
 
 // CompleteStartupRelations is called only after successful warmup resolution.
 // ResetBatch also serves cancelled warmup and cannot certify this boundary.
-func (mi *MultiIndexer) CompleteStartupRelations() { mi.relationsPending.Store(false) }
+func (mi *MultiIndexer) CompleteStartupRelations() {
+	mi.CompleteStartupLinks()
+	mi.relationsPending.Store(false)
+}
+
+// StartupLinksPending reports whether the startup still owes its resolve: files
+// are parsed, but their references are not bound to symbols yet, so a used
+// symbol can have no incoming reference. It ends before RelationsPending, which
+// also covers semantic enrichment, and stays set when the resolve failed. A
+// repository that is added after that resolve sets it again until its own
+// references are bound.
+func (mi *MultiIndexer) StartupLinksPending() bool {
+	return mi != nil && (mi.startupLinksPending.Load() || mi.relationsPending.Load() && mi.lateLinksPending())
+}
+
+// CompleteStartupLinks is called once the references in and between the
+// repositories are resolved, or when the startup found nothing to resolve.
+func (mi *MultiIndexer) CompleteStartupLinks() { mi.startupLinksPending.Store(false) }
 
 func (w *Watcher) markDeferredMutationTiers(frontier map[string]uint64) {
 	w.mu.Lock()

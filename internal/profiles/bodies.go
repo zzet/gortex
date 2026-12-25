@@ -52,7 +52,7 @@ var sectionCompactWorkflow = bt(`When Gortex can serve the step:
 
 1. Named-file read/review/summarize: first new-task call §read(operation:"file", target:{file:"<path>"}, options:{new_user_task:true})§; do not localize. Diagnosis/change: §explore(operation:"task")§ even with unknown locations. Location-only: §explore(operation:"localize")§; follow §completion§; at §answer_ready§ answer, or use the explicit continuation for change work.
 2. Diagnosis/change: at most one follow-up on one unresolved symbol with §search§, §read§, §relations§, or §trace§; then step 3. Never reopen indexed source with Read/Grep/Glob or shell equivalents.
-3. Before mutation, call §change(operation:"impact")§; for a signature change, also §change(operation:"verify")§ with the proposed signature. Mutate only with §edit§ or §refactor§. After mutation, call §change(operation:"detect")§, then its symbol IDs with §change(operation:"tests")§, §change(operation:"guards")§, and §change(operation:"contract")§.
+3. Before mutation, call §change(operation:"impact")§; for a signature change, also §change(operation:"verify")§ with the proposed signature. Mutate only with §edit§ or §refactor§. After mutation, call §change(operation:"detect")§, then its symbol IDs with §change(operation:"tests")§ and §change(operation:"contract")§.
 4. §capabilities§: exact operation fields only.
 
 `) + toolref.TransportClause() + " " + toolref.DegradedModeLine() + `
@@ -73,7 +73,7 @@ var sectionCompactMemory = bt(`Use §recall§ before revisiting prior work; §re
 const WorktreeBranchRoutingPolicy = "- CWD/session selects the view. Discovered checkouts (including linked worktrees) use an automatic overlay; don't `track` them. An explicit user request to track creates a dedicated graph.\n" +
 	"- **Overall**: selected overlay plus exactly one designated primary in its Git family; never incompatible branches. Unique overlay/base matches keep normal relevance order; duplicate identity: overlay wins; deletion/tombstone masks hide the base copy.\n" +
 	"- Every fallback is read-only (`exact:false`); `require_exact:true` refuses it. `readback_exact:true`: continue, no polling. Check `graph_freshness`; pending files are not dead. Rename/delete/signature edits: `require_fresh:true`, `freshness_scope:\"relations\"`, RFC3339 `wait_deadline`. Waits cover watched primaries and routed automatic checkouts; ref/commit: `fresh:false`.\n" +
-	"- Target another CWD: `view:{kind:\"worktree\",checkout_id:\"…\"}` or `view:{kind:\"git_ref\",value:\"refs/heads/release\",graph_id:\"…\"}`. Inactive ref/commit views are immutable source/structure: no working-copy LSP, `search.text`, or edits. Approved coordinator-backed exact worktree edits are supported; fallback/ref edits are not.\n" +
+	"- Target another CWD: `view:{kind:\"worktree\",checkout_id:\"…\"}` or `view:{kind:\"git_ref\",value:\"refs/heads/release\",graph_id:\"…\"}`. Inactive ref/commit views have no working-copy LSP or edits. Exact `git_ref`: bounded literal `search.text`. Approved coordinator-backed exact worktree edits are supported; fallback/ref edits are not.\n" +
 	"- Untracking a non-primary dedicated worktree demotes it to automatic only if a ready primary survives. Before primary closure, family forget, or `set-primary`, preview the effects and obtain user confirmation.\n"
 
 // sectionWorktreeViews teaches agents the ownership boundary that keeps

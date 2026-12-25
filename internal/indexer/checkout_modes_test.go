@@ -739,6 +739,57 @@ func TestSetPrimaryReportsACheckoutThatCannotRebuild(t *testing.T) {
 	assert.Equal(t, before, after, "a checkout that could not rebuild keeps its route exactly")
 }
 
+// TestSetPrimaryLeavesTheBareRootOut covers a family whose main checkout is a
+// bare repository. The catalog lists the bare root beside the worktrees, but it
+// has no working tree to rebuild, so neither the preview nor the move may count
+// it as a dependent.
+func TestSetPrimaryLeavesTheBareRootOut(t *testing.T) {
+	for _, tc := range []struct{ name, gitDir string }{
+		{name: "bare hub", gitDir: "repo.git"},
+		{name: "bare .git beside its worktrees", gitDir: filepath.Join("repo", ".git")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newLifecycleFixture(t)
+			defer f.close()
+			ctx := context.Background()
+
+			seed := f.gitRepo("bareprimary-seed")
+			tmp := realTempDir(t)
+			bare := filepath.Join(tmp, tc.gitDir)
+			runGit(t, tmp, "clone", "-q", "--bare", "--", seed, bare)
+			mainWT := filepath.Join(filepath.Dir(bare), "bareprimary-main")
+			topicWT := filepath.Join(filepath.Dir(bare), "bareprimary-topic")
+			runGit(t, bare, "worktree", "add", "-q", mainWT, "main")
+			runGit(t, bare, "worktree", "add", "-q", "-b", "topic", topicWT, "main")
+
+			topic, err := f.lc.Register(ctx, config.RepoEntry{Path: topicWT}, TrackSourceCLI)
+			require.NoError(t, err)
+			require.NoError(t, topic.CatalogErr)
+			main, err := f.lc.Register(ctx, config.RepoEntry{Path: mainWT}, TrackSourceCLI)
+			require.NoError(t, err)
+			require.NoError(t, main.CatalogErr)
+			require.Equal(t, topic.FamilyID, main.FamilyID)
+
+			checkouts, err := f.catalog.ListCheckouts(ctx, main.FamilyID)
+			require.NoError(t, err)
+			require.True(t, slices.ContainsFunc(checkouts, func(c store_sqlite.Checkout) bool {
+				return IsBareRepoRoot(c.RootPath)
+			}), "the catalog must list the bare root, or this proves nothing: %+v", checkouts)
+
+			preview, err := f.lc.PreviewSetPrimary(ctx, main.GraphID)
+			require.NoError(t, err)
+			assert.True(t, preview.Ready, "blockers: %v", preview.Blockers)
+			assert.Empty(t, preview.Dependents, "both worktrees have a corpus and the bare root cannot rebuild")
+
+			result, err := f.lc.SetPrimary(ctx, main.GraphID)
+			require.NoError(t, err)
+			assert.Empty(t, result.Stale)
+			assert.Empty(t, result.Errors)
+			assert.Equal(t, main.GraphID, f.onlyFamilyOverview(main.FamilyID).PrimaryGraphID)
+		})
+	}
+}
+
 // --- the primary's own untrack ------------------------------------------
 
 // TestPreviewUntrackListsThePrimaryClosure is the preview a primary's untrack

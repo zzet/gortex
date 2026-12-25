@@ -14,6 +14,8 @@ import (
 
 	mcpgo "github.com/mark3labs/mcp-go/mcp"
 	"github.com/stretchr/testify/require"
+
+	"github.com/zzet/gortex/internal/platform"
 )
 
 func TestBatchMutationSetCompleteFrontierReadmission(t *testing.T) {
@@ -78,7 +80,7 @@ func TestAtomicBatchReplayRecoversUntrackedPublication(t *testing.T) {
 				wantAdmissions = paths[1:]
 			}
 			require.NoError(t, s.persistBatchManifest(r))
-			manifest, err := os.ReadFile(batchManifestPath(scenario))
+			manifest, err := platform.ReadFile(batchManifestPath(scenario))
 			require.NoError(t, err)
 			var writes atomic.Int64
 			s.batchWriteOverride = func(string, []byte, os.FileMode) error {
@@ -94,7 +96,7 @@ func TestAtomicBatchReplayRecoversUntrackedPublication(t *testing.T) {
 			require.Equal(t, "committed", status["disk_status"])
 			require.Equal(t, "untracked", status["graph_status"])
 			require.Contains(t, status["recovery_hint"], "Replay identical changes")
-			afterStatus, err := os.ReadFile(batchManifestPath(scenario))
+			afterStatus, err := platform.ReadFile(batchManifestPath(scenario))
 			require.NoError(t, err)
 			require.Equal(t, manifest, afterStatus, "status cannot change the manifest")
 			require.Empty(t, watcher.sets)

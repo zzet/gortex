@@ -192,7 +192,7 @@ func TestContractCompletedUnknownDebtPrunedByCopyKeepsDelta(t *testing.T) {
 		require.True(t, found)
 		id, target, err := f.store.BeginPayloadGeneration(ctx, store_sqlite.PayloadGenerationRequest{OwnerKind: row.OwnerKind, GraphID: row.GraphID, LayerID: row.LayerID, CheckoutID: row.CheckoutID, GenerationKind: row.GenerationKind, BaseGenerationID: 0, LowerViewFingerprint: row.LowerViewFingerprint, TreeOID: row.TreeOID, ProvenanceCommitOID: row.ProvenanceCommitOID, ConfigHash: row.ConfigHash, ExtractorVersions: row.ExtractorVersions, ResolverVersion: row.ResolverVersion, DependencyRevision: row.DependencyRevision, CreatedAt: time.Now().UnixNano()})
 		require.NoError(t, err)
-		_, err = f.store.FlattenGenerationChain(ctx, []int64{from}, id)
+		_, err = f.store.FlattenGenerationChain(ctx, []int64{from}, id, nil)
 		require.NoError(t, err)
 		if addUnknown {
 			state, ok, err := target.ContractInputStateContext(ctx, "fixture", contractLinkedCheckout)

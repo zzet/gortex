@@ -19,6 +19,10 @@ func (r *Resolver) prepareIncrementalAttributionCache(frontier incrementalFileFr
 		r.incrementalNodesByFile[path] = frontier.nodesByFile[path]
 	}
 	r.incrementalOutByNode = frontier.outByNode
+	r.incrementalDetached = make(map[string][]*graph.Edge)
+	for _, edge := range frontier.detached {
+		r.incrementalDetached[edge.FilePath] = append(r.incrementalDetached[edge.FilePath], edge)
+	}
 	r.incrementalSiblingPaths = nil
 }
 
@@ -66,24 +70,7 @@ func (r *Resolver) runFileAttributionPassesForFilesLocked(frontier incrementalFi
 	// when the graph counts them, the rest of its wall being outside them.
 	readsBefore, readWallBefore := fileNodeReadStats(r.graph)
 	rebindStarted := time.Now()
-	rebound := false
-	if r.passReindexMaxWait == 0 {
-		if rebinder, ok := r.graph.(graph.GoMethodReceiverBatchRebinder); ok {
-			if _, err := rebinder.RebindGoMethodReceiversForFiles(frontier.paths); err == nil {
-				rebound = true
-			} else {
-				r.logger.Warn("resolver: backend batch Go receiver rebind failed; using cached fallback", zap.Error(err))
-			}
-		}
-	}
-	if !rebound {
-		for _, path := range frontier.paths {
-			if r.writeRefused() {
-				return
-			}
-			r.rebindGoMethodReceiversForFile(path)
-		}
-	}
+	rebound := r.rebindGoMethodReceiversForFiles(frontier.paths)
 	legs.lap("rebind_receivers")
 	{
 		wall := time.Since(rebindStarted)
@@ -138,6 +125,11 @@ func (r *Resolver) runFileAttributionPassesForFilesLocked(frontier incrementalFi
 	if r.writeRefused() {
 		return
 	}
+	r.attributeNonGoModuleImportsForFiles(frontier.nodesByFile)
+	legs.lap("module_imports")
+	if r.writeRefused() {
+		return
+	}
 
 	if !r.graphHasLanguage("go") {
 		return
@@ -182,6 +174,7 @@ func (r *Resolver) clearIncrementalAttributionCache() {
 	r.flushIncrementalAttributionReindexes()
 	r.incrementalNodesByFile = nil
 	r.incrementalOutByNode = nil
+	r.incrementalDetached = nil
 	r.incrementalSiblingPaths = nil
 }
 

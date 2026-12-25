@@ -186,15 +186,15 @@ func TestInferredSignatureAPISummaryAndPrompt(t *testing.T) {
 func TestInferredSignaturesPreserveDiffRiskPagination(t *testing.T) {
 	// The first 50 declarations in path order exclude the sole critical file.
 	// Risk order admits it first, leaving the inferred type for page two.
-	dir := initReviewDiffGitRepo(t, map[string]string{
-		"a.go": "package pkg\n", "model.go": "package pkg\n", "z.go": "package pkg\n",
-	})
-	var src strings.Builder
-	src.WriteString("package pkg\n\n")
+	// Each file contributes one slot in the first round.
+	files := map[string]string{"model.go": "package pkg\n", "z.go": "package pkg\n"}
 	for i := range 49 {
-		fmt.Fprintf(&src, "func A%d() {}\n", i)
+		files[fmt.Sprintf("a%02d.go", i)] = "package pkg\n"
 	}
-	writeUnindexed(t, dir, "a.go", src.String())
+	dir := initReviewDiffGitRepo(t, files)
+	for i := range 49 {
+		writeUnindexed(t, dir, fmt.Sprintf("a%02d.go", i), fmt.Sprintf("package pkg\n\nfunc A%d() {}\n", i))
+	}
 	writeUnindexed(t, dir, "model.go", "package pkg\n\ntype Request struct{}\n")
 	writeUnindexed(t, dir, "z.go", "package pkg\n\nfunc Hub() {}\n")
 	srv, g, _ := indexSingleRepoServer(t, dir, config.Default().Index)
@@ -214,6 +214,20 @@ func TestInferredSignaturesPreserveDiffRiskPagination(t *testing.T) {
 		require.Equal(t, page == 0, got["truncated"])
 		require.EqualValues(t, 1, got["inferred_count"])
 		require.Equal(t, first, got["files"].([]any)[0].(map[string]any)["file_path"])
+		pageFiles := got["files"].([]any)
+		if page == 0 {
+			require.Len(t, pageFiles, 50)
+			for _, file := range pageFiles {
+				require.NotEqual(t, "model.go", file.(map[string]any)["file_path"])
+			}
+			require.NotEmpty(t, got["next_cursor"])
+		} else {
+			require.Len(t, pageFiles, 1)
+			symbols := pageFiles[0].(map[string]any)["symbols"].([]any)
+			require.Len(t, symbols, 1)
+			require.Equal(t, parameterImpactType, symbols[0].(map[string]any)["id"])
+			require.NotContains(t, got, "next_cursor")
+		}
 		args["cursor"] = got["next_cursor"]
 	}
 }

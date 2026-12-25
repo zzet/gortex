@@ -474,7 +474,7 @@ func facadeOperationSpecs() []facadeOperationSpec {
 		"track": "track_repository", "untrack": "untrack_repository",
 	})
 	addFacadeGroup(&specs, "session", facadeEffectSessionWrite, map[string]string{
-		"agents": "agent_registry", "cursor": "nav", "planning_mode": "set_planning_mode", "proxy_disable": "proxy_disable",
+		"agents": "agent_registry", "change": "change_session", "cursor": "nav", "planning_mode": "set_planning_mode", "proxy_disable": "proxy_disable",
 		"proxy_enable": "proxy_enable", "subscribe_daemon_health": "subscribe_daemon_health",
 		"subscribe_diagnostics": "subscribe_diagnostics", "subscribe_graph_invalidated": "subscribe_graph_invalidated",
 		"subscribe_stale_refs": "subscribe_stale_refs", "subscribe_workspace_readiness": "subscribe_workspace_readiness",

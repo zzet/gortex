@@ -2,6 +2,7 @@ package mcp
 
 import (
 	"context"
+	"errors"
 	"sync"
 )
 
@@ -22,6 +23,8 @@ func withContractCoreReadErrors(ctx context.Context) context.Context {
 	return context.WithValue(ctx, contractCoreReadErrorKey{}, &contractCoreReadErrors{})
 }
 
+// recordContractCoreReadError keeps the first error only, so a failure that
+// follows a deadline is lost once dropContractCoreDeadline forgets it.
 func recordContractCoreReadError(ctx context.Context, err error) {
 	if ctx == nil || err == nil {
 		return
@@ -46,6 +49,18 @@ func contractCoreReadError(ctx context.Context) error {
 	state.mu.Lock()
 	defer state.mu.Unlock()
 	return state.err
+}
+
+// dropContractCoreDeadline forgets a read cut short by a handler's own time
+// limit. Every other failure stays recorded.
+func dropContractCoreDeadline(ctx context.Context) {
+	if state, _ := ctx.Value(contractCoreReadErrorKey{}).(*contractCoreReadErrors); state != nil {
+		state.mu.Lock()
+		if errors.Is(state.err, context.DeadlineExceeded) {
+			state.err = nil
+		}
+		state.mu.Unlock()
+	}
 }
 
 func hasContractCoreReadErrors(ctx context.Context) bool {

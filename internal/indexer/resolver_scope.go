@@ -1,6 +1,7 @@
 package indexer
 
 import (
+	"strings"
 	"time"
 
 	"go.uber.org/zap"
@@ -119,12 +120,71 @@ func (b *reparsePendingEnrichmentBatch) takeDeferredResolverEvidence() (map[stri
 	return prior, pending
 }
 
+// recordPriorParentBindings remembers the first concrete parent surface of a
+// structurally re-parsed child. The prior view has already loaded these edges:
+// do not query the graph again merely to decide whether hierarchy reuse is safe.
+func (b *reparsePendingEnrichmentBatch) recordPriorParentBindings(stages []*incrementalBatchStage, view incrementalPriorView) {
+	if b == nil {
+		return
+	}
+	for _, stage := range stages {
+		if _, recorded := b.deferredResolverFiles[stage.graphPath]; recorded {
+			continue
+		}
+		fresh := stage.probe.derived
+		if !fresh.complete() {
+			fresh = storedDerivedFingerprints(stage.result.Nodes)
+		}
+		if !stage.storedDerived.complete() || !fresh.complete() || stage.storedDerived.hierarchy == "" || stage.storedDerived.hierarchy != fresh.hierarchy {
+			continue
+		}
+		var children map[string]bool
+		for _, edge := range stage.result.Edges {
+			if resolver.DeclaredParentEdge(edge) && edge.FilePath == stage.graphPath {
+				if children == nil {
+					children = make(map[string]bool)
+				}
+				children[edge.From] = true
+			}
+		}
+		for _, n := range stage.result.Nodes {
+			if n == nil || !children[n.ID] {
+				continue
+			}
+			if _, recorded := b.priorParentBindings[n.ID]; recorded {
+				continue
+			}
+			if b.priorParentBindings == nil {
+				b.priorParentBindings = make(map[string]resolver.PriorParentBinding)
+			}
+			binding := resolver.PriorParentBinding{
+				File: stage.graphPath, Targets: resolver.ParentTargets(view.outByNode[n.ID], stage.graphPath),
+				CSharp: strings.EqualFold(n.Language, "csharp"),
+			}
+			if owner := resolver.PartialParentOwner(view.nodesByID[n.ID]); owner != "" {
+				binding.CanonicalID = owner
+				edges := view.outByNode[owner]
+				if extra, loaded := view.partialParentOutByNode[owner]; loaded {
+					edges = extra
+				}
+				binding.CanonicalTargets = resolver.ParentTargets(edges, "")
+				binding.Targets = resolver.ParentTargets(edges, stage.graphPath)
+			}
+			b.priorParentBindings[n.ID] = binding
+		}
+	}
+}
+
 // resolveWithDeferredEvidence runs the deferred catch-up's file resolve with
 // the evidence the batch recorded installed on the resolver, and only that
 // resolve: the affected-by and name passes that follow resolve OTHER files and
 // get the exhaustive legs.
 func (idx *Indexer) resolveWithDeferredEvidence(batch *reparsePendingEnrichmentBatch, resolve func()) {
 	var bindings map[string]resolver.PriorBinding
+	if idx != nil && idx.resolver != nil && batch != nil && len(batch.priorParentBindings) > 0 {
+		idx.resolver.SetPriorParentBindings(batch.priorParentBindings)
+		defer idx.resolver.SetPriorParentBindings(nil)
+	}
 	if batch != nil {
 		bindings, batch.deferredPriorBindings = batch.deferredPriorBindings, nil
 	}

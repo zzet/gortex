@@ -370,6 +370,68 @@ func TestCommittedParentProducersRequireExplicitCompleteness(t *testing.T) {
 	}
 }
 
+// TestMissingExtendedConfigDoesNotRepeatBuilds: a layer marked because its
+// tree lacks an ignored config is still built over by a later checkout, and a
+// checkout that stands on it settles instead of rebuilding on every cycle.
+func TestMissingExtendedConfigDoesNotRepeatBuilds(t *testing.T) {
+	f := newCommittedBaseFixture(t)
+	ctx := context.Background()
+	parent, parentRoot := f.pinDependent(t, "parent")
+	for i := range 20 {
+		builderWriteFile(t, parentRoot, fmt.Sprintf("branch%d.go", i), fmt.Sprintf("package fixture\nfunc Branch%d() { Helper() }\n", i))
+	}
+	builderWriteFile(t, parentRoot, ".gitignore", "generated.json\n")
+	builderWriteFile(t, parentRoot, "tsconfig.json", `{"extends":"./generated.json"}`+"\n")
+	builderWriteFile(t, parentRoot, "util.ts", "export function greet() {}\n")
+	builderWriteFile(t, parentRoot, "app.ts", "import { greet } from '$lib/util';\nexport function run() { greet(); }\n")
+	builderGit(t, parentRoot, "add", "-A")
+	builderGit(t, parentRoot, "commit", "-m", "shared branch delta")
+	if out := parent.reconcile(ctx); out.Err != nil || !out.CommitBuilt {
+		t.Fatalf("build parent: %+v", out)
+	}
+	requireMarked := func(generationID int64) {
+		t.Helper()
+		rows, err := f.store.AtGeneration(generationID).ProducerStates()
+		if err != nil {
+			t.Fatal(err)
+		}
+		marked := 0
+		for _, row := range rows {
+			if row.Reason == graphview.ReasonExtendedConfigMissing && row.State == store_sqlite.ProducerStateIncomplete {
+				marked++
+			}
+		}
+		if marked != 2 {
+			t.Fatalf("generation %d is not marked for its missing config: %+v", generationID, rows)
+		}
+	}
+	parentID := f.routeOf(t, parent.checkoutID).CommitGenerationID
+	requireMarked(parentID)
+
+	child, childRoot := f.pinDependent(t, "child")
+	builderGit(t, childRoot, "reset", "--hard", builderGit(t, parentRoot, "rev-parse", "HEAD"))
+	builderWriteFile(t, childRoot, "page.ts", "import { greet } from '$lib/util';\nexport function page() { greet(); }\n")
+	builderGit(t, childRoot, "add", "-A")
+	builderGit(t, childRoot, "commit", "-m", "one new branch change")
+	if out := child.reconcile(ctx); out.Err != nil || !out.CommitBuilt {
+		t.Fatalf("build child: %+v", out)
+	}
+	childID := f.routeOf(t, child.checkoutID).CommitGenerationID
+	row, found := f.generation(childID)
+	if !found || row.BaseGenerationID != parentID {
+		t.Fatalf("the child did not build over the marked parent %d: %+v", parentID, row)
+	}
+	requireMarked(childID)
+	if !child.completeCommittedLayer(ctx, childID) {
+		t.Fatal("the marked child layer is not reusable, so every cycle that resolves it rebuilds it")
+	}
+	for range 2 {
+		if out := child.reconcile(ctx); out.Err != nil || out.CommitBuilt || out.DirtyBuilt || out.Recomposed {
+			t.Fatalf("unchanged child did not settle: %+v", out)
+		}
+	}
+}
+
 func TestCommittedParentReusePreservesCompilerBindingsAndPathMasks(t *testing.T) {
 	t.Setenv("GORTEX_ENRICH_MIN_NODES", "1")
 	f := newUnpublishedCommittedBaseFixture(t)

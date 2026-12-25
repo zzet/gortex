@@ -35,7 +35,7 @@ func ResolveKMPExpectActual(g graph.Store) int {
 	}
 	expects := map[key][]*graph.Node{}
 	actuals := map[key][]*graph.Node{}
-	for _, n := range nodesByKindsOrAll(g,
+	for _, n := range nodesByKindsInLanguage(g, "kotlin",
 		graph.KindFunction,
 		graph.KindMethod,
 		graph.KindType,

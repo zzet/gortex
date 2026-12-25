@@ -61,6 +61,9 @@ type ImpactResult struct {
 	// still being caught up, so dependents may be missing. It makes the count
 	// a lower bound; asking again a little later gives the full answer.
 	Pending bool `json:"pending,omitempty"`
+	// SaveRunning means a save was replacing rows while they were read, so
+	// callers may be missing. Truncated is set too.
+	SaveRunning bool `json:"-"`
 	// Boundaries names the unresolved/dispatch sites that make the count a
 	// floor, so an agent can act on them (e.g. find_implementations on the
 	// interface). Omitted when empty.
@@ -115,6 +118,7 @@ func AnalyzeImpactContext(ctx context.Context, g graph.Reader, symbolIDs []strin
 	if !fillImpactFromReach(ctx, g, result, symbolIDs) {
 		fillImpactLive(ctx, g, result, symbolIDs)
 	}
+	result.Truncated = result.Truncated || result.SaveRunning
 
 	// Trim noise from the transitive tiers: a resolution edge with
 	// confidence == 0 AND ConfidenceLabel == "INFERRED" means the
@@ -283,7 +287,11 @@ func (result *ImpactResult) RefreshSummary() {
 		formatCount(len(result.ByDepth[1]), "direct dependent", "direct dependents"),
 		formatCount(len(result.ByDepth[2])+len(result.ByDepth[3]), "indirect dependent", "indirect dependents"),
 		result.TotalAffected, formatCount(len(result.TestFiles), "test file", "test files"), result.Risk)
-	if result.Truncated {
+	if result.SaveRunning && result.TotalAffected == 0 {
+		summary += " — lower bound: a save is running and callers may be missing; no callers found is not a result yet, ask again when it has finished"
+	} else if result.SaveRunning {
+		summary += " — lower bound: a save is running and callers may be missing"
+	} else if result.Truncated {
 		summary += " — lower bound: reach traversal or output budget was reached; more callers may exist"
 	}
 	if result.Pending {
@@ -476,6 +484,7 @@ func fillImpactFromReach(ctx context.Context, r graph.Reader, result *ImpactResu
 	if len(symbolIDs) == 1 {
 		seedID := symbolIDs[0]
 		d1, d2, d3, hit, status := lookup(ctx, seedID)
+		result.SaveRunning = status.MutationRunning
 		if !hit {
 			// Do not retry an interrupted read through the live path.
 			result.Truncated = status.Truncated
@@ -493,6 +502,7 @@ func fillImpactFromReach(ctx context.Context, r graph.Reader, result *ImpactResu
 		d1, d2, d3, hit, status := lookup(ctx, id)
 		result.Truncated = result.Truncated || status.Truncated
 		result.Pending = result.Pending || status.Pending
+		result.SaveRunning = result.SaveRunning || status.MutationRunning
 		if !hit {
 			if status.Truncated {
 				continue
@@ -558,14 +568,15 @@ func hydrateImpactTiers(ctx context.Context, r graph.Reader, result *ImpactResul
 	result.UnverifiedParameterType = status.AmbiguousOwner || status.InferredCount() > 0
 	total := 0
 	for i, tier := range tiers {
-		if len(tier) > maxImpactEntriesPerTier {
+		sorted := slices.Clone(tier)
+		slices.SortStableFunc(sorted, func(a, b reach.Entry) int {
+			return cmp.Compare(a.ID, b.ID)
+		})
+		if len(sorted) > maxImpactEntriesPerTier {
 			result.Truncated = true
-			sorted := slices.Clone(tier)
-			slices.SortStableFunc(sorted, func(a, b reach.Entry) int {
-				return cmp.Compare(a.ID, b.ID)
-			})
-			tiers[i] = sorted[:maxImpactEntriesPerTier]
+			sorted = sorted[:maxImpactEntriesPerTier]
 		}
+		tiers[i] = sorted
 		// Live ordinary entries may already have been delivered. Neither
 		// duplicate parameters nor terminal users can displace them.
 		free := maxImpactEntriesPerTier - len(result.ByDepth[i+1]) - len(tiers[i])

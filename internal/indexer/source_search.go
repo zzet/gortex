@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 
+	"github.com/zzet/gortex/internal/config"
 	"github.com/zzet/gortex/internal/excludes"
 	"github.com/zzet/gortex/internal/pathguard"
 )
@@ -122,6 +123,99 @@ func (idx *Indexer) CurrentSourceSearchFileEntries(ctx context.Context, root str
 	return files, err
 }
 
+// SourceSearchAdmission applies the disk corpus policy to individual source
+// search candidates while reusing the walk's matchers and admission gates.
+type SourceSearchAdmission struct {
+	idx            *Indexer
+	root           string
+	allow          func(string) bool
+	allowDir       func(string) bool
+	matcher        *excludes.Matcher
+	ignores        *excludes.Hierarchical
+	content        *contentAdmissionGate
+	untracked      *untrackedAssetGate
+	untrackedReady bool
+}
+
+// NewSourceSearchAdmission creates a reusable per-file admission check with
+// the same rules as CurrentSourceSearchFileEntries.
+func (idx *Indexer) NewSourceSearchAdmission(root string, allow, allowDir func(string) bool, patterns []string) *SourceSearchAdmission {
+	return &SourceSearchAdmission{
+		idx:      idx,
+		root:     root,
+		allow:    allow,
+		allowDir: allowDir,
+		matcher:  idx.sourceSearchMatcher(patterns),
+		ignores: excludes.NewHierarchicalWithDiagnostics(root, dirIgnoreFiles, func(dir string, m *excludes.Matcher) {
+			idx.warnExcludedNegationsAt(m, dir)
+		}),
+		content: idx.newContentAdmissionGate(),
+	}
+}
+
+// Admit applies the indexer's source-search corpus policy to one relative file.
+func (a *SourceSearchAdmission) Admit(ctx context.Context, rel string) (bool, error) {
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	relPath := filepath.FromSlash(rel)
+	if relPath == "" || relPath == "." || !filepath.IsLocal(relPath) {
+		return false, nil
+	}
+	rel = filepath.ToSlash(filepath.Clean(relPath))
+	if a.allow != nil && !a.allow(rel) {
+		return false, nil
+	}
+	abs := filepath.Join(a.root, filepath.FromSlash(rel))
+
+	dirRel := filepath.Dir(filepath.FromSlash(rel))
+	for dirRel != "." {
+		if a.allowDir != nil && !a.allowDir(filepath.ToSlash(dirRel)) {
+			return false, nil
+		}
+		parent := filepath.Dir(dirRel)
+		if parent == dirRel {
+			break
+		}
+		dirRel = parent
+	}
+
+	if sourceSearchExcluded(a.matcher, a.ignores, a.root, abs, false) {
+		return false, nil
+	}
+	if pathguard.SymlinkEscapes(abs, a.root) {
+		return false, nil
+	}
+	info, err := os.Stat(abs)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return false, nil
+		}
+		return false, err
+	}
+	if !info.Mode().IsRegular() {
+		return false, nil
+	}
+
+	adm := a.idx.admitUnexcludedWalkFile(abs, info.Size())
+	if !adm.admit {
+		return false, nil
+	}
+	if _, skip := a.content.skip(adm.lang, info.Size()); skip {
+		return false, nil
+	}
+	if a.content != nil && a.content.classes[adm.lang] != "" && !a.untrackedReady {
+		a.untracked = a.idx.newUntrackedAssetGate(ctx, a.root)
+		a.untrackedReady = true
+	}
+	if a.untracked != nil {
+		if _, skip := a.untracked.skip(adm.lang, abs); skip {
+			return false, nil
+		}
+	}
+	return true, nil
+}
+
 // sourceSearchExcluded applies the index walk's exclusion rules
 // (shouldExcludeRules) to a source-search candidate, so search_text admits
 // exactly what the index would: no .git content, only the MCP config files in
@@ -130,6 +224,47 @@ func (idx *Indexer) CurrentSourceSearchFileEntries(ctx context.Context, root str
 // files on top.
 func sourceSearchExcluded(matcher *excludes.Matcher, ignores *excludes.Hierarchical, root, path string, isDir bool) bool {
 	return shouldExcludeRules(path, root, isDir, matcher, ignores)
+}
+
+// TreeSearchAdmission returns a path gate with a shebang probe size and a content gate for committed bytes.
+func (idx *Indexer) TreeSearchAdmission(cfg *config.IndexConfig) (func(string, int64) (bool, int64), func(string, []byte) bool) {
+	policy := &Indexer{rootPath: idx.rootPath, warningRoot: idx.rootPath, repoPrefix: idx.repoPrefix,
+		registry: idx.registry, transforms: idx.transforms, logger: idx.logger}
+	if cfg != nil {
+		policy.config = *cfg
+	} else {
+		idx.excludeMu.Lock()
+		policy.config = idx.config
+		idx.excludeMu.Unlock()
+	}
+	matcher := policy.newExcludeMatcher(policy.config.Exclude)
+	gate := policy.newContentAdmissionGate()
+	abs := func(rel string) string { return filepath.Join(policy.rootPath, filepath.FromSlash(rel)) }
+	// Ignore files, links and nested checkouts on disk belong to the working copy, not the tree.
+	admitPath := func(rel string, size int64) (bool, int64) {
+		path := abs(rel)
+		if size == 0 || (policy.config.MaxFileSize > 0 && size > policy.config.MaxFileSize) ||
+			shouldExcludeRules(path, policy.rootPath, false, matcher, nil) {
+			return false, 0
+		}
+		if _, ok := policy.registry.DetectLanguage(path); ok || policy.transforms.languageFor(path) != "" {
+			return true, 0
+		}
+		// Unknown suffixes can carry a shebang too.
+		return true, sniffPrefixBytes
+	}
+	admitContent := func(rel string, content []byte) bool {
+		if len(content) == 0 {
+			return false
+		}
+		lang, ok := policy.effectiveLanguage(abs(rel), content)
+		if !ok {
+			return false
+		}
+		_, skip := gate.skip(lang, int64(len(content)))
+		return !skip
+	}
+	return admitPath, admitContent
 }
 
 // AdmitSourceSearchBuffer applies the same corpus policy to overlay-only files.

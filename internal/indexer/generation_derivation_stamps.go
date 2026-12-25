@@ -29,7 +29,7 @@ const (
 
 	// capabilityDerivationVersion is bumped when the capability pass derives
 	// different rows from the same input.
-	capabilityDerivationVersion = 1
+	capabilityDerivationVersion = 2 // calls the Go type checker confirmed (ext::go:) derive executes_process
 	// fileFingerprintDerivationVersion is bumped when the derived
 	// fingerprints change meaning.
 	fileFingerprintDerivationVersion = 1

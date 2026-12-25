@@ -136,6 +136,9 @@ type cppDeferredCall struct {
 	name     string
 	line     int
 	isMember bool
+	// bare marks a call written as the name alone: size(), not ::size(),
+	// std::size() or key.size().
+	bare     bool
 	receiver string
 	argTypes []string
 }
@@ -171,10 +174,10 @@ func (e *CppExtractor) Extract(filePath string, src []byte) (*parser.ExtractionR
 				e.emitNamespace(m, filePath, fileID, result, seen)
 
 			case m.Captures["class.def"] != nil:
-				e.emitClass(m, filePath, fileID, src, result, seen)
+				e.emitClass(m, "class", filePath, fileID, src, result, seen)
 
 			case m.Captures["struct.def"] != nil:
-				e.emitStruct(m, filePath, fileID, src, result, seen)
+				e.emitClass(m, "struct", filePath, fileID, src, result, seen)
 
 			case m.Captures["enum.def"] != nil:
 				e.emitEnum(m, filePath, fileID, result, seen)
@@ -221,6 +224,7 @@ func (e *CppExtractor) Extract(filePath string, src []byte) (*parser.ExtractionR
 				calls = append(calls, cppDeferredCall{
 					name:     m.Captures["call.name"].Text,
 					line:     expr.StartLine + 1,
+					bare:     true,
 					argTypes: extractCppCallArgTypes(expr.Node, src),
 				})
 			}
@@ -251,6 +255,12 @@ func (e *CppExtractor) Extract(filePath string, src []byte) (*parser.ExtractionR
 		emitCppReferenceForms(root, src, filePath, fileID, funcRanges, result)
 	})
 
+	methods := make(map[string]bool)
+	for _, n := range result.Nodes {
+		if n.Kind == graph.KindMethod {
+			methods[n.ID] = true
+		}
+	}
 	for _, c := range calls {
 		callerID := findEnclosingFunc(funcRanges, c.line)
 		if callerID == "" {
@@ -270,13 +280,20 @@ func (e *CppExtractor) Extract(filePath string, src []byte) (*parser.ExtractionR
 				"scope_arg_types": strings.Join(c.argTypes, ","),
 			}
 		}
+		if c.bare && methods[callerID] {
+			// Only such a call looks in the caller's class first.
+			if edge.Meta == nil {
+				edge.Meta = map[string]any{}
+			}
+			edge.Meta["scope_kind"] = "unqualified"
+		}
 		if c.isMember && c.receiver != "" {
 			stampFactoryChainReceiver(edge, c.receiver, resolveChainType(c.receiver, nil, result))
 		}
 		result.Edges = append(result.Edges, edge)
 	}
 
-	captureCFnPointerDispatch(result, root, filePath, src)
+	captureCFnPointerDispatch(result, root, filePath, src, false)
 	root.WithScratch(func() { captureFnValueCandidates(result, root, filePath, src) })
 
 	return result, nil
@@ -301,21 +318,23 @@ func (e *CppExtractor) emitNamespace(m parser.QueryResult, filePath, fileID stri
 	})
 }
 
-// emitClass emits the class node and walks its body inline for methods.
+// emitClass emits the node of a class or struct (flavor names which, and
+// prefixes the query captures) and walks its body inline for methods.
 // The inline body walk replaces legacy extractClassMethods and catches
 // declarators the outer function_definition query misses
 // (field_identifier, destructor_name, qualified_identifier).
-func (e *CppExtractor) emitClass(m parser.QueryResult, filePath, fileID string, src []byte, result *parser.ExtractionResult, seen map[string]bool) {
-	className := m.Captures["class.name"].Text
-	def := m.Captures["class.def"]
+func (e *CppExtractor) emitClass(m parser.QueryResult, flavor, filePath, fileID string, src []byte, result *parser.ExtractionResult, seen map[string]bool) {
+	className := m.Captures[flavor+".name"].Text
+	def := m.Captures[flavor+".def"]
 	classID := filePath + "::" + className
-	meta := map[string]any{"type_flavor": "class"}
+	meta := map[string]any{"type_flavor": flavor}
 	if ns := enclosingCppNamespace(def.Node, src); ns != "" {
 		meta["scope_ns"] = ns
 	}
 	if parent := extractCppParentClass(def.Node, src); parent != "" {
 		meta["scope_parent"] = parent
 	}
+	stampCppBases(meta, def.Node, src)
 	if !emitCppTypeNode(def.Node, classID, className, filePath, fileID, def.StartLine+1, def.EndLine+1, meta, result, seen) {
 		return
 	}
@@ -359,6 +378,7 @@ func emitCppTypeNode(spec *sitter.Node, id, name, filePath, fileID string, start
 	seen[cppTypeMarker(filePath, name)] = true
 	if !hasBody {
 		seen[cppForwardMarker(id)] = true
+		meta["declaration_only"] = true
 	}
 	result.Nodes = append(result.Nodes, &graph.Node{
 		ID: id, Kind: graph.KindType, Name: name,
@@ -437,6 +457,12 @@ func (e *CppExtractor) walkClassBody(classNode *sitter.Node, src []byte, filePat
 			continue
 		case "function_definition":
 			e.addMethodFromNode(child, src, filePath, fileID, className, classID, seen, result)
+		case "template_declaration":
+			for j, _nc := 0, int(child.NamedChildCount()); j < _nc; j++ {
+				if fn := child.NamedChild(j); fn.Type() == "function_definition" {
+					e.addMethodFromNode(fn, src, filePath, fileID, className, classID, seen, result)
+				}
+			}
 		case "field_declaration":
 			// Member/field type-use: a `Foo bar;` member references Foo.
 			// Attribute to the owning class node (the extractor doesn't
@@ -520,51 +546,6 @@ func cppReturnType(node *sitter.Node, src []byte) string {
 	return rt
 }
 
-func (e *CppExtractor) emitStruct(m parser.QueryResult, filePath, fileID string, src []byte, result *parser.ExtractionResult, seen map[string]bool) {
-	name := m.Captures["struct.name"].Text
-	def := m.Captures["struct.def"]
-	id := filePath + "::" + name
-	meta := map[string]any{"type_flavor": "struct"}
-	if !emitCppTypeNode(def.Node, id, name, filePath, fileID, def.StartLine+1, def.EndLine+1, meta, result, seen) {
-		return
-	}
-	e.emitCppStructFieldTypeUse(def.Node, id, filePath, src, result)
-}
-
-// emitCppStructFieldTypeUse walks a struct_specifier (or class_specifier)
-// body's direct field_declaration members and emits EdgeTypedAs from the
-// owning type node to each member's referenced type. Structs don't get
-// the inline method/field walk classes do, so this is the field-position
-// type-use pass for them. Methods nested in a struct are handled
-// elsewhere; only data members carry a `type` field here.
-func (e *CppExtractor) emitCppStructFieldTypeUse(structNode *sitter.Node, ownerID, filePath string, src []byte, result *parser.ExtractionResult) {
-	if structNode == nil {
-		return
-	}
-	var body *sitter.Node
-	for i, _nc := 0, int(structNode.NamedChildCount()); i < _nc; i++ {
-		child := structNode.NamedChild(i)
-		if child.Type() == "field_declaration_list" {
-			body = child
-			break
-		}
-	}
-	if body == nil {
-		return
-	}
-	typeSeen := make(map[string]bool)
-	for i, _nc := 0, int(body.NamedChildCount()); i < _nc; i++ {
-		child := body.NamedChild(i)
-		if child.Type() != "field_declaration" {
-			continue
-		}
-		line := int(child.StartPoint().Row) + 1
-		if tn := child.ChildByFieldName("type"); tn != nil {
-			emitCppTypeUseEdges(ownerID, tn.Content(src), filePath, line, result, typeSeen)
-		}
-	}
-}
-
 func (e *CppExtractor) emitEnum(m parser.QueryResult, filePath, fileID string, result *parser.ExtractionResult, seen map[string]bool) {
 	name := m.Captures["enum.name"].Text
 	def := m.Captures["enum.def"]
@@ -611,7 +592,7 @@ func (e *CppExtractor) emitFunction(m parser.QueryResult, filePath, fileID strin
 // `template <…>` header, and an explicit specialization declares itself with a
 // `render<char>` declarator, a form the plain function_definition patterns
 // never reach. A template member declared inside a class or struct body is not
-// a free function and keeps its existing emission path.
+// a free function; walkClassBody emits it.
 func (e *CppExtractor) emitTemplateFunction(m parser.QueryResult, filePath, fileID string, src []byte, result *parser.ExtractionResult, seen map[string]bool) {
 	def, inner := m.Captures["tmplfn.def"], m.Captures["tmplfn.inner"]
 	if def == nil || inner == nil || inner.Node == nil || cppInsideTypeBody(inner.Node) {
@@ -855,6 +836,35 @@ func extractCppParentClass(classNode *sitter.Node, src []byte) string {
 		}
 	}
 	return ""
+}
+
+// stampCppBases records every direct base of a class or struct, qualified as
+// written and without template arguments (`ns::Base<int>` → `ns::Base`).
+// scope_parent holds only the first one that is no template.
+func stampCppBases(meta map[string]any, typeNode *sitter.Node, src []byte) {
+	var bases []string
+	for i, _nc := 0, int(typeNode.NamedChildCount()); i < _nc; i++ {
+		clause := typeNode.NamedChild(i)
+		if clause.Type() != "base_class_clause" {
+			continue
+		}
+		for j, _nc := 0, int(clause.NamedChildCount()); j < _nc; j++ {
+			var parts []string
+			base := clause.NamedChild(j)
+			for base != nil && base.Type() == "qualified_identifier" {
+				if scope := base.ChildByFieldName("scope"); scope != nil {
+					parts = append(parts, cppScopeSegment(scope, src))
+				}
+				base = base.ChildByFieldName("name")
+			}
+			if base != nil && (base.Type() == "type_identifier" || base.Type() == "template_type") {
+				bases = append(bases, strings.Join(append(parts, cppScopeSegment(base, src)), "::"))
+			}
+		}
+	}
+	if len(bases) > 0 {
+		meta["scope_bases"] = strings.Join(bases, ",")
+	}
 }
 
 // extractCppCallArgTypes returns the type-name hints harvested from a

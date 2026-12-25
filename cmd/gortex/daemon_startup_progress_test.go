@@ -78,6 +78,19 @@ func TestDaemonStartupReporterReportsInsufficientUpgradeSpace(t *testing.T) {
 	}
 }
 
+func TestDaemonStartupFailureSaysWhatAFailedConversionLeaves(t *testing.T) {
+	failure := &store_sqlite.GraphConversionError{Path: "/s/store.sqlite", From: 50, To: 51, Backup: "/s/store.sqlite.v50.backup", Err: errors.New("select secret")}
+	text := boundedStartupError(fmt.Errorf("open: %w", failure))
+	for _, want := range []string{"/s/store.sqlite", failure.Backup, "indexed again", "daemon log"} {
+		if !strings.Contains(text, want) {
+			t.Fatalf("%q does not name %q", text, want)
+		}
+	}
+	if strings.Contains(text, "secret") {
+		t.Fatalf("the cause must stay in the log: %q", text)
+	}
+}
+
 func TestDaemonStartupFailureNamesTheRecordedRefusal(t *testing.T) {
 	refusal := daemon.RuntimeState{PID: 42, StartupPhase: daemon.StartupFailed, StartupError: "not enough free disk space ..."}
 	if reason, ok := daemonStartupFailure(refusal, true, 42); !ok || reason != refusal.StartupError {

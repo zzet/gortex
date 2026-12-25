@@ -376,7 +376,7 @@ func TestWarmTrigramSearcherRequiresDemand(t *testing.T) {
 	require.Zero(t, budget.live(), "an unpromoted repo holds no index")
 
 	// The unpromoted searches still return results, via the streaming path.
-	matches := idx.GrepText("Warm", 10)
+	matches := idx.GrepText(t.Context(), "Warm", 10)
 	require.NotEmpty(t, matches, "streaming must answer while unpromoted")
 
 	require.NotNil(t, idx.warmTrigramSearcher(), "sustained demand earns an index")
@@ -426,8 +426,8 @@ func TestWarmTrigramSearcherPatchesDirtyFiles(t *testing.T) {
 	require.NotNil(t, idx.warmTrigramSearcher())
 	require.Same(t, built, idx.trigramSearcher, "a small delta must patch, not rebuild")
 	require.Empty(t, idx.trigramDirty, "the dirty set is consumed by the patch")
-	require.NotEmpty(t, idx.GrepText("Renamed", 10), "the edit is visible")
-	require.Empty(t, idx.GrepText("Original", 10), "the old content is gone")
+	require.NotEmpty(t, idx.GrepText(t.Context(), "Renamed", 10), "the edit is visible")
+	require.Empty(t, idx.GrepText(t.Context(), "Original", 10), "the old content is gone")
 }
 
 // TestWarmTrigramSearcherRebuildsOnLargeDelta pins the other side of the

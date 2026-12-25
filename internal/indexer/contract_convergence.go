@@ -3652,8 +3652,9 @@ func (c *contractConvergence) enrichFrom(r0 ContractFollowupScan, clock uint64) 
 	// this round's evidence, not later core rows. A record whose owner the
 	// core did not answer was read across an evict: the round is a read it
 	// could not complete, retried while anything moved, never certified.
-	if _, _, missing := contractGraphRows(evidence, allRecords, true); missing != 0 {
-		return false, fmt.Errorf("contract followup: %d missing selected source owners", missing)
+	if _, _, missing := contractGraphRows(evidence, allRecords, true); len(missing) != 0 {
+		c.logger.Warn("contract analysis: contracts without a source owner", contractMissingOwnerFields(missing)...)
+		return false, missingOwnerError(missing)
 	}
 	if err := c.importOutputEndpoints(evidence); err != nil {
 		return false, err
