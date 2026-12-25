@@ -367,7 +367,6 @@ func otherGoForm(e *graph.Edge, target *graph.Node) bool {
 	return false
 }
 
-// applyReuseVal points a pending edge at a captured resolution.
 // otherGoPackage reports a pending Go reference that is not the call a bound
 // link was written as. The resolver notes the import path and the name of a
 // call like errs.Error() on its link. Neither err.Error() nor errs.Error() of
@@ -381,6 +380,7 @@ func otherGoPackage(e *graph.Edge, bound map[string]any) bool {
 	return spec != "" && (strings.HasPrefix(name, "*.") || strings.HasPrefix(name, "extern::")) && name != "extern::"+spec
 }
 
+// applyReuseVal points a pending edge at a captured resolution.
 func applyReuseVal(e *graph.Edge, v *reuseVal) {
 	e.To = v.to
 	e.Confidence = v.confidence
