@@ -117,7 +117,9 @@ import (
 // nearest class it derives from, before any other candidate.
 // A call on an object waits for rebinding under the form the parser recorded,
 // so after a save it binds again the way a fresh index binds it.
-const ResolutionSemanticsVersion = 30
+// A Python call on a value of a built-in type never binds to a method of the
+// project.
+const ResolutionSemanticsVersion = 31
 
 // resolverVersionDomain versions the ENCODING below, not the contract. Two
 // fingerprints that disagree about how the preimage is rendered must not be

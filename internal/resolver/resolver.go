@@ -7086,6 +7086,12 @@ func (r *Resolver) resolveFieldRef(e *graph.Edge, fieldName string, stats *Resol
 }
 
 func (r *Resolver) resolveMethodCall(e *graph.Edge, methodName string, stats *ResolveStats) {
+	if pythonBuiltinReceiverCall(e) {
+		if !r.applyBuiltinIfKnown(e, methodName, stats) {
+			stats.Unresolved++
+		}
+		return
+	}
 	if _, ok := rustStaticReceiverChain(e); ok {
 		// Rust scope resolution walks the typed chain. A name match here
 		// would preempt that pass and could credit the wrong method to a test.
