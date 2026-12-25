@@ -4952,6 +4952,18 @@ func (mi *MultiIndexer) ReconcileRepoCtx(ctx context.Context, entry config.RepoE
 			}
 			result.RearmedDeferredPasses = owed
 		case len(marker.rearm) > 0 && !result.FullRetrack:
+			if marker.row.HasPass(graph.DeferredPassModules) {
+				// The reconciled graph already holds the imports. Only the
+				// manifests need reading, with no workspace pass to re-arm.
+				if err := idx.extractExternalModules(); err != nil {
+					// Keep the marker for the next start without blocking registration.
+					mi.logger.Warn("indexer: restoring module links failed",
+						zap.String("repo", prefix), zap.Error(err))
+				} else {
+					idx.clearDeferredPass(graph.DeferredPassModules)
+				}
+				marker.rearm = withoutPass(marker.rearm, graph.DeferredPassModules)
+			}
 			// Deferred passes owed without a re-parse: the batch caller
 			// counts the repository as changed so its passes run again.
 			result.RearmedDeferredPasses = append([]string(nil), marker.rearm...)
