@@ -457,27 +457,53 @@ func TestWarmTrigramSearcherRebuildsOnLargeDelta(t *testing.T) {
 	require.NotSame(t, built, idx.trigramSearcher, "a large delta must rebuild")
 }
 
-// A repo whose index alone exceeds the byte budget must not take the other
-// repos' indexes with it, nor be rebuilt for its next searches.
-func TestTrigramBudgetDropsAnIndexLargerThanTheBudget(t *testing.T) {
-	b := newTrigramBudget(time.Hour, 3, 100)
-	b.promoteAfter = 1
-	small, large := &Indexer{}, &Indexer{}
-	var released []string
+// A single repo larger than the whole budget parks over it rather than
+// thrashing: evicting the build being paid for right now would rebuild it on
+// its next search, and with no other index there is nothing to make room for.
+func TestTrigramBudgetKeepsALoneIndexLargerThanTheBudget(t *testing.T) {
+	now := time.Unix(1_700_000_000, 0)
+	b := newTestTrigramBudget(time.Hour, 10, &now)
+	b.maxBytes = 10
 
-	b.touch(small, func() { released = append(released, "small") }, 60)
-	b.touch(large, func() { released = append(released, "large") }, 101)
+	released := false
+	huge := &Indexer{}
+	b.touch(huge, func() { released = true }, 1<<30)
+	now = now.Add(time.Second)
+	b.touch(huge, nil, 1<<30)
 
-	if len(released) != 1 || released[0] != "large" {
-		t.Fatalf("released %v, want only the oversized index", released)
-	}
-	if got := b.stats(); got.Live != 1 || got.Bytes != 60 {
-		t.Fatalf("live=%d bytes=%d, want the small index alone", got.Live, got.Bytes)
-	}
-	if b.earnsBuild(large) {
-		t.Fatal("the oversized index would be built again")
-	}
-	if !b.earnsBuild(small) {
-		t.Fatal("the small repo lost its right to an index")
+	require.False(t, released, "the budget evicted the searcher its own caller is using")
+	require.Equal(t, 1, b.live())
+	require.True(t, b.earnsBuild(huge), "a lone large repo must keep its right to an index")
+}
+
+// Two repos searched in turn, one of them larger than the whole budget, must
+// stop evicting each other: the large one gives up its index, whichever came
+// first, and the small one keeps its own.
+func TestTrigramBudgetStopsCyclingWithAnIndexLargerThanTheBudget(t *testing.T) {
+	for _, largeFirst := range []bool{false, true} {
+		t.Run("large first "+strconv.FormatBool(largeFirst), func(t *testing.T) {
+			now := time.Unix(1_700_000_000, 0)
+			b := newTestTrigramBudget(time.Hour, 3, &now)
+			b.maxBytes = 100
+			small, large := &Indexer{}, &Indexer{}
+			var released []string
+			touch := func(owner *Indexer, name string, bytes int64) {
+				now = now.Add(time.Second)
+				b.touch(owner, func() { released = append(released, name) }, bytes)
+			}
+
+			if largeFirst {
+				touch(large, "large", 101)
+			}
+			touch(small, "small", 60)
+			if !largeFirst {
+				touch(large, "large", 101)
+			}
+
+			require.Equal(t, []string{"large"}, released, "only the oversized index may go")
+			require.Equal(t, TrigramCacheStats{Live: 1, MaxLive: 3, Bytes: 60, MaxBytes: 100, IdleTTL: time.Hour, Evictions: 1}, b.stats())
+			require.False(t, b.earnsBuild(large), "the oversized index would be built again")
+			require.True(t, b.earnsBuild(small))
+		})
 	}
 }

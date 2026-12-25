@@ -85,7 +85,7 @@ type trigramBudget struct {
 	promoteWindow time.Duration
 	entries       map[*Indexer]*trigramEntry
 	demand        map[*Indexer]*trigramDemand
-	oversized     map[*Indexer]bool // repos whose index alone exceeds maxBytes; their searches stream
+	oversized     map[*Indexer]bool // repos whose index alone exceeds maxBytes and met another index; their searches stream
 	bytes         int64
 	evictions     int64
 	now           func() time.Time // swappable in tests
@@ -230,11 +230,6 @@ func (b *trigramBudget) touch(owner *Indexer, release func(), bytes int64) {
 		b.entries[owner] = &trigramEntry{lastUsed: now, release: release, bytes: bytes}
 		b.bytes += bytes
 	}
-	if b.maxBytes > 0 && bytes > b.maxBytes {
-		// Kept, it would evict every other index at each use, and they it at each of theirs.
-		b.oversized[owner] = true
-		evictions = append(evictions, b.dropLocked(owner))
-	}
 
 	for other, entry := range b.entries {
 		if other == owner {
@@ -243,6 +238,13 @@ func (b *trigramBudget) touch(owner *Indexer, release func(), bytes int64) {
 		if !now.Before(entry.lastUsed.Add(b.ttl)) {
 			evictions = append(evictions, b.dropLocked(other))
 		}
+	}
+
+	if _, live := b.entries[owner]; live && len(b.entries) > 1 && b.maxBytes > 0 && bytes > b.maxBytes {
+		// Kept next to another index, it would evict that one at each use,
+		// and be evicted at each of its uses. Alone, it parks over the budget.
+		b.oversized[owner] = true
+		evictions = append(evictions, b.dropLocked(owner))
 	}
 
 	for len(b.entries) > b.maxLive {
@@ -254,7 +256,9 @@ func (b *trigramBudget) touch(owner *Indexer, release func(), bytes int64) {
 	}
 
 	// Byte eviction runs last so it sees the count rule's effect first.
-	// owner is never evicted here: it is the build being paid for right now.
+	// owner is never evicted here: it is the build being paid for right now,
+	// so a single repo larger than the whole budget parks over it rather than
+	// thrashing. The idle TTL still reclaims it once the repo goes quiet.
 	for b.maxBytes > 0 && b.bytes > b.maxBytes {
 		release := b.evictLRULocked(owner)
 		if release == nil {
@@ -289,7 +293,9 @@ func (b *trigramBudget) dropLocked(owner *Indexer) func() {
 }
 
 // evictLRULocked drops the least recently used entry other than keep.
-// Returns nil when nothing is eligible.
+// Returns nil when nothing is eligible. An entry larger than the whole byte
+// budget is marked oversized here: it was evicted to make room for another
+// repo, and rebuilt it would evict that repo in turn.
 func (b *trigramBudget) evictLRULocked(keep *Indexer) func() {
 	var oldest *Indexer
 	var oldestAt time.Time
@@ -303,6 +309,9 @@ func (b *trigramBudget) evictLRULocked(keep *Indexer) func() {
 	}
 	if oldest == nil {
 		return nil
+	}
+	if b.maxBytes > 0 && b.entries[oldest].bytes > b.maxBytes {
+		b.oversized[oldest] = true
 	}
 	return b.dropLocked(oldest)
 }
