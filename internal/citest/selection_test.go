@@ -39,8 +39,10 @@ func newFixture(t *testing.T) *fixture {
 	f.pkg("helperconsumer", "func Value()int{return 42}", "TestHelperConsumer")
 	f.write("helperconsumer/helper_test.go", "package helperconsumer\nimport(\"testing\";\"example.org/helper\")\nfunc TestHelperImport(t *testing.T){if helper.Value()!=42{t.Fatal(\"bad\")}}\n")
 	f.pkg("internal/mcp", "import \"example.org/fixture/leaf\"\nfunc Value()int{return leaf.Value()}", "TestMCP")
+	// Every shard of a split package needs a test: two for mcp, four for the indexer.
+	f.write("internal/mcp/other_test.go", "package mcp\nimport \"testing\"\nfunc TestOtherMCP(t *testing.T){}\n")
 	f.pkg("internal/indexer", "func Value()int{return 42}", "TestIndexer")
-	f.write("internal/indexer/other_test.go", "package indexer\nimport \"testing\"\nfunc TestOtherIndexer(t *testing.T){}\nfunc TestWatchFixture(t *testing.T){}\n")
+	f.write("internal/indexer/other_test.go", "package indexer\nimport \"testing\"\nfunc TestOtherIndexer(t *testing.T){}\nfunc TestLastIndexer(t *testing.T){}\nfunc TestWatchFixture(t *testing.T){}\n")
 	f.pkg("internal/graph", "func Value() int { return 42 }", "TestGraphAudit")
 	f.pkg("internal/daemon", "func Value() int { return 42 }", "TestLogAudit")
 	f.pkg("internal/graph/store_sqlite", "func Value()int{return 42}", "TestStore")
