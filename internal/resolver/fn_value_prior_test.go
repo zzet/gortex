@@ -67,3 +67,58 @@ func TestFnValuePriorResolvesOnceThePromotedReadIsGone(t *testing.T) {
 		}
 	}
 }
+
+// A use the type check had linked to a field, a type or a constant is no
+// function value: a save must not link it to a method that shares the name.
+func TestFnValuePriorLeavesUsesOfFieldsAndTypesAlone(t *testing.T) {
+	const (
+		file   = "serve.go"
+		serve  = file + "::serve"
+		method = "limit.go::Limit.StatusCode"
+	)
+	use := func(to string, line int) *graph.Edge {
+		return &graph.Edge{
+			From: serve, To: to, Kind: graph.EdgeReferences, FilePath: file, Line: line,
+			Meta: map[string]any{"via": fnValueCandidateVia, metaFnValueName: "StatusCode", "fn_value_ungated": true},
+		}
+	}
+	for _, tc := range []struct {
+		name, target string
+		kind         graph.NodeKind
+	}{
+		{"field_of_a_dependency", "ext::go:net/http::Response.StatusCode", graph.KindField},
+		{"field_of_the_repository", "answer.go::Answer.StatusCode", graph.KindField},
+		{"type", "codes.go::StatusCode", graph.KindType},
+		{"constant", "codes.go::StatusCode", graph.KindConstant},
+		{"no_longer_there", "answer.go::Answer.StatusCode", ""},
+	} {
+		for _, own := range []bool{true, false} {
+			name := tc.name + "/placeholder_linked"
+			if !own {
+				name = tc.name + "/separate_link"
+			}
+			t.Run(name, func(t *testing.T) {
+				caller := &graph.Node{ID: serve, Kind: graph.KindFunction, Name: "serve", FilePath: file}
+				before := []*graph.Edge{use(tc.target, 3)}
+				if !own {
+					before = []*graph.Edge{
+						use(graph.FnValuePlaceholderMarker+"StatusCode", 3),
+						{From: serve, To: tc.target, Kind: graph.EdgeReferences, FilePath: file, Line: 3},
+					}
+				}
+				prior := NewFnValuePrior()
+				prior.AddFile(file, []*graph.Node{caller}, map[string][]*graph.Edge{serve: before})
+
+				g := graph.New()
+				nodes := []*graph.Node{caller, {ID: method, Kind: graph.KindMethod, Name: "StatusCode", FilePath: "limit.go"}}
+				if tc.kind != "" {
+					nodes = append(nodes, &graph.Node{ID: tc.target, Kind: tc.kind, Name: "StatusCode"})
+				}
+				g.AddBatch(nodes, []*graph.Edge{use(graph.FnValuePlaceholderMarker+"StatusCode", 5)})
+
+				require.Zero(t, ResolveFnValueCallbacksForFiles(g, []string{file}, prior))
+				require.Empty(t, g.GetInEdges(method))
+			})
+		}
+	}
+}
