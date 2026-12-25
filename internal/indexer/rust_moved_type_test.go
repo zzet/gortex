@@ -81,6 +81,7 @@ func TestSaveMovesRustCallsWithTheirType(t *testing.T) {
 		{"a caller of the new type in between", []files{moved, early, old}, saved, false},
 		{"there and back", []files{at, back}, all, true},
 		{"another signature", []files{{"app/src/arg.rs": strings.ReplaceAll(rustArg, "l: &str", "l: &str, short: bool")}}, all, false},
+		{"more calls wait than a save looks at", []files{{"app/src/many.rs": rustManyCalls()}, at}, all, false},
 	} {
 		for _, how := range tc.how {
 			t.Run(tc.name+"/"+how, func(t *testing.T) {
@@ -143,4 +144,18 @@ func TestRemovalMovesRustCallsWithTheirModule(t *testing.T) {
 			}
 		})
 	}
+}
+
+// rustManyCalls is a file with more open calls of one name than a pass over the
+// waiting references may look at.
+func rustManyCalls() string {
+	var b strings.Builder
+	for i := range graph.MaxIncomingSourceCandidateRows/100 + 1 {
+		fmt.Fprintf(&b, "pub fn many%d(q: &Queue) {\n", i)
+		for range 100 {
+			b.WriteString("    q.help();\n")
+		}
+		b.WriteString("}\n")
+	}
+	return b.String()
 }

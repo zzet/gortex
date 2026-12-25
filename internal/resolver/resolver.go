@@ -4169,9 +4169,9 @@ type incrementalFileFrontier struct {
 	incomingRows time.Duration
 	// incomingAdmission is the completeness fact of the bounded incoming-stub
 	// admission and incomingRefusal the typed limit error when the shared
-	// ceiling fired. A refused admission contributes ZERO incoming entries to
-	// pending: len(pending) == outgoingPending. Nothing downstream may treat a
-	// refused frontier as an exhaustive one.
+	// ceiling fired. A refused admission contributes to pending no incoming
+	// entries but those that outlive it (admitParked). Nothing downstream may
+	// treat a refused frontier as an exhaustive one.
 	incomingAdmission graph.IncomingSourceAdmission
 	incomingRefusal   error
 	// carry is the set of stub keys the mutation provably left unchanged
@@ -4205,8 +4205,10 @@ func (f incrementalFileFrontier) incomingKeys() []string {
 // written back) without multiplying the pass's statements. See
 // TestIncrementalFrontierKeepsOneIncomingReadPastTheScopedKeyCap.
 func (r *Resolver) collectIncrementalFileFrontier(filePaths []string) incrementalFileFrontier {
-	return collectIncrementalFileFrontierKeys(
+	frontier := collectIncrementalFileFrontierKeys(
 		r.graph, filePaths, r.incrementalSkipped, true, r.incomingCarryFor, r.vanishedDeclarationKeys)
+	frontier.admitParked(r.graph)
+	return frontier
 }
 
 func collectIncrementalFileFrontier(
@@ -5281,14 +5283,7 @@ func (r *Resolver) ResolveIncomingForNames(names, repoPrefixes []string) *Resolv
 	// The probe's read is the same admission the resolution helper below then
 	// writes back from, so it carries the same bound and the same whole-batch
 	// refusal (graph.AdmitIncomingRowsBounded).
-	inByStub, fact, err := graph.AdmitIncomingRowsBounded(
-		context.Background(), r.graph.GetInEdgesByNodeIDs, stubKeys, nil)
-	recordIncomingAdmission(stats, stubKeys, fact, err)
-	if err != nil {
-		logIncomingAdmissionRefusal(r.logger, "names_probe", len(stubKeys), fact, err)
-		r.drainNonFrontierRetryWritesLocked(allowedRepo, allowedRepoint, &drainRefused)
-		return stats
-	}
+	inByStub, _ := r.admitWaitingLocked("names_probe", stubKeys, stats)
 	var pending []*graph.Edge
 	for _, edges := range inByStub {
 		for _, edge := range edges {
@@ -5402,11 +5397,8 @@ func (r *Resolver) resolveIncomingStubKeysLocked(stubKeys []string, stats *Resol
 	// charged against the shared incoming-source ceiling — the same constant the
 	// preparation leg charged, against a budget of its own — and refuses whole, so a
 	// corpus-wide fan-out on a common name cannot become a corpus-wide write.
-	inByStub, fact, err := graph.AdmitIncomingRowsBounded(
-		context.Background(), r.graph.GetInEdgesByNodeIDs, stubKeys, nil)
-	recordIncomingAdmission(stats, stubKeys, fact, err)
-	if err != nil {
-		logIncomingAdmissionRefusal(r.logger, "resolve", len(stubKeys), fact, err)
+	inByStub, refused := r.admitWaitingLocked("resolve", stubKeys, stats)
+	if refused && len(inByStub) == 0 {
 		return
 	}
 	r.resolveIncomingStubEdgesLocked(stubKeys, inByStub, stats, detached...)

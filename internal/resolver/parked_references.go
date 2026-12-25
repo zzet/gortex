@@ -1,0 +1,89 @@
+package resolver
+
+import (
+	"cmp"
+	"context"
+	"maps"
+	"slices"
+	"strings"
+
+	"go.uber.org/zap"
+
+	"github.com/zzet/gortex/internal/graph"
+)
+
+// A save parks the references into a file it reads again: they wait under the bare
+// name of their target, which they remember (graph.StashRestubProvenance), until
+// the pass over the waiting references has linked them again.
+
+// outlivesRefusal reports whether a reference of file that a save has parked is
+// looked at even if too many references wait for the names of that save. For Rust
+// no later pass links it by its name alone, so it would stay lost.
+func outlivesRefusal(file string) bool {
+	return strings.HasSuffix(file, ".rs")
+}
+
+// parkedReferences returns the references of rows that a save has parked, name by
+// name and the rarest first, so that a common name does not take the others with
+// it. The limit of a pass holds for them too: over is how many stay parked for it.
+func parkedReferences(rows map[string][]*graph.Edge) (parked map[string][]*graph.Edge, over int) {
+	parked = make(map[string][]*graph.Edge)
+	for key, edges := range rows {
+		for _, e := range edges {
+			if graph.HasRestubProvenance(e) && outlivesRefusal(e.FilePath) {
+				parked[key] = append(parked[key], e)
+			}
+		}
+	}
+	left := graph.MaxIncomingSourceCandidateRows
+	for _, key := range slices.SortedFunc(maps.Keys(parked), func(a, b string) int {
+		return cmp.Or(len(parked[a])-len(parked[b]), strings.Compare(a, b))
+	}) {
+		if left -= len(parked[key]); left < 0 {
+			over += len(parked[key])
+			delete(parked, key)
+		}
+	}
+	return parked, over
+}
+
+// admitWaitingLocked reads the references that wait under keys. If they are more
+// than a pass may look at, it says so and returns only the parked ones.
+func (r *Resolver) admitWaitingLocked(leg string, keys []string, stats *ResolveStats) (rows map[string][]*graph.Edge, refused bool) {
+	var all map[string][]*graph.Edge
+	rows, fact, err := graph.AdmitIncomingRowsBounded(context.Background(), func(keys []string) map[string][]*graph.Edge {
+		all = r.graph.GetInEdgesByNodeIDs(keys)
+		return all
+	}, keys, nil)
+	recordIncomingAdmission(stats, keys, fact, err)
+	if err == nil {
+		return rows, false
+	}
+	logIncomingAdmissionRefusal(r.logger, leg, len(keys), fact, err)
+	rows, over := parkedReferences(all)
+	if over > 0 {
+		r.logger.Warn("resolver: parked references are over the limit too",
+			zap.String("leg", leg), zap.Int("stay_parked", over))
+	}
+	return rows, true
+}
+
+// admitParked gives a frontier that was refused the references that a save has
+// parked. It reads only names whose declarations the save has changed: it parks
+// nothing under another one, and a save that changes no declaration reads nothing.
+func (f *incrementalFileFrontier) admitParked(g graph.Store) {
+	if f.incomingRefusal == nil || !slices.ContainsFunc(f.paths, outlivesRefusal) {
+		return
+	}
+	keys := slices.DeleteFunc(slices.Clone(f.stubKeys), f.carry.carried)
+	if len(keys) == 0 {
+		return
+	}
+	parked, _ := parkedReferences(g.GetInEdgesByNodeIDs(keys))
+	for _, key := range keys {
+		f.pending = append(f.pending, parked[key]...)
+	}
+	if len(parked) > 0 {
+		f.parkedKeys = nil // the pass reads all names again, and is refused again
+	}
+}
