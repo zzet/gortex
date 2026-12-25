@@ -1,6 +1,7 @@
 package languages
 
 import (
+	"path"
 	"strings"
 
 	"github.com/zzet/gortex/internal/graph"
@@ -1079,6 +1080,7 @@ func (e *PythonExtractor) emitImportFrom(m parser.QueryResult, filePath, fileID 
 			}
 			imports[name] = mod.Text + "." + name
 			emitBinding(name, "", child)
+			pyRecordReexport(result, filePath, name, mod.Text, name)
 		case "aliased_import":
 			var importedName, alias string
 			for j, _nc := 0, int(child.NamedChildCount()); j < _nc; j++ {
@@ -1095,6 +1097,9 @@ func (e *PythonExtractor) emitImportFrom(m parser.QueryResult, filePath, fileID 
 			}
 			imports[alias] = mod.Text + "." + importedName
 			emitBinding(importedName, alias, child)
+			pyRecordReexport(result, filePath, alias, mod.Text, importedName)
+		case "wildcard_import":
+			pyRecordReexport(result, filePath, graph.PyReexportStar, mod.Text, graph.PyReexportStar)
 		}
 	}
 }
@@ -1198,6 +1203,9 @@ func (e *PythonExtractor) emitImportFromRelative(m parser.QueryResult, filePath,
 			}
 			name := child.Content(src)
 			emitSubmodule(name, "")
+			if modPath != "" {
+				pyRecordReexport(result, filePath, name, graph.PyRelativeReexportSource+stem, name)
+			}
 		case "aliased_import":
 			var importedName, alias string
 			for j, _nc := 0, int(child.NamedChildCount()); j < _nc; j++ {
@@ -1210,8 +1218,40 @@ func (e *PythonExtractor) emitImportFromRelative(m parser.QueryResult, filePath,
 				}
 			}
 			emitSubmodule(importedName, alias)
+			if modPath != "" && importedName != "" && alias != "" {
+				pyRecordReexport(result, filePath, alias, graph.PyRelativeReexportSource+stem, importedName)
+			}
+		case "wildcard_import":
+			pyRecordReexport(result, filePath, graph.PyReexportStar, graph.PyRelativeReexportSource+stem, graph.PyReexportStar)
 		}
 	}
+}
+
+// pyRecordReexport records `from <source> import <orig> as <local>` on the
+// file node of a package's __init__ module (graph.PyReexportsMeta), so the
+// resolver can follow `from <package> import <local>` to the definition
+// (#3046). Other modules are skipped. A later binding of the same name wins,
+// as at run time.
+func pyRecordReexport(result *parser.ExtractionResult, filePath, local, source, orig string) {
+	if local == "" || source == "" || orig == "" || len(result.Nodes) == 0 {
+		return
+	}
+	if path.Base(filePath) != "__init__.py" {
+		return
+	}
+	file := result.Nodes[0] // Extract appends the file node first
+	if file == nil || file.Kind != graph.KindFile || file.ID != filePath {
+		return
+	}
+	if file.Meta == nil {
+		file.Meta = map[string]any{}
+	}
+	reexports, _ := file.Meta[graph.PyReexportsMeta].(map[string]any)
+	if reexports == nil {
+		reexports = map[string]any{}
+		file.Meta[graph.PyReexportsMeta] = reexports
+	}
+	reexports[local] = source + "#" + orig
 }
 
 // pyResolveRelativeStem maps a (filePath, dotCount, modPath) triple to
