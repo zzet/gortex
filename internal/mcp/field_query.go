@@ -377,12 +377,15 @@ func (s *Server) mapAbsolutePathFilters(ctx context.Context, view viewPathRoot, 
 		if s.multiIndexer == nil || !filepath.IsAbs(p) {
 			continue
 		}
-		checkout, found, err := s.registeredCheckoutForPath(ctx, p)
+		inView := view.contains(p)
+		checkout, found, err := s.checkoutForAbsoluteFilter(ctx, p, inView)
 		if err != nil {
-			return nil, err
+			// Keep the spelling, which matches nothing, as before absolute
+			// filters were mapped: a catalog fault must not fail the search.
+			continue
 		}
 		// Only a checkout nested in the view owns a path that the view contains.
-		if view.contains(p) && (!found || pathkey.EqualPaths(checkout.RootPath, view.root) || !view.contains(checkout.RootPath)) {
+		if inView && (!found || pathkey.EqualPaths(checkout.RootPath, view.root) || !view.contains(checkout.RootPath)) {
 			continue
 		}
 		if found && pathkey.EqualPaths(checkout.RootPath, view.root) {
