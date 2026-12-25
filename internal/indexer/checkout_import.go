@@ -65,7 +65,9 @@ func (c *CheckoutCoordinator) foldImportChain(
 		defer func() {
 			// Every live decline restores the caller's ownership. Keep the
 			// preparation slot and any ancestry lease through that reentry.
-			if ctx.Err() == nil {
+			// A routed fold leaves the caller nothing to write, so it must
+			// not queue for the lane while it holds them.
+			if ctx.Err() == nil && !out.ImportFolded {
 				_, _ = lane.reenter(ctx, false)
 			}
 			releasePreparation()

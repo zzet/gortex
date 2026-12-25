@@ -390,7 +390,11 @@ func (m *CheckoutMutation) prepareLocked(ctx context.Context) error {
 		if err := m.coordinator.clearDirtySlot(ctx, &m.route); err != nil {
 			m.coordinator.releaseCheckoutRefreshReservation()
 			m.refreshReserved = false
-			return fmt.Errorf("%w: withdraw dirty route: %w", ErrCheckoutMutationStale, err)
+			stale := ErrCheckoutMutationStale
+			if errors.Is(err, errRouteMoved) {
+				stale = ErrCheckoutMutationRouteMoved
+			}
+			return fmt.Errorf("%w: withdraw dirty route: %w", stale, err)
 		}
 		// The withdrawn layer is the last working tree the route published.
 		// Record it with the route the withdrawal left, so a reader of this

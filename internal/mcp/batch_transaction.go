@@ -133,6 +133,10 @@ type batchTransactionState struct {
 	// A scalar reference only: the bounded mutation ledger owns timing data.
 	// This is neither durable journal metadata nor a pointer to an RPC history.
 	acknowledgementReceipt string
+	// Set when the batch was refused before its first write and forgotten: the
+	// answer for a request that already holds this state. A later one finds
+	// neither state nor journal and runs as a new batch.
+	refused error
 	// Scalar only; never persisted or reconstructed from durable journal state.
 	projectionCommitSeq uint64
 	// After the ACK closes done, publication may still have a live settler or
@@ -179,6 +183,13 @@ func (state *batchTransactionState) publish(receipt batchTransactionReceipt, ter
 	if terminal {
 		state.doneOnce.Do(func() { close(state.done) })
 	}
+}
+
+// refusal must be read after the snapshot it qualifies.
+func (state *batchTransactionState) refusal() error {
+	state.mu.RLock()
+	defer state.mu.RUnlock()
+	return state.refused
 }
 
 func (state *batchTransactionState) ownsPublication() bool {
@@ -1169,7 +1180,8 @@ func (s *Server) runBatchTransaction(ctx context.Context, edits []batchEditItem,
 	}
 	switch action {
 	case "existing":
-		return s.joinBatchTransaction(ctx, state), nil
+		receipt := s.joinBatchTransaction(ctx, state)
+		return receipt, state.refusal()
 	case "recover":
 		s.recoverBatchTransaction(ctx, state)
 		return state.snapshot(), nil
@@ -1282,6 +1294,9 @@ func (s *Server) runBatchTransaction(ctx context.Context, edits []batchEditItem,
 
 		if mutation := checkoutMutationFromContext(ctx); mutation != nil {
 			if err := mutation.mutation.Prepare(ctx); err != nil {
+				if errors.Is(err, indexer.ErrCheckoutMutationRouteMoved) {
+					return s.refuseMovedBatch(ctx, state, receipt, mutation.checkoutID, err)
+				}
 				return s.finishBatchTransaction(state, receipt, "aborted", "unchanged", "not_started", err.Error()), nil
 			}
 		}
@@ -1455,6 +1470,10 @@ func (s *Server) joinBatchTransaction(ctx context.Context, state *batchTransacti
 	return state.snapshot()
 }
 
+func batchTransactionNotFound(id string) error {
+	return fmt.Errorf("transaction %q not found: no admission recorded; an outstanding request may still reach admission", id)
+}
+
 func (s *Server) batchTransactionStatus(ctx context.Context, transactionID string) (batchTransactionReceipt, error) {
 	id := strings.TrimSpace(transactionID)
 	if id == "" {
@@ -1472,7 +1491,7 @@ func (s *Server) batchTransactionStatus(ctx context.Context, transactionID strin
 		value, live = s.batchTransactions.Load(id)
 		if !live {
 			if !found {
-				return batchTransactionReceipt{}, fmt.Errorf("transaction %q not found: no admission recorded; an outstanding request may still reach admission", id)
+				return batchTransactionReceipt{}, batchTransactionNotFound(id)
 			}
 			receipt, physical = persisted, journal
 		}
@@ -1481,6 +1500,9 @@ func (s *Server) batchTransactionStatus(ctx context.Context, transactionID strin
 	if live {
 		state := value.(*batchTransactionState)
 		receipt, physical = state.snapshot(), state.physical
+		if state.refusal() != nil {
+			return batchTransactionReceipt{}, batchTransactionNotFound(id)
+		}
 		owned = state.ownsPublication()
 	} else if receipt.Status == "prepared" {
 		receipt.DiskStatus = "unknown"
@@ -2023,6 +2045,27 @@ func (s *Server) finishBatchTransaction(state *batchTransactionState, receipt ba
 		_ = s.cleanupBatchBackups(receipt)
 	}
 	return receipt
+}
+
+// refuseMovedBatch answers a batch whose checkout route moved between admission
+// and install. Nothing is written yet, so it gets the refusal admission gives
+// for the same race, and the transaction is forgotten: the client can send the
+// identical request again, and a terminal "aborted" would answer that retry
+// from the journal instead of running it.
+func (s *Server) refuseMovedBatch(ctx context.Context, state *batchTransactionState, receipt batchTransactionReceipt, checkoutID string, cause error) (batchTransactionReceipt, error) {
+	if err := s.forgetBatchJournal(receipt); err != nil {
+		// The journal still owns the transaction ID, so a retry could not run.
+		return s.finishBatchTransaction(state, receipt, "aborted", "unchanged", "not_started",
+			fmt.Sprintf("%v; could not discard the transaction journal: %v", cause, err)), nil
+	}
+	refusal := errors.New(s.refuseCheckoutMutation(ctx, checkoutID, cause))
+	s.batchTransactions.CompareAndDelete(receipt.TransactionID, state)
+	receipt.Status, receipt.Error = "aborted", cause.Error()
+	state.mu.Lock()
+	state.refused = refusal
+	state.mu.Unlock()
+	state.publish(receipt, true)
+	return receipt, refusal
 }
 
 func (s *Server) handleAtomicBatchEdit(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
