@@ -1362,3 +1362,51 @@ func TestGoExtractor_GroupedTypeDoc(t *testing.T) {
 		assert.Equal(t, want, n.Meta["doc"], name)
 	}
 }
+
+func TestGoExtractor_FieldReads_SameLineKeepsTypedRead(t *testing.T) {
+	src := []byte(`package main
+
+type Package struct {
+	ID      string
+	GoFiles []string
+}
+
+func join(a, b []string) []string { return append(a, b...) }
+
+func merge(p *Package, seen map[string]*Package) {
+	prev := seen[p.ID]
+	prev.GoFiles = join(prev.GoFiles, p.GoFiles)
+}
+`)
+	e := NewGoExtractor()
+	result, err := e.Extract("main.go", src)
+	require.NoError(t, err)
+
+	type key struct {
+		from, to string
+		kind     graph.EdgeKind
+		line     int
+	}
+	seen := map[key][]*graph.Edge{}
+	for _, ed := range result.Edges {
+		if ed.To != "unresolved::*.GoFiles" || ed.Kind != graph.EdgeReads {
+			continue
+		}
+		k := key{ed.From, ed.To, ed.Kind, ed.Line}
+		seen[k] = append(seen[k], ed)
+	}
+	for k, eds := range seen {
+		if len(eds) > 1 {
+			t.Errorf("%d edges share key %+v; want one", len(eds), k)
+		}
+		hasType := false
+		for _, ed := range eds {
+			if rt, _ := ed.Meta["receiver_type"].(string); rt == "Package" {
+				hasType = true
+			}
+		}
+		if !hasType {
+			t.Errorf("edge at key %+v lacks receiver_type=Package", k)
+		}
+	}
+}

@@ -127,6 +127,16 @@ func TestContractFollowupSkipsARouteInAComment(t *testing.T) {
 	require.NotContains(t, published, "http::GET::/example")
 }
 
+func TestContractMissingOwnerErrorLimitsExamples(t *testing.T) {
+	err := missingOwnerError([]contracts.Contract{
+		{ID: "http::GET::/a", FilePath: "repo/a.ts", Line: 3},
+		{ID: "env::B", FilePath: "repo/b.go", Line: 4},
+		{ID: "env::C", FilePath: "repo/c.go", Line: 5},
+		{ID: "env::D", FilePath: "repo/d.go", Line: 6},
+	})
+	require.EqualError(t, err, `contract followup: 4 missing selected source owners; "http::GET::/a" in "repo/a.ts":3; "env::B" in "repo/b.go":4; "env::C" in "repo/c.go":5`)
+}
+
 func TestContractMissingOwnerFieldsNamesTheFirstTen(t *testing.T) {
 	missing := []contracts.Contract{
 		{ID: "http::GET::/a", FilePath: "repo/a.ts", Line: 3, SymbolID: "repo/a.ts::gone"},

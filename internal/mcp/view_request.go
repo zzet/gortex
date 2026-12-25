@@ -397,6 +397,18 @@ var viewSelectorFields = map[string]bool{
 // selector. Each branch mirrors ParseSelector's field ownership, so clients
 // can construct a valid selector without guessing which identifiers combine.
 func viewSelectorSchema() map[string]any {
+	return buildViewSelectorSchema(true)
+}
+
+// viewSelectorSchemaFor publishes the selector schema advertised by one
+// operation. change_session refuses the request-level freshness controls
+// because it runs its own bounded wait, so its view schema must not offer
+// them; every other operation accepts them inside the selector.
+func viewSelectorSchemaFor(spec facadeOperationSpec) map[string]any {
+	return buildViewSelectorSchema(publishRequestFreshnessControls(spec))
+}
+
+func buildViewSelectorSchema(withFreshness bool) map[string]any {
 	kind := func(value string) map[string]any {
 		return map[string]any{"type": "string", "const": value}
 	}
@@ -404,6 +416,11 @@ func viewSelectorSchema() map[string]any {
 		return map[string]any{"type": "string", "minLength": 1, "description": description}
 	}
 	object := func(properties map[string]any, required ...string) map[string]any {
+		if withFreshness {
+			for name, property := range requestFreshnessSchemaProperties(false) {
+				properties[name] = property
+			}
+		}
 		schema := map[string]any{
 			"type":                 "object",
 			"properties":           properties,

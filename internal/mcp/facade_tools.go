@@ -1948,7 +1948,13 @@ func (s *Server) facadeAcceptedTopLevelFields(spec facadeOperationSpec) []string
 	capability := s.facadeCapability(spec, true)
 	schema, _ := capability["input_schema"].(map[string]any)
 	properties, _ := schema["properties"].(map[string]any)
-	fields := sortedFacadeMapKeys(properties)
+	fields := make([]string, 0, len(properties))
+	for field := range properties {
+		if _, freshness := requestFreshnessArgKeys[field]; freshness {
+			continue
+		}
+		fields = append(fields, field)
+	}
 	fieldRank := func(field string) int {
 		switch field {
 		case "operation":
@@ -3366,7 +3372,7 @@ func (s *Server) facadeCapability(spec facadeOperationSpec, includeSchema bool) 
 			for name, property := range schemaProperties {
 				publishedProperties[name] = property
 			}
-			publishedProperties[viewArgName] = viewSelectorSchema()
+			publishedProperties[viewArgName] = viewSelectorSchemaFor(spec)
 			schema["properties"] = publishedProperties
 			if spec.Facade == "read" && spec.Operation == "symbols" {
 				if schema, ok := inputSchema.(map[string]any); ok {
@@ -3386,6 +3392,7 @@ func (s *Server) facadeCapability(spec facadeOperationSpec, includeSchema bool) 
 					includeSource["description"] = "Include source code for each symbol (default: true; pass false for metadata only)."
 				}
 			}
+			publishCapabilityRequestFreshnessSchema(schema, spec)
 			out["input_schema"] = inputSchema
 			out["request_shape"] = requestShape
 			if spec.Legacy == changeToolName {

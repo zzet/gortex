@@ -438,7 +438,7 @@ Fetch the exact public operation schema for reading a file:
 }
 ```
 
-The result includes `surface_version`, `operation`, `effect`, `available`, and `summary`; schema detail additionally includes the operation-specific public `input_schema`, an actionable `request_shape`, fixed server arguments, and `schema_hash`. Unified analysis schemas are filtered by kind and express conditional requirements such as coverage profiles and cycle endpoints. Availability reflects whether the underlying handler was registered in this server configuration.
+The result includes `surface_version`, `operation`, `effect`, `available`, and `summary`; schema detail additionally includes the operation-specific public `input_schema`, an actionable `request_shape`, fixed server arguments, and `schema_hash`. Operation schemas publish the request-level freshness controls (`require_exact`, `require_fresh`, `wait_deadline`, `freshness_scope`) at the top level, inside `options` or `arguments` when present, and inside `view`; `session` operation `change` refuses them and omits them. Unified analysis schemas are filtered by kind and express conditional requirements such as coverage profiles and cycle endpoints. Availability reflects whether the underlying handler was registered in this server configuration.
 
 ## 10. Canonical operation registry
 
