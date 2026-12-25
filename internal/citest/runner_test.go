@@ -946,3 +946,51 @@ func TestCLIBenchJobSplitsItsTwoSlowPackagesAcrossTheWorkers(t *testing.T) {
 		t.Fatalf("batched = %v", batched)
 	}
 }
+
+// The retry tests of the CLI package fail beside other test processes, so they
+// run once, in the last batch, after every other batch has finished.
+func TestRunnerRunsTheCLIRetryTestsAlone(t *testing.T) {
+	census := []string{"TestA", "TestB", "TestC", "TestD", "TestFailedRepoRetryOne", "TestFailedRepoRetryTwo"}
+	j, _ := fakeJob(t, nil)
+	var mu sync.Mutex
+	running, seen := 0, map[string]int{}
+	j.runOverride = func(args []string, _ int, _, _ string) (processResult, error) {
+		if slices.Contains(args, "-c") {
+			return processResult{0, ""}, nil
+		}
+		if slices.Contains(args, "-test.list") {
+			return processResult{0, strings.Join(census, "\n") + "\n"}, nil
+		}
+		re := regexp.MustCompile(args[slices.Index(args, "-test.run")+1])
+		mu.Lock()
+		running++
+		var out strings.Builder
+		for _, name := range census {
+			if !re.MatchString(name) {
+				continue
+			}
+			seen[name]++
+			if strings.HasPrefix(name, "TestFailedRepoRetry") && (running != 1 || seen["TestA"]+seen["TestB"]+seen["TestC"]+seen["TestD"] != 4) {
+				t.Errorf("%s ran beside or before other tests: %d running, %v", name, running, seen)
+			}
+			fmt.Fprintf(&out, "--- PASS: %s (0.01s)\n", name)
+		}
+		mu.Unlock()
+		time.Sleep(5 * time.Millisecond)
+		mu.Lock()
+		running--
+		mu.Unlock()
+		return processResult{0, out.String()}, nil
+	}
+	if err := j.runPackage("gortex", "example.org/gortex/cmd/gortex", Partition{Group: "gortex", Count: 1}, t.TempDir(), false, nil); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range census {
+		if seen[name] != 1 {
+			t.Errorf("%s ran %d times", name, seen[name])
+		}
+	}
+	if len(j.failures) != 0 {
+		t.Fatal(j.failures)
+	}
+}

@@ -358,6 +358,8 @@ almost no room for a rerun. The job splits `cmd/gortex` and `bench/load` into
 batches across its workers, because each of them otherwise runs for ten minutes
 on one CPU. Every batch is its own process with its worker's home and temp
 directories, so the CLI's check for writes outside its sandbox still holds.
+The `TestFailedRepoRetry` tests fail beside other test processes, so the runner
+runs them last, in a batch of their own with nothing beside it.
 macOS `indexer-race` has its own budget for watcher race tests. The deep
 layout is 19 test jobs; a plain push to `main` runs 18 (no `indexer-race`),
 and a pull request without `ci:macos` or `ci:full` runs at most 12.

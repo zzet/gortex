@@ -460,6 +460,10 @@ func (j *job) runPackage(group, pkg string, part Partition, dir string, race boo
 	return nil
 }
 
+// aloneTests names, by group, tests that fail when other test processes share
+// the runner's CPUs. They run in one last batch with nothing beside it.
+var aloneTests = map[string]*regexp.Regexp{"gortex": regexp.MustCompile(`^TestFailedRepoRetry`)}
+
 // runShard builds and runs part's shard: its file shard when layout has
 // them, otherwise its share of the tests by name.
 func (j *job) runShard(group, pkg string, part Partition, dir string, race bool, selectNames *regexp.Regexp, layout fileShards) error {
@@ -532,9 +536,24 @@ func (j *job) runShard(group, pkg string, part Partition, dir string, race bool,
 		shard, count = 0, 1
 		files = fmt.Sprintf("; file shard, %d untagged test files in every shard", layout.untagged)
 	}
+	alone := []string{}
+	if only := aloneTests[group]; only != nil && count == 1 {
+		names = slices.DeleteFunc(names, func(test string) bool {
+			if only.MatchString(test) {
+				alone = append(alone, test)
+				return true
+			}
+			return false
+		})
+	}
 	batches, err := planBatches(names, shard, count, 8*j.workers, weights)
 	if err != nil {
 		return err
+	}
+	beside := len(batches)
+	if len(alone) > 0 {
+		batches = append(batches, alone)
+		files += fmt.Sprintf("; the last batch, %d tests, runs alone", len(alone))
 	}
 	label := fmt.Sprintf("%s%s:%d/%d", group, suffix, part.Shard+1, part.Count)
 	total, measured, unknown := 0, int64(0), 0
@@ -563,21 +582,27 @@ func (j *job) runShard(group, pkg string, part Partition, dir string, race bool,
 	retries := make([]*retryBatch, len(batches))
 	errs := make([]error, len(batches))
 	indices := make(chan int)
+	run := func(index, slot int) {
+		retries[index], errs[index] = j.runBatch(label, binary, dir, batches[index], slot, fmt.Sprintf("%s%s-%d", group, suffix, first+index))
+	}
 	var workers sync.WaitGroup
 	for slot := 0; slot < j.workers; slot++ {
 		workers.Add(1)
 		go func(slot int) {
 			defer workers.Done()
 			for index := range indices {
-				retries[index], errs[index] = j.runBatch(label, binary, dir, batches[index], slot, fmt.Sprintf("%s%s-%d", group, suffix, first+index))
+				run(index, slot)
 			}
 		}(slot)
 	}
-	for index := range batches {
+	for index := range beside {
 		indices <- index
 	}
 	close(indices)
 	workers.Wait()
+	for index := beside; index < len(batches); index++ {
+		run(index, 0)
+	}
 	for _, err := range errs {
 		if err != nil {
 			return err
