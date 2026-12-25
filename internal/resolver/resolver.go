@@ -692,6 +692,9 @@ type Resolver struct {
 	// around one incremental file resolve; nil on every other pass.
 	priorDeclarations map[string]DeclarationSurface
 	incomingCarried   *incomingCarry
+	// incomingRepos are the repositories whose files the running incoming pass is
+	// about; nil for any.
+	incomingRepos map[string]struct{}
 	// evidenceScopingOff is the configuration turning evidence scoping off
 	// (SetEvidenceScoping(false)); the zero value is on. EvidenceScopeEnv
 	// overrides it.
@@ -4016,8 +4019,8 @@ func (r *Resolver) ResolveFileAndIncoming(filePath string) *ResolveStats {
 	// for the whole duration.
 	pendingStarted := time.Now()
 	frontier := r.collectIncrementalFileFrontier([]string{filePath})
-	r.incomingCarried = frontier.carry
-	defer func() { r.incomingCarried = nil }()
+	r.incomingCarried, r.incomingRepos = frontier.carry, frontier.reposOf()
+	defer func() { r.incomingCarried, r.incomingRepos = nil, nil }()
 	pending := frontier.pending
 	pendingDuration := time.Since(pendingStarted)
 	// The bound is a fact about THIS save before it is anything else. A refused
@@ -4501,8 +4504,8 @@ func (r *Resolver) resolveFilesAndIncoming(filePaths []string, observe func(star
 	for _, path := range frontier.paths {
 		stats.ownFiles[path] = struct{}{}
 	}
-	r.incomingCarried = frontier.carry
-	defer func() { r.incomingCarried = nil }()
+	r.incomingCarried, r.incomingRepos = frontier.carry, frontier.reposOf()
+	defer func() { r.incomingCarried, r.incomingRepos = nil, nil }()
 	pendingDuration = finish(
 		zap.Int("files", len(frontier.paths)),
 		zap.Int("outgoing_pending", frontier.outgoingPending),
@@ -5299,6 +5302,13 @@ func (r *Resolver) ResolveIncomingForNames(names, repoPrefixes []string) *Resolv
 	// one.
 	clear := r.buildPassIndexesForPending(pending)
 	defer clear()
+	if len(repoPrefixes) > 0 {
+		r.incomingRepos = make(map[string]struct{}, len(repoPrefixes))
+		for _, prefix := range repoPrefixes {
+			r.incomingRepos[prefix] = struct{}{}
+		}
+		defer func() { r.incomingRepos = nil }()
+	}
 	r.resolveIncomingStubEdgesLocked(stubKeys, inByStub, stats)
 	if !stats.WriteRefused {
 		r.drainNonFrontierRetryWritesLocked(allowedRepo, allowedRepoint, &drainRefused)
@@ -5487,6 +5497,8 @@ func (r *Resolver) resolveIncomingStubEdgesLocked(stubKeys []string, inByStub ma
 		}
 	}
 	legs.lap("resolve_edges")
+	reindexBatch = r.linkOpenRustPathCalls(incoming, reindexBatch, stats)
+	legs.lap("rust_path_calls")
 	r.applyIncrementalReindexesLocked(reindexBatch, jobs, stats)
 	// The outgoing leg leaves a reference that was unresolved before the save
 	// to this one. Move the copies that start at its placeholder here too.
