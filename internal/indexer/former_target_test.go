@@ -45,6 +45,7 @@ func TestReferencesGoBackToTheirTarget(t *testing.T) {
 				"#[cfg(test)]\nmod tests {\n    use super::*;\n    #[test]\n    fn inline() { Rect::new(2).grow(); }\n}\n",
 		}, files{
 			"a function": strings.ReplaceAll(rust, "helper", "helped"), "a method": strings.ReplaceAll(rust, "fn grow", "fn grown"), "a file": "",
+			"a type": strings.ReplaceAll(rust, "Rect", "Area"), "a bracket": strings.Replace(rust, "        Rect { w }\n    }\n", "        Rect { w }\n", 1),
 		}, languages.NewRustExtractor()},
 		{"python", "app/pkg/area.py", "app/pkg/calls.py", "app/pkg/other.py", files{
 			"app/pkg/__init__.py": "", "app/pkg/area.py": python, "app/pkg/other.py": "# nothing yet\n",

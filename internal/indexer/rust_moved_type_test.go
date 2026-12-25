@@ -78,6 +78,9 @@ func TestSaveMovesRustCallsWithTheirType(t *testing.T) {
 		{"at once", []files{at}, all, false},
 		{"first the new file", []files{moved, old}, saved, false},
 		{"another file in between", []files{moved, between, old}, saved, false},
+		{"first the old file", []files{old, moved}, saved, false},
+		{"first the old file, another one in between", []files{old, between, moved}, saved, false},
+		{"first the old file, and more calls wait than a save looks at", []files{old, moved}, saved, false},
 		{"a caller of the new type in between", []files{moved, early, old}, saved, false},
 		{"there and back", []files{at, back}, all, true},
 		{"another signature", []files{{"app/src/arg.rs": strings.ReplaceAll(rustArg, "l: &str", "l: &str, short: bool")}}, all, false},
@@ -85,7 +88,11 @@ func TestSaveMovesRustCallsWithTheirType(t *testing.T) {
 	} {
 		for _, how := range tc.how {
 			t.Run(tc.name+"/"+how, func(t *testing.T) {
-				w, now := saveRustSteps(t, rustArgFiles(), tc.steps, how)
+				files := rustArgFiles()
+				if len(tc.steps) == 2 && strings.HasSuffix(tc.name, "than a save looks at") {
+					files["app/src/deep/many.rs"] = rustManyCalls() // in the folder of Arg, a guess would link them
+				}
+				w, now := saveRustSteps(t, files, tc.steps, how)
 				fresh := newStartWorkspace(t, now, languages.NewRustExtractor())
 				calls := rustLinkRows(t, fresh.store, graph.EdgeCalls)
 				require.Equal(t, 6, strings.Count(strings.Join(calls, "\n"), "::Arg.long "), "calls in a new index: %v", calls)
@@ -100,6 +107,97 @@ func TestSaveMovesRustCallsWithTheirType(t *testing.T) {
 				require.NotContains(t, links, "open")
 			})
 		}
+	}
+}
+
+// While a type is in no file, a call by name alone goes to a function of the name of its
+// method. When the type is back, that guess is made anew.
+func TestRustGuessIsMadeAnewWithTheType(t *testing.T) {
+	const reexport, test = "mod moved;\npub use moved::Arg;\n", "#[cfg(test)]\nmod tests {\n    #[test]\n    fn long() {}\n}\n"
+	away := []map[string]string{{"app/src/arg/moved.rs": rustArg}, {"app/src/arg.rs": reexport + test}, {"app/src/arg/moved.rs": ""}}
+	for _, tc := range []struct {
+		steps []map[string]string
+		to    string
+	}{{away, "app/src/arg.rs::long"}, {append(away, map[string]string{"app/src/arg.rs": rustArg + test}), "app/src/arg.rs::Arg.long"}} {
+		w, _ := saveRustSteps(t, rustArgFiles(), tc.steps, "together")
+		links := strings.Join(rustLinkRows(t, w.store, graph.EdgeCalls), "\n")
+		for _, caller := range []string{"typed", "guessed"} {
+			require.Contains(t, links, "::"+caller+" -> "+tc.to+" ")
+		}
+	}
+}
+
+// While the type of a call is in no file, the call does not go to another type that has
+// a method of the name.
+func TestRustCallsWaitForTheirTypeBesideAnother(t *testing.T) {
+	files := rustArgFiles()
+	files["app/src/other.rs"] = "pub struct Flag;\nimpl Flag {\n    pub fn long(self, l: &str) -> Self { self }\n    pub fn help(self) -> Self { self }\n}\n"
+	w := newStartWorkspace(t, files, languages.NewRustExtractor())
+	calls := func() string {
+		rows := rustLinkRows(t, w.store, graph.EdgeCalls)
+		return strings.Join(slices.DeleteFunc(rows, func(row string) bool {
+			return strings.Contains(row, "::guessed ") // open in an index of both types
+		}), "\n")
+	}
+	before := calls()
+	require.NotContains(t, before, "app/src/other.rs")
+	for _, step := range [][2]string{{"src/arg.rs", "mod moved;\npub use moved::Arg;\n"}, {"src/arg/moved.rs", rustArg}} {
+		path := filepath.Join(w.repos[0].Path, step[0])
+		require.NoError(t, os.MkdirAll(filepath.Dir(path), 0o755))
+		bumpMtime(t, path, step[1])
+		_, err := w.mi.IncrementalReindexRepo("app", []string{path})
+		require.NoError(t, err)
+		require.NotContains(t, calls(), "app/src/other.rs", step[0])
+	}
+	require.Equal(t, strings.ReplaceAll(before, "app/src/arg.rs::Arg", "app/src/arg/moved.rs::Arg"), calls())
+}
+
+// A Rust type that goes for a while, by another name or with its file, leaves no
+// call behind on the other type of its name in the crate. If its file re-exports that
+// one instead, the two have become one.
+func TestRustCallsDoNotGoToAnotherTypeOfTheName(t *testing.T) {
+	const (
+		options  = "pub struct Options { read: bool }\nimpl Options {\n    pub fn read(self, on: bool) -> Self { self }\n    pub fn receiver(self) {}\n}\n"
+		opener   = "pub struct Options { write: bool }\nimpl Options {\n    pub fn read(self, on: bool) -> Self { self }\n    pub fn open(self) {}\n}\n"
+		receiver = "pub struct Options { tcp: u8 }\nimpl Options {\n    pub fn read(self, on: bool) -> Self { self }\n    pub fn receiver(self) {}\n}\n"
+		calls    = "use crate::pipe::Options;\npub fn typed(o: Options) { o.read(true); }\npub fn also(o: Options) { o.receiver(); }\n"
+	)
+	for name, tc := range map[string]struct{ other, away string }{
+		"another name":                        {opener, strings.ReplaceAll(options, "Options", "Pipe")},
+		"another name, with the same methods": {receiver, strings.ReplaceAll(options, "Options", "Pipe")},
+		"another name, beside a copy":         {options, strings.ReplaceAll(options, "Options", "Pipe")},
+		"no file":                             {opener, ""},
+		"no file, with the same methods":      {receiver, ""},
+		"re-exported":                         {receiver, "pub use crate::stream::Options;\n"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			files := unrelatedRustFiles()
+			maps.Copy(files, map[string]string{
+				"app/src/lib.rs": "pub mod pipe;\npub mod stream;\npub mod calls;\npub mod user;\n", "app/src/pipe.rs": options, "app/src/stream.rs": tc.other,
+				"app/src/calls.rs": calls, "app/src/user.rs": "use crate::stream::Options;\npub fn user(o: Options) { o.read(true); }\n",
+			})
+			w := newStartWorkspace(t, files, languages.NewRustExtractor())
+			before := rustLinkRows(t, w.store, graph.EdgeCalls)
+			pipe := filepath.Join(w.repos[0].Path, "src/pipe.rs")
+			for _, body := range []string{tc.away, options} {
+				if body == "" {
+					require.NoError(t, os.Remove(pipe))
+					_, _, err := w.mi.incrementalEvictRepoRaw("app", "src/pipe.rs")
+					require.NoError(t, err)
+				} else {
+					bumpMtime(t, pipe, body)
+					_, err := w.mi.IncrementalReindexRepo("app", []string{pipe})
+					require.NoError(t, err)
+				}
+				rows := strings.Join(rustLinkRows(t, w.store, graph.EdgeCalls), "\n")
+				if name == "re-exported" {
+					require.Equal(t, 2, strings.Count(rows, "-> app/src/stream.rs::Options."), rows)
+					return
+				}
+				require.NotContains(t, rows, "app/src/stream.rs")
+			}
+			require.Equal(t, before, rustLinkRows(t, w.store, graph.EdgeCalls))
+		})
 	}
 }
 
