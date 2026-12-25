@@ -980,6 +980,7 @@ func (idx *Indexer) commitIncrementalStages(
 		}
 		pruneJSReuseForStage(stage.graphPath, stage.reuse, stage.priorNodes, extractionNodes(stage.result), extractionEdges(stage.result), nuxtCheck)
 		dropReuseOfAddedNames(stage.reuse, addedNames)
+		stage.priorPending = pendingWithoutAddedNames(stage.priorPending, addedNames)
 	}
 
 	// A metadata-only edge refresh cannot safely race a sibling structural
