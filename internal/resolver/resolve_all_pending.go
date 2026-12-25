@@ -128,8 +128,16 @@ func pendingRepoPrefixes(r *Resolver, pending []*graph.Edge) ([]string, map[stri
 		if edge == nil {
 			continue
 		}
+		source := sources[edge.From]
+		if source != nil && source.RepoPrefix == "" && source.FilePath != "" &&
+			!graph.IsAuditableRepoSourcePath(source.FilePath) {
+			// An external node (ext::go:…, external-call::…) belongs to no
+			// repository. Its ID-derived guess is "" when the ID has no slash,
+			// which the check below would let widen the pass to the store.
+			continue
+		}
 		prefix := graph.RepoPrefixOfID(edge.From)
-		if source := sources[edge.From]; source != nil && source.RepoPrefix != "" {
+		if source != nil && source.RepoPrefix != "" {
 			// Confirmed by the hydrated node — authoritative.
 			prefix = source.RepoPrefix
 		} else if source != nil && graph.IsAuditableRepoSourcePath(source.FilePath) {
@@ -137,8 +145,7 @@ func pendingRepoPrefixes(r *Resolver, pending []*graph.Edge) ([]string, map[stri
 			// without one, so the ID's first segment is a directory, not a
 			// repository. Scope the pass like a full one. In a prefixed
 			// store every in-repo node carries its prefix; external nodes
-			// (ext::go:…, external-call::…) carry a synthetic path and no
-			// prefix, and fall through to the check below.
+			// with a synthetic path were skipped above.
 			prefix = ""
 		} else if _, ok := confirmed[prefix]; ok {
 			// Confirmed by another hydrated source of the page.

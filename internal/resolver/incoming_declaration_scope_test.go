@@ -450,4 +450,15 @@ func TestPendingRepoPrefixesScopesUnprefixedRepoSourcesOnly(t *testing.T) {
 		{From: "external-call::pypi::acme/lib", To: "unresolved::Y", Kind: graph.EdgeCalls},
 	})
 	assert.Equal(t, []string{"a"}, prefixes, "external sources must not add the whole-store scope")
+
+	// An external ID with no slash has the ID-derived guess "".
+	g.AddNode(&graph.Node{ID: "ext::go:strings::ToUpper", Kind: graph.KindFunction, Name: "ToUpper", FilePath: "external::go:strings"})
+	g.AddNode(&graph.Node{ID: "external-call::stdlib::httpx", Kind: graph.KindModule, Name: "httpx", FilePath: "external-call::stdlib::httpx"})
+	for _, from := range []string{"ext::go:strings::ToUpper", "external-call::stdlib::httpx"} {
+		prefixes, _ = pendingRepoPrefixes(New(store), []*graph.Edge{
+			{From: "a/pkg/x.go::X", To: "unresolved::Y", Kind: graph.EdgeCalls},
+			{From: from, To: "unresolved::Y", Kind: graph.EdgeCalls},
+		})
+		assert.Equal(t, []string{"a"}, prefixes, "%s must not add the whole-store scope", from)
+	}
 }
