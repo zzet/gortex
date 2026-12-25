@@ -1,6 +1,7 @@
 package resolver
 
 import (
+	"slices"
 	"strings"
 	"testing"
 
@@ -367,6 +368,47 @@ func TestCallbackGateKeepsCompilerReference(t *testing.T) {
 			require.NotNil(t, byLine[8])
 			require.True(t, isFnValueRegistration(byLine[8]))
 			require.Equal(t, "value", byLine[8].Meta["ref_context"])
+		})
+	}
+}
+
+// outRowReadCounter counts the reads of one node's outgoing rows.
+type outRowReadCounter struct {
+	graph.Store
+	id    string
+	reads int
+}
+
+func (s *outRowReadCounter) GetOutEdgesByNodeIDs(ids []string) map[string][]*graph.Edge {
+	if slices.Contains(ids, s.id) {
+		s.reads++
+	}
+	return s.Store.GetOutEdgesByNodeIDs(ids)
+}
+
+// TestFnValueSaveReadsImportsOnce pins that the per-save pass takes a file's
+// imports from the rows it has read for the candidates, whether it republishes
+// a candidate or resolves it.
+func TestFnValueSaveReadsImportsOnce(t *testing.T) {
+	const file = "r/report/report.go"
+	g := graph.New()
+	nodes := []*graph.Node{
+		{ID: file, Kind: graph.KindFile, FilePath: file, RepoPrefix: "r", Language: "go"},
+		{ID: file + "::title", Kind: graph.KindFunction, Name: "title", FilePath: file, RepoPrefix: "r", Language: "go"},
+	}
+	g.AddBatch(nodes, nil)
+	g.AddNode(&graph.Node{ID: "r/shapes/shape.go::Shape.Caption", Kind: graph.KindMethod, Name: "Caption", FilePath: "r/shapes/shape.go", RepoPrefix: "r", Language: "go"})
+	g.AddEdge(&graph.Edge{From: file, To: "r/shapes/shape.go", Kind: graph.EdgeImports, FilePath: file, Line: 3})
+	g.AddEdge(ungatedFnValueCandidateEdge(file+"::title", "Caption", file, 5))
+	ResolveFnValueCallbacks(g)
+	prior := NewFnValuePrior()
+	prior.AddFile(file, nodes, g.GetOutEdgesByNodeIDs([]string{file, file + "::title"}))
+
+	for name, p := range map[string]*FnValuePrior{"republished": prior, "resolved": nil} {
+		t.Run(name, func(t *testing.T) {
+			store := &outRowReadCounter{Store: g, id: file}
+			require.Equal(t, 1, ResolveFnValueCallbacksForFiles(store, []string{file}, p))
+			assert.Equal(t, 1, store.reads)
 		})
 	}
 }

@@ -9,6 +9,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/zzet/gortex/internal/graph"
+	"github.com/zzet/gortex/internal/resolver"
 )
 
 // Reading a field is no use of a method of the same name in a package the file
@@ -24,7 +25,7 @@ func TestGoFieldReadIsNoUseOfAnUnrelatedMethod(t *testing.T) {
 	writeFileMk(t, filepath.Join(root, "shapes", "shape.go"), "package shapes\n\ntype Shape struct{}\n\nfunc (s *Shape) Caption() string { return \"shape\" }\n")
 	writeFileMk(t, path, field)
 	mi, store := fnValueSQLiteMultiIndexer(t, root)
-	uses := func() int {
+	usesIn := func(store graph.Store) int {
 		n := 0
 		for _, edge := range store.GetInEdges("repo/shapes/shape.go::Shape.Caption") {
 			if edge.Kind == graph.EdgeReferences && edge.From == "repo/report/report.go::title" {
@@ -33,16 +34,26 @@ func TestGoFieldReadIsNoUseOfAnUnrelatedMethod(t *testing.T) {
 		}
 		return n
 	}
+	uses := func() int { return usesIn(store) }
 	require.Zero(t, uses(), "new index")
 	for i, save := range []struct {
-		body string
-		want int
-	}{{"// saved\n" + field, 0}, {method, 1}, {"// saved\n" + method, 1}, {field, 0}} {
+		body   string
+		want   int
+		reused bool
+	}{{"// saved\n" + field, 0, false}, {method, 1, false}, {"// saved\n" + method, 1, true}, {field, 0, false}} {
 		writeFile(t, path, save.body)
+		before, _ := resolver.FnValueGateCounts()
 		_, err := mi.IncrementalReindexRepo("repo", []string{path})
 		require.NoError(t, err)
 		require.Equal(t, save.want, uses(), "save %d", i)
+		if reused, _ := resolver.FnValueGateCounts(); save.reused {
+			require.Greater(t, reused, before, "save %d keeps the earlier link", i)
+		}
 	}
+
+	writeFile(t, path, method)
+	_, fresh := fnValueSQLiteMultiIndexer(t, root)
+	require.Equal(t, 1, usesIn(fresh), "new index with the import")
 }
 
 // A function of the standard library passed as a value keeps its link, in a new

@@ -113,12 +113,12 @@ func resolveFnValueCallbacksWithPrior(g graph.Store, scope map[string]bool, prio
 			}
 		}
 	}
-	return resolveFnValueCandidates(g, candidates, prior)
+	return resolveFnValueCandidates(g, candidates, prior, newFnValueGoPackages(g, candidates))
 }
 
 // resolveFnValueCandidates gates the collected candidates and lands their
 // registrations, republishing from prior what the save cannot have moved.
-func resolveFnValueCandidates(g graph.Store, candidates []*graph.Edge, prior *FnValuePrior) int {
+func resolveFnValueCandidates(g graph.Store, candidates []*graph.Edge, prior *FnValuePrior, goPackages *fnValueGoPackages) int {
 	if len(candidates) == 0 {
 		return 0
 	}
@@ -126,7 +126,7 @@ func resolveFnValueCandidates(g graph.Store, candidates []*graph.Edge, prior *Fn
 	var landed []*graph.Edge
 	if prior != nil {
 		changed := prior.changedNames(g)
-		reusable := prior.reusableRegistrations(g, candidates, changed)
+		reusable := prior.reusableRegistrations(g, candidates, changed, goPackages)
 		resolve := candidates[:0:0]
 		for i, edge := range candidates {
 			regs, ok := reusable[i]
@@ -158,7 +158,6 @@ func resolveFnValueCandidates(g graph.Store, candidates []*graph.Edge, prior *Fn
 	// negative lookups to one bounded store query per distinct global name.
 	nameMemo := make(map[string][]*graph.Node)
 	prefetchCertainFnValueNames(g, candidates, nameMemo)
-	goPackages := newFnValueGoPackages(g, candidates)
 	for _, edge := range candidates {
 		name, _ := edge.Meta[metaFnValueName].(string)
 		// Resolution scope depends on the captured form. A special form's

@@ -396,9 +396,8 @@ func (p *FnValuePrior) reusable(edge *graph.Edge, name string, changed map[strin
 // read stays reusable only while the save wrote that read again: once
 // `use(Handle)` became `fn := Handle`, nothing but the registration refers to
 // Handle, so the candidate is resolved.
-func (p *FnValuePrior) reusableRegistrations(g graph.Store, candidates []*graph.Edge, changed map[string]struct{}) map[int][]*graph.Edge {
+func (p *FnValuePrior) reusableRegistrations(g graph.Store, candidates []*graph.Edge, changed map[string]struct{}, goPackages *fnValueGoPackages) map[int][]*graph.Edge {
 	reusable := make(map[int][]*graph.Edge, len(candidates))
-	goPackages := newFnValueGoPackages(g, candidates)
 	var reads []graph.EdgeIdentity
 	for i, edge := range candidates {
 		name, _ := edge.Meta[metaFnValueName].(string)
@@ -505,5 +504,5 @@ func ResolveFnValueCallbacksForFiles(g graph.Store, files []string, prior *FnVal
 			candidates = append(candidates, edge)
 		}
 	}
-	return resolveFnValueCandidates(g, candidates, prior)
+	return resolveFnValueCandidates(g, candidates, prior, goPackagesFromRows(g, files, outByNode))
 }
