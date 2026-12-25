@@ -3,7 +3,6 @@
 package indexer
 
 import (
-	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -33,6 +32,7 @@ func TestGoRootPackageUsesStayInRepository(t *testing.T) {
 	for name, tc := range map[string]struct {
 		files map[string]string
 		want  map[string][]string
+		save  string // a file to save after the index; the links must stay
 	}{
 		"root package with go.mod": {
 			files: map[string]string{
@@ -68,7 +68,10 @@ func TestGoRootPackageUsesStayInRepository(t *testing.T) {
 				"r.go":          declare("root"),
 				"r_test.go":     goSelectorUse("root_test", "example.com/root"),
 				"cmd/m.go":      goSelectorUse("main", "example.com/root"),
+				"cmd/s.go":      "package main\n\nimport _ \"example.com/root/sub\"\n", // shows the path of the root
+				"sub/s.go":      "package sub\n",
 				"other/m.go":    goSelectorUse("main", "github.com/o/other"),
+				"same/m.go":     goSelectorUse("main", "github.com/o/root"),
 				"wrap.go":       goSelectorUse("root", "github.com/o/root"),
 				"nested/go.mod": "module example.com/nested\n\nrequire github.com/o/root v1.0.0\n",
 				"nested/m.go":   goSelectorUse("main", "github.com/o/root"),
@@ -77,9 +80,22 @@ func TestGoRootPackageUsesStayInRepository(t *testing.T) {
 				"r_test.go":   {"r.go::F", "r.go::R"},
 				"cmd/m.go":    {"r.go::F", "r.go::R"},
 				"other/m.go":  outside("github.com/o/other"),
+				"same/m.go":   outside("github.com/o/root"), // an outside package with the same last path part
 				"wrap.go":     outside("github.com/o/root"), // a package can't import itself
 				"nested/m.go": outside("github.com/o/root"), // a module can't import a package without one
 			},
+			save: "cmd/m.go",
+		},
+		"without go.mod nothing shows the path of the root": {
+			files: map[string]string{
+				"r.go":          declare("root"),
+				"cmd/m.go":      goSelectorUse("main", "github.com/o/root"),
+				"cmd/s.go":      "package main\n\nimport _ \"github.com/o/root/gone\"\n", // no such folder here
+				"sub/s.go":      "package sub\n",
+				"nested/go.mod": "module example.com/nested\n\nrequire github.com/o/root v1.0.0\n",
+				"nested/m.go":   "package main\n\nimport _ \"github.com/o/root/sub\"\n", // a module imports the outside one
+			},
+			want: map[string][]string{"cmd/m.go": outside("github.com/o/root")},
 		},
 		"without go.mod a folder of that name comes first": {
 			files: map[string]string{
@@ -91,14 +107,44 @@ func TestGoRootPackageUsesStayInRepository(t *testing.T) {
 			want: map[string][]string{"cmd/m.go": outside("example.com/lib/root")},
 		},
 	} {
+		write := func(t *testing.T) string {
+			dir := t.TempDir()
+			for file, body := range tc.files {
+				writeFileMk(t, filepath.Join(dir, filepath.FromSlash(file)), body)
+			}
+			return dir
+		}
+		links := func(g graph.Store, prefix string) map[string][]string {
+			got := map[string][]string{}
+			for _, e := range g.AllEdges() {
+				if e.Kind == graph.EdgeDefines || !strings.HasSuffix(e.To, "::R") && !strings.HasSuffix(e.To, "::F") {
+					continue
+				}
+				file := strings.TrimPrefix(e.FilePath, prefix)
+				if to := strings.TrimPrefix(e.To, prefix); tc.want[file] != nil && !slices.Contains(got[file], to) {
+					got[file] = append(got[file], to)
+				}
+			}
+			for file := range got {
+				slices.Sort(got[file])
+			}
+			return got
+		}
+		if tc.save != "" {
+			t.Run(name+"/save", func(t *testing.T) {
+				dir := write(t)
+				mi, store := fnValueSQLiteMultiIndexer(t, dir)
+				require.Equal(t, tc.want, links(store, "repo/"), "new index")
+				path := filepath.Join(dir, filepath.FromSlash(tc.save))
+				writeFile(t, path, "// saved\n"+tc.files[tc.save])
+				_, err := mi.IncrementalReindexRepo("repo", []string{path})
+				require.NoError(t, err)
+				require.Equal(t, tc.want, links(store, "repo/"), "after a save")
+			})
+		}
 		for _, prefix := range []string{"", "repo/"} {
 			t.Run(name+"/prefix="+prefix, func(t *testing.T) {
-				dir := t.TempDir()
-				for file, body := range tc.files {
-					path := filepath.Join(dir, filepath.FromSlash(file))
-					require.NoError(t, os.MkdirAll(filepath.Dir(path), 0o755))
-					writeFile(t, path, body)
-				}
+				dir := write(t)
 				g := graph.New()
 				if prefix == "" {
 					_, err := New(g, newTestRegistry(), config.Default().Index, zap.NewNop()).Index(dir)
@@ -111,20 +157,7 @@ func TestGoRootPackageUsesStayInRepository(t *testing.T) {
 					_, err := NewMultiIndexer(g, newTestRegistry(), search.NewNull(), cm, zap.NewNop()).IndexAll()
 					require.NoError(t, err)
 				}
-				got := map[string][]string{}
-				for _, e := range g.AllEdges() {
-					if e.Kind == graph.EdgeDefines || !strings.HasSuffix(e.To, "::R") && !strings.HasSuffix(e.To, "::F") {
-						continue
-					}
-					file := strings.TrimPrefix(e.FilePath, prefix)
-					if to := strings.TrimPrefix(e.To, prefix); tc.want[file] != nil && !slices.Contains(got[file], to) {
-						got[file] = append(got[file], to)
-					}
-				}
-				for file := range got {
-					slices.Sort(got[file])
-				}
-				require.Equal(t, tc.want, got)
+				require.Equal(t, tc.want, links(g, prefix))
 			})
 		}
 	}
