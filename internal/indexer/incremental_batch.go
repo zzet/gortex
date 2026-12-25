@@ -3683,10 +3683,12 @@ func (idx *Indexer) evictDeletedFilesBatchedWithCallers(
 		// here: nothing comes back to bind to.
 		//
 		// Only the links of a shared annotation node are re-stated on this
-		// path, by the AddBatch after the eviction. Any other carried edge is
-		// deleted for good: it means a deletion stage stopped being conservative,
-		// which would destroy those edges with no compile error to show for
-		// it — so the assumption is checked, not just documented.
+		// path, by the AddBatch after the eviction. Those are two separate
+		// writes, so a reader between them briefly sees the annotation with no
+		// uses. Any other carried edge is deleted for good: it means a deletion
+		// stage stopped being conservative, which would destroy those edges with
+		// no compile error to show for it — so the assumption is checked, not
+		// just documented.
 		carried, npmConsumers, batchRenamed, err := restubIncomingRefsFromViewWithCallers(idx.graph, stages, view, markerBatch)
 		if err != nil {
 			return nodesRemoved, edgesRemoved, parked, renamedCallers, err
@@ -3711,7 +3713,7 @@ func (idx *Indexer) evictDeletedFilesBatchedWithCallers(
 		if len(carried) > len(sharedLinks) {
 			idx.logger.Error("indexer: deletion restub carried in-edges with no re-state path",
 				zap.String("repo", idx.repoPrefix),
-				zap.Int("carried", len(carried)),
+				zap.Int("carried", len(carried)-len(sharedLinks)),
 				zap.Int("files", len(graphPaths)))
 		}
 		if len(npmConsumers) > 0 && markerBatch != nil {
