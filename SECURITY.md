@@ -281,8 +281,9 @@ presence of one:
   directory
   (`~/.gortex`, or `$XDG_CONFIG_HOME/gortex`) is refused too, even when a
   tracked root contains it (a dotfiles repository it links into): it is
-  matched as spelled, symlink-resolved, case-insensitively on macOS and
-  Windows, and by file identity (see
+  matched as spelled, symlink-resolved, and case-insensitively on macOS and
+  Windows — including full Unicode case folding, so long-s, ligatures and
+  sharp-s look-alikes are the protected name — and by file identity (see
   [Language servers and repository build code](#language-servers-and-repository-build-code)).
   Gortex's own `.gortex.yaml` — and a bare `.gortex` or
   `.gortex.<ext>` for any extension the config loader has accepted — is

@@ -5,6 +5,9 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+
+	"golang.org/x/text/cases"
+	"golang.org/x/text/unicode/norm"
 )
 
 // CaseInsensitivePaths reports whether path identity comparisons should
@@ -26,6 +29,11 @@ import (
 // t.Parallel — the variable is process-global.
 var CaseInsensitivePaths bool
 
+// fullCaseFolder is the stateless folder returned by cases.Fold. It maps
+// one-to-many Unicode equivalents that strings.ToLower / strings.EqualFold
+// leave alone, including long-s, fi/fl/ff/st ligatures and sharp-s.
+var fullCaseFolder = cases.Fold()
+
 func init() {
 	CaseInsensitivePaths = defaultCaseInsensitive()
 }
@@ -43,11 +51,11 @@ func defaultCaseInsensitive() bool {
 }
 
 // foldPath reduces p to a canonical identity key: filepath.Clean removes
-// redundant separators and dot segments, Normalize folds Unicode to NFC,
-// the Windows-style volume component (drive letter or UNC root) is
-// upper-cased so "c:" and "C:" agree, and — when ci is true — the
-// remainder is lower-cased so a case-insensitive filesystem treats
-// "Documents" and "documents" as one path.
+// redundant separators and dot segments, the Windows-style volume component
+// (drive letter or UNC root) is upper-cased so "c:" and "C:" agree, and — when
+// ci is true — the remainder is decomposed to NFD and full-case-folded so a
+// case-insensitive filesystem treats "Documents", "documents", "huſky" and
+// "conﬁg" as one path. A case-sensitive key keeps the host's NFC form.
 //
 // It is a pure function of (string, bool): the volume is detected with
 // host-independent semantics (see volumeNameLen) so Windows and macOS
@@ -55,14 +63,26 @@ func defaultCaseInsensitive() bool {
 // filesystem and never resolves symlinks — identity is lexical.
 func foldPath(p string, ci bool) string {
 	p = filepath.Clean(p)
-	p = Normalize(p)
+	if ci {
+		p = FoldCase(p)
+	} else {
+		p = Normalize(p)
+	}
 	vl := volumeNameLen(p)
 	vol := strings.ToUpper(p[:vl])
 	rest := p[vl:]
-	if ci {
-		rest = strings.ToLower(rest)
-	}
 	return vol + rest
+}
+
+// FoldCase decomposes p to NFD and applies full Unicode case folding. Unlike
+// strings.ToLower and strings.EqualFold, this folds the one-to-many
+// equivalents a case- and ligature-insensitive filesystem treats as equal:
+// long-s, the fi/fl/ff/st ligatures, sharp-s and Kelvin.
+func FoldCase(p string) string {
+	if isASCII(p) {
+		return fullCaseFolder.String(p)
+	}
+	return fullCaseFolder.String(norm.NFD.String(p))
 }
 
 // EqualPaths reports whether two absolute paths identify the same
