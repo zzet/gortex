@@ -4,6 +4,7 @@ import (
 	"encoding/binary"
 	"maps"
 	"path"
+	"slices"
 	"sort"
 	"strings"
 
@@ -276,6 +277,23 @@ func dropReuseOfAddedNames(reuse map[reuseKey]*reuseVal, added map[string]struct
 			poisonReuse(reuse, key)
 		}
 	}
+}
+
+// pendingWithoutAddedNames does the same for the references that were open
+// before the reparse. The forward pass skips what looks like one of them, by
+// name and whatever stands before it: an open `s.get()` would keep a
+// `requests.get()` open whose link dropReuseOfAddedNames has just dropped.
+func pendingWithoutAddedNames(pending []*graph.Edge, added map[string]struct{}) []*graph.Edge {
+	if len(added) == 0 {
+		return pending
+	}
+	return slices.DeleteFunc(pending, func(e *graph.Edge) bool {
+		if e == nil {
+			return true
+		}
+		_, ok := added[reuseIdentifier(graph.UnresolvedName(e.To))]
+		return ok
+	})
 }
 
 // collectAddedNames adds to names every name that fresh declares more often

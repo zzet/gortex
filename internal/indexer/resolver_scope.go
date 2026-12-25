@@ -1,6 +1,7 @@
 package indexer
 
 import (
+	"slices"
 	"time"
 
 	"go.uber.org/zap"
@@ -77,6 +78,39 @@ func (b *reparsePendingEnrichmentBatch) recordDeferredResolverEvidence(
 	for _, path := range files {
 		b.deferredResolverFiles[path] = struct{}{}
 	}
+}
+
+// reopenAddedNames drops references with these names from the recorded evidence
+// if an earlier body of one of the files recorded any. A body that joins a
+// waiting catch-up keeps the first evidence of its file, but the links it drops
+// are its own (dropReuseOfAddedNames), and nothing may keep those open.
+func (b *reparsePendingEnrichmentBatch) reopenAddedNames(files []string, added map[string]struct{}) {
+	if b == nil || !slices.ContainsFunc(files, func(file string) bool {
+		_, recorded := b.deferredResolverFiles[file]
+		return recorded
+	}) {
+		return
+	}
+	b.deferredPriorPending = pendingWithoutAddedNames(b.deferredPriorPending, added)
+}
+
+// reopenFiles drops what earlier bodies of these files recorded as open. A body
+// whose references all have to be looked up again, for example because its
+// imports changed, may not be kept from it by a body that it joined.
+func (b *reparsePendingEnrichmentBatch) reopenFiles(files []string) {
+	if b == nil {
+		return
+	}
+	files = slices.DeleteFunc(files, func(file string) bool {
+		_, recorded := b.deferredResolverFiles[file]
+		return !recorded
+	})
+	if len(files) == 0 {
+		return
+	}
+	b.deferredPriorPending = slices.DeleteFunc(b.deferredPriorPending, func(e *graph.Edge) bool {
+		return e == nil || slices.Contains(files, e.FilePath)
+	})
 }
 
 // recordDeferredPriorBindings files one structural chunk's carried bindings
