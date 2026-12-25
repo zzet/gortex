@@ -97,7 +97,7 @@ func (rows *rustCallRows) reexported(fn, caller *graph.Node, module, name string
 	if rows.exports == nil {
 		rows.exports = make(map[string][]*graph.Edge)
 		for _, e := range rows.edges[graph.EdgeImports] {
-			if e.Meta["reexport"] == true && e.Meta["rust_use_non_root"] != true {
+			if e.Meta["reexport"] == true {
 				_, file := rustTraitCrateAndModule(e.From)
 				in := rustUseBindingName(file)
 				rows.exports[in] = append(rows.exports[in], e)
@@ -108,18 +108,27 @@ func (rows *rustCallRows) reexported(fn, caller *graph.Node, module, name string
 		if rustAliasCrate(e.From) != rustAliasCrate(caller.FilePath) {
 			continue
 		}
-		source, _ := e.Meta["rust_source_use_path"].(string)
-		if from, all := strings.CutSuffix(source, "::*"); all && rustDeclaredIn(fn, rustUseBindingName(from)) {
+		if rustReexports(e, fn, name) {
 			return true
-		}
-		for _, use := range parseRustUseBindings(source) {
-			from, same := strings.CutSuffix(use.source, "::"+name)
-			if in := rustUseBindingName(from); same && use.local == name && (rustCrateKeyword(in) || rustDeclaredIn(fn, in)) {
-				return true
-			}
 		}
 	}
 	return false
+}
+
+// rustReexports reports whether the import e re-exports n from where it is.
+func rustReexports(e *graph.Edge, n *graph.Node, name string) bool {
+	if e.Meta["reexport"] != true || e.Meta["rust_use_non_root"] == true {
+		return false
+	}
+	source, _ := e.Meta["rust_source_use_path"].(string)
+	if from, all := strings.CutSuffix(source, "::*"); all && rustDeclaredIn(n, rustUseBindingName(from)) {
+		return true
+	}
+	return slices.ContainsFunc(parseRustUseBindings(source), func(use rustUseBinding) bool {
+		from, same := strings.CutSuffix(use.source, "::"+name)
+		in := rustUseBindingName(from)
+		return same && use.local == name && (rustCrateKeyword(in) || rustDeclaredIn(n, in))
+	})
 }
 
 // linkOpenRustPathCalls binds the open path calls among waiting which the rules

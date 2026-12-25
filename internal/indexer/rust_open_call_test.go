@@ -173,6 +173,47 @@ func rustOpenCallCases() []rustOpenCallCase {
 	return cases
 }
 
+// saveRustSteps indexes files and saves the steps, each "together", "one by one" or
+// "while off", in the order of the file names. It returns what is on disk then.
+func saveRustSteps(t *testing.T, files map[string]string, steps []map[string]string, how string) (*startWorkspace, map[string]string) {
+	t.Helper()
+	now := maps.Clone(files)
+	w := newStartWorkspace(t, now, languages.NewRustExtractor())
+	markTestSymbolsAndEmitEdges(w.store) // a new index does it before it links these calls
+	for _, step := range steps {
+		maps.Copy(now, step)
+		maps.DeleteFunc(now, func(_, body string) bool { return body == "" })
+		var paths []string
+		write := func() {
+			for _, name := range slices.Sorted(maps.Keys(step)) {
+				path := filepath.Join(w.repos[0].Path, strings.TrimPrefix(name, "app/"))
+				paths = append(paths, path)
+				if step[name] == "" {
+					require.NoError(t, os.Remove(path))
+					continue
+				}
+				require.NoError(t, os.MkdirAll(filepath.Dir(path), 0o755))
+				bumpMtime(t, path, step[name])
+			}
+		}
+		switch how {
+		case "while off":
+			w.startAgain(write, nil)
+		case "together":
+			write()
+			_, err := w.mi.IncrementalReindexRepo("app", paths)
+			require.NoError(t, err)
+		default:
+			write()
+			for _, path := range paths {
+				_, err := w.mi.IncrementalReindexRepo("app", []string{path})
+				require.NoError(t, err)
+			}
+		}
+	}
+	return w, now
+}
+
 // A Rust call with a path that is open because its function is not there is
 // linked when the function appears, though the calling file is not saved again:
 // as a new index links it, whatever the order of the saves, and also when the
@@ -184,39 +225,7 @@ func TestSaveLinksOpenRustPathCalls(t *testing.T) {
 				continue
 			}
 			t.Run(tc.name+"/"+how, func(t *testing.T) {
-				now := maps.Clone(tc.files)
-				w := newStartWorkspace(t, now, languages.NewRustExtractor())
-				for _, step := range tc.steps {
-					maps.Copy(now, step)
-					maps.DeleteFunc(now, func(_, body string) bool { return body == "" })
-					var paths []string
-					write := func() {
-						for _, name := range slices.Sorted(maps.Keys(step)) {
-							path := filepath.Join(w.repos[0].Path, strings.TrimPrefix(name, "app/"))
-							paths = append(paths, path)
-							if step[name] == "" {
-								require.NoError(t, os.Remove(path))
-								continue
-							}
-							require.NoError(t, os.MkdirAll(filepath.Dir(path), 0o755))
-							bumpMtime(t, path, step[name])
-						}
-					}
-					switch how {
-					case "while off":
-						w.startAgain(write, nil)
-					case "together":
-						write()
-						_, err := w.mi.IncrementalReindexRepo("app", paths)
-						require.NoError(t, err)
-					default:
-						write()
-						for _, path := range paths {
-							_, err := w.mi.IncrementalReindexRepo("app", []string{path})
-							require.NoError(t, err)
-						}
-					}
-				}
+				w, now := saveRustSteps(t, tc.files, tc.steps, how)
 				got := rustCallRows(t, w.store)
 				fresh := newStartWorkspace(t, now, languages.NewRustExtractor())
 				require.Equal(t, rustCallRows(t, fresh.store), got, "a new index of the same files")

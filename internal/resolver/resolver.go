@@ -2327,6 +2327,8 @@ func (r *Resolver) ResolveAllContext(ctx context.Context) (retStats *ResolveStat
 								confidence: clone.Confidence,
 								origin:     clone.Origin,
 								meta:       clone.Meta,
+
+								restubRoundTrip: rustCallFollowed(graph.HasRestubProvenance(e), clone),
 							}
 							if clone.CrossRepo && clone.Meta["go_import"] != nil {
 								job.moduleLabel, job.hasModuleLabel = clone.ConfidenceLabel, true
@@ -4867,6 +4869,7 @@ func (r *Resolver) resolvePreparedFileEdgesLocked(
 		}
 		oldKind := edge.Kind
 		attempted++
+		parked := graph.HasRestubProvenance(edge)
 		oldTo, changed := r.resolveEdge(edge, stats)
 		if !changed {
 			return
@@ -4880,6 +4883,8 @@ func (r *Resolver) resolvePreparedFileEdgesLocked(
 			kind:       edge.Kind,
 			confidence: edge.Confidence,
 			origin:     edge.Origin,
+
+			restubRoundTrip: rustCallFollowed(parked, edge),
 		})
 	}
 	pageEdges := append([]*graph.Edge(nil), detached...)
@@ -5449,6 +5454,7 @@ func (r *Resolver) resolveIncomingStubEdgesLocked(stubKeys []string, inByStub ma
 			attempted++
 			stashed, prevTo := restubStash(edge)
 			oldTo, changed := r.resolveEdge(edge, stats)
+			followed := rustCallFollowed(stashed, edge)
 			// Restore the provenance the restub stashed when the stub rebound
 			// to the same target it had before the re-parse.
 			restored := graph.RestoreRestubProvenance(edge)
@@ -5481,7 +5487,7 @@ func (r *Resolver) resolveIncomingStubEdgesLocked(stubKeys []string, inByStub ma
 					// on the restub's bare-name placeholder — a whole index
 					// never sees that placeholder (it resolves the
 					// extractor's own, often import-pinned, target).
-					restubRoundTrip: roundTrip,
+					restubRoundTrip: roundTrip || followed,
 				})
 			case restored:
 				// Persist an in-place provenance restore even when To is unchanged.
@@ -5542,38 +5548,6 @@ type reindexJob struct {
 	// bound back to the target it held before the re-parse; the
 	// cross-package guard leaves it alone (guardCrossPackageCallEdges).
 	restubRoundTrip bool
-}
-
-// rebindParkedRustCall puts a Rust call of name, bare or with a path, that a
-// reparse of its target's file has parked back on that target if the file still
-// declares it. It reports whether it did. The calling file is as it was, and Rust
-// has no overloads: another signature is still the same function.
-//
-// The call stays open if the target is gone, or if its file declares the name
-// twice for one type, in two modules say: the first declaration has the plain
-// ID then, whichever it is.
-func (r *Resolver) rebindParkedRustCall(e *graph.Edge, name string, stats *ResolveStats) bool {
-	stashed, prev := restubStash(e)
-	if !stashed || e.CrossRepo {
-		return false // the imports decide a call into another repository
-	}
-	callable := func(n *graph.Node) bool {
-		return n != nil && n.Language == "rust" && (n.Kind == graph.KindFunction || n.Kind == graph.KindMethod)
-	}
-	target := r.cachedGetNode(prev)
-	if !callable(target) || target.Name != name {
-		return false
-	}
-	owner := rustBaseTypeName(nodeReceiverType(target))
-	for _, n := range r.cachedFindNodesByNameInRepoForEdge(name, target.RepoPrefix, e) {
-		if callable(n) && n.ID != target.ID && n.FilePath == target.FilePath && rustBaseTypeName(nodeReceiverType(n)) == owner {
-			return false
-		}
-	}
-	e.To = target.ID
-	graph.RestoreRestubProvenance(e)
-	stats.Resolved++
-	return true
 }
 
 // restubPrevToKey is the edge Meta key graph.StashRestubProvenance records
@@ -5733,6 +5707,7 @@ func (r *Resolver) resolveEdge(e *graph.Edge, stats *ResolveStats) (oldTo string
 	}
 
 	switch {
+	case r.followParkedRustCall(e, stats):
 	case r.tryResolvePreservedGoSelector(e, target, stats):
 		// A proven same-module selector restored from restub metadata re-enters
 		// the module binder with the same proof a cold index records.
@@ -5858,9 +5833,9 @@ func (r *Resolver) resolveEdge(e *graph.Edge, stats *ResolveStats) (oldTo string
 			// segment ("new"), so it would mis-bind the call to the first
 			// same-named symbol. Leave it unresolved for the SynthRustScope
 			// pass, which reads the qualifier and binds the right owner.
-			// That pass does not see a call from an unchanged file, which
-			// the reparse of its target's file has parked.
-			r.rebindParkedRustCall(e, rustUseBindingName(rp), stats)
+			// That pass does not see a call from an unchanged file: what a
+			// save has parked, followParkedRustCall has linked above, and
+			// linkOpenRustPathCalls decides the others.
 		} else {
 			before := e.To
 			r.resolveFunctionCall(e, target, stats)
@@ -6653,9 +6628,7 @@ func (r *Resolver) resolveFunctionCall(e *graph.Edge, funcName string, stats *Re
 	// functions in the caller's own file, for example one per #[cfg], are an
 	// open pick like in any other language.
 	if rustBare && sameFileCount == 0 && (len(candidates) > 1 || r.rustImportedName(e.FilePath, funcName)) {
-		if !r.rebindParkedRustCall(e, funcName, stats) {
-			stats.Unresolved++
-		}
+		stats.Unresolved++
 		return
 	}
 	if sameFile != nil {

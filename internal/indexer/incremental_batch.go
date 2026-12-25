@@ -2240,6 +2240,7 @@ func planIncomingRestub(
 	typeOwners := newGoTypeOwners(g, evicted, freshNodes)
 	reindexes = append(reindexes, typeOwners.linksToAddedTypes()...)
 	reindexes = append(reindexes, usesOfAddedFields(g, evicted, freshNodes, callerSurvives)...)
+	rustMoves := resolver.NewRustMoves(g)
 	frontiers := make([]restubFrontier, len(stages))
 	for i, stage := range stages {
 		frontier := restubFrontierForStage(stage, view)
@@ -2519,6 +2520,9 @@ func planIncomingRestub(
 					}
 				} else {
 					graph.StashRestubProvenance(edge)
+					if _, survives := frontier.survivingIDs[node.ID]; !survives {
+						rustMoves.Park(edge, node, extractionEdges(stage.result))
+					}
 					edge.To = goModuleRestubTarget(edge, edgeStub)
 					if edge.To != edgeStub {
 						edge.CrossRepo, edge.ConfidenceLabel = false, ""

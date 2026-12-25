@@ -24,6 +24,7 @@ const (
 	metaRestubPrevOrigin = "restub_prev_origin"
 	metaRestubPrevTier   = "restub_prev_tier"
 	metaRestubPrevConf   = "restub_prev_conf"
+	metaRestubConfined   = "restub_confined"
 	metaParkedPrevTo     = "parked_prev_to"
 )
 
@@ -89,7 +90,36 @@ func RestoreRestubProvenance(e *Edge) bool {
 	delete(e.Meta, metaRestubPrevOrigin)
 	delete(e.Meta, metaRestubPrevTier)
 	delete(e.Meta, metaRestubPrevConf)
+	delete(e.Meta, metaRestubConfined)
 	return restored
+}
+
+// FollowRestubProvenance gives e the provenance that its remembered target had when
+// the resolver knows that e.To is that same declaration, wherever it is now, and
+// drops the stash. A language server has confirmed the old place only.
+func FollowRestubProvenance(e *Edge) {
+	if !HasRestubProvenance(e) {
+		return
+	}
+	if origin, _ := e.Meta[metaRestubPrevOrigin].(string); e.Meta[metaRestubPrevTo] != e.To && OriginRank(origin) > OriginRank(OriginASTResolved) {
+		e.Meta[metaRestubPrevOrigin], e.Meta[metaRestubPrevTier] = OriginASTResolved, ""
+	}
+	e.Meta[metaRestubPrevTo] = e.To
+	RestoreRestubProvenance(e)
+}
+
+// ConfineRestub notes on a parked e that it may only go back to its remembered target,
+// not to a declaration elsewhere that looks like it. The note goes with the stash.
+func ConfineRestub(e *Edge) {
+	if HasRestubProvenance(e) {
+		e.Meta[metaRestubConfined] = true
+	}
+}
+
+// RestubConfined reports whether ConfineRestub has noted that on e.
+func RestubConfined(e *Edge) bool {
+	confined, _ := e.Meta[metaRestubConfined].(bool)
+	return confined
 }
 
 // HasRestubProvenance reports whether e still carries the restub stash — the
