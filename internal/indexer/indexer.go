@@ -2997,6 +2997,7 @@ func (idx *Indexer) applyRepoPrefix(nodes []*graph.Node, edges []*graph.Edge) {
 	}
 	prefix := idx.repoPrefix + "/"
 	const unresolvedMarker = "unresolved::"
+	const pythonRelativeMarker = unresolvedMarker + "pyrel::"
 	// Intern every minted string. A node ID is referenced once on the
 	// node and again on every edge endpoint that points at it; a file
 	// path recurs on every node and edge in that file. Without
@@ -3035,7 +3036,11 @@ func (idx *Indexer) applyRepoPrefix(nodes []*graph.Node, edges []*graph.Edge) {
 	}
 	for _, e := range edges {
 		e.From = intern.String(prefix + e.From)
-		if strings.HasPrefix(e.To, unresolvedMarker) {
+		if stem, ok := strings.CutPrefix(e.To, pythonRelativeMarker); ok {
+			// A relative Python import names a file from the repository's
+			// root, so it takes the prefix the file's ID gets.
+			e.To = intern.String(pythonRelativeMarker + prefix + stem)
+		} else if strings.HasPrefix(e.To, unresolvedMarker) {
 			// Unresolved targets carry no prefix, but many edges name
 			// the same unresolved symbol — still worth interning.
 			e.To = intern.String(e.To)

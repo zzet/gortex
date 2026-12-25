@@ -123,6 +123,8 @@ import (
 // of one the file imports, and other repositories don't decide what is unique.
 // Bare Go calls distinguish same-folder package clauses (such as foo and
 // foo_test), confirming unique own-package calls as ast_resolved.
+// A relative Python import binds to its file also on a save and in a repository
+// with a prefix.
 const ResolutionSemanticsVersion = 31
 
 // resolverVersionDomain versions the ENCODING below, not the contract. Two
