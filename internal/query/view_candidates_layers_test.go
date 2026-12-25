@@ -341,6 +341,53 @@ func TestLayeredViewSearchWithAPendingNameCorpusKeepsTheRankMerge(t *testing.T) 
 	}
 }
 
+// An unpublished edit's name corpus scores on its own scale, but it must not
+// turn the score merge off for the store-backed generations beside it: the
+// store part of a view with two commit layers and a pending projection still
+// answers in the fresh index's order, with only the pending hits interleaved by
+// rank.
+func TestLayeredViewSearchMergesStoreLayersByScoreBesideAPendingProjection(t *testing.T) {
+	base := append(slices.Clone(layeredBase), layeredFiller()...)
+	view := newLayeredViewEngine(t, base, layeredCommits)
+	fresh := newFreshEngine(t, layeredFinalTree(base, layeredCommits))
+	const pendingID = "repo/pending.go::PendingEdit"
+	pending := &contextPlainBackend{results: []search.SearchResult{{ID: pendingID, Score: 500}}}
+	mixed := view.WithViewLayers(view.g, append(slices.Clone(view.viewLayers), ViewLayerSource{Search: pending}))
+
+	const query = "config loader"
+	for _, limit := range []int{3, 5, 20} {
+		wantHits := fresh.viewTextCandidatesContext(context.Background(), query, limit, fresh.getSearch().Search(query, limit), nil)
+		want := make([]string, 0, len(wantHits))
+		for _, hit := range wantHits {
+			want = append(want, hit.ID)
+		}
+		if len(want) < 2 {
+			t.Fatalf("the fresh index answered %q with too few hits: %v", query, want)
+		}
+
+		gotHits := mixed.viewTextCandidatesContext(context.Background(), query, limit, view.getSearch().Search(query, limit), nil)
+		gotStore := make([]string, 0, len(gotHits))
+		pendingSeen := false
+		for _, hit := range gotHits {
+			if hit.ID == pendingID {
+				pendingSeen = true
+				continue
+			}
+			gotStore = append(gotStore, hit.ID)
+		}
+		if !pendingSeen {
+			t.Fatalf("limit %d: the pending projection is missing from %v", limit, gotHits)
+		}
+		wantStore := want[:min(len(want), limit-1)]
+		if len(gotStore) > len(wantStore) {
+			gotStore = gotStore[:len(wantStore)]
+		}
+		if !slices.Equal(gotStore, wantStore) {
+			t.Fatalf("limit %d: store part of the view = %v, want the fresh index's order %v", limit, gotStore, wantStore)
+		}
+	}
+}
+
 // A full merged page is not final while a corpus whose page was mostly masked
 // could still hold stronger hits below it: the base's next visible hits
 // outscore everything the layers returned, so they must be read before the
