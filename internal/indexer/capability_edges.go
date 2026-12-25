@@ -142,6 +142,7 @@ func synthesizeCapabilityEdges(g graph.Store) (readsEnv, execProc, fieldAccess i
 	return synthesizeCapabilityEdgesScoped(g, nil)
 }
 
+// synthesizeCapabilityEdgesContext is synthesizeCapabilityEdges that writes nothing when ctx is cancelled first.
 func synthesizeCapabilityEdgesContext(ctx context.Context, g graph.Store) (readsEnv, execProc, fieldAccess int, err error) {
 	return synthesizeCapabilityEdgesScopedContext(ctx, g, nil)
 }
@@ -167,6 +168,7 @@ func synthesizeCapabilityEdgesScoped(g graph.Store, changedPrefixes map[string]b
 	return readsEnv, execProc, fieldAccess
 }
 
+// synthesizeCapabilityEdgesScopedContext is synthesizeCapabilityEdgesScoped with cancellation; an exact-file run is not interrupted.
 func synthesizeCapabilityEdgesScopedContext(ctx context.Context, g graph.Store, changedPrefixes map[string]bool, changedFiles ...string) (readsEnv, execProc, fieldAccess int, err error) {
 	if g == nil {
 		return 0, 0, 0, ctx.Err()

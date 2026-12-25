@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"hash/maphash"
 	"math"
 	"time"
 	"unicode/utf8"
@@ -102,8 +103,8 @@ func (s *Store) reindexEdgesSetOriented(batch []graph.EdgeReindex) (sqliteReinde
 
 func (s *Store) reindexEdgesSetOrientedWithWindow(batch []graph.EdgeReindex, maxWait time.Duration) (sqliteReindexSetStats, error) {
 	var stats sqliteReindexSetStats
-	for txStart := 0; txStart < len(batch); txStart += reindexChunkSize {
-		txEnd := minInt(txStart+reindexChunkSize, len(batch))
+	txStart := 0
+	for _, txEnd := range reindexChunkEnds(batch, reindexChunkSize, reindexChunkMaxSize) {
 		txStats, err := s.reindexEdgesSetChunkWithWindow(batch[txStart:txEnd], maxWait)
 		stats.add(txStats)
 		if err != nil {
@@ -114,8 +115,63 @@ func (s *Store) reindexEdgesSetOrientedWithWindow(batch []graph.EdgeReindex, max
 			}
 			return stats, err
 		}
+		txStart = txEnd
 	}
 	return stats, nil
+}
+
+// reindexChunkMaxSize bounds how far a reindex transaction may grow past
+// reindexChunkSize to reach a safe cut, and with it one writer-gate hold.
+const reindexChunkMaxSize = 2 * reindexChunkSize
+
+// reindexChunkEnds splits batch into contiguous transactions, in input order,
+// and returns each one's exclusive end index.
+//
+// Moving identities are freed only inside one transaction, so a chain or swap
+// split across two can lose an edge: the first transaction sees the second's
+// source as a stationary destination. A chunk therefore ends at the first index
+// at least chunkSize entries in where no earlier entry shares an identity (old
+// or new key) with a later one, or at maxSize entries when there is none.
+//
+// Identities are compared by hash: a collision can only lengthen a chunk.
+func reindexChunkEnds(batch []graph.EdgeReindex, chunkSize, maxSize int) []int {
+	if len(batch) == 0 {
+		return nil // takes no writer gate
+	}
+	if len(batch) <= chunkSize {
+		return []int{len(batch)}
+	}
+	seed := maphash.MakeSeed()
+	hashes := func(reindex graph.EdgeReindex) [2]uint64 {
+		return [2]uint64{
+			maphash.Comparable(seed, sqliteReindexOldKey(reindex)),
+			maphash.Comparable(seed, sqliteReindexNewKey(reindex.Edge)),
+		}
+	}
+	last := make(map[uint64]int, 2*len(batch)) // the last index using an identity
+	for i, reindex := range batch {
+		if reindex.Edge == nil {
+			continue
+		}
+		for _, h := range hashes(reindex) {
+			last[h] = i
+		}
+	}
+	var ends []int
+	start, reach := 0, 0 // reach: the last index sharing an identity with the open chunk
+	for i, reindex := range batch {
+		if size := i - start; size >= maxSize || (size >= chunkSize && reach < i) {
+			ends = append(ends, i)
+			start, reach = i, 0
+		}
+		if reindex.Edge == nil {
+			continue
+		}
+		for _, h := range hashes(reindex) {
+			reach = max(reach, last[h])
+		}
+	}
+	return append(ends, len(batch))
 }
 
 // reindexEdgesSetChunkWithWindow applies one bounded transaction of a reindex
@@ -125,6 +181,9 @@ func (s *Store) reindexEdgesSetOrientedWithWindow(batch []graph.EdgeReindex, max
 // longer than one chunk: chunks were already committed independently, so no
 // caller could observe the batch as atomic, and each chunk re-reads the rows
 // it rewrites inside its own transaction.
+//
+// Without a caller's limit (maxWait <= 0) the chunk also waits out an index
+// build of the store itself (sqliteWriteGate.lockWithin).
 func (s *Store) reindexEdgesSetChunkWithWindow(chunk []graph.EdgeReindex, maxWait time.Duration) (sqliteReindexSetStats, error) {
 	var stats sqliteReindexSetStats
 	window := s.sqliteBusyRetryWindow()
@@ -135,10 +194,7 @@ func (s *Store) reindexEdgesSetChunkWithWindow(chunk []graph.EdgeReindex, maxWai
 			window = maxWait
 		}
 	}
-	gateCtx, cancelGate := context.WithTimeout(context.Background(), window)
-	gateErr := s.writeMu.LockContext(gateCtx)
-	cancelGate()
-	if gateErr != nil {
+	if gateErr := s.writeMu.lockWithin(window, maxWait <= 0); gateErr != nil {
 		// Wrap the recoverable sentinel so ReindexEdges can tell a contended
 		// gate (drop the batch, rebind later) apart from a fatal store error
 		// (panic). gateErr stays wrapped too, so callers still see the
@@ -335,24 +391,23 @@ func (t contextualSQLiteReindexTx) Exec(query string, args ...any) (sql.Result, 
 	return t.tx.ExecContext(t.ctx, query, args...)
 }
 
+// reindexTextTx resolves edge texts under the context a sqliteReindexTx has.
+type reindexTextTx struct{ sqliteReindexTx }
+
+func (t reindexTextTx) QueryContext(_ context.Context, query string, args ...any) (*sql.Rows, error) {
+	return t.Query(query, args...)
+}
+
+func (t reindexTextTx) ExecContext(_ context.Context, query string, args ...any) (sql.Result, error) {
+	return t.Exec(query, args...)
+}
+
 func sqliteReindexMutations(batch []graph.EdgeReindex) ([]sqliteReindexMutation, error) {
 	mutations := make([]sqliteReindexMutation, 0, len(batch))
 	for _, reindex := range batch {
 		edge := reindex.Edge
 		if edge == nil {
 			continue
-		}
-		oldFrom := edge.From
-		oldKind := reindex.OldKind
-		if oldKind == "" {
-			oldKind = edge.Kind
-		}
-		oldFilePath, oldLine := edge.FilePath, edge.Line
-		if reindex.RefreshIdentity {
-			if reindex.OldFrom != "" {
-				oldFrom = reindex.OldFrom
-			}
-			oldFilePath, oldLine = reindex.OldFilePath, reindex.OldLine
 		}
 		// An entry whose identity did not move is NOT skipped: it still
 		// carries payload. The resolver's terminal-clearing pass hands edges
@@ -368,10 +423,7 @@ func sqliteReindexMutations(batch []graph.EdgeReindex) ([]sqliteReindexMutation,
 		if err != nil {
 			return nil, err
 		}
-		oldKey := sqliteReindexKey{
-			fromID: oldFrom, toID: reindex.OldTo, kind: string(oldKind),
-			filePath: oldFilePath, line: oldLine,
-		}
+		oldKey := sqliteReindexOldKey(reindex)
 		mutations = append(mutations, sqliteReindexMutation{
 			oldKey: oldKey,
 			newRow: newRow,
@@ -380,6 +432,38 @@ func sqliteReindexMutations(batch []graph.EdgeReindex) ([]sqliteReindexMutation,
 		})
 	}
 	return mutations, nil
+}
+
+// sqliteReindexOldKey is the stored identity a non-nil entry moves away from.
+// A resolver rebind changes only To (and Kind through OldKind); an identity
+// refresh may also move From, FilePath and Line.
+func sqliteReindexOldKey(reindex graph.EdgeReindex) sqliteReindexKey {
+	edge := reindex.Edge
+	oldFrom := edge.From
+	oldKind := reindex.OldKind
+	if oldKind == "" {
+		oldKind = edge.Kind
+	}
+	oldFilePath, oldLine := edge.FilePath, edge.Line
+	if reindex.RefreshIdentity {
+		if reindex.OldFrom != "" {
+			oldFrom = reindex.OldFrom
+		}
+		oldFilePath, oldLine = reindex.OldFilePath, reindex.OldLine
+	}
+	return sqliteReindexKey{
+		fromID: oldFrom, toID: reindex.OldTo, kind: string(oldKind),
+		filePath: oldFilePath, line: oldLine,
+	}
+}
+
+// sqliteReindexNewKey is the identity an entry writes, the same key
+// sqliteReindexRowForEdge builds, without encoding the payload.
+func sqliteReindexNewKey(edge *graph.Edge) sqliteReindexKey {
+	return sqliteReindexKey{
+		fromID: edge.From, toID: edge.To, kind: string(edge.Kind),
+		filePath: edge.FilePath, line: edge.Line,
+	}
 }
 
 // sqliteReindexKeys materializes the generic simulator's affected identity set.
@@ -514,10 +598,18 @@ func updateSQLiteResolvedConversionsTxLimited(
 		}
 		candidates = append(candidates, mutation)
 	}
+	targets := newEdgeTextSet()
+	for _, mutation := range candidates {
+		targets.add(mutation.newRow.key.toID)
+	}
+	targetKeys, err := targets.intern(context.Background(), tx, "symbol_ids", false)
+	if err != nil {
+		return 0, 0, nil, nil, err
+	}
 	stage := sqliteResolvedConversionMatchJSONStatement(updateKind)
 	apply := sqliteResolvedConversionApplySQL(updateKind)
 	for start := 0; start < len(candidates); {
-		payload, rowCount, encodeErr := encodeResolvedConversionRows(candidates[start:], updateKind)
+		payload, rowCount, encodeErr := encodeResolvedConversionRows(candidates[start:], targetKeys, updateKind)
 		if encodeErr != nil {
 			return updatedRows, statements, repairDeletes, repairInserts, encodeErr
 		}
@@ -566,7 +658,7 @@ func jsonSafeResolvedConversion(mutation sqliteReindexMutation) bool {
 	}
 	for _, s := range []string{
 		mutation.oldKey.fromID, mutation.oldKey.toID, mutation.oldKey.kind,
-		mutation.oldKey.filePath, row.key.toID, row.key.kind,
+		mutation.oldKey.filePath, row.key.kind,
 		row.confidenceLabel, row.origin, row.tier,
 		row.resolveTerminalReason.String, row.semanticSource.String,
 	} {
@@ -586,7 +678,7 @@ func jsonSafeResolvedConversion(mutation sqliteReindexMutation) bool {
 // progress. The estimate counts raw bytes and ignores JSON escaping
 // inflation (~2x on backslash-heavy ids) — it is a soft memory bound, far
 // below SQLite's bound-length limit, not an exact guard.
-func encodeResolvedConversionRows(candidates []sqliteReindexMutation, updateKind bool) (string, int, error) {
+func encodeResolvedConversionRows(candidates []sqliteReindexMutation, targetKeys textKeys, updateKind bool) (string, int, error) {
 	rows := make([]any, 0, minInt(len(candidates), reindexRowMaxChunkSize))
 	estimated := 0
 	for _, mutation := range candidates {
@@ -597,7 +689,11 @@ func encodeResolvedConversionRows(candidates []sqliteReindexMutation, updateKind
 		if len(rows) > 0 && estimated+size > sqliteBatchMaxBoundBytes {
 			break
 		}
-		rows = append(rows, resolvedConversionJSONRow(mutation, updateKind))
+		target, err := targetKeys.of(mutation.newRow.key.toID)
+		if err != nil {
+			return "", 0, err
+		}
+		rows = append(rows, resolvedConversionJSONRow(mutation, target, updateKind))
 		estimated += size
 	}
 	encoded, err := json.Marshal(rows)
@@ -611,17 +707,18 @@ func resolvedConversionRowEstimate(mutation sqliteReindexMutation) int {
 	row := mutation.newRow
 	return len(mutation.oldKey.fromID) + len(mutation.oldKey.toID) +
 		len(mutation.oldKey.kind) + len(mutation.oldKey.filePath) +
-		len(row.key.toID) + len(row.key.kind) + len(row.confidenceLabel) +
+		len(row.key.kind) + len(row.confidenceLabel) +
 		len(row.origin) + len(row.tier) + 2*len(row.meta) +
 		len(row.resolveTerminalReason.String) + len(row.semanticSource.String) + 64
 }
 
-func resolvedConversionJSONRow(mutation sqliteReindexMutation, updateKind bool) []any {
+func resolvedConversionJSONRow(mutation sqliteReindexMutation, target int64, updateKind bool) []any {
 	row := mutation.newRow
-	out := make([]any, 0, 16)
+	out := make([]any, 0, 17)
 	out = append(out,
 		mutation.oldKey.fromID, mutation.oldKey.toID, mutation.oldKey.kind,
-		mutation.oldKey.filePath, mutation.oldKey.line, row.key.toID,
+		mutation.oldKey.filePath, mutation.oldKey.line,
+		target, unresolvedFlag(row.key.toID),
 	)
 	if updateKind {
 		out = append(out, row.key.kind)
@@ -680,7 +777,7 @@ func sqliteResolvedConversionMatchJSONStatement(updateKind bool) string {
 	newKindColumn, kindTargetCol, kindSourceCol, shift := "", "", "", 0
 	if updateKind {
 		newKindColumn = `
-			value ->> 6 AS new_kind,`
+			value ->> 7 AS new_kind,`
 		kindTargetCol = `kind, `
 		kindSourceCol = `p.new_kind, `
 		shift = 1
@@ -692,27 +789,28 @@ func sqliteResolvedConversionMatchJSONStatement(updateKind bool) string {
 			value ->> 2 AS old_kind,
 			value ->> 3 AS file_path,
 			value ->> 4 AS line,
-			value ->> 5 AS new_to_id,` + newKindColumn + `
-			CAST(` + col(6) + ` AS REAL) AS confidence,
-			` + col(7) + ` AS confidence_label,
-			` + col(8) + ` AS origin,
-			` + col(9) + ` AS tier,
-			` + col(10) + ` AS cross_repo,
-			unhex(` + col(11) + `) AS meta,
-			` + col(12) + ` AS resolve_terminal,
-			` + col(13) + ` AS resolve_terminal_reason,
-			` + col(14) + ` AS semantic_source
+			value ->> 5 AS new_to_key,
+			value ->> 6 AS new_is_unresolved,` + newKindColumn + `
+			CAST(` + col(7) + ` AS REAL) AS confidence,
+			` + col(8) + ` AS confidence_label,
+			` + col(9) + ` AS origin,
+			` + col(10) + ` AS tier,
+			` + col(11) + ` AS cross_repo,
+			unhex(` + col(12) + `) AS meta,
+			` + col(13) + ` AS resolve_terminal,
+			` + col(14) + ` AS resolve_terminal_reason,
+			` + col(15) + ` AS semantic_source
 		FROM json_each(?))
-	INSERT INTO temp.edge_update_matches(edge_id, to_id, ` + kindTargetCol + `confidence, confidence_label, origin, tier,
+	INSERT INTO temp.edge_update_matches(edge_id, to_key, is_unresolved, ` + kindTargetCol + `confidence, confidence_label, origin, tier,
 		cross_repo, meta, resolve_terminal, resolve_terminal_reason, semantic_source)
-	SELECT e.id, p.new_to_id, ` + kindSourceCol + `p.confidence, p.confidence_label, p.origin, p.tier,
+	SELECT e.id, p.new_to_key, p.new_is_unresolved, ` + kindSourceCol + `p.confidence, p.confidence_label, p.origin, p.tier,
 		p.cross_repo, p.meta, p.resolve_terminal, p.resolve_terminal_reason, p.semantic_source
 	FROM patch AS p
-	CROSS JOIN edges AS e INDEXED BY sqlite_autoindex_edges_1
-	  ON e.from_id = p.old_from_id
-	 AND e.to_id = p.old_to_id
+	CROSS JOIN edges AS e INDEXED BY edges_by_from_line_kind
+	  ON e.from_key = (SELECT key FROM symbol_ids WHERE text = p.old_from_id)
+	 AND e.to_key = (SELECT key FROM symbol_ids WHERE text = p.old_to_id)
 	 AND e.kind = p.old_kind
-	 AND e.file_path = p.file_path
+	 AND e.file_key = (SELECT key FROM edge_paths WHERE text = p.file_path)
 	 AND e.line = p.line
 	 AND e.view_gen = ?`
 }
@@ -728,10 +826,10 @@ func sqliteResolvedConversionApplySQL(updateKind bool) string {
 
 var (
 	resolvedConversionApplySQL = edgeUpdateMatchApplySQL("UPDATE OR IGNORE",
-		"to_id", "confidence", "confidence_label", "origin", "tier", "cross_repo",
+		"to_key", "is_unresolved", "confidence", "confidence_label", "origin", "tier", "cross_repo",
 		"meta", "resolve_terminal", "resolve_terminal_reason", "semantic_source")
 	resolvedConversionApplyWithKindSQL = edgeUpdateMatchApplySQL("UPDATE OR IGNORE",
-		"to_id", "kind", "confidence", "confidence_label", "origin", "tier", "cross_repo",
+		"to_key", "is_unresolved", "kind", "confidence", "confidence_label", "origin", "tier", "cross_repo",
 		"meta", "resolve_terminal", "resolve_terminal_reason", "semantic_source")
 )
 
@@ -930,6 +1028,14 @@ func insertSQLiteReindexRowsTxLimited(tx sqliteReindexTx, viewGen int64, rows []
 		variableLimit = &fallback
 	}
 
+	texts := newEdgeTexts()
+	for _, row := range rows {
+		texts.add(row.key.fromID, row.key.toID, row.key.filePath)
+	}
+	keys, err := texts.intern(context.Background(), reindexTextTx{tx}, false)
+	if err != nil {
+		return 0, 0, err
+	}
 	rowLimit := batchRowsForVariableLimit(*variableLimit, reindexRowParamsPerRow, reindexRowMaxChunkSize)
 	changed := 0
 	statements := 0
@@ -941,11 +1047,16 @@ func insertSQLiteReindexRowsTxLimited(tx sqliteReindexTx, viewGen int64, rows []
 		for pos < len(rows) && rowCount < rowLimit {
 			row := rows[pos]
 			argStart := len(args)
+			from, to, file, err := keys.ofTexts(row.key.fromID, row.key.toID, row.key.filePath)
+			if err != nil {
+				return changed, statements, err
+			}
 			args = append(args,
 				viewGen,
-				row.key.fromID, row.key.toID, row.key.kind, row.key.filePath, row.key.line,
+				from, to, row.key.kind, file, row.key.line,
 				row.confidence, row.confidenceLabel, row.origin, row.tier,
 				row.crossRepo, row.meta, row.resolveTerminal, row.resolveTerminalReason, row.semanticSource,
+				unresolvedFlag(row.key.toID),
 			)
 			rowBytes := sqliteBoundArgsBytes(args[argStart:])
 			if rowCount > 0 && argBytes+rowBytes > sqliteBatchMaxBoundBytes {
@@ -981,15 +1092,15 @@ func insertSQLiteReindexRowsTxLimited(tx sqliteReindexTx, viewGen int64, rows []
 // generation. Reversing this join scans every generation edge per identity.
 func sqliteReindexRowsSQL(rowCount int) string {
 	return `WITH wanted(from_id, to_id, kind, file_path, line) AS (VALUES ` + multiValues(rowCount, reindexKeyParamsPerRow) + `)
-		SELECT e.from_id, e.to_id, e.kind, e.file_path, e.line,
+		SELECT w.from_id, w.to_id, w.kind, w.file_path, w.line,
 			e.confidence, e.confidence_label, e.origin, e.tier, e.cross_repo,
 			e.meta, e.resolve_terminal, e.resolve_terminal_reason, e.semantic_source
 		FROM wanted AS w
 		CROSS JOIN edges AS e
-		  ON e.from_id = w.from_id
-		 AND e.to_id = w.to_id
+		  ON e.from_key = (SELECT key FROM symbol_ids WHERE text = w.from_id)
+		 AND e.to_key = (SELECT key FROM symbol_ids WHERE text = w.to_id)
 		 AND e.kind = w.kind
-		 AND e.file_path = w.file_path
+		 AND e.file_key = (SELECT key FROM edge_paths WHERE text = w.file_path)
 		 AND e.line = w.line
 		 AND e.view_gen = ?`
 }

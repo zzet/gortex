@@ -13,6 +13,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/mark3labs/mcp-go/mcp"
@@ -87,6 +88,12 @@ type requestView struct {
 	// core reader falls back to the base corpus.
 	checkoutRouteBuilding bool
 	checkoutRouteBehind   bool
+	// olderThanTextLook is set when a text search was answered from files that
+	// the checkout's first look after a restart or a park found, and this view
+	// was selected before it. selectedAgain marks the view that took its place
+	// (searchAgainAfterFirstLook).
+	olderThanTextLook atomic.Bool
+	selectedAgain     bool
 	// Whole-checkout pending reads must bind the projections that justified
 	// selection before their withdrawn stack can claim exactness.
 	pendingGraphProjectionKeys []string
@@ -2445,7 +2452,8 @@ func (s *Server) materializeRequestView(
 	}
 	// A query of a routed worktree is a use: a primary base advance left
 	// pending for this checkout's next use is applied now (a no-op when
-	// nothing is pending).
+	// nothing is pending), and a worktree that nothing has watched since the
+	// daemon started is looked at again. This answer waits for neither.
 	if s.lifecycle != nil {
 		s.lifecycle.NoteCheckoutUse(checkout.CheckoutID, "view requested")
 	}

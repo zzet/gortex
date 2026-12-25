@@ -17,6 +17,7 @@ import (
 // warmup must skip the held prefix before ExpectRepos and before loading so it
 // never leaves a failed load record behind, and after the post-ready release
 // finishes the root must have neither a load record nor a configuration entry.
+// The status names the running removal in both processes.
 func TestWarmupSkipsHeldUntrackAndLeavesNoLoadRecord(t *testing.T) {
 	base := startupPublicationEnv(t)
 	goneRoot := startupPublicationRepo(t, base, "held-gone")
@@ -42,6 +43,20 @@ func TestWarmupSkipsHeldUntrackAndLeavesNoLoadRecord(t *testing.T) {
 		require.ErrorIs(t, err, indexer.ErrRepositoryCleanupPending)
 	}
 	require.True(t, out.Pending, "untrack finished under a pinned reader")
+	labels := func(state *daemonState) map[string]string {
+		ctl := &realController{
+			graph: state.graph, multiIndexer: state.multiIndexer, lifecycle: state.lifecycle, configManager: state.configManager,
+		}
+		ctl.ready.Store(true)
+		status, err := ctl.Status(ctx)
+		require.NoError(t, err)
+		out := make(map[string]string)
+		for _, row := range status.TrackedRepos {
+			out[row.Prefix] = repoStateLabel(row)
+		}
+		return out
+	}
+	require.Equal(t, map[string]string{gone.Prefix: "removing", healthy.Prefix: "ok"}, labels(first))
 	// Stop the cleanup runtime deterministically before releasing the reader
 	// lease so the cleanup worker cannot wake and finish the untrack in this
 	// process; Close then drains the released lease without running cleanup.
@@ -87,6 +102,8 @@ func TestWarmupSkipsHeldUntrackAndLeavesNoLoadRecord(t *testing.T) {
 	require.NotNil(t, second.configManager.Global().FindRepoByPath(goneRoot),
 		"warmup must not have purged the held untrack before release")
 
+	require.Equal(t, map[string]string{gone.Prefix: "removing", healthy.Prefix: "ok"}, labels(second))
+
 	// Release the hold and wait for the interrupted untrack to finish.
 	second.lifecycle.ReleaseHeldRepositoryCleanups()
 	require.Eventually(t, func() bool {
@@ -101,4 +118,5 @@ func TestWarmupSkipsHeldUntrackAndLeavesNoLoadRecord(t *testing.T) {
 		"released untrack remained in config")
 	require.NotNil(t, second.multiIndexer.GetMetadata(healthy.Prefix),
 		"healthy repository lost registration after held untrack finished")
+	require.Equal(t, map[string]string{healthy.Prefix: "ok"}, labels(second))
 }

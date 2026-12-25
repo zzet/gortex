@@ -58,6 +58,9 @@ func WithExclude(patterns ...string) Option {
 //
 // Without this option New keeps the store in a temp directory that Close
 // deletes, which suits one-shot analysis but throws the index away.
+//
+// A store written by an earlier release may have to be upgraded. New then needs
+// it to itself, and fails while a daemon or another upgrade holds its lock.
 func WithStorePath(path string) Option {
 	return func(s *settings) { s.storePath = path }
 }

@@ -357,7 +357,7 @@ func (s *Server) handlePRReviewContext(ctx context.Context, req mcp.CallToolRequ
 
 	repoRoot, repoPrefix, extraAuthorityRoot, rootErr := s.resolveDiffRepoRoot(ctx, req, false)
 
-	scope, baseRef := siblingDiffScope(req)
+	scope, baseRef, scopeErr := siblingDiffScope(req)
 
 	// Enumerate the changeset. Caller-supplied ids take precedence; otherwise
 	// map the git diff to changed symbols.
@@ -376,6 +376,9 @@ func (s *Server) handlePRReviewContext(ctx context.Context, req mcp.CallToolRequ
 		}
 		if repoRoot == "" {
 			return mcp.NewToolResultError("could not resolve a repository root for the changeset diff"), nil
+		}
+		if scopeErr != nil {
+			return mcp.NewToolResultError(scopeErr.Error()), nil
 		}
 		var err error
 		verified, err = s.mapVerifiedGitDiffContext(ctx, baseReader, repoRoot, repoPrefix, scope, baseRef, extraAuthorityRoot)

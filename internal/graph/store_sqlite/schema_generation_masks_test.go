@@ -107,6 +107,7 @@ func TestSchemaV17StoreGainsGenerationMaskTables(t *testing.T) {
 	// Recreate the exact pre-mask shape: the graph exists, the mask tables do
 	// not, and the file is stamped at the version before they shipped.
 	withRawDB(t, path, func(db *sql.DB) {
+		useTextEdges(t, db)
 		for _, mask := range generationMaskTables {
 			execDDL(t, db, `DROP TABLE IF EXISTS `+mask.table)
 		}

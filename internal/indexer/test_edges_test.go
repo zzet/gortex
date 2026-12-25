@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/stretchr/testify/require"
 	"go.uber.org/zap"
 
 	"github.com/zzet/gortex/internal/graph"
@@ -405,6 +406,30 @@ func TestMarkTestSymbolsAndEmitEdgesScoped_SkipsUnresolvedCallTargets(t *testing
 		if e.Kind == graph.EdgeTests && graph.IsUnresolvedTarget(e.To) {
 			t.Fatalf("scoped sweep cloned an unresolved call: %+v", e)
 		}
+	}
+}
+
+// A Go call into another module ends at one node for the whole package once it
+// is indexed. The test edge still names the function, for a changed repository
+// and for a changed file.
+func TestMarkTestSymbolsAndEmitEdgesScoped_NamesFunctionsOfOtherModules(t *testing.T) {
+	for _, files := range [][]string{nil, {"repo/foo_test.go"}} {
+		g := graph.New()
+		g.AddNode(&graph.Node{ID: "repo/foo_test.go", Kind: graph.KindFile, Name: "foo_test.go", FilePath: "repo/foo_test.go", RepoPrefix: "repo", Language: "go"})
+		g.AddNode(&graph.Node{ID: "repo/foo_test.go::TestFoo", Kind: graph.KindFunction, Name: "TestFoo", FilePath: "repo/foo_test.go", RepoPrefix: "repo", Language: "go"})
+		want := []string{"dep::example.org/check::Equal", "dep::example.org/check::True"}
+		for i, function := range want {
+			g.AddEdge(&graph.Edge{From: "repo/foo_test.go::TestFoo", To: "external-call::dep::example.org/check", Kind: graph.EdgeCalls,
+				FilePath: "repo/foo_test.go", Line: 10 + i, Meta: map[string]any{"go_extern_target": function}})
+		}
+		markTestSymbolsAndEmitEdgesScoped(g, map[string]bool{"repo": true}, files...)
+		var got []string
+		for _, e := range g.GetOutEdges("repo/foo_test.go::TestFoo") {
+			if e.Kind == graph.EdgeTests {
+				got = append(got, e.To)
+			}
+		}
+		require.ElementsMatch(t, want, got, "changed files: %v", files)
 	}
 }
 

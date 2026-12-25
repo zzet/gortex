@@ -131,7 +131,7 @@ func TestBaseFileScopeUnionUsesBoundedRepoSeeks(t *testing.T) {
 		t.Fatalf("repo normalization/empty sentinel changed: %#v", args)
 	}
 	plan := scopedProjectionPlan(t, store, query, append(append([]any(nil), args...), "", scopedProjectionPage)...)
-	if strings.Count(plan, "nodes_by_repo_kind (repo_prefix=? AND kind=? AND id>?)") != 2 {
+	if strings.Count(plan, "nodes_by_repo_kind (repo_prefix=? AND kind=? AND view_gen=? AND id>?)") != 2 {
 		t.Fatalf("expected one repo/kind seek per branch:\n%s", plan)
 	}
 	if strings.Contains(plan, "USING PRIMARY KEY") || strings.Contains(plan, "nodes_by_generation") || strings.Contains(plan, "nodes_by_kind (") {

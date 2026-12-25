@@ -3,7 +3,9 @@ package languages
 import (
 	"bytes"
 	"fmt"
+	"strconv"
 	"strings"
+	"unicode"
 
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/parser"
@@ -413,6 +415,9 @@ func (e *GoExtractor) ExtractWithOptions(filePath string, src []byte, opts parse
 	// an aliased `import wf "go.temporal.io/sdk/workflow"` is recognised.
 	wfAlias := goWorkflowReceiverAlias(root, src)
 	tenv := make(typeEnv)
+	// ctorByVar: local variable → the constructor its tenv type is guessed
+	// from (`NewFoo` or `pkg.NewFoo`).
+	ctorByVar := map[string]string{}
 	// paramsByFunc: enclosing-function ID → (param/receiver name → type).
 	// Function parameters and method receivers shadow file-wide tenv at
 	// call resolution time so each function's locals stay sandboxed.
@@ -702,13 +707,13 @@ func (e *GoExtractor) ExtractWithOptions(filePath string, src []byte, opts parse
 			}
 
 		case m.Captures["var.def"] != nil:
-			e.emitVar(m, filePath, fileID, result, tenv)
+			e.emitVar(m, filePath, fileID, result, tenv, ctorByVar)
 
 		case m.Captures["const.def"] != nil:
 			e.emitConst(m, filePath, fileID, src, result)
 
 		case m.Captures["svar.def"] != nil:
-			e.recordShortVarType(m, src, tenv)
+			e.recordShortVarType(m, src, tenv, ctorByVar, imports)
 			recordGoGRPCStubVar(m, src, grpcStubVars)
 
 		case m.Captures["comp.expr"] != nil:
@@ -890,6 +895,23 @@ func (e *GoExtractor) ExtractWithOptions(filePath string, src []byte, opts parse
 		t, ok := tenv[name]
 		return t, ok
 	}
+	// stampRecvType records the receiver's type on edge. A type guessed from a
+	// constructor name also keeps the constructor, so the resolver can read the
+	// type it returns.
+	stampRecvType := func(edge *graph.Edge, callerID, name string) bool {
+		recvType, ok := lookupRecvType(callerID, name)
+		if !ok {
+			return false
+		}
+		if edge.Meta == nil {
+			edge.Meta = map[string]any{}
+		}
+		edge.Meta["receiver_type"] = recvType
+		if _, isParam := paramsByFunc[callerID][name]; !isParam && ctorByVar[name] != "" {
+			edge.Meta["receiver_ctor"] = ctorByVar[name]
+		}
+		return true
+	}
 
 	// recvNameByID maps a method node ID to its receiver variable name, so a
 	// selector call can be classified as invoked on the method's own receiver
@@ -1060,7 +1082,12 @@ func (e *GoExtractor) ExtractWithOptions(filePath string, src []byte, opts parse
 			emitGoSpawnEdge(c, callerID, target, filePath, result)
 			continue
 		}
-		if importPath, ok := imports[c.receiver]; ok {
+		importPath, isImport := imports[c.receiver]
+		if isImport && (paramNamesByFunc[callerID][c.receiver] || recvNameByID[callerID] == c.receiver) {
+			// A parameter or receiver hides a name that is only assumed for the import.
+			isImport = goNameBeforeMajorVersion(importPath) != c.receiver
+		}
+		if isImport {
 			target = "unresolved::extern::" + importPath + "::" + c.method
 			edge := &graph.Edge{
 				From: callerID, To: target,
@@ -1095,12 +1122,7 @@ func (e *GoExtractor) ExtractWithOptions(filePath string, src []byte, opts parse
 				edge.Meta = map[string]any{"recv_field": f}
 			}
 		}
-		if recvType, ok := lookupRecvType(callerID, c.receiver); ok {
-			if edge.Meta == nil {
-				edge.Meta = map[string]any{}
-			}
-			edge.Meta["receiver_type"] = recvType
-		} else if strings.Contains(c.receiver, ".") || strings.Contains(c.receiver, "(") {
+		if !stampRecvType(edge, callerID, c.receiver) && (strings.Contains(c.receiver, ".") || strings.Contains(c.receiver, "(")) {
 			// Chain walk needs both the file-wide tenv and the
 			// enclosing function's parameter scope as one map. Compose
 			// without mutating either.
@@ -1199,9 +1221,7 @@ func (e *GoExtractor) ExtractWithOptions(filePath string, src []byte, opts parse
 			From: callerID, To: "unresolved::*." + v.field,
 			Kind: v.kind, FilePath: filePath, Line: v.line,
 		}
-		if recvType, ok := lookupRecvType(callerID, v.receiver); ok {
-			edge.Meta = map[string]any{"receiver_type": recvType}
-		}
+		stampRecvType(edge, callerID, v.receiver)
 		result.Edges = append(result.Edges, edge)
 	}
 
@@ -1245,9 +1265,7 @@ func (e *GoExtractor) ExtractWithOptions(filePath string, src []byte, opts parse
 			From: callerID, To: "unresolved::*." + v.field,
 			Kind: v.kind, FilePath: filePath, Line: v.line,
 		}
-		if recvType, ok := lookupRecvType(callerID, v.receiver); ok {
-			edge.Meta = map[string]any{"receiver_type": recvType}
-		}
+		stampRecvType(edge, callerID, v.receiver)
 		result.Edges = append(result.Edges, edge)
 	}
 
@@ -1290,9 +1308,7 @@ func (e *GoExtractor) ExtractWithOptions(filePath string, src []byte, opts parse
 			From: callerID, To: "unresolved::*." + v.field,
 			Kind: v.kind, FilePath: filePath, Line: v.line,
 		}
-		if recvType, ok := lookupRecvType(callerID, v.receiver); ok {
-			edge.Meta = map[string]any{"receiver_type": recvType}
-		}
+		stampRecvType(edge, callerID, v.receiver)
 		result.Edges = append(result.Edges, edge)
 	}
 
@@ -2093,6 +2109,31 @@ func (e *GoExtractor) emitImport(m parser.QueryResult, filePath, fileID string, 
 		return
 	}
 	imports[mapAlias] = importPath
+	// Without an alias, `…/caddy/v2` is package caddy, but
+	// `k8s.io/api/autoscaling/v2` is package v2, and the path does not tell
+	// which. Both names stand for it, unless another import has the first one.
+	if name := goNameBeforeMajorVersion(importPath); rawAlias == "" && name != "" && imports[name] == "" {
+		imports[name] = importPath
+	}
+}
+
+// goNameBeforeMajorVersion returns the package name that goimports assumes for
+// an import path ending in a major version: `caddy` for
+// `github.com/caddyserver/caddy/v2` and `redis` for
+// `github.com/redis/go-redis/v9`. It returns "" for any other path.
+func goNameBeforeMajorVersion(importPath string) string {
+	parts := strings.Split(importPath, "/")
+	digits, ok := strings.CutPrefix(parts[len(parts)-1], "v")
+	if version, err := strconv.Atoi(digits); !ok || err != nil || version < 2 || len(parts) < 2 {
+		return ""
+	}
+	name := strings.TrimPrefix(parts[len(parts)-2], "go-")
+	if end := strings.IndexFunc(name, func(r rune) bool {
+		return r != '_' && !unicode.IsLetter(r) && !unicode.IsDigit(r)
+	}); end >= 0 {
+		name = name[:end]
+	}
+	return name
 }
 
 // isExternalGoImport returns true when the import path doesn't look
@@ -2111,7 +2152,7 @@ func isExternalGoImport(path string) bool {
 	return strings.Contains(first, ".")
 }
 
-func (e *GoExtractor) emitVar(m parser.QueryResult, filePath, fileID string, result *parser.ExtractionResult, tenv typeEnv) {
+func (e *GoExtractor) emitVar(m parser.QueryResult, filePath, fileID string, result *parser.ExtractionResult, tenv typeEnv, ctorByVar map[string]string) {
 	nameCap := m.Captures["var.name"]
 	def := m.Captures["var.def"]
 	if nameCap == nil || nameCap.Text == "" || nameCap.Text == "_" {
@@ -2121,6 +2162,7 @@ func (e *GoExtractor) emitVar(m parser.QueryResult, filePath, fileID string, res
 	if typeCap, ok := m.Captures["var.type"]; ok && typeCap.Text != "" {
 		if typeName := normalizeGoTypeName(typeCap.Text); typeName != "" {
 			tenv[name] = typeName
+			delete(ctorByVar, name)
 		}
 	}
 	if !goPackageLevelVarDef(def) {
@@ -2420,15 +2462,61 @@ func isGoIdentByte(b byte) bool {
 // it in tenv so subsequent selector-call edges attach a receiver_type
 // meta. No graph output — short-var-declared locals are not first-class
 // nodes in the current schema.
-func (e *GoExtractor) recordShortVarType(m parser.QueryResult, src []byte, tenv typeEnv) {
+func (e *GoExtractor) recordShortVarType(m parser.QueryResult, src []byte, tenv typeEnv, ctorByVar, imports map[string]string) {
 	name := m.Captures["svar.name"].Text
 	valueCap := m.Captures["svar.value"]
 	if valueCap == nil || valueCap.Node == nil {
 		return
 	}
+	// The query pairs every name with every value. In `a, b := NewA(), NewB()`
+	// only those at the same position belong together, and in `x, err := NewFoo()`
+	// only the first name gets the constructed value.
+	paired := namedPosition(m.Captures["svar.name"].Node) == namedPosition(valueCap.Node)
+	if !paired && valueCap.Node.Parent().NamedChildCount() > 1 {
+		return
+	}
 	if inferred := inferTypeFromGoExpr(valueCap.Node, src); inferred != "" {
 		tenv[name] = inferred
+		delete(ctorByVar, name)
+		if paired {
+			if ctor := goConstructorName(valueCap.Node, src, imports); ctor != "" {
+				ctorByVar[name] = ctor
+			}
+		}
 	}
+}
+
+// namedPosition returns how many named siblings come before n.
+func namedPosition(n *sitter.Node) int {
+	position := 0
+	for s := n.PrevNamedSibling(); s != nil; s = s.PrevNamedSibling() {
+		position++
+	}
+	return position
+}
+
+// goConstructorName returns the constructor that call invokes, as `NewFoo` for a
+// function of the same package or `pkg.NewFoo` for one of an imported package.
+// It returns "" for any other expression, a method called NewFoo included.
+func goConstructorName(call *sitter.Node, src []byte, imports map[string]string) string {
+	if call.Type() != "call_expression" {
+		return ""
+	}
+	fn := call.ChildByFieldName("function")
+	if fn == nil {
+		return ""
+	}
+	name := fn.Content(src)
+	pkg, _, qualified := strings.Cut(name, ".")
+	switch fn.Type() {
+	case "identifier":
+		return name
+	case "selector_expression":
+		if _, imported := imports[pkg]; qualified && imported {
+			return name
+		}
+	}
+	return ""
 }
 
 // --- gRPC stub call extraction (M4) --------------------------------

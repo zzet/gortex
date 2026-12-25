@@ -12,6 +12,8 @@ import (
 	"math/rand"
 	"os"
 	"path/filepath"
+	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"testing"
@@ -203,6 +205,17 @@ func catchupEdges(store *store_sqlite.Store) []string {
 	return out
 }
 
+// accessAndFlowEdges lists what catchupEdges leaves out: the fields a file reads
+// and writes, and the values it passes between other files.
+func accessAndFlowEdges(store *store_sqlite.Store) []string {
+	var out []string
+	for edge := range store.EdgesByKinds([]graph.EdgeKind{graph.EdgeReads, graph.EdgeWrites, graph.EdgeArgOf, graph.EdgeValueFlow, graph.EdgeReturnsTo}) {
+		out = append(out, fmt.Sprintf("%s -%s-> %s @%d", edge.From, edge.Kind, edge.To, edge.Line))
+	}
+	sort.Strings(out)
+	return out
+}
+
 func awaitCarriedTicket(t *testing.T, ticket *MutationTicket) MutationResult {
 	t.Helper()
 	select {
@@ -215,7 +228,9 @@ func awaitCarriedTicket(t *testing.T, ticket *MutationTicket) MutationResult {
 }
 
 // Random overlapping edits, with the lane given up at every stage boundary,
-// must leave the relations a whole index of the final files has.
+// must leave the relations a whole index of the final files has. The files pass
+// each other's fields to each other's functions, so many links touch no node of
+// the file that records them.
 func TestParkedCatchupsMatchWholeIndex(t *testing.T) {
 	content := func(rng *rand.Rand, file int) string {
 		var b strings.Builder
@@ -223,19 +238,26 @@ func TestParkedCatchupsMatchWholeIndex(t *testing.T) {
 		for i := range rng.Intn(3) {
 			fmt.Fprintf(&b, "// shift %d\n", i)
 		}
+		fmt.Fprintf(&b, "type T%d struct{ A, B int }\n", file)
 		for fn := range 4 {
-			if rng.Intn(4) == 0 {
+			if fn > 1 && rng.Intn(4) == 0 {
 				continue // the declaration vanishes, or comes back
 			}
-			args := []string{"", "n int"}[rng.Intn(2)]
-			fmt.Fprintf(&b, "func F%d_%d(%s) {\n", file, fn, args)
+			param, owner := []string{"v", "n"}[rng.Intn(2)], rng.Intn(3)
+			if fn < 2 {
+				param, owner = "v", (file+fn+1)%3 // the signature stays, with a type of another file
+			}
+			fmt.Fprintf(&b, "func F%d_%d(%s int, t *T%d) {\n", file, fn, param, owner)
 			for range rng.Intn(3) {
-				fmt.Fprintf(&b, "\tF%d_%d()\n", rng.Intn(3), rng.Intn(4))
+				fmt.Fprintf(&b, "\tF%d_%d(t.%s, nil)\n", rng.Intn(3), rng.Intn(4), []string{"A", "B"}[rng.Intn(2)])
 			}
 			b.WriteString("}\n")
 		}
 		return b.String()
 	}
+	// A caller can lose its argument links into a function that vanishes or
+	// changes its signature until it is saved again (#2776).
+	changing := regexp.MustCompile(` -arg_of-> (repo/f\d\.go|unresolved)::F\d_[23]\b`)
 	for seed := range int64(4) {
 		t.Run(fmt.Sprint(seed), func(t *testing.T) {
 			rng := rand.New(rand.NewSource(seed))
@@ -279,7 +301,17 @@ func TestParkedCatchupsMatchWholeIndex(t *testing.T) {
 			for _, e := range edits {
 				files[e.name] = e.content
 			}
-			require.Equal(t, catchupEdges(newCatchupCarryFixture(t, files).store), catchupEdges(parked.store))
+			whole := newCatchupCarryFixture(t, files).store
+			require.Equal(t, catchupEdges(whole), catchupEdges(parked.store))
+			unchanged := func(store *store_sqlite.Store) []string {
+				return slices.DeleteFunc(accessAndFlowEdges(store), changing.MatchString)
+			}
+			require.Equal(t, unchanged(whole), unchanged(parked.store))
+			for edge := range parked.store.EdgesByKinds([]graph.EdgeKind{graph.EdgeArgOf}) {
+				if !graph.IsUnresolvedTarget(edge.To) {
+					require.NotNil(t, parked.store.GetNode(edge.To), "an argument link ends at no node: %s", edge.To)
+				}
+			}
 			require.Empty(t, parked.store.RepoWork("repo"), "the owed-resolve record outlived the catch-up")
 			require.Empty(t, parked.watcher.TierPaths())
 			require.NotZero(t, parked.logs.FilterMessage("indexer: relation catch-up parked").Len(), "no hold gave the lane up")
@@ -323,6 +355,34 @@ func TestSaveWithPassedResultsGivesTheLaneBack(t *testing.T) {
 	parked := f.logs.FilterMessage("indexer: relation catch-up parked").All()
 	require.Len(t, parked, 1)
 	require.Equal(t, false, parked[0].ContextMap()["started"], "the hold ran the resolver after the body")
+}
+
+// A body whose file changed while it was parsed is applied from a second read.
+// The next body of the file can join its pending relations, which must then
+// cover what the first body refers to.
+func TestBodyAfterASecondReadKeepsItsRelations(t *testing.T) {
+	const body = "func Run(t *T) {\n\tt.Do()\n\tUse(t.A)\n}\n"
+	files := map[string]string{
+		"callee.go": "package sample\ntype T struct{ A int }\nfunc (t *T) Do() {}\nfunc Use(v int) {}\n",
+		"caller.go": "package sample\n",
+	}
+	f := newCatchupCarryFixture(t, files)
+	extractor, ok := f.idx.registry.GetByLanguage("go")
+	require.True(t, ok)
+	saver := &savingExtractor{Extractor: extractor, trigger: "caller.go", path: filepath.Join(f.root, "caller.go")}
+	saver.armed.Store(true)
+	f.idx.registry.Register(saver)
+	f.logs.TakeAll()
+	f.park(t, "caller.go", files["caller.go"]+body)
+	f.idx.registry.Register(extractor)
+	require.NotZero(t, f.logs.FilterField(zap.String("phase", "chunk_fallback_parse_apply")).Len(), "the first body was applied from its parse")
+
+	files["caller.go"] += "// shift\n" + body
+	f.park(t, "caller.go", files["caller.go"])
+	require.True(t, f.idx.finishParkedCatchup())
+	whole := newCatchupCarryFixture(t, files).store
+	require.Equal(t, catchupEdges(whole), catchupEdges(f.store))
+	require.Equal(t, accessAndFlowEdges(whole), accessAndFlowEdges(f.store))
 }
 
 // An edit's ticket names the file it was issued for, also once a newer save
@@ -650,6 +710,62 @@ func TestImpactBetweenHoldsReportsPending(t *testing.T) {
 	require.False(t, stillParked())
 	require.False(t, after.Pending)
 	require.Equal(t, before.ByDepth, after.ByDepth)
+}
+
+// A save that renames a declaration names the files it wrote at, like any other
+// save, so what is known of the store's repositories stays known. Forgetting it
+// made the next save read every link of the store again.
+func TestRenamingSaveKeepsTheRepositoryCoupling(t *testing.T) {
+	for _, split := range []bool{false, true} {
+		t.Run(fmt.Sprintf("split=%t", split), func(t *testing.T) {
+			r := newInterleaveRig(t, split, map[string]string{"go.mod": "module a.test/a\n",
+				"base.go": "package sample\nfunc Base() {}\n", "use.go": "package sample\nfunc Use() { Base() }\n",
+			}, map[string]string{"go.mod": "module b.test/b\n", "z.go": "package zed\nfunc Z() {}\n"})
+			save := func(content string) {
+				r.edit("base.go", content)
+				for r.idx.catchup.parked() {
+					r.resume()
+				}
+			}
+			save("package sample\n// moved\nfunc Base() {}\n") // reads the coupling
+			require.Eventually(t, func() bool { return reach.Topology(r.store).Coupling == "ready" }, 10*time.Second, time.Millisecond)
+			before := reach.Topology(r.store).LastRead
+
+			save("package sample\n// moved\nfunc Renamed() {}\n")
+			require.True(t, graph.IsUnresolvedTarget(callTargetForName(t, r.store, "repo/use.go", "Use")))
+			after := reach.Topology(r.store)
+			require.Equal(t, "ready", after.Coupling, "the save forgot which repositories are joined")
+			require.Equal(t, before, after.LastRead, "the save read the whole store again")
+		})
+	}
+}
+
+// A save that renames a declaration also tries the references that wait for the
+// name in other repositories. One that finds its target beside it joins no
+// repositories, but the target has a new caller. The impact answer stored for it
+// must not be given any more, although nothing links it with the saved repository.
+func TestRenamingSaveShowsTheCallerItBoundInAnotherRepository(t *testing.T) {
+	r := newInterleaveRig(t, false, map[string]string{"go.mod": "module a.test/a\n", "base.go": "package sample\nfunc Base() {}\n"},
+		map[string]string{"go.mod": "module b.test/b\n", "z.go": "package zed\nfunc Base() {}\nfunc Z() {}\n"})
+	settled := func() bool {
+		topology := reach.Topology(r.store)
+		return topology.Coupling == "ready" && topology.FrontierReads == nil
+	}
+	r.edit("base.go", "package sample\n// moved\nfunc Base() {}\n") // reads the coupling
+	require.Eventually(t, settled, 10*time.Second, time.Millisecond)
+	const callee = "other/z.go::Base"
+	dependents := func() int {
+		return analysis.AnalyzeImpactContext(t.Context(), r.store, []string{callee}, nil, nil).TotalAffected
+	}
+	// A call that an earlier pass left waiting.
+	r.store.AddBatch(nil, []*graph.Edge{{From: "other/z.go::Z", To: graph.UnresolvedMarker + "Base", Kind: graph.EdgeCalls, FilePath: "other/z.go", Line: 3}})
+	reach.BuildIndex(r.store)
+	require.Zero(t, dependents())
+
+	r.edit("base.go", "package sample\n// moved\nfunc Renamed() {}\n")
+	require.Eventually(t, settled, 10*time.Second, time.Millisecond)
+	require.Equal(t, callee, callTargetForName(t, r.store, "other/z.go", "Z"))
+	require.Equal(t, 1, dependents(), "the impact answer misses the caller that the save bound")
 }
 
 // Contract jobs read a header's rows as final, so none is accepted while the

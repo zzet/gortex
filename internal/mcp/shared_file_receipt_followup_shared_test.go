@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -34,9 +35,6 @@ type sharedReceiptIdentity struct {
 type sharedReceiptFollowup struct {
 	Original       sharedReceiptIdentity `json:"original_receipt"`
 	Reason         string                `json:"first_refusal_reason"`
-	SelectedSource uint64                `json:"selected_source_seq,omitempty"`
-	Successor      uint64                `json:"newer_physical_commit_seq,omitempty"`
-	FirstWaitMeta  json.RawMessage       `json:"first_watcher_wait_metadata,omitempty"`
 	Status         json.RawMessage       `json:"later_mutation_status,omitempty"`
 	Response       json.RawMessage       `json:"later_caller_response,omitempty"`
 	PhysicalSHA256 string                `json:"later_physical_sha256,omitempty"`
@@ -47,37 +45,11 @@ type sharedReceiptFollowup struct {
 	Verified       bool                  `json:"verified"`
 }
 
-type sharedCallerPredicate struct {
-	Attempt        int             `json:"attempt"`
-	Site           string          `json:"site"`
-	Decision       string          `json:"decision"`
-	SelectedID     string          `json:"selected_id"`
-	SelectedCommit uint64          `json:"selected_seq"`
-	SelectedSeq    uint64          `json:"selected_source_seq"`
-	CurrentID      string          `json:"current_id"`
-	CurrentSeq     uint64          `json:"current_seq"`
-	CurrentSource  uint64          `json:"current_source_seq"`
-	Shared         json.RawMessage `json:"shared_remaining_ns"`
-	Original       json.RawMessage `json:"original_remaining_ns"`
-}
-
 type sharedReceiptResponse struct {
 	IsError bool `json:"isError"`
 	Content []struct {
 		Type, Text string
 	} `json:"content"`
-}
-
-type sharedCallerEnvelope struct {
-	sharedReceiptResponse
-	Meta struct {
-		Wait  json.RawMessage `json:"freshness"`
-		Trace struct {
-			First    sharedCallerPredicate   `json:"first_refusal"`
-			Recovery []sharedCallerPredicate `json:"recovery_samples"`
-			Overflow bool                    `json:"overflow"`
-		} `json:"gortex_projection_predicate"`
-	} `json:"_meta"`
 }
 
 func sharedReceiptCallerError(raw json.RawMessage) bool {
@@ -87,70 +59,26 @@ func sharedReceiptCallerError(raw json.RawMessage) bool {
 	return json.Unmarshal(raw, &reply) == nil && reply.IsError
 }
 
-// Identify only the two approved refusal predicates. The MCP error must carry
-// no graph payload. The earlier watcher-wait metadata is a separate witness.
-func sharedReceiptRefusal(raw json.RawMessage) (reason string, selected, successor uint64, wait json.RawMessage) {
-	var reply sharedCallerEnvelope
-	if json.Unmarshal(raw, &reply) != nil || !reply.IsError || len(reply.Content) != 1 ||
-		reply.Content[0].Type != "text" || reply.Meta.Trace.Overflow {
-		return "", 0, 0, nil
+// sharedReceiptRefusal names the refusal that sends a caller to ask again, and
+// returns "" for every other reply. A save published during a read voids it,
+// and on a busy machine a read runs out of attempts or time. The product marks
+// such a refusal as a retriable read. Two come as plain text without the mark.
+func sharedReceiptRefusal(raw json.RawMessage) string {
+	var reply sharedReceiptResponse
+	if json.Unmarshal(raw, &reply) != nil || !reply.IsError || len(reply.Content) != 1 || reply.Content[0].Type != "text" {
+		return ""
 	}
-	// The refusal is the typed retriable projection_superseded result, never
-	// the plain error text.
+	text := reply.Content[0].Text
 	var typed StructuredError
-	if json.Unmarshal([]byte(reply.Content[0].Text), &typed) != nil || typed.ErrorCode != ErrCodeProjectionSuperseded ||
-		typed.Message != projectionSuperseded.Error() || !typed.Retriable || typed.Data["retry_scope"] != "read_only" {
-		return "", 0, 0, nil
+	switch {
+	case json.Unmarshal([]byte(text), &typed) == nil && typed.Retriable && typed.Data["retry_scope"] == "read_only":
+		return string(typed.ErrorCode)
+	case text == errProjectedSourceMoved.Error():
+		return "source_moved"
+	case strings.HasPrefix(text, "require_fresh: relations: pending "):
+		return "relations_pending"
 	}
-	var route struct {
-		GraphFreshness string `json:"graph_freshness"`
-	}
-	if len(reply.Meta.Wait) > 0 && (json.Unmarshal(reply.Meta.Wait, &route) != nil || route.GraphFreshness == "fresh") {
-		return "", 0, 0, nil
-	}
-	first := reply.Meta.Trace.First
-	if first.Attempt != 1 {
-		return "", 0, 0, nil
-	}
-	newerPhysical := first.CurrentID != "" && first.CurrentID != "nil" && first.CurrentID != "UNOBSERVED" &&
-		first.CurrentSeq == first.CurrentSource && first.CurrentSeq > first.SelectedSeq
-	// The read-built publisher also fences against an observed empty slot.
-	// Its actual nil-to-physical CAS failure has no selected source receipt.
-	// The caller must instead prove the newer physical row against its own ACK.
-	if first.Site == "publish.expected_owner" && first.Decision == "owner_changed" && newerPhysical &&
-		first.SelectedID == "nil" && first.SelectedCommit == 0 && first.SelectedSeq == 0 {
-		return "newer_physical_owner", 0, first.CurrentSeq, reply.Meta.Wait
-	}
-	if first.SelectedSeq == 0 ||
-		first.SelectedID == "" || first.SelectedID == "nil" || first.SelectedID == "UNOBSERVED" {
-		return "", 0, 0, nil
-	}
-	switch first.Site {
-	case "bind.retain", "bind.final_validation", "projection.validation", "response.decoration":
-		if first.Decision != "owner_before" && first.Decision != "owner_after" {
-			return "", 0, 0, nil
-		}
-	case "selection.owner_before_retain":
-		if first.Decision != "owner_changed_before_retain" {
-			return "", 0, 0, nil
-		}
-	default:
-		return "", 0, 0, nil
-	}
-	if newerPhysical {
-		return "newer_physical_owner", first.SelectedSeq, first.CurrentSeq, reply.Meta.Wait
-	}
-	if first.CurrentID == "nil" && len(reply.Meta.Trace.Recovery) > 0 {
-		sample := reply.Meta.Trace.Recovery[0]
-		var shared, original int64
-		if sample.Attempt == 1 && sample.Decision == "expired" &&
-			(sample.Site == "recovery.entry_budget" || sample.Site == "recovery.bind_entry_budget") &&
-			json.Unmarshal(sample.Shared, &shared) == nil && json.Unmarshal(sample.Original, &original) == nil &&
-			shared < 0 && original > 0 {
-			return "expired_projection_allowance", first.SelectedSeq, 0, reply.Meta.Wait
-		}
-	}
-	return "", 0, 0, nil
+	return ""
 }
 
 type sharedReceiptStatus struct {
@@ -200,15 +128,10 @@ func (f *sharedReceiptFixture) followupIdentity(row *sharedReceiptOffer) (shared
 	return status.identity(), owned
 }
 
+// verifyRefusedCallers asks once more for what the first replies refused. No
+// save is left then, so a second refusal is a failure.
 func (f *sharedReceiptFixture) verifyRefusedCallers(rows []*sharedReceiptOffer) {
-	candidates := false
-	for _, row := range rows {
-		if row.err != nil && !row.finished.IsZero() && sharedReceiptCallerError(row.content["get_callers"]) {
-			candidates = true
-			break
-		}
-	}
-	if !candidates {
+	if !slices.ContainsFunc(rows, func(row *sharedReceiptOffer) bool { return row.err != nil && !row.finished.IsZero() }) {
 		return
 	}
 	identities := make(map[uint64]sharedReceiptIdentity, len(rows))
@@ -230,18 +153,23 @@ func (f *sharedReceiptFixture) verifyRefusedCallers(rows []*sharedReceiptOffer) 
 			continue
 		}
 		identity, ok := originals[row]
-		reason, selected, successor, wait := sharedReceiptRefusal(row.content["get_callers"])
-		if !ok || reason == "" || selected != 0 && identities[selected].Path != identity.Path ||
-			successor != 0 && (successor <= identity.Commit || identities[successor].Path != identity.Path) {
+		question := "get_callers"
+		if row.callerExact {
+			question = "explain_change_impact"
+		}
+		reason := sharedReceiptRefusal(row.content[question])
+		if !ok || reason == "" {
 			continue
 		}
-		// finished is set only after the original impact passed its own exactness oracle.
-		evidence := &sharedReceiptFollowup{
-			Original: identity, Reason: reason, SelectedSource: selected, Successor: successor, FirstWaitMeta: wait,
-		}
+		// finished is set only after the original impact passed its own exactness
+		// oracle, or was refused in a way that sends the caller to ask again.
+		evidence := &sharedReceiptFollowup{Original: identity, Reason: question + ": " + reason}
 		row.followup = evidence
 		start := time.Now()
 		err := f.verifyOwnCaller(row.agent, row.ordinal, end, evidence)
+		if err == nil && !row.impactExact {
+			err = f.verifyOwnImpact(row.agent, row.ordinal, end)
+		}
 		evidence.Elapsed = time.Since(start)
 		if err != nil {
 			evidence.Error = err.Error()
@@ -249,6 +177,77 @@ func (f *sharedReceiptFixture) verifyRefusedCallers(rows []*sharedReceiptOffer) 
 			evidence.Verified = true
 		}
 	}
+}
+
+// sharedReceiptRest is how long nothing may happen to the file before it is at
+// rest. A save's projection leaves, and its native notifications arrive, some
+// milliseconds after its publication.
+const sharedReceiptRest = 300 * time.Millisecond
+
+// callersAtRest asks one single question after the last save, once the file is
+// at rest. Nothing can overtake that read, so its first reply has to hold every
+// offered caller exactly once, at the caller's line on disk.
+func (f *sharedReceiptFixture) callersAtRest(rows []*sharedReceiptOffer) error {
+	watcher, ok := f.server.currentWatcher().(*sharedReceiptWatcher)
+	if !ok {
+		return fmt.Errorf("the question at rest needs the fixture's own watcher")
+	}
+	ctx, cancel := context.WithTimeout(f.contexts[0], 10*time.Second)
+	defer cancel()
+	path := filepath.Join(f.root, "main.go")
+	ticker := time.NewTicker(5 * time.Millisecond)
+	defer ticker.Stop()
+	for since := time.Now(); time.Since(since) < sharedReceiptRest; {
+		select {
+		case <-ticker.C:
+		case <-ctx.Done():
+			return fmt.Errorf("the file did not come to rest: %w", ctx.Err())
+		}
+		if watcher.Watcher.TierState(path).Generation != 0 {
+			since = time.Now()
+		}
+	}
+	reply, err := externalVersionRegisteredCall(f.server, ctx, 700, "get_callers", sharedReceiptCallersArguments())
+	if err != nil {
+		return err
+	}
+	raw, err := json.Marshal(reply)
+	if err != nil {
+		return err
+	}
+	var answer struct {
+		Truncated  bool `json:"truncated"`
+		LowerBound bool `json:"lower_bound"`
+		Edges      []struct {
+			From, To, Kind string
+			FilePath       string `json:"file_path"`
+			Line           int
+		}
+	}
+	if !sharedReceiptDecode(raw, &answer) || answer.Truncated || answer.LowerBound {
+		return fmt.Errorf("the reply was refused, untyped or truncated: %s", raw)
+	}
+	lines := make(map[string][]int, len(rows))
+	for _, edge := range answer.Edges {
+		if edge.To == "main.go::Target" && edge.Kind == "calls" && edge.FilePath == "main.go" {
+			lines[edge.From] = append(lines[edge.From], edge.Line)
+		}
+	}
+	_, source, err := sharedReceiptFollowupFile(path)
+	if err != nil {
+		return err
+	}
+	for _, row := range rows {
+		name := fmt.Sprintf("Stream%dEdit%02d", row.agent, row.ordinal)
+		line, err := sharedReceiptFollowupLine(source, name)
+		if err != nil {
+			return err
+		}
+		if got := lines["main.go::"+name]; !slices.Equal(got, []int{line}) {
+			return fmt.Errorf("%s calls the target in line %d, the reply says %v: %s", name, line, got, raw)
+		}
+	}
+	return nil
 }
 
 func (f *sharedReceiptFixture) verifyOwnCaller(agent, ordinal int, end time.Time, evidence *sharedReceiptFollowup) error {
@@ -329,6 +328,23 @@ func (f *sharedReceiptFixture) verifyOwnCaller(agent, ordinal int, end time.Time
 		return verdict
 	}
 	return ctx.Err()
+}
+
+func (f *sharedReceiptFixture) verifyOwnImpact(agent, ordinal int, end time.Time) error {
+	ctx, cancel := context.WithDeadline(f.contexts[agent], end)
+	defer cancel()
+	watcher, ok := f.server.currentWatcher().(*sharedReceiptWatcher)
+	if !ok {
+		return fmt.Errorf("follow-up needs the fixture's own watcher")
+	}
+	if err := sharedReceiptAwaitNoGeneration(ctx, watcher.Watcher, filepath.Join(f.root, "main.go")); err != nil {
+		return err
+	}
+	impact, err := sharedReceiptJSON(f.server, ctx, 800+ordinal, "explain_change_impact", sharedReceiptImpactArguments())
+	if err != nil {
+		return err
+	}
+	return sharedReceiptOwnImpact(impact, fmt.Sprintf("main.go::Stream%dEdit%02d", agent, ordinal))
 }
 
 // sharedReceiptFollowupReads bounds the reads of one follow-up, like the

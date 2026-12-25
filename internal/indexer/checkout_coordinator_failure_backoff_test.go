@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -142,6 +143,10 @@ func TestCoordinatorBacksOffAfterWALPressurePause(t *testing.T) {
 	first := awaitPaused()
 	if got := c.failedCyclePollDelay(); got != 2*interval {
 		t.Fatalf("first WAL pause: poll delay = %s, want %s", got, 2*interval)
+	}
+	time.Sleep(interval / 2) // the cycle has ended
+	if got := gate.CommitLayers(f.familyID); !slices.Equal(got, []string{f.checkoutID}) {
+		t.Fatalf("checkouts that hold the base copy in the pause: %v, want this one", got)
 	}
 	second := awaitPaused()
 	if gap := second.out.cycleStarted.Sub(first.at); gap < 2*interval {

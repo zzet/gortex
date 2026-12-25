@@ -637,6 +637,13 @@ func (mi *MultiIndexer) contractBaselineActive(repo string) bool {
 	return mi.contractBaselineOwnerCount(repo) > 0
 }
 
+// contractInputsRenewed reports whether repo's contract inputs, should they be
+// pending, are about to be accepted: a rebuild runs, or the stuck repair, which
+// accepts them after a first index, has it ahead.
+func (mi *MultiIndexer) contractInputsRenewed(repo string) bool {
+	return mi.contractBaselineActive(repo) || mi.contractRepair.Load().renews(repo)
+}
+
 func (mi *MultiIndexer) contractBaselineOwnerCount(repo string) int {
 	mi.contractBaselineMu.Lock()
 	defer mi.contractBaselineMu.Unlock()

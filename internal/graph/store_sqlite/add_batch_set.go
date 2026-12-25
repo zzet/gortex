@@ -31,8 +31,8 @@ const (
 	// statement retain more than 256 rows or the shared byte cap below.
 	nodeInsertMaxChunkSize = 256
 
-	edgeInsertColumns = viewGenColumnName + ", " + lookupEdgeCols
-	edgeInsertParams  = 15
+	edgeInsertColumns = viewGenColumnName + ", from_key, to_key, kind, file_key, line, confidence, confidence_label, origin, tier, cross_repo, meta, resolve_terminal, resolve_terminal_reason, semantic_source, is_unresolved"
+	edgeInsertParams  = 16
 	// The package-private compatibility writer retains the conservative shape.
 	// Edges carry half as many parameters as nodes, so the same variable and
 	// byte budgets permit twice as many rows per statement.
@@ -213,7 +213,7 @@ func appendNodeInsertArgs(args []any, viewGen int64, n *graph.Node) ([]any, erro
 	), nil
 }
 
-func appendEdgeInsertArgs(args []any, viewGen int64, e *graph.Edge) ([]any, error) {
+func appendEdgeInsertArgs(args []any, viewGen int64, e *graph.Edge, keys edgeKeys) ([]any, error) {
 	promoted, blobMeta := extractPromotedEdgeMeta(e.Meta)
 	metaBlob, err := encodeMeta(blobMeta)
 	if err != nil {
@@ -223,12 +223,28 @@ func appendEdgeInsertArgs(args []any, viewGen int64, e *graph.Edge) ([]any, erro
 	if e.CrossRepo {
 		crossRepo = 1
 	}
+	k, err := keys.of(e)
+	if err != nil {
+		return nil, err
+	}
 	return append(args,
 		viewGen,
-		e.From, e.To, string(e.Kind), e.FilePath, e.Line,
+		k.from, k.to, string(k.kind), k.file, k.line,
 		e.Confidence, e.ConfidenceLabel, e.Origin, e.Tier,
 		crossRepo, metaBlob, promoted.resolveTerminal, promoted.resolveTerminalReason, promoted.semanticSource,
+		unresolvedFlag(e.To),
 	), nil
+}
+
+// edgeInsertReturning reports the rows an insert added, as an edgeIdentityKeys.
+const edgeInsertReturning = ` RETURNING from_key, to_key, kind, file_key, line`
+
+// unresolvedFlag is the is_unresolved value of an edge to target.
+func unresolvedFlag(target string) int64 {
+	if graph.IsUnresolvedTarget(target) {
+		return 1
+	}
+	return 0
 }
 
 func multiValues(rows, params int) string {
@@ -459,24 +475,29 @@ func insertNodeChunksTxWithConflictContext(ctx context.Context, tx *sql.Tx, view
 	return rowsChanged, statements, changedIDs, nil
 }
 
-func insertEdgeChunksTx(tx *sql.Tx, viewGen int64, edges []*graph.Edge, returnInserted bool) (rowsInserted, statements int, insertedKeys map[sqliteEdgeIdentity]int, err error) {
+func insertEdgeChunksTx(tx *sql.Tx, viewGen int64, edges []*graph.Edge, returnInserted bool) (rowsInserted, statements int, insertedRows insertedEdges, err error) {
 	variableLimit := sqliteFallbackVariableLimit
 	return insertEdgeChunksTxLimited(tx, viewGen, edges, returnInserted, &variableLimit)
 }
 
-func insertEdgeChunksTxLimited(tx *sql.Tx, viewGen int64, edges []*graph.Edge, returnInserted bool, variableLimit *int) (rowsInserted, statements int, insertedKeys map[sqliteEdgeIdentity]int, err error) {
+func insertEdgeChunksTxLimited(tx *sql.Tx, viewGen int64, edges []*graph.Edge, returnInserted bool, variableLimit *int) (rowsInserted, statements int, insertedRows insertedEdges, err error) {
 	return insertEdgeChunksTxLimitedContext(context.Background(), tx, viewGen, edges, returnInserted, variableLimit)
 }
 
-func insertEdgeChunksTxLimitedContext(ctx context.Context, tx *sql.Tx, viewGen int64, edges []*graph.Edge, returnInserted bool, variableLimit *int) (rowsInserted, statements int, insertedKeys map[sqliteEdgeIdentity]int, err error) {
+func insertEdgeChunksTxLimitedContext(ctx context.Context, tx *sql.Tx, viewGen int64, edges []*graph.Edge, returnInserted bool, variableLimit *int) (rowsInserted, statements int, insertedRows insertedEdges, err error) {
 	if returnInserted {
-		insertedKeys = make(map[sqliteEdgeIdentity]int)
+		insertedRows.rows = make(map[edgeIdentityKeys]struct{})
 	}
 	if variableLimit == nil || *variableLimit <= 0 {
 		fallback := sqliteFallbackVariableLimit
 		variableLimit = &fallback
 	}
 
+	keys, err := internEdgeTexts(ctx, tx, edges, false)
+	if err != nil {
+		return 0, 0, insertedRows, err
+	}
+	insertedRows.keys = keys
 	rowLimit := batchRowsForVariableLimit(*variableLimit, edgeInsertParams, edgeInsertMaxChunkSize)
 	var fullStmt *sql.Stmt
 	defer func() {
@@ -487,7 +508,7 @@ func insertEdgeChunksTxLimitedContext(ctx context.Context, tx *sql.Tx, viewGen i
 
 	for pos := 0; pos < len(edges); {
 		if err := ctx.Err(); err != nil {
-			return rowsInserted, statements, insertedKeys, err
+			return rowsInserted, statements, insertedRows, err
 		}
 		chunkStart := pos
 		chunk := make([]*graph.Edge, 0, rowLimit)
@@ -495,16 +516,16 @@ func insertEdgeChunksTxLimitedContext(ctx context.Context, tx *sql.Tx, viewGen i
 		argBytes := 0
 		for pos < len(edges) && len(chunk) < rowLimit {
 			if err := ctx.Err(); err != nil {
-				return rowsInserted, statements, insertedKeys, err
+				return rowsInserted, statements, insertedRows, err
 			}
 			edge := edges[pos]
 			if edge == nil || graph.IsProxyID(edge.From) || graph.IsProxyID(edge.To) {
 				pos++
 				continue
 			}
-			candidate, appendErr := appendEdgeInsertArgs(args, viewGen, edge)
+			candidate, appendErr := appendEdgeInsertArgs(args, viewGen, edge, keys)
 			if appendErr != nil {
-				return rowsInserted, statements, insertedKeys, appendErr
+				return rowsInserted, statements, insertedRows, appendErr
 			}
 			rowBytes := sqliteBoundArgsBytes(candidate[len(args):])
 			if len(chunk) > 0 && argBytes+rowBytes > sqliteBatchMaxBoundBytes {
@@ -521,7 +542,7 @@ func insertEdgeChunksTxLimitedContext(ctx context.Context, tx *sql.Tx, viewGen i
 
 		query := `INSERT OR IGNORE INTO edges (` + edgeInsertColumns + `) VALUES ` + multiValues(len(chunk), edgeInsertParams)
 		if returnInserted {
-			query += ` RETURNING from_id, to_id, kind, file_path, line`
+			query += edgeInsertReturning
 		}
 		statements++
 
@@ -546,7 +567,7 @@ func insertEdgeChunksTxLimitedContext(ctx context.Context, tx *sql.Tx, viewGen i
 					if retryAtLowerLimit(err) {
 						continue
 					}
-					return rowsInserted, statements, insertedKeys, err
+					return rowsInserted, statements, insertedRows, err
 				}
 			}
 			stmt = fullStmt
@@ -564,23 +585,21 @@ func insertEdgeChunksTxLimitedContext(ctx context.Context, tx *sql.Tx, viewGen i
 				if retryAtLowerLimit(err) {
 					continue
 				}
-				return rowsInserted, statements, insertedKeys, err
+				return rowsInserted, statements, insertedRows, err
 			}
 			for rows.Next() {
-				var key sqliteEdgeIdentity
-				if scanErr := rows.Scan(&key.from, &key.to, &key.kind, &key.filePath, &key.line); scanErr != nil {
+				if scanErr := insertedRows.add(rows); scanErr != nil {
 					_ = rows.Close()
-					return rowsInserted, statements, insertedKeys, scanErr
+					return rowsInserted, statements, insertedRows, scanErr
 				}
 				rowsInserted++
-				insertedKeys[key]++
 			}
 			if rowsErr := rows.Err(); rowsErr != nil {
 				_ = rows.Close()
-				return rowsInserted, statements, insertedKeys, rowsErr
+				return rowsInserted, statements, insertedRows, rowsErr
 			}
 			if closeErr := rows.Close(); closeErr != nil {
-				return rowsInserted, statements, insertedKeys, closeErr
+				return rowsInserted, statements, insertedRows, closeErr
 			}
 			edgeRowsWritten.Add(int64(rowsInserted - rowsAt))
 			continue
@@ -596,15 +615,15 @@ func insertEdgeChunksTxLimitedContext(ctx context.Context, tx *sql.Tx, viewGen i
 			if retryAtLowerLimit(err) {
 				continue
 			}
-			return rowsInserted, statements, insertedKeys, err
+			return rowsInserted, statements, insertedRows, err
 		}
 		inserted, rowsErr := result.RowsAffected()
 		if rowsErr != nil {
-			return rowsInserted, statements, insertedKeys, rowsErr
+			return rowsInserted, statements, insertedRows, rowsErr
 		}
 		rowsInserted += int(inserted)
 	}
-	return rowsInserted, statements, insertedKeys, nil
+	return rowsInserted, statements, insertedRows, nil
 }
 
 // SetBatchWriteHookForTest installs a hook every AddBatch-family write on this
@@ -930,11 +949,11 @@ func (s *Store) addBatchAfterContext(ctx context.Context, nodes []*graph.Node, e
 	if err := ctx.Err(); err != nil {
 		return stats, err
 	}
-	var insertedEdgeKeys map[sqliteEdgeIdentity]int
+	var inserted insertedEdges
 	if useJSONB {
-		stats.edgeRowsInserted, stats.edgeStatements, insertedEdgeKeys, err = insertEdgeChunksJSONBTxWithBuffersContext(ctx, tx, s.viewGen, edges, receiptDelta != nil, &s.jsonbIngestBuffers)
+		stats.edgeRowsInserted, stats.edgeStatements, inserted, err = insertEdgeChunksJSONBTxWithBuffersContext(ctx, tx, s.viewGen, edges, receiptDelta != nil, &s.jsonbIngestBuffers)
 	} else {
-		stats.edgeRowsInserted, stats.edgeStatements, insertedEdgeKeys, err = insertEdgeChunksTxLimitedContext(ctx, tx, s.viewGen, edges, receiptDelta != nil, &variableLimit)
+		stats.edgeRowsInserted, stats.edgeStatements, inserted, err = insertEdgeChunksTxLimitedContext(ctx, tx, s.viewGen, edges, receiptDelta != nil, &variableLimit)
 	}
 	if err != nil {
 		return stats, err
@@ -944,11 +963,11 @@ func (s *Store) addBatchAfterContext(ctx context.Context, nodes []*graph.Node, e
 			if edge == nil || graph.IsProxyID(edge.From) || graph.IsProxyID(edge.To) {
 				continue
 			}
-			key := sqliteIdentityForEdge(edge)
-			if insertedEdgeKeys[key] == 0 {
+			if added, err := inserted.take(edge); err != nil {
+				return stats, err
+			} else if !added {
 				continue
 			}
-			insertedEdgeKeys[key]--
 			file := edge.FilePath
 			if file == "" {
 				if source, found := identities[edge.From]; found {

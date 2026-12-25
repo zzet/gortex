@@ -16,14 +16,14 @@ func (s *Store) ReadImpactEdges(ctx context.Context, ids []string, q graph.Impac
 		return graph.ImpactEdgeBatch{Truncated: true}, err
 	}
 	ids = dedupeNonEmpty(ids)
-	column, index := "to_id", "edges_by_to"
+	column, index := "to_key", "edges_by_to"
 	if q.Outgoing {
-		column, index = "from_id", "edges_by_from"
+		column, index = "from_key", "edges_by_from"
 	}
-	cols, scan := edgeColsLight, s.scanEdgeLight
+	read := s.newEdgeReader()
+	cols, scan := edgeColsLight, read.scanLight
 	if q.WithMeta {
-		cols = lookupEdgeCols
-		scan = func(rows interface{ Scan(...any) error }) (*graph.Edge, error) { return s.scanEdgeCursor(rows) }
+		cols, scan = lookupEdgeCols, read.scan
 	}
 	// A reach scan whose candidate budget covers every physical row cannot
 	// pause mid-chunk. Avoid projecting and decoding an unused cursor per row.
@@ -43,8 +43,8 @@ func (s *Store) ReadImpactEdges(ctx context.Context, ids []string, q graph.Impac
 		// Resume the first bucket with two disjoint index seeks. OFFSET or
 		// re-reading a larger prefix would charge the same rows repeatedly.
 		if afterID != 0 {
-			prefix := `SELECT ` + cols + ` FROM edges INDEXED BY ` + index + ` WHERE view_gen = ? AND ` + column + ` = ? AND kind `
-			sql.WriteString(prefix + `= ? AND id > ? UNION ALL ` + prefix + `> ?`)
+			prefix := `SELECT ` + cols + ` FROM edges INDEXED BY ` + index + ` WHERE view_gen = ? AND ` + column + ` = (SELECT key FROM symbol_ids WHERE text = ?) AND kind `
+			sql.WriteString(read.sql(prefix + `= ? AND id > ? UNION ALL ` + prefix + `> ?`))
 			args = append(args, s.viewGen, chunk[0], afterKind, afterID, s.viewGen, chunk[0], afterKind)
 			chunk = chunk[1:]
 			if len(chunk) != 0 {
@@ -55,7 +55,8 @@ func (s *Store) ReadImpactEdges(ctx context.Context, ids []string, q graph.Impac
 			// CROSS JOIN keeps the small, ordered VALUES table on the outside.
 			// Pin the indexed probes: an unavailable bulk-load index must not
 			// silently turn the row-limited query into a table scan.
-			sql.WriteString(`SELECT ` + cols + ` FROM (VALUES ` + edgeCandidatesValues(len(chunk), "(?)") + `) AS wanted CROSS JOIN edges INDEXED BY ` + index + ` ON view_gen = ? AND ` + column + ` = wanted.column1`)
+			sql.WriteString(read.sql(`SELECT `+cols+` FROM (VALUES `+edgeCandidatesValues(len(chunk), "(?)")+`) AS wanted CROSS JOIN edges INDEXED BY `+index+` ON view_gen = ? AND `+column+` = (SELECT key FROM symbol_ids WHERE text = wanted.column1)`,
+				column, "wanted.column1"))
 			for _, id := range chunk {
 				args = append(args, id)
 			}

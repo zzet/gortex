@@ -43,7 +43,8 @@ permissions:
 # Do not cancel an older measurement: every owned daemon must retain stop receipts.
 concurrency:
   group: perf-${{ github.event.pull_request.number || github.run_id }}
-  cancel-in-progress: false
+  # A new push to a pull request cancels the run for its older commit.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   CGO_ENABLED: '1'

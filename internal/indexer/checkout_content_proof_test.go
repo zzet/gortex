@@ -247,6 +247,157 @@ func TestASaveAfterTheParseIsPublishedAsTheBuildsSample(t *testing.T) {
 	}
 }
 
+// A watcher can report a save after the builder has captured the sample's
+// bytes. Let the fence decide whether to keep that payload: a second save
+// is provable, while a deletion must still prevent the sampled publication.
+func TestWatcherMotionAfterDirtyBuildCaptureUsesPublicationFence(t *testing.T) {
+	requireTrustedChangeStampsUpFront(t)
+	for _, scenario := range []struct {
+		name     string
+		atomic   bool
+		deleting bool
+		control  bool
+	}{
+		{name: "coherent save"},
+		{name: "same-directory atomic replacement", atomic: true},
+		{name: "observed delete", deleting: true},
+		{name: "ignore control appears after atomic replacement", atomic: true, control: true},
+	} {
+		t.Run(scenario.name, func(t *testing.T) {
+			f := newCoordinatorFixture(t)
+			builder := builderNewBuilder(f.store)
+			builder.SetContractCoreRuntime(ContractCoreRuntimeHooks{})
+			core, logs := observer.New(zap.InfoLevel)
+			builder.Logger = zap.New(core)
+			gate := NewViewBuildGate()
+			gate.Open()
+			cycles := &motionFixtureCycles{}
+			captured := make(chan gitstate.DirtySnapshot, 1)
+			var armed atomic.Bool
+			var c *CheckoutCoordinator
+			var edited time.Time
+			helper := filepath.Join(f.worktree, "helper.go")
+			c = f.coordinator(t, CheckoutCoordinatorConfig{
+				Builder: builder, Gate: gate, PollInterval: -1, cycleDone: cycles.record,
+				dirtyBarrier: func() {
+					if !armed.CompareAndSwap(true, false) {
+						return
+					}
+					sample, _, _ := c.sampler.LatestSampleSince(edited)
+					var err error
+					const latest = "package fixture\nfunc LatestHelper() {}\n"
+					switch {
+					case scenario.deleting:
+						err = os.Remove(helper)
+					case scenario.atomic:
+						tmp := helper + ".save"
+						err = os.WriteFile(tmp, []byte(latest), 0o644)
+						if err == nil {
+							err = os.Rename(tmp, helper)
+						}
+					default:
+						err = os.WriteFile(helper, []byte(latest), 0o644)
+					}
+					if err != nil {
+						t.Errorf("change captured input: %v", err)
+					}
+					if scenario.control {
+						if err := os.WriteFile(filepath.Join(f.worktree, ".gortexignore"), []byte("# new control input\n"), 0o644); err != nil {
+							t.Errorf("create ignore control: %v", err)
+						}
+					}
+					// Deliver an unrelated notification and then the observed
+					// save/delete, before the existing publication fence.
+					c.noteFilesystemChange([]string{filepath.Join(f.worktree, "notes", "unrelated.txt")})
+					c.noteFilesystemChange([]string{helper})
+					captured <- sample
+				},
+			})
+			c.attachFilesystemWatch(&checkoutWatch{}) // Deliver hints from the barrier only.
+			requireTrustedChangeStamps(t, c.sampler)
+			// Keep a second dirty file in the parent so the helper edit builds
+			// a chained delta with the content-pinned read set.
+			builderWriteFile(t, f.worktree, "caller.go", "package fixture\nfunc Run() { Compute(Options{}); _ = 1 }\n")
+			builderWriteFile(t, f.worktree, "helper.go", "package fixture\nfunc Helper() { _ = 1 }\n")
+			c.Signal("initial")
+			cycles.published(t, f, c, time.Time{}, 60*time.Second)
+
+			cycles.mu.Lock()
+			mark := len(cycles.cycles)
+			cycles.mu.Unlock()
+			edited = time.Now()
+			builderWriteFile(t, f.worktree, "helper.go", "package fixture\nfunc CapturedHelper() {}\n")
+			armed.Store(true)
+			c.Signal("save")
+			var sample gitstate.DirtySnapshot
+			select {
+			case sample = <-captured:
+				if sample.Fingerprint == "" {
+					t.Fatal("no sample captured before the watcher notifications")
+				}
+			case <-time.After(10 * time.Second):
+				t.Fatal("the dirty build did not reach the post-capture barrier")
+			}
+			cycles.published(t, f, c, edited, 10*time.Second)
+			latest := f.route().DirtyGenerationID
+			node := func(id int64, symbol string) bool {
+				return f.store.AtGeneration(id).GetNode(builderRepoPrefix+"/helper.go::"+symbol) != nil
+			}
+			if !scenario.deleting && !node(latest, "LatestHelper") {
+				t.Fatalf("final generation %d lacks the newest helper bytes", latest)
+			}
+
+			cycles.mu.Lock()
+			outcomes := append([]CheckoutCycle(nil), cycles.cycles[mark:]...)
+			cycles.mu.Unlock()
+			var sampled int64
+			var restarts int
+			for _, out := range outcomes {
+				if out.YieldedTo == treeMovedReason {
+					restarts++
+				}
+				if out.DirtyBuilt {
+					row, _ := f.generation(out.DirtyGenerationID)
+					if row.LowerViewFingerprint == sample.Fingerprint {
+						sampled = out.DirtyGenerationID
+					}
+				}
+			}
+			if scenario.control {
+				if sampled != 0 || restarts != 0 {
+					t.Fatalf("new ignore control must refute the captured payload at the fence: sample generation %d, watcher restarts %d", sampled, restarts)
+				}
+				return
+			}
+			if scenario.deleting {
+				if sampled != 0 || node(latest, "CapturedHelper") {
+					t.Fatalf("publication retained the deleted helper: sample generation %d, final generation %d", sampled, latest)
+				}
+				if restarts > 1 {
+					t.Fatalf("deletion caused %d motion restarts", restarts)
+				}
+				return
+			}
+			if sampled == 0 || sampled == latest || !node(sampled, "CapturedHelper") || node(sampled, "LatestHelper") || restarts != 0 {
+				t.Fatalf("watcher hints discarded a coherent payload: sample generation %d, final generation %d, %d motion restarts, cycles %+v", sampled, latest, restarts, outcomes)
+			}
+			if scenario.atomic {
+				proofs := logs.FilterMessage("indexer: working-tree inputs confirmed by read set").
+					FilterField(zap.Int64("generation", sampled)).All()
+				if len(proofs) == 0 {
+					t.Fatalf("atomic replacement published generation %d without a content proof", sampled)
+				}
+				fields := proofs[0].ContextMap()
+				content, _ := fields["content_proven"].(int64)
+				absence, _ := fields["control_absences_confirmed"].(int64)
+				if content <= 0 || absence <= 0 {
+					t.Fatalf("atomic replacement did not exercise captured file and absence proofs: %+v", fields)
+				}
+			}
+		})
+	}
+}
+
 // On a filesystem without trusted change stamps — Windows, and anything
 // outside APFS and ext4/xfs/btrfs/tmpfs — no read can be proven by its stamp,
 // and the fence keeps main's full-sample decision (build_content_proof.go,
