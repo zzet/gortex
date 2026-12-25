@@ -3324,7 +3324,11 @@ func (s *Server) facadeCapability(spec facadeOperationSpec, includeSchema bool) 
 		} else if summary := AnalyzeKindDescription(spec.Operation); spec.Legacy == "analyze" && summary != "" {
 			out["summary"] = summary
 		} else {
-			out["summary"] = firstSentence(legacy.tool.Description)
+			summary := firstSentence(legacy.tool.Description)
+			if spec.Legacy == "detect_changes" {
+				summary += " For post-edit symbols, use " + detectWaitOptions + "."
+			}
+			out["summary"] = summary
 		}
 		if includeSchema {
 			inputSchema := any(legacy.tool.InputSchema)
