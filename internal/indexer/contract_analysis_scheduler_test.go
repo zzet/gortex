@@ -11,10 +11,42 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/require"
+	"github.com/zzet/gortex/internal/contracts"
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/graphview"
 	"github.com/zzet/gortex/internal/viewmetrics"
 )
+
+func TestContractSchedulerReportsMissingOwnerToWaiter(t *testing.T) {
+	f := newContractWorkerFixture(t)
+	snapshot := f.request(t, "repo-a", "missing-owner").Snapshot
+	_, _, missing := contractGraphRows(f.store, []contracts.Contract{
+		{ID: "http::GET::/v1/items", RepoPrefix: "repo-a", FilePath: "repo-a/server.go", Line: 4, SymbolID: "repo-a/server.go::gone"},
+	}, false)
+	require.Len(t, missing, 1)
+	// Fail inside the batch so the coordinator must translate the typed error.
+	snapshot.ReadAccepted = func(context.Context, ContractFollowupFile) (ContractAcceptedSource, error) {
+		return ContractAcceptedSource{}, missingOwnerError(missing)
+	}
+	capture := func(_ context.Context, source *ContractCaptureSource, _ *graphview.SelectedContractInputs, _, _ string) (ContractFollowupSnapshot, []ContractFollowupTarget, error) {
+		defer source.Release()
+		return snapshot, []ContractFollowupTarget{{Key: snapshot.Key, Work: snapshot.Work, Catalog: f.store}}, nil
+	}
+	c, err := NewContractAnalysisCoordinator(ContractAnalysisCoordinatorOptions{
+		Store: f.store, Leases: f.leases, Registry: f.registry, Config: f.cfg,
+		Capture: capture, Yield: context.Context.Err,
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, c.Close()) })
+
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	inputs := &graphview.SelectedContractInputs{State: graph.ContractInputState{Accepted: true}, Witnesses: f.inputs}
+	_, status := scheduleAndWait(t, ctx, c, []string{"repo-a", "repo-b"}, "repo-a", inputs)
+	require.Equal(t, ContractActorFailed, status.Result)
+	require.Contains(t, status.FailureReason, "http::GET::/v1/items")
+	require.Contains(t, status.FailureReason, `"repo-a/server.go":4`)
+}
 
 func TestContractSchedulerFailureReasonBelongsToFailedInputs(t *testing.T) {
 	p := newSchedulerProbe(t, nil)
