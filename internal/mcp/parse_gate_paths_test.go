@@ -140,6 +140,7 @@ func TestBatchParseGateBlamesTheBreakingItem(t *testing.T) {
 // is process-wide.
 func TestBatchParseGateParsesOnce(t *testing.T) {
 	srv, _ := setupTestServer(t)
+	t.Cleanup(srv.DrainBackground) // the batches settle their journals
 	srv.SetWatcher(mutationTestWatcher{})
 	edit := func(oldString, newString string, options map[string]any) uint64 {
 		t.Helper()
