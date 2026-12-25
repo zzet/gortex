@@ -146,7 +146,7 @@ The compact surface defines 21 public tools. The effect is a property of the too
 | `overlay` | session write | Mutate speculative overlay sessions without writing to disk | `register`, `push`, `delete`, `drop`, `keepalive`, `fork`, `switch`, `drop_branch`, `simulate`, `merge` |
 | `session` | session write | Mutate connection-lifetime planning, workflow, change-record, proxy, navigation, coordination, or notification state | `planning_mode`, `workflow`, `change`, `cursor`, `proxy_enable`, `proxy_disable`, `agents`, `subscribe`, `unsubscribe` |
 | `response` | read | Re-cut or export buffered tool responses | `stats`, `grep`, `slice`, `peek`, `export_context` |
-| `capabilities` | read | List public domains/operations or return an operation schema | `detail=summary`, `detail=schema` |
+| `capabilities` | read | List public domains/operations or return an operation schema | `detail=summary`, `detail=schema`, `detail=full_schema` |
 
 ### 6.1 Effect rules
 
@@ -207,7 +207,7 @@ Every field above is published by `read.file`. Containers are closed per operati
 
 The dispatcher flattens the advertised `arguments`, `options`, `source`, `context`, `guard`, and `output` objects into the selected legacy handler's arguments. Common top-level fields win where the adapter defines a friendly alias. Operation-specific fields that are not worth mounting in every model turn remain discoverable through `capabilities`.
 
-`operation` is a normalized string rather than an ever-growing schema enum. It MAY be omitted when a selector uniquely determines the common read/edit default. The public description lists common operations, while `capabilities(domain=<tool>, operation=<operation>, detail="schema")` returns both the exact operation-specific public input schema and a `request_shape`. The `request_shape` object is the caller-level argument object: pass its fields directly to the named facade tool, without nesting it under an `arguments` or `params` key. The dispatcher MUST reject unknown values and return the valid operation names. A top-level `op` is refused on every facade with `invalid_argument`, with `data.field = "op"` and `data.suggested_field` naming the field the facade reads (`operation`, or `kind` for `analyze`); there is no alias. `op` inside an `edit` batch item (`changes[].op`) is that item's own field and is unaffected. Capability lists use the public keys `domains` and `domain`; compatibility terminology is not exposed to callers.
+`operation` is a normalized string rather than an ever-growing schema enum. It MAY be omitted when a selector uniquely determines the common read/edit default. The public description lists common operations, while `capabilities(domain=<tool>, operation=<operation>, detail="schema")` returns the operation-specific public input schema with compact `view` fields and a `request_shape`. The `request_shape` object is the caller-level argument object: pass its fields directly to the named facade tool, without nesting it under an `arguments` or `params` key. The dispatcher MUST reject unknown values and return the valid operation names. A top-level `op` is refused on every facade with `invalid_argument`, with `data.field = "op"` and `data.suggested_field` naming the field the facade reads (`operation`, or `kind` for `analyze`); there is no alias. `op` inside an `edit` batch item (`changes[].op`) is that item's own field and is unaffected. Capability lists use the public keys `domains` and `domain`; compatibility terminology is not exposed to callers.
 
 ### 8.2 Target references
 
@@ -432,9 +432,9 @@ Its stable arguments are:
 
 - `domain`: facade name; omit it to list all facade domains.
 - `operation`: operation name; omit it to list the domain's operations.
-- `detail`: `summary` (default) or `schema`.
+- `detail`: `summary` (default), `schema`, or `full_schema` (requires both `domain` and `operation`).
 
-Fetch the exact public operation schema for reading a file:
+Fetch the public operation schema for reading a file:
 
 ```json
 {
@@ -444,7 +444,11 @@ Fetch the exact public operation schema for reading a file:
 }
 ```
 
-The result includes `surface_version`, `operation`, `effect`, `available`, and `summary`; schema detail additionally includes the operation-specific public `input_schema`, an actionable `request_shape`, fixed server arguments, and `schema_hash`. Operation schemas publish the request-level freshness controls (`require_exact`, `require_fresh`, `wait_deadline`, `freshness_scope`) at the top level, inside `options` or `arguments` when present, and inside `view`; `session` operation `change` refuses them and omits them. Unified analysis schemas are filtered by kind and express conditional requirements such as coverage profiles and cycle endpoints. Availability reflects whether the underlying handler was registered in this server configuration.
+The result includes `surface_version`, `operation`, `effect`, `available`, and `summary`; both schema modes additionally include the operation-specific public `input_schema`, an actionable `request_shape`, fixed server arguments, and `schema_hash`. Unified analysis schemas are filtered by kind and express conditional requirements such as coverage profiles and cycle endpoints. Availability reflects whether the underlying handler was registered in this server configuration.
+
+`schema` lists the optional `view` object's fields, types and allowed kinds without checking which fields combine. This applies both to a single operation and to every entry in a domain listing. For validation of kind-specific requirements, request `{"domain":"read","operation":"file","detail":"full_schema"}`. The returned `input_schema` includes the conditional selector inline, for example requiring exactly one of `checkout_id` and `path` for `worktree`. Neither mode requires resolving external references.
+
+The request-level freshness controls (`require_exact`, `require_fresh`, `wait_deadline`, `freshness_scope`) can be sent at the top level, inside `options` or `arguments` when present, or inside `view`. `session` operation `change` refuses them and omits them. Subscription schemas leave the top level and `arguments` open and list the controls inside `view`.
 
 ## 10. Canonical operation registry
 
@@ -515,7 +519,7 @@ Legacy clients that require an old colliding schema select a legacy preset. The 
 - Adding an operation or optional field is backward compatible.
 - Removing or changing the meaning of an operation requires a new surface version.
 - The facade tool names remain unversioned; `capabilities` and `_meta.gortex_facade.surface_version` carry the version.
-- `capabilities(detail="schema")` returns a per-operation `schema_hash` derived from the captured legacy input schema.
+- `schema_hash` is the SHA-256 digest of the returned `input_schema` serialized by the server. Compact and full operation schemas have distinct hashes.
 - Clients MAY cache schemas by `(surface_version, domain, operation, schema_hash)` and invalidate them when the hash changes.
 
 ## 12. Named-client and harness discovery contract
@@ -538,7 +542,7 @@ Requirements:
 1. Raw protocol tests MUST initialize with representative canonical client IDs, supported host aliases, and a deliberately unknown non-empty client name, then assert the exact tool roster.
 2. Each named-client test MUST assert exactly 21 compact names, `read` included, and zero legacy-name leakage. A separate empty/pre-initialize test MUST assert that the server default is retained.
 3. `read(target={file:"..."})` MUST infer the file operation and return source without daemon CLI fallback.
-4. `capabilities(domain="read", operation="file", detail="schema")` MUST return the captured schema without promoting `read_file`.
+4. `capabilities(domain="read", operation="file", detail="schema")` MUST return the public operation schema without promoting `read_file`.
 5. A direct hidden legacy call MUST remain blocked while facade dispatch to the same captured handler succeeds.
 6. The stdio proxy MUST apply the same per-connection hide policy from the first `tools/list`.
 7. The ordinary coding loop MUST work when the client ignores `notifications/tools/list_changed`.

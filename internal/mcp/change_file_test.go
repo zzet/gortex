@@ -297,7 +297,7 @@ func TestChangeFileCapabilitiesAndRefusalsAgree(t *testing.T) {
 	s, _ := setupTestServer(t)
 	var advertised []string
 	for _, spec := range s.capabilityOperations("change") {
-		capability := s.facadeCapability(spec, true)
+		capability := s.facadeCapability(spec, "schema")
 		if capability["available"] != true || spec.Hidden {
 			continue
 		}
