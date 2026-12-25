@@ -162,8 +162,11 @@ func (e *Engine) viewTextCandidates(
 }
 
 // viewTextCandidatesContext enumerates the text channel across a composed
-// view's stack. Cancellation is terminal: once a source or refill observes it,
-// no lower-priority source is queried.
+// view's stack. Store-backed corpora sharing one symbol table are merged by
+// score; any corpus scoring on its own scale (such as a pending projection or
+// an unscored base) is rank-merged against that score-merged list.
+// Cancellation is terminal: once a source or refill observes it, no
+// lower-priority source is queried.
 func (e *Engine) viewTextCandidatesContext(
 	ctx context.Context,
 	query string,
@@ -220,14 +223,17 @@ func (e *Engine) viewTextCandidatesContextErr(
 	if err != nil {
 		return nil, err
 	}
-	scored, sharedCores := e.viewScoredCorpora(scope.baseUnscored && len(base) > 0)
+	scored, coreFound := e.viewScoredCorpora(scope.baseUnscored && len(base) > 0)
+	// Keep handled in the condition so an unhandled layer batch falls back to
+	// rank merging, matching main's existing guard.
+	sharedCores := handled && coreFound
 	// The exact-name rule needs every corpus scored against the same table,
 	// searched under the same scope, and every mask that later hides a hit:
 	// the store refuses to let an out-of-scope exact hit mask in-scope
 	// full-text hits, and a mask the stack does not carry (an editor buffer
 	// over the view) hides a hit only at materialisation, after the rule has
 	// acted on it.
-	exactTier := handled && sharedCores && allViewCorporaScored(scored) && !scope.repoScoped && !e.layersBeyondView()
+	exactTier := sharedCores && allViewCorporaScored(scored) && !scope.repoScoped && !e.layersBeyondView()
 	if handled {
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
