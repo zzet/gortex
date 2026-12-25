@@ -240,6 +240,7 @@ func TestProviderCallThroughAResultNeedsTheResultToHold(t *testing.T) {
 	}{
 		{"the callable is outside the change", map[string]struct{}{}, nil, true},
 		{"the change kept its result", changed, map[string]*graph.Node{next: returning("Worker"), service + "::Worker.start": {}}, true},
+		{"the change kept a result only the type analysis stamps", changed, map[string]*graph.Node{next: returning(""), service + "::Worker.start": {}}, true},
 		{"the change re-typed its result", changed, map[string]*graph.Node{next: returning("Other"), service + "::Worker.start": {}}, false},
 		{"the change removed it", changed, map[string]*graph.Node{service + "::Worker.start": {}}, false},
 	} {
@@ -710,15 +711,36 @@ class Pool {
 	}
 }
 
-// builderResultRun indexes builderResultTree as the base with the built-in
-// type analysis, then builds a commit layer in which Service.kt reads
-// edit(Service.kt) and no analysis runs, and returns chained's calls below
-// and in the composed view, each as "<target>@<line>" to its origin.
+// builderResultFixture is a tree in which caller calls start, at line, on
+// what a callable in file returns.
+type builderResultFixture struct {
+	spec                *tstypes.LangSpec
+	lang, file          string
+	tree                func() map[string]string
+	caller, start, line string
+}
+
+// builderKotlinResult is builderResultTree.
+var builderKotlinResult = builderResultFixture{
+	spec: tstypes.KotlinSpec(), lang: "kotlin", file: "Service.kt", tree: builderResultTree,
+	caller: "Run.kt::chained", start: "Service.kt::Worker.start", line: "2",
+}
+
+// builderResultRun runs builderKotlinResult (see builderResultRunOn).
 func builderResultRun(t *testing.T, edit func(string) string) (below, composed map[string]string, report BuildReport) {
+	t.Helper()
+	return builderResultRunOn(t, builderKotlinResult, edit)
+}
+
+// builderResultRunOn indexes fx's tree as the base with fx's type analysis,
+// then builds a commit layer in which fx.file reads edit(fx.file) and no
+// analysis runs, and returns the caller's calls below and in the composed
+// view, each as "<target>@<line>" to its origin.
+func builderResultRunOn(t *testing.T, fx builderResultFixture, edit func(string) string) (below, composed map[string]string, report BuildReport) {
 	t.Helper()
 	builderIsolateGit(t)
 	t.Setenv("GORTEX_ENRICH_MIN_NODES", "1")
-	tree := builderResultTree()
+	tree := fx.tree()
 	repo := builderTempDir(t, "result")
 	builderGit(t, repo, "init", "--initial-branch=main")
 	builderWriteTree(t, repo, tree)
@@ -727,17 +749,17 @@ func builderResultRun(t *testing.T, edit func(string) string) (below, composed m
 	baseTree := builderGit(t, repo, "rev-parse", "HEAD^{tree}")
 	store := builderOpenStore(t, "result")
 	manager := semantic.NewManager(semantic.Config{Enabled: true}, zap.NewNop())
-	manager.RegisterProvider(tstypes.NewProvider(tstypes.KotlinSpec(), zap.NewNop()))
+	manager.RegisterProvider(tstypes.NewProvider(fx.spec, zap.NewNop()))
 	t.Cleanup(func() { _ = manager.Close() })
 	builderIndexSemantic(manager)(t, store, repo)
-	chained := builderRepoPrefix + "/Run.kt::chained"
-	start := builderRepoPrefix + "/Service.kt::Worker.start"
-	below = builderCallSites(store, chained)
-	if below[start+"@2"] == "" {
-		t.Fatalf("the base has no call from chained to Worker.start (%v); the fixture proves nothing", below)
+	caller := builderRepoPrefix + "/" + fx.caller
+	start := builderRepoPrefix + "/" + fx.start
+	below = builderCallSites(store, caller)
+	if below[start+"@"+fx.line] == "" {
+		t.Fatalf("the base has no call from %s to %s (%v); the fixture proves nothing", fx.caller, fx.start, below)
 	}
 
-	tree["Service.kt"] = edit(tree["Service.kt"])
+	tree[fx.file] = edit(tree[fx.file])
 	builderWriteTree(t, repo, tree)
 	builderGit(t, repo, "add", "-A")
 	builderGit(t, repo, "commit", "-m", "target")
@@ -750,10 +772,10 @@ func builderResultRun(t *testing.T, edit func(string) string) (below, composed m
 	if err != nil {
 		t.Fatalf("BuildCommitLayer: %v", err)
 	}
-	if _, rechecked := providerRederivedLanguages(&report)["kotlin"]; rechecked {
-		t.Fatal("a provider re-checked Kotlin; the fixture proves nothing")
+	if _, rechecked := providerRederivedLanguages(&report)[fx.lang]; rechecked {
+		t.Fatalf("a provider re-checked %s; the fixture proves nothing", fx.lang)
 	}
-	return below, builderCallSites(builderComposed(t, store, id), chained), report
+	return below, builderCallSites(builderComposed(t, store, id), caller), report
 }
 
 // builderCallSites maps "<target>@<line>" of each call that from makes to its
@@ -819,6 +841,83 @@ func TestCommitThatKeepsAResultKeepsTheCallsThroughIt(t *testing.T) {
 				}
 				return strings.Replace(service, tc.from, tc.to, 1)
 			})
+			maps.DeleteFunc(composed, func(site, _ string) bool { return strings.HasPrefix(site, "unresolved::") })
+			if !maps.Equal(composed, below) {
+				t.Errorf("chained's calls changed:\n below    %v\n composed %v", below, composed)
+			}
+		})
+	}
+}
+
+// TestCommitThatKeepsADocResultKeepsTheCallsThroughIt: next has no native
+// result type and gets Engine from its @return doc comment, which only the
+// type analysis reads. The commit layer re-reads Service.php without it, so
+// the surviving next has no return_type there. That says nothing about the
+// result, so the call through next stays linked. Re-typing size, which Run.php
+// also calls, makes Run.php a dependent, which is where the layer weighs the
+// record against the surviving next.
+func TestCommitThatKeepsADocResultKeepsTheCallsThroughIt(t *testing.T) {
+	fx := builderResultFixture{
+		spec: tstypes.PHPSpec(), lang: "php", file: "Service.php",
+		tree: func() map[string]string {
+			return map[string]string{
+				"Service.php": `<?php
+class Engine {
+    public function start(): void {}
+}
+
+class Other {
+    public function start(): void {}
+}
+
+class Service {
+    /** @return Engine */
+    public function next() { return new Engine(); }
+
+    public function size(): Engine { return new Engine(); }
+}
+`,
+				"Run.php": `<?php
+class Run {
+    public function chained(Service $s): void {
+        $s->next()->start();
+        $s->size();
+    }
+}
+`,
+			}
+		},
+		caller: "Run.php::Run.chained", start: "Service.php::Engine.start", line: "4",
+	}
+	const (
+		body   = "public function next() { return new Engine(); }"
+		result = "public function size(): Engine { return new Engine(); }"
+	)
+	for _, tc := range []struct {
+		name      string
+		edits     map[string]string
+		dependent bool
+	}{
+		{"another method's result", map[string]string{result: "public function size(): Other { return new Other(); }"}, true},
+		{"next's body and another method's result", map[string]string{
+			body:   "public function next() { $e = new Engine(); return $e; }",
+			result: "public function size(): Other { return new Other(); }",
+		}, true},
+		{"next's body", map[string]string{body: "public function next() { $e = new Engine(); return $e; }"}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			below, composed, report := builderResultRunOn(t, fx, func(service string) string {
+				for from, to := range tc.edits {
+					if !strings.Contains(service, from) {
+						t.Fatalf("the fixture has no %q", from)
+					}
+					service = strings.Replace(service, from, to, 1)
+				}
+				return service
+			})
+			if got := slices.Contains(report.ClosurePaths, "Run.php"); got != tc.dependent {
+				t.Fatalf("Run.php in the closure %v = %t, want %t; the fixture proves nothing", report.ClosurePaths, got, tc.dependent)
+			}
 			maps.DeleteFunc(composed, func(site, _ string) bool { return strings.HasPrefix(site, "unresolved::") })
 			if !maps.Equal(composed, below) {
 				t.Errorf("chained's calls changed:\n below    %v\n composed %v", below, composed)

@@ -3134,6 +3134,11 @@ func builderSemanticEdgeBelow(base *graph.Edge, changed map[string]struct{}, sur
 // change. A callable outside the change, or one the change kept with the same
 // result (an edited body or parameter), leaves the call where it was; one the
 // change removed or re-typed leaves it to a provider that runs again.
+//
+// A surviving callable with no return_type says nothing about its result: the
+// layer re-reads a changed file without the type analysis, and a result only
+// that analysis stamps (a PHP `@return Engine` doc comment) is absent there
+// although it did not change. Only a different declared result counts.
 func builderReceiverResultsHold(base *graph.Edge, changed map[string]struct{}, survivors map[string]*graph.Node) bool {
 	through, _ := base.Meta[graph.MetaReceiverResults].(map[string]any)
 	for id, declared := range through {
@@ -3145,7 +3150,7 @@ func builderReceiverResultsHold(base *graph.Edge, changed map[string]struct{}, s
 			continue
 		}
 		current, _ := node.Meta["return_type"].(string)
-		if was, _ := declared.(string); current != was {
+		if was, _ := declared.(string); current != "" && current != was {
 			return false
 		}
 	}
