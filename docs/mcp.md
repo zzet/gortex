@@ -194,8 +194,11 @@ With that surface, the client receives all 21 names in its first `tools/list`: `
 // Preview a batch. Each change uses its own op and fields, not match/replacement.
 {"name":"edit","arguments":{"operation":"batch","changes":[{"op":"edit_file","path":"internal/mcp/server.go","old_string":"old text","new_string":"new text"}],"dry_run":true}}
 
-// Ask for the exact schema and request_shape examples by domain and operation, not query.
+// Ask for the operation schema and request_shape by domain and operation, not query.
 {"name":"capabilities","arguments":{"domain":"edit","operation":"batch","detail":"schema"}}
+
+// Include the full conditional view selector when validating an explicit view.
+{"name":"capabilities","arguments":{"domain":"edit","operation":"batch","detail":"full_schema"}}
 ```
 
 In the default coding-agent text view, a literal miss such as `foo|bar` may include a hint about `options.regexp:true`. The search never retries as a regex. Setting `options.regexp:false` or choosing an explicit output format suppresses the hint.
@@ -227,7 +230,7 @@ Authorization follows observable effects. `analyze` is strictly read-only: `blam
 | `status` | `change_id`, and optionally `cursor` | Reads the last report, or its next page, without checking anything. Without `change_id` it lists this session's records. |
 | `discard` | `change_id` | Drops the record. No file is touched. |
 
-An argument that the action does not take is refused. That includes the request-level freshness settings (`require_fresh`, `require_exact`, `wait_deadline`, `freshness_scope`): the operation does its own bounded wait for the graph, and `coverage` lists what was still pending. `capabilities(domain:"session", operation:"change", detail:"schema")` returns the exact schema and an example of each action.
+An argument that the action does not take is refused. That includes the request-level freshness settings (`require_fresh`, `require_exact`, `wait_deadline`, `freshness_scope`): the operation does its own bounded wait for the graph, and `coverage` lists what was still pending. `capabilities(domain:"session", operation:"change", detail:"schema")` returns the action schema and an example of each action.
 
 **Reading the report.**
 
@@ -1290,7 +1293,9 @@ A view is rarely complete all at once: source bytes are readable long before the
 | `required_capabilities` | array of names, or one comma-separated string | adds to whatever `require_complete` produced; the request fails if the view cannot serve them |
 | `optional_capabilities` | same shapes | annotates only — never fails a request |
 
-The operation schemas returned by `capabilities(detail:"schema")` publish four consistency controls at the top level, inside `options`/`arguments`, and inside `view`: `require_exact` rejects substitution, `require_fresh` waits until the selected worktree reflects current filesystem state, `freshness_scope` selects the tier (`file`, `relations`, or `derived`), and `wait_deadline` is the absolute RFC3339 deadline bounding that wait. A deadline without a wait requirement is rejected rather than ignored. The compact `tools/list` schemas omit these controls to stay bounded; they are accepted on every call except `session(operation:"change")`.
+`capabilities(detail:"schema")` lists `view` fields and kinds without repeating the rules for each kind. For those rules, use `capabilities(domain:"read", operation:"file", detail:"full_schema")` with the desired domain and operation.
+
+Four consistency controls are accepted at the top level, inside `options`/`arguments`, and inside `view`: `require_exact` rejects substitution, `require_fresh` waits until the selected worktree reflects current filesystem state, `freshness_scope` selects the tier (`file`, `relations`, or `derived`), and `wait_deadline` is the absolute RFC3339 deadline bounding that wait. A deadline without a wait requirement is rejected rather than ignored. The compact `tools/list` schemas omit these controls to stay bounded; they are accepted on every call except `session(operation:"change")`.
 
 Selector and freshness behavior depends on whether the request needs source bytes or graph relationships:
 

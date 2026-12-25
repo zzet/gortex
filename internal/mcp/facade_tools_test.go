@@ -1723,7 +1723,7 @@ func TestFacadeSchemasEnumerateOnlyAvailableOperations(t *testing.T) {
 	), capture)
 	spec, ok := srv.capabilityOperation("read", "symbols")
 	require.True(t, ok)
-	capability := srv.facadeCapability(spec, true)
+	capability := srv.facadeCapability(spec, "schema")
 	schema := capability["input_schema"].(map[string]any)
 	properties := schema["properties"].(map[string]any)
 	exactOperation := properties["operation"].(map[string]any)
