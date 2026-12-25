@@ -128,6 +128,8 @@ func runCodex(data []byte, port int, selected ...CodexMode) {
 		}
 	case peek.HookEventName == "PreToolUse" && CodeModeExecTool(peek.ToolName):
 		runCodexCodeMode(data, port, mode)
+	case peek.HookEventName == "PreToolUse" && codexBatchTool(peek.ToolName):
+		runCodexBatchPreToolUse(data, mode)
 	case peek.HookEventName == "PreToolUse" && codexLocalizationPreToolUseTool(peek.ToolName):
 		runCodexLocalizationPreToolUse(data, mode)
 	case peek.HookEventName == "PostToolUse" && (peek.ToolName == "Bash" || peek.ToolName == "apply_patch" || localizationNavigationTool(peek.ToolName) || gortexMutationHookName(peek.ToolName)):
@@ -526,6 +528,9 @@ func runCodexPostToolUse(data []byte, port int, mode CodexMode) {
 			logHookEffectivenessUnknown("PostToolUse", false, 0, time.Since(started))
 		}
 	}()
+	if codexBatchTool(input.ToolName) && isBatchTool(input.ToolName, input.ToolInput) {
+		observeCodexBatch(data)
+	}
 	if observeMutationFallback(input, time.Now()) {
 		return
 	}
