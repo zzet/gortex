@@ -2234,19 +2234,20 @@ func planIncomingRestub(
 	var renamedCallerSet map[string]struct{}
 	carriedSeen := make(map[*graph.Edge]struct{})
 	var freshNodes []*graph.Node
-	saved := make([]*parser.ExtractionResult, 0, len(stages))
+	saved := make(map[string]*parser.ExtractionResult, len(stages))
 	for _, stage := range stages {
 		freshNodes = append(freshNodes, extractionNodes(stage.result)...)
-		saved = append(saved, stage.result)
+		saved[stage.graphPath] = stage.result
 	}
 	typeOwners := newGoTypeOwners(g, evicted, freshNodes)
 	reindexes = append(reindexes, typeOwners.linksToAddedTypes()...)
 	reindexes = append(reindexes, usesOfAddedFields(g, evicted, freshNodes, callerSurvives)...)
+	rustRenames := resolver.RustRenames(saved)
 	frontiers := make([]restubFrontier, len(stages))
 	for i, stage := range stages {
 		frontier := restubFrontierForStage(stage, view)
 		frontiers[i] = frontier
-		rustMoves, marks := resolver.NewRustMoves(g, stage.result, saved), resolver.NewTargetMarks(stage.priorNodes)
+		rustMoves, marks := resolver.NewRustMoves(g, stage.result, rustRenames), resolver.NewTargetMarks(stage.priorNodes)
 		// A skipped parse says nothing about the exports: restub as for
 		// any other language and keep the callers' facts.
 		jsModule := closureJSTSPath(stage.graphPath) && !parseSkipped(extractionNodes(stage.result))
