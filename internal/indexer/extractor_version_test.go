@@ -327,10 +327,10 @@ func TestStaleLangsDetection(t *testing.T) {
 		}
 		for path, want := range map[string]string{
 			"model.js":     policySalt + "|javascript@10",
-			"model.ts":     policySalt + "|typescript@18",
-			"model.tsx":    policySalt + "|typescript@18",
-			"model.mts":    policySalt + "|typescript@18",
-			"model.cts":    policySalt + "|typescript@18",
+			"model.ts":     policySalt + "|typescript@19",
+			"model.tsx":    policySalt + "|typescript@19",
+			"model.mts":    policySalt + "|typescript@19",
+			"model.cts":    policySalt + "|typescript@19",
 			"App.vue":      policySalt + "|vue@5",
 			"App.svelte":   policySalt + "|svelte@4",
 			"App.astro":    policySalt + "|astro@4",
