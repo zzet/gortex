@@ -436,6 +436,9 @@ func (b *SparseGenerationBuilder) BuildDirtyLayer(
 			return func(error) {}
 		},
 		prePublishBarrier: req.buildBarrier,
+		captureControlAbsences: func(ctx context.Context) {
+			proof.captureControlAbsences(ctx, req.Sampler, before)
+		},
 		importReadSetReady: func(ctx context.Context) bool {
 			if req.Sampler == nil {
 				return false

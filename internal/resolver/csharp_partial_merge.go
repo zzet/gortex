@@ -18,11 +18,13 @@ import (
 // return partial results — worst on WebForms designer partials and
 // EF / source-generated partials.
 //
-// The merge key is (repo, Meta["scope_ns"], name) — never bare name, or
-// two same-named types in different namespaces (or different workspace
-// repositories) would wrongly fuse. (The extractor stamps scope_ns;
-// rebindGoMethodReceivers gets away with (dir, name) because a Go
-// package == its directory, but a C# namespace ≠ its directory.)
+// The merge key is (repo, Meta[graph.MetaPartialIdentity], name) — never bare
+// name, or two same-named types in different namespaces, enclosing types (or
+// different workspace repositories) would wrongly fuse. The extractor stamps
+// the identity only on types declared `partial`; any other type is complete
+// in its file and never merges. (rebindGoMethodReceivers gets away with
+// (dir, name) because a Go package == its directory, but a C# namespace ≠ its
+// directory.)
 //
 // Per group with >1 fragment the lowest ID is canonical (deterministic,
 // order-independent); the rest fold their in-edges and out-edges onto it
@@ -49,8 +51,9 @@ func (r *Resolver) mergeCSharpPartialTypes() {
 		if n.Name == "" || n.FilePath == "" {
 			continue
 		}
-		k := csharpTypeKeyOf(n)
-		groups[k] = append(groups[k], n)
+		if k, ok := csharpTypeKeyOf(n); ok {
+			groups[k] = append(groups[k], n)
+		}
 	}
 	r.mergeCSharpPartialGroups(groups)
 }
@@ -59,8 +62,8 @@ func (r *Resolver) mergeCSharpPartialTypes() {
 // mergeCSharpPartialTypes. Only groups keyed by a type an edited file
 // (re-)defines can have gained a fresh unmerged fragment, so the sweep
 // collects just those keys' fragments instead of grouping every C# type
-// in the graph on each save. Files with no C# types (the common case in
-// a polyglot workspace) exit before touching the type index at all.
+// in the graph on each save. Files with no partial C# types (the common
+// case) exit before touching the type index at all.
 func (r *Resolver) mergeCSharpPartialTypesForFiles(nodesByFile map[string][]*graph.Node) {
 	keys := make(map[csharpTypeKey]bool)
 	for _, nodes := range nodesByFile {
@@ -69,7 +72,9 @@ func (r *Resolver) mergeCSharpPartialTypesForFiles(nodesByFile map[string][]*gra
 				n.Name == "" || n.FilePath == "" {
 				continue
 			}
-			keys[csharpTypeKeyOf(n)] = true
+			if k, ok := csharpTypeKeyOf(n); ok {
+				keys[k] = true
+			}
 		}
 	}
 	if len(keys) == 0 {
@@ -80,8 +85,7 @@ func (r *Resolver) mergeCSharpPartialTypesForFiles(nodesByFile map[string][]*gra
 		if n.Name == "" || n.FilePath == "" {
 			continue
 		}
-		k := csharpTypeKeyOf(n)
-		if keys[k] {
+		if k, _ := csharpTypeKeyOf(n); keys[k] {
 			groups[k] = append(groups[k], n)
 		}
 	}
@@ -94,12 +98,13 @@ func (r *Resolver) mergeCSharpPartialTypesForFiles(nodesByFile map[string][]*gra
 const metaPartialMergedInto = "partial_merged_into"
 
 // csharpTypeKey identifies one C# type across its partial fragments:
-// same workspace repository, same enclosing namespace, same name.
-type csharpTypeKey struct{ repo, ns, name string }
+// same workspace repository, same partial identity, same name.
+type csharpTypeKey struct{ repo, identity, name string }
 
-func csharpTypeKeyOf(n *graph.Node) csharpTypeKey {
-	ns, _ := n.Meta["scope_ns"].(string)
-	return csharpTypeKey{n.RepoPrefix, ns, n.Name}
+// csharpTypeKeyOf reports false for a type that has no parts in other files.
+func csharpTypeKeyOf(n *graph.Node) (csharpTypeKey, bool) {
+	identity, _ := n.Meta[graph.MetaPartialIdentity].(string)
+	return csharpTypeKey{n.RepoPrefix, identity, n.Name}, identity != ""
 }
 
 func (r *Resolver) mergeCSharpPartialGroups(groups map[csharpTypeKey][]*graph.Node) {

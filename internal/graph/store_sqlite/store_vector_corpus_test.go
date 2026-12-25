@@ -357,6 +357,7 @@ func TestOpenV9RebuildsOnlyVectorCorpus(t *testing.T) {
 	}
 
 	withRawDB(t, path, func(db *sql.DB) {
+		useTextEdges(t, db)
 		if _, err := db.Exec(`DROP INDEX IF EXISTS vectors_by_repo`); err != nil {
 			t.Fatal(err)
 		}

@@ -56,6 +56,7 @@ var editDeltaAbsentCapabilities = map[string]string{
 	"anonymous{ReindexEdgesApplied}":                 "batch-drop receipt for persistent stores; DeltaWriter applies its reindexes locally and unconditionally through ReindexEdges",
 	"anonymous{ReindexEdgesTryApplied}":              "bounded-wait batch-drop receipt for persistent stores; DeltaWriter applies its reindexes locally and unconditionally through ReindexEdges",
 	"anonymous{ReindexUnresolvedEdgeTargetsApplied}": "batch-drop receipt for persistent stores implementing graph.UnresolvedEdgeTargetBatchReindexer; DeltaWriter omits that optional capability so callers fall back to ReindexEdges locally and unconditionally",
+	"anonymous{RefusedRebinds}":                      "count of rebind batches a persistent store dropped because its writer was contended; DeltaWriter applies its reindexes locally and unconditionally, so it drops none",
 	"anonymous{AddBatchChecked}":                     "checked durable publication: DeltaWriter stages non-failing writes in its local work graph through AddBatch; its owner checks final layer publication, and forwarding this capability would bypass the delta",
 	"anonymous{WriteMark}":                           "process/store write telemetry, not a graph capability: the per-save indexer and resolver receive the underlying store handle's sampler explicitly; a MultiIndexer without this optional sampler falls back to process-wide counters",
 
@@ -72,7 +73,6 @@ var editDeltaAbsentCapabilities = map[string]string{
 	"graph.OverlayDetachedSummaryReader":                   "a capability of the immutable overlay layers a delta composes over, asserted on the layers below, never on the delta",
 	"graph.OverlayOwnedIdentityLister":                     "a capability of the overlay layers a delta composes over and of its own layer (what each speaks for, PathKeysAboveChain), asserted on those layers, never on the delta",
 	"graph.RefFactsChainSplitter":                          "asserted by a delta on the view below it (its base) to split the chain's facts from the kept stack, never on the delta itself",
-	"anonymous{EdgesByKindKindFirst}":                      "asserted by the delta on the store at the bottom of its own stack (the kind-first scan of a whole corpus), never on the delta",
 	"graph.OverlayLayerProjectionReader":                   "a capability of an immutable overlay layer the delta composes over, asserted on the layers below, never on the delta",
 	"graph.OverlayLayerCheckedNameReader":                  "a capability of an immutable overlay layer the delta composes over (its checked name reads), asserted on the layers below, never on the delta",
 	"graph.CheckedNameReader":                              "asserted by the delta on the store at the bottom of its own stack (its checked name reads), never on the delta; the delta's checked name read is FindNodesByResolverNameScopes",

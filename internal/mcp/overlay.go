@@ -341,6 +341,7 @@ func (s *Server) wrapToolHandlerMode(h mcpserver.ToolHandlerFunc, injectOverlay 
 		if view != nil {
 			view.selectedAutomatically = selector.Kind == graphview.SelectorAuto
 			view.requestedSelector = selector
+			view.sourceCapabilities = capabilities
 			ctx = withRequestView(ctx, view)
 			if forward != nil {
 				forward.view = view
@@ -529,7 +530,7 @@ func (s *Server) wrapToolHandlerMode(h mcpserver.ToolHandlerFunc, injectOverlay 
 				}
 			}
 		}
-		if view != nil && view.sourceFallback != nil {
+		for view != nil && view.sourceFallback != nil {
 			view = view.sourceFallback
 			ctx = withRequestView(ctx, view)
 		}

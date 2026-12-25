@@ -11,7 +11,7 @@ import (
 	"github.com/zzet/gortex/internal/graph"
 )
 
-// Plan locks for two per-save frontier reads that the planner turned into a
+// Plan locks for three per-save frontier reads that the planner turned into a
 // scan of the whole generation on a real store (946k edges, 185k nodes, with
 // the open-time repair's statistics rows):
 //
@@ -23,19 +23,17 @@ import (
 //     frontier nodes were pinned as that arm's outer loop;
 //   - the contract-eviction frontier's de-duplicating UNION was planned as a
 //     sorted MERGE whose arms read every node and every edge of the generation
-//     in id order (4.8 s per save) until it became UNION ALL.
+//     in id order (4.8 s per save) until it became UNION ALL;
+//   - the repository coupling read drove its last part, the sources of the
+//     edges into an unowned node, from every node of the generation (10 s for
+//     one file of a 377k-node store) until each of its joins was pinned.
 func TestPerSaveFrontierPlansLockedAcrossStatisticsRegimes(t *testing.T) {
 	regimes := []struct {
 		name  string
 		apply func(t *testing.T, ctx context.Context, conn *sql.Conn)
 	}{
 		{"no_stats", func(t *testing.T, ctx context.Context, conn *sql.Conn) {
-			if _, err := conn.ExecContext(ctx, `DROP TABLE IF EXISTS sqlite_stat1`); err != nil {
-				if _, err := conn.ExecContext(ctx, `DELETE FROM sqlite_stat1`); err != nil {
-					t.Fatalf("clear statistics: %v", err)
-				}
-			}
-			reloadPlannerStats(t, ctx, conn)
+			pinnedStatsOnly(t, ctx, conn)
 		}},
 		{"real_store_repair_stats", func(t *testing.T, ctx context.Context, conn *sql.Conn) {
 			if _, err := conn.ExecContext(ctx, `ANALYZE edges_by_kind`); err != nil {
@@ -46,21 +44,23 @@ func TestPerSaveFrontierPlansLockedAcrossStatisticsRegimes(t *testing.T) {
 			}
 			// The rows the measured real-repository store carried.
 			for _, row := range [][3]string{
-				{"edges", "edges_by_from_line", "946322 1001 14 3"},
-				{"edges", "edges_by_from_line_kind", "946322 1001 14 3 3"},
-				{"edges", "edges_by_generation", "946322 1001 1"},
-				{"edges", "edges_by_kind", "946322 501"},
+				{"edges", "edges_by_from_line_kind", "946322 1001 14 3 3 1 1"},
+				{"edges", "edges_by_generation", "946322 1001"},
+				{"edges", "edges_by_kind", "946322 1001 501"},
 				{"nodes", "nodes_by_file", "185194 13 13"},
 				{"nodes", "nodes_by_generation", "185194 1001 1"},
 				{"nodes", "nodes_by_kind", "185194 501 501"},
-				{"nodes", "nodes_by_name", "185194 2 2"},
+				{"nodes", "nodes_by_name", "185194 1001 2 2 1 1 1 1 1"},
 				{"nodes", "nodes_by_repo", "185194 501 501"},
-				{"nodes", "nodes_by_repo_kind", "185194 501 167"},
+				{"nodes", "nodes_by_repo_kind", "185194 501 167 167"},
 			} {
 				if _, err := conn.ExecContext(ctx, `INSERT INTO sqlite_stat1(tbl, idx, stat) VALUES (?, ?, ?)`,
 					row[0], row[1], row[2]); err != nil {
 					t.Fatalf("write stat row %s: %v", row[1], err)
 				}
+			}
+			if err := pinGenerationKeyStats(ctx, conn); err != nil {
+				t.Fatalf("pin generation key statistics: %v", err)
 			}
 			reloadPlannerStats(t, ctx, conn)
 		}},
@@ -149,7 +149,7 @@ func TestPerSaveFrontierPlansLockedAcrossStatisticsRegimes(t *testing.T) {
 					if strings.HasPrefix(trimmed, "SEARCH nodes USING ") && strings.Contains(trimmed, "repo_prefix>?") {
 						restRanges++
 					}
-					if strings.HasPrefix(trimmed, "SEARCH e USING ") && (strings.Contains(trimmed, "from_id=?") || strings.Contains(trimmed, "to_id=?")) {
+					if strings.HasPrefix(trimmed, "SEARCH e USING ") && (strings.Contains(trimmed, "from_key=?") || strings.Contains(trimmed, "to_key=?")) {
 						restSeeks++
 					}
 				}
@@ -175,7 +175,7 @@ func TestPerSaveFrontierPlansLockedAcrossStatisticsRegimes(t *testing.T) {
 					if len(fields) < 2 || (fields[1] != "e" && fields[1] != "edges") {
 						continue
 					}
-					if fields[0] != "SEARCH" || !strings.Contains(line, "from_id=?") {
+					if fields[0] != "SEARCH" || !strings.Contains(line, "from_key=?") {
 						t.Errorf("contract_eviction_closure: edges not sought by source (%s):\n%s", trimPlanLine(line), strings.Join(closure, "\n"))
 					}
 					sourceSeeks++
@@ -183,18 +183,21 @@ func TestPerSaveFrontierPlansLockedAcrossStatisticsRegimes(t *testing.T) {
 				if sourceSeeks == 0 {
 					t.Errorf("contract_eviction_closure: no edge seek by source:\n%s", strings.Join(closure, "\n"))
 				}
+				coupling := explainOnConn(t, ctx, conn, repoCouplingPairsForFilesSQL, filesJSON, s.viewGen, filesJSON, filesJSON, s.viewGen, s.viewGen, s.viewGen)
+				assertNoGenerationWalk(t, "repo_coupling_files", coupling, "n", "e", "o", "i", "ni", "sf", "st", "si")
+				assertCrossRepoEndpointPrimaryKeys(t, "repo_coupling_files", coupling)
 			})
 		})
 	}
 }
 
 // assertCrossRepoEndpointPrimaryKeys fails unless both endpoint joins of the
-// cross-repository projection seek the exact (id, view_gen) primary key.
+// cross-repository projection seek the exact (view_gen, id) primary key.
 func assertCrossRepoEndpointPrimaryKeys(t *testing.T, label string, plan []string) {
 	t.Helper()
 	joined := strings.Join(plan, "\n")
 	for _, alias := range []string{"nf", "nt"} {
-		if !strings.Contains(joined, "SEARCH "+alias+" USING PRIMARY KEY (id=? AND view_gen=?)") {
+		if !strings.Contains(joined, "SEARCH "+alias+" USING PRIMARY KEY (view_gen=? AND id=?)") {
 			t.Errorf("%s: endpoint %s does not seek the primary key:\n%s", label, alias, joined)
 		}
 	}
@@ -279,7 +282,7 @@ func TestReplaceDerivedContractsRemovesIncidentEdgesBothWays(t *testing.T) {
 
 func allEdgeRows(t *testing.T, s *Store) []string {
 	t.Helper()
-	rows, err := s.db.Query(`SELECT from_id, to_id FROM edges WHERE view_gen = ?`, s.viewGen)
+	rows, err := s.db.Query(`SELECT from_id, to_id FROM edges_text WHERE view_gen = ?`, s.viewGen)
 	if err != nil {
 		t.Fatal(err)
 	}

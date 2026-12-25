@@ -13,6 +13,7 @@ import (
 
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
+	"github.com/zzet/gortex/internal/graphview"
 )
 
 // The copy-based chain compactor.
@@ -54,7 +55,7 @@ type chainCopier func(ctx context.Context, oldestFirst []int64, to int64) (count
 
 // copyChainAtOnce is the one-shot copy (one transaction per member).
 func (c *CheckoutCoordinator) copyChainAtOnce(ctx context.Context, oldestFirst []int64, to int64) (store_sqlite.GenerationCopyCounts, func(context.Context, bool), error) {
-	counts, err := c.store.FlattenGenerationChain(ctx, oldestFirst, to)
+	counts, err := c.store.FlattenGenerationChain(ctx, oldestFirst, to, graphview.RepairableByLayersAbove)
 	return counts, func(context.Context, bool) {}, err
 }
 

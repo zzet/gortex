@@ -10,8 +10,8 @@ import (
 // suite (internal/graph/storetest). The walks use the same per-node /
 // batched edge readers the in-memory store uses (GetOutEdges /
 // GetInEdges / GetFileNodes / GetNodesByIDs / GetIn|OutEdgesByNodeIDs),
-// which on SQLite hit the (from_id,kind) / (to_id,kind) / file_path
-// indexes — no new prepared statements needed.
+// which on SQLite hit the endpoint and file indexes — no new prepared
+// statements needed.
 
 var (
 	_ graph.ReachableForwardByKinds = (*Store)(nil)

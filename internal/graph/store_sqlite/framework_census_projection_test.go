@@ -193,10 +193,10 @@ func TestFrameworkCensusEdgesSeqUsesKindIndexWithoutTempSort(t *testing.T) {
 	defer s.Close()
 
 	rows, err := s.db.Query(`EXPLAIN QUERY PLAN
-SELECT from_id, to_id, file_path, line, meta
-FROM edges INDEXED BY edges_by_kind
-WHERE kind = ?
-ORDER BY id`, string(graph.EdgeCalls))
+SELECT `+edgeFromText+`, `+edgeToText+`, `+edgeFileText+`, line, meta
+FROM edges`+edgesByKindHint+`
+WHERE kind = ? AND view_gen = ?
+ORDER BY id`, string(graph.EdgeCalls), 0)
 	if err != nil {
 		t.Fatal(err)
 	}

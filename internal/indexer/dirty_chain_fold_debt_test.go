@@ -1,0 +1,199 @@
+//go:build !gortex_indexer_sharded || gortex_indexer_shard2
+
+package indexer
+
+import (
+	"fmt"
+	"path"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/require"
+
+	"github.com/zzet/gortex/internal/graph"
+	"github.com/zzet/gortex/internal/graph/store_sqlite"
+	"github.com/zzet/gortex/internal/graphview"
+)
+
+// foldReading is what a fold must not change: what the served view reads of
+// each capability, and what the checkout owes a follow-up.
+type foldReading struct {
+	view graphview.Completeness
+	owed map[graphview.CapabilityID][]string
+}
+
+func readFold(t *testing.T, f *coordinatorFixture, c *CheckoutCoordinator) foldReading {
+	t.Helper()
+	view := chainMaterialize(t, f)
+	defer view.Close()
+	debt, _, err := c.PendingDerived(t.Context())
+	require.NoError(t, err)
+	out := foldReading{view: view.Completeness, owed: map[graphview.CapabilityID][]string{}}
+	for producer, d := range debt {
+		out.owed[producer] = d.Paths
+	}
+	return out
+}
+
+// Hand-made chains, folded by both copies: what the view reads of
+// graph.semantic is the same before and after, and so is the debt, except that
+// one row stands for all files of the fold: a debt for one of them is a debt
+// for all of them.
+func TestChainFoldKeepsSemanticCompletenessAndDebt(t *testing.T) {
+	const a, b = "repo/prod/a.go", "repo/prod/b.go"
+	type layer struct {
+		replaces, deletes []string
+		state             store_sqlite.ProducerState
+		reason            string
+	}
+	deferred := func(paths ...string) layer {
+		return layer{replaces: paths, state: store_sqlite.ProducerStateIncomplete, reason: graphview.ReasonDeferredToFollowup}
+	}
+	complete := func(paths ...string) layer {
+		return layer{replaces: paths, state: store_sqlite.ProducerStateComplete}
+	}
+	f, c, _ := semanticChainFixtureProduct(t, kindParityTree())
+	coordinatorReconcile(t, c)
+	commit, found := f.generation(f.route().CommitGenerationID)
+	require.True(t, found)
+	ctx := t.Context()
+	reserved := 0
+	reserve := func(t *testing.T, base int64) (int64, *store_sqlite.Store) {
+		t.Helper()
+		reserved++
+		id, handle, err := f.store.BeginPayloadGeneration(ctx, store_sqlite.PayloadGenerationRequest{
+			OwnerKind: commit.OwnerKind, GraphID: commit.GraphID, LayerID: "fold-debt", CheckoutID: f.checkoutID,
+			GenerationKind: DirtyLayerGenerationKind, BaseGenerationID: base, TreeOID: commit.TreeOID,
+			LowerViewFingerprint: fmt.Sprintf("fold-debt-%d", reserved), CreatedAt: time.Now().Unix(),
+		})
+		require.NoError(t, err)
+		return id, handle
+	}
+	publish := func(t *testing.T, id int64) {
+		t.Helper()
+		require.NoError(t, f.store.PublishPayloadGeneration(ctx, id, time.Now().Unix()))
+	}
+	read := func(t *testing.T, top int64) (graphview.CapabilityState, []string) {
+		t.Helper()
+		route := f.route()
+		require.NoError(t, c.flip(ctx, &route, store_sqlite.RouteSlotDirty, top))
+		got := readFold(t, f, c)
+		return got.view.State(graphview.CapSemantic), got.owed[graphview.CapSemantic]
+	}
+	for _, tc := range []struct {
+		name         string
+		layers       []layer // oldest first
+		state        graphview.CapabilityState
+		owed, folded []string // before and after the fold
+	}{
+		{name: "repaired", layers: []layer{deferred(a, b), complete(a), complete(b)}, state: graphview.StateComplete},
+		{name: "repaired up to a deleted file", layers: []layer{deferred(a, b), complete(a), {deletes: []string{b}, state: store_sqlite.ProducerStateComplete}},
+			state: graphview.StateComplete},
+		{name: "partly covered", layers: []layer{deferred(a, b), complete(a)}, state: graphview.StateIncomplete,
+			owed: []string{b}, folded: []string{a, b}},
+		{name: "a new debt above a repaired row", layers: []layer{deferred(a), complete(a), deferred(b)}, state: graphview.StateIncomplete,
+			owed: []string{b}, folded: []string{a, b}},
+		{name: "a lasting reason", layers: []layer{{replaces: []string{a}, state: store_sqlite.ProducerStateIncomplete, reason: "the build ran no type checker's stage"}, complete(a)},
+			state: graphview.StateIncomplete},
+	} {
+		for name, copy := range map[string]chainCopier{"one-shot": c.copyChainAtOnce, "stepped": c.copyChainInline()} {
+			t.Run(tc.name+"/"+name, func(t *testing.T) {
+				base := commit.GenerationID
+				var chain []int64
+				for _, l := range tc.layers {
+					id, handle := reserve(t, base)
+					var masks []store_sqlite.FileMask
+					var files []*graph.Node // a replaced file needs a row in the layer
+					for _, p := range l.replaces {
+						files = append(files, &graph.Node{ID: p, Name: path.Base(p), Kind: graph.KindFile, FilePath: p, RepoPrefix: builderRepoPrefix, Language: "go"})
+						masks = append(masks, store_sqlite.FileMask{RepoPrefix: builderRepoPrefix, FilePath: p, Mode: store_sqlite.OwnershipReplace})
+					}
+					for _, p := range l.deletes {
+						masks = append(masks, store_sqlite.FileMask{RepoPrefix: builderRepoPrefix, FilePath: p, Mode: store_sqlite.OwnershipDelete})
+					}
+					require.NoError(t, handle.AddBatchChecked(files, nil))
+					require.NoError(t, handle.SetFileMasks(masks))
+					require.NoError(t, handle.SetProducerState(store_sqlite.ProducerCompleteness{Producer: string(graphview.CapSemantic), State: l.state, Reason: l.reason}))
+					publish(t, id)
+					chain, base = append(chain, id), id
+				}
+				state, owed := read(t, base)
+				require.Equal(t, tc.state, state, "before the fold")
+				require.Equal(t, tc.owed, owed, "before the fold")
+
+				to, _ := reserve(t, commit.GenerationID)
+				_, finish, err := copy(ctx, chain, to)
+				require.NoError(t, err)
+				publish(t, to)
+				finish(ctx, true)
+				state, owed = read(t, to)
+				require.Equal(t, tc.state, state, "after the fold")
+				require.Equal(t, tc.folded, owed, "after the fold")
+			})
+		}
+	}
+}
+
+// Real edits and follow-ups: a chain whose debt is paid still reads complete
+// and owes nothing once it is folded, by the compactor's stepped copy and by
+// the one-shot copy. A debt that is still open survives the fold, and stays
+// paid through the next fold once a follow-up has paid it.
+func TestChainFoldKeepsPaidEnrichmentPaid(t *testing.T) {
+	for _, stepped := range []bool{true, false} {
+		t.Run(fmt.Sprintf("stepped=%t", stepped), func(t *testing.T) {
+			t.Setenv("GORTEX_ENRICHMENT_FOLLOWUP", "on")
+			wasStepped, wasPaths := steppedChainFoldEnabled, dirtyChainFoldPaths
+			steppedChainFoldEnabled, dirtyChainFoldPaths = stepped, 0 // fold at any depth above one
+			t.Cleanup(func() { steppedChainFoldEnabled, dirtyChainFoldPaths = wasStepped, wasPaths })
+			f, c, _ := semanticChainFixtureProduct(t, kindParityTree())
+			c.followup.quiet, c.compaction.quiet = -1, -1
+			coordinatorReconcile(t, c)
+			ctx := t.Context()
+			edit := func(e kindParityEdit) {
+				t.Helper()
+				applyKindParityEdit(t, f.worktree, e)
+				coordinatorReconcile(t, c)
+			}
+			payDebt := func() {
+				t.Helper()
+				require.Equal(t, followupLanded, c.runEnrichmentFollowup(ctx))
+			}
+			fold := func() {
+				t.Helper()
+				route := f.route()
+				depth := len(c.dirtyChainMembers(ctx, route.DirtyGenerationID))
+				require.Greater(t, depth, 1)
+				report := c.compactDirtyChain(ctx, CheckoutCycle{
+					DirtyGenerationID: route.DirtyGenerationID, CommitGenerationID: route.CommitGenerationID, DirtyChainDepth: depth,
+				})
+				require.Equal(t, dirtyChainCompactionFlipped, report.Outcome, "%+v", report)
+				require.Len(t, c.dirtyChainMembers(ctx, f.route().DirtyGenerationID), 1)
+			}
+			edits := kindParityEdits()
+			for _, e := range edits[:2] {
+				edit(e)
+				payDebt()
+			}
+			paid := readFold(t, f, c)
+			require.Equal(t, graphview.StateComplete, paid.view.State(graphview.CapSemantic))
+			require.Empty(t, paid.owed)
+			fold()
+			require.Equal(t, paid, readFold(t, f, c), "folding a paid chain")
+
+			edit(edits[2])
+			open := readFold(t, f, c)
+			require.NotEmpty(t, open.owed[graphview.CapSemantic])
+			fold()
+			folded := readFold(t, f, c)
+			require.Equal(t, open.view, folded.view, "folding a chain with an open debt")
+			for producer, paths := range open.owed {
+				require.Subset(t, folded.owed[producer], paths, "%s", producer)
+			}
+
+			payDebt()
+			require.Equal(t, paid, readFold(t, f, c), "paying the fold's debt")
+			fold()
+			require.Equal(t, paid, readFold(t, f, c), "folding a paid fold")
+		})
+	}
+}

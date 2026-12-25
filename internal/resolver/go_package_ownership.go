@@ -29,7 +29,7 @@ type GoImportCandidate struct {
 // GoPackageOwnershipLookup is optional immutable target-view evidence supplied
 // by the indexer. It must be concurrency-safe and perform no filesystem/store
 // I/O in the parallel resolver loop. Unknown includes uncovered repositories,
-// vendor/replace ambiguity, refused manifests and incomplete inventories.
+// vendored packages, refused manifests and incomplete inventories.
 type GoPackageOwnershipLookup func(GoImportCandidate) GoPackageOwnershipResult
 
 type goImportCandidateGate struct {

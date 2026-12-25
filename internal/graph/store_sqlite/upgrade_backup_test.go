@@ -217,8 +217,9 @@ func TestPruneUpgradeBackupsRemovesOnlyExpired(t *testing.T) {
 		write("store.sqlite.bak", 30*24*time.Hour),
 		write("other.sqlite.v21.backup", 30*24*time.Hour),
 		write("store.sqlite.vX.backup", 30*24*time.Hour),
-		write("store.sqlite", 30*24*time.Hour),
+		store,
 	}
+	require.NoError(t, os.WriteFile(store, nil, 0o600)) // an empty file is an empty database
 
 	removed, err := PruneUpgradeBackups(store, UpgradeBackupRetention, now)
 	require.NoError(t, err)

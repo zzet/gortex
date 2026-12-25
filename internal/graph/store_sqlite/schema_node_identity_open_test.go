@@ -31,6 +31,7 @@ func nodeIdentityMaskV23File(t *testing.T) string {
 	if _, err := db.Exec(legacy); err != nil {
 		t.Fatal(err)
 	}
+	useTextEdges(t, db)
 	if _, err := db.Exec(`INSERT INTO generation_node_tombstones(view_gen,node_id) VALUES(7,'alpha/a::legacy'); PRAGMA user_version=23`); err != nil {
 		t.Fatal(err)
 	}

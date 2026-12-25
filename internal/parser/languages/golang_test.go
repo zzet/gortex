@@ -1,6 +1,7 @@
 package languages
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 
@@ -145,6 +146,69 @@ import (
 	assert.Contains(t, targets, "unresolved::import::fmt")
 	assert.Contains(t, targets, "unresolved::import::os")
 	assert.Contains(t, targets, "unresolved::import::github.com/me/lib")
+}
+
+// An import without an alias whose path ends in a major version is called by
+// the element before it, also in a parameter type and in an argument. The path
+// does not tell a package that is really called `v2`, so that name counts too,
+// and an import that is really called like the first one keeps it.
+func TestGoExtractor_ImportOfMajorVersion(t *testing.T) {
+	for _, tc := range []struct{ name, imports, pkg, want string }{
+		{"module root", `"github.com/caddyserver/caddy/v2"`, "caddy", "github.com/caddyserver/caddy/v2"},
+		{"go- before the name", `"github.com/redis/go-redis/v9"`, "redis", "github.com/redis/go-redis/v9"},
+		{"-go after the name", `"oras.land/oras-go/v2"`, "oras", "oras.land/oras-go/v2"},
+		{"package called v2", `"k8s.io/api/autoscaling/v2"`, "v2", "k8s.io/api/autoscaling/v2"},
+		{"after the import of that name", "\"a.io/autoscaling\"\n\"a.io/autoscaling/v2\"", "autoscaling", "a.io/autoscaling"},
+		{"before the import of that name", "\"a.io/autoscaling/v2\"\n\"a.io/autoscaling\"", "autoscaling", "a.io/autoscaling"},
+		{"before an alias of that name", "\"a.io/autoscaling/v2\"\nautoscaling \"a.io/scale\"", "autoscaling", "a.io/scale"},
+		{"own alias", `c "github.com/caddyserver/caddy/v2"`, "caddy", ""},
+		{"no major version", `"k8s.io/api/core/v1"`, "core", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			src := fmt.Sprintf("package p\n\nimport (\n%s\n)\n\nfunc F(c %s.Config) { use(%s.Load(c)) }\n", tc.imports, tc.pkg, tc.pkg)
+			load := "unresolved::*.Load"
+			if tc.want != "" {
+				load = "unresolved::extern::" + tc.want + "::Load"
+			}
+			checkGoLoad(t, src, load, tc.want)
+		})
+	}
+}
+
+// In a body, a parameter or receiver hides an import that is only assumed to
+// have its name. In the parameter list that name still means the import.
+func TestGoExtractor_ImportOfMajorVersionHidden(t *testing.T) {
+	for _, head := range []string{"F(redis redis.Config)", "(redis *Cache) F(c redis.Config)"} {
+		t.Run(head, func(t *testing.T) {
+			src := "package p\n\nimport \"github.com/redis/go-redis/v9\"\n\nfunc " + head + " { use(redis.Load()) }\n"
+			checkGoLoad(t, src, "unresolved::*.Load", "github.com/redis/go-redis/v9")
+		})
+	}
+}
+
+// checkGoLoad extracts src, which passes the result of Load to use. The call
+// and the argument must refer to load, and the type of the last parameter to
+// the import paramType.
+func checkGoLoad(t *testing.T, src, load, paramType string) {
+	t.Helper()
+	result, err := NewGoExtractor().Extract("p.go", []byte(src))
+	require.NoError(t, err)
+
+	seen := map[graph.EdgeKind]bool{}
+	for _, e := range result.Edges {
+		for _, end := range []string{e.From, e.To} {
+			if strings.HasSuffix(end, "Load") {
+				seen[e.Kind] = true
+				assert.Equal(t, load, end, e.Kind)
+			}
+		}
+	}
+	assert.True(t, seen[graph.EdgeCalls], "no call of Load")
+	assert.True(t, seen[graph.EdgeArgOf], "Load is no argument of use")
+
+	params := nodesOfKind(result.Nodes, graph.KindParam)
+	require.NotEmpty(t, params)
+	assert.Equal(t, paramType, params[len(params)-1].Meta[graph.MetaParamTypeImport])
 }
 
 func TestGoExtractor_CallSites(t *testing.T) {
@@ -922,6 +986,29 @@ type User struct{}
 
 	if _, ok := throwsFrom["x.go::NoError"]; ok {
 		t.Fatalf("NoError shouldn't have an EdgeThrows")
+	}
+}
+
+func TestGoExtractor_SpecialImportAliases(t *testing.T) {
+	result, err := NewGoExtractor().Extract("x.go", []byte(`package x
+import (
+ . "example.com/dotpkg"
+ _ "example.com/blankpkg"
+)
+func f() { dotpkg.F(); blankpkg.G() }
+`))
+	require.NoError(t, err)
+	imports := nodesOfKind(result.Nodes, graph.KindImport)
+	require.Len(t, imports, 2)
+	aliases := map[string]any{}
+	for _, n := range imports {
+		aliases[n.Name] = n.Meta["alias"]
+	}
+	assert.Equal(t, map[string]any{"dotpkg": ".", "blankpkg": "_"}, aliases)
+	calls := edgesOfKind(result.Edges, graph.EdgeCalls)
+	require.Len(t, calls, 2)
+	for _, edge := range calls {
+		assert.NotContains(t, edge.To, "extern::")
 	}
 }
 

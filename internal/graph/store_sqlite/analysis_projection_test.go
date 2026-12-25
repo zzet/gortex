@@ -67,7 +67,7 @@ func TestAnalysisProjectionStreamsScopedRowsAndHonorsEarlyStop(t *testing.T) {
 	}
 
 	assertAnalysisProjectionUsesIndex(t, store,
-		edgesLightSnapshotSQL(2, 0),
+		edgesLightSnapshotSQL(2),
 		[]any{string(graph.EdgeCalls), string(graph.EdgeReferences), int64(0)},
 		"edges_by_kind")
 	assertAnalysisProjectionUsesIndex(t, store,
@@ -81,12 +81,8 @@ func TestEdgesLightSeqUsesSelectedGenerationKindPlan(t *testing.T) {
 	for _, kinds := range [][]graph.EdgeKind{{graph.EdgeImports}, {graph.EdgeCalls, graph.EdgeReferences}} {
 		_, args := aggDedupeEdgeKinds(kinds)
 		assertAnalysisProjectionUsesIndex(t, store,
-			edgesLightSnapshotSQL(len(args), 0), append(args, int64(0)), "edges_by_kind")
+			edgesLightSnapshotSQL(len(args)), append(args, int64(0)), "edges_by_kind")
 	}
-	// Positive generations keep the original selective predicate; they must
-	// not scan matching kinds across every retained generation.
-	positive := edgesLightSnapshotSQL(1, 1)
-	require.Equal(t, `SELECT `+edgeColsLight+` FROM edges WHERE kind IN (?) AND view_gen = ?`, positive)
 }
 
 func TestEdgesLightSeqKeepsGenerationAndScalarParity(t *testing.T) {
@@ -136,7 +132,7 @@ func TestEdgesLightSeqRaisesOnCorruptScalar(t *testing.T) {
 	store := openScanFailStore(t)
 	seedScanFixture(t, store)
 	require.Len(t, drainEdges(store.EdgesLightSeq(graph.EdgeCalls)), 2)
-	_, err := store.writerDB.Exec(`UPDATE edges SET line = 'not-an-integer' WHERE from_id = 'pkg/a.go::Alpha'`)
+	_, err := store.writerDB.Exec(`UPDATE edges SET line = 'not-an-integer' WHERE from_key = (SELECT key FROM symbol_ids WHERE text = 'pkg/a.go::Alpha')`)
 	require.NoError(t, err)
 	assertStoreReadRaises(t, "EdgesLightSeq", func() {
 		drainEdges(store.EdgesLightSeq(graph.EdgeCalls))

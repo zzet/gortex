@@ -23,13 +23,16 @@ import (
 //
 // The frontier therefore re-derives, from source, every surviving file that
 // records an edge into a deleted file's nodes: the same extraction and
-// resolution a whole index runs for it. A file that is itself changed or
-// deleted in the batch is already covered.
+// resolution a whole index runs for it. That includes the files the batch
+// itself re-reads: one whose content proves inert keeps its stored rows,
+// which no longer hold the links the eviction removed.
 
 // deletionImporterFiles returns the absolute paths of the files that record an
 // edge into a node of the deleted files (repository-relative paths), minus the
-// deleted files, the files in skip (absolute), and paths no longer on disk.
-func (idx *Indexer) deletionImporterFiles(deleted []string, skip []string) []string {
+// deleted files and paths no longer on disk. The files the batch re-reads are
+// named too: the deletion has dropped their links to the gone nodes, and an
+// inert file would otherwise keep its stored rows without those links.
+func (idx *Indexer) deletionImporterFiles(deleted []string) []string {
 	if idx == nil || len(deleted) == 0 {
 		return nil
 	}
@@ -50,10 +53,6 @@ func (idx *Indexer) deletionImporterFiles(deleted []string, skip []string) []str
 	}
 	if len(ids) == 0 {
 		return nil
-	}
-	skipSet := make(map[string]struct{}, len(skip))
-	for _, path := range skip {
-		skipSet[filepath.Clean(path)] = struct{}{}
 	}
 	seen := map[string]struct{}{}
 	var out []string
@@ -78,9 +77,6 @@ func (idx *Indexer) deletionImporterFiles(deleted []string, skip []string) []str
 				continue
 			}
 			seen[abs] = struct{}{}
-			if _, covered := skipSet[abs]; covered {
-				continue
-			}
 			info, err := os.Stat(abs)
 			present := err == nil && !info.IsDir()
 			// A build that proves its reads records the answer: an importer

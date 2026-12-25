@@ -1613,14 +1613,22 @@ func (s *Server) sessionNameCandidates(ctx context.Context, reader graph.Reader,
 // public dispatcher before choosing an operation. This closes nested bypasses
 // such as options.kind=coverage while keeping the wire shape compact.
 func requestedAnalyzeKind(input map[string]any) string {
-	normalized := normalizeFacadeArguments(facadeOperationSpec{
-		Facade: "analyze", Legacy: "analyze", Effect: facadeEffectRead,
-	}, input)
-	raw, ok := normalized["kind"]
-	if !ok || raw == nil {
-		return ""
+	raw, present := input["kind"]
+	if !present {
+		containers := facadeArgumentContainers(input)
+		for i := len(containers) - 1; !present && i >= 0; i-- {
+			object, _ := containers[i].(map[string]any)
+			raw, present = object["kind"]
+		}
 	}
-	return normalizeFacadeOperation(fmt.Sprint(raw))
+	switch kind := raw.(type) {
+	case nil:
+		return ""
+	case string:
+		return normalizeFacadeOperation(kind)
+	default:
+		return normalizeFacadeOperation(fmt.Sprint(kind))
+	}
 }
 
 // facadeBespokeSelectorOperations are the operations whose selectors are
@@ -2192,6 +2200,10 @@ func facadeUnknownFieldResult(
 		data["container"] = containerName
 	}
 	message := fmt.Sprintf("unknown field %q", path)
+	if spec.Legacy == "list_checkouts" {
+		// This operation publishes its repository selector as family, not repo.
+		canonicalPath = "arguments.family"
+	}
 	switch {
 	case canonicalPath != "":
 		data["suggested_field"] = canonicalPath
@@ -2553,14 +2565,16 @@ func (s *Server) recordFacadeTelemetry(facade, operation, outcome string, elapse
 	}
 }
 
+// facadeArgumentContainers are merged in increasing order of precedence.
+func facadeArgumentContainers(input map[string]any) [6]any {
+	return [6]any{input["arguments"], input["options"], input["source"], input["context"], input["guard"], input["output"]}
+}
+
 func normalizeFacadeArguments(spec facadeOperationSpec, input map[string]any) map[string]any {
 	out := make(map[string]any)
-	mergeFacadeObject(out, input["arguments"])
-	mergeFacadeObject(out, input["options"])
-	mergeFacadeObject(out, input["source"])
-	mergeFacadeObject(out, input["context"])
-	mergeFacadeObject(out, input["guard"])
-	mergeFacadeObject(out, input["output"])
+	for _, container := range facadeArgumentContainers(input) {
+		mergeFacadeObject(out, container)
+	}
 	for key, value := range input {
 		if isFacadeEnvelopeKey(key) {
 			continue

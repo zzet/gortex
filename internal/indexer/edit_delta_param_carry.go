@@ -77,8 +77,9 @@ func argOfIntoSurvivingOwner(frontier restubFrontier, param *graph.Node, edge *g
 // argument in a file the save does not re-parse. Such an edge is re-stated for
 // its source, which says nothing about its target. A target that comes back is
 // kept, a parameter only at the same position. An argument into any other
-// parameter goes back to the owner, as in argOfIntoSurvivingOwner. Any other
-// edge is dropped, since its target is gone.
+// parameter goes back to the owner, as in argOfIntoSurvivingOwner, and a value
+// assigned to a definition that is gone to its name. Any other edge is dropped,
+// since its target is gone.
 func dataflowOffLostTargets(carried []*graph.Edge, stages []*incrementalBatchStage, frontiers []restubFrontier, evicted map[string]struct{}) []*graph.Edge {
 	type declared struct {
 		stage int
@@ -117,9 +118,22 @@ func dataflowOffLostTargets(carried []*graph.Edge, stages []*incrementalBatchSta
 			kept = append(kept, edge)
 		} else if moved := argOfIntoSurvivingOwner(frontier, target.node, edge); moved != nil {
 			kept = append(kept, moved)
+		} else if edge.Kind == graph.EdgeValueFlow {
+			kept = append(kept, valueFlowToName(edge, target.node))
 		}
 	}
 	return kept
+}
+
+// valueFlowToName returns a copy of edge that ends at the name of target, a
+// definition that is gone, in the form a parse of the assignment gives it.
+func valueFlowToName(edge *graph.Edge, target *graph.Node) *graph.Edge {
+	parked := *edge
+	parked.To = graph.UnresolvedMarker + target.Name
+	if target.Kind == graph.KindField || target.Kind == graph.KindMethod {
+		parked.To = graph.UnresolvedMarker + "*." + target.Name
+	}
+	return &parked
 }
 
 // unchangedLocalArgumentReplay uses the fresh extraction of a re-derived Go

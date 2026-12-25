@@ -50,10 +50,12 @@ func TestUntrackOfflineUnknownPathLeavesConfigUnchanged(t *testing.T) {
 	offlineUntrackFixture(t)
 	before, err := os.ReadFile(config.DefaultGlobalConfigPath())
 	require.NoError(t, err)
+	unknown := t.TempDir()
+	var output bytes.Buffer
 	cmd := &cobra.Command{}
-	cmd.SetErr(&bytes.Buffer{})
-	err = runUntrack(cmd, []string{t.TempDir()})
-	require.ErrorContains(t, err, "repository not found")
+	cmd.SetErr(&output)
+	require.NoError(t, runUntrack(cmd, []string{unknown}))
+	require.Equal(t, "[gortex] "+unknown+" is not tracked; nothing was removed\n", output.String())
 	after, err := os.ReadFile(config.DefaultGlobalConfigPath())
 	require.NoError(t, err)
 	require.Equal(t, before, after)
@@ -62,14 +64,17 @@ func TestUntrackOfflineUnknownPathLeavesConfigUnchanged(t *testing.T) {
 func TestUntrackOfflineUnresolvablePrefixLeavesConfigUnchanged(t *testing.T) {
 	_, remove := offlineUntrackFixture(t)
 	// The tracked Name is deliberately unrelated to the working directory.
-	// Offline untrack resolves this as a path, not as a configured prefix.
+	// Offline untrack resolves this as a path, not as a configured prefix. The
+	// repository is still tracked, so the refusal names the path to use.
 	t.Chdir(t.TempDir())
 	require.False(t, strings.HasSuffix(remove, string(filepath.Separator)+"remove"))
 	before, err := os.ReadFile(config.DefaultGlobalConfigPath())
 	require.NoError(t, err)
+	gc, err := config.LoadGlobal()
+	require.NoError(t, err)
 	cmd := &cobra.Command{}
 	cmd.SetErr(&bytes.Buffer{})
-	require.ErrorContains(t, runUntrack(cmd, []string{"remove"}), "repository not found")
+	require.ErrorContains(t, runUntrack(cmd, []string{"remove"}), "untrack it by its path: "+gc.FindRepoByPath(remove).Path)
 	after, err := os.ReadFile(config.DefaultGlobalConfigPath())
 	require.NoError(t, err)
 	require.Equal(t, before, after)
@@ -106,10 +111,12 @@ func TestUntrackOfflineConfigRemovalLogIsExactlyOnce(t *testing.T) {
 	require.True(t, pathkey.EqualPaths(keep, persisted.Repos[0].Path), "the event must describe an actual persisted removal")
 	before, err := os.ReadFile(config.DefaultGlobalConfigPath())
 	require.NoError(t, err)
-	for _, target := range []string{remove, t.TempDir()} {
-		var notFound error
-		stderr, _ := captureLegacyStderr(t, func() { notFound = runUntrack(cmd, []string{target}) })
-		require.ErrorContains(t, notFound, "repository not found")
+	for _, target := range []string{remove, "remove", t.TempDir()} {
+		output.Reset()
+		var repeatErr error
+		stderr, _ := captureLegacyStderr(t, func() { repeatErr = runUntrack(cmd, []string{target}) })
+		require.NoError(t, repeatErr, "nothing is left to remove")
+		require.Equal(t, "[gortex] "+target+" is not tracked; nothing was removed\n", output.String())
 		require.NotContains(t, stderr, "config: removed tracked repo", "repeat/unknown target did not remove any config entry")
 		after, err := os.ReadFile(config.DefaultGlobalConfigPath())
 		require.NoError(t, err)

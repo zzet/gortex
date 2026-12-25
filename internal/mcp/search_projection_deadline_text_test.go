@@ -48,11 +48,11 @@ func TestPendingTextSearchReadsExactDiskAfterProjectionBuildDeadline(t *testing.
 	_, err = idx.Index(root)
 	require.NoError(t, err)
 	for range 4 {
-		require.Len(t, idx.GrepText("func "+oldName+"(", 10), 1)
+		require.Len(t, idx.GrepText(t.Context(), "func "+oldName+"(", 10), 1)
 	}
 	// Establish stale cached postings independently of the registered read.
 	require.NoError(t, os.WriteFile(path, after, 0o600))
-	require.Empty(t, idx.GrepText("func "+newName+"(", 10))
+	require.Empty(t, idx.GrepText(t.Context(), "func "+newName+"(", 10))
 	require.NoError(t, os.WriteFile(path, before, 0o600))
 	server := NewServer(query.NewEngine(store), store, idx, nil, zap.NewNop(), nil, MultiRepoOptions{EditAckMode: config.EditAckLocal})
 	publication := make(chan indexer.MutationResult, 1)
@@ -160,7 +160,7 @@ func TestPendingTextSearchReadsExactDiskAfterProjectionBuildDeadline(t *testing.
 	require.Equal(t, after, physical)
 	require.NotNil(t, store.GetNode("main.go::"+oldName))
 	require.Nil(t, store.GetNode("main.go::"+newName), "neither read may depend on canonical publication")
-	require.Empty(t, idx.GrepText("func "+newName+"(", 10), "the registered read must not repair canonical trigram state as a side effect")
+	require.Empty(t, idx.GrepText(t.Context(), "func "+newName+"(", 10), "the registered read must not repair canonical trigram state as a side effect")
 	release()
 	select {
 	case <-extractor.finished:

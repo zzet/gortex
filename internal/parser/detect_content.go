@@ -118,6 +118,7 @@ var ambiguousExtensions = map[string]bool{
 	".inc":  true,
 	".m":    true,
 	".xml":  true,
+	".ts":   true,
 }
 
 // ExtensionNeedsContentProbe reports whether a file's extension maps to
@@ -185,6 +186,11 @@ func sniffAmbiguous(filePath, ext string, content []byte) (string, bool) {
 		if hasMathematicaMarkers(probe) {
 			return "mathematica", true
 		}
+	case ".ts":
+		// Qt Linguist keeps translations in XML files with this ending.
+		if hasQtTranslationMarkers(probe) {
+			return "xml", true
+		}
 	case ".xml":
 		// A MyBatis mapper / Spring beans XML routes to its specific
 		// extractor; every other .xml keeps the generic "xml" default.
@@ -210,6 +216,17 @@ func isShopifyThemeJSONPath(filePath string) bool {
 // section file. A cheap byte pre-filter; the extractor parses and validates.
 func hasShopifyTemplateMarkers(b []byte) bool {
 	return bytes.Contains(b, []byte(`"sections"`)) && bytes.Contains(b, []byte(`"type"`))
+}
+
+// qtTranslationHead matches the start of a Qt Linguist file: the XML
+// declaration, its document type or the root element. A root without
+// attributes counts only when a tag follows, because `<TS>value` is a type
+// cast in TypeScript.
+var qtTranslationHead = regexp.MustCompile(`^(?:<\?xml\s|<!DOCTYPE TS\b|<TS(?:\s+\w+="|>\s*<))`)
+
+func hasQtTranslationMarkers(b []byte) bool {
+	b = bytes.TrimPrefix(b, []byte{0xEF, 0xBB, 0xBF}) // UTF-8 BOM
+	return qtTranslationHead.Match(bytes.TrimLeft(b, " \t\r\n"))
 }
 
 // hasMyBatisMapperMarkers reports whether the content is a MyBatis mapper
