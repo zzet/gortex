@@ -685,8 +685,9 @@ presence, so stdio servers don't need a type field.
 
 **Path changed in 2026.** Current canonical path is
 `~/.codeium/mcp_config.json`. The legacy
-`~/.codeium/windsurf/mcp_config.json` is left in place unless
-`--force` is passed, which removes it as part of the migration.
+`~/.codeium/windsurf/mcp_config.json` is left in place. `--force`
+removes only the `gortex` entry from it and keeps your other servers.
+If nothing else is left, the file is moved to a `.bak-<time>` backup.
 
 ### zed
 
