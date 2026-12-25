@@ -131,7 +131,7 @@ import (
 // of an in-repository package like a fresh index instead of making it external.
 // A save gives a Python or Dart import of a standard-library or third-party
 // module the same module target and depends_on_module edge as a fresh index.
-const ResolutionSemanticsVersion = 31
+const ResolutionSemanticsVersion = 32
 
 // resolverVersionDomain versions the ENCODING below, not the contract. Two
 // fingerprints that disagree about how the preimage is rendered must not be
