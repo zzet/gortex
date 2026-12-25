@@ -5532,6 +5532,38 @@ type reindexJob struct {
 	restubRoundTrip bool
 }
 
+// rebindParkedRustCall puts a Rust call of name, bare or with a path, that a
+// reparse of its target's file has parked back on that target if the file still
+// declares it. It reports whether it did. The calling file is as it was, and Rust
+// has no overloads: another signature is still the same function.
+//
+// The call stays open if the target is gone, or if its file declares the name
+// twice for one type, in two modules say: the first declaration has the plain
+// ID then, whichever it is.
+func (r *Resolver) rebindParkedRustCall(e *graph.Edge, name string, stats *ResolveStats) bool {
+	stashed, prev := restubStash(e)
+	if !stashed || e.CrossRepo {
+		return false // the imports decide a call into another repository
+	}
+	callable := func(n *graph.Node) bool {
+		return n != nil && n.Language == "rust" && (n.Kind == graph.KindFunction || n.Kind == graph.KindMethod)
+	}
+	target := r.cachedGetNode(prev)
+	if !callable(target) || target.Name != name {
+		return false
+	}
+	owner := rustBaseTypeName(nodeReceiverType(target))
+	for _, n := range r.cachedFindNodesByNameInRepoForEdge(name, target.RepoPrefix, e) {
+		if callable(n) && n.ID != target.ID && n.FilePath == target.FilePath && rustBaseTypeName(nodeReceiverType(n)) == owner {
+			return false
+		}
+	}
+	e.To = target.ID
+	graph.RestoreRestubProvenance(e)
+	stats.Resolved++
+	return true
+}
+
 // restubPrevToKey is the edge Meta key graph.StashRestubProvenance records
 // the pre-restub target under.
 const restubPrevToKey = "restub_prev_to"
@@ -5814,7 +5846,9 @@ func (r *Resolver) resolveEdge(e *graph.Edge, stats *ResolveStats) (oldTo string
 			// segment ("new"), so it would mis-bind the call to the first
 			// same-named symbol. Leave it unresolved for the SynthRustScope
 			// pass, which reads the qualifier and binds the right owner.
-			break
+			// That pass does not see a call from an unchanged file, which
+			// the reparse of its target's file has parked.
+			r.rebindParkedRustCall(e, rustUseBindingName(rp), stats)
 		} else {
 			before := e.To
 			r.resolveFunctionCall(e, target, stats)
@@ -6607,7 +6641,9 @@ func (r *Resolver) resolveFunctionCall(e *graph.Edge, funcName string, stats *Re
 	// functions in the caller's own file, for example one per #[cfg], are an
 	// open pick like in any other language.
 	if rustBare && sameFileCount == 0 && (len(candidates) > 1 || r.rustImportedName(e.FilePath, funcName)) {
-		stats.Unresolved++
+		if !r.rebindParkedRustCall(e, funcName, stats) {
+			stats.Unresolved++
+		}
 		return
 	}
 	if sameFile != nil {
