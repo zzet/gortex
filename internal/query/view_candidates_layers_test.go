@@ -1,0 +1,281 @@
+package query
+
+import (
+	"context"
+	"fmt"
+	"path/filepath"
+	"slices"
+	"testing"
+
+	"github.com/zzet/gortex/internal/graph"
+	"github.com/zzet/gortex/internal/graph/store_sqlite"
+	"github.com/zzet/gortex/internal/graphview"
+	"github.com/zzet/gortex/internal/search"
+)
+
+// A checkout's view of a base plus two commit layers must answer a symbol
+// search exactly as a fresh single-layer index of the same tree does. Every
+// generation's rows live in one full-text table, so a hit's score means the
+// same in every layer; a merge that ranks each layer's own best hits side by
+// side instead lets a small layer's weak matches crowd out stronger ones.
+
+type layeredSymbol struct {
+	file, name, tokens string
+	line               int
+}
+
+func (s layeredSymbol) id() string { return s.file + "::" + s.name }
+
+// layeredBase is the indexed tree. The filler symbols match neither query and
+// only give the corpus its size.
+var layeredBase = []layeredSymbol{
+	{"repo/a.go", "ConfigLoader", "config loader", 3},
+	{"repo/b.go", "LoadConfig", "load config", 3},
+	{"repo/c.go", "ConfigStore", "config store", 3},
+	{"repo/d.go", "LoaderPool", "loader pool", 3},
+	{"repo/e.go", "ConfigLoaderCache", "config loader cache", 3},
+	{"repo/k.go", "Config", "config", 3},
+	{"repo/m.go", "ConfigLoaderRetry", "config loader retry", 3},
+	{"repo/n.go", "ConfigLoaderPool", "config loader pool", 3},
+}
+
+// layeredCommit is one commit layer: what its files hold afterwards and which
+// files it deletes.
+type layeredCommit struct {
+	symbols []layeredSymbol
+	deleted []string
+}
+
+// layeredCommits are the two commit layers, the second over the first.
+var layeredCommits = []layeredCommit{
+	{symbols: []layeredSymbol{
+		{"repo/c.go", "ConfigStore", "config store remote sync", 5},
+		{"repo/i.go", "RemoteConfig", "remote config", 3},
+	}},
+	{symbols: []layeredSymbol{
+		{"repo/d.go", "LoaderPool", "loader pool worker queue", 7},
+		{"repo/j.go", "ConfigLoaderV2", "config loader v2", 3},
+	}, deleted: []string{"repo/e.go"}},
+}
+
+func layeredFiller() []layeredSymbol {
+	out := make([]layeredSymbol, 0, 40)
+	for i := range 40 {
+		out = append(out, layeredSymbol{fmt.Sprintf("repo/fill%02d.go", i), fmt.Sprintf("Filler%02d", i), fmt.Sprintf("filler alpha beta %02d", i), 3})
+	}
+	return out
+}
+
+func layeredNodes(symbols []layeredSymbol) []*graph.Node {
+	files := make(map[string]bool)
+	var nodes []*graph.Node
+	for _, s := range symbols {
+		if !files[s.file] {
+			files[s.file] = true
+			nodes = append(nodes, viewFileNode(s.file))
+		}
+		nodes = append(nodes, viewSymbolNode(s.id(), s.name, s.file, s.line))
+	}
+	return nodes
+}
+
+func layeredIndex(tb testing.TB, handle *store_sqlite.Store, symbols []layeredSymbol) {
+	tb.Helper()
+	handle.AddBatch(layeredNodes(symbols), nil)
+	items := make([]graph.SymbolFTSItem, 0, len(symbols))
+	for _, s := range symbols {
+		items = append(items, graph.SymbolFTSItem{NodeID: s.id(), Tokens: s.tokens})
+	}
+	if err := handle.BatchUpsertSymbolFTS(items); err != nil {
+		tb.Fatalf("BatchUpsertSymbolFTS: %v", err)
+	}
+}
+
+// finalTree is the tree the view composes: the base with every commit's files
+// replaced and its deletions applied.
+func layeredFinalTree(base []layeredSymbol, commits []layeredCommit) []layeredSymbol {
+	byFile := make(map[string][]layeredSymbol)
+	var order []string
+	put := func(s layeredSymbol) {
+		if _, ok := byFile[s.file]; !ok {
+			order = append(order, s.file)
+		}
+		byFile[s.file] = append(byFile[s.file], s)
+	}
+	for _, s := range base {
+		put(s)
+	}
+	for _, commit := range commits {
+		replaced := make(map[string]bool)
+		for _, s := range commit.symbols {
+			if !replaced[s.file] {
+				replaced[s.file] = true
+				delete(byFile, s.file)
+			}
+			put(s)
+		}
+		for _, file := range commit.deleted {
+			delete(byFile, file)
+		}
+	}
+	var out []layeredSymbol
+	for _, file := range order {
+		out = append(out, byFile[file]...)
+	}
+	return out
+}
+
+func openLayeredStore(t testing.TB, name string) *store_sqlite.Store {
+	t.Helper()
+	store, err := store_sqlite.Open(filepath.Join(t.TempDir(), name))
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	return store
+}
+
+// newLayeredViewEngine indexes the base, publishes the commit layers over it,
+// and returns an engine reading and searching through the composed view.
+func newLayeredViewEngine(t testing.TB, base []layeredSymbol, commits []layeredCommit) *Engine {
+	t.Helper()
+	store := openLayeredStore(t, "layered.sqlite")
+	layeredIndex(t, store, base)
+
+	var reader graph.Reader = store.AtGeneration(0)
+	var layers []ViewLayerSource
+	var below int64
+	for i, commit := range commits {
+		generationID, handle, err := store.BeginPayloadGeneration(context.Background(), store_sqlite.PayloadGenerationRequest{
+			OwnerKind:        "dedicated_graph",
+			GraphID:          "graph-layered",
+			LayerID:          fmt.Sprintf("layer-layered-%d", i),
+			CheckoutID:       "wt-layered",
+			GenerationKind:   "commit",
+			BaseGenerationID: below,
+			TreeOID:          fmt.Sprintf("tree-layered-%d", i),
+			CreatedAt:        int64(1000 * (i + 1)),
+		})
+		if err != nil {
+			t.Fatalf("BeginPayloadGeneration(%d): %v", i, err)
+		}
+		layeredIndex(t, handle, commit.symbols)
+		var masks []store_sqlite.FileMask
+		seen := make(map[string]bool)
+		for _, s := range commit.symbols {
+			if !seen[s.file] {
+				seen[s.file] = true
+				masks = append(masks, store_sqlite.FileMask{RepoPrefix: viewRepo, FilePath: s.file, Mode: store_sqlite.OwnershipReplace})
+			}
+		}
+		for _, file := range commit.deleted {
+			masks = append(masks, store_sqlite.FileMask{RepoPrefix: viewRepo, FilePath: file, Mode: store_sqlite.OwnershipDelete})
+		}
+		if err := handle.SetFileMasks(masks); err != nil {
+			t.Fatalf("SetFileMasks(%d): %v", i, err)
+		}
+		if err := store.PublishPayloadGeneration(context.Background(), generationID, int64(1000*(i+1)+500)); err != nil {
+			t.Fatalf("PublishPayloadGeneration(%d): %v", i, err)
+		}
+		published := store.AtGeneration(generationID)
+		layer, err := graphview.NewGenerationLayer(published)
+		if err != nil {
+			t.Fatalf("NewGenerationLayer(%d): %v", i, err)
+		}
+		reader = graph.NewOverlaidViewWithLayer(reader, layer)
+		layers = append(layers, ViewLayerSource{Search: search.NewSymbolSearcherBackend(published), Layer: layer})
+		below = generationID
+	}
+
+	e := NewEngine(store)
+	e.SetSearch(search.NewSymbolSearcherBackend(store))
+	return e.WithViewLayers(reader, layers)
+}
+
+// newFreshEngine indexes symbols into a store of its own, as one layer.
+func newFreshEngine(t testing.TB, symbols []layeredSymbol) *Engine {
+	t.Helper()
+	store := openLayeredStore(t, "fresh.sqlite")
+	layeredIndex(t, store, symbols)
+	e := NewEngine(store)
+	e.SetSearch(search.NewSymbolSearcherBackend(store))
+	return e
+}
+
+func searchNodeIDs(e *Engine, query string, limit int) []string {
+	var ids []string
+	for _, n := range e.SearchSymbols(query, limit) {
+		ids = append(ids, n.ID)
+	}
+	return ids
+}
+
+func TestLayeredViewSearchMatchesAFreshIndex(t *testing.T) {
+	base := append(slices.Clone(layeredBase), layeredFiller()...)
+	view := newLayeredViewEngine(t, base, layeredCommits)
+	fresh := newFreshEngine(t, layeredFinalTree(base, layeredCommits))
+
+	// The exact-name query stops at limits where the substring fill takes
+	// every match: below that, the composed reader fills from the layers
+	// before the base, which is a separate lane from the full-text merge.
+	cases := []struct {
+		name, query string
+		limits      []int
+	}{
+		{"exact name", "Config", []int{5, 20}},
+		{"fuzzy name", "config loader", []int{3, 5, 20}},
+	}
+	for _, tc := range cases {
+		for _, limit := range tc.limits {
+			t.Run(fmt.Sprintf("%s/limit=%d", tc.name, limit), func(t *testing.T) {
+				want := searchNodeIDs(fresh, tc.query, limit)
+				if len(want) == 0 {
+					t.Fatalf("the fresh index answered nothing for %q", tc.query)
+				}
+				if got := searchNodeIDs(view, tc.query, limit); !slices.Equal(got, want) {
+					t.Fatalf("view of three layers answered %q with\n  %v\nwant the fresh index's\n  %v", tc.query, got, want)
+				}
+				wantCands := gatherIDs(fresh, tc.query, limit)
+				if got := gatherIDs(view, tc.query, limit); !slices.Equal(got, wantCands) {
+					t.Fatalf("view of three layers gathered %q candidates\n  %v\nwant the fresh index's\n  %v", tc.query, got, wantCands)
+				}
+			})
+		}
+	}
+}
+
+// A full merged page is not final while a corpus whose page was mostly masked
+// could still hold stronger hits below it: the base's next visible hits
+// outscore everything the small layer returned, so they must be read before
+// the page is cut.
+func TestLayeredViewSearchReadsPastAMaskedBasePage(t *testing.T) {
+	mask := graph.NewOverlayLayer()
+	mask.MarkFile("repo/hidden.go", true)
+	weak := [][]search.SearchResult{{{ID: "repo/layer.go::WeakOne", Score: 1}, {ID: "repo/layer.go::WeakTwo", Score: 0.5}}}
+	layer := &viewBatchFixtureBackend{handled: true, responses: map[int][][]search.SearchResult{2: weak, 4: weak}}
+	e := &Engine{viewLayers: []ViewLayerSource{{Search: layer, Layer: mask}}}
+
+	base := []search.SearchResult{
+		{ID: "repo/hidden.go::One", Score: 9},
+		{ID: "repo/hidden.go::Two", Score: 8},
+		{ID: "repo/visible.go::Three", Score: 7},
+		{ID: "repo/visible.go::Four", Score: 6},
+	}
+	var widths []int
+	refill := func(limit int) []search.SearchResult {
+		widths = append(widths, limit)
+		return base[:min(limit, len(base))]
+	}
+
+	got := e.viewTextCandidatesContext(context.Background(), "query", 2, base[:2], refill)
+	ids := make([]string, 0, len(got))
+	for _, hit := range got {
+		ids = append(ids, hit.ID)
+	}
+	if want := []string{"repo/visible.go::Three", "repo/visible.go::Four"}; !slices.Equal(ids, want) {
+		t.Fatalf("candidates = %v, want the base's stronger visible hits %v", ids, want)
+	}
+	if !slices.Equal(widths, []int{4}) {
+		t.Fatalf("base refill widths = %v, want [4]", widths)
+	}
+}
