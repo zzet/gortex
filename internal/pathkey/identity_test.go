@@ -16,6 +16,15 @@ func withCaseInsensitive(t *testing.T, v bool) {
 	t.Cleanup(func() { CaseInsensitivePaths = prev })
 }
 
+// withFullFoldIdentity stands in for a host whose filesystem does (APFS) or does
+// not (NTFS) treat full case-folding look-alikes as one name.
+func withFullFoldIdentity(t *testing.T, v bool) {
+	t.Helper()
+	prev := fullFoldIdentity
+	fullFoldIdentity = v
+	t.Cleanup(func() { fullFoldIdentity = prev })
+}
+
 func TestFoldPath_CaseInsensitiveLowersRemainder(t *testing.T) {
 	// With ci=true, two casings of the same path fold to one key.
 	a := foldPath("/Users/me/Documents/Project", true)
@@ -94,7 +103,7 @@ func TestFoldCase_FoldsFullCaseLookAlikes(t *testing.T) {
 }
 
 func TestFoldPath_FoldsFullCaseLookAlikes(t *testing.T) {
-	withCaseInsensitive(t, true)
+	withFullFoldIdentity(t, true)
 	for _, tc := range []struct {
 		name string
 		got  string
@@ -109,6 +118,28 @@ func TestFoldPath_FoldsFullCaseLookAlikes(t *testing.T) {
 				t.Fatalf("foldPath(%q) = %q, want %q", tc.got, got, want)
 			}
 		})
+	}
+}
+
+// "straße" and "strasse" are one folder on APFS and two on NTFS. Taking them for
+// one where they are two could untrack or serve the wrong repository.
+func TestLookAlikeFoldersAreOneOnlyWhereTheFilesystemSaysSo(t *testing.T) {
+	withCaseInsensitive(t, true)
+	const one, other = "/w/stra\u00dfe", "/w/strasse"
+	for _, full := range []bool{true, false} {
+		withFullFoldIdentity(t, full)
+		if got := EqualPaths(one, other); got != full {
+			t.Errorf("full=%v: EqualPaths = %v", full, got)
+		}
+		if got := IdentityKey(one) == IdentityKey(other); got != full {
+			t.Errorf("full=%v: IdentityKey equal = %v", full, got)
+		}
+		if got := HasPathPrefix(other+"/main.go", one); got != full {
+			t.Errorf("full=%v: HasPathPrefix = %v", full, got)
+		}
+		if !EqualPaths("/W/Caf\u00c9", "/w/cafe\u0301") {
+			t.Errorf("full=%v: case and accent spellings must stay one folder", full)
+		}
 	}
 }
 
@@ -205,8 +236,9 @@ func TestHasPathPrefix_TrailingSeparatorRoot(t *testing.T) {
 	}
 }
 
-func TestHasPathPrefix_FoldsFullCaseLookAlikes(t *testing.T) {
+func TestHasLookAlikePathPrefix(t *testing.T) {
 	withCaseInsensitive(t, true)
+	withFullFoldIdentity(t, false)
 	for _, tc := range []struct {
 		name string
 		path string
@@ -217,8 +249,8 @@ func TestHasPathPrefix_FoldsFullCaseLookAlikes(t *testing.T) {
 		{"fi config include", "/repo/.gitcon\ufb01g", "/repo/.gitconfig"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if !HasPathPrefix(tc.path, tc.root) {
-				t.Fatalf("HasPathPrefix(%q, %q) = false, want true", tc.path, tc.root)
+			if !HasLookAlikePathPrefix(tc.path, tc.root) {
+				t.Fatalf("HasLookAlikePathPrefix(%q, %q) = false, want true", tc.path, tc.root)
 			}
 		})
 	}
