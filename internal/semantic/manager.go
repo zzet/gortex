@@ -344,9 +344,9 @@ type EnrichOptions struct {
 	// provider at its next check instead of waiting for it. nil keeps the
 	// Manager lifecycle as the only parent.
 	Context context.Context
-	// terminalErrors is the checkout caller's private per-pass carrier. It
-	// outlives the public live-context partial return check until unarming.
-	terminalErrors *[]error
+	// evidence is the checkout caller's private per-pass carrier. It outlives
+	// the public live-context partial return check until unarming.
+	evidence *checkoutPassEvidence
 }
 
 // defaultEnrichmentAdmissionFloor balances two measured failure modes:
@@ -466,12 +466,11 @@ func (m *Manager) EnrichAll(g graph.Store, roots map[string]string, opts EnrichO
 	// Optional provider failures remain partial, as before. A canceled
 	// working-copy checkout must also retain their actual terminal identity:
 	// its caller may authorize an owned retry only for pure cancellation.
-	var terminalErrors []error
-	var checkoutErrors *[]error
+	var evidence *checkoutPassEvidence
 	if opts.CheckoutScope != nil && !opts.CommittedTreeOnly && opts.Context != nil {
-		checkoutErrors = opts.terminalErrors
-		if checkoutErrors == nil {
-			checkoutErrors = &terminalErrors
+		evidence = opts.evidence
+		if evidence == nil {
+			evidence = &checkoutPassEvidence{}
 		}
 	}
 
@@ -514,7 +513,7 @@ func (m *Manager) EnrichAll(g graph.Store, roots map[string]string, opts EnrichO
 		}
 
 		ranProviders[provider] = struct{}{}
-		results = m.runEnrichForProvider(g, roots, lang, provider, nodeCounts, opts, checkoutErrors, results, partial)
+		results = m.runEnrichForProvider(g, roots, lang, provider, nodeCounts, opts, evidence, results, partial)
 	}
 
 	// Router-backed LSP providers: arbitrate by priority per language
@@ -618,7 +617,7 @@ func (m *Manager) EnrichAll(g graph.Store, roots map[string]string, opts EnrichO
 					if len(langs) == 0 {
 						return
 					}
-					results = m.runEnrichOneScoped(g, repoName, repoRoot, langs[0], provider, nodeCounts[repoName], opts.RepoState[repoName], opts.ApplyGate, opts.CheckoutScope, opts.Context, checkoutErrors, results, partial)
+					results = m.runEnrichOneScoped(g, repoName, repoRoot, langs[0], provider, nodeCounts[repoName], opts.RepoState[repoName], opts.ApplyGate, opts.CheckoutScope, opts.Context, evidence, results, partial)
 				}()
 			}
 		}
@@ -641,11 +640,11 @@ func (m *Manager) EnrichAll(g graph.Store, roots map[string]string, opts EnrichO
 		if gateOnPresence && !anyLangPresent(langs, present) {
 			continue
 		}
-		results = m.runEnrichForProvider(g, roots, langs[0], p, nodeCounts, opts, checkoutErrors, results, partial)
+		results = m.runEnrichForProvider(g, roots, langs[0], p, nodeCounts, opts, evidence, results, partial)
 	}
 
-	if checkoutErrors != nil && opts.Context.Err() != nil && len(*checkoutErrors) > 0 {
-		return results, partial, errors.Join(append([]error{opts.Context.Err()}, (*checkoutErrors)...)...)
+	if evidence != nil && opts.Context.Err() != nil && len(evidence.terminalErrors) > 0 {
+		return results, partial, errors.Join(append([]error{opts.Context.Err()}, evidence.terminalErrors...)...)
 	}
 	return results, partial, nil
 }
@@ -813,9 +812,9 @@ func (m *Manager) configPriorityFor(name string) (int, bool) {
 // repo root and appends the results. Extracted so EnrichAll can share
 // the logging + lastResults bookkeeping between eager and Router-backed
 // providers.
-func (m *Manager) runEnrichForProvider(g graph.Store, roots map[string]string, lang string, provider Provider, nodeCounts map[string]int, opts EnrichOptions, terminalErrors *[]error, results []*EnrichResult, partial map[string]bool) []*EnrichResult {
+func (m *Manager) runEnrichForProvider(g graph.Store, roots map[string]string, lang string, provider Provider, nodeCounts map[string]int, opts EnrichOptions, evidence *checkoutPassEvidence, results []*EnrichResult, partial map[string]bool) []*EnrichResult {
 	for _, repoName := range sortedRootNames(roots, nodeCounts) {
-		results = m.runEnrichOneScoped(g, repoName, roots[repoName], lang, provider, nodeCounts[repoName], opts.RepoState[repoName], opts.ApplyGate, opts.CheckoutScope, opts.Context, terminalErrors, results, partial)
+		results = m.runEnrichOneScoped(g, repoName, roots[repoName], lang, provider, nodeCounts[repoName], opts.RepoState[repoName], opts.ApplyGate, opts.CheckoutScope, opts.Context, evidence, results, partial)
 	}
 	return results
 }
@@ -1195,7 +1194,7 @@ func (m *Manager) runEnrichOne(g graph.Store, repoName, repoRoot, lang string, p
 // runEnrichOneScoped is runEnrichOne for a pass that may carry a checkout
 // compiler scope. A nil scope leaves the pass context exactly as
 // runEnrichOne builds it.
-func (m *Manager) runEnrichOneScoped(g graph.Store, repoName, repoRoot, lang string, provider Provider, nodeCount int, rs RepoEnrichState, applyGate <-chan struct{}, checkoutScope *CheckoutCompilerScope, parent context.Context, terminalErrors *[]error, results []*EnrichResult, partial map[string]bool) []*EnrichResult {
+func (m *Manager) runEnrichOneScoped(g graph.Store, repoName, repoRoot, lang string, provider Provider, nodeCount int, rs RepoEnrichState, applyGate <-chan struct{}, checkoutScope *CheckoutCompilerScope, parent context.Context, evidence *checkoutPassEvidence, results []*EnrichResult, partial map[string]bool) []*EnrichResult {
 	if !m.beginPass() {
 		partial[repoName] = true
 		m.setEnrichStatus(repoName, provider.Name(), lang, EnrichStateAbandoned, 0, nil,
@@ -1445,12 +1444,12 @@ func (m *Manager) runEnrichOneScoped(g graph.Store, repoName, repoRoot, lang str
 			err = oc.err
 		}
 	}
-	if terminalErrors != nil && err != nil {
-		// Only an observed terminal outcome, after the mandatory receive,
-		// enters this call-local proof. A still-running writer proves nothing.
-		*terminalErrors = append(*terminalErrors, err)
-	}
+	// Only an observed terminal outcome, after the mandatory receive, enters
+	// this call-local proof. A still-running writer proves nothing.
+	evidence.noteTerminalError(err)
 	if abandoned {
+		// Whatever the provider returned in the end was discarded.
+		evidence.noteEnd(ctx, provider, nil, errors.Join(ctx.Err(), err))
 		m.setEnrichStatus(repoName, provider.Name(), lang, EnrichStateAbandoned, d, nil,
 			abandonDetail+"; provider stopped and its terminal result was discarded")
 		return results
@@ -1461,6 +1460,7 @@ func (m *Manager) runEnrichOneScoped(g graph.Store, repoName, repoRoot, lang str
 	if result != nil && result.BudgetSeconds > 0 {
 		d = time.Duration(result.BudgetSeconds * float64(time.Second))
 	}
+	evidence.noteEnd(ctx, provider, result, err)
 	if err != nil {
 		m.logger.Warn("semantic enrichment failed",
 			zap.String("provider", provider.Name()),

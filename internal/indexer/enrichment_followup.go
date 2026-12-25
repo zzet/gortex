@@ -32,10 +32,15 @@ import (
 // Nothing about the debt is stored beyond those producer rows and the
 // generations' file masks: derivedDebt reads it off the routed chain
 // bottom-up, so a restart, an undo, a fold and a HEAD move follow from the
-// one rule. A view counts a deferred layer satisfied when a complete layer
-// above it covers its paths (graphview.followupSatisfied). A fold drops the
-// rows of the layers that are satisfied within it; it has one row for all its
-// paths, so a debt still open on one of them becomes a debt on all of them.
+// one rule. A view counts a deferred or failed layer satisfied when complete
+// layers above it cover its paths (graphview.followupSatisfied). A fold drops
+// the rows of the layers that are satisfied within it; it has one row for all
+// its paths, so a debt still open on one of them becomes a debt on all of them.
+//
+// An edit that enriches in its own build owes the same debt when its Go pass
+// was cut short (unfinishedGoPassReason). It then schedules a follow-up even
+// with GORTEX_ENRICHMENT_FOLLOWUP off, and the checkout's edits defer their
+// enrichment until that debt is paid.
 //
 // No edit waits for a follow-up: the follow-up takes the build lane at
 // background priority and yields to the checkout's foreground work
@@ -88,6 +93,12 @@ var errCloneProjectionIntegrity = errors.New("clone projection integrity check f
 
 const cloneProjectionRetryDelay = time.Minute
 
+// errFollowupRefused ends a follow-up that has nothing to publish: the
+// workspace cap refused its Go pass, no other language's pass ran and no clone
+// rows were owed. Its generation would only lengthen the chain; the debt stands
+// for the follow-up of the next edit.
+var errFollowupRefused = errors.New("the workspace cap refused the follow-up's Go pass")
+
 // enrichmentFollowup is a coordinator's follow-up schedule, not its debt.
 type enrichmentFollowup struct {
 	mu      sync.Mutex
@@ -108,8 +119,10 @@ type enrichmentFollowup struct {
 	// contractDemandAt records owned attempt deferral for this checkout,
 	// separately from byte movement. It lasts until a follow-up pays its debt.
 	contractDemandAt time.Time
-	// recoveredDebt is restored from persisted deferred producer rows when
-	// a route is reused after restart, without inventing a cancellation cause.
+	// recoveredDebt is set when a build that ran its enrichment still owes it
+	// (noteOwedEnrichment), and restored from persisted deferred producer rows
+	// when a route is reused after restart, without inventing a cancellation
+	// cause.
 	recoveredDebt bool
 
 	// quiet is a test seam: the quiet interval (<0: none, 0: the default).
@@ -121,7 +134,7 @@ type enrichmentFollowup struct {
 
 // EnrichmentFollowupStats counts what the follow-ups of one checkout did.
 type EnrichmentFollowupStats struct {
-	Started, Landed, Canceled, HeadMoved, NotNeeded, Failed int
+	Started, Landed, Canceled, HeadMoved, NotNeeded, Refused, Failed int
 	// LastPaths is how many paths the last landed follow-up enriched.
 	LastPaths int
 }
@@ -148,7 +161,8 @@ type derivedDebtLayer struct {
 // derivedDebt is the debt of a routed chain, per producer, bottom-up:
 //
 //	debt[p] = debt[p] − deleted(g)   always (a removed file owes nothing)
-//	debt[p] = debt[p] − covered(g)   when g records p complete
+//	debt[p] = debt[p] − covered(g)   when g records p complete, or failed in a
+//	                                 way a retry would repeat
 //	debt[p] = debt[p] ∪ covered(g)   when g records p incomplete with the token
 //	debt[p] unchanged                otherwise (no row, or incomplete for good)
 //
@@ -169,7 +183,8 @@ func derivedDebt(layers []derivedDebtLayer) map[graphview.CapabilityID]DerivedDe
 				continue
 			}
 			switch {
-			case row.State == store_sqlite.ProducerStateComplete:
+			case row.State == store_sqlite.ProducerStateComplete,
+				row.State == store_sqlite.ProducerStateIncomplete && row.Reason == graphview.ReasonGoTypecheckFailed:
 				for _, p := range g.covered {
 					delete(owed, p)
 				}
@@ -328,10 +343,16 @@ func (c *CheckoutCoordinator) recoverEnrichmentDebt(ctx context.Context) {
 		return
 	}
 	if debt, _, err := c.PendingDerived(ctx); err == nil && len(debt) > 0 {
-		c.followup.mu.Lock()
-		c.followup.recoveredDebt = true
-		c.followup.mu.Unlock()
+		c.noteOwedEnrichment()
 	}
+}
+
+// noteOwedEnrichment records that the checkout owes a follow-up although no
+// setting or movement defers its enrichment.
+func (c *CheckoutCoordinator) noteOwedEnrichment() {
+	c.followup.mu.Lock()
+	c.followup.recoveredDebt = true
+	c.followup.mu.Unlock()
 }
 
 func (c *CheckoutCoordinator) resumeEnrichmentAfterCycle(ctx context.Context, out CheckoutCycle) {
@@ -501,6 +522,7 @@ const (
 	followupNotNeeded  EnrichmentFollowupOutcome = "not_needed"
 	followupCanceled   EnrichmentFollowupOutcome = "canceled"
 	followupHeadMoved  EnrichmentFollowupOutcome = "head_moved"
+	followupRefused    EnrichmentFollowupOutcome = "refused"
 	followupFailed     EnrichmentFollowupOutcome = "failed"
 	followupBackingOff EnrichmentFollowupOutcome = "backing_off"
 )
@@ -644,6 +666,9 @@ func (c *CheckoutCoordinator) runEnrichmentFollowupBuild(ctx context.Context, st
 		if ctx.Err() != nil {
 			return c.noteFollowup(followupCanceled, top, len(paths), started, nil)
 		}
+		if errors.Is(err, errFollowupRefused) {
+			return c.noteFollowup(followupRefused, top, len(paths), started, nil)
+		}
 		return c.noteFollowup(followupFailed, top, len(paths), started, err)
 	}
 	if !c.installEnrichmentFollowup(ctx, top, built) {
@@ -683,6 +708,8 @@ func (c *CheckoutCoordinator) noteFollowup(outcome EnrichmentFollowupOutcome, to
 		s.HeadMoved++
 	case followupNotNeeded:
 		s.NotNeeded++
+	case followupRefused:
+		s.Refused++
 	case followupFailed:
 		s.Failed++
 		if errors.Is(err, errCloneProjectionIntegrity) {
