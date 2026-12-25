@@ -1196,6 +1196,15 @@ const (
 // it and the read paths (find_usages, verify_change) that surface it.
 const MetaReturnUsage = "return_usage"
 
+// MetaReceiverResults is the edge Meta key a type analysis stamps on a call
+// whose receiver it typed through the declared result of in-repo callables
+// (`s.next().start()`, `make().start()`): a map from each such callable's node
+// ID to the return_type it declared at the time. The call's target holds only
+// while every one of them still declares that type, so a build that reuses the
+// edge without running the analysis again checks it (the commit layer's
+// builderSemanticEdgeBelow).
+const MetaReceiverResults = "receiver_results"
+
 // ReturnUsageOf returns the extractor-stamped return-usage label of a
 // call edge, or "" when the edge carries none (non-call edges, call
 // shapes the classifier could not place).

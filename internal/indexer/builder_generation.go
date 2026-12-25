@@ -2180,9 +2180,10 @@ type builderPathPayload struct {
 	contentBody map[string]struct{}
 	edges       []*graph.Edge
 	// survivors are the identities the generation still holds in a changed
-	// path. A provider edge below that reaches one of them is still about a
-	// symbol this tree has; see builderSemanticEdgeBelow.
-	survivors map[string]struct{}
+	// path, with the generation's row for each. A provider edge below that
+	// reaches one of them is still about a symbol this tree has; see
+	// builderSemanticEdgeBelow.
+	survivors map[string]*graph.Node
 	// rederived are the languages a semantic provider of this build already
 	// ran over before the separation (providerRederivedLanguages). See
 	// providerBelowApplies.
@@ -3109,23 +3110,60 @@ func builderEdgeEquivalent(carried, base *graph.Edge) bool {
 // tree. A changed signature that makes the compiler bind the call elsewhere —
 // a new overload, a new return type — is detected only where a provider of
 // this build re-checked the file (providerBelowApplies); in any other language
-// that edge stays the base's until the change is indexed as a base.
-func builderSemanticEdgeBelow(base *graph.Edge, changed, survivors map[string]struct{}) bool {
+// that edge stays the base's until the change is indexed as a base. The one
+// exception is a call whose receiver the provider typed through the result of
+// a callable it named (builderReceiverResultsHold).
+func builderSemanticEdgeBelow(base *graph.Edge, changed map[string]struct{}, survivors map[string]*graph.Node) bool {
 	if base == nil || base.Meta == nil {
 		return false
 	}
 	if source, _ := base.Meta["semantic_source"].(string); source == "" {
 		return false
 	}
-	return !builderIDGoneFromChange(base.From, changed, survivors) && !builderIDGoneFromChange(base.To, changed, survivors)
+	return !builderIDGoneFromChange(base.From, changed, survivors) && !builderIDGoneFromChange(base.To, changed, survivors) &&
+		builderReceiverResultsHold(base, changed, survivors)
+}
+
+// builderReceiverResultsHold reports whether every callable whose declared
+// result typed a provider call's receiver (graph.MetaReceiverResults) still
+// declares that result in this generation.
+//
+// `s.next().start()` binds start on whatever next returns. Neither end of the
+// edge moves when the change gives next another result type, so the endpoint
+// check alone carried the old target into a file that calls next and did not
+// change. A callable outside the change, or one the change kept with the same
+// result (an edited body or parameter), leaves the call where it was; one the
+// change removed or re-typed leaves it to a provider that runs again.
+//
+// A surviving callable with no return_type says nothing about its result: the
+// layer re-reads a changed file without the type analysis, and a result only
+// that analysis stamps (a PHP `@return Engine` doc comment) is absent there
+// although it did not change. Only a different declared result counts.
+func builderReceiverResultsHold(base *graph.Edge, changed map[string]struct{}, survivors map[string]*graph.Node) bool {
+	through, _ := base.Meta[graph.MetaReceiverResults].(map[string]any)
+	for id, declared := range through {
+		if builderIDGoneFromChange(id, changed, survivors) {
+			return false
+		}
+		node := survivors[id]
+		if node == nil {
+			continue
+		}
+		current, _ := node.Meta["return_type"].(string)
+		if was, _ := declared.(string); current != "" && current != was {
+			return false
+		}
+	}
+	return true
 }
 
 // builderEdgeEquivalentBelow reports whether a carried edge is the AST-tier
 // spelling of an edge a semantic provider confirmed in the layer below: the
 // same relation at the same place, differing only in what confirmation
 // rewrites — origin, confidence, its label, the tier, and the provenance keys
-// confirmation adds to the metadata (semantic_source, confirmed_from_origin).
-func builderEdgeEquivalentBelow(carried, base *graph.Edge, changed, survivors map[string]struct{}) bool {
+// confirmation adds to the metadata (semantic_source, confirmed_from_origin,
+// receiver_results).
+func builderEdgeEquivalentBelow(carried, base *graph.Edge, changed map[string]struct{}, survivors map[string]*graph.Node) bool {
 	if carried == nil || !builderSemanticEdgeBelow(base, changed, survivors) {
 		return false
 	}
@@ -3142,7 +3180,7 @@ func builderEdgeEquivalentBelow(carried, base *graph.Edge, changed, survivors ma
 // remaining entries without copying either map or treating a missing key as nil.
 func builderSameNonSemanticMeta(left, right map[string]any) bool {
 	provenance := func(key string) bool {
-		return key == "semantic_source" || key == "confirmed_from_origin"
+		return key == "semantic_source" || key == "confirmed_from_origin" || key == graph.MetaReceiverResults
 	}
 	for key, value := range left {
 		if provenance(key) {
@@ -3163,7 +3201,7 @@ func builderSameNonSemanticMeta(left, right map[string]any) bool {
 // builderIDGoneFromChange reports whether a node identity lives in a path of
 // the change set and the generation no longer holds it. An identity is spelled
 // "<graph path>::<symbol>".
-func builderIDGoneFromChange(id string, changed, survivors map[string]struct{}) bool {
+func builderIDGoneFromChange(id string, changed map[string]struct{}, survivors map[string]*graph.Node) bool {
 	if len(changed) == 0 {
 		return false
 	}
@@ -3179,15 +3217,15 @@ func builderIDGoneFromChange(id string, changed, survivors map[string]struct{}) 
 }
 
 // builderChangeSurvivors collects the identities a corpus holds in the
-// changed paths.
-func builderChangeSurvivors(nodes []*graph.Node, changed map[string]struct{}) map[string]struct{} {
-	survivors := make(map[string]struct{})
+// changed paths, each with the corpus's row for it.
+func builderChangeSurvivors(nodes []*graph.Node, changed map[string]struct{}) map[string]*graph.Node {
+	survivors := make(map[string]*graph.Node)
 	for _, node := range nodes {
 		if node == nil || node.ID == "" {
 			continue
 		}
 		if _, touched := changed[node.FilePath]; touched {
-			survivors[node.ID] = struct{}{}
+			survivors[node.ID] = node
 		}
 	}
 	return survivors
