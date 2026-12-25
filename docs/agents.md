@@ -672,6 +672,18 @@ Lifecycle hooks and read-only graph subagents live in the external
 omp plugin install github:gortexhq/ohmypi
 ```
 
+In OMP's `bash` tool, run `mcp-gortex <command> --help` for arguments,
+for example `mcp-gortex explore --help`. To send the full argument object:
+
+```bash
+mcp-gortex explore -j '{"operation":"task","task":"Trace the configuration loader"}'
+```
+
+In JavaScript `eval`, the equivalent is
+`await gortex.explore({operation:"task",task:"Trace the configuration loader"})`
+(see `help://eval/gortex`). If your version lists individual MCP tools instead,
+use those names directly. MCP tool identifiers are not shell commands.
+
 ### opencode
 
 The MCP config is written to a root `opencode.json` (or merged into an
