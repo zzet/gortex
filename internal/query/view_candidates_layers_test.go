@@ -196,8 +196,10 @@ func newLayeredViewEngine(t testing.TB, base []layeredSymbol, commits []layeredC
 		below = generationID
 	}
 
+	// The indexed corpus is wrapped as the indexer wraps it, so the view's
+	// score merge has to see through both wrappers to the store.
 	e := NewEngine(store)
-	e.SetSearch(search.NewSymbolSearcherBackend(store))
+	e.SetSearch(search.NewSwappable(search.NewHybrid(search.NewSymbolSearcherBackend(store), search.NewVector(8), nil)))
 	return e.WithViewLayers(reader, layers)
 }
 
