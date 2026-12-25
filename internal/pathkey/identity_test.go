@@ -112,6 +112,26 @@ func TestFoldPath_FoldsFullCaseLookAlikes(t *testing.T) {
 	}
 }
 
+// Stored indexes are sorted by IdentityKeyForCase, so its keys must not change
+// when the in-memory comparison folds more spellings.
+func TestIdentityKeyForCase_KeepsStoredIndexOrder(t *testing.T) {
+	for _, tc := range []struct {
+		path   string
+		folded bool
+		want   string
+	}{
+		{"/Repo/" + cafeNFD, true, "/repo/" + cafeNFC},
+		{"/Repo/" + cafeNFD, false, "/Repo/" + cafeNFC},
+		{"/Repo/con\ufb01g", true, "/repo/con\ufb01g"},
+		{"/Repo/\u00dftra\u017fse", true, "/repo/\u00dftra\u017fse"},
+		{"c:/Repo/./A", true, "C:/repo/a"},
+	} {
+		if got := IdentityKeyForCase(filepath.FromSlash(tc.path), tc.folded); got != filepath.FromSlash(tc.want) {
+			t.Errorf("IdentityKeyForCase(%q, %v) = %q, want %q", tc.path, tc.folded, got, tc.want)
+		}
+	}
+}
+
 func TestEqualPaths_CaseVariants(t *testing.T) {
 	withCaseInsensitive(t, true)
 	if !EqualPaths("/Users/me/Documents/Project", "/Users/me/documents/project") {

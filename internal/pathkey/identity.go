@@ -103,11 +103,22 @@ func IdentityKey(p string) string {
 	return foldPath(p, CaseInsensitivePaths)
 }
 
-// IdentityKeyForCase is IdentityKey with a fixed case policy. Persisted SQL
-// index collations use it so changing the host comparison policy selects a
+// IdentityKeyForCase is the path key of the persisted SQL index collations,
+// with a fixed case policy, so changing the host comparison policy selects a
 // different index instead of changing the ordering of an existing index.
+//
+// Its result is part of the store format: databases hold indexes sorted by it,
+// and SQLite treats an index whose order no longer matches as corrupt. It
+// therefore keeps NFC plus simple lower-casing and does not follow foldPath to
+// full case folding. Changing it needs a migration that rebuilds the indexes.
 func IdentityKeyForCase(p string, caseInsensitive bool) string {
-	return foldPath(p, caseInsensitive)
+	p = Normalize(filepath.Clean(p))
+	vl := volumeNameLen(p)
+	rest := p[vl:]
+	if caseInsensitive {
+		rest = strings.ToLower(rest)
+	}
+	return strings.ToUpper(p[:vl]) + rest
 }
 
 // HasPathPrefix reports whether path is root itself or lies beneath it,
