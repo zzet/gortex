@@ -125,6 +125,8 @@ import (
 // foo_test), confirming unique own-package calls as ast_resolved.
 // A relative Python import binds to its file also on a save and in a repository
 // with a prefix.
+// A Python call to a module function declared with `@overload` stubs binds to
+// the one implementation in that file.
 const ResolutionSemanticsVersion = 31
 
 // resolverVersionDomain versions the ENCODING below, not the contract. Two
