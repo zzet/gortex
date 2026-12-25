@@ -107,7 +107,7 @@ func detectGoSQLCall(callExpr *sitter.Node, method string, src []byte) ([]sql.Ta
 // recognised; everything else falls through to the generic
 // dialect, matching the spec's "best-effort, default-off" stance
 // for SQL extraction. Entries match by exact path or by prefix
-// (the imports map carries the literal import path so a `pgx/v5`
+// (the imports list carries the literal import path so a `pgx/v5`
 // suffix still resolves to postgres via prefix-stripped lookup).
 var goSQLDriverDialects = map[string]string{
 	// Postgres
@@ -130,12 +130,12 @@ var goSQLDriverDialects = map[string]string{
 }
 
 // inferGoSQLDialect picks the most likely SQL dialect for a Go
-// file given its import map. Returns "generic" when no driver
+// file given its import paths. Returns "generic" when no driver
 // import is recognised. Multiple drivers in one file is rare in
 // practice; when it happens we pick the first match in iteration
 // order — agents can disambiguate via the import edges if the
 // dialect tag matters and is wrong.
-func inferGoSQLDialect(imports map[string]string) string {
+func inferGoSQLDialect(imports []string) string {
 	for _, path := range imports {
 		if dialect, ok := goSQLDriverDialects[path]; ok {
 			return dialect

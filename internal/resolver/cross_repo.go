@@ -2500,7 +2500,7 @@ func (cr *CrossRepoResolver) resolveFunctionCall(e *graph.Edge, funcName string,
 			stats.Unresolved++
 			return
 		}
-		if packageReachable(c) && bareGoNameMeans(e, funcName, c) {
+		if packageReachable(c) && cr.bareGoNameMeans(e, funcName, c) {
 			e.To = c.ID
 			stats.Resolved++
 			return
@@ -2516,7 +2516,7 @@ func (cr *CrossRepoResolver) resolveFunctionCall(e *graph.Edge, funcName string,
 	//       cross-workspace requires a declared cross_workspace_deps
 	//       entry covering the workspace pair.
 	for _, c := range candidates {
-		if c.Kind != graph.KindFunction && c.Kind != graph.KindMethod || !bareGoNameMeans(e, funcName, c) {
+		if c.Kind != graph.KindFunction && c.Kind != graph.KindMethod || !cr.bareGoNameMeans(e, funcName, c) {
 			continue
 		}
 		if packageReachable != nil && !packageReachable(c) {
@@ -2539,6 +2539,36 @@ func (cr *CrossRepoResolver) resolveFunctionCall(e *graph.Edge, funcName string,
 	}
 
 	stats.Unresolved++
+}
+
+func (cr *CrossRepoResolver) goPackageForNode(n *graph.Node) string {
+	if pkg := nodeGoPackage(n); pkg != "" {
+		return pkg
+	}
+	if n != nil && n.FilePath != "" && n.FilePath != n.ID {
+		return nodeGoPackage(cr.cachedGetNode(n.FilePath))
+	}
+	return ""
+}
+
+func (cr *CrossRepoResolver) goPackageForEdge(e *graph.Edge) string {
+	if e == nil {
+		return ""
+	}
+	if pkg := nodeGoPackage(cr.cachedGetNode(e.From)); pkg != "" {
+		return pkg
+	}
+	if e.FilePath != "" && e.FilePath != e.From {
+		return nodeGoPackage(cr.cachedGetNode(e.FilePath))
+	}
+	return ""
+}
+
+func (cr *CrossRepoResolver) bareGoNameMeans(e *graph.Edge, name string, n *graph.Node) bool {
+	if n.Kind != graph.KindFunction && n.Kind != graph.KindMethod || !strings.HasSuffix(e.FilePath, ".go") || !isGoIdentifier(name) {
+		return true
+	}
+	return bareGoNameMeansInPackage(e, name, n, cr.goPackageForEdge(e), cr.goPackageForNode(n), nil)
 }
 
 func (cr *CrossRepoResolver) resolveImport(e *graph.Edge, importPath string, stats *CrossRepoStats) {

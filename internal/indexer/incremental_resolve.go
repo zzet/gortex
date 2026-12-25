@@ -179,6 +179,11 @@ func recordReuseEdge(reuse map[reuseKey]*reuseVal, e *graph.Edge, target *graph.
 	var semMeta map[string]any
 	if includeSemanticMeta {
 		semMeta = reuseSemanticMeta(e)
+	} else if strings.HasSuffix(e.FilePath, ".go") && (e.Meta["go_selector"] != nil || e.Meta["go_import"] != nil) {
+		semMeta = reuseSemanticMeta(e)
+		for _, key := range reuseSemanticMetaKeys {
+			delete(semMeta, key)
+		}
 	}
 	k := reuseKey{from: e.From, kind: e.Kind, recv: edgeReceiverType(e), qualifier: edgeBindingQualifier(e).reuseKey(), name: target.Name}
 	if !reusableResolvedEdge(e) {
@@ -338,10 +343,22 @@ func lookupReuseVal(reuse map[reuseKey]*reuseVal, e *graph.Edge) *reuseVal {
 		return nil
 	}
 	v := reuse[reuseKey{from: e.From, kind: e.Kind, recv: recv, qualifier: edgeBindingQualifier(e).reuseKey(), name: name}]
-	if v != nil && otherGoForm(e, v.target) {
+	if v != nil && (otherGoForm(e, v.target) || goReuseFormMismatch(e, v)) {
 		return nil
 	}
 	return v
+}
+
+// goReuseFormMismatch keeps a bare Go call from stealing a same-caller
+// package-qualified binding (which carries go_selector or go_import).
+func goReuseFormMismatch(e *graph.Edge, v *reuseVal) bool {
+	if !strings.HasSuffix(e.FilePath, ".go") || len(v.semanticMeta) == 0 {
+		return false
+	}
+	if strings.ContainsAny(graph.UnresolvedName(e.To), ".:") {
+		return false
+	}
+	return v.semanticMeta["go_selector"] != nil || v.semanticMeta["go_import"] != nil
 }
 
 // otherGoForm reports a pending Go reference that is written in a form which
@@ -356,7 +373,15 @@ func otherGoForm(e *graph.Edge, target *graph.Node) bool {
 	name := graph.UnresolvedName(e.To)
 	switch target.Kind {
 	case graph.KindFunction:
-		return strings.HasPrefix(name, "*.") && path.Dir(target.FilePath) == path.Dir(e.FilePath)
+		if strings.HasPrefix(name, "*.") && path.Dir(target.FilePath) == path.Dir(e.FilePath) {
+			return true
+		}
+		if strings.HasPrefix(name, "extern::") {
+			if pkg, _ := target.Meta[graph.MetaGoPackage].(string); strings.HasSuffix(target.FilePath, "_test.go") && strings.HasSuffix(pkg, "_test") {
+				return true
+			}
+		}
+		return false
 	case graph.KindLocal, graph.KindParam, graph.KindBuiltin:
 		return strings.HasPrefix(name, "*.")
 	case graph.KindMethod, graph.KindField:
@@ -455,8 +480,9 @@ func captureIncrementalState(g graph.Store, graphPath string) (reuse map[reuseKe
 			if tgt == nil || tgt.Name == "" {
 				continue
 			}
-			// Neither indexFile nor the metadata refresh strips confirmation
-			// provenance, so it is not captured here.
+			// Keep importer-owned markers even though this path does not
+			// carry semantic confirmation. A bare Go call must not inherit
+			// the previous selector's target.
 			recordReuseEdge(reuse, e, tgt, false)
 		}
 	}

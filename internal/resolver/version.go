@@ -121,6 +121,8 @@ import (
 // project.
 // A Go selector used as a value binds only to a declaration of its own package or
 // of one the file imports, and other repositories don't decide what is unique.
+// Bare Go calls distinguish same-folder package clauses (such as foo and
+// foo_test), confirming unique own-package calls as ast_resolved.
 const ResolutionSemanticsVersion = 31
 
 // resolverVersionDomain versions the ENCODING below, not the contract. Two
