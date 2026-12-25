@@ -1562,7 +1562,9 @@ func (idx *Indexer) commitStructuralIncrementalBatch(
 
 	var bindingCallers []string
 	var changedDeltas []jsModuleDelta
+	var priorNodes []*graph.Node
 	for _, stage := range stages {
+		priorNodes = append(priorNodes, stage.priorNodes...)
 		bindingCallers = append(bindingCallers, stage.bindingCallers...)
 		if delta := stage.jsModuleExportDelta(); !delta.empty() {
 			changedDeltas = append(changedDeltas, delta)
@@ -1581,6 +1583,7 @@ func (idx *Indexer) commitStructuralIncrementalBatch(
 		priorForwarders = collectPriorJSForwardersFromView(nil, stages, view)
 	}
 	bindingCallers = append(bindingCallers, idx.parkModuleDependents(changedDeltas, priorForwarders, markerBatch)...)
+	bindingCallers = append(bindingCallers, idx.parkShadowedGoCalls(priorNodes, nodes, markerBatch)...)
 	idx.rebindParkedCalls(bindingCallers, markerBatch)
 	sameRepoRenamed := filterSameRepoPaths(idx.repoPrefix, renamedCallers)
 	var rebound []string

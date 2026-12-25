@@ -805,6 +805,12 @@ func (w *closureWalk) collectIntroduced(
 	if w.err != nil {
 		return semantic
 	}
+	if len(refs.goDecls) > 0 {
+		w.collectShadowedReferrers(addedGoMethods(w.baseSeedNodes(), refs.goDecls), dependents)
+		if w.err != nil {
+			return semantic
+		}
+	}
 
 	names := make([]string, 0, len(refs.names))
 	for name := range refs.names {
@@ -906,13 +912,11 @@ func (w *closureWalk) placeQualified(
 	out map[string]struct{},
 ) {
 	var module string
-	if len(qualified) > 0 && w.req.Target != nil {
-		data, _, err := readSourceFile(w.req.Target, "go.mod")
-		if err != nil && !errors.Is(err, source.ErrNotInSource) {
-			w.err = err
+	if len(qualified) > 0 {
+		module = w.goModule(".")
+		if w.err != nil {
 			return
 		}
-		module = modfile.ModulePath(data)
 	}
 	specs := make([]string, 0, len(qualified))
 	for spec := range qualified {
@@ -945,6 +949,20 @@ func (w *closureWalk) placeQualified(
 			}
 		}
 	}
+}
+
+// goModule returns the module path of the go.mod in a directory of the target,
+// or "".
+func (w *closureWalk) goModule(dir string) string {
+	if w.req.Target == nil {
+		return ""
+	}
+	data, _, err := readSourceFile(w.req.Target, path.Join(dir, "go.mod"))
+	if err != nil && !errors.Is(err, source.ErrNotInSource) {
+		w.err = err
+		return ""
+	}
+	return modfile.ModulePath(data)
 }
 
 // closureDirNamedBySpec mirrors resolveExtern's same-repository directory
@@ -1163,6 +1181,43 @@ func (w *closureWalk) collectPlaceholderReferrers(defines map[string]struct{}, o
 				out[graphPath] = struct{}{}
 			}
 		}
+	}
+}
+
+// baseSeedNodes returns the nodes the base layer holds for the change set.
+func (w *closureWalk) baseSeedNodes() []*graph.Node {
+	var nodes []*graph.Node
+	for _, file := range w.req.Base.GetFileNodesByPaths(sortedStringKeys(w.seeds)) {
+		nodes = append(nodes, file...)
+	}
+	return nodes
+}
+
+// collectShadowedReferrers offers the base files whose references move to a
+// method the change adds to a type that had it from an embedded one. The base
+// binds them to the embedded method, so they park on no placeholder.
+func (w *closureWalk) collectShadowedReferrers(added map[goMethodKey]struct{}, out map[string]struct{}) {
+	if len(added) == 0 {
+		return
+	}
+	ctx := w.ctx
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	search := goShadowSearch{
+		ctx: ctx, g: w.req.Base, repo: w.req.RepoPrefix,
+		module: w.goModule,
+		reread: true,
+	}
+	refs, err := search.references(added)
+	if err != nil {
+		w.err = err
+	}
+	if w.err != nil {
+		return
+	}
+	for _, ref := range refs {
+		out[ref.edge.FilePath] = struct{}{}
 	}
 }
 
@@ -1475,6 +1530,8 @@ type closureRefs struct {
 	names   map[string]struct{}
 	imports map[string]map[string]struct{}
 	defines map[string]struct{}
+	// goDecls are the Go types and methods among the definitions.
+	goDecls []*graph.Node
 	// qualified is, per import specifier, the symbol names reached through it
 	// (`extern::<specifier>::<name>` placeholders).
 	qualified map[string]map[string]struct{}
@@ -1531,6 +1588,9 @@ func (r *closureRefs) collect(result *parser.ExtractionResult) {
 		}
 		if node.Name != "" && graph.IsReferenceableSymbol(node.Kind) {
 			r.defines[node.Name] = struct{}{}
+		}
+		if _, ok := goMethodKeyOf(node); ok {
+			r.goDecls = append(r.goDecls, node)
 		}
 		if node.Kind != graph.KindImport {
 			continue

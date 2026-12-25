@@ -13,6 +13,8 @@ import (
 //
 //   - the files whose references park on a placeholder of a name the change
 //     defines (the sparse closure walk's introduced-name arm);
+//   - the files whose references move to a method the change adds to a type
+//     that had it from an embedded one (collectShadowedReferrers);
 //   - the importers of a changed file that introduces an importable name — a
 //     caller written against a function the edit adds, bound until now to the
 //     package's external placeholder (the walk's reverse arm, restricted to
@@ -23,7 +25,7 @@ import (
 // its file, but a whole index derives the file's type-resolved facts against
 // the new declaration, and the go/types pass enriches only what the
 // generation carries. A body or comment edit defines no new name, so it has no
-// such dependent. Both arms are bounded by the walk's cap.
+// such dependent. All arms are bounded by the walk's cap.
 //
 // The reverse dependents of a declaration whose shape changed (the callers of
 // a function whose signature changed) are deliberately not re-derived: the
@@ -31,21 +33,22 @@ import (
 // recorded at it (an inferred implements edge of a type in the file is lost),
 // so re-deriving those callers costs rows the incoming leg keeps.
 //
-// Both arms need a name the change introduces, and the pass has already
+// All arms need a name the change introduces, and the pass has already
 // written the changed files' rows: current reads them. When nothing was
 // deleted, the introduced names come from those rows (a referenceable
 // (kind, name) a changed file now defines that its rows below lacked) and
 // nothing is parsed: no name, no dependent; otherwise the placeholder arm is
-// asked for exactly those names and the importer arm for the files among
-// them that introduce an importable one (introducesNothingImportable). A
-// deletion runs the closure walk as before (walked reports it).
+// asked for exactly those names, the shadowed-method arm for the Go methods
+// among them, and the importer arm for the files among them that introduce an
+// importable one (introducesNothingImportable). A deletion runs the closure
+// walk as before (walked reports it).
 func (b *SparseGenerationBuilder) editDeltaDependents(ctx context.Context, req BuildRequest, plan buildPlan, current graph.Reader) (dependents []string, walked bool, err error) {
 	if current == nil || len(plan.deleted) > 0 {
 		out, err := b.editDeltaDependentsWalk(ctx, req, plan)
 		return out, true, err
 	}
-	names, importable := editDeltaIntroducedNames(req, plan, current)
-	if len(names) == 0 {
+	names, importable, goMethods := editDeltaIntroducedNames(req, plan, current)
+	if len(names) == 0 && len(goMethods) == 0 {
 		if editDeltaDependentsCheck != nil {
 			walked, err := b.editDeltaDependentsWalk(ctx, req, plan)
 			editDeltaDependentsCheck(nil, walked, err)
@@ -67,6 +70,9 @@ func (b *SparseGenerationBuilder) editDeltaDependents(ctx context.Context, req B
 	}
 	found := make(map[string]struct{})
 	walk.collectPlaceholderReferrers(names, found)
+	if walk.err == nil {
+		walk.collectShadowedReferrers(goMethods, found)
+	}
 	if walk.err != nil {
 		return nil, false, walk.err
 	}
@@ -95,11 +101,12 @@ var editDeltaDependentsCheck func(rows, walked []string, err error)
 // referenceable symbol keys (stableSymbolKey) the pass's rows (current) carry
 // and its rows in the view below do not. It returns their names and the
 // graph paths of the files that introduce an importable one. It parses
-// nothing.
-func editDeltaIntroducedNames(req BuildRequest, plan buildPlan, current graph.Reader) (names map[string]struct{}, importable []string) {
+// nothing. goMethods are the Go methods among them, which a type may declare
+// under a name its file already had.
+func editDeltaIntroducedNames(req BuildRequest, plan buildPlan, current graph.Reader) (names map[string]struct{}, importable []string, goMethods map[goMethodKey]struct{}) {
 	names = map[string]struct{}{}
 	if len(plan.indexed) == 0 {
-		return names, nil
+		return names, nil, nil
 	}
 	paths := make([]string, 0, len(plan.indexed))
 	for _, rel := range plan.indexed {
@@ -107,13 +114,17 @@ func editDeltaIntroducedNames(req BuildRequest, plan buildPlan, current graph.Re
 	}
 	sort.Strings(paths)
 	below := req.Base.GetFileNodesByPaths(paths)
+	var priorNodes, currentNodes []*graph.Node
 	for i, graphPath := range paths {
 		before := make(map[string]symbolShape, len(below[graphPath]))
 		for _, node := range semanticShapeNodes(below[graphPath]) {
 			before[stableSymbolKey(node)] = symbolShape{}
 		}
 		after := make(map[string]symbolShape)
-		for _, node := range semanticShapeNodes(current.GetFileNodes(graphPath)) {
+		nodes := semanticShapeNodes(current.GetFileNodes(graphPath))
+		priorNodes = append(priorNodes, below[graphPath]...)
+		currentNodes = append(currentNodes, nodes...)
+		for _, node := range nodes {
 			key := stableSymbolKey(node)
 			after[key] = symbolShape{}
 			if _, existed := before[key]; !existed {
@@ -125,11 +136,11 @@ func editDeltaIntroducedNames(req BuildRequest, plan buildPlan, current graph.Re
 			importable = append(importable, graphPath)
 		}
 	}
-	return names, importable
+	return names, importable, addedGoMethods(priorNodes, currentNodes)
 }
 
 // editDeltaDependentsWalk is the closure walk behind editDeltaDependents: it
-// extracts the changed files again and places both arms.
+// extracts the changed files again and places all arms.
 func (b *SparseGenerationBuilder) editDeltaDependentsWalk(ctx context.Context, req BuildRequest, plan buildPlan) ([]string, error) {
 	present := make(map[string]struct{}, len(plan.indexed))
 	for _, rel := range plan.indexed {
