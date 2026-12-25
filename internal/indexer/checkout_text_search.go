@@ -11,6 +11,8 @@ import (
 	"sort"
 	"time"
 
+	"go.uber.org/zap"
+
 	"github.com/zzet/gortex/internal/gitcmd"
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
 	"github.com/zzet/gortex/internal/graphview"
@@ -1109,7 +1111,12 @@ func (c *CheckoutCoordinator) textCorpus(ctx context.Context, route store_sqlite
 			}
 			if found && validGitOID(row.LowerViewFingerprint) {
 				if err := c.recoverTextPaths(ctx, row, &commit); err != nil {
-					return textCorpusSet{}, err
+					if ctx.Err() != nil {
+						return textCorpusSet{}, err
+					}
+					// Best effort: the search still covers every other file.
+					c.logger.Warn("checkout text search: files the main checkout has lost are left out",
+						zap.String("checkout", c.checkoutID), zap.Error(err))
 				}
 			}
 			if parentID, err := c.borrowedCommitParentID(ctx, row, found); err != nil {

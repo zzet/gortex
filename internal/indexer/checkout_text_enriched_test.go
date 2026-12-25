@@ -83,3 +83,20 @@ func TestTextSearchKeepsFilesLostByTheMainCheckout(t *testing.T) {
 	builderGit(t, f.worktree, "commit", "-m", "unrelated worktree commit")
 	check(c)
 }
+
+// Recovering lost files is a best effort: when their tree can't be read, the
+// search still covers the rest. A cancelled search still ends.
+func TestTextSearchGoesOnWhenLostFilesCannotBeListed(t *testing.T) {
+	f := newUnpublishedCommittedBaseFixture(t)
+	require.NoError(t, os.Remove(filepath.Join(f.primary, "island.go")))
+	builderIndex(t, f.store, f.primary)
+	c := f.coordinator(t, CheckoutCoordinatorConfig{})
+	coordinatorReconcile(t, c)
+
+	tree := builderGit(t, f.primary, "rev-parse", "HEAD^{tree}")
+	require.NoError(t, os.Remove(filepath.Join(f.primary, ".git", "objects", tree[:2], tree[2:])))
+
+	l := &CheckoutLifecycle{coordinators: map[string]*CheckoutCoordinator{f.checkoutID: c}}
+	require.Empty(t, firstLookFound(t, l, f.checkoutID, "func Island"))
+	require.Equal(t, []string{"oldname.go"}, firstLookFound(t, l, f.checkoutID, "func Renamed"))
+}
