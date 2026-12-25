@@ -306,6 +306,10 @@ func (idx *Indexer) sourceSearchMatcher(patterns []string) *excludes.Matcher {
 	compiled := idx.compileExcludeMatcher(patterns, includes)
 	idx.excludeMu.Lock()
 	defer idx.excludeMu.Unlock()
+	if !sameImmutableExcludeSnapshot(idx.config.Include, includes) {
+		// The include list changed while compiling: keep any newer entry.
+		return compiled
+	}
 	idx.sourceSearchPatterns = patterns
 	idx.sourceSearchIncludes = includes
 	idx.sourceSearchCompiled = compiled

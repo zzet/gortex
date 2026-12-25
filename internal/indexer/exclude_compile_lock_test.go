@@ -86,12 +86,13 @@ func TestSourceSearchMatcherChangedDuringCompile(t *testing.T) {
 		newer = idx.sourceSearchMatcher(patterns)
 	})
 	require.True(t, newer.IncludesRel("vendor/keep.go"))
-	finish() // the older compile now stores its entry after the newer one
+	finish() // the older compile finishes after the newer one was stored
 	m := idx.sourceSearchMatcher(patterns)
 	require.True(t, m.IncludesRel("vendor/keep.go"),
 		"a compile that began before the change must not be reused after it")
+	require.Same(t, newer, m, "the late compile must not replace the newer entry")
 	require.Same(t, m, idx.sourceSearchMatcher(patterns),
-		"the matcher compiled after a late overwrite must be cached again")
+		"the newer matcher must stay cached")
 }
 
 func TestSourceSearchMatcherConcurrentUse(t *testing.T) {
