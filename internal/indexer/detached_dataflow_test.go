@@ -322,3 +322,97 @@ func TestWorkingTreeLayersReplaceDataflowEdgesBetweenOtherFiles(t *testing.T) {
 		replayRemoveFile(o, "a/use.go"),
 	})
 }
+
+func extensionOnlySources(lines int, declared bool) map[string]string {
+	swift, cpp := "import Foundation\n", "#include \"base.hpp\"\n\ntemplate<class T> struct Foo {};\n"
+	pad := strings.Repeat("\n", lines)
+	if declared {
+		swift += pad + "extension Int: P {}\n"
+		cpp += pad + "template<> struct Foo<int> : Base {};\n"
+	}
+	return map[string]string{"a/ext.swift": swift, "a/spec.cpp": cpp}
+}
+
+func allEdgeRows(r graph.Reader) []string {
+	var rows []string
+	for _, e := range r.AllEdges() {
+		if e != nil {
+			rows = append(rows, builderRenderEdge(e))
+		}
+	}
+	slices.Sort(rows)
+	return rows
+}
+
+func TestSavesReplaceLinksOfTypesAFileOnlyExtends(t *testing.T) {
+	paths := []string{"a/ext.swift", "a/spec.cpp"}
+	steps := []struct {
+		name     string
+		lines    int
+		declared bool
+		suffix   string
+		fallback bool
+	}{
+		{name: "unchanged", declared: true, fallback: true},
+		{name: "edited below", declared: true, suffix: "\n// below\n"},
+		{name: "moved", lines: 1, declared: true},
+		{name: "moved, fallback", lines: 2, declared: true, fallback: true},
+		{name: "removed"},
+		{name: "restored", declared: true},
+		{name: "removed, fallback", fallback: true},
+	}
+	builderIsolateGit(t)
+	dir := builderTempDir(t, "repo")
+	tree := extensionOnlySources(0, true)
+	tree["a/p.swift"] = "protocol P {}\n"
+	tree["a/base.hpp"] = "struct Base {};\n"
+	builderWriteTree(t, dir, tree)
+	store := builderOpenStore(t, "saves")
+	idx := New(store, builderRegistry(), config.Default().Index, zap.NewNop())
+	defer idx.Close()
+	idx.SetRepoPrefix(builderRepoPrefix)
+	idx.SetWorkspaceID(builderRepoPrefix)
+	idx.SetProjectID(builderRepoPrefix)
+	if _, err := idx.Index(dir); err != nil {
+		t.Fatal(err)
+	}
+	for _, source := range []string{"a/ext.swift::Int", "a/spec.cpp::Foo<int>"} {
+		id := builderGraphPath(builderRepoPrefix, source)
+		if store.GetNode(id) != nil || len(store.GetOutEdges(id)) == 0 {
+			t.Errorf("the fixture has no link from a source with no symbol %s:\n  %s", id, strings.Join(allEdgeRows(store), "\n  "))
+		}
+	}
+	for _, step := range steps {
+		sources := extensionOnlySources(step.lines, step.declared)
+		for _, path := range paths {
+			if err := os.WriteFile(filepath.Join(dir, filepath.FromSlash(path)), []byte(sources[path]+step.suffix), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if step.fallback {
+			for _, path := range paths {
+				if err := idx.indexFile(filepath.Join(dir, filepath.FromSlash(path)), true); err != nil {
+					t.Fatalf("%s: %v", step.name, err)
+				}
+			}
+		} else if _, err := idx.IncrementalReindexPaths(dir, paths); err != nil {
+			t.Fatalf("%s: %v", step.name, err)
+		}
+		clean := builderOpenStore(t, "clean")
+		builderIndex(t, clean, dir)
+		if served, whole := allEdgeRows(store), allEdgeRows(clean); !slices.Equal(served, whole) {
+			t.Errorf("%s: links differ from a whole index\nonly served:\n  %s\nonly whole index:\n  %s", step.name,
+				strings.Join(rowsMissingFrom(served, whole), "\n  "), strings.Join(rowsMissingFrom(whole, served), "\n  "))
+		}
+	}
+}
+
+func rowsMissingFrom(rows, other []string) []string {
+	var out []string
+	for _, row := range rows {
+		if !slices.Contains(other, row) {
+			out = append(out, row)
+		}
+	}
+	return out
+}
