@@ -5,7 +5,6 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
-	"runtime"
 	"sort"
 	"strings"
 	"testing"
@@ -23,15 +22,13 @@ func TestEmitPluginBundle_Layout(t *testing.T) {
 	}
 
 	// The emitter should write exactly: 1 plugin.json + 1 README +
-	// 1 LICENSE + 1 .mcp.json + N skills + N sub-agents + 1 hooks.json
-	// + 1 hook handler script. No commands/: plugin skills are already
-	// slash commands.
+	// 1 LICENSE + 1 .mcp.json + N skills + N sub-agents + 1 hooks.json.
+	// No commands/: plugin skills are already slash commands.
 	wantPaths := []string{
 		".claude-plugin/plugin.json",
 		".mcp.json",
 		"LICENSE",
 		"README.md",
-		"hooks-handlers/gortex-hook.sh",
 		"hooks/hooks.json",
 	}
 	for _, id := range sortedKeys(GlobalSkills) {
@@ -177,9 +174,9 @@ func TestEmitPluginBundle_HooksShape(t *testing.T) {
 		t.Fatalf("hooks.json: missing top-level 'hooks' object: %v", doc)
 	}
 
-	// All six lifecycle/tool event kinds must be present; each must reference the
-	// hooks-handlers script via ${CLAUDE_PLUGIN_ROOT}.
-	for _, event := range []string{"PreToolUse", "UserPromptSubmit", "SubagentStart", "SubagentStop", "Stop", "SessionStart"} {
+	// Every event must start gortex in exec form: with args set Claude Code
+	// uses no shell, so the hooks don't need bash on Windows.
+	for _, event := range []string{"PreToolUse", "PostToolUse", "UserPromptSubmit", "SubagentStart", "SubagentStop", "Stop", "SessionStart"} {
 		entries, ok := hooks[event].([]any)
 		if !ok || len(entries) == 0 {
 			t.Errorf("hooks.json: event %s missing or empty", event)
@@ -192,12 +189,12 @@ func TestEmitPluginBundle_HooksShape(t *testing.T) {
 			continue
 		}
 		first := inner[0].(map[string]any)
-		cmd, _ := first["command"].(string)
-		if !strings.Contains(cmd, "${CLAUDE_PLUGIN_ROOT}") {
-			t.Errorf("hooks.json: %s command does not reference ${CLAUDE_PLUGIN_ROOT}: %q", event, cmd)
+		if got := first["command"]; got != "gortex" {
+			t.Errorf("hooks.json: %s command = %v, want gortex", event, got)
 		}
-		if !strings.Contains(cmd, "gortex-hook.sh") {
-			t.Errorf("hooks.json: %s command does not invoke gortex-hook.sh: %q", event, cmd)
+		args, ok := first["args"].([]any)
+		if !ok || len(args) != 1 || args[0] != "hook" {
+			t.Errorf("hooks.json: %s args = %v, want [hook]", event, first["args"])
 		}
 	}
 
@@ -221,30 +218,6 @@ func TestEmitPluginBundle_HooksShape(t *testing.T) {
 		if !strings.Contains(postMatcher, want) {
 			t.Errorf("hooks.json: PostToolUse matcher %q missing %q", postMatcher, want)
 		}
-	}
-}
-
-func TestEmitPluginBundle_HookHandlerExecBit(t *testing.T) {
-	dir := t.TempDir()
-	if _, err := EmitPluginBundle(PluginBundleSpec{
-		TargetDir: dir,
-		Version:   "0.18.2",
-	}); err != nil {
-		t.Fatal(err)
-	}
-
-	info, err := os.Stat(filepath.Join(dir, "hooks-handlers", "gortex-hook.sh"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if runtime.GOOS == "windows" {
-		// NTFS carries no POSIX permission bits: os.Chmod there only
-		// toggles the read-only attribute and every file reports 0666.
-		// The bundle still has to be emitted, which the Stat above pins.
-		return
-	}
-	if info.Mode()&0o111 == 0 {
-		t.Errorf("hooks-handlers/gortex-hook.sh should be executable (mode=%v)", info.Mode())
 	}
 }
 

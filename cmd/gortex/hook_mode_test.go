@@ -69,7 +69,8 @@ func TestInstalledDenyHookIgnoresHookModeEnv(t *testing.T) {
 		t.Fatalf("installed deny hook: mode = %q, warning = %q; want default posture", mode, warning)
 	}
 
-	t.Setenv(hookPluginEnv, "1")
+	// Claude Code exports this to hooks that come from a plugin.
+	t.Setenv("CLAUDE_PLUGIN_ROOT", "/plugins/gortex")
 	mode, _ = resolveHookMode(hookMode, hookCmd.Flags().Changed("mode"), os.Getenv(hookPluginEnv) != "", os.Getenv(hookModeEnv), hookAgent)
 	if mode != "enrich" {
 		t.Fatalf("plugin hook: mode = %q, want enrich", mode)

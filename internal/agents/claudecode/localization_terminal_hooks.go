@@ -211,6 +211,11 @@ func hookGroupInvokesGortex(group map[string]any) bool {
 			continue
 		}
 		command, _ := entry["command"].(string)
+		// The plugin's hooks are in exec form: "hook" is in args.
+		args, _ := entry["args"].([]any)
+		for _, arg := range args {
+			command += fmt.Sprintf(" %v", arg)
+		}
 		if handlerInvokesGortex(command) {
 			return true
 		}

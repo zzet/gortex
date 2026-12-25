@@ -101,12 +101,13 @@ var hookCmd = &cobra.Command{
 // to pick one.
 const hookModeEnv = "GORTEX_HOOK_MODE"
 
-// hookPluginEnv is set by the plugin's hook wrapper script. GORTEX_HOOK_MODE
-// is only read when it is present, so hook commands written by
-// `gortex install` keep the posture they were installed with: the default
+// hookPluginEnv is set by Claude Code for hooks that come from a plugin.
+// GORTEX_HOOK_MODE is only read when it is present, so hook commands written
+// by `gortex install` keep the posture they were installed with: the default
 // deny posture is written as a bare `gortex hook`, which must not pick up a
-// GORTEX_HOOK_MODE left in the host environment.
-const hookPluginEnv = "GORTEX_HOOK_PLUGIN"
+// GORTEX_HOOK_MODE left in the host environment. A flag in the plugin's hooks.json would do the same job, but a
+// gortex binary older than the plugin would reject it and fail every hook.
+const hookPluginEnv = "CLAUDE_PLUGIN_ROOT"
 
 // resolveHookMode returns the posture `gortex hook` runs with. An explicit
 // `--mode` always wins, and GORTEX_HOOK_MODE is only consulted for the plugin
