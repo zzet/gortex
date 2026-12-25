@@ -100,6 +100,59 @@ func TestSaveReusesFnValueStillPassedDirectly(t *testing.T) {
 	require.Equal(t, 1, usages())
 }
 
+// The type check links `res.StatusCode` to the field of net/http. A save brings
+// the placeholder back, and must not link it to the repository's only method of
+// that name. A function used as a value is still found again.
+func TestSaveLinksNoFieldUseToAMethodOfTheSameName(t *testing.T) {
+	const (
+		serve = "package p\n\nimport (\n\t\"net/http\"\n\n\t\"example.com/p/sub\"\n)\n\n" +
+			"func Good(res *http.Response) bool {\n\treturn res.StatusCode < 300\n}\n\n" +
+			"func Keep() {\n\tfn := sub.Shared\n\tfn()\n}\n"
+		field  = "ext::go:net/http::Response.StatusCode"
+		method = "limit.go::Limit.StatusCode"
+		shared = "sub/sub.go::Shared"
+	)
+	for door, save := range map[string]func(idx *Indexer, path string) error{
+		"reindex_paths": func(idx *Indexer, path string) error {
+			_, err := idx.IncrementalReindexPaths(filepath.Dir(path), []string{path})
+			return err
+		},
+		"index_file": func(idx *Indexer, path string) error { return idx.IndexFile(path) },
+	} {
+		t.Run(door, func(t *testing.T) {
+			root := t.TempDir()
+			path := filepath.Join(root, "serve.go")
+			writeFile(t, filepath.Join(root, "go.mod"), "module example.com/p\n\ngo 1.22\n")
+			writeFile(t, filepath.Join(root, "limit.go"), "package p\n\ntype Limit struct{}\n\nfunc (Limit) StatusCode() int { return 413 }\n")
+			writeFileMk(t, filepath.Join(root, "sub", "sub.go"), "package sub\n\nfunc Shared() {}\n")
+			writeFile(t, path, serve)
+			idx, store := newSQLiteIndexer(t)
+			idx.SetSemanticManager(goTypesManager(t))
+			_, err := idx.Index(root)
+			require.NoError(t, err)
+			references := func(from string) []string {
+				var out []string
+				for _, edge := range store.GetOutEdges(from) {
+					if edge.Kind == graph.EdgeReferences {
+						out = append(out, edge.To)
+					}
+				}
+				return out
+			}
+			require.Contains(t, references("serve.go::Good"), field)
+			require.NotContains(t, references("serve.go::Good"), method)
+			require.Contains(t, references("serve.go::Keep"), shared)
+
+			for _, body := range []string{serve + "\n// saved\n", "// saved again\n" + serve} {
+				writeFile(t, path, body)
+				require.NoError(t, save(idx, path))
+				require.NotContains(t, references("serve.go::Good"), method)
+				require.Contains(t, references("serve.go::Keep"), shared)
+			}
+		})
+	}
+}
+
 func fnValueSQLiteMultiIndexer(t *testing.T, root string) (*MultiIndexer, graph.Store) {
 	t.Helper()
 	cfg := &config.GlobalConfig{Repos: []config.RepoEntry{{Name: "repo", Path: root}}}
