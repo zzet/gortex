@@ -170,7 +170,8 @@ func TestSelectionReverseImportsTestsRacePlatformsAndReplaceBridge(t *testing.T)
 		}
 	}
 	// mcp and rest on Linux and Windows; the change is not macOS-sensitive.
-	if len(m.Matrix.Include) != 4 || len(macOSRows(m)) != 0 {
+	// Two mcp shards and rest, on Linux and Windows.
+	if len(m.Matrix.Include) != 6 || len(macOSRows(m)) != 0 {
 		t.Fatalf("matrix = %v", m.Matrix)
 	}
 	if f.read("go.mod") != original {
@@ -463,7 +464,7 @@ func TestSelectionTestOwnersNeverBlockProductionPropagation(t *testing.T) {
 		if got := m.Packages[target]; !slices.Equal(got, want) {
 			t.Fatalf("%s: multiple test owners %v, want %v", target, got, want)
 		}
-		for _, partition := range []string{"indexer:1/2", "indexer:2/2"} {
+		for _, partition := range []string{"indexer:1/4", "indexer:2/4", "indexer:3/4", "indexer:4/4"} {
 			if !slices.Contains(m.Matrix.Include, MatrixRow{target, partition}) {
 				t.Fatalf("missing %s %s: %v", target, partition, m.Matrix.Include)
 			}

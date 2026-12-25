@@ -163,13 +163,13 @@ jobs:
         with:
           name: affected-coverage-${{ strategy.job-index }}
           path: coverage.out
-      # Only main saves, once a day per OS, from the mcp job: it compiles the
-      # most test code on every OS. Pull requests restore and never save, so
+      # Only main saves, once a day per OS, from the (first) mcp job: it compiles
+      # the most test code on every OS. Pull requests restore and never save, so
       # their entries cannot evict main's.
       - name: Save the test build cache
         if: >-
           !cancelled() && steps.test.outcome != 'skipped' && steps.restore-test-cache.outputs.cache-hit != 'true' &&
-          env.CI_CACHE_WRITE == 'true' && matrix.partition == 'mcp'
+          env.CI_CACHE_WRITE == 'true' && (matrix.partition == 'mcp' || matrix.partition == 'mcp:1/2')
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: *go-cache-paths
