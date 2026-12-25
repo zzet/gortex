@@ -39,7 +39,9 @@ This affects you only if you use the daemon's HTTP address (`--http-addr`,
   client. `gortex daemon status` shows the path, or why the file was refused.
 - Set `GORTEX_DAEMON_HTTP_TOKEN` yourself in a container that starts with a
   fresh home directory, and where the config directory does not keep private
-  file modes.
+  file modes or gets them changed at a later mount. The installed service does
+  not see that variable; [The HTTP token](../SECURITY.md#the-http-token) says
+  what to do there.
 - If you already set `GORTEX_DAEMON_HTTP_TOKEN` or `--http-auth-token` and
   send it, nothing changes.
 - The web UI needs the token as `NEXT_PUBLIC_GORTEX_TOKEN`. Its live updates

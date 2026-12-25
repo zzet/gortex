@@ -443,9 +443,16 @@ replace the token, delete the file and restart the daemon.
 
 The daemon refuses the file when it is empty or a link, when its mode lets other
 users access it (macOS and Linux), when its location does not keep file modes,
-and when there is no home directory to put it in. `/mcp` and `/v1` then answer
-401 to every request, `gortex daemon status` and the log say why, and the unix
-socket keeps working. Where the file cannot work, set `GORTEX_DAEMON_HTTP_TOKEN`.
+and when there is no home directory to put it in. A volume that changes modes
+when it is mounted again accepts the file at first and has it refused at a later
+start. `/mcp` and `/v1` then answer 401 to every request, `gortex daemon status`
+and the log say why, and the unix socket keeps working.
+
+Delete a refused file and run `gortex daemon restart`. Where the file cannot
+work, set `GORTEX_DAEMON_HTTP_TOKEN`. The installed service does not see a
+variable set in your shell: there, set `XDG_CONFIG_HOME` to a directory that
+keeps private file modes, move your settings files to `$XDG_CONFIG_HOME/gortex`
+and run `gortex daemon install-service` again, which records that location.
 
 What the token does not do:
 

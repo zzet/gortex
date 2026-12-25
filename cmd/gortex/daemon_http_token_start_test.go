@@ -66,7 +66,8 @@ func TestDaemonStartWithHTTPTokenFile(t *testing.T) {
 			require.NoError(t, listener.Close())
 
 			ctx, cancel := context.WithTimeout(t.Context(), 90*time.Second)
-			child := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestHTTPTokenDaemonHelper$", "-test.count=1")
+			// Its own time limit ends the child when this process is killed.
+			child := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestHTTPTokenDaemonHelper$", "-test.count=1", "-test.timeout=2m")
 			child.Env = append(os.Environ(), "GORTEX_TEST_HTTP_TOKEN_ROOT="+root, "GORTEX_TEST_HTTP_TOKEN_ADDR="+addr, "GORTEX_TELEMETRY=0")
 			child.WaitDelay = 5 * time.Second
 			var output bytes.Buffer

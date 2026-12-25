@@ -174,7 +174,7 @@ func writeHTTPToken(f *os.File, token string) error {
 		return err
 	}
 	if !privateHTTPTokenMode(info.Mode()) {
-		return fmt.Errorf("this location does not keep the file private (mode %04o); set GORTEX_DAEMON_HTTP_TOKEN instead", info.Mode().Perm())
+		return fmt.Errorf("this location does not keep the file private (mode %04o); set GORTEX_DAEMON_HTTP_TOKEN instead (for the installed service, see \"The HTTP token\" in SECURITY.md)", info.Mode().Perm())
 	}
 	_, err = f.WriteString(token + "\n")
 	return err
