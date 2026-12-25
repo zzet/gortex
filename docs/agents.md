@@ -333,6 +333,15 @@ the one older releases wrote (PreCompact hooks of your own are kept). The
 `gortex hook` handler still accepts the event from an install that has not
 been refreshed; it records telemetry and deliberately emits nothing.
 
+PostToolUse also runs after a native `Edit`, `Write` or `MultiEdit`, in every
+hook mode. When the edit changed how many arguments a Go function or method
+takes, it names the calls in the same repository that no longer match, for
+example `Greet now takes 2 arguments; 2 calls don't match: main.go:5 (passes 1),
+main.go:8 (passes 1)`. It re-reads the calling files, so calls already updated
+are not listed. It says nothing about a call it cannot judge from syntax, such
+as `Greet(f())`, or when the answer takes longer than 300 ms, so silence does
+not mean every call still compiles.
+
 Stop carries the post-turn diagnostics briefing (test targets, guards, dead
 code, coverage and contract findings for the session's uncommitted edits).
 It is informational: it asks for no reply, and a session gets it only when
