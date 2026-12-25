@@ -179,7 +179,7 @@ func (s *Store) replaceDetachedEdgesTx(ctx context.Context, tx *sql.Tx, paths []
 	return s.replaceEdgesTx(ctx, tx, paths, detachedEdges(ownNodes),
 		append([]any{pathsJSON, s.viewGen}, ownArgs...), func(key sqliteReindexKey) bool {
 			return graph.IsDataflowKind(graph.EdgeKind(key.kind)) || graph.DetachedEdgeSource(key.fromID) ||
-				strings.HasPrefix(key.fromID, key.filePath+"::")
+				graph.SourceUnderRecordingFile(key.fromID, key.filePath)
 		}, next, kept)
 }
 

@@ -407,6 +407,57 @@ func TestSavesReplaceLinksOfTypesAFileOnlyExtends(t *testing.T) {
 	}
 }
 
+func TestRemovingLinksOfAnExtendedTypeKeepsTheReceipt(t *testing.T) {
+	builderIsolateGit(t)
+	saves := map[string]func(*testing.T, *Indexer, string){
+		"fallback save": func(t *testing.T, idx *Indexer, path string) {
+			if err := os.WriteFile(path, []byte("import Foundation\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if err := idx.indexFile(path, true); err != nil {
+				t.Fatal(err)
+			}
+		},
+		"delete": func(t *testing.T, idx *Indexer, path string) {
+			if err := os.Remove(path); err != nil {
+				t.Fatal(err)
+			}
+			idx.EvictFile(path)
+		},
+	}
+	for name, save := range saves {
+		t.Run(name, func(t *testing.T) {
+			dir := builderTempDir(t, "repo")
+			builderWriteTree(t, dir, map[string]string{
+				"a/ext.swift": extensionOnlySources(0, true)["a/ext.swift"],
+				"a/p.swift":   "protocol P {}\n",
+			})
+			store := builderOpenStore(t, "receipt")
+			idx := New(store, builderRegistry(), config.Default().Index, zap.NewNop())
+			defer idx.Close()
+			idx.SetRepoPrefix(builderRepoPrefix)
+			idx.SetWorkspaceID(builderRepoPrefix)
+			idx.SetProjectID(builderRepoPrefix)
+			if _, err := idx.Index(dir); err != nil {
+				t.Fatal(err)
+			}
+			source := builderGraphPath(builderRepoPrefix, "a/ext.swift::Int")
+			if len(store.GetOutEdges(source)) == 0 {
+				t.Fatalf("the fixture has no link from %s", source)
+			}
+			token := store.BeginMutationReceipt()
+			save(t, idx, filepath.Join(dir, "a", "ext.swift"))
+			receipt := store.EndMutationReceipt(token)
+			if left := store.GetOutEdges(source); len(left) != 0 {
+				t.Fatalf("%d links of %s survived", len(left), source)
+			}
+			if !receipt.Complete {
+				t.Fatalf("receipt incomplete: %s", receipt.IncompleteReason)
+			}
+		})
+	}
+}
+
 func rowsMissingFrom(rows, other []string) []string {
 	var out []string
 	for _, row := range rows {

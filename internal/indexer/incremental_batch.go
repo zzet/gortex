@@ -2717,7 +2717,7 @@ func evictDetachedRecordedEdges(g graph.Store, paths []string) int {
 	var doomed []*graph.Edge
 	for _, edge := range recorded {
 		if edge != nil && (graph.IsDataflowKind(edge.Kind) || graph.DetachedEdgeSource(edge.From) ||
-			strings.HasPrefix(edge.From, edge.FilePath+"::")) {
+			graph.SourceUnderRecordingFile(edge.From, edge.FilePath)) {
 			doomed = append(doomed, edge)
 		}
 	}

@@ -1,6 +1,9 @@
 package graph
 
-import "slices"
+import (
+	"slices"
+	"strings"
+)
 
 // ExactEdgeBatchRemover is an optional backend capability for deleting a
 // bounded set of complete logical edge identities in one operation. Unlike
@@ -29,24 +32,39 @@ func RemoveEdgesExact(store Store, edges []*Edge) int {
 	return removed
 }
 
+// SourceUnderRecordingFile reports whether an edge source is named under the
+// file that records the edge. Such a name can be a symbol of the file, or
+// declare none, as a type the file only extends.
+func SourceUnderRecordingFile(from, filePath string) bool {
+	return filePath != "" && strings.HasPrefix(from, filePath+"::")
+}
+
 // SelfContainedRemovalFiles returns the recording files of edges when each is a
-// dataflow edge or has a source that is no node. Removing one leaves nothing to
-// resolve: no name is bound to it or through it, and its recording file is the
-// whole change. A mutation receipt can therefore describe the removal exactly
-// instead of being voided.
-func SelfContainedRemovalFiles(edges []*Edge) (files []string, only bool) {
+// dataflow edge, has a source that is no node, or has a source named under its
+// recording file. unproven lists the sources of the last group: the answer
+// holds only if the caller finds that none of them is a node. Removing such an
+// edge leaves nothing to resolve: no name is bound to it or through it, and its
+// recording file is the whole change. A mutation receipt can therefore describe
+// the removal exactly instead of being voided.
+func SelfContainedRemovalFiles(edges []*Edge) (files, unproven []string, only bool) {
 	for _, edge := range edges {
 		if edge == nil {
 			continue
 		}
-		if edge.FilePath == "" || (!IsDataflowKind(edge.Kind) && !DetachedEdgeSource(edge.From)) {
-			return nil, false
+		if edge.FilePath == "" {
+			return nil, nil, false
+		}
+		if !IsDataflowKind(edge.Kind) && !DetachedEdgeSource(edge.From) {
+			if !SourceUnderRecordingFile(edge.From, edge.FilePath) {
+				return nil, nil, false
+			}
+			unproven = append(unproven, edge.From)
 		}
 		if !slices.Contains(files, edge.FilePath) {
 			files = append(files, edge.FilePath)
 		}
 	}
-	return files, true
+	return files, unproven, true
 }
 
 // RemoveEdgesExact deletes complete edge identities from the in-memory
@@ -60,10 +78,12 @@ func (g *Graph) RemoveEdgesExact(edges []*Edge) int {
 	if receiptActive {
 		defer g.endReceiptMutation()
 	}
-	if files, only := SelfContainedRemovalFiles(edges); only {
-		g.recordChangedFilesForReceipts(files)
-	} else {
-		g.markMutationReceiptsIncomplete()
+	if receiptActive {
+		if files, unproven, only := SelfContainedRemovalFiles(edges); only && len(g.GetNodesByIDs(unproven)) == 0 {
+			g.recordChangedFilesForReceipts(files)
+		} else {
+			g.markMutationReceiptsIncomplete()
+		}
 	}
 
 	removed := 0
