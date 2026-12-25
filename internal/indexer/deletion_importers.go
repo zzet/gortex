@@ -189,6 +189,7 @@ func (idx *Indexer) poisonDeletionTypeReceivers(importers []string, importerGrap
 		graphPath := importerGraph[abs]
 		nodes := nodesByPath[graphPath]
 		src := unchangedSrc[abs]
+		srcLines := indexSourceLines(src)
 		confirmed := confirmedCallSites(nodes, outByNode, nodesByID, src)
 		fieldTypes := phpFieldTypes(nodes, outByNode, nodesByID)
 		if len(src) > 0 {
@@ -219,7 +220,7 @@ func (idx *Indexer) poisonDeletionTypeReceivers(importers []string, importerGrap
 				if _, gone := deletedNodes[edge.To]; gone || namedDeleted {
 					continue
 				}
-				if isShadowedOverrideDispatchFanout(edge, confirmed, nodesByID) || overrideFanoutBesideBoundCall(edge, outByNode[node.ID], nodesByID, src) || !reusableResolvedEdge(edge) {
+				if isShadowedOverrideDispatchFanout(edge, confirmed, nodesByID) || overrideFanoutBesideBoundCallLines(edge, outByNode[node.ID], nodesByID, srcLines) || !reusableResolvedEdge(edge) {
 					continue
 				}
 				recv := lineReuseRecv(edge)
@@ -263,7 +264,8 @@ func deletionFanoutShadowed(edge *graph.Edge, outs []*graph.Edge, deletedNodes m
 	if name == "" {
 		name = lineReuseName(edge, nil)
 	}
-	if name == "" || sourceMethodCallCount(src, edge.Line, name) != 1 {
+	lines := indexSourceLines(src)
+	if name == "" || lines == nil || lines.methodCallCount(edge.Line, name) != 1 {
 		return false
 	}
 	for _, other := range outs {
@@ -522,7 +524,7 @@ func (idx *Indexer) deletionLineReuse(stage *incrementalBatchStage) map[lineReus
 	if idx == nil || stage == nil || len(idx.deletionImporterLines) == 0 || len(stage.reuse) == 0 {
 		return nil
 	}
-	if stage.storedGraph.semantic == "" || stage.probe.fingerprints.semantic != stage.storedGraph.semantic {
+	if !stagePriorLinesStable(stage) {
 		return nil
 	}
 	return idx.deletionImporterLines[filepath.Clean(stage.absPath)]
@@ -555,7 +557,10 @@ func recoverPHPConfirmedLineRecv(src []byte, line int, target *graph.Node, field
 	if want == "" {
 		return ""
 	}
-	text := sourceLine(src, line)
+	text := ""
+	if indexed := indexSourceLines(src); indexed != nil {
+		text = indexed.text(line)
+	}
 	match := ""
 	for _, prop := range phpThisPropertyCalls(text, target.Name) {
 		if !fieldTypeIs(fieldTypes[prop], want) {
@@ -643,10 +648,35 @@ func (idx *Indexer) dispatchDeletionImporterPHP(stages []*incrementalBatchStage)
 }
 
 func (idx *Indexer) dispatchDeletionImporterPHPFiles(files []string) {
-	if idx == nil || idx.resolver == nil || len(files) == 0 {
+	if idx == nil || len(files) == 0 {
+		return
+	}
+	if idx.phpDeletionDispatchOnce {
+		for _, file := range files {
+			idx.phpDeletionDispatchFiles = appendUniqueSorted(idx.phpDeletionDispatchFiles, file)
+		}
+		return
+	}
+	if idx.resolver == nil {
 		return
 	}
 	idx.resolver.ResolvePHPOverrideDispatchInFiles(files)
+}
+
+// finishPHPDeletionDispatch runs the held PHP override dispatch once, then
+// refreshes the dataflow rows and reference facts that the chunk wrote before
+// those fan-out edges existed.
+func (idx *Indexer) finishPHPDeletionDispatch() {
+	if idx == nil || len(idx.phpDeletionDispatchFiles) == 0 {
+		return
+	}
+	files := idx.phpDeletionDispatchFiles
+	idx.phpDeletionDispatchFiles = nil
+	if idx.resolver != nil {
+		idx.resolver.ResolvePHPOverrideDispatchInFiles(files)
+	}
+	idx.materializeDataflowParamsForFiles(files)
+	idx.persistRefFactsForFiles(files)
 }
 
 // noteDeletionImporterPHP remembers PHP deletion importers until the deferred

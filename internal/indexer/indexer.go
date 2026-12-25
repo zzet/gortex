@@ -719,6 +719,11 @@ type Indexer struct {
 	// surviving call binds keyed by line and receiver evidence. A poisoned
 	// plain key can still restore the call that stayed on its line.
 	deletionImporterLines map[string]map[lineReuseKey]*reuseVal
+	// phpDeletionDispatchOnce holds PHP override dispatch until the deletion
+	// batch has reparsed every importer. A chunk, and the single-file
+	// fallback, would otherwise rebuild the type hierarchy again.
+	phpDeletionDispatchOnce  bool
+	phpDeletionDispatchFiles []string
 	// cloneRecompute names the graph paths whose clone rows a per-file delta
 	// recomputes rather than carries, and cloneChangedBodies collects the
 	// graph paths holding a changed body (clone_carry.go).
@@ -6209,8 +6214,8 @@ func (idx *Indexer) indexFile(
 		// (priorUnresolved). Together this makes a save re-resolve only the
 		// references it actually changed instead of the whole file.
 		captureSrc := []byte(nil)
-		if was := storedExtractionGraphFingerprints(priorNodes).semantic; was != "" {
-			if fresh, _, ok := extractionFingerprints(result); ok && fresh.semantic == was {
+		if was := storedExtractionGraphFingerprints(priorNodes); was.semantic != "" && was.metadata != "" {
+			if fresh, _, ok := extractionFingerprints(result); ok && fresh.semantic == was.semantic && fresh.metadata == was.metadata {
 				captureSrc = src
 			}
 		}
@@ -6416,7 +6421,7 @@ func (idx *Indexer) indexFile(
 		idx.resolver.SetIncrementalSkip(nil)
 		idx.resolver.SetPriorDeclarations(nil)
 		if idx.isDeletionImporter(absPath) && strings.HasSuffix(graphPath, ".php") {
-			idx.resolver.ResolvePHPOverrideDispatchInFiles([]string{graphPath})
+			idx.dispatchDeletionImporterPHPFiles([]string{graphPath})
 		}
 		// A global-using edit changes every dependent file's visibility
 		// without touching the files themselves — nothing above re-resolves

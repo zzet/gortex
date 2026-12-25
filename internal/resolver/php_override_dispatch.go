@@ -50,13 +50,54 @@ func (r *Resolver) ResolvePHPOverrideDispatchInFiles(files []string) int {
 		}
 	}
 	r.phpDispatchFiles = set
-	defer func() { r.phpDispatchFiles = nil }()
-	n := r.resolvePHPOverrideDispatch()
+	r.phpDispatchDirect, r.phpDispatchClosure = r.phpTypeHierarchy()
+	r.phpDispatchHierarchyBuilt = true
+	defer func() {
+		r.phpDispatchFiles = nil
+		r.phpDispatchDirect, r.phpDispatchClosure = nil, nil
+		r.phpDispatchHierarchyBuilt = false
+	}()
+	// The importers' own call edges, not the whole unresolved census. A
+	// deletion reparse has already read these files; the census grows with
+	// the index and then filters back down to the same files.
+	n := r.resolvePHPOverrideDispatchCandidates(overrideDispatchCandidates{exact: true, direct: r.phpDispatchFileCalls(true)})
 	if heuristic := r.heuristicPHPDispatchEdges(); len(heuristic) > 0 {
 		n += r.resolvePHPOverrideDispatchCandidates(overrideDispatchCandidates{exact: true, direct: heuristic})
 	}
 	n += r.restorePHPInterfaceOverrideSiblings()
 	return n
+}
+
+// phpDispatchFileCalls returns call edges recorded in the scoped files.
+// unresolvedOnly keeps the unresolved member calls the census used to supply.
+func (r *Resolver) phpDispatchFileCalls(unresolvedOnly bool) []*graph.Edge {
+	if r == nil || r.graph == nil || len(r.phpDispatchFiles) == 0 {
+		return nil
+	}
+	var ids []string
+	for file := range r.phpDispatchFiles {
+		for _, node := range r.graph.GetFileNodes(file) {
+			if node != nil && node.ID != "" {
+				ids = append(ids, node.ID)
+			}
+		}
+	}
+	var edges []*graph.Edge
+	for _, outs := range graph.OutEdgesForNodes(r.graph, ids) {
+		for _, edge := range outs {
+			if edge == nil || edge.Kind != graph.EdgeCalls || edge.IsSpeculative() {
+				continue
+			}
+			if _, ok := r.phpDispatchFiles[edge.FilePath]; !ok {
+				continue
+			}
+			if unresolvedOnly && (!graph.IsUnresolvedTarget(edge.To) || javaUnresolvedMemberName(edge.To) == "") {
+				continue
+			}
+			edges = append(edges, edge)
+		}
+	}
+	return edges
 }
 
 // restorePHPInterfaceOverrideSiblings adds the override fan-out a full index
@@ -71,7 +112,7 @@ func (r *Resolver) restorePHPInterfaceOverrideSiblings() int {
 	if r == nil || r.graph == nil || len(r.phpDispatchFiles) == 0 {
 		return 0
 	}
-	_, closure := r.phpTypeHierarchy()
+	_, closure := r.phpDispatchHierarchy()
 	var ids []string
 	for file := range r.phpDispatchFiles {
 		for _, node := range r.graph.GetFileNodes(file) {
@@ -82,6 +123,12 @@ func (r *Resolver) restorePHPInterfaceOverrideSiblings() int {
 	}
 	n := 0
 	for _, outs := range graph.OutEdgesForNodes(r.graph, ids) {
+		present := make(map[string]struct{}, len(outs))
+		for _, edge := range outs {
+			if edge != nil && edge.Kind == graph.EdgeCalls && edge.To != "" {
+				present[edge.To] = struct{}{}
+			}
+		}
 		for _, edge := range outs {
 			if edge == nil || edge.Kind != graph.EdgeCalls || edge.IsSpeculative() || edge.Line <= 0 {
 				continue
@@ -102,7 +149,10 @@ func (r *Resolver) restorePHPInterfaceOverrideSiblings() int {
 				continue
 			}
 			for _, cand := range cands {
-				if cand.ID == edge.To || phpEdgeExists(r.graph, edge.From, cand.ID, edge.Line, false) {
+				if cand == nil || cand.ID == edge.To {
+					continue
+				}
+				if _, exists := present[cand.ID]; exists {
 					continue
 				}
 				meta := map[string]any{"dispatch": "override"}
@@ -119,6 +169,7 @@ func (r *Resolver) restorePHPInterfaceOverrideSiblings() int {
 					Confidence: phpDispatchConfidence,
 					Meta:       meta,
 				})
+				present[cand.ID] = struct{}{}
 				n++
 			}
 		}
@@ -189,7 +240,7 @@ func (r *Resolver) resolvePHPOverrideDispatchCandidates(candidates overrideDispa
 	if g == nil {
 		return 0
 	}
-	direct, closure := r.phpTypeHierarchy()
+	direct, closure := r.phpDispatchHierarchy()
 
 	type job struct {
 		edge   *graph.Edge
@@ -385,6 +436,13 @@ func (r *Resolver) resolvePHPOverrideDispatchCandidates(candidates overrideDispa
 // — in the ast_inferred band so DefaultOriginFor agrees with the explicit
 // Origin and the read path keeps the edge visible.
 const phpDispatchConfidence = 0.7
+
+func (r *Resolver) phpDispatchHierarchy() (direct, closure map[string]map[string]bool) {
+	if r != nil && r.phpDispatchHierarchyBuilt {
+		return r.phpDispatchDirect, r.phpDispatchClosure
+	}
+	return r.phpTypeHierarchy()
+}
 
 // phpTypeHierarchy builds the PHP class hierarchy: `direct` maps each type's
 // simple name to its DIRECT parents (superclass via scope_parent, implemented

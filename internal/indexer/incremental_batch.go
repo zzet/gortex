@@ -172,6 +172,17 @@ func (idx *Indexer) reindexIncrementalFilesBatched(
 ) (DerivedInvalidationPlan, []string, []string, []string) {
 	idx.loadFileIndexFailures()
 	defer idx.flushFileIndexFailures()
+	// Non-deferred resolution finishes inside each chunk and each fallback.
+	// Hold PHP override dispatch until every importer of this batch is back,
+	// then fan out once.
+	if markerBatch == nil || !markerBatch.deferResolverCatchup {
+		idx.phpDeletionDispatchOnce = true
+		idx.phpDeletionDispatchFiles = nil
+		defer func() {
+			idx.phpDeletionDispatchOnce = false
+			idx.finishPHPDeletionDispatch()
+		}()
+	}
 	// A deletion's restub and eviction rewrite bindings; a deferred
 	// resolution fence lands before the first of them (and before the
 	// contract journal below opens). Deletions are rare, so this stays a
@@ -1029,7 +1040,7 @@ func (idx *Indexer) commitIncrementalStages(
 	for _, stage := range stages {
 		stage.reuse, stage.priorPending = captureIncrementalStateFromView(
 			stage.priorNodes, view.outByNode, view.nodesByID, priorCallSource(
-				stage.storedGraph.semantic != "" && stage.probe.fingerprints.semantic == stage.storedGraph.semantic,
+				stagePriorLinesStable(stage),
 				stage.src,
 			),
 		)
@@ -1384,6 +1395,7 @@ func captureIncrementalStateFromView(
 ) (map[reuseKey]*reuseVal, []*graph.Edge) {
 	reuse := make(map[reuseKey]*reuseVal)
 	var priorPending []*graph.Edge
+	lines := indexSourceLines(src)
 	confirmed := confirmedCallSites(nodes, outByNode, nodesByID, src)
 	for _, node := range nodes {
 		if node == nil {
@@ -1399,7 +1411,7 @@ func captureIncrementalStateFromView(
 				poisonUnresolvedJSReuseEdge(reuse, edge)
 				continue
 			}
-			if !reuseKeyClaimant(edge) || isShadowedOverrideDispatchFanout(edge, confirmed, nodesByID) || overrideFanoutBesideBoundCall(edge, outByNode[node.ID], nodesByID, src) {
+			if !reuseKeyClaimant(edge) || isShadowedOverrideDispatchFanout(edge, confirmed, nodesByID) || overrideFanoutBesideBoundCallLines(edge, outByNode[node.ID], nodesByID, lines) {
 				continue
 			}
 			target := nodesByID[edge.To]

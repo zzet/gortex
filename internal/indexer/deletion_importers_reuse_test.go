@@ -973,3 +973,234 @@ class Runner {
 	require.Equal(t, callEdgesOnLine(clean, runID, line), callEdgesOnLine(store, runID, line),
 		"a confirmed interface call must keep the same override edges a fresh index records")
 }
+
+func phpSameLineNoteTree(runner string) map[string]string {
+	return map[string]string{
+		"App/Log/Logger.php":     "<?php\nnamespace App\\Log;\ninterface Logger { public function note(string $text): void; public function flush(): void; }\n",
+		"App/Log/FileLogger.php": "<?php\nnamespace App\\Log;\nclass FileLogger implements Logger { public function note(string $text): void {} public function flush(): void {} }\n",
+		"App/Log/NullLogger.php": "<?php\nnamespace App\\Log;\nclass NullLogger implements Logger { public function note(string $text): void {} public function flush(): void {} }\n",
+		"App/Util/Helper.php":    "<?php\nnamespace App\\Util;\nclass Helper { public function tidy(string $text): string { return trim($text); } }\n",
+		"App/Run/Runner.php":     runner,
+	}
+}
+
+const phpSameLineNoteRunner = `<?php
+namespace App\Run;
+use App\Log\Logger;
+use App\Util\Helper;
+class Runner {
+    /** @var Logger */
+    protected $log;
+    protected $other;
+    private Helper $helper;
+    public function __construct(Logger $log, Helper $helper) { $this->log = $log; $this->helper = $helper; }
+    public function run(): void {
+        $this->log->note($this->other->note("x"));
+        $this->log->flush();
+        $this->helper->tidy("x");
+    }
+}
+`
+
+// TestDeletionImporterCommentShiftKeepsSameLineFanout inserts a comment above
+// the two-call line. The semantic fingerprint ignores that shift, so prior
+// line numbers must not be read against the new source.
+func TestDeletionImporterCommentShiftKeepsSameLineFanout(t *testing.T) {
+	t.Setenv("GORTEX_ENRICH_MIN_NODES", "0")
+	builderIsolateGit(t)
+	repo := builderTempDir(t, "php-comment-shift")
+	builderGit(t, repo, "init", "--initial-branch=main")
+	builderWriteTree(t, repo, phpSameLineNoteTree(phpSameLineNoteRunner))
+
+	store := builderOpenStore(t, "php-comment-shift")
+	idx := newPHPDeletionTestIndexer(t, store)
+	_, err := idx.Index(repo)
+	require.NoError(t, err)
+
+	shifted := strings.Replace(phpSameLineNoteRunner, "        $this->log->note($this->other->note(\"x\"));\n", "        // shifted\n        $this->log->note($this->other->note(\"x\"));\n", 1)
+	require.NotEqual(t, phpSameLineNoteRunner, shifted)
+	require.NoError(t, os.WriteFile(filepath.Join(repo, "App/Run/Runner.php"), []byte(shifted), 0o644))
+	require.NoError(t, os.Remove(filepath.Join(repo, "App/Util/Helper.php")))
+	_, err = idx.IncrementalReindexPaths(repo, []string{"App/Run/Runner.php", "App/Util/Helper.php"})
+	require.NoError(t, err)
+
+	clean := builderOpenStore(t, "php-comment-shift-clean")
+	cleanIdx := newPHPDeletionTestIndexer(t, clean)
+	_, err = cleanIdx.Index(repo)
+	require.NoError(t, err)
+
+	runID := builderRepoPrefix + "/App/Run/Runner.php::Runner.run"
+	line := sourceLineNumber(t, repo, "App/Run/Runner.php", `$this->log->note($this->other->note("x"));`)
+	require.Equal(t, callEdgesOnLine(clean, runID, line), callEdgesOnLine(store, runID, line),
+		"a comment inserted above two note calls must keep the fresh index edges on the shifted line")
+}
+
+// TestDeletionImporterDeferredCatchupKeepsConfirmedLinks drives the watcher
+// receipt path, which defers resolution and dispatches PHP override fan-out
+// in the catch-up.
+func TestDeletionImporterDeferredCatchupKeepsConfirmedLinks(t *testing.T) {
+	t.Setenv("GORTEX_ENRICH_MIN_NODES", "0")
+	builderIsolateGit(t)
+	repo := builderTempDir(t, "php-deferred-delete")
+	builderGit(t, repo, "init", "--initial-branch=main")
+	builderWriteTree(t, repo, phpDeletionFixtureTree("App/Util/Helper.php", `App\Util`, true))
+
+	store := builderOpenStore(t, "php-deferred")
+	idx := newPHPDeletionTestIndexer(t, store)
+	_, err := idx.Index(repo)
+	require.NoError(t, err)
+
+	require.NoError(t, os.Remove(filepath.Join(repo, "App/Util/Helper.php")))
+	_, err = idx.incrementalWatcherPaths(repo, []string{"App/Util/Helper.php"}, incrementalPathMode{detectDeletions: true})
+	require.NoError(t, err)
+
+	clean := builderOpenStore(t, "php-deferred-clean")
+	cleanIdx := newPHPDeletionTestIndexer(t, clean)
+	_, err = cleanIdx.Index(repo)
+	require.NoError(t, err)
+
+	noteID := builderRepoPrefix + "/App/Log/Logger.php::Logger.note"
+	require.Equal(t, usageCallers(clean, noteID), usageCallers(store, noteID),
+		"deferred catch-up must keep confirmed Logger.note callers after Helper.php is deleted")
+}
+
+// TestDeletionImporterSingleFileFallbackKeepsConfirmedLink reparses one
+// deletion importer through the single-file fallback.
+func TestDeletionImporterSingleFileFallbackKeepsConfirmedLink(t *testing.T) {
+	t.Setenv("GORTEX_ENRICH_MIN_NODES", "0")
+	builderIsolateGit(t)
+	repo := builderTempDir(t, "php-fallback-delete")
+	builderGit(t, repo, "init", "--initial-branch=main")
+	builderWriteTree(t, repo, phpDeletionFixtureTree("App/Util/Helper.php", `App\Util`, true))
+
+	store := builderOpenStore(t, "php-fallback")
+	idx := newPHPDeletionTestIndexer(t, store)
+	_, err := idx.Index(repo)
+	require.NoError(t, err)
+
+	importers, keys, lines := idx.deletionImporterFiles([]string{"App/Util/Helper.php"})
+	require.NotEmpty(t, importers)
+	idx.deletionImporters = keys
+	idx.deletionImporterLines = lines
+	idx.phpDeletionDispatchOnce = true
+	t.Cleanup(func() {
+		idx.deletionImporters, idx.deletionImporterLines = nil, nil
+		idx.phpDeletionDispatchOnce = false
+		idx.phpDeletionDispatchFiles = nil
+	})
+
+	helper := filepath.Join(repo, "App/Util/Helper.php")
+	require.NoError(t, os.Remove(helper))
+	removed, _ := idx.EvictFile(helper)
+	require.NotZero(t, removed)
+
+	runner := filepath.Join(repo, "App/Run/Runner0.php")
+	graphPath := idx.prefixPath("App/Run/Runner0.php")
+	prior := idx.graph.GetFileNodes(graphPath)
+	plan := DerivedInvalidationPlan{}
+	require.NoError(t, idx.reindexIncrementalFallback(incrementalFallback{
+		filePath:    runner,
+		graphPath:   graphPath,
+		priorNodes:  prior,
+		storedGraph: storedExtractionGraphFingerprints(prior),
+	}, nil, &plan))
+	idx.finishPHPDeletionDispatch()
+
+	clean := builderOpenStore(t, "php-fallback-clean")
+	cleanIdx := newPHPDeletionTestIndexer(t, clean)
+	_, err = cleanIdx.Index(repo)
+	require.NoError(t, err)
+
+	runID := builderRepoPrefix + "/App/Run/Runner0.php::Runner0.run"
+	line := sourceLineNumber(t, repo, "App/Run/Runner0.php", `$this->log->note(`)
+	require.Equal(t, callEdgesOnLine(clean, runID, line), callEdgesOnLine(store, runID, line),
+		"single-file fallback must keep the fresh index edges of the surviving note call")
+}
+
+// TestPHPSaveWithoutDeletionKeepsConfirmedLinks saves a PHP caller when no
+// file was deleted.
+func TestPHPSaveWithoutDeletionKeepsConfirmedLinks(t *testing.T) {
+	t.Setenv("GORTEX_ENRICH_MIN_NODES", "0")
+	builderIsolateGit(t)
+	repo := builderTempDir(t, "php-save-no-delete")
+	builderGit(t, repo, "init", "--initial-branch=main")
+	builderWriteTree(t, repo, phpDeletionFixtureTree("App/Util/Helper.php", `App\Util`, true))
+
+	store := builderOpenStore(t, "php-save")
+	idx := newPHPDeletionTestIndexer(t, store)
+	_, err := idx.Index(repo)
+	require.NoError(t, err)
+
+	noteID := builderRepoPrefix + "/App/Log/Logger.php::Logger.note"
+	before := usageCallers(store, noteID)
+	require.NotEmpty(t, before)
+
+	path := filepath.Join(repo, "App/Run/Runner0.php")
+	body, err := os.ReadFile(path)
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(path, append([]byte("// saved\n"), body...), 0o644))
+	_, err = idx.IncrementalReindexPaths(repo, []string{"App/Run/Runner0.php"})
+	require.NoError(t, err)
+
+	clean := builderOpenStore(t, "php-save-clean")
+	cleanIdx := newPHPDeletionTestIndexer(t, clean)
+	_, err = cleanIdx.Index(repo)
+	require.NoError(t, err)
+	require.Equal(t, usageCallers(clean, noteID), usageCallers(store, noteID),
+		"a PHP save with no deletion must keep confirmed Logger.note callers")
+}
+
+func newTSDeletionTestIndexer(t *testing.T, store graph.Store) *Indexer {
+	t.Helper()
+	reg := parser.NewRegistry()
+	reg.Register(languages.NewTypeScriptExtractor())
+	mgr := semantic.NewManager(semantic.Config{Enabled: true}, zap.NewNop())
+	mgr.RegisterProvider(tstypes.NewProvider(tstypes.TypeScriptSpec(), zap.NewNop()))
+	t.Cleanup(func() { _ = mgr.Close() })
+
+	idx := New(store, reg, config.Default().Index, zap.NewNop())
+	t.Cleanup(func() { idx.Close() })
+	idx.SetRepoPrefix(builderRepoPrefix)
+	idx.SetWorkspaceID(builderRepoPrefix)
+	idx.SetProjectID(builderRepoPrefix)
+	idx.SetSemanticManager(mgr)
+	return idx
+}
+
+// TestDeletionImporterKeepsUnrelatedTypeScriptCall deletes one TypeScript
+// module and checks that a surviving confirmed call still matches a fresh index.
+func TestDeletionImporterKeepsUnrelatedTypeScriptCall(t *testing.T) {
+	t.Setenv("GORTEX_ENRICH_MIN_NODES", "0")
+	builderIsolateGit(t)
+	repo := builderTempDir(t, "ts-single-delete")
+	builderGit(t, repo, "init", "--initial-branch=main")
+	builderWriteTree(t, repo, map[string]string{
+		"keep.ts":   "export function keep(text: string): string { return text; }\n",
+		"helper.ts": "export function tidy(text: string): string { return text.trim(); }\n",
+		"main.ts": `import { keep } from "./keep";
+import { tidy } from "./helper";
+export function run(text: string): string {
+  return keep(tidy(text));
+}
+`,
+	})
+
+	store := builderOpenStore(t, "ts-inc")
+	idx := newTSDeletionTestIndexer(t, store)
+	_, err := idx.Index(repo)
+	require.NoError(t, err)
+
+	keepID := builderRepoPrefix + "/keep.ts::keep"
+	require.NotEmpty(t, usageCallers(store, keepID))
+
+	require.NoError(t, os.Remove(filepath.Join(repo, "helper.ts")))
+	_, err = idx.IncrementalReindexPaths(repo, []string{"helper.ts"})
+	require.NoError(t, err)
+
+	clean := builderOpenStore(t, "ts-clean")
+	cleanIdx := newTSDeletionTestIndexer(t, clean)
+	_, err = cleanIdx.Index(repo)
+	require.NoError(t, err)
+	require.Equal(t, usageCallers(clean, keepID), usageCallers(store, keepID),
+		"deleting helper.ts must keep the surviving call to keep")
+}

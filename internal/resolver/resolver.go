@@ -692,6 +692,12 @@ type Resolver struct {
 	// without the whole-graph tail, and its untyped calls have to fan out
 	// the way a full index does.
 	phpDispatchFiles map[string]struct{}
+	// phpDispatchDirect / phpDispatchClosure cache the PHP hierarchy for one
+	// file-scoped dispatch. That pass used to rebuild it for the unresolved
+	// walk, the heuristic rebind, and the interface sibling restore.
+	phpDispatchDirect         map[string]map[string]bool
+	phpDispatchClosure        map[string]map[string]bool
+	phpDispatchHierarchyBuilt bool
 	// priorBindings are the forward leg's carried bindings (prior_bindings.go);
 	// carriedReindex / carriedJobs are the carried edges awaiting the outgoing
 	// leg's apply.

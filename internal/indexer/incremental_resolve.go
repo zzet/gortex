@@ -495,11 +495,10 @@ func lookupLineReuse(lines map[lineReuseKey]*reuseVal, e *graph.Edge) *reuseVal 
 	return lines[lineReuseKey{from: e.From, line: e.Line, kind: e.Kind, name: name, recv: lineReuseRecv(e)}]
 }
 
-// confirmedCallSite is one semantic confirmation. name is empty when the
-// capture had no source, and the older (caller, line) shadowing still applies.
-// The fan-out exception also changes ordinary PHP/Java saves: a confirmed call
-// no longer hides an unconfirmed same-line call of another method, and a line
-// with two calls of one name keeps both.
+// confirmedCallSite is one semantic confirmation, keyed by caller, line, and
+// method name. A confirmed call does not hide an unconfirmed same-line call of
+// another method. A line with two calls of one name keeps both when the prior
+// source is available to count them.
 type confirmedCallSite struct {
 	from string
 	line int
@@ -519,11 +518,18 @@ func isSemanticConfirmedCall(e *graph.Edge) bool {
 }
 
 // confirmedCallSites collects the sites where outByNode holds at least one
-// semantic-confirmed EdgeCalls edge. With source, a site is recorded only when
-// that line contains exactly one call of the confirmed method: a second call
-// of the same name may be the unconfirmed one, and its fan-out must still
-// poison reuse.
+// semantic-confirmed EdgeCalls edge. The answer is only used to hide an
+// override fan-out, so a file with no such fan-out skips the source scan.
+// With source, a site is recorded only when that line contains exactly one
+// call of the confirmed method: a second call of the same name may be the
+// unconfirmed one, and its fan-out must still poison reuse. Without source,
+// the site is still keyed by method name so a confirmed call does not hide a
+// different method on the same line.
 func confirmedCallSites(nodes []*graph.Node, outByNode map[string][]*graph.Edge, nodesByID map[string]*graph.Node, src []byte) map[confirmedCallSite]struct{} {
+	if !fileHasOverrideFanout(nodes, outByNode) {
+		return nil
+	}
+	lines := indexSourceLines(src)
 	var sites map[confirmedCallSite]struct{}
 	for _, n := range nodes {
 		if n == nil {
@@ -533,12 +539,12 @@ func confirmedCallSites(nodes []*graph.Node, outByNode map[string][]*graph.Edge,
 			if e == nil || e.Line <= 0 || !isSemanticConfirmedCall(e) {
 				continue
 			}
-			name := ""
-			if src != nil {
-				name = lineReuseName(e, nodesByID[e.To])
-				if name == "" || sourceMethodCallCount(src, e.Line, name) != 1 {
-					continue
-				}
+			name := lineReuseName(e, nodesByID[e.To])
+			if name == "" {
+				continue
+			}
+			if lines != nil && lines.methodCallCount(e.Line, name) != 1 {
+				continue
 			}
 			if sites == nil {
 				sites = make(map[confirmedCallSite]struct{})
@@ -547,6 +553,25 @@ func confirmedCallSites(nodes []*graph.Node, outByNode map[string][]*graph.Edge,
 		}
 	}
 	return sites
+}
+
+// fileHasOverrideFanout reports an unconfirmed override-dispatch edge. Go and
+// TypeScript confirmations do not need a source scan when the file has none.
+func fileHasOverrideFanout(nodes []*graph.Node, outByNode map[string][]*graph.Edge) bool {
+	for _, n := range nodes {
+		if n == nil {
+			continue
+		}
+		for _, e := range outByNode[n.ID] {
+			if e == nil || e.Kind != graph.EdgeCalls || e.Meta == nil {
+				continue
+			}
+			if e.Meta["dispatch"] == "override" && !isSemanticConfirmedCall(e) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // isShadowedOverrideDispatchFanout reports an unconfirmed override-dispatch
@@ -562,22 +587,22 @@ func isShadowedOverrideDispatchFanout(e *graph.Edge, confirmed map[confirmedCall
 	if e.Meta["dispatch"] != "override" || isSemanticConfirmedCall(e) {
 		return false
 	}
-	if _, ok := confirmed[confirmedCallSite{from: e.From, line: e.Line}]; ok {
-		return true
-	}
 	name := lineReuseName(e, nodesByID[e.To])
+	if name == "" {
+		return false
+	}
 	_, ok := confirmed[confirmedCallSite{from: e.From, line: e.Line, name: name}]
 	return ok
 }
 
-// overrideFanoutBesideBoundCall reports an unconfirmed override fan-out that
+// overrideFanoutBesideBoundCallLines reports an unconfirmed override fan-out that
 // shares a call with a resolved bind of the same method and property path.
 // A deletion reparse can restore those siblings after the surviving bind has
 // lost semantic confirmation. The siblings must not poison the plain reuse
 // key, or the next save drops the bind. A line with two calls of that name
 // keeps the fan-out, and a fan-out whose property path differs stays visible
 // so an untyped call on the same line still re-resolves.
-func overrideFanoutBesideBoundCall(e *graph.Edge, outs []*graph.Edge, nodesByID map[string]*graph.Node, src []byte) bool {
+func overrideFanoutBesideBoundCallLines(e *graph.Edge, outs []*graph.Edge, nodesByID map[string]*graph.Node, lines *sourceLines) bool {
 	if e == nil || e.Kind != graph.EdgeCalls || e.Line <= 0 || e.Meta == nil {
 		return false
 	}
@@ -589,7 +614,7 @@ func overrideFanoutBesideBoundCall(e *graph.Edge, outs []*graph.Edge, nodesByID 
 	if name == "" || path == "" {
 		return false
 	}
-	if src != nil && sourceMethodCallCount(src, e.Line, name) != 1 {
+	if lines != nil && lines.methodCallCount(e.Line, name) != 1 {
 		return false
 	}
 	for _, other := range outs {
@@ -612,8 +637,43 @@ func overrideFanoutBesideBoundCall(e *graph.Edge, outs []*graph.Edge, nodesByID 
 	return false
 }
 
-func sourceMethodCallCount(src []byte, line int, name string) int {
-	text := sourceLine(src, line)
+// sourceLines indexes newline offsets once so a later line lookup does not
+// walk the file from the start.
+type sourceLines struct {
+	src    []byte
+	starts []int
+}
+
+func indexSourceLines(src []byte) *sourceLines {
+	if len(src) == 0 {
+		return nil
+	}
+	starts := make([]int, 1, 1+len(src)/32)
+	for i, c := range src {
+		if c == '\n' {
+			starts = append(starts, i+1)
+		}
+	}
+	return &sourceLines{src: src, starts: starts}
+}
+
+func (s *sourceLines) text(line int) string {
+	if s == nil || line <= 0 || line > len(s.starts) {
+		return ""
+	}
+	start := s.starts[line-1]
+	end := len(s.src)
+	if line < len(s.starts) {
+		end = s.starts[line] - 1
+	}
+	if start > end {
+		return ""
+	}
+	return string(s.src[start:end])
+}
+
+func (s *sourceLines) methodCallCount(line int, name string) int {
+	text := s.text(line)
 	if text == "" || name == "" {
 		return 0
 	}
@@ -639,27 +699,6 @@ func sourceMethodCallCount(src []byte, line int, name string) int {
 	return count
 }
 
-func sourceLine(src []byte, line int) string {
-	if line <= 0 || len(src) == 0 {
-		return ""
-	}
-	cur, start := 1, 0
-	for i := 0; i < len(src); i++ {
-		if src[i] != '\n' {
-			continue
-		}
-		if cur == line {
-			return string(src[start:i])
-		}
-		cur++
-		start = i + 1
-	}
-	if cur == line {
-		return string(src[start:])
-	}
-	return ""
-}
-
 func identByte(b byte) bool {
 	return b == '_' || b >= '0' && b <= '9' || b >= 'A' && b <= 'Z' || b >= 'a' && b <= 'z'
 }
@@ -673,9 +712,29 @@ func fileSemanticFingerprint(nodes []*graph.Node) string {
 	return ""
 }
 
+func fileMetadataFingerprint(nodes []*graph.Node) string {
+	for _, n := range nodes {
+		if n != nil && n.Kind == graph.KindFile {
+			return stringMeta(n.Meta, sourceMetadataFingerprintMeta)
+		}
+	}
+	return ""
+}
+
+// fileLinesUnchanged reports that prior edges still sit on the lines the fresh
+// extraction will use. The semantic fingerprint ignores line numbers, so a
+// comment-only edit keeps it and still shifts every later line. The metadata
+// fingerprint includes those lines.
+func fileLinesUnchanged(prior, fresh []*graph.Node) bool {
+	semantic := fileSemanticFingerprint(prior)
+	metadata := fileMetadataFingerprint(prior)
+	return semantic != "" && metadata != "" &&
+		semantic == fileSemanticFingerprint(fresh) &&
+		metadata == fileMetadataFingerprint(fresh)
+}
+
 func fileContentUnchanged(prior, fresh []*graph.Node) bool {
-	was := fileSemanticFingerprint(prior)
-	return was != "" && was == fileSemanticFingerprint(fresh)
+	return fileLinesUnchanged(prior, fresh)
 }
 
 // priorCallSource returns src only when it is the source the prior edges were
@@ -686,6 +745,18 @@ func priorCallSource(unchanged bool, src []byte) []byte {
 		return nil
 	}
 	return src
+}
+
+// stagePriorLinesStable reports that a batch stage's prior edges still match
+// the source about to be reused. Semantic equality alone is not enough: that
+// fingerprint ignores line numbers.
+func stagePriorLinesStable(stage *incrementalBatchStage) bool {
+	if stage == nil {
+		return false
+	}
+	return stage.storedGraph.semantic != "" && stage.storedGraph.metadata != "" &&
+		stage.probe.fingerprints.semantic == stage.storedGraph.semantic &&
+		stage.probe.fingerprints.metadata == stage.storedGraph.metadata
 }
 
 // captureIncrementalState snapshots, in one walk of the file's outgoing edges:
@@ -738,6 +809,7 @@ func captureIncrementalStateSrc(g graph.Store, graphPath string, src []byte) (re
 	if len(targetIDs) > 0 {
 		targets = g.GetNodesByIDs(targetIDs)
 	}
+	lines := indexSourceLines(src)
 	confirmed := confirmedCallSites(nodes, byNode, targets, src)
 	for _, n := range nodes {
 		if n == nil {
@@ -753,7 +825,7 @@ func captureIncrementalStateSrc(g graph.Store, graphPath string, src []byte) (re
 				poisonUnresolvedJSReuseEdge(reuse, e)
 				continue
 			}
-			if !reuseKeyClaimant(e) || isShadowedOverrideDispatchFanout(e, confirmed, targets) || overrideFanoutBesideBoundCall(e, byNode[n.ID], targets, src) {
+			if !reuseKeyClaimant(e) || isShadowedOverrideDispatchFanout(e, confirmed, targets) || overrideFanoutBesideBoundCallLines(e, byNode[n.ID], targets, lines) {
 				continue
 			}
 			tgt := targets[e.To]

@@ -107,10 +107,9 @@ func stagePriorBindings(g graph.Store, stages []*incrementalBatchStage, view inc
 		prior := make(map[refKey][]priorRef)
 		var exactPoisoned map[refKey]bool
 		var targetIDs []string
-		confirmed := confirmedCallSites(stage.priorNodes, view.outByNode, view.nodesByID, priorCallSource(
-			stage.storedGraph.semantic != "" && stage.probe.fingerprints.semantic == stage.storedGraph.semantic,
-			stage.src,
-		))
+		priorSrc := priorCallSource(stagePriorLinesStable(stage), stage.src)
+		priorLines := indexSourceLines(priorSrc)
+		confirmed := confirmedCallSites(stage.priorNodes, view.outByNode, view.nodesByID, priorSrc)
 		linesMayShift := len(stage.deletedReuseKeys) > 0 &&
 			(stage.storedGraph.semantic == "" || stage.probe.fingerprints.semantic != stage.storedGraph.semantic ||
 				stage.storedGraph.metadata == "" || stage.probe.fingerprints.metadata != stage.storedGraph.metadata)
@@ -134,10 +133,7 @@ func stagePriorBindings(g graph.Store, stages []*incrementalBatchStage, view inc
 				}
 				if edge.To == "" || graph.IsUnresolvedTarget(edge.To) || graph.IsStub(edge.To) ||
 					rustImportedCall(edge) || isShadowedOverrideDispatchFanout(edge, confirmed, view.nodesByID) ||
-					overrideFanoutBesideBoundCall(edge, view.outByNode[node.ID], view.nodesByID, priorCallSource(
-						stage.storedGraph.semantic != "" && stage.probe.fingerprints.semantic == stage.storedGraph.semantic,
-						stage.src,
-					)) {
+					overrideFanoutBesideBoundCallLines(edge, view.outByNode[node.ID], view.nodesByID, priorLines) {
 					continue
 				}
 				// Prior lexical shadows, module shadows, and local require() bindings
