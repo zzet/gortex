@@ -85,6 +85,8 @@ type reuseVal struct {
 	// module index and later export deltas read.
 	jsBindingName   string
 	jsBindingModule string
+	// lines is on how many lines the file had this bind under this key.
+	lines int
 }
 
 // reuseResolutionTag reads the provenance tag a reuse must carry —
@@ -187,11 +189,13 @@ func recordReuseEdge(reuse map[reuseKey]*reuseVal, e *graph.Edge, target *graph.
 	} else if cur, seen := reuse[k]; seen {
 		if cur != nil && reuseBindDiffers(cur, e, semMeta) {
 			poisonReuse(reuse, k) // ambiguous -> never reuse
+		} else if cur != nil {
+			cur.lines++
 		}
 	} else {
 		reuse[k] = &reuseVal{
 			to: e.To, target: target, confidence: e.Confidence, confLabel: e.ConfidenceLabel,
-			origin: e.Origin, tier: e.Tier, resolution: reuseResolutionTag(e), semanticMeta: semMeta,
+			origin: e.Origin, tier: e.Tier, resolution: reuseResolutionTag(e), semanticMeta: semMeta, lines: 1,
 		}
 	}
 	if e.Kind != graph.EdgeCalls || e.Meta == nil {
@@ -268,16 +272,59 @@ func reuseBindDiffers(cur *reuseVal, e *graph.Edge, semMeta map[string]any) bool
 // gained a declaration in the reparse. The captured target may have been a
 // guess: a call to a method its type did not declare yet binds to another
 // type's method of that name.
-func dropReuseOfAddedNames(reuse map[reuseKey]*reuseVal, added map[string]struct{}) {
+//
+// What a type check confirmed was no guess and stays: with one more declaration
+// of the name the resolver often leaves the reference open, and a save does not
+// check the types again. That ends where the added declaration may be meant:
+// its type is the receiver, or the function has references of this kind on more
+// lines in fresh than were confirmed, and nothing here tells which one is new.
+func dropReuseOfAddedNames(reuse map[reuseKey]*reuseVal, added map[string]struct{}, fresh []*graph.Edge) {
 	if len(added) == 0 {
 		return
 	}
-	for key := range reuse {
-		if _, ok := added[key.name]; ok {
+	confirmed := make(map[*reuseVal]reuseKey)
+	for key, bind := range reuse {
+		if _, ok := added[key.name]; !ok {
+			continue
+		}
+		_, own := added[addedMember(key.recv, key.name)]
+		if bind != nil && bind.origin == graph.OriginLSPResolved && !own {
+			confirmed[bind] = key
+			continue
+		}
+		poisonReuse(reuse, key)
+	}
+	if len(confirmed) == 0 {
+		return
+	}
+	// Two references on one line are one link in the store, so they count once
+	// here too.
+	type place struct {
+		bind *reuseVal
+		line int
+	}
+	counted := make(map[place]struct{})
+	references := make(map[*reuseVal]int)
+	for _, e := range fresh {
+		bind := lookupReuseVal(reuse, e)
+		if bind == nil {
+			continue
+		}
+		at := place{bind, e.Line}
+		if _, ok := counted[at]; !ok {
+			counted[at] = struct{}{}
+			references[bind]++
+		}
+	}
+	for bind, key := range confirmed {
+		if references[bind] > bind.lines {
 			poisonReuse(reuse, key)
 		}
 	}
 }
+
+// addedMember is the entry of collectAddedNames for a member of a known type.
+func addedMember(receiver, name string) string { return receiver + "\x00" + name }
 
 // pendingWithoutAddedNames does the same for the references that were open
 // before the reparse. The forward pass skips what looks like one of them, by
@@ -297,8 +344,9 @@ func pendingWithoutAddedNames(pending []*graph.Edge, added map[string]struct{}) 
 }
 
 // collectAddedNames adds to names every name that fresh declares more often
-// than prior does for one kind and receiver. It ignores IDs, because some
-// contain a line and change when the declaration only moves.
+// than prior does for one kind and receiver, and a member's name with its
+// receiver as well (addedMember). It ignores IDs, because some contain a line
+// and change when the declaration only moves.
 func collectAddedNames(names map[string]struct{}, prior, fresh []*graph.Node) {
 	type declaration struct {
 		kind           graph.NodeKind
@@ -317,6 +365,9 @@ func collectAddedNames(names map[string]struct{}, prior, fresh []*graph.Node) {
 	for d, n := range counts {
 		if n > 0 {
 			names[d.name] = struct{}{}
+			if d.receiver != "" {
+				names[addedMember(d.receiver, d.name)] = struct{}{}
+			}
 		}
 	}
 }

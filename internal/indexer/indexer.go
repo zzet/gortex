@@ -6277,7 +6277,7 @@ func (idx *Indexer) indexFile(
 	pruneJSReuseForStage(graphPath, reuseIdx, priorNodes, result.Nodes, result.Edges, idx.nuxtBindingChecker())
 	addedNames := make(map[string]struct{})
 	collectAddedNames(addedNames, priorNodes, result.Nodes)
-	dropReuseOfAddedNames(reuseIdx, addedNames)
+	dropReuseOfAddedNames(reuseIdx, addedNames, result.Edges)
 	priorUnresolved = pendingWithoutAddedNames(priorUnresolved, addedNames)
 	markerBatch.reopenAddedNames([]string{graphPath}, addedNames)
 	if reused := applyResolvedOutEdges(idx.graph, result.Edges, reuseIdx, newNodeIDs); reused > 0 {
