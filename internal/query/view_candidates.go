@@ -220,7 +220,7 @@ func (e *Engine) viewTextCandidatesContextErr(
 	if err != nil {
 		return nil, err
 	}
-	scored := handled && !(scope.baseUnscored && len(base) > 0) && e.viewScoresComparable()
+	scored := handled && (!scope.baseUnscored || len(base) == 0) && e.viewScoresComparable()
 	// The exact-name rule needs every corpus searched under the same scope and
 	// every mask that later hides a hit: the store refuses to let an
 	// out-of-scope exact hit mask in-scope full-text hits, and a mask the
