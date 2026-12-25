@@ -3,6 +3,7 @@ package resolver
 import (
 	"fmt"
 	"hash/fnv"
+	"path"
 	"slices"
 	"strconv"
 	"strings"
@@ -119,4 +120,20 @@ func (r *Resolver) clearTargetMarks() {
 func linkedByMemory(e *graph.Edge, stashed, former bool) bool {
 	return (former || stashed && strings.HasSuffix(e.FilePath, ".rs")) &&
 		!graph.HasRestubProvenance(e) && len(graph.FormerTargets(e)) == 0
+}
+
+// remembersAnotherMethod reports whether a Go call was linked to the method of another
+// type in another directory than target until a save took that away: then target is not
+// the only method that the call could mean. If the type has embedded the one of target
+// since, it is.
+func (r *Resolver) remembersAnotherMethod(e *graph.Edge, target *graph.Node) bool {
+	of := nodeReceiverType(target)
+	return target.Language == "go" && slices.ContainsFunc(graph.FormerTargets(e), func(link graph.FormerTarget) bool {
+		owner, method := strings.CutSuffix(link.ID, "."+target.Name)
+		file, name, found := strings.Cut(owner, "::")
+		return found && method && name != of && path.Dir(file) != path.Dir(target.FilePath) &&
+			!slices.ContainsFunc(r.graph.GetOutEdges(owner), func(up *graph.Edge) bool {
+				return up.Kind == graph.EdgeComposes && strings.HasSuffix(up.To, "::"+of)
+			})
+	})
 }
