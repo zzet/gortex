@@ -127,6 +127,8 @@ import (
 // with a prefix.
 // A Python call to a module function declared with `@overload` stubs binds to
 // the one implementation in that file.
+// A save gives a Python or Dart import of a standard-library or third-party
+// module the same module target and depends_on_module edge as a fresh index.
 const ResolutionSemanticsVersion = 31
 
 // resolverVersionDomain versions the ENCODING below, not the contract. Two
