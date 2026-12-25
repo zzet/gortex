@@ -385,7 +385,9 @@ const (
 	// resolver lifts the unresolved callee target the same way
 	// EdgeCalls is lifted; a follow-up indexer pass rewrites the
 	// edge target from the callee function ID to the param node ID
-	// at the recorded position (Meta["arg_position"]).
+	// at the recorded position (Meta["arg_position"]). A call that
+	// takes one value more than once lists every position in
+	// Meta["arg_positions"] and gets one edge per parameter.
 	EdgeArgOf EdgeKind = "arg_of"
 	// EdgeReturnsTo links a callee function/method to the receiving
 	// binding at a call site (`x := f(...)` produces returns_to(f, x)).
