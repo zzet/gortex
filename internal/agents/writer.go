@@ -310,17 +310,19 @@ func mergeJSON(w io.Writer, path string, mutate func(root map[string]any, existe
 		return FileAction{}, fmt.Errorf("marshal %s: %w", path, err)
 	}
 	if backupPath != "" {
-		// Best-effort backup of the malformed original with private
-		// permissions, just before we overwrite it (never under DryRun —
-		// that returned above). AtomicWriteFile ensures an existing backup
-		// cannot retain wider permissions.
+		// Back up the malformed original with private permissions, just
+		// before we overwrite it (never under DryRun — that returned
+		// above). AtomicWriteFile ensures an existing backup cannot retain
+		// wider permissions. Without a backup the original must stay.
 		backupPerm := os.FileMode(0o600)
 		if existed && existingPerm != 0 {
 			if restricted := existingPerm & 0o600; restricted != 0 {
 				backupPerm = restricted
 			}
 		}
-		_ = AtomicWriteFile(backupPath, backupData, backupPerm)
+		if err := AtomicWriteFile(backupPath, backupData, backupPerm); err != nil {
+			return FileAction{}, fmt.Errorf("back up %s: %w", path, err)
+		}
 	}
 	perm := defaultPerm
 	if existed && existingPerm != 0 {
