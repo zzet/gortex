@@ -25,6 +25,7 @@ func TestCallsAfterTheirTargetsMoved(t *testing.T) {
 		conf     = "pub struct Config {\n    pub v: u8,\n}\nimpl Config {\n    pub fn new() -> Self {\n        Config { v: 1 }\n    }\n    pub fn load(&self) -> u8 {\n        self.v\n    }\n}\n"
 		twin     = "pub struct Config {\n    pub name: String,\n    pub deep: bool,\n}\nimpl Config {\n    pub fn new() -> Self {\n        todo!()\n    }\n    pub fn other(&self) {}\n}\n"
 		useOne   = "use one::Config;\npub fn go(c: Config) {\n    c.load();\n    Config::new();\n    one::Config::new().load();\n}\n"
+		deleted  = "-"
 		toml     = "[package]\nname = \"one\"\nversion = \"0.1.0\"\n"
 		inner    = "mod inner;\npub use inner::Config;\n"
 		split    = "use crate::x::Config;\nimpl Config {\n    pub fn new() -> Self {\n        Config\n    }\n    pub fn load(&self) -> u8 {\n        1\n    }\n}\n"
@@ -60,7 +61,7 @@ func TestCallsAfterTheirTargetsMoved(t *testing.T) {
 	for _, tc := range []struct {
 		name  string
 		files files
-		steps []files  // "" removes the file
+		steps []files  // "" removes the file, deleted does it in a batch with the files that use it
 		want  []string // the calls after each step, where they have changed
 	}{
 		{"moved, declared again, and the moved one changes", files{"src/lib.rs": lib("first"), "src/first.rs": rs, "src/second.rs": rsNone, "src/user.rs": rsUser},
@@ -127,6 +128,9 @@ func TestCallsAfterTheirTargetsMoved(t *testing.T) {
 		{"two of one name to mod.rs in one save", two,
 			[]files{{"src/a.rs": "", "src/b.rs": "", "src/a/mod.rs": conf, "src/b/mod.rs": twin}},
 			[]string{"3 src/a/mod.rs::Config.load, 4 open, 5 src/a/mod.rs::Config.new, 6 open, 6 open"}},
+		{"two of one name to mod.rs in one save, and their callers read again", two,
+			[]files{{"src/a.rs": deleted, "src/b.rs": deleted, "src/a/mod.rs": conf, "src/b/mod.rs": twin}, {"src/a.rs": conf, "src/b.rs": twin, "src/a/mod.rs": deleted, "src/b/mod.rs": deleted}},
+			[]string{"3 src/a/mod.rs::Config.load, 4 open, 5 src/a/mod.rs::Config.new, 6 open, 6 open", "3 src/a.rs::Config.load, 4 open, 5 src/a.rs::Config.new, 6 open, 6 open"}},
 		{"two of one name behind re-exports in one save", two,
 			[]files{{"src/a.rs": inner, "src/b.rs": inner, "src/a/inner.rs": conf, "src/b/inner.rs": twin}},
 			[]string{"3 src/a/inner.rs::Config.load, 4 open, 5 src/a/inner.rs::Config.new, 6 open, 6 open"}},
@@ -135,7 +139,7 @@ func TestCallsAfterTheirTargetsMoved(t *testing.T) {
 			[]string{"3 open, 4 open, 5 open, 6 open, 6 open", "3 src/a/mod.rs::Config.load, 4 open, 5 src/a/mod.rs::Config.new, 6 open, 6 open"}},
 		// The path names the module of the type that stays, so what was open is not any more.
 		{"the other one of two goes, its file exports the first", two, []files{{"src/b.rs": "pub use crate::a::Config;\n"}}, []string{staysInA}},
-		{"the other one of two goes", two, []files{{"src/b.rs": ""}}, []string{staysInA}},
+		{"the other one of two goes", two, []files{{"src/b.rs": deleted}}, []string{staysInA}},
 		{"the other one of two gets another name", two, []files{{"src/b.rs": strings.ReplaceAll(twin, "Config", "Options")}}, []string{staysInA}},
 		{"the function of the other one gets another name", two, []files{{"src/b.rs": strings.ReplaceAll(twin, "new()", "with_defaults()")}}, []string{staysInA}},
 		{"the other function goes", files{"src/lib.rs": "pub mod a;\npub mod b;\npub mod user;\n", "src/a.rs": rs, "src/b.rs": rs, "src/user.rs": "use crate::a;\npub fn go() {\n    crate::a::area(1);\n    a::area(2);\n    super::a::area(3);\n}\n"},
@@ -181,6 +185,11 @@ func TestCallsAfterTheirTargetsMoved(t *testing.T) {
 				var paths []string
 				for _, name := range slices.Sorted(maps.Keys(step)) {
 					path := filepath.Join(w.repos[0].Path, name)
+					if step[name] == deleted {
+						require.NoError(t, os.Remove(path))
+						paths = append(paths, path)
+						continue
+					}
 					if step[name] == "" {
 						require.NoError(t, os.Remove(path))
 						_, _, err := w.mi.incrementalEvictRepoRaw("app", name)
