@@ -3,6 +3,7 @@ package daemon
 import (
 	"context"
 	"fmt"
+	"strings"
 	"testing"
 )
 
@@ -134,8 +135,8 @@ func TestFederator_MergedSuppressionWarningUsesHiddenFloorAndConfirmedSummary(t 
 		t.Errorf("text-only subset floor got %v", m["text_matched_suppressed"])
 	}
 	caveat, _ := m["suppression_caveat"].(string)
-	if caveat == "" || caveat[:1] != "3" {
-		t.Errorf("merged suppression warning must use the total hidden count floor, got %q", caveat)
+	if !strings.HasPrefix(caveat, "3 ") || !strings.Contains(caveat, "pending re-verification") {
+		t.Errorf("one source's warning must survive with the total hidden count floor, got %q", caveat)
 	}
 	summary, _ := m["usage_summary"].(map[string]any)
 	if got, _ := summary["n_refs"].(float64); int(got) != 1 {

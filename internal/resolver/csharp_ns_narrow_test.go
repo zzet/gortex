@@ -392,3 +392,113 @@ func TestCSharpFileNamespaceSet_AnySliceMetaShapes(t *testing.T) {
 		t.Fatalf("[]any using_static not read: %v", ns.statics)
 	}
 }
+
+// Nested types of different classes can share a name. An unqualified name means
+// the nested type of a class around it; any other nested type is not in scope.
+func TestCSharpNamespaceNarrow_NestedTypeOfEnclosingClass(t *testing.T) {
+	const one, two = "app/One.cs", "app/Two.cs"
+	for _, tc := range []struct {
+		name string
+		line int
+		fqn  string
+		want string
+	}{
+		{name: "in the class of the nested type", line: 8, want: two + "::Person"},
+		{name: "in another class of the file", line: 15, want: one + "::Person"},
+		{name: "qualified name", line: 8, fqn: "App.Person", want: one + "::Person"},
+	} {
+		for _, kind := range []graph.EdgeKind{graph.EdgeExtends, graph.EdgeInstantiates} {
+			t.Run(tc.name+"/"+string(kind), func(t *testing.T) {
+				g := graph.New()
+				add := func(file, name, outer string, start, end int) {
+					meta := map[string]any{"scope_ns": "App"}
+					if outer != "" {
+						meta[graph.MetaEnclosingType] = outer
+					}
+					g.AddNode(&graph.Node{
+						ID: file + "::" + name, Kind: graph.KindType, Name: name, FilePath: file,
+						StartLine: start, EndLine: end, Language: "csharp", RepoPrefix: "app", Meta: meta,
+					})
+				}
+				for _, file := range []string{one, two} {
+					g.AddNode(&graph.Node{ID: file, Kind: graph.KindFile, Name: file, FilePath: file, Language: "csharp", RepoPrefix: "app"})
+				}
+				add(one, "Person", "", 3, 5)
+				add(two, "Two", "", 3, 12)
+				add(two, "Person", "Two", 5, 7)
+				add(two, "Employee", "Two", 8, 11)
+				add(two, "Other", "", 14, 17)
+				ref := &graph.Edge{From: two + "::Employee", To: "unresolved::Person", Kind: kind, FilePath: two, Line: tc.line}
+				if tc.line > 12 {
+					ref.From = two + "::Other"
+				}
+				if tc.fqn != "" {
+					ref.Meta = map[string]any{"target_fqn": tc.fqn}
+				}
+				g.AddEdge(ref)
+
+				New(g).ResolveAll()
+
+				assert.Equal(t, tc.want, ref.To)
+			})
+		}
+	}
+}
+
+// Two types around a reference can each have a nested type of its name. C#
+// takes the one of the innermost type, and a type is not around its own base
+// list. The extractor keeps one node per type name and file, so the IDs of the
+// two X are made up here.
+func TestCSharpNamespaceNarrow_InnermostEnclosingClassWins(t *testing.T) {
+	// 1  class Outer {
+	// 2      class X { }
+	// 3      class Mid : X {
+	// 4          class X { }
+	// 5          void M() { X x; }
+	// 6      }
+	// 7      void N() { X x; }
+	// 8  }
+	const file = "app/One.cs"
+	for _, tc := range []struct {
+		name    string
+		from    string
+		line    int
+		oneLine bool
+		want    string
+	}{
+		{name: "in the inner class", from: file + "::Mid.M", line: 5, want: file + "::Mid.X"},
+		{name: "in the outer class", from: file + "::Outer.N", line: 7, want: file + "::Outer.X"},
+		{name: "in the base list of the inner class", from: file + "::Mid", line: 3, want: file + "::Outer.X"},
+		{name: "in the base list of a merged part", from: "app/Main.cs::Mid", line: 3, want: file + "::Outer.X"},
+		{name: "in the base list of the outer class", from: file + "::Outer", line: 1},
+		{name: "all on one line, smaller ID", from: file + "::Mid.M", line: 1, oneLine: true, want: file + "::Mid.X"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			g := graph.New()
+			add := func(id, name, outer string, start, end int) *graph.Node {
+				if tc.oneLine {
+					start, end = 1, 1
+				}
+				n := &graph.Node{
+					ID: file + "::" + id, Kind: graph.KindType, Name: name, FilePath: file,
+					StartLine: start, EndLine: end, Language: "csharp",
+					Meta: map[string]any{graph.MetaEnclosingType: outer},
+				}
+				g.AddNode(n)
+				return n
+			}
+			add("Outer", "Outer", "", 1, 8)
+			add("Mid", "Mid", "Outer", 3, 6)
+			outerX, midX := add("Outer.X", "X", "Outer", 2, 2), add("Mid.X", "X", "Mid", 4, 4)
+			ref := &graph.Edge{From: tc.from, FilePath: file, Line: tc.line}
+
+			for _, candidates := range [][]*graph.Node{{outerX, midX}, {midX, outerX}} {
+				var got string
+				if n := New(g).csharpNestedTypeInScope(ref, candidates); n != nil {
+					got = n.ID
+				}
+				assert.Equal(t, tc.want, got, "first candidate: %s", candidates[0].ID)
+			}
+		})
+	}
+}

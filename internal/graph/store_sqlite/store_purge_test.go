@@ -38,7 +38,8 @@ func seedRepoRows(t *testing.T, db *sql.DB, prefix string) {
 	// An edge from the repo's node to a shared '' global external: PurgeRepo
 	// must delete this edge (its from_id is a repo node) but NEVER the ''
 	// target node.
-	exec(`INSERT INTO edges (from_id, to_id, kind) VALUES (?, 'external_call::dep:shared', 'calls')`, nodeID)
+	writeTextEdges(t, db)
+	exec(`INSERT INTO edges_text (from_id, to_id, kind) VALUES (?, 'external_call::dep:shared', 'calls')`, nodeID)
 	exec(`INSERT INTO vectors (node_id, repo_prefix, parent_id, dims, vec) VALUES (?, ?, '', 1, X'00')`, nodeID, prefix)
 	exec(`INSERT INTO vectors (node_id, repo_prefix, parent_id, dims, vec) VALUES (?, ?, ?, 1, X'00')`, chunkID, prefix, nodeID)
 
@@ -107,7 +108,7 @@ func TestPurgeRepo_ClearsEveryTable_LeavesOthersAndGlobals(t *testing.T) {
 		assert.Equal(t, 0, countByPrefix(t, s.db, tbl, "repoA"), "repoA %s cleared", tbl)
 	}
 	var edgesFromA int
-	require.NoError(t, s.db.QueryRow(`SELECT COUNT(*) FROM edges WHERE from_id LIKE 'repoA::%'`).Scan(&edgesFromA))
+	require.NoError(t, s.db.QueryRow(`SELECT COUNT(*) FROM edges_text WHERE from_id LIKE 'repoA::%'`).Scan(&edgesFromA))
 	assert.Equal(t, 0, edgesFromA, "repoA edges gone")
 
 	// repoB untouched across the board.

@@ -11,7 +11,7 @@ import (
 	"github.com/zzet/gortex/internal/graph"
 )
 
-// The generated from_repo / to_repo_unresolved columns are SQL mirrors of
+// The generated repo / unresolved_repo columns of symbol_ids are SQL mirrors of
 // graph.RepoPrefixOfID / graph.UnresolvedRepoPrefix. This parity test is the
 // drift fence: every id shape the encodings produce must classify byte-for-
 // byte identically in SQLite and in Go (NULL in SQL pairs with "not an
@@ -35,7 +35,8 @@ func TestEdgeScopeColumnsMirrorGoHelpers(t *testing.T) {
 		s.AddEdge(&graph.Edge{From: sh.from, To: sh.to, Kind: graph.EdgeCalls, FilePath: sh.from, Line: i + 1})
 	}
 
-	rows, err := s.db.Query(`SELECT from_id, to_id, from_repo, to_repo_unresolved FROM edges`)
+	rows, err := s.db.Query(`SELECT source.text, target.text, source.repo, target.unresolved_repo FROM edges
+JOIN symbol_ids AS source ON source.key = from_key JOIN symbol_ids AS target ON target.key = to_key`)
 	require.NoError(t, err)
 	defer rows.Close()
 	checked := 0
@@ -44,11 +45,11 @@ func TestEdgeScopeColumnsMirrorGoHelpers(t *testing.T) {
 		var toRepoU sql.NullString
 		require.NoError(t, rows.Scan(&fromID, &toID, &fromRepo, &toRepoU))
 		require.Equal(t, graph.RepoPrefixOfID(fromID), fromRepo,
-			"from_repo must mirror RepoPrefixOfID for %q", fromID)
+			"repo must mirror RepoPrefixOfID for %q", fromID)
 		if graph.IsUnresolvedTarget(toID) {
 			require.True(t, toRepoU.Valid, "unresolved shape %q must classify", toID)
 			require.Equal(t, graph.UnresolvedRepoPrefix(toID), toRepoU.String,
-				"to_repo_unresolved must mirror UnresolvedRepoPrefix for %q", toID)
+				"unresolved_repo must mirror UnresolvedRepoPrefix for %q", toID)
 		}
 		checked++
 	}

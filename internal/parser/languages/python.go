@@ -2,7 +2,6 @@ package languages
 
 import (
 	"strings"
-	"unicode"
 
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/parser"
@@ -39,6 +38,9 @@ const qPyAll = `
 
   (call
     function: (identifier) @call.name) @call.expr
+
+  (decorator
+    (identifier) @deco.name) @deco.expr
 
   (call
     function: (attribute
@@ -180,6 +182,7 @@ func (e *PythonExtractor) Extract(filePath string, src []byte) (*parser.Extracti
 	var assigns []pyAssign
 
 	var calls []pyDeferredCall
+	var bareDecorators []pyDeferredCall
 	var typeUses []deferredTypeUse
 	var topLevelVars []pyDeferredVar
 
@@ -220,6 +223,18 @@ func (e *PythonExtractor) Extract(filePath string, src []byte) (*parser.Extracti
 				line:        expr.StartLine + 1,
 				expr:        expr.Node,
 				returnUsage: classifyReturnUsage(expr.Node, src, pyReturnUsageSpec),
+			})
+
+		case m.Captures["deco.expr"] != nil:
+			// `@name` with no call: Python runs it as `name(func)` when the
+			// definition executes, the same call `@name(...)` already makes
+			// through the call.expr pattern. Held until the file's
+			// definitions and imports are known.
+			expr := m.Captures["deco.expr"]
+			bareDecorators = append(bareDecorators, pyDeferredCall{
+				name: m.Captures["deco.name"].Text,
+				line: expr.StartLine + 1,
+				expr: expr.Node,
 			})
 
 		case m.Captures["subcall.expr"] != nil:
@@ -272,7 +287,7 @@ func (e *PythonExtractor) Extract(filePath string, src []byte) (*parser.Extracti
 			// rule, are both applied in buildPyScopedTypeEnv once the
 			// binding's scope is known.
 			callee := m.Captures["uvar.callee"].Text
-			if callee != "" && unicode.IsUpper(rune(callee[0])) {
+			if isPyCapitalized(callee) {
 				assigns = append(assigns, pyAssign{
 					name: m.Captures["uvar.name"].Text, typeName: callee,
 					line: m.Captures["uvar.def"].StartLine + 1,
@@ -325,6 +340,21 @@ func (e *PythonExtractor) Extract(filePath string, src []byte) (*parser.Extracti
 	// instantiation, inheritance, isinstance/issubclass, static/class
 	// access, and decorator references to Capitalized type names.
 	emitPythonReferenceForms(root, src, filePath, fileID, funcRanges, result)
+
+	// A call that names a class of this file (`Pos.from_dict(x)`) states
+	// its receiver type exactly, so it can bind like a `self` call instead
+	// of competing with every same-named method in the repo.
+	classMethods := pyClassNamedCallTargets(root, src, filePath, result.Nodes)
+
+	// A bare decorator counts as a call only when this file defines the
+	// name at module level or imports it. Builtins such as `@property`,
+	// `@staticmethod` and `@classmethod` are neither, so they add no edge.
+	for _, d := range bareDecorators {
+		if _, imported := lookupPyImport(d.name, imports); imported || relBound[d.name] ||
+			pyDefinesModuleCallable(result.Nodes, filePath, d.name) {
+			calls = append(calls, d)
+		}
+	}
 
 	for _, c := range calls {
 		ownerFunc := findEnclosingFunc(funcRanges, c.line)
@@ -391,6 +421,16 @@ func (e *PythonExtractor) Extract(filePath string, src []byte) (*parser.Extracti
 			default:
 				if recvType, ok := scoped.lookup(ownerFunc, c.receiver); ok {
 					edge.Meta = map[string]any{"receiver_type": recvType}
+				} else if target := filePath + "::" + c.receiver + "." + c.name; classMethods[target] {
+					// `Pos.from_dict(x)` on a class of this file that declares
+					// from_dict itself: the target is that method (its first
+					// definition, when overloads or a redefinition add more).
+					// Bound here rather than through receiver_type, which the
+					// resolver matches by class name within a directory and
+					// so cannot tell this file's Pos from a sibling module's.
+					// An inherited method is left untyped, as before.
+					edge.To = target
+					edge.Origin = graph.OriginASTResolved
 				} else if strings.Contains(c.receiver, ".") || strings.Contains(c.receiver, "(") {
 					stampFactoryChainReceiver(edge, c.receiver,
 						resolveChainType(c.receiver, scoped.flatten(ownerFunc), result))
@@ -1417,4 +1457,16 @@ func lookupPyImport(receiver string, imports map[string]string) (string, bool) {
 		}
 	}
 	return "", false
+}
+
+// pyDefinesModuleCallable reports whether the file defines name as a
+// module-level function or class.
+func pyDefinesModuleCallable(nodes []*graph.Node, filePath, name string) bool {
+	id := filePath + "::" + name
+	for _, n := range nodes {
+		if n.ID == id && (n.Kind == graph.KindFunction || n.Kind == graph.KindType) {
+			return true
+		}
+	}
+	return false
 }

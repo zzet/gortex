@@ -43,6 +43,10 @@ var errPathUnresolved = errors.New("path is not absolute and no indexed repo cou
 // responsible for the location.
 var errPathEscape = errors.New("relative path escapes the indexed repo root")
 
+// errPathRepoLoading replaces errPathEscape while warmup has yet to admit the
+// configured repository, or its linked worktree, that holds the path.
+var errPathRepoLoading = errors.New("repository is still loading")
+
 // errPathAmbiguousCheckout is returned when an unrouted path resolves to
 // existing files in both the main checkout and a linked worktree. Silently
 // preferring main here is the 2026-09-24 live incident: an unrouted mutation
@@ -694,6 +698,9 @@ func (s *Server) guardResolvedPathWithinRoots(ctx context.Context, roots []strin
 		if !s.confineCallerPaths(ctx) || (s.multiIndexer == nil && s.indexer == nil) {
 			return nil
 		}
+		if s.pathRepoStillLoading(resolvedPath) {
+			return repoLoadingPathError(requestedPath)
+		}
 		return fmt.Errorf("%w: %q cannot be checked against an indexed repository root: no repository is tracked yet", errPathEscape, requestedPath)
 	}
 	real := filepath.Clean(resolvedPath)
@@ -712,9 +719,32 @@ func (s *Server) guardResolvedPathWithinRoots(ctx context.Context, roots []strin
 	if _, routed, err := s.routedCheckoutForPath(ctx, real); err == nil && routed {
 		return nil
 	}
+	if s.pathRepoStillLoading(real) {
+		return repoLoadingPathError(requestedPath)
+	}
 	// The resolved target is deliberately not echoed: naming it would let a
 	// caller read link targets anywhere on the host one refusal at a time.
 	return fmt.Errorf("%w: %q resolves outside every indexed repository root", errPathEscape, requestedPath)
+}
+
+// pathRepoStillLoading reports whether a path the confinement guard is about
+// to refuse belongs to a configured repository that has not finished loading.
+// A repository registers before its linked worktrees are discovered and routed,
+// so until warmup ends a worktree of a ready repository is still loading too.
+func (s *Server) pathRepoStillLoading(path string) bool {
+	rec, ok := s.multiIndexer.RepoLoadAdmissionForPath(path)
+	if !ok || rec.State == indexer.RepoLoadIdentityPending {
+		return false
+	}
+	// The lookup also matches a directory above a configured root.
+	if pathkey.HasPathPrefix(rec.Root, path) && !pathkey.EqualPaths(rec.Root, path) {
+		return false
+	}
+	return rec.State.Loading() || rec.State.Ready() && s.warmupSnapshot().enrichmentIncomplete()
+}
+
+func repoLoadingPathError(requestedPath string) error {
+	return fmt.Errorf("%w: %q belongs to a configured repository that the daemon has not finished loading; the path is not wrong, retry this call shortly", errPathRepoLoading, requestedPath)
 }
 
 // resolveNearestExistingAncestor symlink-resolves the longest existing prefix
@@ -1094,13 +1124,22 @@ func (s *Server) recordPendingSavings(ctx context.Context, pending []pendingSavi
 	}
 }
 
-func (s *Server) repoRelativeForRequest(ctx context.Context, absPath string) string {
+// repoRelativeForRequest spells a file the way graph keys do, for the checkout
+// this request reads. Edits and the file watcher name files by absolute path.
+// The marks of the request itself (markRequestStoreBusy, deferred projections)
+// carry graph paths, which are already spelled that way and stay as they are:
+// repoRelative would resolve one against the daemon's working directory and, in
+// a daemon started inside a tracked repository, return that repository instead.
+func (s *Server) repoRelativeForRequest(ctx context.Context, path string) string {
+	if !filepath.IsAbs(path) {
+		return graphPathKey(path)
+	}
 	if view := requestViewPathRoot(ctx); view.root != "" && !requestReadsCommittedTree(ctx) {
-		if rel, ok := view.graphPath(absPath); ok {
+		if rel, ok := view.graphPath(path); ok {
 			return rel
 		}
 	}
-	return s.repoRelative(absPath)
+	return s.repoRelative(path)
 }
 
 // repoRelative converts an absolute path to a repo-prefixed or root-relative

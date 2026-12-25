@@ -180,6 +180,7 @@ func TestSavingACalleeLeavesNoDataflowToALostParameter(t *testing.T) {
 		name, prefix string
 		whole        bool // the edges are those of a whole index
 	}{
+		{"second field of a name", "type Extra struct{ ID string }\n\nfunc Prefix(id string) string {\n\treturn id\n}\n\n", true},
 		{"renamed", "func Prefix(name string) string {\n\treturn name\n}\n\n", true},
 		{"second parameter", "func Prefix(first string, more ...int) string {\n\treturn first\n}\n\n", true},
 		{"reordered", "func Prefix(more int, first string) string {\n\treturn first\n}\n\n", true},

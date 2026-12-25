@@ -98,6 +98,10 @@ func (b *SparseGenerationBuilder) buildWorkingTreeLayer(ctx context.Context, req
 	var reenter func(context.Context, bool) (context.Context, error)
 	var leave func()
 	req.PrePublish = func(ctx context.Context, generation int64) error {
+		if watcher, _ := ctx.Value(treeMoveCommitKey{}).(*backgroundLaneYield); watcher != nil &&
+			req.captureControlAbsences != nil {
+			req.captureControlAbsences(ctx)
+		}
 		if req.prePublishBarrier != nil {
 			req.prePublishBarrier()
 		}
@@ -537,6 +541,13 @@ func (b *SparseGenerationBuilder) buildEditDelta(ctx context.Context, req BuildR
 			}
 		}()
 		var cloneProjection *cloneFollowupProjection
+		// A build prepared outside the lane still has to queue for it: a
+		// mutation goes on canceling that one.
+		if lane, _ := ctx.Value(importBuildLaneKey{}).(*importBuildLane); lane == nil || !lane.detached {
+			if err := holdByteMutation(ctx, true); err != nil {
+				return err
+			}
+		}
 		delta, err := b.runEditDelta(ctx, req, plan, handle, &report, &cloneProjection)
 		if err != nil {
 			return err
@@ -613,6 +624,9 @@ func (b *SparseGenerationBuilder) buildEditDelta(ctx context.Context, req BuildR
 		}
 		report.Work.mark("separate_masks_producers")
 		if req.PrePublish != nil {
+			if req.contentProof.active() && !req.contentProof.isUnbounded() {
+				defer pauseTreeMoveAbort(ctx)()
+			}
 			if err := b.measurePrepublish(&report, func() error {
 				return req.PrePublish(req.contentProof.readSet(ctx, plan.indexed, plan.deleted), generationID)
 			}); err != nil {
@@ -651,6 +665,8 @@ func (b *SparseGenerationBuilder) buildEditDelta(ctx context.Context, req BuildR
 		published = true
 		return nil
 	}()
+	// Refused or torn, the build must not start over while a mutation waits.
+	_ = holdByteMutation(ctx, false)
 	report.Work.finish(b.Store, generationID, &report)
 	report.Duration = time.Since(started)
 	return generationID, report, buildErr

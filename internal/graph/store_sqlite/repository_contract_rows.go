@@ -96,7 +96,9 @@ func (s *Store) drainBaseRepoContractRows(ctx context.Context, prefix string, wa
 			if err := ctx.Err(); err != nil {
 				return err
 			}
-			s.yieldToEditWriters(ctx)
+			if err := s.yieldToEditWriters(ctx); err != nil {
+				return err
+			}
 			if err := s.awaitWALUnderCeiling(ctx, baseViewGeneration, walEpisode); err != nil {
 				return err
 			}

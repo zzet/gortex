@@ -1,6 +1,10 @@
 package resolver
 
-import "github.com/zzet/gortex/internal/graph"
+import (
+	"strings"
+
+	"github.com/zzet/gortex/internal/graph"
+)
 
 // Incremental single-file resolve: skip re-resolving a file's references that
 // were already unresolved before the edit.
@@ -64,9 +68,13 @@ func (r *Resolver) SetIncrementalSkip(priorUnresolved []*graph.Edge) {
 // kind, receiver type, referenced name — independent of line number and of
 // whether the edge is currently resolved. The captured prior edges and the
 // freshly re-parsed ones run through the same function, so an unchanged
-// reference produces the same key and is recognised as a carry-over.
+// reference produces the same key and is recognised as a carry-over. A Go name
+// keeps the form it is written in: an open `x.run()` says nothing about `run()`.
 func (r *Resolver) edgeShape(e *graph.Edge) string {
-	name := identifierFromTarget(graph.UnresolvedName(e.To))
+	name := graph.UnresolvedName(e.To)
+	if !strings.HasSuffix(e.FilePath, ".go") {
+		name = identifierFromTarget(name)
+	}
 	return e.From + "\x1f" + string(e.Kind) + "\x1f" + edgeReceiverType(e) + "\x1f" + name
 }
 

@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 
@@ -42,7 +43,10 @@ func seedOlderStore(t *testing.T, version, nodes int) string {
 	}
 	require.NoError(t, s.AddBatchChecked(batch, edges))
 	require.NoError(t, s.Close())
-	withRawDB(t, path, func(db *sql.DB) { require.NoError(t, setUserVersion(db, version)) })
+	withRawDB(t, path, func(db *sql.DB) {
+		useTextEdges(t, db)
+		require.NoError(t, setUserVersion(db, version))
+	})
 	return path
 }
 
@@ -210,16 +214,27 @@ func TestUpgradeFreeSpaceEstimateCoversMeasuredUpgrades(t *testing.T) {
 			before, err := os.Stat(path)
 			require.NoError(t, err)
 
+			// A graph conversion folds the -wal after every transaction, so its
+			// peak is only seen from outside.
 			var walPeak int64
-			sample := func() {
-				if info, err := os.Stat(path + "-wal"); err == nil && info.Size() > walPeak {
-					walPeak = info.Size()
+			stop, sampled := make(chan struct{}), make(chan struct{})
+			go func() {
+				defer close(sampled)
+				for {
+					if info, err := os.Stat(path + "-wal"); err == nil && info.Size() > walPeak {
+						walPeak = info.Size()
+					}
+					select {
+					case <-stop:
+						return
+					case <-time.After(time.Millisecond):
+					}
 				}
-			}
-			s, err := Open(path, WithRebuild(), withDiskAvail(fixedDiskAvail(1<<50)),
-				withUpgradeHook(func(upgradePoint, int) { sample() }))
+			}()
+			s, err := Open(path, WithRebuild(), withDiskAvail(fixedDiskAvail(1<<50)))
+			close(stop)
+			<-sampled
 			require.NoError(t, err)
-			sample() // Open's own writes after the stamp land in the same WAL
 			require.NoError(t, s.CheckpointWAL())
 			after, err := os.Stat(path)
 			require.NoError(t, err)
@@ -228,14 +243,14 @@ func TestUpgradeFreeSpaceEstimateCoversMeasuredUpgrades(t *testing.T) {
 			growth := max(after.Size()-before.Size(), 0)
 			measured := uint64(walPeak + growth)
 			live := space.stats.livePages() * space.stats.pageSize
-			t.Logf("v%d -> v%d: live=%d wal_peak=%d (%.3f x live) growth=%d (%.3f x live); estimate wal=%d growth=%d need=%d (%.2f x measured)",
+			t.Logf("v%d -> v%d: live=%d wal_peak=%d (%.3f x live) growth=%d (%.3f x live); estimate wal=%d growth=%d conversion=%d need=%d (%.2f x measured)",
 				source.version, currentSchemaVersion, live, walPeak, float64(walPeak)/float64(live), growth, float64(growth)/float64(live),
-				space.estimate.WALPeak, space.estimate.Growth, space.estimate.Need, float64(space.estimate.Need)/float64(measured))
+				space.estimate.WALPeak, space.estimate.Growth, space.estimate.Conversion, space.estimate.Need, float64(space.estimate.Need)/float64(measured))
 			require.GreaterOrEqual(t, space.estimate.Need, measured, "the precheck must never admit an upgrade the disk cannot hold")
 			if live >= upgradeSpaceHeadroom {
 				// Once the fixed allowance no longer dominates, the model alone
 				// must keep a margin over what the upgrade really wrote.
-				require.GreaterOrEqual(t, float64(space.estimate.WALPeak+space.estimate.Growth), 1.25*float64(measured),
+				require.GreaterOrEqual(t, float64(space.estimate.WALPeak+space.estimate.Growth+space.estimate.Conversion), 1.25*float64(measured),
 					"the shares need a 1.25x margin over the measured upgrade")
 			}
 		})

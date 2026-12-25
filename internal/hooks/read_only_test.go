@@ -22,6 +22,12 @@ func TestFileIndexStatusReadOnlyPrecedesIndexed(t *testing.T) {
 	if !((fileIndexStatus{ReadOnly: true, Indexed: true}).noGraphAnswer()) {
 		t.Fatal("independent read-only fact must precede indexed")
 	}
+	building := fileIndexStatusFromCoverage(daemon.FileCoverageResult{
+		Tracked: true, View: &daemon.ProbeView{Kind: daemon.ProbeViewUnrouted}, MutationState: "read_only",
+	})
+	if !building.ReadOnly || !building.MutationKnown || building.Indexed {
+		t.Fatalf("a refusal must count while the view is being built: %+v", building)
+	}
 }
 
 func TestReadOnlyNativeDoorsKeepOneProbeAndRecoveryAcrossModes(t *testing.T) {

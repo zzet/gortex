@@ -720,7 +720,8 @@ func (s *Store) ContractSeedEdgesContext(ctx context.Context, repo string) ([]*g
 	if err != nil {
 		return nil, err
 	}
-	rows, err := s.db.QueryContext(ctx, repoContractEdgesByKindsQuery(), string(reposJSON), string(kindsJSON), s.viewGen)
+	read := s.newEdgeReader()
+	rows, err := s.db.QueryContext(ctx, read.sql(repoContractEdgesByKindsQuery()), string(reposJSON), string(kindsJSON), s.viewGen)
 	if err != nil {
 		return nil, err
 	}
@@ -728,7 +729,7 @@ func (s *Store) ContractSeedEdgesContext(ctx context.Context, repo string) ([]*g
 	var out []*graph.Edge
 	for rows.Next() {
 		var repoPrefix string
-		edge, err := s.scanEdgeCursor(repoPrefixedEdgeScanner{scanner: rows, repo: &repoPrefix})
+		edge, err := read.scan(repoPrefixedEdgeScanner{scanner: rows, repo: &repoPrefix})
 		if err != nil {
 			return nil, err
 		}

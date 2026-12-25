@@ -423,6 +423,10 @@ type Server struct {
 	// until InitSuppressions fires; the review flow tolerates a nil store.
 	suppressions *suppressionManager
 
+	// detectFlights single-flights identical concurrent detect_changes
+	// computations (detect_singleflight.go). The zero value is ready.
+	detectFlights detectFlightRegistry
+
 	// mutationReceipts tracks watcher tickets that outlive an edit response.
 	// Safety-critical graph consumers wait on these receipts before reading the
 	// graph, so a slow patch is explicit rather than a silent stale read. Test
@@ -457,6 +461,10 @@ type Server struct {
 	// test and embedded servers need no constructor wiring.
 	mutationCommits    mutationCommitLedger
 	pendingSourceFiles pendingSourceRegistry
+
+	// slowSourceReads holds the checkouts whose files a name search could not
+	// all read in time (source_name_search.go).
+	slowSourceReads slowSourceReads
 
 	// mutationPreCommitHook is a fault-injection seam, nil in production. It
 	// fires between registering a commit and the cancellation gate that guards

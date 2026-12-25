@@ -54,7 +54,7 @@ func TestBFSQueryUsesEdgeIndex(t *testing.T) {
 	forwardPlan := queryPlan(t, s, forwardQ, "A", 3, string(graph.EdgeCalls), baseViewGeneration, 50)
 	// Naming the index is not enough: a plan that seeks edges_by_from on
 	// view_gen alone reads the whole generation for every hop.
-	if !strings.Contains(forwardPlan, "edges_by_from (view_gen=? AND from_id=?") {
+	if !strings.Contains(forwardPlan, "edges_by_from (view_gen=? AND from_key=?") {
 		t.Fatalf("forward BFS plan does not seek edges_by_from on the frontier node:\n%s", forwardPlan)
 	}
 	// The edges table must not be reached by a full scan (alias e).
@@ -64,7 +64,7 @@ func TestBFSQueryUsesEdgeIndex(t *testing.T) {
 
 	backwardQ := buildBFSQuery(graph.DirectionBackward, 1, 1, true)
 	backwardPlan := queryPlan(t, s, backwardQ, "C", 3, string(graph.EdgeCalls), baseViewGeneration, 50)
-	if !strings.Contains(backwardPlan, "edges_by_to (view_gen=? AND to_id=?") {
+	if !strings.Contains(backwardPlan, "edges_by_to (view_gen=? AND to_key=?") {
 		t.Fatalf("backward BFS plan does not seek edges_by_to on the frontier node:\n%s", backwardPlan)
 	}
 	if strings.Contains(backwardPlan, "SCAN edges") || strings.Contains(backwardPlan, "SCAN e ") {

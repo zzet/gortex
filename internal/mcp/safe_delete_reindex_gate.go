@@ -13,9 +13,12 @@ import (
 	"github.com/zzet/gortex/internal/indexer"
 )
 
-// A real safe_delete_symbol takes its decisive reads only where a re-index in
-// flight cannot hide a reference:
+// A real safe_delete_symbol takes its decisive reads only where neither the
+// startup nor a re-index in flight can hide a reference:
 //
+//   - the startup has resolved the references in and between the repositories:
+//     one that was never bound is in no ledger of parked references (refused at
+//     once; semantic enrichment, which follows, is not waited for);
 //   - no whole-repository re-index is running anywhere, since the caller may
 //     live in that repository (refused at once, naming the repositories);
 //   - no indexer has files half replaced, from the restub that parks their
@@ -133,6 +136,23 @@ func (s *Server) quietReindexSnapshot(ctx context.Context, deadline time.Time) (
 			return snapshot, nil, ctx.Err()
 		}
 	}
+}
+
+func (s *Server) unresolvedReferencesRefusal() *mcp.CallToolResult {
+	w := s.warmupSnapshot()
+	data := map[string]any{"reason": "references_unresolved", "retry_scope": "read_only", "delivery_unknown": false}
+	hint := "retry once they are resolved"
+	if w.warming() {
+		data["phase"], data["percent"] = w.phase, w.percent
+	} else if w.incomplete {
+		hint = "resolving them failed at startup: retry later, or restart the daemon if this stays"
+	}
+	return NewStructuredErrorResult(StructuredError{
+		ErrorCode: ErrCodeFileViewPending,
+		Message:   "the references in the index are not resolved yet" + w.progress() + " and cannot be counted; nothing was deleted; " + hint,
+		Retriable: true,
+		Data:      data,
+	})
 }
 
 func reindexInFlightRefusal() *mcp.CallToolResult {

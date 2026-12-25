@@ -301,10 +301,13 @@ func hasReactRouterMarkers(src []byte) bool {
 // extractReactRouterRoutes mines `<Route path=...>` JSX elements and
 // createBrowserRouter object `path:` entries into GET provider contracts on the
 // canonical path model so they pair with fetch consumers.
-func (h *HTTPExtractor) extractReactRouterRoutes(filePath, text string, lines []string, fileNodes []*graph.Node, lang string, tree *parser.ParseTree) []Contract {
+func (h *HTTPExtractor) extractReactRouterRoutes(filePath, text string, lines []string, fileNodes []*graph.Node, lang string, tree *parser.ParseTree, syntax *jsSyntax) []Contract {
 	var out []Contract
 	seen := map[string]bool{}
 	emit := func(p string, off int) {
+		if syntax.inComment(off) {
+			return
+		}
 		p = strings.TrimSpace(p)
 		if p == "" || p == "*" {
 			return

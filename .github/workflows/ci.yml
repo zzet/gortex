@@ -329,8 +329,23 @@ jobs:
           make test "PKGS=-count=1 -run '^TestEditLoopCommandRetainsActualRowsAndSeededBreaches\$\$' ./bench/check-budgets"
           make test "PKGS=-count=1 -tags=gortex_edit_gate_seed -run '^(TestEditGateACKSeedRunsInsideActualAdmittedWrite|TestEditGateClosedSeedUsesRealAdmissionAndPauseCounter)\$\$' ./internal/mcp ./internal/graph/store_sqlite"
 
+      # The linter nearly fills the memory of a 16 GB runner, and some of these
+      # jobs were shut down halfway. The limits below keep it smaller, and the
+      # swap is there for what they do not catch.
+      - name: Add swap for the linter
+        run: |
+          file="$(df --output=avail,target / /mnt | sort -n | awk 'END{print $2}')/linter.swap"
+          if sudo fallocate -l 10G "$file" && sudo chmod 600 "$file" && sudo mkswap "$file" && sudo swapon "$file"; then
+            free -m
+          else
+            echo '::warning::no extra swap for the linter'
+          fi
+
       - name: golangci-lint
         uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a # v9
+        env:
+          GOMEMLIMIT: 6GiB
+          GOGC: '50'
         with:
           version: v2.14.0
           args: --timeout=15m
