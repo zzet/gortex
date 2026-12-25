@@ -6271,6 +6271,9 @@ func (idx *Indexer) indexFile(
 	if len(legacyIDs) > 0 {
 		reuseIdx, priorUnresolved = nil, nil
 	}
+	if reuseIdx == nil {
+		markerBatch.reopenFiles([]string{graphPath})
+	}
 	pruneJSReuseForStage(graphPath, reuseIdx, priorNodes, result.Nodes, result.Edges, idx.nuxtBindingChecker())
 	addedNames := make(map[string]struct{})
 	collectAddedNames(addedNames, priorNodes, result.Nodes)

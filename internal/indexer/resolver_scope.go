@@ -94,6 +94,25 @@ func (b *reparsePendingEnrichmentBatch) reopenAddedNames(files []string, added m
 	b.deferredPriorPending = pendingWithoutAddedNames(b.deferredPriorPending, added)
 }
 
+// reopenFiles drops what earlier bodies of these files recorded as open. A body
+// whose references all have to be looked up again, for example because its
+// imports changed, may not be kept from it by a body that it joined.
+func (b *reparsePendingEnrichmentBatch) reopenFiles(files []string) {
+	if b == nil {
+		return
+	}
+	files = slices.DeleteFunc(files, func(file string) bool {
+		_, recorded := b.deferredResolverFiles[file]
+		return !recorded
+	})
+	if len(files) == 0 {
+		return
+	}
+	b.deferredPriorPending = slices.DeleteFunc(b.deferredPriorPending, func(e *graph.Edge) bool {
+		return e == nil || slices.Contains(files, e.FilePath)
+	})
+}
+
 // recordDeferredPriorBindings files one structural chunk's carried bindings
 // for the deferred catch-up (edit_delta_prior_bindings.go).
 func (b *reparsePendingEnrichmentBatch) recordDeferredPriorBindings(bindings map[string]resolver.PriorBinding) {
