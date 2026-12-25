@@ -31,6 +31,7 @@ func TestParkedRustCallFollowsItsMethod(t *testing.T) {
 	}{
 		{"still there", old + "::Arg.long", graph.OriginASTInferred, []*graph.Node{typ(old, "Arg", ""), method(old, "Arg", "long", "")}, old + "::Arg.long", ""},
 		{"in another file", old + "::Arg.long", graph.OriginASTInferred, []*graph.Node{typ("app/one/src/new.rs", "Arg", ""), method("app/one/src/new.rs", "Arg", "long", "")}, "app/one/src/new.rs::Arg.long", ""},
+		{"of a type that a macro declares", old + "::Arg.long", graph.OriginASTInferred, []*graph.Node{method("app/one/src/new.rs", "Arg", "long", "")}, "app/one/src/new.rs::Arg.long", ""},
 		{"of a type with parameters", old + "::Arg<T>.long", graph.OriginASTResolved, []*graph.Node{typ("app/one/src/new.rs", "Arg", ""), method("app/one/src/new.rs", "Arg<U>", "long", "")}, "app/one/src/new.rs::Arg<U>.long", ""},
 		{"confirmed by a language server", old + "::Arg.long", graph.OriginLSPResolved, []*graph.Node{typ("app/one/src/new.rs", "Arg", ""), method("app/one/src/new.rs", "Arg", "long", "")}, "app/one/src/new.rs::Arg.long", graph.OriginASTResolved},
 		{"beside another type with the method", old + "::Arg.long", graph.OriginASTInferred, []*graph.Node{typ("app/one/src/new.rs", "Arg", ""), method("app/one/src/new.rs", "Arg", "long", ""), typ(old, "Flag", ""), method(old, "Flag", "long", "")}, "app/one/src/new.rs::Arg.long", ""},
@@ -123,7 +124,7 @@ func TestRustMovesKeepsCallsFromAnotherType(t *testing.T) {
 			call := &graph.Edge{From: run.ID, To: method.ID, Kind: graph.EdgeCalls, FilePath: run.FilePath}
 			graph.StashRestubProvenance(call)
 			call.To = graph.UnresolvedMarker + "long"
-			NewRustMoves(g, &parser.ExtractionResult{Edges: tc.fresh}).Park(call, method)
+			NewRustMoves(g, &parser.ExtractionResult{Edges: tc.fresh}, nil).Park(call, method)
 			require.Equal(t, tc.free, !graph.RestubConfined(call))
 			g.EvictFile(here)
 			require.Equal(t, tc.free && len(tc.nodes) > 1, New(g).followParkedRustCall(call, &ResolveStats{}), call.To)
