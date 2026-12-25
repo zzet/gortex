@@ -409,13 +409,16 @@ const (
  CROSS JOIN edges e INDEXED BY edges_by_from ON e.from_key = (SELECT key FROM symbol_ids WHERE text = o.id) AND e.view_gen = ?2
  WHERE o.repo_prefix = '' AND o.view_gen = ?1 AND ` + generationCopySharedLinkSQL
 
-	// A link can also start at a name nothing resolved. The name carries the
-	// repository's path and has no row in nodes.
-	generationCopyUnresolvedEdgesSQL = `
+	// A link can also start at a name no symbol carries: one nothing resolved,
+	// or a type a file only extends. The name carries the repository's path and
+	// has no row in nodes.
+	generationCopySourcelessEdgesSQL = `
   FROM symbol_ids s
  CROSS JOIN edges e INDEXED BY edges_by_from ON e.from_key = s.key AND e.view_gen = ?2
- WHERE s.text >= ?3 || '/` + graph.UnresolvedMarker + `' AND s.text < ?3 || '/unresolved:;'
-   AND NOT EXISTS (SELECT 1 FROM nodes n WHERE n.id = s.text AND n.view_gen = ?2)`
+ WHERE s.text >= ?3 || '/' AND s.text < ?3 || '0'
+   AND NOT EXISTS (SELECT 1 FROM nodes n WHERE n.id = s.text AND n.view_gen = ?2)
+   AND (s.text >= ?3 || '/` + graph.UnresolvedMarker + `' AND s.text < ?3 || '/unresolved:;'
+     OR EXISTS (SELECT 1 FROM edge_paths p CROSS JOIN nodes f ON f.id = p.text AND f.view_gen = ?2 WHERE p.key = e.file_key AND f.repo_prefix = ?3))`
 )
 
 // copyGenerationSharedTx copies what the repository's links need beyond the
@@ -423,7 +426,7 @@ const (
 func copyGenerationSharedTx(ctx context.Context, tx *sql.Tx, from, to int64, repoPrefix string) (int64, error) {
 	var total int64
 	for _, step := range []struct{ table, alias, fromSQL string }{
-		{"edges", "e", generationCopyUnresolvedEdgesSQL},
+		{"edges", "e", generationCopySourcelessEdgesSQL},
 		{"nodes", "n", generationCopySharedNodesSQL},
 		{"edges", "e", generationCopySharedEdgesSQL},
 	} {
