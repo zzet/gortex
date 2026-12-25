@@ -1948,7 +1948,13 @@ func (s *Server) facadeAcceptedTopLevelFields(spec facadeOperationSpec) []string
 	capability := s.facadeCapability(spec, true)
 	schema, _ := capability["input_schema"].(map[string]any)
 	properties, _ := schema["properties"].(map[string]any)
-	fields := sortedFacadeMapKeys(properties)
+	fields := make([]string, 0, len(properties))
+	for field := range properties {
+		if _, freshness := requestFreshnessArgKeys[field]; freshness {
+			continue
+		}
+		fields = append(fields, field)
+	}
 	fieldRank := func(field string) int {
 		switch field {
 		case "operation":

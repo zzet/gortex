@@ -417,7 +417,7 @@ func buildViewSelectorSchema(withFreshness bool) map[string]any {
 	}
 	object := func(properties map[string]any, required ...string) map[string]any {
 		if withFreshness {
-			for name, property := range requestFreshnessSchemaProperties() {
+			for name, property := range requestFreshnessSchemaProperties(false) {
 				properties[name] = property
 			}
 		}
@@ -431,13 +431,9 @@ func buildViewSelectorSchema(withFreshness bool) map[string]any {
 		}
 		return schema
 	}
-	description := "Select the graph view for this request; omit it (or use auto) to resolve from the session workspace. Dedicated checkout CWDs read the indexed corpus; require_exact alone does not require working-copy freshness."
-	if withFreshness {
-		description += " The request-level freshness controls require_exact, require_fresh, freshness_scope, and wait_deadline are also accepted inside the selector."
-	}
 	return map[string]any{
 		"type":        "object",
-		"description": description,
+		"description": "Select the graph view for this request; omit it (or use auto) to resolve from the session workspace. Dedicated checkout CWDs read the indexed corpus; require_exact alone does not require working-copy freshness.",
 		"oneOf": []any{
 			object(map[string]any{"kind": kind(string(graphview.SelectorAuto))}),
 			object(map[string]any{

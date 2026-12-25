@@ -62,6 +62,7 @@ func TestFacadeInvalidArgumentsEnvelopeErrorIsSelfCorrecting(t *testing.T) {
 			require.Contains(t, message, `unexpected top-level key`)
 			require.Contains(t, message, `received `+test.receivedType)
 			require.Contains(t, message, `pass `+strings.Join(acceptedFields, "/")+` at the top level`)
+			require.NotContains(t, message, requireFreshArgName)
 			require.NotContains(t, message, "interface {}")
 			require.NotContains(t, message, "float64")
 		})
@@ -122,14 +123,16 @@ func assertFacadeSchemaWithinStatic(t *testing.T, public, static map[string]any,
 	}
 	publicProperties, _ := public["properties"].(map[string]any)
 	staticProperties, _ := static["properties"].(map[string]any)
-	// JSON Schema's default is open when additionalProperties is absent.
-	staticAdditional := true
-	if additional, ok := static["additionalProperties"].(bool); ok {
-		staticAdditional = additional
-	}
+	staticAdditional, _ := static["additionalProperties"].(bool)
 	for field, raw := range publicProperties {
 		staticRaw, declared := staticProperties[field]
 		if !declared {
+			// Request-level freshness controls are accepted on every call and
+			// published by capability schemas, but deliberately stay out of
+			// the compact tools/list schemas.
+			if _, freshness := requestFreshnessArgKeys[field]; freshness {
+				continue
+			}
 			require.True(t, staticAdditional, "%s.%s is absent from the static facade schema", path, field)
 			continue
 		}

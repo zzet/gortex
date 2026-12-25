@@ -150,11 +150,17 @@ func TestFacadeCapabilitySchemasPublishRequestFreshnessControls(t *testing.T) {
 	}
 	checked := 0
 	for _, domain := range facadeToolNames() {
-		if domain == "capabilities" || domain == "analyze" {
+		if domain == "capabilities" {
 			continue
 		}
 		for _, spec := range srv.capabilityOperations(domain) {
 			if spec.Hidden || domain == "session" && (spec.Operation == "subscribe" || spec.Operation == "unsubscribe") {
+				continue
+			}
+			// Analyze has legacy per-kind tools with their own request shapes;
+			// cover two unified analyze kinds to pin the analyze schema path
+			// without asserting unrelated legacy request shapes.
+			if domain == "analyze" && spec.Operation != "impact" && spec.Operation != "dead_code" {
 				continue
 			}
 			if _, available := srv.facades.legacy(spec.Legacy); !available {
@@ -181,6 +187,11 @@ func TestFacadeCapabilitySchemasPublishRequestFreshnessControls(t *testing.T) {
 					return
 				}
 				checked++
+				for name := range requestFreshnessArgKeys {
+					top, ok := properties[name].(map[string]any)
+					require.True(t, ok, "top-level freshness %q missing", name)
+					require.Contains(t, top, "description", "top-level freshness %q must carry the description", name)
+				}
 				t.Run("top", func(t *testing.T) {
 					args := facadeSchemaMapForTest(t, request)
 					for field, value := range knobs {
@@ -196,14 +207,31 @@ func TestFacadeCapabilitySchemasPublishRequestFreshnessControls(t *testing.T) {
 					}
 					args[viewArgName] = view
 					require.NoError(t, validateFacadeSchema(schema, args, "$"))
+					viewSchema := requirePublishedViewSelector(t, properties)
+					require.NotContains(t, viewSchema["description"], "also accepted inside the selector", "view description must not repeat the freshness controls")
+					for _, rawBranch := range viewSchema["oneOf"].([]any) {
+						branch := rawBranch.(map[string]any)
+						branchProperties := branch["properties"].(map[string]any)
+						for name := range requestFreshnessArgKeys {
+							property, ok := branchProperties[name].(map[string]any)
+							require.True(t, ok, "view branch missing freshness %q", name)
+							require.NotContains(t, property, "description", "view branch %s must stay bare", name)
+						}
+					}
 				})
 				for _, containerName := range []string{"options", "arguments"} {
 					containerSchema, _ := properties[containerName].(map[string]any)
 					if containerSchema == nil {
 						continue
 					}
-					if _, hasProperties := containerSchema["properties"].(map[string]any); !hasProperties {
+					containerProperties, _ := containerSchema["properties"].(map[string]any)
+					if containerProperties == nil {
 						continue
+					}
+					for name := range requestFreshnessArgKeys {
+						property, ok := containerProperties[name].(map[string]any)
+						require.True(t, ok, "%s missing freshness %q", containerName, name)
+						require.NotContains(t, property, "description", "%s.%s must stay bare", containerName, name)
 					}
 					t.Run(containerName, func(t *testing.T) {
 						args := facadeSchemaMapForTest(t, request)
@@ -222,6 +250,25 @@ func TestFacadeCapabilitySchemasPublishRequestFreshnessControls(t *testing.T) {
 		}
 	}
 	require.Greater(t, checked, 100, "the exhaustive freshness schema contract must cover the public catalog")
+}
+
+func TestRequestFreshnessSchemaPropertiesMatchDispatchAllowlist(t *testing.T) {
+	for _, withDescriptions := range []bool{true, false} {
+		properties := requestFreshnessSchemaProperties(withDescriptions)
+		require.Len(t, properties, len(requestFreshnessArgKeys))
+		for name := range requestFreshnessArgKeys {
+			property, ok := properties[name].(map[string]any)
+			require.True(t, ok, "missing schema for %q", name)
+			_, hasDescription := property["description"]
+			require.Equal(t, withDescriptions, hasDescription, "%s description presence", name)
+		}
+		for name := range properties {
+			_, ok := requestFreshnessArgKeys[name]
+			require.True(t, ok, "schema publishes %q outside the dispatch allowlist", name)
+		}
+	}
+	scope := requestFreshnessSchemaProperties(true)[freshnessScopeArgName].(map[string]any)
+	require.Equal(t, freshnessScopeValues, scope["enum"])
 }
 
 func BenchmarkViewSelectorSchemaBuildAndValidate(b *testing.B) {

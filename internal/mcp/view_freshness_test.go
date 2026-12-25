@@ -25,12 +25,12 @@ import (
 // require_exact was refused on every guarded tool (closed schema +
 // wrapToolArgGuard), which made the already-shipped knob unusable.
 //
-// The knobs are accepted on every tool and declared in no tool's schema: three
+// The knobs are accepted on every tool and declared in no tools/list schema:
 // more properties on every registered tool would grow every tools/list, and
 // the compact / agent / localization surfaces are byte budgeted. The guard
-// admits them from one allowlist (requestFreshnessArgKeys) and the contract is
-// stated in the shipped instructions. These tests pin both halves and the
-// wait's behaviour.
+// admits them from one allowlist (requestFreshnessArgKeys), capability schemas
+// publish them on demand, and the contract is stated in the shipped
+// instructions. These tests pin both halves and the wait's behaviour.
 
 // ----------------------------------------------------------- acceptance ---
 
@@ -93,8 +93,9 @@ func TestViewsGuideStatesTheRequestLevelFreshnessContract(t *testing.T) {
 		requireExactArgName,
 		requireFreshArgName,
 		waitDeadlineArgName,
-		"request-level arguments", // where they are sent
-		"tools/list",              // why the compact surface does not show them
+		"request-level arguments",  // where they are sent
+		"`options` or `arguments`", // the facade envelopes that carry them
+		"tools/list",               // why the compact surface does not show them
 		"publishes them on each operation's input schema",
 		freshReasonCommittedBaseAdvance, // the limitation the rider reports
 		freshReasonDeadlineExceeded,

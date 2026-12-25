@@ -38,10 +38,13 @@ func publishCapabilityRequestFreshnessSchema(schema map[string]any, spec facadeO
 	if properties == nil {
 		return
 	}
-	for name, property := range requestFreshnessSchemaProperties() {
+	for name, property := range requestFreshnessSchemaProperties(true) {
 		properties[name] = property
 	}
-	for _, containerName := range []string{"options", "arguments"} {
+	for _, containerName := range freshnessArgContainers {
+		if containerName == viewArgName {
+			continue
+		}
 		container, _ := properties[containerName].(map[string]any)
 		if container == nil {
 			continue
@@ -50,7 +53,7 @@ func publishCapabilityRequestFreshnessSchema(schema map[string]any, spec facadeO
 		if containerProperties == nil {
 			continue
 		}
-		for name, property := range requestFreshnessSchemaProperties() {
+		for name, property := range requestFreshnessSchemaProperties(false) {
 			containerProperties[name] = property
 		}
 	}
