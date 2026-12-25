@@ -36,6 +36,11 @@ const fnValueUnresolvedPrefix = graph.FnValuePlaceholderMarker
 // share the string convention, not a symbol, to avoid an import cycle.
 const fnValueCandidateVia = "callback_candidate"
 
+// fnRefFormBare is the form of a bare name in a Go file, which only a function
+// can bind: a method is always named through a selector. The gate in the
+// resolver shares the string.
+const fnRefFormBare = "bare"
+
 // FnValueCandidate is one captured function-as-value reference: the identifier
 // used in a value position (Name), the enclosing symbol or registration site it
 // was found in (FromID), and its source location. A per-language walk
@@ -47,7 +52,7 @@ type FnValueCandidate struct {
 	FilePath string
 	Line     int
 	// Form is the wrapper form the value sat in: "" (plain), "address_of"
-	// (`&fn` / `@fn`), or "eta" (Scala `f _`).
+	// (`&fn` / `@fn`), "eta" (Scala `f _`), or "bare" (fnRefFormBare).
 	Form string
 	// Lang is the capturing grammar; Ungated marks a qualified-path candidate
 	// the gate may resolve cross-module.
@@ -202,6 +207,10 @@ func captureFnValueCandidatesWithGoWork(result *parser.ExtractionResult, root *s
 		if name == "" {
 			return
 		}
+		bare := fact != nil && fact.kind == "identifier"
+		if bare && !goWork.referenceScope.plainFunctions[name] {
+			return
+		}
 		ungated := false
 		if !funcs[name] {
 			// A name the file does not declare can only bind cross-module, and
@@ -236,14 +245,18 @@ func captureFnValueCandidatesWithGoWork(result *parser.ExtractionResult, root *s
 		if fromID == "" {
 			return
 		}
-		key := fromID + "\x00" + name
+		form := spec.fnRefForm(n)
+		if bare {
+			form = fnRefFormBare
+		}
+		key := fromID + "\x00" + name + "\x00" + form
 		if seen[key] {
 			return
 		}
 		seen[key] = true
 		cands = append(cands, FnValueCandidate{
 			FromID: fromID, Name: name, FilePath: filePath, Line: line,
-			Form: spec.fnRefForm(n), Lang: lang, Ungated: ungated,
+			Form: form, Lang: lang, Ungated: ungated,
 		})
 	}
 	if goWork == nil {
@@ -304,9 +317,14 @@ func EmitFnValueCandidates(result *parser.ExtractionResult, cands []FnValueCandi
 		if c.SkipGate {
 			meta["skip_gate"] = true
 		}
+		to := fnValueUnresolvedPrefix + c.Name
+		if c.Form == fnRefFormBare {
+			// Apart from a member of the same name on the same line.
+			to = fnValueUnresolvedPrefix + fnRefFormBare + "::" + c.Name
+		}
 		result.Edges = append(result.Edges, &graph.Edge{
 			From:     c.FromID,
-			To:       fnValueUnresolvedPrefix + c.Name,
+			To:       to,
 			Kind:     graph.EdgeReferences,
 			FilePath: c.FilePath,
 			Line:     c.Line,

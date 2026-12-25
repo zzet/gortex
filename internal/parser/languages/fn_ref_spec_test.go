@@ -73,6 +73,48 @@ func register(t T) {
 	}
 }
 
+// TestFnValueCapture_GoBareNameIsNoMethod: a bare Go name is captured only when
+// the file has a function of that name, and apart from a member of that name.
+func TestFnValueCapture_GoBareNameIsNoMethod(t *testing.T) {
+	res, err := NewGoExtractor().Extract("main.go", []byte(`package main
+
+type T struct{ Close int }
+
+func (t T) Open() {}
+
+func (t T) Close2() {}
+
+func (t T) Handle() {}
+
+func Handle() {}
+
+func locals(Open int) { _ = map[int]int{Open: Open}; Close2 := 1; _ = Close2 }
+
+func members(t T) { Open := t.Open; use(Open) }
+
+func both(t T) { use(Handle, t.Handle) }
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	targets := map[string]bool{}
+	for _, e := range res.Edges {
+		if v, _ := e.Meta["via"].(string); v != fnValueCandidateVia {
+			continue
+		}
+		form, _ := e.Meta["fn_ref_form"].(string)
+		got = append(got, strings.TrimPrefix(e.From, "main.go::")+" "+e.Meta["fn_value_name"].(string)+" "+form)
+		if targets[e.From+e.To] {
+			t.Errorf("two values of %s share the target %s, so a store keeps one of them", e.From, e.To)
+		}
+		targets[e.From+e.To] = true
+	}
+	if want := "members Open |both Handle bare|both Handle "; strings.Join(got, "|") != want {
+		t.Errorf("candidates = %q, want %q", strings.Join(got, "|"), want)
+	}
+}
+
 // TestFnValueCapture_RustScopedCrossModule pins capture of a qualified Rust path
 // value (`other::process`) as an ungated cross-module candidate.
 func TestFnValueCapture_RustScopedCrossModule(t *testing.T) {

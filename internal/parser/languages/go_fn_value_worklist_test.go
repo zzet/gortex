@@ -124,6 +124,7 @@ func legacyGoFnValueCapture(result *parser.ExtractionResult, root *sitter.Node, 
 	}
 	lang, fileID := "", ""
 	funcs := map[string]bool{}
+	plainFuncs := map[string]bool{}
 	for _, n := range result.Nodes {
 		if n == nil || n.FilePath != filePath {
 			continue
@@ -138,6 +139,9 @@ func legacyGoFnValueCapture(result *parser.ExtractionResult, root *sitter.Node, 
 		}
 		if n.Kind == graph.KindFunction || n.Kind == graph.KindMethod {
 			funcs[n.Name] = true
+			if n.Kind == graph.KindFunction {
+				plainFuncs[n.Name] = true
+			}
 		}
 	}
 	funcRanges := buildFuncRanges(result)
@@ -205,6 +209,13 @@ func legacyGoFnValueCapture(result *parser.ExtractionResult, root *sitter.Node, 
 		if name == "" {
 			return
 		}
+		form := spec.fnRefForm(n)
+		if n.Type() == "identifier" {
+			if !plainFuncs[name] {
+				return
+			}
+			form = fnRefFormBare
+		}
 		ungated := false
 		if !funcs[name] {
 			// A name the file does not declare can only bind cross-module, and
@@ -227,14 +238,14 @@ func legacyGoFnValueCapture(result *parser.ExtractionResult, root *sitter.Node, 
 		if fromID == "" {
 			return
 		}
-		key := fromID + "\x00" + name
+		key := fromID + "\x00" + name + "\x00" + form
 		if seen[key] {
 			return
 		}
 		seen[key] = true
 		cands = append(cands, FnValueCandidate{
 			FromID: fromID, Name: name, FilePath: filePath, Line: line,
-			Form: spec.fnRefForm(n), Lang: lang, Ungated: ungated,
+			Form: form, Lang: lang, Ungated: ungated,
 		})
 	})
 	EmitFnValueCandidates(result, cands)
