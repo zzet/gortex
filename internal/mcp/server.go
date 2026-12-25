@@ -481,6 +481,12 @@ type Server struct {
 	// concurrent writes or git checkout motion inside the Prepare window.
 	mutationPostPrepareHook func(*mutationCommitRecord)
 
+	// lateFileProjectionHook is a test seam, nil in production. It fires when
+	// a save whose parse outlived the build deadline has published its file or
+	// refused to, with the reason of a refusal. The save returned before that,
+	// so nothing else shows that the attempt is over.
+	lateFileProjectionHook func(record *mutationCommitRecord, reason string)
+
 	// physicalSymbolAfterPreverify is a fault-injection seam, nil in production.
 	// It fires in prepareByteEditAuthority immediately after preverifyPhysicalEditSymbol
 	// returns and before BeginCheckoutPhysicalMutation acquires cycleMu, allowing

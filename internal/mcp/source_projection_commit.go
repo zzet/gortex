@@ -32,17 +32,10 @@ func (s *Server) publishCommittedFileProjection(ctx context.Context, record *mut
 					reason = publishPhysicalProjection(record, entry, before, projectionAcknowledgementFrom(ctx, s))
 				}
 			} else if err == nil && before.info != nil && before.info.Mode().IsRegular() {
-				files, err := source.NewFilesystemSource(filepath.Dir(entry.absPath))
-				if err == nil {
-					raw, _, readErr := files.ReadRegularFile(ctx, filepath.Base(entry.absPath), 1<<20)
-					files.Close()
-					after, statErr := statDiskStamp(entry.absPath)
-					if readErr == nil && statErr == nil && before.matches(after) && blake3.Sum256(raw) == prepared.rawHash && pathkey.MutationKey(entry.absPath) == prepared.key {
-						exact = true
-						reason = publishPhysicalProjection(record, entry, after, projectionAcknowledgementFrom(ctx, s))
-					} else if readErr == nil {
-						reason = "readback_changed"
-					}
+				var stamp diskStamp
+				if stamp, reason = readBackPreparedBytes(ctx, prepared, entry.absPath, before); reason == "" {
+					exact = true
+					reason = publishPhysicalProjection(record, entry, stamp, projectionAcknowledgementFrom(ctx, s))
 				}
 			}
 		} else {
@@ -53,6 +46,25 @@ func (s *Server) publishCommittedFileProjection(ctx context.Context, record *mut
 	record.fileReason = reason
 	record.readbackExact = exact
 	record.mu.Unlock()
+}
+
+// readBackPreparedBytes reads the regular file behind before again. An empty
+// reason proves that it still holds the prepared bytes, at the returned stamp.
+func readBackPreparedBytes(ctx context.Context, prepared *preparedFileProjection, absPath string, before diskStamp) (diskStamp, string) {
+	files, err := source.NewFilesystemSource(filepath.Dir(absPath))
+	if err != nil {
+		return diskStamp{}, "readback_unavailable"
+	}
+	raw, _, readErr := files.ReadRegularFile(ctx, filepath.Base(absPath), 1<<20)
+	files.Close()
+	after, statErr := statDiskStamp(absPath)
+	if readErr != nil {
+		return diskStamp{}, "readback_unavailable"
+	}
+	if statErr != nil || !before.matches(after) || blake3.Sum256(raw) != prepared.rawHash || pathkey.MutationKey(absPath) != prepared.key {
+		return diskStamp{}, "readback_changed"
+	}
+	return after, ""
 }
 
 func (record *mutationCommitRecord) attachFileProjection(response map[string]any) {
@@ -171,13 +183,18 @@ func publishPhysicalProjection(record *mutationCommitRecord, entry *projectionEn
 	record.mu.Lock()
 	record.fileProjection = weak.Make(entry)
 	record.mu.Unlock()
-	if !entry.tombstone {
-		if !entry.parseChecked {
-			return "syntax_unknown"
-		}
-		if entry.parseErrors > 0 {
-			return "parse_errors"
-		}
+	return projectionSyntaxReason(entry)
+}
+
+func projectionSyntaxReason(entry *projectionEntry) string {
+	switch {
+	case entry.tombstone:
+		return ""
+	case !entry.parseChecked:
+		return "syntax_unknown"
+	case entry.parseErrors > 0:
+		return "parse_errors"
+	default:
+		return ""
 	}
-	return ""
 }

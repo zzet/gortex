@@ -3,6 +3,7 @@
 package indexer
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -146,6 +147,48 @@ func TestWritePatchReusesProjectionExtraction(t *testing.T) {
 	require.NotEmpty(t, want)
 	require.Contains(t, fmt.Sprint(want), "handoff/handoff.go::Added")
 	require.Equal(t, want, fileGraph(handoffGraph, "handoff/handoff.go"))
+}
+
+// heldGoExtractor parses only after release is closed.
+type heldGoExtractor struct {
+	parser.Extractor
+	release chan struct{}
+}
+
+func (e heldGoExtractor) Extract(path string, src []byte) (*parser.ExtractionResult, error) {
+	<-e.release
+	return e.Extractor.Extract(path, src)
+}
+
+// A write whose parse outlives the deadline can still have its projection, even
+// if its request has ended by then. The patch parses for itself: the late
+// extraction could push out that of a newer write.
+func TestProjectWriteLateDeliversAfterTheDeadline(t *testing.T) {
+	dir := t.TempDir()
+	path, src := filepath.Join(dir, "f.go"), []byte("package p\n\nfunc F() { G() }\n\nfunc G() {}\n")
+	idx := newProjectionTestIndexer(t, graph.New(), config.Default().Index)
+	idx.SetRootPath(dir)
+	want, err := idx.ProjectSource(t.Context(), path, src)
+	require.NoError(t, err)
+
+	inner, ok := idx.registry.GetByLanguage("go")
+	require.True(t, ok)
+	held := heldGoExtractor{Extractor: inner, release: make(chan struct{})}
+	idx.registry.Register(held)
+	ctx, cancel := context.WithCancel(t.Context())
+	projection, late, err := idx.ProjectWriteLate(ctx, path, src)
+	cancel()
+	require.ErrorIs(t, err, ErrProjectionDeadline)
+	require.Nil(t, projection)
+	close(held.release)
+	got := <-late
+	require.NotNil(t, got)
+	require.Equal(t, want.ContentHash, got.ContentHash)
+	require.Empty(t, DiffProjectedNodes(got.Nodes, want.Nodes))
+	require.Len(t, got.Edges, len(want.Edges))
+	_, open := <-late
+	require.False(t, open)
+	require.Zero(t, handoffCount(idx))
 }
 
 // When the file holds other bytes than the projection saw, such as a newer

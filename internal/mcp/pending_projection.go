@@ -377,6 +377,30 @@ func (p *pendingProjections) ownerAbsentSince(base *projectionSnapshot, key stri
 	return true
 }
 
+// publishLate is publish for a projection that was built long after its write.
+// observed was captured before the file was read again, so an unchanged owner
+// and event revision prove that these bytes are still the newest. The entry
+// therefore does not inherit the suspicion of the one it replaces.
+func (p *pendingProjections) publishLate(e *projectionEntry, observed projectionReadExpectation) error {
+	if !p.enabled {
+		return projectionDisabled
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	current := p.snap.Load().entries[e.key]
+	if current != observed.entry || (current != nil && (current.commitSeq > e.commitSeq || current.sourceEvents != observed.sourceEvents)) {
+		p.refused[projectionSuperseded]++
+		return projectionSuperseded
+	}
+	next, err := p.projectionReplacementLocked(e)
+	if err != nil {
+		return err
+	}
+	p.storeLocked(next, e.key)
+	p.published.Add(1)
+	return nil
+}
+
 // projectionReplacementLocked applies the common immutable-map/cap checks.
 // Callers separately prove physical ordering or one checked read observation.
 func (p *pendingProjections) projectionReplacementLocked(e *projectionEntry) (*projectionSnapshot, error) {

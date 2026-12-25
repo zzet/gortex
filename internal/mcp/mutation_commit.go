@@ -1291,6 +1291,7 @@ func (s *Server) commitFileMutation(
 		record.mu.Unlock()
 	} else {
 		s.publishCommittedFileProjection(ctx, record, prepared)
+		s.publishLateFileProjection(ctx, record, prepared)
 	}
 	return record, nil
 }

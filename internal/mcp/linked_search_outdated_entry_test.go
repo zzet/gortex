@@ -80,7 +80,7 @@ func TestLinkedNameSearchOutlivesAnOutdatedEntry(t *testing.T) {
 				"path": "repo/edit.go", "old_string": "EarlierSave", "new_string": "LaterSave", "format": "json",
 			})
 			require.Equal(t, "build_deadline", lifecycleResultPayload(t, later)["file_reason"])
-			f.release()
+			// The parse of this save stays held, so its text cannot replace the entry.
 			f.awaitMutation(t, f.worktree, later)
 		}},
 		{"changed outside", "OutsideChange", func(t *testing.T, f fixture) {

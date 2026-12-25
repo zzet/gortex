@@ -49,6 +49,8 @@ type preparedFileProjection struct {
 	entry         *projectionEntry
 	expected      *projectionEntry
 	refusal       string
+	// late builds the entry of a save whose parse outlived the build deadline.
+	late func() *projectionEntry
 }
 
 func (s *Server) buildFileProjection(ctx context.Context, absPath string, raw []byte) (*preparedFileProjection, *indexer.Projection) {
@@ -69,7 +71,13 @@ func (s *Server) buildFileProjection(ctx context.Context, absPath string, raw []
 		prepared.refusal = "parser_unavailable"
 		return prepared, nil
 	}
-	projection, err := idx.ProjectWrite(ctx, ownerPath, raw)
+	entryFor := func(projection *indexer.Projection) *projectionEntry {
+		entry := newProjectionEntry(absPath, idx.RepoPrefix(), projection, raw, 0, diskStamp{})
+		entry.contentSHA256 = prepared.contentSHA256
+		entry.size += 128 // separately owned raw SHA256 and allocation/header allowance
+		return entry
+	}
+	projection, late, err := projectWrite(ctx, idx, ownerPath, raw)
 	if err != nil {
 		switch {
 		case errors.Is(err, indexer.ErrProjectionTooLarge):
@@ -82,15 +90,32 @@ func (s *Server) buildFileProjection(ctx context.Context, absPath string, raw []
 			prepared.refusal = "parse_slot_deadline"
 		case errors.Is(err, indexer.ErrProjectionDeadline):
 			prepared.refusal = "build_deadline"
+			if late != nil {
+				prepared.late = func() *projectionEntry {
+					if projection := <-late; projection != nil {
+						return entryFor(projection)
+					}
+					return nil
+				}
+			}
 		default:
 			prepared.refusal = "extraction_refused"
 		}
 		return prepared, nil
 	}
-	prepared.entry = newProjectionEntry(absPath, idx.RepoPrefix(), projection, raw, 0, diskStamp{})
-	prepared.entry.contentSHA256 = prepared.contentSHA256
-	prepared.entry.size += 128 // separately owned raw SHA256 and allocation/header allowance
+	prepared.entry = entryFor(projection)
 	return prepared, projection
+}
+
+// projectWrite also asks for a projection that is built after the deadline when
+// a single file of a linked worktree is saved. Until the worktree is rebuilt,
+// its reads by name have no other source for the new text.
+func projectWrite(ctx context.Context, idx *indexer.Indexer, path string, raw []byte) (*indexer.Projection, <-chan *indexer.Projection, error) {
+	if state := checkoutMutationFromContext(ctx); state != nil && state.singleFile {
+		return idx.ProjectWriteLate(ctx, path, raw)
+	}
+	projection, err := idx.ProjectWrite(ctx, path, raw)
+	return projection, nil, err
 }
 
 // Removal owns the directory entry, including a leaf symlink; it never parses
