@@ -6924,7 +6924,8 @@ func (idx *Indexer) restubIncomingRefsForReplacement(graphPath string, result *p
 	}
 	typeOwners := newGoTypeOwners(idx.graph, evicted, idx.prefixedGoTypes(extractionNodes(result)))
 	batch = append(batch, typeOwners.linksToAddedTypes()...)
-	rustMoves, marks := resolver.NewRustMoves(idx.graph, result, []*parser.ExtractionResult{result}), resolver.NewTargetMarks(nodes)
+	rustMoves := resolver.NewRustMoves(idx.graph, result, resolver.RustRenames(map[string]*parser.ExtractionResult{graphPath: result}))
+	marks := resolver.NewTargetMarks(nodes)
 	for _, n := range nodes {
 		if jsModule && n != nil && (!fileSurvives || n.Kind != graph.KindFile) {
 			var files []string
