@@ -64,7 +64,7 @@ func (s *Server) registerAnalysisTools() {
 
 	s.addTool(
 		mcp.NewTool("detect_changes",
-			mcp.WithDescription("Map Git changes to symbols and return impact_seed_ids for follow-up analysis. The full changed_symbols inventory also includes locals, parameters and untracked symbols. Check changed_files and file_changes even when changed_symbols is empty. Ignored files are excluded; only unstaged and all include untracked files."),
+			mcp.WithDescription("Map Git changes to symbols and analyze impact. Check changed_files and file_changes even when changed_symbols is empty. Ignored files are excluded; only unstaged and all include untracked files."),
 			mcp.WithString("scope", mcp.Description("unstaged, staged, all, or compare. Defaults to compare with base_ref, otherwise unstaged.")),
 			mcp.WithString("path", mcp.Description("One literal file in the selected working tree (either path of a rename).")),
 			mcp.WithString("base_ref", mcp.Description("Branch/commit for compare scope (default: main). Omit scope or set it to compare.")),
@@ -579,6 +579,9 @@ func (s *Server) detectChanges(ctx context.Context, req mcp.CallToolRequest, tar
 	if fileChanges == nil {
 		fileChanges = []analysis.FileChange{}
 	}
+	// Without a graph reader the Git diff is file-only, so there are no seeds.
+	// Untracked files and symbols stay in the inventory but never seed the
+	// impact walk or relation-freshness waits.
 	symbolIDs = comp.impactIDs
 	if symbolIDs == nil {
 		symbolIDs = []string{}
