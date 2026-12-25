@@ -2,6 +2,8 @@ package indexer
 
 import (
 	"context"
+	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"unicode"
@@ -22,6 +24,7 @@ type builderSemanticTarget struct {
 
 type builderSemanticFile struct {
 	shapes   map[string]symbolShape
+	results  builderResultTypes
 	complete bool
 	// wildcardReExport records that the target file re-exports a whole module
 	// (`export * from './b'`). See builderWildcardReExportsMoved.
@@ -44,6 +47,7 @@ func (t *builderSemanticTarget) record(rel string, result *parser.ExtractionResu
 	adj := symbolShapeAdjacencyFromExtraction(nodes, edges)
 	file := builderSemanticFile{
 		shapes:   semanticShapeSet(nodes, adj),
+		results:  builderResultTypesOf(nodes, adj),
 		complete: true,
 	}
 	file.wildcardReExport = builderHasWildcardReExport(nodes, edges)
@@ -182,6 +186,9 @@ func symbolShapeAdjacencyFromExtraction(
 type builderSemanticSeeds struct {
 	all     []string
 	reverse []string
+	// retyped are the declarations of reverse that the change keeps but gives
+	// another result type. See builderPathPayload.retyped.
+	retyped []string
 	// goMod is the edit of the root go.mod, nil when the change set has none
 	// or it cannot be compared.
 	goMod *goModDelta
@@ -245,6 +252,7 @@ func builderSemanticSeedNodeIDs(
 
 	all := make([]string, 0, len(allNodes))
 	reverse := make([]string, 0, len(allNodes))
+	var retyped []string
 	for _, graphPath := range seeds {
 		if err := ctx.Err(); err != nil {
 			return builderSemanticSeeds{}, err
@@ -256,10 +264,14 @@ func builderSemanticSeedNodeIDs(
 
 		changed := make(map[string]struct{})
 		importersUnmoved := false
+		var results builderResultTypes
 		if !conservative {
 			before := semanticShapeSet(byPath[graphPath], adj)
 			for _, key := range semanticShapeDelta(before, fileEvidence.shapes) {
 				changed[key] = struct{}{}
+			}
+			if len(changed) > 0 {
+				results = builderResultTypesOf(byPath[graphPath], adj)
 			}
 			importersUnmoved = introducesNothingImportable(rel, before, fileEvidence.shapes)
 			if importersUnmoved {
@@ -294,12 +306,104 @@ func builderSemanticSeedNodeIDs(
 			}
 			if _, shapeChanged := changed[stableSymbolKey(node)]; shapeChanged {
 				reverse = append(reverse, node.ID)
+				if fileEvidence.results.moved(node.ID, results) {
+					retyped = append(retyped, node.ID)
+				}
 			}
 		}
 	}
 	sort.Strings(all)
 	sort.Strings(reverse)
-	return builderSemanticSeeds{all: all, reverse: reverse, goMod: goMod}, nil
+	sort.Strings(retyped)
+	return builderSemanticSeeds{all: all, reverse: reverse, retyped: retyped, goMod: goMod}, nil
+}
+
+// builderOverloadLine is what the extractors add to the identity of a
+// declaration when the file already has one of that identity above it.
+var builderOverloadLine = regexp.MustCompile(`_L\d+(C\d+)?$`)
+
+// builderResultType is what one declaration says it returns.
+type builderResultType struct {
+	// group is the declaration's identity without an overload's line.
+	group string
+	// named are the bare names its returns edges point at, sorted and once
+	// each: two results of one type share an edge.
+	named string
+	// written is the type as PHP's source has it. An imported alias is resolved
+	// in a stored edge and still the alias in a fresh one, so there the text
+	// decides. Every other extractor cuts the type arguments off.
+	written string
+}
+
+func (r builderResultType) same(other builderResultType) bool {
+	if r.written != "" && other.written != "" {
+		return r.written == other.written
+	}
+	return r.named == other.named
+}
+
+// builderResultTypes are the result types of one file's declarations.
+type builderResultTypes struct {
+	byID    map[string]builderResultType
+	byGroup map[string][]builderResultType
+}
+
+func builderResultTypesOf(nodes []*graph.Node, adj symbolShapeAdjacency) builderResultTypes {
+	types := builderResultTypes{byID: make(map[string]builderResultType), byGroup: make(map[string][]builderResultType)}
+	for _, node := range semanticShapeNodes(nodes) {
+		result := builderResultType{group: builderOverloadLine.ReplaceAllString(node.ID, "")}
+		if node.Language == "php" {
+			result.written, _ = node.Meta["return_type"].(string)
+		}
+		var names []string
+		for _, edge := range adj.outEdges[node.ID] {
+			if edge == nil || edge.Kind != graph.EdgeReturns {
+				continue
+			}
+			name := bareTypeName(edge.To)
+			// A stored edge to a type parameter names its owner too.
+			if _, parameter, found := strings.Cut(name, "#tparam:"); found {
+				name = parameter
+			}
+			names = append(names, builderOverloadLine.ReplaceAllString(name, ""))
+		}
+		slices.Sort(names)
+		result.named = strings.Join(slices.Compact(names), "\x00")
+		types.byID[node.ID] = result
+		types.byGroup[result.group] = append(types.byGroup[result.group], result)
+	}
+	return types
+}
+
+// returning counts the overloads of a declaration, itself included, that return
+// what it does.
+func (t builderResultTypes) returning(result builderResultType) int {
+	count := 0
+	for _, overload := range t.byGroup[result.group] {
+		if overload.same(result) {
+			count++
+		}
+	}
+	return count
+}
+
+// moved reports whether the target, t, still has a declaration of the layer
+// below but gives it another result type. An overload can have the identity of
+// another one in the target, because it carries a line or is the first in the
+// file now. So a different result only counts when fewer overloads than before
+// return the old one. A declaration without a result type that gets one counts
+// as unmoved: the type analysis binds nothing through a result it can't read,
+// and an added annotation normally names the type that was there before.
+func (t builderResultTypes) moved(id string, below builderResultTypes) bool {
+	before, known := below.byID[id]
+	declared := before.named != "" || before.written != ""
+	if !known || !declared || len(t.byGroup[before.group]) == 0 {
+		return false
+	}
+	if after, kept := t.byID[id]; kept && after.same(before) {
+		return false
+	}
+	return t.returning(before) < below.returning(before)
 }
 
 func builderLoadSymbolShapeAdjacency(
