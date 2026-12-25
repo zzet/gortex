@@ -144,6 +144,21 @@ func (p *Provider) runIndexerContext(ctx context.Context, repoRoot string) (stri
 
 	outputPath := filepath.Join(tmpDir, "index.scip")
 
+	// Some indexers ignore --output and drop index.scip/dump.scip in the
+	// repository root instead. Only a fallback created by this run may be
+	// taken as its output: one that predates the run is the user's file and
+	// must be left alone, so record which fallback paths already exist now.
+	alternatives := []string{
+		filepath.Join(repoRoot, "index.scip"),
+		filepath.Join(repoRoot, "dump.scip"),
+	}
+	preExisting := make(map[string]bool, len(alternatives))
+	for _, alt := range alternatives {
+		if _, err := os.Stat(alt); err == nil {
+			preExisting[alt] = true
+		}
+	}
+
 	args := indexerArgs(p.args, outputPath)
 
 	// The indexer is often a launcher (a .cmd file, npm's wrapper for a Node
@@ -172,30 +187,37 @@ func (p *Provider) runIndexerContext(ctx context.Context, repoRoot string) (stri
 		return "", fmt.Errorf("%s failed: %w\noutput: %s", p.command, err, output.String())
 	}
 
-	// Check if the output file exists.
-	if _, err := os.Stat(outputPath); os.IsNotExist(err) {
-		// Some SCIP indexers use different output conventions.
-		// Try common alternatives.
-		alternatives := []string{
-			filepath.Join(repoRoot, "index.scip"),
-			filepath.Join(repoRoot, "dump.scip"),
-		}
-		for _, alt := range alternatives {
-			if _, err := os.Stat(alt); err == nil {
-				// Move to our tmp dir.
-				data, err := os.ReadFile(alt)
-				if err == nil {
-					_ = os.WriteFile(outputPath, data, 0644)
-					_ = os.Remove(alt)
-					return outputPath, nil
-				}
-			}
-		}
-		_ = os.RemoveAll(tmpDir)
-		return "", fmt.Errorf("scip output not found at %s", outputPath)
+	if _, err := os.Stat(outputPath); err == nil {
+		return outputPath, nil
 	}
 
-	return outputPath, nil
+	// The indexer used a different output convention: copy a fallback this
+	// run created into the temp dir. The original is removed only after the
+	// copy succeeds, so a failed copy never loses the index.
+	for _, alt := range alternatives {
+		if preExisting[alt] {
+			continue
+		}
+		if _, err := os.Stat(alt); err != nil {
+			continue
+		}
+		data, err := os.ReadFile(alt)
+		if err != nil {
+			_ = os.RemoveAll(tmpDir)
+			return "", fmt.Errorf("read scip fallback output %s: %w", alt, err)
+		}
+		if err := os.WriteFile(outputPath, data, 0644); err != nil {
+			_ = os.RemoveAll(tmpDir)
+			return "", fmt.Errorf("copy scip fallback output %s to %s: %w", alt, outputPath, err)
+		}
+		if err := os.Remove(alt); err != nil {
+			_ = os.RemoveAll(tmpDir)
+			return "", fmt.Errorf("remove scip fallback output %s after copying it: %w", alt, err)
+		}
+		return outputPath, nil
+	}
+	_ = os.RemoveAll(tmpDir)
+	return "", fmt.Errorf("scip output not found at %s", outputPath)
 }
 
 // outputPlaceholder in a provider's args stands for the path the index must
