@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/zzet/gortex/internal/graph"
@@ -25,6 +26,10 @@ type layeredSymbol struct {
 }
 
 func (s layeredSymbol) id() string { return s.file + "::" + s.name }
+
+// layeredRepo is the repository a fixture file belongs to: its first path
+// segment.
+func layeredRepo(file string) string { return file[:strings.IndexByte(file, '/')] }
 
 // layeredBase is the indexed tree. The filler symbols match neither query and
 // only give the corpus its size.
@@ -72,9 +77,13 @@ func layeredNodes(symbols []layeredSymbol) []*graph.Node {
 	for _, s := range symbols {
 		if !files[s.file] {
 			files[s.file] = true
-			nodes = append(nodes, viewFileNode(s.file))
+			file := viewFileNode(s.file)
+			file.RepoPrefix = layeredRepo(s.file)
+			nodes = append(nodes, file)
 		}
-		nodes = append(nodes, viewSymbolNode(s.id(), s.name, s.file, s.line))
+		symbol := viewSymbolNode(s.id(), s.name, s.file, s.line)
+		symbol.RepoPrefix = layeredRepo(s.file)
+		nodes = append(nodes, symbol)
 	}
 	return nodes
 }
@@ -165,11 +174,11 @@ func newLayeredViewEngine(t testing.TB, base []layeredSymbol, commits []layeredC
 		for _, s := range commit.symbols {
 			if !seen[s.file] {
 				seen[s.file] = true
-				masks = append(masks, store_sqlite.FileMask{RepoPrefix: viewRepo, FilePath: s.file, Mode: store_sqlite.OwnershipReplace})
+				masks = append(masks, store_sqlite.FileMask{RepoPrefix: layeredRepo(s.file), FilePath: s.file, Mode: store_sqlite.OwnershipReplace})
 			}
 		}
 		for _, file := range commit.deleted {
-			masks = append(masks, store_sqlite.FileMask{RepoPrefix: viewRepo, FilePath: file, Mode: store_sqlite.OwnershipDelete})
+			masks = append(masks, store_sqlite.FileMask{RepoPrefix: layeredRepo(file), FilePath: file, Mode: store_sqlite.OwnershipDelete})
 		}
 		if err := handle.SetFileMasks(masks); err != nil {
 			t.Fatalf("SetFileMasks(%d): %v", i, err)
@@ -217,7 +226,10 @@ func TestLayeredViewSearchMatchesAFreshIndex(t *testing.T) {
 
 	// The exact-name query stops at limits where the substring fill takes
 	// every match: below that, the composed reader fills from the layers
-	// before the base, which is a separate lane from the full-text merge.
+	// before the base, which is a separate lane from the full-text merge and
+	// is left to a follow-up. The scores of both stores are bm25 over tables
+	// of different sizes, so equality also rests on this fixture's statistics
+	// agreeing on every comparison.
 	cases := []struct {
 		name, query string
 		limits      []int
@@ -244,22 +256,102 @@ func TestLayeredViewSearchMatchesAFreshIndex(t *testing.T) {
 	}
 }
 
+// candidateLanes lists each gathered candidate with the lane it entered by:
+// "text" for a full-text hit, "fill" for one the substring fill added.
+func candidateLanes(e *Engine, query string, limit int, opts QueryOptions) []string {
+	var out []string
+	for _, c := range e.GatherSymbolCandidates(query, limit, opts, nil) {
+		lane := "text"
+		if c.TextRank < 0 {
+			lane = "fill"
+		}
+		out = append(out, c.Node.ID+"@"+lane)
+	}
+	return out
+}
+
+// A request narrowed to one repository must not lose that repository's
+// full-text hits to an exact-name hit of another repository's layer: the
+// layers are searched unscoped, and the store's own exact-name step never lets
+// an out-of-scope exact hit stand in for the scoped answer.
+func TestLayeredViewSearchKeepsScopedHitsBesideAnotherRepositorysExactName(t *testing.T) {
+	base := []layeredSymbol{
+		{"beta/b1.go", "BetaWidget", "beta widget", 3},
+		{"beta/b2.go", "WidgetPool", "widget pool", 3},
+		{"alpha/a0.go", "Other", "other", 3},
+	}
+	commits := []layeredCommit{{symbols: []layeredSymbol{{"alpha/a1.go", "Widget", "widget", 3}}}}
+	view := newLayeredViewEngine(t, base, commits)
+	fresh := newFreshEngine(t, layeredFinalTree(base, commits))
+	opts := QueryOptions{RepoAllow: map[string]bool{"beta": true}}
+
+	want := candidateLanes(fresh, "Widget", 10, opts)
+	if len(want) == 0 || !strings.HasSuffix(want[0], "@text") {
+		t.Fatalf("the fresh index gave no scoped full-text hit: %v", want)
+	}
+	if got := candidateLanes(view, "Widget", 10, opts); !slices.Equal(got, want) {
+		t.Fatalf("scoped view candidates = %v, want the fresh index's %v", got, want)
+	}
+}
+
+// A mask the stack does not carry, such as an editor buffer over the view,
+// hides a hit only when candidates are materialised. The exact-name rule must
+// not treat an exact hit that mask hides as the view's answer and throw the
+// layers' full-text hits away.
+func TestLayeredViewSearchExactRuleSeesOnlyMasksTheStackCarries(t *testing.T) {
+	base := append(slices.Clone(layeredBase), layeredFiller()...)
+	view := newLayeredViewEngine(t, base, layeredCommits)
+	buffer := graph.NewOverlayLayer()
+	buffer.MarkFile("repo/k.go", true)
+	edited := view.WithLayers(append(slices.Clone(view.layers), buffer))
+
+	for _, c := range candidateLanes(edited, "Config", 20, QueryOptions{}) {
+		if strings.HasPrefix(c, "repo/j.go::ConfigLoaderV2@") {
+			if strings.HasSuffix(c, "@fill") {
+				t.Fatalf("the layer's full-text hit was dropped for an exact hit the buffer hides: %s", c)
+			}
+			return
+		}
+	}
+	t.Fatalf("the layer's symbol is missing from the candidates")
+}
+
+// A stack holding a corpus that scores on its own scale, a pending edit's name
+// corpus, keeps the rank-position merge: its scores say nothing next to the
+// table's.
+func TestLayeredViewSearchWithAPendingNameCorpusKeepsTheRankMerge(t *testing.T) {
+	base := append(slices.Clone(layeredBase), layeredFiller()...)
+	view := newLayeredViewEngine(t, base, layeredCommits)
+	pending := &contextPlainBackend{results: []search.SearchResult{{ID: "repo/p.go::Pending", Score: 3}}}
+	mixed := view.WithViewLayers(view.g, append(slices.Clone(view.viewLayers), ViewLayerSource{Search: pending}))
+
+	first := []search.SearchResult{{ID: "repo/zz1.go::First", Score: 90}, {ID: "repo/zz2.go::Second", Score: 80}}
+	pos := make(map[string]int)
+	for i, hit := range mixed.viewTextCandidatesContext(context.Background(), "config loader", 20, first, nil) {
+		pos[hit.ID] = i
+	}
+	second, ok := pos["repo/zz2.go::Second"]
+	if !ok || pos["repo/p.go::Pending"] > second {
+		t.Fatalf("a rank-zero hit of the pending corpus came after the base's rank-one hit: %v", pos)
+	}
+	if got := view.viewTextCandidatesContext(context.Background(), "config loader", 20, first, nil); len(got) < 2 || got[1].ID != "repo/zz2.go::Second" {
+		t.Fatalf("without the pending corpus the stack should merge by score: %v", got)
+	}
+}
+
 // A full merged page is not final while a corpus whose page was mostly masked
 // could still hold stronger hits below it: the base's next visible hits
-// outscore everything the small layer returned, so they must be read before
-// the page is cut.
+// outscore everything the layers returned, so they must be read before the
+// page is cut.
 func TestLayeredViewSearchReadsPastAMaskedBasePage(t *testing.T) {
-	mask := graph.NewOverlayLayer()
-	mask.MarkFile("repo/hidden.go", true)
-	weak := [][]search.SearchResult{{{ID: "repo/layer.go::WeakOne", Score: 1}, {ID: "repo/layer.go::WeakTwo", Score: 0.5}}}
-	layer := &viewBatchFixtureBackend{handled: true, responses: map[int][][]search.SearchResult{2: weak, 4: weak}}
-	e := &Engine{viewLayers: []ViewLayerSource{{Search: layer, Layer: mask}}}
+	stack := newViewStack(t)
+	e := stack.viewEngine()
 
 	base := []search.SearchResult{
-		{ID: "repo/hidden.go::One", Score: 9},
-		{ID: "repo/hidden.go::Two", Score: 8},
-		{ID: "repo/visible.go::Three", Score: 7},
-		{ID: "repo/visible.go::Four", Score: 6},
+		{ID: viewOldID, Score: 9},
+		{ID: viewDoomedID, Score: 8},
+		{ID: viewStayerID, Score: 7},
+		{ID: "repo/other.go::Other", Score: 6},
 	}
 	var widths []int
 	refill := func(limit int) []search.SearchResult {
@@ -267,12 +359,12 @@ func TestLayeredViewSearchReadsPastAMaskedBasePage(t *testing.T) {
 		return base[:min(limit, len(base))]
 	}
 
-	got := e.viewTextCandidatesContext(context.Background(), "query", 2, base[:2], refill)
+	got := e.viewTextCandidatesContext(context.Background(), viewProseQuery, 2, base[:2], refill)
 	ids := make([]string, 0, len(got))
 	for _, hit := range got {
 		ids = append(ids, hit.ID)
 	}
-	if want := []string{"repo/visible.go::Three", "repo/visible.go::Four"}; !slices.Equal(ids, want) {
+	if want := []string{viewStayerID, "repo/other.go::Other"}; !slices.Equal(ids, want) {
 		t.Fatalf("candidates = %v, want the base's stronger visible hits %v", ids, want)
 	}
 	if !slices.Equal(widths, []int{4}) {

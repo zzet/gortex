@@ -6,9 +6,10 @@ import (
 	"testing"
 )
 
-// layeredBenchWords name the benchmark corpus: every symbol is three of them,
-// so an exact name has a few declarations and a two-word query matches a
-// large share of the corpus, as a common term does in a real repository.
+// layeredBenchWords name the benchmark corpus: every symbol is three of them
+// plus a number that keeps each name unique, so an exact name has one
+// declaration and a two-word query matches a large share of the corpus, as a
+// common term does in a real repository.
 var layeredBenchWords = []string{
 	"config", "loader", "server", "client", "handler", "parse", "store", "cache",
 	"index", "query", "graph", "node", "edge", "search", "token", "session",

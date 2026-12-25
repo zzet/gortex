@@ -2,6 +2,7 @@ package query
 
 import (
 	"context"
+	"reflect"
 	"sort"
 
 	"github.com/zzet/gortex/internal/graph"
@@ -174,8 +175,19 @@ func (e *Engine) viewTextCandidatesContext(
 	if refillBase != nil {
 		refill = func(limit int) ([]search.SearchResult, error) { return refillBase(limit), nil }
 	}
-	results, _ := e.viewTextCandidatesContextErr(ctx, query, limit, base, refill)
+	results, _ := e.viewTextCandidatesContextErr(ctx, query, limit, base, refill, viewTextScope{})
 	return results
+}
+
+// viewTextScope is what the caller knows about a composed-view text query
+// that the corpora's answers do not show.
+type viewTextScope struct {
+	// repoScoped: the indexed corpus was searched narrowed to the request's
+	// repositories, while the generations are searched unscoped.
+	repoScoped bool
+	// baseUnscored: the indexed corpus's hits came from a lane whose scores
+	// are not the table's own, such as a fused text and vector answer.
+	baseUnscored bool
 }
 
 func (e *Engine) viewTextCandidatesContextErr(
@@ -184,6 +196,7 @@ func (e *Engine) viewTextCandidatesContextErr(
 	limit int,
 	base []search.SearchResult,
 	refillBase func(int) ([]search.SearchResult, error),
+	scope viewTextScope,
 ) ([]search.SearchResult, error) {
 	ctx = liveRequestContext(ctx)
 	if ctx.Err() != nil || limit <= 0 {
@@ -207,7 +220,13 @@ func (e *Engine) viewTextCandidatesContextErr(
 	if err != nil {
 		return nil, err
 	}
-	scored := handled && viewLayersShareScores(e.viewLayers)
+	scored := handled && !(scope.baseUnscored && len(base) > 0) && e.viewScoresComparable()
+	// The exact-name rule needs every corpus searched under the same scope and
+	// every mask that later hides a hit: the store refuses to let an
+	// out-of-scope exact hit mask in-scope full-text hits, and a mask the
+	// stack does not carry (an editor buffer over the view) hides a hit only
+	// at materialisation, after the rule has acted on it.
+	exactTier := scored && !scope.repoScoped && !e.layersBeyondView()
 	if handled {
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
@@ -247,7 +266,10 @@ func (e *Engine) viewTextCandidatesContextErr(
 			merged = MergeRankedSources(sources, func(r search.SearchResult) string { return r.ID })
 			return sources, merged, len(merged) >= limit
 		}
-		if keepExactNameTier(raw, sources) {
+		// An exact answer is taken as complete. Each corpus returns at most
+		// fetch exact hits, so a name with more declarations than that whose
+		// first hits are masked can come back short.
+		if exactTier && keepExactNameTier(raw, sources) {
 			return sources, mergeScoredSources(sources), true
 		}
 		merged = mergeScoredSources(sources)
@@ -361,37 +383,63 @@ func (e *Engine) viewTextCandidatesContextErr(
 	}
 }
 
-// viewLayersShareScores reports whether every generation corpus in the stack
-// is a native store handle, the kind the batch search serves. All of them, and
-// the indexed corpus below, rank rows of the one full-text table every
-// generation writes into, so bm25 reads the same corpus statistics for each of
-// them and a score means the same thing in every layer. A pending-name corpus
-// scores on its own scale and keeps the stack on the rank-position merge.
-func viewLayersShareScores(layers []ViewLayerSource) bool {
-	for _, layer := range layers {
-		if layer.Search == nil {
-			continue
-		}
-		_, legacy := layer.Search.(search.ContextViewBatchSearcherBackend)
-		_, withErr := layer.Search.(search.ContextViewBatchSearchErrorBackend)
-		if !legacy && !withErr {
-			return false
+// viewScoresComparable reports whether the indexed corpus and every
+// generation corpus in the stack search the symbol table of one store core.
+// bm25 then reads the same table statistics for all of them, so their scores
+// can be compared with each other. They are not the scores a fresh index of
+// the composed tree would give: the shared table also counts masked rows and
+// other checkouts' generations. A pending-name corpus scores on its own scale
+// and keeps the stack on the rank-position merge.
+func (e *Engine) viewScoresComparable() bool {
+	backends := make([]search.Backend, 0, len(e.viewLayers)+1)
+	if !e.viewExcludesBase {
+		backends = append(backends, e.getSearch())
+	}
+	for _, layer := range e.viewLayers {
+		if layer.Search != nil {
+			backends = append(backends, layer.Search)
 		}
 	}
-	return true
+	return search.SymbolSearchCoresShared(backends...)
 }
 
-// viewExactNameScore is the fixed score the store gives an exact-name hit. A
-// corpus that holds a symbol of the queried name answers with those hits
-// alone and skips full-text ranking.
-const viewExactNameScore = 100.0
+// layersBeyondView reports whether the engine hides rows through an ownership
+// layer that is not one of the stack's own generations.
+func (e *Engine) layersBeyondView() bool {
+	for _, layer := range e.layers {
+		if layer == nil {
+			continue
+		}
+		known := false
+		for _, source := range e.viewLayers {
+			if sameLayer(source.Layer, layer) {
+				known = true
+				break
+			}
+		}
+		if !known {
+			return true
+		}
+	}
+	return false
+}
 
+func sameLayer(a, b graph.OverlayLayerReader) bool {
+	if a == nil || b == nil {
+		return false
+	}
+	ta, tb := reflect.TypeOf(a), reflect.TypeOf(b)
+	return ta == tb && ta.Comparable() && a == b
+}
+
+// exactNameAnswer reports whether a corpus answered with its exact-name tier:
+// every hit carries the store's fixed exact-name score.
 func exactNameAnswer(hits []search.SearchResult) bool {
 	if len(hits) == 0 {
 		return false
 	}
 	for _, hit := range hits {
-		if hit.Score != viewExactNameScore {
+		if hit.Score != graph.SymbolExactNameScore {
 			return false
 		}
 	}
@@ -422,10 +470,10 @@ func keepExactNameTier(raw, sources [][]search.SearchResult) bool {
 	return true
 }
 
-// mergeScoredSources merges composed sources whose scores are comparable into
-// the order one index of the composed tree would return: higher score first,
-// equal scores by node id. Each source is already in that order, so this is a
-// k-way merge that keeps every source's own order.
+// mergeScoredSources merges composed sources whose scores are comparable:
+// higher score first, equal scores by node id, the order each corpus already
+// returns its own hits in. It is a k-way merge that keeps every source's own
+// order.
 func mergeScoredSources(sources [][]search.SearchResult) []search.SearchResult {
 	total := 0
 	for _, source := range sources {
@@ -461,6 +509,10 @@ func mergeScoredSources(sources [][]search.SearchResult) []search.SearchResult {
 // are final: no source that could return more full-text hits has a hit beyond
 // its last one that could still score above the limit-th entry. Masking can
 // drop most of a corpus's page, so a full merged page alone does not prove it.
+//
+// The comparison is strict on purpose: an unread hit that ties the limit-th
+// entry and sorts before it by id can be cut. Reading on ties would re-read
+// every untouched query, whose corpus's last hit is the floor itself.
 func scoredMergeComplete(raw [][]search.SearchResult, exhausted []bool, merged []search.SearchResult, limit int) bool {
 	if len(merged) < limit {
 		return false

@@ -785,7 +785,7 @@ func (s *Store) searchSymbolsPathScoped(ctx context.Context, query string, repoA
 				if !symbolPathAllowed(n.FilePath, n.RepoPrefix, pathPrefixes) {
 					continue
 				}
-				out = append(out, graph.SymbolHit{NodeID: n.ID, Score: 100.0})
+				out = append(out, graph.SymbolHit{NodeID: n.ID, Score: graph.SymbolExactNameScore})
 				if len(out) >= limit {
 					break
 				}
