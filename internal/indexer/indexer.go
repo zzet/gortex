@@ -6070,8 +6070,8 @@ func (idx *Indexer) indexFile(
 				return err
 			}
 			evictExisting(nil)
-			idx.graph.AddBatch(append([]*graph.Node{n}, sharedNodes...), append(edgesInto(legacyCarried, sharedNodes), coChange...))
-			idx.indexSharedAnnotations([]*incrementalBatchStage{{sharedNodes: sharedNodes}})
+			idx.graph.AddBatch(append([]*graph.Node{n}, sharedNodes...), append(edgesTouching(legacyCarried, sharedNodes), coChange...))
+			idx.indexSharedNodes([]*incrementalBatchStage{{sharedNodes: sharedNodes}})
 			endReplace()
 			endFileReplace()
 			flushRenamedRequireCallers()
@@ -6105,8 +6105,8 @@ func (idx *Indexer) indexFile(
 				return err
 			}
 			evictExisting(nil)
-			idx.graph.AddBatch(append([]*graph.Node{n}, sharedNodes...), append(edgesInto(legacyCarried, sharedNodes), coChange...))
-			idx.indexSharedAnnotations([]*incrementalBatchStage{{sharedNodes: sharedNodes}})
+			idx.graph.AddBatch(append([]*graph.Node{n}, sharedNodes...), append(edgesTouching(legacyCarried, sharedNodes), coChange...))
+			idx.indexSharedNodes([]*incrementalBatchStage{{sharedNodes: sharedNodes}})
 			endReplace()
 			endFileReplace()
 			flushRenamedRequireCallers()
@@ -6904,22 +6904,30 @@ func (idx *Indexer) restubIncomingRefsForReplacement(graphPath string, result *p
 	}
 	evicted := make(map[string]struct{}, len(nodes))
 	refIDs := make([]string, 0, len(nodes))
+	var ownerIDs []string
 	for _, n := range nodes {
 		if n == nil {
 			continue
 		}
 		evicted[n.ID] = struct{}{}
-		if n.Kind == graph.KindFile || (n.Name != "" && graph.IsReferenceableSymbol(n.Kind)) {
+		if n.Kind == graph.KindTeam {
+			ownerIDs = append(ownerIDs, n.ID)
+		}
+		if n.Kind == graph.KindFile || n.Kind == graph.KindLicense || (n.Name != "" && graph.IsReferenceableSymbol(n.Kind)) {
 			refIDs = append(refIDs, n.ID)
 		}
 	}
-	if len(refIDs) == 0 {
+	if len(refIDs) == 0 && len(ownerIDs) == 0 {
 		return nil, nil, nil, nil
 	}
 	// Fetch the whole changed file's incoming adjacency in one bounded store
 	// operation. On SQLite this is chunked under the parameter limit; more
 	// importantly, it avoids one transaction/query per definition in the file.
 	inEdges := idx.graph.GetInEdgesByNodeIDs(refIDs)
+	var ownerEdges map[string][]*graph.Edge
+	if len(ownerIDs) > 0 {
+		ownerEdges = idx.graph.GetOutEdgesByNodeIDs(ownerIDs)
+	}
 	npmConsumers, err := restubTrackedNpmImportsFromView(idx.graph, evicted, inEdges)
 	if err != nil {
 		return nil, nil, nil, err
@@ -6938,15 +6946,15 @@ func (idx *Indexer) restubIncomingRefsForReplacement(graphPath string, result *p
 	typeOwners := newGoTypeOwners(idx.graph, evicted, idx.prefixedGoTypes(extractionNodes(result)))
 	batch = append(batch, typeOwners.linksToAddedTypes()...)
 	for _, n := range nodes {
-		if isSharedAnnotationNode(n) {
+		if isSharedNode(n) {
 			statedAt := ""
 			if _, stated := survivingIDs[n.ID]; stated {
 				statedAt = graphPath
 			}
-			links, owner := carrySharedAnnotation(n, inEdges[n.ID], func(e *graph.Edge) bool {
-				_, fromEvicted := evicted[e.From]
-				return !fromEvicted && e.FilePath != graphPath
-			}, statedAt)
+			links, owner := carrySharedNode(n, sharedNodeLinks(n, inEdges, ownerEdges), func(end string, e *graph.Edge) bool {
+				_, endEvicted := evicted[end]
+				return !endEvicted && e.FilePath != graphPath
+			}, statedAt, idx.graph.GetNode)
 			if len(links) > 0 {
 				carried = append(carried, links...)
 				if owner != nil && sharedNodes != nil {
