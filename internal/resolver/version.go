@@ -131,7 +131,12 @@ import (
 // of an in-repository package like a fresh index instead of making it external.
 // A save gives a Python or Dart import of a standard-library or third-party
 // module the same module target and depends_on_module edge as a fresh index.
-const ResolutionSemanticsVersion = 32
+// A Go call into another package binds inside its repository only to the folder
+// of that package: whole folder names are compared, a standard-library import
+// never ends at an ordinary folder, and equal matches leave the call open.
+// A Python call through a package that re-exports a name in its __init__.py binds
+// to the definition, also through a chain of packages and a renamed re-export.
+const ResolutionSemanticsVersion = 33
 
 // resolverVersionDomain versions the ENCODING below, not the contract. Two
 // fingerprints that disagree about how the preimage is rendered must not be

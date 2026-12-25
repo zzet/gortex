@@ -372,6 +372,20 @@ const (
 	JSNamespaceBinding         = "*"
 )
 
+// PyReexportsMeta names the file-node metadata in which a Python package's
+// `__init__.py` records its from-import bindings: the names
+// `from <package> import <name>` and `<package>.<name>` reach through it. It
+// maps each bound name to "<source>#<original name>", where source is an
+// absolute dotted module or PyRelativeReexportSource followed by the
+// file-path stem of a relative one (`./pkg/sub/impl`). A star import
+// (`from .impl import *`) is recorded under PyReexportStar: the names it
+// binds aren't known at extraction.
+const (
+	PyReexportsMeta          = "py_reexports"
+	PyRelativeReexportSource = "./"
+	PyReexportStar           = "*"
+)
+
 // AppendJSBinding encodes one identifier pair. Unrenamed bindings need only
 // one identifier; JS identifiers cannot contain whitespace or a colon.
 func AppendJSBinding(b *strings.Builder, local, original string) {

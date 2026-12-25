@@ -1868,7 +1868,7 @@ func (s *Server) handleGetSymbol(ctx context.Context, req mcp.CallToolRequest) (
 		if removed {
 			return removedProjectedSymbolGuidance(id), nil
 		}
-		return symbolLookupMiss(rawID, id), nil
+		return symbolLookupMiss(rawID, id, s.ownFolderSymbolID(ctx, rawID)), nil
 	}
 
 	resolved, errResult := s.resolveScope(ctx, req, toolIntentForName(req.Params.Name))
@@ -1876,7 +1876,7 @@ func (s *Server) handleGetSymbol(ctx context.Context, req mcp.CallToolRequest) (
 		return errResult, nil
 	}
 	if !s.contractScopeAllowsNode(ctx, resolved, node) {
-		return symbolLookupMiss(rawID, id), nil
+		return symbolLookupMiss(rawID, id, ""), nil
 	}
 
 	sess := s.sessionFor(ctx)
@@ -3156,7 +3156,7 @@ func (s *Server) handleGetDependencies(ctx context.Context, req mcp.CallToolRequ
 	if node == nil && len(sg.Edges) == 0 {
 		// Nothing in the index answers to this id: an empty traversal would
 		// read as a real "none" rather than "unknown symbol".
-		return symbolNotFoundGuidance(id), nil
+		return symbolLookupMiss(id, id, s.ownFolderSymbolID(ctx, target)), nil
 	}
 	sg = filterSubGraphByResolvedScope(sg, resolved)
 	sg.FilterByMinTier(minTier)
@@ -3197,7 +3197,7 @@ func (s *Server) handleGetDependents(ctx context.Context, req mcp.CallToolReques
 	if node == nil && len(sg.Edges) == 0 {
 		// Nothing in the index answers to this id: an empty traversal would
 		// read as a real "none" rather than "unknown symbol".
-		return symbolNotFoundGuidance(id), nil
+		return symbolLookupMiss(id, id, s.ownFolderSymbolID(ctx, target)), nil
 	}
 	sg = filterSubGraphByResolvedScope(sg, resolved)
 	sg.FilterByMinTier(minTier)
@@ -3239,6 +3239,12 @@ func (s *Server) handleGetCallChain(ctx context.Context, req mcp.CallToolRequest
 	}
 	s.hydrateProxyTargets(ctx, id)
 	sg := eng.GetCallChain(id, opts)
+	if eng.GetSymbol(id) == nil && len(sg.Edges) == 0 {
+		rawID := req.GetString("id", "")
+		if full := s.ownFolderSymbolID(ctx, rawID); full != "" {
+			return symbolLookupMiss(rawID, id, full), nil
+		}
+	}
 
 	sg = filterSubGraphByResolvedScope(sg, resolved)
 	sg.FilterByMinTier(minTier)
@@ -3353,6 +3359,18 @@ func (s *Server) handleGetCallers(ctx context.Context, req mcp.CallToolRequest) 
 		// ran on: the base graph misreports overlay-only symbols and
 		// still counts callers an overlay tombstone removed.
 		sg.Caveat = s.zeroEdgeCaveat(ctx, node, id)
+		if node == nil {
+			rawID := req.GetString("id", "")
+			if full := s.ownFolderSymbolID(ctx, rawID); full != "" {
+				// The compact form prints no caveat, so it gets the miss.
+				if isCompact(req) || sg.Caveat == nil {
+					return symbolLookupMiss(rawID, id, full), nil
+				}
+				caveat := *sg.Caveat
+				caveat.Message += ". " + useFullID(full)
+				sg.Caveat = &caveat
+			}
+		}
 	} else if len(direct) > 0 && graph.WeakUsageEvidenceOnly(direct) {
 		// Populated, but every direct caller is a bare-name match — the
 		// shape a common method name (`Get`, `Run`, `Close`) produces.
@@ -3629,7 +3647,7 @@ func (s *Server) handleFindUsages(ctx context.Context, req mcp.CallToolRequest) 
 	if node == nil && len(sg.Edges) == 0 {
 		// Nothing in the index answers to this id: an empty result would
 		// read as "unused" rather than "unknown symbol".
-		return symbolNotFoundGuidance(id), nil
+		return symbolLookupMiss(id, id, s.ownFolderSymbolID(ctx, req.GetString("id", ""))), nil
 	}
 	// Barrel re-export binding: a query on the public façade node
 	// (`src/middleware.ts::persist`) returns its own direct refs — consumer
