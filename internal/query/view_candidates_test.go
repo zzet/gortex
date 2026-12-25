@@ -742,3 +742,24 @@ func TestSymbolSearcherViewBatchCancellationIsAuthoritative(t *testing.T) {
 		t.Fatalf("canceled batch result = %#v, handled=%v", got, handled)
 	}
 }
+
+// TestViewBaseTextLaneIgnoresVectorHits pins that a composed view ranks from
+// the text lanes alone. When the indexed corpus has no text hit the engine
+// falls back to the plain text search; on a hybrid backend that call fuses the
+// vector channel in, so a vector-only hit would leak into the view's base text
+// lane.
+func TestViewBaseTextLaneIgnoresVectorHits(t *testing.T) {
+	stack := newViewStack(t)
+
+	vec := search.NewVector(3)
+	vec.Add(viewStayerID, []float32{1, 0, 0})
+	hybrid := search.NewHybrid(emptyTextBackend{}, vec, &fakeEmbedder{queryVec: []float32{1, 0, 0}})
+
+	e := stack.viewEngine()
+	e.SetSearch(search.NewSwappable(hybrid))
+
+	const query = "qqqunmatched"
+	if got := gatherIDs(e, query, 20); containsID(got, viewStayerID) {
+		t.Fatalf("the view's base text lane surfaced a vector-only hit; got %v", got)
+	}
+}
