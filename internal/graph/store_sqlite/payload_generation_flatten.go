@@ -336,9 +336,9 @@ func (s *Store) FlattenGenerationChain(ctx context.Context, chain []int64, to in
 		}
 		speakers = append(speakers, flattenSpeaker{covered: masks.covered, identity: masks.identity, carried: memberIDs})
 		for id := range masks.sources {
-			if !idInPaths(id, masks.covered) {
-				hiddenSources[id] = struct{}{}
-			}
+			// At a claimed path too: the marker also replaces the edges
+			// recorded in other files (GenerationLayer.OwnsOutEdges).
+			hiddenSources[id] = struct{}{}
 		}
 		for id, kind := range masks.identity {
 			if kind == string(NodeIdentityMaskLegacy) && !idInPaths(id, masks.covered) {

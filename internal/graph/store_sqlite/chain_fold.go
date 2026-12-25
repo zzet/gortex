@@ -733,9 +733,8 @@ DELETE FROM generation_node_tombstones
 			}
 			f.speakers = append(f.speakers, flattenSpeaker{covered: f.masks.covered, identity: f.masks.identity, carried: f.memberIDs})
 			for id := range f.masks.sources {
-				if !idInPaths(id, f.masks.covered) {
-					f.hiddenSources[id] = struct{}{}
-				}
+				// At a claimed path too, as in FlattenGenerationChain.
+				f.hiddenSources[id] = struct{}{}
 			}
 			for id, kind := range f.masks.identity {
 				if kind == string(NodeIdentityMaskLegacy) && !idInPaths(id, f.masks.covered) {

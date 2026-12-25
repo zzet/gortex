@@ -12,6 +12,7 @@ import (
 
 	"github.com/zzet/gortex/internal/contracts"
 	"github.com/zzet/gortex/internal/graph"
+	"github.com/zzet/gortex/internal/graph/store_sqlite"
 )
 
 // A type that a route takes or returns carries its fields as a pointer
@@ -53,6 +54,38 @@ func serveItem(w http.ResponseWriter, r *http.Request) {
 	require.True(t, found)
 	_, err = c.flattenDirtyChain(t.Context(), commit, top.DirtyGenerationID)
 	require.NoError(t, err)
+}
+
+// A layer can claim a symbol's file and also mark the symbol, because an edge
+// of it that another file records has changed. A reader then hides the older
+// edge, so a fold that keeps it would be refused.
+func TestFoldOfAMarkedSymbolAtAClaimedPathIsAccepted(t *testing.T) {
+	f, c, _ := mcpChainFixture(t, builderTreeA(), false)
+	layer := func(name, path, edgeTarget string) (int64, *store_sqlite.Store) {
+		id, handle, err := f.store.BeginPayloadGeneration(t.Context(), store_sqlite.PayloadGenerationRequest{
+			OwnerKind: "ref_view", GraphID: "graph-fold", LayerID: name,
+			GenerationKind: "commit", TreeOID: "tree-" + name, CreatedAt: 10,
+		})
+		require.NoError(t, err)
+		if path == "" {
+			return id, handle
+		}
+		require.NoError(t, handle.AddBatchChecked(
+			[]*graph.Node{{ID: path + "::Symbol", Kind: graph.KindFunction, Name: "Symbol", FilePath: path, RepoPrefix: "repo", StartLine: 1, EndLine: 2}},
+			[]*graph.Edge{{From: "repo/guard.go::Symbol", To: edgeTarget, Kind: graph.EdgeArgOf, FilePath: "repo/use.go", Line: 4}},
+		))
+		require.NoError(t, handle.SetFileMasks([]store_sqlite.FileMask{{RepoPrefix: "repo", FilePath: path, Mode: store_sqlite.OwnershipReplace}}))
+		return id, handle
+	}
+	lower, _ := layer("lower", "repo/use.go", "unresolved::take")
+	upper, handle := layer("upper", "repo/guard.go", "repo/core.go::Compute")
+	require.NoError(t, handle.SetEdgeSourceMasks([]store_sqlite.EdgeSourceMask{{SourceID: "repo/guard.go::Symbol", Mode: store_sqlite.OwnershipReplace}}))
+
+	folded, _ := layer("folded", "", "")
+	chain := []int64{lower, upper}
+	_, _, err := c.copyChainAtOnce(t.Context(), chain, folded)
+	require.NoError(t, err)
+	require.NoError(t, c.verifyFlattenedChain(t.Context(), f.route().CommitGenerationID, chain, folded))
 }
 
 func TestFoldComparisonSeesAChangedShape(t *testing.T) {

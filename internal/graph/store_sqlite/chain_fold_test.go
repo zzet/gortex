@@ -33,7 +33,10 @@ func foldChain(t *testing.T, store *Store, bulk int) []int64 {
 	bn, be := many("bulk", bulk)
 	bottom := flattenMember(t, store, "bottom",
 		append([]*graph.Node{flatNode("repo/a.go::A", "repo/a.go"), flatNode("repo/b.go::B", "repo/b.go"), flatNode("repo/gone.go::G", "repo/gone.go")}, bn...),
-		append([]*graph.Edge{flatEdge("repo/a.go::A", "repo/t.go::T1", "repo/a.go"), flatEdge("repo/b.go::B", "repo/t.go::T1", "repo/b.go")}, be...),
+		append([]*graph.Edge{
+			flatEdge("repo/a.go::A", "repo/t.go::T1", "repo/a.go"), flatEdge("repo/a.go::A", "repo/t.go::T1", "repo/b.go"),
+			flatEdge("repo/b.go::B", "repo/t.go::T1", "repo/b.go"),
+		}, be...),
 		[]FileMask{
 			{RepoPrefix: "repo", FilePath: "repo/a.go", Mode: OwnershipReplace},
 			{RepoPrefix: "repo", FilePath: "repo/b.go", Mode: OwnershipReplace},
@@ -47,9 +50,12 @@ func foldChain(t *testing.T, store *Store, bulk int) []int64 {
 		nil, nil)
 	top := flattenMember(t, store, "top",
 		[]*graph.Node{flatNode("repo/a.go::A", "repo/a.go")},
-		[]*graph.Edge{flatEdge("repo/a.go::A", "repo/t.go::T2", "repo/a.go"), flatEdge("repo/b.go::B", "repo/t.go::T2", "repo/b.go")},
+		[]*graph.Edge{
+			flatEdge("repo/a.go::A", "repo/t.go::T2", "repo/a.go"), flatEdge("repo/a.go::A", "repo/t.go::T2", "repo/b.go"),
+			flatEdge("repo/b.go::B", "repo/t.go::T2", "repo/b.go"),
+		},
 		[]FileMask{{RepoPrefix: "repo", FilePath: "repo/a.go", Mode: OwnershipReplace}},
-		[]string{"repo/gone.go::G"}, []string{"repo/b.go::B"})
+		[]string{"repo/gone.go::G"}, []string{"repo/a.go::A", "repo/b.go::B"})
 	for _, id := range []int64{bottom, middle, top} {
 		var items []graph.SymbolFTSItem
 		for _, n := range store.AtGeneration(id).AllNodes() {

@@ -77,10 +77,13 @@ func TestFlattenGenerationChainAppliesEachLayerRule(t *testing.T) {
 	ctx := context.Background()
 
 	// Bottom member: owns a.go and b.go; b.go's B calls T1 (recorded at b.go),
-	// and a.go's A calls T1 (recorded at a.go).
+	// and a.go's A reaches T1 twice, recorded at a.go and at b.go.
 	bottom := flattenMember(t, store, "bottom",
 		[]*graph.Node{flatNode("repo/a.go::A", "repo/a.go"), flatNode("repo/b.go::B", "repo/b.go"), flatNode("repo/gone.go::G", "repo/gone.go")},
-		[]*graph.Edge{flatEdge("repo/a.go::A", "repo/t.go::T1", "repo/a.go"), flatEdge("repo/b.go::B", "repo/t.go::T1", "repo/b.go")},
+		[]*graph.Edge{
+			flatEdge("repo/a.go::A", "repo/t.go::T1", "repo/a.go"), flatEdge("repo/a.go::A", "repo/t.go::T1", "repo/b.go"),
+			flatEdge("repo/b.go::B", "repo/t.go::T1", "repo/b.go"),
+		},
 		[]FileMask{
 			{RepoPrefix: "repo", FilePath: "repo/a.go", Mode: OwnershipReplace},
 			{RepoPrefix: "repo", FilePath: "repo/b.go", Mode: OwnershipReplace},
@@ -88,14 +91,18 @@ func TestFlattenGenerationChainAppliesEachLayerRule(t *testing.T) {
 		}, nil, nil)
 	// Top member:
 	//   - claims a.go with a new body (path rule: bottom's a.go rows hidden);
-	//   - replaces B's outgoing set without claiming b.go (source rule: the
-	//     edge bottom recorded at b.go is hidden, the node B still shows);
+	//   - replaces the outgoing sets of B and of A without claiming b.go
+	//     (source rule: the edges bottom recorded at b.go are hidden, though
+	//     the member claims A's own file; the node B still shows);
 	//   - removes G's identity without claiming gone.go (identity rule).
 	top := flattenMember(t, store, "top",
 		[]*graph.Node{flatNode("repo/a.go::A", "repo/a.go")},
-		[]*graph.Edge{flatEdge("repo/a.go::A", "repo/t.go::T2", "repo/a.go"), flatEdge("repo/b.go::B", "repo/t.go::T2", "repo/b.go")},
+		[]*graph.Edge{
+			flatEdge("repo/a.go::A", "repo/t.go::T2", "repo/a.go"), flatEdge("repo/a.go::A", "repo/t.go::T2", "repo/b.go"),
+			flatEdge("repo/b.go::B", "repo/t.go::T2", "repo/b.go"),
+		},
 		[]FileMask{{RepoPrefix: "repo", FilePath: "repo/a.go", Mode: OwnershipReplace}},
-		[]string{"repo/gone.go::G"}, []string{"repo/b.go::B"})
+		[]string{"repo/gone.go::G"}, []string{"repo/a.go::A", "repo/b.go::B"})
 	folded := reservedGeneration(t, store, "folded")
 
 	if _, err := store.FlattenGenerationChain(ctx, []int64{bottom, top}, folded); err != nil {
@@ -108,6 +115,7 @@ func TestFlattenGenerationChainAppliesEachLayerRule(t *testing.T) {
 	}
 	if got, want := renderGenerationEdges(t, store, folded), []string{
 		"repo/a.go::A->repo/t.go::T2@repo/a.go",
+		"repo/a.go::A->repo/t.go::T2@repo/b.go",
 		"repo/b.go::B->repo/t.go::T2@repo/b.go",
 	}; !slices.Equal(got, want) {
 		t.Errorf("folded edges = %v, want %v (the bottom member's T1 calls are hidden by the path and source rules)", got, want)
@@ -124,8 +132,8 @@ func TestFlattenGenerationChainAppliesEachLayerRule(t *testing.T) {
 		t.Errorf("folded identity masks = %+v err=%v, want G's", identities, err)
 	}
 	marks, err := store.AtGeneration(folded).EdgeSourceMasksContext(ctx)
-	if err != nil || len(marks) != 1 || marks[0].SourceID != "repo/b.go::B" {
-		t.Errorf("folded edge-source marks = %+v err=%v, want B's", marks, err)
+	if err != nil || len(marks) != 2 || marks[0].SourceID != "repo/a.go::A" || marks[1].SourceID != "repo/b.go::B" {
+		t.Errorf("folded edge-source marks = %+v err=%v, want A's and B's", marks, err)
 	}
 
 	// The whole-generation copy carries every row and mask verbatim.
@@ -138,7 +146,7 @@ func TestFlattenGenerationChainAppliesEachLayerRule(t *testing.T) {
 	}
 	copiedMarks, _ := store.AtGeneration(copied).EdgeSourceMasksContext(ctx)
 	copiedIdentities, _ := store.AtGeneration(copied).NodeIdentityMasksContext(ctx)
-	if len(copiedMarks) != 1 || len(copiedIdentities) != 1 {
+	if len(copiedMarks) != 2 || len(copiedIdentities) != 1 {
 		t.Errorf("the copy lost masks: marks %+v identities %+v", copiedMarks, copiedIdentities)
 	}
 }
