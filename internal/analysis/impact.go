@@ -650,7 +650,7 @@ func hydrateImpactTiers(ctx context.Context, r graph.Reader, result *ImpactResul
 func filterHeuristicEntries(entries []ImpactEntry) []ImpactEntry {
 	kept := entries[:0]
 	for _, e := range entries {
-		if !e.InferredParameterType && e.EdgeConfidence == 0 && e.ConfidenceLabel == "INFERRED" {
+		if !e.InferredParameterType && reach.NameOnly(e.EdgeConfidence, e.ConfidenceLabel) {
 			continue
 		}
 		kept = append(kept, e)

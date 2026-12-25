@@ -337,3 +337,72 @@ func TestAnalyzeImpact_FunctionKeepsFirstEdgeAcrossTargets(t *testing.T) {
 		})
 	}
 }
+
+// A source can reach a level through several edges. One that was only matched by
+// name must not hide a better one, whichever is read first: at depth 2 and 3 a
+// row that stands on a name match is dropped.
+func TestAnalyzeImpact_NameMatchGivesWayToBetterEdge(t *testing.T) {
+	build := func() ([]*graph.Node, []*graph.Edge) {
+		nodes := []*graph.Node{
+			{ID: "lib.py::leaf", Kind: graph.KindFunction, Name: "leaf", FilePath: "lib.py"},
+			{ID: "lib.py::mid_a", Kind: graph.KindFunction, Name: "mid_a", FilePath: "lib.py"},
+			{ID: "lib.py::mid_b", Kind: graph.KindFunction, Name: "mid_b", FilePath: "lib.py"},
+			{ID: "call_first.py", Kind: graph.KindFile, FilePath: "call_first.py"},
+			{ID: "name_first.py", Kind: graph.KindFile, FilePath: "name_first.py"},
+		}
+		for _, name := range []string{"call_first", "name_first", "names_only", "own_label", "same_target"} {
+			nodes = append(nodes, &graph.Node{ID: "app.py::" + name, Kind: graph.KindFunction, Name: name, FilePath: "app.py"})
+		}
+		return nodes, []*graph.Edge{
+			{From: "lib.py::mid_a", To: "lib.py::leaf", Kind: graph.EdgeCalls, Confidence: 0.9},
+			{From: "lib.py::mid_b", To: "lib.py::leaf", Kind: graph.EdgeCalls, Confidence: 0.9},
+			// The walk reads mid_a before mid_b.
+			{From: "app.py::name_first", To: "lib.py::mid_a", Kind: graph.EdgeCalls, Line: 2},
+			{From: "app.py::name_first", To: "lib.py::mid_b", Kind: graph.EdgeCalls, Confidence: 0.9, Line: 3},
+			{From: "app.py::call_first", To: "lib.py::mid_a", Kind: graph.EdgeCalls, Confidence: 0.9, Line: 5},
+			{From: "app.py::call_first", To: "lib.py::mid_b", Kind: graph.EdgeCalls, Line: 6},
+			{From: "app.py::same_target", To: "lib.py::mid_a", Kind: graph.EdgeCalls, Line: 8},
+			{From: "app.py::same_target", To: "lib.py::mid_a", Kind: graph.EdgeReferences, Confidence: 0.9, Line: 9},
+			// A type edge without a confidence is no name match if its own label says so.
+			{From: "app.py::own_label", To: "lib.py::mid_a", Kind: graph.EdgeCalls, Line: 11},
+			{From: "app.py::own_label", To: "lib.py::mid_b", Kind: graph.EdgeTypedAs, ConfidenceLabel: "EXTRACTED", Line: 12},
+			{From: "app.py::names_only", To: "lib.py::mid_a", Kind: graph.EdgeCalls, Line: 14},
+			{From: "app.py::names_only", To: "lib.py::mid_b", Kind: graph.EdgeCalls, Line: 15},
+			{From: "name_first.py", To: "lib.py::mid_a", Kind: graph.EdgeCalls, Line: 1},
+			{From: "name_first.py", To: "lib.py::mid_b", Kind: graph.EdgeCalls, Confidence: 0.9, Line: 2},
+			{From: "call_first.py", To: "lib.py::mid_a", Kind: graph.EdgeCalls, Confidence: 0.9, Line: 1},
+			{From: "call_first.py", To: "lib.py::mid_b", Kind: graph.EdgeCalls, Line: 2},
+		}
+	}
+	mem, live := graph.New(), graph.New()
+	s, err := store_sqlite.Open(filepath.Join(t.TempDir(), "impact.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+	for _, g := range []interface {
+		AddBatch([]*graph.Node, []*graph.Edge)
+	}{mem, live, s} {
+		g.AddBatch(build())
+	}
+	for name, r := range map[string]graph.Reader{"reach": mem, "live": liveImpactReader{live}, "sqlite": s} {
+		t.Run(name, func(t *testing.T) {
+			got := AnalyzeImpact(r, []string{"lib.py::leaf"}, nil, nil)
+			if ids, want := sortedIDs(got.ByDepth[1]), []string{"lib.py::mid_a", "lib.py::mid_b"}; !slices.Equal(ids, want) {
+				t.Fatalf("depth 1 = %v, want %v", ids, want)
+			}
+			want := []string{
+				"app.py::call_first", "app.py::name_first", "app.py::own_label", "app.py::same_target",
+				"call_first.py", "name_first.py",
+			}
+			if ids := sortedIDs(got.ByDepth[2]); !slices.Equal(ids, want) {
+				t.Fatalf("depth 2 = %v, want %v", ids, want)
+			}
+			for _, e := range got.ByDepth[2] {
+				if e.ConfidenceLabel != "EXTRACTED" {
+					t.Errorf("%s stands on an edge labelled %q, want EXTRACTED", e.ID, e.ConfidenceLabel)
+				}
+			}
+		})
+	}
+}
