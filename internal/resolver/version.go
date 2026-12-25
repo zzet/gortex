@@ -108,7 +108,10 @@ import (
 // declares it.
 // A Go receiver assigned from a constructor has the type the constructor returns,
 // not the type its name suggests.
-const ResolutionSemanticsVersion = 28
+// A Go call into another package binds inside its repository only to the folder
+// of that package: whole folder names are compared, a standard-library import
+// never ends at an ordinary folder, and equal matches leave the call open.
+const ResolutionSemanticsVersion = 29
 
 // resolverVersionDomain versions the ENCODING below, not the contract. Two
 // fingerprints that disagree about how the preimage is rendered must not be
