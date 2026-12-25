@@ -247,7 +247,7 @@ func replace() error { return syscall.Exec("/bin/ls", nil, nil) }
 			for from, to := range want {
 				require.True(t, store.RemoveEdge(from, to, graph.EdgeExecutesProcess))
 			}
-			setStoredGoVersion(t, store, 15) // the last version that left them out
+			setStoredGoVersion(t, store, 17) // the last version that left them out
 			start(mi.GetIndexer("repo").FileMtimes())
 			requireLinks("older index")
 		})
