@@ -14,6 +14,7 @@ import (
 
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
+	"github.com/zzet/gortex/internal/resolver"
 )
 
 const derivedRowsBox = `package sample
@@ -113,32 +114,55 @@ func TestParkedCatchupWritesReboundFacts(t *testing.T) {
 	}
 }
 
-// A parent rebind may finish before a catch-up yields the repository lane.
-// Its derived frontier must survive when another mutation finishes that work.
+// A parent rebind can be parked before the derived hierarchy is refreshed.
+// Finishing the catch-up must repair the unchanged child before another edit.
 func TestParkedParentRebindSurvivesLaterSave(t *testing.T) {
 	const base = "export class Base { run() { return 1; } }\n"
 	const old = "export function helper() { return 0; }\n"
 	const newFile = "export const other = 'x';\n"
 	const child = "import { Base } from './old';\nexport class Sub extends Base { run() { return 3; } }\n"
-	f := newCatchupCarryFixtureFor(t, builderRegistry(), map[string]string{
-		"old.ts": base + old, "new.ts": newFile, "sub.ts": child,
-	})
-	f.park(t, "new.ts", newFile+base)
+	files := map[string]string{"old.ts": base + old, "new.ts": newFile, "sub.ts": child}
+	f := newCatchupCarryFixtureFor(t, builderRegistry(), files)
+	files["new.ts"] = newFile + base
+	f.park(t, "new.ts", files["new.ts"])
 	_, err := f.idx.resumeCatchup(nil)
 	require.NoError(t, err)
-	hold := f.park(t, "old.ts", old)
+	files["old.ts"] = old
+	hold := f.park(t, "old.ts", files["old.ts"])
 	parked, err := f.idx.resumeCatchup(hold)
 	require.NoError(t, err)
 	require.True(t, parked)
-	path := filepath.Join(f.root, "sub.ts")
-	writeFile(t, path, strings.Replace(child, "'./old'", "'./new'", 1))
-	_, err = f.watcher.batchReindex([]string{path})
+	parked, err = f.idx.resumeCatchup(nil)
 	require.NoError(t, err)
+	require.False(t, parked)
 	var overrides []string
 	for edge := range f.store.EdgesByKind(graph.EdgeOverrides) {
 		overrides = append(overrides, edge.From+" -> "+edge.To)
 	}
 	require.Contains(t, overrides, "repo/sub.ts::Sub.run -> repo/new.ts::Base.run")
+	var want []string
+	for edge := range newCatchupCarryFixtureFor(t, builderRegistry(), files).store.EdgesByKind(graph.EdgeOverrides) {
+		want = append(want, edge.From+" -> "+edge.To)
+	}
+	require.ElementsMatch(t, want, overrides)
+}
+
+// A not-yet-started catch-up may pass resolver evidence to the next apply.
+// The carried child must invalidate hierarchy inference even when that next
+// source edit by itself would only republish the prior hierarchy.
+func TestCarriedParentRebindAddsDerivedFrontier(t *testing.T) {
+	prior := &reparsePendingEnrichmentBatch{}
+	prior.recordResolveStats(&resolver.ResolveStats{ReboundParentTypes: []string{"repo/sub.ts::Sub"}})
+	next := &reparsePendingEnrichmentBatch{}
+	next.takeCarriedEvidence(prior)
+	plan := DerivedInvalidationPlan{
+		Files: []string{"repo/extra.ts"}, TypeIDs: []string{"repo/extra.ts::Extra"},
+		HierarchyUnchanged: []string{"repo/extra.ts"},
+	}
+	next.includeParentRebinds(&plan)
+	require.ElementsMatch(t, []string{"repo/extra.ts::Extra", "repo/sub.ts::Sub"}, plan.TypeIDs)
+	require.True(t, plan.Flags.Has(DerivedInvalidatesDeclarations))
+	require.Empty(t, plan.HierarchyUnchanged)
 }
 
 // A re-parse evicts the rows derived from a file. A save that changes nothing

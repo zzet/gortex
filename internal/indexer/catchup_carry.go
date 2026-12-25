@@ -537,7 +537,9 @@ func (b *reparsePendingEnrichmentBatch) takeCarriedEvidence(from *reparsePending
 	b.bindingCallers = from.bindingCallers
 	b.renamedRequireCallers = from.renamedRequireCallers
 	b.priorJSForwarders = from.priorJSForwarders
-	b.reboundParentTypes = appendUniqueSorted(b.reboundParentTypes, from.reboundParentTypes...)
+	if len(from.reboundParentTypes) != 0 {
+		b.reboundParentTypes = appendUniqueSorted(b.reboundParentTypes, from.reboundParentTypes...)
+	}
 }
 
 // runCatchup runs the parked catch-up until none is left or hold yields. With

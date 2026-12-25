@@ -1141,10 +1141,23 @@ func (idx *Indexer) commitIncrementalStages(
 		}
 		semanticChanged := stage.storedGraph.semantic == "" ||
 			stage.probe.fingerprints.semantic != stage.storedGraph.semantic
-		plan.Merge(derivedPlanForDelta(
+		filePlan := derivedPlanForDelta(
 			stage.storedDerived, freshDerived, semanticChanged,
 			stage.graphPath, stage.priorNodes, stage.result.Nodes,
-		))
+		)
+		// A changed import or a forced dependent reparse can change what a
+		// parent name denotes without changing the source hierarchy fingerprint.
+		// Do not republish prior overrides for those parent references.
+		_, forced := idx.forcedReparse[filepath.Clean(stage.absPath)]
+		if (forced || filePlan.Flags.Has(DerivedInvalidatesImports)) && len(filePlan.HierarchyUnchanged) != 0 && slices.ContainsFunc(stage.result.Edges, func(edge *graph.Edge) bool {
+			return edge != nil && (edge.Kind == graph.EdgeExtends || edge.Kind == graph.EdgeImplements || edge.Kind == graph.EdgeComposes)
+		}) {
+			filePlan.HierarchyUnchanged = nil
+			filePlan.Flags |= DerivedInvalidatesDeclarations
+			filePlan.BodyOnlyFiles = 0
+			filePlan.CSharpHierarchyChanged = containsCSharpHierarchyNode(stage.priorNodes) || containsCSharpHierarchyNode(stage.result.Nodes)
+		}
+		plan.Merge(filePlan)
 	}
 	apply.end()
 	timing.complete(nil, zap.Int("structural_files", len(structural)), zap.Int("metadata_files", len(metadata)))

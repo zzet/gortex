@@ -255,9 +255,10 @@ func (b *reparsePendingEnrichmentBatch) recordResolveStats(stats *resolver.Resol
 // hierarchy frontier. Carry the successfully applied resolver observations to
 // the same mutation's derived pass rather than widening every save.
 func (b *reparsePendingEnrichmentBatch) recordParentRebinds(stats *resolver.ResolveStats) {
-	if b != nil && stats != nil {
-		b.reboundParentTypes = appendUniqueSorted(b.reboundParentTypes, stats.ReboundParentTypes...)
+	if b == nil || stats == nil || len(stats.ReboundParentTypes) == 0 {
+		return
 	}
+	b.reboundParentTypes = appendUniqueSorted(b.reboundParentTypes, stats.ReboundParentTypes...)
 }
 
 func (b *reparsePendingEnrichmentBatch) includeParentRebinds(plan *DerivedInvalidationPlan) {
@@ -266,6 +267,8 @@ func (b *reparsePendingEnrichmentBatch) includeParentRebinds(plan *DerivedInvali
 	}
 	plan.TypeIDs = appendUniqueSorted(plan.TypeIDs, b.reboundParentTypes...)
 	plan.Flags |= DerivedInvalidatesDeclarations
+	// Prior hierarchy rows are republished for the whole plan or not at all.
+	// The rebound children need inference, so do not reuse those rows.
 	plan.HierarchyUnchanged = nil
 }
 
