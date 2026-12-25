@@ -2975,6 +2975,7 @@ func isFunctionShapeEdge(kind graph.EdgeKind) bool {
 }
 
 func (idx *Indexer) applyRepoPrefix(nodes []*graph.Node, edges []*graph.Edge) {
+	graph.RecordObjectCallForm(edges)
 	// Stamp WorkspaceID / ProjectID on every node emitted by this
 	// indexer regardless of mode — single-repo and multi-repo both
 	// need the boundary slugs for query scoping and contract
