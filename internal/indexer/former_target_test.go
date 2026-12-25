@@ -16,6 +16,7 @@ import (
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/parser"
 	"github.com/zzet/gortex/internal/parser/languages"
+	"github.com/zzet/gortex/internal/resolver"
 )
 
 // What a save takes out of a file and a later one puts back has its references from
@@ -120,22 +121,30 @@ func TestCallsDoNotStayWithTheOtherMethodOfTheName(t *testing.T) {
 		name, one string // the file with the method of the call
 		with      files
 		language  parser.Extractor
+		away      map[string]string // the file while the method is missing, besides under another name
 	}{
 		{"go", "app/one/one.go", files{
 			"app/go.mod": "module app\n\ngo 1.22\n", "app/one/one.go": "package one\n\ntype One struct{}\n\nfunc (o *One) Turn() int { return 1 }\n",
 			"app/two/two.go": "package two\n\ntype Two struct{}\n\nfunc (o *Two) Turn() int { return 2 }\n",
 			"app/use/use.go": "package use\n\nimport \"app/one\"\n\nfunc Use(x *one.One) int { return x.Turn() }\n",
-		}, languages.NewGoExtractor()},
+		}, languages.NewGoExtractor(), nil},
+		{"go, two types of one name", "app/one/one.go", files{
+			"app/go.mod": "module app\n\ngo 1.22\n", "app/one/one.go": "package one\n\ntype One struct{}\n\nfunc (o *One) Turn() int { return 1 }\n",
+			"app/two/two.go": "package two\n\ntype One struct{}\n\nfunc (o *One) Turn() int { return 2 }\n",
+			"app/use/use.go": "package use\n\nimport \"app/one\"\n\nfunc Use(x *one.One) int { return x.Turn() }\n",
+		}, languages.NewGoExtractor(), map[string]string{
+			"half a method": "package one\n\ntype One struct{}\n\nfunc (o *One) Tu\n", "half a type": "package one\n\ntype On\n",
+		}},
 		{"csharp", "app/one/One.cs", files{
 			"app/one/One.cs": "namespace Shop.One;\n\npublic class One {\n    public int Turn() { return 1; }\n}\n",
 			"app/two/Two.cs": "namespace Shop.Two;\n\npublic class Two {\n    public int Turn() { return 2; }\n}\n",
 			"app/one/Use.cs": "namespace Shop.One;\n\npublic class Use {\n    int Run(One x) { return x.Turn(); }\n}\n",
-		}, languages.NewCSharpExtractor()},
+		}, languages.NewCSharpExtractor(), nil},
 		{"php", "app/one/One.php", files{
 			"app/one/One.php": "<?php\nnamespace App\\One;\n\nclass One {\n    public function Turn() { return 1; }\n}\n",
 			"app/two/Two.php": "<?php\nnamespace App\\Two;\n\nclass Two {\n    public function Turn() { return 2; }\n}\n",
 			"app/one/Use.php": "<?php\nnamespace App\\One;\n\nclass Caller {\n    public function run(One $x) { return $x->Turn(); }\n}\n",
-		}, languages.NewPHPExtractor()},
+		}, languages.NewPHPExtractor(), nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			w := newStartWorkspace(t, tc.with, tc.language)
@@ -156,6 +165,12 @@ func TestCallsDoNotStayWithTheOtherMethodOfTheName(t *testing.T) {
 			}
 			before := link()
 			require.Contains(t, before, tc.one+"::One.Turn")
+			for name, away := range tc.away {
+				require.Contains(t, save(away), "unresolved::", name)
+				resolver.New(w.store).ResolveAll() // neither does a pass over everything link it
+				require.Contains(t, link(), "unresolved::", name)
+				require.Equal(t, before, save(tc.with[tc.one]), name)
+			}
 			require.Contains(t, save(strings.ReplaceAll(tc.with[tc.one], "Turn", "Spin")), "unresolved::")
 			require.Equal(t, before, save(tc.with[tc.one]))
 		})
@@ -173,6 +188,8 @@ func TestGoCallsStayWithTheOnlyMethodOfTheName(t *testing.T) {
 		"another name for the type": {strings.ReplaceAll(one, "One", "Uno"), "", "app/one/one.go::Uno.Turn"},
 		"a part of the type":        {strings.Replace(strings.Replace(one, "One struct{}", "One struct{ Part }\n\ntype Part struct{}", 1), "o *One", "o *Part", 1), "", "app/one/one.go::Part.Turn"},
 		"another package": {"package one\n\nimport \"app/core\"\n\ntype One = core.One\n\nfunc Make() *One { return &One{} }\n",
+			"package core\n\ntype One struct{}\n\nfunc (o *One) Turn() int { return 1 }\n", "app/core/core.go::One.Turn"},
+		"another package, without the old name": {"package one\n\nimport \"app/core\"\n\nfunc Make() *core.One { return &core.One{} }\n",
 			"package core\n\ntype One struct{}\n\nfunc (o *One) Turn() int { return 1 }\n", "app/core/core.go::One.Turn"},
 		"a part of the type, in another package": {"package one\n\nimport \"app/core\"\n\ntype One struct{ core.Part }\n\nfunc Make() *One { return &One{} }\n",
 			"package core\n\ntype Part struct{}\n\nfunc (o *Part) Turn() int { return 1 }\n", "app/core/core.go::Part.Turn"},
@@ -198,6 +215,51 @@ func TestGoCallsStayWithTheOnlyMethodOfTheName(t *testing.T) {
 				}
 			}
 			require.Equal(t, []string{tc.to, tc.to}, to)
+		})
+	}
+}
+
+// A type moves to another package, and the file of a caller that never names it stays as it
+// is. It imports the old package for something else.
+func TestGoCallsFollowATypeToAnotherPackage(t *testing.T) {
+	const rest = "package core\n\nfunc Rest() int { return 1 }\n"
+	const one = "\ntype One struct{}\n\nfunc (o *One) Turn() int { return 1 }\n"
+	made := func(in string) string {
+		return "package make\n\nimport \"app/" + in + "\"\n\nfunc Make() *" + in + ".One { return &" + in + ".One{} }\n"
+	}
+	type files = map[string]string
+	for name, steps := range map[string][]files{
+		"in one save":    {{"core/core.go": rest, "base/base.go": "package base\n" + one, "make/make.go": made("base")}},
+		"new file first": {{"base/base.go": "package base\n" + one}, {"make/make.go": made("base")}, {"core/core.go": rest}},
+		"old file first": {{"core/core.go": rest}, {"base/base.go": "package base\n" + one}, {"make/make.go": made("base")}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			w := newStartWorkspace(t, files{
+				"app/go.mod": "module app\n\ngo 1.22\n", "app/core/core.go": rest + one, "app/make/make.go": made("core"),
+				"app/use/use.go": "package use\n\nimport (\n\t\"app/core\"\n\t\"app/make\"\n)\n\nfunc Use() int {\n\tx := make.Make()\n\treturn x.Turn() + core.Rest()\n}\n",
+			}, languages.NewGoExtractor())
+			links := func() string {
+				var to []string
+				for _, e := range w.store.AllEdges() {
+					if e.Kind == graph.EdgeCalls && e.FilePath == "app/use/use.go" {
+						to = append(to, e.To)
+					}
+				}
+				slices.Sort(to)
+				return strings.Join(to, " ")
+			}
+			require.Contains(t, links(), "app/core/core.go::One.Turn")
+			for _, step := range steps {
+				var paths []string
+				for rel, body := range step {
+					paths = append(paths, filepath.Join(w.repos[0].Path, rel))
+					require.NoError(t, os.MkdirAll(filepath.Dir(paths[len(paths)-1]), 0o755))
+					bumpMtime(t, paths[len(paths)-1], body)
+				}
+				_, err := w.mi.IncrementalReindexRepo("app", paths)
+				require.NoError(t, err)
+			}
+			require.Equal(t, "app/base/base.go::One.Turn app/core/core.go::Rest app/make/make.go::Make", links())
 		})
 	}
 }
