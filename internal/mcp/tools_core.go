@@ -3573,11 +3573,15 @@ func (s *Server) handleFindUsages(ctx context.Context, req mcp.CallToolRequest) 
 	// file, not the target's. Bind every pending file of this checkout first,
 	// as get_callers does, so the target lookup, the query, the on-demand
 	// reference check and the caveat reader below all read the same overlay.
-	// No audited replay owns a moved projection here, so every bind failure is
-	// answered as a metadata read error, as get_call_chain answers it.
+	// An ordinary read owns an audited replay, as get_callers does: a selection
+	// that moved while it was bound returns to it and is made again from the
+	// original request. Every other bind failure is a metadata read error.
 	var bindErr error
 	ctx, bindErr = s.bindPendingRelationReads(ctx)
 	if bindErr != nil {
+		if errors.Is(bindErr, errProjectedSourceMoved) {
+			return nil, bindErr
+		}
 		return s.metadataReadError(ctx, req, bindErr), nil
 	}
 	id, candidates := s.resolveSymbolTarget(ctx, target)
