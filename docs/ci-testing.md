@@ -354,7 +354,10 @@ budget before watcher test discovery or leave too little time for MCP retries.
 On every target, `rest-cli-bench` gives `cmd/gortex` and every package under
 `bench/` a budget separate from `rest`. On Windows, `cmd/gortex` alone takes
 about seven minutes and the rest of `rest` about 26, so sharing one budget left
-almost no room for a rerun.
+almost no room for a rerun. The job splits `cmd/gortex` and `bench/load` into
+batches across its workers, because each of them otherwise runs for ten minutes
+on one CPU. Every batch is its own process with its worker's home and temp
+directories, so the CLI's check for writes outside its sandbox still holds.
 macOS `indexer-race` has its own budget for watcher race tests. The deep
 layout is 19 test jobs; a plain push to `main` runs 18 (no `indexer-race`),
 and a pull request without `ci:macos` or `ci:full` runs at most 12.
