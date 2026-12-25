@@ -11225,6 +11225,10 @@ func (idx *Indexer) extractOneModuleManifest(relPath string, parse func([]byte) 
 		return nil
 	}
 	if err != nil {
+		// Match FilesystemSource: a directory is not a manifest.
+		if idx.contentSource() == nil && dirExists(manifestAbs) {
+			return nil
+		}
 		return fmt.Errorf("reading module manifest %s: %w", relPath, err)
 	}
 	idx.extractOneModuleManifestSource(relPath, src, parse, ownPathFromSrc)

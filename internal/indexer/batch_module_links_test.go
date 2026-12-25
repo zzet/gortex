@@ -5,6 +5,7 @@ package indexer
 import (
 	"fmt"
 	"io"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -185,8 +186,10 @@ func TestBatchStartLinksModulesOfEveryPackageFile(t *testing.T) {
 	})
 
 	t.Run("graceful stop before module census", func(t *testing.T) {
-		interrupted := stopBeforeModules(t)
 		node := entries[0]
+		// A directory with a manifest name must not block working-tree recovery.
+		require.NoError(t, os.Mkdir(filepath.Join(node.Path, "requirements.txt"), 0o755))
+		interrupted := stopBeforeModules(t)
 		mtimes := interrupted.LoadFileMtimes(node.Name)
 		failed := batchModuleIndexer(t, interrupted, entries...)
 		failed.BeginParallelBatch()
@@ -203,6 +206,7 @@ func TestBatchStartLinksModulesOfEveryPackageFile(t *testing.T) {
 		for _, entry := range entries {
 			result, err := next.ReconcileRepoCtx(ctx, entry, interrupted.LoadFileMtimes(entry.Name))
 			require.NoError(t, err)
+			require.NotNil(t, next.GetIndexer(entry.Name), entry.Name)
 			assert.False(t, result.FullRetrack, entry.Name)
 			assert.Empty(t, result.ReparsedFiles, entry.Name)
 			assert.Empty(t, result.RearmedDeferredPasses, entry.Name)
