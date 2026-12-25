@@ -1,0 +1,158 @@
+//go:build !gortex_indexer_sharded || gortex_indexer_shard1
+
+package indexer
+
+import (
+	"fmt"
+	"maps"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+
+	"github.com/stretchr/testify/require"
+
+	"github.com/zzet/gortex/internal/graph"
+	"github.com/zzet/gortex/internal/parser/languages"
+)
+
+// Where the calls of a file that nobody saves again lead while their targets move, come
+// back beside the moved ones, or get another name.
+func TestCallsAfterTheirTargetsMoved(t *testing.T) {
+	type files = map[string]string
+	const (
+		conf   = "pub struct Config {\n    pub v: u8,\n}\nimpl Config {\n    pub fn new() -> Self {\n        Config { v: 1 }\n    }\n    pub fn load(&self) -> u8 {\n        self.v\n    }\n}\n"
+		twin   = "pub struct Config {\n    pub name: String,\n    pub deep: bool,\n}\nimpl Config {\n    pub fn new() -> Self {\n        todo!()\n    }\n    pub fn other(&self) {}\n}\n"
+		useOne = "use one::Config;\npub fn go(c: Config) {\n    c.load();\n    Config::new();\n    one::Config::new().load();\n}\n"
+		toml   = "[package]\nname = \"one\"\nversion = \"0.1.0\"\n"
+		inner  = "mod inner;\npub use inner::Config;\n"
+		// The functions of two files and the calls of the one that the crate exports.
+		rs, rs2, rsNone = "pub fn area(w: u16) -> u16 {\n    w\n}\n", "pub fn area(w: u16, h: u16) -> u16 {\n    w * h\n}\n", "// nothing\n"
+		pyNone          = "# nothing\n"
+		rsUser          = "use crate::area;\npub fn go() {\n    area(1);\n    crate::area(2);\n}\n"
+	)
+	use := func(module string) string {
+		return "use " + module + "::Config;\npub fn go(c: Config) {\n    c.load();\n    Config::new();\n    " + module + "::Config::new();\n    Config::new().load();\n}\n"
+	}
+	lib := func(from string) string {
+		return "pub mod first;\npub mod second;\npub mod third;\npub mod user;\npub use " + from + "::area;\n"
+	}
+	rect := func(args string) string {
+		return "class Rect:\n    def area(self, " + args + "):\n        return w\n"
+	}
+	area := func(args string) string { return strings.ReplaceAll(rect(args), "Rect", "Area") }
+	goOne := func(name, args string) string {
+		return "package one\n\ntype " + name + " struct{}\n\nfunc Make() *" + name + " { return &" + name + "{} }\n\nfunc (o *" + name + ") Turn(" + args + ") int { return 1 }\n"
+	}
+	const goBeside = "\ntype One struct{}\n\nfunc (o *One) Turn() int { return 1 }\n"
+	made := func(name string) string {
+		return strings.ReplaceAll(conf, "Config", name) + "pub fn make() -> " + name + " {\n    todo!()\n}\n"
+	}
+	only := func(name, more string) string {
+		return "pub struct " + name + ";\nimpl " + name + " {\n    pub fn new() -> Self {\n        " + name + "\n    }\n" + more + "}\n"
+	}
+	two := files{"src/lib.rs": "pub mod a;\npub mod b;\npub mod user;\n", "src/a.rs": conf, "src/b.rs": twin, "src/user.rs": use("crate::a")}
+	for _, tc := range []struct {
+		name  string
+		files files
+		steps []files  // "" removes the file
+		want  []string // the calls after each step, where they have changed
+	}{
+		{"moved, declared again, and the moved one changes", files{"src/lib.rs": lib("first"), "src/first.rs": rs, "src/second.rs": rsNone, "src/user.rs": rsUser},
+			[]files{{"src/first.rs": rsNone, "src/second.rs": rs, "src/lib.rs": lib("second")}, {"src/first.rs": rs}, {"src/second.rs": rs2}},
+			[]string{"3 src/second.rs::area, 4 src/second.rs::area", "", ""}},
+		// Which of two the crate exports now does not tell a call under a bare name.
+		{"moved to two places, declared again", files{"src/lib.rs": lib("first"), "src/first.rs": rs, "src/second.rs": rsNone, "src/third.rs": rsNone, "src/user.rs": rsUser},
+			[]files{{"src/first.rs": rsNone, "src/second.rs": rs, "src/third.rs": rs, "src/lib.rs": lib("second")}, {"src/first.rs": rs}},
+			[]string{"3 open, 4 open", "3 src/first.rs::area, 4 src/first.rs::area"}},
+		{"beside another type of the name, in one save", two,
+			[]files{{"src/a.rs": inner, "src/a/inner.rs": conf}, {"src/pad1.rs": "pub fn more() {}\n"}},
+			[]string{"3 src/a/inner.rs::Config.load, 4 open, 5 src/a/inner.rs::Config.new, 6 open, 6 open", ""}},
+		{"beside another type of the name, first the old file", two,
+			[]files{{"src/a.rs": inner}, {"src/a/inner.rs": conf}},
+			[]string{"3 open, 4 src/b.rs::Config.new, 5 open, 6 open, 6 src/b.rs::Config.new",
+				"3 src/a/inner.rs::Config.load, 4 src/b.rs::Config.new, 5 src/a/inner.rs::Config.new, 6 open, 6 src/b.rs::Config.new"}},
+		{"beside another type of the name, first the new file", two,
+			[]files{{"src/a/inner.rs": conf}, {"src/a.rs": inner}},
+			[]string{"3 src/a.rs::Config.load, 4 open, 5 src/a.rs::Config.new, 6 open, 6 open", "3 src/a/inner.rs::Config.load, 4 open, 5 src/a/inner.rs::Config.new, 6 open, 6 open"}},
+		{"beside another type of the name, only whole paths", files{"src/lib.rs": "pub mod a;\npub mod b;\npub mod user;\n", "src/a.rs": conf, "src/b.rs": twin,
+			"src/user.rs": "pub fn go() {\n    crate::a::Config::new();\n}\npub fn more(c: crate::a::Config) {\n    crate::a::Config::load(&c);\n}\n"},
+			[]files{{"src/a.rs": inner, "src/a/inner.rs": conf}, {"src/lib.rs": "pub mod a;\npub mod b;\npub mod user;\npub mod pad1;\n"}, {"src/a/inner.rs": conf + "pub fn x() {}\n"}, {"src/b.rs": rsNone}},
+			[]string{"2 src/a/inner.rs::Config.new, 5 src/a/inner.rs::Config.load", "", "", ""}},
+		{"a crate to another folder", files{"one/Cargo.toml": toml, "one/src/lib.rs": conf, "two/src/lib.rs": "pub mod user;\n", "two/src/user.rs": useOne},
+			[]files{{"one/src/lib.rs": ""}, {"crates/one/Cargo.toml": toml, "crates/one/src/lib.rs": conf}},
+			[]string{"3 open, 4 open, 5 open, 5 open", "3 crates/one/src/lib.rs::Config.load, 4 crates/one/src/lib.rs::Config.new, 5 crates/one/src/lib.rs::Config.new, 5 open"}},
+		{"to another crate, exported from the old one", files{"one/Cargo.toml": toml, "one/src/lib.rs": conf, "core/Cargo.toml": strings.Replace(toml, "one", "core", 1), "core/src/lib.rs": rsNone, "two/src/lib.rs": "pub mod user;\n", "two/src/user.rs": useOne},
+			[]files{{"one/src/lib.rs": "pub use core::Config;\n", "core/src/lib.rs": conf}},
+			[]string{"3 core/src/lib.rs::Config.load, 4 core/src/lib.rs::Config.new, 5 core/src/lib.rs::Config.new, 5 open"}},
+		{"another name and a new method, exported under the old name", files{"src/lib.rs": "pub mod a;\npub mod user;\npub use a::Config;\n", "src/a.rs": conf, "src/user.rs": use("crate")},
+			[]files{{"src/a.rs": strings.ReplaceAll(conf, "Config", "Settings") + "impl Settings {\n    pub fn more(&self) {}\n}\n", "src/lib.rs": "pub mod a;\npub mod user;\npub use a::Settings as Config;\n"}},
+			// A new index leaves the calls open that name such a type in their path.
+			[]string{"3 src/a.rs::Settings.load, 4 open, 5 open, 6 open, 6 src/a.rs::Settings.load"}},
+		{"another type with its only method appears while it is away", files{"src/lib.rs": "pub mod a;\npub mod user;\n", "src/a.rs": only("Config", ""), "src/user.rs": "use crate::a::Config;\npub fn go() {\n    Config::new();\n    crate::a::Config::new();\n}\n"},
+			[]files{{"src/a.rs": "mod inner;\npub use inner::Config;\n" + only("Other", "    pub fn load(&self) {}\n")}, {"src/a/inner.rs": only("Config", "")}},
+			[]string{"3 open, 4 open", "3 src/a/inner.rs::Config.new, 4 src/a/inner.rs::Config.new"}},
+		{"python: two others have it, the package exports one", files{"pkg/__init__.py": "from .first import Rect\n", "pkg/first.py": rect("w"), "pkg/second.py": pyNone, "pkg/third.py": pyNone, "user.py": "from pkg import Rect\n\n\ndef go(r: Rect):\n    return r.area(1)\n"},
+			[]files{{"pkg/first.py": pyNone, "pkg/second.py": rect("w"), "pkg/third.py": rect("w"), "pkg/__init__.py": "from .second import Rect\n"}, {"pkg/first.py": rect("w")}},
+			[]string{"5 pkg/second.py::Rect.area", ""}},
+		{"python: another name, the old one beside it, then the new one changes", files{"pkg/__init__.py": "", "pkg/first.py": rect("w"), "user.py": "from pkg import first\n\n\ndef go(r):\n    return r.area(1)\n"},
+			[]files{{"pkg/first.py": area("w")}, {"pkg/first.py": area("w") + "\n\n" + rect("w")}, {"pkg/first.py": area("w, h=1") + "\n\n" + rect("w")}},
+			[]string{"5 pkg/first.py::Area.area", "", ""}},
+		{"go: the same", files{"go.mod": "module app\n\ngo 1.22\n", "one/one.go": goOne("One", ""), "use/user.go": "package use\n\nimport \"app/one\"\n\nfunc Use() int { return one.Make().Turn() }\n"},
+			[]files{{"one/one.go": goOne("Uno", "")}, {"one/one.go": goOne("Uno", "") + goBeside}, {"one/one.go": goOne("Uno", "n ...int") + goBeside}},
+			[]string{"5 one/one.go::Make, 5 one/one.go::Uno.Turn", "5 one/one.go::Make, 5 open", ""}},
+		{"rust: the same", files{"src/lib.rs": "pub mod a;\npub mod user;\n", "src/a.rs": made("Config"), "src/user.rs": "use crate::a::make;\npub fn go() {\n    let c = make();\n    c.load();\n    make().load();\n}\n"},
+			[]files{{"src/a.rs": made("Settings")}, {"src/a.rs": made("Settings") + conf}, {"src/a.rs": strings.ReplaceAll(made("Settings"), "load(&self)", "load(&self, x: u8)") + conf}},
+			[]string{"3 src/a.rs::make, 4 src/a.rs::Settings.load, 5 src/a.rs::Settings.load, 5 src/a.rs::make", "", ""}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tree := make(files)
+			for name, body := range tc.files {
+				tree["app/"+name] = body
+			}
+			for i := range 6 {
+				tree[fmt.Sprintf("app/src/pad%d.rs", i)] = fmt.Sprintf("pub fn pad%d() {}\n", i)
+			}
+			w := newStartWorkspace(t, tree, languages.NewRustExtractor(), languages.NewPythonExtractor(), languages.NewGoExtractor())
+			links := func() string {
+				var out []string
+				for e := range w.store.EdgesByKind(graph.EdgeCalls) {
+					if strings.HasPrefix(filepath.Base(e.FilePath), "user.") {
+						to := strings.TrimPrefix(e.To, "app/")
+						if graph.IsUnresolvedTarget(e.To) {
+							to = "open"
+						}
+						out = append(out, fmt.Sprintf("%d %s", e.Line, to))
+					}
+				}
+				slices.Sort(out)
+				return strings.Join(out, ", ")
+			}
+			last := links()
+			for i, step := range tc.steps {
+				var paths []string
+				for _, name := range slices.Sorted(maps.Keys(step)) {
+					path := filepath.Join(w.repos[0].Path, name)
+					if step[name] == "" {
+						require.NoError(t, os.Remove(path))
+						_, _, err := w.mi.incrementalEvictRepoRaw("app", name)
+						require.NoError(t, err)
+						continue
+					}
+					require.NoError(t, os.MkdirAll(filepath.Dir(path), 0o755))
+					bumpMtime(t, path, step[name])
+					paths = append(paths, path)
+				}
+				if len(paths) > 0 {
+					_, err := w.mi.IncrementalReindexRepo("app", paths)
+					require.NoError(t, err)
+				}
+				if tc.want[i] != "" {
+					last = tc.want[i]
+				}
+				require.Equal(t, last, links(), "after save %d", i+1)
+			}
+		})
+	}
+}

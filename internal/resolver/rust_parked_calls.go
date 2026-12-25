@@ -44,6 +44,7 @@ func (r *Resolver) followParkedRustCall(e *graph.Edge, stats *ResolveStats) bool
 	default:
 		return false // the ID has a line, because the file declares the name twice: lines move
 	}
+	home := r.rustHome(owner, file, caller.RepoPrefix, last, e)
 	var here, moved []*graph.Node
 	for _, n := range r.cachedFindNodesByNameInRepoForEdge(name, caller.RepoPrefix, e) {
 		if n == nil || n.Language != "rust" || n.Kind != graph.KindFunction && n.Kind != graph.KindMethod ||
@@ -52,12 +53,13 @@ func (r *Resolver) followParkedRustCall(e *graph.Edge, stats *ResolveStats) bool
 		}
 		if n.FilePath == file {
 			here = append(here, n)
-		} else if owner != "" && rustSameCrate(n.FilePath, file) || rustModuleFile(n.FilePath) == rustModuleFile(file) {
+		} else if home != "" && (n.FilePath == home || last.Others == "" && rustSameCrate(n.FilePath, home)) ||
+			owner == "" && rustModuleFile(n.FilePath) == rustModuleFile(file) {
 			moved = append(moved, n)
 		}
 	}
 	target := here
-	if len(here) == 0 && len(moved) == 1 && !graph.RestubConfined(e) && (owner == "" || r.oneRustType(owner, file, caller.RepoPrefix, e)) {
+	if len(here) == 0 && len(moved) == 1 {
 		target = moved
 	}
 	if len(target) != 1 || len(here) == 1 && here[0].ID != prev {
@@ -72,41 +74,71 @@ func (r *Resolver) followParkedRustCall(e *graph.Edge, stats *ResolveStats) bool
 	return true
 }
 
-// oneRustType reports whether the crate of file has no second type of name.
-func (r *Resolver) oneRustType(name, file, repo string, e *graph.Edge) bool {
-	return len(rustTypesInCrate(r.cachedFindNodesByNameInRepoForEdge(name, repo, e), file)) <= 1
+// rustHome returns the file that has the type owner now which file had, or "": of the
+// types with the name in its crate, the only one in no file of last.Others, which had one
+// before already. If file is one of them, it had two. If its crate has none and the type
+// may leave it, that is the only one in the repository. A type that no file declares, but
+// a macro, is still where it was.
+func (r *Resolver) rustHome(owner, file, repo string, last graph.FormerTarget, e *graph.Edge) string {
+	others := strings.Split(last.Others, "\n")
+	if owner == "" || slices.Contains(others, file) {
+		return ""
+	}
+	named := r.cachedFindNodesByNameInRepoForEdge(owner, repo, e)
+	types := rustTypesInCrate(named, file)
+	if len(types) == 0 && last.Leaves {
+		types = rustTypes(named)
+	}
+	if len(types) == 0 {
+		return file
+	}
+	types = slices.DeleteFunc(types, func(t *graph.Node) bool { return slices.Contains(others, t.FilePath) })
+	if len(types) != 1 {
+		return ""
+	}
+	return types[0].FilePath
 }
 
-// rustTypesInCrate returns the types among nodes that the crate of file declares.
-func rustTypesInCrate(nodes []*graph.Node, file string) []*graph.Node {
+// rustTypes returns the types among nodes.
+func rustTypes(nodes []*graph.Node) []*graph.Node {
 	var types []*graph.Node
 	for _, n := range nodes {
 		if n != nil && n.Language == "rust" && (n.Kind == graph.KindType || n.Kind == graph.KindInterface) &&
-			nodeReceiverType(n) == "" && rustSameCrate(n.FilePath, file) { // an associated type has a receiver
+			nodeReceiverType(n) == "" { // an associated type has a receiver
 			types = append(types, n)
 		}
 	}
 	return types
 }
 
-// RustMoves decides which of the calls that a save parks may follow their method
-// into another file. It asks while the store still holds what the save removes. If
-// the crate has a second type of the name at that moment, the one that goes may come
-// back, or only have another name from now on: its calls do not follow to the other.
+// rustTypesInCrate returns the types among nodes that the crate of file declares.
+func rustTypesInCrate(nodes []*graph.Node, file string) []*graph.Node {
+	return slices.DeleteFunc(rustTypes(nodes), func(n *graph.Node) bool { return !rustSameCrate(n.FilePath, file) })
+}
+
+// RustMoves decides where the calls that a save parks may follow their method. It asks
+// while the store still holds what the save removes. If the crate has a second type of the
+// name at that moment, the one that goes may come back, or only have another name from
+// now on: its calls do not follow to the other.
 //
 // It also decides which calls the rules for names may link. If its file does not have the
 // type any longer, also not by another name, those would find a method of another one.
 type RustMoves struct {
 	g     graph.Store
-	fresh *parser.ExtractionResult // of the file with the methods; nil if it goes
-	types map[string]rustMove      // by name
+	fresh *parser.ExtractionResult   // of the file with the methods; nil if it goes
+	saved []*parser.ExtractionResult // of all files in the save
+	types map[string]rustMove        // by name
 }
 
-type rustMove struct{ free, away bool }
+type rustMove struct {
+	others       string // files, one per line
+	away, leaves bool
+}
 
-// NewRustMoves returns the RustMoves of one file in a save, which has fresh from now on.
-func NewRustMoves(g graph.Store, fresh *parser.ExtractionResult) *RustMoves {
-	return &RustMoves{g: g, fresh: fresh, types: make(map[string]rustMove)}
+// NewRustMoves returns the RustMoves of one file in a save of these files, which has fresh
+// from now on.
+func NewRustMoves(g graph.Store, fresh *parser.ExtractionResult, saved []*parser.ExtractionResult) *RustMoves {
+	return &RustMoves{g: g, fresh: fresh, saved: saved, types: make(map[string]rustMove)}
 }
 
 // Park notes on e, which the save has just parked, how far it may go from method, its
@@ -120,17 +152,19 @@ func (m *RustMoves) Park(e *graph.Edge, method *graph.Node) {
 	if !known {
 		before := m.g.GetFileNodes(method.FilePath)
 		gone, renamed := m.now(owner, before)
-		move = rustMove{free: m.onlyCopies(owner, method, before, renamed), away: gone && !renamed}
+		move = rustMove{others: m.others(owner, method, before, renamed), away: gone && !renamed}
+		move.leaves = move.away && m.leaves(owner, method, before)
 		m.types[owner] = move
 	}
-	if !move.free || move.away {
-		graph.ConfineRestub(e, move.free)
+	if move.others != "" || move.away {
+		graph.ConfineRestub(e, move.others, move.leaves)
 	}
 }
 
 // now reports whether the file, which had the nodes before, declares the type owner no
-// longer, and whether it has the type under another name instead: a new one with the
-// same members.
+// longer, and whether it has the type under another name instead: a new one with the same
+// members, or one that a file of the save re-exports under the old name. If nothing tells,
+// the calls of unchanged files wait until their own file is saved.
 func (m *RustMoves) now(owner string, before []*graph.Node) (gone, renamed bool) {
 	if m.fresh == nil {
 		return true, false
@@ -145,27 +179,54 @@ func (m *RustMoves) now(owner string, before []*graph.Node) (gone, renamed bool)
 			return true, true
 		}
 	}
-	return true, false
+	return true, slices.ContainsFunc(m.saved, func(saved *parser.ExtractionResult) bool {
+		return saved != nil && slices.ContainsFunc(saved.Edges, func(e *graph.Edge) bool {
+			source, _ := e.Meta["rust_source_use_path"].(string)
+			return e.Kind == graph.EdgeImports && e.Meta["reexport"] == true && slices.ContainsFunc(parseRustUseBindings(source), func(use rustUseBinding) bool {
+				return use.local == owner && rustUseBindingName(use.source) != owner
+			})
+		})
+	})
 }
 
-// onlyCopies reports whether each other type of the name owner in the crate of
-// method stands for the one that method belongs to. Its old file may re-export the
-// other one now, or that is a copy, since the new file of a type that moves can be
-// saved first. If the type is only renamed, a copy is just another type.
-func (m *RustMoves) onlyCopies(owner string, method *graph.Node, before []*graph.Node, renamed bool) bool {
+// others returns the files with the other types of the name owner in the crate of method,
+// one per line, except those that stand for the one that method belongs to. Its old file
+// may re-export the other one now, or that is a copy, since the new file of a type that
+// moves can be saved first. If the type is only renamed, a copy is just another type.
+func (m *RustMoves) others(owner string, method *graph.Node, before []*graph.Node, renamed bool) string {
 	types := rustTypesInCrate(m.g.FindNodesByNameInRepo(owner, method.RepoPrefix), method.FilePath)
 	if len(types) <= 1 {
-		return true
+		return ""
 	}
 	members, own := rustMembers(before, owner), 0
+	var files []string
 	for _, t := range types {
 		if t.FilePath == method.FilePath {
 			own++
 		} else if !m.reexports(t, owner) && (renamed || !m.copyOf(t, owner, members)) {
-			return false
+			files = append(files, t.FilePath)
 		}
 	}
-	return own <= 1
+	if own > 1 {
+		files = append(files, method.FilePath)
+	}
+	return strings.Join(files, "\n")
+}
+
+// leaves reports whether the type owner may have gone to another crate: its old file goes
+// or re-exports the name, and no other crate has had another type of it.
+func (m *RustMoves) leaves(owner string, method *graph.Node, before []*graph.Node) bool {
+	if m.fresh != nil && !slices.ContainsFunc(m.fresh.Edges, func(e *graph.Edge) bool {
+		source, _ := e.Meta["rust_source_use_path"].(string)
+		return e.Kind == graph.EdgeImports && e.Meta["reexport"] == true && (strings.HasSuffix(source, "::*") ||
+			slices.ContainsFunc(parseRustUseBindings(source), func(use rustUseBinding) bool { return use.local == owner }))
+	}) {
+		return false
+	}
+	members := rustMembers(before, owner)
+	return !slices.ContainsFunc(rustTypes(m.g.FindNodesByNameInRepo(owner, method.RepoPrefix)), func(t *graph.Node) bool {
+		return !rustSameCrate(t.FilePath, method.FilePath) && !m.reexports(t, owner) && !m.copyOf(t, owner, members)
+	})
 }
 
 func (m *RustMoves) reexports(t *graph.Node, owner string) bool {
