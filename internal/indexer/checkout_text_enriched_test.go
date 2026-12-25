@@ -4,6 +4,8 @@ package indexer
 
 import (
 	"fmt"
+	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -51,4 +53,33 @@ func TestTextIndexIsBuiltAgainWhenTheListOfFilesHasChanged(t *testing.T) {
 	require.Equal(t, []string{"saved.go"}, grepPaths(answer.Matches))
 	require.Equal(t, 2, *builds)
 	require.NotContains(t, c.textState.corpus.paths(), "island.go")
+}
+
+func TestTextSearchKeepsFilesLostByTheMainCheckout(t *testing.T) {
+	f := newUnpublishedCommittedBaseFixture(t)
+	require.NoError(t, os.Remove(filepath.Join(f.primary, "island.go")))
+	require.NoError(t, os.Rename(filepath.Join(f.primary, "oldname.go"), filepath.Join(f.primary, "moved.go")))
+	builderWriteFile(t, f.primary, ".gortexignore", "gone.go\n")
+	builderIndex(t, f.store, f.primary)
+
+	check := func(c *CheckoutCoordinator) {
+		t.Helper()
+		coordinatorReconcile(t, c)
+		l := &CheckoutLifecycle{coordinators: map[string]*CheckoutCoordinator{f.checkoutID: c}}
+		require.Equal(t, []string{"island.go"}, firstLookFound(t, l, f.checkoutID, "func Island"))
+		require.Equal(t, []string{"oldname.go"}, firstLookFound(t, l, f.checkoutID, "func Renamed"))
+		require.Empty(t, firstLookFound(t, l, f.checkoutID, "func Gone"))
+	}
+
+	// The first request can arrive before a dedicated base is published.
+	c := f.coordinator(t, CheckoutCoordinatorConfig{})
+	check(c)
+	require.NoError(t, c.Close())
+	f.publishBase(t)
+	c = f.coordinator(t, CheckoutCoordinatorConfig{})
+	check(c)
+	builderWriteFile(t, f.worktree, "extra.go", "package fixture\n\nfunc Extra() {}\n")
+	builderGit(t, f.worktree, "add", "extra.go")
+	builderGit(t, f.worktree, "commit", "-m", "unrelated worktree commit")
+	check(c)
 }
