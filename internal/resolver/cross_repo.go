@@ -2780,6 +2780,14 @@ func (cr *CrossRepoResolver) resolveMethodCall(e *graph.Edge, methodName string,
 	// unstamped, their receiver-typed evidence would be indistinguishable
 	// from the name-tier binds semantic enrichment is allowed to reclaim.
 	if receiverType != "" {
+		// If a Go call remembers a method, the guard may have refused that of another
+		// type of the name (remembersAnotherMethod). It is not one for this step then.
+		candidates := candidates
+		if len(graph.FormerTargets(e)) > 0 {
+			if allowed := cr.guardedGoPackageChecker(e); allowed != nil {
+				candidates = slices.DeleteFunc(slices.Clone(candidates), func(c *graph.Node) bool { return !allowed(c) })
+			}
+		}
 		// Same-repo + exact type.
 		for _, c := range candidates {
 			if c.Kind == graph.KindMethod &&
