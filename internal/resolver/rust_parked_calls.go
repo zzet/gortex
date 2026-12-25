@@ -137,7 +137,7 @@ func (r *Resolver) rustTypesFrom(file, owner string, types []*graph.Node) []*gra
 	return slices.DeleteFunc(types, func(t *graph.Node) bool {
 		crate := rustCrateOf(t.FilePath)
 		if there {
-			return !slices.Contains(from, rustCrateName(crate))
+			return !slices.ContainsFunc(from, func(part string) bool { return rustNamesCrate(part, crate, r.rustLibraryOf(t)) })
 		}
 		return path.Base(crate) != path.Base(old) || strings.TrimPrefix(t.FilePath, crate) != strings.TrimPrefix(file, old)
 	})
@@ -160,6 +160,18 @@ func (r *Resolver) rustReexportsOf(file string) []string {
 		r.rustReexports[file] = sources
 	}
 	return sources
+}
+
+// rustLibraryOf returns the name of the crate of n in its manifest, "" if that is not known.
+// It reads a manifest once in a pass.
+func (r *Resolver) rustLibraryOf(n *graph.Node) string {
+	r.targetMarksMu.Lock()
+	defer r.targetMarksMu.Unlock()
+	if r.rustLibraries == nil {
+		r.rustLibraries = make(rustLibraryNames)
+	}
+	library, _ := r.rustLibraries.lookup(r.cachedGetNode, graph.NodePlacement{RepoPrefix: n.RepoPrefix, FilePath: n.FilePath})
+	return library
 }
 
 // rustUseGives reports whether an import with this path has something of the name.
