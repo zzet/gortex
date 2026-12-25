@@ -110,7 +110,7 @@ func (r *Resolver) declarationMark(n *graph.Node) string {
 
 func (r *Resolver) clearTargetMarks() {
 	r.targetMarksMu.Lock()
-	r.targetMarks, r.rustReexports = nil, nil
+	r.targetMarks, r.rustReexports, r.rustLibraries = nil, nil, nil
 	r.targetMarksMu.Unlock()
 }
 
