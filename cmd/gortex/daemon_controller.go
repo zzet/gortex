@@ -1963,8 +1963,8 @@ func checkRowCounters(ctx context.Context, g graph.Store) *daemon.RowCounterStat
 		out.FirstDrift = "check failed: " + err.Error()
 	} else if len(check.Drift) > 0 {
 		d := check.Drift[0]
-		out.FirstDrift = fmt.Sprintf("generation %d: nodes %d (counted %d), edges %d (counted %d)",
-			d.GenerationID, d.CounterNodes, d.ExactNodes, d.CounterEdges, d.ExactEdges)
+		out.FirstDrift = fmt.Sprintf("generation %d: nodes %d (counted %d), edges %d (counted %d), symbol documents %d (counted %d)",
+			d.GenerationID, d.CounterNodes, d.ExactNodes, d.CounterEdges, d.ExactEdges, d.CounterDocs, d.ExactDocs)
 	}
 	return out
 }
