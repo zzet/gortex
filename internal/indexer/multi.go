@@ -3889,6 +3889,10 @@ func (mi *MultiIndexer) IncrementalReindexRepo(repoPrefix string, paths []string
 // IncrementalReindexRepoObserved retains the ordinary reconciliation behavior.
 // Observation belongs to the executed coordinator drain, not the reader RPC.
 func (mi *MultiIndexer) IncrementalReindexRepoObserved(repoPrefix string, paths []string, observer *ReadRepairObserver) (*IndexResult, error) {
+	return mi.reconcileRepo(repoPrefix, paths, observer, nil)
+}
+
+func (mi *MultiIndexer) reconcileRepo(repoPrefix string, paths []string, observer *ReadRepairObserver, stop context.Context) (*IndexResult, error) {
 	var request *repositoryReadRepairRequest
 	if observer != nil && observer.Complete != nil {
 		request = &repositoryReadRepairRequest{
@@ -3915,7 +3919,7 @@ func (mi *MultiIndexer) IncrementalReindexRepoObserved(repoPrefix string, paths 
 		if !current {
 			continue
 		}
-		result, err := coordinator.reconcileObserved(context.Background(), canonical, request)
+		result, err := coordinator.reconcileWaiter(context.Background(), canonical, request, stop)
 		if err == errRepositoryMutationCoordinatorClosed {
 			continue
 		}

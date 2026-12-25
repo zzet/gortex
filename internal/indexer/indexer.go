@@ -71,6 +71,7 @@ type IndexResult struct {
 	// capabilityPrior is the capability state this incremental pass read
 	// before evicting its files; only this pass's own derived catch-up uses it.
 	capabilityPrior *capabilityPrior
+	leftUnread      bool
 	derivedWAL      *derivedPatchWAL
 	// A point attempt's catch-up state (catchup_carry.go): parked for a later
 	// hold, body overtaken by a queued newer edit before its version check,
@@ -437,6 +438,10 @@ type Indexer struct {
 	// a caller restub or a deleted file's eviction. Like a refused contract
 	// restatement it stops the batch; batchRefusal reads both.
 	bindingWriteErr error
+	passStopped     func() bool
+	passUnread      []string
+	passMustRead    map[string]struct{}
+	unreadAfterStop atomic.Bool
 	// contractRegistrySeed defers immutable-stack hydration until an edit
 	// actually needs the complete repository registry.
 	contractRegistrySeed           func()
@@ -8088,6 +8093,7 @@ type incrementalPathMode struct {
 	relationsRead          *relationsReadFrontier // optional point-only validated read coverage
 	onRelations            func(bool)             // file publication complete; true means the owned rebind was refused
 	onRepairedFiles        func(absPaths []string, all bool)
+	stopped                func() bool
 	// hold lets a watcher point attempt park its catch-up (catchup_carry.go);
 	// nil runs it to the end. carried and overtaken are its per-apply halves:
 	// the parked evidence this apply joins, and whether a newer edit is queued.
@@ -8210,6 +8216,8 @@ func (idx *Indexer) incrementalReindexPathsMode(
 	idx.contractSharedInputsChanged = false
 	idx.contractRestatementErr = nil
 	idx.bindingWriteErr = nil
+	idx.passStopped, idx.passUnread = mode.stopped, nil
+	defer func() { idx.passStopped, idx.passUnread = nil, nil }()
 	idx.contractShortcutReasons = make(map[string]int)
 	idx.contractProjectionTime = 0
 	idx.contractValidationTime = 0
@@ -8666,13 +8674,20 @@ func (idx *Indexer) incrementalReindexPathsMode(
 				// stop concerns, and in Merkle mode all of them, because their
 				// new hashes are stored already.
 				completion.retryScoped = true
-				completion.failed = slices.DeleteFunc(appendUniqueSorted(failedFiles, missingRetry...), func(path string) bool {
+				completion.failed = slices.DeleteFunc(appendUniqueSorted(appendUniqueSorted(failedFiles, idx.passUnread...), missingRetry...), func(path string) bool {
 					_, stale := slices.BinarySearch(staleFiles, path)
 					return stale && !merkleMode && !idx.inputsStaleForFile(idx.relKey(path))
 				})
 			}
 		}
 		return nil, err
+	}
+	stoppedShort := len(idx.passUnread) > 0
+	unreadStayChanged := true
+	if stoppedShort {
+		unreadStayChanged = idx.keepUnreadFilesChanged(absRoot, merkleMode)
+		idx.logger.Info("indexer: reindex stopped, the unread files stay changed",
+			zap.String("repo", idx.repoPrefix), zap.Int("unread_files", len(idx.passUnread)))
 	}
 	if len(extractorRestateLangs) > 0 {
 		// The rows inferred from the restated files are inferred again too:
@@ -8794,6 +8809,7 @@ func (idx *Indexer) incrementalReindexPathsMode(
 		DerivedInvalidation: invalidation,
 		CountsCached:        countsCached,
 		capabilityPrior:     idx.takeCapabilityPrior(),
+		leftUnread:          stoppedShort,
 	}
 	result.pointPublicationCommitted = markerBatch.pointPublicationCommitted
 	result.CrossRepoResolveFiles = appendUniqueSorted(nil, markerBatch.npmConsumerFiles...)
@@ -8812,7 +8828,7 @@ func (idx *Indexer) incrementalReindexPathsMode(
 	// can hide an entire subtree, and torn passes cannot attest a completed
 	// restage. Keep the language-wide fence for either, or for an unsafe ledger.
 	result.failuresRetryable = len(discoveryFailed) == 0 && idx.failedFilesSafelyRetryable(failedFiles)
-	if len(extractorStaleLangs) > 0 && result.mutationErr == nil && result.failuresRetryable {
+	if len(extractorStaleLangs) > 0 && !stoppedShort && result.mutationErr == nil && result.failuresRetryable {
 		idx.reconcileRepoIndexState(context.Background(), absRoot, true)
 	}
 	// A restated language re-derives every stale file it holds, so its stamp
@@ -8820,7 +8836,7 @@ func (idx *Indexer) incrementalReindexPathsMode(
 	// keeps that unstamped, and the next full reconcile would restate the
 	// language again, re-queueing every file for enrichment each time. Stamp
 	// it alone once none of its files failed.
-	if len(extractorRestateLangs) > 0 && result.mutationErr == nil && len(versionChangedFiles) == 0 {
+	if len(extractorRestateLangs) > 0 && !stoppedShort && result.mutationErr == nil && len(versionChangedFiles) == 0 {
 		for lang := range extractorRestateLangs {
 			only := map[string]struct{}{lang: {}}
 			if !slices.ContainsFunc(failedFiles, func(path string) bool { return idx.extractorLangStale(only, path) }) {
@@ -8844,7 +8860,10 @@ func (idx *Indexer) incrementalReindexPathsMode(
 			idx.clearDeferredPass(graph.DeferredPassEnrich)
 		}
 	}
-	if len(failedFiles) == 0 && !idx.hasStaleGeneratedParserProjections() {
+	if stoppedShort || fullRoot {
+		idx.unreadAfterStop.Store(stoppedShort)
+	}
+	if len(failedFiles) == 0 && !stoppedShort && !idx.hasStaleGeneratedParserProjections() {
 		idx.persistExtractorVersion("c")
 	}
 	// Accepted receipts include inert and metadata-only reparses. Directory
@@ -8853,16 +8872,17 @@ func (idx *Indexer) incrementalReindexPathsMode(
 	recoveredFiles := make([]string, 0, len(staleFiles)+len(walkedDirs))
 	recoveredFiles = append(recoveredFiles, staleFiles...)
 	recoveredFiles = append(recoveredFiles, walkedDirs...)
-	idx.clearRecoveredParseErrors(recoveredFiles, failedFiles, nil)
+	idx.clearRecoveredParseErrors(recoveredFiles, appendUniqueSorted(slices.Clone(failedFiles), idx.passUnread...), nil)
 	finalizeTiming.complete(nil, zap.Int("failed_files", len(failedFiles)),
 		zap.Int("nodes", result.NodeCount), zap.Int("edges", result.EdgeCount),
 		zap.Bool("counts_cached", countsCached))
 	// The failure ledger retries its files under the current inputs and never
 	// reuses their old bindings, so they need not keep this pass uncertified.
-	completion.success = (len(failedFiles) == 0 || result.failuresRetryable) && len(versionChangedFiles) == 0 && result.mutationErr == nil
+	completion.success = (!stoppedShort || (unreadStayChanged && !idx.hasUncertifiedInputChange())) && (len(failedFiles) == 0 || result.failuresRetryable) && len(versionChangedFiles) == 0 && result.mutationErr == nil
 	if !completion.success && len(discoveryFailed) == 0 {
 		completion.failed = appendUniqueSorted(nil, failedFiles...)
 		completion.failed = appendUniqueSorted(completion.failed, versionChangedFiles...)
+		completion.failed = appendUniqueSorted(completion.failed, idx.passUnread...)
 	}
 	if !markerBatch.deferResolverCatchup && !idx.deferResolve.Load() {
 		var carriedRetryFiles []string
