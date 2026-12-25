@@ -1,6 +1,7 @@
 package indexer
 
 import (
+	"maps"
 	"os"
 	"path/filepath"
 	"sort"
@@ -127,6 +128,28 @@ func (idx *Indexer) forceReparseDropsResolutions(filePath string) bool {
 	}
 	_, forced := idx.forcedReparse[filepath.Clean(filePath)]
 	return forced
+}
+
+// linksOfDeletionImporter returns what the importer of a deleted file keeps of its reuse.
+// For a Rust file whose content is as it was, those are the proven links to Rust files that
+// the batch neither deletes nor changes. While a type moves, two files declare it for a moment.
+// If its callers are read again just then, because yet another file goes, the rules cannot
+// tell the two apart, and the only other type with a method of the name would get the call.
+func (idx *Indexer) linksOfDeletionImporter(stage *incrementalBatchStage) map[reuseKey]*reuseVal {
+	if _, importer := idx.deletionImporters[stage.graphPath]; !importer || !strings.HasSuffix(stage.graphPath, ".rs") ||
+		stage.resolutionStale || !idx.IndexedContentMatches(stage.relPath, stage.src) {
+		return nil
+	}
+	maps.DeleteFunc(stage.reuse, func(_ reuseKey, val *reuseVal) bool {
+		if val == nil {
+			return false
+		}
+		file, _, _ := strings.Cut(val.to, "::")
+		_, importer := idx.deletionImporters[file]
+		_, read := idx.deletionReparsePaths[file]
+		return !strings.HasSuffix(file, ".rs") || read && !importer || graph.OriginRank(val.origin) < graph.OriginRank(graph.OriginASTResolved)
+	})
+	return stage.reuse
 }
 
 // withoutEdgesRecordedAt drops, from an in-edge index, the edges recorded at

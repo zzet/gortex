@@ -57,6 +57,7 @@ func TestCallsAfterTheirTargetsMoved(t *testing.T) {
 		return "pub struct " + name + ";\nimpl " + name + " {\n    pub fn new() -> Self {\n        " + name + "\n    }\n" + more + "}\n"
 	}
 	cargo := func(name string) string { return strings.Replace(toml, "one", name, 1) }
+	cell := only("Cell", "    pub fn turn(&self) {}\n")
 	two := files{"src/lib.rs": "pub mod a;\npub mod b;\npub mod user;\n", "src/a.rs": conf, "src/b.rs": twin, "src/user.rs": use("crate::a")}
 	for _, tc := range []struct {
 		name  string
@@ -160,6 +161,14 @@ func TestCallsAfterTheirTargetsMoved(t *testing.T) {
 		{"the function of the other one gets another name", two, []files{{"src/b.rs": strings.ReplaceAll(twin, "new()", "with_defaults()")}}, []string{staysInA}},
 		{"the other function goes", files{"src/lib.rs": "pub mod a;\npub mod b;\npub mod user;\n", "src/a.rs": rs, "src/b.rs": rs, "src/user.rs": "use crate::a;\npub fn go() {\n    crate::a::area(1);\n    a::area(2);\n    super::a::area(3);\n}\n"},
 			[]files{{"src/b.rs": rsNone}}, []string{"3 src/a.rs::area, 4 src/a.rs::area, 5 src/a.rs::area"}},
+		// The first deletion has the calls read again while two files declare Config.
+		{"two types beside their moved ones, which go one after the other", files{"src/lib.rs": "pub mod a;\npub mod cell;\npub mod list;\npub mod draw;\npub use a::Config;\npub use cell::Cell;\n", "src/a.rs": conf, "src/cell.rs": cell,
+			"src/list.rs": only("List", "    pub fn load(&self) {}\n"), "src/draw.rs": "pub mod user;\n", "src/draw/user.rs": "use crate::list::List;\nuse crate::{Cell, Config};\npub fn go(c: Config, cell: Cell) {\n    c.load();\n    cell.turn();\n    Config::new();\n    Cell::new();\n}\n"},
+			[]files{{"src/a.rs": inner, "src/cell.rs": "mod inner;\npub use inner::Cell;\n"}, {"src/a/inner.rs": conf, "src/cell/inner.rs": cell}, {"src/a.rs": conf, "src/cell.rs": cell}, {"src/cell/inner.rs": deleted}, {"src/a/inner.rs": deleted}},
+			[]string{"4 open, 5 open, 6 open, 7 open",
+				"4 src/a/inner.rs::Config.load, 5 src/cell/inner.rs::Cell.turn, 6 src/a/inner.rs::Config.new, 7 src/cell/inner.rs::Cell.new", "",
+				"4 src/a/inner.rs::Config.load, 5 src/cell.rs::Cell.turn, 6 src/a/inner.rs::Config.new, 7 src/cell.rs::Cell.new",
+				"4 src/a.rs::Config.load, 5 src/cell.rs::Cell.turn, 6 src/a.rs::Config.new, 7 src/cell.rs::Cell.new"}},
 		{"python: two others have it, the package exports one", files{"pkg/__init__.py": "from .first import Rect\n", "pkg/first.py": rect("w"), "pkg/second.py": pyNone, "pkg/third.py": pyNone, "user.py": "from pkg import Rect\n\n\ndef go(r: Rect):\n    return r.area(1)\n"},
 			[]files{{"pkg/first.py": pyNone, "pkg/second.py": rect("w"), "pkg/third.py": rect("w"), "pkg/__init__.py": "from .second import Rect\n"}, {"pkg/first.py": rect("w")}},
 			[]string{"5 pkg/second.py::Rect.area", ""}},
