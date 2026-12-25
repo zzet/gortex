@@ -69,9 +69,10 @@ func (r *Reconciler) refuseAutomaticCleanup(ctx context.Context, target sagaTarg
 	}
 	// Cancel any unpurged cleanup state and reopen durable graph admission BEFORE
 	// deleting the journal entry so a cancel failure leaves the entry intact for
-	// retry. RepositoryCleanupPending ignores this exact cleanup ID via context
-	// while still honoring any other pending cleanup or active transition.
-	if err = r.cancelRepositoryCleanup(withCancelingCleanupID(ctx, target.cleanupID()), target.GraphID); err != nil {
+	// retry. RepositoryCleanupPending ignores only this exact (cleanupID, attemptID)
+	// entry via context while still honoring any replacement attempt, other pending
+	// cleanup, or active transition.
+	if err = r.cancelRepositoryCleanup(withCancelingCleanup(ctx, target.cleanupID(), target.AttemptID), target.GraphID); err != nil {
 		return true, err
 	}
 	if target.AttemptID != "" {

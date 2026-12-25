@@ -212,8 +212,12 @@ type CheckoutLifecycle struct {
 	// ReleaseHeldRepositoryCleanups; repositoryCleanupReleased records that
 	// the release happened, so a later Seed holds nothing. Both are guarded by
 	// repositoryCleanupMu.
-	repositoryCleanupHeld     map[string]string
-	repositoryCleanupReleased bool
+	repositoryCleanupHeld          map[string]string
+	repositoryCleanupReleased      bool
+	repositoryCleanupRetryInterval time.Duration
+	// restoreAbandonedRepoHook intercepts ReconcileRepoCtx in
+	// restoreAbandonedRepoTracking for failure-injection tests; nil in production.
+	restoreAbandonedRepoHook func(ctx context.Context, entry config.RepoEntry, mtimes map[string]int64, next func() error) error
 	// buildingRecoveryCutoff is this lifecycle process's start. A building
 	// generation older than it cannot have been created by this process and is
 	// crash residue unless a process-local payload flight has adopted it.

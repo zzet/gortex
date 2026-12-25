@@ -35,21 +35,29 @@ type repositoryCleanupCancelHooks interface {
 	CancelGraphCleanup(context.Context, string) error
 }
 
-type cancelingCleanupIDKey struct{}
+type cancelingCleanupKey struct{}
 
-func withCancelingCleanupID(ctx context.Context, cleanupID string) context.Context {
+type cancelingCleanup struct {
+	cleanupID string
+	attemptID string
+}
+
+func withCancelingCleanup(ctx context.Context, cleanupID, attemptID string) context.Context {
 	if cleanupID == "" {
 		return ctx
 	}
-	return context.WithValue(ctx, cancelingCleanupIDKey{}, cleanupID)
+	return context.WithValue(ctx, cancelingCleanupKey{}, cancelingCleanup{
+		cleanupID: cleanupID,
+		attemptID: attemptID,
+	})
 }
 
-func cancelingCleanupIDFromContext(ctx context.Context) string {
+func cancelingCleanupFromContext(ctx context.Context) (cancelingCleanup, bool) {
 	if ctx == nil {
-		return ""
+		return cancelingCleanup{}, false
 	}
-	id, _ := ctx.Value(cancelingCleanupIDKey{}).(string)
-	return id
+	c, ok := ctx.Value(cancelingCleanupKey{}).(cancelingCleanup)
+	return c, ok && c.cleanupID != ""
 }
 
 func (r *Reconciler) cancelRepositoryCleanup(ctx context.Context, graphID string) error {
@@ -152,14 +160,17 @@ func (r *Reconciler) RepositoryCleanupPending(ctx context.Context, graphID, chec
 	if err != nil {
 		return false, err
 	}
-	excludeID := cancelingCleanupIDFromContext(ctx)
+	exclude, hasExclude := cancelingCleanupFromContext(ctx)
 	for _, entry := range entries {
-		if entry.Phase == store_sqlite.CleanupPhaseDone || (excludeID != "" && entry.CleanupID == excludeID) {
+		if entry.Phase == store_sqlite.CleanupPhaseDone {
 			continue
 		}
 		target, err := decodeSagaTarget(entry)
 		if err != nil {
 			return false, err
+		}
+		if hasExclude && entry.CleanupID == exclude.cleanupID && target.AttemptID == exclude.attemptID {
+			continue
 		}
 		if target.GraphID == graphID && graphID != "" {
 			return true, nil

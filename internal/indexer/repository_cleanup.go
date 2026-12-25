@@ -169,15 +169,21 @@ type repositoryCleanupState struct {
 	finalized     bool
 }
 
+type abandonedRepoRestore struct {
+	identity store_sqlite.RepositoryCleanupIdentity
+	meta     *RepoMetadata
+}
+
 type repositoryCleanupRuntime struct {
-	mu      sync.Mutex
-	ctx     context.Context
-	cancel  context.CancelFunc
-	wake    chan struct{}
-	done    chan struct{}
-	waiters sync.WaitGroup
-	states  map[string]*repositoryCleanupState
-	closed  bool
+	mu              sync.Mutex
+	ctx             context.Context
+	cancel          context.CancelFunc
+	wake            chan struct{}
+	done            chan struct{}
+	waiters         sync.WaitGroup
+	states          map[string]*repositoryCleanupState
+	pendingRestores map[string]abandonedRepoRestore
+	closed          bool
 }
 
 func (r *repositoryCleanupRuntime) signal() {
@@ -267,6 +273,12 @@ func (l *CheckoutLifecycle) pendingRepositoryCleanup(ctx context.Context, graphI
 	if runtime.closed {
 		runtime.mu.Unlock()
 		return nil, nil, false, graphview.ErrRepositoryAdmissionsStopped
+	}
+	if identity.RepoPrefix != "" && runtime.pendingRestores != nil {
+		delete(runtime.pendingRestores, identity.RepoPrefix)
+		if len(runtime.pendingRestores) == 0 {
+			runtime.pendingRestores = nil
+		}
 	}
 	state.initialized = true
 	runtime.waiters.Add(1)
@@ -489,16 +501,28 @@ func (l *CheckoutLifecycle) repositoryConfigFinalizer(rootPath, cause string) fu
 	}
 }
 
-// actionable reports whether any state is ready for another pass. A held state
-// is not: nothing it waits on changes before the release signals the runtime,
-// so counting it would only re-arm the retry timer for the whole hold.
+func (l *CheckoutLifecycle) cleanupRetryInterval() time.Duration {
+	if l != nil && l.repositoryCleanupRetryInterval > 0 {
+		return l.repositoryCleanupRetryInterval
+	}
+	return time.Second
+}
+
+// actionable reports whether any state or failed abandoned-repo restore is
+// ready for another pass. A held state is not: nothing it waits on changes
+// before the release signals the runtime, so counting it would only re-arm the
+// retry timer for the whole hold.
 func (r *repositoryCleanupRuntime) actionable(held func(graphID string) bool) bool {
 	r.mu.Lock()
+	hasRestores := len(r.pendingRestores) > 0
 	states := make([]*repositoryCleanupState, 0, len(r.states))
 	for _, state := range r.states {
 		states = append(states, state)
 	}
 	r.mu.Unlock()
+	if hasRestores {
+		return true
+	}
 	for _, state := range states {
 		if held(state.graphID) {
 			continue
@@ -539,17 +563,19 @@ func (l *CheckoutLifecycle) runRepositoryCleanup(runtime *repositoryCleanupRunti
 		resumeErr := l.rec.Resume(runtime.ctx)
 		_, transitionErr := l.resumeModeTransitions(runtime.ctx)
 		pending, finishErr := l.finalizeRepositoryCleanups(runtime.ctx, "")
+		restorePending, restoreErr := l.retryAbandonedRepoRestores(runtime.ctx, runtime)
 		if runtime.ctx.Err() != nil {
 			return
 		}
-		if err := errors.Join(resumeErr, transitionErr, finishErr); err != nil && !onlyRepositoryCleanupPending(err) {
+		if err := errors.Join(resumeErr, transitionErr, finishErr, restoreErr); err != nil && !onlyRepositoryCleanupPending(err) {
 			l.logger.Warn("repository cleanup remains pending", zap.Error(err))
 		}
-		if pending || resumeErr != nil || transitionErr != nil || finishErr != nil {
+		if pending || restorePending || resumeErr != nil || transitionErr != nil || finishErr != nil || restoreErr != nil {
 			// One bounded repair timer for I/O failures or a completing transition.
 			// Reader/producer drain normally wakes promptly without polling SQL.
+			interval := l.cleanupRetryInterval()
 			if timer == nil {
-				timer = time.NewTimer(time.Second)
+				timer = time.NewTimer(interval)
 			} else {
 				if !timer.Stop() {
 					select {
@@ -557,7 +583,7 @@ func (l *CheckoutLifecycle) runRepositoryCleanup(runtime *repositoryCleanupRunti
 					default:
 					}
 				}
-				timer.Reset(time.Second)
+				timer.Reset(interval)
 			}
 			retry = timer.C
 		} else {
@@ -784,6 +810,11 @@ func (l *CheckoutLifecycle) abandonUnpurgedCleanupStateLocked(
 		if state.refs != nil {
 			refsDone = state.refs.done
 		}
+		// Waiting while holding state.mu cannot deadlock any drained producer:
+		// state.publisher drains via dedicatedBaseRuntime.mu, state.lane drains
+		// via MultiIndexer's repositoryMutationCoordinator.mu (which holds no
+		// reference to CheckoutLifecycle), and state.refs drains via
+		// refViewLifetime.mu. None of those actors can acquire state.mu.
 		if err := waitBoundedCleanupChannels(ctx, state.publisher, laneDone, refsDone); err != nil {
 			return identity, nil, false, false, err
 		}
@@ -843,24 +874,68 @@ func (l *CheckoutLifecycle) abandonUnpurgedCleanupStateLocked(
 // restoreAbandonedRepoTracking re-registers a repository in MultiIndexer and
 // reattaches its watcher after an in-process rolled-back untrack was abandoned,
 // so the visible repository continues to serve live metadata and incremental
-// updates rather than a frozen unindexed snapshot.
+// updates rather than a frozen unindexed snapshot. If ReconcileRepoCtx fails
+// after the withdrawal hold has already been released, the restore is queued
+// onto the cleanup runtime's retry loop until it succeeds or is superseded.
 func (l *CheckoutLifecycle) restoreAbandonedRepoTracking(
 	ctx context.Context,
 	identity store_sqlite.RepositoryCleanupIdentity,
 	abandonedMeta *RepoMetadata,
 ) {
-	if l == nil || l.mi == nil || abandonedMeta == nil || identity.RepoPrefix == "" {
+	retryable, err := l.tryRestoreAbandonedRepoTracking(ctx, identity, abandonedMeta)
+	if err == nil || !retryable {
 		return
 	}
+	l.scheduleAbandonedRepoRestore(identity, abandonedMeta)
+}
+
+func (l *CheckoutLifecycle) tryRestoreAbandonedRepoTracking(
+	ctx context.Context,
+	identity store_sqlite.RepositoryCleanupIdentity,
+	abandonedMeta *RepoMetadata,
+) (retryable bool, err error) {
+	if l == nil || l.mi == nil || abandonedMeta == nil || identity.RepoPrefix == "" {
+		return false, nil
+	}
 	if l.mi.GetMetadata(identity.RepoPrefix) != nil {
-		return
+		return false, nil
+	}
+	l.repositoryAdmissionMu.Lock()
+	stopped := l.repositoryAdmissionsClosed
+	closing := identity.GraphID != "" && (l.repositoryClosing[identity.GraphID] != nil || l.bareOwnerAdmissions[identity.GraphID] != nil)
+	owner, hasOwner := l.repositoryOwners[identity.GraphID]
+	l.repositoryAdmissionMu.Unlock()
+	if stopped || closing {
+		return false, nil
+	}
+	if hasOwner && identity.CheckoutID != "" && owner != repositoryCleanupOwner(identity) {
+		return false, nil
+	}
+	if l.catalog != nil && identity.GraphID != "" {
+		dg, found, gErr := l.catalog.GetDedicatedGraph(ctx, identity.GraphID)
+		if gErr != nil {
+			return true, gErr
+		}
+		if !found || dg.State != store_sqlite.DedicatedGraphReady || dg.RepoPrefix != identity.RepoPrefix ||
+			(identity.CheckoutID != "" && dg.OwnerCheckoutID != identity.CheckoutID) {
+			return false, nil
+		}
+	}
+	if l.rec != nil && identity.GraphID != "" {
+		pending, pErr := l.rec.RepositoryCleanupPending(ctx, identity.GraphID, identity.CheckoutID, identity.Incarnation, identity.FamilyID)
+		if pErr != nil {
+			return true, pErr
+		}
+		if pending {
+			return false, nil
+		}
 	}
 	rootPath := abandonedMeta.RootPath
 	if rootPath == "" {
 		rootPath = identity.RootPath
 	}
 	if rootPath == "" {
-		return
+		return false, nil
 	}
 	entry := config.RepoEntry{Path: rootPath, Name: identity.RepoPrefix}
 	if l.cfgMgr != nil {
@@ -871,13 +946,93 @@ func (l *CheckoutLifecycle) restoreAbandonedRepoTracking(
 			}
 		}
 	}
-	if _, err := l.mi.ReconcileRepoCtx(ctx, entry, abandonedMeta.FileMtimes); err != nil {
+	runReconcile := func() error {
+		_, err := l.mi.ReconcileRepoCtx(ctx, entry, abandonedMeta.FileMtimes)
+		return err
+	}
+	if hook := l.restoreAbandonedRepoHook; hook != nil {
+		err = hook(ctx, entry, abandonedMeta.FileMtimes, runReconcile)
+	} else {
+		err = runReconcile()
+	}
+	if err != nil {
 		l.logger.Warn("checkout lifecycle: restore repository tracking after cleanup refusal failed",
 			zap.String("prefix", identity.RepoPrefix), zap.String("root", rootPath), zap.Error(err))
-		return
+		return true, err
 	}
 	l.attachWatcherContext(ctx, identity.RepoPrefix)
 	l.notifyTrackedSetChanged()
+	return false, nil
+}
+
+func (l *CheckoutLifecycle) scheduleAbandonedRepoRestore(
+	identity store_sqlite.RepositoryCleanupIdentity,
+	abandonedMeta *RepoMetadata,
+) {
+	if l == nil || abandonedMeta == nil || identity.RepoPrefix == "" {
+		return
+	}
+	runtime, err := l.repositoryCleanupRuntime()
+	if err != nil {
+		return
+	}
+	runtime.mu.Lock()
+	if runtime.closed {
+		runtime.mu.Unlock()
+		return
+	}
+	if runtime.pendingRestores == nil {
+		runtime.pendingRestores = make(map[string]abandonedRepoRestore)
+	}
+	runtime.pendingRestores[identity.RepoPrefix] = abandonedRepoRestore{
+		identity: identity,
+		meta:     abandonedMeta,
+	}
+	runtime.mu.Unlock()
+	runtime.signal()
+}
+
+func (l *CheckoutLifecycle) retryAbandonedRepoRestores(
+	ctx context.Context,
+	runtime *repositoryCleanupRuntime,
+) (bool, error) {
+	if runtime == nil {
+		return false, nil
+	}
+	runtime.mu.Lock()
+	if len(runtime.pendingRestores) == 0 {
+		runtime.mu.Unlock()
+		return false, nil
+	}
+	items := make([]abandonedRepoRestore, 0, len(runtime.pendingRestores))
+	for _, item := range runtime.pendingRestores {
+		items = append(items, item)
+	}
+	runtime.mu.Unlock()
+
+	var pending bool
+	var errs []error
+	for _, item := range items {
+		if ctx.Err() != nil {
+			return true, ctx.Err()
+		}
+		retryable, err := l.tryRestoreAbandonedRepoTracking(ctx, item.identity, item.meta)
+		if retryable && err != nil {
+			pending = true
+			errs = append(errs, err)
+			continue
+		}
+		runtime.mu.Lock()
+		if cur, ok := runtime.pendingRestores[item.identity.RepoPrefix]; ok &&
+			cur.identity == item.identity && cur.meta == item.meta {
+			delete(runtime.pendingRestores, item.identity.RepoPrefix)
+		}
+		if len(runtime.pendingRestores) == 0 {
+			runtime.pendingRestores = nil
+		}
+		runtime.mu.Unlock()
+	}
+	return pending, errors.Join(errs...)
 }
 
 // cancelRepositoryGraphCleanup durably reopens graph admission and releases

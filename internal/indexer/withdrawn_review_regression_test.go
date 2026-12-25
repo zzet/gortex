@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -849,4 +850,334 @@ func TestRound4AbandonUnpurgedUntrackChecksLaneIncarnationAndSealsOldState(t *te
 	successorState.setWithdrawalRelease(graph.WithdrawRepoPrefix(f.store, "inc-repo"))
 	assert.False(t, f.store.IsRepoWithdrawn("inc-repo"),
 		"abandoned untrack state must seal withdrawals so stale callers cannot re-withdraw")
+}
+
+// TestReopenRepositoryCleanupRepublishesPositiveGeneration verifies that a
+// generation-backed dedicated checkout with one positive generation republishes
+// cleanly after an automatic cleanup is refused and ReopenRepositoryCleanup
+// restores DedicatedGraphReady — both when refusal happens after
+// releaseRepositoryGraph deleted the publication row and retired the positive
+// generation, and when refusal happens right after BeginRepositoryCleanup
+// cleared active_generation_id while the old publication row still remained.
+func TestReopenRepositoryCleanupRepublishesPositiveGeneration(t *testing.T) {
+	for _, tc := range []struct {
+		name               string
+		runReleaseAndAbort bool
+	}{
+		{name: "after_release_retired_generation", runReleaseAndAbort: true},
+		{name: "before_release_stale_publication_row", runReleaseAndAbort: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newLifecycleFixture(t)
+			t.Cleanup(f.close)
+			installStartupPublisherRuntime(t, f)
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+			defer cancel()
+
+			root := f.gitRepoWithDependent("reopen-" + tc.name)
+			reg, err := f.lc.Register(ctx, config.RepoEntry{Path: root}, TrackSourceCLI)
+			require.NoError(t, err)
+			require.NoError(t, reg.CatalogErr)
+
+			publisher := startupPublisher(t, f)
+			initial := publisher.PublishRepo(ctx, reg.Prefix)
+			require.NoError(t, initial.Err)
+			require.Empty(t, initial.Skipped)
+			require.Positive(t, initial.GenerationID)
+			gen1 := initial.GenerationID
+
+			dg, found, err := f.catalog.GetDedicatedGraph(ctx, reg.GraphID)
+			require.NoError(t, err)
+			require.True(t, found)
+			require.Equal(t, gen1, dg.ActiveGenerationID)
+			_, pubFound, err := f.catalog.DedicatedBasePublication(ctx, reg.GraphID)
+			require.NoError(t, err)
+			require.True(t, pubFound)
+
+			checkout := f.checkoutOf(reg.Prefix)
+			payload, err := json.Marshal(map[string]any{
+				"kind":        "forget_checkout",
+				"checkout_id": checkout.CheckoutID,
+				"incarnation": checkout.Incarnation,
+				"family_id":   checkout.FamilyID,
+				"graph_id":    reg.GraphID,
+				"cause":       reconcile.CauseReconcileRemoval,
+			})
+			require.NoError(t, err)
+			cleanupID := "forget-checkout:" + checkout.CheckoutID + ":" + checkout.Incarnation
+			require.NoError(t, f.catalog.UpsertCleanupEntry(ctx, store_sqlite.CleanupEntry{
+				CleanupID:       cleanupID,
+				OpaqueTargetIDs: string(payload),
+				Reason:          "forget_checkout",
+				Phase:           store_sqlite.CleanupPhasePending,
+			}))
+
+			finish, err := cleanupHooks{l: f.lc}.BeginGraphCleanupAttempt(ctx, reg.GraphID, reconcile.CauseReconcileRemoval)
+			require.NoError(t, err)
+			defer finish()
+
+			// Wait for producers to drain so releaseRepositoryGraph can proceed.
+			f.lc.repositoryCleanupMu.Lock()
+			rt := f.lc.repositoryCleanup
+			f.lc.repositoryCleanupMu.Unlock()
+			require.NotNil(t, rt)
+			rt.mu.Lock()
+			st := rt.states[reg.GraphID]
+			rt.mu.Unlock()
+			require.NotNil(t, st)
+			select {
+			case <-st.waitReady:
+			case <-time.After(10 * time.Second):
+				t.Fatal("cleanup producers never drained")
+			}
+
+			if tc.runReleaseAndAbort {
+				// Abort the atomic base node delete after ReleaseRepositoryCleanupPublication
+				// deleted the publication row and RetirePayloadGeneration retired gen1.
+				db, err := sql.Open("sqlite", f.store.Path())
+				require.NoError(t, err)
+				defer func() { _ = db.Close() }()
+				_, err = db.ExecContext(ctx, `CREATE TRIGGER test_reopen_gen_abort
+					BEFORE DELETE ON nodes WHEN OLD.repo_prefix = '`+reg.Prefix+`' AND OLD.view_gen = 0
+					BEGIN SELECT RAISE(ABORT, 'simulated interruption before base purge'); END`)
+				require.NoError(t, err)
+
+				err = f.lc.releaseRepositoryGraph(ctx, reg.GraphID)
+				require.ErrorContains(t, err, "simulated interruption before base purge")
+
+				_, err = db.ExecContext(ctx, `DROP TRIGGER test_reopen_gen_abort`)
+				require.NoError(t, err)
+
+				_, pubFound, err = f.catalog.DedicatedBasePublication(ctx, reg.GraphID)
+				require.NoError(t, err)
+				require.False(t, pubFound, "releaseRepositoryGraph must have deleted the publication row")
+				_, gen1Present, err := f.catalog.GetViewGeneration(ctx, gen1)
+				require.NoError(t, err)
+				require.False(t, gen1Present, "releaseRepositoryGraph must have retired the positive generation")
+			}
+
+			// Refuse the automatic cleanup (active tracking intent retains the checkout)
+			// and verify admission + graph state are reopened.
+			require.NoError(t, f.lc.rec.Resume(ctx))
+
+			dg, found, err = f.catalog.GetDedicatedGraph(ctx, reg.GraphID)
+			require.NoError(t, err)
+			require.True(t, found)
+			require.Equal(t, store_sqlite.DedicatedGraphReady, dg.State)
+			require.Zero(t, dg.ActiveGenerationID)
+			require.False(t, f.store.IsRepoWithdrawn(reg.Prefix))
+			require.False(t, f.lc.RepositoryAdmissionClosed(reg.Prefix))
+			require.NotNil(t, f.mi.GetMetadata(reg.Prefix), "refusal must restore MultiIndexer metadata")
+			require.NotNil(t, f.mi.GetIndexer(reg.Prefix), "refusal must restore repo indexer")
+
+			// Reconcile the retained checkout back from Unavailable to Ready now that
+			// its working directory is present on disk, then republish in-process.
+			_, err = f.lc.ReconcileFamily(ctx, checkout.FamilyID)
+			require.NoError(t, err)
+			repub := publisher.PublishRepo(ctx, reg.Prefix)
+			require.NoError(t, repub.Err, "generation-backed checkout must republish cleanly after ReopenRepositoryCleanup")
+			require.Empty(t, repub.Skipped)
+			require.Greater(t, repub.GenerationID, gen1)
+			require.False(t, repub.AlreadyAdopted)
+
+			dg, found, err = f.catalog.GetDedicatedGraph(ctx, reg.GraphID)
+			require.NoError(t, err)
+			require.True(t, found)
+			require.Equal(t, repub.GenerationID, dg.ActiveGenerationID)
+			pub, pubFound, err := f.catalog.DedicatedBasePublication(ctx, reg.GraphID)
+			require.NoError(t, err)
+			require.True(t, pubFound)
+			require.Equal(t, "adopted", pub.AttemptState)
+			require.Equal(t, repub.GenerationID, pub.Claim.GenerationID)
+
+			// Verify warm restart also cleanly re-adopts the republished generation.
+			warmRestart(t, f, root)
+			publisher2 := startupPublisher(t, f)
+			warm := publisher2.PublishRepo(ctx, reg.Prefix)
+			require.NoError(t, warm.Err)
+			require.Empty(t, warm.Skipped)
+			require.Equal(t, repub.GenerationID, warm.GenerationID)
+			require.True(t, warm.AlreadyAdopted)
+		})
+	}
+}
+
+// TestRefusalRestoreRetriesWhenReconcileFails verifies that when
+// restoreAbandonedRepoTracking encounters a transient ReconcileRepoCtx failure
+// after an unpurged automatic cleanup is refused (once the withdrawal hold has
+// already been released), the cleanup runtime retries the restore until the
+// repository regains its MultiIndexer metadata and indexer — and that a newer
+// cleanup supersedes and cancels any pending retry without resurrecting the
+// departing repository.
+func TestRefusalRestoreRetriesWhenReconcileFails(t *testing.T) {
+	t.Run("retries_transient_failure_until_restored", func(t *testing.T) {
+		f := newLifecycleFixture(t)
+		t.Cleanup(f.close)
+		f.lc.repositoryCleanupRetryInterval = 20 * time.Millisecond
+		ctx := context.Background()
+
+		root := f.gitRepo("retry-restore")
+		reg, err := f.lc.Register(ctx, config.RepoEntry{Path: root, Name: "retry-restore"}, TrackSourceCLI)
+		require.NoError(t, err)
+		require.NoError(t, reg.CatalogErr)
+
+		checkout := f.checkoutOf("retry-restore")
+		payload, err := json.Marshal(map[string]any{
+			"kind":        "forget_checkout",
+			"checkout_id": checkout.CheckoutID,
+			"incarnation": checkout.Incarnation,
+			"family_id":   checkout.FamilyID,
+			"graph_id":    reg.GraphID,
+			"cause":       reconcile.CauseReconcileRemoval,
+		})
+		require.NoError(t, err)
+		cleanupID := "forget-checkout:" + checkout.CheckoutID + ":" + checkout.Incarnation
+		require.NoError(t, f.catalog.UpsertCleanupEntry(ctx, store_sqlite.CleanupEntry{
+			CleanupID:       cleanupID,
+			OpaqueTargetIDs: string(payload),
+			Reason:          "forget_checkout",
+			Phase:           store_sqlite.CleanupPhasePending,
+		}))
+
+		finish, err := cleanupHooks{l: f.lc}.BeginGraphCleanupAttempt(ctx, reg.GraphID, reconcile.CauseReconcileRemoval)
+		require.NoError(t, err)
+		defer finish()
+
+		f.lc.repositoryCleanupMu.Lock()
+		rt := f.lc.repositoryCleanup
+		f.lc.repositoryCleanupMu.Unlock()
+		require.NotNil(t, rt)
+		rt.mu.Lock()
+		st := rt.states[reg.GraphID]
+		rt.mu.Unlock()
+		require.NotNil(t, st)
+		select {
+		case <-st.waitReady:
+		case <-time.After(10 * time.Second):
+			t.Fatal("cleanup producers never drained")
+		}
+
+		// Abort purgeRepoForCleanup after MultiIndexer evicts repo metadata so
+		// refusal must restore tracking through restoreAbandonedRepoTracking.
+		db, err := sql.Open("sqlite", f.store.Path())
+		require.NoError(t, err)
+		defer func() { _ = db.Close() }()
+		_, err = db.ExecContext(ctx, `CREATE TRIGGER test_retry_restore_abort
+			BEFORE DELETE ON nodes WHEN OLD.repo_prefix = 'retry-restore' AND OLD.view_gen = 0
+			BEGIN SELECT RAISE(ABORT, 'simulated purge abort'); END`)
+		require.NoError(t, err)
+		require.ErrorContains(t, f.lc.releaseRepositoryGraph(ctx, reg.GraphID), "simulated purge abort")
+		_, err = db.ExecContext(ctx, `DROP TRIGGER test_retry_restore_abort`)
+		require.NoError(t, err)
+		require.Nil(t, f.mi.GetMetadata("retry-restore"), "failed purge must have evicted MultiIndexer metadata")
+
+		// Fail the first two restore attempts, then let the third succeed.
+		var attempts atomic.Int32
+		f.lc.restoreAbandonedRepoHook = func(_ context.Context, _ config.RepoEntry, _ map[string]int64, next func() error) error {
+			if attempts.Add(1) <= 2 {
+				return context.DeadlineExceeded
+			}
+			return next()
+		}
+
+		require.NoError(t, f.lc.rec.Resume(ctx))
+		require.False(t, f.store.IsRepoWithdrawn("retry-restore"), "withdrawal hold is already released")
+
+		// Cleanup runtime must retry until the third attempt restores metadata & indexer.
+		require.Eventually(t, func() bool {
+			return f.mi.GetMetadata("retry-restore") != nil && f.mi.GetIndexer("retry-restore") != nil
+		}, 2*time.Second, 20*time.Millisecond, "cleanup runtime must retry failed abandoned-repo restore")
+		require.GreaterOrEqual(t, attempts.Load(), int32(3))
+	})
+
+	t.Run("new_cleanup_cancels_pending_restore_retry", func(t *testing.T) {
+		f := newLifecycleFixture(t)
+		t.Cleanup(f.close)
+		f.lc.repositoryCleanupRetryInterval = 25 * time.Millisecond
+		ctx := context.Background()
+
+		root := f.gitRepo("retry-superseded")
+		reg, err := f.lc.Register(ctx, config.RepoEntry{Path: root, Name: "retry-superseded"}, TrackSourceCLI)
+		require.NoError(t, err)
+		require.NoError(t, reg.CatalogErr)
+
+		checkout := f.checkoutOf("retry-superseded")
+		payload, err := json.Marshal(map[string]any{
+			"kind":        "forget_checkout",
+			"checkout_id": checkout.CheckoutID,
+			"incarnation": checkout.Incarnation,
+			"family_id":   checkout.FamilyID,
+			"graph_id":    reg.GraphID,
+			"cause":       reconcile.CauseReconcileRemoval,
+		})
+		require.NoError(t, err)
+		cleanupID := "forget-checkout:" + checkout.CheckoutID + ":" + checkout.Incarnation
+		require.NoError(t, f.catalog.UpsertCleanupEntry(ctx, store_sqlite.CleanupEntry{
+			CleanupID:       cleanupID,
+			OpaqueTargetIDs: string(payload),
+			Reason:          "forget_checkout",
+			Phase:           store_sqlite.CleanupPhasePending,
+		}))
+
+		finish, err := cleanupHooks{l: f.lc}.BeginGraphCleanupAttempt(ctx, reg.GraphID, reconcile.CauseReconcileRemoval)
+		require.NoError(t, err)
+		defer finish()
+
+		f.lc.repositoryCleanupMu.Lock()
+		rt := f.lc.repositoryCleanup
+		f.lc.repositoryCleanupMu.Unlock()
+		require.NotNil(t, rt)
+		rt.mu.Lock()
+		st := rt.states[reg.GraphID]
+		rt.mu.Unlock()
+		require.NotNil(t, st)
+		select {
+		case <-st.waitReady:
+		case <-time.After(10 * time.Second):
+			t.Fatal("cleanup producers never drained")
+		}
+
+		db, err := sql.Open("sqlite", f.store.Path())
+		require.NoError(t, err)
+		defer func() { _ = db.Close() }()
+		_, err = db.ExecContext(ctx, `CREATE TRIGGER test_retry_superseded_abort
+			BEFORE DELETE ON nodes WHEN OLD.repo_prefix = 'retry-superseded' AND OLD.view_gen = 0
+			BEGIN SELECT RAISE(ABORT, 'simulated purge abort'); END`)
+		require.NoError(t, err)
+		require.ErrorContains(t, f.lc.releaseRepositoryGraph(ctx, reg.GraphID), "simulated purge abort")
+		_, err = db.ExecContext(ctx, `DROP TRIGGER test_retry_superseded_abort`)
+		require.NoError(t, err)
+
+		// Keep restore failing until an explicit Untrack supersedes it.
+		var attempts atomic.Int32
+		f.lc.restoreAbandonedRepoHook = func(_ context.Context, _ config.RepoEntry, _ map[string]int64, _ func() error) error {
+			attempts.Add(1)
+			return context.DeadlineExceeded
+		}
+
+		require.NoError(t, f.lc.rec.Resume(ctx))
+		require.Eventually(t, func() bool {
+			rt.mu.Lock()
+			_, queued := rt.pendingRestores["retry-superseded"]
+			rt.mu.Unlock()
+			return queued && attempts.Load() >= 2
+		}, 2*time.Second, 15*time.Millisecond, "failed restore must be queued for cleanup-runtime retry")
+
+		// Explicit Untrack closes the graph again and purges the repository; the
+		// pending restore retry must see the closing/deleted graph and drop out
+		// instead of resurrecting metadata.
+		out, err := f.lc.Untrack(ctx, root)
+		if err != nil {
+			require.ErrorIs(t, err, ErrRepositoryCleanupPending)
+		}
+		if out.Pending {
+			finishRepositoryCleanup(t, f.lc, "retry-superseded")
+		}
+		assert.Nil(t, f.mi.GetMetadata("retry-superseded"))
+		assert.Nil(t, f.mi.GetIndexer("retry-superseded"))
+		rt.mu.Lock()
+		_, stillQueued := rt.pendingRestores["retry-superseded"]
+		rt.mu.Unlock()
+		assert.False(t, stillQueued, "superseded restore retry must be cleared once graph is untracked")
+	})
 }

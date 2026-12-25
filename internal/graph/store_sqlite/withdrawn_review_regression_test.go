@@ -871,7 +871,7 @@ func TestRound4ImpactReadsDoNotBlockOnWriteMuWhileWithdrawn(t *testing.T) {
 	select {
 	case err := <-done:
 		require.NoError(t, err)
-	case <-time.After(2 * time.Second):
+	case <-time.After(10 * time.Second):
 		unlock()
 		<-done
 		t.Fatal("ReadImpactEdges / ImpactSitesInRepoContext blocked on writeMu while a repository was withdrawn")

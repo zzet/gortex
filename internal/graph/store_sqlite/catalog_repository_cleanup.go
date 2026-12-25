@@ -246,14 +246,18 @@ func (c *Catalog) ReleaseRepositoryCleanupPublication(ctx context.Context, expec
 
 // ReopenRepositoryCleanup restores a closing dedicated graph back to
 // DedicatedGraphReady when an unpurged automatic cleanup is refused or
-// abandoned with no retry pending. Returns found=false when the graph row was
-// already deleted, and is idempotent when the graph is already
-// DedicatedGraphReady for the same owner identity.
+// abandoned with no retry pending. Any stale dedicated_base_publications row
+// left over from before BeginRepositoryCleanup cleared active_generation_id is
+// removed in the same transaction so the reopened graph lands in a clean
+// ready-but-unpublished state and can republish cleanly. Returns found=false
+// when the graph row was already deleted, and is idempotent when the graph is
+// already DedicatedGraphReady for the same owner identity.
 func (c *Catalog) ReopenRepositoryCleanup(ctx context.Context, expected RepositoryCleanupIdentity) (bool, error) {
 	if expected.GraphID == "" {
 		return false, fmt.Errorf("%w: cleanup graph is empty", ErrCatalogInvalidValue)
 	}
 	var found bool
+	var deletedPub bool
 	err := c.withTx(ctx, func(tx *sql.Tx) error {
 		identity, present, err := repositoryCleanupIdentityTx(ctx, tx, expected.GraphID)
 		if err != nil {
@@ -290,6 +294,17 @@ func (c *Catalog) ReopenRepositoryCleanup(ctx context.Context, expected Reposito
 				DedicatedGraphReady, expected.GraphID, DedicatedGraphClosing); err != nil {
 				return err
 			}
+			// BeginRepositoryCleanup cleared active_generation_id. Clear any
+			// surviving dedicated_base_publications row so a subsequent
+			// republish does not trip "adopted active pointer was changed
+			// outside publication" and any unreferenced generation can sweep.
+			res, err := tx.ExecContext(ctx, `DELETE FROM dedicated_base_publications WHERE graph_id = ?`, expected.GraphID)
+			if err != nil {
+				return err
+			}
+			if n, err := res.RowsAffected(); err == nil && n > 0 {
+				deletedPub = true
+			}
 			found = true
 			return nil
 		default:
@@ -298,6 +313,9 @@ func (c *Catalog) ReopenRepositoryCleanup(ctx context.Context, expected Reposito
 	})
 	if err != nil {
 		return false, err
+	}
+	if deletedPub {
+		noteAnyGenerationReferenceReleased()
 	}
 	return found, nil
 }

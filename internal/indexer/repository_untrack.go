@@ -528,12 +528,13 @@ func (mi *MultiIndexer) abandonUnpurgedRepositoryUntrack(repoPrefix string, lane
 	mi.mu.RUnlock()
 	if state != nil {
 		state.mu.Lock()
-		defer state.mu.Unlock()
 		if state.payloadPurged || state.completed || state.abandoned {
+			state.mu.Unlock()
 			return nil, false
 		}
 		if lane != nil {
 			if state.coordinator != lane.coordinator {
+				state.mu.Unlock()
 				return nil, false
 			}
 		} else if state.coordinator != nil {
@@ -541,6 +542,7 @@ func (mi *MultiIndexer) abandonUnpurgedRepositoryUntrack(repoPrefix string, lane
 			reserved := state.coordinator.cleanupReservation != nil
 			state.coordinator.mu.Unlock()
 			if reserved {
+				state.mu.Unlock()
 				return nil, false
 			}
 		}
@@ -572,6 +574,9 @@ func (mi *MultiIndexer) abandonUnpurgedRepositoryUntrack(repoPrefix string, lane
 		}
 		mi.repositoryMutationMu.Unlock()
 		mi.mu.Unlock()
+		state.mu.Unlock()
+		// Set lane.finalized after releasing state.mu so lock ordering never
+		// inverts finalizeRepositoryCleanupLane (which locks lane.mu before state.mu).
 		if lane != nil {
 			lane.mu.Lock()
 			lane.finalized = true
@@ -594,7 +599,18 @@ func (mi *MultiIndexer) abandonUnpurgedRepositoryUntrack(repoPrefix string, lane
 			coord.cleanupReservation = nil
 			released = true
 		}
+		if released && !mi.lifecycleClosed && mi.repos[repoPrefix] != nil &&
+			mi.repositoryMutations[repoPrefix] == coord &&
+			coord.workCount == 0 && !coord.running &&
+			coord.bareOwner == nil && coord.untrackAdmission == nil {
+			// The repository was never evicted from MultiIndexer; reopen its
+			// drained mutation lane so watchers and checkout recovery continue
+			// to serve live mutations without a restart.
+			coord.closed = false
+			coord.closeDrain = nil
+		}
 		if mi.pendingRepositoryUntracks[repoPrefix] == nil &&
+			mi.repos[repoPrefix] == nil &&
 			mi.repositoryMutations[repoPrefix] == coord &&
 			coord.bareOwner == nil &&
 			coord.untrackAdmission == nil &&
