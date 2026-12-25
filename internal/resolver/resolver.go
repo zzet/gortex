@@ -6053,6 +6053,15 @@ func (r *Resolver) resolveExtern(e *graph.Edge, spec string, stats *ResolveStats
 		return
 	}
 
+	if !trackedImport {
+		if c := r.goRootPackageByClause(e, importPath, callerRepo, candidates, goOwnership); c != nil {
+			e.To = c.ID
+			e.CrossRepo = false
+			stats.Resolved++
+			return
+		}
+	}
+
 	// Pass 2: classify the import path. "stdlib::" when the path looks
 	// like a Go stdlib package (no dot in the first segment and not a
 	// known module vendor prefix). "dep::" otherwise. Callers can treat

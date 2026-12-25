@@ -167,6 +167,48 @@ func pickGoModuleCandidate(current, candidate *graph.Node) *graph.Node {
 	return current
 }
 
+// goRootDir is the directory key of files at the root of a repository.
+func goRootDir(repoPrefix string) string {
+	if repoPrefix == "" {
+		return "."
+	}
+	return repoPrefix
+}
+
+// goRootPackageByClause finds an imported name in the package at the root of a
+// repository without a go.mod, where only the package clause can tell that the
+// import means it. Anything that speaks for another package wins.
+func (r *Resolver) goRootPackageByClause(e *graph.Edge, importPath, repo string, candidates []*graph.Node, gate goImportCandidateGate) *graph.Node {
+	name, root := lastPathComponent(importPath), goRootDir(repo)
+	if !strings.HasSuffix(e.FilePath, ".go") || name == "main" || isStdlibLike(importPath) || r.goModules[repo] != "" {
+		return nil
+	}
+	var match *graph.Node
+	for _, c := range candidates {
+		if c.RepoPrefix == repo && c.Language == "go" && goPackageLevelKind(c.Kind) && r.dirFor(c.FilePath) == root && r.goPackageForNode(c) == name {
+			match = pickGoModuleCandidate(match, c)
+		}
+	}
+	if match == nil {
+		return nil
+	}
+	if r.dirFor(e.FilePath) == root && r.goPackageForEdge(e) == name {
+		return nil // a package does not import itself
+	}
+	if gate.ownership(e.FilePath, repo, e.FilePath, nil) != GoPackageOwnershipUnknown {
+		return nil // the importer is in a module, the root is not
+	}
+	r.ensurePendingDirIndex()
+	for _, files := range [][]graph.FileNodeIdentity{r.dirIndex[name], r.lastDirIndex[name]} {
+		for _, file := range files {
+			if file.RepoPrefix == repo && file.Language == "go" && r.dirFor(file.FilePath) != root {
+				return nil // a folder has the name of the import
+			}
+		}
+	}
+	return match
+}
+
 func goModulePreciseLocal(modules map[string]string, importPath string, candidates []*graph.Node, callerRepo, replacementDir string) goModuleMatch {
 	ownModule := modules[callerRepo]
 	ownDir := ""
