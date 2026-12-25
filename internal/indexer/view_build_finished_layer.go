@@ -8,7 +8,8 @@ import "context"
 // whole one, the finished layer would stay unused for as long as that takes, and a
 // checkout without its working-tree layer refuses text search and the edits that
 // need its published state. A route flip is no whole build: it goes ahead too, since
-// its own checkout waits behind it (AcquireFlipForFamily).
+// its own checkout waits behind it (AcquireFlipForFamily). What its cycle has left
+// after the flip is one again, and waits like the others.
 //
 // What is left is two route writes and a working-tree build, and it belongs to the
 // turn the cycle already had (recordPriorityLocked). Every waiting build has its

@@ -385,9 +385,11 @@ func (g *ViewBuildGate) AcquireAdmittedForFamily(ctx context.Context, priority V
 // checkout's cycle lock until it lands, so it is granted before any queued
 // build. It cannot starve them: each flip follows a payload that was published
 // under an ordinary turn, and once the flip has landed the rest of the grant is
-// ordinary work (endFlip): it yields to an interactive build unless an edit
-// waits for this checkout, and a build started on it counts as a turn
-// (noteFlipBuild), unless the lane is kept for the cycle (keepLaneFor). The flip itself counts as none. Without demand it does not
+// ordinary work (endFlip). Unless an edit waits for this checkout, it yields to
+// an interactive build, and at once if the lane is kept for another build
+// (keepLaneFor): only the flip may go ahead of that one. A build started on the
+// grant counts as a turn (noteFlipBuild), unless the lane is kept for this
+// cycle; the flip itself counts as none. Without demand it does not
 // ask the build holding the lane to yield, since discarding that build costs
 // more than the wait; demand promotes it to an interactive waiter, which does.
 func (g *ViewBuildGate) AcquireFlipForFamily(ctx context.Context, demand <-chan struct{}, rank func() int64, family string) (func(), error) {
@@ -648,9 +650,7 @@ func (g *ViewBuildGate) NoteYieldable(yields int) (yield <-chan struct{}, withdr
 		g.yield, g.yieldClosed = make(chan struct{}), false
 	}
 	armed := g.yield
-	if g.eligibleCountLocked(g.interactive) > 0 {
-		g.requestYieldLocked()
-	}
+	g.requestYieldLocked()
 	return armed, func() {
 		g.mu.Lock()
 		if g.yield == armed {
@@ -664,17 +664,23 @@ func (g *ViewBuildGate) NoteYieldable(yields int) (yield <-chan struct{}, withdr
 // interactive waiter that can actually run. A parked ineligible waiter (a
 // family-less ref build behind the closed latch, say) must not preempt a ready
 // family's background build: it cannot take the lane, so yielding to it would
-// only churn the ready build until the latch opens. Caller holds g.mu.
+// only churn the ready build until the latch opens. A holder that only a route
+// flip let past a lane kept for another build (keepLaneFor) yields to that build,
+// whether it waits already or still warms its layer. Caller holds g.mu.
 func (g *ViewBuildGate) requestYieldLocked() {
 	if !g.active || g.activePriority != ViewBuildBackground || g.yield == nil || g.yieldClosed {
 		return
 	}
-	if g.eligibleCountLocked(g.interactive) == 0 {
-		return
-	}
 	// Snapshot the demand that triggered the request, not the next grant:
 	// this waiter can cancel or another one can outrank it.
-	g.activeAttempt.requestYieldLocked(g.interactive[g.firstEligibleLocked(g.interactive)])
+	switch {
+	case g.eligibleCountLocked(g.interactive) > 0:
+		g.activeAttempt.requestYieldLocked(g.interactive[g.firstEligibleLocked(g.interactive)])
+	case g.waitsForKeptLocked(g.activeAttempt):
+		g.activeAttempt.requestYieldLocked(&viewBuildWaiter{attempt: g.keptFor})
+	default:
+		return
+	}
 	close(g.yield)
 	g.yieldClosed = true
 	g.yieldRequests++
@@ -778,8 +784,8 @@ func (g *ViewBuildGate) takeInteractiveLocked(now time.Time) *viewBuildWaiter {
 
 // eligibleLocked reports whether a queued waiter may be granted the lane: the
 // lane is not kept for another build (keepLaneFor; a route flip may still take
-// it), and the global latch is open
-// or the waiter's family has a published committed base. Caller holds g.mu.
+// it), and the global latch is open or the waiter's family has a published
+// committed base. Caller holds g.mu.
 func (g *ViewBuildGate) eligibleLocked(waiter *viewBuildWaiter) bool {
 	if !waiter.flip && g.waitsForKeptLocked(waiter.attempt) {
 		return false
