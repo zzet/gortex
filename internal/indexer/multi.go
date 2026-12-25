@@ -4080,8 +4080,11 @@ func (mi *MultiIndexer) incrementalReindexRepoRawMode(repoPrefix string, paths [
 	// the repository's reachability topology gates second and keep them through
 	// the resolver, metadata, and derived tails to avoid lane/gate inversion.
 	gate := mode.publication.beginPatchLap(patchGateWait)
-	finishTopologyMutation := reach.BeginRepoTopologyMutation(mi.graph, repoPrefix)
+	finishTopologyMutation, err := reach.BeginRepoTopologyMutationContext(mode.topologyWaitContext(), mi.graph, repoPrefix)
 	gate.end()
+	if err != nil {
+		return nil, err
+	}
 	topology := &catchupTopology{unknown: true}
 	defer func() {
 		finishTopologyMutation(topology.changed || topology.unknown, topology.repoFrontier())

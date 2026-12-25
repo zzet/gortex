@@ -308,19 +308,13 @@ type Watcher struct {
 	// Storm-mode state. Guarded by stormMu so the hot per-file
 	// debounce path (mu) doesn't contend with rate-tracking.
 	stormMu                     sync.Mutex
-	eventTimes                  []time.Time           // sliding window of recent event timestamps
-	stormBatch                  map[string]ChangeKind // dirty set during an event storm
-	stormGenerations            map[string]uint64     // newest debounced generation adopted per path
-	stormTimerObservation       *mutationSetTimerObservation
-	stormPublicationObserved    bool
-	stormTimer                  *time.Timer // fires after the quiet period
-	stormActive                 bool        // true while waiting to drain
-	stormExplicit               bool        // admitted complete explicit frontier requires forced reads
+	eventTimes                  []time.Time // sliding window of recent event timestamps
+	stormQueue                              // paths of file events
+	stormEdits                  stormQueue  // paths of edit sets; an edit set never waits for the other two queues
+	stormRedos                  stormQueue  // edit sets that failed and wait for their backoff
 	stormStopped                bool        // Stop has closed storm admission
 	sharedOwnerLegacyFinalizing func(time.Time)
 	sharedOwnerBeforeProjection func(time.Time)
-	stormSharedInvocation       *sharedSetInvocation
-	stormRetryAttempt           int                 // retry ordinal for the published storm timer
 	stormWork                   sync.WaitGroup      // scheduled/running timer callbacks
 	stormDrained                func(int)           // test hook: batch drained; batch size arg
 	stormBeforeLock             func()              // test hook: immediately before repository-lane admission
@@ -733,8 +727,7 @@ func NewWatcher(idx *Indexer, cfg config.WatchConfig, logger *zap.Logger) (*Watc
 		events:            make(chan GraphChangeEvent, 64),
 		pending:           make(map[string]*time.Timer),
 		pendingGeneration: make(map[string]uint64),
-		stormBatch:        make(map[string]ChangeKind),
-		stormGenerations:  make(map[string]uint64),
+		stormQueue:        stormQueue{stormBatch: make(map[string]ChangeKind), stormGenerations: make(map[string]uint64)},
 		logger:            logger,
 		done:              make(chan struct{}),
 		stopped:           make(chan struct{}),
@@ -2156,12 +2149,11 @@ func (w *Watcher) Stop() error {
 	// recordInStorm against Wait below.
 	w.stormMu.Lock()
 	w.stormStopped = true
-	w.stopStormTimerLocked()
-	w.stormBatch = make(map[string]ChangeKind)
-	w.stormGenerations = make(map[string]uint64)
+	for _, q := range w.stormQueues() {
+		w.stopStormTimerLocked(q)
+		q.takeLocked()
+	}
 	w.eventTimes = nil
-	w.stormActive = false
-	w.stormRetryAttempt = 0
 	w.stormMu.Unlock()
 
 	close(w.done)
@@ -3038,28 +3030,22 @@ func (w *Watcher) EnqueueFileMutations(ctx context.Context, files []string) (map
 	if w.stormStopped || w.stopping {
 		return nil, errWatcherStopped
 	}
-	if w.stormBatch == nil {
-		w.stormBatch = make(map[string]ChangeKind)
-	}
-	if w.stormGenerations == nil {
-		w.stormGenerations = make(map[string]uint64)
-	}
 	if w.pendingGeneration == nil {
 		w.pendingGeneration = make(map[string]uint64)
 	}
 	if w.mutationWaiters == nil {
 		w.mutationWaiters = make(map[string]map[uint64]mutationWaiter)
 	}
-	freshSet := !w.stormActive && len(w.stormBatch) == 0
+	freshSet := !w.stormActive && !w.stormEdits.stormActive && !w.stormRedos.stormActive
 	if !freshSet || len(paths) != call.count {
 		call.invalid.Store(true)
 	}
-	if w.stormSharedInvocation != nil {
-		w.stormSharedInvocation.invalid.Store(true)
+	if w.stormEdits.stormSharedInvocation != nil {
+		w.stormEdits.stormSharedInvocation.invalid.Store(true)
 	}
 	call.root = w.indexer.RootPath()
 	call.prefix = w.indexer.RepoPrefix()
-	w.stormSharedInvocation = call
+	w.stormEdits.stormSharedInvocation = call
 	tickets := make(map[string]*MutationTicket, len(paths))
 	for path := range paths {
 		backgroundEligible := freshSet && w.pendingGeneration[path] == 0 && w.observedMutationGeneration[path] == 0
@@ -3086,7 +3072,7 @@ func (w *Watcher) EnqueueFileMutations(ctx context.Context, files []string) (map
 		record := filePublicationRecordFrom(ctx, path)
 		if record != nil && record.bindCanonicalTicket(generation, time.Now()) {
 			ticket.PublicationRecord = record
-			w.stormPublicationObserved = true
+			w.stormEdits.stormPublicationObserved = true
 			if w.observedMutationGeneration == nil {
 				w.observedMutationGeneration = make(map[string]uint64)
 			}
@@ -3097,15 +3083,13 @@ func (w *Watcher) EnqueueFileMutations(ctx context.Context, files []string) (map
 		w.mutationWaiters[path][generation] = mutationWaiter{done: done, tool: true, ticket: ticket,
 			publication: ticket.PublicationRecord, schedulingEntered: schedulingEntered, backgroundEligible: backgroundEligible, sharedInvocation: call}
 		w.pendingGeneration[path] = generation
-		w.stormGenerations[path] = generation
-		w.stormBatch[path] = ChangeModified
+		w.dropStormPathLocked(&w.stormQueue, path)
+		w.dropStormPathLocked(&w.stormRedos, path)
+		w.stormEdits.putLocked(path, ChangeModified, generation)
 		tickets[path] = ticket
 	}
-	w.stormActive = true
-	w.stormExplicit = true
-	w.stormRetryAttempt = 0
-	w.stopStormTimerLocked()
-	w.armStormTimerLocked(0)
+	w.stopStormTimerLocked(&w.stormEdits)
+	w.armStormTimerLocked(&w.stormEdits, 0)
 	return tickets, nil
 }
 
@@ -3741,7 +3725,13 @@ func (w *Watcher) recordInStormEvent(path string, kind ChangeKind, native bool) 
 		w.mu.Unlock()
 		return
 	}
-	w.stormActive = true
+	q := &w.stormQueue
+	for _, owner := range []*stormQueue{&w.stormEdits, &w.stormRedos} {
+		if _, queued := owner.stormBatch[path]; queued {
+			q = owner
+		}
+	}
+	generation := q.stormGenerations[path]
 	if timer, exists := w.pending[path]; exists {
 		if timer.Stop() {
 			w.asyncWork.Done()
@@ -3751,21 +3741,15 @@ func (w *Watcher) recordInStormEvent(path string, kind ChangeKind, native bool) 
 		// claimPendingTimer identity check will fail after the delete above.
 		// Transfer the newest generation to the batch; completing through it
 		// also completes every earlier coalesced waiter for this path.
-		if generation := w.pendingGeneration[path]; generation != 0 {
-			if w.stormGenerations == nil {
-				w.stormGenerations = make(map[string]uint64)
-			}
-			w.stormGenerations[path] = generation
+		if pending := w.pendingGeneration[path]; pending != 0 {
+			generation = pending
 		}
 	}
 	// A native-only storm path has no stopped point timer to adopt. Give it
 	// the same path generation and live ticket evidence as point admission.
-	if w.stormGenerations[path] == 0 {
+	if generation == 0 {
 		w.nextGeneration++
-		generation := w.nextGeneration
-		if w.stormGenerations == nil {
-			w.stormGenerations = make(map[string]uint64)
-		}
+		generation = w.nextGeneration
 		if w.pendingGeneration == nil {
 			w.pendingGeneration = make(map[string]uint64)
 		}
@@ -3779,38 +3763,42 @@ func (w *Watcher) recordInStormEvent(path string, kind ChangeKind, native bool) 
 		ticket := newMutationTierTicket(path, generation, done)
 		w.mutationWaiters[path][generation] = mutationWaiter{done: done, ticket: ticket, native: native}
 		w.pendingGeneration[path] = generation
-		w.stormGenerations[path] = generation
 	}
 	w.mu.Unlock()
-	w.stormBatch[path] = kind
+	q.putLocked(path, kind, generation)
+	if q != &w.stormQueue {
+		return // An event does not postpone an edit set or end its backoff.
+	}
 	w.stormRetryAttempt = 0
 
 	quiet := time.Duration(w.config.StormQuietPeriodMs) * time.Millisecond
-	w.stopStormTimerLocked()
-	w.armStormTimerLocked(quiet)
+	w.stopStormTimerLocked(q)
+	w.armStormTimerLocked(q, quiet)
 }
 
-func (w *Watcher) armStormTimerLocked(delay time.Duration) {
+func (w *Watcher) armStormTimerLocked(q *stormQueue, delay time.Duration) {
+	q.stormDrainDeferred = false
+	q.stormTimerArmed = true
 	w.stormWork.Add(1)
 	if w.mutationTimerArmed != nil {
 		w.mutationTimerArmed(delay)
 	}
 	var observation *mutationSetTimerObservation
-	if w.stormExplicit && w.stormPublicationObserved {
-		observation = &mutationSetTimerObservation{invocation: w.stormSharedInvocation, watcher: weak.Make(w), armStarted: time.Now()}
+	if q.stormPublicationObserved {
+		observation = &mutationSetTimerObservation{invocation: q.stormSharedInvocation, watcher: weak.Make(w), armStarted: time.Now()}
 		if observation.invocation != nil && observation.invocation.arms.Add(1) != 1 {
 			observation.invocation.invalid.Store(true)
 		}
-		for _, generation := range w.stormGenerations {
+		for _, generation := range q.stormGenerations {
 			if generation > observation.frontier {
 				observation.frontier = generation
 			}
 		}
 	}
-	w.stormTimerObservation = observation
+	q.stormTimerObservation = observation
 	callback := func() {
 		defer w.stormWork.Done()
-		attempt := w.drainStormObserved(observation)
+		attempt := w.drainStormObserved(q, observation)
 		returned := time.Now()
 		if w.sharedOwnerBeforeProjection != nil {
 			w.sharedOwnerBeforeProjection(returned)
@@ -3819,38 +3807,120 @@ func (w *Watcher) armStormTimerLocked(delay time.Duration) {
 	}
 	if observation != nil {
 		armObservedMutationTimer(delay, callback, func(armed *time.Timer) {
-			w.stormTimer = armed
+			q.stormTimer = armed
 			observation.armFinished = time.Now()
 		})
 		return
 	}
-	w.stormTimer = time.AfterFunc(delay, callback)
+	q.stormTimer = time.AfterFunc(delay, callback)
 }
 
 // stopStormTimerLocked cancels the currently published quiet timer. A timer
 // owns one stormWork token from publication until either its callback returns
 // or Stop succeeds here; Timer.Stop false means the callback alone must Done.
 // stormMu must be held, which also prevents Add racing a shutdown Wait.
-func (w *Watcher) stopStormTimerLocked() {
-	if w.stormTimer == nil {
+func (w *Watcher) stopStormTimerLocked(q *stormQueue) {
+	q.stormTimerArmed = false
+	if q.stormTimer == nil {
 		return
 	}
-	if w.stormTimer.Stop() {
+	if q.stormTimer.Stop() {
 		w.stormWork.Done()
-	} else if w.stormTimerObservation != nil {
-		w.stormTimerObservation.invalid.Store(true)
+	} else if q.stormTimerObservation != nil {
+		q.stormTimerObservation.invalid.Store(true)
 	}
-	w.stormTimerObservation = nil
-	w.stormTimer = nil
+	q.stormTimerObservation = nil
+	q.stormTimer = nil
 }
 
 // drainStorm processes every accumulated path through one bounded multi-file
 // parse/evict pipeline. The batch runner performs one receipt-scoped resolver
 // pass and one derived catch-up; no per-file transaction or graph-wide tail is
 // paid for a checkout-sized event burst.
-func (w *Watcher) drainStorm() { w.drainStormObserved(nil) }
+func (w *Watcher) drainStorm() { w.drainStormObserved(&w.stormQueue, nil) }
 
-func (w *Watcher) drainStormObserved(timer *mutationSetTimerObservation) (finished *mutationSetPublicationAttempt) {
+// stormQueue is one class of pending storm paths with its own timer, attempt count and single drain. Guarded by stormMu.
+type stormQueue struct {
+	stormBatch               map[string]ChangeKind
+	stormGenerations         map[string]uint64 // newest debounced generation adopted per path
+	stormActive              bool              // stormBatch has paths
+	stormTimer               *time.Timer
+	stormTimerObservation    *mutationSetTimerObservation
+	stormTimerArmed          bool // stormTimer has not started a drain yet
+	stormDraining            bool // one drain at a time is detached; later paths stay in stormBatch
+	stormDrainDeferred       bool // the timer fired during a drain, which rearms it on return
+	stormRetryAttempt        int
+	stormPublicationObserved bool
+	stormSharedInvocation    *sharedSetInvocation
+}
+
+func (w *Watcher) stormQueues() [3]*stormQueue {
+	return [3]*stormQueue{&w.stormQueue, &w.stormEdits, &w.stormRedos}
+}
+
+func (q *stormQueue) putLocked(path string, kind ChangeKind, generation uint64) {
+	if q.stormBatch == nil {
+		q.stormBatch = make(map[string]ChangeKind)
+	}
+	if q.stormGenerations == nil {
+		q.stormGenerations = make(map[string]uint64)
+	}
+	q.stormBatch[path] = kind
+	if generation > q.stormGenerations[path] {
+		q.stormGenerations[path] = generation
+	}
+	q.stormActive = true
+}
+
+func (q *stormQueue) takeLocked() (map[string]ChangeKind, map[string]uint64, int) {
+	batch, generations, attempt := q.stormBatch, q.stormGenerations, q.stormRetryAttempt
+	q.stormBatch, q.stormGenerations = make(map[string]ChangeKind), make(map[string]uint64)
+	q.stormActive, q.stormRetryAttempt, q.stormDrainDeferred = false, 0, false
+	q.stormPublicationObserved, q.stormSharedInvocation = false, nil
+	return batch, generations, attempt
+}
+
+// dropStormPathLocked removes a path that another queue takes over; completing its newer generation completes the older ones.
+func (w *Watcher) dropStormPathLocked(q *stormQueue, path string) {
+	delete(q.stormBatch, path)
+	delete(q.stormGenerations, path)
+	if q.stormActive && len(q.stormBatch) == 0 {
+		q.stormActive, q.stormRetryAttempt, q.stormDrainDeferred = false, 0, false
+		w.stopStormTimerLocked(q)
+	}
+}
+
+func (w *Watcher) releaseStormDrain(q *stormQueue) {
+	w.stormMu.Lock()
+	defer w.stormMu.Unlock()
+	q.stormDraining = false
+	if q.stormDrainDeferred {
+		w.armStormTimerLocked(q, 0)
+	}
+}
+
+func (w *Watcher) drainStormObserved(q *stormQueue, timer *mutationSetTimerObservation) (finished *mutationSetPublicationAttempt) {
+	w.stormMu.Lock()
+	q.stormTimerArmed = false
+	if q.stormDraining {
+		q.stormDrainDeferred = q.stormActive
+		if q.stormActive && timer != nil && timer.invocation != nil {
+			timer.invocation.arms.Add(^uint64(0)) // releaseStormDrain arms this set again; only that arm counts
+		}
+		w.stormMu.Unlock()
+		return nil
+	}
+	if q.stormTimer != nil && q.stormTimer.Stop() {
+		w.stormWork.Done() // a later timer; this drain takes its paths
+	}
+	q.stormTimer, q.stormTimerObservation = nil, nil
+	q.stormDraining = true
+	stopped, explicit := w.stormStopped, q != &w.stormQueue
+	batch, generations, retryAttempt := q.takeLocked()
+	w.eventTimes = nil
+	drained := w.stormDrained
+	w.stormMu.Unlock()
+	defer w.releaseStormDrain(q)
 	entered := time.Now()
 	var publication *mutationSetPublicationAttempt
 	completed := false
@@ -3859,7 +3929,6 @@ func (w *Watcher) drainStormObserved(timer *mutationSetTimerObservation) (finish
 			w.finishMutationSetBackground(publication, timer, time.Now())
 		}
 	}()
-	var generations map[string]uint64
 	defer func() {
 		recovered := recover()
 		if recovered == nil {
@@ -3872,23 +3941,6 @@ func (w *Watcher) drainStormObserved(timer *mutationSetTimerObservation) (finish
 		w.logWatcherStorageFailure("storm drain", panicErr)
 		w.completeStormMutationWaiters(generations, nil, panicErr)
 	}()
-	w.stormMu.Lock()
-	stopped := w.stormStopped
-	batch := w.stormBatch
-	generations = w.stormGenerations
-	explicit := w.stormExplicit
-	w.stormExplicit = false
-	w.stormPublicationObserved = false
-	w.stormSharedInvocation = nil
-	retryAttempt := w.stormRetryAttempt
-	w.stormBatch = make(map[string]ChangeKind)
-	w.stormGenerations = make(map[string]uint64)
-	w.eventTimes = nil
-	w.stormActive = false
-	w.stormRetryAttempt = 0
-	drained := w.stormDrained
-	w.stormMu.Unlock()
-
 	if stopped {
 		w.completeStormMutationWaiters(generations, nil, errWatcherStopped)
 		return
@@ -3984,36 +4036,43 @@ func (w *Watcher) drainStormObserved(timer *mutationSetTimerObservation) (finish
 	return
 }
 
+// scheduleStormMutationRetry queues a failed batch again. A path that is queued already keeps its newer kind.
 func (w *Watcher) scheduleStormMutationRetry(batch map[string]ChangeKind, generations map[string]uint64, attempt int, explicit bool) bool {
 	w.stormMu.Lock()
 	defer w.stormMu.Unlock()
 	if w.stormStopped {
 		return false
 	}
-	if w.stormBatch == nil {
-		w.stormBatch = make(map[string]ChangeKind)
-	}
-	if w.stormGenerations == nil {
-		w.stormGenerations = make(map[string]uint64)
+	q := &w.stormQueue
+	if explicit {
+		q = &w.stormRedos
 	}
 	for path, kind := range batch {
-		// Anything already queued arrived after this failed batch was detached,
-		// so its final kind wins. The highest generation still owns all older
-		// direct-mutation waiters for that path.
-		if _, newerKind := w.stormBatch[path]; !newerKind {
-			w.stormBatch[path] = kind
+		if _, queued := w.stormEdits.stormBatch[path]; queued {
+			w.stormEdits.putLocked(path, w.stormEdits.stormBatch[path], generations[path])
+			continue
 		}
-		if generation := generations[path]; generation > w.stormGenerations[path] {
-			w.stormGenerations[path] = generation
+		owner := q
+		if newer, queued := w.stormRedos.stormBatch[path]; queued {
+			owner, kind = &w.stormRedos, newer
+		} else if newer, queued := w.stormBatch[path]; queued {
+			kind = newer
+			if explicit {
+				owner.putLocked(path, kind, w.stormGenerations[path])
+				w.dropStormPathLocked(&w.stormQueue, path)
+			}
 		}
+		owner.putLocked(path, kind, generations[path])
 	}
-	w.stormExplicit = w.stormExplicit || explicit
-	w.stormActive = len(w.stormBatch) != 0
-	if attempt > w.stormRetryAttempt {
-		w.stormRetryAttempt = attempt
+	if !q.stormActive {
+		return true
 	}
-	w.stopStormTimerLocked()
-	w.armStormTimerLocked(w.mutationRetryDelay(w.stormRetryAttempt))
+	q.stormRetryAttempt = max(q.stormRetryAttempt, attempt)
+	if explicit && (q.stormTimerArmed || q.stormDrainDeferred) {
+		return true // Another failed set does not extend the backoff.
+	}
+	w.stopStormTimerLocked(q)
+	w.armStormTimerLocked(q, w.mutationRetryDelay(q.stormRetryAttempt))
 	return true
 }
 
@@ -4409,7 +4468,10 @@ func (w *Watcher) reindexPointPathRaw(idx *Indexer, path string, generation uint
 	if idx == nil || idx.rootPath == "" {
 		return nil, errWatcherIndexerMissing
 	}
+	topologyWait, cancelTopologyWait := w.mutationLaneContext()
+	defer cancelTopologyWait()
 	mode := w.pointRelationsMode(path, generation, stamps)
+	mode.topologyWait = topologyWait
 	mode.traceDerivedWAL = os.Getenv("GORTEX_TRACE_PATCH_WAL") == "1"
 	mode.pointPreparation = preparation
 	mode.hold = hold

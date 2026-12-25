@@ -11,6 +11,8 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -20,6 +22,7 @@ import (
 
 	"github.com/zzet/gortex/internal/config"
 	"github.com/zzet/gortex/internal/graph"
+	"github.com/zzet/gortex/internal/reach"
 	"github.com/zzet/gortex/internal/semantic"
 )
 
@@ -99,7 +102,7 @@ func TestWatcherStormTakeoverCompletesSupersededMutationTickets(t *testing.T) {
 			watcher.recordInStorm(path, ChangeModified)
 			watcher.stormMu.Lock()
 			require.NotNil(t, watcher.stormTimer)
-			watcher.stopStormTimerLocked()
+			watcher.stopStormTimerLocked(&watcher.stormQueue)
 			watcher.stormMu.Unlock()
 
 			watcher.drainStorm()
@@ -200,6 +203,280 @@ func TestWatcherStormDrainWaitsForClaimedPointPatchLane(t *testing.T) {
 	case <-stormDone:
 	case <-time.After(2 * time.Second):
 		t.Fatal("storm batch did not acquire the repository lane")
+	}
+}
+
+func TestWatcherStormEventsJoinOneBatchBehindBlockedLane(t *testing.T) {
+	dir, idx, watcher := inertTestWatcher(t, "main.go", "package main\n\nfunc value() int { return 0 }\n")
+	watcher.degradedNoFsnotify = true // Stop without a started fsnotify loop.
+	watcher.config.StormQuietPeriodMs = 1
+	laneHeld, releaseLane := make(chan struct{}), make(chan struct{})
+	unblock := sync.OnceFunc(func() { close(releaseLane) })
+	t.Cleanup(func() { unblock(); require.NoError(t, watcher.Stop()) })
+	laneDone := make(chan error, 1)
+	go func() {
+		laneDone <- idx.coordinateRepositoryMutation(context.Background(), OutputEntryWatcherPatchGraph, func() error {
+			close(laneHeld)
+			<-releaseLane
+			return nil
+		})
+	}()
+	<-laneHeld
+
+	var waiting atomic.Int32
+	watcher.stormBeforeLock = func() { waiting.Add(1) }
+	drained := make(chan int, 8)
+	watcher.stormDrained = func(n int) { drained <- n }
+	watcher.recordInStorm(filepath.Join(dir, "main.go"), ChangeModified)
+	require.Eventually(t, func() bool { return waiting.Load() == 1 }, 2*time.Second, time.Millisecond)
+
+	const later = 5
+	for i := range later {
+		path := filepath.Join(dir, fmt.Sprintf("later%d.go", i))
+		writeTestFile(t, path, fmt.Sprintf("package main\n\nfunc Later%d() {}\n", i))
+		watcher.recordInStorm(path, ChangeCreated)
+		// Outlast the quiet period, so every event fires its own timer.
+		require.Never(t, func() bool { return waiting.Load() > 1 }, 20*time.Millisecond, time.Millisecond,
+			"a second bulk update queued behind the blocked lane")
+	}
+
+	unblock()
+	require.NoError(t, <-laneDone)
+	for _, want := range []int{1, later} {
+		select {
+		case got := <-drained:
+			require.Equal(t, want, got)
+		case <-time.After(5 * time.Second):
+			t.Fatal("a pending storm batch was not drained after the lane was released")
+		}
+	}
+	watcher.stormWork.Wait()
+	require.EqualValues(t, 2, waiting.Load())
+	for i := range later {
+		require.Len(t, idx.graph.FindNodesByName(fmt.Sprintf("Later%d", i)), 1)
+	}
+}
+
+func TestWatcherEditSetPassesAWaitingStormDrain(t *testing.T) {
+	dir, idx, watcher := inertTestWatcher(t, "main.go", "package main\n\nfunc value() int { return 0 }\n")
+	watcher.degradedNoFsnotify = true // Stop without a started fsnotify loop.
+	watcher.config.StormQuietPeriodMs = 1
+	laneHeld, releaseLane := make(chan struct{}), make(chan struct{})
+	unblock := sync.OnceFunc(func() { close(releaseLane) })
+	t.Cleanup(func() { unblock(); require.NoError(t, watcher.Stop()) })
+	laneDone := make(chan error, 1)
+	go func() {
+		laneDone <- idx.coordinateRepositoryMutation(context.Background(), OutputEntryWatcherPatchGraph, func() error {
+			close(laneHeld)
+			<-releaseLane
+			return nil
+		})
+	}()
+	<-laneHeld
+
+	var waiting atomic.Int32
+	watcher.stormBeforeLock = func() { waiting.Add(1) }
+	drained := make(chan int, 8)
+	watcher.stormDrained = func(n int) { drained <- n }
+	edit := func(names ...string) {
+		paths := make([]string, len(names))
+		for i, name := range names {
+			paths[i] = filepath.Join(dir, name+".go")
+			writeTestFile(t, paths[i], "package main\n\nfunc "+name+"() {}\n")
+		}
+		_, err := watcher.EnqueueFileMutations(context.Background(), paths)
+		require.NoError(t, err)
+	}
+	watcher.recordInStorm(filepath.Join(dir, "main.go"), ChangeModified)
+	require.Eventually(t, func() bool { return waiting.Load() == 1 }, 2*time.Second, time.Millisecond)
+	const later = 10
+	for i := range later {
+		path := filepath.Join(dir, fmt.Sprintf("later%d.go", i))
+		writeTestFile(t, path, fmt.Sprintf("package main\n\nfunc Later%d() {}\n", i))
+		watcher.recordInStorm(path, ChangeCreated)
+	}
+	edit("A", "B")
+	require.Eventually(t, func() bool { return waiting.Load() == 2 }, 2*time.Second, time.Millisecond,
+		"the edit set did not queue beside the background drain")
+	edit("C", "D", "E")
+	require.Never(t, func() bool { return waiting.Load() > 2 }, 50*time.Millisecond, time.Millisecond,
+		"a second edit set queued behind the blocked lane")
+
+	unblock()
+	require.NoError(t, <-laneDone)
+	var order []int
+	for range 4 {
+		select {
+		case n := <-drained:
+			order = append(order, n)
+		case <-time.After(5 * time.Second):
+			t.Fatalf("drained only %v after the lane was released", order)
+		}
+	}
+	require.Equal(t, 2, order[0], "the edit set must run first and without the waiting background files")
+	require.ElementsMatch(t, []int{1, 2, 3, later}, order)
+}
+
+func TestWatcherPendingEditSetIsNotPostponedByBackgroundWork(t *testing.T) {
+	const long = time.Minute
+	for name, background := range map[string]func(*Watcher, string){
+		"file event": func(w *Watcher, path string) { w.recordInStorm(path, ChangeModified) },
+		"failed drain": func(w *Watcher, path string) {
+			w.scheduleStormMutationRetry(map[string]ChangeKind{path: ChangeModified}, nil, 1, false)
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			dir, idx, watcher := inertTestWatcher(t, "main.go", "package main\n\nfunc value() int { return 0 }\n")
+			watcher.degradedNoFsnotify = true // Stop without a started fsnotify loop.
+			watcher.config.StormQuietPeriodMs = int(long.Milliseconds())
+			watcher.mutationRetryDelayFn = func(int) time.Duration { return long }
+			laneHeld, releaseLane := make(chan struct{}), make(chan struct{})
+			unblock := sync.OnceFunc(func() { close(releaseLane) })
+			t.Cleanup(func() { unblock(); require.NoError(t, watcher.Stop()) })
+			laneDone := make(chan error, 1)
+			go func() {
+				laneDone <- idx.coordinateRepositoryMutation(context.Background(), OutputEntryWatcherPatchGraph, func() error {
+					close(laneHeld)
+					<-releaseLane
+					return nil
+				})
+			}()
+			<-laneHeld
+			var waiting atomic.Int32
+			watcher.stormBeforeLock = func() { waiting.Add(1) }
+			drained := make(chan int, 8)
+			watcher.stormDrained = func(n int) { drained <- n }
+			edit := func(names ...string) {
+				paths := make([]string, len(names))
+				for i, name := range names {
+					paths[i] = filepath.Join(dir, name+".go")
+					writeTestFile(t, paths[i], "package main\n\nfunc "+name+"() {}\n")
+				}
+				_, err := watcher.EnqueueFileMutations(context.Background(), paths)
+				require.NoError(t, err)
+			}
+			edit("A", "B")
+			require.Eventually(t, func() bool { return waiting.Load() == 1 }, 2*time.Second, time.Millisecond)
+			edit("C", "D", "E")
+			require.Eventually(t, func() bool {
+				watcher.stormMu.Lock()
+				defer watcher.stormMu.Unlock()
+				return watcher.stormEdits.stormDrainDeferred
+			}, 2*time.Second, time.Millisecond)
+			background(watcher, filepath.Join(dir, "main.go"))
+			unblock()
+			require.NoError(t, <-laneDone)
+			for _, want := range []int{2, 3} {
+				select {
+				case got := <-drained:
+					require.Equal(t, want, got)
+				case <-time.After(5 * time.Second):
+					t.Fatalf("the edit set of %d files did not run", want)
+				}
+			}
+		})
+	}
+}
+
+func TestWatcherBackgroundWorkKeepsRetryingEditSetBackoff(t *testing.T) {
+	for name, background := range map[string]func(*Watcher, string){
+		"file event": func(w *Watcher, path string) { w.recordInStorm(path, ChangeModified) },
+		"failed drain": func(w *Watcher, path string) {
+			w.scheduleStormMutationRetry(map[string]ChangeKind{path: ChangeModified}, nil, 1, false)
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			dir, _, watcher := inertTestWatcher(t, "main.go", "package main\n")
+			watcher.degradedNoFsnotify = true // Stop without a started fsnotify loop.
+			t.Cleanup(func() { require.NoError(t, watcher.Stop()) })
+			watcher.mutationRetryDelayFn = func(int) time.Duration { return time.Minute }
+			var delays []time.Duration
+			watcher.mutationTimerArmed = func(delay time.Duration) { delays = append(delays, delay) }
+			edited := filepath.Join(dir, "main.go")
+			require.True(t, watcher.scheduleStormMutationRetry(map[string]ChangeKind{edited: ChangeModified}, nil, 2, true))
+			background(watcher, filepath.Join(dir, "other.go"))
+			watcher.stormMu.Lock()
+			defer watcher.stormMu.Unlock()
+			require.Equal(t, time.Minute, delays[0])
+			require.Len(t, delays, 2)
+			require.Equal(t, map[string]ChangeKind{edited: ChangeModified}, watcher.stormRedos.stormBatch)
+			require.Equal(t, 2, watcher.stormRedos.stormRetryAttempt)
+			require.Len(t, watcher.stormBatch, 1)
+		})
+	}
+}
+
+func TestWatcherQueuesKeepEditSetsAndFilesApart(t *testing.T) {
+	dir, _, watcher := inertTestWatcher(t, "main.go", "package main\n")
+	watcher.degradedNoFsnotify = true // Stop without a started fsnotify loop.
+	t.Cleanup(func() { require.NoError(t, watcher.Stop()) })
+	watcher.config.StormQuietPeriodMs = int(time.Minute.Milliseconds())
+	watcher.mutationRetryDelayFn = func(int) time.Duration { return time.Minute }
+	var delays []time.Duration
+	watcher.mutationTimerArmed = func(delay time.Duration) { delays = append(delays, delay) }
+	path := func(name string) string { return filepath.Join(dir, name+".go") }
+	paths := func(names ...string) map[string]ChangeKind {
+		batch := make(map[string]ChangeKind)
+		for _, name := range names {
+			batch[path(name)] = ChangeModified
+		}
+		return batch
+	}
+	watcher.stormMu.Lock()
+	watcher.stormEdits.stormDraining = true
+	watcher.stormMu.Unlock()
+	watcher.recordInStorm(path("file"), ChangeModified)
+	watcher.recordInStorm(path("c"), ChangeModified)
+	_, err := watcher.EnqueueFileMutations(context.Background(), []string{path("c"), path("d")})
+	require.NoError(t, err)
+	require.True(t, watcher.scheduleStormMutationRetry(paths("a", "b", "d"), nil, 1, true))
+	require.True(t, watcher.scheduleStormMutationRetry(paths("e"), nil, 2, true))
+	require.True(t, watcher.scheduleStormMutationRetry(paths("e", "g"), nil, 1, false))
+
+	watcher.stormMu.Lock()
+	defer watcher.stormMu.Unlock()
+	require.Equal(t, paths("c", "d"), watcher.stormEdits.stormBatch)
+	require.Equal(t, paths("a", "b", "e"), watcher.stormRedos.stormBatch)
+	require.Equal(t, paths("file", "g"), watcher.stormBatch)
+	require.Equal(t, 0, watcher.stormEdits.stormRetryAttempt)
+	require.Equal(t, 2, watcher.stormRedos.stormRetryAttempt)
+	require.Equal(t, []time.Duration{time.Minute, time.Minute, 0, time.Minute, time.Minute}, delays, "a second failed set extended the backoff")
+}
+
+func TestWatcherStopReleasesMutationWaitingForTopologyGate(t *testing.T) {
+	for name, enqueue := range map[string]func(*Watcher, string){
+		"storm": func(w *Watcher, path string) { w.recordInStorm(path, ChangeModified) },
+		"point": func(w *Watcher, path string) { w.scheduleFileMutation(path, ChangeModified) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			dir, idx, watcher := inertTestWatcher(t, "main.go", "package main\n\nfunc value() int { return 0 }\n")
+			watcher.degradedNoFsnotify = true // Stop without a started fsnotify loop.
+			path := filepath.Join(dir, "main.go")
+			writeTestFile(t, path, "package main\n\nfunc value() int { return 1 }\nfunc added() {}\n")
+			finish := reach.BeginTopologyMutation(idx.graph)
+			defer finish(false)
+
+			enqueue(watcher, path)
+			require.Eventually(t, func() bool {
+				for _, writer := range reach.Topology(idx.graph).Writers {
+					if writer.State == "waiting" {
+						return true
+					}
+				}
+				return false
+			}, 5*time.Second, time.Millisecond)
+
+			stopped := make(chan error, 1)
+			go func() { stopped <- watcher.Stop() }()
+			select {
+			case err := <-stopped:
+				require.NoError(t, err)
+			case <-time.After(5 * time.Second):
+				finish(false)
+				<-stopped
+				t.Fatal("Stop waited for a topology gate that another writer holds")
+			}
+		})
 	}
 }
 

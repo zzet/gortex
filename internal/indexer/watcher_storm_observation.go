@@ -13,13 +13,15 @@ func (w *Watcher) StormActiveForFile(absPath string) bool {
 	absPath = filepath.Clean(absPath)
 	w.stormMu.Lock()
 	defer w.stormMu.Unlock()
-	if w.stormStopped || !w.stormActive {
+	if w.stormStopped {
 		return false
 	}
-	if _, queued := w.stormBatch[absPath]; !queued {
-		return false
+	var generation uint64
+	for _, q := range w.stormQueues() {
+		if _, queued := q.stormBatch[absPath]; queued {
+			generation = q.stormGenerations[absPath]
+		}
 	}
-	generation := w.stormGenerations[absPath]
 	if generation == 0 {
 		return false
 	}

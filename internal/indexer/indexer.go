@@ -8067,6 +8067,15 @@ type incrementalPathMode struct {
 	hold      *catchupHold
 	carried   *reparsePendingEnrichmentBatch
 	overtaken func() bool
+	// topologyWait bounds only the wait for the topology gate. Nil waits without a limit.
+	topologyWait context.Context
+}
+
+func (m incrementalPathMode) topologyWaitContext() context.Context {
+	if m.topologyWait == nil {
+		return context.Background()
+	}
+	return m.topologyWait
 }
 
 // indexedFilesAbsentFromDisk returns the repo-relative keys of files the graph

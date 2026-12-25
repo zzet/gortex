@@ -234,7 +234,7 @@ func TestStormMutationRetryMergesNewerState(t *testing.T) {
 		w.stormMu.Unlock()
 		t.Fatal("storm retry did not publish exactly one first-attempt timer")
 	}
-	w.stopStormTimerLocked()
+	w.stopStormTimerLocked(&w.stormQueue)
 	w.stormMu.Unlock()
 
 	w.drainStorm()

@@ -323,7 +323,7 @@ func TestWatcherStormMutation_SustainedReindexRefusalDegradesCleanly(t *testing.
 	require.GreaterOrEqual(t, probe.calls.Load(), int32(maxPointRebindRetries+1), "storm drain must attempt initial pass + maxPointRebindRetries retries")
 
 	watcher.stormMu.Lock()
-	stormStillActive := watcher.stormActive
+	stormStillActive := watcher.stormActive || watcher.stormEdits.stormActive || watcher.stormRedos.stormActive
 	watcher.stormMu.Unlock()
 	require.False(t, stormStillActive, "stormActive must be false after graceful degradation")
 	require.True(t, idx.hasPendingResolutionRetry(), "degraded storm must retain pendingResolutionRetry for later recovery")
