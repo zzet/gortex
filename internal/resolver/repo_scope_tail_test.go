@@ -211,6 +211,22 @@ func TestResolveAll_ScopedEqualsFull_RelativeImports(t *testing.T) {
 		"the python relative import must resolve to the internal file under the scoped pass")
 }
 
+// TestResolveAll_RelativeImportWithoutPrefix is the single-repository form: the
+// file IDs carry no prefix, and neither does the stem.
+func TestResolveAll_RelativeImportWithoutPrefix(t *testing.T) {
+	s := graph.New()
+	for _, f := range []string{"app.py", "util.py", "pkg/app.py", "pkg/util.py"} {
+		s.AddNode(&graph.Node{ID: f, Kind: graph.KindFile, Name: f, FilePath: f, Language: "python"})
+	}
+	s.AddEdge(&graph.Edge{From: "pkg/app.py", To: "unresolved::pyrel::pkg/util", Kind: graph.EdgeImports, FilePath: "pkg/app.py", Line: 1})
+	s.AddEdge(&graph.Edge{From: "app.py", To: "unresolved::pyrel::util", Kind: graph.EdgeImports, FilePath: "app.py", Line: 1})
+	s.AddEdge(&graph.Edge{From: "pkg/app.py", To: "unresolved::pyrel::pkg/missing", Kind: graph.EdgeImports, FilePath: "pkg/app.py", Line: 2})
+	require.NotNil(t, New(s).ResolveAll())
+	assert.True(t, hasEdgeKind(s, "pkg/app.py", "pkg/util.py", graph.EdgeImports))
+	assert.True(t, hasEdgeKind(s, "app.py", "util.py", graph.EdgeImports))
+	assert.True(t, hasEdgeKind(s, "pkg/app.py", "external::pkg/missing", graph.EdgeImports))
+}
+
 // TestScopedTailExceedsFileBudget pins the size gate that routes a large changed
 // repo away from the per-file attribution storm: the gate fires when any repo in
 // scope holds more KindFile nodes than the budget, and reads the already-built

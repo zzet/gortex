@@ -3498,6 +3498,8 @@ func (r *Resolver) warmLookupCacheWithSources(ctx context.Context, pending []*gr
 	warmStart := time.Now()
 	idSet := make(map[string]struct{}, len(pending))
 	qualNameSet := make(map[string]struct{})
+	// The files the relative Python imports can mean.
+	stemFiles := make(map[string]struct{})
 	for _, e := range pending {
 		if e == nil {
 			continue
@@ -3513,11 +3515,24 @@ func (r *Resolver) warmLookupCacheWithSources(ctx context.Context, pending []*gr
 			if qn := strings.TrimPrefix(t, "import::"); qn != "" {
 				qualNameSet[qn] = struct{}{}
 			}
+		} else if stem, ok := strings.CutPrefix(t, pythonRelativeImport); ok {
+			for _, id := range pythonStemFiles(stem) {
+				stemFiles[id] = struct{}{}
+			}
 		}
 	}
-	ids := make([]string, 0, len(idSet))
+	ids := make([]string, 0, len(idSet)+len(stemFiles))
 	for id := range idSet {
 		ids = append(ids, id)
+	}
+	var unread []string
+	for id := range stemFiles {
+		if _, ok := idSet[id]; !ok {
+			ids = append(ids, id)
+			if sources[id] == nil {
+				unread = append(unread, id)
+			}
+		}
 	}
 	// Load source nodes once, then query definitions by bounded
 	// repository+compatible-language groups. Both positive and negative group
@@ -3526,6 +3541,9 @@ func (r *Resolver) warmLookupCacheWithSources(ctx context.Context, pending []*gr
 	idStart := time.Now()
 	if sources != nil {
 		r.nodeByID = sources
+		if len(unread) > 0 {
+			maps.Copy(r.nodeByID, r.graph.GetNodesByIDs(unread))
+		}
 	} else {
 		r.nodeByID = r.cachedParallelGetNodesByIDs(ids)
 	}
@@ -5708,12 +5726,10 @@ func (r *Resolver) resolveEdge(e *graph.Edge, stats *ResolveStats) (oldTo string
 		return oldTo, false
 	case strings.HasPrefix(target, "pyrel::"):
 		// Python relative-import placeholder
-		// (`unresolved::pyrel::<projectRootedStem>`). The graph-wide
-		// resolveRelativeImports pass lands these on the matching
-		// KindFile node once the whole index is built; the per-edge
-		// resolver can't see project-layout context. Leave untouched
-		// so the post-pass owns rewriting.
-		return oldTo, false
+		// (`unresolved::pyrel::<stem>`). A miss ends as in
+		// resolveRelativeImports, which a save doesn't run; on a whole
+		// index that pass tries the stem again with every file in place.
+		r.resolvePythonRelativeImport(e, strings.TrimPrefix(target, "pyrel::"), stats)
 	case strings.HasPrefix(target, "import::"):
 		r.resolveImport(e, strings.TrimPrefix(target, "import::"), stats)
 	case strings.HasPrefix(target, "extern::"):
