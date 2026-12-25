@@ -417,11 +417,11 @@ func TestValidateGenerationMasksProbesEdgeEmptinessOverTheGenerationsOwnEdges(t 
 	// The edge probe is one uncorrelated list over the generation's own edges,
 	// never a per-mask range over every generation's edges at the path.
 	listAt := strings.Index(plan, "LIST SUBQUERY")
-	if listAt < 0 || !strings.Contains(plan[listAt:], "SEARCH e USING INDEX") ||
+	if listAt < 0 || !strings.Contains(plan[listAt:], "SEARCH e USING ") ||
 		!strings.Contains(plan[listAt:], "(view_gen=?)") {
 		t.Fatalf("edge emptiness plan =\n%s\nwant one uncorrelated list of the generation's own edge paths", plan)
 	}
-	for _, forbidden := range []string{"edges_by_file", "SCAN e"} {
+	for _, forbidden := range []string{"file_key=?", "SCAN e"} {
 		if strings.Contains(plan, forbidden) {
 			t.Fatalf("edge emptiness plan =\n%s\ncontains forbidden %q", plan, forbidden)
 		}

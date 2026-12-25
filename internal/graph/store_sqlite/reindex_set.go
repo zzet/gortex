@@ -391,6 +391,17 @@ func (t contextualSQLiteReindexTx) Exec(query string, args ...any) (sql.Result, 
 	return t.tx.ExecContext(t.ctx, query, args...)
 }
 
+// reindexTextTx resolves edge texts under the context a sqliteReindexTx has.
+type reindexTextTx struct{ sqliteReindexTx }
+
+func (t reindexTextTx) QueryContext(_ context.Context, query string, args ...any) (*sql.Rows, error) {
+	return t.Query(query, args...)
+}
+
+func (t reindexTextTx) ExecContext(_ context.Context, query string, args ...any) (sql.Result, error) {
+	return t.Exec(query, args...)
+}
+
 func sqliteReindexMutations(batch []graph.EdgeReindex) ([]sqliteReindexMutation, error) {
 	mutations := make([]sqliteReindexMutation, 0, len(batch))
 	for _, reindex := range batch {
@@ -587,10 +598,18 @@ func updateSQLiteResolvedConversionsTxLimited(
 		}
 		candidates = append(candidates, mutation)
 	}
+	targets := newEdgeTextSet()
+	for _, mutation := range candidates {
+		targets.add(mutation.newRow.key.toID)
+	}
+	targetKeys, err := targets.intern(context.Background(), tx, "symbol_ids", false)
+	if err != nil {
+		return 0, 0, nil, nil, err
+	}
 	stage := sqliteResolvedConversionMatchJSONStatement(updateKind)
 	apply := sqliteResolvedConversionApplySQL(updateKind)
 	for start := 0; start < len(candidates); {
-		payload, rowCount, encodeErr := encodeResolvedConversionRows(candidates[start:], updateKind)
+		payload, rowCount, encodeErr := encodeResolvedConversionRows(candidates[start:], targetKeys, updateKind)
 		if encodeErr != nil {
 			return updatedRows, statements, repairDeletes, repairInserts, encodeErr
 		}
@@ -639,7 +658,7 @@ func jsonSafeResolvedConversion(mutation sqliteReindexMutation) bool {
 	}
 	for _, s := range []string{
 		mutation.oldKey.fromID, mutation.oldKey.toID, mutation.oldKey.kind,
-		mutation.oldKey.filePath, row.key.toID, row.key.kind,
+		mutation.oldKey.filePath, row.key.kind,
 		row.confidenceLabel, row.origin, row.tier,
 		row.resolveTerminalReason.String, row.semanticSource.String,
 	} {
@@ -659,7 +678,7 @@ func jsonSafeResolvedConversion(mutation sqliteReindexMutation) bool {
 // progress. The estimate counts raw bytes and ignores JSON escaping
 // inflation (~2x on backslash-heavy ids) — it is a soft memory bound, far
 // below SQLite's bound-length limit, not an exact guard.
-func encodeResolvedConversionRows(candidates []sqliteReindexMutation, updateKind bool) (string, int, error) {
+func encodeResolvedConversionRows(candidates []sqliteReindexMutation, targetKeys textKeys, updateKind bool) (string, int, error) {
 	rows := make([]any, 0, minInt(len(candidates), reindexRowMaxChunkSize))
 	estimated := 0
 	for _, mutation := range candidates {
@@ -670,7 +689,11 @@ func encodeResolvedConversionRows(candidates []sqliteReindexMutation, updateKind
 		if len(rows) > 0 && estimated+size > sqliteBatchMaxBoundBytes {
 			break
 		}
-		rows = append(rows, resolvedConversionJSONRow(mutation, updateKind))
+		target, err := targetKeys.of(mutation.newRow.key.toID)
+		if err != nil {
+			return "", 0, err
+		}
+		rows = append(rows, resolvedConversionJSONRow(mutation, target, updateKind))
 		estimated += size
 	}
 	encoded, err := json.Marshal(rows)
@@ -684,17 +707,18 @@ func resolvedConversionRowEstimate(mutation sqliteReindexMutation) int {
 	row := mutation.newRow
 	return len(mutation.oldKey.fromID) + len(mutation.oldKey.toID) +
 		len(mutation.oldKey.kind) + len(mutation.oldKey.filePath) +
-		len(row.key.toID) + len(row.key.kind) + len(row.confidenceLabel) +
+		len(row.key.kind) + len(row.confidenceLabel) +
 		len(row.origin) + len(row.tier) + 2*len(row.meta) +
 		len(row.resolveTerminalReason.String) + len(row.semanticSource.String) + 64
 }
 
-func resolvedConversionJSONRow(mutation sqliteReindexMutation, updateKind bool) []any {
+func resolvedConversionJSONRow(mutation sqliteReindexMutation, target int64, updateKind bool) []any {
 	row := mutation.newRow
-	out := make([]any, 0, 16)
+	out := make([]any, 0, 17)
 	out = append(out,
 		mutation.oldKey.fromID, mutation.oldKey.toID, mutation.oldKey.kind,
-		mutation.oldKey.filePath, mutation.oldKey.line, row.key.toID,
+		mutation.oldKey.filePath, mutation.oldKey.line,
+		target, unresolvedFlag(row.key.toID),
 	)
 	if updateKind {
 		out = append(out, row.key.kind)
@@ -753,7 +777,7 @@ func sqliteResolvedConversionMatchJSONStatement(updateKind bool) string {
 	newKindColumn, kindTargetCol, kindSourceCol, shift := "", "", "", 0
 	if updateKind {
 		newKindColumn = `
-			value ->> 6 AS new_kind,`
+			value ->> 7 AS new_kind,`
 		kindTargetCol = `kind, `
 		kindSourceCol = `p.new_kind, `
 		shift = 1
@@ -765,27 +789,28 @@ func sqliteResolvedConversionMatchJSONStatement(updateKind bool) string {
 			value ->> 2 AS old_kind,
 			value ->> 3 AS file_path,
 			value ->> 4 AS line,
-			value ->> 5 AS new_to_id,` + newKindColumn + `
-			CAST(` + col(6) + ` AS REAL) AS confidence,
-			` + col(7) + ` AS confidence_label,
-			` + col(8) + ` AS origin,
-			` + col(9) + ` AS tier,
-			` + col(10) + ` AS cross_repo,
-			unhex(` + col(11) + `) AS meta,
-			` + col(12) + ` AS resolve_terminal,
-			` + col(13) + ` AS resolve_terminal_reason,
-			` + col(14) + ` AS semantic_source
+			value ->> 5 AS new_to_key,
+			value ->> 6 AS new_is_unresolved,` + newKindColumn + `
+			CAST(` + col(7) + ` AS REAL) AS confidence,
+			` + col(8) + ` AS confidence_label,
+			` + col(9) + ` AS origin,
+			` + col(10) + ` AS tier,
+			` + col(11) + ` AS cross_repo,
+			unhex(` + col(12) + `) AS meta,
+			` + col(13) + ` AS resolve_terminal,
+			` + col(14) + ` AS resolve_terminal_reason,
+			` + col(15) + ` AS semantic_source
 		FROM json_each(?))
-	INSERT INTO temp.edge_update_matches(edge_id, to_id, ` + kindTargetCol + `confidence, confidence_label, origin, tier,
+	INSERT INTO temp.edge_update_matches(edge_id, to_key, is_unresolved, ` + kindTargetCol + `confidence, confidence_label, origin, tier,
 		cross_repo, meta, resolve_terminal, resolve_terminal_reason, semantic_source)
-	SELECT e.id, p.new_to_id, ` + kindSourceCol + `p.confidence, p.confidence_label, p.origin, p.tier,
+	SELECT e.id, p.new_to_key, p.new_is_unresolved, ` + kindSourceCol + `p.confidence, p.confidence_label, p.origin, p.tier,
 		p.cross_repo, p.meta, p.resolve_terminal, p.resolve_terminal_reason, p.semantic_source
 	FROM patch AS p
-	CROSS JOIN edges AS e INDEXED BY sqlite_autoindex_edges_1
-	  ON e.from_id = p.old_from_id
-	 AND e.to_id = p.old_to_id
+	CROSS JOIN edges AS e INDEXED BY edges_by_from_line_kind
+	  ON e.from_key = (SELECT key FROM symbol_ids WHERE text = p.old_from_id)
+	 AND e.to_key = (SELECT key FROM symbol_ids WHERE text = p.old_to_id)
 	 AND e.kind = p.old_kind
-	 AND e.file_path = p.file_path
+	 AND e.file_key = (SELECT key FROM edge_paths WHERE text = p.file_path)
 	 AND e.line = p.line
 	 AND e.view_gen = ?`
 }
@@ -801,10 +826,10 @@ func sqliteResolvedConversionApplySQL(updateKind bool) string {
 
 var (
 	resolvedConversionApplySQL = edgeUpdateMatchApplySQL("UPDATE OR IGNORE",
-		"to_id", "confidence", "confidence_label", "origin", "tier", "cross_repo",
+		"to_key", "is_unresolved", "confidence", "confidence_label", "origin", "tier", "cross_repo",
 		"meta", "resolve_terminal", "resolve_terminal_reason", "semantic_source")
 	resolvedConversionApplyWithKindSQL = edgeUpdateMatchApplySQL("UPDATE OR IGNORE",
-		"to_id", "kind", "confidence", "confidence_label", "origin", "tier", "cross_repo",
+		"to_key", "is_unresolved", "kind", "confidence", "confidence_label", "origin", "tier", "cross_repo",
 		"meta", "resolve_terminal", "resolve_terminal_reason", "semantic_source")
 )
 
@@ -1003,6 +1028,14 @@ func insertSQLiteReindexRowsTxLimited(tx sqliteReindexTx, viewGen int64, rows []
 		variableLimit = &fallback
 	}
 
+	texts := newEdgeTexts()
+	for _, row := range rows {
+		texts.add(row.key.fromID, row.key.toID, row.key.filePath)
+	}
+	keys, err := texts.intern(context.Background(), reindexTextTx{tx}, false)
+	if err != nil {
+		return 0, 0, err
+	}
 	rowLimit := batchRowsForVariableLimit(*variableLimit, reindexRowParamsPerRow, reindexRowMaxChunkSize)
 	changed := 0
 	statements := 0
@@ -1014,11 +1047,16 @@ func insertSQLiteReindexRowsTxLimited(tx sqliteReindexTx, viewGen int64, rows []
 		for pos < len(rows) && rowCount < rowLimit {
 			row := rows[pos]
 			argStart := len(args)
+			from, to, file, err := keys.ofTexts(row.key.fromID, row.key.toID, row.key.filePath)
+			if err != nil {
+				return changed, statements, err
+			}
 			args = append(args,
 				viewGen,
-				row.key.fromID, row.key.toID, row.key.kind, row.key.filePath, row.key.line,
+				from, to, row.key.kind, file, row.key.line,
 				row.confidence, row.confidenceLabel, row.origin, row.tier,
 				row.crossRepo, row.meta, row.resolveTerminal, row.resolveTerminalReason, row.semanticSource,
+				unresolvedFlag(row.key.toID),
 			)
 			rowBytes := sqliteBoundArgsBytes(args[argStart:])
 			if rowCount > 0 && argBytes+rowBytes > sqliteBatchMaxBoundBytes {
@@ -1054,15 +1092,15 @@ func insertSQLiteReindexRowsTxLimited(tx sqliteReindexTx, viewGen int64, rows []
 // generation. Reversing this join scans every generation edge per identity.
 func sqliteReindexRowsSQL(rowCount int) string {
 	return `WITH wanted(from_id, to_id, kind, file_path, line) AS (VALUES ` + multiValues(rowCount, reindexKeyParamsPerRow) + `)
-		SELECT e.from_id, e.to_id, e.kind, e.file_path, e.line,
+		SELECT w.from_id, w.to_id, w.kind, w.file_path, w.line,
 			e.confidence, e.confidence_label, e.origin, e.tier, e.cross_repo,
 			e.meta, e.resolve_terminal, e.resolve_terminal_reason, e.semantic_source
 		FROM wanted AS w
 		CROSS JOIN edges AS e
-		  ON e.from_id = w.from_id
-		 AND e.to_id = w.to_id
+		  ON e.from_key = (SELECT key FROM symbol_ids WHERE text = w.from_id)
+		 AND e.to_key = (SELECT key FROM symbol_ids WHERE text = w.to_id)
 		 AND e.kind = w.kind
-		 AND e.file_path = w.file_path
+		 AND e.file_key = (SELECT key FROM edge_paths WHERE text = w.file_path)
 		 AND e.line = w.line
 		 AND e.view_gen = ?`
 }

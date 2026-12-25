@@ -370,6 +370,7 @@ func (idx *Indexer) applyAndRunCatchup(
 			// What the failed apply evicted is unknown: derive it all again.
 			prior.result.DerivedInvalidation.structuralFiles = prior.result.DerivedInvalidation.Files
 			prior.result.DerivedInvalidation.HierarchyUnchanged = nil
+			prior.result.DerivedInvalidation.callerFiles = nil
 			prior.result.capabilityPrior = nil
 		}
 		return result, err
@@ -535,6 +536,7 @@ func (b *reparsePendingEnrichmentBatch) takeCarriedEvidence(from *reparsePending
 	b.deferredAffectedFiles = from.deferredAffectedFiles
 	b.npmConsumerFiles = from.npmConsumerFiles
 	b.bindingCallers = from.bindingCallers
+	b.exportsChanged = from.exportsChanged
 	b.renamedRequireCallers = from.renamedRequireCallers
 	b.priorJSForwarders = from.priorJSForwarders
 	if len(from.reboundParentTypes) != 0 {
@@ -725,8 +727,14 @@ func (idx *Indexer) finishCatchupResolution(work *catchupWork) error {
 	resolution := &work.batch.resolution
 	resolution.returnRefusal = work.mode.returnResolutionRefusal
 	clean := resolution.success && resolution.catchupErr == nil && len(resolution.dropped) == 0
-	if retry := idx.resolutionRetry; clean && work.parked && work.batch.resolutionFenced && (retry == nil || !retry.parked) {
-		// Another pass settled the certificate while this work was parked.
+	// Another pass that ran while this work was parked wrote a certificate or
+	// left a retry of its own. With neither, this work cleared the certificate
+	// after it was parked and has to write it again.
+	settled := idx.appliedResolution.Load() != nil
+	if retry := idx.resolutionRetry; retry != nil {
+		settled = !retry.parked
+	}
+	if clean && work.parked && work.batch.resolutionFenced && settled {
 		idx.unpinResolution()
 	} else if err := idx.finishResolutionPass(*resolution); err != nil {
 		return err

@@ -635,6 +635,7 @@ func cloneDerivedInvalidationPlan(p DerivedInvalidationPlan) DerivedInvalidation
 	if len(p.structuralFiles) > 0 {
 		out.structuralFiles = append([]string(nil), p.structuralFiles...)
 	}
+	out.callerFiles = append([]string(nil), p.callerFiles...)
 	return out
 }
 
@@ -665,6 +666,7 @@ func pruneDerivedFiles(p DerivedInvalidationPlan, resolved []string) DerivedInva
 		}
 		out.structuralFiles = kept
 	}
+	out.callerFiles = filesExcept(out.callerFiles, resolved)
 	return out
 }
 
@@ -674,7 +676,7 @@ func mergeDerivedNonFiles(dst *DerivedInvalidationPlan, src DerivedInvalidationP
 	}
 	nonFiles := src
 	nonFiles.Files = nil
-	nonFiles.structuralFiles = nil
+	nonFiles.structuralFiles, nonFiles.callerFiles = nil, nil
 	nonFiles.InertFiles = 0
 	nonFiles.BodyOnlyFiles = 0
 	nonFiles.MetadataOnlyFiles = 0
@@ -851,10 +853,7 @@ func (idx *Indexer) startStandaloneCatchup(work *catchupWork) *catchupRun {
 			if result != nil {
 				result.retriedResolution = true
 				result.DerivedInvalidation.Merge(retryDerivedCopy)
-				result.DerivedInvalidation.HierarchyUnchanged = nil
-				result.capabilityPrior = nil
-				result.DerivedInvalidation.Files = appendUniqueSorted(result.DerivedInvalidation.Files, retryFiles...)
-				result.DerivedInvalidation.Flags |= DerivedInvalidatesImports | DerivedInvalidatesTests | DerivedInvalidatesContracts
+				result.joinRetryFiles(retryFiles)
 			}
 			needed = true
 			exact = false
@@ -864,10 +863,7 @@ func (idx *Indexer) startStandaloneCatchup(work *catchupWork) *catchupRun {
 			if result != nil {
 				result.retriedResolution = true
 				result.DerivedInvalidation.Merge(retryDerivedCopy)
-				result.DerivedInvalidation.HierarchyUnchanged = nil
-				result.capabilityPrior = nil
-				result.DerivedInvalidation.Files = appendUniqueSorted(result.DerivedInvalidation.Files, retryFiles...)
-				result.DerivedInvalidation.Flags |= DerivedInvalidatesImports | DerivedInvalidatesTests | DerivedInvalidatesContracts
+				result.joinRetryFiles(retryFiles)
 			}
 			files = appendUniqueSorted(files, retryFiles...)
 			needed = true
@@ -881,10 +877,7 @@ func (idx *Indexer) startStandaloneCatchup(work *catchupWork) *catchupRun {
 					} else {
 						mergeDerivedNonFiles(&result.DerivedInvalidation, retryDerivedCopy)
 					}
-					result.DerivedInvalidation.HierarchyUnchanged = nil
-					result.capabilityPrior = nil
-					result.DerivedInvalidation.Files = appendUniqueSorted(result.DerivedInvalidation.Files, ownRetryFiles...)
-					result.DerivedInvalidation.Flags |= DerivedInvalidatesImports | DerivedInvalidatesTests | DerivedInvalidatesContracts
+					result.joinRetryFiles(ownRetryFiles)
 				}
 				files = appendUniqueSorted(files, ownRetryFiles...)
 				needed = true
@@ -1076,10 +1069,7 @@ func (idx *Indexer) startStandaloneCatchup(work *catchupWork) *catchupRun {
 					} else {
 						result.DerivedInvalidation.Merge(pruneDerivedFiles(retryDerivedCopy, overflow))
 					}
-					result.DerivedInvalidation.HierarchyUnchanged = nil
-					result.capabilityPrior = nil
-					result.DerivedInvalidation.Files = appendUniqueSorted(result.DerivedInvalidation.Files, selectedOther...)
-					result.DerivedInvalidation.Flags |= DerivedInvalidatesImports | DerivedInvalidatesTests | DerivedInvalidatesContracts
+					result.joinRetryFiles(selectedOther)
 				}
 				if len(overflow) > 0 {
 					pruned := pruneDerivedFiles(retryDerivedCopy, appendUniqueSorted(ownRetryFiles, selectedOther...))
@@ -1292,8 +1282,11 @@ func (gw *GitWatcher) reindexChangedPaths(paths []string) (*IndexResult, error) 
 // when the store cannot certify its eviction shape, the indexer's conservative
 // successful-file frontier. A whole-graph fallback is reserved for the
 // exceptional case where neither source yields any safe scope.
-// It returns the files where passes may have rebound edges, or nil when a
-// name-based or whole-graph pass may have changed edges outside that frontier.
+// It returns the files where passes may have rebound edges, or nil when they may
+// have changed edges anywhere: a pass went over the whole graph, or could not
+// name its files. Outside the save's own files and those that refer to them,
+// these are the files of the references that waited for one of its names, and
+// that the pass over its files or the one over vanished names bound.
 func (mi *MultiIndexer) resolveIncrementalRepoMutation(
 	repoPrefix string,
 	result *IndexResult,
@@ -1400,6 +1393,14 @@ func (mi *MultiIndexer) planIncrementalRepoResolution(
 	// cross-repo pass to the whole graph. Vanished receipt names widen the
 	// master resolve but keep the cross-repo pass scoped, as on main.
 	wide, retryWide := false, false
+	// boundFiles are the files of the waiting references that passes bound to
+	// something outside the files they resolved. They join the return value.
+	var boundFiles []string
+	noteBound := func(stats *resolver.ResolveStats) {
+		files, complete := stats.BoundFiles()
+		boundFiles = appendUniqueSorted(boundFiles, files...)
+		wide = wide || !complete
+	}
 	namesWriteRefused, wholeGraphRun := false, false
 	ownCrossRepoFiles := appendUniqueSorted(nil, files...)
 	var sameRepoRenamed, foreignRepoRenamed []string
@@ -1457,10 +1458,7 @@ func (mi *MultiIndexer) planIncrementalRepoResolution(
 				if result != nil {
 					result.retriedResolution = true
 					result.DerivedInvalidation.Merge(retryDerivedCopy)
-					result.DerivedInvalidation.HierarchyUnchanged = nil
-					result.capabilityPrior = nil
-					result.DerivedInvalidation.Files = appendUniqueSorted(result.DerivedInvalidation.Files, retryFiles...)
-					result.DerivedInvalidation.Flags |= DerivedInvalidatesImports | DerivedInvalidatesTests | DerivedInvalidatesContracts
+					result.joinRetryFiles(retryFiles)
 				}
 				needed = true
 				exact = false
@@ -1473,10 +1471,7 @@ func (mi *MultiIndexer) planIncrementalRepoResolution(
 				if result != nil {
 					result.retriedResolution = true
 					result.DerivedInvalidation.Merge(retryDerivedCopy)
-					result.DerivedInvalidation.HierarchyUnchanged = nil
-					result.capabilityPrior = nil
-					result.DerivedInvalidation.Files = appendUniqueSorted(result.DerivedInvalidation.Files, retryFiles...)
-					result.DerivedInvalidation.Flags |= DerivedInvalidatesImports | DerivedInvalidatesTests | DerivedInvalidatesContracts
+					result.joinRetryFiles(retryFiles)
 				}
 				files = appendUniqueSorted(files, retryFiles...)
 				ownCrossRepoFiles = appendUniqueSorted(ownCrossRepoFiles, retryFiles...)
@@ -1494,10 +1489,7 @@ func (mi *MultiIndexer) planIncrementalRepoResolution(
 						} else {
 							mergeDerivedNonFiles(&result.DerivedInvalidation, retryDerivedCopy)
 						}
-						result.DerivedInvalidation.HierarchyUnchanged = nil
-						result.capabilityPrior = nil
-						result.DerivedInvalidation.Files = appendUniqueSorted(result.DerivedInvalidation.Files, ownRetryFiles...)
-						result.DerivedInvalidation.Flags |= DerivedInvalidatesImports | DerivedInvalidatesTests | DerivedInvalidatesContracts
+						result.joinRetryFiles(ownRetryFiles)
 					}
 					files = appendUniqueSorted(files, ownRetryFiles...)
 					ownCrossRepoFiles = appendUniqueSorted(ownCrossRepoFiles, ownRetryFiles...)
@@ -1607,6 +1599,7 @@ func (mi *MultiIndexer) planIncrementalRepoResolution(
 				return idx.incrementalResolveFilesHook(frontier)
 			}
 			stats := mi.runMasterResolveFilesForRepoObserved(repoPrefix, frontier, false, idx.resolver, batch.publicationStamps().mutationResolveMutexObserver())
+			noteBound(stats)
 			idx.observePointRebind(batch, stats)
 			if stats != nil && (stats.WriteRefused || len(stats.DroppedFiles) > 0) && result != nil && result.resolutionErr == nil {
 				result.resolutionErr = resolver.ErrReindexWriteRefused
@@ -1625,7 +1618,9 @@ func (mi *MultiIndexer) planIncrementalRepoResolution(
 		}
 	} else if needed && !fallbackWholeRepo && len(files) > 0 {
 		resolve := batch.publicationStamps().beginPatchLap(patchResolve)
-		recordStats(mi.runMasterResolveFilesForRepoObserved(repoPrefix, files, false, nil, batch.publicationStamps().mutationResolveMutexObserver()))
+		stats := mi.runMasterResolveFilesForRepoObserved(repoPrefix, files, false, nil, batch.publicationStamps().mutationResolveMutexObserver())
+		noteBound(stats)
+		recordStats(stats)
 		resolve.end()
 		syncBatchErr()
 	} else if fallbackWholeRepo {
@@ -1670,12 +1665,12 @@ func (mi *MultiIndexer) planIncrementalRepoResolution(
 	step(func() {
 		afterCatchup()
 		if len(vanished) > 0 {
-			wide = true
 			if result != nil && result.resolutionErr != nil {
-				namesWriteRefused = true
+				wide, namesWriteRefused = true, true
 			} else {
 				names := batch.publicationStamps().beginPatchLap(patchResolve)
 				nameStats := mi.runMasterResolveNamesForRepo(repoPrefix, vanished)
+				noteBound(nameStats)
 				recordStats(nameStats)
 				if idx != nil {
 					idx.catchUpReboundFiles(nameStats)
@@ -1813,9 +1808,11 @@ func (mi *MultiIndexer) planIncrementalRepoResolution(
 					batch.recordParentRebinds(stats)
 					otherRefused = stats.WriteRefused || len(stats.DroppedFiles) > 0
 				}
-			} else if stats := mi.runMasterResolveFilesForRepoObservedWithTimeout(repoPrefix, selectedOther, false, nil, nil, opportunisticRetryResolveTimeout); stats != nil {
+			} else {
+				stats := mi.runMasterResolveFilesForRepoObservedWithTimeout(repoPrefix, selectedOther, false, nil, nil, opportunisticRetryResolveTimeout)
+				noteBound(stats)
 				batch.recordParentRebinds(stats)
-				otherRefused = stats.WriteRefused || len(stats.DroppedFiles) > 0
+				otherRefused = stats != nil && (stats.WriteRefused || len(stats.DroppedFiles) > 0)
 			}
 			var otherSemanticFiles []string
 			if !otherRefused {
@@ -1831,12 +1828,13 @@ func (mi *MultiIndexer) planIncrementalRepoResolution(
 					otherRefused = true
 				}
 			}
+			// Also after a refusal: the pass over these files may have written before it.
+			ownCrossRepoFiles = appendUniqueSorted(ownCrossRepoFiles, selectedOther...)
+			ownCrossRepoFiles = appendUniqueSorted(ownCrossRepoFiles, otherSemanticFiles...)
 			if otherRefused {
 				pruned := pruneDerivedFiles(retryDerivedCopy, ownRetryFiles)
 				idx.recordPendingResolutionRetry(otherRetryFiles, false, pruned)
 			} else {
-				ownCrossRepoFiles = appendUniqueSorted(ownCrossRepoFiles, selectedOther...)
-				ownCrossRepoFiles = appendUniqueSorted(ownCrossRepoFiles, otherSemanticFiles...)
 				tail.repairedFiles = appendUniqueSorted(tail.repairedFiles, selectedOther...)
 				if result != nil {
 					result.retriedResolution = true
@@ -1845,10 +1843,7 @@ func (mi *MultiIndexer) planIncrementalRepoResolution(
 					} else {
 						result.DerivedInvalidation.Merge(pruneDerivedFiles(retryDerivedCopy, overflow))
 					}
-					result.DerivedInvalidation.HierarchyUnchanged = nil
-					result.capabilityPrior = nil
-					result.DerivedInvalidation.Files = appendUniqueSorted(result.DerivedInvalidation.Files, selectedOther...)
-					result.DerivedInvalidation.Flags |= DerivedInvalidatesImports | DerivedInvalidatesTests | DerivedInvalidatesContracts
+					result.joinRetryFiles(selectedOther)
 				}
 				if len(overflow) > 0 {
 					pruned := pruneDerivedFiles(retryDerivedCopy, appendUniqueSorted(ownRetryFiles, selectedOther...))
@@ -1862,7 +1857,7 @@ func (mi *MultiIndexer) planIncrementalRepoResolution(
 			idx.retireUnreferencedStdlibStubs()
 		}
 		if !wide {
-			tail.crossRepoFrontier = ownCrossRepoFiles
+			tail.crossRepoFrontier = appendUniqueSorted(ownCrossRepoFiles, boundFiles...)
 		}
 	})
 	return tail

@@ -5561,7 +5561,8 @@ func (idx *Indexer) indexCtxRaw(ctx context.Context, root string) (result *Index
 	// refresh must never queue on the store's write gate — and it does not, it
 	// try-locks per index and defers. What this boundary pays under those
 	// wider gates is bounded the same way: the pass budget, plus the one index
-	// already in flight, plus one bounded sqlite_schema reload, with the rest
+	// already in flight, plus one bounded sqlite_schema reload, for each family
+	// of indexes that is due, with the rest
 	// carried to the next boundary on the resume cursor. The two health
 	// probes, the present-index list and the stat-row set sit outside that
 	// bound — read-pool queries taking no store lock.
@@ -8282,12 +8283,14 @@ func (idx *Indexer) incrementalReindexPathsMode(
 	}
 
 	// Added discovery roots find implementations without acquiring deletion
-	// authority outside the caller's request. A partial pass instead revisits
-	// only its failed files under the same inputs.
+	// authority outside the caller's request. A partial pass revisits only its
+	// failed files under the same inputs. Under changed ones it needs them too,
+	// because the walk of the root takes JS/TS files only.
 	var extra []string
 	if idx.resolutionInputsChanged && !fullRoot {
 		extra = []string{absRoot}
-	} else if idx.resolutionRetry != nil && !fullRoot {
+	}
+	if idx.resolutionRetry != nil && !fullRoot {
 		for rel := range idx.resolutionRetry.files {
 			extra = append(extra, rel)
 		}
@@ -8628,6 +8631,19 @@ func (idx *Indexer) incrementalReindexPathsMode(
 			// later pass takes them again, and their catch-up never runs.
 			finished := appendUniqueSorted(idx.graphFilePaths(reparsedFiles), markerBatch.bindingCallers...)
 			idx.recordPendingResolutionRetry(finished, true, invalidation)
+			if len(discoveryFailed) == 0 {
+				// A retry that names no files reads every JS/TS file of the
+				// repository again. Name those of the rest that no later pass
+				// finds by itself: the files only this pass added, because they
+				// used a deleted one, the ones a changed config or an earlier
+				// stop concerns, and in Merkle mode all of them, because their
+				// new hashes are stored already.
+				completion.retryScoped = true
+				completion.failed = slices.DeleteFunc(appendUniqueSorted(failedFiles, missingRetry...), func(path string) bool {
+					_, stale := slices.BinarySearch(staleFiles, path)
+					return stale && !merkleMode && !idx.inputsStaleForFile(idx.relKey(path))
+				})
+			}
 		}
 		return nil, err
 	}
@@ -8646,10 +8662,15 @@ func (idx *Indexer) incrementalReindexPathsMode(
 	failedFiles = appendUniqueSorted(failedFiles, discoveryFailed...)
 	failedFiles = appendUniqueSorted(failedFiles, missingRetry...)
 	invalidation.TypeIDs = appendUniqueSorted(invalidation.TypeIDs, markerBatch.methodOwners...)
-	invalidation.Files = appendUniqueSorted(invalidation.Files, markerBatch.bindingCallers...)
 	invalidation.Files = appendUniqueSorted(invalidation.Files, idx.graphFilePaths(reparsedFiles)...)
 	invalidation.structuralFiles = appendUniqueSorted(invalidation.structuralFiles, idx.graphFilePaths(reparsedFiles)...)
 	invalidation.Files = appendUniqueSorted(invalidation.Files, deletedDependencyFiles...)
+	if markerBatch.exportsChanged {
+		// Through a changed export a name can bind to another declaration.
+		invalidation.Files = appendUniqueSorted(invalidation.Files, markerBatch.bindingCallers...)
+	} else {
+		invalidation.joinCallers(markerBatch.bindingCallers)
+	}
 	mtimes := mode.publication.beginPatchLap(patchMtimes)
 	idx.pruneDeletedFileMtimes(deletedFiles)
 	mtimes.end()
@@ -8824,10 +8845,7 @@ func (idx *Indexer) incrementalReindexPathsMode(
 			retryFull = full
 			result.retriedResolution = true
 			result.DerivedInvalidation.Merge(retryDerived)
-			result.DerivedInvalidation.HierarchyUnchanged = nil
-			result.capabilityPrior = nil
-			result.DerivedInvalidation.Files = appendUniqueSorted(result.DerivedInvalidation.Files, retryFiles...)
-			result.DerivedInvalidation.Flags |= DerivedInvalidatesImports | DerivedInvalidatesTests | DerivedInvalidatesContracts
+			result.joinRetryFiles(retryFiles)
 			if full {
 				if err := idx.resolveAll(); err != nil {
 					idx.logger.Error("indexer: full resolution retry failed", zap.Error(err))

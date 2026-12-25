@@ -22,7 +22,7 @@ import (
 // the same transaction as the rows, with no Go path to forget.
 //
 // Version-neutral: the table, its state row and the six triggers are created
-// lazily after Open (the lazy index builder's loop), not by the schema DDL, so
+// after Open by a background loop (startRowCounterInstaller), not by the schema DDL, so
 // no schema version moves. An older binary opening the store keeps the triggers
 // firing (they are in the database), so the counts stay exact even while it
 // does not read them. A table rebuild (a schema migration that recreates nodes
@@ -168,7 +168,7 @@ func (s *Store) EnsureRowCounters(ctx context.Context) error {
 	s.rowCountersReady.Store(false)
 	// Background work: it never starts while an edit cycle holds the build
 	// lane, and its seed count (seconds of reads on a large store) is
-	// cancelled when one starts; the lazy loop retries at its next poll.
+	// cancelled when one starts; the installer retries at its next poll.
 	if s.cycleYieldEnabled() && s.buildLaneBusy() {
 		return errRowCountersEditCycle
 	}
@@ -356,7 +356,7 @@ func (s *Store) beginMaintenanceWriteLockedWithin(ctx context.Context, wait time
 	if err != nil {
 		return nil, func() {}, fmt.Errorf("maintenance write: writer connection: %w", err)
 	}
-	tx, err := s.beginWriteOnContext(ctx, conn)
+	tx, err := s.beginWriteOnConnContext(ctx, conn)
 	if err != nil {
 		release()
 		return nil, func() {}, err
@@ -596,4 +596,52 @@ func sortedTriggerNames() []string {
 	}
 	sort.Strings(out)
 	return out
+}
+
+// Vars, not consts, so the in-package cases can shorten the cadence.
+var (
+	rowCountersInitialDelay = 30 * time.Second
+	rowCountersPollInterval = 60 * time.Second
+)
+
+// rowCounterInstallEnabled is GORTEX_SQLITE_LAZY_INDEXES, which named this loop
+// when it also built an index. off (or 0/false/no) starts no loop.
+func rowCounterInstallEnabled() bool {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv("GORTEX_SQLITE_LAZY_INDEXES"))) {
+	case "off", "0", "false", "no":
+		return false
+	}
+	return rowCountersEnabled()
+}
+
+// startRowCounterInstaller installs and seeds the counters beside the checkpoint
+// loop. It keeps looking after it succeeded: a failed read of the counters turns
+// them off until they are checked again. The returned join waits for it after
+// stopCheckpoint closes.
+func (s *Store) startRowCounterInstaller() (join func()) {
+	if s.coreless() || s.stopCheckpoint == nil || s.db == s.writerDB || !rowCounterInstallEnabled() {
+		return func() {}
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		wait := rowCountersInitialDelay
+		for {
+			timer := time.NewTimer(wait)
+			select {
+			case <-s.stopCheckpoint:
+				timer.Stop()
+				return
+			case <-timer.C:
+			}
+			wait = rowCountersPollInterval
+			if s.rowCountersReady.Load() {
+				continue
+			}
+			if err := s.ensureRowCountersUntilStopped(); err != nil {
+				log.Printf("store_sqlite: row counters deferred error=%q next_attempt_in=%s", err, wait)
+			}
+		}
+	}()
+	return func() { <-done }
 }

@@ -48,7 +48,7 @@ func TestDataflowPlaceholderEdgesLeaveWithTheirSite(t *testing.T) {
 				require.NoError(t, db.QueryRowContext(t.Context(), query, args...).Scan(&n))
 				return n
 			}
-			const placeholderSited = `SELECT count(*) FROM edges
+			const placeholderSited = `SELECT count(*) FROM edges_text
 				WHERE file_path = ? AND kind = ?
 				AND from_id >= 'a/unresolved::' AND from_id < 'a/unresolved:;'`
 			kinds := []graph.EdgeKind{graph.EdgeArgOf, graph.EdgeValueFlow}
@@ -77,7 +77,7 @@ func TestDataflowPlaceholderEdgesLeaveWithTheirSite(t *testing.T) {
 					From: "a/unresolved::*.A", To: foreignTarget, Kind: graph.EdgeArgOf,
 					FilePath: fileID, Line: 3,
 				})
-				require.Equal(t, 1, count(`SELECT count(*) FROM edges WHERE file_path = ? AND to_id = ?`, fileID, foreignTarget))
+				require.Equal(t, 1, count(`SELECT count(*) FROM edges_text WHERE file_path = ? AND to_id = ?`, fileID, foreignTarget))
 				_, _, err = mi.UntrackRepoChecked(t.Context(), "a")
 				require.NoError(t, err)
 				require.NotNil(t, g.GetNode(foreignTarget), "the foreign target must survive untrack")
@@ -88,7 +88,7 @@ func TestDataflowPlaceholderEdgesLeaveWithTheirSite(t *testing.T) {
 				assert.Zero(t, count(placeholderSited, fileID, kind), "%s edges outlived their site", kind)
 			}
 			if mode == "untrack" {
-				assert.Zero(t, count(`SELECT count(*) FROM edges WHERE file_path >= 'a/' AND file_path < 'a0'`),
+				assert.Zero(t, count(`SELECT count(*) FROM edges_text WHERE file_path >= 'a/' AND file_path < 'a0'`),
 					"edges sited in a removed repository outlived it")
 			}
 		})

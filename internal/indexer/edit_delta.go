@@ -99,6 +99,10 @@ func (b *SparseGenerationBuilder) buildWorkingTreeLayer(ctx context.Context, req
 	var reenter func(context.Context, bool) (context.Context, error)
 	var leave func()
 	req.PrePublish = func(ctx context.Context, generation int64) error {
+		if watcher, _ := ctx.Value(treeMoveCommitKey{}).(*backgroundLaneYield); watcher != nil &&
+			req.captureControlAbsences != nil {
+			req.captureControlAbsences(ctx)
+		}
 		if req.prePublishBarrier != nil {
 			req.prePublishBarrier()
 		}
@@ -621,6 +625,9 @@ func (b *SparseGenerationBuilder) buildEditDelta(ctx context.Context, req BuildR
 		}
 		report.Work.mark("separate_masks_producers")
 		if req.PrePublish != nil {
+			if req.contentProof.active() && !req.contentProof.isUnbounded() {
+				defer pauseTreeMoveAbort(ctx)()
+			}
 			if err := b.measurePrepublish(&report, func() error {
 				return req.PrePublish(req.contentProof.readSet(ctx, plan.indexed, plan.deleted), generationID)
 			}); err != nil {

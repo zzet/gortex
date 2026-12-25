@@ -135,10 +135,17 @@ func BlobSHA256(data []byte) string {
 // reports, and the caller proves the build's reads of every other path with
 // ConfirmReadsHold.
 func (s *DirtySampler) ConfirmReadSetContent(ctx context.Context, before DirtySnapshot, files, dirs []string, parsed map[string]string) (ReadSetConfirmation, error) {
+	return s.ConfirmReadSetContentWithAbsences(ctx, before, files, dirs, parsed, ReadSetAbsences{})
+}
+
+// ConfirmReadSetContentWithAbsences also checks named controls captured absent
+// before publication. Every claimed directory keeps its ordinary membership
+// fence, and an existing path is never excused by an absence receipt.
+func (s *DirtySampler) ConfirmReadSetContentWithAbsences(ctx context.Context, before DirtySnapshot, files, dirs []string, parsed map[string]string, absences ReadSetAbsences) (ReadSetConfirmation, error) {
 	if parsed == nil {
 		parsed = map[string]string{}
 	}
-	return s.confirmReadSet(ctx, before, files, dirs, parsed)
+	return s.confirmReadSet(ctx, before, files, dirs, parsed, absences)
 }
 
 // ReadAbsent is the content identity a build records for a read that found

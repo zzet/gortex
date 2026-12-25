@@ -9,51 +9,24 @@ import (
 	"github.com/zzet/gortex/internal/graph"
 )
 
-func TestEdgesByKindsUseKindFirstDeleteOnlyForSparseContractKinds(t *testing.T) {
-	tests := []struct {
-		name  string
-		kinds []graph.EdgeKind
-		want  bool
-	}{
-		{name: "matches", kinds: []graph.EdgeKind{graph.EdgeMatches}, want: true},
-		{name: "produces", kinds: []graph.EdgeKind{graph.EdgeProducesTopic}, want: true},
-		{name: "consumes", kinds: []graph.EdgeKind{graph.EdgeConsumesTopic}, want: true},
-		{name: "all-with-duplicate", kinds: []graph.EdgeKind{graph.EdgeMatches, graph.EdgeProducesTopic, graph.EdgeConsumesTopic, graph.EdgeMatches}, want: true},
-		{name: "common", kinds: []graph.EdgeKind{graph.EdgeImports}, want: false},
-		{name: "mixed", kinds: []graph.EdgeKind{graph.EdgeMatches, graph.EdgeImports}, want: false},
-		{name: "empty", kinds: nil, want: false},
-	}
-	for _, tc := range tests {
-		t.Run(tc.name, func(t *testing.T) {
-			if got := edgesByKindsUseKindFirstDelete(tc.kinds); got != tc.want {
-				t.Fatalf("kind-first delete for %v = %v, want %v", tc.kinds, got, tc.want)
-			}
-		})
-	}
-}
-
-func TestSparseEdgeKindDeletePlanUsesKindIndexForBaseAndDerived(t *testing.T) {
+func TestEdgeKindDeletePlanSeeksItsGenerationAndKinds(t *testing.T) {
 	db := openEdgeKindEvictPlanDB(t, true)
 	for _, viewGen := range []int64{0, 7} {
 		t.Run(fmt.Sprintf("generation-%d", viewGen), func(t *testing.T) {
-			plan := edgeKindEvictPlan(t, db, edgesBySparseKindsDeleteQuery,
-				`["matches","provides","consumes"]`, viewGen)
-			if !strings.Contains(plan, "edges_by_kind") {
-				t.Fatalf("sparse delete plan misses kind index:\n%s", plan)
+			plan := edgeKindEvictPlan(t, db, edgesByKindsDeleteQuery, `["matches","provides","consumes"]`, viewGen)
+			if !strings.Contains(plan, "edges_by_kind (view_gen=? AND kind=?)") {
+				t.Fatalf("delete plan misses the kind index:\n%s", plan)
 			}
-			if strings.Contains(plan, "edges_by_generation") {
-				t.Fatalf("sparse delete plan uses broad generation index:\n%s", plan)
-			}
-			if strings.Contains(edgesBySparseKindsDeleteQuery, "INDEXED BY") {
-				t.Fatal("sparse delete hard-codes an optional index")
+			if strings.Contains(edgesByKindsDeleteQuery, "INDEXED BY") {
+				t.Fatal("the delete names an index a bulk window drops")
 			}
 		})
 	}
 }
 
-func TestSparseEdgeKindDeleteWorksWithoutSecondaryIndexes(t *testing.T) {
+func TestEdgeKindDeleteWorksWithoutSecondaryIndexes(t *testing.T) {
 	db := openEdgeKindEvictPlanDB(t, false)
-	res, err := db.Exec(edgesBySparseKindsDeleteQuery, `["matches","provides","consumes"]`, int64(7))
+	res, err := db.Exec(edgesByKindsDeleteQuery, `["matches","provides","consumes"]`, int64(7))
 	if err != nil {
 		t.Fatalf("delete without secondary indexes: %v", err)
 	}
@@ -143,7 +116,7 @@ func openEdgeKindEvictPlanDB(t *testing.T, indexes bool) *sql.DB {
 	}
 	if indexes {
 		for _, stmt := range []string{
-			`CREATE INDEX edges_by_kind ON edges(kind)`,
+			`CREATE INDEX edges_by_kind ON edges(view_gen, kind)`,
 			`CREATE INDEX edges_by_generation ON edges(view_gen)`,
 		} {
 			if _, err := db.Exec(stmt); err != nil {

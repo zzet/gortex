@@ -53,8 +53,9 @@ type capabilityPrior struct {
 	// are compared relative to it, so a save that only moves a method (a line
 	// typed above it) leaves its input, and its rows, as they were.
 	starts map[string]int
-	// hierarchy is the implements/overrides rows recorded at the files,
-	// republished when the save left their hierarchy as it was
+	// hierarchy is the implements/overrides rows recorded at the files and the
+	// overrides rows other files record into them, republished when the save
+	// left their hierarchy as it was
 	// (DerivedInvalidationPlan.HierarchyUnchanged).
 	hierarchy []*graph.Edge
 }
@@ -265,13 +266,20 @@ func captureCapabilityPrior(
 				writes[target] = struct{}{}
 			}
 			for _, edge := range view.inByNode[node.ID] {
-				if edge == nil || edge.Kind != graph.EdgeAccessesField || edge.From == "" {
+				if edge == nil || edge.From == "" || edge.Kind != graph.EdgeAccessesField && edge.Kind != graph.EdgeOverrides {
 					continue
 				}
 				if _, inside := prior.priorIDs[edge.From]; inside {
 					continue
 				}
 				if _, kept := carriedSet[edge]; kept {
+					continue
+				}
+				if edge.Kind == graph.EdgeOverrides {
+					// The eviction takes the row with the method it overrides,
+					// and no pass of this save reads the file that records it.
+					c := *edge
+					prior.hierarchy = append(prior.hierarchy, &c)
 					continue
 				}
 				targets := prior.restoration[edge.From]
@@ -346,15 +354,19 @@ func (p *capabilityPrior) merge(other *capabilityPrior) *capabilityPrior {
 }
 
 // hierarchyNow is the hierarchy rows, each moved by as many lines as the save
-// moved the type or method it belongs to.
+// moved the type or method it belongs to. A row into these files whose method
+// is gone stays away.
 func (p *capabilityPrior) hierarchyNow(g graph.Store) []*graph.Edge {
-	ids := make([]string, 0, len(p.hierarchy))
+	ids := make([]string, 0, 2*len(p.hierarchy))
 	for _, edge := range p.hierarchy {
-		ids = append(ids, edge.From)
+		ids = append(ids, edge.From, edge.To)
 	}
 	nodes := g.GetNodesByIDs(ids)
 	rows := make([]*graph.Edge, 0, len(p.hierarchy))
 	for _, edge := range p.hierarchy {
+		if _, ours := p.priorIDs[edge.To]; ours && (nodes[edge.To] == nil || nodes[edge.From] == nil) {
+			continue
+		}
 		start, known := p.starts[edge.From]
 		if node := nodes[edge.From]; known && node != nil && node.StartLine != start {
 			moved := *edge

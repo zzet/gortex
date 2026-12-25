@@ -83,6 +83,9 @@ type SharedServerConfig struct {
 	Logger            *zap.Logger
 	Version           string
 	MigrationObserver store_sqlite.MigrationObserver
+	// UpgradeContext stops a long store upgrade when it ends; the next open
+	// continues from the same place. Nil never stops one.
+	UpgradeContext context.Context
 	// Set only by the acceptance-tagged per-invocation configurator.
 	sqliteUpgradeOption store_sqlite.Option
 	Embedder            EmbedderRequest
@@ -443,7 +446,8 @@ func NewSharedServer(cfg SharedServerConfig) (*SharedServer, error) {
 
 	// allowRebuild is gated on actually holding the store lock: only then may
 	// the sqlite backend rebuild a supported older schema when necessary.
-	g, backendCleanup, err := openBackendWithUpgradeOption(cfg.Backend, storePath, logger, storeLockHeld, cfg.sqliteUpgradeOption, cfg.MigrationObserver)
+	g, backendCleanup, err := openBackendWithUpgradeOption(cfg.Backend, storePath, logger, storeLockHeld,
+		store_sqlite.WithOptions(cfg.sqliteUpgradeOption, store_sqlite.WithUpgradeContext(cfg.UpgradeContext)), cfg.MigrationObserver)
 	if err != nil {
 		// Backend initialization can fail after the store lock was acquired.
 		return nil, errors.Join(err, s.Close())

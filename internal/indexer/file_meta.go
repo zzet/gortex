@@ -305,6 +305,9 @@ type reparsePendingEnrichmentBatch struct {
 	// npmConsumerFiles are unchanged importers parked by this mutation.
 	npmConsumerFiles []string
 	bindingCallers   []string
+	// exportsChanged records that a module of this mutation exports something
+	// else than before, so its callers' names can bind elsewhere now.
+	exportsChanged bool
 	// methodOwners are the types of other files this mutation gave a method to
 	// or took one from: what they implement is to be inferred again.
 	methodOwners       []string

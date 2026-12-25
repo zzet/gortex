@@ -49,17 +49,18 @@ var (
 const goMethodReceiverCandidatesGlobalSQL = `
 SELECT e.id, MIN(c.id)
 FROM edges AS e INDEXED BY edges_by_kind
-CROSS JOIN nodes AS m ON m.id = e.from_id AND m.view_gen = ?
-LEFT JOIN nodes AS t ON t.id = e.to_id AND t.view_gen = ?
+CROSS JOIN nodes AS m ON m.id = (SELECT text FROM symbol_ids WHERE key = e.from_key) AND m.view_gen = ?
+CROSS JOIN symbol_ids AS target ON target.key = e.to_key
+LEFT JOIN nodes AS t ON t.id = target.text AND t.view_gen = ?
 CROSS JOIN nodes AS c INDEXED BY nodes_go_receiver_type
   ON c.repo_prefix = m.repo_prefix
- AND c.file_dir = e.member_receiver_dir
- AND c.name = e.member_receiver
+ AND c.file_dir = target.receiver_dir
+ AND c.name = target.receiver
  AND c.view_gen = ?
 WHERE e.kind = 'member_of'
   AND e.view_gen = ?
-  AND e.member_receiver IS NOT NULL
-  AND e.member_receiver_dir IS NOT NULL
+  AND target.receiver IS NOT NULL
+  AND target.receiver_dir IS NOT NULL
   AND m.language = 'go'
   AND m.kind = 'method'
   AND (t.id IS NULL OR t.kind NOT IN ('type', 'interface'))
@@ -68,7 +69,7 @@ WHERE e.kind = 'member_of'
   AND c.name <> ''
   AND c.file_path <> ''
 GROUP BY e.id
-HAVING COUNT(*) = 1 AND MIN(c.id) <> e.to_id`
+HAVING COUNT(*) = 1 AND MIN(c.id) <> target.text`
 
 // The scoped sibling starts from nodes_by_file and reaches member_of through
 // edges_by_from. This matters for partial indexing: repeatedly scanning the
@@ -81,33 +82,52 @@ const goMethodReceiverCandidatesForFileSQL = `
 SELECT e.id, MIN(c.id)
 FROM nodes AS m INDEXED BY nodes_by_file
 CROSS JOIN edges AS e INDEXED BY edges_by_from
-  ON e.from_id = m.id
+  ON e.from_key = (SELECT key FROM symbol_ids WHERE text = m.id)
  AND e.kind = 'member_of'
  AND e.view_gen = ?
-LEFT JOIN nodes AS t ON t.id = e.to_id AND t.view_gen = ?
+CROSS JOIN symbol_ids AS target ON target.key = e.to_key
+LEFT JOIN nodes AS t ON t.id = target.text AND t.view_gen = ?
 CROSS JOIN nodes AS c INDEXED BY nodes_go_receiver_type
   ON c.repo_prefix = m.repo_prefix
- AND c.file_dir = e.member_receiver_dir
- AND c.name = e.member_receiver
+ AND c.file_dir = target.receiver_dir
+ AND c.name = target.receiver
  AND c.view_gen = ?
 WHERE m.file_path = ?
   AND m.view_gen = ?
   AND m.language = 'go'
   AND m.kind = 'method'
-  AND e.member_receiver IS NOT NULL
-  AND e.member_receiver_dir IS NOT NULL
+  AND target.receiver IS NOT NULL
+  AND target.receiver_dir IS NOT NULL
   AND (t.id IS NULL OR t.kind NOT IN ('type', 'interface'))
   AND c.language = 'go'
   AND c.kind IN ('type', 'interface')
   AND c.name <> ''
   AND c.file_path <> ''
 GROUP BY e.id
-HAVING COUNT(*) = 1 AND MIN(c.id) <> e.to_id`
+HAVING COUNT(*) = 1 AND MIN(c.id) <> target.text`
 
 const goMethodReceiverCandidateTableSQL = `CREATE TEMP TABLE IF NOT EXISTS go_receiver_rebind_candidates (
     edge_id INTEGER PRIMARY KEY,
     new_to  TEXT NOT NULL
 ) WITHOUT ROWID`
+
+// goMethodReceiverInternSQL and goMethodReceiverRetargetSQL move the candidates to
+// their canonical targets, which are nodes and so never unresolved.
+const (
+	goMethodReceiverInternSQL = `
+INSERT INTO symbol_ids(text)
+SELECT DISTINCT r.new_to FROM temp.go_receiver_rebind_candidates AS r
+WHERE NOT EXISTS (SELECT 1 FROM symbol_ids AS known WHERE known.text = r.new_to)`
+	goMethodReceiverRetargetSQL = `
+UPDATE edges
+SET is_unresolved = 0, to_key = (
+    SELECT known.key
+    FROM temp.go_receiver_rebind_candidates AS r
+    JOIN symbol_ids AS known ON known.text = r.new_to
+    WHERE r.edge_id = edges.id
+)
+WHERE id IN (SELECT edge_id FROM temp.go_receiver_rebind_candidates)`
+)
 
 // RebindGoMethodReceivers repairs phantom Go receiver targets entirely inside
 // SQLite. filePath="" covers the whole graph; a non-empty path limits the
@@ -184,6 +204,9 @@ func (s *Store) RebindGoMethodReceivers(filePath string) (changed int, err error
 			return 0, fmt.Errorf("sqlite receiver rebind invalidate analysis: %w", err)
 		}
 	}
+	if _, err = tx.ExecContext(ctx, goMethodReceiverInternSQL); err != nil {
+		return 0, fmt.Errorf("sqlite receiver rebind add targets: %w", err)
+	}
 
 	// ReindexEdges deletes an old identity and INSERT OR IGNOREs the new one.
 	// If that new identity already exists, its row/payload survives and the old
@@ -198,10 +221,10 @@ WHERE id IN (
         SELECT 1
         FROM edges AS existing
         WHERE existing.id <> old.id
-          AND existing.from_id = old.from_id
-          AND existing.to_id = r.new_to
+          AND existing.from_key = old.from_key
+          AND existing.to_key = (SELECT key FROM symbol_ids WHERE text = r.new_to)
           AND existing.kind = old.kind
-          AND existing.file_path = old.file_path
+          AND existing.file_key = old.file_key
           AND existing.line = old.line
           AND existing.view_gen = old.view_gen
     )
@@ -219,7 +242,7 @@ WHERE id IN (
     FROM (
         SELECT old.id AS edge_id,
                ROW_NUMBER() OVER (
-                   PARTITION BY old.from_id, r.new_to, old.kind, old.file_path, old.line
+                   PARTITION BY old.from_key, r.new_to, old.kind, old.file_key, old.line
                    ORDER BY old.id
                ) AS duplicate_rank
         FROM edges AS old
@@ -230,14 +253,7 @@ WHERE id IN (
 		return 0, fmt.Errorf("sqlite receiver rebind deduplicate canonical keys: %w", err)
 	}
 
-	if _, err = countEdgeWrite(tx.ExecContext(ctx, `
-UPDATE edges
-SET to_id = (
-    SELECT r.new_to
-    FROM temp.go_receiver_rebind_candidates AS r
-    WHERE r.edge_id = edges.id
-)
-WHERE id IN (SELECT edge_id FROM temp.go_receiver_rebind_candidates)`)); err != nil {
+	if _, err = countEdgeWrite(tx.ExecContext(ctx, goMethodReceiverRetargetSQL)); err != nil {
 		return 0, fmt.Errorf("sqlite receiver rebind update targets: %w", err)
 	}
 	if err = tx.Commit(); err != nil {

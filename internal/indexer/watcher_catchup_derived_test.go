@@ -4,6 +4,7 @@ package indexer
 
 import (
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"sort"
@@ -182,9 +183,10 @@ func TestDerivedRowsSurviveJoinedSaves(t *testing.T) {
 	// Passed by name, handle is also a plain read on the registration's line.
 	byName := strings.Replace(derivedRowsBox, "fn := handle\n	register(fn)", "register(handle)", 1)
 	require.NotEqual(t, derivedRowsBox, byName)
-	type save struct{ name, content string }
+	type save struct{ name, content string } // empty content deletes the file
 	for name, tc := range map[string]struct {
-		box   string // box.go before the saves, derivedRowsBox if empty
+		box   string            // box.go before the saves, derivedRowsBox if empty
+		more  map[string]string // files beside the sample
 		saves []save
 		retry func(*Indexer)
 	}{
@@ -221,7 +223,12 @@ func Wire() {
 }
 `}}},
 		"second undoes the first": {saves: []save{{"box.go", "package sample\n\ntype Box struct{ n int }\n"}, {"box.go", derivedRowsBox}}},
-		"one save":                {saves: []save{{"box.go", comment(1)}}},
+		// The row read before the type's save says that it implements Shape.
+		"a type saved, then its method's file deleted": {more: map[string]string{
+			"crate.go":      "package sample\n\ntype Crate struct{}\n\nfunc Crates() any { return nil }\n",
+			"crate_area.go": "package sample\n\nfunc (Crate) Area() int { return 3 }\n",
+		}, saves: []save{{"crate.go", "package sample\n\ntype Crate struct{}\n\nfunc Crates() any { return Crate{} }\n"}, {"crate_area.go", ""}}},
+		"one save": {saves: []save{{"box.go", comment(1)}}},
 		"a retry joins": {saves: []save{{"box.go", comment(1)}}, retry: func(idx *Indexer) {
 			idx.recordPendingResolutionRetry([]string{"repo/box.go"}, false, DerivedInvalidationPlan{Files: []string{"repo/box.go"}})
 		}},
@@ -240,6 +247,7 @@ func Wire() {
 			if tc.box != "" {
 				files["box.go"] = tc.box
 			}
+			maps.Copy(files, tc.more)
 			f := newCatchupCarryFixture(t, files)
 			before := allEdges(f.store)
 			for _, kind := range []graph.EdgeKind{graph.EdgeAccessesField, graph.EdgeReadsEnv, graph.EdgeExecutesProcess, graph.EdgeImplements, graph.EdgeOverrides} {
@@ -248,16 +256,24 @@ func Wire() {
 			if tc.box == "" {
 				require.Contains(t, fmt.Sprint(before), "callback_registration")
 			}
+			if tc.more != nil {
+				require.Contains(t, fmt.Sprint(before), "::Crate -implements-> ")
+			}
 
 			for _, s := range tc.saves {
 				files[s.name] = s.content
-				if tc.retry == nil {
+				if tc.retry == nil && s.content != "" {
 					f.park(t, s.name, s.content)
 					continue
 				}
-				tc.retry(f.idx)
 				path := filepath.Join(f.root, s.name)
-				require.NoError(t, os.WriteFile(path, []byte(s.content), 0600))
+				if s.content == "" {
+					delete(files, s.name)
+					require.NoError(t, os.Remove(path))
+				} else {
+					tc.retry(f.idx)
+					require.NoError(t, os.WriteFile(path, []byte(s.content), 0600))
+				}
 				_, err := f.mi.incrementalReindexRepoRawMode("repo", []string{path}, f.watcher.pointRelationsMode(path, 0, nil))
 				require.NoError(t, err)
 			}

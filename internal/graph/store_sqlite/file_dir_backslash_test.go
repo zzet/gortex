@@ -65,7 +65,7 @@ func TestGeneratedDirColumnsNormalizeNativeSeparators(t *testing.T) {
 	}
 	for _, sh := range edgeShapes {
 		var dir sql.NullString
-		if err := s.db.QueryRow(`SELECT member_receiver_dir FROM edges WHERE to_id = ?`, sh.toID).Scan(&dir); err != nil {
+		if err := s.db.QueryRow(`SELECT receiver_dir FROM symbol_ids WHERE text = ?`, sh.toID).Scan(&dir); err != nil {
 			t.Fatalf("read member_receiver_dir for %q: %v", sh.toID, err)
 		}
 		if !dir.Valid || dir.String != sh.wantDir {
@@ -152,8 +152,10 @@ func TestSchemaMigrationNormalizesDirColumnSeparators(t *testing.T) {
 	if _, err := raw.Exec(schemaSQL); err != nil {
 		t.Fatalf("create base schema: %v", err)
 	}
+	useTextEdges(t, raw)
 	for _, ddl := range []string{
 		`ALTER TABLE nodes ADD COLUMN ` + staleFileDirColumnDDL,
+		`ALTER TABLE edges DROP COLUMN member_receiver_dir`,
 		`ALTER TABLE edges ADD COLUMN ` + staleMemberReceiverDirColumnDDL,
 		`CREATE INDEX nodes_go_receiver_type ON nodes(repo_prefix, file_dir, name, id) WHERE language = 'go' AND kind IN ('type', 'interface') AND name <> '' AND file_path <> ''`,
 	} {
@@ -187,11 +189,11 @@ func TestSchemaMigrationNormalizesDirColumnSeparators(t *testing.T) {
 	if dir != "repo/pkg" {
 		t.Errorf("migrated file_dir = %q, want %q", dir, "repo/pkg")
 	}
-	if err := s.db.QueryRow(`SELECT member_receiver_dir FROM edges WHERE to_id = 'repo/pkg\types.go::T'`).Scan(&dir); err != nil {
-		t.Fatalf("read migrated member_receiver_dir: %v", err)
+	if err := s.db.QueryRow(`SELECT receiver_dir FROM symbol_ids WHERE text = 'repo/pkg\types.go::T'`).Scan(&dir); err != nil {
+		t.Fatalf("read migrated receiver_dir: %v", err)
 	}
 	if dir != "repo/pkg" {
-		t.Errorf("migrated member_receiver_dir = %q, want %q", dir, "repo/pkg")
+		t.Errorf("migrated receiver_dir = %q, want %q", dir, "repo/pkg")
 	}
 	var count int
 	if err := s.db.QueryRow(`SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = 'nodes_go_receiver_type'`).Scan(&count); err != nil || count != 1 {

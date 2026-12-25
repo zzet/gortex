@@ -89,7 +89,7 @@ type UnresolvedEdgeScan struct {
 	// ScopeAnchors carries the scoped pass's repo prefixes. Consumed by
 	// SkipTerminal (a stamped edge anchored to a scope repo in either
 	// endpoint is still returned) and by ScopeFilter below. Membership is
-	// tested against the from_repo / to_repo_unresolved generated columns —
+	// tested against the repo / unresolved_repo generated columns —
 	// SQLite-side mirrors of graph.RepoPrefixOfID / UnresolvedRepoPrefix —
 	// with NULL always passing through (fail-open), so the consumer's exact
 	// in-memory filters remain the semantic authority.

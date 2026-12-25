@@ -65,8 +65,8 @@ func TestUnresolvedEdgePagesStableHighWaterAndBounds(t *testing.T) {
 		t.Fatalf("PendingBefore = %d, want -1 (not pre-counted)", scan.PendingBefore)
 	}
 	for label, plan := range map[string]string{
-		"high_water": queryPlan(t, store, `SELECT id FROM edges INDEXED BY edges_by_unresolved WHERE `+unresolvedEdgePredicate+` ORDER BY id DESC LIMIT 1`),
-		"page":       queryPlan(t, store, `SELECT id FROM edges WHERE id > ? AND id <= ? AND `+unresolvedEdgePredicate+` ORDER BY id LIMIT ?`, 0, scan.HighWaterID, 2),
+		"high_water": queryPlan(t, store, unresolvedWaterMarkSQL("DESC"), baseViewGeneration),
+		"page":       queryPlan(t, store, unresolvedEdgePageSQL(""), baseViewGeneration, 0, scan.HighWaterID, 2),
 	} {
 		plan = strings.ToLower(plan)
 		if !strings.Contains(plan, "edges_by_unresolved") || strings.Contains(plan, "scan edges") {

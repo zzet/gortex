@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -30,16 +31,24 @@ func TestUpgradeKillPointSeamsFireInOrder(t *testing.T) {
 	var points []string
 	s, err := Open(path, WithRebuild(), WithUpgradeBackup(), withDiskAvail(fixedDiskAvail(1<<50)),
 		withUpgradeHook(func(point upgradePoint, version int) {
-			points = append(points, fmt.Sprintf("%s@%d", point, version))
+			at := fmt.Sprintf("%s@%d", point, version)
+			if strings.HasPrefix(at, "convert_") {
+				at = fmt.Sprintf("convert@%d", version)
+				if points[len(points)-1] == at {
+					return
+				}
+			}
+			points = append(points, at)
 		}))
 	require.NoError(t, err)
 	require.NoError(t, s.Close())
 
 	want := []string{fmt.Sprintf("%s@40", upgradeBackupCopied)}
-	for v := 41; v <= currentSchemaVersion; v++ {
+	for v := 41; v < generationRowsTogetherSchemaVersion; v++ {
 		want = append(want, fmt.Sprintf("%s@%d", upgradeInStep, v))
 	}
-	want = append(want,
+	want = append(want, // one conversion does the work of the last two steps
+		fmt.Sprintf("convert@%d", edgeTextsOnceSchemaVersion), fmt.Sprintf("%s@%d", upgradeInStep, edgeTextsOnceSchemaVersion),
 		fmt.Sprintf("%s@%d", upgradeIndexRecreation, currentSchemaVersion),
 		fmt.Sprintf("%s@%d", upgradeBeforeStamp, currentSchemaVersion))
 	require.Equal(t, want, points)
@@ -65,10 +74,15 @@ const (
 	upgradeKillReadyLine    = "UPGRADE-KILL-POINT"
 )
 
+// upgradeConversionChunkRows splits even the small fixtures into several
+// chunks of each table.
+const upgradeConversionChunkRows = 1000
+
 // upgradeDaemonOptions are the options the daemon opens its store with,
 // minus the volume probe: the crash tests are about recovery, not space.
 func upgradeDaemonOptions(extra ...Option) []Option {
-	return append([]Option{WithRebuild(), WithUpgradeBackup(), withDiskAvail(fixedDiskAvail(1 << 50))}, extra...)
+	return append([]Option{WithRebuild(), WithUpgradeBackup(), withDiskAvail(fixedDiskAvail(1 << 50)),
+		withConversionChunkRows(upgradeConversionChunkRows)}, extra...)
 }
 
 // TestHelperUpgradeKillChild is the helper process: it upgrades the store
@@ -109,6 +123,9 @@ type upgradeKillPoint struct {
 // during index recreation and just before the stamp.
 func upgradeKillPoints(stored int) []upgradeKillPoint {
 	pending := pendingBetween(stored, currentSchemaVersion, schemaMigrations)
+	pending = slices.DeleteFunc(pending, func(m schemaMigration) bool {
+		return m.convertsGraph && m.version < currentSchemaVersion // the last such step converts for all of them
+	})
 	if len(pending) == 0 {
 		return nil
 	}
@@ -128,6 +145,25 @@ func upgradeKillPoints(stored int) []upgradeKillPoint {
 	return append(points,
 		upgradeKillPoint{upgradeIndexRecreation, currentSchemaVersion, "index_recreation"},
 		upgradeKillPoint{upgradeBeforeStamp, currentSchemaVersion, "before_stamp"})
+}
+
+// conversionKillPoints is one kill in every phase of a graph conversion from
+// stored and on both sides of every change of phase.
+func conversionKillPoints(stored int) []upgradeKillPoint {
+	points := []upgradeKillPoint{{convertBegun, currentSchemaVersion, "convert_begun"},
+		{convertOldIndexDropped, currentSchemaVersion, "convert_dropping"}}
+	tables := []string{"nodes", "edges"}
+	if stored >= generationRowsTogetherSchemaVersion {
+		tables = tables[1:] // its nodes need no conversion
+	}
+	for _, table := range tables {
+		points = append(points,
+			upgradeKillPoint{convertInChunkPoint(table), currentSchemaVersion, "convert_in_" + table + "_chunk"},
+			upgradeKillPoint{convertChunkPoint(table), currentSchemaVersion, "convert_" + table + "_chunk"},
+			upgradeKillPoint{convertCheckedPoint(table), currentSchemaVersion, "convert_" + table + "_checked"},
+			upgradeKillPoint{convertSwappedPoint(table), currentSchemaVersion, "convert_" + table + "_swapped"})
+	}
+	return append(points, upgradeKillPoint{convertIndexBuilt, currentSchemaVersion, "convert_indexing"})
 }
 
 // upgradeOutcome is what an upgraded store must agree on with an
@@ -154,7 +190,7 @@ func readUpgradeOutcome(t testing.TB, path string) upgradeOutcome {
 	h := sha256.New()
 	for _, q := range []string{
 		`SELECT id, view_gen, kind FROM nodes ORDER BY id, view_gen`,
-		`SELECT from_id, to_id, kind, view_gen, file_path, line FROM edges ORDER BY from_id, to_id, kind, view_gen, file_path, line`,
+		`SELECT from_id, to_id, kind, view_gen, file_path, line FROM ` + edgeTextSource(t, db) + ` ORDER BY from_id, to_id, kind, view_gen, file_path, line`,
 	} {
 		digestRows(t, db, q, h)
 	}
@@ -302,7 +338,16 @@ func upgradeSources(t *testing.T, scale upgradeFixtureScale) []upgradeKillSource
 // The kill-point matrix runs on tenth-scale fixtures unless a deep run asks
 // for gortex scale: every kill point still interrupts a real upgrade.
 func TestUpgradeKillPointsRecoverEveryFixture(t *testing.T) {
-	for _, source := range upgradeSources(t, upgradeSourceScale(testenv.Deep(t))) {
+	sources := upgradeSources(t, upgradeSourceScale(testenv.Deep(t)))
+	// The conversion does the same from every fixture; its own kill points run
+	// on the newest one that still needs it.
+	converts := ""
+	for _, source := range sources {
+		if source.version < currentSchemaVersion {
+			converts = source.name
+		}
+	}
+	for _, source := range sources {
 		t.Run(source.name, func(t *testing.T) {
 			before := readUpgradeOutcome(t, source.path)
 			points := upgradeKillPoints(source.version)
@@ -354,6 +399,9 @@ func TestUpgradeKillPointsRecoverEveryFixture(t *testing.T) {
 				})
 			}
 
+			if source.name == converts {
+				points = append(points, conversionKillPoints(source.version)...)
+			}
 			for _, kp := range points {
 				t.Run(kp.label, func(t *testing.T) {
 					store := copyUpgradeStore(t, source.path, t.TempDir())
@@ -361,7 +409,7 @@ func TestUpgradeKillPointsRecoverEveryFixture(t *testing.T) {
 
 					probe, err := probeStoreSchema(store)
 					require.NoError(t, err)
-					require.Equal(t, source.version, probe.stored, "a kill before the stamp leaves the old version")
+					require.Equal(t, source.version, probe.from(), "a kill before the stamp leaves the upgrade pending")
 
 					s, err := Open(store, upgradeDaemonOptions()...)
 					require.NoError(t, err, "the restart completes the upgrade")
