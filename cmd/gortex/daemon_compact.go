@@ -18,6 +18,18 @@ import (
 	"github.com/zzet/gortex/internal/viewmetrics"
 )
 
+// Guarded store compaction at daemon boot.
+//
+// Migrations, orphan-repo purges and resolver cleanups return pages to
+// SQLite's freelist. One live store held 4.4 GB of free pages in a 6.8 GB
+// file. New writes can reuse those pages, so compaction is about returning
+// disk space to the filesystem, not correctness.
+//
+// Incremental stores reclaim space in bounded slices. The trigger for a
+// full VACUUM on legacy stores is deliberately conservative: the freelist
+// must be large both in bytes and as a fraction of the file, and the
+// filesystem must have room for VACUUM's temporary copy.
+
 // storeCompactor is the optional store capability the boot-time compaction
 // probes for. It is a type assertion rather than a method on graph.Store so
 // that stores with nothing to reclaim — the indexer's in-process staging
