@@ -440,6 +440,60 @@ func applyReuseResolutionTag(e *graph.Edge, res string) {
 //
 // external:: edges are neither reused nor skipped here: they are not
 // IsUnresolvedTarget, so the resolver already leaves them alone.
+type confirmedCallSite struct {
+	from string
+	line int
+}
+
+// isSemanticConfirmedCall reports an EdgeCalls edge that a semantic provider
+// confirmed or added.
+func isSemanticConfirmedCall(e *graph.Edge) bool {
+	if e == nil || e.Kind != graph.EdgeCalls {
+		return false
+	}
+	if e.Origin == graph.OriginLSPResolved || e.Origin == graph.OriginLSPDispatch {
+		return true
+	}
+	return stringMeta(e.Meta, "semantic_source") != ""
+}
+
+// confirmedCallSites collects the (from, line) sites where outByNode holds at
+// least one semantic-confirmed EdgeCalls edge.
+func confirmedCallSites(nodes []*graph.Node, outByNode map[string][]*graph.Edge) map[confirmedCallSite]struct{} {
+	var sites map[confirmedCallSite]struct{}
+	for _, n := range nodes {
+		if n == nil {
+			continue
+		}
+		for _, e := range outByNode[n.ID] {
+			if e != nil && e.Line > 0 && isSemanticConfirmedCall(e) {
+				if sites == nil {
+					sites = make(map[confirmedCallSite]struct{})
+				}
+				sites[confirmedCallSite{from: e.From, line: e.Line}] = struct{}{}
+			}
+		}
+	}
+	return sites
+}
+
+// isShadowedOverrideDispatchFanout reports an unconfirmed override-dispatch
+// fan-out edge (PHP/Java Meta["dispatch"] == "override") at a call site where
+// a semantic provider confirmed the target. Both lsp/provider.go and tstypes
+// confirm the declared target in place (or add it) and leave the sibling
+// fan-out edges at their heuristic tier; those siblings must not poison reuse
+// or prior-binding carry of the confirmed target at the same site.
+func isShadowedOverrideDispatchFanout(e *graph.Edge, confirmed map[confirmedCallSite]struct{}) bool {
+	if len(confirmed) == 0 || e == nil || e.Kind != graph.EdgeCalls || e.Line <= 0 || e.Meta == nil {
+		return false
+	}
+	if e.Meta["dispatch"] != "override" || isSemanticConfirmedCall(e) {
+		return false
+	}
+	_, ok := confirmed[confirmedCallSite{from: e.From, line: e.Line}]
+	return ok
+}
+
 func captureIncrementalState(g graph.Store, graphPath string) (reuse map[reuseKey]*reuseVal, priorUnresolved []*graph.Edge, vis csharpVisibilityStamp) {
 	reuse = map[reuseKey]*reuseVal{}
 	nodes := g.GetFileNodes(graphPath)
@@ -451,6 +505,7 @@ func captureIncrementalState(g graph.Store, graphPath string) (reuse map[reuseKe
 		}
 	}
 	byNode := graph.OutEdgesForNodes(g, ids)
+	confirmed := confirmedCallSites(nodes, byNode)
 	// Resolve every reusable target in one bounded lookup. The old point lookup
 	// below made this path one SQLite query per resolved reference in the edited
 	// file, which dominates warm/partial saves for generated or call-heavy code.
@@ -460,7 +515,7 @@ func captureIncrementalState(g graph.Store, graphPath string) (reuse map[reuseKe
 			continue
 		}
 		for _, e := range byNode[n.ID] {
-			if reuseKeyClaimant(e) {
+			if reuseKeyClaimant(e) && !isShadowedOverrideDispatchFanout(e, confirmed) {
 				targetIDSet[e.To] = struct{}{}
 			}
 		}
@@ -487,7 +542,7 @@ func captureIncrementalState(g graph.Store, graphPath string) (reuse map[reuseKe
 				poisonUnresolvedJSReuseEdge(reuse, e)
 				continue
 			}
-			if !reuseKeyClaimant(e) {
+			if !reuseKeyClaimant(e) || isShadowedOverrideDispatchFanout(e, confirmed) {
 				continue
 			}
 			tgt := targets[e.To]

@@ -705,11 +705,15 @@ type Indexer struct {
 	// two claims distinct. A fresh Indexer per daemon run starts it false.
 	reparsedThisRun atomic.Bool
 
-	// forcedReparse names the files (absolute, cleaned) a per-save batch must
-	// re-derive from source even when their bytes are unchanged: the
-	// surviving importers of a deleted file (deletion_importers.go). Set and
-	// cleared by reindexIncrementalFilesBatched, under the repository lane.
+	// forcedReparse names the files (absolute, cleaned) a batch must re-derive
+	// from source while dropping their prior resolution snapshot (extractor
+	// restatements and per-file delta dependents).
 	forcedReparse map[string]struct{}
+	// deletionImporters maps the surviving importers (absolute, cleaned) of a
+	// batch's deleted files to the reuse keys claimed by their prior edges into
+	// those deleted files (deletion_importers.go). Set and cleared by
+	// reindexIncrementalFilesBatched, under the repository lane.
+	deletionImporters map[string]map[reuseKey]struct{}
 	// cloneRecompute names the graph paths whose clone rows a per-file delta
 	// recomputes rather than carries, and cloneChangedBodies collects the
 	// graph paths holding a changed body (clone_carry.go).
@@ -6208,6 +6212,10 @@ func (idx *Indexer) indexFile(
 	}
 	if idx.forceReparseDropsResolutions(absPath) {
 		reuseIdx, priorUnresolved = nil, nil
+	} else if idx.isDeletionImporter(absPath) {
+		idx.poisonDeletionImporterReuse(absPath, reuseIdx)
+		pruneBuiltinReuse(reuseIdx)
+		priorUnresolved = nil
 	}
 
 	// We hold a usable result: evict the old state now, then add the

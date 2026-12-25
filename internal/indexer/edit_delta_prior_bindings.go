@@ -106,6 +106,10 @@ func stagePriorBindings(g graph.Store, stages []*incrementalBatchStage, view inc
 		prior := make(map[refKey][]priorRef)
 		var exactPoisoned map[refKey]bool
 		var targetIDs []string
+		confirmed := confirmedCallSites(stage.priorNodes, view.outByNode)
+		linesMayShift := len(stage.deletedReuseKeys) > 0 &&
+			(stage.storedGraph.semantic == "" || stage.probe.fingerprints.semantic != stage.storedGraph.semantic ||
+				stage.storedGraph.metadata == "" || stage.probe.fingerprints.metadata != stage.storedGraph.metadata)
 		for _, node := range stage.priorNodes {
 			if node == nil || node.ID == "" {
 				continue
@@ -124,7 +128,8 @@ func stagePriorBindings(g graph.Store, stages []*incrementalBatchStage, view inc
 				if _, ok := priorBindingKinds[edge.Kind]; !ok {
 					continue
 				}
-				if edge.To == "" || graph.IsUnresolvedTarget(edge.To) || graph.IsStub(edge.To) || rustImportedCall(edge) {
+				if edge.To == "" || graph.IsUnresolvedTarget(edge.To) || graph.IsStub(edge.To) ||
+					rustImportedCall(edge) || isShadowedOverrideDispatchFanout(edge, confirmed) {
 					continue
 				}
 				// Prior lexical shadows, module shadows, and local require() bindings
@@ -217,6 +222,18 @@ func stagePriorBindings(g graph.Store, stages []*incrementalBatchStage, view inc
 				target := targets[candidate.target]
 				if target == nil || target.Name != name || otherGoForm(edge, target) {
 					continue
+				}
+				if linesMayShift {
+					dk := reuseKey{
+						from:      edge.From,
+						kind:      edge.Kind,
+						recv:      recv,
+						qualifier: qualifier.reuseKey(),
+						name:      reuseTargetName(candidate.edge, target),
+					}
+					if _, deleted := stage.deletedReuseKeys[dk]; deleted {
+						continue
+					}
 				}
 				if _, inReparsed := reparsed[target.FilePath]; inReparsed {
 					if _, survives := surviving[target.ID]; !survives {

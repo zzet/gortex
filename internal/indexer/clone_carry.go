@@ -55,7 +55,8 @@ func (idx *Indexer) carryCloneRowsOfUnchangedBodies(stages []*incrementalBatchSt
 		if _, recompute := idx.cloneRecompute[stage.graphPath]; recompute {
 			continue
 		}
-		if idx.forceReparseDropsResolutions(stage.absPath) {
+		if idx.forceReparseDropsResolutions(stage.absPath) ||
+			(idx.isDeletionImporter(stage.absPath) && stage.storedGraph.semantic != "" && stage.probe.fingerprints.semantic == stage.storedGraph.semantic) {
 			for _, prior := range stage.priorNodes {
 				if prior != nil {
 					unchangedFile[prior.ID] = true

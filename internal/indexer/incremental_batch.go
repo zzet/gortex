@@ -56,6 +56,7 @@ type incrementalBatchStage struct {
 	priorRawEdgesCompleted bool
 	edgeRefreshes          []graph.EdgeReindex
 	abSnap                 *affectedBySnapshot
+	deletedReuseKeys       map[reuseKey]struct{}
 	reuse                  map[reuseKey]*reuseVal
 	priorPending           []*graph.Edge
 	bytes                  int64
@@ -208,25 +209,35 @@ func (idx *Indexer) reindexIncrementalFilesBatched(
 	var invalidation DerivedInvalidationPlan
 	// The surviving importers of a deleted file are re-derived from source in
 	// this batch (deletion_importers.go), read before the eviction removes
-	// the in-edges that name them.
-	if importers := idx.deletionImporterFiles(deletedFiles); len(importers) > 0 {
+	// the in-edges that name them. Only reuse keys claimed by edges into the
+	// deleted files are poisoned; unrelated confirmed links survive.
+	if importers, deletedKeys := idx.deletionImporterFiles(deletedFiles); len(importers) > 0 {
 		staleFiles = appendUniqueSorted(append([]string(nil), staleFiles...), importers...)
-		// A caller may already force files of its own (the per-file delta
-		// forces its change set); the importers join them for this batch.
-		prior := idx.forcedReparse
-		forced := make(map[string]struct{}, len(prior)+len(importers))
-		for path := range prior {
-			forced[path] = struct{}{}
+		priorImporters := idx.deletionImporters
+		merged := make(map[string]map[reuseKey]struct{}, len(priorImporters)+len(deletedKeys))
+		for path, keys := range priorImporters {
+			cp := make(map[reuseKey]struct{}, len(keys))
+			for k := range keys {
+				cp[k] = struct{}{}
+			}
+			merged[path] = cp
 		}
-		for _, path := range importers {
-			forced[path] = struct{}{}
+		for path, keys := range deletedKeys {
+			dst := merged[path]
+			if dst == nil {
+				dst = make(map[reuseKey]struct{}, len(keys))
+				merged[path] = dst
+			}
+			for k := range keys {
+				dst[k] = struct{}{}
+			}
 		}
-		idx.forcedReparse = forced
+		idx.deletionImporters = merged
 		idx.passMustRead = make(map[string]struct{}, len(importers))
 		for _, path := range importers {
 			idx.passMustRead[path] = struct{}{}
 		}
-		defer func() { idx.forcedReparse, idx.passMustRead = prior, nil }()
+		defer func() { idx.deletionImporters, idx.passMustRead = priorImporters, nil }()
 	}
 	// A reference recorded in a file this batch re-derives from source is not
 	// parked by the deletion: the reparse re-emits it from the extractor, and
@@ -533,7 +544,8 @@ func (idx *Indexer) reindexIncrementalChunk(
 			probe.fingerprints.semantic == storedGraph.semantic &&
 			probe.fingerprints.metadata == storedGraph.metadata &&
 			unchangedProbeContractInputs(priorNodes, probe)
-		if idx.contractCoreInputs == nil && forced && inert && idx.inertReparsed != nil && !idx.forceReparseDropsResolutions(filePath) {
+		if idx.contractCoreInputs == nil && forced && inert && idx.inertReparsed != nil &&
+			!idx.forceReparseDropsResolutions(filePath) && !idx.isDeletionImporter(filePath) {
 			// The delta's change set is re-derived whatever its
 			// fingerprints say; an inert one has its prior rows restated
 			// after the passes (edit_delta.go).
@@ -622,7 +634,8 @@ func (idx *Indexer) reindexIncrementalChunk(
 			legacyIDs: legacyIDs, legacyPath: legacyPath,
 			src: prepared.src, result: prepared.result, prepared: prepared, priorNodes: priorNodes,
 			storedGraph: storedGraph, storedDerived: storedDerived, probe: probe,
-			resolutionStale: resolutionStale,
+			resolutionStale:  resolutionStale,
+			deletedReuseKeys: idx.deletedImporterReuseKeys(filePath),
 			metadataOnly: !resolutionStale && !forced && storedGraph.semantic != "" &&
 				probe.fingerprints.semantic == storedGraph.semantic &&
 				unchangedProbeContractInputs(priorNodes, probe),
@@ -1029,8 +1042,16 @@ func (idx *Indexer) commitIncrementalStages(
 			if idx.forceReparseDropsResolutions(stage.absPath) {
 				stage.reuse, stage.priorPending = nil, nil
 			} else {
-				// A per-file delta's change set (reparseKeepingResolutions).
+				if idx.isDeletionImporter(stage.absPath) {
+					idx.poisonDeletionImporterReuse(stage.absPath, stage.reuse)
+					stage.priorPending = nil
+				}
+				// A per-file delta's stages keep confirmation provenance;
+				// ordinary watch saves strip it like the non-forced path below.
 				pruneBuiltinReuse(stage.reuse)
+				if !idx.keepsReparseResolutions(stage.absPath) && idx.inertReparsed == nil {
+					stripReuseSemanticMeta(stage.reuse)
+				}
 			}
 			stage.metadataOnly = false
 		} else {
@@ -1340,6 +1361,7 @@ func captureIncrementalStateFromView(
 ) (map[reuseKey]*reuseVal, []*graph.Edge) {
 	reuse := make(map[reuseKey]*reuseVal)
 	var priorPending []*graph.Edge
+	confirmed := confirmedCallSites(nodes, outByNode)
 	for _, node := range nodes {
 		if node == nil {
 			continue
@@ -1354,7 +1376,7 @@ func captureIncrementalStateFromView(
 				poisonUnresolvedJSReuseEdge(reuse, edge)
 				continue
 			}
-			if !reuseKeyClaimant(edge) {
+			if !reuseKeyClaimant(edge) || isShadowedOverrideDispatchFanout(edge, confirmed) {
 				continue
 			}
 			target := nodesByID[edge.To]
