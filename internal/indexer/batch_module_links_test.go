@@ -16,6 +16,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/zap"
+	"go.uber.org/zap/zaptest/observer"
 
 	"github.com/zzet/gortex/internal/config"
 	"github.com/zzet/gortex/internal/graph"
@@ -186,6 +187,62 @@ func TestBatchStartLinksModulesOfEveryPackageFile(t *testing.T) {
 		next.ResetBatch()
 	})
 
+	checkReadFailure := func(t *testing.T, store *store_sqlite.Store, restart *MultiIndexer, entry config.RepoEntry, manifest string, cause error) {
+		t.Helper()
+		core, logs := observer.New(zap.WarnLevel)
+		restart.logger = zap.New(core)
+		restart.BeginParallelBatch()
+		defer restart.ResetBatch()
+		result, err := restart.ReconcileRepoCtx(ctx, entry, store.LoadFileMtimes(entry.Name))
+		require.NoError(t, err)
+		require.NotNil(t, restart.GetIndexer(entry.Name))
+		assert.False(t, result.FullRetrack)
+		assert.Zero(t, result.StaleFileCount)
+		assert.Zero(t, result.DeletedFileCount)
+		assert.Empty(t, result.FailedFiles)
+		assert.Empty(t, result.RearmedDeferredPasses)
+
+		warnings := logs.FilterMessageSnippet("module links").All()
+		require.Len(t, warnings, 1)
+		fields := warnings[0].ContextMap()
+		assert.Equal(t, entry.Name, fields["repo"])
+		assert.Contains(t, fields["error"], manifest)
+		assert.Contains(t, fields["error"], cause.Error())
+
+		restart.RunDeferredPassesAllResult(ctx)
+		durable, err := store_sqlite.ReadRepoWorkOutstanding(store.Path())
+		require.NoError(t, err)
+		row, ok := graph.FindRepoWork(durable[entry.Name], graph.RepoWorkDeferredPasses)
+		require.True(t, ok && row.HasPass(graph.DeferredPassModules))
+		assert.Empty(t, batchModuleLinks(store, entry.Name), "failed recovery published partial links")
+	}
+
+	t.Run("permission denied", func(t *testing.T) {
+		node := entries[0]
+		interrupted := stopBeforeModules(t, node)
+		path := filepath.Join(node.Path, "package.json")
+		restore := denyFileRead(t, path)
+		_, readErr := os.ReadFile(path)
+		if readErr == nil {
+			t.Skip("process can still read the restricted manifest")
+		}
+		for range 2 {
+			checkReadFailure(t, interrupted, batchModuleIndexer(t, interrupted, node), node, "package.json", readErr)
+		}
+		restore()
+
+		next := batchModuleIndexer(t, interrupted, node)
+		next.BeginParallelBatch()
+		_, err := next.ReconcileRepoCtx(ctx, node, interrupted.LoadFileMtimes(node.Name))
+		require.NoError(t, err)
+		require.NotNil(t, next.GetIndexer(node.Name))
+		next.ResetBatch()
+		assert.Equal(t, want[node.Name], batchModuleLinks(interrupted, node.Name))
+		_, pending := graph.FindRepoWork(interrupted.RepoWork(node.Name), graph.RepoWorkDeferredPasses)
+		assert.False(t, pending)
+		checkUnchangedModuleStart(t, interrupted, []config.RepoEntry{node}, want)
+	})
+
 	t.Run("late manifest read failure", func(t *testing.T) {
 		node := config.RepoEntry{Name: "node", Path: t.TempDir()}
 		for name, text := range repos[0].files {
@@ -194,21 +251,15 @@ func TestBatchStartLinksModulesOfEveryPackageFile(t *testing.T) {
 		writeFile(t, filepath.Join(node.Path, "requirements.txt"), "requests==2.31.0\n")
 		interrupted := stopBeforeModules(t, node)
 		failed := batchModuleIndexer(t, interrupted, node)
-		failed.BeginParallelBatch()
 		src := observeModuleRestart(t, failed, node)
 		src.failPath = "requirements.txt"
-		_, err := failed.ReconcileRepoCtx(ctx, node, interrupted.LoadFileMtimes(node.Name))
-		failed.ResetBatch()
-		require.ErrorIs(t, err, syscall.EIO)
+		checkReadFailure(t, interrupted, failed, node, src.failPath, syscall.EIO)
 		require.Positive(t, src.manifestOpens.Load(), "package.json was read before the failure")
-		row, ok := graph.FindRepoWork(interrupted.RepoWork(node.Name), graph.RepoWorkDeferredPasses)
-		require.True(t, ok && row.HasPass(graph.DeferredPassModules))
-		assert.Empty(t, batchModuleLinks(interrupted, node.Name), "failed recovery published partial links")
 
 		// The unchanged import must not retain a link to the old dependency.
 		writeFile(t, filepath.Join(node.Path, "package.json"), `{"name":"node","dependencies":{"koa":"2.14.0"}}`)
 		single := openTestSqlite(t)
-		_, err = batchModuleIndexer(t, single, node).TrackRepoCtx(ctx, node)
+		_, err := batchModuleIndexer(t, single, node).TrackRepoCtx(ctx, node)
 		require.NoError(t, err)
 		links := batchModuleLinks(single, node.Name)
 		require.Len(t, links, 2)
@@ -233,13 +284,8 @@ func TestBatchStartLinksModulesOfEveryPackageFile(t *testing.T) {
 		interrupted := stopBeforeModules(t, entries...)
 		mtimes := interrupted.LoadFileMtimes(node.Name)
 		failed := batchModuleIndexer(t, interrupted, entries...)
-		failed.BeginParallelBatch()
 		observeModuleRestart(t, failed, node).failPath = "package.json"
-		_, err := failed.ReconcileRepoCtx(ctx, node, mtimes)
-		failed.ResetBatch()
-		require.ErrorIs(t, err, syscall.EIO)
-		row, ok := graph.FindRepoWork(interrupted.RepoWork(node.Name), graph.RepoWorkDeferredPasses)
-		require.True(t, ok && row.HasPass(graph.DeferredPassModules))
+		checkReadFailure(t, interrupted, failed, node, "package.json", syscall.EIO)
 		require.Equal(t, mtimes, interrupted.LoadFileMtimes(node.Name))
 
 		next := batchModuleIndexer(t, interrupted, entries...)
