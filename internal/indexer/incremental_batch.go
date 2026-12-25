@@ -33,6 +33,7 @@ const (
 )
 
 type incrementalBatchStage struct {
+	sharedNodes            []*graph.Node
 	absPath                string
 	mtimeKey               string
 	readVersion            fileReadVersion
@@ -1489,6 +1490,9 @@ func (idx *Indexer) commitStructuralIncrementalBatch(
 		idx.bindingWriteErr = err
 		return
 	}
+	for _, stage := range stages {
+		nodes = append(nodes, stage.sharedNodes...)
+	}
 	markerBatch.recordRemovedMethodOwners(stages, view)
 	markerBatch.recordMethodOwners(moves)
 	if markerBatch != nil {
@@ -1687,7 +1691,7 @@ func (idx *Indexer) addIncrementalNodes(nodes []*graph.Node, edges []*graph.Edge
 
 func (idx *Indexer) updateIncrementalSearch(stages []*incrementalBatchStage) {
 	for _, stage := range stages {
-		for _, node := range stage.result.Nodes {
+		for _, node := range stage.searchNodes() {
 			if !idx.shouldIndexForSearch(node) {
 				continue
 			}
@@ -2266,6 +2270,7 @@ func planIncomingRestub(
 		freshNodes = append(freshNodes, extractionNodes(stage.result)...)
 	}
 	typeOwners := newGoTypeOwners(g, evicted, freshNodes)
+	stated := statedSharedAnnotations(stages)
 	reindexes = append(reindexes, typeOwners.linksToAddedTypes()...)
 	frontiers := make([]restubFrontier, len(stages))
 	for i, stage := range stages {
@@ -2290,6 +2295,15 @@ func planIncomingRestub(
 		}
 		var replay unchangedLocalArgumentReplay
 		for _, node := range stage.priorNodes {
+			if isSharedAnnotationNode(node) {
+				if links, owner := carrySharedAnnotation(node, view.inByNode[node.ID], callerSurvives, stated[node.ID]); len(links) > 0 {
+					carried = append(carried, links...)
+					if owner != nil {
+						stage.sharedNodes = append(stage.sharedNodes, owner)
+					}
+					continue
+				}
+			}
 			if jsModule && node != nil && (!fileSurvives || node.Kind != graph.KindFile) {
 				carried, reindexes, stage.bindingCallers = partitionJSImports(view.inByNode[node.ID], evicted, fresh, node, fileSurvives, carriedSeen, carried, reindexes, stage.bindingCallers)
 			}
@@ -2768,7 +2782,7 @@ func (idx *Indexer) upsertIncrementalFTS(stages []*incrementalBatchStage) {
 	}
 	var items []graph.SymbolFTSItem
 	for _, stage := range stages {
-		for _, node := range stage.result.Nodes {
+		for _, node := range stage.searchNodes() {
 			if !idx.shouldIndexForSearch(node) {
 				continue
 			}
@@ -3661,11 +3675,13 @@ func (idx *Indexer) evictDeletedFilesBatchedWithCallers(
 		// parked — the pre-gate behaviour, which is also the only correct one
 		// here: nothing comes back to bind to.
 		//
-		// Nothing on this path re-states a carried edge: the eviction below
-		// deletes it and there is no AddBatch to put it back. A non-empty
-		// carry therefore means a deletion stage stopped being conservative,
-		// which would destroy those edges with no compile error to show for
-		// it — so the assumption is checked, not just documented.
+		// Only the links of a shared annotation node are re-stated on this
+		// path, by the AddBatch after the eviction. Those are two separate
+		// writes, so a reader between them briefly sees the annotation with no
+		// uses. Any other carried edge is deleted for good: it means a deletion
+		// stage stopped being conservative, which would destroy those edges with
+		// no compile error to show for it — so the assumption is checked, not
+		// just documented.
 		carried, npmConsumers, batchRenamed, err := restubIncomingRefsFromViewWithCallers(idx.graph, stages, view, markerBatch)
 		if err != nil {
 			return nodesRemoved, edgesRemoved, parked, renamedCallers, err
@@ -3682,10 +3698,15 @@ func (idx *Indexer) evictDeletedFilesBatchedWithCallers(
 				idx.removeFromSearch(node)
 			}
 		}
-		if len(carried) > 0 {
+		var shared []*graph.Node
+		for _, stage := range stages {
+			shared = append(shared, stage.sharedNodes...)
+		}
+		sharedLinks := edgesInto(carried, shared)
+		if len(carried) > len(sharedLinks) {
 			idx.logger.Error("indexer: deletion restub carried in-edges with no re-state path",
 				zap.String("repo", idx.repoPrefix),
-				zap.Int("carried", len(carried)),
+				zap.Int("carried", len(carried)-len(sharedLinks)),
 				zap.Int("files", len(graphPaths)))
 		}
 		if len(npmConsumers) > 0 && markerBatch != nil {
@@ -3707,6 +3728,10 @@ func (idx *Indexer) evictDeletedFilesBatchedWithCallers(
 		idx.clearIncrementalContent(graphPaths)
 		idx.noteStdlibStubCandidates(&view, graphPaths...)
 		nodes, edges := evictFilesBatched(idx.graph, graphPaths)
+		if len(shared) > 0 {
+			idx.graph.AddBatch(shared, sharedLinks)
+			idx.indexSharedAnnotations(stages)
+		}
 		parked = append(parked, idx.parkModuleDependents(deletionJSModuleDeltas(graphPaths), markerBatch.priorJSForwardersOf(), markerBatch)...)
 		for _, stage := range stages {
 			parked = append(parked, stage.bindingCallers...)
