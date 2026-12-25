@@ -5,6 +5,7 @@ import (
 	"iter"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"go.uber.org/zap"
@@ -407,6 +408,8 @@ func (p *resolveAllPassIndexes) ensureDir(prefixes []string) {
 	for dir := range touchedDirs {
 		sortFileIdentities(p.resolver.dirIndex[dir])
 	}
+	p.resolver.pythonInitMemo = &sync.Map{} // the index grew
+
 	for last := range touchedLast {
 		sortFileIdentities(p.resolver.lastDirIndex[last])
 	}

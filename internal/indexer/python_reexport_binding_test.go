@@ -114,45 +114,140 @@ def unindexed_qual():
 				} {
 					writeFileMk(t, filepath.Join(dir, rel), body)
 				}
-				var store graph.Store = graph.New()
-				if storeKind == "sqlite" {
-					_, store = newSQLiteIndexer(t)
+				store, idx := indexPythonRepo(t, storeKind, dir)
+				check := func(stage string) {
+					for fn, target := range want {
+						assert.Equal(t, []string{"repo/" + root + target}, pythonCallTargets(store, "repo/tests/test_use.py::"+fn), stage+": "+fn)
+					}
+					for fn, targets := range unindexed {
+						assert.ElementsMatch(t, targets, pythonCallTargets(store, "repo/tests/test_use.py::"+fn), stage+": "+fn)
+					}
 				}
-				registry := newTestRegistry()
-				registry.Register(languages.NewPythonExtractor())
-				idx := New(store, registry, config.Default().Index, zap.NewNop())
-				idx.SetRepoPrefix("repo")
-				_, err := idx.Index(dir)
-				require.NoError(t, err)
-				idx.ResolveAll()
+				check("fresh index")
 
-				for fn, target := range want {
-					assert.Equal(t, []string{"repo/" + root + target}, pythonCallTargets(store, "repo/tests/test_use.py::"+fn), fn)
-				}
-				for fn, targets := range unindexed {
-					assert.ElementsMatch(t, targets, pythonCallTargets(store, "repo/tests/test_use.py::"+fn), fn)
-				}
+				// A comment-only save of the caller resolves through the
+				// narrower save pass and must give the same answers.
+				callerPath := filepath.Join(dir, "tests/test_use.py")
+				writeFileMk(t, callerPath, "# edited\n"+caller)
+				require.NoError(t, idx.IndexFile(callerPath))
+				check("caller save")
 			})
 		}
 	}
 }
 
-// Known gap, to be closed by the save-invalidation follow-up to #3046: a
-// save that removes a re-export doesn't re-resolve the calls bound through
-// it, so they keep their old target. A fresh index of the same files leaves
-// the call on `external-call::dep::pkg.fetch`. The follow-up flips the
-// assertion below.
+// Packages that share a module name, a star import that may bind the name in
+// one of them, and re-exports that point at each other don't bind through the
+// re-export lookup: each call lands where it does without it (#3046).
+func TestPythonReexportAmbiguityAndCyclesStayUnbound(t *testing.T) {
+	files := map[string]string{
+		"mylib/__init__.py":         "from .api import get\n",
+		"mylib/api.py":              "def get(u):\n    return 1\n",
+		"other/mylib/__init__.py":   "from .api import get\n",
+		"other/mylib/api.py":        "def get(u):\n    return 2\n",
+		"starpkg/__init__.py":       "from .api import fetch\n",
+		"starpkg/api.py":            "def fetch(u):\n    return 1\n",
+		"other/starpkg/__init__.py": "from .api import *\n",
+		"other/starpkg/api.py":      "def fetch(u):\n    return 2\n",
+		"a/__init__.py":             "from b import x\n",
+		"b/__init__.py":             "from a import x\n",
+		"tests/test_use.py": `import mylib
+import starpkg
+import a
+from mylib import get
+from starpkg import fetch
+from a import x
+
+
+def same_bare():
+    return get("u")
+
+
+def same_qual():
+    return mylib.get("u")
+
+
+def star_bare():
+    return fetch("u")
+
+
+def star_qual():
+    return starpkg.fetch("u")
+
+
+def cycle_bare():
+    return x()
+
+
+def cycle_qual():
+    return a.x()
+`,
+	}
+	// What each call resolves to without the re-export lookup; the qualified
+	// forms bind through resolveExtern's directory match.
+	want := map[string]string{
+		"same_bare":  "external-call::dep::mylib.get",
+		"same_qual":  "repo/mylib/api.py::get",
+		"star_bare":  "external-call::dep::starpkg.fetch",
+		"star_qual":  "repo/other/starpkg/api.py::fetch",
+		"cycle_bare": "external-call::dep::a.x",
+		"cycle_qual": "external-call::stdlib::a",
+	}
+	for _, storeKind := range []string{"memory", "sqlite"} {
+		t.Run(storeKind, func(t *testing.T) {
+			dir := t.TempDir()
+			for rel, body := range files {
+				writeFileMk(t, filepath.Join(dir, rel), body)
+			}
+			store, _ := indexPythonRepo(t, storeKind, dir)
+			for fn, target := range want {
+				assert.Equal(t, []string{target}, pythonCallTargets(store, "repo/tests/test_use.py::"+fn), fn)
+			}
+		})
+	}
+}
+
+// Known gap, closed by #3062: a save that removes a re-export doesn't
+// re-resolve the calls bound through it, so they keep their old target,
+// while a fresh index of the same files leaves the call on
+// `external-call::dep::pkg.fetch`. #3062 flips the first assertion after the
+// save to match the fresh index.
 func TestPythonReexportRemovedBySaveKeepsOldTarget(t *testing.T) {
-	dir := t.TempDir()
-	for rel, body := range map[string]string{
+	files := map[string]string{
 		"pkg/__init__.py":     "from .sub import fetch\n",
 		"pkg/sub/__init__.py": "from .impl import load as fetch\n",
 		"pkg/sub/impl.py":     "def load(url):\n    return url\n",
 		"tests/test_use.py":   "from pkg import fetch\n\n\ndef use():\n    return fetch(\"u\")\n",
-	} {
-		writeFileMk(t, filepath.Join(dir, rel), body)
 	}
-	store := graph.New()
+	const caller = "repo/tests/test_use.py::use"
+	for _, storeKind := range []string{"memory", "sqlite"} {
+		t.Run(storeKind, func(t *testing.T) {
+			dir := t.TempDir()
+			for rel, body := range files {
+				writeFileMk(t, filepath.Join(dir, rel), body)
+			}
+			store, idx := indexPythonRepo(t, storeKind, dir)
+			require.Equal(t, []string{"repo/pkg/sub/impl.py::load"}, pythonCallTargets(store, caller))
+
+			sub := filepath.Join(dir, "pkg/sub/__init__.py")
+			writeFileMk(t, sub, "# fetch is gone\n")
+			require.NoError(t, idx.IndexFile(sub))
+			assert.Equal(t, []string{"repo/pkg/sub/impl.py::load"}, pythonCallTargets(store, caller),
+				"known gap (#3062): the save keeps the old target")
+
+			fresh, _ := indexPythonRepo(t, storeKind, dir)
+			assert.Equal(t, []string{"external-call::dep::pkg.fetch"}, pythonCallTargets(fresh, caller),
+				"the target #3062 has to reach")
+		})
+	}
+}
+
+func indexPythonRepo(t *testing.T, storeKind, dir string) (graph.Store, *Indexer) {
+	t.Helper()
+	var store graph.Store = graph.New()
+	if storeKind == "sqlite" {
+		_, store = newSQLiteIndexer(t)
+	}
 	registry := newTestRegistry()
 	registry.Register(languages.NewPythonExtractor())
 	idx := New(store, registry, config.Default().Index, zap.NewNop())
@@ -160,13 +255,7 @@ func TestPythonReexportRemovedBySaveKeepsOldTarget(t *testing.T) {
 	_, err := idx.Index(dir)
 	require.NoError(t, err)
 	idx.ResolveAll()
-	require.Equal(t, []string{"repo/pkg/sub/impl.py::load"}, pythonCallTargets(store, "repo/tests/test_use.py::use"))
-
-	sub := filepath.Join(dir, "pkg/sub/__init__.py")
-	writeFileMk(t, sub, "# fetch is gone\n")
-	require.NoError(t, idx.IndexFile(sub))
-	assert.Equal(t, []string{"repo/pkg/sub/impl.py::load"}, pythonCallTargets(store, "repo/tests/test_use.py::use"),
-		"known gap: the save keeps the old target until re-export changes park their dependents")
+	return store, idx
 }
 
 func pythonCallTargets(store graph.Store, from string) []string {

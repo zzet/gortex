@@ -241,7 +241,8 @@ func (r *Resolver) resolvePythonModuleExtern(e *graph.Edge, importPath, symbol, 
 	// path a.b.f) or a qualified call (`a.b.f()`, path a.b), so both
 	// readings are tried. When the name is the path's last segment, the
 	// from-import reading goes first: Python reads attribute f of package
-	// a.b before it tries a submodule a.b.f.
+	// a.b before it tries a submodule a.b.f. The definition readings above
+	// keep their original order on purpose; changing it is out of scope.
 	if len(readings) == 2 && readings[1].name == symbol {
 		readings[0], readings[1] = readings[1], readings[0]
 	}
@@ -280,6 +281,11 @@ func (r *Resolver) pythonReexportedNode(e *graph.Edge, module, name, callerRepo 
 		var from *graph.Node
 		for _, init := range inits {
 			reexports, _ := init.Meta[graph.PyReexportsMeta].(map[string]any)
+			if _, star := reexports[graph.PyReexportStar]; star && len(inits) > 1 {
+				// A star import may bind the name too, so a package that
+				// doesn't record it may still have it: the match isn't unique.
+				return nil
+			}
 			v, _ := reexports[name].(string)
 			src, o, ok := strings.Cut(v, "#")
 			if !ok || src == "" || o == "" {
@@ -328,10 +334,19 @@ func (r *Resolver) pythonReexportedNode(e *graph.Edge, module, name, callerRepo 
 
 // pythonPackageInits returns the __init__.py file nodes of the dotted
 // package module in repo (any repository when repo is ""), from the
-// directory index resolveImport builds.
+// directory index resolveImport builds. Answers are memoized for as long as
+// that index lives (pythonInitMemo), so a pass reads each package's
+// __init__ node once however many calls miss into it.
 func (r *Resolver) pythonPackageInits(module, repo string) []*graph.Node {
 	if module == "" || !r.ensurePendingDirIndex() {
 		return nil
+	}
+	memo := r.pythonInitMemo
+	key := "pkg\x00" + repo + "\x00" + module
+	if memo != nil {
+		if v, ok := memo.Load(key); ok {
+			return v.([]*graph.Node)
+		}
 	}
 	last := module
 	if i := strings.LastIndex(module, "."); i >= 0 {
@@ -354,14 +369,28 @@ func (r *Resolver) pythonPackageInits(module, repo string) []*graph.Node {
 			}
 		}
 	}
+	if memo != nil {
+		memo.Store(key, out)
+	}
 	return out
 }
 
 // pythonInitsAtStem returns the __init__.py file node of the package at a
 // file-path stem.
 func (r *Resolver) pythonInitsAtStem(stem string) []*graph.Node {
-	if n := r.cachedGetNode(stem + "/__init__.py"); n != nil && n.Kind == graph.KindFile {
-		return []*graph.Node{n}
+	memo := r.pythonInitMemo
+	key := "stem\x00" + stem
+	if memo != nil {
+		if v, ok := memo.Load(key); ok {
+			return v.([]*graph.Node)
+		}
 	}
-	return nil
+	var out []*graph.Node
+	if n := r.cachedGetNode(stem + "/__init__.py"); n != nil && n.Kind == graph.KindFile {
+		out = []*graph.Node{n}
+	}
+	if memo != nil {
+		memo.Store(key, out)
+	}
+	return out
 }

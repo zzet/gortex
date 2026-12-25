@@ -10,14 +10,19 @@ import (
 )
 
 // A package's __init__ module records its from-import bindings on its file
-// node, so the resolver can follow `from pkg import name` to the definition;
-// other modules record nothing.
+// node, so the resolver can follow `from pkg import name` to the definition:
+// relative ones by file-path stem (a parent-level `..other` included),
+// absolute ones by dotted module, and a star import under "*". Submodule
+// imports (`from . import util`, `from .. import y`) and other modules record
+// nothing.
 func TestPyExtractor_InitRecordsReexports(t *testing.T) {
 	src := []byte(`from .impl import get
 from .impl import load as fetch
 from pkg.other import run, stop as halt
 from . import util
 from .impl import *
+from ..other import x
+from .. import y
 `)
 	e := NewPythonExtractor()
 	result, err := e.Extract("pkg/sub/__init__.py", src)
@@ -30,6 +35,8 @@ from .impl import *
 		"fetch": "./pkg/sub/impl#load",
 		"run":   "pkg.other#run",
 		"halt":  "pkg.other#stop",
+		"x":     "./pkg/other#x",
+		"*":     "./pkg/sub/impl#*",
 	}, file.Meta[graph.PyReexportsMeta])
 
 	result, err = e.Extract("pkg/sub/mod.py", src)

@@ -1098,6 +1098,8 @@ func (e *PythonExtractor) emitImportFrom(m parser.QueryResult, filePath, fileID 
 			imports[alias] = mod.Text + "." + importedName
 			emitBinding(importedName, alias, child)
 			pyRecordReexport(result, filePath, alias, mod.Text, importedName)
+		case "wildcard_import":
+			pyRecordReexport(result, filePath, graph.PyReexportStar, mod.Text, graph.PyReexportStar)
 		}
 	}
 }
@@ -1219,6 +1221,8 @@ func (e *PythonExtractor) emitImportFromRelative(m parser.QueryResult, filePath,
 			if modPath != "" && importedName != "" && alias != "" {
 				pyRecordReexport(result, filePath, alias, graph.PyRelativeReexportSource+stem, importedName)
 			}
+		case "wildcard_import":
+			pyRecordReexport(result, filePath, graph.PyReexportStar, graph.PyRelativeReexportSource+stem, graph.PyReexportStar)
 		}
 	}
 }
