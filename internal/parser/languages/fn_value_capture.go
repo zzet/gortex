@@ -246,10 +246,11 @@ func captureFnValueCandidatesWithGoWork(result *parser.ExtractionResult, root *s
 			return
 		}
 		form := spec.fnRefForm(n)
+		key := fromID + "\x00" + name
 		if bare {
 			form = fnRefFormBare
+			key += "\x00" + fnRefFormBare
 		}
-		key := fromID + "\x00" + name + "\x00" + form
 		if seen[key] {
 			return
 		}

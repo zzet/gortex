@@ -209,12 +209,13 @@ func legacyGoFnValueCapture(result *parser.ExtractionResult, root *sitter.Node, 
 		if name == "" {
 			return
 		}
-		form := spec.fnRefForm(n)
+		form, bareKey := spec.fnRefForm(n), ""
 		if n.Type() == "identifier" {
 			if !plainFuncs[name] {
 				return
 			}
 			form = fnRefFormBare
+			bareKey = "\x00" + fnRefFormBare
 		}
 		ungated := false
 		if !funcs[name] {
@@ -238,7 +239,7 @@ func legacyGoFnValueCapture(result *parser.ExtractionResult, root *sitter.Node, 
 		if fromID == "" {
 			return
 		}
-		key := fromID + "\x00" + name + "\x00" + form
+		key := fromID + "\x00" + name + bareKey
 		if seen[key] {
 			return
 		}

@@ -62,7 +62,10 @@ func TestEditDeltaFnValueResolvesOnlyWhatTheSaveMoved(t *testing.T) {
 		// (a whole index binds it to the same-file definition).
 		// onAlpha becomes a method under the same name: a bare name never
 		// names a method, so its value is no longer captured either.
-		{"retarget", "type T struct{}\n\nfunc (T) onAlpha() int {\n\treturn 1\n}\n\nfunc onBeta() int {\n\treturn 2\n}\n", 0},
+		{"becomes_method", "type T struct{}\n\nfunc (T) onAlpha() int {\n\treturn 1\n}\n\nfunc onBeta() int {\n\treturn 2\n}\n", 0},
+		// A method onAlpha joins the function: the value naming onAlpha is
+		// resolved again and still binds the function.
+		{"method_beside", "type T struct{}\n\nfunc (T) onAlpha() int {\n\treturn 3\n}\n\n" + fnValueHandlers, 1},
 		// Setup (the registrar) is renamed: its values resolve as before,
 		// through the file's same-name captures, without a lookup.
 		{"rename_registrar", fnValueHandlers, 0},

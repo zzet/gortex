@@ -115,6 +115,24 @@ func both(t T) { use(Handle, t.Handle) }
 	}
 }
 
+// TestFnValueCapture_OneCandidatePerNameOutsideGo pins that a function using one
+// name plainly and through a wrapper keeps emitting one candidate.
+func TestFnValueCapture_OneCandidatePerNameOutsideGo(t *testing.T) {
+	res, err := NewCppExtractor().Extract("m.cpp", []byte("void f() {}\n\nvoid use() {\n  reg(f);\n  reg(&f);\n}\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	n := 0
+	for _, e := range res.Edges {
+		if v, _ := e.Meta["via"].(string); v == fnValueCandidateVia && e.Meta["fn_value_name"] == "f" {
+			n++
+		}
+	}
+	if n != 1 {
+		t.Errorf("got %d candidates for f, want 1", n)
+	}
+}
+
 // TestFnValueCapture_RustScopedCrossModule pins capture of a qualified Rust path
 // value (`other::process`) as an ungated cross-module candidate.
 func TestFnValueCapture_RustScopedCrossModule(t *testing.T) {
