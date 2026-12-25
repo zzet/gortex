@@ -149,8 +149,50 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
+  # Compiling the two linux targets takes most of the `release` job, which has
+  # to wait for build-darwin. This job compiles them meanwhile, one per runner,
+  # with the image and the .goreleaser.yml that `release` uses, and hands over
+  # the Go build cache. `release` still builds, links, verifies and packages
+  # every binary itself. Without a cache it compiles everything, so a failure
+  # here only makes the release slower.
+  compile-linux:
+    strategy:
+      fail-fast: false
+      matrix:
+        goarch: [amd64, arm64]
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Compile (no publishing)
+        run: |
+          mkdir -p "$RUNNER_TEMP/go-build"
+          docker run --rm --privileged \
+            -v "$PWD":/go/src/gortex \
+            -v "$RUNNER_TEMP/go-build":/go-build \
+            -w /go/src/gortex \
+            -e GOCACHE=/go-build \
+            -e GOOS=linux -e GOARCH=${{ matrix.goarch }} \
+            ghcr.io/goreleaser/goreleaser-cross:v1.27 \
+            build --snapshot --clean --single-target
+
+      - name: Pack the build cache
+        run: sudo tar -C "$RUNNER_TEMP/go-build" --zstd -cf "$RUNNER_TEMP/go-build-${{ matrix.goarch }}.tzst" .
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: linux-build-cache-${{ matrix.goarch }}
+          path: ${{ runner.temp }}/go-build-${{ matrix.goarch }}.tzst
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 1
+
   release:
-    needs: build-darwin
+    needs: [build-darwin, compile-linux]
     runs-on: ubuntu-latest
     permissions:
       # goreleaser creates the release; gh and action-gh-release upload to it.
@@ -228,6 +270,23 @@ jobs:
           name: darwin-archives
           path: dist-darwin
 
+      # Optional, see compile-linux. A missing cache means a full compile.
+      - name: Fetch the linux build cache
+        continue-on-error: true
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: linux-build-cache-*
+          merge-multiple: true
+          path: ${{ runner.temp }}/linux-build-cache
+
+      - name: Unpack the linux build cache
+        run: |
+          mkdir -p "$RUNNER_TEMP/go-build"
+          for archive in "$RUNNER_TEMP"/linux-build-cache/*.tzst; do
+            [ -f "$archive" ] || continue
+            sudo tar -C "$RUNNER_TEMP/go-build" --zstd -xf "$archive" || echo "::warning::could not unpack $archive"
+          done
+
       - name: Run GoReleaser (linux build via Docker)
         # goreleaser-cross ships the aarch64/x86_64 linux gcc toolchains so the
         # two linux CGO targets cross-compile from one ubuntu runner. darwin is
@@ -242,7 +301,9 @@ jobs:
         run: |
           docker run --rm --privileged \
             -v "$PWD":/go/src/gortex \
+            -v "$RUNNER_TEMP/go-build":/go-build \
             -w /go/src/gortex \
+            -e GOCACHE=/go-build \
             -e GITHUB_TOKEN \
             ghcr.io/goreleaser/goreleaser-cross:v1.27 \
             release --clean
