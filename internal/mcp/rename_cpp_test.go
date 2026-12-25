@@ -444,6 +444,38 @@ func TestRenameSymbol_CppRefusesWhileTheBaseMethodIsParkedForRebind(t *testing.T
 	}
 }
 
+type batchReadCounter struct {
+	graph.Store
+	reads int
+}
+
+func (c *batchReadCounter) GetInEdgesByNodeIDs(ids []string) map[string][]*graph.Edge {
+	c.reads++
+	return c.Store.GetInEdgesByNodeIDs(ids)
+}
+
+func TestParkedReferencesReadsTheSharedPlaceholdersOnce(t *testing.T) {
+	srv, _ := setupCppRenameServer(t, cppFamilyFiles())
+	methods := srv.cppMethodsNamed(context.Background(), "Tick")
+	require.Greater(t, len(methods), 2)
+	last := methods[len(methods)-1]
+	placeholder := graph.UnresolvedMarker + "*.Tick"
+	caller := &graph.Edge{From: "Base.cpp::Caller", To: last.ID, Kind: graph.EdgeCalls, FilePath: "Base.cpp", Line: 1}
+	graph.StashRestubProvenance(caller)
+	caller.To = placeholder
+	srv.graph.AddEdge(caller)
+
+	counter := &batchReadCounter{Store: srv.graph}
+	parked := indexer.PersistedParkedReferencesOf(counter, methods, func(string) string { return "" })
+	assert.Equal(t, 1, counter.reads)
+	require.Len(t, parked, 1)
+	assert.Equal(t, "Base.cpp::Caller", parked[0].FromID)
+
+	srv.graph, srv.indexer, counter.reads = counter, nil, 0
+	assert.Len(t, srv.parkedReferences(methods), 1)
+	assert.Equal(t, 1, counter.reads)
+}
+
 func TestRenameSymbol_CppReindexDuringPlanningIsRetriable(t *testing.T) {
 	files := cppFamilyFiles()
 	dir := t.TempDir()

@@ -108,6 +108,15 @@ func TestReferenceToolsSeeAReboundCallerOrAParkedOne(t *testing.T) {
 			}
 			assert.True(t, f.targetOnDisk(t), "no file changed")
 			assert.NoFileExists(t, moved)
+			once.Do(func() {
+				releaseOnce(release)
+				select {
+				case catchUpErr = <-done:
+				case <-time.After(reindexGapBound):
+					t.Error("the catch-up did not finish")
+				}
+			})
+			require.NoError(t, catchUpErr)
 		})
 	}
 }
