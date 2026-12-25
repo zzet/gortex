@@ -439,7 +439,7 @@ func viewSelectorSchemaFor(spec facadeOperationSpec, full bool) map[string]any {
 	base := "Dedicated graph identifier. Reads its indexed graph."
 	if freshness != nil {
 		description += " Dedicated checkout CWDs read the indexed corpus; require_exact alone does not require working-copy freshness."
-		base += " Strict working-copy freshness is unavailable for committed bases."
+		base += " Omit require_fresh and wait_deadline to accept the indexed graph. Strict working-copy freshness is unavailable for committed bases."
 	}
 	return map[string]any{
 		"type":        "object",

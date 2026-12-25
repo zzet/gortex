@@ -1293,7 +1293,7 @@ A view is rarely complete all at once: source bytes are readable long before the
 | `required_capabilities` | array of names, or one comma-separated string | adds to whatever `require_complete` produced; the request fails if the view cannot serve them |
 | `optional_capabilities` | same shapes | annotates only — never fails a request |
 
-`capabilities(detail:"schema")` lists `view` fields and kinds without repeating the rules for each kind. For those rules, use `capabilities(domain:"read", operation:"file", detail:"full_schema")` with the desired domain and operation.
+`capabilities(detail:"schema")` lists the supported consistency controls, `view` fields, and selector kinds in each operation schema without repeating the rules for each kind. For those rules, use `capabilities(domain:"read", operation:"file", detail:"full_schema")` with the desired domain and operation.
 
 Four consistency controls are accepted at the top level, inside `options`/`arguments`, and inside `view`: `require_exact` rejects substitution, `require_fresh` waits until the selected worktree reflects current filesystem state, `freshness_scope` selects the tier (`file`, `relations`, or `derived`), and `wait_deadline` is the absolute RFC3339 deadline bounding that wait. A deadline without a wait requirement is rejected rather than ignored. The compact `tools/list` schemas omit these controls to stay bounded; they are accepted on every call except `session(operation:"change")`.
 

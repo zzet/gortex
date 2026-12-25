@@ -178,7 +178,7 @@ func TestCapabilityViewSchemaDetail(t *testing.T) {
 	require.True(t, foundFile)
 
 	for _, detail := range []string{"schema", "full_schema"} {
-		for _, operation := range []string{"subscribe", "change"} {
+		for _, operation := range []string{"subscribe", "unsubscribe", "change"} {
 			schema := call("session", operation, detail)["input_schema"].(map[string]any)
 			selector := requirePublishedViewSelector(t, schema["properties"].(map[string]any))
 			err := validateFacadeSchema(selector, map[string]any{"kind": "auto", "require_fresh": true}, "$.view")
