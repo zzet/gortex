@@ -6,7 +6,10 @@ import (
 	"github.com/zzet/gortex/internal/graph"
 )
 
-const pythonInitMaxHierarchyDepth = 16
+const (
+	pythonInitMaxHierarchyDepth = 16
+	pythonInitFileBatchSize     = 256
+)
 
 // ResolvePythonInitCalls counts a resolved call to a Python class (`V2()`,
 // `mod.V1()`) as a call to its `__init__` method when the class defines or
@@ -18,43 +21,28 @@ func ResolvePythonInitCalls(g graph.Store) int {
 		return 0
 	}
 
-	existing := map[graph.EdgeIdentity]bool{}
-	var candidateCalls []*graph.Edge
-	synthesized := 0
-	for e := range g.EdgesByKind(graph.EdgeCalls) {
-		if e == nil {
-			continue
-		}
-		if IsSynthesizedBy(e, SynthPythonInit) {
-			existing[graph.EdgeIdentityFor(e)] = true
-			synthesized++
-			continue
-		}
-		if graph.IsUnresolvedTarget(e.To) {
-			continue
-		}
-		if strings.HasSuffix(e.To, ".__init__") {
-			existing[graph.EdgeIdentityFor(e)] = true
-		}
-		if e.FilePath != "" && !isPythonSourcePath(e.FilePath) {
-			continue
-		}
-		candidateCalls = append(candidateCalls, e)
-	}
+	existing, candidateCalls, targetNodes, synthesized := collectPythonInitCallEdges(g)
 	if len(candidateCalls) == 0 {
 		return synthesized
 	}
 
-	uniqueTargetIDs := make([]string, 0, len(candidateCalls))
+	missingTargetIDs := make([]string, 0, len(candidateCalls))
 	seenTarget := make(map[string]struct{}, len(candidateCalls))
 	for _, e := range candidateCalls {
+		if _, ok := targetNodes[e.To]; ok {
+			continue
+		}
 		if _, ok := seenTarget[e.To]; ok {
 			continue
 		}
 		seenTarget[e.To] = struct{}{}
-		uniqueTargetIDs = append(uniqueTargetIDs, e.To)
+		missingTargetIDs = append(missingTargetIDs, e.To)
 	}
-	targetNodes := g.GetNodesByIDs(uniqueTargetIDs)
+	if len(missingTargetIDs) > 0 {
+		for id, node := range g.GetNodesByIDs(missingTargetIDs) {
+			targetNodes[id] = node
+		}
+	}
 
 	initByClass := map[string]*graph.Node{}
 	var toAdd []*graph.Edge
@@ -102,6 +90,172 @@ func ResolvePythonInitCalls(g graph.Store) int {
 		g.AddEdge(edge)
 	}
 	return synthesized
+}
+
+func unwrapFrameworkBatchStore(g graph.Store) graph.Store {
+	if batch, ok := g.(*frameworkEdgeBatchStore); ok {
+		return batch.Store
+	}
+	return g
+}
+
+func isFrameworkScopedView(g graph.Store) bool {
+	_, ok := unwrapFrameworkBatchStore(g).(*frameworkScopedStore)
+	return ok
+}
+
+func collectPythonInitCallEdges(g graph.Store) (map[graph.EdgeIdentity]bool, []*graph.Edge, map[string]*graph.Node, int) {
+	existing := map[graph.EdgeIdentity]bool{}
+	targetNodes := map[string]*graph.Node{}
+	seenCandidate := map[graph.EdgeIdentity]bool{}
+	var candidateCalls []*graph.Edge
+	synthesized := 0
+
+	considerEdge := func(e *graph.Edge, target *graph.Node) {
+		if e == nil || e.Kind != graph.EdgeCalls {
+			return
+		}
+		if IsSynthesizedBy(e, SynthPythonInit) {
+			id := graph.EdgeIdentityFor(e)
+			if !existing[id] {
+				existing[id] = true
+				synthesized++
+			}
+			return
+		}
+		if graph.IsUnresolvedTarget(e.To) {
+			return
+		}
+		if strings.HasSuffix(e.To, ".__init__") {
+			existing[graph.EdgeIdentityFor(e)] = true
+		}
+		if e.FilePath != "" && !isPythonSourcePath(e.FilePath) {
+			return
+		}
+		id := graph.EdgeIdentityFor(e)
+		if seenCandidate[id] {
+			return
+		}
+		seenCandidate[id] = true
+		candidateCalls = append(candidateCalls, e)
+		if target != nil {
+			targetNodes[target.ID] = target
+		}
+	}
+
+	if isFrameworkScopedView(g) {
+		for e := range g.EdgesByKind(graph.EdgeCalls) {
+			considerEdge(e, nil)
+		}
+		// When a base class file changes in an incremental run, subclasses in
+		// unchanged files inherit its `__init__`, so their callers need to be
+		// re-evaluated without widening to a whole-store scan.
+		var changedPyTypes []string
+		for n := range g.NodesByKind(graph.KindType) {
+			if n != nil && n.Kind == graph.KindType && n.Language == "python" {
+				changedPyTypes = append(changedPyTypes, n.ID)
+			}
+		}
+		if subclassIDs := collectPythonSubclassesWithoutDirectInit(g, changedPyTypes); len(subclassIDs) > 0 {
+			inBySub := g.GetInEdgesByNodeIDs(subclassIDs)
+			for _, subID := range subclassIDs {
+				for _, e := range inBySub[subID] {
+					considerEdge(e, nil)
+				}
+			}
+		}
+		return existing, candidateCalls, targetNodes, synthesized
+	}
+
+	var pyFiles []string
+	seenFiles := map[string]struct{}{}
+	hasFileNodes := false
+	for f := range g.NodesByKind(graph.KindFile) {
+		if f == nil {
+			continue
+		}
+		hasFileNodes = true
+		fp := f.FilePath
+		if fp == "" {
+			fp = f.ID
+		}
+		if f.Language != "python" && !isPythonSourcePath(fp) {
+			continue
+		}
+		if _, dup := seenFiles[fp]; dup {
+			continue
+		}
+		seenFiles[fp] = struct{}{}
+		pyFiles = append(pyFiles, fp)
+	}
+	if hasFileNodes {
+		if len(pyFiles) == 0 {
+			return existing, nil, targetNodes, 0
+		}
+		base := unwrapFrameworkBatchStore(g)
+		for start := 0; start < len(pyFiles); start += pythonInitFileBatchSize {
+			end := start + pythonInitFileBatchSize
+			if end > len(pyFiles) {
+				end = len(pyFiles)
+			}
+			for row := range graph.EdgesInScopeSeq(base, nil, pyFiles[start:end], graph.EdgeCalls) {
+				considerEdge(row.Edge, row.Target)
+			}
+		}
+		return existing, candidateCalls, targetNodes, synthesized
+	}
+
+	for e := range g.EdgesByKind(graph.EdgeCalls) {
+		considerEdge(e, nil)
+	}
+	return existing, candidateCalls, targetNodes, synthesized
+}
+
+func collectPythonSubclassesWithoutDirectInit(g graph.Store, baseTypeIDs []string) []string {
+	if len(baseTypeIDs) == 0 {
+		return nil
+	}
+	visited := make(map[string]bool, len(baseTypeIDs))
+	frontier := make([]string, 0, len(baseTypeIDs))
+	for _, id := range baseTypeIDs {
+		if id == "" || visited[id] {
+			continue
+		}
+		visited[id] = true
+		frontier = append(frontier, id)
+	}
+	var subclasses []string
+	for depth := 0; depth < pythonInitMaxHierarchyDepth && len(frontier) > 0; depth++ {
+		inByBase := g.GetInEdgesByNodeIDs(frontier)
+		var candIDs []string
+		for _, baseID := range frontier {
+			for _, e := range inByBase[baseID] {
+				if e == nil || e.Kind != graph.EdgeExtends || e.From == "" || visited[e.From] {
+					continue
+				}
+				visited[e.From] = true
+				candIDs = append(candIDs, e.From)
+			}
+		}
+		if len(candIDs) == 0 {
+			break
+		}
+		nodes := g.GetNodesByIDs(candIDs)
+		var next []string
+		for _, id := range candIDs {
+			sub := nodes[id]
+			if sub == nil || sub.Kind != graph.KindType || sub.Language != "python" {
+				continue
+			}
+			if directPythonInitMethod(g, sub) != nil {
+				continue
+			}
+			subclasses = append(subclasses, id)
+			next = append(next, id)
+		}
+		frontier = next
+	}
+	return subclasses
 }
 
 func resolvePythonInitMethod(g graph.Store, cls *graph.Node, cache map[string]*graph.Node) *graph.Node {

@@ -1,6 +1,7 @@
 package resolver
 
 import (
+	"iter"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -231,5 +232,83 @@ func TestResolvePythonInitCalls_ScopedForFiles(t *testing.T) {
 		RunFrameworkSynthesizersScopedForFiles(trap, map[string]bool{"repo": true}, []string{"repo/mod.py"}, false)
 		requireNoFrameworkGlobalScans(t, trap)
 		assert.Len(t, findCallEdges(trap.Store, "repo/test_mod.py::test_svc", "repo/mod.py::Svc.__init__"), 1)
+	})
+
+	t.Run("base class file changed updates unchanged subclass callers", func(t *testing.T) {
+		g := graph.New()
+		g.AddBatch([]*graph.Node{
+			{ID: "repo/base.py", Kind: graph.KindFile, Name: "base.py", FilePath: "repo/base.py", RepoPrefix: "repo", Language: "python"},
+			{ID: "repo/base.py::Base", Kind: graph.KindType, Name: "Base", FilePath: "repo/base.py", RepoPrefix: "repo", Language: "python"},
+			{ID: "repo/base.py::Base.__init__", Kind: graph.KindMethod, Name: "__init__", FilePath: "repo/base.py", RepoPrefix: "repo", Language: "python"},
+			{ID: "repo/child.py", Kind: graph.KindFile, Name: "child.py", FilePath: "repo/child.py", RepoPrefix: "repo", Language: "python"},
+			{ID: "repo/child.py::Child", Kind: graph.KindType, Name: "Child", FilePath: "repo/child.py", RepoPrefix: "repo", Language: "python"},
+			{ID: "repo/test_child.py", Kind: graph.KindFile, Name: "test_child.py", FilePath: "repo/test_child.py", RepoPrefix: "repo", Language: "python"},
+			{ID: "repo/test_child.py::test_child", Kind: graph.KindFunction, Name: "test_child", FilePath: "repo/test_child.py", RepoPrefix: "repo", Language: "python"},
+		}, []*graph.Edge{
+			{From: "repo/base.py::Base.__init__", To: "repo/base.py::Base", Kind: graph.EdgeMemberOf, FilePath: "repo/base.py", Line: 2},
+			{From: "repo/child.py::Child", To: "repo/base.py::Base", Kind: graph.EdgeExtends, FilePath: "repo/child.py", Line: 3},
+			{From: "repo/test_child.py::test_child", To: "repo/child.py::Child", Kind: graph.EdgeCalls, FilePath: "repo/test_child.py", Line: 6},
+		})
+		trap := &frameworkScopeTrapStore{Store: g}
+		RunFrameworkSynthesizersScopedForFiles(trap, map[string]bool{"repo": true}, []string{"repo/base.py"}, false)
+		requireNoFrameworkGlobalScans(t, trap)
+		assert.Len(t, findCallEdges(trap.Store, "repo/test_child.py::test_child", "repo/base.py::Base.__init__"), 1)
+	})
+}
+
+type pythonInitWalkSpyStore struct {
+	graph.Store
+	globalCallScans int
+	scopedFilePaths []string
+}
+
+func (s *pythonInitWalkSpyStore) EdgesByKind(kind graph.EdgeKind) iter.Seq[*graph.Edge] {
+	if kind == graph.EdgeCalls {
+		s.globalCallScans++
+	}
+	return s.Store.EdgesByKind(kind)
+}
+
+func (s *pythonInitWalkSpyStore) GetFileNodesByPaths(filePaths []string) map[string][]*graph.Node {
+	s.scopedFilePaths = append(s.scopedFilePaths, filePaths...)
+	return s.Store.GetFileNodesByPaths(filePaths)
+}
+
+func TestResolvePythonInitCalls_NarrowsWalkToPythonFiles(t *testing.T) {
+	t.Run("non-python repo skips call walk", func(t *testing.T) {
+		g := graph.New()
+		g.AddBatch([]*graph.Node{
+			{ID: "main.go", Kind: graph.KindFile, Name: "main.go", FilePath: "main.go", Language: "go"},
+			{ID: "main.go::Svc", Kind: graph.KindType, Name: "Svc", FilePath: "main.go", Language: "go"},
+			{ID: "main.go::main", Kind: graph.KindFunction, Name: "main", FilePath: "main.go", Language: "go"},
+		}, []*graph.Edge{
+			{From: "main.go::main", To: "main.go::Svc", Kind: graph.EdgeCalls, FilePath: "main.go", Line: 10},
+		})
+		spy := &pythonInitWalkSpyStore{Store: g}
+		assert.Equal(t, 0, ResolvePythonInitCalls(spy))
+		assert.Equal(t, 0, spy.globalCallScans, "non-Python repo must not run a global EdgeCalls scan")
+		assert.Empty(t, spy.scopedFilePaths, "non-Python repo must not walk any file call edges")
+	})
+
+	t.Run("mixed repo walks only python files", func(t *testing.T) {
+		g := graph.New()
+		g.AddBatch([]*graph.Node{
+			{ID: "main.go", Kind: graph.KindFile, Name: "main.go", FilePath: "main.go", Language: "go"},
+			{ID: "main.go::GoSvc", Kind: graph.KindType, Name: "GoSvc", FilePath: "main.go", Language: "go"},
+			{ID: "main.go::main", Kind: graph.KindFunction, Name: "main", FilePath: "main.go", Language: "go"},
+			{ID: "app.py", Kind: graph.KindFile, Name: "app.py", FilePath: "app.py", Language: "python"},
+			{ID: "app.py::PySvc", Kind: graph.KindType, Name: "PySvc", FilePath: "app.py", Language: "python"},
+			{ID: "app.py::PySvc.__init__", Kind: graph.KindMethod, Name: "__init__", FilePath: "app.py", Language: "python"},
+			{ID: "app.py::run", Kind: graph.KindFunction, Name: "run", FilePath: "app.py", Language: "python"},
+		}, []*graph.Edge{
+			{From: "main.go::main", To: "main.go::GoSvc", Kind: graph.EdgeCalls, FilePath: "main.go", Line: 10},
+			{From: "app.py::PySvc.__init__", To: "app.py::PySvc", Kind: graph.EdgeMemberOf, FilePath: "app.py", Line: 2},
+			{From: "app.py::run", To: "app.py::PySvc", Kind: graph.EdgeCalls, FilePath: "app.py", Line: 6},
+		})
+		spy := &pythonInitWalkSpyStore{Store: g}
+		assert.Equal(t, 1, ResolvePythonInitCalls(spy))
+		assert.Equal(t, 0, spy.globalCallScans, "mixed repo must not run a global EdgeCalls scan")
+		assert.Equal(t, []string{"app.py"}, spy.scopedFilePaths, "mixed repo must walk only Python files")
+		assert.Len(t, findCallEdges(g, "app.py::run", "app.py::PySvc.__init__"), 1)
 	})
 }
