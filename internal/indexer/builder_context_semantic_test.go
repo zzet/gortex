@@ -453,7 +453,7 @@ func TestProviderEdgeYieldsOnlyToARebindingOfTheSameCall(t *testing.T) {
 		kept    bool
 	}{
 		{"the pass rebinds the call", []*graph.Edge{call(runB, 4, graph.OriginASTResolved)}, nil, false},
-		{"the pass only makes an unstamped guess", []*graph.Edge{call(runB, 4, "")}, nil, true},
+		{"the pass retargets a barrel without a stamp", []*graph.Edge{call(runB, 4, "")}, nil, false},
 		{"the pass derives nothing there", nil, nil, true},
 		{"the pass leaves the call unresolved", []*graph.Edge{call("unresolved::run", 4, graph.OriginASTResolved)}, nil, true},
 		{"the pass only matches the name", []*graph.Edge{call(runB, 4, graph.OriginTextMatched)}, nil, true},
@@ -465,14 +465,23 @@ func TestProviderEdgeYieldsOnlyToARebindingOfTheSameCall(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			payload := newBuilderPathPayload([]*graph.Node{use}, tc.carried, map[string]struct{}{path: {}})
 			baseOut := map[string][]*graph.Edge{use.ID: append([]*graph.Edge{below}, tc.base...)}
-			replaced, added, _ := payload.semanticCarryOver(path, []*graph.Node{use}, baseOut, nil, map[string]struct{}{})
+			_, added, _ := payload.semanticCarryOver(path, []*graph.Node{use}, baseOut, nil, map[string]struct{}{})
 			if got := slices.Contains(added, below); got != tc.kept {
 				t.Errorf("carried the provider's call to a.ts::run = %t, want %t (added %v)", got, tc.kept, added)
 			}
-			if tc.name == "the pass only makes an unstamped guess" && !slices.Contains(replaced, tc.carried[0]) {
-				t.Errorf("restoring the provider's edge did not replace the unstamped guess (replaced %v)", replaced)
-			}
 		})
+	}
+}
+
+func TestGoUnstampedPlatformPickYieldsToProvider(t *testing.T) {
+	path := builderRepoPrefix + "/caller.go"
+	use := &graph.Node{ID: path + "::use", Kind: graph.KindFunction, Name: "use", FilePath: path, Language: "go"}
+	below := semantic.NewSemanticEdge(use.ID, builderRepoPrefix+"/a_linux.go::run", graph.EdgeCalls, path, 4, "go-types")
+	guess := &graph.Edge{From: use.ID, To: builderRepoPrefix + "/a_windows.go::run", Kind: graph.EdgeCalls, FilePath: path, Line: 4}
+	payload := newBuilderPathPayload([]*graph.Node{use}, []*graph.Edge{guess}, map[string]struct{}{path: {}})
+	replaced, added, _ := payload.semanticCarryOver(path, []*graph.Node{use}, map[string][]*graph.Edge{use.ID: {below}}, nil, map[string]struct{}{})
+	if !slices.Contains(added, below) || !slices.Contains(replaced, guess) {
+		t.Fatalf("expected provider binding to replace Go guess, added %v, replaced %v", added, replaced)
 	}
 }
 

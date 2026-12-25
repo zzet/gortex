@@ -1279,7 +1279,7 @@ func (r *Resolver) targetImportReachable(callerFile string, callerNode, target *
 			}
 			targetPkg := r.goPackageForNode(target)
 			if goPackagesConflict(callerPkg, targetPkg) {
-				if strings.HasSuffix(targetPkg, "_test") {
+				if goExternalTestPackage(target.FilePath, targetPkg) {
 					return false
 				}
 				return r.goFileExplicitlyImportsDir(callerFile, targetDir)

@@ -2479,7 +2479,7 @@ type builderReboundSites struct {
 // newBuilderReboundSites indexes carried (the pass's edges at the path) against
 // below (the layer below's). A rebinding is a carried edge to a resolved target
 // whose relation below does not hold. Name-only matches, speculative edges,
-// unstamped ambiguous picks and unresolved targets are left out; they are not
+// unstamped Go platform picks and unresolved targets are left out; they are not
 // evidence against what a provider said. A binding the layer below already held
 // beside a provider's edge is not rebound: the two co-existed there, and the
 // provider's edge still holds.
@@ -2517,7 +2517,7 @@ func newBuilderReboundSites(carried, below []*graph.Edge) *builderReboundSites {
 		if graph.IsUnresolvedTarget(edge.To) || edge.Origin == graph.OriginTextMatched || edge.Origin == graph.OriginSpeculative {
 			continue
 		}
-		if edge.Origin == "" {
+		if edge.Origin == "" && strings.HasSuffix(edge.FilePath, ".go") {
 			if _, ok := held[relation]; !ok {
 				sites.unstampedGuess[site] = append(sites.unstampedGuess[site], i)
 			}

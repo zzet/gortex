@@ -45,11 +45,7 @@ const qGoAll = `
       type: (_) @alias.type)) @alias.def
 
   (import_spec
-    name: (package_identifier)? @import.alias
-    path: (interpreted_string_literal) @import.path) @import.spec
-
-  (import_spec
-    name: (dot) @import.alias
+    name: [(package_identifier) (dot) (blank_identifier)]? @import.alias
     path: (interpreted_string_literal) @import.path) @import.spec
 
   (call_expression
@@ -413,6 +409,9 @@ func (e *GoExtractor) ExtractWithOptions(filePath string, src []byte, opts parse
 	result.Nodes = append(result.Nodes, fileNode)
 
 	imports := map[string]string{} // alias → importPath
+	// Blank and dot imports supply package evidence (e.g. SQL drivers)
+	// without introducing a package identifier for call resolution.
+	var importPaths []string
 	// Local alias the Temporal workflow package is imported under in this
 	// file (default "workflow"; "" when not imported). The receiver-gated
 	// temporal detectors canonicalise a matching receiver to "workflow" so
@@ -487,7 +486,7 @@ func (e *GoExtractor) ExtractWithOptions(filePath string, src []byte, opts parse
 			e.emitTypeAlias(m, filePath, fileID, src, result, seenTypeName)
 
 		case m.Captures["import.spec"] != nil:
-			e.emitImport(m, filePath, fileID, result, imports, fileNode)
+			importPaths = append(importPaths, e.emitImport(m, filePath, fileID, result, imports, fileNode))
 
 		case m.Captures["call.expr"] != nil:
 			expr := m.Captures["call.expr"]
@@ -690,7 +689,7 @@ func (e *GoExtractor) ExtractWithOptions(filePath string, src []byte, opts parse
 				// set so a `req.GetString("query")` against an mcp
 				// request type doesn't get mistaken for a viper read in
 				// a file that never imports viper.
-				if goConfigSourceImported(source, imports) {
+				if goConfigSourceImported(source, importPaths) {
 					configEvents = append(configEvents, goConfigEvent{
 						source: source,
 						op:     op,
@@ -1189,7 +1188,7 @@ func (e *GoExtractor) ExtractWithOptions(filePath string, src []byte, opts parse
 	// already builds. When the file imports a recognised SQL
 	// driver, KindTable nodes get db::<dialect>::... IDs; otherwise
 	// they fall back to db::generic::...
-	emitGoSQLEvents(sqlEvents, inferGoSQLDialect(imports),
+	emitGoSQLEvents(sqlEvents, inferGoSQLDialect(importPaths),
 		func(line int) string { return findEnclosingFunc(funcRanges, line) },
 		filePath, result)
 
@@ -2029,7 +2028,7 @@ func (e *GoExtractor) emitTypeAlias(m parser.QueryResult, filePath, fileID strin
 // node (KindImport) with Meta carrying the import path, alias (if
 // renamed), and is_external flag. Lets agents query "what does this
 // file import from <pkg>" with one graph hop.
-func (e *GoExtractor) emitImport(m parser.QueryResult, filePath, fileID string, result *parser.ExtractionResult, imports map[string]string, fileNode *graph.Node) {
+func (e *GoExtractor) emitImport(m parser.QueryResult, filePath, fileID string, result *parser.ExtractionResult, imports map[string]string, fileNode *graph.Node) string {
 	pathCap := m.Captures["import.path"]
 	importPath := strings.Trim(pathCap.Text, `"`)
 	line := pathCap.StartLine + 1
@@ -2113,7 +2112,7 @@ func (e *GoExtractor) emitImport(m parser.QueryResult, filePath, fileID string, 
 	})
 
 	if rawAlias == "_" || rawAlias == "." {
-		return
+		return importPath
 	}
 	imports[mapAlias] = importPath
 	// Without an alias, `…/caddy/v2` is package caddy, but
@@ -2122,6 +2121,7 @@ func (e *GoExtractor) emitImport(m parser.QueryResult, filePath, fileID string, 
 	if name := goNameBeforeMajorVersion(importPath); rawAlias == "" && name != "" && imports[name] == "" {
 		imports[name] = importPath
 	}
+	return importPath
 }
 
 // goNameBeforeMajorVersion returns the package name that goimports assumes for

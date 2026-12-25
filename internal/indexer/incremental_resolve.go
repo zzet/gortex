@@ -179,6 +179,11 @@ func recordReuseEdge(reuse map[reuseKey]*reuseVal, e *graph.Edge, target *graph.
 	var semMeta map[string]any
 	if includeSemanticMeta {
 		semMeta = reuseSemanticMeta(e)
+	} else if strings.HasSuffix(e.FilePath, ".go") && (e.Meta["go_selector"] != nil || e.Meta["go_import"] != nil) {
+		semMeta = reuseSemanticMeta(e)
+		for _, key := range reuseSemanticMetaKeys {
+			delete(semMeta, key)
+		}
 	}
 	k := reuseKey{from: e.From, kind: e.Kind, recv: edgeReceiverType(e), qualifier: edgeBindingQualifier(e).reuseKey(), name: target.Name}
 	if !reusableResolvedEdge(e) {
@@ -372,7 +377,7 @@ func otherGoForm(e *graph.Edge, target *graph.Node) bool {
 			return true
 		}
 		if strings.HasPrefix(name, "extern::") {
-			if pkg, _ := target.Meta[graph.MetaGoPackage].(string); strings.HasSuffix(pkg, "_test") {
+			if pkg, _ := target.Meta[graph.MetaGoPackage].(string); strings.HasSuffix(target.FilePath, "_test.go") && strings.HasSuffix(pkg, "_test") {
 				return true
 			}
 		}
@@ -475,8 +480,9 @@ func captureIncrementalState(g graph.Store, graphPath string) (reuse map[reuseKe
 			if tgt == nil || tgt.Name == "" {
 				continue
 			}
-			// Neither indexFile nor the metadata refresh strips confirmation
-			// provenance, so it is not captured here.
+			// Keep importer-owned markers even though this path does not
+			// carry semantic confirmation. A bare Go call must not inherit
+			// the previous selector's target.
 			recordReuseEdge(reuse, e, tgt, false)
 		}
 	}

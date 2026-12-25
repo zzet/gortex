@@ -18,6 +18,29 @@ import (
 	"github.com/zzet/gortex/internal/search"
 )
 
+func TestGoCapturedSelectorCannotSupplyBareCall(t *testing.T) {
+	const file = "p/use_test.go"
+	caller := &graph.Node{ID: file + "::use", Name: "use", FilePath: file, Kind: graph.KindFunction}
+	target := &graph.Node{ID: "p/lib.go::F", Name: "F", FilePath: "p/lib.go", Kind: graph.KindFunction}
+	for _, key := range []string{"go_selector", "go_import"} {
+		g := graph.New()
+		e := &graph.Edge{From: caller.ID, To: target.ID, Kind: graph.EdgeCalls, FilePath: file, Line: 3, Origin: graph.OriginASTResolved, Meta: map[string]any{key: "lib::F"}}
+		g.AddBatch([]*graph.Node{caller, target}, []*graph.Edge{e})
+		reuse, _, _ := captureIncrementalState(g, file)
+		pending := &graph.Edge{From: caller.ID, To: "unresolved::F", Kind: graph.EdgeCalls, FilePath: file, Line: 3}
+		require.NotEmpty(t, reuse)
+		require.Nil(t, lookupReuseVal(reuse, pending), key)
+	}
+}
+
+func TestGoOrdinaryTestSuffixPackage(t *testing.T) {
+	target := &graph.Node{Kind: graph.KindFunction, FilePath: "p/lib.go", Meta: map[string]any{graph.MetaGoPackage: "lib_test"}}
+	pending := &graph.Edge{FilePath: "main.go", To: "unresolved::extern::p::F"}
+	require.False(t, otherGoForm(pending, target))
+	target.FilePath = "p/lib_test.go"
+	require.True(t, otherGoForm(pending, target))
+}
+
 // TestGoExternalTestPackageCallsStayInOwnPackage pins #2928:
 // a Go folder can hold both package p and its external test package p_test.
 // Calls in p never bind to functions of p_test, and calls in p_test never bind
