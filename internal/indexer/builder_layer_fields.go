@@ -1,19 +1,22 @@
 package indexer
 
 import (
+	"context"
+	"strings"
+
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
 )
 
-// layerFieldLookupBelow returns the lookup and superseded-path set the sparse
-// pass installs for resolveFieldRef's same-directory Go field fallback.
+// layerFieldLookupBelow returns the batched lookup and superseded-path set the
+// sparse pass installs for resolveFieldRef's same-directory Go field fallback.
 //
 // The lookup reads the layer beneath the build: a pass over a generation handle
 // sees only the files it walked, so a same-named field in an unchanged file is
 // missing there. Paths the build changed or deleted are returned separately;
 // the layer below still carries their old rows, but the composed view hides
 // them, so they must not count toward ambiguity.
-func layerFieldLookupBelow(req BuildRequest, plan buildPlan) (func(repo, name string) []*graph.Node, map[string]struct{}) {
+func layerFieldLookupBelow(req BuildRequest, plan buildPlan) (func(context.Context, []string) (map[string][]*graph.Node, error), map[string]struct{}) {
 	if req.Base == nil || layerBaseIsEmpty(req.Base) {
 		return nil, nil
 	}
@@ -32,8 +35,9 @@ func layerFieldLookupBelow(req BuildRequest, plan buildPlan) (func(repo, name st
 		superseded[builderGraphPath(req.RepoPrefix, rel)] = struct{}{}
 	}
 	base := req.Base
-	return func(repo, name string) []*graph.Node {
-		return lowerLayerFieldNodes(base, repo, name)
+	repo := req.RepoPrefix
+	return func(ctx context.Context, names []string) (map[string][]*graph.Node, error) {
+		return lowerLayerFieldNodes(ctx, base, repo, names)
 	}, superseded
 }
 
@@ -53,26 +57,31 @@ func layerBaseIsEmpty(base LayerBase) bool {
 	return false
 }
 
-// lowerLayerFieldNodes answers the field-name read against the layer below.
-// The scoped forms keep repository and language predicates in the backend; a
-// composed reader falls back to its exact-name index, which the resolver then
-// narrows to the caller's folder and language.
-func lowerLayerFieldNodes(base LayerBase, repo, name string) []*graph.Node {
+// lowerLayerFieldNodes answers the field-name read against the layer below in
+// one batched, repository-scoped declaration call. The declaration visitor
+// keeps repository ownership in each physical reader, so composed views stay
+// inside the repository without decoding unrelated or opaque columns. Light
+// rows promise only ID, Name, Kind, FilePath and RepoPrefix, so Go rows are
+// selected by the .go path suffix; the resolver applies the full candidate
+// filter (attributed terminals, superseded paths, folder counting).
+func lowerLayerFieldNodes(ctx context.Context, base LayerBase, repo string, names []string) (map[string][]*graph.Node, error) {
 	reader := graph.Reader(base)
 	if unwrapped, ok := reader.(interface{ Unwrap() graph.Reader }); ok {
 		if inner := unwrapped.Unwrap(); inner != nil {
 			reader = inner
 		}
 	}
-	if finder, ok := reader.(graph.RepoLanguageNameFinder); ok {
-		return finder.FindNodesByNamesInRepoLanguages([]string{name}, repo, []string{"go"})[name]
-	}
-	if repo != "" {
-		if finder, ok := reader.(interface {
-			FindNodesByNameInRepo(string, string) []*graph.Node
-		}); ok {
-			return finder.FindNodesByNameInRepo(name, repo)
+	out := make(map[string][]*graph.Node, len(names))
+	err := graph.VisitNodeDeclarationsByNamesInRepoContext(ctx, reader, names, repo, func(node *graph.Node) bool {
+		if node == nil || node.Kind != graph.KindField || !strings.HasSuffix(node.FilePath, ".go") ||
+			!graph.IsAuditableRepoSourcePath(node.FilePath) {
+			return true
 		}
+		out[node.Name] = append(out[node.Name], node)
+		return true
+	})
+	if err != nil {
+		return nil, err
 	}
-	return reader.FindNodesByName(name)
+	return out, nil
 }

@@ -1300,7 +1300,7 @@ func (b *SparseGenerationBuilder) runPass(
 	idx.SetWorkspaceID(req.WorkspaceID)
 	idx.SetProjectID(req.ProjectID)
 	if lookup, superseded := layerFieldLookupBelow(req, plan); lookup != nil {
-		idx.resolver.SetLowerLayerFieldLookup(lookup, superseded)
+		idx.resolver.SetLowerLayerFieldLookup(req.RepoPrefix, lookup, superseded)
 	}
 	if b.Embedder != nil {
 		idx.SetEmbedder(b.Embedder)

@@ -2026,6 +2026,13 @@ func (r *Resolver) ResolveAllContext(ctx context.Context) (retStats *ResolveStat
 	if len(pending) == 0 && streamDone && !r.hasDeferredLSPRetryForScope() && !r.hasPendingTailWorkForScopeLocked() {
 		return &ResolveStats{PendingBefore: pendingBefore, PendingAfter: pendingAfter}, nil
 	}
+	// A sparse layer installs the field fallback lookup; collect every field
+	// name the pass can ask for and read the layer below once before workers
+	// start. If that cannot cover the pass, Pass 4 keeps the read unresolved.
+	r.prefetchLowerLayerFields(ctx)
+	if err := ctx.Err(); err != nil {
+		return &ResolveStats{PendingBefore: pendingBefore, PendingAfter: pendingAfter}, err
+	}
 
 	passIndexes := newResolveAllPassIndexes(r)
 	defer passIndexes.close()
@@ -7261,15 +7268,23 @@ func (r *Resolver) resolveFieldRef(e *graph.Edge, fieldName string, stats *Resol
 	// A sparse layer carries only its change set and context, so a second
 	// same-folder field may live only in the layer below. Count it before
 	// accepting the one candidate this pass read; the same declaration seen
-	// in both layers counts once.
+	// in both layers counts once. When the batched lookup did not cover this
+	// pass (name cap, read failure, or no prefetch), treat the count as
+	// ambiguous so an unknown-receiver read stays unresolved instead of
+	// binding the one candidate the pass happened to carry.
 	if local != nil && goFields <= 1 && r.lowerLayerFields != nil {
-		for _, c := range r.lowerLayerGoFields(r.callerRepoPrefix(e), fieldName) {
-			if r.dirFor(c.FilePath) != callerDir || c.ID == localGoFieldID {
-				continue
-			}
-			goFields++
-			if goFields > 1 {
-				break
+		below, available := r.lowerLayerGoFields(r.callerRepoPrefix(e), fieldName)
+		if !available {
+			goFields = 2
+		} else {
+			for _, c := range below {
+				if r.dirFor(c.FilePath) != callerDir || c.ID == localGoFieldID {
+					continue
+				}
+				goFields++
+				if goFields > 1 {
+					break
+				}
 			}
 		}
 	}
