@@ -387,7 +387,7 @@ func (g *ViewBuildGate) AcquireAdmittedForFamily(ctx context.Context, priority V
 // under an ordinary turn, and once the flip has landed the rest of the grant is
 // ordinary work (endFlip): it yields to an interactive build unless an edit
 // waits for this checkout, and a build started on it counts as a turn
-// (noteFlipBuild). The flip itself counts as none. Without demand it does not
+// (noteFlipBuild), unless the lane is kept for the cycle (keepLaneFor). The flip itself counts as none. Without demand it does not
 // ask the build holding the lane to yield, since discarding that build costs
 // more than the wait; demand promotes it to an interactive waiter, which does.
 func (g *ViewBuildGate) AcquireFlipForFamily(ctx context.Context, demand <-chan struct{}, rank func() int64, family string) (func(), error) {

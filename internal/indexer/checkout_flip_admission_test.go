@@ -18,6 +18,8 @@ import (
 // and puts another checkout's builds in front of it: one holds the lane and
 // one is queued. The queued build keeps the lane once it is granted, so
 // anything the cycle still needs the lane for afterwards never happens.
+//
+// Both serve edits: other builds do not get the lane meanwhile (keepLaneFor).
 type flipContention struct {
 	gate        *ViewBuildGate
 	releaseHeld func()
@@ -27,6 +29,11 @@ type flipContention struct {
 	// workingTreeBuilt closes once the cycle has built its working-tree layer.
 	workingTreeBuilt <-chan struct{}
 	cycleDone        <-chan struct{}
+}
+
+// acquireForEdit takes the lane for the build of an edit in another checkout.
+func acquireForEdit(ctx context.Context, gate *ViewBuildGate) (func(), error) {
+	return gate.Acquire(gate.withAttempt(ctx, "checkout_mutation", "edited", nil), ViewBuildInteractive)
 }
 
 func contendForFlip(t *testing.T, c *CheckoutCoordinator, slot store_sqlite.RouteSlot) flipContention {
@@ -61,12 +68,12 @@ func contendForFlip(t *testing.T, c *CheckoutCoordinator, slot store_sqlite.Rout
 	go func() { defer close(cycleDone); c.cycle(ctx) }()
 	semanticMotionReceive(t, entered)
 
-	held, err := c.gate.Acquire(ctx, ViewBuildInteractive)
+	held, err := acquireForEdit(ctx, c.gate)
 	require.NoError(t, err, "the prewarm must not hold the build lane")
 	contention.releaseHeld = held
 	go func() {
 		defer close(nextDone)
-		release, err := c.gate.Acquire(ctx, ViewBuildInteractive)
+		release, err := acquireForEdit(ctx, c.gate)
 		if err != nil {
 			return
 		}
@@ -264,14 +271,14 @@ func TestStarvedCycleCompletesOneLayerPerGrant(t *testing.T) {
 	}
 	starvedCycle := func() CheckoutCycle {
 		t.Helper()
-		held, err := gate.Acquire(t.Context(), ViewBuildInteractive)
+		held, err := acquireForEdit(t.Context(), gate)
 		require.NoError(t, err)
 		done, grants := make(chan struct{}), make(chan func(), 2)
 		go func() { defer close(done); c.cycle(t.Context()) }()
 		queued(1)
 		for range 2 {
 			go func() {
-				if release, err := gate.Acquire(t.Context(), ViewBuildInteractive); err == nil {
+				if release, err := acquireForEdit(t.Context(), gate); err == nil {
 					grants <- release
 				}
 			}()
@@ -308,9 +315,18 @@ func TestStarvedCycleCompletesOneLayerPerGrant(t *testing.T) {
 }
 
 // Routing the commit layer ahead of queued builds is free, but the cycle then
-// builds the working-tree layer on that same grant. That build is a turn, or
-// background work queued earlier would lose its own to it.
+// builds the working-tree layer on that same grant. While the lane is kept for
+// the cycle, that belongs to the turn it had. Without that it is a turn of its
+// own, or background work queued earlier would lose one to it.
 func TestBackgroundBuildAfterCommitFlipCountsAsATurn(t *testing.T) {
+	for _, keptForAnother := range []bool{false, true} {
+		t.Run(fmt.Sprintf("kept for another=%t", keptForAnother), func(t *testing.T) {
+			testBuildAfterCommitFlip(t, keptForAnother)
+		})
+	}
+}
+
+func testBuildAfterCommitFlip(t *testing.T, keptForAnother bool) {
 	f := newCoordinatorFixture(t)
 	gate := NewViewBuildGate()
 	gate.Open()
@@ -319,6 +335,12 @@ func TestBackgroundBuildAfterCommitFlipCountsAsATurn(t *testing.T) {
 		Gate: gate, Debounce: time.Hour, debounceDemand: true,
 		cycleDone: func(out CheckoutCycle) { outcomes <- out },
 	})
+	want := maxInteractiveBuildBurst
+	if keptForAnother {
+		want = 0
+		gate.keepLaneFor(attemptFrom(gate.withAttempt(t.Context(), "poll", "another", nil)))
+		c.prioritizeSelection("refresh_ticket") // gets the kept lane
+	}
 	burst := func() int {
 		gate.mu.Lock()
 		defer gate.mu.Unlock()
@@ -339,5 +361,5 @@ func TestBackgroundBuildAfterCommitFlipCountsAsATurn(t *testing.T) {
 	out := semanticMotionReceive(t, outcomes)
 	require.NoError(t, out.Err)
 	require.Positive(t, f.route().DirtyGenerationID)
-	require.Zero(t, atDirtyFlip, "the working-tree build ran on the commit flip's grant without counting as a turn")
+	require.Equal(t, want, atDirtyFlip, "turns counted for the working-tree build on the commit flip's grant")
 }
