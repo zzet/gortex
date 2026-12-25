@@ -141,8 +141,8 @@ Standard PRs run the following checks
 ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)):
 
 - affected complete packages on PRs, and the full test suite on main/manual
-  runs, under `-race` with coverage on `ubuntu-24.04` and without `-race` on
-  `macos-latest` and `windows-latest`, as up to four jobs per OS
+  runs, under `-race` on `ubuntu-24.04` (with coverage on full runs) and
+  without `-race` on `macos-latest` and `windows-latest`, as several jobs per OS
   (macOS still race-checks the indexer's watcher tests). A batch of tests or a
   package that fails while other tests share the runner is rerun once, whole
   and alone; if every test passes then, the job passes and flags the failure

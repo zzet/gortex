@@ -131,7 +131,7 @@ func TestRunnerRestCLIGroupingPreservesSelectionFlagsCoverageAndBudget(t *testin
 		t.Run(strconv.Itoa(workers), func(t *testing.T) {
 			j, _ := fakeJob(t, nil)
 			cli := "example.org/m/cmd/gortex"
-			j.cliPackage, j.workers, j.race = cli, workers, true
+			j.cliPackage, j.workers, j.race, j.cover = cli, workers, true, true
 			deadline := j.deadline
 			selected := []string{"example.org/m/a", cli, "example.org/m/b"}
 			seen, tags := map[string]int{}, map[string]bool{}

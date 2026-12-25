@@ -503,9 +503,9 @@ runtime handler/transport coverage. Standard CI retains all-OS default builds
 (Linux in `build-onnx`), static/tagged builds, complete lint, module tidiness,
 CGO flag checks and [input-dependent PR microbenchmarks](#pr-microbenchmarks).
 
-Only full-suite Linux coverage goes to Codecov. Affected-run coverage is kept in
-explicitly named `affected-coverage-*` artifacts and is never presented as
-whole-repository coverage. The stable **CI result** job checks the planner,
+Only full-suite Linux coverage goes to Codecov, and only full-suite Linux jobs
+measure it: coverage instrumentation slows the race build and every test. An
+affected run keeps the race detector and measures no coverage. The stable **CI result** job checks the planner,
 scope and expected job outcomes. It rejects missing or contradictory decisions,
 failed, cancelled, or unexpectedly skipped work. It does not replace separate security
 checks or change administrative rulesets.

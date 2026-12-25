@@ -379,7 +379,7 @@ func assertCIWorkflowWiring(t *testing.T, input string) {
 		"CI_FULL_TESTS: ${{ vars.CI_FULL_TESTS }}",
 		"CI_BASE_SHA: ${{ github.event.pull_request.base.sha }}",
 		"fetch-depth: 0", "--selection test-selection.json",
-		"needs.plan.outputs.mode == 'full'", "name: affected-coverage-", "macos: ${{ steps.select.outputs.macos }}",
+		"needs.plan.outputs.mode == 'full'", "macos: ${{ steps.select.outputs.macos }}",
 		"  build-native:\n", "  lint:\n", "  build-linux-static:\n", "  build-onnx:\n", "  ci-result:\n",
 		"if: ${{ !cancelled() }}", "go test -count=1 ./scripts/ci-result", "run: go run ./scripts/ci-result",
 		"go test -count=1 ./internal/citest", "go run ./scripts/ci-select --output test-selection.json",

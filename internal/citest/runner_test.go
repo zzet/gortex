@@ -323,7 +323,12 @@ func TestRunnerRealFullVersusAffectedExecutionAndCoverage(t *testing.T) {
 			if row.OS != target {
 				continue
 			}
-			race := manifest.Mode == "affected" && runtime.GOOS != "windows"
+			// One full race partition is enough to show that it measures coverage.
+			race := runtime.GOOS != "windows" && (manifest.Mode == "affected" || row.Partition == "store")
+			coverage := filepath.Join(f.root, "coverage.out")
+			if err := os.RemoveAll(coverage); err != nil {
+				t.Fatal(err)
+			}
 			var out bytes.Buffer
 			report, err := RunPartition(t.Context(), RunOptions{Root: f.root, Partition: row.Partition, SelectionFile: selection, Target: target, Race: race, Windows: runtime.GOOS == "windows", Workers: 2, Env: fixtureEnv(), Output: &out})
 			if err != nil {
@@ -344,11 +349,17 @@ func TestRunnerRealFullVersusAffectedExecutionAndCoverage(t *testing.T) {
 			if err != nil || len(files) == 0 {
 				t.Fatal("per-attempt logs missing")
 			}
-			if race {
-				data, err := os.ReadFile(filepath.Join(f.root, "coverage.out"))
+			// Only a full plan's coverage is uploaded, so only it is measured.
+			data, err := os.ReadFile(coverage)
+			if race && manifest.Mode == "full" {
 				if err != nil || !strings.HasPrefix(string(data), "mode: atomic\n") {
 					t.Fatal("race coverage missing")
 				}
+			} else if !os.IsNotExist(err) {
+				t.Fatalf("%s %s race=%t measured coverage nobody uploads: %v", manifest.Mode, row.Partition, race, err)
+			}
+			if !strings.Contains(out.String(), fmt.Sprintf("race=%t coverage=%t", race, race && manifest.Mode == "full")) {
+				t.Fatalf("the job log does not say whether coverage was measured:\n%s", &out)
 			}
 		}
 		executed[manifest.Mode] = seen

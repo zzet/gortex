@@ -59,6 +59,7 @@ type job struct {
 	root, scratch   string
 	env             []string
 	race, windows   bool
+	cover           bool // measure coverage; only a full plan uploads it
 	workers         int
 	cliPackage      string
 	partition       string
@@ -194,7 +195,7 @@ func (j *job) execute(binary, dir string, names []string, slot int, tag string, 
 		return processResult{-1, out}, parseResults(out), nil
 	}
 	args := []string{binary, "-test.run", exactPattern(names), "-test.v", "-test.paniconexit0", fmt.Sprintf("-test.timeout=%.0fs", max(left.Seconds(), 1))}
-	if j.race {
+	if j.cover {
 		args = append(args, "-test.coverprofile", j.profile(tag))
 	}
 	r, err := j.run(args, slot, tag, dir, attempt)
@@ -486,7 +487,7 @@ func (j *job) runShard(group, pkg string, part Partition, dir string, race bool,
 	if race {
 		args = append(args, raceFlags...)
 	}
-	if j.race {
+	if j.cover {
 		args = append(args, coverFlags...)
 	}
 	args = append(args, pkg)
@@ -597,6 +598,8 @@ func (j *job) goTest(packages []string, parallel int, tag string, slot int, atte
 	args := []string{"go", "test", "-json", "-count=1", fmt.Sprintf("-p=%d", parallel), fmt.Sprintf("-timeout=%.0fs", max(left.Seconds(), 1))}
 	if j.race {
 		args = append(args, raceFlags...)
+	}
+	if j.cover {
 		args = append(args, coverFlags...)
 		args = append(args, "-coverprofile", j.profile(tag))
 	}
@@ -852,6 +855,9 @@ func RunPartition(ctx context.Context, opts RunOptions) (report Report, err erro
 	// skips the bench harness packages, and the Linux rest job skips the
 	// packages the plan job has already tested.
 	filter := restFilter{module: module}
+	// Coverage slows the race build and every test. Only a full plan's
+	// coverage is uploaded, so an affected plan does not measure it.
+	cover := opts.Race
 	if opts.SelectionFile != "" {
 		path := opts.SelectionFile
 		if !filepath.IsAbs(path) {
@@ -874,6 +880,7 @@ func RunPartition(ctx context.Context, opts RunOptions) (report Report, err erro
 		}
 		if manifest.Mode == "affected" {
 			selected = newSet(names)
+			cover = false
 		}
 		filter.skipBench = manifest.Mode == "full" && !manifest.Deep
 		filter.skipPlanJob = policy.targetGOOS(opts.Target) == "linux" && !manifest.Deep
@@ -887,10 +894,11 @@ func RunPartition(ctx context.Context, opts RunOptions) (report Report, err erro
 	}
 	j.cliPackage = module + cliPackageSuffix
 	j.partition = opts.Partition
+	j.cover = cover
 	defer func() {
 		report = Report{j.scratch, j.failures, j.flaky, j.durations}
 		err = errors.Join(err, j.report())
-		if j.race {
+		if j.cover {
 			_, coverageErr := mergeCoverage(j.coverage, filepath.Join(planner.Root, "coverage.out"))
 			err = errors.Join(err, coverageErr)
 		}
@@ -900,7 +908,7 @@ func RunPartition(ctx context.Context, opts RunOptions) (report Report, err erro
 		}
 		err = errors.Join(err, ctx.Err())
 	}()
-	j.printf("partition %s: race=%t workers=%d scratch=%s\n", opts.Partition, opts.Race, opts.Workers, j.scratch)
+	j.printf("partition %s: race=%t coverage=%t workers=%d scratch=%s\n", opts.Partition, opts.Race, cover, opts.Workers, j.scratch)
 	for _, part := range parts {
 		if part.Group == "rest" {
 			rest, batched := splitBatched(filter.restPackages(packages, large, selected, split), module)
