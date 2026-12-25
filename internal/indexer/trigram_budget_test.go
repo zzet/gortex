@@ -504,6 +504,17 @@ func TestTrigramBudgetStopsCyclingWithAnIndexLargerThanTheBudget(t *testing.T) {
 			require.Equal(t, TrigramCacheStats{Live: 1, MaxLive: 3, Bytes: 60, MaxBytes: 100, IdleTTL: time.Hour, Evictions: 1}, b.stats())
 			require.False(t, b.earnsBuild(large), "the oversized index would be built again")
 			require.True(t, b.earnsBuild(small))
+
+			// Once the small index is past its idle TTL, even before a sweep
+			// drops it, the large repo is alone again and builds. The small
+			// repo's return drops it again.
+			now = now.Add(2 * time.Hour)
+			require.True(t, b.earnsBuild(large), "an oversized repo alone again must build")
+			touch(large, "large", 101)
+			require.Equal(t, []string{"large", "small"}, released, "the large index is kept alone")
+			touch(small, "small", 60)
+			require.Equal(t, []string{"large", "small", "large"}, released)
+			require.False(t, b.earnsBuild(large), "the large repo must stream while the small index is live")
 		})
 	}
 }

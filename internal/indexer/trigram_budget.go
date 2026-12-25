@@ -85,7 +85,7 @@ type trigramBudget struct {
 	promoteWindow time.Duration
 	entries       map[*Indexer]*trigramEntry
 	demand        map[*Indexer]*trigramDemand
-	oversized     map[*Indexer]bool // repos whose index alone exceeds maxBytes and met another index; their searches stream
+	oversized     map[*Indexer]bool // repos whose index alone exceeds maxBytes and met another index; they stream while another index is live
 	bytes         int64
 	evictions     int64
 	now           func() time.Time // swappable in tests
@@ -152,7 +152,7 @@ func (b *trigramBudget) earnsBuild(owner *Indexer) bool {
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if b.maxLive <= 0 || b.oversized[owner] {
+	if b.maxLive <= 0 || (b.oversized[owner] && b.otherLiveLocked(owner, b.now())) {
 		return false
 	}
 	if b.promoteAfter <= 1 {
@@ -166,6 +166,19 @@ func (b *trigramBudget) earnsBuild(owner *Indexer) bool {
 	}
 	d.count++
 	return d.count >= b.promoteAfter
+}
+
+// otherLiveLocked reports whether an index other than owner's is live and not
+// yet past its idle TTL. An oversized repo builds again once it would be alone:
+// the next index another repo builds evicts it and keeps the mark, so it
+// rebuilds at most once per idle cycle of the others, never once per search.
+func (b *trigramBudget) otherLiveLocked(owner *Indexer, now time.Time) bool {
+	for other, entry := range b.entries {
+		if other != owner && now.Before(entry.lastUsed.Add(b.ttl)) {
+			return true
+		}
+	}
+	return false
 }
 
 // allowsBuild reports whether a repo may build a searcher at all. False
